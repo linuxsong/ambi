@@ -446,14 +446,16 @@ func TestAccessKitClientProcess(t *testing.T) {
 	)
 	var visited []string
 	var find func(objc.ID, string, string) objc.ID
-	find = func(parent objc.ID, role, title string) objc.ID {
+	find = func(parent objc.ID, role, wantName string) objc.ID {
 		for _, child := range axArray(attribute(parent, "AXChildren")) {
-			childRole, childTitle := goString(attribute(child, "AXRole")), goString(attribute(child, "AXTitle"))
-			visited = append(visited, fmt.Sprintf("%s %q", childRole, childTitle))
-			if childRole == role && childTitle == title {
+			childRole := goString(attribute(child, "AXRole"))
+			childTitle := goString(attribute(child, "AXTitle"))
+			childDesc := goString(attribute(child, "AXDescription"))
+			visited = append(visited, fmt.Sprintf("%s title=%q desc=%q", childRole, childTitle, childDesc))
+			if childRole == role && (childTitle == wantName || childDesc == wantName) {
 				return child
 			}
-			if node := find(child, role, title); node != 0 {
+			if node := find(child, role, wantName); node != 0 {
 				return node
 			}
 		}
@@ -468,8 +470,12 @@ func TestAccessKitClientProcess(t *testing.T) {
 		t.Errorf("external Notes value = %q", got)
 	}
 	focus := attribute(app, "AXFocusedUIElement")
-	if title, role := goString(attribute(focus, "AXTitle")), goString(attribute(focus, "AXRole")); title != "Notes" || role != "AXTextArea" {
-		t.Errorf("external focus = %q %q, want Notes AXTextArea", title, role)
+	focusName := goString(attribute(focus, "AXTitle"))
+	if focusName == "" {
+		focusName = goString(attribute(focus, "AXDescription"))
+	}
+	if role := goString(attribute(focus, "AXRole")); focusName != "Notes" || role != "AXTextArea" {
+		t.Errorf("external focus = %q %q, want Notes AXTextArea", focusName, role)
 	}
 	var pos nsPoint
 	var size nsSize

@@ -24,7 +24,8 @@ var (
 	clsMenuTarget         objc.Class // AmbiPlatformMenuTarget : NSObject
 	clsTrayTarget         objc.Class // AmbiPlatformTrayTarget : NSObject
 	clsTrayPanel          objc.Class // AmbiPlatformPanel : NSPanel
-	clsAXElement          objc.Class // AmbiPlatformAXElement : NSAccessibilityElement
+	clsAXBase             objc.Class // AmbiPlatformAXBase : NSAccessibilityElement
+	clsAXElement          objc.Class // AmbiPlatformAXElement : AmbiPlatformAXBase
 	clsAXSlider           objc.Class // AmbiPlatformAXSlider : AmbiPlatformAXElement
 	clsAXTextField        objc.Class // AmbiPlatformAXTextField : AmbiPlatformAXElement
 	clsAXEditableText     objc.Class // AmbiPlatformAXEditableTextField : AmbiPlatformAXTextField
@@ -80,7 +81,11 @@ func doRegisterClasses() error {
 		}},
 	})
 	registerMetalPresentationClass(reg)
-	clsAXElement = reg("AmbiPlatformAXElement", "NSAccessibilityElement", []objc.MethodDef{
+	clsAXBase = reg("AmbiPlatformAXBase", "NSAccessibilityElement", []objc.MethodDef{
+		{Cmd: sel("accessibilityAttributeNames"), Fn: axBaseAttributeNames},
+		{Cmd: sel("accessibilityAttributeValue:"), Fn: axBaseAttributeValue},
+	})
+	clsAXElement = reg("AmbiPlatformAXElement", "AmbiPlatformAXBase", []objc.MethodDef{
 		{Cmd: sel("accessibilityPerformPress"), Fn: axPerformPress},
 		{Cmd: sel("setAccessibilityFocused:"), Fn: axSetFocused},
 		{Cmd: sel("isAccessibilityFocused"), Fn: axIsFocused},

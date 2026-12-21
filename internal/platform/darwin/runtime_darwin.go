@@ -57,12 +57,13 @@ var (
 
 	// objc_msgSendSuper2 variants used by overriding methods to call the
 	// superclass implementation.
-	msgSuperVoid   func(sup *objcSuper, sel objc.SEL)
-	msgSuperID     func(sup *objcSuper, sel objc.SEL, arg objc.ID)
-	msgSuperRetID  func(sup *objcSuper, sel objc.SEL) objc.ID
-	msgSuperBool   func(sup *objcSuper, sel objc.SEL) bool
-	msgSuperIDBool func(sup *objcSuper, sel objc.SEL, arg objc.ID) bool
-	msgSuperRange  func(sup *objcSuper, sel objc.SEL, r nsRange)
+	msgSuperVoid    func(sup *objcSuper, sel objc.SEL)
+	msgSuperID      func(sup *objcSuper, sel objc.SEL, arg objc.ID)
+	msgSuperRetID   func(sup *objcSuper, sel objc.SEL) objc.ID
+	msgSuperIDRetID func(sup *objcSuper, sel objc.SEL, arg objc.ID) objc.ID
+	msgSuperBool    func(sup *objcSuper, sel objc.SEL) bool
+	msgSuperIDBool  func(sup *objcSuper, sel objc.SEL, arg objc.ID) bool
+	msgSuperRange   func(sup *objcSuper, sel objc.SEL, r nsRange)
 
 	selGetName func(sel objc.SEL) string
 	memcpyFn   func(dst unsafe.Pointer, src uintptr, n uintptr) uintptr
@@ -218,6 +219,7 @@ func doLoadRuntime() error {
 	purego.RegisterFunc(&msgSuperVoid, msgSendSuper2)
 	purego.RegisterFunc(&msgSuperID, msgSendSuper2)
 	purego.RegisterFunc(&msgSuperRetID, msgSendSuper2)
+	purego.RegisterFunc(&msgSuperIDRetID, msgSendSuper2)
 	purego.RegisterFunc(&msgSuperBool, msgSendSuper2)
 	purego.RegisterFunc(&msgSuperIDBool, msgSendSuper2)
 	purego.RegisterFunc(&msgSuperRange, msgSendSuper2)

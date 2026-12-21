@@ -1379,10 +1379,26 @@ func TestGUIAccessibility(t *testing.T) {
 				children: int(send(send(el, "accessibilityChildren"), "count")),
 			}
 		}
+		readName := func(el objc.ID, useTitle bool) string {
+			if useTitle {
+				return goString(send(el, "accessibilityTitle"))
+			}
+			return goString(send(el, "accessibilityLabel"))
+		}
 		kids := axArray(send(w.view, "accessibilityChildren"))
 		label = goString(send(w.view, "accessibilityLabel"))
-		for _, el := range kids {
-			top = append(top, read(el))
+		for i, el := range kids {
+			r := read(el)
+			switch i {
+			case 0, 1:
+				r.label = readName(el, true)
+			case 2:
+				if r.label != "" {
+					panic("statictext duplicated fallback value into accessibilityLabel: " + r.label)
+				}
+				r.label = goString(send(el, "accessibilityValue"))
+			}
+			top = append(top, r)
 		}
 		if len(kids) == 4 {
 			for _, el := range axArray(send(kids[3], "accessibilityChildren")) {
@@ -1460,7 +1476,7 @@ func TestGUIAccessibility(t *testing.T) {
 		after := axArray(send(w.view, "accessibilityChildren"))
 		count = len(after)
 		sameElement = after[0] == before
-		newLabel = goString(send(after[0], "accessibilityLabel"))
+		newLabel = goString(send(after[0], "accessibilityTitle"))
 		f := msgRect(w.nsWindow, sel("frame"))
 		send(w.nsWindow, "setFrameOrigin:", nsPoint{X: f.Origin.X + 30, Y: f.Origin.Y - 20})
 		moved = msgRect(after[0], sel("accessibilityFrame"))

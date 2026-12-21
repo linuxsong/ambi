@@ -298,8 +298,7 @@ func (l *List[T]) notifySources(lenChanged bool) {
 	if lenChanged {
 		l.lenDep.src.version++
 	}
-	var pass notifyPass
-	pass.app = l.ownerApp
+	pass := newNotifyPass(l.ownerApp)
 	if l.contentDep.src.subs.len() > 0 {
 		l.contentDep.src.subs.notify(&pass, true)
 	}

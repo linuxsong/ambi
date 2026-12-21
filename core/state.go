@@ -1,6 +1,10 @@
 package core
 
+import "sync/atomic"
+
 const inlineSubCap = 4
+
+var orphanNotifySeq atomic.Uint64
 
 // subList stores reactive subscribers inline up to capacity 4 before spilling
 // to a slice and O(1) index map for idempotent add/remove without sync.Map.
@@ -153,10 +157,22 @@ func (s *subList) notify(pass *notifyPass, dirty bool) {
 
 type notifyPass struct {
 	app        *App
+	id         uint64
 	inlineSels [4]*selectorCore
 	selCount   int
 	selectors  []*selectorCore
 	effects    []*effectNode
+}
+
+func newNotifyPass(app *App) notifyPass {
+	var id uint64
+	if app != nil {
+		app.notifySeq++
+		id = app.notifySeq
+	} else {
+		id = orphanNotifySeq.Add(1)
+	}
+	return notifyPass{app: app, id: id}
 }
 
 func (p *notifyPass) addSelector(sel *selectorCore) {
@@ -310,8 +326,7 @@ func (s *sourceCore) notifyChanged() {
 	if s.subs.len() == 0 {
 		return
 	}
-	var pass notifyPass
-	pass.app = s.ownerApp
+	pass := newNotifyPass(s.ownerApp)
 	s.subs.notify(&pass, true)
 	pass.flush()
 }

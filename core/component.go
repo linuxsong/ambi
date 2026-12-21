@@ -145,8 +145,6 @@ func (n *effectNode) onInvalidate(pass *notifyPass, dirty bool) {
 func (n *effectNode) checkDepsChanged() bool {
 	for _, rec := range n.deps {
 		rec.dep.depPull()
-	}
-	for _, rec := range n.deps {
 		if rec.dep.depVersion() != rec.version {
 			return true
 		}
@@ -209,16 +207,28 @@ func (n *effectNode) runIfDirty(cx *Cx) {
 	}
 	n.cleanup = cleanup
 	n.replaceDeps(recorder.reads)
+	needDirty := false
+	needCheck := false
 	for _, rec := range n.deps {
-		if rec.dep.depVersion() != rec.version || rec.dep.depIsStale() {
-			n.state = computedDirty
-			if n.app != nil {
-				n.app.enqueueEffect(n)
-				if !n.app.draining && n.app.batchDepth == 0 {
-					n.app.schedulePost()
-				}
-			}
+		if rec.dep.depVersion() != rec.version {
+			needDirty = true
 			break
+		}
+		if rec.dep.depIsStale() {
+			needCheck = true
+		}
+	}
+	if needDirty || needCheck {
+		if needDirty {
+			n.state = computedDirty
+		} else {
+			n.state = computedCheck
+		}
+		if n.app != nil {
+			n.app.enqueueEffect(n)
+			if !n.app.draining && n.app.batchDepth == 0 {
+				n.app.schedulePost()
+			}
 		}
 	}
 }
@@ -490,7 +500,7 @@ func (s *componentSlot) updatePropsFromMounted(update func(slot any) bool) bool 
 }
 
 func (s *componentSlot) commitMount(cx *Cx) {
-	if s == nil || s.mounted || s.discarded {
+	if s == nil || s.mounted || s.unmounted || s.discarded {
 		return
 	}
 	s.mounted = true

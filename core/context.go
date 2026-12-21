@@ -159,6 +159,7 @@ func checkOwnerMatch(cur, target *App, op string) {
 type App struct {
 	thread         threadGuard //nolint:unused // read under ambi_dev or race build tags.
 	phase          framePhase
+	notifySeq      uint64
 	batchDepth     int
 	postScheduled  bool
 	draining       bool
@@ -209,13 +210,17 @@ func (a *App) Batch(fn func()) {
 }
 
 func (a *App) flushAfterBatch() {
-	var pass notifyPass
-	pass.app = a
+	pass := newNotifyPass(a)
 	if len(a.pendingSel) > 0 {
 		pass.selectors = a.pendingSel
 		a.pendingSel = nil
 	}
-	defer pass.clearQueued()
+	defer func() {
+		pass.clearQueued()
+		if len(a.pendingEffects) > 0 || len(a.postQueue) > 0 {
+			a.schedulePost()
+		}
+	}()
 	pass.flushSelectors()
 	if len(pass.effects) > 0 {
 		for _, eff := range pass.effects {
@@ -223,9 +228,6 @@ func (a *App) flushAfterBatch() {
 			a.enqueueEffect(eff)
 		}
 		pass.effects = nil
-	}
-	if len(a.pendingEffects) > 0 || len(a.postQueue) > 0 {
-		a.schedulePost()
 	}
 }
 
@@ -508,6 +510,7 @@ type computedContext struct {
 	app         *App
 	capturedApp *App
 	readOnly    bool
+	roValue     any
 	verifyCtx   *verifyReadContext
 	recorder    readRecorder
 	phasePushed bool
@@ -536,6 +539,9 @@ func (c *computedContext) captureApp(target *App, op string) {
 	if target.phase == phaseVerifyReadOnly {
 		c.readOnly = true
 		c.capturedApp = target
+		if c.verifyCtx == nil {
+			c.verifyCtx = &verifyReadContext{app: target}
+		}
 		return
 	}
 	c.capturedApp = target

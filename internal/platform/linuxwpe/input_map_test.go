@@ -58,6 +58,12 @@ func TestMapModifiersAndButtons(t *testing.T) {
 	if mods != want {
 		t.Fatalf("MapModifiers = %#x, want %#x", mods, want)
 	}
+	if got := ButtonModifierMask(platform.PointerButtonsPrimary | platform.PointerButtonsBack | platform.PointerButtonsForward); got != wpeModButton1 {
+		t.Fatalf("ButtonModifierMask(primary|back|forward) = %#x, want %#x", got, wpeModButton1)
+	}
+	if got := ButtonModifierMask(platform.PointerButtonsPrimary | platform.PointerButtonsMiddle | platform.PointerButtonsSecondary); got != wpeModButton1|wpeModButton2|wpeModButton3 {
+		t.Fatalf("ButtonModifierMask(all3) = %#x, want %#x", got, wpeModButton1|wpeModButton2|wpeModButton3)
+	}
 }
 
 func TestScrollDeltas(t *testing.T) {

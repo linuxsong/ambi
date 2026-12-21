@@ -1280,28 +1280,52 @@ func TestWPEPointerCancelClearsState(t *testing.T) {
 	if !h.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: 10, Y: 20, Button: platform.PointerButtonBack, Clicks: 1}) {
 		t.Fatal("back down rejected")
 	}
-	if h.buttonBits == 0 || !h.pointerInside {
-		t.Fatalf("after downs: bits=%#x inside=%v", h.buttonBits, h.pointerInside)
+	if h.heldButtons != (platform.PointerButtonsPrimary|platform.PointerButtonsBack) || !h.pointerInside {
+		t.Fatalf("after downs: held=%#x inside=%v", h.heldButtons, h.pointerInside)
 	}
 	if len(buttons) != 2 || buttons[0] != wpeButtonPrimary || buttons[1] != wpeButtonBack {
 		t.Fatalf("buttons sent to WPE = %v, want [%d %d]", buttons, wpeButtonPrimary, wpeButtonBack)
 	}
 
-	// Single-button cancel of an unmapped modifier bit must keep primary held.
+	// Single-button cancel of Back keeps Primary held and does not emit Leave.
 	if !h.pointer(platform.PointerEvent{Phase: platform.PointerCancel, Button: platform.PointerButtonBack}) {
 		t.Fatal("back PointerCancel rejected")
 	}
-	if h.buttonBits != wpeModButton1 || !h.pointerInside {
-		t.Fatalf("back cancel disturbed primary: bits=%#x inside=%v", h.buttonBits, h.pointerInside)
+	if h.heldButtons != platform.PointerButtonsPrimary || !h.pointerInside {
+		t.Fatalf("back cancel disturbed primary: held=%#x inside=%v", h.heldButtons, h.pointerInside)
+	}
+	if moves[len(moves)-1].kind == wpeEventPointerLeave {
+		t.Fatalf("back cancel unexpectedly left view: moves=%+v", moves)
 	}
 
 	if !h.pointer(platform.PointerEvent{Phase: platform.PointerCancel, Button: platform.PointerButtonNone}) {
 		t.Fatal("whole-stream PointerCancel rejected")
 	}
-	if h.buttonBits != 0 || h.pointerInside {
-		t.Fatalf("cancel left state bits=%#x inside=%v", h.buttonBits, h.pointerInside)
+	if h.heldButtons != 0 || h.pointerInside {
+		t.Fatalf("cancel left state held=%#x inside=%v", h.heldButtons, h.pointerInside)
 	}
 	if n := len(moves); n == 0 || moves[n-1].kind != wpeEventPointerLeave || moves[n-1].mods != 0 {
 		t.Fatalf("cancel moves = %+v, want final PointerLeave with 0 mods", moves)
+	}
+
+	// Hovering with no held button: single-button cancel must not emit Leave.
+	moves = nil
+	if !h.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 12, Y: 22}) {
+		t.Fatal("hover move rejected")
+	}
+	if !h.pointer(platform.PointerEvent{Phase: platform.PointerCancel, Button: platform.PointerButtonBack}) {
+		t.Fatal("hover single-button cancel rejected")
+	}
+	if !h.pointerInside || moves[len(moves)-1].kind == wpeEventPointerLeave {
+		t.Fatalf("hover single-button cancel left view: inside=%v moves=%+v", h.pointerInside, moves)
+	}
+
+	// Whole-stream cancel clears pointerInside even when move callback is nil.
+	h.rt.wpeEventPointerMoveNew = nil
+	if !h.pointer(platform.PointerEvent{Phase: platform.PointerCancel, Button: platform.PointerButtonNone}) {
+		t.Fatal("nil-callback whole-stream cancel rejected")
+	}
+	if h.pointerInside || h.heldButtons != 0 {
+		t.Fatalf("nil-callback cancel left inside=%v held=%#x", h.pointerInside, h.heldButtons)
 	}
 }

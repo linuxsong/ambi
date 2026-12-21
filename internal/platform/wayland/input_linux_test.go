@@ -420,3 +420,56 @@ func TestWaylandButtonMappingAndChordButtonsMask(t *testing.T) {
 		}
 	}
 }
+
+func TestWaylandSharedPointerIDPerButtonClicksAndCaptionGrabCleanup(t *testing.T) {
+	h := &inputRecorder{}
+	w := &window{handler: h}
+	in := &input{p: &Platform{windows: map[uintptr]*window{5: w}}}
+	s1 := &inputSeat{input: in, proxy: 1, pointer: 1, pointed: w}
+	s2 := &inputSeat{input: in, proxy: 2, pointer: 2, pointed: w}
+
+	// Pointer IDs must be unique across seats sharing one connection.
+	id1 := s1.allocPointerID()
+	id2 := s2.allocPointerID()
+	if id1 == id2 || id1 <= 0 || id2 <= 0 {
+		t.Fatalf("seat pointer IDs collided or non-positive: id1=%d id2=%d", id1, id2)
+	}
+
+	// Chorded side button must not overwrite primary's click count on release.
+	s1.pointerEvent(3, []uintptr{1, 10, 0x110, 1})  // primary down (1)
+	s1.pointerEvent(3, []uintptr{2, 20, 0x110, 0})  // primary up (1)
+	s1.pointerEvent(3, []uintptr{3, 100, 0x110, 1}) // primary down (2)
+	s1.pointerEvent(3, []uintptr{4, 120, 0x113, 1}) // back down (1)
+	s1.pointerEvent(3, []uintptr{5, 130, 0x113, 0}) // back up (1)
+	s1.pointerEvent(3, []uintptr{6, 140, 0x110, 0}) // primary up (must still be 2)
+	if len(h.pointers) != 6 || h.pointers[5].Button != platform.PointerButtonPrimary || h.pointers[5].Clicks != 2 {
+		t.Fatalf("chorded primary up clicks = %+v, want Clicks=2", h.pointers)
+	}
+
+	// Concurrent directGrab: releasing primary clears captionGrabs[w] and calls pointerChrome.
+	h.pointers = nil
+	w.current.csd = true
+	w.pressSeat = s1.proxy
+	s1.captionGrabs = map[*window]*inputSeat{w: s1}
+	s1.pointerEvent(3, []uintptr{10, 200, 0x110, 1})
+	s1.captionGrabs[w] = s1
+	w.pressSeat = s1.proxy
+	s1.directGrab = &s1.touchPoint
+	s1.pointerEvent(3, []uintptr{11, 210, 0x110, 0})
+	if s1.captionGrabs[w] != nil || w.pressSeat != 0 {
+		t.Fatalf("directGrab primary release leaked caption grab=%v pressSeat=%d", s1.captionGrabs[w], w.pressSeat)
+	}
+	s1.directGrab = nil
+
+	// Concurrent directGrab on pointerLeave clears captionGrabs[w] and pressSeat before emitting cancel.
+	s1.pointerEvent(3, []uintptr{20, 300, 0x110, 1})
+	s1.captionGrabs[w] = s1
+	w.pressSeat = s1.proxy
+	s1.directGrab = &s1.touchPoint
+	h.pointers = nil
+	s1.pointerLeave()
+	if s1.captionGrabs[w] != nil || w.pressSeat != 0 || len(h.pointers) != 1 ||
+		h.pointers[0].Phase != platform.PointerCancel || h.pointers[0].Button != platform.PointerButtonNone {
+		t.Fatalf("directGrab pointerLeave grab=%v pressSeat=%d ptrs=%+v", s1.captionGrabs[w], w.pressSeat, h.pointers)
+	}
+}

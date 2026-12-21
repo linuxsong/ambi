@@ -762,7 +762,7 @@ func (w *window) finishHide() {
 	w.pendingReveal = false
 	w.linkFiring = false
 	w.cancelFrameTimer()
-	w.saveTitleBarMouseDown(0)
+	w.resetPointerState()
 	w.detachChildAttachmentsForHideOrTransition()
 	w.detachChildWindowFromParent()
 	if w.usesNativeSheet() {
@@ -1315,6 +1315,30 @@ func (w *window) resetCursorRects() {
 func (w *window) location(event objc.ID) nsPoint {
 	p := msgPoint(event, sel("locationInWindow"))
 	return msgConvPoint(w.view, sel("convertPoint:fromView:"), p, objc.ID(0))
+}
+
+// resetPointerState clears held button tracking, pending title-bar drag event,
+// and active IME mouse capture so hidden/blocked windows never retain stale state.
+func (w *window) resetPointerState() {
+	w.buttons = 0
+	w.saveTitleBarMouseDown(0)
+	w.ime.mouse = false
+}
+
+// cancelPointerStream resets local pointer state before notifying the handler
+// with a single whole-stream PointerCancel when any button was held.
+func (w *window) cancelPointerStream() {
+	hadButtons := w.buttons != 0
+	w.resetPointerState()
+	if hadButtons && w.live() && w.h != nil {
+		w.h.Pointer(platform.PointerEvent{
+			Phase:   platform.PointerCancel,
+			Type:    platform.PointerMouse,
+			Primary: true,
+			Button:  platform.PointerButtonNone,
+			Buttons: 0,
+		})
+	}
 }
 
 func (w *window) pointer(event objc.ID, phase platform.PointerPhase, button platform.PointerButton) {

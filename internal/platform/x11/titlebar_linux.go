@@ -434,6 +434,7 @@ func (w *window) showWindowMenu(x, y float32) {
 	// GTK sends the XI2 device ID and physical root coordinates. Use the
 	// client's master pointer when available. Mutter and KWin consume
 	// only the root coordinates.
+	w.resetPointerButtons()
 	p.x.ungrabPointer(p.dpy, 0)
 	w.sendWindowManagerMessage(p.atoms.gtkWindowMenu, [5]int64{int64(device), int64(rootX), int64(rootY)})
 }

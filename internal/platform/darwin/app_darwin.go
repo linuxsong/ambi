@@ -430,6 +430,12 @@ func (a *app) wakeOccludedWindows() {
 	}
 }
 
+func (a *app) cancelPointerStreams() {
+	for _, w := range slices.Collect(maps.Values(delegateWindows)) {
+		w.cancelPointerStream()
+	}
+}
+
 // Quit stops the event loop; Run returns afterwards. Safe from any goroutine.
 func (a *app) Quit() {
 	a.Post(func() {

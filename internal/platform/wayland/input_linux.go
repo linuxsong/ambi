@@ -19,11 +19,12 @@ func (s *inputSeat) doubleClickLimitMs() uint32 {
 
 // Each seat has its own focus, modifiers, pointer frame and key repeat.
 type input struct {
-	p            *Platform
-	x            *xkbLibrary
-	seats        map[uint32]*inputSeat
-	captionGrabs map[*window]*inputSeat
-	inputOrder   uint64
+	p             *Platform
+	x             *xkbLibrary
+	seats         map[uint32]*inputSeat
+	captionGrabs  map[*window]*inputSeat
+	inputOrder    uint64
+	nextPointerID int
 }
 
 type inputSeat struct {
@@ -40,11 +41,11 @@ type inputSeat struct {
 	trayLoss                 trayFocusLoss
 	xPos, yPos               float32
 	clicks                   int
+	downClicks               [platform.PointerButtonCount]int
 	ignoredButtons           platform.PointerButtons
 	pressedButtons           platform.PointerButtons // downs delivered to the handler, excluding compositor grabs
 	clickButton              platform.PointerButton
 	clickTime                uint32
-	nextPointerID            int
 	clickX, clickY           float32
 	scroll                   pointerScroll
 	keymap, state, compose   uintptr
@@ -236,15 +237,23 @@ func (s *inputSeat) pointerLeave() {
 		return
 	}
 	if s.directGrab != nil {
+		if owner := s.captionGrabs[w]; owner == s {
+			delete(s.captionGrabs, w)
+		}
 		cancel := platform.PointerEvent{
 			Phase:   platform.PointerCancel,
 			Type:    platform.PointerMouse,
 			Primary: true,
 			X:       s.xPos,
 			Y:       s.yPos,
+			Button:  platform.PointerButtonNone,
+			Buttons: 0,
 			Mods:    s.mods,
 		}
-		w.handler.Pointer(cancel)
+		w.pointerChrome(s.proxy, 0, cancel, platform.WindowRegionClient)
+		if !w.closed {
+			w.handler.Pointer(cancel)
+		}
 		return
 	}
 	if owner := s.captionGrabs[w]; owner != nil {
@@ -312,7 +321,12 @@ func (s *inputSeat) pointerEvent(op uint32, a []uintptr) {
 		if !ok {
 			return
 		}
+		idx, okIdx := button.Index()
+		if !okIdx {
+			return
+		}
 		phase := platform.PointerUp
+		clicks := max(s.downClicks[idx], 1)
 		if uint32(a[3]) != 0 {
 			phase = platform.PointerDown
 			dx, dy := s.xPos-s.clickX, s.yPos-s.clickY
@@ -322,8 +336,10 @@ func (s *inputSeat) pointerEvent(op uint32, a []uintptr) {
 				s.clicks = 1
 			}
 			s.clickButton, s.clickTime, s.clickX, s.clickY = button, uint32(a[1]), s.xPos, s.yPos
+			s.downClicks[idx] = s.clicks
+			clicks = s.clicks
 		}
-		s.dispatchPointer(uint32(a[0]), platform.PointerEvent{Phase: phase, Button: button, Clicks: s.clicks, Time: inputTime(uint32(a[1]))})
+		s.dispatchPointer(uint32(a[0]), platform.PointerEvent{Phase: phase, Button: button, Clicks: clicks, Time: inputTime(uint32(a[1]))})
 	case 4: // axis
 		if axis := uint32(a[1]); axis < 2 {
 			s.scroll.noteTime(uint32(a[0]))
@@ -396,7 +412,22 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 		e.Button = platform.PointerButtonNone
 	}
 	w.resumeInput()
+	if s.pointed != w || w.closed || w.handler == nil {
+		return
+	}
+	owner := s.captionGrabs[w]
+	endsCaptionGrab := (e.Phase == platform.PointerUp && e.Button == platform.PointerButtonPrimary) ||
+		(e.Phase == platform.PointerCancel && (e.Button == platform.PointerButtonPrimary || e.Button == platform.PointerButtonNone))
 	if releaseOrCancelHeld && s.directGrab != nil {
+		if owner == s && endsCaptionGrab {
+			delete(s.captionGrabs, w)
+		}
+		if endsCaptionGrab {
+			w.pointerChrome(s.proxy, serial, e, platform.WindowRegionClient)
+			if s.pointed != w || w.closed || w.handler == nil {
+				return
+			}
+		}
 		s.pressedButtons &^= bit
 		s.mouseDown = s.pressedButtons != 0
 		e.Buttons = s.pressedButtons
@@ -405,7 +436,6 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 	}
 	// The UI represents one active caption drag per window. Keep that drag
 	// on its triggering seat until release, including the threshold motion.
-	owner := s.captionGrabs[w]
 	if e.Phase == platform.PointerUp && s.ignoredButtons&bit != 0 {
 		s.ignoredButtons &^= bit
 		return
@@ -434,7 +464,7 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 		}
 		s.captionGrabs[w] = s
 	}
-	if owner == s && e.Phase == platform.PointerUp && e.Button == platform.PointerButtonPrimary {
+	if owner == s && endsCaptionGrab {
 		delete(s.captionGrabs, w)
 	}
 	if s.pointed == w {

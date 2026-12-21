@@ -264,7 +264,6 @@ const (
 	wmNCRButtonDblClk             = 0x00a6
 	wmNCMButtonDown               = 0x00a7
 	wmNCXButtonDown               = 0x00ab
-	wmNCXButtonUp                 = 0x00ac
 	wmKeyDown                     = 0x0100
 	wmKeyUp                       = 0x0101
 	wmChar                        = 0x0102

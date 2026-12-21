@@ -51,8 +51,8 @@ func (s *inputSeat) touchCapabilities(enabled bool) {
 }
 
 func (s *inputSeat) allocPointerID() int {
-	s.nextPointerID++
-	return s.nextPointerID
+	s.input.nextPointerID++
+	return s.input.nextPointerID
 }
 
 func (s *inputSeat) touchEvent(op uint32, a []uintptr) {

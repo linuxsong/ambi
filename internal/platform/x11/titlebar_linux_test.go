@@ -532,3 +532,61 @@ func TestBeginMoveClearsPrimaryButtonMask(t *testing.T) {
 		t.Fatalf("post-BeginMove motion carried stale primary mask: %+v", h.pointers)
 	}
 }
+
+func TestX11ResetPointerButtonsAndGrabLeaveCancel(t *testing.T) {
+	h := &recorder{}
+	p := &plat{
+		dpy:   1,
+		root:  2,
+		scale: 1,
+		x: &xlibAPI{
+			ungrabPointer:        func(uintptr, uint64) int32 { return 1 },
+			translateCoordinates: func(uintptr, uint64, uint64, int32, int32, *int32, *int32, *uint64) int32 { return 1 },
+			sendEvent:            func(uintptr, uint64, int32, int64, *xEvent) int32 { return 1 },
+			flush:                func(uintptr) int32 { return 1 },
+		},
+	}
+	w := &window{
+		p:          p,
+		h:          h,
+		id:         10,
+		buttons:    platform.PointerButtonsPrimary | platform.PointerButtonsBack,
+		decoration: &windowDecoration{primaryHeld: true, windowMenu: true},
+	}
+
+	// Normal LeaveNotify while dragging out of the window must preserve held mask and skip Cancel.
+	var normalLeave xEvent
+	nl := eventAs[xCrossingEvent](&normalLeave)
+	nl.Type, nl.Window, nl.Detail, nl.Mode = evLeaveNotify, w.id, notifyNormal, notifyNormal
+	w.handle(&normalLeave)
+	if w.buttons != (platform.PointerButtonsPrimary|platform.PointerButtonsBack) || len(h.pointers) != 1 || h.pointers[0].Phase != platform.PointerLeave {
+		t.Fatalf("normal leave mutated buttons=%#x ptrs=%+v", w.buttons, h.pointers)
+	}
+
+	// Grab LeaveNotify clears buttons and emits whole-stream PointerCancel followed by PointerLeave(Buttons: 0).
+	h.pointers = nil
+	var grabLeave xEvent
+	gl := eventAs[xCrossingEvent](&grabLeave)
+	gl.Type, gl.Window, gl.Detail, gl.Mode = evLeaveNotify, w.id, notifyNormal, notifyGrab
+	w.handle(&grabLeave)
+	if w.buttons != 0 || w.decoration.primaryHeld || len(h.pointers) != 2 ||
+		h.pointers[0].Phase != platform.PointerCancel || h.pointers[0].Button != platform.PointerButtonNone || h.pointers[0].Buttons != 0 ||
+		h.pointers[1].Phase != platform.PointerLeave || h.pointers[1].Buttons != 0 {
+		t.Fatalf("grab leave buttons=%#x primaryHeld=%v ptrs=%+v", w.buttons, w.decoration.primaryHeld, h.pointers)
+	}
+
+	// SetModalBlocked(true) and showWindowMenu both clear held buttons and primaryHeld.
+	w.buttons = platform.PointerButtonsSecondary
+	w.decoration.primaryHeld = true
+	w.SetModalBlocked(true)
+	if w.buttons != 0 || w.decoration.primaryHeld {
+		t.Fatalf("SetModalBlocked(true) retained buttons=%#x primaryHeld=%v", w.buttons, w.decoration.primaryHeld)
+	}
+	w.SetModalBlocked(false)
+	w.buttons = platform.PointerButtonsPrimary
+	w.decoration.primaryHeld = true
+	w.showWindowMenu(10, 10)
+	if w.buttons != 0 || w.decoration.primaryHeld {
+		t.Fatalf("showWindowMenu retained buttons=%#x primaryHeld=%v", w.buttons, w.decoration.primaryHeld)
+	}
+}

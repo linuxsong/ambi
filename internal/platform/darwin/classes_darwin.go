@@ -560,6 +560,13 @@ func appDelegateMethods() []objc.MethodDef {
 				a.checkSystemPreferencesChanged()
 			}
 		}},
+		{Cmd: sel("applicationWillResignActive:"), Fn: func(objc.ID, objc.SEL, objc.ID) {
+			if a := mainApp(); a != nil {
+				a.enterCallback()
+				defer a.leaveCallback()
+				a.cancelPointerStreams()
+			}
+		}},
 		{Cmd: sel("activeSpaceDidChange:"), Fn: func(objc.ID, objc.SEL, objc.ID) {
 			platform.NoteExternalEvent(platform.ExternalEventVisibility)
 			if a := theApp; a != nil {

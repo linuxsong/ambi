@@ -1547,6 +1547,17 @@ func (w *window) fitOversizedNormalToFrame() {
 	w.h.Resized(lw, lh, s)
 }
 
+// resetPointerButtons clears the held button mask and primary decoration drag
+// flag, returning the mask that was held before the reset.
+func (w *window) resetPointerButtons() platform.PointerButtons {
+	held := w.buttons
+	w.buttons = 0
+	if d := w.decoration; d != nil {
+		d.primaryHeld = false
+	}
+	return held
+}
+
 func (w *window) handle(ev *xEvent) {
 	p := w.p
 	switch ev.any().Type {
@@ -1581,15 +1592,34 @@ func (w *window) handle(ev *xEvent) {
 		e := eventAs[xCrossingEvent](ev)
 		if e.Detail != notifyInferior {
 			w.setResizeCursor(0)
+			x, y := w.logical(e.X), w.logical(e.Y)
+			mods := modifiersFromState(e.State)
+			at := inputTime(e.Time)
+			if e.Mode == notifyGrab && w.resetPointerButtons() != 0 {
+				w.h.Pointer(platform.PointerEvent{
+					Phase:   platform.PointerCancel,
+					Type:    platform.PointerMouse,
+					Primary: true,
+					X:       x,
+					Y:       y,
+					Button:  platform.PointerButtonNone,
+					Buttons: 0,
+					Mods:    mods,
+					Time:    at,
+				})
+				if w.closed {
+					return
+				}
+			}
 			w.h.Pointer(platform.PointerEvent{
 				Phase:   platform.PointerLeave,
 				Type:    platform.PointerMouse,
 				Primary: true,
-				X:       w.logical(e.X),
-				Y:       w.logical(e.Y),
+				X:       x,
+				Y:       y,
 				Buttons: w.buttons,
-				Mods:    modifiersFromState(e.State),
-				Time:    inputTime(e.Time),
+				Mods:    mods,
+				Time:    at,
 			})
 		}
 	case evFocusIn, evFocusOut:
@@ -1658,11 +1688,10 @@ func (w *window) handle(ev *xEvent) {
 			p.xi.endWindowGestures(w)
 		}
 		w.syncAccessibilityFocus()
+		w.resetPointerButtons()
 		if d := w.decoration; d != nil {
-			d.primaryHeld = false
 			d.moveResize = false
 		}
-		w.buttons = 0
 		w.setResizeCursor(0)
 		w.noteOcclusionTransition(wasOccluded)
 	case evVisibilityNotify:

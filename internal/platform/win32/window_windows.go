@@ -866,7 +866,7 @@ func win32PointerButton(m uint32, wParam uintptr) (platform.PointerButton, bool)
 		return platform.PointerButtonSecondary, true
 	case wmMButtonDown, wmMButtonUp:
 		return platform.PointerButtonMiddle, true
-	case wmXButtonDown, wmXButtonUp, wmNCXButtonDown, wmNCXButtonUp:
+	case wmXButtonDown, wmXButtonUp:
 		switch uint16((wParam >> 16) & 0xffff) {
 		case xbutton1:
 			return platform.PointerButtonBack, true

@@ -85,6 +85,21 @@ func ButtonModifierBit(b platform.PointerButton) uint32 {
 	}
 }
 
+// ButtonModifierMask derives the WPEModifiers pointer-button mask bits from held.
+func ButtonModifierMask(held platform.PointerButtons) uint32 {
+	var out uint32
+	if held.Has(platform.PointerButtonPrimary) {
+		out |= wpeModButton1
+	}
+	if held.Has(platform.PointerButtonMiddle) {
+		out |= wpeModButton2
+	}
+	if held.Has(platform.PointerButtonSecondary) {
+		out |= wpeModButton3
+	}
+	return out
+}
+
 // MapModifiers converts platform.Modifiers and held WPE pointer button bits into WPEModifiers.
 func MapModifiers(mods platform.Modifiers, buttonBits uint32) uint32 {
 	var out uint32

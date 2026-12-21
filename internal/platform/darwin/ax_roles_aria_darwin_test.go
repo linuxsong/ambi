@@ -146,7 +146,9 @@ func TestGUIAXExistingRoleFixesAndNaming(t *testing.T) {
 			post(el, name)
 		}
 
-		sharedRow := &platform.AXNode{ID: "shared-row", Role: "row", Label: "Shared", Checked: -1}
+		sharedCell := &platform.AXNode{ID: "shared-row/cell", Role: "cell", Label: "SCell", Checked: -1}
+		sharedRow := &platform.AXNode{ID: "shared-row", Role: "row", Label: "Shared", Checked: -1, Children: []*platform.AXNode{sharedCell}}
+		closed, open := false, true
 		tree := &platform.AXNode{
 			Role: "window", Checked: -1,
 			Children: []*platform.AXNode{
@@ -176,9 +178,15 @@ func TestGUIAXExistingRoleFixesAndNaming(t *testing.T) {
 				}},
 				{ID: "tg", Role: "treegrid", Label: "TG", Count: new(9), Checked: -1, Children: []*platform.AXNode{
 					{ID: "tg/list", Role: "list", Checked: -1, Children: []*platform.AXNode{
-						{ID: "tg/row", Role: "row", Label: "TGRow", Checked: -1},
+						{ID: "tg/row", Role: "row", Label: "TGRow", Expanded: &closed, Checked: -1},
 					}},
 				}},
+				{ID: "tabs", Role: "tablist", Label: "Sections", Checked: -1, Children: []*platform.AXNode{
+					{ID: "tabs/a", Role: "tab", Label: "A", Selected: true, Checked: -1, Actions: []string{"press"}},
+					{ID: "tabs/add", Role: "button", Label: "Add", Checked: -1, Actions: []string{"press"}},
+					{ID: "tabs/b", Role: "tab", Label: "B", Selected: false, Checked: -1, Actions: []string{"press"}},
+				}},
+				{ID: "chk-clear", Role: "checkbox", Label: "Opt", Checked: 1, Actions: []string{"toggle"}},
 			},
 		}
 		publishAXNow(w, tree)
@@ -246,12 +254,28 @@ func TestGUIAXExistingRoleFixesAndNaming(t *testing.T) {
 		if got := goString(send(w.ax.nodes[axKey{id: "tg/row"}].el, "accessibilitySubrole")); got != "AXOutlineRow" {
 			t.Errorf("tg/row subrole = %q, want AXOutlineRow", got)
 		}
-		if got := goString(send(w.ax.nodes[axKey{id: "shared-row"}].el, "accessibilitySubrole")); got != "AXTableRow" {
+		if sendBool(w.ax.nodes[axKey{id: "tg/row"}].el, "isAccessibilityDisclosed") {
+			t.Errorf("collapsed tg/row isAccessibilityDisclosed = true, want false")
+		}
+		tabsEl := w.ax.nodes[axKey{id: "tabs"}].el
+		wantTabs := []objc.ID{w.ax.nodes[axKey{id: "tabs/a"}].el, w.ax.nodes[axKey{id: "tabs/b"}].el}
+		if gotTabs := axArray(send(tabsEl, "accessibilityTabs")); !slices.Equal(gotTabs, wantTabs) {
+			t.Errorf("tablist AXTabs = %v, want %v", gotTabs, wantTabs)
+		}
+		oldSharedRowEl := w.ax.nodes[axKey{id: "shared-row"}].el
+		if got := goString(send(oldSharedRowEl, "accessibilitySubrole")); got != "AXTableRow" {
 			t.Errorf("shared-row in table subrole = %q, want AXTableRow", got)
 		}
+		if axNumberValue("NaN") != 0 || axNumberValue("Inf") != 0 || axNumberValue("-Inf") != 0 {
+			t.Errorf("axNumberValue must reject NaN/Inf")
+		}
+		if _, _, v := resolveAXNameAndValue(&platform.AXNode{Role: "textfield", Secure: true, Value: "pw"}); v != "" {
+			t.Errorf("secure resolveAXNameAndValue leaked %q", v)
+		}
 
-		// Move shared-row pointer into treegrid, toggle tab-off, demote h2 to level 0,
-		// and republish doc-list to confirm sentinel 99 on doc-list and h2 survives.
+		// Move shared-row pointer into treegrid (preserving its child cell),
+		// expand tg/row, clear chk-clear Checked, toggle tab-off, demote h2,
+		// and republish doc-list to confirm sentinels survive.
 		notes = nil
 		docList2 := *tree.Children[8]
 		docList2.Count = new(8)
@@ -262,13 +286,20 @@ func TestGUIAXExistingRoleFixesAndNaming(t *testing.T) {
 		tbl2 := *tree.Children[10]
 		tbl2.Children = tbl2.Children[:1]
 		tg2 := *tree.Children[11]
-		tg2.Children = append(slices.Clone(tg2.Children), sharedRow)
+		tgList2 := *tg2.Children[0]
+		tgRowOpen := *tgList2.Children[0]
+		tgRowOpen.Expanded = &open
+		tgList2.Children = []*platform.AXNode{&tgRowOpen}
+		tg2.Children = []*platform.AXNode{&tgList2, sharedRow}
+		chkCleared := *tree.Children[13]
+		chkCleared.Checked = -1
 		nextChildren := slices.Clone(tree.Children)
 		nextChildren[1] = &tabNowOn
 		nextChildren[3] = &h2Zero
 		nextChildren[8] = &docList2
 		nextChildren[10] = &tbl2
 		nextChildren[11] = &tg2
+		nextChildren[13] = &chkCleared
 		tree2 := &platform.AXNode{Role: "window", Checked: -1, Children: nextChildren}
 		publishAXNow(w, tree2)
 		checkAXElements(t, w, tree2)
@@ -285,11 +316,47 @@ func TestGUIAXExistingRoleFixesAndNaming(t *testing.T) {
 		if got := int(send(docList, "accessibilityRowCount")); got != 99 {
 			t.Errorf("doc-list AXRowCount sentinel overwritten: %d", got)
 		}
-		if got := goString(send(w.ax.nodes[axKey{id: "shared-row"}].el, "accessibilitySubrole")); got != "AXOutlineRow" {
-			t.Errorf("moved shared-row subrole = %q, want AXOutlineRow", got)
+		newSharedRowEl := w.ax.nodes[axKey{id: "shared-row"}].el
+		if goString(send(newSharedRowEl, "accessibilitySubrole")) != "AXOutlineRow" {
+			t.Errorf("moved shared-row subrole = %q, want AXOutlineRow", goString(send(newSharedRowEl, "accessibilitySubrole")))
+		}
+		if newSharedRowEl == oldSharedRowEl {
+			t.Errorf("rebuilt shared-row reused retired pointer %#x within same publish", newSharedRowEl)
+		}
+		cellEl := w.ax.nodes[axKey{id: "shared-row/cell"}].el
+		if kids := axArray(send(newSharedRowEl, "accessibilityChildren")); !slices.Equal(kids, []objc.ID{cellEl}) {
+			t.Errorf("moved shared-row lost AXChildren: got %v, want [%#x]", kids, cellEl)
+		}
+		if parent := send(cellEl, "accessibilityParent"); parent != newSharedRowEl {
+			t.Errorf("moved shared-row/cell parent = %#x, want %#x", parent, newSharedRowEl)
+		}
+		if !sendBool(w.ax.nodes[axKey{id: "tg/row"}].el, "isAccessibilityDisclosed") {
+			t.Errorf("expanded tg/row isAccessibilityDisclosed = false, want true")
+		}
+		if sendBool(w.ax.nodes[axKey{id: "tg/row"}].el, "isAccessibilityExpanded") {
+			t.Errorf("treegrid AXOutlineRow unexpectedly set AXExpanded instead of AXDisclosed")
+		}
+		if v := send(w.ax.nodes[axKey{id: "chk-clear"}].el, "accessibilityValue"); v != 0 {
+			t.Errorf("checkbox that lost Checked retained AXValue %#x", v)
 		}
 		if !slices.Contains(notes, "tab-off:AXValueChanged") {
 			t.Errorf("expected tab-off:AXValueChanged, got %v", notes)
+		}
+
+		// Rebuild clears prior ranged/value/selectedChildren state instead of leaking it.
+		rangedList := &platform.AXNode{
+			ID: "morph", Role: "list", Label: "Morph", Min: new(0.0), Max: new(10.0), Value: "7", Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "morph/0", Role: "row", Label: "R0", Selected: true, Checked: -1},
+			},
+		}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{rangedList}})
+		rebuilt := &platform.AXNode{ID: "morph", Role: "group", Label: "PlainMorph", Checked: -1}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{rebuilt}})
+		morphInfo := w.ax.nodes[axKey{id: "morph"}]
+		if morphInfo.selectedChildren || morphInfo.ranged || send(morphInfo.el, "accessibilityValue") != 0 {
+			t.Errorf("rebuilt element leaked prior prev state: ranged=%v selChildren=%v value=%#x",
+				morphInfo.ranged, morphInfo.selectedChildren, send(morphInfo.el, "accessibilityValue"))
 		}
 	})
 }
@@ -399,18 +466,72 @@ func TestGUIAXBaseExtAttrsAndConcurrency(t *testing.T) {
 			}
 		}
 
-		// Drop all extension attrs on a non-actionable node and verify deregistration.
+		// Drop all extension attrs on a non-actionable node and verify deregistration
+		// plus nil clearing of string attributes and direct AXElementBusy == @NO.
 		cleared := &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
-			{ID: "ext", Role: "button", Label: "Apply", Checked: -1},
+			{ID: "ext", Role: "button", Label: "", Checked: -1},
 			{ID: "plain", Role: "group", Label: "Plain", Checked: -1},
 		}}
 		publishAXNow(w, cleared)
 		if w.ax.nodes[axKey{id: "ext"}].inRegistry {
 			t.Errorf("cleared non-actionable node stayed in axRegistry")
 		}
+		if send(extEl, "accessibilityTitle") != 0 {
+			t.Errorf("cleared title was not set to nil")
+		}
+		if send(extEl, "accessibilityValueDescription") != 0 {
+			t.Errorf("cleared value description was not set to nil")
+		}
+		if busyVal := send(extEl, "accessibilityAttributeValue:", nsString("AXElementBusy")); busyVal == 0 || sendBool(busyVal, "boolValue") {
+			t.Errorf("cleared AXElementBusy = %#x, want NSNumber(false)", busyVal)
+		}
+		if busyPlain := send(plainEl, "accessibilityAttributeValue:", nsString("AXElementBusy")); busyPlain == 0 || sendBool(busyPlain, "boolValue") {
+			t.Errorf("unregistered plain AXElementBusy = %#x, want NSNumber(false)", busyPlain)
+		}
+
+		// Clearing description/help/placeholder returns nil instead of "".
+		metaNode := &platform.AXNode{ID: "meta", Role: "textfield", Label: "Name", Description: "Help", Placeholder: "Hint", Checked: -1}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{metaNode}})
+		metaEl := w.ax.nodes[axKey{id: "meta"}].el
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			{ID: "meta", Role: "textfield", Checked: -1},
+		}})
+		for _, selName := range []string{"accessibilityLabel", "accessibilityHelp", "accessibilityPlaceholderValue"} {
+			if got := send(metaEl, selName); got != 0 {
+				t.Errorf("cleared %s = %#x, want nil", selName, got)
+			}
+		}
+
+		// In-place text updates inside nested descendants of an active live region
+		// must trigger AXLiveRegionChanged; pure geometry moves must not.
+		liveTree := func(text string, x float32) *platform.AXNode {
+			return &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+				{ID: "live", Role: "status", Live: "polite", Checked: -1, Children: []*platform.AXNode{
+					{ID: "live/wrap", Role: "group", Checked: -1, Children: []*platform.AXNode{
+						{ID: "live/msg", Role: "statictext", Label: text, X: x, Y: 0, W: 100, H: 20, Checked: -1},
+					}},
+				}},
+			}}
+		}
+		notes = nil
+		publishAXNow(w, liveTree("Connecting", 0))
+		if !slices.Contains(notes, "live:AXLiveRegionCreated") {
+			t.Errorf("expected live:AXLiveRegionCreated, got %v", notes)
+		}
+		notes = nil
+		publishAXNow(w, liveTree("Connected", 0))
+		if !slices.Contains(notes, "live:AXLiveRegionChanged") {
+			t.Errorf("expected live:AXLiveRegionChanged on nested statictext update, got %v", notes)
+		}
+		notes = nil
+		publishAXNow(w, liveTree("Connected", 24))
+		if slices.Contains(notes, "live:AXLiveRegionChanged") {
+			t.Errorf("geometry-only move triggered spurious AXLiveRegionChanged: %v", notes)
+		}
 	})
 
-	// Concurrent off-main attribute reads while the main thread republishes and clears.
+	// Concurrent off-main Go registry/ARIA reads while the main thread updates
+	// only registry snapshots (avoiding concurrent writes to non-atomic AppKit ivars).
 	onMain(t, func() {
 		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
 			{ID: "ext", Role: "button", Label: "Race", Busy: true, Live: "polite", HasPopup: "dialog", Checked: -1},
@@ -430,22 +551,25 @@ func TestGUIAXBaseExtAttrsAndConcurrency(t *testing.T) {
 				return
 			default:
 				withPool(func() {
-					_ = axStringArray(send(extEl, "accessibilityAttributeNames"))
+					if r, ok := axLookup(extEl); ok {
+						_, _ = lookupAXExtAttr("AXARIALive", r.ext)
+						_, _ = lookupAXExtAttr("AXPopupValue", r.ext)
+					}
 					_ = send(extEl, "accessibilityAttributeValue:", nsString("AXElementBusy"))
 					_ = send(extEl, "accessibilityAttributeValue:", nsString("AXARIALive"))
 					_ = send(extEl, "accessibilityAttributeValue:", nsString("AXPopupValue"))
-					_ = axStringArray(send(plainEl, "accessibilityAttributeNames"))
-					_ = send(plainEl, "accessibilityAttributeValue:", nsString("AXTitle"))
+					_ = send(plainEl, "accessibilityAttributeValue:", nsString("AXElementBusy"))
 				})
 			}
 		}
 	})
 	for i := range 20 {
 		onMain(t, func() {
-			publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
-				{ID: "ext", Role: "button", Label: "Race", Busy: i%2 == 0, Invalid: i%3 == 0, Live: "polite", HasPopup: "dialog", Checked: -1},
-				{ID: "plain", Role: "group", Label: "Plain", Checked: -1},
-			}})
+			spec := resolveAXSpec(&platform.AXNode{
+				ID: "ext", Role: "button", Label: "Race",
+				Busy: i%2 == 0, Invalid: i%3 == 0, Live: "polite", HasPopup: "dialog", Checked: -1,
+			}, axCtxNone)
+			syncAXRegistry(w, extEl, &platform.AXNode{ID: "ext", Role: "button"}, spec, true, true)
 		})
 	}
 	close(stop)
@@ -541,6 +665,29 @@ func TestGUIAXScrollViewportClip(t *testing.T) {
 		if lf := w.ax.nodes[axKey{id: "inner-leaf"}]; lf.w != 0 || lf.h != 0 {
 			t.Errorf("nested offscreen leaf rect = (%g,%g,%g,%g), want empty", lf.x, lf.y, lf.w, lf.h)
 		}
+
+		// Partially overlapping nested scrollers intersect both viewports precisely.
+		partialLeaf := &platform.AXNode{ID: "partial-nested", Role: "button", Label: "PartNested", X: 10, Y: 100, W: 80, H: 40, Checked: -1, Actions: []string{"press"}}
+		innerPart := &platform.AXNode{
+			ID: "inner-part", Role: "scrollarea", Scroller: true,
+			X: 0, Y: 50, W: 150, H: 100, ShiftY: -20, Checked: -1,
+			Children: []*platform.AXNode{partialLeaf},
+		}
+		outerPart := &platform.AXNode{
+			ID: "outer-part", Role: "scrollarea", Scroller: true,
+			X: 0, Y: 0, W: 200, H: 100, Checked: -1,
+			Children: []*platform.AXNode{innerPart},
+		}
+		publishAXNow(w, &platform.AXNode{Role: "window", W: 320, H: 300, Checked: -1, Children: []*platform.AXNode{outerPart}})
+		if lf := w.ax.nodes[axKey{id: "partial-nested"}]; lf.x != 10 || lf.y != 80 || lf.w != 80 || lf.h != 20 {
+			t.Errorf("partial nested leaf rect = (%g,%g,%g,%g), want (10,80,80,20)", lf.x, lf.y, lf.w, lf.h)
+		}
+		if id := hitID(20, 90); id != "partial-nested" {
+			t.Errorf("hit inside partial nested visible rect = %q, want partial-nested", id)
+		}
+		if id := hitID(20, 110); id != "" {
+			t.Errorf("hit outside outer viewport returned %q, want empty", id)
+		}
 	})
 }
 
@@ -562,7 +709,7 @@ func TestGUIAXActiveDescendantResolution(t *testing.T) {
 
 		opt1 := &platform.AXNode{ID: "opt1", Role: "option", Label: "One", Checked: -1, Actions: []string{"press"}}
 		opt2 := &platform.AXNode{ID: "opt2", Role: "option", Label: "Two", Checked: -1, Actions: []string{"press"}}
-		opt3 := &platform.AXNode{ID: "opt3", Role: "option", Label: "Three", Checked: -1, Actions: []string{"press"}}
+		opt3 := &platform.AXNode{ID: "opt3", Role: "option", Label: "Three", Checked: -1} // non-actionable
 		trig := &platform.AXNode{
 			ID: "trig", Role: "combobox", Label: "Pick", Focused: true,
 			ActiveDescendantID: "opt2", Checked: -1, Actions: []string{"focus"},
@@ -571,8 +718,15 @@ func TestGUIAXActiveDescendantResolution(t *testing.T) {
 		popup := &platform.AXNode{ID: "popup", Role: "listbox", Label: "Options", Checked: -1, Children: []*platform.AXNode{opt1, opt2, opt3}}
 
 		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{trig, sidebar, popup}})
-		if got := send(w.view, "accessibilityFocusedUIElement"); got != w.ax.nodes[axKey{id: "opt2"}].el {
+		trigEl := w.ax.nodes[axKey{id: "trig"}].el
+		opt2El := w.ax.nodes[axKey{id: "opt2"}].el
+		opt3El := w.ax.nodes[axKey{id: "opt3"}].el
+		if got := send(w.view, "accessibilityFocusedUIElement"); got != opt2El {
 			t.Errorf("initial active descendant focus mismatch: got %#x, want opt2", got)
+		}
+		if sendBool(trigEl, "isAccessibilityFocused") || !sendBool(opt2El, "isAccessibilityFocused") {
+			t.Errorf("isAccessibilityFocused mismatch: trig=%v opt2=%v, want false/true",
+				sendBool(trigEl, "isAccessibilityFocused"), sendBool(opt2El, "isAccessibilityFocused"))
 		}
 		if !slices.Contains(notes, "opt2") {
 			t.Errorf("expected AXFocusedUIElementChanged on opt2, got %v", notes)
@@ -582,34 +736,74 @@ func TestGUIAXActiveDescendantResolution(t *testing.T) {
 		notes = nil
 		sidebar2 := &platform.AXNode{ID: "side", Role: "statictext", Label: "B", Checked: -1}
 		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{trig, sidebar2, popup}})
-		if got := send(w.view, "accessibilityFocusedUIElement"); got != w.ax.nodes[axKey{id: "opt2"}].el {
+		if got := send(w.view, "accessibilityFocusedUIElement"); got != opt2El {
 			t.Errorf("incremental update lost active descendant focus: got %#x", got)
+		}
+		if sendBool(trigEl, "isAccessibilityFocused") || !sendBool(opt2El, "isAccessibilityFocused") {
+			t.Errorf("incremental update broke AXFocused flags: trig=%v opt2=%v",
+				sendBool(trigEl, "isAccessibilityFocused"), sendBool(opt2El, "isAccessibilityFocused"))
 		}
 		if len(notes) != 0 {
 			t.Errorf("unrelated update emitted spurious focus changes: %v", notes)
 		}
 
-		// Switching ActiveDescendantID moves focus to opt3.
+		// Switching ActiveDescendantID to a non-actionable option updates AppKit AXFocused.
 		notes = nil
 		trig3 := *trig
 		trig3.ActiveDescendantID = "opt3"
 		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{&trig3, sidebar2, popup}})
-		if got := send(w.view, "accessibilityFocusedUIElement"); got != w.ax.nodes[axKey{id: "opt3"}].el {
+		if got := send(w.view, "accessibilityFocusedUIElement"); got != opt3El {
 			t.Errorf("switched focus mismatch: got %#x, want opt3", got)
+		}
+		if sendBool(opt2El, "isAccessibilityFocused") || !sendBool(opt3El, "isAccessibilityFocused") || sendBool(trigEl, "isAccessibilityFocused") {
+			t.Errorf("switch AXFocused flags mismatch: trig=%v opt2=%v opt3=%v",
+				sendBool(trigEl, "isAccessibilityFocused"), sendBool(opt2El, "isAccessibilityFocused"), sendBool(opt3El, "isAccessibilityFocused"))
 		}
 		if !slices.Equal(notes, []string{"opt3"}) {
 			t.Errorf("focus notes after switch = %v, want [opt3]", notes)
 		}
 
-		// Removing the target falls back cleanly to trig.
+		// Removing the target falls back cleanly to trig and clears opt3's AXFocused.
 		notes = nil
 		popupShort := &platform.AXNode{ID: "popup", Role: "listbox", Label: "Options", Checked: -1, Children: []*platform.AXNode{opt1, opt2}}
 		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{&trig3, sidebar2, popupShort}})
-		if got := send(w.view, "accessibilityFocusedUIElement"); got != w.ax.nodes[axKey{id: "trig"}].el {
+		if got := send(w.view, "accessibilityFocusedUIElement"); got != trigEl {
 			t.Errorf("fallback focus after removing target mismatch: got %#x, want trig", got)
+		}
+		if !sendBool(trigEl, "isAccessibilityFocused") {
+			t.Errorf("fallback trig isAccessibilityFocused = false, want true")
 		}
 		if !slices.Equal(notes, []string{"trig"}) {
 			t.Errorf("focus notes after fallback = %v, want [trig]", notes)
+		}
+
+		// Re-aim ActiveDescendantID at opt2, then clear ActiveDescendantID to return focus to trig.
+		notes = nil
+		trig2 := *trig
+		trig2.ActiveDescendantID = "opt2"
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{&trig2, sidebar2, popupShort}})
+		if !sendBool(opt2El, "isAccessibilityFocused") || sendBool(trigEl, "isAccessibilityFocused") {
+			t.Errorf("re-aimed AXFocused mismatch: trig=%v opt2=%v", sendBool(trigEl, "isAccessibilityFocused"), sendBool(opt2El, "isAccessibilityFocused"))
+		}
+		notes = nil
+		trigClear := *trig
+		trigClear.ActiveDescendantID = ""
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{&trigClear, sidebar2, popupShort}})
+		if got := send(w.view, "accessibilityFocusedUIElement"); got != trigEl || !sendBool(trigEl, "isAccessibilityFocused") || sendBool(opt2El, "isAccessibilityFocused") {
+			t.Errorf("clearing ActiveDescendantID failed: focused=%#x trig=%v opt2=%v",
+				got, sendBool(trigEl, "isAccessibilityFocused"), sendBool(opt2El, "isAccessibilityFocused"))
+		}
+		if !slices.Equal(notes, []string{"trig"}) {
+			t.Errorf("focus notes after clearing ActiveDescendantID = %v, want [trig]", notes)
+		}
+
+		// Losing semantic focus clears AXFocused everywhere.
+		trigBlur := trigClear
+		trigBlur.Focused = false
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{&trigBlur, sidebar2, popupShort}})
+		if got := w.axFocused(); got != 0 || sendBool(trigEl, "isAccessibilityFocused") || sendBool(opt2El, "isAccessibilityFocused") {
+			t.Errorf("blur left focus set: axFocused=%#x trig=%v opt2=%v",
+				got, sendBool(trigEl, "isAccessibilityFocused"), sendBool(opt2El, "isAccessibilityFocused"))
 		}
 	})
 }
@@ -665,8 +859,14 @@ func TestGUIAXRolesAndARIACrossProcess(t *testing.T) {
 				X: 10, Y: 40, W: 120, H: 24, Checked: -1,
 			},
 			&platform.AXNode{
-				ID: "xp-tab", Role: "tab", Label: "Details", Selected: true,
-				X: 10, Y: 70, W: 80, H: 24, Checked: -1, Actions: []string{"press"},
+				ID: "xp-tablist", Role: "tablist", Label: "Tabs",
+				X: 10, Y: 70, W: 160, H: 24, Checked: -1,
+				Children: []*platform.AXNode{
+					{
+						ID: "xp-tab", Role: "tab", Label: "Details", Selected: true,
+						X: 10, Y: 70, W: 80, H: 24, Checked: -1, Actions: []string{"press"},
+					},
+				},
 			},
 			&platform.AXNode{
 				ID: "xp-slider", Role: "slider", Label: "Gain", Value: "5", ValueText: "5 dB",
@@ -903,6 +1103,10 @@ func TestAXRolesARIAClientProcess(t *testing.T) {
 	if got := int64(send(attr(byID["xp-tab"], "AXValue"), "integerValue")); got != 1 {
 		t.Errorf("xp-tab AXValue = %d, want 1", got)
 	}
+	tabListTabs := axArray(attr(byID["xp-tablist"], "AXTabs"))
+	if len(tabListTabs) != 1 || goString(attr(tabListTabs[0], "AXIdentifier")) != "xp-tab" {
+		t.Errorf("xp-tablist AXTabs = %v, want [xp-tab]", tabListTabs)
+	}
 	if got := goString(attr(byID["r-toolbar"], "AXOrientation")); got != "AXHorizontalOrientation" {
 		t.Errorf("r-toolbar AXOrientation = %q, want AXHorizontalOrientation", got)
 	}
@@ -981,9 +1185,15 @@ func TestAXRolesARIAClientProcess(t *testing.T) {
 		t.Errorf("xp-partial IPC AXSize = %+v, want height ~20", partSize)
 	}
 
-	// ActiveDescendantID projected focus across IPC.
+	// ActiveDescendantID projected focus and AXFocused flags across IPC.
 	focused := attr(app, "AXFocusedUIElement")
 	if got := goString(attr(focused, "AXIdentifier")); got != "xp-opt2" {
 		t.Errorf("IPC AXFocusedUIElement identifier = %q, want xp-opt2", got)
+	}
+	if sendBool(attr(byID["xp-trig"], "AXFocused"), "boolValue") {
+		t.Errorf("xp-trig IPC AXFocused = true, want false")
+	}
+	if !sendBool(attr(byID["xp-opt2"], "AXFocused"), "boolValue") {
+		t.Errorf("xp-opt2 IPC AXFocused = false, want true")
 	}
 }

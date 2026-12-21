@@ -40,10 +40,20 @@ func checkAXElements(t *testing.T, w *window, root *platform.AXNode) {
 				continue
 			}
 			seen[key] = true
+			wantReg := info.classKind.isActionable() || info.ext.hasAny()
+			if info.inRegistry != wantReg {
+				t.Errorf("%v: inRegistry = %v, want %v", key, info.inRegistry, wantReg)
+			}
+			el := info.el
+			axRegistry.Lock()
+			_, inMap := axRegistry.m[el]
+			axRegistry.Unlock()
+			if inMap != info.inRegistry {
+				t.Errorf("%v: axRegistry membership = %v, want %v", key, inMap, info.inRegistry)
+			}
 			if info.inRegistry {
 				expectedRegistry++
 			}
-			el := info.el
 			els = append(els, el)
 			wantTitle, wantDesc, wantVal := resolveAXNameAndValue(n)
 			if got := goString(send(el, "accessibilityTitle")); got != wantTitle {

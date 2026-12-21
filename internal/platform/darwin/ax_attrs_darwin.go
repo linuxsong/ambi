@@ -49,15 +49,14 @@ func (k axClassKind) objcClass() objc.ID {
 	}
 }
 
-// axCollectionCtx tracks the enclosing table, treegrid, or grid semantics so
-// rows inherit their table/outline subrole even across wrapper containers.
+// axCollectionCtx tracks the enclosing table or treegrid semantics so rows
+// inherit their table/outline subrole even across wrapper containers.
 type axCollectionCtx uint8
 
 const (
 	axCtxNone axCollectionCtx = iota
 	axCtxTable
 	axCtxTreeGrid
-	axCtxGrid
 )
 
 func nextAXCollectionCtx(role string, cur axCollectionCtx) axCollectionCtx {
@@ -66,14 +65,10 @@ func nextAXCollectionCtx(role string, cur axCollectionCtx) axCollectionCtx {
 		return axCtxTable
 	case "treegrid":
 		return axCtxTreeGrid
-	case "grid":
-		return axCtxGrid
-	case "list", "listbox", "group", "scrollarea":
+	case "list", "group", "scrollarea", "":
 		return cur
-	case "row", "cell", "gridcell", "columnheader", "listitem", "option", "tree", "treeitem":
-		return axCtxNone
 	default:
-		return cur
+		return axCtxNone
 	}
 }
 
@@ -322,9 +317,14 @@ func axBaseAttributeNames(self objc.ID, cmd objc.SEL) objc.ID {
 
 func axBaseAttributeValue(self objc.ID, cmd objc.SEL, name objc.ID) objc.ID {
 	if name != 0 && sendBool(name, "isKindOfClass:", class("NSString")) {
+		key := goString(name)
 		r, ok := axLookup(self)
+		// Answer AXElementBusy directly even for unregistered elements or after
+		// Busy clears back to false without widening accessibilityAttributeNames.
+		if key == "AXElementBusy" {
+			return send(class("NSNumber"), "numberWithBool:", ok && r.ext.busy)
+		}
 		if ok && r.ext.hasAny() {
-			key := goString(name)
 			if v, handled := lookupAXExtAttr(key, r.ext); handled {
 				return v
 			}
@@ -500,7 +500,9 @@ func resolveAXSpec(n *platform.AXNode, ctx axCollectionCtx) axNodeSpec {
 }
 
 func resolveAXNameAndValue(n *platform.AXNode) (title, desc, value string) {
-	value = n.Value
+	if !n.Secure {
+		value = n.Value
+	}
 	if axUsesTitle(n.Role) {
 		return n.Label, "", value
 	}
@@ -566,7 +568,7 @@ func resolveAXRole(n *platform.AXNode, ctx axCollectionCtx, staticDocList bool) 
 			subrole = "AXTableRow"
 		case axCtxTreeGrid:
 			subrole = "AXOutlineRow"
-		case axCtxNone, axCtxGrid:
+		case axCtxNone:
 		}
 	case "grid":
 		if n.GridView {
@@ -655,19 +657,19 @@ func createAXElement(w *window, n *platform.AXNode, spec axNodeSpec) objc.ID {
 func syncAXElementAttrs(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec, prev axInfo, existed bool, info *axInfo, contentH float64) {
 	send(el, "setAccessibilityParent:", info.parent)
 	if (!existed && spec.title != "") || (existed && prev.title != spec.title) {
-		send(el, "setAccessibilityTitle:", nsString(spec.title))
+		send(el, "setAccessibilityTitle:", nsNullableString(spec.title))
 	}
 	if (!existed && spec.desc != "") || (existed && prev.desc != spec.desc) {
-		send(el, "setAccessibilityLabel:", nsString(spec.desc))
+		send(el, "setAccessibilityLabel:", nsNullableString(spec.desc))
 	}
-	if !existed || prev.help != n.Description {
-		send(el, "setAccessibilityHelp:", nsString(n.Description))
+	if (!existed && n.Description != "") || (existed && prev.help != n.Description) {
+		send(el, "setAccessibilityHelp:", nsNullableString(n.Description))
 	}
-	if !existed || prev.placeholder != n.Placeholder {
-		send(el, "setAccessibilityPlaceholderValue:", nsString(n.Placeholder))
+	if (!existed && n.Placeholder != "") || (existed && prev.placeholder != n.Placeholder) {
+		send(el, "setAccessibilityPlaceholderValue:", nsNullableString(n.Placeholder))
 	}
 	if (!existed && spec.valueText != "") || (existed && prev.valueText != spec.valueText) {
-		send(el, "setAccessibilityValueDescription:", nsString(spec.valueText))
+		send(el, "setAccessibilityValueDescription:", nsNullableString(spec.valueText))
 	}
 	if (!existed && spec.orientation != 0) || (existed && prev.orientation != spec.orientation) {
 		send(el, "setAccessibilityOrientation:", spec.orientation)
@@ -690,13 +692,29 @@ func syncAXElementAttrs(w *window, el objc.ID, n *platform.AXNode, spec axNodeSp
 	if existed {
 		was = prev.collection
 	}
-	syncAXCollectionAttrs(el, n, info.collection, was)
+	syncAXCollectionAttrs(el, n, spec.subrole, info.collection, was)
 	send(el, "setAccessibilityEnabled:", !n.Disabled)
 	send(el, "setAccessibilitySelected:", n.Selected)
-	if !spec.classKind.isActionable() {
-		send(el, "setAccessibilityFocused:", n.Focused)
-	}
 	send(el, "setAccessibilityFrame:", w.screenRect(info.x, info.y, info.w, info.h, contentH))
+}
+
+// setAXElementFocused updates AXFocused from the single focus-resolution pass.
+// Only AmbiPlatformAXElement subclasses override isAccessibilityFocused, so
+// dispatch strictly follows classKind.isActionable rather than registry membership.
+func setAXElementFocused(info *axInfo, focused bool) {
+	if info == nil || info.el == 0 {
+		return
+	}
+	if info.classKind.isActionable() {
+		axRegistry.Lock()
+		if r, ok := axRegistry.m[info.el]; ok {
+			r.focused = focused
+			axRegistry.m[info.el] = r
+		}
+		axRegistry.Unlock()
+		return
+	}
+	send(info.el, "setAccessibilityFocused:", focused)
 }
 
 func setAXElementValue(el objc.ID, isText bool, v objc.ID) {
@@ -736,6 +754,8 @@ func syncAXElementValue(el objc.ID, n *platform.AXNode, spec axNodeSpec, prev ax
 		if !existed || prev.value != spec.value || prev.ranged {
 			setAXElementValue(el, isText, nsString(spec.value))
 		}
+	case existed && isCheckableAXRole(n.Role) && prev.checked >= 0:
+		setAXElementValue(el, isText, 0)
 	}
 }
 
@@ -760,7 +780,7 @@ func isCheckableAXRole(role string) bool {
 	}
 }
 
-func syncAXCollectionAttrs(el objc.ID, n *platform.AXNode, cur, was axCollection) {
+func syncAXCollectionAttrs(el objc.ID, n *platform.AXNode, subrole string, cur, was axCollection) {
 	if cur == was {
 		return
 	}
@@ -770,7 +790,7 @@ func syncAXCollectionAttrs(el objc.ID, n *platform.AXNode, cur, was axCollection
 		send(el, "setAccessibilityDisclosureLevel:", int64(max(cur.level-1, 0)))
 	}
 	if cur.expanded != was.expanded {
-		if n.Role == "treeitem" {
+		if subrole == "AXOutlineRow" {
 			send(el, "setAccessibilityDisclosed:", cur.expanded == 2)
 		} else {
 			send(el, "setAccessibilityExpanded:", cur.expanded == 2)
@@ -794,6 +814,12 @@ func syncAXRegistry(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec, 
 		return false
 	}
 	axRegistry.Lock()
+	// Preserve the resolved focus flag on existing records so off-main readers
+	// never observe a transient false before resolveAXFocus completes.
+	var focused bool
+	if prevRec, ok := axRegistry.m[el]; ok {
+		focused = prevRec.focused
+	}
 	axRegistry.m[el] = axRecord{
 		win:      w,
 		id:       n.ID,
@@ -802,7 +828,7 @@ func syncAXRegistry(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec, 
 		focus:    spec.focus,
 		adjust:   spec.adjust,
 		disabled: n.Disabled,
-		focused:  n.Focused,
+		focused:  focused,
 		text:     spec.classKind.hasText(),
 		editable: spec.classKind.isEditable(),
 		value:    spec.value,
@@ -810,6 +836,19 @@ func syncAXRegistry(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec, 
 	}
 	axRegistry.Unlock()
 	return true
+}
+
+func syncAXTabGroupTabs(el objc.ID, n *platform.AXNode, children []*platform.AXNode, kids []axKid, existed, kidsChanged bool) {
+	if n.Role != "tablist" || (existed && !kidsChanged) {
+		return
+	}
+	tabs := send(class("NSMutableArray"), "array")
+	for i, c := range children {
+		if k := kids[i]; c != nil && c.Role == "tab" && k.el != 0 && !k.standIn {
+			send(tabs, "addObject:", k.el)
+		}
+	}
+	send(el, "setAccessibilityTabs:", tabs)
 }
 
 func syncAXSelectedChildren(el objc.ID, n *platform.AXNode, children []*platform.AXNode, kids []axKid, prevSelected bool) bool {
@@ -830,7 +869,13 @@ func isActiveLiveRegion(live string) bool {
 	return live != "" && live != "off"
 }
 
-func collectAXNotes(pub *axPublish, el objc.ID, existed bool, prev axInfo, n *platform.AXNode, spec axNodeSpec, kidsChanged bool) {
+func axSemanticValueChanged(prev axInfo, n *platform.AXNode, spec axNodeSpec) bool {
+	return prev.title != spec.title || prev.desc != spec.desc ||
+		prev.value != spec.value || prev.valueText != spec.valueText ||
+		prev.checked != n.Checked || (n.Role == "tab" && prev.selected != n.Selected)
+}
+
+func collectAXNotes(pub *axPublish, el objc.ID, existed bool, prev axInfo, spec axNodeSpec, valueChanged, subtreeChanged bool) {
 	liveNow := isActiveLiveRegion(spec.ext.live)
 	liveBefore := existed && isActiveLiveRegion(prev.ext.live)
 	if liveNow && !liveBefore {
@@ -839,16 +884,13 @@ func collectAXNotes(pub *axPublish, el objc.ID, existed bool, prev axInfo, n *pl
 	if !existed {
 		return
 	}
-	valueChanged := prev.title != spec.title || prev.desc != spec.desc ||
-		prev.value != spec.value || prev.valueText != spec.valueText ||
-		prev.checked != n.Checked || (n.Role == "tab" && prev.selected != n.Selected)
 	if valueChanged {
 		pub.notes = append(pub.notes, axNote{el, "AXValueChanged"})
 	}
 	if prev.ext.busy != spec.ext.busy {
 		pub.notes = append(pub.notes, axNote{el, "AXElementBusyChanged"})
 	}
-	if liveNow && liveBefore && (prev.title != spec.title || prev.desc != spec.desc || prev.value != spec.value || prev.valueText != spec.valueText || prev.ext.live != spec.ext.live || kidsChanged) {
+	if liveNow && liveBefore && (valueChanged || prev.ext.live != spec.ext.live || subtreeChanged) {
 		pub.notes = append(pub.notes, axNote{el, "AXLiveRegionChanged"})
 	}
 }
@@ -873,6 +915,15 @@ func axElementChildren(n *platform.AXNode) []*platform.AXNode {
 	return cells
 }
 
+// nsNullableString returns nil for an empty string so clearing attributes
+// matches their unset state instead of masking fallback values.
+func nsNullableString(s string) objc.ID {
+	if s == "" {
+		return 0
+	}
+	return nsString(s)
+}
+
 // axNumber returns an autoreleased NSNumber of v, or nil.
 func axNumber(v *float64) objc.ID {
 	if v == nil {
@@ -882,11 +933,11 @@ func axNumber(v *float64) objc.ID {
 }
 
 // axNumberValue returns a range control's value: an autoreleased NSNumber,
-// or the string if it is not a number.
+// or nil if it is not a finite number.
 func axNumberValue(value string) objc.ID {
 	f, err := strconv.ParseFloat(value, 64)
-	if err != nil {
-		return nsString(value)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0
 	}
 	return send(class("NSNumber"), "numberWithDouble:", f)
 }

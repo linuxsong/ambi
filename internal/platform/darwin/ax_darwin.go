@@ -419,14 +419,23 @@ type axPublish struct {
 	full bool
 	// dirty holds the keys to process although published unchanged: the
 	// paths to the nodes whose stand-in changed.
-	dirty    map[axKey]bool
-	standIns []axStandIn
-	removed  []axRemoval
-	notes    []axNote
-	changed  bool
-	focused  objc.ID
-	focusKey axKey
-	contentH float64 // content view height for top-left -> window flips
+	dirty      map[axKey]bool
+	standIns   []axStandIn
+	removed    []axRemoval
+	retired    []objc.ID // deferred releases to prevent same-publish pointer reuse
+	notes      []axNote
+	changed    bool
+	contentRev uint64 // bumped on node creation/rebuild, value change, or child-list change
+	focused    objc.ID
+	focusKey   axKey
+	contentH   float64 // content view height for top-left -> window flips
+}
+
+func (pub *axPublish) drainRetired() {
+	for _, el := range pub.retired {
+		send(el, "release")
+	}
+	pub.retired = nil
 }
 
 func (w *window) publishAX(root *platform.AXNode) {
@@ -439,6 +448,7 @@ func (w *window) publishAX(root *platform.AXNode) {
 	}
 	ax.gen++
 	pub := &axPublish{gen: ax.gen, contentH: msgRect(w.view, sel("bounds")).Size.H}
+	defer pub.drainRetired()
 	if !ax.installed {
 		send(w.view, "setAccessibilityElement:", true)
 		send(w.view, "setAccessibilityRole:", nsString("AXGroup"))
@@ -460,9 +470,10 @@ func (w *window) publishAX(root *platform.AXNode) {
 		}
 	}
 	if label != ax.label {
-		send(w.view, "setAccessibilityLabel:", nsString(label))
+		send(w.view, "setAccessibilityLabel:", nsNullableString(label))
 		ax.label = label
 	}
+	prevFocusKey := ax.focusKey
 	prevFocusEl := w.axFocused()
 	w.markStandIns(pub)
 	kids, changed := w.axChildren(top, ax.topNodes, ax.top, axKey{}, w.view, 0, 0, axClip{}, axCtxNone, true, pub)
@@ -473,7 +484,7 @@ func (w *window) publishAX(root *platform.AXNode) {
 	for _, r := range pub.removed {
 		w.retireAXTree(r.key, r.parentKey, pub)
 	}
-	effectiveEl := w.resolveAXFocus(pub)
+	effectiveEl := w.resolveAXFocus(pub, prevFocusKey, prevFocusEl)
 	w.syncAXAppFocus(effectiveEl)
 	if effectiveEl != 0 && effectiveEl != prevFocusEl {
 		pub.notes = append(pub.notes, axNote{effectiveEl, "AXFocusedUIElementChanged"})
@@ -489,9 +500,9 @@ func (w *window) publishAX(root *platform.AXNode) {
 	}
 }
 
-// resolveAXFocus updates rawFocusKey and resolves any ActiveDescendantID
-// target after the full tree walk and retire pass complete.
-func (w *window) resolveAXFocus(pub *axPublish) objc.ID {
+// resolveAXFocus updates rawFocusKey, resolves any ActiveDescendantID target
+// after tree walk and retire, and serves as the sole writer of AXFocused.
+func (w *window) resolveAXFocus(pub *axPublish, prevFocusKey axKey, prevFocusEl objc.ID) objc.ID {
 	ax := &w.ax
 	if pub.focused == 0 && ax.rawFocusKey != (axKey{}) {
 		if info := ax.nodes[ax.rawFocusKey]; info != nil && info.focused {
@@ -509,6 +520,12 @@ func (w *window) resolveAXFocus(pub *axPublish) objc.ID {
 		}
 	}
 	ax.focusKey = effectiveKey
+	if prevInfo := ax.nodes[prevFocusKey]; prevInfo != nil && prevInfo.el == prevFocusEl && prevInfo.el != effectiveEl {
+		setAXElementFocused(prevInfo, false)
+	}
+	if curInfo := ax.nodes[effectiveKey]; curInfo != nil && curInfo.el != prevFocusEl {
+		setAXElementFocused(curInfo, true)
+	}
 	return effectiveEl
 }
 
@@ -535,17 +552,8 @@ func (w *window) axFocused() objc.ID {
 	if w.ax.focusKey == (axKey{}) {
 		return 0
 	}
-	info := w.ax.nodes[w.ax.focusKey]
-	if info == nil {
-		return 0
-	}
-	if info.focused {
+	if info := w.ax.nodes[w.ax.focusKey]; info != nil {
 		return info.el
-	}
-	if w.ax.rawFocusKey != (axKey{}) {
-		if raw := w.ax.nodes[w.ax.rawFocusKey]; raw != nil && raw.focused {
-			return info.el
-		}
 	}
 	return 0
 }
@@ -701,10 +709,13 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 	}
 	existed := info != nil
 	spec := resolveAXSpec(n, ctx)
+	prevKidsNode := axElementChildren(prev.node)
+	prevKids := prev.kids
 	el := prev.el
 	if el != 0 && axNeedsRebuild(prev, spec, n.Secure) {
-		w.retireAX(key)
+		w.retireAX(key, pub)
 		el, existed, info = 0, false, nil
+		prev = axInfo{}
 	}
 	if el == 0 {
 		el = createAXElement(w, n, spec)
@@ -737,17 +748,27 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 		collection: spec.collection, ext: spec.ext,
 	}
 	syncAXElementAttrs(w, el, n, spec, prev, existed, info, pub.contentH)
+	valueChanged := existed && axSemanticValueChanged(prev, n, spec)
+	if !existed || valueChanged {
+		pub.contentRev++
+	}
 	children := axElementChildren(n)
 	// A scroll shift, viewport clip change, or collection context change
 	// requires revisiting children even when AXNode pointers are shared.
-	same := el == prev.el && prev.kdx == kdx && prev.kdy == kdy && prev.kclip == kclip && prev.kctx == kctx
-	kids, changed := w.axChildren(children, axElementChildren(prev.node), prev.kids, key, el, kdx, kdy, kclip, kctx, same, pub)
+	same := existed && prev.kdx == kdx && prev.kdy == kdy && prev.kclip == kclip && prev.kctx == kctx
+	revBefore := pub.contentRev
+	kids, changed := w.axChildren(children, prevKidsNode, prevKids, key, el, kdx, kdy, kclip, kctx, same, pub)
+	if changed {
+		pub.contentRev++
+	}
+	subtreeChanged := changed || pub.contentRev != revBefore
 	info.kids = kids
-	if changed || el != prev.el && len(kids) > 0 {
+	if changed || (!existed && len(kids) > 0) {
 		send(el, "setAccessibilityChildren:", axKidsArray(kids))
 	}
+	syncAXTabGroupTabs(el, n, children, kids, existed, changed)
 	info.selectedChildren = syncAXSelectedChildren(el, n, children, kids, prev.selectedChildren)
-	collectAXNotes(pub, el, existed, prev, n, spec, changed)
+	collectAXNotes(pub, el, existed, prev, spec, valueChanged, subtreeChanged)
 	if n.Focused && pub.focused == 0 {
 		pub.focused, pub.focusKey = el, key
 	}
@@ -773,7 +794,7 @@ func (w *window) retireAXTree(key, parentKey axKey, pub *axPublish) {
 		return
 	}
 	kids := info.kids
-	w.retireAX(key)
+	w.retireAX(key, pub)
 	pub.changed = true
 	for _, k := range kids {
 		switch {
@@ -787,7 +808,7 @@ func (w *window) retireAXTree(key, parentKey axKey, pub *axPublish) {
 	}
 }
 
-func (w *window) retireAX(key axKey) {
+func (w *window) retireAX(key axKey, pub *axPublish) {
 	el := w.ax.nodes[key].el
 	axRegistry.Lock()
 	delete(axRegistry.m, el)
@@ -800,8 +821,12 @@ func (w *window) retireAX(key axKey) {
 	}
 	send(el, "setAccessibilityParent:", objc.ID(0))
 	send(el, "setAccessibilityChildren:", objc.ID(0))
-	send(el, "release")
 	delete(w.ax.nodes, key)
+	if pub != nil {
+		pub.retired = append(pub.retired, el)
+		return
+	}
+	send(el, "release")
 }
 
 // screenRect converts a top-left logical content rect to AppKit screen
@@ -837,7 +862,7 @@ func (w *window) clearAX() {
 	}
 	withPool(func() {
 		for key := range ax.nodes {
-			w.retireAX(key)
+			w.retireAX(key, nil)
 		}
 		send(w.view, "setAccessibilityChildren:", objc.ID(0))
 	})

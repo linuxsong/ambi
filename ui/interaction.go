@@ -1045,6 +1045,15 @@ func (w *windowRuntime) clearTitleBarGesture() {
 	}
 }
 
+func (w *windowRuntime) hoverChainHasOtherFullFrame(capturedID string) bool {
+	for _, id := range w.interact.hover.chain {
+		if id != capturedID && w.presentedNode(id).hoverFullFrame() {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *windowRuntime) retirePrimaryGestureInternal(plan *teardownPlan, deliverDragEnd, reqDisabled, trackPaint bool) {
 	gs := w.interact.primary.gesture
 	if gs.id == "" {
@@ -1058,6 +1067,9 @@ func (w *windowRuntime) retirePrimaryGestureInternal(plan *teardownPlan, deliver
 		}
 	}
 	if w.endSelectingInternal(gs.id) {
+		plan.needDirty = true
+	}
+	if w.hoverChainHasOtherFullFrame(gs.id) {
 		plan.needDirty = true
 	}
 	if w.unlockGestureMemory(gs.id, nil, gs.unlock, gs.token) {
@@ -1113,6 +1125,9 @@ func (w *windowRuntime) beginNormalUp() (id string, gs gestureState, needDirty b
 		w.setStatePressed(id, st, false)
 	}
 	if w.endSelectingInternal(id) {
+		needDirty = true
+	}
+	if w.hoverChainHasOtherFullFrame(id) {
 		needDirty = true
 	}
 	w.interact.primary.gesture = gestureState{}
@@ -1215,7 +1230,7 @@ func (w *windowRuntime) retireCommitInvalidatedCaptureInternal(prev *frame, next
 		pressPaintID = id
 	}
 	w.interact.primary.gesture = gestureState{}
-	needDirty = selDirty || (gs.unlock.kind == unlockSplit && nextNode != nil) || (gs.unlock.kind == unlockTable && relayout)
+	needDirty = selDirty || (gs.unlock.kind == unlockSplit && nextNode != nil) || (gs.unlock.kind == unlockTable && relayout) || w.hoverChainHasOtherFullFrame(id)
 	return frozen, hasFrozen, needDirty, pressPaintID
 }
 

@@ -1140,6 +1140,9 @@ ui.Calendar("booking", v.date).Label("Booking date").
 	OnChange(func(cx *ui.Cx, date ui.Date) { v.date = date })
 // ↑ Gregorian calendar. After Tab enters the date grid, arrows move focus and Enter, Space, or click commits a date.
 //   PageUp/PageDown change months, Shift+PageUp/PageDown change years, Home/End move to start/end of the week.
+//   When neither Min nor Max is set, the year picker defaults to 1900–2100. When only one bound is set, the open side
+//   defaults to 1900 or 2100 (or extends 100 years past the given bound to prevent inverted ranges) and includes the active
+//   value, anchor, focused date, and displayed year without crossing the explicit bound. Setting both Min and Max uses them verbatim.
 ui.Field("Booking date", ui.DateField("booking-date", v.date).
 	Min(v.firstBookingDate).Max(v.lastBookingDate).
 	OnChange(func(cx *ui.Cx, date ui.Date) { v.date = date }))
@@ -1158,6 +1161,8 @@ ui.Field("Travel dates", ui.DateRangeField("trip-range", v.dates).Clearable(true
 // ↑ Date range calendar & field: DateRangeOf(start, end) normalizes reversed endpoints automatically (with Contains/Days/ParseDateRange).
 //   RangeCalendar shows two months by default and adapts down to one month in narrow containers/popups via layout callback; supports two-step click selection, hover preview,
 //   contiguous ranges or AllowNonContiguous, MinSpan/MaxSpan, cross-month arrow navigation, two-stage Escape (cancels half-selected anchor first, then closes popup), and RTL mirroring.
+//   Optional UnavailableRange(func(ui.DateRange) bool) validates whole ranges in O(1) (1 call for clear spans; binary search locates the nearest blocking date on hover in at most 22 bisection probes across 0001–9999).
+//   When only per-day Unavailable is set with AllowNonContiguous false and no MaxSpan, contiguous scanning is capped at 400 years (146,097 days); wider spans are rejected as invalid—use MaxSpan, UnavailableRange, or AllowNonContiguous(true) instead.
 //   DateRangeField reuses segmented editing (supports pasting YYYY-MM-DD/YYYY-MM-DD), Clearable button, Presets, and Popover;
 //   semantic role is RoleDateRangeField, and Agent set_value accepts "YYYY-MM-DD/YYYY-MM-DD" or "".
 ui.ColorPicker("accent-picker", v.accent).Alpha(true).

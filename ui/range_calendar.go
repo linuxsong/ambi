@@ -2,6 +2,7 @@ package ui
 
 import (
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/cldr"
@@ -32,6 +33,7 @@ type RangeCalendarElement struct {
 	firstWeekday       *time.Weekday
 	readOnly           bool
 	unavailable        func(Date) bool
+	unavailableRange   func(DateRange) bool
 	dayContent         func(*Cx, Date, RangeDayState) Element
 	onChange           func(*Cx, DateRange)
 	onVisibleMonth     func(*Cx, Date)
@@ -100,8 +102,24 @@ func (e *RangeCalendarElement) MaxSpan(days int) *RangeCalendarElement {
 }
 
 // Unavailable marks dates that can take keyboard focus but cannot be selected.
+// When AllowNonContiguous is false, MaxSpan is unset (<= 0), and
+// UnavailableRange is not provided, contiguous single-day scanning stops at
+// 400 years (146,097 days); configure MaxSpan, UnavailableRange, or
+// AllowNonContiguous(true) for wider spans.
 func (e *RangeCalendarElement) Unavailable(fn func(Date) bool) *RangeCalendarElement {
 	e.unavailable = fn
+	return e
+}
+
+// UnavailableRange reports whether r contains any unavailable date.
+// When set and AllowNonContiguous is false, range validation calls fn instead
+// of scanning every date via Unavailable: clear spans take 1 call, and hover
+// clamping locates the nearest blocking date in O(log N) calls (1 full-range
+// check plus at most 22 bisection probes across years 0001–9999).
+// Keep it consistent with Unavailable, which still drives per-day cell display
+// and endpoint availability when set.
+func (e *RangeCalendarElement) UnavailableRange(fn func(DateRange) bool) *RangeCalendarElement {
+	e.unavailableRange = fn
 	return e
 }
 
@@ -150,10 +168,24 @@ func (e *RangeCalendarElement) Disabled(disabled bool) *RangeCalendarElement {
 	return e
 }
 
+type rangeScanDirCache struct {
+	reached   Date
+	blockedAt Date
+	capped    bool
+}
+
+type rangeScanCache struct {
+	anchor    Date
+	outputGen uint64
+	min, max  Date
+	maxSpan   int
+	fwd, bwd  rangeScanDirCache
+}
+
 type rangeCalendarState struct {
 	value         DateRange
 	anchor        Date
-	hovered       Date
+	suppressHover bool
 	focusedDay    Date
 	viewMonth     Date
 	pickYear      bool
@@ -162,6 +194,13 @@ type rangeCalendarState struct {
 	lastReqMonths int
 	relayoutGen   uint64
 	relayoutCnt   uint8
+	scanCache     rangeScanCache
+}
+
+func (s *rangeCalendarState) clearAnchor() {
+	s.anchor = Date{}
+	s.suppressHover = false
+	s.scanCache = rangeScanCache{}
 }
 
 type rangeCalendarLayoutTask struct {
@@ -220,6 +259,59 @@ func monthDiff(from, to Date) int {
 	return (to.Year()-from.Year())*12 + int(to.Month()-from.Month())
 }
 
+func isRangeCalendarGridID(seg string, effMonths int) bool {
+	if seg == calendarGridID {
+		return true
+	}
+	if effMonths <= 1 || !strings.HasPrefix(seg, calendarGridID+"-") {
+		return false
+	}
+	suffix := seg[len(calendarGridID)+1:]
+	if len(suffix) == 0 || suffix[0] == '0' {
+		return false
+	}
+	idx := 0
+	for i := range len(suffix) {
+		c := suffix[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		idx = idx*10 + int(c-'0')
+		if idx >= effMonths {
+			return false
+		}
+	}
+	return idx >= 1
+}
+
+// hoveredRangeCalendarDay derives the hovered calendar day from the live hover
+// chain without per-cell OnPointerMove closures or shadow state.
+func hoveredRangeCalendarDay(w *windowRuntime, full string, effMonths int) Date {
+	if w == nil || len(w.interact.hover.chain) == 0 {
+		return Date{}
+	}
+	capID := w.captureID()
+	prefixLen := len(full)
+	for _, id := range w.interact.hover.chain {
+		if len(id) <= prefixLen+1 || id[prefixLen] != '/' || !strings.HasPrefix(id, full) {
+			continue
+		}
+		gridSeg, daySeg, ok := strings.Cut(id[prefixLen+1:], "/")
+		if !ok || len(daySeg) != 10 || strings.Contains(daySeg, "/") || !isRangeCalendarGridID(gridSeg, effMonths) {
+			continue
+		}
+		if capID != "" && capID != id {
+			return Date{}
+		}
+		d, err := ParseDate(daySeg)
+		if err != nil {
+			continue
+		}
+		return d
+	}
+	return Date{}
+}
+
 func rangeCalendarDayID(full string, viewMonth Date, effMonths int, day Date) string {
 	if day.IsZero() {
 		return ""
@@ -245,8 +337,39 @@ func (e *RangeCalendarElement) fits(d Date) bool {
 	return dateFits(d, e.min, e.max)
 }
 
+func isDateUnavailable(d Date, dayFn func(Date) bool, rangeFn func(DateRange) bool) bool {
+	if dayFn != nil {
+		return dayFn(d)
+	}
+	return rangeFn != nil && rangeFn(DateRangeOf(d, d))
+}
+
+func dayUnavailableFallback(dayFn func(Date) bool, rangeFn func(DateRange) bool) func(Date) bool {
+	if dayFn != nil {
+		return dayFn
+	}
+	if rangeFn == nil {
+		return nil
+	}
+	return func(d Date) bool {
+		return rangeFn(DateRangeOf(d, d))
+	}
+}
+
+func (e *RangeCalendarElement) isDateUnavailable(d Date) bool {
+	return isDateUnavailable(d, e.unavailable, e.unavailableRange)
+}
+
+func (e *RangeCalendarElement) dayUnavailableFn() func(Date) bool {
+	return dayUnavailableFallback(e.unavailable, e.unavailableRange)
+}
+
 func (e *RangeCalendarElement) selectable(d Date) bool {
-	return e.fits(d) && (e.unavailable == nil || !e.unavailable(d))
+	return e.fits(d) && !e.isDateUnavailable(d)
+}
+
+func (e *RangeCalendarElement) years(st rangeCalendarState, refMonth Date) calendarYears {
+	return calendarYearsBounds(e.min, e.max, st.value.Start, st.value.End, st.anchor, st.focusedDay, refMonth)
 }
 
 func (e *RangeCalendarElement) clamp(d Date) Date {
@@ -254,7 +377,7 @@ func (e *RangeCalendarElement) clamp(d Date) Date {
 }
 
 func (e *RangeCalendarElement) entryDay(w *windowRuntime, full string, requested Date) Date {
-	return calendarEntryDay(w, full, requested, e.min, e.max, e.unavailable)
+	return calendarEntryDay(w, full, requested, e.min, e.max, e.dayUnavailableFn())
 }
 
 func addMonthsClamped(d Date, months int) Date {
@@ -332,41 +455,191 @@ func (e *RangeCalendarElement) alignViewMonth(state *rangeCalendarState, day Dat
 	return state.viewMonth != before
 }
 
+func (e *RangeCalendarElement) cacheMatches(cache rangeScanCache, anchor Date, outputGen uint64) bool {
+	return !e.allowNonContiguous &&
+		e.unavailableRange == nil &&
+		e.unavailable != nil &&
+		cache.anchor == anchor &&
+		cache.outputGen == outputGen &&
+		cache.min == e.min &&
+		cache.max == e.max &&
+		cache.maxSpan == e.maxSpan
+}
+
+func (e *RangeCalendarElement) exceedsUnboundedScanCap(r DateRange) bool {
+	return !e.allowNonContiguous &&
+		e.maxSpan <= 0 &&
+		e.unavailable != nil &&
+		e.unavailableRange == nil &&
+		r.Days() > gregorianCycleDays
+}
+
 func (e *RangeCalendarElement) contiguousRange(anchor, target Date) (limit Date, blocked bool) {
+	limit, blocked, _ = e.contiguousRangeWithCache(anchor, target, rangeScanCache{}, 0, false)
+	return limit, blocked
+}
+
+func (e *RangeCalendarElement) contiguousRangeWithCache(anchor, target Date, cache rangeScanCache, outputGen uint64, useCache bool) (Date, bool, rangeScanCache) {
 	if anchor.IsZero() || target.IsZero() {
-		return anchor, false
+		return anchor, false, rangeScanCache{}
 	}
 	if !e.selectable(anchor) {
-		return anchor, true
+		return anchor, true, rangeScanCache{}
+	}
+	keepCache := func() rangeScanCache {
+		if useCache && e.cacheMatches(cache, anchor, outputGen) {
+			return cache
+		}
+		return rangeScanCache{}
 	}
 	if anchor == target {
-		return anchor, false
-	}
-	step := 1
-	if target.Compare(anchor) < 0 {
-		step = -1
+		if !e.allowNonContiguous && e.unavailableRange != nil && e.unavailableRange(DateRangeOf(anchor, anchor)) {
+			return anchor, true, rangeScanCache{}
+		}
+		return anchor, false, keepCache()
 	}
 	if e.allowNonContiguous {
 		if !e.selectable(target) {
-			return target, true
+			return target, true, rangeScanCache{}
 		}
-		return target, false
+		return target, false, rangeScanCache{}
+	}
+	clamped := e.clamp(target)
+	clampedOut := clamped != target
+	if clamped == anchor {
+		return anchor, clampedOut, keepCache()
+	}
+	if e.unavailableRange != nil {
+		limit, blocked := e.bisectUnavailableRange(anchor, clamped)
+		return limit, blocked || clampedOut, rangeScanCache{}
 	}
 	if e.unavailable == nil {
-		clamped := e.clamp(target)
-		return clamped, clamped != target
+		return clamped, clampedOut, rangeScanCache{}
+	}
+	if !useCache {
+		limit, blocked, _ := e.scanContiguousDir(anchor, clamped, clampedOut, rangeScanDirCache{})
+		return limit, blocked, rangeScanCache{}
+	}
+	return e.scanContiguousCached(anchor, clamped, clampedOut, cache, outputGen)
+}
+
+func (e *RangeCalendarElement) bisectUnavailableRange(anchor, clamped Date) (limit Date, blocked bool) {
+	anchorZ, clampedZ := anchor.epochDays(), clamped.epochDays()
+	step := 1
+	if clampedZ < anchorZ {
+		step = -1
+	}
+	dist := (clampedZ - anchorZ) * step
+	if e.maxSpan > 0 && dist > e.maxSpan-1 {
+		searchDist := e.maxSpan - 1
+		if searchDist <= 0 {
+			return clamped, false
+		}
+		searchEnd := dateFromEpochDays(anchorZ + step*searchDist)
+		if !e.unavailableRange(DateRangeOf(anchor, searchEnd)) {
+			return clamped, false
+		}
+		dist = searchDist
+	} else if !e.unavailableRange(DateRangeOf(anchor, clamped)) {
+		return clamped, false
+	}
+	lo, hi := 1, dist
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		probe := dateFromEpochDays(anchorZ + step*mid)
+		if e.unavailableRange(DateRangeOf(anchor, probe)) {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return dateFromEpochDays(anchorZ + step*(lo-1)), true
+}
+
+func (e *RangeCalendarElement) scanContiguousCached(anchor, clamped Date, clampedOut bool, cache rangeScanCache, outputGen uint64) (Date, bool, rangeScanCache) {
+	if !e.cacheMatches(cache, anchor, outputGen) {
+		cache = rangeScanCache{
+			anchor:    anchor,
+			outputGen: outputGen,
+			min:       e.min,
+			max:       e.max,
+			maxSpan:   e.maxSpan,
+		}
+	}
+	anchorZ, clampedZ := anchor.epochDays(), clamped.epochDays()
+	step := 1
+	dir := &cache.fwd
+	if clampedZ < anchorZ {
+		step = -1
+		dir = &cache.bwd
+	}
+	clampedDist := (clampedZ - anchorZ) * step
+	if !dir.blockedAt.IsZero() {
+		if !e.selectable(dir.blockedAt) {
+			blockedDist := (dir.blockedAt.epochDays() - anchorZ) * step
+			if clampedDist >= blockedDist {
+				return dir.reached, true, cache
+			}
+			return clamped, clampedOut, cache
+		}
+		*dir = rangeScanDirCache{}
+	}
+	if !dir.reached.IsZero() {
+		reachedDist := (dir.reached.epochDays() - anchorZ) * step
+		if clampedDist <= reachedDist {
+			return clamped, clampedOut, cache
+		}
+		if dir.capped {
+			return dir.reached, true, cache
+		}
+		if e.maxSpan > 0 && reachedDist >= e.maxSpan-1 {
+			return clamped, clampedOut, cache
+		}
+	}
+	limit, blocked, nextDir := e.scanContiguousDir(anchor, clamped, clampedOut, *dir)
+	*dir = nextDir
+	return limit, blocked, cache
+}
+
+func (e *RangeCalendarElement) scanContiguousDir(anchor, clamped Date, clampedOut bool, dir rangeScanDirCache) (Date, bool, rangeScanDirCache) {
+	anchorZ, clampedZ := anchor.epochDays(), clamped.epochDays()
+	step := 1
+	if clampedZ < anchorZ {
+		step = -1
+	}
+	clampedDist := (clampedZ - anchorZ) * step
+	maxSteps := clampedDist
+	hasCycleCap := false
+	if e.maxSpan > 0 {
+		maxSteps = min(clampedDist, e.maxSpan-1)
+	} else if clampedDist > gregorianCycleDays-1 {
+		maxSteps = gregorianCycleDays - 1
+		hasCycleCap = true
 	}
 	prev := anchor
-	for d := anchor.AddDays(step); !d.IsZero(); d = d.AddDays(step) {
-		if !e.selectable(d) {
-			return prev, true
+	startStep := 1
+	if !dir.reached.IsZero() {
+		prev = dir.reached
+		startStep = (dir.reached.epochDays()-anchorZ)*step + 1
+	}
+	d := prev.stepDay(step)
+	for s := startStep; s <= maxSteps; s++ {
+		if d.IsZero() || !e.selectable(d) {
+			dir.reached = prev
+			dir.blockedAt = d
+			dir.capped = false
+			return prev, true, dir
 		}
 		prev = d
-		if d == target {
-			return target, false
-		}
+		d = d.stepDay(step)
 	}
-	return prev, true
+	dir.reached = prev
+	dir.blockedAt = Date{}
+	dir.capped = hasCycleCap
+	if hasCycleCap {
+		return prev, true, dir
+	}
+	return clamped, clampedOut, dir
 }
 
 func (e *RangeCalendarElement) spanAllowed(r DateRange) bool {
@@ -454,8 +727,7 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 
 	if !exists || state.value != ext {
 		state.value = ext
-		state.anchor = Date{}
-		state.hovered = Date{}
+		state.clearAnchor()
 		state.pickYear = false
 
 		// Preserve current keyboard position when external value echoes a just-committed
@@ -486,9 +758,8 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 		e.alignViewMonth(&state, state.focusedDay)
 		dirtyState = true
 	}
-	if (e.readOnly || disabled) && (!state.anchor.IsZero() || !state.hovered.IsZero()) {
-		state.anchor = Date{}
-		state.hovered = Date{}
+	if (e.readOnly || disabled) && (!state.anchor.IsZero() || state.suppressHover) {
+		state.clearAnchor()
 		dirtyState = true
 	}
 	if disabled && state.pickYear {
@@ -498,8 +769,7 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 	if !state.anchor.IsZero() && !verifyPureValue(w, "range calendar anchor:"+full, func() bool {
 		return e.selectable(state.anchor)
 	}) {
-		state.anchor = Date{}
-		state.hovered = Date{}
+		state.clearAnchor()
 		dirtyState = true
 	}
 	if state.viewMonth.IsZero() {
@@ -536,19 +806,6 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 	def.Column().Width(rangeCalendarWidth(effMonths, cellSize)).Padding(rangeCalendarPadding).Gap(6).
 		AlignSelf(Start).Shrink(0).Background(th.Surface).TextColor(th.Text).Radius(metrics.radius).applyControlBodyDefaults(metrics.fontSize)
 	root.defaults = def
-
-	if !e.readOnly && !disabled {
-		root.OnPointerLeave(func(cx *Cx) {
-			st, ok := storage.comp.(rangeCalendarState)
-			if ok && !st.hovered.IsZero() {
-				st.hovered = Date{}
-				storage.comp = st
-				if !st.anchor.IsZero() {
-					cx.w.markDirty()
-				}
-			}
-		})
-	}
 
 	var explicitW float32
 	if e.style.set[0]&sWidth != 0 && e.style.width.kind == lenPx {
@@ -618,6 +875,9 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 				st.viewMonth = nextView
 				st.focusedDay = nextDay
 				st.pickYear = false
+				if !st.anchor.IsZero() {
+					st.suppressHover = !cx.w.interact.inputCtx.hasTrigger
+				}
 				storage.comp = st
 				if cx.w.focus == joinID(full, id) {
 					stillCan := (delta < 0 && nextView.Compare(DateOf(1, time.January, 1)) > 0 && (e.min.IsZero() || nextView.Compare(calendarMonth(e.min)) > 0)) ||
@@ -656,13 +916,13 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 				st.pickYear = true
 				st.pickMonthIdx = idx
 				storage.comp = st
-				years := calendarYearsBounds(e.min, e.max)
-				yID := joinID(full, calendarYearsID)
-				cx.Focus(yID)
 				targetMonth := st.viewMonth.AddMonths(idx)
 				if targetMonth.IsZero() {
 					targetMonth = st.focusedDay
 				}
+				years := e.years(st, targetMonth)
+				yID := joinID(full, calendarYearsID)
+				cx.Focus(yID)
 				cx.ScrollToIndex(yID, targetMonth.Year()-years.min, ScrollOptions{})
 			}).lowerButtonMetrics(th, false, metrics)
 		titleBtn.Expanded(state.pickYear && state.pickMonthIdx == idx)
@@ -673,12 +933,12 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 	root.Child(headerRow)
 
 	if state.pickYear {
-		years := calendarYearsBounds(e.min, e.max)
 		pickIdx := min(max(0, state.pickMonthIdx), effMonths-1)
 		refMonth := state.viewMonth.AddMonths(pickIdx)
 		if refMonth.IsZero() {
 			refMonth = state.focusedDay
 		}
+		years := e.years(state, refMonth)
 		chooseYear := func(cx *Cx, year int) {
 			st := storage.comp.(rangeCalendarState)
 			idx := min(max(0, st.pickMonthIdx), effMonths-1)
@@ -700,6 +960,9 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 			st.focusedDay = nextFocused
 			st.pickYear = false
 			st.pickMonthIdx = idx
+			if !st.anchor.IsZero() {
+				st.suppressHover = !cx.w.interact.inputCtx.hasTrigger
+			}
 			storage.comp = st
 			cx.Focus(joinID(full, rangeCalendarTitleID(idx)))
 			cx.w.markDirty()
@@ -714,6 +977,20 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 		return root
 	}
 
+	if !state.anchor.IsZero() && state.suppressHover && !e.readOnly && !disabled {
+		// One-shot wakeup while keyboard preview suppresses a stationary pointer.
+		// updateHover runs before pointerMoved, and refreshHoverAfterCommit does
+		// not emit pointerMoved, so paging under a still cursor stays suppressed.
+		root.OnPointerMove(func(cx *Cx, _ PointerEvent) {
+			st, ok := storage.comp.(rangeCalendarState)
+			if ok && st.suppressHover {
+				st.suppressHover = false
+				storage.comp = st
+				cx.w.markDirty()
+			}
+		})
+	}
+
 	// Compute active range / preview window once per build.
 	var (
 		hasWindow bool
@@ -725,19 +1002,29 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 	if !state.anchor.IsZero() {
 		isPreview = true
 		target := state.anchor
-		if !state.hovered.IsZero() && e.fits(state.hovered) {
-			target = state.hovered
+		var hovered Date
+		if !state.suppressHover && !e.readOnly && !disabled {
+			hovered = hoveredRangeCalendarDay(w, full, effMonths)
+		}
+		if !hovered.IsZero() && e.fits(hovered) {
+			target = hovered
 		} else if w.focus != "" && onOrIn(w.focus, full) && e.fits(state.focusedDay) {
 			target = state.focusedDay
 		}
 		type spanLimit struct {
 			limit   Date
 			blocked bool
+			cache   rangeScanCache
 		}
+		outputGen := b.outputPeak(owner)
 		res := verifyPureValue(w, "range calendar span:"+full, func() spanLimit {
-			l, b := e.contiguousRange(state.anchor, target)
-			return spanLimit{limit: l, blocked: b}
+			l, blocked, next := e.contiguousRangeWithCache(state.anchor, target, state.scanCache, outputGen, true)
+			return spanLimit{limit: l, blocked: blocked, cache: next}
 		})
+		if res.cache != state.scanCache && !w.rechecking && !w.verifying() {
+			state.scanCache = res.cache
+			storage.comp = state
+		}
 		previewEnd := res.limit
 		if e.allowNonContiguous && res.blocked {
 			previewEnd = state.anchor
@@ -820,9 +1107,9 @@ func (e *RangeCalendarElement) dayCell(
 		RangeEnd:   rangeEnd,
 		Preview:    isPreview && inRange,
 	}
-	if !dayState.Disabled && e.unavailable != nil {
+	if !dayState.Disabled && (e.unavailable != nil || e.unavailableRange != nil) {
 		dayState.Unavailable = verifyPureValue(w, "range calendar unavailable:"+id, func() bool {
-			return e.unavailable(day)
+			return e.isDateUnavailable(day)
 		})
 	}
 
@@ -887,17 +1174,8 @@ func (e *RangeCalendarElement) dayCell(
 		cell.TextColor(th.TextMuted)
 	}
 
-	if !dayState.Disabled && !e.readOnly {
-		cell.OnPointerMove(func(cx *Cx, _ PointerEvent) {
-			st := storage.comp.(rangeCalendarState)
-			if st.hovered != day {
-				st.hovered = day
-				storage.comp = st
-				if !st.anchor.IsZero() {
-					cx.w.markDirty()
-				}
-			}
-		})
+	if !state.anchor.IsZero() && !state.suppressHover && !e.readOnly && !disabled && !dayState.Disabled {
+		cell.flags |= divHoverFullFrame
 	}
 	if !dayState.Disabled && (dayState.Unavailable || !e.readOnly) {
 		if !dayState.Unavailable {
@@ -917,7 +1195,8 @@ func (e *RangeCalendarElement) dayCell(
 				ActiveStyle(func(s *Style) { s.Background(active) })
 		}
 		cell.OnClick(func(cx *Cx) {
-			e.moveDay(cx, storage, full, day, true, cx.w.focusVisible)
+			fromPointer := cx.w.interact.inputCtx.hasTrigger
+			e.moveDay(cx, storage, full, day, true, !fromPointer)
 			if !dayState.Unavailable && !e.readOnly {
 				e.pickDay(cx, storage, full, day)
 			}
@@ -945,20 +1224,22 @@ func (e *RangeCalendarElement) pickDay(cx *Cx, storage *elemState, full string, 
 	st := storage.comp.(rangeCalendarState)
 	if st.anchor.IsZero() {
 		st.anchor = day
+		st.suppressHover = !(cx != nil && cx.w != nil && cx.w.interact.inputCtx.hasTrigger)
+		st.scanCache = rangeScanCache{}
 		storage.comp = st
 		cx.w.markDirty()
 		return
 	}
-	_, blocked := e.contiguousRange(st.anchor, day)
-	if blocked {
-		return
-	}
 	r := DateRangeOf(st.anchor, day)
-	if !e.spanAllowed(r) {
+	if !e.spanAllowed(r) || e.exceedsUnboundedScanCap(r) {
 		return
 	}
-	st.anchor = Date{}
-	st.hovered = Date{}
+	if st.anchor != day || (!e.allowNonContiguous && e.unavailable != nil && e.unavailableRange != nil) {
+		if _, blocked := e.contiguousRange(st.anchor, day); blocked {
+			return
+		}
+	}
+	st.clearAnchor()
 	st.value = r
 	storage.comp = st
 	cx.w.markDirty()
@@ -973,7 +1254,11 @@ func (e *RangeCalendarElement) moveDay(cx *Cx, storage *elemState, full string, 
 	}
 	st := storage.comp.(rangeCalendarState)
 	if keyboard {
-		st.hovered = Date{}
+		if !st.anchor.IsZero() {
+			st.suppressHover = true
+		}
+	} else {
+		st.suppressHover = false
 	}
 	st.focusedDay = next
 	st.pickYear = false
@@ -1056,6 +1341,9 @@ func (e *RangeCalendarElement) closeYears(cx *Cx, storage *elemState, full strin
 	idx := min(max(0, st.pickMonthIdx), max(0, st.effMonths-1))
 	st.pickYear = false
 	st.pickMonthIdx = idx
+	if !st.anchor.IsZero() && cx != nil && cx.w != nil && cx.w.interact.inputCtx.hasTrigger {
+		st.suppressHover = false
+	}
 	storage.comp = st
 	cx.Focus(joinID(full, rangeCalendarTitleID(idx)))
 	cx.w.markDirty()
@@ -1090,8 +1378,7 @@ func (w *windowRuntime) escapeRangeCalendar(n *node) bool {
 			return true, true
 		}
 		if !st.anchor.IsZero() {
-			st.anchor = Date{}
-			st.hovered = Date{}
+			st.clearAnchor()
 			storage.comp = st
 			w.markDirty()
 			return true, true

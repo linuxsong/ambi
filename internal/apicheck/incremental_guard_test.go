@@ -107,11 +107,13 @@ var incrementalPressedReads = map[string]accessAuditEntry{
 }
 
 var incrementalHoverChainAccesses = map[string]accessAuditEntry{
-	"pointer.go:pointerMoved:hoverOwnership.chain":                   {1, "Dispatches OnPointerMove along active hover chain."},
-	"incremental_verify.go:cloneVerifyInteract:hoverOwnership.chain": {1, "Clones hover chain onto verification shadow runtime."},
-	"runtime.go:isHovered:hoverOwnership.chain":                      {1, "Single source of truth lookup for live hover chain."},
-	"input.go:setHoverChain:hoverOwnership.chain":                    {3, "Updates hover chain and diffs entered/exited nodes."},
-	"interaction.go:retireHoverInternal:hoverOwnership.chain":        {2, "Clears hover chain and captures exited IDs."},
+	"pointer.go:pointerMoved:hoverOwnership.chain":                    {1, "Dispatches OnPointerMove along active hover chain."},
+	"incremental_verify.go:cloneVerifyInteract:hoverOwnership.chain":  {1, "Clones hover chain onto verification shadow runtime."},
+	"runtime.go:isHovered:hoverOwnership.chain":                       {1, "Single source of truth lookup for live hover chain."},
+	"input.go:setHoverChain:hoverOwnership.chain":                     {3, "Updates hover chain and diffs entered/exited nodes."},
+	"interaction.go:retireHoverInternal:hoverOwnership.chain":         {2, "Clears hover chain and captures exited IDs."},
+	"interaction.go:hoverChainHasOtherFullFrame:hoverOwnership.chain": {1, "Marks frame dirty when press capture changes while another hoverFullFrame node is hovered."},
+	"range_calendar.go:hoveredRangeCalendarDay:hoverOwnership.chain":  {2, "Derives hovered RangeCalendar cell from live hover chain without per-cell closures."},
 }
 
 var incrementalIsHoveredCalls = map[string]accessAuditEntry{

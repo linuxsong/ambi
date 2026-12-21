@@ -107,7 +107,7 @@ func (f *DateFieldElement) addCalendarPopup(b *builder, root *DivElement, segmen
 	popup := Div().ID(datePopupDialog).Role(RoleDialog).Label(chooseDate).Column().
 		Background(th.Surface).Border(1, th.Border).Radius(m.radius).Padding(2).Shadow(shadowMdPreset).
 		Child(calendar)
-	popup.defaults = new(Style).applyControlBodyDefaults(m.fontSize)
+	popup.style.applyControlBodyDefaults(m.fontSize)
 	layer := Anchored(popup).OnDismiss(func(cx *Cx) { closePopup(cx, true) })
 	layer.popup = true
 	root.Child(layer)

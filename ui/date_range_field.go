@@ -39,6 +39,7 @@ type DateRangeFieldElement struct {
 	min, max           Date
 	minSpan, maxSpan   int
 	unavailable        func(Date) bool
+	unavailableRange   func(DateRange) bool
 	allowNonContiguous bool
 	locale             *Locale
 	firstWeekday       *time.Weekday
@@ -103,8 +104,22 @@ func (e *DateRangeFieldElement) MinSpan(days int) *DateRangeFieldElement { e.min
 func (e *DateRangeFieldElement) MaxSpan(days int) *DateRangeFieldElement { e.maxSpan = days; return e }
 
 // Unavailable marks dates the user cannot select.
+// When AllowNonContiguous is false, MaxSpan is unset (<= 0), and
+// UnavailableRange is not provided, contiguous single-day scanning is capped at
+// 400 years (146,097 days); wider spans are rejected as invalid. Configure
+// MaxSpan, UnavailableRange, or AllowNonContiguous(true) for wider spans.
 func (e *DateRangeFieldElement) Unavailable(fn func(Date) bool) *DateRangeFieldElement {
 	e.unavailable = fn
+	return e
+}
+
+// UnavailableRange reports whether r contains any unavailable date.
+// When set and AllowNonContiguous is false, range validation calls fn directly
+// instead of scanning every date via Unavailable, and the popup calendar uses
+// binary search for hover clamping. Keep it consistent with Unavailable, which
+// still drives per-day cell display and endpoint availability when set.
+func (e *DateRangeFieldElement) UnavailableRange(fn func(DateRange) bool) *DateRangeFieldElement {
+	e.unavailableRange = fn
 	return e
 }
 
@@ -160,8 +175,12 @@ type dateRangeFieldState struct {
 	openReturnFocus string
 }
 
+func (e *DateRangeFieldElement) dayUnavailableFn() func(Date) bool {
+	return dayUnavailableFallback(e.unavailable, e.unavailableRange)
+}
+
 func (e *DateRangeFieldElement) allowsEndpoint(d Date) bool {
-	return dateFits(d, e.min, e.max) && (e.unavailable == nil || !e.unavailable(d))
+	return dateFits(d, e.min, e.max) && !isDateUnavailable(d, e.unavailable, e.unavailableRange)
 }
 
 func (e *DateRangeFieldElement) allowsRange(r DateRange) bool {
@@ -175,11 +194,22 @@ func (e *DateRangeFieldElement) allowsRange(r DateRange) bool {
 	if e.maxSpan > 0 && days > e.maxSpan {
 		return false
 	}
-	if !e.allowNonContiguous && e.unavailable != nil {
-		for d := r.Start; !d.IsZero() && d.Compare(r.End) <= 0; d = d.AddDays(1) {
-			if e.unavailable(d) {
-				return false
-			}
+	if e.allowNonContiguous {
+		return true
+	}
+	if e.unavailableRange != nil {
+		return !e.unavailableRange(r)
+	}
+	if e.unavailable == nil {
+		return true
+	}
+	if e.maxSpan <= 0 && days > gregorianCycleDays {
+		return false
+	}
+	endZ := r.End.epochDays()
+	for d, z := r.Start.stepDay(1), r.Start.epochDays()+1; !d.IsZero() && z < endZ; d, z = d.stepDay(1), z+1 {
+		if e.unavailable(d) {
+			return false
 		}
 	}
 	return true
@@ -391,8 +421,7 @@ func (e *DateRangeFieldElement) lowerControl(b *builder, owner View, scope strin
 		rootStorage.comp = st
 		if live := cx.w.states[calFull]; live != nil {
 			if rc, ok := live.comp.(rangeCalendarState); ok {
-				rc.anchor = Date{}
-				rc.hovered = Date{}
+				rc.clearAnchor()
 				rc.pickYear = false
 				live.comp = rc
 			}
@@ -415,7 +444,7 @@ func (e *DateRangeFieldElement) lowerControl(b *builder, owner View, scope strin
 			return
 		}
 		initDay := initialRangePopupDate(cx.w.app, st.committed, startStorage.comp.(segmentFieldState))
-		initDay = calendarEntryDay(cx.w, calFull, initDay, e.min, e.max, e.unavailable)
+		initDay = calendarEntryDay(cx.w, calFull, initDay, e.min, e.max, e.dayUnavailableFn())
 		if !dateFits(initDay, e.min, e.max) {
 			return
 		}
@@ -510,6 +539,7 @@ func (e *DateRangeFieldElement) lowerControl(b *builder, owner View, scope strin
 			Min(e.min).Max(e.max).
 			MinSpan(e.minSpan).MaxSpan(e.maxSpan).
 			Unavailable(e.unavailable).
+			UnavailableRange(e.unavailableRange).
 			AllowNonContiguous(e.allowNonContiguous).
 			OnChange(func(cx *Cx, r DateRange) {
 				if e.setRange(cx, full, rootStorage, startStorage, endStorage, r) {

@@ -99,22 +99,3 @@ func (r DateRange) formatDisplay(dates cldr.DateData) string {
 	}
 	return formatCalendarDate(r.Start, dates, cldr.NumericDate) + " – " + formatCalendarDate(r.End, dates, cldr.NumericDate)
 }
-
-// epochDays returns the proleptic Gregorian day index for a non-zero Date (years 1–9999)
-// using Howard Hinnant's civil-to-days algorithm without time.Duration overflow.
-func (d Date) epochDays() int {
-	y := int(d.year)
-	m := int(d.month)
-	if m <= 2 {
-		y--
-	}
-	era := y / 400
-	yoe := y - era*400
-	mShift := m + 9
-	if m > 2 {
-		mShift = m - 3
-	}
-	doy := (153*mShift+2)/5 + int(d.day) - 1
-	doe := yoe*365 + yoe/4 - yoe/100 + doy
-	return era*146097 + doe
-}

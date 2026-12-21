@@ -122,3 +122,53 @@ func TestDateTimeZones(t *testing.T) {
 		t.Errorf("date on skipped midnight = %v, want time.Date result %v", got, want)
 	}
 }
+
+func TestDatePureIntegerCalendarRoundTrip(t *testing.T) {
+	first := DateOf(1, time.January, 1)
+	last := DateOf(lastDateYear, time.December, 31)
+	if got := first.epochDays(); got != firstEpochDay {
+		t.Fatalf("firstEpochDay = %d, want %d", got, firstEpochDay)
+	}
+	if got := last.epochDays(); got != lastEpochDay {
+		t.Fatalf("lastEpochDay = %d, want %d", got, lastEpochDay)
+	}
+	if !first.stepDay(-1).IsZero() || !last.stepDay(1).IsZero() || !(Date{}).stepDay(1).IsZero() || !(Date{}).stepDay(-1).IsZero() {
+		t.Fatal("stepDay out-of-range did not return zero Date")
+	}
+	if first.stepDay(0) != first || !dateFromEpochDays(firstEpochDay-1).IsZero() || !dateFromEpochDays(lastEpochDay+1).IsZero() {
+		t.Fatal("dateFromEpochDays or zero-step boundary mismatch")
+	}
+	d := first
+	for z := firstEpochDay; z <= lastEpochDay; z++ {
+		if d.epochDays() != z {
+			t.Fatalf("epochDays(%s) = %d, want %d", d, d.epochDays(), z)
+		}
+		if got := dateFromEpochDays(z); got != d {
+			t.Fatalf("dateFromEpochDays(%d) = %s, want %s", z, got, d)
+		}
+		if z < lastEpochDay {
+			next := d.stepDay(1)
+			if back := next.stepDay(-1); back != d {
+				t.Fatalf("stepDay round-trip failed at %s -> %s -> %s", d, next, back)
+			}
+			d = next
+		}
+	}
+	if d != last {
+		t.Fatalf("final stepped date = %s, want %s", d, last)
+	}
+	// Verify calendarEntryDay stops after calendarEntryScanLimit when all days are unavailable.
+	calls := 0
+	got := calendarEntryDay(&windowRuntime{}, "entry",
+		DateOf(100, time.January, 1),
+		DateOf(1000, time.January, 1),
+		DateOf(lastDateYear, time.December, 31),
+		func(Date) bool {
+			calls++
+			return true
+		},
+	)
+	if calls != calendarEntryScanLimit || got != DateOf(1000, time.January, 1) {
+		t.Fatalf("calendarEntryDay cap: calls=%d got=%s, want %d / 1000-01-01", calls, got, calendarEntryScanLimit)
+	}
+}

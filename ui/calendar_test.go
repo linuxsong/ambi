@@ -201,3 +201,76 @@ func TestCalendarDateFormatting(t *testing.T) {
 		}
 	}
 }
+
+func TestCalendarDefaultYearBoundsAndNoDefaultsAlloc(t *testing.T) {
+	// Default window with no Min/Max is fixed 1900..2100.
+	if got := calendarYearsBounds(Date{}, Date{}, DateOf(2026, time.January, 1)); got.min != 1900 || got.max != 2100 || got.Len() != 201 {
+		t.Fatalf("default calendarYearsBounds = %+v (len %d), want 1900..2100 (201)", got, got.Len())
+	}
+	// Out-of-range value/anchor/focused/display years expand the default window without truncating.
+	if got := calendarYearsBounds(Date{}, Date{}, DateOf(1850, time.June, 1), DateOf(2150, time.June, 1)); got.min != 1850 || got.max != 2150 {
+		t.Fatalf("expanded calendarYearsBounds = %+v, want 1850..2150", got)
+	}
+	// Single-sided bounds apply 1900..2100 independently, extend 100 years past out-of-window bounds
+	// to avoid inverted lists, and merge included years only on the open side.
+	for _, tc := range []struct {
+		name     string
+		min, max Date
+		included []Date
+		wantMin  int
+		wantMax  int
+	}{
+		{"min_in_default", DateOf(2026, time.December, 21), Date{}, nil, 2026, 2100},
+		{"max_in_default", Date{}, DateOf(2026, time.December, 21), nil, 1900, 2026},
+		{"min_above_default", DateOf(2200, time.January, 1), Date{}, nil, 2200, 2300},
+		{"max_below_default", Date{}, DateOf(1850, time.December, 31), nil, 1750, 1850},
+		{"max_near_year_1", Date{}, DateOf(50, time.December, 31), nil, 1, 50},
+		{"min_near_year_9999", DateOf(9950, time.January, 1), Date{}, nil, 9950, 9999},
+		{"min_merges_open_hi_only", DateOf(2026, time.January, 1), Date{}, []Date{DateOf(1850, time.January, 1), DateOf(2150, time.January, 1)}, 2026, 2150},
+		{"max_merges_open_lo_only", Date{}, DateOf(2026, time.December, 31), []Date{DateOf(1850, time.January, 1), DateOf(2150, time.January, 1)}, 1850, 2026},
+		{"explicit_both_verbatim", DateOf(1800, time.January, 1), DateOf(2500, time.December, 31), []Date{DateOf(1500, time.January, 1), DateOf(3000, time.January, 1)}, 1800, 2500},
+	} {
+		if got := calendarYearsBounds(tc.min, tc.max, tc.included...); got.min != tc.wantMin || got.max != tc.wantMax {
+			t.Fatalf("%s: calendarYearsBounds = %+v, want %d..%d", tc.name, got, tc.wantMin, tc.wantMax)
+		}
+	}
+
+	// Headless check: historical value 1850-01-15 stays selectable in the year picker, and root avoids extra Style alloc.
+	var months []Date
+	view := newView(func(*Cx) Element {
+		return Calendar("calendar", DateOf(1850, time.January, 15)).
+			OnVisibleMonthChange(func(_ *Cx, month Date) { months = append(months, month) })
+	})
+	h := NewHeadless(view, HeadlessOptions{Width: 400, Height: 400, verifyIncremental: true})
+	defer h.Close()
+	must(t, h.Click("calendar/month"))
+	must(t, h.Press("down"))
+	must(t, h.Press("enter"))
+	if want := DateOf(1851, time.January, 1); !slices.Equal(months, []Date{want}) {
+		t.Fatalf("historical year picker months = %v, want [%s]", months, want)
+	}
+	// Verify root typography defaults live directly on root.style (no separate heap Style allocation).
+	h.do(func() {
+		n := h.w.presented.byID.get("calendar")
+		if n == nil || n.style.set[0]&(sFontSize|sWeight|sLineHeight) != sFontSize|sWeight|sLineHeight {
+			t.Fatalf("calendar root missing inline typography defaults: %v", n)
+		}
+	})
+	noErrors(t, h)
+
+	// Verify DateField popup dialog also applies typography directly on popup.style.
+	dv := newView(func(*Cx) Element {
+		return DateField("df", DateOf(2026, time.May, 1)).Locale(Locale{RegionalFormat: "en-US"})
+	})
+	hd := NewHeadless(dv, HeadlessOptions{Width: 480, Height: 440, verifyIncremental: true})
+	defer hd.Close()
+	hd.Focus("df/month")
+	must(t, hd.Press("alt-down"))
+	hd.do(func() {
+		pop := hd.w.presented.byID.get("df/calendar-dialog")
+		if pop == nil || pop.style.set[0]&(sFontSize|sWeight|sLineHeight) != sFontSize|sWeight|sLineHeight {
+			t.Fatalf("date popup missing inline typography defaults: %v", pop)
+		}
+	})
+	noErrors(t, hd)
+}

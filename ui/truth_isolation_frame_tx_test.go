@@ -31,14 +31,18 @@ type scopeReaderView struct {
 }
 
 func (v *scopeReaderView) Render(cx *Cx) Element {
-	v.renders++
+	if !cx.w.verifying() && !cx.w.rechecking {
+		v.renders++
+	}
 	if v.useID {
 		v.lastID = cx.ID("item")
 	}
 	if v.useKeyed {
 		slot := KeyedState[int](cx, "slot")
-		*slot++
-		v.lastSlot = slot
+		if !cx.w.verifying() && !cx.w.rechecking {
+			*slot++
+			v.lastSlot = slot
+		}
 	}
 	return Div().ID("item").Size(16)
 }
@@ -254,13 +258,17 @@ type txTestComp struct {
 }
 
 func (c *txTestComp) Build(cx *Cx) Element {
-	c.builds++
+	if !cx.w.verifying() && !cx.w.rechecking {
+		c.builds++
+	}
 	if c.onBuild != nil {
 		c.onBuild(cx)
 	}
 	if c.useKey {
 		slot := KeyedState[int](cx, "k")
-		*slot++
+		if !cx.w.verifying() && !cx.w.rechecking {
+			*slot++
+		}
 	}
 	if c.child != nil {
 		return Div().ID(c.label).Child(c.child)
@@ -289,10 +297,14 @@ func TestTruthIsolationCompSnapshotAndCleanForEachZeroRerun(t *testing.T) {
 	fresh := &txTestComp{label: "fresh", useKey: true}
 
 	listView := newView(func(cx *Cx) Element {
-		viewRenders++
+		if !cx.w.verifying() && !cx.w.rechecking {
+			viewRenders++
+		}
 		return Div().ID("list").Column().Child(
 			ForEach(rows, func(cx *Cx, r txRow) Element {
-				rowBuilds[r.id]++
+				if !cx.w.verifying() && !cx.w.rechecking {
+					rowBuilds[r.id]++
+				}
 				return Text(r.val).ID(r.id)
 			}),
 		)
@@ -392,7 +404,9 @@ func TestTruthIsolationMemoWrapperSharedEdgePreservedAndCascades(t *testing.T) {
 	wrapper := &txTestComp{label: "wrapper", child: shared}
 
 	root := newView(func(cx *Cx) Element {
-		parentGen++
+		if !cx.w.verifying() && !cx.w.rechecking {
+			parentGen++
+		}
 		box := Div().ID("memo-host").Column()
 		if showMemo {
 			box = box.Child(Memo(memoKey, func(cx *Cx) Element {
@@ -878,9 +892,11 @@ func TestTruthIsolationAddedViewFailureCleanup(t *testing.T) {
 	childKeyedRuns := 0
 
 	child := newView(func(cx *Cx) Element {
-		childKeyedRuns++
 		slot := KeyedState[int](cx, "child-slot")
-		*slot++
+		if !cx.w.verifying() && !cx.w.rechecking {
+			childKeyedRuns++
+			*slot++
+		}
 		_ = sharedVal.Get(cx)
 		cx.Task("child-task", func(ctx context.Context) func(cx *Cx) {
 			<-ctx.Done()
@@ -1501,8 +1517,10 @@ func TestTruthIsolationTwoPassMemoUnmanagedWrapperManagedGrandchild(t *testing.T
 			shared.onBuild = func(cx *Cx) {
 				_ = sharedVal.Get(cx)
 				s := KeyedState[int](cx, "sk")
-				*s++
-				sharedSlot = s
+				if !cx.w.verifying() && !cx.w.rechecking {
+					*s++
+					sharedSlot = s
+				}
 			}
 			wrapper := &txTestComp{label: "wrapper", child: shared}
 

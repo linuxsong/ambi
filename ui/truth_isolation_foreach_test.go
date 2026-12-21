@@ -1338,8 +1338,11 @@ func TestNestedHostForEachAndSkipRollbackDoesNotResurrectRetiredParentGroup(t *t
 		if hr := e.comps[host]; !hr.dirty || hr.build != nil {
 			return fmt.Sprintf("%s: host component cache not dirty/reset on rollback: %+v", label, hr)
 		}
-		if grp := h.w.componentChildren[e][retiredOut]; len(grp) != 0 {
-			return fmt.Sprintf("%s: rollback resurrected retired host group %d in componentChildren: %v", label, retiredOut, grp)
+		if len(h.w.retiredChildren) != 0 {
+			return fmt.Sprintf("%s: rollback left uncommitted entries in retiredChildren: %v", label, h.w.retiredChildren)
+		}
+		if grp := h.w.componentChildren[e][retiredOut]; len(grp) == 0 {
+			return fmt.Sprintf("%s: rollback dropped committed host group %d from componentChildren", label, retiredOut)
 		}
 		for _, candOut := range candOuts {
 			if grp := h.w.componentChildren[e][candOut]; len(grp) != 0 {

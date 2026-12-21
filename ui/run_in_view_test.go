@@ -118,8 +118,8 @@ func TestRunInViewTargetAndUntrackedReads(t *testing.T) {
 	h.do(func() {
 		e := h.w.views[host]
 		c := e.comps[component]
-		if e.windowDeps != 0 || e.readTheme || e.readDirection != LayoutDirectionAutomatic ||
-			c.readTheme || c.readDirection != LayoutDirectionAutomatic {
+		if e.windowDeps != 0 || e.readFlags&viewReadTheme != 0 || e.readDirection != LayoutDirectionAutomatic ||
+			c.readFlags&viewReadTheme != 0 || c.readDirection != LayoutDirectionAutomatic {
 			t.Error("event subscribed to the window environment")
 		}
 		for _, s := range []*valueSource{&value.source, &derived.node.source, &animated.source} {

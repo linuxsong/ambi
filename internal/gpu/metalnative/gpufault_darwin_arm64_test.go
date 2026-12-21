@@ -6,7 +6,9 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/linuxsong/ambi/internal/gpu"
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
+	"github.com/linuxsong/ambi/internal/scene"
 )
 
 func TestMetalFaultOpenStages(t *testing.T) {
@@ -131,5 +133,88 @@ func TestMetalFaultMultiSlotOpenAndSubmit(t *testing.T) {
 				t.Fatalf("slot %d pixel[0..3] = %v, want R~%d A=255", i, data[:4], wantR)
 			}
 		})
+	}
+}
+
+func TestMetalFaultSurfaceContextIntegration(t *testing.T) {
+	t.Cleanup(func() { webgpu.SetFaultForTest("") })
+
+	dev := openSurfaceDevice(t, 3)
+	layer := newBareMetalLayer(t, dev.rt)
+	ctx, err := gpu.NewContext(dev)
+	if err != nil {
+		dev.Close()
+		t.Fatalf("gpu.NewContext failed: %v", err)
+	}
+
+	// 1. FaultSurface must abort NewSurface with StageSurface.
+	webgpu.SetFaultForTest("surface:1")
+	if surf, serr := ctx.NewSurface(metalLayerTarget(layer)); surf != nil || serr == nil {
+		ctx.Close()
+		t.Fatalf("NewSurface under FaultSurface = (%v, %v), want error", surf, serr)
+	} else if stage, ok := webgpu.StageOf(serr); !ok || stage != webgpu.StageSurface {
+		ctx.Close()
+		t.Fatalf("NewSurface stage = (%v, %v), want StageSurface", stage, ok)
+	}
+
+	// 2. Normal creation, configure, and render on bare CAMetalLayer.
+	surf, err := ctx.NewSurface(metalLayerTarget(layer))
+	if err != nil {
+		ctx.Close()
+		t.Fatalf("NewSurface failed: %v", err)
+	}
+	if err := surf.Configure(64, 64); err != nil {
+		ctx.Close()
+		t.Fatalf("Surface.Configure failed: %v", err)
+	}
+	if err := surf.Render(&scene.Scene{}, nil); err != nil {
+		ctx.Close()
+		t.Fatalf("Surface.Render failed: %v", err)
+	}
+
+	// 3. FaultPresent must fail at StageSurface without stalling the drawable pool.
+	webgpu.SetFaultForTest("present:1")
+	if err := surf.Render(&scene.Scene{}, nil); err == nil {
+		ctx.Close()
+		t.Fatal("Surface.Render under FaultPresent succeeded, want error")
+	} else if stage, ok := webgpu.StageOf(err); !ok || stage != webgpu.StageSurface {
+		ctx.Close()
+		t.Fatalf("FaultPresent stage = (%v, %v), want StageSurface", stage, ok)
+	}
+	if err := surf.Render(&scene.Scene{}, nil); err != nil {
+		ctx.Close()
+		t.Fatalf("Surface.Render after FaultPresent failed: %v", err)
+	}
+
+	// 4. FaultLost triggers DestroyForTest and StageDeviceLost; layer stays reusable after Close.
+	webgpu.SetFaultForTest("lost:1")
+	if err := surf.Render(&scene.Scene{}, nil); err == nil {
+		ctx.Close()
+		t.Fatal("Surface.Render under FaultLost succeeded, want error")
+	} else if stage, ok := webgpu.StageOf(err); !ok || stage != webgpu.StageDeviceLost {
+		ctx.Close()
+		t.Fatalf("FaultLost stage = (%v, %v), want StageDeviceLost", stage, ok)
+	}
+	ctx.Close()
+
+	// Confirm the 3-drawable pool recovers cleanly on a fresh Context.
+	dev2 := openSurfaceDevice(t, 3)
+	ctx2, err := gpu.NewContext(dev2)
+	if err != nil {
+		dev2.Close()
+		t.Fatalf("recovery gpu.NewContext failed: %v", err)
+	}
+	defer ctx2.Close()
+	surf2, err := ctx2.NewSurface(metalLayerTarget(layer))
+	if err != nil {
+		t.Fatalf("recovery NewSurface failed: %v", err)
+	}
+	if err := surf2.Configure(64, 64); err != nil {
+		t.Fatalf("recovery Configure failed: %v", err)
+	}
+	for i := range 4 {
+		if err := surf2.Render(&scene.Scene{}, nil); err != nil {
+			t.Fatalf("recovery frame %d Render failed: %v", i, err)
+		}
 	}
 }

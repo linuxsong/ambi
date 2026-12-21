@@ -111,8 +111,11 @@ func TestDeviceInterfaceSplitCounts(t *testing.T) {
 	if got := surfaceType.NumMethod(); got != 7 {
 		t.Fatalf("SurfaceDevice methods = %d, want 7", got)
 	}
-	if got := deviceType.NumMethod(); got != 48 {
-		t.Fatalf("Device methods = %d, want 48", got)
+	if got := deviceType.NumMethod(); got != 47 {
+		t.Fatalf("Device methods = %d, want 47", got)
+	}
+	if _, ok := deviceType.MethodByName("BindGroupLayout"); ok {
+		t.Fatal("Device must not expose implicit BindGroupLayout")
 	}
 	if _, ok := renderType.MethodByName("BindGroupLayout"); ok {
 		t.Fatal("RenderDevice must not expose implicit BindGroupLayout")

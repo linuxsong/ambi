@@ -84,6 +84,7 @@ const (
 	postCommitVectorIconCallback
 	postCommitWebViewLoad
 	postCommitHideIMECommit
+	postCommitModalStep
 	postCommitNavNavigate
 )
 
@@ -196,7 +197,13 @@ func (w *windowRuntime) enqueueOrRunDateChange(cx *Cx, fullID string, dst *[]pos
 func (w *windowRuntime) drainPostCommit() {
 	w.setCommitPhase(phaseDraining)
 	i := 0
+	var modalScope modalBurstScope
+	if w.app != nil {
+		modalScope.enter(w.app)
+	}
+	completed := false
 	defer func() {
+		modalScope.exit(completed)
 		w.finishDrainPostCommit(i)
 	}()
 	for i < len(w.postCommit) {
@@ -208,6 +215,7 @@ func (w *windowRuntime) drainPostCommit() {
 		i++
 		w.dispatchPostCommit(ev)
 	}
+	completed = true
 }
 
 func (w *windowRuntime) enqueueHideIMECommit(fn *node, s string) {
@@ -376,6 +384,9 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 
 	case postCommitHideIMECommit:
 		w.dispatchPostCommitHideIMECommit(ev)
+
+	case postCommitModalStep:
+		w.dispatchPostCommitModalStep()
 
 	case postCommitScroll:
 		if ev.onScroll != nil {

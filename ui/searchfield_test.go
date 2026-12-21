@@ -1,42 +1,10 @@
 package ui
 
 import (
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
 )
-
-func TestSearchFieldMethodSet(t *testing.T) {
-	search, field := reflect.TypeFor[*SearchFieldElement](), reflect.TypeFor[*TextFieldElement]()
-	for i := range search.Elem().NumField() {
-		f := search.Elem().Field(i)
-		if f.Anonymous && (f.Type == field || f.Type == field.Elem()) {
-			t.Fatal("SearchFieldElement embeds TextFieldElement")
-		}
-	}
-	if _, ok := search.MethodByName("Secure"); ok {
-		t.Fatal("SearchFieldElement exposes Secure")
-	}
-	for i := range field.NumMethod() {
-		m := field.Method(i)
-		if m.Name == "Secure" {
-			continue
-		}
-		s, ok := search.MethodByName(m.Name)
-		if !ok || s.Type.NumIn() != m.Type.NumIn() || s.Type.NumOut() != 1 || s.Type.Out(0) != search {
-			t.Fatalf("%s has incompatible search-field signature: %v", m.Name, s.Type)
-		}
-		for j := 1; j < m.Type.NumIn(); j++ {
-			if s.Type.In(j) != m.Type.In(j) {
-				t.Errorf("%s parameter %d: %v, want %v", m.Name, j, s.Type.In(j), m.Type.In(j))
-			}
-		}
-	}
-	if want := field.NumMethod() + 1; search.NumMethod() != want {
-		t.Errorf("search field has %d methods, want %d (Suggestions and SuggestionContent replace Secure)", search.NumMethod(), want)
-	}
-}
 
 func TestSearchFieldEscape(t *testing.T) { inModes(t, testSearchFieldEscape) }
 

@@ -156,6 +156,9 @@ type otFileFaces struct {
 
 // coreTextAvailable loads the frameworks once and reports success.
 func coreTextAvailable() bool {
+	if textEngineDisabledByEnv() {
+		return false
+	}
 	ctOnce.Do(func() { ctErr = loadCoreText() })
 	return ctErr == nil
 }

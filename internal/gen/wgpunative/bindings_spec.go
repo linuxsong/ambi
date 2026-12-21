@@ -41,7 +41,6 @@ var bindings = []bindingSpec{
 	{"wgpuTextureViewRelease", "textureViewRelease"},
 	{"wgpuSamplerRelease", "samplerRelease"},
 	{"wgpuShaderModuleRelease", "shaderModuleRelease"},
-	{"wgpuRenderPipelineGetBindGroupLayout", "pipelineGetBindGroupLay"},
 	{"wgpuRenderPipelineRelease", "pipelineRelease"},
 	{"wgpuBindGroupLayoutRelease", "bindGroupLayoutRelease"},
 	{"wgpuPipelineLayoutRelease", "pipelineLayoutRelease"},

@@ -2,6 +2,7 @@ package metalnative
 
 import (
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
@@ -127,6 +128,31 @@ func TestCandidateDiagnosticsAndReportFormatting(t *testing.T) {
 	}
 	if strings.Contains(txt, "PATH=/bin") {
 		t.Fatalf("report leaked non-AMBI env var:\n%s", txt)
+	}
+}
+
+func TestEmitDiagnosticReportSuppressesWhenRequested(t *testing.T) {
+	t.Setenv(InfoEnv, "1")
+	origStderr := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	defer func() { os.Stderr = origStderr }()
+
+	rep := &OpenReport{FormatVersion: DiagnosticReportVersion, Backend: webgpu.BackendMetal}
+	emitDiagnosticReport(rep, true)
+	emitDiagnosticReport(rep, false)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	n, _ := r.Read(buf)
+	_ = r.Close()
+	got := string(buf[:n])
+	if gotCount := strings.Count(got, "ambi GPU info (version 1)"); gotCount != 1 {
+		t.Fatalf("diagnostic header count = %d, want 1 (output=%q)", gotCount, got)
 	}
 }
 

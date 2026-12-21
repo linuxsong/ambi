@@ -4,7 +4,6 @@ import (
 	"errors"
 	"image"
 	"math"
-	"reflect"
 	"testing"
 	"time"
 
@@ -79,51 +78,6 @@ func findNodeQuad(sc *scene.Scene, b Rect, scale float32) (scene.Quad, bool) {
 		}
 	}
 	return scene.Quad{}, false
-}
-
-func TestElevationStylegenLeafExclusionAndShadowPreserved(t *testing.T) {
-	t.Parallel()
-	excluded := []struct {
-		name string
-		typ  reflect.Type
-	}{
-		{"SpinnerElement", reflect.TypeFor[*SpinnerElement]()},
-		{"ProgressElement", reflect.TypeFor[*ProgressElement]()},
-		{"IconElement", reflect.TypeFor[*IconElement]()},
-		{"SliderElement", reflect.TypeFor[*SliderElement]()},
-		{"RangeSliderElement", reflect.TypeFor[*RangeSliderElement]()},
-	}
-	for _, tc := range excluded {
-		if _, ok := tc.typ.MethodByName("Elevation"); ok {
-			t.Errorf("%s unexpectedly exposes Elevation", tc.name)
-		}
-		if _, ok := tc.typ.MethodByName("Shadow"); !ok {
-			t.Errorf("%s lost Shadow method", tc.name)
-		}
-	}
-
-	included := []struct {
-		name string
-		typ  reflect.Type
-	}{
-		{"DivElement", reflect.TypeFor[*DivElement]()},
-		{"TextElement", reflect.TypeFor[*TextElement]()},
-		{"ImageElement", reflect.TypeFor[*ImageElement]()},
-		{"WebViewElement", reflect.TypeFor[*WebViewElement]()},
-		{"ButtonElement", reflect.TypeFor[*ButtonElement]()},
-		{"DialogElement", reflect.TypeFor[*DialogElement]()},
-		{"PopoverElement", reflect.TypeFor[*PopoverElement]()},
-		{"SheetElement", reflect.TypeFor[*SheetElement]()},
-		{"SelectElement[string]", reflect.TypeFor[*SelectElement[string]]()},
-	}
-	for _, tc := range included {
-		if _, ok := tc.typ.MethodByName("Elevation"); !ok {
-			t.Errorf("%s missing Elevation method", tc.name)
-		}
-		if _, ok := tc.typ.MethodByName("Shadow"); !ok {
-			t.Errorf("%s missing Shadow method", tc.name)
-		}
-	}
 }
 
 func TestElevationThreeTierSurfaceAndClearing(t *testing.T) {

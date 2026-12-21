@@ -27,7 +27,7 @@ func TestGUIAccessibilityListBoxAndOption(t *testing.T) {
 	}
 
 	onMain(t, func() {
-		w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{emptyBox, box}})
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{emptyBox, box}})
 
 		emptyEl := w.ax.nodes[axKey{id: "empty"}].el
 		if got := goString(send(emptyEl, "accessibilityRole")); got != "AXList" {
@@ -43,7 +43,7 @@ func TestGUIAccessibilityListBoxAndOption(t *testing.T) {
 		h1Next := *h1
 		boxNext := *box
 		boxNext.Children = []*platform.AXNode{&h1Next, opt1, opt2}
-		w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{emptyBox, &boxNext}})
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{emptyBox, &boxNext}})
 		if got := int(send(h1El, "accessibilityIndex")); got != 99 {
 			t.Errorf("heading AXIndex = %d, sentinel 99 overwritten", got)
 		}

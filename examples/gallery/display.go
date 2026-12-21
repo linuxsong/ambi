@@ -1,22 +1,14 @@
 package main
 
 import (
-	"context"
 	"fmt"
-	"log/slog"
-	"runtime"
 
 	"github.com/linuxsong/ambi/ui"
 )
 
-// Display diagnostics are emitted on the UI thread when a backend is
-// selected or a surface is resized. The Gallery is the first window.
+// displayPage hosts interactive display, input, cursor, and clipboard diagnostics.
 type displayPage struct {
-	backend string
-	scale   float64
-	window  string
-	handle  *ui.Handle
-	wheel   *ui.WheelEvent
+	wheel *ui.WheelEvent
 
 	zoom                         float32
 	first, second, lines, secure string
@@ -25,60 +17,8 @@ type displayPage struct {
 	activationTarget             *ui.Window
 }
 
-type displayLog struct {
-	slog.Handler
-	page *displayPage
-}
-
-func (*displayLog) Enabled(_ context.Context, level slog.Level) bool {
-	return level == slog.LevelDebug
-}
-
-func (l *displayLog) Handle(_ context.Context, r slog.Record) error {
-	p := l.page
-	switch r.Message {
-	case "ambi window backend":
-		r.Attrs(func(a slog.Attr) bool {
-			if a.Key == "backend" {
-				p.backend = a.Value.String()
-			}
-			return true
-		})
-	case "ambi window size":
-		var id string
-		var scale float64
-		r.Attrs(func(a slog.Attr) bool {
-			switch a.Key {
-			case "window":
-				id = a.Value.String()
-			case "scale":
-				scale = a.Value.Float64()
-			}
-			return true
-		})
-		if p.window == "" {
-			p.window = id
-		}
-		if id == p.window && scale > 0 && p.scale != scale {
-			p.scale = scale
-			if p.handle != nil {
-				p.handle.Update(func(*ui.Cx) {})
-			}
-		}
-	}
-	return nil
-}
-
 func (p *displayPage) Render(cx *ui.Cx) ui.Element {
-	p.handle = cx.Handle()
-	backend := p.backend
-	if backend == "" {
-		backend = runtime.GOOS
-	}
-	scale := "Unreported"
-	if p.scale > 0 {
-		scale = fmt.Sprintf("%g×", p.scale)
-	}
+	scale := fmt.Sprintf("%g×", cx.WindowScale())
 	event := "Scroll here with a mouse wheel or trackpad."
 	if e := p.wheel; e != nil {
 		event = fmt.Sprintf("Precise = %t   ΔX = %.2f   ΔY = %.2f", e.Precise, e.DeltaX, e.DeltaY)
@@ -87,7 +27,6 @@ func (p *displayPage) Render(cx *ui.Cx) ui.Element {
 		p.zoom = 1
 	}
 	return ui.Div().ID("display").Column().Gap(12).
-		Child(ui.Text("Window backend: " + backend).ID("backend")).
 		Child(ui.Text("Surface scale: " + scale).ID("scale")).
 		Child(ui.Div().ID("wheel-pad").Height(128).Padding(16).Background(cx.Theme().Surface).
 			OnWheel(func(_ *ui.Cx, e ui.WheelEvent) bool {

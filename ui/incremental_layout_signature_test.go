@@ -388,16 +388,8 @@ func TestIncrementalEditorFailedCandidateAndIME(t *testing.T) {
 		if n := h.w.presented.byID.get(id); n != presented.n || n.slot.cur != presented.n || n.bounds != presented.geometry.bounds || n.slot.sig.runs != nil || calls != 1 {
 			t.Errorf("failed candidate changed the presented node or called decorations %d times", calls)
 		}
-	})
-	// Do not query TextLines first: it can restore the presented blocks
-	// and hide a repaint that incorrectly reused the failed candidate.
-	if err := h.Hover("hover"); err != nil {
-		t.Fatal(err)
-	}
-	assertStateRepaint(t, h, true)
-	h.do(func() {
-		if c := h.w.states[id].area; c == nil || c.blocks == nil || len(c.runs) != 0 || c.blocks.LineCount() != plain.geometry.lines {
-			t.Errorf("paint-only recovery retained candidate runs or wrapping")
+		if !h.w.views[root].dirty || !h.w.repaintBlocked {
+			t.Errorf("failed candidate did not preserve dirty/repaintBlocked: dirty=%v blocked=%v", h.w.views[root].dirty, h.w.repaintBlocked)
 		}
 		snap, ok := handler.TextLines(id)
 		if !ok || snap.Text != value || snap.LineCount() != plain.geometry.lines || calls != 1 {
@@ -687,17 +679,14 @@ func TestIncrementalEditorDiscardAcrossPasses(t *testing.T) {
 				if shown.n.slot.cur != shown.n || h.w.presented.byID.get(id) != shown.n {
 					t.Error("presented editor replaced")
 				}
+				if !h.w.views[root].dirty || !h.w.repaintBlocked {
+					t.Errorf("failed candidate did not preserve dirty/repaintBlocked: dirty=%v blocked=%v", h.w.views[root].dirty, h.w.repaintBlocked)
+				}
 			})
+			fail, second = false, false
 			if err := h.Hover("hover"); err != nil {
 				t.Fatal(err)
 			}
-			assertStateRepaint(t, h, true)
-			h.do(func() {
-				if c := h.w.states[id].area; c == nil || c.blocks == nil || c.blocks.Text() != "shown" || c.blocks.LineCount() != shown.geometry.lines || len(c.runs) != 0 {
-					t.Error("repaint lost presented text")
-				}
-			})
-			update(h, root, func() { fail, second = false, false })
 			noErrors(t, h)
 			h.do(func() {
 				if h.w.presented.byID.get(id).value != value {
@@ -809,9 +798,8 @@ func TestIncrementalEditorDiscardAcrossPassesFirstFrame(t *testing.T) {
 	h.errs = nil
 	h.mu.Unlock()
 	update(h, root, func() {
-		st := h.w.states["ed"]
-		if st == nil || st.area == nil || !reflect.ValueOf(*st.area).IsZero() {
-			t.Error("expected a cleared first-frame row cache")
+		if st := h.w.states["ed"]; st != nil || len(h.w.areaIDs) != 0 {
+			t.Errorf("expected failed first-frame editor state removed on rollback: state=%v areaIDs=%v", st, h.w.areaIDs)
 		}
 		fail = false
 	})

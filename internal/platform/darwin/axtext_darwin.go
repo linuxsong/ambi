@@ -268,9 +268,10 @@ type axText struct {
 // otherwise.
 func axTextOf(self objc.ID) (axText, bool) {
 	r, ok := axLookup(self)
-	if !ok || !r.text {
+	if !ok || !r.text || !axRecordLive(r) {
 		return axText{}, false
 	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
 	if w := r.win; isMainThread() && w.live() && w.ime.drawn && w.ime.id == r.id {
 		if st, ok := w.textState(); ok && st.SelStart >= 0 && st.SelStart <= st.SelEnd && st.SelEnd <= len(st.Text) {
 			if w.ime.selecting {
@@ -305,11 +306,15 @@ func toldSelection(st platform.TextState, sel [2]int) platform.TextState {
 // field and has no composition; other fields ignore it.
 func axTextSet(self objc.ID, set func(w *window, st platform.TextState)) {
 	r, ok := axLookup(self)
-	if !ok || !r.text || !r.editable {
+	if !ok || !r.text || !axRecordLive(r) {
+		return
+	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
+	if !r.editable || r.win.app == nil {
 		return
 	}
 	w, id := r.win, r.id
-	theApp.Post(func() {
+	w.app.Post(func() {
 		if !w.live() || !w.ime.drawn || w.ime.id != id {
 			return
 		}
@@ -373,6 +378,9 @@ func characterRange(s string, u uint64) nsRange {
 // focused Drawn field id moved. Like NSTextView's, the notification has no
 // user info: they compare the selection with the one they knew.
 func (w *window) axTextSelected(id string) {
+	if !w.ax.active {
+		return
+	}
 	if info := w.ax.nodes[axKey{id: id}]; info != nil && info.text {
 		nsAccessibilityPostNotification(info.el, nsString("AXSelectedTextChanged"))
 	}

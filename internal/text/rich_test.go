@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -164,10 +165,41 @@ func checkLineAt(t *testing.T, p *Paragraph, want int, y float32) {
 	}
 }
 
-// Italic runs use the bundled Go italics.
+// Italic runs use the bundled Go italics (or synthetic obliques on js/wasm).
 func TestItalicFaces(t *testing.T) {
 	fs := newGoFS(t)
 	face := func(st Style) uint32 { return fs.Layout("x", st, LayoutOptions{}).Lines[0].Glyphs[0].Face }
+	if runtime.GOOS == "js" {
+		regular := face(Style{Size: 14})
+		monoRegular := face(Style{Size: 14, Mono: true})
+		cases := []struct {
+			st       Style
+			baseID   uint32
+			wantPath string
+			wantBold bool
+		}{
+			{Style{Size: 14, Italic: true}, regular, "go:Go", false},
+			{Style{Size: 14, Italic: true, Weight: WeightBold}, regular, "go:Go", true},
+			{Style{Size: 14, Italic: true, Mono: true}, monoRegular, "go:Go Mono", false},
+			{Style{Size: 14, Italic: true, Mono: true, Weight: WeightBold}, monoRegular, "go:Go Mono", true},
+		}
+		seen := map[uint32]bool{regular: true, monoRegular: true}
+		for _, c := range cases {
+			gotID := face(c.st)
+			rec := testFaceByID(fs, gotID)
+			if gotID == c.baseID || seen[gotID] || rec == nil || rec.path != c.wantPath || !rec.oblique || rec.syntheticBold != c.wantBold {
+				t.Errorf("%+v: face %d (%+v), want distinct obliqueTwin path=%q synthBold=%v", c.st, gotID, rec, c.wantPath, c.wantBold)
+			}
+			seen[gotID] = true
+		}
+		p := fs.LayoutRuns("up it", []Run{{End: 3}, {End: 5, Italic: true}}, Style{Size: 14}, LayoutOptions{})
+		gs := p.Lines[0].Glyphs
+		last := testFaceByID(fs, gs[len(gs)-1].Face)
+		if gs[0].Face == gs[len(gs)-1].Face || last == nil || last.path != "go:Go" || !last.oblique || last.syntheticBold {
+			t.Fatalf("italic run faces %d %d (%+v)", gs[0].Face, gs[len(gs)-1].Face, last)
+		}
+		return
+	}
 	cases := []struct {
 		st   Style
 		want *faceRec

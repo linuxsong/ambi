@@ -580,7 +580,15 @@ func TestLayoutCache(t *testing.T) {
 	if q := fs.Layout("cached text", st, LayoutOptions{MaxWidth: 101, Wrap: true}); q == p {
 		t.Error("different options returned the same paragraph")
 	}
-	if q := fs.Layout("cached text", Style{Size: 14, Weight: WeightBold}, opt); q == p || q.Width <= p.Width {
+	if q := fs.Layout("cached text", Style{Size: 14, Weight: WeightBold}, opt); runtime.GOOS == "js" {
+		// js/wasm synthesizes bold while keeping shaping advances unchanged.
+		qFace := q.Lines[0].Glyphs[0].Face
+		pFace := p.Lines[0].Glyphs[0].Face
+		qRec := testFaceByID(fs, qFace)
+		if q == p || qFace == pFace || qRec == nil || !qRec.syntheticBold {
+			t.Errorf("bold paragraph face %d (%+v) vs regular face %d", qFace, qRec, pFace)
+		}
+	} else if q == p || q.Width <= p.Width {
 		t.Errorf("bold paragraph %v vs regular %v", q.Width, p.Width)
 	}
 	if q := fs.Layout("cached text", Style{Size: 14, Mono: true}, opt); q.Lines[0].Glyphs[0].Face == p.Lines[0].Glyphs[0].Face {

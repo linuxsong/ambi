@@ -62,10 +62,23 @@ func TestSystemFontsLayout(t *testing.T) {
 		t.Error("system font glyph did not rasterize")
 	}
 	b := fs.Layout("Hello, World", Style{Size: 14, Weight: WeightBold}, LayoutOptions{})
-	// Variable-font instances share one parsed font; each must still shape
-	// with its own weight.
-	if b.Lines[0].Glyphs[0].Face == g.Face || b.Width <= p.Width {
-		t.Errorf("bold face %d width %v, regular face %d width %v", b.Lines[0].Glyphs[0].Face, b.Width, g.Face, p.Width)
+	bg := b.Lines[0].Glyphs[0]
+	if runtime.GOOS == "js" {
+		// js/wasm ships only Go Regular and Go Mono, so bold uses syntheticBold
+		// which preserves shaping advances and widens rasterized ink.
+		brec := testFaceByID(fs, bg.Face)
+		if bg.Face == g.Face || brec == nil || !brec.syntheticBold {
+			t.Errorf("bold face %d (%+v), regular face %d", bg.Face, brec, g.Face)
+		}
+		regMask, _, _, regOK := fs.RasterizeGlyph(sceneKey(g, 14))
+		boldMask, _, _, boldOK := fs.RasterizeGlyph(sceneKey(bg, 14))
+		if !regOK || !boldOK || boldMask.Rect.Dx() <= regMask.Rect.Dx() {
+			t.Errorf("synthetic bold mask ok=%v width=%d, regular ok=%v width=%d", boldOK, rectWidth(boldMask), regOK, rectWidth(regMask))
+		}
+	} else if bg.Face == g.Face || b.Width <= p.Width {
+		// Variable-font instances share one parsed font; each must still shape
+		// with its own weight.
+		t.Errorf("bold face %d width %v, regular face %d width %v", bg.Face, b.Width, g.Face, p.Width)
 	}
 }
 
@@ -246,7 +259,15 @@ func TestWindowsDiscovery(t *testing.T) {
 		}
 	}
 	check(false, false, "SegUIVar.ttf", "go:Go")
-	check(false, true, "segoeuii.ttf", "go:Go Italic")
+	if runtime.GOOS == "js" {
+		check(false, true, "segoeuii.ttf", "go:Go")
+		ch := fs.chainFor(WeightRegular, FontSansSerif, true, "th")
+		if last := ch.faces[len(ch.faces)-1]; last.path != "go:Go" || !last.oblique {
+			t.Errorf("js italic fallback = %+v, want path=go:Go oblique=true", last)
+		}
+	} else {
+		check(false, true, "segoeuii.ttf", "go:Go Italic")
+	}
 	check(true, false, "CascadiaMono.ttf", "go:Go Mono")
 	if fs.sansI[0].oblique || !fs.sansI[0].italic {
 		t.Fatal("preferred upright replaced the real italic")

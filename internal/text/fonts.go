@@ -13,14 +13,6 @@ import (
 	ot "github.com/go-text/typesetting/font/opentype"
 	"github.com/go-text/typesetting/font/opentype/tables"
 	"github.com/go-text/typesetting/harfbuzz"
-	"golang.org/x/image/font/gofont/gobold"
-	"golang.org/x/image/font/gofont/gobolditalic"
-	"golang.org/x/image/font/gofont/goitalic"
-	"golang.org/x/image/font/gofont/gomono"
-	"golang.org/x/image/font/gofont/gomonobold"
-	"golang.org/x/image/font/gofont/gomonobolditalic"
-	"golang.org/x/image/font/gofont/gomonoitalic"
-	"golang.org/x/image/font/gofont/goregular"
 )
 
 var (
@@ -342,23 +334,16 @@ func (fs *FontSystem) register(r *faceRec) *faceRec {
 	return fs.withSyntheticBold(r, requested)
 }
 
-func (fs *FontSystem) registerGoFonts() error {
-	add := func(fam *family, name string, data []byte, w Weight) {
-		italic := strings.HasSuffix(name, "Italic")
-		slant := slantNormal
-		if italic {
-			slant = slantItalic
-		}
-		*fam = fam.add(fs.register(&faceRec{family: name, weight: w, width: 5, slant: slant, path: "go:" + name, data: data, italic: italic}))
+func (fs *FontSystem) addGoFont(fam *family, name string, data []byte, w Weight) {
+	italic := strings.HasSuffix(name, "Italic")
+	slant := slantNormal
+	if italic {
+		slant = slantItalic
 	}
-	add(&fs.goSans, "Go", goregular.TTF, WeightRegular)
-	add(&fs.goSans, "Go Bold", gobold.TTF, WeightBold)
-	add(&fs.goSansI, "Go Italic", goitalic.TTF, WeightRegular)
-	add(&fs.goSansI, "Go Bold Italic", gobolditalic.TTF, WeightBold)
-	add(&fs.goMono, "Go Mono", gomono.TTF, WeightRegular)
-	add(&fs.goMono, "Go Mono Bold", gomonobold.TTF, WeightBold)
-	add(&fs.goMonoI, "Go Mono Italic", gomonoitalic.TTF, WeightRegular)
-	add(&fs.goMonoI, "Go Mono Bold Italic", gomonobolditalic.TTF, WeightBold)
+	*fam = fam.add(fs.register(&faceRec{family: name, weight: w, width: 5, slant: slant, path: "go:" + name, data: data, italic: italic}))
+}
+
+func (fs *FontSystem) loadGoFonts() error {
 	// The last fallback must always load.
 	for _, r := range slices.Concat(fs.goSans, fs.goSansI, fs.goMono, fs.goMonoI) {
 		if fs.load(r) == nil {

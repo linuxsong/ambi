@@ -59,11 +59,13 @@ func (ic *InitContext) registerScopeResource(r scopedLifecycle) {
 
 type effectNode struct {
 	app       *App
+	scope     Scope
+	env       *envScope
 	fn        func(cx *Cx) (cleanup func())
 	cleanup   func()
 	deps      []depRecord
+	state     computedState
 	activated bool
-	dirty     bool
 	queued    bool
 	running   bool
 	disposed  bool
@@ -74,8 +76,14 @@ func (n *effectNode) activate(cx *Cx) {
 		return
 	}
 	n.app = cx.app
+	if n.scope == nil {
+		n.scope = cx.scope
+	}
+	if n.env == nil {
+		n.env = cx.env
+	}
 	n.activated = true
-	n.dirty = true
+	n.state = computedDirty
 	n.queued = false
 	n.runIfDirty(cx)
 }
@@ -92,7 +100,7 @@ func (n *effectNode) dispose() {
 	}
 	n.disposed = true
 	n.queued = false
-	n.dirty = false
+	n.state = computedClean
 	n.clearDeps()
 	if n.running {
 		return
@@ -127,18 +135,47 @@ func (n *effectNode) replaceDeps(next []depRecord) {
 	n.deps = next
 }
 
-func (n *effectNode) onInvalidate(pass *notifyPass, _ bool) {
+func (n *effectNode) onInvalidate(pass *notifyPass, dirty bool) {
 	if n.disposed {
 		return
 	}
-	pass.addEffect(n)
+	pass.addEffect(n, dirty)
+}
+
+func (n *effectNode) checkDepsChanged() bool {
+	for _, rec := range n.deps {
+		rec.dep.depPull()
+	}
+	for _, rec := range n.deps {
+		if rec.dep.depVersion() != rec.version {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *effectNode) buildEffectCx(cx *Cx, recorder *readRecorder) *Cx {
+	scope := cx.scope
+	if scope == nil {
+		scope = n.scope
+	}
+	effCx := cx.withScope(scope)
+	if effCx.env == nil {
+		effCx.env = n.env
+	}
+	effCx.readTarget = recorder
+	return effCx
 }
 
 func (n *effectNode) runIfDirty(cx *Cx) {
-	if n == nil || n.disposed || !n.dirty {
+	if n == nil || n.disposed || n.state == computedClean {
 		return
 	}
-	n.dirty = false
+	if n.state == computedCheck && !n.checkDepsChanged() {
+		n.state = computedClean
+		return
+	}
+	n.state = computedClean
 	if old := n.cleanup; old != nil {
 		n.cleanup = nil
 		old()
@@ -147,8 +184,7 @@ func (n *effectNode) runIfDirty(cx *Cx) {
 		return
 	}
 	var recorder readRecorder
-	effCx := cx.withScope(cx.scope)
-	effCx.readTarget = &recorder
+	effCx := n.buildEffectCx(cx, &recorder)
 	n.running = true
 	var cleanup func()
 	completed := false
@@ -174,11 +210,11 @@ func (n *effectNode) runIfDirty(cx *Cx) {
 	n.cleanup = cleanup
 	n.replaceDeps(recorder.reads)
 	for _, rec := range n.deps {
-		if rec.dep.depVersion() != rec.version {
-			n.dirty = true
+		if rec.dep.depVersion() != rec.version || rec.dep.depIsStale() {
+			n.state = computedDirty
 			if n.app != nil {
 				n.app.enqueueEffect(n)
-				if !n.app.draining {
+				if !n.app.draining && n.app.batchDepth == 0 {
 					n.app.schedulePost()
 				}
 			}
@@ -201,28 +237,48 @@ func (e EffectHandle) Dispose() {
 	e.node.dispose()
 }
 
+func isNilScope(scope Scope) bool {
+	switch s := scope.(type) {
+	case nil:
+		return true
+	case *Cx:
+		return s == nil
+	case *InitContext:
+		return s == nil
+	case *componentSlot:
+		return s == nil
+	default:
+		return false
+	}
+}
+
 // Effect registers a reactive side effect on scope (*InitContext or post-commit/event *Cx).
-// Panics if scope is nil or if called during forbidden frame phases.
-// A nil fn is a safe no-op returning the zero EffectHandle.
+// Panics if scope is nil (including typed-nil) or if called during forbidden frame phases.
+// A nil fn is a safe no-op returning the zero EffectHandle after phase validation.
 func Effect(scope Scope, fn func(cx *Cx) (cleanup func())) EffectHandle {
-	if scope == nil {
+	if isNilScope(scope) {
 		panic("core: Effect requires a non-nil Scope")
+	}
+	if cx, ok := scope.(*Cx); ok && cx.app != nil {
+		checkWriteAllowed(cx.app, "Effect")
 	}
 	if fn == nil {
 		return EffectHandle{}
 	}
 	node := &effectNode{fn: fn}
 	if cx, ok := scope.(*Cx); ok {
-		if cx.app != nil {
-			checkWriteAllowed(cx.app, "Effect")
-		}
 		node.app = cx.app
+		node.scope = cx.scope
+		node.env = cx.env
 		cx.registerScopeResource(node)
+		if node.disposed {
+			return EffectHandle{node: node}
+		}
 		if slot, isSlot := cx.scope.(*componentSlot); isSlot && !slot.mounted {
 			return EffectHandle{node: node}
 		}
 		node.activated = true
-		node.dirty = true
+		node.state = computedDirty
 		if cx.app != nil {
 			cx.app.enqueueEffect(node)
 			if !cx.app.draining && cx.app.batchDepth == 0 {
@@ -267,12 +323,21 @@ func (p *propsSlot[P]) Get(rc ReadContext) P {
 		var zero P
 		return zero
 	}
-	if rc == nil {
+	app, vrc, track, isNil := inspectReadContext(rc)
+	if isNil {
 		return p.Peek()
 	}
-	app, vrc, track := inspectReadContext(rc)
 	if vrc != nil {
 		checkOwnerMatch(p.src.ownerApp, app, "propsSlot.Get")
+		return p.value
+	}
+	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
+		if p.src.ownerApp != nil {
+			cc.captureApp(p.src.ownerApp, "propsSlot.Get")
+		}
+		if !cc.readOnly {
+			cc.recordRead(&p.src)
+		}
 		return p.value
 	}
 	if track && app != nil {
@@ -385,11 +450,18 @@ type componentSlot struct {
 	resources []scopedLifecycle
 	effects   []*effectNode
 	mounted   bool
+	unmounted bool
 	discarded bool
 }
 
 func (s *componentSlot) registerScopeResource(r scopedLifecycle) {
 	if r == nil {
+		return
+	}
+	if s == nil || s.unmounted || s.discarded {
+		if eff, ok := r.(*effectNode); ok {
+			eff.disposed = true
+		}
 		return
 	}
 	if eff, ok := r.(*effectNode); ok {
@@ -441,6 +513,7 @@ func (s *componentSlot) commitUnmount() {
 		return
 	}
 	s.mounted = false
+	s.unmounted = true
 	for _, eff := range slices.Backward(s.effects) {
 		eff.dispose()
 	}

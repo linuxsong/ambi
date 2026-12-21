@@ -55,6 +55,9 @@ func typeContainsInterface(t reflect.Type) bool {
 		return typeContainsInterface(t.Elem())
 	case reflect.Struct:
 		for f := range t.Fields() {
+			if f.Name == "_" {
+				continue
+			}
 			if typeContainsInterface(f.Type) {
 				return true
 			}
@@ -73,6 +76,9 @@ func typeContainsFloat(t reflect.Type) bool {
 		return typeContainsFloat(t.Elem())
 	case reflect.Struct:
 		for f := range t.Fields() {
+			if f.Name == "_" {
+				continue
+			}
 			if typeContainsFloat(f.Type) {
 				return true
 			}
@@ -111,21 +117,33 @@ func equalAnyWithKind(kind cmpKind, a, b any) bool {
 	case cmpDirect:
 		return a == b
 	case cmpFloat32:
-		fa, _ := a.(float32)
-		fb, _ := b.(float32)
-		return float32Equal(fa, fb)
+		fa, okA := a.(float32)
+		fb, okB := b.(float32)
+		if okA && okB {
+			return float32Equal(fa, fb)
+		}
+		return valuesEqual(a, b)
 	case cmpFloat64:
-		fa, _ := a.(float64)
-		fb, _ := b.(float64)
-		return float64Equal(fa, fb)
+		fa, okA := a.(float64)
+		fb, okB := b.(float64)
+		if okA && okB {
+			return float64Equal(fa, fb)
+		}
+		return valuesEqual(a, b)
 	case cmpComplex64:
-		ca, _ := a.(complex64)
-		cb, _ := b.(complex64)
-		return complex64Equal(ca, cb)
+		ca, okA := a.(complex64)
+		cb, okB := b.(complex64)
+		if okA && okB {
+			return complex64Equal(ca, cb)
+		}
+		return valuesEqual(a, b)
 	case cmpComplex128:
-		ca, _ := a.(complex128)
-		cb, _ := b.(complex128)
-		return complex128Equal(ca, cb)
+		ca, okA := a.(complex128)
+		cb, okB := b.(complex128)
+		if okA && okB {
+			return complex128Equal(ca, cb)
+		}
+		return valuesEqual(a, b)
 	default:
 		return valuesEqual(a, b)
 	}
@@ -139,22 +157,34 @@ func equalSlow[T comparable](kind cmpKind, a, b T) bool {
 	switch kind {
 	case cmpDirect:
 		return a == b
-	case cmpFloat32:
-		fa, _ := any(a).(float32)
-		fb, _ := any(b).(float32)
-		return float32Equal(fa, fb)
-	case cmpFloat64:
-		fa, _ := any(a).(float64)
-		fb, _ := any(b).(float64)
-		return float64Equal(fa, fb)
+	case cmpFloat32, cmpFloat64:
+		return a == b || (containsNaNComparable(a) && containsNaNComparable(b))
 	case cmpComplex64:
-		ca, _ := any(a).(complex64)
-		cb, _ := any(b).(complex64)
-		return complex64Equal(ca, cb)
+		if a == b {
+			return true
+		}
+		if !(containsNaNComparable(a) && containsNaNComparable(b)) {
+			return false
+		}
+		ca, okA := any(a).(complex64)
+		cb, okB := any(b).(complex64)
+		if okA && okB {
+			return complex64Equal(ca, cb)
+		}
+		return valuesEqual(a, b)
 	case cmpComplex128:
-		ca, _ := any(a).(complex128)
-		cb, _ := any(b).(complex128)
-		return complex128Equal(ca, cb)
+		if a == b {
+			return true
+		}
+		if !(containsNaNComparable(a) && containsNaNComparable(b)) {
+			return false
+		}
+		ca, okA := any(a).(complex128)
+		cb, okB := any(b).(complex128)
+		if okA && okB {
+			return complex128Equal(ca, cb)
+		}
+		return valuesEqual(a, b)
 	case cmpCompositeFloat:
 		if a == b {
 			return true
@@ -243,7 +273,11 @@ func safeArrayEqual(a, b reflect.Value) bool {
 }
 
 func safeStructEqual(a, b reflect.Value) bool {
-	for i := range a.NumField() {
+	t := a.Type()
+	for i := range t.NumField() {
+		if t.Field(i).Name == "_" {
+			continue
+		}
 		if !safeValueEqual(a.Field(i), b.Field(i)) {
 			return false
 		}
@@ -273,7 +307,10 @@ func valueDynamicallyComparable(rv reflect.Value) bool {
 		}
 		return true
 	case reflect.Struct:
-		for _, fv := range rv.Fields() {
+		for sf, fv := range rv.Fields() {
+			if sf.Name == "_" {
+				continue
+			}
 			if !valueDynamicallyComparable(fv) {
 				return false
 			}
@@ -307,7 +344,10 @@ func valueContainsNaN(rv reflect.Value) bool {
 		}
 		return false
 	case reflect.Struct:
-		for _, fv := range rv.Fields() {
+		for sf, fv := range rv.Fields() {
+			if sf.Name == "_" {
+				continue
+			}
 			if valueContainsNaN(fv) {
 				return true
 			}

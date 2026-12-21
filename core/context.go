@@ -44,8 +44,11 @@ type ReadSource[T any] interface {
 
 type depNode interface {
 	depOwner() *App
+	depValidateOwner(app *App, op string, seen map[depNode]struct{})
 	depBind(app *App, op string)
+	depAssignOwner(app *App, seen map[depNode]struct{})
 	depVersion() uint64
+	depIsStale() bool
 	depPull()
 	depPeekVersionReadOnly(vrc *verifyReadContext) uint64
 	depSubscribe(sub subscriber)
@@ -212,12 +215,14 @@ func (a *App) flushAfterBatch() {
 		pass.selectors = a.pendingSel
 		a.pendingSel = nil
 	}
+	defer pass.clearQueued()
 	pass.flushSelectors()
 	if len(pass.effects) > 0 {
 		for _, eff := range pass.effects {
 			eff.queued = false
 			a.enqueueEffect(eff)
 		}
+		pass.effects = nil
 	}
 	if len(a.pendingEffects) > 0 || len(a.postQueue) > 0 {
 		a.schedulePost()
@@ -292,6 +297,11 @@ func (a *App) drainPendingEffects() {
 			}
 			clear(a.pendingEffects)
 			a.pendingEffects = a.pendingEffects[:0]
+			for _, sel := range a.pendingSel {
+				sel.queued = false
+			}
+			clear(a.pendingSel)
+			a.pendingSel = a.pendingSel[:0]
 			break
 		}
 		if len(a.pendingSel) > 0 {
@@ -302,9 +312,11 @@ func (a *App) drainPendingEffects() {
 		}
 		batch := a.pendingEffects
 		a.pendingEffects = nil
-		cx := newCx(a)
 		for _, eff := range batch {
 			eff.queued = false
+		}
+		cx := newCx(a)
+		for _, eff := range batch {
 			eff.runIfDirty(cx)
 		}
 		depth++
@@ -493,10 +505,50 @@ func (r *readRecorder) record(dep depNode) {
 // computedContext implements ONLY ReadContext so Computed and ReadTracker callbacks
 // cannot read tree-scoped EnvironmentContext or FrameClock at compile time.
 type computedContext struct {
-	app       *App
-	readOnly  bool
-	verifyCtx *verifyReadContext
-	recorder  readRecorder
+	app         *App
+	capturedApp *App
+	readOnly    bool
+	verifyCtx   *verifyReadContext
+	recorder    readRecorder
+	phasePushed bool
+	prevPhase   framePhase
+}
+
+func (c *computedContext) effectiveApp() *App {
+	if c == nil {
+		return nil
+	}
+	if c.app != nil {
+		return c.app
+	}
+	return c.capturedApp
+}
+
+func (c *computedContext) captureApp(target *App, op string) {
+	if c == nil || target == nil {
+		return
+	}
+	if cur := c.effectiveApp(); cur != nil {
+		checkOwnerMatch(cur, target, op)
+		return
+	}
+	target.checkUIThread(op)
+	if target.phase == phaseVerifyReadOnly {
+		c.readOnly = true
+		c.capturedApp = target
+		return
+	}
+	c.capturedApp = target
+	c.prevPhase = target.phase
+	target.phase = phaseComputed
+	c.phasePushed = true
+}
+
+func (c *computedContext) restorePhase() {
+	if c != nil && c.phasePushed && c.capturedApp != nil {
+		c.capturedApp.phase = c.prevPhase
+		c.phasePushed = false
+	}
 }
 
 func (c *computedContext) recordRead(dep depNode) {
@@ -506,30 +558,30 @@ func (c *computedContext) recordRead(dep depNode) {
 	c.recorder.record(dep)
 }
 
-func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track bool) {
+func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track, isNil bool) {
 	switch ctx := rc.(type) {
 	case nil:
-		return nil, nil, false
+		return nil, nil, false, true
 	case *verifyReadContext:
 		if ctx == nil {
-			return nil, nil, false
+			return nil, nil, false, true
 		}
-		return ctx.app, ctx, false
+		return ctx.app, ctx, false, false
 	case *computedContext:
 		if ctx == nil {
-			return nil, nil, false
+			return nil, nil, false, true
 		}
 		if ctx.readOnly {
-			return ctx.app, ctx.verifyCtx, false
+			return ctx.effectiveApp(), ctx.verifyCtx, false, false
 		}
-		return ctx.app, nil, true
+		return ctx.effectiveApp(), nil, true, false
 	case *Cx:
 		if ctx == nil {
-			return nil, nil, false
+			return nil, nil, false, true
 		}
-		return ctx.app, nil, true
+		return ctx.app, nil, true, false
 	default:
-		return nil, nil, true
+		return nil, nil, true, false
 	}
 }
 
@@ -586,6 +638,23 @@ func (e *envElement) wrappedChild() Element {
 	return e.child
 }
 
+func isNilInterfaceType[T any]() bool {
+	var zero T
+	return any(zero) == nil
+}
+
+func decodeEnvValue[T any](v any, isIface bool) (T, bool) {
+	var zero T
+	if v == nil {
+		if isIface {
+			return zero, true
+		}
+		return zero, false
+	}
+	typed, ok := v.(T)
+	return typed, ok
+}
+
 // WithEnvironment overrides key for descendants of child without creating a RenderNode.
 // Panics if key is the zero EnvironmentKey. Returns emptySlotSingleton if child is empty.
 func WithEnvironment[T any](key EnvironmentKey[T], val T, child Element) Element {
@@ -596,12 +665,13 @@ func WithEnvironment[T any](key EnvironmentKey[T], val T, child Element) Element
 		return emptySlotSingleton
 	}
 	eq := key.equal
+	isIface := isNilInterfaceType[T]()
 	return &envElement{
 		keyID: key.id,
 		val:   val,
 		equal: func(a, b any) bool {
-			va, okA := a.(T)
-			vb, okB := b.(T)
+			va, okA := decodeEnvValue[T](a, isIface)
+			vb, okB := decodeEnvValue[T](b, isIface)
 			if !okA || !okB {
 				return false
 			}
@@ -624,7 +694,7 @@ func ReadEnvironment[T any](ec EnvironmentContext, key EnvironmentKey[T]) T {
 	if !ok {
 		return key.defaultVal
 	}
-	typed, ok := val.(T)
+	typed, ok := decodeEnvValue[T](val, isNilInterfaceType[T]())
 	if !ok {
 		return key.defaultVal
 	}

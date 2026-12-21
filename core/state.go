@@ -121,11 +121,33 @@ func (s *subList) removeSpilled(sub subscriber) {
 }
 
 func (s *subList) notify(pass *notifyPass, dirty bool) {
-	for i := range s.n {
-		s.inline[i].onInvalidate(pass, dirty)
+	total := s.len()
+	if total == 0 {
+		return
 	}
-	for _, sub := range s.more {
-		sub.onInvalidate(pass, dirty)
+	if len(s.more) == 0 {
+		snap := s.inline
+		n := s.n
+		for i := range n {
+			if snap[i] != nil {
+				snap[i].onInvalidate(pass, dirty)
+			}
+		}
+		return
+	}
+	var stackBuf [16]subscriber
+	var snap []subscriber
+	if total <= len(stackBuf) {
+		snap = stackBuf[:total]
+	} else {
+		snap = make([]subscriber, total)
+	}
+	copied := copy(snap, s.inline[:s.n])
+	copy(snap[copied:], s.more)
+	for _, sub := range snap {
+		if sub != nil {
+			sub.onInvalidate(pass, dirty)
+		}
 	}
 }
 
@@ -150,16 +172,45 @@ func (p *notifyPass) addSelector(sel *selectorCore) {
 	p.selectors = append(p.selectors, sel)
 }
 
-func (p *notifyPass) addEffect(eff *effectNode) {
+func (p *notifyPass) addEffect(eff *effectNode, dirty bool) {
 	if eff == nil || eff.disposed {
 		return
 	}
-	eff.dirty = true
+	prev := eff.state
+	if dirty {
+		eff.state = computedDirty
+	} else if prev == computedClean {
+		eff.state = computedCheck
+	}
 	if eff.queued {
 		return
 	}
 	eff.queued = true
 	p.effects = append(p.effects, eff)
+}
+
+func (p *notifyPass) clearQueued() {
+	for i := range p.selCount {
+		if sel := p.inlineSels[i]; sel != nil {
+			sel.queued = false
+			p.inlineSels[i] = nil
+		}
+	}
+	p.selCount = 0
+	for i, sel := range p.selectors {
+		if sel != nil {
+			sel.queued = false
+			p.selectors[i] = nil
+		}
+	}
+	p.selectors = nil
+	for i, eff := range p.effects {
+		if eff != nil {
+			eff.queued = false
+			p.effects[i] = nil
+		}
+	}
+	p.effects = nil
 }
 
 func (p *notifyPass) popSelector() (*selectorCore, bool) {
@@ -191,18 +242,21 @@ func (p *notifyPass) flushSelectors() {
 }
 
 func (p *notifyPass) flush() {
+	defer p.clearQueued()
 	if p.app != nil && p.app.batchDepth > 0 {
 		for {
 			sel, ok := p.popSelector()
 			if !ok {
 				break
 			}
+			sel.queued = true
 			p.app.pendingSel = append(p.app.pendingSel, sel)
 		}
 		for _, eff := range p.effects {
 			eff.queued = false
 			p.app.enqueueEffect(eff)
 		}
+		p.effects = nil
 		return
 	}
 	p.flushSelectors()
@@ -213,6 +267,7 @@ func (p *notifyPass) flush() {
 		eff.queued = false
 		p.app.enqueueEffect(eff)
 	}
+	p.effects = nil
 	p.app.schedulePost()
 }
 
@@ -224,11 +279,23 @@ type sourceCore struct {
 
 func (s *sourceCore) depOwner() *App { return s.ownerApp }
 
+func (s *sourceCore) depValidateOwner(app *App, op string, _ map[depNode]struct{}) {
+	checkOwnerMatch(s.ownerApp, app, op)
+}
+
 func (s *sourceCore) depBind(app *App, op string) {
 	bindOwnerApp(&s.ownerApp, app, op)
 }
 
+func (s *sourceCore) depAssignOwner(app *App, _ map[depNode]struct{}) {
+	if s.ownerApp == nil {
+		s.ownerApp = app
+	}
+}
+
 func (s *sourceCore) depVersion() uint64 { return s.version }
+
+func (s *sourceCore) depIsStale() bool { return false }
 
 func (s *sourceCore) depPull() {}
 
@@ -276,12 +343,21 @@ func (s *State[T]) Get(rc ReadContext) T {
 		var zero T
 		return zero
 	}
-	if rc == nil {
+	app, vrc, track, isNil := inspectReadContext(rc)
+	if isNil {
 		return s.Peek()
 	}
-	app, vrc, track := inspectReadContext(rc)
 	if vrc != nil {
 		checkOwnerMatch(s.src.ownerApp, app, "State.Get")
+		return s.value
+	}
+	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
+		if s.src.ownerApp != nil {
+			cc.captureApp(s.src.ownerApp, "State.Get")
+		}
+		if !cc.readOnly {
+			cc.recordRead(&s.src)
+		}
 		return s.value
 	}
 	if track && app != nil {
@@ -365,12 +441,21 @@ func (s *CustomState[T]) Get(rc ReadContext) T {
 		var zero T
 		return zero
 	}
-	if rc == nil {
+	app, vrc, track, isNil := inspectReadContext(rc)
+	if isNil {
 		return s.Peek()
 	}
-	app, vrc, track := inspectReadContext(rc)
 	if vrc != nil {
 		checkOwnerMatch(s.src.ownerApp, app, "CustomState.Get")
+		return s.value
+	}
+	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
+		if s.src.ownerApp != nil {
+			cc.captureApp(s.src.ownerApp, "CustomState.Get")
+		}
+		if !cc.readOnly {
+			cc.recordRead(&s.src)
+		}
 		return s.value
 	}
 	if track && app != nil {

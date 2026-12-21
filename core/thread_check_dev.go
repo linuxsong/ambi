@@ -2,10 +2,13 @@
 
 package core
 
-import "runtime"
+import (
+	"runtime"
+	"sync/atomic"
+)
 
 type threadGuard struct {
-	ownerGID uint64
+	ownerGID atomic.Uint64
 }
 
 func currentGoroutineID() uint64 {
@@ -30,10 +33,12 @@ func currentGoroutineID() uint64 {
 }
 
 func (a *App) bindUIThread() {
-	if a == nil || a.thread.ownerGID != 0 {
+	if a == nil {
 		return
 	}
-	a.thread.ownerGID = currentGoroutineID()
+	if gid := currentGoroutineID(); gid != 0 {
+		a.thread.ownerGID.CompareAndSwap(0, gid)
+	}
 }
 
 func (a *App) checkUIThread(op string) {
@@ -41,11 +46,14 @@ func (a *App) checkUIThread(op string) {
 		return
 	}
 	gid := currentGoroutineID()
-	if a.thread.ownerGID == 0 {
-		a.thread.ownerGID = gid
-		return
+	owner := a.thread.ownerGID.Load()
+	if owner == 0 {
+		if a.thread.ownerGID.CompareAndSwap(0, gid) {
+			return
+		}
+		owner = a.thread.ownerGID.Load()
 	}
-	if gid != a.thread.ownerGID {
+	if gid != owner {
 		panic(lifecyclePhaseError{op: op, phase: "non-UI thread"})
 	}
 }

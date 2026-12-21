@@ -35,14 +35,44 @@ func (c *computedCore) sub() subscriber {
 
 func (c *computedCore) depOwner() *App { return c.ownerApp }
 
-func (c *computedCore) depBind(app *App, op string) {
-	bindOwnerApp(&c.ownerApp, app, op)
+func (c *computedCore) depValidateOwner(app *App, op string, seen map[depNode]struct{}) {
+	if _, ok := seen[c]; ok {
+		return
+	}
+	seen[c] = struct{}{}
+	checkOwnerMatch(c.ownerApp, app, op)
 	for _, rec := range c.deps {
-		rec.dep.depBind(app, op)
+		rec.dep.depValidateOwner(app, op, seen)
 	}
 }
 
+func (c *computedCore) depAssignOwner(app *App, seen map[depNode]struct{}) {
+	if _, ok := seen[c]; ok {
+		return
+	}
+	seen[c] = struct{}{}
+	if c.ownerApp == nil {
+		c.ownerApp = app
+	}
+	for _, rec := range c.deps {
+		rec.dep.depAssignOwner(app, seen)
+	}
+}
+
+func (c *computedCore) depBind(app *App, op string) {
+	if app == nil {
+		return
+	}
+	app.checkUIThread(op)
+	seen := make(map[depNode]struct{})
+	c.depValidateOwner(app, op, seen)
+	seenBind := make(map[depNode]struct{})
+	c.depAssignOwner(app, seenBind)
+}
+
 func (c *computedCore) depVersion() uint64 { return c.version }
+
+func (c *computedCore) depIsStale() bool { return c.state != computedClean || !c.hasValue }
 
 func (c *computedCore) depPull() { c.pull() }
 
@@ -77,7 +107,7 @@ func (c *computedCore) activate() {
 	sub := c.sub()
 	for _, rec := range c.deps {
 		rec.dep.depSubscribe(sub)
-		if rec.dep.depVersion() != rec.version && c.state == computedClean {
+		if (rec.dep.depVersion() != rec.version || rec.dep.depIsStale()) && c.state == computedClean {
 			c.state = computedCheck
 		}
 	}
@@ -161,7 +191,14 @@ func (c *computedCore) evaluate() {
 		}
 	}()
 	ctx := computedContext{app: c.ownerApp}
+	defer ctx.restorePhase()
 	changed := c.computeFn(&ctx)
+	if ctx.readOnly {
+		return
+	}
+	if ctx.capturedApp != nil {
+		validateAndBindWithDeps(c, ctx.recorder.reads, ctx.capturedApp, "Computed")
+	}
 	c.replaceDeps(ctx.recorder.reads)
 	if changed {
 		c.version++
@@ -169,6 +206,22 @@ func (c *computedCore) evaluate() {
 	c.hasValue = true
 	c.state = computedClean
 	succeeded = true
+}
+
+func validateAndBindWithDeps(host depNode, deps []depRecord, app *App, op string) {
+	if app == nil {
+		return
+	}
+	seen := make(map[depNode]struct{})
+	host.depValidateOwner(app, op, seen)
+	for _, rec := range deps {
+		rec.dep.depValidateOwner(app, op, seen)
+	}
+	seenBind := make(map[depNode]struct{})
+	host.depAssignOwner(app, seenBind)
+	for _, rec := range deps {
+		rec.dep.depAssignOwner(app, seenBind)
+	}
 }
 
 func (c *computedCore) replaceDeps(next []depRecord) {
@@ -242,6 +295,9 @@ func newComputedWithEqual[T any](fn func(rc ReadContext) T, equal func(a, b T) b
 	}
 	c.core.computeFn = func(rc *computedContext) bool {
 		next := c.fn(rc)
+		if rc.readOnly {
+			return false
+		}
 		if c.core.hasValue && c.equal(c.value, next) {
 			return false
 		}
@@ -303,13 +359,26 @@ func (c *Computed[T]) Get(rc ReadContext) T {
 		var zero T
 		return zero
 	}
-	if rc == nil {
+	app, vrc, track, isNil := inspectReadContext(rc)
+	if isNil {
 		return c.Peek()
 	}
-	app, vrc, track := inspectReadContext(rc)
 	if vrc != nil {
 		checkOwnerMatch(c.core.ownerApp, app, "Computed.Get")
 		return c.getReadOnly(vrc)
+	}
+	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
+		if c.core.ownerApp != nil {
+			cc.captureApp(c.core.ownerApp, "Computed.Get")
+		}
+		c.core.pull()
+		if c.core.ownerApp != nil {
+			cc.captureApp(c.core.ownerApp, "Computed.Get")
+		}
+		if !cc.readOnly {
+			cc.recordRead(&c.core)
+		}
+		return c.value
 	}
 	if track && app != nil {
 		c.core.depBind(app, "Computed.Get")
@@ -358,24 +427,74 @@ func NewReadTracker() *ReadTracker {
 
 func (t *ReadTracker) depOwner() *App { return t.ownerApp }
 
-func (t *ReadTracker) depBind(app *App, op string) {
-	bindOwnerApp(&t.ownerApp, app, op)
-	for _, rec := range t.deps {
-		rec.dep.depBind(app, op)
+func (t *ReadTracker) depValidateOwner(app *App, op string, seen map[depNode]struct{}) {
+	if _, ok := seen[t]; ok {
+		return
 	}
+	seen[t] = struct{}{}
+	checkOwnerMatch(t.ownerApp, app, op)
+	for _, rec := range t.deps {
+		rec.dep.depValidateOwner(app, op, seen)
+	}
+}
+
+func (t *ReadTracker) depAssignOwner(app *App, seen map[depNode]struct{}) {
+	if _, ok := seen[t]; ok {
+		return
+	}
+	seen[t] = struct{}{}
+	if t.ownerApp == nil {
+		t.ownerApp = app
+	}
+	for _, rec := range t.deps {
+		rec.dep.depAssignOwner(app, seen)
+	}
+}
+
+func (t *ReadTracker) depBind(app *App, op string) {
+	if app == nil {
+		return
+	}
+	app.checkUIThread(op)
+	seen := make(map[depNode]struct{})
+	t.depValidateOwner(app, op, seen)
+	seenBind := make(map[depNode]struct{})
+	t.depAssignOwner(app, seenBind)
 }
 
 func (t *ReadTracker) depVersion() uint64 { return t.version }
 
+func (t *ReadTracker) depIsStale() bool { return t.state != computedClean }
+
 func (t *ReadTracker) depPull() { t.pull() }
 
 func (t *ReadTracker) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
-	for _, rec := range t.deps {
-		if rec.dep.depPeekVersionReadOnly(vrc) != rec.version {
-			return t.version + 1
+	if vrc.checks == nil {
+		vrc.checks = make(map[depNode]any)
+	}
+	if cached, ok := vrc.checks[t]; ok {
+		if cached == verifyInProgressSentinel {
+			panic("core: cycle detected in ReadTracker evaluation")
+		}
+		if ver, ok := cached.(uint64); ok {
+			return ver
 		}
 	}
-	return t.version
+	vrc.checks[t] = verifyInProgressSentinel
+	defer func() {
+		if vrc.checks[t] == verifyInProgressSentinel {
+			delete(vrc.checks, t)
+		}
+	}()
+	ver := t.version
+	for _, rec := range t.deps {
+		if rec.dep.depPeekVersionReadOnly(vrc) != rec.version {
+			ver = t.version + 1
+			break
+		}
+	}
+	vrc.checks[t] = ver
+	return ver
 }
 
 func (t *ReadTracker) depSubscribe(sub subscriber) {
@@ -401,7 +520,7 @@ func (t *ReadTracker) activate() {
 	t.active = true
 	for _, rec := range t.deps {
 		rec.dep.depSubscribe(t)
-		if rec.dep.depVersion() != rec.version && t.state == computedClean {
+		if (rec.dep.depVersion() != rec.version || rec.dep.depIsStale()) && t.state == computedClean {
 			t.state = computedCheck
 		}
 	}
@@ -442,9 +561,11 @@ func (t *ReadTracker) pull() {
 	}
 	t.evaluating = true
 	defer func() { t.evaluating = false }()
-	changed := false
 	for i := range t.deps {
 		t.deps[i].dep.depPull()
+	}
+	changed := false
+	for i := range t.deps {
 		curVer := t.deps[i].dep.depVersion()
 		if curVer != t.deps[i].version {
 			t.deps[i].version = curVer
@@ -464,12 +585,15 @@ func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 	if t == nil || fn == nil {
 		return
 	}
-	app, vrc, track := inspectReadContext(parent)
-	readOnly := vrc != nil
+	app, vrc, track, isNil := inspectReadContext(parent)
+	if isNil {
+		checkPeekAllowed(t.ownerApp, "ReadTracker.Track")
+	}
 	targetApp := app
 	if targetApp == nil {
 		targetApp = t.ownerApp
 	}
+	readOnly := vrc != nil || (targetApp != nil && targetApp.phase == phaseVerifyReadOnly)
 	if !readOnly && track && app != nil {
 		t.depBind(app, "ReadTracker.Track")
 	} else {
@@ -480,20 +604,24 @@ func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 	}
 	t.evaluating = true
 	var prevPhase framePhase
-	if targetApp != nil {
+	if targetApp != nil && !readOnly {
 		prevPhase = targetApp.phase
 		targetApp.phase = phaseComputed
 	}
 	defer func() {
 		t.evaluating = false
-		if targetApp != nil {
+		if targetApp != nil && !readOnly {
 			targetApp.phase = prevPhase
 		}
 	}()
 	ctx := computedContext{app: targetApp, readOnly: readOnly, verifyCtx: vrc}
+	defer ctx.restorePhase()
 	fn(&ctx)
-	if readOnly {
+	if readOnly || ctx.readOnly {
 		return
+	}
+	if ctx.capturedApp != nil {
+		validateAndBindWithDeps(t, ctx.recorder.reads, ctx.capturedApp, "ReadTracker.Track")
 	}
 	t.mergeDeps(ctx.recorder.reads)
 }
@@ -538,6 +666,9 @@ func (t *ReadTracker) Reset() {
 	if t == nil {
 		return
 	}
+	if t.ownerApp != nil {
+		t.ownerApp.checkUIThread("ReadTracker.Reset")
+	}
 	if t.active {
 		for _, rec := range t.deps {
 			rec.dep.depUnsubscribe(t)
@@ -556,7 +687,8 @@ func (t *ReadTracker) Version(rc ReadContext) uint64 {
 	if t == nil {
 		return 0
 	}
-	if rc == nil {
+	app, vrc, track, isNil := inspectReadContext(rc)
+	if isNil {
 		checkPeekAllowed(t.ownerApp, "ReadTracker.Version(nil)")
 		if t.ownerApp != nil && t.ownerApp.phase == phaseVerifyReadOnly {
 			return t.depPeekVersionReadOnly(&verifyReadContext{app: t.ownerApp})
@@ -564,10 +696,22 @@ func (t *ReadTracker) Version(rc ReadContext) uint64 {
 		t.pull()
 		return t.version
 	}
-	app, vrc, track := inspectReadContext(rc)
 	if vrc != nil {
 		checkOwnerMatch(t.ownerApp, app, "ReadTracker.Version")
 		return t.depPeekVersionReadOnly(vrc)
+	}
+	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
+		if t.ownerApp != nil {
+			cc.captureApp(t.ownerApp, "ReadTracker.Version")
+		}
+		t.pull()
+		if t.ownerApp != nil {
+			cc.captureApp(t.ownerApp, "ReadTracker.Version")
+		}
+		if !cc.readOnly {
+			cc.recordRead(t)
+		}
+		return t.version
 	}
 	if track && app != nil {
 		t.depBind(app, "ReadTracker.Version")
@@ -595,10 +739,9 @@ func (s *selectorCore) onInvalidate(pass *notifyPass, dirty bool) {
 	} else if prev == computedClean {
 		s.core.state = computedCheck
 	}
-	if prev == computedDirty {
-		return
-	}
-	if !dirty && prev == computedCheck {
+	// Only skip re-enqueue when this selector is already queued; a previous
+	// panic or depth-limit abort may leave state == computedDirty with queued == false.
+	if s.queued && (prev == computedDirty || (!dirty && prev == computedCheck)) {
 		return
 	}
 	pass.addSelector(s)
@@ -617,15 +760,29 @@ type selectorKeyNode[K comparable] struct {
 	special   bool
 	version   uint64
 	subs      subList
+	next      *selectorKeyNode[K]
 }
 
 func (n *selectorKeyNode[K]) depOwner() *App { return n.parent.sel.core.ownerApp }
+
+func (n *selectorKeyNode[K]) depValidateOwner(app *App, op string, seen map[depNode]struct{}) {
+	n.parent.sel.core.depValidateOwner(app, op, seen)
+}
+
+func (n *selectorKeyNode[K]) depAssignOwner(app *App, seen map[depNode]struct{}) {
+	n.parent.sel.core.depAssignOwner(app, seen)
+}
 
 func (n *selectorKeyNode[K]) depBind(app *App, op string) {
 	n.parent.sel.core.depBind(app, op)
 }
 
 func (n *selectorKeyNode[K]) depVersion() uint64 { return n.version }
+
+func (n *selectorKeyNode[K]) depIsStale() bool {
+	c := &n.parent.sel.core
+	return c.state != computedClean || !c.hasValue || equalWithKind(n.parent.cmp, n.parent.activeKey, n.key) != n.lastMatch
+}
 
 func (n *selectorKeyNode[K]) depPull() {
 	n.parent.sel.core.pull()
@@ -689,6 +846,9 @@ func NewSelector[K comparable](source func(rc ReadContext) K) *Selector[K] {
 	s.sel.core.selfSub = &s.sel
 	s.sel.core.computeFn = func(rc *computedContext) bool {
 		next := s.normalizeKey(s.sourceFn(rc))
+		if rc.readOnly {
+			return false
+		}
 		if s.sel.core.hasValue && equalWithKind(s.cmp, s.activeKey, next) {
 			return false
 		}
@@ -703,31 +863,46 @@ func NewSelector[K comparable](source func(rc ReadContext) K) *Selector[K] {
 
 func (s *Selector[K]) normalizeKey(key K) K {
 	switch s.cmp {
-	case cmpFloat32:
-		if f, ok := any(key).(float32); ok {
-			if res, ok := any(normalizeZeroFloat32(f)).(K); ok {
-				return res
-			}
+	case cmpFloat32, cmpFloat64:
+		var zero K
+		if key == zero {
+			return zero
 		}
-	case cmpFloat64:
-		if f, ok := any(key).(float64); ok {
-			if res, ok := any(normalizeZeroFloat64(f)).(K); ok {
-				return res
-			}
-		}
+		return key
 	case cmpComplex64:
 		if c, ok := any(key).(complex64); ok {
 			if res, ok := any(complex(normalizeZeroFloat32(real(c)), normalizeZeroFloat32(imag(c)))).(K); ok {
 				return res
 			}
 		}
+		return normalizeNamedComplex[K](key, true)
 	case cmpComplex128:
 		if c, ok := any(key).(complex128); ok {
 			if res, ok := any(complex(normalizeZeroFloat64(real(c)), normalizeZeroFloat64(imag(c)))).(K); ok {
 				return res
 			}
 		}
+		return normalizeNamedComplex[K](key, false)
 	default:
+		return key
+	}
+}
+
+func normalizeNamedComplex[K comparable](key K, is32 bool) K {
+	rv := reflect.ValueOf(key)
+	c := rv.Complex()
+	re, im := normalizeZeroFloat64(real(c)), normalizeZeroFloat64(imag(c))
+	if is32 {
+		re = float64(normalizeZeroFloat32(float32(re)))
+		im = float64(normalizeZeroFloat32(float32(im)))
+	}
+	if re == real(c) && im == imag(c) {
+		return key
+	}
+	dst := reflect.New(rv.Type()).Elem()
+	dst.SetComplex(complex(re, im))
+	if out, ok := reflect.TypeAssert[K](dst); ok {
+		return out
 	}
 	return key
 }
@@ -786,6 +961,9 @@ func (s *Selector[K]) evalReadOnly(vrc *verifyReadContext) K {
 }
 
 func (s *Selector[K]) reconcile(pass *notifyPass) {
+	if s.sel.activeSubs == 0 {
+		return
+	}
 	s.sel.core.pull()
 	if !s.hasBroadcast {
 		s.broadcastKey = s.activeKey
@@ -803,13 +981,33 @@ func (s *Selector[K]) reconcile(pass *notifyPass) {
 }
 
 func (s *Selector[K]) notifyBucketForKey(pass *notifyPass, key K, match bool) {
-	bucket := s.lookupExistingBucket(key)
-	if bucket == nil {
+	norm, isNaN, uncomp := s.classifyKeyBucket(key)
+	if uncomp {
 		return
 	}
-	bucket.lastMatch = match
-	bucket.version++
-	bucket.subs.notify(pass, true)
+	if !isNaN {
+		for b := s.buckets[norm]; b != nil; b = b.next {
+			b.lastMatch = match
+			b.version++
+			b.subs.notify(pass, true)
+		}
+		return
+	}
+	if s.isScalarFloat() {
+		for b := s.nanBucket; b != nil; b = b.next {
+			b.lastMatch = match
+			b.version++
+			b.subs.notify(pass, true)
+		}
+		return
+	}
+	for _, b := range s.specialBuckets {
+		if equalWithKind(s.cmp, b.key, norm) {
+			b.lastMatch = match
+			b.version++
+			b.subs.notify(pass, true)
+		}
+	}
 }
 
 func (s *Selector[K]) lookupExistingBucket(key K) *selectorKeyNode[K] {
@@ -820,7 +1018,7 @@ func (s *Selector[K]) lookupExistingBucket(key K) *selectorKeyNode[K] {
 	if !isNaN {
 		return s.buckets[norm]
 	}
-	if s.isScalarFloatOrComplex() {
+	if s.isScalarFloat() {
 		return s.nanBucket
 	}
 	for _, b := range s.specialBuckets {
@@ -831,8 +1029,8 @@ func (s *Selector[K]) lookupExistingBucket(key K) *selectorKeyNode[K] {
 	return nil
 }
 
-func (s *Selector[K]) isScalarFloatOrComplex() bool {
-	return s.cmp == cmpFloat32 || s.cmp == cmpFloat64 || s.cmp == cmpComplex64 || s.cmp == cmpComplex128
+func (s *Selector[K]) isScalarFloat() bool {
+	return s.cmp == cmpFloat32 || s.cmp == cmpFloat64
 }
 
 func (s *Selector[K]) getOrCreateBucket(key K) *selectorKeyNode[K] {
@@ -858,8 +1056,10 @@ func (s *Selector[K]) attachBucket(b *selectorKeyNode[K]) {
 		if s.buckets == nil {
 			s.buckets = make(map[K]*selectorKeyNode[K])
 		}
+		b.next = s.buckets[b.key]
 		s.buckets[b.key] = b
-	} else if s.isScalarFloatOrComplex() {
+	} else if s.isScalarFloat() {
+		b.next = s.nanBucket
 		s.nanBucket = b
 	} else {
 		s.specialBuckets = append(s.specialBuckets, b)
@@ -868,21 +1068,41 @@ func (s *Selector[K]) attachBucket(b *selectorKeyNode[K]) {
 		s.sel.core.active = true
 		for _, rec := range s.sel.core.deps {
 			rec.dep.depSubscribe(&s.sel)
-			if rec.dep.depVersion() != rec.version && s.sel.core.state == computedClean {
+			if (rec.dep.depVersion() != rec.version || rec.dep.depIsStale()) && s.sel.core.state == computedClean {
 				s.sel.core.state = computedCheck
 			}
 		}
 	}
 }
 
+func unlinkBucket[K comparable](head, target *selectorKeyNode[K]) *selectorKeyNode[K] {
+	if head == target {
+		next := head.next
+		head.next = nil
+		return next
+	}
+	for cur := head; cur != nil && cur.next != nil; cur = cur.next {
+		if cur.next == target {
+			cur.next = target.next
+			target.next = nil
+			return head
+		}
+	}
+	return head
+}
+
 func (s *Selector[K]) detachBucket(b *selectorKeyNode[K]) {
 	if !b.special {
-		if s.buckets[b.key] == b {
-			delete(s.buckets, b.key)
+		if head := s.buckets[b.key]; head != nil {
+			if next := unlinkBucket(head, b); next == nil {
+				delete(s.buckets, b.key)
+			} else {
+				s.buckets[b.key] = next
+			}
 		}
-	} else if s.isScalarFloatOrComplex() {
-		if s.nanBucket == b {
-			s.nanBucket = nil
+	} else if s.isScalarFloat() {
+		if s.nanBucket != nil {
+			s.nanBucket = unlinkBucket(s.nanBucket, b)
 		}
 	} else {
 		for i, cur := range s.specialBuckets {
@@ -913,35 +1133,55 @@ func (s *Selector[K]) Is(rc ReadContext, key K) bool {
 	if s == nil {
 		return false
 	}
-	norm, _, uncomp := s.classifyKeyBucket(key)
-	if uncomp {
-		return false
-	}
-	if rc == nil {
+	app, vrc, track, isNil := inspectReadContext(rc)
+	if isNil {
 		checkPeekAllowed(s.sel.core.ownerApp, "Selector.Is(nil)")
+		norm, _, uncomp := s.classifyKeyBucket(key)
+		if uncomp {
+			return false
+		}
 		if s.sel.core.ownerApp != nil && s.sel.core.ownerApp.phase == phaseVerifyReadOnly {
 			return equalWithKind(s.cmp, s.evalReadOnly(&verifyReadContext{app: s.sel.core.ownerApp}), norm)
 		}
 		s.sel.core.pull()
+		if !s.hasBroadcast || s.sel.activeSubs == 0 {
+			s.broadcastKey = s.activeKey
+			s.hasBroadcast = true
+		}
 		return equalWithKind(s.cmp, s.activeKey, norm)
 	}
-	app, vrc, track := inspectReadContext(rc)
 	if vrc != nil {
 		checkOwnerMatch(s.sel.core.ownerApp, app, "Selector.Is")
+		norm, _, uncomp := s.classifyKeyBucket(key)
+		if uncomp {
+			return false
+		}
 		return equalWithKind(s.cmp, s.evalReadOnly(vrc), norm)
 	}
-	if track && app != nil {
+	cc, isCC := rc.(*computedContext)
+	if isCC && cc.app == nil {
+		if s.sel.core.ownerApp != nil {
+			cc.captureApp(s.sel.core.ownerApp, "Selector.Is")
+		}
+	} else if track && app != nil {
 		s.sel.core.depBind(app, "Selector.Is")
 	} else {
 		checkOwnerMatch(s.sel.core.ownerApp, app, "Selector.Is")
 	}
+	norm, _, uncomp := s.classifyKeyBucket(key)
+	if uncomp {
+		return false
+	}
 	s.sel.core.pull()
+	if isCC && cc.app == nil && s.sel.core.ownerApp != nil {
+		cc.captureApp(s.sel.core.ownerApp, "Selector.Is")
+	}
 	if !s.hasBroadcast || s.sel.activeSubs == 0 {
 		s.broadcastKey = s.activeKey
 		s.hasBroadcast = true
 	}
 	match := equalWithKind(s.cmp, s.activeKey, norm)
-	if track {
+	if track && !(isCC && cc.readOnly) {
 		if bucket := s.getOrCreateBucket(norm); bucket != nil {
 			bucket.lastMatch = match
 			rc.recordRead(bucket)

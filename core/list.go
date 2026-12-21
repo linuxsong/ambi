@@ -40,12 +40,63 @@ type ListSource[T any] interface {
 	PeekSlice() []T
 }
 
+type listDepNode struct {
+	src   sourceCore
+	owner func() *App
+	bind  func(app *App, op string)
+	val   func(app *App, op string, seen map[depNode]struct{})
+	set   func(app *App, seen map[depNode]struct{})
+}
+
+func (d *listDepNode) depOwner() *App {
+	if d.owner != nil {
+		return d.owner()
+	}
+	return d.src.ownerApp
+}
+
+func (d *listDepNode) depValidateOwner(app *App, op string, seen map[depNode]struct{}) {
+	if d.val != nil {
+		d.val(app, op, seen)
+		return
+	}
+	d.src.depValidateOwner(app, op, seen)
+}
+
+func (d *listDepNode) depBind(app *App, op string) {
+	if d.bind != nil {
+		d.bind(app, op)
+		return
+	}
+	d.src.depBind(app, op)
+}
+
+func (d *listDepNode) depAssignOwner(app *App, seen map[depNode]struct{}) {
+	if d.set != nil {
+		d.set(app, seen)
+		return
+	}
+	d.src.depAssignOwner(app, seen)
+}
+
+func (d *listDepNode) depVersion() uint64 { return d.src.version }
+
+func (d *listDepNode) depIsStale() bool { return false }
+
+func (d *listDepNode) depPull() {}
+
+func (d *listDepNode) depPeekVersionReadOnly(*verifyReadContext) uint64 { return d.src.version }
+
+func (d *listDepNode) depSubscribe(sub subscriber) { d.src.subs.add(sub) }
+
+func (d *listDepNode) depUnsubscribe(sub subscriber) { d.src.subs.remove(sub) }
+
 // List is a splice-tracked reactive sequence with independent length and content tracking.
 type List[T any] struct {
 	ownerApp     *App
 	items        []T
-	lenSrc       sourceCore
-	contentSrc   sourceCore
+	lenDep       listDepNode
+	contentDep   listDepNode
 	ring         [defaultListSpliceRingCap]ListSplice
 	ringLen      int
 	ringStartVer uint64
@@ -55,15 +106,42 @@ var _ ListSource[int] = (*List[int])(nil)
 
 // NewList creates an unbound List initialized with a copy of items.
 func NewList[T any](items ...T) *List[T] {
-	return &List[T]{
+	l := &List[T]{
 		items: slices.Clone(items),
 	}
+	l.initDeps()
+	return l
+}
+
+func (l *List[T]) initDeps() {
+	if l.lenDep.owner != nil {
+		return
+	}
+	ownerFn := func() *App { return l.ownerApp }
+	bindFn := func(app *App, op string) { l.bindApp(app, op) }
+	valFn := func(app *App, op string, _ map[depNode]struct{}) { checkOwnerMatch(l.ownerApp, app, op) }
+	setFn := func(app *App, _ map[depNode]struct{}) {
+		if l.ownerApp == nil {
+			l.ownerApp = app
+			l.lenDep.src.ownerApp = app
+			l.contentDep.src.ownerApp = app
+		}
+	}
+	l.lenDep.owner = ownerFn
+	l.lenDep.bind = bindFn
+	l.lenDep.val = valFn
+	l.lenDep.set = setFn
+	l.contentDep.owner = ownerFn
+	l.contentDep.bind = bindFn
+	l.contentDep.val = valFn
+	l.contentDep.set = setFn
 }
 
 func (l *List[T]) bindApp(app *App, op string) {
+	l.initDeps()
 	bindOwnerApp(&l.ownerApp, app, op)
-	l.lenSrc.ownerApp = l.ownerApp
-	l.contentSrc.ownerApp = l.ownerApp
+	l.lenDep.src.ownerApp = l.ownerApp
+	l.contentDep.src.ownerApp = l.ownerApp
 }
 
 func (l *List[T]) checkIndex(op string, index int) {
@@ -72,14 +150,24 @@ func (l *List[T]) checkIndex(op string, index int) {
 	}
 }
 
-func (l *List[T]) readSourceRef(rc ReadContext, src *sourceCore, op string) {
-	if rc == nil {
+func (l *List[T]) readSourceRef(rc ReadContext, dep *listDepNode, op string) {
+	l.initDeps()
+	app, vrc, track, isNil := inspectReadContext(rc)
+	if isNil {
 		checkPeekAllowed(l.ownerApp, op)
 		return
 	}
-	app, vrc, track := inspectReadContext(rc)
 	if vrc != nil {
 		checkOwnerMatch(l.ownerApp, app, op)
+		return
+	}
+	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
+		if l.ownerApp != nil {
+			cc.captureApp(l.ownerApp, op)
+		}
+		if !cc.readOnly {
+			cc.recordRead(dep)
+		}
 		return
 	}
 	if track && app != nil {
@@ -88,7 +176,7 @@ func (l *List[T]) readSourceRef(rc ReadContext, src *sourceCore, op string) {
 		checkOwnerMatch(l.ownerApp, app, op)
 	}
 	if track {
-		rc.recordRead(src)
+		rc.recordRead(dep)
 	}
 }
 
@@ -97,7 +185,7 @@ func (l *List[T]) Len(rc ReadContext) int {
 	if l == nil {
 		return 0
 	}
-	l.readSourceRef(rc, &l.lenSrc, "List.Len")
+	l.readSourceRef(rc, &l.lenDep, "List.Len")
 	return len(l.items)
 }
 
@@ -106,7 +194,7 @@ func (l *List[T]) At(rc ReadContext, index int) T {
 	if l == nil {
 		panic("core: List.At called on nil List")
 	}
-	l.readSourceRef(rc, &l.contentSrc, "List.At")
+	l.readSourceRef(rc, &l.contentDep, "List.At")
 	l.checkIndex("List.At", index)
 	return l.items[index]
 }
@@ -116,8 +204,8 @@ func (l *List[T]) Version(rc ReadContext) uint64 {
 	if l == nil {
 		return 0
 	}
-	l.readSourceRef(rc, &l.contentSrc, "List.Version")
-	return l.contentSrc.version
+	l.readSourceRef(rc, &l.contentDep, "List.Version")
+	return l.contentDep.src.version
 }
 
 // SplicesSince returns recorded splices after sinceVersion without mutating state.
@@ -127,7 +215,7 @@ func (l *List[T]) SplicesSince(sinceVersion uint64) (splices []ListSplice, curre
 	if l == nil {
 		return nil, 0, true
 	}
-	cur := l.contentSrc.version
+	cur := l.contentDep.src.version
 	if sinceVersion == cur {
 		return nil, cur, true
 	}
@@ -196,8 +284,8 @@ func (l *List[T]) PeekRange(fn func(index int, item T) bool) {
 }
 
 func (l *List[T]) recordSplice(s ListSplice) {
-	l.contentSrc.version++
-	v := l.contentSrc.version
+	l.contentDep.src.version++
+	v := l.contentDep.src.version
 	l.ring[(v-1)%defaultListSpliceRingCap] = s
 	if l.ringLen < defaultListSpliceRingCap {
 		l.ringLen++
@@ -207,16 +295,16 @@ func (l *List[T]) recordSplice(s ListSplice) {
 }
 
 func (l *List[T]) notifySources(lenChanged bool) {
+	if lenChanged {
+		l.lenDep.src.version++
+	}
 	var pass notifyPass
 	pass.app = l.ownerApp
-	if l.contentSrc.subs.len() > 0 {
-		l.contentSrc.subs.notify(&pass, true)
+	if l.contentDep.src.subs.len() > 0 {
+		l.contentDep.src.subs.notify(&pass, true)
 	}
-	if lenChanged {
-		l.lenSrc.version++
-		if l.lenSrc.subs.len() > 0 {
-			l.lenSrc.subs.notify(&pass, true)
-		}
+	if lenChanged && l.lenDep.src.subs.len() > 0 {
+		l.lenDep.src.subs.notify(&pass, true)
 	}
 	pass.flush()
 }
@@ -247,9 +335,9 @@ func (l *List[T]) Replace(items []T) {
 	checkWriteAllowed(l.ownerApp, "List.Replace")
 	oldLen := len(l.items)
 	l.items = slices.Clone(items)
-	l.contentSrc.version++
+	l.contentDep.src.version++
 	l.ringLen = 0
-	l.ringStartVer = l.contentSrc.version
+	l.ringStartVer = l.contentDep.src.version
 	l.notifySources(len(l.items) != oldLen)
 }
 

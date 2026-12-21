@@ -558,35 +558,8 @@ func TestStorageBufferAndFourEntryBindGroupLayout(t *testing.T) {
 	}
 }
 
-func TestInferredAndEmptyExplicitBindGroupLayouts(t *testing.T) {
-	// 1. Inferred BindGroupLayout(pipe, 0) allows valid non-empty BindGroup with zero violations.
-	for _, strict := range []bool{false, true} {
-		d := New()
-		d.Strict = strict
-		mod := d.CreateShaderModule(webgpu.ShaderModuleDescriptor{})
-		pipe := d.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{Module: mod})
-		buf := d.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform, Size: 16})
-		bgl := d.BindGroupLayout(pipe, 0)
-		bg := d.CreateBindGroup(webgpu.BindGroupDescriptor{
-			Layout:     bgl,
-			EntryCount: 1,
-			Entries:    [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: buf, Size: 16}},
-		})
-		if bg == 0 {
-			t.Fatalf("strict=%v: CreateBindGroup with inferred layout failed: %v", strict, d.Violations)
-		}
-		d.ReleaseBindGroup(bg)
-		d.ReleaseBindGroupLayout(bgl)
-		d.ReleaseBuffer(buf)
-		d.ReleaseRenderPipeline(pipe)
-		d.ReleaseShaderModule(mod)
-		d.Close()
-		if len(d.Violations) != 0 {
-			t.Fatalf("strict=%v: violations = %v", strict, d.Violations)
-		}
-	}
-
-	// 2. Explicit 0-entry BindGroupLayout rejects non-empty BindGroup with a violation.
+func TestEmptyExplicitBindGroupLayout(t *testing.T) {
+	// Explicit 0-entry BindGroupLayout rejects non-empty BindGroup with a violation.
 	d := New()
 	d.Strict = true
 	emptyBGL := d.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{EntryCount: 0})

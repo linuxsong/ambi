@@ -5,6 +5,7 @@ package darwin
 import (
 	"log"
 	"os"
+	"slices"
 	"sync"
 
 	"github.com/ebitengine/purego/objc"
@@ -165,12 +166,40 @@ func accessKitResponder(self objc.ID, cmd objc.SEL) bool {
 	return ok
 }
 
-func (h *webHost) accessKitVisible() bool {
-	return h.view != 0 && accessKitWebVisible(&h.spec)
+func (h *webHost) webAXVisible() bool {
+	return h.view != 0 && webAXVisible(&h.spec)
 }
 
-func accessKitWebVisible(spec *platform.HostSpec) bool {
+func webAXVisible(spec *platform.HostSpec) bool {
 	return webInteractive(spec) && !spec.Clip.Empty()
+}
+
+func webHostContainsWindowPoint(h *webHost, point nsPoint) bool {
+	p := msgConvPoint(h.container, sel("convertPoint:fromView:"), point, 0)
+	b := msgRect(h.container, sel("bounds"))
+	return p.X >= b.Origin.X && p.X < b.Origin.X+b.Size.W &&
+		p.Y >= b.Origin.Y && p.Y < b.Origin.Y+b.Size.H
+}
+
+func (w *window) webAXHitTest(cmd objc.SEL, screen nsPoint) objc.ID {
+	if len(w.webOrder) == 0 {
+		return 0
+	}
+	point := msgPointToPt(w.nsWindow, sel("convertPointFromScreen:"), screen)
+	// The backmost host was appended first. Hit the topmost native
+	// view that contains the point, restricted to its visible clip.
+	for _, h := range slices.Backward(w.webOrder) {
+		if !h.webAXVisible() {
+			continue
+		}
+		if webHostContainsWindowPoint(h, point) {
+			if el := h.view.Send(cmd, screen); el != 0 {
+				return el
+			}
+			return h.view
+		}
+	}
+	return 0
 }
 
 func accessKitChildren(self objc.ID, _ objc.SEL) objc.ID {
@@ -190,7 +219,7 @@ func accessKitChildren(self objc.ID, _ objc.SEL) objc.ID {
 	w.rescheduleAccessKitIfPending()
 	var withHosts objc.ID
 	for _, h := range w.webOrder {
-		if h.accessKitVisible() {
+		if h.webAXVisible() {
 			if withHosts == 0 {
 				withHosts = send(class("NSMutableArray"), "arrayWithArray:", children)
 			}
@@ -217,7 +246,7 @@ func accessKitFocused(self objc.ID, _ objc.SEL) objc.ID {
 		return 0
 	}
 	if len(w.webHosts) != 0 {
-		if host := w.webResponder(); host != nil && host.accessKitVisible() {
+		if host := w.webResponder(); host != nil && host.webAXVisible() {
 			return host.view
 		}
 	}
@@ -239,26 +268,8 @@ func accessKitHitTest(self objc.ID, cmd objc.SEL, screen nsPoint) objc.ID {
 		a.enterCallback()
 		defer a.leaveCallback()
 	}
-	if len(w.webOrder) != 0 {
-		point := msgPointToPt(w.nsWindow, sel("convertPointFromScreen:"), screen)
-		// The backmost host was appended first. Hit the topmost native
-		// view that contains the point, restricted to its visible clip.
-		for i := len(w.webOrder) - 1; i >= 0; i-- {
-			h := w.webOrder[i]
-			if !h.accessKitVisible() {
-				continue
-			}
-			p := msgConvPoint(h.container, sel("convertPoint:fromView:"), point, 0)
-			b := msgRect(h.container, sel("bounds"))
-			if p.X < b.Origin.X || p.X >= b.Origin.X+b.Size.W ||
-				p.Y < b.Origin.Y || p.Y >= b.Origin.Y+b.Size.H {
-				continue
-			}
-			if el := h.view.Send(cmd, screen); el != 0 {
-				return el
-			}
-			return h.view
-		}
+	if hit := w.webAXHitTest(cmd, screen); hit != 0 {
+		return hit
 	}
 	// AccessKit's method takes the original AppKit screen point and
 	// handles the window/view conversion and backing scale itself.

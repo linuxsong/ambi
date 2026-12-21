@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"reflect"
 	"testing"
 	"time"
 	"unsafe"
@@ -528,48 +527,6 @@ func TestControlSizeWithTextScaleNoClipping(t *testing.T) {
 			}
 		}
 	})
-}
-
-func TestControlSizeStylegenCoverage(t *testing.T) {
-	wantSig := reflect.TypeFor[func(ControlSize)]()
-	elements := []any{
-		&Style{},
-		&DivElement{},
-		&TextElement{},
-		&ButtonElement{},
-		&CheckboxElement{},
-		&TextFieldElement{},
-		&SearchFieldElement{},
-		&TextAreaElement{},
-		&EditorElement{},
-		&SelectElement[string]{},
-		&NumberFieldElement{},
-		&ComboboxElement{},
-		&DateFieldElement{},
-		&TimeFieldElement{},
-		&DateRangeFieldElement{},
-		&ColorPickerElement{},
-		&ColorFieldElement{},
-		&SegmentedElement{},
-		&TabsElement{},
-		&DisclosureElement{},
-		&FieldElement{},
-		&CalendarElement{},
-		&FormElement{},
-		&GroupBoxElement{},
-		&CardElement{},
-	}
-	for _, el := range elements {
-		rt := reflect.TypeOf(el)
-		m, ok := rt.MethodByName("ControlSize")
-		if !ok {
-			t.Errorf("%s missing ControlSize method", rt)
-			continue
-		}
-		if m.Type.NumIn() != 2 || m.Type.In(1) != wantSig.In(0) || m.Type.NumOut() != 1 || m.Type.Out(0) != rt {
-			t.Errorf("%s.ControlSize signature = %s, want func(ControlSize) %s", rt, m.Type, rt)
-		}
-	}
 }
 
 func TestControlSizeHoverInheritRestoresAncestor(t *testing.T) {

@@ -149,12 +149,10 @@ type SurfaceDevice interface {
 }
 
 // Device combines RenderDevice and SurfaceDevice for backends that provide both
-// rendering and window surface presentation. BindGroupLayout is retained for
-// backward compatibility; the renderer creates explicit pipeline layouts only.
+// rendering and window surface presentation.
 type Device interface {
 	RenderDevice
 	SurfaceDevice
-	BindGroupLayout(pipeline RenderPipeline, index uint32) BindGroupLayout
 }
 
 // SubmissionTracker is an optional extension implemented by RenderDevice

@@ -1012,20 +1012,6 @@ func (w *windowRuntime) commitValueReads() {
 
 func (w *windowRuntime) rollbackValueReads() {
 	for _, r := range w.values.pending {
-		// The framework may have cached the output of a failed attempt.
-		// Recompute it on the next frame, leaving its old edges subscribed.
-		switch r.phase {
-		case valueRender:
-			if e := w.views[r.view]; e != nil {
-				w.dirtyView(e)
-			}
-		case valueBuild:
-			component := r.target.(Element)
-			w.markComponentDirty(r.view, component, "", causeRetry, false)
-			if !r.observed {
-				w.abandonComponentPromotion(r.view, component)
-			}
-		}
 		r.releaseSelectorReads(r.next)
 		r.clearIndex()
 		clear(r.next)

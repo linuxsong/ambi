@@ -118,12 +118,12 @@ func colorPpem(size float64) uint16 {
 // per em, scaled from the font's nearest larger strike; ok is false for
 // glyphs without one (draw those with RasterizeGlyph).
 func (fs *FontSystem) ColorGlyph(face, glyph uint32, size float32) (ColorGlyph, bool) {
-	if fs.ColorFormat(face) != ColorBitmap || !(size > 0) {
+	if fs.ColorFormat(face) != ColorBitmap || !isPositiveFinite(size) || size > maxFontSize {
 		return ColorGlyph{}, false
 	}
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	if face == 0 || uint64(face) > uint64(len(fs.faces)) {
+	if fs.closed || face == 0 || uint64(face) > uint64(len(fs.faces)) {
 		return ColorGlyph{}, false
 	}
 	r := fs.faces[face-1]
@@ -131,7 +131,7 @@ func (fs *FontSystem) ColorGlyph(face, glyph uint32, size float32) (ColorGlyph, 
 		return ColorGlyph{}, false
 	}
 	f := fs.load(r)
-	if f == nil {
+	if f == nil || fs.closed {
 		return ColorGlyph{}, false
 	}
 	ppem := colorPpem(float64(size))
@@ -187,23 +187,59 @@ func prepareEmoji(fam family, allowCOLR bool) family {
 	return out
 }
 
+func ctColorGlyphBounds(ext font.GlyphExtents, upem float64, ppem uint16) (x0, y0, y1, w, h int, ok bool) {
+	if ppem == 0 || !(upem > 0) || math.IsNaN(upem) || math.IsInf(upem, 0) {
+		return 0, 0, 0, 0, 0, false
+	}
+	xb, yb, ew, eh := float64(ext.XBearing), float64(ext.YBearing), float64(ext.Width), float64(ext.Height)
+	if math.IsNaN(xb) || math.IsInf(xb, 0) ||
+		math.IsNaN(yb) || math.IsInf(yb, 0) ||
+		math.IsNaN(ew) || math.IsInf(ew, 0) ||
+		math.IsNaN(eh) || math.IsInf(eh, 0) ||
+		ew <= 0 || eh >= 0 {
+		return 0, 0, 0, 0, 0, false
+	}
+	k := float64(ppem) / upem
+	fx0 := math.Floor(xb*k) - 1
+	fx1 := math.Ceil((xb+ew)*k) + 1
+	fy0 := math.Floor(-yb*k) - 1
+	fy1 := math.Ceil(-(yb+eh)*k) + 1
+	if math.IsNaN(fx0) || math.IsInf(fx0, 0) ||
+		math.IsNaN(fx1) || math.IsInf(fx1, 0) ||
+		math.IsNaN(fy0) || math.IsInf(fy0, 0) ||
+		math.IsNaN(fy1) || math.IsInf(fy1, 0) {
+		return 0, 0, 0, 0, 0, false
+	}
+	const maxCoord = float64(math.MaxInt32)
+	if math.Abs(fx0) > maxCoord || math.Abs(fx1) > maxCoord ||
+		math.Abs(fy0) > maxCoord || math.Abs(fy1) > maxCoord {
+		return 0, 0, 0, 0, 0, false
+	}
+	x0, x1 := int(fx0), int(fx1)
+	y0, y1 = int(fy0), int(fy1)
+	w, h = x1-x0, y1-y0
+	if w <= 0 || h <= 0 || w > maxMask || h > maxMask || w > maxGlyphPNGPixels/h {
+		return 0, 0, 0, 0, 0, false
+	}
+	return x0, y0, y1, w, h, true
+}
+
 // ctColorGlyph renders a color glyph with CoreText at ppem pixels per em,
 // one pixel larger on every side than its bounds for the antialiased edge
 // of scaled bitmaps; X, Y, W, H are pixels at ppem.
 func ctColorGlyph(r *faceRec, glyph uint32, ppem uint16) *ColorGlyph {
+	if r == nil || r.ct == nil {
+		return nil
+	}
 	ext, ok := r.ct.extents(font.GID(glyph))
 	if !ok {
 		return nil
 	}
-	k := float64(ppem) / r.upem
-	x0 := int(math.Floor(float64(ext.XBearing)*k)) - 1
-	x1 := int(math.Ceil(float64(ext.XBearing+ext.Width)*k)) + 1
-	y0 := int(math.Floor(-float64(ext.YBearing)*k)) - 1
-	y1 := int(math.Ceil(-float64(ext.YBearing+ext.Height)*k)) + 1
-	w, h := x1-x0, y1-y0
-	if w > maxMask || h > maxMask {
+	x0, y0, y1, w, h, ok := ctColorGlyphBounds(ext, r.upem, ppem)
+	if !ok {
 		return nil
 	}
+	k := float64(ppem) / r.upem
 	img := r.ct.rasterizeColor(font.GID(glyph), k, float64(-x0), float64(y1), w, h)
 	if img == nil {
 		return nil

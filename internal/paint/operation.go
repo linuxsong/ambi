@@ -71,12 +71,10 @@ func (o *Operation) Bounds() (lo, hi Pt, ok bool) {
 			}
 			if hit && slot.qual == derivedQualOK && slot.hasBounds {
 				c.stats.BoundsHits++
-				// Strict P0-1 equivalence order: local -> translate -> outset -> clip.
+				// Keep equivalence order: local -> translate -> outset -> clip.
 				lo = Pt{slot.rawLoX + tx, slot.rawLoY + ty}
 				hi = Pt{slot.rawHiX + tx, slot.rawHiY + ty}
-				lo = Pt{lo.X - growX, lo.Y - growY}
-				hi = Pt{hi.X + growX, hi.Y + growY}
-				return ClipBounds(o.ClipPolys, lo, hi)
+				return expandAndClipBounds(o.ClipPolys, lo, hi, growX, growY)
 			}
 			return o.boundsColdAndCache(c, id, scaleTag, scale, tx, ty, growX, growY, slot)
 		}
@@ -131,12 +129,13 @@ func (o *Operation) boundsUncached(growX, growY float64, c *PathDerivedCache) (l
 		case vCubic:
 			n = 6
 		case vArc:
+			if !finite(float64(a[0])) || !finite(float64(a[1])) || !finite(float64(a[2])) ||
+				!finite(float64(a[3])) || !finite(float64(a[4])) {
+				return Pt{}, Pt{}, false
+			}
 			cPt := t.Apply(float64(a[0]), float64(a[1]))
 			r := max(float64(a[2]), 0)
 			add(cPt.X, cPt.Y, r*rx, r*ry)
-			if !finite(float64(a[3])) || !finite(float64(a[4])) {
-				return Pt{}, Pt{}, false
-			}
 			a = a[5:]
 			continue
 		}
@@ -146,12 +145,7 @@ func (o *Operation) boundsUncached(growX, growY float64, c *PathDerivedCache) (l
 		}
 		a = a[n:]
 	}
-	if !(hi.X >= lo.X && hi.Y >= lo.Y) || !finite(lo.X) || !finite(lo.Y) || !finite(hi.X) || !finite(hi.Y) {
-		return Pt{}, Pt{}, false
-	}
-	lo = Pt{lo.X - growX, lo.Y - growY}
-	hi = Pt{hi.X + growX, hi.Y + growY}
-	return ClipBounds(o.ClipPolys, lo, hi)
+	return expandAndClipBounds(o.ClipPolys, lo, hi, growX, growY)
 }
 
 func (o *Operation) boundsColdAndCache(c *PathDerivedCache, id uint64, scaleTag uint8, scale, tx, ty, growX, growY float64, existingSlot *derivedPathSlot) (lo, hi Pt, ok bool) {
@@ -176,14 +170,15 @@ func (o *Operation) boundsColdAndCache(c *PathDerivedCache, id uint64, scaleTag 
 			n = 6
 		case vArc:
 			eligible = false
+			if !finite(float64(a[0])) || !finite(float64(a[1])) || !finite(float64(a[2])) ||
+				!finite(float64(a[3])) || !finite(float64(a[4])) {
+				c.recordBounds(existingSlot, id, scaleTag, derivedQualDisqualified, Pt{}, Pt{})
+				return Pt{}, Pt{}, false
+			}
 			cPt := t.Apply(float64(a[0]), float64(a[1]))
 			r := max(float64(a[2]), 0)
 			lo.X, lo.Y = min(lo.X, cPt.X-r*rx), min(lo.Y, cPt.Y-r*ry)
 			hi.X, hi.Y = max(hi.X, cPt.X+r*rx), max(hi.Y, cPt.Y+r*ry)
-			if !finite(float64(a[3])) || !finite(float64(a[4])) {
-				c.recordBounds(existingSlot, id, scaleTag, derivedQualDisqualified, Pt{}, Pt{})
-				return Pt{}, Pt{}, false
-			}
 			a = a[5:]
 			continue
 		}
@@ -215,9 +210,20 @@ func (o *Operation) boundsColdAndCache(c *PathDerivedCache, id uint64, scaleTag 
 	} else {
 		c.recordBounds(existingSlot, id, scaleTag, derivedQualDisqualified, Pt{}, Pt{})
 	}
+	return expandAndClipBounds(o.ClipPolys, lo, hi, growX, growY)
+}
+
+func expandAndClipBounds(clipPolys [][]Pt, lo, hi Pt, growX, growY float64) (Pt, Pt, bool) {
+	if !(hi.X >= lo.X && hi.Y >= lo.Y) || !finite(lo.X) || !finite(lo.Y) || !finite(hi.X) || !finite(hi.Y) ||
+		!finite(growX) || !finite(growY) || growX < 0 || growY < 0 {
+		return Pt{}, Pt{}, false
+	}
 	lo = Pt{lo.X - growX, lo.Y - growY}
 	hi = Pt{hi.X + growX, hi.Y + growY}
-	return ClipBounds(o.ClipPolys, lo, hi)
+	if !finite(lo.X) || !finite(lo.Y) || !finite(hi.X) || !finite(hi.Y) {
+		return Pt{}, Pt{}, false
+	}
+	return ClipBounds(clipPolys, lo, hi)
 }
 
 // ClipBounds intersects the axis-aligned box [lo, hi] with the bounding boxes
@@ -262,7 +268,11 @@ func (st *StrokeStyle) Outset() (d float64, ok bool) {
 	if st.Cap == CapSquare {
 		f = max(f, math.Sqrt2)
 	}
-	return st.Width / 2 * f, true
+	d = st.Width / 2 * f
+	if !finite(d) {
+		return 0, false
+	}
+	return d, true
 }
 
 // Shape flattens the path and returns the area to rasterize: the fill
@@ -432,6 +442,10 @@ func (o *Operation) key(r image.Rectangle, withPaint bool) uint64 {
 	h.word(math.Float64bits(mb))
 	h.word(math.Float64bits(mc))
 	h.word(math.Float64bits(md))
+	if o.Path == nil {
+		h.word(0)
+		return o.keyFinishH2(h, r, ox, oy, ox, oy, withPaint)
+	}
 	h.word(uint64(len(o.Path.verbs)))
 	h0 := uint64(h)
 

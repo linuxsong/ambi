@@ -101,7 +101,7 @@ grep -E 'wp_fifo_manager_v1|wp_fractional_scale_manager_v1|wp_viewporter|zxdg_de
 AMBI_WINDOW_BACKEND=wayland WAYLAND_DEBUG=client "$bin/gallery" 2>"$log/gallery.trace" &
 ```
 
-1. In **Display & input**, verify `Window backend: wayland`. Set display scaling to 125% and 150% and wait for reported scales of `1.25×` and `1.5×`.
+1. Confirm the active backend in startup logs (for example `Wayland Vulkan adapter`). In **Display & input**, set display scaling to 125% and 150% and wait for reported scales of `1.25×` and `1.5×`.
    Drag the window across two monitors with different scales and refresh rates, pause on each side, resize, and inspect text clarity and click hit-testing.
    Mouse and trackpad inside scroll regions should report `Precise = false` and `true` respectively. In **Forms & inputs**, test Tab,
    plain text, composed dead keys, and held-key repeat. Compare `preferred_scale` (in units of 1/120),
@@ -245,7 +245,7 @@ Rules:
 - State mutated outside handlers: call `cx.Notify()`. From background goroutines: grab `h := cx.Handle()` during `Render` or a handler,
   then call `h.Update(func(cx *ui.Cx){ ... })` (safe from any goroutine).
 - Reading `cx.WindowSize()` in `Render` or component `Build` re-renders that view when window width or height changes (scale-factor-only changes do not). Reading `cx.WindowState()` / `cx.WindowActive()` or subscribing to `w.WindowStateSource()` / `w.WindowActiveSource()` refreshes only the subscribing views, components, or paint-phase bindings when window presentation state or active focus changes.
-  Calling `cx.MeasureText` re-renders on scale-factor changes.
+  Calling `cx.WindowScale()` or `cx.MeasureText` re-renders on scale-factor changes (`w.Scale()` reads the current scale without subscribing).
 - Child views: `ui.Embed(child)`; child views re-render only when invalidated themselves.
 
 `AMBI_VERIFY_NOTIFY=1` catches missing `Notify` calls in any build: it immediately re-invokes `Render` and `Build` after each call and reports non-idempotence if outputs differ;
@@ -421,7 +421,7 @@ func (v *listView) Render(cx *ui.Cx) ui.Element {
 
 Rules:
 
-- `key` must include all mutable inputs captured by `build` other than observable sources and reactive environment queries (`WindowSize`, `MeasureText`, `TitleBarArea`, `LayoutDirection`, `Theme`, `WindowState`, `WindowActive`); equal keys at the same slot must return equivalent subtrees with the same idempotence guarantee as `Render`/`Build`.
+- `key` must include all mutable inputs captured by `build` other than observable sources and reactive environment queries (`WindowSize`, `WindowScale`, `MeasureText`, `TitleBarArea`, `LayoutDirection`, `Theme`, `WindowState`, `WindowActive`); equal keys at the same slot must return equivalent subtrees with the same idempotence guarantee as `Render`/`Build`.
 - Keys must be dynamically comparable and reflexive; passing a `nil` callback, non-comparable dynamic values (such as slices inside interfaces), or `NaN` (including inside composite structs) panics immediately before registration, rolling back the frame safely.
 - Slots are keyed positionally by parent node and declaration child index; inserting or removing siblings triggers safe keyed rebuilds for shifted indices and cleans up old slots and subscriptions on commit without leaks.
 
@@ -448,7 +448,7 @@ func (r *orderRow) Build(cx *ui.Cx) ui.Element {
 
 Rules:
 
-- Unlike `Memo`, `Observed` does not require static `comparable` constraints; the framework compares component fields semantically. At the same slot and pointer type, matching pure value fields (including nested structs, fixed arrays, and floats where `NaN` always counts as changed), identical `*ui.Value[T]` / `*ui.Derived[T]` / `*ui.KeySelector[K]` pointers, and identical environment reads (`WindowSize`, `MeasureText`, `TitleBarArea`, `LayoutDirection`, `Theme`, `MenuBar`, `WindowState`, `WindowActive`) skip `Build`.
+- Unlike `Memo`, `Observed` does not require static `comparable` constraints; the framework compares component fields semantically. At the same slot and pointer type, matching pure value fields (including nested structs, fixed arrays, and floats where `NaN` always counts as changed), identical `*ui.Value[T]` / `*ui.Derived[T]` / `*ui.KeySelector[K]` pointers, and identical environment reads (`WindowSize`, `WindowScale`, `MeasureText`, `TitleBarArea`, `LayoutDirection`, `Theme`, `MenuBar`, `WindowState`, `WindowActive`) skip `Build`.
 - To avoid skipping mutable state or captured closures, components containing plain pointers, slices, maps, interfaces (including `ui.Element`, `ui.Source[T]`, `any`), channels, `unsafe.Pointer`, or an initially non-`nil` `func` field do not create skip slots and use normal incremental builds; passing a non-`nil` `func` into an existing slot forces a rebuild for that frame. To skip components carrying callbacks or slices, use `ui.Memo(key, build)` with an explicit comparable key.
 - If a component or non-boundary child component reads or stores non-observable `ui.KeyedState[T]` (such as a plain mutable struct), it conservatively falls back to rebuilding each frame until plain `KeyedState` is no longer used; `ui.KeyedState[*ui.Value[T]]`, `ui.KeyedState[*ui.Derived[T]]`, `ui.KeyedState[*ui.KeySelector[K]]`, `ui.Animated`, and fixed arrays/structs composed solely of them remain skippable. Embedded child views (`ui.Embed`) and nested `ui.Memo` boundaries remain isolated and do not block outer skipping.
 
@@ -698,6 +698,7 @@ func (v *Shell) Render(cx *ui.Cx) ui.Element {
 - Reading `WindowSize` inside event handlers, `Handle.Update`, or `List` row callbacks returns the current size without registering a dependency.
 - Read it in an outer layout view and wrap inner sections in `ui.Embed` so dragging the window re-renders only the outer layout and keeps un-invalidated child views cached.
 - `WindowSize` tracks the whole window; to react to a pane or panel's own size, use `OnSizeChange` (next section).
+- To query the current physical-to-logical scale factor (for example, for high-DPI asset selection or diagnostics), call `cx.WindowScale()` in `Render` or component `Build` (re-renders only readers when window scale changes), or `w.Scale()` outside reactive rendering without subscribing. Both return `1` when unavailable, detached, or closed (`cx.WindowScale()` also returns `1` on an application-level context without a window).
 
 ### Reacting to Element Size
 
@@ -716,6 +717,29 @@ ui.Div().ID("graph").Grow(1).OnSizeChange(func(cx *ui.Cx, s ui.Size) {
 - If the callback mutates state, the current frame rebuilds before presentation so the first visible frame is already fitted without flicker; the owning view re-renders automatically without `cx.Notify()`.
 - Rebuilds within a single frame are bounded; if size keeps changing (e.g. a callback alters the element's own size), the current frame presents and the callback runs after presentation so updates appear next frame.
 - When multiple elements resize in one frame, callbacks run in document order.
+
+### Observing Viewport Visibility
+
+`.OnVisibilityChange(opts ui.VisibilityOptions, fn func(cx *ui.Cx, info ui.VisibilityInfo))` invokes `fn` asynchronously after frame commit when the element is first observed, when its `Visible` state flips, or when a previously visible element unmounts or removes its observer (closing the window stays silent). The element requires an explicit ID.
+
+```go
+ui.Div().ID("chart").Height(240).OnVisibilityChange(
+	ui.VisibilityOptions{
+		Threshold: 0.25,
+		Margin:    ui.EdgeMargins{Bottom: 400}, // preload below the viewport
+	},
+	func(cx *ui.Cx, info ui.VisibilityInfo) {
+		v.active = info.Visible
+	},
+)
+```
+
+- `EdgeMargins` uses signed logical pixels per edge and applies only to viewport clips (the window and scroll containers): positive values expand outward (matching Web `IntersectionObserver` `rootMargin`), and negative values shrink inward (shrinking to an empty rectangle reports not visible). Non-scrolling `OverflowHidden` clips are never expanded or shrunk by `Margin`, so content permanently clipped by a non-scrolling container stays hidden. Use `ui.UniformMargins(v)` to set all four edges to `v`.
+- `VisibilityOptions.Threshold` must be in `[0, 1]`; zero triggers on any positive intersection (and on zero-area sentinels such as `Height(0)` touching the expanded viewport, edges inclusive, reporting `Visible: true, Ratio: 1`). All four `Margin` edges must be finite.
+- `VisibilityInfo.Ratio` (in `[0, 1]`) is a snapshot at the moment of the notification, not a continuous stream per scroll frame. Steady-state scrolling without flipping `Visible` fires zero callbacks and allocates nothing (for up to 8 nested scroll containers).
+- Multiple observers notified or unmounted in the same frame fire in document order. If an element keeps the same ID but replaces its owning view or slot, the previous observer receives a `Visible: false, Ratio: 0` cleanup before the new observer receives its initial report.
+- Visibility is derived from layout bounds, scroll offsets, ancestor and window clips (with pinned table column clips applied), `ContentTransform`, and `Hidden`/collapsed state. `Opacity(0)` and pure repaint frames do not mark an element invisible.
+- Passing `nil` clears only the visibility observer without affecting `OnSizeChange` on the same element. Both observers can coexist on one `Div`.
 
 ### Measuring Text Before Build
 
@@ -2375,7 +2399,7 @@ See full test examples in `e2e/e2e_test.go` and `examples/todo/todo_test.go`.
 
 | Symptom | Cause / Fix |
 | --- | --- |
-| `interactive element needs an ID` | Add `.ID()` to any `Div` with `OnClick`/`Action`/`OnDrag`/`OnPointerMove`/`OnWheel`/`OnSizeChange`, etc. |
+| `interactive element needs an ID` | Add `.ID()` to any `Div` with `OnClick`/`Action`/`OnDrag`/`OnPointerMove`/`OnWheel`/`OnSizeChange`/`OnVisibilityChange`, etc. |
 | `scroll container needs an ID` | Scroll containers require an ID to persist scroll position |
 | `duplicate element ID` | Sibling ID collision in the same scope; scope list rows by item key instead of building flat global IDs |
 | List pushes following elements off-screen | Give the list `.Grow(1)` (sets basis 0 automatically) or a fixed `.Height()` |
@@ -2557,7 +2581,7 @@ Run `go run ./examples/gallery` and check the **Title bar** page to try both lay
 
 ### Window Geometry, State & Active Status
 
-- **Size constraints**: alongside `MinWidth` / `MinHeight`, `WindowOptions` supports `MaxWidth` / `MaxHeight` per axis (`<= 0` means unconstrained; if `Max < Min` on an axis, the effective max clamps up to `Min`). Query current logical size with `w.Size()`; in `ui.WindowStateNormal`, `w.SetSize(ui.Size{...})` clamps to `[Min, Max]` and resizes the window (ignored when maximized, fullscreen, or minimized).
+- **Size constraints**: alongside `MinWidth` / `MinHeight`, `WindowOptions` supports `MaxWidth` / `MaxHeight` per axis (`<= 0` means unconstrained; if `Max < Min` on an axis, the effective max clamps up to `Min`). Query current logical size with `w.Size()`; in `ui.WindowStateNormal`, `w.SetSize(ui.Size{...})` clamps to `[Min, Max]` and resizes the window (ignored when maximized, fullscreen, or minimized). Query the current physical-to-logical scale factor with `w.Scale()` (no dependency; returns `1` when unavailable, detached, or closed) or `cx.WindowScale()` (tracks window-scale changes for `View`, `Component`, `Memo`, and `Observed`).
 - **Four mutually exclusive states**: `w.State()` returns `ui.WindowStateNormal`, `ui.WindowStateMaximized`, `ui.WindowStateFullScreen`, or `ui.WindowStateMinimized`. Transition via `w.SetMaximized(bool)`, `w.SetFullScreen(bool)`, `w.Minimize()`, `w.ToggleMaximize()`, and restore with `w.Activate()`. Reading `cx.WindowState()` in `Render` / component `Build` registers a granular state dependency, or subscribe via `w.WindowStateSource()` (`ui.ReadSource[ui.WindowState]`) inside `ui.Derive` and paint bindings so only state transitions invalidate consumers.
 - **Window active state**: `w.Active()` and `cx.WindowActive()` report foreground active status (`cx.WindowActive()` registers granular dependency automatically; `w.WindowActiveSource()` exposes `ui.ReadSource[bool]` for `ui.Derive`, `BackgroundFrom`, and `TextColorFrom` so active-tint swaps run 0-build, 0-layout paint-only updates and windows without subscribers skip rebuilds on focus changes). `app.ActiveWindow()` returns the active regular `*ui.Window`, or `nil` when none is active or only a tray panel holds focus. `WindowOptions.OnActiveChange` fires only on actual active transitions and refreshes affected views.
 - **Geometry snapshots & callbacks**: `w.Geometry()` returns a comparable, serializable `ui.WindowGeometry` (implementing `encoding.TextMarshaler` / `encoding.TextUnmarshaler` as single-line `v1 ...` text, automatically stripping non-persistent `WindowStateMinimized`) and stays readable after window close with the last valid snapshot; pass it back via `WindowOptions.Geometry` to restore bounds and state on reopen. `WindowOptions.OnGeometryChange` coalesces same-frame size/state/position changes into a single callback and pure window moves do not invalidate regular views.

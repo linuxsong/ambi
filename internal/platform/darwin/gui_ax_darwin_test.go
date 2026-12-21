@@ -14,6 +14,13 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
+// publishAXNow stages root and synchronously activates/flushes the built-in
+// NSAccessibility tree for tests that inspect w.ax directly.
+func publishAXNow(w *window, root *platform.AXNode) {
+	w.SetAccessibility(root)
+	w.ensureAXActive()
+}
+
 // checkAXElements compares the published elements with root: each node has
 // the element of its key, or the island standing in for it, with its label,
 // parent and children, actionable elements are registered, and no other
@@ -102,7 +109,7 @@ func TestGUIAccessibilityIncremental(t *testing.T) {
 	}
 	onMain(t, func() {
 		t1 := tree(rows)
-		w.SetAccessibility(t1)
+		publishAXNow(w, t1)
 		checkAXElements(t, w, t1)
 		gen1 := w.ax.gen
 		els := map[axKey]objc.ID{}
@@ -114,7 +121,7 @@ func TestGUIAccessibilityIncremental(t *testing.T) {
 		rows = slices.Clone(rows)
 		rows[5] = row(5, "changed", false)
 		t2 := tree(rows)
-		w.SetAccessibility(t2)
+		publishAXNow(w, t2)
 		checkAXElements(t, w, t2)
 		for k, info := range w.ax.nodes {
 			if info.el != els[k] {
@@ -138,7 +145,7 @@ func TestGUIAccessibilityIncremental(t *testing.T) {
 		rows[7], rows[9] = &r7, &r9
 		rows = append(slices.Delete(rows, 2, 3), row(10, "new", false))
 		t3 := tree(rows)
-		w.SetAccessibility(t3)
+		publishAXNow(w, t3)
 		checkAXElements(t, w, t3)
 		for _, k := range []axKey{id("items/2"), anon("items/2", 0), id("items/2/b")} {
 			if w.ax.nodes[k] != nil {
@@ -161,7 +168,7 @@ func TestGUIAccessibilityIncremental(t *testing.T) {
 		r4like.Children = append(slices.Clone(r4.Children), like)
 		rows[3] = &r4like
 		t35 := tree(rows)
-		w.SetAccessibility(t35)
+		publishAXNow(w, t35)
 		checkAXElements(t, w, t35)
 		if w.ax.nodes[id("items/4/b")].el != els[id("items/4/b")] {
 			t.Error("shifted button element replaced")
@@ -169,7 +176,7 @@ func TestGUIAccessibilityIncremental(t *testing.T) {
 		rows = slices.Clone(rows)
 		rows[3] = &r4
 		t36 := tree(rows)
-		w.SetAccessibility(t36)
+		publishAXNow(w, t36)
 		checkAXElements(t, w, t36)
 
 		// A role change replaces the element; its unchanged children
@@ -179,7 +186,7 @@ func TestGUIAccessibilityIncremental(t *testing.T) {
 		r0.Role = "group"
 		rows[0] = &r0
 		t4 := tree(rows)
-		w.SetAccessibility(t4)
+		publishAXNow(w, t4)
 		checkAXElements(t, w, t4)
 		if role := goString(send(w.ax.nodes[id("items/0")].el, "accessibilityRole")); role != "AXGroup" {
 			t.Errorf("role change: row role %q", role)
@@ -193,7 +200,7 @@ func TestGUIAccessibilityIncremental(t *testing.T) {
 
 		// The same tree again processes nothing.
 		gen := w.ax.gen
-		w.SetAccessibility(t4)
+		publishAXNow(w, t4)
 		for k, info := range w.ax.nodes {
 			if info.gen > gen {
 				t.Errorf("%v processed again", k)
@@ -302,6 +309,7 @@ func TestGUITextFieldAXText(t *testing.T) {
 		a.atPoint = tiRangeAtPoint(el, sel("accessibilityRangeForPosition:"), a.wantAt.Origin)
 		return a
 	}
+	exerciseAccessKitFocus(t, w)
 	onMain(t, func() {
 		contentH = msgRect(w.view, sel("bounds")).Size.H
 		w.SetAccessibility(tree)
@@ -613,7 +621,7 @@ func TestGUIAccessibilityCollections(t *testing.T) {
 	publish := func() {
 		outline, item, sibling, button := tree, row, other, menu
 		outline.Children = []*platform.AXNode{&item, &sibling}
-		w.SetAccessibility(&platform.AXNode{Role: "window", Children: []*platform.AXNode{&outline, &button}})
+		publishAXNow(w, &platform.AXNode{Role: "window", Children: []*platform.AXNode{&outline, &button}})
 	}
 	onMain(t, func() {
 		publish()
@@ -792,7 +800,7 @@ func TestGUIAccessibilityMenuItemKinds(t *testing.T) {
 	group := &platform.AXNode{ID: "m/g", Role: "group", Checked: -1, Count: new(2), Children: []*platform.AXNode{radioOff, radioOn}}
 	menu := &platform.AXNode{ID: "m", Role: "menu", Checked: -1, Children: []*platform.AXNode{plain, boxOff, boxOn, group}}
 	onMain(t, func() {
-		w.SetAccessibility(&platform.AXNode{Role: "window", Children: []*platform.AXNode{menu}})
+		publishAXNow(w, &platform.AXNode{Role: "window", Children: []*platform.AXNode{menu}})
 		menuEl := w.ax.nodes[axKey{id: "m"}].el
 		if got := goString(send(menuEl, "accessibilityRole")); got != "AXMenu" {
 			t.Errorf("menu role = %q, want AXMenu", got)
@@ -807,7 +815,7 @@ func TestGUIAccessibilityMenuItemKinds(t *testing.T) {
 		group2.Count = new(3)
 		menu2 := *menu
 		menu2.Children = []*platform.AXNode{plain, boxOff, boxOn, &group2}
-		w.SetAccessibility(&platform.AXNode{Role: "window", Children: []*platform.AXNode{&menu2}})
+		publishAXNow(w, &platform.AXNode{Role: "window", Children: []*platform.AXNode{&menu2}})
 		if got := int(send(groupEl, "accessibilityRowCount")); got != 99 {
 			t.Errorf("group received setAccessibilityRowCount: %d (sentinel 99 overwritten)", got)
 		}
@@ -852,7 +860,7 @@ func TestGUIAccessibilitySectionHeaders(t *testing.T) {
 	r2 := &platform.AXNode{ID: "list/r2", Role: "row", Label: "Beta", Index: new(1), Checked: -1, Actions: []string{"press"}}
 	list := &platform.AXNode{ID: "list", Role: "list", Count: new(2), Checked: -1, Children: []*platform.AXNode{h1, r1, h2, r2}}
 	onMain(t, func() {
-		w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{formSec, list}})
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{formSec, list}})
 
 		secEl := w.ax.nodes[axKey{id: "form/sec"}].el
 		if got := goString(send(secEl, "accessibilityRole")); got != "AXHeading" {
@@ -875,7 +883,7 @@ func TestGUIAccessibilitySectionHeaders(t *testing.T) {
 		send(h1El, "setAccessibilityIndex:", int64(99))
 		list2 := *list
 		list2.Children = []*platform.AXNode{h1, r1, h2, r2}
-		w.SetAccessibility(&platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{formSec, &list2}})
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{formSec, &list2}})
 		if got := int(send(h1El, "accessibilityIndex")); got != 99 {
 			t.Errorf("list/h1 AXIndex = %d, sentinel 99 overwritten", got)
 		}
@@ -952,7 +960,7 @@ func TestGUIAccessibilityDisclosure(t *testing.T) {
 	}
 
 	onMain(t, func() {
-		w.SetAccessibility(makeTree(false))
+		publishAXNow(w, makeTree(false))
 		titleEl := w.ax.nodes[axKey{id: "details/title"}].el
 		disabledEl := w.ax.nodes[axKey{id: "disabled/title"}].el
 
@@ -987,7 +995,7 @@ func TestGUIAccessibilityDisclosure(t *testing.T) {
 	})
 
 	onMain(t, func() {
-		w.SetAccessibility(makeTree(true))
+		publishAXNow(w, makeTree(true))
 		titleEl := w.ax.nodes[axKey{id: "details/title"}].el
 		if !sendBool(titleEl, "isAccessibilityExpanded") {
 			t.Error("expanded title isAccessibilityExpanded = false, want true")
@@ -997,7 +1005,7 @@ func TestGUIAccessibilityDisclosure(t *testing.T) {
 			t.Errorf("expanded content node missing from view accessibilityChildren: %+v", noteInfo)
 		}
 
-		w.SetAccessibility(makeTree(false))
+		publishAXNow(w, makeTree(false))
 		titleEl = w.ax.nodes[axKey{id: "details/title"}].el
 		if sendBool(titleEl, "isAccessibilityExpanded") {
 			t.Error("recollapsed title isAccessibilityExpanded = true, want false")
@@ -1061,11 +1069,11 @@ func TestGUIAccessibilityPopover(t *testing.T) {
 	}
 
 	onMain(t, func() {
-		w.SetAccessibility(makeTree(false, false, false, false))
+		publishAXNow(w, makeTree(false, false, false, false))
 		if info := w.ax.nodes[axKey{id: "pop"}]; info != nil {
 			t.Fatalf("closed popover unexpectedly in ax nodes: %+v", info)
 		}
-		w.SetAccessibility(makeTree(true, false, true, false))
+		publishAXNow(w, makeTree(true, false, true, false))
 		popInfo := w.ax.nodes[axKey{id: "pop"}]
 		if popInfo == nil {
 			t.Fatal("open popover missing from ax nodes")
@@ -1107,7 +1115,7 @@ func TestGUIAccessibilityPopover(t *testing.T) {
 
 	onMain(t, func() {
 		// Text-only variant: non-modal dialog itself takes focus.
-		w.SetAccessibility(makeTree(true, true, false, false))
+		publishAXNow(w, makeTree(true, true, false, false))
 		popEl := w.ax.nodes[axKey{id: "pop"}].el
 		if sendBool(popEl, "isAccessibilityModal") {
 			t.Error("text-only popover isAccessibilityModal = true, want false")
@@ -1117,7 +1125,7 @@ func TestGUIAccessibilityPopover(t *testing.T) {
 		}
 
 		// Dismiss popover and return focus to trigger button.
-		w.SetAccessibility(makeTree(false, false, false, true))
+		publishAXNow(w, makeTree(false, false, false, true))
 		if info := w.ax.nodes[axKey{id: "pop"}]; info != nil {
 			t.Errorf("dismissed popover remained in ax nodes: %+v", info)
 		}

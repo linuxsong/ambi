@@ -54,11 +54,11 @@ func (fs *FontSystem) GlyphLayers(face, glyph uint32) []GlyphLayer {
 	}
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	if face == 0 || uint64(face) > uint64(len(fs.faces)) {
+	if fs.closed || face == 0 || uint64(face) > uint64(len(fs.faces)) {
 		return nil
 	}
 	r := fs.faces[face-1]
-	if r == nil || fs.load(r) == nil {
+	if r == nil || fs.load(r) == nil || fs.closed {
 		return nil
 	}
 	return r.colr.glyphLayers(glyph)

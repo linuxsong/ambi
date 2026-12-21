@@ -62,15 +62,19 @@ list_pkgs_excluding() { # [-tags tags] [-x|-xE] pattern (propagates go list erro
   done
   local all_pkgs
   if [[ -n $tags ]]; then
-    all_pkgs=$(go list $list_flag -tags "$tags" ./...)
+    all_pkgs=$(go list $list_flag -tags "$tags" ./...) || return $?
   else
-    all_pkgs=$(go list $list_flag ./...)
+    all_pkgs=$(go list $list_flag ./...) || return $?
   fi
   if [[ -z $all_pkgs ]]; then
     echo "check-imports: go list returned no packages (tags=$tags)" >&2
     exit 1
   fi
-  printf '%s\n' "$all_pkgs" | grep "$match_flag" -- "$pat" || true
+  local rc=0
+  printf '%s\n' "$all_pkgs" | grep "$match_flag" -- "$pat" || rc=$?
+  if [[ $rc -gt 1 ]]; then
+    return "$rc"
+  fi
 }
 check_exact_except() { # package-pattern forbidden-exact-import-regex allowed-import-regex message
   local pkgs
@@ -216,7 +220,7 @@ for goos in darwin linux windows js android ios; do
   check_no_dep "$outside_testexcl" '^testing$' 'non-test packages must not depend on testing'
   only ./internal/cmd/appkit-wait 'github.com/ebitengine/purego(/.*)?|github.com/linuxsong/ambi/internal/runlooptrace' 'the AppKit dispatch probe uses no ambi package but the run-loop trace (D3522, D3523)'
   only ./internal/runlooptrace 'github.com/ebitengine/purego(/.*)?' 'the run-loop trace depends on purego only (D3523)'
-  only ./cmd/ambi-agent 'github\.com/linuxsong/ambi/agent(/.*)?' 'ambi-agent uses the agent protocol only'
+  only ./cmd/ambi-agent/... 'github\.com/linuxsong/ambi/agent(/.*)?' 'ambi-agent uses the agent protocol only'
   only ./cmd/ambi-bundle 'github.com/linuxsong/ambi/internal/nativedeps|golang.org/x/image(/.*)?' 'ambi-bundle uses nativedeps and image helpers only'
   if [[ $goos == darwin || $goos == linux || $goos == windows ]]; then
     only ./cmd/ambi-dependencies 'github.com/linuxsong/ambi/internal/nativedeps|golang.org/x/sys/(unix|windows)' 'ambi-dependencies desktop builds use nativedeps and OS sys primitives only'
@@ -247,16 +251,18 @@ for goos in darwin linux windows js android ios; do
   only_tagged ambi_dev ./internal/agentserver/... 'github\.com/linuxsong/ambi/(agent|internal/corebridge)(/.*)?|golang\.org/x/sys/windows' 'agentserver (-tags ambi_dev) uses stdlib, agent, corebridge and golang.org/x/sys/windows only'
   outside_agentserver_default=$(list_pkgs_excluding -xE 'github\.com/linuxsong/ambi/(dev|internal/agentserver)')
   check_exact "$outside_agentserver_default" '^github\.com/linuxsong/ambi/internal/agentserver(/|$)' 'default builds outside dev must not import internal/agentserver'
+  check_test_imports "$outside_agentserver_default" '^github\.com/linuxsong/ambi/internal/agentserver(/|$)' '^$' 'default builds outside dev must not import internal/agentserver from tests'
   outside_agentserver_dev=$(list_pkgs_excluding -tags ambi_dev -xE 'github\.com/linuxsong/ambi/(core|dev|internal/agentserver)')
   check_exact_tagged ambi_dev "$outside_agentserver_dev" '^github\.com/linuxsong/ambi/internal/agentserver(/|$)' 'only core (-tags ambi_dev) and dev may import internal/agentserver'
+  check_test_imports_tagged ambi_dev "$outside_agentserver_dev" '^github\.com/linuxsong/ambi/internal/agentserver(/|$)' '^$' 'only core (-tags ambi_dev) and dev tests may import internal/agentserver'
 
   # Layer 1: core (distinguish direct imports vs transitive deps).
   # Note: do not check_no_dep encoding/json on core because log/slog in internal/gpu
   # pulls its source package; zero linked symbols are enforced via go tool nm in M1.8/M2.7.
   # Note: internal/text regexp gate is deferred until M1.1-prep-text merges into next.
-  check_exact ./core/... "^(net/http|regexp|flag|encoding/json|github\.com/linuxsong/ambi/internal/(cldr|agentserver)(/.*)?|github\.com/linuxsong/ambi/($layer234_re|agent|ui)(/.*)?)$" 'core default build must not directly import net/http, regexp, flag, encoding/json, internal/cldr, internal/agentserver, agent or upper public layers'
+  check_exact ./core/... "^((net/http|regexp|flag|encoding/json)(/.*)?|github\.com/linuxsong/ambi/internal/(cldr|agentserver)(/.*)?|github\.com/linuxsong/ambi/($layer234_re|agent|ui)(/.*)?)$" 'core default build must not directly import net/http, regexp, flag, encoding/json, internal/cldr, internal/agentserver, agent or upper public layers'
   check_exact ./core/... '^github\.com/ebitengine/purego(/|$)' 'core must not directly import purego (platform/gpu internal packages own FFI bindings)'
-  check_no_dep ./core/... '^(net/http|flag|github\.com/linuxsong/ambi/(internal/cldr|agent)(/|$))$' 'core must not transitively depend on net/http, flag, internal/cldr or agent'
+  check_no_dep ./core/... '^(net/http(/.*)?|flag|github\.com/linuxsong/ambi/(internal/cldr|agent)(/.*)?)$' 'core must not transitively depend on net/http, flag, internal/cldr or agent'
   if [[ $goos != darwin ]]; then
     check_no_dep ./core/... '^regexp$' "$goos core must not transitively depend on regexp"
   fi
@@ -272,9 +278,11 @@ for goos in darwin linux windows js android ios; do
   # Layer 4 isolation.
   check_exact './kit/...' '^github\.com/linuxsong/ambi/(dev|desktop|ui|internal)(/|$)' 'layer 4 kit packages must not import dev, desktop, legacy ui or internal packages'
 
-  # Upper public packages must not import ambi internals (calendar may import internal/cldr only).
+  # Upper public packages must not import ambi internals (calendar: cldr only; dev: corebridge/agentserver only; desktop: corebridge only).
   check_exact './theme/... ./widgets/... ./netimage/... ./collections/... ./editor/... ./kit/...' '^github\.com/linuxsong/ambi/internal(/|$)' 'cross-platform upper public packages must not import ambi internals'
   check_exact_except ./calendar/... '^github\.com/linuxsong/ambi/internal(/|$)' '^github\.com/linuxsong/ambi/internal/cldr(/|$)' 'calendar may only import internal/cldr among ambi internals'
+  check_exact_except ./dev/... '^github\.com/linuxsong/ambi/internal(/|$)' '^github\.com/linuxsong/ambi/internal/(corebridge|agentserver)(/|$)' 'dev may only import internal/corebridge and internal/agentserver among ambi internals'
+  check_exact_except ./desktop/... '^github\.com/linuxsong/ambi/internal(/|$)' '^github\.com/linuxsong/ambi/internal/corebridge(/|$)' 'desktop may only import internal/corebridge among ambi internals'
 
   # Only calendar may import internal/cldr among public packages (ADR-128 §3.1).
   check_exact './core/... ./theme/... ./widgets/... ./desktop/... ./dev/... ./netimage/... ./collections/... ./editor/... ./chart/... ./kit/... ./agent/...' '^github\.com/linuxsong/ambi/internal/cldr(/|$)' 'only calendar may import internal/cldr among public packages'

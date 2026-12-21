@@ -3,7 +3,7 @@
   "baseline": {
     "tag": "archive/v0-ui",
     "commit": "9ef9ba6312b12ec758fdd73fde27d27e717b0e64",
-    "generated_at": "2026-12-21T18:15:52Z",
+    "generated_at": "2026-12-21T18:36:53Z",
     "element_count": 66,
     "exported_element_count": 50,
     "internal_element_count": 16,
@@ -1030,8 +1030,8 @@
     },
     {
       "id": "WO1-A1-sync-callback-liveness-and-pointerLeft",
-      "title": "Sync callback liveness checks & defers: openContextMenu menuByKey defer + post-dismiss liveness, activate, submitField, and pointerLeft fix",
-      "legacy_ref": "REV-008 §3.2 item 6; ui/pointer.go:75, ui/input.go:612",
+      "title": "Sync callback liveness checks, nil-deref guards & defers: REV-007 A1 (bubbleKeyDown, keyBody, dismissFromInputTo, notifyScroll, applyResetColumns, dispatchCompletion) + REV-008 §3.2 #6 (openContextMenu menuByKey defer + post-dismiss liveness, activate, submitField, pointerLeft)",
+      "legacy_ref": "REV-007 A1 (ui/key_input.go:615-623 bubbleKeyDown, ui/key_input.go:431-447 keyBody, ui/layer.go:571-598 dismissFromInputTo, ui/scroll.go:131-157 notifyScroll, ui/table_columns.go:641-653 applyResetColumns, ui/editor_complete.go:91-102 dispatchCompletion); REV-008 §3.2 item 6 (openContextMenu, activate, submitField, pointerLeft at ui/pointer.go:75 & ui/input.go:612)",
       "source_work_order": "work-order-1",
       "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/core",
@@ -1041,12 +1041,12 @@
     },
     {
       "id": "WO1-A2-key-isolation",
-      "title": "A2 key/identity isolation across siblings, scopes, and dynamic lists (superseded by ADR-129/131 logical Slot + ScopeID + NodeID)",
-      "legacy_ref": "TODO.md P1-1 work-order-1 A2",
+      "title": "TileKey 64-bit mixing erases scene.Mask.Key high namespace bit (ui/canvas.go pathKeyBit = 1<<62) with no unified Mask/Image key namespace; introduce high-4-bit MakeMaskKey/MakeImageKey constructors in internal/scene",
+      "legacy_ref": "REV-007 A2; internal/paint/tiles.go:1027, internal/scene/scene.go, ui/canvas.go, ui/vector_icon_loader.go, ui/image.go",
       "source_work_order": "work-order-1",
-      "disposition": "SUPERSEDED_BY_NEW_ARCH",
+      "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/core",
-      "target_stage": "M1.1",
+      "target_stage": "M1.6",
       "status": "PLANNED",
       "verification_tests": []
     },
@@ -1227,6 +1227,17 @@
       "verification_tests": []
     },
     {
+      "id": "WO10-P1-overlay-modal-focus-and-blocked",
+      "title": "Cross-stack overlay/modal focus restoration inheritance and source-level f.blocked(l) gating so modal clicks/keys cannot dismiss underlying non-modal Sheet/Anchored layers",
+      "legacy_ref": "REV-009 §5 item 4 & §3.1 items 1,3 (ui/focus.go:251-300, ui/layer.go:572-668, ui/popover.go:358-398)",
+      "source_work_order": "work-order-10",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/core",
+      "target_stage": "M1.3",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
       "id": "WO12-R10-P0-07-agentSession-once-replayable",
       "title": "Track replayable bool in agentSession.once so pre-flight transient 'window is busy' rejections never poison idempotent RequestID replay cache",
       "legacy_ref": "ui/agentserver.go:912-914,934-937",
@@ -1326,9 +1337,20 @@
       "verification_tests": []
     },
     {
+      "id": "WO13-chart-xy-layer-no-reflect",
+      "title": "Remove production reflect from closed chart.Layer interface nil check in nonNilLayers",
+      "legacy_ref": "chart/xy.go:197-206; FOLLOWUPS #93 item 4",
+      "source_work_order": "work-order-13",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/chart",
+      "target_stage": "M2.5",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
       "id": "zero-prod-reflect-deepequal",
-      "title": "Zero reflect.DeepEqual in production code (archive/v0-ui had 13 calls in ui/incremental_verify.go)",
-      "legacy_ref": "ui/incremental_verify.go lines 901, 988, 989 (x2), 990 (x2), 998, 1027, 1052, 1059, 1066, 1073, 1080; FOLLOWUPS #93",
+      "title": "Zero reflect.DeepEqual in production code (archive/v0-ui had 13 calls in ui/incremental_verify.go; 3 remaining non-ui platform calls tracked on class-A main: internal/platform/sni/item.go:139,152 and internal/platform/win32/tray_windows.go:371)",
+      "legacy_ref": "ui/incremental_verify.go lines 901, 988, 989 (x2), 990 (x2), 998, 1027, 1052, 1059, 1066, 1073, 1080; internal/platform/sni/item.go:139,152; internal/platform/win32/tray_windows.go:371; FOLLOWUPS #93",
       "source_work_order": "work-order-13",
       "disposition": "SUPERSEDED_BY_NEW_ARCH",
       "target_package": "ambi/core",

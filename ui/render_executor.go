@@ -157,6 +157,7 @@ type renderExecutor interface {
 	hasFrameActive(w *windowRuntime, gen uint64, width, height int) bool
 	promoteSyncResize(w *windowRuntime, gen uint64, width, height int)
 	updateWindowSize(w *windowRuntime, width, height int)
+	disallowWindowPresent(w *windowRuntime)
 	revokeWindow(w *windowRuntime)
 	deferConfigure() bool
 	registerWindow(w *windowRuntime, target platform.SurfaceTarget)
@@ -405,6 +406,7 @@ func (inlineRenderExecutor) pendingFull(*windowRuntime) bool                    
 func (inlineRenderExecutor) hasFrameActive(*windowRuntime, uint64, int, int) bool  { return false }
 func (inlineRenderExecutor) promoteSyncResize(*windowRuntime, uint64, int, int)    {}
 func (inlineRenderExecutor) updateWindowSize(*windowRuntime, int, int)             {}
+func (inlineRenderExecutor) disallowWindowPresent(*windowRuntime)                  {}
 func (inlineRenderExecutor) revokeWindow(*windowRuntime)                           {}
 func (inlineRenderExecutor) deferConfigure() bool                                  { return false }
 func (inlineRenderExecutor) registerWindow(*windowRuntime, platform.SurfaceTarget) {}
@@ -482,8 +484,12 @@ func (w *windowRuntime) hostSpecsForFrame(specs []platform.HostSpec) []platform.
 }
 
 func (w *windowRuntime) beginHostFrameForSubmit(s renderSubmission) {
+	if w.modalGates&modalGateStaleHost != 0 {
+		w.modalGates &^= modalGateStaleHost
+		w.invalidateStaleHostFrames()
+	}
 	w.hostLatestGen = s.generation
-	if len(w.lastHosts) == 0 || w.plat == nil {
+	if w.closed || len(w.lastHosts) == 0 || w.plat == nil {
 		return
 	}
 	if syncer, ok := w.plat.(platform.HostFrameSync); ok {
@@ -539,6 +545,23 @@ func (w *windowRuntime) completeHostFrame(gen uint64, outcome renderOutcome) {
 		return
 	}
 	pf.end(outcome == renderPresented)
+}
+
+func (w *windowRuntime) hasPendingHostFrames() bool {
+	return w != nil && (w.hostFrames[0].end != nil || w.hostFrames[1].end != nil)
+}
+
+// invalidateStaleHostFrames cancels only in-flight host frames whose epoch no
+// longer matches w.hostSyncEpoch, preserving newer frames started after the
+// invalidation point while keeping platform transactions balanced.
+func (w *windowRuntime) invalidateStaleHostFrames() {
+	for i := range w.hostFrames {
+		pf := w.hostFrames[i]
+		if pf.end != nil && pf.epoch != w.hostSyncEpoch {
+			w.hostFrames[i] = pendingHostFrame{}
+			pf.end(false)
+		}
+	}
 }
 
 // invalidateHostFrames cancels in-flight host frame completions when an

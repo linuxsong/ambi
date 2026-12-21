@@ -25,7 +25,7 @@ type numberLocaleProfile struct {
 // NumberSymbols returns the CLDR latn decimal symbols and grouping parameters
 // for regionalFormat. Missing tags fall back through parent tags, then to "en".
 func NumberSymbols(regionalFormat string) NumberFormat {
-	tag := strings.ToLower(regionalFormat)
+	tag := normalizeTag(regionalFormat)
 	for tag != "" {
 		index, ok := slices.BinarySearchFunc(numberLocales[:], tag, func(entry numberLocaleProfile, key string) int {
 			return strings.Compare(entry.tag, key)

@@ -219,22 +219,11 @@ func viewMethods() []objc.MethodDef {
 			}
 			return msgSuperBool(&objcSuper{receiver: self, class: clsView}, cmd)
 		}},
-		// The focused element in the ui is the window's focused UI
-		// element, as AppKit resolves it through the first responder (like
-		// AccessKit's view), whatever NSApp does with the application's
-		// focused element publishAX sets.
-		{Cmd: sel("accessibilityFocusedUIElement"), Fn: func(self objc.ID, cmd objc.SEL) objc.ID {
-			if a := viewApp(self); a != nil {
-				a.enterCallback()
-				defer a.leaveCallback()
-			}
-			if w := viewWindow(self); w != nil {
-				if el := w.axFocused(); el != 0 {
-					return el
-				}
-			}
-			return msgSuperRetID(&objcSuper{receiver: self, class: clsView}, cmd)
-		}},
+		// External accessibility queries activate built-in NSAccessibility
+		// lazily (AccessKit windows override these three selectors).
+		{Cmd: sel("accessibilityChildren"), Fn: axViewChildren},
+		{Cmd: sel("accessibilityFocusedUIElement"), Fn: axViewFocused},
+		{Cmd: sel("accessibilityHitTest:"), Fn: axViewHitTest},
 		// Content comes from the isolated child CAMetalLayer; never let AppKit
 		// draw a bitmap into the backing layer or bind the view as CAMetalLayer delegate.
 		{Cmd: sel("wantsUpdateLayer"), Fn: func(objc.ID, objc.SEL) bool { return true }},

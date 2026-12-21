@@ -2,7 +2,6 @@ package main
 
 import (
 	"image"
-	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -92,23 +91,28 @@ func TestNavigationAndMotionFills(t *testing.T) {
 }
 
 func TestDisplayDiagnostics(t *testing.T) {
-	g := NewGallery()
-	logger := slog.New(&displayLog{Handler: slog.DiscardHandler, page: g.display})
-	logger.Debug("ambi window backend", "backend", "wayland")
-	logger.Debug("ambi window size", "window", "w1", "scale", 1.25)
-	w := ui.NewHeadless(g, ui.HeadlessOptions{Width: 920, Height: 680})
+	w := ui.NewHeadless(NewGallery(), ui.HeadlessOptions{Width: 920, Height: 680, Scale: 1.25})
 	defer w.Close()
 	must(t, w.Click("gallery/nav/display"))
 	const page = "gallery/page/display/"
-	if n := w.Find(page + "backend"); n == nil || n.Label != "Window backend: wayland" {
-		t.Fatalf("backend = %+v", n)
+	if n := w.Find(page + "backend"); n != nil {
+		t.Fatalf("backend node should be removed, got %+v", n)
 	}
-	w.Run(func(*ui.App) {
-		logger.Debug("ambi window size", "window", "w1", "scale", 1.5)
-		logger.Debug("ambi window size", "window", "w2", "scale", 2.0)
-	})
-	if n := w.Find(page + "scale"); n == nil || n.Label != "Surface scale: 1.5×" {
-		t.Fatalf("scale = %+v", n)
+	if n := w.Find(page + "scale"); n == nil || n.Label != "Surface scale: 1.25×" {
+		t.Fatalf("initial scale = %+v, want 1.25×", n)
+	}
+	for _, tc := range []struct {
+		scale float32
+		want  string
+	}{
+		{1.5, "Surface scale: 1.5×"},
+		{2, "Surface scale: 2×"},
+		{1, "Surface scale: 1×"},
+	} {
+		w.Resize(920, 680, tc.scale)
+		if n := w.Find(page + "scale"); n == nil || n.Label != tc.want {
+			t.Fatalf("scale after resize to %g = %+v, want %q", tc.scale, n, tc.want)
+		}
 	}
 	must(t, w.Scroll(page+"wheel-pad", 7))
 	if n := w.Find(page + "wheel-pad/event"); n == nil || !strings.Contains(n.Label, "Precise = true") {

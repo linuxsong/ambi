@@ -79,10 +79,12 @@ const (
 	postCommitDragLeave
 	postCommitScroll
 	postCommitSizeChange
+	postCommitVisibility
 	postCommitImageCallback
 	postCommitVectorIconCallback
 	postCommitWebViewLoad
 	postCommitHideIMECommit
+	postCommitModalStep
 	postCommitNavNavigate
 )
 
@@ -120,6 +122,7 @@ type postCommitEvent struct {
 	onDrag        func(*Cx, DragEvent)
 	onScroll      func(*Cx, ScrollInfo)
 	onSize        func(*Cx, Size)
+	onVisibility  func(*Cx, VisibilityInfo)
 	onImageLoad   func(*Cx, ImageLoad)
 	onErr         func(*Cx, error)
 	onWebLoad     func(*Context, WebLoad)
@@ -127,6 +130,7 @@ type postCommitEvent struct {
 	drag          DragEvent
 	scroll        ScrollInfo
 	size          Size
+	visibility    VisibilityInfo
 	imageLoad     ImageLoad
 	webLoad       WebLoad
 	editEpoch     uint64
@@ -193,7 +197,13 @@ func (w *windowRuntime) enqueueOrRunDateChange(cx *Cx, fullID string, dst *[]pos
 func (w *windowRuntime) drainPostCommit() {
 	w.setCommitPhase(phaseDraining)
 	i := 0
+	var modalScope modalBurstScope
+	if w.app != nil {
+		modalScope.enter(w.app)
+	}
+	completed := false
 	defer func() {
+		modalScope.exit(completed)
 		w.finishDrainPostCommit(i)
 	}()
 	for i < len(w.postCommit) {
@@ -205,6 +215,7 @@ func (w *windowRuntime) drainPostCommit() {
 		i++
 		w.dispatchPostCommit(ev)
 	}
+	completed = true
 }
 
 func (w *windowRuntime) enqueueHideIMECommit(fn *node, s string) {
@@ -374,6 +385,9 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 	case postCommitHideIMECommit:
 		w.dispatchPostCommitHideIMECommit(ev)
 
+	case postCommitModalStep:
+		w.dispatchPostCommitModalStep()
+
 	case postCommitScroll:
 		if ev.onScroll != nil {
 			ev.onScroll(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.scroll)
@@ -384,6 +398,14 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 		if ev.onSize != nil {
 			ev.onSize(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.size)
 			w.afterHandler(ev.owner, causeEvent, ev.id)
+		}
+
+	case postCommitVisibility:
+		if ev.onVisibility != nil {
+			ev.onVisibility(w.targetContextDir(ev.owner, ev.dir, ev.th), ev.visibility)
+			if !w.closed {
+				w.afterHandler(ev.owner, causeEvent, ev.id)
+			}
 		}
 
 	case postCommitImageCallback:

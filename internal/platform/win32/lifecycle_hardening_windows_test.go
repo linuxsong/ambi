@@ -81,6 +81,8 @@ func drainWin32Posted(p *plat) {
 }
 
 func TestWin32PendingDestroysSurviveQuitAndShutdownLoop(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	destroyed := withStubDestroyWindow(t)
 
 	// Path A: window closes before Quit() with HoldDestroy active, so Close() removes it
@@ -529,6 +531,8 @@ func TestWin32WebViewMarkTerminatedGenerationAndReloadGuard(t *testing.T) {
 
 func TestWin32FinishDestroySafepointThreadCheckRetryAndNCDestroy(t *testing.T) {
 	t.Run("defers-inside-dispatch-and-retries-failed-destroy", func(t *testing.T) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
 		var destroyAttempts int
 		var allowDestroy bool
 		prev := destroyWindowFn
@@ -579,6 +583,8 @@ func TestWin32FinishDestroySafepointThreadCheckRetryAndNCDestroy(t *testing.T) {
 	})
 
 	t.Run("rejects-zero-and-off-thread-and-dead-and-handles-ncdestroy", func(t *testing.T) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
 		destroyed := withStubDestroyWindow(t)
 
 		p := &plat{windows: make(map[uintptr]*window)}

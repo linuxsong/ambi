@@ -422,7 +422,7 @@ func (w *windowRuntime) metricBuildStart(e *viewEntry, c Element, scope string, 
 		r.cause = causeUncached
 	} else if old, ok := e.comps[c]; ok {
 		r.cause = causeDirection
-		if old.readTheme && !themesEqual(old.theme, th) {
+		if old.readFlags&viewReadTheme != 0 && !themesEqual(old.theme, th) {
 			r.cause = causeTheme
 		}
 		r = old.metricBuildCause(r)

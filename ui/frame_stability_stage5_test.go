@@ -6770,33 +6770,33 @@ func TestFrameStabilityModalOrthogonalClosure(t *testing.T) {
 		if !abaDone || !sibDone1 || sChild == nil {
 			t.Fatalf("callbacks did not run: aba=%v sib1=%v sChild=%v", abaDone, sibDone1, sChild != nil)
 		}
-		if !slices.Equal(spyW.blockedCalls, []bool{true}) {
-			t.Fatalf("ABA emitted unexpected blockedCalls on W: %v, want [true]", spyW.blockedCalls)
+		if !slices.Equal(spyW.blockedCalls, []bool{true, false, true}) {
+			t.Fatalf("ABA emitted unexpected blockedCalls on W: %v, want [true false true]", spyW.blockedCalls)
 		}
 		if !winW.rt.modalBlocked || !spyW.modalBlocked || wPopOpen {
 			t.Fatalf("W new generation not suppressed: rtBlk=%v spyBlk=%v wPopOpen=%v",
 				winW.rt.modalBlocked, spyW.modalBlocked, wPopOpen)
 		}
-		if !slices.Equal(spyS.blockedCalls, []bool{true}) {
-			t.Fatalf("S blockedCalls = %v, want [true]", spyS.blockedCalls)
+		if !slices.Equal(spyS.blockedCalls, []bool{true, false, true}) {
+			t.Fatalf("S blockedCalls = %v, want [true false true]", spyS.blockedCalls)
 		}
 
 		m1.Close()
-		if !slices.Equal(spyW.blockedCalls, []bool{true, false}) {
-			t.Fatalf("W after M1 close blockedCalls = %v, want [true, false]", spyW.blockedCalls)
+		if !slices.Equal(spyW.blockedCalls, []bool{true, false, true, false}) {
+			t.Fatalf("W after M1 close blockedCalls = %v, want [true false true false]", spyW.blockedCalls)
 		}
-		if !slices.Equal(spyV.blockedCalls, []bool{true, false}) {
-			t.Fatalf("V after M1 close blockedCalls = %v, want [true, false]", spyV.blockedCalls)
+		if !slices.Equal(spyV.blockedCalls, []bool{true, false, true, false}) {
+			t.Fatalf("V after M1 close blockedCalls = %v, want [true false true false]", spyV.blockedCalls)
 		}
-		if !slices.Equal(spyS.blockedCalls, []bool{true}) {
+		if !slices.Equal(spyS.blockedCalls, []bool{true, false, true}) {
 			t.Fatalf("S unblocked prematurely while SChild active: %v", spyS.blockedCalls)
 		}
 		sChild.Close()
-		if !slices.Equal(spyS.blockedCalls, []bool{true, false}) {
-			t.Fatalf("S after SChild close blockedCalls = %v, want [true, false]", spyS.blockedCalls)
+		if !slices.Equal(spyS.blockedCalls, []bool{true, false, true, false}) {
+			t.Fatalf("S after SChild close blockedCalls = %v, want [true false true false]", spyS.blockedCalls)
 		}
 
-		// Sibling callback closes M2 while opening WindowModalityWindow on S -> V unblocks cleanly, S stays blocked.
+		// Sibling callback closes M2 while opening WindowModalityWindow on S -> V unblocks cleanly, S tracks real unblock/reblock edges.
 		phV.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: vhPt.X, Y: vhPt.Y})
 		m2 = app.OpenWindow(WindowOptions{Title: "M2", Modal: WindowModalityApplication, Hidden: true, Width: 180, Height: 120}, emptyView())
 		spyV.blockedCalls, spyS.blockedCalls = nil, nil
@@ -6805,15 +6805,15 @@ func TestFrameStabilityModalOrthogonalClosure(t *testing.T) {
 			t.Fatalf("second sibling callback did not open SChild2: sib2=%v", sibDone2)
 		}
 		if !slices.Equal(spyV.blockedCalls, []bool{true, false}) {
-			t.Fatalf("V after M2 close blockedCalls = %v, want [true, false]", spyV.blockedCalls)
+			t.Fatalf("V after M2 close blockedCalls = %v, want [true false]", spyV.blockedCalls)
 		}
-		if !slices.Equal(spyS.blockedCalls, []bool{true}) || !winS.rt.modalBlocked || sPopOpen {
-			t.Fatalf("S dropped modal block, left popover open, or re-sent true: calls=%v rtBlk=%v sPopOpen=%v",
+		if !slices.Equal(spyS.blockedCalls, []bool{true, false, true}) || !winS.rt.modalBlocked || sPopOpen {
+			t.Fatalf("S dropped modal block, left popover open, or missed edge: calls=%v rtBlk=%v sPopOpen=%v",
 				spyS.blockedCalls, winS.rt.modalBlocked, sPopOpen)
 		}
 		sChild2.Close()
-		if !slices.Equal(spyS.blockedCalls, []bool{true, false}) {
-			t.Fatalf("S after SChild2 close blockedCalls = %v, want [true, false]", spyS.blockedCalls)
+		if !slices.Equal(spyS.blockedCalls, []bool{true, false, true, false}) {
+			t.Fatalf("S after SChild2 close blockedCalls = %v, want [true false true false]", spyS.blockedCalls)
 		}
 	})
 
@@ -6887,12 +6887,29 @@ func TestFrameStabilityModalOrthogonalClosure(t *testing.T) {
 		mSp.Close()
 		winSp.Close()
 
-		// 3. Tray OnOpenChange panic in Stage 2a emits zero SetModalBlocked(true) and zero extra Post.
+		// 3. Tray OnOpenChange panic in Phase B preserves Phase A's atomic
+		// SetModalBlocked(true), releases the panicking tray's transitionDepth,
+		// retains surviving window queues, and schedules one deduplicated
+		// fallback drain that converges winT cleanly.
 		p2 := &s5ModalPlat{}
 		app2 := stage1NewApp(t, p2)
 		defer app2.shutdown()
 
-		winT := app2.OpenWindow(WindowOptions{Title: "WinT", Width: 240, Height: 160}, emptyView())
+		winTPopOpen := true
+		winTDismisses := 0
+		winT := app2.OpenWindow(WindowOptions{Title: "WinT", Width: 240, Height: 160}, newView(func(*Cx) Element {
+			col := Div().ID("root").Width(240).Height(160).Column().Child(
+				WebView("wv").Width(160).Height(60),
+			)
+			if winTPopOpen {
+				col.Child(Popover("p").AnchorRect(Rect{X: 10, Y: 10, Width: 80, Height: 30}).
+					OnDismiss(func(*Cx) {
+						winTPopOpen = false
+						winTDismisses++
+					}).Content(Text("WinTPop")))
+			}
+			return col
+		}))
 		spyT := p2.s5Wins[0]
 		winT.rt.produceFrame(true)
 
@@ -6913,13 +6930,46 @@ func TestFrameStabilityModalOrthogonalClosure(t *testing.T) {
 		spyT.blockedCalls = nil
 		p2.posts = nil
 		var caught any
+		var mTray *Window
 		func() {
 			defer func() { caught = recover() }()
-			app2.OpenWindow(WindowOptions{Title: "MTray", Modal: WindowModalityApplication, Width: 180, Height: 120}, emptyView())
+			mTray = app2.OpenWindow(WindowOptions{Title: "MTray", Modal: WindowModalityApplication, Width: 180, Height: 120}, emptyView())
 		}()
-		if caught != "tray-boom" || len(spyT.blockedCalls) != 0 || len(p2.posts) != 0 {
-			t.Fatalf("tray panic leaked SetModalBlocked or Post: caught=%v blocked=%v posts=%d",
-				caught, spyT.blockedCalls, len(p2.posts))
+		if caught != "tray-boom" || !slices.Equal(spyT.blockedCalls, []bool{true}) || !winT.rt.modalBlocked || !spyT.modalBlocked || len(p2.posts) != 1 {
+			t.Fatalf("tray panic Phase A/B state mismatch: caught=%v blocked=%v rtBlk=%v spyBlk=%v posts=%d",
+				caught, spyT.blockedCalls, winT.rt.modalBlocked, spyT.modalBlocked, len(p2.posts))
+		}
+		if app2.syncingModal || app2.modalSync.phaseBActive || app2.modalSync.burstDepth != 0 ||
+			app2.modalSync.burstSteps != 0 || app2.modalSync.burstCapped || app2.modalSync.burstWarned ||
+			!app2.modalSync.drainPosted || tr.panel.transitionDepth != 0 || tr.panel.pendingClose != nil ||
+			!winT.rt.hasPendingModalSync() {
+			t.Fatalf("tray panic left lock/queue state wrong: syncing=%v phaseB=%v depth=%d steps=%d cap=%v warn=%v posted=%v trans=%d pendingClose=%v q=(%v,%v)",
+				app2.syncingModal, app2.modalSync.phaseBActive, app2.modalSync.burstDepth, app2.modalSync.burstSteps,
+				app2.modalSync.burstCapped, app2.modalSync.burstWarned, app2.modalSync.drainPosted,
+				tr.panel.transitionDepth, tr.panel.pendingClose != nil,
+				winT.rt.hasPendingModalSync(), tr.panel.rt.hasPendingModalSync())
+		}
+		posts := slices.Clone(p2.posts)
+		p2.posts = nil
+		for _, fn := range posts {
+			fn()
+		}
+		if app2.modalSync.drainPosted || winT.rt.hasPendingModalSync() || tr.panel.rt.hasPendingModalSync() ||
+			winT.rt.pendingModalDismiss || winTPopOpen || winTDismisses != 1 ||
+			len(winT.rt.lastHosts) != 1 || !winT.rt.lastHosts[0].Disabled {
+			t.Fatalf("tray panic fallback failed to converge winT: posted=%v q=(%v,%v) pending=%v popOpen=%v dis=%d hosts=%+v",
+				app2.modalSync.drainPosted, winT.rt.hasPendingModalSync(), tr.panel.rt.hasPendingModalSync(),
+				winT.rt.pendingModalDismiss, winTPopOpen, winTDismisses, winT.rt.lastHosts)
+		}
+		if mTray == nil && len(app2.windows) > 1 {
+			mTray = app2.windows[len(app2.windows)-1].handle
+		}
+		if mTray != nil {
+			mTray.Close()
+		}
+		if !slices.Equal(spyT.blockedCalls, []bool{true, false}) || winT.rt.modalBlocked || spyT.modalBlocked || winT.rt.lastHosts[0].Disabled {
+			t.Fatalf("winT failed to unblock cleanly after modal close: blocked=%v rtBlk=%v spyBlk=%v hostDisabled=%v",
+				spyT.blockedCalls, winT.rt.modalBlocked, spyT.modalBlocked, winT.rt.lastHosts[0].Disabled)
 		}
 	})
 

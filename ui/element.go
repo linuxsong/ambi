@@ -299,7 +299,7 @@ type DivElement struct {
 	onDragOver    func(cx *Cx, e DropEvent)
 	onDoubleClick func(cx *Cx)
 	onScroll      func(cx *Cx, s ScrollInfo)
-	onSizeChange  *sizeObserver
+	observer      *geometryObserver
 	slider        *sliderSpec
 	dragData      any
 	extDnd        *externalDnDSpec

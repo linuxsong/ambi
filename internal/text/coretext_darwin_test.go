@@ -3,6 +3,7 @@
 package text
 
 import (
+	"bytes"
 	"image"
 	"math"
 	"os"
@@ -122,7 +123,7 @@ func TestCoreTextInkCache(t *testing.T) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	for _, c := range cases {
-		n, empty := ctFontGetGlyphCount(c.r.ct.font), 0
+		n, empty := ctFontGetGlyphCount(c.r.ct.refs.font.Load()), 0
 		if n <= 0 || n > 0x10000 {
 			t.Fatalf("%s: %d glyphs", c.name, n)
 		}
@@ -169,7 +170,7 @@ func TestCoreTextAdvancesMatchShaper(t *testing.T) {
 			for _, gid := range c.glyphs(t) {
 				g := uint16(gid)
 				var adv cgSize
-				ctFontGetAdvancesForGlyphs(r.ct.font, 0, &g, &adv, 1)
+				ctFontGetAdvancesForGlyphs(r.ct.refs.font.Load(), 0, &g, &adv, 1)
 				want := adv.w * r.upem / r.ct.upem
 				got := float64(r.face.HorizontalAdvance(gid))
 				if math.Abs(got-want) > 0.5 {
@@ -393,7 +394,7 @@ func TestCoreTextOpticalSizeOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ct.close()
-	variable, wght, lo, hi := ctAxes(ct.font)
+	variable, wght, lo, hi := ctAxes(ct.refs.font.Load())
 	if !variable || wght != 0 || lo != 8 || hi != 72 {
 		t.Fatalf("opsz-only axes = (%t, %v, %v, %v)", variable, wght, lo, hi)
 	}
@@ -871,7 +872,7 @@ func TestCoreTextOpticalSizeInstances(t *testing.T) {
 				t.Errorf("%v pt w%d italic=%v: face #%d of #%v opsz %v, want an instance of #%d at %v",
 					c.size, c.w, c.italic, r.id, r.origin, r.opsz, face.id, c.want)
 			}
-			if got := ctVariation(r.ct.font, tagOpsz); got != float64(c.want) {
+			if got := ctVariation(r.ct.refs.font.Load(), tagOpsz); got != float64(c.want) {
 				t.Errorf("%v pt w%d italic=%v: CoreText opsz %v, want %v", c.size, c.w, c.italic, got, c.want)
 			}
 		}
@@ -895,7 +896,7 @@ func TestCoreTextOpticalSizeInstances(t *testing.T) {
 		facesBefore := len(fs.faces)
 		for v := 60.0; v < 70; v += 0.5 {
 			r := fs.instance(sf, v)
-			if r.opsz != float32(v) || ctVariation(r.ct.font, tagOpsz) != v {
+			if r.opsz != float32(v) || ctVariation(r.ct.refs.font.Load(), tagOpsz) != v {
 				t.Fatalf("%v pt: opsz %v, want exact coordinate after eviction", v, r.opsz)
 			}
 		}
@@ -1058,10 +1059,10 @@ func TestCoreTextReleaseCleanupAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newCTFace upright: %v", err)
 	}
-	if upright.draw != upright.font {
+	if upright.refs.draw.Load() != upright.refs.font.Load() {
 		t.Fatalf("expected upright draw == font")
 	}
-	rawFont := upright.font
+	rawFont := upright.refs.font.Load()
 	cfRetain(rawFont)
 	before := cfGetRetainCount(rawFont)
 	upright.close()
@@ -1077,16 +1078,16 @@ func TestCoreTextReleaseCleanupAndClose(t *testing.T) {
 	cfRelease(rawFont)
 
 	// Oblique ctFace: draw != font must both be released via runtime.AddCleanup on GC.
-	fRef, dRef, oRefs, beforeF, beforeD := func() (uintptr, uintptr, *cfReleaseRefs, int64, int64) {
+	fRef, dRef, oRefs, beforeF, beforeD := func() (uintptr, uintptr, *ctReleaseRefs, int64, int64) {
 		oblique, err := newCTFace(sample.path, sample.index, sample.variable, sample.wght, sample.opszValue(), true)
 		if err != nil {
 			t.Fatalf("newCTFace oblique: %v", err)
 		}
-		if oblique.draw == oblique.font {
+		if oblique.refs.draw.Load() == oblique.refs.font.Load() {
 			oblique.close()
 			t.Fatalf("expected oblique draw != font")
 		}
-		fRef, dRef := oblique.font, oblique.draw
+		fRef, dRef := oblique.refs.font.Load(), oblique.refs.draw.Load()
 		oRefs := oblique.refs
 		cfRetain(fRef)
 		cfRetain(dRef)
@@ -1105,8 +1106,8 @@ func TestCoreTextReleaseCleanupAndClose(t *testing.T) {
 		t.Fatal("runtime.AddCleanup did not release CoreText handle in time")
 	}
 	waitForCleanup(oRefs.released)
-	if oRefs.a != 0 || oRefs.b != 0 {
-		t.Errorf("oblique refs not zeroed: %+v", oRefs)
+	if oRefs.font.Load() != 0 || oRefs.draw.Load() != 0 {
+		t.Errorf("oblique refs not zeroed: font=%x draw=%x", oRefs.font.Load(), oRefs.draw.Load())
 	}
 	if got := cfGetRetainCount(fRef); got != beforeF-1 {
 		t.Errorf("oblique font retain count after GC = %d, want %d", got, beforeF-1)
@@ -1139,25 +1140,32 @@ func TestCoreTextReleaseCleanupAndClose(t *testing.T) {
 
 	// FontSystem.Close() releases attached ctFaces and ctQueries deterministically.
 	_ = fs.Layout("Hello 😀 中文", Style{Size: 16}, LayoutOptions{})
-	var tracked []*cfReleaseRefs
+	var trackedFaces []*ctReleaseRefs
 	for _, r := range fs.faces {
 		if r != nil && r.ct != nil {
-			tracked = append(tracked, r.ct.refs)
+			trackedFaces = append(trackedFaces, r.ct.refs)
 		}
 	}
+	var trackedQueries []*cfReleaseRefs
 	for _, ch := range fs.chains {
 		if ch != nil && ch.query != nil {
-			tracked = append(tracked, ch.query.refs)
+			trackedQueries = append(trackedQueries, ch.query.refs)
 		}
 	}
-	if len(tracked) == 0 {
-		t.Fatal("expected CoreText handles inside FontSystem")
+	if len(trackedFaces) == 0 {
+		t.Fatal("expected CoreText face handles inside FontSystem")
 	}
 	fs.Close()
 	fs.Close() // idempotent
-	for i, ref := range tracked {
+	for i, ref := range trackedFaces {
+		if !ref.released() || ref.font.Load() != 0 || ref.draw.Load() != 0 {
+			t.Fatalf("FontSystem.Close left tracked face ref[%d] unreleased: released=%v font=%x draw=%x",
+				i, ref.released(), ref.font.Load(), ref.draw.Load())
+		}
+	}
+	for i, ref := range trackedQueries {
 		if !ref.released() || ref.a != 0 || ref.b != 0 {
-			t.Fatalf("FontSystem.Close left tracked ref[%d] unreleased: %+v", i, ref)
+			t.Fatalf("FontSystem.Close left tracked query ref[%d] unreleased: %+v", i, ref)
 		}
 	}
 }
@@ -1436,7 +1444,7 @@ func TestMacOSCoreTextDecoupledIndicesAndSystemFonts(t *testing.T) {
 		if rec.path != skia || rec.index != 0 || rec.ct == nil {
 			t.Fatalf("Skia resolved to unexpected face %+v", rec)
 		}
-		gotPS := cfString(ctFontCopyPostScriptName(rec.ct.font))
+		gotPS := cfString(ctFontCopyPostScriptName(rec.ct.refs.font.Load()))
 		if gotPS != "Skia-Regular" {
 			t.Fatalf("Skia CTFont PostScript name = %q, want Skia-Regular (not descs[0] Black)", gotPS)
 		}
@@ -1545,7 +1553,7 @@ func TestCoreTextVariableTTCNamedInstanceAndItalicDecoupling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newCTFacePS(Face 1 BoldItalic): %v", err)
 	}
-	filePS := cfString(ctFontCopyPostScriptName(ctFile.font))
+	filePS := cfString(ctFontCopyPostScriptName(ctFile.refs.font.Load()))
 	ctFile.close()
 	if !isPSItalic(filePS) {
 		t.Fatalf("newCTFacePS(Face 1) selected upright descriptor %q", filePS)
@@ -1555,7 +1563,7 @@ func TestCoreTextVariableTTCNamedInstanceAndItalicDecoupling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newCTFaceFromDataPS(Face 1): %v", err)
 	}
-	memPS := cfString(ctFontCopyPostScriptName(ctMem.font))
+	memPS := cfString(ctFontCopyPostScriptName(ctMem.refs.font.Load()))
 	ctMem.close()
 	if !isPSItalic(memPS) {
 		t.Fatalf("newCTFaceFromDataPS(Face 1) selected upright descriptor %q", memPS)
@@ -1631,5 +1639,228 @@ func TestCoreTextVariableTTCNamedInstanceAndItalicDecoupling(t *testing.T) {
 	}
 	if got := cfString(ctFontDescriptorCopyAttribute(dIt, ctFontNameAttribute)); got != "StemPick-Italic" {
 		t.Fatalf("matchCTDescriptor italic stem fallback = %q, want StemPick-Italic (higher score than BoldItalic)", got)
+	}
+}
+
+func TestCoreTextConcurrentCloseRace(t *testing.T) {
+	if !coreTextAvailable() {
+		t.Skip("CoreText is not available")
+	}
+
+	// Verify retained CoreText faces survive FontSystem.Close and release when
+	// GlyphRasterizer.Close runs.
+	fs, err := NewFontSystem(Options{System: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := fs.Layout("Hello 中文", Style{Size: 18}, LayoutOptions{})
+	ip := fs.Layout("Italic", Style{Size: 18, Italic: true}, LayoutOptions{})
+	var keys []scene.GlyphKey
+	for _, ln := range append(slices.Clone(p.Lines), ip.Lines...) {
+		for _, g := range ln.Glyphs {
+			if g.ID != 0 {
+				keys = append(keys, scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size})
+			}
+		}
+	}
+	if len(keys) == 0 {
+		fs.Close()
+		t.Fatal("expected CoreText glyph keys")
+	}
+	rast := fs.NewGlyphRasterizer()
+	type snap struct {
+		key  scene.GlyphKey
+		mask *image.Alpha
+		ox   int
+		oy   int
+	}
+	var snaps []snap
+	for _, k := range keys {
+		m, ox, oy, ok := rast.RasterizeGlyph(k)
+		if ok && m != nil {
+			cp := image.NewAlpha(m.Bounds())
+			copy(cp.Pix, m.Pix)
+			snaps = append(snaps, snap{key: k, mask: cp, ox: ox, oy: oy})
+		}
+	}
+	if len(snaps) == 0 {
+		rast.Close()
+		fs.Close()
+		t.Fatal("expected at least one rasterized CoreText glyph")
+	}
+	var retained []*ctReleaseRefs
+	for _, st := range rast.states {
+		if st.ct != nil {
+			retained = append(retained, st.ct)
+		}
+	}
+	if len(retained) == 0 {
+		rast.Close()
+		fs.Close()
+		t.Fatal("expected GlyphRasterizer to retain at least one ctReleaseRefs")
+	}
+
+	fs.Close()
+	for i, ref := range retained {
+		if ref.released() {
+			rast.Close()
+			t.Fatalf("retained ctReleaseRefs[%d] released prematurely by FontSystem.Close", i)
+		}
+	}
+	for _, sn := range snaps {
+		m, ox, oy, ok := rast.RasterizeGlyph(sn.key)
+		if !ok || m == nil || ox != sn.ox || oy != sn.oy || m.Bounds() != sn.mask.Bounds() || !bytes.Equal(m.Pix, sn.mask.Pix) {
+			rast.Close()
+			t.Fatalf("retained rasterization mismatch after FontSystem.Close for %+v", sn.key)
+		}
+	}
+	rast.Close()
+	rast.Close()
+	for i, ref := range retained {
+		if !ref.released() || ref.font.Load() != 0 || ref.draw.Load() != 0 {
+			t.Fatalf("GlyphRasterizer.Close left ctReleaseRefs[%d] unreleased", i)
+		}
+	}
+	if _, _, _, ok := rast.RasterizeGlyph(snaps[0].key); ok {
+		t.Fatal("RasterizeGlyph succeeded after GlyphRasterizer.Close")
+	}
+
+	// Verify runtime.AddCleanup releases retained refs if GlyphRasterizer.Close is skipped.
+	gcRefs := func() []*ctReleaseRefs {
+		gcFS, err := NewFontSystem(Options{System: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gp := gcFS.Layout("CleanupProbe", Style{Size: 16}, LayoutOptions{})
+		gr := gcFS.NewGlyphRasterizer()
+		for _, ln := range gp.Lines {
+			for _, g := range ln.Glyphs {
+				gr.RasterizeGlyph(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size})
+			}
+		}
+		var refs []*ctReleaseRefs
+		for _, st := range gr.states {
+			if st.ct != nil {
+				refs = append(refs, st.ct)
+			}
+		}
+		gcFS.Close()
+		return refs
+	}()
+	if len(gcRefs) == 0 {
+		t.Fatal("expected retained refs for GC cleanup check")
+	}
+	for range 60 {
+		runtime.GC()
+		runtime.Gosched()
+		allDone := true
+		for _, ref := range gcRefs {
+			if !ref.released() {
+				allDone = false
+				break
+			}
+		}
+		if allDone {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for i, ref := range gcRefs {
+		if !ref.released() {
+			t.Fatalf("runtime.AddCleanup did not release retained ctReleaseRefs[%d]", i)
+		}
+	}
+
+	// Hammer concurrent GlyphRasterizer.RasterizeGlyph against FontSystem.Close under -race.
+	for range 12 {
+		rfs, err := NewFontSystem(Options{System: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rp := rfs.Layout("Race 中文 12345", Style{Size: 16, Weight: WeightBold}, LayoutOptions{})
+		var rkeys []scene.GlyphKey
+		for _, ln := range rp.Lines {
+			for _, g := range ln.Glyphs {
+				if g.ID != 0 {
+					rkeys = append(rkeys, scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size})
+				}
+			}
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 3 {
+			wg.Go(func() {
+				rr := rfs.NewGlyphRasterizer()
+				defer rr.Close()
+				<-start
+				for i := range 25 {
+					k := rkeys[i%len(rkeys)]
+					rr.RasterizeGlyph(k)
+				}
+			})
+		}
+		wg.Go(func() {
+			<-start
+			runtime.Gosched()
+			rfs.Close()
+		})
+		close(start)
+		wg.Wait()
+		rfs.Close()
+	}
+}
+
+func TestCoreTextZeroHandleSafetyAndParseFailureClose(t *testing.T) {
+	if !coreTextAvailable() {
+		t.Skip("CoreText is not available")
+	}
+	releaseCF(0)
+	var out int32
+	if cfNumberValue(0, cfNumberSInt32Type, unsafe.Pointer(&out)) {
+		t.Fatal("cfNumberValue(0) returned true")
+	}
+	var c *ctFace
+	if c.tryRetain() != nil {
+		t.Fatal("nil ctFace.tryRetain returned non-nil")
+	}
+
+	// A font accepted by CoreText with a corrupt glyf/hmtx or unreadable path
+	// after creating r.ct must close r.ct on fs.parse failure.
+	fs := newCTFS(t)
+	defer fs.Close()
+	// CoreText faces load lazily; shape a run so at least one file-backed face is attached.
+	_ = fs.Layout("Hello", Style{Size: 16}, LayoutOptions{})
+	var sample *faceRec
+	for _, r := range fs.faces {
+		if r.ct != nil && r.path != "" && !strings.HasPrefix(r.path, "go:") {
+			sample = r
+			break
+		}
+	}
+	if sample == nil {
+		t.Fatal("no CoreText file-backed face found")
+	}
+	// Inject a failing cached parse entry for a cloned recKey so load opens r.ct
+	// then immediately fails in fs.parse.
+	failPath := sample.path
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	fk := fontKey{failPath, sample.index}
+	orig := fs.fonts[fk]
+	fs.fonts[fk] = &parsedFont{shapingErr: os.ErrInvalid}
+	defer func() { fs.fonts[fk] = orig }()
+	probe := &faceRec{
+		family: sample.family,
+		psName: sample.psName,
+		weight: sample.weight,
+		width:  sample.width,
+		path:   failPath,
+		index:  sample.index,
+	}
+	if face := fs.load(probe); face != nil {
+		t.Fatal("expected load to fail with injected shapingErr")
+	}
+	if probe.ct != nil || probe.err == nil {
+		t.Fatalf("expected failed load to close and clear r.ct: ct=%v err=%v", probe.ct, probe.err)
 	}
 }

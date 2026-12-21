@@ -311,6 +311,16 @@ func loadCoreText() error {
 	return nil
 }
 
+func releaseCF(cf uintptr) {
+	if cf != 0 {
+		cfRelease(cf)
+	}
+}
+
+func cfNumberValue(n uintptr, typ int, dst unsafe.Pointer) bool {
+	return n != 0 && cfNumberGetValue(n, typ, dst)
+}
+
 type cfReleaseRefs struct {
 	once sync.Once
 	done atomic.Bool
@@ -319,11 +329,9 @@ type cfReleaseRefs struct {
 
 func (r *cfReleaseRefs) release() {
 	r.once.Do(func() {
-		if r.a != 0 {
-			cfRelease(r.a)
-		}
-		if r.b != 0 && r.b != r.a {
-			cfRelease(r.b)
+		releaseCF(r.a)
+		if r.b != r.a {
+			releaseCF(r.b)
 		}
 		r.a, r.b = 0, 0
 		r.done.Store(true)
@@ -332,23 +340,114 @@ func (r *cfReleaseRefs) release() {
 
 func (r *cfReleaseRefs) released() bool { return r.done.Load() }
 
+// ctReleaseRefs owns the CoreFoundation retain counts for one immutable pair
+// of CTFontRef handles (font and draw) shared by FontSystem and any lock-free
+// GlyphRasterizer instances that have retained it. It must not point back to
+// ctFace or GlyphRasterizer.
+type ctReleaseRefs struct {
+	refCount atomic.Int64
+	font     atomic.Uintptr
+	draw     atomic.Uintptr
+	upem     float64
+	done     atomic.Bool
+}
+
+func newCTReleaseRefs(fontRef, drawRef uintptr, upem float64) *ctReleaseRefs {
+	refs := &ctReleaseRefs{upem: upem}
+	refs.refCount.Store(1)
+	refs.font.Store(fontRef)
+	refs.draw.Store(drawRef)
+	return refs
+}
+
+func (r *ctReleaseRefs) tryRetain() bool {
+	if r == nil {
+		return false
+	}
+	for {
+		n := r.refCount.Load()
+		if n <= 0 {
+			return false
+		}
+		if r.refCount.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+func (r *ctReleaseRefs) release() {
+	if r == nil {
+		return
+	}
+	if r.refCount.Add(-1) == 0 {
+		f := r.font.Swap(0)
+		d := r.draw.Swap(0)
+		releaseCF(f)
+		if d != f {
+			releaseCF(d)
+		}
+		r.done.Store(true)
+	}
+}
+
+func (r *ctReleaseRefs) released() bool { return r == nil || r.done.Load() }
+
+// ctRasterRefs collects references retained by one GlyphRasterizer without
+// pointing back to the rasterizer so runtime.AddCleanup can reclaim them if
+// Close is omitted.
+type ctRasterRefs struct {
+	refs []*ctReleaseRefs
+}
+
+func (c *ctRasterRefs) add(r *ctReleaseRefs) bool {
+	if c == nil || r == nil {
+		return false
+	}
+	first := len(c.refs) == 0
+	c.refs = append(c.refs, r)
+	return first
+}
+
+func (c *ctRasterRefs) releaseAll() {
+	if c == nil {
+		return
+	}
+	for i, r := range c.refs {
+		r.release()
+		c.refs[i] = nil
+	}
+	c.refs = nil
+}
+
 // ctFace is a face backed by CoreText. font is the face at size upem, so
 // CoreText's metrics and bounds are font units; draw is font, or for
-// synthetic obliques the same face with the slant in its matrix.
+// synthetic obliques the same face with the slant in its matrix. All native
+// calls acquire a retained reference from refs rather than reading raw handles.
 type ctFace struct {
-	font, draw uintptr
-	upem       float64
-	refs       *cfReleaseRefs
-	cleanup    runtime.Cleanup
+	upem    float64
+	refs    *ctReleaseRefs
+	closed  atomic.Bool
+	cleanup runtime.Cleanup
 }
 
 func (c *ctFace) close() {
 	if c == nil || c.refs == nil {
 		return
 	}
-	c.cleanup.Stop()
-	c.refs.release()
-	c.font, c.draw = 0, 0
+	if c.closed.CompareAndSwap(false, true) {
+		c.cleanup.Stop()
+		c.refs.release()
+	}
+}
+
+func (c *ctFace) tryRetain() *ctReleaseRefs {
+	if c == nil || c.refs == nil || c.closed.Load() {
+		return nil
+	}
+	if !c.refs.tryRetain() {
+		return nil
+	}
+	return c.refs
 }
 
 // newCTFace opens face index of the font file at path. Variable faces get
@@ -367,12 +466,12 @@ func newCTFacePS(path string, index int, psName string, variable bool, wght, ops
 	if url == 0 {
 		return nil, fmt.Errorf("text: CoreText: bad path %s", path)
 	}
-	defer cfRelease(url)
+	defer releaseCF(url)
 	descs := ctFontManagerCreateFontDescriptorsFromURL(url)
 	if descs == 0 {
 		return nil, fmt.Errorf("text: CoreText cannot read %s", path)
 	}
-	defer cfRelease(descs)
+	defer releaseCF(descs)
 	var altPS []string
 	if cfArrayGetCount(descs) > 1 {
 		info := loadOTFileFaces(path)
@@ -404,12 +503,12 @@ func newCTFaceFromDataPS(data []byte, index int, psName string, variable bool, w
 	if cfData == 0 {
 		return nil, errors.New("text: CoreText: CFDataCreate failed")
 	}
-	defer cfRelease(cfData)
+	defer releaseCF(cfData)
 	descs := ctFontManagerCreateFontDescriptorsFromData(cfData)
 	if descs == 0 {
 		return nil, errors.New("text: CoreText cannot read font data")
 	}
-	defer cfRelease(descs)
+	defer releaseCF(descs)
 	var altPS []string
 	if cfArrayGetCount(descs) > 1 {
 		if lds, err := ot.NewLoaders(ot.NewSlicedResource(data)); err == nil && index >= 0 && index < len(lds) {
@@ -528,11 +627,11 @@ func newCTFaceFromDescriptor(desc uintptr, source string, index int, variable bo
 				return nil, fmt.Errorf("text: CoreText: cannot create variation attrs of %s", source)
 			}
 			desc = ctFontDescriptorCreateCopyWithAttributes(desc, attrs)
-			cfRelease(attrs)
+			releaseCF(attrs)
 			if desc == 0 {
 				return nil, fmt.Errorf("text: CoreText: cannot set variations of %s", source)
 			}
-			defer cfRelease(desc)
+			defer releaseCF(desc)
 		}
 	}
 	probe := ctFontCreateWithFontDescriptor(desc, 12, nil)
@@ -540,27 +639,26 @@ func newCTFaceFromDescriptor(desc uintptr, source string, index int, variable bo
 		return nil, fmt.Errorf("text: CoreText cannot open face %d of %s", index, source)
 	}
 	upem := float64(ctFontGetUnitsPerEm(probe))
-	cfRelease(probe)
+	releaseCF(probe)
 	if upem <= 0 {
 		return nil, fmt.Errorf("text: CoreText: no units per em in %s", source)
 	}
-	c := &ctFace{font: ctFontCreateWithFontDescriptor(desc, upem, nil), upem: upem}
-	c.draw = c.font
+	fontRef := ctFontCreateWithFontDescriptor(desc, upem, nil)
+	drawRef := fontRef
 	if oblique {
 		m := [6]float64{1, 0, obliqueSkew, 1, 0, 0}
-		c.draw = ctFontCreateWithFontDescriptor(desc, upem, &m)
+		drawRef = ctFontCreateWithFontDescriptor(desc, upem, &m)
 	}
-	if c.font == 0 || c.draw == 0 {
-		if c.font != 0 {
-			cfRelease(c.font)
-		}
-		if c.draw != 0 && c.draw != c.font {
-			cfRelease(c.draw)
+	if fontRef == 0 || drawRef == 0 {
+		releaseCF(fontRef)
+		if drawRef != fontRef {
+			releaseCF(drawRef)
 		}
 		return nil, fmt.Errorf("text: CoreText cannot open face %d of %s", index, source)
 	}
-	c.refs = &cfReleaseRefs{a: c.font, b: c.draw}
-	c.cleanup = runtime.AddCleanup(c, (*cfReleaseRefs).release, c.refs)
+	refs := newCTReleaseRefs(fontRef, drawRef, upem)
+	c := &ctFace{upem: upem, refs: refs}
+	c.cleanup = runtime.AddCleanup(c, (*ctReleaseRefs).release, refs)
 	return c, nil
 }
 
@@ -606,23 +704,39 @@ func cfDictionary(keys, values []uintptr) uintptr {
 // hasTable reports whether the face contains the given OpenType table without
 // copying its payload into Go memory.
 func (c *ctFace) hasTable(tag ot.Tag) bool {
-	defer runtime.KeepAlive(c)
-	d := ctFontCopyTable(c.font, uint32(tag), 0)
+	ref := c.tryRetain()
+	if ref == nil {
+		return false
+	}
+	defer ref.release()
+	f := ref.font.Load()
+	if f == 0 {
+		return false
+	}
+	d := ctFontCopyTable(f, uint32(tag), 0)
 	if d == 0 {
 		return false
 	}
-	cfRelease(d)
+	releaseCF(d)
 	return true
 }
 
 // table copies one font table; nil when the font has none.
 func (c *ctFace) table(tag ot.Tag) []byte {
-	defer runtime.KeepAlive(c)
-	d := ctFontCopyTable(c.font, uint32(tag), 0)
+	ref := c.tryRetain()
+	if ref == nil {
+		return nil
+	}
+	defer ref.release()
+	f := ref.font.Load()
+	if f == 0 {
+		return nil
+	}
+	d := ctFontCopyTable(f, uint32(tag), 0)
 	if d == 0 {
 		return nil
 	}
-	defer cfRelease(d)
+	defer releaseCF(d)
 	n := cfDataGetLength(d)
 	if n <= 0 {
 		return nil
@@ -636,24 +750,45 @@ func (c *ctFace) shapingFont() (*font.Font, error) { return shapingFont(c.table,
 
 // metrics returns the ascent, descent (positive) and line gap in font units.
 func (c *ctFace) metrics() (asc, desc, gap, upem float64) {
-	defer runtime.KeepAlive(c)
-	return ctFontGetAscent(c.font), ctFontGetDescent(c.font), ctFontGetLeading(c.font), c.upem
+	ref := c.tryRetain()
+	if ref == nil {
+		return 0, 0, 0, 0
+	}
+	defer ref.release()
+	f := ref.font.Load()
+	if f == 0 {
+		return 0, 0, 0, 0
+	}
+	return ctFontGetAscent(f), ctFontGetDescent(f), ctFontGetLeading(f), ref.upem
 }
 
 // extents returns the ink bounds of an upright glyph in font units, in
 // go-text's convention (YBearing is the top, Height is negative).
 func (c *ctFace) extents(gid font.GID) (font.GlyphExtents, bool) {
-	defer runtime.KeepAlive(c)
-	if gid > math.MaxUint16 {
+	ref := c.tryRetain()
+	if ref == nil {
+		return font.GlyphExtents{}, false
+	}
+	defer ref.release()
+	return ref.extents(gid)
+}
+
+func (r *ctReleaseRefs) extents(gid font.GID) (font.GlyphExtents, bool) {
+	defer runtime.KeepAlive(r)
+	if r == nil || gid > math.MaxUint16 {
+		return font.GlyphExtents{}, false
+	}
+	f := r.font.Load()
+	if f == 0 {
 		return font.GlyphExtents{}, false
 	}
 	g := uint16(gid)
-	var r cgRect
-	ctFontGetBoundingRectsForGlyphs(c.font, 0, &g, &r, 1)
-	if r.w <= 0 || r.h <= 0 {
+	var rect cgRect
+	ctFontGetBoundingRectsForGlyphs(f, 0, &g, &rect, 1)
+	if rect.w <= 0 || rect.h <= 0 {
 		return font.GlyphExtents{}, false
 	}
-	return font.GlyphExtents{XBearing: float32(r.x), YBearing: float32(r.y + r.h), Width: float32(r.w), Height: float32(-r.h)}, true
+	return font.GlyphExtents{XBearing: float32(rect.x), YBearing: float32(rect.y + rect.h), Width: float32(rect.w), Height: float32(-rect.h)}, true
 }
 
 // rasterize renders a w×h coverage mask of gid at k pixels per font unit,
@@ -661,8 +796,20 @@ func (c *ctFace) extents(gid font.GID) (font.GlyphExtents, bool) {
 // edges. When bold is true, CoreGraphics draws fill+stroke with a rounded
 // stroke width of upem/24 in user space (= size/24 px).
 func (c *ctFace) rasterize(gid font.GID, k, ox, baseline float64, w, h int, bold bool) *image.Alpha {
+	ref := c.tryRetain()
+	if ref == nil {
+		return nil
+	}
+	defer ref.release()
+	return ref.rasterize(gid, k, ox, baseline, w, h, bold)
+}
+
+func (r *ctReleaseRefs) rasterize(gid font.GID, k, ox, baseline float64, w, h int, bold bool) *image.Alpha {
+	if r == nil || w <= 0 || h <= 0 {
+		return nil
+	}
 	m := image.NewAlpha(image.Rect(0, 0, w, h))
-	if !c.draw1(gid, k, ox, baseline, h, 0, cgImageAlphaOnly, m.Pix, m.Stride, bold) {
+	if !r.draw1(gid, k, ox, baseline, h, 0, cgImageAlphaOnly, m.Pix, m.Stride, bold) {
 		return nil
 	}
 	return m
@@ -671,8 +818,20 @@ func (c *ctFace) rasterize(gid font.GID, k, ox, baseline float64, w, h int, bold
 // rasterizeColor renders gid in color (premultiplied sRGB), placed as in
 // rasterize.
 func (c *ctFace) rasterizeColor(gid font.GID, k, ox, baseline float64, w, h int) *image.RGBA {
+	ref := c.tryRetain()
+	if ref == nil {
+		return nil
+	}
+	defer ref.release()
+	return ref.rasterizeColor(gid, k, ox, baseline, w, h)
+}
+
+func (r *ctReleaseRefs) rasterizeColor(gid font.GID, k, ox, baseline float64, w, h int) *image.RGBA {
+	if r == nil || w <= 0 || h <= 0 {
+		return nil
+	}
 	m := image.NewRGBA(image.Rect(0, 0, w, h))
-	if !c.draw1(gid, k, ox, baseline, h, cgColorSpaceSRGB, cgImageAlphaPremultipliedLast, m.Pix, m.Stride, false) {
+	if !r.draw1(gid, k, ox, baseline, h, cgColorSpaceSRGB, cgImageAlphaPremultipliedLast, m.Pix, m.Stride, false) {
 		return nil
 	}
 	return m
@@ -681,13 +840,20 @@ func (c *ctFace) rasterizeColor(gid font.GID, k, ox, baseline float64, w, h int)
 // draw1 draws one glyph into a new bitmap context with the given color
 // space and pixel format, and copies its h rows of stride bytes to pix (top
 // row first).
-func (c *ctFace) draw1(gid font.GID, k, ox, baseline float64, h int, space uintptr, info uint32, pix []byte, stride int, bold bool) bool {
-	if gid > math.MaxUint16 {
+func (r *ctReleaseRefs) draw1(gid font.GID, k, ox, baseline float64, h int, space uintptr, info uint32, pix []byte, stride int, bold bool) bool {
+	if r == nil || gid > math.MaxUint16 || h <= 0 || stride <= 0 || len(pix) < h*stride {
+		return false
+	}
+	drawRef := r.draw.Load()
+	if drawRef == 0 {
 		return false
 	}
 	w := stride
 	if info == cgImageAlphaPremultipliedLast {
 		w = stride / 4
+	}
+	if w <= 0 {
+		return false
 	}
 	ctx := cgBitmapContextCreate(nil, w, h, 8, 0, space, info)
 	if ctx == 0 {
@@ -707,13 +873,13 @@ func (c *ctFace) draw1(gid font.GID, k, ox, baseline float64, h int, space uintp
 		cgContextSetTextDrawingMode(ctx, cgTextFillStroke)
 		cgContextSetLineJoin(ctx, cgLineJoinRound)
 		cgContextSetLineCap(ctx, cgLineCapRound)
-		cgContextSetLineWidth(ctx, c.upem/24)
+		cgContextSetLineWidth(ctx, r.upem/24)
 	}
 	cgContextScaleCTM(ctx, k, k)
 	g := uint16(gid)
 	pos := cgPoint{ox / k, baseline / k}
-	ctFontDrawGlyphs(c.draw, &g, &pos, 1, ctx)
-	runtime.KeepAlive(c)
+	ctFontDrawGlyphs(drawRef, &g, &pos, 1, ctx)
+	runtime.KeepAlive(r)
 	data, src := cgBitmapContextGetData(ctx), cgBitmapContextGetBytesPerRow(ctx)
 	if data == 0 || src < stride {
 		return false
@@ -749,26 +915,35 @@ func newCTQuery(w Weight, italic bool, size float64) *ctQuery {
 	if ui == 0 {
 		return nil
 	}
-	defer cfRelease(ui)
+	defer releaseCF(ui)
 	// cfDictionary would release the constant keys.
 	weight := cfFloat64(nsWeight(w))
+	if weight == 0 {
+		return nil
+	}
 	traits := cfDictionaryCreate(0, &ctFontWeightTrait, &weight, 1, cfDictKeyCallBacks, cfDictValueCallBacks)
-	cfRelease(weight)
+	releaseCF(weight)
+	if traits == 0 {
+		return nil
+	}
 	attrs := cfDictionaryCreate(0, &ctFontTraitsAttribute, &traits, 1, cfDictKeyCallBacks, cfDictValueCallBacks)
-	cfRelease(traits)
+	releaseCF(traits)
+	if attrs == 0 {
+		return nil
+	}
 	desc := ctFontDescriptorCreateWithAttributes(attrs)
-	cfRelease(attrs)
+	releaseCF(attrs)
 	if desc == 0 {
 		return nil
 	}
-	defer cfRelease(desc)
+	defer releaseCF(desc)
 	f := ctFontCreateCopyWithAttributes(ui, 0, nil, desc)
 	if f == 0 {
 		return nil
 	}
 	if italic {
 		if it := ctFontCreateCopyWithSymbolicTraits(f, 0, nil, ctTraitItalic, ctTraitItalic); it != 0 {
-			cfRelease(f)
+			releaseCF(f)
 			f = it
 		}
 	}
@@ -1045,6 +1220,24 @@ func otFaceIndex(path, ps string) (int, bool) {
 	return 0, false
 }
 
+func ctVariationValue(f uintptr, id int32, fallback float64) float64 {
+	vars := ctFontCopyVariation(f)
+	if vars == 0 {
+		return fallback
+	}
+	defer releaseCF(vars)
+	key := cfInt32(id)
+	if key == 0 {
+		return fallback
+	}
+	defer releaseCF(key)
+	var v float64
+	if cfNumberValue(cfDictionaryGetValue(vars, key), cfNumberFloat64Type, unsafe.Pointer(&v)) {
+		return v
+	}
+	return fallback
+}
+
 // ctAxes returns whether f varies by weight or optical size, its wght coordinate, and its
 // opsz axis range (zero when it has none).
 func ctAxes(f uintptr) (variable bool, wght, omin, omax float32) {
@@ -1052,32 +1245,25 @@ func ctAxes(f uintptr) (variable bool, wght, omin, omax float32) {
 	if axes == 0 {
 		return false, 0, 0, 0
 	}
-	defer cfRelease(axes)
+	defer releaseCF(axes)
 	num := func(n uintptr) (v float64) {
-		if n != 0 {
-			cfNumberGetValue(n, cfNumberFloat64Type, unsafe.Pointer(&v))
-		}
+		cfNumberValue(n, cfNumberFloat64Type, unsafe.Pointer(&v))
 		return v
 	}
 	for i := range cfArrayGetCount(axes) {
 		axis := cfArrayGetValueAtIndex(axes, i)
+		if axis == 0 {
+			continue
+		}
 		var id int32
-		if !cfNumberGetValue(cfDictionaryGetValue(axis, ctAxisIdentifierKey), cfNumberSInt32Type, unsafe.Pointer(&id)) {
+		if !cfNumberValue(cfDictionaryGetValue(axis, ctAxisIdentifierKey), cfNumberSInt32Type, unsafe.Pointer(&id)) {
 			continue
 		}
 		switch id {
 		case int32(tagOpsz):
 			omin, omax = float32(num(cfDictionaryGetValue(axis, ctAxisMinimumValueKey))), float32(num(cfDictionaryGetValue(axis, ctAxisMaximumValueKey)))
 		case int32(tagWght):
-			v := num(cfDictionaryGetValue(axis, ctAxisDefaultValueKey))
-			if vars := ctFontCopyVariation(f); vars != 0 {
-				key := cfInt32(id)
-				if n := cfDictionaryGetValue(vars, key); n != 0 {
-					v = num(n)
-				}
-				cfRelease(key)
-				cfRelease(vars)
-			}
+			v := ctVariationValue(f, id, num(cfDictionaryGetValue(axis, ctAxisDefaultValueKey)))
 			variable, wght = true, float32(math.Round(v))
 		}
 	}
@@ -1113,6 +1299,24 @@ func ctPreferredLanguages() []string {
 	return out
 }
 
+// cfPrefString reads a string preference value for the current application.
+func cfPrefString(keyName string) string {
+	key := cfStringFrom(keyName)
+	if key == 0 {
+		return ""
+	}
+	defer releaseCF(key)
+	v := cfPreferencesCopyAppValue(key, cfPreferencesCurrentApplication)
+	if v == 0 {
+		return ""
+	}
+	defer releaseCF(v)
+	if cfGetTypeID(v) != cfStringGetTypeID() {
+		return ""
+	}
+	return cfStringBorrowed(v)
+}
+
 // ctRegionalFormat returns the user's region setting as a locale
 // identifier ("en_GB", "zh-Hans_CN@calendar=chinese"); "" without
 // CoreFoundation. It reads the AppleLocale preference rather than
@@ -1124,21 +1328,14 @@ func ctRegionalFormat() string {
 	if !coreTextAvailable() {
 		return ""
 	}
-	key := cfStringFrom("AppleLocale")
-	defer cfRelease(key)
-	if v := cfPreferencesCopyAppValue(key, cfPreferencesCurrentApplication); v != 0 {
-		defer cfRelease(v)
-		if cfGetTypeID(v) == cfStringGetTypeID() {
-			if s := cfStringBorrowed(v); s != "" {
-				return s
-			}
-		}
+	if s := cfPrefString("AppleLocale"); s != "" {
+		return s
 	}
 	l := cfLocaleCopyCurrent()
 	if l == 0 {
 		return ""
 	}
-	defer cfRelease(l)
+	defer releaseCF(l)
 	return cfStringBorrowed(cfLocaleGetIdentifier(l))
 }
 

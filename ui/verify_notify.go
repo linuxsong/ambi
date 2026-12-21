@@ -110,6 +110,11 @@ type compOrder struct {
 }
 
 func (w *windowRuntime) setTwin(key any, t notifyTwin) {
+	if w.twins {
+		if tx := w.activeFrameTx(); tx != nil {
+			tx.saveTwin(key, w.notifyTwins)
+		}
+	}
 	if w.notifyTwins == nil {
 		w.notifyTwins = map[any]notifyTwin{}
 	}

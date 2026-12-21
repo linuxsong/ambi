@@ -17,9 +17,10 @@ import (
 )
 
 var (
-	errFontChanged = errors.New("text: registered font file changed")
-	tagCBDT        = ot.MustNewTag("CBDT")
-	tagSbix        = ot.MustNewTag("sbix")
+	errFontChanged      = errors.New("text: registered font file changed")
+	errFontSystemClosed = errors.New("text: font system is closed")
+	tagCBDT             = ot.MustNewTag("CBDT")
+	tagSbix             = ot.MustNewTag("sbix")
 )
 
 const fpWindowBytes = 256
@@ -87,6 +88,10 @@ func (fs *FontSystem) RegisterFont(data []byte) ([]string, error) {
 	fp := fingerprintFontBytes(data)
 	// Keep repeated byte registrations off the metadata parsing path.
 	fs.mu.Lock()
+	if fs.closed {
+		fs.mu.Unlock()
+		return nil, errFontSystemClosed
+	}
 	for _, b := range fs.registeredBlobs[fp] {
 		if bytes.Equal(b.data, data) {
 			if fs.reactivateBlobIfNeededLocked(&b) {
@@ -159,6 +164,9 @@ func (fs *FontSystem) RegisterFontFS(fsys iofs.FS, patterns ...string) ([]string
 		fams, err := fs.registerOneFSFile(fsys, f)
 		if err != nil {
 			errs = append(errs, err)
+			if errors.Is(err, errFontSystemClosed) {
+				break
+			}
 			continue
 		}
 		addFamilies(fams)
@@ -211,6 +219,9 @@ func (fs *FontSystem) registerOneFSFile(fsys iofs.FS, p string) (fams []string, 
 func (fs *FontSystem) needsTouchDigest(fp [32]byte, fsys iofs.FS, path string, size int64, modTime time.Time) bool {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if fs.closed {
+		return false
+	}
 	for _, b := range fs.registeredBlobs[fp] {
 		if b.source != nil && b.source.size == size && b.source.path == path && sameFS(b.source.fsys, fsys) {
 			return !b.source.modTime.Equal(modTime)
@@ -255,7 +266,13 @@ func (fs *FontSystem) registerAppFont(blob registeredBlob, res ot.Resource, fp [
 
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if fs.closed {
+		return nil, errFontSystemClosed
+	}
 	match := fs.matchBlobLocked(fp, &blob, res, lds)
+	if fs.closed {
+		return nil, errFontSystemClosed
+	}
 	changed := false
 	if blob.source != nil && (match == nil || match.source == nil || !match.source.sameFile(blob.source)) {
 		changed = fs.retireFileLocked(blob.source)
@@ -321,6 +338,9 @@ retry:
 				continue
 			}
 			equal := fs.sameBlobLocked(&old, blob, res, lds)
+			if fs.closed {
+				return nil
+			}
 			if fs.nextAppID != id || len(bucket) != len(fs.registeredBlobs[fp]) {
 				continue retry
 			}
@@ -417,10 +437,7 @@ func (fs *FontSystem) reactivateBlobIfNeededLocked(b *registeredBlob) bool {
 			p.err, p.shapingErr = nil, nil
 			for k, r := range fs.recs {
 				if k.path == reg.path && k.index == reg.index && r.err != nil {
-					if r.ct != nil {
-						r.ct.close()
-						r.ct = nil
-					}
+					closeFaceRec(r)
 					r.loaded, r.err = false, nil
 				}
 			}

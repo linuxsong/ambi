@@ -24,6 +24,14 @@ const (
 	viewDepMenuBar
 )
 
+type viewReadFlags uint8
+
+const (
+	viewReadTheme viewReadFlags = 1 << iota
+	viewReadScope
+	// Bit 1<<2 is reserved for component styles read tracking.
+)
+
 type viewEntry struct {
 	viewMetrics // empty without ambi_metrics; not last, so it takes no space
 	view        View
@@ -41,7 +49,7 @@ type viewEntry struct {
 	committed  bool
 	// calendarReading deduplicates pending today reads within one build pass.
 	calendarReading bool
-	readTheme       bool // true when Render read Cx.Theme
+	readFlags       viewReadFlags // dependency flags recorded during Render
 	themeSnapshot   *Theme
 
 	pass     uint64 // build pass that last reached the view
@@ -128,6 +136,7 @@ type windowRuntime struct {
 	managedComponents                         map[*viewEntry]map[Element]bool
 	componentChildren                         map[*viewEntry]map[uint64]map[Element]struct{}
 	retiredChildren                           []componentChildren
+	spareComps                                map[Element]builtComponent
 	dynamicComponents                         map[*viewBuildCache]map[componentUse]struct{}
 	newDynamicBuilds                          []*viewBuildCache
 	componentCacheVisits, componentLifeVisits int
@@ -144,14 +153,14 @@ type windowRuntime struct {
 	keyedUses                                 map[keyedOwner]map[keyedKey]struct{}
 	retiredKeys                               []keyedKey
 	sizeReports                               []*node // OnSizeChange elements of a pass ended to report their sizes (buildFrame)
+	visStates                                 map[string]*visState
+	visGen                                    uint64
 	areaIDs                                   []string
 	decoIDs                                   []string
 	presented                                 *frame // latest logical commit
 	mountedActions                            map[string]windowAction
 	calendar                                  *windowCalendar
 	semRev                                    uint64
-	compTx                                    *compCommitState
-	compTxScratch                             *compCommitState
 	frameTx                                   *frameTx
 	frameTxScratch                            *frameTx
 	activeStyleWatches                        []*elemState
@@ -386,6 +395,8 @@ type windowRuntime struct {
 	filePanelSeq       int
 	filePanelCancels   map[int]func()
 	modalBlocked       bool
+	modalGates         modalGateFlags
+	modalSync          windowModalState
 	hiddenByParent     bool
 	closing            bool
 	unblockingForClose bool
@@ -524,6 +535,8 @@ func (w *windowRuntime) addState(id string, st *elemState) *elemState {
 	w.live.addState(w.gen, id, st)
 	if w.interPass != nil {
 		w.interPass.noteState(id, st)
+	} else if tx := w.activeFrameTx(); tx != nil {
+		tx.noteFreshState(id, st)
 	}
 	return st
 }
@@ -554,8 +567,8 @@ func (w *windowRuntime) invalidate(v View) {
 	w.markDirty()
 }
 
-// dirtyWindowViews marks views whose current output read Cx.WindowSize or
-// Cx.MeasureText dirty without scheduling a platform frame.
+// dirtyWindowViews marks views whose current output read Cx.WindowSize,
+// Cx.WindowScale, or Cx.MeasureText dirty without scheduling a platform frame.
 func (w *windowRuntime) dirtyWindowViews(sizeChanged, scaleChanged bool) {
 	if w.rechecking {
 		return
@@ -572,8 +585,8 @@ func (w *windowRuntime) dirtyWindowViews(sizeChanged, scaleChanged bool) {
 }
 
 // invalidateWindowViews re-renders views whose current output read
-// Cx.WindowSize (when the size changed) or Cx.MeasureText (when the scale
-// changed).
+// Cx.WindowSize (when the size changed), Cx.WindowScale, or Cx.MeasureText
+// (when the scale changed).
 func (w *windowRuntime) invalidateWindowViews(sizeChanged, scaleChanged bool) {
 	for v, e := range w.views {
 		switch {
@@ -626,6 +639,10 @@ func (w *windowRuntime) isInputFrameLocked() bool {
 
 func (w *windowRuntime) inProduceFrame() bool {
 	return w != nil && w.framePhase != frameIdle
+}
+
+func (w *windowRuntime) inFrameBuildOrCommit() bool {
+	return w != nil && (w.inProduceFrame() || w.building || w.commitPhase != phaseIdle)
 }
 
 func (w *windowRuntime) inInternalOrPreCommit() bool {
@@ -730,18 +747,33 @@ func (w *windowRuntime) finishInputDispatch(scope inputDispatchScope) {
 	}
 }
 
+func (w *windowRuntime) retainModalWorkAfterUnwind() {
+	needFallback := w.retainModalQueueOnPanic()
+	if !needFallback && w.app != nil {
+		needFallback = w.app.hasPendingHeadlessActivationOnApp()
+	}
+	if needFallback && w.app != nil && !w.app.modalSync.phaseBActive {
+		w.app.postDeferredModalFallback()
+	}
+}
+
 func (w *windowRuntime) clearDeferredSafeExitState() {
 	w.deferredInputFrame = false
-	w.pendingModalDismiss = false
 	w.pendingInputContinueQueued = false
 	w.activeDispatchAborted = false
 	w.activeCancelMask = 0
 	w.imeCommitPending = false
 	w.dropPendingInputs()
+	if !w.pendingModalDismiss || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || !w.isModalBlocked() {
+		w.pendingModalDismiss = false
+	}
 	if p := w.trayPanel; p != nil {
 		p.showPhase = trayShowIdle
-		p.pendingClose = nil
+		if !w.trayCloseReferencedByModalQueue(p.pendingClose) {
+			p.pendingClose = nil
+		}
 	}
+	w.retainModalWorkAfterUnwind()
 }
 
 func (w *windowRuntime) abortInputSafeExit() {
@@ -801,31 +833,64 @@ func (w *windowRuntime) drainPendingTrayCloses() {
 	}
 }
 
-func (w *windowRuntime) runInputSafeExit() {
+func (w *windowRuntime) runInputSafeExit() bool {
 	if w == nil || w.inProduceFrame() || w.building || w.commitPhase != phaseIdle ||
 		w.inputExitPhase != inputExitIdle || !w.hasPendingSafeExitWork() {
-		return
+		return false
 	}
 	w.inputExitPhase = inputExitSafeExit
 	defer w.abortInputSafeExit()
-	w.runInputSafeExitBody()
+	ran := w.runInputSafeExitBody()
 	w.finishInputSafeExit()
+	return ran
 }
 
-func (w *windowRuntime) runInputSafeExitBody() {
-	w.drainPrioritySafeExitInterrupts()
-	w.drainPendingInputsAtSafeExit()
+func (w *windowRuntime) runInputSafeExitBody() bool {
+	var scope modalBurstScope
+	if w.app != nil {
+		scope.enter(w.app)
+	}
+	completed := false
+	defer func() {
+		scope.exit(completed)
+	}()
+	enteredCapped := w.app.modalBurstCapped()
+	shouldStop := func() bool {
+		return w.app.modalBurstCapped() && (!enteredCapped || w.hasPrioritySafeExitInterrupt())
+	}
+
+	ran := w.drainPrioritySafeExitInterrupts()
+	if shouldStop() {
+		completed = true
+		return ran
+	}
+	if w.drainPendingInputsAtSafeExit(shouldStop) {
+		ran = true
+	}
+	if shouldStop() {
+		completed = true
+		return ran
+	}
 	if !w.pendingInputContinueQueued && w.inputExitPhase != inputExitReplaying {
-		w.drainPrioritySafeExitInterrupts()
+		if w.drainPrioritySafeExitInterrupts() {
+			ran = true
+		}
+		if shouldStop() {
+			completed = true
+			return ran
+		}
 	}
 	w.activeDispatchAborted = false
 	w.activeCancelMask = 0
 	if w.deferredInputFrame {
 		w.deferredInputFrame = false
+		ran = true
 		if !w.closed && !w.frozenTrayPanel() && w.needsDelayedFrameRequest() {
 			w.requestPlatformFrame()
 		}
 	}
+	completed = true
+	return ran
 }
 
 // markDirty schedules a new frame without re-rendering any view.
@@ -1012,8 +1077,11 @@ func (w *windowRuntime) abortProduceFrame(outerActive bool, outerQueueLen, outer
 	w.discardQueuedPostCommit()
 	if !w.inInputDispatch() {
 		w.clearDeferredSafeExitState()
-	} else if p := w.trayPanel; p != nil {
-		p.pendingClose = nil
+	} else {
+		if p := w.trayPanel; p != nil && !w.trayCloseReferencedByModalQueue(p.pendingClose) {
+			p.pendingClose = nil
+		}
+		w.retainModalWorkAfterUnwind()
 	}
 	w.app.maybeSchedulePendingDisplayRefresh()
 }
@@ -1207,7 +1275,7 @@ func (w *windowRuntime) produceFrameBody(submit, outerActive bool, outerQueueLen
 			w.metricLap(phasePaint)
 		}
 		w.repaint = false
-	} else if p := w.presented; w.repaint && len(w.styleDirty) == 0 && p.repaintSafe() && p.width == w.width && p.height == w.height && p.scale == w.scale && w.axMatches(p) && (!w.verifyIncremental || p.verifyBuild != nil) && w.paintLiveSourcesUnchanged(p) {
+	} else if p := w.presented; w.repaint && len(w.styleDirty) == 0 && p.repaintSafe() && p.root != nil && p.root.ts.layoutDirection == w.resolvedDirection() && p.width == w.width && p.height == w.height && p.scale == w.scale && w.axMatches(p) && (!w.verifyIncremental || p.verifyBuild != nil) && w.paintLiveSourcesUnchanged(p) {
 		w.repaint = false
 		if !valueRepaint && !delayWake && !p.motionAnimating && !p.paintAnimating && !w.scrollbarVisualPending && !w.indicatorsChanged(p) && (!w.visualStale || w.platHidden || w.occluded()) {
 			// The picture would not change: wait for the next refresh
@@ -1413,6 +1481,7 @@ func (a *App) shutdown() {
 			w.cancelTasks(nil)
 			w.cancelContext()
 			w.closed = true
+			w.visStates = nil
 			w.resetPathDerivedCache()
 			w.discardPaths()
 			w.clearFrameCallbacks()
@@ -1435,6 +1504,8 @@ func (a *App) shutdown() {
 			w.dropPendingInputs()
 			w.clearPendingHostIMEs()
 			w.discardQueuedPostCommit()
+			w.modalGates = 0
+			w.clearModalQueue()
 			w.drainWaiters(false, true)
 			if w.onClosed != nil {
 				w.onClosed()
@@ -1447,6 +1518,8 @@ func (a *App) shutdown() {
 	a.modalWindows = 0
 	a.ownedModalFilePanels = 0
 	a.unownedModalFilePanels = 0
+	a.syncingModal = false
+	a.modalSync = appModalSyncState{}
 	a.reconcileAnimatedWakes()
 	a.clearSettled()
 	a.drainAgentSessions()
@@ -1741,6 +1814,7 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 		settlements: w.commitScrolls(),
 	}
 	startFocus := focusState{w.focus, w.focusBefore, w.focusVisible}
+	w.reconcileDeferredComponentRetirements(f)
 	w.commitForEaches()
 	// Snapshot transient capture state before commitLiveness prunes unloaded
 	// nodes so a cancelled DragEnd still sees the last requested drag values.
@@ -1749,7 +1823,7 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 	if capID != "" && f.byID.get(capID) == nil {
 		cancelState = w.states[capID]
 	}
-	w.reconcileStyleWatches(f, cancelState)
+	focusNeedsFrame := w.reconcileStyleWatches(f, cancelState)
 	w.snapshotNavStacksBeforeLiveness(prev, f, startFocus)
 	w.commitLiveness(f)
 	w.commitAreas(f)
@@ -1758,6 +1832,7 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 	w.reconcileCommitSelection(f)
 	w.commitValueReads()
 	w.commitSkipSlots()
+	w.finishFrameTxCommit(f, focusNeedsFrame)
 	w.enqueuePostCommitErrors(f.reportErrs...)
 	w.enqueuePostCommitErrors(st.actionErrs...)
 	w.enqueuePostCommitErrors(f.radioErrors...)
@@ -1783,6 +1858,7 @@ func (w *windowRuntime) commitBoundary1Internal(prev, f *frame, actionErrs []err
 	w.notifyScroll(prev, f)
 	// Sizes the last build pass could not report before painting.
 	w.reportSizesTo(f.sizeWatch, true)
+	w.reconcileVisibility(f)
 	return st
 }
 
@@ -2032,7 +2108,6 @@ func (w *windowRuntime) commitBoundary2PublishAndOutbound(prev, f *frame, st com
 	// Until here f and prev each resolve their own parents.
 	w.publishVersions(f)
 	w.repaintBlocked = false
-	w.commitCompTx(f)
 	if t := f.verifyBuild; t != nil {
 		t.views = snapshotVerifyViews(w.views)
 	}
@@ -2428,7 +2503,7 @@ func (w *Window) Activate() {
 	if rt.winState.value == WindowStateMinimized {
 		rt.applyWindowState(normalizeRestorableState(rt.restoreState))
 	}
-	rt.app.activateRuntime(rt)
+	rt.app.activateHeadlessRuntime(rt)
 }
 
 // Hide hides the window without closing it: its views, state and tasks
@@ -2451,11 +2526,6 @@ func (w *Window) Hide() {
 	// hiding, then pre-order platform or headless hide completion.
 	var buf [4]pendingHideWindow
 	pending := rt.prepareHideSubtree(buf[:0])
-	if len(pending) > 0 && rt.app != nil && rt.app.syncingModal {
-		rt.app.pendingPlatformHides = append(rt.app.pendingPlatformHides, pending...)
-		rt.app.syncModalState()
-		return
-	}
 	rt.app.syncModalState()
 	for _, item := range pending {
 		item.rt.finishHidePlatform(item.hideGen)
@@ -2650,6 +2720,12 @@ func (w *windowRuntime) closeRuntime() {
 	w.clearHostFrames()
 	w.clearPendingHostIMEs()
 	w.discardQueuedPostCommit()
+	w.modalGates = 0
+	w.clearModalQueue()
+	if w.app != nil && w.app.modalSync.pendingHeadlessActivate == w {
+		w.app.modalSync.pendingHeadlessActivate = nil
+	}
+	w.pendingModalDismiss = false
 	w.hostImages, w.nextHostImages = nil, nil
 	w.hosts = nil
 	w.hostOrder = nil
@@ -2658,6 +2734,7 @@ func (w *windowRuntime) closeRuntime() {
 	w.cancelTasks(nil)
 	w.cancelContext()
 	w.closed = true
+	w.visStates = nil
 	w.resetPathDerivedCache()
 	w.discardPaths()
 	w.clearFrameCallbacks()
@@ -2689,9 +2766,9 @@ func (w *windowRuntime) closeRuntime() {
 	w.clearStagedCandidatesOnClose()
 	w.skipSlots, w.stagedSkips = nil, nil
 	w.forEaches, w.stagedForEaches = nil, nil
-	w.managedComponents, w.componentChildren, w.retiredChildren, w.dynamicComponents, w.newDynamicBuilds = nil, nil, nil, nil, nil
-	w.interPass, w.deferredErrs, w.compTx, w.frameTx = nil, nil, nil, nil
-	w.motionStageScratch, w.interPassScratch, w.compTxScratch, w.frameTxScratch = nil, nil, nil, nil
+	w.managedComponents, w.componentChildren, w.retiredChildren, w.spareComps, w.dynamicComponents, w.newDynamicBuilds = nil, nil, nil, nil, nil, nil
+	w.interPass, w.deferredErrs, w.frameTx = nil, nil, nil
+	w.motionStageScratch, w.interPassScratch, w.frameTxScratch = nil, nil, nil
 	w.activeStyleWatches = nil
 	w.dropRefs()
 	if w.app == nil || w.app.allExecutorsStopped() {
@@ -3002,51 +3079,12 @@ func (w *windowRuntime) replayInterPass(ip *interPassRecord) {
 	}
 }
 
-type compTxEntry struct {
-	outer  *viewBuildCache
-	output uint64
-}
-
-type compCommitState struct {
-	pending      map[componentUse]compTxEntry
-	overwritten  map[componentUse]compTxEntry
-	trackedOuter map[componentUse]compTxEntry
-	cleared      map[componentUse]struct{}
-}
-
 func isSpecialCompSlot(c Element) bool {
 	switch c.(type) {
 	case *skipSlot, *forEachSlot, *forEachRowComp:
 		return true
 	default:
 		return false
-	}
-}
-
-func (w *windowRuntime) ensureCompTx() *compCommitState {
-	if w.compTx == nil {
-		tx := w.compTxScratch
-		if tx == nil {
-			tx = &compCommitState{}
-			w.compTxScratch = tx
-		}
-		tx.reset()
-		w.compTx = tx
-	}
-	return w.compTx
-}
-
-func (tx *compCommitState) reset() {
-	clear(tx.pending)
-	clear(tx.overwritten)
-	clear(tx.trackedOuter)
-	clear(tx.cleared)
-}
-
-func (w *windowRuntime) resetCompTx() {
-	if w.compTx != nil {
-		w.compTx.reset()
-		w.compTx = nil
 	}
 }
 
@@ -3094,11 +3132,7 @@ func (w *windowRuntime) clearStagedCandidatesOnClose() {
 					delete(e.comps, row.comp)
 				}
 			}
-			if s.hasSavedBuilt {
-				restored := s.savedBuilt
-				restored.build = nil
-				e.comps[s] = restored
-			} else if s.committedBuilt.output != 0 {
+			if s.committedBuilt.output != 0 {
 				restored := s.committedBuilt
 				restored.build = nil
 				e.comps[s] = restored
@@ -3177,23 +3211,18 @@ func (w *windowRuntime) clearCommittedSlotCaches() {
 func (w *windowRuntime) clearComponentLifecycleOnClose() {
 	w.clearStagedCandidatesOnClose()
 	w.clearCommittedSlotCaches()
-	for _, s := range w.forEaches {
-		if s != nil {
-			s.savedBuilt.build = nil
-		}
-	}
 	for _, s := range w.skipSlots {
 		if s != nil {
 			s.committedTwin = nil
 		}
 	}
-	w.resetCompTx()
 	w.newComponents = nil
 	w.dynamicComponents = nil
 	w.newDynamicBuilds = nil
 	w.managedComponents = nil
 	w.componentChildren = nil
 	w.retiredChildren = nil
+	w.spareComps = nil
 	w.layerComponents = nil
 	w.componentSites = nil
 	w.forEaches = nil
@@ -3207,163 +3236,9 @@ func (w *windowRuntime) clearComponentLifecycleOnClose() {
 	w.compOrders = nil
 	w.motionStageScratch = nil
 	w.interPassScratch = nil
-	w.compTxScratch = nil
 	w.frameTx = nil
 	w.frameTxScratch = nil
 	w.activeStyleWatches = nil
-}
-
-func (w *windowRuntime) isCompCleared(e *viewEntry, c Element) bool {
-	tx := w.compTx
-	if tx == nil || len(tx.cleared) == 0 {
-		return false
-	}
-	_, ok := tx.cleared[componentUse{e, c}]
-	return ok
-}
-
-func (w *windowRuntime) recordCompCleared(e *viewEntry, c Element) {
-	tx := w.ensureCompTx()
-	if tx.cleared == nil {
-		tx.cleared = make(map[componentUse]struct{})
-	}
-	tx.cleared[componentUse{e, c}] = struct{}{}
-}
-
-func (w *windowRuntime) recordCompPending(e *viewEntry, c Element, entry compTxEntry) {
-	tx := w.ensureCompTx()
-	use := componentUse{e, c}
-	if tx.pending == nil {
-		tx.pending = make(map[componentUse]compTxEntry)
-	}
-	tx.pending[use] = entry
-	delete(tx.overwritten, use)
-	delete(tx.trackedOuter, use)
-}
-
-func (w *windowRuntime) recordCompOverwritten(e *viewEntry, c Element, entry compTxEntry) {
-	tx := w.ensureCompTx()
-	use := componentUse{e, c}
-	if tx.overwritten == nil {
-		tx.overwritten = make(map[componentUse]compTxEntry)
-	}
-	tx.overwritten[use] = entry
-	delete(tx.pending, use)
-	delete(tx.trackedOuter, use)
-}
-
-func (w *windowRuntime) recordCompTrackedOuter(e *viewEntry, c Element, entry compTxEntry) {
-	tx := w.ensureCompTx()
-	if tx.trackedOuter == nil {
-		tx.trackedOuter = make(map[componentUse]compTxEntry)
-	}
-	tx.trackedOuter[componentUse{e, c}] = entry
-}
-
-func (w *windowRuntime) compTxKeptInFinalPass(use componentUse, output uint64) bool {
-	tx := w.compTx
-	if tx == nil {
-		return false
-	}
-	for _, m := range [...]map[componentUse]compTxEntry{tx.pending, tx.overwritten, tx.trackedOuter} {
-		if entry, ok := m[use]; ok && entry.output == output && entry.outer != nil && entry.outer.used == w.passSeq {
-			return true
-		}
-	}
-	return false
-}
-
-func (w *windowRuntime) compTxReachedFinal(r builtComponent, entry compTxEntry, pass uint64) bool {
-	return r.seenPass == pass || (entry.outer != nil && entry.outer.used == pass)
-}
-
-func (w *windowRuntime) settleCompTx(entries map[componentUse]compTxEntry, pass uint64) {
-	for use, entry := range entries {
-		e := use.owner
-		if e == nil || !e.committed || w.views[e.view] != e {
-			continue
-		}
-		r, ok := e.comps[use.component]
-		if !ok || r.output != entry.output {
-			continue
-		}
-		if w.compTxReachedFinal(r, entry, pass) {
-			r.committed = true
-			r.overwritten = false
-		} else {
-			r.committed = false
-			r.overwritten = false
-		}
-		e.comps[use.component] = r
-	}
-}
-
-func (w *windowRuntime) commitCompTx(f *frame) {
-	tx := w.compTx
-	if tx == nil || f == nil {
-		return
-	}
-	pass := f.pass
-	w.settleCompTx(tx.pending, pass)
-	w.settleCompTx(tx.overwritten, pass)
-
-	var activeDyn map[componentUse]struct{}
-	if len(w.dynamicComponents) != 0 && (len(tx.trackedOuter) != 0 || len(tx.pending) != 0 || len(tx.overwritten) != 0) {
-		activeDyn = make(map[componentUse]struct{})
-		for outer, group := range w.dynamicComponents {
-			if outer == nil || !outer.current(w) {
-				continue
-			}
-			for use := range group {
-				activeDyn[use] = struct{}{}
-			}
-		}
-	}
-	resetTracked := func(entries map[componentUse]compTxEntry) {
-		for use, entry := range entries {
-			e := use.owner
-			if e == nil || !e.committed || w.views[e.view] != e {
-				continue
-			}
-			r, ok := e.comps[use.component]
-			if !ok || !r.tracked || r.output != entry.output {
-				continue
-			}
-			if w.isManagedComponent(e, use.component) {
-				continue
-			}
-			if _, ok := activeDyn[use]; ok {
-				continue
-			}
-			r.tracked = false
-			e.comps[use.component] = r
-		}
-	}
-	resetTracked(tx.trackedOuter)
-	resetTracked(tx.pending)
-	resetTracked(tx.overwritten)
-	w.resetCompTx()
-}
-
-func (w *windowRuntime) dirtyOverwrittenComponents() {
-	tx := w.compTx
-	if tx == nil || len(tx.overwritten) == 0 {
-		return
-	}
-	for use, entry := range tx.overwritten {
-		e, c := use.owner, use.component
-		if e == nil || !e.committed || w.views[e.view] != e {
-			continue
-		}
-		r, ok := e.comps[c]
-		if !ok || r.output != entry.output {
-			continue
-		}
-		if !r.dirty {
-			r.dirty = true
-			e.comps[c] = r
-		}
-	}
 }
 
 func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs bool) {
@@ -3372,15 +3247,16 @@ func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs
 	w.rollbackSkipSlots()
 	w.rollbackForEaches()
 	w.rollbackValueReads()
+	w.discardEditorMeasurements()
+	w.discardCalendarReads()
 	if !w.closed {
-		w.restoreCandidateFocus(w.frameTx)
+		w.rollbackCandidateTruth(w.frameTx, ip)
 	}
 	if w.frameTx != nil {
 		w.frameTx.reset()
 		w.frameTx = nil
 	}
 	w.layoutStale = true
-	w.discardEditorMeasurements()
 	w.resetLayoutTrees()
 	w.nextGen()
 	w.resetBuildCaches()
@@ -3411,34 +3287,14 @@ func (w *windowRuntime) rollbackFailedFullBuild(ip *interPassRecord, discardErrs
 		clear(w.newComponents[len(dst):])
 		w.newComponents = dst
 	}
-	if tx := w.compTx; tx != nil {
-		tx.trackedOuter = nil
-		for use, entry := range tx.pending {
-			if use.owner == nil || w.views[use.owner.view] != use.owner {
-				delete(tx.pending, use)
-				continue
-			}
-			if r, ok := use.owner.comps[use.component]; !ok || r.output != entry.output {
-				delete(tx.pending, use)
-				continue
-			}
-			entry.outer = nil
-			tx.pending[use] = entry
-		}
-		for use, entry := range tx.overwritten {
-			entry.outer = nil
-			tx.overwritten[use] = entry
-		}
-	}
 	if discardErrs {
 		w.takeDeferredErrs()
 		return
 	}
+	w.replayInterPass(ip)
 	if w.presented != nil {
-		w.dirtyOverwrittenComponents()
 		w.repaintBlocked = w.repaintBlocked || w.hasBlockingDirty()
 	}
-	w.replayInterPass(ip)
 }
 
 func (w *windowRuntime) hasUnconsumedInterPassDirty(ip *interPassRecord) bool {

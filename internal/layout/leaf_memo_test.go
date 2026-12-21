@@ -551,15 +551,59 @@ func TestLeafSanitizeNonFiniteAndNegative(t *testing.T) {
 		})
 	}
 
-	// Extreme AspectRatio division must not emit +Inf into leaf layout output.
-	tree := NewTree()
-	style := DefaultStyle()
-	style.Size.Width = Length(1e20)
-	style.AspectRatio = 1e-25
-	root := tree.NewLeaf(style, nil)
-	mustCompute(t, tree, root, maxContentAvailable(), Options{})
-	l := tree.Layout(root)
-	if !isFinite(l.Size.Width) || !isFinite(l.Size.Height) || l.Size.Height < 0 {
-		t.Fatalf("extreme aspect ratio produced invalid size %+v", l.Size)
+	// Second cache hit must still sanitize raw non-finite values without
+	// re-invoking the leaf (when layoutcheck is disabled).
+	for _, constant := range []bool{false, true} {
+		tree := NewTree()
+		calls := 0
+		fn := func(Size[float32], Size[AvailableSpace]) Size[float32] {
+			calls++
+			return Size[float32]{Width: posInf, Height: negInf}
+		}
+		var leaf Leaf
+		if constant {
+			leaf = &canonicalRecordLeaf{sizing: LeafSizingConstant, fn: fn}
+		} else {
+			leaf = MeasureFunc(fn)
+		}
+		id := tree.NewLeaf(DefaultStyle(), leaf)
+		first := tree.measureLeaf(id, &tree.nodes[id], sizeNone, maxContentAvailable())
+		secondAvail := maxContentAvailable()
+		if constant {
+			secondAvail = definiteAvailable(40, 20)
+		}
+		second := tree.measureLeaf(id, &tree.nodes[id], sizeNone, secondAvail)
+		overridden := tree.measureLeaf(id, &tree.nodes[id], Size[optF32]{Width: some(15), Height: none}, secondAvail)
+		want := Size[float32]{Width: 0, Height: 0}
+		if !sizeBitEq(first, want) || !sizeBitEq(second, want) || !sizeBitEq(overridden, Size[float32]{Width: 15, Height: 0}) {
+			t.Errorf("constant=%v cached sanitize got (%+v, %+v, %+v)", constant, first, second, overridden)
+		}
+		if !layoutCheckEnabled && constant && calls != 1 {
+			t.Errorf("constant cached hit made %d Measure calls, want 1", calls)
+		}
+		if !layoutCheckEnabled && !constant && calls != 2 {
+			t.Errorf("general cached hit made %d Measure calls, want 2 (exact + known override)", calls)
+		}
+	}
+
+	// Extreme AspectRatio division and multiplication must not emit +Inf into leaf layout output.
+	for _, tc := range []struct {
+		name  string
+		style func(*Style)
+	}{
+		{"division overflow", func(s *Style) { s.Size.Width = Length(1e20); s.AspectRatio = 1e-25 }},
+		{"multiplication overflow", func(s *Style) { s.Size.Height = Length(1e20); s.AspectRatio = 1e25 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := NewTree()
+			style := DefaultStyle()
+			tc.style(&style)
+			root := tree.NewLeaf(style, nil)
+			mustCompute(t, tree, root, maxContentAvailable(), Options{})
+			l := tree.Layout(root)
+			if !isFinite(l.Size.Width) || !isFinite(l.Size.Height) || l.Size.Width < 0 || l.Size.Height < 0 {
+				t.Fatalf("extreme aspect ratio produced invalid size %+v", l.Size)
+			}
+		})
 	}
 }

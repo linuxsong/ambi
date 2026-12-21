@@ -1285,27 +1285,101 @@ func TestPieSafetyAndTouchSelection(t *testing.T) {
 		}
 	})
 
-	t.Run("touch-direct-click-without-hover", func(t *testing.T) {
-		var clicked []string
+	t.Run("readonly-pie-does-not-hijack-ancestor", func(t *testing.T) {
+		cardClicks := 0
 		var c *PieChart
 		w, _ := headless(t, func() ui.Element {
-			c = Pie("touch", Slice("A", 50), Slice("B", 50)).Donut(0.4).
-				OnClick(func(_ *ui.Cx, h Hover) { clicked = append(clicked, h.Label) })
-			return c
+			c = Pie("ro", Slice("A", 50), Slice("B", 50)).Donut(0.4)
+			return ui.Div().ID("card").Width(400).Height(240).
+				OnClick(func(*ui.Cx) { cardClicks++ }).
+				Draggable("pie-card").
+				Child(c)
 		}, 400, 240)
-		plot := w.Find("root/touch/plot")
+		plot := w.Find("root/card/ro/plot")
 		g := c.view.geom
-		// Click slice A directly without a prior HoverAt (touch semantics).
 		ax := plot.Bounds[0] + g.cx + (g.inner+g.outer)/2
 		ay := plot.Bounds[1] + g.cy
 		w.ClickAt(ax, ay)
-		if strings.Join(clicked, ",") != "A" {
-			t.Fatalf("clicked = %v, want [A]", clicked)
+		if cardClicks != 1 {
+			t.Fatalf("ancestor card clicks = %d, want 1", cardClicks)
 		}
-		// Clicking inside the donut hole clears selection and does not fire OnClick.
-		w.ClickAt(plot.Bounds[0]+g.cx, plot.Bounds[1]+g.cy)
+		if err := w.StartDrag("root/card/ro/plot"); err != nil {
+			t.Fatalf("readonly pie blocked ancestor Draggable: %v", err)
+		}
+		w.Press("escape")
+	})
+
+	t.Run("drag-release-and-touch-direct-click", func(t *testing.T) {
+		var clicked []string
+		var c *PieChart
+		ref := new(ui.Ref)
+		var probeErr string
+		var probeRan bool
+		w, _ := headless(t, func() ui.Element {
+			c = Pie("touch", Slice("A", 50), Slice("B", 50)).Donut(0.4).
+				OnClick(func(_ *ui.Cx, h Hover) { clicked = append(clicked, h.Label) })
+			return ui.Div().Column().Width(400).Height(280).
+				Child(c).
+				Child(ui.Canvas(func(*ui.Painter) {}).ID("probe").Size(16).Ref(ref).
+					OnClick(func(cx *ui.Cx) {
+						probeRan = true
+						g := c.view.geom
+						lx := g.cx + (g.inner+g.outer)/2
+						ly := g.cy
+						// White-box touch path with no prior PointerMove.
+						c.view.hovering, c.view.hoverIdx = false, -1
+						c.view.drag(cx, c.view.m, ref, ui.DragEvent{Phase: ui.DragStart, LocalX: lx, LocalY: ly})
+						if !c.view.hovering || c.view.hoverIdx != 0 {
+							probeErr = "DragStart did not select slice A"
+							return
+						}
+						c.view.drag(cx, c.view.m, ref, ui.DragEvent{Phase: ui.DragEnd, LocalX: lx, LocalY: ly})
+						// Touch inside the donut hole must clear hover without firing OnClick.
+						c.view.drag(cx, c.view.m, ref, ui.DragEvent{Phase: ui.DragStart, LocalX: g.cx, LocalY: g.cy})
+						c.view.drag(cx, c.view.m, ref, ui.DragEvent{Phase: ui.DragEnd, LocalX: g.cx, LocalY: g.cy})
+						if c.view.hovering {
+							probeErr = "hole DragStart/DragEnd left hovering true"
+						}
+					}))
+		}, 400, 280)
+
+		plot := w.Find("root/touch/plot")
+		g := c.view.geom
+		ax := plot.Bounds[0] + g.cx + (g.inner+g.outer)/2
+		ay := plot.Bounds[1] + g.cy
+		bx := plot.Bounds[0] + g.cx - (g.inner+g.outer)/2
+		by := plot.Bounds[1] + g.cy
+		hx := plot.Bounds[0] + g.cx
+		hy := plot.Bounds[1] + g.cy
+
+		// Press on slice A, release inside the hole: no OnClick and tooltip cleared.
+		w.PressAt(ax, ay)
+		w.ReleaseAt(hx, hy)
+		if len(clicked) != 0 || c.view.hovering || w.Find("root/touch/plot/tip") != nil {
+			t.Fatalf("press-slice release-hole: clicked=%v hovering=%v tip=%v", clicked, c.view.hovering, w.Find("root/touch/plot/tip"))
+		}
+
+		// Long drag from slice A to slice B: no OnClick.
+		w.Drag(ax, ay, bx, by)
+		if len(clicked) != 0 {
+			t.Fatalf("long drag fired OnClick: %v", clicked)
+		}
+
+		// Desktop hover + click fires OnClick exactly once.
+		w.HoverAt(ax, ay)
+		w.ClickAt(ax, ay)
 		if strings.Join(clicked, ",") != "A" {
-			t.Fatalf("hole click fired OnClick: %v", clicked)
+			t.Fatalf("hover+click clicked = %v, want [A]", clicked)
+		}
+
+		// White-box direct touch DragStart+DragEnd without prior PointerMove.
+		clicked = nil
+		w.Click("root/probe")
+		if !probeRan || probeErr != "" {
+			t.Fatalf("white-box touch probe failed: ran=%v err=%q", probeRan, probeErr)
+		}
+		if strings.Join(clicked, ",") != "A" {
+			t.Fatalf("white-box touch clicked = %v, want [A]", clicked)
 		}
 	})
 }

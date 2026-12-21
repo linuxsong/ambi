@@ -15,12 +15,14 @@ var surfaceFormats = [...]webgpu.TextureFormat{
 }
 var alphaModes = [...]uint32{webgpu.AlphaModeAuto: alphaModeAuto, webgpu.AlphaModeOpaque: alphaModeOpaque}
 
+const maxNativeU32SliceLen = 1 << 16
+
 // nativeU32Slice returns a borrowed slice over count uint32 values at ptr.
-// Empty arrays are never converted to a Go pointer so dangling sentinel
-// addresses (such as 0x4 for an empty Rust Vec) are never dereferenced or
-// observed by the garbage collector.
+// Empty or oversized counts are never converted to a Go pointer so dangling
+// sentinel addresses (such as 0x4 for an empty Rust Vec) and bogus counts are
+// never dereferenced or observed by the garbage collector.
 func nativeU32Slice(ptr, count uintptr) []uint32 {
-	if ptr == 0 || count == 0 {
+	if ptr == 0 || count == 0 || count > maxNativeU32SliceLen {
 		return nil
 	}
 	base := *(*unsafe.Pointer)(unsafe.Pointer(&ptr))

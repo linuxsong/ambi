@@ -3,6 +3,7 @@ package chart
 import (
 	"encoding/json"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -242,7 +243,7 @@ func TestDomainValidationAndExtremes(t *testing.T) {
 	if m.sorted {
 		t.Fatal("non-finite X values must not be treated as sorted")
 	}
-	if m.summary == "" || !containsNone(m.summary, "Inf") {
+	if m.summary == "" || strings.Contains(m.summary, "Inf") {
 		t.Fatalf("summary leaked non-finite X range: %q", m.summary)
 	}
 
@@ -266,15 +267,6 @@ func TestDomainValidationAndExtremes(t *testing.T) {
 			}
 		})
 	}
-}
-
-func containsNone(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return false
-		}
-	}
-	return true
 }
 
 func TestTimeBucketOverlapCount(t *testing.T) {

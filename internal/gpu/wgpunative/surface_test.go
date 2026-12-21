@@ -41,6 +41,9 @@ func TestSurfaceCapabilitiesLayoutAndTypes(t *testing.T) {
 
 func TestNativeU32Slice(t *testing.T) {
 	vals := []uint32{formatBGRA8Unorm, alphaModeOpaque}
+	atCap := make([]uint32, maxNativeU32SliceLen)
+	atCap[0] = formatBGRA8Unorm
+	atCap[maxNativeU32SliceLen-1] = alphaModeOpaque
 	for _, tc := range []struct {
 		name       string
 		ptr, count uintptr
@@ -51,15 +54,19 @@ func TestNativeU32Slice(t *testing.T) {
 		{"zero ptr nonzero count", 0, 3, nil},
 		{"valid ptr zero count", uintptr(unsafe.Pointer(&vals[0])), 0, nil},
 		{"valid slice", uintptr(unsafe.Pointer(&vals[0])), uintptr(len(vals)), vals},
+		{"at cap", uintptr(unsafe.Pointer(&atCap[0])), maxNativeU32SliceLen, atCap},
+		{"over cap", uintptr(unsafe.Pointer(&atCap[0])), maxNativeU32SliceLen + 1, nil},
+		{"max uintptr count", uintptr(unsafe.Pointer(&vals[0])), ^uintptr(0), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := nativeU32Slice(tc.ptr, tc.count)
 			if !slices.Equal(got, tc.want) {
-				t.Fatalf("nativeU32Slice(%#x, %d) = %v, want %v", tc.ptr, tc.count, got, tc.want)
+				t.Fatalf("nativeU32Slice(%#x, %d) len = %d, want len %d", tc.ptr, tc.count, len(got), len(tc.want))
 			}
 		})
 	}
 	runtime.KeepAlive(vals)
+	runtime.KeepAlive(atCap)
 }
 
 func TestSurfaceCapabilitiesDanglingEmptyPtrGCStress(t *testing.T) {
@@ -157,5 +164,26 @@ func TestSurfaceCapabilitiesZeroPtrWithNonZeroCount(t *testing.T) {
 	if !slices.Equal(got.Formats, []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm}) ||
 		!slices.Equal(got.AlphaModes, []webgpu.AlphaMode{webgpu.AlphaModeOpaque}) {
 		t.Fatalf("got %+v, want BGRA8Unorm + Opaque", got)
+	}
+
+	// Valid non-empty formats paired with a dangling empty alphaModes sentinel
+	// exercises the alphaModes loop in probeSurfaceCompatibility.
+	const danglingPtr uintptr = 0x4
+	probeFn := &procs{
+		surfaceGetCapabilities: func(_ uintptr, _ uintptr, caps *surfaceCapabilities) uint32 {
+			*caps = surfaceCapabilities{
+				formatCount:    uintptr(len(formats)),
+				formats:        uintptr(unsafe.Pointer(&formats[0])),
+				alphaModeCount: 0,
+				alphaModes:     danglingPtr,
+			}
+			return statusSuccess
+		},
+		surfaceCapsFreeMembers: func(surfaceCapabilities) {},
+	}
+	fmtChosen, alphaChosen, err := probeSurfaceCompatibility(probeFn, 1, 1)
+	runtime.KeepAlive(formats)
+	if err != nil || fmtChosen != webgpu.TextureFormatBGRA8Unorm || alphaChosen != webgpu.AlphaModeAuto {
+		t.Fatalf("probeSurfaceCompatibility = (%v, %v, %v), want (BGRA8Unorm, AlphaModeAuto, nil)", fmtChosen, alphaChosen, err)
 	}
 }

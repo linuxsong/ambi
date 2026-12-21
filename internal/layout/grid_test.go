@@ -323,6 +323,9 @@ func TestGridComputeSizeMatchesPerformLayout(t *testing.T) {
 		perfIn.runMode = runModePerformLayout
 		perfIn.axis = requestedAxisBoth
 		want := tree.computeGridLayout(root, perfIn).size
+		if want.Width != 100 || want.Height != 120 {
+			t.Fatalf("PerformLayout size = %+v, want 100x120", want)
+		}
 
 		for _, axis := range []requestedAxis{requestedAxisHorizontal, requestedAxisVertical, requestedAxisBoth} {
 			in := base

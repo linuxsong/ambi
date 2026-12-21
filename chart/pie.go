@@ -368,25 +368,16 @@ func (v *pieView) render(cx *ui.Cx, ref *ui.Ref) ui.Element {
 		m.draw(painterSurface{p}, v.geomFor(w, h))
 	}).ID("plot").Ref(ref).Width(side).Shrink(1).MinWidth(0).MinHeight(0).
 		OnPointerMove(func(cx *ui.Cx, e ui.PointerEvent) { v.pointer(e.LocalX, e.LocalY) }).
-		OnPointerLeave(func(cx *ui.Cx) { v.hovering = false }).
-		OnDrag(func(cx *ui.Cx, e ui.DragEvent) {
-			if e.Phase == ui.DragStart {
-				v.pointer(e.LocalX, e.LocalY)
-			}
-		})
+		OnPointerLeave(func(cx *ui.Cx) { v.hovering = false })
 	if m.onClick != nil {
-		canvas.OnClick(func(cx *ui.Cx) {
-			if v.hovering && ref.ID() != "" {
-				emit(m.owner, cx, func(cx *ui.Cx) { m.onClick(cx, m.hover(v.hoverIdx)) })
-			}
-		})
+		canvas.OnDrag(func(cx *ui.Cx, e ui.DragEvent) { v.drag(cx, m, ref, e) })
 	}
 	if i := v.current(); i >= 0 {
 		ax, ay := v.ax, v.ay
 		if !v.hovering {
 			sl := m.layout[i]
 			var cx0, cy0, inner, outer float32
-			if v.geom != nil {
+			if v.geom != nil && v.geomGen == v.gen {
 				cx0, cy0, inner, outer = v.geom.cx, v.geom.cy, v.geom.inner, v.geom.outer
 			} else {
 				cx0, cy0, inner, outer = m.radii(side, side)
@@ -423,6 +414,22 @@ func (v *pieView) pointer(x, y float32) {
 	v.hoverIdx, v.hovering = v.m.index(v.geom, x, y)
 	if v.hovering {
 		v.keyed = false
+	}
+}
+
+func (v *pieView) drag(cx *ui.Cx, m *pieModel, ref *ui.Ref, e ui.DragEvent) {
+	switch e.Phase {
+	case ui.DragStart:
+		v.pointer(e.LocalX, e.LocalY)
+	case ui.DragMove:
+	case ui.DragEnd:
+		if ref.ID() == "" {
+			return
+		}
+		v.pointer(e.LocalX, e.LocalY)
+		if v.hovering && math.Hypot(float64(e.DX), float64(e.DY)) < clickSlop {
+			emit(m.owner, cx, func(cx *ui.Cx) { m.onClick(cx, m.hover(v.hoverIdx)) })
+		}
 	}
 }
 

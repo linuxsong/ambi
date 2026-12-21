@@ -718,6 +718,29 @@ ui.Div().ID("graph").Grow(1).OnSizeChange(func(cx *ui.Cx, s ui.Size) {
 - Rebuilds within a single frame are bounded; if size keeps changing (e.g. a callback alters the element's own size), the current frame presents and the callback runs after presentation so updates appear next frame.
 - When multiple elements resize in one frame, callbacks run in document order.
 
+### Observing Viewport Visibility
+
+`.OnVisibilityChange(opts ui.VisibilityOptions, fn func(cx *ui.Cx, info ui.VisibilityInfo))` invokes `fn` asynchronously after frame commit when the element is first observed, when its `Visible` state flips, or when a previously visible element unmounts or removes its observer (closing the window stays silent). The element requires an explicit ID.
+
+```go
+ui.Div().ID("chart").Height(240).OnVisibilityChange(
+	ui.VisibilityOptions{
+		Threshold: 0.25,
+		Margin:    ui.EdgeMargins{Bottom: 400}, // preload below the viewport
+	},
+	func(cx *ui.Cx, info ui.VisibilityInfo) {
+		v.active = info.Visible
+	},
+)
+```
+
+- `EdgeMargins` uses signed logical pixels per edge and applies only to viewport clips (the window and scroll containers): positive values expand outward (matching Web `IntersectionObserver` `rootMargin`), and negative values shrink inward (shrinking to an empty rectangle reports not visible). Non-scrolling `OverflowHidden` clips are never expanded or shrunk by `Margin`, so content permanently clipped by a non-scrolling container stays hidden. Use `ui.UniformMargins(v)` to set all four edges to `v`.
+- `VisibilityOptions.Threshold` must be in `[0, 1]`; zero triggers on any positive intersection (and on zero-area sentinels such as `Height(0)` touching the expanded viewport, edges inclusive, reporting `Visible: true, Ratio: 1`). All four `Margin` edges must be finite.
+- `VisibilityInfo.Ratio` (in `[0, 1]`) is a snapshot at the moment of the notification, not a continuous stream per scroll frame. Steady-state scrolling without flipping `Visible` fires zero callbacks and allocates nothing (for up to 8 nested scroll containers).
+- Multiple observers notified or unmounted in the same frame fire in document order. If an element keeps the same ID but replaces its owning view or slot, the previous observer receives a `Visible: false, Ratio: 0` cleanup before the new observer receives its initial report.
+- Visibility is derived from layout bounds, scroll offsets, ancestor and window clips (with pinned table column clips applied), `ContentTransform`, and `Hidden`/collapsed state. `Opacity(0)` and pure repaint frames do not mark an element invisible.
+- Passing `nil` clears only the visibility observer without affecting `OnSizeChange` on the same element. Both observers can coexist on one `Div`.
+
 ### Measuring Text Before Build
 
 `cx.MeasureText(s, ui.TextStyle{Size, Bold, Mono})` returns the logical-pixel size required to render `s` with an equivalent `Text` element without wrapping (`"\n"` starts a new line; `Size` 0 uses the theme font size). Its width matches `Text` measurement identically so setting an element to that width prevents wrapping.
@@ -2376,7 +2399,7 @@ See full test examples in `e2e/e2e_test.go` and `examples/todo/todo_test.go`.
 
 | Symptom | Cause / Fix |
 | --- | --- |
-| `interactive element needs an ID` | Add `.ID()` to any `Div` with `OnClick`/`Action`/`OnDrag`/`OnPointerMove`/`OnWheel`/`OnSizeChange`, etc. |
+| `interactive element needs an ID` | Add `.ID()` to any `Div` with `OnClick`/`Action`/`OnDrag`/`OnPointerMove`/`OnWheel`/`OnSizeChange`/`OnVisibilityChange`, etc. |
 | `scroll container needs an ID` | Scroll containers require an ID to persist scroll position |
 | `duplicate element ID` | Sibling ID collision in the same scope; scope list rows by item key instead of building flat global IDs |
 | List pushes following elements off-screen | Give the list `.Grow(1)` (sets basis 0 automatically) or a fixed `.Height()` |

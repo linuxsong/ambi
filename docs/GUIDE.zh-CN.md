@@ -725,6 +725,29 @@ ui.Div().ID("graph").Grow(1).OnSizeChange(func(cx *ui.Cx, s ui.Size) {
 - 重新构建的次数有上限。尺寸一直在变时（例如回调又改变了元素自己的尺寸），这一帧照常显示，回调在显示后调用，变化出现在下一帧。
 - 一帧里有多个元素尺寸变化时，按文档顺序调用。
 
+### 观察视口可见性
+
+`.OnVisibilityChange(opts ui.VisibilityOptions, fn func(cx *ui.Cx, info ui.VisibilityInfo))` 在帧提交后异步调用 `fn`：元素首次观察时调用一次，之后每当 `Visible` 布尔值翻转时再调用，并在曾为可见的元素卸载或移除观察器时补发一次 `Visible: false, Ratio: 0`（关闭窗口期间静默）。元素必须设置 `.ID()`。
+
+```go
+ui.Div().ID("chart").Height(240).OnVisibilityChange(
+	ui.VisibilityOptions{
+		Threshold: 0.25,
+		Margin:    ui.EdgeMargins{Bottom: 400}, // 视口下方提前 400 px 预加载
+	},
+	func(cx *ui.Cx, info ui.VisibilityInfo) {
+		v.active = info.Visible
+	},
+)
+```
+
+- `EdgeMargins` 为四边独立的逻辑像素有符号边距，仅作用于视口裁剪（窗口及滚动容器）：正值向外扩展（对齐 Web `IntersectionObserver` 的 `rootMargin`），负值向内收缩（内缩到空矩形时视为不可见）。非滚动 `OverflowHidden` 裁剪不会被 `Margin` 放大或缩小，因此被非滚动容器裁死的内容不会被正边距误复活，也不会因负边距误杀。可用 `ui.UniformMargins(v)` 同时设置四边。
+- `VisibilityOptions.Threshold` 必须在 `[0, 1]` 内；为 0 时只要出现任意正面积交集（或 `Height(0)` 等零面积哨兵触碰扩边视口边界）即报告 `Visible: true`（零面积哨兵返回 `Ratio: 1`）。`Margin` 四边必须有限。
+- `VisibilityInfo.Ratio`（范围 `[0, 1]`）是通知发生时刻的快照，不会在每帧滚动时连续推送。稳态滚屏未翻转 `Visible` 时零回调、零堆分配（最多 8 层嵌套滚区）。
+- 同帧内多个观察者通知或卸载时按文档序回调；若元素保持相同 ID 但更换了所属视图或节点槽位，旧观察者会先收到 `Visible: false, Ratio: 0` 清理回调，新观察者再收到首次报告。
+- 可见性真值由布局边界、滚动偏移、祖先及窗口裁剪（含表格固定列裁剪）、`ContentTransform` 和 `Hidden`/折叠态计算；`Opacity(0)` 与纯重画帧不计为不可见。
+- 传入 `nil` 仅清除可见性观察器，不影响同一元素上的 `OnSizeChange`；两者可同时挂载在同一 `Div` 上互不干扰。
+
 ### 构建前测量文字
 
 `cx.MeasureText(s, ui.TextStyle{Size, Bold, Mono})` 返回同样式的 `Text` 元素显示 `s` 所需的尺寸（逻辑像素），
@@ -2595,7 +2618,7 @@ set_value / toggle / scroll_to / context_menu / select / deselect / expand / col
 
 | 现象 | 原因 / 做法 |
 | --- | --- |
-| `interactive element needs an ID` | 给有 OnClick/Action/OnDrag/OnPointerMove/OnWheel/OnSizeChange 等处理器的 Div 加 `.ID()` |
+| `interactive element needs an ID` | 给有 OnClick/Action/OnDrag/OnPointerMove/OnWheel/OnSizeChange/OnVisibilityChange 等处理器的 Div 加 `.ID()` |
 | `scroll container needs an ID` | 滚动容器要 ID（保存滚动位置） |
 | `duplicate element ID` | 同一作用域下 ID 重复；列表里用行 key 作用域，不要拼全局 ID |
 | 列表把下面的元素挤没了 | 给列表 `.Grow(1)`（自动 basis 0），或固定 `.Height()` |

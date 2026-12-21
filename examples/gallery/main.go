@@ -4,7 +4,6 @@ package main
 import (
 	"flag"
 	"fmt"
-	"log/slog"
 	"os"
 
 	"github.com/linuxsong/ambi/ui"
@@ -14,8 +13,6 @@ func main() {
 	accessibilityTitle := flag.String("accessibility-title", "", "open the Accessibility page in a standalone window with this title")
 	flag.Parse()
 	gallery := NewGallery()
-	diagnostics := &displayLog{Handler: slog.DiscardHandler, page: gallery.display}
-	slog.SetDefault(slog.New(slog.NewMultiHandler(slog.NewTextHandler(os.Stderr, nil), diagnostics)))
 	err := ui.Run(ui.AppOptions{}, func(app *ui.App) {
 		configureGalleryAppearance(app)
 		options := ui.WindowOptions{Title: "ambi Gallery", Width: 920, Height: 680, MinWidth: 640, MinHeight: 420}

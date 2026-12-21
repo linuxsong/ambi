@@ -40,8 +40,7 @@ func TestMacTextHomeEnd(t *testing.T) {
 		at, end int // the caret, the text's end
 	}{{"f", 4, len(line)}, {"a", 5, len(notes)}} {
 		h.Focus(c.id)
-		h.Press("mod-a")
-		h.Press("left")
+		h.Press("cmd-up")
 		for range c.at {
 			h.Press("right")
 		}
@@ -113,8 +112,7 @@ func TestControlHomeEnd(t *testing.T) {
 	press := func(id string, at int, keys string) (caret, anchor int) {
 		t.Helper()
 		h.Focus(id)
-		must(t, h.Press("mod-a"))
-		must(t, h.Press("left"))
+		must(t, h.Press("cmd-up"))
 		for range at {
 			must(t, h.Press("right"))
 		}

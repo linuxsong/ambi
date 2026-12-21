@@ -907,12 +907,16 @@ func (s *Scene) current() Clip {
 }
 
 // maskDepth counts the masks of masks' chain ending at idx, stopping at
-// MaxClipMaskDepth+1 and at indexes outside [0, end).
+// MaxClipMaskDepth+1, at indexes outside [start, end), or on a non-decreasing parent link.
 func maskDepth(masks []ClipMask, idx int32, start, end int) int {
 	d := 0
 	for idx >= 0 && int(idx) >= start && int(idx) < end && d <= MaxClipMaskDepth {
 		d++
-		idx = masks[idx].Parent
+		next := masks[idx].Parent
+		if next >= idx {
+			break
+		}
+		idx = next
 	}
 	return d
 }
@@ -1990,7 +1994,8 @@ func (s *Scene) ExtractRange(from, to Pos) *Scene {
 		return dst
 	}
 	startClip, ok := s.extractStartClip(from)
-	if !ok || int(startClip.MaskIndex) >= to.clipMasks {
+	if !ok || startClip.MaskIndex < -1 || int(startClip.MaskIndex) >= to.clipMasks ||
+		(from.clips > 0 && int(startClip.MaskIndex) >= from.clipMasks) {
 		return dst
 	}
 	dst.unbounded = true
@@ -2012,6 +2017,17 @@ func (s *Scene) ExtractRange(from, to Pos) *Scene {
 	dst.copyEpoch = 0
 	if !dst.Drawn(Pos{}) {
 		return &Scene{Width: s.Width, Height: s.Height}
+	}
+	hasMask := false
+	for _, cl := range dst.Clips {
+		if cl.MaskIndex >= 0 {
+			hasMask = true
+			break
+		}
+	}
+	if !hasMask {
+		dst.ClipMasks = nil
+		dst.extractedOuterMaskPlusOne = 0
 	}
 	return dst
 }
@@ -2091,8 +2107,7 @@ func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, opts c
 		}
 	}
 	var copyEpoch uint32
-	var mapMask func(srcIdx, curBase int32) int32
-	mapMask = func(srcIdx, curBase int32) int32 {
+	mapMask := func(srcIdx, curBase int32) int32 {
 		if int(srcIdx) < stopMask || int(srcIdx) >= maskEnd {
 			return curBase
 		}
@@ -2115,27 +2130,47 @@ func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, opts c
 				s.copyMaskMap = s.copyMaskMap[:need]
 			}
 		}
-		e := &s.copyMaskMap[srcIdx]
-		if e.epoch == copyEpoch && e.dstIdx >= 0 && e.base == curBase {
-			return e.dstIdx
-		}
-		m := src.ClipMasks[srcIdx]
+		var chain [MaxClipMaskDepth]int32
+		n := 0
 		parent := curBase
-		if int(m.Parent) >= stopMask && int(m.Parent) < maskEnd {
-			parent = mapMask(m.Parent, curBase)
+		cur := srcIdx
+		for {
+			if e := s.copyMaskMap[cur]; e.epoch == copyEpoch && e.dstIdx >= 0 && e.base == curBase {
+				parent = e.dstIdx
+				break
+			}
+			if n == MaxClipMaskDepth {
+				break
+			}
+			chain[n] = cur
+			n++
+			next := src.ClipMasks[cur].Parent
+			if int(next) < stopMask || next >= cur {
+				break
+			}
+			cur = next
 		}
-		dstIdx := int32(len(s.ClipMasks))
-		s.ClipMasks = append(s.ClipMasks, ClipMask{
-			Rect:   move(m.Rect),
-			Radii:  m.Radii,
-			Insets: m.Insets,
-			Parent: parent,
-		})
-		s.copyMaskMap[srcIdx] = copyMaskSlot{epoch: copyEpoch, dstIdx: dstIdx, base: curBase}
-		return dstIdx
+		for i := n - 1; i >= 0; i-- {
+			idx := chain[i]
+			m := src.ClipMasks[idx]
+			dstIdx := int32(len(s.ClipMasks))
+			s.ClipMasks = append(s.ClipMasks, ClipMask{
+				Rect:   move(m.Rect),
+				Radii:  m.Radii,
+				Insets: m.Insets,
+				Parent: parent,
+			})
+			s.copyMaskMap[idx] = copyMaskSlot{epoch: copyEpoch, dstIdx: dstIdx, base: curBase}
+			parent = dstIdx
+		}
+		return parent
 	}
 	if opts.extract && hasMaskedClip {
-		if mappedOuter := premapExtractMasks(src, cmds, clips, first, from, opts.outerMask, maskEnd, mapMask); mappedOuter >= 0 {
+		mappedOuter, ok := premapExtractMasks(src, cmds, clips, first, from, opts.outerMask, maskEnd, mapMask)
+		if !ok {
+			return
+		}
+		if mappedOuter >= 0 {
 			s.extractedOuterMaskPlusOne = uint32(mappedOuter + 1)
 		}
 	}
@@ -2335,15 +2370,19 @@ func snapshotCopyClips(src *Scene, cmds []Cmd, clips []Clip, first int, from, to
 				if c.Start >= to.clips && first+i != to.cmds-1 {
 					return false, false
 				}
-				if int(clips[i].MaskIndex) >= opts.maxClipMasks {
+				if clips[i].MaskIndex < -1 || int(clips[i].MaskIndex) >= opts.maxClipMasks {
 					return false, false
 				}
 				if clips[i].MaskIndex >= 0 {
 					hasMaskedClip = true
 				}
 			}
-		} else if opts.extract && c.Kind == CmdLayer && first+i >= from.cmds {
-			if c.Start < 0 || c.Start >= opts.maxLayers {
+		} else if c.Kind == CmdLayer && first+i >= from.cmds {
+			if c.Start < 0 || c.Start >= len(src.Layers) ||
+				uint64(src.Layers[c.Start].TransformPlusOne) > uint64(len(src.LayerTransforms)) {
+				return false, false
+			}
+			if opts.extract && c.Start >= opts.maxLayers {
 				return false, false
 			}
 		}
@@ -2351,25 +2390,52 @@ func snapshotCopyClips(src *Scene, cmds []Cmd, clips []Clip, first int, from, to
 	return hasMaskedClip, true
 }
 
-func premapExtractMasks(src *Scene, cmds []Cmd, clips []Clip, first int, from Pos, outerMask int32, maskEnd int, mapMask func(int32, int32) int32) int32 {
-	seen := make(map[int32]struct{})
-	addChain := func(idx int32) {
-		for idx >= 0 && int(idx) < maskEnd {
-			if _, ok := seen[idx]; ok {
-				return
-			}
-			seen[idx] = struct{}{}
-			idx = src.ClipMasks[idx].Parent
+func premapExtractMasks(src *Scene, cmds []Cmd, clips []Clip, first int, from Pos, outerMask int32, maskEnd int, mapMask func(int32, int32) int32) (int32, bool) {
+	seen := make(map[int32]uint8)
+	var path [MaxClipMaskDepth]int32
+	addChain := func(idx int32) bool {
+		if idx < -1 || int(idx) >= maskEnd {
+			return false
 		}
+		n := 0
+		var baseDepth uint8
+		for idx >= 0 {
+			if d, ok := seen[idx]; ok {
+				baseDepth = d
+				break
+			}
+			if n == MaxClipMaskDepth {
+				return false
+			}
+			p := src.ClipMasks[idx].Parent
+			if p < -1 || p >= idx {
+				return false
+			}
+			path[n] = idx
+			n++
+			idx = p
+		}
+		if int(baseDepth)+n > MaxClipMaskDepth {
+			return false
+		}
+		for i := n - 1; i >= 0; i-- {
+			baseDepth++
+			seen[path[i]] = baseDepth
+		}
+		return true
 	}
-	addChain(outerMask)
+	if !addChain(outerMask) {
+		return -1, false
+	}
 	for i, c := range cmds {
 		if c.Kind == CmdClip && !(first+i < from.cmds && c.Start < from.clips) {
-			addChain(clips[i].MaskIndex)
+			if !addChain(clips[i].MaskIndex) {
+				return -1, false
+			}
 		}
 	}
 	if len(seen) == 0 {
-		return -1
+		return -1, true
 	}
 	idxs := make([]int32, 0, len(seen))
 	for idx := range seen {
@@ -2379,10 +2445,10 @@ func premapExtractMasks(src *Scene, cmds []Cmd, clips []Clip, first int, from Po
 	for _, idx := range idxs {
 		mapMask(idx, -1)
 	}
-	if outerMask >= 0 && int(outerMask) < maskEnd {
-		return mapMask(outerMask, -1)
+	if outerMask >= 0 {
+		return mapMask(outerMask, -1), true
 	}
-	return -1
+	return -1, true
 }
 
 // popCopiedLayer ends the innermost layer CopyFrom opened and reports whether

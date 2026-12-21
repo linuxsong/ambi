@@ -1016,6 +1016,215 @@ func TestExtractRangeStackHeapBoundaryAndRewrittenTailClips(t *testing.T) {
 	})
 }
 
+func TestMaskTopologyBoundsAndExtractDefenses(t *testing.T) {
+	t.Run("maskDepth stops on self-loop and forward parent", func(t *testing.T) {
+		selfLoop := []ClipMask{{Rect: Rect{0, 0, 10, 10}, Parent: 0}}
+		if got := maskDepth(selfLoop, 0, 0, len(selfLoop)); got != 1 {
+			t.Fatalf("maskDepth(self-loop) = %d, want 1", got)
+		}
+		forwardCycle := []ClipMask{
+			{Rect: Rect{0, 0, 10, 10}, Parent: 1},
+			{Rect: Rect{0, 0, 10, 10}, Parent: 0},
+		}
+		if got := maskDepth(forwardCycle, 0, 0, len(forwardCycle)); got != 1 {
+			t.Fatalf("maskDepth(forward parent) = %d, want 1", got)
+		}
+		if got := maskDepth(forwardCycle, 1, 0, len(forwardCycle)); got != 2 {
+			t.Fatalf("maskDepth(1->0->1) = %d, want 2", got)
+		}
+	})
+
+	t.Run("mapMask bounded iteration matches 32 and truncates 33 self-loop forward and million-node chain", func(t *testing.T) {
+		makeChain := func(depth int) Scene {
+			var s Scene
+			s.Reset(200, 200, Color{})
+			s.ClipMasks = make([]ClipMask, depth)
+			for i := range depth {
+				s.ClipMasks[i] = ClipMask{Rect: Rect{0, 0, 100, 100}, Radii: UniformRadii(4), Parent: int32(i - 1)}
+			}
+			s.Clips = []Clip{{Rect: Rect{0, 0, 100, 100}, MaskIndex: int32(depth - 1)}}
+			s.Quads = []Quad{{Bounds: Rect{10, 10, 20, 20}, Fill: Color{R: 1, A: 1}}}
+			s.Cmds = []Cmd{
+				{Kind: CmdClip, Start: 0, End: 1},
+				{Kind: CmdQuads, Start: 0, End: 1},
+			}
+			return s
+		}
+
+		// Exact MaxClipMaskDepth copies all 32 masks and passes ExtractRange.
+		s32 := makeChain(MaxClipMaskDepth)
+		var dst32 Scene
+		dst32.Reset(200, 200, Color{})
+		dst32.CopyFrom(&s32, Pos{}, s32.Pos(), 0, 0, 1)
+		if len(dst32.ClipMasks) != MaxClipMaskDepth {
+			t.Fatalf("CopyFrom(depth=32) masks = %d, want %d", len(dst32.ClipMasks), MaxClipMaskDepth)
+		}
+		if g32 := s32.ExtractRange(Pos{}, s32.Pos()); len(g32.ClipMasks) != MaxClipMaskDepth || len(g32.Quads) != 1 {
+			t.Fatalf("ExtractRange(depth=32) = masks:%d quads:%d", len(g32.ClipMasks), len(g32.Quads))
+		}
+
+		// Depth 33 truncates to MaxClipMaskDepth in CopyFrom and is rejected by ExtractRange.
+		s33 := makeChain(MaxClipMaskDepth + 1)
+		var dst33 Scene
+		dst33.Reset(200, 200, Color{})
+		dst33.CopyFrom(&s33, Pos{}, s33.Pos(), 0, 0, 1)
+		if len(dst33.ClipMasks) != MaxClipMaskDepth || dst33.ClipMasks[0].Parent != -1 {
+			t.Fatalf("CopyFrom(depth=33) = masks:%d rootParent:%d, want %d and -1",
+				len(dst33.ClipMasks), dst33.ClipMasks[0].Parent, MaxClipMaskDepth)
+		}
+		if g33 := s33.ExtractRange(Pos{}, s33.Pos()); len(g33.Cmds) != 0 || g33.Width != 200 || g33.Height != 200 {
+			t.Fatalf("ExtractRange(depth=33) expected empty scene, got cmds=%d", len(g33.Cmds))
+		}
+
+		// One-million-node acyclic chain terminates in O(MaxClipMaskDepth) steps.
+		const million = 1_000_000
+		sMillion := makeChain(million)
+		var dstMillion Scene
+		dstMillion.Reset(200, 200, Color{})
+		dstMillion.CopyFrom(&sMillion, Pos{}, sMillion.Pos(), 0, 0, 1)
+		if len(dstMillion.ClipMasks) != MaxClipMaskDepth {
+			t.Fatalf("CopyFrom(depth=1M) masks = %d, want %d", len(dstMillion.ClipMasks), MaxClipMaskDepth)
+		}
+		if gMillion := sMillion.ExtractRange(Pos{}, sMillion.Pos()); len(gMillion.Cmds) != 0 {
+			t.Fatalf("ExtractRange(depth=1M) expected empty scene, got cmds=%d", len(gMillion.Cmds))
+		}
+
+		// Malformed self-loop and forward parent truncate cleanly in CopyFrom and reject in ExtractRange.
+		for _, tc := range []struct {
+			name   string
+			masks  []ClipMask
+			active int32
+		}{
+			{"self-loop", []ClipMask{{Rect: Rect{0, 0, 100, 100}, Parent: 0}}, 0},
+			{"forward parent", []ClipMask{{Rect: Rect{0, 0, 100, 100}, Parent: 1}, {Rect: Rect{0, 0, 100, 100}, Parent: -1}}, 0},
+			{"parent below -1", []ClipMask{{Rect: Rect{0, 0, 100, 100}, Parent: -2}}, 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sc := Scene{
+					Width: 200, Height: 200,
+					ClipMasks: tc.masks,
+					Clips:     []Clip{{Rect: Rect{0, 0, 100, 100}, MaskIndex: tc.active}},
+					Quads:     []Quad{{Bounds: Rect{10, 10, 20, 20}, Fill: Color{R: 1, A: 1}}},
+					Cmds:      []Cmd{{Kind: CmdClip, Start: 0, End: 1}, {Kind: CmdQuads, Start: 0, End: 1}},
+				}
+				var dst Scene
+				dst.Reset(200, 200, Color{})
+				dst.CopyFrom(&sc, Pos{}, sc.Pos(), 0, 0, 1)
+				if len(dst.ClipMasks) != 1 || dst.ClipMasks[0].Parent != -1 {
+					t.Fatalf("CopyFrom(%s) masks = %+v, want 1 root mask", tc.name, dst.ClipMasks)
+				}
+				if g := sc.ExtractRange(Pos{}, sc.Pos()); len(g.Cmds) != 0 {
+					t.Fatalf("ExtractRange(%s) expected empty scene, got cmds=%d", tc.name, len(g.Cmds))
+				}
+			})
+		}
+	})
+
+	t.Run("premapExtractMasks rejects merged depth > MaxClipMaskDepth and handles outerMask=-1", func(t *testing.T) {
+		var s Scene
+		s.Reset(200, 200, Color{})
+		s.ClipMasks = make([]ClipMask, MaxClipMaskDepth+1)
+		for i := range s.ClipMasks {
+			s.ClipMasks[i] = ClipMask{Rect: Rect{0, 0, 100, 100}, Radii: UniformRadii(4), Parent: int32(i - 1)}
+		}
+		// outerMask = 30 (depth 31), range clip = 32 (32->31->30, merged depth 33 > 32).
+		s.Clips = []Clip{
+			{Rect: Rect{0, 0, 100, 100}, MaskIndex: MaxClipMaskDepth - 2},
+			{Rect: Rect{0, 0, 100, 100}, MaskIndex: MaxClipMaskDepth},
+		}
+		s.Quads = []Quad{{Bounds: Rect{10, 10, 20, 20}, Fill: Color{R: 1, A: 1}}}
+		s.Cmds = []Cmd{
+			{Kind: CmdClip, Start: 0, End: 1},
+			{Kind: CmdClip, Start: 1, End: 2},
+			{Kind: CmdQuads, Start: 0, End: 1},
+		}
+		from := Pos{cmds: 1, clips: 1, clipMasks: MaxClipMaskDepth - 1}
+		to := s.Pos()
+		if g := s.ExtractRange(from, to); len(g.Cmds) != 0 {
+			t.Fatalf("expected empty scene for merged mask depth 33, got cmds=%d", len(g.Cmds))
+		}
+
+		// outerMask == -1 with a masked clip inside the range succeeds and keeps the mask.
+		var s2 Scene
+		s2.Reset(200, 200, Color{})
+		from2 := s2.Pos()
+		s2.PushRoundedClip(Rect{10, 10, 80, 80}, UniformRadii(6))
+		s2.AddQuad(Quad{Bounds: Rect{20, 20, 20, 20}, Fill: Color{G: 1, A: 1}})
+		to2 := s2.Pos()
+		s2.PopClip()
+		g2 := s2.ExtractRange(from2, to2)
+		if len(g2.ClipMasks) != 1 || g2.extractedOuterMaskPlusOne != 0 {
+			t.Fatalf("ExtractRange(outerMask=-1) = masks:%d outerPlusOne:%d", len(g2.ClipMasks), g2.extractedOuterMaskPlusOne)
+		}
+	})
+
+	t.Run("ExtractRange and snapshotCopyClips guard negative masks orphaned masks and layer bounds", func(t *testing.T) {
+		// startClip.MaskIndex < -1
+		badStart := Scene{
+			Width: 200, Height: 200,
+			Clips: []Clip{{Rect: Rect{0, 0, 100, 100}, MaskIndex: -2}},
+			Quads: []Quad{{Bounds: Rect{10, 10, 20, 20}, Fill: Color{R: 1, A: 1}}},
+			Cmds:  []Cmd{{Kind: CmdClip, Start: 0, End: 1}, {Kind: CmdQuads, Start: 0, End: 1}},
+		}
+		if g := badStart.ExtractRange(Pos{cmds: 1, clips: 1}, badStart.Pos()); len(g.Cmds) != 0 {
+			t.Fatalf("expected empty scene for startClip.MaskIndex < -1, got cmds=%d", len(g.Cmds))
+		}
+
+		// In-range clip MaskIndex < -1
+		badInRange := Scene{
+			Width: 200, Height: 200,
+			Clips: []Clip{{Rect: Rect{0, 0, 100, 100}, MaskIndex: -2}},
+			Quads: []Quad{{Bounds: Rect{10, 10, 20, 20}, Fill: Color{R: 1, A: 1}}},
+			Cmds:  []Cmd{{Kind: CmdClip, Start: 0, End: 1}, {Kind: CmdQuads, Start: 0, End: 1}},
+		}
+		if g := badInRange.ExtractRange(Pos{}, badInRange.Pos()); len(g.Cmds) != 0 {
+			t.Fatalf("expected empty scene for in-range MaskIndex < -1, got cmds=%d", len(g.Cmds))
+		}
+
+		// Outer mask referenced only by a stripped trailing CmdClip leaves no orphaned ClipMasks.
+		var orphan Scene
+		orphan.Reset(200, 200, Color{})
+		orphan.PushRoundedClip(Rect{0, 0, 180, 180}, UniformRadii(12))
+		of := orphan.Pos()
+		orphan.PushLayer(Layer{Bounds: Rect{10, 10, 100, 100}, Opacity: 0.8, Scale: 1})
+		orphan.AddGlyph(Glyph{Key: GlyphKey{Face: 1, Glyph: 65, Size: 14}, X: 20, Y: 40, Color: Color{A: 1}})
+		orphan.PopLayer() // emits trailing CmdClip restoring outer mask
+		ot := orphan.Pos()
+		orphan.PopClip()
+		og := orphan.ExtractRange(of, ot)
+		if og.ClipMasks != nil || og.extractedOuterMaskPlusOne != 0 {
+			t.Fatalf("orphaned masks retained after stripping tail CmdClip: masks=%+v outerPlusOne=%d",
+				og.ClipMasks, og.extractedOuterMaskPlusOne)
+		}
+		if !og.Drawn(Pos{}) || og.Cmds[len(og.Cmds)-1].Kind != CmdLayerEnd {
+			t.Fatalf("expected drawn layer ending with CmdLayerEnd, got %+v", og.Cmds)
+		}
+
+		// Out-of-bounds TransformPlusOne rejected by both CopyFrom and ExtractRange.
+		badTransform := Scene{
+			Width: 200, Height: 200,
+			Clips:  []Clip{{Rect: Rect{0, 0, 100, 100}, MaskIndex: -1}},
+			Layers: []Layer{{Bounds: Rect{0, 0, 100, 100}, Opacity: 1, Scale: 1, TransformPlusOne: 1}},
+			Quads:  []Quad{{Bounds: Rect{10, 10, 20, 20}, Fill: Color{R: 1, A: 1}}},
+			Cmds: []Cmd{
+				{Kind: CmdLayer, Start: 0, End: 1},
+				{Kind: CmdClip, Start: 0, End: 1},
+				{Kind: CmdQuads, Start: 0, End: 1},
+				{Kind: CmdLayerEnd, Start: 0, End: 1},
+			},
+		}
+		var dstBad Scene
+		dstBad.Reset(200, 200, Color{})
+		dstBad.CopyFrom(&badTransform, Pos{}, badTransform.Pos(), 0, 0, 1)
+		if len(dstBad.Layers) != 0 || len(dstBad.Quads) != 0 {
+			t.Fatalf("CopyFrom accepted out-of-bounds TransformPlusOne: layers=%d quads=%d", len(dstBad.Layers), len(dstBad.Quads))
+		}
+		if g := badTransform.ExtractRange(Pos{}, badTransform.Pos()); len(g.Cmds) != 0 {
+			t.Fatalf("ExtractRange accepted out-of-bounds TransformPlusOne: cmds=%d", len(g.Cmds))
+		}
+	})
+}
+
 func assertScenesEqual(t *testing.T, got, want *Scene) {
 	t.Helper()
 	if !slices.Equal(got.Cmds, want.Cmds) {

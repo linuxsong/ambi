@@ -1,0 +1,485 @@
+package core
+
+import "slices"
+
+type funcElement struct {
+	fn func(cx *Cx) Element
+}
+
+func (*funcElement) isElement() {}
+
+func (f *funcElement) isNilElem() bool { return f == nil }
+
+// Func adapts a stateless build function into an Element.
+// A nil fn returns emptySlotSingleton.
+func Func(fn func(cx *Cx) Element) Element {
+	if fn == nil {
+		return emptySlotSingleton
+	}
+	return &funcElement{fn: fn}
+}
+
+// Component is the single stateful retained UI component interface across ambi.
+type Component interface {
+	Build(cx *Cx) Element
+}
+
+type scopedLifecycle interface {
+	activate(cx *Cx)
+	dispose()
+}
+
+// Scope marks valid registration targets for reactive effects and scoped resources.
+// Implemented only by *InitContext and post-commit/event *Cx.
+type Scope interface {
+	registerScopeResource(r scopedLifecycle)
+}
+
+// InitContext collects effects and scoped resources during one-time component initialization.
+// It intentionally does not implement ReadContext, EnvironmentContext, or FrameClock.
+type InitContext struct {
+	resources []scopedLifecycle
+	effects   []*effectNode
+	propsSlot any
+}
+
+func (ic *InitContext) registerScopeResource(r scopedLifecycle) {
+	if ic == nil {
+		panic("core: InitContext is nil")
+	}
+	if r == nil {
+		return
+	}
+	if eff, ok := r.(*effectNode); ok {
+		ic.effects = append(ic.effects, eff)
+		return
+	}
+	ic.resources = append(ic.resources, r)
+}
+
+type effectNode struct {
+	app       *App
+	fn        func(cx *Cx) (cleanup func())
+	cleanup   func()
+	deps      []depRecord
+	activated bool
+	dirty     bool
+	queued    bool
+	running   bool
+	disposed  bool
+}
+
+func (n *effectNode) activate(cx *Cx) {
+	if n == nil || n.disposed {
+		return
+	}
+	n.app = cx.app
+	n.activated = true
+	n.dirty = true
+	n.queued = false
+	n.runIfDirty(cx)
+}
+
+func (n *effectNode) dispose() {
+	if n == nil {
+		return
+	}
+	if n.app != nil {
+		checkWriteAllowed(n.app, "EffectHandle.Dispose")
+	}
+	if n.disposed {
+		return
+	}
+	n.disposed = true
+	n.queued = false
+	n.dirty = false
+	n.clearDeps()
+	if n.running {
+		return
+	}
+	if cleanup := n.cleanup; cleanup != nil {
+		n.cleanup = nil
+		cleanup()
+	}
+}
+
+func (n *effectNode) clearDeps() {
+	for _, rec := range n.deps {
+		rec.dep.depUnsubscribe(n)
+	}
+	clear(n.deps)
+	n.deps = n.deps[:0]
+}
+
+func (n *effectNode) replaceDeps(next []depRecord) {
+	oldDeps := n.deps
+	for _, oldRec := range oldDeps {
+		if !containsDep(next, oldRec.dep) {
+			oldRec.dep.depUnsubscribe(n)
+		}
+	}
+	for _, newRec := range next {
+		if !containsDep(oldDeps, newRec.dep) {
+			newRec.dep.depSubscribe(n)
+		}
+	}
+	clear(oldDeps)
+	n.deps = next
+}
+
+func (n *effectNode) onInvalidate(pass *notifyPass, _ bool) {
+	if n.disposed {
+		return
+	}
+	pass.addEffect(n)
+}
+
+func (n *effectNode) runIfDirty(cx *Cx) {
+	if n == nil || n.disposed || !n.dirty {
+		return
+	}
+	n.dirty = false
+	if old := n.cleanup; old != nil {
+		n.cleanup = nil
+		old()
+	}
+	if n.disposed {
+		return
+	}
+	var recorder readRecorder
+	effCx := cx.withScope(cx.scope)
+	effCx.readTarget = &recorder
+	n.running = true
+	var cleanup func()
+	completed := false
+	defer func() {
+		n.running = false
+		if !completed {
+			if n.disposed {
+				n.clearDeps()
+			} else {
+				n.replaceDeps(recorder.reads)
+			}
+		}
+	}()
+	cleanup = n.fn(effCx)
+	completed = true
+	if n.disposed {
+		n.clearDeps()
+		if cleanup != nil {
+			cleanup()
+		}
+		return
+	}
+	n.cleanup = cleanup
+	n.replaceDeps(recorder.reads)
+	for _, rec := range n.deps {
+		if rec.dep.depVersion() != rec.version {
+			n.dirty = true
+			if n.app != nil {
+				n.app.enqueueEffect(n)
+				if !n.app.draining {
+					n.app.schedulePost()
+				}
+			}
+			break
+		}
+	}
+}
+
+// EffectHandle controls disposal of a registered reactive Effect.
+type EffectHandle struct {
+	node *effectNode
+}
+
+// Dispose idempotently stops the effect and runs its latest cleanup function.
+// Forbidden during Build, Computed, Style, Paint, Measure, and VerifyReadOnly phases.
+func (e EffectHandle) Dispose() {
+	if e.node == nil {
+		return
+	}
+	e.node.dispose()
+}
+
+// Effect registers a reactive side effect on scope (*InitContext or post-commit/event *Cx).
+// Panics if scope is nil or if called during forbidden frame phases.
+// A nil fn is a safe no-op returning the zero EffectHandle.
+func Effect(scope Scope, fn func(cx *Cx) (cleanup func())) EffectHandle {
+	if scope == nil {
+		panic("core: Effect requires a non-nil Scope")
+	}
+	if fn == nil {
+		return EffectHandle{}
+	}
+	node := &effectNode{fn: fn}
+	if cx, ok := scope.(*Cx); ok {
+		if cx.app != nil {
+			checkWriteAllowed(cx.app, "Effect")
+		}
+		node.app = cx.app
+		cx.registerScopeResource(node)
+		if slot, isSlot := cx.scope.(*componentSlot); isSlot && !slot.mounted {
+			return EffectHandle{node: node}
+		}
+		node.activated = true
+		node.dirty = true
+		if cx.app != nil {
+			cx.app.enqueueEffect(node)
+			if !cx.app.draining && cx.app.batchDepth == 0 {
+				cx.app.schedulePost()
+			}
+		}
+		return EffectHandle{node: node}
+	}
+	scope.registerScopeResource(node)
+	return EffectHandle{node: node}
+}
+
+// Mounter is optionally implemented by a Component to run post-commit initialization.
+type Mounter interface {
+	OnMount(cx *Cx)
+}
+
+// Unmounter is optionally implemented by a Component to run symmetric unmount cleanup.
+type Unmounter interface {
+	OnUnmount()
+}
+
+type propsSlot[P any] struct {
+	src   sourceCore
+	value P
+	cmp   cmpKind
+}
+
+func newPropsSlot[P any](initial P) *propsSlot[P] {
+	return &propsSlot[P]{
+		value: initial,
+		cmp:   classifyCmpKind[P](),
+	}
+}
+
+func (p *propsSlot[P]) isNilSource() bool { return p == nil }
+
+func (p *propsSlot[P]) readSource(fc FrameClock) P { return p.Get(fc) }
+
+func (p *propsSlot[P]) Get(rc ReadContext) P {
+	if p == nil {
+		var zero P
+		return zero
+	}
+	if rc == nil {
+		return p.Peek()
+	}
+	app, vrc, track := inspectReadContext(rc)
+	if vrc != nil {
+		checkOwnerMatch(p.src.ownerApp, app, "propsSlot.Get")
+		return p.value
+	}
+	if track && app != nil {
+		bindOwnerApp(&p.src.ownerApp, app, "propsSlot.Get")
+	} else {
+		checkOwnerMatch(p.src.ownerApp, app, "propsSlot.Get")
+	}
+	if track {
+		rc.recordRead(&p.src)
+	}
+	return p.value
+}
+
+func (p *propsSlot[P]) Peek() P {
+	if p == nil {
+		var zero P
+		return zero
+	}
+	checkPeekAllowed(p.src.ownerApp, "propsSlot.Peek")
+	return p.value
+}
+
+func (p *propsSlot[P]) updateInReconcile(next P) bool {
+	if p == nil {
+		return false
+	}
+	if equalAnyWithKind(p.cmp, p.value, next) {
+		return false
+	}
+	p.value = next
+	p.src.notifyChanged()
+	return true
+}
+
+// Mounted represents a stateful Component declaration implementing Element with fluent identity modifiers.
+type Mounted[C any] struct {
+	create      func(ic *InitContext) Component
+	updateProps func(slot any) bool
+	key         string
+	globalKey   GlobalKey
+	id          string
+	scopeID     string
+}
+
+func (Mounted[C]) isElement() {}
+
+// Key returns a copy of m with the explicit key set.
+func (m Mounted[C]) Key(key string) Mounted[C] {
+	m.key = key
+	return m
+}
+
+// GlobalKey returns a copy of m with the cross-parent migration key set.
+func (m Mounted[C]) GlobalKey(key GlobalKey) Mounted[C] {
+	m.globalKey = key
+	return m
+}
+
+// ID returns a copy of m with the external node ID set.
+func (m Mounted[C]) ID(id string) Mounted[C] {
+	m.id = id
+	return m
+}
+
+// ScopeID returns a copy of m with the descendant path scope ID set.
+func (m Mounted[C]) ScopeID(scope string) Mounted[C] {
+	m.scopeID = scope
+	return m
+}
+
+// Mount declares a Component initialized once by init before its first Build.
+// Panics if init is nil.
+func Mount[C Component](init func(ic *InitContext) C) Mounted[C] {
+	if init == nil {
+		panic("core: Mount requires a non-nil init function")
+	}
+	return Mounted[C]{
+		create: func(ic *InitContext) Component {
+			return init(ic)
+		},
+	}
+}
+
+// MountWith declares a Component receiving framework-owned reactive props via ReadSource[P].
+// Panics if init is nil.
+func MountWith[P any, C Component](props P, init func(ic *InitContext, props ReadSource[P]) C) Mounted[C] {
+	if init == nil {
+		panic("core: MountWith requires a non-nil init function")
+	}
+	p := props
+	return Mounted[C]{
+		create: func(ic *InitContext) Component {
+			slot := newPropsSlot(p)
+			ic.propsSlot = slot
+			return init(ic, slot)
+		},
+		updateProps: func(slot any) bool {
+			ps, ok := slot.(*propsSlot[P])
+			if !ok {
+				return false
+			}
+			return ps.updateInReconcile(p)
+		},
+	}
+}
+
+type componentSlot struct {
+	comp      Component
+	propsSlot any
+	resources []scopedLifecycle
+	effects   []*effectNode
+	mounted   bool
+	discarded bool
+}
+
+func (s *componentSlot) registerScopeResource(r scopedLifecycle) {
+	if r == nil {
+		return
+	}
+	if eff, ok := r.(*effectNode); ok {
+		s.effects = append(s.effects, eff)
+		return
+	}
+	s.resources = append(s.resources, r)
+}
+
+func newComponentSlot[C any](m Mounted[C]) *componentSlot {
+	ic := &InitContext{}
+	comp := m.create(ic)
+	return &componentSlot{
+		comp:      comp,
+		propsSlot: ic.propsSlot,
+		resources: ic.resources,
+		effects:   ic.effects,
+	}
+}
+
+func (s *componentSlot) updatePropsFromMounted(update func(slot any) bool) bool {
+	if s == nil || update == nil {
+		return false
+	}
+	return update(s.propsSlot)
+}
+
+func (s *componentSlot) commitMount(cx *Cx) {
+	if s == nil || s.mounted || s.discarded {
+		return
+	}
+	s.mounted = true
+	mountCx := cx.withScope(s)
+	initResources := s.resources
+	initEffects := s.effects
+	if m, ok := s.comp.(Mounter); ok {
+		m.OnMount(mountCx)
+	}
+	for _, r := range initResources {
+		r.activate(mountCx)
+	}
+	for _, eff := range initEffects {
+		eff.activate(mountCx)
+	}
+}
+
+func (s *componentSlot) commitUnmount() {
+	if s == nil || !s.mounted || s.discarded {
+		return
+	}
+	s.mounted = false
+	for _, eff := range slices.Backward(s.effects) {
+		eff.dispose()
+	}
+	for _, r := range slices.Backward(s.resources) {
+		r.dispose()
+	}
+	if u, ok := s.comp.(Unmounter); ok {
+		u.OnUnmount()
+	}
+	clear(s.effects)
+	s.effects = nil
+	clear(s.resources)
+	s.resources = nil
+}
+
+func (s *componentSlot) discard() {
+	if s == nil || s.mounted || s.discarded {
+		return
+	}
+	s.discarded = true
+	for _, eff := range s.effects {
+		eff.disposed = true
+	}
+	clear(s.effects)
+	s.effects = nil
+	clear(s.resources)
+	s.resources = nil
+}
+
+var (
+	_ Scope           = (*InitContext)(nil)
+	_ Scope           = (*Cx)(nil)
+	_ ReadSource[int] = (*State[int])(nil)
+	_ Source[int]     = (*State[int])(nil)
+	_ ReadSource[int] = (*CustomState[int])(nil)
+	_ Source[int]     = (*CustomState[int])(nil)
+	_ ReadSource[int] = (*Computed[int])(nil)
+	_ Source[int]     = (*Computed[int])(nil)
+	_ ReadSource[int] = (*propsSlot[int])(nil)
+	_ Source[int]     = (*propsSlot[int])(nil)
+	_ Element         = Mounted[Component]{}
+)

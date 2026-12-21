@@ -1,0 +1,426 @@
+package core
+
+const inlineSubCap = 4
+
+// subList stores reactive subscribers inline up to capacity 4 before spilling
+// to a slice and O(1) index map for idempotent add/remove without sync.Map.
+type subList struct {
+	inline [inlineSubCap]subscriber
+	n      int
+	more   []subscriber
+	idx    map[subscriber]int
+}
+
+func (s *subList) len() int {
+	return s.n + len(s.more)
+}
+
+func (s *subList) getAt(pos int) subscriber {
+	if pos < inlineSubCap {
+		return s.inline[pos]
+	}
+	return s.more[pos-inlineSubCap]
+}
+
+func (s *subList) setAt(pos int, sub subscriber) {
+	if pos < inlineSubCap {
+		s.inline[pos] = sub
+		return
+	}
+	s.more[pos-inlineSubCap] = sub
+}
+
+func (s *subList) add(sub subscriber) {
+	if sub == nil {
+		return
+	}
+	if s.idx != nil {
+		if _, exists := s.idx[sub]; exists {
+			return
+		}
+		s.appendSpilled(sub)
+		return
+	}
+	for i := range s.n {
+		if s.inline[i] == sub {
+			return
+		}
+	}
+	if s.n < inlineSubCap {
+		s.inline[s.n] = sub
+		s.n++
+		return
+	}
+	s.spillAndAdd(sub)
+}
+
+func (s *subList) spillAndAdd(sub subscriber) {
+	s.idx = make(map[subscriber]int, inlineSubCap+4)
+	for i := range s.n {
+		s.idx[s.inline[i]] = i
+	}
+	s.more = append(s.more, sub)
+	s.idx[sub] = inlineSubCap
+}
+
+func (s *subList) appendSpilled(sub subscriber) {
+	if s.n < inlineSubCap {
+		pos := s.n
+		s.inline[pos] = sub
+		s.n++
+		s.idx[sub] = pos
+		return
+	}
+	pos := inlineSubCap + len(s.more)
+	s.more = append(s.more, sub)
+	s.idx[sub] = pos
+}
+
+func (s *subList) remove(sub subscriber) {
+	if sub == nil {
+		return
+	}
+	if s.idx != nil {
+		s.removeSpilled(sub)
+		return
+	}
+	for i := range s.n {
+		if s.inline[i] != sub {
+			continue
+		}
+		last := s.n - 1
+		s.inline[i] = s.inline[last]
+		s.inline[last] = nil
+		s.n--
+		return
+	}
+}
+
+func (s *subList) removeSpilled(sub subscriber) {
+	pos, ok := s.idx[sub]
+	if !ok {
+		return
+	}
+	delete(s.idx, sub)
+	lastPos := s.len() - 1
+	if pos != lastPos {
+		moved := s.getAt(lastPos)
+		s.setAt(pos, moved)
+		s.idx[moved] = pos
+	}
+	s.setAt(lastPos, nil)
+	if lastPos < inlineSubCap {
+		s.n--
+	} else {
+		s.more = s.more[:lastPos-inlineSubCap]
+	}
+	if s.len() == 0 {
+		s.more = nil
+		s.idx = nil
+	}
+}
+
+func (s *subList) notify(pass *notifyPass, dirty bool) {
+	for i := range s.n {
+		s.inline[i].onInvalidate(pass, dirty)
+	}
+	for _, sub := range s.more {
+		sub.onInvalidate(pass, dirty)
+	}
+}
+
+type notifyPass struct {
+	app        *App
+	inlineSels [4]*selectorCore
+	selCount   int
+	selectors  []*selectorCore
+	effects    []*effectNode
+}
+
+func (p *notifyPass) addSelector(sel *selectorCore) {
+	if sel == nil || sel.queued {
+		return
+	}
+	sel.queued = true
+	if p.selCount < len(p.inlineSels) {
+		p.inlineSels[p.selCount] = sel
+		p.selCount++
+		return
+	}
+	p.selectors = append(p.selectors, sel)
+}
+
+func (p *notifyPass) addEffect(eff *effectNode) {
+	if eff == nil || eff.disposed {
+		return
+	}
+	eff.dirty = true
+	if eff.queued {
+		return
+	}
+	eff.queued = true
+	p.effects = append(p.effects, eff)
+}
+
+func (p *notifyPass) popSelector() (*selectorCore, bool) {
+	if len(p.selectors) > 0 {
+		last := len(p.selectors) - 1
+		sel := p.selectors[last]
+		p.selectors[last] = nil
+		p.selectors = p.selectors[:last]
+		return sel, true
+	}
+	if p.selCount > 0 {
+		p.selCount--
+		sel := p.inlineSels[p.selCount]
+		p.inlineSels[p.selCount] = nil
+		return sel, true
+	}
+	return nil, false
+}
+
+func (p *notifyPass) flushSelectors() {
+	for {
+		sel, ok := p.popSelector()
+		if !ok {
+			return
+		}
+		sel.queued = false
+		sel.reconcileAndNotify(p)
+	}
+}
+
+func (p *notifyPass) flush() {
+	if p.app != nil && p.app.batchDepth > 0 {
+		for {
+			sel, ok := p.popSelector()
+			if !ok {
+				break
+			}
+			p.app.pendingSel = append(p.app.pendingSel, sel)
+		}
+		for _, eff := range p.effects {
+			eff.queued = false
+			p.app.enqueueEffect(eff)
+		}
+		return
+	}
+	p.flushSelectors()
+	if p.app == nil || len(p.effects) == 0 {
+		return
+	}
+	for _, eff := range p.effects {
+		eff.queued = false
+		p.app.enqueueEffect(eff)
+	}
+	p.app.schedulePost()
+}
+
+type sourceCore struct {
+	ownerApp *App
+	version  uint64
+	subs     subList
+}
+
+func (s *sourceCore) depOwner() *App { return s.ownerApp }
+
+func (s *sourceCore) depBind(app *App, op string) {
+	bindOwnerApp(&s.ownerApp, app, op)
+}
+
+func (s *sourceCore) depVersion() uint64 { return s.version }
+
+func (s *sourceCore) depPull() {}
+
+func (s *sourceCore) depPeekVersionReadOnly(*verifyReadContext) uint64 { return s.version }
+
+func (s *sourceCore) depSubscribe(sub subscriber) { s.subs.add(sub) }
+
+func (s *sourceCore) depUnsubscribe(sub subscriber) { s.subs.remove(sub) }
+
+func (s *sourceCore) notifyChanged() {
+	s.version++
+	if s.subs.len() == 0 {
+		return
+	}
+	var pass notifyPass
+	pass.app = s.ownerApp
+	s.subs.notify(&pass, true)
+	pass.flush()
+}
+
+// State holds observable comparable UI state using 5-tier safe equality
+// with a zero-allocation fast path for cmpDirect types.
+type State[T comparable] struct {
+	src   sourceCore
+	value T
+	cmp   cmpKind
+}
+
+// NewState creates an unbound State initialized to initial.
+func NewState[T comparable](initial T) *State[T] {
+	return &State[T]{
+		value: initial,
+		cmp:   classifyCmpKind[T](),
+	}
+}
+
+func (s *State[T]) isNilSource() bool { return s == nil }
+
+func (s *State[T]) readSource(fc FrameClock) T { return s.Get(fc) }
+
+// Get returns the current value and subscribes rc when rc tracks dependencies.
+// Passing nil performs an untracked UI-thread read subject to Peek phase checks.
+func (s *State[T]) Get(rc ReadContext) T {
+	if s == nil {
+		var zero T
+		return zero
+	}
+	if rc == nil {
+		return s.Peek()
+	}
+	app, vrc, track := inspectReadContext(rc)
+	if vrc != nil {
+		checkOwnerMatch(s.src.ownerApp, app, "State.Get")
+		return s.value
+	}
+	if track && app != nil {
+		bindOwnerApp(&s.src.ownerApp, app, "State.Get")
+	} else {
+		checkOwnerMatch(s.src.ownerApp, app, "State.Get")
+	}
+	if track {
+		rc.recordRead(&s.src)
+	}
+	return s.value
+}
+
+// Peek returns the current value without subscribing.
+// Forbidden during Build and Computed phases when bound to an App.
+func (s *State[T]) Peek() T {
+	if s == nil {
+		var zero T
+		return zero
+	}
+	checkPeekAllowed(s.src.ownerApp, "State.Peek")
+	return s.value
+}
+
+// Set stores v and notifies subscribers if v differs from the current value.
+func (s *State[T]) Set(v T) {
+	if s == nil {
+		return
+	}
+	checkWriteAllowed(s.src.ownerApp, "State.Set")
+	if equalWithKind(s.cmp, s.value, v) {
+		return
+	}
+	s.value = v
+	s.src.notifyChanged()
+}
+
+// Update replaces the current value with fn(current). Panics if fn is nil.
+func (s *State[T]) Update(fn func(T) T) {
+	if fn == nil {
+		panic("core: State.Update requires a non-nil function")
+	}
+	if s == nil {
+		return
+	}
+	checkWriteAllowed(s.src.ownerApp, "State.Update")
+	next := fn(s.value)
+	if equalWithKind(s.cmp, s.value, next) {
+		return
+	}
+	s.value = next
+	s.src.notifyChanged()
+}
+
+// CustomState holds observable UI state compared with a caller-supplied predicate.
+type CustomState[T any] struct {
+	src   sourceCore
+	value T
+	equal func(a, b T) bool
+}
+
+// NewCustomState creates an unbound CustomState. Panics if equal is nil.
+func NewCustomState[T any](initial T, equal func(a, b T) bool) *CustomState[T] {
+	if equal == nil {
+		panic("core: NewCustomState requires a non-nil equal function")
+	}
+	return &CustomState[T]{
+		value: initial,
+		equal: equal,
+	}
+}
+
+func (s *CustomState[T]) isNilSource() bool { return s == nil }
+
+func (s *CustomState[T]) readSource(fc FrameClock) T { return s.Get(fc) }
+
+// Get returns the current value and subscribes rc when rc tracks dependencies.
+// Passing nil performs an untracked UI-thread read subject to Peek phase checks.
+func (s *CustomState[T]) Get(rc ReadContext) T {
+	if s == nil {
+		var zero T
+		return zero
+	}
+	if rc == nil {
+		return s.Peek()
+	}
+	app, vrc, track := inspectReadContext(rc)
+	if vrc != nil {
+		checkOwnerMatch(s.src.ownerApp, app, "CustomState.Get")
+		return s.value
+	}
+	if track && app != nil {
+		bindOwnerApp(&s.src.ownerApp, app, "CustomState.Get")
+	} else {
+		checkOwnerMatch(s.src.ownerApp, app, "CustomState.Get")
+	}
+	if track {
+		rc.recordRead(&s.src)
+	}
+	return s.value
+}
+
+// Peek returns the current value without subscribing.
+// Forbidden during Build and Computed phases when bound to an App.
+func (s *CustomState[T]) Peek() T {
+	if s == nil {
+		var zero T
+		return zero
+	}
+	checkPeekAllowed(s.src.ownerApp, "CustomState.Peek")
+	return s.value
+}
+
+// Set stores v and notifies subscribers if !equal(current, v).
+func (s *CustomState[T]) Set(v T) {
+	if s == nil {
+		return
+	}
+	checkWriteAllowed(s.src.ownerApp, "CustomState.Set")
+	if s.equal(s.value, v) {
+		return
+	}
+	s.value = v
+	s.src.notifyChanged()
+}
+
+// Update replaces the current value with fn(current). Panics if fn is nil.
+func (s *CustomState[T]) Update(fn func(T) T) {
+	if fn == nil {
+		panic("core: CustomState.Update requires a non-nil function")
+	}
+	if s == nil {
+		return
+	}
+	checkWriteAllowed(s.src.ownerApp, "CustomState.Update")
+	next := fn(s.value)
+	if s.equal(s.value, next) {
+		return
+	}
+	s.value = next
+	s.src.notifyChanged()
+}

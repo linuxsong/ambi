@@ -1,0 +1,643 @@
+package core
+
+import (
+	"fmt"
+	"sync/atomic"
+	"time"
+)
+
+const maxEffectFlushDepth = 32
+
+// ReadContext tracks pure reactive dependencies without tree environment or frame time.
+type ReadContext interface {
+	recordRead(dep depNode)
+}
+
+// EnvironmentContext adds tree-scoped environment lookup to ReadContext.
+// *computedContext intentionally does not implement EnvironmentContext.
+type EnvironmentContext interface {
+	ReadContext
+	readEnvironment(keyID uint32) (any, bool)
+}
+
+// FrameClock adds frame-time and animation continuation tracking to ReadContext.
+// *computedContext intentionally does not implement FrameClock.
+type FrameClock interface {
+	ReadContext
+	frameTime() time.Time
+	stillMoving() bool
+}
+
+// Source represents a reactive value source consumed by paint bindings and controls.
+type Source[T any] interface {
+	readSource(fc FrameClock) T
+	// isNilSource is a source-level zero-reflection typed-nil guard (D3606).
+	isNilSource() bool
+}
+
+// ReadSource represents a pure reactive value source supporting tracked Get and UI-thread Peek.
+type ReadSource[T any] interface {
+	Source[T]
+	Get(rc ReadContext) T
+	Peek() T
+}
+
+type depNode interface {
+	depOwner() *App
+	depBind(app *App, op string)
+	depVersion() uint64
+	depPull()
+	depPeekVersionReadOnly(vrc *verifyReadContext) uint64
+	depSubscribe(sub subscriber)
+	depUnsubscribe(sub subscriber)
+}
+
+type subscriber interface {
+	onInvalidate(pass *notifyPass, dirty bool)
+}
+
+type framePhase uint8
+
+const (
+	phaseIdle framePhase = iota
+	phaseBuild
+	phaseComputed
+	phaseStyle
+	phasePaint
+	phaseMeasure
+	phaseVerifyReadOnly
+	phaseDraining
+)
+
+func (p framePhase) String() string {
+	switch p {
+	case phaseIdle:
+		return "idle"
+	case phaseBuild:
+		return "Build"
+	case phaseComputed:
+		return "Computed"
+	case phaseStyle:
+		return "Style"
+	case phasePaint:
+		return "Paint"
+	case phaseMeasure:
+		return "Measure"
+	case phaseVerifyReadOnly:
+		return "VerifyReadOnly"
+	case phaseDraining:
+		return "drainPost"
+	default:
+		return "unknown"
+	}
+}
+
+type lifecyclePhaseError struct {
+	op    string
+	phase string
+}
+
+func (e lifecyclePhaseError) Error() string {
+	return "core: " + e.op + " is forbidden during " + e.phase
+}
+
+func (e lifecyclePhaseError) isLifecyclePhaseError() bool { return true }
+
+func checkWriteAllowed(app *App, op string) {
+	if app == nil {
+		return
+	}
+	app.checkUIThread(op)
+	switch app.phase {
+	case phaseBuild, phaseComputed, phaseStyle, phasePaint, phaseMeasure, phaseVerifyReadOnly:
+		panic(lifecyclePhaseError{op: op, phase: app.phase.String()})
+	default:
+	}
+}
+
+func checkPeekAllowed(app *App, op string) {
+	if app == nil {
+		return
+	}
+	app.checkUIThread(op)
+	switch app.phase {
+	case phaseBuild, phaseComputed:
+		panic(lifecyclePhaseError{op: op, phase: app.phase.String()})
+	default:
+	}
+}
+
+func bindOwnerApp(cur **App, target *App, op string) {
+	if target == nil {
+		return
+	}
+	if *cur == nil {
+		target.checkUIThread(op)
+		*cur = target
+		return
+	}
+	if *cur != target {
+		panic(lifecyclePhaseError{op: op, phase: "cross-app access"})
+	}
+	target.checkUIThread(op)
+}
+
+func checkOwnerMatch(cur, target *App, op string) {
+	if cur == nil {
+		return
+	}
+	cur.checkUIThread(op)
+	if target != nil && cur != target {
+		panic(lifecyclePhaseError{op: op, phase: "cross-app access"})
+	}
+}
+
+// App holds isolated per-application reactive scheduling and lifecycle phase state.
+type App struct {
+	thread         threadGuard //nolint:unused // read under ambi_dev or race build tags.
+	phase          framePhase
+	batchDepth     int
+	postScheduled  bool
+	draining       bool
+	inPostHook     bool
+	postHook       func()
+	postQueue      []func()
+	pendingEffects []*effectNode
+	pendingSel     []*selectorCore
+	diagnostics    []error
+}
+
+func newApp() *App {
+	a := &App{}
+	a.bindUIThread()
+	return a
+}
+
+func (a *App) withPhase(p framePhase, fn func()) {
+	if a == nil {
+		fn()
+		return
+	}
+	prev := a.phase
+	a.phase = p
+	defer func() { a.phase = prev }()
+	fn()
+}
+
+// Batch defers reactive selector reconciliations and Effect microtask scheduling
+// until the outermost Batch on a returns. Batch is reentrant and panic-safe.
+func (a *App) Batch(fn func()) {
+	if fn == nil {
+		return
+	}
+	if a == nil {
+		fn()
+		return
+	}
+	a.checkUIThread("App.Batch")
+	a.batchDepth++
+	defer func() {
+		a.batchDepth--
+		if a.batchDepth == 0 {
+			a.flushAfterBatch()
+		}
+	}()
+	fn()
+}
+
+func (a *App) flushAfterBatch() {
+	var pass notifyPass
+	pass.app = a
+	if len(a.pendingSel) > 0 {
+		pass.selectors = a.pendingSel
+		a.pendingSel = nil
+	}
+	pass.flushSelectors()
+	if len(pass.effects) > 0 {
+		for _, eff := range pass.effects {
+			eff.queued = false
+			a.enqueueEffect(eff)
+		}
+	}
+	if len(a.pendingEffects) > 0 || len(a.postQueue) > 0 {
+		a.schedulePost()
+	}
+}
+
+func (a *App) enqueueEffect(eff *effectNode) {
+	if eff == nil || eff.disposed || eff.queued {
+		return
+	}
+	eff.queued = true
+	a.pendingEffects = append(a.pendingEffects, eff)
+}
+
+func (a *App) schedulePost() {
+	if a == nil || a.draining {
+		return
+	}
+	a.postScheduled = true
+	if a.postHook != nil && !a.inPostHook {
+		a.inPostHook = true
+		defer func() { a.inPostHook = false }()
+		a.postHook()
+	}
+}
+
+func (a *App) post(fn func()) bool {
+	if a == nil || fn == nil {
+		return false
+	}
+	a.postQueue = append(a.postQueue, fn)
+	if a.batchDepth == 0 {
+		a.schedulePost()
+	}
+	return true
+}
+
+func (a *App) drainPost() {
+	if a == nil || a.draining {
+		return
+	}
+	a.checkUIThread("drainPost")
+	prevPhase := a.phase
+	a.phase = phaseDraining
+	a.draining = true
+	a.postScheduled = false
+	defer func() {
+		a.phase = prevPhase
+		a.draining = false
+	}()
+	a.drainPostQueue()
+	a.drainPendingEffects()
+}
+
+func (a *App) drainPostQueue() {
+	for len(a.postQueue) > 0 {
+		batch := a.postQueue
+		a.postQueue = nil
+		for _, fn := range batch {
+			fn()
+		}
+	}
+}
+
+func (a *App) drainPendingEffects() {
+	depth := 0
+	for len(a.pendingEffects) > 0 || len(a.pendingSel) > 0 {
+		if depth >= maxEffectFlushDepth {
+			a.diagnostics = append(a.diagnostics, fmt.Errorf("core: effect flush depth exceeded %d", maxEffectFlushDepth))
+			for _, eff := range a.pendingEffects {
+				eff.queued = false
+			}
+			clear(a.pendingEffects)
+			a.pendingEffects = a.pendingEffects[:0]
+			break
+		}
+		if len(a.pendingSel) > 0 {
+			a.flushAfterBatch()
+		}
+		if len(a.pendingEffects) == 0 {
+			continue
+		}
+		batch := a.pendingEffects
+		a.pendingEffects = nil
+		cx := newCx(a)
+		for _, eff := range batch {
+			eff.queued = false
+			eff.runIfDirty(cx)
+		}
+		depth++
+		if len(a.postQueue) > 0 {
+			a.drainPostQueue()
+		}
+	}
+}
+
+type envScope struct {
+	parent *envScope
+	keyID  uint32
+	val    any
+	dep    *sourceCore
+}
+
+// Cx carries per-frame read, environment, animation clock, and lifecycle scope access.
+type Cx struct {
+	app        *App
+	env        *envScope
+	now        time.Time
+	moving     bool
+	scope      Scope
+	readTarget *readRecorder
+}
+
+func newCx(app *App) *Cx {
+	return &Cx{app: app}
+}
+
+func (cx *Cx) withScope(scope Scope) *Cx {
+	if cx == nil {
+		return &Cx{scope: scope}
+	}
+	cp := *cx
+	cp.scope = scope
+	return &cp
+}
+
+func (cx *Cx) withEnv(keyID uint32, val any, dep *sourceCore) *Cx {
+	if cx == nil {
+		return &Cx{env: &envScope{keyID: keyID, val: val, dep: dep}}
+	}
+	cp := *cx
+	cp.env = &envScope{parent: cx.env, keyID: keyID, val: val, dep: dep}
+	return &cp
+}
+
+func (cx *Cx) recordRead(dep depNode) {
+	if cx == nil || cx.readTarget == nil {
+		return
+	}
+	cx.readTarget.record(dep)
+}
+
+func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
+	if cx == nil {
+		return nil, false
+	}
+	for s := cx.env; s != nil; s = s.parent {
+		if s.keyID == keyID {
+			if s.dep != nil {
+				cx.recordRead(s.dep)
+			}
+			return s.val, true
+		}
+	}
+	return nil, false
+}
+
+func (cx *Cx) frameTime() time.Time {
+	if cx == nil {
+		return time.Time{}
+	}
+	return cx.now
+}
+
+func (cx *Cx) stillMoving() bool {
+	if cx == nil {
+		return false
+	}
+	return cx.moving
+}
+
+func (cx *Cx) registerScopeResource(r scopedLifecycle) {
+	if cx == nil {
+		panic("core: nil Cx cannot register scoped resource")
+	}
+	if cx.scope == nil {
+		panic("core: Cx has no active component scope")
+	}
+	cx.scope.registerScopeResource(r)
+}
+
+// Batch defers reactive selector reconciliations and Effect microtask scheduling
+// until the outermost Batch on cx's owning App returns.
+func (cx *Cx) Batch(fn func()) {
+	if fn == nil {
+		return
+	}
+	if cx == nil || cx.app == nil {
+		fn()
+		return
+	}
+	cx.app.Batch(fn)
+}
+
+// verifyReadContext runs reactive reads strictly read-only without mutating caches
+// or registering subscriptions.
+type verifyReadContext struct {
+	app    *App
+	env    *envScope
+	now    time.Time
+	moving bool
+	checks map[depNode]any
+}
+
+func (v *verifyReadContext) recordRead(depNode) {}
+
+func (v *verifyReadContext) readEnvironment(keyID uint32) (any, bool) {
+	if v == nil {
+		return nil, false
+	}
+	for s := v.env; s != nil; s = s.parent {
+		if s.keyID == keyID {
+			return s.val, true
+		}
+	}
+	return nil, false
+}
+
+func (v *verifyReadContext) frameTime() time.Time {
+	if v == nil {
+		return time.Time{}
+	}
+	return v.now
+}
+
+func (v *verifyReadContext) stillMoving() bool {
+	if v == nil {
+		return false
+	}
+	return v.moving
+}
+
+// readRecorder deduplicates reactive dependencies collected during one evaluation.
+type readRecorder struct {
+	reads []depRecord
+	index map[depNode]int
+}
+
+type depRecord struct {
+	dep     depNode
+	version uint64
+}
+
+const linearDepCap = 8
+
+func (r *readRecorder) record(dep depNode) {
+	if dep == nil {
+		return
+	}
+	if r.index != nil {
+		if _, ok := r.index[dep]; ok {
+			return
+		}
+		r.index[dep] = len(r.reads)
+		r.reads = append(r.reads, depRecord{dep: dep, version: dep.depVersion()})
+		return
+	}
+	for i := range r.reads {
+		if r.reads[i].dep == dep {
+			return
+		}
+	}
+	if len(r.reads) >= linearDepCap {
+		r.index = make(map[depNode]int, linearDepCap*2)
+		for i, rec := range r.reads {
+			r.index[rec.dep] = i
+		}
+		r.index[dep] = len(r.reads)
+	}
+	r.reads = append(r.reads, depRecord{dep: dep, version: dep.depVersion()})
+}
+
+// computedContext implements ONLY ReadContext so Computed and ReadTracker callbacks
+// cannot read tree-scoped EnvironmentContext or FrameClock at compile time.
+type computedContext struct {
+	app       *App
+	readOnly  bool
+	verifyCtx *verifyReadContext
+	recorder  readRecorder
+}
+
+func (c *computedContext) recordRead(dep depNode) {
+	if c == nil || c.readOnly {
+		return
+	}
+	c.recorder.record(dep)
+}
+
+func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track bool) {
+	switch ctx := rc.(type) {
+	case nil:
+		return nil, nil, false
+	case *verifyReadContext:
+		if ctx == nil {
+			return nil, nil, false
+		}
+		return ctx.app, ctx, false
+	case *computedContext:
+		if ctx == nil {
+			return nil, nil, false
+		}
+		if ctx.readOnly {
+			return ctx.app, ctx.verifyCtx, false
+		}
+		return ctx.app, nil, true
+	case *Cx:
+		if ctx == nil {
+			return nil, nil, false
+		}
+		return ctx.app, nil, true
+	default:
+		return nil, nil, true
+	}
+}
+
+// EnvironmentKey identifies a typed value propagated down the element tree.
+type EnvironmentKey[T any] struct {
+	id         uint32
+	defaultVal T
+	cmp        cmpKind
+	equal      func(a, b T) bool
+}
+
+var nextEnvKeyID atomic.Uint32
+
+// NewEnvironmentKey creates a unique EnvironmentKey using 5-tier safe equality for T.
+func NewEnvironmentKey[T comparable](defaultVal T) EnvironmentKey[T] {
+	cmp := classifyCmpKind[T]()
+	return EnvironmentKey[T]{
+		id:         nextEnvKeyID.Add(1),
+		defaultVal: defaultVal,
+		cmp:        cmp,
+		equal: func(a, b T) bool {
+			return equalWithKind(cmp, a, b)
+		},
+	}
+}
+
+// NewCustomEnvironmentKey creates a unique EnvironmentKey with a caller-supplied equality predicate.
+func NewCustomEnvironmentKey[T any](defaultVal T, equal func(a, b T) bool) EnvironmentKey[T] {
+	if equal == nil {
+		panic("core: NewCustomEnvironmentKey requires a non-nil equal function")
+	}
+	return EnvironmentKey[T]{
+		id:         nextEnvKeyID.Add(1),
+		defaultVal: defaultVal,
+		equal:      equal,
+	}
+}
+
+type envElement struct {
+	keyID uint32
+	val   any
+	equal func(a, b any) bool
+	child Element
+}
+
+func (*envElement) isElement() {}
+
+func (e *envElement) isNilElem() bool { return e == nil }
+
+func (e *envElement) wrappedChild() Element {
+	if e == nil {
+		return nil
+	}
+	return e.child
+}
+
+// WithEnvironment overrides key for descendants of child without creating a RenderNode.
+// Panics if key is the zero EnvironmentKey. Returns emptySlotSingleton if child is empty.
+func WithEnvironment[T any](key EnvironmentKey[T], val T, child Element) Element {
+	if key.id == 0 {
+		panic("core: WithEnvironment requires a key created by NewEnvironmentKey or NewCustomEnvironmentKey")
+	}
+	if isEmptyElement(child) {
+		return emptySlotSingleton
+	}
+	eq := key.equal
+	return &envElement{
+		keyID: key.id,
+		val:   val,
+		equal: func(a, b any) bool {
+			va, okA := a.(T)
+			vb, okB := b.(T)
+			if !okA || !okB {
+				return false
+			}
+			return eq(va, vb)
+		},
+		child: child,
+	}
+}
+
+// ReadEnvironment reads key from ec, subscribing ec when supported.
+// Panics if key is the zero EnvironmentKey. Returns key's default when ec is nil or unset.
+func ReadEnvironment[T any](ec EnvironmentContext, key EnvironmentKey[T]) T {
+	if key.id == 0 {
+		panic("core: ReadEnvironment requires a key created by NewEnvironmentKey or NewCustomEnvironmentKey")
+	}
+	if ec == nil {
+		return key.defaultVal
+	}
+	val, ok := ec.readEnvironment(key.id)
+	if !ok {
+		return key.defaultVal
+	}
+	typed, ok := val.(T)
+	if !ok {
+		return key.defaultVal
+	}
+	return typed
+}
+
+var (
+	_ ReadContext        = (*Cx)(nil)
+	_ EnvironmentContext = (*Cx)(nil)
+	_ FrameClock         = (*Cx)(nil)
+	_ Scope              = (*Cx)(nil)
+	_ ReadContext        = (*computedContext)(nil)
+	_ ReadContext        = (*verifyReadContext)(nil)
+	_ EnvironmentContext = (*verifyReadContext)(nil)
+	_ FrameClock         = (*verifyReadContext)(nil)
+)

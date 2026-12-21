@@ -143,8 +143,14 @@ func (n *effectNode) onInvalidate(pass *notifyPass, dirty bool) {
 }
 
 func (n *effectNode) checkDepsChanged() bool {
+	var localSink notifyPass
+	defer func() {
+		if localSink.hasPending() {
+			localSink.flush()
+		}
+	}()
 	for _, rec := range n.deps {
-		rec.dep.depPull()
+		rec.dep.depPull(&localSink)
 		if rec.dep.depVersion() != rec.version {
 			return true
 		}
@@ -226,7 +232,7 @@ func (n *effectNode) runIfDirty(cx *Cx) {
 		}
 		if n.app != nil {
 			n.app.enqueueEffect(n)
-			if !n.app.draining && n.app.batchDepth == 0 {
+			if !n.app.draining && n.app.batchDepth == 0 && phaseAllowsImmediateFlush(n.app.phase) {
 				n.app.schedulePost()
 			}
 		}
@@ -291,7 +297,7 @@ func Effect(scope Scope, fn func(cx *Cx) (cleanup func())) EffectHandle {
 		node.state = computedDirty
 		if cx.app != nil {
 			cx.app.enqueueEffect(node)
-			if !cx.app.draining && cx.app.batchDepth == 0 {
+			if !cx.app.draining && cx.app.batchDepth == 0 && phaseAllowsImmediateFlush(cx.app.phase) {
 				cx.app.schedulePost()
 			}
 		}
@@ -333,31 +339,7 @@ func (p *propsSlot[P]) Get(rc ReadContext) P {
 		var zero P
 		return zero
 	}
-	app, vrc, track, isNil := inspectReadContext(rc)
-	if isNil {
-		return p.Peek()
-	}
-	if vrc != nil {
-		checkOwnerMatch(p.src.ownerApp, app, "propsSlot.Get")
-		return p.value
-	}
-	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
-		if p.src.ownerApp != nil {
-			cc.captureApp(p.src.ownerApp, "propsSlot.Get")
-		}
-		if !cc.readOnly {
-			cc.recordRead(&p.src)
-		}
-		return p.value
-	}
-	if track && app != nil {
-		bindOwnerApp(&p.src.ownerApp, app, "propsSlot.Get")
-	} else {
-		checkOwnerMatch(p.src.ownerApp, app, "propsSlot.Get")
-	}
-	if track {
-		rc.recordRead(&p.src)
-	}
+	readSourceDep(rc, &p.src, "propsSlot.Get")
 	return p.value
 }
 
@@ -393,6 +375,8 @@ type Mounted[C any] struct {
 }
 
 func (Mounted[C]) isElement() {}
+
+func (Mounted[C]) isNilElem() bool { return false }
 
 // Key returns a copy of m with the explicit key set.
 func (m Mounted[C]) Key(key string) Mounted[C] {
@@ -509,11 +493,20 @@ func (s *componentSlot) commitMount(cx *Cx) {
 	initEffects := s.effects
 	if m, ok := s.comp.(Mounter); ok {
 		m.OnMount(mountCx)
+		if !s.mounted {
+			return
+		}
 	}
 	for _, r := range initResources {
+		if !s.mounted {
+			return
+		}
 		r.activate(mountCx)
 	}
 	for _, eff := range initEffects {
+		if !s.mounted {
+			return
+		}
 		eff.activate(mountCx)
 	}
 }

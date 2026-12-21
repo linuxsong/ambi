@@ -200,8 +200,8 @@ func TestSelectorSharedColdBucketsAndComplexNaNIsolation(t *testing.T) {
 	_ = sel.Is(&Cx{app: app, readTarget: &r1}, 1)
 	_ = sel.Is(&Cx{app: app, readTarget: &r2}, 1)
 	// Also test activating two independently created selectorKeyNodes for the same key.
-	b1 := &selectorKeyNode[int]{parent: sel, key: 1, lastMatch: true}
-	b2 := &selectorKeyNode[int]{parent: sel, key: 1, lastMatch: true}
+	b1 := &selectorKeyNode[int]{parent: sel, key: 1}
+	b2 := &selectorKeyNode[int]{parent: sel, key: 1}
 	sub1, sub2 := &testSub{}, &testSub{}
 	b1.depSubscribe(sub1)
 	b2.depSubscribe(sub2)
@@ -255,8 +255,8 @@ func TestSelectorSharedColdBucketsAndComplexNaNIsolation(t *testing.T) {
 	if !fsel.Is(nil, nan) {
 		t.Fatalf("expected scalar NaN selector primed")
 	}
-	nb1 := &selectorKeyNode[float64]{parent: fsel, key: nan, lastMatch: true, special: true}
-	nb2 := &selectorKeyNode[float64]{parent: fsel, key: nan, lastMatch: true, special: true}
+	nb1 := &selectorKeyNode[float64]{parent: fsel, key: nan, special: true}
+	nb2 := &selectorKeyNode[float64]{parent: fsel, key: nan, special: true}
 	ns1, ns2 := &testSub{}, &testSub{}
 	nb1.depSubscribe(ns1)
 	nb2.depSubscribe(ns2)

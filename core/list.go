@@ -40,50 +40,69 @@ type ListSource[T any] interface {
 	PeekSlice() []T
 }
 
+type listHeader struct {
+	ownerApp   *App
+	lenDep     listDepNode
+	contentDep listDepNode
+}
+
+func (h *listHeader) initDeps() {
+	if h.lenDep.host == nil {
+		h.lenDep.host = h
+		h.contentDep.host = h
+	}
+}
+
+func (h *listHeader) bindApp(app *App, op string) {
+	h.initDeps()
+	bindOwnerApp(&h.ownerApp, app, op)
+	h.lenDep.src.ownerApp = h.ownerApp
+	h.contentDep.src.ownerApp = h.ownerApp
+}
+
 type listDepNode struct {
-	src   sourceCore
-	owner func() *App
-	bind  func(app *App, op string)
-	val   func(app *App, op string, seen map[depNode]struct{})
-	set   func(app *App, seen map[depNode]struct{})
+	src  sourceCore
+	host *listHeader
 }
 
 func (d *listDepNode) depOwner() *App {
-	if d.owner != nil {
-		return d.owner()
+	if d.host != nil {
+		return d.host.ownerApp
 	}
 	return d.src.ownerApp
 }
 
-func (d *listDepNode) depValidateOwner(app *App, op string, seen map[depNode]struct{}) {
-	if d.val != nil {
-		d.val(app, op, seen)
-		return
-	}
-	d.src.depValidateOwner(app, op, seen)
+func (d *listDepNode) depValidateOwner(app *App, op string, _ map[depNode]struct{}) {
+	checkOwnerMatch(d.depOwner(), app, op)
 }
 
 func (d *listDepNode) depBind(app *App, op string) {
-	if d.bind != nil {
-		d.bind(app, op)
+	if d.host != nil {
+		d.host.bindApp(app, op)
 		return
 	}
 	d.src.depBind(app, op)
 }
 
-func (d *listDepNode) depAssignOwner(app *App, seen map[depNode]struct{}) {
-	if d.set != nil {
-		d.set(app, seen)
+func (d *listDepNode) depAssignOwner(app *App, _ map[depNode]struct{}) {
+	if d.host != nil {
+		if d.host.ownerApp == nil {
+			d.host.ownerApp = app
+			d.host.lenDep.src.ownerApp = app
+			d.host.contentDep.src.ownerApp = app
+		}
 		return
 	}
-	d.src.depAssignOwner(app, seen)
+	if d.src.ownerApp == nil {
+		d.src.ownerApp = app
+	}
 }
 
 func (d *listDepNode) depVersion() uint64 { return d.src.version }
 
 func (d *listDepNode) depIsStale() bool { return false }
 
-func (d *listDepNode) depPull() {}
+func (d *listDepNode) depPull(*notifyPass) {}
 
 func (d *listDepNode) depPeekVersionReadOnly(*verifyReadContext) uint64 { return d.src.version }
 
@@ -93,11 +112,9 @@ func (d *listDepNode) depUnsubscribe(sub subscriber) { d.src.subs.remove(sub) }
 
 // List is a splice-tracked reactive sequence with independent length and content tracking.
 type List[T any] struct {
-	ownerApp     *App
+	listHeader
 	items        []T
-	lenDep       listDepNode
-	contentDep   listDepNode
-	ring         [defaultListSpliceRingCap]ListSplice
+	ring         []ListSplice
 	ringLen      int
 	ringStartVer uint64
 }
@@ -113,37 +130,6 @@ func NewList[T any](items ...T) *List[T] {
 	return l
 }
 
-func (l *List[T]) initDeps() {
-	if l.lenDep.owner != nil {
-		return
-	}
-	ownerFn := func() *App { return l.ownerApp }
-	bindFn := func(app *App, op string) { l.bindApp(app, op) }
-	valFn := func(app *App, op string, _ map[depNode]struct{}) { checkOwnerMatch(l.ownerApp, app, op) }
-	setFn := func(app *App, _ map[depNode]struct{}) {
-		if l.ownerApp == nil {
-			l.ownerApp = app
-			l.lenDep.src.ownerApp = app
-			l.contentDep.src.ownerApp = app
-		}
-	}
-	l.lenDep.owner = ownerFn
-	l.lenDep.bind = bindFn
-	l.lenDep.val = valFn
-	l.lenDep.set = setFn
-	l.contentDep.owner = ownerFn
-	l.contentDep.bind = bindFn
-	l.contentDep.val = valFn
-	l.contentDep.set = setFn
-}
-
-func (l *List[T]) bindApp(app *App, op string) {
-	l.initDeps()
-	bindOwnerApp(&l.ownerApp, app, op)
-	l.lenDep.src.ownerApp = l.ownerApp
-	l.contentDep.src.ownerApp = l.ownerApp
-}
-
 func (l *List[T]) checkIndex(op string, index int) {
 	if index < 0 || index >= len(l.items) {
 		panic(fmt.Sprintf("core: %s index %d out of bounds [0, %d)", op, index, len(l.items)))
@@ -152,32 +138,7 @@ func (l *List[T]) checkIndex(op string, index int) {
 
 func (l *List[T]) readSourceRef(rc ReadContext, dep *listDepNode, op string) {
 	l.initDeps()
-	app, vrc, track, isNil := inspectReadContext(rc)
-	if isNil {
-		checkPeekAllowed(l.ownerApp, op)
-		return
-	}
-	if vrc != nil {
-		checkOwnerMatch(l.ownerApp, app, op)
-		return
-	}
-	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
-		if l.ownerApp != nil {
-			cc.captureApp(l.ownerApp, op)
-		}
-		if !cc.readOnly {
-			cc.recordRead(dep)
-		}
-		return
-	}
-	if track && app != nil {
-		l.bindApp(app, op)
-	} else {
-		checkOwnerMatch(l.ownerApp, app, op)
-	}
-	if track {
-		rc.recordRead(dep)
-	}
+	readSourceDep(rc, dep, op)
 }
 
 // Len returns the number of items and subscribes rc only to length changes.
@@ -284,6 +245,9 @@ func (l *List[T]) PeekRange(fn func(index int, item T) bool) {
 }
 
 func (l *List[T]) recordSplice(s ListSplice) {
+	if l.ring == nil {
+		l.ring = make([]ListSplice, defaultListSpliceRingCap)
+	}
 	l.contentDep.src.version++
 	v := l.contentDep.src.version
 	l.ring[(v-1)%defaultListSpliceRingCap] = s

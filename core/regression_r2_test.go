@@ -365,12 +365,13 @@ func TestR2ShortCircuitSignbitBatchPanicAndBucketSnapshot(t *testing.T) {
 	bHits := 0
 	for i := range nBuckets {
 		idx := i
-		nodes[idx] = &selectorKeyNode[int]{parent: selS, key: 1, lastMatch: true}
+		nodes[idx] = &selectorKeyNode[int]{parent: selS, key: 1}
 		bSubs[idx] = &testSub{fn: func(bool) {
 			bHits++
-			if idx == 0 {
-				nodes[0].depUnsubscribe(bSubs[0])
-				nodes[1].depUnsubscribe(bSubs[1])
+			// Head node is index nBuckets-1 (attachBucket prepends).
+			if idx == nBuckets-1 {
+				nodes[nBuckets-1].depUnsubscribe(bSubs[nBuckets-1])
+				nodes[nBuckets-2].depUnsubscribe(bSubs[nBuckets-2])
 			}
 		}}
 		nodes[idx].depSubscribe(bSubs[idx])

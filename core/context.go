@@ -25,7 +25,7 @@ type EnvironmentContext interface {
 type FrameClock interface {
 	ReadContext
 	frameTime() time.Time
-	stillMoving() bool
+	stillMoving()
 }
 
 // Source represents a reactive value source consumed by paint bindings and controls.
@@ -49,7 +49,7 @@ type depNode interface {
 	depAssignOwner(app *App, seen map[depNode]struct{})
 	depVersion() uint64
 	depIsStale() bool
-	depPull()
+	depPull(sink *notifyPass)
 	depPeekVersionReadOnly(vrc *verifyReadContext) uint64
 	depSubscribe(sub subscriber)
 	depUnsubscribe(sub subscriber)
@@ -156,9 +156,14 @@ func checkOwnerMatch(cur, target *App, op string) {
 }
 
 // App holds isolated per-application reactive scheduling and lifecycle phase state.
+func phaseAllowsImmediateFlush(p framePhase) bool {
+	return p == phaseIdle || p == phaseDraining
+}
+
 type App struct {
 	thread         threadGuard //nolint:unused // read under ambi_dev or race build tags.
 	phase          framePhase
+	verifyCtx      *verifyReadContext
 	notifySeq      uint64
 	batchDepth     int
 	postScheduled  bool
@@ -177,15 +182,51 @@ func newApp() *App {
 	return a
 }
 
+func (a *App) isVerifyReadOnly() bool {
+	return a != nil && (a.phase == phaseVerifyReadOnly || a.verifyCtx != nil)
+}
+
+func (a *App) verifyCtxForReadOnly() *verifyReadContext {
+	if a == nil {
+		return nil
+	}
+	if a.verifyCtx != nil {
+		return a.verifyCtx
+	}
+	return &verifyReadContext{app: a}
+}
+
 func (a *App) withPhase(p framePhase, fn func()) {
 	if a == nil {
 		fn()
 		return
 	}
-	prev := a.phase
+	prevPhase := a.phase
+	prevVRC := a.verifyCtx
 	a.phase = p
-	defer func() { a.phase = prev }()
+	if p == phaseVerifyReadOnly && a.verifyCtx == nil {
+		a.verifyCtx = &verifyReadContext{app: a}
+	}
+	completed := false
+	defer func() {
+		a.phase = prevPhase
+		a.verifyCtx = prevVRC
+		if a.batchDepth != 0 || !phaseAllowsImmediateFlush(a.phase) {
+			return
+		}
+		if completed {
+			if len(a.pendingSel) > 0 || len(a.pendingEffects) > 0 || len(a.postQueue) > 0 {
+				a.flushAfterBatch()
+			}
+			return
+		}
+		// During panic unwinding, skip user Selector callbacks but keep queued work scheduled.
+		if len(a.pendingEffects) > 0 || len(a.postQueue) > 0 {
+			a.schedulePost()
+		}
+	}()
 	fn()
+	completed = true
 }
 
 // Batch defers reactive selector reconciliations and Effect microtask scheduling
@@ -202,7 +243,7 @@ func (a *App) Batch(fn func()) {
 	a.batchDepth++
 	defer func() {
 		a.batchDepth--
-		if a.batchDepth == 0 {
+		if a.batchDepth == 0 && phaseAllowsImmediateFlush(a.phase) {
 			a.flushAfterBatch()
 		}
 	}()
@@ -216,19 +257,14 @@ func (a *App) flushAfterBatch() {
 		a.pendingSel = nil
 	}
 	defer func() {
+		pass.drainEffectsToApp()
 		pass.clearQueued()
 		if len(a.pendingEffects) > 0 || len(a.postQueue) > 0 {
 			a.schedulePost()
 		}
 	}()
 	pass.flushSelectors()
-	if len(pass.effects) > 0 {
-		for _, eff := range pass.effects {
-			eff.queued = false
-			a.enqueueEffect(eff)
-		}
-		pass.effects = nil
-	}
+	pass.drainEffectsToApp()
 }
 
 func (a *App) enqueueEffect(eff *effectNode) {
@@ -240,7 +276,7 @@ func (a *App) enqueueEffect(eff *effectNode) {
 }
 
 func (a *App) schedulePost() {
-	if a == nil || a.draining {
+	if a == nil || a.draining || a.batchDepth > 0 || !phaseAllowsImmediateFlush(a.phase) {
 		return
 	}
 	a.postScheduled = true
@@ -256,7 +292,7 @@ func (a *App) post(fn func()) bool {
 		return false
 	}
 	a.postQueue = append(a.postQueue, fn)
-	if a.batchDepth == 0 {
+	if a.batchDepth == 0 && phaseAllowsImmediateFlush(a.phase) {
 		a.schedulePost()
 	}
 	return true
@@ -396,11 +432,10 @@ func (cx *Cx) frameTime() time.Time {
 	return cx.now
 }
 
-func (cx *Cx) stillMoving() bool {
-	if cx == nil {
-		return false
+func (cx *Cx) stillMoving() {
+	if cx != nil {
+		cx.moving = true
 	}
-	return cx.moving
 }
 
 func (cx *Cx) registerScopeResource(r scopedLifecycle) {
@@ -432,7 +467,6 @@ type verifyReadContext struct {
 	app    *App
 	env    *envScope
 	now    time.Time
-	moving bool
 	checks map[depNode]any
 }
 
@@ -457,12 +491,7 @@ func (v *verifyReadContext) frameTime() time.Time {
 	return v.now
 }
 
-func (v *verifyReadContext) stillMoving() bool {
-	if v == nil {
-		return false
-	}
-	return v.moving
-}
+func (v *verifyReadContext) stillMoving() {}
 
 // readRecorder deduplicates reactive dependencies collected during one evaluation.
 type readRecorder struct {
@@ -510,8 +539,9 @@ type computedContext struct {
 	app         *App
 	capturedApp *App
 	readOnly    bool
-	roValue     any
 	verifyCtx   *verifyReadContext
+	sink        *notifyPass
+	peekOp      string
 	recorder    readRecorder
 	phasePushed bool
 	prevPhase   framePhase
@@ -536,18 +566,36 @@ func (c *computedContext) captureApp(target *App, op string) {
 		return
 	}
 	target.checkUIThread(op)
-	if target.phase == phaseVerifyReadOnly {
-		c.readOnly = true
+	if target.isVerifyReadOnly() {
 		c.capturedApp = target
-		if c.verifyCtx == nil {
-			c.verifyCtx = &verifyReadContext{app: target}
-		}
+		c.enterVerifyReadOnly(target.verifyCtxForReadOnly())
 		return
+	}
+	if c.peekOp != "" {
+		checkPeekAllowed(target, c.peekOp)
 	}
 	c.capturedApp = target
 	c.prevPhase = target.phase
 	target.phase = phaseComputed
 	c.phasePushed = true
+}
+
+func (c *computedContext) enterVerifyReadOnly(vrc *verifyReadContext) {
+	if c == nil {
+		return
+	}
+	c.readOnly = true
+	if c.verifyCtx == nil {
+		if vrc != nil {
+			c.verifyCtx = vrc
+		} else {
+			c.verifyCtx = &verifyReadContext{app: c.effectiveApp()}
+		}
+	}
+	if c.capturedApp != nil && c.verifyCtx.app == nil {
+		c.verifyCtx.app = c.capturedApp
+	}
+	c.restorePhase()
 }
 
 func (c *computedContext) restorePhase() {
@@ -562,6 +610,36 @@ func (c *computedContext) recordRead(dep depNode) {
 		return
 	}
 	c.recorder.record(dep)
+}
+
+func readSourceDep(rc ReadContext, dep depNode, op string) {
+	owner := dep.depOwner()
+	app, vrc, track, isNil := inspectReadContext(rc)
+	if isNil {
+		checkPeekAllowed(owner, op)
+		return
+	}
+	if vrc != nil {
+		checkOwnerMatch(owner, app, op)
+		return
+	}
+	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
+		if owner != nil {
+			cc.captureApp(owner, op)
+		}
+		if !cc.readOnly {
+			cc.recordRead(dep)
+		}
+		return
+	}
+	if track && app != nil {
+		dep.depBind(app, op)
+	} else {
+		checkOwnerMatch(owner, app, op)
+	}
+	if track {
+		rc.recordRead(dep)
+	}
 }
 
 func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track, isNil bool) {
@@ -584,6 +662,9 @@ func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track
 	case *Cx:
 		if ctx == nil {
 			return nil, nil, false, true
+		}
+		if ctx.app.isVerifyReadOnly() {
+			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false
 		}
 		return ctx.app, nil, true, false
 	default:

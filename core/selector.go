@@ -1,0 +1,541 @@
+package core
+
+import (
+	"math"
+	"reflect"
+)
+
+type selectorCore struct {
+	core        computedCore
+	queued      bool
+	activeSubs  int
+	reconcileFn func(pass *notifyPass)
+}
+
+func (s *selectorCore) onInvalidate(pass *notifyPass, dirty bool) {
+	prev := s.core.state
+	if dirty {
+		s.core.state = computedDirty
+	} else if prev == computedClean {
+		s.core.state = computedCheck
+	}
+	// Only skip re-enqueue when this selector is already queued; a previous
+	// panic or depth-limit abort may leave state == computedDirty with queued == false.
+	if s.queued && (prev == computedDirty || (!dirty && prev == computedCheck)) {
+		return
+	}
+	pass.addSelector(s)
+}
+
+func (s *selectorCore) reconcileAndNotify(pass *notifyPass) {
+	if s.reconcileFn != nil {
+		s.reconcileFn(pass)
+	}
+}
+
+type selectorKeyNode[K comparable] struct {
+	parent   *Selector[K]
+	key      K
+	special  bool
+	attached bool
+	subs     subList
+	next     *selectorKeyNode[K]
+}
+
+func (n *selectorKeyNode[K]) depOwner() *App { return n.parent.sel.core.ownerApp }
+
+func (n *selectorKeyNode[K]) depValidateOwner(app *App, op string, seen map[depNode]struct{}) {
+	n.parent.sel.core.depValidateOwner(app, op, seen)
+}
+
+func (n *selectorKeyNode[K]) depAssignOwner(app *App, seen map[depNode]struct{}) {
+	n.parent.sel.core.depAssignOwner(app, seen)
+}
+
+func (n *selectorKeyNode[K]) depBind(app *App, op string) {
+	n.parent.sel.core.depBind(app, op)
+}
+
+// depVersion is stateless: 1 when the selector currently matches key, 0 otherwise.
+func (n *selectorKeyNode[K]) depVersion() uint64 {
+	if n.parent.sel.core.hasValue && equalWithKind(n.parent.cmp, n.parent.activeKey, n.key) {
+		return 1
+	}
+	return 0
+}
+
+func (n *selectorKeyNode[K]) depIsStale() bool {
+	c := &n.parent.sel.core
+	return c.state != computedClean || !c.hasValue
+}
+
+func (n *selectorKeyNode[K]) depPull(sink *notifyPass) {
+	_, _ = n.parent.pull(sink, "")
+}
+
+func (n *selectorKeyNode[K]) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
+	if equalWithKind(n.parent.cmp, n.parent.evalReadOnly(vrc), n.key) {
+		return 1
+	}
+	return 0
+}
+
+func (n *selectorKeyNode[K]) depSubscribe(sub subscriber) {
+	wasEmpty := n.subs.len() == 0
+	n.subs.add(sub)
+	if wasEmpty && n.subs.len() == 1 {
+		n.parent.attachBucket(n)
+	}
+}
+
+func (n *selectorKeyNode[K]) depUnsubscribe(sub subscriber) {
+	wasNonEmpty := n.subs.len() > 0
+	n.subs.remove(sub)
+	if wasNonEmpty && n.subs.len() == 0 {
+		n.parent.detachBucket(n)
+	}
+}
+
+// Selector projects a single active key with O(1) fanout across keyed Is(rc, key) readers.
+// Keys are guarded by 5-tier cmpKind so NaN never leaks map slots and uncomparable
+// dynamic interface keys never panic.
+type Selector[K comparable] struct {
+	sel            selectorCore
+	sourceFn       func(rc ReadContext) K
+	normFn         func(rc ReadContext) K
+	equal          func(a, b K) bool
+	cmp            cmpKind
+	activeKey      K
+	broadcastKey   K
+	hasBroadcast   bool
+	buckets        map[K]*selectorKeyNode[K]
+	nanBucket      *selectorKeyNode[K]
+	specialBuckets []*selectorKeyNode[K]
+}
+
+// NewSelector creates a Selector driven by source. Panics if source is nil.
+func NewSelector[K comparable](source func(rc ReadContext) K) *Selector[K] {
+	if source == nil {
+		panic("core: NewSelector requires a non-nil source function")
+	}
+	cmp := classifyCmpKind[K]()
+	s := &Selector[K]{
+		sourceFn: source,
+		cmp:      cmp,
+	}
+	s.equal = func(a, b K) bool { return equalWithKind(s.cmp, a, b) }
+	s.normFn = func(rc ReadContext) K { return s.normalizeKey(s.sourceFn(rc)) }
+	s.sel.core.selfSub = &s.sel
+	s.sel.core.pullFn = func(sink *notifyPass) {
+		_, _ = s.pull(sink, "")
+	}
+	s.sel.reconcileFn = func(pass *notifyPass) {
+		if s.sel.activeSubs == 0 {
+			return
+		}
+		_, _ = s.pull(pass, "")
+	}
+	return s
+}
+
+func (s *Selector[K]) normalizeKey(key K) K {
+	switch s.cmp {
+	case cmpFloat32, cmpFloat64:
+		var zero K
+		if key == zero {
+			return zero
+		}
+		return key
+	case cmpComplex64:
+		if c, ok := any(key).(complex64); ok {
+			if res, ok := any(complex(normalizeZeroFloat32(real(c)), normalizeZeroFloat32(imag(c)))).(K); ok {
+				return res
+			}
+		}
+		return normalizeNamedComplex(key, true)
+	case cmpComplex128:
+		if c, ok := any(key).(complex128); ok {
+			if res, ok := any(complex(normalizeZeroFloat64(real(c)), normalizeZeroFloat64(imag(c)))).(K); ok {
+				return res
+			}
+		}
+		return normalizeNamedComplex(key, false)
+	default:
+		return key
+	}
+}
+
+func normalizeNamedComplex[K comparable](key K, is32 bool) K {
+	rv := reflect.ValueOf(key)
+	c := rv.Complex()
+	negRe := real(c) == 0 && math.Signbit(real(c))
+	negIm := imag(c) == 0 && math.Signbit(imag(c))
+	if !negRe && !negIm {
+		return key
+	}
+	re, im := normalizeZeroFloat64(real(c)), normalizeZeroFloat64(imag(c))
+	if is32 {
+		re = float64(normalizeZeroFloat32(float32(re)))
+		im = float64(normalizeZeroFloat32(float32(im)))
+	}
+	dst := reflect.New(rv.Type()).Elem()
+	dst.SetComplex(complex(re, im))
+	if out, ok := reflect.TypeAssert[K](dst); ok {
+		return out
+	}
+	return key
+}
+
+func (s *Selector[K]) classifyKeyBucket(key K) (normalized K, isNaN bool, uncomparable bool) {
+	if s.cmp == cmpDirect {
+		return key, false, false
+	}
+	return s.classifyKeyBucketSlow(key)
+}
+
+func (s *Selector[K]) classifyKeyBucketSlow(key K) (normalized K, isNaN bool, uncomparable bool) {
+	normalized = s.normalizeKey(key)
+	switch s.cmp {
+	case cmpFloat32, cmpFloat64, cmpComplex64, cmpComplex128, cmpCompositeFloat:
+		return normalized, containsNaNComparable(normalized), false
+	case cmpInterface:
+		isNaN, uncomp := classifyInterfaceKey(normalized)
+		return normalized, isNaN, uncomp
+	default:
+		return normalized, false, false
+	}
+}
+
+func classifyInterfaceKey[K comparable](key K) (isNaN bool, uncomparable bool) {
+	rv := reflect.ValueOf(&key).Elem()
+	if !valueDynamicallyComparable(rv) {
+		return false, true
+	}
+	return valueContainsNaN(rv), false
+}
+
+func (s *Selector[K]) evalReadOnly(vrc *verifyReadContext) K {
+	return evalReadOnlyWithCache(&s.sel.core, vrc, "core: cycle detected in Selector evaluation", s.normFn)
+}
+
+func (s *Selector[K]) pull(sink *notifyPass, peekOp string) (K, *verifyReadContext) {
+	if s.sel.core.evaluating {
+		panic("core: cycle detected in Selector evaluation")
+	}
+	if s.sel.core.ownerApp != nil && s.sel.core.ownerApp.isVerifyReadOnly() {
+		vrc := s.sel.core.ownerApp.verifyCtxForReadOnly()
+		return s.evalReadOnly(vrc), vrc
+	}
+	if s.sel.core.ownerApp == nil && len(s.sel.core.deps) > 0 {
+		if roApp := findVerifyReadOnlyApp(s.sel.core.deps, nil); roApp != nil {
+			vrc := roApp.verifyCtxForReadOnly()
+			return s.evalReadOnly(vrc), vrc
+		}
+	}
+	var val K
+	var roVrc *verifyReadContext
+	switch {
+	case !s.sel.core.hasValue || s.sel.core.state == computedDirty:
+		val, roVrc = evalComputed(&s.sel.core, &s.activeKey, s.equal, s.normFn, sink, peekOp)
+	case s.sel.core.state == computedClean && s.sel.core.active:
+		val = s.activeKey
+	case s.sel.core.depsChanged(sink):
+		val, roVrc = evalComputed(&s.sel.core, &s.activeKey, s.equal, s.normFn, sink, peekOp)
+	default:
+		s.sel.core.state = computedClean
+		val = s.activeKey
+	}
+	if roVrc != nil {
+		return val, roVrc
+	}
+	s.publishActiveKey(sink)
+	return val, nil
+}
+
+// publishActiveKey advances broadcastKey unconditionally when activeSubs > 0 and notifies
+// affected buckets with Check semantics into sink without running synchronous flushes.
+func (s *Selector[K]) publishActiveKey(sink *notifyPass) {
+	if s.sel.activeSubs == 0 || !s.hasBroadcast {
+		s.broadcastKey = s.activeKey
+		s.hasBroadcast = true
+		return
+	}
+	if equalWithKind(s.cmp, s.broadcastKey, s.activeKey) {
+		return
+	}
+	oldKey := s.broadcastKey
+	newKey := s.activeKey
+	s.broadcastKey = newKey
+	if sink.id == 0 {
+		sink.init(s.sel.core.ownerApp)
+	}
+	s.notifyBucketForKey(sink, oldKey)
+	s.notifyBucketForKey(sink, newKey)
+}
+
+func (s *Selector[K]) notifyBucketForKey(pass *notifyPass, key K) {
+	norm, isNaN, uncomp := s.classifyKeyBucket(key)
+	if uncomp {
+		return
+	}
+	var stackBuf [4]*selectorKeyNode[K]
+	snap := stackBuf[:0]
+	if !isNaN {
+		for b := s.buckets[norm]; b != nil; b = b.next {
+			snap = append(snap, b)
+		}
+	} else if s.isScalarFloat() {
+		for b := s.nanBucket; b != nil; b = b.next {
+			snap = append(snap, b)
+		}
+	} else {
+		for _, b := range s.specialBuckets {
+			if equalWithKind(s.cmp, b.key, norm) {
+				snap = append(snap, b)
+			}
+		}
+	}
+	for _, b := range snap {
+		if !b.attached {
+			continue
+		}
+		// Always emit Check semantics so reverted Batch keys keep Effects clean.
+		b.subs.notify(pass, false)
+	}
+}
+
+func (s *Selector[K]) lookupBucketNormalized(norm K, isNaN bool) *selectorKeyNode[K] {
+	if !isNaN {
+		return s.buckets[norm]
+	}
+	if s.isScalarFloat() {
+		return s.nanBucket
+	}
+	for _, b := range s.specialBuckets {
+		if equalWithKind(s.cmp, b.key, norm) {
+			return b
+		}
+	}
+	return nil
+}
+
+func (s *Selector[K]) isScalarFloat() bool {
+	return s.cmp == cmpFloat32 || s.cmp == cmpFloat64
+}
+
+func (s *Selector[K]) getOrCreateBucketNormalized(norm K, isNaN bool) *selectorKeyNode[K] {
+	if b := s.lookupBucketNormalized(norm, isNaN); b != nil {
+		return b
+	}
+	return &selectorKeyNode[K]{
+		parent:  s,
+		key:     norm,
+		special: isNaN,
+	}
+}
+
+func (s *Selector[K]) attachBucket(b *selectorKeyNode[K]) {
+	if b.attached {
+		return
+	}
+	b.attached = true
+	wasZero := s.sel.activeSubs == 0
+	s.sel.activeSubs++
+	if !b.special {
+		if s.buckets == nil {
+			s.buckets = make(map[K]*selectorKeyNode[K])
+		}
+		b.next = s.buckets[b.key]
+		s.buckets[b.key] = b
+	} else if s.isScalarFloat() {
+		b.next = s.nanBucket
+		s.nanBucket = b
+	} else {
+		s.specialBuckets = append(s.specialBuckets, b)
+	}
+	if wasZero {
+		s.sel.core.active = true
+		if s.sel.core.hasValue {
+			s.broadcastKey = s.activeKey
+			s.hasBroadcast = true
+		}
+		for _, rec := range s.sel.core.deps {
+			rec.dep.depSubscribe(&s.sel)
+			if (rec.dep.depVersion() != rec.version || rec.dep.depIsStale()) && s.sel.core.state == computedClean {
+				s.sel.core.state = computedCheck
+			}
+		}
+	}
+}
+
+func unlinkBucket[K comparable](head, target *selectorKeyNode[K]) *selectorKeyNode[K] {
+	if head == target {
+		next := head.next
+		head.next = nil
+		return next
+	}
+	for cur := head; cur != nil && cur.next != nil; cur = cur.next {
+		if cur.next == target {
+			cur.next = target.next
+			target.next = nil
+			return head
+		}
+	}
+	return head
+}
+
+func (s *Selector[K]) detachBucket(b *selectorKeyNode[K]) {
+	if !b.attached {
+		return
+	}
+	b.attached = false
+	if !b.special {
+		if head := s.buckets[b.key]; head != nil {
+			if next := unlinkBucket(head, b); next == nil {
+				delete(s.buckets, b.key)
+			} else {
+				s.buckets[b.key] = next
+			}
+		}
+	} else if s.isScalarFloat() {
+		if s.nanBucket != nil {
+			s.nanBucket = unlinkBucket(s.nanBucket, b)
+		}
+	} else {
+		for i, cur := range s.specialBuckets {
+			if cur != b {
+				continue
+			}
+			last := len(s.specialBuckets) - 1
+			s.specialBuckets[i] = s.specialBuckets[last]
+			s.specialBuckets[last] = nil
+			s.specialBuckets = s.specialBuckets[:last]
+			break
+		}
+	}
+	if s.sel.activeSubs > 0 {
+		s.sel.activeSubs--
+	}
+	if s.sel.activeSubs == 0 && s.sel.core.active {
+		s.sel.core.active = false
+		for _, rec := range s.sel.core.deps {
+			rec.dep.depUnsubscribe(&s.sel)
+		}
+	}
+}
+
+// Is reports whether the selector's current key equals key and subscribes rc only
+// to transitions affecting key. Uncomparable dynamic keys return false without panicking.
+func (s *Selector[K]) Is(rc ReadContext, key K) bool {
+	if s == nil {
+		return false
+	}
+	app, vrc, track, isNil := inspectReadContext(rc)
+	if isNil {
+		return s.isUntracked(key)
+	}
+	if vrc != nil {
+		checkOwnerMatch(s.sel.core.ownerApp, app, "Selector.Is")
+		norm, _, uncomp := s.classifyKeyBucket(key)
+		if uncomp {
+			return false
+		}
+		return equalWithKind(s.cmp, s.evalReadOnly(vrc), norm)
+	}
+	cc, isCC := rc.(*computedContext)
+	if isCC && cc.app == nil {
+		return s.isFromUnboundComputed(cc, key)
+	}
+	if track && app != nil {
+		s.sel.core.depBind(app, "Selector.Is")
+	} else {
+		checkOwnerMatch(s.sel.core.ownerApp, app, "Selector.Is")
+	}
+	norm, isNaN, uncomp := s.classifyKeyBucket(key)
+	if uncomp {
+		return false
+	}
+	if isCC {
+		val, roVrc := s.pull(cc.sink, cc.peekOp)
+		if roVrc != nil {
+			cc.enterVerifyReadOnly(roVrc)
+			return equalWithKind(s.cmp, val, norm)
+		}
+		match := equalWithKind(s.cmp, val, norm)
+		if !cc.readOnly {
+			if bucket := s.getOrCreateBucketNormalized(norm, isNaN); bucket != nil {
+				cc.recordRead(bucket)
+			}
+		}
+		return match
+	}
+	var val K
+	if s.sel.core.state == computedClean && s.sel.core.active && s.sel.core.hasValue && !s.sel.core.evaluating &&
+		(s.sel.core.ownerApp == nil || !s.sel.core.ownerApp.isVerifyReadOnly()) &&
+		s.hasBroadcast && equalWithKind(s.cmp, s.broadcastKey, s.activeKey) {
+		val = s.activeKey
+	} else {
+		var localSink notifyPass
+		val, _ = s.pull(&localSink, "")
+		if localSink.hasPending() {
+			localSink.flush()
+		}
+	}
+	match := equalWithKind(s.cmp, val, norm)
+	if track {
+		if bucket := s.getOrCreateBucketNormalized(norm, isNaN); bucket != nil {
+			rc.recordRead(bucket)
+		}
+	}
+	return match
+}
+
+func (s *Selector[K]) isUntracked(key K) bool {
+	checkPeekAllowed(s.sel.core.ownerApp, "Selector.Is(nil)")
+	norm, _, uncomp := s.classifyKeyBucket(key)
+	if uncomp {
+		return false
+	}
+	if s.sel.core.ownerApp != nil && s.sel.core.ownerApp.isVerifyReadOnly() {
+		return equalWithKind(s.cmp, s.evalReadOnly(s.sel.core.ownerApp.verifyCtxForReadOnly()), norm)
+	}
+	if s.sel.core.state == computedClean && s.sel.core.active && s.sel.core.hasValue && !s.sel.core.evaluating &&
+		s.hasBroadcast && equalWithKind(s.cmp, s.broadcastKey, s.activeKey) {
+		return equalWithKind(s.cmp, s.activeKey, norm)
+	}
+	var localSink notifyPass
+	val, _ := s.pull(&localSink, "Selector.Is(nil)")
+	if localSink.hasPending() {
+		localSink.flush()
+	}
+	return equalWithKind(s.cmp, val, norm)
+}
+
+func (s *Selector[K]) isFromUnboundComputed(cc *computedContext, key K) bool {
+	if s.sel.core.ownerApp != nil {
+		cc.captureApp(s.sel.core.ownerApp, "Selector.Is")
+	}
+	norm, isNaN, uncomp := s.classifyKeyBucket(key)
+	if uncomp {
+		return false
+	}
+	if cc.readOnly {
+		return equalWithKind(s.cmp, s.evalReadOnly(cc.verifyCtx), norm)
+	}
+	val, roVrc := s.pull(cc.sink, cc.peekOp)
+	if roVrc != nil {
+		cc.enterVerifyReadOnly(roVrc)
+		return equalWithKind(s.cmp, val, norm)
+	}
+	if s.sel.core.ownerApp != nil {
+		cc.captureApp(s.sel.core.ownerApp, "Selector.Is")
+		if cc.readOnly {
+			return equalWithKind(s.cmp, s.evalReadOnly(cc.verifyCtx), norm)
+		}
+	}
+	match := equalWithKind(s.cmp, val, norm)
+	if bucket := s.getOrCreateBucketNormalized(norm, isNaN); bucket != nil {
+		cc.recordRead(bucket)
+	}
+	return match
+}

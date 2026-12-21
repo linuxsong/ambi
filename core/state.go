@@ -165,14 +165,46 @@ type notifyPass struct {
 }
 
 func newNotifyPass(app *App) notifyPass {
-	var id uint64
+	var p notifyPass
+	p.init(app)
+	return p
+}
+
+func (p *notifyPass) init(app *App) {
+	p.app = app
 	if app != nil {
 		app.notifySeq++
-		id = app.notifySeq
-	} else {
-		id = orphanNotifySeq.Add(1)
+		p.id = app.notifySeq
+		return
 	}
-	return notifyPass{app: app, id: id}
+	// Reserve the high bit for orphan graphs so pass IDs never collide with an App's notifySeq.
+	p.id = (uint64(1) << 63) | orphanNotifySeq.Add(1)
+}
+
+func (p *notifyPass) hasPending() bool {
+	return p != nil && (p.selCount > 0 || len(p.selectors) > 0 || len(p.effects) > 0)
+}
+
+func (p *notifyPass) drainEffectsToApp() {
+	if p.app == nil || len(p.effects) == 0 {
+		return
+	}
+	for _, eff := range p.effects {
+		eff.queued = false
+		p.app.enqueueEffect(eff)
+	}
+	p.effects = nil
+}
+
+func (p *notifyPass) parkSelectorsOnApp() {
+	for {
+		sel, ok := p.popSelector()
+		if !ok {
+			return
+		}
+		sel.queued = true
+		p.app.pendingSel = append(p.app.pendingSel, sel)
+	}
 }
 
 func (p *notifyPass) addSelector(sel *selectorCore) {
@@ -258,33 +290,21 @@ func (p *notifyPass) flushSelectors() {
 }
 
 func (p *notifyPass) flush() {
-	defer p.clearQueued()
-	if p.app != nil && p.app.batchDepth > 0 {
-		for {
-			sel, ok := p.popSelector()
-			if !ok {
-				break
-			}
-			sel.queued = true
-			p.app.pendingSel = append(p.app.pendingSel, sel)
+	defer func() {
+		p.drainEffectsToApp()
+		p.clearQueued()
+		if p.app != nil && p.app.batchDepth == 0 && phaseAllowsImmediateFlush(p.app.phase) &&
+			(len(p.app.pendingEffects) > 0 || len(p.app.postQueue) > 0) {
+			p.app.schedulePost()
 		}
-		for _, eff := range p.effects {
-			eff.queued = false
-			p.app.enqueueEffect(eff)
-		}
-		p.effects = nil
+	}()
+	if p.app != nil && (p.app.batchDepth > 0 || !phaseAllowsImmediateFlush(p.app.phase)) {
+		p.parkSelectorsOnApp()
+		p.drainEffectsToApp()
 		return
 	}
 	p.flushSelectors()
-	if p.app == nil || len(p.effects) == 0 {
-		return
-	}
-	for _, eff := range p.effects {
-		eff.queued = false
-		p.app.enqueueEffect(eff)
-	}
-	p.effects = nil
-	p.app.schedulePost()
+	p.drainEffectsToApp()
 }
 
 type sourceCore struct {
@@ -313,7 +333,7 @@ func (s *sourceCore) depVersion() uint64 { return s.version }
 
 func (s *sourceCore) depIsStale() bool { return false }
 
-func (s *sourceCore) depPull() {}
+func (s *sourceCore) depPull(*notifyPass) {}
 
 func (s *sourceCore) depPeekVersionReadOnly(*verifyReadContext) uint64 { return s.version }
 
@@ -358,31 +378,7 @@ func (s *State[T]) Get(rc ReadContext) T {
 		var zero T
 		return zero
 	}
-	app, vrc, track, isNil := inspectReadContext(rc)
-	if isNil {
-		return s.Peek()
-	}
-	if vrc != nil {
-		checkOwnerMatch(s.src.ownerApp, app, "State.Get")
-		return s.value
-	}
-	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
-		if s.src.ownerApp != nil {
-			cc.captureApp(s.src.ownerApp, "State.Get")
-		}
-		if !cc.readOnly {
-			cc.recordRead(&s.src)
-		}
-		return s.value
-	}
-	if track && app != nil {
-		bindOwnerApp(&s.src.ownerApp, app, "State.Get")
-	} else {
-		checkOwnerMatch(s.src.ownerApp, app, "State.Get")
-	}
-	if track {
-		rc.recordRead(&s.src)
-	}
+	readSourceDep(rc, &s.src, "State.Get")
 	return s.value
 }
 
@@ -456,31 +452,7 @@ func (s *CustomState[T]) Get(rc ReadContext) T {
 		var zero T
 		return zero
 	}
-	app, vrc, track, isNil := inspectReadContext(rc)
-	if isNil {
-		return s.Peek()
-	}
-	if vrc != nil {
-		checkOwnerMatch(s.src.ownerApp, app, "CustomState.Get")
-		return s.value
-	}
-	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
-		if s.src.ownerApp != nil {
-			cc.captureApp(s.src.ownerApp, "CustomState.Get")
-		}
-		if !cc.readOnly {
-			cc.recordRead(&s.src)
-		}
-		return s.value
-	}
-	if track && app != nil {
-		bindOwnerApp(&s.src.ownerApp, app, "CustomState.Get")
-	} else {
-		checkOwnerMatch(s.src.ownerApp, app, "CustomState.Get")
-	}
-	if track {
-		rc.recordRead(&s.src)
-	}
+	readSourceDep(rc, &s.src, "CustomState.Get")
 	return s.value
 }
 

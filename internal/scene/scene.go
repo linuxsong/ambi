@@ -923,7 +923,7 @@ func (s *Scene) ActiveMaskDepth() int {
 }
 
 func (s *Scene) clippedOut(r Rect) bool {
-	if s.unbounded && len(s.clipStack) == 0 {
+	if s.unbounded {
 		return false
 	}
 	return r.Intersect(s.current().Rect).Empty()
@@ -1241,7 +1241,7 @@ func (s *Scene) pushLayer(l Layer, lt *LayerTransform) {
 	m, t := s.position(), s.Transform()
 	l.Origin = t.Apply(l.Origin)
 	switch {
-	case s.unbounded && len(s.clipStack) == 0:
+	case s.unbounded:
 		if lt != nil {
 			s.LayerTransforms = append(s.LayerTransforms, *lt)
 			l.TransformPlusOne = uint32(len(s.LayerTransforms))
@@ -1316,7 +1316,7 @@ func (s *Scene) popOneLayer(elide bool) {
 		// An empty segment layer stays, showing nothing, so that marks
 		// taken inside it stay valid as below MaxClipMaskDepth.
 		l.Bounds = Rect{}
-	case !l.segment:
+	case !l.segment && !s.unbounded:
 		l.Bounds = l.Bounds.Intersect(s.drawnExtent(o.mark.pos.cmds + 1))
 	}
 	s.layerRanges[o.mark.pos.layers].end = len(s.Cmds)
@@ -1950,6 +1950,9 @@ func posOrdered(from, to Pos) bool {
 
 func (s *Scene) extractStartClip(from Pos) (Clip, bool) {
 	full := Clip{Rect: Rect{W: float32(s.Width), H: float32(s.Height)}, MaskIndex: -1}
+	if s.extractedOuterMaskPlusOne != 0 {
+		full.MaskIndex = int32(s.extractedOuterMaskPlusOne - 1)
+	}
 	if from.cmds == 0 {
 		return full, true
 	}
@@ -2131,8 +2134,10 @@ func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, opts c
 		s.copyMaskMap[srcIdx] = copyMaskSlot{epoch: copyEpoch, dstIdx: dstIdx, base: curBase}
 		return dstIdx
 	}
-	if opts.extract && opts.outerMask >= 0 && int(opts.outerMask) < maskEnd && hasMaskedClip {
-		s.extractedOuterMaskPlusOne = uint32(mapMask(opts.outerMask, -1) + 1)
+	if opts.extract && hasMaskedClip {
+		if mappedOuter := premapExtractMasks(src, cmds, clips, first, from, opts.outerMask, maskEnd, mapMask); mappedOuter >= 0 {
+			s.extractedOuterMaskPlusOne = uint32(mappedOuter + 1)
+		}
 	}
 	var hasPendingClip bool
 	var pendingClip Clip
@@ -2157,7 +2162,7 @@ func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, opts c
 		// Inside a copied layer the layer's bounds are the base.
 		cl := pendingClip
 		cl.Rect = move(cl.Rect)
-		if !s.unbounded || len(s.clipStack) > 0 {
+		if !s.unbounded {
 			cl.Rect = cl.Rect.Intersect(s.current().Rect)
 		}
 		cl.MaskIndex = mapMask(cl.MaskIndex, curBase)
@@ -2269,7 +2274,7 @@ func (s *Scene) copyFrom(src *Scene, from, to Pos, dx, dy, alpha float32, opts c
 			depth++
 			if l.segment {
 				b := l.Bounds
-				if !s.unbounded || len(s.clipStack) > 0 {
+				if !s.unbounded {
 					b = b.Intersect(s.current().Rect)
 				}
 				s.pushSegment(b, false)
@@ -2327,6 +2332,9 @@ func snapshotCopyClips(src *Scene, cmds []Cmd, clips []Clip, first int, from, to
 				clips[i] = src.Clips[c.Start]
 			}
 			if opts.extract && !(first+i < from.cmds && c.Start < from.clips) {
+				if c.Start >= to.clips && first+i != to.cmds-1 {
+					return false, false
+				}
 				if int(clips[i].MaskIndex) >= opts.maxClipMasks {
 					return false, false
 				}
@@ -2341,6 +2349,40 @@ func snapshotCopyClips(src *Scene, cmds []Cmd, clips []Clip, first int, from, to
 		}
 	}
 	return hasMaskedClip, true
+}
+
+func premapExtractMasks(src *Scene, cmds []Cmd, clips []Clip, first int, from Pos, outerMask int32, maskEnd int, mapMask func(int32, int32) int32) int32 {
+	seen := make(map[int32]struct{})
+	addChain := func(idx int32) {
+		for idx >= 0 && int(idx) < maskEnd {
+			if _, ok := seen[idx]; ok {
+				return
+			}
+			seen[idx] = struct{}{}
+			idx = src.ClipMasks[idx].Parent
+		}
+	}
+	addChain(outerMask)
+	for i, c := range cmds {
+		if c.Kind == CmdClip && !(first+i < from.cmds && c.Start < from.clips) {
+			addChain(clips[i].MaskIndex)
+		}
+	}
+	if len(seen) == 0 {
+		return -1
+	}
+	idxs := make([]int32, 0, len(seen))
+	for idx := range seen {
+		idxs = append(idxs, idx)
+	}
+	slices.Sort(idxs)
+	for _, idx := range idxs {
+		mapMask(idx, -1)
+	}
+	if outerMask >= 0 && int(outerMask) < maskEnd {
+		return mapMask(outerMask, -1)
+	}
+	return -1
 }
 
 // popCopiedLayer ends the innermost layer CopyFrom opened and reports whether

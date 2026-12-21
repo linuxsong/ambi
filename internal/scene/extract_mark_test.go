@@ -881,6 +881,139 @@ func TestExtractRangeStackHeapBoundaryAndRewrittenTailClips(t *testing.T) {
 		}
 		assertBalancedLayers(t, ghost)
 	})
+
+	t.Run("nested rotated and transformed layers preserve bounds without double clipping", func(t *testing.T) {
+		var s Scene
+		s.Reset(200, 200, Color{})
+		from := s.Pos()
+		s.PushLayer(Layer{Bounds: Rect{0, 0, 200, 200}, Scale: 1, Opacity: 1})
+		s.PushLayer(Layer{Scale: 1, Rotation: 0.4, Opacity: 1})
+		s.AddQuad(Quad{Bounds: Rect{0, 31, 10, 10}, Fill: Color{R: 1, A: 1}})
+		s.AddQuad(Quad{Bounds: Rect{50, 40, 10, 10}, Fill: Color{G: 1, A: 1}})
+		s.PopLayer()
+		s.PopLayer()
+		to := s.Pos()
+
+		ghost := s.ExtractRange(from, to)
+		var t1, t2 Scene
+		t1.Reset(200, 200, Color{})
+		t2.Reset(200, 200, Color{})
+		t1.CopyFrom(ghost, Pos{}, ghost.Pos(), 0, 0, 1)
+		t2.CopyFrom(&s, from, to, 0, 0, 1)
+		assertScenesEqual(t, &t1, &t2)
+		if len(t1.Quads) != 2 {
+			t.Fatalf("nested rotated layer dropped quad: got %d want 2", len(t1.Quads))
+		}
+
+		// Nested transformed layer with coordinates outside the nominal viewport.
+		var st Scene
+		st.Reset(100, 100, Color{})
+		stFrom := st.Pos()
+		st.PushLayer(Layer{Scale: 0.5, Opacity: 1})
+		st.PushTransformedLayer(
+			Layer{Bounds: Rect{120, 140, 40, 40}, Scale: 1, Opacity: 1},
+			LayerTransform{H: [9]float32{1, 0, 0, 0, 1, 0, 0, 0, 1}},
+		)
+		st.AddQuad(Quad{Bounds: Rect{125, 145, 20, 20}, Fill: Color{B: 1, A: 1}})
+		st.PopLayer()
+		st.PopLayer()
+		stTo := st.Pos()
+
+		stGhost := st.ExtractRange(stFrom, stTo)
+		var tt1, tt2 Scene
+		tt1.Reset(100, 100, Color{})
+		tt2.Reset(100, 100, Color{})
+		tt1.CopyFrom(stGhost, Pos{}, stGhost.Pos(), 0, 0, 1)
+		tt2.CopyFrom(&st, stFrom, stTo, 0, 0, 1)
+		assertScenesEqual(t, &tt1, &tt2)
+		if len(tt1.Quads) != 1 {
+			t.Fatalf("nested transformed layer dropped quad: got %d want 1", len(tt1.Quads))
+		}
+	})
+
+	t.Run("cross-layer mask order preserves CopyInOuterClip stopMask and double extract", func(t *testing.T) {
+		var s Scene
+		s.Reset(300, 300, Color{})
+		s.PushRoundedClip(Rect{0, 0, 260, 260}, UniformRadii(30)) // mask 0 (outer)
+		// Unreferenced sibling mask 1 to verify unused masks are omitted cleanly.
+		s.PushRoundedClip(Rect{5, 5, 100, 100}, UniformRadii(7))
+		s.PopClip()
+		s.PushLayer(Layer{Bounds: Rect{10, 10, 200, 200}, Scale: 1, Opacity: 1})
+		s.PushRoundedClip(Rect{10, 10, 180, 180}, UniformRadii(5)) // mask 2 (independent inner)
+		from := s.Pos()
+		s.AddQuad(Quad{Bounds: Rect{20, 20, 30, 30}, Fill: Color{R: 1, A: 1}})
+		s.PopClip()
+		s.PopLayer()
+		s.AddQuad(Quad{Bounds: Rect{40, 40, 30, 30}, Fill: Color{G: 1, A: 1}}) // back under outer mask 0
+		to := s.Pos()
+		s.PopClip()
+
+		ghost := s.ExtractRange(from, to)
+		if len(ghost.ClipMasks) != 2 {
+			t.Fatalf("ghost ClipMasks = %d, want 2 (outer + inner without unused sibling)", len(ghost.ClipMasks))
+		}
+		if ghost.ClipMasks[0].Radii != UniformRadii(30) || ghost.ClipMasks[1].Radii != UniformRadii(5) {
+			t.Fatalf("ghost ClipMasks lost ascending source order: %+v", ghost.ClipMasks)
+		}
+		for _, outerDepth := range []int{0, 1} {
+			var t1, t2, t3 Scene
+			t1.Reset(300, 300, Color{})
+			t2.Reset(300, 300, Color{})
+			t3.Reset(300, 300, Color{})
+			t1.PushRoundedClip(Rect{0, 0, 280, 280}, UniformRadii(12))
+			t2.PushRoundedClip(Rect{0, 0, 280, 280}, UniformRadii(12))
+			t3.PushRoundedClip(Rect{0, 0, 280, 280}, UniformRadii(12))
+			t1.CopyInOuterClip(ghost, Pos{}, ghost.Pos(), 6, 4, 0.9, outerDepth)
+			t2.CopyInOuterClip(&s, from, to, 6, 4, 0.9, outerDepth)
+			assertScenesEqual(t, &t1, &t2)
+
+			// Re-extracting ghost must stay idempotent and keep extractedOuterMaskPlusOne.
+			ghost2 := ghost.ExtractRange(Pos{}, ghost.Pos())
+			if ghost2.extractedOuterMaskPlusOne != ghost.extractedOuterMaskPlusOne {
+				t.Fatalf("double ExtractRange lost outerMask: got %d want %d", ghost2.extractedOuterMaskPlusOne, ghost.extractedOuterMaskPlusOne)
+			}
+			t3.CopyInOuterClip(ghost2, Pos{}, ghost2.Pos(), 6, 4, 0.9, outerDepth)
+			assertScenesEqual(t, &t3, &t2)
+		}
+
+		// Deep outer chain with cross-layer segment keeps ascending order.
+		var sd Scene
+		sd.Reset(300, 300, Color{})
+		for i := range MaxClipMaskDepth {
+			sd.PushRoundedClip(Rect{float32(i), float32(i), 260, 260}, UniformRadii(4))
+		}
+		sd.PushRoundedClip(Rect{20, 20, 160, 160}, UniformRadii(9)) // opens segment layer, mask 32
+		sdFrom := sd.Pos()
+		sd.AddQuad(Quad{Bounds: Rect{30, 30, 20, 20}, Fill: Color{R: 1, A: 1}})
+		sd.PopClip() // closes segment, returns to mask 31
+		sd.AddQuad(Quad{Bounds: Rect{50, 50, 20, 20}, Fill: Color{B: 1, A: 1}})
+		sdTo := sd.Pos()
+		for range MaxClipMaskDepth {
+			sd.PopClip()
+		}
+		sdGhost := sd.ExtractRange(sdFrom, sdTo)
+		var dt1, dt2 Scene
+		dt1.Reset(300, 300, Color{})
+		dt2.Reset(300, 300, Color{})
+		dt1.CopyInOuterClip(sdGhost, Pos{}, sdGhost.Pos(), 0, 0, 1, 1)
+		dt2.CopyInOuterClip(&sd, sdFrom, sdTo, 0, 0, 1, 1)
+		assertScenesEqual(t, &dt1, &dt2)
+	})
+
+	t.Run("non-trailing CmdClip with Start>=to.clips is rejected", func(t *testing.T) {
+		var s Scene
+		s.Reset(200, 200, Color{})
+		from := s.Pos()
+		s.PushClip(Rect{10, 10, 80, 80})
+		s.AddQuad(Quad{Bounds: Rect{20, 20, 20, 20}, Fill: Color{R: 1, A: 1}})
+		to := s.Pos()
+		to.clips = 0 // malformed: non-trailing CmdClip references clip 0 >= to.clips
+
+		g := s.ExtractRange(from, to)
+		if len(g.Cmds) != 0 || g.Width != 200 || g.Height != 200 {
+			t.Fatalf("expected empty scene for malformed non-trailing to.clips, got %+v", g)
+		}
+	})
 }
 
 func assertScenesEqual(t *testing.T, got, want *Scene) {

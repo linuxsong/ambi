@@ -128,4 +128,8 @@ grep -qE '^--- PASS: TestWaylandCompositorGeometry \(' "$work/sway-test.log" || 
   echo "wayland-sway-test: TestWaylandCompositorGeometry did not report PASS" >&2
   exit 1
 }
-strict_sway_test go test -count 1 -timeout 60s -v -run '^TestLinuxBackendSelection$' ./ui/
+if [[ -d ui ]]; then
+  strict_sway_test go test -count 1 -timeout 60s -v -run '^TestLinuxBackendSelection$' ./ui/
+else
+  echo "wayland-sway-test: skipping ./ui/ TestLinuxBackendSelection (ui/ not present during next transition)"
+fi

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -28,19 +29,77 @@ func TestIconGenUpToDate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, f := range []struct {
-		path string
-		want []byte
+		path     string
+		want     []byte
+		optional bool
 	}{
-		{"../../text/icons_gen.go", out.text},
-		{"../../../ui/icon_gen.go", out.ui},
+		{"../../text/icons_gen.go", out.text, false},
+		{"../../../ui/icon_gen.go", out.ui, true},
 	} {
 		got, err := os.ReadFile(f.path)
 		if err != nil {
+			if f.optional {
+				if _, statErr := os.Stat(filepath.Dir(f.path)); errors.Is(statErr, os.ErrNotExist) {
+					t.Logf("skipping %s check while %s is removed during next transition", f.path, filepath.Dir(f.path))
+					continue
+				}
+			}
 			t.Fatal(err)
 		}
 		if !bytes.Equal(got, f.want) {
 			t.Errorf("%s is out of date; run go generate ./internal/text", f.path)
 		}
+	}
+}
+
+func TestRunSkipsDefaultUIOnlyWhenDirMissing(t *testing.T) {
+	lucideDir, err := filepath.Abs("lucide")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := generate(lucideDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	textDir := filepath.Join(root, "internal", "text")
+	if err := os.MkdirAll(textDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	textPath := filepath.Join(textDir, "icons_gen.go")
+	if err := os.WriteFile(textPath, want.text, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(textDir)
+
+	// 1. Default -ui with missing ../../ui skips UI check/write while keeping icons_gen.go verified.
+	if err := run(lucideDir, "icons_gen.go", defaultUIOut, false, true); err != nil {
+		t.Fatalf("default missing ui/ dir should skip check: %v", err)
+	}
+	if err := run(lucideDir, "icons_gen.go", defaultUIOut, false, false); err != nil {
+		t.Fatalf("default missing ui/ dir should skip write: %v", err)
+	}
+
+	// 2. Explicit -ui pointing to a missing dir must fail strictly even if it equals defaultUIOut.
+	if err := run(lucideDir, "icons_gen.go", defaultUIOut, true, true); err == nil {
+		t.Fatal("explicit -ui with missing dir must fail check")
+	}
+
+	// 3. Default -ui when ../../ui exists but icon_gen.go is missing must fail -check.
+	uiDir := filepath.Join(root, "ui")
+	if err := os.MkdirAll(uiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(lucideDir, "icons_gen.go", defaultUIOut, false, true); err == nil {
+		t.Fatal("existing ui/ dir with missing icon_gen.go must fail check")
+	}
+	// Writing succeeds once ui/ exists and subsequent -check passes.
+	if err := run(lucideDir, "icons_gen.go", defaultUIOut, false, false); err != nil {
+		t.Fatalf("write with existing ui/ dir failed: %v", err)
+	}
+	if err := run(lucideDir, "icons_gen.go", defaultUIOut, false, true); err != nil {
+		t.Fatalf("check after write with existing ui/ dir failed: %v", err)
 	}
 }
 

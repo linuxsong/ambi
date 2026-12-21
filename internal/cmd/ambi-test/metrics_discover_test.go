@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"go/build/constraint"
 	"os"
@@ -275,21 +276,26 @@ func TestDiscoverMetricsTestsRepoPackages(t *testing.T) {
 	// Verify discovery finds actual ambi_metrics tests in the real repo packages
 	// without executing `go test` during discovery.
 	repoRoot := filepath.Join("..", "..", "..")
-	uiTests, err := DiscoverMetricsTests(filepath.Join(repoRoot, "ui"))
-	if err != nil {
-		t.Fatalf("DiscoverMetricsTests(./ui): %v", err)
-	}
-	if len(uiTests) == 0 {
-		t.Fatal("expected non-empty ambi_metrics tests in ./ui")
-	}
-	if !slices.Contains(uiTests, "TestProfileSession") || !slices.Contains(uiTests, "TestProfileSeparatesAcquire") {
-		t.Errorf("missing expected ui metrics tests in %v", uiTests)
-	}
-	if slices.Contains(uiTests, "TestProfileNeedsMetricsBuild") {
-		t.Errorf("unexpected !ambi_metrics test in ui metrics list")
-	}
-	if slices.Contains(uiTests, "TestStyleSizesAndBands") {
-		t.Errorf("unexpected unconstrained test in ui metrics list")
+	uiDir := filepath.Join(repoRoot, "ui")
+	if _, err := os.Stat(uiDir); errors.Is(err, os.ErrNotExist) {
+		t.Logf("skipping ./ui metrics discovery while ui/ is removed during next transition")
+	} else {
+		uiTests, err := DiscoverMetricsTests(uiDir)
+		if err != nil {
+			t.Fatalf("DiscoverMetricsTests(./ui): %v", err)
+		}
+		if len(uiTests) == 0 {
+			t.Fatal("expected non-empty ambi_metrics tests in ./ui")
+		}
+		if !slices.Contains(uiTests, "TestProfileSession") || !slices.Contains(uiTests, "TestProfileSeparatesAcquire") {
+			t.Errorf("missing expected ui metrics tests in %v", uiTests)
+		}
+		if slices.Contains(uiTests, "TestProfileNeedsMetricsBuild") {
+			t.Errorf("unexpected !ambi_metrics test in ui metrics list")
+		}
+		if slices.Contains(uiTests, "TestStyleSizesAndBands") {
+			t.Errorf("unexpected unconstrained test in ui metrics list")
+		}
 	}
 
 	gpuTests, err := DiscoverMetricsTests(filepath.Join(repoRoot, "internal", "gpu"))

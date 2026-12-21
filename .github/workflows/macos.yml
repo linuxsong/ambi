@@ -63,9 +63,14 @@ jobs:
         run: |
           set -o pipefail
           scripts/mac-gui-check.sh 2>&1 | tee mac.log
-          go test -count=1 -v ./ui/ 2>&1 | tee ui.log
-          # The adapter and library must be present: no GPU test may skip for lack of them.
-          scripts/check-no-gpu-skip.sh ui.log
+          if [[ -d ui ]]; then
+            go test -count=1 -v ./ui/ 2>&1 | tee ui.log
+            # The adapter and library must be present: no GPU test may skip for lack of them.
+            scripts/check-no-gpu-skip.sh ui.log
+          else
+            # ui/ is removed during the next transition; still guard Metal GPU tests in mac-gui-check.sh.
+            scripts/check-no-gpu-skip.sh mac.log
+          fi
       - name: Keep screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

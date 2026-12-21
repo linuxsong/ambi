@@ -59,7 +59,17 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.27.3'
+      - name: Check legacy ui presence
+        id: ui
+        run: |
+          if [[ -d ui ]]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "skipping native arm64 UI race slice: ui/ not present during next transition"
+          fi
       - name: UI race slice ${{ matrix.slice }}
+        if: steps.ui.outputs.present == 'true'
         env:
           AMBI_TEST_SHARD_SLICE: ${{ matrix.slice }}
         run: scripts/test.sh gotest -race -timeout 20m ./ui
@@ -83,7 +93,10 @@ jobs:
       - name: GPU and screenshot tests
         run: |
           set -o pipefail
-          go test -count=1 -v ./internal/gpu/ ./ui/ ./chart/ 2>&1 | tee gpu.log
+          pkgs=(./internal/gpu/)
+          if [[ -d ui ]]; then pkgs+=(./ui/); fi
+          if [[ -d chart ]]; then pkgs+=(./chart/); fi
+          go test -count=1 -v "${pkgs[@]}" 2>&1 | tee gpu.log
           # The adapter and library must be present: no test may skip for lack of them.
           scripts/check-no-gpu-skip.sh gpu.log
 
@@ -116,7 +129,9 @@ jobs:
           AMBI_E2E_SHOTS: ${{ runner.temp }}/shots
         run: |
           set -o pipefail
-          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -noreset' go test -p 1 -count=1 -v -timeout 900s ./internal/platform/x11/ ./internal/platform/sni/ ./e2e/ 2>&1 | tee x11.log
+          pkgs=(./internal/platform/x11/ ./internal/platform/sni/)
+          if [[ -d e2e ]]; then pkgs+=(./e2e/); fi
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -noreset' go test -p 1 -count=1 -v -timeout 900s "${pkgs[@]}" 2>&1 | tee x11.log
           if grep -E -- '--- SKIP:' x11.log | grep -vE '^[[:space:]]*--- SKIP: (TestX11(TitleBar|Geometry)WithWM|TestGUIWebViewLinux(Composited|PopupsAndInput)|TestInjectPointer/scroll|TestLoad[A-Za-z0-9_]+) \('; then
             echo "real-window tests were skipped"
             exit 1

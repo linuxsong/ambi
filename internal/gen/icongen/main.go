@@ -8,37 +8,78 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 )
+
+const defaultUIOut = "../../ui/icon_gen.go"
 
 func main() {
 	lucideDir := flag.String("lucide", "../gen/icongen/lucide", "directory of the Lucide inputs")
 	textOut := flag.String("text", "icons_gen.go", "output path of the internal/text tables")
-	uiOut := flag.String("ui", "../../ui/icon_gen.go", "output path of the ui tables")
+	uiOut := flag.String("ui", defaultUIOut, "output path of the ui tables")
 	check := flag.Bool("check", false, "fail if the outputs are not up to date instead of writing them")
 	flag.Parse()
 
-	files, err := generate(*lucideDir)
-	if err != nil {
+	uiExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "ui" {
+			uiExplicit = true
+		}
+	})
+	if err := run(*lucideDir, *textOut, *uiOut, uiExplicit, *check); err != nil {
 		fmt.Fprintln(os.Stderr, "icongen:", err)
 		os.Exit(1)
 	}
-	for _, f := range []struct {
+}
+
+func run(lucideDir, textOut, uiOut string, uiExplicit, check bool) error {
+	files, err := generate(lucideDir)
+	if err != nil {
+		return err
+	}
+	outputs := []struct {
 		path string
 		data []byte
-	}{{*textOut, files.text}, {*uiOut, files.ui}} {
-		if *check {
+	}{{textOut, files.text}}
+	skipUI, err := shouldSkipDefaultUI(uiOut, uiExplicit)
+	if err != nil {
+		return err
+	}
+	if !skipUI {
+		outputs = append(outputs, struct {
+			path string
+			data []byte
+		}{uiOut, files.ui})
+	}
+	for _, f := range outputs {
+		if check {
 			err = checkFileUpToDate(f.path, f.data)
 		} else {
 			err = writeFileIfChanged(f.path, f.data)
 		}
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "icongen:", err)
-			os.Exit(1)
+			return err
 		}
 	}
+	return nil
+}
+
+func shouldSkipDefaultUI(uiOut string, uiExplicit bool) (bool, error) {
+	if uiExplicit || uiOut != defaultUIOut {
+		return false, nil
+	}
+	_, err := os.Stat(filepath.Dir(uiOut))
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
 type outputs struct{ text, ui []byte }

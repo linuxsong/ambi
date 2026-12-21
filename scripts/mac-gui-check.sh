@@ -65,20 +65,27 @@ fi
 # of forcing AMBI_ACCESSKIT=0. When libaccesskit.dylib is absent, darwin
 # degrades to built-in NSAccessibility without crashing and accesskit_missing=1
 # still exits 2 below.
-e2e_log="$tmp_bin_dir/e2e.log"
-go test -count=1 -v ./e2e/ 2>&1 | tee "$e2e_log" || exit 1
-echo "screenshots: $AMBI_E2E_SHOTS"
-idle_attention=0
-if grep -qE -- '--- SKIP: (TestIdleWindowZeroFrameAndZeroAlloc/|TestOnNextFrameInWindow/)' "$e2e_log"; then
-  echo "mac-gui-check: the idle-window check needs attention (see its SKIP lines)" >&2
-  idle_attention=1
-fi
-for req_sub in inline threaded; do
-  if ! grep -qE -- "--- (PASS|SKIP): TestOnNextFrameInWindow/$req_sub([[:space:]]|\\()" "$e2e_log"; then
-    echo "mac-gui-check: missing TestOnNextFrameInWindow/$req_sub subtest result" >&2
-    exit 1
+if [[ -d e2e || -n ${AMBI_MAC_GUI_FORCE_E2E:-} ]]; then
+  e2e_log="$tmp_bin_dir/e2e.log"
+  go test -count=1 -v ./e2e/ 2>&1 | tee "$e2e_log" || exit 1
+  echo "screenshots: $AMBI_E2E_SHOTS"
+  idle_attention=0
+  if grep -qE -- '--- SKIP: (TestIdleWindowZeroFrameAndZeroAlloc/|TestOnNextFrameInWindow/)' "$e2e_log"; then
+    echo "mac-gui-check: the idle-window check needs attention (see its SKIP lines)" >&2
+    idle_attention=1
   fi
-done
-if [[ $accesskit_missing -ne 0 || $idle_attention -ne 0 ]]; then
-  exit 2
+  for req_sub in inline threaded; do
+    if ! grep -qE -- "--- (PASS|SKIP): TestOnNextFrameInWindow/$req_sub([[:space:]]|\\()" "$e2e_log"; then
+      echo "mac-gui-check: missing TestOnNextFrameInWindow/$req_sub subtest result" >&2
+      exit 1
+    fi
+  done
+  if [[ $accesskit_missing -ne 0 || $idle_attention -ne 0 ]]; then
+    exit 2
+  fi
+else
+  echo "mac-gui-check: skipping ./e2e/ (e2e/ not present during next transition)"
+  if [[ $accesskit_missing -ne 0 ]]; then
+    exit 2
+  fi
 fi

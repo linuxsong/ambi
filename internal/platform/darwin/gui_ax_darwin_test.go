@@ -28,7 +28,7 @@ func publishAXNow(w *window, root *platform.AXNode) {
 func checkAXElements(t *testing.T, w *window, root *platform.AXNode) {
 	t.Helper()
 	seen := map[axKey]bool{}
-	actionable := 0
+	expectedRegistry := 0
 	var walk func(nodes []*platform.AXNode, parentKey axKey, parent objc.ID) []objc.ID
 	walk = func(nodes []*platform.AXNode, parentKey axKey, parent objc.ID) []objc.ID {
 		var els []objc.ID
@@ -40,13 +40,22 @@ func checkAXElements(t *testing.T, w *window, root *platform.AXNode) {
 				continue
 			}
 			seen[key] = true
-			if info.classKind.isActionable() {
-				actionable++
+			if info.inRegistry {
+				expectedRegistry++
 			}
 			el := info.el
 			els = append(els, el)
-			if got := goString(send(el, "accessibilityLabel")); got != n.Label {
-				t.Errorf("%v: label %q, want %q", key, got, n.Label)
+			wantTitle, wantDesc, wantVal := resolveAXNameAndValue(n)
+			if got := goString(send(el, "accessibilityTitle")); got != wantTitle {
+				t.Errorf("%v: title %q, want %q", key, got, wantTitle)
+			}
+			if got := goString(send(el, "accessibilityLabel")); got != wantDesc {
+				t.Errorf("%v: label %q, want %q", key, got, wantDesc)
+			}
+			if (n.Role == "statictext" || n.Role == "text") && n.Value == "" {
+				if got := goString(send(el, "accessibilityValue")); got != wantVal {
+					t.Errorf("%v: statictext value %q, want %q", key, got, wantVal)
+				}
 			}
 			if got := send(el, "accessibilityParent"); got != parent {
 				t.Errorf("%v: parent %#x, want %#x", key, got, parent)
@@ -75,8 +84,8 @@ func checkAXElements(t *testing.T, w *window, root *platform.AXNode) {
 		}
 	}
 	axRegistry.Unlock()
-	if registered != actionable {
-		t.Errorf("%d registered elements, want %d", registered, actionable)
+	if registered != expectedRegistry {
+		t.Errorf("%d registered elements, want %d", registered, expectedRegistry)
 	}
 }
 
@@ -466,7 +475,7 @@ func TestGUISearchBoxAX(t *testing.T) {
 		send(field, "setAccessibilitySelectedTextRange:", nsRange{Location: 1, Length: 2})
 		send(field, "setAccessibilityValue:", nsString("next"))
 		clear := axArray(send(field, "accessibilityChildren"))[0]
-		if goString(send(clear, "accessibilityRole")) != "AXButton" || goString(send(clear, "accessibilityLabel")) != "Clear search" ||
+		if goString(send(clear, "accessibilityRole")) != "AXButton" || goString(send(clear, "accessibilityTitle")) != "Clear search" ||
 			!sendBool(clear, "accessibilityPerformPress") {
 			t.Error("search clear button has no accessible role, name or press action")
 		}
@@ -760,7 +769,7 @@ func TestGUIGridViewAccessibility(t *testing.T) {
 			t.Error("initial selected/focused cell or default action mismatch")
 		}
 		save := axArray(send(cells[1], "accessibilityChildren"))
-		if len(save) != 1 || goString(send(save[0], "accessibilityLabel")) != "Save" {
+		if len(save) != 1 || goString(send(save[0], "accessibilityTitle")) != "Save" {
 			t.Errorf("nested cell controls %v", save)
 		}
 		// Resize to one column. Move selection and focus independently of
@@ -866,7 +875,7 @@ func TestGUIAccessibilitySectionHeaders(t *testing.T) {
 		if got := goString(send(secEl, "accessibilityRole")); got != "AXHeading" {
 			t.Errorf("form/sec role = %q, want AXHeading", got)
 		}
-		if got := goString(send(secEl, "accessibilityLabel")); got != "Profile" {
+		if got := goString(send(secEl, "accessibilityTitle")); got != "Profile" {
 			t.Errorf("form/sec label = %q, want Profile", got)
 		}
 		if send(secEl, "isAccessibilitySelected")&1 != 0 {
@@ -967,7 +976,7 @@ func TestGUIAccessibilityDisclosure(t *testing.T) {
 		if got := goString(send(titleEl, "accessibilityRole")); got != "AXButton" {
 			t.Errorf("title role = %q, want AXButton", got)
 		}
-		if got := goString(send(titleEl, "accessibilityLabel")); got != "More details" {
+		if got := goString(send(titleEl, "accessibilityTitle")); got != "More details" {
 			t.Errorf("title label = %q, want More details", got)
 		}
 		if !sendBool(titleEl, "isAccessibilityEnabled") {
@@ -1014,7 +1023,7 @@ func TestGUIAccessibilityDisclosure(t *testing.T) {
 			t.Errorf("recollapsed content node remained in ax nodes: %+v", noteInfo)
 		}
 		for _, child := range axArray(send(w.view, "accessibilityChildren")) {
-			if got := goString(send(child, "accessibilityLabel")); got == "Collapsible section content appears when expanded." {
+			if got := goString(send(child, "accessibilityValue")); got == "Collapsible section content appears when expanded." {
 				t.Error("recollapsed content remained in view accessibilityChildren")
 			}
 		}
@@ -1084,7 +1093,7 @@ func TestGUIAccessibilityPopover(t *testing.T) {
 		if got := goString(send(popInfo.el, "accessibilitySubrole")); got != "AXApplicationDialog" {
 			t.Errorf("popover subrole = %q, want AXApplicationDialog", got)
 		}
-		if got := goString(send(popInfo.el, "accessibilityLabel")); got != "Filter options" {
+		if got := goString(send(popInfo.el, "accessibilityTitle")); got != "Filter options" {
 			t.Errorf("popover label = %q, want Filter options", got)
 		}
 		if sendBool(popInfo.el, "isAccessibilityModal") {

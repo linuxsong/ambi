@@ -1370,7 +1370,6 @@ func TestGUIAccessibility(t *testing.T) {
 	var pressOK, disabledPressOK bool
 	onMain(t, func() {
 		w.SetAccessibility(tree)
-		label = goString(send(w.view, "accessibilityLabel"))
 		read := func(el objc.ID) info {
 			return info{
 				id:       goString(send(el, "accessibilityIdentifier")),
@@ -1381,6 +1380,7 @@ func TestGUIAccessibility(t *testing.T) {
 			}
 		}
 		kids := axArray(send(w.view, "accessibilityChildren"))
+		label = goString(send(w.view, "accessibilityLabel"))
 		for _, el := range kids {
 			top = append(top, read(el))
 		}

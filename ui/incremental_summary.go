@@ -24,7 +24,7 @@ const (
 	subModal  subtreeFlags = 1 << iota // a modal scope
 	subFocus                           // a node that takes Tab focus
 	subScroll                          // a scroll container, hidden ones included
-	subSize                            // an element with OnSizeChange, hidden ones included
+	subWatch                           // an element with OnSizeChange or OnVisibilityChange, hidden ones included
 	subLive                            // a paint-live source (see recordPaintLiveSource)
 	subUnsafe                          // a node color repaint cannot handle (colorUnsafe)
 	subMotion                          // an AnimateLayout or Enter element, hidden ones included (see motionPass)
@@ -106,8 +106,8 @@ func (n *node) ownSub() subtreeFlags {
 	if n.scrollable {
 		s |= subScroll
 	}
-	if n.onSizeChange != nil {
-		s |= subSize
+	if n.observer.active() {
+		s |= subWatch
 	}
 	if n.kind == kindImage && n.img != nil && !n.sourceImage {
 		s |= subLive
@@ -163,7 +163,7 @@ func (f *frame) summarize(n *node, states map[string]*elemState) {
 			ext.union(c.extent)
 			ink.union(c.ink)
 			free = free || c.order&orderFree != 0
-			if c.sub&(subScroll|subSize) != 0 || c.role == RoleToolbar && !c.isHidden() && c.id != "" {
+			if c.sub&(subScroll|subWatch) != 0 || c.role == RoleToolbar && !c.isHidden() && c.id != "" {
 				effects = append(effects, int32(i))
 			}
 		}
@@ -186,11 +186,11 @@ func (f *frame) summarize(n *node, states map[string]*elemState) {
 	switch {
 	case n.isHidden():
 		own &^= subModal | subFocus
-		kids &= subScroll | subSize | subMotion
+		kids &= subScroll | subWatch | subMotion
 		ext, ink = hitExtent{}, hitExtent{}
 	case n.layer != nil && n.layer.passThrough:
 		own &^= subModal | subFocus
-		kids &= subScroll | subSize | subLive | subUnsafe | subMotion
+		kids &= subScroll | subWatch | subLive | subUnsafe | subMotion
 		ext = hitExtent{}
 		ink, order = n.subtreeInk(ink, free, f.scale, f.textScale, cs)
 	default:
@@ -702,8 +702,8 @@ func verifySummaries(f *frame) error {
 }
 
 // referenceSummary computes n's summaries by visiting its subtree: subScroll,
-// subSize and subMotion for any scroll container, OnSizeChange element and
-// motion element, subLive and
+// subWatch and subMotion for any scroll container, geometry observer element
+// and motion element, subLive and
 // subUnsafe for nodes no hidden node above them (in the subtree) hides, and
 // the rest for nodes on a path from n without hidden nodes or pass-through
 // layers. below has the flags of the nodes other than n.
@@ -713,7 +713,7 @@ func referenceSummary(top *node) (sub, below subtreeFlags, ext hitExtent) {
 		var flags subtreeFlags
 		var e hitExtent
 		own := n.ownSub()
-		flags |= own & (subScroll | subSize | subMotion)
+		flags |= own & (subScroll | subWatch | subMotion)
 		if shown {
 			flags |= own & (subLive | subUnsafe)
 		}

@@ -1272,7 +1272,9 @@ func TestX11RandRRates(t *testing.T) {
 		defer restore()
 		// Xvfb disables the CRTC, then rejects the 0x0 screen size.
 		exec.Command(xrandr, "--output", "screen", "--off").Run()
-		h.waitFor("RandR event for the disabled CRTC", func() bool { return !h.p.crtcsValid && w.rateStale })
+		h.waitFor("RandR event for the disabled CRTC", func() bool {
+			return w.rateStale && (!h.p.crtcsValid || len(h.p.crtcs) == 0)
+		})
 		h.do(func() {
 			if crtcs := h.p.rr.crtcRates(h.p.dpy, h.p.root); len(crtcs) != 0 {
 				t.Errorf("CRTCs after --off: %+v", crtcs)
@@ -1283,7 +1285,9 @@ func TestX11RandRRates(t *testing.T) {
 			w.rateStale = false
 		})
 		restore()
-		h.waitFor("RandR event for the enabled CRTC", func() bool { return !h.p.crtcsValid && w.rateStale })
+		h.waitFor("RandR event for the enabled CRTC", func() bool {
+			return w.rateStale && (!h.p.crtcsValid || len(h.p.crtcs) == 1)
+		})
 		h.do(func() {
 			if crtcs := h.p.rr.crtcRates(h.p.dpy, h.p.root); len(crtcs) != 1 {
 				t.Errorf("CRTCs after --mode %s: %+v", mode, crtcs)

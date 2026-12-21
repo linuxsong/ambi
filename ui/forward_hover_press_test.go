@@ -1185,7 +1185,12 @@ func TestForwardHoverWatchDivReplacedByStaticWebViewClearsWatch(t *testing.T) {
 			if st == nil || st.styleWatch == nil {
 				t.Errorf("failed static WebView candidate stripped presented Div styleWatch: %+v", st)
 			}
+			if !h.w.views[v].dirty || !h.w.repaintBlocked {
+				t.Errorf("failed candidate did not preserve dirty/repaintBlocked: dirty=%v blocked=%v", h.w.views[v].dirty, h.w.repaintBlocked)
+			}
 		})
+		// Clearing the failing candidate flags lets hover converge cleanly onto the preserved Div.
+		h.do(func() { useWebView, breakBuild = false, false })
 		if err := h.Hover("root/target"); err != nil {
 			t.Fatal(err)
 		}

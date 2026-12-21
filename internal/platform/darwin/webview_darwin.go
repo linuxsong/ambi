@@ -318,7 +318,7 @@ func (w *window) syncWebHosts(specs []platform.HostSpec, makeHost func(platform.
 	for id, h := range w.webHosts {
 		i := slices.IndexFunc(specs, func(s platform.HostSpec) bool { return s.ID == id && s.Kind == platform.HostWebView })
 		if i < 0 || specs[i].Config != h.spec.Config {
-			axChanged = axChanged || h.webInteractive()
+			axChanged = axChanged || h.webAXVisible()
 			delete(w.webHosts, id)
 			h.destroy()
 		}
@@ -357,24 +357,20 @@ func (w *window) syncWebHosts(specs []platform.HostSpec, makeHost func(platform.
 				w.webHosts = make(map[string]*webHost)
 			}
 			w.webHosts[s.ID] = h
-			axChanged = axChanged || h.webInteractive()
+			axChanged = axChanged || h.webAXVisible()
 		}
-		wasLive := h.webInteractive()
-		if w.accessKit != nil {
-			visible := accessKitWebVisible(&s)
-			if h.accessKitVisible() != visible {
-				axChanged = true
-				// Hiding a first-responder subview can cause AppKit to move
-				// focus to NSWindow. Return it to the content view beforehand
-				// so the adapter can report the next drawn control's focus.
-				if !visible && w.webResponder() == h {
-					w.setWebResponder(w.view)
-				}
+		visible := webAXVisible(&s)
+		if h.webAXVisible() != visible {
+			axChanged = true
+			// Hiding a first-responder subview can cause AppKit to move
+			// focus to NSWindow. Return it to the content view beforehand
+			// so accessibility can report the next drawn control's focus.
+			if !visible && w.webResponder() == h {
+				w.setWebResponder(w.view)
 			}
 		}
 		h.setGeometry(s)
 		h.spec = s
-		axChanged = axChanged || wasLive != h.webInteractive()
 		h.show(s)
 		h.refreshSnapshot()
 		ordered = append(ordered, h)
@@ -395,16 +391,23 @@ func (w *window) syncWebHosts(specs []platform.HostSpec, makeHost func(platform.
 		w.syncWebFocus()
 	}
 	if axChanged {
-		if kit := w.accessKit; kit != nil {
-			kit.hostsChanged = true
-			w.scheduleAccessKitUpdate()
-		} else if w.ax.root != nil {
-			w.publishAX(w.ax.root)
-		}
+		w.notifyWebHostsAXChanged()
 	}
 	if len(ordered) == 0 && w.webTransaction {
 		send(w.layer, "setPresentsWithTransaction:", false)
 		w.webTransaction = false
+	}
+}
+
+func (w *window) notifyWebHostsAXChanged() {
+	if kit := w.accessKit; kit != nil {
+		kit.hostsChanged = true
+		w.scheduleAccessKitUpdate()
+		return
+	}
+	if w.ax.active && w.ax.root != nil {
+		w.ax.updateNeeded = true
+		w.scheduleAXFlush()
 	}
 }
 
@@ -447,14 +450,13 @@ func (w *window) HostCommand(id string, cmd any) error {
 		return platform.ErrUnsupported
 	}
 	if command.Kind == platform.WebViewCmdClose {
-		visible := w.accessKit != nil && h.accessKitVisible()
+		visible := h.webAXVisible()
 		delete(w.webHosts, id)
 		w.webOrder = slices.DeleteFunc(w.webOrder, func(item *webHost) bool { return item == h })
 		h.destroy()
 		w.watchWebFocus(len(w.webHosts) != 0)
-		if kit := w.accessKit; visible && kit != nil {
-			kit.hostsChanged = true
-			w.scheduleAccessKitUpdate()
+		if visible {
+			w.notifyWebHostsAXChanged()
 		}
 		return nil
 	}

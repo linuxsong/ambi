@@ -1168,8 +1168,8 @@ func TestWithThemeForEachAfterFullBuildFailureAllowsRepaintVerify(t *testing.T) 
 			return
 		}
 		r0Dirty := e.comps[r0Comp]
-		if r0Dirty.output != r0CommittedOutput || r0Dirty.parentOutput != r0CommittedParentOutput || !r0Dirty.dirty {
-			preErr = fmt.Sprintf("post-fail2 r0 state = %+v, want out=%d parent=%d dirty=true",
+		if r0Dirty.output != r0CommittedOutput || r0Dirty.parentOutput != r0CommittedParentOutput || r0Dirty.dirty {
+			preErr = fmt.Sprintf("post-fail2 r0 state = %+v, want out=%d parent=%d dirty=false",
 				r0Dirty, r0CommittedOutput, r0CommittedParentOutput)
 			return
 		}
@@ -2511,10 +2511,11 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				var aErr string
 				h.do(func() {
 					e := h.w.views[orphanView]
-					if e == nil || e.committed || !e.dirty {
-						aErr = fmt.Sprintf("expected uncommitted dirty orphanView, got %+v", e)
-					} else if h.w.repaintBlocked {
-						aErr = "uncommitted orphan candidate view triggered false repaintBlocked"
+					if e != nil {
+						aErr = fmt.Sprintf("expected failed new orphanView removed on rollback, got %+v", e)
+					} else if !h.w.views[root].dirty || !h.w.views[faultView].dirty || !h.w.repaintBlocked {
+						aErr = fmt.Sprintf("expected dirty root/faultView preserved after rollback: rootDirty=%v faultDirty=%v blocked=%v",
+							h.w.views[root].dirty, h.w.views[faultView].dirty, h.w.repaintBlocked)
 					}
 				})
 				if aErr != "" {
@@ -2528,7 +2529,7 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 					if err := h.Hover("root/hover-box"); err != nil {
 						t.Fatal(err)
 					}
-					assertStateRepaint(t, h, true)
+					noErrors(t, h)
 					h.do(func() { h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 200, Y: 150}) })
 					h.Settle()
 					noErrors(t, h)
@@ -2565,8 +2566,11 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				failStyle = false
 				var bErr string
 				h.do(func() {
-					if h.w.repaintBlocked {
-						bErr = "unmounted view triggered false repaintBlocked"
+					if h.w.views[mountedView] != nil {
+						bErr = "unmounted view remained in w.views"
+					} else if !h.w.views[faultView].dirty || !h.w.repaintBlocked {
+						bErr = fmt.Sprintf("expected dirty faultView preserved after rollback: faultDirty=%v blocked=%v",
+							h.w.views[faultView].dirty, h.w.repaintBlocked)
 					}
 				})
 				if bErr != "" {
@@ -2578,7 +2582,12 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				if err := h.Hover("root/hover-box"); err != nil {
 					t.Fatal(err)
 				}
-				assertStateRepaint(t, h, true)
+				noErrors(t, h)
+				h.do(func() {
+					if h.w.repaintBlocked {
+						t.Fatal("expected repaintBlocked cleared after convergence")
+					}
+				})
 			})
 
 			t.Run("ForEachUnvisitedPreExistingDirtyRowAcrossEarlierFailure", func(t *testing.T) {
@@ -2860,8 +2869,8 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 						var preErr string
 						h.do(func() {
 							mr := h.w.views[root].comps[memoSlot]
-							if !mr.dirty || !h.w.repaintBlocked {
-								preErr = fmt.Sprintf("expected memo dirty=true blocked=true, got dirty=%v blocked=%v",
+							if mr.dirty || !h.w.repaintBlocked {
+								preErr = fmt.Sprintf("expected memo rolled back clean with blocked=true from dirty root, got dirty=%v blocked=%v",
 									mr.dirty, h.w.repaintBlocked)
 							}
 						})
@@ -2959,9 +2968,9 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				h.do(func() {
 					e := h.w.views[compHost]
 					r := e.comps[firstReadComp]
-					if !h.w.repaintBlocked || !r.dirty {
-						postErr = fmt.Sprintf("expected blocked=true dirty=true after first-read failure, got blocked=%v r=%+v",
-							h.w.repaintBlocked, r)
+					if !h.w.repaintBlocked || r.dirty || !e.dirty {
+						postErr = fmt.Sprintf("expected blocked=true with rolled-back clean r and dirty compHost, got blocked=%v hostDirty=%v r=%+v",
+							h.w.repaintBlocked, e.dirty, r)
 					}
 				})
 				if postErr != "" {
@@ -3470,24 +3479,23 @@ func TestTruthIsolationRepaintBlockProductionSchedulingRegressions(t *testing.T)
 				h.mu.Lock()
 				h.errs = nil
 				h.mu.Unlock()
-				var blocked bool
-				h.do(func() { blocked = h.w.repaintBlocked })
-				if blocked {
-					t.Fatal("expected repaintBlocked=false after Pass 2 consumed interPass dirty with no residual dirty state")
+				var blocked, rootDirty bool
+				h.do(func() {
+					blocked = h.w.repaintBlocked
+					rootDirty = h.w.views[root].dirty
+				})
+				if !blocked || !rootDirty {
+					t.Fatalf("expected repaintBlocked=true and rootDirty=true after interPass failure rollback: blocked=%v rootDirty=%v", blocked, rootDirty)
 				}
-
-				if err := h.Hover("root/hover-box"); err != nil {
-					t.Fatal(err)
-				}
-				assertStateRepaint(t, h, true)
 				if got := truthFindNode(h, "root/lbl").text; got != "ok0" {
-					t.Fatalf("sibling hover leaked rejected payload: %q", got)
+					t.Fatalf("failed interPass leaked rejected payload: %q", got)
 				}
 
 				fail, second = false, false
 				payload = "committed-next"
-				h.do(func() { h.w.invalidate(root) })
-				h.Settle()
+				if err := h.Hover("root/hover-box"); err != nil {
+					t.Fatal(err)
+				}
 				noErrors(t, h)
 				if got := truthFindNode(h, "root/lbl").text; got != "committed-next" {
 					t.Fatalf("recovery failed: got %q, want committed-next", got)
@@ -6401,12 +6409,10 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		h.do(func() {
 			r, ok := h.w.views[root].comps[p]
 			switch {
-			case !ok || !r.overwritten || !r.dirty:
-				errAfterFail = fmt.Sprintf("expected overwritten=true dirty=true on list row comp, got ok=%v %+v", ok, r)
-			case h.w.compTx == nil || h.w.compTx.overwritten[componentUse{h.w.views[root], p}].output != r.output:
-				errAfterFail = fmt.Sprintf("expected compTx overwritten entry matching r.output=%d, got %+v", r.output, h.w.compTx)
-			case !h.w.repaintBlocked:
-				errAfterFail = "expected repaintBlocked=true after overwriting committed comp before rollback"
+			case !ok || r.dirty || r.build != nil:
+				errAfterFail = fmt.Sprintf("expected rolled-back clean list row comp without build cache, got ok=%v %+v", ok, r)
+			case h.w.repaintBlocked:
+				errAfterFail = "unexpected repaintBlocked=true after rolling back clean committed state"
 			case h.w.needsFrame:
 				errAfterFail = "unexpected needsFrame=true after rollback"
 			case len(h.w.values.rows) != pendingRowsBefore:
@@ -6420,10 +6426,21 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("presented label after failed build = %+v, want 10", n)
 		}
 
-		// Clear failure and trigger paint-only update: must fall back to full convergence and clear block.
+		// Clear failure and trigger paint-only update: clean rollback keeps presented "10" until explicit rebuild.
 		failCanvas.Store(false)
 		errBeforeConv := len(h.Errors())
 		h.do(func() { paintColor.Set(RGB(0x445566)) })
+		h.Settle()
+		if errs := h.Errors(); len(errs) != errBeforeConv {
+			t.Fatalf("unexpected errors during repaint: %v", errs[errBeforeConv:])
+		}
+		if n := truthFindNode(h, "root/ls/k/lbl"); n == nil || n.text != "10" {
+			t.Fatalf("presented label after repaint = %+v, want 10", n)
+		}
+		h.do(func() {
+			h.w.dropViewBuild(h.w.views[root])
+			h.w.markDirty()
+		})
 		h.Settle()
 		if errs := h.Errors(); len(errs) != errBeforeConv {
 			t.Fatalf("unexpected errors during convergence: %v", errs[errBeforeConv:])
@@ -6480,9 +6497,10 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 
 			var chkErr string
 			h.do(func() {
-				r := h.w.views[root].comps[p]
-				if !r.dirty || !h.w.repaintBlocked {
-					chkErr = fmt.Sprintf("expected dirty & repaintBlocked after reset-table rewrite rollback: dirty=%v blocked=%v", r.dirty, h.w.repaintBlocked)
+				e := h.w.views[root]
+				r := e.comps[p]
+				if r.dirty || !e.dirty || !h.w.repaintBlocked {
+					chkErr = fmt.Sprintf("expected clean rolled-back comp with dirty root & repaintBlocked: rDirty=%v rootDirty=%v blocked=%v", r.dirty, e.dirty, h.w.repaintBlocked)
 				}
 			})
 			if chkErr != "" {
@@ -6549,9 +6567,10 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 
 			var chkErr string
 			h.do(func() {
-				r, ok := h.w.views[root].comps[p]
-				if !ok || !r.overwritten || !r.dirty || !h.w.repaintBlocked {
-					chkErr = fmt.Sprintf("non-value multi-pass overwrite rollback mismatch: ok=%v %+v blocked=%v", ok, r, h.w.repaintBlocked)
+				e := h.w.views[root]
+				r, ok := e.comps[p]
+				if !ok || r.dirty || !e.dirty || !h.w.repaintBlocked {
+					chkErr = fmt.Sprintf("non-value multi-pass overwrite rollback mismatch: ok=%v r=%+v rootDirty=%v blocked=%v", ok, r, e.dirty, h.w.repaintBlocked)
 				}
 			})
 			if chkErr != "" {
@@ -6622,47 +6641,30 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			var stateErr string
 			h.do(func() {
 				e := h.w.views[root]
-				_, hasP := e.comps[p]
-				if hasP || h.w.repaintBlocked || h.w.compTx == nil {
-					stateErr = fmt.Sprintf("expected cleared pre-writeback without blocking: hasP=%v blocked=%v compTx=%+v", hasP, h.w.repaintBlocked, h.w.compTx)
-				}
-				if _, cleared := h.w.compTx.cleared[componentUse{e, p}]; !cleared {
-					stateErr = "expected cleared record preserved after pass-2 pre-writeback panic"
+				r, hasP := e.comps[p]
+				if !hasP || r.dirty || !e.dirty || !h.w.repaintBlocked {
+					stateErr = fmt.Sprintf("expected rolled-back p and replayed root dirty after pass-2 pre-writeback panic: hasP=%v r=%+v rootDirty=%v blocked=%v",
+						hasP, r, e.dirty, h.w.repaintBlocked)
 				}
 			})
 			if stateErr != "" {
 				t.Fatal(stateErr)
 			}
 
-			// Legal repaint keeps presented v1 and zero extra builds.
+			// Inter-pass invalidation keeps presented v1 until convergence succeeds.
 			failPreP.Store(false)
 			bBeforeRepaint := builds
 			errBeforeRepaint := len(h.Errors())
 			h.do(func() { paintColor.Set(RGB(0x334455)) })
 			h.Settle()
 			if errs := h.Errors(); len(errs) != errBeforeRepaint {
-				t.Fatalf("unexpected repaint error: %v", errs[errBeforeRepaint:])
+				t.Fatalf("unexpected error on convergence: %v", errs[errBeforeRepaint:])
 			}
-			var repaintedOK bool
-			h.do(func() { repaintedOK = h.w.presented.repainted && h.w.compTx != nil })
-			if !repaintedOK || builds != bBeforeRepaint {
-				t.Fatalf("expected real repaint keeping cleared state: repainted=%v builds=%d->%d", repaintedOK, bBeforeRepaint, builds)
+			var convergedOK bool
+			h.do(func() { convergedOK = !h.w.repaintBlocked && h.w.frameTx == nil && !h.w.frameTxScratch.commitPending })
+			if !convergedOK || builds <= bBeforeRepaint {
+				t.Fatalf("expected convergence rebuilding p to v2: ok=%v builds=%d->%d", convergedOK, bBeforeRepaint, builds)
 			}
-			if n := truthFindNode(h, "root/lbl"); n == nil || n.text != "v1" {
-				t.Fatalf("presented text after repaint = %+v, want v1", n)
-			}
-
-			// Final convergence updates to v2 and clears compTx.
-			h.do(func() { h.w.invalidate(root) })
-			h.Settle()
-			if errs := h.Errors(); len(errs) != errBeforeRepaint {
-				t.Fatalf("unexpected errors on final convergence: %v", errs[errBeforeRepaint:])
-			}
-			h.do(func() {
-				if h.w.compTx != nil || h.w.repaintBlocked {
-					t.Fatalf("expected compTx nil after final commit: compTx=%+v blocked=%v", h.w.compTx, h.w.repaintBlocked)
-				}
-			})
 			if n := truthFindNode(h, "root/lbl"); n == nil || n.text != "v2" {
 				t.Fatalf("converged text = %+v, want v2", n)
 			}
@@ -6901,6 +6903,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		}
 
 		var siteDirty, sawRetiredOldStatic bool
+		var retiredLen int
 		h.do(func() {
 			e := h.w.views[root]
 			if e.output != rootOut0 {
@@ -6911,6 +6914,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 					siteDirty = true
 				}
 			}
+			retiredLen = len(h.w.retiredChildren)
 			for _, grp := range h.w.retiredChildren {
 				if grp.owner == e && grp.output == parentOut0 {
 					if _, ok := grp.children[oldStaticChild]; ok {
@@ -6919,11 +6923,11 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 				}
 			}
 		})
-		if !siteDirty {
-			t.Fatal("expected *componentSite alias component to be marked dirty after overwrite rollback")
+		if siteDirty {
+			t.Fatal("expected *componentSite alias component rolled back clean without dirty flag")
 		}
-		if !sawRetiredOldStatic {
-			t.Fatal("expected removed unmanaged static child in w.retiredChildren before commit")
+		if sawRetiredOldStatic || retiredLen != 0 {
+			t.Fatalf("expected failed candidate retirements discarded without polluting w.retiredChildren: saw=%v len=%d", sawRetiredOldStatic, retiredLen)
 		}
 
 		// Recover and settle cleanly via paint-triggered convergence.
@@ -6960,7 +6964,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			}
 			mhOut := e.comps[migratedHostComp].output
 			msr, hasMigrated := e.comps[migratedStaticChild]
-			if !hasMigrated || msr.parentOutput != mhOut || !msr.committed || msr.overwritten || msr.dirty {
+			if !hasMigrated || msr.parentOutput != mhOut || msr.dirty {
 				subErr = fmt.Sprintf("migrated static child state mismatch: has=%v r=%+v mhOut=%d", hasMigrated, msr, mhOut)
 			}
 		})
@@ -7057,7 +7061,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 				view:      dummyView,
 				committed: true,
 				comps: map[Element]builtComponent{
-					orphanComp: {output: 10, overwritten: true},
+					orphanComp: {output: 10},
 				},
 			}
 			return &windowRuntime{
@@ -7065,38 +7069,32 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 				closed:    true,
 				presented: &frame{},
 				views:     map[View]*viewEntry{dummyView: e},
-				compTx: &compCommitState{
-					overwritten: map[componentUse]compTxEntry{{e, orphanComp}: {output: 10}},
-				},
 			}
 		}
 		ip := interPassRecord{needsFrame: true}
 		wClosedDiscard := newClosedRuntime()
 		wClosedDiscard.rollbackFailedFullBuild(&ip, true)
-		if wClosedDiscard.repaintBlocked || wClosedDiscard.needsFrame || wClosedDiscard.compTx != nil || wClosedDiscard.views[dummyView].comps[orphanComp].dirty {
-			t.Fatalf("closed window discardErrs rollback leaked state: blocked=%v needsFrame=%v compTx=%+v dirty=%v",
-				wClosedDiscard.repaintBlocked, wClosedDiscard.needsFrame, wClosedDiscard.compTx, wClosedDiscard.views[dummyView].comps[orphanComp].dirty)
+		if wClosedDiscard.repaintBlocked || wClosedDiscard.needsFrame || wClosedDiscard.frameTx != nil || wClosedDiscard.views[dummyView].comps[orphanComp].dirty {
+			t.Fatalf("closed window discardErrs rollback leaked state: blocked=%v needsFrame=%v frameTx=%+v dirty=%v",
+				wClosedDiscard.repaintBlocked, wClosedDiscard.needsFrame, wClosedDiscard.frameTx, wClosedDiscard.views[dummyView].comps[orphanComp].dirty)
 		}
 		wClosedKeep := newClosedRuntime()
 		wClosedKeep.rollbackFailedFullBuild(&ip, false)
-		if wClosedKeep.repaintBlocked || wClosedKeep.needsFrame || wClosedKeep.compTx != nil || wClosedKeep.views[dummyView].comps[orphanComp].dirty {
-			t.Fatalf("closed window rollback leaked state: blocked=%v needsFrame=%v compTx=%+v dirty=%v",
-				wClosedKeep.repaintBlocked, wClosedKeep.needsFrame, wClosedKeep.compTx, wClosedKeep.views[dummyView].comps[orphanComp].dirty)
+		if wClosedKeep.repaintBlocked || wClosedKeep.needsFrame || wClosedKeep.frameTx != nil || wClosedKeep.views[dummyView].comps[orphanComp].dirty {
+			t.Fatalf("closed window rollback leaked state: blocked=%v needsFrame=%v frameTx=%+v dirty=%v",
+				wClosedKeep.repaintBlocked, wClosedKeep.needsFrame, wClosedKeep.frameTx, wClosedKeep.views[dummyView].comps[orphanComp].dirty)
 		}
 		eUnpresented := &viewEntry{
 			view:      dummyView,
 			committed: true,
 			comps: map[Element]builtComponent{
-				orphanComp: {output: 10, overwritten: true},
+				orphanComp: {output: 10},
 			},
 		}
 		wUnpresented := &windowRuntime{
 			app:       &App{},
 			presented: nil,
 			views:     map[View]*viewEntry{dummyView: eUnpresented},
-			compTx: &compCommitState{
-				overwritten: map[componentUse]compTxEntry{{eUnpresented, orphanComp}: {output: 10}},
-			},
 		}
 		wUnpresented.rollbackFailedFullBuild(&ip, false)
 		if wUnpresented.repaintBlocked || !wUnpresented.needsFrame || wUnpresented.views[dummyView].comps[orphanComp].dirty {
@@ -7134,40 +7132,36 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		defer h.Close()
 		noErrors(t, h)
 
-		// 1. Re-render host to clear p from e.comps and panic before p is visited.
+		// 1. Re-render host and panic before p is visited -> rolled back cleanly with p intact.
 		failPreP.Store(true)
 		h.do(func() { h.w.invalidate(root) })
 		h.Settle()
 		if len(h.Errors()) != 1 {
 			t.Fatalf("expected 1 pre-component panic error, got %v", h.Errors())
 		}
-		var clearedRecorded bool
 		h.do(func() {
 			e := h.w.views[root]
-			_, inComps := e.comps[p]
-			if h.w.compTx != nil {
-				_, clearedRecorded = h.w.compTx.cleared[componentUse{e, p}]
-			}
-			if inComps || !clearedRecorded || h.w.repaintBlocked {
-				t.Fatalf("post-clear state: inComps=%v cleared=%v blocked=%v", inComps, clearedRecorded, h.w.repaintBlocked)
+			r, inComps := e.comps[p]
+			if !inComps || r.dirty || !e.dirty || !h.w.repaintBlocked {
+				t.Fatalf("post-rollback state: inComps=%v r=%+v rootDirty=%v blocked=%v", inComps, r, e.dirty, h.w.repaintBlocked)
 			}
 		})
 
-		// Intermediate repaint preserves cleared identity without losing committed state.
+		// Intermediate paint update converges cleanly to committed v1.
 		failPreP.Store(false)
 		h.do(func() { paintColor.Set(RGB(0x223344)) })
 		h.Settle()
 		if len(h.Errors()) != 1 {
-			t.Fatalf("unexpected error during intermediate repaint: %v", h.Errors())
+			t.Fatalf("unexpected error during intermediate convergence: %v", h.Errors())
 		}
 		h.do(func() {
-			if !h.w.presented.repainted || h.w.compTx == nil {
-				t.Fatalf("expected repainted frame and retained cleared history, repainted=%v compTx=%v",
-					h.w.presented.repainted, h.w.compTx)
+			if h.w.repaintBlocked || h.w.frameTx != nil {
+				t.Fatalf("expected unblocked clean state after convergence, blocked=%v frameTx=%v",
+					h.w.repaintBlocked, h.w.frameTx)
 			}
 		})
 
-		// 2. Rebuild p on next candidate frame and panic at Canvas -> must mark p.dirty & block repaint.
+		// 2. Rebuild p on next candidate frame and panic at Canvas -> rolls back p cleanly and blocks repaint due to dirty root.
 		textVal = "v2"
 		failCanvas.Store(true)
 		h.do(func() { h.w.invalidate(root) })
@@ -7177,12 +7171,13 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		}
 		var chkErr string
 		h.do(func() {
-			r, ok := h.w.views[root].comps[p]
+			e := h.w.views[root]
+			r, ok := e.comps[p]
 			switch {
-			case !ok || !r.overwritten || !r.dirty:
-				chkErr = fmt.Sprintf("expected rebuilt cleared component overwritten & dirty: ok=%v %+v", ok, r)
+			case !ok || r.dirty || !e.dirty:
+				chkErr = fmt.Sprintf("expected rolled-back clean p with dirty root: ok=%v r=%+v rootDirty=%v", ok, r, e.dirty)
 			case !h.w.repaintBlocked:
-				chkErr = "expected repaintBlocked=true after cross-failure cleared overwrite"
+				chkErr = "expected repaintBlocked=true with dirty root after failure"
 			}
 		})
 		if chkErr != "" {
@@ -7192,7 +7187,7 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("presented text = %+v, want v1", n)
 		}
 
-		// 3. Full convergence restores presented text v2 and prunes compTx.
+		// 3. Full convergence restores presented text v2 and clears frameTx.
 		failCanvas.Store(false)
 		h.do(func() { paintColor.Set(RGB(0x556677)) })
 		h.Settle()
@@ -7200,8 +7195,8 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("unexpected errors on convergence: %v", h.Errors())
 		}
 		h.do(func() {
-			if h.w.repaintBlocked || h.w.compTx != nil {
-				t.Fatalf("expected cleared state after commit: blocked=%v compTx=%+v", h.w.repaintBlocked, h.w.compTx)
+			if h.w.repaintBlocked || h.w.frameTx != nil {
+				t.Fatalf("expected cleared state after commit: blocked=%v frameTx=%+v", h.w.repaintBlocked, h.w.frameTx)
 			}
 		})
 		if n := truthFindNode(h, "root/lbl"); n == nil || n.text != "v2" {
@@ -7272,12 +7267,12 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		var postFailErr string
 		h.do(func() {
 			e := h.w.views[root]
-			_, hasP := e.comps[p]
+			r, hasP := e.comps[p]
 			switch {
-			case hasP:
-				postFailErr = "expected p dropped from e.comps after host reset panic"
-			case h.w.repaintBlocked || h.w.needsFrame || e.dirty:
-				postFailErr = fmt.Sprintf("unexpected block/dirty after pre-p reset panic: blocked=%v needs=%v dirty=%v",
+			case !hasP || r.dirty:
+				postFailErr = fmt.Sprintf("expected p restored cleanly after host reset panic, hasP=%v r=%+v", hasP, r)
+			case !h.w.repaintBlocked || h.w.needsFrame || !e.dirty:
+				postFailErr = fmt.Sprintf("unexpected state after pre-p reset panic: blocked=%v needs=%v dirty=%v",
 					h.w.repaintBlocked, h.w.needsFrame, e.dirty)
 			}
 		})
@@ -7285,15 +7280,15 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatal(postFailErr)
 		}
 
-		// 3. Immediate paint-only update must succeed on repaint & verification oracle with zero errors.
+		// 3. Immediate paint-only update converges cleanly on full build with zero errors.
 		h.do(func() { paintColor.Set(RGB(0x334455)) })
 		h.Settle()
 		if len(h.Errors()) != 1 {
-			t.Fatalf("repaint verification failed after pre-p host reset panic: %v", h.Errors())
+			t.Fatalf("convergence failed after pre-p host reset panic: %v", h.Errors())
 		}
 		h.do(func() {
-			if !h.w.presented.repainted {
-				t.Fatal("expected immediate repaint after pre-p host reset panic")
+			if h.w.repaintBlocked {
+				t.Fatal("expected repaintBlocked cleared after convergence")
 			}
 		})
 		if n := truthFindNode(h, "root/lbl"); n == nil || n.text != "v1" {
@@ -7303,20 +7298,15 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("sib = %+v, want s:1", n)
 		}
 
-		// Verify compTx non-nil before closing, close pump, then inspect saved rt directly.
+		// Close pump, then inspect saved rt directly for clean lifecycle teardown.
 		var rt *windowRuntime
-		h.do(func() {
-			rt = h.w
-			if rt.compTx == nil {
-				t.Fatal("expected non-nil compTx before Close")
-			}
-		})
+		h.do(func() { rt = h.w })
 		h.Close()
-		if !rt.closed || rt.compTx != nil || len(rt.newComponents) != 0 || len(rt.managedComponents) != 0 ||
+		if !rt.closed || rt.frameTx != nil || rt.frameTxScratch != nil || len(rt.newComponents) != 0 || len(rt.managedComponents) != 0 ||
 			len(rt.layerComponents) != 0 || len(rt.dynamicComponents) != 0 || len(rt.componentSites) != 0 ||
 			len(rt.forEaches) != 0 || len(rt.stagedForEaches) != 0 {
-			t.Fatalf("expected Close to release compTx and lifecycle tables, got closed=%v compTx=%+v new=%d managed=%d layer=%d dyn=%d sites=%d fe=%d staged=%d",
-				rt.closed, rt.compTx, len(rt.newComponents), len(rt.managedComponents), len(rt.layerComponents),
+			t.Fatalf("expected Close to release frameTx and lifecycle tables, got closed=%v frameTx=%+v scratch=%+v new=%d managed=%d layer=%d dyn=%d sites=%d fe=%d staged=%d",
+				rt.closed, rt.frameTx, rt.frameTxScratch, len(rt.newComponents), len(rt.managedComponents), len(rt.layerComponents),
 				len(rt.dynamicComponents), len(rt.componentSites), len(rt.forEaches), len(rt.stagedForEaches))
 		}
 	})
@@ -7374,16 +7364,12 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		}
 		h.do(func() {
 			e := h.w.views[root]
-			r, ok := e.comps[u]
-			if !ok || r.committed || r.overwritten || r.dirty || h.w.repaintBlocked {
-				t.Fatalf("expected uncommitted u untriggered: ok=%v r=%+v blocked=%v", ok, r, h.w.repaintBlocked)
-			}
-			if h.w.compTx == nil || h.w.compTx.pending[componentUse{e, u}].output != r.output || len(h.w.compTx.overwritten) != 0 {
-				t.Fatalf("expected u tracked in compTx.pending only: compTx=%+v", h.w.compTx)
+			if _, ok := e.comps[u]; ok || h.w.repaintBlocked {
+				t.Fatalf("expected uncommitted u rolled back cleanly: ok=%v blocked=%v", ok, h.w.repaintBlocked)
 			}
 		})
 
-		// 2. Frame 3 succeeds via full commit WITHOUT visiting u -> u remains uncommitted (r.committed == false) and compTx resets.
+		// 2. Frame 3 succeeds via full commit WITHOUT visiting u -> frameTxScratch resets cleanly.
 		showU.Store(false)
 		failSibling.Store(false)
 		h.do(func() {
@@ -7395,13 +7381,13 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("unexpected error during unvisited commit: %v", h.Errors())
 		}
 		h.do(func() {
-			if h.w.compTx != nil {
-				t.Fatalf("expected compTx cleared after commit without visiting u, got %+v", h.w.compTx)
+			if h.w.frameTx != nil || (h.w.frameTxScratch != nil && h.w.frameTxScratch.commitPending) {
+				t.Fatalf("expected frameTx reset after commit without visiting u")
 			}
 		})
 
-		// 3. Frame 4 changes theme so u rebuilds after Frame 3 commit, then fails again:
-		// must NOT misclassify u as historical or block repaint.
+		// 3. Frame 4 changes theme so u builds after Frame 3 commit, then fails again:
+		// rollback removes u cleanly without blocking repaint.
 		uText = "u2"
 		bBeforeF4 := uBuilds
 		useDark.Store(true)
@@ -7420,12 +7406,8 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 		}
 		h.do(func() {
 			e := h.w.views[root]
-			r := e.comps[u]
-			if r.committed || r.overwritten || r.dirty || h.w.repaintBlocked {
-				t.Fatalf("misclassified uncommitted u as historical: r=%+v blocked=%v", r, h.w.repaintBlocked)
-			}
-			if h.w.compTx == nil || h.w.compTx.pending[componentUse{e, u}].output != r.output {
-				t.Fatalf("expected u re-pending in compTx, got %+v", h.w.compTx)
+			if _, ok := e.comps[u]; ok || h.w.repaintBlocked {
+				t.Fatalf("expected uncommitted u removed on rollback without blocking: ok=%v blocked=%v", ok, h.w.repaintBlocked)
 			}
 		})
 
@@ -7452,9 +7434,8 @@ func TestLocalOutputLayerFailureAndScopeMatrix(t *testing.T) {
 			t.Fatalf("unexpected error on final commit: %v", h.Errors())
 		}
 		h.do(func() {
-			r := h.w.views[root].comps[u]
-			if !r.committed || r.overwritten || h.w.compTx != nil {
-				t.Fatalf("expected committed u and nil compTx after commit, r=%+v compTx=%+v", r, h.w.compTx)
+			if _, ok := h.w.views[root].comps[u]; !ok || h.w.frameTx != nil {
+				t.Fatalf("expected committed u and nil frameTx after commit, ok=%v frameTx=%+v", ok, h.w.frameTx)
 			}
 		})
 		if n := truthFindNode(h, "root/u-wrap/lbl"); n == nil || n.text != "u2" {
@@ -7503,7 +7484,6 @@ func TestOrdinaryComponentPureCacheHitZeroAllocs(t *testing.T) {
 				scope:        "root",
 				parentOutput: 10,
 				output:       11,
-				committed:    true,
 				seen:         1,
 				seenPass:     1,
 			},
@@ -7519,8 +7499,8 @@ func TestOrdinaryComponentPureCacheHitZeroAllocs(t *testing.T) {
 		viewBuilds: []*viewBuildCache{parentCache},
 	}
 	gotEl, gotOut, gotBuild := b.componentOutput(comp, comp, e, "root", LayoutDirectionLeftToRight, true, 10, false)
-	if gotEl != el || gotOut != 11 || gotBuild != nil || w.compTx != nil {
-		t.Fatalf("unexpected warm cache hit result: el=%v out=%d build=%v compTx=%+v", gotEl, gotOut, gotBuild, w.compTx)
+	if gotEl != el || gotOut != 11 || gotBuild != nil || w.frameTx != nil {
+		t.Fatalf("unexpected warm cache hit result: el=%v out=%d build=%v frameTx=%+v", gotEl, gotOut, gotBuild, w.frameTx)
 	}
 	var builds int
 	comp.builds = &builds
@@ -7535,8 +7515,8 @@ func TestOrdinaryComponentPureCacheHitZeroAllocs(t *testing.T) {
 	if builds != 0 {
 		t.Fatalf("pure cache hit unexpectedly invoked Build %d times", builds)
 	}
-	if w.compTx != nil {
-		t.Fatalf("pure cache hit unexpectedly allocated compTx: %+v", w.compTx)
+	if w.frameTx != nil {
+		t.Fatalf("pure cache hit unexpectedly allocated frameTx: %+v", w.frameTx)
 	}
 }
 
@@ -7658,8 +7638,8 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		var f3Err string
 		h.do(func() {
 			if h.w.repaintBlocked {
-				f3Err = fmt.Sprintf("uncommitted component rebuilt under new theme must not block repaint: rootDirty=%v childDirty=%v comps=%+v compTx=%+v",
-					h.w.views[root].dirty, h.w.views[childHost].dirty, h.w.views[childHost].comps, h.w.compTx)
+				f3Err = fmt.Sprintf("uncommitted component rebuilt under new theme must not block repaint: rootDirty=%v childDirty=%v comps=%+v frameTx=%+v",
+					h.w.views[root].dirty, h.w.views[childHost].dirty, h.w.views[childHost].comps, h.w.frameTx)
 				return
 			}
 			paintColor.Set(RGB(0x445566))
@@ -7677,7 +7657,8 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 			t.Fatal("expected legal repaint when comp was never previously committed")
 		}
 
-		// Subcase 2: Same-input cache hit publishes r.committed = true, then subsequent overwrite failure blocks repaint.
+		// Subcase 2: Recovery commits comp cleanly (rebuilt once since Subcase 1 rolled back uncommitted comp),
+		// then subsequent overwrite failure rolls back cleanly while root/childHost remain dirty.
 		bBeforeHit := builds
 		failFrame.Store(false)
 		h.do(func() {
@@ -7689,16 +7670,15 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		})
 		h.Settle()
 		if len(h.Errors()) != 2 {
-			t.Fatalf("unexpected error on same-input recovery commit: %v", h.Errors())
+			t.Fatalf("unexpected error on recovery commit: %v", h.Errors())
 		}
-		if builds != bBeforeHit {
-			t.Fatalf("expected same-input cache hit (0 Build calls), got %d -> %d", bBeforeHit, builds)
+		if builds != bBeforeHit+1 {
+			t.Fatalf("expected comp rebuilt once after Subcase 1 rollback, got %d -> %d", bBeforeHit, builds)
 		}
 		var hitErr string
 		h.do(func() {
-			r := h.w.views[childHost].comps[comp]
-			if !r.committed || r.overwritten || h.w.compTx != nil {
-				hitErr = fmt.Sprintf("expected same-input hit promoted to committed: r=%+v compTx=%+v", r, h.w.compTx)
+			if _, ok := h.w.views[childHost].comps[comp]; !ok || h.w.frameTx != nil {
+				hitErr = fmt.Sprintf("expected committed comp and nil frameTx: ok=%v frameTx=%+v", ok, h.w.frameTx)
 			}
 		})
 		if hitErr != "" {
@@ -7722,9 +7702,9 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		}
 		var owErr string
 		h.do(func() {
-			r := h.w.views[childHost].comps[comp]
-			if !r.overwritten || !r.dirty || !h.w.repaintBlocked {
-				owErr = fmt.Sprintf("expected dirty overwritten & repaintBlocked after real commit then overwrite failure: r=%+v blocked=%v", r, h.w.repaintBlocked)
+			r, ok := h.w.views[childHost].comps[comp]
+			if !ok || r.dirty || h.w.repaintBlocked {
+				owErr = fmt.Sprintf("expected clean rolled-back comp without repaintBlocked after dropViewBuild failure: ok=%v r=%+v blocked=%v", ok, r, h.w.repaintBlocked)
 				return
 			}
 			failFrame.Store(false)
@@ -7818,8 +7798,8 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		var initErr string
 		h.do(func() {
 			r, ok := h.w.views[outerHost].comps[staticComp]
-			if !ok || !r.committed || r.tracked || r.build != nil || r.output == 0 {
-				initErr = fmt.Sprintf("expected initial committed staticComp under outerHost with tracked=false build=nil, got ok=%v %+v", ok, r)
+			if !ok || r.build != nil || r.output == 0 {
+				initErr = fmt.Sprintf("expected initial committed staticComp under outerHost with build=nil, got ok=%v %+v", ok, r)
 				return
 			}
 			out0 = r.output
@@ -7828,7 +7808,7 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 			t.Fatal(initErr)
 		}
 
-		// Hit staticComp inside unsafe outerHost build under the same owner & output, then fail -> tracked=true only.
+		// Hit staticComp inside unsafe outerHost build under the same owner & output, then fail -> output stays intact.
 		h.do(func() {
 			unsafeMode.Set(true)
 			wrapInRow.Set(true)
@@ -7846,20 +7826,16 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 				return
 			}
 			r, ok := oe.comps[staticComp]
-			if !ok || r.output != out0 || !r.committed || !r.tracked || r.overwritten {
-				failChkErr = fmt.Sprintf("expected same owner/output tracked=true without overwrite after fail: ok=%v out=%d wantOut=%d r=%+v", ok, r.output, out0, r)
+			if !ok || r.output != out0 || r.dirty {
+				failChkErr = fmt.Sprintf("expected same owner/output clean after fail: ok=%v out=%d wantOut=%d r=%+v", ok, r.output, out0, r)
 				return
-			}
-			tx := h.w.compTx
-			if tx == nil || len(tx.pending) != 0 || len(tx.overwritten) != 0 {
-				failChkErr = fmt.Sprintf("expected empty pending/overwritten around tracked staticComp hit, got compTx=%+v", tx)
 			}
 		})
 		if failChkErr != "" {
 			t.Fatal(failChkErr)
 		}
 
-		// Recover cleanly under safe 2-pass reuseWhole (subView exits in pass 2, outerHost stale after pass 2 reuse, comp keeps same output & resets tracked=false).
+		// Recover cleanly under safe 2-pass reuseWhole (subView exits in pass 2, outerHost stale after pass 2 reuse, comp keeps same output).
 		errBefore := len(h.Errors())
 		h.do(func() {
 			unsafeMode.Set(false)
@@ -7879,15 +7855,9 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		h.do(func() {
 			oe := h.w.views[outerHost]
 			r, ok := oe.comps[staticComp]
-			if !ok || r.output != out0 || !r.committed || r.tracked || h.w.compTx != nil {
-				p2Err = fmt.Sprintf("expected staticComp preserved with same output=%d, committed, tracked reset=false, compTx=nil: ok=%v r=%+v compTx=%+v", out0, ok, r, h.w.compTx)
+			if !ok || r.output != out0 || h.w.frameTx != nil {
+				p2Err = fmt.Sprintf("expected staticComp preserved with same output=%d and frameTx=nil: ok=%v r=%+v frameTx=%+v", out0, ok, r, h.w.frameTx)
 				return
-			}
-			if se := h.w.views[subView]; se != nil {
-				if sr := se.comps[subComp]; sr.committed {
-					p2Err = fmt.Sprintf("pass-2 exited subView child must not promote to committed: %+v", sr)
-					return
-				}
 			}
 		})
 		if p2Err != "" {
@@ -7966,8 +7936,8 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 				return
 			}
 			pr, pok := e.comps[pStatic]
-			if !pok || !pr.overwritten || !pr.dirty {
-				preErr = fmt.Sprintf("expected overwritten dirty pStatic before exit, got pok=%v %+v", pok, pr)
+			if !pok || pr.dirty {
+				preErr = fmt.Sprintf("expected clean rolled-back pStatic before exit, got pok=%v %+v", pok, pr)
 				return
 			}
 			mr, mok := e.comps[mChild]
@@ -8086,8 +8056,7 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		defer h.Close()
 		noErrors(t, h)
 
-		// Step 1: open visible dialog in a failing frame -> dlgComp enters layerComponents/newComponents
-		// and survives rollback in e.comps/w.layerComponents for the next frame.
+		// Step 1: open visible dialog in a failing frame -> rollback removes uncommitted dlgComp.
 		h.do(func() {
 			openDialog.Set(true)
 			hideDialog.Set(false)
@@ -8097,21 +8066,19 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		if len(h.Errors()) != 1 {
 			t.Fatalf("expected failed dialog frame error, got %v", h.Errors())
 		}
-		var hasDlg, inLayer, committed bool
+		var hasDlg, inLayer bool
 		var rootChildren int
 		inspectDlg := func() {
 			h.do(func() {
 				e := h.w.views[root]
-				var bc builtComponent
-				bc, hasDlg = e.comps[dlgComp]
-				committed = bc.committed
+				_, hasDlg = e.comps[dlgComp]
 				_, inLayer = h.w.layerComponents[componentUse{e, dlgComp}]
 				rootChildren = len(h.w.presented.root.children)
 			})
 		}
 		inspectDlg()
-		if !hasDlg || !inLayer {
-			t.Fatalf("step 1: expected failed visible dialog component tracked in e.comps and layerComponents, got hasDlg=%v inLayer=%v", hasDlg, inLayer)
+		if hasDlg || inLayer {
+			t.Fatalf("step 1: expected failed visible dialog component rolled back from e.comps and layerComponents, got hasDlg=%v inLayer=%v", hasDlg, inLayer)
 		}
 
 		// Step 2: recover visible dialog across a 2-pass OnSizeChange rebuild -> dlgComp commits and stays mounted.
@@ -8130,8 +8097,8 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 			t.Fatal("step 2: expected visible dialog component mounted at root/my-dlg/body/dlg-txt")
 		}
 		inspectDlg()
-		if !hasDlg || !committed {
-			t.Fatalf("step 2: expected visible dialog component committed after 2-pass recovery, got hasDlg=%v committed=%v", hasDlg, committed)
+		if !hasDlg || !inLayer {
+			t.Fatalf("step 2: expected visible dialog component mounted after 2-pass recovery, got hasDlg=%v inLayer=%v", hasDlg, inLayer)
 		}
 
 		// Step 3: hide dialog ancestor while openDialog stays true -> layer unmounts and component is released.
@@ -8275,7 +8242,8 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 			t.Fatalf("snapshotVerifyViews converted nil comps to non-nil: got %+v", snapOut[vNil].comps)
 		}
 
-		// Failed rebuild switches App/Window direction LTR->RTL, creates failing alias & panicking Skip snapshot.
+		// Step A: Failed rebuild switches App/Window direction LTR->RTL, creates failing alias & panicking Skip snapshot.
+		// Direction mismatch must block stale LTR repaint, while verificationRepaintClone freezes presented LTR direction.
 		createAliasOnFail.Store(true)
 		panicMemoSnapshot.Store(true)
 		var orphanSkipCount int
@@ -8285,28 +8253,101 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 			h.w.dropViewBuild(h.w.views[root])
 			h.w.markDirty()
 		})
-		if len(h.Errors()) == 0 {
-			t.Fatal("expected Skip snapshot panic failure")
+		if len(h.Errors()) != 1 {
+			t.Fatalf("expected single Skip snapshot panic failure in Step A, got %v", h.Errors())
 		}
-		h.do(func() { orphanSkipCount = len(h.w.skipSlots) })
+		var cloneDir LayoutDirection
+		var cloneErr error
+		var blocked, canPaint bool
+		h.do(func() {
+			orphanSkipCount = len(h.w.skipSlots)
+			blocked = h.w.repaintBlocked
+			canPaint = h.w.canPaintFrame()
+			var clone *windowRuntime
+			clone, cloneErr = h.w.verificationRepaintClone()
+			if clone != nil {
+				cloneDir = clone.direction
+			}
+		})
 		if orphanSkipCount != skipCountBefore {
 			t.Fatalf("panicking snapshotSkipInput left orphan skip slot: %d -> %d", skipCountBefore, orphanSkipCount)
+		}
+		if !blocked || canPaint {
+			t.Fatalf("expected direction mismatch failure to block repaint: repaintBlocked=%v canPaintFrame=%v", blocked, canPaint)
+		}
+		if cloneErr != nil || cloneDir != LayoutDirectionLeftToRight {
+			t.Fatalf("verificationRepaintClone failed to freeze presented LTR direction: dir=%v err=%v", cloneDir, cloneErr)
 		}
 		createAliasOnFail.Store(false)
 		panicMemoSnapshot.Store(false)
 
-		// Consecutive paint-only repaints must freeze presented LTR direction, ignore orphan fail alias, and keep baseViewsSnapshot unchanged.
+		// Next paint update after direction mismatch must perform a full build and converge to RTL.
+		h.do(func() { paintColor.Set(RGB(0x223344)) })
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("unexpected error converging to RTL: %v", h.Errors())
+		}
+		var convergeErr string
+		h.do(func() {
+			if h.w.presented.repainted || h.w.committedPass <= committedPass0 {
+				convergeErr = fmt.Sprintf("expected full build converging to RTL: repainted=%v pass=%d vs %d", h.w.presented.repainted, h.w.committedPass, committedPass0)
+				return
+			}
+			if h.w.presented.root.ts.layoutDirection != LayoutDirectionRightToLeft {
+				convergeErr = fmt.Sprintf("expected converged RTL direction, got %v", h.w.presented.root.ts.layoutDirection)
+			}
+		})
+		if convergeErr != "" {
+			t.Fatal(convergeErr)
+		}
+
+		// Restore LTR direction and commit cleanly before Step B.
+		h.Run(func(a *App) {
+			a.SetLayoutDirection(LayoutDirectionLeftToRight)
+			h.w.handle.SetLayoutDirection(LayoutDirectionLeftToRight)
+			h.w.markDirty()
+		})
+		if len(h.Errors()) != 1 {
+			t.Fatalf("unexpected error restoring LTR direction: %v", h.Errors()[1:])
+		}
+		var committedPassLTR uint64
+		var skipCountLTR int
+		h.do(func() {
+			baseViewsSnapshot = h.w.presented.verifyBuild.views
+			committedPassLTR = h.w.committedPass
+			skipCountLTR = len(h.w.skipSlots)
+		})
+
+		// Step B: Same-direction failed rebuild creates failing alias & panicking Skip snapshot,
+		// then consecutive paint-only repaints must ignore orphan fail alias and keep baseViewsSnapshot unchanged.
+		createAliasOnFail.Store(true)
+		panicMemoSnapshot.Store(true)
+		h.do(func() {
+			h.w.dropViewBuild(h.w.views[root])
+			h.w.markDirty()
+		})
+		errCountAfterStepB := len(h.Errors())
+		if errCountAfterStepB != 2 {
+			t.Fatalf("expected Skip snapshot panic failure in Step B, got %v", h.Errors())
+		}
+		h.do(func() { orphanSkipCount = len(h.w.skipSlots) })
+		if orphanSkipCount != skipCountLTR {
+			t.Fatalf("Step B panicking snapshotSkipInput left orphan skip slot: %d -> %d", skipCountLTR, orphanSkipCount)
+		}
+		createAliasOnFail.Store(false)
+		panicMemoSnapshot.Store(false)
+
 		buildsBeforeRepaint := hostDirBuilds.Load()
-		for i, col := range []Color{RGB(0x223344), RGB(0x334455)} {
+		for i, col := range []Color{RGB(0x334455), RGB(0x556677)} {
 			h.do(func() { paintColor.Set(col) })
 			h.Settle()
-			if len(h.Errors()) != 1 {
+			if len(h.Errors()) != errCountAfterStepB {
 				t.Fatalf("consecutive repaint %d produced unexpected error: %v", i, h.Errors())
 			}
 			var repErr string
 			h.do(func() {
-				if !h.w.presented.repainted || h.w.committedPass != committedPass0 {
-					repErr = fmt.Sprintf("repaint %d state mismatch: repainted=%v pass=%d vs %d", i, h.w.presented.repainted, h.w.committedPass, committedPass0)
+				if !h.w.presented.repainted || h.w.committedPass != committedPassLTR {
+					repErr = fmt.Sprintf("repaint %d state mismatch: repainted=%v pass=%d vs %d", i, h.w.presented.repainted, h.w.committedPass, committedPassLTR)
 					return
 				}
 				if h.w.presented.verifyBuild.views[root] != baseViewsSnapshot[root] {
@@ -8319,16 +8360,6 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		}
 		if hostDirBuilds.Load() != buildsBeforeRepaint {
 			t.Fatalf("repaint re-ran dirComp Build: %d -> %d", buildsBeforeRepaint, hostDirBuilds.Load())
-		}
-
-		// Restore LTR direction and commit cleanly before independent diagnostic checks.
-		h.Run(func(a *App) {
-			a.SetLayoutDirection(LayoutDirectionLeftToRight)
-			h.w.handle.SetLayoutDirection(LayoutDirectionLeftToRight)
-			h.w.markDirty()
-		})
-		if len(h.Errors()) != 1 {
-			t.Fatalf("unexpected error restoring LTR direction: %v", h.Errors()[1:])
 		}
 
 		// 1. Protected initErr diagnostic when committed skip slot is missing before repaint.
@@ -8422,7 +8453,6 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 				capturedRT.views[vDummy] = eDummy
 				capturedRT.forEaches = map[forEachSlotKey]*forEachSlot{slot.slotKey: slot}
 				capturedRT.stagedForEaches = []*forEachSlot{slot}
-				capturedRT.compTx = &compCommitState{cleared: map[componentUse]struct{}{{}: {}}}
 				return errors.New("mock tray panel create failure")
 			},
 		}
@@ -8441,9 +8471,9 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		if capturedRT == nil {
 			t.Fatal("expected NewTrayPanel mock callback to capture windowRuntime")
 		}
-		if !capturedRT.closed || capturedRT.compTx != nil || len(capturedRT.forEaches) != 0 || len(capturedRT.stagedForEaches) != 0 {
-			t.Fatalf("NewTrayPanel init failure leaked lifecycle state: closed=%v compTx=%+v fe=%d stagedFE=%d",
-				capturedRT.closed, capturedRT.compTx, len(capturedRT.forEaches), len(capturedRT.stagedForEaches))
+		if !capturedRT.closed || capturedRT.frameTx != nil || capturedRT.frameTxScratch != nil || len(capturedRT.forEaches) != 0 || len(capturedRT.stagedForEaches) != 0 {
+			t.Fatalf("NewTrayPanel init failure leaked lifecycle state: closed=%v frameTx=%+v scratch=%+v fe=%d stagedFE=%d",
+				capturedRT.closed, capturedRT.frameTx, capturedRT.frameTxScratch, len(capturedRT.forEaches), len(capturedRT.stagedForEaches))
 		}
 		if tr.PanelOpen() || len(trayErrs) != 1 {
 			t.Fatalf("expected closed panel and 1 error, open=%v errs=%v", tr.PanelOpen(), trayErrs)
@@ -8520,45 +8550,26 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		var s2Err string
 		h.do(func() {
 			e := h.w.views[listHost]
-			_, inComps := e.comps[p]
-			var cleared bool
-			if h.w.compTx != nil {
-				_, cleared = h.w.compTx.cleared[componentUse{e, p}]
-			}
-			if inComps || !cleared || h.w.repaintBlocked {
-				s2Err = fmt.Sprintf("post host-reset pre-panic state: inComps=%v cleared=%v blocked=%v", inComps, cleared, h.w.repaintBlocked)
+			r, inComps := e.comps[p]
+			if !inComps || r.dirty || !e.dirty || !h.w.repaintBlocked {
+				s2Err = fmt.Sprintf("post host-reset pre-panic state: inComps=%v r=%+v dirty=%v blocked=%v", inComps, r, e.dirty, h.w.repaintBlocked)
 			}
 		})
 		if s2Err != "" {
 			t.Fatal(s2Err)
 		}
 
-		// 2. Legal repaint keeps presented "10" and cleared record before final convergence.
+		// 2. Inter-pass invalidation keeps presented "10" and blocks repaint until convergence.
 		failPreList.Store(false)
 		h.do(func() { paintColor.Set(RGB(0x334455)) })
 		h.Settle()
 		if len(h.Errors()) != 2 {
-			t.Fatalf("unexpected error on intermediate legal repaint: %v", h.Errors()[2:])
-		}
-		var repOk bool
-		h.do(func() { repOk = h.w.presented.repainted && h.w.compTx != nil })
-		if !repOk {
-			t.Fatal("expected legal repaint keeping cleared compTx record")
-		}
-		if n := truthFindNode(h, "root/lh/ls/k/lbl"); n == nil || n.text != "10" {
-			t.Fatalf("presented text after repaint = %+v, want 10", n)
-		}
-
-		// 3. Final convergence rebuilds List row p with "15" and prunes compTx.
-		h.do(func() { h.w.invalidate(listHost) })
-		h.Settle()
-		if len(h.Errors()) != 2 {
-			t.Fatalf("unexpected errors on final convergence: %v", h.Errors()[2:])
+			t.Fatalf("unexpected error on convergence: %v", h.Errors()[2:])
 		}
 		var convErr string
 		h.do(func() {
-			if h.w.compTx != nil || h.w.repaintBlocked {
-				convErr = fmt.Sprintf("expected cleared compTx & unblocked after convergence: blocked=%v compTx=%+v", h.w.repaintBlocked, h.w.compTx)
+			if h.w.frameTx != nil || h.w.repaintBlocked {
+				convErr = fmt.Sprintf("expected cleared frameTx & unblocked after convergence: blocked=%v frameTx=%+v", h.w.repaintBlocked, h.w.frameTx)
 			}
 		})
 		if convErr != "" {
@@ -8578,27 +8589,13 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		staticComp := &localCallbackComp{buildFn: func(*Cx) Element { return Text(staticText).ID("st-lbl") }}
 		dynComp := &localCallbackComp{buildFn: func(*Cx) Element { return Text("dyn").ID("dyn-lbl") }}
 		feModel := NewModel(func(s string) string { return s }, "r0")
-		var preOverwrittenSeen atomic.Bool
-		var preOverwrittenOuterNonNil atomic.Bool
-		var preOverwrittenOut atomic.Uint64
 
 		var root View
 		root = newView(func(cx *Cx) Element {
 			return Memo(roundKey.Get(cx), func(*Cx) Element {
 				col := Div().ID("root").Column().Child(
 					staticComp,
-					Observe(func(cx *Cx) Element {
-						if failBuild.Load() && !cx.w.verifying() && !cx.w.rechecking && cx.w.compTx != nil {
-							if re := cx.w.views[root]; re != nil {
-								if ent, ok := cx.w.compTx.overwritten[componentUse{re, staticComp}]; ok {
-									preOverwrittenSeen.Store(true)
-									preOverwrittenOuterNonNil.Store(ent.outer != nil)
-									preOverwrittenOut.Store(ent.output)
-								}
-							}
-						}
-						return Text("probe").ID("probe")
-					}),
+					Text("probe").ID("probe"),
 				)
 				if dynMode.Load() {
 					col.Child(ForEach(feModel, func(*Cx, string) Element { return dynComp }).ID("fe"))
@@ -8613,14 +8610,14 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		defer h.Close()
 		noErrors(t, h)
 
-		// Trigger two consecutive failures combining overwritten static + dynamic newComponents.
+		var wantOut uint64
+		h.do(func() { wantOut = h.w.views[root].comps[staticComp].output })
+
+		// Trigger two consecutive failures combining static + dynamic newComponents.
 		staticText = "st-2"
 		dynMode.Store(true)
 		failBuild.Store(true)
 		for round := 1; round <= 2; round++ {
-			preOverwrittenSeen.Store(false)
-			preOverwrittenOuterNonNil.Store(false)
-			preOverwrittenOut.Store(0)
 			staticText = fmt.Sprintf("st-fail-%d", round)
 			h.do(func() {
 				roundKey.Set(round)
@@ -8629,16 +8626,10 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 			if len(h.Errors()) != round {
 				t.Fatalf("round %d expected %d errors, got %v", round, round, h.Errors())
 			}
-			if !preOverwrittenSeen.Load() || !preOverwrittenOuterNonNil.Load() || preOverwrittenOut.Load() == 0 {
-				t.Fatalf("round %d failed to observe pre-rollback overwritten staticComp with non-nil outer: seen=%v outer=%v out=%d",
-					round, preOverwrittenSeen.Load(), preOverwrittenOuterNonNil.Load(), preOverwrittenOut.Load())
-			}
-			wantOut := preOverwrittenOut.Load()
 			var chkErr string
 			h.do(func() {
-				tx := h.w.compTx
-				if tx == nil {
-					chkErr = "expected active compTx after consecutive failures"
+				if h.w.frameTx != nil {
+					chkErr = "expected nil frameTx after failure rollback"
 					return
 				}
 				if len(h.w.newComponents) > 1 {
@@ -8653,31 +8644,10 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 					}
 					seen[u] = true
 				}
-				if tx.trackedOuter != nil {
-					chkErr = fmt.Sprintf("expected trackedOuter cleared on rollback, got %+v", tx.trackedOuter)
-					return
-				}
 				re := h.w.views[root]
-				afterEnt, afterOk := tx.overwritten[componentUse{re, staticComp}]
-				if !afterOk || afterEnt.output != wantOut || afterEnt.outer != nil {
-					chkErr = fmt.Sprintf("expected preserved overwritten entry for staticComp with cleared outer and output=%d, got ok=%v ent=%+v", wantOut, afterOk, afterEnt)
+				if sr := re.comps[staticComp]; sr.dirty || sr.output != wantOut {
+					chkErr = fmt.Sprintf("expected clean rolled-back staticComp with output=%d, got %+v", wantOut, sr)
 					return
-				}
-				if sr := re.comps[staticComp]; !sr.overwritten || !sr.dirty || sr.output != wantOut {
-					chkErr = fmt.Sprintf("expected dirty overwritten staticComp with output=%d, got %+v", wantOut, sr)
-					return
-				}
-				for use, entry := range tx.pending {
-					if entry.outer != nil {
-						chkErr = fmt.Sprintf("pending entry %+v retained stale outer cache %p", use, entry.outer)
-						return
-					}
-				}
-				for use, entry := range tx.overwritten {
-					if entry.outer != nil {
-						chkErr = fmt.Sprintf("overwritten entry %+v retained stale outer cache %p", use, entry.outer)
-						return
-					}
 				}
 			})
 			if chkErr != "" {
@@ -8685,7 +8655,7 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 			}
 		}
 
-		// Verify App.shutdown() leftover window cleanup clears compTx & component tables via closeValues().
+		// Verify App.shutdown() leftover window cleanup clears frameTx & component tables via closeValues().
 		a := &App{}
 		dummyView := newView(func(*Cx) Element { return Text("s").ID("s") })
 		dummyComp := &localCallbackComp{buildFn: func(*Cx) Element { return Text("dc").ID("dc") }}
@@ -8696,19 +8666,18 @@ func TestTruthIsolationTransactionAndCloseMatrix(t *testing.T) {
 		eLeft := wLeft.views[dummyView]
 		wLeft.managedComponents = map[*viewEntry]map[Element]bool{eLeft: {dummyComp: true}}
 		wLeft.newComponents = []componentUse{{eLeft, dummyComp}}
-		wLeft.compTx = &compCommitState{
-			pending: map[componentUse]compTxEntry{{eLeft, dummyComp}: {output: 3}},
-		}
+		wLeft.frameTx = &frameTx{}
+		wLeft.frameTxScratch = wLeft.frameTx
 		a.windows = []*windowRuntime{wLeft}
 		a.shutdown()
-		if !wLeft.closed || wLeft.compTx != nil || len(wLeft.newComponents) != 0 || len(wLeft.managedComponents) != 0 {
-			t.Fatalf("App.shutdown leftover window failed to clean component lifecycle state: closed=%v compTx=%+v new=%d managed=%d",
-				wLeft.closed, wLeft.compTx, len(wLeft.newComponents), len(wLeft.managedComponents))
+		if !wLeft.closed || wLeft.frameTx != nil || wLeft.frameTxScratch != nil || len(wLeft.newComponents) != 0 || len(wLeft.managedComponents) != 0 {
+			t.Fatalf("App.shutdown leftover window failed to clean component lifecycle state: closed=%v frameTx=%+v scratch=%+v new=%d managed=%d",
+				wLeft.closed, wLeft.frameTx, wLeft.frameTxScratch, len(wLeft.newComponents), len(wLeft.managedComponents))
 		}
 		// Calling clearComponentLifecycleOnClose a second time must remain idempotent.
 		wLeft.clearComponentLifecycleOnClose()
-		if wLeft.compTx != nil {
-			t.Fatalf("idempotent clearComponentLifecycleOnClose recreated compTx")
+		if wLeft.frameTx != nil || wLeft.frameTxScratch != nil {
+			t.Fatalf("idempotent clearComponentLifecycleOnClose recreated frameTx")
 		}
 	})
 }
@@ -10360,12 +10329,12 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 	t.Run("ValidIdleBetweenPassAndCommitCloseZeroResidual", func(t *testing.T) {
 		assertSlotsClean := func(t *testing.T, w *windowRuntime) {
 			t.Helper()
-			if !w.closed || w.needsFrame || w.compTx != nil {
-				t.Fatalf("invalid post-close runtime state: closed=%v needsFrame=%v compTx=%+v", w.closed, w.needsFrame, w.compTx)
+			if !w.closed || w.needsFrame || w.frameTx != nil {
+				t.Fatalf("invalid post-close runtime state: closed=%v needsFrame=%v frameTx=%+v", w.closed, w.needsFrame, w.frameTx)
 			}
-			if w.motionStageScratch != nil || w.interPassScratch != nil || w.compTxScratch != nil {
-				t.Fatalf("runtime scratch pools retained after close: motion=%p interPass=%p compTx=%p",
-					w.motionStageScratch, w.interPassScratch, w.compTxScratch)
+			if w.motionStageScratch != nil || w.interPassScratch != nil || w.frameTxScratch != nil {
+				t.Fatalf("runtime scratch pools retained after close: motion=%p interPass=%p frameTx=%p",
+					w.motionStageScratch, w.interPassScratch, w.frameTxScratch)
 			}
 			if len(w.notifyTwins) != 0 || len(w.compTwins) != 0 || len(w.compOrders) != 0 {
 				t.Fatalf("diagnostic twin tables retained after close: notify=%d comp=%d orders=%d",
@@ -10389,8 +10358,8 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 						if !s.committedValid || s.stagedFresh {
 							t.Fatalf("uncommitted/fresh forEachSlot leaked in e.comps after close: %+v", s)
 						}
-						if cr.build != nil || s.committedBuilt.build != nil || s.savedBuilt.build != nil || (s.committedBuilt.output != 0 && cr.output != s.committedBuilt.output) {
-							t.Fatalf("forEachSlot e.comps/slot build residue: cr=%+v committed=%+v saved=%+v", cr, s.committedBuilt, s.savedBuilt)
+						if cr.build != nil || s.committedBuilt.build != nil || (s.committedBuilt.output != 0 && cr.output != s.committedBuilt.output) {
+							t.Fatalf("forEachSlot e.comps/slot build residue: cr=%+v committed=%+v", cr, s.committedBuilt)
 						}
 						if s.staged || s.stagedFresh || s.stagedRebuilt || s.stagedSpliced || s.stagedHasRange ||
 							s.stagedAdapter != nil || s.stagedNotifier != nil || s.stagedSeq != 0 || s.stagedLocalGen != 0 ||
@@ -10661,9 +10630,9 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 					rootBefore, rootRenders, r0Before, r0Builds, r1Before, r1Builds)
 			}
 			assertSlotsClean(t, rt)
-			if committedFE.committedBuilt.build != nil || committedFE.savedBuilt.build != nil {
-				t.Fatalf("committed ForEach slot retained build tree after splice close: committed=%p saved=%p",
-					committedFE.committedBuilt.build, committedFE.savedBuilt.build)
+			if committedFE.committedBuilt.build != nil {
+				t.Fatalf("committed ForEach slot retained build tree after splice close: committed=%p",
+					committedFE.committedBuilt.build)
 			}
 			if len(committedFE.committedRows) != 1 || committedFE.committedRows[0] != committedRow0 {
 				t.Fatalf("committedRows mutated across failed splice close: %+v", committedFE.committedRows)
@@ -11053,9 +11022,9 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			defer hG.Close()
 			armGeom.Store(true)
 			hG.Resize(260, 180, 1)
-			if geomCalls.Load() != 1 || len(hG.Errors()) != 0 || !hG.w.closed || hG.w.compTx != nil {
-				t.Fatalf("OnGeometryChange close: calls=%d errs=%v closed=%v compTx=%+v",
-					geomCalls.Load(), hG.Errors(), hG.w.closed, hG.w.compTx)
+			if geomCalls.Load() != 1 || len(hG.Errors()) != 0 || !hG.w.closed || hG.w.frameTx != nil {
+				t.Fatalf("OnGeometryChange close: calls=%d errs=%v closed=%v frameTx=%+v",
+					geomCalls.Load(), hG.Errors(), hG.w.closed, hG.w.frameTx)
 			}
 
 			var armAct atomic.Bool
@@ -11074,9 +11043,9 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 			hA.SetWindowActive(true)
 			armAct.Store(true)
 			hA.SetWindowActive(false)
-			if actCalls.Load() != 1 || len(hA.Errors()) != 0 || !hA.w.closed || hA.w.compTx != nil {
-				t.Fatalf("OnActiveChange close: calls=%d errs=%v closed=%v compTx=%+v",
-					actCalls.Load(), hA.Errors(), hA.w.closed, hA.w.compTx)
+			if actCalls.Load() != 1 || len(hA.Errors()) != 0 || !hA.w.closed || hA.w.frameTx != nil {
+				t.Fatalf("OnActiveChange close: calls=%d errs=%v closed=%v frameTx=%+v",
+					actCalls.Load(), hA.Errors(), hA.w.closed, hA.w.frameTx)
 			}
 
 			var postCalls atomic.Int32
@@ -11090,9 +11059,9 @@ func TestTruthIsolationLifecyclePhaseGuardMatrix(t *testing.T) {
 				})
 			})
 			hP.Settle()
-			if postCalls.Load() != 1 || len(hP.Errors()) != 0 || !hP.w.closed || hP.w.compTx != nil {
-				t.Fatalf("App.Post close: calls=%d errs=%v closed=%v compTx=%+v",
-					postCalls.Load(), hP.Errors(), hP.w.closed, hP.w.compTx)
+			if postCalls.Load() != 1 || len(hP.Errors()) != 0 || !hP.w.closed || hP.w.frameTx != nil {
+				t.Fatalf("App.Post close: calls=%d errs=%v closed=%v frameTx=%+v",
+					postCalls.Load(), hP.Errors(), hP.w.closed, hP.w.frameTx)
 			}
 		})
 	})

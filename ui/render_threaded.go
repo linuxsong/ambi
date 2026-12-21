@@ -712,6 +712,17 @@ func (e *threadedRenderExecutor) submit(s renderSubmission, _ *gpu.RenderTiming)
 	return true
 }
 
+func (e *threadedRenderExecutor) disallowWindowPresent(w *windowRuntime) {
+	if w == nil {
+		return
+	}
+	e.mu.Lock()
+	if slot := e.slots[w]; slot != nil {
+		e.setSlotPermittedLocked(slot, false)
+	}
+	e.mu.Unlock()
+}
+
 func (e *threadedRenderExecutor) revokeWindow(w *windowRuntime) {
 	if w == nil {
 		return

@@ -192,6 +192,9 @@ func (s *repaintVerification) finish(f *frame) error {
 }
 
 func (w *windowRuntime) hasBlockingDirty() bool {
+	if w.presented != nil && w.presented.root != nil && w.presented.root.ts.layoutDirection != w.resolvedDirection() {
+		return true
+	}
 	for _, e := range w.views {
 		if e == nil || !e.committed {
 			continue

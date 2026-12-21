@@ -73,7 +73,7 @@ func (b *builder) keepsPlacement(n *node, origin Point, zoom float32, clip Rect,
 	if n.sub&subScroll != 0 && !b.sameScrollers(n) {
 		return false
 	}
-	if n.sub&subSize != 0 {
+	if n.sub&subWatch != 0 {
 		b.addSizeWatchers(n)
 	}
 	return true
@@ -96,17 +96,17 @@ func (b *builder) sameScrollers(n *node) bool {
 }
 
 // addSizeWatchers collects the elements with OnSizeChange in n's subtree, in
-// document order; n.sub has subSize.
+// document order; n.sub has subWatch.
 func (b *builder) addSizeWatchers(n *node) {
 	if n.collapsed {
 		return
 	}
-	if n.onSizeChange != nil {
+	if n.observer.hasSize() {
 		b.sizeBuf = append(b.sizeBuf, n)
 	}
-	if n.below&subSize != 0 {
+	if n.below&subWatch != 0 {
 		for _, c := range n.children {
-			if c.sub&subSize != 0 {
+			if c.sub&subWatch != 0 {
 				b.addSizeWatchers(c)
 			}
 		}
@@ -166,7 +166,7 @@ func (b *builder) keepChildren(n *node, origin Point, zoom float32, pinCtx *tabl
 		if c.sub&subScroll != 0 && !b.sameScrollers(c) {
 			return false
 		}
-		if c.sub&subSize != 0 {
+		if c.sub&subWatch != 0 {
 			b.addSizeWatchers(c)
 		}
 	}
@@ -243,7 +243,7 @@ func (b *builder) samePlacement(n *node, origin Point, zoom float32, clip Rect, 
 	if n.scrollable && !b.sameScroll(n, l, hidden) {
 		return false
 	}
-	if !nodeCollapsed && n.onSizeChange != nil {
+	if !nodeCollapsed && n.observer.hasSize() {
 		b.sizeBuf = append(b.sizeBuf, n)
 	}
 	if n.kind == kindText {

@@ -60,7 +60,7 @@ func paintCompatible(a, b Style) bool {
 
 func (w *windowRuntime) canPaintFrame() bool {
 	f := w.presented
-	return f != nil && !f.colorUnsafe && f.width == w.width && f.height == w.height && f.scale == w.scale && w.axMatches(f) &&
+	return f != nil && !f.colorUnsafe && f.root != nil && f.root.ts.layoutDirection == w.resolvedDirection() && f.width == w.width && f.height == w.height && f.scale == w.scale && w.axMatches(f) &&
 		len(f.colorTargets) <= maxPaintOverrides && len(w.animViews) == 0 && !w.autoScrolling() &&
 		(w.interact.dnd == nil || !w.interact.dnd.active) && len(f.exitGhosts()) == 0 &&
 		w.focusAsked == "" && w.focusWant == "" && !w.revealFocus && len(w.scrollAsk) == 0 &&

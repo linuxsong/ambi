@@ -6,7 +6,6 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
-	"go/types"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -28,7 +27,7 @@ const (
 // a settled animation or an editor-only cache as a global pointer prohibition.
 // See docs/ARCHITECTURE.md section 5 before changing this table.
 // A view dependency also needs its setter (incremental_notify.go), which the
-// write guard in incremental_notify_test.go makes the only writer.
+// write guard in internal/apicheck/incremental_guard_test.go makes the only writer.
 var incrementalStatePolicies = []struct {
 	field, reason string
 	class         incrementalStateClass
@@ -237,147 +236,6 @@ func TestIncrementalBuilderStateAccessAudit(t *testing.T) {
 	for key, reason := range incrementalBuilderStateAccess {
 		if reason == "" || seen[key] != 1 {
 			t.Errorf("direct state audit entry %s has reason=%q and count=%d, want one reviewed access; update incrementalBuilderStateAccess; see docs/ARCHITECTURE.md section 5", key, reason, seen[key])
-		}
-	}
-}
-
-type accessAuditEntry struct {
-	count  int
-	reason string
-}
-
-var incrementalHoveredReads = map[string]accessAuditEntry{
-	"incremental_notify.go:setHovered:elemState.hovered":          {2, "Setter maintains mirror flag on surviving elemState."},
-	"incremental_views.go:viewState:elemState.hovered":            {1, "Records view build hover dependency snapshot."},
-	"incremental_verify.go:applyVerifyState:elemState.hovered":    {3, "Replays live hover transition on verification clone."},
-	"repaint_style.go:divStyleWithMaskFor:elemState.hovered":      {1, "Resolves Div HoverStyle/ActiveStyle from state."},
-	"repaint_style.go:resolveTextStyleWithMask:elemState.hovered": {2, "Resolves Text HoverStyle/ActiveStyle from state."},
-	"repaint_verify.go:verifyStyleState:elemState.hovered":        {1, "Records expected hover state for verification tape."},
-	"webview.go:buildWebView:elemState.hovered":                   {2, "Resolves WebView HoverStyle/ActiveStyle from state."},
-}
-
-var incrementalPressedReads = map[string]accessAuditEntry{
-	"incremental_notify.go:setPressed:elemState.pressed":          {2, "Setter maintains mirror flag on surviving elemState."},
-	"incremental_views.go:viewState:elemState.pressed":            {1, "Records view build press dependency snapshot."},
-	"incremental_verify.go:applyVerifyState:elemState.pressed":    {3, "Replays live press transition on verification clone."},
-	"repaint_style.go:divStyleWithMaskFor:elemState.pressed":      {1, "Resolves Div ActiveStyle from state."},
-	"repaint_style.go:resolveTextStyleWithMask:elemState.pressed": {1, "Resolves Text ActiveStyle from state."},
-	"repaint_verify.go:verifyStyleState:elemState.pressed":        {1, "Records expected press state for verification tape."},
-	"webview.go:buildWebView:elemState.pressed":                   {1, "Resolves WebView ActiveStyle from state."},
-}
-
-var incrementalHoverChainAccesses = map[string]accessAuditEntry{
-	"pointer.go:pointerMoved:hoverOwnership.chain":                   {1, "Dispatches OnPointerMove along active hover chain."},
-	"incremental_verify.go:cloneVerifyInteract:hoverOwnership.chain": {1, "Clones hover chain onto verification shadow runtime."},
-	"runtime.go:isHovered:hoverOwnership.chain":                      {1, "Single source of truth lookup for live hover chain."},
-	"input.go:setHoverChain:hoverOwnership.chain":                    {3, "Updates hover chain and diffs entered/exited nodes."},
-	"interaction.go:retireHoverInternal:hoverOwnership.chain":        {2, "Stage 1 clears hover chain and captures exited IDs."},
-}
-
-var incrementalIsHoveredCalls = map[string]accessAuditEntry{
-	"menu.go:menuList:isHovered":     {1, "Queries live hoverChain truth without lazy elemState allocation (D3569)."},
-	"rich.go:linkHot:isHovered":      {1, "Queries live hoverChain truth without lazy elemState allocation (D3569)."},
-	"runtime.go:state:isHovered":     {2, "Initializes new elemState hovered bit from live hoverChain truth (D3569)."},
-	"toast.go:expireToast:isHovered": {1, "Checks hover keepalive from live hoverChain truth with zero elemState allocation (D3569)."},
-}
-
-var incrementalIsPressedCalls = map[string]accessAuditEntry{
-	"runtime.go:state:isPressed": {2, "Initializes new elemState pressed bit from live capture truth (D3569)."},
-}
-
-func TestIncrementalHoverAccessAudit(t *testing.T) {
-	fs, files, info, pkg := typeCheckPackage(t)
-	lookupField := func(typName, fieldName string) types.Object {
-		st := pkg.Scope().Lookup(typName).Type().Underlying().(*types.Struct)
-		for i := range st.NumFields() {
-			if f := st.Field(i); f.Name() == fieldName {
-				return f
-			}
-		}
-		t.Fatalf("%s has no field %s", typName, fieldName)
-		return nil
-	}
-	wr := pkg.Scope().Lookup("windowRuntime").Type()
-	lookupMethod := func(name string) types.Object {
-		obj, _, _ := types.LookupFieldOrMethod(wr, true, pkg, name)
-		if obj == nil {
-			t.Fatalf("windowRuntime has no method %s", name)
-		}
-		return obj
-	}
-	type auditTarget struct {
-		obj     types.Object
-		label   string
-		method  bool
-		allowed map[string]accessAuditEntry
-		seen    map[string]int
-	}
-	targets := []auditTarget{
-		{obj: lookupField("elemState", "hovered"), label: "elemState.hovered", allowed: incrementalHoveredReads, seen: map[string]int{}},
-		{obj: lookupField("elemState", "pressed"), label: "elemState.pressed", allowed: incrementalPressedReads, seen: map[string]int{}},
-		{obj: lookupField("hoverOwnership", "chain"), label: "hoverOwnership.chain", allowed: incrementalHoverChainAccesses, seen: map[string]int{}},
-		{obj: lookupMethod("isHovered"), label: "isHovered", method: true, allowed: incrementalIsHoveredCalls, seen: map[string]int{}},
-		{obj: lookupMethod("isPressed"), label: "isPressed", method: true, allowed: incrementalIsPressedCalls, seen: map[string]int{}},
-	}
-	for _, f := range files {
-		file := filepath.Base(fs.Position(f.Pos()).Filename)
-		inspectNode := func(scopeName string, root ast.Node) {
-			ast.Inspect(root, func(n ast.Node) bool {
-				selExpr, ok := n.(*ast.SelectorExpr)
-				if !ok {
-					return true
-				}
-				sel := info.Selections[selExpr]
-				if sel == nil {
-					return true
-				}
-				for i := range targets {
-					tgt := &targets[i]
-					match := sel.Obj() == tgt.obj && ((!tgt.method && sel.Kind() == types.FieldVal) ||
-						(tgt.method && (sel.Kind() == types.MethodVal || sel.Kind() == types.MethodExpr)))
-					if !match {
-						continue
-					}
-					key := file + ":" + scopeName + ":" + tgt.label
-					tgt.seen[key]++
-					if _, ok := tgt.allowed[key]; !ok {
-						t.Errorf("%s: unreviewed %s access in %s", fs.Position(selExpr.Pos()), tgt.label, scopeName)
-					}
-				}
-				return true
-			})
-		}
-		for _, decl := range f.Decls {
-			switch d := decl.(type) {
-			case *ast.FuncDecl:
-				if d.Body != nil {
-					inspectNode(d.Name.Name, d.Body)
-				}
-			case *ast.GenDecl:
-				if d.Tok != token.VAR {
-					continue
-				}
-				for _, spec := range d.Specs {
-					vs, ok := spec.(*ast.ValueSpec)
-					if !ok {
-						continue
-					}
-					scope := "var"
-					if len(vs.Names) > 0 {
-						scope = "var:" + vs.Names[0].Name
-					}
-					for _, val := range vs.Values {
-						inspectNode(scope, val)
-					}
-				}
-			}
-		}
-	}
-	for _, tgt := range targets {
-		for key, want := range tgt.allowed {
-			if want.reason == "" || tgt.seen[key] != want.count {
-				t.Errorf("reviewed %s %s: reason=%q, %d accesses, want %d", tgt.label, key, want.reason, tgt.seen[key], want.count)
-			}
 		}
 	}
 }

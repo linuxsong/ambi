@@ -650,7 +650,7 @@ func TestGUITrayPanel(t *testing.T) {
 		root := &platform.AXNode{ID: "root", Role: "window", Label: "Panel", Checked: -1, Children: []*platform.AXNode{btn}}
 		onMain(t, func() {
 			panel.ShowAtTray(nil)
-			panel.SetAccessibility(root)
+			publishAXNow(panel.window, root)
 			checkAXElements(t, panel.window, root)
 			el := panel.ax.nodes[axKey{id: "panel/ok"}].el
 			if !sendBool(el, "accessibilityPerformPress") {

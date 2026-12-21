@@ -422,13 +422,21 @@ func TestChartHandleRedrawAfterFailedBuild(t *testing.T) {
 	if errs := w.Errors(); other.view == nil || len(errs) != 1 || !strings.Contains(errs[0].Error(), err.Error()) {
 		t.Fatalf("expected a rejected candidate: %v", errs)
 	}
-	w.Run(func(*ui.App) { err = nil })
-	// No chart input handler runs between the rejection and this redraw.
+	w.Run(func(*ui.App) { current, err = shown, nil })
+	// First redraw fulfills the pending SetTheme dirty flag (re-rendering both
+	// parent and the chart child view) without leaking other; a subsequent
+	// handle.Update must re-render only the chart child view.
 	before, renders := parent.renders, w.Renders()
 	handle.Update(func(*ui.Cx) {})
 	w.Settle()
-	if got := w.Find("root/chart").Value; got != "1: a 2" || parent.renders != before || w.Renders() != renders+1 || len(w.Errors()) != 1 {
-		t.Fatalf("redraw: %q, parent %d -> %d, total %d -> %d, errors %v", got, before, parent.renders, renders, w.Renders(), w.Errors())
+	if got := w.Find("root/chart").Value; got != "1: a 2" || parent.renders != before+1 || w.Renders() != renders+2 || len(w.Errors()) != 1 {
+		t.Fatalf("first redraw: %q, parent %d -> %d, total %d -> %d, errors %v", got, before, parent.renders, renders, w.Renders(), w.Errors())
+	}
+	settled, settledTotal := parent.renders, w.Renders()
+	handle.Update(func(*ui.Cx) {})
+	w.Settle()
+	if got := w.Find("root/chart").Value; got != "1: a 2" || parent.renders != settled || w.Renders() != settledTotal+1 || len(w.Errors()) != 1 {
+		t.Fatalf("second redraw: %q, parent %d -> %d, total %d -> %d, errors %v", got, settled, parent.renders, settledTotal, w.Renders(), w.Errors())
 	}
 }
 
@@ -486,6 +494,12 @@ func TestChildRedrawAfterFailedBuild(t *testing.T) {
 			if got := w.Find("root/chart").Value; got != summary || strings.Contains(got, "other") || w.Find("root/chart/plot/tip") == nil {
 				t.Fatalf("hover: %q, errors %v", got, w.Errors())
 			}
+			// Hover fulfills the pending SetTheme dirty flag once; subsequent local
+			// interactions must not re-render parent.
+			if parent.renders != before+1 || len(w.Errors()) != 1 {
+				t.Fatalf("first recovery render: parent %d -> %d, errors %v", before, parent.renders, w.Errors())
+			}
+			settled := parent.renders
 			if err := w.Press("end"); err != nil {
 				t.Fatal(err)
 			}
@@ -500,8 +514,8 @@ func TestChildRedrawAfterFailedBuild(t *testing.T) {
 					t.Fatalf("legend: %q", got)
 				}
 			}
-			if parent.renders != before || len(w.Errors()) != 1 {
-				t.Fatalf("parent renders %d -> %d, errors %v", before, parent.renders, w.Errors())
+			if parent.renders != settled || len(w.Errors()) != 1 {
+				t.Fatalf("parent renders %d -> %d, errors %v", settled, parent.renders, w.Errors())
 			}
 			w.ClickAt(x, y)
 			if got := strings.Join(clicks, ","); got != "b" {
@@ -557,6 +571,10 @@ func TestChartConsecutiveFailedBuildsKeepShown(t *testing.T) {
 				if got := w.Find("root/chart").Value; got != summary || strings.Contains(got, "other") || w.Find("root/chart/plot/tip") == nil || handle == nil {
 					t.Fatalf("hover after 2 failures: %q, handle=%v, errors %v", got, handle, w.Errors())
 				}
+				if parent.renders != before+1 || len(w.Errors()) != 2 {
+					t.Fatalf("first recovery render after 2 failures: parent %d->%d, errors %v", before, parent.renders, w.Errors())
+				}
+				settled := parent.renders
 				if pressErr := w.Press("end"); pressErr != nil {
 					t.Fatal(pressErr)
 				}
@@ -566,9 +584,9 @@ func TestChartConsecutiveFailedBuildsKeepShown(t *testing.T) {
 				rendersBeforeHandle := w.Renders()
 				handle.Update(func(*ui.Cx) {})
 				w.Settle()
-				if got := w.Find("root/chart").Value; got != want || parent.renders != before || w.Renders() != rendersBeforeHandle+1 || rendersBeforeHandle <= renders || len(w.Errors()) != 2 {
+				if got := w.Find("root/chart").Value; got != want || parent.renders != settled || w.Renders() != rendersBeforeHandle+1 || rendersBeforeHandle <= renders || len(w.Errors()) != 2 {
 					t.Fatalf("handle redraw after 2 failures: %q, parent %d->%d, renders %d->%d->%d, errors %v",
-						got, before, parent.renders, renders, rendersBeforeHandle, w.Renders(), w.Errors())
+						got, settled, parent.renders, renders, rendersBeforeHandle, w.Renders(), w.Errors())
 				}
 			} else {
 				pieShown := Pie("chart", Slice("a", 1), Slice("b", 1))
@@ -603,13 +621,81 @@ func TestChartConsecutiveFailedBuildsKeepShown(t *testing.T) {
 				if got := w.Find("root/chart").Value; got != summary || strings.Contains(got, "other") || w.Find("root/chart/plot/tip") == nil {
 					t.Fatalf("pie hover after 2 failures: %q, errors %v", got, w.Errors())
 				}
+				if parent.renders != before+1 || len(w.Errors()) != 2 {
+					t.Fatalf("pie first recovery render after 2 failures: parent %d->%d, errors %v", before, parent.renders, w.Errors())
+				}
+				settled := parent.renders
 				if pressErr := w.Press("end"); pressErr != nil {
 					t.Fatal(pressErr)
 				}
-				if got := w.Find("root/chart").Value; got != want || parent.renders != before || len(w.Errors()) != 2 {
-					t.Fatalf("pie after 2 failures: %q, parent %d->%d, errors %v", got, before, parent.renders, w.Errors())
+				if got := w.Find("root/chart").Value; got != want || parent.renders != settled || len(w.Errors()) != 2 {
+					t.Fatalf("pie after 2 failures: %q, parent %d->%d, errors %v", got, settled, parent.renders, w.Errors())
 				}
 			}
 		})
+	}
+}
+
+type chartChildView struct {
+	render func(*ui.Cx) ui.Element
+}
+
+func (v *chartChildView) Render(cx *ui.Cx) ui.Element { return v.render(cx) }
+
+func TestChartCleanParentZeroRerunAfterChildFailure(t *testing.T) {
+	var handle *ui.Handle
+	var trigger ui.Value[int]
+	var err error
+	useOther := false
+	shown := Line("chart", S("a", []float64{1, 2, 3}), S("b", []float64{4, 5, 6})).Add(
+		Tooltip().Content(func(cx *ui.Cx, h Hover) ui.Element {
+			handle = cx.Handle()
+			return ui.Text(h.Label)
+		}),
+	)
+	other := Line("chart", S("other", []float64{9}))
+	child := &chartChildView{render: func(cx *ui.Cx) ui.Element {
+		_ = trigger.Get(cx)
+		cur := shown
+		if useOther {
+			cur = other
+		}
+		return ui.Div().Column().Child(cur).Child(transientSibling{err: &err})
+	}}
+	w, parent := headless(t, func() ui.Element {
+		return ui.Div().Column().Child(ui.Embed(child))
+	}, 600, 300)
+	w.Focus("root/chart")
+	if pressErr := w.Press("end"); pressErr != nil || handle == nil {
+		t.Fatalf("initial highlight: %v, handle %v", pressErr, handle)
+	}
+	x, y := plotPoint(t, w, shown, 1)
+	before := parent.renders
+
+	// Dirty only the nested child view (never calling app.SetTheme), so parent stays clean.
+	w.Run(func(*ui.App) {
+		useOther, err = true, errors.New("child failure")
+		trigger.Set(1)
+	})
+	if errs := w.Errors(); other.view == nil || len(errs) != 1 || !strings.Contains(errs[0].Error(), "child failure") {
+		t.Fatalf("expected single rejected child build: %v", errs)
+	}
+	w.Run(func(*ui.App) { useOther, err = false, nil })
+
+	// Follow-up handle.Update, hover, and keyboard interactions must keep parent at zero reruns.
+	handle.Update(func(*ui.Cx) {})
+	w.Settle()
+	if got := w.Find("root/chart").Value; got != "2: a 3, b 6" || parent.renders != before || len(w.Errors()) != 1 {
+		t.Fatalf("handle redraw after child failure: %q, parent %d -> %d, errors %v", got, before, parent.renders, w.Errors())
+	}
+	w.HoverAt(x, y)
+	if got := w.Find("root/chart").Value; strings.Contains(got, "other") || w.Find("root/chart/plot/tip") == nil || parent.renders != before {
+		t.Fatalf("hover after child failure: %q, parent %d -> %d, errors %v", got, before, parent.renders, w.Errors())
+	}
+	if pressErr := w.Press("home"); pressErr != nil {
+		t.Fatal(pressErr)
+	}
+	if got := w.Find("root/chart").Value; got != "0: a 1, b 4" || parent.renders != before || len(w.Errors()) != 1 {
+		t.Fatalf("keyboard after child failure: %q, parent %d -> %d, errors %v", got, before, parent.renders, w.Errors())
 	}
 }

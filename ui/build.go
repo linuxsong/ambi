@@ -895,7 +895,7 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 	w.frameTx = tx
 	defer func() {
 		w.frameTx = nil
-		if !tx.styleCommitPending {
+		if !tx.commitPending {
 			tx.reset()
 		}
 		w.interPass = nil
@@ -1015,7 +1015,7 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 		w.warnAnonymousChanges(f)
 	}
 	tx.focus.clearAddedDismiss()
-	tx.styleCommitPending = true
+	tx.commitPending = true
 	return f, nil
 }
 
@@ -1565,16 +1565,31 @@ func (w *windowRuntime) renderView(v View, scope string, direction LayoutDirecti
 	if e == nil {
 		e = &viewEntry{view: v, dirty: true}
 		w.views[v] = e
+		if tx := w.activeFrameTx(); tx != nil {
+			tx.noteAddedView(e)
+		}
 	}
 	w.seeView(e)
+	prevScope := e.scope
+	if e.scope != scope || e.direction != direction {
+		if tx := w.activeFrameTx(); tx != nil {
+			tx.saveView(e)
+		}
+	}
 	e.scope, e.pass, e.direction = scope, w.passSeq, direction
 	if e.readDirection != LayoutDirectionAutomatic && e.readDirection != direction {
 		w.dirtyViewBy(e, causeDirection)
 	}
-	if e.readTheme && !themesEqual(e.themeSnapshot, th) {
+	if e.readFlags&viewReadTheme != 0 && !themesEqual(e.themeSnapshot, th) {
 		w.dirtyViewBy(e, causeTheme)
 	}
+	if e.el != nil && e.readFlags&viewReadScope != 0 && prevScope != scope {
+		w.dirtyViewBy(e, causeScope)
+	}
 	if e.dirty || e.el == nil {
+		if tx := w.activeFrameTx(); tx != nil {
+			tx.saveView(e)
+		}
 		if w.verifying() && w.verify.repaint && e.dirty {
 			panic(fmt.Sprintf("incremental verification: repaint skipped invalidated view %q", scope))
 		}
@@ -1599,7 +1614,7 @@ func (w *windowRuntime) renderView(v View, scope string, direction LayoutDirecti
 			if cx.readDirection {
 				e.readDirection = direction
 			}
-			e.readTheme = cx.readTheme
+			e.readFlags = cx.readFlags
 			e.themeSnapshot = th
 			return el
 		})
@@ -2215,7 +2230,7 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 	n.sel, n.tooltip, n.onContextMenu = d.sel, d.tooltip, d.onContext
 	n.onDoubleClick, n.expanded, n.selectRow = d.onDoubleClick, d.expanded, d.selectRow
 	n.focusesRow = d.focusesRow
-	n.onScroll, n.onSizeChange, n.stickBottom = d.onScroll, d.onSizeChange, d.stickBottom
+	n.onScroll, n.observer, n.stickBottom = d.onScroll, d.observer, d.stickBottom
 	n.onMiddle, n.fillChild = d.onMiddle, d.fillChild
 	n.canvas, n.onPointerMove, n.onPointerLeave, n.onWheel = d.canvas, d.onPointerMove, d.onPointerLeave, d.onWheel
 	n.ind = d.ind
@@ -2271,9 +2286,15 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 		}
 	}
 	if (n.activatable() || n.onDrag != nil || n.onDrop != nil || n.draggable || n.extDnd != nil || n.onDoubleClick != nil || d.tf != nil ||
-		n.onPointerMove != nil || n.onPointerLeave != nil || n.onWheel != nil || n.onSizeChange != nil) && n.id == "" {
+		n.onPointerMove != nil || n.onPointerLeave != nil || n.onWheel != nil || n.observer.active()) && n.id == "" {
 		b.errorf("interactive element %s needs an ID (use .ID(...))", where(scope, d))
 		return nil
+	}
+	if n.observer.hasVis() {
+		if err := n.observer.vis.opts.validate(); err != nil {
+			b.errorf("%s has invalid OnVisibilityChange options: %s", where(scope, d), err)
+			return nil
+		}
 	}
 	if !n.hidden {
 		for _, h := range d.handlers {
@@ -3353,7 +3374,7 @@ func (b *builder) placeNodeWithPin(n *node, origin Point, zoom float32, clip Rec
 			st.setViewport(n.viewport(b.scale))
 		}
 	}
-	if !collapsed && n.onSizeChange != nil {
+	if !collapsed && n.observer.hasSize() {
 		b.f.sizeWatch = append(b.f.sizeWatch, n)
 	}
 	if n.kind == kindText {

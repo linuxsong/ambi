@@ -579,7 +579,13 @@ func (b *builder) buildViewNew(e *viewEntry, component Element, output uint64, o
 	if component == nil {
 		b.nodes = newNodeArena(e.nodes)
 		root = b.build(el, parent, e.view, in.scope, in.text, in.disabled)
-		e.nodes = b.nodes.hint()
+		hint := b.nodes.hint()
+		if e.nodes != hint {
+			if tx := w.activeFrameTx(); tx != nil {
+				tx.saveView(e)
+			}
+			e.nodes = hint
+		}
 	} else {
 		root = b.buildSkipComponentNodes(parent, component, el, e.view, in)
 	}
@@ -826,7 +832,12 @@ func (b *builder) markViewUsed(c *viewBuildCache) *viewEntry {
 	e := w.views[c.view]
 	if c.component == nil {
 		w.seeView(e)
-		e.scope = c.input.scope
+		if e.scope != c.input.scope {
+			if tx := w.activeFrameTx(); tx != nil {
+				tx.saveView(e)
+			}
+			e.scope = c.input.scope
+		}
 	} else {
 		w.componentLifeVisits++
 		r := e.comps[c.component]

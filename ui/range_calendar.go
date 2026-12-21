@@ -875,8 +875,8 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 				st.viewMonth = nextView
 				st.focusedDay = nextDay
 				st.pickYear = false
-				if !st.anchor.IsZero() && !cx.w.interact.inputCtx.hasTrigger {
-					st.suppressHover = true
+				if !st.anchor.IsZero() {
+					st.suppressHover = !cx.w.interact.inputCtx.hasTrigger
 				}
 				storage.comp = st
 				if cx.w.focus == joinID(full, id) {
@@ -960,8 +960,8 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 			st.focusedDay = nextFocused
 			st.pickYear = false
 			st.pickMonthIdx = idx
-			if !st.anchor.IsZero() && !cx.w.interact.inputCtx.hasTrigger {
-				st.suppressHover = true
+			if !st.anchor.IsZero() {
+				st.suppressHover = !cx.w.interact.inputCtx.hasTrigger
 			}
 			storage.comp = st
 			cx.Focus(joinID(full, rangeCalendarTitleID(idx)))
@@ -1341,6 +1341,9 @@ func (e *RangeCalendarElement) closeYears(cx *Cx, storage *elemState, full strin
 	idx := min(max(0, st.pickMonthIdx), max(0, st.effMonths-1))
 	st.pickYear = false
 	st.pickMonthIdx = idx
+	if !st.anchor.IsZero() && cx != nil && cx.w != nil && cx.w.interact.inputCtx.hasTrigger {
+		st.suppressHover = false
+	}
 	storage.comp = st
 	cx.Focus(joinID(full, rangeCalendarTitleID(idx)))
 	cx.w.markDirty()

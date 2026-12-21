@@ -1380,10 +1380,62 @@ func TestRangeCalendarHoverChainIsolationAndCapture(t *testing.T) {
 		if !dragHovered.IsZero() || states[d15].InRange {
 			t.Fatalf("external captured drag unexpectedly updated preview: dragHovered=%s d15=%+v", dragHovered, states[d15])
 		}
+		// Releasing external capture directly over D15 immediately expands [D12, D15] with no extra mouse move.
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: 0, Y: 0, Button: platform.ButtonLeft, Clicks: 1})
+			day := h.w.presented.byID.get("root/rc/grid/2026-01-15")
+			dc := day.bounds.Center()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: dc.X, Y: dc.Y, Button: platform.ButtonLeft, Clicks: 1})
 		})
 		h.Settle()
+		if !states[d15].RangeEnd || !states[d12].RangeStart {
+			t.Fatalf("releasing external capture on D15 did not immediately expand preview: d12=%+v d15=%+v", states[d12], states[d15])
+		}
+
+		// Same-calendar cross-cell drag D15 -> D16 collapses preview to [D12, D12];
+		// PointerUp on D16 center immediately expands [D12, D16] without extra mouse move.
+		d16 := DateOf(2026, time.January, 16)
+		h.do(func() {
+			n15 := h.w.presented.byID.get("root/rc/grid/2026-01-15")
+			c15 := n15.bounds.Center()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: c15.X, Y: c15.Y, Button: platform.ButtonLeft, Clicks: 1})
+			n16 := h.w.presented.byID.get("root/rc/grid/2026-01-16")
+			c16 := n16.bounds.Center()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: c16.X, Y: c16.Y})
+		})
+		h.Settle()
+		if states[d16].InRange || states[d15].InRange {
+			t.Fatalf("cross-cell drag D15->D16 did not collapse preview: d15=%+v d16=%+v", states[d15], states[d16])
+		}
+		h.do(func() {
+			n16 := h.w.presented.byID.get("root/rc/grid/2026-01-16")
+			c16 := n16.bounds.Center()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: c16.X, Y: c16.Y, Button: platform.ButtonLeft, Clicks: 1})
+		})
+		h.Settle()
+		if !states[d16].RangeEnd || !states[d12].RangeStart {
+			t.Fatalf("PointerUp on D16 did not immediately expand preview: d12=%+v d16=%+v", states[d12], states[d16])
+		}
+
+		// Same-calendar cross-cell drag D15 -> D16 canceled via PointerCancel also immediately restores [D12, D16].
+		h.do(func() {
+			n15 := h.w.presented.byID.get("root/rc/grid/2026-01-15")
+			c15 := n15.bounds.Center()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: c15.X, Y: c15.Y, Button: platform.ButtonLeft, Clicks: 1})
+			n16 := h.w.presented.byID.get("root/rc/grid/2026-01-16")
+			c16 := n16.bounds.Center()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: c16.X, Y: c16.Y})
+		})
+		h.Settle()
+		if states[d16].InRange {
+			t.Fatalf("cross-cell drag before cancel did not collapse preview: d16=%+v", states[d16])
+		}
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: platform.ButtonLeft})
+		})
+		h.Settle()
+		if !states[d16].RangeEnd || !states[d12].RangeStart {
+			t.Fatalf("PointerCancel on D16 did not immediately restore preview: d12=%+v d16=%+v", states[d12], states[d16])
+		}
 		noErrors(t, h)
 	})
 }
@@ -1475,6 +1527,34 @@ func TestRangeCalendarKeyboardSuppressHoverAndWakeup(t *testing.T) {
 		if !suppressed || states[d5].InRange {
 			t.Fatalf("keyboard Enter anchor failed to suppress stationary D5 hover: suppressed=%v d5=%+v", suppressed, states[d5])
 		}
+
+		// 7. Pointer clicks on nav buttons, year-picker title toggle (closeYears), and year selection (chooseYear)
+		//    symmetrically clear suppressHover.
+		checkSuppressed := func(step string, want bool) {
+			t.Helper()
+			var got bool
+			h.do(func() { got = h.w.states["root/rc"].comp.(rangeCalendarState).suppressHover })
+			if got != want {
+				t.Fatalf("%s: suppressHover = %v, want %v", step, got, want)
+			}
+		}
+		// Pointer click on next clears suppressHover.
+		must(t, h.Click("root/rc/next"))
+		checkSuppressed("pointer next", false)
+		// Re-suppress via keyboard Right on the focused day, then open year picker and close by clicking title.
+		h.Focus("root/rc/grid/2026-02-10")
+		must(t, h.Press("right"))
+		checkSuppressed("keyboard right before title close", true)
+		must(t, h.Click("root/rc/month"))
+		must(t, h.Click("root/rc/month"))
+		checkSuppressed("pointer closeYears", false)
+		// Re-suppress via keyboard Right, then open year picker and pick a year via pointer.
+		h.Focus("root/rc/grid/2026-02-11")
+		must(t, h.Press("right"))
+		checkSuppressed("keyboard right before chooseYear", true)
+		must(t, h.Click("root/rc/month"))
+		must(t, h.Click("root/rc/years/2026/choose"))
+		checkSuppressed("pointer chooseYear", false)
 		noErrors(t, h)
 	})
 }

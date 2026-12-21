@@ -410,6 +410,9 @@ func (w *windowRuntime) capturePress(n *node) gestureToken {
 	if press {
 		w.markPaintState(n.id)
 	}
+	if w.hoverChainHasOtherFullFrame(n.id) {
+		w.markDirty()
+	}
 	return tok
 }
 
@@ -427,6 +430,9 @@ func (w *windowRuntime) releasePress(endSelection bool) string {
 	}
 	if n := w.presentedNode(id); n.pressStyle() {
 		w.markPaintState(id)
+	}
+	if w.hoverChainHasOtherFullFrame(id) {
+		w.markDirty()
 	}
 	return id
 }

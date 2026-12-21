@@ -3,8 +3,12 @@
 package darwin
 
 import (
+	"math"
+	"runtime"
 	"slices"
 	"strconv"
+	"sync"
+	"unsafe"
 
 	"github.com/ebitengine/purego/objc"
 
@@ -41,7 +45,86 @@ func (k axClassKind) objcClass() objc.ID {
 	case axClassElement:
 		return objc.ID(clsAXElement)
 	default:
-		return class("NSAccessibilityElement")
+		return objc.ID(clsAXBase)
+	}
+}
+
+// axCollectionCtx tracks the enclosing table, treegrid, or grid semantics so
+// rows inherit their table/outline subrole even across wrapper containers.
+type axCollectionCtx uint8
+
+const (
+	axCtxNone axCollectionCtx = iota
+	axCtxTable
+	axCtxTreeGrid
+	axCtxGrid
+)
+
+func nextAXCollectionCtx(role string, cur axCollectionCtx) axCollectionCtx {
+	switch role {
+	case "table":
+		return axCtxTable
+	case "treegrid":
+		return axCtxTreeGrid
+	case "grid":
+		return axCtxGrid
+	case "list", "listbox", "group", "scrollarea":
+		return cur
+	case "row", "cell", "gridcell", "columnheader", "listitem", "option", "tree", "treeitem":
+		return axCtxNone
+	default:
+		return cur
+	}
+}
+
+// axClip represents an active scroll-container clip rectangle in the current
+// node's coordinate space. Non-scroller containers never restrict axClip so
+// overlays drawn outside their parent bounds remain visible and hit-testable.
+type axClip struct {
+	x, y, w, h float32
+	active     bool
+}
+
+func isFinite32(v float32) bool {
+	f := float64(v)
+	return !math.IsNaN(f) && !math.IsInf(f, 0)
+}
+
+func (c axClip) clipRect(rx, ry, rw, rh float32) (x, y, w, h float32, visible bool) {
+	if !c.active {
+		return rx, ry, rw, rh, rw > 0 && rh > 0
+	}
+	if !isFinite32(rx) || !isFinite32(ry) || !isFinite32(rw) || !isFinite32(rh) ||
+		!isFinite32(c.x) || !isFinite32(c.y) || !isFinite32(c.w) || !isFinite32(c.h) {
+		return 0, 0, 0, 0, false
+	}
+	if c.w <= 0 || c.h <= 0 || rw <= 0 || rh <= 0 {
+		return 0, 0, 0, 0, false
+	}
+	left := max(rx, c.x)
+	top := max(ry, c.y)
+	right := min(rx+rw, c.x+c.w)
+	bottom := min(ry+rh, c.y+c.h)
+	if right <= left || bottom <= top {
+		return 0, 0, 0, 0, false
+	}
+	return left, top, right - left, bottom - top, true
+}
+
+func (c axClip) childClipFor(n *platform.AXNode) axClip {
+	if !n.Scroller {
+		return c
+	}
+	x, y, w, h, vis := c.clipRect(n.X, n.Y, n.W, n.H)
+	if !vis || !isFinite32(n.ShiftX) || !isFinite32(n.ShiftY) {
+		return axClip{active: true}
+	}
+	return axClip{
+		x:      x - n.ShiftX,
+		y:      y - n.ShiftY,
+		w:      w,
+		h:      h,
+		active: true,
 	}
 }
 
@@ -53,7 +136,7 @@ type axCollection struct {
 	level, index, count int
 }
 
-func axCollectionOf(n *platform.AXNode) axCollection {
+func axCollectionOf(n *platform.AXNode, staticDocList bool) axCollection {
 	c := axCollection{level: n.Level}
 	if n.Expanded != nil {
 		c.expanded = 1
@@ -64,38 +147,254 @@ func axCollectionOf(n *platform.AXNode) axCollection {
 	if n.Index != nil {
 		c.index = *n.Index + 1
 	}
-	if n.Count != nil && !n.GridView && (n.Role == "list" || n.Role == "listbox" || n.Role == "tree" || n.Role == "table" || n.Role == "grid") { // AXCollectionList uses linear item indices
+	if n.Count != nil && !n.GridView && !staticDocList && isRowCountAXRole(n.Role) {
 		c.count = *n.Count + 1
 	}
 	return c
 }
 
+func isRowCountAXRole(role string) bool {
+	switch role {
+	case "list", "listbox", "tree", "table", "treegrid", "grid":
+		return true
+	default:
+		return false
+	}
+}
+
+// axExtAttrs is a pure-Go snapshot of ARIA and heading attributes exposed by
+// AmbiPlatformAXBase. It is safe to read off the main thread after copying
+// from axRegistry.
+type axExtAttrs struct {
+	busy         bool
+	invalid      bool
+	live         string
+	liveAtomic   bool
+	hasPopup     string
+	posInSet     int // 1-based; 0 means unset
+	setSizePlus1 int // count+1 so 0 means unset and 1 means empty set
+	headingLevel int // 1-based; 0 means unset
+}
+
+func (e axExtAttrs) hasAny() bool {
+	return e.busy || e.invalid || e.live != "" || e.liveAtomic ||
+		e.hasPopup != "" || e.posInSet > 0 || e.setSizePlus1 > 0 || e.headingLevel > 0
+}
+
+func axExtAttrsOf(n *platform.AXNode) axExtAttrs {
+	ext := axExtAttrs{
+		busy:       n.Busy,
+		invalid:    n.Invalid,
+		live:       n.Live,
+		liveAtomic: n.LiveAtomic,
+		hasPopup:   n.HasPopup,
+	}
+	if n.Index != nil && *n.Index >= 0 {
+		ext.posInSet = *n.Index + 1
+	}
+	if n.Count != nil && *n.Count >= 0 {
+		ext.setSizePlus1 = *n.Count + 1
+	}
+	if n.Role == "heading" && n.Level > 0 {
+		ext.headingLevel = n.Level
+	}
+	return ext
+}
+
+type axExtAttrEntry struct {
+	name    string
+	nameID  objc.ID
+	present func(axExtAttrs) bool
+	value   func(axExtAttrs) objc.ID
+}
+
+var (
+	axExtAttrOnce  sync.Once
+	axExtAttrTable = []axExtAttrEntry{
+		{
+			name:    "AXElementBusy",
+			present: func(e axExtAttrs) bool { return e.busy },
+			value:   func(e axExtAttrs) objc.ID { return send(class("NSNumber"), "numberWithBool:", e.busy) },
+		},
+		{
+			name:    "AXInvalid",
+			present: func(e axExtAttrs) bool { return e.invalid },
+			value:   func(axExtAttrs) objc.ID { return nsString("true") },
+		},
+		{
+			name:    "AXARIALive",
+			present: func(e axExtAttrs) bool { return e.live != "" },
+			value:   func(e axExtAttrs) objc.ID { return nsString(e.live) },
+		},
+		{
+			name:    "AXARIAAtomic",
+			present: func(e axExtAttrs) bool { return e.live != "" || e.liveAtomic },
+			value:   func(e axExtAttrs) objc.ID { return send(class("NSNumber"), "numberWithBool:", e.liveAtomic) },
+		},
+		{
+			name:    "AXHasPopup",
+			present: func(e axExtAttrs) bool { return e.hasPopup != "" },
+			value:   func(axExtAttrs) objc.ID { return send(class("NSNumber"), "numberWithBool:", true) },
+		},
+		{
+			name:    "AXPopupValue",
+			present: func(e axExtAttrs) bool { return e.hasPopup != "" },
+			value:   func(e axExtAttrs) objc.ID { return nsString(e.hasPopup) },
+		},
+		{
+			name:    "AXARIAPosInSet",
+			present: func(e axExtAttrs) bool { return e.posInSet > 0 },
+			value:   func(e axExtAttrs) objc.ID { return send(class("NSNumber"), "numberWithInteger:", int64(e.posInSet)) },
+		},
+		{
+			name:    "AXARIASetSize",
+			present: func(e axExtAttrs) bool { return e.setSizePlus1 > 0 },
+			value: func(e axExtAttrs) objc.ID {
+				return send(class("NSNumber"), "numberWithInteger:", int64(e.setSizePlus1-1))
+			},
+		},
+		{
+			name:    "AXHeadingLevel",
+			present: func(e axExtAttrs) bool { return e.headingLevel > 0 },
+			value: func(e axExtAttrs) objc.ID {
+				return send(class("NSNumber"), "numberWithInteger:", int64(e.headingLevel))
+			},
+		},
+	}
+)
+
+// permanentNSString allocates a retained, immortal NSString without relying
+// on a caller autorelease pool.
+func permanentNSString(s string) objc.ID {
+	b := []byte(s)
+	var p unsafe.Pointer
+	if len(b) > 0 {
+		p = unsafe.Pointer(&b[0])
+	}
+	id := send(send(class("NSString"), "alloc"), "initWithBytes:length:encoding:", p, uint64(len(b)), nsUTF8Encoding)
+	runtime.KeepAlive(b)
+	return id
+}
+
+func initAXExtAttrNames() {
+	axExtAttrOnce.Do(func() {
+		for i := range axExtAttrTable {
+			axExtAttrTable[i].nameID = permanentNSString(axExtAttrTable[i].name)
+		}
+	})
+}
+
+func lookupAXExtAttr(key string, ext axExtAttrs) (objc.ID, bool) {
+	for i := range axExtAttrTable {
+		entry := &axExtAttrTable[i]
+		if entry.name == key && entry.present(ext) {
+			return entry.value(ext), true
+		}
+	}
+	return 0, false
+}
+
+// axBaseAttributeNames and axBaseAttributeValue implement AmbiPlatformAXBase.
+// Both may run off the main thread: they read only pure-Go snapshots from
+// axRegistry, never hold axRegistry.Mutex across ObjC calls, and never wrap
+// returns in withPool so autoreleased objects survive back to AppKit.
+func axBaseAttributeNames(self objc.ID, cmd objc.SEL) objc.ID {
+	sup := msgSuperRetID(&objcSuper{receiver: self, class: clsAXBase}, cmd)
+	r, ok := axLookup(self)
+	if !ok || !r.ext.hasAny() {
+		return sup
+	}
+	initAXExtAttrNames()
+	var arr objc.ID
+	if sup != 0 {
+		arr = send(class("NSMutableArray"), "arrayWithArray:", sup)
+	} else {
+		arr = send(class("NSMutableArray"), "array")
+	}
+	for i := range axExtAttrTable {
+		entry := &axExtAttrTable[i]
+		if entry.nameID != 0 && entry.present(r.ext) && !sendBool(arr, "containsObject:", entry.nameID) {
+			send(arr, "addObject:", entry.nameID)
+		}
+	}
+	return arr
+}
+
+func axBaseAttributeValue(self objc.ID, cmd objc.SEL, name objc.ID) objc.ID {
+	if name != 0 && sendBool(name, "isKindOfClass:", class("NSString")) {
+		r, ok := axLookup(self)
+		if ok && r.ext.hasAny() {
+			key := goString(name)
+			if v, handled := lookupAXExtAttr(key, r.ext); handled {
+				return v
+			}
+		}
+	}
+	return msgSuperIDRetID(&objcSuper{receiver: self, class: clsAXBase}, cmd, name)
+}
+
 var axRoles = map[string]string{
-	"button":     "AXButton",
-	"checkbox":   "AXCheckBox",
-	"textfield":  "AXTextField",
-	"searchbox":  "AXTextField",
-	"statictext": "AXStaticText",
-	"heading":    "AXHeading",
-	"list":       "AXList",
-	"listbox":    "AXList",
-	"row":        "AXRow",
-	"option":     "AXRow",
-	"grid":       "AXTable",
-	"gridcell":   "AXCell",
-	"tree":       "AXOutline",
-	"treeitem":   "AXRow",
-	"group":      "AXGroup",
-	"scrollarea": "AXScrollArea",
-	"window":     "AXGroup",
-	"switch":     "AXCheckBox",
-	"radio":      "AXRadioButton",
-	"radiogroup": "AXRadioGroup",
-	"slider":     "AXSlider",
-	"spinbutton": "AXIncrementor",
-	"image":      "AXImage",
-	"combobox":   "AXPopUpButton",
-	"link":       "AXLink",
+	"button":       "AXButton",
+	"checkbox":     "AXCheckBox",
+	"textfield":    "AXTextField",
+	"searchbox":    "AXTextField",
+	"statictext":   "AXStaticText",
+	"text":         "AXStaticText",
+	"heading":      "AXHeading",
+	"list":         "AXList",
+	"listbox":      "AXList",
+	"row":          "AXRow",
+	"option":       "AXRow",
+	"table":        "AXTable",
+	"treegrid":     "AXOutline",
+	"grid":         "AXTable",
+	"cell":         "AXCell",
+	"gridcell":     "AXCell",
+	"columnheader": "AXCell",
+	"tree":         "AXOutline",
+	"treeitem":     "AXRow",
+	"group":        "AXGroup",
+	"scrollarea":   "AXScrollArea",
+	"window":       "AXGroup",
+	"switch":       "AXCheckBox",
+	"radio":        "AXRadioButton",
+	"radiogroup":   "AXRadioGroup",
+	"slider":       "AXSlider",
+	"spinbutton":   "AXIncrementor",
+	"image":        "AXImage",
+	"combobox":     "AXPopUpButton",
+	"link":         "AXLink",
+	"toolbar":      "AXToolbar",
+	"menubar":      "AXMenuBar",
+	"tabpanel":     "AXGroup",
+	"status":       "AXGroup",
+	"alert":        "AXGroup",
+	"dialog":       "AXGroup",
+	"alertdialog":  "AXGroup",
+
+	// Form controls.
+	"colorwell":      "AXColorWell",
+	"datefield":      "AXDateField",
+	"timefield":      "AXTimeField",
+	"daterangefield": "AXGroup",
+
+	// Document structure.
+	"document":   "AXGroup",
+	"article":    "AXGroup",
+	"paragraph":  "AXGroup",
+	"blockquote": "AXGroup",
+	"code":       "AXGroup",
+	"listitem":   "AXGroup",
+
+	// WAI-ARIA landmarks.
+	"banner":        "AXGroup",
+	"navigation":    "AXGroup",
+	"main":          "AXGroup",
+	"complementary": "AXGroup",
+	"contentinfo":   "AXGroup",
+	"search":        "AXGroup",
+	"region":        "AXGroup",
+	"form":          "AXGroup",
 
 	// Tabs, split dividers, progress bars and spinners.
 	"tablist":     "AXTabGroup",
@@ -111,26 +410,50 @@ var axRoles = map[string]string{
 }
 
 // axSubroles are the subroles of roles that share an AX role (Core-AAM:
-// dialogs are AXGroup with an application dialog subrole).
+// dialogs, landmarks, and document containers are AXGroup with a subrole).
 var axSubroles = map[string]string{
-	"searchbox":   "AXSearchField",
-	"dialog":      "AXApplicationDialog",
-	"alertdialog": "AXApplicationAlertDialog",
-	"treeitem":    "AXOutlineRow",
+	"searchbox":     "AXSearchField",
+	"switch":        "AXSwitch",
+	"tab":           "AXTabButton",
+	"tabpanel":      "AXTabPanel",
+	"status":        "AXApplicationStatus",
+	"alert":         "AXApplicationAlert",
+	"dialog":        "AXApplicationDialog",
+	"alertdialog":   "AXApplicationAlertDialog",
+	"treeitem":      "AXOutlineRow",
+	"document":      "AXDocument",
+	"article":       "AXDocumentArticle",
+	"blockquote":    "AXBlockQuote",
+	"code":          "AXCodeStyleGroup",
+	"banner":        "AXLandmarkBanner",
+	"navigation":    "AXLandmarkNavigation",
+	"main":          "AXLandmarkMain",
+	"complementary": "AXLandmarkComplementary",
+	"contentinfo":   "AXLandmarkContentInfo",
+	"search":        "AXLandmarkSearch",
 }
 
 // axNodeSpec is the resolved native representation of one AXNode.
 type axNodeSpec struct {
 	role, subrole string
+	title, desc   string
 	value         string
+	valueText     string
+	orientation   int64
+	sortDirection int64
 	ranged        bool
 	press, toggle bool
 	focus, adjust bool
 	classKind     axClassKind
 	collection    axCollection
+	ext           axExtAttrs
 }
 
-func resolveAXSpec(n *platform.AXNode) axNodeSpec {
+func (s axNodeSpec) needsRegistry() bool {
+	return s.classKind.isActionable() || s.ext.hasAny()
+}
+
+func resolveAXSpec(n *platform.AXNode, ctx axCollectionCtx) axNodeSpec {
 	press, toggle, focus := hasAction(n, "press"), hasAction(n, "toggle"), hasAction(n, "focus")
 	adjust := hasAction(n, "increment") || hasAction(n, "decrement")
 	actionable := press || toggle || focus || adjust
@@ -149,50 +472,147 @@ func resolveAXSpec(n *platform.AXNode) axNodeSpec {
 		classKind = axClassElement
 	}
 
-	role, subrole := resolveAXRole(n)
-	value := n.Value
-	if n.Role == "statictext" && value == "" {
-		value = n.Label
+	staticDocList := isStaticDocList(n)
+	role, subrole := resolveAXRole(n, ctx, staticDocList)
+	title, desc, value := resolveAXNameAndValue(n)
+	valueText := n.ValueText
+	if n.Secure {
+		valueText = ""
 	}
 	return axNodeSpec{
-		role:       role,
-		subrole:    subrole,
-		value:      value,
-		ranged:     n.Min != nil || n.Max != nil,
-		press:      press,
-		toggle:     toggle,
-		focus:      focus,
-		adjust:     adjust,
-		classKind:  classKind,
-		collection: axCollectionOf(n),
+		role:          role,
+		subrole:       subrole,
+		title:         title,
+		desc:          desc,
+		value:         value,
+		valueText:     valueText,
+		orientation:   axOrientation(n.Orientation),
+		sortDirection: axSortDirection(n.SortDirection),
+		ranged:        n.Min != nil || n.Max != nil,
+		press:         press,
+		toggle:        toggle,
+		focus:         focus,
+		adjust:        adjust,
+		classKind:     classKind,
+		collection:    axCollectionOf(n, staticDocList),
+		ext:           axExtAttrsOf(n),
 	}
 }
 
-func resolveAXRole(n *platform.AXNode) (role, subrole string) {
+func resolveAXNameAndValue(n *platform.AXNode) (title, desc, value string) {
+	value = n.Value
+	if axUsesTitle(n.Role) {
+		return n.Label, "", value
+	}
+	if n.Role == "statictext" || n.Role == "text" {
+		if value == "" {
+			// Avoid duplicating the fallback text in AXDescription so
+			// VoiceOver does not read static text twice.
+			return "", "", n.Label
+		}
+		if n.Label != "" && n.Label != value {
+			desc = n.Label
+		}
+		return "", desc, value
+	}
+	return "", n.Label, value
+}
+
+func axUsesTitle(role string) bool {
+	switch role {
+	case "button", "checkbox", "switch", "radio", "tab",
+		"menuitem", "menuitemcheckbox", "menuitemradio",
+		"link", "heading", "dialog", "alertdialog":
+		return true
+	default:
+		return false
+	}
+}
+
+func isStaticDocList(n *platform.AXNode) bool {
+	if n.Role != "list" {
+		return false
+	}
+	for _, c := range n.Children {
+		if c != nil && c.Role == "listitem" {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveAXRole(n *platform.AXNode, ctx axCollectionCtx, staticDocList bool) (role, subrole string) {
 	role = axRoles[n.Role]
 	if role == "" {
 		role = "AXGroup"
 	}
 	subrole = axSubroles[n.Role]
-	if n.GridView {
-		switch n.Role {
-		case "grid":
+	switch n.Role {
+	case "region":
+		if n.Label != "" {
+			subrole = "AXLandmarkRegion"
+		}
+	case "form":
+		if n.Label != "" {
+			subrole = "AXLandmarkForm"
+		}
+	case "list":
+		if staticDocList {
+			subrole = "AXContentList"
+		}
+	case "row":
+		switch ctx {
+		case axCtxTable:
+			subrole = "AXTableRow"
+		case axCtxTreeGrid:
+			subrole = "AXOutlineRow"
+		case axCtxNone, axCtxGrid:
+		}
+	case "grid":
+		if n.GridView {
 			role, subrole = "AXList", "AXCollectionList"
-		case "gridcell":
+		}
+	case "gridcell":
+		if n.GridView {
 			role = "AXGroup"
 		}
-	}
-	if n.Role == "button" && n.Checked >= 0 {
-		// A toggle button, like AppKit's push on/push off NSButton.
-		role, subrole = "AXCheckBox", "AXToggle"
-	}
-	if n.Role == "combobox" && n.Editable {
-		role = "AXComboBox" // like NSComboBox; a Select is an AXPopUpButton
-	}
-	if n.Role == "textfield" && n.Multiline {
-		role = "AXTextArea" // like NSTextView
+	case "button":
+		if n.Checked >= 0 {
+			// A toggle button, like AppKit's push on/push off NSButton.
+			role, subrole = "AXCheckBox", "AXToggle"
+		}
+	case "combobox":
+		if n.Editable {
+			role = "AXComboBox" // like NSComboBox; a Select is an AXPopUpButton
+		}
+	case "textfield":
+		if n.Multiline {
+			role = "AXTextArea" // like NSTextView
+		}
 	}
 	return role, subrole
+}
+
+func axOrientation(s string) int64 {
+	switch s {
+	case "vertical":
+		return 1 // NSAccessibilityOrientationVertical
+	case "horizontal":
+		return 2 // NSAccessibilityOrientationHorizontal
+	default:
+		return 0 // NSAccessibilityOrientationUnknown
+	}
+}
+
+func axSortDirection(s string) int64 {
+	switch s {
+	case "ascending":
+		return 1 // NSAccessibilitySortDirectionAscending
+	case "descending":
+		return 2 // NSAccessibilitySortDirectionDescending
+	default:
+		return 0 // NSAccessibilitySortDirectionUnknown
+	}
 }
 
 func axNeedsRebuild(prev axInfo, spec axNodeSpec, secure bool) bool {
@@ -201,7 +621,7 @@ func axNeedsRebuild(prev axInfo, spec axNodeSpec, secure bool) bool {
 }
 
 func createAXElement(w *window, n *platform.AXNode, spec axNodeSpec) objc.ID {
-	// Elements without actions use the plain class so they do not advertise
+	// Elements without actions use the base class so they do not advertise
 	// AXPress, only adjustable ones advertise AXIncrement and AXDecrement, and
 	// only text fields the text attributes.
 	el := send(spec.classKind.objcClass(), "new")
@@ -234,14 +654,26 @@ func createAXElement(w *window, n *platform.AXNode, spec axNodeSpec) objc.ID {
 
 func syncAXElementAttrs(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec, prev axInfo, existed bool, info *axInfo, contentH float64) {
 	send(el, "setAccessibilityParent:", info.parent)
-	if !existed || prev.label != n.Label {
-		send(el, "setAccessibilityLabel:", nsString(n.Label))
+	if (!existed && spec.title != "") || (existed && prev.title != spec.title) {
+		send(el, "setAccessibilityTitle:", nsString(spec.title))
+	}
+	if (!existed && spec.desc != "") || (existed && prev.desc != spec.desc) {
+		send(el, "setAccessibilityLabel:", nsString(spec.desc))
 	}
 	if !existed || prev.help != n.Description {
 		send(el, "setAccessibilityHelp:", nsString(n.Description))
 	}
 	if !existed || prev.placeholder != n.Placeholder {
 		send(el, "setAccessibilityPlaceholderValue:", nsString(n.Placeholder))
+	}
+	if (!existed && spec.valueText != "") || (existed && prev.valueText != spec.valueText) {
+		send(el, "setAccessibilityValueDescription:", nsString(spec.valueText))
+	}
+	if (!existed && spec.orientation != 0) || (existed && prev.orientation != spec.orientation) {
+		send(el, "setAccessibilityOrientation:", spec.orientation)
+	}
+	if (!existed && spec.sortDirection != 0) || (existed && prev.sortDirection != spec.sortDirection) {
+		send(el, "setAccessibilitySortDirection:", spec.sortDirection)
 	}
 	if !existed || prev.modal != n.Modal {
 		send(el, "setAccessibilityModal:", n.Modal)
@@ -264,7 +696,7 @@ func syncAXElementAttrs(w *window, el objc.ID, n *platform.AXNode, spec axNodeSp
 	if !spec.classKind.isActionable() {
 		send(el, "setAccessibilityFocused:", n.Focused)
 	}
-	send(el, "setAccessibilityFrame:", w.screenRect(info.x, info.y, n.W, n.H, contentH))
+	send(el, "setAccessibilityFrame:", w.screenRect(info.x, info.y, info.w, info.h, contentH))
 }
 
 func setAXElementValue(el objc.ID, isText bool, v objc.ID) {
@@ -284,6 +716,16 @@ func syncAXElementValue(el objc.ID, n *platform.AXNode, spec axNodeSpec, prev ax
 		if !existed || prev.checked != n.Checked {
 			setAXElementValue(el, isText, send(class("NSNumber"), "numberWithInteger:", int64(n.Checked)))
 		}
+	case n.Role == "tab":
+		if !existed || prev.selected != n.Selected {
+			var v int64
+			if n.Selected {
+				v = 1
+			}
+			setAXElementValue(el, isText, send(class("NSNumber"), "numberWithInteger:", v))
+		}
+	case n.Role == "heading":
+		syncAXHeadingValue(el, isText, spec.collection.level, prev.collection.level, existed)
 	case spec.ranged:
 		// Like NSSlider: a number between the bounds, which assistive
 		// technologies may show as a percentage.
@@ -294,6 +736,18 @@ func syncAXElementValue(el objc.ID, n *platform.AXNode, spec axNodeSpec, prev ax
 		if !existed || prev.value != spec.value || prev.ranged {
 			setAXElementValue(el, isText, nsString(spec.value))
 		}
+	}
+}
+
+func syncAXHeadingValue(el objc.ID, isText bool, level, prevLevel int, existed bool) {
+	if level > 0 {
+		if !existed || prevLevel != level {
+			setAXElementValue(el, isText, send(class("NSNumber"), "numberWithInteger:", int64(level)))
+		}
+		return
+	}
+	if existed && prevLevel > 0 {
+		setAXElementValue(el, isText, 0)
 	}
 }
 
@@ -310,9 +764,9 @@ func syncAXCollectionAttrs(el objc.ID, n *platform.AXNode, cur, was axCollection
 	if cur == was {
 		return
 	}
-	// Like NSOutlineView rows: a level from 0, disclosed; other nodes (menu
-	// buttons) are expanded.
-	if cur.level != was.level {
+	// Headings report level through AXValue and AXHeadingLevel, never
+	// AXDisclosureLevel.
+	if n.Role != "heading" && cur.level != was.level {
 		send(el, "setAccessibilityDisclosureLevel:", int64(max(cur.level-1, 0)))
 	}
 	if cur.expanded != was.expanded {
@@ -330,9 +784,14 @@ func syncAXCollectionAttrs(el objc.ID, n *platform.AXNode, cur, was axCollection
 	}
 }
 
-func syncAXRegistry(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec) {
-	if !spec.classKind.isActionable() {
-		return
+func syncAXRegistry(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec, existed bool, wasRegistered bool) bool {
+	if !spec.needsRegistry() {
+		if existed && wasRegistered {
+			axRegistry.Lock()
+			delete(axRegistry.m, el)
+			axRegistry.Unlock()
+		}
+		return false
 	}
 	axRegistry.Lock()
 	axRegistry.m[el] = axRecord{
@@ -347,8 +806,10 @@ func syncAXRegistry(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec) 
 		text:     spec.classKind.hasText(),
 		editable: spec.classKind.isEditable(),
 		value:    spec.value,
+		ext:      spec.ext,
 	}
 	axRegistry.Unlock()
+	return true
 }
 
 func syncAXSelectedChildren(el objc.ID, n *platform.AXNode, children []*platform.AXNode, kids []axKid, prevSelected bool) bool {
@@ -365,15 +826,30 @@ func syncAXSelectedChildren(el objc.ID, n *platform.AXNode, children []*platform
 	return send(selected, "count") != 0
 }
 
-func collectAXNotes(pub *axPublish, el objc.ID, existed bool, prev axInfo, n *platform.AXNode, value string) {
+func isActiveLiveRegion(live string) bool {
+	return live != "" && live != "off"
+}
+
+func collectAXNotes(pub *axPublish, el objc.ID, existed bool, prev axInfo, n *platform.AXNode, spec axNodeSpec, kidsChanged bool) {
+	liveNow := isActiveLiveRegion(spec.ext.live)
+	liveBefore := existed && isActiveLiveRegion(prev.ext.live)
+	if liveNow && !liveBefore {
+		pub.notes = append(pub.notes, axNote{el, "AXLiveRegionCreated"})
+	}
 	if !existed {
 		return
 	}
-	if prev.label != n.Label || prev.value != value || prev.checked != n.Checked {
+	valueChanged := prev.title != spec.title || prev.desc != spec.desc ||
+		prev.value != spec.value || prev.valueText != spec.valueText ||
+		prev.checked != n.Checked || (n.Role == "tab" && prev.selected != n.Selected)
+	if valueChanged {
 		pub.notes = append(pub.notes, axNote{el, "AXValueChanged"})
 	}
-	if n.Focused && !prev.focused {
-		pub.notes = append(pub.notes, axNote{el, "AXFocusedUIElementChanged"})
+	if prev.ext.busy != spec.ext.busy {
+		pub.notes = append(pub.notes, axNote{el, "AXElementBusyChanged"})
+	}
+	if liveNow && liveBefore && (prev.title != spec.title || prev.desc != spec.desc || prev.value != spec.value || prev.valueText != spec.valueText || prev.ext.live != spec.ext.live || kidsChanged) {
+		pub.notes = append(pub.notes, axNote{el, "AXLiveRegionChanged"})
 	}
 }
 

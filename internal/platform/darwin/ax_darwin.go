@@ -39,11 +39,12 @@ type axState struct {
 	nodes     map[axKey]*axInfo // key -> published element
 	// top and topNodes are the content view's children: the nodes and
 	// what they were published as.
-	top      []axKid
-	topNodes []*platform.AXNode
-	label    string  // content view label
-	appFocus objc.ID // element we set as application focus
-	focusKey axKey   // key of the focused element, zero for none
+	top         []axKid
+	topNodes    []*platform.AXNode
+	label       string  // content view label
+	appFocus    objc.ID // element we set as application focus
+	focusKey    axKey   // effective focused element key (after ActiveDescendantID)
+	rawFocusKey axKey   // semantic node key with Focused == true
 	// standIns are the native views that stood in for nodes at the last
 	// publish; placed maps the node IDs they stood in for to their parent
 	// key.
@@ -71,22 +72,32 @@ type axInfo struct {
 
 	role, subrole    string
 	secure           bool // AXSecureTextField subrole
-	label, value     string
+	title, desc      string
+	value, valueText string
 	help             string // Description
 	placeholder      string
+	orientation      int64
+	sortDirection    int64
 	modal, required  bool
 	ranged           bool // a range control: the value is a number
 	checked          int8
+	selected         bool
 	focused          bool
 	classKind        axClassKind
+	inRegistry       bool
 	x, y, w, h       float32
 	selectedChildren bool
 	collection       axCollection
+	ext              axExtAttrs
 
 	// dx, dy offset the node's space and kdx, kdy its children's into
 	// window coordinates, which x and y are in: the sums of the ancestors'
 	// shifts (ADR-096).
+	// clip/kclip and ctx/kctx track active scroll clipping and enclosing
+	// table/treegrid context for incremental reuse.
 	dx, dy, kdx, kdy float32
+	clip, kclip      axClip
+	ctx, kctx        axCollectionCtx
 }
 
 // axKey identifies a published node: its ID, unique in a tree (the ui
@@ -135,9 +146,10 @@ type axRecord struct {
 	press, toggle, focus bool
 	adjust               bool // increment and decrement
 	disabled, focused    bool
-	text                 bool   // a text field element (axtext_darwin.go)
-	editable             bool   // its value can be set (set_value)
-	value                string // its published value
+	text                 bool       // a text field element (axtext_darwin.go)
+	editable             bool       // its value can be set (set_value)
+	value                string     // its published value
+	ext                  axExtAttrs // pure-Go ARIA and heading attributes
 }
 
 var axRegistry = struct {
@@ -451,8 +463,9 @@ func (w *window) publishAX(root *platform.AXNode) {
 		send(w.view, "setAccessibilityLabel:", nsString(label))
 		ax.label = label
 	}
+	prevFocusEl := w.axFocused()
 	w.markStandIns(pub)
-	kids, changed := w.axChildren(top, ax.topNodes, ax.top, axKey{}, w.view, 0, 0, true, pub)
+	kids, changed := w.axChildren(top, ax.topNodes, ax.top, axKey{}, w.view, 0, 0, axClip{}, axCtxNone, true, pub)
 	if changed {
 		send(w.view, "setAccessibilityChildren:", axKidsArray(kids))
 	}
@@ -460,25 +473,10 @@ func (w *window) publishAX(root *platform.AXNode) {
 	for _, r := range pub.removed {
 		w.retireAXTree(r.key, r.parentKey, pub)
 	}
-	if pub.focused == 0 && ax.focusKey != (axKey{}) {
-		// Not visited: still focused if its subtree was published
-		// unchanged.
-		if info := ax.nodes[ax.focusKey]; info != nil && info.focused {
-			pub.focused, pub.focusKey = info.el, ax.focusKey
-		}
-	}
-	ax.focusKey = pub.focusKey
-	// Publish the application-level focused element, but never override
-	// focus in another window; nil restores AppKit's own resolution.
-	app := w.app.nsApp
-	if pub.focused != 0 && sendBool(w.nsWindow, "isKeyWindow") {
-		send(app, "setAccessibilityApplicationFocusedUIElement:", pub.focused)
-		ax.appFocus = pub.focused
-	} else if ax.appFocus != 0 {
-		if send(app, "accessibilityApplicationFocusedUIElement") == ax.appFocus {
-			send(app, "setAccessibilityApplicationFocusedUIElement:", objc.ID(0))
-		}
-		ax.appFocus = 0
+	effectiveEl := w.resolveAXFocus(pub)
+	w.syncAXAppFocus(effectiveEl)
+	if effectiveEl != 0 && effectiveEl != prevFocusEl {
+		pub.notes = append(pub.notes, axNote{effectiveEl, "AXFocusedUIElementChanged"})
 	}
 	if pub.changed && w.live() {
 		nsAccessibilityPostNotification(w.view, nsString("AXLayoutChanged"))
@@ -491,14 +489,63 @@ func (w *window) publishAX(root *platform.AXNode) {
 	}
 }
 
-// axFocused returns the element of the focused node published last, or 0
-// when none is (main thread).
+// resolveAXFocus updates rawFocusKey and resolves any ActiveDescendantID
+// target after the full tree walk and retire pass complete.
+func (w *window) resolveAXFocus(pub *axPublish) objc.ID {
+	ax := &w.ax
+	if pub.focused == 0 && ax.rawFocusKey != (axKey{}) {
+		if info := ax.nodes[ax.rawFocusKey]; info != nil && info.focused {
+			pub.focused, pub.focusKey = info.el, ax.rawFocusKey
+		}
+	}
+	ax.rawFocusKey = pub.focusKey
+	effectiveKey, effectiveEl := pub.focusKey, pub.focused
+	if effectiveKey != (axKey{}) {
+		if owner := ax.nodes[effectiveKey]; owner != nil && owner.node != nil && owner.node.ActiveDescendantID != "" {
+			targetKey := axKey{id: owner.node.ActiveDescendantID}
+			if target := ax.nodes[targetKey]; target != nil && target.el != 0 {
+				effectiveKey, effectiveEl = targetKey, target.el
+			}
+		}
+	}
+	ax.focusKey = effectiveKey
+	return effectiveEl
+}
+
+// syncAXAppFocus publishes the application-level focused element without
+// overriding focus in another window; nil restores AppKit's own resolution.
+func (w *window) syncAXAppFocus(focused objc.ID) {
+	app := w.app.nsApp
+	if focused != 0 && sendBool(w.nsWindow, "isKeyWindow") {
+		send(app, "setAccessibilityApplicationFocusedUIElement:", focused)
+		w.ax.appFocus = focused
+		return
+	}
+	if w.ax.appFocus != 0 {
+		if send(app, "accessibilityApplicationFocusedUIElement") == w.ax.appFocus {
+			send(app, "setAccessibilityApplicationFocusedUIElement:", objc.ID(0))
+		}
+		w.ax.appFocus = 0
+	}
+}
+
+// axFocused returns the effective focused element (including ActiveDescendantID
+// projection) published last, or 0 when none is (main thread).
 func (w *window) axFocused() objc.ID {
 	if w.ax.focusKey == (axKey{}) {
 		return 0
 	}
-	if info := w.ax.nodes[w.ax.focusKey]; info != nil && info.focused {
+	info := w.ax.nodes[w.ax.focusKey]
+	if info == nil {
+		return 0
+	}
+	if info.focused {
 		return info.el
+	}
+	if w.ax.rawFocusKey != (axKey{}) {
+		if raw := w.ax.nodes[w.ax.rawFocusKey]; raw != nil && raw.focused {
+			return info.el
+		}
 	}
 	return 0
 }
@@ -568,7 +615,7 @@ func (pub *axPublish) mark(w *window, key axKey) {
 // they were published as; same tells parent is the element they were
 // published under, at the same offset. It returns what nodes are published
 // as, and whether that changed.
-func (w *window) axChildren(nodes, prev []*platform.AXNode, kids []axKid, parentKey axKey, parent objc.ID, dx, dy float32, same bool, pub *axPublish) ([]axKid, bool) {
+func (w *window) axChildren(nodes, prev []*platform.AXNode, kids []axKid, parentKey axKey, parent objc.ID, dx, dy float32, clip axClip, ctx axCollectionCtx, same bool, pub *axPublish) ([]axKid, bool) {
 	ax := &w.ax
 	if len(ax.placed) > 0 {
 		for _, k := range kids {
@@ -598,7 +645,7 @@ func (w *window) axChildren(nodes, prev []*platform.AXNode, kids []axKid, parent
 			ax.placed[n.ID] = parentKey
 			continue
 		}
-		if el := w.axElement(n, key, parentKey, parent, dx, dy, pub); el != 0 {
+		if el := w.axElement(n, key, parentKey, parent, dx, dy, clip, ctx, pub); el != 0 {
 			out[i] = axKid{key: key, el: el}
 		}
 	}
@@ -638,7 +685,7 @@ func axKidsArray(kids []axKid) objc.ID {
 // axElement publishes n at key under parent, offset by dx, dy into window
 // coordinates, and returns its element, or 0 for a key already published
 // (a duplicate).
-func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc.ID, dx, dy float32, pub *axPublish) objc.ID {
+func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc.ID, dx, dy float32, clip axClip, ctx axCollectionCtx, pub *axPublish) objc.ID {
 	ax := &w.ax
 	info := ax.nodes[key]
 	var prev axInfo
@@ -646,13 +693,14 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 		if info.gen == pub.gen {
 			return 0 // duplicate key: publish the first occurrence only
 		}
-		if info.node == n && info.parent == parent && info.dx == dx && info.dy == dy && !pub.full && !pub.dirty[key] {
+		if info.node == n && info.parent == parent && info.dx == dx && info.dy == dy &&
+			info.clip == clip && info.ctx == ctx && !pub.full && !pub.dirty[key] {
 			return info.el
 		}
 		prev = *info
 	}
 	existed := info != nil
-	spec := resolveAXSpec(n)
+	spec := resolveAXSpec(n, ctx)
 	el := prev.el
 	if el != 0 && axNeedsRebuild(prev, spec, n.Secure) {
 		w.retireAX(key)
@@ -666,35 +714,55 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 		info = &axInfo{}
 		ax.nodes[key] = info
 	}
+	bx, by, bw, bh := clipNodeBounds(n, dx, dy, clip)
 	kdx, kdy := dx, dy
 	if n.Scroller {
 		kdx, kdy = dx+n.ShiftX, dy+n.ShiftY
 	}
+	kclip := clip.childClipFor(n)
+	kctx := nextAXCollectionCtx(n.Role, ctx)
+	inRegistry := syncAXRegistry(w, el, n, spec, existed, prev.inRegistry)
 	*info = axInfo{
 		el: el, node: n, parent: parent, parentKey: parentKey, gen: pub.gen,
 		role: spec.role, subrole: spec.subrole, secure: n.Secure,
-		label: n.Label, value: spec.value, help: n.Description, placeholder: n.Placeholder,
+		title: spec.title, desc: spec.desc, value: spec.value, valueText: spec.valueText,
+		help: n.Description, placeholder: n.Placeholder,
+		orientation: spec.orientation, sortDirection: spec.sortDirection,
 		modal: n.Modal, required: n.Required, ranged: spec.ranged,
-		checked: n.Checked, focused: n.Focused, classKind: spec.classKind,
-		x: n.X + dx, y: n.Y + dy, w: n.W, h: n.H,
-		dx: dx, dy: dy, kdx: kdx, kdy: kdy, collection: spec.collection,
+		checked: n.Checked, selected: n.Selected, focused: n.Focused,
+		classKind: spec.classKind, inRegistry: inRegistry,
+		x: bx, y: by, w: bw, h: bh,
+		dx: dx, dy: dy, kdx: kdx, kdy: kdy,
+		clip: clip, kclip: kclip, ctx: ctx, kctx: kctx,
+		collection: spec.collection, ext: spec.ext,
 	}
 	syncAXElementAttrs(w, el, n, spec, prev, existed, info, pub.contentH)
-	syncAXRegistry(w, el, n, spec)
 	children := axElementChildren(n)
-	// A scroll moves the children's offset: their frames are recomputed.
-	same := el == prev.el && prev.kdx == kdx && prev.kdy == kdy
-	kids, changed := w.axChildren(children, axElementChildren(prev.node), prev.kids, key, el, kdx, kdy, same, pub)
+	// A scroll shift, viewport clip change, or collection context change
+	// requires revisiting children even when AXNode pointers are shared.
+	same := el == prev.el && prev.kdx == kdx && prev.kdy == kdy && prev.kclip == kclip && prev.kctx == kctx
+	kids, changed := w.axChildren(children, axElementChildren(prev.node), prev.kids, key, el, kdx, kdy, kclip, kctx, same, pub)
 	info.kids = kids
 	if changed || el != prev.el && len(kids) > 0 {
 		send(el, "setAccessibilityChildren:", axKidsArray(kids))
 	}
 	info.selectedChildren = syncAXSelectedChildren(el, n, children, kids, prev.selectedChildren)
-	collectAXNotes(pub, el, existed, prev, n, spec.value)
+	collectAXNotes(pub, el, existed, prev, n, spec, changed)
 	if n.Focused && pub.focused == 0 {
 		pub.focused, pub.focusKey = el, key
 	}
 	return el
+}
+
+func clipNodeBounds(n *platform.AXNode, dx, dy float32, clip axClip) (x, y, w, h float32) {
+	if !clip.active {
+		return n.X + dx, n.Y + dy, n.W, n.H
+	}
+	cx, cy, cw, ch, visible := clip.clipRect(n.X, n.Y, n.W, n.H)
+	if !visible {
+		return 0, 0, 0, 0
+	}
+	return cx + dx, cy + dy, cw, ch
 }
 
 // retireAXTree retires the element of key with its descendants, unless a
@@ -773,7 +841,7 @@ func (w *window) clearAX() {
 		}
 		send(w.view, "setAccessibilityChildren:", objc.ID(0))
 	})
-	ax.top, ax.topNodes, ax.focusKey, ax.standIns, ax.placed = nil, nil, axKey{}, nil, nil
+	ax.top, ax.topNodes, ax.focusKey, ax.rawFocusKey, ax.standIns, ax.placed = nil, nil, axKey{}, axKey{}, nil, nil
 }
 
 // --- native callbacks (AmbiAXElement) ---

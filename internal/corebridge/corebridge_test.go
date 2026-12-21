@@ -1,0 +1,502 @@
+package corebridge
+
+import (
+	"context"
+	"errors"
+	"go/parser"
+	"go/token"
+	"image"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type dummyApp struct {
+	name string
+}
+
+type dummyHook struct{}
+
+func (*dummyHook) OnWindowAdded(any)    {}
+func (*dummyHook) OnWindowRemoved(any)  {}
+func (*dummyHook) OnResolveWaiters(any) {}
+func (*dummyHook) OnAppClosing()        {}
+
+type dummyAppHandle struct {
+	app        *dummyApp
+	extensions map[string]any
+	hook       AgentHook
+}
+
+func (h *dummyAppHandle) Post(fn func()) bool {
+	if fn == nil {
+		return false
+	}
+	fn()
+	return true
+}
+
+func (h *dummyAppHandle) RunSync(ctx context.Context, fn func()) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if fn != nil {
+		fn()
+	}
+	return nil
+}
+
+func (h *dummyAppHandle) Alive() bool { return h.app != nil }
+
+func (h *dummyAppHandle) PlatformApp() any { return h.app }
+
+func (h *dummyAppHandle) RegisterDesktopExtension(key string, ext any) error {
+	if h.extensions == nil {
+		h.extensions = map[string]any{}
+	}
+	h.extensions[key] = ext
+	return nil
+}
+
+func (h *dummyAppHandle) DesktopExtension(key string) (any, bool) {
+	ext, ok := h.extensions[key]
+	return ext, ok
+}
+
+func (h *dummyAppHandle) AttachAgentHook(hook AgentHook) (detach func(), err error) {
+	h.hook = hook
+	return func() { h.hook = nil }, nil
+}
+
+type dummyHeadless struct {
+	cfg    HeadlessConfig
+	closed bool
+}
+
+func (h *dummyHeadless) Close()                                  { h.closed = true }
+func (h *dummyHeadless) App() any                                { return h.cfg.App }
+func (h *dummyHeadless) Window() any                             { return h.cfg.Root }
+func (h *dummyHeadless) Run(fn func(app any))                    { fn(h.cfg.App) }
+func (h *dummyHeadless) Frame()                                  {}
+func (h *dummyHeadless) Resize(float32, float32, float32)        {}
+func (h *dummyHeadless) Errors() []error                         { return nil }
+func (h *dummyHeadless) EnableManualClock()                      { h.cfg.ManualClock = true }
+func (h *dummyHeadless) Inspect(string) (InspectInfo, error)     { return InspectInfo{}, nil }
+func (h *dummyHeadless) InspectPath(string) (InspectInfo, error) { return InspectInfo{}, nil }
+func (h *dummyHeadless) Counters() FrameCounters                 { return FrameCounters{} }
+func (h *dummyHeadless) VerifyIncremental() error                { return nil }
+
+func dummyExtractor() Extractor {
+	return Extractor{
+		AppBridge: func(app any) AppHandle {
+			a, ok := app.(*dummyApp)
+			if !ok {
+				return nil
+			}
+			return &dummyAppHandle{app: a}
+		},
+		NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
+			return &dummyHeadless{cfg: cfg}
+		},
+	}
+}
+
+func assertPanicsWith(t *testing.T, want string, fn func()) {
+	t.Helper()
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatalf("expected panic %q, got none", want)
+		}
+		got, ok := r.(string)
+		if !ok || got != want {
+			t.Fatalf("expected panic %q, got %T (%v)", want, r, r)
+		}
+	}()
+	fn()
+}
+
+func TestUnregisteredPanics(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+
+	app := &dummyApp{name: "unregistered"}
+	assertPanicsWith(t, "corebridge: core runtime not registered", func() {
+		_ = AppBridge(app)
+	})
+	assertPanicsWith(t, "corebridge: core runtime not registered", func() {
+		_ = NewHeadless(HeadlessConfig{Width: 640, Height: 480})
+	})
+}
+
+func TestNilAndTypedNilReturnNil(t *testing.T) {
+	var (
+		nilPtr      *dummyApp
+		nilSlice    []int
+		nilMap      map[string]int
+		nilFunc     func()
+		nilChan     chan int
+		nilIface    AgentHook
+		wrappedHook AgentHook = (*dummyHook)(nil)
+	)
+	cases := []struct {
+		name string
+		val  any
+	}{
+		{name: "untyped_nil", val: nil},
+		{name: "typed_nil_pointer", val: nilPtr},
+		{name: "typed_nil_interface", val: nilIface},
+		{name: "interface_wrapping_typed_nil_pointer", val: wrappedHook},
+		{name: "typed_nil_slice", val: nilSlice},
+		{name: "typed_nil_map", val: nilMap},
+		{name: "typed_nil_func", val: nilFunc},
+		{name: "typed_nil_chan", val: nilChan},
+	}
+
+	t.Run("before_register", func(t *testing.T) {
+		resetForTest()
+		t.Cleanup(resetForTest)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := AppBridge(tc.val); got != nil {
+					t.Fatalf("AppBridge(%s) = %v, want nil", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("after_register", func(t *testing.T) {
+		resetForTest()
+		t.Cleanup(resetForTest)
+		called := false
+		Register(Extractor{
+			AppBridge: func(app any) AppHandle {
+				called = true
+				return nil
+			},
+			NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
+				return &dummyHeadless{cfg: cfg}
+			},
+		})
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := AppBridge(tc.val); got != nil {
+					t.Fatalf("AppBridge(%s) = %v, want nil", tc.name, got)
+				}
+			})
+		}
+		if called {
+			t.Fatal("extractor AppBridge must not be invoked for nil or typed-nil inputs")
+		}
+	})
+}
+
+func TestRegisterValidationAndDuplicatePanic(t *testing.T) {
+	t.Run("empty_extractor", func(t *testing.T) {
+		resetForTest()
+		t.Cleanup(resetForTest)
+		assertPanicsWith(t, "corebridge: incomplete extractor registration", func() {
+			Register(Extractor{})
+		})
+	})
+
+	t.Run("missing_app_bridge", func(t *testing.T) {
+		resetForTest()
+		t.Cleanup(resetForTest)
+		assertPanicsWith(t, "corebridge: incomplete extractor registration", func() {
+			Register(Extractor{
+				NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
+					return &dummyHeadless{cfg: cfg}
+				},
+			})
+		})
+	})
+
+	t.Run("missing_new_headless", func(t *testing.T) {
+		resetForTest()
+		t.Cleanup(resetForTest)
+		assertPanicsWith(t, "corebridge: incomplete extractor registration", func() {
+			Register(Extractor{
+				AppBridge: func(app any) AppHandle { return nil },
+			})
+		})
+	})
+
+	t.Run("incomplete_register_does_not_poison_slot", func(t *testing.T) {
+		resetForTest()
+		t.Cleanup(resetForTest)
+
+		assertPanicsWith(t, "corebridge: incomplete extractor registration", func() {
+			Register(Extractor{})
+		})
+		ext := dummyExtractor()
+		Register(ext)
+
+		app := &dummyApp{name: "intact"}
+		if ah := AppBridge(app); ah == nil || ah.PlatformApp() != app {
+			t.Fatalf("AppBridge after valid Register = %v, want handle for %p", ah, app)
+		}
+
+		assertPanicsWith(t, "corebridge: incomplete extractor registration", func() {
+			Register(Extractor{AppBridge: ext.AppBridge})
+		})
+		if ah := AppBridge(app); ah == nil || ah.PlatformApp() != app {
+			t.Fatalf("AppBridge after failed incomplete Register = %v, want intact handle for %p", ah, app)
+		}
+		if hh := NewHeadless(HeadlessConfig{App: app}); hh == nil || hh.App() != app {
+			t.Fatalf("NewHeadless after failed incomplete Register = %v, want intact handle for %p", hh, app)
+		}
+	})
+
+	t.Run("mutating_caller_copy_after_register_has_no_effect", func(t *testing.T) {
+		resetForTest()
+		t.Cleanup(resetForTest)
+
+		origCalled := false
+		mutatedCalled := false
+		ext := Extractor{
+			AppBridge: func(app any) AppHandle {
+				origCalled = true
+				return &dummyAppHandle{app: app.(*dummyApp)}
+			},
+			NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
+				return &dummyHeadless{cfg: cfg}
+			},
+		}
+		Register(ext)
+		ext.AppBridge = func(any) AppHandle {
+			mutatedCalled = true
+			return nil
+		}
+		ext.NewHeadless = nil
+
+		app := &dummyApp{name: "copied"}
+		if ah := AppBridge(app); ah == nil {
+			t.Fatal("AppBridge returned nil after mutating caller extractor copy")
+		}
+		if !origCalled || mutatedCalled {
+			t.Fatalf("origCalled=%v mutatedCalled=%v, want true/false", origCalled, mutatedCalled)
+		}
+		if hh := NewHeadless(HeadlessConfig{App: app}); hh == nil {
+			t.Fatal("NewHeadless returned nil after clearing caller extractor copy")
+		}
+	})
+
+	t.Run("duplicate_register_panics", func(t *testing.T) {
+		resetForTest()
+		t.Cleanup(resetForTest)
+		ext := dummyExtractor()
+		Register(ext)
+		assertPanicsWith(t, "corebridge: extractor already registered", func() {
+			Register(ext)
+		})
+	})
+
+	t.Run("concurrent_register_exactly_one_wins", func(t *testing.T) {
+		resetForTest()
+		t.Cleanup(resetForTest)
+
+		const workers = 32
+		start := make(chan struct{})
+		var (
+			wg         sync.WaitGroup
+			succeeded  atomic.Int32
+			panicked   atomic.Int32
+			wrongPanic atomic.Int32
+		)
+
+		ext := dummyExtractor()
+		for range workers {
+			wg.Go(func() {
+				<-start
+				defer func() {
+					if r := recover(); r != nil {
+						if msg, ok := r.(string); ok && msg == "corebridge: extractor already registered" {
+							panicked.Add(1)
+						} else {
+							wrongPanic.Add(1)
+						}
+					}
+				}()
+				Register(ext)
+				succeeded.Add(1)
+			})
+		}
+
+		close(start)
+		wg.Wait()
+
+		if got := succeeded.Load(); got != 1 {
+			t.Fatalf("succeeded = %d, want 1", got)
+		}
+		if got := panicked.Load(); got != workers-1 {
+			t.Fatalf("panicked = %d, want %d", got, workers-1)
+		}
+		if got := wrongPanic.Load(); got != 0 {
+			t.Fatalf("wrongPanic = %d, want 0", got)
+		}
+	})
+}
+
+func TestMultiInstanceIsolationAndTypeMismatch(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+	Register(dummyExtractor())
+
+	// Non-nil values of unrelated types (including uncomparable types and
+	// mismatched pointers) return nil without panicking.
+	mismatchedCases := []struct {
+		name string
+		val  any
+	}{
+		{name: "string", val: "not-an-app"},
+		{name: "int", val: 42},
+		{name: "mismatched_pointer", val: new(int)},
+		{name: "non_nil_slice", val: []int{1}},
+		{name: "non_nil_map", val: map[string]int{"a": 1}},
+		{name: "non_nil_func", val: func() {}},
+		{name: "uncomparable_struct", val: struct{ s []int }{s: []int{1}}},
+	}
+	for _, tc := range mismatchedCases {
+		t.Run("mismatch_"+tc.name, func(t *testing.T) {
+			if got := AppBridge(tc.val); got != nil {
+				t.Fatalf("AppBridge(%s) = %v, want nil", tc.name, got)
+			}
+		})
+	}
+
+	const instances = 16
+	t.Run("parallel_instances", func(t *testing.T) {
+		for i := range instances {
+			t.Run("instance_"+strconv.Itoa(i), func(t *testing.T) {
+				t.Parallel()
+				name := "app-" + strconv.Itoa(i)
+				app := &dummyApp{name: name}
+				ah := AppBridge(app)
+				if ah == nil {
+					t.Fatalf("AppBridge(%s) = nil", name)
+				}
+				if got, ok := ah.PlatformApp().(*dummyApp); !ok || got != app {
+					t.Fatalf("PlatformApp() = %v, want %p", got, app)
+				}
+				if err := ah.RegisterDesktopExtension("tray", name); err != nil {
+					t.Fatalf("RegisterDesktopExtension failed: %v", err)
+				}
+				if ext, ok := ah.DesktopExtension("tray"); !ok || ext != name {
+					t.Fatalf("DesktopExtension = (%v, %v), want (%q, true)", ext, ok, name)
+				}
+				hh := NewHeadless(HeadlessConfig{
+					App:    app,
+					Root:   name,
+					Width:  800,
+					Height: 600,
+					Scale:  2,
+				})
+				if hh == nil {
+					t.Fatal("NewHeadless returned nil")
+				}
+				if got, ok := hh.App().(*dummyApp); !ok || got != app {
+					t.Fatalf("headless.App() = %v, want %p", got, app)
+				}
+				if got, ok := hh.Window().(string); !ok || got != name {
+					t.Fatalf("headless.Window() = %v, want %q", got, name)
+				}
+				hh.Close()
+			})
+		}
+	})
+}
+
+func TestErrDidNotSettleAndOptionalInterfaces(t *testing.T) {
+	t.Parallel()
+	wrapped := errors.Join(errors.New("frame limit"), ErrDidNotSettle)
+	if !errors.Is(wrapped, ErrDidNotSettle) {
+		t.Fatalf("errors.Is(%v, ErrDidNotSettle) = false", wrapped)
+	}
+
+	// Compile-time check that DTOs and optional interfaces remain self-contained
+	// pure-value contracts using only Go standard library types.
+	var _ = (HeadlessInput)(nil)
+	var _ = (HeadlessMotion)(nil)
+	var _ = (HeadlessSemantics)(nil)
+	var _ = (HeadlessAsync)(nil)
+	var _ = (HeadlessWindowing)(nil)
+	var _ = func(w HeadlessWindowing) (*image.RGBA, error) { return w.Screenshot() }
+	var _ = PointerEvent{
+		Phase:         1,
+		Primary:       true,
+		Width:         120,
+		Height:        40,
+		Pressure:      0.5,
+		TiltX:         10,
+		TiltY:         -5,
+		Twist:         45,
+		ContactWidth:  12,
+		ContactHeight: 14,
+		Eraser:        false,
+		Time:          time.Unix(1, 0),
+	}
+	var _ = AXNodeSnapshot{
+		ID:       "root",
+		Role:     "window",
+		Bounds:   Rect{Width: 640, Height: 480},
+		Children: []*AXNodeSnapshot{{ID: "btn", Role: "button"}},
+	}
+	var _ = InspectInfo{
+		NodeID: 1,
+		Role:   "button",
+		Style: InspectStyle{
+			BorderWidths: [4]float32{1, 1, 1, 1},
+			OverflowX:    1,
+			OverflowY:    2,
+			GapX:         4,
+			GapY:         8,
+			FlexGrow:     1,
+			FlexShrink:   0,
+			Elevation:    2,
+		},
+		Text:   &InspectText{Redacted: true},
+		Scroll: &InspectScroll{CanScrollY: true},
+	}
+	var _ = HeadlessConfig{
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	}
+}
+
+func TestStdlibOnlyImports(t *testing.T) {
+	t.Parallel()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	fset := token.NewFileSet()
+	parsed := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("ParseFile(%s): %v", name, err)
+		}
+		parsed++
+		for _, imp := range file.Imports {
+			path, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				t.Fatalf("unquote import %s in %s: %v", imp.Path.Value, name, err)
+			}
+			if path == "C" || strings.Contains(path, ".") {
+				t.Fatalf("non-stdlib import %q in %s violates stdlib-only contract", path, name)
+			}
+		}
+	}
+	if parsed == 0 {
+		t.Fatal("expected at least one Go file")
+	}
+}

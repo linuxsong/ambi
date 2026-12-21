@@ -2,4 +2,12 @@
 
 package ui
 
+import "testing"
+
 func maybeRunMetalNativeGUIChild() {}
+
+func setScreenshotOpenFailureForTest(t *testing.T) GPUStage {
+	t.Helper()
+	t.Setenv("AMBI_WGPU_LIB", "/nonexistent/wgpu/library/path")
+	return GPUStageLibrary
+}

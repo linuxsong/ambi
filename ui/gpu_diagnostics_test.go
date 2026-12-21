@@ -415,19 +415,19 @@ func TestGPUErrorStagesAndErrNoRendererCompat(t *testing.T) {
 	}
 
 	// Verify Screenshot / renderOffscreen preserves inner *GPUError and ErrNoRenderer.
-	t.Setenv("AMBI_WGPU_LIB", "/nonexistent/wgpu/library/path")
+	wantStage := setScreenshotOpenFailureForTest(t)
 	h := NewHeadless(newView(func(*Cx) Element { return Div().Size(32) }), HeadlessOptions{Width: 64, Height: 64})
 	defer h.Close()
 	_, err := h.Screenshot()
 	if err == nil {
-		t.Fatal("Screenshot with nonexistent AMBI_WGPU_LIB succeeded")
+		t.Fatal("Screenshot with forced backend open failure succeeded")
 	}
 	if !errors.Is(err, ErrNoRenderer) {
 		t.Fatalf("Screenshot err = %v, want errors.Is(ErrNoRenderer)", err)
 	}
 	var ge *GPUError
-	if !errors.As(err, &ge) || ge.Stage != GPUStageLibrary {
-		t.Fatalf("Screenshot err = %v, want errors.As(*GPUError{Stage: GPUStageLibrary})", err)
+	if !errors.As(err, &ge) || ge.Stage != wantStage {
+		t.Fatalf("Screenshot err = %v, want errors.As(*GPUError{Stage: %s})", err, wantStage)
 	}
 }
 

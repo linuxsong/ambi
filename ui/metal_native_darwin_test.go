@@ -49,6 +49,13 @@ func maybeRunMetalNativeGUIChild() {
 	os.Exit(0)
 }
 
+func setScreenshotOpenFailureForTest(t *testing.T) GPUStage {
+	t.Helper()
+	t.Setenv("AMBI_WGPU_LIB", "/nonexistent/wgpu/library/path")
+	t.Setenv("AMBI_GPU_ADAPTER", "software")
+	return GPUStageAdapter
+}
+
 func runMetalNativeGUISubprocess(t *testing.T, mode string, extraEnv ...string) {
 	t.Helper()
 	exe, err := os.Executable()

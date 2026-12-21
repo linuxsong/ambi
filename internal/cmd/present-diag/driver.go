@@ -230,7 +230,7 @@ func runOne(ctx context.Context, cfg driverConfig, app, summary, out string, rou
 	if cfg.screen != "" {
 		env = append(env, "AMBI_PRESENT_SCREEN="+cfg.screen)
 	}
-	appArgs := []string{app, "-frames", fmt.Sprint(cfg.frames), "-duration", cfg.timeout.String()}
+	appArgs := []string{app, "-frames", strconv.Itoa(cfg.frames), "-duration", cfg.timeout.String()}
 	imagesPath := ""
 	if cfg.backend == backendMetal {
 		imagesPath = filepath.Join(dir, "loaded-images.txt")

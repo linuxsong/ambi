@@ -895,7 +895,7 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 	w.frameTx = tx
 	defer func() {
 		w.frameTx = nil
-		if !tx.styleCommitPending {
+		if !tx.commitPending {
 			tx.reset()
 		}
 		w.interPass = nil
@@ -1015,7 +1015,7 @@ func (b *windowRuntime) buildFrameWithFallback(fallback repaintFallback) (f *fra
 		w.warnAnonymousChanges(f)
 	}
 	tx.focus.clearAddedDismiss()
-	tx.styleCommitPending = true
+	tx.commitPending = true
 	return f, nil
 }
 
@@ -1565,16 +1565,31 @@ func (w *windowRuntime) renderView(v View, scope string, direction LayoutDirecti
 	if e == nil {
 		e = &viewEntry{view: v, dirty: true}
 		w.views[v] = e
+		if tx := w.activeFrameTx(); tx != nil {
+			tx.noteAddedView(e)
+		}
 	}
 	w.seeView(e)
+	prevScope := e.scope
+	if e.scope != scope || e.direction != direction {
+		if tx := w.activeFrameTx(); tx != nil {
+			tx.saveView(e)
+		}
+	}
 	e.scope, e.pass, e.direction = scope, w.passSeq, direction
 	if e.readDirection != LayoutDirectionAutomatic && e.readDirection != direction {
 		w.dirtyViewBy(e, causeDirection)
 	}
-	if e.readTheme && !themesEqual(e.themeSnapshot, th) {
+	if e.readFlags&viewReadTheme != 0 && !themesEqual(e.themeSnapshot, th) {
 		w.dirtyViewBy(e, causeTheme)
 	}
+	if e.el != nil && e.readFlags&viewReadScope != 0 && prevScope != scope {
+		w.dirtyViewBy(e, causeScope)
+	}
 	if e.dirty || e.el == nil {
+		if tx := w.activeFrameTx(); tx != nil {
+			tx.saveView(e)
+		}
 		if w.verifying() && w.verify.repaint && e.dirty {
 			panic(fmt.Sprintf("incremental verification: repaint skipped invalidated view %q", scope))
 		}
@@ -1599,7 +1614,7 @@ func (w *windowRuntime) renderView(v View, scope string, direction LayoutDirecti
 			if cx.readDirection {
 				e.readDirection = direction
 			}
-			e.readTheme = cx.readTheme
+			e.readFlags = cx.readFlags
 			e.themeSnapshot = th
 			return el
 		})

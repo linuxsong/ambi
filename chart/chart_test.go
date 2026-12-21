@@ -1398,6 +1398,7 @@ func TestPieKeyboardHighlightResize(t *testing.T) {
 	}, 400, 220)
 	w.Focus("root/resize-pie")
 	w.Press("right")
+	plot1 := w.Find("root/resize-pie/plot").Bounds
 	tip1 := w.Find("root/resize-pie/plot/tip")
 	if tip1 == nil || !strings.Contains(tipText(tip1), "A") {
 		t.Fatalf("initial keyboard tooltip missing: %v", tip1)
@@ -1407,41 +1408,72 @@ func TestPieKeyboardHighlightResize(t *testing.T) {
 	if errs := w.Errors(); len(errs) != 0 {
 		t.Fatalf("resize errors: %v", errs)
 	}
+	plot2 := w.Find("root/resize-pie/plot").Bounds
 	tip2 := w.Find("root/resize-pie/plot/tip")
 	if tip2 == nil || !strings.Contains(tipText(tip2), "A") {
 		t.Fatalf("resized keyboard tooltip missing: %v", tip2)
 	}
-	if tip2.Bounds == b1 {
-		t.Fatalf("keyboard tooltip did not follow resized plot bounds: before=%v after=%v", b1, tip2.Bounds)
+	if plot2 == plot1 {
+		t.Fatalf("plot bounds did not change after resize: %v", plot2)
+	}
+	rel1X, rel1Y := b1[0]-plot1[0], b1[1]-plot1[1]
+	rel2X, rel2Y := tip2.Bounds[0]-plot2[0], tip2.Bounds[1]-plot2[1]
+	if tip2.Bounds == b1 || (rel2X == rel1X && rel2Y == rel1Y) {
+		t.Fatalf("keyboard tooltip did not follow resized plot geometry: before=(%v rel %v,%v) after=(%v rel %v,%v)",
+			b1, rel1X, rel1Y, tip2.Bounds, rel2X, rel2Y)
 	}
 	if c.view.geom == nil {
 		t.Fatal("expected measured geometry after resize")
 	}
 }
 
+type pieObservedParent struct {
+	ui.Observed
+	height float32
+	title  string
+	sliceA float64
+	chart  *PieChart
+}
+
+func (p *pieObservedParent) Render(*ui.Cx) ui.Element {
+	// Save the chart pointer only when the output reaches Build, so diagnostic
+	// Notify reruns never replace it with an unbuilt twin.
+	var chart *PieChart
+	height, title, sliceA := p.height, p.title, p.sliceA
+	return ui.Div().Column().Width(400).Height(360).
+		Child(ui.Div().ID("apply").Size(16).OnClick(func(cx *ui.Cx) {
+			p.height = 280
+			p.title = "Updated"
+			p.sliceA = 80
+			cx.Notify()
+		})).
+		Child(ui.Observe(func(*ui.Cx) ui.Element {
+			if chart == nil {
+				chart = Pie("rebuild-pie", Slice("A", sliceA), Slice("B", 70)).Height(height).Title(title)
+				p.chart = chart
+			}
+			return chart
+		}))
+}
+
 func TestPieKeyboardHighlightRebuildHeightTitle(t *testing.T) {
-	height := float32(180)
-	title := "Initial"
-	sliceA := 30.0
-	var c *PieChart
-	w, h := headless(t, func() ui.Element {
-		c = Pie("rebuild-pie", Slice("A", sliceA), Slice("B", 70)).Height(height).Title(title)
-		return c
-	}, 400, 340)
+	parent := &pieObservedParent{height: 180, title: "Initial", sliceA: 30}
+	w, _ := headless(t, func() ui.Element { return ui.Embed(parent) }, 400, 360)
 	w.Focus("root/rebuild-pie")
 	w.Press("right")
 	tip1 := w.Find("root/rebuild-pie/plot/tip")
 	if tip1 == nil || !strings.Contains(tipText(tip1), "30%") {
 		t.Fatalf("initial tooltip = %v, want 30%%", tip1)
 	}
+	if parent.chart.view.geom == nil {
+		t.Fatal("expected initial measured geometry")
+	}
+	oldH := parent.chart.view.geom.h
 	b1 := tip1.Bounds
-	w.Run(func(app *ui.App) {
-		height = 280
-		title = "Updated"
-		sliceA = 80
-		h.renders = 0
-		app.SetTheme(ui.LightTheme())
-	})
+
+	// Update via the Observed parent's own cx.Notify so Pass 1 reuses pieChartView
+	// without falling back to the previous shown frame.
+	w.Click("root/apply")
 	if errs := w.Errors(); len(errs) != 0 {
 		t.Fatalf("rebuild errors: %v", errs)
 	}
@@ -1455,48 +1487,90 @@ func TestPieKeyboardHighlightRebuildHeightTitle(t *testing.T) {
 	if tip2.Bounds == b1 {
 		t.Fatalf("tooltip did not update for new Height: before=%v after=%v", b1, tip2.Bounds)
 	}
-	if c.view.geom == nil || c.view.geom.h != 280-24-6 {
-		t.Logf("measured geom after height change: %+v", c.view.geom)
+	if parent.chart.view.geom == nil || parent.chart.view.geom.h <= oldH {
+		t.Fatalf("measured geom height did not grow: before=%v after=%+v", oldH, parent.chart.view.geom)
 	}
 }
 
 func TestPiePass0SizeChangeRollbackRecover(t *testing.T) {
-	fail := false
+	var tripped ui.Value[bool]
+	failArmed := false
 	height := float32(200)
+	pass0ProbeCalls := 0
+	pass1FailBuilds := 0
 	var c *PieChart
 	w, _ := headless(t, func() ui.Element {
 		c = Pie("rb-pie", Slice("A", 40), Slice("B", 60)).Height(height)
-		root := ui.Div().ID("wrap").Column().Width(400).Height(320).Child(c)
-		if fail {
-			root.Child(ui.Fail(errors.New("sibling failure")))
-		}
+		root := ui.Div().ID("wrap").Column().WidthFull().Height(320).Child(c)
+		root.Child(ui.Div().ID("probe").Height(height).OnSizeChange(func(_ *ui.Cx, _ ui.Size) {
+			if failArmed {
+				pass0ProbeCalls++
+				tripped.Set(true)
+			}
+		}))
+		root.Child(ui.Observe(func(cx *ui.Cx) ui.Element {
+			if failArmed && tripped.Get(cx) {
+				pass1FailBuilds++
+				return ui.Fail(errors.New("pass1 sibling failure"))
+			}
+			return ui.Div()
+		}))
 		return root
 	}, 400, 320)
 	w.Focus("root/wrap/rb-pie")
 	w.Press("right")
-	if tip := w.Find("root/wrap/rb-pie/plot/tip"); tip == nil {
+	tip1 := w.Find("root/wrap/rb-pie/plot/tip")
+	if tip1 == nil {
 		t.Fatal("expected initial keyboard tooltip")
 	}
+	b1 := tip1.Bounds
+
+	// Height changes so Pass 0 completes layout and fires OnSizeChange for both
+	// rb-pie/plot (updating plotSize) and probe; Pass 1 then injects sibling failure.
 	w.Run(func(app *ui.App) {
 		height = 260
-		fail = true
+		failArmed = true
 		app.SetTheme(ui.LightTheme())
 	})
-	if len(w.Errors()) == 0 {
-		t.Fatal("expected sibling build failure")
+	if pass0ProbeCalls != 1 || pass1FailBuilds < 1 {
+		t.Fatalf("expected Pass 0 OnSizeChange before Pass 1 failure: probeCalls=%d failBuilds=%d", pass0ProbeCalls, pass1FailBuilds)
 	}
-	// Recover cleanly without split-brain plotSize or tooltip state.
+	errs := w.Errors()
+	if len(errs) == 0 {
+		t.Fatal("expected Pass 1 sibling build failure")
+	}
+	errsBefore := len(errs)
+
+	// Recover without calling Resize; plotSize and tooltip must match the 260px pie.
 	w.Run(func(app *ui.App) {
-		fail = false
+		failArmed = false
 		app.SetTheme(ui.LightTheme())
 	})
-	w.Resize(200, 320, 1)
-	tip := w.Find("root/wrap/rb-pie/plot/tip")
-	if tip == nil || !strings.Contains(tipText(tip), "A") {
-		t.Fatalf("tooltip missing after rollback recovery: %v", tip)
+	if got := w.Errors(); len(got) != errsBefore {
+		t.Fatalf("recovery errors: %v", got[errsBefore:])
 	}
-	if c.view.geom == nil {
-		t.Fatal("expected measured geometry after recovery")
+	tip2 := w.Find("root/wrap/rb-pie/plot/tip")
+	if tip2 == nil || !strings.Contains(tipText(tip2), "A") {
+		t.Fatalf("tooltip missing after rollback recovery: %v", tip2)
+	}
+	if c.view.geom == nil || c.view.geom.h != 260 {
+		t.Fatalf("recovered geom = %+v, want height 260", c.view.geom)
+	}
+	if tip2.Bounds == b1 {
+		t.Fatalf("recovered tooltip did not reflect height 260 without Resize: before=%v after=%v", b1, tip2.Bounds)
+	}
+
+	// Subsequent Resize must keep tracking cleanly.
+	plotBefore := w.Find("root/wrap/rb-pie/plot").Bounds
+	w.Resize(200, 320, 1)
+	if got := w.Errors(); len(got) != errsBefore {
+		t.Fatalf("post-recovery resize errors: %v", got[errsBefore:])
+	}
+	if plotAfter := w.Find("root/wrap/rb-pie/plot").Bounds; plotAfter == plotBefore {
+		t.Fatalf("plot bounds unchanged on post-recovery resize: %v", plotAfter)
+	}
+	if tip3 := w.Find("root/wrap/rb-pie/plot/tip"); tip3 == nil || !strings.Contains(tipText(tip3), "A") {
+		t.Fatalf("tooltip missing after post-recovery resize: %v", tip3)
 	}
 }
 

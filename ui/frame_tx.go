@@ -1159,6 +1159,7 @@ func (w *windowRuntime) releaseCandidateAddedView(e *viewEntry) {
 	w.forgetKeyedUses(v, nil)
 	delete(w.componentChildren, e)
 	w.dropViewValues(v)
+	w.dropSizeOwner(v)
 	w.cancelTasks(v)
 	w.dropViewFrameCallbacks(v)
 	if w.views[v] == e {

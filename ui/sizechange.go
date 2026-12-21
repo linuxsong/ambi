@@ -166,3 +166,16 @@ func (w *windowRuntime) reportSizesTo(watchers []*node, deferNotify bool) {
 		}
 	}
 }
+
+// dropSizeOwner removes every size-change owner entry pointing to v so a
+// released or rolled-back view is neither retained nor mistaken for a remount.
+func (w *windowRuntime) dropSizeOwner(v View) {
+	if len(w.sizeOwners) == 0 || v == nil {
+		return
+	}
+	for id, owner := range w.sizeOwners {
+		if owner == v {
+			delete(w.sizeOwners, id)
+		}
+	}
+}

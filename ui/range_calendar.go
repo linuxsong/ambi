@@ -2,6 +2,7 @@ package ui
 
 import (
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/cldr"
@@ -184,7 +185,7 @@ type rangeScanCache struct {
 type rangeCalendarState struct {
 	value         DateRange
 	anchor        Date
-	hovered       Date
+	suppressHover bool
 	focusedDay    Date
 	viewMonth     Date
 	pickYear      bool
@@ -198,7 +199,7 @@ type rangeCalendarState struct {
 
 func (s *rangeCalendarState) clearAnchor() {
 	s.anchor = Date{}
-	s.hovered = Date{}
+	s.suppressHover = false
 	s.scanCache = rangeScanCache{}
 }
 
@@ -256,6 +257,59 @@ func monthDiff(from, to Date) int {
 		return 0
 	}
 	return (to.Year()-from.Year())*12 + int(to.Month()-from.Month())
+}
+
+func isRangeCalendarGridID(seg string, effMonths int) bool {
+	if seg == calendarGridID {
+		return true
+	}
+	if effMonths <= 1 || !strings.HasPrefix(seg, calendarGridID+"-") {
+		return false
+	}
+	suffix := seg[len(calendarGridID)+1:]
+	if len(suffix) == 0 || suffix[0] == '0' {
+		return false
+	}
+	idx := 0
+	for i := range len(suffix) {
+		c := suffix[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		idx = idx*10 + int(c-'0')
+		if idx >= effMonths {
+			return false
+		}
+	}
+	return idx >= 1
+}
+
+// hoveredRangeCalendarDay derives the hovered calendar day from the live hover
+// chain without per-cell OnPointerMove closures or shadow state.
+func hoveredRangeCalendarDay(w *windowRuntime, full string, effMonths int) Date {
+	if w == nil || len(w.interact.hover.chain) == 0 {
+		return Date{}
+	}
+	capID := w.captureID()
+	prefixLen := len(full)
+	for _, id := range w.interact.hover.chain {
+		if len(id) <= prefixLen+1 || id[prefixLen] != '/' || !strings.HasPrefix(id, full) {
+			continue
+		}
+		gridSeg, daySeg, ok := strings.Cut(id[prefixLen+1:], "/")
+		if !ok || len(daySeg) != 10 || strings.Contains(daySeg, "/") || !isRangeCalendarGridID(gridSeg, effMonths) {
+			continue
+		}
+		if capID != "" && capID != id {
+			return Date{}
+		}
+		d, err := ParseDate(daySeg)
+		if err != nil {
+			continue
+		}
+		return d
+	}
+	return Date{}
 }
 
 func rangeCalendarDayID(full string, viewMonth Date, effMonths int, day Date) string {
@@ -704,7 +758,7 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 		e.alignViewMonth(&state, state.focusedDay)
 		dirtyState = true
 	}
-	if (e.readOnly || disabled) && (!state.anchor.IsZero() || !state.hovered.IsZero()) {
+	if (e.readOnly || disabled) && (!state.anchor.IsZero() || state.suppressHover) {
 		state.clearAnchor()
 		dirtyState = true
 	}
@@ -752,20 +806,6 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 	def.Column().Width(rangeCalendarWidth(effMonths, cellSize)).Padding(rangeCalendarPadding).Gap(6).
 		AlignSelf(Start).Shrink(0).Background(th.Surface).TextColor(th.Text).Radius(metrics.radius).applyControlBodyDefaults(metrics.fontSize)
 	root.defaults = def
-
-	if !e.readOnly && !disabled {
-		root.flags |= divBuiltInPointer
-		root.OnPointerLeave(func(cx *Cx) {
-			st, ok := storage.comp.(rangeCalendarState)
-			if ok && !st.hovered.IsZero() {
-				st.hovered = Date{}
-				storage.comp = st
-				if !st.anchor.IsZero() {
-					cx.w.markDirty()
-				}
-			}
-		})
-	}
 
 	var explicitW float32
 	if e.style.set[0]&sWidth != 0 && e.style.width.kind == lenPx {
@@ -835,6 +875,9 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 				st.viewMonth = nextView
 				st.focusedDay = nextDay
 				st.pickYear = false
+				if !st.anchor.IsZero() && !cx.w.interact.inputCtx.hasTrigger {
+					st.suppressHover = true
+				}
 				storage.comp = st
 				if cx.w.focus == joinID(full, id) {
 					stillCan := (delta < 0 && nextView.Compare(DateOf(1, time.January, 1)) > 0 && (e.min.IsZero() || nextView.Compare(calendarMonth(e.min)) > 0)) ||
@@ -917,6 +960,9 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 			st.focusedDay = nextFocused
 			st.pickYear = false
 			st.pickMonthIdx = idx
+			if !st.anchor.IsZero() && !cx.w.interact.inputCtx.hasTrigger {
+				st.suppressHover = true
+			}
 			storage.comp = st
 			cx.Focus(joinID(full, rangeCalendarTitleID(idx)))
 			cx.w.markDirty()
@@ -931,6 +977,20 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 		return root
 	}
 
+	if !state.anchor.IsZero() && state.suppressHover && !e.readOnly && !disabled {
+		// One-shot wakeup while keyboard preview suppresses a stationary pointer.
+		// updateHover runs before pointerMoved, and refreshHoverAfterCommit does
+		// not emit pointerMoved, so paging under a still cursor stays suppressed.
+		root.OnPointerMove(func(cx *Cx, _ PointerEvent) {
+			st, ok := storage.comp.(rangeCalendarState)
+			if ok && st.suppressHover {
+				st.suppressHover = false
+				storage.comp = st
+				cx.w.markDirty()
+			}
+		})
+	}
+
 	// Compute active range / preview window once per build.
 	var (
 		hasWindow bool
@@ -942,8 +1002,12 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 	if !state.anchor.IsZero() {
 		isPreview = true
 		target := state.anchor
-		if !state.hovered.IsZero() && e.fits(state.hovered) {
-			target = state.hovered
+		var hovered Date
+		if !state.suppressHover && !e.readOnly && !disabled {
+			hovered = hoveredRangeCalendarDay(w, full, effMonths)
+		}
+		if !hovered.IsZero() && e.fits(hovered) {
+			target = hovered
 		} else if w.focus != "" && onOrIn(w.focus, full) && e.fits(state.focusedDay) {
 			target = state.focusedDay
 		}
@@ -1110,18 +1174,8 @@ func (e *RangeCalendarElement) dayCell(
 		cell.TextColor(th.TextMuted)
 	}
 
-	if !dayState.Disabled && !e.readOnly {
-		cell.flags |= divBuiltInPointer
-		cell.OnPointerMove(func(cx *Cx, _ PointerEvent) {
-			st := storage.comp.(rangeCalendarState)
-			if st.hovered != day {
-				st.hovered = day
-				storage.comp = st
-				if !st.anchor.IsZero() {
-					cx.w.markDirty()
-				}
-			}
-		})
+	if !state.anchor.IsZero() && !state.suppressHover && !e.readOnly && !disabled && !dayState.Disabled {
+		cell.flags |= divHoverFullFrame
 	}
 	if !dayState.Disabled && (dayState.Unavailable || !e.readOnly) {
 		if !dayState.Unavailable {
@@ -1141,7 +1195,8 @@ func (e *RangeCalendarElement) dayCell(
 				ActiveStyle(func(s *Style) { s.Background(active) })
 		}
 		cell.OnClick(func(cx *Cx) {
-			e.moveDay(cx, storage, full, day, true, cx.w.focusVisible)
+			fromPointer := cx.w.interact.inputCtx.hasTrigger
+			e.moveDay(cx, storage, full, day, true, !fromPointer)
 			if !dayState.Unavailable && !e.readOnly {
 				e.pickDay(cx, storage, full, day)
 			}
@@ -1169,6 +1224,7 @@ func (e *RangeCalendarElement) pickDay(cx *Cx, storage *elemState, full string, 
 	st := storage.comp.(rangeCalendarState)
 	if st.anchor.IsZero() {
 		st.anchor = day
+		st.suppressHover = !(cx != nil && cx.w != nil && cx.w.interact.inputCtx.hasTrigger)
 		st.scanCache = rangeScanCache{}
 		storage.comp = st
 		cx.w.markDirty()
@@ -1198,7 +1254,11 @@ func (e *RangeCalendarElement) moveDay(cx *Cx, storage *elemState, full string, 
 	}
 	st := storage.comp.(rangeCalendarState)
 	if keyboard {
-		st.hovered = Date{}
+		if !st.anchor.IsZero() {
+			st.suppressHover = true
+		}
+	} else {
+		st.suppressHover = false
 	}
 	st.focusedDay = next
 	st.pickYear = false

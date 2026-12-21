@@ -272,6 +272,7 @@ var incrementalHoverChainAccesses = map[string]accessAuditEntry{
 	"runtime.go:isHovered:hoverOwnership.chain":                      {1, "Single source of truth lookup for live hover chain."},
 	"input.go:setHoverChain:hoverOwnership.chain":                    {3, "Updates hover chain and diffs entered/exited nodes."},
 	"interaction.go:retireHoverInternal:hoverOwnership.chain":        {2, "Stage 1 clears hover chain and captures exited IDs."},
+	"range_calendar.go:hoveredRangeCalendarDay:hoverOwnership.chain": {2, "Derives hovered RangeCalendar cell from live hover chain without per-cell closures."},
 }
 
 var incrementalIsHoveredCalls = map[string]accessAuditEntry{

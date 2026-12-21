@@ -2,6 +2,7 @@ package ui
 
 import (
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -1139,18 +1140,22 @@ func TestRangeCalendarScanBoundsAndAnchorCache(t *testing.T) {
 	var outBeforeHover uint64
 	h.do(func() { outBeforeHover = h.w.views[v].output })
 	farCalls = 0
-	must(t, h.Hover("rc/grid/2026-05-25"))
+	must(t, h.Hover("rc/grid/2026-05-21"))
 	firstHoverCalls := farCalls
-	farCalls = 0
-	must(t, h.Hover("rc/grid/2026-05-26"))
-	secondHoverCalls := farCalls
+	for day := 22; day <= 30; day++ {
+		farCalls = 0
+		must(t, h.Hover("rc/grid/2026-05-"+strconv.Itoa(day)))
+		if farCalls >= firstHoverCalls {
+			t.Fatalf("hover day %d unexpectedly rescanned: first=%d got=%d", day, firstHoverCalls, farCalls)
+		}
+	}
 	var outAfterHover uint64
 	h.do(func() { outAfterHover = h.w.views[v].output })
 	if outAfterHover != outBeforeHover {
-		t.Fatalf("pure hover unexpectedly re-rendered owner view: output %d -> %d", outBeforeHover, outAfterHover)
+		t.Fatalf("pure hover across 10 cells unexpectedly re-rendered owner view: output %d -> %d", outBeforeHover, outAfterHover)
 	}
-	if firstHoverCalls <= 60 || secondHoverCalls >= firstHoverCalls {
-		t.Fatalf("expected hover cache to skip rescan: first=%d second=%d", firstHoverCalls, secondHoverCalls)
+	if firstHoverCalls <= 60 {
+		t.Fatalf("expected initial far hover to scan through May 20 block: first=%d", firstHoverCalls)
 	}
 	if !states[DateOf(2026, time.May, 19)].InRange {
 		t.Fatal("expected preview band to reach May 19 before May 20 block")
@@ -1269,4 +1274,207 @@ func TestRangeCalendarUnavailableRangeOnlyDisplayEntryAndSingleDayPick(t *testin
 		t.Fatalf("anchor==day UnavailableRange-only pickDay called fn %d times, want 1", pickCalls)
 	}
 	noErrors(t, h)
+}
+
+func TestRangeCalendarHoverChainIsolationAndCapture(t *testing.T) {
+	// Grid segment validator rejects leading zeros, signs, non-digits, and out-of-range indices.
+	for _, tc := range []struct {
+		seg       string
+		effMonths int
+		want      bool
+	}{
+		{"grid", 1, true},
+		{"grid", 2, true},
+		{"grid-1", 1, false},
+		{"grid-1", 2, true},
+		{"grid-2", 2, false},
+		{"grid-0", 3, false},
+		{"grid-01", 3, false},
+		{"grid-+1", 3, false},
+		{"grid--1", 3, false},
+		{"grid-a", 3, false},
+		{"other", 3, false},
+	} {
+		if got := isRangeCalendarGridID(tc.seg, tc.effMonths); got != tc.want {
+			t.Fatalf("isRangeCalendarGridID(%q, %d) = %v, want %v", tc.seg, tc.effMonths, got, tc.want)
+		}
+	}
+
+	// Prefix boundary check ("rc2/..." must not match "rc").
+	var w windowRuntime
+	w.interact.hover.chain = []string{"rc2/grid/2026-01-15"}
+	if got := hoveredRangeCalendarDay(&w, "rc", 2); !got.IsZero() {
+		t.Fatalf("prefix collision matched %s", got)
+	}
+
+	inRangeModes(t, 720, 480, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+		t.Helper()
+		states := make(map[Date]RangeDayState)
+		d10 := DateOf(2026, time.January, 10)
+		d12 := DateOf(2026, time.January, 12)
+		d15 := DateOf(2026, time.January, 15)
+		view := newView(func(*Cx) Element {
+			rc := RangeCalendar("rc", DateRange{}).
+				Locale(Locale{RegionalFormat: "en-US"}).
+				DayContent(func(_ *Cx, d Date, st RangeDayState) Element {
+					states[d] = st
+					if d == d10 {
+						// Grandchild carries another date string as its ID.
+						return Div().ID("2026-01-15").Size(16)
+					}
+					return nil
+				})
+			rc.initialDay = d10
+			return Div().ID("root").Column().Gap(8).Child(
+				Button("ext", "Ext").OnClick(func(*Cx) {}),
+				rc,
+			)
+		})
+		h := headless(t, view)
+		noErrors(t, h)
+
+		// Pick anchor on Jan 12 via pointer.
+		must(t, h.Click("root/rc/grid/2026-01-12"))
+
+		// Hover grandchild ID("2026-01-15") inside Jan 10 cell: preview must match Jan 10, never Jan 15.
+		must(t, h.Hover("root/rc/grid/2026-01-10/content/2026-01-15"))
+		if !states[d10].InRange || !states[d10].RangeStart || states[d15].InRange {
+			t.Fatalf("grandchild date ID polluted hover preview: d10=%+v d15=%+v", states[d10], states[d15])
+		}
+
+		// Pressing PointerDown on hovered D15 must preserve [D12, D15] preview without flicker.
+		must(t, h.Hover("root/rc/grid/2026-01-15"))
+		if !states[d15].RangeEnd || !states[d12].RangeStart {
+			t.Fatalf("hover preview before PointerDown mismatch: d12=%+v d15=%+v", states[d12], states[d15])
+		}
+		h.do(func() {
+			n := h.w.presented.byID.get("root/rc/grid/2026-01-15")
+			c := n.bounds.Center()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: c.X, Y: c.Y, Button: platform.ButtonLeft, Clicks: 1})
+		})
+		h.Settle()
+		if !states[d15].RangeEnd || !states[d12].RangeStart {
+			t.Fatalf("PointerDown on hovered cell dropped preview: d12=%+v d15=%+v", states[d12], states[d15])
+		}
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: 0, Y: 0, Button: platform.ButtonLeft, Clicks: 1})
+		})
+		h.Settle()
+
+		// Move off D15 onto ext so preview resets to [D12, D12], then drag from ext across D15.
+		must(t, h.Hover("root/ext"))
+		if states[d15].InRange {
+			t.Fatalf("hovering ext did not clear D15 preview: d15=%+v", states[d15])
+		}
+		var dragHovered Date
+		h.do(func() {
+			ext := h.w.presented.byID.get("root/ext")
+			ec := ext.bounds.Center()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: ec.X, Y: ec.Y, Button: platform.ButtonLeft, Clicks: 1})
+			day := h.w.presented.byID.get("root/rc/grid/2026-01-15")
+			dc := day.bounds.Center()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dc.X, Y: dc.Y})
+			dragHovered = hoveredRangeCalendarDay(h.w, "root/rc", 2)
+		})
+		h.Settle()
+		if !dragHovered.IsZero() || states[d15].InRange {
+			t.Fatalf("external captured drag unexpectedly updated preview: dragHovered=%s d15=%+v", dragHovered, states[d15])
+		}
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: 0, Y: 0, Button: platform.ButtonLeft, Clicks: 1})
+		})
+		h.Settle()
+		noErrors(t, h)
+	})
+}
+
+func TestRangeCalendarKeyboardSuppressHoverAndWakeup(t *testing.T) {
+	inRangeModes(t, 720, 480, func(t *testing.T, headless func(*testing.T, View) *Headless) {
+		t.Helper()
+		states := make(map[Date]RangeDayState)
+		renders := 0
+		d1 := DateOf(2026, time.January, 10)
+		d2 := DateOf(2026, time.January, 11)
+		d5 := DateOf(2026, time.January, 14)
+		view := newView(func(*Cx) Element {
+			renders++
+			rc := RangeCalendar("rc", DateRange{}).
+				Locale(Locale{RegionalFormat: "en-US"}).
+				DayContent(func(_ *Cx, d Date, st RangeDayState) Element {
+					states[d] = st
+					return nil
+				})
+			rc.initialDay = d1
+			return Div().ID("root").Column().Gap(8).Child(
+				rc,
+				Popover("pop").Label("Info").Content(Text("Active")),
+			)
+		})
+		h := headless(t, view)
+		noErrors(t, h)
+
+		// 1. Focus D1 first, then click D1 via pointer; hovering 10 cells must not re-render owner view.
+		h.Focus("root/rc/grid/2026-01-10")
+		must(t, h.Click("root/rc/grid/2026-01-10"))
+		var outBefore uint64
+		h.do(func() { outBefore = h.w.views[view].output })
+		for day := 11; day <= 20; day++ {
+			must(t, h.Hover("root/rc/grid/2026-01-"+strconv.Itoa(day)))
+		}
+		var outAfter uint64
+		h.do(func() { outAfter = h.w.views[view].output })
+		if outAfter != outBefore {
+			t.Fatalf("pure hover after Focus+Click re-rendered owner view: output %d -> %d (renders=%d)", outBefore, outAfter, renders)
+		}
+
+		// 2. Hover D5 ([D1, D5]), then press Right (focus -> D2): stationary pointer on D5 is suppressed.
+		must(t, h.Hover("root/rc/grid/2026-01-14"))
+		if !states[d5].RangeEnd {
+			t.Fatalf("hover D5 did not preview [D1, D5]: d5=%+v", states[d5])
+		}
+		must(t, h.Press("right"))
+		if !states[d2].RangeEnd || states[d5].InRange {
+			t.Fatalf("keyboard Right did not suppress stationary hover on D5: d2=%+v d5=%+v", states[d2], states[d5])
+		}
+
+		// 3. Moving pointer 1px inside D5 wakes mouse preview back to [D1, D5] even with an active Popover.
+		h.do(func() {
+			n := h.w.presented.byID.get("root/rc/grid/2026-01-14")
+			c := n.bounds.Center()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: c.X + 1, Y: c.Y})
+		})
+		h.Settle()
+		if !states[d5].RangeEnd || !states[d1].RangeStart {
+			t.Fatalf("1px move inside D5 did not wake mouse preview: d1=%+v d5=%+v", states[d1], states[d5])
+		}
+
+		// 4. PageDown while pointer rests on D5 keeps hover suppressed (stationary cursor does not hijack preview).
+		must(t, h.Press("pagedown"))
+		var suppressed bool
+		h.do(func() { suppressed = h.w.states["root/rc"].comp.(rangeCalendarState).suppressHover })
+		if !suppressed {
+			t.Fatal("PageDown under stationary pointer cleared suppressHover")
+		}
+		must(t, h.Press("pageup"))
+
+		// 5. Leaving D5 and returning to the exact same center coordinate resumes mouse preview.
+		h.LeaveWindow()
+		must(t, h.Hover("root/rc/grid/2026-01-14"))
+		if !states[d5].RangeEnd {
+			t.Fatalf("re-entering D5 did not resume mouse preview: d5=%+v", states[d5])
+		}
+
+		// 6. Click D1 -> Escape (focusVisible=false) -> move mouse onto D5 -> press Enter to pick anchor:
+		//    keyboard Enter sets suppressHover=true so the stationary pointer on D5 stays suppressed.
+		must(t, h.Press("escape")) // cancel anchor (keeps focus on D1)
+		must(t, h.Click("root/rc/grid/2026-01-10"))
+		must(t, h.Press("escape")) // clears anchor; focusVisible is false until keyboard navigation
+		must(t, h.Hover("root/rc/grid/2026-01-14"))
+		must(t, h.Press("enter")) // pick anchor on D1 via keyboard while pointer rests on D5
+		h.do(func() { suppressed = h.w.states["root/rc"].comp.(rangeCalendarState).suppressHover })
+		if !suppressed || states[d5].InRange {
+			t.Fatalf("keyboard Enter anchor failed to suppress stationary D5 hover: suppressed=%v d5=%+v", suppressed, states[d5])
+		}
+		noErrors(t, h)
+	})
 }

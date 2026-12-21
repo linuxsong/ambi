@@ -28,6 +28,7 @@ type diagConfig struct {
 	frames    int
 	width     float32
 	height    float32
+	imagesOut string
 }
 
 func defaultDiagConfig() diagConfig {
@@ -48,6 +49,7 @@ func parseDiagFlags(args []string) (diagConfig, error) {
 	fs.IntVar(&active1Based, "active-row", active1Based, "1-based row animated every frame")
 	fs.DurationVar(&cfg.duration, "duration", cfg.duration, "run duration before exiting (0 runs until closed or -frames)")
 	fs.IntVar(&cfg.frames, "frames", 0, "quit after this many frames (0: no limit)")
+	fs.StringVar(&cfg.imagesOut, "images-out", "", "write loaded runtime image paths to this file before exiting")
 	if err := fs.Parse(args); err != nil {
 		return diagConfig{}, err
 	}
@@ -136,6 +138,14 @@ func main() {
 			time.AfterFunc(cfg.duration, func() { app.Post(app.Quit) })
 		}
 	})
+	if cfg.imagesOut != "" {
+		if werr := writeLoadedImages(cfg.imagesOut); werr != nil {
+			fmt.Fprintln(os.Stderr, "present-diag: images-out:", werr)
+			if err == nil {
+				err = werr
+			}
+		}
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

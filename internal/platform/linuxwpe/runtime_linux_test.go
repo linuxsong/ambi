@@ -624,7 +624,7 @@ func TestWebViewHostMockNilGuardsAndEvalLifecycle(t *testing.T) {
 		h.onScriptMessage(0x10, false)
 		_ = h.onScriptDialog(0x10)
 		_ = h.onFileChooser(0x10)
-		h.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 5, Y: 5})
+		h.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 5, Y: 5})
 		h.scroll(platform.ScrollEvent{X: 5, Y: 5, DY: 10})
 		h.key(platform.KeyEvent{Down: true, Key: "a", Text: "a"})
 		_ = h.navigate("https://example.com")
@@ -1244,5 +1244,64 @@ func TestOnBufferRenderedTightRowsAndPixelFormats(t *testing.T) {
 	}
 	if _, verAfter := h.frames.Front(); verAfter != verBeforeFailures {
 		t.Fatalf("failure paths mutated frame version: %d -> %d", verBeforeFailures, verAfter)
+	}
+}
+
+func TestWPEPointerCancelClearsState(t *testing.T) {
+	type moveEv struct {
+		kind uint32
+		mods uint32
+	}
+	var moves []moveEv
+	var buttons []uint32
+	rt := &Runtime{
+		wpeEventPointerMoveNew: func(kind uint32, _ uintptr, _ uint32, _ uint32, mods uint32, _, _, _, _ float64) uintptr {
+			moves = append(moves, moveEv{kind: kind, mods: mods})
+			return 0x101
+		},
+		wpeEventPointerButtonNew: func(_ uint32, _ uintptr, _ uint32, _ uint32, _ uint32, btn uint32, _, _ float64, _ uint32) uintptr {
+			buttons = append(buttons, btn)
+			return 0x102
+		},
+		wpeViewEvent:  func(uintptr, uintptr) {},
+		wpeEventUnref: func(uintptr) {},
+	}
+	h := &webViewHost{rt: rt, wpeView: 0x200}
+
+	if h.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: 10, Y: 20, Button: platform.PointerButtonNone, Clicks: 1}) {
+		t.Fatal("PointerButtonNone down should be rejected")
+	}
+	if h.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: 10, Y: 20, Button: platform.PointerButtonNone, Clicks: 1}) {
+		t.Fatal("PointerButtonNone up should be rejected")
+	}
+	if !h.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: 10, Y: 20, Button: platform.PointerButtonPrimary, Clicks: 1}) {
+		t.Fatal("primary down rejected")
+	}
+	if !h.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: 10, Y: 20, Button: platform.PointerButtonBack, Clicks: 1}) {
+		t.Fatal("back down rejected")
+	}
+	if h.buttonBits == 0 || !h.pointerInside {
+		t.Fatalf("after downs: bits=%#x inside=%v", h.buttonBits, h.pointerInside)
+	}
+	if len(buttons) != 2 || buttons[0] != wpeButtonPrimary || buttons[1] != wpeButtonBack {
+		t.Fatalf("buttons sent to WPE = %v, want [%d %d]", buttons, wpeButtonPrimary, wpeButtonBack)
+	}
+
+	// Single-button cancel of an unmapped modifier bit must keep primary held.
+	if !h.pointer(platform.PointerEvent{Phase: platform.PointerCancel, Button: platform.PointerButtonBack}) {
+		t.Fatal("back PointerCancel rejected")
+	}
+	if h.buttonBits != wpeModButton1 || !h.pointerInside {
+		t.Fatalf("back cancel disturbed primary: bits=%#x inside=%v", h.buttonBits, h.pointerInside)
+	}
+
+	if !h.pointer(platform.PointerEvent{Phase: platform.PointerCancel, Button: platform.PointerButtonNone}) {
+		t.Fatal("whole-stream PointerCancel rejected")
+	}
+	if h.buttonBits != 0 || h.pointerInside {
+		t.Fatalf("cancel left state bits=%#x inside=%v", h.buttonBits, h.pointerInside)
+	}
+	if n := len(moves); n == 0 || moves[n-1].kind != wpeEventPointerLeave || moves[n-1].mods != 0 {
+		t.Fatalf("cancel moves = %+v, want final PointerLeave with 0 mods", moves)
 	}
 }

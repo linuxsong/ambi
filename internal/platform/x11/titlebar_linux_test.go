@@ -394,7 +394,7 @@ func (h *harness) pointAt(w *window, r *chromeRecorder, x, y int32) {
 			return false
 		}
 		e := r.pointers[len(r.pointers)-1]
-		return e.Kind == platform.PointerMove && e.X == w.logical(x) && e.Y == w.logical(y)
+		return e.Phase == platform.PointerMove && e.X == w.logical(x) && e.Y == w.logical(y)
 	})
 }
 
@@ -426,18 +426,18 @@ func (r *chromeRecorder) WindowRegionAt(_ float32, y float32) platform.WindowReg
 
 func (r *chromeRecorder) Pointer(e platform.PointerEvent) {
 	r.recorder.Pointer(e)
-	switch e.Kind {
+	switch e.Phase {
 	case platform.PointerDown:
-		if e.Button == platform.ButtonLeft {
+		if e.Button == platform.PointerButtonPrimary {
 			r.primaryPresses++
 		}
 		if r.WindowRegionAt(e.X, e.Y) != platform.WindowRegionMove {
 			return
 		}
 		switch e.Button {
-		case platform.ButtonRight:
+		case platform.PointerButtonSecondary:
 			r.w.TitleBarGesture(platform.TitleBarSecondaryClick, e.X, e.Y)
-		case platform.ButtonLeft:
+		case platform.PointerButtonPrimary:
 			if e.Clicks == 2 {
 				r.moveArmed = false
 				r.doubleClicks++
@@ -454,7 +454,7 @@ func (r *chromeRecorder) Pointer(e platform.PointerEvent) {
 			r.w.BeginMove()
 		}
 	case platform.PointerUp:
-		if e.Button == platform.ButtonLeft {
+		if e.Button == platform.PointerButtonPrimary {
 			r.moveArmed = false
 		}
 	}
@@ -498,4 +498,37 @@ func (tx *testX) titleBarSettings(p *plat, layout, doubleClick string) (uint64, 
 	tx.x.sendEvent(tx.dpy, tx.root, 0, maskStructure, &ev)
 	tx.sync()
 	return owner, write
+}
+
+func TestBeginMoveClearsPrimaryButtonMask(t *testing.T) {
+	h := &recorder{}
+	ungrabbed := 0
+	sent := 0
+	p := &plat{
+		dpy:  1,
+		root: 2,
+		x: &xlibAPI{
+			ungrabPointer: func(uintptr, uint64) int32 { ungrabbed++; return 1 },
+			sendEvent:     func(uintptr, uint64, int32, int64, *xEvent) int32 { sent++; return 1 },
+			flush:         func(uintptr) int32 { return 1 },
+		},
+	}
+	w := &window{
+		p:          p,
+		h:          h,
+		id:         10,
+		buttons:    platform.PointerButtonsPrimary | platform.PointerButtonsSecondary,
+		decoration: &windowDecoration{primaryHeld: true},
+	}
+	w.BeginMove()
+	if ungrabbed != 1 || sent != 1 || !w.decoration.moveResize {
+		t.Fatalf("BeginMove state: ungrab=%d sent=%d moveResize=%v", ungrabbed, sent, w.decoration.moveResize)
+	}
+	if w.buttons != platform.PointerButtonsSecondary {
+		t.Fatalf("w.buttons after BeginMove = %v, want only Secondary", w.buttons)
+	}
+	w.pointerMove(30, 40, 0, time.Unix(1, 0))
+	if len(h.pointers) != 1 || h.pointers[0].Buttons != platform.PointerButtonsSecondary {
+		t.Fatalf("post-BeginMove motion carried stale primary mask: %+v", h.pointers)
+	}
 }

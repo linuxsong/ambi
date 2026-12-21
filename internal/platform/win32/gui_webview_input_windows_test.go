@@ -44,7 +44,7 @@ func TestGUIWebViewFocusAndKeyboard(t *testing.T) {
 		field, gpu := h.screen(w, spec.Rect.X+20, spec.Rect.Y+16), h.screen(w, 240, 200)
 		click := func(pt point) {
 			h.moveTo(pt)
-			h.click(platform.ButtonLeft)
+			h.click(platform.PointerButtonPrimary)
 		}
 		focused := func() bool {
 			focus := call(procWebGetFocus)
@@ -248,11 +248,11 @@ func TestGUIWebViewFocusAndKeyboard(t *testing.T) {
 			return h.p.menuWindow == w && h.menuMode() && h.threadWindow(classMenu, 0) != 0
 		}, rec.dump, h.threadState)
 		h.moveTo(h.screen(other, 100, 60))
-		h.click(platform.ButtonLeft)
+		h.click(platform.PointerButtonPrimary)
 		h.waitFor("outside click exits menu and activates other without WebViewEventFocusOut", func() bool {
 			return !h.menuMode() && w.webMenuFocus == menuWebFocusIdle &&
 				holdsForeground(other) && !w.focused && w.webFocused != nil &&
-				slices.ContainsFunc(otherRec.pointers, func(ev platform.PointerEvent) bool { return ev.Kind == platform.PointerUp })
+				slices.ContainsFunc(otherRec.pointers, func(ev platform.PointerEvent) bool { return ev.Phase == platform.PointerUp })
 		}, rec.dump, h.threadState)
 		h.do(func() {
 			if rec.saw(platform.WebViewEventFocusOut, nil) {
@@ -347,7 +347,7 @@ func TestGUIWebViewFocusAndKeyboard(t *testing.T) {
 		click(field)
 		h.waitFor("disabled WebView passes pointer input to Ambi", func() bool {
 			return !focused() && slices.ContainsFunc(rec.pointers[pointers:], func(ev platform.PointerEvent) bool {
-				return ev.Kind == platform.PointerDown
+				return ev.Phase == platform.PointerDown
 			})
 		})
 	})
@@ -427,7 +427,7 @@ func TestGUIWebViewNewWindows(t *testing.T) {
 			return rec.saw(platform.WebViewEventMessage, func(ev platform.WebViewEvent) bool { return ev.Data == "attempted" })
 		}, rec.dump)
 		h.moveTo(h.screen(w, spec.Rect.X+25, spec.Rect.Y+12))
-		h.click(platform.ButtonLeft)
+		h.click(platform.PointerButtonPrimary)
 		h.waitFor("gesture popup event", func() bool {
 			return rec.saw(platform.WebViewEventNewWindow, func(ev platform.WebViewEvent) bool { return ev.URL == server.URL+"/gesture" })
 		}, rec.dump)

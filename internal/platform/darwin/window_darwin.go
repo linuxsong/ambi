@@ -77,6 +77,7 @@ type window struct {
 
 	cursor        platform.Cursor
 	pointerInside bool
+	buttons       platform.PointerButtons
 	focusReported bool
 	extDragActive bool
 	scrolling     gesturePairing // trackpad scroll (scroll)
@@ -1316,7 +1317,7 @@ func (w *window) location(event objc.ID) nsPoint {
 	return msgConvPoint(w.view, sel("convertPoint:fromView:"), p, objc.ID(0))
 }
 
-func (w *window) pointer(event objc.ID, kind platform.PointerKind, button platform.MouseButton) {
+func (w *window) pointer(event objc.ID, phase platform.PointerPhase, button platform.PointerButton) {
 	if !w.live() {
 		return
 	}
@@ -1327,39 +1328,66 @@ func (w *window) pointer(event objc.ID, kind platform.PointerKind, button platfo
 		platform.NoteInputTime(w.h, at)
 		defer platform.NoteInputTime(w.h, time.Time{})
 	}
-	if button == platform.ButtonLeft {
-		if kind == platform.PointerUp || kind == platform.PointerDown {
+	if button == platform.PointerButtonPrimary {
+		if phase == platform.PointerUp || phase == platform.PointerDown {
 			w.saveTitleBarMouseDown(0)
 		}
-		if w.imeMouse(event, kind) {
+		if w.imeMouse(event, phase) {
 			return
 		}
-		if kind == platform.PointerDown && w.TitleBarArea().Height > 0 {
+		if phase == platform.PointerDown && w.TitleBarArea().Height > 0 {
 			w.saveTitleBarMouseDown(event)
 		}
 	}
+	eventButton := button
+	switch phase {
+	case platform.PointerDown:
+		if bit, ok := button.Mask(); ok {
+			w.buttons |= bit
+		}
+	case platform.PointerUp:
+		if bit, ok := button.Mask(); ok {
+			w.buttons &^= bit
+		}
+	case platform.PointerMove, platform.PointerLeave:
+		// Motion and leave never carry a single transitioning button (macOS
+		// dragged selectors only identify which button initiated the gesture).
+		eventButton = platform.PointerButtonNone
+	case platform.PointerCancel:
+	}
 	p := w.location(event)
 	e := platform.PointerEvent{
-		Kind: kind, X: float32(p.X), Y: float32(p.Y), Button: button,
+		Phase: phase, Type: platform.PointerMouse, Primary: true,
+		X: float32(p.X), Y: float32(p.Y), Button: eventButton, Buttons: w.buttons,
 		Mods: modifiersFromFlags(uint64(send(event, "modifierFlags"))),
 		Time: at,
 	}
-	switch kind {
+	switch phase {
 	case platform.PointerDown, platform.PointerUp:
 		e.Clicks = int(int64(send(event, "clickCount")))
 	case platform.PointerMove:
 		w.pointerInside = true
 	case platform.PointerLeave:
 		w.pointerInside = false
+	case platform.PointerCancel:
 	}
 	w.h.Pointer(e)
 }
 
-func (w *window) otherButton(event objc.ID) (platform.MouseButton, bool) {
-	if int64(send(event, "buttonNumber")) == 2 {
-		return platform.ButtonMiddle, true
+func (w *window) otherButton(event objc.ID) (platform.PointerButton, bool) {
+	return darwinOtherButton(int64(send(event, "buttonNumber")))
+}
+
+func darwinOtherButton(buttonNumber int64) (platform.PointerButton, bool) {
+	switch buttonNumber {
+	case 2:
+		return platform.PointerButtonMiddle, true
+	case 3:
+		return platform.PointerButtonBack, true
+	case 4:
+		return platform.PointerButtonForward, true
 	}
-	return 0, false
+	return platform.PointerButtonNone, false
 }
 
 func (w *window) scroll(event objc.ID) {

@@ -1037,36 +1037,101 @@ const (
 	ModCmd
 )
 
-// PointerKind classifies pointer events.
-type PointerKind uint8
+// PointerPhase classifies platform pointer events. Values 1..5 preserve the
+// established platform event wire order.
+type PointerPhase uint8
 
 const (
-	PointerMove PointerKind = iota + 1
+	PointerMove PointerPhase = iota + 1
 	PointerDown
 	PointerUp
 	PointerLeave
-	// PointerCancel releases the indicated button's capture without
-	// committing a drag, activating its target or delivering a click.
+	// PointerCancel releases active capture without committing a drag,
+	// activating its target or delivering a click.
 	PointerCancel
 )
 
-// MouseButton identifies a button for PointerDown, PointerUp or PointerCancel.
-type MouseButton uint8
+// PointerType identifies the physical input device kind of a pointer stream.
+type PointerType uint8
 
 const (
-	ButtonLeft MouseButton = iota
-	ButtonRight
-	ButtonMiddle
+	PointerMouse PointerType = iota
+	PointerTouch
+	PointerPen
 )
+
+// PointerButton identifies the transitioning button for PointerDown, PointerUp,
+// or a single-button PointerCancel, or PointerButtonNone when an event has no
+// single transitioning button (such as PointerMove, PointerLeave, or a
+// whole-stream PointerCancel).
+type PointerButton uint8
+
+const (
+	PointerButtonNone PointerButton = iota
+	PointerButtonPrimary
+	PointerButtonSecondary
+	PointerButtonMiddle
+	PointerButtonBack
+	PointerButtonForward
+)
+
+// PointerButtonCount is the number of concrete buttons in PointerButton.
+const PointerButtonCount = int(PointerButtonForward)
+
+// PointerButtons is the bitmask of currently held pointer buttons.
+type PointerButtons uint8
+
+const (
+	PointerButtonsNone      PointerButtons = 0
+	PointerButtonsPrimary   PointerButtons = 1 << (PointerButtonPrimary - 1)
+	PointerButtonsSecondary PointerButtons = 1 << (PointerButtonSecondary - 1)
+	PointerButtonsMiddle    PointerButtons = 1 << (PointerButtonMiddle - 1)
+	PointerButtonsBack      PointerButtons = 1 << (PointerButtonBack - 1)
+	PointerButtonsForward   PointerButtons = 1 << (PointerButtonForward - 1)
+)
+
+// Mask returns the single-button bit in PointerButtons for b and whether b is a
+// concrete button (PointerButtonPrimary..PointerButtonForward).
+func (b PointerButton) Mask() (PointerButtons, bool) {
+	if b < PointerButtonPrimary || b > PointerButtonForward {
+		return 0, false
+	}
+	return 1 << (b - PointerButtonPrimary), true
+}
+
+// Index returns the zero-based array index in [0, PointerButtonCount) for b and
+// whether b is a concrete button.
+func (b PointerButton) Index() (int, bool) {
+	if b < PointerButtonPrimary || b > PointerButtonForward {
+		return -1, false
+	}
+	return int(b - PointerButtonPrimary), true
+}
+
+// Has reports whether m contains the concrete button b.
+func (m PointerButtons) Has(b PointerButton) bool {
+	bit, ok := b.Mask()
+	return ok && m&bit != 0
+}
 
 // PointerEvent is in logical pixels relative to the content's top-left.
 type PointerEvent struct {
-	Kind   PointerKind
-	X, Y   float32
-	Button MouseButton
-	Clicks int
-	Mods   Modifiers
-	Time   time.Time // native event time; zero when unknown (see MeasureInputTime)
+	Phase         PointerPhase
+	Type          PointerType
+	Primary       bool
+	Button        PointerButton
+	Buttons       PointerButtons
+	Eraser        bool // true while a pen eraser/inverted tip is active
+	PointerID     int
+	X, Y          float32
+	Clicks        int
+	Mods          Modifiers
+	Pressure      float32   // normalized [0, 1]; 0 when unavailable
+	TiltX, TiltY  float32   // [-90, 90] degrees; 0 when unavailable
+	Twist         float32   // [0, 360) degrees; 0 when unavailable
+	ContactWidth  float32   // logical pixels; 0 when unavailable
+	ContactHeight float32   // logical pixels; 0 when unavailable
+	Time          time.Time // native event time; zero when unknown (see MeasureInputTime)
 }
 
 // ScrollEvent deltas are in logical pixels; positive DY scrolls content up

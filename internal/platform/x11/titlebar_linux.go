@@ -388,8 +388,9 @@ func (w *window) BeginMove() {
 func (w *window) beginMoveResize(direction int) {
 	d, p := w.decoration, w.p
 	d.moveResize = true
-	// Release the implicit grab on the client pointer before handing it to
-	// the WM. XUngrabPointer releases our core or XI2 grab on that pointer.
+	// Clear the handed-off primary button bit and release the client pointer
+	// grab before transferring control to the WM, which swallows the release.
+	w.buttons &^= platform.PointerButtonsPrimary
 	p.x.ungrabPointer(p.dpy, 0)
 	w.sendWindowManagerMessage(p.atoms.netWMMoveResize, [5]int64{
 		int64(d.pressX), int64(d.pressY), int64(direction), primaryXButton, moveResizeApplication,
@@ -490,7 +491,16 @@ func (w *window) pointerMove(x, y int32, state uint32, at time.Time) {
 		w.setResizeCursor(w.resizeEdgeAt(lx, ly))
 	}
 	// As on Wayland, motion over the resize strip still updates content hover.
-	w.h.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: lx, Y: ly, Mods: modifiersFromState(state), Time: at})
+	w.h.Pointer(platform.PointerEvent{
+		Phase:   platform.PointerMove,
+		Type:    platform.PointerMouse,
+		Primary: true,
+		X:       lx,
+		Y:       ly,
+		Buttons: w.buttons,
+		Mods:    modifiersFromState(state),
+		Time:    at,
+	})
 }
 
 func (w *window) setResizeCursor(edge linuxdesktop.ResizeEdge) {

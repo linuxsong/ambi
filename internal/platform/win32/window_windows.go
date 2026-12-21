@@ -624,11 +624,26 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmLButtonDown, wmRButtonDown, wmMButtonDown:
 		w.altTap = false
-		w.buttonDown(mouseButton(m), lParamPoint(lParam))
+		if b, ok := win32PointerButton(m, wParam); ok {
+			w.buttonDown(b, lParamPoint(lParam))
+		}
 		return 0
 	case wmLButtonUp, wmRButtonUp, wmMButtonUp:
-		w.buttonUp(mouseButton(m), lParamPoint(lParam))
+		if b, ok := win32PointerButton(m, wParam); ok {
+			w.buttonUp(b, lParamPoint(lParam))
+		}
 		return 0
+	case wmXButtonDown:
+		w.altTap = false
+		if b, ok := win32PointerButton(m, wParam); ok {
+			w.buttonDown(b, lParamPoint(lParam))
+			return 1
+		}
+	case wmXButtonUp:
+		if b, ok := win32PointerButton(m, wParam); ok {
+			w.buttonUp(b, lParamPoint(lParam))
+			return 1
+		}
 	case wmNCMouseMove:
 		if w.overlayActive() {
 			if wParam == htCaption || titleBarButton(wParam) {
@@ -645,26 +660,26 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 	case wmNCLButtonDown, wmNCLButtonDblClk:
 		w.altTap = false
 		if w.overlayActive() && titleBarButton(wParam) {
-			w.buttonDown(platform.ButtonLeft, w.clientPoint(lParamPoint(lParam)))
+			w.buttonDown(platform.PointerButtonPrimary, w.clientPoint(lParamPoint(lParam)))
 			return 0
 		}
 	case wmNCLButtonUp:
-		if w.overlayActive() && (titleBarButton(wParam) || w.buttons&(1<<platform.ButtonLeft) != 0) {
-			w.buttonUp(platform.ButtonLeft, w.clientPoint(lParamPoint(lParam)))
+		if w.overlayActive() && (titleBarButton(wParam) || w.buttons.Has(platform.PointerButtonPrimary)) {
+			w.buttonUp(platform.PointerButtonPrimary, w.clientPoint(lParamPoint(lParam)))
 			return 0
 		}
 	case wmNCRButtonDown, wmNCRButtonDblClk:
 		w.altTap = false
 		if w.overlayActive() && wParam == htCaption {
-			w.buttonDown(platform.ButtonRight, w.clientPoint(lParamPoint(lParam)))
+			w.buttonDown(platform.PointerButtonSecondary, w.clientPoint(lParamPoint(lParam)))
 			return 0
 		}
 	case wmNCRButtonUp:
-		if w.overlayActive() && (wParam == htCaption || w.buttons&(1<<platform.ButtonRight) != 0) {
-			w.buttonUp(platform.ButtonRight, w.clientPoint(lParamPoint(lParam)))
+		if w.overlayActive() && (wParam == htCaption || w.buttons.Has(platform.PointerButtonSecondary)) {
+			w.buttonUp(platform.PointerButtonSecondary, w.clientPoint(lParamPoint(lParam)))
 			return 0
 		}
-	case wmXButtonDown, wmNCMButtonDown, wmNCXButtonDown, wmCancelMode:
+	case wmNCMButtonDown, wmNCXButtonDown, wmCancelMode:
 		w.altTap = false
 	case wmCaptureChanged:
 		if lParam != w.hwnd {
@@ -843,14 +858,23 @@ func (w *window) focusChanged(focused bool) {
 
 // ---- Pointer ----
 
-func mouseButton(m uint32) platform.MouseButton {
+func win32PointerButton(m uint32, wParam uintptr) (platform.PointerButton, bool) {
 	switch m {
+	case wmLButtonDown, wmLButtonUp:
+		return platform.PointerButtonPrimary, true
 	case wmRButtonDown, wmRButtonUp:
-		return platform.ButtonRight
+		return platform.PointerButtonSecondary, true
 	case wmMButtonDown, wmMButtonUp:
-		return platform.ButtonMiddle
+		return platform.PointerButtonMiddle, true
+	case wmXButtonDown, wmXButtonUp, wmNCXButtonDown, wmNCXButtonUp:
+		switch uint16((wParam >> 16) & 0xffff) {
+		case xbutton1:
+			return platform.PointerButtonBack, true
+		case xbutton2:
+			return platform.PointerButtonForward, true
+		}
 	}
-	return platform.ButtonLeft
+	return platform.PointerButtonNone, false
 }
 
 func lParamPoint(lParam uintptr) point {
@@ -866,16 +890,27 @@ func (w *window) mods() platform.Modifiers { return modifiers(keyDown, w.altGr) 
 
 // pointer reports a pointer event caused by the posted mouse message being
 // handled.
-func (w *window) pointer(kind platform.PointerKind, pt point, b platform.MouseButton, clicks int) {
-	w.pointerAt(kind, pt, b, clicks, postedTime())
+func (w *window) pointer(phase platform.PointerPhase, pt point, b platform.PointerButton, clicks int) {
+	w.pointerAt(phase, pt, b, clicks, postedTime())
 }
 
 // pointerAt reports a pointer event; at is zero when no input message caused
 // it.
-func (w *window) pointerAt(kind platform.PointerKind, pt point, b platform.MouseButton, clicks int, at time.Time) {
+func (w *window) pointerAt(phase platform.PointerPhase, pt point, b platform.PointerButton, clicks int, at time.Time) {
 	x, y := w.logical(pt)
 	w.p.enterUI()
-	w.h.Pointer(platform.PointerEvent{Kind: kind, X: x, Y: y, Button: b, Clicks: clicks, Mods: w.mods(), Time: at})
+	w.h.Pointer(platform.PointerEvent{
+		Phase:   phase,
+		Type:    platform.PointerMouse,
+		Primary: true,
+		X:       x,
+		Y:       y,
+		Button:  b,
+		Buttons: w.buttons,
+		Clicks:  clicks,
+		Mods:    w.mods(),
+		Time:    at,
+	})
 	w.p.leaveUI()
 }
 
@@ -897,7 +932,7 @@ func (w *window) trackLeave(nonClient bool) {
 func (w *window) mouseMove(pt point, nonClient bool) {
 	w.trackLeave(nonClient)
 	w.hover = true
-	w.pointer(platform.PointerMove, pt, 0, 0)
+	w.pointer(platform.PointerMove, pt, platform.PointerButtonNone, 0)
 }
 
 func (w *window) mouseLeave(nonClient bool) {
@@ -925,7 +960,7 @@ func (w *window) mouseLeave(nonClient bool) {
 func (w *window) leavePointer(at time.Time) {
 	if w.hover && w.buttons == 0 {
 		w.hover = false
-		w.pointerAt(platform.PointerLeave, point{}, 0, 0, at)
+		w.pointerAt(platform.PointerLeave, point{}, platform.PointerButtonNone, 0, at)
 	}
 }
 
@@ -947,7 +982,12 @@ func windowFromPoint(pt point) uintptr {
 	return call(procWindowFromPoint, uintptr(uint32(pt.x))|uintptr(uint32(pt.y))<<32)
 }
 
-func (w *window) buttonDown(b platform.MouseButton, pt point) {
+func (w *window) buttonDown(b platform.PointerButton, pt point) {
+	bit, okMask := b.Mask()
+	idx, okIdx := b.Index()
+	if !okMask || !okIdx {
+		return
+	}
 	if w.webFocused != nil {
 		w.webFocused.returnWebFocus(0)
 	}
@@ -963,23 +1003,25 @@ func (w *window) buttonDown(b platform.MouseButton, pt point) {
 			return
 		}
 	}
-	w.buttons |= 1 << b
+	w.buttons |= bit
 	t := uint32(call(procGetMessageTime))
 	n := w.clicks.press(b, t, pt.x, pt.y, uint32(call(procGetDoubleClickTime)),
 		systemMetric(smCXDoubleClk, w.dpi), systemMetric(smCYDoubleClk, w.dpi))
-	w.downClicks[b] = n
+	w.downClicks[idx] = n
 	w.hover = true
 	w.pointer(platform.PointerDown, pt, b, n)
 }
 
-func (w *window) buttonUp(b platform.MouseButton, pt point) {
-	if w.buttons&(1<<b) == 0 {
+func (w *window) buttonUp(b platform.PointerButton, pt point) {
+	bit, okMask := b.Mask()
+	idx, okIdx := b.Index()
+	if !okMask || !okIdx || w.buttons&bit == 0 {
 		return // pressed elsewhere
 	}
-	w.buttons &^= 1 << b
+	w.buttons &^= bit
 	// Read before the handler, which may run a nested message loop.
 	at := postedTime()
-	w.pointerAt(platform.PointerUp, pt, b, w.downClicks[b], at)
+	w.pointerAt(platform.PointerUp, pt, b, w.downClicks[idx], at)
 	if w.buttons == 0 && !w.closed {
 		w.releaseOwnCapture()
 		w.trackAfterCapture(at)

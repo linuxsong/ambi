@@ -1219,7 +1219,7 @@ func (h *webViewHost) pointer(ev platform.PointerEvent) bool {
 		}
 	}
 
-	switch ev.Kind {
+	switch ev.Phase {
 	case platform.PointerMove:
 		if rt.wpeEventPointerMoveNew == nil {
 			return false
@@ -1232,7 +1232,8 @@ func (h *webViewHost) pointer(ev platform.PointerEvent) bool {
 		return true
 
 	case platform.PointerDown:
-		if rt.wpeEventPointerButtonNew == nil {
+		btn := MapButton(ev.Button)
+		if btn == 0 || rt.wpeEventPointerButtonNew == nil {
 			return false
 		}
 		ensureEnter(MapModifiers(ev.Mods, h.buttonBits))
@@ -1240,18 +1241,32 @@ func (h *webViewHost) pointer(ev platform.PointerEvent) bool {
 		h.buttonBits |= ButtonModifierBit(ev.Button)
 		pressCount := uint32(max(1, ev.Clicks))
 		mods := MapModifiers(ev.Mods, h.buttonBits)
-		h.dispatchWPEEvent(rt.wpeEventPointerButtonNew(wpeEventPointerDown, h.wpeView, wpeInputSourceMouse, ts, mods, MapButton(ev.Button), x, y, pressCount))
+		h.dispatchWPEEvent(rt.wpeEventPointerButtonNew(wpeEventPointerDown, h.wpeView, wpeInputSourceMouse, ts, mods, btn, x, y, pressCount))
 		return true
 
 	case platform.PointerUp:
-		if rt.wpeEventPointerButtonNew == nil {
+		btn := MapButton(ev.Button)
+		if btn == 0 || rt.wpeEventPointerButtonNew == nil {
 			return false
 		}
 		h.lastX, h.lastY = x, y
 		h.buttonBits &^= ButtonModifierBit(ev.Button)
 		mods := MapModifiers(ev.Mods, h.buttonBits)
 		// WPEPlatform requires press_count=0 on WPE_EVENT_POINTER_UP.
-		h.dispatchWPEEvent(rt.wpeEventPointerButtonNew(wpeEventPointerUp, h.wpeView, wpeInputSourceMouse, ts, mods, MapButton(ev.Button), x, y, 0))
+		h.dispatchWPEEvent(rt.wpeEventPointerButtonNew(wpeEventPointerUp, h.wpeView, wpeInputSourceMouse, ts, mods, btn, x, y, 0))
+		return true
+
+	case platform.PointerCancel:
+		if ev.Button == platform.PointerButtonNone {
+			h.buttonBits = 0
+		} else {
+			h.buttonBits &^= ButtonModifierBit(ev.Button)
+		}
+		if h.pointerInside && h.buttonBits == 0 && rt.wpeEventPointerMoveNew != nil {
+			h.pointerInside = false
+			mods := MapModifiers(ev.Mods, 0)
+			h.dispatchWPEEvent(rt.wpeEventPointerMoveNew(wpeEventPointerLeave, h.wpeView, wpeInputSourceMouse, ts, mods, x, y, 0, 0))
+		}
 		return true
 
 	case platform.PointerLeave:

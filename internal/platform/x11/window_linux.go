@@ -168,8 +168,9 @@ type window struct {
 	rateStale            bool          // interval must be queried again (moved, resized, CRTCs changed)
 	cursor               platform.Cursor
 	clicks               clickCounter
-	downClicks           [3]int // click count of the press, repeated on release
-	motionTime           uint64 // server time of the earliest MotionNotify coalesced into the next one; 0 when none
+	buttons              platform.PointerButtons
+	downClicks           [platform.PointerButtonCount]int // click count of the press, repeated on release
+	motionTime           uint64                           // server time of the earliest MotionNotify coalesced into the next one; 0 when none
 
 	textActive bool
 	textID     string // ID of the active text field
@@ -1580,7 +1581,16 @@ func (w *window) handle(ev *xEvent) {
 		e := eventAs[xCrossingEvent](ev)
 		if e.Detail != notifyInferior {
 			w.setResizeCursor(0)
-			w.h.Pointer(platform.PointerEvent{Kind: platform.PointerLeave, X: w.logical(e.X), Y: w.logical(e.Y), Mods: modifiersFromState(e.State), Time: inputTime(e.Time)})
+			w.h.Pointer(platform.PointerEvent{
+				Phase:   platform.PointerLeave,
+				Type:    platform.PointerMouse,
+				Primary: true,
+				X:       w.logical(e.X),
+				Y:       w.logical(e.Y),
+				Buttons: w.buttons,
+				Mods:    modifiersFromState(e.State),
+				Time:    inputTime(e.Time),
+			})
 		}
 	case evFocusIn, evFocusOut:
 		w.focusChange(eventAs[xFocusChangeEvent](ev))
@@ -1652,6 +1662,7 @@ func (w *window) handle(ev *xEvent) {
 			d.primaryHeld = false
 			d.moveResize = false
 		}
+		w.buttons = 0
 		w.setResizeCursor(0)
 		w.noteOcclusionTransition(wasOccluded)
 	case evVisibilityNotify:
@@ -1747,12 +1758,30 @@ func (w *window) button(e *xButtonEvent) {
 		if w.decoration != nil && w.decorationButton(e, x, y) {
 			return
 		}
-		pe := platform.PointerEvent{Kind: platform.PointerUp, X: x, Y: y, Button: b, Mods: mods, Time: inputTime(e.Time)}
-		if down {
-			pe.Kind = platform.PointerDown
-			w.downClicks[b] = w.clicks.press(b, uint32(e.Time), x, y, w.p.DoubleClickInterval())
+		bit, okMask := b.Mask()
+		idx, okIdx := b.Index()
+		if !okMask || !okIdx {
+			return
 		}
-		pe.Clicks = max(w.downClicks[b], 1)
+		pe := platform.PointerEvent{
+			Phase:   platform.PointerUp,
+			Type:    platform.PointerMouse,
+			Primary: true,
+			X:       x,
+			Y:       y,
+			Button:  b,
+			Mods:    mods,
+			Time:    inputTime(e.Time),
+		}
+		if down {
+			pe.Phase = platform.PointerDown
+			w.buttons |= bit
+			w.downClicks[idx] = w.clicks.press(b, uint32(e.Time), x, y, w.p.DoubleClickInterval())
+		} else {
+			w.buttons &^= bit
+		}
+		pe.Buttons = w.buttons
+		pe.Clicks = max(w.downClicks[idx], 1)
 		w.h.Pointer(pe)
 		return
 	}

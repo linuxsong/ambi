@@ -22,11 +22,13 @@ const (
 	wpeModButton3 uint32 = 1 << 10
 )
 
-// WPE pointer button constants (wpe/WPEEvent.h).
+// WPE pointer button constants (wpe/WPEEvent.h and X11/Wayland mouse button numbers).
 const (
 	wpeButtonPrimary   uint32 = 1
 	wpeButtonMiddle    uint32 = 2
 	wpeButtonSecondary uint32 = 3
+	wpeButtonBack      uint32 = 8
+	wpeButtonForward   uint32 = 9
 )
 
 // MapCursorName maps CSS / XCursor cursor names delivered by
@@ -50,28 +52,33 @@ func MapCursorName(name string) platform.Cursor {
 	}
 }
 
-// MapButton converts platform.MouseButton to WPE button numbers (1=primary, 2=middle, 3=secondary).
-func MapButton(b platform.MouseButton) uint32 {
+// MapButton converts platform.PointerButton to WPE button numbers (1=primary,
+// 2=middle, 3=secondary, 8=back, 9=forward, 0=none).
+func MapButton(b platform.PointerButton) uint32 {
 	switch b {
-	case platform.ButtonLeft:
+	case platform.PointerButtonPrimary:
 		return wpeButtonPrimary
-	case platform.ButtonMiddle:
+	case platform.PointerButtonMiddle:
 		return wpeButtonMiddle
-	case platform.ButtonRight:
+	case platform.PointerButtonSecondary:
 		return wpeButtonSecondary
+	case platform.PointerButtonBack:
+		return wpeButtonBack
+	case platform.PointerButtonForward:
+		return wpeButtonForward
 	default:
-		return wpeButtonPrimary
+		return 0
 	}
 }
 
 // ButtonModifierBit returns the WPEModifiers pointer-button mask bit for b.
-func ButtonModifierBit(b platform.MouseButton) uint32 {
+func ButtonModifierBit(b platform.PointerButton) uint32 {
 	switch b {
-	case platform.ButtonLeft:
+	case platform.PointerButtonPrimary:
 		return wpeModButton1
-	case platform.ButtonMiddle:
+	case platform.PointerButtonMiddle:
 		return wpeModButton2
-	case platform.ButtonRight:
+	case platform.PointerButtonSecondary:
 		return wpeModButton3
 	default:
 		return 0

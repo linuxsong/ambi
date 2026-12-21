@@ -166,9 +166,9 @@ func TestX11SystemPreferencesFallbackAndClickInterval(t *testing.T) {
 				t.Fatalf("unexpected X11 XSETTINGS fallback snap = %+v", snap)
 			}
 			var cc clickCounter
-			if cc.press(platform.ButtonLeft, 1000, 10, 10, p.DoubleClickInterval()) != 1 ||
-				cc.press(platform.ButtonLeft, 1200, 10, 10, p.DoubleClickInterval()) != 2 ||
-				cc.press(platform.ButtonLeft, 1500, 10, 10, p.DoubleClickInterval()) != 1 {
+			if cc.press(platform.PointerButtonPrimary, 1000, 10, 10, p.DoubleClickInterval()) != 1 ||
+				cc.press(platform.PointerButtonPrimary, 1200, 10, 10, p.DoubleClickInterval()) != 2 ||
+				cc.press(platform.PointerButtonPrimary, 1500, 10, 10, p.DoubleClickInterval()) != 1 {
 				t.Fatal("dynamic X11 DoubleClickInterval did not bound clickCounter")
 			}
 		})

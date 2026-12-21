@@ -40,7 +40,7 @@ func checkAXElements(t *testing.T, w *window, root *platform.AXNode) {
 				continue
 			}
 			seen[key] = true
-			if info.actionable {
+			if info.classKind.isActionable() {
 				actionable++
 			}
 			el := info.el

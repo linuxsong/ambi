@@ -78,10 +78,7 @@ type axInfo struct {
 	ranged           bool // a range control: the value is a number
 	checked          int8
 	focused          bool
-	actionable       bool
-	adjust           bool // AmbiPlatformAXSlider
-	text             bool // AmbiPlatformAXTextField
-	editable         bool // AmbiPlatformAXEditableTextField
+	classKind        axClassKind
 	x, y, w, h       float32
 	selectedChildren bool
 	collection       axCollection
@@ -90,31 +87,6 @@ type axInfo struct {
 	// window coordinates, which x and y are in: the sums of the ancestors'
 	// shifts (ADR-096).
 	dx, dy, kdx, kdy float32
-}
-
-// axCollection is a node's place in a list or tree and its expanded state
-// (D1045). The zero value is a new element's: index and count hold the
-// value plus one, so that 0 is none.
-type axCollection struct {
-	expanded            int8 // 0 none, 1 collapsed, 2 expanded
-	level, index, count int
-}
-
-func axCollectionOf(n *platform.AXNode) axCollection {
-	c := axCollection{level: n.Level}
-	if n.Expanded != nil {
-		c.expanded = 1
-		if *n.Expanded {
-			c.expanded = 2
-		}
-	}
-	if n.Index != nil {
-		c.index = *n.Index + 1
-	}
-	if n.Count != nil && !n.GridView && (n.Role == "list" || n.Role == "listbox" || n.Role == "tree" || n.Role == "table" || n.Role == "grid") { // AXCollectionList uses linear item indices
-		c.count = *n.Count + 1
-	}
-	return c
 }
 
 // axKey identifies a published node: its ID, unique in a tree (the ui
@@ -172,82 +144,6 @@ var axRegistry = struct {
 	sync.Mutex
 	m map[objc.ID]axRecord
 }{m: map[objc.ID]axRecord{}}
-
-var axRoles = map[string]string{
-	"button":     "AXButton",
-	"checkbox":   "AXCheckBox",
-	"textfield":  "AXTextField",
-	"searchbox":  "AXTextField",
-	"statictext": "AXStaticText",
-	"heading":    "AXHeading",
-	"list":       "AXList",
-	"listbox":    "AXList",
-	"row":        "AXRow",
-	"option":     "AXRow",
-	"grid":       "AXTable",
-	"gridcell":   "AXCell",
-	"tree":       "AXOutline",
-	"treeitem":   "AXRow",
-	"group":      "AXGroup",
-	"scrollarea": "AXScrollArea",
-	"window":     "AXGroup",
-	"switch":     "AXCheckBox",
-	"radio":      "AXRadioButton",
-	"radiogroup": "AXRadioGroup",
-	"slider":     "AXSlider",
-	"spinbutton": "AXIncrementor",
-	"image":      "AXImage",
-	"combobox":   "AXPopUpButton",
-	"link":       "AXLink",
-
-	// Tabs, split dividers, progress bars and spinners.
-	"tablist":     "AXTabGroup",
-	"tab":         "AXRadioButton",
-	"separator":   "AXSplitter",
-	"progressbar": "AXProgressIndicator",
-
-	// Popup menus (ui.ContextMenu, ui.ButtonElement.Menu).
-	"menu":             "AXMenu",
-	"menuitem":         "AXMenuItem",
-	"menuitemcheckbox": "AXMenuItem",
-	"menuitemradio":    "AXMenuItem",
-}
-
-// axSubroles are the subroles of roles that share an AX role (Core-AAM:
-// dialogs are AXGroup with an application dialog subrole).
-var axSubroles = map[string]string{
-	"searchbox":   "AXSearchField",
-	"dialog":      "AXApplicationDialog",
-	"alertdialog": "AXApplicationAlertDialog",
-	"treeitem":    "AXOutlineRow",
-}
-
-// axNumber returns an autoreleased NSNumber of v, or nil.
-func axNumber(v *float64) objc.ID {
-	if v == nil {
-		return 0
-	}
-	return send(class("NSNumber"), "numberWithDouble:", *v)
-}
-
-// axNumberValue returns a range control's value: an autoreleased NSNumber,
-// or the string if it is not a number.
-func axNumberValue(value string) objc.ID {
-	f, err := strconv.ParseFloat(value, 64)
-	if err != nil {
-		return nsString(value)
-	}
-	return send(class("NSNumber"), "numberWithDouble:", f)
-}
-
-func hasAction(n *platform.AXNode, action string) bool {
-	for _, a := range n.Actions {
-		if a == action {
-			return true
-		}
-	}
-	return false
-}
 
 // PublishesAccessibility reports whether the semantic tree is currently
 // published. Both AccessKit and built-in NSAccessibility stay inactive until
@@ -756,86 +652,14 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 		prev = *info
 	}
 	existed := info != nil
-	press, toggle, focus := hasAction(n, "press"), hasAction(n, "toggle"), hasAction(n, "focus")
-	adjust := hasAction(n, "increment") || hasAction(n, "decrement")
-	actionable := press || toggle || focus || adjust
-	text := (n.Role == "textfield" || n.Role == "searchbox") && !n.Secure && actionable && !adjust
-	editable := text && hasAction(n, "set_value")
-	ranged := n.Min != nil || n.Max != nil
-	role := axRoles[n.Role]
-	if role == "" {
-		role = "AXGroup"
-	}
-	value := n.Value
-	if n.Role == "statictext" && value == "" {
-		value = n.Label
-	}
-	subrole := axSubroles[n.Role]
-	if n.GridView {
-		switch n.Role {
-		case "grid":
-			role, subrole = "AXList", "AXCollectionList"
-		case "gridcell":
-			role = "AXGroup"
-		}
-	}
-	if n.Role == "button" && n.Checked >= 0 {
-		// A toggle button, like AppKit's push on/push off NSButton.
-		role, subrole = "AXCheckBox", "AXToggle"
-	}
-	if n.Role == "combobox" && n.Editable {
-		role = "AXComboBox" // like NSComboBox; a Select is an AXPopUpButton
-	}
-	if n.Role == "textfield" && n.Multiline {
-		role = "AXTextArea" // like NSTextView
-	}
+	spec := resolveAXSpec(n)
 	el := prev.el
-	if el != 0 && (prev.role != role || prev.subrole != subrole || prev.secure != n.Secure || prev.actionable != actionable || prev.adjust != adjust ||
-		prev.text != text || prev.editable != editable) {
+	if el != 0 && axNeedsRebuild(prev, spec, n.Secure) {
 		w.retireAX(key)
 		el, existed, info = 0, false, nil
 	}
 	if el == 0 {
-		// Elements without actions use the plain class so they do not
-		// advertise AXPress, only adjustable ones advertise AXIncrement
-		// and AXDecrement, and only text fields the text attributes.
-		cls := class("NSAccessibilityElement")
-		switch {
-		case editable:
-			cls = objc.ID(clsAXEditableText)
-		case text:
-			cls = objc.ID(clsAXTextField)
-		case adjust:
-			cls = objc.ID(clsAXSlider)
-		case actionable:
-			cls = objc.ID(clsAXElement)
-		}
-		el = send(cls, "new")
-		send(el, "setAccessibilityElement:", true)
-		send(el, "setAccessibilityIdentifier:", nsString(n.ID))
-		send(el, "setAccessibilityRole:", nsString(role))
-		if n.Secure {
-			// Like NSSecureTextField: assistive technologies announce a
-			// secure text field and get no value (the ui reports none).
-			send(el, "setAccessibilitySubrole:", nsString("AXSecureTextField"))
-		} else if subrole != "" {
-			send(el, "setAccessibilitySubrole:", nsString(subrole))
-		}
-		send(el, "setAccessibilityWindow:", w.nsWindow)
-		send(el, "setAccessibilityTopLevelUIElement:", w.nsWindow)
-		if text {
-			// Stored once so AppKit lists these attributes however it
-			// derives the list; AmbiPlatformAXTextField's getters answer.
-			// The settable ones are stored by NSAccessibilityElement's
-			// setters: an editable field's own are an assistive
-			// technology's.
-			sup := &objcSuper{receiver: el, class: clsAXTextField}
-			send(el, "setAccessibilityNumberOfCharacters:", int64(0))
-			msgSuperRange(sup, sel("setAccessibilitySelectedTextRange:"), nsRange{})
-			msgSuperID(sup, sel("setAccessibilitySelectedTextRanges:"), send(class("NSArray"), "arrayWithObject:", axRangeValue(nsRange{})))
-			send(el, "setAccessibilityVisibleCharacterRange:", nsRange{})
-			send(el, "setAccessibilityInsertionPointLineNumber:", int64(0))
-		}
+		el = createAXElement(w, n, spec)
 		pub.changed = true
 	}
 	if info == nil {
@@ -846,94 +670,17 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 	if n.Scroller {
 		kdx, kdy = dx+n.ShiftX, dy+n.ShiftY
 	}
-	*info = axInfo{el: el, node: n, parent: parent, parentKey: parentKey, gen: pub.gen,
-		role: role, subrole: subrole, secure: n.Secure, label: n.Label, value: value, help: n.Description, placeholder: n.Placeholder,
-		modal: n.Modal, required: n.Required,
-		ranged: ranged, checked: n.Checked, focused: n.Focused,
-		actionable: actionable, adjust: adjust, text: text, editable: editable, x: n.X + dx, y: n.Y + dy, w: n.W, h: n.H,
-		dx: dx, dy: dy, kdx: kdx, kdy: kdy, collection: axCollectionOf(n)}
-	send(el, "setAccessibilityParent:", parent)
-	if !existed || prev.label != n.Label {
-		send(el, "setAccessibilityLabel:", nsString(n.Label))
+	*info = axInfo{
+		el: el, node: n, parent: parent, parentKey: parentKey, gen: pub.gen,
+		role: spec.role, subrole: spec.subrole, secure: n.Secure,
+		label: n.Label, value: spec.value, help: n.Description, placeholder: n.Placeholder,
+		modal: n.Modal, required: n.Required, ranged: spec.ranged,
+		checked: n.Checked, focused: n.Focused, classKind: spec.classKind,
+		x: n.X + dx, y: n.Y + dy, w: n.W, h: n.H,
+		dx: dx, dy: dy, kdx: kdx, kdy: kdy, collection: spec.collection,
 	}
-	if !existed || prev.help != n.Description {
-		send(el, "setAccessibilityHelp:", nsString(n.Description))
-	}
-	if !existed || prev.placeholder != n.Placeholder {
-		send(el, "setAccessibilityPlaceholderValue:", nsString(n.Placeholder))
-	}
-	if !existed || prev.modal != n.Modal {
-		send(el, "setAccessibilityModal:", n.Modal)
-	}
-	if !existed || prev.required != n.Required {
-		send(el, "setAccessibilityRequired:", n.Required)
-	}
-	setValue := func(v objc.ID) {
-		if text {
-			// AmbiPlatformAXEditableTextField's setter is an assistive
-			// technology's edit.
-			msgSuperID(&objcSuper{receiver: el, class: clsAXTextField}, sel("setAccessibilityValue:"), v)
-			return
-		}
-		send(el, "setAccessibilityValue:", v)
-	}
-	switch {
-	case (n.Role == "checkbox" || n.Role == "switch" || n.Role == "radio" || n.Role == "button" ||
-		n.Role == "menuitemcheckbox" || n.Role == "menuitemradio") && n.Checked >= 0:
-		if !existed || prev.checked != n.Checked {
-			setValue(send(class("NSNumber"), "numberWithInteger:", int64(n.Checked)))
-		}
-	case ranged:
-		// Like NSSlider: a number between the bounds, which assistive
-		// technologies may show as a percentage.
-		if !existed || prev.value != value || !prev.ranged {
-			setValue(axNumberValue(value))
-		}
-	case value != "" || prev.value != "" || text:
-		if !existed || prev.value != value || prev.ranged {
-			setValue(nsString(value))
-		}
-	}
-	if ranged || prev.ranged {
-		send(el, "setAccessibilityMinValue:", axNumber(n.Min))
-		send(el, "setAccessibilityMaxValue:", axNumber(n.Max))
-	}
-	var was axCollection
-	if existed {
-		was = prev.collection
-	}
-	if c := info.collection; c != was {
-		// Like NSOutlineView rows: a level from 0, disclosed; other
-		// nodes (menu buttons) are expanded.
-		if c.level != was.level {
-			send(el, "setAccessibilityDisclosureLevel:", int64(max(c.level-1, 0)))
-		}
-		if c.expanded != was.expanded {
-			if n.Role == "treeitem" {
-				send(el, "setAccessibilityDisclosed:", c.expanded == 2)
-			} else {
-				send(el, "setAccessibilityExpanded:", c.expanded == 2)
-			}
-		}
-		if c.index != was.index {
-			send(el, "setAccessibilityIndex:", int64(max(c.index-1, 0)))
-		}
-		if c.count != was.count {
-			send(el, "setAccessibilityRowCount:", int64(max(c.count-1, 0)))
-		}
-	}
-	send(el, "setAccessibilityEnabled:", !n.Disabled)
-	send(el, "setAccessibilitySelected:", n.Selected)
-	if !actionable {
-		send(el, "setAccessibilityFocused:", n.Focused)
-	}
-	send(el, "setAccessibilityFrame:", w.screenRect(info.x, info.y, n.W, n.H, pub.contentH))
-	if actionable {
-		axRegistry.Lock()
-		axRegistry.m[el] = axRecord{win: w, id: n.ID, press: press, toggle: toggle, focus: focus, adjust: adjust,
-			disabled: n.Disabled, focused: n.Focused, text: text, editable: editable, value: value}
-		axRegistry.Unlock()
-	}
+	syncAXElementAttrs(w, el, n, spec, prev, existed, info, pub.contentH)
+	syncAXRegistry(w, el, n, spec)
 	children := axElementChildren(n)
 	// A scroll moves the children's offset: their frames are recomputed.
 	same := el == prev.el && prev.kdx == kdx && prev.kdy == kdy
@@ -942,48 +689,12 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 	if changed || el != prev.el && len(kids) > 0 {
 		send(el, "setAccessibilityChildren:", axKidsArray(kids))
 	}
-	if n.Role == "list" || n.Role == "listbox" || n.Role == "tree" || n.Role == "scrollarea" || n.GridView && n.Role == "grid" || prev.selectedChildren {
-		selected := send(class("NSMutableArray"), "array")
-		for i, c := range children {
-			if k := kids[i]; c != nil && c.Selected && c.ID != "" && k.el != 0 && !k.standIn {
-				send(selected, "addObject:", k.el)
-			}
-		}
-		send(el, "setAccessibilitySelectedChildren:", selected)
-		info.selectedChildren = send(selected, "count") != 0
-	}
-	if existed {
-		if prev.label != n.Label || prev.value != value || prev.checked != n.Checked {
-			pub.notes = append(pub.notes, axNote{el, "AXValueChanged"})
-		}
-		if n.Focused && !prev.focused {
-			pub.notes = append(pub.notes, axNote{el, "AXFocusedUIElementChanged"})
-		}
-	}
+	info.selectedChildren = syncAXSelectedChildren(el, n, children, kids, prev.selectedChildren)
+	collectAXNotes(pub, el, existed, prev, n, spec.value)
 	if n.Focused && pub.focused == 0 {
 		pub.focused, pub.focusKey = el, key
 	}
 	return el
-}
-
-// axElementChildren flattens a GridView's semantic row groups. AppKit
-// collection lists expose their items directly, including selected items.
-func axElementChildren(n *platform.AXNode) []*platform.AXNode {
-	if n == nil {
-		return nil
-	}
-	if !n.GridView || n.Role != "grid" {
-		return n.Children
-	}
-	var cells []*platform.AXNode
-	for _, row := range n.Children {
-		if row.Role == "row" {
-			cells = append(cells, row.Children...)
-		} else {
-			cells = append(cells, row)
-		}
-	}
-	return cells
 }
 
 // retireAXTree retires the element of key with its descendants, unless a

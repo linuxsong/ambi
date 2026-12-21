@@ -66,9 +66,11 @@ func TestMarkRewindTransformAndEmptyPopLayer(t *testing.T) {
 	s.ReleaseMark(mOrig)
 
 	// Empty PopLayer must NOT rewind s.xf (matches non-empty PopLayer).
+	seqBeforeReset := s.markSeq
 	s.Reset(300, 300, Color{})
-	if s.markSeq != 0 || s.activeMarkID != 0 || s.Transform() != Identity {
-		t.Fatalf("Reset did not clear markSeq=%d activeMarkID=%d xf=%+v", s.markSeq, s.activeMarkID, s.Transform())
+	if s.markSeq != seqBeforeReset || s.activeMarkID != 0 || s.Transform() != Identity {
+		t.Fatalf("Reset unexpected state: markSeq=%d (want %d) activeMarkID=%d xf=%+v",
+			s.markSeq, seqBeforeReset, s.activeMarkID, s.Transform())
 	}
 	s.ReleaseMark(mOrig) // stale mark after Reset with no active mark is a no-op.
 	s.SetTransform(xf1)
@@ -175,6 +177,151 @@ func TestReleaseMarkElisionPosGuardAndEmptyLayer(t *testing.T) {
 		s.PopLayer()
 		if len(s.Layers) != 1 {
 			t.Fatalf("layers = %d, want 1 (guarded by Pos)", len(s.Layers))
+		}
+	})
+
+	t.Run("trailing and inner released Mark clip compaction keeps outer sibling unclipped", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			markOpen bool
+		}{
+			{"trailing mark only", false},
+			{"open and trailing marks", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var s Scene
+				s.Reset(300, 300, Color{})
+				s.PushLayer(Layer{Opacity: 0.5, Scale: 1})
+				if tc.markOpen {
+					mo := s.Mark()
+					s.PushClip(Rect{0, 0, 200, 200})
+					s.PopClip()
+					s.ReleaseMark(mo)
+				}
+				s.PushClip(Rect{0, 0, 50, 50})
+				s.AddQuad(Quad{Bounds: Rect{10, 10, 20, 20}, Fill: Color{R: 1, A: 1}})
+				s.PopClip()
+				mt := s.Mark()
+				s.PushClip(Rect{0, 0, 80, 80})
+				s.PopClip()
+				s.ReleaseMark(mt)
+				s.PopLayer()
+				if len(s.Layers) != 0 {
+					t.Fatalf("layers = %d, want 0 (elided)", len(s.Layers))
+				}
+				// Sibling outside Rect{0,0,50,50} must not be clipped by the layer's inner clip.
+				s.AddQuad(Quad{Bounds: Rect{120, 120, 20, 20}, Fill: Color{B: 1, A: 1}})
+				if len(s.Quads) != 2 {
+					t.Fatalf("outer sibling quad was clipped: quads=%+v cmds=%+v clips=%+v", s.Quads, s.Cmds, s.Clips)
+				}
+				if got := s.Clips[len(s.Clips)-1]; got != (Clip{Rect: Rect{W: 300, H: 300}, MaskIndex: -1}) {
+					t.Fatalf("tail clip after elision = %+v, want full viewport", got)
+				}
+			})
+		}
+	})
+
+	t.Run("Mark ReleaseMark Pos before PopLayer has no posCount ABA", func(t *testing.T) {
+		var s Scene
+		s.Reset(200, 200, Color{})
+		m := s.Mark()
+		s.PushLayer(Layer{Opacity: 0.5, Scale: 1})
+		s.ReleaseMark(m)
+		p := s.Pos()
+		s.AddQuad(Quad{Bounds: Rect{10, 10, 20, 20}, Fill: Color{R: 1, A: 1}})
+		s.PopLayer()
+		if len(s.Layers) != 1 {
+			t.Fatalf("layers = %d, want 1 (guarded by Pos after ReleaseMark)", len(s.Layers))
+		}
+		if !s.Drawn(p) {
+			t.Fatalf("Pos p invalidated by PopLayer")
+		}
+	})
+
+	t.Run("ReleaseMark before empty PopLayer does not resurrect mark or skew undo offsets", func(t *testing.T) {
+		var s Scene
+		s.Reset(300, 300, Color{})
+		s.PushClip(Rect{0, 0, 250, 250})
+		s.PushClip(Rect{0, 0, 200, 200})
+		outer := s.Mark()
+		outerClips := slices.Clone(s.clipStack)
+		s.PushClip(Rect{0, 0, 150, 150})
+		m := s.Mark()
+		s.PopClip() // logs at=2
+		s.PopClip() // logs at=1 (must stay for outer)
+		s.PushLayer(Layer{Bounds: Rect{0, 0, 120, 120}, Opacity: 0.5, Scale: 1})
+		s.ReleaseMark(m)
+		if s.activeMarkID != outer.id || len(s.clipUndo) != 1 || s.clipUndo[0].at != 1 {
+			t.Fatalf("after ReleaseMark(m): active=%d want %d, clipUndo=%+v", s.activeMarkID, outer.id, s.clipUndo)
+		}
+		s.PopLayer() // empty layer: must NOT resurrect m
+		if s.activeMarkID != outer.id {
+			t.Fatalf("empty PopLayer resurrected released mark: active=%d want %d", s.activeMarkID, outer.id)
+		}
+		s.ReleaseMark(m) // still inactive
+		s.Rewind(outer)
+		if !slices.Equal(s.clipStack, outerClips) {
+			t.Fatalf("Rewind(outer) clipStack = %+v, want %+v", s.clipStack, outerClips)
+		}
+
+		// Also verify layerUndo offset compaction across an open empty layer and outer ReleaseMark.
+		s.Reset(300, 300, Color{})
+		s.PushLayer(Layer{Bounds: Rect{0, 0, 300, 300}, Opacity: 0.8, Scale: 1})
+		s.AddQuad(Quad{Bounds: Rect{0, 0, 5, 5}, Fill: Color{A: 1}})
+		s.PushLayer(Layer{Bounds: Rect{0, 0, 200, 200}, Opacity: 0.8, Scale: 1})
+		s.AddQuad(Quad{Bounds: Rect{0, 0, 5, 5}, Fill: Color{A: 1}})
+		outerL := s.Mark()
+		s.PushLayer(Layer{Bounds: Rect{0, 0, 150, 150}, Opacity: 0.8, Scale: 1})
+		s.AddQuad(Quad{Bounds: Rect{0, 0, 5, 5}, Fill: Color{A: 1}})
+		mL := s.Mark()
+		s.PopLayer() // logs at=2
+		s.PopLayer() // logs at=1 (kept for outerL)
+		s.PushLayer(Layer{Bounds: Rect{0, 0, 100, 100}, Opacity: 0.8, Scale: 1})
+		s.ReleaseMark(mL)
+		s.PopLayer() // empty layer
+		if s.activeMarkID != outerL.id || len(s.layerUndo) != 1 || s.layerUndo[0].at != 1 {
+			t.Fatalf("after empty PopLayer: active=%d layerUndo=%+v", s.activeMarkID, s.layerUndo)
+		}
+		s.Rewind(outerL)
+		if s.LayerDepth() != 2 {
+			t.Fatalf("Rewind(outerL) layer depth = %d, want 2", s.LayerDepth())
+		}
+
+		// Same-posCount PushLayer after Mark keeps outer tail clip protection on empty PopLayer.
+		s.Reset(200, 200, Color{})
+		s.PushClip(Rect{0, 0, 100, 100})
+		p0 := s.Pos()
+		mTail := s.Mark()
+		s.PushLayer(Layer{Bounds: Rect{0, 0, 80, 80}, Opacity: 0.5, Scale: 1})
+		s.ReleaseMark(mTail)
+		s.PopLayer() // empty layer
+		if s.mark.clip != p0.clips {
+			t.Fatalf("empty PopLayer lost p0 tail clip: got %d want %d", s.mark.clip, p0.clips)
+		}
+		s.PushClip(Rect{0, 0, 40, 40})
+		if s.Clips[p0.clips-1].Rect != (Rect{0, 0, 100, 100}) {
+			t.Fatalf("p0 protected clip was rewritten: %+v", s.Clips[p0.clips-1])
+		}
+	})
+
+	t.Run("Reset keeps markSeq monotonic so old marks cannot release new marks", func(t *testing.T) {
+		var s Scene
+		s.Reset(200, 200, Color{})
+		old := s.Mark()
+		s.Reset(200, 200, Color{})
+		s.PushClip(Rect{10, 10, 80, 80})
+		live := s.Mark()
+		if live.id == old.id {
+			t.Fatalf("mark id reused across Reset: %d", live.id)
+		}
+		s.PopClip()
+		s.ReleaseMark(old)
+		if s.activeMarkID != live.id || len(s.clipUndo) != 1 {
+			t.Fatalf("old mark affected live mark after Reset: active=%d clipUndo=%d", s.activeMarkID, len(s.clipUndo))
+		}
+		s.Rewind(live)
+		if s.ClipDepth() != 1 || s.current().Rect != (Rect{10, 10, 80, 80}) {
+			t.Fatalf("Rewind(live) failed: depth=%d current=%+v", s.ClipDepth(), s.current())
 		}
 	})
 
@@ -304,6 +451,17 @@ func TestReleaseMarkNestedUndoCompactionAndInvalidCalls(t *testing.T) {
 		}
 	})
 
+	t.Run("countKept helpers handle maxDepth zero", func(t *testing.T) {
+		cu := []clipUndoEntry{{at: 1}}
+		lu := []layerUndoEntry{{at: 1}}
+		if got := countKeptClipUndo(cu, 0, 1, 0); got != 0 {
+			t.Fatalf("countKeptClipUndo(maxDepth=0) = %d, want 0", got)
+		}
+		if got := countKeptLayerUndo(lu, 0, 1, 0); got != 0 {
+			t.Fatalf("countKeptLayerUndo(maxDepth=0) = %d, want 0", got)
+		}
+	})
+
 	t.Run("compact helpers ignore out-of-range start", func(t *testing.T) {
 		cu := []clipUndoEntry{{at: 1}}
 		lu := []layerUndoEntry{{at: 1}}
@@ -376,6 +534,53 @@ func TestExtractRangeBoundariesAndEmpty(t *testing.T) {
 	if len(dst.Quads) != 0 {
 		t.Fatalf("unexpected quads from malformed CopyFrom: %d", len(dst.Quads))
 	}
+
+	// ExtractRange rejects inconsistent mask and layer indices inside [from, to].
+	var badRange Scene
+	badRange.Reset(200, 200, Color{})
+	pStart := badRange.Pos()
+	badRange.PushRoundedClip(Rect{10, 10, 80, 80}, UniformRadii(8))
+	badRange.AddQuad(Quad{Bounds: Rect{20, 20, 20, 20}, Fill: Color{R: 1, A: 1}})
+	pEnd := badRange.Pos()
+	badRange.PopClip()
+	badMaskTo := pEnd
+	badMaskTo.clipMasks = 0
+	if g := badRange.ExtractRange(pStart, badMaskTo); len(g.Cmds) != 0 || g.Width != 200 || g.Height != 200 {
+		t.Fatalf("expected empty scene for inconsistent clipMasks, got %+v", g)
+	}
+	var badLayer Scene
+	badLayer.Reset(200, 200, Color{})
+	plStart := badLayer.Pos()
+	badLayer.PushLayer(Layer{Bounds: Rect{10, 10, 80, 80}, Opacity: 0.5, Scale: 1})
+	badLayer.AddQuad(Quad{Bounds: Rect{20, 20, 20, 20}, Fill: Color{R: 1, A: 1}})
+	plEnd := badLayer.Pos()
+	badLayer.PopLayer()
+	badLayerTo := plEnd
+	badLayerTo.layers = 0
+	if g := badLayer.ExtractRange(plStart, badLayerTo); len(g.Cmds) != 0 || g.Width != 200 || g.Height != 200 {
+		t.Fatalf("expected empty scene for inconsistent layers, got %+v", g)
+	}
+
+	// ExtractRange does not reject a range whose first clip is culled only by the outer viewport in a scaled layer.
+	var scaled Scene
+	scaled.Reset(100, 100, Color{})
+	scaled.PushLayer(Layer{Scale: 0.5, Opacity: 1})
+	sf := scaled.Pos()
+	scaled.AddQuad(Quad{Bounds: Rect{120, 140, 20, 20}, Fill: Color{R: 1, A: 1}})
+	st := scaled.Pos()
+	scaled.PopLayer()
+	sg := scaled.ExtractRange(sf, st)
+	if len(sg.Quads) != 1 || sg.Width != 100 || sg.Height != 100 {
+		t.Fatalf("ExtractRange dropped scaled-layer quad outside [0,W]x[0,H]: quads=%+v size=%dx%d", sg.Quads, sg.Width, sg.Height)
+	}
+	var st1, st2 Scene
+	st1.Reset(100, 100, Color{})
+	st2.Reset(100, 100, Color{})
+	st1.PushLayer(Layer{Scale: 0.5, Opacity: 1})
+	st2.PushLayer(Layer{Scale: 0.5, Opacity: 1})
+	st1.CopyInOuterClip(sg, Pos{}, sg.Pos(), 5, -3, 0.8, 0)
+	st2.CopyInOuterClip(&scaled, sf, st, 5, -3, 0.8, 0)
+	assertScenesEqual(t, &st1, &st2)
 }
 
 func TestExtractRangeLawAEquivalenceWithCopyFrom(t *testing.T) {
@@ -468,8 +673,8 @@ func TestExtractRangeLawAEquivalenceWithCopyFrom(t *testing.T) {
 	}
 }
 
-func TestExtractRangeLawBOuterClipsAndDeepMaskSegment(t *testing.T) {
-	t.Run("preserves outer clip mask without duplication", func(t *testing.T) {
+func TestExtractRangeGoldenEquivalenceWithCopyInOuterClip(t *testing.T) {
+	t.Run("matches CopyInOuterClip with outer clips and mask skipping", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			push func(*Scene)
@@ -481,46 +686,44 @@ func TestExtractRangeLawBOuterClipsAndDeepMaskSegment(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				var s Scene
 				s.Reset(300, 300, Color{})
+				s.PushRoundedClip(Rect{0, 0, 300, 300}, UniformRadii(20)) // outer root mask 0
 				tc.push(&s)
 				// Draw once before from so the next AddQuad merges into the same CmdQuads before any CmdClip.
 				s.AddQuad(Quad{Bounds: Rect{20, 20, 10, 10}, Fill: Color{A: 1}})
 				from := s.Pos()
 				s.AddQuad(Quad{Bounds: Rect{30, 30, 20, 20}, Fill: Color{R: 1, A: 1}})
 				s.PushClip(Rect{25, 25, 40, 40})
+				s.PushRoundedClip(Rect{30, 30, 30, 30}, UniformRadii(6))
 				s.AddQuad(Quad{Bounds: Rect{30, 30, 15, 15}, Fill: Color{G: 1, A: 1}})
+				s.PopClip()
 				s.PopClip()
 				s.AddQuad(Quad{Bounds: Rect{80, 80, 15, 15}, Fill: Color{B: 1, A: 1}})
 				to := s.Pos()
 				s.PopClip()
+				s.PopClip()
 
-				wantMasks := len(s.ClipMasks)
 				ghost := s.ExtractRange(from, to)
 				if ghost.ClipDepth() != 0 || ghost.LayerDepth() != 0 {
 					t.Fatalf("unbalanced ghost: clip=%d layer=%d", ghost.ClipDepth(), ghost.LayerDepth())
 				}
-				if len(ghost.ClipMasks) != wantMasks {
-					t.Fatalf("ghost ClipMasks = %d, want %d (no duplicates)", len(ghost.ClipMasks), wantMasks)
+				if len(ghost.Cmds) == 0 || ghost.Cmds[0].Kind != CmdQuads {
+					t.Fatalf("expected no injected outer CmdClip at ghost.Cmds[0], got %+v", ghost.Cmds)
 				}
-				if len(ghost.Cmds) < 6 || ghost.Cmds[0].Kind != CmdClip {
-					t.Fatalf("expected leading CmdClip in ghost, got %+v", ghost.Cmds)
-				}
-				outerClip := ghost.Clips[ghost.Cmds[0].Start]
-				innerClip := ghost.Clips[ghost.Cmds[2].Start]
-				poppedClip := ghost.Clips[ghost.Cmds[4].Start]
-				if poppedClip != outerClip {
-					t.Fatalf("PopClip did not restore outerClip: got %+v want %+v", poppedClip, outerClip)
-				}
-				if innerClip.Rect != (Rect{25, 25, 40, 40}) || innerClip.MaskIndex != outerClip.MaskIndex {
-					t.Fatalf("innerClip = %+v, want {25 25 40 40} with mask %d", innerClip, outerClip.MaskIndex)
-				}
-				if len(ghost.Quads) != 3 {
-					t.Fatalf("ghost quads = %d, want 3", len(ghost.Quads))
+				for _, outerDepth := range []int{0, 1, 2} {
+					var t1, t2 Scene
+					t1.Reset(400, 400, Color{})
+					t2.Reset(400, 400, Color{})
+					t1.PushRoundedClip(Rect{5, 5, 250, 250}, UniformRadii(14))
+					t2.PushRoundedClip(Rect{5, 5, 250, 250}, UniformRadii(14))
+					t1.CopyInOuterClip(ghost, Pos{}, ghost.Pos(), 15, -7, 0.7, outerDepth)
+					t2.CopyInOuterClip(&s, from, to, 15, -7, 0.7, outerDepth)
+					assertScenesEqual(t, &t1, &t2)
 				}
 			})
 		}
 	})
 
-	t.Run("outer clip right before from without rewrite keeps outer clip", func(t *testing.T) {
+	t.Run("unmasked draws under outer rounded clip do not copy outer mask", func(t *testing.T) {
 		var s Scene
 		s.Reset(200, 200, Color{})
 		s.PushRoundedClip(Rect{10, 10, 60, 60}, UniformRadii(6))
@@ -530,12 +733,19 @@ func TestExtractRangeLawBOuterClipsAndDeepMaskSegment(t *testing.T) {
 		s.PopClip()
 
 		ghost := s.ExtractRange(from, to)
-		if len(ghost.ClipMasks) != 1 || ghost.Cmds[0].Kind != CmdClip || ghost.Clips[ghost.Cmds[0].Start].Rect != (Rect{10, 10, 60, 60}) {
-			t.Fatalf("lost outer clip before from: cmds=%+v clips=%+v masks=%+v", ghost.Cmds, ghost.Clips, ghost.ClipMasks)
+		if len(ghost.ClipMasks) != 0 || ghost.extractedOuterMaskPlusOne != 0 || ghost.Cmds[0].Kind != CmdQuads {
+			t.Fatalf("unexpected outer clip baked into ghost: cmds=%+v clips=%+v masks=%+v outerPlusOne=%d",
+				ghost.Cmds, ghost.Clips, ghost.ClipMasks, ghost.extractedOuterMaskPlusOne)
 		}
+		var t1, t2 Scene
+		t1.Reset(200, 200, Color{})
+		t2.Reset(200, 200, Color{})
+		t1.CopyInOuterClip(ghost, Pos{}, ghost.Pos(), 40, 10, 1, 1)
+		t2.CopyInOuterClip(&s, from, to, 40, 10, 1, 1)
+		assertScenesEqual(t, &t1, &t2)
 	})
 
-	t.Run("deep rounded outer clip plus extra nested mask creates balanced segment layer", func(t *testing.T) {
+	t.Run("deep rounded outer clip plus extra nested mask matches CopyInOuterClip", func(t *testing.T) {
 		var s Scene
 		s.Reset(300, 300, Color{})
 		for i := range MaxClipMaskDepth {
@@ -563,6 +773,37 @@ func TestExtractRangeLawBOuterClipsAndDeepMaskSegment(t *testing.T) {
 			t.Fatalf("expected 1 segment layer, got %+v", ghost.Layers)
 		}
 		assertBalancedLayers(t, ghost)
+		for _, outerDepth := range []int{0, 1, MaxClipMaskDepth} {
+			var t1, t2 Scene
+			t1.Reset(400, 400, Color{})
+			t2.Reset(400, 400, Color{})
+			t1.CopyInOuterClip(ghost, Pos{}, ghost.Pos(), 8, 4, 0.6, outerDepth)
+			t2.CopyInOuterClip(&s, from, to, 8, 4, 0.6, outerDepth)
+			assertScenesEqual(t, &t1, &t2)
+		}
+	})
+
+	t.Run("range ending with CmdLayerEnd strips trailing drawless CmdClip", func(t *testing.T) {
+		var s Scene
+		s.Reset(200, 200, Color{})
+		from := s.Pos()
+		s.PushLayer(Layer{Bounds: Rect{10, 10, 100, 100}, Opacity: 0.7, Scale: 1})
+		s.AddQuad(Quad{Bounds: Rect{20, 20, 20, 20}, Fill: Color{R: 1, A: 1}})
+		s.AddGlyph(Glyph{Key: GlyphKey{Face: 1, Glyph: 65, Size: 14}, X: 24, Y: 40, Color: Color{A: 1}})
+		s.PopLayer()
+		to := s.Pos()
+
+		ghost := s.ExtractRange(from, to)
+		if len(ghost.Cmds) == 0 || ghost.Cmds[len(ghost.Cmds)-1].Kind != CmdLayerEnd {
+			t.Fatalf("expected trailing CmdLayerEnd with drawless CmdClip stripped, got %+v", ghost.Cmds)
+		}
+		assertBalancedLayers(t, ghost)
+		var t1, t2 Scene
+		t1.Reset(200, 200, Color{})
+		t2.Reset(200, 200, Color{})
+		t1.CopyFrom(ghost, Pos{}, ghost.Pos(), 5, 5, 0.5)
+		t2.CopyFrom(&s, from, to, 5, 5, 0.5)
+		assertScenesEqual(t, &t1, &t2)
 	})
 }
 

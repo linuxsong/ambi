@@ -670,6 +670,10 @@ func isPathCommand(b byte) bool {
 // appendArcCubic converts an SVG elliptical arc from (x1, y1) to (x2, y2) into
 // cubic Bézier segments according to W3C SVG 1.1 Appendix F.6.5 / F.6.6.
 func appendArcCubic(g *geometry, x1, y1, rx, ry, xAxisRot float64, largeArc, sweep bool, x2, y2 float64) {
+	if !finite64(x1) || !finite64(y1) || !finite64(x2) || !finite64(y2) ||
+		!finite64(rx) || !finite64(ry) || !finite64(xAxisRot) {
+		return
+	}
 	if x1 == x2 && y1 == y2 {
 		return
 	}
@@ -682,39 +686,56 @@ func appendArcCubic(g *geometry, x1, y1, rx, ry, xAxisRot float64, largeArc, swe
 
 	phi := math.Mod(xAxisRot, 360) * math.Pi / 180
 	cosPhi, sinPhi := math.Cos(phi), math.Sin(phi)
-	dx2 := (x1 - x2) * 0.5
-	dy2 := (y1 - y2) * 0.5
+	dx2 := 0.5*x1 - 0.5*x2
+	dy2 := 0.5*y1 - 0.5*y2
 	x1p := cosPhi*dx2 + sinPhi*dy2
 	y1p := -sinPhi*dx2 + cosPhi*dy2
-
-	rx2, ry2 := rx*rx, ry*ry
-	x1p2, y1p2 := x1p*x1p, y1p*y1p
-	lambda := x1p2/rx2 + y1p2/ry2
-	if lambda > 1 {
-		scale := math.Sqrt(lambda)
-		rx *= scale
-		ry *= scale
-		rx2, ry2 = rx*rx, ry*ry
-	}
-
-	den := rx2*y1p2 + ry2*x1p2
-	if den == 0 {
+	if !finite64(x1p) || !finite64(y1p) {
 		g.lineTo(x2, y2)
 		return
 	}
-	num := max(0, rx2*ry2-rx2*y1p2-ry2*x1p2)
-	coef := math.Sqrt(num / den)
-	if largeArc == sweep {
-		coef = -coef
+
+	// Normalize with hypot instead of squaring radii directly so large radii
+	// (e.g. 1e200) never overflow intermediate products to +Inf/NaN.
+	qx, qy := x1p/rx, y1p/ry
+	if !finite64(qx) || !finite64(qy) {
+		g.lineTo(x2, y2)
+		return
 	}
-	cxp := coef * rx * y1p / ry
-	cyp := -coef * ry * x1p / rx
+	q := math.Hypot(qx, qy)
+	if !finite64(q) || q == 0 {
+		g.lineTo(x2, y2)
+		return
+	}
+	if q > 1 {
+		rx *= q
+		ry *= q
+		if !finite64(rx) || !finite64(ry) {
+			g.lineTo(x2, y2)
+			return
+		}
+		qx /= q
+		qy /= q
+		q = 1
+	}
 
-	cx := cosPhi*cxp - sinPhi*cyp + (x1+x2)*0.5
-	cy := sinPhi*cxp + cosPhi*cyp + (y1+y2)*0.5
+	rad := math.Sqrt(max(0, (1-q)*(1+q)))
+	if largeArc == sweep {
+		rad = -rad
+	}
+	nx, ny := qx/q, qy/q
+	cxp := rad * rx * ny
+	cyp := -rad * ry * nx
 
-	ux, uy := (x1p-cxp)/rx, (y1p-cyp)/ry
-	vx, vy := (-x1p-cxp)/rx, (-y1p-cyp)/ry
+	cx := cosPhi*cxp - sinPhi*cyp + (0.5*x1 + 0.5*x2)
+	cy := sinPhi*cxp + cosPhi*cyp + (0.5*y1 + 0.5*y2)
+	if !finite64(cx) || !finite64(cy) {
+		g.lineTo(x2, y2)
+		return
+	}
+
+	ux, uy := qx-rad*ny, qy+rad*nx
+	vx, vy := -qx-rad*ny, -qy+rad*nx
 	theta1 := math.Atan2(uy, ux)
 	// At nearly coincident endpoints the dot product can round to one.
 	// Take the minor angle from both products, then select the requested
@@ -728,9 +749,16 @@ func appendArcCubic(g *geometry, x1, y1, rx, ry, xAxisRot float64, largeArc, swe
 	if !sweep {
 		dTheta = -dTheta
 	}
+	// When a minor arc's radius precision dwarfs both 1 px and the half-chord,
+	// emit a straight segment so cos/sin rounding is not amplified by r.
+	if !largeArc && max(rx, ry)*1e-12 > max(1.0, math.Hypot(dx2, dy2)) {
+		g.lineTo(x2, y2)
+		return
+	}
 
-	segs := max(1, int(math.Ceil(math.Abs(dTheta)/(math.Pi*0.5))))
+	segs := max(1, min(4, int(math.Ceil(math.Abs(dTheta)/(math.Pi*0.5)))))
 	step := dTheta / float64(segs)
+	var cubics [4][6]float64
 	for i := range segs {
 		a0 := theta1 + float64(i)*step
 		a1 := theta1 + float64(i+1)*step
@@ -752,6 +780,14 @@ func appendArcCubic(g *geometry, x1, y1, rx, ry, xAxisRot float64, largeArc, swe
 		if i < segs-1 {
 			ex, ey = toAbs(cos1, sin1)
 		}
-		g.cubicTo(c1x, c1y, c2x, c2y, ex, ey)
+		if !finite64(c1x) || !finite64(c1y) || !finite64(c2x) || !finite64(c2y) || !finite64(ex) || !finite64(ey) {
+			g.lineTo(x2, y2)
+			return
+		}
+		cubics[i] = [6]float64{c1x, c1y, c2x, c2y, ex, ey}
+	}
+	for i := range segs {
+		c := cubics[i]
+		g.cubicTo(c[0], c[1], c[2], c[3], c[4], c[5])
 	}
 }

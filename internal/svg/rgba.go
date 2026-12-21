@@ -10,54 +10,176 @@ import (
 )
 
 const (
-	// rgbaOffscreenTileSize bounds per-tile offscreen allocation (512x512x4 = 1 MiB)
-	// when rasterizing large SVGs that contain deep opacity or clipPath nesting.
-	rgbaOffscreenTileSize = 512
+	// offscreenTileSize bounds per-tile offscreen allocation (512x512x4 = 1 MiB
+	// RGBA, 512x512x1 = 256 KiB R8 template) when rasterizing large SVGs that
+	// contain deep opacity or clipPath nesting.
+	offscreenTileSize = 512
 
-	// rgbaOffscreenTileThreshold switches large offscreen-using rasterizations to
+	// offscreenTileThreshold switches large offscreen-using rasterizations to
 	// tiled execution once worst-case full-canvas offscreen staging would exceed 16 MiB.
-	rgbaOffscreenTileThreshold = 16 << 20
+	offscreenTileThreshold = 16 << 20
 
-	// defaultMaxRGBAOffscreenBytes is a defense-in-depth cap on live offscreen
-	// scratch bytes held concurrently during one RGBA rasterization (for example
+	// defaultMaxOffscreenBytes is a defense-in-depth cap on live offscreen
+	// scratch bytes held concurrently during one rasterization (for example
 	// if Options.MaxDepth is raised well above DefaultMaxDepth).
-	defaultMaxRGBAOffscreenBytes = 64 << 20
+	defaultMaxOffscreenBytes = 64 << 20
+
+	// Existing RGBA aliases kept for internal white-box tests.
+	rgbaOffscreenTileSize        = offscreenTileSize
+	rgbaOffscreenTileThreshold   = offscreenTileThreshold
+	defaultMaxRGBAOffscreenBytes = defaultMaxOffscreenBytes
 
 	// maxClipBoundsSteps bounds DAG traversal while computing conservative
 	// clipPath bounding boxes before falling back to the destination rect.
 	maxClipBoundsSteps = 1024
 )
 
+type offscreenBudget struct {
+	bytes    int
+	peak     int
+	limit    int
+	exceeded bool
+}
+
+func (b *offscreenBudget) reserve(w, h, bytesPerPixel int) (int, bool) {
+	if w <= 0 || h <= 0 || w > paint.MaxSize || h > paint.MaxSize || bytesPerPixel <= 0 {
+		return 0, false
+	}
+	need64 := int64(w) * int64(h) * int64(bytesPerPixel)
+	if need64 <= 0 || need64 > math.MaxInt {
+		b.exceeded = true
+		return 0, false
+	}
+	need := int(need64)
+	if b.limit > 0 && need > b.limit-b.bytes {
+		b.exceeded = true
+		return 0, false
+	}
+	b.bytes += need
+	if b.bytes > b.peak {
+		b.peak = b.bytes
+	}
+	return need, true
+}
+
+func (b *offscreenBudget) release(n int) {
+	b.bytes -= n
+}
+
+func shouldTileOffscreenBytes(estBpp int64, w, h, maxBytes int) bool {
+	if estBpp <= 0 || (w <= offscreenTileSize && h <= offscreenTileSize) {
+		return false
+	}
+	threshold := int64(offscreenTileThreshold)
+	if maxBytes > 0 && int64(maxBytes) < threshold {
+		threshold = int64(maxBytes)
+	}
+	pixels := int64(w) * int64(h)
+	if pixels <= 0 {
+		return true
+	}
+	// Divide instead of multiplying by estBpp so arbitrarily deep trees cannot overflow int64.
+	return estBpp > threshold/pixels
+}
+
+func satAddInt64(a, b int64) int64 {
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func clipOffscreenDepth(clip *compiledClip, memo map[*compiledClip]int64) int64 {
+	if clip.isEmpty() {
+		return 0
+	}
+	if cached, ok := memo[clip]; ok {
+		return cached
+	}
+	var maxChild int64
+	for _, grp := range clip.groups {
+		if d := clipOffscreenDepth(grp, memo); d > maxChild {
+			maxChild = d
+		}
+	}
+	if pd := clipOffscreenDepth(clip.parent, memo); pd > maxChild {
+		maxChild = pd
+	}
+	d := satAddInt64(1, maxChild)
+	memo[clip] = d
+	return d
+}
+
+func maxChildOffscreenBpp(n *renderNode, childOpacity float64, canvasBpp int, clipMemo map[*compiledClip]int64) int64 {
+	var best int64
+	for _, c := range n.children {
+		if b := estOffscreenBytesPerPixel(c, childOpacity, canvasBpp, clipMemo); b > best {
+			best = b
+		}
+	}
+	return best
+}
+
+// estOffscreenBytesPerPixel estimates peak live offscreen scratch bytes per pixel
+// (including clipPath DAG depth) with saturation at math.MaxInt64.
+func estOffscreenBytesPerPixel(n *renderNode, opacity float64, canvasBpp int, clipMemo map[*compiledClip]int64) int64 {
+	if n == nil || canvasBpp <= 0 {
+		return 0
+	}
+	effOpacity := opacity * n.opacity
+	if effOpacity <= 0 {
+		return 0
+	}
+	if n.clip != nil && clipMemo == nil {
+		clipMemo = make(map[*compiledClip]int64)
+	}
+	if n.leaf != nil {
+		if n.clip != nil {
+			return satAddInt64(int64(canvasBpp), clipOffscreenDepth(n.clip, clipMemo))
+		}
+		if effOpacity < 1 && n.leaf.hasFill && n.leaf.hasStroke {
+			return int64(canvasBpp)
+		}
+		return 0
+	}
+	if len(n.children) == 0 {
+		return 0
+	}
+	if n.clip != nil {
+		clipDepth := clipOffscreenDepth(n.clip, clipMemo)
+		childPeak := maxChildOffscreenBpp(n, 1.0, canvasBpp, clipMemo)
+		return max(clipDepth, satAddInt64(satAddInt64(int64(canvasBpp), 1), childPeak))
+	}
+	if n.opacity < 1 && hasMultipleDrawables(n) {
+		return satAddInt64(int64(canvasBpp), maxChildOffscreenBpp(n, 1.0, canvasBpp, clipMemo))
+	}
+	return maxChildOffscreenBpp(n, effOpacity, canvasBpp, clipMemo)
+}
+
+type offscreenRasterStats struct {
+	peakOffscreen  int
+	tiled          bool
+	budgetExceeded bool
+}
+
 type rgbaRenderCtx struct {
-	clipCtx           *clipRasterCtx
-	offscreenBytes    int
-	peakOffscreen     int
-	maxOffscreenBytes int
-	budgetExceeded    bool
+	clipCtx *clipRasterCtx
+	budget  offscreenBudget
 }
 
 func (rc *rgbaRenderCtx) allocOffscreen(sub image.Rectangle) (*image.RGBA, int, bool) {
 	if sub.Empty() {
 		return nil, 0, false
 	}
-	w, h := sub.Dx(), sub.Dy()
-	if w <= 0 || h <= 0 || w > paint.MaxSize || h > paint.MaxSize {
+	need, ok := rc.budget.reserve(sub.Dx(), sub.Dy(), 4)
+	if !ok {
 		return nil, 0, false
-	}
-	need := w * h * 4
-	if rc.maxOffscreenBytes > 0 && need > rc.maxOffscreenBytes-rc.offscreenBytes {
-		rc.budgetExceeded = true
-		return nil, 0, false
-	}
-	rc.offscreenBytes += need
-	if rc.offscreenBytes > rc.peakOffscreen {
-		rc.peakOffscreen = rc.offscreenBytes
 	}
 	return image.NewRGBA(sub), need, true
 }
 
 func (rc *rgbaRenderCtx) freeOffscreen(bytes int) {
-	rc.offscreenBytes -= bytes
+	rc.budget.release(bytes)
 }
 
 // RasterizeRGBA rasterizes v preserving its own fill and stroke colors into a
@@ -76,10 +198,24 @@ func (v *Vector) RasterizeRGBARegion(physW, physH int, mirrored bool, currentCol
 	return dst
 }
 
-type rgbaRasterStats struct {
-	peakOffscreen  int
-	tiled          bool
-	budgetExceeded bool
+type rgbaRasterStats = offscreenRasterStats
+
+func subRGBA(img *image.RGBA, r image.Rectangle) *image.RGBA {
+	r = r.Intersect(img.Rect)
+	if r.Empty() {
+		return &image.RGBA{}
+	}
+	i := img.PixOffset(r.Min.X, r.Min.Y)
+	return &image.RGBA{Pix: img.Pix[i:], Stride: img.Stride, Rect: r}
+}
+
+func subAlpha(img *image.Alpha, r image.Rectangle) *image.Alpha {
+	r = r.Intersect(img.Rect)
+	if r.Empty() {
+		return &image.Alpha{}
+	}
+	i := img.PixOffset(r.Min.X, r.Min.Y)
+	return &image.Alpha{Pix: img.Pix[i:], Stride: img.Stride, Rect: r}
 }
 
 func (v *Vector) rasterizeRGBARegionWithStats(physW, physH int, mirrored bool, currentColor scene.Color, region image.Rectangle, maxOffscreenBytes int) (*image.RGBA, rgbaRasterStats) {
@@ -102,69 +238,36 @@ func (v *Vector) rasterizeRGBARegionWithStats(physW, physH int, mirrored bool, c
 	// When a large target contains nested opacity isolation or clipPath nodes,
 	// tile the destination into <= 512x512 sub-images so live offscreen buffers
 	// stay bounded without changing per-pixel compositing results.
-	depth := maxOffscreenDepth(&v.root, 1.0)
-	if depth > 0 && (w > rgbaOffscreenTileSize || h > rgbaOffscreenTileSize) {
-		estBytes := int64(depth) * int64(w) * int64(h) * 4
-		if estBytes > rgbaOffscreenTileThreshold || (maxOffscreenBytes > 0 && estBytes > int64(maxOffscreenBytes)) {
-			stats.tiled = true
-			for ty := 0; ty < h; ty += rgbaOffscreenTileSize {
-				ty1 := min(h, ty+rgbaOffscreenTileSize)
-				for tx := 0; tx < w; tx += rgbaOffscreenTileSize {
-					tx1 := min(w, tx+rgbaOffscreenTileSize)
-					tile := dst.SubImage(image.Rect(tx, ty, tx1, ty1).Add(region.Min)).(*image.RGBA)
-					rc := rgbaRenderCtx{maxOffscreenBytes: maxOffscreenBytes}
-					renderGroupRGBA(tile, &v.root, vpMat, 1.0, currentColor, &rc)
-					if rc.peakOffscreen > stats.peakOffscreen {
-						stats.peakOffscreen = rc.peakOffscreen
-					}
-					if rc.budgetExceeded {
-						stats.budgetExceeded = true
-					}
+	estBpp := estOffscreenBytesPerPixel(&v.root, 1.0, 4, nil)
+	if shouldTileOffscreenBytes(estBpp, w, h, maxOffscreenBytes) {
+		stats.tiled = true
+		for ty := 0; ty < h; ty += offscreenTileSize {
+			ty1 := min(h, ty+offscreenTileSize)
+			for tx := 0; tx < w; tx += offscreenTileSize {
+				tx1 := min(w, tx+offscreenTileSize)
+				tile := subRGBA(dst, image.Rect(tx, ty, tx1, ty1).Add(region.Min))
+				rc := rgbaRenderCtx{budget: offscreenBudget{limit: maxOffscreenBytes}}
+				renderGroupRGBA(tile, &v.root, vpMat, 1.0, currentColor, &rc)
+				rc.clipCtx.releaseAllMemo()
+				if rc.budget.peak > stats.peakOffscreen {
+					stats.peakOffscreen = rc.budget.peak
+				}
+				if rc.budget.exceeded {
+					stats.budgetExceeded = true
 				}
 			}
-			dst.Rect = region.Sub(region.Min)
-			return dst, stats
 		}
+		dst.Rect = region.Sub(region.Min)
+		return dst, stats
 	}
 
-	rc := rgbaRenderCtx{maxOffscreenBytes: maxOffscreenBytes}
+	rc := rgbaRenderCtx{budget: offscreenBudget{limit: maxOffscreenBytes}}
 	renderGroupRGBA(dst, &v.root, vpMat, 1.0, currentColor, &rc)
-	stats.peakOffscreen = rc.peakOffscreen
-	stats.budgetExceeded = rc.budgetExceeded
+	rc.clipCtx.releaseAllMemo()
+	stats.peakOffscreen = rc.budget.peak
+	stats.budgetExceeded = rc.budget.exceeded
 	dst.Rect = region.Sub(region.Min)
 	return dst, stats
-}
-
-func maxOffscreenDepth(n *renderNode, opacity float64) int {
-	if n == nil {
-		return 0
-	}
-	effOpacity := opacity * n.opacity
-	if effOpacity <= 0 {
-		return 0
-	}
-	if n.leaf != nil {
-		if n.clip != nil || (effOpacity < 1 && n.leaf.hasFill && n.leaf.hasStroke) {
-			return 1
-		}
-		return 0
-	}
-	if len(n.children) == 0 {
-		return 0
-	}
-	self := 0
-	childOpacity := effOpacity
-	if n.clip != nil || (n.opacity < 1 && hasMultipleDrawables(n)) {
-		self = 1
-		childOpacity = 1.0
-	}
-	best := 0
-	for _, c := range n.children {
-		if d := maxOffscreenDepth(c, childOpacity); d > best {
-			best = d
-		}
-	}
-	return self + best
 }
 
 func renderGroupRGBA(dst *image.RGBA, n *renderNode, viewMat matrix, opacity float64, currentColor scene.Color, rc *rgbaRenderCtx) {
@@ -235,15 +338,16 @@ func renderClippedNodeRGBA(dst *image.RGBA, n *renderNode, viewMat matrix, effOp
 	if sub.Empty() {
 		return
 	}
-	if rc.clipCtx == nil {
-		rc.clipCtx = newClipRasterCtx(defaultMaxClipRasterSteps)
-	}
-	clipMask := rc.clipCtx.renderClipMask(n.clip, viewMat, sub)
-	if clipMask == nil {
-		return
-	}
 	tmp, bytes, ok := rc.allocOffscreen(sub)
 	if !ok {
+		return
+	}
+	if rc.clipCtx == nil {
+		rc.clipCtx = newClipRasterCtxWithBudget(defaultMaxClipRasterSteps, defaultMaxClipMemoBytes, &rc.budget)
+	}
+	clipMask, clipOwned, _ := rc.clipCtx.renderClipMaskOwned(n.clip, viewMat, sub)
+	if clipMask == nil {
+		rc.freeOffscreen(bytes)
 		return
 	}
 	if n.leaf != nil {
@@ -254,6 +358,7 @@ func renderClippedNodeRGBA(dst *image.RGBA, n *renderNode, viewMat matrix, effOp
 		}
 	}
 	intersectRGBAWithMask(tmp, clipMask)
+	rc.clipCtx.releaseMask(clipOwned)
 	blendRGBAOver(dst, tmp, effOpacity)
 	rc.freeOffscreen(bytes)
 }

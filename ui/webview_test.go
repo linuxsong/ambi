@@ -272,15 +272,15 @@ func TestWebViewSnapshotOcclusion(t *testing.T) {
 		}
 		// Start dragging "chip" from (30, 30) down onto the WebView at (80, 120).
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: 30, Y: 30, Button: platform.ButtonLeft, Clicks: 1})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 80, Y: 120})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: 30, Y: 30, Button: platform.PointerButtonPrimary, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 80, Y: 120})
 		})
 		h.Settle()
 		if spec, _ := h.hostSpec("root/wv"); spec.Mode != platform.HostSnapshot {
 			t.Fatalf("during overlapping drag preview mode = %v, want HostSnapshot", spec.Mode)
 		}
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: 80, Y: 120, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: 80, Y: 120, Button: platform.PointerButtonPrimary, Clicks: 1})
 		})
 		h.Settle()
 		if spec, _ := h.hostSpec("root/wv"); spec.Mode != platform.HostLive {

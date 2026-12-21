@@ -260,8 +260,8 @@ func TestFormHorizontalLayoutAndNarrowFallback(t *testing.T) {
 		fieldDiv := h.w.presented.parent(h.w.presented.parent(h.w.presented.byID.get("root/side/f/name")))
 		lbl := fieldDiv.children[0]
 		p := lbl.bounds.Center()
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 1})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 	})
 	if got := h.Focused(); got != "root/side/f/name" {
 		t.Fatalf("click horizontal label focused %q, want root/side/f/name", got)
@@ -775,8 +775,8 @@ func TestCardSurfaceElevationInteractiveAndClick(t *testing.T) {
 		cc := h.w.presented.byID.get("root/click-card")
 		clickCenter = cc.bounds.Center()
 		wantActive = h.w.app.theme.AccentActive
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: clickCenter.X, Y: clickCenter.Y})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: clickCenter.X, Y: clickCenter.Y, Button: platform.ButtonLeft, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: clickCenter.X, Y: clickCenter.Y})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: clickCenter.X, Y: clickCenter.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 	})
 	h.Advance(250 * time.Millisecond)
 	noErrors(t, h)
@@ -789,7 +789,7 @@ func TestCardSurfaceElevationInteractiveAndClick(t *testing.T) {
 			s = ov
 		}
 		activeBorder = s.borderC
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: clickCenter.X, Y: clickCenter.Y, Button: platform.ButtonLeft, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: clickCenter.X, Y: clickCenter.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 	})
 	if activeBorder != wantActive {
 		t.Fatalf("pressed interactive Card borderC=%+v, want AccentActive=%+v", activeBorder, wantActive)

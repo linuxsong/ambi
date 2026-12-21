@@ -367,9 +367,9 @@ func TestPostCommitRepaintDoesNotPublishSlotsAndDrains(t *testing.T) {
 	// syncTextInput emits SetTextInput on repaint, then move pointer off box via repaint.
 	boxNode := win.rt.presented.byID.get("root/box")
 	win.rt.pointer(platform.PointerEvent{
-		Kind: platform.PointerMove,
-		X:    boxNode.bounds.X + 5,
-		Y:    boxNode.bounds.Y + 5,
+		Phase: platform.PointerMove,
+		X:     boxNode.bounds.X + 5,
+		Y:     boxNode.bounds.Y + 5,
 	})
 	if !slices.Contains(win.rt.interact.hover.chain, "root/box") {
 		t.Fatalf("precondition: hoverChain = %v, want root/box", win.rt.interact.hover.chain)
@@ -919,9 +919,9 @@ func TestPostCommitSameFrameOrderingAndDragEndCoords(t *testing.T) {
 		dragBounds := h.w.presentedNode("root/drag").bounds
 		hoverNode := h.w.presentedNode("root/hover")
 		h.w.pointer(platform.PointerEvent{
-			Kind: platform.PointerMove,
-			X:    hoverNode.bounds.X + 5,
-			Y:    hoverNode.bounds.Y + 5,
+			Phase: platform.PointerMove,
+			X:     hoverNode.bounds.X + 5,
+			Y:     hoverNode.bounds.Y + 5,
 		})
 		if !slices.Contains(h.w.interact.hover.chain, "root/hover") {
 			t.Fatalf("precondition: hoverChain = %v, want root/hover", h.w.interact.hover.chain)
@@ -4157,9 +4157,9 @@ func TestPostCommitPreservesWithThemeLocalScope(t *testing.T) {
 		// 4. OnPointerLeave during repaint commit (postCommitPointerLeave).
 		boxNode := win.rt.presented.byID.get("root/scoped/hoverbox")
 		win.rt.pointer(platform.PointerEvent{
-			Kind: platform.PointerMove,
-			X:    boxNode.bounds.X + 5,
-			Y:    boxNode.bounds.Y + 5,
+			Phase: platform.PointerMove,
+			X:     boxNode.bounds.X + 5,
+			Y:     boxNode.bounds.Y + 5,
 		})
 		win.rt.interact.pointerPos = Point{X: boxNode.bounds.X + boxNode.bounds.Width + 50, Y: boxNode.bounds.Y + 5}
 		win.rt.markPaintState("root/scoped/hoverbox")
@@ -4248,9 +4248,9 @@ func TestPostCommitPreservesWithThemeLocalScope(t *testing.T) {
 		//    under WithTheme(&third) preserves ADR-103 R4 invariant (root theme, never leaks third).
 		dragNode := win.rt.presented.byID.get("root/wrap/drag-child")
 		wantCustom(t, "nodeTheme(drag-child)", win.rt.nodeTheme(dragNode))
-		win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dragNode.bounds.X + 10, Y: dragNode.bounds.Y + 10})
-		win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: dragNode.bounds.X + 10, Y: dragNode.bounds.Y + 10, Button: platform.ButtonLeft})
-		win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dragNode.bounds.X + 20, Y: dragNode.bounds.Y + 15})
+		win.rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dragNode.bounds.X + 10, Y: dragNode.bounds.Y + 10})
+		win.rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: dragNode.bounds.X + 10, Y: dragNode.bounds.Y + 10, Button: platform.PointerButtonPrimary})
+		win.rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dragNode.bounds.X + 20, Y: dragNode.bounds.Y + 15})
 		disableDrag = true
 		win.rt.invalidate(rootView)
 		win.rt.produceFrame(true)
@@ -4680,9 +4680,9 @@ func TestPostCommitDragEndPanicCleansCancelState(t *testing.T) {
 	if dragNode == nil {
 		t.Fatal("missing drag node")
 	}
-	win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dragNode.bounds.X + 10, Y: dragNode.bounds.Y + 10})
-	win.rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: dragNode.bounds.X + 10, Y: dragNode.bounds.Y + 10, Button: platform.ButtonLeft})
-	win.rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dragNode.bounds.X + 20, Y: dragNode.bounds.Y + 15})
+	win.rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dragNode.bounds.X + 10, Y: dragNode.bounds.Y + 10})
+	win.rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: dragNode.bounds.X + 10, Y: dragNode.bounds.Y + 10, Button: platform.PointerButtonPrimary})
+	win.rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dragNode.bounds.X + 20, Y: dragNode.bounds.Y + 15})
 	if win.rt.captureID() != "root/drag" || win.rt.states["root/drag"] == nil {
 		t.Fatalf("capture=%q state=%v before cancel, want root/drag and non-nil", win.rt.captureID(), win.rt.states["root/drag"])
 	}

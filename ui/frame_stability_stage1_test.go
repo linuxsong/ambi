@@ -140,7 +140,7 @@ func TestFrameStabilityNoUnboundRequestFrameAndPointerZeroAllocs(t *testing.T) {
 
 		// 1. Hover dirtying defers RequestFrame until safe exit.
 		hoverPt := stage1ElementCenter(t, winRT, "root/hover-box")
-		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: hoverPt.X, Y: hoverPt.Y})
+		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: hoverPt.X, Y: hoverPt.Y})
 		if hoverSawRequests != 0 {
 			t.Fatalf("RequestFrame leaked mid-hover: count=%d", hoverSawRequests)
 		}
@@ -156,11 +156,11 @@ func TestFrameStabilityNoUnboundRequestFrameAndPointerZeroAllocs(t *testing.T) {
 		// 2. CapturePress + reentrant Frame(ContentLost: true) must stabilize
 		// presented frame and preserve visualStale without mid-event RequestFrame.
 		dragPt := stage1ElementCenter(t, winRT, "root/drag-box")
-		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dragPt.X, Y: dragPt.Y})
+		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dragPt.X, Y: dragPt.Y})
 		spy.frameRequests = 0
 		beforeDownFrame := winRT.presented
 		beforeDownGen := winRT.gen
-		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: dragPt.X, Y: dragPt.Y, Clicks: 1})
+		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: dragPt.X, Y: dragPt.Y, Clicks: 1})
 		if downSawRequests != 0 {
 			t.Fatalf("RequestFrame leaked mid-CapturePress: count=%d", downSawRequests)
 		}
@@ -173,14 +173,14 @@ func TestFrameStabilityNoUnboundRequestFrameAndPointerZeroAllocs(t *testing.T) {
 		if spy.frameRequests != 1 {
 			t.Fatalf("RequestFrame count after CapturePress safe exit = %d, want 1", spy.frameRequests)
 		}
-		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: dragPt.X, Y: dragPt.Y, Clicks: 1})
+		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: dragPt.X, Y: dragPt.Y, Clicks: 1})
 		(*platformHandler)(winRT).Frame(platform.FrameInfo{})
 		spy.frameRequests = 0
 
 		// 3. NormalUp / OnClick mutates Value without mid-event frame swap or RequestFrame.
 		btnPt := stage1ElementCenter(t, winRT, "root/click-box")
-		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: btnPt.X, Y: btnPt.Y})
-		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
+		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: btnPt.X, Y: btnPt.Y})
+		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
 		(*platformHandler)(winRT).Frame(platform.FrameInfo{})
 		if winRT.needsFrame {
 			t.Fatalf("expected settled frame before NormalUp, got needsFrame=true paintOnly=%v animOnly=%v", winRT.paintOnly, winRT.animOnly)
@@ -188,7 +188,7 @@ func TestFrameStabilityNoUnboundRequestFrameAndPointerZeroAllocs(t *testing.T) {
 		beforeClickFrame := winRT.presented
 		beforeClickGen := winRT.gen
 		spy.frameRequests = 0
-		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
+		(*platformHandler)(winRT).Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
 		if clickSawRequests != 0 {
 			t.Fatalf("RequestFrame leaked mid-NormalUp: count=%d", clickSawRequests)
 		}
@@ -223,12 +223,12 @@ func TestFrameStabilityNoUnboundRequestFrameAndPointerZeroAllocs(t *testing.T) {
 		winRT.produceFrame(true)
 
 		h := (*platformHandler)(winRT)
-		h.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 20, Y: 20})
+		h.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 20, Y: 20})
 		step := 0
 		allocs := testing.AllocsPerRun(50, func() {
 			x := float32(20 + (step & 1))
 			step++
-			h.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: x, Y: 20})
+			h.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: x, Y: 20})
 		})
 		if allocs != 0 {
 			t.Fatalf("steady PointerMove allocated %.2f times per call, want 0", allocs)
@@ -260,8 +260,8 @@ func TestFrameStabilityNoUnboundRequestFrameAndPointerZeroAllocs(t *testing.T) {
 		pt := stage1ElementCenter(t, winRT, "root/btn")
 
 		h := (*platformHandler)(winRT)
-		h.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
-		h.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: pt.X, Y: pt.Y, Clicks: 1})
+		h.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
+		h.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
 		spy.frameRequests = 0
 
 		func() {
@@ -270,7 +270,7 @@ func TestFrameStabilityNoUnboundRequestFrameAndPointerZeroAllocs(t *testing.T) {
 					t.Fatal("expected panic from OnClick")
 				}
 			}()
-			h.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: pt.X, Y: pt.Y, Clicks: 1})
+			h.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
 		}()
 
 		if spy.frameRequests != 0 {
@@ -283,8 +283,8 @@ func TestFrameStabilityNoUnboundRequestFrameAndPointerZeroAllocs(t *testing.T) {
 
 		// Subsequent normal click still works cleanly.
 		shouldPanic = false
-		h.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: pt.X, Y: pt.Y, Clicks: 1})
-		h.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: pt.X, Y: pt.Y, Clicks: 1})
+		h.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
+		h.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
 		if clicks != 1 {
 			t.Fatalf("clicks after panic recovery = %d, want 1", clicks)
 		}
@@ -353,10 +353,10 @@ func TestFrameStabilityTrayDelayedFitMeasureOnOpen(t *testing.T) {
 	// or verifying H2 > H1 after safe exit completes.
 	pt := stage1ElementCenter(t, tr.panel.rt, "panel-root/reopen-btn")
 	h := (*platformHandler)(tr.panel.rt)
-	h.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
-	h.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: pt.X, Y: pt.Y, Clicks: 1})
+	h.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
+	h.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
 	fp.requests = 0
-	h.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: pt.X, Y: pt.Y, Clicks: 1})
+	h.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
 
 	if showsInsideClick != initialShows {
 		t.Fatalf("ShowAtTray fired prematurely inside OnClick: got %d shows, want %d", showsInsideClick, initialShows)
@@ -445,9 +445,9 @@ func TestFrameStabilityTrayPendingOpenCancelAndBusyClose(t *testing.T) {
 		t.Helper()
 		pt := stage1ElementCenter(t, rt, id)
 		h := (*platformHandler)(rt)
-		h.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
-		h.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: pt.X, Y: pt.Y, Clicks: 1})
-		h.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: pt.X, Y: pt.Y, Clicks: 1})
+		h.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
+		h.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
+		h.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
 	}
 
 	t.Run("CloseThenOpenThenClose", func(t *testing.T) {
@@ -600,13 +600,13 @@ func TestFrameStabilityModalConvergenceInsideInputCallback(t *testing.T) {
 
 	pt := stage1ElementCenter(t, parentRT, "open-modal")
 	h := (*platformHandler)(parentRT)
-	h.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
-	h.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: pt.X, Y: pt.Y, Clicks: 1})
+	h.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
+	h.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
 	if pop1Dismissed || pop2Dismissed {
 		t.Fatalf("PointerDown inside Popover closed layers prematurely: pop1=%v pop2=%v", pop1Dismissed, pop2Dismissed)
 	}
 	spy.frameRequests = 0
-	h.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: pt.X, Y: pt.Y, Clicks: 1})
+	h.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
 
 	if modalWin == nil || !blockedInsideClick || !pendingModalMidClick {
 		t.Fatalf("modal block/pending dismissal not active mid-callback: modal=%v blocked=%v pendingMid=%v",

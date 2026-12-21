@@ -2305,7 +2305,7 @@ func TestTrayPanelFitContentBoundaryHardening(t *testing.T) {
 		}
 		h.do(func() {
 			rt := h.app.trays[0].panel.rt
-			(*platformHandler)(rt).Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 40, Y: 150})
+			(*platformHandler)(rt).Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 40, Y: 150})
 		})
 		for range 12 {
 			var locked bool
@@ -3203,7 +3203,7 @@ func TestTrayPanelCloseResetOrderAndReentry(t *testing.T) {
 			t.Fatal("missing dragger or hoverer nodes")
 		}
 		(*platformHandler)(rt).Pointer(platform.PointerEvent{
-			Kind: platform.PointerMove, X: hoverNode.bounds.Center().X, Y: hoverNode.bounds.Center().Y,
+			Phase: platform.PointerMove, X: hoverNode.bounds.Center().X, Y: hoverNode.bounds.Center().Y,
 		})
 		if !rt.states["root/hoverer"].hovered || rt.tipCandidate != "root/hoverer" {
 			t.Fatalf("hover/tooltip not armed: hovered=%v tipCandidate=%q",

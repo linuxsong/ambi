@@ -126,13 +126,13 @@ func TestWebViewCompositedStaysLive(t *testing.T) {
 
 		// Overlapping drag preview: stays HostLive.
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: 95, Y: 15, Button: platform.ButtonLeft, Clicks: 1})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 95, Y: 100})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: 95, Y: 15, Button: platform.PointerButtonPrimary, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 95, Y: 100})
 		})
 		h.Settle()
 		assertLiveClean("drag preview", false)
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: 95, Y: 100, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: 95, Y: 100, Button: platform.PointerButtonPrimary, Clicks: 1})
 		})
 		h.Settle()
 
@@ -431,7 +431,7 @@ func TestWebViewCompositedRecreationEndsInputSessions(t *testing.T) {
 	h.do(func() {
 		w := h.w
 		old = w.hosts[id]
-		w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: 30, Y: 30, Button: platform.ButtonLeft, Clicks: 1})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: 30, Y: 30, Button: platform.PointerButtonPrimary, Clicks: 1})
 		w.scrollEvent(platform.ScrollEvent{X: 30, Y: 30, DY: 10, Phase: platform.ScrollBegin})
 		w.preeditInput("你好", 3)
 	})
@@ -454,8 +454,8 @@ func TestWebViewCompositedRecreationEndsInputSessions(t *testing.T) {
 			t.Error("recreated WebView lost logical focus or retained old input state")
 		}
 		// Outside the host, only the old capture or latch could forward these.
-		w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 280, Y: 240})
-		w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: 280, Y: 240, Button: platform.ButtonLeft})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 280, Y: 240})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: 280, Y: 240, Button: platform.PointerButtonPrimary})
 		w.scrollEvent(platform.ScrollEvent{X: 280, Y: 240, DY: 10, Phase: platform.ScrollMomentum})
 	})
 	must(t, h.Click("root/other")) // blur must not commit the old preedit
@@ -514,9 +514,9 @@ func TestWebViewCompositedPointerAndScrollForwarding(t *testing.T) {
 		if len(cw.pointers) != 3 {
 			t.Fatalf("left click pointers = %+v, want move+down+up", cw.pointers)
 		}
-		for i, wantKind := range []platform.PointerKind{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
+		for i, wantKind := range []platform.PointerPhase{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
 			got := cw.pointers[i]
-			if got.id != "root/sc/wv" || got.ev.Kind != wantKind || got.ev.X != 20 || got.ev.Y != 20 {
+			if got.id != "root/sc/wv" || got.ev.Phase != wantKind || got.ev.X != 20 || got.ev.Y != 20 {
 				t.Errorf("ptr[%d] = %+v, want kind=%v at (20,20)", i, got, wantKind)
 			}
 		}
@@ -525,14 +525,14 @@ func TestWebViewCompositedPointerAndScrollForwarding(t *testing.T) {
 
 	// Pointer drag starting inside WebView, dragging outside bounds, and releasing.
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: 65, Y: 55, Button: platform.ButtonLeft, Clicks: 1})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 10, Y: 10})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: 10, Y: 10, Button: platform.ButtonLeft, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: 65, Y: 55, Button: platform.PointerButtonPrimary, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 10, Y: 10})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: 10, Y: 10, Button: platform.PointerButtonPrimary, Clicks: 1})
 		if len(cw.pointers) != 4 ||
-			cw.pointers[0].ev.Kind != platform.PointerDown ||
-			cw.pointers[1].ev.Kind != platform.PointerMove || cw.pointers[1].ev.X != -35 || cw.pointers[1].ev.Y != -25 ||
-			cw.pointers[2].ev.Kind != platform.PointerUp || cw.pointers[2].ev.X != -35 || cw.pointers[2].ev.Y != -25 ||
-			cw.pointers[3].ev.Kind != platform.PointerLeave {
+			cw.pointers[0].ev.Phase != platform.PointerDown ||
+			cw.pointers[1].ev.Phase != platform.PointerMove || cw.pointers[1].ev.X != -35 || cw.pointers[1].ev.Y != -25 ||
+			cw.pointers[2].ev.Phase != platform.PointerUp || cw.pointers[2].ev.X != -35 || cw.pointers[2].ev.Y != -25 ||
+			cw.pointers[3].ev.Phase != platform.PointerLeave {
 			t.Errorf("drag + leave outside = %+v", cw.pointers)
 		}
 		cw.resetForwarded()
@@ -547,8 +547,8 @@ func TestWebViewCompositedPointerAndScrollForwarding(t *testing.T) {
 	}
 	h.do(func() {
 		if len(cw.pointers) != 3 ||
-			cw.pointers[1].ev.Kind != platform.PointerDown || cw.pointers[1].ev.Button != platform.ButtonRight ||
-			cw.pointers[2].ev.Kind != platform.PointerUp || cw.pointers[2].ev.Button != platform.ButtonRight {
+			cw.pointers[1].ev.Phase != platform.PointerDown || cw.pointers[1].ev.Button != platform.PointerButtonSecondary ||
+			cw.pointers[2].ev.Phase != platform.PointerUp || cw.pointers[2].ev.Button != platform.PointerButtonSecondary {
 			t.Errorf("right click pointers = %+v", cw.pointers)
 		}
 		cw.resetForwarded()
@@ -560,8 +560,8 @@ func TestWebViewCompositedPointerAndScrollForwarding(t *testing.T) {
 	}
 	h.do(func() {
 		if len(cw.pointers) != 3 ||
-			cw.pointers[1].ev.Kind != platform.PointerDown || cw.pointers[1].ev.Button != platform.ButtonMiddle ||
-			cw.pointers[2].ev.Kind != platform.PointerUp || cw.pointers[2].ev.Button != platform.ButtonMiddle {
+			cw.pointers[1].ev.Phase != platform.PointerDown || cw.pointers[1].ev.Button != platform.PointerButtonMiddle ||
+			cw.pointers[2].ev.Phase != platform.PointerUp || cw.pointers[2].ev.Button != platform.PointerButtonMiddle {
 			t.Errorf("middle click pointers = %+v", cw.pointers)
 		}
 		cw.resetForwarded()
@@ -569,14 +569,14 @@ func TestWebViewCompositedPointerAndScrollForwarding(t *testing.T) {
 
 	// Overlay above WebView intercepts hover (sends PointerLeave to WebView), clicks, and scrolls.
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 70, Y: 60})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 70, Y: 60})
 		cw.resetForwarded()
 	})
 	showOverlay = true
 	h.nextFrame()
 	h.do(func() {
 		// Still pointer at (70,60) is now covered by overlay: commit emits PointerLeave!
-		if len(cw.pointers) != 1 || cw.pointers[0].ev.Kind != platform.PointerLeave {
+		if len(cw.pointers) != 1 || cw.pointers[0].ev.Phase != platform.PointerLeave {
 			t.Errorf("overlay appearing under pointer: pointers = %+v, want PointerLeave", cw.pointers)
 		}
 		cw.resetForwarded()
@@ -625,10 +625,10 @@ func TestWebViewCompositedPointerAndScrollForwarding(t *testing.T) {
 
 	// PointerLeave on window notifies hovered host.
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 75, Y: 65})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 75, Y: 65})
 		cw.resetForwarded()
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerLeave})
-		if len(cw.pointers) != 1 || cw.pointers[0].ev.Kind != platform.PointerLeave {
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerLeave})
+		if len(cw.pointers) != 1 || cw.pointers[0].ev.Phase != platform.PointerLeave {
 			t.Errorf("window PointerLeave = %+v", cw.pointers)
 		}
 		cw.resetForwarded()
@@ -849,7 +849,7 @@ func TestWebViewCompositedCursor(t *testing.T) {
 	// Moving over an overlay uses the overlay's cursor and ignores background WebView cursor events.
 	showOverlay = true
 	h.nextFrame()
-	h.do(func() { h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 60, Y: 60}) })
+	h.do(func() { h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 60, Y: 60}) })
 	h.emitHostEvent("root/wv", platform.WebViewEvent{Kind: platform.WebViewEventCursor, Cursor: platform.CursorText})
 	h.do(func() {
 		if cur, ok := cw.lastCursor(); !ok || cur != platform.CursorGrab {
@@ -859,12 +859,12 @@ func TestWebViewCompositedCursor(t *testing.T) {
 
 	// Moving back onto exposed part of WebView picks up the updated CursorText.
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 150, Y: 150})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 150, Y: 150})
 		if cur, ok := cw.lastCursor(); !ok || cur != platform.CursorText {
 			t.Fatalf("returned to WebView cursor = (%v, %v), want CursorText", cur, ok)
 		}
 		// Moving off WebView restores CursorDefault.
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 250, Y: 250})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 250, Y: 250})
 		if cur, ok := cw.lastCursor(); !ok || cur != platform.CursorDefault {
 			t.Fatalf("outside WebView cursor = (%v, %v), want CursorDefault", cur, ok)
 		}

@@ -747,7 +747,7 @@ func (h *Headless) Click(id string) error {
 // dropping releases and leaves needed to clean up an existing gesture.
 func (h *Headless) sendPointer(e platform.PointerEvent) {
 	h.do(func() {
-		if e.Kind == platform.PointerMove && h.w.hidden {
+		if e.Phase == platform.PointerMove && h.w.hidden {
 			return
 		}
 		h.w.pointer(e)
@@ -756,9 +756,9 @@ func (h *Headless) sendPointer(e platform.PointerEvent) {
 
 // ClickAt clicks at a window position.
 func (h *Headless) ClickAt(x, y float32) {
-	h.sendPointer(platform.PointerEvent{Kind: platform.PointerMove, X: x, Y: y})
-	h.sendPointer(platform.PointerEvent{Kind: platform.PointerDown, X: x, Y: y, Clicks: 1})
-	h.sendPointer(platform.PointerEvent{Kind: platform.PointerUp, X: x, Y: y, Clicks: 1})
+	h.sendPointer(platform.PointerEvent{Phase: platform.PointerMove, X: x, Y: y})
+	h.sendPointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: x, Y: y, Clicks: 1})
+	h.sendPointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: x, Y: y, Clicks: 1})
 }
 
 // Clipboard returns the (headless) clipboard text.
@@ -830,8 +830,8 @@ func (h *Headless) DoubleClick(id string) error {
 		return err
 	}
 	h.ClickAt(p.X, p.Y)
-	for _, k := range []platform.PointerKind{platform.PointerDown, platform.PointerUp} {
-		h.sendPointer(platform.PointerEvent{Kind: k, X: p.X, Y: p.Y, Clicks: 2})
+	for _, phase := range []platform.PointerPhase{platform.PointerDown, platform.PointerUp} {
+		h.sendPointer(platform.PointerEvent{Phase: phase, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 2})
 	}
 	return nil
 }
@@ -842,8 +842,8 @@ func (h *Headless) RightClick(id string) error {
 	if err != nil {
 		return err
 	}
-	for _, k := range []platform.PointerKind{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
-		h.sendPointer(platform.PointerEvent{Kind: k, X: p.X, Y: p.Y, Clicks: 1, Button: platform.ButtonRight})
+	for _, phase := range []platform.PointerPhase{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
+		h.sendPointer(platform.PointerEvent{Phase: phase, X: p.X, Y: p.Y, Clicks: 1, Button: pointerButtonForPhase(phase, platform.PointerButtonSecondary)})
 	}
 	return nil
 }
@@ -854,8 +854,8 @@ func (h *Headless) MiddleClick(id string) error {
 	if err != nil {
 		return err
 	}
-	for _, k := range []platform.PointerKind{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
-		h.sendPointer(platform.PointerEvent{Kind: k, X: p.X, Y: p.Y, Clicks: 1, Button: platform.ButtonMiddle})
+	for _, phase := range []platform.PointerPhase{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
+		h.sendPointer(platform.PointerEvent{Phase: phase, X: p.X, Y: p.Y, Clicks: 1, Button: pointerButtonForPhase(phase, platform.PointerButtonMiddle)})
 	}
 	return nil
 }
@@ -866,7 +866,7 @@ func (h *Headless) Hover(id string) error {
 	if err != nil {
 		return err
 	}
-	h.sendPointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
+	h.sendPointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y})
 	return nil
 }
 

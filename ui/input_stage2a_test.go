@@ -84,7 +84,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 		})
 
 		// Conflict matrix: Left/Middle/Right on wvB with Popover+Sheet open, tooltip active, and wvA captured.
-		for _, btn := range []platform.MouseButton{platform.ButtonLeft, platform.ButtonMiddle, platform.ButtonRight} {
+		for _, btn := range []platform.PointerButton{platform.PointerButtonPrimary, platform.PointerButtonMiddle, platform.PointerButtonSecondary} {
 			var failMsg string
 			h.do(func() {
 				sheetOpen = false
@@ -94,8 +94,8 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 				h.w.produceFrame(true)
 
 				ph := (*platformHandler)(h.w)
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wvAPt.X, Y: wvAPt.Y})
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: wvAPt.X, Y: wvAPt.Y})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
 				h.w.setTooltip("root/aWrap")
 
 				sheetOpen = true
@@ -106,13 +106,13 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 				h.w.produceFrame(true)
 				cw.resetForwarded()
 
-				plan := h.w.planPointerDown(h.w.presented, wvBPt, platform.PointerEvent{Kind: platform.PointerDown, Button: btn, X: wvBPt.X, Y: wvBPt.Y, Clicks: 1})
+				plan := h.w.planPointerDown(h.w.presented, wvBPt, platform.PointerEvent{Phase: platform.PointerDown, Button: btn, X: wvBPt.X, Y: wvBPt.Y, Clicks: 1})
 				if !plan.hostConflict {
 					failMsg = fmt.Sprintf("btn=%v: expected hostConflict=true, got plan=%+v", btn, plan)
 					return
 				}
 
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: btn, X: wvBPt.X, Y: wvBPt.Y, Clicks: 1})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: btn, X: wvBPt.X, Y: wvBPt.Y, Clicks: 1})
 
 				switch {
 				case popDismisses != 1 || popOpen:
@@ -132,7 +132,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 						break
 					}
 				}
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
 			})
 			if failMsg != "" {
 				t.Fatal(failMsg)
@@ -141,7 +141,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 		}
 
 		// Same-host multi-button chords: Right/Middle on wvA while wvA owns Left capture must forward cleanly.
-		for _, btn := range []platform.MouseButton{platform.ButtonRight, platform.ButtonMiddle} {
+		for _, btn := range []platform.PointerButton{platform.PointerButtonSecondary, platform.PointerButtonMiddle} {
 			var failMsg string
 			h.do(func() {
 				sheetOpen = false
@@ -150,11 +150,11 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 				h.w.produceFrame(true)
 
 				ph := (*platformHandler)(h.w)
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wvAPt.X, Y: wvAPt.Y})
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: wvAPt.X, Y: wvAPt.Y})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
 				cw.resetForwarded()
 
-				ev := platform.PointerEvent{Kind: platform.PointerDown, Button: btn, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1}
+				ev := platform.PointerEvent{Phase: platform.PointerDown, Button: btn, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1}
 				plan := h.w.planPointerDown(h.w.presented, wvAPt, ev)
 				if plan.hostConflict {
 					failMsg = fmt.Sprintf("same-host btn=%v unexpectedly conflicted: %+v", btn, plan)
@@ -163,15 +163,15 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 				ph.Pointer(ev)
 				sawDown := false
 				for _, fwd := range cw.pointers {
-					if fwd.id == "root/aWrap/wvA" && fwd.ev.Kind == platform.PointerDown && fwd.ev.Button == btn {
+					if fwd.id == "root/aWrap/wvA" && fwd.ev.Phase == platform.PointerDown && fwd.ev.Button == btn {
 						sawDown = true
 					}
 				}
 				if !sawDown {
 					failMsg = fmt.Sprintf("same-host btn=%v did not forward to wvA: %+v", btn, cw.pointers)
 				}
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: btn, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: btn, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: wvAPt.X, Y: wvAPt.Y, Clicks: 1})
 			})
 			if failMsg != "" {
 				t.Fatal(failMsg)
@@ -182,7 +182,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 		// Non-conflict matrix while wvA still holds capture.
 		type nonConflictCase struct {
 			name         string
-			button       platform.MouseButton
+			button       platform.PointerButton
 			point        func(f *frame) (Point, string)
 			wantKind     pointerDownKind
 			wantTitleBar bool
@@ -191,7 +191,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 		cases := []nonConflictCase{
 			{
 				name:     "RightContextMenu",
-				button:   platform.ButtonRight,
+				button:   platform.PointerButtonSecondary,
 				point:    func(*frame) (Point, string) { return ctxPt, "" },
 				wantKind: downRightContextMenu,
 				verify: func() string {
@@ -203,7 +203,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 			},
 			{
 				name:     "RightSelectableMenu",
-				button:   platform.ButtonRight,
+				button:   platform.PointerButtonSecondary,
 				point:    func(*frame) (Point, string) { return selPt, "" },
 				wantKind: downRightSelectableMenu,
 				verify: func() string {
@@ -218,7 +218,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 			},
 			{
 				name:     "LeftScrollbar",
-				button:   platform.ButtonLeft,
+				button:   platform.PointerButtonPrimary,
 				point:    func(*frame) (Point, string) { return scrollTrackPt, "" },
 				wantKind: downLeftScrollbar,
 				verify: func() string {
@@ -230,14 +230,14 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 			},
 			{
 				name:     "MiddleTarget",
-				button:   platform.ButtonMiddle,
+				button:   platform.PointerButtonMiddle,
 				point:    func(*frame) (Point, string) { return midPt, "" },
 				wantKind: downMiddleTarget,
 				verify: func() string {
 					if h.w.interact.middlePress != "root/midBox" {
 						return fmt.Sprintf("middlePress = %q, want root/midBox", h.w.interact.middlePress)
 					}
-					(*platformHandler)(h.w).Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonMiddle, X: midPt.X, Y: midPt.Y, Clicks: 1})
+					(*platformHandler)(h.w).Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonMiddle, X: midPt.X, Y: midPt.Y, Clicks: 1})
 					if midCalls != 1 {
 						return fmt.Sprintf("midCalls = %d, want 1", midCalls)
 					}
@@ -246,7 +246,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 			},
 			{
 				name:         "LeftTitleBarDrag",
-				button:       platform.ButtonLeft,
+				button:       platform.PointerButtonPrimary,
 				point:        func(*frame) (Point, string) { return Point{X: 120, Y: 20}, "" },
 				wantKind:     downLeftPassive,
 				wantTitleBar: true,
@@ -259,7 +259,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 			},
 			{
 				name:     "RightTitleBar",
-				button:   platform.ButtonRight,
+				button:   platform.PointerButtonSecondary,
 				point:    func(*frame) (Point, string) { return Point{X: 120, Y: 20}, "" },
 				wantKind: downRightTitleBar,
 				verify: func() string {
@@ -271,7 +271,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 			},
 			{
 				name:   "LeftWindowControl",
-				button: platform.ButtonLeft,
+				button: platform.PointerButtonPrimary,
 				point: func(f *frame) (Point, string) {
 					var rect Rect
 					var found bool
@@ -320,11 +320,11 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 						return
 					}
 					ph := (*platformHandler)(h.w)
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: aCenter.X, Y: aCenter.Y})
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: aCenter.X, Y: aCenter.Y, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: aCenter.X, Y: aCenter.Y})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: aCenter.X, Y: aCenter.Y, Clicks: 1})
 					cw.resetForwarded()
 
-					ev := platform.PointerEvent{Kind: platform.PointerDown, Button: tc.button, X: pt.X, Y: pt.Y, Clicks: 1}
+					ev := platform.PointerEvent{Phase: platform.PointerDown, Button: tc.button, X: pt.X, Y: pt.Y, Clicks: 1}
 					plan := h.w.planPointerDown(h.w.presented, pt, ev)
 					if plan.hostConflict || plan.kind != tc.wantKind || plan.titleBarDrag != tc.wantTitleBar {
 						failMsg = fmt.Sprintf("plan = %+v, want kind=%v titleBarDrag=%v hostConflict=false", plan, tc.wantKind, tc.wantTitleBar)
@@ -341,10 +341,10 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 							return
 						}
 					}
-					if tc.button == platform.ButtonLeft {
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
+					if tc.button == platform.PointerButtonPrimary {
+						ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
 					}
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: aCenter.X, Y: aCenter.Y, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: aCenter.X, Y: aCenter.Y, Clicks: 1})
 				})
 				if failMsg != "" {
 					t.Fatal(failMsg)
@@ -356,7 +356,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 	})
 
 	t.Run("HostStGenerationGuardOnLeftMiddleRight", func(t *testing.T) {
-		for _, btn := range []platform.MouseButton{platform.ButtonLeft, platform.ButtonMiddle, platform.ButtonRight} {
+		for _, btn := range []platform.PointerButton{platform.PointerButtonPrimary, platform.PointerButtonMiddle, platform.PointerButtonSecondary} {
 			t.Run(fmt.Sprintf("btn_%d", btn), func(t *testing.T) {
 				cw := newHeadlessCompositedWindow()
 				popOpen := true
@@ -383,7 +383,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 				h.do(func() {
 					cw.resetForwarded()
 					(*platformHandler)(h.w).Pointer(platform.PointerEvent{
-						Kind: platform.PointerDown, Button: btn, X: wvPt.X, Y: wvPt.Y, Clicks: 1,
+						Phase: platform.PointerDown, Button: btn, X: wvPt.X, Y: wvPt.Y, Clicks: 1,
 					})
 					fwdCount = len(cw.pointers)
 				})
@@ -397,16 +397,16 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 	t.Run("LeavePreeditGuardsAgainstRevokeCancelAndFrameSwap", func(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
-			btn    platform.MouseButton
+			btn    platform.PointerButton
 			action string
 		}{
-			{"LeftToField_Hide", platform.ButtonLeft, "hide"},
-			{"LeftToField_Close", platform.ButtonLeft, "close"},
-			{"LeftToField_Cancel", platform.ButtonLeft, "cancel"},
-			{"LeftToField_FrameSwap", platform.ButtonLeft, "frameswap"},
-			{"RightToHost_Hide", platform.ButtonRight, "hide"},
-			{"RightToHost_Cancel", platform.ButtonRight, "cancel"},
-			{"RightToHost_FrameSwap", platform.ButtonRight, "frameswap"},
+			{"LeftToField_Hide", platform.PointerButtonPrimary, "hide"},
+			{"LeftToField_Close", platform.PointerButtonPrimary, "close"},
+			{"LeftToField_Cancel", platform.PointerButtonPrimary, "cancel"},
+			{"LeftToField_FrameSwap", platform.PointerButtonPrimary, "frameswap"},
+			{"RightToHost_Hide", platform.PointerButtonSecondary, "hide"},
+			{"RightToHost_Cancel", platform.PointerButtonSecondary, "cancel"},
+			{"RightToHost_FrameSwap", platform.PointerButtonSecondary, "frameswap"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				cw := newHeadlessCompositedWindow()
@@ -423,7 +423,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 							case "close":
 								cx.Window().Close()
 							case "cancel":
-								(*platformHandler)(cx.w).Pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: tc.btn})
+								(*platformHandler)(cx.w).Pointer(platform.PointerEvent{Phase: platform.PointerCancel, Button: tc.btn})
 							case "frameswap":
 								next := *cx.w.presented
 								cx.w.presented = &next
@@ -448,7 +448,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 					h.w.preeditInput("abc", 3)
 				})
 				targetID := "root/other"
-				if tc.btn == platform.ButtonRight {
+				if tc.btn == platform.PointerButtonSecondary {
 					targetID = "root/wv"
 				}
 				pt := mustBounds(t, h, targetID).Center()
@@ -458,7 +458,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 				h.do(func() {
 					cw.resetForwarded()
 					(*platformHandler)(h.w).Pointer(platform.PointerEvent{
-						Kind: platform.PointerDown, Button: tc.btn, X: pt.X, Y: pt.Y, Clicks: 1,
+						Phase: platform.PointerDown, Button: tc.btn, X: pt.X, Y: pt.Y, Clicks: 1,
 					})
 					focusAfter = h.w.focus
 					capAfter = h.w.captureID()
@@ -512,23 +512,23 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 		h.do(func() {
 			ph := (*platformHandler)(h.w)
 			ph.Pointer(platform.PointerEvent{
-				Kind: platform.PointerDown, Button: platform.ButtonLeft, X: trigPt.X, Y: trigPt.Y, Clicks: 1,
+				Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: trigPt.X, Y: trigPt.Y, Clicks: 1,
 			})
 			moveArmedSuppressed = h.w.titleBar != nil && h.w.titleBar.moveArmed
 			suppressFirst = h.w.interact.primary.gesture.suppressPress
 			ph.Pointer(platform.PointerEvent{
-				Kind: platform.PointerUp, Button: platform.ButtonLeft, X: trigPt.X, Y: trigPt.Y, Clicks: 1,
+				Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: trigPt.X, Y: trigPt.Y, Clicks: 1,
 			})
 
 			// Rebuild with popover closed: clicking the same trigger region now arms titlebar drag.
 			h.w.invalidate(v)
 			h.w.produceFrame(true)
 			ph.Pointer(platform.PointerEvent{
-				Kind: platform.PointerDown, Button: platform.ButtonLeft, X: trigPt.X, Y: trigPt.Y, Clicks: 1,
+				Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: trigPt.X, Y: trigPt.Y, Clicks: 1,
 			})
 			moveArmedNormal = h.w.titleBar != nil && h.w.titleBar.moveArmed
 			ph.Pointer(platform.PointerEvent{
-				Kind: platform.PointerUp, Button: platform.ButtonLeft, X: trigPt.X, Y: trigPt.Y, Clicks: 1,
+				Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: trigPt.X, Y: trigPt.Y, Clicks: 1,
 			})
 		})
 		if popOpen || popDismisses != 1 || !suppressFirst || moveArmedSuppressed || !moveArmedNormal {
@@ -567,7 +567,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 									}, emptyView())
 								case "cancel":
 									(*platformHandler)(cx.w).Pointer(platform.PointerEvent{
-										Kind: platform.PointerCancel, Button: platform.ButtonLeft,
+										Phase: platform.PointerCancel, Button: platform.PointerButtonPrimary,
 									})
 								case "frameswap":
 									next := *cx.w.presented
@@ -607,13 +607,13 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 				var capAfter, failMsg string
 				h.do(func() {
 					ph := (*platformHandler)(h.w)
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: srcPt.X, Y: srcPt.Y, Clicks: 1})
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dstPt.X, Y: dstPt.Y})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: srcPt.X, Y: srcPt.Y, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dstPt.X, Y: dstPt.Y})
 					if h.w.interact.dnd == nil || !h.w.interact.dnd.active || h.w.interact.dnd.over != "root/dst" {
 						failMsg = fmt.Sprintf("expected active drag over dst, got dnd=%+v", h.w.interact.dnd)
 						return
 					}
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: wcPt.X, Y: wcPt.Y, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: wcPt.X, Y: wcPt.Y, Clicks: 1})
 					capAfter = h.w.captureID()
 				})
 				if failMsg != "" {
@@ -638,7 +638,7 @@ func TestInputStage2APointerDownPlanAndHostConflictMatrix(t *testing.T) {
 		defer h.Close()
 
 		btnPt := mustBounds(t, h, "root/btn").Center()
-		ev := platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: btnPt.X, Y: btnPt.Y, Clicks: 1}
+		ev := platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: btnPt.X, Y: btnPt.Y, Clicks: 1}
 		var allocs float64
 		var badPlan bool
 		h.do(func() {
@@ -670,26 +670,26 @@ func TestInputStage2ADismissLayersTruncationMatrix(t *testing.T) {
 
 	cases := []struct {
 		name           string
-		btn            platform.MouseButton
+		btn            platform.PointerButton
 		action         string // "close", "hide", "revoke", "frameswap", "cancel", "cancelOther", "normal"
 		wantUnderCount int
 		wantTopKind    popoverDismissKind
 		wantUnderKind  popoverDismissKind
 	}{
-		{"CloseTopLeft", platform.ButtonLeft, "close", 0, popoverDismissNone, popoverDismissNone},
-		{"HideTopLeft", platform.ButtonLeft, "hide", 0, popoverDismissPointer, popoverDismissNone},
-		{"RevokeTopLeft", platform.ButtonLeft, "revoke", 0, popoverDismissPointer, popoverDismissNone},
-		{"FrameSwapTopLeft", platform.ButtonLeft, "frameswap", 0, popoverDismissPointer, popoverDismissNone},
-		{"CancelSameButtonLeft", platform.ButtonLeft, "cancel", 0, popoverDismissPointer, popoverDismissNone},
-		{"CancelOtherButtonLeft", platform.ButtonLeft, "cancelOther", 1, popoverDismissPointer, popoverDismissPointer},
-		{"NormalBothDismissLeft", platform.ButtonLeft, "normal", 1, popoverDismissPointer, popoverDismissPointer},
-		{"CloseTopRight", platform.ButtonRight, "close", 0, popoverDismissNone, popoverDismissNone},
-		{"HideTopRight", platform.ButtonRight, "hide", 0, popoverDismissPointer, popoverDismissNone},
-		{"RevokeTopRight", platform.ButtonRight, "revoke", 0, popoverDismissPointer, popoverDismissNone},
-		{"FrameSwapTopRight", platform.ButtonRight, "frameswap", 0, popoverDismissPointer, popoverDismissNone},
-		{"CancelSameButtonRight", platform.ButtonRight, "cancel", 0, popoverDismissPointer, popoverDismissNone},
-		{"CancelOtherButtonRight", platform.ButtonRight, "cancelOther", 1, popoverDismissPointer, popoverDismissPointer},
-		{"NormalBothDismissRight", platform.ButtonRight, "normal", 1, popoverDismissPointer, popoverDismissPointer},
+		{"CloseTopLeft", platform.PointerButtonPrimary, "close", 0, popoverDismissNone, popoverDismissNone},
+		{"HideTopLeft", platform.PointerButtonPrimary, "hide", 0, popoverDismissPointer, popoverDismissNone},
+		{"RevokeTopLeft", platform.PointerButtonPrimary, "revoke", 0, popoverDismissPointer, popoverDismissNone},
+		{"FrameSwapTopLeft", platform.PointerButtonPrimary, "frameswap", 0, popoverDismissPointer, popoverDismissNone},
+		{"CancelSameButtonLeft", platform.PointerButtonPrimary, "cancel", 0, popoverDismissPointer, popoverDismissNone},
+		{"CancelOtherButtonLeft", platform.PointerButtonPrimary, "cancelOther", 1, popoverDismissPointer, popoverDismissPointer},
+		{"NormalBothDismissLeft", platform.PointerButtonPrimary, "normal", 1, popoverDismissPointer, popoverDismissPointer},
+		{"CloseTopRight", platform.PointerButtonSecondary, "close", 0, popoverDismissNone, popoverDismissNone},
+		{"HideTopRight", platform.PointerButtonSecondary, "hide", 0, popoverDismissPointer, popoverDismissNone},
+		{"RevokeTopRight", platform.PointerButtonSecondary, "revoke", 0, popoverDismissPointer, popoverDismissNone},
+		{"FrameSwapTopRight", platform.PointerButtonSecondary, "frameswap", 0, popoverDismissPointer, popoverDismissNone},
+		{"CancelSameButtonRight", platform.PointerButtonSecondary, "cancel", 0, popoverDismissPointer, popoverDismissNone},
+		{"CancelOtherButtonRight", platform.PointerButtonSecondary, "cancelOther", 1, popoverDismissPointer, popoverDismissPointer},
+		{"NormalBothDismissRight", platform.PointerButtonSecondary, "normal", 1, popoverDismissPointer, popoverDismissPointer},
 	}
 
 	for _, tc := range cases {
@@ -734,16 +734,16 @@ func TestInputStage2ADismissLayersTruncationMatrix(t *testing.T) {
 								cx.w.presented = &next
 							case "cancel":
 								(*platformHandler)(cx.w).Pointer(platform.PointerEvent{
-									Kind:   platform.PointerCancel,
+									Phase:  platform.PointerCancel,
 									Button: tc.btn,
 								})
 							case "cancelOther":
-								other := platform.ButtonRight
-								if tc.btn == platform.ButtonRight {
-									other = platform.ButtonLeft
+								other := platform.PointerButtonSecondary
+								if tc.btn == platform.PointerButtonSecondary {
+									other = platform.PointerButtonPrimary
 								}
 								(*platformHandler)(cx.w).Pointer(platform.PointerEvent{
-									Kind:   platform.PointerCancel,
+									Phase:  platform.PointerCancel,
 									Button: other,
 								})
 							}
@@ -761,7 +761,7 @@ func TestInputStage2ADismissLayersTruncationMatrix(t *testing.T) {
 			}()
 
 			hitID := "root/targetBtn"
-			if tc.btn == platform.ButtonRight {
+			if tc.btn == platform.PointerButtonSecondary {
 				hitID = "root/ctxTarget"
 			}
 			hitPt := mustBounds(t, h, hitID).Center()
@@ -770,7 +770,7 @@ func TestInputStage2ADismissLayersTruncationMatrix(t *testing.T) {
 			h.do(func() {
 				ph := (*platformHandler)(h.w)
 				ph.Pointer(platform.PointerEvent{
-					Kind:   platform.PointerDown,
+					Phase:  platform.PointerDown,
 					Button: tc.btn,
 					X:      hitPt.X,
 					Y:      hitPt.Y,
@@ -778,9 +778,9 @@ func TestInputStage2ADismissLayersTruncationMatrix(t *testing.T) {
 				})
 				gotTopKind = popoverDismissKindFor(h.w, "root/top")
 				gotUnderKind = popoverDismissKindFor(h.w, "root/under")
-				if tc.action == "frameswap" && tc.btn == platform.ButtonLeft {
+				if tc.action == "frameswap" && tc.btn == platform.PointerButtonPrimary {
 					ph.Pointer(platform.PointerEvent{
-						Kind:   platform.PointerUp,
+						Phase:  platform.PointerUp,
 						Button: tc.btn,
 						X:      hitPt.X,
 						Y:      hitPt.Y,
@@ -855,8 +855,8 @@ func TestInputStage2ADismissLayersTruncationMatrix(t *testing.T) {
 								cx.w.presented = &next
 							case "cancel":
 								(*platformHandler)(cx.w).Pointer(platform.PointerEvent{
-									Kind:   platform.PointerCancel,
-									Button: platform.ButtonLeft,
+									Phase:  platform.PointerCancel,
+									Button: platform.PointerButtonPrimary,
 								})
 							}
 						}).
@@ -874,8 +874,8 @@ func TestInputStage2ADismissLayersTruncationMatrix(t *testing.T) {
 
 			h.do(func() {
 				(*platformHandler)(h.w).Pointer(platform.PointerEvent{
-					Kind:   platform.PointerDown,
-					Button: platform.ButtonLeft,
+					Phase:  platform.PointerDown,
+					Button: platform.PointerButtonPrimary,
 					X:      10,
 					Y:      10,
 					Clicks: 1,
@@ -1039,8 +1039,8 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 				slBounds := rt.presented.windowBounds(rt.presented.byID.get("root/sl"))
 				startPt := Point{X: slBounds.X + 40, Y: slBounds.Center().Y}
 				ph := (*platformHandler)(rt)
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: startPt.X, Y: startPt.Y})
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: startPt.X, Y: startPt.Y, Clicks: 1})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: startPt.X, Y: startPt.Y})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: startPt.X, Y: startPt.Y, Clicks: 1})
 				if !rt.interact.primary.gesture.dragStarted {
 					t.Fatalf("expected dragStarted=true in tray panel")
 				}
@@ -1081,8 +1081,8 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 			var failMsg string
 			h.do(func() {
 				ph := (*platformHandler)(h.w)
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: startPt.X, Y: startPt.Y})
-				ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: startPt.X, Y: startPt.Y, Clicks: 1})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: startPt.X, Y: startPt.Y})
+				ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: startPt.X, Y: startPt.Y, Clicks: 1})
 				if !h.w.interact.primary.gesture.dragStarted {
 					failMsg = fmt.Sprintf("expected dragStarted=true after PointerDown on %s", tc.kind)
 					return
@@ -1098,7 +1098,7 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 					useV2 = true
 					h.w.invalidate(v)
 					h.w.produceFrame(true)
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: movePt.X, Y: movePt.Y})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: movePt.X, Y: movePt.Y})
 					// Verify fallback freeze (prevFrame == nil) invokes the DragMove-refreshed callback (v2).
 					frozen, ok, handled := h.w.freezeDragEndForUnlock(targetID, h.w.interact.primary.gesture, nil, nil, false)
 					if !ok || !handled {
@@ -1116,7 +1116,7 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 					useV2 = true
 					h.w.invalidate(v)
 					h.w.produceFrame(true)
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: movePt.X, Y: movePt.Y})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: movePt.X, Y: movePt.Y})
 					unmount = true
 					h.w.invalidate(v)
 					h.w.produceFrame(true)
@@ -1129,7 +1129,7 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 					useV2 = true
 					h.w.invalidate(v)
 					h.w.produceFrame(true)
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: endPt.X, Y: endPt.Y, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: endPt.X, Y: endPt.Y, Clicks: 1})
 				case scUnmountAfterSwap:
 					useV2 = true
 					h.w.invalidate(v)
@@ -1160,8 +1160,8 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 						failMsg = fmt.Sprintf("ColorPicker replacement retained captureID %q", h.w.captureID())
 						return
 					}
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: movePt.X, Y: movePt.Y})
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: endPt.X, Y: endPt.Y, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: movePt.X, Y: movePt.Y})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: endPt.X, Y: endPt.Y, Clicks: 1})
 				case scReplaceGroupWithDrag:
 					useV2 = true
 					h.w.invalidate(v)
@@ -1173,8 +1173,8 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 						failMsg = fmt.Sprintf("RoleGroup replacement retained captureID %q", h.w.captureID())
 						return
 					}
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: movePt.X, Y: movePt.Y})
-					ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: endPt.X, Y: endPt.Y, Clicks: 1})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: movePt.X, Y: movePt.Y})
+					ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: endPt.X, Y: endPt.Y, Clicks: 1})
 				case scCandidatePanic, scCandidatePanicThenEnd:
 					useBad = true
 					panicBuild = true
@@ -1194,8 +1194,8 @@ func TestInputStage2ASliderClosureRefreshAndCandidateIsolation(t *testing.T) {
 					if tc.sc == scCandidatePanic {
 						openModal()
 					} else {
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: movePt.X, Y: movePt.Y})
-						ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: endPt.X, Y: endPt.Y, Clicks: 1})
+						ph.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: movePt.X, Y: movePt.Y})
+						ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: endPt.X, Y: endPt.Y, Clicks: 1})
 					}
 				case scHideSilent:
 					useV2 = true

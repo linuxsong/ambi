@@ -443,10 +443,10 @@ func runCoverageTrace(t *testing.T, root View, width, height float32, actions []
 		}
 		switch action.kind {
 		case "move", "down", "up", "leave":
-			kind := map[string]platform.PointerKind{"move": platform.PointerMove, "down": platform.PointerDown,
+			kind := map[string]platform.PointerPhase{"move": platform.PointerMove, "down": platform.PointerDown,
 				"up": platform.PointerUp, "leave": platform.PointerLeave}[action.kind]
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: kind, Button: platform.ButtonLeft,
+				h.w.pointer(platform.PointerEvent{Phase: kind, Button: platform.PointerButtonPrimary,
 					X: point.X, Y: point.Y, Clicks: 1})
 			})
 		case "tick":

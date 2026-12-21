@@ -349,14 +349,14 @@ func (h *platformHandler) Pointer(e platform.PointerEvent) {
 		return
 	}
 	if !w.canAcceptSyncInput() {
-		if e.Kind == platform.PointerCancel {
+		if e.Phase == platform.PointerCancel {
 			w.pointerCancelBusy(e)
 		} else {
 			w.enqueuePendingPointer(e)
 		}
 		return
 	}
-	if e.Kind == platform.PointerCancel {
+	if e.Phase == platform.PointerCancel {
 		scope := w.enterInputDispatch(false)
 		defer w.abortInputDispatch(scope)
 		w.wakeVisual()
@@ -366,7 +366,7 @@ func (h *platformHandler) Pointer(e platform.PointerEvent) {
 		w.finishInputDispatch(scope)
 		return
 	}
-	scope := w.enterInputDispatch(e.Kind == platform.PointerDown || e.Kind == platform.PointerUp)
+	scope := w.enterInputDispatch(e.Phase == platform.PointerDown || e.Phase == platform.PointerUp)
 	defer w.abortInputDispatch(scope)
 	w.wakeVisual()
 	in := w.metricInputBegin(pointerInputDiscrete(e), e.Time)

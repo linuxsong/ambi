@@ -473,7 +473,7 @@ func (w *windowRuntime) leaveHostHover(mods platform.Modifiers) {
 		return
 	}
 	if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
-		fwd.HostPointer(id, platform.PointerEvent{Kind: platform.PointerLeave, Mods: mods})
+		fwd.HostPointer(id, platform.PointerEvent{Phase: platform.PointerLeave, Mods: mods})
 	}
 }
 
@@ -1316,7 +1316,7 @@ func (w *windowRuntime) executeHostReleasesAndLeaves(releases []hostReleasePlan,
 		if !w.hostInstanceLive(lv.id, lv.st) {
 			continue
 		}
-		fwd.HostPointer(lv.id, platform.PointerEvent{Kind: platform.PointerLeave})
+		fwd.HostPointer(lv.id, platform.PointerEvent{Phase: platform.PointerLeave})
 		if w.closed || w.hosts == nil {
 			return false
 		}

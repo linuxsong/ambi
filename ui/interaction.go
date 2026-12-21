@@ -18,7 +18,7 @@ const (
 )
 
 // buttonMask tracks physically held mouse buttons using a bitmask so
-// platform.ButtonLeft (0) is never confused with no button held.
+// button state checks are decoupled from platform enum numeric values.
 type buttonMask uint8
 
 const (
@@ -27,35 +27,35 @@ const (
 	buttonMiddleMask
 )
 
-func buttonBit(b platform.MouseButton) buttonMask {
+func buttonBit(b platform.PointerButton) buttonMask {
 	switch b {
-	case platform.ButtonLeft:
+	case platform.PointerButtonPrimary:
 		return buttonLeftMask
-	case platform.ButtonRight:
+	case platform.PointerButtonSecondary:
 		return buttonRightMask
-	case platform.ButtonMiddle:
+	case platform.PointerButtonMiddle:
 		return buttonMiddleMask
 	default:
 		return 0
 	}
 }
 
-func firstButtonInMask(m buttonMask) platform.MouseButton {
+func firstButtonInMask(m buttonMask) platform.PointerButton {
 	switch {
 	case m&buttonLeftMask != 0:
-		return platform.ButtonLeft
+		return platform.PointerButtonPrimary
 	case m&buttonRightMask != 0:
-		return platform.ButtonRight
+		return platform.PointerButtonSecondary
 	case m&buttonMiddleMask != 0:
-		return platform.ButtonMiddle
+		return platform.PointerButtonMiddle
 	default:
-		return 0
+		return platform.PointerButtonNone
 	}
 }
 
-func (m buttonMask) has(b platform.MouseButton) bool { return m&buttonBit(b) != 0 }
-func (m *buttonMask) set(b platform.MouseButton)     { *m |= buttonBit(b) }
-func (m *buttonMask) clear(b platform.MouseButton)   { *m &^= buttonBit(b) }
+func (m buttonMask) has(b platform.PointerButton) bool { return m&buttonBit(b) != 0 }
+func (m *buttonMask) set(b platform.PointerButton)     { *m |= buttonBit(b) }
+func (m *buttonMask) clear(b platform.PointerButton)   { *m &^= buttonBit(b) }
 
 type gestureToken uint64
 
@@ -147,11 +147,11 @@ type hostSession struct {
 	hoverSt      *hostState
 	captureID    string
 	captureSt    *hostState
-	captureBtn   platform.MouseButton
+	captureBtn   platform.PointerButton
 	buttons      buttonMask
 	retainedID   string
 	retainedSt   *hostState
-	retainedBtn  platform.MouseButton
+	retainedBtn  platform.PointerButton
 	retainedMask buttonMask
 	scrollLatch  [2]string
 }
@@ -162,7 +162,7 @@ type discreteInputCtx struct {
 	active     bool
 	inFlush    bool
 	hasTrigger bool
-	triggerBtn platform.MouseButton
+	triggerBtn platform.PointerButton
 }
 
 // normalUpState holds the pre-unlocked control snapshot for a normal PointerUp
@@ -297,7 +297,7 @@ type interruptRequest struct {
 	reason   retireReason
 	scope    interruptScopeKind
 	delivery interruptDelivery
-	button   platform.MouseButton
+	button   platform.PointerButton
 	token    gestureToken
 	hostID   string
 	targetID string
@@ -416,7 +416,7 @@ func (l *interactionLedger) hostMatchedCaptureID() string {
 	return l.host.retainedID
 }
 
-func (l *interactionLedger) hostMatchedCaptureBtn() platform.MouseButton {
+func (l *interactionLedger) hostMatchedCaptureBtn() platform.PointerButton {
 	if l.host.captureID != "" {
 		return l.host.captureBtn
 	}
@@ -425,11 +425,18 @@ func (l *interactionLedger) hostMatchedCaptureBtn() platform.MouseButton {
 
 func (l *interactionLedger) recordPointerEdge(e platform.PointerEvent) {
 	slot := l.ensurePrimarySlot()
-	switch e.Kind {
+	switch e.Phase {
 	case platform.PointerDown:
 		slot.downButtons.set(e.Button)
-	case platform.PointerUp, platform.PointerCancel:
+	case platform.PointerUp:
 		slot.downButtons.clear(e.Button)
+	case platform.PointerCancel:
+		if e.Button == platform.PointerButtonNone {
+			slot.downButtons = 0
+		} else {
+			slot.downButtons.clear(e.Button)
+		}
+	case platform.PointerMove, platform.PointerLeave:
 	}
 }
 
@@ -438,7 +445,8 @@ func (l *interactionLedger) pushDiscreteInputCtx(e platform.PointerEvent) discre
 	ctx := discreteInputCtx{
 		active: true,
 	}
-	if e.Kind == platform.PointerDown || e.Kind == platform.PointerUp || e.Kind == platform.PointerCancel {
+	if e.Phase == platform.PointerDown || e.Phase == platform.PointerUp ||
+		(e.Phase == platform.PointerCancel && e.Button != platform.PointerButtonNone) {
 		ctx.hasTrigger = true
 		ctx.triggerBtn = e.Button
 	}
@@ -538,7 +546,7 @@ func (w *windowRuntime) canAcquireHostCapture(id string, st *hostState) bool {
 	return true
 }
 
-func (l *interactionLedger) setHostCapture(id string, st *hostState, btn platform.MouseButton) {
+func (l *interactionLedger) setHostCapture(id string, st *hostState, btn platform.PointerButton) {
 	if l.host.captureID == id && l.host.captureSt == st && id != "" {
 		l.host.buttons.set(btn)
 	} else {
@@ -596,7 +604,10 @@ func (l *interactionLedger) clearAllHostSessions() {
 
 // matchHostUp checks whether an incoming PointerUp or PointerCancel closes either
 // an active forwarded host capture or a flush-abort retained release match.
-func (l *interactionLedger) matchHostUp(btn platform.MouseButton) (id string, st *hostState, shouldForward bool, matched bool) {
+func (l *interactionLedger) matchHostUp(btn platform.PointerButton) (id string, st *hostState, shouldForward bool, matched bool) {
+	if btn == platform.PointerButtonNone {
+		return "", nil, false, false
+	}
 	if l.host.captureID != "" && (l.host.buttons.has(btn) || (l.host.buttons == 0 && l.host.captureBtn == btn)) {
 		id, st = l.host.captureID, l.host.captureSt
 		l.host.buttons.clear(btn)
@@ -1222,7 +1233,7 @@ func (w *windowRuntime) retireCommitInvalidatedCaptureInternal(prev *frame, next
 // retireButtonCaptureInternal executes pure-memory Stage 1 cleanup for a
 // single canceled pointer button without dispatching user callbacks or outbound
 // host forwarding.
-func (w *windowRuntime) retireButtonCaptureInternal(btn platform.MouseButton) teardownPlan {
+func (w *windowRuntime) retireButtonCaptureInternal(btn platform.PointerButton) teardownPlan {
 	return w.retireInterruptInternal(interruptRequest{
 		reason:   retireCaptureLost,
 		scope:    interruptScopeButton,
@@ -1305,30 +1316,41 @@ func (w *windowRuntime) retireInterruptInternal(req interruptRequest) teardownPl
 	}
 }
 
-func (w *windowRuntime) retireButtonScopeInternal(btn platform.MouseButton) teardownPlan {
+func (w *windowRuntime) retireButtonScopeInternal(btn platform.PointerButton) teardownPlan {
 	var plan teardownPlan
+	if btn == platform.PointerButtonNone {
+		w.interact.clearHostCapture()
+		w.interact.clearHostRetained()
+		w.interact.middlePress = ""
+		w.retirePrimaryButtonScope(&plan)
+		return plan
+	}
 	w.interact.matchHostUp(btn)
 	switch btn {
-	case platform.ButtonMiddle:
+	case platform.PointerButtonMiddle:
 		w.interact.middlePress = ""
-	case platform.ButtonLeft:
-		w.interact.normalUp = normalUpState{}
-		w.clearTitleBarGesture()
-		if w.interact.scroll.id != "" {
-			w.interact.scroll = scrollbarDragState{}
-		}
-		if d := w.interact.dnd; d != nil && !d.external {
-			_, dragDirty := w.retireDragInternal(false, false)
-			if dragDirty {
-				plan.needDirty = true
-			}
-		}
-		if w.interact.primary.gesture.id != "" {
-			w.retirePrimaryGestureInternal(&plan, false, false, true)
-		}
-		w.cancelTextClickInternal()
+	case platform.PointerButtonPrimary:
+		w.retirePrimaryButtonScope(&plan)
 	}
 	return plan
+}
+
+func (w *windowRuntime) retirePrimaryButtonScope(plan *teardownPlan) {
+	w.interact.normalUp = normalUpState{}
+	w.clearTitleBarGesture()
+	if w.interact.scroll.id != "" {
+		w.interact.scroll = scrollbarDragState{}
+	}
+	if d := w.interact.dnd; d != nil && !d.external {
+		_, dragDirty := w.retireDragInternal(false, false)
+		if dragDirty {
+			plan.needDirty = true
+		}
+	}
+	if w.interact.primary.gesture.id != "" {
+		w.retirePrimaryGestureInternal(plan, false, false, true)
+	}
+	w.cancelTextClickInternal()
 }
 
 func (w *windowRuntime) retireTargetScopeInternal(req interruptRequest) teardownPlan {
@@ -1656,7 +1678,7 @@ func (w *windowRuntime) deliverHostLeavePlanWhile(plan *teardownPlan, mods platf
 		return
 	}
 	if fwd, ok := w.plat.(platform.HostInputForwarder); ok {
-		fwd.HostPointer(id, platform.PointerEvent{Kind: platform.PointerLeave, Mods: mods})
+		fwd.HostPointer(id, platform.PointerEvent{Phase: platform.PointerLeave, Mods: mods})
 	}
 }
 
@@ -1676,7 +1698,7 @@ func (w *windowRuntime) deliverHostReleasePlanWhile(rel hostReleasePlan, keepGoi
 	if btns == 0 {
 		return
 	}
-	for _, btn := range [...]platform.MouseButton{platform.ButtonLeft, platform.ButtonRight, platform.ButtonMiddle} {
+	for _, btn := range [...]platform.PointerButton{platform.PointerButtonPrimary, platform.PointerButtonSecondary, platform.PointerButtonMiddle} {
 		if !btns.has(btn) {
 			continue
 		}
@@ -1684,7 +1706,7 @@ func (w *windowRuntime) deliverHostReleasePlanWhile(rel hostReleasePlan, keepGoi
 			break
 		}
 		fwd.HostPointer(rel.id, platform.PointerEvent{
-			Kind:   platform.PointerUp,
+			Phase:  platform.PointerUp,
 			Button: btn,
 			X:      rel.x,
 			Y:      rel.y,

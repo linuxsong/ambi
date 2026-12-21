@@ -75,18 +75,18 @@ func TestCaptureLeftReleaseWhileWebViewOwnsRight(t *testing.T) {
 	h.PressAt(20, 20)
 	h.do(func() {
 		w := h.w
-		right := platform.PointerEvent{Kind: platform.PointerDown, X: 120, Y: 20, Button: platform.ButtonRight}
+		right := platform.PointerEvent{Phase: platform.PointerDown, X: 120, Y: 20, Button: platform.PointerButtonSecondary}
 		w.pointer(right)
 		if w.captureID() != "button" || w.interact.host.captureID != "web" {
 			t.Errorf("captures = %q, %q", w.captureID(), w.interact.host.captureID)
 		}
-		w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: 20, Y: 20, Button: platform.ButtonLeft})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: 20, Y: 20, Button: platform.PointerButtonPrimary})
 		if w.captureID() != "" || w.interact.host.captureID != "web" || clicks != 1 || len(cw.pointers) != 1 {
 			t.Errorf("left up: captures %q, %q, clicks %d, host %v", w.captureID(), w.interact.host.captureID, clicks, cw.pointers)
 		}
-		right.Kind = platform.PointerUp
+		right.Phase = platform.PointerUp
 		w.pointer(right)
-		if w.interact.host.captureID != "" || len(cw.pointers) != 2 || cw.pointers[1].ev.Button != platform.ButtonRight || cw.pointers[1].ev.Kind != platform.PointerUp {
+		if w.interact.host.captureID != "" || len(cw.pointers) != 2 || cw.pointers[1].ev.Button != platform.PointerButtonSecondary || cw.pointers[1].ev.Phase != platform.PointerUp {
 			t.Errorf("right up: capture %q, host %v", w.interact.host.captureID, cw.pointers)
 		}
 	})

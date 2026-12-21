@@ -437,8 +437,8 @@ func TestReviewPositionedMenuDismissedByClickInAnchor(t *testing.T) {
 	h := headless(t, v)
 	p, _ := h.center("root/area")
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonRight})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonRight})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonSecondary})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonSecondary})
 	})
 	if h.Find("root/area/copy") == nil {
 		t.Fatal("context menu not shown")

@@ -675,11 +675,11 @@ func TestMenuBarTitleBarRegions(t *testing.T) {
 		if got := hnd.WindowRegionAt(blank.X, blank.Y); got != platform.WindowRegionClient {
 			t.Errorf("with submenu open: WindowRegionAt = %v, want Client", got)
 		}
-		w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: blank.X, Y: blank.Y, Button: platform.ButtonLeft, Clicks: 1})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: blank.X, Y: blank.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 		if got := hnd.WindowRegionAt(blank.X, blank.Y); got != platform.WindowRegionMove {
 			t.Errorf("after dismissing press: WindowRegionAt = %v, want Move", got)
 		}
-		w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: blank.X, Y: blank.Y, Button: platform.ButtonLeft, Clicks: 1})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: blank.X, Y: blank.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 	})
 	checkMenuBarTitle(t, h, menuBarTestFirst, "File", false)
 	if h.Find(submenu) != nil {

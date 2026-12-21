@@ -93,8 +93,8 @@ func TestTextBindEdgeDragBeforeRebuild(t *testing.T) {
 	box := contentOf(h, "f")
 	h.do(func() {
 		w := h.w
-		w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: box.X + 4, Y: box.Y + 4, Clicks: 2})
-		w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: box.X + 4, Y: box.Y + box.Height + 50})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: box.X + 4, Y: box.Y + 4, Clicks: 2})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: box.X + 4, Y: box.Y + box.Height + 50})
 		if !w.autoScrolling() {
 			t.Error("drag was not armed")
 		}
@@ -104,7 +104,7 @@ func TestTextBindEdgeDragBeforeRebuild(t *testing.T) {
 		if ed.text != "短" || ed.caret != len("短") || ed.hasSelection() || w.autoScrolling() {
 			t.Errorf("stale drag: text=%q caret=%d anchor=%d", ed.text, ed.caret, ed.anchor)
 		}
-		w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary})
 	})
 	noErrors(t, h)
 }

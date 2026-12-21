@@ -1500,8 +1500,8 @@ func TestCanvasDrawImagePlatformCallbacksAndPostNil(t *testing.T) {
 	}
 
 	// 1. ReplaceText (via focused text field): sets focus, replaces committed range -> OnChange -> img.Update.
-	p1.windows[0].h.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: 10, Y: 10, Button: platform.ButtonLeft})
-	p1.windows[0].h.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: 10, Y: 10, Button: platform.ButtonLeft})
+	p1.windows[0].h.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: 10, Y: 10, Button: platform.PointerButtonPrimary})
+	p1.windows[0].h.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: 10, Y: 10, Button: platform.PointerButtonPrimary})
 	assertSyncApp1AsyncApp2("ReplaceText", func() {
 		p1.windows[0].h.ReplaceText(0, 4, "next")
 	})

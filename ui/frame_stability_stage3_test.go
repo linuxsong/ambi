@@ -126,19 +126,19 @@ func TestStage3InteractionLedgerAndButtonIsolation(t *testing.T) {
 			dragPt := elementCenter(t, h.w, "root/drag")
 			wvPt := elementCenter(t, h.w, "root/wv")
 
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: dragPt.X, Y: dragPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: wvPt.X, Y: wvPt.Y, Button: platform.ButtonRight, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: dragPt.X, Y: dragPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: wvPt.X, Y: wvPt.Y, Button: platform.PointerButtonSecondary, Clicks: 1})
 
 			if h.w.captureID() != "root/drag" || !h.w.interact.hasActiveHostCapture() ||
-				h.w.interact.host.captureBtn != platform.ButtonRight ||
-				!h.w.interact.primary.downButtons.has(platform.ButtonLeft) ||
-				!h.w.interact.primary.downButtons.has(platform.ButtonRight) {
+				h.w.interact.host.captureBtn != platform.PointerButtonSecondary ||
+				!h.w.interact.primary.downButtons.has(platform.PointerButtonPrimary) ||
+				!h.w.interact.primary.downButtons.has(platform.PointerButtonSecondary) {
 				t.Fatalf("unexpected coexisting ledger state: cap=%q host=%+v down=%#x",
 					h.w.captureID(), h.w.interact.host, h.w.interact.primary.downButtons)
 			}
 
 			// Canceling right button retires only right host capture while keeping left UI capture intact.
-			planR := h.w.retireButtonCaptureInternal(platform.ButtonRight)
+			planR := h.w.retireButtonCaptureInternal(platform.PointerButtonSecondary)
 			h.w.applyTeardownPaintOnly(&planR)
 			if h.w.captureID() != "root/drag" || h.w.interact.hasActiveHostCapture() ||
 				h.w.interact.hostMatchedCaptureID() != "" {
@@ -147,8 +147,8 @@ func TestStage3InteractionLedgerAndButtonIsolation(t *testing.T) {
 			}
 
 			// Re-establish right host capture, then retire left button cleanly without touching right host.
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: wvPt.X, Y: wvPt.Y, Button: platform.ButtonRight, Clicks: 1})
-			planL := h.w.retireButtonCaptureInternal(platform.ButtonLeft)
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: wvPt.X, Y: wvPt.Y, Button: platform.PointerButtonSecondary, Clicks: 1})
+			planL := h.w.retireButtonCaptureInternal(platform.PointerButtonPrimary)
 			h.w.applyTeardownPaintOnly(&planL)
 			if h.w.captureID() != "" || !h.w.interact.hasActiveHostCapture() ||
 				h.w.interact.host.captureID != "root/wv" || len(dragPhases) != 1 {
@@ -188,14 +188,14 @@ func TestStage3InteractionLedgerAndButtonIsolation(t *testing.T) {
 				errs++
 				h.Window().Hide()
 			})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: wvPt.X, Y: wvPt.Y, Button: platform.ButtonRight, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: wvPt.X, Y: wvPt.Y, Button: platform.PointerButtonSecondary, Clicks: 1})
 			sendDiscreteKey(h.w, "f5", platform.ModCmd, false)
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 
 			if errs == 0 || !h.w.hidden || h.w.interact.hostMatchedCaptureID() != "root/wv" ||
-				h.w.interact.primary.downButtons.has(platform.ButtonLeft) ||
-				!h.w.interact.primary.downButtons.has(platform.ButtonRight) {
+				h.w.interact.primary.downButtons.has(platform.PointerButtonPrimary) ||
+				!h.w.interact.primary.downButtons.has(platform.PointerButtonSecondary) {
 				t.Fatalf("flush-abort hide did not retain right host bit only: errs=%d hidden=%v host=%+v down=%#x",
 					errs, h.w.hidden, h.w.interact.host, h.w.interact.primary.downButtons)
 			}
@@ -249,9 +249,9 @@ func TestStage3PureStage1RetireZeroSideEffectsAndDirectTeardown(t *testing.T) {
 			t.Fatal("missing slider node")
 		}
 		slPt := slNode.bounds.Center()
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X, Y: slPt.Y})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: slPt.X, Y: slPt.Y, Clicks: 1})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X + 10, Y: slPt.Y, Button: platform.ButtonLeft})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: slPt.X, Y: slPt.Y})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: slPt.X, Y: slPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: slPt.X + 10, Y: slPt.Y, Button: platform.PointerButtonPrimary})
 
 		dragEnd = 0
 		splitEnd = 0
@@ -296,8 +296,8 @@ func TestStage3PureStage1RetireZeroSideEffectsAndDirectTeardown(t *testing.T) {
 		app.windows = append(app.windows, w)
 		w.produceFrame(true)
 		dNode := w.presentedNode("root/d")
-		w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dNode.bounds.X + 10, Y: dNode.bounds.Y + 10})
-		w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: dNode.bounds.X + 10, Y: dNode.bounds.Y + 10, Clicks: 1})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dNode.bounds.X + 10, Y: dNode.bounds.Y + 10})
+		w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: dNode.bounds.X + 10, Y: dNode.bounds.Y + 10, Clicks: 1})
 		w.interact.textClick = pendingTextClick{
 			id:   "root/d",
 			stop: app.after(time.Hour, func() {}),
@@ -354,9 +354,9 @@ func TestStage3TrayHidePanelPureRetireAndFrozenPayload(t *testing.T) {
 
 		// Arm slider drag and hover before closing panel.
 		slPt := stage1ElementCenter(t, rt, "root/sl")
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X, Y: slPt.Y})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: slPt.X, Y: slPt.Y, Clicks: 1})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: slPt.X + 20, Y: slPt.Y, Button: platform.ButtonLeft})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: slPt.X, Y: slPt.Y})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: slPt.X, Y: slPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: slPt.X + 20, Y: slPt.Y, Button: platform.PointerButtonPrimary})
 
 		sawHideHook := false
 		var capInHide, slCompNilInHide bool
@@ -467,8 +467,8 @@ func TestStage3TrayHidePanelPureRetireAndFrozenPayload(t *testing.T) {
 					var caught any
 					func() {
 						defer func() { caught = recover() }()
-						rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: actPt.X, Y: actPt.Y, Clicks: 1})
-						rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: actPt.X, Y: actPt.Y, Clicks: 1})
+						rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: actPt.X, Y: actPt.Y, Clicks: 1})
+						rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: actPt.X, Y: actPt.Y, Clicks: 1})
 					}()
 					if caught != "tray-busy-boom" {
 						t.Fatalf("caught panic = %v, want tray-busy-boom", caught)
@@ -481,8 +481,8 @@ func TestStage3TrayHidePanelPureRetireAndFrozenPayload(t *testing.T) {
 					return
 				}
 
-				rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: actPt.X, Y: actPt.Y, Clicks: 1})
-				rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: actPt.X, Y: actPt.Y, Clicks: 1})
+				rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: actPt.X, Y: actPt.Y, Clicks: 1})
+				rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: actPt.X, Y: actPt.Y, Clicks: 1})
 
 				switch mode {
 				case "busy_consume":
@@ -608,17 +608,17 @@ func TestStage3HostDeliveryModalRecreatedCloseAndPopups(t *testing.T) {
 
 		// Also keep wv1 hovered/captured so modal block verifies HostUp -> HostLeave ordering AND safe cancelAllWebPopups iteration.
 		rt.interact.setHostHover("root/wv1", st1)
-		rt.interact.setHostCapture("root/wv1", st1, platform.ButtonRight)
+		rt.interact.setHostCapture("root/wv1", st1, platform.PointerButtonSecondary)
 		rt.interact.pointerPos = Point{X: 20, Y: 25}
 		sw.events = nil
 
 		modal := app.OpenWindow(WindowOptions{Title: "M", Parent: win, Kind: WindowKindDialog, Modal: WindowModalityWindow}, emptyView())
 		defer modal.Close()
 
-		var wv1PtrKinds []platform.PointerKind
+		var wv1PtrKinds []platform.PointerPhase
 		for _, ev := range sw.events {
 			if ev.kind == "ptr" && ev.id == "root/wv1" {
-				wv1PtrKinds = append(wv1PtrKinds, ev.ev.Kind)
+				wv1PtrKinds = append(wv1PtrKinds, ev.ev.Phase)
 			}
 		}
 		if len(wv1PtrKinds) < 2 || wv1PtrKinds[0] != platform.PointerUp || wv1PtrKinds[1] != platform.PointerLeave {
@@ -646,8 +646,8 @@ func TestStage3HostDeliveryModalRecreatedCloseAndPopups(t *testing.T) {
 		rt.produceFrame(true)
 
 		wvPt := stage1ElementCenter(t, rt, "root/wv")
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: wvPt.X, Y: wvPt.Y})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: wvPt.X, Y: wvPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: wvPt.X, Y: wvPt.Y})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: wvPt.X, Y: wvPt.Y, Clicks: 1})
 		oldSt := rt.hosts["root/wv"]
 		if !rt.interact.hasActiveHostCapture() || rt.interact.hostHoverID() != "root/wv" {
 			t.Fatalf("precondition failed: host=%+v", rt.interact.host)
@@ -711,9 +711,9 @@ func TestStage3WithTempCancelStateAndVerificationClone(t *testing.T) {
 
 		// 1. Panic path must still delete temporarily installed cancelState.
 		pt := stage1ElementCenter(t, rt, "root/target")
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X, Y: pt.Y})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X + 8, Y: pt.Y, Button: platform.ButtonLeft})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X, Y: pt.Y})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X + 8, Y: pt.Y, Button: platform.PointerButtonPrimary})
 		showTarget = false
 		panicOnEnd = true
 		sawInside = false
@@ -737,8 +737,8 @@ func TestStage3WithTempCancelStateAndVerificationClone(t *testing.T) {
 			rt.produceFrame(true)
 
 			pt = stage1ElementCenter(t, rt, "root/target")
-			rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
-			rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X + 8, Y: pt.Y, Button: platform.ButtonLeft})
+			rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
+			rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X + 8, Y: pt.Y, Button: platform.PointerButtonPrimary})
 			savedSt := rt.states["root/target"]
 			if savedSt == nil {
 				t.Fatal("missing saved element state before unmount")
@@ -833,7 +833,7 @@ func TestStage3WithTempCancelStateAndVerificationClone(t *testing.T) {
 			stop: app.after(time.Hour, func() {}),
 		}
 		rt.interact.setHostHover("root/wv", stHost)
-		rt.interact.setHostCapture("root/wv", stHost, platform.ButtonLeft)
+		rt.interact.setHostCapture("root/wv", stHost, platform.PointerButtonPrimary)
 		rt.interact.inputCtx = discreteInputCtx{active: true, inFlush: true}
 		rt.pendingInputs = []pendingInput{{kind: pendingInputText, text: "abc"}}
 		rt.inputDispatchDepth = 1

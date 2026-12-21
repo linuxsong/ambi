@@ -1800,7 +1800,7 @@ func runIncrementalRandomChanges(t *testing.T, seed int64, steps int, threaded b
 						visible := g.rect(track).Intersect(g.clip)
 						if !visible.Empty() {
 							p := visible.Center()
-							h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
+							h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y})
 							h.w.scrollEvent(platform.ScrollEvent{X: p.X, Y: p.Y, DX: float32(2*step%77 - 38)})
 							return
 						}
@@ -1810,11 +1810,11 @@ func runIncrementalRandomChanges(t *testing.T, seed int64, steps int, threaded b
 				g := h.w.presented.window(n)
 				if track, ok := n.scrollbar(g.visible()); ok {
 					p := g.rect(track).Intersect(g.clip).Center()
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y})
 				}
 			})
 		case 11:
-			h.do(func() { h.w.pointer(platform.PointerEvent{Kind: platform.PointerLeave}) })
+			h.do(func() { h.w.pointer(platform.PointerEvent{Phase: platform.PointerLeave}) })
 			h.Advance(scrollbarIdle - time.Millisecond)
 			h.Advance(time.Millisecond)
 			h.Advance(73 * time.Millisecond)
@@ -2015,8 +2015,8 @@ func runIncrementalRandomChanges(t *testing.T, seed int64, steps int, threaded b
 						Y: switchNode.bounds.Y + switchNode.bounds.Height/2,
 					}
 					for range burst {
-						w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 1})
-						w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 1})
+						w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+						w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 					}
 				}
 				if w.presented.gen > genBefore {
@@ -3542,9 +3542,9 @@ func testIncrementalRandomCompositedHostsWithSteps(t *testing.T, seed int64, ste
 				n := h.w.presented.byID.get("root/second")
 				r := n.bounds.Intersect(n.clip)
 				point = Point{r.X + 4, r.Y + 4}
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: point.X, Y: point.Y})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: point.X, Y: point.Y, Button: platform.ButtonLeft, Clicks: 1})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: point.X, Y: point.Y, Button: platform.ButtonLeft, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: point.X, Y: point.Y})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: point.X, Y: point.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: point.X, Y: point.Y, Button: platform.PointerButtonPrimary, Clicks: 1})
 				h.w.scrollEvent(platform.ScrollEvent{X: point.X, Y: point.Y, DY: 18, Precise: true})
 				h.w.key(platform.KeyEvent{Down: true, Key: "a", Text: "a"})
 				h.w.key(platform.KeyEvent{Down: false, Key: "a"})
@@ -5695,8 +5695,8 @@ func testIncrementalParentWindowModalityWithSteps(t *testing.T, seed int64, step
 				}
 				if w.isModalBlocked() {
 					beforeRoot, beforeMod := rootClicks, modalClicks
-					w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 20, Y: 40, Clicks: 1})
-					w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: 20, Y: 40, Clicks: 1})
+					w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: 20, Y: 40, Clicks: 1})
+					w.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: 20, Y: 40, Clicks: 1})
 					w.key(platform.KeyEvent{Down: true, Key: "a", Text: "a"})
 					w.textInput("x")
 					if op := w.externalDragMove(Point{X: 20, Y: 40}, DataFormatFiles, DropCopy); op != DropNone {
@@ -7089,9 +7089,9 @@ func testIncrementalRandomRichInlineBoxWithSteps(t *testing.T, seed int64, steps
 				}
 				cb := n.contentBox()
 				p := Point{X: cb.X + min(cb.Width/2, 20), Y: cb.Y + 6}
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Clicks: 1})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X + 28, Y: p.Y + 4, Clicks: 1})
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X + 28, Y: p.Y + 4, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X + 28, Y: p.Y + 4, Clicks: 1})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: p.X + 28, Y: p.Y + 4, Clicks: 1})
 			})
 		case 8: // Resize scale 1 <-> 2
 			scale := float32(1 + rng.Intn(2))

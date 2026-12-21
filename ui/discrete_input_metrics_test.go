@@ -74,7 +74,7 @@ func TestDiscreteInputMetricsFlushCSVAndD1168(t *testing.T) {
 	var presentedAt time.Time
 	h.do(func() {
 		now := time.Now()
-		handler.Pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 20, Y: 20, Time: now})
+		handler.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 20, Y: 20, Time: now})
 		handler.Key(platform.KeyEvent{Down: true, Key: "right", Time: now.Add(-age1)})
 		handler.Key(platform.KeyEvent{Down: true, Key: "right", Time: now.Add(-age2)})
 		handler.Frame(platform.FrameInfo{Signal: now})
@@ -169,8 +169,8 @@ func TestDiscreteInputMetricsResubmitOwnsFlushedInput(t *testing.T) {
 		handler.Presented(platform.PresentationFeedback{FrameID: dev.lastAcquiredID(), PresentedAt: now})
 		rec.Drain()
 
-		handler.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: incPt.X, Y: incPt.Y, Button: platform.ButtonLeft, Clicks: 1, Time: now.Add(-age)})
-		handler.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: incPt.X, Y: incPt.Y, Button: platform.ButtonLeft, Clicks: 1, Time: now.Add(-age)})
+		handler.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: incPt.X, Y: incPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1, Time: now.Add(-age)})
+		handler.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: incPt.X, Y: incPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1, Time: now.Add(-age)})
 		// Unbound key F12 triggers flush of count=1 without making the window dirty again.
 		handler.Key(platform.KeyEvent{Down: true, Key: "f12", Time: now.Add(-5 * time.Millisecond)})
 		rendersAfterFlush = renders
@@ -273,8 +273,8 @@ func TestDiscreteInputMetricsFailedCandidateKeepsCommittedInput(t *testing.T) {
 
 		// Discrete event 1 sets step=1; discrete key 2 flushes step=1 and dirties step=2 (broken build).
 		btnPt := elementCenter(t, w, "root/btn")
-		handler.Pointer(platform.PointerEvent{Kind: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1, Time: now.Add(-age1)})
-		handler.Pointer(platform.PointerEvent{Kind: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.ButtonLeft, Clicks: 1, Time: now.Add(-age1)})
+		handler.Pointer(platform.PointerEvent{Phase: platform.PointerDown, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1, Time: now.Add(-age1)})
+		handler.Pointer(platform.PointerEvent{Phase: platform.PointerUp, X: btnPt.X, Y: btnPt.Y, Button: platform.PointerButtonPrimary, Clicks: 1, Time: now.Add(-age1)})
 		handler.Key(platform.KeyEvent{Down: true, Key: "x", Time: now.Add(-age2)})
 
 		// Failed build of step=2 must not drop step=1's committed discrete input.

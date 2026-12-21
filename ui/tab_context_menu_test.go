@@ -171,7 +171,7 @@ func TestTabContextMenuRouting(t *testing.T) {
 				x = (min(active.X, background.X) + bar.X) / 2
 			}
 			h.do(func() {
-				h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonRight, X: x, Y: bar.Center().Y})
+				h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonSecondary, X: x, Y: bar.Center().Y})
 			})
 			if h.Find("outer/menu/outer") == nil {
 				t.Fatal("empty bar space did not reach the outer menu")

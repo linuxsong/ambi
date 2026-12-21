@@ -393,7 +393,7 @@ func (w *windowRuntime) dragRelease(p Point) bool {
 	if drag, ok := d.data.(tabDragData); ok {
 		return w.finishTabDragRelease(d, drag, p)
 	}
-	if !w.dragStillActive(d) || w.buttonCanceled(platform.ButtonLeft) {
+	if !w.dragStillActive(d) || w.buttonCanceled(platform.PointerButtonPrimary) {
 		if w.interact.dnd == d {
 			w.cancelDrag()
 		}
@@ -404,7 +404,7 @@ func (w *windowRuntime) dragRelease(p Point) bool {
 		target = w.presented.byID.get(d.over)
 	}
 	w.cancelDrag()
-	if w.inputRevoked() || w.buttonCanceled(platform.ButtonLeft) || w.presented == nil || target == nil || target.onDrop == nil ||
+	if w.inputRevoked() || w.buttonCanceled(platform.PointerButtonPrimary) || w.presented == nil || target == nil || target.onDrop == nil ||
 		target.isHidden() || target.disabled || target.isBusy() || w.presented.blocked(target) {
 		return true
 	}

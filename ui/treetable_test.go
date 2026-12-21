@@ -480,8 +480,8 @@ func TestTreeTableKeyboardRowsFirstAndCellEscape(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 2})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 2})
 		})
 	}
 	doubleClick("tt/rows/rootA/name")
@@ -517,8 +517,8 @@ func TestTreeTableDoubleClickExpandWithoutActivate(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonLeft, Clicks: 2})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 2})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonPrimary, Clicks: 2})
 	})
 	if !expanded["rootA"] {
 		t.Fatal("ExpandOnDoubleClick without OnActivate did not expand branch")
@@ -609,8 +609,8 @@ func TestTreeTableWrapPinsMultiSortAndContextMenu(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.ButtonRight})
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.ButtonRight})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: p.X, Y: p.Y, Button: platform.PointerButtonSecondary})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: p.X, Y: p.Y, Button: platform.PointerButtonSecondary})
 	})
 	must(t, h.Click("tt/rows/rootA/name/menu/inspect"))
 	if !slices.Contains(menuLog, "row:rootA") || !slices.Contains(menuLog, "raw:rootA") {

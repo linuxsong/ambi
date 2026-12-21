@@ -83,8 +83,8 @@ func TestStage4SplitThreeTerminalStatesAndReentryIsolation(t *testing.T) {
 		rt.produceFrame(true)
 
 		divPt := stage1ElementCenter(t, rt, "sp/a-divider")
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: divPt.X, Y: divPt.Y, Clicks: 1})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: divPt.X + 20, Y: divPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: divPt.X, Y: divPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: divPt.X + 20, Y: divPt.Y, Clicks: 1})
 
 		if !slices.Equal(log, []string{"a:change"}) {
 			t.Fatalf("log = %v, want only [a:change]", log)
@@ -98,14 +98,14 @@ func TestStage4SplitThreeTerminalStatesAndReentryIsolation(t *testing.T) {
 		win.Activate()
 		rt.produceFrame(true)
 		divPt = stage1ElementCenter(t, rt, "sp/a-divider")
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: divPt.X, Y: divPt.Y, Clicks: 1})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: divPt.X + 10, Y: divPt.Y})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: divPt.X, Y: divPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: divPt.X + 10, Y: divPt.Y})
 		if ss := rt.state("sp").comp.(*splitState); ss.drag.dividerID != "sp/a-divider" || ss.drag.token == 0 {
 			hit := rt.presented.hitTest(divPt)
 			t.Fatalf("fresh split drag did not acquire lock after Hide/Show: drag=%+v hidden=%v mask=%#x cap=%q hit=%v divPt=%v",
 				ss.drag, rt.hidden, rt.activeCancelMask, rt.captureID(), hit, divPt)
 		}
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: divPt.X + 10, Y: divPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: divPt.X + 10, Y: divPt.Y, Clicks: 1})
 		if !slices.Equal(log, []string{"a:change", "a:end"}) {
 			t.Fatalf("fresh drag after Show failed: log=%v", log)
 		}
@@ -135,9 +135,9 @@ func TestStage4SplitThreeTerminalStatesAndReentryIsolation(t *testing.T) {
 		rt.produceFrame(true)
 
 		divPt := stage1ElementCenter(t, rt, "sp/a-divider")
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: divPt.X, Y: divPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: divPt.X, Y: divPt.Y, Clicks: 1})
 		// Drag left past min/2 threshold (40px) to trigger snapCollapse on release.
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: 10, Y: divPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: 10, Y: divPt.Y, Clicks: 1})
 
 		if !slices.Equal(collapsedCalls, []bool{true}) || ends != 0 {
 			t.Fatalf("collapsed=%v ends=%d, want [true] and 0", collapsedCalls, ends)
@@ -178,8 +178,8 @@ func TestStage4SplitThreeTerminalStatesAndReentryIsolation(t *testing.T) {
 
 		// Case 1: Hide during pane a OnResizeEnd stops pane b OnResizeEnd.
 		divPt := stage1ElementCenter(t, rt, "sp/a-divider")
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: divPt.X, Y: divPt.Y, Clicks: 1})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: divPt.X + 10, Y: divPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: divPt.X, Y: divPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: divPt.X + 10, Y: divPt.Y, Clicks: 1})
 		if !slices.Equal(ends, []string{"a"}) {
 			t.Fatalf("pane b OnResizeEnd ran after Hide in pane a OnResizeEnd: %v", ends)
 		}
@@ -190,8 +190,8 @@ func TestStage4SplitThreeTerminalStatesAndReentryIsolation(t *testing.T) {
 		ends = nil
 		injectNewSession = true
 		divPt = stage1ElementCenter(t, rt, "sp/a-divider")
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: divPt.X, Y: divPt.Y, Clicks: 1})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: divPt.X + 10, Y: divPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: divPt.X, Y: divPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: divPt.X + 10, Y: divPt.Y, Clicks: 1})
 		if ss := rt.state("sp").comp.(*splitState); ss.drag.token != 999 || ss.drag.dividerID != "sp/a-divider" {
 			t.Fatalf("DragEnd completion clobbered replacement split drag session: %+v", ss.drag)
 		}
@@ -223,8 +223,8 @@ func TestStage4SplitThreeTerminalStatesAndReentryIsolation(t *testing.T) {
 
 		divPt := stage1ElementCenter(t, rt, "root/sp/a-divider")
 		// Silent release via Hide() delivers zero OnResizeEnd.
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: divPt.X, Y: divPt.Y, Clicks: 1})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: divPt.X + 25, Y: divPt.Y})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: divPt.X, Y: divPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: divPt.X + 25, Y: divPt.Y})
 		win.Hide()
 		if len(ends) != 0 {
 			t.Fatalf("silent Hide unexpectedly delivered OnResizeEnd: %v", ends)
@@ -237,12 +237,12 @@ func TestStage4SplitThreeTerminalStatesAndReentryIsolation(t *testing.T) {
 		win.Activate()
 		rt.produceFrame(true)
 		divPt = stage1ElementCenter(t, rt, "root/sp/a-divider")
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: divPt.X, Y: divPt.Y, Clicks: 1})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: divPt.X + 25, Y: divPt.Y})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: divPt.X, Y: divPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: divPt.X + 25, Y: divPt.Y})
 		showModal = true
 		rt.invalidate(v)
 		rt.produceFrame(true)
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: divPt.X + 80, Y: divPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: divPt.X + 80, Y: divPt.Y, Clicks: 1})
 
 		if !slices.Equal(ends, []float32{170}) {
 			t.Fatalf("modal cancellation OnResizeEnd = %v, want [170] (hidden=%v modal=%v drag=%+v)",
@@ -283,8 +283,8 @@ func TestStage4TableResizeTokenIsolationAndTerminalStates(t *testing.T) {
 
 		hp := stage1ElementCenter(t, rt, "t/header/a/resize")
 		replaceDuringOnResize = true
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: hp.X, Y: hp.Y, Clicks: 1})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: hp.X + 20, Y: hp.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: hp.X, Y: hp.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: hp.X + 20, Y: hp.Y, Clicks: 1})
 
 		if len(resized) != 1 || !near(resized[0], 120) {
 			t.Fatalf("normal Up OnResize = %v, want [120]", resized)
@@ -296,7 +296,7 @@ func TestStage4TableResizeTokenIsolationAndTerminalStates(t *testing.T) {
 		// Real Hide without replacing token unlocks table drag.
 		win.Activate()
 		rt.produceFrame(true)
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: hp.X, Y: hp.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: hp.X, Y: hp.Y, Clicks: 1})
 		if ts := rt.state("t").table; ts.drag.handle != "t/header/a/resize" || ts.drag.token == 0 {
 			t.Fatalf("fresh table drag failed to bind token: %+v", ts.drag)
 		}
@@ -341,7 +341,7 @@ func TestStage4TableResizeTokenIsolationAndTerminalStates(t *testing.T) {
 		h.PressAt(p.X, p.Y)
 		h.MoveAt(p.X+30, p.Y)
 		h.do(func() {
-			(*platformHandler)(h.w).Pointer(platform.PointerEvent{Kind: platform.PointerCancel, Button: platform.ButtonLeft})
+			(*platformHandler)(h.w).Pointer(platform.PointerEvent{Phase: platform.PointerCancel, Button: platform.PointerButtonPrimary})
 		})
 		h.nextFrame()
 		if w := mustBounds(t, h, "t/header/a").Width; !near(w, 100) {
@@ -398,8 +398,8 @@ func TestStage4SliderAndRangeSliderThreeTerminalStates(t *testing.T) {
 		// 1. Hide inside OnChange suppresses OnChangeEnd on normal Up.
 		b := rt.presented.byID.get("s").bounds
 		hideInChange = true
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: b.X + sliderKnob/2 + 20, Y: b.Y + b.Height/2, Clicks: 1})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: b.X + sliderKnob/2 + 120, Y: b.Y + b.Height/2, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: b.X + sliderKnob/2 + 20, Y: b.Y + b.Height/2, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: b.X + sliderKnob/2 + 120, Y: b.Y + b.Height/2, Clicks: 1})
 		if !slices.Equal(log, []string{"change"}) {
 			t.Fatalf("OnChange Hide log = %v, want [change]", log)
 		}
@@ -412,8 +412,8 @@ func TestStage4SliderAndRangeSliderThreeTerminalStates(t *testing.T) {
 		rt.produceFrame(true)
 		injectReplacement = true
 		b = rt.presented.byID.get("s").bounds
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: b.X + sliderKnob/2 + 20, Y: b.Y + b.Height/2, Clicks: 1})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: b.X + sliderKnob/2 + 100, Y: b.Y + b.Height/2, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: b.X + sliderKnob/2 + 20, Y: b.Y + b.Height/2, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: b.X + sliderKnob/2 + 100, Y: b.Y + b.Height/2, Clicks: 1})
 		if got, ok := rt.state("s").comp.(*sliderDragState); !ok || got.token != 888 || got.values[0] != 90 {
 			t.Fatalf("DragEnd clobbered replacement sliderDragState: %#v", rt.state("s").comp)
 		}
@@ -454,13 +454,13 @@ func TestStage4SliderAndRangeSliderThreeTerminalStates(t *testing.T) {
 		// normal Up at 60 must clamp against latest controlled peer cur[1]=40 -> OnChange(40,40) then OnChangeEnd(40,40).
 		b := rt.presented.byID.get("root/rs").bounds
 		y := b.Y + b.Height/2
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: b.X + sliderKnob/2 + 2*20, Y: y, Clicks: 1})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: b.X + sliderKnob/2 + 2*30, Y: y})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: b.X + sliderKnob/2 + 2*20, Y: y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: b.X + sliderKnob/2 + 2*30, Y: y})
 		hiV = 40
 		rt.invalidate(v)
 		rt.produceFrame(true)
 		log, ends = nil, nil
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: b.X + sliderKnob/2 + 2*60, Y: y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: b.X + sliderKnob/2 + 2*60, Y: y, Clicks: 1})
 
 		if len(log) != 1 || log[0] != ([2]float32{40, 40}) || len(ends) != 1 || ends[0] != ([2]float32{40, 40}) {
 			t.Fatalf("RangeSlider normal Up peer clamp failed: log=%v ends=%v, want [40 40]", log, ends)
@@ -485,10 +485,10 @@ func TestStage4SliderAndRangeSliderThreeTerminalStates(t *testing.T) {
 		rsNode := rt.presentedNode("root/rs")
 		b = rsNode.bounds
 		startX := b.X + sliderKnob/2 + 2*20
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: startX, Y: y})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: startX, Y: y, Clicks: 1})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: b.X + sliderKnob/2 + 2*35, Y: y, Button: platform.ButtonLeft})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: b.X + sliderKnob/2 + 2*40, Y: y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: startX, Y: y})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: startX, Y: y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: b.X + sliderKnob/2 + 2*35, Y: y, Button: platform.PointerButtonPrimary})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: b.X + sliderKnob/2 + 2*40, Y: y, Clicks: 1})
 		if !blurDone || !rt.hidden {
 			t.Fatalf("expected blur inside DragStart setFocus to hide window: blur=%v hidden=%v", blurDone, rt.hidden)
 		}
@@ -569,7 +569,7 @@ func TestStage4ScrollbarTargetAndAxisInvalidationIsolation(t *testing.T) {
 				t.Fatal("missing horizontal scrollbar track")
 			}
 			pt := h.w.presented.window(n).point(track.Center())
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
 			if h.w.interact.scroll.id != "root/scroller" || !h.w.interact.scroll.horizontal || h.w.interact.scroll.token == 0 {
 				t.Fatalf("unexpected scrollbar drag state: %+v", h.w.interact.scroll)
 			}
@@ -580,7 +580,7 @@ func TestStage4ScrollbarTargetAndAxisInvalidationIsolation(t *testing.T) {
 			if h.w.interact.scroll.id != "" {
 				t.Fatalf("vanished horizontal axis did not clear interact.scroll: %+v", h.w.interact.scroll)
 			}
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 140, Y: 95})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 140, Y: 95})
 		})
 
 		// 2. Drag multiline TextArea vertical scrollbar, then disable it -> commit invalidation clears scroll drag cleanly.
@@ -591,7 +591,7 @@ func TestStage4ScrollbarTargetAndAxisInvalidationIsolation(t *testing.T) {
 				t.Fatal("missing textarea vertical scrollbar")
 			}
 			pt := h.w.presented.window(n).point(track.Center())
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
 			if h.w.interact.scroll.id != "root/ta" || h.w.interact.scroll.token == 0 {
 				t.Fatalf("textarea scrollbar drag did not start: %+v", h.w.interact.scroll)
 			}
@@ -604,7 +604,7 @@ func TestStage4ScrollbarTargetAndAxisInvalidationIsolation(t *testing.T) {
 				t.Fatalf("disabling multiline TextArea did not clear scrollbar drag: %+v", h.w.interact.scroll)
 			}
 			before = h.w.state("root/ta").scroll.Y
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 155, Y: 180})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 155, Y: 180})
 			if h.w.state("root/ta").scroll.Y != before {
 				t.Fatalf("disabled TextArea scroll moved after clear: %v -> %v", before, h.w.state("root/ta").scroll.Y)
 			}
@@ -622,7 +622,7 @@ func TestStage4TextSelectUnitAreaDragCompletionAndTextClick(t *testing.T) {
 		b := mustBounds(t, h, "area")
 		// Double click starts selectUnit bound to token 1.
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: b.X + 10, Y: b.Y + 10, Clicks: 2})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: b.X + 10, Y: b.Y + 10, Clicks: 2})
 			if !h.w.interact.matchesSelectUnit("area") || h.w.selectingCharacters("area") {
 				t.Fatalf("expected active word selectUnit during double-press: unit=%+v", h.w.interact.selectUnit)
 			}
@@ -761,17 +761,17 @@ func TestStage4DnDThresholdTakeoverReentryAndVirtualization(t *testing.T) {
 
 		btnPt := stage1ElementCenter(t, rt, "card/btn")
 		dropPt := stage1ElementCenter(t, rt, "drop")
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: btnPt.X, Y: btnPt.Y, Clicks: 1})
 		if rt.captureID() != "root/card/btn" || !rt.state("root/card/btn").pressed {
 			t.Fatalf("precondition failed: cap=%q", rt.captureID())
 		}
 		// Move across drag threshold: inner button press must cleanly retire.
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dropPt.X, Y: dropPt.Y})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dropPt.X, Y: dropPt.Y})
 		if rt.captureID() != "" || rt.state("root/card/btn").pressed || rt.interact.dnd == nil || !rt.interact.dnd.active {
 			t.Fatalf("threshold takeover left inner capture or inactive dnd: cap=%q dnd=%+v", rt.captureID(), rt.interact.dnd)
 		}
 		hideInDragOver = true
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: dropPt.X + 1, Y: dropPt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: dropPt.X + 1, Y: dropPt.Y, Clicks: 1})
 		if drops != 0 || clicks != 0 || rt.interact.dnd != nil {
 			t.Fatalf("OnDrop/OnClick fired or dnd leaked after OnDragOver Hide: drops=%d clicks=%d dnd=%v", drops, clicks, rt.interact.dnd)
 		}
@@ -801,10 +801,10 @@ func TestStage4DnDThresholdTakeoverReentryAndVirtualization(t *testing.T) {
 		rt2.produceFrame(true)
 		cardPt := stage1ElementCenter(t, rt2, "root/card")
 		dropPt = stage1ElementCenter(t, rt2, "root/drop")
-		rt2.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: cardPt.X, Y: cardPt.Y, Clicks: 1})
-		rt2.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dropPt.X, Y: dropPt.Y})
+		rt2.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: cardPt.X, Y: cardPt.Y, Clicks: 1})
+		rt2.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: dropPt.X, Y: dropPt.Y})
 		hideOnLeave = true
-		rt2.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: dropPt.X, Y: dropPt.Y, Clicks: 1})
+		rt2.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: dropPt.X, Y: dropPt.Y, Clicks: 1})
 		if drops != 0 || rt2.interact.dnd != nil {
 			t.Fatalf("OnDrop fired or dnd leaked after Leave Hide: drops=%d dnd=%v", drops, rt2.interact.dnd)
 		}
@@ -836,10 +836,10 @@ func TestStage4TitleBarTakeoverReentryAndBlurCleanup(t *testing.T) {
 		rt := win.rt
 		rt.produceFrame(true)
 
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 20, Y: 10})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 260, Y: 10, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 20, Y: 10})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: 260, Y: 10, Clicks: 1})
 		reopenOnLeave = true
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: 280, Y: 10})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 280, Y: 10})
 
 		if rt.headlessTitleBar().moves != 0 || rt.titleBar.moveArmed {
 			t.Fatalf("BeginMove fired after Hide+Activate inside OnPointerLeave: moves=%d armed=%v",
@@ -853,7 +853,7 @@ func TestStage4TitleBarTakeoverReentryAndBlurCleanup(t *testing.T) {
 
 		h.do(func() {
 			rt := h.w
-			rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 260, Y: 10, Clicks: 1, Time: rt.now()})
+			rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: 260, Y: 10, Clicks: 1, Time: rt.now()})
 			if !rt.titleBar.moveArmed || rt.titleBar.firstPress.IsZero() {
 				t.Fatalf("precondition failed: armed=%v first=%v", rt.titleBar.moveArmed, rt.titleBar.firstPress)
 			}
@@ -883,7 +883,7 @@ func TestStage4WebViewHostIdentityAndClosedHostSafety(t *testing.T) {
 		wv = (&Cx{w: rt, view: rt.root}).WebView("root/wv")
 
 		pt := stage1ElementCenter(t, rt, "root/wv")
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: pt.X, Y: pt.Y, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: pt.X, Y: pt.Y, Clicks: 1})
 		if rt.interact.host.captureID != "root/wv" {
 			t.Fatalf("expected host capture, got %+v", rt.interact.host)
 		}
@@ -894,8 +894,8 @@ func TestStage4WebViewHostIdentityAndClosedHostSafety(t *testing.T) {
 		if rt.compositedHostForwarder(rt.presented.byID.get("root/wv")) != nil {
 			t.Fatal("compositedHostForwarder returned non-nil for closed WebViewHandle")
 		}
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: pt.X + 5, Y: pt.Y + 5})
-		rt.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: pt.X + 5, Y: pt.Y + 5, Clicks: 1})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: pt.X + 5, Y: pt.Y + 5})
+		rt.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: pt.X + 5, Y: pt.Y + 5, Clicks: 1})
 		for _, ev := range sw.events {
 			if ev.kind == "ptr" {
 				t.Fatalf("closed WebView unexpectedly received forwarded pointer event: %+v", ev)

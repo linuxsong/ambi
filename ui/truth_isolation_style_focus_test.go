@@ -580,8 +580,8 @@ func TestTruthIsolationSparseStyleWatch(t *testing.T) {
 				var capturedState *elemState
 				h.do(func() {
 					p := h.w.presentedNode("root/act").bounds.Center()
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: p.X, Y: p.Y})
-					h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: p.X, Y: p.Y, Clicks: 1})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerMove, X: p.X, Y: p.Y})
+					h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: p.X, Y: p.Y, Clicks: 1})
 					capturedState = h.w.states["root/act"]
 					if capturedState == nil || capturedState.styleWatch == nil {
 						t.Errorf("expected active styleWatch on captured act node: %+v", capturedState)
@@ -1259,8 +1259,8 @@ func TestTruthIsolationBuildFocusAndInterPass(t *testing.T) {
 					// Open the context menu so focus moves inside root/opener/menu.
 					h.do(func() {
 						p := h.w.presentedNode("root/opener").bounds.Center()
-						h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonRight, X: p.X, Y: p.Y, Clicks: 1})
-						h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonRight, X: p.X, Y: p.Y})
+						h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonSecondary, X: p.X, Y: p.Y, Clicks: 1})
+						h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonSecondary, X: p.X, Y: p.Y})
 					})
 					noErrors(t, h)
 					if !strings.HasPrefix(h.Focused(), "root/opener/menu") {

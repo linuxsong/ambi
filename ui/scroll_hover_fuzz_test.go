@@ -264,7 +264,7 @@ func runScrollHover(t *testing.T, seed int64, steps int) {
 					w.pointer(pe(pUp, sw.pointer))
 					sw.pressed = false
 				}
-				w.pointer(platform.PointerEvent{Kind: platform.PointerLeave})
+				w.pointer(platform.PointerEvent{Phase: platform.PointerLeave})
 				sw.inside = false
 			})
 		case "history":

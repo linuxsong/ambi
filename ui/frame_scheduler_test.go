@@ -581,10 +581,10 @@ func TestFrameSchedulerFrameBodySkipDiscreteFlushAndContentLost(t *testing.T) {
 		}
 
 		// Discrete input arriving while skipped still flushes logically without losing updates.
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 20, Y: 20})
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: 20, Y: 20})
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: 20, Y: 20})
-		ph.Pointer(platform.PointerEvent{Kind: platform.PointerUp, Button: platform.ButtonLeft, X: 20, Y: 20})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: 20, Y: 20})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: 20, Y: 20})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: 20, Y: 20})
+		ph.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, X: 20, Y: 20})
 		if count != 2 {
 			t.Fatalf("discrete clicks lost during skip: count=%d, want 2", count)
 		}

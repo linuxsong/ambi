@@ -441,14 +441,14 @@ func TestTabsMiddleClickCloseAndCardTarget(t *testing.T) {
 	update(h, v, func() { keys = append(keys, "metrics") })
 	pt := presentedNode(h, "root/tabs/metrics").bounds.Center()
 	h.do(func() {
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: pt.X, Y: pt.Y, Button: platform.ButtonMiddle, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: pt.X, Y: pt.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
 	})
 	update(h, v, func() { middleEnabled = false })
 	h.do(func() {
 		if h.w.interact.middlePress != "" {
 			t.Fatalf("middlePress not cleared after MiddleClickClose(false): %q", h.w.interact.middlePress)
 		}
-		h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: pt.X, Y: pt.Y, Button: platform.ButtonMiddle, Clicks: 1})
+		h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: pt.X, Y: pt.Y, Button: platform.PointerButtonMiddle, Clicks: 1})
 	})
 	if len(closed) != 1 {
 		t.Fatalf("revoked middle-press closed tab: %v", closed)

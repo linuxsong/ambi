@@ -43,7 +43,7 @@ func TestTextUnitDragAfterDocumentChange(t *testing.T) {
 					box := contentOf(h, "f")
 					x, y := box.X+8, box.Y+4
 					h.do(func() {
-						h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, Button: platform.ButtonLeft, X: x, Y: y, Clicks: clicks})
+						h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, X: x, Y: y, Clicks: clicks})
 					})
 					check(long, len(line)-3+clicks, 0)
 					if edge {

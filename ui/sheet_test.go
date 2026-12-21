@@ -446,10 +446,10 @@ func TestSheetModalBehaviorAndFocusTrap(t *testing.T) {
 
 		// Right-click, middle-click, and inside-card click do NOT dismiss on backdrop.
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: 360, Y: 200, Button: platform.ButtonRight, Clicks: 1})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: 360, Y: 200, Button: platform.ButtonRight, Clicks: 1})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: 360, Y: 200, Button: platform.ButtonMiddle, Clicks: 1})
-			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: 360, Y: 200, Button: platform.ButtonMiddle, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: 360, Y: 200, Button: platform.PointerButtonSecondary, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: 360, Y: 200, Button: platform.PointerButtonSecondary, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerDown, X: 360, Y: 200, Button: platform.PointerButtonMiddle, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Phase: platform.PointerUp, X: 360, Y: 200, Button: platform.PointerButtonMiddle, Clicks: 1})
 		})
 		h.ClickAt(100, 200)
 		if !open || len(log) != 0 {

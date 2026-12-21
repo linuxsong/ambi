@@ -7,11 +7,26 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
+func pointerButtonForPhase(phase platform.PointerPhase, btn platform.PointerButton) platform.PointerButton {
+	if phase == platform.PointerDown || phase == platform.PointerUp {
+		return btn
+	}
+	return platform.PointerButtonNone
+}
+
 // Drag presses the left button at (x0, y0), moves to (x1, y1) in a few
 // steps and releases there, like a user dragging.
 func (h *Headless) Drag(x0, y0, x1, y1 float32) {
-	ev := func(kind platform.PointerKind, x, y float32) {
-		h.do(func() { h.w.pointer(platform.PointerEvent{Kind: kind, X: x, Y: y, Clicks: 1}) })
+	ev := func(phase platform.PointerPhase, x, y float32) {
+		h.do(func() {
+			h.w.pointer(platform.PointerEvent{
+				Phase:  phase,
+				Button: pointerButtonForPhase(phase, platform.PointerButtonPrimary),
+				X:      x,
+				Y:      y,
+				Clicks: 1,
+			})
+		})
 	}
 	ev(platform.PointerMove, x0, y0)
 	ev(platform.PointerDown, x0, y0)
@@ -45,9 +60,16 @@ func (h *Headless) ClickWith(id string, mods Modifiers) error {
 	if err != nil {
 		return err
 	}
-	for _, k := range []platform.PointerKind{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
+	for _, phase := range []platform.PointerPhase{platform.PointerMove, platform.PointerDown, platform.PointerUp} {
 		h.do(func() {
-			h.w.pointer(platform.PointerEvent{Kind: k, X: p.X, Y: p.Y, Clicks: 1, Mods: platform.Modifiers(mods)})
+			h.w.pointer(platform.PointerEvent{
+				Phase:  phase,
+				Button: pointerButtonForPhase(phase, platform.PointerButtonPrimary),
+				X:      p.X,
+				Y:      p.Y,
+				Clicks: 1,
+				Mods:   platform.Modifiers(mods),
+			})
 		})
 	}
 	return nil
@@ -115,8 +137,16 @@ func (h *Headless) DragTo(src, dst string) error {
 	return nil
 }
 
-func (h *Headless) pointerAt(kind platform.PointerKind, p Point) {
-	h.do(func() { h.w.pointer(platform.PointerEvent{Kind: kind, X: p.X, Y: p.Y, Clicks: 1}) })
+func (h *Headless) pointerAt(phase platform.PointerPhase, p Point) {
+	h.do(func() {
+		h.w.pointer(platform.PointerEvent{
+			Phase:  phase,
+			Button: pointerButtonForPhase(phase, platform.PointerButtonPrimary),
+			X:      p.X,
+			Y:      p.Y,
+			Clicks: 1,
+		})
+	})
 }
 
 // bounds returns the visible part of an element (window coordinates).

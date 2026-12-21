@@ -130,8 +130,8 @@ func TestMouseSideButtonPreventsTouchGrabAndReleasesCleanly(t *testing.T) {
 
 	// 1. BackDown -> TouchDown -> BackUp -> TouchUp: Back press keeps directGrab blocked and BackUp delivers.
 	s.pointerEvent(3, []uintptr{10, 10, 0x113, 1}) // BTN_SIDE Down
-	if s.pressedButtons != platform.PointerButtonsBack || !s.mouseDown {
-		t.Fatalf("BackDown state: pressed=%v mouseDown=%v", s.pressedButtons, s.mouseDown)
+	if s.pressedButtons != platform.PointerButtonsBack {
+		t.Fatalf("BackDown state: pressed=%v", s.pressedButtons)
 	}
 	s.touchEvent(0, []uintptr{11, 11, 5, 7, 12 * 256, 10 * 256})
 	if s.directGrab != nil || s.touchPoint.window != nil {
@@ -140,8 +140,8 @@ func TestMouseSideButtonPreventsTouchGrabAndReleasesCleanly(t *testing.T) {
 	s.pointerEvent(3, []uintptr{12, 12, 0x113, 0}) // BTN_SIDE Up
 	s.touchEvent(2, []uintptr{13, 7, 20 * 256, 20 * 256})
 	s.touchEvent(1, []uintptr{14, 14, 7})
-	if s.pressedButtons != 0 || s.mouseDown {
-		t.Fatalf("BackUp left stale pressed state: pressed=%v mouseDown=%v", s.pressedButtons, s.mouseDown)
+	if s.pressedButtons != 0 {
+		t.Fatalf("BackUp left stale pressed state: pressed=%v", s.pressedButtons)
 	}
 	if len(h.pointers) != 2 || h.pointers[0].Phase != platform.PointerDown || h.pointers[0].Button != platform.PointerButtonBack ||
 		h.pointers[1].Phase != platform.PointerUp || h.pointers[1].Button != platform.PointerButtonBack || h.pointers[1].Buttons != 0 {
@@ -154,7 +154,7 @@ func TestMouseSideButtonPreventsTouchGrabAndReleasesCleanly(t *testing.T) {
 	s.directGrab = &s.touchPoint
 	s.pointerEvent(3, []uintptr{21, 21, 0x113, 0})
 	s.directGrab = nil
-	if s.pressedButtons != 0 || s.mouseDown || len(h.pointers) != 2 || h.pointers[1].Phase != platform.PointerUp || h.pointers[1].Button != platform.PointerButtonBack {
-		t.Fatalf("concurrent directGrab swallowed held BackUp: pressed=%v mouseDown=%v ptrs=%+v", s.pressedButtons, s.mouseDown, h.pointers)
+	if s.pressedButtons != 0 || len(h.pointers) != 2 || h.pointers[1].Phase != platform.PointerUp || h.pointers[1].Button != platform.PointerButtonBack {
+		t.Fatalf("concurrent directGrab swallowed held BackUp: pressed=%v ptrs=%+v", s.pressedButtons, h.pointers)
 	}
 }

@@ -198,7 +198,7 @@ func TestPointerCapabilityRevocationCancelsPressedButtons(t *testing.T) {
 	s.pointerEvent(3, []uintptr{4, 4, 0x112, 1})
 	s.capabilities(0)
 	s.capabilities(0)
-	if s.mouseDown || s.pressedButtons != 0 || s.pointed != nil || s.pointer != 0 {
+	if s.pressedButtons != 0 || s.pointed != nil || s.pointer != 0 {
 		t.Fatal("lost pointer retained press or focus")
 	}
 	got := h.pointers[4:]
@@ -350,9 +350,12 @@ func TestWaylandDynamicDoubleClickIntervalPointerAndDirectDevice(t *testing.T) {
 	if len(h.pointers) < 3 || h.pointers[2].Clicks != 1 {
 		t.Fatalf("200ms dynamic pointer interval clicks = %+v, want 1", h.pointers)
 	}
+	s.pointerEvent(3, []uintptr{8, 2305, 0x110, 0})
+	if s.pressedButtons != 0 {
+		t.Fatalf("primary release left pressedButtons=%v, want 0", s.pressedButtons)
+	}
 
 	dp := &directPointer{window: w, x: 20, y: 20}
-	s.mouseDown = false
 	s.directGrab = nil
 	s.directDown(dp, 10, 3000)
 	s.directGrab = nil

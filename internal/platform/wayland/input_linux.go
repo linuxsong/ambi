@@ -192,7 +192,6 @@ func (i *input) windowClosed(w *window) {
 		s.directWindowClosed(w)
 		if s.pointed == w {
 			s.pointed = nil
-			s.mouseDown = false
 			s.ignoredButtons = 0
 			s.pressedButtons = 0
 			s.clicks = 0
@@ -221,7 +220,6 @@ func (s *inputSeat) pointerLeave() {
 		s.endPinch()
 	}
 	s.pointed = nil
-	s.mouseDown = false
 	s.appliedShape = 0
 	s.ignoredButtons = 0
 	s.clicks = 0
@@ -422,7 +420,6 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 		(e.Phase == platform.PointerCancel && (e.Button == platform.PointerButtonPrimary || e.Button == platform.PointerButtonNone))
 	if releaseOrCancelHeld && s.directGrab != nil {
 		s.pressedButtons &^= bit
-		s.mouseDown = s.pressedButtons != 0
 		e.Buttons = s.pressedButtons
 		if owner == s && endsCaptionGrab {
 			delete(s.captionGrabs, w)
@@ -482,7 +479,6 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 				s.pressedButtons &^= bit
 			}
 		}
-		s.mouseDown = s.pressedButtons != 0
 		e.Buttons = s.pressedButtons
 		w.handler.Pointer(e)
 	}

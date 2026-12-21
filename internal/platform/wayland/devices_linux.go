@@ -14,7 +14,6 @@ type seatDirectInput struct {
 	primary    int32
 	touchPoint directPointer
 	directGrab *directPointer
-	mouseDown  bool
 
 	tabletSeat    uintptr
 	tabletObjects map[uintptr]uint32
@@ -114,7 +113,7 @@ func (s *inputSeat) directDown(d *directPointer, serial, time uint32) {
 		return
 	}
 	s.recordSerial(serial, w)
-	if s.directGrab != nil || s.mouseDown || s.pressedButtons != 0 || s.captionGrabs[w] != nil {
+	if s.directGrab != nil || s.pressedButtons != 0 || s.captionGrabs[w] != nil {
 		return
 	}
 	s.directGrab = d
@@ -147,7 +146,7 @@ func (s *inputSeat) directDown(d *directPointer, serial, time uint32) {
 
 func (s *inputSeat) directMove(d *directPointer) {
 	if w := d.window; w != nil && !w.closed && !w.hidden && w.handler != nil &&
-		!s.mouseDown && s.pressedButtons == 0 && (s.directGrab == nil || s.directGrab == d) && !d.chromeOnly {
+		s.pressedButtons == 0 && (s.directGrab == nil || s.directGrab == d) && !d.chromeOnly {
 		w.resumeInput()
 		w.handler.Pointer(s.directEvent(d, platform.PointerMove))
 	}
@@ -180,7 +179,7 @@ func (s *inputSeat) directUp(d *directPointer, cancelled bool) {
 func (s *inputSeat) directLeave(d *directPointer) {
 	w := d.window
 	d.window = nil
-	if w != nil && !w.closed && w.handler != nil && !s.mouseDown && s.pressedButtons == 0 && s.directGrab == nil {
+	if w != nil && !w.closed && w.handler != nil && s.pressedButtons == 0 && s.directGrab == nil {
 		w.handler.Pointer(s.directEvent(d, platform.PointerLeave))
 	}
 }

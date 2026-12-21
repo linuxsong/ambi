@@ -23,7 +23,6 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 	)
 	if [[ -n $unformatted ]]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
 	scripts/check-docs.sh
-	(cd ui && go run ../internal/gen/stylegen -check -out style_gen.go)
 	go vet ./...
 	resolve_lint_base() {
 		if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1 || ! git rev-parse --verify HEAD >/dev/null 2>&1; then
@@ -142,7 +141,7 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 		fi
 		pass1_pkgs=()
 		while IFS= read -r pkg; do
-			[[ -n $pkg && $pkg != "github.com/linuxsong/ambi/ui" ]] && pass1_pkgs[${#pass1_pkgs[@]}]=$pkg
+			[[ -n $pkg && $pkg != "github.com/linuxsong/ambi/ui" && $pkg != "github.com/linuxsong/ambi/core" ]] && pass1_pkgs[${#pass1_pkgs[@]}]=$pkg
 		done < <(go list ./...)
 		if [[ ${#pass1_pkgs[@]} -eq 0 ]]; then
 			echo "check.sh: AMBI_CHECK_SKIP_UI_RACE left no packages for pass1" >&2
@@ -150,22 +149,38 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 		fi
 	fi
 	pass1=(${race_all:+-race -timeout 35m} "${pass1_pkgs[@]}")
-	pass2=(AMBI_VERIFY_INCREMENTAL=1 -run='.*' ${race_ui:+-race -timeout 35m} ./ui/... ./chart/...)
-	pass3=(AMBI_VERIFY_INCREMENTAL=1 ${race_ui:+-race -timeout 35m} -tags ambi_metrics ./ui/... ./internal/layout/)
+	pass2_pkgs=()
+	for d in core chart; do
+		[[ -d $d ]] && pass2_pkgs[${#pass2_pkgs[@]}]="./$d/..."
+	done
+	pass2=()
+	if [[ ${#pass2_pkgs[@]} -gt 0 ]]; then
+		pass2=(AMBI_VERIFY_INCREMENTAL=1 -run='.*' ${race_ui:+-race -timeout 35m} "${pass2_pkgs[@]}")
+	fi
+	pass3_pkgs=(./internal/layout/)
+	[[ -d core ]] && pass3_pkgs=(./core/... "${pass3_pkgs[@]}")
+	pass3=(AMBI_VERIFY_INCREMENTAL=1 ${race_ui:+-race -timeout 35m} -tags ambi_metrics "${pass3_pkgs[@]}")
 	pass4=(${race_all:+-race -timeout 35m} -tags ambi_layoutcheck ./internal/layout/)
 	if [[ -n $race_all ]]; then
 		# Race builds multiply CPU and memory usage enough that running other
 		# passes alongside a race pass starves 4-core hosts and triggers
 		# wall-clock timeouts (D3409), so run passes sequentially when RACE=1.
 		run_gotest "${pass1[@]}"
-		run_gotest "${pass2[@]}"
+		if [[ ${#pass2[@]} -gt 0 ]]; then
+			run_gotest "${pass2[@]}"
+		fi
 		run_gotest "${pass3[@]}"
 		run_gotest "${pass4[@]}"
 	else
 		# The passes run at the same time and share one pool of shard
 		# processes. AMBI_TEST_GO_SHARDS=1 runs them one after another as
 		# plain go test.
-		run_gotest "${pass1[@]}" --- "${pass2[@]}" --- "${pass3[@]}" --- "${pass4[@]}"
+		gotest_args=("${pass1[@]}")
+		if [[ ${#pass2[@]} -gt 0 ]]; then
+			gotest_args+=(--- "${pass2[@]}")
+		fi
+		gotest_args+=(--- "${pass3[@]}" --- "${pass4[@]}")
+		run_gotest "${gotest_args[@]}"
 	fi
 fi
 

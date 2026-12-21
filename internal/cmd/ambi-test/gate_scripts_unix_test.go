@@ -143,6 +143,7 @@ fi
 			callLog := filepath.Join(t.TempDir(), "calls.log")
 			env := []string{
 				"AMBI_WGPU_LIB=" + bin,
+				"AMBI_MAC_GUI_FORCE_E2E=1",
 				"NATIVE=" + bin,
 				"MODE=" + tc.mode,
 				"CALL_LOG=" + callLog,

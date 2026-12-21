@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -28,14 +29,19 @@ func TestIconGenUpToDate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, f := range []struct {
-		path string
-		want []byte
+		path     string
+		want     []byte
+		optional bool
 	}{
-		{"../../text/icons_gen.go", out.text},
-		{"../../../ui/icon_gen.go", out.ui},
+		{"../../text/icons_gen.go", out.text, false},
+		{"../../../ui/icon_gen.go", out.ui, true},
 	} {
 		got, err := os.ReadFile(f.path)
 		if err != nil {
+			if f.optional && errors.Is(err, os.ErrNotExist) {
+				t.Logf("skipping %s check while ui/ is removed during next transition", f.path)
+				continue
+			}
 			t.Fatal(err)
 		}
 		if !bytes.Equal(got, f.want) {

@@ -1306,6 +1306,9 @@ func TestDefaultFuzzTestsStaticGuard(t *testing.T) {
 	uiDir := filepath.Join("..", "..", "..", "ui")
 	entries, err := os.ReadDir(uiDir)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			t.Skip("ui/ removed during next transition")
+		}
 		t.Fatalf("read ui dir: %v", err)
 	}
 
@@ -1532,6 +1535,10 @@ func TestDefaultGUIPathsWhitelistAndRepoSelfCheck(t *testing.T) {
 	for _, dirRel := range mixedDirs {
 		entries, err := os.ReadDir(filepath.Join(repoRoot, filepath.FromSlash(dirRel)))
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && (dirRel == "ui" || dirRel == "internal/cmd/inputprobe") {
+				t.Logf("skipping missing %s during next transition", dirRel)
+				continue
+			}
 			t.Fatalf("read %s: %v", dirRel, err)
 		}
 		for _, e := range entries {
@@ -1603,6 +1610,11 @@ func TestDefaultBenchGroupsValidation(t *testing.T) {
 	}
 
 	for _, g := range DefaultBenchGroups {
+		pkgDir := filepath.Join(repoRoot, filepath.FromSlash(g.Package))
+		if _, err := os.Stat(pkgDir); errors.Is(err, os.ErrNotExist) &&
+			(g.Package == "ui" || g.Package == "chart" || g.Package == "internal/loads" || strings.HasPrefix(g.Package, "internal/loads/")) {
+			continue
+		}
 		if seen[g.Name] {
 			t.Errorf("duplicate bench group %q", g.Name)
 		}

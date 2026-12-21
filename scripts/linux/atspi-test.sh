@@ -5,6 +5,10 @@
 set -euo pipefail
 export AMBI_GPU_ERROR_DIALOG="${AMBI_GPU_ERROR_DIALOG:-0}"
 cd "$(dirname "$0")/../.."
+if [[ ! -d examples/gallery ]]; then
+  echo "atspi-test: skipping (examples/gallery not present during next transition)"
+  exit 0
+fi
 
 for tool in go dbus-run-session Xvfb xvfb-run xauth xwininfo timeout; do
   command -v "$tool" >/dev/null || { echo "atspi-test: $tool not installed" >&2; exit 2; }

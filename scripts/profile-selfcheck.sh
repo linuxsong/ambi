@@ -16,6 +16,10 @@
 #   BENCHTIME=100x scripts/profile-selfcheck.sh 20
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ ! -d examples/hello ]]; then
+  echo "profile-selfcheck: skipping (examples/hello not present; restored in M1.7)"
+  exit 0
+fi
 rounds=${1:-10}
 work=$(mktemp -d "${TMPDIR:-/tmp}/ambi-profile-check.XXXXXX")
 trap 'rm -rf "$work"' EXIT

@@ -88,23 +88,31 @@ grep -m1 -E '\{mesa [^}]+\}.*wp_fifo_v1#[0-9]+\.wait_barrier\(' "$work/cube.prot
 echo 'lavapipe/Wayland WSI: FIFO (VK_PRESENT_MODE_FIFO_KHR), set_barrier and wait_barrier observed'
 strict_test ./internal/platform/wayland/ ./internal/platform/linuxdesktop/ ./internal/platform/sni/
 strict_test -run '^Test(MatchVulkanDriver|Wayland|VulkanDriverPropertiesABI)' ./internal/gpu/wgpunative/
-strict_test -run '^Test(FrameClockResetPrediction|PresentationPermissionAgentFrame|MissingWaylandCallbackProgress|WaylandScaleReconfiguresAndPaintsExactBuffer|LinuxBackendSelection|RejectedWaylandDriverRoutesByBackend)$' ./ui/
-strict_test -timeout 10m -tags ambi_wayland_test -run '^Test(Wayland(Backpressure|DesktopServices|TrayPanelReopen|OnNextFrameInWindow)|OnNextFrameInWindow|IdleWindowZeroFrameAndZeroAlloc|TodoInWindow|Gallery(InWindow|SectionHeadersRTLInWindow|DisclosureRTLInWindow|PopoverRTLInWindow)|ToolbarInWindow|Screenshots|Lifecycle(InWindow|ZeroWindows|SIGTERM)|PackagedApp|GUIWebViewLinuxFallback)$' ./e2e/
-for req_test in TestWaylandOnNextFrameInWindow TestOnNextFrameInWindow TestIdleWindowZeroFrameAndZeroAlloc; do
-  grep -qE "^--- PASS: $req_test \\(" "$work/test.log" || { echo "Missing PASS for $req_test" >&2; exit 1; }
-done
-for req_sub in inline threaded inline-redraw-control inline-alloc-control; do
-  grep -qE "^    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub \\(" "$work/test.log" || { echo "Missing PASS for TestIdleWindowZeroFrameAndZeroAlloc/$req_sub" >&2; exit 1; }
-done
+if [[ -d ui ]]; then
+  strict_test -run '^Test(FrameClockResetPrediction|PresentationPermissionAgentFrame|MissingWaylandCallbackProgress|WaylandScaleReconfiguresAndPaintsExactBuffer|LinuxBackendSelection|RejectedWaylandDriverRoutesByBackend)$' ./ui/
+else
+  echo "wayland-test: skipping ./ui/ checks (ui/ not present during next transition)"
+fi
+if [[ -d e2e ]]; then
+  strict_test -timeout 10m -tags ambi_wayland_test -run '^Test(Wayland(Backpressure|DesktopServices|TrayPanelReopen|OnNextFrameInWindow)|OnNextFrameInWindow|IdleWindowZeroFrameAndZeroAlloc|TodoInWindow|Gallery(InWindow|SectionHeadersRTLInWindow|DisclosureRTLInWindow|PopoverRTLInWindow)|ToolbarInWindow|Screenshots|Lifecycle(InWindow|ZeroWindows|SIGTERM)|PackagedApp|GUIWebViewLinuxFallback)$' ./e2e/
+  for req_test in TestWaylandOnNextFrameInWindow TestOnNextFrameInWindow TestIdleWindowZeroFrameAndZeroAlloc; do
+    grep -qE "^--- PASS: $req_test \\(" "$work/test.log" || { echo "Missing PASS for $req_test" >&2; exit 1; }
+  done
+  for req_sub in inline threaded inline-redraw-control inline-alloc-control; do
+    grep -qE "^    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub \\(" "$work/test.log" || { echo "Missing PASS for TestIdleWindowZeroFrameAndZeroAlloc/$req_sub" >&2; exit 1; }
+  done
 
-# Use one binary, one Mesa driver and one output scale for both measurements.
-go build -tags ambi_metrics -o "$work/frame-bench" ./e2e/testdata/wayland
-AMBI_PROFILE="$work/wayland" timeout 120 "$work/frame-bench" -frames 512
-AMBI_WINDOW_BACKEND=x11 AMBI_PROFILE="$work/x11" xvfb-run -a -s '-screen 0 1280x800x24 -noreset' \
-  timeout 120 "$work/frame-bench" -frames 512
-# Capture timing feedback separately to avoid charging tracing to produceFrame.
-timeout 120 python3 scripts/linux/wayland-frame-bench.py --trace "$work"
-python3 scripts/linux/wayland-frame-bench.py "$work"
-stop_weston
-start_weston 2
-strict_test -timeout 2m -tags ambi_wayland_test -run '^TestWaylandOutputScale$' ./e2e/
+  # Use one binary, one Mesa driver and one output scale for both measurements.
+  go build -tags ambi_metrics -o "$work/frame-bench" ./e2e/testdata/wayland
+  AMBI_PROFILE="$work/wayland" timeout 120 "$work/frame-bench" -frames 512
+  AMBI_WINDOW_BACKEND=x11 AMBI_PROFILE="$work/x11" xvfb-run -a -s '-screen 0 1280x800x24 -noreset' \
+    timeout 120 "$work/frame-bench" -frames 512
+  # Capture timing feedback separately to avoid charging tracing to produceFrame.
+  timeout 120 python3 scripts/linux/wayland-frame-bench.py --trace "$work"
+  python3 scripts/linux/wayland-frame-bench.py "$work"
+  stop_weston
+  start_weston 2
+  strict_test -timeout 2m -tags ambi_wayland_test -run '^TestWaylandOutputScale$' ./e2e/
+else
+  echo "wayland-test: skipping ./e2e/ and wayland frame-bench (e2e/ not present during next transition)"
+fi

@@ -13,7 +13,9 @@ import (
 )
 
 // ErrDidNotSettle reports that a headless window failed to reach a settled
-// state within its configured frame limit.
+// state within its configured frame limit. Public callers in ambi/dev should
+// map or wrap this sentinel as dev.ErrDidNotSettle rather than exposing the
+// internal corebridge error prefix directly.
 var ErrDidNotSettle = errors.New("corebridge: headless did not settle within frame limit")
 
 // Extractor holds the stateless factory callbacks registered once by ambi/core.

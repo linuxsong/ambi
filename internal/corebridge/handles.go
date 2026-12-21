@@ -7,20 +7,23 @@ import (
 )
 
 // HeadlessConfig carries pure configuration values passed to NewHeadless.
-// AllowDuplicateIDs defaults to false so headless tests enforce strict
-// same-scope explicit ID uniqueness.
+// VerifyIncrementalSet distinguishes an omitted option (inherit
+// AMBI_VERIFY_INCREMENTAL) from an explicit false override without mutating
+// process-global environment state. AllowDuplicateIDs defaults to false so
+// headless tests enforce strict same-scope explicit ID uniqueness.
 type HeadlessConfig struct {
-	Root              any
-	App               any
-	Width             float32
-	Height            float32
-	Scale             float32
-	ManualClock       bool
-	Locale            string
-	Direction         uint8
-	VerifyIncremental bool
-	AllowDuplicateIDs bool
-	WebViewMock       any
+	Root                 any
+	App                  any
+	Width                float32
+	Height               float32
+	Scale                float32
+	ManualClock          bool
+	Locale               string
+	Direction            uint8
+	VerifyIncremental    bool
+	VerifyIncrementalSet bool
+	AllowDuplicateIDs    bool
+	WebViewMock          any
 }
 
 // HeadlessHandle is the core M1.2 headless window bridge contract backed by
@@ -107,6 +110,9 @@ type AppHandle interface {
 	RunSync(ctx context.Context, fn func()) error
 	Alive() bool
 	PlatformApp() any
+	// RegisterDesktopExtension stores an instance-scoped desktop extension under
+	// key. Implementations should reject nil extensions (including typed-nil
+	// values) and return an error if key is already registered.
 	RegisterDesktopExtension(key string, ext any) error
 	DesktopExtension(key string) (any, bool)
 	AttachAgentHook(hook AgentHook) (detach func(), err error)

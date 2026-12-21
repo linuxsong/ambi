@@ -36,27 +36,41 @@ type Announcement struct {
 	Politeness uint8
 }
 
-// PointerEvent is a pure-value mirror of ADR-085 unified pointer events.
+// PointerEvent is a pure-value mirror of ADR-085 stage 0A unified pointer
+// events (aligned with internal/platform.PointerEvent plus local element
+// coordinates and size). Scroll wheel deltas are carried separately by
+// HeadlessMotion.Scroll. Time is the native event timestamp, or zero when
+// unknown.
 type PointerEvent struct {
-	Kind        uint8
-	PointerID   int64
-	PointerType uint8
-	X           float32
-	Y           float32
-	LocalX      float32
-	LocalY      float32
-	Button      uint8
-	Buttons     uint8
-	Modifiers   uint8
-	ClickCount  int
-	DeltaX      float32
-	DeltaY      float32
-	Timestamp   time.Duration
+	Phase         uint8
+	PointerType   uint8
+	Primary       bool
+	Button        uint8
+	Buttons       uint8
+	Eraser        bool
+	PointerID     int64
+	X             float32
+	Y             float32
+	LocalX        float32
+	LocalY        float32
+	Width         float32
+	Height        float32
+	ClickCount    int
+	Modifiers     uint8
+	Pressure      float32
+	TiltX         float32
+	TiltY         float32
+	Twist         float32
+	ContactWidth  float32
+	ContactHeight float32
+	Time          time.Time
 }
 
-// AXNodeSnapshot is a read-only pure-value mirror of internal/platform.AXNode
-// so ambi/core and ambi/dev can expose accessibility trees without leaking
-// internal/platform types.
+// AXNodeSnapshot is an immutable, read-only pure-value mirror of
+// internal/platform.AXNode so ambi/core and ambi/dev can expose accessibility
+// trees without leaking internal/platform types. Returned trees may share
+// immutable subtrees via pointers; callers must not mutate any node, slice, or
+// pointed-to scalar field.
 //
 // Bounds mirrors platform.AXNode.{X, Y, W, H}.
 type AXNodeSnapshot struct {
@@ -102,23 +116,27 @@ type AXNodeSnapshot struct {
 	RowIndex                *int
 	ColumnIndex             *int
 	Actions                 []string
-	Children                []AXNodeSnapshot
+	Children                []*AXNodeSnapshot
 }
 
 // InspectStyle holds resolved pure-value visual box style fields for node
-// inspection.
+// inspection. BorderWidths and CornerRadii follow top, right, bottom, left
+// order; Elevation is a discrete semantic elevation enum value.
 type InspectStyle struct {
 	Background       ColorRGBA
 	BorderColor      ColorRGBA
-	BorderWidth      float32
+	BorderWidths     [4]float32
 	CornerRadii      [4]float32
 	Opacity          float32
 	EffectiveOpacity float32
-	Overflow         uint8
+	OverflowX        uint8
+	OverflowY        uint8
 	Direction        uint8
-	Gap              float32
-	Flex             float32
-	Elevation        float32
+	GapX             float32
+	GapY             float32
+	FlexGrow         float32
+	FlexShrink       float32
+	Elevation        uint8
 	Cursor           uint8
 }
 
@@ -155,7 +173,7 @@ type InspectInfo struct {
 	ExplicitID  string
 	Key         string
 	Path        string
-	Role        uint16
+	Role        string
 	Hidden      bool
 	Disabled    bool
 	Private     bool

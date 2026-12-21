@@ -1330,7 +1330,7 @@ func (w *window) resetPointerState() {
 func (w *window) cancelPointerStream() {
 	hadButtons := w.buttons != 0
 	w.resetPointerState()
-	if hadButtons && w.live() && w.h != nil {
+	if hadButtons && w.live() && !w.hidden && w.h != nil {
 		w.h.Pointer(platform.PointerEvent{
 			Phase:   platform.PointerCancel,
 			Type:    platform.PointerMouse,

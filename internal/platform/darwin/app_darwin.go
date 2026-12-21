@@ -431,6 +431,9 @@ func (a *app) wakeOccludedWindows() {
 }
 
 func (a *app) cancelPointerStreams() {
+	if !a.running || a.shuttingDown {
+		return
+	}
 	for _, w := range slices.Collect(maps.Values(delegateWindows)) {
 		w.cancelPointerStream()
 	}

@@ -196,6 +196,7 @@ func (i *input) windowClosed(w *window) {
 			s.ignoredButtons = 0
 			s.pressedButtons = 0
 			s.clicks = 0
+			s.downClicks = [platform.PointerButtonCount]int{}
 			s.scroll = pointerScroll{}
 		}
 		if s.pinchWindow == w {
@@ -224,6 +225,7 @@ func (s *inputSeat) pointerLeave() {
 	s.appliedShape = 0
 	s.ignoredButtons = 0
 	s.clicks = 0
+	s.downClicks = [platform.PointerButtonCount]int{}
 	wasScrolling := s.scroll.active != 0
 	s.scroll = pointerScroll{}
 	if w == nil || w.closed || w.handler == nil {
@@ -419,6 +421,9 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 	endsCaptionGrab := (e.Phase == platform.PointerUp && e.Button == platform.PointerButtonPrimary) ||
 		(e.Phase == platform.PointerCancel && (e.Button == platform.PointerButtonPrimary || e.Button == platform.PointerButtonNone))
 	if releaseOrCancelHeld && s.directGrab != nil {
+		s.pressedButtons &^= bit
+		s.mouseDown = s.pressedButtons != 0
+		e.Buttons = s.pressedButtons
 		if owner == s && endsCaptionGrab {
 			delete(s.captionGrabs, w)
 		}
@@ -428,9 +433,6 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 				return
 			}
 		}
-		s.pressedButtons &^= bit
-		s.mouseDown = s.pressedButtons != 0
-		e.Buttons = s.pressedButtons
 		w.handler.Pointer(e)
 		return
 	}

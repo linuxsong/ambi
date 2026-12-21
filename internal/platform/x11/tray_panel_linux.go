@@ -299,6 +299,7 @@ func (tp *trayPanel) HidePanel() {
 	tp.contentLost = false
 	tp.resizePending = false
 	tp.clearPreedit()
+	tp.resetPointerButtons()
 	if tp.p.xi != nil {
 		tp.p.xi.endWindowGestures(tp.window)
 	}

@@ -1367,6 +1367,7 @@ func (w *window) Hide() {
 	w.pendingResize = x11PendingResize{}
 	w.normalCandidate = x11NormalCandidate{}
 	w.leaveExternalDrag()
+	w.resetPointerButtons()
 	if p.xi != nil {
 		p.xi.endWindowGestures(w)
 	}
@@ -1547,11 +1548,13 @@ func (w *window) fitOversizedNormalToFrame() {
 	w.h.Resized(lw, lh, s)
 }
 
-// resetPointerButtons clears the held button mask and primary decoration drag
-// flag, returning the mask that was held before the reset.
+// resetPointerButtons clears the held button mask, click tracking, and primary
+// decoration drag flag, returning the mask that was held before the reset.
 func (w *window) resetPointerButtons() platform.PointerButtons {
 	held := w.buttons
 	w.buttons = 0
+	w.downClicks = [platform.PointerButtonCount]int{}
+	w.clicks.reset()
 	if d := w.decoration; d != nil {
 		d.primaryHeld = false
 	}

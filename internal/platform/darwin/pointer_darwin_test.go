@@ -90,6 +90,16 @@ func TestDarwinPointerLifecycleResetAndCancel(t *testing.T) {
 		}
 		w.hidden = false
 
+		// Hidden window resets state without emitting PointerCancel.
+		w.hidden = true
+		w.buttons = platform.PointerButtonsPrimary
+		w.ime.mouse = true
+		w.cancelPointerStream()
+		if w.buttons != 0 || w.ime.mouse || len(spy.pointers) != 1 {
+			t.Fatalf("hidden cancelPointerStream left buttons=%#x ime=%v ptrs=%+v", w.buttons, w.ime.mouse, spy.pointers)
+		}
+		w.hidden = false
+
 		// BeginMove clears only PointerButtonsPrimary while preserving other held buttons.
 		var ev objc.ID
 		withPool(func() {

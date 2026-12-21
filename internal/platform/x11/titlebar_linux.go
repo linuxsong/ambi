@@ -390,6 +390,7 @@ func (w *window) beginMoveResize(direction int) {
 	d.moveResize = true
 	// Clear the handed-off primary button bit and release the client pointer
 	// grab before transferring control to the WM, which swallows the release.
+	d.primaryHeld = false
 	w.buttons &^= platform.PointerButtonsPrimary
 	p.x.ungrabPointer(p.dpy, 0)
 	w.sendWindowManagerMessage(p.atoms.netWMMoveResize, [5]int64{
@@ -428,8 +429,8 @@ func (w *window) showWindowMenu(x, y float32) {
 		return
 	}
 	var device int32
-	if xi := loadXInput(); xi != nil {
-		xi.getClientPointer(p.dpy, w.id, &device)
+	if p.xi != nil && p.xi.api != nil && p.xi.api.getClientPointer != nil {
+		p.xi.api.getClientPointer(p.dpy, w.id, &device)
 	}
 	// GTK sends the XI2 device ID and physical root coordinates. Use the
 	// client's master pointer when available. Mutter and KWin consume

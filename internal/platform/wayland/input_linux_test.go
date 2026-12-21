@@ -449,15 +449,19 @@ func TestWaylandSharedPointerIDPerButtonClicksAndCaptionGrabCleanup(t *testing.T
 	// Concurrent directGrab: releasing primary clears captionGrabs[w] and calls pointerChrome.
 	h.pointers = nil
 	w.current.csd = true
-	w.pressSeat = s1.proxy
-	s1.captionGrabs = map[*window]*inputSeat{w: s1}
 	s1.pointerEvent(3, []uintptr{10, 200, 0x110, 1})
-	s1.captionGrabs[w] = s1
+	if s1.pressedButtons != platform.PointerButtonsPrimary || len(h.pointers) != 1 || h.pointers[0].Phase != platform.PointerDown {
+		t.Fatalf("primary down not delivered: pressed=%#x ptrs=%+v", s1.pressedButtons, h.pointers)
+	}
+	s1.captionGrabs = map[*window]*inputSeat{w: s1}
 	w.pressSeat = s1.proxy
 	s1.directGrab = &s1.touchPoint
 	s1.pointerEvent(3, []uintptr{11, 210, 0x110, 0})
-	if s1.captionGrabs[w] != nil || w.pressSeat != 0 {
-		t.Fatalf("directGrab primary release leaked caption grab=%v pressSeat=%d", s1.captionGrabs[w], w.pressSeat)
+	if s1.captionGrabs[w] != nil || w.pressSeat != 0 || s1.pressedButtons != 0 ||
+		len(h.pointers) != 2 || h.pointers[1].Phase != platform.PointerUp ||
+		h.pointers[1].Button != platform.PointerButtonPrimary || h.pointers[1].Buttons != 0 {
+		t.Fatalf("directGrab primary release grab=%v pressSeat=%d pressed=%#x ptrs=%+v",
+			s1.captionGrabs[w], w.pressSeat, s1.pressedButtons, h.pointers)
 	}
 	s1.directGrab = nil
 

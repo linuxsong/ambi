@@ -342,7 +342,7 @@ func (h *harness) testTitleBarResize(w *window, r *chromeRecorder) {
 	h.do(func() { presses = r.primaryPresses })
 	tx.button(primaryXButton, true)
 	defer h.releaseWMGrab()
-	h.waitFor("resize press is handed to window manager", func() bool { return w.decoration.moveResize && w.decoration.primaryHeld })
+	h.waitFor("resize press is handed to window manager", func() bool { return w.decoration.moveResize })
 	tries := int32(0)
 	h.waitFor("window manager resizes the window", func() bool {
 		tries++
@@ -588,5 +588,20 @@ func TestX11ResetPointerButtonsAndGrabLeaveCancel(t *testing.T) {
 	w.showWindowMenu(10, 10)
 	if w.buttons != 0 || w.decoration.primaryHeld {
 		t.Fatalf("showWindowMenu retained buttons=%#x primaryHeld=%v", w.buttons, w.decoration.primaryHeld)
+	}
+
+	// Hide synchronously clears held buttons, primaryHeld, and click tracking before withdrawing.
+	p.x.defaultScreen = func(uintptr) int32 { return 0 }
+	p.x.withdrawWindow = func(uintptr, uint64, int32) int32 { return 1 }
+	p.x.setWMNormalHints = func(uintptr, uint64, *xSizeHints) {}
+	p.x.changeProperty = func(uintptr, uint64, uint64, uint64, int32, int32, *byte, int32) int32 { return 1 }
+	w.buttons = platform.PointerButtonsPrimary | platform.PointerButtonsBack
+	w.downClicks[0] = 2
+	w.clicks.valid = true
+	w.decoration.primaryHeld = true
+	w.Hide()
+	if w.buttons != 0 || w.decoration.primaryHeld || w.downClicks != ([platform.PointerButtonCount]int{}) || w.clicks.valid {
+		t.Fatalf("Hide retained pointer state: buttons=%#x primaryHeld=%v downClicks=%v clicksValid=%v",
+			w.buttons, w.decoration.primaryHeld, w.downClicks, w.clicks.valid)
 	}
 }

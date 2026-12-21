@@ -1230,7 +1230,7 @@ func (w *windowRuntime) retireCommitInvalidatedCaptureInternal(prev *frame, next
 		pressPaintID = id
 	}
 	w.interact.primary.gesture = gestureState{}
-	needDirty = selDirty || (gs.unlock.kind == unlockSplit && nextNode != nil) || (gs.unlock.kind == unlockTable && relayout)
+	needDirty = selDirty || (gs.unlock.kind == unlockSplit && nextNode != nil) || (gs.unlock.kind == unlockTable && relayout) || w.hoverChainHasOtherFullFrame(id)
 	return frozen, hasFrozen, needDirty, pressPaintID
 }
 

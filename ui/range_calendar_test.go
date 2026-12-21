@@ -1310,6 +1310,7 @@ func TestRangeCalendarHoverChainIsolationAndCapture(t *testing.T) {
 	inRangeModes(t, 720, 480, func(t *testing.T, headless func(*testing.T, View) *Headless) {
 		t.Helper()
 		states := make(map[Date]RangeDayState)
+		extDisabled := false
 		d10 := DateOf(2026, time.January, 10)
 		d12 := DateOf(2026, time.January, 12)
 		d15 := DateOf(2026, time.January, 15)
@@ -1326,7 +1327,7 @@ func TestRangeCalendarHoverChainIsolationAndCapture(t *testing.T) {
 				})
 			rc.initialDay = d10
 			return Div().ID("root").Column().Gap(8).Child(
-				Button("ext", "Ext").OnClick(func(*Cx) {}),
+				Button("ext", "Ext").Disabled(extDisabled).OnClick(func(*Cx) {}),
 				rc,
 			)
 		})
@@ -1436,6 +1437,30 @@ func TestRangeCalendarHoverChainIsolationAndCapture(t *testing.T) {
 		if !states[d16].RangeEnd || !states[d12].RangeStart {
 			t.Fatalf("PointerCancel on D16 did not immediately restore preview: d12=%+v d16=%+v", states[d12], states[d16])
 		}
+
+		// Commit-invalidated capture retirement: hold ext while dragging onto D15 (collapses to [D12, D12]),
+		// then disable ext so commit boundary 1 retires capture; preview expands to [D12, D15] with no mouse move.
+		must(t, h.Hover("root/ext"))
+		if states[d15].InRange {
+			t.Fatalf("hovering ext before commit invalidation did not clear D15 preview: d15=%+v", states[d15])
+		}
+		h.do(func() {
+			ext := h.w.presented.byID.get("root/ext")
+			ec := ext.bounds.Center()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: ec.X, Y: ec.Y, Button: platform.ButtonLeft, Clicks: 1})
+			day := h.w.presented.byID.get("root/rc/grid/2026-01-15")
+			dc := day.bounds.Center()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerMove, X: dc.X, Y: dc.Y})
+		})
+		h.Settle()
+		if states[d15].InRange {
+			t.Fatalf("external capture before disable did not collapse D15 preview: d15=%+v", states[d15])
+		}
+		update(h, view, func() { extDisabled = true })
+		h.Settle()
+		if !states[d15].RangeEnd || !states[d12].RangeStart {
+			t.Fatalf("commit-invalidated capture retirement did not immediately expand preview: d12=%+v d15=%+v", states[d12], states[d15])
+		}
 		noErrors(t, h)
 	})
 }
@@ -1538,21 +1563,37 @@ func TestRangeCalendarKeyboardSuppressHoverAndWakeup(t *testing.T) {
 				t.Fatalf("%s: suppressHover = %v, want %v", step, got, want)
 			}
 		}
-		// Pointer click on next clears suppressHover.
-		must(t, h.Click("root/rc/next"))
-		checkSuppressed("pointer next", false)
-		// Re-suppress via keyboard Right on the focused day, then open year picker and close by clicking title.
-		h.Focus("root/rc/grid/2026-02-10")
+		// Pointer click on next without PointerMove (so root.OnPointerMove cannot mask it) clears suppressHover.
+		must(t, h.Hover("root/rc/next"))
+		h.Focus("root/rc/grid/2026-01-10")
 		must(t, h.Press("right"))
-		checkSuppressed("keyboard right before title close", true)
-		must(t, h.Click("root/rc/month"))
-		must(t, h.Click("root/rc/month"))
-		checkSuppressed("pointer closeYears", false)
-		// Re-suppress via keyboard Right, then open year picker and pick a year via pointer.
+		checkSuppressed("keyboard right before pointer next", true)
+		h.do(func() {
+			next := h.w.presented.byID.get("root/rc/next")
+			nc := next.bounds.Center()
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerDown, X: nc.X, Y: nc.Y, Button: platform.ButtonLeft, Clicks: 1})
+			h.w.pointer(platform.PointerEvent{Kind: platform.PointerUp, X: nc.X, Y: nc.Y, Button: platform.ButtonLeft, Clicks: 1})
+		})
+		h.Settle()
+		checkSuppressed("pointer next without move", false)
+		// Re-suppress via keyboard Right, open year picker via keyboard (no root.OnPointerMove mounted),
+		// verify suppressHover stays true while open, then close by clicking title (closeYears).
 		h.Focus("root/rc/grid/2026-02-11")
 		must(t, h.Press("right"))
-		checkSuppressed("keyboard right before chooseYear", true)
+		checkSuppressed("keyboard right before title close", true)
+		h.Focus("root/rc/month")
+		must(t, h.Press("enter"))
+		checkSuppressed("year picker open before closeYears", true)
 		must(t, h.Click("root/rc/month"))
+		checkSuppressed("pointer closeYears", false)
+		// Re-suppress via keyboard Right, open year picker via keyboard, verify suppressHover stays true,
+		// then pick a year via pointer (chooseYear).
+		h.Focus("root/rc/grid/2026-02-12")
+		must(t, h.Press("right"))
+		checkSuppressed("keyboard right before chooseYear", true)
+		h.Focus("root/rc/month")
+		must(t, h.Press("enter"))
+		checkSuppressed("year picker open before chooseYear", true)
 		must(t, h.Click("root/rc/years/2026/choose"))
 		checkSuppressed("pointer chooseYear", false)
 		noErrors(t, h)

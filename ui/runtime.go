@@ -556,8 +556,8 @@ func (w *windowRuntime) invalidate(v View) {
 	w.markDirty()
 }
 
-// dirtyWindowViews marks views whose current output read Cx.WindowSize or
-// Cx.MeasureText dirty without scheduling a platform frame.
+// dirtyWindowViews marks views whose current output read Cx.WindowSize,
+// Cx.WindowScale, or Cx.MeasureText dirty without scheduling a platform frame.
 func (w *windowRuntime) dirtyWindowViews(sizeChanged, scaleChanged bool) {
 	if w.rechecking {
 		return
@@ -574,8 +574,8 @@ func (w *windowRuntime) dirtyWindowViews(sizeChanged, scaleChanged bool) {
 }
 
 // invalidateWindowViews re-renders views whose current output read
-// Cx.WindowSize (when the size changed) or Cx.MeasureText (when the scale
-// changed).
+// Cx.WindowSize (when the size changed), Cx.WindowScale, or Cx.MeasureText
+// (when the scale changed).
 func (w *windowRuntime) invalidateWindowViews(sizeChanged, scaleChanged bool) {
 	for v, e := range w.views {
 		switch {

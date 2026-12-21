@@ -41,6 +41,22 @@ check_no_dep() { # package-pattern exact-dep-regex message
   done)
   if [[ -n $out ]]; then echo "import rule violated ($msg):"; echo "$out"; fail=1; fi
 }
+check_no_dep_tagged() { # go-list-tags package-pattern exact-dep-regex message
+  local tags=$1 pkgs=$2 bad=$3 msg=$4
+  local out
+  out=$(go list $list_flag -tags "$tags" -f '{{.ImportPath}}:{{range .Imports}} {{.}}{{end}}{{range .Deps}} {{.}}{{end}}' $pkgs 2>/dev/null | while read -r pkg deps; do
+    for dep in $deps; do
+      if [[ $dep =~ $bad ]]; then echo "$pkg $dep"; fi
+    done
+  done)
+  if [[ -n $out ]]; then echo "import rule violated ($msg):"; echo "$out"; fail=1; fi
+}
+check_tagged() { # go-list-tags package-pattern forbidden-import-regex message
+  local tags=$1 pkgs=$2 bad=$3 msg=$4
+  local out
+  out=$(go list $list_flag -tags "$tags" -f '{{.ImportPath}}: {{join .Imports " "}}' $pkgs 2>/dev/null | grep -E ": .*($bad)" || true)
+  if [[ -n $out ]]; then echo "import rule violated ($msg):"; echo "$out"; fail=1; fi
+}
 for goos in darwin linux windows js android ios; do
   export GOOS=$goos
   case $goos in darwin|android|ios) arch=arm64 ;; js) arch=wasm ;; *) arch=amd64 ;; esac
@@ -91,9 +107,13 @@ for goos in darwin linux windows js android ios; do
   fi
   if [[ $goos == darwin && $arch == arm64 ]]; then
     only ./internal/gpu/metalnative "$gpu/webgpu|github.com/linuxsong/ambi/internal/platform|github.com/ebitengine/purego(/.*)?" 'native Metal backend depends on the device contract, surface target and purego only'
+    check_no_dep_tagged ambi_metal_native './ui ./examples/...' "^$gpu/wgpunative(/|$)" 'ambi_metal_native ui and examples must not depend on wgpunative'
+    outside_metal_users=$(go list $list_flag -tags ambi_metal_native ./... | grep -vx 'github.com/linuxsong/ambi/ui')
+    check_tagged ambi_metal_native "$outside_metal_users" "$gpu/metalnative" 'only ui assembles metalnative under ambi_metal_native'
   else
     only ./internal/gpu/metalnative "$gpu/webgpu" 'non-darwin/arm64 Metal stub depends on webgpu only'
   fi
+  check_no_dep './ui ./examples/...' "^$gpu/metalnative(/|$)" 'default build ui and examples must not depend on metalnative'
   outside_native_users=$(go list $list_flag ./... | grep -vxE 'github.com/linuxsong/ambi/(ui|internal/cmd/gpu-device-cost)')
   check "$outside_native_users" "$gpu/wgpunative" 'only desktop ui, the device cost tool and tests assemble the native backend'
   if [[ $goos == js || $goos == android || $goos == ios ]]; then

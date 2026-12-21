@@ -1,4 +1,4 @@
-//go:build (darwin && !ios && arm64) || (linux && !android && (amd64 || arm64)) || (windows && amd64)
+//go:build (darwin && !ios && arm64 && !ambi_metal_native) || (linux && !android && (amd64 || arm64)) || (windows && amd64)
 
 package ui
 

@@ -211,15 +211,28 @@ func TestCalendarDefaultYearBoundsAndNoDefaultsAlloc(t *testing.T) {
 	if got := calendarYearsBounds(Date{}, Date{}, DateOf(1850, time.June, 1), DateOf(2150, time.June, 1)); got.min != 1850 || got.max != 2150 {
 		t.Fatalf("expanded calendarYearsBounds = %+v, want 1850..2150", got)
 	}
-	// Explicit Min or Max disables implicit default cropping and preserves exact given bounds.
-	if got := calendarYearsBounds(DateOf(2020, time.January, 1), Date{}, DateOf(1850, time.January, 1)); got.min != 2020 || got.max != lastDateYear {
-		t.Fatalf("explicit Min calendarYearsBounds = %+v, want 2020..9999", got)
-	}
-	if got := calendarYearsBounds(Date{}, DateOf(2030, time.December, 31), DateOf(2200, time.January, 1)); got.min != 1 || got.max != 2030 {
-		t.Fatalf("explicit Max calendarYearsBounds = %+v, want 1..2030", got)
-	}
-	if got := calendarYearsBounds(DateOf(1700, time.January, 1), DateOf(2300, time.December, 31)); got.min != 1700 || got.max != 2300 {
-		t.Fatalf("explicit Min+Max calendarYearsBounds = %+v, want 1700..2300", got)
+	// Single-sided bounds apply 1900..2100 independently, extend 100 years past out-of-window bounds
+	// to avoid inverted lists, and merge included years only on the open side.
+	for _, tc := range []struct {
+		name     string
+		min, max Date
+		included []Date
+		wantMin  int
+		wantMax  int
+	}{
+		{"min_in_default", DateOf(2026, time.December, 21), Date{}, nil, 2026, 2100},
+		{"max_in_default", Date{}, DateOf(2026, time.December, 21), nil, 1900, 2026},
+		{"min_above_default", DateOf(2200, time.January, 1), Date{}, nil, 2200, 2300},
+		{"max_below_default", Date{}, DateOf(1850, time.December, 31), nil, 1750, 1850},
+		{"max_near_year_1", Date{}, DateOf(50, time.December, 31), nil, 1, 50},
+		{"min_near_year_9999", DateOf(9950, time.January, 1), Date{}, nil, 9950, 9999},
+		{"min_merges_open_hi_only", DateOf(2026, time.January, 1), Date{}, []Date{DateOf(1850, time.January, 1), DateOf(2150, time.January, 1)}, 2026, 2150},
+		{"max_merges_open_lo_only", Date{}, DateOf(2026, time.December, 31), []Date{DateOf(1850, time.January, 1), DateOf(2150, time.January, 1)}, 1850, 2026},
+		{"explicit_both_verbatim", DateOf(1800, time.January, 1), DateOf(2500, time.December, 31), []Date{DateOf(1500, time.January, 1), DateOf(3000, time.January, 1)}, 1800, 2500},
+	} {
+		if got := calendarYearsBounds(tc.min, tc.max, tc.included...); got.min != tc.wantMin || got.max != tc.wantMax {
+			t.Fatalf("%s: calendarYearsBounds = %+v, want %d..%d", tc.name, got, tc.wantMin, tc.wantMax)
+		}
 	}
 
 	// Headless check: historical value 1850-01-15 stays selectable in the year picker, and root avoids extra Style alloc.

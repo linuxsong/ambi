@@ -223,6 +223,9 @@ const (
 	nodeStyleEffect
 	// nodeDragIgnore prevents presses on a subtree from arming an ancestor drag.
 	nodeDragIgnore
+	// nodeBuiltInPointer marks internal pointer-move/leave handlers that manage
+	// their own redraws without triggering owner-view afterHandler invalidation.
+	nodeBuiltInPointer
 )
 
 func (n *node) memoBuilt() bool {

@@ -58,7 +58,6 @@ func TestRangeCalendarTwoStepHoverAndReverseNormalization(t *testing.T) {
 		var changes []DateRange
 		states := make(map[Date]RangeDayState)
 		view := newView(func(*Cx) Element {
-			clear(states)
 			return RangeCalendar("rc", value).
 				Locale(Locale{RegionalFormat: "en-US"}).
 				DayContent(func(_ *Cx, d Date, st RangeDayState) Element {
@@ -259,7 +258,6 @@ func TestRangeCalendarUnavailableContiguousAndSpan(t *testing.T) {
 		var changes []DateRange
 		states := make(map[Date]RangeDayState)
 		view := newView(func(*Cx) Element {
-			clear(states)
 			return RangeCalendar("rc", val).
 				Locale(Locale{RegionalFormat: "en-US"}).
 				Min(DateOf(2026, time.January, 1)).Max(DateOf(2026, time.February, 20)).
@@ -1052,57 +1050,67 @@ func TestRangeCalendarScanBoundsAndAnchorCache(t *testing.T) {
 	a := DateOf(2026, time.January, 10)
 	var cache rangeScanCache
 	// Initial forward scan hits Jan 20 (11 calls including selectable(anchor)).
-	l, b, cache := rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 25), cache, true)
+	l, b, cache := rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 25), cache, 1, true)
 	if !b || l != DateOf(2026, time.January, 19) {
 		t.Fatalf("initial cached scan = (%s, %v)", l, b)
 	}
 	// Hovering even farther forward only re-checks anchor + blockedAt (O(1), 2 calls total).
 	for _, target := range []Date{DateOf(2026, time.January, 26), DateOf(2026, time.February, 15), DateOf(2050, time.January, 1)} {
 		probeCalls = 0
-		l, b, cache = rc.contiguousRangeWithCache(a, target, cache, true)
+		l, b, cache = rc.contiguousRangeWithCache(a, target, cache, 1, true)
 		if !b || l != DateOf(2026, time.January, 19) || probeCalls != 2 {
 			t.Fatalf("cached hover to %s = (%s, %v) calls=%d, want 2026-01-19/true/2", target, l, b, probeCalls)
 		}
 	}
 	// Hovering within proven range before block makes only anchor + blockedAt checks (0 scan steps).
 	probeCalls = 0
-	l, b, cache = rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 15), cache, true)
+	l, b, cache = rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 15), cache, 1, true)
 	if b || l != DateOf(2026, time.January, 15) || probeCalls != 2 {
 		t.Fatalf("within reached range = (%s, %v) calls=%d", l, b, probeCalls)
 	}
+	// anchor == target and clamped == anchor drop stale cache when outputGen changes.
+	if _, _, kept := rc.contiguousRangeWithCache(a, a, cache, 2, true); !kept.anchor.IsZero() {
+		t.Fatalf("anchor==target retained stale cache across outputGen bump: %+v", kept)
+	}
+	rcClamped := RangeCalendar("rc", DateRange{}).Max(a).Unavailable(func(Date) bool { return false })
+	if _, _, kept := rcClamped.contiguousRangeWithCache(a, a.AddDays(5), cache, 1, true); !kept.anchor.IsZero() {
+		t.Fatalf("clamped==anchor retained mismatched cache: %+v", kept)
+	}
 	// Backward direction stays independent.
-	l, b, cache = rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 5), cache, true)
+	l, b, cache = rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 5), cache, 1, true)
 	if b || l != DateOf(2026, time.January, 5) {
 		t.Fatalf("backward scan = (%s, %v)", l, b)
 	}
 	// Unblocking blockedDay invalidates forward cache and succeeds.
 	dayBlocked = false
-	l, b, cache = rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 25), cache, true)
+	l, b, cache = rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 25), cache, 1, true)
 	if b || l != DateOf(2026, time.January, 25) {
 		t.Fatalf("after unblock forward scan = (%s, %v)", l, b)
 	}
 	// Extending beyond reached scans only the new tail (5 days + 1 anchor check = 6 calls).
 	probeCalls = 0
-	l, b, cache = rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 30), cache, true)
+	l, b, cache = rc.contiguousRangeWithCache(a, DateOf(2026, time.January, 30), cache, 1, true)
 	if b || l != DateOf(2026, time.January, 30) || probeCalls != 6 {
 		t.Fatalf("incremental tail scan = (%s, %v) calls=%d, want 2026-01-30/false/6", l, b, probeCalls)
 	}
 	// Reaching 400-year cap caches capped=true; subsequent farther hovers only check anchor (1 call).
-	l, b, cache = rc.contiguousRangeWithCache(start, overEnd, cache, true)
+	l, b, cache = rc.contiguousRangeWithCache(start, overEnd, cache, 1, true)
 	if !b || l != capEnd {
 		t.Fatalf("initial cap hit = (%s, %v)", l, b)
 	}
 	probeCalls = 0
-	l, b, _ = rc.contiguousRangeWithCache(start, overEnd.AddDays(500), cache, true)
+	l, b, _ = rc.contiguousRangeWithCache(start, overEnd.AddDays(500), cache, 1, true)
 	if !b || l != capEnd || probeCalls != 1 {
 		t.Fatalf("cached capped hover = (%s, %v) calls=%d, want %s/true/1", l, b, probeCalls, capEnd)
 	}
 
-	// 4. Headless hover test verifies multiple hovers past a block do not re-scan, and pickDay re-validates.
+	// 4. Headless hover test verifies multiple hovers past a block do not re-render or re-scan,
+	//    and mutating view state invalidates cache immediately so hover preview clamps to the new block.
 	farBlock := DateOf(2026, time.May, 20)
 	farCalls := 0
 	blockMid := false
 	var committed DateRange
+	states := make(map[Date]RangeDayState)
 	v := newView(func(*Cx) Element {
 		rc := RangeCalendar("rc", committed).
 			Locale(Locale{RegionalFormat: "en-US"}).
@@ -1112,6 +1120,10 @@ func TestRangeCalendarScanBoundsAndAnchorCache(t *testing.T) {
 					farCalls++
 				}
 				return d == farBlock || (blockMid && d == DateOf(2026, time.January, 18))
+			}).
+			DayContent(func(_ *Cx, d Date, st RangeDayState) Element {
+				states[d] = st
+				return nil
 			}).
 			OnChange(func(_ *Cx, r DateRange) { committed = r })
 		rc.initialDay = DateOf(2026, time.January, 15)
@@ -1124,17 +1136,32 @@ func TestRangeCalendarScanBoundsAndAnchorCache(t *testing.T) {
 	for range 4 {
 		must(t, h.Click("rc/next"))
 	}
+	var outBeforeHover uint64
+	h.do(func() { outBeforeHover = h.w.views[v].output })
 	farCalls = 0
 	must(t, h.Hover("rc/grid/2026-05-25"))
 	firstHoverCalls := farCalls
 	farCalls = 0
 	must(t, h.Hover("rc/grid/2026-05-26"))
 	secondHoverCalls := farCalls
+	var outAfterHover uint64
+	h.do(func() { outAfterHover = h.w.views[v].output })
+	if outAfterHover != outBeforeHover {
+		t.Fatalf("pure hover unexpectedly re-rendered owner view: output %d -> %d", outBeforeHover, outAfterHover)
+	}
 	if firstHoverCalls <= 60 || secondHoverCalls >= firstHoverCalls {
 		t.Fatalf("expected hover cache to skip rescan: first=%d second=%d", firstHoverCalls, secondHoverCalls)
 	}
-	// Mutating an interior day to unavailable after cache fill still blocks pickDay commit.
+	if !states[DateOf(2026, time.May, 19)].InRange {
+		t.Fatal("expected preview band to reach May 19 before May 20 block")
+	}
+	// Mutating an interior day to unavailable bumps outputGen, invalidating preview cache immediately.
 	update(h, v, func() { blockMid = true })
+	must(t, h.Hover("rc/grid/2026-05-27"))
+	if states[DateOf(2026, time.May, 1)].InRange || states[DateOf(2026, time.May, 19)].InRange {
+		t.Fatalf("stale hover preview crossed newly unavailable interior day 2026-01-18: may1=%+v may19=%+v",
+			states[DateOf(2026, time.May, 1)], states[DateOf(2026, time.May, 19)])
+	}
 	must(t, h.Click("rc/grid/2026-05-10"))
 	if !committed.IsZero() {
 		t.Fatalf("pickDay committed stale cached range across newly unavailable interior day: %v", committed)
@@ -1150,6 +1177,15 @@ func TestRangeCalendarScanBoundsAndAnchorCache(t *testing.T) {
 	rcClickMax.pickDay(&Cx{w: w}, &st, "rc", DateOf(2026, time.January, 25))
 	if clickScans != 1 {
 		t.Fatalf("oversized MaxSpan pickDay scanned %d times, want 1 (endpoint only)", clickScans)
+	}
+	// Unbounded single-day Unavailable pickDay rejects > 400y spans in O(1) without scanning interior days.
+	overScans := 0
+	rcClickOver := RangeCalendar("rc", DateRange{}).
+		Unavailable(func(Date) bool { overScans++; return false })
+	st.comp = rangeCalendarState{anchor: start}
+	rcClickOver.pickDay(&Cx{w: w}, &st, "rc", overEnd)
+	if overScans != 1 {
+		t.Fatalf("over-cap pickDay scanned %d times, want 1 (endpoint only)", overScans)
 	}
 	noErrors(t, h)
 }
@@ -1169,4 +1205,68 @@ func TestRangeCalendarDefaultYearPickerBounds(t *testing.T) {
 	if got := rcBounded.years(stAnchor, DateOf(2130, time.March, 1)); got.min != 2020 || got.max != 2030 {
 		t.Fatalf("explicit RangeCalendar years = %+v, want 2020..2030", got)
 	}
+}
+
+func TestRangeCalendarUnavailableRangeOnlyDisplayEntryAndSingleDayPick(t *testing.T) {
+	blocked := DateOf(2026, time.January, 10)
+	var committed DateRange
+	v := newView(func(*Cx) Element {
+		rc := RangeCalendar("rc", committed).
+			Locale(Locale{RegionalFormat: "en-US"}).
+			Min(blocked).Max(DateOf(2026, time.January, 31)).
+			UnavailableRange(func(r DateRange) bool {
+				return r.Contains(blocked)
+			}).
+			OnChange(func(_ *Cx, r DateRange) { committed = r })
+		rc.initialDay = DateOf(2026, time.January, 1) // strictly before Min so entryDay skips blocked Min
+		return rc
+	})
+	h := NewHeadless(v, HeadlessOptions{Width: 640, Height: 420, verifyIncremental: true})
+	defer h.Close()
+
+	// Entry day skips unavailable Min (2026-01-10) and focuses 2026-01-11.
+	var focusedDay Date
+	var cellUnavailable, cellMuted bool
+	h.do(func() {
+		st := h.w.states["rc"].comp.(rangeCalendarState)
+		focusedDay = st.focusedDay
+		if n := h.w.presented.byID.get("rc/grid/2026-01-10"); n != nil {
+			cellUnavailable = n.attrs.unavailable
+			cellMuted = n.style.textColor == h.w.app.theme.TextMuted
+		}
+	})
+	if focusedDay != DateOf(2026, time.January, 11) {
+		t.Fatalf("entryDay = %s, want 2026-01-11", focusedDay)
+	}
+	if !cellUnavailable || !cellMuted {
+		t.Fatalf("UnavailableRange-only cell unavailable=%v muted=%v, want true/true", cellUnavailable, cellMuted)
+	}
+	if sem := h.Find("rc/grid/2026-01-10"); sem == nil || !sem.Disabled || sem.Description != "Unavailable" {
+		t.Fatalf("UnavailableRange-only cell semantics = %+v", sem)
+	}
+	// Clicking blocked cell must not start an anchor or commit.
+	must(t, h.Click("rc/grid/2026-01-10"))
+	if !committed.IsZero() {
+		t.Fatalf("blocked click committed %v", committed)
+	}
+	h.do(func() {
+		if st := h.w.states["rc"].comp.(rangeCalendarState); !st.anchor.IsZero() {
+			t.Fatalf("blocked cell became anchor: %s", st.anchor)
+		}
+	})
+	// Committing a single-day range with UnavailableRange only calls fn once inside pickDay.
+	pickCalls := 0
+	day := DateOf(2026, time.January, 15)
+	rcSingle := RangeCalendar("rc", DateRange{}).
+		UnavailableRange(func(r DateRange) bool {
+			pickCalls++
+			return false
+		})
+	var st elemState
+	st.comp = rangeCalendarState{anchor: day}
+	rcSingle.pickDay(&Cx{w: &windowRuntime{}}, &st, "rc", day)
+	if pickCalls != 1 {
+		t.Fatalf("anchor==day UnavailableRange-only pickDay called fn %d times, want 1", pickCalls)
+	}
+	noErrors(t, h)
 }

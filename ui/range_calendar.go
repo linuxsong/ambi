@@ -103,7 +103,7 @@ func (e *RangeCalendarElement) MaxSpan(days int) *RangeCalendarElement {
 // Unavailable marks dates that can take keyboard focus but cannot be selected.
 // When AllowNonContiguous is false, MaxSpan is unset (<= 0), and
 // UnavailableRange is not provided, contiguous single-day scanning stops at
-// 400 years (146,097 days); configure Min/Max, UnavailableRange, or
+// 400 years (146,097 days); configure MaxSpan, UnavailableRange, or
 // AllowNonContiguous(true) for wider spans.
 func (e *RangeCalendarElement) Unavailable(fn func(Date) bool) *RangeCalendarElement {
 	e.unavailable = fn
@@ -174,11 +174,11 @@ type rangeScanDirCache struct {
 }
 
 type rangeScanCache struct {
-	anchor     Date
-	min, max   Date
-	maxSpan    int
-	hasUnavail bool
-	fwd, bwd   rangeScanDirCache
+	anchor    Date
+	outputGen uint64
+	min, max  Date
+	maxSpan   int
+	fwd, bwd  rangeScanDirCache
 }
 
 type rangeCalendarState struct {
@@ -283,14 +283,35 @@ func (e *RangeCalendarElement) fits(d Date) bool {
 	return dateFits(d, e.min, e.max)
 }
 
+func isDateUnavailable(d Date, dayFn func(Date) bool, rangeFn func(DateRange) bool) bool {
+	if dayFn != nil {
+		return dayFn(d)
+	}
+	return rangeFn != nil && rangeFn(DateRangeOf(d, d))
+}
+
+func dayUnavailableFallback(dayFn func(Date) bool, rangeFn func(DateRange) bool) func(Date) bool {
+	if dayFn != nil {
+		return dayFn
+	}
+	if rangeFn == nil {
+		return nil
+	}
+	return func(d Date) bool {
+		return rangeFn(DateRangeOf(d, d))
+	}
+}
+
+func (e *RangeCalendarElement) isDateUnavailable(d Date) bool {
+	return isDateUnavailable(d, e.unavailable, e.unavailableRange)
+}
+
+func (e *RangeCalendarElement) dayUnavailableFn() func(Date) bool {
+	return dayUnavailableFallback(e.unavailable, e.unavailableRange)
+}
+
 func (e *RangeCalendarElement) selectable(d Date) bool {
-	if !e.fits(d) {
-		return false
-	}
-	if e.unavailable != nil {
-		return !e.unavailable(d)
-	}
-	return e.unavailableRange == nil || !e.unavailableRange(DateRangeOf(d, d))
+	return e.fits(d) && !e.isDateUnavailable(d)
 }
 
 func (e *RangeCalendarElement) years(st rangeCalendarState, refMonth Date) calendarYears {
@@ -302,7 +323,7 @@ func (e *RangeCalendarElement) clamp(d Date) Date {
 }
 
 func (e *RangeCalendarElement) entryDay(w *windowRuntime, full string, requested Date) Date {
-	return calendarEntryDay(w, full, requested, e.min, e.max, e.unavailable)
+	return calendarEntryDay(w, full, requested, e.min, e.max, e.dayUnavailableFn())
 }
 
 func addMonthsClamped(d Date, months int) Date {
@@ -380,23 +401,48 @@ func (e *RangeCalendarElement) alignViewMonth(state *rangeCalendarState, day Dat
 	return state.viewMonth != before
 }
 
+func (e *RangeCalendarElement) cacheMatches(cache rangeScanCache, anchor Date, outputGen uint64) bool {
+	return !e.allowNonContiguous &&
+		e.unavailableRange == nil &&
+		e.unavailable != nil &&
+		cache.anchor == anchor &&
+		cache.outputGen == outputGen &&
+		cache.min == e.min &&
+		cache.max == e.max &&
+		cache.maxSpan == e.maxSpan
+}
+
+func (e *RangeCalendarElement) exceedsUnboundedScanCap(r DateRange) bool {
+	return !e.allowNonContiguous &&
+		e.maxSpan <= 0 &&
+		e.unavailable != nil &&
+		e.unavailableRange == nil &&
+		r.Days() > gregorianCycleDays
+}
+
 func (e *RangeCalendarElement) contiguousRange(anchor, target Date) (limit Date, blocked bool) {
-	limit, blocked, _ = e.contiguousRangeWithCache(anchor, target, rangeScanCache{}, false)
+	limit, blocked, _ = e.contiguousRangeWithCache(anchor, target, rangeScanCache{}, 0, false)
 	return limit, blocked
 }
 
-func (e *RangeCalendarElement) contiguousRangeWithCache(anchor, target Date, cache rangeScanCache, useCache bool) (Date, bool, rangeScanCache) {
+func (e *RangeCalendarElement) contiguousRangeWithCache(anchor, target Date, cache rangeScanCache, outputGen uint64, useCache bool) (Date, bool, rangeScanCache) {
 	if anchor.IsZero() || target.IsZero() {
 		return anchor, false, rangeScanCache{}
 	}
 	if !e.selectable(anchor) {
 		return anchor, true, rangeScanCache{}
 	}
+	keepCache := func() rangeScanCache {
+		if useCache && e.cacheMatches(cache, anchor, outputGen) {
+			return cache
+		}
+		return rangeScanCache{}
+	}
 	if anchor == target {
 		if !e.allowNonContiguous && e.unavailableRange != nil && e.unavailableRange(DateRangeOf(anchor, anchor)) {
 			return anchor, true, rangeScanCache{}
 		}
-		return anchor, false, cache
+		return anchor, false, keepCache()
 	}
 	if e.allowNonContiguous {
 		if !e.selectable(target) {
@@ -407,7 +453,7 @@ func (e *RangeCalendarElement) contiguousRangeWithCache(anchor, target Date, cac
 	clamped := e.clamp(target)
 	clampedOut := clamped != target
 	if clamped == anchor {
-		return anchor, clampedOut, cache
+		return anchor, clampedOut, keepCache()
 	}
 	if e.unavailableRange != nil {
 		limit, blocked := e.bisectUnavailableRange(anchor, clamped)
@@ -420,7 +466,7 @@ func (e *RangeCalendarElement) contiguousRangeWithCache(anchor, target Date, cac
 		limit, blocked, _ := e.scanContiguousDir(anchor, clamped, clampedOut, rangeScanDirCache{})
 		return limit, blocked, rangeScanCache{}
 	}
-	return e.scanContiguousCached(anchor, clamped, clampedOut, cache)
+	return e.scanContiguousCached(anchor, clamped, clampedOut, cache, outputGen)
 }
 
 func (e *RangeCalendarElement) bisectUnavailableRange(anchor, clamped Date) (limit Date, blocked bool) {
@@ -456,15 +502,14 @@ func (e *RangeCalendarElement) bisectUnavailableRange(anchor, clamped Date) (lim
 	return dateFromEpochDays(anchorZ + step*(lo-1)), true
 }
 
-func (e *RangeCalendarElement) scanContiguousCached(anchor, clamped Date, clampedOut bool, cache rangeScanCache) (Date, bool, rangeScanCache) {
-	if cache.anchor != anchor || cache.min != e.min || cache.max != e.max ||
-		cache.maxSpan != e.maxSpan || cache.hasUnavail != (e.unavailable != nil) {
+func (e *RangeCalendarElement) scanContiguousCached(anchor, clamped Date, clampedOut bool, cache rangeScanCache, outputGen uint64) (Date, bool, rangeScanCache) {
+	if !e.cacheMatches(cache, anchor, outputGen) {
 		cache = rangeScanCache{
-			anchor:     anchor,
-			min:        e.min,
-			max:        e.max,
-			maxSpan:    e.maxSpan,
-			hasUnavail: e.unavailable != nil,
+			anchor:    anchor,
+			outputGen: outputGen,
+			min:       e.min,
+			max:       e.max,
+			maxSpan:   e.maxSpan,
 		}
 	}
 	anchorZ, clampedZ := anchor.epochDays(), clamped.epochDays()
@@ -709,6 +754,7 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 	root.defaults = def
 
 	if !e.readOnly && !disabled {
+		root.flags |= divBuiltInPointer
 		root.OnPointerLeave(func(cx *Cx) {
 			st, ok := storage.comp.(rangeCalendarState)
 			if ok && !st.hovered.IsZero() {
@@ -906,8 +952,9 @@ func (e *RangeCalendarElement) lowerControl(b *builder, owner View, scope string
 			blocked bool
 			cache   rangeScanCache
 		}
+		outputGen := b.outputPeak(owner)
 		res := verifyPureValue(w, "range calendar span:"+full, func() spanLimit {
-			l, blocked, next := e.contiguousRangeWithCache(state.anchor, target, state.scanCache, true)
+			l, blocked, next := e.contiguousRangeWithCache(state.anchor, target, state.scanCache, outputGen, true)
 			return spanLimit{limit: l, blocked: blocked, cache: next}
 		})
 		if res.cache != state.scanCache && !w.rechecking && !w.verifying() {
@@ -996,9 +1043,9 @@ func (e *RangeCalendarElement) dayCell(
 		RangeEnd:   rangeEnd,
 		Preview:    isPreview && inRange,
 	}
-	if !dayState.Disabled && e.unavailable != nil {
+	if !dayState.Disabled && (e.unavailable != nil || e.unavailableRange != nil) {
 		dayState.Unavailable = verifyPureValue(w, "range calendar unavailable:"+id, func() bool {
-			return e.unavailable(day)
+			return e.isDateUnavailable(day)
 		})
 	}
 
@@ -1064,6 +1111,7 @@ func (e *RangeCalendarElement) dayCell(
 	}
 
 	if !dayState.Disabled && !e.readOnly {
+		cell.flags |= divBuiltInPointer
 		cell.OnPointerMove(func(cx *Cx, _ PointerEvent) {
 			st := storage.comp.(rangeCalendarState)
 			if st.hovered != day {
@@ -1127,11 +1175,13 @@ func (e *RangeCalendarElement) pickDay(cx *Cx, storage *elemState, full string, 
 		return
 	}
 	r := DateRangeOf(st.anchor, day)
-	if !e.spanAllowed(r) {
+	if !e.spanAllowed(r) || e.exceedsUnboundedScanCap(r) {
 		return
 	}
-	if _, blocked := e.contiguousRange(st.anchor, day); blocked {
-		return
+	if st.anchor != day || (!e.allowNonContiguous && e.unavailable != nil && e.unavailableRange != nil) {
+		if _, blocked := e.contiguousRange(st.anchor, day); blocked {
+			return
+		}
 	}
 	st.clearAnchor()
 	st.value = r

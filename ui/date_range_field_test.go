@@ -741,5 +741,23 @@ func TestDateRangeFieldScanCapAndUnavailableRange(t *testing.T) {
 	if onlyField.allowsEndpoint(blockedDay) || !onlyField.allowsEndpoint(blockedDay.stepDay(1)) {
 		t.Fatal("DateRangeField allowsEndpoint did not respect UnavailableRange-only config")
 	}
+	// Opening popup with only UnavailableRange skips blocked Max boundary and marks cell unavailable.
+	blockedMax := DateOf(2000, time.May, 15)
+	v3 := newView(func(*Cx) Element {
+		return DateRangeField("dr3", DateRange{}).
+			Locale(Locale{RegionalFormat: "en-US"}).
+			Min(DateOf(2000, time.May, 1)).Max(blockedMax).
+			UnavailableRange(func(r DateRange) bool { return r.Contains(blockedMax) })
+	})
+	h3 := NewHeadless(v3, HeadlessOptions{Width: 760, Height: 520, verifyIncremental: true})
+	defer h3.Close()
+	must(t, h3.Click("dr3/choose-range"))
+	if got := h3.Focused(); got != "dr3/popover/calendar/grid/2000-05-14" {
+		t.Fatalf("UnavailableRange-only popup open focus = %q, want 2000-05-14", got)
+	}
+	if sem := h3.Find("dr3/popover/calendar/grid/2000-05-15"); sem == nil || !sem.Disabled || sem.Description != "Unavailable" {
+		t.Fatalf("UnavailableRange-only popup cell semantics = %+v", sem)
+	}
 	noErrors(t, h2)
+	noErrors(t, h3)
 }

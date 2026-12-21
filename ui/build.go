@@ -2110,6 +2110,9 @@ func (b *builder) buildContainerWrapped(d *DivElement, parent *node, owner View,
 	if d.flags&divDragIgnore != 0 {
 		buildFlags |= nodeDragIgnore
 	}
+	if d.flags&divBuiltInPointer != 0 {
+		buildFlags |= nodeBuiltInPointer
+	}
 	n := b.newNode(nodeBuild{kind: kindDiv, owner: owner, checked: -1, sourceDiv: src, buildFlags: buildFlags, sourceImage: imageAlternative, toolbarOverflowMore: isMore}, parent)
 	if !b.registerStyleCapable(n, scope, d.id) || !b.attachRef(n, d.ref, scope) {
 		return nil

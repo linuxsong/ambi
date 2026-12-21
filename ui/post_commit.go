@@ -91,6 +91,7 @@ type postCommitLeaveSource uint8
 const (
 	leaveSourceNone postCommitLeaveSource = iota
 	leaveSourceHover
+	leaveSourceHoverBuiltIn
 	leaveSourceHide
 	leaveSourceModalOrTray
 	leaveSourceDnDUnmount
@@ -360,7 +361,7 @@ func (w *windowRuntime) dispatchPostCommit(ev postCommitEvent) {
 	case postCommitPointerLeave:
 		if ev.onSimple != nil {
 			ev.onSimple(w.targetContextDir(ev.owner, ev.dir, ev.th))
-			if !w.closed {
+			if !w.closed && ev.leaveSource != leaveSourceHoverBuiltIn {
 				w.afterHandler(ev.owner, causeEvent, ev.id)
 			}
 		}

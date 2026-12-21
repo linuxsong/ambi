@@ -54,7 +54,9 @@ func (w *windowRuntime) pointerMoved(f *frame, p Point, mods Modifiers) {
 		l, s := f.local(n, p), n.localSize(f.scale)
 		n.onPointerMove(w.nodeContext(n), PointerEvent{X: p.X, Y: p.Y, LocalX: l.X, LocalY: l.Y,
 			Width: s.Width, Height: s.Height, Mods: mods})
-		w.afterHandler(n.owner, causeEvent, n.id)
+		if n.buildFlags&nodeBuiltInPointer == 0 {
+			w.afterHandler(n.owner, causeEvent, n.id)
+		}
 		if w.pointerFrameAborted(f) {
 			return
 		}
@@ -87,10 +89,15 @@ func (w *windowRuntime) pointerLeft(old, now []string) {
 			return
 		}
 		if n := f.byID.get(id); n != nil && n.onPointerLeave != nil {
+			builtIn := n.buildFlags&nodeBuiltInPointer != 0
 			if deferLeave {
+				src := leaveSourceHover
+				if builtIn {
+					src = leaveSourceHoverBuiltIn
+				}
 				w.postCommit = append(w.postCommit, postCommitEvent{
 					kind:        postCommitPointerLeave,
-					leaveSource: leaveSourceHover,
+					leaveSource: src,
 					id:          n.id,
 					owner:       n.owner,
 					dir:         n.ts.layoutDirection,
@@ -100,7 +107,9 @@ func (w *windowRuntime) pointerLeft(old, now []string) {
 				continue
 			}
 			n.onPointerLeave(w.nodeContext(n))
-			w.afterHandler(n.owner, causeEvent, n.id)
+			if !builtIn {
+				w.afterHandler(n.owner, causeEvent, n.id)
+			}
 			if w.closed {
 				return
 			}

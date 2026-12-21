@@ -278,6 +278,7 @@ const (
 	divSingleLineInnerBorder
 	divLocalChildren
 	divDragIgnore
+	divBuiltInPointer
 )
 
 // DivElement is the general-purpose container element. Create it with Div().

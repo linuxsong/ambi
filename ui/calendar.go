@@ -502,8 +502,9 @@ func calendarWeekdayHeader(th *Theme, dates cldr.DateData, firstWeekday time.Wee
 }
 
 const (
-	defaultCalendarMinYear = 1900
-	defaultCalendarMaxYear = 2100
+	defaultCalendarMinYear  = 1900
+	defaultCalendarMaxYear  = 2100
+	defaultCalendarYearSpan = 100
 )
 
 func (c *CalendarElement) years(day Date) calendarYears {
@@ -511,30 +512,34 @@ func (c *CalendarElement) years(day Date) calendarYears {
 }
 
 func calendarYearsBounds(minDate, maxDate Date, included ...Date) calendarYears {
-	if !minDate.IsZero() || !maxDate.IsZero() {
-		years := calendarYears{min: 1, max: lastDateYear}
-		if !minDate.IsZero() {
-			years.min = minDate.Year()
-		}
-		if !maxDate.IsZero() {
-			years.max = maxDate.Year()
-		}
-		return years
+	if !minDate.IsZero() && !maxDate.IsZero() {
+		return calendarYears{min: minDate.Year(), max: maxDate.Year()}
 	}
-	years := calendarYears{min: defaultCalendarMinYear, max: defaultCalendarMaxYear}
+	lo := defaultCalendarMinYear
+	if !minDate.IsZero() {
+		lo = minDate.Year()
+	} else if !maxDate.IsZero() && maxDate.Year() < defaultCalendarMinYear {
+		lo = max(1, maxDate.Year()-defaultCalendarYearSpan)
+	}
+	hi := defaultCalendarMaxYear
+	if !maxDate.IsZero() {
+		hi = maxDate.Year()
+	} else if !minDate.IsZero() && minDate.Year() > defaultCalendarMaxYear {
+		hi = min(lastDateYear, minDate.Year()+defaultCalendarYearSpan)
+	}
 	for _, d := range included {
 		if d.IsZero() {
 			continue
 		}
 		y := d.Year()
-		if y < years.min {
-			years.min = y
+		if minDate.IsZero() && y < lo && (maxDate.IsZero() || y <= maxDate.Year()) {
+			lo = y
 		}
-		if y > years.max {
-			years.max = y
+		if maxDate.IsZero() && y > hi && (minDate.IsZero() || y >= minDate.Year()) {
+			hi = y
 		}
 	}
-	return years
+	return calendarYears{min: lo, max: hi}
 }
 
 func (c *CalendarElement) closeYears(cx *Cx, storage *elemState, full string) {

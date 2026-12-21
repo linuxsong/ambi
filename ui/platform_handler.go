@@ -123,10 +123,20 @@ func (h *platformHandler) frameBody(info platform.FrameInfo) {
 		w.deferInputOrFrame()
 		return
 	}
-	if w.pendingModalDismiss && !w.building && w.commitPhase == phaseIdle && !w.frozenTrayPanel() {
+	if w.canRunPendingModalDismiss() {
 		w.pendingModalDismiss = false
 		w.convergeModalDismiss()
 		if w.closed || w.frozenTrayPanel() {
+			return
+		}
+		if w.app.modalBurstCapped() {
+			if info.ContentLost {
+				w.visualStale = true
+				w.frameSched.noteContentLost()
+			}
+			if w.needsDelayedFrameRequest() {
+				w.requestPlatformFrame()
+			}
 			return
 		}
 	}

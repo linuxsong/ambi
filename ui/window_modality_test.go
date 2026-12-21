@@ -3552,15 +3552,15 @@ func runSyncModalConvergesBeforeHide(t *testing.T) {
 	winM1.Hide()
 
 	if !fired {
-		t.Fatal("reentrant M2.Hide was not triggered during syncingModal")
+		t.Fatal("reentrant M2.Hide was not triggered during modal unblock")
 	}
 	if winM1.Visible() || winM2.Visible() || winP.rt.isModalBlocked() || winQ.rt.isModalBlocked() {
 		t.Fatalf("states not settled synchronously: vis=(%v,%v) blk=(%v,%v)",
 			winM1.Visible(), winM2.Visible(), winP.rt.isModalBlocked(), winQ.rt.isModalBlocked())
 	}
-	if len(app.pendingPlatformHides) != 0 || len(plat.queue) != 0 {
-		t.Fatalf("deferred hides leaked or posted async: pending=%d queue=%d",
-			len(app.pendingPlatformHides), len(plat.queue))
+	if len(plat.queue) != 0 || app.syncingModal || app.modalSync.gateDepth != 0 {
+		t.Fatalf("unexpected async post or stale state during 2-pair sync modal hide: queue=%d syncing=%v gateDepth=%d",
+			len(plat.queue), app.syncingModal, app.modalSync.gateDepth)
 	}
 	unblockQ := slices.Index(plat.events, "blocked:Q=false")
 	hideM2 := slices.Index(plat.events, "hide:M2")
@@ -3599,18 +3599,20 @@ func runSyncModalReentrantABA(t *testing.T) {
 	if !fired {
 		t.Fatal("reentrant M2.Hide+Activate was not triggered")
 	}
-	if !winM2.Visible() || m2Plat.hidden || !winQ.rt.isModalBlocked() || countModalTestEvent(plat.events, "hide:M2") != 0 {
-		t.Fatalf("drained pending hide clobbered reactivated M2: vis=%v m2PlatHidden=%v qBlk=%v events=%v",
+	hideM2 := slices.Index(plat.events, "hide:M2")
+	actM2 := slices.Index(plat.events, "activate:M2")
+	reblockQ := slices.Index(plat.events, "blocked:Q=true")
+	if !winM2.Visible() || m2Plat.hidden || !winQ.rt.isModalBlocked() ||
+		countModalTestEvent(plat.events, "hide:M2") != 1 || hideM2 < 0 || actM2 < 0 || reblockQ < 0 ||
+		hideM2 >= actM2 || actM2 >= reblockQ {
+		t.Fatalf("reentrant M2 Hide+Activate ABA order or end state wrong: vis=%v m2PlatHidden=%v qBlk=%v events=%v",
 			winM2.Visible(), m2Plat.hidden, winQ.rt.isModalBlocked(), plat.events)
 	}
 	unblockP := slices.Index(plat.events, "blocked:P=false")
 	hideM1 := slices.Index(plat.events, "hide:M1")
-	if winM1.Visible() || winP.rt.isModalBlocked() || unblockP < 0 || hideM1 < 0 || unblockP >= hideM1 {
-		t.Fatalf("M1 hide ordering broken after M2 ABA: vis=%v pBlk=%v events=%v",
-			winM1.Visible(), winP.rt.isModalBlocked(), plat.events)
-	}
-	if len(app.pendingPlatformHides) != 0 {
-		t.Fatalf("pendingPlatformHides not drained cleanly: %d", len(app.pendingPlatformHides))
+	if winM1.Visible() || winP.rt.isModalBlocked() || unblockP < 0 || hideM1 < 0 || unblockP >= hideM1 || app.syncingModal || app.modalSync.gateDepth != 0 {
+		t.Fatalf("M1 hide ordering or app state broken after M2 ABA: vis=%v pBlk=%v syncing=%v gateDepth=%d events=%v",
+			winM1.Visible(), winP.rt.isModalBlocked(), app.syncingModal, app.modalSync.gateDepth, plat.events)
 	}
 	winP.Close()
 	winQ.Close()
@@ -3899,6 +3901,7 @@ func runSyncMaxIterChain18(t *testing.T) {
 	plat := &modalTestPlatform{}
 	app := newApp(plat, nil)
 	app.SetQuitOnLastWindowClosed(false)
+	app.OnError(func(error) {})
 
 	s := setupReverseChainPairs(app, pairCount, "Chain", nil)
 	wireReverseChainUnblockHides(s.parents, s.modals, 1)
@@ -3906,14 +3909,14 @@ func runSyncMaxIterChain18(t *testing.T) {
 	plat.events = nil
 	s.modals[pairCount-1].Hide()
 
-	if app.modalWindows != 0 || len(app.pendingPlatformHides) != 0 || app.syncingModal {
-		t.Fatalf("18-pair reverse chain left stale modal state: modalWindows=%d pending=%d syncing=%v",
-			app.modalWindows, len(app.pendingPlatformHides), app.syncingModal)
+	if app.modalWindows != 0 || app.syncingModal || app.modalSync.gateDepth != 0 {
+		t.Fatalf("18-pair reverse chain left stale modal state: modalWindows=%d syncing=%v gateDepth=%d",
+			app.modalWindows, app.syncingModal, app.modalSync.gateDepth)
 	}
 	for i := range pairCount {
-		if s.modals[i].Visible() || s.parents[i].rt.modalBlocked || s.parents[i].rt.isModalBlocked() {
-			t.Fatalf("pair %d did not settle: modalVis=%v pModalBlocked=%v pIsBlocked=%v",
-				i, s.modals[i].Visible(), s.parents[i].rt.modalBlocked, s.parents[i].rt.isModalBlocked())
+		if s.modals[i].Visible() || s.parents[i].rt.modalBlocked || s.parents[i].rt.isModalBlocked() || s.parents[i].rt.needsModalGateSync() {
+			t.Fatalf("pair %d did not settle: modalVis=%v pModalBlocked=%v pIsBlocked=%v gateSync=%v",
+				i, s.modals[i].Visible(), s.parents[i].rt.modalBlocked, s.parents[i].rt.isModalBlocked(), s.parents[i].rt.needsModalGateSync())
 		}
 		unblockIdx := slices.Index(plat.events, "blocked:"+s.pNames[i]+"=false")
 		hideIdx := slices.Index(plat.events, "hide:"+s.mNames[i])
@@ -3921,6 +3924,13 @@ func runSyncMaxIterChain18(t *testing.T) {
 			t.Fatalf("pair %d violated unblock-before-hide: unblock=%d hide=%d events=%v",
 				i, unblockIdx, hideIdx, plat.events)
 		}
+	}
+	for _, fn := range slices.Clone(plat.queue) {
+		fn()
+	}
+	plat.queue = nil
+	if app.modalBurstCapped() || app.modalSync.drainPosted {
+		t.Fatalf("fallback drain did not clear cap latch after 18-pair chain: %+v", app.modalSync)
 	}
 	for _, p := range s.parents {
 		p.Close()
@@ -3944,55 +3954,78 @@ func runSyncMaxIterChain18ReentrantReactivate(t *testing.T) {
 	plat := &modalTestPlatform{}
 	app := newApp(plat, nil)
 	app.SetQuitOnLastWindowClosed(false)
+	app.OnError(func(error) {})
 
-	s := setupReverseChainPairs(app, pairCount, "ReChain", newView(func(*Cx) Element {
+	// Build an ancestor chain P0 -> P1 (with WebView) -> shared window-modal MShared
+	// (blocking both P0 and P1 while leaving the 16-pair reverse tail unblocked).
+	// P0 appears before P1 in app.windows, so when the tail hides MShared and P0's
+	// SetModalBlocked(false) re-activates MShared, Phase B-0 diffing must skip
+	// SetModalBlocked(false) and restoreAfterModalUnblock on P1 completely.
+	p0 := app.OpenWindow(WindowOptions{Title: "ReChainP0"}, emptyView())
+	p1 := app.OpenWindow(WindowOptions{Title: "ReChainP1", Parent: p0}, newView(func(*Cx) Element {
 		return WebView("p1wv").Width(120).Height(80)
 	}))
-	p1Plat := s.parents[1].rt.plat.(*modalTestWindow)
-	p1Plat.syncedHosts = nil
-	s.parents[1].rt.needsFrame = false
+	p1.rt.produceFrame(true)
 
-	wireReverseChainUnblockHides(s.parents, s.modals, 3)
-	p2Plat := s.parents[2].rt.plat.(*modalTestWindow)
-	firedP2 := false
-	p2Plat.onSetModalBlocked = func(blocked bool) {
-		if blocked || firedP2 {
+	s := setupReverseChainPairs(app, pairCount-2, "ReChainTail", nil)
+	appModal := app.OpenWindow(WindowOptions{
+		Title: "ReChainSharedModal", Parent: p1, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+	}, emptyView())
+
+	p1Plat := p1.rt.plat.(*modalTestWindow)
+	p1Plat.syncedHosts = nil
+	p1.rt.needsFrame = false
+
+	wireReverseChainUnblockHides(s.parents, s.modals, 1)
+	tailP0Plat := s.parents[0].rt.plat.(*modalTestWindow)
+	firedTail := false
+	tailP0Plat.onSetModalBlocked = func(blocked bool) {
+		if blocked || firedTail {
 			return
 		}
-		firedP2 = true
-		s.modals[0].Hide()
-		s.modals[1].Hide()
+		firedTail = true
+		appModal.Hide()
 	}
-	p0Plat := s.parents[0].rt.plat.(*modalTestWindow)
+	p0Plat := p0.rt.plat.(*modalTestWindow)
 	firedP0 := false
 	p0Plat.onSetModalBlocked = func(blocked bool) {
 		if blocked || firedP0 {
 			return
 		}
 		firedP0 = true
-		s.modals[1].Activate()
+		appModal.Activate()
 	}
 
 	plat.events = nil
-	s.modals[pairCount-1].Hide()
+	s.modals[len(s.modals)-1].Hide()
 
-	if !firedP2 || !firedP0 {
-		t.Fatalf("expected P2 and P0 callbacks to fire: p2=%v p0=%v", firedP2, firedP0)
+	if !firedTail || !firedP0 {
+		t.Fatalf("expected tail and P0 callbacks to fire: tail=%v p0=%v", firedTail, firedP0)
 	}
-	if !s.modals[1].Visible() || app.modalWindows != 1 {
-		t.Fatalf("reactivated M1 state broken: m1Vis=%v modalWindows=%d", s.modals[1].Visible(), app.modalWindows)
+	if !appModal.Visible() || app.modalWindows != 1 {
+		t.Fatalf("reactivated appModal state broken: vis=%v modalWindows=%d", appModal.Visible(), app.modalWindows)
 	}
-	if !s.parents[1].rt.modalBlocked || !s.parents[1].rt.isModalBlocked() {
-		t.Fatalf("P1 lost modal block after M1 reactivation: modalBlocked=%v isBlocked=%v",
-			s.parents[1].rt.modalBlocked, s.parents[1].rt.isModalBlocked())
+	if !p1.rt.modalBlocked || !p1.rt.isModalBlocked() {
+		t.Fatalf("P1 lost modal block after appModal reactivation: modalBlocked=%v isBlocked=%v",
+			p1.rt.modalBlocked, p1.rt.isModalBlocked())
 	}
 	if countModalTestEvent(plat.events, "blocked:ReChainP1=false") != 0 {
 		t.Fatalf("unexpected SetModalBlocked(false) sent to P1: events=%v", plat.events)
 	}
-	if hasEnabledHostSync(p1Plat.syncedHosts) || len(p1Plat.syncedHosts) > 0 || s.parents[1].rt.needsFrame {
-		t.Fatalf("restoreAfterModalUnblock falsely ran on P1: synced=%+v needsFrame=%v",
-			p1Plat.syncedHosts, s.parents[1].rt.needsFrame)
+	if hasEnabledHostSync(p1Plat.syncedHosts) || len(p1Plat.syncedHosts) > 0 {
+		t.Fatalf("restoreAfterModalUnblock falsely ran on P1: synced=%+v", p1Plat.syncedHosts)
 	}
+	for _, fn := range slices.Clone(plat.queue) {
+		fn()
+	}
+	plat.queue = nil
+	if hasEnabledHostSync(p1Plat.syncedHosts) || !p1.rt.modalBlocked || !p1.rt.isModalBlocked() {
+		t.Fatalf("fallback drain falsely unblocked or restored P1 while modal active: synced=%+v blk=(%v,%v)",
+			p1Plat.syncedHosts, p1.rt.modalBlocked, p1.rt.isModalBlocked())
+	}
+	appModal.Close()
+	p0.Close()
+	p1.Close()
 	for _, p := range s.parents {
 		p.Close()
 	}
@@ -4003,6 +4036,7 @@ func runSyncMaxIterOscillation(t *testing.T) {
 	plat := &modalTestPlatform{}
 	app := newApp(plat, nil)
 	app.SetQuitOnLastWindowClosed(false)
+	app.OnError(func(error) {})
 
 	winP := app.OpenWindow(WindowOptions{Title: "OscP"}, newView(func(*Cx) Element {
 		return WebView("oscwv").Width(120).Height(80)
@@ -4027,12 +4061,12 @@ func runSyncMaxIterOscillation(t *testing.T) {
 	plat.events = nil
 	winM1.Hide()
 
-	if callbacks != 17 {
-		t.Fatalf("expected finite termination after 17 unblock/block callbacks, got %d", callbacks)
+	if callbacks != maxModalGateReentries+1 {
+		t.Fatalf("expected finite termination after %d unblock/block callbacks, got %d", maxModalGateReentries+1, callbacks)
 	}
-	if app.modalWindows != 1 || len(app.pendingPlatformHides) != 0 || app.syncingModal {
-		t.Fatalf("oscillation left stale app state: modalWindows=%d pending=%d syncing=%v",
-			app.modalWindows, len(app.pendingPlatformHides), app.syncingModal)
+	if app.modalWindows != 1 || app.syncingModal || app.modalSync.gateDepth != 0 || !app.modalBurstCapped() {
+		t.Fatalf("oscillation left stale app state: modalWindows=%d syncing=%v sync=%+v",
+			app.modalWindows, app.syncingModal, app.modalSync)
 	}
 	if !winM1.Visible() || !winP.rt.isModalBlocked() || countModalTestEvent(plat.events, "hide:OscM1") != 0 {
 		t.Fatalf("oscillation end state wrong: m1Vis=%v pIsBlk=%v events=%v",
@@ -4041,7 +4075,16 @@ func runSyncMaxIterOscillation(t *testing.T) {
 	if hasEnabledHostSync(pPlat.syncedHosts) {
 		t.Fatalf("restoreAfterModalUnblock falsely re-enabled hosts while M1 active: synced=%+v", pPlat.syncedHosts)
 	}
+	// Stop oscillation and drain the fallback post so platform hardware gate converges cleanly.
 	pPlat.onSetModalBlocked = nil
+	for _, fn := range slices.Clone(plat.queue) {
+		fn()
+	}
+	plat.queue = nil
+	if winP.rt.needsModalGateSync() || len(pPlat.blockedCalls) == 0 || !pPlat.blockedCalls[len(pPlat.blockedCalls)-1] || app.modalBurstCapped() {
+		t.Fatalf("fallback did not converge hardware gate after oscillation: gateSync=%v blockedCalls=%v sync=%+v",
+			winP.rt.needsModalGateSync(), pPlat.blockedCalls, app.modalSync)
+	}
 	winP.Close()
 }
 
@@ -4164,9 +4207,9 @@ func runDrainPendingInnerPanicRecoveredPreservesChild(t *testing.T) {
 		t.Fatalf("inner panic clobbered outer C2 hide: vis=%v hides=%d events=%v",
 			s.c2.Visible(), countModalTestEvent(plat.events, "hide:DrainC2"), plat.events)
 	}
-	if s.app.syncingModal || len(s.app.pendingPlatformHides) != 0 || s.p1.rt.modalBlocked || s.p2.rt.modalBlocked {
-		t.Fatalf("post-panic app state broken: syncing=%v pending=%d p1Blk=%v p2Blk=%v",
-			s.app.syncingModal, len(s.app.pendingPlatformHides), s.p1.rt.modalBlocked, s.p2.rt.modalBlocked)
+	if s.app.syncingModal || s.app.modalSync.gateDepth != 0 || s.p1.rt.modalBlocked || s.p2.rt.modalBlocked {
+		t.Fatalf("post-panic app state broken: syncing=%v gateDepth=%d p1Blk=%v p2Blk=%v",
+			s.app.syncingModal, s.app.modalSync.gateDepth, s.p1.rt.modalBlocked, s.p2.rt.modalBlocked)
 	}
 	p3Plat.onSetModalBlocked = nil
 	s.p1.Close()

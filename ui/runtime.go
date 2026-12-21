@@ -386,6 +386,8 @@ type windowRuntime struct {
 	filePanelSeq       int
 	filePanelCancels   map[int]func()
 	modalBlocked       bool
+	modalGates         modalGateFlags
+	modalSync          windowModalState
 	hiddenByParent     bool
 	closing            bool
 	unblockingForClose bool
@@ -628,6 +630,10 @@ func (w *windowRuntime) inProduceFrame() bool {
 	return w != nil && w.framePhase != frameIdle
 }
 
+func (w *windowRuntime) inFrameBuildOrCommit() bool {
+	return w != nil && (w.inProduceFrame() || w.building || w.commitPhase != phaseIdle)
+}
+
 func (w *windowRuntime) inInternalOrPreCommit() bool {
 	return w != nil && (w.framePhase == framePreCommit || w.framePhase == frameCommitting || w.commitPhaseKind() == phaseInternal)
 }
@@ -730,18 +736,33 @@ func (w *windowRuntime) finishInputDispatch(scope inputDispatchScope) {
 	}
 }
 
+func (w *windowRuntime) retainModalWorkAfterUnwind() {
+	needFallback := w.retainModalQueueOnPanic()
+	if !needFallback && w.app != nil {
+		needFallback = w.app.hasPendingHeadlessActivationOnApp()
+	}
+	if needFallback && w.app != nil && !w.app.modalSync.phaseBActive {
+		w.app.postDeferredModalFallback()
+	}
+}
+
 func (w *windowRuntime) clearDeferredSafeExitState() {
 	w.deferredInputFrame = false
-	w.pendingModalDismiss = false
 	w.pendingInputContinueQueued = false
 	w.activeDispatchAborted = false
 	w.activeCancelMask = 0
 	w.imeCommitPending = false
 	w.dropPendingInputs()
+	if !w.pendingModalDismiss || w.isClosingOrClosed() || w.hidden || w.frozenTrayPanel() || !w.isModalBlocked() {
+		w.pendingModalDismiss = false
+	}
 	if p := w.trayPanel; p != nil {
 		p.showPhase = trayShowIdle
-		p.pendingClose = nil
+		if !w.trayCloseReferencedByModalQueue(p.pendingClose) {
+			p.pendingClose = nil
+		}
 	}
+	w.retainModalWorkAfterUnwind()
 }
 
 func (w *windowRuntime) abortInputSafeExit() {
@@ -801,31 +822,64 @@ func (w *windowRuntime) drainPendingTrayCloses() {
 	}
 }
 
-func (w *windowRuntime) runInputSafeExit() {
+func (w *windowRuntime) runInputSafeExit() bool {
 	if w == nil || w.inProduceFrame() || w.building || w.commitPhase != phaseIdle ||
 		w.inputExitPhase != inputExitIdle || !w.hasPendingSafeExitWork() {
-		return
+		return false
 	}
 	w.inputExitPhase = inputExitSafeExit
 	defer w.abortInputSafeExit()
-	w.runInputSafeExitBody()
+	ran := w.runInputSafeExitBody()
 	w.finishInputSafeExit()
+	return ran
 }
 
-func (w *windowRuntime) runInputSafeExitBody() {
-	w.drainPrioritySafeExitInterrupts()
-	w.drainPendingInputsAtSafeExit()
+func (w *windowRuntime) runInputSafeExitBody() bool {
+	var scope modalBurstScope
+	if w.app != nil {
+		scope.enter(w.app)
+	}
+	completed := false
+	defer func() {
+		scope.exit(completed)
+	}()
+	enteredCapped := w.app.modalBurstCapped()
+	shouldStop := func() bool {
+		return w.app.modalBurstCapped() && (!enteredCapped || w.hasPrioritySafeExitInterrupt())
+	}
+
+	ran := w.drainPrioritySafeExitInterrupts()
+	if shouldStop() {
+		completed = true
+		return ran
+	}
+	if w.drainPendingInputsAtSafeExit(shouldStop) {
+		ran = true
+	}
+	if shouldStop() {
+		completed = true
+		return ran
+	}
 	if !w.pendingInputContinueQueued && w.inputExitPhase != inputExitReplaying {
-		w.drainPrioritySafeExitInterrupts()
+		if w.drainPrioritySafeExitInterrupts() {
+			ran = true
+		}
+		if shouldStop() {
+			completed = true
+			return ran
+		}
 	}
 	w.activeDispatchAborted = false
 	w.activeCancelMask = 0
 	if w.deferredInputFrame {
 		w.deferredInputFrame = false
+		ran = true
 		if !w.closed && !w.frozenTrayPanel() && w.needsDelayedFrameRequest() {
 			w.requestPlatformFrame()
 		}
 	}
+	completed = true
+	return ran
 }
 
 // markDirty schedules a new frame without re-rendering any view.
@@ -1012,8 +1066,11 @@ func (w *windowRuntime) abortProduceFrame(outerActive bool, outerQueueLen, outer
 	w.discardQueuedPostCommit()
 	if !w.inInputDispatch() {
 		w.clearDeferredSafeExitState()
-	} else if p := w.trayPanel; p != nil {
-		p.pendingClose = nil
+	} else {
+		if p := w.trayPanel; p != nil && !w.trayCloseReferencedByModalQueue(p.pendingClose) {
+			p.pendingClose = nil
+		}
+		w.retainModalWorkAfterUnwind()
 	}
 	w.app.maybeSchedulePendingDisplayRefresh()
 }
@@ -1435,6 +1492,8 @@ func (a *App) shutdown() {
 			w.dropPendingInputs()
 			w.clearPendingHostIMEs()
 			w.discardQueuedPostCommit()
+			w.modalGates = 0
+			w.clearModalQueue()
 			w.drainWaiters(false, true)
 			if w.onClosed != nil {
 				w.onClosed()
@@ -1447,6 +1506,8 @@ func (a *App) shutdown() {
 	a.modalWindows = 0
 	a.ownedModalFilePanels = 0
 	a.unownedModalFilePanels = 0
+	a.syncingModal = false
+	a.modalSync = appModalSyncState{}
 	a.reconcileAnimatedWakes()
 	a.clearSettled()
 	a.drainAgentSessions()
@@ -2428,7 +2489,7 @@ func (w *Window) Activate() {
 	if rt.winState.value == WindowStateMinimized {
 		rt.applyWindowState(normalizeRestorableState(rt.restoreState))
 	}
-	rt.app.activateRuntime(rt)
+	rt.app.activateHeadlessRuntime(rt)
 }
 
 // Hide hides the window without closing it: its views, state and tasks
@@ -2451,11 +2512,6 @@ func (w *Window) Hide() {
 	// hiding, then pre-order platform or headless hide completion.
 	var buf [4]pendingHideWindow
 	pending := rt.prepareHideSubtree(buf[:0])
-	if len(pending) > 0 && rt.app != nil && rt.app.syncingModal {
-		rt.app.pendingPlatformHides = append(rt.app.pendingPlatformHides, pending...)
-		rt.app.syncModalState()
-		return
-	}
 	rt.app.syncModalState()
 	for _, item := range pending {
 		item.rt.finishHidePlatform(item.hideGen)
@@ -2650,6 +2706,12 @@ func (w *windowRuntime) closeRuntime() {
 	w.clearHostFrames()
 	w.clearPendingHostIMEs()
 	w.discardQueuedPostCommit()
+	w.modalGates = 0
+	w.clearModalQueue()
+	if w.app != nil && w.app.modalSync.pendingHeadlessActivate == w {
+		w.app.modalSync.pendingHeadlessActivate = nil
+	}
+	w.pendingModalDismiss = false
 	w.hostImages, w.nextHostImages = nil, nil
 	w.hosts = nil
 	w.hostOrder = nil

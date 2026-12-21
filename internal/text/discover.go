@@ -237,7 +237,7 @@ func (fs *FontSystem) discoverSystem() {
 }
 
 func (fs *FontSystem) ensureSerif() {
-	if fs.serifDiscovered || !fs.system {
+	if fs.closed || fs.serifDiscovered || !fs.system {
 		return
 	}
 	fs.serifDiscovered = true
@@ -594,7 +594,7 @@ func platformFallbackDirs() []string {
 }
 
 func (fs *FontSystem) resolveSystemFamily(canonName string) []*faceRec {
-	if !fs.system || canonName == "" {
+	if fs.closed || !fs.system || canonName == "" {
 		return nil
 	}
 	if ent, ok := fs.sysFamilies[canonName]; ok {

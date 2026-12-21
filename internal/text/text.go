@@ -431,6 +431,7 @@ type FontSystem struct {
 
 	system           bool
 	serifDiscovered  bool
+	closed           bool   // guarded by mu; prevents use after Close
 	gen              uint64 // incremented when application fonts are registered
 	nextAppID        uint64
 	shapeCalls       uint64 // number of HarfBuzz shaping passes run by this FontSystem
@@ -552,7 +553,15 @@ func (fs *FontSystem) Close() {
 	}
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	if psPtr := fs.rasterSpecs.pages.Load(); psPtr != nil {
+	if fs.closed {
+		return
+	}
+	fs.closed = true
+	// Detach published tables before releasing native handles so concurrent
+	// lock-free readers stop observing specs prior to teardown.
+	psPtr := fs.rasterSpecs.pages.Swap(nil)
+	fs.colorTable.pages.Swap(nil)
+	if psPtr != nil {
 		for _, page := range *psPtr {
 			if page == nil {
 				continue
@@ -562,8 +571,6 @@ func (fs *FontSystem) Close() {
 			}
 		}
 	}
-	fs.rasterSpecs.pages.Store(nil)
-	fs.colorTable.pages.Store(nil)
 	for _, r := range fs.faces {
 		closeFaceRec(r)
 	}
@@ -606,8 +613,18 @@ func (fs *FontSystem) Metrics(st Style) Metrics {
 	st = st.normalize()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if fs.closed {
+		return Metrics{}
+	}
 	primary := fs.chainFor(effectiveWeight(st.Weight, st.BoldText), effectiveFamily(st), st.Italic, st.Lang).primary
-	return fs.instance(primary, float64(st.Size)/float64(st.Scale)).metrics(float64(normSize(st.Size)))
+	if fs.closed || primary == nil {
+		return Metrics{}
+	}
+	face := fs.instance(primary, float64(st.Size)/float64(st.Scale))
+	if fs.closed || face == nil {
+		return Metrics{}
+	}
+	return face.metrics(float64(normSize(st.Size)))
 }
 
 // ShapeCalls returns the number of full paragraph shaping passes performed
@@ -719,6 +736,9 @@ func (fs *FontSystem) LayoutRuns(s string, runs []Run, st Style, opt LayoutOptio
 	st, opt = st.normalize(), opt.normalize()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if fs.closed {
+		return &Paragraph{}
+	}
 	fs.runBuf = encodeRuns(fs.runBuf[:0], runs)
 	// Lookup uses a transient zero-copy view of fs.runBuf while fs.mu is held.
 	// On a miss, enc is copied to an owned string before writing either cache.
@@ -735,6 +755,9 @@ func (fs *FontSystem) LayoutRuns(s string, runs []Run, st Style, opt LayoutOptio
 func (fs *FontSystem) NextFrame() {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if fs.closed {
+		return
+	}
 	fs.shapes.advance()
 	fs.layouts.advance()
 }
@@ -746,6 +769,9 @@ func (fs *FontSystem) Layout(s string, st Style, opt LayoutOptions) *Paragraph {
 	st, opt = st.normalize(), opt.normalize()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if fs.closed {
+		return &Paragraph{}
+	}
 	// The bundled fonts have no size-dependent features, so equivalent
 	// 26.6 sizes can still share their layouts.
 	if !fs.system && len(fs.appFamilies) == 0 {
@@ -762,9 +788,18 @@ func (fs *FontSystem) Layout(s string, st Style, opt LayoutOptions) *Paragraph {
 // the ellipsis. Only cache layouts from one registration generation.
 func (fs *FontSystem) layoutMiss(key layoutKey, runs []Run) *Paragraph {
 	for {
+		if fs.closed {
+			return &Paragraph{}
+		}
 		gen := fs.gen
 		sh := fs.shapeRunsCached(key.s, runs, key.runs, key.st)
+		if fs.closed || sh == nil {
+			return &Paragraph{}
+		}
 		p := fs.layoutShaped(sh, key.st, key.opt)
+		if fs.closed {
+			return &Paragraph{}
+		}
 		if gen == fs.gen {
 			key.s = sh.src
 			fs.layouts.putSized(key, p, p.approxBytes()+len(key.runs))

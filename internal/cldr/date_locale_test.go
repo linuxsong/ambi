@@ -75,3 +75,63 @@ func TestLocaleInferredScriptAliases(t *testing.T) {
 		t.Error("pt-FR must inherit Portuguese numbers from pt-PT")
 	}
 }
+
+func TestLocaleUnderscoreAndSuffixNormalization(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"zh_CN", "zh-CN"},
+		{"en_US", "en-US"},
+		{"en_GB.UTF-8", "en-GB"},
+		{"de_DE", "de-DE"},
+		{"  fr_CA  ", "fr-CA"},
+		{"zh-Hans_CN@calendar=chinese", "zh-Hans-CN"},
+	} {
+		a, b := pair[0], pair[1]
+		if DateLocale(a) != DateLocale(b) {
+			t.Errorf("DateLocale(%q) = %v, want %v (%q)", a, DateLocale(a), DateLocale(b), b)
+		}
+		if NumberSymbols(a) != NumberSymbols(b) {
+			t.Errorf("NumberSymbols(%q) = %+v, want %+v (%q)", a, NumberSymbols(a), NumberSymbols(b), b)
+		}
+		if FirstWeekday(a) != FirstWeekday(b) || HourCycle(a) != HourCycle(b) {
+			t.Errorf("preferences(%q) = %v/%d, want %v/%d (%q)",
+				a, FirstWeekday(a), HourCycle(a), FirstWeekday(b), HourCycle(b), b)
+		}
+	}
+}
+
+func TestDateDataOutOfBounds(t *testing.T) {
+	d := DateLocale("en-US")
+	if got := DateData(len(dateProfiles) + 100).Pattern(NumericDate); got != "" {
+		t.Fatalf("out-of-range DateData Pattern = %q, want empty", got)
+	}
+	if got := DateData(len(dateProfiles) + 100).Today(); got != "" {
+		t.Fatalf("out-of-range DateData Today = %q, want empty", got)
+	}
+	if got := d.Pattern(datePatternCount); got != "" {
+		t.Fatalf("out-of-range Pattern = %q, want empty", got)
+	}
+	if got := d.FieldName(dateFieldCount); got != "" {
+		t.Fatalf("out-of-range FieldName = %q, want empty", got)
+	}
+	if got := d.EraName(NameWidth(99)); got != "" {
+		t.Fatalf("out-of-range EraName = %q, want empty", got)
+	}
+	if got := d.MonthName(0, Wide, false); got != "" {
+		t.Fatalf("month 0 = %q, want empty", got)
+	}
+	if got := d.MonthName(13, Wide, true); got != "" {
+		t.Fatalf("month 13 = %q, want empty", got)
+	}
+	if got := d.MonthName(time.January, NameWidth(99), false); got != "" {
+		t.Fatalf("out-of-range MonthName width = %q, want empty", got)
+	}
+	if got := d.WeekdayName(time.Weekday(-1), Wide, false); got != "" {
+		t.Fatalf("weekday -1 = %q, want empty", got)
+	}
+	if got := d.WeekdayName(time.Weekday(7), Short, true); got != "" {
+		t.Fatalf("weekday 7 = %q, want empty", got)
+	}
+	if got := d.WeekdayName(time.Monday, NameWidth(99), false); got != "" {
+		t.Fatalf("out-of-range WeekdayName width = %q, want empty", got)
+	}
+}

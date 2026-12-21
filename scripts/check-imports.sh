@@ -50,6 +50,55 @@ check_exact_tagged() { # go-list-tags package-pattern forbidden-exact-import-reg
   done)
   if [[ -n $out ]]; then echo "import rule violated ($msg):"; echo "$out"; fail=1; fi
 }
+list_pkgs_excluding() { # [-tags tags] [-x|-xE] pattern (propagates go list errors)
+  local tags="" match_flag="-vx" pat=""
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -tags) tags=$2; shift 2 ;;
+      -x) match_flag="-vx"; shift ;;
+      -xE) match_flag="-vxE"; shift ;;
+      *) pat=$1; shift ;;
+    esac
+  done
+  local all_pkgs
+  if [[ -n $tags ]]; then
+    all_pkgs=$(go list $list_flag -tags "$tags" ./...)
+  else
+    all_pkgs=$(go list $list_flag ./...)
+  fi
+  if [[ -z $all_pkgs ]]; then
+    echo "check-imports: go list returned no packages (tags=$tags)" >&2
+    exit 1
+  fi
+  printf '%s\n' "$all_pkgs" | grep "$match_flag" -- "$pat" || true
+}
+check_exact_except() { # package-pattern forbidden-exact-import-regex allowed-import-regex message
+  local pkgs
+  pkgs=$(existing_pkgs "$1")
+  [[ -n $pkgs ]] || return 0
+  local bad=$2 ok=$3 msg=$4
+  local out
+  out=$(go list $list_flag -f '{{.ImportPath}}:{{range .Imports}} {{.}}{{end}}' $pkgs 2>/dev/null | while read -r pkg imports; do
+    for imp in $imports; do
+      if [[ $imp =~ $bad && ! $imp =~ $ok ]]; then echo "$pkg $imp"; fi
+    done
+  done)
+  if [[ -n $out ]]; then echo "import rule violated ($msg):"; echo "$out"; fail=1; fi
+}
+only_tagged() { # go-list-tags package-pattern allowed-non-std-import-regex message
+  local tags=$1 pkgs
+  pkgs=$(existing_pkgs "$2")
+  [[ -n $pkgs ]] || return 0
+  local re="^($3)$" msg=$4
+  local out
+  out=$(go list $list_flag -tags "$tags" -f '{{.ImportPath}}:{{range .Imports}} {{.}}{{end}}' $pkgs 2>/dev/null | while read -r pkg imports; do
+    for imp in $imports; do
+      # Standard library paths have no dot in their first element.
+      if [[ ${imp%%/*} == *.* && ! $imp =~ $re ]]; then echo "$pkg $imp"; fi
+    done
+  done)
+  if [[ -n $out ]]; then echo "import rule violated ($msg):"; echo "$out"; fail=1; fi
+}
 only() { # package-pattern allowed-non-std-import-regex message
   local pkgs
   pkgs=$(existing_pkgs "$1")
@@ -163,11 +212,11 @@ for goos in darwin linux windows js android ios; do
   check ./examples/... 'github.com/linuxsong/ambi/internal' 'examples use public packages only'
   check_test_imports ./examples/... '^github\.com/linuxsong/ambi/internal(/|$)' '^github\.com/linuxsong/ambi/internal/testexcl$' 'examples tests use public packages and internal/testexcl only (D3410)'
   only ./internal/testexcl 'stdlib-only' 'testexcl uses the standard library only (D3410)'
-  outside_testexcl=$(go list $list_flag ./... | grep -vx 'github.com/linuxsong/ambi/internal/testexcl' || true)
+  outside_testexcl=$(list_pkgs_excluding -x 'github.com/linuxsong/ambi/internal/testexcl')
   check_no_dep "$outside_testexcl" '^testing$' 'non-test packages must not depend on testing'
   only ./internal/cmd/appkit-wait 'github.com/ebitengine/purego(/.*)?|github.com/linuxsong/ambi/internal/runlooptrace' 'the AppKit dispatch probe uses no ambi package but the run-loop trace (D3522, D3523)'
   only ./internal/runlooptrace 'github.com/ebitengine/purego(/.*)?' 'the run-loop trace depends on purego only (D3523)'
-  check_exact ./cmd/ambi-agent '^github\.com/linuxsong/ambi/(internal|ui|core)(/|$)' 'ambi-agent uses the agent protocol only'
+  only ./cmd/ambi-agent 'github\.com/linuxsong/ambi/agent(/.*)?' 'ambi-agent uses the agent protocol only'
   only ./cmd/ambi-bundle 'github.com/linuxsong/ambi/internal/nativedeps|golang.org/x/image(/.*)?' 'ambi-bundle uses nativedeps and image helpers only'
   if [[ $goos == darwin || $goos == linux || $goos == windows ]]; then
     only ./cmd/ambi-dependencies 'github.com/linuxsong/ambi/internal/nativedeps|golang.org/x/sys/(unix|windows)' 'ambi-dependencies desktop builds use nativedeps and OS sys primitives only'
@@ -185,34 +234,47 @@ for goos in darwin linux windows js android ios; do
   check ./internal/gpu 'github.com/linuxsong/ambi/(ui|agent|internal/(layout|platform/(darwin|x11|win32)))' 'gpu renders scenes only'
 
   # internal/corebridge: stateless stdlib-only bridge restricted to 4 callers (ADR-128 §4.2).
-  only ./internal/corebridge 'stdlib-only' 'corebridge uses the standard library only'
-  outside_corebridge=$(go list $list_flag ./... | grep -vxE 'github\.com/linuxsong/ambi/(core|dev|desktop|internal/(agentserver|corebridge))' || true)
+  only ./internal/corebridge/... 'stdlib-only' 'corebridge uses the standard library only'
+  outside_corebridge=$(list_pkgs_excluding -xE 'github\.com/linuxsong/ambi/(core|dev|desktop|internal/(agentserver|corebridge))')
   check_exact "$outside_corebridge" '^github\.com/linuxsong/ambi/internal/corebridge(/|$)' 'only core, dev, desktop and internal/agentserver may import internal/corebridge'
+  check_test_imports "$outside_corebridge" '^github\.com/linuxsong/ambi/internal/corebridge(/|$)' '^$' 'only core, dev, desktop and internal/agentserver tests may import internal/corebridge'
+  outside_corebridge_dev=$(list_pkgs_excluding -tags ambi_dev -xE 'github\.com/linuxsong/ambi/(core|dev|desktop|internal/(agentserver|corebridge))')
+  check_exact_tagged ambi_dev "$outside_corebridge_dev" '^github\.com/linuxsong/ambi/internal/corebridge(/|$)' 'only core, dev, desktop and internal/agentserver may import internal/corebridge under ambi_dev'
+  check_test_imports_tagged ambi_dev "$outside_corebridge_dev" '^github\.com/linuxsong/ambi/internal/corebridge(/|$)' '^$' 'only core, dev, desktop and internal/agentserver tests may import internal/corebridge under ambi_dev'
 
   # internal/agentserver: no core/dev imports; only dev (default) and core (-tags ambi_dev) may import it (ADR-128 §3.2).
-  only ./internal/agentserver 'github\.com/linuxsong/ambi/(agent|internal/(corebridge|layout|scene|paint|text|gpu|swrender|svg|cldr|platform|nativedeps|runlooptrace|testexcl))(/.*)?' 'agentserver uses stdlib, agent, corebridge and pure internal packages only'
-  outside_agentserver_default=$(go list $list_flag ./... | grep -vxE 'github\.com/linuxsong/ambi/(dev|internal/agentserver)' || true)
+  only ./internal/agentserver/... 'github\.com/linuxsong/ambi/(agent|internal/corebridge)(/.*)?|golang\.org/x/sys/windows' 'agentserver uses stdlib, agent, corebridge and golang.org/x/sys/windows only'
+  only_tagged ambi_dev ./internal/agentserver/... 'github\.com/linuxsong/ambi/(agent|internal/corebridge)(/.*)?|golang\.org/x/sys/windows' 'agentserver (-tags ambi_dev) uses stdlib, agent, corebridge and golang.org/x/sys/windows only'
+  outside_agentserver_default=$(list_pkgs_excluding -xE 'github\.com/linuxsong/ambi/(dev|internal/agentserver)')
   check_exact "$outside_agentserver_default" '^github\.com/linuxsong/ambi/internal/agentserver(/|$)' 'default builds outside dev must not import internal/agentserver'
-  outside_agentserver_dev=$(go list $list_flag -tags ambi_dev ./... | grep -vxE 'github\.com/linuxsong/ambi/(core|dev|internal/agentserver)' || true)
+  outside_agentserver_dev=$(list_pkgs_excluding -tags ambi_dev -xE 'github\.com/linuxsong/ambi/(core|dev|internal/agentserver)')
   check_exact_tagged ambi_dev "$outside_agentserver_dev" '^github\.com/linuxsong/ambi/internal/agentserver(/|$)' 'only core (-tags ambi_dev) and dev may import internal/agentserver'
 
   # Layer 1: core (distinguish direct imports vs transitive deps).
   # Note: do not check_no_dep encoding/json on core because log/slog in internal/gpu
   # pulls its source package; zero linked symbols are enforced via go tool nm in M1.8/M2.7.
   # Note: internal/text regexp gate is deferred until M1.1-prep-text merges into next.
-  check_exact ./core "^(net/http|regexp|flag|encoding/json|github\.com/linuxsong/ambi/internal/(cldr|agentserver)(/.*)?|github\.com/linuxsong/ambi/($layer234_re|ui)(/.*)?)$" 'core default build must not directly import net/http, regexp, flag, encoding/json, internal/cldr, internal/agentserver or upper public layers'
-  check_no_dep ./core '^(net/http|flag|github\.com/linuxsong/ambi/internal/cldr(/|$))$' 'core must not transitively depend on net/http, flag or internal/cldr'
+  check_exact ./core/... "^(net/http|regexp|flag|encoding/json|github\.com/linuxsong/ambi/internal/(cldr|agentserver)(/.*)?|github\.com/linuxsong/ambi/($layer234_re|agent|ui)(/.*)?)$" 'core default build must not directly import net/http, regexp, flag, encoding/json, internal/cldr, internal/agentserver, agent or upper public layers'
+  check_exact ./core/... '^github\.com/ebitengine/purego(/|$)' 'core must not directly import purego (platform/gpu internal packages own FFI bindings)'
+  check_no_dep ./core/... '^(net/http|flag|github\.com/linuxsong/ambi/(internal/cldr|agent)(/|$))$' 'core must not transitively depend on net/http, flag, internal/cldr or agent'
   if [[ $goos != darwin ]]; then
-    check_no_dep ./core '^regexp$' "$goos core must not transitively depend on regexp"
+    check_no_dep ./core/... '^regexp$' "$goos core must not transitively depend on regexp"
   fi
 
   # Layer 2 -> Layer 3/4 strict one-way DAG.
   check_exact './theme/... ./widgets/... ./desktop/... ./dev/... ./netimage/... ./collections/... ./chart/...' '^github\.com/linuxsong/ambi/(calendar|editor|kit|ui)(/|$)' 'layer 2 packages must not import layer 3, layer 4 or legacy ui'
   check_exact './theme/... ./widgets/... ./desktop/... ./netimage/... ./collections/... ./chart/...' '^github\.com/linuxsong/ambi/dev(/|$)' 'non-dev layer 2 packages must not import dev'
-  check_exact './theme/... ./widgets/... ./netimage/... ./collections/... ./chart/...' '^github\.com/linuxsong/ambi/desktop(/|$)' 'cross-platform layer 2 packages must not import desktop'
+  check_exact './theme/... ./widgets/... ./dev/... ./netimage/... ./collections/... ./chart/...' '^github\.com/linuxsong/ambi/desktop(/|$)' 'cross-platform layer 2 packages must not import desktop'
 
   # Layer 3 -> Layer 4 strict one-way DAG.
   check_exact './calendar/... ./editor/...' '^github\.com/linuxsong/ambi/(kit|dev|desktop|ui)(/|$)' 'layer 3 packages must not import layer 4 kit, dev, desktop or legacy ui'
+
+  # Layer 4 isolation.
+  check_exact './kit/...' '^github\.com/linuxsong/ambi/(dev|desktop|ui|internal)(/|$)' 'layer 4 kit packages must not import dev, desktop, legacy ui or internal packages'
+
+  # Upper public packages must not import ambi internals (calendar may import internal/cldr only).
+  check_exact './theme/... ./widgets/... ./netimage/... ./collections/... ./editor/... ./kit/...' '^github\.com/linuxsong/ambi/internal(/|$)' 'cross-platform upper public packages must not import ambi internals'
+  check_exact_except ./calendar/... '^github\.com/linuxsong/ambi/internal(/|$)' '^github\.com/linuxsong/ambi/internal/cldr(/|$)' 'calendar may only import internal/cldr among ambi internals'
 
   # Only calendar may import internal/cldr among public packages (ADR-128 §3.1).
   check_exact './core/... ./theme/... ./widgets/... ./desktop/... ./dev/... ./netimage/... ./collections/... ./editor/... ./chart/... ./kit/... ./agent/...' '^github\.com/linuxsong/ambi/internal/cldr(/|$)' 'only calendar may import internal/cldr among public packages'
@@ -232,29 +294,29 @@ for goos in darwin linux windows js android ios; do
   if [[ $goos == darwin && $arch == arm64 ]]; then
     only ./internal/gpu/metalnative "$gpu/webgpu|github.com/linuxsong/ambi/internal/platform|github.com/ebitengine/purego(/.*)?" 'native Metal backend depends on the device contract, surface target and purego only'
     for metal_tags in ambi_metal_native ambi_metrics,ambi_metal_native; do
-      outside_metal_no_wgpu=$(go list $list_flag -tags "$metal_tags" ./... | grep -vxE 'github.com/linuxsong/ambi/internal/(gpu/wgpunative|cmd/gpu-device-cost)' || true)
+      outside_metal_no_wgpu=$(list_pkgs_excluding -tags "$metal_tags" -xE 'github.com/linuxsong/ambi/internal/(gpu/wgpunative|cmd/gpu-device-cost)')
       check_no_dep_tagged "$metal_tags" "$outside_metal_no_wgpu" "^$gpu/wgpunative(/|$)" "$metal_tags packages outside gpu-device-cost must not depend on wgpunative"
-      check_test_imports_tagged "$metal_tags" ./core "^$gpu/wgpunative(/|$)" '^$' "$metal_tags core tests must not import wgpunative"
-      outside_metal_users=$(go list $list_flag -tags "$metal_tags" ./... | grep -vx 'github.com/linuxsong/ambi/core' || true)
+      check_test_imports_tagged "$metal_tags" ./core/... "^$gpu/wgpunative(/|$)" '^$' "$metal_tags core tests must not import wgpunative"
+      outside_metal_users=$(list_pkgs_excluding -tags "$metal_tags" -x 'github.com/linuxsong/ambi/core')
       check_tagged "$metal_tags" "$outside_metal_users" "$gpu/metalnative" "only core assembles metalnative under $metal_tags"
     done
   else
     only ./internal/gpu/metalnative "$gpu/webgpu" 'non-darwin/arm64 Metal stub depends on webgpu only'
   fi
-  outside_default_metal=$(go list $list_flag ./... | grep -vx 'github.com/linuxsong/ambi/internal/gpu/metalnative' || true)
+  outside_default_metal=$(list_pkgs_excluding -x 'github.com/linuxsong/ambi/internal/gpu/metalnative')
   check_no_dep "$outside_default_metal" "^$gpu/metalnative(/|$)" 'default build must not depend on metalnative'
-  outside_native_users=$(go list $list_flag ./... | grep -vxE 'github.com/linuxsong/ambi/(core|internal/cmd/gpu-device-cost)' || true)
+  outside_native_users=$(list_pkgs_excluding -xE 'github.com/linuxsong/ambi/(core|internal/cmd/gpu-device-cost)')
   check "$outside_native_users" "$gpu/wgpunative" 'only desktop core, the device cost tool and tests assemble the native backend'
   if [[ $goos == js || $goos == android || $goos == ios ]]; then
-    check ./core "$gpu/wgpunative|github.com/linuxsong/ambi/internal/platform/(darwin|x11|wayland|win32)|github.com/ebitengine/purego" "$goos core has no desktop backend or purego binding"
+    check ./core/... "$gpu/wgpunative|github.com/linuxsong/ambi/internal/platform/(darwin|x11|wayland|win32)|github.com/ebitengine/purego" "$goos core has no desktop backend or purego binding"
     check ./internal/text 'github.com/ebitengine/purego' "$goos text has no desktop purego binding"
     check './internal/platform/...' 'github.com/ebitengine/purego' "$goos platform packages have no desktop purego binding"
     check ./internal/inputinject 'github.com/ebitengine/purego' "$goos input injection has no desktop purego binding"
   fi
   only ./internal/inputinject 'github.com/ebitengine/purego|golang.org/x/sys/windows' 'input injection uses only system bindings'
-  outside_inject=$(go list $list_flag ./... | grep -vx 'github.com/linuxsong/ambi/internal/inputinject' || true)
+  outside_inject=$(list_pkgs_excluding -x 'github.com/linuxsong/ambi/internal/inputinject')
   check "$outside_inject" 'github.com/linuxsong/ambi/internal/inputinject' 'only tests inject system input (D1170)'
-  check_exact ./agent/... "^github\.com/linuxsong/ambi/(internal|ui|core|$layer234_re)(/|$)" 'agent protocol is standalone'
+  only ./agent/... 'stdlib-only' 'agent protocol uses the standard library only (ADR-128 §3.1)'
   only ./chart 'github.com/linuxsong/ambi/(core|chart)(/.*)?' 'chart uses the standard library, core and chart only'
   only ./chart/internal/... 'github.com/linuxsong/ambi/chart(/.*)?' 'chart internals use the standard library and chart internals only'
   check ./chart/internal/... 'github.com/linuxsong/ambi/internal' 'chart internals do not use ambi internals'

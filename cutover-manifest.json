@@ -3,13 +3,13 @@
   "baseline": {
     "tag": "archive/v0-ui",
     "commit": "9ef9ba6312b12ec758fdd73fde27d27e717b0e64",
-    "generated_at": "2026-12-21T17:38:20Z",
+    "generated_at": "2026-12-21T18:15:52Z",
     "element_count": 66,
     "exported_element_count": 50,
     "internal_element_count": 16,
     "build_go_non_nil_switch_cases": 45,
     "unmapped_count": 0,
-    "element_count_note": "archive/v0-ui/ui/ production Go files contain 66 isElement() implementers (50 exported types + 16 unexported internal wrappers). In ui/build.go line 1661 (`switch e := el.(type)`), there are 45 non-nil switch cases because multiple element types share lowering interfaces (e.g. contextLowerable, listLowerable, tableLowerable, boundTextField, frameLowerable, componentElement, forEachElement, skipElement, selectLowerable, radioGroupElement, radioItemElement, navStackLowerable, lowerable)."
+    "element_count_note": "archive/v0-ui/ui/ production Go files contain 66 isElement() implementers (50 exported types + 16 unexported internal wrappers). In ui/build.go line 1661 (`switch e := el.(type)`), there are 45 non-nil switch cases, of which 44 are active branches; `case lowerable` (ui/build.go:1850) is shadowed by earlier concrete cases for all production implementers in archive/v0-ui and is an unreachable fallback branch. Multiple element types share lowering interfaces (e.g. contextLowerable, listLowerable, tableLowerable, boundTextField, frameLowerable, componentElement, forEachElement, skipElement, selectLowerable, radioGroupElement, radioItemElement, navStackLowerable)."
   },
   "elements": [
     {
@@ -652,25 +652,25 @@
       "legacy_type": "*forEachSlot",
       "legacy_file": "ui/foreach.go:282",
       "exported": false,
-      "build_go_case": "forEachElement",
+      "build_go_case": "componentElement",
       "target_package": "ambi/core",
       "target_stage": "M1.1",
       "disposition": "REPLACED",
       "status": "PLANNED",
       "verification_tests": [],
-      "notes": "Replaced by ADR-131 logical slot identity in RenderNode.cold"
+      "notes": "Replaced by ADR-131 logical slot identity in RenderNode.cold (implements component() at ui/foreach.go:283, dispatched at ui/build.go:1876)"
     },
     {
       "legacy_type": "*skipSlot",
       "legacy_file": "ui/memo.go:131",
       "exported": false,
-      "build_go_case": "skipElement",
+      "build_go_case": "componentElement",
       "target_package": "ambi/core",
       "target_stage": "M1.1",
       "disposition": "REMOVED",
       "status": "PLANNED",
       "verification_tests": [],
-      "notes": "Removed; superseded by ADR-127 retained subtree skipping"
+      "notes": "Removed; superseded by ADR-127 retained subtree skipping (implements component() at ui/memo.go:132, dispatched at ui/build.go:1876)"
     },
     {
       "legacy_type": "*memoEl[K]",
@@ -712,13 +712,13 @@
       "legacy_type": "*fieldBinding",
       "legacy_file": "ui/text_bind.go:69",
       "exported": false,
-      "build_go_case": "boundTextField",
+      "build_go_case": "componentElement",
       "target_package": "ambi/core",
       "target_stage": "M1.5",
       "disposition": "REPLACED",
       "status": "PLANNED",
       "verification_tests": [],
-      "notes": "Replaced by ADR-129 State/ReadSource bindings on core.EditableTextSpec"
+      "notes": "Replaced by ADR-129 State/ReadSource bindings on core.EditableTextSpec (implements component() at ui/text_bind.go:70, dispatched at ui/build.go:1876)"
     },
     {
       "legacy_type": "*resolvedFieldEl",
@@ -965,7 +965,9 @@
     {
       "id": "ADR-122-2-table-macos-sort",
       "title": "Remove Table macOS AccessKit sort downgrade workaround writing attrs.valueText",
-      "legacy_ref": "ui/table_columns.go:741-744 (cited in ADR-122 stage 2)",
+      "legacy_ref": "ui/table_columns.go:765-768 (lines 741-744 are the column resize drag handle)",
+      "source_work_order": "ADR-122-2",
+      "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/widgets",
       "target_stage": "M2.3",
       "status": "PLANNED",
@@ -975,6 +977,8 @@
       "id": "D4260-P0-B-C2-pixel-scroll",
       "title": "Physical-pixel integer-domain scroll alignment (plainScroller scrollShiftPhys, drop 1e-4 / ±1 ULP magic)",
       "legacy_ref": "D4260 P0-B/C2",
+      "source_work_order": "D4260-P0-B-C2",
+      "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/core",
       "target_stage": "M1.4",
       "status": "PLANNED",
@@ -982,26 +986,21 @@
     },
     {
       "id": "clipboard-owned-files-fd-leak",
-      "title": "Prevent FD leak on clipboard owned FileHandle lifecycle (replace/clear/shutdown close)",
-      "legacy_ref": "D4421 class-C legacy defect item; audit ui/clipboard.go and ui/data_package.go:90",
+      "title": "Prevent FD leak on clipboard owned FileHandle lifecycle across cancel, late callbacks, and delivery failures without closing borrowed handles (ADR-129 §6.1)",
+      "legacy_ref": "D4421 class-C legacy defect item; ui/clipboard.go and ui/data_package.go:90 (DataPackage.Close)",
+      "source_work_order": "D4421-clipboard-owned-files",
+      "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/core",
       "target_stage": "M1.6",
       "status": "PLANNED",
       "verification_tests": []
     },
     {
-      "id": "zero-prod-reflect-deepequal",
-      "title": "Zero reflect.DeepEqual in production code (archive/v0-ui had 10 calls in ui/incremental_verify.go)",
-      "legacy_ref": "ui/incremental_verify.go:901-1080",
-      "target_package": "ambi/core",
-      "target_stage": "M2.3",
-      "status": "PLANNED",
-      "verification_tests": []
-    },
-    {
       "id": "key-slash-escaping",
-      "title": "Support '/' in Key with '%2F' segment escaping via EscapePathSegment/JoinPath",
-      "legacy_ref": "ADR-129 / D4421",
+      "title": "Support '/' in Key with '%2F' / '%25' minimal reversible segment escaping via EscapePathSegment/JoinPath",
+      "legacy_ref": "D4420 G8 / ADR-129 (legacy A16)",
+      "source_work_order": "ADR-129-A16",
+      "disposition": "SUPERSEDED_BY_NEW_ARCH",
       "target_package": "ambi/core",
       "target_stage": "M1.5",
       "status": "PLANNED",
@@ -1010,18 +1009,11 @@
     {
       "id": "ADR-099-7-offset-purification",
       "title": "Purify the 7 text-edit offset invariants in EditableText",
-      "legacy_ref": "ADR-099 / D4421",
+      "legacy_ref": "ADR-099 / D4420 G1 / D4421",
+      "source_work_order": "ADR-099",
+      "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/core",
       "target_stage": "M1.5",
-      "status": "PLANNED",
-      "verification_tests": []
-    },
-    {
-      "id": "pointer-left-fix",
-      "title": "Fix pointerLeft leave-handler ordering and stale path handling",
-      "legacy_ref": "ui/pointer.go:75, ui/input.go:612",
-      "target_package": "ambi/core",
-      "target_stage": "M1.3",
       "status": "PLANNED",
       "verification_tests": []
     },
@@ -1029,8 +1021,318 @@
       "id": "ADR-085-0B-unified-pointer",
       "title": "Adopt ADR-085 0B unified pointer events, local coordinates, and PointerCapture",
       "legacy_ref": "ADR-085 0B / D4421",
+      "source_work_order": "ADR-085-0B",
+      "disposition": "SUPERSEDED_BY_NEW_ARCH",
       "target_package": "ambi/core",
       "target_stage": "M1.3",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO1-A1-sync-callback-liveness-and-pointerLeft",
+      "title": "Sync callback liveness checks & defers: openContextMenu menuByKey defer + post-dismiss liveness, activate, submitField, and pointerLeft fix",
+      "legacy_ref": "REV-008 §3.2 item 6; ui/pointer.go:75, ui/input.go:612",
+      "source_work_order": "work-order-1",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/core",
+      "target_stage": "M1.3",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO1-A2-key-isolation",
+      "title": "A2 key/identity isolation across siblings, scopes, and dynamic lists (superseded by ADR-129/131 logical Slot + ScopeID + NodeID)",
+      "legacy_ref": "TODO.md P1-1 work-order-1 A2",
+      "source_work_order": "work-order-1",
+      "disposition": "SUPERSEDED_BY_NEW_ARCH",
+      "target_package": "ambi/core",
+      "target_stage": "M1.1",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO3-R8-P0-01-retireDeactivate",
+      "title": "retireDeactivate must retire all pointer/drag/scrollbar/host captures atomically (Stage 1 clear, Stage 2 frozen DragEnd/Leave)",
+      "legacy_ref": "ui/interaction.go:1386-1391, ui/frame_stability_stage3_test.go:270",
+      "source_work_order": "work-order-3",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/core",
+      "target_stage": "M1.3",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO3-R8-P0-02-overflowPendingInputs-cancelPointerButton",
+      "title": "overflowPendingInputs and cancelPointerButton must not synchronously invoke OnError or outbound frame requests during protected phases; preserve ExternalDragLeave and clear composing/downButtons",
+      "legacy_ref": "ui/input_queue.go:417-469",
+      "source_work_order": "work-order-3",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/core",
+      "target_stage": "M1.3",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO3-R8-P0-03-externalDragLeave-closing-guard",
+      "title": "externalDragLeave must not bypass closing/busy guards to run markDirty or user OnExternalDragOver callbacks during window teardown",
+      "legacy_ref": "ui/external_dnd.go:220-241",
+      "source_work_order": "work-order-3",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/desktop",
+      "target_stage": "M2.4",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO3-R8-P0-04-canPaintFrame-motion-guard",
+      "title": "canPaintFrame() must gate on len(f.motion) == 0 so hover/color transitions cannot clobber active Enter/AnimateLayout or delayed motion",
+      "legacy_ref": "ui/repaint.go:61-69,113,116; ui/animation.go:1936-1944",
+      "source_work_order": "work-order-3",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/core",
+      "target_stage": "M1.4",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO6-R8-P0-08-slider-nan-sanitize",
+      "title": "Sanitize NaN/±Inf in Slider and RangeSlider min/max/value so FlexGrow never aborts frame layout",
+      "legacy_ref": "ui/controls.go:619-624,746-763; ui/rangeslider.go:115-119,290-296",
+      "source_work_order": "work-order-6",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/widgets",
+      "target_stage": "M2.2",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO6-R8-P0-09-rowHeights-atStart",
+      "title": "Add lower-bound rowHeights.atStart(y) so >=3 temporary zero-height rows are not permanently skipped past viewport start",
+      "legacy_ref": "ui/listrows.go:228-238,446-457; ui/build.go:2524-2529",
+      "source_work_order": "work-order-6",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/core",
+      "target_stage": "M1.4",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO6-P1-collection-widgets-state",
+      "title": "Retire Table/Select/Combobox/List collection bugs (uncontrolled resize/Combobox Enter/Select Observed markDirty, Searchable scroll reset, live resolveTableRow, resolveFastColumns key, Clearable/Hidden popup cleanup, Sections ModelNotifier isolation, keyboard resize/autoPopupMinWidth, List Down+Enter/deleted cursor O(N))",
+      "legacy_ref": "REV-008 §3.5 items 1-10 (ui/table_columns.go, ui/select.go, ui/combobox.go, ui/widgets.go, ui/selection.go)",
+      "source_work_order": "work-order-6",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/widgets",
+      "target_stage": "M2.3",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO9-R9-P0-05-threaded-shutdown-timeout",
+      "title": "Unify sync/async threadedRenderExecutor shutdown timeout state machine, deliver onDone after closeGlyphRasterizer, close e.signal idempotently, and mark abandoned on timeout",
+      "legacy_ref": "ui/render_threaded.go:916-957,1010-1012,1295,1939-1967; ui/lifecycle.go:108-117",
+      "source_work_order": "work-order-9",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/core",
+      "target_stage": "M1.7",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO9-R9-P0-06-isDroppedSlotTrulyRemoved",
+      "title": "Single shared isDroppedSlotTrulyRemoved predicate for inheritSourceImages and inheritVectorIcons (prevent canceling live icons after keepView/place copy)",
+      "legacy_ref": "ui/vector_icon_subscriptions.go:105-150",
+      "source_work_order": "work-order-9",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/core",
+      "target_stage": "M1.6",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO9-R9-P0-07-paint-binding-typed-nil",
+      "title": "Eliminate typed-nil Source[T] dereference panic in all 5 remaining bind* paint bindings (bindBg, bindBorderColor, bindTextColor, bindScaleEffect, bindRotationEffect)",
+      "legacy_ref": "ui/paint_binding.go:139-209,481-500; FOLLOWUPS #93 item 1",
+      "source_work_order": "work-order-9",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/core",
+      "target_stage": "M1.1",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO9-P1-snapshotVectorIcon-idleProbe-cancelHostFrame",
+      "title": "Move snapshotVectorIcon handle registration to commit phase, skip Hidden nodes, make idleProbe first-present trigger single-shot under lock, and ensure end(false)/cancelHostFrame on rejected or superseded render submissions",
+      "legacy_ref": "REV-009 §3.4 items 1-4 (ui/vector_icon_subscriptions.go, ui/vector_icon_loader.go, ui/idle_probe_on.go, ui/render_threaded.go, ui/render_executor.go)",
+      "source_work_order": "work-order-9",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/core",
+      "target_stage": "M1.7",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO10-R9-P0-01-buildForEachUncached-subscribe",
+      "title": "Eliminate missing ModelNotifier structural/row-key subscriptions in overlay uncached ForEach builds (superseded by ADR-129/131 unified signal tracking)",
+      "legacy_ref": "ui/foreach.go:1014-1100",
+      "source_work_order": "work-order-10",
+      "disposition": "SUPERSEDED_BY_NEW_ARCH",
+      "target_package": "ambi/core",
+      "target_stage": "M1.1",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO10-R9-P0-02-tray-inbound-close-internal",
+      "title": "Platform inbound callbacks must invoke internal TrayPanel close helper rather than public Tray.ClosePanel() guarded by checkCanMutateLifecycle",
+      "legacy_ref": "ui/platform_handler.go:499-503; ui/tray.go:360,392,410; ui/tray_panel.go:227-238",
+      "source_work_order": "work-order-10",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/desktop",
+      "target_stage": "M2.4",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO10-R9-P0-03-webview-hostAlive",
+      "title": "Centralize w.hostAlive(st) check after every reentrant outbound/user callback in WebView dialog/popup/navigation handlers and reply cancel if blocked",
+      "legacy_ref": "ui/webview_dialog.go:107-131; ui/webview_popup.go:60-117; ui/webview.go:1781-1788,1818-1827",
+      "source_work_order": "work-order-10",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/core",
+      "target_stage": "M1.8",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO10-R9-P0-04-tray-panel-webdialog-popup",
+      "title": "Share window hide/show host convergence helper so TrayPanel hides/reopens coordinate WebView WebDialog cards and pending popups cleanly",
+      "legacy_ref": "ui/tray_panel.go:904-948,1037-1085,1163-1198",
+      "source_work_order": "work-order-10",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/desktop",
+      "target_stage": "M2.4",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO10-P1-enterUIThread-adapter",
+      "title": "Wrap all cross-platform async service callbacks and AccessibilityPublicationChanged through a unified enterUIThread/leaveUIThread adapter",
+      "legacy_ref": "REV-009 §3.3 item 1 (ui/clipboard.go:207, ui/notification.go:250,276, ui/permission.go:34,65, ui/shell.go:58,76,94,115,285, ui/webview_screenshot.go:89, ui/platform_handler.go:24-31)",
+      "source_work_order": "work-order-10",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/core",
+      "target_stage": "M1.6",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO12-R10-P0-07-agentSession-once-replayable",
+      "title": "Track replayable bool in agentSession.once so pre-flight transient 'window is busy' rejections never poison idempotent RequestID replay cache",
+      "legacy_ref": "ui/agentserver.go:912-914,934-937",
+      "source_work_order": "work-order-12",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "internal/agentserver",
+      "target_stage": "M2.1",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO12-R10-P0-08-agent-applyNodeValue-invoke-liveness",
+      "title": "Recheck w.closed/w.presented==nil and modal scope after sync dismissFrom/edit.set in applyNodeValue and agentSession.invoke",
+      "legacy_ref": "ui/agentserver.go:1314-1365,1441-1446",
+      "source_work_order": "work-order-12",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "internal/agentserver",
+      "target_stage": "M2.1",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO12-R10-P0-09-readonly-colorpicker-slider-nil",
+      "title": "Guard sp.set != nil && !semReadOnly in AX increment/decrement and drop half-initialized read-only sliderSpec on ColorPicker",
+      "legacy_ref": "ui/color_picker.go:875-892; ui/platform_handler.go:717-733",
+      "source_work_order": "work-order-12",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/widgets",
+      "target_stage": "M2.3",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO12-R10-P0-10-builtin-text-menu-liveness",
+      "title": "Guard builtin text context menu action and focus/select-all handlers against closing/modal-blocked/nil presented tree after sync callbacks",
+      "legacy_ref": "ui/textmenu.go:38-55,166-182,388-402; ui/textedit.go:1157",
+      "source_work_order": "work-order-12",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/core",
+      "target_stage": "M1.5",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO12-R10-P0-11-completion-request-go-nil",
+      "title": "Reject r==nil, r.w==nil, and work==nil on the UI thread in CompletionRequest.Show/Go before spawning background goroutine",
+      "legacy_ref": "ui/editor_complete.go:161-176; ui/task.go:56",
+      "source_work_order": "work-order-12",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/editor",
+      "target_stage": "M2.5",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO12-R10-P0-12-calendar-bounded-scan",
+      "title": "Bound calendarEntryDay (e.g. 400-day cap) and early-stop RangeCalendar contiguousRange/allowsRange by MaxSpan before per-day loops (includes ADR-125)",
+      "legacy_ref": "ui/calendar.go:138-155; ui/range_calendar.go:335-370,732; ui/date_range_field.go:167-186",
+      "source_work_order": "work-order-12",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/calendar",
+      "target_stage": "M2.5",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO12-date-integer-stepping",
+      "title": "Verify integer-domain calendar day stepping without unbounded per-day drift in Date.AddDays/stepDay",
+      "legacy_ref": "ui/date.go:92-176",
+      "source_work_order": "work-order-12",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/calendar",
+      "target_stage": "M2.5",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO12-P1-elevation-style-theme-sanitize",
+      "title": "Sanitize NaN/±Inf in Style border/shadow/motion and Theme values (incl. font size fallback) and keep Elevation ink bounds synced when Background crosses luminance threshold",
+      "legacy_ref": "REV-010 §3.5 items 1-3 (ui/elevation.go:133-313, ui/repaint.go:49-59, ui/style.go:1232-1283,1662-1697, ui/with_theme.go:34-92,413)",
+      "source_work_order": "work-order-12",
+      "disposition": "FIX_ON_REBUILD",
+      "target_package": "ambi/core",
+      "target_stage": "M1.1",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "WO13-incremental-verify-slider-and-graph",
+      "title": "Fix Slider drag callback equality (compare value fields + fn==nil, never reflect.ValueOf(fn).Pointer()) and prevent object-graph traversal into *App/*ImageData/historyRef in incremental verification oracle",
+      "legacy_ref": "ui/incremental_verify.go:634-672,873,960-1001; FOLLOWUPS #93 item 2",
+      "source_work_order": "work-order-13",
+      "disposition": "SUPERSEDED_BY_NEW_ARCH",
+      "target_package": "ambi/core",
+      "target_stage": "M1.2",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "id": "zero-prod-reflect-deepequal",
+      "title": "Zero reflect.DeepEqual in production code (archive/v0-ui had 13 calls in ui/incremental_verify.go)",
+      "legacy_ref": "ui/incremental_verify.go lines 901, 988, 989 (x2), 990 (x2), 998, 1027, 1052, 1059, 1066, 1073, 1080; FOLLOWUPS #93",
+      "source_work_order": "work-order-13",
+      "disposition": "SUPERSEDED_BY_NEW_ARCH",
+      "target_package": "ambi/core",
+      "target_stage": "M2.3",
       "status": "PLANNED",
       "verification_tests": []
     }
@@ -1071,6 +1373,17 @@
     },
     {
       "name": "OpenFiles",
+      "category": "cross_platform_service",
+      "legacy_files": [
+        "ui/app.go"
+      ],
+      "target_package": "ambi/core",
+      "target_stage": "M1.6",
+      "status": "PLANNED",
+      "verification_tests": []
+    },
+    {
+      "name": "SaveFile",
       "category": "cross_platform_service",
       "legacy_files": [
         "ui/app.go"

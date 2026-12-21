@@ -141,7 +141,7 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 		fi
 		pass1_pkgs=()
 		while IFS= read -r pkg; do
-			[[ -n $pkg && $pkg != "github.com/linuxsong/ambi/ui" && $pkg != "github.com/linuxsong/ambi/core" ]] && pass1_pkgs[${#pass1_pkgs[@]}]=$pkg
+			[[ -n $pkg && $pkg != "github.com/linuxsong/ambi/ui" ]] && pass1_pkgs[${#pass1_pkgs[@]}]=$pkg
 		done < <(go list ./...)
 		if [[ ${#pass1_pkgs[@]} -eq 0 ]]; then
 			echo "check.sh: AMBI_CHECK_SKIP_UI_RACE left no packages for pass1" >&2

@@ -1610,11 +1610,6 @@ func TestDefaultBenchGroupsValidation(t *testing.T) {
 	}
 
 	for _, g := range DefaultBenchGroups {
-		pkgDir := filepath.Join(repoRoot, filepath.FromSlash(g.Package))
-		if _, err := os.Stat(pkgDir); errors.Is(err, os.ErrNotExist) &&
-			(g.Package == "ui" || g.Package == "chart" || g.Package == "internal/loads" || strings.HasPrefix(g.Package, "internal/loads/")) {
-			continue
-		}
 		if seen[g.Name] {
 			t.Errorf("duplicate bench group %q", g.Name)
 		}
@@ -1625,16 +1620,22 @@ func TestDefaultBenchGroupsValidation(t *testing.T) {
 			t.Errorf("group %s invalid regex %q: %v", g.Name, g.BenchRegex, err)
 			continue
 		}
-		names := loadPkgBenchs(g.Package)
-		matched := false
-		for _, bn := range names {
-			if re.MatchString(bn) {
-				matched = true
-				break
+		pkgDir := filepath.Join(repoRoot, filepath.FromSlash(g.Package))
+		if _, err := os.Stat(pkgDir); errors.Is(err, os.ErrNotExist) &&
+			(g.Package == "ui" || g.Package == "chart" || g.Package == "internal/loads" || strings.HasPrefix(g.Package, "internal/loads/")) {
+			t.Logf("skipping benchmark source scan for missing %s during next transition", g.Package)
+		} else {
+			names := loadPkgBenchs(g.Package)
+			matched := false
+			for _, bn := range names {
+				if re.MatchString(bn) {
+					matched = true
+					break
+				}
 			}
-		}
-		if !matched {
-			t.Errorf("bench group %s (%s) matched 0 benchmarks in %s", g.Name, g.BenchRegex, g.Package)
+			if !matched {
+				t.Errorf("bench group %s (%s) matched 0 benchmarks in %s", g.Name, g.BenchRegex, g.Package)
+			}
 		}
 		if g.Name == "date" {
 			for _, want := range []string{"BenchmarkDateControls", "BenchmarkRangeCalendarFlip"} {

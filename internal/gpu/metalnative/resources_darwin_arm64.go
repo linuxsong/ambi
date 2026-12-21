@@ -124,13 +124,25 @@ func (d *Device) CreateTexture(desc webgpu.TextureDescriptor) webgpu.Texture {
 	}))
 }
 
+func (d *Device) lookupLiveTextureLocked(id webgpu.Texture, op string) (*textureRes, bool) {
+	tex, ok := lookup[*textureRes](d, uint64(id), op)
+	if !ok {
+		return nil, false
+	}
+	if tex.mtlTex == 0 {
+		d.failValidation("%s texture %d is no longer available", op, id)
+		return nil, false
+	}
+	return tex, true
+}
+
 func (d *Device) CreateTextureView(texture webgpu.Texture) webgpu.TextureView {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.unusableLocked() {
 		return 0
 	}
-	tex, ok := lookup[*textureRes](d, uint64(texture), "CreateTextureView")
+	tex, ok := d.lookupLiveTextureLocked(texture, "CreateTextureView")
 	if !ok {
 		return 0
 	}

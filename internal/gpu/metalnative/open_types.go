@@ -42,6 +42,10 @@ type OpenOptions struct {
 	// Values <= 1 normalize to single-slot mode; values above the backend
 	// limit clamp to the supported upper bound.
 	MaxInFlight int
+	// SuppressDiagnosticPrint disables the automatic AMBI_GPU_INFO=1 stderr
+	// report inside OpenWithOptions so callers that print an enriched report
+	// avoid duplicate output.
+	SuppressDiagnosticPrint bool
 }
 
 func normalizeMaxInFlight(n int) int {
@@ -243,8 +247,8 @@ func (r *OpenReport) FormatDiagnosticReport(windowBackend string, environ []stri
 	return b.String()
 }
 
-func emitDiagnosticReport(rep *OpenReport) {
-	if os.Getenv(InfoEnv) == "1" && rep != nil {
+func emitDiagnosticReport(rep *OpenReport, suppress bool) {
+	if !suppress && os.Getenv(InfoEnv) == "1" && rep != nil {
 		_, _ = fmt.Fprint(os.Stderr, rep.FormatDiagnosticReport("offscreen", os.Environ()))
 	}
 }

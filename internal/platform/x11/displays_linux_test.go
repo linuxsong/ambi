@@ -43,7 +43,8 @@ func newMockX11DisplayPlatform(winX *int32, winY *int32, getMonitorsCalls *int) 
 			*dx, *dy, *child = *winX, *winY, 0
 			return 1
 		},
-		free: func(unsafe.Pointer) int32 { return 0 },
+		setWMNormalHints: func(uintptr, uint64, *xSizeHints) {},
+		free:             func(unsafe.Pointer) int32 { return 0 },
 	}
 	p := &plat{
 		x:       api,
@@ -59,6 +60,7 @@ func newMockX11DisplayPlatform(winX *int32, winY *int32, getMonitorsCalls *int) 
 				}
 				return nil
 			},
+			freeMonitors: func(*xrrMonitorInfo) {},
 		},
 		crtcsValid: true,
 		crtcs: []crtcRate{

@@ -207,6 +207,7 @@ func (w *windowRuntime) considerState(id string, st *elemState, gen uint64) {
 			w.clearCommittedStyleWatch(st, 0)
 		}
 		delete(w.states, id)
+		delete(w.sizeOwners, id)
 	}
 }
 
@@ -280,6 +281,7 @@ func (w *windowRuntime) scanLiveness(gen uint64) {
 				w.clearCommittedStyleWatch(st, 0)
 			}
 			delete(w.states, id)
+			delete(w.sizeOwners, id)
 		}
 	}
 }

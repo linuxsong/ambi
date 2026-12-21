@@ -175,3 +175,51 @@ func TestSizeChangeNeedsID(t *testing.T) {
 		t.Fatalf("errors %v", errs)
 	}
 }
+
+func TestSizeChangeCrossViewSameIDSameSize(t *testing.T) {
+	var fitA, fitB Size
+	var callsA, callsB int
+	viewA := newView(func(cx *Cx) Element {
+		return Div().ID("shared").Width(200).Height(120).
+			OnSizeChange(func(_ *Cx, s Size) { callsA++; fitA = s }).
+			Child(Div().ID("inner").Width(fitA.Width / 2).Height(10))
+	})
+	viewB := newView(func(cx *Cx) Element {
+		return Div().ID("shared").Width(200).Height(120).
+			OnSizeChange(func(_ *Cx, s Size) { callsB++; fitB = s }).
+			Child(Div().ID("inner").Width(fitB.Width / 4).Height(10))
+	})
+	showB := false
+	root := newView(func(cx *Cx) Element {
+		if showB {
+			return Div().ID("root").Child(Embed(viewB))
+		}
+		return Div().ID("root").Child(Embed(viewA))
+	})
+	h := NewHeadless(root, HeadlessOptions{Width: 300, Height: 200, verifyIncremental: true})
+	t.Cleanup(h.Close)
+	noErrors(t, h)
+	if callsA != 1 || callsB != 0 || fitA != (Size{200, 120}) {
+		t.Fatalf("initial: callsA=%d callsB=%d fitA=%+v", callsA, callsB, fitA)
+	}
+	if b, _ := h.bounds("root/shared/inner"); b.Width != 100 {
+		t.Fatalf("initial inner width = %v, want 100", b.Width)
+	}
+
+	// Replace viewA with viewB using the same element ID and size without an empty gap frame.
+	update(h, root, func() { showB = true })
+	noErrors(t, h)
+	if callsB != 1 || fitB != (Size{200, 120}) {
+		t.Fatalf("after swap: callsB=%d fitB=%+v, want 1 report with 200x120", callsB, fitB)
+	}
+	if b, _ := h.bounds("root/shared/inner"); b.Width != 50 {
+		t.Fatalf("after swap inner width = %v, want 50 on same frame", b.Width)
+	}
+	// Closing clears sizeOwners so retained references cannot leak.
+	h.do(func() { h.w.closeRuntime() })
+	h.do(func() {
+		if h.w.sizeOwners != nil {
+			t.Fatalf("closeRuntime left sizeOwners non-nil: %v", h.w.sizeOwners)
+		}
+	})
+}

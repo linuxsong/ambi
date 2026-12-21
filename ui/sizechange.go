@@ -57,7 +57,11 @@ func (o *sizeObserver) changed(last *elemState, size Size) bool {
 // build calls it after layout.
 func (w *windowRuntime) sizeChanged(watchers []*node) bool {
 	for _, n := range watchers {
-		if n.observer.size.changed(w.states[n.id], n.localSize(w.scale)) {
+		o := n.observer.size
+		if o.differs == nil && w.sizeOwners[n.id] != n.owner {
+			return true
+		}
+		if o.changed(w.states[n.id], n.localSize(w.scale)) {
 			return true
 		}
 	}
@@ -127,10 +131,19 @@ func (w *windowRuntime) reportSizesTo(watchers []*node, deferNotify bool) {
 			continue
 		}
 		st := w.state(n.id)
-		if !o.changed(st, size) {
+		ownerChanged := w.sizeOwners[n.id] != n.owner
+		if !ownerChanged && !o.changed(st, size) {
 			continue
 		}
 		st.size, st.sizeSeen = size, true
+		if n.owner == nil {
+			delete(w.sizeOwners, n.id)
+		} else {
+			if w.sizeOwners == nil {
+				w.sizeOwners = map[string]View{}
+			}
+			w.sizeOwners[n.id] = n.owner
+		}
 		if deferNotify {
 			w.postCommit = append(w.postCommit, postCommitEvent{
 				kind:   postCommitSizeChange,

@@ -1326,17 +1326,23 @@ func TestPieSafetyAndTouchSelection(t *testing.T) {
 						g := c.view.geom
 						lx := g.cx + (g.inner+g.outer)/2
 						ly := g.cy
+						// White-box nil-geometry guard must not mutate ax/ay.
+						c.view.ax, c.view.ay = 7, 9
+						if c.view.pointer(nil, 42, 43) || c.view.ax != 7 || c.view.ay != 9 {
+							probeErr = "pointer(nil) mutated state when not hovering"
+							return
+						}
 						// White-box touch path with no prior PointerMove.
 						c.view.hovering, c.view.hoverIdx = false, -1
-						c.view.drag(cx, c.view.m, ref, ui.DragEvent{Phase: ui.DragStart, LocalX: lx, LocalY: ly})
+						c.view.drag(cx, c.view.m, ref, c.view.geom, ui.DragEvent{Phase: ui.DragStart, LocalX: lx, LocalY: ly})
 						if !c.view.hovering || c.view.hoverIdx != 0 {
 							probeErr = "DragStart did not select slice A"
 							return
 						}
-						c.view.drag(cx, c.view.m, ref, ui.DragEvent{Phase: ui.DragEnd, LocalX: lx, LocalY: ly})
+						c.view.drag(cx, c.view.m, ref, c.view.geom, ui.DragEvent{Phase: ui.DragEnd, LocalX: lx, LocalY: ly})
 						// Touch inside the donut hole must clear hover without firing OnClick.
-						c.view.drag(cx, c.view.m, ref, ui.DragEvent{Phase: ui.DragStart, LocalX: g.cx, LocalY: g.cy})
-						c.view.drag(cx, c.view.m, ref, ui.DragEvent{Phase: ui.DragEnd, LocalX: g.cx, LocalY: g.cy})
+						c.view.drag(cx, c.view.m, ref, c.view.geom, ui.DragEvent{Phase: ui.DragStart, LocalX: g.cx, LocalY: g.cy})
+						c.view.drag(cx, c.view.m, ref, c.view.geom, ui.DragEvent{Phase: ui.DragEnd, LocalX: g.cx, LocalY: g.cy})
 						if c.view.hovering {
 							probeErr = "hole DragStart/DragEnd left hovering true"
 						}
@@ -1382,4 +1388,155 @@ func TestPieSafetyAndTouchSelection(t *testing.T) {
 			t.Fatalf("white-box touch clicked = %v, want [A]", clicked)
 		}
 	})
+}
+
+func TestPieKeyboardHighlightResize(t *testing.T) {
+	var c *PieChart
+	w, _ := headless(t, func() ui.Element {
+		c = Pie("resize-pie", Slice("A", 50), Slice("B", 50)).Height(200)
+		return c
+	}, 400, 220)
+	w.Focus("root/resize-pie")
+	w.Press("right")
+	tip1 := w.Find("root/resize-pie/plot/tip")
+	if tip1 == nil || !strings.Contains(tipText(tip1), "A") {
+		t.Fatalf("initial keyboard tooltip missing: %v", tip1)
+	}
+	b1 := tip1.Bounds
+	w.Resize(160, 220, 1)
+	if errs := w.Errors(); len(errs) != 0 {
+		t.Fatalf("resize errors: %v", errs)
+	}
+	tip2 := w.Find("root/resize-pie/plot/tip")
+	if tip2 == nil || !strings.Contains(tipText(tip2), "A") {
+		t.Fatalf("resized keyboard tooltip missing: %v", tip2)
+	}
+	if tip2.Bounds == b1 {
+		t.Fatalf("keyboard tooltip did not follow resized plot bounds: before=%v after=%v", b1, tip2.Bounds)
+	}
+	if c.view.geom == nil {
+		t.Fatal("expected measured geometry after resize")
+	}
+}
+
+func TestPieKeyboardHighlightRebuildHeightTitle(t *testing.T) {
+	height := float32(180)
+	title := "Initial"
+	sliceA := 30.0
+	var c *PieChart
+	w, h := headless(t, func() ui.Element {
+		c = Pie("rebuild-pie", Slice("A", sliceA), Slice("B", 70)).Height(height).Title(title)
+		return c
+	}, 400, 340)
+	w.Focus("root/rebuild-pie")
+	w.Press("right")
+	tip1 := w.Find("root/rebuild-pie/plot/tip")
+	if tip1 == nil || !strings.Contains(tipText(tip1), "30%") {
+		t.Fatalf("initial tooltip = %v, want 30%%", tip1)
+	}
+	b1 := tip1.Bounds
+	w.Run(func(app *ui.App) {
+		height = 280
+		title = "Updated"
+		sliceA = 80
+		h.renders = 0
+		app.SetTheme(ui.LightTheme())
+	})
+	if errs := w.Errors(); len(errs) != 0 {
+		t.Fatalf("rebuild errors: %v", errs)
+	}
+	if got := w.Find("root/rebuild-pie").Label; got != "Updated" {
+		t.Fatalf("label = %q, want Updated (must not fall back to stale shown frame)", got)
+	}
+	tip2 := w.Find("root/rebuild-pie/plot/tip")
+	if tip2 == nil || !strings.Contains(tipText(tip2), "80") {
+		t.Fatalf("updated tooltip = %v, want new slice data", tip2)
+	}
+	if tip2.Bounds == b1 {
+		t.Fatalf("tooltip did not update for new Height: before=%v after=%v", b1, tip2.Bounds)
+	}
+	if c.view.geom == nil || c.view.geom.h != 280-24-6 {
+		t.Logf("measured geom after height change: %+v", c.view.geom)
+	}
+}
+
+func TestPiePass0SizeChangeRollbackRecover(t *testing.T) {
+	fail := false
+	height := float32(200)
+	var c *PieChart
+	w, _ := headless(t, func() ui.Element {
+		c = Pie("rb-pie", Slice("A", 40), Slice("B", 60)).Height(height)
+		root := ui.Div().ID("wrap").Column().Width(400).Height(320).Child(c)
+		if fail {
+			root.Child(ui.Fail(errors.New("sibling failure")))
+		}
+		return root
+	}, 400, 320)
+	w.Focus("root/wrap/rb-pie")
+	w.Press("right")
+	if tip := w.Find("root/wrap/rb-pie/plot/tip"); tip == nil {
+		t.Fatal("expected initial keyboard tooltip")
+	}
+	w.Run(func(app *ui.App) {
+		height = 260
+		fail = true
+		app.SetTheme(ui.LightTheme())
+	})
+	if len(w.Errors()) == 0 {
+		t.Fatal("expected sibling build failure")
+	}
+	// Recover cleanly without split-brain plotSize or tooltip state.
+	w.Run(func(app *ui.App) {
+		fail = false
+		app.SetTheme(ui.LightTheme())
+	})
+	w.Resize(200, 320, 1)
+	tip := w.Find("root/wrap/rb-pie/plot/tip")
+	if tip == nil || !strings.Contains(tipText(tip), "A") {
+		t.Fatalf("tooltip missing after rollback recovery: %v", tip)
+	}
+	if c.view.geom == nil {
+		t.Fatal("expected measured geometry after recovery")
+	}
+}
+
+type pieTabView struct {
+	id     string
+	slices []*PieSlice
+	chart  *PieChart
+}
+
+func (v *pieTabView) Render(*ui.Cx) ui.Element {
+	v.chart = Pie(v.id, v.slices...).Height(200)
+	return v.chart
+}
+
+func TestPieCrossViewSameIDSameSizeReplace(t *testing.T) {
+	tabA := &pieTabView{id: "shared-pie", slices: []*PieSlice{Slice("Alpha", 50), Slice("Beta", 50)}}
+	tabB := &pieTabView{id: "shared-pie", slices: []*PieSlice{Slice("Gamma", 60), Slice("Delta", 40)}}
+	showB := false
+	w, _ := headless(t, func() ui.Element {
+		if showB {
+			return ui.Embed(tabB)
+		}
+		return ui.Embed(tabA)
+	}, 400, 240)
+	w.Focus("root/shared-pie")
+	w.Press("right")
+	if tip := w.Find("root/shared-pie/plot/tip"); tip == nil || !strings.Contains(tipText(tip), "Alpha") {
+		t.Fatalf("tabA tooltip = %v, want Alpha", tip)
+	}
+	// Swap to tabB with identical chart ID and dimensions without an empty gap frame.
+	w.Run(func(app *ui.App) {
+		showB = true
+		app.SetTheme(ui.LightTheme())
+	})
+	if errs := w.Errors(); len(errs) != 0 {
+		t.Fatalf("tab swap errors: %v", errs)
+	}
+	w.Focus("root/shared-pie")
+	w.Press("right")
+	if tip := w.Find("root/shared-pie/plot/tip"); tip == nil || !strings.Contains(tipText(tip), "Gamma") {
+		t.Fatalf("tabB tooltip missing or stale after cross-view same-ID swap: %v", tip)
+	}
 }

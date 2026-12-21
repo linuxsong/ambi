@@ -1196,6 +1196,7 @@ func (w *windowRuntime) restoreCandidateFreshStates(tx *frameTx, ip *interPassRe
 		}
 		if w.states[rec.id] == rec.st {
 			delete(w.states, rec.id)
+			delete(w.sizeOwners, rec.id)
 		}
 	}
 }

@@ -350,6 +350,7 @@ func (w *windowRuntime) verificationClone() *windowRuntime {
 	}
 	c.handle = &Window{rt: c}
 	c.states = cloneVerifyStates(w.states)
+	c.sizeOwners = maps.Clone(w.sizeOwners)
 	c.views = cloneVerifyViews(w, w.views, w.managedComponents, w.frameTx)
 	c.componentSites = maps.Clone(w.componentSites)
 	c.skipSlots = cloneVerifySkipSlots(w.skipSlots, c.views, false)
@@ -831,11 +832,12 @@ type verifyEffects struct {
 	animViews                            []View
 	toasts                               []*toastEntry
 	toastSeq                             int
+	sizeOwners                           map[string]View
 }
 
 func captureVerifyEffects(w *windowRuntime) *verifyEffects {
 	return &verifyEffects{
-		states: cloneVerifyStates(w.states), views: verifyViewDirty(w.views), keyed: cloneVerifyKeyed(w.keyed),
+		states: cloneVerifyStates(w.states), sizeOwners: maps.Clone(w.sizeOwners), views: verifyViewDirty(w.views), keyed: cloneVerifyKeyed(w.keyed),
 		focus: w.focus, focusWant: w.focusWant, focusAsked: w.focusAsked,
 		focusVisible: w.focusVisible, revealFocus: w.revealFocus, composing: w.composing,
 		menuBarFocus: w.menuBarFocus, tabClose: w.tabClose,
@@ -870,6 +872,21 @@ func (a *verifyEffects) apply(w *windowRuntime, before *verifyEffects) {
 	for k := range before.states {
 		if _, ok := a.states[k]; !ok {
 			delete(w.states, k)
+			delete(w.sizeOwners, k)
+		}
+	}
+	for k, owner := range a.sizeOwners {
+		if before.sizeOwners[k] == owner {
+			continue
+		}
+		if w.sizeOwners == nil {
+			w.sizeOwners = map[string]View{}
+		}
+		w.sizeOwners[k] = owner
+	}
+	for k := range before.sizeOwners {
+		if _, ok := a.sizeOwners[k]; !ok {
+			delete(w.sizeOwners, k)
 		}
 	}
 	for k, dirty := range a.views {

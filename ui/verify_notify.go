@@ -294,7 +294,7 @@ func (w *windowRuntime) verifyNotifyReuse(f *frame) {
 		}
 		var comps []Element
 		for c := range e.comps {
-			if t, ok := w.notifyTwins[c]; ok && t.gen != f.gen {
+			if t, ok := w.notifyTwins[c]; ok && t.gen != f.gen && !e.comps[c].dirty {
 				comps = append(comps, c)
 			}
 		}

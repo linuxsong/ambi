@@ -1626,14 +1626,7 @@ func TestDefaultBenchGroupsValidation(t *testing.T) {
 			t.Logf("skipping benchmark source scan for missing %s during next transition", g.Package)
 		} else {
 			names := loadPkgBenchs(g.Package)
-			matched := false
-			for _, bn := range names {
-				if re.MatchString(bn) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
+			if !slices.ContainsFunc(names, re.MatchString) {
 				t.Errorf("bench group %s (%s) matched 0 benchmarks in %s", g.Name, g.BenchRegex, g.Package)
 			}
 		}

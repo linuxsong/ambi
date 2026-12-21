@@ -3,6 +3,7 @@ package metalnative
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -133,24 +134,33 @@ func TestCandidateDiagnosticsAndReportFormatting(t *testing.T) {
 
 func TestEmitDiagnosticReportSuppressesWhenRequested(t *testing.T) {
 	t.Setenv(InfoEnv, "1")
-	origStderr := os.Stderr
-	r, w, err := os.Pipe()
+	stderrPath := filepath.Join(t.TempDir(), "stderr.log")
+	w, err := os.Create(stderrPath)
 	if err != nil {
 		t.Fatal(err)
 	}
+	origStderr := os.Stderr
 	os.Stderr = w
-	defer func() { os.Stderr = origStderr }()
+	closed := false
+	defer func() {
+		os.Stderr = origStderr
+		if !closed {
+			_ = w.Close()
+		}
+	}()
 
 	rep := &OpenReport{FormatVersion: DiagnosticReportVersion, Backend: webgpu.BackendMetal}
 	emitDiagnosticReport(rep, true)
 	emitDiagnosticReport(rep, false)
+	closed = true
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	buf := make([]byte, 4096)
-	n, _ := r.Read(buf)
-	_ = r.Close()
-	got := string(buf[:n])
+	data, err := os.ReadFile(stderrPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
 	if gotCount := strings.Count(got, "ambi GPU info (version 1)"); gotCount != 1 {
 		t.Fatalf("diagnostic header count = %d, want 1 (output=%q)", gotCount, got)
 	}

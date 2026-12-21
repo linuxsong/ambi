@@ -259,12 +259,14 @@ for goos in darwin linux windows js android ios; do
   # Layer 1: core (distinguish direct imports vs transitive deps).
   # Note: do not check_no_dep encoding/json on core because log/slog in internal/gpu
   # pulls its source package; zero linked symbols are enforced via go tool nm in M1.8/M2.7.
-  # Note: internal/text regexp gate is deferred until M1.1-prep-text merges into next.
+  # internal/text must not depend on regexp on any platform.
+  # On darwin, github.com/ebitengine/purego/objc transitively pulls in regexp, so core enforces transitive zero regexp only off darwin.
   check_exact ./core/... "^((net/http|regexp|flag|encoding/json)(/.*)?|github\.com/linuxsong/ambi/internal/(cldr|agentserver)(/.*)?|github\.com/linuxsong/ambi/($layer234_re|agent|ui)(/.*)?)$" 'core default build must not directly import net/http, regexp, flag, encoding/json, internal/cldr, internal/agentserver, agent or upper public layers'
   check_exact ./core/... '^github\.com/ebitengine/purego(/|$)' 'core must not directly import purego (platform/gpu internal packages own FFI bindings)'
   check_no_dep ./core/... '^(net/http(/.*)?|flag|github\.com/linuxsong/ambi/(internal/cldr|agent)(/.*)?)$' 'core must not transitively depend on net/http, flag, internal/cldr or agent'
+  check_no_dep ./internal/text/... '^regexp(/.*)?$' 'internal/text must not depend on regexp on any platform'
   if [[ $goos != darwin ]]; then
-    check_no_dep ./core/... '^regexp$' "$goos core must not transitively depend on regexp"
+    check_no_dep ./core/... '^regexp(/.*)?$' "$goos core must not transitively depend on regexp"
   fi
 
   # Layer 2 -> Layer 3/4 strict one-way DAG.

@@ -3,6 +3,7 @@ package ui
 import (
 	"image"
 
+	"github.com/linuxsong/ambi/internal/gpu"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 )
@@ -37,6 +38,12 @@ type configurableGPUBackend interface {
 type screenshotBackend interface {
 	renderImage(sc *scene.Scene, r scene.GlyphRasterizer) (*image.RGBA, error)
 	releaseImages(keys []uint64)
+}
+
+// sharedContextBackend is optionally implemented by a gpuBackend that exposes
+// its active window context so offscreen screenshots reuse shared caches.
+type sharedContextBackend interface {
+	activeContext() *gpu.Context
 }
 
 // gpuSurface renders scenes to one window.

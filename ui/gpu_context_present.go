@@ -4,14 +4,14 @@ package ui
 
 import "time"
 
-func (w *wgpuSurface) SetNextFrame(frame uint64) {
+func (w *contextSurface) SetNextFrame(frame uint64) {
 	w.s.SetNextFrame(frame)
 }
 
-func (w *wgpuSurface) SetAcquireStallThreshold(threshold time.Duration) {
+func (w *contextSurface) SetAcquireStallThreshold(threshold time.Duration) {
 	w.s.SetAcquireStallThreshold(threshold)
 }
 
-func (w *wgpuSurface) AcquireStalled() bool {
+func (w *contextSurface) AcquireStalled() bool {
 	return w.s.AcquireStalled()
 }

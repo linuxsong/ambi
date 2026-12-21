@@ -7,6 +7,6 @@ import (
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
-func (w *wgpuSurface) renderMeasured(sc *scene.Scene, r scene.GlyphRasterizer, timing *gpu.RenderTiming) error {
+func (w *contextSurface) renderMeasured(sc *scene.Scene, r scene.GlyphRasterizer, timing *gpu.RenderTiming) error {
 	return surfaceRenderError(w.s.RenderMeasured(sc, r, timing))
 }

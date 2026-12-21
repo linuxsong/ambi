@@ -176,7 +176,7 @@ func TestColorPickerAndFieldGPUTextureNoLeak500(t *testing.T) {
 		}
 		var surfErr error
 		h.do(func() {
-			b := wgpuBackend{ctx: ctx}
+			b := contextGPUBackend{ctx: ctx}
 			s, err := b.newSurface(platform.SurfaceTarget{})
 			if err != nil {
 				surfErr = err

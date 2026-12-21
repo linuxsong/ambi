@@ -98,4 +98,37 @@ func TestDriverScheduleRandomizesWithinRounds(t *testing.T) {
 	if _, err := parseDriverFlags([]string{"-conditions=inline,vsync"}, io.Discard); err == nil {
 		t.Fatal("unknown condition accepted")
 	}
+	if _, err := parseDriverFlags([]string{"-backend=vulkan"}, io.Discard); err == nil {
+		t.Fatal("unknown backend accepted")
+	}
+	wgpuArgs := workloadBuildArgs("wgpu", "/tmp/app")
+	if !slices.Equal(wgpuArgs, []string{"go", "build", "-tags", "ambi_metrics", "-o", "/tmp/app", "./internal/cmd/present-diag"}) {
+		t.Fatalf("wgpu build args = %v", wgpuArgs)
+	}
+	metalArgs := workloadBuildArgs("metal", "/tmp/app")
+	if !slices.Equal(metalArgs, []string{"go", "build", "-tags", "ambi_metrics,ambi_metal_native", "-o", "/tmp/app", "./internal/cmd/present-diag"}) {
+		t.Fatalf("metal build args = %v", metalArgs)
+	}
+}
+
+func TestCheckNoWGPUImage(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name, body string
+		ok         bool
+	}{
+		{"empty", "\n", false},
+		{"missing metal", "/usr/lib/libSystem.B.dylib\n", false},
+		{"has wgpu", "/System/Library/Frameworks/Metal.framework/Metal\n/tmp/libwgpu_native.dylib\n", false},
+		{"wgpu dir name ignored", "/tmp/libwgpu_dir/app\n/System/Library/Frameworks/Metal.framework/Metal\n", true},
+		{"clean metal", "/System/Library/Frameworks/Metal.framework/Metal\n/usr/lib/libobjc.A.dylib\n", true},
+	} {
+		path := filepath.Join(dir, tc.name+".txt")
+		if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkNoWGPUImage(path); (err == nil) != tc.ok {
+			t.Errorf("%s: checkNoWGPUImage = %v, want ok=%v", tc.name, err, tc.ok)
+		}
+	}
 }

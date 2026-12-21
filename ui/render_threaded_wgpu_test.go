@@ -1,4 +1,4 @@
-//go:build (darwin && !ios && arm64) || (linux && !android && (amd64 || arm64)) || (windows && amd64)
+//go:build (darwin && !ios && arm64 && !ambi_metal_native) || (linux && !android && (amd64 || arm64)) || (windows && amd64)
 
 package ui
 
@@ -16,7 +16,7 @@ import (
 )
 
 // TestThreadedRenderRealWGPUNativeOffscreenAndGlyphs exercises the real
-// wgpuBackend and lock-free text.GlyphRasterizer running end-to-end on
+// contextGPUBackend and lock-free text.GlyphRasterizer running end-to-end on
 // threadedRenderExecutor's OS-locked render thread.
 func TestThreadedRenderRealWGPUNativeOffscreenAndGlyphs(t *testing.T) {
 	backend := newGPUBackend()

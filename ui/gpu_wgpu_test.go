@@ -15,7 +15,7 @@ func TestWgpuOffscreenWatchAttachment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &wgpuBackend{offscreen: ctx}
+	b := &contextGPUBackend{offscreen: ctx}
 	defer b.reset()
 	var sc scene.Scene
 	sc.Reset(4, 4, scene.Color{})

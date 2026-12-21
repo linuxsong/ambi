@@ -16,6 +16,7 @@ import (
 func TestMain(m *testing.M) {
 	maybeRunDarwinGUIThreadedChild()
 	maybeRunDarwinGUIOnNextFrameChild()
+	maybeRunMetalNativeGUIChild()
 	macTextKeys = false
 	os.Exit(m.Run())
 }

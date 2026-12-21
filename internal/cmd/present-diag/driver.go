@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -24,9 +25,16 @@ import (
 	"time"
 )
 
-// driverConfig is the ADR-080 section 10 schedule: every condition runs once
-// per round, in a random order within the round, each until frames frames.
+const (
+	backendWGPU               = "wgpu"
+	backendMetal              = "metal"
+	maxMissingFeedbackPercent = 1
+)
+
+// driverConfig is the presentation timing diagnostic schedule: every condition
+// runs once per round, in a random order within the round, each until frames frames.
 type driverConfig struct {
+	backend    string
 	rounds     int
 	frames     int
 	conditions []string
@@ -43,10 +51,28 @@ var conditionEnv = map[string]string{
 	"threaded": "AMBI_RENDER_THREAD=1",
 }
 
+var probeAgreementRe = regexp.MustCompile(`^(\d+) frames shown on both sides;\s*(\d+) checked.*?; (\d+) disagree on discard, (\d+) shown without feedback\.?$`)
+
+type probeAgreementStats struct {
+	shown           int
+	checked         int
+	discardMismatch int
+	missingFeedback int
+}
+
+func (s probeAgreementStats) missingSummary() string {
+	totalShown := s.shown + s.missingFeedback
+	if totalShown <= 0 {
+		return "0/0 (0.00%)"
+	}
+	return fmt.Sprintf("%d/%d (%.2f%%)", s.missingFeedback, totalShown, 100*float64(s.missingFeedback)/float64(totalShown))
+}
+
 func parseDriverFlags(args []string, stderr io.Writer) (driverConfig, error) {
-	cfg := driverConfig{seed: uint64(time.Now().UnixNano())}
+	cfg := driverConfig{backend: backendWGPU, seed: uint64(time.Now().UnixNano())}
 	fs := flag.NewFlagSet("present-diag run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.StringVar(&cfg.backend, "backend", cfg.backend, "GPU backend: wgpu or metal (metal requires darwin/arm64)")
 	fs.IntVar(&cfg.rounds, "rounds", 3, "rounds; each runs every condition once")
 	fs.IntVar(&cfg.frames, "frames", 1800, "frames per run")
 	conditions := fs.String("conditions", "inline,threaded", "comma-separated conditions: inline, threaded")
@@ -65,6 +91,15 @@ func parseDriverFlags(args []string, stderr io.Writer) (driverConfig, error) {
 	if fs.NArg() != 0 {
 		return driverConfig{}, fmt.Errorf("unexpected arguments %q", fs.Args())
 	}
+	switch cfg.backend {
+	case backendWGPU:
+	case backendMetal:
+		if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+			return driverConfig{}, errors.New("-backend metal requires darwin/arm64")
+		}
+	default:
+		return driverConfig{}, fmt.Errorf("unknown backend %q (expected wgpu or metal)", cfg.backend)
+	}
 	if cfg.rounds < 1 || cfg.frames < 1 || cfg.timeout <= 0 {
 		return driverConfig{}, errors.New("-rounds, -frames and -timeout must be positive")
 	}
@@ -75,6 +110,14 @@ func parseDriverFlags(args []string, stderr io.Writer) (driverConfig, error) {
 		cfg.conditions = append(cfg.conditions, c)
 	}
 	return cfg, nil
+}
+
+func workloadBuildArgs(backend, app string) []string {
+	tags := "ambi_metrics"
+	if backend == backendMetal {
+		tags = "ambi_metrics,ambi_metal_native"
+	}
+	return []string{"go", "build", "-tags", tags, "-o", app, "./internal/cmd/present-diag"}
 }
 
 // schedule returns the conditions of each round in a seeded random order.
@@ -95,15 +138,17 @@ type runResult struct {
 	round     int
 	condition string
 	status    string
+	missing   string
 	agreement string
 }
 
 // runDriver builds the workload and profile-summary, runs the schedule and
 // prints each run's summary, then a table of the runs. It returns 1 when a
 // step fails or times out, presentation samples are missing, the probe
-// disagrees with the feedback or the window could not be pinned, 2 for bad
-// flags, and 130 or 143 after SIGINT or SIGTERM, which also kill the running
-// step's process group.
+// disagrees with the feedback, missing feedback exceeds its threshold,
+// wgpu-native is loaded in metal mode, or the window could not be pinned, 2 for
+// bad flags, and 130 or 143 after SIGINT or SIGTERM, which also kill the
+// running step's process group.
 func runDriver(args []string) int {
 	cfg, err := parseDriverFlags(args, os.Stderr)
 	if err != nil {
@@ -142,7 +187,7 @@ func runDriver(args []string) int {
 	app := filepath.Join(out, "present-diag-app")
 	summary := filepath.Join(out, "profile-summary")
 	for _, b := range [][]string{
-		{"go", "build", "-tags", "ambi_metrics", "-o", app, "./internal/cmd/present-diag"},
+		workloadBuildArgs(cfg.backend, app),
 		{"go", "build", "-o", summary, "./internal/cmd/profile-summary"},
 	} {
 		if err := runStep(ctx, cfg.timeout, os.Stdout, nil, b...); err != nil {
@@ -151,8 +196,8 @@ func runDriver(args []string) int {
 		}
 	}
 
-	fmt.Printf("==> present-diag: %d rounds x %v, %d frames each, seed %d, screen %q, runs in %s\n",
-		cfg.rounds, cfg.conditions, cfg.frames, cfg.seed, cfg.screen, out)
+	fmt.Printf("==> present-diag: backend=%s, %d rounds x %v, %d frames each, seed %d, screen %q, runs in %s\n",
+		cfg.backend, cfg.rounds, cfg.conditions, cfg.frames, cfg.seed, cfg.screen, out)
 	var results []runResult
 	failed := false
 	for r, order := range cfg.schedule() {
@@ -185,11 +230,23 @@ func runOne(ctx context.Context, cfg driverConfig, app, summary, out string, rou
 	if cfg.screen != "" {
 		env = append(env, "AMBI_PRESENT_SCREEN="+cfg.screen)
 	}
-	fmt.Printf("\n==> round %d, %s\n", round, cond)
+	appArgs := []string{app, "-frames", strconv.Itoa(cfg.frames), "-duration", cfg.timeout.String()}
+	imagesPath := ""
+	if cfg.backend == backendMetal {
+		imagesPath = filepath.Join(dir, "loaded-images.txt")
+		appArgs = append(appArgs, "-images-out", imagesPath)
+	}
+	fmt.Printf("\n==> round %d, %s (%s)\n", round, cond, cfg.backend)
 	// -duration lets a workload orphaned by a killed driver still quit.
-	if err := runStep(ctx, cfg.timeout, os.Stdout, env, app, "-frames", fmt.Sprint(cfg.frames), "-duration", cfg.timeout.String()); err != nil {
+	if err := runStep(ctx, cfg.timeout, os.Stdout, env, appArgs...); err != nil {
 		res.status = "FAIL: workload: " + err.Error()
 		return res
+	}
+	if imagesPath != "" {
+		if err := checkNoWGPUImage(imagesPath); err != nil {
+			res.status = "FAIL: images: " + err.Error()
+			return res
+		}
 	}
 	runs, _ := filepath.Glob(filepath.Join(dir, "*", "frames.csv"))
 	if len(runs) != 1 {
@@ -218,12 +275,44 @@ func runOne(ctx context.Context, cfg driverConfig, app, summary, out string, rou
 	if err != nil && res.status == "PASS" {
 		res.status = "FAIL: profile-summary: " + err.Error()
 	}
-	if probeErr == nil && res.status == "PASS" {
-		if err := checkProbe(probe, cfg.screen, res.agreement); err != nil {
-			res.status = "FAIL: probe: " + err.Error()
+	if probeErr == nil {
+		stats, chkErr := checkProbe(probe, cfg.screen, res.agreement)
+		res.missing = stats.missingSummary()
+		if chkErr != nil && res.status == "PASS" {
+			res.status = "FAIL: probe: " + chkErr.Error()
 		}
 	}
 	return res
+}
+
+func checkNoWGPUImage(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var count int
+	var sawMetal bool
+	for line := range strings.Lines(string(data)) {
+		img := strings.TrimSpace(line)
+		if img == "" {
+			continue
+		}
+		count++
+		base := filepath.Base(strings.ToLower(img))
+		if strings.Contains(base, "wgpu_native") || strings.Contains(base, "libwgpu") {
+			return fmt.Errorf("unexpected wgpu image loaded: %s", img)
+		}
+		if strings.Contains(img, "/Metal.framework/") {
+			sawMetal = true
+		}
+	}
+	if count == 0 {
+		return errors.New("loaded image list is empty")
+	}
+	if !sawMetal {
+		return errors.New("expected Metal.framework in loaded image list")
+	}
+	return nil
 }
 
 // A profile can reach the frame count without ever timing a presentation.
@@ -258,32 +347,62 @@ func checkFrames(path string, want int) error {
 	return errors.New("no valid presentation timing samples")
 }
 
-func checkProbe(path, screen, agreement string) error {
+func parseProbeAgreement(agreement string) (probeAgreementStats, error) {
+	m := probeAgreementRe.FindStringSubmatch(strings.TrimSpace(agreement))
+	if m == nil {
+		return probeAgreementStats{}, errors.New("no valid probe agreement samples")
+	}
+	shown, err1 := strconv.Atoi(m[1])
+	checked, err2 := strconv.Atoi(m[2])
+	mismatch, err3 := strconv.Atoi(m[3])
+	missing, err4 := strconv.Atoi(m[4])
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
+		return probeAgreementStats{}, errors.New("invalid probe agreement counts")
+	}
+	return probeAgreementStats{
+		shown:           shown,
+		checked:         checked,
+		discardMismatch: mismatch,
+		missingFeedback: missing,
+	}, nil
+}
+
+func checkProbe(path, screen, agreement string) (probeAgreementStats, error) {
 	info, err := os.ReadFile(strings.TrimSuffix(path, ".csv") + ".txt")
 	if err != nil {
-		return err
+		return probeAgreementStats{}, err
 	}
 	fields := readKeyValues(bytes.NewReader(info))
 	if fields["present_hooked"] != "1" {
-		return errors.New("present call was not hooked")
+		return probeAgreementStats{}, errors.New("present call was not hooked")
 	}
 	if actual := fields["screen"]; screen != "" && (actual == "" || strings.HasPrefix(actual, "unpinned")) {
-		return fmt.Errorf("window not on screen %s", screen)
+		return probeAgreementStats{}, fmt.Errorf("window not on screen %s", screen)
 	}
-	// profile-summary enforces the agreement thresholds (ADR-080 section 9.1).
-	var shown, checked int
-	if _, err := fmt.Sscanf(agreement, "%d frames shown on both sides; %d checked", &shown, &checked); err != nil || checked <= 0 || checked > shown {
-		return errors.New("no valid probe agreement samples")
+	stats, err := parseProbeAgreement(agreement)
+	if err != nil || stats.checked <= 0 || stats.checked > stats.shown {
+		return stats, errors.New("no valid probe agreement samples")
 	}
-	return nil
+	if stats.discardMismatch > 0 {
+		return stats, fmt.Errorf("probe disagrees with feedback on discard for %d frames", stats.discardMismatch)
+	}
+	totalShown := stats.shown + stats.missingFeedback
+	if totalShown <= 0 {
+		return stats, errors.New("no shown frames in probe agreement")
+	}
+	if stats.missingFeedback*100 > totalShown*maxMissingFeedbackPercent {
+		return stats, fmt.Errorf("missing feedback %s exceeds %d%% limit (not counted as discarded)",
+			stats.missingSummary(), maxMissingFeedbackPercent)
+	}
+	return stats, nil
 }
 
 func printResults(results []runResult) {
 	fmt.Println("\n==> present-diag results")
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "round\tcondition\tstatus\tprobe agreement")
+	fmt.Fprintln(tw, "round\tcondition\tstatus\tmissing feedback\tprobe agreement")
 	for _, r := range results {
-		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\n", r.round, r.condition, r.status, r.agreement)
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\n", r.round, r.condition, r.status, r.missing, r.agreement)
 	}
 	tw.Flush()
 }

@@ -45,7 +45,7 @@ func profileSurface(t *testing.T, w *windowRuntime, d *profileRenderDevice) {
 		t.Fatal(err)
 	}
 	t.Cleanup(ctx.Close)
-	b := wgpuBackend{ctx: ctx}
+	b := contextGPUBackend{ctx: ctx}
 	w.surface, err = b.newSurface(platform.SurfaceTarget{})
 	if err != nil {
 		t.Fatal(err)

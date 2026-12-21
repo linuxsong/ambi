@@ -2,7 +2,7 @@
 
 package ui
 
-func (w *wgpuSurface) imageGPUStats() imageGPUStats {
+func (w *contextSurface) imageGPUStats() imageGPUStats {
 	s := w.ctx.Stats()
 	return imageGPUStats{uploads: s.ImageUploads, bytes: s.ImageBytes, cacheBytes: s.ImageCacheBytes}
 }

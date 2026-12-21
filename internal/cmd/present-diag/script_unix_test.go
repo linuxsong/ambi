@@ -19,7 +19,10 @@ import (
 // driver's own evidence checks without opening a window.
 func TestRunOneRequiresProbeEvidence(t *testing.T) {
 	const pinned = "screen=Built-in builtin=true max_fps=120\npresent_hooked=1\n"
-	const agreement = "Probe agreement: 2 frames shown on both sides; 2 checked (probe read gap at most 500ns)"
+	const agreement = "Probe agreement: 200 frames shown on both sides; 200 checked (probe read gap at most 500ns): max |feedback - probe| 0.500 µs, 0 over 1µs; 0 excluded (0 wide read gap, 0 unknown time; 0.00%, limit 1%); 0 disagree on discard, 0 shown without feedback."
+	const agreementMissingOK = "Probe agreement: 99 frames shown on both sides; 99 checked (probe read gap at most 500ns): max |feedback - probe| 0.500 µs, 0 over 1µs; 0 excluded (0 wide read gap, 0 unknown time; 0.00%, limit 1%); 0 disagree on discard, 1 shown without feedback."
+	const agreementMissingHigh = "Probe agreement: 98 frames shown on both sides; 98 checked (probe read gap at most 500ns): max |feedback - probe| 0.500 µs, 0 over 1µs; 0 excluded (0 wide read gap, 0 unknown time; 0.00%, limit 1%); 0 disagree on discard, 2 shown without feedback."
+	const agreementDiscardMismatch = "Probe agreement: 100 frames shown on both sides; 100 checked (probe read gap at most 500ns): max |feedback - probe| 0.500 µs, 0 over 1µs; 0 excluded (0 wide read gap, 0 unknown time; 0.00%, limit 1%); 1 disagree on discard, 0 shown without feedback."
 	defaultStatus := "PASS"
 	if runtime.GOOS == "darwin" {
 		defaultStatus = "present-probe.csv"
@@ -32,8 +35,11 @@ func TestRunOneRequiresProbeEvidence(t *testing.T) {
 		{"unhooked", "", "present_hooked=0\n", agreement, "not hooked"},
 		{"unpinned", "builtin", "screen=unpinned builtin\npresent_hooked=1\n", agreement, "not on screen"},
 		{"missing agreement", "builtin", pinned, "", "no valid probe"},
-		{"nothing checked", "builtin", pinned, "Probe agreement: 2 frames shown on both sides; 0 checked", "no valid probe"},
+		{"nothing checked", "builtin", pinned, "Probe agreement: 2 frames shown on both sides; 0 checked (probe read gap at most 500ns): max |feedback - probe| 0.000 µs, 0 over 1µs; 0 excluded (0 wide read gap, 0 unknown time; 0.00%, limit 1%); 0 disagree on discard, 0 shown without feedback.", "no valid probe"},
 		{"checked", "builtin", pinned, agreement, "PASS"},
+		{"missing feedback within limit", "builtin", pinned, agreementMissingOK, "PASS"},
+		{"missing feedback over limit", "builtin", pinned, agreementMissingHigh, "missing feedback"},
+		{"discard mismatch", "builtin", pinned, agreementDiscardMismatch, "disagree"},
 		{"default probe policy", "", "", "", defaultStatus},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -100,6 +106,35 @@ func TestScriptPropagatesExitAndStopsOnSIGTERM(t *testing.T) {
 	cmd.Env = env
 	if out, err := cmd.CombinedOutput(); exitCode(err) != 2 {
 		t.Fatalf("bad flags: exit %d, want 2\n%s", exitCode(err), out)
+	}
+
+	// -backend metal skips AMBI_WGPU_LIB lookup and fails with exit 2 on invalid args.
+	metalEnv := make([]string, 0, len(os.Environ())+2)
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "AMBI_WGPU_LIB=") {
+			metalEnv = append(metalEnv, kv)
+		}
+	}
+	metalEnv = append(metalEnv, "AMBI_WGPU_LIB="+filepath.Join(tmp, "does_not_exist.dylib"), "XDG_STATE_HOME="+filepath.Join(tmp, "state"))
+	metalCmd := exec.Command(script, "-backend", "metal", "-rounds", "0")
+	metalCmd.Env = metalEnv
+	if out, err := metalCmd.CombinedOutput(); exitCode(err) != 2 {
+		t.Fatalf("metal bad flags: exit %d, want 2\n%s", exitCode(err), out)
+	}
+	badBackendCmd := exec.Command(script, "-backend", "invalid")
+	badBackendCmd.Env = metalEnv
+	if out, err := badBackendCmd.CombinedOutput(); exitCode(err) != 2 {
+		t.Fatalf("invalid backend: exit %d, want 2\n%s", exitCode(err), out)
+	}
+	helpCmd := exec.Command(script, "-h")
+	helpCmd.Env = metalEnv
+	if out, err := helpCmd.CombinedOutput(); exitCode(err) != 0 {
+		t.Fatalf("help flag without wgpu: exit %d, want 0\n%s", exitCode(err), out)
+	}
+	outFlagCmd := exec.Command(script, "-out", "-backend", "-rounds", "0")
+	outFlagCmd.Env = env
+	if out, err := outFlagCmd.CombinedOutput(); exitCode(err) != 2 || strings.Contains(string(out), "unsupported backend") {
+		t.Fatalf("-out -backend should be consumed as -out value: exit %d, out=%s", exitCode(err), out)
 	}
 
 	// SIGTERM to the script's PID while the driver builds the workload stops

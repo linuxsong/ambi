@@ -177,7 +177,7 @@ func testWaylandProgress(t *testing.T, block string) {
 	var pendingAt, deniedAt time.Time
 
 	if block == "" {
-		backend := wgpuBackend{ctx: inlineCtx}
+		backend := contextGPUBackend{ctx: inlineCtx}
 		surface := func(hook presentHook) gpuSurface {
 			spec := platform.SurfaceTarget{Kind: platform.SurfaceWayland}
 			if hook != nil {

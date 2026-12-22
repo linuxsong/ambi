@@ -1,0 +1,784 @@
+package main
+
+import (
+	"slices"
+	"strings"
+)
+
+const (
+	modPrefix = "github.com/linuxsong/ambi"
+	puregoPkg = "github.com/ebitengine/purego"
+	gpuPkg    = modPrefix + "/internal/gpu"
+)
+
+var (
+	allPublicPkgs = []string{
+		"core", "theme", "widgets", "desktop", "dev",
+		"netimage", "collections", "calendar", "editor",
+		"chart", "kit", "agent",
+	}
+	nonCorePublicPkgs = []string{
+		"theme", "widgets", "desktop", "dev",
+		"netimage", "collections", "calendar", "editor",
+		"chart", "kit", "agent",
+	}
+	layer234Pkgs = []string{
+		"theme", "widgets", "desktop", "dev",
+		"netimage", "collections", "calendar", "editor",
+		"chart", "kit",
+	}
+	layer2Pkgs = []string{
+		"theme", "widgets", "desktop", "dev",
+		"netimage", "collections", "chart",
+	}
+	layer3Pkgs = []string{"calendar", "editor"}
+
+	// knownGOOS and knownGOARCH avoid invoking `go tool dist list` so rules
+	// and unit tests execute cleanly on js/wasm.
+	knownGOOS = map[string]bool{
+		"aix": true, "android": true, "darwin": true, "dragonfly": true,
+		"freebsd": true, "illumos": true, "ios": true, "js": true,
+		"linux": true, "netbsd": true, "openbsd": true, "plan9": true,
+		"solaris": true, "wasip1": true, "windows": true,
+	}
+	knownGOARCH = map[string]bool{
+		"386": true, "amd64": true, "arm": true, "arm64": true,
+		"loong64": true, "mips": true, "mips64": true, "mips64le": true,
+		"mipsle": true, "ppc64": true, "ppc64le": true, "riscv64": true,
+		"s390x": true, "wasm": true,
+	}
+)
+
+type violation struct {
+	target string
+	tags   string
+	rule   string
+	pkg    string
+	detail string
+}
+
+type ruleChecker struct {
+	spec       loadSpec
+	violations []violation
+}
+
+func (c *ruleChecker) add(rule, pkg, detail string) {
+	c.violations = append(c.violations, violation{
+		target: c.spec.target.String(),
+		tags:   c.spec.label(),
+		rule:   rule,
+		pkg:    pkg,
+		detail: detail,
+	})
+}
+
+func checkMatrix(sets []loadedSet) []violation {
+	all := make([]violation, 0)
+	for i := range sets {
+		all = appendLoadedSet(all, &sets[i])
+	}
+	return all
+}
+
+func checkLoadedSet(set loadedSet) []violation {
+	return appendLoadedSet(nil, &set)
+}
+
+func appendLoadedSet(dst []violation, set *loadedSet) []violation {
+	c := &ruleChecker{spec: set.spec, violations: dst}
+	if set.spec.cgoOnly {
+		for i := range set.pkgs {
+			p := &set.pkgs[i]
+			if len(p.CgoFiles) > 0 {
+				c.add("cgo is not allowed (D1200)", p.ImportPath, strings.Join(p.CgoFiles, ","))
+			}
+		}
+		return c.violations
+	}
+	for i := range set.pkgs {
+		c.checkPackage(&set.pkgs[i])
+	}
+	return c.violations
+}
+
+func (c *ruleChecker) checkPackage(p *pkgInfo) {
+	c.checkGeneralRules(p)
+	c.checkLowLevelInternalRules(p)
+	c.checkCorebridgeAndAgentserver(p)
+	c.checkCoreRules(p)
+	c.checkPublicLayerRules(p)
+	c.checkGPURules(p)
+	c.checkMobileAndInputRules(p)
+	c.checkChartRules(p)
+}
+
+func (c *ruleChecker) checkGeneralRules(p *pkgInfo) {
+	ip := p.ImportPath
+	if matchesTree(ip, modPrefix+"/examples") {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal")
+		}, "examples use public packages only")
+		c.forbidTestImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal") && imp != modPrefix+"/internal/testexcl"
+		}, "examples tests use public packages and internal/testexcl only (D3410)")
+	}
+	if ip == modPrefix+"/internal/testexcl" {
+		c.onlyAllowed(p, isStdlib, "testexcl uses the standard library only (D3410)")
+	} else {
+		c.forbidDeps(p, func(dep string) bool {
+			return dep == "testing"
+		}, "non-test packages must not depend on testing")
+	}
+	if ip == modPrefix+"/internal/cmd/appkit-wait" {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) || matchesTree(imp, puregoPkg) || imp == modPrefix+"/internal/runlooptrace"
+		}, "the AppKit dispatch probe uses no ambi package but the run-loop trace (D3522, D3523)")
+	}
+	if ip == modPrefix+"/internal/runlooptrace" {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) || matchesTree(imp, puregoPkg)
+		}, "the run-loop trace depends on purego only (D3523)")
+	}
+	if matchesTree(ip, modPrefix+"/cmd/ambi-agent") {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) || matchesTree(imp, modPrefix+"/agent")
+		}, "ambi-agent uses the agent protocol only")
+	}
+	if ip == modPrefix+"/cmd/ambi-bundle" {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) || imp == modPrefix+"/internal/nativedeps" || matchesTree(imp, "golang.org/x/image")
+		}, "ambi-bundle uses nativedeps and image helpers only")
+	}
+	if ip == modPrefix+"/cmd/ambi-dependencies" {
+		if c.spec.target.isDesktop() {
+			c.onlyAllowed(p, func(imp string) bool {
+				return isStdlib(imp) || imp == modPrefix+"/internal/nativedeps" ||
+					imp == "golang.org/x/sys/unix" || imp == "golang.org/x/sys/windows"
+			}, "ambi-dependencies desktop builds use nativedeps and OS sys primitives only")
+		} else {
+			c.onlyAllowed(p, func(imp string) bool {
+				return isStdlib(imp) || imp == modPrefix+"/internal/nativedeps"
+			}, "ambi-dependencies mobile/js builds use nativedeps and stdlib only")
+		}
+	}
+	if ip == modPrefix+"/internal/nativedeps" {
+		c.onlyAllowed(p, isStdlib, "nativedeps manifest uses the standard library only")
+	}
+	if matchesTree(ip, modPrefix+"/agent") {
+		c.onlyAllowed(p, isStdlib, "agent protocol uses the standard library only (ADR-128 §3.1)")
+	}
+}
+
+func (c *ruleChecker) checkLowLevelInternalRules(p *pkgInfo) {
+	ip := p.ImportPath
+	if isManagedLowLevelInternal(ip) {
+		c.forbidImports(p, isAnyPublicOrLegacyUI, "low-level internal packages must not import public packages")
+	}
+	if matchesAnyTree(ip,
+		modPrefix+"/internal/layout",
+		modPrefix+"/internal/text",
+		modPrefix+"/internal/scene",
+		modPrefix+"/internal/paint",
+	) {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesAnyTree(imp,
+				modPrefix+"/ui",
+				modPrefix+"/agent",
+				modPrefix+"/internal/gpu",
+				modPrefix+"/internal/platform",
+			)
+		}, "pure packages stay pure")
+	}
+	if matchesTree(ip, modPrefix+"/internal/platform") {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesAnyTree(imp,
+				modPrefix+"/ui",
+				modPrefix+"/internal/gpu",
+				modPrefix+"/internal/layout",
+				modPrefix+"/internal/text",
+			)
+		}, "platform depends only on platform types")
+	}
+	if ip == modPrefix+"/internal/platform/accesskit" {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) || imp == modPrefix+"/internal/platform" || imp == puregoPkg
+		}, "AccessKit depends on platform types and purego only")
+	}
+	if isAnyPublicOrLegacyUI(ip) {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal/platform/accesskit")
+		}, "only platform backends use AccessKit")
+	}
+	if ip == gpuPkg {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesAnyTree(imp,
+				modPrefix+"/ui",
+				modPrefix+"/agent",
+				modPrefix+"/internal/layout",
+				modPrefix+"/internal/platform/darwin",
+				modPrefix+"/internal/platform/x11",
+				modPrefix+"/internal/platform/win32",
+			)
+		}, "gpu renders scenes only")
+	}
+}
+
+func (c *ruleChecker) checkCorebridgeAndAgentserver(p *pkgInfo) {
+	ip := p.ImportPath
+	if matchesTree(ip, modPrefix+"/internal/corebridge") {
+		c.onlyAllowed(p, isStdlib, "corebridge uses the standard library only")
+	}
+	if !isCorebridgeAllowedPkg(ip) {
+		rule := "only core, dev, desktop and internal/agentserver may import internal/corebridge"
+		if c.spec.tags == "ambi_dev" {
+			rule += " under ambi_dev"
+		}
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal/corebridge")
+		}, rule)
+		c.forbidTestImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal/corebridge")
+		}, rule+" from tests")
+	}
+
+	if matchesTree(ip, modPrefix+"/internal/agentserver") {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) ||
+				matchesTree(imp, modPrefix+"/agent") ||
+				matchesTree(imp, modPrefix+"/internal/corebridge") ||
+				imp == "golang.org/x/sys/unix" ||
+				imp == "golang.org/x/sys/windows"
+		}, "agentserver uses stdlib, agent, corebridge and golang.org/x/sys/(unix|windows) only")
+	}
+	if c.spec.tags == "ambi_dev" {
+		if !isAgentserverAllowedDevPkg(ip) {
+			c.forbidImports(p, func(imp string) bool {
+				return matchesTree(imp, modPrefix+"/internal/agentserver")
+			}, "only core (-tags ambi_dev) and dev may import internal/agentserver")
+			c.forbidTestImports(p, func(imp string) bool {
+				return matchesTree(imp, modPrefix+"/internal/agentserver")
+			}, "only core (-tags ambi_dev) and dev tests may import internal/agentserver")
+		}
+		return
+	}
+	if !isAgentserverAllowedDefaultPkg(ip) {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal/agentserver")
+		}, "default builds outside dev must not import internal/agentserver")
+		c.forbidTestImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal/agentserver")
+		}, "default builds outside dev must not import internal/agentserver from tests")
+	}
+}
+
+func (c *ruleChecker) checkCoreRules(p *pkgInfo) {
+	ip := p.ImportPath
+	if matchesTree(ip, modPrefix+"/internal/text") {
+		c.forbidDeps(p, func(dep string) bool {
+			return matchesTree(dep, "regexp")
+		}, "internal/text must not depend on regexp on any platform")
+	}
+	if !matchesTree(ip, modPrefix+"/core") {
+		return
+	}
+
+	isDevBuild := c.spec.tags == "ambi_dev"
+	// Note: do not check transitive encoding/json on core because log/slog in
+	// internal/gpu pulls its source package; zero linked symbols are enforced
+	// via go tool nm in M1.8/M2.7.
+	c.forbidImports(p, func(imp string) bool {
+		return isCoreForbiddenDirectImport(imp, isDevBuild)
+	}, coreDirectImportRuleMsg(isDevBuild))
+	c.forbidImports(p, func(imp string) bool {
+		return matchesTree(imp, puregoPkg)
+	}, "core must not directly import purego (platform/gpu internal packages own FFI bindings)")
+	c.forbidDeps(p, func(dep string) bool {
+		if matchesTree(dep, "net/http") || dep == "flag" || matchesTree(dep, modPrefix+"/internal/cldr") {
+			return true
+		}
+		return !isDevBuild && matchesTree(dep, modPrefix+"/agent")
+	}, coreTransitiveDepRuleMsg(isDevBuild))
+
+	// On darwin, github.com/ebitengine/purego/objc transitively pulls in regexp,
+	// so core enforces transitive zero regexp only off darwin.
+	if c.spec.target.goos != "darwin" {
+		c.forbidDeps(p, func(dep string) bool {
+			return matchesTree(dep, "regexp")
+		}, c.spec.target.goos+" core must not transitively depend on regexp")
+	}
+}
+
+func isCoreForbiddenDirectImport(imp string, isDevBuild bool) bool {
+	if matchesAnyTree(imp,
+		"net/http", "regexp", "encoding/json",
+		modPrefix+"/internal/cldr",
+		modPrefix+"/ui",
+	) || imp == "flag" {
+		return true
+	}
+	if !isDevBuild && (matchesTree(imp, modPrefix+"/internal/agentserver") || matchesTree(imp, modPrefix+"/agent")) {
+		return true
+	}
+	for _, pkg := range layer234Pkgs {
+		if matchesTree(imp, modPrefix+"/"+pkg) {
+			return true
+		}
+	}
+	return false
+}
+
+func coreDirectImportRuleMsg(isDevBuild bool) string {
+	if isDevBuild {
+		return "core (-tags ambi_dev) must not directly import net/http, regexp, flag, encoding/json, internal/cldr or upper public layers"
+	}
+	return "core default build must not directly import net/http, regexp, flag, encoding/json, internal/cldr, internal/agentserver, agent or upper public layers"
+}
+
+func coreTransitiveDepRuleMsg(isDevBuild bool) string {
+	if isDevBuild {
+		return "core (-tags ambi_dev) must not transitively depend on net/http, flag or internal/cldr"
+	}
+	return "core must not transitively depend on net/http, flag, internal/cldr or agent"
+}
+
+func (c *ruleChecker) checkPublicLayerRules(p *pkgInfo) {
+	ip := p.ImportPath
+	top, isNonCore := matchPublicPkg(ip, nonCorePublicPkgs)
+	if isNonCore {
+		c.checkNonCoreLayerRules(p, top)
+	}
+	if ip == modPrefix+"/core" || strings.HasPrefix(ip, modPrefix+"/core/") || (isNonCore && top != "calendar") {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal/cldr")
+		}, "only calendar may import internal/cldr among public packages")
+	}
+}
+
+func (c *ruleChecker) checkNonCoreLayerRules(p *pkgInfo, top string) {
+	ip := p.ImportPath
+	if slices.Contains(layer2Pkgs, top) {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesAnyTree(imp, modPrefix+"/calendar", modPrefix+"/editor", modPrefix+"/kit", modPrefix+"/ui")
+		}, "layer 2 packages must not import layer 3, layer 4 or legacy ui")
+		if top != "dev" {
+			c.forbidImports(p, func(imp string) bool {
+				return matchesTree(imp, modPrefix+"/dev")
+			}, "non-dev layer 2 packages must not import dev")
+		}
+		if top != "desktop" {
+			c.forbidImports(p, func(imp string) bool {
+				return matchesTree(imp, modPrefix+"/desktop")
+			}, "cross-platform layer 2 packages must not import desktop")
+		}
+	}
+	if top == "dev" {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesAnyTree(imp,
+				modPrefix+"/widgets",
+				modPrefix+"/theme",
+				modPrefix+"/chart",
+				modPrefix+"/netimage",
+				modPrefix+"/collections",
+			)
+		}, "dev must not import widgets, theme, chart, netimage or collections")
+	}
+	if top == "widgets" {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/theme")
+		}, "widgets must not import theme (ADR-128 §3.2 rule 1)")
+	}
+	if top == "theme" || top == "netimage" || top == "collections" {
+		selfBase := modPrefix + "/" + top
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) || matchesTree(imp, modPrefix+"/core") || matchesTree(imp, selfBase)
+		}, top+" may only import stdlib, core and "+top+" packages")
+	}
+	if slices.Contains(layer3Pkgs, top) {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesAnyTree(imp, modPrefix+"/kit", modPrefix+"/dev", modPrefix+"/desktop", modPrefix+"/ui")
+		}, "layer 3 packages must not import layer 4 kit, dev, desktop or legacy ui")
+	}
+	if top == "kit" {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesAnyTree(imp, modPrefix+"/dev", modPrefix+"/desktop", modPrefix+"/ui", modPrefix+"/internal")
+		}, "layer 4 kit packages must not import dev, desktop, legacy ui or internal packages")
+	}
+
+	c.checkUpperPublicInternalImports(p, top)
+	if isPrivateSubpackage(ip, top) {
+		return
+	}
+	c.checkNonCoreTestsD2Q5(p)
+}
+
+func (c *ruleChecker) checkUpperPublicInternalImports(p *pkgInfo, top string) {
+	allowed := upperInternalAllowlist(top)
+	rule := "cross-platform upper public packages must not import ambi internals"
+	switch top {
+	case "calendar":
+		rule = "calendar may only import internal/cldr among ambi internals"
+	case "dev":
+		rule = "dev may only import internal/corebridge and internal/agentserver among ambi internals"
+	case "desktop":
+		rule = "desktop may only import internal/corebridge among ambi internals"
+	}
+	c.forbidImports(p, func(imp string) bool {
+		return matchesTree(imp, modPrefix+"/internal") && !matchesAnyTree(imp, allowed...)
+	}, rule)
+	if isPrivateSubpackage(p.ImportPath, top) {
+		return
+	}
+	c.forbidTestImports(p, func(imp string) bool {
+		if !matchesTree(imp, modPrefix+"/internal") {
+			return false
+		}
+		if imp == modPrefix+"/internal/testexcl" {
+			return false
+		}
+		return !matchesAnyTree(imp, allowed...)
+	}, rule+" from tests (only internal/testexcl is additionally allowed)")
+}
+
+func (c *ruleChecker) checkNonCoreTestsD2Q5(p *pkgInfo) {
+	if c.spec.tags != "" && c.spec.tags != "ambi_dev" && c.spec.tags != "ambi_metrics" {
+		return
+	}
+	for _, file := range p.TestGoFiles {
+		if !isAllowedInternalTestFile(file) {
+			c.add("non-core public package in-package tests must use *_internal_test.go naming (D2-Q5)", p.ImportPath, file)
+		}
+	}
+	for _, imp := range p.TestImports {
+		if matchesTree(imp, modPrefix+"/dev") {
+			c.add("non-core public package internal tests must not import ambi/dev (D2-Q5)", p.ImportPath, imp)
+		}
+	}
+}
+
+func (c *ruleChecker) checkGPURules(p *pkgInfo) {
+	ip := p.ImportPath
+	if ip == gpuPkg || ip == gpuPkg+"/webgpu" {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesAnyTree(imp,
+				puregoPkg,
+				"syscall/js",
+				gpuPkg+"/wgpunative",
+				gpuPkg+"/browser",
+				gpuPkg+"/webgputest",
+				gpuPkg+"/metalnative",
+			)
+		}, "renderer and interface are backend-independent")
+	}
+	if ip == gpuPkg+"/webgpu" {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) || imp == modPrefix+"/internal/platform"
+		}, "webgpu shares only the surface target")
+	}
+	if ip == gpuPkg+"/webgputest" {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) || imp == gpuPkg+"/webgpu" || imp == modPrefix+"/internal/platform"
+		}, "recording device uses only the device contract and surface target")
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, "syscall/js")
+		}, "recording device is portable")
+	}
+	if !c.spec.target.isMobileOrJS() {
+		if ip == gpuPkg+"/wgpunative" {
+			c.onlyAllowed(p, func(imp string) bool {
+				return isStdlib(imp) || imp == gpuPkg+"/webgpu" || imp == modPrefix+"/internal/platform" ||
+					imp == puregoPkg || imp == "golang.org/x/sys/windows"
+			}, "native binding depends on the device contract")
+		}
+		if ip == modPrefix+"/internal/cmd/gpu-device-cost" {
+			c.onlyAllowed(p, func(imp string) bool {
+				return isStdlib(imp) || imp == gpuPkg || imp == gpuPkg+"/wgpunative" ||
+					imp == modPrefix+"/internal/scene" || imp == puregoPkg || imp == "golang.org/x/sys/windows"
+			}, "device cost tool uses GPU, scene and system memory APIs")
+		}
+	}
+
+	c.checkMetalAndWgpuUsers(p)
+}
+
+func (c *ruleChecker) checkMetalAndWgpuUsers(p *pkgInfo) {
+	ip := p.ImportPath
+	isMetalTag := c.spec.tags == "ambi_metal_native" || c.spec.tags == "ambi_metrics,ambi_metal_native"
+	if c.spec.target.isDarwinArm64() {
+		if ip == gpuPkg+"/metalnative" {
+			c.onlyAllowed(p, func(imp string) bool {
+				return isStdlib(imp) || imp == gpuPkg+"/webgpu" ||
+					imp == modPrefix+"/internal/platform" || matchesTree(imp, puregoPkg)
+			}, "native Metal backend depends on the device contract, surface target and purego only")
+		}
+		if isMetalTag {
+			if ip != gpuPkg+"/wgpunative" && ip != modPrefix+"/internal/cmd/gpu-device-cost" {
+				c.forbidDeps(p, func(dep string) bool {
+					return matchesTree(dep, gpuPkg+"/wgpunative")
+				}, c.spec.tags+" packages outside gpu-device-cost must not depend on wgpunative")
+			}
+			if matchesTree(ip, modPrefix+"/core") {
+				c.forbidTestImports(p, func(imp string) bool {
+					return matchesTree(imp, gpuPkg+"/wgpunative")
+				}, c.spec.tags+" core tests must not import wgpunative")
+			}
+			if ip != modPrefix+"/core" {
+				c.forbidImports(p, func(imp string) bool {
+					return matchesTree(imp, gpuPkg+"/metalnative")
+				}, "only core assembles metalnative under "+c.spec.tags)
+			}
+		}
+	} else if ip == gpuPkg+"/metalnative" {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) || imp == gpuPkg+"/webgpu"
+		}, "non-darwin/arm64 Metal stub depends on webgpu only")
+	}
+
+	if !isMetalTag && ip != gpuPkg+"/metalnative" {
+		c.forbidDeps(p, func(dep string) bool {
+			return matchesTree(dep, gpuPkg+"/metalnative")
+		}, "default build must not depend on metalnative")
+	}
+	if ip != modPrefix+"/core" && ip != modPrefix+"/internal/cmd/gpu-device-cost" {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, gpuPkg+"/wgpunative")
+		}, "only desktop core, the device cost tool and tests assemble the native backend")
+	}
+}
+
+func (c *ruleChecker) checkMobileAndInputRules(p *pkgInfo) {
+	ip := p.ImportPath
+	if c.spec.target.isMobileOrJS() {
+		if matchesTree(ip, modPrefix+"/core") {
+			c.forbidDeps(p, isDesktopBackendOrPurego, c.spec.target.goos+" core has no desktop backend or purego binding")
+		}
+		if ip == modPrefix+"/internal/text" {
+			c.forbidImports(p, func(imp string) bool {
+				return matchesTree(imp, puregoPkg)
+			}, c.spec.target.goos+" text has no desktop purego binding")
+		}
+		if matchesTree(ip, modPrefix+"/internal/platform") {
+			c.forbidImports(p, func(imp string) bool {
+				return matchesTree(imp, puregoPkg)
+			}, c.spec.target.goos+" platform packages have no desktop purego binding")
+		}
+		if ip == modPrefix+"/internal/inputinject" {
+			c.forbidImports(p, func(imp string) bool {
+				return matchesTree(imp, puregoPkg)
+			}, c.spec.target.goos+" input injection has no desktop purego binding")
+		}
+	}
+	if ip == modPrefix+"/internal/inputinject" {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) || imp == puregoPkg || imp == "golang.org/x/sys/windows"
+		}, "input injection uses only system bindings")
+	} else {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal/inputinject")
+		}, "only tests inject system input (D1170)")
+	}
+}
+
+func (c *ruleChecker) checkChartRules(p *pkgInfo) {
+	ip := p.ImportPath
+	if !matchesTree(ip, modPrefix+"/chart") {
+		return
+	}
+	if !isPrivateSubpackage(ip, "chart") {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) || matchesTree(imp, modPrefix+"/core") || matchesTree(imp, modPrefix+"/chart")
+		}, "chart uses the standard library, core and chart only")
+		return
+	}
+	if matchesTree(ip, modPrefix+"/chart/internal") {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) || matchesTree(imp, modPrefix+"/chart")
+		}, "chart internals use the standard library and chart internals only")
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal")
+		}, "chart internals do not use ambi internals")
+	}
+	if matchesAnyTree(ip, modPrefix+"/chart/internal/scale", modPrefix+"/chart/internal/shape") {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesAnyTree(imp, modPrefix+"/ui", modPrefix+"/core", modPrefix+"/agent", modPrefix+"/internal")
+		}, "chart scales and shapes are pure")
+	}
+}
+
+func (c *ruleChecker) onlyAllowed(p *pkgInfo, allow func(string) bool, rule string) {
+	for _, imp := range p.Imports {
+		if !allow(imp) {
+			c.add(rule, p.ImportPath, imp)
+		}
+	}
+}
+
+func (c *ruleChecker) forbidImports(p *pkgInfo, forbid func(string) bool, rule string) {
+	for _, imp := range p.Imports {
+		if forbid(imp) {
+			c.add(rule, p.ImportPath, imp)
+		}
+	}
+}
+
+func (c *ruleChecker) forbidTestImports(p *pkgInfo, forbid func(string) bool, rule string) {
+	for _, imp := range p.TestImports {
+		if forbid(imp) {
+			c.add(rule, p.ImportPath, imp)
+		}
+	}
+	for _, imp := range p.XTestImports {
+		if forbid(imp) {
+			c.add(rule, p.ImportPath, imp)
+		}
+	}
+}
+
+func (c *ruleChecker) forbidDeps(p *pkgInfo, forbid func(string) bool, rule string) {
+	seen := make(map[string]bool)
+	for _, imp := range p.Imports {
+		if !seen[imp] && forbid(imp) {
+			seen[imp] = true
+			c.add(rule, p.ImportPath, imp)
+		}
+	}
+	for _, dep := range p.Deps {
+		if !seen[dep] && forbid(dep) {
+			seen[dep] = true
+			c.add(rule, p.ImportPath, dep)
+		}
+	}
+}
+
+func isStdlib(imp string) bool {
+	if imp == "C" {
+		return false
+	}
+	first, _, _ := strings.Cut(imp, "/")
+	return !strings.Contains(first, ".")
+}
+
+func matchesTree(path, base string) bool {
+	return path == base || strings.HasPrefix(path, base+"/")
+}
+
+func matchesAnyTree(path string, bases ...string) bool {
+	for _, base := range bases {
+		if matchesTree(path, base) {
+			return true
+		}
+	}
+	return false
+}
+
+func isManagedLowLevelInternal(ip string) bool {
+	if !matchesTree(ip, modPrefix+"/internal") {
+		return false
+	}
+	return !matchesAnyTree(ip,
+		modPrefix+"/internal/agentserver",
+		modPrefix+"/internal/cmd",
+		modPrefix+"/internal/gen",
+		modPrefix+"/internal/loads",
+	)
+}
+
+func isAnyPublicOrLegacyUI(ip string) bool {
+	if matchesTree(ip, modPrefix+"/ui") {
+		return true
+	}
+	for _, pkg := range allPublicPkgs {
+		if matchesTree(ip, modPrefix+"/"+pkg) {
+			return true
+		}
+	}
+	return false
+}
+
+func isCorebridgeAllowedPkg(ip string) bool {
+	switch ip {
+	case modPrefix + "/core",
+		modPrefix + "/dev",
+		modPrefix + "/desktop",
+		modPrefix + "/internal/agentserver",
+		modPrefix + "/internal/corebridge":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAgentserverAllowedDefaultPkg(ip string) bool {
+	return ip == modPrefix+"/dev" || ip == modPrefix+"/internal/agentserver"
+}
+
+func isAgentserverAllowedDevPkg(ip string) bool {
+	return ip == modPrefix+"/core" || ip == modPrefix+"/dev" || ip == modPrefix+"/internal/agentserver"
+}
+
+func matchPublicPkg(ip string, list []string) (string, bool) {
+	for _, pkg := range list {
+		if matchesTree(ip, modPrefix+"/"+pkg) {
+			return pkg, true
+		}
+	}
+	return "", false
+}
+
+func isPrivateSubpackage(ip, top string) bool {
+	rest, ok := strings.CutPrefix(ip, modPrefix+"/"+top+"/")
+	if !ok {
+		return false
+	}
+	return slices.Contains(strings.Split(rest, "/"), "internal")
+}
+
+func upperInternalAllowlist(top string) []string {
+	switch top {
+	case "calendar":
+		return []string{modPrefix + "/internal/cldr"}
+	case "dev":
+		return []string{modPrefix + "/internal/corebridge", modPrefix + "/internal/agentserver"}
+	case "desktop":
+		return []string{modPrefix + "/internal/corebridge"}
+	default:
+		return nil
+	}
+}
+
+func isDesktopBackendOrPurego(dep string) bool {
+	return matchesAnyTree(dep,
+		gpuPkg+"/wgpunative",
+		gpuPkg+"/metalnative",
+		modPrefix+"/internal/platform/darwin",
+		modPrefix+"/internal/platform/x11",
+		modPrefix+"/internal/platform/wayland",
+		modPrefix+"/internal/platform/win32",
+		modPrefix+"/internal/platform/linuxwpe",
+		modPrefix+"/internal/platform/linuxdesktop",
+		modPrefix+"/internal/platform/sni",
+		modPrefix+"/internal/platform/accesskit",
+		puregoPkg,
+	)
+}
+
+// isAllowedInternalTestFile reports whether a package-internal test filename
+// obeys D2-Q5 naming: *_internal_test.go, *_internal_<goos>_test.go,
+// *_internal_<goarch>_test.go, or *_internal_<goos>_<goarch>_test.go.
+func isAllowedInternalTestFile(name string) bool {
+	stem, ok := strings.CutSuffix(name, "_test.go")
+	if !ok {
+		return false
+	}
+	if strings.HasSuffix(stem, "_internal") {
+		return true
+	}
+	_, suffix, found := strings.CutLast(stem, "_internal_")
+	if !found {
+		return false
+	}
+	if knownGOOS[suffix] || knownGOARCH[suffix] {
+		return true
+	}
+	left, right, hasSep := strings.Cut(suffix, "_")
+	return hasSep && knownGOOS[left] && knownGOARCH[right]
+}

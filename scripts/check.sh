@@ -150,7 +150,7 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 	fi
 	pass1=(${race_all:+-race -timeout 35m} "${pass1_pkgs[@]}")
 	pass2_pkgs=()
-	for d in core chart; do
+	for d in core dev theme widgets desktop netimage calendar editor chart kit; do
 		[[ -d $d ]] && pass2_pkgs[${#pass2_pkgs[@]}]="./$d/..."
 	done
 	pass2=()

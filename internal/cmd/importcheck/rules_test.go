@@ -1,0 +1,515 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestIsStdlibExcludesCAndDots(t *testing.T) {
+	cases := []struct {
+		imp  string
+		want bool
+	}{
+		{"fmt", true},
+		{"net/http", true},
+		{"encoding/json/v2", true},
+		{"C", false},
+		{"github.com/linuxsong/ambi/core", false},
+		{"golang.org/x/sys/unix", false},
+		{"example.com/foo", false},
+	}
+	for _, tc := range cases {
+		if got := isStdlib(tc.imp); got != tc.want {
+			t.Fatalf("isStdlib(%q) = %v, want %v", tc.imp, got, tc.want)
+		}
+	}
+}
+
+func TestIsAllowedInternalTestFile(t *testing.T) {
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{"client_internal_test.go", true},
+		{"_internal_test.go", true},
+		{"foo_bar_internal_test.go", true},
+		{"foo_internal_darwin_test.go", true},
+		{"foo_internal_linux_test.go", true},
+		{"foo_internal_windows_test.go", true},
+		{"foo_internal_js_test.go", true},
+		{"foo_internal_arm64_test.go", true},
+		{"foo_internal_amd64_test.go", true},
+		{"foo_internal_wasm_test.go", true},
+		{"foo_internal_darwin_arm64_test.go", true},
+		{"foo_internal_linux_amd64_test.go", true},
+		{"foo_internal_js_wasm_test.go", true},
+		{"foo_internal_ios_arm64_test.go", true},
+		{"foo_internal_android_arm64_test.go", true},
+		{"foo_internal_test_internal_darwin_test.go", true},
+		{"protocol_test.go", false},
+		{"internal_test.go", false},
+		{"foo_internal_helper_test.go", false},
+		{"foo_internal_unix_test.go", false},
+		{"foo_internal_arm64_darwin_test.go", false},
+		{"foo_internal_darwin_arm64_extra_test.go", false},
+		{"foo_internal_test.txt", false},
+		{"foo_internal.go", false},
+	}
+	for _, tc := range cases {
+		if got := isAllowedInternalTestFile(tc.name); got != tc.want {
+			t.Fatalf("isAllowedInternalTestFile(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestValidateLoadedPackagesIOSPrecise(t *testing.T) {
+	iosSpec := loadSpec{target: target{goos: "ios", goarch: "arm64"}, cgoEnabled: "0"}
+	linuxSpec := loadSpec{target: target{goos: "linux", goarch: "amd64"}, cgoEnabled: "0"}
+
+	t.Run("ios_allows_exact_main_cgo_link_error", func(t *testing.T) {
+		err := validateLoadedPackages(iosSpec, []pkgInfo{
+			{ImportPath: modPrefix + "/cmd/ambi-agent", Name: "main", Error: &pkgError{Err: iosNoCgoLinkErr}},
+			{ImportPath: modPrefix + "/agent", Name: "agent"},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("ios_rejects_non_main_or_other_error", func(t *testing.T) {
+		cases := []struct {
+			name string
+			spec loadSpec
+			pkgs []pkgInfo
+		}{
+			{
+				name: "empty_packages",
+				spec: iosSpec,
+				pkgs: nil,
+			},
+			{
+				name: "non_main_with_cgo_err",
+				spec: iosSpec,
+				pkgs: []pkgInfo{{ImportPath: modPrefix + "/core", Name: "core", Error: &pkgError{Err: iosNoCgoLinkErr}}},
+			},
+			{
+				name: "main_with_other_err",
+				spec: iosSpec,
+				pkgs: []pkgInfo{{ImportPath: modPrefix + "/cmd/x", Name: "main", Error: &pkgError{Err: "syntax error"}}},
+			},
+			{
+				name: "deps_error",
+				spec: iosSpec,
+				pkgs: []pkgInfo{{ImportPath: modPrefix + "/core", Name: "core", DepsErrors: []pkgError{{Err: "missing dep"}}}},
+			},
+			{
+				name: "linux_with_ios_err",
+				spec: linuxSpec,
+				pkgs: []pkgInfo{{ImportPath: modPrefix + "/cmd/x", Name: "main", Error: &pkgError{Err: iosNoCgoLinkErr}}},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := validateLoadedPackages(tc.spec, tc.pkgs); err == nil {
+					t.Fatalf("expected error for %s, got nil", tc.name)
+				}
+			})
+		}
+	})
+}
+
+func TestRulesMatrixTable(t *testing.T) {
+	darwin := target{goos: "darwin", goarch: "arm64"}
+	linux := target{goos: "linux", goarch: "amd64"}
+	js := target{goos: "js", goarch: "wasm"}
+	android := target{goos: "android", goarch: "arm64"}
+	ios := target{goos: "ios", goarch: "arm64"}
+
+	cases := []struct {
+		name     string
+		spec     loadSpec
+		pkg      pkgInfo
+		wantFail bool
+		wantSub  string
+	}{
+		// Zero CGO check (P0).
+		{
+			name:     "cgo_files_rejected",
+			spec:     loadSpec{target: linux, cgoEnabled: "1", cgoOnly: true},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/x11", CgoFiles: []string{"bridge.go"}},
+			wantFail: true,
+			wantSub:  "cgo is not allowed",
+		},
+		{
+			name: "cgo_empty_ok",
+			spec: loadSpec{target: darwin, cgoEnabled: "1", cgoOnly: true},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/core"},
+		},
+		// Inherited general rules.
+		{
+			name:     "examples_internal_import_rejected",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/examples/hello", Imports: []string{modPrefix + "/internal/layout"}},
+			wantFail: true,
+			wantSub:  "examples use public packages only",
+		},
+		{
+			name: "examples_test_allows_testexcl",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/examples/hello", TestImports: []string{modPrefix + "/internal/testexcl"}},
+		},
+		{
+			name:     "examples_test_rejects_other_internal",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/examples/hello", XTestImports: []string{modPrefix + "/internal/scene"}},
+			wantFail: true,
+			wantSub:  "internal/testexcl only",
+		},
+		{
+			name:     "non_testexcl_rejects_testing_dep",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/scene", Deps: []string{"testing"}},
+			wantFail: true,
+			wantSub:  "must not depend on testing",
+		},
+		{
+			name: "testexcl_allows_testing",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/internal/testexcl", Imports: []string{"testing"}},
+		},
+		{
+			name:     "cmd_ambi_agent_rejects_core",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/cmd/ambi-agent", Imports: []string{modPrefix + "/core"}},
+			wantFail: true,
+			wantSub:  "ambi-agent uses the agent protocol only",
+		},
+		{
+			name: "cmd_ambi_deps_desktop_allows_unix",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/cmd/ambi-dependencies", Imports: []string{modPrefix + "/internal/nativedeps", "golang.org/x/sys/unix"}},
+		},
+		{
+			name:     "cmd_ambi_deps_mobile_rejects_unix",
+			spec:     loadSpec{target: android, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/cmd/ambi-dependencies", Imports: []string{"golang.org/x/sys/unix"}},
+			wantFail: true,
+			wantSub:  "mobile/js builds use nativedeps and stdlib only",
+		},
+		{
+			name:     "agent_rejects_non_stdlib",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/agent", Imports: []string{"golang.org/x/sys/unix"}},
+			wantFail: true,
+			wantSub:  "agent protocol uses the standard library only",
+		},
+		// internal/agentserver allowing unix/windows while isolating core/dev.
+		{
+			name: "agentserver_allows_agent_corebridge_unix_windows",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/internal/agentserver",
+				Imports:    []string{"encoding/json", modPrefix + "/agent", modPrefix + "/internal/corebridge", "golang.org/x/sys/unix", "golang.org/x/sys/windows"},
+			},
+		},
+		{
+			name:     "agentserver_rejects_platform",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/agentserver", Imports: []string{modPrefix + "/internal/platform"}},
+			wantFail: true,
+			wantSub:  "agentserver uses stdlib, agent, corebridge and golang.org/x/sys/(unix|windows) only",
+		},
+		{
+			name:     "agentserver_rejects_core_caller_in_default",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{modPrefix + "/internal/agentserver"}},
+			wantFail: true,
+			wantSub:  "default builds outside dev must not import internal/agentserver",
+		},
+		{
+			name: "agentserver_allows_core_caller_in_ambi_dev",
+			spec: loadSpec{target: linux, tags: "ambi_dev", cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{modPrefix + "/internal/agentserver"}},
+		},
+		{
+			name:     "agentserver_rejects_widgets_in_ambi_dev",
+			spec:     loadSpec{target: linux, tags: "ambi_dev", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/widgets", Imports: []string{modPrefix + "/internal/agentserver"}},
+			wantFail: true,
+			wantSub:  "only core (-tags ambi_dev) and dev may import internal/agentserver",
+		},
+		// internal/corebridge restrictions.
+		{
+			name:     "corebridge_rejects_non_stdlib",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/corebridge", Imports: []string{modPrefix + "/core"}},
+			wantFail: true,
+			wantSub:  "corebridge uses the standard library only",
+		},
+		{
+			name:     "corebridge_rejects_widgets_test_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/widgets", XTestImports: []string{modPrefix + "/internal/corebridge"}},
+			wantFail: true,
+			wantSub:  "only core, dev, desktop and internal/agentserver",
+		},
+		// P1-1: D2-Q5 non-core public package rules.
+		{
+			name:     "p1_1_non_internal_test_filename_rejected_default",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/agent", TestGoFiles: []string{"protocol_test.go"}},
+			wantFail: true,
+			wantSub:  "*_internal_test.go",
+		},
+		{
+			name:     "p1_1_non_internal_test_filename_rejected_ambi_dev",
+			spec:     loadSpec{target: darwin, tags: "ambi_dev", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/widgets", TestGoFiles: []string{"button_test.go"}},
+			wantFail: true,
+			wantSub:  "*_internal_test.go",
+		},
+		{
+			name:     "p1_1_non_internal_test_filename_rejected_ambi_metrics",
+			spec:     loadSpec{target: linux, tags: "ambi_metrics", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/chart", TestGoFiles: []string{"axis_test.go"}},
+			wantFail: true,
+			wantSub:  "*_internal_test.go",
+		},
+		{
+			name: "p1_1_internal_test_filename_allowed_and_private_subpkg_exempt",
+			spec: loadSpec{target: linux, tags: "ambi_dev", cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/chart/internal/scale", TestGoFiles: []string{"scale_test.go"}, TestImports: []string{modPrefix + "/dev"}},
+		},
+		{
+			name:     "p1_1_internal_test_dev_import_rejected_under_ambi_metrics",
+			spec:     loadSpec{target: linux, tags: "ambi_metrics", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/widgets", TestGoFiles: []string{"button_internal_test.go"}, TestImports: []string{modPrefix + "/dev"}},
+			wantFail: true,
+			wantSub:  "must not import ambi/dev",
+		},
+		{
+			name:     "p1_1_upper_prod_never_allows_testexcl",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/widgets", Imports: []string{modPrefix + "/internal/testexcl"}},
+			wantFail: true,
+			wantSub:  "must not import ambi internals",
+		},
+		{
+			name: "p1_1_upper_test_allows_testexcl",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/widgets", XTestImports: []string{modPrefix + "/internal/testexcl"}},
+		},
+		{
+			name:     "p1_1_calendar_prod_allows_cldr_only",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/calendar", Imports: []string{modPrefix + "/internal/cldr", modPrefix + "/internal/testexcl"}},
+			wantFail: true,
+			wantSub:  "calendar may only import internal/cldr",
+		},
+		{
+			name: "p1_1_calendar_test_allows_cldr_and_testexcl",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/calendar", XTestImports: []string{modPrefix + "/internal/cldr", modPrefix + "/internal/testexcl"}},
+		},
+		{
+			name: "p1_1_dev_allows_corebridge_agentserver_and_test_testexcl",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/dev",
+				Imports:      []string{modPrefix + "/internal/corebridge", modPrefix + "/internal/agentserver"},
+				XTestImports: []string{modPrefix + "/internal/testexcl"},
+			},
+		},
+		{
+			name:     "p1_1_desktop_rejects_agentserver",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/desktop", Imports: []string{modPrefix + "/internal/agentserver"}},
+			wantFail: true,
+			wantSub:  "desktop may only import internal/corebridge",
+		},
+		{
+			name:     "p1_1_chart_test_rejects_other_internal",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/chart", XTestImports: []string{modPrefix + "/internal/scene"}},
+			wantFail: true,
+			wantSub:  "must not import ambi internals from tests",
+		},
+		// P1-2: transitive mobile/js core deps, core under ambi_dev, layer 2 isolation, excluded internal/*.
+		{
+			name:     "p1_2_js_core_transitive_metalnative_rejected",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{gpuPkg + "/metalnative"}},
+			wantFail: true,
+			wantSub:  "js core has no desktop backend or purego binding",
+		},
+		{
+			name:     "p1_2_android_core_transitive_accesskit_rejected",
+			spec:     loadSpec{target: android, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{modPrefix + "/internal/platform/accesskit"}},
+			wantFail: true,
+			wantSub:  "android core has no desktop backend or purego binding",
+		},
+		{
+			name:     "p1_2_ios_core_transitive_sni_and_purego_rejected",
+			spec:     loadSpec{target: ios, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{modPrefix + "/internal/platform/sni"}},
+			wantFail: true,
+			wantSub:  "ios core has no desktop backend or purego binding",
+		},
+		{
+			name:     "p1_2_core_ambi_dev_rejects_encoding_json",
+			spec:     loadSpec{target: linux, tags: "ambi_dev", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{"encoding/json"}},
+			wantFail: true,
+			wantSub:  "core (-tags ambi_dev) must not directly import",
+		},
+		{
+			name:     "p1_2_core_ambi_dev_rejects_net_http_dep",
+			spec:     loadSpec{target: linux, tags: "ambi_dev", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{"net/http"}},
+			wantFail: true,
+			wantSub:  "core (-tags ambi_dev) must not transitively depend",
+		},
+		{
+			name:     "p1_2_core_ambi_dev_rejects_regexp_dep_off_darwin",
+			spec:     loadSpec{target: linux, tags: "ambi_dev", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{"regexp"}},
+			wantFail: true,
+			wantSub:  "linux core must not transitively depend on regexp",
+		},
+		{
+			name: "p1_2_core_ambi_dev_allows_agent_dep_and_darwin_regexp_dep",
+			spec: loadSpec{target: darwin, tags: "ambi_dev", cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/core",
+				Imports:    []string{modPrefix + "/internal/agentserver", modPrefix + "/agent"},
+				Deps:       []string{modPrefix + "/agent", "regexp"},
+			},
+		},
+		{
+			name:     "p1_2_text_rejects_regexp_on_darwin",
+			spec:     loadSpec{target: darwin, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/text/shaper", Deps: []string{"regexp/syntax"}},
+			wantFail: true,
+			wantSub:  "internal/text must not depend on regexp on any platform",
+		},
+		{
+			name:     "p1_2_dev_rejects_widgets",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/dev", Imports: []string{modPrefix + "/widgets"}},
+			wantFail: true,
+			wantSub:  "dev must not import widgets, theme, chart, netimage or collections",
+		},
+		{
+			name:     "p1_2_widgets_rejects_theme",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/widgets", Imports: []string{modPrefix + "/theme"}},
+			wantFail: true,
+			wantSub:  "widgets must not import theme",
+		},
+		{
+			name:     "p1_2_theme_rejects_external_pkg",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/theme", Imports: []string{modPrefix + "/widgets"}},
+			wantFail: true,
+			wantSub:  "theme may only import stdlib, core and theme packages",
+		},
+		{
+			name: "p1_2_collections_allows_core_and_self",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/collections", Imports: []string{"slices", modPrefix + "/core", modPrefix + "/collections/rbtree"}},
+		},
+		{
+			name:     "p1_2_chart_subpkg_rejects_widgets",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/chart/series", Imports: []string{modPrefix + "/widgets"}},
+			wantFail: true,
+			wantSub:  "chart uses the standard library, core and chart only",
+		},
+		{
+			name:     "p1_2_chart_internal_rejects_core",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/chart/internal/geom", Imports: []string{modPrefix + "/core"}},
+			wantFail: true,
+			wantSub:  "chart internals use the standard library and chart internals only",
+		},
+		{
+			name:     "p1_2_chart_internal_scale_rejects_agent",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/chart/internal/scale", Imports: []string{modPrefix + "/agent"}},
+			wantFail: true,
+			wantSub:  "chart scales and shapes are pure",
+		},
+		{
+			name:     "p1_2_future_swrender_internal_rejects_core",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/swrender/cpu", Imports: []string{modPrefix + "/core"}},
+			wantFail: true,
+			wantSub:  "low-level internal packages must not import public packages",
+		},
+		{
+			name: "p1_2_internal_cmd_gen_loads_excluded",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/internal/loads/bench", Imports: []string{modPrefix + "/core"}},
+		},
+		// GPU & metalnative rules.
+		{
+			name: "metalnative_darwin_arm64_allows_purego_objc",
+			spec: loadSpec{target: darwin, tags: "ambi_metal_native", cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: gpuPkg + "/metalnative", Imports: []string{gpuPkg + "/webgpu", modPrefix + "/internal/platform", puregoPkg + "/objc"}},
+		},
+		{
+			name:     "metalnative_default_build_disallows_dep",
+			spec:     loadSpec{target: darwin, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{gpuPkg + "/metalnative"}},
+			wantFail: true,
+			wantSub:  "default build must not depend on metalnative",
+		},
+		{
+			name:     "metal_tag_disallows_wgpunative_in_core_tests",
+			spec:     loadSpec{target: darwin, tags: "ambi_metrics,ambi_metal_native", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", TestImports: []string{gpuPkg + "/wgpunative"}},
+			wantFail: true,
+			wantSub:  "core tests must not import wgpunative",
+		},
+		{
+			name:     "metalnative_non_darwin_rejects_platform",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg + "/metalnative", Imports: []string{modPrefix + "/internal/platform"}},
+			wantFail: true,
+			wantSub:  "non-darwin/arm64 Metal stub depends on webgpu only",
+		},
+		{
+			name:     "inputinject_caller_rejected",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/x11", Imports: []string{modPrefix + "/internal/inputinject"}},
+			wantFail: true,
+			wantSub:  "only tests inject system input",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkLoadedSet(loadedSet{spec: tc.spec, pkgs: []pkgInfo{tc.pkg}})
+			if tc.wantFail {
+				if len(got) == 0 {
+					t.Fatalf("expected violation containing %q, got none", tc.wantSub)
+				}
+				found := false
+				for _, v := range got {
+					if strings.Contains(v.rule, tc.wantSub) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("violations %+v did not contain %q", got, tc.wantSub)
+				}
+				return
+			}
+			if len(got) > 0 {
+				t.Fatalf("expected no violations, got %+v", got)
+			}
+		})
+	}
+}

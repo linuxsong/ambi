@@ -2,17 +2,14 @@ package corebridge
 
 import (
 	"context"
-	"errors"
 	"go/parser"
 	"go/token"
-	"image"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 type dummyApp struct {
@@ -27,9 +24,8 @@ func (*dummyHook) OnResolveWaiters(any) {}
 func (*dummyHook) OnAppClosing()        {}
 
 type dummyAppHandle struct {
-	app        *dummyApp
-	extensions map[string]any
-	hook       AgentHook
+	app  *dummyApp
+	hook AgentHook
 }
 
 func (h *dummyAppHandle) Post(fn func()) bool {
@@ -51,21 +47,6 @@ func (h *dummyAppHandle) RunSync(ctx context.Context, fn func()) error {
 }
 
 func (h *dummyAppHandle) Alive() bool { return h.app != nil }
-
-func (h *dummyAppHandle) PlatformApp() any { return h.app }
-
-func (h *dummyAppHandle) RegisterDesktopExtension(key string, ext any) error {
-	if h.extensions == nil {
-		h.extensions = map[string]any{}
-	}
-	h.extensions[key] = ext
-	return nil
-}
-
-func (h *dummyAppHandle) DesktopExtension(key string) (any, bool) {
-	ext, ok := h.extensions[key]
-	return ext, ok
-}
 
 func (h *dummyAppHandle) AttachAgentHook(hook AgentHook) (detach func(), err error) {
 	h.hook = hook
@@ -237,14 +218,14 @@ func TestRegisterValidationAndDuplicatePanic(t *testing.T) {
 		Register(ext)
 
 		app := &dummyApp{name: "intact"}
-		if ah := AppBridge(app); ah == nil || ah.PlatformApp() != app {
-			t.Fatalf("AppBridge after valid Register = %v, want handle for %p", ah, app)
+		if ah := AppBridge(app); ah == nil || !ah.Alive() {
+			t.Fatalf("AppBridge after valid Register = %v, want alive handle for %p", ah, app)
 		}
 
 		assertPanicsWith(t, "corebridge: incomplete extractor registration", func() {
 			Register(Extractor{AppBridge: ext.AppBridge})
 		})
-		if ah := AppBridge(app); ah == nil || ah.PlatformApp() != app {
+		if ah := AppBridge(app); ah == nil || !ah.Alive() {
 			t.Fatalf("AppBridge after failed incomplete Register = %v, want intact handle for %p", ah, app)
 		}
 		if hh := NewHeadless(HeadlessConfig{App: app}); hh == nil || hh.App() != app {
@@ -377,24 +358,30 @@ func TestMultiInstanceIsolationAndTypeMismatch(t *testing.T) {
 				name := "app-" + strconv.Itoa(i)
 				app := &dummyApp{name: name}
 				ah := AppBridge(app)
-				if ah == nil {
-					t.Fatalf("AppBridge(%s) = nil", name)
+				if ah == nil || !ah.Alive() {
+					t.Fatalf("AppBridge(%s) = %v, want alive handle", name, ah)
 				}
-				if got, ok := ah.PlatformApp().(*dummyApp); !ok || got != app {
-					t.Fatalf("PlatformApp() = %v, want %p", got, app)
+				posted := false
+				if !ah.Post(func() { posted = true }) || !posted {
+					t.Fatalf("Post did not run callback for %s", name)
 				}
-				if err := ah.RegisterDesktopExtension("tray", name); err != nil {
-					t.Fatalf("RegisterDesktopExtension failed: %v", err)
+				synced := false
+				if err := ah.RunSync(t.Context(), func() { synced = true }); err != nil || !synced {
+					t.Fatalf("RunSync failed for %s: synced=%v err=%v", name, synced, err)
 				}
-				if ext, ok := ah.DesktopExtension("tray"); !ok || ext != name {
-					t.Fatalf("DesktopExtension = (%v, %v), want (%q, true)", ext, ok, name)
+				detach, err := ah.AttachAgentHook(&dummyHook{})
+				if err != nil || detach == nil {
+					t.Fatalf("AttachAgentHook failed for %s: detachNil=%t err=%v", name, detach == nil, err)
 				}
+				detach()
+
 				hh := NewHeadless(HeadlessConfig{
-					App:    app,
-					Root:   name,
-					Width:  800,
-					Height: 600,
-					Scale:  2,
+					App:       app,
+					Root:      name,
+					Width:     800,
+					Height:    600,
+					Scale:     2,
+					Direction: LayoutDirectionLeftToRight,
 				})
 				if hh == nil {
 					t.Fatal("NewHeadless returned nil")
@@ -411,58 +398,43 @@ func TestMultiInstanceIsolationAndTypeMismatch(t *testing.T) {
 	})
 }
 
-func TestErrDidNotSettleAndOptionalInterfaces(t *testing.T) {
+func TestM12DTOAndEncodingConstants(t *testing.T) {
 	t.Parallel()
-	wrapped := errors.Join(errors.New("frame limit"), ErrDidNotSettle)
-	if !errors.Is(wrapped, ErrDidNotSettle) {
-		t.Fatalf("errors.Is(%v, ErrDidNotSettle) = false", wrapped)
+	if OverflowVisible != 0 || OverflowHidden != 1 || OverflowScroll != 2 {
+		t.Fatalf("unexpected Overflow constants: %d %d %d", OverflowVisible, OverflowHidden, OverflowScroll)
+	}
+	if DirectionRow != 0 || DirectionColumn != 1 || DirectionRowReverse != 2 || DirectionColumnReverse != 3 || DirectionGrid != 4 {
+		t.Fatalf("unexpected Direction constants: %d %d %d %d %d",
+			DirectionRow, DirectionColumn, DirectionRowReverse, DirectionColumnReverse, DirectionGrid)
+	}
+	if LayoutDirectionAutomatic != 0 || LayoutDirectionLeftToRight != 1 || LayoutDirectionRightToLeft != 2 {
+		t.Fatalf("unexpected LayoutDirection constants: %d %d %d",
+			LayoutDirectionAutomatic, LayoutDirectionLeftToRight, LayoutDirectionRightToLeft)
 	}
 
-	// Compile-time check that DTOs and optional interfaces remain self-contained
-	// pure-value contracts using only Go standard library types.
-	var _ = (HeadlessInput)(nil)
-	var _ = (HeadlessMotion)(nil)
-	var _ = (HeadlessSemantics)(nil)
-	var _ = (HeadlessAsync)(nil)
-	var _ = (HeadlessWindowing)(nil)
-	var _ = func(w HeadlessWindowing) (*image.RGBA, error) { return w.Screenshot() }
-	var _ = PointerEvent{
-		Phase:         1,
-		Primary:       true,
-		Width:         120,
-		Height:        40,
-		Pressure:      0.5,
-		TiltX:         10,
-		TiltY:         -5,
-		Twist:         45,
-		ContactWidth:  12,
-		ContactHeight: 14,
-		Eraser:        false,
-		Time:          time.Unix(1, 0),
-	}
-	var _ = AXNodeSnapshot{
-		ID:       "root",
-		Role:     "window",
-		Bounds:   Rect{Width: 640, Height: 480},
-		Children: []*AXNodeSnapshot{{ID: "btn", Role: "button"}},
-	}
 	var _ = InspectInfo{
 		NodeID: 1,
 		Role:   "button",
+		Bounds: Rect{X: 1, Y: 2, Width: 30, Height: 40},
 		Style: InspectStyle{
-			BorderWidths: [4]float32{1, 1, 1, 1},
-			OverflowX:    1,
-			OverflowY:    2,
+			Background:   ColorRGBA{R: 1, G: 0.5, B: 0.25, A: 1},
+			BorderWidths: [4]float32{1, 2, 3, 4},
+			CornerRadii:  [4]float32{2, 4, 6, 8},
+			OverflowX:    OverflowHidden,
+			OverflowY:    OverflowScroll,
+			Direction:    DirectionColumn,
 			GapX:         4,
 			GapY:         8,
 			FlexGrow:     1,
 			FlexShrink:   0,
 			Elevation:    2,
+			Cursor:       1,
 		},
-		Text:   &InspectText{Redacted: true},
-		Scroll: &InspectScroll{CanScrollY: true},
+		Text: &InspectText{Redacted: true},
 	}
+	var _ = FrameCounters{Renders: 1, Layouts: 2, Paints: 3, PathRasterizations: 4}
 	var _ = HeadlessConfig{
+		Direction:            LayoutDirectionRightToLeft,
 		VerifyIncremental:    false,
 		VerifyIncrementalSet: true,
 	}
@@ -474,6 +446,7 @@ func TestStdlibOnlyImports(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
+	forbidden := []string{"encoding/json", "net/http", "regexp", "flag", "net"}
 	fset := token.NewFileSet()
 	parsed := 0
 	for _, entry := range entries {
@@ -493,6 +466,11 @@ func TestStdlibOnlyImports(t *testing.T) {
 			}
 			if path == "C" || strings.Contains(path, ".") {
 				t.Fatalf("non-stdlib import %q in %s violates stdlib-only contract", path, name)
+			}
+			for _, ban := range forbidden {
+				if path == ban || strings.HasPrefix(path, ban+"/") {
+					t.Fatalf("forbidden import %q in %s violates lightweight bridge contract", path, name)
+				}
 			}
 		}
 	}

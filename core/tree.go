@@ -1,0 +1,536 @@
+package core
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+)
+
+type nodeSubscriber struct {
+	tree      *treeStore
+	nodeID    NodeID
+	isRoot    bool
+	state     computedState
+	deps      []depRecord
+	nextReads *readRecorder
+}
+
+func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
+	if dirty {
+		s.state = computedDirty
+	} else if s.state == computedClean {
+		s.state = computedCheck
+	}
+	if s.isRoot || s.tree == nil {
+		return
+	}
+	if target := s.tree.arena.resolve(s.nodeID); target != nil {
+		// Propagate only subDirtyReconcile for check-only invalidations so clean
+		// components can short-circuit Check->Clean without a forced rebuild.
+		flag := subDirtyReconcile
+		if dirty {
+			flag = dirtyReconcile
+		}
+		s.tree.markDirty(target, flag)
+	}
+}
+
+func (s *nodeSubscriber) beginRecord() *readRecorder {
+	rec := &readRecorder{}
+	s.nextReads = rec
+	return rec
+}
+
+func (s *nodeSubscriber) commitRecord() {
+	if s.nextReads == nil {
+		return
+	}
+	next := s.nextReads.reads
+	s.nextReads = nil
+	old := s.deps
+	for _, oldRec := range old {
+		if !containsDep(next, oldRec.dep) {
+			oldRec.dep.depUnsubscribe(s)
+		}
+	}
+	for _, newRec := range next {
+		if !containsDep(old, newRec.dep) {
+			newRec.dep.depSubscribe(s)
+		}
+	}
+	clear(old)
+	s.deps = next
+	s.state = computedClean
+}
+
+func (s *nodeSubscriber) abortRecord() {
+	s.nextReads = nil
+}
+
+func (s *nodeSubscriber) clearDeps() {
+	for _, rec := range s.deps {
+		rec.dep.depUnsubscribe(s)
+	}
+	clear(s.deps)
+	s.deps = nil
+	s.nextReads = nil
+}
+
+func (s *nodeSubscriber) needsRun(app *App) bool {
+	if s == nil || s.state == computedDirty {
+		return true
+	}
+	if s.state == computedClean {
+		return false
+	}
+	var localSink notifyPass
+	completed := false
+	defer func() {
+		if localSink.hasPending() {
+			localSink.finishOnExit(completed)
+		}
+	}()
+	for _, rec := range s.deps {
+		rec.dep.depPull(&localSink, "", app, nil)
+		if rec.dep.depVersion() != rec.version {
+			completed = true
+			// Upgrade to computedDirty so repeated queries in the same frame skip depPull.
+			s.state = computedDirty
+			return true
+		}
+	}
+	completed = true
+	s.state = computedClean
+	return false
+}
+
+// idIndex maps canonical external paths to live NodeIDs and back.
+// Explicit IDs name only their own node; ScopeID segments and keyed Each rows
+// establish descendant namespaces with segment-wise escaping.
+type idIndex struct {
+	pathByID        map[NodeID]string
+	idByPath        map[string]NodeID
+	duplicateErrors []error
+}
+
+type idEntry struct {
+	id         NodeID
+	rawPath    string
+	isExplicit bool
+}
+
+type idScope struct {
+	prefix   string
+	hasScope bool
+}
+
+func appendScopeSegment(prefix string, hasScope bool, seg string, allowEmpty bool) (string, bool) {
+	if !allowEmpty && seg == "" {
+		return prefix, hasScope
+	}
+	esc := EscapePathSegment(seg)
+	if !hasScope {
+		return esc, true
+	}
+	return prefix + "/" + esc, true
+}
+
+func joinScopeAndName(prefix string, hasScope bool, name string) string {
+	esc := EscapePathSegment(name)
+	if !hasScope {
+		return esc
+	}
+	return prefix + "/" + esc
+}
+
+func (idx *idIndex) rebuild(root *RenderNode, allowDuplicates bool) {
+	if idx.pathByID == nil {
+		idx.pathByID = make(map[NodeID]string)
+	} else {
+		clear(idx.pathByID)
+	}
+	if idx.idByPath == nil {
+		idx.idByPath = make(map[string]NodeID)
+	} else {
+		clear(idx.idByPath)
+	}
+	idx.duplicateErrors = idx.duplicateErrors[:0]
+	if root == nil {
+		return
+	}
+
+	var entries []idEntry
+	reserved := make(map[string]struct{})
+	scopeCounts := make(map[string]map[nodeKind]int)
+	collectIDEntries(root, idScope{}, scopeCounts, &entries, reserved)
+
+	taken := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		finalPath := idx.assignPath(entry, taken, reserved, allowDuplicates)
+		taken[finalPath] = struct{}{}
+		idx.pathByID[entry.id] = finalPath
+		idx.idByPath[finalPath] = entry.id
+	}
+}
+
+func (idx *idIndex) assignPath(entry idEntry, taken, reserved map[string]struct{}, allowDuplicates bool) string {
+	_, used := taken[entry.rawPath]
+	if !used && (entry.isExplicit || !containsString(reserved, entry.rawPath)) {
+		return entry.rawPath
+	}
+	if entry.isExplicit && !allowDuplicates {
+		idx.duplicateErrors = append(idx.duplicateErrors, fmt.Errorf("core: duplicate id %q", entry.rawPath))
+	}
+	for suffix := 2; ; suffix++ {
+		cand := entry.rawPath + "#" + strconv.Itoa(suffix)
+		if !containsString(taken, cand) && !containsString(reserved, cand) {
+			return cand
+		}
+	}
+}
+
+func containsString(set map[string]struct{}, s string) bool {
+	_, ok := set[s]
+	return ok
+}
+
+func collectIDEntries(n *RenderNode, scope idScope, scopeCounts map[string]map[nodeKind]int, entries *[]idEntry, reserved map[string]struct{}) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	nodeScope := scope
+	if n.cold != nil {
+		nodeScope = advanceNodeIDScope(scope, n.cold)
+	}
+	rawPath, isExplicit := computeNodeRawPath(n, nodeScope, scopeCounts)
+	if isExplicit {
+		reserved[rawPath] = struct{}{}
+	}
+	*entries = append(*entries, idEntry{
+		id:         n.id,
+		rawPath:    rawPath,
+		isExplicit: isExplicit,
+	})
+	for _, ch := range n.children {
+		collectIDEntries(ch, nodeScope, scopeCounts, entries, reserved)
+	}
+}
+
+func advanceNodeIDScope(scope idScope, c *nodeCold) idScope {
+	next := scope
+	if c.inEachRow {
+		pos := min(max(c.eachRowScopePos, 0), len(c.scopeIDs))
+		for _, seg := range c.scopeIDs[:pos] {
+			if seg != "" {
+				next.prefix, next.hasScope = appendScopeSegment(next.prefix, next.hasScope, seg, false)
+			}
+		}
+		next.prefix, next.hasScope = appendScopeSegment(next.prefix, next.hasScope, c.eachRowKey, true)
+		for _, seg := range c.scopeIDs[pos:] {
+			if seg != "" {
+				next.prefix, next.hasScope = appendScopeSegment(next.prefix, next.hasScope, seg, false)
+			}
+		}
+		return next
+	}
+	for _, seg := range c.scopeIDs {
+		if seg == "" {
+			continue
+		}
+		next.prefix, next.hasScope = appendScopeSegment(next.prefix, next.hasScope, seg, false)
+	}
+	return next
+}
+
+func computeNodeRawPath(n *RenderNode, scope idScope, scopeCounts map[string]map[nodeKind]int) (path string, isExplicit bool) {
+	if n.cold != nil && n.cold.explicitID != "" {
+		return joinScopeAndName(scope.prefix, scope.hasScope, n.cold.explicitID), true
+	}
+	scopeKey := ""
+	if scope.hasScope {
+		// Prefix with NUL so an empty-key Each row never shares counters with the root scope.
+		scopeKey = "\x00" + scope.prefix
+	}
+	counts := scopeCounts[scopeKey]
+	if counts == nil {
+		counts = make(map[nodeKind]int)
+		scopeCounts[scopeKey] = counts
+	}
+	seq := counts[n.kind]
+	counts[n.kind] = seq + 1
+	label := "~" + kindTagName(n.kind) + "[" + strconv.Itoa(seq) + "]"
+	return joinScopeAndName(scope.prefix, scope.hasScope, label), false
+}
+
+func (idx *idIndex) resolveByPath(path string) NodeID {
+	if idx == nil {
+		return 0
+	}
+	return idx.idByPath[path]
+}
+
+func (idx *idIndex) pathOf(id NodeID) string {
+	if idx == nil {
+		return ""
+	}
+	return idx.pathByID[id]
+}
+
+// treeStore owns the live RenderNode arena, root subscription, GlobalKey table,
+// external ID index, and scope dependency roots for a single tree instance.
+type treeStore struct {
+	app               *App
+	arena             nodeArena
+	root              NodeID
+	rootSub           *nodeSubscriber
+	globalKeys        map[GlobalKey]NodeID
+	ids               idIndex
+	themeDep          *sourceCore
+	layoutDirDep      *sourceCore
+	defaultEnvDeps    map[uint32]*sourceCore
+	nodeErrors        []error
+	allowDuplicateIDs bool
+}
+
+func newTreeStore(app *App) *treeStore {
+	if app == nil {
+		app = NewApp()
+	}
+	t := &treeStore{
+		app:            app,
+		globalKeys:     make(map[GlobalKey]NodeID),
+		themeDep:       &sourceCore{ownerApp: app},
+		layoutDirDep:   &sourceCore{ownerApp: app},
+		defaultEnvDeps: make(map[uint32]*sourceCore),
+	}
+	t.rootSub = &nodeSubscriber{
+		tree:   t,
+		isRoot: true,
+		state:  computedDirty,
+	}
+	return t
+}
+
+func (t *treeStore) rootNode() *RenderNode {
+	if t == nil {
+		return nil
+	}
+	return t.arena.resolve(t.root)
+}
+
+func (t *treeStore) baseCx() *Cx {
+	return &Cx{
+		app:            t.app,
+		theme:          t.app.Theme(),
+		themeDep:       t.themeDep,
+		layoutDir:      t.app.LayoutDirection(),
+		layoutDirDep:   t.layoutDirDep,
+		defaultEnvDeps: t.defaultEnvDeps,
+	}
+}
+
+func (t *treeStore) onThemeChanged() {
+	if t == nil {
+		return
+	}
+	t.themeDep.notifyChanged()
+	if root := t.rootNode(); root != nil {
+		t.markDirty(root, dirtyStyle|dirtyPaint)
+	}
+}
+
+func (t *treeStore) onLayoutDirectionChanged() {
+	if t == nil {
+		return
+	}
+	t.layoutDirDep.notifyChanged()
+	if root := t.rootNode(); root != nil {
+		t.markDirty(root, dirtyStyle|dirtyPaint)
+	}
+}
+
+func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
+	if n == nil || flags == 0 || n.flags&flagDead != 0 {
+		return
+	}
+	n.dirty |= flags
+	if flags&(dirtyReconcile|subDirtyReconcile) == 0 {
+		return
+	}
+	for p := n.parentPtr; p != nil; p = p.parentPtr {
+		if p.dirty&subDirtyReconcile != 0 {
+			return
+		}
+		p.dirty |= subDirtyReconcile
+	}
+}
+
+func isDescendantOrSelf(n, ancestor *RenderNode) bool {
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if cur == ancestor {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *treeStore) markDepSubscribersInSubtree(ancestor *RenderNode, dep *sourceCore) {
+	if t == nil || ancestor == nil || dep == nil {
+		return
+	}
+	root := t.rootNode()
+	dep.subs.forEach(func(sub subscriber) {
+		t.invalidateSubtreeSubscriber(ancestor, root, sub)
+	})
+}
+
+func (t *treeStore) invalidateSubtreeSubscriber(ancestor, root *RenderNode, sub subscriber) {
+	switch s := sub.(type) {
+	case *nodeSubscriber:
+		if s == nil {
+			return
+		}
+		if s.isRoot {
+			if ancestor == root {
+				s.state = computedDirty
+			}
+			return
+		}
+		if target := t.arena.resolve(s.nodeID); target != nil && isDescendantOrSelf(target, ancestor) {
+			s.state = computedDirty
+			t.markDirty(target, dirtyReconcile)
+		}
+	case *effectNode:
+		if s == nil || !s.activated || s.disposed || s.running {
+			return
+		}
+		slot, ok := s.scope.(*componentSlot)
+		if !ok || slot == nil || slot.ownerTree != t {
+			return
+		}
+		target := t.arena.resolve(slot.ownerNodeID)
+		if target == nil || !isDescendantOrSelf(target, ancestor) {
+			return
+		}
+		s.state = computedDirty
+		t.app.enqueueEffect(s)
+		t.app.schedulePostIfReady()
+	default:
+	}
+}
+
+func (t *treeStore) findEnvDep(parent *envScope, keyID uint32) *sourceCore {
+	for s := parent; s != nil; s = s.parent {
+		if s.keyID == keyID {
+			return s.dep
+		}
+	}
+	return t.defaultEnvDeps[keyID]
+}
+
+func collectSubtreeSlotsPostOrder(n *RenderNode, out *[]*RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	for _, ch := range slices.Backward(n.children) {
+		collectSubtreeSlotsPostOrder(ch, out)
+	}
+	if n.cold != nil && n.cold.comp != nil {
+		*out = append(*out, n)
+	}
+}
+
+func markNodeDead(t *treeStore, n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	if c := n.cold; c != nil {
+		if c.globalKey.Valid() && t.globalKeys[c.globalKey] == n.id {
+			delete(t.globalKeys, c.globalKey)
+		}
+		if c.ref != nil {
+			if c.ref.NodeID() == n.id {
+				c.ref.unbind()
+			}
+			c.ref = nil
+		}
+		if c.buildSub != nil {
+			c.buildSub.clearDeps()
+			c.buildSub = nil
+		}
+		if c.comp != nil {
+			c.comp.ownerTree = nil
+			c.comp.ownerNodeID = 0
+		}
+		clear(c.envScopes)
+		c.envScopes = nil
+		c.theme = nil
+		clear(c.eachMap)
+		c.eachMap = nil
+	}
+	n.children = nil
+	t.arena.markDead(n)
+}
+
+func markSubtreeDead(t *treeStore, n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	for _, ch := range slices.Backward(n.children) {
+		markSubtreeDead(t, ch)
+	}
+	markNodeDead(t, n)
+}
+
+func (t *treeStore) buildNodeCx(n *RenderNode, baseCx *Cx) *Cx {
+	if n == nil {
+		return baseCx
+	}
+	var stack [16]*RenderNode
+	anc := stack[:0]
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		anc = append(anc, cur)
+	}
+	cx := baseCx
+	for _, ancNode := range slices.Backward(anc) {
+		cx = childCxForNode(cx, ancNode)
+	}
+	return cx
+}
+
+func commitReconcileLifecycle(t *treeStore, st *phase1State, baseCx *Cx) {
+	if t == nil || st == nil {
+		return
+	}
+	if len(st.pendingUnmount) == 0 && len(st.pendingMount) == 0 {
+		t.arena.drainPendingFree(nil)
+		return
+	}
+	t.app.withPhase(phaseDraining, func() {
+		for _, u := range st.pendingUnmount {
+			if u == nil || u.flags&flagDead != 0 {
+				continue
+			}
+			if u.cold != nil && u.cold.comp != nil {
+				if u.flags&flagMounted != 0 {
+					u.cold.comp.commitUnmount()
+				} else {
+					u.cold.comp.discard()
+				}
+			}
+			markNodeDead(t, u)
+		}
+		st.pendingUnmount = st.pendingUnmount[:0]
+
+		for _, n := range st.pendingMount {
+			if n == nil || n.flags&flagDead != 0 || n.cold == nil || n.cold.comp == nil {
+				continue
+			}
+			nodeCx := t.buildNodeCx(n, baseCx)
+			n.flags |= flagMounted
+			n.cold.comp.commitMount(nodeCx)
+		}
+		st.pendingMount = st.pendingMount[:0]
+	})
+	t.arena.drainPendingFree(nil)
+}

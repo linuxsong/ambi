@@ -39,6 +39,94 @@ func TestColorSizesAndPointerFree(t *testing.T) {
 	}
 }
 
+func typePtrData(t reflect.Type) uintptr {
+	ptrSize := unsafe.Sizeof(uintptr(0))
+	var scan func(typ reflect.Type, base uintptr) uintptr
+	scan = func(typ reflect.Type, base uintptr) uintptr {
+		switch typ.Kind() {
+		case reflect.Pointer, reflect.UnsafePointer, reflect.Chan, reflect.Func, reflect.Map, reflect.Slice, reflect.String:
+			return base + ptrSize
+		case reflect.Interface:
+			return base + 2*ptrSize
+		case reflect.Array:
+			if typ.Len() == 0 || !typeContainsPointer(typ.Elem()) {
+				return 0
+			}
+			elemSize := typ.Elem().Size()
+			return scan(typ.Elem(), base+uintptr(typ.Len()-1)*elemSize)
+		case reflect.Struct:
+			var maxEnd uintptr
+			for f := range typ.Fields() {
+				if end := scan(f.Type, base+f.Offset); end > maxEnd {
+					maxEnd = end
+				}
+			}
+			return maxEnd
+		default:
+			return 0
+		}
+	}
+	return scan(t, 0)
+}
+
+func TestRenderNodeSizeAndPtrData(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	size := unsafe.Sizeof(RenderNode{})
+	if size > 256 {
+		t.Fatalf("sizeof(RenderNode) = %d, want <= 256", size)
+	}
+	ptrData := typePtrData(reflect.TypeFor[RenderNode]())
+	if ptrData > 48 {
+		t.Fatalf("ptrdata(RenderNode) = %d, want <= 48", ptrData)
+	}
+	if ptrData > 32 {
+		t.Fatalf("ptrdata(RenderNode) = %d, expected pointer prefix <= 32", ptrData)
+	}
+}
+
+func TestStaticSemanticStyleDivStaysColdNil(t *testing.T) {
+	t.Parallel()
+	semanticStyle := NewStyle().Background(ColorSurface).TextColor(ColorTextMuted).BorderColor(ColorBorder).Build()
+	buildRoot := func() Element {
+		return Column(
+			Div().Style(semanticStyle),
+			Div().Style(semanticStyle),
+			Div().Style(semanticStyle),
+		)
+	}
+	tree := newTreeStore(NewApp())
+	tree.runRoot(buildRoot(), true)
+
+	root := tree.rootNode()
+	if root == nil || len(root.children) != 3 {
+		t.Fatalf("expected root with 3 children, got %+v", root)
+	}
+	ids := make([]NodeID, 3)
+	for i, ch := range root.children {
+		if ch.cold != nil {
+			t.Fatalf("child[%d] cold must remain nil for static single-style semantic Div", i)
+		}
+		if ch.declaredStyle != semanticStyle {
+			t.Fatalf("child[%d] declaredStyle mismatch", i)
+		}
+		ids[i] = ch.id
+	}
+
+	tree.runRoot(buildRoot(), true)
+	root = tree.rootNode()
+	for i, ch := range root.children {
+		if ch.cold != nil {
+			t.Fatalf("child[%d] cold became non-nil after reconcile", i)
+		}
+		if ch.id != ids[i] {
+			t.Fatalf("child[%d] NodeID changed: got %d want %d", i, ch.id, ids[i])
+		}
+	}
+}
+
 func TestStyleHotStructSizes(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("64-bit struct size assertions only")

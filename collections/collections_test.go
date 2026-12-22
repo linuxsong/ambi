@@ -2,6 +2,7 @@ package collections_test
 
 import (
 	"cmp"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -344,13 +345,24 @@ func TestHighRiskCombinedSpliceAndConditionAndPanicRecovery(t *testing.T) {
 		}
 
 		// Incremental panic recovery (Phase 1 deletes 1, Phase 2 panics on new 99).
+		vBeforeInc := f.Version(nil)
 		src.Splice(0, 1)
 		src.Splice(3, 0, 99)
 		boom = true
 		assertPanics(t, "incremental filter panic", func() { _ = f.PeekLen() })
+		// While needFullRebuild is set, SplicesSince must return ok=false even for current outVer.
+		if _, curDamaged, ok := f.SplicesSince(vBeforeInc); ok {
+			t.Fatalf("SplicesSince(prev) after panic must return ok=false")
+		} else if _, _, okCur := f.SplicesSince(curDamaged); okCur {
+			t.Fatalf("SplicesSince(cur=%d) after panic must return ok=false", curDamaged)
+		}
 		boom = false
 		if got := f.PeekSlice(); !slices.Equal(got, []int{3, 99, 99}) {
 			t.Fatalf("FilterList recovery after incremental panic = %v", got)
+		}
+		vRec := f.Version(nil)
+		if sp, cur, ok := f.SplicesSince(vRec); !ok || sp != nil || cur != vRec {
+			t.Fatalf("SplicesSince after recovery failed: ok=%v sp=%v cur=%d", ok, sp, cur)
 		}
 	})
 
@@ -368,12 +380,22 @@ func TestHighRiskCombinedSpliceAndConditionAndPanicRecovery(t *testing.T) {
 			t.Fatalf("initial sort = %v", got)
 		}
 		// Trigger panic while repositioning dirty entry.
+		vBefore := s.Version(nil)
 		boom = true
 		src.Set(0, 99)
 		assertPanics(t, "sort dirty panic", func() { _ = s.PeekLen() })
+		if _, curDamaged, ok := s.SplicesSince(vBefore); ok {
+			t.Fatalf("SortList SplicesSince(prev) after panic must return ok=false")
+		} else if _, _, okCur := s.SplicesSince(curDamaged); okCur {
+			t.Fatalf("SortList SplicesSince(cur=%d) after panic must return ok=false", curDamaged)
+		}
 		boom = false
 		if got := s.PeekSlice(); !slices.Equal(got, []int{10, 20, 99}) {
 			t.Fatalf("SortList recovery after dirty panic = %v, want [10 20 99]", got)
+		}
+		vRec := s.Version(nil)
+		if sp, cur, ok := s.SplicesSince(vRec); !ok || sp != nil || cur != vRec {
+			t.Fatalf("SortList SplicesSince after recovery failed: ok=%v sp=%v cur=%d", ok, sp, cur)
 		}
 	})
 }
@@ -676,16 +698,23 @@ func TestSpliceRingBoundariesAndSlowPaths(t *testing.T) {
 		t.Parallel()
 		src := core.NewList(0, 1000)
 		f := collections.NewFilterList(src, func(core.ReadContext, int) bool { return true })
+		// All-tie SortList relies purely on orderTag across multiple relabel rounds.
+		tieSort := collections.NewSortList(src, func(core.ReadContext, int, int) int { return 0 })
 		_ = f.PeekLen()
+		_ = tieSort.PeekLen()
 		want := []int{0, 1000}
 		// Always insert between index 0 and 1 so bisection exhausts the gap after ~60 steps.
 		for i := 1; i <= 160; i++ {
 			src.Splice(1, 0, i)
 			want = slices.Insert(want, 1, i)
 			_ = f.PeekLen()
+			_ = tieSort.PeekLen()
 		}
 		if got := f.PeekSlice(); !slices.Equal(got, want) {
 			t.Fatalf("dense same-point insert mismatch: got len=%d want len=%d", len(got), len(want))
+		}
+		if got := tieSort.PeekSlice(); !slices.Equal(got, want) {
+			t.Fatalf("all-tie SortList relabel stability mismatch: got len=%d want len=%d", len(got), len(want))
 		}
 	})
 }
@@ -713,15 +742,22 @@ func TestReactiveFaultyUpstreamFallsBack(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		name    string
+		next    []int
 		splices []core.ListSplice
 		retVer  uint64
 	}{
-		{name: "negative_edit", splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: -1}}, retVer: 2},
-		{name: "edit_oob", splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: 1, DeleteCount: 5}}, retVer: 2},
-		{name: "set_oob", splices: []core.ListSplice{{Kind: core.ListSpliceSet, Index: 99, DeleteCount: 1, InsertCount: 1}}, retVer: 2},
-		{name: "unknown_kind", splices: []core.ListSplice{{Kind: core.ListSpliceKind(99)}}, retVer: 2},
-		{name: "len_mismatch", splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: 0, InsertCount: 2}}, retVer: 2},
-		{name: "version_mismatch", splices: nil, retVer: 999},
+		{name: "negative_edit", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: -1}}, retVer: 2},
+		{name: "edit_oob", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: 1, DeleteCount: 5}}, retVer: 2},
+		{name: "set_oob", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceSet, Index: 99, DeleteCount: 1, InsertCount: 1}}, retVer: 2},
+		{name: "unknown_kind", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceKind(99)}}, retVer: 2},
+		{name: "len_mismatch", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: 0, InsertCount: 2}}, retVer: 2},
+		{name: "version_mismatch", next: []int{10, 20, 30}, splices: nil, retVer: 999},
+		{name: "huge_insert_count", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: 0, InsertCount: 1 << 30}}, retVer: 2},
+		{name: "max_int32_insert", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: 0, InsertCount: math.MaxInt32}}, retVer: 2},
+		{name: "cancelling_huge_insert_delete", next: []int{10, 20}, splices: []core.ListSplice{
+			{Kind: core.ListSpliceEdit, Index: 0, InsertCount: 1 << 30},
+			{Kind: core.ListSpliceEdit, Index: 0, DeleteCount: 1 << 30},
+		}, retVer: 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -735,12 +771,12 @@ func TestReactiveFaultyUpstreamFallsBack(t *testing.T) {
 			if got := f.PeekSlice(); !slices.Equal(got, []int{1, 2}) {
 				t.Fatalf("initial = %v", got)
 			}
-			src.items = []int{10, 20, 30}
+			src.items = tc.next
 			src.splices = tc.splices
 			src.retVer = tc.retVer
 			src.verState.Set(2)
-			if got := f.PeekSlice(); !slices.Equal(got, []int{10, 20, 30}) {
-				t.Fatalf("fallback rebuild = %v, want [10 20 30]", got)
+			if got := f.PeekSlice(); !slices.Equal(got, tc.next) {
+				t.Fatalf("fallback rebuild = %v, want %v", got, tc.next)
 			}
 		})
 	}
@@ -944,4 +980,188 @@ func TestLogarithmicCompareCountOn10000Items(t *testing.T) {
 	if compares >= 200 {
 		t.Fatalf("single Set compares = %d, want < 200", compares)
 	}
+}
+
+type atTrackedSource struct {
+	ver     *core.State[uint64]
+	atDep   *core.State[int]
+	items   []int
+	splices []core.ListSplice
+	retVer  uint64
+}
+
+func (s *atTrackedSource) Len(core.ReadContext) int { return len(s.items) }
+func (s *atTrackedSource) At(rc core.ReadContext, i int) int {
+	_ = s.atDep.Get(rc)
+	return s.items[i]
+}
+func (s *atTrackedSource) Version(rc core.ReadContext) uint64 { return s.ver.Get(rc) }
+func (s *atTrackedSource) SplicesSince(uint64) ([]core.ListSplice, uint64, bool) {
+	return s.splices, s.retVer, true
+}
+func (s *atTrackedSource) PeekLen() int     { return len(s.items) }
+func (s *atTrackedSource) PeekAt(i int) int { return s.items[i] }
+func (s *atTrackedSource) PeekSlice() []int { return slices.Clone(s.items) }
+
+func TestR1ReplacePointerPayloadAndNoSourceLeak(t *testing.T) {
+	t.Parallel()
+
+	t.Run("is_verify_readonly_nil", func(t *testing.T) {
+		t.Parallel()
+		if core.IsVerifyReadOnly(nil) {
+			t.Fatalf("core.IsVerifyReadOnly(nil) must be false")
+		}
+	})
+
+	t.Run("sort_replace_releases_and_reacquires_cond", func(t *testing.T) {
+		t.Parallel()
+		src := core.NewList(30, 10, 20)
+		desc := core.NewState(false)
+		compares := 0
+		s := collections.NewSortList(src, func(rc core.ReadContext, a, b int) int {
+			compares++
+			d := cmp.Compare(a, b)
+			if desc.Get(rc) {
+				return -d
+			}
+			return d
+		})
+		if got := s.PeekSlice(); !slices.Equal(got, []int{10, 20, 30}) {
+			t.Fatalf("initial sort = %v", got)
+		}
+
+		// Replace to n == 1 triggers rebuildFull -> condTracker.Replace(rc, nil).
+		src.Replace([]int{42})
+		if got := s.PeekSlice(); !slices.Equal(got, []int{42}) {
+			t.Fatalf("single-item sort = %v, want [42]", got)
+		}
+		comparesBefore := compares
+		desc.Set(true)
+		if got := s.PeekSlice(); !slices.Equal(got, []int{42}) || compares != comparesBefore {
+			t.Fatalf("stale desc triggered rebuild on n==1: got=%v compares=%d->%d", got, comparesBefore, compares)
+		}
+
+		// Replace to empty also releases deps cleanly via Replace(rc, nil).
+		src.Replace(nil)
+		if got := s.PeekSlice(); got != nil {
+			t.Fatalf("empty sort = %v, want nil", got)
+		}
+		desc.Set(false)
+		if compares != comparesBefore {
+			t.Fatalf("stale desc triggered compare on empty SortList")
+		}
+
+		// Subsequent incremental insertions re-acquire desc dependency via Track.
+		src.Splice(0, 0, 50, 10)
+		if got := s.PeekSlice(); !slices.Equal(got, []int{10, 50}) {
+			t.Fatalf("after reinsert = %v, want [10 50]", got)
+		}
+		desc.Set(true)
+		if got := s.PeekSlice(); !slices.Equal(got, []int{50, 10}) {
+			t.Fatalf("reacquired desc did not reverse sort: got %v, want [50 10]", got)
+		}
+	})
+
+	t.Run("sort_pointer_payload_multi_dirty_and_splice_set", func(t *testing.T) {
+		t.Parallel()
+		type row struct {
+			id    int
+			score int
+		}
+		r1 := &row{id: 1, score: 10}
+		r2 := &row{id: 2, score: 20}
+		r3 := &row{id: 3, score: 30}
+		r4 := &row{id: 4, score: 40}
+		src := core.NewList(r1, r2, r3, r4)
+		s := collections.NewSortList(src, func(_ core.ReadContext, a, b *row) int {
+			return cmp.Compare(a.score, b.score)
+		})
+		mirror := s.PeekSlice()
+		ver := s.Version(nil)
+
+		// Mutate reference payloads in place across multiple dirty Set + Splice ops before pulling.
+		r1.score = 100
+		src.Set(0, r1)
+		r4.score = 5
+		src.Set(3, r4)
+		r2.score = 50
+		src.Set(1, r2)
+		r2.score = 25
+		src.Set(1, r2)
+		r5 := &row{id: 5, score: 25}
+		src.Splice(2, 0, r5)
+
+		curVer := s.Version(nil)
+		splices, gotVer, ok := s.SplicesSince(ver)
+		if !ok || gotVer != curVer {
+			t.Fatalf("pointer SortList SplicesSince failed: ok=%v gotVer=%d curVer=%d", ok, gotVer, curVer)
+		}
+		dirty := make([]bool, len(mirror))
+		for _, sp := range splices {
+			switch sp.Kind {
+			case core.ListSpliceEdit:
+				if sp.DeleteCount > 0 {
+					mirror = slices.Delete(mirror, sp.Index, sp.Index+sp.DeleteCount)
+					dirty = slices.Delete(dirty, sp.Index, sp.Index+sp.DeleteCount)
+				}
+				if sp.InsertCount > 0 {
+					mirror = slices.Insert(mirror, sp.Index, make([]*row, sp.InsertCount)...)
+					insDirty := make([]bool, sp.InsertCount)
+					for i := range insDirty {
+						insDirty[i] = true
+					}
+					dirty = slices.Insert(dirty, sp.Index, insDirty...)
+				}
+			case core.ListSpliceSet:
+				dirty[sp.Index] = true
+			}
+		}
+		got := s.PeekSlice()
+		want := []*row{r4, r2, r5, r3, r1}
+		if !slices.Equal(got, want) {
+			t.Fatalf("pointer SortList order mismatch: got=%v want=%v", got, want)
+		}
+		if len(mirror) != len(got) {
+			t.Fatalf("mirror len=%d != got len=%d", len(mirror), len(got))
+		}
+		for i := range mirror {
+			if !dirty[i] && mirror[i] != got[i] {
+				t.Fatalf("untouched pointer mirror[%d]=%p != got[%d]=%p", i, mirror[i], i, got[i])
+			}
+		}
+	})
+
+	t.Run("incremental_source_at_not_tracked_in_cond_tracker", func(t *testing.T) {
+		t.Parallel()
+		src := &atTrackedSource{
+			ver:   core.NewState[uint64](1),
+			atDep: core.NewState(0),
+			items: []int{1, 2},
+		}
+		evals := 0
+		f := collections.NewFilterList(src, func(_ core.ReadContext, _ int) bool {
+			evals++
+			return true
+		})
+		_ = f.Version(nil)
+
+		// Perform one incremental insert so applyPending calls source.At outside Track.
+		src.items = []int{1, 2, 3}
+		src.splices = []core.ListSplice{{Kind: core.ListSpliceEdit, Index: 2, InsertCount: 1}}
+		src.retVer = 2
+		src.ver.Set(2)
+		vInc := f.Version(nil)
+		evalsAfterInc := evals
+
+		// Mutating atDep must NOT advance condTracker and must NOT trigger rebuildFull.
+		src.splices = nil
+		src.atDep.Set(1)
+		vAfter := f.Version(nil)
+		if vAfter != vInc || evals != evalsAfterInc {
+			t.Fatalf("source.At leaked into condTracker: v=%d->%d evals=%d->%d", vInc, vAfter, evalsAfterInc, evals)
+		}
+		if sp, cur, ok := f.SplicesSince(vInc); !ok || sp != nil || cur != vInc {
+			t.Fatalf("expected incremental ring preserved, got ok=%v sp=%v cur=%d", ok, sp, cur)
+		}
+	})
 }

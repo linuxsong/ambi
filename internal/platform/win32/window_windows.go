@@ -274,8 +274,27 @@ func (w *window) finishOpening() {
 	}
 }
 
+func wndProcFallback(hwnd, m, wParam, lParam uintptr) uintptr {
+	if uint32(m) == wmClose || uint32(m) == wmQueryEndSession {
+		return 0
+	}
+	return defWindowProc(hwnd, m, wParam, lParam)
+}
+
 // wndProc is the window procedure of every Ambi window.
-func wndProc(hwnd, m, wParam, lParam uintptr) uintptr {
+func wndProc(hwnd, m, wParam, lParam uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.CatchActiveFFIPanic(r)
+			ret = wndProcFallback(hwnd, m, wParam, lParam)
+		}
+	}()
+	if platform.ActiveFFITripped() {
+		if p := active.Load(); p != nil && p.ffi.state.Load() == 1 {
+			p.handleFatalAbortOnUI()
+		}
+		return wndProcFallback(hwnd, m, wParam, lParam)
+	}
 	p := active.Load()
 	if p == nil {
 		return defWindowProc(hwnd, m, wParam, lParam)
@@ -1491,7 +1510,7 @@ func (w *window) retire() {
 // Handler.Closed runs (releasing any GPU surface), and only then the
 // window is destroyed (once any DeferredDestroy holds are released).
 func (w *window) Close() {
-	if w.closed {
+	if w.closed || w.p.ffiTripped() {
 		return
 	}
 	if w.p.menuWindow == w {
@@ -1499,8 +1518,14 @@ func (w *window) Close() {
 	}
 	parent := w.parent
 	w.retire()
+	if w.p.ffiTripped() {
+		return
+	}
 	w.restoreOwnerFocusBeforeHide(parent)
 	call(procShowWindow, w.hwnd, swHide)
+	if w.p.ffiTripped() {
+		return
+	}
 	w.p.enterUI()
 	w.h.Closed()
 	w.p.leaveUI()

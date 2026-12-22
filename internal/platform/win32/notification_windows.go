@@ -186,57 +186,65 @@ func disconnectWinRTHandler(this uintptr) {
 }
 
 func winrtHandlerQueryInterface(this, riid, out uintptr) uintptr {
-	if out == 0 {
-		return hrPointer
-	}
-	result := (*uintptr)(addrPointer(out))
-	*result = 0
-	if riid == 0 || this == 0 {
-		return hrPointer
-	}
-	own := (*winrtHandler)(addrPointer(this))
-	iid := *(*windows.GUID)(addrPointer(riid))
-	if iid != iidIUnknown && iid != iidIAgileObject && iid != own.iid {
-		return hrNoInterface
-	}
-	if own.refs.addRef() == 0 {
-		return hrNoInterface
-	}
-	*result = this
-	return 0
+	return guardedQueryInterface(out, func() uintptr {
+		if out == 0 {
+			return hrPointer
+		}
+		result := (*uintptr)(addrPointer(out))
+		*result = 0
+		if riid == 0 || this == 0 {
+			return hrPointer
+		}
+		own := (*winrtHandler)(addrPointer(this))
+		iid := *(*windows.GUID)(addrPointer(riid))
+		if iid != iidIUnknown && iid != iidIAgileObject && iid != own.iid {
+			return hrNoInterface
+		}
+		if own.refs.addRef() == 0 {
+			return hrNoInterface
+		}
+		*result = this
+		return 0
+	})
 }
 
 func winrtHandlerAddRef(this uintptr) uintptr {
-	if this == 0 {
-		return 0
-	}
-	own := (*winrtHandler)(addrPointer(this))
-	return uintptr(own.refs.addRef())
+	return guardedUintptr(0, func() uintptr {
+		if this == 0 {
+			return 0
+		}
+		own := (*winrtHandler)(addrPointer(this))
+		return uintptr(own.refs.addRef())
+	})
 }
 
 func winrtHandlerRelease(this uintptr) uintptr {
-	if this == 0 {
+	return guardedUintptr(0, func() uintptr {
+		if this == 0 {
+			return 0
+		}
+		own := (*winrtHandler)(addrPointer(this))
+		rem, freed := own.refs.release()
+		if !freed {
+			return uintptr(rem)
+		}
+		_, _ = winrtHandlerPool.takeAndFree(own.slot)
+		call(procCoTaskMemFree, this)
 		return 0
-	}
-	own := (*winrtHandler)(addrPointer(this))
-	rem, freed := own.refs.release()
-	if !freed {
-		return uintptr(rem)
-	}
-	_, _ = winrtHandlerPool.takeAndFree(own.slot)
-	call(procCoTaskMemFree, this)
-	return 0
+	})
 }
 
 func winrtHandlerInvoke(this, sender, args uintptr) uintptr {
-	if this == 0 {
+	return guardedHRESULT(func() uintptr {
+		if this == 0 {
+			return 0
+		}
+		own := (*winrtHandler)(addrPointer(this))
+		if fn := winrtHandlerPool.get(own.slot); fn != nil {
+			fn(sender, args)
+		}
 		return 0
-	}
-	own := (*winrtHandler)(addrPointer(this))
-	if fn := winrtHandlerPool.get(own.slot); fn != nil {
-		fn(sender, args)
-	}
-	return 0
+	})
 }
 
 // --- COM helpers (WinRT HSTRING & Ro* live in com_windows.go) ---

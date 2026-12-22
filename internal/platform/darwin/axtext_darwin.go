@@ -249,7 +249,7 @@ func addAXText(cls objc.Class, methods []axMethod) error {
 		if enc == "" {
 			enc = m.enc
 		}
-		if !cls.AddMethod(sel(m.name), objc.NewIMP(m.fn), enc) {
+		if !addMethodGuarded(cls, sel(m.name), m.fn, enc) {
 			return fmt.Errorf("darwin: cannot add %s", m.name)
 		}
 	}

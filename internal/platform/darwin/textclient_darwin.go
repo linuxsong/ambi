@@ -212,7 +212,7 @@ func addTextInputClient(cls objc.Class) error {
 		if !ok {
 			return fmt.Errorf("darwin: NSTextInputClient has no required method %s", m.name)
 		}
-		if !cls.AddMethod(sel(m.name), objc.NewIMP(m.fn), enc) {
+		if !addMethodGuarded(cls, sel(m.name), m.fn, enc) {
 			return fmt.Errorf("darwin: cannot add %s", m.name)
 		}
 	}

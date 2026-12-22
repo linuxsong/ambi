@@ -113,7 +113,7 @@ func (a *app) launchNSURL(nsurl objc.ID, done func(error)) {
 		return
 	}
 	cfg := openWorkspaceConfiguration(cfgClass, a.suppressWorkspacePrompts)
-	block := objc.NewBlock(func(_ objc.Block, _ objc.ID, nsErr objc.ID) {
+	block := newGuardedBlock(func(_ objc.Block, _ objc.ID, nsErr objc.ID) {
 		var err error
 		if nsErr != 0 {
 			withPool(func() {
@@ -364,7 +364,7 @@ func (a *app) TrashFile(ctx context.Context, path string, _ platform.Window, don
 			a.trashWorkspace(urls, report)
 			return
 		}
-		block := objc.NewBlock(func(_ objc.Block, _ objc.ID, nsErr objc.ID) {
+		block := newGuardedBlock(func(_ objc.Block, _ objc.ID, nsErr objc.ID) {
 			report(nsErrorToError(nsErr, "failed to move file to Trash"))
 		})
 		send(send(class("NSWorkspace"), "sharedWorkspace"), "recycleURLs:completionHandler:", urls, block)

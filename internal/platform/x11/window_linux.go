@@ -1454,14 +1454,20 @@ var _ platform.DeferredDestroy = (*window)(nil)
 // Handler.Closed runs (releasing any GPU surface), and only then the X
 // window is destroyed (once any DeferredDestroy holds are released).
 func (w *window) Close() {
-	if w.closed {
+	if w.closed || w.p.ffiTripped() {
 		return
 	}
 	p := w.p
 	w.retire()
+	if p.ffiTripped() {
+		return
+	}
 	if !p.skipNativeCleanup() {
 		p.x.unmapWindow(p.dpy, w.id)
 		p.x.flush(p.dpy)
+	}
+	if p.ffiTripped() {
+		return
 	}
 	w.h.Closed()
 	w.destroyPending = true

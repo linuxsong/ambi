@@ -1392,7 +1392,7 @@ func (w *window) SetFullScreen(fullScreen bool) {
 // Placement implements platform.GeometryWindow (always empty on Wayland).
 func (w *window) Placement() string { return "" }
 func (w *window) Close() {
-	if w.closed {
+	if w.closed || w.p.ffiTripped() {
 		return
 	}
 	w.closed = true
@@ -1412,6 +1412,9 @@ func (w *window) Close() {
 	w.closeAccessibility()
 	w.cancelActivation()
 	w.p.input.windowClosed(w)
+	if w.p.ffiTripped() {
+		return
+	}
 	w.handler.Closed()
 	w.destroyPending = true
 	w.p.trackPendingDestroy(w)

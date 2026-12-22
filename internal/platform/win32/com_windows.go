@@ -291,55 +291,63 @@ func newCOMHandler(iid windows.GUID, invoke comInvoke) (comObject, error) {
 }
 
 func comHandlerQueryInterface(this, riid, out uintptr) uintptr {
-	if out == 0 {
-		return hrPointer
-	}
-	result := (*uintptr)(addrPointer(out))
-	*result = 0
-	if riid == 0 || this == 0 {
-		return hrPointer
-	}
-	own := (*comHandler)(addrPointer(this))
-	if iid := *(*windows.GUID)(addrPointer(riid)); iid != iidIUnknown && iid != own.iid {
-		return hrNoInterface
-	}
-	if own.refs.addRef() == 0 {
-		return hrNoInterface
-	}
-	*result = this
-	return 0
+	return guardedQueryInterface(out, func() uintptr {
+		if out == 0 {
+			return hrPointer
+		}
+		result := (*uintptr)(addrPointer(out))
+		*result = 0
+		if riid == 0 || this == 0 {
+			return hrPointer
+		}
+		own := (*comHandler)(addrPointer(this))
+		if iid := *(*windows.GUID)(addrPointer(riid)); iid != iidIUnknown && iid != own.iid {
+			return hrNoInterface
+		}
+		if own.refs.addRef() == 0 {
+			return hrNoInterface
+		}
+		*result = this
+		return 0
+	})
 }
 
 func comHandlerAddRef(this uintptr) uintptr {
-	if this == 0 {
-		return 0
-	}
-	own := (*comHandler)(addrPointer(this))
-	return uintptr(own.refs.addRef())
+	return guardedUintptr(0, func() uintptr {
+		if this == 0 {
+			return 0
+		}
+		own := (*comHandler)(addrPointer(this))
+		return uintptr(own.refs.addRef())
+	})
 }
 
 func comHandlerRelease(this uintptr) uintptr {
-	if this == 0 {
+	return guardedUintptr(0, func() uintptr {
+		if this == 0 {
+			return 0
+		}
+		own := (*comHandler)(addrPointer(this))
+		rem, freed := own.refs.release()
+		if !freed {
+			return uintptr(rem)
+		}
+		_, _ = comHandlerPool.takeAndFree(own.slot)
+		call(procCoTaskMemFree, this)
 		return 0
-	}
-	own := (*comHandler)(addrPointer(this))
-	rem, freed := own.refs.release()
-	if !freed {
-		return uintptr(rem)
-	}
-	_, _ = comHandlerPool.takeAndFree(own.slot)
-	call(procCoTaskMemFree, this)
-	return 0
+	})
 }
 
 func comHandlerInvoke(this, a, b uintptr) uintptr {
-	if this == 0 {
+	return guardedHRESULT(func() uintptr {
+		if this == 0 {
+			return 0
+		}
+		if invoke := comHandlerPool.get((*comHandler)(addrPointer(this)).slot); invoke != nil {
+			return uintptr(invoke(a, b))
+		}
 		return 0
-	}
-	if invoke := comHandlerPool.get((*comHandler)(addrPointer(this)).slot); invoke != nil {
-		return uintptr(invoke(a, b))
-	}
-	return 0
+	})
 }
 
 // disconnectCOMHandler drops its Go closure while the native caller still

@@ -133,59 +133,67 @@ func dropTargetAt(this uintptr) *dropTargetState {
 }
 
 func dropTargetQueryInterface(this, riid, out uintptr) uintptr {
-	if out == 0 {
-		return hrPointer
-	}
-	result := (*uintptr)(addrPointer(out))
-	*result = 0
-	if riid == 0 || this == 0 {
-		return hrPointer
-	}
-	if iid := *(*windows.GUID)(addrPointer(riid)); iid != iidIUnknown && iid != iidDropTarget {
-		return hrNoInterface
-	}
-	own := (*dropTargetCOM)(addrPointer(this))
-	if own.refs.addRef() == 0 {
-		return hrNoInterface
-	}
-	*result = this
-	return 0
+	return guardedQueryInterface(out, func() uintptr {
+		if out == 0 {
+			return hrPointer
+		}
+		result := (*uintptr)(addrPointer(out))
+		*result = 0
+		if riid == 0 || this == 0 {
+			return hrPointer
+		}
+		if iid := *(*windows.GUID)(addrPointer(riid)); iid != iidIUnknown && iid != iidDropTarget {
+			return hrNoInterface
+		}
+		own := (*dropTargetCOM)(addrPointer(this))
+		if own.refs.addRef() == 0 {
+			return hrNoInterface
+		}
+		*result = this
+		return 0
+	})
 }
 
 func dropTargetAddRef(this uintptr) uintptr {
-	if this == 0 {
-		return 0
-	}
-	own := (*dropTargetCOM)(addrPointer(this))
-	return uintptr(own.refs.addRef())
+	return guardedUintptr(0, func() uintptr {
+		if this == 0 {
+			return 0
+		}
+		own := (*dropTargetCOM)(addrPointer(this))
+		return uintptr(own.refs.addRef())
+	})
 }
 
 func dropTargetRelease(this uintptr) uintptr {
-	if this == 0 {
-		return 0
-	}
-	own := (*dropTargetCOM)(addrPointer(this))
-	rem, freed := own.refs.release()
-	if !freed {
-		return uintptr(rem)
-	}
-	if st, ok := dropTargetPool.takeAndFree(own.slot); ok && st != nil {
-		if st.helper != 0 {
-			st.helper.release()
-			st.helper = 0
+	return guardedUintptr(0, func() uintptr {
+		if this == 0 {
+			return 0
 		}
-		st.w = nil
-		st.obj = 0
-	}
-	call(procCoTaskMemFree, this)
-	return 0
+		own := (*dropTargetCOM)(addrPointer(this))
+		rem, freed := own.refs.release()
+		if !freed {
+			return uintptr(rem)
+		}
+		if st, ok := dropTargetPool.takeAndFree(own.slot); ok && st != nil {
+			if st.helper != 0 {
+				st.helper.release()
+				st.helper = 0
+			}
+			st.w = nil
+			st.obj = 0
+		}
+		call(procCoTaskMemFree, this)
+		return 0
+	})
 }
 
 func dropTargetDragLeave(this uintptr) uintptr {
-	if st := dropTargetAt(this); st != nil {
-		st.leave()
-	}
-	return 0
+	return guardedHRESULT(func() uintptr {
+		if st := dropTargetAt(this); st != nil {
+			st.leave()
+		}
+		return 0
+	})
 }
 
 func dispatchExternalDrag(p *plat, w *window, eh platform.ExternalDragHandler, ev platform.ExternalDragEvent) platform.DragOperation {

@@ -1071,149 +1071,179 @@ var callbacks = cbRegistry{
 func (c *cbRegistry) ensureInit() {
 	c.initOnce.Do(func() {
 		c.trampBuffer = purego.NewCallback(func(view, buffer, id uintptr) uintptr {
-			c.mu.Lock()
-			fn := c.bufferHandlers[id]
-			c.mu.Unlock()
-			if fn != nil {
-				fn(view, buffer)
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				c.mu.Lock()
+				fn := c.bufferHandlers[id]
+				c.mu.Unlock()
+				if fn != nil {
+					fn(view, buffer)
+				}
+				return 0
+			})
 		})
 		c.trampLoadChanged = purego.NewCallback(func(wv uintptr, ev uint32, id uintptr) uintptr {
-			c.mu.Lock()
-			fn := c.loadChangedHandlers[id]
-			c.mu.Unlock()
-			if fn != nil {
-				fn(wv, ev)
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				c.mu.Lock()
+				fn := c.loadChangedHandlers[id]
+				c.mu.Unlock()
+				if fn != nil {
+					fn(wv, ev)
+				}
+				return 0
+			})
 		})
 		c.trampLoadFailed = purego.NewCallback(func(wv uintptr, ev uint32, uri, gerr, id uintptr) uintptr {
-			c.mu.Lock()
-			fn := c.loadFailedHandlers[id]
-			c.mu.Unlock()
-			if fn != nil && fn(wv, ev, uri, gerr) {
-				return 1
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				c.mu.Lock()
+				fn := c.loadFailedHandlers[id]
+				c.mu.Unlock()
+				if fn != nil && fn(wv, ev, uri, gerr) {
+					return 1
+				}
+				return 0
+			})
 		})
 		c.trampNotify = purego.NewCallback(func(wv, pspec, id uintptr) uintptr {
-			c.mu.Lock()
-			fn := c.notifyHandlers[id]
-			c.mu.Unlock()
-			if fn != nil {
-				fn(wv, pspec)
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				c.mu.Lock()
+				fn := c.notifyHandlers[id]
+				c.mu.Unlock()
+				if fn != nil {
+					fn(wv, pspec)
+				}
+				return 0
+			})
 		})
 		c.trampDecidePolicy = purego.NewCallback(func(wv, decision uintptr, policyType uint32, id uintptr) uintptr {
-			c.mu.Lock()
-			fn := c.decidePolicyHandlers[id]
-			c.mu.Unlock()
-			if fn != nil && fn(wv, decision, policyType) {
-				return 1
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				c.mu.Lock()
+				fn := c.decidePolicyHandlers[id]
+				c.mu.Unlock()
+				if fn != nil && fn(wv, decision, policyType) {
+					return 1
+				}
+				return 0
+			})
 		})
 		c.trampCreate = purego.NewCallback(func(wv, navAction, id uintptr) uintptr {
-			c.mu.Lock()
-			fn := c.createHandlers[id]
-			c.mu.Unlock()
-			if fn != nil {
-				return fn(wv, navAction)
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				c.mu.Lock()
+				fn := c.createHandlers[id]
+				c.mu.Unlock()
+				if fn != nil {
+					return fn(wv, navAction)
+				}
+				return 0
+			})
 		})
 		c.trampScriptMsg = purego.NewCallback(func(ucm, jscVal, id uintptr) uintptr {
-			// A page message can create the first JSCValue before any Eval.
-			EnsureJSCSignalStacks()
-			c.mu.Lock()
-			fn := c.scriptMsgHandlers[id]
-			c.mu.Unlock()
-			if fn != nil {
-				fn(ucm, jscVal)
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				// A page message can create the first JSCValue before any Eval.
+				EnsureJSCSignalStacks()
+				c.mu.Lock()
+				fn := c.scriptMsgHandlers[id]
+				c.mu.Unlock()
+				if fn != nil {
+					fn(ucm, jscVal)
+				}
+				return 0
+			})
 		})
 		c.trampEvalAsync = purego.NewCallback(func(wv, res, id uintptr) uintptr {
-			// JSC is process-wide even if the originating host is already gone.
-			EnsureJSCSignalStacks()
-			c.mu.Lock()
-			fn := c.evalAsyncHandlers[id]
-			delete(c.evalAsyncHandlers, id)
-			c.mu.Unlock()
-			if fn != nil {
-				fn(wv, res)
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				// JSC is process-wide even if the originating host is already gone.
+				EnsureJSCSignalStacks()
+				c.mu.Lock()
+				fn := c.evalAsyncHandlers[id]
+				delete(c.evalAsyncHandlers, id)
+				c.mu.Unlock()
+				if fn != nil {
+					fn(wv, res)
+				}
+				return 0
+			})
 		})
 		c.trampClearAsync = purego.NewCallback(func(mgr, res, id uintptr) uintptr {
-			c.mu.Lock()
-			fn := c.clearAsyncHandlers[id]
-			delete(c.clearAsyncHandlers, id)
-			c.mu.Unlock()
-			if fn != nil {
-				fn(mgr, res)
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				c.mu.Lock()
+				fn := c.clearAsyncHandlers[id]
+				delete(c.clearAsyncHandlers, id)
+				c.mu.Unlock()
+				if fn != nil {
+					fn(mgr, res)
+				}
+				return 0
+			})
 		})
 		c.trampDialog = purego.NewCallback(func(wv, dialog, id uintptr) uintptr {
-			c.mu.Lock()
-			fn := c.dialogHandlers[id]
-			c.mu.Unlock()
-			if fn != nil && fn(wv, dialog) {
-				return 1
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				c.mu.Lock()
+				fn := c.dialogHandlers[id]
+				c.mu.Unlock()
+				if fn != nil && fn(wv, dialog) {
+					return 1
+				}
+				return 0
+			})
 		})
 		c.trampFileChooser = purego.NewCallback(func(wv, req, id uintptr) uintptr {
-			c.mu.Lock()
-			fn := c.fileChooserHandlers[id]
-			c.mu.Unlock()
-			if fn != nil && fn(wv, req) {
-				return 1
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				c.mu.Lock()
+				fn := c.fileChooserHandlers[id]
+				c.mu.Unlock()
+				if fn != nil && fn(wv, req) {
+					return 1
+				}
+				return 0
+			})
 		})
 		c.trampOptionMenu = purego.NewCallback(func(wv, menu, rect, id uintptr) uintptr {
-			c.mu.Lock()
-			fn := c.optionMenuHandlers[id]
-			c.mu.Unlock()
-			if fn != nil && fn(wv, menu, rect) {
-				return 1
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				c.mu.Lock()
+				fn := c.optionMenuHandlers[id]
+				c.mu.Unlock()
+				if fn != nil && fn(wv, menu, rect) {
+					return 1
+				}
+				return 0
+			})
 		})
 		c.trampContextMenu = purego.NewCallback(func(wv, menu, hit, id uintptr) uintptr {
-			c.mu.Lock()
-			fn := c.contextMenuHandlers[id]
-			c.mu.Unlock()
-			if fn != nil && fn(wv, menu, hit) {
-				return 1
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				c.mu.Lock()
+				fn := c.contextMenuHandlers[id]
+				c.mu.Unlock()
+				if fn != nil && fn(wv, menu, hit) {
+					return 1
+				}
+				return 0
+			})
 		})
 		c.trampTerminated = purego.NewCallback(func(wv uintptr, reason uint32, id uintptr) uintptr {
-			c.mu.Lock()
-			fn := c.terminatedHandlers[id]
-			c.mu.Unlock()
-			if fn != nil {
-				fn(wv, reason)
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				c.mu.Lock()
+				fn := c.terminatedHandlers[id]
+				c.mu.Unlock()
+				if fn != nil {
+					fn(wv, reason)
+				}
+				return 0
+			})
 		})
 		c.trampCursorVFunc = purego.NewCallback(func(view, namePtr uintptr) uintptr {
-			c.mu.Lock()
-			prev := c.prevCursorVFunc
-			fn := c.cursorHandlers[view]
-			c.mu.Unlock()
-			if prev != 0 {
-				purego.SyscallN(prev, view, namePtr)
-			}
-			if fn != nil {
-				fn(goString(namePtr))
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				c.mu.Lock()
+				prev := c.prevCursorVFunc
+				fn := c.cursorHandlers[view]
+				c.mu.Unlock()
+				if prev != 0 {
+					purego.SyscallN(prev, view, namePtr)
+				}
+				if fn != nil {
+					fn(goString(namePtr))
+				}
+				return 0
+			})
 		})
 	})
 }

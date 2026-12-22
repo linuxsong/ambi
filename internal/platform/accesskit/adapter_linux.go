@@ -67,16 +67,24 @@ func (l *Library) NewUnixAdapter(handler platform.Handler, scale float64, post f
 	p := &l.platform
 	p.callbackOnce.Do(func() {
 		p.callbacks.activation = purego.NewCallback(func(token uintptr) uintptr {
-			notifyUnixPublication(token, true)
-			return 0 // Pending until the UI provides the first tree.
+			return guardedUintptrCallback(token, func(tok uintptr) uintptr {
+				notifyUnixPublication(tok, true)
+				return 0 // Pending until the UI provides the first tree.
+			})
 		})
 		p.callbacks.deactivation = purego.NewCallback(func(token uintptr) {
-			notifyUnixPublication(token, false)
+			guardedVoidCallback(token, func(tok uintptr) {
+				notifyUnixPublication(tok, false)
+			})
 		})
 		p.callbacks.action = purego.NewCallback(func(request *nativeActionRequest, token uintptr) {
-			dispatchUnixAction(l, request, token)
+			guardedVoidAction(request, token, func(req *nativeActionRequest, tok uintptr) {
+				dispatchUnixAction(l, req, tok)
+			})
 		})
-		p.callbacks.factory = purego.NewCallback(buildUnixUpdate)
+		p.callbacks.factory = purego.NewCallback(func(token uintptr) uintptr {
+			return guardedFactory(l, token, buildUnixUpdate)
+		})
 	})
 	a := &UnixAdapter{
 		library: l, handler: handler, scale: scale, post: post, changed: changed,

@@ -373,7 +373,7 @@ func (w *window) attachSheet() {
 	}
 	w.attach = attachSheetActive
 	w.applySizeLimits()
-	block := objc.NewBlock(func(_ objc.Block, _ int64) {
+	block := newGuardedBlock(func(_ objc.Block, _ int64) {
 		if w.app != nil {
 			w.app.enterCallback()
 			defer w.app.leaveCallback()

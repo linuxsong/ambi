@@ -186,77 +186,97 @@ func dmRelease(own *dmCOMHandler) uintptr {
 }
 
 func dmVPQueryInterface(this, riid, out uintptr) uintptr {
-	if this == 0 {
-		return dmQueryInterface(nil, riid, out)
-	}
-	return dmQueryInterface((*dmCOMHandler)(addrPointer(this)), riid, out)
+	return guardedQueryInterface(out, func() uintptr {
+		if this == 0 {
+			return dmQueryInterface(nil, riid, out)
+		}
+		return dmQueryInterface((*dmCOMHandler)(addrPointer(this)), riid, out)
+	})
 }
 
 func dmVPAddRef(this uintptr) uintptr {
-	if this == 0 {
-		return 0
-	}
-	return dmAddRef((*dmCOMHandler)(addrPointer(this)))
+	return guardedUintptr(0, func() uintptr {
+		if this == 0 {
+			return 0
+		}
+		return dmAddRef((*dmCOMHandler)(addrPointer(this)))
+	})
 }
 
 func dmVPRelease(this uintptr) uintptr {
-	if this == 0 {
-		return 0
-	}
-	return dmRelease((*dmCOMHandler)(addrPointer(this)))
+	return guardedUintptr(0, func() uintptr {
+		if this == 0 {
+			return 0
+		}
+		return dmRelease((*dmCOMHandler)(addrPointer(this)))
+	})
 }
 
 func dmVPOnStatusChanged(this, viewport, current, previous uintptr) uintptr {
-	if this == 0 {
+	return guardedHRESULT(func() uintptr {
+		if this == 0 {
+			return 0
+		}
+		if target := dmHandlerPool.get((*dmCOMHandler)(addrPointer(this)).slot); target != nil {
+			target.dmStatusChanged(comObject(viewport), uint32(current), uint32(previous))
+		}
 		return 0
-	}
-	if target := dmHandlerPool.get((*dmCOMHandler)(addrPointer(this)).slot); target != nil {
-		target.dmStatusChanged(comObject(viewport), uint32(current), uint32(previous))
-	}
-	return 0
+	})
 }
 
-func dmVPOnViewportUpdated(_, _ uintptr) uintptr { return 0 }
+func dmVPOnViewportUpdated(_, _ uintptr) uintptr {
+	return guardedHRESULT(func() uintptr { return 0 })
+}
 
 func dmVPOnContentUpdated(this, viewport, content uintptr) uintptr {
-	if this == 0 {
+	return guardedHRESULT(func() uintptr {
+		if this == 0 {
+			return 0
+		}
+		if target := dmHandlerPool.get((*dmCOMHandler)(addrPointer(this)).slot); target != nil {
+			target.dmContentUpdated(comObject(viewport), comObject(content))
+		}
 		return 0
-	}
-	if target := dmHandlerPool.get((*dmCOMHandler)(addrPointer(this)).slot); target != nil {
-		target.dmContentUpdated(comObject(viewport), comObject(content))
-	}
-	return 0
+	})
 }
 
 func dmIntQueryInterface(this, riid, out uintptr) uintptr {
-	if this == 0 {
-		return dmQueryInterface(nil, riid, out)
-	}
-	return dmQueryInterface(dmHandlerFromInteraction(this), riid, out)
+	return guardedQueryInterface(out, func() uintptr {
+		if this == 0 {
+			return dmQueryInterface(nil, riid, out)
+		}
+		return dmQueryInterface(dmHandlerFromInteraction(this), riid, out)
+	})
 }
 
 func dmIntAddRef(this uintptr) uintptr {
-	if this == 0 {
-		return 0
-	}
-	return dmAddRef(dmHandlerFromInteraction(this))
+	return guardedUintptr(0, func() uintptr {
+		if this == 0 {
+			return 0
+		}
+		return dmAddRef(dmHandlerFromInteraction(this))
+	})
 }
 
 func dmIntRelease(this uintptr) uintptr {
-	if this == 0 {
-		return 0
-	}
-	return dmRelease(dmHandlerFromInteraction(this))
+	return guardedUintptr(0, func() uintptr {
+		if this == 0 {
+			return 0
+		}
+		return dmRelease(dmHandlerFromInteraction(this))
+	})
 }
 
 func dmIntOnInteraction(this, _, interaction uintptr) uintptr {
-	if this == 0 {
+	return guardedHRESULT(func() uintptr {
+		if this == 0 {
+			return 0
+		}
+		if target := dmHandlerPool.get(dmHandlerFromInteraction(this).slot); target != nil {
+			target.dmInteraction(uint32(interaction))
+		}
 		return 0
-	}
-	if target := dmHandlerPool.get(dmHandlerFromInteraction(this).slot); target != nil {
-		target.dmInteraction(uint32(interaction))
-	}
-	return 0
+	})
 }
 
 type dmClient struct {

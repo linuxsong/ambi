@@ -111,7 +111,7 @@ func newPresentProbe(path string) *presentProbeState {
 		byDrawable: make(map[uintptr]int),
 		byFrame:    make(map[uint64]int),
 	}
-	p.block = objc.NewBlock(func(_ objc.Block, drawable objc.ID) { p.presented(drawable) })
+	p.block = newGuardedBlock(func(_ objc.Block, drawable objc.ID) { p.presented(drawable) })
 	withPool(func() {
 		info := send(class("NSProcessInfo"), "processInfo")
 		token := send(info, "beginActivityWithOptions:reason:",
@@ -166,10 +166,10 @@ func (p *presentProbeState) hookPresent(drawable objc.ID) {
 	p.mu.Lock()
 	p.presentIMP = orig
 	p.mu.Unlock()
-	methodSetImplementation(m, uintptr(objc.NewIMP(func(self objc.ID, cmd objc.SEL) {
+	methodSetImplementation(m, uintptr(objc.NewIMP(guardPresentSwizzle(func(self objc.ID, cmd objc.SEL) {
 		p.presentCalled(self, time.Now())
 		purego.SyscallN(orig, uintptr(self), uintptr(cmd))
-	})))
+	}))))
 }
 
 func (p *presentProbeState) presentCalled(drawable objc.ID, at time.Time) {

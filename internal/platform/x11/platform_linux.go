@@ -111,6 +111,7 @@ type plat struct {
 
 	// Shared with Post and Quit, which may run on any goroutine.
 	mu                 sync.Mutex
+	wakeMu             sync.Mutex // ordered after mu; guards pipeR/pipeW/dead for wakeWrite & shutdown
 	queue              []func()
 	wakePending        bool
 	dead               bool
@@ -126,6 +127,7 @@ type plat struct {
 	iterations      uint64 // loop iterations, observed by tests
 	shutdownHook    func()
 	pendingDestroys []*window
+	ffi             *platform.FFIGuard
 
 	// Pointer events (xinput_linux.go); nil on the core protocol.
 	xi *xInput
@@ -181,10 +183,13 @@ func (p *plat) FlushPendingDestroys() {
 }
 
 func (p *plat) flushPendingDestroys() {
-	if p == nil || p.isDead() {
+	if p == nil || p.ffiTripped() || p.isDead() {
 		return
 	}
 	for _, w := range slices.Clone(p.pendingDestroys) {
+		if p.ffiTripped() {
+			return
+		}
 		if w != nil {
 			w.finishDestroy()
 		}
@@ -348,22 +353,68 @@ func (p *plat) Run(ready func()) error {
 		return errors.New("x11: Run called more than once")
 	}
 	p.running = true
+	g := platform.NewFFIGuard(p.abortFromFFI)
+	p.ffi = g
+	platform.BeginActiveFFIGuard(g)
 	stopSIGTERM := p.handleSIGTERM()
 	// Runs after shutdown: a SIGTERM during it belongs to the same quit.
 	defer stopSIGTERM()
-	defer p.shutdown()
+	defer func() {
+		p.running = false
+		if g.Tripped() {
+			p.minimalTeardownOnFatal()
+			g.RethrowIfFatal()
+			return
+		}
+		p.shutdown()
+		if g.Tripped() {
+			p.minimalTeardownOnFatal()
+			g.RethrowIfFatal()
+			return
+		}
+		platform.EndActiveFFIGuard(g)
+		g.DisarmWatchdog()
+		if g.Tripped() {
+			g.RethrowIfFatal()
+		}
+	}()
 	if ready != nil {
 		ready()
 	}
-	for !p.quit.Load() {
+	for !p.quit.Load() && !g.Tripped() {
 		p.iterate()
+	}
+	if g.Tripped() {
+		return nil
 	}
 	p.running = false
 	if hook := p.shutdownHook; hook != nil {
 		p.shutdownHook = nil
 		hook()
+		if g.Tripped() {
+			return nil
+		}
 	}
 	return nil
+}
+
+func (p *plat) ffiTripped() bool {
+	return p != nil && p.ffi != nil && p.ffi.Tripped()
+}
+
+func (p *plat) abortFromFFI() {
+	p.quit.Store(true)
+	p.wakeWrite()
+}
+
+func (p *plat) minimalTeardownOnFatal() {
+	p.running = false
+	p.shuttingDown = true
+	p.mu.Lock()
+	p.wakeMu.Lock()
+	p.dead, p.queue = true, nil
+	p.wakeMu.Unlock()
+	p.mu.Unlock()
 }
 
 // handleSIGTERM makes the first SIGTERM end the application on the UI
@@ -407,38 +458,53 @@ func (p *plat) terminate() {
 func (p *plat) iterate() {
 	p.iterations++
 	p.runPosted()
-	if p.quit.Load() {
+	if p.quit.Load() || p.ffiTripped() {
 		return
 	}
 	p.pumpEvents()
-	if p.quit.Load() {
+	if p.quit.Load() || p.ffiTripped() {
 		return
 	}
 	now := time.Now()
 	for _, w := range slices.Clone(p.order) {
 		if !w.closed {
 			w.expireTimeouts(now)
+			if p.ffiTripped() {
+				return
+			}
 		}
 	}
 	if p.xi != nil && !p.xi.gesture.deadline.IsZero() && !now.Before(p.xi.gesture.deadline) {
 		p.xi.gesture.end()
-		if p.quit.Load() {
+		if p.quit.Load() || p.ffiTripped() {
 			return
 		}
 	}
 	if p.imReopen {
 		p.reopenIM()
+		if p.ffiTripped() {
+			return
+		}
 	}
 	p.syncIM()
+	if p.ffiTripped() {
+		return
+	}
 	if now := time.Now(); p.frameDue(now) {
 		p.deliverFrames(now)
-		if p.quit.Load() {
+		if p.quit.Load() || p.ffiTripped() {
 			return
 		}
 		p.syncIM() // what the frames changed, unless events arrived meanwhile
+		if p.ffiTripped() {
+			return
+		}
 	}
 	// Compositions changed inside Xlib calls made by handlers (XmbResetIC).
 	p.deliverPreedit()
+	if p.ffiTripped() {
+		return
+	}
 	// XPending also flushes requests issued by handlers.
 	if p.x.pending(p.dpy) > 0 || p.hasPosted() {
 		return
@@ -475,9 +541,15 @@ func (p *plat) pumpEvents() {
 	// (see syncIM). Handlers may remove queued events (clipboard waits), so
 	// the queue is checked before every XNextEvent.
 	p.x.pending(p.dpy)
-	for !p.quit.Load() && p.x.eventsQueued(p.dpy, queuedAlready) > 0 {
+	for !p.quit.Load() && !p.ffiTripped() && p.x.eventsQueued(p.dpy, queuedAlready) > 0 {
 		p.x.nextEvent(p.dpy, &ev)
 		p.dispatch(&ev)
+		if p.ffiTripped() {
+			return
+		}
+	}
+	if p.ffiTripped() {
+		return
 	}
 	// Interactive resizes produce bursts of ConfigureNotify; report the
 	// final size once per batch.
@@ -515,6 +587,9 @@ func (p *plat) pumpEvents() {
 			}
 			lw, lh, s := w.Size()
 			w.h.Resized(lw, lh, s)
+			if p.ffiTripped() {
+				return
+			}
 		}
 		movePending := w.placement.movePending
 		syncDisplay := w.displaySyncPending
@@ -545,6 +620,9 @@ func (p *plat) dispatch(ev *xEvent) {
 		return
 	}
 	consumed := p.x.filterEvent(ev, 0) != 0
+	if p.ffiTripped() {
+		return
+	}
 	p.deliverPreedit() // preedit callbacks run inside XFilterEvent
 	if consumed {
 		return // consumed by the input method
@@ -584,11 +662,17 @@ func (p *plat) dispatch(ev *xEvent) {
 // event queue is empty.
 func (p *plat) syncIM() {
 	for _, w := range p.order {
+		if p.ffiTripped() {
+			return
+		}
 		if p.x.eventsQueued(p.dpy, queuedAlready) > 0 {
 			return // the next iteration drains the queue first
 		}
 		if !w.closed {
 			w.syncIM()
+			if p.ffiTripped() {
+				return
+			}
 		}
 	}
 }
@@ -644,6 +728,9 @@ func (p *plat) deliverFrames(now time.Time) {
 		info.Target = w.nextFrame
 		w.contentLost = false
 		w.deliverFrame(info)
+		if p.ffiTripped() {
+			return
+		}
 	}
 }
 
@@ -683,6 +770,9 @@ func (p *plat) wait(d time.Duration) {
 		_, err := p.wpe.PrepareAndPoll(fds[:], d)
 		if err == nil || err == unix.EINTR {
 			p.wpe.CheckAndDispatch()
+			if p.ffiTripped() {
+				return
+			}
 		}
 		p.pipeReadable = fds[1].Revents != 0
 		return
@@ -722,6 +812,9 @@ func (p *plat) runPosted() {
 	p.mu.Unlock()
 	for _, fn := range q {
 		fn()
+		if p.ffiTripped() {
+			return
+		}
 	}
 }
 
@@ -740,6 +833,18 @@ func (p *plat) isDead() bool {
 // wakeLocked writes one byte to the self-pipe; p.mu must be held. A full
 // pipe already guarantees a wakeup, so EAGAIN is ignored.
 func (p *plat) wakeLocked() {
+	p.wakeWrite()
+}
+
+// wakeWrite holds only wakeMu (never p.mu), ordered after p.mu when both are
+// acquired, so abortFromFFI can wake the loop without risking deadlock or
+// writing to a closed or zero-value fd.
+func (p *plat) wakeWrite() {
+	p.wakeMu.Lock()
+	defer p.wakeMu.Unlock()
+	if p.dead || p.pipeW < 0 || p.pipeR == p.pipeW {
+		return
+	}
 	b := [1]byte{1}
 	syscall.Write(p.pipeW, b[:])
 }
@@ -829,11 +934,23 @@ func (p *plat) releaseNativeResources() {
 // finishes clipboard transfers, then releases native resources and package-level
 // callback registrations.
 func (p *plat) shutdown() {
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	p.running = false
 	p.shuttingDown = true
 	p.WatchDisplays(nil)
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	if p.Services != nil {
 		p.Services.Close()
+		if p.ffiTripped() {
+			p.minimalTeardownOnFatal()
+			return
+		}
 	}
 	for len(p.order) > 0 {
 		progressed := false
@@ -841,6 +958,10 @@ func (p *plat) shutdown() {
 			if w != nil && !w.closed {
 				progressed = true
 				w.Close()
+				if p.ffiTripped() {
+					p.minimalTeardownOnFatal()
+					return
+				}
 			}
 		}
 		if !progressed {
@@ -848,11 +969,23 @@ func (p *plat) shutdown() {
 		}
 	}
 	p.FlushPendingDestroys()
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	if p.wpe != nil {
 		p.wpe.Close()
 		p.wpe = nil
+		if p.ffiTripped() {
+			p.minimalTeardownOnFatal()
+			return
+		}
 	}
 	p.finishClipboard()
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	if p.xi != nil {
 		p.xi.gesture = xiScrollGesture{}
 		p.xi.pinch = xiPinch{}
@@ -862,16 +995,31 @@ func (p *plat) shutdown() {
 	p.scrollbarPreferenceChanged = nil
 	if !p.skipNativeCleanup() {
 		p.FlushPendingDestroys()
+		if p.ffiTripped() {
+			p.minimalTeardownOnFatal()
+			return
+		}
 		p.releaseNativeResources()
+		if p.ffiTripped() {
+			p.minimalTeardownOnFatal()
+			return
+		}
 	} else {
 		p.forgetIMPlatform()
 	}
 	p.pendingDestroys = nil
 	p.shutdownHook = nil
 	p.mu.Lock()
+	p.wakeMu.Lock()
 	p.dead, p.queue = true, nil
-	syscall.Close(p.pipeR)
-	syscall.Close(p.pipeW)
+	if p.pipeR >= 0 {
+		syscall.Close(p.pipeR)
+	}
+	if p.pipeW >= 0 && p.pipeW != p.pipeR {
+		syscall.Close(p.pipeW)
+	}
+	p.pipeR, p.pipeW = -1, -1
+	p.wakeMu.Unlock()
 	p.mu.Unlock()
 }
 

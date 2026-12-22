@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 // On-the-spot preedit.
@@ -66,6 +67,14 @@ var (
 func preeditCallbacks() {
 	preeditOnce.Do(func() {
 		preeditStart.callback = purego.NewCallback(func(ic, _, _ uintptr) uintptr {
+			if platform.ActiveFFITripped() {
+				return 0
+			}
+			defer func() {
+				if r := recover(); r != nil {
+					platform.CatchActiveFFIPanic(r)
+				}
+			}()
 			imTrace("cb start")
 			if w := icWindow(ic); w != nil {
 				w.setPreedit(nil, 0)
@@ -73,17 +82,41 @@ func preeditCallbacks() {
 			return ^uintptr(0) // -1: no length limit
 		})
 		preeditDone.callback = purego.NewCallback(func(ic, _, _ uintptr) {
+			if platform.ActiveFFITripped() {
+				return
+			}
+			defer func() {
+				if r := recover(); r != nil {
+					platform.CatchActiveFFIPanic(r)
+				}
+			}()
 			imTrace("cb done")
 			if w := icWindow(ic); w != nil {
 				w.setPreedit(nil, 0)
 			}
 		})
 		preeditDraw.callback = purego.NewCallback(func(ic, _ uintptr, data *ximPreeditDraw) {
+			if platform.ActiveFFITripped() {
+				return
+			}
+			defer func() {
+				if r := recover(); r != nil {
+					platform.CatchActiveFFIPanic(r)
+				}
+			}()
 			if w := icWindow(ic); w != nil && data != nil {
 				w.drawPreedit(data)
 			}
 		})
 		preeditCaret.callback = purego.NewCallback(func(ic, _ uintptr, data *ximPreeditCaret) {
+			if platform.ActiveFFITripped() {
+				return
+			}
+			defer func() {
+				if r := recover(); r != nil {
+					platform.CatchActiveFFIPanic(r)
+				}
+			}()
 			if w := icWindow(ic); w != nil && data != nil {
 				w.movePreeditCaret(data)
 			}

@@ -2,6 +2,7 @@ package core
 
 import (
 	"math"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/layout"
@@ -37,18 +38,27 @@ func (rb *renderBridge) swap() {
 }
 
 type framePipeline struct {
-	tree          *treeStore
-	layoutScratch []layout.NodeID
-	fonts         *text.FontSystem
-	render        renderBridge
-	counters      corebridge.FrameCounters
-	paintRC       paintReadCtx
-	styleScratch  resolvedStyle
-	layoutScale   float32
-	lastWidth     float32
-	lastHeight    float32
-	lastScale     float32
-	verifyOnly    bool
+	win               *Window
+	tree              *treeStore
+	rootEl            Element
+	lifecycle         lifecycleHub
+	layoutScratch     []layout.NodeID
+	fonts             *text.FontSystem
+	render            renderBridge
+	counters          corebridge.FrameCounters
+	paintRC           paintReadCtx
+	styleScratch      resolvedStyle
+	viewWidth         float32
+	viewHeight        float32
+	viewScale         float32
+	now               time.Time
+	manualClock       bool
+	verifyIncremental bool
+	layoutScale       float32
+	lastWidth         float32
+	lastHeight        float32
+	lastScale         float32
+	verifyOnly        bool
 }
 
 func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {

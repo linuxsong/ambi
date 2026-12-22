@@ -2,6 +2,8 @@ package core
 
 import (
 	"fmt"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -190,6 +192,13 @@ type App struct {
 	diagnostics      []error
 	theme            *Theme
 	layoutDir        LayoutDirection
+	windows          []*Window
+	postMu           sync.Mutex
+	alive            bool
+	closedCh         chan struct{}
+	extPostQueue     []func()
+	agentHooks       []agentHookEntry
+	uiGID            atomic.Uint64
 }
 
 func (a *App) effectivePhase() framePhase {
@@ -224,7 +233,11 @@ func (a *App) hasPendingPostWork() bool {
 }
 
 func newApp() *App {
-	a := &App{}
+	a := &App{
+		alive:    true,
+		closedCh: make(chan struct{}),
+	}
+	a.uiGID.Store(currentGoroutineID())
 	a.bindUIThread()
 	return a
 }
@@ -257,6 +270,14 @@ func (a *App) SetTheme(t *Theme) {
 		return
 	}
 	a.theme = next
+	if len(a.windows) == 0 {
+		return
+	}
+	a.Batch(func() {
+		for _, w := range slices.Clone(a.windows) {
+			w.onAppThemeChanged()
+		}
+	})
 }
 
 // LayoutDirection returns the application default layout direction.
@@ -283,6 +304,14 @@ func (a *App) SetLayoutDirection(dir LayoutDirection) {
 		return
 	}
 	a.layoutDir = dir
+	if len(a.windows) == 0 {
+		return
+	}
+	a.Batch(func() {
+		for _, w := range slices.Clone(a.windows) {
+			w.onAppLayoutDirectionChanged()
+		}
+	})
 }
 
 func (a *App) isVerifyReadOnly() bool {

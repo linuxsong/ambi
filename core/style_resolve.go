@@ -394,7 +394,7 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 	if readOnly {
 		// Under phaseVerifyReadOnly, evaluate strictly read-only without
 		// mutating App.phase or registering paintSub dependencies.
-		p.paintRC = paintReadCtx{app: app}
+		p.paintRC = paintReadCtx{app: app, now: p.now}
 		defer func() { p.paintRC.readTarget = nil }()
 		evalPaintBindings(&p.paintRC, th, *b, dst)
 		return
@@ -430,7 +430,7 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 			}
 		}
 	}()
-	p.paintRC = paintReadCtx{app: app, readTarget: rec}
+	p.paintRC = paintReadCtx{app: app, readTarget: rec, now: p.now}
 	evalPaintBindings(&p.paintRC, th, *b, dst)
 	dyn.paintSub.commitRecord()
 	committed = true

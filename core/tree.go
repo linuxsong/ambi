@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -175,14 +176,19 @@ func (s *nodeSubscriber) needsRun(app *App) bool {
 // Explicit IDs name only their own node; ScopeID segments and keyed Each rows
 // establish descendant namespaces with segment-wise escaping.
 type idIndex struct {
-	pathByID        map[NodeID]string
-	idByPath        map[string]NodeID
-	duplicateErrors []error
+	pathByID         map[NodeID]string
+	idByPath         map[string]NodeID
+	explicitByBareID map[string][]NodeID
+	disambigByID     map[NodeID]string
+	byDisambigID     map[string]NodeID
+	duplicateErrors  []error
+	dirty            bool
 }
 
 type idEntry struct {
 	id         NodeID
 	rawPath    string
+	bareID     string
 	isExplicit bool
 }
 
@@ -210,7 +216,7 @@ func joinScopeAndName(prefix string, hasScope bool, name string) string {
 	return prefix + "/" + esc
 }
 
-func (idx *idIndex) rebuild(root *RenderNode, allowDuplicates bool) {
+func (idx *idIndex) resetMaps() {
 	if idx.pathByID == nil {
 		idx.pathByID = make(map[NodeID]string)
 	} else {
@@ -221,7 +227,42 @@ func (idx *idIndex) rebuild(root *RenderNode, allowDuplicates bool) {
 	} else {
 		clear(idx.idByPath)
 	}
+	if idx.explicitByBareID == nil {
+		idx.explicitByBareID = make(map[string][]NodeID)
+	} else {
+		clear(idx.explicitByBareID)
+	}
+	if idx.disambigByID == nil {
+		idx.disambigByID = make(map[NodeID]string)
+	} else {
+		clear(idx.disambigByID)
+	}
+	if idx.byDisambigID == nil {
+		idx.byDisambigID = make(map[string]NodeID)
+	} else {
+		clear(idx.byDisambigID)
+	}
+}
+
+func (idx *idIndex) reset() {
+	if idx == nil {
+		return
+	}
+	clear(idx.pathByID)
+	clear(idx.idByPath)
+	clear(idx.explicitByBareID)
+	clear(idx.disambigByID)
+	clear(idx.byDisambigID)
+	clear(idx.duplicateErrors)
+	idx.duplicateErrors = nil
+	idx.dirty = false
+}
+
+func (idx *idIndex) rebuild(root *RenderNode, allowDuplicates bool) {
+	idx.resetMaps()
+	clear(idx.duplicateErrors)
 	idx.duplicateErrors = idx.duplicateErrors[:0]
+	idx.dirty = false
 	if root == nil {
 		return
 	}
@@ -233,25 +274,37 @@ func (idx *idIndex) rebuild(root *RenderNode, allowDuplicates bool) {
 
 	taken := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
-		finalPath := idx.assignPath(entry, taken, reserved, allowDuplicates)
+		finalPath, suffix := idx.assignPath(entry, taken, reserved, allowDuplicates)
 		taken[finalPath] = struct{}{}
 		idx.pathByID[entry.id] = finalPath
 		idx.idByPath[finalPath] = entry.id
+		if !entry.isExplicit {
+			continue
+		}
+		idx.explicitByBareID[entry.bareID] = append(idx.explicitByBareID[entry.bareID], entry.id)
+		if suffix != "" {
+			disambig := entry.bareID + suffix
+			idx.disambigByID[entry.id] = disambig
+			if _, ok := idx.byDisambigID[disambig]; !ok {
+				idx.byDisambigID[disambig] = entry.id
+			}
+		}
 	}
 }
 
-func (idx *idIndex) assignPath(entry idEntry, taken, reserved map[string]struct{}, allowDuplicates bool) string {
+func (idx *idIndex) assignPath(entry idEntry, taken, reserved map[string]struct{}, allowDuplicates bool) (finalPath, suffix string) {
 	_, used := taken[entry.rawPath]
 	if !used && (entry.isExplicit || !containsString(reserved, entry.rawPath)) {
-		return entry.rawPath
+		return entry.rawPath, ""
 	}
 	if entry.isExplicit && !allowDuplicates {
 		idx.duplicateErrors = append(idx.duplicateErrors, fmt.Errorf("core: duplicate id %q", entry.rawPath))
 	}
-	for suffix := 2; ; suffix++ {
-		cand := entry.rawPath + "#" + strconv.Itoa(suffix)
+	for n := 2; ; n++ {
+		suf := "#" + strconv.Itoa(n)
+		cand := entry.rawPath + suf
 		if !containsString(taken, cand) && !containsString(reserved, cand) {
-			return cand
+			return cand, suf
 		}
 	}
 }
@@ -262,7 +315,7 @@ func containsString(set map[string]struct{}, s string) bool {
 }
 
 func collectIDEntries(n *RenderNode, scope idScope, scopeCounts map[string]map[nodeKind]int, entries *[]idEntry, reserved map[string]struct{}) {
-	if n == nil || n.flags&flagDead != 0 {
+	if n == nil || n.flags&flagDead != 0 || n.flags&flagHidden != 0 {
 		return
 	}
 	nodeScope := scope
@@ -270,12 +323,15 @@ func collectIDEntries(n *RenderNode, scope idScope, scopeCounts map[string]map[n
 		nodeScope = advanceNodeIDScope(scope, n.cold)
 	}
 	rawPath, isExplicit := computeNodeRawPath(n, nodeScope, scopeCounts)
+	var bareID string
 	if isExplicit {
 		reserved[rawPath] = struct{}{}
+		bareID = n.cold.explicitID
 	}
 	*entries = append(*entries, idEntry{
 		id:         n.id,
 		rawPath:    rawPath,
+		bareID:     bareID,
 		isExplicit: isExplicit,
 	})
 	for _, ch := range n.children {
@@ -357,6 +413,7 @@ type treeStore struct {
 	layoutDirDep      *sourceCore
 	defaultEnvDeps    map[uint32]*sourceCore
 	nodeErrors        []error
+	windowDir         LayoutDirection
 	allowDuplicateIDs bool
 }
 
@@ -367,6 +424,7 @@ func newTreeStore(app *App) *treeStore {
 	t := &treeStore{
 		app:            app,
 		globalKeys:     make(map[GlobalKey]NodeID),
+		ids:            idIndex{dirty: true},
 		themeDep:       &sourceCore{ownerApp: app},
 		layoutDirDep:   &sourceCore{ownerApp: app},
 		defaultEnvDeps: make(map[uint32]*sourceCore),
@@ -377,6 +435,68 @@ func newTreeStore(app *App) *treeStore {
 		state:  computedDirty,
 	}
 	return t
+}
+
+func (t *treeStore) effectiveLayoutDir() LayoutDirection {
+	if t == nil {
+		return LayoutDirectionLeftToRight
+	}
+	if t.windowDir != LayoutDirectionAutomatic {
+		return t.windowDir
+	}
+	return t.app.LayoutDirection()
+}
+
+func (t *treeStore) lookupByID(id string) (NodeID, error) {
+	if t == nil {
+		return 0, errors.New("core: tree is nil")
+	}
+	if id == "" {
+		return 0, errors.New("core: empty node id")
+	}
+	if t.ids.dirty {
+		t.ids.rebuild(t.rootNode(), t.allowDuplicateIDs)
+	}
+	if ids := t.ids.explicitByBareID[id]; len(ids) > 0 {
+		if len(ids) > 1 && !t.allowDuplicateIDs {
+			return 0, fmt.Errorf("core: ambiguous id %q (%d matching nodes); use InspectPath", id, len(ids))
+		}
+		return ids[0], nil
+	}
+	if t.allowDuplicateIDs {
+		if nid, ok := t.ids.byDisambigID[id]; ok {
+			return nid, nil
+		}
+	}
+	return 0, fmt.Errorf("core: node id %q not found", id)
+}
+
+func (t *treeStore) lookupByPath(path string) (NodeID, error) {
+	if t == nil {
+		return 0, errors.New("core: tree is nil")
+	}
+	if path == "" {
+		return 0, errors.New("core: empty node path")
+	}
+	if t.ids.dirty {
+		t.ids.rebuild(t.rootNode(), t.allowDuplicateIDs)
+	}
+	if nid := t.ids.resolveByPath(path); nid != 0 {
+		return nid, nil
+	}
+	return 0, fmt.Errorf("core: node path %q not found", path)
+}
+
+func (t *treeStore) explicitDisplayID(n *RenderNode) string {
+	if n == nil || n.cold == nil {
+		return ""
+	}
+	if t != nil {
+		if d, ok := t.ids.disambigByID[n.id]; ok {
+			return d
+		}
+	}
+	return n.cold.explicitID
 }
 
 func (t *treeStore) rootNode() *RenderNode {
@@ -391,7 +511,7 @@ func (t *treeStore) baseCx() *Cx {
 		app:            t.app,
 		theme:          t.app.Theme(),
 		themeDep:       t.themeDep,
-		layoutDir:      t.app.LayoutDirection(),
+		layoutDir:      t.effectiveLayoutDir(),
 		layoutDirDep:   t.layoutDirDep,
 		defaultEnvDeps: t.defaultEnvDeps,
 	}
@@ -424,6 +544,9 @@ func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 		return
 	}
 	n.dirty |= flags
+	if flags&dirtySemantics != 0 {
+		t.ids.dirty = true
+	}
 	bubble := subDirtyBubbleMask(flags)
 	if bubble == 0 {
 		return

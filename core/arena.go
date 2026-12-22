@@ -199,3 +199,20 @@ func (a *nodeArena) shrinkWarmChunks() {
 func (a *nodeArena) chunkCount() int {
 	return len(a.chunks)
 }
+
+func (a *nodeArena) forEachLive(fn func(*RenderNode)) {
+	if a == nil || fn == nil || a.liveCount == 0 {
+		return
+	}
+	for ci, chunk := range a.chunks {
+		if chunk == nil || a.liveInChunk[ci] == 0 {
+			continue
+		}
+		for oi := range chunk {
+			n := &chunk[oi]
+			if n.id != 0 && n.flags&flagDead == 0 {
+				fn(n)
+			}
+		}
+	}
+}

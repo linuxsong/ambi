@@ -1,0 +1,596 @@
+package core
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/text"
+)
+
+const (
+	defaultHeadlessWidth  float32 = 640
+	defaultHeadlessHeight float32 = 480
+)
+
+var (
+	errHeadlessClosed            = errors.New("core: headless window is closed")
+	errVerifyIncrementalNotReady = errors.New("core: incremental verification oracle is not implemented yet")
+)
+
+// Window owns a retained node tree, four-stage frame pipeline, and exported scene.
+type Window struct {
+	app      *App
+	pipeline *framePipeline
+	fonts    *text.FontSystem
+	closed   bool
+}
+
+func (w *Window) drainAppWork() bool {
+	if w == nil || w.closed {
+		return false
+	}
+	w.app.drainExternalPosts()
+	if w.closed {
+		return false
+	}
+	w.app.drainPost()
+	return !w.closed
+}
+
+func (w *Window) onAppThemeChanged() {
+	if w == nil || w.closed || w.pipeline == nil {
+		return
+	}
+	w.pipeline.tree.onThemeChanged()
+	w.pipeline.render.visualStale = true
+}
+
+func (w *Window) onAppLayoutDirectionChanged() {
+	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree.windowDir != LayoutDirectionAutomatic {
+		return
+	}
+	w.pipeline.tree.onLayoutDirectionChanged()
+	if root := w.pipeline.tree.rootNode(); root != nil {
+		w.pipeline.tree.markDirty(root, dirtySemantics)
+	}
+	w.pipeline.render.visualStale = true
+}
+
+func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
+	if w == nil || w.closed || w.pipeline == nil {
+		return corebridge.InspectInfo{}, errHeadlessClosed
+	}
+	tree := w.pipeline.tree
+	n := tree.arena.resolve(id)
+	if n == nil {
+		return corebridge.InspectInfo{}, fmt.Errorf("core: node %d not found", id)
+	}
+	geomNode := n
+	if n.isTransparentHost() {
+		if vis := firstVisualChild(n); vis != nil {
+			geomNode = vis
+		}
+	}
+	rs, isResolved := geomNode.effectiveResolvedStyle()
+	th := w.effectiveThemeForNode(geomNode)
+	key, _ := n.nodeKey()
+	info := corebridge.InspectInfo{
+		NodeID:      uint64(n.id),
+		ExplicitID:  tree.explicitDisplayID(n),
+		Key:         key,
+		Path:        tree.ids.pathOf(n.id),
+		Role:        string(defaultSemanticRole(geomNode.kind)),
+		Hidden:      n.flags&flagHidden != 0,
+		Disabled:    n.flags&flagDisabled != 0,
+		Private:     n.flags&flagPrivate != 0,
+		Bounds:      toBridgeRect(n.bounds),
+		ClipRect:    toBridgeRect(n.clipRect),
+		VisibleRect: toBridgeRect(n.bounds.Intersect(n.clipRect)),
+		Style:       buildInspectStyle(geomNode, rs, isResolved, th),
+		ChildCount:  len(n.children),
+	}
+	if geomNode.kind == kindText && geomNode.cold != nil && geomNode.cold.text != nil {
+		info.Text = buildInspectText(geomNode.cold.text)
+	}
+	return info, nil
+}
+
+func firstVisualChild(n *RenderNode) *RenderNode {
+	for cur := n; cur != nil; {
+		if !cur.isTransparentHost() {
+			return cur
+		}
+		if len(cur.children) == 0 {
+			return nil
+		}
+		cur = cur.children[0]
+	}
+	return nil
+}
+
+func (w *Window) effectiveThemeForNode(n *RenderNode) *Theme {
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if ov := cur.themeOverride(); ov != nil {
+			return ov
+		}
+	}
+	if w != nil && w.app != nil {
+		return w.app.Theme()
+	}
+	return LightTheme()
+}
+
+func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Theme) corebridge.InspectStyle {
+	out := corebridge.InspectStyle{
+		Opacity:          n.opacity,
+		EffectiveOpacity: effectiveNodeOpacity(n),
+	}
+	if rs == nil {
+		return out
+	}
+	if rs.set[0]&(sBg|sDefaultBg) != 0 {
+		if isResolved {
+			out.Background = toBridgeColor(rs.bg)
+		} else {
+			out.Background = toBridgeColor(rs.resolveBg(th))
+		}
+	}
+	if rs.set[0]&sBorderC != 0 {
+		if isResolved {
+			out.BorderColor = toBridgeColor(rs.borderC)
+		} else {
+			out.BorderColor = toBridgeColor(rs.resolveBorderColor(th))
+		}
+	}
+	dir := n.effectiveLayoutDir()
+	out.BorderWidths = resolvedBorderWidths(rs, dir)
+	out.CornerRadii = resolvedRadii(rs, dir)
+	out.OverflowX = mapBridgeOverflow(rs.overflowX)
+	out.OverflowY = mapBridgeOverflow(rs.overflowY)
+	out.Direction = mapBridgeDirection(rs.direction)
+	out.GapX = rs.gapX
+	out.GapY = rs.gapY
+	out.FlexGrow = rs.grow
+	out.FlexShrink = rs.shrink
+	out.Elevation = mapBridgeElevation(rs.elevationValue())
+	out.Cursor = mapBridgeCursor(rs.cursor)
+	return out
+}
+
+func buildInspectText(tc *textCold) *corebridge.InspectText {
+	out := &corebridge.InspectText{
+		Content:  tc.content,
+		FontSize: tc.fontSize,
+	}
+	if tc.para != nil {
+		out.Lines = len(tc.para.Lines)
+		out.Truncated = tc.para.Truncated
+	}
+	if tc.para != nil && tc.lastScale > 0 {
+		out.LineHeight = tc.para.LineHeight / tc.lastScale
+	} else if tc.lineHeight > 0 && tc.fontSize > 0 {
+		out.LineHeight = tc.fontSize * tc.lineHeight
+	}
+	return out
+}
+
+func effectiveNodeOpacity(n *RenderNode) float32 {
+	op := float32(1)
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if cur.isTransparentHost() {
+			continue
+		}
+		op *= cur.opacity
+	}
+	return op
+}
+
+func mapBridgeOverflow(m overflowMode) uint8 {
+	switch m {
+	case overflowHidden:
+		return corebridge.OverflowHidden
+	case overflowScroll:
+		return corebridge.OverflowScroll
+	case overflowVisible:
+		return corebridge.OverflowVisible
+	default:
+		return corebridge.OverflowVisible
+	}
+}
+
+func mapBridgeDirection(d flexDirection) uint8 {
+	switch d {
+	case dirColumn:
+		return corebridge.DirectionColumn
+	case dirRowReverse:
+		return corebridge.DirectionRowReverse
+	case dirColumnReverse:
+		return corebridge.DirectionColumnReverse
+	case dirGrid:
+		return corebridge.DirectionGrid
+	case dirRow:
+		return corebridge.DirectionRow
+	default:
+		return corebridge.DirectionRow
+	}
+}
+
+func mapBridgeElevation(e Elevation) uint8 {
+	switch e {
+	case ElevationRaised:
+		return 1
+	case ElevationFloating:
+		return 2
+	case ElevationModal:
+		return 3
+	case ElevationNone:
+		return 0
+	default:
+		return 0
+	}
+}
+
+func mapBridgeCursor(c Cursor) uint8 {
+	switch c {
+	case CursorPointer:
+		return 1
+	case CursorText:
+		return 2
+	case CursorResizeEW:
+		return 3
+	case CursorResizeNS:
+		return 4
+	case CursorGrab:
+		return 5
+	case CursorGrabbing:
+		return 6
+	case CursorDefault:
+		return 0
+	default:
+		return 0
+	}
+}
+
+func mapConfigDirection(d uint8) LayoutDirection {
+	switch d {
+	case corebridge.LayoutDirectionLeftToRight:
+		return LayoutDirectionLeftToRight
+	case corebridge.LayoutDirectionRightToLeft:
+		return LayoutDirectionRightToLeft
+	case corebridge.LayoutDirectionAutomatic:
+		return LayoutDirectionAutomatic
+	default:
+		return LayoutDirectionAutomatic
+	}
+}
+
+func toBridgeRect(r Rect) corebridge.Rect {
+	return corebridge.Rect{X: r.X, Y: r.Y, Width: r.Width, Height: r.Height}
+}
+
+func toBridgeColor(c ResolvedColor) corebridge.ColorRGBA {
+	return corebridge.ColorRGBA{R: c.R, G: c.G, B: c.B, A: c.A}
+}
+
+func normPositiveOrDefault(v, def float32) float32 {
+	if !(v > 0) || !isFinite(v) {
+		return def
+	}
+	return v
+}
+
+func updatePositiveDim(dst *float32, next float32) bool {
+	if !(next > 0) || !isFinite(next) || next == *dst {
+		return false
+	}
+	*dst = next
+	return true
+}
+
+type headlessCore struct {
+	app     *App
+	ownsApp bool
+	win     *Window
+	closed  bool
+}
+
+func (hc *headlessCore) isClosed() bool {
+	return hc == nil || hc.closed || hc.win == nil || hc.win.closed
+}
+
+func (hc *headlessCore) pipeline() *framePipeline {
+	if hc == nil || hc.win == nil {
+		return nil
+	}
+	return hc.win.pipeline
+}
+
+func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
+	w := normPositiveOrDefault(cfg.Width, defaultHeadlessWidth)
+	h := normPositiveOrDefault(cfg.Height, defaultHeadlessHeight)
+	scale := normalizeScale(cfg.Scale)
+
+	var app *App
+	ownsApp := false
+	if cfg.App == nil {
+		app = NewApp()
+		ownsApp = true
+	} else {
+		typed, ok := cfg.App.(*App)
+		if !ok || typed == nil {
+			panic("core: HeadlessConfig.App must be a non-nil *core.App")
+		}
+		if !typed.isAlive() {
+			panic(errAppClosed)
+		}
+		app = typed
+	}
+
+	var rootEl Element
+	if cfg.Root != nil {
+		typed, ok := cfg.Root.(Element)
+		if !ok {
+			panic("core: HeadlessConfig.Root must implement core.Element")
+		}
+		rootEl = typed
+	}
+
+	verifyInc := cfg.VerifyIncremental
+	if !cfg.VerifyIncrementalSet {
+		verifyInc = os.Getenv("AMBI_VERIFY_INCREMENTAL") == "1"
+	}
+
+	var fontOpts text.Options
+	if cfg.Locale != "" {
+		fontOpts.Languages = []string{cfg.Locale}
+	}
+	fonts, err := text.NewFontSystem(fontOpts)
+	if err != nil {
+		panic(fmt.Errorf("core: failed to initialize embedded font system: %w", err))
+	}
+
+	tree := newTreeStore(app)
+	tree.allowDuplicateIDs = cfg.AllowDuplicateIDs
+	tree.windowDir = mapConfigDirection(cfg.Direction)
+
+	pipe := newFramePipeline(tree, fonts)
+	pipe.rootEl = rootEl
+	pipe.viewWidth = w
+	pipe.viewHeight = h
+	pipe.viewScale = scale
+	pipe.verifyIncremental = verifyInc
+	if cfg.ManualClock {
+		pipe.manualClock = true
+		pipe.now = time.Unix(0, 0).UTC()
+	}
+
+	win := &Window{
+		app:      app,
+		pipeline: pipe,
+		fonts:    fonts,
+	}
+	pipe.win = win
+
+	app.windows = append(app.windows, win)
+	app.notifyWindowAdded(win)
+
+	hc := &headlessCore{
+		app:     app,
+		ownsApp: ownsApp,
+		win:     win,
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			hc.Close()
+		}
+	}()
+	hc.Frame()
+	committed = true
+	return hc
+}
+
+func (hc *headlessCore) Close() {
+	if hc == nil || hc.closed {
+		return
+	}
+	hc.closed = true
+	win := hc.win
+	app := hc.app
+	if win == nil || win.closed {
+		if hc.ownsApp && app != nil {
+			app.closeApp()
+		}
+		return
+	}
+	win.closed = true
+	defer func() {
+		if win.fonts != nil {
+			win.fonts.Close()
+			win.fonts = nil
+		}
+		if win.pipeline != nil {
+			win.pipeline.fonts = nil
+		}
+		if app != nil {
+			app.removeWindow(win)
+			app.notifyWindowRemoved(win)
+			if hc.ownsApp {
+				app.closeApp()
+			}
+		}
+	}()
+
+	pipe := win.pipeline
+	if pipe == nil || pipe.tree == nil {
+		return
+	}
+	tree := pipe.tree
+	var unmountSlots, discardSlots []*componentSlot
+	collectNode := func(n *RenderNode) {
+		if n.cold == nil || n.cold.comp == nil {
+			return
+		}
+		if n.flags&flagMounted != 0 {
+			unmountSlots = append(unmountSlots, n.cold.comp)
+		} else {
+			discardSlots = append(discardSlots, n.cold.comp)
+		}
+	}
+
+	// Stage 1: collect the live tree post-order to preserve LIFO unmount order.
+	if root := tree.rootNode(); root != nil {
+		var postOrder []*RenderNode
+		collectSubtreeSlotsPostOrder(root, &postOrder)
+		for _, n := range postOrder {
+			collectNode(n)
+		}
+		markSubtreeDead(tree, root)
+	}
+	// Stage 2: sweep any detached or mid-frame panic orphans still live in the arena.
+	if tree.arena.liveCount > len(tree.arena.pendingFree) {
+		tree.arena.forEachLive(func(n *RenderNode) {
+			collectNode(n)
+			markNodeDead(tree, n)
+		})
+	}
+
+	tree.arena.drainPendingFree(nil)
+	tree.rootSub.clearDeps()
+	tree.root = 0
+	tree.ids.reset()
+	pipe.lifecycle = lifecycleHub{}
+
+	if len(discardSlots) == 0 && len(unmountSlots) == 0 {
+		return
+	}
+	app.withPhase(phaseDraining, func() {
+		for _, slot := range discardSlots {
+			slot.discard()
+		}
+		for _, slot := range unmountSlots {
+			slot.commitUnmount()
+		}
+	})
+}
+
+func (hc *headlessCore) App() any {
+	if hc == nil {
+		return nil
+	}
+	return hc.app
+}
+
+func (hc *headlessCore) Window() any {
+	if hc == nil {
+		return nil
+	}
+	return hc.win
+}
+
+func (hc *headlessCore) Run(fn func(app any)) {
+	if hc.isClosed() {
+		return
+	}
+	if fn != nil {
+		fn(hc.app)
+	}
+	if !hc.win.drainAppWork() {
+		return
+	}
+	hc.win.pipeline.runFrame()
+}
+
+func (hc *headlessCore) Frame() {
+	hc.Run(nil)
+}
+
+func (hc *headlessCore) Resize(width, height, scale float32) {
+	if hc.isClosed() {
+		return
+	}
+	p := hc.win.pipeline
+	changed := updatePositiveDim(&p.viewWidth, width)
+	changed = updatePositiveDim(&p.viewHeight, height) || changed
+	changed = updatePositiveDim(&p.viewScale, scale) || changed
+	if !changed {
+		return
+	}
+	if root := p.tree.rootNode(); root != nil {
+		p.tree.markDirty(root, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+	}
+	p.render.visualStale = true
+	hc.Frame()
+}
+
+func (hc *headlessCore) Errors() []error {
+	pipe := hc.pipeline()
+	if pipe == nil {
+		return nil
+	}
+	tree := pipe.tree
+	if !hc.isClosed() && tree.ids.dirty {
+		tree.ids.rebuild(tree.rootNode(), tree.allowDuplicateIDs)
+	}
+	n := len(tree.nodeErrors) + len(tree.ids.duplicateErrors)
+	if n == 0 {
+		return nil
+	}
+	out := make([]error, 0, n)
+	out = append(out, tree.nodeErrors...)
+	out = append(out, tree.ids.duplicateErrors...)
+	return out
+}
+
+func (hc *headlessCore) EnableManualClock() {
+	if hc.isClosed() {
+		return
+	}
+	p := hc.win.pipeline
+	p.manualClock = true
+	if p.now.IsZero() {
+		p.now = time.Unix(0, 0).UTC()
+	}
+}
+
+func (hc *headlessCore) Inspect(id string) (corebridge.InspectInfo, error) {
+	if hc.isClosed() {
+		return corebridge.InspectInfo{}, errHeadlessClosed
+	}
+	nid, err := hc.win.pipeline.tree.lookupByID(id)
+	if err != nil {
+		return corebridge.InspectInfo{}, err
+	}
+	return hc.win.inspectNode(nid)
+}
+
+func (hc *headlessCore) InspectPath(path string) (corebridge.InspectInfo, error) {
+	if hc.isClosed() {
+		return corebridge.InspectInfo{}, errHeadlessClosed
+	}
+	nid, err := hc.win.pipeline.tree.lookupByPath(path)
+	if err != nil {
+		return corebridge.InspectInfo{}, err
+	}
+	return hc.win.inspectNode(nid)
+}
+
+func (hc *headlessCore) Counters() corebridge.FrameCounters {
+	pipe := hc.pipeline()
+	if pipe == nil {
+		return corebridge.FrameCounters{}
+	}
+	return pipe.counters
+}
+
+func (hc *headlessCore) VerifyIncremental() error {
+	if hc.isClosed() {
+		return errHeadlessClosed
+	}
+	return errVerifyIncrementalNotReady
+}
+
+var _ corebridge.HeadlessHandle = (*headlessCore)(nil)

@@ -124,40 +124,54 @@ func childCxForNode(parentCx *Cx, n *RenderNode) *Cx {
 	return &cp
 }
 
-// runRoot executes Phase 1 reconciliation using the 3-way rootSub dispatch:
-//  1. oldRoot == nil || forceRun || rootSub.needsRun: record rootSub and run rootEl.
-//  2. oldRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0: clear readTarget and walk dirty subtrees.
-//  3. Otherwise: mark oldRoot active without re-running Build.
+// runRootPhase1 executes Phase 1 reconciliation without an enclosing Batch so
+// callers such as framePipeline.runFrame can wrap Phases 1 through 4b in one
+// outer Batch. It uses the 3-way rootSub dispatch:
+//  1. forceRun || rootSub.needsRun: record rootSub and run rootEl.
+//  2. oldRoot == nil: return immediately without nil dereference.
+//  3. oldRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0: walk dirty subtrees.
+//  4. Otherwise: mark oldRoot active without re-running Build.
+func (t *treeStore) runRootPhase1(rootEl Element, baseCx *Cx, forceRun bool) *phase1State {
+	if t == nil {
+		return nil
+	}
+	st := newPhase1State(t)
+	t.app.withPhase(phaseBuild, func() {
+		oldRoot := t.rootNode()
+		if forceRun || t.rootSub.needsRun(t.app) {
+			t.runRootRebuild(st, baseCx, oldRoot, rootEl)
+			t.ids.dirty = true
+			return
+		}
+		if oldRoot == nil {
+			return
+		}
+		if oldRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
+			skipCx := *baseCx
+			skipCx.readTarget = nil
+			t.reconcileExistingNode(st, oldRoot, &skipCx)
+			t.ids.dirty = true
+			return
+		}
+		t.markExistingActive(st, oldRoot)
+	})
+	t.finalizeDetached(st)
+	return st
+}
+
+// runRoot executes Phase 1 reconciliation, lifecycle commits, and ID indexing
+// inside a single Batch.
 func (t *treeStore) runRoot(rootEl Element, forceRun bool) {
 	if t == nil {
 		return
 	}
 	baseCx := t.baseCx()
-	st := newPhase1State(t)
 	t.nodeErrors = t.nodeErrors[:0]
 
 	t.app.Batch(func() {
-		t.app.withPhase(phaseBuild, func() {
-			oldRoot := t.rootNode()
-			if oldRoot == nil || forceRun || t.rootSub.needsRun(t.app) {
-				t.runRootRebuild(st, baseCx, oldRoot, rootEl)
-				return
-			}
-			if oldRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
-				skipCx := *baseCx
-				skipCx.readTarget = nil
-				t.reconcileExistingNode(st, oldRoot, &skipCx)
-				return
-			}
-			t.markExistingActive(st, oldRoot)
-		})
-
-		t.finalizeDetached(st)
+		st := t.runRootPhase1(rootEl, baseCx, forceRun)
 		commitReconcileLifecycle(t, st, baseCx)
 		t.ids.rebuild(t.rootNode(), t.allowDuplicateIDs)
-		if len(t.ids.duplicateErrors) > 0 {
-			t.nodeErrors = append(t.nodeErrors, t.ids.duplicateErrors...)
-		}
 	})
 }
 

@@ -2,34 +2,10 @@
 
 package core
 
-import (
-	"runtime"
-	"sync/atomic"
-)
+import "sync/atomic"
 
 type threadGuard struct {
 	ownerGID atomic.Uint64
-}
-
-func currentGoroutineID() uint64 {
-	var buf [64]byte
-	n := runtime.Stack(buf[:], false)
-	const prefix = "goroutine "
-	if n <= len(prefix) {
-		return 0
-	}
-	var id uint64
-	for i := len(prefix); i < n; i++ {
-		c := buf[i]
-		if c == ' ' {
-			return id
-		}
-		if c < '0' || c > '9' {
-			return 0
-		}
-		id = id*10 + uint64(c-'0')
-	}
-	return id
 }
 
 func (a *App) bindUIThread() {

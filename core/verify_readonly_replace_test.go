@@ -16,7 +16,9 @@ type countingDep struct {
 	subs      subList
 	subHits   int
 	unsubHits int
+	pullHits  int
 	stale     bool
+	onPeekRO  func()
 }
 
 func (d *countingDep) depOwner() *App { return d.owner }
@@ -38,13 +40,18 @@ func (d *countingDep) depAssignOwner(app *App, _ map[depNode]struct{}) {
 		d.owner = app
 	}
 }
-func (d *countingDep) depVersion() uint64                                   { return d.ver }
-func (d *countingDep) depIsStale() bool                                     { return d.stale }
-func (d *countingDep) depHasDrift(*map[depNode]struct{}, bool) bool         { return d.stale }
-func (d *countingDep) depPull(*notifyPass, string, *App, *computedContext)  {}
-func (d *countingDep) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 { return d.ver }
-func (d *countingDep) depSubscribe(sub subscriber)                          { d.subHits++; d.subs.add(sub) }
-func (d *countingDep) depUnsubscribe(sub subscriber)                        { d.unsubHits++; d.subs.remove(sub) }
+func (d *countingDep) depVersion() uint64                                  { return d.ver }
+func (d *countingDep) depIsStale() bool                                    { return d.stale }
+func (d *countingDep) depHasDrift(*map[depNode]struct{}, bool) bool        { return d.stale }
+func (d *countingDep) depPull(*notifyPass, string, *App, *computedContext) { d.pullHits++ }
+func (d *countingDep) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
+	if d.onPeekRO != nil {
+		d.onPeekRO()
+	}
+	return d.ver
+}
+func (d *countingDep) depSubscribe(sub subscriber)   { d.subHits++; d.subs.add(sub) }
+func (d *countingDep) depUnsubscribe(sub subscriber) { d.unsubHits++; d.subs.remove(sub) }
 
 func TestIsVerifyReadOnlyMatrix(t *testing.T) {
 	t.Parallel()
@@ -401,8 +408,27 @@ func TestReadOnlyEvaluatingCycleGuards(t *testing.T) {
 			_ = tr.Version(vrc)
 		})
 	})
-	if app.verifyCtx != nil || app.computedDepth != 0 || selfComp.core.evaluating || tr.evaluating {
-		t.Fatalf("state leaked after RO cycle checks: verifyCtx=%v depth=%d cEval=%v trEval=%v", app.verifyCtx, app.computedDepth, selfComp.core.evaluating, tr.evaluating)
+	if app.verifyCtx != nil || app.computedDepth != 0 || selfComp.core.evaluating || selfSel.sel.core.evaluating || tr.evaluating {
+		t.Fatalf("state leaked after RO cycle checks: verifyCtx=%v depth=%d cEval=%v sEval=%v trEval=%v",
+			app.verifyCtx, app.computedDepth, selfComp.core.evaluating, selfSel.sel.core.evaluating, tr.evaluating)
+	}
+
+	// depPeekVersionReadOnly sets t.evaluating so reentrant Track/Replace is rejected as a cycle.
+	trPeek := NewReadTracker()
+	reent := &countingDep{owner: app, ver: 1}
+	reent.onPeekRO = func() {
+		assertPanics(t, "depPeekVersionReadOnly reentrant Track", func() {
+			trPeek.Track(vrc, func(ReadContext) {})
+		})
+		assertPanics(t, "depPeekVersionReadOnly reentrant Replace", func() {
+			trPeek.Replace(vrc, func(ReadContext) {})
+		})
+	}
+	trPeek.Replace(cx, func(rc ReadContext) { rc.recordRead(reent) })
+	_ = trPeek.Version(vrc)
+	if trPeek.evaluating || app.verifyCtx != nil || app.computedDepth != 0 {
+		t.Fatalf("state leaked after depPeekVersionReadOnly reentry check: eval=%v verifyCtx=%v depth=%d",
+			trPeek.evaluating, app.verifyCtx, app.computedDepth)
 	}
 }
 
@@ -444,6 +470,44 @@ func TestReadTrackerReplaceColdActiveAndBatchSelector(t *testing.T) {
 	if dShared.subHits != 1 || dShared.unsubHits != 0 || dOld.unsubHits != 1 || dNew.subHits != 1 {
 		t.Fatalf("active Replace churned shared dep: shared=%d/%d old=%d/%d new=%d/%d",
 			dShared.subHits, dShared.unsubHits, dOld.subHits, dOld.unsubHits, dNew.subHits, dNew.unsubHits)
+	}
+	if dShared.pullHits != 0 || dOld.pullHits != 0 || dNew.pullHits != 0 {
+		t.Fatalf("Replace unexpectedly called depPull: shared=%d old=%d new=%d",
+			dShared.pullHits, dOld.pullHits, dNew.pullHits)
+	}
+	// Discarded dirty Computed callback is never re-executed by Replace.
+	oldSrc := NewState(1)
+	oldCompRuns := 0
+	oldComp := NewComputed(func(rc ReadContext) int {
+		oldCompRuns++
+		return oldSrc.Get(rc) * 3
+	})
+	trDrop := NewReadTracker()
+	trDrop.Replace(cx, func(rc ReadContext) { _ = oldComp.Get(rc) })
+	vDrop := trDrop.version
+	oldSrc.Set(2)
+	trDrop.Replace(cx, func(rc ReadContext) { _ = b.Get(rc) })
+	if oldCompRuns != 1 || trDrop.version <= vDrop {
+		t.Fatalf("Replace re-executed discarded Computed or missed drift: runs=%d ver=%d/%d", oldCompRuns, trDrop.version, vDrop)
+	}
+	// Subscribe-new-before-unsubscribe-old order prevents transient deactivation on shared ancestor.
+	leaf := &countingDep{owner: app, ver: 1}
+	sharedMid := NewComputed(func(rc ReadContext) int {
+		rc.recordRead(leaf)
+		return int(leaf.ver)
+	})
+	oldMid := NewComputed(func(rc ReadContext) int { return sharedMid.Get(rc) + 1 })
+	newMid := NewComputed(func(rc ReadContext) int { return sharedMid.Get(rc) + 2 })
+	trOrder := NewReadTracker()
+	orderSub := &testSub{}
+	trOrder.depSubscribe(orderSub)
+	trOrder.Replace(cx, func(rc ReadContext) { _ = oldMid.Get(rc) })
+	if leaf.subHits != 1 || leaf.unsubHits != 0 {
+		t.Fatalf("initial order setup mismatch: sub=%d unsub=%d", leaf.subHits, leaf.unsubHits)
+	}
+	trOrder.Replace(cx, func(rc ReadContext) { _ = newMid.Get(rc) })
+	if leaf.subHits != 1 || leaf.unsubHits != 0 {
+		t.Fatalf("Replace unsubscribed old before subscribing new: leaf sub=%d unsub=%d", leaf.subHits, leaf.unsubHits)
 	}
 	// Replace with nil when old dep is clean keeps version unchanged; when stale advances version and notifies.
 	vClean := trHot.version
@@ -554,6 +618,150 @@ func TestReadTrackerReplaceColdActiveAndBatchSelector(t *testing.T) {
 	var driftSeen map[depNode]struct{}
 	if cycTr.depHasDrift(&driftSeen, true) {
 		t.Fatalf("self-referential clean ReadTracker should report false drift without looping")
+	}
+
+	// 7. computedCore.depHasDrift detects deep drift on both cold and active (walkActive) paths.
+	sDeep := NewState(1)
+	cInner := NewComputed(func(rc ReadContext) int { return sDeep.Get(rc) + 1 })
+	cOuter := NewComputed(func(rc ReadContext) int { return cInner.Get(rc) + 1 })
+	_ = cOuter.Peek() // cold graph
+	var cSeen map[depNode]struct{}
+	if cOuter.core.depHasDrift(&cSeen, false) {
+		t.Fatalf("clean cold Computed reported drift")
+	}
+	sDeep.Set(2)
+	cSeen = nil
+	if !cOuter.core.depHasDrift(&cSeen, false) {
+		t.Fatalf("cold Computed failed to detect deep drift")
+	}
+	// Reset to clean & active, then test walkActive recursion with deep stale child.
+	_ = cOuter.Peek()
+	cSub := &testSub{}
+	cOuter.core.depSubscribe(cSub)
+	sDeep.Set(3)
+	// Restore cOuter/cInner clean flags so only walkActive reaches sDeep.
+	cOuter.core.state = computedClean
+	cInner.core.state = computedClean
+	cSeen = nil
+	if cOuter.core.depHasDrift(&cSeen, false) {
+		t.Fatalf("active Computed with walkActive=false should short-circuit clean")
+	}
+	cSeen = nil
+	if !cOuter.core.depHasDrift(&cSeen, true) {
+		t.Fatalf("active Computed with walkActive=true failed to detect deep drift")
+	}
+	cOuter.core.depUnsubscribe(cSub)
+
+	// 8. Pure orphan tracker notifies active downstream subscriber via sink.init(nil).
+	oA := NewState(1)
+	oB := NewState(2)
+	trOrphan := NewReadTracker()
+	trOrphan.Replace(nil, func(rc ReadContext) { _ = oA.Get(rc) })
+	orphanSub := &testSub{}
+	trOrphan.depSubscribe(orphanSub)
+	vOrphan := trOrphan.version
+	oA.Set(9)
+	if orphanSub.hits != 1 {
+		t.Fatalf("oA.Set(9) did not notify orphanSub: hits=%d", orphanSub.hits)
+	}
+	orphanSub.hits = 0
+	trOrphan.Replace(nil, func(rc ReadContext) { _ = oB.Get(rc) })
+	if trOrphan.ownerApp != nil || trOrphan.version <= vOrphan || orphanSub.hits != 1 {
+		t.Fatalf("orphan Replace notification failed: owner=%p ver=%d/%d hits=%d",
+			trOrphan.ownerApp, trOrphan.version, vOrphan, orphanSub.hits)
+	}
+}
+
+func TestReadTrackerReplaceDeferredWriteAfterRead(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		setup func(cx *Cx, tr *ReadTracker) (mutate func(), verify func(t *testing.T))
+	}{
+		{
+			name: "unbound State written after read in Replace",
+			setup: func(cx *Cx, tr *ReadTracker) (func(), func(*testing.T)) {
+				u := NewState(1)
+				return func() {
+						tr.Replace(cx, func(rc ReadContext) {
+							_ = u.Get(rc)
+							u.Set(2)
+						})
+					}, func(t *testing.T) {
+						t.Helper()
+						if u.Peek() != 2 {
+							t.Fatalf("u.Peek() = %d, want 2", u.Peek())
+						}
+					}
+			},
+		},
+		{
+			name: "cold Computed depending on unbound State written after read in Replace",
+			setup: func(cx *Cx, tr *ReadTracker) (func(), func(*testing.T)) {
+				u := NewState(1)
+				cu := NewComputed(func(rc ReadContext) int { return u.Get(rc) * 10 })
+				return func() {
+						tr.Replace(cx, func(rc ReadContext) {
+							_ = cu.Get(rc)
+							u.Set(2)
+						})
+					}, func(t *testing.T) {
+						t.Helper()
+						if got := cu.Peek(); got != 20 {
+							t.Fatalf("cu.Peek() = %d, want 20", got)
+						}
+					}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			app := newApp()
+			cx := newCx(app)
+			seed := NewState(0)
+			tr := NewReadTracker()
+			tr.Replace(cx, func(rc ReadContext) { _ = seed.Get(rc) })
+			vInit := tr.Version(cx)
+
+			downComp := NewComputed(func(rc ReadContext) uint64 { return tr.Version(rc) })
+			if got := downComp.Get(cx); got != vInit {
+				t.Fatalf("initial downComp = %d, want %d", got, vInit)
+			}
+			downComp.core.depSubscribe(&testSub{})
+
+			effRuns := 0
+			var effVer uint64
+			slot := &componentSlot{}
+			Effect(cx.withScope(slot), func(ecx *Cx) func() {
+				effVer = tr.Version(ecx)
+				effRuns++
+				return nil
+			})
+			slot.commitMount(cx)
+			if effRuns != 1 || effVer != vInit {
+				t.Fatalf("initial effect = runs:%d ver:%d, want 1/%d", effRuns, effVer, vInit)
+			}
+
+			mutate, verify := tc.setup(cx, tr)
+			mutate()
+			if tr.state != computedCheck {
+				t.Fatalf("tr.state after deferred write-after-read = %v, want computedCheck", tr.state)
+			}
+			if downComp.core.state != computedCheck {
+				t.Fatalf("downstream Computed not notified: state=%v", downComp.core.state)
+			}
+			app.drainPost()
+			if effRuns != 2 || effVer <= vInit {
+				t.Fatalf("downstream Effect missed deferred write: runs=%d ver=%d/%d", effRuns, effVer, vInit)
+			}
+			if got := downComp.Get(cx); got != effVer || got <= vInit {
+				t.Fatalf("downstream Computed missed deferred write: got=%d effVer=%d vInit=%d", got, effVer, vInit)
+			}
+			verify(t)
+		})
 	}
 }
 

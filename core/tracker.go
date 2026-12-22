@@ -126,7 +126,9 @@ func (t *ReadTracker) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
 		}
 	}
 	vrc.checks[t] = verifyInProgressSentinel
+	t.evaluating = true
 	defer func() {
+		t.evaluating = false
 		if vrc.checks[t] == verifyInProgressSentinel {
 			delete(vrc.checks, t)
 		}
@@ -378,7 +380,7 @@ func depListContains(recs []depRecord, idx map[depNode]int, target depNode) bool
 	return containsDep(recs, target)
 }
 
-func (t *ReadTracker) replaceDeps(next []depRecord, nextIndex map[depNode]int) {
+func (t *ReadTracker) replaceDeps(next []depRecord, nextIndex map[depNode]int) bool {
 	oldDeps := t.deps
 	oldIndex := t.depIndex
 	if t.active {
@@ -396,7 +398,14 @@ func (t *ReadTracker) replaceDeps(next []depRecord, nextIndex map[depNode]int) {
 	clear(oldDeps)
 	t.deps = next
 	t.depIndex = nextIndex
+	for _, rec := range t.deps {
+		if rec.dep.depVersion() != rec.version || rec.dep.depIsStale() {
+			t.state = computedCheck
+			return true
+		}
+	}
 	t.state = computedClean
+	return false
 }
 
 func (t *ReadTracker) commitReplace(plan trackerCallPlan, ctx *computedContext, sink *notifyPass) {
@@ -409,7 +418,6 @@ func (t *ReadTracker) commitReplace(plan trackerCallPlan, ctx *computedContext, 
 		checkApp = plan.oldDepApp
 	}
 	oldChanged := t.oldDepsChanged(sink, checkApp)
-	notifySubs := oldChanged && t.subs.len() > 0
 	var seen map[depNode]struct{}
 	if bindApp != nil {
 		checkOwnerMatch(t.ownerApp, bindApp, "ReadTracker.Replace")
@@ -419,19 +427,22 @@ func (t *ReadTracker) commitReplace(plan trackerCallPlan, ctx *computedContext, 
 				rec.dep.depValidateOwner(bindApp, "ReadTracker.Replace", seen)
 			}
 		}
-		if notifySubs {
-			sink.bindApp(bindApp)
+		if t.subs.len() > 0 {
+			checkOwnerMatch(sink.app, bindApp, "notifyPass")
 		}
 	}
 	if oldChanged {
 		t.version++
 	}
-	t.replaceDeps(ctx.recorder.reads, ctx.recorder.index)
+	newDrifted := t.replaceDeps(ctx.recorder.reads, ctx.recorder.index)
 	if bindApp != nil {
 		t.ownerApp = bindApp
 		t.assignNewDepOwners(bindApp, seen)
 	}
-	if notifySubs {
+	if (oldChanged || newDrifted) && t.subs.len() > 0 {
+		if bindApp != nil {
+			sink.bindApp(bindApp)
+		}
 		if sink.id == 0 {
 			sink.init(sink.app)
 		}
@@ -520,7 +531,8 @@ func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 }
 
 // Replace atomically replaces t's dependency set with the dependencies read during fn
-// (clearing all dependencies when fn is nil). It never re-executes discarded old
+// (clearing all dependencies when fn is nil in a writable scope; under VerifyReadOnly
+// Replace remains strictly side-effect-free). It never re-executes discarded old
 // dependency callbacks; if any previous dependency changed or is stale/unchecked,
 // Replace conservatively advances Version and notifies downstream subscribers so
 // changes are never missed.

@@ -65,6 +65,12 @@ func onAnyMain(t *testing.T, fn func()) {
 }
 
 func TestMain(m *testing.M) {
+	// Clear AMBI_ACCESSKIT up front so outer shells cannot leak opt-in state
+	// into unit tests, helper subprocesses, or the default GUI suite.
+	if err := os.Unsetenv("AMBI_ACCESSKIT"); err != nil {
+		fmt.Fprintln(os.Stderr, "darwin: clearing AMBI_ACCESSKIT for tests:", err)
+		os.Exit(1)
+	}
 	if scenario := os.Getenv(ffiFailFastChildEnv); scenario != "" {
 		os.Exit(runFFIFailFastChild(scenario))
 	}
@@ -94,12 +100,6 @@ func TestMain(m *testing.M) {
 	case "", guiTestScopeHidden, guiTestScopeVisible:
 	default:
 		fmt.Fprintf(os.Stderr, "darwin: %s=%q, want %q, %q or unset\n", guiTestScopeEnv, guiTestScope, guiTestScopeHidden, guiTestScopeVisible)
-		os.Exit(1)
-	}
-	// The existing native GUI suite covers the default built-in backend.
-	// Unset AMBI_ACCESSKIT so outer shells cannot leak opt-in state into it.
-	if err := os.Unsetenv("AMBI_ACCESSKIT"); err != nil {
-		fmt.Fprintln(os.Stderr, "darwin: clearing AMBI_ACCESSKIT for native GUI tests:", err)
 		os.Exit(1)
 	}
 	p, err := New()

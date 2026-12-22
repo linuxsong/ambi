@@ -34,7 +34,7 @@ var (
 	accessKitFallbackOnce sync.Once
 )
 
-// Opt out before library discovery for bundles built with -without-accesskit.
+// Opt out before library discovery for bundles without AccessKit.
 func accessKitOmittedFromBundle() bool {
 	bundle := send(class("NSBundle"), "mainBundle")
 	value := send(bundle, "objectForInfoDictionaryKey:", nsString("AmbiAccessKitDisabled"))

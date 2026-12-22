@@ -48,9 +48,16 @@ func collectNotices(s *spec, bin, pkg string, env []string) error {
 	if err != nil {
 		return fmt.Errorf("read ambi third-party notices: %w", err)
 	}
+	includeAccessKit := s.AccessKit != "" && !s.WithoutAccessKit
+	base := productionNotices(source)
+	if !includeAccessKit {
+		base = omitNoticeSection(base, "AccessKit")
+	}
 	var notices bytes.Buffer
-	notices.Write(bytes.TrimSpace(productionNotices(source)))
-	notices.WriteString("\n\n")
+	if trimmed := bytes.TrimSpace(base); len(trimmed) > 0 {
+		notices.Write(trimmed)
+		notices.WriteString("\n\n")
+	}
 	for _, module := range build.Deps {
 		if module.Path == ambiModule {
 			continue // The ambi license has its own file.
@@ -106,7 +113,7 @@ func collectNotices(s *spec, bin, pkg string, env []string) error {
 			}
 		}
 	}
-	if s.AccessKit != "" && !s.WithoutAccessKit {
+	if includeAccessKit {
 		accessKitNoticeDir := noticeSourceDir(s.accessKitDir, s.AccessKit)
 		if err := appendNotice(&notices, "AccessKit", accessKitNoticeDir, "LICENSE-MIT", "LICENSE-APACHE", "LICENSE.chromium"); err != nil {
 			return err
@@ -180,6 +187,30 @@ func productionNotices(source []byte) []byte {
 		}
 	}
 	return bytes.Join(kept, []byte("\n## "))
+}
+
+func omitNoticeSection(source []byte, heading string) []byte {
+	source = bytes.ReplaceAll(source, []byte("\r\n"), []byte("\n"))
+	leading := bytes.HasPrefix(source, []byte("## "))
+	if leading {
+		source = append([]byte("\n"), source...)
+	}
+	sections := bytes.Split(source, []byte("\n## "))
+	kept := make([][]byte, 0, len(sections))
+	kept = append(kept, sections[0])
+	want := []byte(heading)
+	for _, section := range sections[1:] {
+		title, _, _ := bytes.Cut(section, []byte("\n"))
+		if bytes.Equal(bytes.TrimSpace(title), want) {
+			continue
+		}
+		kept = append(kept, section)
+	}
+	out := bytes.Join(kept, []byte("\n## "))
+	if leading {
+		out = bytes.TrimPrefix(out, []byte("\n"))
+	}
+	return out
 }
 
 func moduleRoots(pkg string, env []string) (map[string]string, error) {

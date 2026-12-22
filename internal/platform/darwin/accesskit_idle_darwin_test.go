@@ -24,7 +24,6 @@ func TestAccessKitMissingLibraryDegradesSafely(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(origLog) })
 
 	missingLib := filepath.Join(t.TempDir(), "missing-libaccesskit.dylib")
-	t.Setenv("AMBI_ACCESSKIT", "1")
 	t.Setenv("AMBI_ACCESSKIT_LIB", missingLib)
 
 	for _, tc := range []struct {
@@ -62,6 +61,9 @@ func TestAccessKitMissingLibraryDegradesSafely(t *testing.T) {
 // AccessKit window state without loading libaccesskit.dylib, creating an
 // NSWindow, or mutating AMBI_ACCESSKIT.
 func TestAccessKitIdleZeroWakeupsWithoutExternalProbe(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatalf("loadRuntime: %v", err)
+	}
 	onAnyMain(t, func() {
 		a := &app{}
 		pubChanged := 0

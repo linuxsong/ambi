@@ -742,7 +742,13 @@ func readMachOGoString(t *testing.T, exePath, name string) string {
 	}
 	readAt := func(addr, size uint64) []byte {
 		for _, sect := range file.Sections {
-			if addr >= sect.Addr && addr+size <= sect.Addr+sect.Size {
+			if addr >= sect.Addr && addr-sect.Addr <= sect.Size && size <= sect.Size-(addr-sect.Addr) {
+				sectType := sect.Flags & 0xff
+				// S_ZEROFILL (0x1), S_GB_ZEROFILL (0xc), S_THREAD_LOCAL_ZEROFILL (0x12)
+				// and Offset==0 sections have no file backing; return zero bytes.
+				if sectType == 0x1 || sectType == 0xc || sectType == 0x12 || sect.Offset == 0 {
+					return make([]byte, size)
+				}
 				data, err := sect.Data()
 				if err != nil {
 					t.Fatalf("read section %s: %v", sect.Name, err)
@@ -788,8 +794,9 @@ func main() { println(marker, accesskit.Disabled()) }
 var disabledByBundle string
 func Disabled() string { return disabledByBundle }
 `,
-		"LICENSE": "fixture", "THIRD_PARTY_NOTICES.md": "fixture",
-		"LICENSE.MIT": "fixture", "LICENSE.APACHE": "fixture",
+		"LICENSE":                "fixture",
+		"THIRD_PARTY_NOTICES.md": "# Third-party notices\n\n## Taffy\n\ntaffy fixture\n\n## AccessKit\n\naccesskit overview fixture\n\n## d3\n\nd3 fixture\n\n## Test-only material\n\ntest-only fixture\n",
+		"LICENSE.MIT":            "fixture", "LICENSE.APACHE": "fixture",
 	} {
 		if err := os.WriteFile(name, []byte(data), 0o644); err != nil {
 			t.Fatal(err)
@@ -822,6 +829,144 @@ func Disabled() string { return disabledByBundle }
 			}
 			if got := readMachOGoString(t, exePath, "main.marker"); got != tc.marker {
 				t.Errorf("linked main.marker = %q, want %q", got, tc.marker)
+			}
+			notices, err := os.ReadFile(filepath.Join(out[0], "Contents", "Resources", "THIRD-PARTY-NOTICES.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"## Taffy", "## d3"} {
+				if !bytes.Contains(notices, []byte(want)) {
+					t.Errorf("default notices missing %q:\n%s", want, notices)
+				}
+			}
+			for _, forbidden := range []string{"## AccessKit", "AccessKit — LICENSE-MIT", "Test-only material"} {
+				if bytes.Contains(notices, []byte(forbidden)) {
+					t.Errorf("default notices unexpectedly contain %q:\n%s", forbidden, notices)
+				}
+			}
+		})
+	}
+
+	t.Run("explicit_accesskit", func(t *testing.T) {
+		akDir := t.TempDir()
+		akFiles := map[string]string{
+			"libaccesskit.dylib": "explicit AccessKit library",
+			"VERSION":            "0.23.2\n",
+			"LICENSE-MIT":        "AccessKit MIT fixture",
+			"LICENSE-APACHE":     "AccessKit Apache fixture",
+			"LICENSE.chromium":   "AccessKit Chromium fixture",
+		}
+		for name, data := range akFiles {
+			if err := os.WriteFile(filepath.Join(akDir, name), []byte(data), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sExplicit, _ := testSpec(t, "darwin/arm64")
+		sExplicit.wgpuDir = "."
+		sExplicit.AccessKit = filepath.Join(akDir, "libaccesskit.dylib")
+		sExplicit.accessKitDir = akDir
+		sExplicit.Out = t.TempDir()
+		if err := sExplicit.complete(); err != nil {
+			t.Fatal(err)
+		}
+		out, err := buildBundle(sExplicit, ".", "-w -X main.marker=caller", t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		exePath := filepath.Join(out[0], "Contents", "MacOS", sExplicit.Exe)
+		if got := readMachOGoString(t, exePath, disabled); got != "" {
+			t.Errorf("explicit AccessKit disabledByBundle = %q, want empty", got)
+		}
+		if got := readMachOGoString(t, exePath, "main.marker"); got != "caller" {
+			t.Errorf("explicit AccessKit main.marker = %q, want caller", got)
+		}
+		plist, err := os.ReadFile(filepath.Join(out[0], "Contents", "Info.plist"))
+		if err != nil || bytes.Contains(plist, []byte("AmbiAccessKitDisabled")) {
+			t.Fatalf("explicit AccessKit bundle must not set AmbiAccessKitDisabled: %v, %q", err, plist)
+		}
+		for rel, want := range map[string]string{
+			"Frameworks/libaccesskit.dylib":        akFiles["libaccesskit.dylib"],
+			"Resources/AccessKit/VERSION":          akFiles["VERSION"],
+			"Resources/AccessKit/LICENSE-MIT":      akFiles["LICENSE-MIT"],
+			"Resources/AccessKit/LICENSE-APACHE":   akFiles["LICENSE-APACHE"],
+			"Resources/AccessKit/LICENSE.chromium": akFiles["LICENSE.chromium"],
+		} {
+			got, err := os.ReadFile(filepath.Join(out[0], "Contents", rel))
+			if err != nil || string(got) != want {
+				t.Errorf("%s: got %q, %v; want %q", rel, got, err, want)
+			}
+		}
+		notices, err := os.ReadFile(filepath.Join(out[0], "Contents", "Resources", "THIRD-PARTY-NOTICES.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"## AccessKit", "AccessKit — LICENSE-MIT", "AccessKit — LICENSE-APACHE", "AccessKit — LICENSE.chromium"} {
+			if !bytes.Contains(notices, []byte(want)) {
+				t.Errorf("explicit AccessKit notices missing %q:\n%s", want, notices)
+			}
+		}
+		if bytes.Contains(notices, []byte("Test-only material")) {
+			t.Errorf("explicit AccessKit notices unexpectedly contain Test-only material:\n%s", notices)
+		}
+	})
+}
+
+func TestOmitNoticeSection(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "leading_without_h1",
+			in:   "## AccessKit\n\nak body\n\n## d3\n\nd3 body\n",
+			want: "## d3\n\nd3 body\n",
+		},
+		{
+			name: "first_after_h1",
+			in:   "# Notices\n\n## AccessKit\n\nak body\n\n## d3\n\nd3 body\n",
+			want: "# Notices\n\n## d3\n\nd3 body\n",
+		},
+		{
+			name: "middle",
+			in:   "# Notices\n\n## Taffy\n\ntaffy\n\n## AccessKit\n\nak\n\n## d3\n\nd3\n",
+			want: "# Notices\n\n## Taffy\n\ntaffy\n\n## d3\n\nd3\n",
+		},
+		{
+			name: "trailing",
+			in:   "# Notices\n\n## Taffy\n\ntaffy\n\n## AccessKit\n\nak\n",
+			want: "# Notices\n\n## Taffy\n\ntaffy\n",
+		},
+		{
+			name: "only_section_no_h1",
+			in:   "## AccessKit\n\nak\n",
+			want: "",
+		},
+		{
+			name: "only_section_with_h1",
+			in:   "# Notices\n\n## AccessKit\n\nak\n",
+			want: "# Notices\n",
+		},
+		{
+			name: "crlf",
+			in:   "# Notices\r\n\r\n## Taffy\r\n\r\ntaffy\r\n\r\n## AccessKit\r\n\r\nak\r\n\r\n## d3\r\n\r\nd3\r\n",
+			want: "# Notices\n\n## Taffy\n\ntaffy\n\n## d3\n\nd3\n",
+		},
+		{
+			name: "empty",
+			in:   "",
+			want: "",
+		},
+		{
+			name: "similar_and_subheadings_preserved",
+			in:   "# Notices\n\n## AccessKit Notes\n\n### AccessKit\n\nkeep\n\n## AccessKit\n\ndrop\n",
+			want: "# Notices\n\n## AccessKit Notes\n\n### AccessKit\n\nkeep\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := string(omitNoticeSection([]byte(tc.in), "AccessKit")); got != tc.want {
+				t.Errorf("omitNoticeSection(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
 	}

@@ -89,6 +89,7 @@ fi
 	writeScript(t, dir, "go", `ak="${AMBI_ACCESSKIT-<unset>}"
 if [ "$1" = "run" ]; then
   if [ "$3" = "install" ]; then
+    echo "install:$*" >> "$CALL_LOG"
     echo "unexpected install invocation: $*" >&2
     exit 1
   fi
@@ -203,6 +204,9 @@ fi
 			check("ambi_metrics_accesskit:1", tc.wantAccessKitMetric)
 			if strings.Contains(calls, "test-skip:1") || strings.Contains(calls, "ambi_metrics_native:1") || strings.Contains(calls, "e2e:1") {
 				t.Errorf("mode=%s leaked AMBI_ACCESSKIT=1 into default flow (calls=%q)", tc.mode, calls)
+			}
+			if strings.Contains(calls, "install:") {
+				t.Errorf("mode=%s unexpectedly invoked ambi-dependencies install (calls=%q)", tc.mode, calls)
 			}
 		})
 	}

@@ -183,10 +183,13 @@ func (p *plat) FlushPendingDestroys() {
 }
 
 func (p *plat) flushPendingDestroys() {
-	if p == nil || p.isDead() {
+	if p == nil || p.ffiTripped() || p.isDead() {
 		return
 	}
 	for _, w := range slices.Clone(p.pendingDestroys) {
+		if p.ffiTripped() {
+			return
+		}
 		if w != nil {
 			w.finishDestroy()
 		}
@@ -396,7 +399,7 @@ func (p *plat) Run(ready func()) error {
 }
 
 func (p *plat) ffiTripped() bool {
-	return p.ffi != nil && p.ffi.Tripped()
+	return p != nil && p.ffi != nil && p.ffi.Tripped()
 }
 
 func (p *plat) abortFromFFI() {
@@ -659,11 +662,17 @@ func (p *plat) dispatch(ev *xEvent) {
 // event queue is empty.
 func (p *plat) syncIM() {
 	for _, w := range p.order {
+		if p.ffiTripped() {
+			return
+		}
 		if p.x.eventsQueued(p.dpy, queuedAlready) > 0 {
 			return // the next iteration drains the queue first
 		}
 		if !w.closed {
 			w.syncIM()
+			if p.ffiTripped() {
+				return
+			}
 		}
 	}
 }

@@ -124,10 +124,13 @@ func (p *Platform) FlushPendingDestroys() {
 }
 
 func (p *Platform) flushPendingDestroys() {
-	if p == nil || p.isDead() {
+	if p == nil || p.ffiTripped() || p.isDead() {
 		return
 	}
 	for _, w := range slices.Clone(p.pendingDestroys) {
+		if p.ffiTripped() {
+			return
+		}
 		if w != nil {
 			w.finishDestroy()
 		}
@@ -446,7 +449,7 @@ func (p *Platform) Run(ready func()) error {
 }
 
 func (p *Platform) ffiTripped() bool {
-	return p.ffi != nil && p.ffi.Tripped()
+	return p != nil && p.ffi != nil && p.ffi.Tripped()
 }
 
 func (p *Platform) abortFromFFI() {
@@ -535,6 +538,9 @@ func (p *Platform) iterate() {
 		return
 	}
 	p.flushDisplayChanges()
+	if p.ffiTripped() {
+		return
+	}
 	for _, fn := range q {
 		fn()
 		if p.ffiTripped() {

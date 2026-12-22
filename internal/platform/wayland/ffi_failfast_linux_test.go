@@ -62,6 +62,12 @@ func TestFFIFailFastShutdownSkipsCloseAndDisconnect(t *testing.T) {
 	}
 	// Must not panic or write to closed/invalid fds after teardown.
 	p.abortFromFFI()
+	// Window.Close must also short-circuit before Handler.Closed() when tripped.
+	p.windows[1].p = p
+	p.windows[1].Close()
+	if closed {
+		t.Fatal("window.Close called Handler.Closed() after guard tripped")
+	}
 }
 
 func TestFFIFailFastAbortSkipsZeroAndClosedFDs(t *testing.T) {

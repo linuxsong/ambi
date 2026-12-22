@@ -102,3 +102,53 @@ func TestFFIFailFastShutdownShortCircuitsWhenTripped(t *testing.T) {
 		t.Fatal("expected ActiveFFIGuard to remain set until process exit")
 	}
 }
+
+func TestFFIFailFastWindowCloseAndDeliverFramesShortCircuit(t *testing.T) {
+	var closedCalled, secondFrameCalled bool
+	p := &plat{
+		windows: map[uintptr]*window{},
+	}
+	g := platform.NewFFIGuard(nil)
+	defer g.DisarmWatchdog()
+	p.ffi.guard = g
+	platform.BeginActiveFFIGuard(g)
+	defer platform.EndActiveFFIGuard(g)
+
+	h1 := &ffiFrameTestHandler{
+		onFrame:  func() { g.Catch("frame-boom") },
+		onClosed: func() { closedCalled = true },
+	}
+	h2 := &ffiFrameTestHandler{
+		onFrame: func() { secondFrameCalled = true },
+	}
+	w1 := &window{p: p, h: h1, frameRequested: true}
+	w2 := &window{p: p, h: h2, frameRequested: true}
+	p.order = []*window{w1, w2}
+
+	p.deliverFrames()
+	if !g.Tripped() || secondFrameCalled {
+		t.Fatalf("deliverFrames continued after trip: tripped=%v secondFrame=%v", g.Tripped(), secondFrameCalled)
+	}
+	w1.Close()
+	if closedCalled {
+		t.Fatal("window.Close called Handler.Closed() after guard tripped")
+	}
+}
+
+type ffiFrameTestHandler struct {
+	platform.Handler
+	onFrame  func()
+	onClosed func()
+}
+
+func (h *ffiFrameTestHandler) Frame(platform.FrameInfo) {
+	if h.onFrame != nil {
+		h.onFrame()
+	}
+}
+
+func (h *ffiFrameTestHandler) Closed() {
+	if h.onClosed != nil {
+		h.onClosed()
+	}
+}

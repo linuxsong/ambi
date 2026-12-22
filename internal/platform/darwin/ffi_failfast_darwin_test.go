@@ -520,3 +520,44 @@ func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
 		}
 	})
 }
+
+func TestFFIFailFastDarwinBatchAndTeardownShortCircuit(t *testing.T) {
+	a := &app{}
+	g := platform.NewFFIGuard(nil)
+	defer g.DisarmWatchdog()
+	a.ffi = g
+	platform.BeginActiveFFIGuard(g)
+	defer platform.EndActiveFFIGuard(g)
+
+	var secondRan bool
+	var wakes int
+	a.queue = []func(){
+		func() { g.Catch("batch-boom") },
+		func() { secondRan = true },
+	}
+	// drainPostedBatch pre-signals once before item 0 when budget > 1 (nested
+	// loop liveness invariant), then must stop before item 1 and must not
+	// signal again from the trailing pending check once tripped.
+	a.drainPostedBatch(func() { wakes++ })
+	if secondRan || wakes != 1 {
+		t.Fatalf("drainPostedBatch after mid-batch trip: secondRan=%v wakes=%d, want false/1", secondRan, wakes)
+	}
+	// When already tripped on entry, neither callback nor wake may run.
+	var lateRan bool
+	wakes = 0
+	a.queue = []func(){func() { lateRan = true }}
+	a.drainPostedBatch(func() { wakes++ })
+	if lateRan || wakes != 0 {
+		t.Fatalf("drainPostedBatch ran while already tripped: lateRan=%v wakes=%d, want false/0", lateRan, wakes)
+	}
+
+	var closedCalled bool
+	w := &window{
+		app: a,
+		h:   &ffiFailFastHandler{onClosed: func() { closedCalled = true }},
+	}
+	w.teardown()
+	if closedCalled {
+		t.Fatal("window.teardown called Handler.Closed() after guard tripped")
+	}
+}

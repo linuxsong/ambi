@@ -64,6 +64,11 @@ func TestFFIFailFastShutdownSkipsCloseAndLoopSteps(t *testing.T) {
 		t.Fatal("expected ActiveFFIGuard to remain set until process exit")
 	}
 	p.abortFromFFI()
+	p.order[0].p = p
+	p.order[0].Close()
+	if closed {
+		t.Fatal("window.Close called Handler.Closed() after guard tripped")
+	}
 }
 
 func TestFFIFailFastAbortSkipsZeroAndClosedFDs(t *testing.T) {

@@ -1510,7 +1510,7 @@ func (w *window) retire() {
 // Handler.Closed runs (releasing any GPU surface), and only then the
 // window is destroyed (once any DeferredDestroy holds are released).
 func (w *window) Close() {
-	if w.closed {
+	if w.closed || w.p.ffiTripped() {
 		return
 	}
 	if w.p.menuWindow == w {
@@ -1518,8 +1518,14 @@ func (w *window) Close() {
 	}
 	parent := w.parent
 	w.retire()
+	if w.p.ffiTripped() {
+		return
+	}
 	w.restoreOwnerFocusBeforeHide(parent)
 	call(procShowWindow, w.hwnd, swHide)
+	if w.p.ffiTripped() {
+		return
+	}
 	w.p.enterUI()
 	w.h.Closed()
 	w.p.leaveUI()

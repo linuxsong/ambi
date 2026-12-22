@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,6 +55,8 @@ var (
 	sendEventSubclasses = map[objc.Class]objc.Class{}
 	modeNameBuf         [256]byte
 	ffiPanicGuard       atomic.Pointer[panicGuard]
+	traceWriteStderr    = func(msg string) { _, _ = os.Stderr.WriteString(msg) }
+	traceExit           = os.Exit
 )
 
 type panicGuard struct {
@@ -79,7 +83,10 @@ func guardTripped() bool {
 func guardCatch(val any) {
 	if g := ffiPanicGuard.Load(); g != nil && g.catch != nil {
 		g.catch(val)
+		return
 	}
+	traceWriteStderr(fmt.Sprintf("ambi: fatal panic in runlooptrace callback: %v\n%s", val, debug.Stack()))
+	traceExit(2)
 }
 
 // objcSuper is struct objc_super for objc_msgSendSuper2: lookup starts at

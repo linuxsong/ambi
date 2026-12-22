@@ -293,7 +293,7 @@ func (p *plat) Run(ready func()) error {
 }
 
 func (p *plat) ffiTripped() bool {
-	return p.ffi.guard != nil && p.ffi.guard.Tripped()
+	return p != nil && p.ffi.guard != nil && p.ffi.guard.Tripped()
 }
 
 const maxAbortWakeRetries = 3
@@ -424,6 +424,9 @@ func (p *plat) flushPendingDestroys() {
 	for {
 		progressed := false
 		for _, w := range slices.Clone(p.pendingDestroys) {
+			if p.ffiTripped() {
+				return
+			}
 			if !w.canDestroyNow() {
 				continue
 			}
@@ -434,6 +437,9 @@ func (p *plat) flushPendingDestroys() {
 			progressed = true
 			if w.finishDestroy() {
 				retry = true
+			}
+			if p.ffiTripped() {
+				return
 			}
 		}
 		if !progressed {
@@ -543,6 +549,7 @@ func (p *plat) shutdown() {
 	}
 	p.mu.Lock()
 	p.dead = true
+	p.ffi.helperHWND.Store(0)
 	q := p.queue
 	p.queue = nil
 	helper := p.helper
@@ -561,7 +568,6 @@ func (p *plat) shutdown() {
 			p.minimalTeardownOnFatal()
 			return
 		}
-		p.ffi.helperHWND.Store(0)
 		call(procDestroyWindow, helper)
 		if p.ffiTripped() {
 			p.minimalTeardownOnFatal()
@@ -846,11 +852,20 @@ func (p *plat) deliverFrames() {
 	}
 	order := slices.Clone(p.order)
 	for _, w := range order {
+		if p.ffiTripped() {
+			return
+		}
 		if !timer || !tick.Before(w.nextFrame) {
 			w.pumpDirectManipulation()
+			if p.ffiTripped() {
+				return
+			}
 		}
 	}
 	for _, w := range order {
+		if p.ffiTripped() {
+			return
+		}
 		if w.closed || (!w.frameRequested && !w.dm.state.pumping) {
 			continue
 		}
@@ -858,6 +873,9 @@ func (p *plat) deliverFrames() {
 		monInterval, monOK := p.monitorRefresh.interval(hmon)
 		info, _ := windowFrameInfo(tick, interval, monInterval, monOK, dwmActive, w.lastFrameTarget, platform.MeasureFrameSignal)
 		w.frameCadence.dispatch(tick, info, timer, w.dm.state.pumping, p.armFrameAt, w.deliverFrame)
+		if p.ffiTripped() {
+			return
+		}
 	}
 }
 

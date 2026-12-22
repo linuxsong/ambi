@@ -295,7 +295,7 @@ func (a *app) Run(ready func()) error {
 }
 
 func (a *app) ffiTripped() bool {
-	return a.ffi != nil && a.ffi.Tripped()
+	return a != nil && a.ffi != nil && a.ffi.Tripped()
 }
 
 func (a *app) stopRunWatches(g *platform.FFIGuard) {
@@ -401,14 +401,20 @@ func (a *app) scheduleRelease(ids ...objc.ID) {
 }
 
 func (a *app) reclaimPendingDestroys() {
-	if a == nil || (a.running && a.callbackDepth > 0) {
+	if a == nil || a.ffiTripped() || (a.running && a.callbackDepth > 0) {
 		return
 	}
 	a.reclaimPending.Store(false)
 	for _, w := range slices.Clone(a.windows) {
+		if a.ffiTripped() {
+			return
+		}
 		if w != nil && w.destroyPending && !w.destroyed && w.destroyHolds.Load() == 0 {
 			w.finalize()
 		}
+	}
+	if a.ffiTripped() {
+		return
 	}
 	if len(a.pendingReleases) > 0 {
 		rels := a.pendingReleases
@@ -582,7 +588,7 @@ func (a *app) drainPostedBatch(wake func()) {
 	budget := len(a.queue)
 	// Take the first item under the same lock as the snapshot. A concurrent
 	// Post after the last pop will signal the empty-to-nonempty transition.
-	for i := 0; i < budget && len(a.queue) != 0 && !a.dead.Load(); i++ {
+	for i := 0; i < budget && len(a.queue) != 0 && !a.dead.Load() && !a.ffiTripped(); i++ {
 		fn := a.queue[0]
 		a.queue[0] = nil
 		a.queue = a.queue[1:]
@@ -598,7 +604,7 @@ func (a *app) drainPostedBatch(wake func()) {
 		fn()
 		a.mu.Lock()
 	}
-	pending := len(a.queue) != 0 && !a.dead.Load()
+	pending := len(a.queue) != 0 && !a.dead.Load() && !a.ffiTripped()
 	a.mu.Unlock()
 	if pending {
 		wake()

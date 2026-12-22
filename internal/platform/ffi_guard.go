@@ -50,6 +50,7 @@ type FFIGuard struct {
 	watchdog *time.Timer
 	disarmed bool
 	reported bool
+	inFlight sync.WaitGroup
 
 	abort     func()
 	timeout   time.Duration
@@ -86,29 +87,46 @@ func (g *FFIGuard) Catch(val any) {
 		HandleUnscopedFFIPanic(val)
 		return
 	}
+	if g.fatal.Load() != nil {
+		return
+	}
 	fp := &FFIFatalPanic{
 		Value: val,
 		Stack: debug.Stack(),
 	}
-	if !g.fatal.CompareAndSwap(nil, fp) {
+	g.mu.Lock()
+	if g.fatal.Load() != nil {
+		g.mu.Unlock()
 		return
 	}
-	shouldAbort := false
-	g.mu.Lock()
-	if !g.disarmed {
-		g.watchdog = time.AfterFunc(g.effectiveTimeout(), func() {
-			g.fireTimeout(fp)
-		})
-		shouldAbort = true
+	if g.disarmed {
+		// Run() already finished its clean exit and will never call
+		// RethrowIfFatal; fail fast immediately instead of swallowing val.
+		g.fatal.Store(fp)
+		g.reported = true
+		g.mu.Unlock()
+		ffiWriteStderr(fp.String())
+		ffiExit(2)
+		return
+	}
+	g.fatal.Store(fp)
+	g.watchdog = time.AfterFunc(g.effectiveTimeout(), func() {
+		g.fireTimeout(fp)
+	})
+	shouldAbort := g.abort != nil
+	if shouldAbort {
+		g.inFlight.Add(1)
 	}
 	g.mu.Unlock()
-	if shouldAbort && g.abort != nil {
+	if shouldAbort {
+		defer g.inFlight.Done()
 		g.abort()
 	}
 }
 
 // DisarmWatchdog cancels the pending unwind watchdog timer after the native
-// event loop has returned to Go.
+// event loop has returned to Go, and waits for any in-flight abort or timeout
+// callback to finish before returning.
 func (g *FFIGuard) DisarmWatchdog() {
 	if g == nil {
 		return
@@ -121,6 +139,7 @@ func (g *FFIGuard) DisarmWatchdog() {
 	if t != nil {
 		t.Stop()
 	}
+	g.inFlight.Wait()
 }
 
 // RethrowIfFatal disarms the watchdog, writes the captured panic and stack to
@@ -142,6 +161,7 @@ func (g *FFIGuard) RethrowIfFatal() {
 	if t != nil {
 		t.Stop()
 	}
+	g.inFlight.Wait()
 	if shouldReport {
 		ffiWriteStderr(fp.String())
 	}
@@ -163,7 +183,9 @@ func (g *FFIGuard) fireTimeout(fp *FFIFatalPanic) {
 	}
 	g.reported = true
 	onTimeout := g.onTimeout
+	g.inFlight.Add(1)
 	g.mu.Unlock()
+	defer g.inFlight.Done()
 	if onTimeout != nil {
 		onTimeout(fp)
 		return

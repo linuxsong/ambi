@@ -702,6 +702,9 @@ func (w *window) Close() {
 					send(w.nsWindow, "close")
 				})
 			}
+			if w.app.ffiTripped() {
+				return
+			}
 			w.releaseSheetHold()
 			return
 		}
@@ -710,6 +713,9 @@ func (w *window) Close() {
 	}
 	w.detachTreeOnClose()
 	withPool(func() { send(w.nsWindow, "close") })
+	if w.app.ffiTripped() {
+		return
+	}
 	w.teardown() // no-op when windowWillClose already ran
 }
 
@@ -947,12 +953,15 @@ func (w *window) fullScreenExitFailed() {
 
 // teardown ends the window's lifetime exactly once (windowWillClose).
 func (w *window) teardown() {
-	if w.closed {
+	if w.closed || w.app.ffiTripped() {
 		return
 	}
 	w.pendingReveal = false
 	if w.app != nil {
 		w.app.cancelFilePanelForWindow(w)
+		if w.app.ffiTripped() {
+			return
+		}
 	}
 	if !w.usesNativeSheet() {
 		w.refreshPlacement()
@@ -961,7 +970,13 @@ func (w *window) teardown() {
 	w.closed = true
 	w.detachTreeOnClose()
 	w.draggingExitedForClose()
+	if w.app.ffiTripped() {
+		return
+	}
 	w.app.cancelShareSessionsForWindow(w)
+	if w.app.ffiTripped() {
+		return
+	}
 	w.unregisterPresentation()
 	if w.panel != nil {
 		w.panel.detachOwner()
@@ -973,6 +988,9 @@ func (w *window) teardown() {
 	for id, h := range w.webHosts {
 		delete(w.webHosts, id)
 		h.destroy()
+		if w.app.ffiTripped() {
+			return
+		}
 	}
 	w.webOrder, w.failedHosts = nil, nil
 	if w.accessKit != nil {
@@ -980,6 +998,9 @@ func (w *window) teardown() {
 		w.accessKit = nil
 	} else {
 		w.clearAX()
+	}
+	if w.app.ffiTripped() {
+		return
 	}
 	// The handler releases its GPU surface here, while the layer and the
 	// window still exist.

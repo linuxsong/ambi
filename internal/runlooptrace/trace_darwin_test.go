@@ -289,3 +289,25 @@ func TestSetPanicGuardCapturesAndSuppresses(t *testing.T) {
 		t.Fatalf("panicking sendEvent: tripped=%v caught=%v testSent=%d", tripped, caught, testSent)
 	}
 }
+
+func TestUnscopedGuardCatchPrintsAndExits(t *testing.T) {
+	origWrite, origExit := traceWriteStderr, traceExit
+	defer func() {
+		traceWriteStderr, traceExit = origWrite, origExit
+		SetPanicGuard(nil, nil)
+	}()
+
+	var gotMsg string
+	var gotCode int
+	traceWriteStderr = func(msg string) { gotMsg = msg }
+	traceExit = func(code int) { gotCode = code }
+	SetPanicGuard(nil, nil)
+
+	guardCatch("standalone-boom")
+	if gotCode != 2 {
+		t.Fatalf("exit code = %d, want 2", gotCode)
+	}
+	if !strings.Contains(gotMsg, "standalone-boom") || !strings.Contains(gotMsg, "TestUnscopedGuardCatchPrintsAndExits") {
+		t.Fatalf("stderr missing panic value or stack:\n%s", gotMsg)
+	}
+}

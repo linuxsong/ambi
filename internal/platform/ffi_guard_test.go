@@ -215,27 +215,122 @@ func TestFFIGuardReportedPreventsConcurrentDoubleWrite(t *testing.T) {
 	}
 }
 
-func TestFFIGuardCatchAfterDisarmSkipsAbortAndWatchdog(t *testing.T) {
-	t.Parallel()
+func TestFFIGuardCatchAfterDisarmFailsFastAndSecondCatchKeepsFirst(t *testing.T) {
+	// Not parallel: overrides package-level stderr/exit hooks.
+	origWrite, origExit := ffiWriteStderr, ffiExit
+	defer func() { ffiWriteStderr, ffiExit = origWrite, origExit }()
+
+	var writes int
+	var buf bytes.Buffer
+	var exitCalls int
+	var exitCode int
+	ffiWriteStderr = func(msg string) {
+		writes++
+		buf.WriteString(msg)
+	}
+	ffiExit = func(code int) {
+		exitCalls++
+		exitCode = code
+	}
+
 	var aborts atomic.Int32
-	var timedOut atomic.Bool
 	g := NewFFIGuard(func() { aborts.Add(1) })
 	g.timeout = 15 * time.Millisecond
-	g.onTimeout = func(*FFIFatalPanic) { timedOut.Store(true) }
 
+	// Case 1: no fatal recorded yet and DisarmWatchdog already ran -> fail fast.
 	g.DisarmWatchdog()
 	g.Catch("late-after-disarm")
-	time.Sleep(40 * time.Millisecond)
-
 	if !g.Tripped() || g.Fatal().Value != "late-after-disarm" {
 		t.Fatalf("late panic not preserved: %#v", g.Fatal())
+	}
+	if writes != 1 || exitCalls != 1 || exitCode != 2 || !strings.Contains(buf.String(), "late-after-disarm") {
+		t.Fatalf("late Catch fail-fast mismatch: writes=%d exitCalls=%d code=%d buf=%q", writes, exitCalls, exitCode, buf.String())
 	}
 	if got := aborts.Load(); got != 0 {
 		t.Fatalf("abort ran %d times after DisarmWatchdog, want 0", got)
 	}
-	if timedOut.Load() {
-		t.Fatal("watchdog fired for Catch after DisarmWatchdog")
+
+	// Case 2: fatal already recorded -> second Catch silently preserves the first.
+	g.Catch("second-after-fatal")
+	if g.Fatal().Value != "late-after-disarm" || writes != 1 || exitCalls != 1 || aborts.Load() != 0 {
+		t.Fatalf("second Catch disturbed first fatal: fatal=%#v writes=%d exitCalls=%d aborts=%d",
+			g.Fatal(), writes, exitCalls, aborts.Load())
 	}
+}
+
+func TestFFIGuardDisarmWaitsForInFlightAbortAndTimeout(t *testing.T) {
+	t.Parallel()
+
+	// In-flight abort must complete before DisarmWatchdog returns.
+	abortStarted := make(chan struct{})
+	releaseAbort := make(chan struct{})
+	var abortFinished atomic.Bool
+	g1 := NewFFIGuard(func() {
+		close(abortStarted)
+		<-releaseAbort
+		abortFinished.Store(true)
+	})
+	g1.timeout = time.Hour
+	catchDone := make(chan struct{})
+	go func() {
+		g1.Catch("inflight-abort")
+		close(catchDone)
+	}()
+	<-abortStarted
+	disarm1Done := make(chan struct{})
+	go func() {
+		g1.DisarmWatchdog()
+		if !abortFinished.Load() {
+			t.Error("DisarmWatchdog returned before in-flight abort finished")
+		}
+		close(disarm1Done)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-disarm1Done:
+		t.Fatal("DisarmWatchdog returned while abort was still blocked")
+	default:
+	}
+	close(releaseAbort)
+	<-disarm1Done
+	<-catchDone
+
+	// In-flight timeout callback must complete before DisarmWatchdog returns.
+	timeoutStarted := make(chan struct{})
+	releaseTimeout := make(chan struct{})
+	var timeoutFinished atomic.Bool
+	g2 := NewFFIGuard(nil)
+	g2.timeout = time.Hour
+	g2.onTimeout = func(*FFIFatalPanic) {
+		close(timeoutStarted)
+		<-releaseTimeout
+		timeoutFinished.Store(true)
+	}
+	g2.Catch("inflight-timeout")
+	fp := g2.Fatal()
+	fireDone := make(chan struct{})
+	go func() {
+		g2.fireTimeout(fp)
+		close(fireDone)
+	}()
+	<-timeoutStarted
+	disarm2Done := make(chan struct{})
+	go func() {
+		g2.DisarmWatchdog()
+		if !timeoutFinished.Load() {
+			t.Error("DisarmWatchdog returned before in-flight onTimeout finished")
+		}
+		close(disarm2Done)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-disarm2Done:
+		t.Fatal("DisarmWatchdog returned while onTimeout was still blocked")
+	default:
+	}
+	close(releaseTimeout)
+	<-disarm2Done
+	<-fireDone
 }
 
 func TestFFIGuardDefaultTimeoutPath(t *testing.T) {

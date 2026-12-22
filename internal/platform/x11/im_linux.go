@@ -268,16 +268,37 @@ func (p *plat) imLost() {
 // server became available) and recreates the input contexts of all windows
 // with their focus and spot.
 func (p *plat) reopenIM() {
+	if p.ffiTripped() {
+		return
+	}
 	p.imReopen = false
 	for _, w := range p.order {
+		if p.ffiTripped() {
+			return
+		}
 		w.destroyIC()
+		if p.ffiTripped() {
+			return
+		}
 	}
 	if p.im != 0 {
 		p.imCall("close", func() { p.x.closeIM(p.im) })
 		p.im = 0
+		if p.ffiTripped() {
+			return
+		}
 	}
 	p.openIM()
+	if p.ffiTripped() {
+		return
+	}
 	for _, w := range p.order {
+		if p.ffiTripped() {
+			return
+		}
 		w.createIC()
+		if p.ffiTripped() {
+			return
+		}
 	}
 }

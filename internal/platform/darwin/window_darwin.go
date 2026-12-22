@@ -43,6 +43,7 @@ type window struct {
 	resizable                 bool
 	kind                      platform.WindowKind
 	modality                  platform.WindowModality
+	nativeSheet               bool // immutable creation-time flag; survives parent detach on close
 	attach                    windowAttachState
 	sheetHeld                 bool
 	pendingReveal             bool
@@ -155,7 +156,7 @@ func newWindow(a *app, opts platform.WindowOptions, h platform.Handler) (*window
 	if opts.Resizable {
 		style |= styleResizable
 	}
-	isSheet := parent != nil && opts.Modal == platform.WindowModalityWindow && opts.Kind != platform.WindowKindUtility
+	isSheet := isNativeSheetOptions(parent, opts.Kind, opts.Modal)
 	if opts.TitleBar == platform.TitleBarOverlay && !isSheet {
 		style |= styleFullSizeContentView
 	}
@@ -189,6 +190,7 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 		minWidth: float64(minW), minHeight: float64(minH),
 		maxWidth: float64(maxW), maxHeight: float64(maxH),
 		resizable: opts.Resizable, kind: opts.Kind, modality: opts.Modal,
+		nativeSheet: isNativeSheetOptions(parent, opts.Kind, opts.Modal),
 		normalWidth: rect.Size.W, normalHeight: rect.Size.H,
 	}
 	w.occlusionArgs = [2]uintptr{uintptr(nsWin), uintptr(selOcclusionState)}
@@ -688,29 +690,29 @@ func (w *window) Close() {
 	if w.closed {
 		return
 	}
-	w.pendingReveal = false
-	if w.app != nil {
-		w.app.cancelFilePanelForWindow(w)
-	}
-	if w.usesNativeSheet() && (w.attach == attachSheetActive || w.attach == attachSheetEnding) {
-		if w.app == nil || !w.app.running || w.app.shuttingDown {
-			// Run teardown before endSheet so any synchronous completionHandler sees w.closed == true.
-			w.teardown()
-			if !w.destroyed && w.nsWindow != 0 {
-				withPool(func() {
+	withPool(func() {
+		w.pendingReveal = false
+		if w.app != nil {
+			w.app.cancelFilePanelForWindow(w)
+		}
+		if w.isNativeSheetClosingOrHeld() {
+			if w.app == nil || !w.app.running || w.app.shuttingDown {
+				// Run teardown before endSheet so any synchronous completionHandler sees w.closed == true.
+				w.teardown()
+				if !w.destroyed && w.nsWindow != 0 {
 					send(w.nsWindow, "orderOut:", objc.ID(0))
 					send(w.nsWindow, "close")
-				})
+				}
+				w.releaseSheetHold()
+				return
 			}
-			w.releaseSheetHold()
+			w.teardown()
 			return
 		}
-		w.teardown()
-		return
-	}
-	w.detachTreeOnClose()
-	withPool(func() { send(w.nsWindow, "close") })
-	w.teardown() // no-op when windowWillClose already ran
+		w.detachTreeOnClose()
+		send(w.nsWindow, "close")
+		w.teardown() // no-op when windowWillClose already ran
+	})
 }
 
 // Hide implements platform.Window. Ordering a window out while it is in

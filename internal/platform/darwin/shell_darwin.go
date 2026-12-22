@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/ebitengine/purego/objc"
 	"github.com/linuxsong/ambi/internal/platform"
@@ -428,20 +429,111 @@ func (a *app) ShareSupport(platform.Window) platform.CapabilitySupport {
 	return platform.CapabilitySupported
 }
 
+// pendingShare tracks a Share call before presentShare installs a shareSession
+// so replacement, window teardown, or shutdown can cancel image encoding and
+// settle done exactly once. Main-thread only except stopWait and img.Cancel.
+type pendingShare struct {
+	win      *window
+	gen      uint64
+	img      platform.PendingImage
+	done     func(error)
+	canceled bool
+	stopOnce sync.Once
+	cancelCh chan struct{}
+}
+
+func (p *pendingShare) stopWait() {
+	if p.cancelCh == nil {
+		return
+	}
+	p.stopOnce.Do(func() { close(p.cancelCh) })
+}
+
+func (p *pendingShare) cancel() {
+	p.stopWait()
+	if p.img != nil {
+		p.img.Cancel()
+	}
+}
+
+// releaseDeferred defers Objective-C releases outside active AppKit delegate
+// stacks. During shutdown without an active callback frame, pendingReleases is
+// drained under shutdown's autorelease pool; outside a live run loop or inside
+// a callback frame during teardown, autorelease defers release to the caller's pool.
+func (a *app) releaseDeferred(ids ...objc.ID) {
+	if a != nil && !a.dead.Load() && (a.running || (a.shuttingDown && a.callbackDepth == 0)) {
+		a.scheduleRelease(ids...)
+		return
+	}
+	for _, id := range ids {
+		if id != 0 {
+			send(id, "autorelease")
+		}
+	}
+}
+
+func (a *app) shouldSettleShareSync(sync bool) bool {
+	return sync || !a.running || a.shuttingDown || a.dead.Load()
+}
+
+func (a *app) reportShareDone(done func(error), err error, sync bool) {
+	if done == nil {
+		return
+	}
+	if a.shouldSettleShareSync(sync) {
+		a.enterCallback()
+		defer a.leaveCallback()
+		done(err)
+		return
+	}
+	postDone(a.Post, done, err)
+}
+
+func (a *app) enqueueShareDone(win *window, done func(error), err error, sync bool) {
+	if done == nil {
+		return
+	}
+	if a.shouldSettleShareSync(sync) {
+		a.reportShareDone(done, err, true)
+		return
+	}
+	a.shareGen++
+	gen := a.shareGen
+	if a.sharePending == nil {
+		a.sharePending = make(map[uint64]*pendingShare)
+	}
+	a.sharePending[gen] = &pendingShare{win: win, gen: gen, done: done, canceled: true}
+	a.Post(func() { a.flushPendingShareDone(gen, err) })
+}
+
+func (a *app) flushPendingShareDone(gen uint64, err error) {
+	ps := a.sharePending[gen]
+	if ps == nil {
+		return
+	}
+	delete(a.sharePending, gen)
+	if ps.done != nil {
+		ps.done(err)
+	}
+}
+
 // Share implements platform.ShareTarget with an NSSharingServicePicker
 // anchored at anchor (view coordinates; the ambi view is flipped).
 func (a *app) Share(ctx context.Context, w platform.Window, data platform.ShareData, anchor platform.Rect, done func(error)) {
 	assertMain("Share")
 	win, _ := w.(*window)
 	switch {
+	case a.shuttingDown || a.dead.Load():
+		a.reportShareDone(done, platform.ErrCanceled, true)
+		return
 	case ctx != nil && ctx.Err() != nil:
-		postDone(a.Post, done, platform.ErrCanceled)
+		a.enqueueShareDone(win, done, platform.ErrCanceled, false)
 		return
 	case !shareWindowReady(win):
-		postDone(a.Post, done, errors.New("darwin: Share target window is closed"))
+		a.enqueueShareDone(win, done, errors.New("darwin: Share target window is closed"), false)
 		return
 	case len(data.StreamFiles) > 0:
-		postDone(a.Post, done, platform.ErrUnsupported)
+		a.enqueueShareDone(win, done, platform.ErrUnsupported, false)
 		return
 	}
 	// The newest Share of a window wins: it ends a shown picker now, and an
@@ -453,13 +545,21 @@ func (a *app) Share(ctx context.Context, w platform.Window, data platform.ShareD
 		a.shareLatest = make(map[*window]uint64)
 	}
 	a.shareLatest[win] = gen
+	if a.sharePending == nil {
+		a.sharePending = make(map[uint64]*pendingShare)
+	}
+	img := data.Clipboard.Image
+	ps := &pendingShare{win: win, gen: gen, img: img, done: done}
+	if img != nil {
+		ps.cancelCh = make(chan struct{})
+	}
+	a.sharePending[gen] = ps
 	// Present one run-loop turn later: Share is usually called from a click
 	// handler, and AppKit dismisses a picker shown while that mouse-up is still
 	// being handled.
 	present := func(png []byte) {
 		a.Post(func() { a.presentShare(ctx, win, gen, data.Clipboard, png, anchor, done) })
 	}
-	img := data.Clipboard.Image
 	if img == nil {
 		present(nil)
 		return
@@ -473,7 +573,9 @@ func (a *app) Share(ctx context.Context, w platform.Window, data platform.ShareD
 		case <-img.Done():
 			present(img.PNG())
 		case <-ctxDone:
-			postDone(a.Post, done, platform.ErrCanceled)
+			img.Cancel()
+			a.Post(func() { a.cancelPendingShare(gen, platform.ErrCanceled, false) })
+		case <-ps.cancelCh:
 		}
 	}()
 }
@@ -483,12 +585,18 @@ func shareWindowReady(win *window) bool {
 }
 
 func (a *app) presentShare(ctx context.Context, win *window, gen uint64, d platform.ClipboardData, png []byte, anchor platform.Rect, done func(error)) {
+	ps := a.sharePending[gen]
+	if ps == nil || ps.canceled {
+		return
+	}
+	delete(a.sharePending, gen)
+	ps.stopWait()
 	if err := platform.ShellCanceled(ctx); err != nil {
-		postDone(a.Post, done, err)
+		a.enqueueShareDone(win, done, err, false)
 		return
 	}
 	if !shareWindowReady(win) || a.shareLatest[win] != gen {
-		postDone(a.Post, done, platform.ErrCanceled)
+		a.enqueueShareDone(win, done, platform.ErrCanceled, false)
 		return
 	}
 	var err error
@@ -518,7 +626,7 @@ func (a *app) presentShare(ctx context.Context, win *window, gen uint64, d platf
 		send(picker, "setDelegate:", delegate)
 		if ctx != nil && ctx.Done() != nil {
 			s.stopCancel = context.AfterFunc(ctx, func() {
-				a.Post(func() { a.endShare(s, platform.ErrCanceled) })
+				a.Post(func() { a.endShare(s, platform.ErrCanceled, false) })
 			})
 		}
 		rect := nsRect{Origin: nsPoint{X: float64(anchor.X), Y: float64(anchor.Y)}, Size: nsSize{W: float64(anchor.W), H: float64(anchor.H)}}
@@ -529,7 +637,7 @@ func (a *app) presentShare(ctx context.Context, win *window, gen uint64, d platf
 		msgShowRelativeToRect(picker, sel("showRelativeToRect:ofView:preferredEdge:"), rect, win.view, nsRectEdgeMaxY)
 	})
 	if err != nil {
-		postDone(a.Post, done, err)
+		a.enqueueShareDone(win, done, err, false)
 	}
 }
 
@@ -563,33 +671,44 @@ func shareItems(d platform.ClipboardData, png []byte) (objc.ID, error) {
 	return items, nil
 }
 
-// endShare reports err for s once and releases its objects. A picker that is
-// still visible is closed when the host supports it (macOS 13 and later).
-func (a *app) endShare(s *shareSession, err error) {
+// endShare reports err for s once and defers releasing its objects past any
+// active AppKit delegate frame. A picker that is still visible is closed when
+// the host supports it (macOS 13 and later).
+func (a *app) endShare(s *shareSession, err error, sync bool) {
 	if a.shareSessions[s.delegate] != s {
 		return
 	}
 	delete(a.shareSessions, s.delegate)
 	if s.stopCancel != nil {
 		s.stopCancel()
+		s.stopCancel = nil
 	}
-	withPool(func() {
-		if s.picker != 0 {
-			send(s.picker, "setDelegate:", objc.ID(0))
-			if err != nil && sendBool(s.picker, "respondsToSelector:", sel("close")) {
-				send(s.picker, "close")
+	picker, service, delegate := s.picker, s.service, s.delegate
+	s.picker, s.service, s.delegate = 0, 0, 0
+	if picker != 0 || service != 0 {
+		withPool(func() {
+			if picker != 0 {
+				send(picker, "setDelegate:", objc.ID(0))
+				if err != nil && sendBool(picker, "respondsToSelector:", sel("close")) {
+					send(picker, "close")
+				}
 			}
-			send(s.picker, "release")
-		}
-		if s.service != 0 {
-			if sendBool(s.service, "respondsToSelector:", sel("delegate")) && send(s.service, "delegate") == s.delegate {
-				send(s.service, "setDelegate:", objc.ID(0))
+			if service != 0 && sendBool(service, "respondsToSelector:", sel("delegate")) && send(service, "delegate") == delegate {
+				send(service, "setDelegate:", objc.ID(0))
 			}
-			send(s.service, "release")
-		}
-		send(s.delegate, "release")
-	})
-	postDone(a.Post, s.done, err)
+		})
+	}
+	a.releaseDeferred(picker, service, delegate)
+	a.enqueueShareDone(s.win, s.done, err, sync)
+}
+
+func (a *app) detachSharePicker(s *shareSession) {
+	picker := s.picker
+	s.picker = 0
+	if picker != 0 {
+		send(picker, "setDelegate:", objc.ID(0))
+		a.releaseDeferred(picker)
+	}
 }
 
 // sharePickerChose handles sharingServicePicker:didChooseSharingService:. A
@@ -601,18 +720,19 @@ func (a *app) sharePickerChose(delegate, service objc.ID) {
 		return
 	}
 	if service == 0 {
-		a.endShare(s, platform.ErrCanceled)
+		// AppKit is still inside the picker dismissal callback; detach and
+		// defer release without calling close on the closing picker.
+		a.detachSharePicker(s)
+		a.endShare(s, platform.ErrCanceled, false)
 		return
 	}
 	s.service = send(service, "retain")
-	send(s.picker, "setDelegate:", objc.ID(0))
-	send(s.picker, "release")
-	s.picker = 0
+	a.detachSharePicker(s)
 }
 
 func (a *app) finishShareForDelegate(delegate objc.ID, err error) {
 	if s := a.shareSessions[delegate]; s != nil {
-		a.endShare(s, err)
+		a.endShare(s, err, false)
 	}
 }
 
@@ -623,11 +743,68 @@ func (a *app) shareSourceWindow(delegate objc.ID) objc.ID {
 	return 0
 }
 
+func (a *app) cancelPendingShare(gen uint64, err error, sync bool) {
+	ps := a.sharePending[gen]
+	if ps == nil {
+		return
+	}
+	if ps.canceled && !sync {
+		return
+	}
+	if a.shareLatest[ps.win] == gen {
+		delete(a.shareLatest, ps.win)
+	}
+	ps.cancel()
+	if a.shouldSettleShareSync(sync) {
+		delete(a.sharePending, gen)
+		a.reportShareDone(ps.done, err, true)
+		return
+	}
+	ps.canceled = true
+	a.Post(func() { a.flushPendingShareDone(gen, err) })
+}
+
+// cancelAllShareSessions cancels every pending image encode and ends every
+// active share session synchronously so shutdown never drops done callbacks.
+func (a *app) cancelAllShareSessions() {
+	if a == nil {
+		return
+	}
+	clear(a.shareLatest)
+	if len(a.sharePending) > 0 {
+		gens := make([]uint64, 0, len(a.sharePending))
+		for gen := range a.sharePending {
+			gens = append(gens, gen)
+		}
+		for _, gen := range gens {
+			a.cancelPendingShare(gen, platform.ErrCanceled, true)
+		}
+	}
+	if len(a.shareSessions) > 0 {
+		ended := make([]*shareSession, 0, len(a.shareSessions))
+		for _, s := range a.shareSessions {
+			ended = append(ended, s)
+		}
+		for _, s := range ended {
+			a.endShare(s, platform.ErrCanceled, true)
+		}
+	}
+}
+
 // cancelShareSessionsForWindow ends every share session of win with
-// ErrCanceled and supersedes the ones not shown yet (window teardown, or a
-// newer Share on the same window).
+// ErrCanceled and cancels any pending share requests not shown yet (window
+// teardown, or a newer Share on the same window).
 func (a *app) cancelShareSessionsForWindow(win *window) {
 	delete(a.shareLatest, win)
+	var pendingGens []uint64
+	for gen, ps := range a.sharePending {
+		if ps.win == win {
+			pendingGens = append(pendingGens, gen)
+		}
+	}
+	for _, gen := range pendingGens {
+		a.cancelPendingShare(gen, platform.ErrCanceled, false)
+	}
 	var ended []*shareSession
 	for _, s := range a.shareSessions {
 		if s.win == win {
@@ -635,7 +812,7 @@ func (a *app) cancelShareSessionsForWindow(win *window) {
 		}
 	}
 	for _, s := range ended {
-		a.endShare(s, platform.ErrCanceled)
+		a.endShare(s, platform.ErrCanceled, false)
 	}
 }
 

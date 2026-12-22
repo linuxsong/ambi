@@ -1492,3 +1492,72 @@ func TestGUIFullScreenExitSupersededReattachesChildWindow(t *testing.T) {
 		return ok
 	})
 }
+
+func TestGUINestedSheetParentCloseHidden(t *testing.T) {
+	requireGUI(t)
+
+	for _, depth := range []int{2, 3} {
+		name := fmt.Sprintf("%d-level", depth)
+		t.Run(name, func(t *testing.T) {
+			root := openWindow(t, platform.WindowOptions{
+				Title: "ambi hidden nested root " + name, Width: 420, Height: 280, Hidden: true,
+			}, &recorder{})
+			sheets := make([]*window, depth)
+			parent := root
+			for i := range depth {
+				s := openWindow(t, platform.WindowOptions{
+					Title: fmt.Sprintf("ambi hidden sheet %d", i+1), Width: 260, Height: 160,
+					Parent: parent, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow, Hidden: true,
+				}, &recorder{})
+				sheets[i] = s
+				parent = s
+			}
+			var endedOrder []*window
+			onMain(t, func() {
+				// Simulate active attached sheets across all levels so parent close
+				// must tear down descendants bottom-up and preserve nativeSheet guards.
+				for _, s := range sheets {
+					if !s.sheetHeld {
+						s.destroyHolds.Add(1)
+						s.sheetHeld = true
+					}
+					s.attach = attachSheetActive
+				}
+				root.Close()
+				for _, s := range sheets {
+					if s.attach != attachSheetEnding || !s.usesNativeSheet() || !s.isNativeSheetClosingOrHeld() {
+						t.Errorf("sheet %p after root.Close: attach=%v nativeSheet=%v held=%v",
+							s, s.attach, s.usesNativeSheet(), s.sheetHeld)
+					}
+					s.Close()
+					if !s.closed || !s.destroyPending || s.destroyed || s.destroyHolds.Load() != 1 {
+						t.Errorf("sheet %p bypassed close guard: closed=%v pending=%v destroyed=%v holds=%d",
+							s, s.closed, s.destroyPending, s.destroyed, s.destroyHolds.Load())
+					}
+				}
+				for i, s := range slices.Backward(sheets) {
+					var p *window
+					if i == 0 {
+						p = root
+					} else {
+						p = sheets[i-1]
+					}
+					s.onSheetEnded(p)
+					endedOrder = append(endedOrder, s)
+				}
+			})
+			waitFor(t, name+" sheets and root destroyed with zero leaked holds", 3*time.Second, func() (ok bool) {
+				onMain(t, func() {
+					ok = root.destroyed
+					for _, s := range endedOrder {
+						if !s.destroyed || s.sheetHeld || s.destroyHolds.Load() != 0 {
+							ok = false
+							return
+						}
+					}
+				})
+				return ok
+			})
+		})
+	}
+}

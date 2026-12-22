@@ -30,8 +30,16 @@ const (
 
 var _ platform.ModalWindow = (*window)(nil)
 
+func isNativeSheetOptions(parent *window, kind platform.WindowKind, modality platform.WindowModality) bool {
+	return parent != nil && modality == platform.WindowModalityWindow && kind != platform.WindowKindUtility
+}
+
 func (w *window) usesNativeSheet() bool {
-	return w != nil && w.parent != nil && w.modality == platform.WindowModalityWindow && w.kind != platform.WindowKindUtility
+	return w != nil && w.nativeSheet
+}
+
+func (w *window) isNativeSheetClosingOrHeld() bool {
+	return w.usesNativeSheet() && (w.attach == attachSheetActive || w.attach == attachSheetEnding || w.sheetHeld)
 }
 
 func (w *window) isDialogOrUtility() bool {
@@ -60,7 +68,7 @@ func validateWindowCreationOptions(a *app, opts platform.WindowOptions) (*window
 }
 
 func configureKindAndMenuExclusion(nsWin objc.ID, opts platform.WindowOptions, parent *window) {
-	isSheet := parent != nil && opts.Modal == platform.WindowModalityWindow && opts.Kind != platform.WindowKindUtility
+	isSheet := isNativeSheetOptions(parent, opts.Kind, opts.Modal)
 	switch opts.Kind {
 	case platform.WindowKindUtility:
 		send(nsWin, "setFloatingPanel:", true)
@@ -307,14 +315,25 @@ func (w *window) reconcileChildAttachments() {
 }
 
 func (w *window) detachChildAttachmentsForHideOrTransition() {
+	w.detachChildAttachmentsVisited(nil)
+}
+
+func (w *window) detachChildAttachmentsVisited(visited map[*window]struct{}) {
 	if w == nil || len(w.children) == 0 {
 		return
 	}
+	if visited == nil {
+		visited = make(map[*window]struct{}, len(w.children)+1)
+	}
+	if _, seen := visited[w]; seen {
+		return
+	}
+	visited[w] = struct{}{}
 	for _, c := range slices.Clone(w.children) {
 		if c == nil {
 			continue
 		}
-		c.detachChildAttachmentsForHideOrTransition()
+		c.detachChildAttachmentsVisited(visited)
 		if c.attach == attachChildWindow {
 			c.detachChildWindowFromParent()
 		} else if c.attach == attachSheetActive {
@@ -328,9 +347,19 @@ func (w *window) detachTreeOnClose() {
 		return
 	}
 	w.pendingReveal = false
+	var visited map[*window]struct{}
+	if len(w.children) > 0 {
+		visited = make(map[*window]struct{}, len(w.children)+1)
+		visited[w] = struct{}{}
+	}
 	for _, c := range slices.Clone(w.children) {
 		if c == nil {
 			continue
+		}
+		// Tear down descendant sheets bottom-up before clearing c.parent so
+		// nested sheets receive endSheet: against their still-attached parent.
+		if c.usesNativeSheet() {
+			c.detachChildAttachmentsVisited(visited)
 		}
 		c.pendingReveal = false
 		c.detachChildWindowFromParent()

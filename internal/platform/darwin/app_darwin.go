@@ -88,6 +88,7 @@ type app struct {
 	trashWorkspace  func(urls objc.ID, done func(error))
 	showSharePicker func(picker objc.ID, rect nsRect)
 	shareSessions   map[objc.ID]*shareSession // Window.Share sessions keyed by delegate
+	sharePending    map[uint64]*pendingShare  // Window.Share requests awaiting presentation
 	shareLatest     map[*window]uint64        // generation of each window's newest Share
 	shareGen        uint64
 	// suppressWorkspacePrompts disables NSWorkspace user prompts/activation in tests.
@@ -376,6 +377,7 @@ func (a *app) shutdown() {
 	a.shuttingDown = true
 	a.cancelAllFilePanels()
 	a.cancelAllWebDataClears()
+	a.cancelAllShareSessions()
 	for _, t := range slices.Clone(a.trays) {
 		if t != nil {
 			t.Close()
@@ -629,6 +631,9 @@ func (a *app) resolveFilePanelParent(parent platform.Window) (objc.ID, error) {
 	pw, ok := parent.(*window)
 	if !ok || pw == nil || pw.app != a || pw.closed || pw.destroyed || pw.nsWindow == 0 || pw.panel != nil {
 		return 0, errors.New("darwin: invalid or closed parent window")
+	}
+	if pw.hidden {
+		return 0, nil
 	}
 	return pw.nsWindow, nil
 }

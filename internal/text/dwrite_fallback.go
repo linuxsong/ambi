@@ -577,14 +577,14 @@ func (fs *FontSystem) fallbackFaceDW(ch *chain, g []rune, allowEmoji bool) *face
 		st.cache.misses.add(qk)
 		return nil
 	}
-	if !fs.cmapCoversMeta(meta, g) {
+	if !fs.cmapCoversKey(fontKey{meta.path, meta.index}, g) {
 		if !cachedHit {
 			st.cache.misses.add(qk)
 		}
 		return nil
 	}
 
-	r := fs.instantiateDWFallbackFace(meta, w, ch.key.italic)
+	r := fs.instantiateFallbackFace(meta.path, meta.index, meta.desc, meta.color, w, ch.key.italic)
 	if r == nil || containsFace(ch.faces, r) || !fs.coversAll(r, g) {
 		if !cachedHit {
 			st.cache.misses.add(qk)
@@ -599,11 +599,11 @@ func (fs *FontSystem) fallbackFaceDW(ch *chain, g []rune, allowEmoji bool) *face
 	return r
 }
 
-// cmapCoversMeta applies the read-only cmap gate before registering or loading
+// cmapCoversKey applies the read-only cmap gate before registering or loading
 // a fallback face. When no standalone cmap is cached, it returns true so
 // coversAll performs the authoritative check.
-func (fs *FontSystem) cmapCoversMeta(meta *dwFontMeta, g []rune) bool {
-	ent := fs.cmaps[fontKey{meta.path, meta.index}]
+func (fs *FontSystem) cmapCoversKey(k fontKey, g []rune) bool {
+	ent := fs.cmaps[k]
 	if ent == nil || ent.cm == nil {
 		return true
 	}
@@ -632,7 +632,7 @@ func (fs *FontSystem) resolveDWFallbackMeta(st *dwFallbackState, path string, in
 	meta := &dwFontMeta{normPath: norm, path: canonPath, index: index}
 	st.cache.fileLoads++
 
-	desc, col, cmEnt, ok := describeDWFallbackFile(canonPath, index)
+	desc, col, cmEnt, ok := describeFallbackFile(canonPath, index)
 	if ok {
 		meta.desc = desc
 		meta.color = col
@@ -658,7 +658,7 @@ func (fs *FontSystem) matchRegisteredPath(norm, fallback string) string {
 	return fallback
 }
 
-func describeDWFallbackFile(path string, index int) (faceDesc, ColorFormat, *cmapEntry, bool) {
+func describeFallbackFile(path string, index int) (faceDesc, ColorFormat, *cmapEntry, bool) {
 	f, ld, err := openFace(path, index)
 	if err != nil {
 		return faceDesc{}, NoColor, nil, false
@@ -673,8 +673,8 @@ func describeDWFallbackFile(path string, index int) (faceDesc, ColorFormat, *cma
 	return desc, col, cmEnt, true
 }
 
-func (fs *FontSystem) instantiateDWFallbackFace(meta *dwFontMeta, w Weight, wantItalic bool) *faceRec {
-	recs := expandFaceRecs(meta.desc, meta.path, meta.index)
+func (fs *FontSystem) instantiateFallbackFace(path string, index int, desc faceDesc, color ColorFormat, w Weight, wantItalic bool) *faceRec {
+	recs := expandFaceRecs(desc, path, index)
 	if len(recs) == 0 {
 		return nil
 	}
@@ -682,8 +682,11 @@ func (fs *FontSystem) instantiateDWFallbackFace(meta *dwFontMeta, w Weight, want
 	if picked == nil {
 		return nil
 	}
-	picked.color = meta.color
+	picked.color = color
 	reg := fs.register(picked)
+	if reg == nil {
+		return nil
+	}
 	if wantItalic && !reg.italic && reg.slant == slantNormal && reg.color == NoColor {
 		reg = fs.obliqueTwin(reg)
 	}

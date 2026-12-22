@@ -4,6 +4,7 @@ package text
 
 import (
 	"errors"
+	"runtime"
 	"strings"
 	"sync"
 	"unsafe"
@@ -11,11 +12,24 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-const fcResultMatch = 0
+const (
+	fcResultMatch       = 0
+	fcResultNoMatch     = 1
+	fcResultOutOfMemory = 4
+	fcMatchPattern      = 0
+)
 
 var (
-	fcOnce sync.Once
-	fcErr  error
+	// fcMu serializes all Fontconfig C calls across FontSystem instances so
+	// older Fontconfig global default-config state cannot race. Lock ordering:
+	// FontSystem.mu may be held before fcMu (lookupSystemFamily), never vice
+	// versa; dynamic fallback queries drop FontSystem.mu before acquiring fcMu.
+	fcMu      sync.Mutex
+	fcOnce    sync.Once
+	fcErr     error
+	fcSortErr error
+
+	fcDefaultLibNames = []string{"libfontconfig.so.1", "libfontconfig.so"}
 
 	fcInit              func() int32
 	fcPatternCreate     func() uintptr
@@ -29,9 +43,33 @@ var (
 	fcFontList          func(config, p, os uintptr) uintptr
 	fcFontSetDestroy    func(s uintptr)
 
-	fcAttrFamily = []byte("family\x00")
-	fcAttrFile   = []byte("file\x00")
-	fcAttrIndex  = []byte("index\x00")
+	fcConfigSubstitute  func(config, p uintptr, kind int32) int32
+	fcDefaultSubstitute func(p uintptr)
+	fcFontSort          func(config, p uintptr, trim int32, csp uintptr, result *int32) uintptr
+	fcCharSetCreate     func() uintptr
+	fcCharSetDestroy    func(fcs uintptr)
+	fcCharSetAddChar    func(fcs uintptr, ucs4 uint32) int32
+	fcCharSetHasChar    func(fcs uintptr, ucs4 uint32) int32
+	fcPatternAddCharSet func(p uintptr, object *byte, c uintptr) int32
+	fcPatternAddBool    func(p uintptr, object *byte, b int32) int32
+	fcPatternAddInteger func(p uintptr, object *byte, i int32) int32
+	fcPatternAddLangSet func(p uintptr, object *byte, ls uintptr) int32
+	fcPatternGetBool    func(p uintptr, object *byte, n int32, b *int32) int32
+	fcPatternGetCharSet func(p uintptr, object *byte, n int32, c *uintptr) int32
+	fcLangSetCreate     func() uintptr
+	fcLangSetDestroy    func(ls uintptr)
+	fcLangSetAdd        func(ls uintptr, lang *byte) int32
+
+	fcAttrFamily   = []byte("family\x00")
+	fcAttrFile     = []byte("file\x00")
+	fcAttrIndex    = []byte("index\x00")
+	fcAttrCharset  = []byte("charset\x00")
+	fcAttrScalable = []byte("scalable\x00")
+	fcAttrOutline  = []byte("outline\x00")
+	fcAttrColor    = []byte("color\x00")
+	fcAttrWeight   = []byte("weight\x00")
+	fcAttrSlant    = []byte("slant\x00")
+	fcAttrLang     = []byte("lang\x00")
 )
 
 type fcFontSet struct {
@@ -40,30 +78,13 @@ type fcFontSet struct {
 	fonts uintptr
 }
 
-func fontconfigAvailable() bool {
-	fcOnce.Do(func() { fcErr = loadFontconfig() })
-	return fcErr == nil
+type fcSymbol struct {
+	dst  any
+	name string
 }
 
-func loadFontconfig() error {
-	var lib uintptr
-	var err error
-	for _, name := range []string{"libfontconfig.so.1", "libfontconfig.so"} {
-		lib, err = purego.Dlopen(name, purego.RTLD_LAZY|purego.RTLD_LOCAL)
-		if err == nil {
-			break
-		}
-	}
-	if lib == 0 {
-		if err != nil {
-			return err
-		}
-		return errors.New("text: fontconfig library not found")
-	}
-	for _, s := range []struct {
-		dst  any
-		name string
-	}{
+func fcBaseSymbols() []fcSymbol {
+	return []fcSymbol{
 		{&fcInit, "FcInit"},
 		{&fcPatternCreate, "FcPatternCreate"},
 		{&fcPatternDestroy, "FcPatternDestroy"},
@@ -75,15 +96,105 @@ func loadFontconfig() error {
 		{&fcObjectSetAdd, "FcObjectSetAdd"},
 		{&fcFontList, "FcFontList"},
 		{&fcFontSetDestroy, "FcFontSetDestroy"},
-	} {
+	}
+}
+
+func fcSortSymbols() []fcSymbol {
+	return []fcSymbol{
+		{&fcConfigSubstitute, "FcConfigSubstitute"},
+		{&fcDefaultSubstitute, "FcDefaultSubstitute"},
+		{&fcFontSort, "FcFontSort"},
+		{&fcCharSetCreate, "FcCharSetCreate"},
+		{&fcCharSetDestroy, "FcCharSetDestroy"},
+		{&fcCharSetAddChar, "FcCharSetAddChar"},
+		{&fcCharSetHasChar, "FcCharSetHasChar"},
+		{&fcPatternAddCharSet, "FcPatternAddCharSet"},
+		{&fcPatternAddBool, "FcPatternAddBool"},
+		{&fcPatternAddInteger, "FcPatternAddInteger"},
+		{&fcPatternAddLangSet, "FcPatternAddLangSet"},
+		{&fcPatternGetBool, "FcPatternGetBool"},
+		{&fcPatternGetCharSet, "FcPatternGetCharSet"},
+		{&fcLangSetCreate, "FcLangSetCreate"},
+		{&fcLangSetDestroy, "FcLangSetDestroy"},
+		{&fcLangSetAdd, "FcLangSetAdd"},
+	}
+}
+
+func fontconfigAvailable() bool {
+	fcOnce.Do(func() { fcErr = loadFontconfig() })
+	return fcErr == nil
+}
+
+func fontconfigFallbackAvailable() bool {
+	return fontconfigAvailable() && fcSortErr == nil
+}
+
+func openFontconfigFrom(names ...string) (uintptr, error) {
+	var lib uintptr
+	var err error
+	for _, name := range names {
+		lib, err = purego.Dlopen(name, purego.RTLD_LAZY|purego.RTLD_LOCAL)
+		if err == nil && lib != 0 {
+			return lib, nil
+		}
+	}
+	if err != nil {
+		return 0, err
+	}
+	return 0, errors.New("text: fontconfig library not found")
+}
+
+// bindFCSymbols verifies every symbol via Dlsym before registering any function
+// pointers so partial symbol sets never leave half-bound globals.
+func bindFCSymbols(lib uintptr, syms []fcSymbol) error {
+	for _, s := range syms {
 		if _, err := purego.Dlsym(lib, s.name); err != nil {
 			return err
 		}
+	}
+	for _, s := range syms {
 		purego.RegisterLibFunc(s.dst, lib, s.name)
 	}
+	return nil
+}
+
+// probeFontconfigFrom opens path, verifies all required base and dynamic
+// fallback symbols exist without mutating global bindings, and closes it.
+func probeFontconfigFrom(path string) error {
+	lib, err := openFontconfigFrom(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = purego.Dlclose(lib) }()
+	for _, s := range fcBaseSymbols() {
+		if _, err := purego.Dlsym(lib, s.name); err != nil {
+			return err
+		}
+	}
+	for _, s := range fcSortSymbols() {
+		if _, err := purego.Dlsym(lib, s.name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func loadFontconfig() error {
+	lib, err := openFontconfigFrom(fcDefaultLibNames...)
+	if err != nil {
+		return err
+	}
+	if err := bindFCSymbols(lib, fcBaseSymbols()); err != nil {
+		_ = purego.Dlclose(lib)
+		return err
+	}
 	if fcInit() == 0 {
+		_ = purego.Dlclose(lib)
 		return errors.New("text: FcInit failed")
 	}
+	// Missing extended symbols disable only dynamic FcFontSort fallback; family
+	// lookup via FcFontList remains operational.
+	fcSortErr = bindFCSymbols(lib, fcSortSymbols())
 	return nil
 }
 
@@ -96,6 +207,9 @@ func lookupSystemFamily(family string) ([]sysFontCandidate, bool) {
 	if family == "" {
 		return nil, true
 	}
+	fcMu.Lock()
+	defer fcMu.Unlock()
+
 	pat := fcPatternCreate()
 	if pat == 0 {
 		return nil, false
@@ -103,7 +217,9 @@ func lookupSystemFamily(family string) ([]sysFontCandidate, bool) {
 	defer fcPatternDestroy(pat)
 
 	famC := append([]byte(family), 0)
-	if fcPatternAddString(pat, &fcAttrFamily[0], &famC[0]) == 0 {
+	addOK := fcPatternAddString(pat, &fcAttrFamily[0], &famC[0])
+	runtime.KeepAlive(famC)
+	if addOK == 0 {
 		return nil, false
 	}
 	oset := fcObjectSetCreate()
@@ -146,8 +262,10 @@ func lookupSystemFamily(family string) ([]sysFontCandidate, bool) {
 		if fcPatternGetInteger(p, &fcAttrIndex[0], 0, &idx) != fcResultMatch {
 			idx = 0
 		}
-		// Fontconfig encodes named variable instances in the upper 16 bits of index.
-		faceIdx := int(uint32(idx) & 0xffff)
+		if idx < 0 {
+			continue
+		}
+		faceIdx := normalizeFCFaceIndex(idx)
 		matchedFam := ""
 		for n := int32(0); ; n++ {
 			var famPtr uintptr

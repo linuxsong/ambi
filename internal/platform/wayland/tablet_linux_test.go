@@ -421,3 +421,138 @@ func TestTabletReentrancyLifecycleAndPadObjects(t *testing.T) {
 		}
 	})
 }
+
+func TestTabletR1Regressions(t *testing.T) {
+	t.Run("reentrant_frame_gen_aborts_stale_up_and_prox_in_and_ignores_empty_frame", func(t *testing.T) {
+		hA, hB, hC := &directTestHandler{}, &directTestHandler{}, &directTestHandler{}
+		wA := &window{handler: hA, width: 200, height: 150}
+		wB := &window{handler: hB, width: 200, height: 150}
+		wC := &window{handler: hC, width: 200, height: 150}
+		_, s := newDirectTestPlatform(map[uintptr]*window{5: wA, 6: wB, 7: wC})
+		tool := new(tabletTool)
+		s.tabletTools = map[uintptr]*tabletTool{1: tool}
+
+		// Empty frame (only ignored axis after done) must not bump frameGen.
+		s.tabletToolEvent(tool, 4, nil) // done with no caps
+		prevFrameGen := tool.frameGen
+		s.tabletToolEvent(tool, 13, []uintptr{fixed(10), fixed(20)})
+		s.tabletToolEvent(tool, 18, []uintptr{50})
+		if tool.frameGen != prevFrameGen {
+			t.Fatalf("empty frame bumped frameGen: got %d want %d", tool.frameGen, prevFrameGen)
+		}
+
+		// Outer down+up: down callback reenters flushTabletFrame with up+down; stale outer up must not release.
+		s.tabletToolEvent(tool, 6, []uintptr{1, 10, 5})
+		s.tabletToolEvent(tool, 10, []uintptr{fixed(10), fixed(10)})
+		s.tabletToolEvent(tool, 18, []uintptr{100})
+		reentered := false
+		hA.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerDown && !reentered {
+				reentered = true
+				s.tabletToolEvent(tool, 9, nil)
+				s.tabletToolEvent(tool, 8, []uintptr{3})
+				s.tabletToolEvent(tool, 18, []uintptr{102})
+			}
+		}
+		s.tabletToolEvent(tool, 8, []uintptr{2})
+		s.tabletToolEvent(tool, 9, nil)
+		s.tabletToolEvent(tool, 18, []uintptr{101})
+		if !tool.buttons.Has(platform.PointerButtonPrimary) {
+			t.Fatalf("stale outer up released reentrant press: buttons=%#x ptrs=%+v", tool.buttons, hA.pointers)
+		}
+
+		// Outer proxIn(wB) retires wA; cancel callback reenters flushTabletFrame into wC; outer must not overwrite wC.
+		hA.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerCancel {
+				s.tabletToolEvent(tool, 6, []uintptr{5, 10, 7})
+				s.tabletToolEvent(tool, 10, []uintptr{fixed(30), fixed(30)})
+				s.tabletToolEvent(tool, 8, []uintptr{6})
+				s.tabletToolEvent(tool, 18, []uintptr{106})
+			}
+		}
+		s.tabletToolEvent(tool, 6, []uintptr{4, 10, 6})
+		s.tabletToolEvent(tool, 8, []uintptr{7})
+		s.tabletToolEvent(tool, 18, []uintptr{105})
+		if tool.window != wC || len(hB.pointers) != 0 {
+			t.Fatalf("stale outer proxIn overwrote reentrant session: win=%v hB=%+v", tool.window, hB.pointers)
+		}
+
+		// proxIn retiring wC triggers wB.Hide()+wB.Activate(); ABA check must drop stale proxIn(wB).
+		hC.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerCancel {
+				wB.Hide()
+				wB.Activate()
+			}
+		}
+		s.tabletToolEvent(tool, 6, []uintptr{8, 10, 6})
+		s.tabletToolEvent(tool, 8, []uintptr{9})
+		s.tabletToolEvent(tool, 18, []uintptr{110})
+		if tool.window != nil || len(hB.pointers) != 0 {
+			t.Fatalf("Hide+Activate ABA allowed stale proxIn(wB): win=%v hB=%+v", tool.window, hB.pointers)
+		}
+	})
+
+	t.Run("no_pressure_cap_barrel_and_tilt_rotation_caps_and_cross_seat_hover", func(t *testing.T) {
+		h := &directTestHandler{}
+		w := &window{handler: h, width: 200, height: 150}
+		p, s1 := newDirectTestPlatform(map[uintptr]*window{5: w})
+		s2 := &inputSeat{input: p.input, proxy: 101, version: 10}
+		p.input.seats[2] = s2
+		tool := new(tabletTool)
+		s1.tabletTools = map[uintptr]*tabletTool{1: tool}
+
+		// Done without tilt/rotation/pressure caps: tilt and rotation are ignored and emit no hover Move.
+		s1.tabletToolEvent(tool, 4, nil)
+		s1.tabletToolEvent(tool, 6, []uintptr{1, 10, 5})
+		s1.tabletToolEvent(tool, 13, []uintptr{fixed(15), fixed(-15)})
+		s1.tabletToolEvent(tool, 14, []uintptr{fixed(45)})
+		s1.tabletToolEvent(tool, 18, []uintptr{10})
+		if len(h.pointers) != 0 {
+			t.Fatalf("uncapped tilt/rotation emitted move: %+v", h.pointers)
+		}
+
+		// Declaring tilt/rotation caps enables them.
+		s1.tabletToolEvent(tool, 3, []uintptr{1})
+		s1.tabletToolEvent(tool, 3, []uintptr{4})
+		s1.tabletToolEvent(tool, 13, []uintptr{fixed(15), fixed(-15)})
+		s1.tabletToolEvent(tool, 14, []uintptr{fixed(45)})
+		s1.tabletToolEvent(tool, 18, []uintptr{11})
+		if len(h.pointers) != 1 || h.pointers[0].TiltX != 15 || h.pointers[0].Twist != 45 {
+			t.Fatalf("capped tilt/rotation failed: %+v", h.pointers)
+		}
+
+		// Without pressure cap, barrel-only press and tip release while barrel held report Pressure == 0.
+		h.pointers = nil
+		s1.tabletToolEvent(tool, 17, []uintptr{2, 0x14b, 1})
+		s1.tabletToolEvent(tool, 18, []uintptr{12})
+		s1.tabletToolEvent(tool, 8, []uintptr{3})
+		s1.tabletToolEvent(tool, 9, nil)
+		s1.tabletToolEvent(tool, 18, []uintptr{13})
+		if len(h.pointers) != 3 || h.pointers[0].Pressure != 0 || h.pointers[1].Pressure != defaultContactPressure || h.pointers[2].Pressure != 0 {
+			t.Fatalf("no-pressure-cap pressures wrong: %+v", h.pointers)
+		}
+
+		// Cross-seat captionGrab suppresses hover Move on the other seat.
+		s1.tabletToolEvent(tool, 7, nil)
+		s1.tabletToolEvent(tool, 18, []uintptr{14})
+		s2.setCaptionGrab(w, 0)
+		h.pointers = nil
+		s1.tabletToolEvent(tool, 6, []uintptr{4, 10, 5})
+		s1.tabletToolEvent(tool, 10, []uintptr{fixed(20), fixed(20)})
+		s1.tabletToolEvent(tool, 18, []uintptr{15})
+		if len(h.pointers) != 0 {
+			t.Fatalf("cross-seat captionGrab did not suppress hover Move: %+v", h.pointers)
+		}
+
+		// Unknown tabletSeatEvent op does not pollute p.proxies, and closeTablet tolerates nil tool entry.
+		s1.tabletSeatEvent(99, []uintptr{777})
+		if _, ok := p.proxies[777]; ok {
+			t.Fatal("unknown tabletSeatEvent op polluted p.proxies")
+		}
+		s1.tabletTools[999] = nil
+		s1.closeTablet()
+		if len(s1.tabletTools) != 0 {
+			t.Fatalf("closeTablet left tools: %+v", s1.tabletTools)
+		}
+	})
+}

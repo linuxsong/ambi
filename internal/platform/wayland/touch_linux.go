@@ -147,22 +147,30 @@ func (s *inputSeat) queueTouchDown(a []uintptr) {
 	s.touch.pending = append(s.touch.pending, op)
 }
 
-func (s *inputSeat) pendingTouchTarget(id int32) *pendingTouchOp {
+func (s *inputSeat) pendingTouchTarget(id int32, allowActiveOverflow bool) *pendingTouchOp {
 	for i := len(s.touch.pending) - 1; i >= 0; i-- {
 		op := &s.touch.pending[i]
-		if op.id == id && !op.hasUp {
+		if op.id != id {
+			continue
+		}
+		if !op.hasUp {
 			return op
+		}
+		if allowActiveOverflow {
+			return nil
 		}
 	}
 	if len(s.touch.pending) >= maxPendingTouchOps {
-		return nil
+		if !allowActiveOverflow || s.touchIndexByID(id) < 0 {
+			return nil
+		}
 	}
 	s.touch.pending = append(s.touch.pending, pendingTouchOp{id: id})
 	return &s.touch.pending[len(s.touch.pending)-1]
 }
 
 func (s *inputSeat) queueTouchUp(a []uintptr) {
-	if op := s.pendingTouchTarget(int32(a[2])); op != nil {
+	if op := s.pendingTouchTarget(int32(a[2]), true); op != nil {
 		op.hasUp = true
 		op.upSerial = uint32(a[0])
 		op.upTime = uint32(a[1])
@@ -170,7 +178,7 @@ func (s *inputSeat) queueTouchUp(a []uintptr) {
 }
 
 func (s *inputSeat) queueTouchMotion(a []uintptr) {
-	if op := s.pendingTouchTarget(int32(a[1])); op != nil {
+	if op := s.pendingTouchTarget(int32(a[1]), false); op != nil {
 		op.hasMotion = true
 		op.motionTime = uint32(a[0])
 		op.motionX = inputFixed(a[2])
@@ -179,7 +187,7 @@ func (s *inputSeat) queueTouchMotion(a []uintptr) {
 }
 
 func (s *inputSeat) queueTouchShape(a []uintptr) {
-	if op := s.pendingTouchTarget(int32(a[0])); op != nil {
+	if op := s.pendingTouchTarget(int32(a[0]), false); op != nil {
 		op.hasShape = true
 		op.major = inputFixed(a[1])
 		op.minor = inputFixed(a[2])
@@ -187,7 +195,7 @@ func (s *inputSeat) queueTouchShape(a []uintptr) {
 }
 
 func (s *inputSeat) queueTouchOrientation(a []uintptr) {
-	if op := s.pendingTouchTarget(int32(a[0])); op != nil {
+	if op := s.pendingTouchTarget(int32(a[0]), false); op != nil {
 		op.hasOrientation = true
 		op.orientation = inputFixed(a[1])
 	}

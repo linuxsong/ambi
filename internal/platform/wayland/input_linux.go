@@ -200,17 +200,13 @@ func (i *input) windowLeftDragForClose(w *window) {
 }
 
 func (i *input) windowClosed(w *window) {
+	if w != nil {
+		w.pressSeat, w.pressPointerID, w.pressSerial = 0, 0, 0
+	}
 	if i == nil {
 		return
 	}
-	if pm := i.pendingMotion; pm.valid {
-		if pm.window == w {
-			i.discardPendingMotion()
-		} else if pm.seat != nil && pm.seat.hasDirectContactOn(w) {
-			pm.seat.xPos, pm.seat.yPos = pm.x, pm.y
-			i.discardPendingMotion()
-		}
-	}
+	i.discardPendingMotionForWindow(w)
 	delete(i.captionGrabs, w)
 	for _, s := range i.seats {
 		s.windowLeftDrag(w)
@@ -264,6 +260,21 @@ func (p *Platform) hasOtherSeatPendingMotion(s *inputSeat) bool {
 func (i *input) discardPendingMotion() {
 	if i != nil {
 		i.pendingMotion = pendingPointerMotion{}
+	}
+}
+
+func (i *input) discardPendingMotionForWindow(w *window) {
+	if i == nil || w == nil || !i.pendingMotion.valid {
+		return
+	}
+	pm := i.pendingMotion
+	if pm.window == w {
+		i.discardPendingMotion()
+		return
+	}
+	if pm.seat != nil && pm.seat.hasDirectContactOn(w) {
+		pm.seat.xPos, pm.seat.yPos = pm.x, pm.y
+		i.discardPendingMotion()
 	}
 }
 
@@ -607,6 +618,11 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 	releaseOrCancelHeld := (e.Phase == platform.PointerUp || e.Phase == platform.PointerCancel) && bit != 0 && s.pressedButtons&bit != 0
 	hasDirect := s.hasActiveDirectContact()
 	if hasDirect && !releaseOrCancelHeld {
+		if e.Phase == platform.PointerDown && s.pressedButtons&bit == 0 {
+			s.ignoredButtons |= bit
+		} else if e.Phase == platform.PointerUp {
+			s.ignoredButtons &^= bit
+		}
 		return
 	}
 	e.Type, e.Primary = platform.PointerMouse, true
@@ -626,6 +642,8 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 		e.Buttons = s.pressedButtons
 		if endsCaptionGrab {
 			s.releaseCaptionGrab(w, 0)
+		}
+		if endsCaptionGrab || s.pressedButtons == 0 {
 			w.pointerChrome(s.proxy, serial, e, platform.WindowRegionClient)
 			if s.pointed != w || !s.acceptsPointer(w) {
 				return
@@ -672,7 +690,11 @@ func (s *inputSeat) dispatchPointerDownChrome(w *window, serial uint32, e platfo
 	region := platform.WindowRegionClient
 	if e.Button == platform.PointerButtonPrimary && s.canClaimChromeOn(w, 0) {
 		region = w.handler.WindowRegionAt(e.X, e.Y)
-		if s.pointed != w || !s.acceptsPointer(w) || s.hasActiveDirectContact() {
+		if s.pointed != w || !s.acceptsPointer(w) {
+			return false
+		}
+		if s.hasActiveDirectContact() || s.captionGrabs[w].seat != nil {
+			s.ignoredButtons |= bit
 			return false
 		}
 	}

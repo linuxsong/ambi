@@ -1002,6 +1002,7 @@ func (w *window) teardownInputForHide() bool {
 	if w.p == nil || w.p.input == nil {
 		return w.stillHiding()
 	}
+	w.p.input.discardPendingMotionForWindow(w)
 	w.p.input.windowLeftDrag(w)
 	if !w.stillHiding() {
 		return false

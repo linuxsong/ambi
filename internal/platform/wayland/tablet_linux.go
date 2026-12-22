@@ -175,6 +175,7 @@ type tabletTool struct {
 
 	window     *window
 	sessionGen uint64
+	frameGen   uint64
 	pointerID  int
 	primary    bool
 	entered    bool
@@ -209,15 +210,16 @@ type tabletRetirePlan struct {
 	emitLeave  bool
 }
 
+func (t *tabletTool) sameSessionFrame(w *window, sessionGen, frameGen uint64) bool {
+	return !t.removed && t.frameGen == frameGen && t.window == w && t.sessionGen == sessionGen
+}
+
 func (t *tabletTool) effectivePressure(buttons platform.PointerButtons) float32 {
-	if buttons == 0 {
+	if !buttons.Has(platform.PointerButtonPrimary) {
 		return 0
 	}
 	if t.caps&tabletCapPressure != 0 {
-		if buttons.Has(platform.PointerButtonPrimary) {
-			return t.pressure
-		}
-		return 0
+		return t.pressure
 	}
 	return defaultContactPressure
 }
@@ -277,7 +279,7 @@ func (s *inputSeat) bindTablet() {
 }
 
 func (s *inputSeat) tabletSeatEvent(op uint32, a []uintptr) {
-	if len(a) < 1 {
+	if len(a) < 1 || op > 2 {
 		return
 	}
 	proxy := a[0]
@@ -408,7 +410,7 @@ func (s *inputSeat) tabletToolEvent(t *tabletTool, op uint32, a []uintptr) {
 			}
 		}
 	case 13: // tilt
-		if len(a) >= 2 {
+		if len(a) >= 2 && (!t.done || t.caps&tabletCapTilt != 0) {
 			if seg := t.pending.activeSegment(); seg != nil {
 				seg.tiltX = clampFloat32(inputFixed(a[0]), -90, 90)
 				seg.tiltY = clampFloat32(inputFixed(a[1]), -90, 90)
@@ -416,7 +418,7 @@ func (s *inputSeat) tabletToolEvent(t *tabletTool, op uint32, a []uintptr) {
 			}
 		}
 	case 14: // rotation
-		if len(a) >= 1 {
+		if len(a) >= 1 && (!t.done || t.caps&tabletCapRotation != 0) {
 			if seg := t.pending.activeSegment(); seg != nil {
 				seg.twist = normalizeTwist(inputFixed(a[0]))
 				seg.hasRotation = true
@@ -506,18 +508,23 @@ func (s *inputSeat) queueTabletButton(t *tabletTool, a []uintptr) {
 func (s *inputSeat) flushTabletFrame(t *tabletTool, ms uint32) {
 	q := t.pending
 	t.pending = tabletFrameQueue{}
+	if q.total() == 0 {
+		return
+	}
+	t.frameGen++
+	frameGen := t.frameGen
 	at := inputTime(ms)
 	q.forEach(func(seg *tabletFrameSegment) bool {
-		if t.removed || s.inputStopped() {
+		if t.removed || t.frameGen != frameGen || s.inputStopped() {
 			return false
 		}
-		s.applyTabletSegment(t, seg, ms, at)
+		s.applyTabletSegment(t, seg, ms, at, frameGen)
 		return true
 	})
 }
 
-func (s *inputSeat) tabletSessionAlive(t *tabletTool, w *window, gen uint64) bool {
-	return !t.removed && t.window == w && t.sessionGen == gen && s.acceptsVisiblePointer(w)
+func (s *inputSeat) tabletSessionAlive(t *tabletTool, w *window, gen, frameGen uint64) bool {
+	return t.sameSessionFrame(w, gen, frameGen) && s.acceptsVisiblePointer(w)
 }
 
 func (s *inputSeat) tabletEvent(t *tabletTool, phase platform.PointerPhase, btn platform.PointerButton, buttons platform.PointerButtons, clicks int, at time.Time) platform.PointerEvent {
@@ -557,14 +564,14 @@ func (s *inputSeat) advanceTabletClicks(t *tabletTool, w *window, btn platform.P
 	return t.clicks
 }
 
-func (s *inputSeat) applyTabletSegment(t *tabletTool, seg *tabletFrameSegment, ms uint32, at time.Time) {
+func (s *inputSeat) applyTabletSegment(t *tabletTool, seg *tabletFrameSegment, ms uint32, at time.Time, frameGen uint64) {
 	if seg.hasProxIn {
 		if t.window != nil {
 			plan := s.detachTabletSession(t, at)
 			s.deliverTabletRetire(plan)
 		}
 		w := seg.proxInWindow
-		if t.removed || s.inputStopped() || w == nil || w.inputGen != seg.proxInGen || !s.acceptsVisiblePointer(w) {
+		if t.removed || t.frameGen != frameGen || s.inputStopped() || w == nil || w.inputGen != seg.proxInGen || !s.acceptsVisiblePointer(w) {
 			return
 		}
 		t.window = w
@@ -580,22 +587,22 @@ func (s *inputSeat) applyTabletSegment(t *tabletTool, seg *tabletFrameSegment, m
 		s.recordSerial(seg.proxInSerial, w)
 	}
 	w, gen := t.window, t.sessionGen
-	if t.removed || w == nil {
+	if t.removed || t.frameGen != frameGen || w == nil {
 		return
 	}
-	if s.tabletSessionAlive(t, w, gen) {
-		s.applyTabletAxesAndMove(t, seg, w, gen, at)
+	if s.tabletSessionAlive(t, w, gen, frameGen) {
+		s.applyTabletAxesAndMove(t, seg, w, gen, frameGen, at)
 		seg.forEachStep(func(st tabletStep) bool {
 			if st.kind == tabletStepDown {
-				return s.tabletStepButtonDown(t, w, gen, st, ms, at)
+				return s.tabletStepButtonDown(t, w, gen, frameGen, st, ms, at)
 			}
-			return s.tabletStepButtonUp(t, w, gen, st, at)
+			return s.tabletStepButtonUp(t, w, gen, frameGen, st, at)
 		})
-		if !t.removed && t.window == w && t.sessionGen == gen && !t.buttons.Has(platform.PointerButtonPrimary) {
+		if t.sameSessionFrame(w, gen, frameGen) && !t.buttons.Has(platform.PointerButtonPrimary) {
 			t.pressure = 0
 		}
 	}
-	if !t.removed && t.window == w && t.sessionGen == gen && (seg.leaveAfter || w.closed) {
+	if t.sameSessionFrame(w, gen, frameGen) && (seg.leaveAfter || w.closed) {
 		plan := s.detachTabletSession(t, at)
 		if !w.closed {
 			s.deliverTabletRetire(plan)
@@ -603,7 +610,7 @@ func (s *inputSeat) applyTabletSegment(t *tabletTool, seg *tabletFrameSegment, m
 	}
 }
 
-func (s *inputSeat) applyTabletAxesAndMove(t *tabletTool, seg *tabletFrameSegment, w *window, gen uint64, at time.Time) {
+func (s *inputSeat) applyTabletAxesAndMove(t *tabletTool, seg *tabletFrameSegment, w *window, gen, frameGen uint64, at time.Time) {
 	if seg.hasMotion {
 		t.x, t.y = seg.x, seg.y
 	}
@@ -618,19 +625,19 @@ func (s *inputSeat) applyTabletAxesAndMove(t *tabletTool, seg *tabletFrameSegmen
 		t.twist = seg.twist
 	}
 	shouldMove := seg.hasMotion || seg.hasTilt || seg.hasRotation || (seg.hasPressure && t.buttons.Has(platform.PointerButtonPrimary))
-	if !shouldMove || t.chromeOnly || (t.buttons == 0 && s.pressedButtons != 0) {
+	if !shouldMove || t.chromeOnly || (t.buttons == 0 && !s.directCanStartOn(w)) {
 		return
 	}
 	w.resumeInput()
-	if !s.tabletSessionAlive(t, w, gen) || t.chromeOnly || (t.buttons == 0 && s.pressedButtons != 0) {
+	if !s.tabletSessionAlive(t, w, gen, frameGen) || t.chromeOnly || (t.buttons == 0 && !s.directCanStartOn(w)) {
 		return
 	}
 	t.entered = true
 	w.handler.Pointer(s.tabletEvent(t, platform.PointerMove, platform.PointerButtonNone, t.buttons, 0, at))
 }
 
-func (s *inputSeat) tabletStepButtonDown(t *tabletTool, w *window, gen uint64, st tabletStep, ms uint32, at time.Time) bool {
-	if !s.tabletSessionAlive(t, w, gen) {
+func (s *inputSeat) tabletStepButtonDown(t *tabletTool, w *window, gen, frameGen uint64, st tabletStep, ms uint32, at time.Time) bool {
+	if !s.tabletSessionAlive(t, w, gen, frameGen) {
 		return false
 	}
 	bit, ok := st.button.Mask()
@@ -651,7 +658,7 @@ func (s *inputSeat) tabletStepButtonDown(t *tabletTool, w *window, gen uint64, s
 	region := platform.WindowRegionClient
 	if t.buttons == 0 && st.button == platform.PointerButtonPrimary && s.canClaimChromeOn(w, t.pointerID) {
 		region = w.handler.WindowRegionAt(t.x, t.y)
-		if !s.tabletSessionAlive(t, w, gen) {
+		if !s.tabletSessionAlive(t, w, gen, frameGen) {
 			return false
 		}
 		if t.buttons != 0 || !s.directCanStartOn(w) {
@@ -684,7 +691,7 @@ func (s *inputSeat) tabletStepButtonDown(t *tabletTool, w *window, gen uint64, s
 		return true
 	}
 	w.resumeInput()
-	if !s.tabletSessionAlive(t, w, gen) {
+	if !s.tabletSessionAlive(t, w, gen, frameGen) {
 		return false
 	}
 	t.entered = true
@@ -692,8 +699,8 @@ func (s *inputSeat) tabletStepButtonDown(t *tabletTool, w *window, gen uint64, s
 	return true
 }
 
-func (s *inputSeat) tabletStepButtonUp(t *tabletTool, w *window, gen uint64, st tabletStep, at time.Time) bool {
-	if t.removed || t.window != w || t.sessionGen != gen || !s.acceptsPointer(w) {
+func (s *inputSeat) tabletStepButtonUp(t *tabletTool, w *window, gen, frameGen uint64, st tabletStep, at time.Time) bool {
+	if !t.sameSessionFrame(w, gen, frameGen) || !s.acceptsPointer(w) {
 		return false
 	}
 	bit, ok := st.button.Mask()
@@ -850,6 +857,9 @@ func (s *inputSeat) detachTabletsWindowClosed(w *window) {
 func (s *inputSeat) closeTablet() {
 	var plans []tabletRetirePlan
 	for _, tool := range s.tabletTools {
+		if tool == nil {
+			continue
+		}
 		tool.removed = true
 		tool.pending = tabletFrameQueue{}
 		if plan := s.detachTabletSession(tool, time.Time{}); plan.w != nil {

@@ -578,3 +578,54 @@ func TestChromeSSOTAndLifecycle(t *testing.T) {
 		}
 	})
 }
+
+func TestTouchFullQueueActiveUpAndDuplicateUp(t *testing.T) {
+	h := &directTestHandler{}
+	w := &window{handler: h, width: 200, height: 150}
+	_, s := newDirectTestPlatform(map[uintptr]*window{5: w})
+
+	// Establish active contact id=7 first.
+	s.touchEvent(0, []uintptr{1, 10, 5, 7, fixed(10), fixed(10)})
+	s.touchEvent(3, nil)
+	if !s.hasDirectContactOn(w) {
+		t.Fatal("expected active touch contact id=7")
+	}
+
+	// Fill pending queue to maxPendingTouchOps with unrelated ops.
+	for i := range maxPendingTouchOps {
+		s.touchEvent(0, []uintptr{uintptr(10 + i), uintptr(10 + i), 5, uintptr(100 + i), fixed(5), fixed(5)})
+	}
+	if len(s.touch.pending) != maxPendingTouchOps {
+		t.Fatalf("pending len = %d, want %d", len(s.touch.pending), maxPendingTouchOps)
+	}
+
+	// Inactive up is dropped when queue is full.
+	s.touchEvent(1, []uintptr{200, 50, 99})
+	if len(s.touch.pending) != maxPendingTouchOps {
+		t.Fatalf("inactive up bypassed cap: len=%d", len(s.touch.pending))
+	}
+
+	// Active up for id=7 is admitted once, duplicate up for id=7 is suppressed, and frame releases id=7.
+	s.touchEvent(1, []uintptr{201, 51, 7})
+	if len(s.touch.pending) != maxPendingTouchOps+1 {
+		t.Fatalf("active up dropped at cap: len=%d want %d", len(s.touch.pending), maxPendingTouchOps+1)
+	}
+	s.touchEvent(1, []uintptr{202, 52, 7})
+	if len(s.touch.pending) != maxPendingTouchOps+1 {
+		t.Fatalf("duplicate active up bypassed dedupe: len=%d want %d", len(s.touch.pending), maxPendingTouchOps+1)
+	}
+	h.pointers = nil
+	s.touchEvent(3, nil)
+	if s.touchIndexByID(7) >= 0 {
+		t.Fatalf("active contact id=7 stayed stuck after full-queue up: contacts=%d", len(s.touch.contacts))
+	}
+	sawUp := false
+	for _, e := range h.pointers {
+		if e.Phase == platform.PointerUp && e.X == 10 {
+			sawUp = true
+		}
+	}
+	if !sawUp {
+		t.Fatalf("full-queue active up was not delivered: ptrs=%+v", h.pointers)
+	}
+}

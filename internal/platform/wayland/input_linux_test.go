@@ -1297,3 +1297,172 @@ func TestPointerMotionAbortAndErrorPaths(t *testing.T) {
 		}
 	})
 }
+
+type r1CloseTestHandler struct {
+	directTestHandler
+	onClosed func()
+}
+
+func (h *r1CloseTestHandler) Closed() {
+	if h.onClosed != nil {
+		h.onClosed()
+	}
+}
+
+func TestPointerR1Regressions(t *testing.T) {
+	t.Run("window_region_at_reentry_records_ignored_buttons", func(t *testing.T) {
+		for _, mode := range []string{"other_seat_caption", "same_seat_direct"} {
+			t.Run(mode, func(t *testing.T) {
+				h := &directTestHandler{}
+				w := &window{handler: h, options: platform.WindowOptions{Resizable: true}, width: 200, height: 150, current: wlConfigureState{csd: true}}
+				p, s1 := newDirectTestPlatform(map[uintptr]*window{5: w})
+				s1.pointed = w
+				s2 := &inputSeat{input: p.input, proxy: 101, version: 10}
+				p.input.seats[2] = s2
+				reentered := false
+				h.onRegionAt = func(float32, float32) platform.WindowRegion {
+					if reentered {
+						return platform.WindowRegionClient
+					}
+					reentered = true
+					if mode == "other_seat_caption" {
+						s2.setCaptionGrab(w, 0)
+					} else {
+						s1.touchEvent(0, []uintptr{1, 10, 5, 1, fixed(10), fixed(10)})
+						s1.touchEvent(3, nil)
+					}
+					return platform.WindowRegionClient
+				}
+				s1.pointerEvent(3, []uintptr{10, 20, 0x110, 1})
+				if s1.ignoredButtons&platform.PointerButtonsPrimary == 0 || s1.pressedButtons != 0 {
+					t.Fatalf("%s: expected ignored primary down, got ignored=%#x pressed=%#x", mode, s1.ignoredButtons, s1.pressedButtons)
+				}
+				if mode == "other_seat_caption" {
+					s2.releaseCaptionGrab(w, 0)
+				} else {
+					s1.touchEvent(1, []uintptr{2, 25, 1})
+					s1.touchEvent(3, nil)
+				}
+				h.pointers = nil
+				s1.pointerEvent(3, []uintptr{11, 30, 0x110, 0})
+				if len(h.pointers) != 0 || s1.ignoredButtons != 0 {
+					t.Fatalf("%s: expected suppressed orphan up, got ptrs=%+v ignored=%#x", mode, h.pointers, s1.ignoredButtons)
+				}
+			})
+		}
+	})
+
+	t.Run("has_direct_ignored_buttons_and_duplicate_down_and_secondary_release", func(t *testing.T) {
+		h := &directTestHandler{}
+		w := &window{handler: h, options: platform.WindowOptions{Resizable: true}, width: 200, height: 150, current: wlConfigureState{csd: true}}
+		_, s := newDirectTestPlatform(map[uintptr]*window{5: w})
+		s.pointed = w
+
+		// TouchDown -> MouseDown -> TouchUp -> MouseUp emits no orphan PointerUp.
+		s.touchEvent(0, []uintptr{1, 10, 5, 1, fixed(10), fixed(10)})
+		s.touchEvent(3, nil)
+		s.pointerEvent(3, []uintptr{2, 11, 0x110, 1})
+		s.touchEvent(1, []uintptr{3, 12, 1})
+		s.touchEvent(3, nil)
+		h.pointers = nil
+		s.pointerEvent(3, []uintptr{4, 13, 0x110, 0})
+		if len(h.pointers) != 0 || s.ignoredButtons != 0 {
+			t.Fatalf("TouchDown/MouseDown/TouchUp/MouseUp leaked: ptrs=%+v ignored=%#x", h.pointers, s.ignoredButtons)
+		}
+
+		// TouchDown -> MouseDown -> MouseUp -> TouchUp clears ignoredButtons cleanly.
+		s.touchEvent(0, []uintptr{5, 20, 5, 2, fixed(10), fixed(10)})
+		s.touchEvent(3, nil)
+		s.pointerEvent(3, []uintptr{6, 21, 0x110, 1})
+		s.pointerEvent(3, []uintptr{7, 22, 0x110, 0})
+		if s.ignoredButtons != 0 {
+			t.Fatalf("MouseUp under direct contact left ignoredButtons=%#x", s.ignoredButtons)
+		}
+		s.touchEvent(1, []uintptr{8, 23, 2})
+		s.touchEvent(3, nil)
+
+		// MouseDown(Secondary) -> TouchDown -> duplicate MouseDown(Secondary) -> MouseUp(Secondary) releases pressSeat.
+		h.pointers = nil
+		s.pointerEvent(3, []uintptr{10, 30, 0x111, 1})
+		if w.pressSeat != s.proxy || w.pressPointerID != 0 {
+			t.Fatalf("secondary down did not record pressSeat: seat=%d ptr=%d", w.pressSeat, w.pressPointerID)
+		}
+		s.touchEvent(0, []uintptr{11, 31, 5, 3, fixed(10), fixed(10)})
+		s.touchEvent(3, nil)
+		s.pointerEvent(3, []uintptr{12, 32, 0x111, 1}) // duplicate down while held
+		if s.ignoredButtons&platform.PointerButtonsSecondary != 0 {
+			t.Fatalf("duplicate held down polluted ignoredButtons: %#x", s.ignoredButtons)
+		}
+		h.pointers = nil
+		s.pointerEvent(3, []uintptr{13, 33, 0x111, 0})
+		if w.pressSeat != 0 || s.pressedButtons != 0 || len(h.pointers) != 1 || h.pointers[0].Phase != platform.PointerUp {
+			t.Fatalf("secondary release under direct contact failed: seat=%d pressed=%#x ptrs=%+v", w.pressSeat, s.pressedButtons, h.pointers)
+		}
+	})
+
+	t.Run("hide_discards_direct_pending_motion_and_preserves_other_window_seat", func(t *testing.T) {
+		h1, h2 := &directTestHandler{}, &directTestHandler{}
+		w1 := &window{handler: h1, width: 200, height: 150}
+		w2 := &window{handler: h2, width: 200, height: 150}
+		p, s1 := newDirectTestPlatform(map[uintptr]*window{5: w1, 6: w2})
+		s2 := &inputSeat{input: p.input, proxy: 101, version: 10}
+		p.input.seats[2] = s2
+		s1.pointed = w1
+
+		// Hide clears pendingMotion pointing directly at w1 even with no direct contact.
+		p.input.pendingMotion = pendingPointerMotion{seat: s1, window: w1, x: 40, y: 50, valid: true}
+		w1.Hide()
+		p.input.flushPendingMotion(false)
+		if p.input.pendingMotion.valid || len(h1.pointers) != 0 {
+			t.Fatalf("hide leaked direct pendingMotion: valid=%v ptrs=%+v", p.input.pendingMotion.valid, h1.pointers)
+		}
+
+		// Positive isolation: s2 has direct contact on w1, s1 has pendingMotion targeting w2 -> w1.Hide keeps s1's motion.
+		w1.Activate()
+		s2.touchEvent(0, []uintptr{1, 10, 5, 1, fixed(10), fixed(10)})
+		s2.touchEvent(3, nil)
+		s1.pointed = w2
+		p.input.pendingMotion = pendingPointerMotion{seat: s1, window: w2, x: 60, y: 70, valid: true}
+		w1.Hide()
+		if !p.input.pendingMotion.valid || p.input.pendingMotion.window != w2 {
+			t.Fatalf("hide wrongly cleared unrelated seat pendingMotion: %+v", p.input.pendingMotion)
+		}
+	})
+
+	t.Run("close_clears_press_owner_with_and_without_input", func(t *testing.T) {
+		var moveCalls int
+		h := &r1CloseTestHandler{}
+		h.region = platform.WindowRegionMove
+		w := &window{handler: h, options: platform.WindowOptions{Resizable: true}, top: 77, width: 200, height: 150, current: wlConfigureState{csd: true}}
+		p, s := newDirectTestPlatform(map[uintptr]*window{5: w})
+		origMarshal := p.client.marshal
+		p.client.marshal = func(proxy uintptr, op uint32, iface *wlInterface, ver, flags uint32, args *uintptr) uintptr {
+			if proxy == w.top && op == 5 {
+				moveCalls++
+			}
+			return origMarshal(proxy, op, iface, ver, flags, args)
+		}
+		s.touchEvent(0, []uintptr{1, 10, 5, 1, fixed(50), fixed(12)})
+		s.touchEvent(3, nil)
+		if w.pressSeat != s.proxy || w.pressPointerID <= 0 {
+			t.Fatalf("expected touch pressSeat before close: seat=%d ptr=%d", w.pressSeat, w.pressPointerID)
+		}
+		h.onClosed = func() {
+			if w.pressSeat != 0 || w.pressPointerID != 0 || w.pressSerial != 0 {
+				t.Fatalf("Closed saw stale press owner: seat=%d ptr=%d serial=%d", w.pressSeat, w.pressPointerID, w.pressSerial)
+			}
+			w.BeginMove()
+		}
+		w.Close()
+		if moveCalls != 0 {
+			t.Fatalf("BeginMove sent xdg_toplevel.move after Close: %d", moveCalls)
+		}
+
+		// Minimal platform with p.input == nil still clears press owner fields.
+		w2 := &window{p: &Platform{}, handler: &r1CloseTestHandler{}, pressSeat: 9, pressPointerID: 4, pressSerial: 12}
+		w2.Close()
+		if w2.pressSeat != 0 || w2.pressPointerID != 0 || w2.pressSerial != 0 {
+			t.Fatalf("Close with nil input left press owner: seat=%d ptr=%d serial=%d", w2.pressSeat, w2.pressPointerID, w2.pressSerial)
+		}
+	})
+}

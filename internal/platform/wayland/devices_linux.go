@@ -121,10 +121,6 @@ func (s *inputSeat) cancelDirectForWindow(w *window) {
 	if s == nil || s.input == nil || w == nil {
 		return
 	}
-	if pm := s.input.pendingMotion; pm.valid && pm.seat == s && s.hasDirectContactOn(w) {
-		s.xPos, s.yPos = pm.x, pm.y
-		s.input.discardPendingMotion()
-	}
 	var touchStack [inlineTouchCancelCap]wlTouchContact
 	retired := s.detachTouchContacts(func(c *wlTouchContact) bool { return c.window == w }, touchStack[:0])
 	tabletPlans := s.detachTabletsForWindow(w)

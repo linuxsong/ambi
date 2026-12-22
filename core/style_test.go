@@ -122,30 +122,56 @@ func TestStyleBuilderStatesAndGuards(t *testing.T) {
 		t.Fatal("clearing after Build mutated previously built Style")
 	}
 
-	// 2. Re-entrant clearing of the same slot before outer callback finishes clearing it must not nil-deref.
-	reClear := NewStyle().HoverFunc(func(s *StyleBuilder) { s.Mono() })
-	reClear.HoverFunc(func(s *StyleBuilder) {
-		reClear.HoverFunc(func(inner *StyleBuilder) {
-			inner.FontFamily(FontFamily{})
+	// 2. Re-entrant access to parent StyleBuilder during *Func is forbidden;
+	//    recovering inside the callback keeps flagEditingState set until return.
+	reParent := NewStyle().HoverFunc(func(s *StyleBuilder) { s.Background(RGB(0x010203)) })
+	reParent.HoverFunc(func(s *StyleBuilder) {
+		expectPanic("re-entrant parent HoverFunc", func() {
+			reParent.HoverFunc(func(inner *StyleBuilder) { inner.Padding(2) })
 		})
-		s.FontFamily(FontFamily{})
+		// After recovering once inside the callback, parent must still be locked.
+		expectPanic("re-entrant parent Padding after recover", func() { reParent.Padding(4) })
+		expectPanic("re-entrant parent Hover", func() { reParent.Hover(s1) })
+		expectPanic("re-entrant parent Apply", func() { reParent.Apply(s2) })
+		expectPanic("re-entrant parent Build", func() { _ = reParent.Build() })
+		s.TextColor(ColorAccent)
 	})
-	if !reClear.Build().IsZero() {
-		t.Fatal("expected re-entrant slot clear to yield zero Style{}")
+	reParentBuilt := reParent.Build()
+	if reParentBuilt.spec.states.hover.resolveBg(nil) != RGB(0x010203).Resolve(nil) ||
+		reParentBuilt.spec.states.hover.resolveTextColor(LightTheme()) != ColorAccent.Resolve(LightTheme()) ||
+		reParentBuilt.spec.core.set[0]&sPadding != 0 {
+		t.Fatalf("unexpected state after guarded callback: %+v", reParentBuilt.spec.states.hover)
 	}
 
-	// 3. Re-entrant Build inside HoverFunc must not be mutated when outer callback commits.
-	reBuild := NewStyle().HoverFunc(func(s *StyleBuilder) { s.Background(RGB(0x010203)) })
-	var snap Style
-	reBuild.HoverFunc(func(s *StyleBuilder) {
-		snap = reBuild.Build()
+	// 3. Partial write to sub followed by panic (recovered outside) must discard
+	//    the partial write, preserve prior snapshots, and reset flagEditingState.
+	snap := reParent.Build()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic to propagate from HoverFunc")
+			}
+		}()
+		reParent.HoverFunc(func(s *StyleBuilder) {
+			s.Background(RGB(0xdeadbe))
+			reParent.Padding(8) // triggers re-entrant panic mid-callback
+		})
+	}()
+	afterPanic := reParent.Build()
+	if afterPanic.spec != snap.spec ||
+		afterPanic.spec.states.hover.resolveBg(nil) != RGB(0x010203).Resolve(nil) ||
+		snap.spec.states.hover.resolveBg(nil) != RGB(0x010203).Resolve(nil) {
+		t.Fatal("partial write leaked or snapshot mutated after recovered panic")
+	}
+	// Parent builder must be usable again after outer recover.
+	resumed := reParent.Padding(10).HoverFunc(func(s *StyleBuilder) {
 		s.Background(RGB(0x040506))
-	})
-	after := reBuild.Build()
-	if snap.spec == after.spec ||
-		snap.spec.states.hover.resolveBg(nil) != RGB(0x010203).Resolve(nil) ||
-		after.spec.states.hover.resolveBg(nil) != RGB(0x040506).Resolve(nil) {
-		t.Fatal("outer commit mutated re-entrantly built Style")
+	}).Build()
+	if resumed.spec.core.padding[0] != 10 ||
+		resumed.spec.states.hover.resolveBg(nil) != RGB(0x040506).Resolve(nil) ||
+		snap.spec.core.padding[0] != 0 ||
+		snap.spec.states.hover.resolveBg(nil) != RGB(0x010203).Resolve(nil) {
+		t.Fatal("parent builder did not recover cleanly or mutated prior snapshot")
 	}
 
 	// 4. sub.Apply(Style{}) must not trigger COW or clone spec.
@@ -636,6 +662,13 @@ func TestEasingAndGridErrorBranches(t *testing.T) {
 	}
 	if bad := TrackRepeat(1, many...); bad.errMsg() != "" {
 		t.Fatalf("repeat of 10 valid fixed tracks failed: %s", bad.errMsg())
+	}
+	// subStack boundary: cap = gridTrackInlineCap (8) and cap+1 (9).
+	if list := buildGridTemplateTracks("GridColumns", []GridTrack{TrackRepeat(1, many[:gridTrackInlineCap]...)}); list.Error() != "" || list.IsEmpty() {
+		t.Fatalf("repeat of %d tracks failed: err=%q empty=%v", gridTrackInlineCap, list.Error(), list.IsEmpty())
+	}
+	if list := buildGridTemplateTracks("GridColumns", []GridTrack{TrackRepeat(1, many[:gridTrackInlineCap+1]...)}); list.Error() != "" || list.IsEmpty() {
+		t.Fatalf("repeat of %d tracks failed: err=%q empty=%v", gridTrackInlineCap+1, list.Error(), list.IsEmpty())
 	}
 }
 

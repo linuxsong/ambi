@@ -76,10 +76,11 @@ var (
 type builderFlags uint8
 
 const (
-	flagBuilt      builderFlags = 1 << iota // spec already handed to Build(); further mutation COW-clones spec
-	flagInState                             // inside *Func callback: forbids Build, state methods, Apply(withStates)
-	flagSealed                              // *Func callback returned: any further call panics immediately
-	flagCopyActive                          // sub.active aliases an existing state slot; first write clones it
+	flagBuilt        builderFlags = 1 << iota // spec already handed to Build(); further mutation COW-clones spec
+	flagInState                               // inside *Func callback: forbids Build, state methods, Apply(withStates)
+	flagSealed                                // *Func callback returned: any further call panics immediately
+	flagCopyActive                            // sub.active aliases an existing state slot; first write clones it
+	flagEditingState                          // parent builder has an active *Func callback: forbids re-entrant calls
 )
 
 type stateSlotKind uint8
@@ -134,17 +135,24 @@ func StyleWhen(cond bool, style Style) Style {
 	return style
 }
 
-func (b *StyleBuilder) checkNotSealed() {
+func (b *StyleBuilder) checkUsable() {
 	if b == nil {
 		panic("core: StyleBuilder is nil")
 	}
-	if b.flags&flagSealed != 0 {
-		panic("core: StyleBuilder used after state callback returned")
+	if b.flags&(flagSealed|flagEditingState) != 0 {
+		b.panicUnavailable()
 	}
 }
 
+func (b *StyleBuilder) panicUnavailable() {
+	if b.flags&flagSealed != 0 {
+		panic("core: StyleBuilder used after state callback returned")
+	}
+	panic("core: parent StyleBuilder cannot be used while state callback is active")
+}
+
 func (b *StyleBuilder) checkCanMutateState(op string) {
-	b.checkNotSealed()
+	b.checkUsable()
 	if b.flags&flagInState != 0 {
 		panic("core: " + op + " is forbidden inside state style callback")
 	}
@@ -163,7 +171,7 @@ func (b *StyleBuilder) cloneSpecIfBuilt() {
 }
 
 func (b *StyleBuilder) ensureWritable() *resolvedStyle {
-	b.checkNotSealed()
+	b.checkUsable()
 	if b.flags&flagInState != 0 {
 		if b.active == nil {
 			b.active = &resolvedStyle{}
@@ -214,7 +222,7 @@ func (b *StyleBuilder) Build() Style {
 // Apply merges styles left-to-right onto b.
 // Inside a *Func state callback, applying a Style that carries interaction states panics.
 func (b *StyleBuilder) Apply(styles ...Style) *StyleBuilder {
-	b.checkNotSealed()
+	b.checkUsable()
 	for _, st := range styles {
 		if st.spec == nil {
 			continue
@@ -275,7 +283,9 @@ func (b *StyleBuilder) applyStateFunc(op string, kind stateSlotKind, fn func(*St
 			sub.flags |= flagCopyActive
 		}
 	}
+	b.flags |= flagEditingState
 	defer func() {
+		b.flags &^= flagEditingState
 		sub.flags |= flagSealed
 		sub.active = nil
 	}()

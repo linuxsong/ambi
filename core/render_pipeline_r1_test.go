@@ -76,29 +76,66 @@ func TestR1CleanAncestorPassThrough(t *testing.T) {
 	})
 }
 
-func TestR1NewChildBubblesSubDirtyStyleAfterAttach(t *testing.T) {
-	_, tree, pipe := newTestPipeline()
-	show := NewState(false)
-	rootEl := Column(
-		Func(func(cx *Cx) Element {
-			if !show.Get(cx) {
-				return Div()
-			}
-			return Column(
-				Div(),
-				Text("new"),
-				Mount(func(*InitContext) *sampleThemeComp { return &sampleThemeComp{} }),
-				Func(func(*Cx) Element { return Div() }),
-			)
-		}),
-	)
-	pipe.runSyncFrame(rootEl, 200, 100, 1)
+type nilBodyComp struct{}
 
-	show.Set(true)
-	// Run Phase 1 alone to inspect bubbled dirty flags before Phase 2 clears them.
-	tree.runRoot(rootEl, false)
-	if tree.rootNode().dirty&subDirtyStyle == 0 {
-		t.Fatalf("root dirty = %#x, expected subDirtyStyle after attaching new children", tree.rootNode().dirty)
+func (*nilBodyComp) Build(*Cx) Element { return nil }
+
+func TestR1NewChildBubblesSubDirtyStyleAfterAttach(t *testing.T) {
+	cases := []struct {
+		name  string
+		kind  nodeKind
+		build func() Element
+	}{
+		{
+			name:  "Div",
+			kind:  kindDiv,
+			build: func() Element { return Div() },
+		},
+		{
+			name:  "Component",
+			kind:  kindComponent,
+			build: func() Element { return Mount(func(*InitContext) *nilBodyComp { return &nilBodyComp{} }) },
+		},
+		{
+			name:  "Func",
+			kind:  kindFunc,
+			build: func() Element { return Func(func(*Cx) Element { return nil }) },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, tree, pipe := newTestPipeline()
+			show := NewState(false)
+			rootEl := Div(
+				Func(func(cx *Cx) Element {
+					if !show.Get(cx) {
+						return nil
+					}
+					return tc.build()
+				}),
+			).Private()
+			pipe.runSyncFrame(rootEl, 200, 100, 1)
+			if got := tree.rootNode().dirty &^ dirtySemantics; got != 0 {
+				t.Fatalf("root dirty (excluding dirtySemantics) after frame 1 = %#x, want 0", got)
+			}
+
+			show.Set(true)
+			// Run Phase 1 alone to assert the newly attached node bubbles subDirtyStyle to the root.
+			tree.runRoot(rootEl, false)
+			if tree.rootNode().dirty&subDirtyStyle == 0 {
+				t.Fatalf("root dirty = %#x, expected subDirtyStyle after attaching %s", tree.rootNode().dirty, tc.name)
+			}
+
+			pipe.runSyncFrame(rootEl, 200, 100, 1)
+			child := tree.rootNode().children[0].children[0]
+			if child.kind != tc.kind {
+				t.Fatalf("attached child kind = %v, want %v", child.kind, tc.kind)
+			}
+			if child.flags&flagPrivate == 0 {
+				t.Fatalf("newly attached %s did not inherit flagPrivate in Phase 2 (flags=%#x)", tc.name, child.flags)
+			}
+		})
 	}
 }
 
@@ -140,10 +177,50 @@ func TestR1StyleResolveConvergence(t *testing.T) {
 
 	t.Run("first PaintBindings TextColor emits inhTextColor to clean child", func(t *testing.T) {
 		app, tree, pipe := newTestPipeline()
+		attach := NewState(false)
 		col := NewState(RGB(0xaa33cc))
-		rootEl := Div(Text("kid")).Paint(PaintBindings{TextColor: col})
+		rootEl := Func(func(cx *Cx) Element {
+			d := Div(Text("kid"))
+			if attach.Get(cx) {
+				d = d.Paint(PaintBindings{TextColor: col})
+			}
+			return d
+		})
 		pipe.runSyncFrame(rootEl, 200, 100, 1)
-		leaf := tree.rootNode().children[0]
+		parent := tree.rootNode().children[0]
+		leaf := parent.children[0]
+		if parent.hasResolvedDynStyle() {
+			t.Fatal("parent must not have resolved dynStyle before PaintBindings is attached")
+		}
+		if got := leaf.dirty &^ dirtySemantics; got != 0 {
+			t.Fatalf("leaf dirty (excluding dirtySemantics) after frame 1 = %#x, want 0", got)
+		}
+		if leaf.inhDirtyMask() != 0 {
+			t.Fatalf("leaf inhDirtyMask after frame 1 = %#x, want 0", leaf.inhDirtyMask())
+		}
+		if leaf.cold.text.color != ColorText.Resolve(app.Theme()) {
+			t.Fatalf("initial leaf text color = %+v, want default %+v", leaf.cold.text.color, ColorText.Resolve(app.Theme()))
+		}
+
+		attach.Set(true)
+		tree.runRoot(rootEl, false)
+		if tree.rootNode().children[0] != parent || parent.children[0] != leaf {
+			t.Fatal("expected parent and leaf RenderNode instances to be reused across attach")
+		}
+		if parent.dirty&subDirtyStyle != 0 {
+			t.Fatalf("parent unexpectedly has subDirtyStyle before Phase 2: %#x", parent.dirty)
+		}
+		if leaf.dirty&(dirtyStyle|subDirtyStyle) != 0 {
+			t.Fatalf("leaf unexpectedly has style dirty flags before Phase 2: %#x", leaf.dirty)
+		}
+		if leaf.inhDirtyMask() != 0 {
+			t.Fatalf("leaf unexpectedly has inhDirtyMask before Phase 2: %#x", leaf.inhDirtyMask())
+		}
+		if parent.hasResolvedDynStyle() {
+			t.Fatal("parent must enter dynamic path with no cached resolved dynStyle")
+		}
+
+		pipe.runSyncFrame(rootEl, 200, 100, 1)
 		want := RGB(0xaa33cc).Resolve(app.Theme())
 		if leaf.cold.text.color != want {
 			t.Fatalf("clean Text child color = %+v, want %+v", leaf.cold.text.color, want)

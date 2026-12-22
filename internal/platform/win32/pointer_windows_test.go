@@ -190,14 +190,73 @@ func TestWin32PointerTerminalDeliveryAndNCCaptureHandoff(t *testing.T) {
 		t.Fatalf("HidePanel cancel events = %+v", hPanel.pointers)
 	}
 
+	const waActive uintptr = 1
+
 	hDeact := &win32PointerSpyHandler{}
-	wDeact := &window{p: p, h: hDeact, ready: true}
+	hostDeact := &webHost{webAltTap: true}
+	wDeact := &window{
+		p:            p,
+		h:            hDeact,
+		hwnd:         0x1234,
+		ready:        true,
+		focused:      true,
+		webHosts:     map[string]*webHost{"a": hostDeact},
+		webFocused:   hostDeact,
+		webMenuFocus: menuWebFocusBorrowed,
+		webMenuReq:   webMenuRequest{seq: 1, host: hostDeact},
+		webKeys:      map[uint32]webKey{1: {name: "a"}},
+		webTabUp:     true,
+	}
 	seedActiveTouch(wDeact, 12)
 	if !wDeact.handleActivate(waInactive, 0) {
-		t.Fatal("handleActivate unexpectedly closed window")
+		t.Fatal("handleActivate unexpectedly returned false")
 	}
 	if len(hDeact.pointers) != 2 || hDeact.pointers[0].Phase != platform.PointerCancel || hDeact.pointers[1].Phase != platform.PointerLeave {
 		t.Fatalf("WA_INACTIVE cancel events = %+v", hDeact.pointers)
+	}
+	if wDeact.focused || len(hDeact.focus) != 1 || hDeact.focus[0] ||
+		wDeact.webMenuFocus != menuWebFocusIdle || wDeact.webMenuReq.seq != 0 ||
+		hostDeact.webAltTap || wDeact.webKeys != nil || wDeact.webTabUp {
+		t.Fatalf("WA_INACTIVE did not finish webActivation(false): focused=%v focus=%v menuFocus=%v seq=%d altTap=%v keys=%v tabUp=%v",
+			wDeact.focused, hDeact.focus, wDeact.webMenuFocus, wDeact.webMenuReq.seq, hostDeact.webAltTap, wDeact.webKeys, wDeact.webTabUp)
+	}
+
+	// Reentrant WA_ACTIVE during cancel must suppress the stale outer webActivation(false).
+	pReAct := &plat{windows: make(map[uintptr]*window)}
+	hReAct := &win32PointerSpyHandler{}
+	hostReAct := &webHost{webAltTap: true}
+	wReAct := &window{
+		p:            pReAct,
+		h:            hReAct,
+		hwnd:         0x1234,
+		ready:        true,
+		focused:      true,
+		webHosts:     map[string]*webHost{"a": hostReAct},
+		webFocused:   hostReAct,
+		webMenuFocus: menuWebFocusBorrowed,
+		webMenuReq:   webMenuRequest{seq: 1, host: hostReAct},
+		webKeys:      map[uint32]webKey{1: {name: "a"}},
+		webTabUp:     true,
+	}
+	hReAct.onPointer = func(e platform.PointerEvent) {
+		if e.Phase == platform.PointerCancel {
+			if !wReAct.handleActivate(waActive, 0) {
+				t.Error("reentrant WA_ACTIVE handleActivate returned false")
+			}
+		}
+	}
+	seedActiveTouch(wReAct, 13)
+	if wReAct.handleActivate(waInactive, 0) {
+		t.Fatal("stale WA_INACTIVE handleActivate should return false after reentrant WA_ACTIVE")
+	}
+	if len(hReAct.pointers) != 2 || hReAct.pointers[0].Phase != platform.PointerCancel || hReAct.pointers[1].Phase != platform.PointerLeave {
+		t.Fatalf("reentrant WA_ACTIVE cancel events = %+v", hReAct.pointers)
+	}
+	if len(pReAct.queue) != 1 || !wReAct.focused || len(hReAct.focus) != 0 ||
+		wReAct.webMenuFocus != menuWebFocusBorrowed || wReAct.webMenuReq.seq != 1 ||
+		!hostReAct.webAltTap || len(wReAct.webKeys) != 1 || !wReAct.webTabUp {
+		t.Fatalf("stale webActivation(false) cleared reactivated state: queue=%d focused=%v focus=%v menuFocus=%v seq=%d altTap=%v keys=%v tabUp=%v",
+			len(pReAct.queue), wReAct.focused, hReAct.focus, wReAct.webMenuFocus, wReAct.webMenuReq.seq, hostReAct.webAltTap, wReAct.webKeys, wReAct.webTabUp)
 	}
 
 	// Chorded pen step dispatch aborts step 2 when step 1 hides the window.
@@ -237,21 +296,35 @@ func TestWin32PointerTerminalDeliveryAndNCCaptureHandoff(t *testing.T) {
 		t.Fatalf("dispatchPenSteps should abort via penStepIndex when unblocked state changes: %+v", hMutate.pointers)
 	}
 
-	// WM_CANCELMODE clears altTap, cancels active pointers, and returns 0 when callback closes window.
+	// WM_CANCELMODE without closing clears altTap and delivers [Cancel, Leave].
+	hCancelOpen := &win32PointerSpyHandler{}
+	wCancelOpen := &window{p: p, h: hCancelOpen, ready: true, altTap: true}
+	seedActiveTouch(wCancelOpen, 30)
+	resOpen := wCancelOpen.handle(wmCancelMode, 0, 0)
+	if resOpen != 0 || wCancelOpen.altTap || wCancelOpen.closed || len(hCancelOpen.pointers) != 2 ||
+		hCancelOpen.pointers[0].Phase != platform.PointerCancel || hCancelOpen.pointers[1].Phase != platform.PointerLeave ||
+		len(wCancelOpen.pointers.entries) != 0 {
+		t.Fatalf("wmCancelMode open result: res=%d altTap=%v closed=%v events=%+v active=%d",
+			resOpen, wCancelOpen.altTap, wCancelOpen.closed, hCancelOpen.pointers, len(wCancelOpen.pointers.entries))
+	}
+
+	// WM_CANCELMODE whose cancel callback closes the window stops before Leave and returns 0.
 	_ = withStubDestroyWindow(t)
-	hCancel := &win32PointerSpyHandler{}
-	var wCancel *window
-	hCancel.onPointer = func(e platform.PointerEvent) {
+	hCancelClose := &win32PointerSpyHandler{}
+	var wCancelClose *window
+	hCancelClose.onPointer = func(e platform.PointerEvent) {
 		if e.Phase == platform.PointerCancel {
-			wCancel.Close()
+			wCancelClose.Close()
 		}
 	}
-	wCancel = &window{p: p, h: hCancel, ready: true, altTap: true}
-	seedActiveTouch(wCancel, 30)
-	res := wCancel.handle(wmCancelMode, 0, 0)
-	if res != 0 || wCancel.altTap || !wCancel.closed || len(hCancel.pointers) != 2 ||
-		hCancel.pointers[0].Phase != platform.PointerCancel || hCancel.pointers[1].Phase != platform.PointerLeave {
-		t.Fatalf("wmCancelMode result: res=%d altTap=%v closed=%v events=%+v", res, wCancel.altTap, wCancel.closed, hCancel.pointers)
+	wCancelClose = &window{p: p, h: hCancelClose, ready: true, altTap: true}
+	seedActiveTouch(wCancelClose, 31)
+	resClose := wCancelClose.handle(wmCancelMode, 0, 0)
+	if resClose != 0 || wCancelClose.altTap || !wCancelClose.closed || hCancelClose.closedCount != 1 ||
+		len(hCancelClose.pointers) != 1 || hCancelClose.pointers[0].Phase != platform.PointerCancel ||
+		len(wCancelClose.pointers.entries) != 0 {
+		t.Fatalf("wmCancelMode close result: res=%d altTap=%v closed=%v closedCount=%d events=%+v active=%d",
+			resClose, wCancelClose.altTap, wCancelClose.closed, hCancelClose.closedCount, hCancelClose.pointers, len(wCancelClose.pointers.entries))
 	}
 
 	// handoffNCPointer returns (0, true) when Leave callback closes the window or clears ncCapture.

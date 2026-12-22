@@ -71,6 +71,7 @@ type window struct {
 	restoringAncestors bool
 	inSizeMove         bool // in the system's move/resize loop
 	inFrame            bool
+	activateGen        uint32
 
 	frameCadence
 	cursor platform.Cursor
@@ -1023,6 +1024,8 @@ func windowFromPoint(pt point) uintptr {
 }
 
 func (w *window) handleActivate(wParam, lParam uintptr) bool {
+	w.activateGen++
+	gen := w.activateGen
 	active := wParam&0xffff != waInactive
 	if w.panel != nil {
 		if active {
@@ -1033,15 +1036,12 @@ func (w *window) handleActivate(wParam, lParam uintptr) bool {
 	}
 	if !active && len(w.pointers.entries) > 0 {
 		w.cancelAllPointers(false)
-		if w.closed {
+		if w.closed || w.activateGen != gen {
 			return false
-		}
-		if w.hwnd != 0 && call(procGetActiveWindow) == w.hwnd {
-			return true
 		}
 	}
 	w.webActivation(active)
-	return !w.closed
+	return !w.closed && w.activateGen == gen
 }
 
 func (w *window) buttonDown(b platform.PointerButton, pt point, nonClient bool) {

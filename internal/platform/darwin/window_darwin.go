@@ -699,6 +699,9 @@ func (w *window) Close() {
 		if w.app == nil || !w.app.running || w.app.shuttingDown {
 			// Run teardown before endSheet so any synchronous completionHandler sees w.closed == true.
 			w.teardown()
+			if w.app.ffiTripped() {
+				return
+			}
 			if !w.destroyed && w.nsWindow != 0 {
 				withPool(func() {
 					send(w.nsWindow, "orderOut:", objc.ID(0))

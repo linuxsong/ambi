@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -562,22 +564,31 @@ func TestFFIFailFastDarwinBatchAndTeardownShortCircuit(t *testing.T) {
 	}
 }
 
+var (
+	releaseTripSpyOnce  sync.Once
+	releaseTripSpyClass objc.Class
+	releaseTripSpyErr   error
+	releaseTripSpyCalls atomic.Int32
+)
+
 func TestFFIFailFastDarwinReclaimReleasesShortCircuit(t *testing.T) {
 	if err := loadRuntime(); err != nil {
 		t.Fatalf("loadRuntime: %v", err)
 	}
-	var releaseCalls int
-	cls, err := registerClassGuarded("AmbiTestReleaseTripSpy", objc.GetClass("NSObject"), nil, []objc.MethodDef{
-		{Cmd: sel("release"), Fn: func(objc.ID, objc.SEL) {
-			releaseCalls++
-			panic("release-boom")
-		}},
+	releaseTripSpyOnce.Do(func() {
+		releaseTripSpyClass, releaseTripSpyErr = registerClassGuarded("AmbiTestReleaseTripSpy", objc.GetClass("NSObject"), nil, []objc.MethodDef{
+			{Cmd: sel("release"), Fn: func(objc.ID, objc.SEL) {
+				releaseTripSpyCalls.Add(1)
+				panic("release-boom")
+			}},
+		})
 	})
-	if err != nil {
-		t.Fatalf("registerClassGuarded: %v", err)
+	if releaseTripSpyErr != nil {
+		t.Fatalf("registerClassGuarded: %v", releaseTripSpyErr)
 	}
-	obj1 := send(objc.ID(cls), "new")
-	obj2 := send(objc.ID(cls), "new")
+	releaseTripSpyCalls.Store(0)
+	obj1 := send(objc.ID(releaseTripSpyClass), "new")
+	obj2 := send(objc.ID(releaseTripSpyClass), "new")
 
 	a := &app{pendingReleases: []objc.ID{obj1, obj2}}
 	g := platform.NewFFIGuard(nil)
@@ -587,7 +598,7 @@ func TestFFIFailFastDarwinReclaimReleasesShortCircuit(t *testing.T) {
 	defer platform.EndActiveFFIGuard(g)
 
 	a.reclaimPendingDestroys()
-	if releaseCalls != 1 || !g.Tripped() || g.Fatal().Value != "release-boom" {
-		t.Fatalf("reclaimPendingDestroys releaseCalls=%d fatal=%#v, want 1/release-boom", releaseCalls, g.Fatal())
+	if got := releaseTripSpyCalls.Load(); got != 1 || !g.Tripped() || g.Fatal().Value != "release-boom" {
+		t.Fatalf("reclaimPendingDestroys releaseCalls=%d fatal=%#v, want 1/release-boom", got, g.Fatal())
 	}
 }

@@ -302,16 +302,27 @@ func TestFFIGuardLateCatchWaitedByRethrowWithoutPanic(t *testing.T) {
 		}()
 		g.RethrowIfFatal()
 	}()
+	disarmDone := make(chan struct{})
+	go func() {
+		g.DisarmWatchdog()
+		if !lateFinished.Load() {
+			t.Error("DisarmWatchdog returned before late Catch finished exiting")
+		}
+		close(disarmDone)
+	}()
 
 	time.Sleep(20 * time.Millisecond)
 	select {
 	case <-rethrowDone:
 		t.Fatal("RethrowIfFatal returned before late Catch completed")
+	case <-disarmDone:
+		t.Fatal("DisarmWatchdog returned before late Catch completed")
 	default:
 	}
 
 	close(releaseWrite)
 	<-rethrowDone
+	<-disarmDone
 	<-catchDone
 
 	if !lateFinished.Load() {

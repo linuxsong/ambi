@@ -96,10 +96,10 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "darwin: %s=%q, want %q, %q or unset\n", guiTestScopeEnv, guiTestScope, guiTestScopeHidden, guiTestScopeVisible)
 		os.Exit(1)
 	}
-	// The existing native GUI suite covers the built-in backend. AccessKit
-	// tests remove this opt-out to exercise the library through the default.
-	if err := os.Setenv("AMBI_ACCESSKIT", "0"); err != nil {
-		fmt.Fprintln(os.Stderr, "darwin: selecting native GUI tests:", err)
+	// The existing native GUI suite covers the default built-in backend.
+	// Unset AMBI_ACCESSKIT so outer shells cannot leak opt-in state into it.
+	if err := os.Unsetenv("AMBI_ACCESSKIT"); err != nil {
+		fmt.Fprintln(os.Stderr, "darwin: clearing AMBI_ACCESSKIT for native GUI tests:", err)
 		os.Exit(1)
 	}
 	p, err := New()

@@ -2693,10 +2693,10 @@ go run ./cmd/ambi-dependencies install                 # Installs & SHA-256-veri
 go run ./cmd/ambi-dependencies install -target all     # Install libs for all supported platforms before cross-bundling
 ```
 
-`cmd/ambi-bundle` compiles apps (`CGO_ENABLED=0`, cross-compilation supported) and verifies the SHA-256 checksums of bundled shared libraries and license/`VERSION` files against `internal/nativedeps`. Libraries default to `AMBI_WGPU_LIB`, `AMBI_ACCESSKIT_LIB`, or `third_party/<component>/<os>-<arch>/`, and can be passed explicitly via `-wgpu`, `-accesskit`, and `-webview2` (omit desktop accessibility bridge via `-without-accesskit` on macOS/Linux/Windows, or omit WebView2 on Windows via `-without-webview2`).
+`cmd/ambi-bundle` compiles apps (`CGO_ENABLED=0`, cross-compilation supported) and verifies the SHA-256 checksums of bundled shared libraries and license/`VERSION` files against `internal/nativedeps`. Libraries default to `AMBI_WGPU_LIB`, `AMBI_ACCESSKIT_LIB` (Linux/Windows), or `third_party/<component>/<os>-<arch>/`, and can be passed explicitly via `-wgpu`, `-accesskit`, and `-webview2` (macOS uses built-in `NSAccessibility` and omits `libaccesskit.dylib` unless `-accesskit` is passed; Linux/Windows can pass `-without-accesskit`, and Windows can pass `-without-webview2`).
 
 ```sh
-# macOS: dist/Todos.app (Contents/MacOS/todo, Contents/Frameworks/{libwgpu_native,libaccesskit}.dylib, Resources/{LICENSE,THIRD-PARTY-NOTICES.txt}, Info.plist), ad-hoc signed by default
+# macOS: dist/Todos.app (Contents/MacOS/todo, Contents/Frameworks/libwgpu_native.dylib, Resources/{LICENSE,THIRD-PARTY-NOTICES.txt}, Info.plist; pass -accesskit to include libaccesskit.dylib), ad-hoc signed by default
 go run ./cmd/ambi-bundle -name Todos -id com.example.todos -version 1.0.0 -icon todo.png ./examples/todo
 # Linux: dist/todo-1.0.0-linux-amd64.tar.gz (bin/ lib/{libwgpu_native,libaccesskit}.so share/); add -deb for dist/todo_1.0.0_amd64.deb
 go run ./cmd/ambi-bundle -target linux/amd64 -name Todos -id com.example.todos -version 1.0.0 -icon todo.png -deb ./examples/todo
@@ -2733,7 +2733,7 @@ ui.Run(ui.AppOptions{
 - Linux `amd64` and `arm64` both require glibc 2.28+ (wgpu-native baseline), a Vulkan loader (`libvulkan1`), and a working Vulkan driver. X11 requires `libx11-6`; native Wayland requires `libwayland-client0` and `libxkbcommon0`.
 - `linux/arm64` is a preview target verified in VMs (Ubuntu 24.04.5 LTS / Ubuntu 26.10 / Debian 13.7 across offscreen GPU, X11, native Wayland, and bundling), not yet verified on bare-metal arm64 hardware.
 - Monotonic build numbers and signing policy: `-build-number` spans your app's full lifetime and must increase monotonically across every release including stable versions (e.g., `1` for `0.1.0-alpha.1`, `2` for `0.1.0-alpha.2`, `4` for `0.1.0`) so platforms never treat a stable release as older than a pre-release. ambi never signs apps on your behalf or distributes pre-signed app binaries; developers own code signing and notarization.
-- macOS distribution (outside CI): `-sign "Developer ID Application: …"` signs bundled dylibs (`libwgpu_native.dylib`, `libaccesskit.dylib`) first, then the `.app` with hardened runtime and timestamps. Whenever `-sign` or `-build-number` changes, rerun `ambi-bundle` before creating the notarization archive. **Important: notarization tickets cannot be stapled to `.zip` files—after running `xcrun stapler staple` on the `.app`, re-package a fresh `.zip` or `.dmg` for distribution** rather than shipping the pre-notarization zip:
+- macOS distribution (outside CI): `-sign "Developer ID Application: …"` signs bundled dylibs (`libwgpu_native.dylib`, plus `libaccesskit.dylib` only when `-accesskit` is passed) first, then the `.app` with hardened runtime and timestamps. Whenever `-sign` or `-build-number` changes, rerun `ambi-bundle` before creating the notarization archive. **Important: notarization tickets cannot be stapled to `.zip` files—after running `xcrun stapler staple` on the `.app`, re-package a fresh `.zip` or `.dmg` for distribution** rather than shipping the pre-notarization zip:
 
 ```sh
 go run ./cmd/ambi-bundle -name Todos -id com.example.todos -version 0.1.0-alpha.1 -build-number 1 -sign "Developer ID Application: Your Name (TEAMID)" ./examples/todo

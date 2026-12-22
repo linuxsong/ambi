@@ -3,7 +3,11 @@
 package darwin
 
 import (
+	"bytes"
+	"log"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -14,14 +18,44 @@ func TestAccessKitMissingLibraryDegradesSafely(t *testing.T) {
 	if err := loadRuntime(); err != nil {
 		t.Fatalf("loadRuntime: %v", err)
 	}
-	useDefaultAccessibility(t)
-	t.Setenv("AMBI_ACCESSKIT_LIB", filepath.Join(t.TempDir(), "missing-libaccesskit.dylib"))
+	origLog := log.Writer()
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origLog) })
 
-	onAnyMain(t, func() {
-		if lib := loadWindowAccessKit(); lib != nil {
-			t.Errorf("loadWindowAccessKit() = %v, want nil when library is missing", lib)
-		}
-	})
+	missingLib := filepath.Join(t.TempDir(), "missing-libaccesskit.dylib")
+	t.Setenv("AMBI_ACCESSKIT", "1")
+	t.Setenv("AMBI_ACCESSKIT_LIB", missingLib)
+
+	for _, tc := range []struct {
+		name     string
+		unset    bool
+		envValue string
+		wantLog  bool
+	}{
+		{name: "default_unset", unset: true, wantLog: false},
+		{name: "explicit_disabled", envValue: "0", wantLog: false},
+		{name: "explicit_enabled_missing", envValue: "1", wantLog: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.unset {
+				useDefaultAccessibility(t)
+			} else {
+				t.Setenv("AMBI_ACCESSKIT", tc.envValue)
+			}
+			logBuf.Reset()
+			accessKitFallbackOnce = sync.Once{}
+			onAnyMain(t, func() {
+				if lib := loadWindowAccessKit(); lib != nil {
+					t.Errorf("loadWindowAccessKit() = %v, want nil", lib)
+				}
+			})
+			gotLog := strings.Contains(logBuf.String(), "darwin: AccessKit unavailable")
+			if gotLog != tc.wantLog {
+				t.Errorf("%s: fallback log emitted=%v, want %v (log=%q)", tc.name, gotLog, tc.wantLog, logBuf.String())
+			}
+		})
+	}
 }
 
 // TestAccessKitIdleZeroWakeupsWithoutExternalProbe exercises the synthetic

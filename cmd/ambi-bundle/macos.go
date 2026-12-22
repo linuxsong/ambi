@@ -104,7 +104,7 @@ func bundleMacOS(s spec, bin string) (string, error) {
 		return "", err
 	}
 	var accessKit string
-	if !s.WithoutAccessKit {
+	if !s.WithoutAccessKit && s.AccessKit != "" {
 		var err error
 		accessKit, err = bundleAccessKit(contents, s.AccessKit, s.accessKitDir, s.accessKitSrc)
 		if err != nil {

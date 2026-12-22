@@ -271,7 +271,7 @@ var catalog = []Package{
 		"libaccesskit.dylib",
 		"6132a11b9766584ec10c7d0d7c8a08f003434a9ecba1856281ede4954b2b1a8e",
 		843744,
-		false,
+		true,
 	),
 	accessKitLinuxPackage(
 		"linux/amd64",

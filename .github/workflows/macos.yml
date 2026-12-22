@@ -1,7 +1,7 @@
 name: macos
 
 # Full macOS verification: scripts/check.sh, Metal offscreen rendering,
-# AppKit real-window checks, AccessKit bridge tests, and e2e suite.
+# AppKit real-window checks, native NSAccessibility tests, and e2e suite.
 on:
   push:
     branches: [main]
@@ -53,9 +53,7 @@ jobs:
         with:
           go-version: '1.27.3'
       - name: Fetch pinned macOS arm64 native dependencies
-        run: |
-          scripts/fetch-wgpu.sh darwin-arm64
-          scripts/fetch-accesskit.sh darwin-arm64
+        run: scripts/fetch-wgpu.sh darwin-arm64
       - name: Metal, AppKit windows and e2e
         env:
           AMBI_E2E_SHOTS: ${{ runner.temp }}/shots

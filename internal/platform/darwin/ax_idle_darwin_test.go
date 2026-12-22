@@ -87,7 +87,7 @@ func TestAXIdleZeroWakeupsWithoutExternalProbe(t *testing.T) {
 }
 
 func TestGUIAXOnDemandActivation(t *testing.T) {
-	t.Setenv("AMBI_ACCESSKIT", "0")
+	useDefaultAccessibility(t)
 	requireGUI(t)
 
 	makeLazyWindow := func(title, label string, focused bool) (*window, *lazyAXHandler) {
@@ -253,7 +253,7 @@ func TestGUIAXOnDemandActivation(t *testing.T) {
 }
 
 func TestGUIAXHitTestDeepDFS(t *testing.T) {
-	t.Setenv("AMBI_ACCESSKIT", "0")
+	useDefaultAccessibility(t)
 	requireGUI(t)
 
 	w := openWindow(t, platform.WindowOptions{Title: "Native AX deep hit test", Width: 320, Height: 240, Hidden: true}, &recorder{})
@@ -322,7 +322,7 @@ func TestGUIAXHitTestDeepDFS(t *testing.T) {
 }
 
 func TestGUIAXWebViewClipAndClose(t *testing.T) {
-	t.Setenv("AMBI_ACCESSKIT", "0")
+	useDefaultAccessibility(t)
 	requireGUI(t)
 
 	w := openWindow(t, platform.WindowOptions{Title: "Native AX WebView clip and close", Width: 320, Height: 240, Hidden: true}, &recorder{})

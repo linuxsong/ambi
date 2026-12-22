@@ -178,20 +178,21 @@
 //
 // # Accessibility
 //
-// SetAccessibility stages the semantic tree for the pinned AccessKit library
-// by default. PublishesAccessibility stays false until an accessibility client
-// first queries the view, when the view notifies the handler and stages the
-// initial tree synchronously if outside a frame. The AppKit loop publishes later
-// updates after the frame handler returns.
-// The view appends live WebViews to the adapter's children and checks them
-// first for hits and focus.
+// macOS uses the built-in pure-Go NSAccessibility backend by default. It
+// projects the semantic tree onto NSAccessibilityElement objects under the
+// content view, with frames in screen coordinates (refreshed when the window
+// moves or resizes); interactive WebViews stand in for their host nodes.
+// PublishesAccessibility stays false until an accessibility client first
+// queries the view, when the view notifies the handler and stages the initial
+// tree synchronously if outside a frame. Press, toggle and focus requests from
+// assistive technologies only enqueue Handler.AXAction through Post.
 //
-// AMBI_ACCESSKIT=0, a bundle built without AccessKit, or an unavailable
-// library selects the built-in backend. It projects the semantic tree onto
-// NSAccessibilityElement objects under the content view, with frames in screen coordinates
-// (refreshed when the window moves or resizes); interactive WebViews stand in for
-// their host nodes. Press, toggle and focus requests
-// from assistive technologies only enqueue Handler.AXAction through Post.
+// Setting AMBI_ACCESSKIT=1 opts into the pinned AccessKit library when a
+// verified local library is present and the bundle has not disabled it; if the
+// library is unavailable or fails to load, the window logs once and falls back
+// to built-in NSAccessibility. When active, the AppKit loop publishes later
+// updates after the frame handler returns, and the view appends live WebViews
+// to the adapter's children and checks them first for hits and focus.
 //
 // A focusable textfield node that is not Secure is an
 // AmbiPlatformAXTextField, which answers NSAccessibility's text attributes

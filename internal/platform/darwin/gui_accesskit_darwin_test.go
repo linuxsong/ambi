@@ -7,12 +7,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -65,7 +68,7 @@ func requireAccessKit(t *testing.T) {
 		}
 		t.Skipf("an installed AccessKit library is required: %v", err)
 	}
-	useDefaultAccessibility(t)
+	t.Setenv("AMBI_ACCESSKIT", "1")
 }
 
 func useDefaultAccessibility(t *testing.T) {
@@ -78,41 +81,56 @@ func useDefaultAccessibility(t *testing.T) {
 
 func TestGUIAccessKitFallback(t *testing.T) {
 	requireGUI(t)
-	useDefaultAccessibility(t)
-	t.Setenv("AMBI_ACCESSKIT_LIB", filepath.Join(t.TempDir(), "missing.dylib"))
-	w := openWindow(t, platform.WindowOptions{Title: "AccessKit missing", Hidden: true}, &recorder{})
-	onMain(t, func() {
-		if w.PublishesAccessibility() {
-			t.Errorf("built-in accessibility fallback reported PublishesAccessibility() == true before first query")
-		}
-		w.SetAccessibility(&platform.AXNode{Role: "window", Children: []*platform.AXNode{
-			{ID: "button", Role: "button", Checked: -1, Actions: []string{"press"}},
-		}})
-		if w.PublishesAccessibility() {
-			t.Errorf("built-in accessibility fallback activated on SetAccessibility before any query")
-		}
-		kids := axArray(send(w.view, "accessibilityChildren"))
-		if w.accessKit != nil || w.view.Class() != clsView || !w.PublishesAccessibility() || len(kids) != 1 || kids[0].Class() != clsAXElement {
-			t.Errorf("missing library did not lazily activate the built-in accessibility tree")
-		}
-	})
+	origLog := log.Writer()
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origLog) })
 
-	t.Setenv("AMBI_ACCESSKIT", "0")
-	wDisabled := openWindow(t, platform.WindowOptions{Title: "AccessKit disabled", Hidden: true}, &recorder{})
-	onMain(t, func() {
-		if wDisabled.accessKit != nil || wDisabled.PublishesAccessibility() {
-			t.Errorf("AMBI_ACCESSKIT=0 accessKit=%v publishes=%v, want nil/false before first query",
-				wDisabled.accessKit, wDisabled.PublishesAccessibility())
-		}
-		wDisabled.SetAccessibility(&platform.AXNode{Role: "window", Children: []*platform.AXNode{
-			{ID: "button", Role: "button", Checked: -1, Actions: []string{"press"}},
-		}})
-		kids := axArray(send(wDisabled.view, "accessibilityChildren"))
-		if !wDisabled.PublishesAccessibility() || len(kids) != 1 || kids[0].Class() != clsAXElement {
-			t.Errorf("AMBI_ACCESSKIT=0 did not lazily activate on first query: publishes=%v kids=%v",
-				wDisabled.PublishesAccessibility(), kids)
-		}
-	})
+	missingLib := filepath.Join(t.TempDir(), "missing.dylib")
+	for _, tc := range []struct {
+		name     string
+		unset    bool
+		envValue string
+		wantLog  bool
+	}{
+		{name: "default_unset", unset: true, wantLog: false},
+		{name: "explicit_disabled", envValue: "0", wantLog: false},
+		{name: "explicit_enabled_missing", envValue: "1", wantLog: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.unset {
+				useDefaultAccessibility(t)
+			} else {
+				t.Setenv("AMBI_ACCESSKIT", tc.envValue)
+			}
+			t.Setenv("AMBI_ACCESSKIT_LIB", missingLib)
+			logBuf.Reset()
+			accessKitFallbackOnce = sync.Once{}
+
+			w := openWindow(t, platform.WindowOptions{Title: "AccessKit " + tc.name, Hidden: true}, &recorder{})
+			onMain(t, func() {
+				if w.accessKit != nil || w.view.Class() != clsView || w.PublishesAccessibility() {
+					t.Errorf("%s: accessKit=%v view=%v publishes=%v, want nil/clsView/false before first query",
+						tc.name, w.accessKit, w.view.Class(), w.PublishesAccessibility())
+				}
+				w.SetAccessibility(&platform.AXNode{Role: "window", Children: []*platform.AXNode{
+					{ID: "button", Role: "button", Checked: -1, Actions: []string{"press"}},
+				}})
+				if w.PublishesAccessibility() {
+					t.Errorf("%s: activated on SetAccessibility before any query", tc.name)
+				}
+				kids := axArray(send(w.view, "accessibilityChildren"))
+				if !w.PublishesAccessibility() || len(kids) != 1 || kids[0].Class() != clsAXElement {
+					t.Errorf("%s: did not lazily activate built-in accessibility tree: publishes=%v kids=%v",
+						tc.name, w.PublishesAccessibility(), kids)
+				}
+			})
+			gotLog := strings.Contains(logBuf.String(), "darwin: AccessKit unavailable")
+			if gotLog != tc.wantLog {
+				t.Errorf("%s: fallback log emitted=%v, want %v (log=%q)", tc.name, gotLog, tc.wantLog, logBuf.String())
+			}
+		})
+	}
 }
 
 func TestGUIAccessKit(t *testing.T) {
@@ -121,7 +139,7 @@ func TestGUIAccessKit(t *testing.T) {
 }
 
 func TestGUIAccessibilityNative(t *testing.T) {
-	t.Setenv("AMBI_ACCESSKIT", "0")
+	useDefaultAccessibility(t)
 	requireVisibleGUI(t)
 	runGUIAXSuite(t, true)
 }

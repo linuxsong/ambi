@@ -42,7 +42,7 @@ func accessKitOmittedFromBundle() bool {
 }
 
 func loadWindowAccessKit() *accesskit.Library {
-	if os.Getenv("AMBI_ACCESSKIT") == "0" || accessKitOmittedFromBundle() {
+	if os.Getenv("AMBI_ACCESSKIT") != "1" || accesskit.DisabledByBundle() || accessKitOmittedFromBundle() {
 		return nil
 	}
 	lib, err := accesskit.Load()

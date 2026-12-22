@@ -145,7 +145,7 @@ func TestAXExternalEventNotification(t *testing.T) {
 }
 
 func TestGUIAXExternalEventNotification(t *testing.T) {
-	t.Setenv("AMBI_ACCESSKIT", "0")
+	useDefaultAccessibility(t)
 	requireGUI(t)
 
 	var axEvents atomic.Uint64

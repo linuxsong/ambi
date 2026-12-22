@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"debug/elf"
+	"debug/macho"
 	"encoding/binary"
 	"encoding/xml"
 	"image"
@@ -390,56 +391,72 @@ func TestDebName(t *testing.T) {
 	}
 }
 
-func TestBundleMacOSAccessKit(t *testing.T) {
-	t.Setenv("AMBI_ACCESSKIT_LIB", "")
+func TestBundleMacOSDefaultOmitsAccessKit(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	deps := filepath.Join(dir, "third_party", "accesskit", "darwin-arm64")
 	if err := os.MkdirAll(deps, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	files := map[string]string{
+	for name, value := range map[string]string{
 		"libaccesskit.dylib": "test AccessKit library",
 		"VERSION":            "0.23.2\n",
 		"LICENSE-MIT":        "MIT",
 		"LICENSE-APACHE":     "Apache",
 		"LICENSE.chromium":   "Chromium",
-	}
-	for name, value := range files {
+	} {
 		if err := os.WriteFile(filepath.Join(deps, name), []byte(value), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	s, bin := testSpec(t, "darwin/arm64")
-	if err := s.complete(); err != nil {
+	ambient := filepath.Join(t.TempDir(), "libaccesskit.dylib")
+	if err := os.WriteFile(ambient, []byte("ambient library"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	app, err := bundleMacOS(s, bin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for path, value := range map[string]string{
-		"Frameworks/libaccesskit.dylib":        files["libaccesskit.dylib"],
-		"Resources/AccessKit/VERSION":          files["VERSION"],
-		"Resources/AccessKit/LICENSE-MIT":      files["LICENSE-MIT"],
-		"Resources/AccessKit/LICENSE-APACHE":   files["LICENSE-APACHE"],
-		"Resources/AccessKit/LICENSE.chromium": files["LICENSE.chromium"],
+	for _, tc := range []struct {
+		name string
+		env  string
+	}{
+		{"third_party_ignored", ""},
+		{"env_ignored", ambient},
 	} {
-		data, err := os.ReadFile(filepath.Join(app, "Contents", path))
-		if err != nil || string(data) != value {
-			t.Errorf("%s: %q, %v", path, data, err)
-		}
-	}
-	plist, err := os.ReadFile(filepath.Join(app, "Contents", "Info.plist"))
-	if err != nil || bytes.Contains(plist, []byte("AmbiAccessKitDisabled")) {
-		t.Fatalf("ordinary bundle must use AccessKit: %v, %q", err, plist)
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AMBI_ACCESSKIT_LIB", tc.env)
+			s, bin := testSpec(t, "darwin/arm64")
+			if err := s.complete(); err != nil {
+				t.Fatal(err)
+			}
+			if !s.WithoutAccessKit || s.AccessKit != "" {
+				t.Fatalf("default darwin spec = (WithoutAccessKit=%v, AccessKit=%q), want (true, \"\")", s.WithoutAccessKit, s.AccessKit)
+			}
+			app, err := bundleMacOS(s, bin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, omitted := range []string{"Frameworks/libaccesskit.dylib", "Resources/AccessKit"} {
+				if _, err := os.Stat(filepath.Join(app, "Contents", omitted)); !os.IsNotExist(err) {
+					t.Errorf("default macOS bundle must omit %s: %v", omitted, err)
+				}
+			}
+			plist, err := os.ReadFile(filepath.Join(app, "Contents", "Info.plist"))
+			if err != nil || !bytes.Contains(plist, []byte("<key>AmbiAccessKitDisabled</key>\n\t<true/>")) {
+				t.Fatalf("default macOS bundle must set AmbiAccessKitDisabled: %v, %q", err, plist)
+			}
+		})
 	}
 }
 
 func TestMissingAccessKitFails(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("AMBI_ACCESSKIT_LIB", "")
-	for _, target := range []string{"darwin/arm64", "linux/amd64", "linux/arm64", "windows/amd64"} {
+	mac, _ := testSpec(t, "darwin/arm64")
+	if err := mac.complete(); err != nil {
+		t.Fatalf("darwin/arm64: missing AccessKit failed: %v", err)
+	}
+	if !mac.WithoutAccessKit || mac.AccessKit != "" {
+		t.Fatalf("darwin/arm64: got WithoutAccessKit=%v AccessKit=%q, want true/\"\"", mac.WithoutAccessKit, mac.AccessKit)
+	}
+	for _, target := range []string{"linux/amd64", "linux/arm64", "windows/amd64"} {
 		s, _ := testSpec(t, target)
 		if target == "windows/amd64" {
 			s.WithoutWebView2 = true
@@ -459,21 +476,46 @@ func TestMissingAccessKitFails(t *testing.T) {
 
 func TestBundleMacOSExplicitAccessKit(t *testing.T) {
 	t.Setenv("AMBI_ACCESSKIT_LIB", filepath.Join(t.TempDir(), "missing.dylib"))
-	s, bin := testSpec(t, "darwin/arm64")
-	s.AccessKit = filepath.Join(t.TempDir(), "custom.dylib")
-	if err := os.WriteFile(s.AccessKit, []byte("explicit library"), 0o644); err != nil {
-		t.Fatal(err)
+	akDir := t.TempDir()
+	files := map[string]string{
+		"custom.dylib":     "explicit library",
+		"VERSION":          "0.23.2\n",
+		"LICENSE-MIT":      "MIT",
+		"LICENSE-APACHE":   "Apache",
+		"LICENSE.chromium": "Chromium",
 	}
+	for name, value := range files {
+		if err := os.WriteFile(filepath.Join(akDir, name), []byte(value), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, bin := testSpec(t, "darwin/arm64")
+	s.AccessKit = filepath.Join(akDir, "custom.dylib")
 	if err := s.complete(); err != nil {
 		t.Fatal(err)
+	}
+	if s.WithoutAccessKit {
+		t.Fatal("explicit -accesskit bundle unexpectedly set WithoutAccessKit")
 	}
 	app, err := bundleMacOS(s, bin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(app, "Contents", "Frameworks", "libaccesskit.dylib"))
-	if err != nil || string(data) != "explicit library" {
-		t.Fatalf("explicit AccessKit library: %q, %v", data, err)
+	for path, value := range map[string]string{
+		"Frameworks/libaccesskit.dylib":        files["custom.dylib"],
+		"Resources/AccessKit/VERSION":          files["VERSION"],
+		"Resources/AccessKit/LICENSE-MIT":      files["LICENSE-MIT"],
+		"Resources/AccessKit/LICENSE-APACHE":   files["LICENSE-APACHE"],
+		"Resources/AccessKit/LICENSE.chromium": files["LICENSE.chromium"],
+	} {
+		data, err := os.ReadFile(filepath.Join(app, "Contents", path))
+		if err != nil || string(data) != value {
+			t.Errorf("%s: %q, %v", path, data, err)
+		}
+	}
+	plist, err := os.ReadFile(filepath.Join(app, "Contents", "Info.plist"))
+	if err != nil || bytes.Contains(plist, []byte("AmbiAccessKitDisabled")) {
+		t.Fatalf("explicit -accesskit bundle must not disable AccessKit: %v, %q", err, plist)
 	}
 }
 
@@ -498,6 +540,12 @@ func TestBundleMacOSWithoutAccessKit(t *testing.T) {
 	plist, err := os.ReadFile(filepath.Join(app, "Contents", "Info.plist"))
 	if err != nil || !bytes.Contains(plist, []byte("<key>AmbiAccessKitDisabled</key>\n\t<true/>")) {
 		t.Fatalf("native-only bundle must opt out at runtime: %v, %q", err, plist)
+	}
+
+	conflict := s
+	conflict.AccessKit = ambient
+	if err := conflict.complete(); err == nil || !strings.Contains(err.Error(), "conflicts with -accesskit") {
+		t.Fatalf("darwin -without-accesskit with -accesskit = %v, want conflict error", err)
 	}
 }
 
@@ -679,6 +727,103 @@ func Disabled() string { return disabledByBundle }
 				}
 			})
 		}
+	}
+}
+
+func readMachOGoString(t *testing.T, exePath, name string) string {
+	t.Helper()
+	file, err := macho.Open(exePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if file.Symtab == nil {
+		t.Fatalf("%s has no symbol table", exePath)
+	}
+	readAt := func(addr, size uint64) []byte {
+		for _, sect := range file.Sections {
+			if addr >= sect.Addr && addr+size <= sect.Addr+sect.Size {
+				data, err := sect.Data()
+				if err != nil {
+					t.Fatalf("read section %s: %v", sect.Name, err)
+				}
+				off := addr - sect.Addr
+				return data[off : off+size]
+			}
+		}
+		t.Fatalf("address %#x (size %d) not found in any Mach-O section", addr, size)
+		return nil
+	}
+	for _, sym := range file.Symtab.Syms {
+		if strings.TrimPrefix(sym.Name, "_") == name {
+			hdr := readAt(sym.Value, 16)
+			ptr := binary.LittleEndian.Uint64(hdr[0:8])
+			length := binary.LittleEndian.Uint64(hdr[8:16])
+			if length == 0 {
+				return ""
+			}
+			return string(readAt(ptr, length))
+		}
+	}
+	t.Fatalf("Mach-O symbol %q not found in %s", name, exePath)
+	return ""
+}
+
+func TestMacOSBundleDefaultDisabledByBundleLDFlags(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("AMBI_ACCESSKIT_LIB", "")
+	if err := os.MkdirAll("internal/platform/accesskit", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{
+		"go.mod": "module github.com/linuxsong/ambi\n\ngo 1.22\n",
+		"main.go": `package main
+import "github.com/linuxsong/ambi/internal/platform/accesskit"
+var marker string
+func main() { println(marker, accesskit.Disabled()) }
+`,
+		"internal/platform/accesskit/disabled.go": `package accesskit
+var disabledByBundle string
+func Disabled() string { return disabledByBundle }
+`,
+		"LICENSE": "fixture", "THIRD_PARTY_NOTICES.md": "fixture",
+		"LICENSE.MIT": "fixture", "LICENSE.APACHE": "fixture",
+	} {
+		if err := os.WriteFile(name, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, _ := testSpec(t, "darwin/arm64")
+	s.wgpuDir = "."
+	if err := s.complete(); err != nil {
+		t.Fatal(err)
+	}
+	if !s.WithoutAccessKit {
+		t.Fatal("default darwin spec did not set WithoutAccessKit")
+	}
+	const disabled = "github.com/linuxsong/ambi/internal/platform/accesskit.disabledByBundle"
+	for _, tc := range []struct{ name, pattern, marker string }{
+		{"plain", "", "caller"},
+		{"main", "github.com/linuxsong/ambi=", "caller"},
+		{"all", "all=", "caller"},
+		{"unmatched", "other/pkg=", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := tc.pattern + "-w -X main.marker=caller -X " + disabled + "=0"
+			out, err := buildBundle(s, ".", flags, t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			exePath := filepath.Join(out[0], "Contents", "MacOS", s.Exe)
+			if got := readMachOGoString(t, exePath, disabled); got != "1" {
+				t.Errorf("linked disabledByBundle = %q, want 1", got)
+			}
+			if got := readMachOGoString(t, exePath, "main.marker"); got != tc.marker {
+				t.Errorf("linked main.marker = %q, want %q", got, tc.marker)
+			}
+		})
 	}
 }
 

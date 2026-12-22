@@ -43,7 +43,7 @@ func (r *axValueRecorder) drainActionsAndValues() (actions, values []string) {
 }
 
 func TestGUIAXTablePenetrationAndScroll(t *testing.T) {
-	t.Setenv("AMBI_ACCESSKIT", "0")
+	useDefaultAccessibility(t)
 	requireGUI(t)
 	w := openWindow(t, platform.WindowOptions{Title: "ambi ax table", Width: 400, Height: 300, Hidden: true}, &recorder{})
 
@@ -413,7 +413,7 @@ func openAXValueWindow(t *testing.T, title string, width, height float32, h plat
 }
 
 func TestGUIAXWritableSubclassesAndNoSelfTrigger(t *testing.T) {
-	t.Setenv("AMBI_ACCESSKIT", "0")
+	useDefaultAccessibility(t)
 	requireGUI(t)
 	rec := &axValueRecorder{}
 	w := openAXValueWindow(t, "ambi ax writable", 400, 400, rec)
@@ -604,7 +604,7 @@ func TestGUIAXWritableSubclassesAndNoSelfTrigger(t *testing.T) {
 }
 
 func TestGUIAXActionTOCTOURevalidation(t *testing.T) {
-	t.Setenv("AMBI_ACCESSKIT", "0")
+	useDefaultAccessibility(t)
 	requireGUI(t)
 	rec := &axValueRecorder{}
 	w := openAXValueWindow(t, "ambi ax toctou", 320, 240, rec)
@@ -726,7 +726,7 @@ type axTableWriteFixture struct {
 }
 
 func TestGUIAXTableWriteWebViewCrossProcess(t *testing.T) {
-	t.Setenv("AMBI_ACCESSKIT", "0")
+	useDefaultAccessibility(t)
 	requireVisibleGUI(t)
 	title := "Native AX Table Write WebView"
 	rec := &axValueRecorder{}

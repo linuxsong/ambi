@@ -840,7 +840,7 @@ type axRolesClientFixture struct {
 }
 
 func TestGUIAXRolesAndARIACrossProcess(t *testing.T) {
-	t.Setenv("AMBI_ACCESSKIT", "0")
+	useDefaultAccessibility(t)
 	requireVisibleGUI(t)
 	title := "Native AX Roles ARIA CrossProc"
 	var w *window

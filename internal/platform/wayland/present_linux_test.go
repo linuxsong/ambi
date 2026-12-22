@@ -851,7 +851,7 @@ func TestWaylandShutdownSkipsWindowTeardownProtocolCalls(t *testing.T) {
 			p, w, base := newTestWaylandWindow(mc)
 			h := &testShutdownDragTextHandler{testPresentHandler: base}
 			w.handler = h
-			p.input.captionGrabs = map[*window]*inputSeat{w: nil}
+			p.input.captionGrabs = map[*window]captionGrabOwner{w: {}}
 
 			offer := &selectionOffer{proxy: 8001}
 			seat := &inputSeat{

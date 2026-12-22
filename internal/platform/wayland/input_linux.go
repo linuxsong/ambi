@@ -22,7 +22,7 @@ type input struct {
 	p             *Platform
 	x             *xkbLibrary
 	seats         map[uint32]*inputSeat
-	captionGrabs  map[*window]*inputSeat
+	captionGrabs  map[*window]captionGrabOwner
 	inputOrder    uint64
 	nextPointerID int
 	dispatching   bool
@@ -206,7 +206,7 @@ func (i *input) windowClosed(w *window) {
 	if pm := i.pendingMotion; pm.valid {
 		if pm.window == w {
 			i.discardPendingMotion()
-		} else if pm.seat != nil && pm.seat.directGrab != nil && pm.seat.directGrab.window == w {
+		} else if pm.seat != nil && pm.seat.hasDirectContactOn(w) {
 			pm.seat.xPos, pm.seat.yPos = pm.x, pm.y
 			i.discardPendingMotion()
 		}
@@ -316,13 +316,12 @@ func (s *inputSeat) pointerLeave() {
 	if wasScrolling {
 		w.handler.Scroll(platform.ScrollEvent{X: s.xPos, Y: s.yPos, Mods: s.mods, Precise: true, Phase: platform.ScrollEnd})
 	}
-	if !s.acceptsPointer(w) || (s.directGrab != nil && pressed == 0) {
+	hasDirect := s.hasActiveDirectContact()
+	if !s.acceptsPointer(w) || (hasDirect && pressed == 0) {
 		return
 	}
-	if s.directGrab != nil {
-		if owner := s.captionGrabs[w]; owner == s {
-			delete(s.captionGrabs, w)
-		}
+	if hasDirect {
+		s.releaseCaptionGrab(w, 0)
 		cancel := platform.PointerEvent{
 			Phase:   platform.PointerCancel,
 			Type:    platform.PointerMouse,
@@ -339,12 +338,6 @@ func (s *inputSeat) pointerLeave() {
 		}
 		return
 	}
-	if owner := s.captionGrabs[w]; owner != nil {
-		if owner != s {
-			return
-		}
-		delete(s.captionGrabs, w)
-	}
 	e := platform.PointerEvent{
 		Phase:   platform.PointerLeave,
 		Type:    platform.PointerMouse,
@@ -357,6 +350,10 @@ func (s *inputSeat) pointerLeave() {
 	if !s.acceptsPointer(w) {
 		return
 	}
+	if owner := s.captionGrabs[w]; owner.seat != nil && (owner.seat != s || owner.pointerID != 0) {
+		return
+	}
+	s.releaseCaptionGrab(w, 0)
 	// Capability loss and compositor grabs can both end a pointer
 	// stream without a matching button release.
 	if pressed != 0 {
@@ -608,7 +605,8 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 	}
 	bit, _ := e.Button.Mask()
 	releaseOrCancelHeld := (e.Phase == platform.PointerUp || e.Phase == platform.PointerCancel) && bit != 0 && s.pressedButtons&bit != 0
-	if s.directGrab != nil && !releaseOrCancelHeld {
+	hasDirect := s.hasActiveDirectContact()
+	if hasDirect && !releaseOrCancelHeld {
 		return
 	}
 	e.Type, e.Primary = platform.PointerMouse, true
@@ -623,13 +621,11 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 	owner := s.captionGrabs[w]
 	endsCaptionGrab := (e.Phase == platform.PointerUp && e.Button == platform.PointerButtonPrimary) ||
 		(e.Phase == platform.PointerCancel && (e.Button == platform.PointerButtonPrimary || e.Button == platform.PointerButtonNone))
-	if releaseOrCancelHeld && s.directGrab != nil {
+	if releaseOrCancelHeld && hasDirect {
 		s.pressedButtons &^= bit
 		e.Buttons = s.pressedButtons
-		if owner == s && endsCaptionGrab {
-			delete(s.captionGrabs, w)
-		}
 		if endsCaptionGrab {
+			s.releaseCaptionGrab(w, 0)
 			w.pointerChrome(s.proxy, serial, e, platform.WindowRegionClient)
 			if s.pointed != w || !s.acceptsPointer(w) {
 				return
@@ -648,44 +644,64 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 		// A compositor grab may have consumed the previous release.
 		s.ignoredButtons &^= bit
 	}
-	if owner != nil && (owner != s || e.Phase == platform.PointerDown) {
+	if owner.seat != nil && (owner.seat != s || owner.pointerID != 0 || e.Phase == platform.PointerDown) {
 		if e.Phase == platform.PointerDown {
 			s.ignoredButtons |= bit
 		}
 		return
 	}
+	if e.Phase == platform.PointerDown {
+		if !s.dispatchPointerDownChrome(w, serial, e, bit) {
+			return
+		}
+	} else {
+		if endsCaptionGrab {
+			s.releaseCaptionGrab(w, 0)
+		}
+		w.pointerChrome(s.proxy, serial, e, platform.WindowRegionClient)
+	}
+	if s.pointed != w || !s.acceptsPointer(w) {
+		return
+	}
+	s.applyMouseButtonState(e.Phase, bit)
+	e.Buttons = s.pressedButtons
+	w.handler.Pointer(e)
+}
+
+func (s *inputSeat) dispatchPointerDownChrome(w *window, serial uint32, e platform.PointerEvent, bit platform.PointerButtons) bool {
 	region := platform.WindowRegionClient
-	if e.Phase == platform.PointerDown && e.Button == platform.PointerButtonPrimary && w.current.csd {
+	if e.Button == platform.PointerButtonPrimary && s.canClaimChromeOn(w, 0) {
 		region = w.handler.WindowRegionAt(e.X, e.Y)
+		if s.pointed != w || !s.acceptsPointer(w) || s.hasActiveDirectContact() {
+			return false
+		}
+	}
+	if !s.canClaimChromeOn(w, 0) {
+		return true
 	}
 	if w.pointerChrome(s.proxy, serial, e, region) {
 		s.ignoredButtons |= bit
-		return
+		return false
 	}
 	if region == platform.WindowRegionMove {
-		if s.captionGrabs == nil {
-			s.captionGrabs = make(map[*window]*inputSeat)
-		}
-		s.captionGrabs[w] = s
+		s.setCaptionGrab(w, 0)
 	}
-	if owner == s && endsCaptionGrab {
-		delete(s.captionGrabs, w)
-	}
-	if s.pointed == w {
-		switch e.Phase {
-		case platform.PointerDown:
-			s.pressedButtons |= bit
-		case platform.PointerUp:
+	return true
+}
+
+func (s *inputSeat) applyMouseButtonState(phase platform.PointerPhase, bit platform.PointerButtons) {
+	switch phase {
+	case platform.PointerDown:
+		s.pressedButtons |= bit
+	case platform.PointerUp:
+		s.pressedButtons &^= bit
+	case platform.PointerCancel:
+		if bit == 0 {
+			s.pressedButtons = 0
+		} else {
 			s.pressedButtons &^= bit
-		case platform.PointerCancel:
-			if bit == 0 {
-				s.pressedButtons = 0
-			} else {
-				s.pressedButtons &^= bit
-			}
 		}
-		e.Buttons = s.pressedButtons
-		w.handler.Pointer(e)
+	case platform.PointerMove, platform.PointerLeave:
 	}
 }
 

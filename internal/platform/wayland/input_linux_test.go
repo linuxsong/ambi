@@ -163,9 +163,10 @@ func TestFingerScrollEndsOnceUnderGrab(t *testing.T) {
 			s.pointerEvent(4, []uintptr{100, 0, 256})
 			s.pointerEvent(5, nil)
 			if tc.otherSeat {
-				s.captionGrabs = map[*window]*inputSeat{w: {input: s.input}}
+				s.captionGrabs = map[*window]captionGrabOwner{w: {seat: &inputSeat{input: s.input}}}
 			} else {
 				s.touchEvent(0, []uintptr{43, 101, 6, 7, 0, 0})
+				s.touchEvent(3, nil)
 			}
 			stop := func() {
 				s.pointerEvent(7, []uintptr{102, 0})
@@ -177,7 +178,7 @@ func TestFingerScrollEndsOnceUnderGrab(t *testing.T) {
 			s.pointerEvent(1, []uintptr{44, 5})
 			stop() // A late stop or a second leave must not send a second end.
 			s.pointerLeave()
-			if len(h.pointers) != 0 || (s.directGrab == nil && s.captionGrabs[w] == nil) {
+			if len(h.pointers) != 0 || (!s.hasActiveDirectContact() && s.captionGrabs[w].seat == nil) {
 				t.Fatalf("pointer leave interfered with grab: %+v", h.pointers)
 			}
 			if len(h.scrolls) != 2 || h.scrolls[0].Phase != platform.ScrollBegin || h.scrolls[1].Phase != platform.ScrollEnd {
@@ -358,18 +359,42 @@ func TestWaylandDynamicDoubleClickIntervalPointerAndDirectDevice(t *testing.T) {
 		t.Fatalf("primary release left pressedButtons=%v, want 0", s.pressedButtons)
 	}
 
-	dp := &directPointer{window: w, x: 20, y: 20}
-	s.directGrab = nil
-	s.directDown(dp, 10, 3000)
-	s.directGrab = nil
-	s.directDown(dp, 11, 3150) // <= 200ms -> click 2
-	if dp.clicks != 2 {
-		t.Fatalf("direct device fast interval clicks = %d, want 2", dp.clicks)
+	s.touchEvent(0, []uintptr{10, 3000, 5, 1, 20 * 256, 20 * 256})
+	s.touchEvent(3, nil)
+	s.touchEvent(1, []uintptr{11, 3005, 1})
+	s.touchEvent(3, nil)
+	s.touchEvent(0, []uintptr{12, 3150, 5, 2, 20 * 256, 20 * 256}) // <= 200ms -> click 2
+	s.touchEvent(3, nil)
+	s.touchEvent(1, []uintptr{13, 3155, 2})
+	s.touchEvent(3, nil)
+	if s.touch.clicks != 2 {
+		t.Fatalf("touch fast interval clicks = %d, want 2", s.touch.clicks)
 	}
-	s.directGrab = nil
-	s.directDown(dp, 12, 3450) // > 200ms -> resets to 1
-	if dp.clicks != 1 {
-		t.Fatalf("direct device slow interval clicks = %d, want 1", dp.clicks)
+	s.touchEvent(0, []uintptr{14, 3450, 5, 3, 20 * 256, 20 * 256}) // > 200ms -> resets to 1
+	s.touchEvent(3, nil)
+	s.touchEvent(1, []uintptr{15, 3455, 3})
+	s.touchEvent(3, nil)
+	if s.touch.clicks != 1 {
+		t.Fatalf("touch slow interval clicks = %d, want 1", s.touch.clicks)
+	}
+
+	tool := new(tabletTool)
+	s.tabletToolEvent(tool, 6, []uintptr{20, 7, 5})
+	s.tabletToolEvent(tool, 10, []uintptr{20 * 256, 20 * 256})
+	s.tabletToolEvent(tool, 8, []uintptr{21})
+	s.tabletToolEvent(tool, 9, nil)
+	s.tabletToolEvent(tool, 18, []uintptr{4000})
+	s.tabletToolEvent(tool, 8, []uintptr{22})
+	s.tabletToolEvent(tool, 9, nil)
+	s.tabletToolEvent(tool, 18, []uintptr{4150}) // <= 200ms -> click 2
+	if tool.clicks != 2 {
+		t.Fatalf("tablet fast interval clicks = %d, want 2", tool.clicks)
+	}
+	s.tabletToolEvent(tool, 8, []uintptr{23})
+	s.tabletToolEvent(tool, 9, nil)
+	s.tabletToolEvent(tool, 18, []uintptr{4450}) // > 200ms -> resets to 1
+	if tool.clicks != 1 {
+		t.Fatalf("tablet slow interval clicks = %d, want 1", tool.clicks)
 	}
 }
 
@@ -452,35 +477,35 @@ func TestWaylandSharedPointerIDPerButtonClicksAndCaptionGrabCleanup(t *testing.T
 		t.Fatalf("chorded primary up clicks = %+v, want Clicks=2", h.pointers)
 	}
 
-	// Concurrent directGrab: releasing primary clears captionGrabs[w] and calls pointerChrome.
+	// Concurrent direct contact: releasing primary clears captionGrabs[w] and calls pointerChrome.
 	h.pointers = nil
 	w.current.csd = true
 	s1.pointerEvent(3, []uintptr{10, 200, 0x110, 1})
 	if s1.pressedButtons != platform.PointerButtonsPrimary || len(h.pointers) != 1 || h.pointers[0].Phase != platform.PointerDown {
 		t.Fatalf("primary down not delivered: pressed=%#x ptrs=%+v", s1.pressedButtons, h.pointers)
 	}
-	s1.captionGrabs = map[*window]*inputSeat{w: s1}
+	s1.captionGrabs = map[*window]captionGrabOwner{w: {seat: s1, pointerID: 0}}
 	w.pressSeat = s1.proxy
-	s1.directGrab = &s1.touchPoint
+	s1.touch.contacts = []wlTouchContact{{id: 1, pointerID: id1, window: w, primary: true}}
 	s1.pointerEvent(3, []uintptr{11, 210, 0x110, 0})
-	if s1.captionGrabs[w] != nil || w.pressSeat != 0 || s1.pressedButtons != 0 ||
+	if s1.captionGrabs[w] != (captionGrabOwner{}) || w.pressSeat != 0 || s1.pressedButtons != 0 ||
 		len(h.pointers) != 2 || h.pointers[1].Phase != platform.PointerUp ||
 		h.pointers[1].Button != platform.PointerButtonPrimary || h.pointers[1].Buttons != 0 {
-		t.Fatalf("directGrab primary release grab=%v pressSeat=%d pressed=%#x ptrs=%+v",
+		t.Fatalf("direct contact primary release grab=%+v pressSeat=%d pressed=%#x ptrs=%+v",
 			s1.captionGrabs[w], w.pressSeat, s1.pressedButtons, h.pointers)
 	}
-	s1.directGrab = nil
+	s1.touch.contacts = nil
 
-	// Concurrent directGrab on pointerLeave clears captionGrabs[w] and pressSeat before emitting cancel.
+	// Concurrent direct contact on pointerLeave clears captionGrabs[w] and pressSeat before emitting cancel.
 	s1.pointerEvent(3, []uintptr{20, 300, 0x110, 1})
-	s1.captionGrabs[w] = s1
+	s1.captionGrabs[w] = captionGrabOwner{seat: s1, pointerID: 0}
 	w.pressSeat = s1.proxy
-	s1.directGrab = &s1.touchPoint
+	s1.touch.contacts = []wlTouchContact{{id: 1, pointerID: id1, window: w, primary: true}}
 	h.pointers = nil
 	s1.pointerLeave()
-	if s1.captionGrabs[w] != nil || w.pressSeat != 0 || len(h.pointers) != 1 ||
+	if s1.captionGrabs[w] != (captionGrabOwner{}) || w.pressSeat != 0 || len(h.pointers) != 1 ||
 		h.pointers[0].Phase != platform.PointerCancel || h.pointers[0].Button != platform.PointerButtonNone {
-		t.Fatalf("directGrab pointerLeave grab=%v pressSeat=%d ptrs=%+v", s1.captionGrabs[w], w.pressSeat, h.pointers)
+		t.Fatalf("direct contact pointerLeave grab=%+v pressSeat=%d ptrs=%+v", s1.captionGrabs[w], w.pressSeat, h.pointers)
 	}
 }
 
@@ -1004,8 +1029,9 @@ func TestPointerMotionSourceGateBarriers(t *testing.T) {
 
 		ptrFn(0, []uintptr{1, winB.surface, 5 * 256, 5 * 256})
 		hA.pointers, hB.pointers = nil, nil
-		s.directGrab = &s.touchPoint
-		s.touchPoint.window = winA
+		s.touchEvent(0, []uintptr{2, 5, winA.surface, 1, 10 * 256, 10 * 256})
+		s.touchEvent(3, nil)
+		hA.pointers, hB.pointers = nil, nil
 
 		emitted := false
 		p.client.dispatchPending = func(uintptr) int32 {

@@ -195,8 +195,9 @@ func TestWaylandWindowClosedClearsMouseDownAndUnblocksTouch(t *testing.T) {
 
 	// Touch press on remaining window w2 must succeed instead of staying blocked by stale pressedButtons.
 	seat.touchEvent(0, []uintptr{200, 11, w2.surface, 0, 5120, 5120})
-	if seat.directGrab == nil || seat.directGrab.window != w2 || len(h2.pointers) == 0 || h2.pointers[0].Phase != platform.PointerDown {
-		t.Fatalf("touch press remained blocked after pointed window closed: directGrab=%v pointers=%+v", seat.directGrab, h2.pointers)
+	seat.touchEvent(3, nil)
+	if !seat.hasDirectContactOn(w2) || len(h2.pointers) == 0 || h2.pointers[0].Phase != platform.PointerDown {
+		t.Fatalf("touch press remained blocked after pointed window closed: contacts=%+v pointers=%+v", seat.touch.contacts, h2.pointers)
 	}
 }
 

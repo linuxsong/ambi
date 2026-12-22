@@ -48,6 +48,10 @@ func (n *selectorKeyNode[K]) depValidateOwner(app *App, op string, seen map[depN
 	n.parent.sel.core.depValidateOwner(app, op, seen)
 }
 
+func (n *selectorKeyNode[K]) depCollectApp(found **App, op string, seen *map[depNode]struct{}) {
+	n.parent.sel.core.depCollectApp(found, op, seen)
+}
+
 func (n *selectorKeyNode[K]) depAssignOwner(app *App, seen map[depNode]struct{}) {
 	n.parent.sel.core.depAssignOwner(app, seen)
 }
@@ -69,8 +73,9 @@ func (n *selectorKeyNode[K]) depIsStale() bool {
 	return c.state != computedClean || !c.hasValue
 }
 
-func (n *selectorKeyNode[K]) depPull(sink *notifyPass) {
-	_, _ = n.parent.pull(sink, "")
+func (n *selectorKeyNode[K]) depPull(sink *notifyPass, peekOp string, expectedApp *App) *verifyReadContext {
+	_, roVrc := n.parent.pull(sink, peekOp, expectedApp)
+	return roVrc
 }
 
 func (n *selectorKeyNode[K]) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
@@ -126,14 +131,15 @@ func NewSelector[K comparable](source func(rc ReadContext) K) *Selector[K] {
 	s.equal = func(a, b K) bool { return equalWithKind(s.cmp, a, b) }
 	s.normFn = func(rc ReadContext) K { return s.normalizeKey(s.sourceFn(rc)) }
 	s.sel.core.selfSub = &s.sel
-	s.sel.core.pullFn = func(sink *notifyPass) {
-		_, _ = s.pull(sink, "")
+	s.sel.core.pullFn = func(sink *notifyPass, peekOp string, expectedApp *App) *verifyReadContext {
+		_, roVrc := s.pull(sink, peekOp, expectedApp)
+		return roVrc
 	}
 	s.sel.reconcileFn = func(pass *notifyPass) {
 		if s.sel.activeSubs == 0 {
 			return
 		}
-		_, _ = s.pull(pass, "")
+		_, _ = s.pull(pass, "", s.sel.core.ownerApp)
 	}
 	return s
 }
@@ -218,38 +224,74 @@ func (s *Selector[K]) evalReadOnly(vrc *verifyReadContext) K {
 	return evalReadOnlyWithCache(&s.sel.core, vrc, "core: cycle detected in Selector evaluation", s.normFn)
 }
 
-func (s *Selector[K]) pull(sink *notifyPass, peekOp string) (K, *verifyReadContext) {
+func (s *Selector[K]) pull(sink *notifyPass, peekOp string, expectedApp *App) (K, *verifyReadContext) {
 	if s.sel.core.evaluating {
 		panic("core: cycle detected in Selector evaluation")
 	}
-	if s.sel.core.ownerApp != nil && s.sel.core.ownerApp.isVerifyReadOnly() {
-		vrc := s.sel.core.ownerApp.verifyCtxForReadOnly()
-		return s.evalReadOnly(vrc), vrc
-	}
-	if s.sel.core.ownerApp == nil && len(s.sel.core.deps) > 0 {
-		if roApp := findVerifyReadOnlyApp(s.sel.core.deps, nil); roApp != nil {
-			vrc := roApp.verifyCtxForReadOnly()
+	if owner := s.sel.core.ownerApp; owner != nil {
+		checkOwnerMatch(expectedApp, owner, "Selector")
+		owner.checkUIThread("Selector")
+		if owner.isVerifyReadOnly() {
+			vrc := owner.verifyCtxForReadOnly()
 			return s.evalReadOnly(vrc), vrc
+		}
+		if peekOp != "" {
+			checkPeekAllowed(owner, peekOp)
+			peekOp = ""
+		}
+		expectedApp = owner
+	} else if len(s.sel.core.deps) > 0 {
+		if foundApp := collectGraphApp(s.sel.core.deps, "Selector"); foundApp != nil {
+			checkOwnerMatch(expectedApp, foundApp, "Selector")
+			foundApp.checkUIThread("Selector")
+			if foundApp.isVerifyReadOnly() {
+				vrc := foundApp.verifyCtxForReadOnly()
+				return s.evalReadOnly(vrc), vrc
+			}
+			if peekOp != "" {
+				checkPeekAllowed(foundApp, peekOp)
+				peekOp = ""
+			}
+			expectedApp = foundApp
 		}
 	}
 	var val K
 	var roVrc *verifyReadContext
 	switch {
 	case !s.sel.core.hasValue || s.sel.core.state == computedDirty:
-		val, roVrc = evalComputed(&s.sel.core, &s.activeKey, s.equal, s.normFn, sink, peekOp)
-	case s.sel.core.state == computedClean && s.sel.core.active:
+		val, roVrc = evalComputed(&s.sel.core, &s.activeKey, s.equal, s.normFn, sink, peekOp, expectedApp)
+	case s.sel.core.ownerApp != nil && s.sel.core.state == computedClean && s.sel.core.active && !hasPendingSelectors(s.sel.core.ownerApp, sink):
 		val = s.activeKey
-	case s.sel.core.depsChanged(sink):
-		val, roVrc = evalComputed(&s.sel.core, &s.activeKey, s.equal, s.normFn, sink, peekOp)
 	default:
-		s.sel.core.state = computedClean
-		val = s.activeKey
+		changed, depsRO := s.sel.core.depsChanged(sink, peekOp, expectedApp)
+		if depsRO != nil {
+			return s.evalReadOnly(depsRO), depsRO
+		}
+		if changed {
+			val, roVrc = evalComputed(&s.sel.core, &s.activeKey, s.equal, s.normFn, sink, peekOp, expectedApp)
+		} else {
+			s.sel.core.state = computedClean
+			val = s.activeKey
+		}
 	}
 	if roVrc != nil {
 		return val, roVrc
 	}
 	s.publishActiveKey(sink)
 	return val, nil
+}
+
+func (s *Selector[K]) pullWithLocalSink(peekOp string) (K, *verifyReadContext) {
+	var localSink notifyPass
+	completed := false
+	defer func() {
+		if localSink.hasPending() {
+			localSink.finishOnExit(completed)
+		}
+	}()
+	val, roVrc := s.pull(&localSink, peekOp, nil)
+	completed = true
+	return val, roVrc
 }
 
 // publishActiveKey advances broadcastKey unconditionally when activeSubs > 0 and notifies
@@ -263,6 +305,7 @@ func (s *Selector[K]) publishActiveKey(sink *notifyPass) {
 	if equalWithKind(s.cmp, s.broadcastKey, s.activeKey) {
 		return
 	}
+	sink.bindApp(s.sel.core.ownerApp)
 	oldKey := s.broadcastKey
 	newKey := s.activeKey
 	s.broadcastKey = newKey
@@ -456,7 +499,7 @@ func (s *Selector[K]) Is(rc ReadContext, key K) bool {
 		return false
 	}
 	if isCC {
-		val, roVrc := s.pull(cc.sink, cc.peekOp)
+		val, roVrc := s.pull(cc.sink, cc.peekOp, cc.constraintApp())
 		if roVrc != nil {
 			cc.enterVerifyReadOnly(roVrc)
 			return equalWithKind(s.cmp, val, norm)
@@ -470,15 +513,16 @@ func (s *Selector[K]) Is(rc ReadContext, key K) bool {
 		return match
 	}
 	var val K
-	if s.sel.core.state == computedClean && s.sel.core.active && s.sel.core.hasValue && !s.sel.core.evaluating &&
-		(s.sel.core.ownerApp == nil || !s.sel.core.ownerApp.isVerifyReadOnly()) &&
+	if s.sel.core.ownerApp != nil && s.sel.core.state == computedClean && s.sel.core.active && s.sel.core.hasValue &&
+		!s.sel.core.evaluating && !s.sel.core.ownerApp.isVerifyReadOnly() &&
+		!hasPendingSelectors(s.sel.core.ownerApp, nil) &&
 		s.hasBroadcast && equalWithKind(s.cmp, s.broadcastKey, s.activeKey) {
 		val = s.activeKey
 	} else {
-		var localSink notifyPass
-		val, _ = s.pull(&localSink, "")
-		if localSink.hasPending() {
-			localSink.flush()
+		var roVrc *verifyReadContext
+		val, roVrc = s.pullWithLocalSink("")
+		if roVrc != nil {
+			track = false
 		}
 	}
 	match := equalWithKind(s.cmp, val, norm)
@@ -499,21 +543,22 @@ func (s *Selector[K]) isUntracked(key K) bool {
 	if s.sel.core.ownerApp != nil && s.sel.core.ownerApp.isVerifyReadOnly() {
 		return equalWithKind(s.cmp, s.evalReadOnly(s.sel.core.ownerApp.verifyCtxForReadOnly()), norm)
 	}
-	if s.sel.core.state == computedClean && s.sel.core.active && s.sel.core.hasValue && !s.sel.core.evaluating &&
+	if s.sel.core.ownerApp != nil && s.sel.core.state == computedClean && s.sel.core.active && s.sel.core.hasValue &&
+		!s.sel.core.evaluating && !hasPendingSelectors(s.sel.core.ownerApp, nil) &&
 		s.hasBroadcast && equalWithKind(s.cmp, s.broadcastKey, s.activeKey) {
 		return equalWithKind(s.cmp, s.activeKey, norm)
 	}
-	var localSink notifyPass
-	val, _ := s.pull(&localSink, "Selector.Is(nil)")
-	if localSink.hasPending() {
-		localSink.flush()
-	}
+	val, _ := s.pullWithLocalSink("Selector.Is(nil)")
 	return equalWithKind(s.cmp, val, norm)
 }
 
 func (s *Selector[K]) isFromUnboundComputed(cc *computedContext, key K) bool {
 	if s.sel.core.ownerApp != nil {
 		cc.captureApp(s.sel.core.ownerApp, "Selector.Is")
+	} else if len(s.sel.core.deps) > 0 {
+		if foundApp := collectGraphApp(s.sel.core.deps, "Selector.Is"); foundApp != nil {
+			cc.captureApp(foundApp, "Selector.Is")
+		}
 	}
 	norm, isNaN, uncomp := s.classifyKeyBucket(key)
 	if uncomp {
@@ -522,7 +567,7 @@ func (s *Selector[K]) isFromUnboundComputed(cc *computedContext, key K) bool {
 	if cc.readOnly {
 		return equalWithKind(s.cmp, s.evalReadOnly(cc.verifyCtx), norm)
 	}
-	val, roVrc := s.pull(cc.sink, cc.peekOp)
+	val, roVrc := s.pull(cc.sink, cc.peekOp, cc.constraintApp())
 	if roVrc != nil {
 		cc.enterVerifyReadOnly(roVrc)
 		return equalWithKind(s.cmp, val, norm)

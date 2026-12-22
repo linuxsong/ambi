@@ -1,5 +1,7 @@
 package core
 
+import "math"
+
 // Point represents a 2D position in logical pixels.
 type Point struct{ X, Y float32 }
 
@@ -8,6 +10,10 @@ type Size struct{ Width, Height float32 }
 
 // Rect represents an axis-aligned rectangle in logical pixels with a top-left origin.
 type Rect struct{ X, Y, Width, Height float32 }
+
+func isFinite(v float32) bool {
+	return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0)
+}
 
 func isFiniteOrInf(v float32) bool {
 	return v == v
@@ -71,9 +77,9 @@ func (r Rect) Union(o Rect) Rect {
 
 // Inset contracts r inward by amount on all four sides (or expands it when amount is negative).
 // If contraction collapses an axis, that axis clamps to zero size at the midpoint.
-// NaN inputs return the zero Rect.
+// Non-finite inputs or overflowing results return the zero Rect.
 func (r Rect) Inset(amount float32) Rect {
-	if r.hasNaN() || !isFiniteOrInf(amount) {
+	if !isFinite(r.X) || !isFinite(r.Y) || !isFinite(r.Width) || !isFinite(r.Height) || !isFinite(amount) {
 		return Rect{}
 	}
 	w := r.Width - 2*amount
@@ -88,9 +94,8 @@ func (r Rect) Inset(amount float32) Rect {
 		y = r.Y + r.Height/2
 		h = 0
 	}
-	res := Rect{X: x, Y: y, Width: w, Height: h}
-	if res.hasNaN() {
+	if !isFinite(x) || !isFinite(y) || !isFinite(w) || !isFinite(h) {
 		return Rect{}
 	}
-	return res
+	return Rect{X: x, Y: y, Width: w, Height: h}
 }

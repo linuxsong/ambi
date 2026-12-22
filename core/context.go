@@ -45,11 +45,12 @@ type ReadSource[T any] interface {
 type depNode interface {
 	depOwner() *App
 	depValidateOwner(app *App, op string, seen map[depNode]struct{})
+	depCollectApp(found **App, op string, seen *map[depNode]struct{})
 	depBind(app *App, op string)
 	depAssignOwner(app *App, seen map[depNode]struct{})
 	depVersion() uint64
 	depIsStale() bool
-	depPull(sink *notifyPass)
+	depPull(sink *notifyPass, peekOp string, expectedApp *App) *verifyReadContext
 	depPeekVersionReadOnly(vrc *verifyReadContext) uint64
 	depSubscribe(sub subscriber)
 	depUnsubscribe(sub subscriber)
@@ -111,6 +112,9 @@ func checkWriteAllowed(app *App, op string) {
 		return
 	}
 	app.checkUIThread(op)
+	if app.isVerifyReadOnly() {
+		panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
+	}
 	switch app.phase {
 	case phaseBuild, phaseComputed, phaseStyle, phasePaint, phaseMeasure, phaseVerifyReadOnly:
 		panic(lifecyclePhaseError{op: op, phase: app.phase.String()})
@@ -155,25 +159,37 @@ func checkOwnerMatch(cur, target *App, op string) {
 	}
 }
 
-// App holds isolated per-application reactive scheduling and lifecycle phase state.
 func phaseAllowsImmediateFlush(p framePhase) bool {
 	return p == phaseIdle || p == phaseDraining
 }
 
+// App holds isolated per-application reactive scheduling and lifecycle phase state.
 type App struct {
-	thread         threadGuard //nolint:unused // read under ambi_dev or race build tags.
-	phase          framePhase
-	verifyCtx      *verifyReadContext
-	notifySeq      uint64
-	batchDepth     int
-	postScheduled  bool
-	draining       bool
-	inPostHook     bool
-	postHook       func()
-	postQueue      []func()
-	pendingEffects []*effectNode
-	pendingSel     []*selectorCore
-	diagnostics    []error
+	thread           threadGuard //nolint:unused // read under ambi_dev or race build tags.
+	phase            framePhase
+	verifyCtx        *verifyReadContext
+	notifySeq        uint64
+	batchDepth       int
+	flushingSelDepth int
+	postScheduled    bool
+	draining         bool
+	inPostHook       bool
+	postHook         func()
+	postQueue        []func()
+	pendingEffects   []*effectNode
+	pendingSel       []*selectorCore
+	diagnostics      []error
+}
+
+func hasPendingSelectors(app *App, sink *notifyPass) bool {
+	if app != nil && (len(app.pendingSel) > 0 || app.flushingSelDepth > 0) {
+		return true
+	}
+	return sink != nil && (sink.selCount > 0 || len(sink.selectors) > 0)
+}
+
+func (a *App) hasPendingPostWork() bool {
+	return a != nil && (len(a.pendingSel) > 0 || len(a.pendingEffects) > 0 || len(a.postQueue) > 0)
 }
 
 func newApp() *App {
@@ -211,19 +227,15 @@ func (a *App) withPhase(p framePhase, fn func()) {
 	defer func() {
 		a.phase = prevPhase
 		a.verifyCtx = prevVRC
-		if a.batchDepth != 0 || !phaseAllowsImmediateFlush(a.phase) {
+		if a.batchDepth != 0 || !phaseAllowsImmediateFlush(a.phase) || !a.hasPendingPostWork() {
 			return
 		}
 		if completed {
-			if len(a.pendingSel) > 0 || len(a.pendingEffects) > 0 || len(a.postQueue) > 0 {
-				a.flushAfterBatch()
-			}
+			a.flushAfterBatch()
 			return
 		}
 		// During panic unwinding, skip user Selector callbacks but keep queued work scheduled.
-		if len(a.pendingEffects) > 0 || len(a.postQueue) > 0 {
-			a.schedulePost()
-		}
+		a.schedulePost()
 	}()
 	fn()
 	completed = true
@@ -241,13 +253,23 @@ func (a *App) Batch(fn func()) {
 	}
 	a.checkUIThread("App.Batch")
 	a.batchDepth++
+	completed := false
 	defer func() {
 		a.batchDepth--
-		if a.batchDepth == 0 && phaseAllowsImmediateFlush(a.phase) {
+		if a.batchDepth != 0 || !phaseAllowsImmediateFlush(a.phase) {
+			return
+		}
+		if completed {
 			a.flushAfterBatch()
+			return
+		}
+		// During panic unwinding, skip user Selector callbacks but keep queued work scheduled.
+		if a.hasPendingPostWork() {
+			a.schedulePost()
 		}
 	}()
 	fn()
+	completed = true
 }
 
 func (a *App) flushAfterBatch() {
@@ -256,15 +278,12 @@ func (a *App) flushAfterBatch() {
 		pass.selectors = a.pendingSel
 		a.pendingSel = nil
 	}
+	completed := false
 	defer func() {
-		pass.drainEffectsToApp()
-		pass.clearQueued()
-		if len(a.pendingEffects) > 0 || len(a.postQueue) > 0 {
-			a.schedulePost()
-		}
+		pass.finishOnExit(completed)
 	}()
 	pass.flushSelectors()
-	pass.drainEffectsToApp()
+	completed = true
 }
 
 func (a *App) enqueueEffect(eff *effectNode) {
@@ -310,19 +329,70 @@ func (a *App) drainPost() {
 	defer func() {
 		a.phase = prevPhase
 		a.draining = false
+		if a.hasPendingPostWork() && a.batchDepth == 0 && phaseAllowsImmediateFlush(a.phase) {
+			a.schedulePost()
+		}
 	}()
 	a.drainPostQueue()
 	a.drainPendingEffects()
+}
+
+func (a *App) runPostBatch(batch []func()) {
+	idx := 0
+	completed := false
+	defer func() {
+		if completed || idx+1 >= len(batch) {
+			return
+		}
+		rem := make([]func(), len(batch)-(idx+1)+len(a.postQueue))
+		n := copy(rem, batch[idx+1:])
+		copy(rem[n:], a.postQueue)
+		a.postQueue = rem
+	}()
+	for idx = range batch {
+		batch[idx]()
+	}
+	completed = true
 }
 
 func (a *App) drainPostQueue() {
 	for len(a.postQueue) > 0 {
 		batch := a.postQueue
 		a.postQueue = nil
-		for _, fn := range batch {
-			fn()
-		}
+		a.runPostBatch(batch)
 	}
+}
+
+func (a *App) runEffectBatch(batch []*effectNode, cx *Cx) {
+	idx := 0
+	completed := false
+	defer func() {
+		if completed || idx+1 >= len(batch) {
+			return
+		}
+		rem := make([]*effectNode, 0, len(batch)-(idx+1)+len(a.pendingEffects))
+		for _, eff := range batch[idx+1:] {
+			if eff == nil || eff.disposed {
+				if eff != nil {
+					eff.queued = false
+				}
+				continue
+			}
+			eff.queued = true
+			rem = append(rem, eff)
+		}
+		rem = append(rem, a.pendingEffects...)
+		a.pendingEffects = rem
+	}()
+	for idx = range batch {
+		eff := batch[idx]
+		if eff == nil {
+			continue
+		}
+		eff.queued = false
+		eff.runIfDirty(cx)
+	}
+	completed = true
 }
 
 func (a *App) drainPendingEffects() {
@@ -350,13 +420,8 @@ func (a *App) drainPendingEffects() {
 		}
 		batch := a.pendingEffects
 		a.pendingEffects = nil
-		for _, eff := range batch {
-			eff.queued = false
-		}
 		cx := newCx(a)
-		for _, eff := range batch {
-			eff.runIfDirty(cx)
-		}
+		a.runEffectBatch(batch, cx)
 		depth++
 		if len(a.postQueue) > 0 {
 			a.drainPostQueue()
@@ -404,7 +469,7 @@ func (cx *Cx) withEnv(keyID uint32, val any, dep *sourceCore) *Cx {
 }
 
 func (cx *Cx) recordRead(dep depNode) {
-	if cx == nil || cx.readTarget == nil {
+	if cx == nil || cx.readTarget == nil || cx.app.isVerifyReadOnly() {
 		return
 	}
 	cx.readTarget.record(dep)
@@ -537,6 +602,7 @@ func (r *readRecorder) record(dep depNode) {
 // cannot read tree-scoped EnvironmentContext or FrameClock at compile time.
 type computedContext struct {
 	app         *App
+	expectedApp *App
 	capturedApp *App
 	readOnly    bool
 	verifyCtx   *verifyReadContext
@@ -557,6 +623,16 @@ func (c *computedContext) effectiveApp() *App {
 	return c.capturedApp
 }
 
+func (c *computedContext) constraintApp() *App {
+	if c == nil {
+		return nil
+	}
+	if cur := c.effectiveApp(); cur != nil {
+		return cur
+	}
+	return c.expectedApp
+}
+
 func (c *computedContext) captureApp(target *App, op string) {
 	if c == nil || target == nil {
 		return
@@ -564,6 +640,9 @@ func (c *computedContext) captureApp(target *App, op string) {
 	if cur := c.effectiveApp(); cur != nil {
 		checkOwnerMatch(cur, target, op)
 		return
+	}
+	if c.expectedApp != nil && target != c.expectedApp {
+		panic(lifecyclePhaseError{op: op, phase: "cross-app access"})
 	}
 	target.checkUIThread(op)
 	if target.isVerifyReadOnly() {
@@ -575,6 +654,7 @@ func (c *computedContext) captureApp(target *App, op string) {
 		checkPeekAllowed(target, c.peekOp)
 	}
 	c.capturedApp = target
+	c.peekOp = ""
 	c.prevPhase = target.phase
 	target.phase = phaseComputed
 	c.phasePushed = true
@@ -584,18 +664,24 @@ func (c *computedContext) enterVerifyReadOnly(vrc *verifyReadContext) {
 	if c == nil {
 		return
 	}
+	if vrc != nil {
+		checkOwnerMatch(vrc.app, c.constraintApp(), "Computed")
+	}
 	c.readOnly = true
 	if c.verifyCtx == nil {
 		if vrc != nil {
 			c.verifyCtx = vrc
 		} else {
-			c.verifyCtx = &verifyReadContext{app: c.effectiveApp()}
+			c.verifyCtx = &verifyReadContext{app: c.constraintApp()}
 		}
 	}
 	if c.capturedApp != nil && c.verifyCtx.app == nil {
 		c.verifyCtx.app = c.capturedApp
 	}
 	c.restorePhase()
+	if c.effectiveApp() == nil && c.verifyCtx.app != nil {
+		c.capturedApp = c.verifyCtx.app
+	}
 }
 
 func (c *computedContext) restorePhase() {

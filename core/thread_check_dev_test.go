@@ -27,4 +27,8 @@ func TestCrossThreadWriteAndPeekPanic(t *testing.T) {
 	runOffThread("State.Set", func() { s.Set(20) })
 	runOffThread("State.Peek", func() { _ = s.Peek() })
 	runOffThread("State.Get(nil)", func() { _ = s.Get(nil) })
+
+	list := NewList(1, 2, 3)
+	_ = list.Len(cx)
+	runOffThread("List.SplicesSince", func() { _, _, _ = list.SplicesSince(0) })
 }

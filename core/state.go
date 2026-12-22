@@ -181,6 +181,23 @@ func (p *notifyPass) init(app *App) {
 	p.id = (uint64(1) << 63) | orphanNotifySeq.Add(1)
 }
 
+func (p *notifyPass) bindApp(app *App) {
+	if p == nil || app == nil {
+		return
+	}
+	if p.app == nil {
+		p.app = app
+		if p.id == 0 {
+			app.notifySeq++
+			p.id = app.notifySeq
+		}
+		return
+	}
+	if p.app != app {
+		panic(lifecyclePhaseError{op: "notifyPass", phase: "cross-app access"})
+	}
+}
+
 func (p *notifyPass) hasPending() bool {
 	return p != nil && (p.selCount > 0 || len(p.selectors) > 0 || len(p.effects) > 0)
 }
@@ -197,6 +214,9 @@ func (p *notifyPass) drainEffectsToApp() {
 }
 
 func (p *notifyPass) parkSelectorsOnApp() {
+	if p.app == nil {
+		return
+	}
 	for {
 		sel, ok := p.popSelector()
 		if !ok {
@@ -208,7 +228,11 @@ func (p *notifyPass) parkSelectorsOnApp() {
 }
 
 func (p *notifyPass) addSelector(sel *selectorCore) {
-	if sel == nil || sel.queued {
+	if sel == nil {
+		return
+	}
+	p.bindApp(sel.core.ownerApp)
+	if sel.queued {
 		return
 	}
 	sel.queued = true
@@ -224,6 +248,7 @@ func (p *notifyPass) addEffect(eff *effectNode, dirty bool) {
 	if eff == nil || eff.disposed {
 		return
 	}
+	p.bindApp(eff.app)
 	prev := eff.state
 	if dirty {
 		eff.state = computedDirty
@@ -279,6 +304,11 @@ func (p *notifyPass) popSelector() (*selectorCore, bool) {
 }
 
 func (p *notifyPass) flushSelectors() {
+	app := p.app
+	if app != nil {
+		app.flushingSelDepth++
+		defer func() { app.flushingSelDepth-- }()
+	}
 	for {
 		sel, ok := p.popSelector()
 		if !ok {
@@ -289,22 +319,31 @@ func (p *notifyPass) flushSelectors() {
 	}
 }
 
+func (p *notifyPass) finalize() {
+	p.drainEffectsToApp()
+	p.parkSelectorsOnApp()
+	p.clearQueued()
+	if p.app != nil && p.app.batchDepth == 0 && phaseAllowsImmediateFlush(p.app.phase) && p.app.hasPendingPostWork() {
+		p.app.schedulePost()
+	}
+}
+
+func (p *notifyPass) finishOnExit(completed bool) {
+	if completed {
+		p.flush()
+		return
+	}
+	p.finalize()
+}
+
 func (p *notifyPass) flush() {
-	defer func() {
-		p.drainEffectsToApp()
-		p.clearQueued()
-		if p.app != nil && p.app.batchDepth == 0 && phaseAllowsImmediateFlush(p.app.phase) &&
-			(len(p.app.pendingEffects) > 0 || len(p.app.postQueue) > 0) {
-			p.app.schedulePost()
-		}
-	}()
+	defer p.finalize()
 	if p.app != nil && (p.app.batchDepth > 0 || !phaseAllowsImmediateFlush(p.app.phase)) {
 		p.parkSelectorsOnApp()
 		p.drainEffectsToApp()
 		return
 	}
 	p.flushSelectors()
-	p.drainEffectsToApp()
 }
 
 type sourceCore struct {
@@ -317,6 +356,16 @@ func (s *sourceCore) depOwner() *App { return s.ownerApp }
 
 func (s *sourceCore) depValidateOwner(app *App, op string, _ map[depNode]struct{}) {
 	checkOwnerMatch(s.ownerApp, app, op)
+}
+
+func (s *sourceCore) depCollectApp(found **App, op string, _ *map[depNode]struct{}) {
+	if s.ownerApp == nil {
+		return
+	}
+	if *found != nil && *found != s.ownerApp {
+		panic(lifecyclePhaseError{op: op, phase: "cross-app access"})
+	}
+	*found = s.ownerApp
 }
 
 func (s *sourceCore) depBind(app *App, op string) {
@@ -333,7 +382,7 @@ func (s *sourceCore) depVersion() uint64 { return s.version }
 
 func (s *sourceCore) depIsStale() bool { return false }
 
-func (s *sourceCore) depPull(*notifyPass) {}
+func (s *sourceCore) depPull(*notifyPass, string, *App) *verifyReadContext { return nil }
 
 func (s *sourceCore) depPeekVersionReadOnly(*verifyReadContext) uint64 { return s.version }
 
@@ -347,8 +396,14 @@ func (s *sourceCore) notifyChanged() {
 		return
 	}
 	pass := newNotifyPass(s.ownerApp)
+	completed := false
+	defer func() {
+		if pass.hasPending() {
+			pass.finishOnExit(completed)
+		}
+	}()
 	s.subs.notify(&pass, true)
-	pass.flush()
+	completed = true
 }
 
 // State holds observable comparable UI state using 5-tier safe equality

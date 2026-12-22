@@ -32,6 +32,25 @@ func (t *ReadTracker) depValidateOwner(app *App, op string, seen map[depNode]str
 	}
 }
 
+func (t *ReadTracker) depCollectApp(found **App, op string, seen *map[depNode]struct{}) {
+	if *seen == nil {
+		*seen = make(map[depNode]struct{})
+	}
+	if _, ok := (*seen)[t]; ok {
+		return
+	}
+	(*seen)[t] = struct{}{}
+	if t.ownerApp != nil {
+		if *found != nil && *found != t.ownerApp {
+			panic(lifecyclePhaseError{op: op, phase: "cross-app access"})
+		}
+		*found = t.ownerApp
+	}
+	for _, rec := range t.deps {
+		rec.dep.depCollectApp(found, op, seen)
+	}
+}
+
 func (t *ReadTracker) depAssignOwner(app *App, seen map[depNode]struct{}) {
 	if _, ok := seen[t]; ok {
 		return
@@ -68,7 +87,9 @@ func (t *ReadTracker) depVersion() uint64 { return t.version }
 
 func (t *ReadTracker) depIsStale() bool { return t.state != computedClean }
 
-func (t *ReadTracker) depPull(sink *notifyPass) { t.pull(sink) }
+func (t *ReadTracker) depPull(sink *notifyPass, peekOp string, expectedApp *App) *verifyReadContext {
+	return t.pull(sink, peekOp, expectedApp)
+}
 
 func (t *ReadTracker) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
 	if vrc.checks == nil {
@@ -152,17 +173,44 @@ func (t *ReadTracker) onInvalidate(pass *notifyPass, dirty bool) {
 	t.subs.notify(pass, false)
 }
 
-func (t *ReadTracker) pull(sink *notifyPass) {
+func (t *ReadTracker) pull(sink *notifyPass, peekOp string, expectedApp *App) *verifyReadContext {
 	if t.evaluating {
 		panic("core: cycle detected in ReadTracker evaluation")
 	}
-	if t.state == computedClean && t.active {
-		return
+	if owner := t.ownerApp; owner != nil {
+		checkOwnerMatch(expectedApp, owner, "ReadTracker")
+		owner.checkUIThread("ReadTracker")
+		if owner.isVerifyReadOnly() {
+			return owner.verifyCtxForReadOnly()
+		}
+		if peekOp != "" {
+			checkPeekAllowed(owner, peekOp)
+			peekOp = ""
+		}
+		expectedApp = owner
+	} else if len(t.deps) > 0 {
+		if foundApp := collectGraphApp(t.deps, "ReadTracker"); foundApp != nil {
+			checkOwnerMatch(expectedApp, foundApp, "ReadTracker")
+			foundApp.checkUIThread("ReadTracker")
+			if foundApp.isVerifyReadOnly() {
+				return foundApp.verifyCtxForReadOnly()
+			}
+			if peekOp != "" {
+				checkPeekAllowed(foundApp, peekOp)
+				peekOp = ""
+			}
+			expectedApp = foundApp
+		}
+	}
+	if t.ownerApp != nil && t.state == computedClean && t.active && !hasPendingSelectors(t.ownerApp, sink) {
+		return nil
 	}
 	t.evaluating = true
 	defer func() { t.evaluating = false }()
 	for i := range t.deps {
-		t.deps[i].dep.depPull(sink)
+		if roVrc := t.deps[i].dep.depPull(sink, peekOp, expectedApp); roVrc != nil {
+			return roVrc
+		}
 	}
 	changed := false
 	for i := range t.deps {
@@ -176,6 +224,20 @@ func (t *ReadTracker) pull(sink *notifyPass) {
 		t.version++
 	}
 	t.state = computedClean
+	return nil
+}
+
+func (t *ReadTracker) pullWithLocalSink(peekOp string) *verifyReadContext {
+	var localSink notifyPass
+	completed := false
+	defer func() {
+		if localSink.hasPending() {
+			localSink.finishOnExit(completed)
+		}
+	}()
+	roVrc := t.pull(&localSink, peekOp, nil)
+	completed = true
+	return roVrc
 }
 
 // Track runs fn under a child ReadContext inheriting parent's ownerApp and verifyReadOnly
@@ -183,6 +245,14 @@ func (t *ReadTracker) pull(sink *notifyPass) {
 // reactive dependencies into the tracker without clearing prior edges.
 func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 	if t == nil || fn == nil {
+		return
+	}
+	parentCC, hasParentCC := parent.(*computedContext)
+	if parentCC == nil {
+		hasParentCC = false
+	}
+	if hasParentCC && parentCC.app == nil {
+		t.trackFromUnboundComputed(parentCC, fn)
 		return
 	}
 	app, vrc, track, isNil := inspectReadContext(parent)
@@ -196,9 +266,7 @@ func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 		targetApp = t.ownerApp
 	}
 	if targetApp == nil && len(t.deps) > 0 {
-		if roApp := findVerifyReadOnlyApp(t.deps, nil); roApp != nil {
-			targetApp = roApp
-		}
+		targetApp = collectGraphApp(t.deps, "ReadTracker.Track")
 	}
 	readOnly := vrc != nil || (targetApp != nil && targetApp.isVerifyReadOnly())
 	if readOnly && vrc == nil {
@@ -208,6 +276,10 @@ func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 		t.depBind(app, "ReadTracker.Track")
 	} else {
 		checkOwnerMatch(t.ownerApp, app, "ReadTracker.Track")
+	}
+	if targetApp != nil && !readOnly && peekOp != "" {
+		checkPeekAllowed(targetApp, peekOp)
+		peekOp = ""
 	}
 	if t.evaluating {
 		panic("core: cycle detected in ReadTracker evaluation")
@@ -220,12 +292,10 @@ func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 		prevVRC = targetApp.verifyCtx
 		if readOnly {
 			targetApp.verifyCtx = vrc
-		} else {
-			targetApp.phase = phaseComputed
 		}
+		targetApp.phase = phaseComputed
 	}
 	var localSink notifyPass
-	parentCC, hasParentCC := parent.(*computedContext)
 	sink := &localSink
 	if hasParentCC {
 		sink = parentCC.sink
@@ -233,27 +303,92 @@ func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 			peekOp = parentCC.peekOp
 		}
 	}
+	ctx := computedContext{app: targetApp, expectedApp: targetApp, readOnly: readOnly, verifyCtx: vrc, sink: sink, peekOp: peekOp}
+	completed := false
 	defer func() {
+		ctx.restorePhase()
 		t.evaluating = false
 		if targetApp != nil {
 			targetApp.phase = prevPhase
 			targetApp.verifyCtx = prevVRC
 		}
 		if !hasParentCC && localSink.hasPending() {
-			localSink.flush()
+			localSink.finishOnExit(completed)
 		}
 	}()
-	ctx := computedContext{app: targetApp, readOnly: readOnly, verifyCtx: vrc, sink: sink, peekOp: peekOp}
-	defer ctx.restorePhase()
 	fn(&ctx)
+	completed = true
 	if ctx.readOnly {
-		if hasParentCC && !readOnly {
+		if hasParentCC && !parentCC.readOnly {
+			ctx.restorePhase()
 			parentCC.enterVerifyReadOnly(ctx.verifyCtx)
 		}
 		return
 	}
 	if ctx.capturedApp != nil {
 		validateAndBindWithDeps(t, ctx.recorder.reads, ctx.capturedApp, "ReadTracker.Track")
+	}
+	t.mergeDeps(ctx.recorder.reads)
+}
+
+func (t *ReadTracker) trackFromUnboundComputed(parentCC *computedContext, fn func(rc ReadContext)) {
+	if t.ownerApp != nil {
+		checkOwnerMatch(parentCC.constraintApp(), t.ownerApp, "ReadTracker.Track")
+		parentCC.captureApp(t.ownerApp, "ReadTracker.Track")
+	} else if len(t.deps) > 0 {
+		if foundApp := collectGraphApp(t.deps, "ReadTracker.Track"); foundApp != nil {
+			parentCC.captureApp(foundApp, "ReadTracker.Track")
+		}
+	}
+	app, vrc, _, _ := inspectReadContext(parentCC)
+	readOnly := vrc != nil || (app != nil && app.isVerifyReadOnly())
+	if readOnly && vrc == nil {
+		vrc = app.verifyCtxForReadOnly()
+	}
+	if t.evaluating {
+		panic("core: cycle detected in ReadTracker evaluation")
+	}
+	t.evaluating = true
+	var prevPhase framePhase
+	var prevVRC *verifyReadContext
+	if app != nil {
+		prevPhase = app.phase
+		prevVRC = app.verifyCtx
+		if readOnly {
+			app.verifyCtx = vrc
+		}
+		app.phase = phaseComputed
+	}
+	ctx := computedContext{
+		app:         nil,
+		expectedApp: parentCC.constraintApp(),
+		readOnly:    readOnly,
+		verifyCtx:   vrc,
+		sink:        parentCC.sink,
+		peekOp:      parentCC.peekOp,
+	}
+	defer func() {
+		ctx.restorePhase()
+		t.evaluating = false
+		if app != nil {
+			app.phase = prevPhase
+			app.verifyCtx = prevVRC
+		}
+	}()
+	fn(&ctx)
+	if ctx.readOnly {
+		if !parentCC.readOnly {
+			ctx.restorePhase()
+			parentCC.enterVerifyReadOnly(ctx.verifyCtx)
+		}
+		return
+	}
+	if ctx.capturedApp != nil {
+		validateAndBindWithDeps(t, ctx.recorder.reads, ctx.capturedApp, "ReadTracker.Track")
+		ctx.restorePhase()
+		parentCC.captureApp(ctx.capturedApp, "ReadTracker.Track")
+	} else if app != nil && len(ctx.recorder.reads) > 0 {
+		validateAndBindWithDeps(t, ctx.recorder.reads, app, "ReadTracker.Track")
 	}
 	t.mergeDeps(ctx.recorder.reads)
 }
@@ -298,8 +433,18 @@ func (t *ReadTracker) Reset() {
 	if t == nil {
 		return
 	}
-	if t.ownerApp != nil {
-		t.ownerApp.checkUIThread("ReadTracker.Reset")
+	if t.evaluating {
+		panic("core: cannot Reset ReadTracker during evaluation")
+	}
+	owner := t.ownerApp
+	if owner == nil && len(t.deps) > 0 {
+		owner = collectGraphApp(t.deps, "ReadTracker.Reset")
+	}
+	if owner != nil {
+		owner.checkUIThread("ReadTracker.Reset")
+		if owner.isVerifyReadOnly() {
+			panic(lifecyclePhaseError{op: "ReadTracker.Reset", phase: phaseVerifyReadOnly.String()})
+		}
 	}
 	if t.active {
 		for _, rec := range t.deps {
@@ -326,14 +471,15 @@ func (t *ReadTracker) Version(rc ReadContext) uint64 {
 			return t.depPeekVersionReadOnly(t.ownerApp.verifyCtxForReadOnly())
 		}
 		if t.ownerApp == nil && len(t.deps) > 0 {
-			if roApp := findVerifyReadOnlyApp(t.deps, nil); roApp != nil {
-				return t.depPeekVersionReadOnly(roApp.verifyCtxForReadOnly())
+			if foundApp := collectGraphApp(t.deps, "ReadTracker.Version(nil)"); foundApp != nil {
+				if foundApp.isVerifyReadOnly() {
+					return t.depPeekVersionReadOnly(foundApp.verifyCtxForReadOnly())
+				}
+				checkPeekAllowed(foundApp, "ReadTracker.Version(nil)")
 			}
 		}
-		var localSink notifyPass
-		t.pull(&localSink)
-		if localSink.hasPending() {
-			localSink.flush()
+		if roVrc := t.pullWithLocalSink("ReadTracker.Version(nil)"); roVrc != nil {
+			return t.depPeekVersionReadOnly(roVrc)
 		}
 		return t.version
 	}
@@ -344,17 +490,18 @@ func (t *ReadTracker) Version(rc ReadContext) uint64 {
 	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
 		if t.ownerApp != nil {
 			cc.captureApp(t.ownerApp, "ReadTracker.Version")
+		} else if len(t.deps) > 0 {
+			if foundApp := collectGraphApp(t.deps, "ReadTracker.Version"); foundApp != nil {
+				cc.captureApp(foundApp, "ReadTracker.Version")
+			}
 		}
 		if cc.readOnly {
 			return t.depPeekVersionReadOnly(cc.verifyCtx)
 		}
-		if t.ownerApp == nil && len(t.deps) > 0 {
-			if roApp := findVerifyReadOnlyApp(t.deps, nil); roApp != nil {
-				cc.enterVerifyReadOnly(roApp.verifyCtxForReadOnly())
-				return t.depPeekVersionReadOnly(cc.verifyCtx)
-			}
+		if roVrc := t.pull(cc.sink, cc.peekOp, cc.constraintApp()); roVrc != nil {
+			cc.enterVerifyReadOnly(roVrc)
+			return t.depPeekVersionReadOnly(cc.verifyCtx)
 		}
-		t.pull(cc.sink)
 		if t.ownerApp != nil {
 			cc.captureApp(t.ownerApp, "ReadTracker.Version")
 			if cc.readOnly {
@@ -370,14 +517,15 @@ func (t *ReadTracker) Version(rc ReadContext) uint64 {
 		checkOwnerMatch(t.ownerApp, app, "ReadTracker.Version")
 	}
 	if cc, ok := rc.(*computedContext); ok {
-		t.pull(cc.sink)
+		if roVrc := t.pull(cc.sink, cc.peekOp, cc.constraintApp()); roVrc != nil {
+			cc.enterVerifyReadOnly(roVrc)
+			return t.depPeekVersionReadOnly(cc.verifyCtx)
+		}
 		cc.recordRead(t)
 		return t.version
 	}
-	var localSink notifyPass
-	t.pull(&localSink)
-	if localSink.hasPending() {
-		localSink.flush()
+	if roVrc := t.pullWithLocalSink(""); roVrc != nil {
+		return t.depPeekVersionReadOnly(roVrc)
 	}
 	if track {
 		rc.recordRead(t)

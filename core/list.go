@@ -76,6 +76,17 @@ func (d *listDepNode) depValidateOwner(app *App, op string, _ map[depNode]struct
 	checkOwnerMatch(d.depOwner(), app, op)
 }
 
+func (d *listDepNode) depCollectApp(found **App, op string, _ *map[depNode]struct{}) {
+	owner := d.depOwner()
+	if owner == nil {
+		return
+	}
+	if *found != nil && *found != owner {
+		panic(lifecyclePhaseError{op: op, phase: "cross-app access"})
+	}
+	*found = owner
+}
+
 func (d *listDepNode) depBind(app *App, op string) {
 	if d.host != nil {
 		d.host.bindApp(app, op)
@@ -102,7 +113,7 @@ func (d *listDepNode) depVersion() uint64 { return d.src.version }
 
 func (d *listDepNode) depIsStale() bool { return false }
 
-func (d *listDepNode) depPull(*notifyPass) {}
+func (d *listDepNode) depPull(*notifyPass, string, *App) *verifyReadContext { return nil }
 
 func (d *listDepNode) depPeekVersionReadOnly(*verifyReadContext) uint64 { return d.src.version }
 
@@ -175,6 +186,9 @@ func (l *List[T]) Version(rc ReadContext) uint64 {
 func (l *List[T]) SplicesSince(sinceVersion uint64) (splices []ListSplice, currentVersion uint64, ok bool) {
 	if l == nil {
 		return nil, 0, true
+	}
+	if l.ownerApp != nil {
+		l.ownerApp.checkUIThread("List.SplicesSince")
 	}
 	cur := l.contentDep.src.version
 	if sinceVersion == cur {
@@ -262,14 +276,23 @@ func (l *List[T]) notifySources(lenChanged bool) {
 	if lenChanged {
 		l.lenDep.src.version++
 	}
+	if l.contentDep.src.subs.len() == 0 && (!lenChanged || l.lenDep.src.subs.len() == 0) {
+		return
+	}
 	pass := newNotifyPass(l.ownerApp)
+	completed := false
+	defer func() {
+		if pass.hasPending() {
+			pass.finishOnExit(completed)
+		}
+	}()
 	if l.contentDep.src.subs.len() > 0 {
 		l.contentDep.src.subs.notify(&pass, true)
 	}
 	if lenChanged && l.lenDep.src.subs.len() > 0 {
 		l.lenDep.src.subs.notify(&pass, true)
 	}
-	pass.flush()
+	completed = true
 }
 
 // Set replaces the element at index and notifies content subscribers without waking length-only subscribers.

@@ -41,11 +41,15 @@ type InitContext struct {
 	resources []scopedLifecycle
 	effects   []*effectNode
 	propsSlot any
+	sealed    bool
 }
 
 func (ic *InitContext) registerScopeResource(r scopedLifecycle) {
 	if ic == nil {
 		panic("core: InitContext is nil")
+	}
+	if ic.sealed {
+		panic("core: InitContext has already been sealed")
 	}
 	if r == nil {
 		return
@@ -136,7 +140,7 @@ func (n *effectNode) replaceDeps(next []depRecord) {
 }
 
 func (n *effectNode) onInvalidate(pass *notifyPass, dirty bool) {
-	if n.disposed {
+	if n.disposed || n.running {
 		return
 	}
 	pass.addEffect(n, dirty)
@@ -144,18 +148,28 @@ func (n *effectNode) onInvalidate(pass *notifyPass, dirty bool) {
 
 func (n *effectNode) checkDepsChanged() bool {
 	var localSink notifyPass
+	changed := false
+	completed := false
 	defer func() {
 		if localSink.hasPending() {
-			localSink.flush()
+			localSink.finishOnExit(completed)
 		}
 	}()
 	for _, rec := range n.deps {
-		rec.dep.depPull(&localSink)
+		if roVrc := rec.dep.depPull(&localSink, "", n.app); roVrc != nil {
+			if rec.dep.depPeekVersionReadOnly(roVrc) != rec.version {
+				changed = true
+				break
+			}
+			continue
+		}
 		if rec.dep.depVersion() != rec.version {
-			return true
+			changed = true
+			break
 		}
 	}
-	return false
+	completed = true
+	return changed
 }
 
 func (n *effectNode) buildEffectCx(cx *Cx, recorder *readRecorder) *Cx {
@@ -180,28 +194,34 @@ func (n *effectNode) runIfDirty(cx *Cx) {
 		return
 	}
 	n.state = computedClean
+	var recorder readRecorder
+	var cleanup func()
+	startedFn := false
+	completed := false
+	n.running = true
+	defer func() {
+		n.running = false
+		if completed {
+			return
+		}
+		if n.disposed {
+			n.clearDeps()
+			return
+		}
+		if startedFn {
+			n.replaceDeps(recorder.reads)
+		}
+	}()
 	if old := n.cleanup; old != nil {
 		n.cleanup = nil
 		old()
 	}
 	if n.disposed {
+		completed = true
 		return
 	}
-	var recorder readRecorder
 	effCx := n.buildEffectCx(cx, &recorder)
-	n.running = true
-	var cleanup func()
-	completed := false
-	defer func() {
-		n.running = false
-		if !completed {
-			if n.disposed {
-				n.clearDeps()
-			} else {
-				n.replaceDeps(recorder.reads)
-			}
-		}
-	}()
+	startedFn = true
 	cleanup = n.fn(effCx)
 	completed = true
 	if n.disposed {
@@ -274,6 +294,9 @@ func isNilScope(scope Scope) bool {
 func Effect(scope Scope, fn func(cx *Cx) (cleanup func())) EffectHandle {
 	if isNilScope(scope) {
 		panic("core: Effect requires a non-nil Scope")
+	}
+	if ic, ok := scope.(*InitContext); ok && ic.sealed {
+		panic("core: InitContext has already been sealed")
 	}
 	if cx, ok := scope.(*Cx); ok && cx.app != nil {
 		checkWriteAllowed(cx.app, "Effect")
@@ -467,6 +490,7 @@ func (s *componentSlot) registerScopeResource(r scopedLifecycle) {
 
 func newComponentSlot[C any](m Mounted[C]) *componentSlot {
 	ic := &InitContext{}
+	defer func() { ic.sealed = true }()
 	comp := m.create(ic)
 	return &componentSlot{
 		comp:      comp,

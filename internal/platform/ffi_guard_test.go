@@ -1,0 +1,346 @@
+package platform
+
+import (
+	"bytes"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestFFIFatalPanicFormat(t *testing.T) {
+	t.Parallel()
+	var nilPanic *FFIFatalPanic
+	if got := nilPanic.String(); got != "" {
+		t.Fatalf("nil String() = %q, want empty", got)
+	}
+	if got := nilPanic.Error(); got != "" {
+		t.Fatalf("nil Error() = %q, want empty", got)
+	}
+	fp := &FFIFatalPanic{Value: "root-boom", Stack: []byte("goroutine 1 [running]:\nframe()\n")}
+	got := fp.Error()
+	if !strings.Contains(got, "root-boom") || !strings.Contains(got, "frame()") {
+		t.Fatalf("Error() = %q, want value and stack", got)
+	}
+}
+
+func TestFFIGuardZeroAllocFastPath(t *testing.T) {
+	g := NewFFIGuard(nil)
+	work := func() int { return 42 }
+	call := func() int {
+		if g.Tripped() {
+			return -1
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				g.Catch(r)
+			}
+		}()
+		return work()
+	}
+	if allocs := testing.AllocsPerRun(1000, func() {
+		if got := call(); got != 42 {
+			t.Fatalf("call() = %d, want 42", got)
+		}
+	}); allocs != 0 {
+		t.Fatalf("fast path allocs = %v, want 0", allocs)
+	}
+}
+
+func TestFFIGuardFirstPanicWinsAndAbortsOnce(t *testing.T) {
+	t.Parallel()
+	var aborts atomic.Int32
+	g := NewFFIGuard(func() { aborts.Add(1) })
+	defer g.DisarmWatchdog()
+
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range workers {
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			g.Catch(id)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if !g.Tripped() {
+		t.Fatal("guard did not trip")
+	}
+	if got := aborts.Load(); got != 1 {
+		t.Fatalf("abort count = %d, want 1", got)
+	}
+	first := g.Fatal()
+	if first == nil || len(first.Stack) == 0 {
+		t.Fatalf("first fatal = %#v, want non-empty stack", first)
+	}
+	g.Catch("second-panic")
+	if got := g.Fatal(); got != first {
+		t.Fatalf("second panic overwrote first fatal: got %#v, want %#v", got, first)
+	}
+	if got := aborts.Load(); got != 1 {
+		t.Fatalf("abort count after second panic = %d, want 1", got)
+	}
+	// Re-entrant entry must short-circuit without executing the body.
+	ran := false
+	func() {
+		if g.Tripped() {
+			return
+		}
+		ran = true
+	}()
+	if ran {
+		t.Fatal("re-entrant call executed after guard tripped")
+	}
+}
+
+func TestFFIGuardWatchdogDisarmPreventsTimeout(t *testing.T) {
+	t.Parallel()
+	var fired atomic.Bool
+	g := NewFFIGuard(nil)
+	g.timeout = 25 * time.Millisecond
+	g.onTimeout = func(*FFIFatalPanic) { fired.Store(true) }
+
+	g.Catch("clean-unwind")
+	g.DisarmWatchdog()
+	time.Sleep(60 * time.Millisecond)
+
+	if fired.Load() {
+		t.Fatal("watchdog fired after DisarmWatchdog")
+	}
+}
+
+func TestFFIGuardWatchdogFiresOnTimeout(t *testing.T) {
+	t.Parallel()
+	fired := make(chan *FFIFatalPanic, 1)
+	g := NewFFIGuard(nil)
+	g.timeout = 20 * time.Millisecond
+	g.onTimeout = func(fp *FFIFatalPanic) { fired <- fp }
+
+	g.Catch("stuck-modal")
+	select {
+	case fp := <-fired:
+		if fp == nil || fp.Value != "stuck-modal" || len(fp.Stack) == 0 {
+			t.Fatalf("watchdog payload = %#v, want stuck-modal with stack", fp)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("watchdog did not fire within timeout")
+	}
+}
+
+func TestFFIGuardReportedPreventsConcurrentDoubleWrite(t *testing.T) {
+	// Not parallel: overrides package-level stderr/exit hooks.
+	origWrite, origExit := ffiWriteStderr, ffiExit
+	defer func() { ffiWriteStderr, ffiExit = origWrite, origExit }()
+
+	var mu sync.Mutex
+	var writes int
+	var buf bytes.Buffer
+	var exitCode atomic.Int32
+	ffiWriteStderr = func(msg string) {
+		mu.Lock()
+		writes++
+		buf.WriteString(msg)
+		mu.Unlock()
+	}
+	ffiExit = func(code int) {
+		exitCode.Store(int32(code))
+	}
+
+	g := NewFFIGuard(nil)
+	g.timeout = time.Hour
+	g.Catch("race-check")
+	fp := g.Fatal()
+
+	// Exercise default fireTimeout branch vs RethrowIfFatal concurrently.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		g.fireTimeout(fp)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		defer func() {
+			if r := recover(); r != fp {
+				t.Errorf("rethrow panic = %#v, want %#v", r, fp)
+			}
+		}()
+		g.RethrowIfFatal()
+	}()
+	close(start)
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if writes != 1 {
+		t.Fatalf("stderr writes = %d, want 1", writes)
+	}
+	if !strings.Contains(buf.String(), "race-check") {
+		t.Fatalf("stderr missing panic value: %q", buf.String())
+	}
+	if code := exitCode.Load(); code != 0 && code != 2 {
+		t.Fatalf("unexpected exit code %d", code)
+	}
+}
+
+func TestFFIGuardDefaultTimeoutPath(t *testing.T) {
+	// Not parallel: overrides package-level stderr/exit hooks.
+	origWrite, origExit := ffiWriteStderr, ffiExit
+	defer func() { ffiWriteStderr, ffiExit = origWrite, origExit }()
+
+	var mu sync.Mutex
+	var buf bytes.Buffer
+	exited := make(chan int, 1)
+	ffiWriteStderr = func(msg string) {
+		mu.Lock()
+		buf.WriteString(msg)
+		mu.Unlock()
+	}
+	ffiExit = func(code int) {
+		exited <- code
+	}
+
+	g := NewFFIGuard(nil)
+	g.timeout = 15 * time.Millisecond
+	g.Catch("default-watchdog")
+	select {
+	case code := <-exited:
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("default watchdog did not exit")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(buf.String(), "default-watchdog") {
+		t.Fatalf("stderr missing value: %q", buf.String())
+	}
+}
+
+func TestFFIGuardRethrowAndNilSafety(t *testing.T) {
+	// Not parallel: overrides package-level stderr/exit hooks.
+	origWrite := ffiWriteStderr
+	defer func() { ffiWriteStderr = origWrite }()
+	ffiWriteStderr = func(string) {}
+
+	var nilGuard *FFIGuard
+	if nilGuard.Tripped() || nilGuard.Fatal() != nil {
+		t.Fatal("nil guard must report not tripped and nil fatal")
+	}
+	nilGuard.DisarmWatchdog()
+	nilGuard.RethrowIfFatal()
+
+	g := NewFFIGuard(nil)
+	g.timeout = 0 // Verify effectiveTimeout falls back to DefaultFFIWatchdogTimeout.
+	if got := g.effectiveTimeout(); got != DefaultFFIWatchdogTimeout {
+		t.Fatalf("effectiveTimeout() = %v, want %v", got, DefaultFFIWatchdogTimeout)
+	}
+	g.RethrowIfFatal() // No-op before Catch.
+	g.Catch("rethrow-me")
+	defer func() {
+		r := recover()
+		fp, ok := r.(*FFIFatalPanic)
+		if !ok || fp.Value != "rethrow-me" || len(fp.Stack) == 0 {
+			t.Fatalf("recovered = %#v, want *FFIFatalPanic(rethrow-me)", r)
+		}
+	}()
+	g.RethrowIfFatal()
+}
+
+func TestActiveFFIGuardLifecycleAndUnscopedFallback(t *testing.T) {
+	// Not parallel: manipulates package-level activeFFIGuard and stderr/exit hooks.
+	origWrite, origExit := ffiWriteStderr, ffiExit
+	defer func() {
+		ffiWriteStderr, ffiExit = origWrite, origExit
+		activeFFIGuard.Store(nil)
+	}()
+
+	var mu sync.Mutex
+	var buf bytes.Buffer
+	var exitCode int
+	ffiWriteStderr = func(msg string) {
+		mu.Lock()
+		buf.WriteString(msg)
+		mu.Unlock()
+	}
+	ffiExit = func(code int) {
+		exitCode = code
+	}
+
+	activeFFIGuard.Store(nil)
+	if ActiveFFIGuard() != nil || ActiveFFITripped() {
+		t.Fatal("expected no active guard")
+	}
+	// Unscoped fallback via CatchActiveFFIPanic and nil guard Catch.
+	CatchActiveFFIPanic("unscoped-init")
+	if exitCode != 2 {
+		t.Fatalf("exit code = %d, want 2", exitCode)
+	}
+	mu.Lock()
+	if !strings.Contains(buf.String(), "unscoped-init") {
+		mu.Unlock()
+		t.Fatalf("stderr missing unscoped-init: %q", buf.String())
+	}
+	buf.Reset()
+	exitCode = 0
+	mu.Unlock()
+
+	var nilGuard *FFIGuard
+	nilGuard.Catch("nil-guard-catch")
+	if exitCode != 2 || !strings.Contains(buf.String(), "nil-guard-catch") {
+		t.Fatalf("nil guard Catch exit=%d buf=%q", exitCode, buf.String())
+	}
+
+	// EndActiveFFIGuard must not clear a newer guard.
+	g1 := NewFFIGuard(nil)
+	g2 := NewFFIGuard(nil)
+	defer g1.DisarmWatchdog()
+	defer g2.DisarmWatchdog()
+
+	BeginActiveFFIGuard(g1)
+	if ActiveFFIGuard() != g1 || ActiveFFITripped() {
+		t.Fatal("g1 should be active and untripped")
+	}
+	BeginActiveFFIGuard(g2)
+	EndActiveFFIGuard(g1)
+	if ActiveFFIGuard() != g2 {
+		t.Fatal("EndActiveFFIGuard(g1) cleared g2")
+	}
+	CatchActiveFFIPanic("active-boom")
+	if !ActiveFFITripped() || !g2.Tripped() || g1.Tripped() {
+		t.Fatal("panic did not route solely to active guard g2")
+	}
+	EndActiveFFIGuard(g2)
+	if ActiveFFIGuard() != nil {
+		t.Fatal("EndActiveFFIGuard(g2) did not clear active guard")
+	}
+}
+
+func TestFFIGuardFireTimeoutNoOpWhenDisarmed(t *testing.T) {
+	t.Parallel()
+	var fired atomic.Bool
+	g := NewFFIGuard(nil)
+	g.onTimeout = func(*FFIFatalPanic) { fired.Store(true) }
+	g.DisarmWatchdog()
+	g.fireTimeout(&FFIFatalPanic{Value: "late"})
+	if fired.Load() {
+		t.Fatal("fireTimeout ran while disarmed")
+	}
+
+	g2 := NewFFIGuard(nil)
+	g2.onTimeout = func(*FFIFatalPanic) { fired.Store(true) }
+	g2.reported.Store(true)
+	g2.fireTimeout(&FFIFatalPanic{Value: "already-reported"})
+	if fired.Load() {
+		t.Fatal("fireTimeout ran when already reported")
+	}
+}

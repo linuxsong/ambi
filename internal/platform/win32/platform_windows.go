@@ -56,11 +56,18 @@ func registerClasses(instance uintptr) error {
 	return registerError
 }
 
+type win32FFIState struct {
+	guard      *platform.FFIGuard
+	helperHWND atomic.Uintptr
+	state      atomic.Uint32 // 0=idle, 1=requested, 2=handled
+}
+
 type plat struct {
 	instance uintptr
 	thread   atomic.Uint32 // the UI thread, set by Run
 	running  bool
 	quit     atomic.Bool
+	ffi      win32FFIState
 
 	mu                 sync.Mutex
 	helper             uintptr // written on the UI thread under mu
@@ -206,7 +213,19 @@ func (p *plat) Run(ready func()) error {
 	tid := windows.GetCurrentThreadId()
 	p.setThread(tid)
 	p.running = true
-	defer p.shutdown()
+	g := platform.NewFFIGuard(p.abortFromFFI)
+	p.ffi.guard = g
+	p.ffi.state.Store(0)
+	p.ffi.helperHWND.Store(0)
+	platform.BeginActiveFFIGuard(g)
+	defer func() {
+		if g.Tripped() {
+			p.minimalTeardownOnFatal(g)
+			return
+		}
+		p.shutdown()
+		platform.EndActiveFFIGuard(g)
+	}()
 	// A hidden top-level window rather than a message-only one: those get
 	// no broadcasts (WM_SETTINGCHANGE, WM_QUERYENDSESSION, WM_ENDSESSION).
 	helper, _, err := procCreateWindowExW.Call(wsExToolWindow, uintptr(unsafe.Pointer(classHelper)), 0,
@@ -218,6 +237,7 @@ func (p *plat) Run(ready func()) error {
 	go p.frameClock(p.frameWant, p.frameStop)
 	p.winEventHook = call(procSetWinEventHook, eventObjectCloaked, eventObjectUncloaked, 0, winEventCB,
 		uintptr(windows.GetCurrentProcessId()), uintptr(tid), winEventOutOfContext)
+	p.ffi.helperHWND.Store(helper)
 	p.mu.Lock()
 	p.helper = helper
 	if len(p.queue) > 0 {
@@ -228,10 +248,12 @@ func (p *plat) Run(ready func()) error {
 		p.enterUI()
 		ready()
 		p.leaveUI()
-		p.flushPendingDestroys()
+		if !g.Tripped() {
+			p.flushPendingDestroys()
+		}
 	}
 	var m msg
-	for !p.quit.Load() {
+	for !p.quit.Load() && !g.Tripped() {
 		if r := int32(call(procGetMessageW, uintptr(unsafe.Pointer(&m)), 0, 0, 0)); r <= 0 {
 			break // WM_QUIT (from Quit, or the system) or an error
 		}
@@ -240,7 +262,14 @@ func (p *plat) Run(ready func()) error {
 		p.dispatchDepth++
 		call(procDispatchMessageW, uintptr(unsafe.Pointer(&m)))
 		p.dispatchDepth--
+		if g.Tripped() {
+			break
+		}
 		p.flushPendingDestroys()
+	}
+	if g.Tripped() {
+		p.minimalTeardownOnFatal(g)
+		g.RethrowIfFatal()
 	}
 	p.running = false
 	if hook := p.shutdownHook; hook != nil {
@@ -248,6 +277,54 @@ func (p *plat) Run(ready func()) error {
 		hook()
 	}
 	return nil
+}
+
+func (p *plat) ffiTripped() bool {
+	return p.ffi.guard != nil && p.ffi.guard.Tripped()
+}
+
+func (p *plat) abortFromFFI() {
+	p.ffi.state.CompareAndSwap(0, 1)
+	p.quit.Store(true)
+	if p.onUIThread() {
+		p.handleFatalAbortOnUI()
+		return
+	}
+	if h := p.ffi.helperHWND.Load(); h != 0 {
+		// Bypass wakePending and p.mu so a stalled UI thread or a panic
+		// holding p.mu cannot suppress the abort wakeup.
+		postWakeMessage(h, wmAmbiPost, 0, 0)
+	}
+}
+
+func (p *plat) handleFatalAbortOnUI() {
+	if !p.ffi.state.CompareAndSwap(1, 2) {
+		return
+	}
+	if p.dialog != 0 {
+		p.dialog.closeDialog()
+	}
+	call(procEndMenu)
+	call(procPostQuitMessage, 1)
+}
+
+func (p *plat) minimalTeardownOnFatal(g *platform.FFIGuard) {
+	p.running = false
+	p.shuttingDown = true
+	p.mu.Lock()
+	alreadyDead := p.dead
+	p.dead = true
+	p.queue = nil
+	p.mu.Unlock()
+	if !alreadyDead && p.frameStop != nil {
+		close(p.frameStop)
+		p.frameStop = nil
+	}
+	p.ffi.helperHWND.Store(0)
+	p.ffi.guard = nil
+	p.setThread(0)
+	active.CompareAndSwap(p, nil)
+	platform.EndActiveFFIGuard(g)
 }
 
 var _ platform.ShutdownSafety = (*plat)(nil)
@@ -355,6 +432,10 @@ func (p *plat) flushPendingDestroys() {
 // posts, stops the frame clock and empties the thread's message queue, so
 // a later Run on this thread does not see this one's WM_QUIT.
 func (p *plat) shutdown() {
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal(p.ffi.guard)
+		return
+	}
 	p.running = false
 	p.shuttingDown = true
 	p.stopPrefsWatch()
@@ -518,9 +599,13 @@ func (p *plat) runPosted() {
 	p.enterUI()
 	for _, fn := range q {
 		fn()
+		if p.ffiTripped() {
+			p.leaveUI()
+			return
+		}
 	}
 	p.leaveUI()
-	if p.quit.Load() {
+	if p.quit.Load() && !p.ffiTripped() {
 		if p.dialog != 0 {
 			p.dialog.closeDialog()
 		}
@@ -551,8 +636,20 @@ func (p *plat) terminate() {
 // helperProc is the window procedure of the helper window, which receives
 // the wake, frame, file dialog and tray messages, owns the clipboard and
 // the tray icons and gets the broadcasts.
-func helperProc(hwnd, m, wParam, lParam uintptr) uintptr {
+func helperProc(hwnd, m, wParam, lParam uintptr) (ret uintptr) {
 	p := active.Load()
+	if platform.ActiveFFITripped() {
+		if p != nil && (m == wmAmbiPost || p.ffi.state.Load() == 1) {
+			p.handleFatalAbortOnUI()
+		}
+		return defWindowProc(hwnd, m, wParam, lParam)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			platform.CatchActiveFFIPanic(r)
+			ret = defWindowProc(hwnd, m, wParam, lParam)
+		}
+	}()
 	if p == nil || hwnd != p.helper {
 		return defWindowProc(hwnd, m, wParam, lParam)
 	}
@@ -816,14 +913,16 @@ func (p *plat) postFrame(tick time.Time, interval time.Duration, dwmActive, time
 // windows (switching virtual desktops cloaks them). A window that comes
 // back gets a frame, as the Occlusion contract asks.
 func winEventProc(hook, event, hwnd, idObject, idChild, thread, eventTime uintptr) uintptr {
-	p := active.Load()
-	if p == nil || int32(idObject) != objIDWindow || event != eventObjectUncloaked {
+	return guardedUintptr(0, func() uintptr {
+		p := active.Load()
+		if p == nil || int32(idObject) != objIDWindow || event != eventObjectUncloaked {
+			return 0
+		}
+		if w := p.windows[hwnd]; w != nil && !w.closed && !(w.panel != nil && w.hidden) {
+			w.RequestFrame()
+		}
 		return 0
-	}
-	if w := p.windows[hwnd]; w != nil && !w.closed && !(w.panel != nil && w.hidden) {
-		w.RequestFrame()
-	}
-	return 0
+	})
 }
 
 // ---- Appearance ----

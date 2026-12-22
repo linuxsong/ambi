@@ -50,8 +50,8 @@ func loadWindowAccessKit() *accesskit.Library {
 		// The adapter receives our NSView and leaves its class alone. Add
 		// the protocol overrides only to views created for this backend.
 		accessKitViewOnce.Do(func() {
-			clsAccessKitView, accessKitViewError = objc.RegisterClass(
-				"AmbiPlatformAccessKitView", clsView, nil, nil, []objc.MethodDef{
+			clsAccessKitView, accessKitViewError = registerClassGuarded(
+				"AmbiPlatformAccessKitView", clsView, nil, []objc.MethodDef{
 					{Cmd: sel("accessibilityChildren"), Fn: accessKitChildren},
 					{Cmd: sel("accessibilityFocusedUIElement"), Fn: accessKitFocused},
 					{Cmd: sel("accessibilityHitTest:"), Fn: accessKitHitTest},

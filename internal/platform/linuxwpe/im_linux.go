@@ -56,116 +56,121 @@ var (
 func initIMVTable() {
 	imVTable.once.Do(func() {
 		imVTable.setEnable = purego.NewCallback(func(ctx uintptr, enabled int32) uintptr {
-			return 0
+			return guardedWPE(func() uintptr { return 0 })
 		})
 		imVTable.getPreedit = purego.NewCallback(func(ctx, outTextPtr, outUnderlinesPtr, outCursorPtr uintptr) uintptr {
-			if outTextPtr != 0 {
-				*(*uintptr)(cPtr(outTextPtr)) = 0
-			}
-			if outUnderlinesPtr != 0 {
-				*(*uintptr)(cPtr(outUnderlinesPtr)) = 0
-			}
-			if outCursorPtr != 0 {
-				*(*uint32)(cPtr(outCursorPtr)) = 0
-			}
-			imMu.Lock()
-			st := imByObj[ctx]
-			imMu.Unlock()
-			if st == nil || st.rt == nil {
-				return 0
-			}
-			if outTextPtr != 0 && st.rt.gStrdup != nil {
-				*(*uintptr)(cPtr(outTextPtr)) = st.rt.gStrdup(st.currentPreedit)
-			}
-			if outUnderlinesPtr != 0 {
-				var list uintptr
-				if st.underlineEnd > st.underlineStart && st.rt.webkitIMUnderlineNew != nil && st.rt.gListAppend != nil {
-					ul := st.rt.webkitIMUnderlineNew(st.underlineStart, st.underlineEnd)
-					if ul != 0 {
-						list = st.rt.gListAppend(0, ul)
-					}
+			guardedGetPreedit(outTextPtr, outUnderlinesPtr, outCursorPtr, func() {
+				imMu.Lock()
+				st := imByObj[ctx]
+				imMu.Unlock()
+				if st == nil || st.rt == nil {
+					return
 				}
-				*(*uintptr)(cPtr(outUnderlinesPtr)) = list
-			}
-			if outCursorPtr != 0 {
-				*(*uint32)(cPtr(outCursorPtr)) = st.currentCursorPos
-			}
+				if outTextPtr != 0 && st.rt.gStrdup != nil {
+					*(*uintptr)(cPtr(outTextPtr)) = st.rt.gStrdup(st.currentPreedit)
+				}
+				if outUnderlinesPtr != 0 {
+					var list uintptr
+					if st.underlineEnd > st.underlineStart && st.rt.webkitIMUnderlineNew != nil && st.rt.gListAppend != nil {
+						ul := st.rt.webkitIMUnderlineNew(st.underlineStart, st.underlineEnd)
+						if ul != 0 {
+							list = st.rt.gListAppend(0, ul)
+						}
+					}
+					*(*uintptr)(cPtr(outUnderlinesPtr)) = list
+				}
+				if outCursorPtr != 0 {
+					*(*uint32)(cPtr(outCursorPtr)) = st.currentCursorPos
+				}
+			})
 			return 0
 		})
 		imVTable.filterKey = purego.NewCallback(func(ctx, keyEv uintptr) uintptr {
-			// System IMEs (Wayland text-input-v3 / X11 XIM) already filter keys
-			// before ui forwards non-IME keys to WPE.
-			return 0
+			return guardedWPE(func() uintptr {
+				// System IMEs (Wayland text-input-v3 / X11 XIM) already filter keys
+				// before ui forwards non-IME keys to WPE.
+				return 0
+			})
 		})
 		imVTable.notifyFocusIn = purego.NewCallback(func(ctx uintptr) uintptr {
-			imMu.Lock()
-			st := imByObj[ctx]
-			imMu.Unlock()
-			if st != nil {
-				st.onFocusIn()
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				imMu.Lock()
+				st := imByObj[ctx]
+				imMu.Unlock()
+				if st != nil {
+					st.onFocusIn()
+				}
+				return 0
+			})
 		})
 		imVTable.notifyFocusOut = purego.NewCallback(func(ctx uintptr) uintptr {
-			imMu.Lock()
-			st := imByObj[ctx]
-			imMu.Unlock()
-			if st != nil {
-				st.onFocusOut()
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				imMu.Lock()
+				st := imByObj[ctx]
+				imMu.Unlock()
+				if st != nil {
+					st.onFocusOut()
+				}
+				return 0
+			})
 		})
 		imVTable.notifyCursor = purego.NewCallback(func(ctx uintptr, x, y, w, h int32) uintptr {
-			imMu.Lock()
-			st := imByObj[ctx]
-			imMu.Unlock()
-			if st != nil {
-				st.onCursorArea(x, y, w, h)
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				imMu.Lock()
+				st := imByObj[ctx]
+				imMu.Unlock()
+				if st != nil {
+					st.onCursorArea(x, y, w, h)
+				}
+				return 0
+			})
 		})
 		imVTable.notifySurr = purego.NewCallback(func(ctx, textPtr uintptr, length, cursorIdx, selIdx uint32) uintptr {
-			return 0
+			return guardedWPE(func() uintptr { return 0 })
 		})
 		imVTable.reset = purego.NewCallback(func(ctx uintptr) uintptr {
-			imMu.Lock()
-			st := imByObj[ctx]
-			imMu.Unlock()
-			if st != nil {
-				st.onReset()
-			}
-			return 0
+			return guardedWPE(func() uintptr {
+				imMu.Lock()
+				st := imByObj[ctx]
+				imMu.Unlock()
+				if st != nil {
+					st.onReset()
+				}
+				return 0
+			})
 		})
 		imVTable.classInit = purego.NewCallback(func(klass, _ uintptr) uintptr {
-			if klass == 0 {
+			return guardedWPE(func() uintptr {
+				if klass == 0 {
+					return 0
+				}
+				imMu.Lock()
+				base := imClassBase
+				classSize := imClassSize
+				imMu.Unlock()
+				ptrSize := unsafe.Sizeof(uintptr(0))
+				if base == 0 || base%ptrSize != 0 || uintptr(classSize) < base+13*ptrSize {
+					return 0
+				}
+				// Offsets after GObjectClass in struct _WebKitInputMethodContextClass:
+				//  0: preedit_started, 1: preedit_changed, 2: preedit_finished,
+				//  3: committed, 4: delete_surrounding,
+				//  5: set_enable_preedit, 6: get_preedit, 7: filter_key_event,
+				//  8: notify_focus_in, 9: notify_focus_out, 10: notify_cursor_area,
+				// 11: notify_surrounding, 12: reset.
+				setSlot := func(slot uintptr, fn uintptr) {
+					*(*uintptr)(cPtr(klass + base + slot*ptrSize)) = fn
+				}
+				setSlot(5, imVTable.setEnable)
+				setSlot(6, imVTable.getPreedit)
+				setSlot(7, imVTable.filterKey)
+				setSlot(8, imVTable.notifyFocusIn)
+				setSlot(9, imVTable.notifyFocusOut)
+				setSlot(10, imVTable.notifyCursor)
+				setSlot(11, imVTable.notifySurr)
+				setSlot(12, imVTable.reset)
 				return 0
-			}
-			imMu.Lock()
-			base := imClassBase
-			classSize := imClassSize
-			imMu.Unlock()
-			ptrSize := unsafe.Sizeof(uintptr(0))
-			if base == 0 || base%ptrSize != 0 || uintptr(classSize) < base+13*ptrSize {
-				return 0
-			}
-			// Offsets after GObjectClass in struct _WebKitInputMethodContextClass:
-			//  0: preedit_started, 1: preedit_changed, 2: preedit_finished,
-			//  3: committed, 4: delete_surrounding,
-			//  5: set_enable_preedit, 6: get_preedit, 7: filter_key_event,
-			//  8: notify_focus_in, 9: notify_focus_out, 10: notify_cursor_area,
-			// 11: notify_surrounding, 12: reset.
-			setSlot := func(slot uintptr, fn uintptr) {
-				*(*uintptr)(cPtr(klass + base + slot*ptrSize)) = fn
-			}
-			setSlot(5, imVTable.setEnable)
-			setSlot(6, imVTable.getPreedit)
-			setSlot(7, imVTable.filterKey)
-			setSlot(8, imVTable.notifyFocusIn)
-			setSlot(9, imVTable.notifyFocusOut)
-			setSlot(10, imVTable.notifyCursor)
-			setSlot(11, imVTable.notifySurr)
-			setSlot(12, imVTable.reset)
-			return 0
+			})
 		})
 	})
 }

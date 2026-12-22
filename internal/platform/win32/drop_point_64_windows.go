@@ -7,13 +7,19 @@ func dropPointFromArg(arg uintptr) point {
 }
 
 func dropTargetDragEnter(this, pDataObj, _ uintptr, ptArg, pdwEffect uintptr) uintptr {
-	return dropTargetAt(this).dragEnter(pDataObj, dropPointFromArg(ptArg), pdwEffect)
+	return guardedHRESULT(func() uintptr {
+		return dropTargetAt(this).dragEnter(pDataObj, dropPointFromArg(ptArg), pdwEffect)
+	})
 }
 
 func dropTargetDragOver(this, _ uintptr, ptArg, pdwEffect uintptr) uintptr {
-	return dropTargetAt(this).dragOver(dropPointFromArg(ptArg), pdwEffect)
+	return guardedHRESULT(func() uintptr {
+		return dropTargetAt(this).dragOver(dropPointFromArg(ptArg), pdwEffect)
+	})
 }
 
 func dropTargetDrop(this, pDataObj, _ uintptr, ptArg, pdwEffect uintptr) uintptr {
-	return dropTargetAt(this).drop(pDataObj, dropPointFromArg(ptArg), pdwEffect)
+	return guardedHRESULT(func() uintptr {
+		return dropTargetAt(this).drop(pDataObj, dropPointFromArg(ptArg), pdwEffect)
+	})
 }

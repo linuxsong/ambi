@@ -65,6 +65,9 @@ func onAnyMain(t *testing.T, fn func()) {
 }
 
 func TestMain(m *testing.M) {
+	if scenario := os.Getenv(ffiFailFastChildEnv); scenario != "" {
+		os.Exit(runFFIFailFastChild(scenario))
+	}
 	if os.Getenv("AMBI_GUI_TESTS") != "1" {
 		codes := make(chan int, 1)
 		go func() {

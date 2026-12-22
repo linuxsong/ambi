@@ -55,7 +55,7 @@ func loadWebKit() error {
 		purego.RegisterLibFunc(&webDrawImage, cg, "CGContextDrawImage")
 		purego.RegisterLibFunc(&webContextRelease, cg, "CGContextRelease")
 		purego.RegisterLibFunc(&webInit, lib, "objc_msgSend")
-		webClipClass, webKitErr = objc.RegisterClass("AmbiWebClip", objc.GetClass("NSView"), nil, nil, []objc.MethodDef{
+		webClipClass, webKitErr = registerClassGuarded("AmbiWebClip", objc.GetClass("NSView"), nil, []objc.MethodDef{
 			{Cmd: sel("isFlipped"), Fn: func(objc.ID, objc.SEL) bool { return true }},
 			{Cmd: sel("hitTest:"), Fn: func(self objc.ID, cmd objc.SEL, point nsPoint) objc.ID {
 				if h := webClips[self]; h == nil || !h.webInteractive() {
@@ -214,7 +214,7 @@ func (a *app) ClearWebsiteData(done func(error)) {
 		store := send(dataStore, "defaultDataStore")
 		types := send(dataStore, "allWebsiteDataTypes")
 		since := send(class("NSDate"), "distantPast")
-		block := objc.NewBlock(func(b objc.Block) {
+		block := newGuardedBlock(func(b objc.Block) {
 			defer b.Release()
 			a.finishClearWebsiteData(req)
 		})
@@ -782,7 +782,7 @@ func (h *webHost) takeSnapshot(region platform.Rect, done func(objc.ID)) {
 // Keep our retain until completion or destruction. WebKit has its own retain
 // while the asynchronous call is outstanding, so a late callback can finish.
 func (h *webHost) newBlock(fn func(objc.ID, objc.ID)) objc.Block {
-	b := objc.NewBlock(func(b objc.Block, value, err objc.ID) {
+	b := newGuardedBlock(func(b objc.Block, value, err objc.ID) {
 		if h.w != nil && h.w.app != nil {
 			h.w.app.enterCallback()
 			defer h.w.app.leaveCallback()

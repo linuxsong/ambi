@@ -98,7 +98,7 @@ func createWindowMetalLayer(panel *trayPanel) objc.ID {
 func ensureMetalLayerSlots() *presentSlotPool {
 	metalLayerSlotsOnce.Do(func() {
 		metalLayerSlots = newPresentSlotPool(presentSlotStaticCap, presentSlotSlowCap, func(s *presentSlot) uintptr {
-			block := objc.NewBlock(func(_ objc.Block, drawable objc.ID) {
+			block := newGuardedBlock(func(_ objc.Block, drawable objc.ID) {
 				onMetalDrawablePresented(s, drawable)
 			})
 			return uintptr(block)

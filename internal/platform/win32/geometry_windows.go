@@ -167,28 +167,30 @@ func (w *window) Placement() string {
 var (
 	enumDisplaysTarget *[]win32Display
 	enumDisplaysCB     = windows.NewCallback(func(hmon, _, _, _ uintptr) uintptr {
-		if enumDisplaysTarget == nil || hmon == 0 {
+		return guardedUintptr(0, func() uintptr {
+			if enumDisplaysTarget == nil || hmon == 0 {
+				return 1
+			}
+			mi := monitorInfoExW{size: uint32(unsafe.Sizeof(monitorInfoExW{}))}
+			if call(procGetMonitorInfoW, hmon, uintptr(unsafe.Pointer(&mi))) == 0 {
+				return 1
+			}
+			dpi := monitorEffectiveDPI(hmon)
+			if dpi == 0 {
+				dpi = uint32(call(procGetDpiForSystem))
+			}
+			if dpi == 0 {
+				dpi = 96
+			}
+			*enumDisplaysTarget = append(*enumDisplaysTarget, win32Display{
+				device:  windows.UTF16ToString(mi.device[:]),
+				primary: mi.flags&monitorInfoFPrimary != 0,
+				bounds:  mi.monitor,
+				work:    mi.work,
+				dpi:     dpi,
+			})
 			return 1
-		}
-		mi := monitorInfoExW{size: uint32(unsafe.Sizeof(monitorInfoExW{}))}
-		if call(procGetMonitorInfoW, hmon, uintptr(unsafe.Pointer(&mi))) == 0 {
-			return 1
-		}
-		dpi := monitorEffectiveDPI(hmon)
-		if dpi == 0 {
-			dpi = uint32(call(procGetDpiForSystem))
-		}
-		if dpi == 0 {
-			dpi = 96
-		}
-		*enumDisplaysTarget = append(*enumDisplaysTarget, win32Display{
-			device:  windows.UTF16ToString(mi.device[:]),
-			primary: mi.flags&monitorInfoFPrimary != 0,
-			bounds:  mi.monitor,
-			work:    mi.work,
-			dpi:     dpi,
 		})
-		return 1
 	})
 )
 

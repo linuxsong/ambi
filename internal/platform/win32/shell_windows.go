@@ -305,11 +305,13 @@ type recycleProgressSink struct {
 }
 
 var (
-	recycleSinkNoop = syscall.NewCallback(func(uintptr, uintptr, uintptr, uintptr) uintptr { return 0 })
-	recycleSinkQI   = syscall.NewCallback(recycleProgressSinkQI)
-	recycleSinkAdd  = syscall.NewCallback(recycleProgressSinkAddRef)
-	recycleSinkRel  = syscall.NewCallback(recycleProgressSinkRelease)
-	recycleSinkPre  = syscall.NewCallback(recycleProgressSinkPreDeleteItem)
+	recycleSinkNoop = syscall.NewCallback(func(uintptr, uintptr, uintptr, uintptr) uintptr {
+		return guardedHRESULT(func() uintptr { return 0 })
+	})
+	recycleSinkQI  = syscall.NewCallback(recycleProgressSinkQI)
+	recycleSinkAdd = syscall.NewCallback(recycleProgressSinkAddRef)
+	recycleSinkRel = syscall.NewCallback(recycleProgressSinkRelease)
+	recycleSinkPre = syscall.NewCallback(recycleProgressSinkPreDeleteItem)
 
 	recycleSinkMethods = [19]uintptr{
 		recycleSinkQI,   // 0: QueryInterface
@@ -357,41 +359,49 @@ func newRecycleProgressSink() (*recycleProgressSink, uintptr, error) {
 }
 
 func recycleProgressSinkQI(this, riid, out uintptr) uintptr {
-	if out == 0 {
-		return hrPointer
-	}
-	*(*uintptr)(addrPointer(out)) = 0
-	if riid == 0 {
-		return hrPointer
-	}
-	id := *(*windows.GUID)(addrPointer(riid))
-	if id == iidIUnknown || id == iidIFileOperationProgressSink {
-		*(*uintptr)(addrPointer(out)) = this
-		recycleProgressSinkAddRef(this)
-		return 0
-	}
-	return hrNoInterface
+	return guardedQueryInterface(out, func() uintptr {
+		if out == 0 {
+			return hrPointer
+		}
+		*(*uintptr)(addrPointer(out)) = 0
+		if riid == 0 {
+			return hrPointer
+		}
+		id := *(*windows.GUID)(addrPointer(riid))
+		if id == iidIUnknown || id == iidIFileOperationProgressSink {
+			*(*uintptr)(addrPointer(out)) = this
+			recycleProgressSinkAddRef(this)
+			return 0
+		}
+		return hrNoInterface
+	})
 }
 
 func recycleProgressSinkAddRef(this uintptr) uintptr {
-	s := (*recycleProgressSink)(addrPointer(this))
-	return uintptr(atomic.AddUint32(&s.refs, 1))
+	return guardedUintptr(0, func() uintptr {
+		s := (*recycleProgressSink)(addrPointer(this))
+		return uintptr(atomic.AddUint32(&s.refs, 1))
+	})
 }
 
 func recycleProgressSinkRelease(this uintptr) uintptr {
-	s := (*recycleProgressSink)(addrPointer(this))
-	n := atomic.AddUint32(&s.refs, ^uint32(0))
-	if n == 0 {
-		call(procCoTaskMemFree, this)
-	}
-	return uintptr(n)
+	return guardedUintptr(0, func() uintptr {
+		s := (*recycleProgressSink)(addrPointer(this))
+		n := atomic.AddUint32(&s.refs, ^uint32(0))
+		if n == 0 {
+			call(procCoTaskMemFree, this)
+		}
+		return uintptr(n)
+	})
 }
 
 func recycleProgressSinkPreDeleteItem(this, dwFlags, _ uintptr) uintptr {
-	s := (*recycleProgressSink)(addrPointer(this))
-	if uint32(dwFlags)&tsfDeleteRecycleIfPossible == 0 {
-		s.blockedPermanent.Store(1)
-		return hrAbort
-	}
-	return 0
+	return guardedHRESULT(func() uintptr {
+		s := (*recycleProgressSink)(addrPointer(this))
+		if uint32(dwFlags)&tsfDeleteRecycleIfPossible == 0 {
+			s.blockedPermanent.Store(1)
+			return hrAbort
+		}
+		return 0
+	})
 }

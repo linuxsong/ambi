@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 // Input method lifecycle.
@@ -135,11 +136,27 @@ var (
 func imCallbacks() {
 	imCallbacksOnce.Do(func() {
 		imDestroyed.callback = purego.NewCallback(func(im, _, _ uintptr) {
+			if platform.ActiveFFITripped() {
+				return
+			}
+			defer func() {
+				if r := recover(); r != nil {
+					platform.CatchActiveFFIPanic(r)
+				}
+			}()
 			if p := imPlatform(func(p *plat) bool { return p.im == im }); p != nil {
 				p.imLost()
 			}
 		})
 		imInstantiateCB = purego.NewCallback(func(dpy, _, _ uintptr) {
+			if platform.ActiveFFITripped() {
+				return
+			}
+			defer func() {
+				if r := recover(); r != nil {
+					platform.CatchActiveFFIPanic(r)
+				}
+			}()
 			if p := imPlatform(func(p *plat) bool { return p.dpy == dpy }); p != nil && (p.im == 0 || !p.imPreferred) {
 				p.imReopen = true
 			}

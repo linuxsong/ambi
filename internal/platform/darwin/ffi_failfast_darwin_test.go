@@ -1,0 +1,459 @@
+//go:build darwin && !ios && arm64
+
+package darwin
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ebitengine/purego/objc"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+const ffiFailFastChildEnv = "AMBI_DARWIN_FFI_FAILFAST_CHILD"
+
+type ffiFailFastHandler struct {
+	platform.Handler
+	onCloseRequested func()
+	onClosed         func()
+}
+
+func (h *ffiFailFastHandler) CloseRequested() bool {
+	if h.onCloseRequested != nil {
+		h.onCloseRequested()
+	}
+	return false
+}
+
+func (h *ffiFailFastHandler) Closed() {
+	if h.onClosed != nil {
+		h.onClosed()
+	}
+}
+
+func runFFIFailFastChild(scenario string) int {
+	testProhibitActivation.Store(true)
+	p, err := New()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "child New failed: %v\n", err)
+		return 10
+	}
+	a := p.(*app)
+	a.suppressWorkspacePrompts = true
+	a.SetShutdownHook(func() {
+		fmt.Fprintln(os.Stderr, "UNEXPECTED_SHUTDOWN_HOOK")
+	})
+
+	h := &ffiFailFastHandler{
+		onClosed: func() {
+			fmt.Fprintln(os.Stderr, "UNEXPECTED_WINDOW_CLOSED")
+		},
+	}
+	switch scenario {
+	case "objc", "watchdog":
+		h.onCloseRequested = func() {
+			panic("darwin-" + scenario + "-boom")
+		}
+	}
+
+	var rethrown any
+	func() {
+		defer func() {
+			rethrown = recover()
+		}()
+		runErr := p.Run(func() {
+			win, werr := p.NewWindow(platform.WindowOptions{
+				Title:  "ffi-failfast",
+				Width:  160,
+				Height: 120,
+				Hidden: true,
+			}, h)
+			if werr != nil {
+				fmt.Fprintf(os.Stderr, "child NewWindow failed: %v\n", werr)
+				os.Exit(11)
+			}
+			w := win.(*window)
+			switch scenario {
+			case "post":
+				p.Post(func() {
+					panic("darwin-post-boom")
+				})
+			case "objc":
+				p.Post(func() {
+					send(w.delegate, "windowShouldClose:", w.nsWindow)
+				})
+			case "watchdog":
+				p.Post(func() {
+					send(w.delegate, "windowShouldClose:", w.nsWindow)
+					// Block main thread to simulate an uninterruptible native modal loop
+					// so the default 100ms watchdog triggers os.Exit(2).
+					select {}
+				})
+			default:
+				fmt.Fprintf(os.Stderr, "unknown scenario %q\n", scenario)
+				os.Exit(12)
+			}
+		})
+		if runErr != nil {
+			fmt.Fprintf(os.Stderr, "child Run failed: %v\n", runErr)
+			os.Exit(13)
+		}
+	}()
+
+	fp, ok := rethrown.(*platform.FFIFatalPanic)
+	if !ok || fp == nil {
+		fmt.Fprintf(os.Stderr, "expected *platform.FFIFatalPanic, got %#v\n", rethrown)
+		return 14
+	}
+	fmt.Fprintf(os.Stderr, "RETHROWN_OK:%v\n", fp.Value)
+	return 0
+}
+
+func spawnFFIFailFastChild(t *testing.T, scenario string, timeout time.Duration) (stderr string, exitCode int, err error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^$")
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, entry := range os.Environ() {
+		if strings.HasPrefix(entry, "AMBI_GUI_TESTS=") || strings.HasPrefix(entry, ffiFailFastChildEnv+"=") {
+			continue
+		}
+		env = append(env, entry)
+	}
+	env = append(env, ffiFailFastChildEnv+"="+scenario)
+	cmd.Env = env
+
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		return errBuf.String(), -1, fmt.Errorf("child %s timed out after %v: %w", scenario, timeout, ctx.Err())
+	}
+	if err != nil {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+			return errBuf.String(), exitErr.ExitCode(), nil
+		}
+		return errBuf.String(), -1, err
+	}
+	return errBuf.String(), 0, nil
+}
+
+func TestFFIFailFastDarwinSubprocess(t *testing.T) {
+	t.Run("PostCallbackPanicUnwindsCleanly", func(t *testing.T) {
+		stderr, code, err := spawnFFIFailFastChild(t, "post", 5*time.Second)
+		if err != nil {
+			t.Fatalf("spawn post child: %v\nstderr:\n%s", err, stderr)
+		}
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, stderr)
+		}
+		for _, want := range []string{"darwin-post-boom", "RETHROWN_OK:darwin-post-boom", "runFFIFailFastChild"} {
+			if !strings.Contains(stderr, want) {
+				t.Fatalf("stderr missing %q:\n%s", want, stderr)
+			}
+		}
+		for _, forbid := range []string{"UNEXPECTED_SHUTDOWN_HOOK", "UNEXPECTED_WINDOW_CLOSED"} {
+			if strings.Contains(stderr, forbid) {
+				t.Fatalf("stderr unexpectedly contains %q:\n%s", forbid, stderr)
+			}
+		}
+	})
+
+	t.Run("ObjCDelegatePanicUnwindsCleanly", func(t *testing.T) {
+		stderr, code, err := spawnFFIFailFastChild(t, "objc", 5*time.Second)
+		if err != nil {
+			t.Fatalf("spawn objc child: %v\nstderr:\n%s", err, stderr)
+		}
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, stderr)
+		}
+		for _, want := range []string{"darwin-objc-boom", "RETHROWN_OK:darwin-objc-boom", "CloseRequested"} {
+			if !strings.Contains(stderr, want) {
+				t.Fatalf("stderr missing %q:\n%s", want, stderr)
+			}
+		}
+		for _, forbid := range []string{"UNEXPECTED_SHUTDOWN_HOOK", "UNEXPECTED_WINDOW_CLOSED"} {
+			if strings.Contains(stderr, forbid) {
+				t.Fatalf("stderr unexpectedly contains %q:\n%s", forbid, stderr)
+			}
+		}
+	})
+
+	t.Run("WatchdogExitsWithCode2OnBlockedLoop", func(t *testing.T) {
+		start := time.Now()
+		stderr, code, err := spawnFFIFailFastChild(t, "watchdog", time.Second)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("spawn watchdog child (%v): %v\nstderr:\n%s", elapsed, err, stderr)
+		}
+		if code != 2 {
+			t.Fatalf("exit code = %d, want 2 (elapsed %v)\nstderr:\n%s", code, elapsed, stderr)
+		}
+		for _, want := range []string{"darwin-watchdog-boom", "CloseRequested"} {
+			if !strings.Contains(stderr, want) {
+				t.Fatalf("stderr missing %q:\n%s", want, stderr)
+			}
+		}
+		for _, forbid := range []string{"UNEXPECTED_SHUTDOWN_HOOK", "UNEXPECTED_WINDOW_CLOSED", "RETHROWN_OK"} {
+			if strings.Contains(stderr, forbid) {
+				t.Fatalf("stderr unexpectedly contains %q:\n%s", forbid, stderr)
+			}
+		}
+	})
+}
+
+func TestFFIFailFastDarwinWrapperZeroAlloc(t *testing.T) {
+	voidFn := wrapObjCMethod(func(objc.ID, objc.SEL) {}).(func(objc.ID, objc.SEL))
+	boolFn := wrapObjCMethod(func(objc.ID, objc.SEL, objc.ID) bool { return true }).(func(objc.ID, objc.SEL, objc.ID) bool)
+	rectFn := wrapObjCMethod(func(_ objc.ID, _ objc.SEL, r nsRect, _ objc.ID) nsRect { return r }).(func(objc.ID, objc.SEL, nsRect, objc.ID) nsRect)
+	sizeFn := wrapObjCMethod(func(_ objc.ID, _ objc.SEL, _ objc.ID, s nsSize) nsSize { return s }).(func(objc.ID, objc.SEL, objc.ID, nsSize) nsSize)
+	rangeIDFn := wrapObjCMethod(func(_ objc.ID, _ objc.SEL, r nsRange, actual *nsRange) objc.ID {
+		if actual != nil {
+			*actual = r
+		}
+		return 0
+	}).(func(objc.ID, objc.SEL, nsRange, *nsRange) objc.ID)
+	blkFn := wrapObjCBlock(func(objc.Block, objc.ID) {}).(func(objc.Block, objc.ID))
+
+	var actual nsRange
+	inRect := nsRect{Origin: nsPoint{X: 1, Y: 2}, Size: nsSize{W: 3, H: 4}}
+	inSize := nsSize{W: 800, H: 600}
+	inRange := nsRange{Location: 2, Length: 5}
+
+	if allocs := testing.AllocsPerRun(1000, func() {
+		voidFn(0, 0)
+		if !boolFn(0, 0, 0) {
+			t.Fatal("boolFn returned false")
+		}
+		if got := rectFn(0, 0, inRect, 0); got != inRect {
+			t.Fatalf("rectFn = %+v, want %+v", got, inRect)
+		}
+		if got := sizeFn(0, 0, 0, inSize); got != inSize {
+			t.Fatalf("sizeFn = %+v, want %+v", got, inSize)
+		}
+		rangeIDFn(0, 0, inRange, &actual)
+		blkFn(0, 0)
+	}); allocs != 0 {
+		t.Fatalf("ObjC wrapper call path allocs = %v, want 0", allocs)
+	}
+}
+
+func TestFFIFailFastDarwinSafeFallbackValues(t *testing.T) {
+	g := platform.NewFFIGuard(nil)
+	defer g.DisarmWatchdog()
+	platform.BeginActiveFFIGuard(g)
+	defer platform.EndActiveFFIGuard(g)
+
+	rectFn := wrapObjCMethod(func(objc.ID, objc.SEL, nsRect, objc.ID) nsRect {
+		panic("constrain-boom")
+	}).(func(objc.ID, objc.SEL, nsRect, objc.ID) nsRect)
+	inRect := nsRect{Origin: nsPoint{X: 10, Y: 20}, Size: nsSize{W: 300, H: 200}}
+	if got := rectFn(0, 0, inRect, 0); got != inRect {
+		t.Fatalf("constrainFrameRect fallback = %+v, want %+v", got, inRect)
+	}
+	if !g.Tripped() || g.Fatal().Value != "constrain-boom" {
+		t.Fatalf("guard fatal = %#v, want constrain-boom", g.Fatal())
+	}
+
+	sizeFn := wrapObjCMethod(func(objc.ID, objc.SEL, objc.ID, nsSize) nsSize {
+		t.Fatal("should not run after trip")
+		return nsSize{}
+	}).(func(objc.ID, objc.SEL, objc.ID, nsSize) nsSize)
+	inSize := nsSize{W: 1280, H: 720}
+	if got := sizeFn(0, 0, 0, inSize); got != inSize {
+		t.Fatalf("willUseFullScreenContentSize fallback = %+v, want %+v", got, inSize)
+	}
+
+	actual := nsRange{Location: 1, Length: 2}
+	rangeIDFn := wrapObjCMethod(func(objc.ID, objc.SEL, nsRange, *nsRange) objc.ID {
+		t.Fatal("should not run after trip")
+		return 1
+	}).(func(objc.ID, objc.SEL, nsRange, *nsRange) objc.ID)
+	rangeIDFn(0, 0, nsRange{}, &actual)
+	if actual.Location != nsNotFound {
+		t.Fatalf("actual.Location = %d, want nsNotFound (%d)", actual.Location, nsNotFound)
+	}
+
+	actual = nsRange{Location: 3, Length: 4}
+	rangeRectFn := wrapObjCMethod(func(objc.ID, objc.SEL, nsRange, *nsRange) nsRect {
+		t.Fatal("should not run after trip")
+		return nsRect{Size: nsSize{W: 1, H: 1}}
+	}).(func(objc.ID, objc.SEL, nsRange, *nsRange) nsRect)
+	if got := rangeRectFn(0, 0, nsRange{}, &actual); got != (nsRect{}) || actual.Location != nsNotFound {
+		t.Fatalf("rangeRectFn = %+v actual=%+v, want zero rect / nsNotFound", got, actual)
+	}
+}
+
+func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatalf("loadRuntime: %v", err)
+	}
+
+	// Decision handler: cancel invoked once on panic, once on trip, never twice if already called.
+	t.Run("WebDecision", func(t *testing.T) {
+		g := platform.NewFFIGuard(nil)
+		defer g.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g)
+		defer platform.EndActiveFFIGuard(g)
+
+		var calls int
+		var lastPolicy uintptr = 99
+		blk := objc.NewBlock(func(_ objc.Block, policy uintptr) {
+			calls++
+			lastPolicy = policy
+		})
+		defer blk.Release()
+
+		wrapped := wrapWebDecisionMethod(func(_ objc.ID, _ objc.SEL, _, _ objc.ID, _ objc.Block, _ *bool) {
+			panic("decision-boom")
+		})
+		wrapped(0, 0, 0, 0, blk)
+		if calls != 1 || lastPolicy != 0 || !g.Tripped() {
+			t.Fatalf("panic path calls=%d policy=%d tripped=%v", calls, lastPolicy, g.Tripped())
+		}
+		lastPolicy = 99
+		wrapped(0, 0, 0, 0, blk)
+		if calls != 2 || lastPolicy != 0 {
+			t.Fatalf("tripped path calls=%d policy=%d, want 2/0", calls, lastPolicy)
+		}
+
+		g2 := platform.NewFFIGuard(nil)
+		defer g2.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g2)
+		defer platform.EndActiveFFIGuard(g2)
+		calls = 0
+		already := wrapWebDecisionMethod(func(_ objc.ID, _ objc.SEL, _, _ objc.ID, d objc.Block, called *bool) {
+			*called = true
+			webDecision(d, true)
+			panic("after-decision-boom")
+		})
+		already(0, 0, 0, 0, blk)
+		if calls != 1 || lastPolicy != 1 || !g2.Tripped() {
+			t.Fatalf("after-call panic calls=%d policy=%d tripped=%v, want 1/1/true", calls, lastPolicy, g2.Tripped())
+		}
+	})
+
+	// Dialog & prompt handlers: cancel invoked once on panic/trip; reqID handoff completes via h.reply.
+	t.Run("WebDialogAndPrompt", func(t *testing.T) {
+		g := platform.NewFFIGuard(nil)
+		defer g.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g)
+		defer platform.EndActiveFFIGuard(g)
+
+		var calls int
+		blk := objc.NewBlock(func(objc.Block) { calls++ })
+		defer blk.Release()
+
+		alertFn := wrapWebDialogMethod(webRequestAlert, func(_ objc.ID, _ objc.SEL, _, _, _ objc.ID, _ objc.Block, _ *uint64) {
+			panic("dialog-boom")
+		})
+		alertFn(0, 0, 0, 0, 0, blk)
+		if calls != 1 || !g.Tripped() {
+			t.Fatalf("alert panic calls=%d tripped=%v", calls, g.Tripped())
+		}
+		alertFn(0, 0, 0, 0, 0, blk)
+		if calls != 2 {
+			t.Fatalf("alert tripped calls=%d, want 2", calls)
+		}
+
+		// Prompt handler with reqID handed off to webDelegates.
+		var promptCalls int
+		var promptArg uintptr = 99
+		promptBlk := objc.NewBlock(func(_ objc.Block, arg uintptr) {
+			promptCalls++
+			promptArg = arg
+		})
+		defer promptBlk.Release()
+		const fakeDelegate objc.ID = 0x12345678
+		origHost := webDelegates[fakeDelegate]
+		defer func() {
+			if origHost == nil {
+				delete(webDelegates, fakeDelegate)
+			} else {
+				webDelegates[fakeDelegate] = origHost
+			}
+		}()
+		h := &webHost{}
+		webDelegates[fakeDelegate] = h
+
+		g2 := platform.NewFFIGuard(nil)
+		defer g2.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g2)
+		defer platform.EndActiveFFIGuard(g2)
+
+		promptFn := wrapWebPromptMethod(func(_ objc.ID, _ objc.SEL, _, _, _, _ objc.ID, handler objc.Block, reqID *uint64) {
+			*reqID = h.addRequest(webRequestPrompt, handler)
+			panic("prompt-after-handoff")
+		})
+		promptFn(fakeDelegate, 0, 0, 0, 0, 0, promptBlk)
+		if promptCalls != 1 || promptArg != 0 || len(h.requests) != 0 || !g2.Tripped() {
+			t.Fatalf("prompt handoff calls=%d arg=%d remaining=%d tripped=%v", promptCalls, promptArg, len(h.requests), g2.Tripped())
+		}
+		promptArg = 99
+		promptFn(fakeDelegate, 0, 0, 0, 0, 0, promptBlk)
+		if promptCalls != 2 || promptArg != 0 {
+			t.Fatalf("prompt tripped calls=%d arg=%d, want 2/0", promptCalls, promptArg)
+		}
+	})
+
+	// UNUserNotificationCenter delegate handlers.
+	t.Run("UNCenterHandlers", func(t *testing.T) {
+		g := platform.NewFFIGuard(nil)
+		defer g.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g)
+		defer platform.EndActiveFFIGuard(g)
+
+		var presentCalls int
+		var presentOpts uintptr = 99
+		presentBlk := objc.NewBlock(func(_ objc.Block, opts uintptr) {
+			presentCalls++
+			presentOpts = opts
+		})
+		defer presentBlk.Release()
+
+		willPresent := wrapUNWillPresentMethod(func(_ objc.ID, _ objc.SEL, _, _, _ objc.ID, _ *bool) {
+			panic("un-present-boom")
+		})
+		willPresent(0, 0, 0, 0, objc.ID(presentBlk))
+		if presentCalls != 1 || presentOpts != 0 || !g.Tripped() {
+			t.Fatalf("willPresent panic calls=%d opts=%d tripped=%v", presentCalls, presentOpts, g.Tripped())
+		}
+		presentOpts = 99
+		willPresent(0, 0, 0, 0, objc.ID(presentBlk))
+		if presentCalls != 2 || presentOpts != 0 {
+			t.Fatalf("willPresent tripped calls=%d opts=%d, want 2/0", presentCalls, presentOpts)
+		}
+
+		g2 := platform.NewFFIGuard(nil)
+		defer g2.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g2)
+		defer platform.EndActiveFFIGuard(g2)
+
+		var receiveCalls int
+		receiveBlk := objc.NewBlock(func(objc.Block) { receiveCalls++ })
+		defer receiveBlk.Release()
+
+		didReceive := wrapUNDidReceiveMethod(func(_ objc.ID, _ objc.SEL, _, _, _ objc.ID, _ *bool) {
+			panic("un-receive-boom")
+		})
+		didReceive(0, 0, 0, 0, objc.ID(receiveBlk))
+		if receiveCalls != 1 || !g2.Tripped() {
+			t.Fatalf("didReceive panic calls=%d tripped=%v", receiveCalls, g2.Tripped())
+		}
+		didReceive(0, 0, 0, 0, objc.ID(receiveBlk))
+		if receiveCalls != 2 {
+			t.Fatalf("didReceive tripped calls=%d, want 2", receiveCalls)
+		}
+	})
+}

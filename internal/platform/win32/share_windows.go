@@ -1138,29 +1138,35 @@ var (
 )
 
 func winrtStubGetIids(_, count, iids uintptr) uintptr {
-	if count != 0 {
-		*(*uint32)(addrPointer(count)) = 0
-	}
-	if iids != 0 {
-		*(*uintptr)(addrPointer(iids)) = 0
-	}
-	return 0
+	return guardedHRESULT(func() uintptr {
+		if count != 0 {
+			*(*uint32)(addrPointer(count)) = 0
+		}
+		if iids != 0 {
+			*(*uintptr)(addrPointer(iids)) = 0
+		}
+		return 0
+	})
 }
 
 func winrtStubGetClassName(_, out uintptr) uintptr {
-	if out == 0 {
-		return hrPointer
-	}
-	*(*uintptr)(addrPointer(out)) = 0
-	return 0
+	return guardedHRESULT(func() uintptr {
+		if out == 0 {
+			return hrPointer
+		}
+		*(*uintptr)(addrPointer(out)) = 0
+		return 0
+	})
 }
 
 func winrtStubGetTrustLevel(_, out uintptr) uintptr {
-	if out == 0 {
-		return hrPointer
-	}
-	*(*uint32)(addrPointer(out)) = 0
-	return 0
+	return guardedHRESULT(func() uintptr {
+		if out == 0 {
+			return hrPointer
+		}
+		*(*uint32)(addrPointer(out)) = 0
+		return 0
+	})
 }
 
 func newStorageItemIterable(items []uintptr) (uintptr, error) {
@@ -1195,149 +1201,175 @@ func newStorageItemIterable(items []uintptr) (uintptr, error) {
 }
 
 func storageListQI(this, riid, out uintptr) uintptr {
-	if out == 0 {
-		return hrPointer
-	}
-	*(*uintptr)(addrPointer(out)) = 0
-	if riid == 0 {
-		return hrPointer
-	}
-	id := *(*windows.GUID)(addrPointer(riid))
-	if id == iidIUnknown || id == iidIInspectable || id == iidIAgileObject || id == iidIterableStorageItem {
-		*(*uintptr)(addrPointer(out)) = this
-		storageListAddRef(this)
-		return 0
-	}
-	return hrNoInterface
+	return guardedQueryInterface(out, func() uintptr {
+		if out == 0 {
+			return hrPointer
+		}
+		*(*uintptr)(addrPointer(out)) = 0
+		if riid == 0 {
+			return hrPointer
+		}
+		id := *(*windows.GUID)(addrPointer(riid))
+		if id == iidIUnknown || id == iidIInspectable || id == iidIAgileObject || id == iidIterableStorageItem {
+			*(*uintptr)(addrPointer(out)) = this
+			storageListAddRef(this)
+			return 0
+		}
+		return hrNoInterface
+	})
 }
 
 func storageListAddRef(this uintptr) uintptr {
-	l := (*storageItemList)(addrPointer(this))
-	return uintptr(atomic.AddUint32(&l.refs, 1))
+	return guardedUintptr(0, func() uintptr {
+		l := (*storageItemList)(addrPointer(this))
+		return uintptr(atomic.AddUint32(&l.refs, 1))
+	})
 }
 
 func storageListRelease(this uintptr) uintptr {
-	l := (*storageItemList)(addrPointer(this))
-	n := atomic.AddUint32(&l.refs, ^uint32(0))
-	if n == 0 {
-		if l.itemsPtr != 0 {
-			arr := unsafe.Slice((*uintptr)(addrPointer(l.itemsPtr)), l.count)
-			for _, item := range arr {
-				comRelease(item)
+	return guardedUintptr(0, func() uintptr {
+		l := (*storageItemList)(addrPointer(this))
+		n := atomic.AddUint32(&l.refs, ^uint32(0))
+		if n == 0 {
+			if l.itemsPtr != 0 {
+				arr := unsafe.Slice((*uintptr)(addrPointer(l.itemsPtr)), l.count)
+				for _, item := range arr {
+					comRelease(item)
+				}
+				call(procCoTaskMemFree, l.itemsPtr)
 			}
-			call(procCoTaskMemFree, l.itemsPtr)
+			call(procCoTaskMemFree, this)
 		}
-		call(procCoTaskMemFree, this)
-	}
-	return uintptr(n)
+		return uintptr(n)
+	})
 }
 
 func storageListFirst(this, out uintptr) uintptr {
-	if out == 0 {
-		return hrPointer
-	}
-	*(*uintptr)(addrPointer(out)) = 0
-	vt := nativeStorageIterVtable()
-	if vt == 0 {
-		return hrOutOfMemory
-	}
-	itPtr := call(procCoTaskMemAlloc, unsafe.Sizeof(storageItemIterator{}))
-	if itPtr == 0 {
-		return hrOutOfMemory
-	}
-	storageListAddRef(this)
-	*(*storageItemIterator)(addrPointer(itPtr)) = storageItemIterator{
-		vtable: vt,
-		refs:   1,
-		list:   this,
-	}
-	*(*uintptr)(addrPointer(out)) = itPtr
-	return 0
+	return guardedHRESULT(func() uintptr {
+		if out == 0 {
+			return hrPointer
+		}
+		*(*uintptr)(addrPointer(out)) = 0
+		vt := nativeStorageIterVtable()
+		if vt == 0 {
+			return hrOutOfMemory
+		}
+		itPtr := call(procCoTaskMemAlloc, unsafe.Sizeof(storageItemIterator{}))
+		if itPtr == 0 {
+			return hrOutOfMemory
+		}
+		storageListAddRef(this)
+		*(*storageItemIterator)(addrPointer(itPtr)) = storageItemIterator{
+			vtable: vt,
+			refs:   1,
+			list:   this,
+		}
+		*(*uintptr)(addrPointer(out)) = itPtr
+		return 0
+	})
 }
 
 func storageIterQI(this, riid, out uintptr) uintptr {
-	if out == 0 {
-		return hrPointer
-	}
-	*(*uintptr)(addrPointer(out)) = 0
-	if riid == 0 {
-		return hrPointer
-	}
-	id := *(*windows.GUID)(addrPointer(riid))
-	if id == iidIUnknown || id == iidIInspectable || id == iidIAgileObject || id == iidIteratorStorageItem {
-		*(*uintptr)(addrPointer(out)) = this
-		storageIterAddRef(this)
-		return 0
-	}
-	return hrNoInterface
+	return guardedQueryInterface(out, func() uintptr {
+		if out == 0 {
+			return hrPointer
+		}
+		*(*uintptr)(addrPointer(out)) = 0
+		if riid == 0 {
+			return hrPointer
+		}
+		id := *(*windows.GUID)(addrPointer(riid))
+		if id == iidIUnknown || id == iidIInspectable || id == iidIAgileObject || id == iidIteratorStorageItem {
+			*(*uintptr)(addrPointer(out)) = this
+			storageIterAddRef(this)
+			return 0
+		}
+		return hrNoInterface
+	})
 }
 
 func storageIterAddRef(this uintptr) uintptr {
-	it := (*storageItemIterator)(addrPointer(this))
-	return uintptr(atomic.AddUint32(&it.refs, 1))
+	return guardedUintptr(0, func() uintptr {
+		it := (*storageItemIterator)(addrPointer(this))
+		return uintptr(atomic.AddUint32(&it.refs, 1))
+	})
 }
 
 func storageIterRelease(this uintptr) uintptr {
-	it := (*storageItemIterator)(addrPointer(this))
-	n := atomic.AddUint32(&it.refs, ^uint32(0))
-	if n == 0 {
-		if it.list != 0 {
-			storageListRelease(it.list)
+	return guardedUintptr(0, func() uintptr {
+		it := (*storageItemIterator)(addrPointer(this))
+		n := atomic.AddUint32(&it.refs, ^uint32(0))
+		if n == 0 {
+			if it.list != 0 {
+				storageListRelease(it.list)
+			}
+			call(procCoTaskMemFree, this)
 		}
-		call(procCoTaskMemFree, this)
-	}
-	return uintptr(n)
+		return uintptr(n)
+	})
 }
 
 func storageIterCurrent(this, out uintptr) uintptr {
-	if out == 0 {
-		return hrPointer
-	}
-	*(*uintptr)(addrPointer(out)) = 0
-	it := (*storageItemIterator)(addrPointer(this))
-	l := (*storageItemList)(addrPointer(it.list))
-	if it.index >= l.count {
-		return hrBounds
-	}
-	arr := unsafe.Slice((*uintptr)(addrPointer(l.itemsPtr)), l.count)
-	item := arr[it.index]
-	comAddRef(item)
-	*(*uintptr)(addrPointer(out)) = item
-	return 0
+	return guardedHRESULT(func() uintptr {
+		if out == 0 {
+			return hrPointer
+		}
+		*(*uintptr)(addrPointer(out)) = 0
+		it := (*storageItemIterator)(addrPointer(this))
+		l := (*storageItemList)(addrPointer(it.list))
+		if it.index >= l.count {
+			return hrBounds
+		}
+		arr := unsafe.Slice((*uintptr)(addrPointer(l.itemsPtr)), l.count)
+		item := arr[it.index]
+		comAddRef(item)
+		*(*uintptr)(addrPointer(out)) = item
+		return 0
+	})
 }
 
 func storageIterHasCurrent(this, out uintptr) uintptr {
-	if out == 0 {
-		return hrPointer
-	}
-	it := (*storageItemIterator)(addrPointer(this))
-	l := (*storageItemList)(addrPointer(it.list))
-	if it.index < l.count {
-		*(*byte)(addrPointer(out)) = 1
-	} else {
-		*(*byte)(addrPointer(out)) = 0
-	}
-	return 0
+	return guardedHRESULT(func() uintptr {
+		if out == 0 {
+			return hrPointer
+		}
+		it := (*storageItemIterator)(addrPointer(this))
+		l := (*storageItemList)(addrPointer(it.list))
+		if it.index < l.count {
+			*(*byte)(addrPointer(out)) = 1
+		} else {
+			*(*byte)(addrPointer(out)) = 0
+		}
+		return 0
+	})
 }
 
 func storageIterMoveNext(this, out uintptr) uintptr {
-	if out == 0 {
-		return hrPointer
-	}
-	it := (*storageItemIterator)(addrPointer(this))
-	l := (*storageItemList)(addrPointer(it.list))
-	if it.index < l.count {
-		it.index++
-	}
-	if it.index < l.count {
-		*(*byte)(addrPointer(out)) = 1
-	} else {
-		*(*byte)(addrPointer(out)) = 0
-	}
-	return 0
+	return guardedHRESULT(func() uintptr {
+		if out == 0 {
+			return hrPointer
+		}
+		it := (*storageItemIterator)(addrPointer(this))
+		l := (*storageItemList)(addrPointer(it.list))
+		if it.index < l.count {
+			it.index++
+		}
+		if it.index < l.count {
+			*(*byte)(addrPointer(out)) = 1
+		} else {
+			*(*byte)(addrPointer(out)) = 0
+		}
+		return 0
+	})
 }
 
 func storageIterGetMany(this, capacity uintptr, itemsPtr, actualOut uintptr) uintptr {
+	return guardedHRESULT(func() uintptr {
+		return storageIterGetManyInner(this, capacity, itemsPtr, actualOut)
+	})
+}
+
+func storageIterGetManyInner(this, capacity uintptr, itemsPtr, actualOut uintptr) uintptr {
 	if actualOut == 0 {
 		return hrPointer
 	}

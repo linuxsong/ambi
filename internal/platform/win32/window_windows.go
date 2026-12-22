@@ -275,7 +275,16 @@ func (w *window) finishOpening() {
 }
 
 // wndProc is the window procedure of every Ambi window.
-func wndProc(hwnd, m, wParam, lParam uintptr) uintptr {
+func wndProc(hwnd, m, wParam, lParam uintptr) (ret uintptr) {
+	if platform.ActiveFFITripped() {
+		return defWindowProc(hwnd, m, wParam, lParam)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			platform.CatchActiveFFIPanic(r)
+			ret = defWindowProc(hwnd, m, wParam, lParam)
+		}
+	}()
 	p := active.Load()
 	if p == nil {
 		return defWindowProc(hwnd, m, wParam, lParam)

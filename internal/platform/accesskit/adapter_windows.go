@@ -82,10 +82,16 @@ func (l *Library) ensureWindowsCallbacks() windowsCallbacks {
 		// On Windows, purego.NewCallback delegates to syscall.NewCallback,
 		// which strictly requires every callback to return exactly one
 		// uintptr-sized result (otherwise it panics at runtime).
-		p.callbacks.activation = purego.NewCallback(activateWindowsUpdate)
-		p.callbacks.factory = purego.NewCallback(buildWindowsUpdate)
+		p.callbacks.activation = purego.NewCallback(func(token uintptr) uintptr {
+			return guardedUintptrCallback(token, activateWindowsUpdate)
+		})
+		p.callbacks.factory = purego.NewCallback(func(token uintptr) uintptr {
+			return guardedFactory(l, token, buildWindowsUpdate)
+		})
 		p.callbacks.action = purego.NewCallback(func(request *nativeActionRequest, token uintptr) uintptr {
-			return dispatchWindowsAction(l, request, token)
+			return guardedUintptrAction(request, token, func(req *nativeActionRequest, tok uintptr) uintptr {
+				return dispatchWindowsAction(l, req, tok)
+			})
 		})
 	})
 	return p.callbacks

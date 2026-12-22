@@ -80,13 +80,19 @@ func (l *Library) ensureMacOSCallbacks() macOSCallbacks {
 	p := &l.platform
 	p.callbackOnce.Do(func() {
 		p.callbacks.activation = purego.NewCallback(func(token uintptr) uintptr {
-			return activateUpdate(l, token)
+			return guardedUintptrCallback(token, func(tok uintptr) uintptr {
+				return activateUpdate(l, tok)
+			})
 		})
 		p.callbacks.factory = purego.NewCallback(func(token uintptr) uintptr {
-			return buildUpdate(l, token)
+			return guardedFactory(l, token, func(tok uintptr) uintptr {
+				return buildUpdate(l, tok)
+			})
 		})
 		p.callbacks.action = purego.NewCallback(func(request *nativeActionRequest, token uintptr) {
-			handleAction(l, request, token)
+			guardedVoidAction(request, token, func(req *nativeActionRequest, tok uintptr) {
+				handleAction(l, req, tok)
+			})
 		})
 		// The pinned non-subclassing macOS adapter never deactivates
 		// independently, so there is no deactivation trampoline.

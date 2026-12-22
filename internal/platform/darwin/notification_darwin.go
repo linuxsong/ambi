@@ -406,66 +406,72 @@ func registerUNDelegateClass() {
 	if objc.GetClass("AmbiUNCenterDelegate") != 0 {
 		return
 	}
-	_, _ = objc.RegisterClass("AmbiUNCenterDelegate", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
-		{
-			Cmd: sel("userNotificationCenter:willPresentNotification:withCompletionHandler:"),
-			Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID, notification objc.ID, handler objc.ID) {
-				withBgPool(func() {
-					opts := unNotificationPresentationBanner | unNotificationPresentationList | unNotificationPresentationSound
-					if notification != 0 {
-						req := send(notification, "request")
-						id := goString(send(req, "identifier"))
-						if pres, silent, ok := unNotifMetaReg.get(id); ok {
-							opts = presentationOptions(pres, silent)
-						} else if req != 0 {
-							content := send(req, "content")
-							hasSound := content != 0 && send(content, "sound") != 0
-							opts = presentationOptions(platform.NotificationPresentationDefault, !hasSound)
-						}
+	cls, err := registerClassGuarded("AmbiUNCenterDelegate", objc.GetClass("NSObject"), nil, nil)
+	if err != nil || cls == 0 {
+		return
+	}
+	cls.AddMethod(
+		sel("userNotificationCenter:willPresentNotification:withCompletionHandler:"),
+		objc.NewIMP(wrapUNWillPresentMethod(func(_ objc.ID, _ objc.SEL, _ objc.ID, notification objc.ID, handler objc.ID, called *bool) {
+			withBgPool(func() {
+				opts := unNotificationPresentationBanner | unNotificationPresentationList | unNotificationPresentationSound
+				if notification != 0 {
+					req := send(notification, "request")
+					id := goString(send(req, "identifier"))
+					if pres, silent, ok := unNotifMetaReg.get(id); ok {
+						opts = presentationOptions(pres, silent)
+					} else if req != 0 {
+						content := send(req, "content")
+						hasSound := content != 0 && send(content, "sound") != 0
+						opts = presentationOptions(platform.NotificationPresentationDefault, !hasSound)
 					}
-					invokeForeignBlock(uintptr(handler), uintptr(opts))
-				})
-			},
-		},
-		{
-			Cmd: sel("userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:"),
-			Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID, response objc.ID, handler objc.ID) {
-				withBgPool(func() {
-					if theApp != nil && response != 0 {
-						req := send(send(response, "notification"), "request")
-						id := goString(send(req, "identifier"))
-						unNotifMetaReg.remove(id)
-						actionID := goString(send(response, "actionIdentifier"))
-						var dismissed bool
-						switch actionID {
-						case unDefaultActionID:
-							actionID = ""
-						case unDismissActionID:
-							actionID = ""
-							dismissed = true
-						}
-						var inputText string
-						if sendBool(response, "respondsToSelector:", sel("userText")) {
-							inputText = goString(send(response, "userText"))
-						}
-						payload := platform.ActivationPayload{
-							Kind:           platform.ActivationNotification,
-							NotificationID: id,
-							ActionID:       actionID,
-							InputText:      inputText,
-							Dismissed:      dismissed,
-						}
-						theApp.Post(func() {
-							if theApp.activationHandler != nil {
-								theApp.activationHandler(payload)
-							}
-						})
+				}
+				*called = true
+				invokeForeignBlock(uintptr(handler), uintptr(opts))
+			})
+		})),
+		"v40@0:8@16@24@?32",
+	)
+	cls.AddMethod(
+		sel("userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:"),
+		objc.NewIMP(wrapUNDidReceiveMethod(func(_ objc.ID, _ objc.SEL, _ objc.ID, response objc.ID, handler objc.ID, called *bool) {
+			withBgPool(func() {
+				if theApp != nil && response != 0 {
+					req := send(send(response, "notification"), "request")
+					id := goString(send(req, "identifier"))
+					unNotifMetaReg.remove(id)
+					actionID := goString(send(response, "actionIdentifier"))
+					var dismissed bool
+					switch actionID {
+					case unDefaultActionID:
+						actionID = ""
+					case unDismissActionID:
+						actionID = ""
+						dismissed = true
 					}
-					invokeForeignBlock(uintptr(handler))
-				})
-			},
-		},
-	})
+					var inputText string
+					if sendBool(response, "respondsToSelector:", sel("userText")) {
+						inputText = goString(send(response, "userText"))
+					}
+					payload := platform.ActivationPayload{
+						Kind:           platform.ActivationNotification,
+						NotificationID: id,
+						ActionID:       actionID,
+						InputText:      inputText,
+						Dismissed:      dismissed,
+					}
+					theApp.Post(func() {
+						if theApp.activationHandler != nil {
+							theApp.activationHandler(payload)
+						}
+					})
+				}
+				*called = true
+				invokeForeignBlock(uintptr(handler))
+			})
+		})),
+		"v40@0:8@16@24@?32",
+	)
 }
 
 func mapUNAuthStatus(raw int64) platform.PermissionStatus {
@@ -661,7 +667,7 @@ func sendNotificationWithPost(ctx context.Context, spec platform.NotificationSpe
 				}
 			})
 		}
-		block := objc.NewBlock(func(_ objc.Block, nsErr objc.ID) {
+		block := newGuardedBlock(func(_ objc.Block, nsErr objc.ID) {
 			withBgPool(func() {
 				if nsErr != 0 {
 					report(errors.New(goString(send(nsErr, "localizedDescription"))))
@@ -738,7 +744,7 @@ func permissionStatusWithPost(ctx context.Context, kind platform.PermissionKind,
 	}
 	withPool(func() {
 		center := send(class("UNUserNotificationCenter"), "currentNotificationCenter")
-		block := objc.NewBlock(func(_ objc.Block, settings objc.ID) {
+		block := newGuardedBlock(func(_ objc.Block, settings objc.ID) {
 			withBgPool(func() {
 				st := platform.PermissionUnknown
 				if settings != 0 {
@@ -782,7 +788,7 @@ func requestPermissionWithPost(ctx context.Context, kind platform.PermissionKind
 	}
 	withPool(func() {
 		center := send(class("UNUserNotificationCenter"), "currentNotificationCenter")
-		block := objc.NewBlock(func(_ objc.Block, granted bool, nsErr objc.ID) {
+		block := newGuardedBlock(func(_ objc.Block, granted bool, nsErr objc.ID) {
 			withBgPool(func() {
 				st := platform.PermissionDenied
 				var err error

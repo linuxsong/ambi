@@ -81,6 +81,7 @@ type Platform struct {
 	activeDestroyHolds atomic.Int32
 	shutdownHook       func()
 	pendingDestroys    []*window
+	ffi                *platform.FFIGuard
 }
 
 var _ platform.ShutdownSafety = (*Platform)(nil)
@@ -383,7 +384,17 @@ func (p *Platform) Run(ready func()) error {
 		return errors.New("wayland: Run called more than once")
 	}
 	p.running = true
-	defer p.shutdown()
+	g := platform.NewFFIGuard(p.abortFromFFI)
+	p.ffi = g
+	platform.BeginActiveFFIGuard(g)
+	defer func() {
+		if g.Tripped() {
+			p.minimalTeardownOnFatal(g)
+			return
+		}
+		p.shutdown()
+		platform.EndActiveFFIGuard(g)
+	}()
 	sig := make(chan os.Signal, 1)
 	done := make(chan struct{})
 	signal.Notify(sig, syscall.SIGTERM)
@@ -405,8 +416,12 @@ func (p *Platform) Run(ready func()) error {
 	if ready != nil {
 		ready()
 	}
-	for !p.quit.Load() && p.err == nil {
+	for !p.quit.Load() && !g.Tripped() && p.err == nil {
 		p.iterate()
+	}
+	if g.Tripped() {
+		p.minimalTeardownOnFatal(g)
+		g.RethrowIfFatal()
 	}
 	p.running = false
 	if hook := p.shutdownHook; hook != nil {
@@ -414,6 +429,26 @@ func (p *Platform) Run(ready func()) error {
 		hook()
 	}
 	return p.err
+}
+
+func (p *Platform) ffiTripped() bool {
+	return p.ffi != nil && p.ffi.Tripped()
+}
+
+func (p *Platform) abortFromFFI() {
+	p.quit.Store(true)
+	p.wakeLoop()
+}
+
+func (p *Platform) minimalTeardownOnFatal(g *platform.FFIGuard) {
+	p.running = false
+	p.shuttingDown = true
+	p.mu.Lock()
+	p.dead = true
+	p.posted = nil
+	p.mu.Unlock()
+	p.ffi = nil
+	platform.EndActiveFFIGuard(g)
 }
 
 // libwayland 1.25 added nonblocking single-event dispatch. Older clients
@@ -455,7 +490,11 @@ func (p *Platform) dispatchBatch(queue uintptr) bool {
 		return p.client.dispatchQueuePending(p.display, queue) >= 0
 	}
 	for range maxEventsPerQueue {
-		if n := p.dispatchSingle(p.display, queue); n <= 0 {
+		n := p.dispatchSingle(p.display, queue)
+		if p.ffiTripped() {
+			return true
+		}
+		if n <= 0 {
 			return n == 0
 		}
 	}
@@ -473,25 +512,41 @@ func (p *Platform) iterate() {
 	// A key release or focus loss read in the previous poll must cancel
 	// a repeat tick even when the timer woke the loop in the same poll.
 	if !p.dispatchBatch(0) {
-		p.err = p.connectionError()
+		if !p.ffiTripped() {
+			p.err = p.connectionError()
+		}
+		return
+	}
+	if p.ffiTripped() {
 		return
 	}
 	p.flushDisplayChanges()
 	for _, fn := range q {
 		fn()
+		if p.ffiTripped() {
+			return
+		}
 	}
 	// Never hold feedbackMu across dispatchQueuePending: feedback listeners
 	// lock feedbackMu briefly to remove finished proxies and unlock before
 	// updating UI pacing/clock state.
 	if p.feedbackQueue != 0 && (p.dispatchSingle != nil || p.client.dispatchQueuePending != nil) {
 		if !p.dispatchBatch(p.feedbackQueue) {
-			p.err = p.connectionError()
+			if !p.ffiTripped() {
+				p.err = p.connectionError()
+			}
+			return
+		}
+		if p.ffiTripped() {
 			return
 		}
 	}
 	now := time.Now()
 	for _, w := range p.windows {
 		w.tick(now)
+		if p.ffiTripped() {
+			return
+		}
 	}
 	if p.quit.Load() || p.err != nil {
 		return
@@ -524,6 +579,9 @@ func (p *Platform) iterate() {
 				return
 			}
 			p.wpe.CheckAndDispatch()
+			if p.ffiTripped() {
+				return
+			}
 		}
 		return
 	}
@@ -569,6 +627,9 @@ func (p *Platform) iterate() {
 	}
 	if wpeActive {
 		p.wpe.CheckAndDispatch()
+		if p.ffiTripped() {
+			return
+		}
 	}
 	if fds[1].Revents != 0 || (p.wake[0] >= 0 && p.hasPosted()) {
 		p.mu.Lock()
@@ -730,6 +791,10 @@ func (p *Platform) releaseNativeResources(windows []*window) {
 }
 
 func (p *Platform) shutdown() {
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal(p.ffi)
+		return
+	}
 	p.running = false
 	p.shuttingDown = true
 	p.WatchDisplays(nil)

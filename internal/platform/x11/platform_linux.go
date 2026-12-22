@@ -126,6 +126,7 @@ type plat struct {
 	iterations      uint64 // loop iterations, observed by tests
 	shutdownHook    func()
 	pendingDestroys []*window
+	ffi             *platform.FFIGuard
 
 	// Pointer events (xinput_linux.go); nil on the core protocol.
 	xi *xInput
@@ -348,15 +349,29 @@ func (p *plat) Run(ready func()) error {
 		return errors.New("x11: Run called more than once")
 	}
 	p.running = true
+	g := platform.NewFFIGuard(p.abortFromFFI)
+	p.ffi = g
+	platform.BeginActiveFFIGuard(g)
 	stopSIGTERM := p.handleSIGTERM()
 	// Runs after shutdown: a SIGTERM during it belongs to the same quit.
 	defer stopSIGTERM()
-	defer p.shutdown()
+	defer func() {
+		if g.Tripped() {
+			p.minimalTeardownOnFatal(g)
+			return
+		}
+		p.shutdown()
+		platform.EndActiveFFIGuard(g)
+	}()
 	if ready != nil {
 		ready()
 	}
-	for !p.quit.Load() {
+	for !p.quit.Load() && !g.Tripped() {
 		p.iterate()
+	}
+	if g.Tripped() {
+		p.minimalTeardownOnFatal(g)
+		g.RethrowIfFatal()
 	}
 	p.running = false
 	if hook := p.shutdownHook; hook != nil {
@@ -364,6 +379,25 @@ func (p *plat) Run(ready func()) error {
 		hook()
 	}
 	return nil
+}
+
+func (p *plat) ffiTripped() bool {
+	return p.ffi != nil && p.ffi.Tripped()
+}
+
+func (p *plat) abortFromFFI() {
+	p.quit.Store(true)
+	p.wakeLocked()
+}
+
+func (p *plat) minimalTeardownOnFatal(g *platform.FFIGuard) {
+	p.running = false
+	p.shuttingDown = true
+	p.mu.Lock()
+	p.dead, p.queue = true, nil
+	p.mu.Unlock()
+	p.ffi = nil
+	platform.EndActiveFFIGuard(g)
 }
 
 // handleSIGTERM makes the first SIGTERM end the application on the UI
@@ -407,22 +441,25 @@ func (p *plat) terminate() {
 func (p *plat) iterate() {
 	p.iterations++
 	p.runPosted()
-	if p.quit.Load() {
+	if p.quit.Load() || p.ffiTripped() {
 		return
 	}
 	p.pumpEvents()
-	if p.quit.Load() {
+	if p.quit.Load() || p.ffiTripped() {
 		return
 	}
 	now := time.Now()
 	for _, w := range slices.Clone(p.order) {
 		if !w.closed {
 			w.expireTimeouts(now)
+			if p.ffiTripped() {
+				return
+			}
 		}
 	}
 	if p.xi != nil && !p.xi.gesture.deadline.IsZero() && !now.Before(p.xi.gesture.deadline) {
 		p.xi.gesture.end()
-		if p.quit.Load() {
+		if p.quit.Load() || p.ffiTripped() {
 			return
 		}
 	}
@@ -430,15 +467,24 @@ func (p *plat) iterate() {
 		p.reopenIM()
 	}
 	p.syncIM()
+	if p.ffiTripped() {
+		return
+	}
 	if now := time.Now(); p.frameDue(now) {
 		p.deliverFrames(now)
-		if p.quit.Load() {
+		if p.quit.Load() || p.ffiTripped() {
 			return
 		}
 		p.syncIM() // what the frames changed, unless events arrived meanwhile
+		if p.ffiTripped() {
+			return
+		}
 	}
 	// Compositions changed inside Xlib calls made by handlers (XmbResetIC).
 	p.deliverPreedit()
+	if p.ffiTripped() {
+		return
+	}
 	// XPending also flushes requests issued by handlers.
 	if p.x.pending(p.dpy) > 0 || p.hasPosted() {
 		return
@@ -475,9 +521,15 @@ func (p *plat) pumpEvents() {
 	// (see syncIM). Handlers may remove queued events (clipboard waits), so
 	// the queue is checked before every XNextEvent.
 	p.x.pending(p.dpy)
-	for !p.quit.Load() && p.x.eventsQueued(p.dpy, queuedAlready) > 0 {
+	for !p.quit.Load() && !p.ffiTripped() && p.x.eventsQueued(p.dpy, queuedAlready) > 0 {
 		p.x.nextEvent(p.dpy, &ev)
 		p.dispatch(&ev)
+		if p.ffiTripped() {
+			return
+		}
+	}
+	if p.ffiTripped() {
+		return
 	}
 	// Interactive resizes produce bursts of ConfigureNotify; report the
 	// final size once per batch.
@@ -515,6 +567,9 @@ func (p *plat) pumpEvents() {
 			}
 			lw, lh, s := w.Size()
 			w.h.Resized(lw, lh, s)
+			if p.ffiTripped() {
+				return
+			}
 		}
 		movePending := w.placement.movePending
 		syncDisplay := w.displaySyncPending
@@ -644,6 +699,9 @@ func (p *plat) deliverFrames(now time.Time) {
 		info.Target = w.nextFrame
 		w.contentLost = false
 		w.deliverFrame(info)
+		if p.ffiTripped() {
+			return
+		}
 	}
 }
 
@@ -683,6 +741,9 @@ func (p *plat) wait(d time.Duration) {
 		_, err := p.wpe.PrepareAndPoll(fds[:], d)
 		if err == nil || err == unix.EINTR {
 			p.wpe.CheckAndDispatch()
+			if p.ffiTripped() {
+				return
+			}
 		}
 		p.pipeReadable = fds[1].Revents != 0
 		return
@@ -722,6 +783,9 @@ func (p *plat) runPosted() {
 	p.mu.Unlock()
 	for _, fn := range q {
 		fn()
+		if p.ffiTripped() {
+			return
+		}
 	}
 }
 
@@ -829,6 +893,10 @@ func (p *plat) releaseNativeResources() {
 // finishes clipboard transfers, then releases native resources and package-level
 // callback registrations.
 func (p *plat) shutdown() {
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal(p.ffi)
+		return
+	}
 	p.running = false
 	p.shuttingDown = true
 	p.WatchDisplays(nil)

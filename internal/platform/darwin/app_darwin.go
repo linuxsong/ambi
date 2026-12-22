@@ -93,9 +93,13 @@ type app struct {
 	// suppressWorkspacePrompts disables NSWorkspace user prompts/activation in tests.
 	suppressWorkspacePrompts bool
 	renderAbandoned          atomic.Bool
+	abortModalWakes          atomic.Uint32
+	ffi                      *platform.FFIGuard
 
 	appPresentationState
 }
+
+var testProhibitActivation atomic.Bool
 
 var (
 	appOnce sync.Once
@@ -187,7 +191,11 @@ func newApp() (*app, error) {
 	cfRunLoopAddSource(a.mainLoop, a.reclaimSource, kCFRunLoopDefaultMode)
 	withPool(func() {
 		a.nsApp = send(class("NSApplication"), "sharedApplication")
-		send(a.nsApp, "setActivationPolicy:", int64(0)) // NSApplicationActivationPolicyRegular
+		policy := int64(0) // NSApplicationActivationPolicyRegular
+		if testProhibitActivation.Load() {
+			policy = 2 // NSApplicationActivationPolicyProhibited
+		}
+		send(a.nsApp, "setActivationPolicy:", policy)
 		a.delegate = send(objc.ID(clsAppDelegate), "new")
 		send(a.nsApp, "setDelegate:", a.delegate)
 		send(class("NSWindow"), "setAllowsAutomaticWindowTabbing:", false)
@@ -212,14 +220,25 @@ func (a *app) Run(ready func()) error {
 		return errors.New("darwin: Run is already active")
 	}
 	a.shuttingDown = false
+	a.abortModalWakes.Store(0)
 	a.mu.Lock()
 	a.dead.Store(false)
 	a.mu.Unlock()
 	a.running = true
-	defer func() { a.running = false }()
-	defer a.WatchScrollbarPreference(nil)
-	defer a.WatchSystemPreferences(nil)
-	defer a.WatchDisplays(nil)
+	g := platform.NewFFIGuard(a.abortFromFFI)
+	a.ffi = g
+	platform.BeginActiveFFIGuard(g)
+	defer func() {
+		a.running = false
+		if g.Tripped() {
+			a.minimalTeardownOnFatal(g)
+			return
+		}
+		a.WatchScrollbarPreference(nil)
+		a.WatchSystemPreferences(nil)
+		a.WatchDisplays(nil)
+		platform.EndActiveFFIGuard(g)
+	}()
 	if a.launched {
 		// A second Run does not finish launching again; deliver ready from
 		// the loop instead.
@@ -233,9 +252,17 @@ func (a *app) Run(ready func()) error {
 		center := send(send(class("NSWorkspace"), "sharedWorkspace"), "notificationCenter")
 		name := nsString("NSWorkspaceActiveSpaceDidChangeNotification")
 		send(center, "addObserver:selector:name:object:", a.delegate, sel("activeSpaceDidChange:"), name, objc.ID(0))
-		defer send(center, "removeObserver:name:object:", a.delegate, name, objc.ID(0))
+		defer func() {
+			if !g.Tripped() {
+				send(center, "removeObserver:name:object:", a.delegate, name, objc.ID(0))
+			}
+		}()
 		send(a.nsApp, "run")
 	})
+	if g.Tripped() {
+		a.minimalTeardownOnFatal(g)
+		g.RethrowIfFatal()
+	}
 	a.running = false
 	if hook := a.shutdownHook; hook != nil {
 		a.shutdownHook = nil
@@ -245,6 +272,7 @@ func (a *app) Run(ready func()) error {
 	a.flushClipboard()
 	a.finishPresentationFeedback()
 	a.stopRunLoopTrace()
+	platform.EndActiveFFIGuard(g)
 	return nil
 }
 
@@ -517,19 +545,80 @@ func (a *app) drainPostedBatch(wake func()) {
 
 var testRunLoopApp atomic.Pointer[app]
 
+const maxAbortModalWakes = 4
+
+func (a *app) abortFromFFI() {
+	if a == nil {
+		return
+	}
+	if !isMainThread() || a.nsApp == 0 {
+		a.wake()
+		return
+	}
+	a.unwindOnMainForFatal()
+}
+
+func (a *app) unwindOnMainForFatal() {
+	if a == nil || a.nsApp == 0 || !isMainThread() {
+		return
+	}
+	if menu := send(a.nsApp, "mainMenu"); menu != 0 {
+		send(menu, "cancelTrackingWithoutAnimation")
+	}
+	for _, t := range a.trays {
+		if t != nil && t.menu != 0 {
+			send(t.menu, "cancelTrackingWithoutAnimation")
+		}
+	}
+	if send(a.nsApp, "modalWindow") != 0 && a.abortModalWakes.Add(1) <= maxAbortModalWakes {
+		send(a.nsApp, "stopModal")
+		send(a.nsApp, "postEvent:atStart:", applicationDefinedEvent(), true)
+		a.wake()
+		return
+	}
+	send(a.nsApp, "stop:", objc.ID(0))
+	send(a.nsApp, "postEvent:atStart:", applicationDefinedEvent(), true)
+}
+
+func (a *app) minimalTeardownOnFatal(g *platform.FFIGuard) {
+	a.running = false
+	a.dead.Store(true)
+	a.ffi = nil
+	platform.EndActiveFFIGuard(g)
+}
+
 // runLoopPerformCallback is the CFRunLoopSource perform function, created
 // once per process.
 var runLoopPerformCallback = purego.NewCallback(func(info uintptr) {
-	if a := testRunLoopApp.Load(); a != nil {
-		a.drainPosted()
+	a := testRunLoopApp.Load()
+	if a == nil {
+		a = theApp
+	}
+	if platform.ActiveFFITripped() {
+		if a != nil {
+			a.unwindOnMainForFatal()
+		}
 		return
 	}
-	if a := theApp; a != nil {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.CatchActiveFFIPanic(r)
+		}
+	}()
+	if a != nil {
 		a.drainPosted()
 	}
 })
 
 var reclaimRunLoopPerformCallback = purego.NewCallback(func(info uintptr) {
+	if platform.ActiveFFITripped() {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			platform.CatchActiveFFIPanic(r)
+		}
+	}()
 	if a := testRunLoopApp.Load(); a != nil {
 		a.drainReclaimSafepoint()
 		return
@@ -583,6 +672,9 @@ func HasBundleIdentity() bool {
 }
 
 func activateApp(nsApp objc.ID) {
+	if testProhibitActivation.Load() {
+		return
+	}
 	send(nsApp, "activateIgnoringOtherApps:", true)
 }
 
@@ -742,7 +834,7 @@ func (a *app) beginNativeFilePanel(
 
 		// The panel copies the block; the Go closure lives in purego's block
 		// table until AppKit releases it.
-		block := objc.NewBlock(func(_ objc.Block, response int64) {
+		block := newGuardedBlock(func(_ objc.Block, response int64) {
 			a.enterCallback()
 			defer a.leaveCallback()
 			if stopAfter != nil {

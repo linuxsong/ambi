@@ -48,7 +48,7 @@ func doRegisterClasses() error {
 			return 0
 		}
 		var c objc.Class
-		c, err = objc.RegisterClass(name, objc.GetClass(super), nil, nil, methods)
+		c, err = registerClassGuarded(name, objc.GetClass(super), nil, methods)
 		return c
 	}
 	clsView = reg("AmbiPlatformView", "NSView", viewMethods())

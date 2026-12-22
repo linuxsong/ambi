@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"github.com/linuxsong/ambi/internal/platform"
 	"golang.org/x/sys/unix"
 )
 
@@ -149,6 +150,14 @@ var (
 		// The client library is already loaded before any proxy can listen.
 		c, _ := loadClient()
 		return purego.NewCallback(func(_, proxy uintptr, op uint32, msg *wlMessage, args *uintptr) int32 {
+			if platform.ActiveFFITripped() {
+				return 0
+			}
+			defer func() {
+				if r := recover(); r != nil {
+					platform.CatchActiveFFIPanic(r)
+				}
+			}()
 			fn, ok := listeners.Load(c.userData(proxy))
 			if !ok {
 				return 0

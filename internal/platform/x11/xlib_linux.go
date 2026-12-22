@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 // Variadic Xlib entry points (XCreateIC, XGetICValues, XSetICValues,
@@ -265,6 +266,14 @@ func (x *xlibAPI) selectLocale() {
 // errorHandler replaces Xlib's default handler, which exits the process.
 // Errors are counted and the first few are logged.
 func errorHandler(_ uintptr, e *xErrorEvent) int32 {
+	if platform.ActiveFFITripped() {
+		return 0
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			platform.CatchActiveFFIPanic(r)
+		}
+	}()
 	if n := xErrors.Add(1); n <= 16 {
 		fmt.Fprintf(os.Stderr, "x11: X error code %d (request %d.%d, resource 0x%x)\n",
 			e.ErrorCode, e.RequestCode, e.MinorCode, e.ResourceID)

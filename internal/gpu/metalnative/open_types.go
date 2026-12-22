@@ -3,6 +3,7 @@ package metalnative
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strconv"
@@ -247,9 +248,9 @@ func (r *OpenReport) FormatDiagnosticReport(windowBackend string, environ []stri
 	return b.String()
 }
 
-func emitDiagnosticReport(rep *OpenReport, suppress bool) {
-	if !suppress && os.Getenv(InfoEnv) == "1" && rep != nil {
-		_, _ = fmt.Fprint(os.Stderr, rep.FormatDiagnosticReport("offscreen", os.Environ()))
+func emitDiagnosticReportTo(w io.Writer, rep *OpenReport, suppress bool) {
+	if w != nil && !suppress && os.Getenv(InfoEnv) == "1" && rep != nil {
+		_, _ = fmt.Fprint(w, rep.FormatDiagnosticReport("offscreen", os.Environ()))
 	}
 }
 

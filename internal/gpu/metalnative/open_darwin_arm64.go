@@ -5,6 +5,7 @@ package metalnative
 import (
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 )
@@ -87,7 +88,7 @@ func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 		tagged := webgpu.WrapStage(stage, err)
 		rep.ErrorStage = stage
 		rep.Error = tagged.Error()
-		emitDiagnosticReport(rep, opts.SuppressDiagnosticPrint)
+		emitDiagnosticReportTo(os.Stderr, rep, opts.SuppressDiagnosticPrint)
 		return nil, rep, tagged
 	}
 
@@ -169,7 +170,7 @@ func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
 	selInfo := sel.candidate.info
 	rep.Selected = &selInfo
 	dev := newMetalDevice(rt, sel.candidate.handle, sel.queue, scratch, selInfo, sel.candidate.maxBufLen, maxInFlight, rep)
-	emitDiagnosticReport(rep, opts.SuppressDiagnosticPrint)
+	emitDiagnosticReportTo(os.Stderr, rep, opts.SuppressDiagnosticPrint)
 	return dev, rep, nil
 }
 

@@ -1,20 +1,34 @@
 package corebridge
 
-import "time"
+// Overflow encoding values for InspectStyle.OverflowX and InspectStyle.OverflowY.
+// This 3-value contract intentionally differs from the 4-value
+// internal/layout.Overflow enum (which includes OverflowClip); ambi/core must
+// map explicitly and must never perform a raw integer cast.
+const (
+	OverflowVisible uint8 = 0
+	OverflowHidden  uint8 = 1
+	OverflowScroll  uint8 = 2
+)
+
+// Direction encoding values for InspectStyle.Direction.
+const (
+	DirectionRow           uint8 = 0
+	DirectionColumn        uint8 = 1
+	DirectionRowReverse    uint8 = 2
+	DirectionColumnReverse uint8 = 3
+	DirectionGrid          uint8 = 4
+)
+
+// LayoutDirection encoding values for HeadlessConfig.Direction.
+const (
+	LayoutDirectionAutomatic   uint8 = 0
+	LayoutDirectionLeftToRight uint8 = 1
+	LayoutDirectionRightToLeft uint8 = 2
+)
 
 // Rect is a pure-value rectangle in logical coordinates.
 type Rect struct {
 	X, Y, Width, Height float32
-}
-
-// Point is a pure-value coordinate pair in logical coordinates.
-type Point struct {
-	X, Y float32
-}
-
-// Size is a pure-value extent in logical coordinates.
-type Size struct {
-	Width, Height float32
 }
 
 // ColorRGBA is a pure-value straight-alpha RGBA color.
@@ -30,98 +44,17 @@ type FrameCounters struct {
 	PathRasterizations uint64
 }
 
-// Announcement mirrors a single live-region accessibility announcement.
-type Announcement struct {
-	Text       string
-	Politeness uint8
-}
-
-// PointerEvent is a pure-value mirror of ADR-085 stage 0A unified pointer
-// events (aligned with internal/platform.PointerEvent plus local element
-// coordinates and size). Scroll wheel deltas are carried separately by
-// HeadlessMotion.Scroll. Time is the native event timestamp, or zero when
-// unknown.
-type PointerEvent struct {
-	Phase         uint8
-	PointerType   uint8
-	Primary       bool
-	Button        uint8
-	Buttons       uint8
-	Eraser        bool
-	PointerID     int64
-	X             float32
-	Y             float32
-	LocalX        float32
-	LocalY        float32
-	Width         float32
-	Height        float32
-	ClickCount    int
-	Modifiers     uint8
-	Pressure      float32
-	TiltX         float32
-	TiltY         float32
-	Twist         float32
-	ContactWidth  float32
-	ContactHeight float32
-	Time          time.Time
-}
-
-// AXNodeSnapshot is an immutable, read-only pure-value mirror of
-// internal/platform.AXNode so ambi/core and ambi/dev can expose accessibility
-// trees without leaking internal/platform types. Returned trees may share
-// immutable subtrees via pointers; callers must not mutate any node, slice, or
-// pointed-to scalar field.
-//
-// Bounds mirrors platform.AXNode.{X, Y, W, H}.
-type AXNodeSnapshot struct {
-	ID                      string
-	Role                    string
-	Label                   string
-	Value                   string
-	ValueText               string
-	Min, Max                *float64
-	Bounds                  Rect
-	ShiftX                  float32
-	ShiftY                  float32
-	Scroller                bool
-	Checked                 int8
-	Disabled                bool
-	ReadOnly                bool
-	Focused                 bool
-	Selected                bool
-	Secure                  bool
-	Description             string
-	Modal                   bool
-	Busy                    bool
-	Placeholder             string
-	Required                bool
-	Invalid                 bool
-	Orientation             string
-	SortDirection           string
-	Editable                bool
-	Multiline               bool
-	HighlightableSuggestion bool
-	Live                    string
-	LiveAtomic              bool
-	ActiveDescendantID      string
-	Expanded                *bool
-	HasPopup                string
-	Level                   int
-	Index                   *int
-	Count                   *int
-	GridView                bool
-	Multiselectable         bool
-	RowCount                *int
-	ColumnCount             *int
-	RowIndex                *int
-	ColumnIndex             *int
-	Actions                 []string
-	Children                []*AXNodeSnapshot
-}
-
 // InspectStyle holds resolved pure-value visual box style fields for node
-// inspection. BorderWidths and CornerRadii follow top, right, bottom, left
-// order; Elevation is a discrete semantic elevation enum value.
+// inspection.
+//
+// Field encodings and corner orders:
+//   - BorderWidths: top, right, bottom, left
+//   - CornerRadii: top-left, top-right, bottom-right, bottom-left
+//   - OverflowX, OverflowY: OverflowVisible (0), OverflowHidden (1), OverflowScroll (2)
+//   - Direction: DirectionRow (0), DirectionColumn (1), DirectionRowReverse (2),
+//     DirectionColumnReverse (3), DirectionGrid (4)
+//   - Elevation: 0=None, 1=Raised, 2=Floating, 3=Modal
+//   - Cursor: 0=Default, 1=Pointer, 2=Text, 3=ResizeEW, 4=ResizeNS, 5=Grab, 6=Grabbing
 type InspectStyle struct {
 	Background       ColorRGBA
 	BorderColor      ColorRGBA
@@ -152,20 +85,6 @@ type InspectText struct {
 	Truncated  bool
 }
 
-// InspectScroll holds read-only scroll container geometry and flags for node
-// inspection.
-type InspectScroll struct {
-	Offset        Point
-	Min           Point
-	Max           Point
-	Viewport      Size
-	ContentSize   Size
-	PlainScroller bool
-	StickBottom   bool
-	CanScrollX    bool
-	CanScrollY    bool
-}
-
 // InspectInfo is the 5-dimensional read-only inspection snapshot for a node,
 // decoupled from internal RenderNode storage.
 type InspectInfo struct {
@@ -182,6 +101,5 @@ type InspectInfo struct {
 	VisibleRect Rect
 	Style       InspectStyle
 	Text        *InspectText
-	Scroll      *InspectScroll
 	ChildCount  int
 }

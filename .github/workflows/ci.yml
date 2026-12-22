@@ -64,7 +64,7 @@ jobs:
           go run ./internal/cmd/structcheck --base-rev "$base"
 
   check:
-    name: Vet, non-ui race tests, incremental verify, import rules
+    name: Vet, race tests, incremental verify, import rules
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -75,37 +75,7 @@ jobs:
         with:
           go-version: '1.27.3'
       - name: check
-        run: RACE=1 RACE_SCOPE=stage AMBI_CHECK_SKIP_MATRIX=1 AMBI_CHECK_SKIP_UI_RACE=1 AMBI_CHECK_SKIP_LINT=1 scripts/check.sh
-
-  check-ui-race:
-    name: UI race tests (${{ matrix.slice }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        slice: ['1/4', '2/4', '3/4', '4/4']
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version: '1.27.3'
-      - name: Check legacy ui presence
-        id: ui
-        run: |
-          if [[ -d ui ]]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "skipping UI race slice: ui/ not present during next transition"
-          fi
-      - name: UI race slice ${{ matrix.slice }}
-        if: steps.ui.outputs.present == 'true'
-        env:
-          AMBI_TEST_SHARD_SLICE: ${{ matrix.slice }}
-        run: scripts/test.sh gotest -race -timeout 20m ./ui
+        run: RACE=1 RACE_SCOPE=stage AMBI_CHECK_SKIP_MATRIX=1 AMBI_CHECK_SKIP_LINT=1 scripts/check.sh
 
   cross-builds:
     name: Cross-platform vet and build (${{ matrix.group }})

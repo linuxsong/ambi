@@ -7,16 +7,9 @@
 package corebridge
 
 import (
-	"errors"
 	"reflect"
 	"sync/atomic"
 )
-
-// ErrDidNotSettle reports that a headless window failed to reach a settled
-// state within its configured frame limit. Public callers in ambi/dev should
-// map or wrap this sentinel as dev.ErrDidNotSettle rather than exposing the
-// internal corebridge error prefix directly.
-var ErrDidNotSettle = errors.New("corebridge: headless did not settle within frame limit")
 
 // Extractor holds the stateless factory callbacks registered once by ambi/core.
 // It must never capture global runtime instances or mutable state.
@@ -73,7 +66,7 @@ func isNilInstance(v any) bool {
 	}
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
-	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
 		return rv.IsNil()
 	default:
 		return false

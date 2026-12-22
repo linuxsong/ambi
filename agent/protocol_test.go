@@ -1,13 +1,15 @@
-package agent
+package agent_test
 
 import (
 	"encoding/json"
 	"reflect"
 	"testing"
+
+	"github.com/linuxsong/ambi/agent"
 )
 
 func TestPrune(t *testing.T) {
-	tree := &Node{ID: "a", Children: []*Node{{ID: "b", Children: []*Node{{ID: "c"}}}}}
+	tree := &agent.Node{ID: "a", Children: []*agent.Node{{ID: "b", Children: []*agent.Node{{ID: "c"}}}}}
 	if p := tree.Prune(1); len(p.Children) != 1 || p.Children[0].Children != nil {
 		t.Fatalf("Prune(1) = %+v", p)
 	}
@@ -21,7 +23,7 @@ func TestPrune(t *testing.T) {
 
 func TestGridCoordinatesJSON(t *testing.T) {
 	for _, v := range []*int{nil, new(0), new(7)} {
-		n := Node{Role: "grid", RowCount: v, ColumnCount: v, RowIndex: v, ColumnIndex: v}
+		n := agent.Node{Role: "grid", RowCount: v, ColumnCount: v, RowIndex: v, ColumnIndex: v}
 		data, err := json.Marshal(n)
 		if err != nil {
 			t.Fatal(err)
@@ -35,7 +37,7 @@ func TestGridCoordinatesJSON(t *testing.T) {
 				t.Fatalf("%s presence in %s", key, data)
 			}
 		}
-		var got Node
+		var got agent.Node
 		if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, n) {
 			t.Fatalf("round trip of %s: %+v, %v", data, got, err)
 		}
@@ -44,7 +46,7 @@ func TestGridCoordinatesJSON(t *testing.T) {
 
 func TestValueTextJSON(t *testing.T) {
 	for _, text := range []string{"", "十一月"} {
-		want := Node{Role: "spinbutton", Value: "11", ValueText: text}
+		want := agent.Node{Role: "spinbutton", Value: "11", ValueText: text}
 		data, err := json.Marshal(want)
 		if err != nil {
 			t.Fatal(err)
@@ -56,7 +58,7 @@ func TestValueTextJSON(t *testing.T) {
 		if _, ok := members["value_text"]; ok != (text != "") {
 			t.Fatalf("wrong value_text presence in %s", data)
 		}
-		var got Node
+		var got agent.Node
 		if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("round trip of %s: %+v, %v", data, got, err)
 		}
@@ -64,10 +66,10 @@ func TestValueTextJSON(t *testing.T) {
 }
 
 func TestSnakeCaseProtocolFieldsJSON(t *testing.T) {
-	if WindowKindTrayPanel != "tray_panel" {
-		t.Fatalf("WindowKindTrayPanel = %q, want tray_panel", WindowKindTrayPanel)
+	if agent.WindowKindTrayPanel != "tray_panel" {
+		t.Fatalf("WindowKindTrayPanel = %q, want tray_panel", agent.WindowKindTrayPanel)
 	}
-	n := Node{
+	n := agent.Node{
 		Role:     "button",
 		HasPopup: "menu",
 		Options:  []string{},
@@ -89,12 +91,12 @@ func TestSnakeCaseProtocolFieldsJSON(t *testing.T) {
 	if raw, ok := members["options"]; !ok || string(raw) != "[]" {
 		t.Fatalf("expected non-nil empty options=[], got %q in %s", raw, data)
 	}
-	var got Node
+	var got agent.Node
 	if err := json.Unmarshal(data, &got); err != nil || got.HasPopup != "menu" || got.Options == nil || len(got.Options) != 0 {
 		t.Fatalf("node round trip: %+v, err=%v", got, err)
 	}
 
-	omitted, err := json.Marshal(Node{Role: "textfield"})
+	omitted, err := json.Marshal(agent.Node{Role: "textfield"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,19 +108,19 @@ func TestSnakeCaseProtocolFieldsJSON(t *testing.T) {
 		t.Fatalf("nil options should be omitted: %s", omitted)
 	}
 
-	winRes := WindowsResult{
-		Windows: []WindowInfo{
+	winRes := agent.WindowsResult{
+		Windows: []agent.WindowInfo{
 			{ID: "w1", Title: "Main"},
-			{ID: "w2", Title: "Export", Kind: WindowKindDialog, Parent: "w1", Modal: WindowModalWindow},
-			{ID: "w3", Title: "Inspector", Kind: WindowKindUtility, Parent: "w1"},
-			{ID: "w4", Title: "License", Kind: WindowKindDialog, Modal: WindowModalApplication},
-			{ID: "tp1", Title: "Tray", Kind: WindowKindTrayPanel, Hidden: true},
+			{ID: "w2", Title: "Export", Kind: agent.WindowKindDialog, Parent: "w1", Modal: agent.WindowModalWindow},
+			{ID: "w3", Title: "Inspector", Kind: agent.WindowKindUtility, Parent: "w1"},
+			{ID: "w4", Title: "License", Kind: agent.WindowKindDialog, Modal: agent.WindowModalApplication},
+			{ID: "tp1", Title: "Tray", Kind: agent.WindowKindTrayPanel, Hidden: true},
 		},
 	}
-	if WindowKindDialog != "dialog" || WindowKindUtility != "utility" ||
-		WindowModalWindow != "window" || WindowModalApplication != "application" {
+	if agent.WindowKindDialog != "dialog" || agent.WindowKindUtility != "utility" ||
+		agent.WindowModalWindow != "window" || agent.WindowModalApplication != "application" {
 		t.Fatalf("unexpected window constants: dialog=%q utility=%q window=%q app=%q",
-			WindowKindDialog, WindowKindUtility, WindowModalWindow, WindowModalApplication)
+			agent.WindowKindDialog, agent.WindowKindUtility, agent.WindowModalWindow, agent.WindowModalApplication)
 	}
 	wData, err := json.Marshal(winRes)
 	if err != nil {
@@ -139,7 +141,7 @@ func TestSnakeCaseProtocolFieldsJSON(t *testing.T) {
 	if _, ok := rawWin.Windows[0]["modal"]; ok {
 		t.Fatalf("non-modal window should omit modal: %s", wData)
 	}
-	var gotWin WindowsResult
+	var gotWin agent.WindowsResult
 	if err := json.Unmarshal(wData, &gotWin); err != nil || !reflect.DeepEqual(gotWin, winRes) {
 		t.Fatalf("WindowsResult round trip of %s: %+v, %v", wData, gotWin, err)
 	}
@@ -147,7 +149,7 @@ func TestSnakeCaseProtocolFieldsJSON(t *testing.T) {
 
 func TestSortDirectionJSON(t *testing.T) {
 	for _, dir := range []string{"", "ascending", "descending"} {
-		want := Node{Role: "columnheader", Label: "Size", SortDirection: dir}
+		want := agent.Node{Role: "columnheader", Label: "Size", SortDirection: dir}
 		data, err := json.Marshal(want)
 		if err != nil {
 			t.Fatal(err)
@@ -162,7 +164,7 @@ func TestSortDirectionJSON(t *testing.T) {
 		if _, ok := members["sortDirection"]; ok {
 			t.Fatalf("unexpected camelCase sortDirection in %s", data)
 		}
-		var got Node
+		var got agent.Node
 		if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("round trip of %s: %+v, %v", data, got, err)
 		}
@@ -170,7 +172,7 @@ func TestSortDirectionJSON(t *testing.T) {
 }
 
 func TestInlineSemanticsJSON(t *testing.T) {
-	emptyData, err := json.Marshal(Node{Role: "statictext", Label: "plain"})
+	emptyData, err := json.Marshal(agent.Node{Role: "statictext", Label: "plain"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,10 +184,10 @@ func TestInlineSemanticsJSON(t *testing.T) {
 		t.Fatalf("nil InlineSemantics should be omitted: %s", emptyData)
 	}
 
-	want := Node{
+	want := agent.Node{
 		Role:  "statictext",
 		Label: "run go test now",
-		InlineSemantics: []InlineSemanticSpan{
+		InlineSemantics: []agent.InlineSemanticSpan{
 			{Start: 4, End: 11, Role: "code"},
 			{Start: 12, End: 15, Role: "emphasis"},
 		},
@@ -201,7 +203,7 @@ func TestInlineSemanticsJSON(t *testing.T) {
 	if _, ok := members["inline_semantics"]; !ok {
 		t.Fatalf("missing inline_semantics in %s", data)
 	}
-	var got Node
+	var got agent.Node
 	if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("round trip of %s: %+v, err=%v", data, got, err)
 	}

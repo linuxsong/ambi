@@ -332,7 +332,7 @@ func (w *window) saveTitleBarMouseDown(event objc.ID) {
 func (w *window) BeginMove() {
 	assertMain("Window.BeginMove")
 	bar := w.titleBar
-	if bar == nil || bar.area.Height <= 0 || bar.mouseDown == 0 || w.hidden || w.modalBlocked || w.usesNativeSheet() {
+	if bar == nil || bar.area.Height <= 0 || bar.mouseDown == 0 || w.hidden || w.modalBlocked || w.actsAsNativeSheet() {
 		return
 	}
 	event := bar.mouseDown
@@ -371,7 +371,7 @@ func (w *window) canChangeWindowState() bool {
 
 func (w *window) Minimize() {
 	assertMain("Window.Minimize")
-	if w.canChangeWindowState() && !w.modalBlocked && !w.usesNativeSheet() {
+	if w.canChangeWindowState() && !w.modalBlocked && !w.actsAsNativeSheet() {
 		withPool(func() { send(w.nsWindow, "miniaturize:", objc.ID(0)) })
 	}
 }

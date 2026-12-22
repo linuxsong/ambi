@@ -42,6 +42,20 @@ func (w *window) isNativeSheetClosingOrHeld() bool {
 	return w != nil && w.nativeSheet && (w.attach == attachSheetActive || w.attach == attachSheetEnding || w.sheetHeld)
 }
 
+// actsAsNativeSheet reports whether w is currently governed by native sheet
+// lifecycle rules, either while parented as a sheet or while unwinding an
+// active AppKit sheet transaction after parent detachment.
+func (w *window) actsAsNativeSheet() bool {
+	return w.usesNativeSheet() || w.isNativeSheetClosingOrHeld()
+}
+
+// isUnattachedOrEndingSheet reports whether w is governed by native sheet
+// lifecycle rules but is not currently presented as an active sheet on its
+// parent (queued, unattached, or unwinding after parent detachment).
+func (w *window) isUnattachedOrEndingSheet() bool {
+	return w.actsAsNativeSheet() && (!w.usesNativeSheet() || w.attach != attachSheetActive)
+}
+
 func (w *window) isDialogOrUtility() bool {
 	return w != nil && (w.kind == platform.WindowKindDialog || w.kind == platform.WindowKindUtility)
 }
@@ -112,14 +126,14 @@ func (w *window) detachChildWindowFromParent() {
 }
 
 func (w *window) canAttachChildNow() bool {
-	if w == nil || w.panel != nil || w.usesNativeSheet() || w.closed || w.destroyed || w.hidden || w.nsWindow == 0 || w.isFullScreenTransition() {
+	if w == nil || w.panel != nil || w.actsAsNativeSheet() || w.closed || w.destroyed || w.hidden || w.nsWindow == 0 || w.isFullScreenTransition() {
 		return false
 	}
 	p := w.parent
 	if p == nil || p.closed || p.destroyed || p.hidden || p.nsWindow == 0 || p.isFullScreenTransition() || sendBool(p.nsWindow, "isMiniaturized") {
 		return false
 	}
-	if p.usesNativeSheet() && p.attach != attachSheetActive {
+	if p.isUnattachedOrEndingSheet() {
 		return false
 	}
 	return true
@@ -180,7 +194,7 @@ func (w *window) canAttachSheetState(parentMiniaturized, parentAttached bool) bo
 	if p == nil || p.closed || p.destroyed || p.hidden || p.isFullScreenTransition() || parentMiniaturized {
 		return false
 	}
-	if p.usesNativeSheet() && p.attach != attachSheetActive {
+	if p.isUnattachedOrEndingSheet() {
 		return false
 	}
 	if parentAttached || p.hasBusyChildSheet(w) {
@@ -342,10 +356,16 @@ func (w *window) detachChildAttachmentsVisited(visited map[*window]struct{}) {
 	}
 }
 
-// detachDescendantSheetsVisited ends descendant native sheets bottom-up along
-// contiguous sheet links without detaching modeless child windows anchored to
-// an independent non-modal descendant.
-func (w *window) detachDescendantSheetsVisited(visited map[*window]struct{}) {
+type detachOp struct {
+	parentNS, childNS objc.ID
+	isSheet           bool
+}
+
+// collectDescendantSheetDetachesVisited updates descendant attachment state and
+// collects bottom-up native detach operations along contiguous sheet links. It
+// detaches direct modeless children on an active sheet without recursing past
+// them into independent modeless subtrees.
+func (w *window) collectDescendantSheetDetachesVisited(visited map[*window]struct{}, ops *[]detachOp) {
 	if w == nil || len(w.children) == 0 {
 		return
 	}
@@ -354,13 +374,21 @@ func (w *window) detachDescendantSheetsVisited(visited map[*window]struct{}) {
 	}
 	visited[w] = struct{}{}
 	for _, c := range slices.Clone(w.children) {
-		if c == nil || !c.nativeSheet {
+		if c == nil {
 			continue
 		}
-		c.detachDescendantSheetsVisited(visited)
+		if !c.nativeSheet {
+			if c.attach == attachChildWindow {
+				*ops = append(*ops, detachOp{parentNS: w.nsWindow, childNS: c.nsWindow, isSheet: false})
+				c.attach = attachNone
+			}
+			continue
+		}
+		c.collectDescendantSheetDetachesVisited(visited, ops)
 		switch c.attach {
 		case attachSheetActive:
-			c.endSheet()
+			*ops = append(*ops, detachOp{parentNS: w.nsWindow, childNS: c.nsWindow, isSheet: true})
+			c.attach = attachSheetEnding
 		case attachSheetQueued:
 			c.attach = attachNone
 		case attachNone, attachChildWindow, attachSheetEnding:
@@ -368,50 +396,114 @@ func (w *window) detachDescendantSheetsVisited(visited map[*window]struct{}) {
 	}
 }
 
+func (w *window) recordDirectDetach(parentNS objc.ID, child *window, ops *[]detachOp) {
+	switch child.attach {
+	case attachChildWindow:
+		*ops = append(*ops, detachOp{parentNS: parentNS, childNS: child.nsWindow, isSheet: false})
+		child.attach = attachNone
+	case attachSheetActive:
+		*ops = append(*ops, detachOp{parentNS: parentNS, childNS: child.nsWindow, isSheet: true})
+		child.attach = attachSheetEnding
+	case attachSheetQueued:
+		child.attach = attachNone
+	case attachNone, attachSheetEnding:
+	}
+}
+
+func (w *window) canPostHideNotify() bool {
+	return w.live() && w.hidden && w.app != nil && !w.app.shuttingDown && !w.app.dead.Load()
+}
+
 func (w *window) detachTreeOnClose() {
 	if w == nil {
 		return
 	}
+	// Phase 1: pure state transition and bottom-up op collection with zero
+	// AppKit outbound calls.
 	w.pendingReveal = false
+	w.pendingHideNotify = false
+	children := w.children
+	w.children = nil
+
 	var visited map[*window]struct{}
-	if len(w.children) > 0 {
-		visited = make(map[*window]struct{}, len(w.children)+1)
+	if len(children) > 0 {
+		visited = make(map[*window]struct{}, len(children)+1)
 		visited[w] = struct{}{}
 	}
-	for _, c := range slices.Clone(w.children) {
+	var ops []detachOp
+	var detachedSheets []*window
+	for _, c := range children {
 		if c == nil {
 			continue
 		}
-		// Tear down contiguous descendant sheets bottom-up before clearing
-		// c.parent so nested sheets receive endSheet: against their live parent.
-		if c.usesNativeSheet() {
-			c.detachDescendantSheetsVisited(visited)
-		}
+		wasSheet := c.usesNativeSheet()
+		hadPendingReveal := c.pendingReveal
 		c.pendingReveal = false
-		c.detachChildWindowFromParent()
-		if c.attach == attachSheetActive {
-			c.endSheet()
-		} else if c.attach == attachSheetQueued {
-			c.attach = attachNone
-		}
 		c.parent = nil
-	}
-	clear(w.children)
-	w.children = nil
-	if p := w.parent; p != nil {
-		w.detachChildWindowFromParent()
-		if w.attach == attachSheetActive {
-			w.endSheet()
-		} else if w.attach == attachSheetQueued {
-			w.attach = attachNone
+		if wasSheet && !c.closed && !c.hidden {
+			c.hidden = true
+			c.linkFiring = false
+			c.cancelFrameTimer()
+			c.resetPointerState()
+			if c.ready && !hadPendingReveal && c.app != nil && !c.app.shuttingDown && !c.app.dead.Load() {
+				c.pendingHideNotify = true
+			}
+			detachedSheets = append(detachedSheets, c)
 		}
+		if wasSheet {
+			c.collectDescendantSheetDetachesVisited(visited, &ops)
+		}
+		w.recordDirectDetach(w.nsWindow, c, &ops)
+	}
+	clear(children)
+	if p := w.parent; p != nil {
 		for i, c := range p.children {
 			if c == w {
 				p.children = slices.Delete(p.children, i, i+1)
 				break
 			}
 		}
+		parentNS := p.nsWindow
 		w.parent = nil
+		w.recordDirectDetach(parentNS, w, &ops)
+	}
+
+	// Phase 2: execute bottom-up AppKit detaches, then finalize post-state
+	// occlusion, frame scheduling, and deferred visibility notifications.
+	for _, op := range ops {
+		if op.parentNS == 0 || op.childNS == 0 {
+			continue
+		}
+		if op.isSheet {
+			send(op.parentNS, "endSheet:", op.childNS)
+		} else {
+			send(op.parentNS, "removeChildWindow:", op.childNS)
+		}
+	}
+	for _, c := range detachedSheets {
+		if c.hidden {
+			c.syncOcclusion()
+			if c.live() && c.hidden && c.frameRequested && !c.inFrame {
+				c.scheduleFrame()
+			}
+		}
+		if !c.pendingHideNotify {
+			continue
+		}
+		if !c.canPostHideNotify() {
+			c.pendingHideNotify = false
+			continue
+		}
+		child := c
+		child.app.Post(func() {
+			if !child.pendingHideNotify {
+				return
+			}
+			child.pendingHideNotify = false
+			if child.canPostHideNotify() {
+				child.h.VisibilityChanged(false)
+			}
+		})
 	}
 }
 
@@ -469,6 +561,24 @@ func (w *window) onSheetEnded(p *window) {
 		w.releaseSheetHold()
 		if !w.hidden && w.canAttachSheetNow() {
 			w.attachSheet()
+		} else {
+			w.syncOcclusion()
+			if !w.usesNativeSheet() && w.pendingReveal {
+				if a := w.app; a != nil && !a.shuttingDown && !a.dead.Load() {
+					a.Post(func() {
+						if a.shuttingDown || a.dead.Load() {
+							w.pendingReveal = false
+							return
+						}
+						if w.live() && !w.usesNativeSheet() && !w.isNativeSheetClosingOrHeld() && w.pendingReveal {
+							w.pendingReveal = false
+							w.Activate()
+						}
+					})
+				} else {
+					w.pendingReveal = false
+				}
+			}
 		}
 	}
 	if p != nil && !p.closed && !p.destroyed && !p.hidden && p.app != nil && p.app.running && !p.app.shuttingDown {

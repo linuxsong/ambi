@@ -300,6 +300,12 @@ var (
 	testSheetHostOnce    sync.Once
 	testSheetHostClass   objc.Class
 	testEndSheetCalls    []objc.ID
+	testSheetEvents      []string
+	testRemoveChildCalls []objc.ID
+	testOrderOutCalls    []objc.ID
+	testCloseHostCalls   []objc.ID
+	testEndSheetHook     func(parent, sheet objc.ID)
+	testCloseHostHook    func(host objc.ID)
 	testFilePanelOnce    sync.Once
 	testFilePanelClass   objc.Class
 	testPanelBeginSheet  int
@@ -310,11 +316,40 @@ var (
 func registerTestSheetHostSpy() objc.Class {
 	testSheetHostOnce.Do(func() {
 		cls, err := objc.RegisterClass("AmbiTestSheetHostSpy", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
-			{Cmd: sel("endSheet:"), Fn: func(_ objc.ID, _ objc.SEL, sheet objc.ID) {
+			{Cmd: sel("endSheet:"), Fn: func(self objc.ID, _ objc.SEL, sheet objc.ID) {
 				testEndSheetCalls = append(testEndSheetCalls, sheet)
+				testSheetEvents = append(testSheetEvents, "endSheet")
+				if testEndSheetHook != nil {
+					testEndSheetHook(self, sheet)
+				}
 			}},
+			{Cmd: sel("removeChildWindow:"), Fn: func(_ objc.ID, _ objc.SEL, child objc.ID) {
+				testRemoveChildCalls = append(testRemoveChildCalls, child)
+			}},
+			{Cmd: sel("orderOut:"), Fn: func(self objc.ID, _ objc.SEL, _ objc.ID) {
+				testOrderOutCalls = append(testOrderOutCalls, self)
+			}},
+			{Cmd: sel("frame"), Fn: func(objc.ID, objc.SEL) nsRect { return nsRect{} }},
+			{Cmd: sel("frameRectForContentRect:"), Fn: func(_ objc.ID, _ objc.SEL, r nsRect) nsRect { return r }},
+			{Cmd: sel("contentRectForFrameRect:"), Fn: func(_ objc.ID, _ objc.SEL, r nsRect) nsRect { return r }},
+			{Cmd: sel("setFrame:display:"), Fn: func(objc.ID, objc.SEL, nsRect, bool) {}},
+			{Cmd: sel("center"), Fn: func(objc.ID, objc.SEL) {}},
+			{Cmd: sel("setContentMinSize:"), Fn: func(objc.ID, objc.SEL, nsSize) {}},
+			{Cmd: sel("setContentMaxSize:"), Fn: func(objc.ID, objc.SEL, nsSize) {}},
+			{Cmd: sel("makeKeyAndOrderFront:"), Fn: func(objc.ID, objc.SEL, objc.ID) {}},
+			{Cmd: sel("deminiaturize:"), Fn: func(objc.ID, objc.SEL, objc.ID) {}},
+			{Cmd: sel("attachedSheet"), Fn: func(objc.ID, objc.SEL) objc.ID { return 0 }},
+			{Cmd: sel("styleMask"), Fn: func(objc.ID, objc.SEL) uint64 { return 0 }},
+			{Cmd: sel("screen"), Fn: func(objc.ID, objc.SEL) objc.ID { return 0 }},
 			{Cmd: sel("isMiniaturized"), Fn: func(objc.ID, objc.SEL) bool { return false }},
-			{Cmd: sel("close"), Fn: func(objc.ID, objc.SEL) {}},
+			{Cmd: sel("occlusionState"), Fn: func(objc.ID, objc.SEL) uint64 { return occlusionVisible }},
+			{Cmd: sel("close"), Fn: func(self objc.ID, _ objc.SEL) {
+				testCloseHostCalls = append(testCloseHostCalls, self)
+				testSheetEvents = append(testSheetEvents, "close")
+				if testCloseHostHook != nil {
+					testCloseHostHook(self)
+				}
+			}},
 		})
 		if err != nil {
 			panic(err)
@@ -323,6 +358,46 @@ func registerTestSheetHostSpy() objc.Class {
 	})
 	return testSheetHostClass
 }
+
+type sheetVisRecorder struct {
+	platform.Handler
+	visEvents   []bool
+	closedCount int
+	focusCalls  int
+	dragEvents  []platform.ExternalDragEvent
+	eventOrder  []string
+	onClosed    func()
+	onDrag      func(platform.ExternalDragEvent)
+}
+
+func (r *sheetVisRecorder) VisibilityChanged(visible bool) {
+	r.visEvents = append(r.visEvents, visible)
+	if visible {
+		r.eventOrder = append(r.eventOrder, "vis:true")
+	} else {
+		r.eventOrder = append(r.eventOrder, "vis:false")
+	}
+}
+
+func (r *sheetVisRecorder) FocusChanged(bool) { r.focusCalls++ }
+func (r *sheetVisRecorder) Closed() {
+	r.closedCount++
+	r.eventOrder = append(r.eventOrder, "closed")
+	if r.onClosed != nil {
+		r.onClosed()
+	}
+}
+func (r *sheetVisRecorder) ExternalDrag(_ platform.Window, e platform.ExternalDragEvent) platform.DragOperation {
+	r.dragEvents = append(r.dragEvents, e)
+	if e.Kind == platform.ExternalDragLeave {
+		r.eventOrder = append(r.eventOrder, "dragLeave")
+	}
+	if r.onDrag != nil {
+		r.onDrag(e)
+	}
+	return platform.DragNone
+}
+func (r *sheetVisRecorder) Frame(platform.FrameInfo) {}
 
 func registerTestFilePanelSpy() objc.Class {
 	testFilePanelOnce.Do(func() {
@@ -364,7 +439,7 @@ func TestNestedSheetParentCloseAndCycleGuard(t *testing.T) {
 		newSheet := func(parent *window) *window {
 			s := &window{
 				app:         a,
-				h:           &darwinLifecycleStubHandler{},
+				h:           &sheetVisRecorder{},
 				nsWindow:    makeHost(),
 				parent:      parent,
 				kind:        platform.WindowKindDialog,
@@ -378,7 +453,12 @@ func TestNestedSheetParentCloseAndCycleGuard(t *testing.T) {
 			return s
 		}
 		testEndSheetCalls = nil
-		root := &window{app: a, h: &darwinLifecycleStubHandler{}, nsWindow: makeHost()}
+		testRemoveChildCalls = nil
+		testCloseHostCalls = nil
+		testSheetEvents = nil
+		testEndSheetHook = nil
+		testCloseHostHook = nil
+		root := &window{app: a, h: &sheetVisRecorder{}, nsWindow: makeHost()}
 		sheet1 := newSheet(root)
 		sheet2 := newSheet(sheet1)
 		sheet3 := newSheet(sheet2)
@@ -426,24 +506,64 @@ func TestNestedSheetParentCloseAndCycleGuard(t *testing.T) {
 			}
 		}
 
-		// R(hidden) -> S(hidden sheet) -> B(visible modeless) -> D(visible modeless
-		// attached to B): closing R must not walk past B or detach D from B.
-		rHidden := &window{app: a, hidden: true}
-		sHidden := &window{
-			app: a, parent: rHidden, hidden: true,
-			kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow, nativeSheet: true,
+		// Reentrancy during phase-2 endSheet(S1, S2): root.closed is already true,
+		// validateWindowCreationOptions rejects root, endSheet runs [S2, S1] before
+		// a single root.nsWindow close, and Closed fires once with zero FocusChanged.
+		testEndSheetCalls = nil
+		testCloseHostCalls = nil
+		testSheetEvents = nil
+		rootRec := &sheetVisRecorder{}
+		rReent := &window{app: a, ready: true, h: rootRec, nsWindow: makeHost()}
+		s1Reent := newSheet(rReent)
+		s1Reent.ready = true
+		s2Reent := newSheet(s1Reent)
+		s2Reent.ready = true
+		var reentParentErr error
+		testEndSheetHook = func(parent, sheet objc.ID) {
+			if parent == s1Reent.nsWindow && sheet == s2Reent.nsWindow {
+				if !rReent.closed {
+					t.Error("root.closed must be true before phase-2 endSheet outbound")
+				}
+				rReent.Close()
+				rReent.Hide()
+				_, reentParentErr = validateWindowCreationOptions(a, platform.WindowOptions{Parent: rReent})
+				s1Reent.Activate()
+			}
 		}
-		rHidden.children = []*window{sHidden}
-		bModeless := &window{app: a, parent: sHidden, attach: attachNone}
-		sHidden.children = []*window{bModeless}
-		dAttached := &window{app: a, parent: bModeless, attach: attachChildWindow}
-		bModeless.children = []*window{dAttached}
-		rHidden.detachTreeOnClose()
-		if sHidden.parent != nil || sHidden.usesNativeSheet() {
-			t.Errorf("hidden detached sheet retained parent state: parent=%v usesNativeSheet=%v", sHidden.parent, sHidden.usesNativeSheet())
+		rReent.Close()
+		testEndSheetHook = nil
+		if reentParentErr == nil {
+			t.Error("validateWindowCreationOptions accepted closing root during endSheet")
 		}
-		if dAttached.attach != attachChildWindow || dAttached.parent != bModeless {
-			t.Errorf("root close detached modeless child D from B: attach=%v parent=%v", dAttached.attach, dAttached.parent)
+		if !slices.Equal(testEndSheetCalls, []objc.ID{s2Reent.nsWindow, s1Reent.nsWindow}) {
+			t.Errorf("reentrant endSheet order = %v, want [S2 S1]", testEndSheetCalls)
+		}
+		if len(testCloseHostCalls) != 1 || testCloseHostCalls[0] != rReent.nsWindow {
+			t.Errorf("root close calls = %v, want single root close", testCloseHostCalls)
+		}
+		if !slices.Equal(testSheetEvents, []string{"endSheet", "endSheet", "close"}) {
+			t.Errorf("detach/close order = %v, want [endSheet endSheet close]", testSheetEvents)
+		}
+		if rootRec.closedCount != 1 || rootRec.focusCalls != 0 {
+			t.Errorf("root callbacks: closed=%d focus=%d, want (1, 0)", rootRec.closedCount, rootRec.focusCalls)
+		}
+
+		// Direct modeless child attached to active sheet S is detached without
+		// walking past an independent modeless child B to detach D.
+		testRemoveChildCalls = nil
+		rMix := &window{app: a, nsWindow: makeHost()}
+		sMix := newSheet(rMix)
+		mDirect := &window{app: a, parent: sMix, nsWindow: makeHost(), attach: attachChildWindow}
+		bIndep := &window{app: a, parent: sMix, nsWindow: makeHost(), attach: attachNone}
+		dUnderB := &window{app: a, parent: bIndep, nsWindow: makeHost(), attach: attachChildWindow}
+		sMix.children = append(sMix.children, mDirect, bIndep)
+		bIndep.children = []*window{dUnderB}
+		rMix.detachTreeOnClose()
+		if mDirect.attach != attachNone || !slices.Equal(testRemoveChildCalls, []objc.ID{mDirect.nsWindow}) {
+			t.Errorf("direct modeless child on active sheet not detached cleanly: attach=%v calls=%v", mDirect.attach, testRemoveChildCalls)
+		}
+		if dUnderB.attach != attachChildWindow || dUnderB.parent != bIndep {
+			t.Errorf("root close detached modeless child D from B: attach=%v parent=%v", dUnderB.attach, dUnderB.parent)
 		}
 
 		// Non-modal child window keeps its own active sheet when root closes.
@@ -471,6 +591,210 @@ func TestNestedSheetParentCloseAndCycleGuard(t *testing.T) {
 	})
 }
 
+func TestDarwinCloseDragLeaveSingleDuringReentrantExit(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	hostCls := registerTestSheetHostSpy()
+	onAnyMain(t, func() {
+		var nsWin objc.ID
+		withPool(func() { nsWin = send(send(objc.ID(hostCls), "alloc"), "init") })
+		defer withPool(func() { send(nsWin, "release") })
+
+		rec := &sheetVisRecorder{}
+		w := &window{
+			app:           &app{},
+			h:             rec,
+			nsWindow:      nsWin,
+			ready:         true,
+			hidden:        true,
+			phase:         phaseInitializing,
+			extDragActive: true,
+		}
+		testCloseHostHook = func(host objc.ID) {
+			if host == nsWin {
+				w.draggingExited()
+			}
+		}
+		w.Close()
+		testCloseHostHook = nil
+
+		if !slices.Equal(rec.eventOrder, []string{"dragLeave", "closed"}) || len(rec.dragEvents) != 1 || rec.closedCount != 1 {
+			t.Errorf("close drag leave order/counts = (order=%v drags=%d closed=%d), want ([dragLeave closed], 1, 1)",
+				rec.eventOrder, len(rec.dragEvents), rec.closedCount)
+		}
+
+		// prepareForDragOperation and performDragOperation must not clear
+		// extDragActive when !w.live().
+		wDead := &window{ready: false, extDragActive: true}
+		if wDead.prepareForDragOperation(0) || !wDead.extDragActive {
+			t.Error("prepareForDragOperation mutated extDragActive while !live")
+		}
+		if wDead.performDragOperation(0) || !wDead.extDragActive {
+			t.Error("performDragOperation mutated extDragActive while !live")
+		}
+	})
+}
+
+func TestDetachedSheetVisibilityABAPermutations(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	hostCls := registerTestSheetHostSpy()
+	onAnyMain(t, func() {
+		var hosts []objc.ID
+		makeHost := func() objc.ID {
+			var id objc.ID
+			withPool(func() { id = send(send(objc.ID(hostCls), "alloc"), "init") })
+			hosts = append(hosts, id)
+			return id
+		}
+		defer withPool(func() {
+			for _, id := range hosts {
+				send(id, "release")
+			}
+		})
+
+		newWin := func(a *app, parent *window, nativeSheet bool, attach windowAttachState, held bool) (*window, *sheetVisRecorder) {
+			rec := &sheetVisRecorder{}
+			nsWin := makeHost()
+			w := &window{
+				app:         a,
+				h:           rec,
+				nsWindow:    nsWin,
+				parent:      parent,
+				kind:        platform.WindowKindDialog,
+				nativeSheet: nativeSheet,
+				attach:      attach,
+				sheetHeld:   held,
+				ready:       true,
+				hidden:      false,
+				phase:       phaseInitializing,
+			}
+			w.occlusionArgs = [2]uintptr{uintptr(nsWin), uintptr(selOcclusionState)}
+			if nativeSheet {
+				w.modality = platform.WindowModalityWindow
+			}
+			if held {
+				w.destroyHolds.Add(1)
+			}
+			if parent != nil {
+				parent.children = append(parent.children, w)
+			}
+			return w, rec
+		}
+
+		// 1. root.Close() + same-turn S1.Activate() (unheld, attachNone) -> [].
+		a1 := &app{running: true, nsApp: send(class("NSApplication"), "sharedApplication")}
+		r1, _ := newWin(a1, nil, false, attachNone, false)
+		s1, rec1 := newWin(a1, r1, true, attachNone, false)
+		r1.Close()
+		s1.Activate()
+		a1.drainPostedBatch(func() {})
+		if len(rec1.visEvents) != 0 {
+			t.Errorf("same-turn Close+Activate vis = %v, want []", rec1.visEvents)
+		}
+
+		// 2. root.Close() + same-turn S1.Activate(); S1.Hide() -> [false].
+		a2 := &app{running: true, nsApp: a1.nsApp}
+		r2, _ := newWin(a2, nil, false, attachNone, false)
+		s2, rec2 := newWin(a2, r2, true, attachNone, false)
+		r2.Close()
+		s2.Activate()
+		s2.Hide()
+		a2.drainPostedBatch(func() {})
+		if !slices.Equal(rec2.visEvents, []bool{false}) {
+			t.Errorf("same-turn Close+Activate+Hide vis = %v, want [false]", rec2.visEvents)
+		}
+
+		// 3. Ending sheet Activate() -> onSheetEnded -> Post -> [false, true].
+		a3 := &app{running: true, nsApp: a1.nsApp}
+		r3, _ := newWin(a3, nil, false, attachNone, false)
+		s3, rec3 := newWin(a3, r3, true, attachSheetActive, true)
+		r3.Close()
+		s3.Activate()
+		a3.drainPostedBatch(func() {})
+		s3.cachedOcclusion.Store(0)
+		s3.onSheetEnded(r3)
+		if s3.cachedOcclusion.Load()&occlusionVisible == 0 {
+			t.Error("onSheetEnded did not refresh cachedOcclusion")
+		}
+		a3.drainPostedBatch(func() {})
+		if !slices.Equal(rec3.visEvents, []bool{false, true}) {
+			t.Errorf("ending Activate+onSheetEnded vis = %v, want [false true]", rec3.visEvents)
+		}
+
+		// 4. S1.Hide() -> S1.Activate() -> root.Close() -> [] (hadPendingReveal suppresses hide notify).
+		a4 := &app{running: true, nsApp: a1.nsApp}
+		r4, _ := newWin(a4, nil, false, attachNone, false)
+		s4, rec4 := newWin(a4, r4, true, attachSheetActive, true)
+		s4.Hide()
+		rec4.visEvents = nil
+		s4.Activate()
+		r4.Close()
+		a4.drainPostedBatch(func() {})
+		if len(rec4.visEvents) != 0 || s4.pendingHideNotify {
+			t.Errorf("Hide+Activate+Close vis = %v pendingHide=%v, want ([], false)", rec4.visEvents, s4.pendingHideNotify)
+		}
+
+		// 5. 3-level visible root -> S1 -> S2: closing root does not re-attach S2 onto hidden S1.
+		a5 := &app{running: true, nsApp: a1.nsApp}
+		r5, _ := newWin(a5, nil, false, attachNone, false)
+		s51, _ := newWin(a5, r5, true, attachSheetActive, true)
+		s52, _ := newWin(a5, s51, true, attachSheetActive, true)
+		r5.Close()
+		s52.onSheetEnded(s51)
+		if s52.attach != attachNone {
+			t.Errorf("nested sheet S2 re-attached onto hidden S1: attach=%v", s52.attach)
+		}
+
+		// 6. app.running == false: root.Close() -> S1.Activate() -> onSheetEnded keeps deferred Activate.
+		a6 := &app{running: false, nsApp: a1.nsApp}
+		r6, _ := newWin(a6, nil, false, attachNone, false)
+		s6, rec6 := newWin(a6, r6, true, attachSheetActive, true)
+		r6.Close()
+		s6.Activate()
+		s6.onSheetEnded(r6)
+		a6.drainPostedBatch(func() {})
+		if s6.hidden || !slices.Equal(rec6.visEvents, []bool{false, true}) {
+			t.Errorf("stopped-app deferred Activate failed: hidden=%v vis=%v, want (false, [false true])", s6.hidden, rec6.visEvents)
+		}
+
+		// 7. syncOcclusion zero-arg guard and actsAsNativeSheet guards across window ops.
+		wZero := &window{nsWindow: 1}
+		wZero.syncOcclusion()
+		testOrderOutCalls = nil
+		endingSheet := &window{
+			app: a1, h: &sheetVisRecorder{}, nsWindow: makeHost(),
+			ready: true, nativeSheet: true, attach: attachSheetEnding,
+			resizable: true, kind: platform.WindowKindRegular,
+		}
+		endingSheet.finishHide()
+		if len(testOrderOutCalls) != 0 {
+			t.Errorf("finishHide called orderOut on ending sheet: %v", testOrderOutCalls)
+		}
+		endingSheet.hidden = false
+		endingSheet.phase = phaseIdle
+		endingSheet.savedPlacement = ""
+		endingSheet.refreshPlacement()
+		if endingSheet.savedPlacement != "" {
+			t.Error("refreshPlacement mutated savedPlacement on ending sheet")
+		}
+		if endingSheet.canMaximize() || endingSheet.canFullScreen() || endingSheet.shouldZoom(nsRect{}) {
+			t.Error("ending sheet allowed maximize/fullscreen/zoom")
+		}
+		endingSheet.SetMaximized(true)
+		endingSheet.SetFullScreen(true)
+		endingSheet.Minimize()
+		endingSheet.titleBar = &overlayTitleBar{area: platform.TitleBarArea{Height: 30}, mouseDown: makeHost()}
+		endingSheet.BeginMove()
+		if endingSheet.titleBar.mouseDown == 0 {
+			t.Error("BeginMove consumed mouseDown on ending sheet")
+		}
+		endingSheet.titleBar.mouseDown = 0
+	})
+}
+
 func TestResolveFilePanelParentHidden(t *testing.T) {
 	if err := loadRuntime(); err != nil {
 		t.Fatal(err)
@@ -480,6 +804,18 @@ func TestResolveFilePanelParentHidden(t *testing.T) {
 	hidden := &window{app: a, nsWindow: 10, hidden: true}
 	if ownerID, sheetID, err := a.resolveFilePanelParent(hidden); err != nil || ownerID != 10 || sheetID != 0 {
 		t.Fatalf("hidden parent = (owner=%#x, sheet=%#x, %v), want (10, 0, nil)", ownerID, sheetID, err)
+	}
+	for _, tc := range []struct {
+		name   string
+		attach windowAttachState
+	}{
+		{"queued-sheet", attachSheetQueued},
+		{"ending-sheet", attachSheetEnding},
+	} {
+		sh := &window{app: a, nsWindow: 15, parent: hidden, nativeSheet: true, attach: tc.attach}
+		if ownerID, sheetID, err := a.resolveFilePanelParent(sh); err != nil || ownerID != 15 || sheetID != 0 {
+			t.Fatalf("%s parent = (owner=%#x, sheet=%#x, %v), want (15, 0, nil)", tc.name, ownerID, sheetID, err)
+		}
 	}
 	visible := &window{app: a, nsWindow: 11}
 	if ownerID, sheetID, err := a.resolveFilePanelParent(visible); err != nil || ownerID != 11 || sheetID != 11 {

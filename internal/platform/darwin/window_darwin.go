@@ -47,6 +47,7 @@ type window struct {
 	attach                    windowAttachState
 	sheetHeld                 bool
 	pendingReveal             bool
+	pendingHideNotify         bool
 	modalBlocked              bool
 	parent                    *window
 	children                  []*window
@@ -342,7 +343,7 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 		w.normalWidth, w.normalHeight = w.width, w.height
 	}
 	w.reportedState = w.currentState()
-	if panel == nil && !w.hidden && !w.usesNativeSheet() {
+	if panel == nil && !w.hidden {
 		w.refreshPlacement()
 	}
 	if panel == nil {
@@ -610,6 +611,13 @@ func (w *window) Activate() {
 		}
 		return
 	}
+	if w.isNativeSheetClosingOrHeld() {
+		w.pendingReveal = true // do not modify w.hidden or w.pendingHideNotify
+		return
+	}
+	w.pendingReveal = false
+	suppressedHideNotify := w.pendingHideNotify
+	w.pendingHideNotify = false
 	wasHidden := w.hidden
 	firstShow := false
 	prevPhase := w.phase
@@ -620,7 +628,7 @@ func (w *window) Activate() {
 			if prevPhase == phaseIdle {
 				w.phase = phaseInitializing
 			}
-			keepPos := w.pendingPlacement == "" && w.parent == nil
+			keepPos := w.pendingPlacement == "" && w.parent == nil && !w.nativeSheet
 			w.applyRestorePlacementBeforeShow(w.pendingPlacement, keepPos)
 			if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
 				if firstShow && prevPhase == phaseIdle && w.phase == phaseInitializing {
@@ -669,7 +677,9 @@ func (w *window) Activate() {
 		w.refreshPlacement()
 		w.queueDisplayOwnershipSync()
 		w.syncOcclusion()
-		w.h.VisibilityChanged(true)
+		if !suppressedHideNotify {
+			w.h.VisibilityChanged(true)
+		}
 		if w.live() && !w.hidden {
 			switch w.pendingAction {
 			case pendingMaximize:
@@ -684,34 +694,28 @@ func (w *window) Activate() {
 	}
 }
 
-// Close closes the window; Handler.Closed runs from windowWillClose.
+// Close closes the window; Handler.Closed runs once during teardown (either
+// directly or from windowWillClose). Closing a parent detaches active native
+// sheets bottom-up before closing the parent window and reports
+// VisibilityChanged(false) for detached sheets that become hidden.
 func (w *window) Close() {
 	assertMain("Window.Close")
 	if w.closed {
 		return
 	}
 	withPool(func() {
-		w.pendingReveal = false
-		if w.app != nil {
-			w.app.cancelFilePanelForWindow(w)
-		}
 		if w.isNativeSheetClosingOrHeld() {
+			w.teardown()
 			if w.app == nil || !w.app.running || w.app.shuttingDown {
-				// Run teardown before endSheet so any synchronous completionHandler sees w.closed == true.
-				w.teardown()
 				if !w.destroyed && w.nsWindow != 0 {
 					send(w.nsWindow, "orderOut:", objc.ID(0))
 					send(w.nsWindow, "close")
 				}
 				w.releaseSheetHold()
-				return
 			}
-			w.teardown()
 			return
 		}
-		w.detachTreeOnClose()
-		send(w.nsWindow, "close")
-		w.teardown() // no-op when windowWillClose already ran
+		w.teardownWithNativeClose(true)
 	})
 }
 
@@ -725,7 +729,11 @@ func (w *window) Hide() {
 		w.panel.HidePanel()
 		return
 	}
-	if w.closed || w.hidden || w.pendingAction == pendingHide {
+	if w.closed {
+		return
+	}
+	w.pendingReveal = false // keep pendingHideNotify intact
+	if w.hidden || w.pendingAction == pendingHide {
 		return
 	}
 	withPool(func() {
@@ -750,9 +758,7 @@ func (w *window) inFullScreen() bool {
 // frame requested while ordering out (resigning key reports a focus change)
 // must get the fallback timer, as the display link stops firing.
 func (w *window) finishHide() {
-	if !w.usesNativeSheet() && !w.isNativeSheetClosingOrHeld() {
-		w.refreshPlacement()
-	}
+	w.refreshPlacement()
 	w.draggingExited()
 	if w.pendingAction == pendingHide {
 		w.pendingAction = pendingNone
@@ -762,12 +768,13 @@ func (w *window) finishHide() {
 	}
 	w.hidden = true
 	w.pendingReveal = false
+	w.pendingHideNotify = false
 	w.linkFiring = false
 	w.cancelFrameTimer()
 	w.resetPointerState()
 	w.detachChildAttachmentsForHideOrTransition()
 	w.detachChildWindowFromParent()
-	if w.usesNativeSheet() {
+	if w.actsAsNativeSheet() {
 		if w.attach == attachSheetActive {
 			w.endSheet()
 		} else if w.attach == attachSheetQueued {
@@ -948,20 +955,24 @@ func (w *window) fullScreenExitFailed() {
 }
 
 // teardown ends the window's lifetime exactly once (windowWillClose).
-func (w *window) teardown() {
+func (w *window) teardown() { w.teardownWithNativeClose(false) }
+
+func (w *window) teardownWithNativeClose(closeNative bool) {
 	if w.closed {
 		return
 	}
 	w.pendingReveal = false
+	w.pendingHideNotify = false
+	w.refreshPlacement()
+	w.reportedState = w.currentState()
+	w.closed = true
 	if w.app != nil {
 		w.app.cancelFilePanelForWindow(w)
 	}
-	if !w.usesNativeSheet() && !w.isNativeSheetClosingOrHeld() {
-		w.refreshPlacement()
-	}
-	w.reportedState = w.currentState()
-	w.closed = true
 	w.detachTreeOnClose()
+	if closeNative && !w.destroyed && w.nsWindow != 0 {
+		send(w.nsWindow, "close")
+	}
 	w.draggingExitedForClose()
 	w.app.cancelShareSessionsForWindow(w)
 	w.unregisterPresentation()
@@ -1082,7 +1093,7 @@ func (w *window) Occluded() bool {
 }
 
 func (w *window) syncOcclusion() {
-	if w.nsWindow == 0 || w.closed {
+	if w.nsWindow == 0 || w.closed || w.occlusionArgs[0] == 0 || w.occlusionArgs[1] == 0 {
 		return
 	}
 	state, _, _ := purego.SyscallN(objcMsgSend, w.occlusionArgs[:]...)

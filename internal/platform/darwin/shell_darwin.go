@@ -267,20 +267,26 @@ func (w *window) draggingExitedForClose() {
 }
 
 func (w *window) emitDraggingExited(closing bool) {
-	if !w.extDragActive && (closing || !w.live()) {
-		return
-	}
-	w.extDragActive = false
 	if !closing && !w.live() {
 		return
 	}
+	if closing && !w.extDragActive {
+		return
+	}
+	if !w.extDragActive {
+		return
+	}
+	w.extDragActive = false
 	if eh, ok := w.h.(platform.ExternalDragHandler); ok {
 		eh.ExternalDrag(w, platform.ExternalDragEvent{Kind: platform.ExternalDragLeave})
 	}
 }
 
 func (w *window) prepareForDragOperation(sender objc.ID) bool {
-	if !w.live() || sender == 0 {
+	if !w.live() {
+		return false
+	}
+	if sender == 0 {
 		w.extDragActive = false
 		return false
 	}
@@ -289,8 +295,11 @@ func (w *window) prepareForDragOperation(sender objc.ID) bool {
 }
 
 func (w *window) performDragOperation(sender objc.ID) bool {
+	if !w.live() {
+		return false
+	}
 	w.extDragActive = false
-	if !w.live() || sender == 0 {
+	if sender == 0 {
 		return false
 	}
 	eh, ok := w.h.(platform.ExternalDragHandler)
@@ -410,12 +419,24 @@ func nsErrorToError(nsErr objc.ID, fallback string) error {
 	return err
 }
 
+// shareState tracks all Window.Share state on the main thread. gen grows
+// monotonically across Run calls and is never reset.
+type shareState struct {
+	sessions          map[objc.ID]*shareSession // keyed by delegate
+	pending           map[uint64]*pendingShare  // active requests awaiting presentation
+	completions       []shareCompletion         // decided results awaiting non-reentrant delivery
+	completionsPosted bool
+	draining          bool
+	latest            map[*window]uint64 // generation of each window's newest Share
+	gen               uint64
+}
+
 // shareSession is one NSSharingServicePicker presentation. All fields are
 // used on the main thread only.
 type shareSession struct {
 	win        *window
 	picker     objc.ID // retained until a service is chosen or the session ends
-	delegate   objc.ID // retained AmbiPlatformSharingDelegate, the key in app.shareSessions
+	delegate   objc.ID // retained AmbiPlatformSharingDelegate, the key in app.share.sessions
 	service    objc.ID // retained chosen service until it reports
 	stopCancel func() bool
 	done       func(error)
@@ -457,7 +478,7 @@ func (a *app) cancelShareImageIfUnused(img platform.PendingImage) {
 	if img == nil {
 		return
 	}
-	for _, ps := range a.sharePending {
+	for _, ps := range a.share.pending {
 		if ps != nil && ps.img == img {
 			return
 		}
@@ -481,38 +502,50 @@ func (a *app) releaseDeferred(ids ...objc.ID) {
 	}
 }
 
+func (a *app) scheduleShareCompletionsDrain() {
+	if a == nil || a.shuttingDown || a.dead.Load() || a.share.draining || a.share.completionsPosted || len(a.share.completions) == 0 {
+		return
+	}
+	a.share.completionsPosted = true
+	a.Post(func() {
+		a.share.completionsPosted = false
+		a.drainShareCompletions()
+	})
+}
+
 func (a *app) enqueueShareCompletion(done func(error), err error) {
 	if done == nil {
 		return
 	}
-	a.shareCompletions = append(a.shareCompletions, shareCompletion{done: done, err: err})
-	if a.running && !a.shuttingDown && !a.dead.Load() && !a.shareCompletionsPosted {
-		a.shareCompletionsPosted = true
-		a.Post(func() {
-			a.shareCompletionsPosted = false
-			a.drainShareCompletions()
-		})
-	}
+	a.share.completions = append(a.share.completions, shareCompletion{done: done, err: err})
+	a.scheduleShareCompletionsDrain()
 }
 
 // drainShareCompletions delivers decided Share results iteratively with a
-// reentrancy guard so callbacks that call Share again cannot recurse.
+// reentrancy guard. During normal execution it drains at most one snapshotted
+// batch per turn to avoid starving the run loop; during shutdown it drains to
+// completion.
 func (a *app) drainShareCompletions() {
-	if a == nil || a.drainingShareCompletions || len(a.shareCompletions) == 0 {
+	if a == nil || a.share.draining || len(a.share.completions) == 0 {
 		return
 	}
-	a.drainingShareCompletions = true
+	a.share.draining = true
 	a.enterCallback()
 	defer func() {
+		a.share.draining = false
 		a.leaveCallback()
-		a.drainingShareCompletions = false
+		a.scheduleShareCompletionsDrain()
 	}()
-	for len(a.shareCompletions) > 0 {
-		item := a.shareCompletions[0]
-		a.shareCompletions[0] = shareCompletion{}
-		a.shareCompletions = a.shareCompletions[1:]
-		if len(a.shareCompletions) == 0 {
-			a.shareCompletions = nil
+	budget := len(a.share.completions)
+	for drained := 0; len(a.share.completions) > 0; drained++ {
+		if drained >= budget && !a.shuttingDown && !a.dead.Load() {
+			break
+		}
+		item := a.share.completions[0]
+		a.share.completions[0] = shareCompletion{}
+		a.share.completions = a.share.completions[1:]
+		if len(a.share.completions) == 0 {
+			a.share.completions = nil
 		}
 		item.done(item.err)
 	}
@@ -525,10 +558,6 @@ func (a *app) Share(ctx context.Context, w platform.Window, data platform.ShareD
 	win, _ := w.(*window)
 	switch {
 	case a.shuttingDown || a.dead.Load():
-		a.enqueueShareCompletion(done, platform.ErrCanceled)
-		if !a.drainingShareCompletions && (!a.running || a.dead.Load()) {
-			a.drainShareCompletions()
-		}
 		return
 	case ctx != nil && ctx.Err() != nil:
 		a.enqueueShareCompletion(done, platform.ErrCanceled)
@@ -540,24 +569,32 @@ func (a *app) Share(ctx context.Context, w platform.Window, data platform.ShareD
 		a.enqueueShareCompletion(done, platform.ErrUnsupported)
 		return
 	}
-	// The newest Share of a window wins: it ends a shown picker now, and an
-	// earlier Share still encoding its image finds itself superseded.
-	a.cancelShareSessionsForWindow(win)
-	a.shareGen++
-	gen := a.shareGen
-	if a.shareLatest == nil {
-		a.shareLatest = make(map[*window]uint64)
+	// Pure state commit first: register the newest Share before cancelling
+	// earlier requests/sessions so reentrant teardown or img.Cancel sees gen.
+	a.share.gen++
+	gen := a.share.gen
+	if a.share.latest == nil {
+		a.share.latest = make(map[*window]uint64)
 	}
-	a.shareLatest[win] = gen
-	if a.sharePending == nil {
-		a.sharePending = make(map[uint64]*pendingShare)
+	a.share.latest[win] = gen
+	if a.share.pending == nil {
+		a.share.pending = make(map[uint64]*pendingShare)
 	}
 	img := data.Clipboard.Image
 	ps := &pendingShare{win: win, img: img, done: done}
 	if img != nil {
 		ps.cancelCh = make(chan struct{})
 	}
-	a.sharePending[gen] = ps
+	a.share.pending[gen] = ps
+
+	a.cancelShareSessionsForWindowExcept(win, gen)
+	if a.share.pending[gen] != ps {
+		return
+	}
+	if a.shuttingDown || a.dead.Load() || (ctx != nil && ctx.Err() != nil) || !shareWindowReady(win) {
+		a.cancelPendingShare(gen, platform.ErrCanceled)
+		return
+	}
 	// Present one run-loop turn later: Share is usually called from a click
 	// handler, and AppKit dismisses a picker shown while that mouse-up is still
 	// being handled.
@@ -590,17 +627,25 @@ func shareWindowReady(win *window) bool {
 }
 
 func (a *app) presentShare(ctx context.Context, win *window, gen uint64, d platform.ClipboardData, png []byte, anchor platform.Rect, done func(error)) {
-	ps := a.sharePending[gen]
+	ps := a.share.pending[gen]
 	if ps == nil {
 		return
 	}
-	delete(a.sharePending, gen)
+	delete(a.share.pending, gen)
+	isLatest := a.share.latest[win] == gen
+	if isLatest {
+		delete(a.share.latest, win)
+	}
 	ps.stopWait()
+	if a.shuttingDown || a.dead.Load() {
+		a.enqueueShareCompletion(done, platform.ErrCanceled)
+		return
+	}
 	if err := platform.ShellCanceled(ctx); err != nil {
 		a.enqueueShareCompletion(done, err)
 		return
 	}
-	if !shareWindowReady(win) || a.shareLatest[win] != gen {
+	if !shareWindowReady(win) || !isLatest {
 		a.enqueueShareCompletion(done, platform.ErrCanceled)
 		return
 	}
@@ -624,10 +669,10 @@ func (a *app) presentShare(ctx context.Context, win *window, gen uint64, d platf
 			return
 		}
 		s := &shareSession{win: win, picker: picker, delegate: delegate, done: done}
-		if a.shareSessions == nil {
-			a.shareSessions = make(map[objc.ID]*shareSession)
+		if a.share.sessions == nil {
+			a.share.sessions = make(map[objc.ID]*shareSession)
 		}
-		a.shareSessions[delegate] = s
+		a.share.sessions[delegate] = s
 		send(picker, "setDelegate:", delegate)
 		if ctx != nil && ctx.Done() != nil {
 			s.stopCancel = context.AfterFunc(ctx, func() {
@@ -680,16 +725,18 @@ func shareItems(d platform.ClipboardData, png []byte) (objc.ID, error) {
 // active AppKit delegate frame. A picker that is still visible is closed when
 // the host supports it (macOS 13 and later).
 func (a *app) endShare(s *shareSession, err error) {
-	if a.shareSessions[s.delegate] != s {
+	if a.share.sessions[s.delegate] != s {
 		return
 	}
-	delete(a.shareSessions, s.delegate)
+	delete(a.share.sessions, s.delegate)
 	if s.stopCancel != nil {
 		s.stopCancel()
 		s.stopCancel = nil
 	}
 	picker, service, delegate := s.picker, s.service, s.delegate
 	s.picker, s.service, s.delegate = 0, 0, 0
+	// Enqueue completion before closing picker so any reentrant endShare preserves FIFO order.
+	a.enqueueShareCompletion(s.done, err)
 	if picker != 0 || service != 0 {
 		withPool(func() {
 			if picker != 0 {
@@ -704,7 +751,6 @@ func (a *app) endShare(s *shareSession, err error) {
 		})
 	}
 	a.releaseDeferred(picker, service, delegate)
-	a.enqueueShareCompletion(s.done, err)
 }
 
 func (a *app) detachSharePicker(s *shareSession) {
@@ -720,7 +766,7 @@ func (a *app) detachSharePicker(s *shareSession) {
 // nil service means the user dismissed the picker; otherwise the service
 // reports completion through the same delegate.
 func (a *app) sharePickerChose(delegate, service objc.ID) {
-	s := a.shareSessions[delegate]
+	s := a.share.sessions[delegate]
 	if s == nil {
 		return
 	}
@@ -736,32 +782,32 @@ func (a *app) sharePickerChose(delegate, service objc.ID) {
 }
 
 func (a *app) finishShareForDelegate(delegate objc.ID, err error) {
-	if s := a.shareSessions[delegate]; s != nil {
+	if s := a.share.sessions[delegate]; s != nil {
 		a.endShare(s, err)
 	}
 }
 
 func (a *app) shareSourceWindow(delegate objc.ID) objc.ID {
-	if s := a.shareSessions[delegate]; s != nil && shareWindowReady(s.win) {
+	if s := a.share.sessions[delegate]; s != nil && shareWindowReady(s.win) {
 		return s.win.nsWindow
 	}
 	return 0
 }
 
 func (a *app) cancelPendingShare(gen uint64, err error) {
-	ps := a.sharePending[gen]
+	ps := a.share.pending[gen]
 	if ps == nil {
 		return
 	}
-	// Claim and unlink before calling stopWait or img.Cancel so any synchronous
-	// reentrancy cannot settle this request a second time.
-	delete(a.sharePending, gen)
-	if a.shareLatest[ps.win] == gen {
-		delete(a.shareLatest, ps.win)
+	// Claim, unlink, and enqueue completion before stopWait or img.Cancel so
+	// synchronous reentrancy cannot settle this request twice or invert FIFO.
+	delete(a.share.pending, gen)
+	if a.share.latest[ps.win] == gen {
+		delete(a.share.latest, ps.win)
 	}
 	ps.stopWait()
-	a.cancelShareImageIfUnused(ps.img)
 	a.enqueueShareCompletion(ps.done, err)
+	a.cancelShareImageIfUnused(ps.img)
 }
 
 // cancelAllShareSessions cancels every active pending request and share
@@ -771,19 +817,19 @@ func (a *app) cancelAllShareSessions() {
 	if a == nil {
 		return
 	}
-	clear(a.shareLatest)
-	if len(a.sharePending) > 0 {
-		gens := make([]uint64, 0, len(a.sharePending))
-		for gen := range a.sharePending {
+	clear(a.share.latest)
+	if len(a.share.pending) > 0 {
+		gens := make([]uint64, 0, len(a.share.pending))
+		for gen := range a.share.pending {
 			gens = append(gens, gen)
 		}
 		for _, gen := range gens {
 			a.cancelPendingShare(gen, platform.ErrCanceled)
 		}
 	}
-	if len(a.shareSessions) > 0 {
-		ended := make([]*shareSession, 0, len(a.shareSessions))
-		for _, s := range a.shareSessions {
+	if len(a.share.sessions) > 0 {
+		ended := make([]*shareSession, 0, len(a.share.sessions))
+		for _, s := range a.share.sessions {
 			ended = append(ended, s)
 		}
 		for _, s := range ended {
@@ -797,21 +843,30 @@ func (a *app) cancelAllShareSessions() {
 // ErrCanceled and cancels any pending share requests not shown yet (window
 // teardown, or a newer Share on the same window).
 func (a *app) cancelShareSessionsForWindow(win *window) {
-	delete(a.shareLatest, win)
+	a.cancelShareSessionsForWindowExcept(win, 0)
+}
+
+func (a *app) cancelShareSessionsForWindowExcept(win *window, exceptGen uint64) {
+	if a == nil {
+		return
+	}
+	if exceptGen == 0 || a.share.latest[win] != exceptGen {
+		delete(a.share.latest, win)
+	}
 	var pendingGens []uint64
-	for gen, ps := range a.sharePending {
-		if ps.win == win {
+	for gen, ps := range a.share.pending {
+		if ps.win == win && gen != exceptGen {
 			pendingGens = append(pendingGens, gen)
+		}
+	}
+	var ended []*shareSession
+	for _, s := range a.share.sessions {
+		if s.win == win {
+			ended = append(ended, s)
 		}
 	}
 	for _, gen := range pendingGens {
 		a.cancelPendingShare(gen, platform.ErrCanceled)
-	}
-	var ended []*shareSession
-	for _, s := range a.shareSessions {
-		if s.win == win {
-			ended = append(ended, s)
-		}
 	}
 	for _, s := range ended {
 		a.endShare(s, platform.ErrCanceled)

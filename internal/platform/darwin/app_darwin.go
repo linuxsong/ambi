@@ -83,17 +83,11 @@ type app struct {
 
 	// openWorkspace, revealWorkspace, trashWorkspace, and showSharePicker
 	// replace the NSWorkspace calls and picker presentation in tests.
-	openWorkspace            func(nsurl objc.ID, done func(error))
-	revealWorkspace          func(urls objc.ID)
-	trashWorkspace           func(urls objc.ID, done func(error))
-	showSharePicker          func(picker objc.ID, rect nsRect)
-	shareSessions            map[objc.ID]*shareSession // Window.Share sessions keyed by delegate
-	sharePending             map[uint64]*pendingShare  // active Window.Share requests awaiting presentation
-	shareCompletions         []shareCompletion         // decided Share results awaiting non-reentrant delivery
-	shareCompletionsPosted   bool
-	drainingShareCompletions bool
-	shareLatest              map[*window]uint64 // generation of each window's newest Share
-	shareGen                 uint64
+	openWorkspace   func(nsurl objc.ID, done func(error))
+	revealWorkspace func(urls objc.ID)
+	trashWorkspace  func(urls objc.ID, done func(error))
+	showSharePicker func(picker objc.ID, rect nsRect)
+	share           shareState
 	// suppressWorkspacePrompts disables NSWorkspace user prompts/activation in tests.
 	suppressWorkspacePrompts bool
 	renderAbandoned          atomic.Bool
@@ -414,7 +408,7 @@ func (a *app) shutdown() {
 	a.queue = nil
 	a.mu.Unlock()
 	clear(q)
-	a.shareCompletionsPosted = false
+	a.share.completionsPosted = false
 	a.drainShareCompletions()
 	if len(a.pendingReleases) > 0 {
 		rels := a.pendingReleases
@@ -639,7 +633,7 @@ func (a *app) resolveFilePanelParent(parent platform.Window) (ownerID, sheetPare
 	if !ok || pw == nil || pw.app != a || pw.closed || pw.destroyed || pw.nsWindow == 0 || pw.panel != nil {
 		return 0, 0, errors.New("darwin: invalid or closed parent window")
 	}
-	if pw.hidden {
+	if pw.hidden || pw.isUnattachedOrEndingSheet() {
 		return pw.nsWindow, 0, nil
 	}
 	return pw.nsWindow, pw.nsWindow, nil

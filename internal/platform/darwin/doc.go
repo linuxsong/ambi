@@ -43,7 +43,7 @@
 // (including during live resize), Frame runs synchronously right after
 // Resized so content tracks the window edge. The view's layer contents
 // placement is top-left, so the previous drawable stays anchored there
-// until that frame arrives. Window lifetime ends at
+// until that frame arrives. Window lifetime ends on Close or
 // windowWillClose: the display link stops, Handler.Closed runs once, and the
 // native objects are released on the next loop turn.
 //
@@ -73,8 +73,8 @@
 // transition waits for its end, and a failed exit drops it. Activate cancels
 // such a pending Hide (the window stays out of full screen), deminiaturizes
 // the window, orders it front as the key window and activates the
-// application. VisibilityChanged reports only these Hide and Activate
-// transitions.
+// application. VisibilityChanged reports these Hide and Activate transitions,
+// as well as detached native sheets hidden when their parent window closes.
 //
 // # Tray
 //

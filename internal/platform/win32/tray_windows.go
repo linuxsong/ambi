@@ -5,7 +5,6 @@ package win32
 import (
 	"errors"
 	"math"
-	"reflect"
 	"slices"
 	"time"
 	"unsafe"
@@ -63,6 +62,7 @@ type tray struct {
 	h         platform.TrayHandler
 	id        uint32
 	spec      platform.TraySpec
+	menuGen   uint64
 	icon      uintptr // HICON
 	iconSize  int32
 	iconLight bool // the template icon is tinted for a light taskbar
@@ -119,16 +119,13 @@ func (p *plat) NewTray(spec platform.TraySpec, h platform.TrayHandler) (platform
 func (p *plat) TrayAvailable() bool { return true }
 
 func (t *tray) setSpec(spec platform.TraySpec) {
-	spec.Menu = cloneMenuItems(spec.Menu)
-	t.spec = spec
-}
-
-func cloneMenuItems(items []platform.MenuItem) []platform.MenuItem {
-	items = slices.Clone(items)
-	for i := range items {
-		items[i].Items = cloneMenuItems(items[i].Items)
+	if platform.MenuItemsEqual(t.spec.Menu, spec.Menu) {
+		spec.Menu = t.spec.Menu
+	} else {
+		spec.Menu = platform.CloneMenuItems(spec.Menu)
+		t.menuGen++
 	}
-	return items
+	t.spec = spec
 }
 
 // Update implements platform.Tray. A menu that is shown keeps its items.
@@ -345,8 +342,8 @@ func (t *tray) showMenu(x, y int32) {
 		return
 	}
 	var ids []string
-	items := t.spec.Menu
-	menu := newMenu(procCreatePopupMenu, menuEntries(items, &ids, math.MaxInt))
+	gen := t.menuGen
+	menu := newMenu(procCreatePopupMenu, menuEntries(t.spec.Menu, &ids, math.MaxInt))
 	if menu == 0 {
 		return
 	}
@@ -368,7 +365,7 @@ func (t *tray) showMenu(x, y int32) {
 	postTrayNullFn(p.helper) // so a second click on the icon opens the menu again
 	// TrackPopupMenuEx pumps messages. Keep unrelated tray updates valid,
 	// but discard a command from a menu that has since been replaced.
-	if command != 0 && command <= uintptr(len(ids)) && reflect.DeepEqual(items, t.spec.Menu) {
+	if command != 0 && command <= uintptr(len(ids)) && t.menuGen == gen {
 		p.enterUI()
 		t.h.MenuSelected(ids[command-1])
 		p.leaveUI()

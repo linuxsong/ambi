@@ -629,7 +629,7 @@ func TestLifecycleAntiZombieEffectAndCloseRecovery(t *testing.T) {
 						orphan2Eff = Effect(ic, func(*Cx) func() { return nil })
 						return &probeComp{
 							unmountFn: func() { orphan2Unmounted = true },
-							buildFn:   func(*Cx) Element { return Text("new") },
+							buildFn:   func(*Cx) Element { return Div() },
 						}
 					}).Key("new-orphan"),
 					Func(func(*Cx) Element { panic("second-build-boom") }),
@@ -638,6 +638,9 @@ func TestLifecycleAntiZombieEffectAndCloseRecovery(t *testing.T) {
 		}),
 	})
 	step.Set(1)
+	if hc2.win.pipeline.tree.ids.dirty {
+		t.Fatal("ids.dirty must be false before non-first-frame partial rebuild panic")
+	}
 	expectPanicMsg(t, "second-build-boom", hc2.Frame)
 	if !hc2.win.pipeline.tree.ids.dirty {
 		t.Fatal("ids.dirty must already be true after mid-Phase-1 panic")
@@ -655,6 +658,43 @@ func TestLifecycleAntiZombieEffectAndCloseRecovery(t *testing.T) {
 	}
 	if hc2.win.pipeline.tree.arena.liveCount != 0 {
 		t.Fatalf("liveCount after non-first-frame panic Close = %d, want 0", hc2.win.pipeline.tree.arena.liveCount)
+	}
+
+	// 6b. Non-first-frame runRootRebuild panic (no Text/ID/Private/migration) sets ids.dirty before rebuild.
+	rootRebuildList := NewList(0)
+	hcRootPanic := newTestHeadless(t, corebridge.HeadlessConfig{
+		Root: Column(
+			EachList(
+				rootRebuildList,
+				func(v int) string {
+					if v == 0 {
+						return "0"
+					}
+					return "1"
+				},
+				func(_ *Cx, _ int, item int) Element {
+					if item == 1 {
+						panic("root-rebuild-boom")
+					}
+					return Div()
+				},
+			),
+		),
+	})
+	if hcRootPanic.win.pipeline.tree.ids.dirty {
+		t.Fatal("ids.dirty must be false before non-first-frame runRootRebuild panic")
+	}
+	rootRebuildList.Splice(1, 0, 1)
+	if !hcRootPanic.win.pipeline.tree.rootSub.needsRun(hcRootPanic.app) {
+		t.Fatal("expected rootSub.needsRun(app) == true after rootRebuildList.Splice")
+	}
+	expectPanicMsg(t, "root-rebuild-boom", hcRootPanic.Frame)
+	if !hcRootPanic.win.pipeline.tree.ids.dirty {
+		t.Fatal("ids.dirty must already be true after mid-runRootRebuild panic")
+	}
+	hcRootPanic.Close()
+	if hcRootPanic.win.pipeline.tree.arena.liveCount != 0 {
+		t.Fatalf("liveCount after runRootRebuild panic Close = %d, want 0", hcRootPanic.win.pipeline.tree.arena.liveCount)
 	}
 
 	// 7. OnUnmount self-close is idempotent and does not double-unmount.

@@ -93,18 +93,22 @@ func TestR6VerifyReadOnlyInvariantsAndNestedIsolation(t *testing.T) {
 	s1 := NewState(42)
 	_ = s1.Get(cx)
 
-	// 1. Unbound Computed capturing app during phaseVerifyReadOnly pushes computedDepth so line-2 Peek panics.
+	// 1. Orphan Computed hitting phaseVerifyReadOnly mid-way fails fast with zero leak;
+	// explicit verifyReadContext enters read-only at entry and still blocks line-2 Peek.
 	ubPeekInRO := NewComputed(func(rc ReadContext) int {
 		_ = s1.Get(rc)
 		return s1.Peek()
 	})
 	app.withPhase(phaseVerifyReadOnly, func() {
-		assertLifecyclePanic(t, "VerifyReadOnly unbound Computed line-2 Peek", func() {
+		assertLifecyclePanic(t, "VerifyReadOnly orphan Computed.Peek mid-way inversion", func() {
 			_ = ubPeekInRO.Peek()
 		})
+		assertLifecyclePanic(t, "VerifyReadOnly explicit vrc Computed line-2 Peek", func() {
+			_ = ubPeekInRO.Get(&verifyReadContext{app: app})
+		})
 	})
-	if app.effectivePhase() != phaseIdle || app.computedDepth != 0 {
-		t.Fatalf("depth/phase leaked after line-2 Peek panic: phase=%v depth=%d", app.effectivePhase(), app.computedDepth)
+	if app.effectivePhase() != phaseIdle || app.computedDepth != 0 || ubPeekInRO.core.ownerApp != nil || ubPeekInRO.core.hasValue {
+		t.Fatalf("depth/phase/state leaked after line-2 Peek panic: phase=%v depth=%d owner=%p hasValue=%v", app.effectivePhase(), app.computedDepth, ubPeekInRO.core.ownerApp, ubPeekInRO.core.hasValue)
 	}
 
 	// 2. Private invariant: verifyReadContext{app: nil} panics across all read-only entrypoints.
@@ -117,13 +121,12 @@ func TestR6VerifyReadOnlyInvariantsAndNestedIsolation(t *testing.T) {
 	assertPanics(t, "ReadTracker.Version(vrc app==nil)", func() { _ = tr1.Version(badVRC) })
 	assertPanics(t, "ReadTracker.Track(vrc app==nil)", func() { tr1.Track(badVRC, func(ReadContext) {}) })
 
-	// 3. Nested withPhase(phaseVerifyReadOnly) inside a bound Computed stays read-only inside the block
-	// without depBind/dependency pollution and without infecting the outer computedContext.
+	// 3. Nested withPhase(phaseVerifyReadOnly) inside an active writable Computed fails fast
+	// without mutating unbound nodes or leaking depth/evaluating; nesting inside an already
+	// active VerifyReadOnly scope remains allowed and side-effect-free.
 	sUnbound := NewState(7)
 	cChild := NewComputed(func(rc ReadContext) int { return sUnbound.Get(rc) + 1 })
 	trNested := NewReadTracker()
-	sAfter := NewState(100)
-	_ = sAfter.Get(cx)
 
 	cOuter := NewComputed(func(rc ReadContext) int {
 		base := s1.Get(rc)
@@ -134,23 +137,27 @@ func TestR6VerifyReadOnlyInvariantsAndNestedIsolation(t *testing.T) {
 				_ = sUnbound.Get(trc)
 			})
 		})
-		return base + sAfter.Get(rc)
+		return base
 	})
-	if got := cOuter.Get(cx); got != 142 {
-		t.Fatalf("cOuter.Get(cx) = %d, want 142", got)
-	}
+	assertLifecyclePanic(t, "nested withPhase(phaseVerifyReadOnly) inside writable Computed", func() {
+		_ = cOuter.Get(cx)
+	})
 	if sUnbound.src.ownerApp != nil || cChild.core.ownerApp != nil || trNested.ownerApp != nil || len(trNested.deps) != 0 {
-		t.Fatalf("nested VerifyReadOnly mutated unbound nodes: sUnbound=%p cChild=%p tr=%p/%d",
+		t.Fatalf("rejected nested VerifyReadOnly mutated unbound nodes: sUnbound=%p cChild=%p tr=%p/%d",
 			sUnbound.src.ownerApp, cChild.core.ownerApp, trNested.ownerApp, len(trNested.deps))
 	}
-	if !containsDep(cOuter.core.deps, &sAfter.src) {
-		t.Fatalf("outer Computed lost read tracking after exiting nested VerifyReadOnly block")
+	if app.effectivePhase() != phaseIdle || app.computedDepth != 0 || cOuter.core.evaluating {
+		t.Fatalf("depth/phase/evaluating leaked after rejected nested VerifyReadOnly: phase=%v depth=%d eval=%v", app.effectivePhase(), app.computedDepth, cOuter.core.evaluating)
 	}
-	if containsDep(cOuter.core.deps, &sUnbound.src) || containsDep(cOuter.core.deps, &cChild.core) {
-		t.Fatalf("outer Computed leaked nested VerifyReadOnly reads into deps")
-	}
-	if app.effectivePhase() != phaseIdle || app.computedDepth != 0 {
-		t.Fatalf("depth/phase leaked after nested VerifyReadOnly: phase=%v depth=%d", app.effectivePhase(), app.computedDepth)
+	app.withPhase(phaseVerifyReadOnly, func() {
+		app.withPhase(phaseVerifyReadOnly, func() {
+			if got := cChild.Get(&verifyReadContext{app: app}); got != 8 {
+				t.Fatalf("nested VerifyReadOnly cChild.Get(vrc) = %d, want 8", got)
+			}
+		})
+	})
+	if sUnbound.src.ownerApp != nil || cChild.core.ownerApp != nil || app.effectivePhase() != phaseIdle || app.computedDepth != 0 {
+		t.Fatalf("outer+inner VerifyReadOnly mutated state or leaked phase/depth")
 	}
 }
 

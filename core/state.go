@@ -416,9 +416,9 @@ func (s *sourceCore) depVersion() uint64 { return s.version }
 
 func (s *sourceCore) depIsStale() bool { return false }
 
-func (s *sourceCore) depPull(*notifyPass, string, *App, *computedContext) *verifyReadContext {
-	return nil
-}
+func (s *sourceCore) depPull(*notifyPass, string, *App, *computedContext) {}
+
+func (s *sourceCore) depHasDrift(*map[depNode]struct{}, bool) bool { return false }
 
 func (s *sourceCore) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
 	if vrc != nil {

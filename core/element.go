@@ -52,6 +52,11 @@ type nilCheckable interface {
 	isNilElem() bool
 }
 
+// nonNilValueElement lets non-pointer value Element types report non-nil without reflection.
+type nonNilValueElement interface {
+	isNonNilValueElem()
+}
+
 // transparentWrapper lets control-flow and reconciler helpers inspect wrapped children
 // without stripping identity or environment metadata.
 type transparentWrapper interface {
@@ -66,6 +71,8 @@ func isNilElement(e Element) bool {
 		return false
 	case nilCheckable:
 		return v.isNilElem()
+	case nonNilValueElement:
+		return false
 	default:
 		rv := reflect.ValueOf(e)
 		switch rv.Kind() {

@@ -1,0 +1,986 @@
+package core
+
+import (
+	"fmt"
+	"sync/atomic"
+	"time"
+)
+
+const maxEffectFlushDepth = 32
+
+// ReadContext tracks pure reactive dependencies without tree environment or frame time.
+type ReadContext interface {
+	recordRead(dep depNode)
+}
+
+// EnvironmentContext adds tree-scoped environment lookup to ReadContext.
+// *computedContext intentionally does not implement EnvironmentContext.
+type EnvironmentContext interface {
+	ReadContext
+	readEnvironment(keyID uint32) (any, bool)
+}
+
+// FrameClock adds frame-time and animation continuation tracking to ReadContext.
+// *computedContext intentionally does not implement FrameClock.
+type FrameClock interface {
+	ReadContext
+	frameTime() time.Time
+	stillMoving()
+}
+
+// Source represents a reactive value source consumed by paint bindings and controls.
+type Source[T any] interface {
+	readSource(fc FrameClock) T
+	// isNilSource is a source-level zero-reflection typed-nil guard (D3606).
+	isNilSource() bool
+}
+
+// ReadSource represents a pure reactive value source supporting tracked Get and UI-thread Peek.
+type ReadSource[T any] interface {
+	Source[T]
+	Get(rc ReadContext) T
+	Peek() T
+}
+
+type depNode interface {
+	depOwner() *App
+	depValidateOwner(app *App, op string, seen map[depNode]struct{})
+	depCollectApp(found **App, op string, seen *map[depNode]struct{})
+	depBind(app *App, op string)
+	depAssignOwner(app *App, seen map[depNode]struct{})
+	depVersion() uint64
+	depIsStale() bool
+	depPull(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext) *verifyReadContext
+	depPeekVersionReadOnly(vrc *verifyReadContext) uint64
+	depSubscribe(sub subscriber)
+	depUnsubscribe(sub subscriber)
+}
+
+type subscriber interface {
+	onInvalidate(pass *notifyPass, dirty bool)
+}
+
+type framePhase uint8
+
+const (
+	phaseIdle framePhase = iota
+	phaseBuild
+	phaseComputed
+	phaseStyle
+	phasePaint
+	phaseMeasure
+	phaseVerifyReadOnly
+	phaseDraining
+)
+
+func (p framePhase) String() string {
+	switch p {
+	case phaseIdle:
+		return "idle"
+	case phaseBuild:
+		return "Build"
+	case phaseComputed:
+		return "Computed"
+	case phaseStyle:
+		return "Style"
+	case phasePaint:
+		return "Paint"
+	case phaseMeasure:
+		return "Measure"
+	case phaseVerifyReadOnly:
+		return "VerifyReadOnly"
+	case phaseDraining:
+		return "drainPost"
+	default:
+		return "unknown"
+	}
+}
+
+type lifecyclePhaseError struct {
+	op    string
+	phase string
+}
+
+func (e lifecyclePhaseError) Error() string {
+	return "core: " + e.op + " is forbidden during " + e.phase
+}
+
+func (e lifecyclePhaseError) isLifecyclePhaseError() bool { return true }
+
+func checkWriteAllowed(app *App, op string) {
+	if app == nil {
+		return
+	}
+	app.checkUIThread(op)
+	if app.isVerifyReadOnly() {
+		panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
+	}
+	switch eff := app.effectivePhase(); eff {
+	case phaseBuild, phaseComputed, phaseStyle, phasePaint, phaseMeasure, phaseVerifyReadOnly:
+		panic(lifecyclePhaseError{op: op, phase: eff.String()})
+	default:
+	}
+}
+
+func checkPeekAllowed(app *App, op string) {
+	if app == nil {
+		return
+	}
+	app.checkUIThread(op)
+	switch eff := app.effectivePhase(); eff {
+	case phaseBuild, phaseComputed:
+		panic(lifecyclePhaseError{op: op, phase: eff.String()})
+	default:
+	}
+}
+
+func requireVerifyReadApp(vrc *verifyReadContext) *App {
+	if vrc == nil || vrc.app == nil {
+		panic("core: verifyReadContext requires a non-nil App")
+	}
+	return vrc.app
+}
+
+func bindOwnerApp(cur **App, target *App, op string) {
+	if target == nil {
+		return
+	}
+	if *cur == nil {
+		target.checkUIThread(op)
+		*cur = target
+		return
+	}
+	if *cur != target {
+		panic(lifecyclePhaseError{op: op, phase: "cross-app access"})
+	}
+	target.checkUIThread(op)
+}
+
+func checkOwnerMatch(cur, target *App, op string) {
+	if cur == nil {
+		return
+	}
+	cur.checkUIThread(op)
+	if target != nil && cur != target {
+		panic(lifecyclePhaseError{op: op, phase: "cross-app access"})
+	}
+}
+
+func phaseAllowsImmediateFlush(p framePhase) bool {
+	return p == phaseIdle || p == phaseDraining
+}
+
+// App holds isolated per-application reactive scheduling and lifecycle phase state.
+type App struct {
+	thread           threadGuard //nolint:unused // read under ambi_dev or race build tags.
+	phase            framePhase
+	computedDepth    int
+	verifyCtx        *verifyReadContext
+	notifySeq        uint64
+	batchDepth       int
+	flushingSelDepth int
+	postScheduled    bool
+	draining         bool
+	inPostHook       bool
+	postHook         func()
+	postQueue        []func()
+	pendingEffects   []*effectNode
+	pendingSel       []*selectorCore
+	diagnostics      []error
+}
+
+func (a *App) effectivePhase() framePhase {
+	if a == nil {
+		return phaseIdle
+	}
+	if a.computedDepth > 0 {
+		return phaseComputed
+	}
+	return a.phase
+}
+
+func (a *App) canFlushNow() bool {
+	return a != nil && a.batchDepth == 0 && phaseAllowsImmediateFlush(a.effectivePhase())
+}
+
+func (a *App) schedulePostIfReady() {
+	if a != nil && !a.postScheduled && a.flushingSelDepth == 0 && a.canFlushNow() && a.hasPendingPostWork() {
+		a.schedulePost()
+	}
+}
+
+func hasPendingSelectors(app *App, sink *notifyPass) bool {
+	if app != nil && (len(app.pendingSel) > 0 || app.flushingSelDepth > 0) {
+		return true
+	}
+	return sink != nil && (sink.selCount > 0 || len(sink.selectors) > 0)
+}
+
+func (a *App) hasPendingPostWork() bool {
+	return a != nil && (len(a.pendingSel) > 0 || len(a.pendingEffects) > 0 || len(a.postQueue) > 0)
+}
+
+func newApp() *App {
+	a := &App{}
+	a.bindUIThread()
+	return a
+}
+
+func (a *App) isVerifyReadOnly() bool {
+	return a != nil && (a.phase == phaseVerifyReadOnly || a.verifyCtx != nil)
+}
+
+func (a *App) verifyCtxForReadOnly() *verifyReadContext {
+	if a == nil {
+		return nil
+	}
+	if a.verifyCtx != nil {
+		return a.verifyCtx
+	}
+	return &verifyReadContext{app: a}
+}
+
+// withPhase enters p for the duration of fn. phaseVerifyReadOnly is a frame-boundary
+// read-only scope and must not be inverted mid-way inside an active Computed callback.
+func (a *App) withPhase(p framePhase, fn func()) {
+	if a == nil {
+		fn()
+		return
+	}
+	prevPhase := a.phase
+	prevVRC := a.verifyCtx
+	a.phase = p
+	if p == phaseVerifyReadOnly && a.verifyCtx == nil {
+		a.verifyCtx = &verifyReadContext{app: a}
+	}
+	completed := false
+	defer func() {
+		a.phase = prevPhase
+		a.verifyCtx = prevVRC
+		if !a.canFlushNow() || !a.hasPendingPostWork() {
+			return
+		}
+		if completed {
+			a.flushAfterBatch()
+			return
+		}
+		// During panic unwinding, skip user Selector callbacks but keep queued work scheduled.
+		a.schedulePostIfReady()
+	}()
+	fn()
+	completed = true
+}
+
+// Batch defers reactive selector reconciliations and Effect microtask scheduling
+// until the outermost Batch on a returns. Batch is reentrant and panic-safe.
+func (a *App) Batch(fn func()) {
+	if fn == nil {
+		return
+	}
+	if a == nil {
+		fn()
+		return
+	}
+	a.checkUIThread("App.Batch")
+	a.batchDepth++
+	completed := false
+	defer func() {
+		a.batchDepth--
+		if !a.canFlushNow() {
+			return
+		}
+		if completed {
+			a.flushAfterBatch()
+			return
+		}
+		// During panic unwinding, skip user Selector callbacks but keep queued work scheduled.
+		a.schedulePostIfReady()
+	}()
+	fn()
+	completed = true
+}
+
+func (a *App) flushAfterBatch() {
+	pass := newNotifyPass(a)
+	if len(a.pendingSel) > 0 {
+		pass.selectors = a.pendingSel
+		a.pendingSel = nil
+	}
+	completed := false
+	defer func() {
+		pass.finishOnExit(completed)
+	}()
+	pass.flushSelectors()
+	completed = true
+}
+
+func (a *App) enqueueEffect(eff *effectNode) {
+	if eff == nil || eff.disposed || eff.queued {
+		return
+	}
+	eff.queued = true
+	a.pendingEffects = append(a.pendingEffects, eff)
+}
+
+func (a *App) schedulePost() {
+	if a == nil || a.draining || !a.canFlushNow() {
+		return
+	}
+	a.postScheduled = true
+	if a.postHook != nil && !a.inPostHook {
+		a.inPostHook = true
+		defer func() { a.inPostHook = false }()
+		a.postHook()
+	}
+}
+
+func (a *App) post(fn func()) bool {
+	if a == nil || fn == nil {
+		return false
+	}
+	a.postQueue = append(a.postQueue, fn)
+	a.schedulePostIfReady()
+	return true
+}
+
+func (a *App) drainPost() {
+	if a == nil || a.draining {
+		return
+	}
+	a.checkUIThread("drainPost")
+	prevPhase := a.phase
+	a.phase = phaseDraining
+	a.draining = true
+	a.postScheduled = false
+	defer func() {
+		a.phase = prevPhase
+		a.draining = false
+		a.schedulePostIfReady()
+	}()
+	a.drainPostQueue()
+	a.drainPendingEffects()
+}
+
+func (a *App) runPostBatch(batch []func()) {
+	idx := 0
+	completed := false
+	defer func() {
+		if completed || idx+1 >= len(batch) {
+			return
+		}
+		rem := make([]func(), len(batch)-(idx+1)+len(a.postQueue))
+		n := copy(rem, batch[idx+1:])
+		copy(rem[n:], a.postQueue)
+		a.postQueue = rem
+	}()
+	for idx = range batch {
+		batch[idx]()
+	}
+	completed = true
+}
+
+func (a *App) drainPostQueue() {
+	for len(a.postQueue) > 0 {
+		batch := a.postQueue
+		a.postQueue = nil
+		a.runPostBatch(batch)
+	}
+}
+
+func (a *App) runEffectBatch(batch []*effectNode, cx *Cx) {
+	idx := 0
+	completed := false
+	defer func() {
+		if completed || idx+1 >= len(batch) {
+			return
+		}
+		rem := make([]*effectNode, 0, len(batch)-(idx+1)+len(a.pendingEffects))
+		for _, eff := range batch[idx+1:] {
+			if eff == nil || eff.disposed {
+				if eff != nil {
+					eff.queued = false
+				}
+				continue
+			}
+			eff.queued = true
+			rem = append(rem, eff)
+		}
+		rem = append(rem, a.pendingEffects...)
+		a.pendingEffects = rem
+	}()
+	for idx = range batch {
+		eff := batch[idx]
+		if eff == nil {
+			continue
+		}
+		eff.queued = false
+		eff.runIfDirty(cx)
+	}
+	completed = true
+}
+
+func (a *App) drainPendingEffects() {
+	depth := 0
+	for len(a.pendingEffects) > 0 || len(a.pendingSel) > 0 {
+		if depth >= maxEffectFlushDepth {
+			a.diagnostics = append(a.diagnostics, fmt.Errorf("core: effect flush depth exceeded %d", maxEffectFlushDepth))
+			for _, eff := range a.pendingEffects {
+				eff.queued = false
+			}
+			clear(a.pendingEffects)
+			a.pendingEffects = a.pendingEffects[:0]
+			markSeen := make(map[subscriber]struct{})
+			for _, sel := range a.pendingSel {
+				sel.queued = false
+				sel.markSubsCheckOnly(markSeen)
+			}
+			clear(a.pendingSel)
+			a.pendingSel = a.pendingSel[:0]
+			break
+		}
+		if len(a.pendingSel) > 0 {
+			a.flushAfterBatch()
+		}
+		if len(a.pendingEffects) == 0 {
+			continue
+		}
+		batch := a.pendingEffects
+		a.pendingEffects = nil
+		cx := newCx(a)
+		a.runEffectBatch(batch, cx)
+		depth++
+		if len(a.postQueue) > 0 {
+			a.drainPostQueue()
+		}
+	}
+}
+
+type envScope struct {
+	parent *envScope
+	keyID  uint32
+	val    any
+	dep    *sourceCore
+}
+
+// Cx carries per-frame read, environment, animation clock, and lifecycle scope access.
+type Cx struct {
+	app        *App
+	env        *envScope
+	now        time.Time
+	moving     bool
+	scope      Scope
+	readTarget *readRecorder
+}
+
+func newCx(app *App) *Cx {
+	return &Cx{app: app}
+}
+
+func (cx *Cx) withScope(scope Scope) *Cx {
+	if cx == nil {
+		return &Cx{scope: scope}
+	}
+	cp := *cx
+	cp.scope = scope
+	return &cp
+}
+
+func (cx *Cx) withEnv(keyID uint32, val any, dep *sourceCore) *Cx {
+	if cx == nil {
+		return &Cx{env: &envScope{keyID: keyID, val: val, dep: dep}}
+	}
+	cp := *cx
+	cp.env = &envScope{parent: cx.env, keyID: keyID, val: val, dep: dep}
+	return &cp
+}
+
+func (cx *Cx) recordRead(dep depNode) {
+	if cx == nil || cx.readTarget == nil || cx.app.isVerifyReadOnly() {
+		return
+	}
+	cx.readTarget.record(dep)
+}
+
+func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
+	if cx == nil {
+		return nil, false
+	}
+	for s := cx.env; s != nil; s = s.parent {
+		if s.keyID == keyID {
+			if s.dep != nil {
+				cx.recordRead(s.dep)
+			}
+			return s.val, true
+		}
+	}
+	return nil, false
+}
+
+func (cx *Cx) frameTime() time.Time {
+	if cx == nil {
+		return time.Time{}
+	}
+	return cx.now
+}
+
+func (cx *Cx) stillMoving() {
+	if cx != nil {
+		cx.moving = true
+	}
+}
+
+func (cx *Cx) registerScopeResource(r scopedLifecycle) {
+	if cx == nil {
+		panic("core: nil Cx cannot register scoped resource")
+	}
+	if cx.scope == nil {
+		panic("core: Cx has no active component scope")
+	}
+	cx.scope.registerScopeResource(r)
+}
+
+// Batch defers reactive selector reconciliations and Effect microtask scheduling
+// until the outermost Batch on cx's owning App returns.
+func (cx *Cx) Batch(fn func()) {
+	if fn == nil {
+		return
+	}
+	if cx == nil || cx.app == nil {
+		fn()
+		return
+	}
+	cx.app.Batch(fn)
+}
+
+// verifyReadContext runs reactive reads strictly read-only without mutating caches
+// or registering subscriptions.
+type verifyReadContext struct {
+	app    *App
+	env    *envScope
+	now    time.Time
+	checks map[depNode]any
+}
+
+func (v *verifyReadContext) recordRead(depNode) {}
+
+func (v *verifyReadContext) readEnvironment(keyID uint32) (any, bool) {
+	if v == nil {
+		return nil, false
+	}
+	for s := v.env; s != nil; s = s.parent {
+		if s.keyID == keyID {
+			return s.val, true
+		}
+	}
+	return nil, false
+}
+
+func (v *verifyReadContext) frameTime() time.Time {
+	if v == nil {
+		return time.Time{}
+	}
+	return v.now
+}
+
+func (v *verifyReadContext) stillMoving() {}
+
+// readRecorder deduplicates reactive dependencies collected during one evaluation.
+type readRecorder struct {
+	reads []depRecord
+	index map[depNode]int
+}
+
+type depRecord struct {
+	dep     depNode
+	version uint64
+}
+
+const linearDepCap = 8
+
+func (r *readRecorder) record(dep depNode) {
+	if dep == nil {
+		return
+	}
+	if r.index != nil {
+		if _, ok := r.index[dep]; ok {
+			return
+		}
+		r.index[dep] = len(r.reads)
+		r.reads = append(r.reads, depRecord{dep: dep, version: dep.depVersion()})
+		return
+	}
+	for i := range r.reads {
+		if r.reads[i].dep == dep {
+			return
+		}
+	}
+	if len(r.reads) >= linearDepCap {
+		r.index = make(map[depNode]int, linearDepCap*2)
+		for i, rec := range r.reads {
+			r.index[rec.dep] = i
+		}
+		r.index[dep] = len(r.reads)
+	}
+	r.reads = append(r.reads, depRecord{dep: dep, version: dep.depVersion()})
+}
+
+// computedContext implements ONLY ReadContext so Computed and ReadTracker callbacks
+// cannot read tree-scoped EnvironmentContext or FrameClock at compile time.
+// It solely owns App.computedDepth and read-only verifyCtx push/pop guards.
+type computedContext struct {
+	app          *App
+	expectedApp  *App
+	capturedApp  *App
+	parent       *computedContext
+	guardApp     *App
+	prevVRC      *verifyReadContext
+	readOnly     bool
+	pushedVerify bool
+	verifyCtx    *verifyReadContext
+	sink         *notifyPass
+	peekOp       string
+	recorder     readRecorder
+}
+
+func (c *computedContext) effectiveApp() *App {
+	if c == nil {
+		return nil
+	}
+	if c.app != nil {
+		return c.app
+	}
+	return c.capturedApp
+}
+
+func (c *computedContext) isReadOnly() bool {
+	for cur := c; cur != nil; cur = cur.parent {
+		if cur.readOnly {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *computedContext) activeVerifyCtx() *verifyReadContext {
+	for cur := c; cur != nil; cur = cur.parent {
+		if cur.verifyCtx != nil {
+			return cur.verifyCtx
+		}
+	}
+	return nil
+}
+
+func (c *computedContext) constraintApp() *App {
+	for cur := c; cur != nil; cur = cur.parent {
+		if eff := cur.effectiveApp(); eff != nil {
+			return eff
+		}
+		if cur.expectedApp != nil {
+			return cur.expectedApp
+		}
+	}
+	return nil
+}
+
+func (c *computedContext) attachGuard(target *App) {
+	if c == nil || target == nil || c.guardApp != nil {
+		return
+	}
+	c.guardApp = target
+	target.computedDepth++
+	if c.isReadOnly() {
+		if vrc := c.activeVerifyCtx(); vrc != nil && target.verifyCtx != vrc {
+			c.prevVRC = target.verifyCtx
+			target.verifyCtx = vrc
+			c.pushedVerify = true
+		}
+	}
+}
+
+func (c *computedContext) begin(initialGuardApp *App) {
+	if initialGuardApp != nil {
+		c.attachGuard(initialGuardApp)
+	}
+}
+
+func (c *computedContext) captureApp(target *App, op string) {
+	if c == nil || target == nil {
+		return
+	}
+	if cur := c.effectiveApp(); cur != nil {
+		checkOwnerMatch(cur, target, op)
+		return
+	}
+	checkOwnerMatch(c.constraintApp(), target, op)
+	target.checkUIThread(op)
+	if c.parent != nil {
+		c.parent.captureApp(target, op)
+		c.peekOp = ""
+	} else if c.peekOp != "" {
+		checkPeekAllowed(target, c.peekOp)
+		c.peekOp = ""
+	}
+	c.capturedApp = target
+	if c.isReadOnly() || target.isVerifyReadOnly() {
+		c.readOnly = true
+		if c.verifyCtx == nil {
+			if active := c.activeVerifyCtx(); active != nil {
+				c.verifyCtx = active
+			} else {
+				c.verifyCtx = target.verifyCtxForReadOnly()
+			}
+		}
+	}
+	c.attachGuard(target)
+}
+
+func (c *computedContext) enterVerifyReadOnly(vrc *verifyReadContext) {
+	if c == nil {
+		return
+	}
+	vrcApp := requireVerifyReadApp(vrc)
+	checkOwnerMatch(vrcApp, c.constraintApp(), "Computed")
+	if c.parent != nil {
+		c.parent.enterVerifyReadOnly(vrc)
+		c.peekOp = ""
+	} else if c.effectiveApp() == nil && c.peekOp != "" {
+		checkPeekAllowed(vrcApp, c.peekOp)
+		c.peekOp = ""
+	}
+	c.readOnly = true
+	if c.verifyCtx == nil {
+		c.verifyCtx = vrc
+	}
+	if c.effectiveApp() == nil {
+		c.capturedApp = vrcApp
+	}
+	c.attachGuard(vrcApp)
+}
+
+func (c *computedContext) releaseGuard() *App {
+	if c == nil || c.guardApp == nil {
+		return nil
+	}
+	target := c.guardApp
+	c.guardApp = nil
+	if c.pushedVerify {
+		target.verifyCtx = c.prevVRC
+		c.prevVRC = nil
+		c.pushedVerify = false
+	}
+	target.computedDepth--
+	return target
+}
+
+func (c *computedContext) end() {
+	c.releaseGuard().schedulePostIfReady()
+}
+
+func (c *computedContext) recordRead(dep depNode) {
+	if c == nil || c.isReadOnly() {
+		return
+	}
+	c.recorder.record(dep)
+}
+
+func captureNodeApp(cc *computedContext, ownerApp *App, deps []depRecord, op string) {
+	if ownerApp != nil {
+		cc.captureApp(ownerApp, op)
+	} else if len(deps) > 0 {
+		if foundApp := collectGraphApp(deps, op); foundApp != nil {
+			cc.captureApp(foundApp, op)
+		}
+	}
+}
+
+func readSourceDep(rc ReadContext, dep depNode, op string) {
+	owner := dep.depOwner()
+	app, vrc, track, isNil := inspectReadContext(rc)
+	if isNil {
+		checkPeekAllowed(owner, op)
+		return
+	}
+	if vrc != nil {
+		checkGraphOwner(owner, nil, app, op)
+		return
+	}
+	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
+		if owner != nil {
+			cc.captureApp(owner, op)
+		}
+		if !cc.isReadOnly() {
+			cc.recordRead(dep)
+		}
+		return
+	}
+	if track && app != nil {
+		dep.depBind(app, op)
+	} else {
+		checkOwnerMatch(owner, app, op)
+	}
+	if track {
+		rc.recordRead(dep)
+	}
+}
+
+func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track, isNil bool) {
+	switch ctx := rc.(type) {
+	case nil:
+		return nil, nil, false, true
+	case *verifyReadContext:
+		if ctx == nil {
+			return nil, nil, false, true
+		}
+		return requireVerifyReadApp(ctx), ctx, false, false
+	case *computedContext:
+		if ctx == nil {
+			return nil, nil, false, true
+		}
+		if ctx.isReadOnly() {
+			activeVRC := ctx.activeVerifyCtx()
+			return requireVerifyReadApp(activeVRC), activeVRC, false, false
+		}
+		if cur := ctx.constraintApp(); cur != nil && cur.isVerifyReadOnly() {
+			curVRC := cur.verifyCtxForReadOnly()
+			return cur, curVRC, false, false
+		}
+		return ctx.effectiveApp(), nil, true, false
+	case *Cx:
+		if ctx == nil {
+			return nil, nil, false, true
+		}
+		if ctx.app.isVerifyReadOnly() {
+			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false
+		}
+		return ctx.app, nil, true, false
+	default:
+		return nil, nil, true, false
+	}
+}
+
+// EnvironmentKey identifies a typed value propagated down the element tree.
+type EnvironmentKey[T any] struct {
+	id         uint32
+	defaultVal T
+	cmp        cmpKind
+	equal      func(a, b T) bool
+}
+
+var nextEnvKeyID atomic.Uint32
+
+// NewEnvironmentKey creates a unique EnvironmentKey using 5-tier safe equality for T.
+func NewEnvironmentKey[T comparable](defaultVal T) EnvironmentKey[T] {
+	cmp := classifyCmpKind[T]()
+	return EnvironmentKey[T]{
+		id:         nextEnvKeyID.Add(1),
+		defaultVal: defaultVal,
+		cmp:        cmp,
+		equal: func(a, b T) bool {
+			return equalWithKind(cmp, a, b)
+		},
+	}
+}
+
+// NewCustomEnvironmentKey creates a unique EnvironmentKey with a caller-supplied equality predicate.
+func NewCustomEnvironmentKey[T any](defaultVal T, equal func(a, b T) bool) EnvironmentKey[T] {
+	if equal == nil {
+		panic("core: NewCustomEnvironmentKey requires a non-nil equal function")
+	}
+	return EnvironmentKey[T]{
+		id:         nextEnvKeyID.Add(1),
+		defaultVal: defaultVal,
+		equal:      equal,
+	}
+}
+
+type envElement struct {
+	keyID uint32
+	val   any
+	equal func(a, b any) bool
+	child Element
+}
+
+func (*envElement) isElement() {}
+
+func (e *envElement) isNilElem() bool { return e == nil }
+
+func (e *envElement) wrappedChild() Element {
+	if e == nil {
+		return nil
+	}
+	return e.child
+}
+
+func isNilInterfaceType[T any]() bool {
+	var zero T
+	return any(zero) == nil
+}
+
+func decodeEnvValue[T any](v any, isIface bool) (T, bool) {
+	var zero T
+	if v == nil {
+		if isIface {
+			return zero, true
+		}
+		return zero, false
+	}
+	typed, ok := v.(T)
+	return typed, ok
+}
+
+// WithEnvironment overrides key for descendants of child without creating a RenderNode.
+// Panics if key is the zero EnvironmentKey. Returns emptySlotSingleton if child is empty.
+func WithEnvironment[T any](key EnvironmentKey[T], val T, child Element) Element {
+	if key.id == 0 {
+		panic("core: WithEnvironment requires a key created by NewEnvironmentKey or NewCustomEnvironmentKey")
+	}
+	if isEmptyElement(child) {
+		return emptySlotSingleton
+	}
+	eq := key.equal
+	isIface := isNilInterfaceType[T]()
+	return &envElement{
+		keyID: key.id,
+		val:   val,
+		equal: func(a, b any) bool {
+			va, okA := decodeEnvValue[T](a, isIface)
+			vb, okB := decodeEnvValue[T](b, isIface)
+			if !okA || !okB {
+				return false
+			}
+			return eq(va, vb)
+		},
+		child: child,
+	}
+}
+
+// ReadEnvironment reads key from ec, subscribing ec when supported.
+// Panics if key is the zero EnvironmentKey. Returns key's default when ec is nil or unset.
+func ReadEnvironment[T any](ec EnvironmentContext, key EnvironmentKey[T]) T {
+	if key.id == 0 {
+		panic("core: ReadEnvironment requires a key created by NewEnvironmentKey or NewCustomEnvironmentKey")
+	}
+	if ec == nil {
+		return key.defaultVal
+	}
+	val, ok := ec.readEnvironment(key.id)
+	if !ok {
+		return key.defaultVal
+	}
+	typed, ok := decodeEnvValue[T](val, isNilInterfaceType[T]())
+	if !ok {
+		return key.defaultVal
+	}
+	return typed
+}
+
+var (
+	_ ReadContext        = (*Cx)(nil)
+	_ EnvironmentContext = (*Cx)(nil)
+	_ FrameClock         = (*Cx)(nil)
+	_ Scope              = (*Cx)(nil)
+	_ ReadContext        = (*computedContext)(nil)
+	_ ReadContext        = (*verifyReadContext)(nil)
+	_ EnvironmentContext = (*verifyReadContext)(nil)
+	_ FrameClock         = (*verifyReadContext)(nil)
+)

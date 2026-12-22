@@ -54,6 +54,10 @@ func (s *inputSeat) dispatchPinch(w *window, phase platform.ScrollPhase, magnify
 	if w == nil || w.closed || (w.hidden && phase != platform.ScrollEnd) || w.handler == nil {
 		return
 	}
+	s.flushPendingMotion(true)
+	if w.closed || (w.hidden && phase != platform.ScrollEnd) || w.handler == nil || s.ffiTripped() {
+		return
+	}
 	w.resumeInput()
 	w.handler.Scroll(platform.ScrollEvent{
 		X: s.xPos, Y: s.yPos, Mods: s.mods, Phase: phase,

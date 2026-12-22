@@ -500,6 +500,16 @@ func loadSingleDispatch() func(display, queue uintptr) int32 {
 const maxEventsPerQueue = 64
 
 func (p *Platform) dispatchBatch(queue uintptr) bool {
+	if queue == 0 && p.input != nil {
+		prev := p.input.dispatching
+		p.input.dispatching = true
+		defer func() {
+			p.input.dispatching = prev
+			if !prev && !p.ffiTripped() {
+				p.input.flushPendingMotions()
+			}
+		}()
+	}
 	if p.dispatchSingle == nil {
 		if queue == 0 {
 			return p.client.dispatchPending(p.display) >= 0

@@ -480,3 +480,571 @@ func TestWaylandSharedPointerIDPerButtonClicksAndCaptionGrabCleanup(t *testing.T
 		t.Fatalf("directGrab pointerLeave grab=%v pressSeat=%d ptrs=%+v", s1.captionGrabs[w], w.pressSeat, h.pointers)
 	}
 }
+
+type motionOrderRecorder struct {
+	platform.Handler
+	events     []string
+	pointers   []platform.PointerEvent
+	scrolls    []platform.ScrollEvent
+	keys       []platform.KeyEvent
+	closed     int
+	visibility []bool
+	region     platform.WindowRegion
+}
+
+func pointerPhaseName(p platform.PointerPhase) string {
+	switch p {
+	case platform.PointerMove:
+		return "move"
+	case platform.PointerDown:
+		return "down"
+	case platform.PointerUp:
+		return "up"
+	case platform.PointerLeave:
+		return "leave"
+	case platform.PointerCancel:
+		return "cancel"
+	default:
+		return "unknown"
+	}
+}
+
+func scrollPhaseName(p platform.ScrollPhase) string {
+	switch p {
+	case platform.ScrollNoPhase:
+		return "none"
+	case platform.ScrollBegin:
+		return "begin"
+	case platform.ScrollUpdate:
+		return "update"
+	case platform.ScrollEnd:
+		return "end"
+	case platform.ScrollMomentum:
+		return "momentum"
+	case platform.ScrollMomentumEnd:
+		return "momentum_end"
+	default:
+		return "unknown"
+	}
+}
+
+func (r *motionOrderRecorder) WindowRegionAt(_, _ float32) platform.WindowRegion { return r.region }
+func (r *motionOrderRecorder) Pointer(e platform.PointerEvent) {
+	r.pointers = append(r.pointers, e)
+	r.events = append(r.events, "pointer:"+pointerPhaseName(e.Phase))
+}
+func (r *motionOrderRecorder) Scroll(e platform.ScrollEvent) {
+	r.scrolls = append(r.scrolls, e)
+	r.events = append(r.events, "scroll:"+scrollPhaseName(e.Phase))
+}
+func (r *motionOrderRecorder) Key(e platform.KeyEvent) bool {
+	r.keys = append(r.keys, e)
+	r.events = append(r.events, "key:"+e.Key)
+	return false
+}
+func (r *motionOrderRecorder) Closed() {
+	r.closed++
+	r.events = append(r.events, "closed")
+}
+func (r *motionOrderRecorder) VisibilityChanged(v bool) {
+	r.visibility = append(r.visibility, v)
+	if v {
+		r.events = append(r.events, "visible")
+	} else {
+		r.events = append(r.events, "hidden")
+	}
+}
+func (*motionOrderRecorder) FocusChanged(bool) {}
+
+func newMotionTestHarness(version uint32) (*Platform, *window, *motionOrderRecorder, *inputSeat, *[][2]uintptr) {
+	var cursorReqs [][2]uintptr
+	p := &Platform{
+		windows: make(map[uintptr]*window),
+		wake:    [2]int{-1, -1},
+		client: &client{
+			version:      func(uintptr) uint32 { return 1 },
+			destroyProxy: func(uintptr) {},
+			marshal: func(proxy uintptr, op uint32, _ *wlInterface, _, _ uint32, args *uintptr) uintptr {
+				if proxy == 17 && op == 1 {
+					cursorReqs = append(cursorReqs, *(*[2]uintptr)(unsafe.Pointer(args)))
+				}
+				return 0
+			},
+		},
+	}
+	in := &input{p: p, seats: make(map[uint32]*inputSeat)}
+	p.input = in
+	h := &motionOrderRecorder{region: platform.WindowRegionClient}
+	w := &window{p: p, handler: h, surface: 5, width: 100, height: 80, current: wlConfigureState{csd: true}, options: platform.WindowOptions{Resizable: true}}
+	p.windows[w.surface] = w
+	s := &inputSeat{input: in, proxy: 7, pointer: 3, version: version}
+	s.cursorDevice = 17
+	in.seats[1] = s
+	return p, w, h, s, &cursorReqs
+}
+
+func TestPointerMotionCoalescingFrameAndBatch(t *testing.T) {
+	t.Run("v5_same_frame_coalesces_position_and_time", func(t *testing.T) {
+		_, w, h, s, cursorReqs := newMotionTestHarness(9)
+		base := time.Unix(100, 0)
+		s.pointerEvent(0, []uintptr{42, w.surface, 10 * 256, 10 * 256})
+		if len(h.pointers) != 1 || h.pointers[0].X != 10 || h.pointers[0].Y != 10 || len(*cursorReqs) != 1 {
+			t.Fatalf("enter did not position and apply cursor immediately: ptrs=%+v cursors=%v", h.pointers, *cursorReqs)
+		}
+		h.pointers = nil
+		*cursorReqs = nil
+
+		s.motion(20*256, 25*256, base.Add(1*time.Millisecond))
+		s.motion(99*256, 79*256, base.Add(2*time.Millisecond))
+		s.motion(30*256, 40*256, base.Add(3*time.Millisecond))
+		if len(h.pointers) != 0 || len(*cursorReqs) != 0 || s.xPos != 10 || s.yPos != 10 {
+			t.Fatalf("v5 motions flushed before frame: ptrs=%+v cursors=%v pos=(%v,%v)", h.pointers, *cursorReqs, s.xPos, s.yPos)
+		}
+
+		// Frame with no scroll flushes the coalesced move and applies cursor once.
+		w.cursor = platform.CursorText
+		s.pointerEvent(5, nil)
+		if len(h.pointers) != 1 || h.pointers[0].X != 30 || h.pointers[0].Y != 40 || !h.pointers[0].Time.Equal(base.Add(3*time.Millisecond)) {
+			t.Fatalf("frame flushed = %+v, want single move (30,40) at +3ms", h.pointers)
+		}
+		if len(*cursorReqs) != 1 || (*cursorReqs)[0] != [2]uintptr{42, uintptr(shapeText)} {
+			t.Fatalf("cursor requests = %v, want single shapeText", *cursorReqs)
+		}
+	})
+
+	for _, mode := range []string{"single", "bulk"} {
+		t.Run("v5_multi_frame_dispatch_batch_"+mode, func(t *testing.T) {
+			p, w, h, s, cursorReqs := newMotionTestHarness(9)
+			base := time.Unix(200, 0)
+			s.pointerEvent(0, []uintptr{10, w.surface, 1 * 256, 1 * 256})
+			h.pointers = nil
+			*cursorReqs = nil
+
+			steps := []struct {
+				x, y uintptr
+				at   time.Time
+			}{
+				{10 * 256, 11 * 256, base.Add(1 * time.Millisecond)},
+				{99 * 256, 79 * 256, base.Add(2 * time.Millisecond)},
+				{50 * 256, 60 * 256, base.Add(3 * time.Millisecond)},
+				{70 * 256, 80 * 256, base.Add(4 * time.Millisecond)},
+			}
+			idx := 0
+			emit := func() bool {
+				stepIdx := idx / 2
+				if stepIdx >= len(steps) {
+					return false
+				}
+				if idx%2 == 0 {
+					st := steps[stepIdx]
+					s.motion(st.x, st.y, st.at)
+				} else {
+					s.pointerEvent(5, nil)
+				}
+				idx++
+				return true
+			}
+			if mode == "single" {
+				p.dispatchSingle = func(_, _ uintptr) int32 {
+					if emit() {
+						return 1
+					}
+					return 0
+				}
+			} else {
+				p.client.dispatchPending = func(uintptr) int32 {
+					for emit() {
+					}
+					return int32(idx)
+				}
+			}
+			if !p.dispatchBatch(0) {
+				t.Fatal("dispatchBatch failed")
+			}
+			if p.input.dispatching {
+				t.Fatal("dispatching flag stayed true after dispatchBatch")
+			}
+			if len(h.pointers) != 1 || h.pointers[0].X != 70 || h.pointers[0].Y != 80 || !h.pointers[0].Time.Equal(base.Add(4*time.Millisecond)) {
+				t.Fatalf("batch pointers = %+v, want single (70,80) at +4ms", h.pointers)
+			}
+			if len(*cursorReqs) != 1 || (*cursorReqs)[0] != [2]uintptr{10, uintptr(shapeDefault)} {
+				t.Fatalf("cursor requests = %v, want single final shapeDefault (enter was resize edge, intermediate was resize edge)", *cursorReqs)
+			}
+		})
+	}
+
+	t.Run("v4_non_batch_immediate_and_batch_coalesces", func(t *testing.T) {
+		p, w, h, s, _ := newMotionTestHarness(4)
+		s.pointerEvent(0, []uintptr{1, w.surface, 1 * 256, 1 * 256})
+		h.pointers = nil
+
+		s.pointerEvent(2, []uintptr{1, 10 * 256, 10 * 256})
+		s.pointerEvent(2, []uintptr{2, 20 * 256, 20 * 256})
+		if len(h.pointers) != 2 || h.pointers[0].X != 10 || h.pointers[1].X != 20 {
+			t.Fatalf("v4 non-batch pointers = %+v, want immediate delivery of both", h.pointers)
+		}
+
+		h.pointers = nil
+		emitted := false
+		p.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				s.pointerEvent(2, []uintptr{3, 30 * 256, 30 * 256})
+				s.pointerEvent(2, []uintptr{4, 40 * 256, 40 * 256})
+				s.pointerEvent(2, []uintptr{5, 50 * 256, 55 * 256})
+			}
+			return 3
+		}
+		if !p.dispatchBatch(0) {
+			t.Fatal("dispatchBatch failed")
+		}
+		if len(h.pointers) != 1 || h.pointers[0].X != 50 || h.pointers[0].Y != 55 {
+			t.Fatalf("v4 batch pointers = %+v, want single (50,55)", h.pointers)
+		}
+	})
+}
+
+func TestPointerMotionFlushBarriers(t *testing.T) {
+	t.Run("button_double_click_uses_latest_motion", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			midX, endX uintptr
+			wantClicks int
+			wantEndX   float32
+		}{
+			{name: "moved_away", midX: 12 * 256, endX: 100 * 256, wantClicks: 1, wantEndX: 100},
+			{name: "moved_back", midX: 100 * 256, endX: 12 * 256, wantClicks: 2, wantEndX: 12},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, w, h, s, _ := newMotionTestHarness(9)
+				s.pointerEvent(0, []uintptr{1, w.surface, 10 * 256, 10 * 256})
+				s.pointerEvent(3, []uintptr{2, 100, 0x110, 1})
+				s.pointerEvent(3, []uintptr{3, 110, 0x110, 0})
+				h.pointers = nil
+				h.events = nil
+
+				s.pointerEvent(2, []uintptr{120, tc.midX, 10 * 256})
+				s.pointerEvent(2, []uintptr{130, tc.endX, 10 * 256})
+				s.pointerEvent(3, []uintptr{4, 150, 0x110, 1})
+				if len(h.pointers) != 2 || h.pointers[0].Phase != platform.PointerMove || h.pointers[0].X != tc.wantEndX ||
+					h.pointers[1].Phase != platform.PointerDown || h.pointers[1].X != tc.wantEndX || h.pointers[1].Clicks != tc.wantClicks {
+					t.Fatalf("pointers = %+v, want move(%v) then down(%v, clicks=%d)", h.pointers, tc.wantEndX, tc.wantEndX, tc.wantClicks)
+				}
+			})
+		}
+	})
+
+	t.Run("leave_and_capabilities_flush_before_leave", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			fire func(*inputSeat, *window)
+		}{
+			{name: "leave", fire: func(s *inputSeat, w *window) { s.pointerEvent(1, []uintptr{9, w.surface}) }},
+			{name: "capabilities_removed", fire: func(s *inputSeat, _ *window) { s.capabilities(0) }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, w, h, s, cursorReqs := newMotionTestHarness(9)
+				s.pointerEvent(0, []uintptr{1, w.surface, 10 * 256, 10 * 256})
+				h.pointers = nil
+				*cursorReqs = nil
+
+				s.pointerEvent(2, []uintptr{2, 20 * 256, 20 * 256})
+				s.pointerEvent(2, []uintptr{3, 99 * 256, 79 * 256})
+				tc.fire(s, w)
+				if len(h.pointers) != 2 || h.pointers[0].Phase != platform.PointerMove || h.pointers[0].X != 99 || h.pointers[0].Y != 79 ||
+					h.pointers[1].Phase != platform.PointerLeave || h.pointers[1].X != 99 || h.pointers[1].Y != 79 {
+					t.Fatalf("pointers = %+v, want move(99,79) then leave(99,79)", h.pointers)
+				}
+				if len(*cursorReqs) != 0 {
+					t.Fatalf("leaving sent redundant cursor request: %v", *cursorReqs)
+				}
+			})
+		}
+	})
+
+	t.Run("scroll_barriers_v5_and_v4", func(t *testing.T) {
+		p, w, h, s, _ := newMotionTestHarness(9)
+		s.pointerEvent(0, []uintptr{1, w.surface, 1 * 256, 1 * 256})
+		h.pointers = nil
+		h.scrolls = nil
+		h.events = nil
+
+		emitted := false
+		p.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				s.pointerEvent(2, []uintptr{1, 10 * 256, 10 * 256})
+				s.pointerEvent(5, nil)
+				s.pointerEvent(2, []uintptr{2, 20 * 256, 20 * 256})
+				s.pointerEvent(4, []uintptr{3, 0, 256})
+				s.pointerEvent(5, nil)
+				s.pointerEvent(2, []uintptr{4, 30 * 256, 30 * 256})
+				s.pointerEvent(5, nil)
+				s.pointerEvent(2, []uintptr{5, 40 * 256, 40 * 256})
+				s.pointerEvent(5, nil)
+			}
+			return 9
+		}
+		p.dispatchBatch(0)
+		wantEvents := []string{"pointer:move", "scroll:none", "pointer:move"}
+		if !slices.Equal(h.events, wantEvents) || h.pointers[0].X != 20 || h.scrolls[0].X != 20 || h.scrolls[0].DY != 1 || h.pointers[1].X != 40 {
+			t.Fatalf("events=%v ptrs=%+v scrolls=%+v", h.events, h.pointers, h.scrolls)
+		}
+
+		// axis_stop ending an active finger scroll flushes pending motion before ScrollEnd.
+		h.pointers, h.scrolls, h.events = nil, nil, nil
+		s.pointerEvent(6, []uintptr{1})
+		s.pointerEvent(4, []uintptr{6, 0, 256})
+		s.pointerEvent(5, nil)
+		s.pointerEvent(2, []uintptr{7, 15 * 256, 15 * 256})
+		s.pointerEvent(2, []uintptr{8, 25 * 256, 35 * 256})
+		s.pointerEvent(7, []uintptr{9, 0})
+		s.pointerEvent(5, nil)
+		if len(h.pointers) != 1 || h.pointers[0].X != 25 || h.pointers[0].Y != 35 ||
+			len(h.scrolls) != 2 || h.scrolls[1].Phase != platform.ScrollEnd || h.scrolls[1].X != 25 || h.scrolls[1].Y != 35 {
+			t.Fatalf("axis_stop ptrs=%+v scrolls=%+v", h.pointers, h.scrolls)
+		}
+
+		// v4 inside dispatchBatch flushes before legacy axis scroll delivery.
+		p4, w4, h4, s4, _ := newMotionTestHarness(4)
+		s4.pointerEvent(0, []uintptr{1, w4.surface, 1 * 256, 1 * 256})
+		h4.pointers, h4.scrolls, h4.events = nil, nil, nil
+		emitted = false
+		p4.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				s4.pointerEvent(2, []uintptr{1, 10 * 256, 10 * 256})
+				s4.pointerEvent(2, []uintptr{2, 22 * 256, 33 * 256})
+				s4.pointerEvent(4, []uintptr{3, 0, 256})
+			}
+			return 3
+		}
+		p4.dispatchBatch(0)
+		wantV4 := []string{"pointer:move", "scroll:none"}
+		if !slices.Equal(h4.events, wantV4) || h4.pointers[0].X != 22 || h4.scrolls[0].X != 22 || h4.scrolls[0].DY != 1 {
+			t.Fatalf("v4 axis events=%v ptrs=%+v scrolls=%+v", h4.events, h4.pointers, h4.scrolls)
+		}
+	})
+
+	t.Run("keyboard_mods_key_and_focus_loss", func(t *testing.T) {
+		p, w, h, s, _ := newMotionTestHarness(9)
+		var shiftActive int32
+		s.x = &xkbLibrary{
+			updateMask: func(_ uintptr, depressed, _, _, _, _, _ uint32) uint32 {
+				if depressed != 0 {
+					shiftActive = 1
+				} else {
+					shiftActive = 0
+				}
+				return 0
+			},
+			modActive: func(_ uintptr, name string, _ uint32) int32 {
+				if name == "Shift" {
+					return shiftActive
+				}
+				return 0
+			},
+			sym:       func(uintptr, uint32) uint32 { return 0x20 },
+			layout:    func(uintptr, uint32) uint32 { return 0 },
+			levelSyms: func(uintptr, uint32, uint32, uint32, **uint32) int32 { return 0 },
+			utf32:     func(sym uint32) uint32 { return sym },
+			utf8:      func(uintptr, uint32, *byte, uintptr) int32 { return 0 },
+			repeats:   func(uintptr, uint32) int32 { return 0 },
+		}
+		s.state = 1
+		s.focused = w
+		s.pointerEvent(0, []uintptr{1, w.surface, 1 * 256, 1 * 256})
+		h.pointers, h.events = nil, nil
+
+		emitted := false
+		p.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				s.pointerEvent(2, []uintptr{1, 10 * 256, 10 * 256})
+				s.keyboardEvent(4, []uintptr{1, 0, 0, 0, 0}) // unchanged mods: keeps coalescing
+				s.pointerEvent(2, []uintptr{2, 20 * 256, 20 * 256})
+				s.keyboardEvent(4, []uintptr{2, 1, 0, 0, 0}) // mods 0 -> Shift: flushes (20,20) with mods=0
+				s.pointerEvent(2, []uintptr{3, 30 * 256, 30 * 256})
+				s.pointerEvent(2, []uintptr{4, 40 * 256, 40 * 256})
+				s.keyboardEvent(3, []uintptr{3, 5, 57, 1}) // key press flushes (40,40) with Shift
+				s.pointerEvent(2, []uintptr{6, 50 * 256, 50 * 256})
+				s.focus(nil) // resetKeys clears Shift: flushes (50,50) with Shift first
+			}
+			return 9
+		}
+		p.dispatchBatch(0)
+		if len(h.pointers) != 3 ||
+			h.pointers[0].X != 20 || h.pointers[0].Mods != 0 ||
+			h.pointers[1].X != 40 || h.pointers[1].Mods != platform.ModShift ||
+			h.pointers[2].X != 50 || h.pointers[2].Mods != platform.ModShift {
+			t.Fatalf("mods barrier pointers = %+v", h.pointers)
+		}
+		wantEvents := []string{"pointer:move", "pointer:move", "key:space", "pointer:move"}
+		if !slices.Equal(h.events, wantEvents) {
+			t.Fatalf("mods barrier events = %v, want %v", h.events, wantEvents)
+		}
+	})
+
+	t.Run("pinch_cursor_and_modal_blocked", func(t *testing.T) {
+		_, w, h, s, cursorReqs := newMotionTestHarness(9)
+		s.pointerEvent(0, []uintptr{1, w.surface, 10 * 256, 10 * 256})
+		h.pointers, h.scrolls, h.events = nil, nil, nil
+		*cursorReqs = nil
+
+		s.pointerEvent(2, []uintptr{1, 20 * 256, 20 * 256})
+		s.pointerEvent(2, []uintptr{2, 44 * 256, 55 * 256})
+		s.pinchEvent(0, []uintptr{3, 10, w.surface, 2})
+		if !slices.Equal(h.events, []string{"pointer:move", "scroll:begin"}) || h.pointers[0].X != 44 || h.scrolls[0].X != 44 || h.scrolls[0].Y != 55 {
+			t.Fatalf("pinch barrier events=%v ptrs=%+v scrolls=%+v", h.events, h.pointers, h.scrolls)
+		}
+
+		h.pointers, *cursorReqs = nil, nil
+		s.pointerEvent(2, []uintptr{4, 99 * 256, 79 * 256})
+		w.SetCursor(platform.CursorText)
+		if len(h.pointers) != 1 || h.pointers[0].X != 99 || h.pointers[0].Y != 79 || len(*cursorReqs) != 1 || (*cursorReqs)[0] != [2]uintptr{1, uintptr(shapeSouthEast)} {
+			t.Fatalf("SetCursor barrier ptrs=%+v cursors=%v", h.pointers, *cursorReqs)
+		}
+
+		h.pointers, *cursorReqs = nil, nil
+		s.pointerEvent(2, []uintptr{5, 98 * 256, 79 * 256})
+		w.SetModalBlocked(true)
+		if len(h.pointers) != 1 || h.pointers[0].X != 98 || h.pointers[0].Y != 79 || len(*cursorReqs) != 1 || (*cursorReqs)[0] != [2]uintptr{1, uintptr(shapeText)} {
+			t.Fatalf("SetModalBlocked barrier ptrs=%+v cursors=%v", h.pointers, *cursorReqs)
+		}
+	})
+
+	t.Run("window_close_hide_and_skip_native_close", func(t *testing.T) {
+		p, w, h, s, _ := newMotionTestHarness(9)
+		p.renderAbandoned.Store(true)
+		s.pointerEvent(0, []uintptr{1, w.surface, 1 * 256, 1 * 256})
+		h.pointers, h.events = nil, nil
+		s.pointerEvent(2, []uintptr{2, 10 * 256, 10 * 256})
+		s.pointerEvent(2, []uintptr{3, 50 * 256, 60 * 256})
+		w.Hide()
+		if !slices.Equal(h.events, []string{"pointer:move", "hidden"}) || h.pointers[0].X != 50 || h.pointers[0].Y != 60 || s.pendingMotion.valid {
+			t.Fatalf("hide barrier events=%v ptrs=%+v pending=%v", h.events, h.pointers, s.pendingMotion.valid)
+		}
+
+		h.pointers, h.events = nil, nil
+		s.pointerEvent(2, []uintptr{4, 70 * 256, 80 * 256})
+		w.Close()
+		if !slices.Equal(h.events, []string{"pointer:move", "closed"}) || h.pointers[0].X != 70 || h.pointers[0].Y != 80 || s.pendingMotion.valid {
+			t.Fatalf("close barrier events=%v ptrs=%+v pending=%v", h.events, h.pointers, s.pendingMotion.valid)
+		}
+
+		// Already-closed window passed to windowClosed discards pending motion and never leaks to the next window.
+		p2, a, ha, s2, _ := newMotionTestHarness(9)
+		hb := &motionOrderRecorder{region: platform.WindowRegionClient}
+		b := &window{p: p2, handler: hb, surface: 6}
+		p2.windows[b.surface] = b
+		s2.pointerEvent(0, []uintptr{1, a.surface, 1 * 256, 1 * 256})
+		ha.pointers = nil
+		s2.pointerEvent(2, []uintptr{2, 42 * 256, 43 * 256})
+		a.closed = true
+		p2.input.windowClosed(a)
+		s2.pointerEvent(0, []uintptr{3, b.surface, 5 * 256, 6 * 256})
+		if len(ha.pointers) != 0 || len(hb.pointers) != 1 || hb.pointers[0].X != 5 || hb.pointers[0].Y != 6 || s2.pendingMotion.valid {
+			t.Fatalf("closed window leaked motion: a=%+v b=%+v pending=%v", ha.pointers, hb.pointers, s2.pendingMotion.valid)
+		}
+
+		// skipNative close drops pending motion without calling handler callbacks.
+		p3, w3, h3, s3, _ := newMotionTestHarness(9)
+		s3.pointerEvent(0, []uintptr{1, w3.surface, 1 * 256, 1 * 256})
+		h3.pointers = nil
+		s3.pointerEvent(2, []uintptr{2, 88 * 256, 99 * 256})
+		p3.input.close(true)
+		if len(h3.pointers) != 0 || s3.pendingMotion.valid {
+			t.Fatalf("skipNative close dispatched pending motion: ptrs=%+v pending=%v", h3.pointers, s3.pendingMotion.valid)
+		}
+	})
+}
+
+func TestPointerMotionCrossWindowAndReenter(t *testing.T) {
+	p, a, ha, s, _ := newMotionTestHarness(9)
+	hb := &motionOrderRecorder{region: platform.WindowRegionClient}
+	b := &window{p: p, handler: hb, surface: 6}
+	p.windows[b.surface] = b
+
+	s.pointerEvent(0, []uintptr{1, a.surface, 1 * 256, 1 * 256})
+	s.pointerEvent(2, []uintptr{2, 10 * 256, 10 * 256})
+	s.pointerEvent(2, []uintptr{3, 20 * 256, 20 * 256})
+	s.pointerEvent(0, []uintptr{4, b.surface, 5 * 256, 5 * 256})
+	s.pointerEvent(2, []uintptr{5, 30 * 256, 30 * 256})
+	s.pointerEvent(5, nil)
+
+	if len(ha.pointers) != 3 || ha.pointers[0].X != 1 || ha.pointers[1].Phase != platform.PointerMove || ha.pointers[1].X != 20 || ha.pointers[2].Phase != platform.PointerLeave || ha.pointers[2].X != 20 {
+		t.Fatalf("window A pointers = %+v", ha.pointers)
+	}
+	if len(hb.pointers) != 2 || hb.pointers[0].X != 5 || hb.pointers[1].X != 30 {
+		t.Fatalf("window B pointers = %+v", hb.pointers)
+	}
+
+	// Re-entering the same window flushes pending motion before positioning at the new enter coordinates.
+	hb.pointers = nil
+	s.pointerEvent(2, []uintptr{6, 60 * 256, 60 * 256})
+	s.pointerEvent(0, []uintptr{7, b.surface, 7 * 256, 8 * 256})
+	if len(hb.pointers) != 2 || hb.pointers[0].X != 60 || hb.pointers[1].X != 7 || hb.pointers[1].Y != 8 {
+		t.Fatalf("reenter pointers = %+v", hb.pointers)
+	}
+}
+
+func TestPointerMotionCaptionGrabsAndDirectGrab(t *testing.T) {
+	t.Run("caption_grab_coalesces_owner_and_suppresses_other_seat", func(t *testing.T) {
+		p, w, h, s1, _ := newMotionTestHarness(9)
+		h.region = platform.WindowRegionMove
+		s2 := &inputSeat{input: p.input, proxy: 8, pointer: 4, version: 9}
+		p.input.seats[2] = s2
+
+		s1.pointerEvent(0, []uintptr{1, w.surface, 10 * 256, 10 * 256})
+		s1.pointerEvent(3, []uintptr{2, 20, 0x110, 1})
+		if p.input.captionGrabs[w] != s1 {
+			t.Fatalf("captionGrabs owner = %v, want s1", p.input.captionGrabs[w])
+		}
+		s2.pointerEvent(0, []uintptr{3, w.surface, 50 * 256, 50 * 256})
+		h.pointers = nil
+
+		s2.pointerEvent(2, []uintptr{21, 60 * 256, 60 * 256})
+		s2.pointerEvent(5, nil)
+		if len(h.pointers) != 0 {
+			t.Fatalf("other seat broke through caption grab: %+v", h.pointers)
+		}
+
+		s1.pointerEvent(2, []uintptr{22, 15 * 256, 15 * 256})
+		s1.pointerEvent(2, []uintptr{23, 25 * 256, 35 * 256})
+		s1.pointerEvent(3, []uintptr{4, 30, 0x110, 0})
+		if len(h.pointers) != 2 || h.pointers[0].Phase != platform.PointerMove || h.pointers[0].X != 25 || h.pointers[0].Y != 35 ||
+			h.pointers[1].Phase != platform.PointerUp || h.pointers[1].X != 25 || p.input.captionGrabs[w] != nil {
+			t.Fatalf("owner release ptrs=%+v grab=%v", h.pointers, p.input.captionGrabs[w])
+		}
+	})
+
+	t.Run("direct_grab_flushes_suppressed_motion_before_release", func(t *testing.T) {
+		p, w, h, s, _ := newMotionTestHarness(9)
+		s.pointerEvent(0, []uintptr{1, w.surface, 5 * 256, 5 * 256})
+		h.pointers = nil
+
+		emitted := false
+		p.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				s.pointerEvent(2, []uintptr{1, 15 * 256, 15 * 256})
+				s.touchEvent(0, []uintptr{2, 2, w.surface, 7, 20 * 256, 20 * 256})
+				s.pointerEvent(2, []uintptr{3, 100 * 256, 100 * 256})
+				s.touchEvent(1, []uintptr{4, 4, 7})
+			}
+			return 4
+		}
+		p.dispatchBatch(0)
+
+		if len(h.pointers) != 4 ||
+			h.pointers[0].Type != platform.PointerMouse || h.pointers[0].Phase != platform.PointerMove || h.pointers[0].X != 15 ||
+			h.pointers[1].Type != platform.PointerTouch || h.pointers[1].Phase != platform.PointerDown ||
+			h.pointers[2].Type != platform.PointerTouch || h.pointers[2].Phase != platform.PointerUp ||
+			h.pointers[3].Type != platform.PointerTouch || h.pointers[3].Phase != platform.PointerLeave {
+			t.Fatalf("directGrab leaked or misordered motion: %+v", h.pointers)
+		}
+		if s.xPos != 100 || s.yPos != 100 {
+			t.Fatalf("suppressed motion did not update seat coords before directUp: (%v,%v)", s.xPos, s.yPos)
+		}
+	})
+}

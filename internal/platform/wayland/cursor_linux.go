@@ -139,8 +139,14 @@ var loadCursorLibrary = sync.OnceValues(func() (*cursorLibrary, error) {
 })
 
 func (w *window) SetCursor(cursor platform.Cursor) {
+	if !w.closed && w.p != nil && w.p.input != nil {
+		w.p.input.flushWindowMotion(w, false)
+		if w.closed || w.p.ffiTripped() {
+			return
+		}
+	}
 	w.cursor = cursor
-	if w.closed {
+	if w.closed || w.p == nil || w.p.input == nil {
 		return
 	}
 	for _, s := range w.p.input.seats {

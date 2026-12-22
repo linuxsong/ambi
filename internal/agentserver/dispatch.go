@@ -351,11 +351,12 @@ func (sess *session) handleAct(req agent.Request) {
 	}
 	valStr, valIsStr := parseRawJSONString(p.Value)
 	op := agentOperation{window: p.Window, target: p.Target, name: p.Op, rev: p.Rev, arg: p.Value}
-	sess.once(req, p.RequestID, op, func(w corebridge.AgentWindow) corebridge.AgentExecResult {
+	preAuth := func(w corebridge.AgentWindow) *agent.Error {
 		_, hiddenMax := sess.server.runtime.AgentCapabilities()
-		if e := sess.requireOn(w, corebridge.AgentCapInteract, hiddenMax); e != nil {
-			return corebridge.AgentExecResult{Err: &corebridge.AgentError{Code: e.Code, Message: e.Message}}
-		}
+		return sess.requireOn(w, corebridge.AgentCapInteract, hiddenMax)
+	}
+	sess.once(req, p.RequestID, op, preAuth, func(w corebridge.AgentWindow) corebridge.AgentExecResult {
+		_, hiddenMax := sess.server.runtime.AgentCapabilities()
 		return w.Act(corebridge.AgentActRequest{
 			Rev:           p.Rev,
 			Target:        p.Target,
@@ -375,13 +376,16 @@ func (sess *session) handleInvoke(req agent.Request) {
 		return
 	}
 	op := agentOperation{window: p.Window, target: p.Target, name: p.Action, arg: p.Arg}
-	sess.once(req, p.RequestID, op, func(w corebridge.AgentWindow) corebridge.AgentExecResult {
-		_, hiddenMax := sess.server.runtime.AgentCapabilities()
-		if meta, ok := sess.server.runtime.AgentLookupAction(p.Action); ok {
-			if e := sess.requireOn(w, meta.Capability, hiddenMax); e != nil {
-				return corebridge.AgentExecResult{Err: &corebridge.AgentError{Code: e.Code, Message: e.Message}}
-			}
+	preAuth := func(w corebridge.AgentWindow) *agent.Error {
+		meta, ok := sess.server.runtime.AgentLookupAction(p.Action)
+		if !ok {
+			return nil
 		}
+		_, hiddenMax := sess.server.runtime.AgentCapabilities()
+		return sess.requireOn(w, meta.Capability, hiddenMax)
+	}
+	sess.once(req, p.RequestID, op, preAuth, func(w corebridge.AgentWindow) corebridge.AgentExecResult {
+		_, hiddenMax := sess.server.runtime.AgentCapabilities()
 		return w.Invoke(corebridge.AgentInvokeRequest{
 			Action:       p.Action,
 			Arg:          p.Arg,
@@ -433,6 +437,7 @@ func (sess *session) once(
 	req agent.Request,
 	requestID string,
 	operation agentOperation,
+	preAuth func(w corebridge.AgentWindow) *agent.Error,
 	execFn func(w corebridge.AgentWindow) corebridge.AgentExecResult,
 	noWindow func() corebridge.AgentExecResult,
 ) {
@@ -465,6 +470,13 @@ func (sess *session) once(
 	if !windowPresented(w) {
 		record(agent.Response{ID: req.ID, Error: &agent.Error{Code: agent.ErrNotFound, Message: "no presented window"}}, false)
 		return
+	}
+	// Check authorization before BusyForAgent so denied callers never receive a transient busy failure.
+	if preAuth != nil {
+		if e := preAuth(w); e != nil {
+			record(agent.Response{ID: req.ID, Error: e}, false)
+			return
+		}
 	}
 	if w.WaitState().BusyForAgent {
 		// Transient busy rejections never enter the replay cache (WO12-R10-P0-07).

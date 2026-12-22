@@ -36,21 +36,23 @@ func WithActTimeout(d time.Duration) Option {
 type Server struct {
 	app        corebridge.AppHandle
 	runtime    corebridge.AgentRuntime
-	detachHook func()
 	actTimeout time.Duration
 
 	mu               sync.Mutex
 	stopped          bool
 	starting         bool
+	startDone        chan struct{}
 	transportStarted bool
 	sessions         map[*session]struct{}
 	listener         net.Listener
+	detachHook       func()
 
 	// waiters is accessed exclusively on the UI thread, keyed by window InstanceID.
 	waiters map[uint64]*windowWaiters
 
-	closeOnce sync.Once
-	closeErr  error
+	shutdownOnce sync.Once
+	shutdownDone chan struct{}
+	closeErr     error
 }
 
 // Attach binds a new Server to app and registers its lifecycle hook.
@@ -65,9 +67,10 @@ func Attach(app corebridge.AppHandle, opts ...Option) (*Server, error) {
 		return nil, errors.New("agentserver: app handle does not implement AgentRuntime")
 	}
 	s := &Server{
-		app:        app,
-		runtime:    rt,
-		actTimeout: defaultActTimeout,
+		app:          app,
+		runtime:      rt,
+		actTimeout:   defaultActTimeout,
+		shutdownDone: make(chan struct{}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -91,15 +94,21 @@ func Attach(app corebridge.AppHandle, opts ...Option) (*Server, error) {
 	return s, nil
 }
 
-// Close immediately closes the listener, detaches the app hook, and tears down
-// all active sessions without touching UI-thread-only session fields.
-func (s *Server) Close() error {
-	s.closeOnce.Do(func() {
+func (s *Server) shutdownResources(waitForStart bool) error {
+	s.mu.Lock()
+	s.stopped = true
+	sd := s.startDone
+	s.mu.Unlock()
+
+	if waitForStart && sd != nil {
+		<-sd
+	}
+
+	s.shutdownOnce.Do(func() {
+		defer close(s.shutdownDone)
 		s.mu.Lock()
-		s.stopped = true
 		ln := s.listener
 		s.listener = nil
-		sessions := s.takeSessionsLocked()
 		detach := s.detachHook
 		s.detachHook = nil
 		s.mu.Unlock()
@@ -113,14 +122,23 @@ func (s *Server) Close() error {
 		if detach != nil {
 			detach()
 		}
-		for _, sess := range sessions {
-			if sess.closeFn != nil {
-				sess.closeFn()
-			}
-		}
 		s.closeErr = errors.Join(errs...)
 	})
+	<-s.shutdownDone
 	return s.closeErr
+}
+
+// Close immediately closes the listener (waiting for any in-flight Start call),
+// detaches the app hook, and tears down all active sessions without touching
+// UI-thread-only session fields.
+func (s *Server) Close() error {
+	err := s.shutdownResources(true)
+	for _, sess := range s.snapshotSessions() {
+		if sess.closeFn != nil {
+			sess.closeFn()
+		}
+	}
+	return err
 }
 
 // OnWindowAdded implements corebridge.AgentHook. Waiters are lazily allocated
@@ -166,25 +184,12 @@ func (s *Server) OnResolveWaiters(window any) {
 }
 
 // OnAppClosing implements corebridge.AgentHook on the UI thread. It closes the
-// listener and gracefully drains sessions, deferring sessions currently inside
-// handle() by 100ms until their handler returns.
+// listener, gracefully drains active sessions (deferring sessions currently
+// inside handle() by 100ms), and sweeps stale waiters belonging to idle or
+// detached sessions without hiding live sessions from concurrent Close().
 func (s *Server) OnAppClosing() {
-	s.mu.Lock()
-	s.stopped = true
-	ln := s.listener
-	s.listener = nil
-	sessions := s.takeSessionsLocked()
-	detach := s.detachHook
-	s.detachHook = nil
-	s.mu.Unlock()
-
-	if ln != nil {
-		_ = ln.Close()
-	}
-	if detach != nil {
-		detach()
-	}
-	for _, sess := range sessions {
+	_ = s.shutdownResources(false)
+	for _, sess := range s.snapshotSessions() {
 		if sess.inHandle > 0 {
 			sess.drainTimeout = defaultDrainTimeout
 			continue
@@ -195,6 +200,23 @@ func (s *Server) OnAppClosing() {
 			sess.closeFn()
 		}
 		sess.closeUI()
+	}
+	s.sweepIdleWaiters()
+}
+
+func (s *Server) sweepIdleWaiters() {
+	for id, ws := range s.waiters {
+		keep := ws.waiters[:0]
+		for _, wt := range ws.waiters {
+			if wt.session == nil || wt.session.inHandle == 0 {
+				wt.stopResolved()
+				continue
+			}
+			keep = append(keep, wt)
+		}
+		clear(ws.waiters[len(keep):])
+		ws.waiters = keep
+		s.pruneWindowWaiters(id, ws)
 	}
 }
 
@@ -217,7 +239,9 @@ func (s *Server) unregisterSession(sess *session) {
 	s.mu.Unlock()
 }
 
-func (s *Server) takeSessionsLocked() []*session {
+func (s *Server) snapshotSessions() []*session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if len(s.sessions) == 0 {
 		return nil
 	}
@@ -225,7 +249,6 @@ func (s *Server) takeSessionsLocked() []*session {
 	for sess := range s.sessions {
 		sessions = append(sessions, sess)
 	}
-	s.sessions = nil
 	return sessions
 }
 

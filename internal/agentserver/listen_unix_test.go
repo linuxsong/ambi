@@ -77,8 +77,12 @@ func TestAgentUnixSocketPeerCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
-	if !agentPeerAllowed(conn) {
-		t.Fatal("rejected a same-user Unix peer")
+	if peerCredSupported {
+		if !agentPeerAllowed(conn) {
+			t.Fatal("rejected a same-user Unix peer")
+		}
+	} else if agentPeerAllowed(conn) {
+		t.Fatal("accepted peer when peer credentials are unsupported")
 	}
 	if err := verifyPeerUID(conn.(*net.UnixConn), os.Getuid()+1); err == nil {
 		t.Fatal("accepted a mismatched peer UID")
@@ -93,7 +97,11 @@ func TestAgentUnixSocketPeerCredentials(t *testing.T) {
 
 func TestAgentUnixSocketEndToEnd(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp("/tmp", "as-") //nolint:usetesting // t.TempDir() can exceed macOS sun_path limit
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +119,14 @@ func TestAgentUnixSocketEndToEnd(t *testing.T) {
 	}
 	defer func() { _ = srv.Close() }()
 
-	if err := srv.Start("unix:" + sockPath); err != nil {
+	err = srv.Start("unix:" + sockPath)
+	if !peerCredSupported {
+		if err == nil || !strings.Contains(err.Error(), "unsupported") {
+			t.Fatalf("expected unsupported peercred error, got %v", err)
+		}
+		return
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Stat(sockPath)
@@ -145,10 +160,34 @@ func TestAgentUnixSocketEndToEnd(t *testing.T) {
 	if obs.Window != "main" || obs.Tree == nil {
 		t.Fatalf("unexpected observe over unix socket: %+v", obs)
 	}
+
+	// Private-dir listener must not unlink a replacement file on Close.
+	privReplace := filepath.Join(dir, "priv-replace.sock")
+	pln, err := listenAgentSocket(privReplace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(privReplace); err != nil {
+		_ = pln.Close()
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(privReplace, []byte("keep-priv"), 0o600); err != nil {
+		_ = pln.Close()
+		t.Fatal(err)
+	}
+	if err := pln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(privReplace); err != nil || string(data) != "keep-priv" {
+		t.Fatalf("private-dir Close disturbed replacement file: %q, %v", data, err)
+	}
 }
 
 func TestAgentUnixSocketSharedDirAndConcurrentStart(t *testing.T) {
 	t.Parallel()
+	if !peerCredSupported {
+		t.Skip("peer credentials unsupported on this unix target")
+	}
 	dir, err := os.MkdirTemp("/tmp", "as-") //nolint:usetesting // t.TempDir() exceeds macOS sun_path limit with nested private socket subdir
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +197,20 @@ func TestAgentUnixSocketSharedDirAndConcurrentStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	if isOwnerPrivateDir(dir) {
-		t.Fatal("expected 0755 directory to take shared tmpDir+rename path")
+		t.Fatal("expected 0755 directory to take shared tmpDir+link path")
+	}
+
+	// World-writable directory without sticky bit must be rejected.
+	unsafeDir := filepath.Join(dir, "unsafe")
+	if err := os.Mkdir(unsafeDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unsafeDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if ln, err := listenAgentSocket(filepath.Join(unsafeDir, "u.sock")); err == nil {
+		_ = ln.Close()
+		t.Fatal("accepted non-sticky world-writable directory")
 	}
 
 	// Normal shared-dir bind: Addr() returns final path, mode is 0600, Close unlinks.
@@ -188,6 +240,19 @@ func TestAgentUnixSocketSharedDirAndConcurrentStart(t *testing.T) {
 		t.Fatalf("expected socket unlinked on Close, got %v", err)
 	}
 
+	// os.Link must never overwrite an existing regular file.
+	existing := filepath.Join(dir, "existing")
+	if err := os.WriteFile(existing, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ln, err := listenViaPrivateTempDir(dir, existing); err == nil {
+		_ = ln.Close()
+		t.Fatal("listenViaPrivateTempDir overwrote an existing regular file")
+	}
+	if data, err := os.ReadFile(existing); err != nil || string(data) != "untouched" {
+		t.Fatalf("existing regular file mutated: %q, %v", data, err)
+	}
+
 	// Replacing path before Close must not delete the replacement file.
 	replacePath := filepath.Join(dir, "r.sock")
 	ln2, err := listenAgentSocket(replacePath)
@@ -209,24 +274,33 @@ func TestAgentUnixSocketSharedDirAndConcurrentStart(t *testing.T) {
 		t.Fatalf("Close disturbed replacement file: %q, %v", data, err)
 	}
 
-	// Concurrent Start calls: exactly one succeeds.
-	app := newMockApp(false)
-	defer app.stop()
-	srv, err := Attach(app)
+	// Two independent Server instances racing on the same socket path: exactly one wins
+	// and remains dialable.
+	app1, app2 := newMockApp(false), newMockApp(false)
+	defer app1.stop()
+	defer app2.stop()
+	app1.windows = []*mockWindow{newMockWindow(1, "w1")}
+	app2.windows = []*mockWindow{newMockWindow(2, "w2")}
+	srv1, err := Attach(app1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = srv.Close() }()
+	defer func() { _ = srv1.Close() }()
+	srv2, err := Attach(app2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv2.Close() }()
 	racePath := filepath.Join(dir, "c.sock")
 	var (
 		wg  sync.WaitGroup
 		okN atomic.Int32
 	)
 	start := make(chan struct{})
-	for range 2 {
+	for _, s := range []*Server{srv1, srv2} {
 		wg.Go(func() {
 			<-start
-			if err := srv.Start("unix:" + racePath); err == nil {
+			if err := s.Start("unix:" + racePath); err == nil {
 				okN.Add(1)
 			}
 		})
@@ -234,6 +308,36 @@ func TestAgentUnixSocketSharedDirAndConcurrentStart(t *testing.T) {
 	close(start)
 	wg.Wait()
 	if okN.Load() != 1 {
-		t.Fatalf("concurrent Start succeeded %d times, want 1", okN.Load())
+		t.Fatalf("two-server concurrent Start succeeded %d times, want 1", okN.Load())
+	}
+	c, err := net.Dial("unix", racePath)
+	if err != nil {
+		t.Fatalf("winning listener not dialable: %v", err)
+	}
+	_ = c.Close()
+
+	// Single-server concurrent Start calls: exactly one succeeds.
+	app3 := newMockApp(false)
+	defer app3.stop()
+	srv3, err := Attach(app3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv3.Close() }()
+	singlePath := filepath.Join(dir, "one.sock")
+	okN.Store(0)
+	start2 := make(chan struct{})
+	for range 2 {
+		wg.Go(func() {
+			<-start2
+			if err := srv3.Start("unix:" + singlePath); err == nil {
+				okN.Add(1)
+			}
+		})
+	}
+	close(start2)
+	wg.Wait()
+	if okN.Load() != 1 {
+		t.Fatalf("single-server concurrent Start succeeded %d times, want 1", okN.Load())
 	}
 }

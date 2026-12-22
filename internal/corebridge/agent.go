@@ -48,6 +48,8 @@ type AgentWindowInfo struct {
 // AgentWindowWaitState reports window presentation and scheduling state needed
 // to settle agent waiters and detect failed frame commits. Gen and PresentedGen
 // are separated so callers can detect Gen >= nextGen && PresentedGen < nextGen.
+// Gen, PresentedGen, and HasPresented must retain their last historical values
+// after Closed becomes true (never reset to zero).
 type AgentWindowWaitState struct {
 	Closed       bool
 	HasPresented bool

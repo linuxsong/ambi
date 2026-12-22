@@ -230,9 +230,10 @@ func TestFullSevenMethodsAndPermissions(t *testing.T) {
 		t.Fatalf("only-sensitive granted = %v, want [read]", onlySensRes.Granted)
 	}
 
-	// Pre-flight requireOn blocks CapRead from act and blocks hidden windows before flush.
+	// Pre-flight requireOn blocks CapRead from act even while BusyForAgent is true.
 	w1.mu.Lock()
 	flushesBefore := w1.flushes
+	w1.waitState.BusyForAgent = true
 	w1.mu.Unlock()
 	var actCalled atomic.Bool
 	w1.mu.Lock()
@@ -242,8 +243,11 @@ func TestFullSevenMethodsAndPermissions(t *testing.T) {
 	}
 	w1.mu.Unlock()
 	if _, err := cOnlySens.Act(agent.ActParams{Rev: 1, Target: "root/child", Op: agent.OpActivate}); agent.ErrorCode(err) != agent.ErrDenied {
-		t.Fatalf("CapRead act err = %v, want ErrDenied", err)
+		t.Fatalf("CapRead busy act err = %v, want ErrDenied", err)
 	}
+	w1.mu.Lock()
+	w1.waitState.BusyForAgent = false
+	w1.mu.Unlock()
 	if actCalled.Load() || w1.flushes != flushesBefore {
 		t.Fatalf("CapRead act reached handler or flushed: called=%v flushes=%d->%d", actCalled.Load(), flushesBefore, w1.flushes)
 	}
@@ -363,14 +367,6 @@ func TestFullSevenMethodsAndPermissions(t *testing.T) {
 		t.Fatalf("screenshot after flush drop presented: %v", err)
 	}
 
-	// Observe returning nil Tree defensively returns ErrNotFound.
-	w1.mu.Lock()
-	w1.flushFn = nil
-	w1.info.HasPresented = true
-	w1.observeFn = func(bool) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
-		return corebridge.AgentObserveSnapshot{}, nil
-	}
-	w1.mu.Unlock()
 	// Observe returning nil Tree defensively returns ErrNotFound.
 	w1.mu.Lock()
 	w1.flushFn = nil
@@ -1445,24 +1441,47 @@ func TestLimitsAndSlowPaths(t *testing.T) {
 		}
 		_ = cr.Close()
 
-		// OnAppClosing immediately drains idle sessions (inHandle == 0).
+		// OnAppClosing sweeps stale waiters with inHandle==0 and coordinates cleanly with concurrent Close().
 		appIdle := newMockApp(false)
 		defer appIdle.stop()
 		srvIdle, err := Attach(appIdle)
 		if err != nil {
 			t.Fatal(err)
 		}
+		idleTimer := time.AfterFunc(time.Minute, func() {})
 		doneClose := make(chan struct{})
 		appIdle.Post(func() {
+			ws := srvIdle.ensureWindowWaiters(7)
+			ws.waiters = append(ws.waiters, &waiter{timer: idleTimer, done: func(uint64, bool) {}})
 			srvIdle.OnAppClosing()
+			if len(srvIdle.waiters) != 0 {
+				t.Errorf("expected stale waiters swept on OnAppClosing, got %d", len(srvIdle.waiters))
+			}
 			close(doneClose)
 		})
+		var wgClose sync.WaitGroup
+		wgClose.Go(func() { _ = srvIdle.Close() })
 		<-doneClose
+		wgClose.Wait()
 		if err := srvIdle.Start("unix:/tmp/after-close.sock"); err == nil {
 			t.Fatal("Start after OnAppClosing succeeded")
 		}
 		if err := srvIdle.Start("stdio"); err == nil {
 			t.Fatal("Start(stdio) after OnAppClosing succeeded")
+		}
+
+		// acceptLoop retries temporary timeout errors and always closes ln on exit.
+		appFlaky := newMockApp(false)
+		defer appFlaky.stop()
+		srvFlaky, err := Attach(appFlaky)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = srvFlaky.Close() }()
+		flaky := &flakyListener{failTimeoutCount: 2, finalErr: errors.New("fatal accept")}
+		srvFlaky.acceptLoop(flaky)
+		if flaky.acceptCalls.Load() != 3 || flaky.closeCalls.Load() != 1 {
+			t.Fatalf("acceptLoop calls=%d close=%d, want 3/1", flaky.acceptCalls.Load(), flaky.closeCalls.Load())
 		}
 	})
 
@@ -1492,3 +1511,31 @@ func (c *countingReadWriteCloser) Close() error {
 	c.closes.Add(1)
 	return nil
 }
+
+type timeoutNetError struct{}
+
+func (timeoutNetError) Error() string   { return "temporary timeout" }
+func (timeoutNetError) Timeout() bool   { return true }
+func (timeoutNetError) Temporary() bool { return true }
+
+type flakyListener struct {
+	failTimeoutCount int32
+	finalErr         error
+	acceptCalls      atomic.Int32
+	closeCalls       atomic.Int32
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	n := l.acceptCalls.Add(1)
+	if n <= l.failTimeoutCount {
+		return nil, timeoutNetError{}
+	}
+	return nil, l.finalErr
+}
+
+func (l *flakyListener) Close() error {
+	l.closeCalls.Add(1)
+	return nil
+}
+
+func (l *flakyListener) Addr() net.Addr { return &net.UnixAddr{Name: "flaky", Net: "unix"} }

@@ -61,13 +61,17 @@ func (s *Server) listen(path string) error {
 		s.mu.Unlock()
 		return errors.New("agentserver: transport already started")
 	}
+	startDone := make(chan struct{})
 	s.starting = true
+	s.startDone = startDone
 	s.mu.Unlock()
 
 	ln, err := listenAgentSocket(path)
 
 	s.mu.Lock()
 	s.starting = false
+	s.startDone = nil
+	close(startDone)
 	if err != nil {
 		s.mu.Unlock()
 		return err
@@ -92,6 +96,14 @@ func (s *Server) isStopped() bool {
 	return stopped
 }
 
+func isRetryableAcceptError(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	return isRetryableAcceptErrno(err)
+}
+
 func (s *Server) acceptLoop(ln net.Listener) {
 	defer func() {
 		s.mu.Lock()
@@ -99,13 +111,13 @@ func (s *Server) acceptLoop(ln net.Listener) {
 			s.listener = nil
 		}
 		s.mu.Unlock()
+		_ = ln.Close()
 	}()
 	retries := 0
 	for {
 		c, err := ln.Accept()
 		if err != nil {
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() && !s.isStopped() && retries < maxAcceptRetries {
+			if isRetryableAcceptError(err) && !s.isStopped() && retries < maxAcceptRetries {
 				retries++
 				time.Sleep(acceptRetryBackoff)
 				continue

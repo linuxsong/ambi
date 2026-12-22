@@ -21,11 +21,11 @@ const (
 )
 
 func (w *window) canMaximize() bool {
-	return w.resizable && w.kind != platform.WindowKindDialog && w.kind != platform.WindowKindUtility && !w.usesNativeSheet()
+	return w.resizable && w.kind != platform.WindowKindDialog && w.kind != platform.WindowKindUtility && !w.actsAsNativeSheet()
 }
 
 func (w *window) canFullScreen() bool {
-	return w.resizable && w.kind != platform.WindowKindDialog && w.kind != platform.WindowKindUtility && !w.usesNativeSheet()
+	return w.resizable && w.kind != platform.WindowKindDialog && w.kind != platform.WindowKindUtility && !w.actsAsNativeSheet()
 }
 
 func (w *window) isFullScreenTransition() bool {
@@ -286,7 +286,7 @@ func (w *window) State() platform.WindowState {
 // SetMaximized implements platform.GeometryWindow.
 func (w *window) SetMaximized(maximized bool) {
 	assertMain("Window.SetMaximized")
-	if !w.live() || w.panel != nil || w.hidden || w.modalBlocked || w.usesNativeSheet() || sendBool(w.nsWindow, "isMiniaturized") {
+	if !w.live() || w.panel != nil || w.hidden || w.modalBlocked || w.actsAsNativeSheet() || sendBool(w.nsWindow, "isMiniaturized") {
 		return
 	}
 	switch w.phase {
@@ -316,7 +316,7 @@ func (w *window) SetMaximized(maximized bool) {
 // SetFullScreen implements platform.GeometryWindow.
 func (w *window) SetFullScreen(fullScreen bool) {
 	assertMain("Window.SetFullScreen")
-	if !w.live() || w.panel != nil || w.hidden || (fullScreen && w.modalBlocked) || w.usesNativeSheet() || sendBool(w.nsWindow, "isMiniaturized") {
+	if !w.live() || w.panel != nil || w.hidden || (fullScreen && w.modalBlocked) || w.actsAsNativeSheet() || sendBool(w.nsWindow, "isMiniaturized") {
 		if w.live() && w.panel == nil && !w.hidden && !w.isFullScreenTransition() {
 			if w.phase == phaseIdle && w.pendingAction == pendingEnterFullScreen {
 				w.pendingAction = pendingNone
@@ -716,7 +716,7 @@ func (w *window) normalFrameForPlacement() (nsRect, bool) {
 }
 
 func (w *window) refreshPlacement() {
-	if w.hidden || w.phase == phaseInitializing {
+	if w.hidden || w.phase == phaseInitializing || w.actsAsNativeSheet() {
 		return
 	}
 	normFrame, ok := w.normalFrameForPlacement()
@@ -757,7 +757,7 @@ func (w *window) shouldZoom(newFrame nsRect) bool {
 	if w.closed || w.panel != nil {
 		return true
 	}
-	if w.modalBlocked || w.usesNativeSheet() {
+	if w.modalBlocked || w.actsAsNativeSheet() {
 		return false
 	}
 	switch w.phase {

@@ -87,9 +87,7 @@ type app struct {
 	revealWorkspace func(urls objc.ID)
 	trashWorkspace  func(urls objc.ID, done func(error))
 	showSharePicker func(picker objc.ID, rect nsRect)
-	shareSessions   map[objc.ID]*shareSession // Window.Share sessions keyed by delegate
-	shareLatest     map[*window]uint64        // generation of each window's newest Share
-	shareGen        uint64
+	share           shareState
 	// suppressWorkspacePrompts disables NSWorkspace user prompts/activation in tests.
 	suppressWorkspacePrompts bool
 	renderAbandoned          atomic.Bool
@@ -271,15 +269,22 @@ func (a *app) Run(ready func()) error {
 		return nil
 	}
 	a.running = false
-	if hook := a.shutdownHook; hook != nil {
-		a.shutdownHook = nil
-		hook()
-		if g.Tripped() {
-			return nil
+	var tripped bool
+	withPool(func() {
+		if hook := a.shutdownHook; hook != nil {
+			a.shutdownHook = nil
+			hook()
+			if g.Tripped() {
+				tripped = true
+				return
+			}
 		}
-	}
-	a.shutdown()
-	if g.Tripped() {
+		a.shutdown()
+		if g.Tripped() {
+			tripped = true
+		}
+	})
+	if tripped {
 		return nil
 	}
 	a.flushClipboard()
@@ -459,6 +464,11 @@ func (a *app) shutdown() {
 		a.minimalTeardownOnFatal()
 		return
 	}
+	a.cancelAllShareSessions()
+	if a.ffiTripped() {
+		a.minimalTeardownOnFatal()
+		return
+	}
 	for _, t := range slices.Clone(a.trays) {
 		if t != nil {
 			t.Close()
@@ -506,6 +516,8 @@ func (a *app) shutdown() {
 	a.queue = nil
 	a.mu.Unlock()
 	clear(q)
+	a.share.completionsPosted = false
+	a.drainShareCompletions()
 	if len(a.pendingReleases) > 0 {
 		rels := a.pendingReleases
 		a.pendingReleases = nil
@@ -788,15 +800,18 @@ func (a *app) activeFilePanel(parentID objc.ID) objc.ID {
 	return 0
 }
 
-func (a *app) resolveFilePanelParent(parent platform.Window) (objc.ID, error) {
+func (a *app) resolveFilePanelParent(parent platform.Window) (ownerID, sheetParentID objc.ID, err error) {
 	if parent == nil {
-		return 0, nil
+		return 0, 0, nil
 	}
 	pw, ok := parent.(*window)
 	if !ok || pw == nil || pw.app != a || pw.closed || pw.destroyed || pw.nsWindow == 0 || pw.panel != nil {
-		return 0, errors.New("darwin: invalid or closed parent window")
+		return 0, 0, errors.New("darwin: invalid or closed parent window")
 	}
-	return pw.nsWindow, nil
+	if pw.hidden || pw.isUnattachedOrEndingSheet() {
+		return pw.nsWindow, 0, nil
+	}
+	return pw.nsWindow, pw.nsWindow, nil
 }
 
 func (a *app) cancelFilePanelForWindow(w *window) {
@@ -841,14 +856,14 @@ func (a *app) beginNativeFilePanel(
 		}
 		return
 	}
-	parentID, err := a.resolveFilePanelParent(parent)
+	ownerID, sheetParentID, err := a.resolveFilePanelParent(parent)
 	if err != nil {
 		if onErr != nil {
 			a.Post(func() { onErr(err) })
 		}
 		return
 	}
-	if a.activeFilePanel(parentID) != 0 {
+	if a.activeFilePanel(ownerID) != 0 {
 		if onErr != nil {
 			a.Post(func() { onErr(errFilePanelShown) })
 		}
@@ -867,7 +882,7 @@ func (a *app) beginNativeFilePanel(
 			a.filePanels = make(map[objc.ID]*filePanelSlot)
 		}
 		slot := &filePanelSlot{panel: panel}
-		a.filePanels[parentID] = slot
+		a.filePanels[ownerID] = slot
 
 		var state atomic.Int32 // 0=open, 1=done, 2=canceled
 		var cancelOnce sync.Once
@@ -884,11 +899,11 @@ func (a *app) beginNativeFilePanel(
 				if stopAfter != nil {
 					stopAfter()
 				}
-				if a.filePanels != nil && a.filePanels[parentID] == slot {
-					delete(a.filePanels, parentID)
+				if a.filePanels != nil && a.filePanels[ownerID] == slot {
+					delete(a.filePanels, ownerID)
 					send(panel, "cancel:", objc.ID(0))
-					if parentID != 0 && send(panel, "sheetParent") == parentID {
-						send(parentID, "endSheet:", panel)
+					if sheetParentID != 0 && send(panel, "sheetParent") == sheetParentID {
+						send(sheetParentID, "endSheet:", panel)
 					}
 				}
 				// Defer business callbacks when closing a window so OnClosed runs before any reentrant handler.
@@ -914,16 +929,16 @@ func (a *app) beginNativeFilePanel(
 			if stopAfter != nil {
 				stopAfter()
 			}
-			if a.filePanels != nil && a.filePanels[parentID] == slot {
-				delete(a.filePanels, parentID)
+			if a.filePanels != nil && a.filePanels[ownerID] == slot {
+				delete(a.filePanels, ownerID)
 			}
 			// AppKit may still use the panel after the handler returns;
 			// drop our reference when the current pool drains.
 			send(panel, "autorelease")
-			if parentID != 0 && a.running && !a.shuttingDown {
+			if sheetParentID != 0 && a.running && !a.shuttingDown {
 				a.Post(func() {
 					for _, w := range a.windows {
-						if w != nil && w.nsWindow == parentID && !w.closed && !w.destroyed && !w.hidden && !w.isFullScreenTransition() {
+						if w != nil && w.nsWindow == sheetParentID && !w.closed && !w.destroyed && !w.hidden && !w.isFullScreenTransition() {
 							w.reconcileChildAttachments()
 							break
 						}
@@ -941,8 +956,8 @@ func (a *app) beginNativeFilePanel(
 			}
 		})
 		setWindowAppearance(panel, appearance)
-		if parentID != 0 {
-			send(panel, "beginSheetModalForWindow:completionHandler:", parentID, block)
+		if sheetParentID != 0 {
+			send(panel, "beginSheetModalForWindow:completionHandler:", sheetParentID, block)
 		} else {
 			send(panel, "beginWithCompletionHandler:", block)
 		}

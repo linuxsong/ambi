@@ -703,22 +703,23 @@ func TestGUIDarwinShare(t *testing.T) {
 	}
 
 	type shown struct {
-		picker objc.ID
-		rect   nsRect
+		picker   objc.ID
+		delegate objc.ID
+		rect     nsRect
 	}
 	shows := make(chan shown, 8)
 	results := make(chan error, 8)
 	onMain(t, func() {
-		gui.showSharePicker = func(picker objc.ID, rect nsRect) { shows <- shown{send(picker, "retain"), rect} }
+		// Do not retain picker here: tests must exercise production's sole strong
+		// reference across AppKit delegate unwinding (especially with NSZombieEnabled=YES).
+		gui.showSharePicker = func(picker objc.ID, rect nsRect) {
+			shows <- shown{picker: picker, delegate: send(picker, "delegate"), rect: rect}
+		}
 	})
 	share := func(ctx context.Context, data platform.ShareData) {
 		onMain(t, func() {
 			gui.Share(ctx, w, data, platform.Rect{X: 10, Y: 20, W: 30, H: 40}, func(err error) { results <- err })
 		})
-	}
-	delegateOf := func(picker objc.ID) (d objc.ID) {
-		onMain(t, func() { d = send(picker, "delegate") })
-		return d
 	}
 
 	canceled, cancel := context.WithCancel(context.Background())
@@ -732,46 +733,71 @@ func TestGUIDarwinShare(t *testing.T) {
 		t.Fatalf("stream Share = %v", err)
 	}
 
-	// Dismissing the picker reports ErrCanceled.
+	// Dismissing the picker reports ErrCanceled and defers releasing both picker
+	// and delegate until the top-level safepoint instead of inside the callback stack.
 	share(context.Background(), platform.ShareData{Clipboard: platform.ClipboardData{Text: "dismiss"}})
 	first := <-shows
 	if first.rect != (nsRect{Origin: nsPoint{X: 10, Y: 20}, Size: nsSize{W: 30, H: 40}}) {
 		t.Fatalf("picker rect = %+v", first.rect)
 	}
-	firstDelegate := delegateOf(first.picker)
-	onMain(t, func() { send(firstDelegate, "sharingServicePicker:didChooseSharingService:", first.picker, objc.ID(0)) })
+	var firstDeferred, firstDelCleared bool
+	onMain(t, func() {
+		send(first.delegate, "sharingServicePicker:didChooseSharingService:", first.picker, objc.ID(0))
+		firstDeferred = slices.Contains(gui.pendingReleases, first.picker) && slices.Contains(gui.pendingReleases, first.delegate)
+		firstDelCleared = send(first.picker, "delegate") == 0
+	})
+	if !firstDeferred || !firstDelCleared {
+		t.Fatalf("dismiss callback release/delegate state: deferred=%v delCleared=%v", firstDeferred, firstDelCleared)
+	}
 	if err := <-results; !errors.Is(err, platform.ErrCanceled) {
 		t.Fatalf("dismissed Share = %v", err)
 	}
+	waitFor(t, "dismissed share deferred releases drained", 2*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = len(gui.pendingReleases) == 0 })
+		return ok
+	})
 
-	// Choosing a service waits for the service to report completion.
+	// Choosing a service waits for the service to report completion, and both
+	// picker and service/delegate releases stay deferred past callback return.
 	share(context.Background(), platform.ShareData{Clipboard: platform.ClipboardData{Text: "send"}})
 	second := <-shows
-	d := delegateOf(second.picker)
 	var service objc.ID
+	var pickerDeferred, serviceDeferred bool
 	onMain(t, func() {
 		service = send(send(class("NSObject"), "alloc"), "init")
-		send(d, "sharingServicePicker:didChooseSharingService:", second.picker, service)
+		send(second.delegate, "sharingServicePicker:didChooseSharingService:", second.picker, service)
+		// Drop the test's retain so shareSession holds the sole reference to service.
+		send(service, "release")
+		pickerDeferred = slices.Contains(gui.pendingReleases, second.picker)
 	})
+	if !pickerDeferred {
+		t.Fatal("chosen service did not defer picker release past callback return")
+	}
 	select {
 	case err := <-results:
 		t.Fatalf("Share reported %v before the service finished", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 	onMain(t, func() {
-		send(d, "sharingService:didShareItems:", service, objc.ID(0))
-		send(service, "release")
+		send(second.delegate, "sharingService:didShareItems:", service, objc.ID(0))
+		serviceDeferred = slices.Contains(gui.pendingReleases, service) && slices.Contains(gui.pendingReleases, second.delegate)
 	})
+	if !serviceDeferred {
+		t.Fatal("didShareItems did not defer service/delegate release past callback return")
+	}
 	if err := <-results; err != nil {
 		t.Fatalf("completed Share = %v", err)
 	}
+	waitFor(t, "completed share deferred releases drained", 2*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = len(gui.pendingReleases) == 0 })
+		return ok
+	})
 
 	// A newer Share on the same window cancels the open one, and canceling ctx
 	// ends a visible picker.
 	ctx, cancelShown := context.WithCancel(context.Background())
 	share(ctx, platform.ShareData{Clipboard: platform.ClipboardData{Text: "old"}})
-	old := <-shows
-	defer onMain(t, func() { send(old.picker, "release") })
+	<-shows
 	share(context.Background(), platform.ShareData{Clipboard: platform.ClipboardData{Text: "new"}})
 	newest := <-shows
 	if err := <-results; !errors.Is(err, platform.ErrCanceled) {
@@ -783,19 +809,23 @@ func TestGUIDarwinShare(t *testing.T) {
 		t.Fatalf("canceling a finished Share reported again: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
-	// Closing the window ends the newest session.
-	onMain(t, func() { w.Close() })
+	// Closing the window ends the newest session and clears its delegate before
+	// the deferred release drains.
+	var newestDelCleared bool
+	onMain(t, func() {
+		w.Close()
+		newestDelCleared = slices.Contains(gui.pendingReleases, newest.picker) && send(newest.picker, "delegate") == 0
+	})
+	if !newestDelCleared {
+		t.Fatal("closing window did not clear newest picker delegate before deferred release")
+	}
 	if err := <-results; !errors.Is(err, platform.ErrCanceled) {
 		t.Fatalf("Share after window close = %v", err)
 	}
-	onMain(t, func() {
-		if d := send(newest.picker, "delegate"); d != 0 {
-			t.Errorf("picker keeps delegate %#x after the session ended", d)
-		}
+	waitFor(t, "closed window share deferred releases drained", 2*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = len(gui.pendingReleases) == 0 })
+		return ok
 	})
-	for _, p := range []objc.ID{first.picker, second.picker, newest.picker} {
-		onMain(t, func() { send(p, "release") })
-	}
 }
 
 func TestGUIDarwinShareNewestWins(t *testing.T) {
@@ -818,10 +848,16 @@ func TestGUIDarwinShareNewestWins(t *testing.T) {
 		name string
 		err  error
 	}
-	shows := make(chan objc.ID, 4)
+	type shown struct {
+		picker   objc.ID
+		delegate objc.ID
+	}
+	shows := make(chan shown, 4)
 	results := make(chan result, 4)
 	onMain(t, func() {
-		gui.showSharePicker = func(picker objc.ID, _ nsRect) { shows <- send(picker, "retain") }
+		gui.showSharePicker = func(picker objc.ID, _ nsRect) {
+			shows <- shown{picker: picker, delegate: send(picker, "delegate")}
+		}
 	})
 	share := func(name string, d platform.ClipboardData) {
 		onMain(t, func() {
@@ -829,13 +865,16 @@ func TestGUIDarwinShareNewestWins(t *testing.T) {
 		})
 	}
 
-	// An image share still encoding is superseded by a later text share: it
-	// reports ErrCanceled once encoding ends and is never shown.
+	// An image share still encoding is superseded by a later text share: its
+	// PendingImage is canceled immediately, it reports ErrCanceled once, and it
+	// is never shown.
 	img := newFakeImage()
 	share("image", platform.ClipboardData{Image: img})
 	share("text", platform.ClipboardData{Text: "newer"})
-	picker := <-shows
-	defer onMain(t, func() { send(picker, "release") })
+	shownPicker := <-shows
+	if !img.canceled.Load() {
+		t.Fatal("superseded share did not cancel its PendingImage")
+	}
 	img.finish(testPNG(t))
 	if r := <-results; r.name != "image" || !errors.Is(r.err, platform.ErrCanceled) {
 		t.Fatalf("first result = %+v, want the superseded image share canceled", r)
@@ -847,12 +886,16 @@ func TestGUIDarwinShareNewestWins(t *testing.T) {
 		t.Fatalf("the newest share ended early: %+v", r)
 	case <-time.After(100 * time.Millisecond):
 	}
-	var d objc.ID
-	onMain(t, func() { d = send(picker, "delegate") })
-	onMain(t, func() { send(d, "sharingServicePicker:didChooseSharingService:", picker, objc.ID(0)) })
+	onMain(t, func() {
+		send(shownPicker.delegate, "sharingServicePicker:didChooseSharingService:", shownPicker.picker, objc.ID(0))
+	})
 	if r := <-results; r.name != "text" || !errors.Is(r.err, platform.ErrCanceled) {
 		t.Fatalf("dismissed newest share = %+v", r)
 	}
+	waitFor(t, "newest-wins share deferred releases drained", 2*time.Second, func() (ok bool) {
+		onMain(t, func() { ok = len(gui.pendingReleases) == 0 })
+		return ok
+	})
 }
 
 func TestGUIDarwinSharePickerPresentsAndCancels(t *testing.T) {
@@ -873,7 +916,7 @@ func TestGUIDarwinSharePickerPresentsAndCancels(t *testing.T) {
 	})
 	waitFor(t, "picker session", 2*time.Second, func() bool {
 		n := 0
-		onMain(t, func() { n = len(gui.shareSessions) })
+		onMain(t, func() { n = len(gui.share.sessions) })
 		return n == 1
 	})
 	cancel()
@@ -925,4 +968,465 @@ func TestGUIDarwinShareItems(t *testing.T) {
 	if counts["text+html"] != 1 || counts["html"] != 1 || counts["all"] != 3 || counts["image"] != 1 {
 		t.Fatalf("item counts = %v", counts)
 	}
+}
+
+var (
+	testShareSpyOnce     sync.Once
+	testSharePickerClass objc.Class
+	testShareDelClass    objc.Class
+	testShareCloseCalls  int
+	testShareDeallocs    []objc.ID
+)
+
+func registerTestShareSpies() (objc.Class, objc.Class) {
+	testShareSpyOnce.Do(func() {
+		if err := loadRuntime(); err != nil {
+			panic(err)
+		}
+		var err error
+		testSharePickerClass, err = objc.RegisterClass("AmbiTestSharePickerSpy", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
+			{Cmd: sel("setDelegate:"), Fn: func(objc.ID, objc.SEL, objc.ID) {}},
+			{Cmd: sel("close"), Fn: func(objc.ID, objc.SEL) { testShareCloseCalls++ }},
+			{Cmd: sel("dealloc"), Fn: func(self objc.ID, cmd objc.SEL) {
+				testShareDeallocs = append(testShareDeallocs, self)
+				msgSuperVoid(&objcSuper{receiver: self, class: testSharePickerClass}, cmd)
+			}},
+		})
+		if err != nil {
+			panic(err)
+		}
+		testShareDelClass, err = objc.RegisterClass("AmbiTestShareDelegateSpy", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
+			{Cmd: sel("dealloc"), Fn: func(self objc.ID, cmd objc.SEL) {
+				testShareDeallocs = append(testShareDeallocs, self)
+				msgSuperVoid(&objcSuper{receiver: self, class: testShareDelClass}, cmd)
+			}},
+		})
+		if err != nil {
+			panic(err)
+		}
+	})
+	return testSharePickerClass, testShareDelClass
+}
+
+type reentrantCancelImage struct {
+	*fakeImage
+	onCancel func()
+}
+
+func (r *reentrantCancelImage) Cancel() {
+	r.canceled.Store(true)
+	if r.onCancel != nil {
+		r.onCancel()
+	}
+	r.finish(nil)
+}
+
+func TestDarwinShareDeferredReleaseAndShutdown(t *testing.T) {
+	pickerCls, delCls := registerTestShareSpies()
+	onAnyMain(t, func() {
+		// 1. Running app: sharePickerChose(_, 0) never calls close and defers
+		// releasing picker and delegate until the top-level reclaim safepoint.
+		testShareCloseCalls = 0
+		testShareDeallocs = nil
+		a := &app{running: true, share: shareState{sessions: map[objc.ID]*shareSession{}}}
+		picker := send(send(objc.ID(pickerCls), "alloc"), "init")
+		del := send(send(objc.ID(delCls), "alloc"), "init")
+		var gotErr error
+		s := &shareSession{picker: picker, delegate: del, done: func(err error) { gotErr = err }}
+		a.share.sessions[del] = s
+
+		a.sharePickerChose(del, 0)
+		if testShareCloseCalls != 0 {
+			t.Errorf("sharePickerChose(_, 0) called picker.close %d times, want 0", testShareCloseCalls)
+		}
+		if len(testShareDeallocs) != 0 {
+			t.Errorf("picker/delegate deallocated synchronously inside sharePickerChose: %v", testShareDeallocs)
+		}
+		if !slices.Contains(a.pendingReleases, picker) || !slices.Contains(a.pendingReleases, del) {
+			t.Errorf("pendingReleases missing picker/delegate: %v", a.pendingReleases)
+		}
+		a.drainPostedBatch(func() {})
+		if !errors.Is(gotErr, platform.ErrCanceled) {
+			t.Errorf("dismissed share done err = %v, want ErrCanceled", gotErr)
+		}
+		a.drainReclaimSafepoint()
+		if len(testShareDeallocs) != 2 || len(a.pendingReleases) != 0 {
+			t.Errorf("safepoint did not release picker and delegate: deallocs=%v pending=%v", testShareDeallocs, a.pendingReleases)
+		}
+
+		// 2. Stopped app without run loop: releaseDeferred uses caller autorelease
+		// pool rather than synchronously deallocating inside the callback frame.
+		testShareCloseCalls = 0
+		testShareDeallocs = nil
+		var deallocsBeforePoolDrain int
+		withPool(func() {
+			aStopped := &app{share: shareState{sessions: map[objc.ID]*shareSession{}}}
+			p2 := send(send(objc.ID(pickerCls), "alloc"), "init")
+			d2 := send(send(objc.ID(delCls), "alloc"), "init")
+			svc := send(send(objc.ID(delCls), "alloc"), "init")
+			aStopped.share.sessions[d2] = &shareSession{picker: p2, delegate: d2}
+			aStopped.sharePickerChose(d2, svc)
+			send(svc, "release")
+			if len(testShareDeallocs) != 0 {
+				t.Errorf("picker deallocated inside stopped sharePickerChose: %v", testShareDeallocs)
+			}
+			aStopped.finishShareForDelegate(d2, nil)
+			deallocsBeforePoolDrain = len(testShareDeallocs)
+		})
+		if deallocsBeforePoolDrain != 0 {
+			t.Errorf("objects deallocated synchronously before outer pool drain: %d", deallocsBeforePoolDrain)
+		}
+		if len(testShareDeallocs) != 3 {
+			t.Errorf("outer pool drain released %d objects, want 3", len(testShareDeallocs))
+		}
+
+		// 3. shutdown() cancels active pending requests/sessions and ignores a
+		// stale presentShare closure that fires afterwards.
+		testShareCloseCalls = 0
+		testShareDeallocs = nil
+		aShut := &app{running: true}
+		win := &window{app: aShut, ready: true, view: 1, nsWindow: 1}
+		pShut := send(send(objc.ID(pickerCls), "alloc"), "init")
+		dShut := send(send(objc.ID(delCls), "alloc"), "init")
+		var activeDone, textPendingDone, imgPendingDone []error
+		aShut.share.sessions = map[objc.ID]*shareSession{
+			dShut: {win: win, picker: pShut, delegate: dShut, done: func(err error) { activeDone = append(activeDone, err) }},
+		}
+		aShut.Share(context.Background(), win, platform.ShareData{Clipboard: platform.ClipboardData{Text: "queued"}}, platform.Rect{}, func(err error) {
+			textPendingDone = append(textPendingDone, err)
+		})
+		img := newFakeImage()
+		aShut.Share(context.Background(), win, platform.ShareData{Clipboard: platform.ClipboardData{Image: img}}, platform.Rect{}, func(err error) {
+			imgPendingDone = append(imgPendingDone, err)
+		})
+		imgGen := aShut.share.gen
+		aShut.running = false
+		aShut.shutdown()
+		if !img.canceled.Load() {
+			t.Error("shutdown did not cancel PendingImage for pending share")
+		}
+		if len(textPendingDone) != 1 || !errors.Is(textPendingDone[0], platform.ErrCanceled) {
+			t.Errorf("text pending share after shutdown = %v, want [ErrCanceled]", textPendingDone)
+		}
+		if len(imgPendingDone) != 1 || !errors.Is(imgPendingDone[0], platform.ErrCanceled) {
+			t.Errorf("image pending share after shutdown = %v, want [ErrCanceled]", imgPendingDone)
+		}
+		if len(activeDone) != 1 || !errors.Is(activeDone[0], platform.ErrCanceled) {
+			t.Errorf("superseded active share callback dropped by shutdown = %v, want [ErrCanceled]", activeDone)
+		}
+		// Trigger a real stale presentShare after shutdown; it must be a no-op.
+		aShut.presentShare(context.Background(), win, imgGen, platform.ClipboardData{Image: img}, nil, platform.Rect{}, func(err error) {
+			imgPendingDone = append(imgPendingDone, err)
+		})
+		aShut.drainShareCompletions()
+		if len(imgPendingDone) != 1 {
+			t.Errorf("stale presentShare after shutdown fired duplicate callback: %v", imgPendingDone)
+		}
+
+		// Separate window active session survives until shutdown itself.
+		aShut2 := &app{running: true}
+		win2 := &window{app: aShut2, ready: true, view: 1, nsWindow: 1}
+		pShut2 := send(send(objc.ID(pickerCls), "alloc"), "init")
+		dShut2 := send(send(objc.ID(delCls), "alloc"), "init")
+		var activeOnlyDone []error
+		aShut2.share.sessions = map[objc.ID]*shareSession{
+			dShut2: {win: win2, picker: pShut2, delegate: dShut2, done: func(err error) { activeOnlyDone = append(activeOnlyDone, err) }},
+		}
+		aShut2.running = false
+		aShut2.shutdown()
+		if len(activeOnlyDone) != 1 || !errors.Is(activeOnlyDone[0], platform.ErrCanceled) {
+			t.Errorf("active share session after shutdown = %v, want [ErrCanceled]", activeOnlyDone)
+		}
+		if len(aShut.share.pending) != 0 || len(aShut.share.sessions) != 0 || len(aShut.share.completions) != 0 || len(aShut2.share.sessions) != 0 {
+			t.Errorf("share state not emptied by shutdown: pending=%d s1=%d comp=%d s2=%d",
+				len(aShut.share.pending), len(aShut.share.sessions), len(aShut.share.completions), len(aShut2.share.sessions))
+		}
+
+		// 4. Decided completion results (nil, native error, ErrUnsupported) are
+		// preserved verbatim across shutdown instead of overwritten by ErrCanceled.
+		nativeErr := errors.New("native sharing failed")
+		aPreserve := &app{running: true, share: shareState{sessions: map[objc.ID]*shareSession{}}}
+		winP := &window{app: aPreserve, ready: true, view: 1, nsWindow: 1}
+		pOk := send(send(objc.ID(pickerCls), "alloc"), "init")
+		dOk := send(send(objc.ID(delCls), "alloc"), "init")
+		pErr := send(send(objc.ID(pickerCls), "alloc"), "init")
+		dErr := send(send(objc.ID(delCls), "alloc"), "init")
+		var gotOk, gotNative, gotUnsup []error
+		aPreserve.share.sessions[dOk] = &shareSession{win: winP, picker: pOk, delegate: dOk, done: func(err error) { gotOk = append(gotOk, err) }}
+		aPreserve.share.sessions[dErr] = &shareSession{win: winP, picker: pErr, delegate: dErr, done: func(err error) { gotNative = append(gotNative, err) }}
+		aPreserve.finishShareForDelegate(dOk, nil)
+		aPreserve.finishShareForDelegate(dErr, nativeErr)
+		aPreserve.Share(context.Background(), winP, platform.ShareData{StreamFiles: []platform.ShareStreamFile{{Name: "v"}}}, platform.Rect{}, func(err error) {
+			gotUnsup = append(gotUnsup, err)
+		})
+		aPreserve.running = false
+		aPreserve.shutdown()
+		if len(gotOk) != 1 || gotOk[0] != nil {
+			t.Errorf("shutdown overwrote success result: %v", gotOk)
+		}
+		if len(gotNative) != 1 || !errors.Is(gotNative[0], nativeErr) {
+			t.Errorf("shutdown overwrote native error: %v", gotNative)
+		}
+		if len(gotUnsup) != 1 || !errors.Is(gotUnsup[0], platform.ErrUnsupported) {
+			t.Errorf("shutdown overwrote ErrUnsupported: %v", gotUnsup)
+		}
+
+		// 5. During shutdown, reentrant and retry Share calls are rejected
+		// without enqueuing, invoking done, or looping.
+		aReent := &app{running: true, share: shareState{sessions: map[objc.ID]*shareSession{}}}
+		winR := &window{app: aReent, ready: true, view: 1, nsWindow: 1}
+		pR := send(send(objc.ID(pickerCls), "alloc"), "init")
+		dR := send(send(objc.ID(delCls), "alloc"), "init")
+		var nestedCalls, retryCalls int
+		aReent.share.sessions[dR] = &shareSession{
+			win: winR, picker: pR, delegate: dR,
+			done: func(error) {
+				for range 5 {
+					aReent.Share(context.Background(), winR, platform.ShareData{Clipboard: platform.ClipboardData{Text: "nested"}}, platform.Rect{}, func(error) {
+						nestedCalls++
+					})
+				}
+				retryCalls++
+			},
+		}
+		aReent.running = false
+		aReent.shutdown()
+		if retryCalls != 1 || nestedCalls != 0 || len(aReent.share.completions) != 0 || len(aReent.share.pending) != 0 {
+			t.Errorf("shutdown reentrant Share was not rejected cleanly: retries=%d nested=%d comp=%d pending=%d",
+				retryCalls, nestedCalls, len(aReent.share.completions), len(aReent.share.pending))
+		}
+
+		// 6. PendingImage.Cancel synchronously closing the window reentrantly must
+		// settle done exactly once.
+		aCancelReent := &app{running: true}
+		winCObj := send(send(objc.ID(pickerCls), "alloc"), "init")
+		defer withPool(func() { send(winCObj, "release") })
+		winC := &window{app: aCancelReent, ready: true, view: 1, nsWindow: winCObj, phase: phaseInitializing, panel: &trayPanel{}, h: &darwinLifecycleStubHandler{}}
+		var reentDoneCalls int
+		cbImg := &reentrantCancelImage{
+			fakeImage: newFakeImage(),
+			onCancel:  func() { winC.Close() },
+		}
+		aCancelReent.Share(context.Background(), winC, platform.ShareData{Clipboard: platform.ClipboardData{Image: cbImg}}, platform.Rect{}, func(error) {
+			reentDoneCalls++
+		})
+		aCancelReent.cancelShareSessionsForWindow(winC)
+		aCancelReent.drainPostedBatch(func() {})
+		if !cbImg.canceled.Load() || reentDoneCalls != 1 {
+			t.Errorf("reentrant Cancel close: canceled=%v calls=%d, want (true, 1)", cbImg.canceled.Load(), reentDoneCalls)
+		}
+
+		// 7. A PendingImage shared across two windows is canceled only after the
+		// last active Share referencing it ends via ctxDone -> Post -> main thread.
+		aShared := &app{running: true}
+		wShared1 := &window{app: aShared, ready: true, view: 1, nsWindow: 1}
+		wShared2 := &window{app: aShared, ready: true, view: 1, nsWindow: 2}
+		sharedImg := newFakeImage()
+		ctx1, cancelCtx1 := context.WithCancel(context.Background())
+		var sharedDone1, sharedDone2 int
+		aShared.Share(ctx1, wShared1, platform.ShareData{Clipboard: platform.ClipboardData{Image: sharedImg}}, platform.Rect{}, func(error) {
+			sharedDone1++
+		})
+		aShared.Share(context.Background(), wShared2, platform.ShareData{Clipboard: platform.ClipboardData{Image: sharedImg}}, platform.Rect{}, func(error) {
+			sharedDone2++
+		})
+		cancelCtx1()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			aShared.mu.Lock()
+			qLen := len(aShared.queue)
+			aShared.mu.Unlock()
+			if qLen > 0 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		aShared.mu.Lock()
+		qLen := len(aShared.queue)
+		aShared.mu.Unlock()
+		if qLen == 0 {
+			t.Error("ctxDone goroutine did not post cancelPendingShare")
+			return
+		}
+		aShared.drainPostedBatch(func() {})
+		if sharedImg.canceled.Load() || sharedDone1 != 0 {
+			t.Errorf("after drain 1: canceled=%v done1=%d, want (false, 0)", sharedImg.canceled.Load(), sharedDone1)
+		}
+		aShared.drainPostedBatch(func() {})
+		if sharedImg.canceled.Load() || sharedDone1 != 1 {
+			t.Errorf("after drain 2: canceled=%v done1=%d, want (false, 1)", sharedImg.canceled.Load(), sharedDone1)
+		}
+		aShared.cancelShareSessionsForWindow(wShared2)
+		aShared.drainPostedBatch(func() {})
+		if !sharedImg.canceled.Load() || sharedDone2 != 1 {
+			t.Errorf("after drain 3: canceled=%v done2=%d, want (true, 1)", sharedImg.canceled.Load(), sharedDone2)
+		}
+		sharedImg.finish(nil)
+
+		// 8. Replacing an active picker inside shutdownHook under the same outer
+		// withPool boundary Run() uses releases all objects cleanly with zero leaks.
+		testShareCloseCalls = 0
+		testShareDeallocs = nil
+		aHook := &app{running: false, share: shareState{sessions: map[objc.ID]*shareSession{}}}
+		pHook := send(send(objc.ID(pickerCls), "alloc"), "init")
+		dHook := send(send(objc.ID(delCls), "alloc"), "init")
+		aHook.share.sessions[dHook] = &shareSession{picker: pHook, delegate: dHook}
+		withPool(func() {
+			aHook.finishShareForDelegate(dHook, nil)
+			aHook.shutdown()
+		})
+		if len(testShareDeallocs) != 2 || len(aHook.pendingReleases) != 0 {
+			t.Errorf("shutdownHook pool did not release picker/delegate: deallocs=%v pending=%v", testShareDeallocs, aHook.pendingReleases)
+		}
+	})
+}
+
+var testShareCloseHook func()
+
+func TestDarwinShareEdgeContracts(t *testing.T) {
+	pickerCls, delCls := registerTestShareSpies()
+	_ = pickerCls
+	var closeHookClass objc.Class
+	var err error
+	closeHookClass = objc.GetClass("AmbiTestShareCloseHookPicker")
+	if closeHookClass == 0 {
+		closeHookClass, err = objc.RegisterClass("AmbiTestShareCloseHookPicker", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
+			{Cmd: sel("setDelegate:"), Fn: func(objc.ID, objc.SEL, objc.ID) {}},
+			{Cmd: sel("close"), Fn: func(objc.ID, objc.SEL) {
+				if testShareCloseHook != nil {
+					testShareCloseHook()
+				}
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	onAnyMain(t, func() {
+		// 1. Single-batch drain prevents run-loop starvation, and panic preserves
+		// remaining queued completions and re-schedules draining.
+		aBatch := &app{running: true}
+		winB := &window{app: aBatch, ready: true, view: 1, nsWindow: 1}
+		var order []string
+		aBatch.enqueueShareCompletion(func(error) {
+			order = append(order, "first")
+			aBatch.Share(context.Background(), winB, platform.ShareData{StreamFiles: []platform.ShareStreamFile{{Name: "v"}}}, platform.Rect{}, func(error) {
+				order = append(order, "third")
+			})
+		}, nil)
+		aBatch.enqueueShareCompletion(func(error) {
+			order = append(order, "second")
+		}, nil)
+		aBatch.drainShareCompletions()
+		if !slices.Equal(order, []string{"first", "second"}) || len(aBatch.share.completions) != 1 {
+			t.Errorf("single-batch drain = (%v, rem=%d), want ([first second], 1)", order, len(aBatch.share.completions))
+		}
+		aBatch.drainPostedBatch(func() {})
+		if !slices.Equal(order, []string{"first", "second", "third"}) || len(aBatch.share.completions) != 0 {
+			t.Errorf("follow-up drain = (%v, rem=%d), want ([first second third], 0)", order, len(aBatch.share.completions))
+		}
+
+		aPanic := &app{running: true}
+		var afterPanic int
+		aPanic.enqueueShareCompletion(func(error) { panic("boom") }, nil)
+		aPanic.enqueueShareCompletion(func(error) { afterPanic++ }, nil)
+		func() {
+			defer func() { _ = recover() }()
+			aPanic.drainShareCompletions()
+		}()
+		if aPanic.share.draining || aPanic.callbackDepth != 0 || afterPanic != 0 || len(aPanic.share.completions) != 1 {
+			t.Errorf("post-panic drain state: draining=%v depth=%d after=%d rem=%d",
+				aPanic.share.draining, aPanic.callbackDepth, afterPanic, len(aPanic.share.completions))
+		}
+		aPanic.drainPostedBatch(func() {})
+		if afterPanic != 1 || len(aPanic.share.completions) != 0 {
+			t.Errorf("remaining completion after panic not drained: after=%d rem=%d", afterPanic, len(aPanic.share.completions))
+		}
+
+		// 2. img.Cancel() reentrantly starting a new Share on the same window
+		// (including reusing the same PendingImage) must keep the new Share live
+		// and preserve FIFO completion order.
+		aSame := &app{running: true}
+		winS := &window{app: aSame, ready: true, view: 1, nsWindow: 1}
+		var sameOrder []string
+		var imgSame *reentrantCancelImage
+		imgSame = &reentrantCancelImage{
+			fakeImage: newFakeImage(),
+			onCancel: func() {
+				aSame.Share(context.Background(), winS, platform.ShareData{Clipboard: platform.ClipboardData{Image: imgSame}}, platform.Rect{}, func(error) {
+					sameOrder = append(sameOrder, "new-same-img")
+				})
+			},
+		}
+		aSame.Share(context.Background(), winS, platform.ShareData{Clipboard: platform.ClipboardData{Image: imgSame}}, platform.Rect{}, func(error) {
+			sameOrder = append(sameOrder, "old")
+		})
+		aSame.Share(context.Background(), winS, platform.ShareData{Clipboard: platform.ClipboardData{Text: "mid"}}, platform.Rect{}, func(error) {
+			sameOrder = append(sameOrder, "mid")
+		})
+		if len(aSame.share.pending) != 1 {
+			t.Errorf("reentrant Share during Cancel did not remain registered: pending=%d", len(aSame.share.pending))
+		}
+		aSame.cancelShareSessionsForWindow(winS)
+		aSame.drainPostedBatch(func() {})
+		if !slices.Equal(sameOrder, []string{"old", "mid", "new-same-img"}) {
+			t.Errorf("reentrant Cancel Share order = %v, want [old mid new-same-img]", sameOrder)
+		}
+
+		// 3. Reentrant endShare inside picker.close preserves FIFO completion order.
+		aClose := &app{running: true, share: shareState{sessions: map[objc.ID]*shareSession{}}}
+		var closeOrder []string
+		p1 := send(send(objc.ID(closeHookClass), "alloc"), "init")
+		d1 := send(send(objc.ID(delCls), "alloc"), "init")
+		p2 := send(send(objc.ID(pickerCls), "alloc"), "init")
+		d2 := send(send(objc.ID(delCls), "alloc"), "init")
+		s1 := &shareSession{picker: p1, delegate: d1, done: func(error) { closeOrder = append(closeOrder, "s1") }}
+		s2 := &shareSession{picker: p2, delegate: d2, done: func(error) { closeOrder = append(closeOrder, "s2") }}
+		aClose.share.sessions[d1] = s1
+		aClose.share.sessions[d2] = s2
+		testShareCloseHook = func() { aClose.endShare(s2, platform.ErrCanceled) }
+		aClose.endShare(s1, platform.ErrCanceled)
+		testShareCloseHook = nil
+		aClose.drainPostedBatch(func() {})
+		aClose.drainReclaimSafepoint()
+		if !slices.Equal(closeOrder, []string{"s1", "s2"}) {
+			t.Errorf("picker.close reentrant endShare order = %v, want [s1 s2]", closeOrder)
+		}
+
+		// 4. Early validation error before Run() delivers once posted queue drains.
+		aPreRun := &app{}
+		var preRunErr error
+		aPreRun.Share(context.Background(), nil, platform.ShareData{}, platform.Rect{}, func(err error) {
+			preRunErr = err
+		})
+		aPreRun.drainPostedBatch(func() {})
+		if preRunErr == nil {
+			t.Error("pre-Run Share error callback did not drain")
+		}
+
+		// 5. gen stays strictly monotonic across two consecutive Run cycles and
+		// the second Run drains completions cleanly.
+		aReuse := &app{running: true}
+		winReuse := &window{app: aReuse, ready: true, view: 1, nsWindow: 1}
+		aReuse.Share(context.Background(), winReuse, platform.ShareData{Clipboard: platform.ClipboardData{Text: "r1"}}, platform.Rect{}, nil)
+		genRun1 := aReuse.share.gen
+		aReuse.running = false
+		aReuse.shutdown()
+
+		aReuse.shuttingDown = false
+		aReuse.dead.Store(false)
+		aReuse.running = true
+		var run2Done error
+		aReuse.Share(context.Background(), winReuse, platform.ShareData{Clipboard: platform.ClipboardData{Text: "r2"}}, platform.Rect{}, func(err error) {
+			run2Done = err
+		})
+		if aReuse.share.gen <= genRun1 {
+			t.Errorf("share.gen did not stay monotonic across Run cycles: run1=%d run2=%d", genRun1, aReuse.share.gen)
+		}
+		aReuse.cancelShareSessionsForWindow(winReuse)
+		aReuse.drainPostedBatch(func() {})
+		if !errors.Is(run2Done, platform.ErrCanceled) {
+			t.Errorf("second Run completion = %v, want ErrCanceled", run2Done)
+		}
+	})
 }

@@ -393,8 +393,16 @@ func (w *window) syncWebHosts(specs []platform.HostSpec, makeHost func(platform.
 	if axChanged {
 		w.notifyWebHostsAXChanged()
 	}
-	if len(ordered) == 0 && w.webTransaction {
-		send(w.layer, "setPresentsWithTransaction:", false)
+	if len(ordered) == 0 {
+		w.resetWebTransaction()
+	}
+}
+
+func (w *window) resetWebTransaction() {
+	if w.webTransaction {
+		if w.layer != 0 {
+			send(w.layer, "setPresentsWithTransaction:", false)
+		}
 		w.webTransaction = false
 	}
 }
@@ -457,6 +465,9 @@ func (w *window) HostCommand(id string, cmd any) error {
 		w.watchWebFocus(len(w.webHosts) != 0)
 		if visible {
 			w.notifyWebHostsAXChanged()
+		}
+		if len(w.webHosts) == 0 {
+			w.resetWebTransaction()
 		}
 		return nil
 	}

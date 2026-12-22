@@ -514,3 +514,77 @@ func TestWebViewDestroyRestoresFirstResponderAfterHostDetached(t *testing.T) {
 		}
 	})
 }
+
+var (
+	testLayerSpyOnce     sync.Once
+	testLayerSpyClass    objc.Class
+	testLayerTxFlagCalls []bool
+)
+
+func loadTestLayerSpyClass() (objc.Class, error) {
+	var err error
+	testLayerSpyOnce.Do(func() {
+		testLayerSpyClass, err = objc.RegisterClass(
+			"AmbiTestWebTxLayerSpy",
+			objc.GetClass("NSObject"),
+			nil,
+			nil,
+			[]objc.MethodDef{
+				{Cmd: sel("setPresentsWithTransaction:"), Fn: func(_ objc.ID, _ objc.SEL, on bool) {
+					testLayerTxFlagCalls = append(testLayerTxFlagCalls, on)
+				}},
+			},
+		)
+	})
+	return testLayerSpyClass, err
+}
+
+func TestWebViewCmdCloseResetsWebTransaction(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatalf("loadRuntime: %v", err)
+	}
+	onAnyMain(t, func() {
+		cls, err := loadTestLayerSpyClass()
+		if err != nil {
+			t.Errorf("register layer spy: %v", err)
+			return
+		}
+		var layer objc.ID
+		withPool(func() {
+			layer = send(send(objc.ID(cls), "alloc"), "init")
+		})
+		defer withPool(func() { send(layer, "release") })
+		testLayerTxFlagCalls = nil
+
+		a := &app{}
+		w := &window{
+			app:            a,
+			ready:          true,
+			layer:          layer,
+			webTransaction: true,
+			webHosts:       map[string]*webHost{},
+		}
+		h1 := &webHost{w: w, spec: platform.HostSpec{ID: "w1"}}
+		h2 := &webHost{w: w, spec: platform.HostSpec{ID: "w2"}}
+		w.webHosts["w1"] = h1
+		w.webHosts["w2"] = h2
+		w.webOrder = []*webHost{h1, h2}
+
+		if err := w.HostCommand("w1", platform.WebViewCommand{Kind: platform.WebViewCmdClose}); err != nil {
+			t.Errorf("close w1: %v", err)
+			return
+		}
+		if !w.webTransaction || len(testLayerTxFlagCalls) != 0 {
+			t.Errorf("closing non-last host reset webTransaction prematurely: tx=%v calls=%v", w.webTransaction, testLayerTxFlagCalls)
+			return
+		}
+		if err := w.HostCommand("w2", platform.WebViewCommand{Kind: platform.WebViewCmdClose}); err != nil {
+			t.Errorf("close w2: %v", err)
+			return
+		}
+		if w.webTransaction || len(testLayerTxFlagCalls) != 1 || testLayerTxFlagCalls[0] {
+			t.Errorf("closing last host did not reset webTransaction: tx=%v calls=%v", w.webTransaction, testLayerTxFlagCalls)
+			return
+		}
+	})
+}

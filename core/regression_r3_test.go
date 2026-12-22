@@ -215,7 +215,8 @@ func TestR3SharedVerifyCtxDiamondAndInterfaceNil(t *testing.T) {
 	if a.value != 10 || ifaceComp.value == nil {
 		t.Fatalf("VerifyReadOnly mutated primary caches: a=%d iface=%v", a.value, ifaceComp.value)
 	}
-	// Verify unbound interface nil Computed also returns nil without panicking or mutating.
+	// Orphan interface nil Computed rejects mid-evaluation VerifyReadOnly inversion;
+	// explicit verifyReadContext and dep-bound Peek route read-only without mutating.
 	ubNil := NewComputed[error](func(rc ReadContext) error {
 		if nilFlag.Get(rc) {
 			return nil
@@ -223,12 +224,35 @@ func TestR3SharedVerifyCtxDiamondAndInterfaceNil(t *testing.T) {
 		return compErr{code: 9}
 	})
 	app.withPhase(phaseVerifyReadOnly, func() {
-		if got := ubNil.Peek(); got != nil {
-			t.Fatalf("unbound interface nil Peek = %v, want nil", got)
+		assertLifecyclePanic(t, "orphan interface nil Peek in VerifyReadOnly", func() {
+			_ = ubNil.Peek()
+		})
+		if got := ubNil.Get(&verifyReadContext{app: app}); got != nil {
+			t.Fatalf("orphan interface nil Get(vrc) = %v, want nil", got)
 		}
 	})
-	if ubNil.core.hasValue || ubNil.core.ownerApp != nil {
+	if ubNil.core.hasValue || ubNil.core.ownerApp != nil || app.computedDepth != 0 {
 		t.Fatalf("unbound interface nil Computed mutated during VerifyReadOnly")
+	}
+	nilFlag.Set(false)
+	depNil := NewComputed[error](func(rc ReadContext) error {
+		if nilFlag.Get(rc) {
+			return nil
+		}
+		return compErr{code: 7}
+	})
+	if got := depNil.Peek(); got == nil {
+		t.Fatalf("initial depNil.Peek() = nil, want non-nil")
+	}
+	nilFlag.Set(true)
+	depNil.core.ownerApp = nil // keep depNil unbound while its recorded dep reaches app
+	app.withPhase(phaseVerifyReadOnly, func() {
+		if got := depNil.Peek(); got != nil {
+			t.Fatalf("dep-bound interface nil Peek = %v, want nil", got)
+		}
+	})
+	if depNil.core.ownerApp != nil || depNil.value == nil {
+		t.Fatalf("dep-bound interface nil Computed mutated during VerifyReadOnly")
 	}
 }
 
@@ -296,15 +320,22 @@ func TestR3NotifyPassPanicPreservesPeerEffectAndCrossAppValue(t *testing.T) {
 		t.Fatalf("failed cross-app evalComputed overwrote cached value to %d, want 5", cKeep.value)
 	}
 
-	// Empty List keeps ring nil until first edit; Mounted[C] implements nilCheckable.
+	// Empty List keeps ring nil until first edit; Mounted[C] uses pointer nilCheckable
+	// and value nonNilValueElement for zero-reflection checks.
 	empty := NewList[int]()
 	if empty.ring != nil {
 		t.Fatalf("fresh List must lazily allocate splice ring")
 	}
 	m := Mount(func(*InitContext) *lifeComp { return &lifeComp{} })
-	var nc nilCheckable = m
-	if nc.isNilElem() || isNilElement(m) {
-		t.Fatalf("Mounted value must report isNilElem() == false")
+	var nv nonNilValueElement = m
+	_ = nv
+	var ncNil nilCheckable = (*Mounted[*lifeComp])(nil)
+	var ncPtr nilCheckable = &m
+	if !ncNil.isNilElem() || !isNilElement((*Mounted[*lifeComp])(nil)) {
+		t.Fatalf("typed-nil *Mounted must report isNilElem() == true")
+	}
+	if ncPtr.isNilElem() || isNilElement(&m) || isNilElement(m) {
+		t.Fatalf("non-nil Mounted pointer and value must report isNilElem() == false")
 	}
 	// OnMount self-unmount stops subsequent resource/effect activation.
 	var actEvents []string

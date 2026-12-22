@@ -61,3 +61,30 @@ func TestComputedGetAndSelectorIsZeroAllocs(t *testing.T) {
 	}
 	_ = cx
 }
+
+func TestMountedNilCheckZeroAllocs(t *testing.T) {
+	m := Mount(func(*InitContext) *lifeComp { return &lifeComp{} })
+	mp := &m
+	var mNil *Mounted[*lifeComp]
+	var elVal Element = m
+	var elPtr Element = mp
+	var elNil Element = mNil
+	valAllocs := testing.AllocsPerRun(100, func() {
+		if isNilElement(elVal) {
+			t.Fatal("value Mounted must not be nil")
+		}
+	})
+	ptrAllocs := testing.AllocsPerRun(100, func() {
+		if isNilElement(elPtr) {
+			t.Fatal("non-nil *Mounted must not be nil")
+		}
+	})
+	nilAllocs := testing.AllocsPerRun(100, func() {
+		if !isNilElement(elNil) {
+			t.Fatal("typed-nil *Mounted must be nil")
+		}
+	})
+	if valAllocs != 0 || ptrAllocs != 0 || nilAllocs != 0 {
+		t.Fatalf("Mounted isNilElement allocs: val=%v ptr=%v nil=%v, want all 0", valAllocs, ptrAllocs, nilAllocs)
+	}
+}

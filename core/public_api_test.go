@@ -54,6 +54,20 @@ func TestPublicAPIContracts(t *testing.T) {
 		t.Fatalf("comp.Peek() = %d, want 2", got)
 	}
 
+	// Lock D4481 exported signatures: IsVerifyReadOnly and ReadTracker.Replace.
+	checkD4481 := func(
+		isRO func(core.ReadContext) bool,
+		replace func(*core.ReadTracker, core.ReadContext, func(core.ReadContext)),
+	) {
+		if isRO(nil) {
+			t.Fatalf("IsVerifyReadOnly(nil) must be false")
+		}
+		if isRO((*core.Cx)(nil)) {
+			t.Fatalf("IsVerifyReadOnly((*Cx)(nil)) must be false")
+		}
+		_ = replace
+	}
+	checkD4481(core.IsVerifyReadOnly, (*core.ReadTracker).Replace)
 	// Ensure ReadTracker public API works cleanly.
 	tr := core.NewReadTracker()
 	tr.Track(nil, func(rc core.ReadContext) {
@@ -64,9 +78,19 @@ func TestPublicAPIContracts(t *testing.T) {
 	if tr.Version(nil) <= v0 {
 		t.Fatalf("ReadTracker version should advance")
 	}
+	v1 := tr.Version(nil)
+	s.Set(3)
+	tr.Replace(nil, nil)
+	if tr.Version(nil) <= v1 {
+		t.Fatalf("ReadTracker.Replace(nil, nil) must advance version when old dep changed")
+	}
+	v2 := tr.Version(nil)
+	tr.Track(nil, func(rc core.ReadContext) {
+		_ = s.Get(rc)
+	})
 	tr.Reset()
-	if tr.Version(nil) <= v0 {
-		t.Fatalf("ReadTracker Reset must preserve monotonic version")
+	if tr.Version(nil) != v2 {
+		t.Fatalf("ReadTracker Reset must preserve monotonic version silently")
 	}
 
 	// Ensure public geometry and path APIs work.

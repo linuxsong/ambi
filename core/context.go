@@ -50,7 +50,8 @@ type depNode interface {
 	depAssignOwner(app *App, seen map[depNode]struct{})
 	depVersion() uint64
 	depIsStale() bool
-	depPull(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext) *verifyReadContext
+	depHasDrift(seen *map[depNode]struct{}, walkActive bool) bool
+	depPull(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext)
 	depPeekVersionReadOnly(vrc *verifyReadContext) uint64
 	depSubscribe(sub subscriber)
 	depUnsubscribe(sub subscriber)
@@ -240,12 +241,15 @@ func (a *App) verifyCtxForReadOnly() *verifyReadContext {
 	return &verifyReadContext{app: a}
 }
 
-// withPhase enters p for the duration of fn. phaseVerifyReadOnly is a frame-boundary
-// read-only scope and must not be inverted mid-way inside an active Computed callback.
+// withPhase enters p for the duration of fn. Entering phaseVerifyReadOnly inside an
+// active writable Computed callback is forbidden to prevent mid-evaluation read-only inversion.
 func (a *App) withPhase(p framePhase, fn func()) {
 	if a == nil {
 		fn()
 		return
+	}
+	if p == phaseVerifyReadOnly && a.effectivePhase() == phaseComputed && !a.isVerifyReadOnly() {
+		panic(lifecyclePhaseError{op: "App.withPhase", phase: phaseVerifyReadOnly.String()})
 	}
 	prevPhase := a.phase
 	prevVRC := a.verifyCtx
@@ -707,12 +711,15 @@ func (c *computedContext) captureApp(target *App, op string) {
 	if c == nil || target == nil {
 		return
 	}
+	target.checkUIThread(op)
+	if !c.isReadOnly() && target.isVerifyReadOnly() {
+		panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
+	}
 	if cur := c.effectiveApp(); cur != nil {
 		checkOwnerMatch(cur, target, op)
 		return
 	}
 	checkOwnerMatch(c.constraintApp(), target, op)
-	target.checkUIThread(op)
 	if c.parent != nil {
 		c.parent.captureApp(target, op)
 		c.peekOp = ""
@@ -721,40 +728,14 @@ func (c *computedContext) captureApp(target *App, op string) {
 		c.peekOp = ""
 	}
 	c.capturedApp = target
-	if c.isReadOnly() || target.isVerifyReadOnly() {
-		c.readOnly = true
-		if c.verifyCtx == nil {
-			if active := c.activeVerifyCtx(); active != nil {
-				c.verifyCtx = active
-			} else {
-				c.verifyCtx = target.verifyCtxForReadOnly()
-			}
+	if c.isReadOnly() && c.verifyCtx == nil {
+		if active := c.activeVerifyCtx(); active != nil {
+			c.verifyCtx = active
+		} else {
+			c.verifyCtx = target.verifyCtxForReadOnly()
 		}
 	}
 	c.attachGuard(target)
-}
-
-func (c *computedContext) enterVerifyReadOnly(vrc *verifyReadContext) {
-	if c == nil {
-		return
-	}
-	vrcApp := requireVerifyReadApp(vrc)
-	checkOwnerMatch(vrcApp, c.constraintApp(), "Computed")
-	if c.parent != nil {
-		c.parent.enterVerifyReadOnly(vrc)
-		c.peekOp = ""
-	} else if c.effectiveApp() == nil && c.peekOp != "" {
-		checkPeekAllowed(vrcApp, c.peekOp)
-		c.peekOp = ""
-	}
-	c.readOnly = true
-	if c.verifyCtx == nil {
-		c.verifyCtx = vrc
-	}
-	if c.effectiveApp() == nil {
-		c.capturedApp = vrcApp
-	}
-	c.attachGuard(vrcApp)
 }
 
 func (c *computedContext) releaseGuard() *App {
@@ -793,6 +774,27 @@ func captureNodeApp(cc *computedContext, ownerApp *App, deps []depRecord, op str
 	}
 }
 
+// IsVerifyReadOnly reports whether rc is executing in a side-effect-free read-only
+// verification scope. Because VerifyReadOnly is strictly entry-established, this value
+// remains constant throughout any Computed or ReadTracker callback.
+func IsVerifyReadOnly(rc ReadContext) bool {
+	_, vrc, _, _ := inspectReadContext(rc)
+	return vrc != nil
+}
+
+func checkWritableComputedContext(rc ReadContext, op string) {
+	cc, ok := rc.(*computedContext)
+	if !ok || cc == nil || cc.isReadOnly() {
+		return
+	}
+	if cApp := cc.constraintApp(); cApp != nil {
+		cApp.checkUIThread(op)
+		if cApp.isVerifyReadOnly() {
+			panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
+		}
+	}
+}
+
 func readSourceDep(rc ReadContext, dep depNode, op string) {
 	owner := dep.depOwner()
 	app, vrc, track, isNil := inspectReadContext(rc)
@@ -804,6 +806,7 @@ func readSourceDep(rc ReadContext, dep depNode, op string) {
 		checkGraphOwner(owner, nil, app, op)
 		return
 	}
+	checkWritableComputedContext(rc, op)
 	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
 		if owner != nil {
 			cc.captureApp(owner, op)
@@ -817,6 +820,9 @@ func readSourceDep(rc ReadContext, dep depNode, op string) {
 		dep.depBind(app, op)
 	} else {
 		checkOwnerMatch(owner, app, op)
+		if owner != nil && owner.isVerifyReadOnly() {
+			return
+		}
 	}
 	if track {
 		rc.recordRead(dep)
@@ -839,10 +845,6 @@ func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track
 		if ctx.isReadOnly() {
 			activeVRC := ctx.activeVerifyCtx()
 			return requireVerifyReadApp(activeVRC), activeVRC, false, false
-		}
-		if cur := ctx.constraintApp(); cur != nil && cur.isVerifyReadOnly() {
-			curVRC := cur.verifyCtxForReadOnly()
-			return cur, curVRC, false, false
 		}
 		return ctx.effectiveApp(), nil, true, false
 	case *Cx:

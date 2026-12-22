@@ -174,8 +174,8 @@ func TestPresetsCompletenessSurfacesAndTokens(t *testing.T) {
 			}
 
 			// Surfaces single-source-of-truth contract.
-			if th.Surfaces[0] != (core.Color{}) || th.Surfaces[1] != (core.Color{}) {
-				t.Errorf("Surfaces[0..1] must remain zero-valued, got %v %v", th.Surfaces[0], th.Surfaces[1])
+			if th.Surfaces != ([4]core.Color{}) {
+				t.Errorf("Surfaces must remain zero-valued across all 4 slots, got %v", th.Surfaces)
 			}
 			if got := th.SurfaceColor(core.Surface0); got != th.Background {
 				t.Errorf("SurfaceColor(Surface0) = %v, want Background %v", got, th.Background)
@@ -375,6 +375,8 @@ func TestWithAccentEdgesAndImmutability(t *testing.T) {
 		{"Zero", core.Color{}},
 		{"ZeroAlphaRGB", core.RGBA(0xff0000, 0)},
 		{"NaNAlpha", core.RGBA(0xff0000, float32(math.NaN()))},
+		{"NegInfAlpha", core.RGBA(0xff0000, float32(math.Inf(-1)))},
+		{"SemanticZeroAlpha", core.ColorAccent.WithAlpha(0)},
 	} {
 		t.Run("noop/"+tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -394,7 +396,7 @@ func TestWithAccentEdgesAndImmutability(t *testing.T) {
 		})
 	}
 
-	// Translucent input is promoted to opaque derivation.
+	// Translucent input and +Inf alpha are promoted to opaque finite derivation.
 	semiBase := theme.Light()
 	semiOut := theme.WithAccent(semiBase, core.RGBA(0x7c3aed, 0.4))
 	if semiOut.Accent.Resolve(semiOut).A != 1 || semiOut.AccentFill.Resolve(semiOut).A != 1 {
@@ -402,6 +404,13 @@ func TestWithAccentEdgesAndImmutability(t *testing.T) {
 			semiOut.Accent.Resolve(semiOut), semiOut.AccentFill.Resolve(semiOut))
 	}
 	assertDerivedAccentLiteral(t, semiOut)
+	posInfOut := theme.WithAccent(theme.Light(), core.RGBA(0xff0000, float32(math.Inf(1))))
+	if posInfOut.Accent.Resolve(posInfOut).A != 1 || posInfOut.AccentFill.Resolve(posInfOut).A != 1 {
+		t.Fatalf("+Inf alpha accent was not promoted to opaque: accent=%v fill=%v",
+			posInfOut.Accent.Resolve(posInfOut), posInfOut.AccentFill.Resolve(posInfOut))
+	}
+	assertDerivedAccentLiteral(t, posInfOut)
+	assertAccentContrast(t, posInfOut, false)
 
 	// Semantic accent inputs must not produce semantic self-references in derived slots.
 	for _, sem := range []struct {
@@ -481,6 +490,227 @@ func TestWithAccentEdgesAndImmutability(t *testing.T) {
 	noBg.Text = core.Transparent
 	noBgOut := theme.WithAccent(noBg, core.RGB(0x2563eb))
 	assertDerivedAccentLiteral(t, noBgOut)
+}
+
+func TestWithAccentConvergenceCases(t *testing.T) {
+	t.Parallel()
+
+	// 1. Only Surfaces[0..3] set (dark) and transparent Background + dark Surface.
+	t.Run("SurfacesOnlyDark", func(t *testing.T) {
+		t.Parallel()
+		base := theme.Dark()
+		base.Background = core.Transparent
+		base.Surface = core.Transparent
+		base.SurfaceHover = core.Transparent
+		base.SurfaceActive = core.Transparent
+		base.Surfaces = [4]core.Color{
+			core.RGB(0x101216),
+			core.RGB(0x181b21),
+			core.RGB(0x22262f),
+			core.RGB(0x2b303c),
+		}
+		got := theme.WithAccent(base, core.RGB(0x2563eb))
+		assertDerivedAccentLiteral(t, got)
+		for i, lvl := range [4]core.SurfaceLevel{core.Surface0, core.Surface1, core.Surface2, core.Surface3} {
+			if r := contrastRatio(got.Accent, got.SurfaceColor(lvl), got); r < 4.5 {
+				t.Errorf("Accent/Surface%d contrast = %.3f < 4.5", i, r)
+			}
+			if r := blendedContrast(got.Text, got.Selection, got.SurfaceColor(lvl), got); r < 4.5 {
+				t.Errorf("Text on Selection/Surface%d contrast = %.3f < 4.5", i, r)
+			}
+		}
+	})
+
+	t.Run("TransparentBackgroundDarkSurface", func(t *testing.T) {
+		t.Parallel()
+		base := theme.Dark()
+		base.Background = core.Transparent
+		base.Surface = core.RGB(0x16181d)
+		base.SurfaceHover = core.Transparent
+		base.SurfaceActive = core.Transparent
+		got := theme.WithAccent(base, core.RGB(0x1d4ed8))
+		assertDerivedAccentLiteral(t, got)
+		if r := contrastRatio(got.Accent, got.Surface, got); r < 4.5 {
+			t.Errorf("Accent/Surface contrast = %.3f < 4.5", r)
+		}
+		if r := blendedContrast(got.Text, got.Selection, got.Surface, got); r < 4.5 {
+			t.Errorf("Text on Selection/Surface contrast = %.3f < 4.5", r)
+		}
+	})
+
+	// 2. High-contrast theme with explicit Surfaces[0..1] overrides.
+	t.Run("HighContrastExplicitSurfaces01", func(t *testing.T) {
+		t.Parallel()
+		base := theme.HighContrastDark()
+		base.Surfaces[core.Surface0] = core.RGB(0x04060a)
+		base.Surfaces[core.Surface1] = core.RGB(0x10141c)
+		got := theme.WithAccent(base, core.RGB(0x3b82f6))
+		assertDerivedAccentLiteral(t, got)
+		for _, lvl := range [2]core.SurfaceLevel{core.Surface0, core.Surface1} {
+			surf := got.SurfaceColor(lvl)
+			if r := contrastRatio(got.Accent, surf, got); r < 7.0 {
+				t.Errorf("Accent/Surface%d contrast = %.3f < 7.0", lvl, r)
+			}
+			if r := contrastRatio(got.Selection, surf, got); r < 3.0 {
+				t.Errorf("Selection/Surface%d contrast = %.3f < 3.0", lvl, r)
+			}
+			if r := blendedContrast(got.Text, got.Selection, surf, got); r < 4.5 {
+				t.Errorf("Text on Selection/Surface%d contrast = %.3f < 4.5", lvl, r)
+			}
+		}
+		assertAccentContrast(t, got, true)
+	})
+
+	// 3. Mid-gray themes straddling the 0.179 luminance threshold.
+	// 0x767676 (L ~= 0.181 >= 0.179) classifies as light so preferredTarget is Black,
+	// which fails on 0x404040; ensureContrastFlexible flips to White (>= 4.5 on all 4 surfaces).
+	t.Run("MidGrayDarkWhiteText", func(t *testing.T) {
+		t.Parallel()
+		base := theme.Dark()
+		base.Background = core.RGB(0x767676)
+		base.Surface = core.RGB(0x555555)
+		base.SurfaceHover = core.RGB(0x4a4a4a)
+		base.SurfaceActive = core.RGB(0x404040)
+		base.Text = core.White
+		got := theme.WithAccent(base, core.RGB(0x2563eb))
+		assertDerivedAccentLiteral(t, got)
+		for i, lvl := range [4]core.SurfaceLevel{core.Surface0, core.Surface1, core.Surface2, core.Surface3} {
+			if r := contrastRatio(got.Accent, got.SurfaceColor(lvl), got); r < 4.5 {
+				t.Errorf("Accent/Surface%d contrast = %.3f < 4.5", i, r)
+			}
+		}
+	})
+
+	// 0x757575 (L ~= 0.178 < 0.179) classifies as dark so preferredTarget is White,
+	// which fails on 0xb4b4b4; ensureContrastFlexible flips to Black (>= 4.5 on all 4 surfaces).
+	t.Run("MidGrayLightBlackText", func(t *testing.T) {
+		t.Parallel()
+		base := theme.Light()
+		base.Background = core.RGB(0x757575)
+		base.Surface = core.RGB(0x9a9a9a)
+		base.SurfaceHover = core.RGB(0xa8a8a8)
+		base.SurfaceActive = core.RGB(0xb4b4b4)
+		base.Text = core.Black
+		got := theme.WithAccent(base, core.RGB(0x2563eb))
+		assertDerivedAccentLiteral(t, got)
+		for i, lvl := range [4]core.SurfaceLevel{core.Surface0, core.Surface1, core.Surface2, core.Surface3} {
+			if r := contrastRatio(got.Accent, got.SurfaceColor(lvl), got); r < 4.5 {
+				t.Errorf("Accent/Surface%d contrast = %.3f < 4.5", i, r)
+			}
+		}
+	})
+
+	// 4. Mixed black/white dual surfaces and [Black, #757575, White] triple surfaces.
+	t.Run("MixedBlackWhiteDualSurfaces", func(t *testing.T) {
+		t.Parallel()
+		base := theme.Light()
+		base.Background = core.Black
+		base.Surface = core.White
+		base.SurfaceHover = core.White
+		base.SurfaceActive = core.White
+		base.Text = core.Black
+		got := theme.WithAccent(base, core.RGB(0x000000))
+		assertDerivedAccentLiteral(t, got)
+		rBlack := contrastRatio(got.Accent, core.Black, got)
+		rWhite := contrastRatio(got.Accent, core.White, got)
+		if rBlack < 4.5 || rWhite < 4.5 {
+			t.Errorf("mixed black/white Accent contrast = (black=%.3f, white=%.3f), want both >= 4.5", rBlack, rWhite)
+		}
+	})
+
+	t.Run("MixedTripleSurfaces", func(t *testing.T) {
+		t.Parallel()
+		base := theme.Light()
+		base.Background = core.Black
+		base.Surface = core.RGB(0x757575)
+		base.SurfaceHover = core.White
+		base.SurfaceActive = core.White
+		base.Text = core.Black
+		got := theme.WithAccent(base, core.RGB(0x000000))
+		assertDerivedAccentLiteral(t, got)
+		minR := min(
+			contrastRatio(got.Accent, core.Black, got),
+			contrastRatio(got.Accent, core.RGB(0x757575), got),
+			contrastRatio(got.Accent, core.White, got),
+		)
+		if minR <= 1.05 {
+			t.Errorf("triple-surface Accent collapsed near 1:1 (min=%.3f)", minR)
+		}
+	})
+
+	// 5. WithAccent(Dark(), White) must keep Text legible over Selection across all 4 surface levels.
+	t.Run("DarkWhiteAccentAllSurfacesSelection", func(t *testing.T) {
+		t.Parallel()
+		got := theme.WithAccent(theme.Dark(), core.White)
+		assertDerivedAccentLiteral(t, got)
+		for i, lvl := range [4]core.SurfaceLevel{core.Surface0, core.Surface1, core.Surface2, core.Surface3} {
+			if r := blendedContrast(got.Text, got.Selection, got.SurfaceColor(lvl), got); r < 4.5 {
+				t.Errorf("Text on Selection/Surface%d contrast = %.3f < 4.5", i, r)
+			}
+		}
+	})
+
+	// 6. Light() and Midnight() with HighContrast = true satisfy full AAA + 3:1 invariants.
+	for _, tc := range []struct {
+		name string
+		base func() *core.Theme
+	}{
+		{"LightHighContrast", theme.Light},
+		{"MidnightHighContrast", theme.Midnight},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := tc.base()
+			base.HighContrast = true
+			got := theme.WithAccent(base, core.RGB(0x2563eb))
+			assertDerivedAccentLiteral(t, got)
+			assertAccentContrast(t, got, true)
+		})
+	}
+
+	// 7. Dark() with HighContrast = true is physically capped by CR(Text, Surface) ~= 12.98 < 13.5.
+	t.Run("DarkHighContrastProductCap", func(t *testing.T) {
+		t.Parallel()
+		base := theme.Dark()
+		base.HighContrast = true
+		got := theme.WithAccent(base, core.RGB(0x2563eb))
+		assertDerivedAccentLiteral(t, got)
+		for _, bg := range []core.Color{got.Background, got.Surface} {
+			if r := contrastRatio(got.Accent, bg, got); r < 7.0 {
+				t.Errorf("Accent/%v contrast = %.3f < 7.0", bg, r)
+			}
+			if r := contrastRatio(got.Selection, bg, got); r < 3.0 {
+				t.Errorf("Selection/%v contrast = %.3f < 3.0", bg, r)
+			}
+			if r := blendedContrast(got.Text, got.Selection, bg, got); r < 4.2 {
+				t.Errorf("Text on Selection/%v contrast = %.3f < 4.2", bg, r)
+			}
+			if r := blendedContrast(got.Text, got.SelectionInactive, bg, got); r < 7.0 {
+				t.Errorf("Text on SelectionInactive/%v contrast = %.3f < 7.0", bg, r)
+			}
+			for _, st := range []struct {
+				name  string
+				color core.Color
+			}{
+				{"AccentFill", got.AccentFill},
+				{"AccentHover", got.AccentHover},
+				{"AccentActive", got.AccentActive},
+			} {
+				if r := contrastRatio(st.color, bg, got); r < 3.0 {
+					t.Errorf("%s/%v contrast = %.3f < 3.0", st.name, bg, r)
+				}
+			}
+		}
+		if got.Selection.Resolve(got).A != 1 {
+			t.Errorf("Selection alpha = %v, want 1", got.Selection.Resolve(got).A)
+		}
+		if got.SelectionInactive.Resolve(got).A != 1 {
+			t.Errorf("SelectionInactive alpha = %v, want 1", got.SelectionInactive.Resolve(got).A)
+		}
+		if r := contrastRatio(got.AccentText, got.AccentFill, got); r < 7.0 {
+			t.Errorf("AccentText/AccentFill contrast = %.3f < 7.0", r)
+		}
+	})
 }
 
 func TestWithAccentExtremeMatrix(t *testing.T) {
@@ -579,6 +809,12 @@ func assertAccentContrast(t *testing.T, th *core.Theme, hc bool) {
 			if r := contrastRatio(th.AccentFill, bg.color, th); r < 3.0 {
 				t.Errorf("AccentFill/%s contrast = %.3f < 3.0", bg.name, r)
 			}
+			if r := contrastRatio(th.AccentHover, bg.color, th); r < 3.0 {
+				t.Errorf("AccentHover/%s contrast = %.3f < 3.0", bg.name, r)
+			}
+			if r := contrastRatio(th.AccentActive, bg.color, th); r < 3.0 {
+				t.Errorf("AccentActive/%s contrast = %.3f < 3.0", bg.name, r)
+			}
 		}
 	}
 	if hc && th.Focus.Resolve(th).A != 1 {
@@ -586,6 +822,9 @@ func assertAccentContrast(t *testing.T, th *core.Theme, hc bool) {
 	}
 	if hc && th.Selection.Resolve(th).A != 1 {
 		t.Errorf("high-contrast Selection alpha = %v, want 1", th.Selection.Resolve(th).A)
+	}
+	if hc && th.SelectionInactive.Resolve(th).A != 1 {
+		t.Errorf("high-contrast SelectionInactive alpha = %v, want 1", th.SelectionInactive.Resolve(th).A)
 	}
 	for _, state := range []struct {
 		name  string

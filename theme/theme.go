@@ -93,7 +93,7 @@ func Dark() *core.Theme {
 		BorderStrong:      core.RGB(0x4d5462),
 		Text:              core.RGB(0xe6e8ec),
 		TextMuted:         core.RGB(0x9aa3b2),
-		Accent:            core.RGB(0x5397ff),
+		Accent:            core.RGB(0x64a3ff),
 		AccentFill:        core.RGB(0x255ec4),
 		AccentHover:       core.RGB(0x2f6fde),
 		AccentActive:      core.RGB(0x1d4ea6),

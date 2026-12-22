@@ -41,11 +41,9 @@ func WithAccent(base *core.Theme, accent core.Color) *core.Theme {
 	}
 	raw.A = 1
 
-	dark := isDarkBase(&ref)
+	surfaceBgs, coreBgs, dark := resolveSurfaces(&ref)
 	hc := out.HighContrast
 
-	surfaceBgs := collectSurfaceBackgrounds(&ref, dark)
-	coreBgs := collectCoreBackgrounds(&ref, dark)
 	textCol := ref.Text.Resolve(&ref)
 	if !(textCol.A > 0) {
 		textCol = defaultInk(dark)
@@ -60,7 +58,7 @@ func WithAccent(base *core.Theme, accent core.Color) *core.Theme {
 		minFgContrast = aaaTargetContrast
 	}
 
-	accentFG := ensureContrastAgainst(raw, surfaceBgs, minFgContrast, towardFg, true)
+	accentFG := ensureContrastFlexible(raw, surfaceBgs, minFgContrast, towardFg, true)
 	out.Accent = accentFG.Color()
 
 	fill, hover, active, accentText := deriveAccentFills(raw, accentFG, coreBgs, dark, hc)
@@ -70,21 +68,72 @@ func WithAccent(base *core.Theme, accent core.Color) *core.Theme {
 	out.AccentText = accentText.Color()
 
 	out.Focus = deriveFocusColor(accentFG, dark, hc).Color()
-	out.Selection = deriveSelectionColor(&ref, raw, accentFG, textCol, coreBgs, dark, hc).Color()
-	out.SelectionInactive = deriveSelectionInactive(&ref, textCol, coreBgs, dark, hc).Color()
+	if hc {
+		out.Selection = deriveHighContrastSelection(&ref, raw, accentFG, textCol, coreBgs, dark).Color()
+	} else {
+		out.Selection = deriveSelectionColor(&ref, raw, textCol, surfaceBgs, coreBgs, dark).Color()
+	}
+	out.SelectionInactive = deriveSelectionInactive(&ref, textCol, surfaceBgs, coreBgs, dark, hc).Color()
 	return &out
 }
 
-func isDarkBase(ref *core.Theme) bool {
-	bg := ref.Background.Resolve(ref)
-	if !(bg.A > 0) {
-		return false
+func resolveSurfaces(ref *core.Theme) (surfaceBgs, coreBgs []core.ResolvedColor, dark bool) {
+	bgs := make([]core.ResolvedColor, 0, 8)
+	coreCandidates := [4]core.Color{
+		ref.SurfaceColor(core.Surface0),
+		ref.Background,
+		ref.SurfaceColor(core.Surface1),
+		ref.Surface,
 	}
-	return relativeLuminance(bg) < darkLuminanceThreshold
+	for _, c := range coreCandidates {
+		bgs = appendUniqueOpaque(bgs, c.Resolve(ref))
+	}
+	coreLen := len(bgs)
+
+	extCandidates := [4]core.Color{
+		ref.SurfaceColor(core.Surface2),
+		ref.SurfaceHover,
+		ref.SurfaceColor(core.Surface3),
+		ref.SurfaceActive,
+	}
+	for _, c := range extCandidates {
+		bgs = appendUniqueOpaque(bgs, c.Resolve(ref))
+	}
+
+	if len(bgs) > 0 {
+		dark = relativeLuminance(bgs[0]) < darkLuminanceThreshold
+	} else if textCol := ref.Text.Resolve(ref); textCol.A > 0 {
+		dark = relativeLuminance(textCol) >= darkLuminanceThreshold
+	}
+
+	if len(bgs) == 0 {
+		bgs = []core.ResolvedColor{defaultInk(!dark)}
+	}
+	surfaceBgs = bgs
+	if coreLen > 0 {
+		coreBgs = bgs[:coreLen:coreLen]
+	} else {
+		coreBgs = bgs
+	}
+	return surfaceBgs, coreBgs, dark
 }
 
 func opaqueWhite() core.ResolvedColor { return core.ResolvedColor{R: 1, G: 1, B: 1, A: 1} }
 func opaqueBlack() core.ResolvedColor { return core.ResolvedColor{R: 0, G: 0, B: 0, A: 1} }
+
+func oppositeBW(col core.ResolvedColor) core.ResolvedColor {
+	if col == opaqueBlack() {
+		return opaqueWhite()
+	}
+	return opaqueBlack()
+}
+
+func farBW(col core.ResolvedColor) core.ResolvedColor {
+	if contrastRatio(opaqueBlack(), col) >= contrastRatio(opaqueWhite(), col) {
+		return opaqueBlack()
+	}
+	return opaqueWhite()
+}
 
 func defaultInk(dark bool) core.ResolvedColor {
 	if dark {
@@ -102,30 +151,6 @@ func appendUniqueOpaque(dst []core.ResolvedColor, c core.ResolvedColor) []core.R
 		return dst
 	}
 	return append(dst, c)
-}
-
-func collectCoreBackgrounds(ref *core.Theme, dark bool) []core.ResolvedColor {
-	bgs := make([]core.ResolvedColor, 0, 2)
-	bgs = appendUniqueOpaque(bgs, ref.Background.Resolve(ref))
-	bgs = appendUniqueOpaque(bgs, ref.Surface.Resolve(ref))
-	if len(bgs) == 0 {
-		return []core.ResolvedColor{defaultInk(!dark)}
-	}
-	return bgs
-}
-
-func collectSurfaceBackgrounds(ref *core.Theme, dark bool) []core.ResolvedColor {
-	bgs := make([]core.ResolvedColor, 0, 6)
-	bgs = appendUniqueOpaque(bgs, ref.Background.Resolve(ref))
-	bgs = appendUniqueOpaque(bgs, ref.Surface.Resolve(ref))
-	levels := [4]core.SurfaceLevel{core.Surface0, core.Surface1, core.Surface2, core.Surface3}
-	for _, level := range levels {
-		bgs = appendUniqueOpaque(bgs, ref.SurfaceColor(level).Resolve(ref))
-	}
-	if len(bgs) == 0 {
-		return []core.ResolvedColor{defaultInk(!dark)}
-	}
-	return bgs
 }
 
 func deriveAccentFills(
@@ -189,23 +214,35 @@ func deriveHighContrastFills(
 	coreBgs []core.ResolvedColor,
 	dark bool,
 ) (fill, hover, active, text core.ResolvedColor) {
-	// High-contrast mode seeds fills from the calibrated accentFG so the fill
-	// starts above AAA contrast against the background (automatically >= 3:1).
-	whiteRatio := contrastRatio(opaqueWhite(), accentFG)
-	blackRatio := contrastRatio(opaqueBlack(), accentFG)
-	var target core.ResolvedColor
-	if whiteRatio >= blackRatio {
-		fill, hover, active, text = deriveLightTextFills(accentFG, opaqueWhite(), aaaTargetContrast, dark)
+	useLightText := contrastRatio(opaqueWhite(), accentFG) >= contrastRatio(opaqueBlack(), accentFG)
+	target := opaqueWhite()
+	if useLightText {
 		target = opaqueBlack()
+	}
+	altTarget := oppositeBW(target)
+	if minContrastAgainst(target, coreBgs) < nonTextMinRatio &&
+		minContrastAgainst(altTarget, coreBgs) > minContrastAgainst(target, coreBgs) {
+		useLightText = !useLightText
+		target = altTarget
+	}
+
+	nudgeForNonText := func(col core.ResolvedColor) core.ResolvedColor {
+		cur := minContrastAgainst(col, coreBgs)
+		if cur < nonTextMinRatio && minContrastAgainst(target, coreBgs) > cur {
+			return ensureContrastAgainst(col, coreBgs, nonTextMinRatio, target, true)
+		}
+		return col
+	}
+
+	seed := nudgeForNonText(accentFG)
+	if useLightText {
+		fill, hover, active, text = deriveLightTextFills(seed, opaqueWhite(), aaaTargetContrast, dark)
 	} else {
-		fill, hover, active, text = deriveDarkTextFills(accentFG, opaqueBlack(), aaaTargetContrast)
-		target = opaqueWhite()
+		fill, hover, active, text = deriveDarkTextFills(seed, opaqueBlack(), aaaTargetContrast)
 	}
-	// Guarantee non-text 3:1 contrast against Background and Surface even on
-	// unusual custom high-contrast base themes without reducing contrast vs text.
-	if minContrastAgainst(fill, coreBgs) < nonTextMinRatio {
-		fill = ensureContrastAgainst(fill, coreBgs, nonTextMinRatio, target, true)
-	}
+	fill = nudgeForNonText(fill)
+	hover = nudgeForNonText(hover)
+	active = nudgeForNonText(active)
 	return fill, hover, active, text
 }
 
@@ -220,31 +257,46 @@ func deriveFocusColor(accentFG core.ResolvedColor, dark, hc bool) core.ResolvedC
 	return accentFG.WithAlpha(alpha)
 }
 
+func pickAlphaCandidate(
+	base, textCol core.ResolvedColor,
+	bgs []core.ResolvedColor,
+	alphas []float32,
+	minRatio float64,
+) (core.ResolvedColor, bool) {
+	for _, alpha := range alphas {
+		if !(alpha > 0) {
+			continue
+		}
+		cand := base.WithAlpha(alpha)
+		if textContrastOK(textCol, cand, bgs, minRatio) {
+			return cand, true
+		}
+	}
+	return core.ResolvedColor{}, false
+}
+
 func deriveSelectionColor(
 	ref *core.Theme,
-	raw, accentFG, textCol core.ResolvedColor,
-	coreBgs []core.ResolvedColor,
-	dark, hc bool,
+	raw, textCol core.ResolvedColor,
+	surfaceBgs, coreBgs []core.ResolvedColor,
+	dark bool,
 ) core.ResolvedColor {
-	if hc {
-		return deriveHighContrastSelection(ref, raw, accentFG, textCol, coreBgs, dark)
-	}
 	baseAlpha := float32(0.25)
 	if dark {
 		baseAlpha = 0.30
 	}
-	alphas := [...]float32{baseAlpha, 0.22, 0.18, 0.14, 0.10, 0.08, 0.05}
-	for _, alpha := range alphas {
-		cand := raw.WithAlpha(alpha)
-		if textContrastOK(textCol, cand, coreBgs, selectionAAContrast) {
-			return cand
-		}
+	alphas := [...]float32{baseAlpha, 0.22, 0.18, 0.14, 0.10, 0.08, 0.05, 0.03, 0.02, 0.01}
+	if cand, ok := pickAlphaCandidate(raw, textCol, surfaceBgs, alphas[:], selectionAAContrast); ok {
+		return cand
+	}
+	if cand, ok := pickAlphaCandidate(raw, textCol, coreBgs, alphas[:], selectionAAContrast); ok {
+		return cand
 	}
 	fallback := ref.Selection.Resolve(ref)
 	if fallback.A > 0 && textContrastOK(textCol, fallback, coreBgs, selectionAAContrast) {
 		return fallback
 	}
-	return raw.WithAlpha(0.05)
+	return ensureOpaqueTextBackground(raw, textCol, coreBgs[0], selectionAAContrast)
 }
 
 func deriveHighContrastSelection(
@@ -253,34 +305,91 @@ func deriveHighContrastSelection(
 	coreBgs []core.ResolvedColor,
 	dark bool,
 ) core.ResolvedColor {
-	start := ref.Surface.Resolve(ref)
+	start := ref.SurfaceColor(core.Surface1).Resolve(ref)
+	if !(start.A > 0) {
+		start = ref.Surface.Resolve(ref)
+	}
 	if !(start.A > 0) {
 		start = coreBgs[0]
 	}
 	start.A = 1
 
+	var targetBuf [5]core.ResolvedColor
+	targetBuf[0] = accentFG
+	targetBuf[1] = raw
+	targetBuf[2] = defaultInk(!dark)
+	targetBuf[3] = defaultInk(dark)
+	targets := targetBuf[:4]
+	if mid, ok := maxGapContrastGray(coreBgs); ok {
+		targetBuf[4] = mid
+		targets = targetBuf[:5]
+	}
+
+	var bestCand core.ResolvedColor
+	var bestTxt float64
+	hasBest := false
 	// Move just past 3:1 against Background and Surface while preserving at
 	// least 4.5:1 contrast for regular Text drawn over Selection.
-	targets := [...]core.ResolvedColor{accentFG, raw, defaultInk(!dark), defaultInk(dark)}
 	for _, target := range targets {
 		cand := ensureContrastAgainst(start, coreBgs, nonTextMinRatio, target, true)
-		if minContrastAgainst(cand, coreBgs) >= 3.0 &&
-			textContrastOK(textCol, cand, coreBgs, selectionAAContrast) {
+		if minContrastAgainst(cand, coreBgs) < 3.0 {
+			continue
+		}
+		if contrastRatio(textCol, cand) < selectionAAContrast {
+			cand = refineSelectionForText(cand, textCol, coreBgs, target)
+		}
+		txt := contrastRatio(textCol, cand)
+		if txt >= selectionAAContrast {
 			return cand
 		}
+		if !hasBest || txt > bestTxt+1e-3 {
+			bestCand = cand
+			bestTxt = txt
+			hasBest = true
+		}
 	}
+
 	fallback := ref.Selection.Resolve(ref)
-	if fallback.A > 0 {
-		fallback.A = 1
+	if fallback.A >= 1 &&
+		minContrastAgainst(fallback, coreBgs) >= 3.0 &&
+		contrastRatio(textCol, fallback) >= selectionAAContrast {
 		return fallback
 	}
-	return ensureContrastAgainst(start, coreBgs, nonTextMinRatio, defaultInk(dark), true)
+	if hasBest {
+		return bestCand
+	}
+	return ensureContrastFlexible(start, coreBgs, nonTextMinRatio, defaultInk(dark), true)
+}
+
+func refineSelectionForText(
+	cand, textCol core.ResolvedColor,
+	coreBgs []core.ResolvedColor,
+	target core.ResolvedColor,
+) core.ResolvedColor {
+	far := farBW(textCol)
+	best := cand
+	bestTxt := contrastRatio(textCol, cand)
+	for _, toward := range [3]core.ResolvedColor{target, far, oppositeBW(far)} {
+		c2 := ensureContrastAgainst(cand, []core.ResolvedColor{textCol}, selectionAAContrast, toward, false)
+		if minContrastAgainst(c2, coreBgs) < 3.0 {
+			continue
+		}
+		txt := contrastRatio(textCol, c2)
+		if txt >= selectionAAContrast {
+			return c2
+		}
+		if txt > bestTxt+1e-3 {
+			best = c2
+			bestTxt = txt
+		}
+	}
+	return best
 }
 
 func deriveSelectionInactive(
 	ref *core.Theme,
 	textCol core.ResolvedColor,
-	coreBgs []core.ResolvedColor,
+	surfaceBgs, coreBgs []core.ResolvedColor,
 	dark, hc bool,
 ) core.ResolvedColor {
 	minContrast := selectionAAContrast
@@ -289,26 +398,31 @@ func deriveSelectionInactive(
 	}
 
 	sel := ref.SelectionInactive.Resolve(ref)
-	if ref.SelectionInactive == (core.Color{}) || !(sel.A > 0) {
+	if ref.SelectionInactive == (core.Color{}) || !(sel.A > 0) || (hc && sel.A < 1) {
 		sel = defaultSelectionInactive(dark, hc)
 	}
-	if textContrastOK(textCol, sel, coreBgs, minContrast) {
-		return sel
-	}
 	if !hc && sel.A < 1 {
-		for _, scale := range [...]float32{0.8, 0.6, 0.4, 0.25, 0.15} {
-			cand := sel.WithAlpha(sel.A * scale)
-			if textContrastOK(textCol, cand, coreBgs, minContrast) {
-				return cand
-			}
+		alphas := [6]float32{
+			sel.A * 1.0,
+			sel.A * 0.8,
+			sel.A * 0.6,
+			sel.A * 0.4,
+			sel.A * 0.25,
+			sel.A * 0.15,
+		}
+		if cand, ok := pickAlphaCandidate(sel, textCol, surfaceBgs, alphas[:], minContrast); ok {
+			return cand
+		}
+		if cand, ok := pickAlphaCandidate(sel, textCol, coreBgs, alphas[:], minContrast); ok {
+			return cand
+		}
+	} else {
+		sel.A = 1
+		if contrastRatio(textCol, sel) >= minContrast {
+			return sel
 		}
 	}
-	// Neutral fallback moving toward the base surface guarantees legibility
-	// without tinting unfocused selection with the accent hue.
-	neutral := defaultSelectionInactive(dark, hc)
-	neutral.A = 1
-	target := coreBgs[0]
-	return ensureContrastAgainst(neutral, []core.ResolvedColor{textCol}, minContrast, target, false)
+	return ensureOpaqueTextBackground(defaultSelectionInactive(dark, hc), textCol, coreBgs[0], minContrast)
 }
 
 func defaultSelectionInactive(dark, hc bool) core.ResolvedColor {
@@ -322,6 +436,21 @@ func defaultSelectionInactive(dark, hc bool) core.ResolvedColor {
 	default:
 		return core.RGBA(0x808080, 0.25).Resolve(nil)
 	}
+}
+
+func ensureOpaqueTextBackground(
+	seed, textCol, baseBg core.ResolvedColor,
+	minContrast float64,
+) core.ResolvedColor {
+	seed.A = 1
+	if contrastRatio(textCol, seed) >= minContrast {
+		return seed
+	}
+	target := farBW(textCol)
+	if contrastRatio(textCol, baseBg) >= minContrast {
+		target = baseBg
+	}
+	return ensureContrastAgainst(seed, []core.ResolvedColor{textCol}, minContrast, target, false)
 }
 
 func textContrastOK(textCol, overlay core.ResolvedColor, bgs []core.ResolvedColor, minRatio float64) bool {
@@ -383,6 +512,43 @@ func relativeLuminance(c core.ResolvedColor) float64 {
 		0.0722*srgbChannelLuminance(c.B)
 }
 
+func grayForLuminance(lum float64) core.ResolvedColor {
+	if math.IsNaN(lum) || lum <= 0 {
+		lum = 0
+	} else if lum >= 1 {
+		lum = 1
+	}
+	var v float64
+	if lum <= 0.04045/12.92 {
+		v = lum * 12.92
+	} else {
+		v = 1.055*math.Pow(lum, 1.0/2.4) - 0.055
+	}
+	fv := float32(v)
+	return core.ResolvedColor{R: fv, G: fv, B: fv, A: 1}
+}
+
+func maxGapContrastGray(peers []core.ResolvedColor) (core.ResolvedColor, bool) {
+	if len(peers) < 2 {
+		return core.ResolvedColor{}, false
+	}
+	lums := make([]float64, len(peers))
+	for i, p := range peers {
+		lums[i] = relativeLuminance(p)
+	}
+	slices.Sort(lums)
+	bestGap := -1.0
+	var bestLum float64
+	for i := range len(lums) - 1 {
+		gap := (lums[i+1] + 0.05) / (lums[i] + 0.05)
+		if gap > bestGap {
+			bestGap = gap
+			bestLum = math.Sqrt((lums[i]+0.05)*(lums[i+1]+0.05)) - 0.05
+		}
+	}
+	return grayForLuminance(bestLum), true
+}
+
 // contrastRatio returns the WCAG 2.2 luminance contrast ratio in [1, 21].
 // Translucent foreground colors are composited over bg first.
 func contrastRatio(fg, bg core.ResolvedColor) float64 {
@@ -404,6 +570,18 @@ func minContrastAgainst(fg core.ResolvedColor, bgs []core.ResolvedColor) float64
 	return best
 }
 
+func contrastScore(col core.ResolvedColor, peers []core.ResolvedColor, colorIsFg bool) float64 {
+	col.A = 1
+	if colorIsFg {
+		return minContrastAgainst(col, peers)
+	}
+	best := math.MaxFloat64
+	for _, fg := range peers {
+		best = min(best, contrastRatio(fg, col))
+	}
+	return best
+}
+
 // ensureContrastAgainst moves c linearly toward target until it meets minRatio
 // against every color in peers (18-step bisection).
 func ensureContrastAgainst(
@@ -413,35 +591,72 @@ func ensureContrastAgainst(
 	target core.ResolvedColor,
 	colorIsFg bool,
 ) core.ResolvedColor {
-	check := func(col core.ResolvedColor) float64 {
-		col.A = 1
-		if colorIsFg {
-			return minContrastAgainst(col, peers)
-		}
-		best := math.MaxFloat64
-		for _, fg := range peers {
-			best = min(best, contrastRatio(fg, col))
-		}
-		return best
-	}
 	c.A = 1
-	if check(c) >= minRatio {
+	if contrastScore(c, peers, colorIsFg) >= minRatio {
 		return c
 	}
 	target.A = 1
-	if check(target) < minRatio {
+	if contrastScore(target, peers, colorIsFg) < minRatio {
 		return target
 	}
 	lo, hi := float32(0), float32(1)
 	for range 18 {
 		mid := (lo + hi) * 0.5
-		if check(c.Mix(target, mid)) >= minRatio {
+		if contrastScore(c.Mix(target, mid), peers, colorIsFg) >= minRatio {
 			hi = mid
 		} else {
 			lo = mid
 		}
 	}
+	if hi == 1 {
+		return target
+	}
 	out := c.Mix(target, hi)
 	out.A = 1
 	return out
+}
+
+// ensureContrastFlexible tries preferredTarget first, then the opposite polarity,
+// and finally selects the globally best candidate (including the largest-gap gray)
+// when no candidate can meet minRatio against every peer.
+func ensureContrastFlexible(
+	c core.ResolvedColor,
+	peers []core.ResolvedColor,
+	minRatio float64,
+	preferredTarget core.ResolvedColor,
+	colorIsFg bool,
+) core.ResolvedColor {
+	c.A = 1
+	if contrastScore(c, peers, colorIsFg) >= minRatio {
+		return c
+	}
+	preferredTarget.A = 1
+	if contrastScore(preferredTarget, peers, colorIsFg) >= minRatio {
+		return ensureContrastAgainst(c, peers, minRatio, preferredTarget, colorIsFg)
+	}
+	alt := oppositeBW(preferredTarget)
+	if contrastScore(alt, peers, colorIsFg) >= minRatio {
+		return ensureContrastAgainst(c, peers, minRatio, alt, colorIsFg)
+	}
+
+	var candBuf [4]core.ResolvedColor
+	candBuf[0] = c
+	n := 1
+	if mid, ok := maxGapContrastGray(peers); ok {
+		candBuf[n] = mid
+		n++
+	}
+	candBuf[n] = preferredTarget
+	candBuf[n+1] = alt
+	n += 2
+
+	best := candBuf[0]
+	bestScore := contrastScore(best, peers, colorIsFg)
+	for _, cand := range candBuf[1:n] {
+		if score := contrastScore(cand, peers, colorIsFg); score > bestScore {
+			best = cand
+			bestScore = score
+		}
+	}
+	return best
 }

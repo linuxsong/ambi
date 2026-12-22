@@ -155,6 +155,22 @@ func (s *subList) notify(pass *notifyPass, dirty bool) {
 	}
 }
 
+func (s *subList) forEach(fn func(subscriber)) {
+	if s == nil || fn == nil {
+		return
+	}
+	for i := range s.n {
+		if s.inline[i] != nil {
+			fn(s.inline[i])
+		}
+	}
+	for _, sub := range s.more {
+		if sub != nil {
+			fn(sub)
+		}
+	}
+}
+
 type notifyPass struct {
 	app        *App
 	id         uint64
@@ -309,13 +325,21 @@ func (p *notifyPass) flushSelectors() {
 		app.flushingSelDepth++
 		defer func() { app.flushingSelDepth-- }()
 	}
+	var active *selectorCore
+	defer func() {
+		if active != nil {
+			active.markSubsCheckOnly(nil)
+		}
+	}()
 	for {
 		sel, ok := p.popSelector()
 		if !ok {
 			return
 		}
 		sel.queued = false
+		active = sel
 		sel.reconcileAndNotify(p)
+		active = nil
 	}
 }
 
@@ -384,7 +408,14 @@ func (s *sourceCore) depIsStale() bool { return false }
 
 func (s *sourceCore) depPull(*notifyPass, string, *App) *verifyReadContext { return nil }
 
-func (s *sourceCore) depPeekVersionReadOnly(*verifyReadContext) uint64 { return s.version }
+func (s *sourceCore) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
+	var vrcApp *App
+	if vrc != nil {
+		vrcApp = vrc.app
+	}
+	checkGraphOwner(s.ownerApp, nil, vrcApp, "State")
+	return s.version
+}
 
 func (s *sourceCore) depSubscribe(sub subscriber) { s.subs.add(sub) }
 

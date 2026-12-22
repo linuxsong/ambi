@@ -405,8 +405,10 @@ func (a *App) drainPendingEffects() {
 			}
 			clear(a.pendingEffects)
 			a.pendingEffects = a.pendingEffects[:0]
+			markSeen := make(map[subscriber]struct{})
 			for _, sel := range a.pendingSel {
 				sel.queued = false
+				sel.markSubsCheckOnly(markSeen)
 			}
 			clear(a.pendingSel)
 			a.pendingSel = a.pendingSel[:0]
@@ -645,16 +647,16 @@ func (c *computedContext) captureApp(target *App, op string) {
 		panic(lifecyclePhaseError{op: op, phase: "cross-app access"})
 	}
 	target.checkUIThread(op)
-	if target.isVerifyReadOnly() {
+	if c.peekOp != "" {
+		checkPeekAllowed(target, c.peekOp)
+		c.peekOp = ""
+	}
+	if c.readOnly || target.isVerifyReadOnly() {
 		c.capturedApp = target
 		c.enterVerifyReadOnly(target.verifyCtxForReadOnly())
 		return
 	}
-	if c.peekOp != "" {
-		checkPeekAllowed(target, c.peekOp)
-	}
 	c.capturedApp = target
-	c.peekOp = ""
 	c.prevPhase = target.phase
 	target.phase = phaseComputed
 	c.phasePushed = true
@@ -706,7 +708,10 @@ func readSourceDep(rc ReadContext, dep depNode, op string) {
 		return
 	}
 	if vrc != nil {
-		checkOwnerMatch(owner, app, op)
+		resolved := checkGraphOwner(owner, nil, app, op)
+		if cc, ok := rc.(*computedContext); ok && cc.constraintApp() == nil && resolved != nil {
+			cc.capturedApp = resolved
+		}
 		return
 	}
 	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
@@ -742,7 +747,11 @@ func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track
 			return nil, nil, false, true
 		}
 		if ctx.readOnly {
-			return ctx.effectiveApp(), ctx.verifyCtx, false, false
+			roApp := ctx.constraintApp()
+			if roApp == nil && ctx.verifyCtx != nil {
+				roApp = ctx.verifyCtx.app
+			}
+			return roApp, ctx.verifyCtx, false, false
 		}
 		return ctx.effectiveApp(), nil, true, false
 	case *Cx:

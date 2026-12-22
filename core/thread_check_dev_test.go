@@ -31,4 +31,19 @@ func TestCrossThreadWriteAndPeekPanic(t *testing.T) {
 	list := NewList(1, 2, 3)
 	_ = list.Len(cx)
 	runOffThread("List.SplicesSince", func() { _, _, _ = list.SplicesSince(0) })
+
+	// Unbound nodes with a bound leaf must reject off-thread VerifyReadOnly reads.
+	sUnbound := NewState(5)
+	ubC2 := NewComputed(func(rc ReadContext) int { return sUnbound.Get(rc) + 1 })
+	ubSel2 := NewSelector(func(rc ReadContext) int { return sUnbound.Get(rc) })
+	ubTr2 := NewReadTracker()
+	_ = ubC2.Peek()
+	_ = ubSel2.Is(nil, 5)
+	ubTr2.Track(nil, func(rc ReadContext) { _ = sUnbound.Get(rc) })
+	_ = sUnbound.Get(cx)
+	vrcNil := &verifyReadContext{}
+	runOffThread("VerifyReadOnly unbound Computed.Get", func() { _ = ubC2.Get(vrcNil) })
+	runOffThread("VerifyReadOnly unbound Selector.Is", func() { _ = ubSel2.Is(vrcNil, 5) })
+	runOffThread("VerifyReadOnly unbound ReadTracker.Version", func() { _ = ubTr2.Version(vrcNil) })
+	runOffThread("VerifyReadOnly unbound ReadTracker.Track", func() { ubTr2.Track(vrcNil, func(ReadContext) {}) })
 }

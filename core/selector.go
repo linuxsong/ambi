@@ -9,7 +9,7 @@ type selectorCore struct {
 	core        computedCore
 	queued      bool
 	activeSubs  int
-	reconcileFn func(pass *notifyPass)
+	reconcileFn func(pass *notifyPass, markSeen map[subscriber]struct{})
 }
 
 func (s *selectorCore) onInvalidate(pass *notifyPass, dirty bool) {
@@ -29,7 +29,13 @@ func (s *selectorCore) onInvalidate(pass *notifyPass, dirty bool) {
 
 func (s *selectorCore) reconcileAndNotify(pass *notifyPass) {
 	if s.reconcileFn != nil {
-		s.reconcileFn(pass)
+		s.reconcileFn(pass, nil)
+	}
+}
+
+func (s *selectorCore) markSubsCheckOnly(seen map[subscriber]struct{}) {
+	if s.reconcileFn != nil {
+		s.reconcileFn(nil, seen)
 	}
 }
 
@@ -135,13 +141,81 @@ func NewSelector[K comparable](source func(rc ReadContext) K) *Selector[K] {
 		_, roVrc := s.pull(sink, peekOp, expectedApp)
 		return roVrc
 	}
-	s.sel.reconcileFn = func(pass *notifyPass) {
+	s.sel.reconcileFn = func(pass *notifyPass, markSeen map[subscriber]struct{}) {
+		if pass == nil {
+			s.markBucketsCheckOnly(markSeen)
+			return
+		}
 		if s.sel.activeSubs == 0 {
 			return
 		}
 		_, _ = s.pull(pass, "", s.sel.core.ownerApp)
 	}
 	return s
+}
+
+func (s *Selector[K]) markBucketsCheckOnly(seen map[subscriber]struct{}) {
+	if seen == nil {
+		seen = make(map[subscriber]struct{})
+	}
+	if _, visited := seen[&s.sel]; visited {
+		return
+	}
+	seen[&s.sel] = struct{}{}
+	markNode := func(sub subscriber) {
+		markSubscriberCheckOnly(sub, seen)
+	}
+	for _, head := range s.buckets {
+		for b := head; b != nil; b = b.next {
+			b.subs.forEach(markNode)
+		}
+	}
+	for b := s.nanBucket; b != nil; b = b.next {
+		b.subs.forEach(markNode)
+	}
+	for _, b := range s.specialBuckets {
+		if b != nil {
+			b.subs.forEach(markNode)
+		}
+	}
+}
+
+func markSubscriberCheckOnly(sub subscriber, seen map[subscriber]struct{}) {
+	if sub == nil {
+		return
+	}
+	if _, visited := seen[sub]; visited {
+		return
+	}
+	if sel, ok := sub.(*selectorCore); ok {
+		if sel.core.state == computedClean {
+			sel.core.state = computedCheck
+		}
+		sel.markSubsCheckOnly(seen)
+		return
+	}
+	seen[sub] = struct{}{}
+	switch node := sub.(type) {
+	case *computedCore:
+		if node.state == computedClean {
+			node.state = computedCheck
+		}
+		node.subs.forEach(func(next subscriber) {
+			markSubscriberCheckOnly(next, seen)
+		})
+	case *ReadTracker:
+		if node.state == computedClean {
+			node.state = computedCheck
+		}
+		node.subs.forEach(func(next subscriber) {
+			markSubscriberCheckOnly(next, seen)
+		})
+	case *effectNode:
+		if node.state == computedClean {
+			node.state = computedCheck
+		}
+	default:
+	}
 }
 
 func (s *Selector[K]) normalizeKey(key K) K {
@@ -221,51 +295,39 @@ func classifyInterfaceKey[K comparable](key K) (isNaN bool, uncomparable bool) {
 }
 
 func (s *Selector[K]) evalReadOnly(vrc *verifyReadContext) K {
-	return evalReadOnlyWithCache(&s.sel.core, vrc, "core: cycle detected in Selector evaluation", s.normFn)
+	return evalReadOnlyWithCache(&s.sel.core, vrc, nil, "core: cycle detected in Selector evaluation", s.normFn)
+}
+
+func (s *Selector[K]) evalReadOnlyWithApp(vrc *verifyReadContext, expectedApp *App) K {
+	return evalReadOnlyWithCache(&s.sel.core, vrc, expectedApp, "core: cycle detected in Selector evaluation", s.normFn)
 }
 
 func (s *Selector[K]) pull(sink *notifyPass, peekOp string, expectedApp *App) (K, *verifyReadContext) {
 	if s.sel.core.evaluating {
 		panic("core: cycle detected in Selector evaluation")
 	}
-	if owner := s.sel.core.ownerApp; owner != nil {
-		checkOwnerMatch(expectedApp, owner, "Selector")
-		owner.checkUIThread("Selector")
-		if owner.isVerifyReadOnly() {
-			vrc := owner.verifyCtxForReadOnly()
-			return s.evalReadOnly(vrc), vrc
-		}
-		if peekOp != "" {
-			checkPeekAllowed(owner, peekOp)
-			peekOp = ""
-		}
-		expectedApp = owner
-	} else if len(s.sel.core.deps) > 0 {
-		if foundApp := collectGraphApp(s.sel.core.deps, "Selector"); foundApp != nil {
-			checkOwnerMatch(expectedApp, foundApp, "Selector")
-			foundApp.checkUIThread("Selector")
-			if foundApp.isVerifyReadOnly() {
-				vrc := foundApp.verifyCtxForReadOnly()
-				return s.evalReadOnly(vrc), vrc
-			}
-			if peekOp != "" {
-				checkPeekAllowed(foundApp, peekOp)
-				peekOp = ""
-			}
-			expectedApp = foundApp
-		}
+	resolved, nextPeekOp, roVrc := resolvePullApp(s.sel.core.ownerApp, s.sel.core.deps, expectedApp, peekOp, "Selector")
+	if roVrc != nil {
+		return s.evalReadOnlyWithApp(roVrc, resolved), roVrc
+	}
+	if resolved != nil {
+		expectedApp = resolved
+		peekOp = nextPeekOp
 	}
 	var val K
-	var roVrc *verifyReadContext
 	switch {
 	case !s.sel.core.hasValue || s.sel.core.state == computedDirty:
 		val, roVrc = evalComputed(&s.sel.core, &s.activeKey, s.equal, s.normFn, sink, peekOp, expectedApp)
 	case s.sel.core.ownerApp != nil && s.sel.core.state == computedClean && s.sel.core.active && !hasPendingSelectors(s.sel.core.ownerApp, sink):
 		val = s.activeKey
 	default:
-		changed, depsRO := s.sel.core.depsChanged(sink, peekOp, expectedApp)
+		changed, resolvedApp, depsRO := s.sel.core.depsChanged(sink, peekOp, expectedApp)
 		if depsRO != nil {
-			return s.evalReadOnly(depsRO), depsRO
+			return s.evalReadOnlyWithApp(depsRO, resolvedApp), depsRO
+		}
+		if resolvedApp != nil {
+			expectedApp = resolvedApp
+			peekOp = ""
 		}
 		if changed {
 			val, roVrc = evalComputed(&s.sel.core, &s.activeKey, s.equal, s.normFn, sink, peekOp, expectedApp)
@@ -478,12 +540,15 @@ func (s *Selector[K]) Is(rc ReadContext, key K) bool {
 		return s.isUntracked(key)
 	}
 	if vrc != nil {
-		checkOwnerMatch(s.sel.core.ownerApp, app, "Selector.Is")
+		resolved := checkGraphOwner(s.sel.core.ownerApp, s.sel.core.deps, app, "Selector.Is")
+		if cc, ok := rc.(*computedContext); ok && cc.constraintApp() == nil && resolved != nil {
+			cc.capturedApp = resolved
+		}
 		norm, _, uncomp := s.classifyKeyBucket(key)
 		if uncomp {
 			return false
 		}
-		return equalWithKind(s.cmp, s.evalReadOnly(vrc), norm)
+		return equalWithKind(s.cmp, s.evalReadOnlyWithApp(vrc, resolved), norm)
 	}
 	cc, isCC := rc.(*computedContext)
 	if isCC && cc.app == nil {
@@ -535,13 +600,13 @@ func (s *Selector[K]) Is(rc ReadContext, key K) bool {
 }
 
 func (s *Selector[K]) isUntracked(key K) bool {
-	checkPeekAllowed(s.sel.core.ownerApp, "Selector.Is(nil)")
+	resolved, _, roVrc := resolvePullApp(s.sel.core.ownerApp, s.sel.core.deps, nil, "Selector.Is(nil)", "Selector.Is(nil)")
 	norm, _, uncomp := s.classifyKeyBucket(key)
 	if uncomp {
 		return false
 	}
-	if s.sel.core.ownerApp != nil && s.sel.core.ownerApp.isVerifyReadOnly() {
-		return equalWithKind(s.cmp, s.evalReadOnly(s.sel.core.ownerApp.verifyCtxForReadOnly()), norm)
+	if roVrc != nil {
+		return equalWithKind(s.cmp, s.evalReadOnlyWithApp(roVrc, resolved), norm)
 	}
 	if s.sel.core.ownerApp != nil && s.sel.core.state == computedClean && s.sel.core.active && s.sel.core.hasValue &&
 		!s.sel.core.evaluating && !hasPendingSelectors(s.sel.core.ownerApp, nil) &&
@@ -565,7 +630,7 @@ func (s *Selector[K]) isFromUnboundComputed(cc *computedContext, key K) bool {
 		return false
 	}
 	if cc.readOnly {
-		return equalWithKind(s.cmp, s.evalReadOnly(cc.verifyCtx), norm)
+		return equalWithKind(s.cmp, s.evalReadOnlyWithApp(cc.verifyCtx, cc.constraintApp()), norm)
 	}
 	val, roVrc := s.pull(cc.sink, cc.peekOp, cc.constraintApp())
 	if roVrc != nil {
@@ -574,9 +639,13 @@ func (s *Selector[K]) isFromUnboundComputed(cc *computedContext, key K) bool {
 	}
 	if s.sel.core.ownerApp != nil {
 		cc.captureApp(s.sel.core.ownerApp, "Selector.Is")
-		if cc.readOnly {
-			return equalWithKind(s.cmp, s.evalReadOnly(cc.verifyCtx), norm)
+	} else if len(s.sel.core.deps) > 0 {
+		if foundApp := collectGraphApp(s.sel.core.deps, "Selector.Is"); foundApp != nil {
+			cc.captureApp(foundApp, "Selector.Is")
 		}
+	}
+	if cc.readOnly {
+		return equalWithKind(s.cmp, s.evalReadOnlyWithApp(cc.verifyCtx, cc.constraintApp()), norm)
 	}
 	match := equalWithKind(s.cmp, val, norm)
 	if bucket := s.getOrCreateBucketNormalized(norm, isNaN); bucket != nil {

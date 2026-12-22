@@ -35,6 +35,7 @@ type overlayTitleBar struct {
 	zoomed    bool
 
 	frameNotification objc.ID
+	observingLayout   bool
 	refreshQueued     bool
 	updating          bool
 	mouseDown         objc.ID // retained while the primary press is in progress
@@ -67,9 +68,13 @@ func (w *window) configureOverlay(opts platform.WindowOptions) {
 
 func (w *window) startTitleBarObservation() {
 	bar := w.titleBar
+	if bar == nil || bar.observingLayout {
+		return
+	}
 	bar.frameNotification = send(nsString(titleBarFrameChanged), "retain")
 	send(w.nsWindow, "addObserver:forKeyPath:options:context:", w.delegate,
 		nsString(titleBarLayoutKey), uint64(0), titleBarLayoutContext)
+	bar.observingLayout = true
 	w.updateTitleBar()
 }
 
@@ -79,13 +84,24 @@ func (w *window) endTitleBarObservation() {
 		return
 	}
 	w.saveTitleBarMouseDown(0)
-	send(w.nsWindow, "removeObserver:forKeyPath:context:", w.delegate, nsString(titleBarLayoutKey), titleBarLayoutContext)
-	center := send(class("NSNotificationCenter"), "defaultCenter")
-	send(center, "removeObserver:name:object:", w.delegate, bar.frameNotification, objc.ID(0))
-	for _, button := range bar.buttons {
-		send(button.view, "release")
+	if bar.observingLayout && w.nsWindow != 0 && w.delegate != 0 {
+		send(w.nsWindow, "removeObserver:forKeyPath:context:", w.delegate, nsString(titleBarLayoutKey), titleBarLayoutContext)
 	}
-	send(bar.frameNotification, "release")
+	bar.observingLayout = false
+	if bar.frameNotification != 0 {
+		center := send(class("NSNotificationCenter"), "defaultCenter")
+		send(center, "removeObserver:name:object:", w.delegate, bar.frameNotification, objc.ID(0))
+	}
+	for i := range bar.buttons {
+		if bar.buttons[i].view != 0 {
+			send(bar.buttons[i].view, "release")
+			bar.buttons[i].view = 0
+		}
+	}
+	if bar.frameNotification != 0 {
+		send(bar.frameNotification, "release")
+		bar.frameNotification = 0
+	}
 	w.titleBar = nil
 }
 

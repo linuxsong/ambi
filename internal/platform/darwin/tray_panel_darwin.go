@@ -126,7 +126,9 @@ func (a *app) NewTrayPanel(tr platform.Tray, opts platform.TrayPanelOptions, h p
 		Appearance: opts.Appearance,
 		Hidden:     true,
 	}
-	w, err := initWindow(a, nsWin, rect, winOpts, nil, p, h)
+	var w *window
+	var err error
+	withPool(func() { w, err = initWindow(a, nsWin, rect, winOpts, nil, p, h) })
 	if err != nil {
 		return nil, err
 	}

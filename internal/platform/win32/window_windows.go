@@ -71,6 +71,7 @@ type window struct {
 	restoringAncestors bool
 	inSizeMove         bool // in the system's move/resize loop
 	inFrame            bool
+	activateGen        uint32
 
 	frameCadence
 	cursor platform.Cursor
@@ -80,6 +81,7 @@ type window struct {
 	tracking          bool // TrackMouseEvent(TME_LEAVE) is armed
 	trackingNonClient bool // likewise for TME_NONCLIENT
 	mouseCapture
+	pointers win32PointerState
 
 	// Keyboard state.
 	altGr       bool              // AltGr is held (see key)
@@ -489,14 +491,9 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 			return w.def(m, wParam, ^uintptr(0))
 		}
 	case wmActivate:
-		if w.panel != nil {
-			if wParam&0xffff == waInactive {
-				w.panel.noteDeactivating(lParam)
-			} else {
-				w.panel.clearPendingDeactivation()
-			}
+		if !w.handleActivate(wParam, lParam) {
+			return 0
 		}
-		w.webActivation(wParam&0xffff != 0)
 	case wmSetFocus:
 		if w.webMenuFocus != menuWebFocusIdle {
 			w.focusChanged(true)
@@ -636,29 +633,44 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 			}
 		}
 	case wmMouseMove:
+		if res, ok := w.suppressMouseMessage(m); ok {
+			return res
+		}
 		w.mouseMove(lParamPoint(lParam), false)
 		return 0
 	case wmMouseLeave:
 		w.mouseLeave(false)
 		return 0
 	case wmLButtonDown, wmRButtonDown, wmMButtonDown:
+		if res, ok := w.suppressMouseMessage(m); ok {
+			return res
+		}
 		w.altTap = false
 		if b, ok := win32PointerButton(m, wParam); ok {
-			w.buttonDown(b, lParamPoint(lParam))
+			w.buttonDown(b, lParamPoint(lParam), false)
 		}
 		return 0
 	case wmLButtonUp, wmRButtonUp, wmMButtonUp:
+		if res, ok := w.suppressMouseMessage(m); ok {
+			return res
+		}
 		if b, ok := win32PointerButton(m, wParam); ok {
 			w.buttonUp(b, lParamPoint(lParam))
 		}
 		return 0
 	case wmXButtonDown:
+		if res, ok := w.suppressMouseMessage(m); ok {
+			return res
+		}
 		w.altTap = false
 		if b, ok := win32PointerButton(m, wParam); ok {
-			w.buttonDown(b, lParamPoint(lParam))
+			w.buttonDown(b, lParamPoint(lParam), false)
 			return 1
 		}
 	case wmXButtonUp:
+		if res, ok := w.suppressMouseMessage(m); ok {
+			return res
+		}
 		if b, ok := win32PointerButton(m, wParam); ok {
 			w.buttonUp(b, lParamPoint(lParam))
 			return 1
@@ -679,7 +691,7 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 	case wmNCLButtonDown, wmNCLButtonDblClk:
 		w.altTap = false
 		if w.overlayActive() && titleBarButton(wParam) {
-			w.buttonDown(platform.PointerButtonPrimary, w.clientPoint(lParamPoint(lParam)))
+			w.buttonDown(platform.PointerButtonPrimary, w.clientPoint(lParamPoint(lParam)), true)
 			return 0
 		}
 	case wmNCLButtonUp:
@@ -690,7 +702,7 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 	case wmNCRButtonDown, wmNCRButtonDblClk:
 		w.altTap = false
 		if w.overlayActive() && wParam == htCaption {
-			w.buttonDown(platform.PointerButtonSecondary, w.clientPoint(lParamPoint(lParam)))
+			w.buttonDown(platform.PointerButtonSecondary, w.clientPoint(lParamPoint(lParam)), true)
 			return 0
 		}
 	case wmNCRButtonUp:
@@ -698,8 +710,14 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 			w.buttonUp(platform.PointerButtonSecondary, w.clientPoint(lParamPoint(lParam)))
 			return 0
 		}
-	case wmNCMButtonDown, wmNCXButtonDown, wmCancelMode:
+	case wmNCMButtonDown, wmNCXButtonDown:
 		w.altTap = false
+	case wmCancelMode:
+		w.altTap = false
+		w.cancelAllPointers(false)
+		if w.closed {
+			return 0
+		}
 	case wmCaptureChanged:
 		if lParam != w.hwnd {
 			w.captureLost()
@@ -712,6 +730,10 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 		if w.dm.ready {
 			w.handleDMPointerHitTest(wParam)
 			return 0
+		}
+	case wmPointerEnter, wmPointerLeave, wmPointerDown, wmPointerUpdate, wmPointerUp, wmPointerCaptureChanged:
+		if res, ok := w.handlePointerMessage(m, wParam, lParam); ok {
+			return res
 		}
 	case wmKeyDown, wmSysKeyDown, wmKeyUp, wmSysKeyUp:
 		return w.key(m, wParam, lParam)
@@ -1001,7 +1023,28 @@ func windowFromPoint(pt point) uintptr {
 	return call(procWindowFromPoint, uintptr(uint32(pt.x))|uintptr(uint32(pt.y))<<32)
 }
 
-func (w *window) buttonDown(b platform.PointerButton, pt point) {
+func (w *window) handleActivate(wParam, lParam uintptr) bool {
+	w.activateGen++
+	gen := w.activateGen
+	active := wParam&0xffff != waInactive
+	if w.panel != nil {
+		if active {
+			w.panel.clearPendingDeactivation()
+		} else {
+			w.panel.noteDeactivating(lParam)
+		}
+	}
+	if !active && len(w.pointers.entries) > 0 {
+		w.cancelAllPointers(false)
+		if w.closed || w.activateGen != gen {
+			return false
+		}
+	}
+	w.webActivation(active)
+	return !w.closed && w.activateGen == gen
+}
+
+func (w *window) buttonDown(b platform.PointerButton, pt point, nonClient bool) {
 	bit, okMask := b.Mask()
 	idx, okIdx := b.Index()
 	if !okMask || !okIdx {
@@ -1022,7 +1065,11 @@ func (w *window) buttonDown(b platform.PointerButton, pt point) {
 			return
 		}
 	}
+	wasZero := w.buttons == 0
 	w.buttons |= bit
+	if wasZero {
+		w.ncCapture = nonClient
+	}
 	t := uint32(call(procGetMessageTime))
 	n := w.clicks.press(b, t, pt.x, pt.y, uint32(call(procGetDoubleClickTime)),
 		systemMetric(smCXDoubleClk, w.dpi), systemMetric(smCYDoubleClk, w.dpi))
@@ -1038,6 +1085,9 @@ func (w *window) buttonUp(b platform.PointerButton, pt point) {
 		return // pressed elsewhere
 	}
 	w.buttons &^= bit
+	if w.buttons == 0 {
+		w.ncCapture = false
+	}
 	// Read before the handler, which may run a nested message loop.
 	at := postedTime()
 	w.pointerAt(platform.PointerUp, pt, b, w.downClicks[idx], at)
@@ -1448,10 +1498,17 @@ func (w *window) Hide() {
 	if w.geomPhase.isPending() {
 		w.geomPhase = win32PhaseIdle
 	}
+	w.cancelAllPointers(false)
+	if w.closed || w.hidden {
+		return
+	}
 	w.leaveExternalDrag()
+	if w.closed || w.hidden {
+		return
+	}
 	if w.geomPhase.isFullScreen() {
 		w.exitFullScreen(false)
-		if w.closed {
+		if w.closed || w.hidden {
 			return
 		}
 	}
@@ -1463,16 +1520,21 @@ func (w *window) Hide() {
 		return
 	}
 	call(procShowWindow, w.hwnd, swHide)
-	if !w.closed {
-		w.hidden = true
-		w.clearAccessibilityAnnouncements()
-		if initializing && w.geomPhase == win32PhaseInitializing {
-			w.geomPhase = win32PhaseIdle
-		}
-		w.p.enterUI()
-		w.h.VisibilityChanged(false)
-		w.p.leaveUI()
+	if w.closed || w.hidden {
+		return
 	}
+	w.hidden = true
+	w.clearAccessibilityAnnouncements()
+	if initializing && w.geomPhase == win32PhaseInitializing {
+		w.geomPhase = win32PhaseIdle
+	}
+	w.cancelAllPointers(false)
+	if w.closed || !w.hidden {
+		return
+	}
+	w.p.enterUI()
+	w.h.VisibilityChanged(false)
+	w.p.leaveUI()
 }
 
 // retire removes the window from dispatch.
@@ -1481,6 +1543,8 @@ func (w *window) retire() {
 	w.refreshPlacement()
 	w.reportedState = w.currentState()
 	w.closed = true
+	w.ncCapture = false
+	w.cancelAllPointers(true)
 	w.leaveExternalDragOnClose()
 	if w.geomPhase.fullScreenStyleActive() && w.menu != 0 {
 		call(procDestroyMenu, w.menu)

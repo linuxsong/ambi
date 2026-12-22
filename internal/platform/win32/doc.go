@@ -37,7 +37,15 @@
 // Input: coordinates are logical pixels (physical / DPI × 96). Click
 // counts are counted with the system's double-click time and rectangle
 // (CS_DBLCLKS would stop at double clicks); a press captures the mouse
-// until all buttons are up, and Leave comes from TrackMouseEvent. Precision
+// until all buttons are up, and Leave comes from TrackMouseEvent. Touch and
+// pen input use WM_POINTER* (dynamically probed without EnableMouseInPointer):
+// PT_TOUCH and PT_PEN are tracked per contact with unique positive PointerID
+// values, normalized pressure (0.5 fallback on active contact without hardware
+// pressure), contact geometry, tilt, twist, barrel button, and eraser state,
+// while handled messages return 0 and residual client WM_MOUSE* messages
+// carrying MI_WP_SIGNATURE are dropped to avoid double delivery. Non-client
+// WM_NCPOINTER* messages stay on DefWindowProc so overlay title bars keep
+// native drag, resize, and caption buttons. Precision
 // touchpad gestures use DirectManipulation (lazily created per window after
 // the first frame, including on windows/arm64 via a pure-Go assembly
 // trampoline for ZoomToRect): DM_POINTERHITTEST binds PT_TOUCHPAD contacts,

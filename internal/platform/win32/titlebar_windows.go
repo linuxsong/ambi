@@ -109,8 +109,24 @@ func (w *window) TitleBarGesture(gesture platform.TitleBarGesture, x, y float32)
 	}
 }
 
+func (w *window) canShowSystemMenu() bool {
+	return w.p.menuWindow == nil && w.p.menuTray == nil && !w.webMenuActive() &&
+		w.canOpenMenu() && call(procIsIconic, w.hwnd) == 0
+}
+
+func (w *window) prepareSystemMenu(canShow func() bool) bool {
+	if w.buttons != 0 {
+		w.releaseOwnCapture()
+		if !canShow() {
+			return false
+		}
+	}
+	w.cancelAllPointers(false)
+	return canShow()
+}
+
 func (w *window) showSystemMenu(x, y uintptr) {
-	if w.p.menuWindow != nil || w.p.menuTray != nil || w.webMenuActive() || !w.canOpenMenu() || call(procIsIconic, w.hwnd) != 0 {
+	if !w.canShowSystemMenu() {
 		return
 	}
 	menu := call(procGetSystemMenu, w.hwnd, 0)
@@ -119,11 +135,8 @@ func (w *window) showSystemMenu(x, y uintptr) {
 	}
 	// The popup may consume the physical button-up. Finish any Ambi
 	// capture via WM_CAPTURECHANGED before the system takes ownership.
-	if w.buttons != 0 {
-		w.releaseOwnCapture()
-		if w.closed {
-			return
-		}
+	if !w.prepareSystemMenu(w.canShowSystemMenu) {
+		return
 	}
 	minimized, maximized := call(procIsIconic, w.hwnd) != 0, w.Maximized()
 	normal := !minimized && !maximized

@@ -241,14 +241,26 @@ func (*eachListElement[T]) isElement() {}
 
 func (e *eachListElement[T]) isNilElem() bool { return e == nil }
 
+func isNilReadContext(rc ReadContext) bool {
+	switch ctx := rc.(type) {
+	case nil:
+		return true
+	case *Cx:
+		return ctx == nil
+	case *computedContext:
+		return ctx == nil
+	case *verifyReadContext:
+		return ctx == nil
+	default:
+		return false
+	}
+}
+
 func (e *eachListElement[T]) eachLen(rc ReadContext) int {
 	if e == nil || e.list == nil {
 		return 0
 	}
-	if rc == nil {
-		if concrete, ok := e.list.(*List[T]); ok {
-			return concrete.peekLenInternal()
-		}
+	if isNilReadContext(rc) {
 		return e.list.PeekLen()
 	}
 	return e.list.Len(rc)
@@ -258,7 +270,7 @@ func (e *eachListElement[T]) eachKeyAt(rc ReadContext, index int) string {
 	if e == nil || e.list == nil {
 		panic("core: eachKeyAt called on empty EachList")
 	}
-	if rc == nil {
+	if isNilReadContext(rc) {
 		return e.key(e.list.PeekAt(index))
 	}
 	return e.key(e.list.At(rc, index))
@@ -280,6 +292,9 @@ func (e *eachListElement[T]) eachBuildAt(cx *Cx, index int) Element {
 func (e *eachListElement[T]) eachVersion(rc ReadContext) (uint64, bool) {
 	if e == nil || e.list == nil {
 		return 0, false
+	}
+	if isNilReadContext(rc) {
+		return e.list.Version(nil), true
 	}
 	return e.list.Version(rc), true
 }
@@ -316,6 +331,8 @@ func unwrapFlowStep(el Element) (child Element, ok bool) {
 	switch v := el.(type) {
 	case *branchSlot:
 		return v.child, true
+	case *singleSlotGuard:
+		return v.child, true
 	case transparentWrapper:
 		return v.wrappedChild(), true
 	default:
@@ -323,9 +340,10 @@ func unwrapFlowStep(el Element) (child Element, ok bool) {
 	}
 }
 
-// unwrapSingleSlot validates a single-element slot without stripping outer branch or
-// transparent wrapper shells. Multi-element control flow returns errMultiElementInSingleSlot,
-// and nesting past maxFlowDepth returns errMaxFlowDepthExceeded.
+// unwrapSingleSlot validates a single-element slot by stepping through branchSlot,
+// singleSlotGuard, and transparentWrapper layers without stripping the outer shell.
+// Multi-element control flow returns errMultiElementInSingleSlot, and nesting past
+// maxFlowDepth returns errMaxFlowDepthExceeded.
 func unwrapSingleSlot(el Element) (resolved Element, hasContent bool, err error) {
 	cur := el
 	for depth := 0; ; depth++ {
@@ -383,12 +401,6 @@ func elementHasContent(rc ReadContext, el Element, depth int) (bool, error) {
 			continue
 		}
 		switch v := cur.(type) {
-		case *singleSlotGuard:
-			if depth >= maxFlowDepth {
-				return false, errMaxFlowDepthExceeded
-			}
-			cur = v.child
-			depth++
 		case *fragmentElement:
 			if depth >= maxFlowDepth {
 				return false, errMaxFlowDepthExceeded

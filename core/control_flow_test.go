@@ -8,15 +8,16 @@ import (
 )
 
 type stubCustomListSource[T any] struct {
-	items      []T
-	version    uint64
-	splices    []ListSplice
-	splicesOK  bool
-	lenCalls   int
-	peekLenCnt int
-	atCalls    int
-	peekAtCnt  int
-	verCalls   int
+	items       []T
+	version     uint64
+	splices     []ListSplice
+	splicesOK   bool
+	lenCalls    int
+	peekLenCnt  int
+	atCalls     int
+	peekAtCnt   int
+	verCalls    int
+	verNilCalls int
 }
 
 func (s *stubCustomListSource[T]) Len(rc ReadContext) int {
@@ -39,6 +40,8 @@ func (s *stubCustomListSource[T]) At(rc ReadContext, index int) T {
 func (s *stubCustomListSource[T]) Version(rc ReadContext) uint64 {
 	if rc != nil {
 		s.verCalls++
+	} else {
+		s.verNilCalls++
 	}
 	return s.version
 }
@@ -349,10 +352,19 @@ func TestFragmentPreservesSlotsAndHasNonEmptyChild(t *testing.T) {
 	if len(rec.reads) != 1 {
 		t.Fatalf("expected 1 length subscription recorded in Build, got %d", len(rec.reads))
 	}
-	// Verify it subscribed to lenDep rather than contentDep (Set keeps lenDep unchanged; Splice advances it).
+	// Verify it subscribed to lenDep rather than contentDep (Splice advances it; equal-length Set does not).
 	list.Splice(0, 0, "first/item")
-	if rec.reads[0].dep.depVersion() == rec.reads[0].version {
+	vAfterSplice := rec.reads[0].dep.depVersion()
+	if vAfterSplice == rec.reads[0].version {
 		t.Fatalf("expected length subscription version to advance after Splice")
+	}
+	contentVerBeforeSet := list.Version(nil)
+	list.Set(0, "updated/item")
+	if rec.reads[0].dep.depVersion() != vAfterSplice {
+		t.Fatalf("equal-length Set must not advance lenDep version: got %d, want %d", rec.reads[0].dep.depVersion(), vAfterSplice)
+	}
+	if list.Version(nil) <= contentVerBeforeSet {
+		t.Fatalf("equal-length Set must advance list content version")
 	}
 	app.withPhase(phaseBuild, func() {
 		got, gotErr = hasNonEmptyChild(buildCx, []Element{
@@ -430,7 +442,7 @@ func TestEachAndEachListContracts(t *testing.T) {
 		t.Fatalf("valueListSource failed: len=%d key=%q", valTgt.eachLen(nil), valTgt.eachKeyAt(nil, 0))
 	}
 
-	// Concrete *List[T] covering Build-phase subscription (rc != nil) and rc == nil peekLenInternal path.
+	// Concrete *List[T] covering Build-phase subscription (rc != nil) and unified Peek phase checks.
 	app := newApp()
 	var rec readRecorder
 	buildCx := &Cx{app: app, readTarget: &rec}
@@ -439,9 +451,6 @@ func TestEachAndEachListContracts(t *testing.T) {
 	var v0 uint64
 	var reactive bool
 	app.withPhase(phaseBuild, func() {
-		if n := listTgt.eachLen(nil); n != 2 {
-			t.Fatalf("eachLen(nil) in Build = %d, want 2", n)
-		}
 		if n := listTgt.eachLen(buildCx); n != 2 {
 			t.Fatalf("eachLen(buildCx) in Build = %d, want 2", n)
 		}
@@ -456,6 +465,17 @@ func TestEachAndEachListContracts(t *testing.T) {
 	if !reactive || v0 != 0 {
 		t.Fatalf("EachList.eachVersion = (%d, %v), want (0, true)", v0, reactive)
 	}
+	var nilCx *Cx
+	for _, ph := range []framePhase{phaseBuild, phaseComputed} {
+		app.withPhase(ph, func() {
+			assertLifecyclePanic(t, ph.String()+" eachLen(nil)", func() { _ = listTgt.eachLen(nil) })
+			assertLifecyclePanic(t, ph.String()+" eachLen((*Cx)(nil))", func() { _ = listTgt.eachLen(nilCx) })
+			assertLifecyclePanic(t, ph.String()+" eachKeyAt(nil, 0)", func() { _ = listTgt.eachKeyAt(nil, 0) })
+			assertLifecyclePanic(t, ph.String()+" eachKeyAt((*Cx)(nil), 0)", func() { _ = listTgt.eachKeyAt(nilCx, 0) })
+			assertLifecyclePanic(t, ph.String()+" eachBuildAt(nil, 0)", func() { _ = listTgt.eachBuildAt(nil, 0) })
+			assertLifecyclePanic(t, ph.String()+" eachVersion(nil)", func() { _, _ = listTgt.eachVersion(nil) })
+		})
+	}
 	if listTgt.eachKeyAt(nil, 0) != "root/a%1" {
 		t.Fatalf("EachList.eachKeyAt(nil, 0) mismatch")
 	}
@@ -468,7 +488,7 @@ func TestEachAndEachListContracts(t *testing.T) {
 		t.Fatalf("EachList.eachSplicesSince = (%+v, %d, %v)", splices, v1, ok)
 	}
 
-	// Custom ListSource verifying all 5 eachReconcileTarget methods and rc == nil vs rc != nil routing.
+	// Custom ListSource verifying all 5 eachReconcileTarget methods and typed-nil ReadContext routing.
 	custom := &stubCustomListSource[string]{
 		items:     []string{"c/0", "c/1"},
 		version:   3,
@@ -476,20 +496,35 @@ func TestEachAndEachListContracts(t *testing.T) {
 		splicesOK: true,
 	}
 	customTgt := EachList(custom, keyFn, rowFn).(eachReconcileTarget)
-	if customTgt.eachLen(nil) != 2 || custom.peekLenCnt != 1 {
-		t.Fatalf("custom eachLen(nil) did not call PeekLen")
+	nilContexts := []struct {
+		name string
+		rc   ReadContext
+	}{
+		{"untyped nil", nil},
+		{"typed-nil *Cx", (*Cx)(nil)},
+		{"typed-nil *computedContext", (*computedContext)(nil)},
+		{"typed-nil *verifyReadContext", (*verifyReadContext)(nil)},
+	}
+	for i, tc := range nilContexts {
+		if customTgt.eachLen(tc.rc) != 2 || custom.peekLenCnt != i+1 || custom.lenCalls != 0 {
+			t.Fatalf("%s: custom eachLen routed wrong: peekLen=%d len=%d", tc.name, custom.peekLenCnt, custom.lenCalls)
+		}
+		if customTgt.eachKeyAt(tc.rc, 0) != "c/0" || custom.peekAtCnt != i+1 || custom.atCalls != 0 {
+			t.Fatalf("%s: custom eachKeyAt routed wrong: peekAt=%d at=%d", tc.name, custom.peekAtCnt, custom.atCalls)
+		}
+		if ver, isReac := customTgt.eachVersion(tc.rc); ver != 3 || !isReac || custom.verNilCalls != i+1 || custom.verCalls != 0 {
+			t.Fatalf("%s: custom eachVersion routed wrong: ver=%d reac=%v verNil=%d verCalls=%d", tc.name, ver, isReac, custom.verNilCalls, custom.verCalls)
+		}
 	}
 	if customTgt.eachLen(buildCx) != 2 || custom.lenCalls != 1 {
 		t.Fatalf("custom eachLen(rc) did not call Len(rc)")
 	}
-	if customTgt.eachKeyAt(nil, 0) != "c/0" || custom.peekAtCnt != 1 {
-		t.Fatalf("custom eachKeyAt(nil) did not call PeekAt")
-	}
 	if customTgt.eachKeyAt(buildCx, 1) != "c/1" || custom.atCalls != 1 {
 		t.Fatalf("custom eachKeyAt(rc) did not call At(rc)")
 	}
-	if built, ok := customTgt.eachBuildAt(nil, 0).(*stubElem); !ok || built.tag != "c/0" || custom.peekAtCnt != 2 {
-		t.Fatalf("custom eachBuildAt(nil) mismatch: %#v peekAt=%d", built, custom.peekAtCnt)
+	wantPeekAt := len(nilContexts) + 1
+	if built, ok := customTgt.eachBuildAt(nil, 0).(*stubElem); !ok || built.tag != "c/0" || custom.peekAtCnt != wantPeekAt {
+		t.Fatalf("custom eachBuildAt(nil) mismatch: %#v peekAt=%d want=%d", built, custom.peekAtCnt, wantPeekAt)
 	}
 	if built, ok := customTgt.eachBuildAt(buildCx, 1).(*stubElem); !ok || built.tag != "c/1" || custom.atCalls != 2 {
 		t.Fatalf("custom eachBuildAt(cx) mismatch: %#v at=%d", built, custom.atCalls)
@@ -517,6 +552,10 @@ func TestUnwrapSingleSlotAndGuards(t *testing.T) {
 		IfElse(true, nil, leaf),
 		&branchSlot{branch: 1, child: nil},
 		WithID("x", &branchSlot{branch: 1, child: emptySlotSingleton}),
+		&singleSlotGuard{child: nil},
+		&singleSlotGuard{child: emptySlotSingleton},
+		&singleSlotGuard{child: When(false, leaf)},
+		WithID("x", &singleSlotGuard{child: emptySlotSingleton}),
 	} {
 		res, hasContent, err := unwrapSingleSlot(em)
 		if err != nil || hasContent || res != nil {
@@ -534,7 +573,7 @@ func TestUnwrapSingleSlotAndGuards(t *testing.T) {
 		t.Fatalf("unwrapSingleSlot stripped outer *branchSlot: got %T", res)
 	}
 
-	// singleSlotGuard is not unwrapped by unwrapSingleSlot.
+	// unwrapSingleSlot validates through singleSlotGuard while returning the original outer guard shell.
 	guarded := &singleSlotGuard{child: leaf}
 	if res, hasContent, err := unwrapSingleSlot(guarded); err != nil || !hasContent || res != guarded {
 		t.Fatalf("unwrapSingleSlot(singleSlotGuard) = (%#v, %v, %v), want exact guard", res, hasContent, err)
@@ -548,6 +587,10 @@ func TestUnwrapSingleSlotAndGuards(t *testing.T) {
 		{"Fragment", Fragment(leaf)},
 		{"empty Fragment", Fragment()},
 		{"WithID Fragment", WithID("x", Fragment(leaf))},
+		{"singleSlotGuard Fragment", &singleSlotGuard{child: Fragment(leaf)}},
+		{"WithID singleSlotGuard Fragment", WithID("x", &singleSlotGuard{child: Fragment(leaf)})},
+		{"singleSlotGuard Each", &singleSlotGuard{child: Each([]int{1}, func(int) string { return "1" }, func(*Cx, int) Element { return leaf })}},
+		{"singleSlotGuard EachList", &singleSlotGuard{child: EachList(NewList(1), func(int) string { return "1" }, func(*Cx, int) Element { return leaf })}},
 		{"IfElse Each", IfElse(true, Each([]int{1}, func(int) string { return "1" }, func(*Cx, int) Element { return leaf }), nil)},
 		{"IfElse EachList", IfElse(true, EachList(NewList(1), func(int) string { return "1" }, func(*Cx, int) Element { return leaf }), nil)},
 		{"nested EachList", WithScopeID("s", EachList(nil, func(int) string { return "" }, func(*Cx, int) Element { return leaf }))},
@@ -594,16 +637,26 @@ func TestMaxFlowDepthBoundaries(t *testing.T) {
 	if ok, err := hasNonEmptyChild(nil, []Element{wrapMixedDepth(leaf, maxFlowDepth+1)}); !errors.Is(err, errMaxFlowDepthExceeded) || ok {
 		t.Fatalf("hasNonEmptyChild(mixed depth=%d) = (%v, %v), want errMaxFlowDepthExceeded", maxFlowDepth+1, ok, err)
 	}
-	// singleSlotGuard depth boundary (both outermost and innermost at depth == maxFlowDepth).
-	guard32 := wrapMixedDepth(leaf, maxFlowDepth-1)
-	if ok, err := hasNonEmptyChild(nil, []Element{&singleSlotGuard{child: guard32}}); err != nil || !ok {
+	// singleSlotGuard depth boundary (both unwrapSingleSlot and hasNonEmptyChild).
+	guard32 := &singleSlotGuard{child: wrapMixedDepth(leaf, maxFlowDepth-1)}
+	if res, hasContent, err := unwrapSingleSlot(guard32); err != nil || !hasContent || res != guard32 {
+		t.Fatalf("unwrapSingleSlot(guard depth=%d) = (%#v, %v, %v), want success", maxFlowDepth, res, hasContent, err)
+	}
+	if ok, err := hasNonEmptyChild(nil, []Element{guard32}); err != nil || !ok {
 		t.Fatalf("hasNonEmptyChild(guard depth=%d) = (%v, %v), want (true, nil)", maxFlowDepth, ok, err)
 	}
-	guard33 := wrapMixedDepth(leaf, maxFlowDepth)
-	if ok, err := hasNonEmptyChild(nil, []Element{&singleSlotGuard{child: guard33}}); !errors.Is(err, errMaxFlowDepthExceeded) || ok {
+	guard33 := &singleSlotGuard{child: wrapMixedDepth(leaf, maxFlowDepth)}
+	if res, hasContent, err := unwrapSingleSlot(guard33); !errors.Is(err, errMaxFlowDepthExceeded) || hasContent || res != nil {
+		t.Fatalf("unwrapSingleSlot(guard depth=%d) = (%#v, %v, %v), want errMaxFlowDepthExceeded", maxFlowDepth+1, res, hasContent, err)
+	}
+	if ok, err := hasNonEmptyChild(nil, []Element{guard33}); !errors.Is(err, errMaxFlowDepthExceeded) || ok {
 		t.Fatalf("hasNonEmptyChild(guard depth=%d) = (%v, %v), want errMaxFlowDepthExceeded", maxFlowDepth+1, ok, err)
 	}
-	if ok, err := hasNonEmptyChild(nil, []Element{wrapMixedDepth(&singleSlotGuard{child: leaf}, maxFlowDepth)}); !errors.Is(err, errMaxFlowDepthExceeded) || ok {
+	innerGuard33 := wrapMixedDepth(&singleSlotGuard{child: leaf}, maxFlowDepth)
+	if res, hasContent, err := unwrapSingleSlot(innerGuard33); !errors.Is(err, errMaxFlowDepthExceeded) || hasContent || res != nil {
+		t.Fatalf("unwrapSingleSlot(inner guard depth=%d) = (%#v, %v, %v), want errMaxFlowDepthExceeded", maxFlowDepth+1, res, hasContent, err)
+	}
+	if ok, err := hasNonEmptyChild(nil, []Element{innerGuard33}); !errors.Is(err, errMaxFlowDepthExceeded) || ok {
 		t.Fatalf("hasNonEmptyChild(inner guard depth=%d) = (%v, %v), want errMaxFlowDepthExceeded", maxFlowDepth+1, ok, err)
 	}
 }

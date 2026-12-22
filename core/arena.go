@@ -135,6 +135,9 @@ func (a *nodeArena) drainPendingFree(onRecycle func(n *RenderNode)) {
 	}
 	a.pendingFree = a.pendingFree[:0]
 	a.shrinkWarmChunks()
+	if cap(a.pendingFree) > arenaChunkSize*arenaWarmChunks {
+		a.pendingFree = nil
+	}
 }
 
 func (a *nodeArena) shrinkWarmChunks() {

@@ -873,7 +873,7 @@ func TestLifecycleOrderingAndControlFlowGuards(t *testing.T) {
 	discardNode.kind = kindComponent
 	discardNode.ensureCold().comp = Mount(func(*InitContext) *probeComp {
 		return &probeComp{name: "ghost", rec: discardRec}
-	}).createSlot()
+	}).createSlot(tree.app)
 	st := newPhase1State(tree)
 	st.pendingUnmount = append(st.pendingUnmount, discardNode)
 	commitReconcileLifecycle(tree, st, tree.baseCx())
@@ -1073,7 +1073,7 @@ func TestR2FuncClosureRefreshGlobalKeyNoHijackAndPropsType(t *testing.T) {
 		t.Fatalf("forced Func text = %q, want forced", got)
 	}
 
-	// R1-2: Unkeyed local slot must not hijack a node carrying GlobalKey.
+	// R1-2: Unkeyed local slot must not hijack a same-kind node carrying GlobalKey (both L->R and R->L).
 	gk := NewGlobalKey()
 	moveRec := &lifecycleRecorder{}
 	swapped := NewState(false)
@@ -1082,31 +1082,36 @@ func TestR2FuncClosureRefreshGlobalKeyNoHijackAndPropsType(t *testing.T) {
 		mover := Mount(func(*InitContext) *probeComp {
 			return &probeComp{name: "mover", rec: moveRec}
 		}).GlobalKey(gk)
+		placeholder := Mount(func(*InitContext) *probeComp {
+			return &probeComp{name: "placeholder"}
+		})
 		if !swapped.Get(cx) {
-			return Row(mover, Text("placeholder"))
+			return Row(mover, placeholder)
 		}
-		return Row(Div(), mover)
+		return Row(placeholder, mover)
 	})
 	gkTree.runRoot(gkRoot, false)
 	origID := gkTree.globalKeys[gk]
 	swapped.Set(true)
 	gkTree.runRoot(gkRoot, false)
 	if gkTree.globalKeys[gk] != origID {
-		t.Fatal("local unkeyed Div hijacked GlobalKey node instead of migrating it")
+		t.Fatal("local same-kind slot hijacked GlobalKey node on L->R move")
+	}
+	swapped.Set(false)
+	gkTree.runRoot(gkRoot, false)
+	if gkTree.globalKeys[gk] != origID {
+		t.Fatal("local same-kind slot hijacked GlobalKey node on R->L move")
 	}
 	if !slices.Equal(moveRec.events, []string{"mount:mover"}) {
 		t.Fatalf("migration events = %v, want [mount:mover]", moveRec.events)
 	}
 
-	// R1-2: Wrapping an existing GlobalKey node inside an outer container preserves instance.
+	// R1-2: Wrapping an existing kindDiv GlobalKey node inside another kindDiv preserves instance.
 	wrapGK := NewGlobalKey()
-	wrapRec := &lifecycleRecorder{}
 	wrapped := NewState(false)
 	wTree := newTreeStore(NewApp())
 	wRoot := Func(func(cx *Cx) Element {
-		inner := Mount(func(*InitContext) *probeComp {
-			return &probeComp{name: "inner", rec: wrapRec}
-		}).GlobalKey(wrapGK)
+		inner := Div(Text("x")).GlobalKey(wrapGK)
 		if !wrapped.Get(cx) {
 			return Div(inner)
 		}
@@ -1117,10 +1122,12 @@ func TestR2FuncClosureRefreshGlobalKeyNoHijackAndPropsType(t *testing.T) {
 	wrapped.Set(true)
 	wTree.runRoot(wRoot, false)
 	if wTree.globalKeys[wrapGK] != wrapID {
-		t.Fatal("wrapping GlobalKey node lost its NodeID")
+		t.Fatal("wrapping kindDiv GlobalKey node lost its NodeID")
 	}
-	if !slices.Equal(wrapRec.events, []string{"mount:inner"}) {
-		t.Fatalf("wrap migration events = %v, want [mount:inner]", wrapRec.events)
+	wrapped.Set(false)
+	wTree.runRoot(wRoot, false)
+	if wTree.globalKeys[wrapGK] != wrapID {
+		t.Fatal("unwrapping kindDiv GlobalKey node lost its NodeID")
 	}
 
 	// R1-3: MountWith[int, C] replaced by MountWith[string, C] unmounts old and mounts new.
@@ -1293,58 +1300,68 @@ func TestR2EffectBatchNoZombieEnvShadowAndMigratedScopeEffect(t *testing.T) {
 		t.Fatalf("shadowed Effect values = %v, want [5 88]", shadowVals)
 	}
 
-	// 3. Effect that reads env then panics retains readsScope across recovery and re-runs on GlobalKey migration,
-	// while an unrelated Effect that never reads scope does NOT re-run on migration.
-	migApp := NewApp()
-	migKey := NewEnvironmentKey(100)
-	gk := NewGlobalKey()
-	onRight := NewState(false)
-	shouldPanic := true
-	scopedVals := []int{}
-	plainRuns := 0
-	mTree := newTreeStore(migApp)
-	mRoot := Func(func(cx *Cx) Element {
-		mover := Mount(func(ic *InitContext) *probeComp {
-			Effect(ic, func(*Cx) func() {
-				plainRuns++
-				return nil
+	// 3. Effect that reads env then panics retains readsScope across recovery and re-runs
+	// on true cross-parent GlobalKey migration (both direct and via parentMigrated),
+	// while an unrelated activated Effect that never reads scope does NOT re-run.
+	runMigratedScopeCase := func(t *testing.T, wrapOuter bool) {
+		t.Helper()
+		migApp := NewApp()
+		migKey := NewEnvironmentKey(100)
+		gk := NewGlobalKey()
+		onRight := NewState(false)
+		shouldPanic := true
+		scopedVals := []int{}
+		plainRuns := 0
+		mTree := newTreeStore(migApp)
+		mRoot := Func(func(cx *Cx) Element {
+			var mover Element = Mount(func(ic *InitContext) *probeComp {
+				Effect(ic, func(*Cx) func() {
+					plainRuns++
+					return nil
+				})
+				Effect(ic, func(ecx *Cx) func() {
+					v := ReadEnvironment(ecx, migKey)
+					if shouldPanic {
+						shouldPanic = false
+						panic("transient-effect-boom")
+					}
+					scopedVals = append(scopedVals, v)
+					return nil
+				})
+				return &probeComp{name: "mig-eff"}
 			})
-			Effect(ic, func(ecx *Cx) func() {
-				v := ReadEnvironment(ecx, migKey)
-				if shouldPanic {
-					shouldPanic = false
-					panic("transient-effect-boom")
-				}
-				scopedVals = append(scopedVals, v)
-				return nil
-			})
-			return &probeComp{name: "mig-eff"}
-		}).GlobalKey(gk)
-		if !onRight.Get(cx) {
-			return Row(WithEnvironment(migKey, 10, mover), Div())
-		}
-		return Row(Div(), WithEnvironment(migKey, 20, mover))
-	})
-	func() {
-		defer func() {
-			if r := recover(); r == nil {
-				t.Fatal("expected initial Effect panic")
+			if wrapOuter {
+				mover = Div(mover).GlobalKey(gk)
+			} else {
+				mover = mover.(Mounted[*probeComp]).GlobalKey(gk)
 			}
+			if !onRight.Get(cx) {
+				return Row(WithEnvironment(migKey, 10, Div(mover)), WithEnvironment(migKey, 20, Div()))
+			}
+			return Row(WithEnvironment(migKey, 10, Div()), WithEnvironment(migKey, 20, Div(mover)))
+		})
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatal("expected initial Effect panic")
+				}
+			}()
+			mTree.runRoot(mRoot, false)
 		}()
+		migApp.drainPost()
+		plainRunsBefore := plainRuns
+		onRight.Set(true)
 		mTree.runRoot(mRoot, false)
-	}()
-	// Complete remaining mount activation after the transient panic on the first Effect.
-	migApp.drainPost()
-	plainRunsBefore := plainRuns
-	onRight.Set(true)
-	mTree.runRoot(mRoot, false)
-	migApp.drainPost()
-	if !slices.Equal(scopedVals, []int{20}) {
-		t.Fatalf("migrated Effect after panic saw %v, want [20]", scopedVals)
+		migApp.drainPost()
+		if !slices.Equal(scopedVals, []int{20}) {
+			t.Fatalf("wrapOuter=%v migrated Effect after panic saw %v, want [20]", wrapOuter, scopedVals)
+		}
+		if plainRuns != plainRunsBefore {
+			t.Fatalf("wrapOuter=%v non-scope Effect ran on GlobalKey migration: before=%d after=%d", wrapOuter, plainRunsBefore, plainRuns)
+		}
 	}
-	if plainRuns != plainRunsBefore {
-		t.Fatalf("non-scope Effect ran on GlobalKey migration: before=%d after=%d", plainRunsBefore, plainRuns)
-	}
+	runMigratedScopeCase(t, false)
+	runMigratedScopeCase(t, true)
 }
 
 func TestR2WhenAndIfElseControlFlowRegression(t *testing.T) {
@@ -1368,26 +1385,174 @@ func TestR2WhenAndIfElseControlFlowRegression(t *testing.T) {
 				func() Element { return Text("else-fn") },
 			),
 			Div().Key("stable"),
+			Div(),
 		)
 	})
 	tree.runRoot(root, false)
-	sibID := tree.rootNode().children[len(tree.rootNode().children)-1].id
+	children := tree.rootNode().children[0].children
+	sibID := children[len(children)-2].id
+	unkeyedID := children[len(children)-1].id
 	if !slices.Equal(rec.events, []string{"mount:then"}) {
 		t.Fatalf("initial events = %v", rec.events)
 	}
 
 	show.Set(true)
 	tree.runRoot(root, false)
-	if got := tree.rootNode().children[len(tree.rootNode().children)-1].id; got != sibID {
+	children = tree.rootNode().children[0].children
+	if children[len(children)-2].id != sibID || children[len(children)-1].id != unkeyedID {
 		t.Fatal("When toggle shifted sibling identity")
 	}
 
 	branch.Set(false)
 	tree.runRoot(root, false)
-	if got := tree.rootNode().children[len(tree.rootNode().children)-1].id; got != sibID {
+	children = tree.rootNode().children[0].children
+	if children[len(children)-2].id != sibID || children[len(children)-1].id != unkeyedID {
 		t.Fatal("IfElse toggle shifted sibling identity")
 	}
 	if !slices.Equal(rec.events, []string{"mount:then", "unmount:then", "mount:else"}) {
 		t.Fatalf("branch switch events = %v", rec.events)
 	}
+}
+
+func TestR3ScopeCountersInitDisposeAndEffectPruning(t *testing.T) {
+	t.Parallel()
+	// R2-1: WithScopeID over Fragment shares one continuous anonymous counter per scope namespace.
+	t.Run("scope_fragment_shared_counters", func(t *testing.T) {
+		t.Parallel()
+		tree := newTreeStore(NewApp())
+		rText0, rText1 := NewRef(), NewRef()
+		tree.runRoot(Column(WithScopeID("s", Fragment(
+			Text("a").Ref(rText0),
+			Text("b").Ref(rText1),
+		))), true)
+		if tree.ids.pathOf(rText0.NodeID()) != "s/~text[0]" || tree.ids.pathOf(rText1.NodeID()) != "s/~text[1]" {
+			t.Fatalf("WithScopeID(Fragment(Text, Text)) paths = %q, %q",
+				tree.ids.pathOf(rText0.NodeID()), tree.ids.pathOf(rText1.NodeID()))
+		}
+
+		rDiv0, rDiv1, rChild0, rChild1 := NewRef(), NewRef(), NewRef(), NewRef()
+		tree.runRoot(Column(WithScopeID("s", Fragment(
+			Div(Text("a").Ref(rChild0)).Ref(rDiv0),
+			Div(Text("b").Ref(rChild1)).Ref(rDiv1),
+		))), true)
+		if tree.ids.pathOf(rDiv0.NodeID()) != "s/~div[0]" || tree.ids.pathOf(rDiv1.NodeID()) != "s/~div[1]" ||
+			tree.ids.pathOf(rChild0.NodeID()) != "s/~text[0]" || tree.ids.pathOf(rChild1.NodeID()) != "s/~text[1]" {
+			t.Fatalf("nested fragment paths = %q %q %q %q",
+				tree.ids.pathOf(rDiv0.NodeID()), tree.ids.pathOf(rDiv1.NodeID()),
+				tree.ids.pathOf(rChild0.NodeID()), tree.ids.pathOf(rChild1.NodeID()))
+		}
+	})
+
+	// R2-2: Effect registered on InitContext is phase-guarded during both init and first Build.
+	t.Run("init_effect_dispose_phase_guard", func(t *testing.T) {
+		t.Parallel()
+		tree := newTreeStore(NewApp())
+		expectLifecyclePhasePanic(t, func() {
+			tree.runRoot(Mount(func(ic *InitContext) *probeComp {
+				h := Effect(ic, func(*Cx) func() { return nil })
+				h.Dispose()
+				return &probeComp{name: "bad-init"}
+			}), true)
+		})
+
+		buildTree := newTreeStore(NewApp())
+		expectLifecyclePhasePanic(t, func() {
+			buildTree.runRoot(Mount(func(ic *InitContext) *probeComp {
+				h := Effect(ic, func(*Cx) func() { return nil })
+				return &probeComp{
+					name: "bad-build",
+					buildFn: func(*Cx) Element {
+						h.Dispose()
+						return Text("x")
+					},
+				}
+			}), true)
+		})
+	})
+
+	// R2-P2-2: Dynamic Effect Dispose removes from slot.effects in order, clears closure/scope/env,
+	// preserves app phase guard, and handles OnMount disposing another init Effect and self-Dispose.
+	t.Run("effect_dispose_prunes_and_clears", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		tree := newTreeStore(app)
+		order := []string{}
+		var compSlot *componentSlot
+		var selfHandle EffectHandle
+		var initKilledRuns int
+		selfCleanups := 0
+		var mountCx *Cx
+
+		show := NewState(true)
+		root := Func(func(cx *Cx) Element {
+			if !show.Get(cx) {
+				return nil
+			}
+			return Mount(func(ic *InitContext) *probeComp {
+				killed := Effect(ic, func(*Cx) func() {
+					initKilledRuns++
+					return nil
+				})
+				Effect(ic, func(*Cx) func() {
+					order = append(order, "init-1")
+					return func() { order = append(order, "cleanup:init-1") }
+				})
+				Effect(ic, func(*Cx) func() {
+					order = append(order, "init-2")
+					return func() { order = append(order, "cleanup:init-2") }
+				})
+				return &probeComp{
+					name: "host",
+					mountFn: func(mcx *Cx) {
+						mountCx = mcx
+						compSlot = mcx.scope.(*componentSlot)
+						killed.Dispose()
+					},
+				}
+			})
+		})
+		tree.runRoot(root, false)
+		if initKilledRuns != 0 {
+			t.Fatalf("init Effect disposed in OnMount ran %d times", initKilledRuns)
+		}
+		if compSlot == nil || len(compSlot.effects) != 2 {
+			t.Fatalf("expected 2 remaining init effects, got %+v", compSlot)
+		}
+
+		// Register and dispose dynamic effects repeatedly; slot.effects stays bounded.
+		for range 5 {
+			h := Effect(mountCx, func(*Cx) func() { return nil })
+			h.Dispose()
+		}
+		if len(compSlot.effects) != 2 {
+			t.Fatalf("disposed dynamic effects leaked in slot.effects: len=%d", len(compSlot.effects))
+		}
+
+		// Self-disposing Effect clears fn/scope/env, runs returned cleanup once, and retains app guard.
+		selfHandle = Effect(mountCx, func(*Cx) func() {
+			selfHandle.Dispose()
+			return func() { selfCleanups++ }
+		})
+		app.drainPost()
+		if selfCleanups != 1 {
+			t.Fatalf("self-disposed cleanup ran %d times, want 1", selfCleanups)
+		}
+		if len(compSlot.effects) != 2 {
+			t.Fatalf("self-disposed effect not pruned: len=%d", len(compSlot.effects))
+		}
+		if selfHandle.node.fn != nil || selfHandle.node.scope != nil || selfHandle.node.env != nil {
+			t.Fatal("self-disposed effect retained fn/scope/env references")
+		}
+		app.withPhase(phaseBuild, func() {
+			expectLifecyclePhasePanic(t, func() { selfHandle.Dispose() })
+		})
+
+		// Remaining init effects unmount in strict LIFO order.
+		order = nil
+		show.Set(false)
+		tree.runRoot(root, false)
+		if !slices.Equal(order, []string{"cleanup:init-2", "cleanup:init-1"}) {
+			t.Fatalf("LIFO cleanup order = %v, want [cleanup:init-2 cleanup:init-1]", order)
+		}
+	})
 }

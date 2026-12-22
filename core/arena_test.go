@@ -195,14 +195,32 @@ func TestNodeArenaShrinkOversizedFreeAndPendingFree(t *testing.T) {
 	for _, n := range nodes[arenaChunkSize:] {
 		arena.markDead(n)
 	}
-	peakFree := cap(arena.free)
 	arena.drainPendingFree(nil)
-	if cap(arena.free) > peakFree && peakFree > arenaChunkSize*arenaWarmChunks {
-		t.Fatalf("free cap grew unexpectedly: got %d peak %d", cap(arena.free), peakFree)
+	if cap(arena.free) > arenaChunkSize*arenaWarmChunks || cap(arena.free) != len(arena.free) {
+		t.Fatalf("free cap not tightly shrunk: len=%d cap=%d", len(arena.free), cap(arena.free))
 	}
 	if arena.pendingFree != nil {
 		t.Fatalf("expected oversized empty pendingFree to be released, got cap=%d", cap(arena.pendingFree))
 	}
+
+	// R2-P2-1: Keep 1 live node in the last chunk so shrinkWarmChunks cannot shrink,
+	// yet oversized empty pendingFree must still be released by drainPendingFree.
+	lastChunkNodes := make([]*RenderNode, bigCount)
+	for i := range lastChunkNodes {
+		lastChunkNodes[i] = arena.alloc()
+	}
+	for _, n := range lastChunkNodes[:len(lastChunkNodes)-1] {
+		arena.markDead(n)
+	}
+	arena.drainPendingFree(nil)
+	if arena.pendingFree != nil {
+		t.Fatalf("expected oversized empty pendingFree to be released with live tail node, got cap=%d", cap(arena.pendingFree))
+	}
+	if arena.resolve(lastChunkNodes[len(lastChunkNodes)-1].id) == nil {
+		t.Fatal("tail live node lost after drainPendingFree")
+	}
+	arena.markDead(lastChunkNodes[len(lastChunkNodes)-1])
+	arena.drainPendingFree(nil)
 
 	// Verify non-empty pendingFree shrink branch directly when shrinking chunks.
 	extra := make([]*RenderNode, arenaChunkSize*(arenaWarmChunks+1))

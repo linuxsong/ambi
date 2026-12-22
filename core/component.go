@@ -41,6 +41,7 @@ type Scope interface {
 // InitContext collects effects and scoped resources during one-time component initialization.
 // It intentionally does not implement ReadContext, EnvironmentContext, or FrameClock.
 type InitContext struct {
+	app       *App
 	resources []scopedLifecycle
 	effects   []*effectNode
 	propsSlot any
@@ -110,9 +111,16 @@ func (n *effectNode) dispose() {
 	n.queued = false
 	n.state = computedClean
 	n.clearDeps()
+	if slot, ok := n.scope.(*componentSlot); ok {
+		slot.removeEffect(n)
+	}
 	if n.running {
 		return
 	}
+	// Keep n.app intact so repeated Dispose calls retain phase-guard checks.
+	n.fn = nil
+	n.scope = nil
+	n.env = nil
 	if cleanup := n.cleanup; cleanup != nil {
 		n.cleanup = nil
 		cleanup()
@@ -211,11 +219,19 @@ func (n *effectNode) runIfDirty(cx *Cx) {
 	n.running = true
 	defer func() {
 		n.running = false
-		if completed {
+		if n.disposed {
+			pending := cleanup
+			cleanup = nil
+			n.clearDeps()
+			n.fn = nil
+			n.scope = nil
+			n.env = nil
+			if pending != nil {
+				pending()
+			}
 			return
 		}
-		if n.disposed {
-			n.clearDeps()
+		if completed {
 			return
 		}
 		if startedFn {
@@ -235,10 +251,6 @@ func (n *effectNode) runIfDirty(cx *Cx) {
 	cleanup = n.fn(effCx)
 	completed = true
 	if n.disposed {
-		n.clearDeps()
-		if cleanup != nil {
-			cleanup()
-		}
 		return
 	}
 	n.cleanup = cleanup
@@ -315,6 +327,11 @@ func Effect(scope Scope, fn func(cx *Cx) (cleanup func())) EffectHandle {
 		return EffectHandle{}
 	}
 	node := &effectNode{fn: fn}
+	if ic, ok := scope.(*InitContext); ok {
+		node.app = ic.app
+		ic.registerScopeResource(node)
+		return EffectHandle{node: node}
+	}
 	if cx, ok := scope.(*Cx); ok {
 		node.app = cx.app
 		node.scope = cx.scope
@@ -402,7 +419,7 @@ type mountedElement interface {
 	mountedType() reflect.Type
 	mountedPropsType() reflect.Type
 	mountedMeta() (key string, hasKey bool, gk GlobalKey, id, scopeID string)
-	createSlot() *componentSlot
+	createSlot(app *App) *componentSlot
 	updateSlotProps(slot *componentSlot) bool
 }
 
@@ -436,8 +453,8 @@ func (m Mounted[C]) mountedMeta() (key string, hasKey bool, gk GlobalKey, id, sc
 	return m.key, m.hasKey, m.globalKey, m.id, m.scopeID
 }
 
-func (m Mounted[C]) createSlot() *componentSlot {
-	return newComponentSlot(m)
+func (m Mounted[C]) createSlot(app *App) *componentSlot {
+	return newComponentSlotWithApp(m, app)
 }
 
 func (m Mounted[C]) updateSlotProps(slot *componentSlot) bool {
@@ -535,16 +552,40 @@ func (s *componentSlot) registerScopeResource(r scopedLifecycle) {
 	s.resources = append(s.resources, r)
 }
 
+func (s *componentSlot) removeEffect(target *effectNode) {
+	if s == nil || target == nil || s.unmounted || s.discarded {
+		return
+	}
+	for i, eff := range s.effects {
+		if eff != target {
+			continue
+		}
+		last := len(s.effects) - 1
+		copy(s.effects[i:], s.effects[i+1:])
+		s.effects[last] = nil
+		s.effects = s.effects[:last]
+		return
+	}
+}
+
 func newComponentSlot[C any](m Mounted[C]) *componentSlot {
-	ic := &InitContext{}
+	return newComponentSlotWithApp(m, nil)
+}
+
+func newComponentSlotWithApp[C any](m Mounted[C], app *App) *componentSlot {
+	ic := &InitContext{app: app}
 	defer func() { ic.sealed = true }()
 	comp := m.create(ic)
-	return &componentSlot{
+	slot := &componentSlot{
 		comp:      comp,
 		propsSlot: ic.propsSlot,
 		resources: ic.resources,
 		effects:   ic.effects,
 	}
+	for _, eff := range slot.effects {
+		eff.scope = slot
+	}
+	return slot
 }
 
 func (s *componentSlot) updatePropsFromMounted(update func(slot any) bool) bool {
@@ -561,7 +602,10 @@ func (s *componentSlot) commitMount(cx *Cx) {
 	s.mounted = true
 	mountCx := cx.withScope(s)
 	initResources := s.resources
-	initEffects := s.effects
+	var initEffects []*effectNode
+	if len(s.effects) > 0 {
+		initEffects = slices.Clone(s.effects)
+	}
 	if m, ok := s.comp.(Mounter); ok {
 		m.OnMount(mountCx)
 		if !s.mounted {

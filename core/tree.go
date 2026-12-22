@@ -122,7 +122,6 @@ type idEntry struct {
 type idScope struct {
 	prefix   string
 	hasScope bool
-	counts   map[nodeKind]int
 }
 
 func appendScopeSegment(prefix string, hasScope bool, seg string, allowEmpty bool) (string, bool) {
@@ -162,8 +161,8 @@ func (idx *idIndex) rebuild(root *RenderNode, allowDuplicates bool) {
 
 	var entries []idEntry
 	reserved := make(map[string]struct{})
-	rootScope := idScope{counts: make(map[nodeKind]int)}
-	collectIDEntries(root, rootScope, &entries, reserved)
+	scopeCounts := make(map[string]map[nodeKind]int)
+	collectIDEntries(root, idScope{}, scopeCounts, &entries, reserved)
 
 	taken := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
@@ -195,7 +194,7 @@ func containsString(set map[string]struct{}, s string) bool {
 	return ok
 }
 
-func collectIDEntries(n *RenderNode, scope idScope, entries *[]idEntry, reserved map[string]struct{}) {
+func collectIDEntries(n *RenderNode, scope idScope, scopeCounts map[string]map[nodeKind]int, entries *[]idEntry, reserved map[string]struct{}) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
@@ -203,7 +202,7 @@ func collectIDEntries(n *RenderNode, scope idScope, entries *[]idEntry, reserved
 	if n.cold != nil {
 		nodeScope = advanceNodeIDScope(scope, n.cold)
 	}
-	rawPath, isExplicit := computeNodeRawPath(n, nodeScope)
+	rawPath, isExplicit := computeNodeRawPath(n, nodeScope, scopeCounts)
 	if isExplicit {
 		reserved[rawPath] = struct{}{}
 	}
@@ -213,13 +212,12 @@ func collectIDEntries(n *RenderNode, scope idScope, entries *[]idEntry, reserved
 		isExplicit: isExplicit,
 	})
 	for _, ch := range n.children {
-		collectIDEntries(ch, nodeScope, entries, reserved)
+		collectIDEntries(ch, nodeScope, scopeCounts, entries, reserved)
 	}
 }
 
 func advanceNodeIDScope(scope idScope, c *nodeCold) idScope {
 	next := scope
-	enteredNew := false
 	if c.inEachRow {
 		pos := min(max(c.eachRowScopePos, 0), len(c.scopeIDs))
 		for _, seg := range c.scopeIDs[:pos] {
@@ -233,7 +231,6 @@ func advanceNodeIDScope(scope idScope, c *nodeCold) idScope {
 				next.prefix, next.hasScope = appendScopeSegment(next.prefix, next.hasScope, seg, false)
 			}
 		}
-		next.counts = make(map[nodeKind]int)
 		return next
 	}
 	for _, seg := range c.scopeIDs {
@@ -241,22 +238,26 @@ func advanceNodeIDScope(scope idScope, c *nodeCold) idScope {
 			continue
 		}
 		next.prefix, next.hasScope = appendScopeSegment(next.prefix, next.hasScope, seg, false)
-		enteredNew = true
-	}
-	// Give every new ScopeID or Each row its own anonymous counter map so deleting
-	// earlier siblings or rows never shifts synthetic paths in later rows.
-	if enteredNew {
-		next.counts = make(map[nodeKind]int)
 	}
 	return next
 }
 
-func computeNodeRawPath(n *RenderNode, scope idScope) (path string, isExplicit bool) {
+func computeNodeRawPath(n *RenderNode, scope idScope, scopeCounts map[string]map[nodeKind]int) (path string, isExplicit bool) {
 	if n.cold != nil && n.cold.explicitID != "" {
 		return joinScopeAndName(scope.prefix, scope.hasScope, n.cold.explicitID), true
 	}
-	seq := scope.counts[n.kind]
-	scope.counts[n.kind] = seq + 1
+	scopeKey := ""
+	if scope.hasScope {
+		// Prefix with NUL so an empty-key Each row never shares counters with the root scope.
+		scopeKey = "\x00" + scope.prefix
+	}
+	counts := scopeCounts[scopeKey]
+	if counts == nil {
+		counts = make(map[nodeKind]int)
+		scopeCounts[scopeKey] = counts
+	}
+	seq := counts[n.kind]
+	counts[n.kind] = seq + 1
 	label := "~" + kindTagName(n.kind) + "[" + strconv.Itoa(seq) + "]"
 	return joinScopeAndName(scope.prefix, scope.hasScope, label), false
 }

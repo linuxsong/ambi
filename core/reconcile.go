@@ -988,7 +988,7 @@ func (t *treeStore) reconcileComponent(st *phase1State, elem mountedElement, rc 
 		node = t.arena.alloc()
 		node.kind = kindComponent
 		c := node.ensureCold()
-		c.comp = elem.createSlot()
+		c.comp = elem.createSlot(t.app)
 		c.comp.ownerTree = t
 		c.comp.ownerNodeID = node.id
 		c.compType = compType

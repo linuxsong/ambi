@@ -989,6 +989,7 @@ func (p *plat) shutdown() {
 	if p.xi != nil {
 		p.xi.gesture = xiScrollGesture{}
 		p.xi.pinch = xiPinch{}
+		p.xi.touch = xiTouchState{}
 		p.xi.devices = nil
 		p.xi = nil
 	}

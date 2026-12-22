@@ -213,6 +213,9 @@ func (w *window) SetModalBlocked(blocked bool) {
 			}
 			w.setResizeCursor(0)
 		}
+		if w.p != nil && w.p.xi != nil && !w.p.ffiTripped() {
+			w.p.xi.endWindowGestures(w)
+		}
 	}
 }
 

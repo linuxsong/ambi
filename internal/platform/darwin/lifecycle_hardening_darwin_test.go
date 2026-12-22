@@ -724,7 +724,7 @@ func TestDarwinAccessKitFlushAndQueryReschedule(t *testing.T) {
 	if err := registerClasses(); err != nil {
 		t.Fatalf("registerClasses: %v", err)
 	}
-	useDefaultAccessibility(t)
+	t.Setenv("AMBI_ACCESSKIT", "1")
 
 	var libOK bool
 	onAnyMain(t, func() {

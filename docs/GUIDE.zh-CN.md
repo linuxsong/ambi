@@ -2955,10 +2955,10 @@ go run ./cmd/ambi-dependencies install                 # 默认仅安装当前�
 go run ./cmd/ambi-dependencies install -target all     # 交叉打包前安装全平台依赖
 ```
 
-`cmd/ambi-bundle` 编译应用（`CGO_ENABLED=0`，可交叉编译）并在打包前按 `internal/nativedeps` 校验所选动态库及其随包许可/AccessKit `VERSION` 的 SHA-256；库默认取 `AMBI_WGPU_LIB`、`AMBI_ACCESSKIT_LIB` 或 `third_party/<component>/<os>-<arch>/`，也可通过 `-wgpu`、`-accesskit`、`-webview2` 显式指定（不需要桌面无障碍桥时 macOS/Linux/Windows 均可传 `-without-accesskit`，不需要 WebView 时 Windows 可传 `-without-webview2`）。
+`cmd/ambi-bundle` 编译应用（`CGO_ENABLED=0`，可交叉编译）并在打包前按 `internal/nativedeps` 校验所选动态库及其随包许可/AccessKit `VERSION` 的 SHA-256；库默认取 `AMBI_WGPU_LIB`、`AMBI_ACCESSKIT_LIB`（Linux/Windows）或 `third_party/<component>/<os>-<arch>/`，也可通过 `-wgpu`、`-accesskit`、`-webview2` 显式指定（macOS 默认使用内置 `NSAccessibility` 且不随包 `libaccesskit.dylib`，仅显式传 `-accesskit` 时打包；Linux/Windows 可传 `-without-accesskit`，不需要 WebView 时 Windows 可传 `-without-webview2`）。
 
 ```sh
-# macOS：dist/Todos.app（Contents/MacOS/todo、Contents/Frameworks/{libwgpu_native,libaccesskit}.dylib、Resources/{LICENSE,THIRD-PARTY-NOTICES.txt}、Info.plist），默认 ad-hoc 签名
+# macOS：dist/Todos.app（Contents/MacOS/todo、Contents/Frameworks/libwgpu_native.dylib、Resources/{LICENSE,THIRD-PARTY-NOTICES.txt}、Info.plist；仅显式传 -accesskit 时附带 libaccesskit.dylib），默认 ad-hoc 签名
 go run ./cmd/ambi-bundle -name Todos -id com.example.todos -version 1.0.0 -icon todo.png ./examples/todo
 # Linux：dist/todo-1.0.0-linux-amd64.tar.gz（bin/ lib/{libwgpu_native,libaccesskit}.so share/），加 -deb 再生成 dist/todo_1.0.0_amd64.deb
 go run ./cmd/ambi-bundle -target linux/amd64 -name Todos -id com.example.todos -version 1.0.0 -icon todo.png -deb ./examples/todo
@@ -2997,7 +2997,7 @@ ui.Run(ui.AppOptions{
   X11 需要 `libx11-6`。原生 Wayland 需要 `libwayland-client0` 与 `libxkbcommon0`。
 - Linux arm64 为预览目标，已在虚拟机环境验证离屏 GPU、X11、原生 Wayland 与打包（Ubuntu 24.04.5 LTS / Ubuntu 26.10 / Debian 13.7），尚未经真机硬件验证。
 - 构建号与分发签名原则：`-build-number` 贯穿整个应用生命周期，一旦开始使用就应在后续每次发布（含正式版）中单调递增（例如 `0.1.0-alpha.1` 传 `1`、`0.1.0-alpha.2` 传 `2`、`0.1.0` 传 `4`），避免省略构建号导致正式版被系统判定为比预发布更旧。ambi 框架不代签应用，也不发布已签名的二进制，代码签名与公证由应用开发者自行负责。
-- macOS 正式分发（不在 CI 里跑）：`-sign "Developer ID Application: …"` 会先签内嵌 dylib（`libwgpu_native.dylib`、`libaccesskit.dylib`），再签 `.app`，同时开启 hardened runtime 和时间戳。若公证前改动 `-sign` 或 `-build-number`，须按正式版本重新执行 `ambi-bundle` 打包后再压 zip 提交公证。**注意：ZIP 归档本身不能装订公证票据，必须在 `xcrun stapler staple` 装订 `.app` 之后重新打 `.zip` 或 `.dmg` 用于对外分发**，不可直接分发公证前提交的 zip：
+- macOS 正式分发（不在 CI 里跑）：`-sign "Developer ID Application: …"` 会先签内嵌 dylib（`libwgpu_native.dylib`，仅在显式传 `-accesskit` 时含 `libaccesskit.dylib`），再签 `.app`，同时开启 hardened runtime 和时间戳。若公证前改动 `-sign` 或 `-build-number`，须按正式版本重新执行 `ambi-bundle` 打包后再压 zip 提交公证。**注意：ZIP 归档本身不能装订公证票据，必须在 `xcrun stapler staple` 装订 `.app` 之后重新打 `.zip` 或 `.dmg` 用于对外分发**，不可直接分发公证前提交的 zip：
 
 ```sh
 go run ./cmd/ambi-bundle -name Todos -id com.example.todos -version 0.1.0-alpha.1 -build-number 1 -sign "Developer ID Application: Your Name (TEAMID)" ./examples/todo

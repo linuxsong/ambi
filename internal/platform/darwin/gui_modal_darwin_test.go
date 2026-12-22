@@ -1055,12 +1055,18 @@ func TestGUIUtilityDeactivatesAndRestoresOnAppSwitch(t *testing.T) {
 	})
 
 	cmd := exec.Command(exe, "-test.run=^TestGUIUtilityDeactivatesAndRestoresOnAppSwitch$", "-test.v")
-	cmd.Env = append(os.Environ(),
+	var childEnv []string
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "AMBI_ACCESSKIT=") {
+			childEnv = append(childEnv, entry)
+		}
+	}
+	childEnv = append(childEnv,
 		"AMBI_GUI_TESTS=1",
-		"AMBI_ACCESSKIT=0",
 		"AMBI_UTILITY_STEAL_HELPER=1",
 		"AMBI_UTILITY_PARENT_PID="+strconv.Itoa(os.Getpid()),
 	)
+	cmd.Env = childEnv
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

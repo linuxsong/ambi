@@ -122,7 +122,7 @@ func TestCounter(t *testing.T) {
 
 ## 构建与分发
 
-Go 代码不用 cgo（`CGO_ENABLED=0`，可交叉编译），运行时经 `purego` 动态加载原生库（macOS `libwgpu_native.dylib`、Linux `libwgpu_native.so`、Windows `wgpu_native.dll`，macOS/Linux/Windows 默认随包的 AccessKit 库，以及 Windows 可选的 `WebView2Loader.dll`）。`wgpu-native` 查找顺序：`AMBI_WGPU_LIB` → 可执行文件同目录 → `../Frameworks`（macOS）/ `../lib`（Linux）→ 从工作目录向上查找 `third_party/wgpu/<os>-<arch>/`。
+Go 代码不用 cgo（`CGO_ENABLED=0`，可交叉编译），运行时经 `purego` 动态加载原生库（macOS `libwgpu_native.dylib`、Linux `libwgpu_native.so`、Windows `wgpu_native.dll`，Linux/Windows 默认随包、macOS 可选的 AccessKit 库，以及 Windows 可选的 `WebView2Loader.dll`）。`wgpu-native` 查找顺序：`AMBI_WGPU_LIB` → 可执行文件同目录 → `../Frameworks`（macOS）/ `../lib`（Linux）→ 从工作目录向上查找 `third_party/wgpu/<os>-<arch>/`。
 
 先安装目标平台所需的原生依赖，再用 `cmd/ambi-bundle` 打包发布：
 
@@ -172,7 +172,7 @@ func main() {
 说明：
 - 打包路径为 `.` 时须通过 `-exe` 指定可执行文件名（传入子目录如 `./examples/todo` 时默认取路径末段名）。
 - 预发布版本（如 `0.1.0-alpha.1`）必须传入 `-build-number N`（`1..65535`）。构建号贯穿整个应用生命周期，一旦开始使用就应在后续每次发布（含正式版）中单调递增，确保 macOS `CFBundleVersion` 与 Windows `FILEVERSION` 正确排序。
-- macOS、Linux 或 Windows 不需要 AccessKit 时可传 `-without-accesskit`（Windows 将省略 `accesskit.dll`）；Windows 不使用 `ui.WebView` 时可传 `-without-webview2`。
+- macOS 默认使用内置纯 Go `NSAccessibility` 后端且默认不随包 `libaccesskit.dylib`（仅显式传 `-accesskit <path>` 时打包）；Linux 或 Windows 不需要 AccessKit 时可传 `-without-accesskit`（Windows 将省略 `accesskit.dll`）；Windows 不使用 `ui.WebView` 时可传 `-without-webview2`。
 - 各平台产物均自动附带 `LICENSE` 与 `THIRD-PARTY-NOTICES.txt`（`.deb` 写入 `/usr/share/doc/<pkg>/copyright`）。
 - Windows 打包期间会在 main 包目录临时创建 `ambi_bundle_windows_amd64.syso`；请从可写目录打包，确认无其他打包进程占用后再清理残留 `.syso`。
 - 框架不代签应用，也不发布已签名的二进制。macOS Developer ID 签名、公证装订与重新打包以及 Windows Authenticode 签名与重打包清单（含 `<exe>.exe`、`wgpu_native.dll` 与默认 `accesskit.dll`）详见 [打包发布](docs/GUIDE.zh-CN.md#打包发布)。
@@ -188,7 +188,7 @@ func main() {
 
 由 `cmd/ambi-dependencies` 锁定并按文件校验 SHA-256 的原生依赖：
 - `wgpu-native` `v29.0.1.1`（全部桌面目标）
-- `AccessKit` `0.23.2`（`darwin/arm64`、`windows/amd64`）与 `0.23.2+ambi.1`（`linux/amd64`、`linux/arm64`）
+- `AccessKit` `0.23.2`（`windows/amd64` 默认；`darwin/arm64` 可选）与 `0.23.2+ambi.1`（`linux/amd64`、`linux/arm64` 默认）
 - `WebView2` 加载器 `1.0.4314.35`（`windows/amd64`，可用 `-without-webview2` 省略）
 
 ## 功能
@@ -217,7 +217,7 @@ func main() {
 - **缺少或版本不匹配的原生库**：
   在模块内运行 `go run github.com/linuxsong/ambi/cmd/ambi-dependencies install`（模块外请附加 `@v0.1.0-alpha.1`），并用 `verify` 子命令核对已安装文件的 SHA-256 摘要。
 - **使用自编译原生库**：
-  设置 `AMBI_WGPU_LIB=/path/to/libwgpu_native.{dylib,so,dll}`（或 `AMBI_ACCESSKIT_LIB`）直接覆盖运行时查找。
+  设置 `AMBI_WGPU_LIB=/path/to/libwgpu_native.{dylib,so,dll}` 覆盖 `wgpu-native` 查找（或在启用 AccessKit 时——Linux/Windows 默认，或 macOS 显式设 `AMBI_ACCESSKIT=1`——设置 `AMBI_ACCESSKIT_LIB`）。
 - **Linux Vulkan 与软件渲染**：
   确保已安装 `libvulkan1` 与可用的 Vulkan 驱动；Debian/Ubuntu 上安装 `mesa-vulkan-drivers` 即可获得 Mesa 驱动及 `lavapipe` 软件适配器。
 - **代理、镜像与离线安装**：

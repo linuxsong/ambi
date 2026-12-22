@@ -132,7 +132,7 @@ func TestGUIAccessKitToolbar(t *testing.T) {
 }
 
 func TestGUIAccessibilityNativeToolbar(t *testing.T) {
-	t.Setenv("AMBI_ACCESSKIT", "0")
+	useDefaultAccessibility(t)
 	requireVisibleGUI(t)
 	runGUIToolbarSuite(t, true)
 }
@@ -475,7 +475,7 @@ func TestAccessKitToolbarClientProcess(t *testing.T) {
 }
 
 func TestGUIAccessibilityToolbar(t *testing.T) {
-	t.Setenv("AMBI_ACCESSKIT", "0")
+	useDefaultAccessibility(t)
 	requireGUI(t)
 
 	rec := &recorder{}
@@ -483,7 +483,7 @@ func TestGUIAccessibilityToolbar(t *testing.T) {
 
 	onMain(t, func() {
 		if w.accessKit != nil {
-			t.Error("expected built-in frozen darwin AX bridge, got active AccessKit")
+			t.Error("expected built-in native darwin AX bridge, got active AccessKit")
 			return
 		}
 		publishAXNow(w, makeToolbarTestTree(false))

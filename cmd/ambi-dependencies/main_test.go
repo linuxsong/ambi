@@ -647,9 +647,17 @@ func TestResolvePackagesAndRootDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// darwin/arm64 (wgpu+accesskit), linux/amd64 (wgpu+accesskit), linux/arm64 (wgpu+accesskit), windows/amd64 (wgpu+accesskit+webview2) = 9
-	if len(allRequired) != 9 {
-		t.Fatalf("resolvePackages(all) returned %d packages, want 9", len(allRequired))
+	// darwin/arm64 (wgpu), linux/amd64 (wgpu+accesskit), linux/arm64 (wgpu+accesskit), windows/amd64 (wgpu+accesskit+webview2) = 8
+	if len(allRequired) != 8 {
+		t.Fatalf("resolvePackages(all) returned %d packages, want 8", len(allRequired))
+	}
+	macDefault, err := resolvePackages("darwin-arm64", "")
+	if err != nil || len(macDefault) != 1 || macDefault[0].Component != nativedeps.ComponentWGPU {
+		t.Fatalf("default darwin-arm64 packages = (%+v, %v), want [wgpu]", macDefault, err)
+	}
+	macAK, err := resolvePackages("darwin-arm64", "accesskit")
+	if err != nil || len(macAK) != 1 || !macAK[0].Optional || macAK[0].PrimaryFile != "libaccesskit.dylib" {
+		t.Fatalf("explicit darwin accesskit failed: %+v, err=%v", macAK, err)
 	}
 	winAK, err := resolvePackages("windows-amd64", "accesskit")
 	if err != nil || len(winAK) != 1 || winAK[0].PrimaryFile != "accesskit.dll" {

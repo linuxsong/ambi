@@ -159,11 +159,20 @@ func TestNormalizeAndLookup(t *testing.T) {
 	if _, err := NormalizeTarget("plan9/amd64"); err == nil {
 		t.Error("expected error for unsupported target")
 	}
-	if pkgs, err := ForTarget("windows-amd64"); err != nil || len(pkgs) != 3 {
-		t.Errorf("ForTarget(windows-amd64) = (%d, %v), want 3", len(pkgs), err)
+	if pkgs, err := ForTarget("darwin-arm64"); err != nil || len(pkgs) != 1 || pkgs[0].Component != ComponentWGPU {
+		t.Errorf("ForTarget(darwin-arm64) = (%+v, %v), want [wgpu]", pkgs, err)
 	}
-	if pkgs, err := ForTarget("linux-amd64"); err != nil || len(pkgs) != 2 {
-		t.Errorf("ForTarget(linux-amd64) = (%d, %v), want 2", len(pkgs), err)
+	if pkg, ok := Lookup(ComponentAccessKit, "darwin/arm64"); !ok || !pkg.Optional {
+		t.Errorf("Lookup(accesskit, darwin/arm64) = (%+v, %v), want ok=true optional=true", pkg, ok)
+	}
+	for _, target := range []string{"linux-amd64", "linux-arm64"} {
+		pkgs, err := ForTarget(target)
+		if err != nil || len(pkgs) != 2 || pkgs[0].Component != ComponentWGPU || pkgs[1].Component != ComponentAccessKit {
+			t.Errorf("ForTarget(%s) = (%+v, %v), want [wgpu accesskit]", target, pkgs, err)
+		}
+	}
+	if pkgs, err := ForTarget("windows-amd64"); err != nil || len(pkgs) != 3 || pkgs[1].Component != ComponentAccessKit {
+		t.Errorf("ForTarget(windows-amd64) = (%+v, %v), want 3 packages including accesskit", pkgs, err)
 	}
 }
 

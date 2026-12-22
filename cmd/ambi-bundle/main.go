@@ -3,8 +3,8 @@
 //
 //   - darwin/arm64: Name.app with the executable in Contents/MacOS, the
 //     libraries in Contents/Frameworks, Info.plist and an optional icon,
-//     code signed (ad hoc by default). Pass -without-accesskit to use
-//     the built-in accessibility backend.
+//     code signed (ad hoc by default). Uses built-in NSAccessibility by
+//     default; pass -accesskit <path> to bundle AccessKit explicitly.
 //   - linux/amd64 and linux/arm64: a tar.gz with bin/, lib/ and share/ (desktop entry and
 //     icon), and with -deb also a Debian package installing to /opt/<name>.
 //   - windows/amd64: a zip with the GUI executable, wgpu-native, AccessKit,
@@ -84,8 +84,8 @@ func main() {
 	flag.StringVar(&s.Description, "description", "", "one-line description (Linux desktop entry/Debian package, Windows file description)")
 	flag.StringVar(&s.Icon, "icon", "", "icon: square PNG (Windows scales to 16-256 px), ICNS (macOS) or SVG (Linux)")
 	flag.StringVar(&s.WGPU, "wgpu", "", "libwgpu_native path (default: $AMBI_WGPU_LIB, else third_party/wgpu/<os>-<arch>/ in . or a parent)")
-	flag.StringVar(&s.AccessKit, "accesskit", "", "AccessKit library path for macOS/Linux/Windows (default: $AMBI_ACCESSKIT_LIB, else third_party/accesskit/<os>-<arch>/ in . or a parent)")
-	flag.BoolVar(&s.WithoutAccessKit, "without-accesskit", false, "omit AccessKit (macOS: use NSAccessibility; Linux/Windows: disable AccessKit bridge)")
+	flag.StringVar(&s.AccessKit, "accesskit", "", "AccessKit library path (macOS: opt-in only; Linux/Windows default: $AMBI_ACCESSKIT_LIB, else third_party/accesskit/<os>-<arch>/ in . or a parent)")
+	flag.BoolVar(&s.WithoutAccessKit, "without-accesskit", false, "omit AccessKit (default on macOS; Linux/Windows: disable AccessKit bridge)")
 	flag.BoolVar(&s.WithoutWebView2, "without-webview2", false, "Windows: omit WebView2Loader.dll for an application without WebView")
 	flag.StringVar(&s.WebView2, "webview2", "", "Windows WebView2Loader.dll (default: third_party/webview2/windows-amd64/ in . or a parent)")
 	flag.StringVar(&s.WPE, "wpe", "", "linux: disabled in v0.1.0-alpha.1 (experimental WPE WebKit runtime bundling is deferred)")
@@ -338,12 +338,11 @@ func (s *spec) complete() error {
 			}
 		}
 	}
+	if s.WithoutAccessKit && s.AccessKit != "" {
+		return errors.New("-without-accesskit conflicts with -accesskit")
+	}
 	if supportsAccessKitByDefault(s.Target) {
-		if s.WithoutAccessKit {
-			if s.AccessKit != "" {
-				return errors.New("-without-accesskit conflicts with -accesskit")
-			}
-		} else {
+		if !s.WithoutAccessKit {
 			var err error
 			s.AccessKit, err = accessKitSource(s.Target, s.AccessKit)
 			if err != nil {
@@ -351,7 +350,16 @@ func (s *spec) complete() error {
 			}
 		}
 	} else if s.AccessKit != "" {
-		return fmt.Errorf("-accesskit is not supported by default on target %s", s.Target)
+		if _, ok := nativedeps.Lookup(nativedeps.ComponentAccessKit, s.Target); !ok {
+			return fmt.Errorf("-accesskit is not supported on target %s", s.Target)
+		}
+		var err error
+		s.AccessKit, err = accessKitSource(s.Target, s.AccessKit)
+		if err != nil {
+			return err
+		}
+	} else {
+		s.WithoutAccessKit = true
 	}
 	if s.WGPU == "" {
 		s.WGPU = findWGPU(s.Target, libName)

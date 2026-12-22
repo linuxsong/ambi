@@ -3,7 +3,11 @@
 package darwin
 
 import (
+	"bytes"
+	"log"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -20,7 +24,7 @@ func TestAccessKitExternalEventNotification(t *testing.T) {
 	if err := registerClasses(); err != nil {
 		t.Fatalf("registerClasses: %v", err)
 	}
-	useDefaultAccessibility(t)
+	t.Setenv("AMBI_ACCESSKIT", "1")
 
 	var axEvents atomic.Uint64
 	var otherEvents atomic.Uint64
@@ -33,8 +37,34 @@ func TestAccessKitExternalEventNotification(t *testing.T) {
 	})
 	t.Cleanup(func() { platform.RegisterExternalEventObserver(nil) })
 
-	// 1. Missing library degrades cleanly without emitting external events.
+	// 0. Default unset state short-circuits without loading AccessKit,
+	// logging degradation, or emitting external accessibility events.
+	t.Run("DefaultUnsetShortCircuits", func(t *testing.T) {
+		origLog := log.Writer()
+		var logBuf bytes.Buffer
+		log.SetOutput(&logBuf)
+		t.Cleanup(func() { log.SetOutput(origLog) })
+
+		useDefaultAccessibility(t)
+		t.Setenv("AMBI_ACCESSKIT_LIB", filepath.Join(t.TempDir(), "missing-libaccesskit.dylib"))
+		accessKitFallbackOnce = sync.Once{}
+		before := axEvents.Load()
+		onAnyMain(t, func() {
+			if lib := loadWindowAccessKit(); lib != nil {
+				t.Errorf("loadWindowAccessKit() = %v, want nil", lib)
+			}
+		})
+		if got := axEvents.Load() - before; got != 0 {
+			t.Errorf("default unset emitted %d external AX events, want 0", got)
+		}
+		if strings.Contains(logBuf.String(), "darwin: AccessKit unavailable") {
+			t.Errorf("default unset logged AccessKit degradation: %q", logBuf.String())
+		}
+	})
+
+	// 1. Missing library with explicit opt-in degrades cleanly without emitting external events.
 	t.Run("MissingLibraryDegrades", func(t *testing.T) {
+		t.Setenv("AMBI_ACCESSKIT", "1")
 		t.Setenv("AMBI_ACCESSKIT_LIB", filepath.Join(t.TempDir(), "missing-libaccesskit.dylib"))
 		before := axEvents.Load()
 		onAnyMain(t, func() {

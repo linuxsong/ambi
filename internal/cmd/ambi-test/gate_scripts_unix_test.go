@@ -73,35 +73,56 @@ fi
 
 func TestMacGUIScript(t *testing.T) {
 	dir := t.TempDir()
-	bin := writeScript(t, dir, "native", `if [ "$1" = "-test.list" ]; then echo TestGUIAccessKitSmoke; fi
+	bin := writeScript(t, dir, "native", `ak="${AMBI_ACCESSKIT-<unset>}"
+if [ "$1" = "-test.list" ]; then echo TestGUIAccessKitSmoke; fi
+if [ "$1" = "-test.skip" ] || [ "$2" = "-test.skip" ]; then
+  echo "test-skip:$ak" >> "$CALL_LOG"
+fi
 if [ "$1" = "-test.run" ] || [ "$2" = "-test.run" ]; then
-  echo "test-run" >> "$CALL_LOG"
+  echo "test-run:$ak" >> "$CALL_LOG"
 fi
 if [ "$MODE" = "$1" ] || [ "$MODE" = "$2" ]; then
   echo "panic: unexpected" >&2
   exit 2
 fi
 `)
-	writeScript(t, dir, "go", `if [ "$1" = "run" ]; then
-  if [ "$MODE" = "accesskit-missing" ]; then
+	writeScript(t, dir, "go", `ak="${AMBI_ACCESSKIT-<unset>}"
+if [ "$1" = "run" ]; then
+  if [ "$3" = "install" ]; then
+    echo "install:$*" >> "$CALL_LOG"
+    echo "unexpected install invocation: $*" >&2
     exit 1
   fi
+  if [ "$OMIT_ACCESSKIT" = "1" ]; then
+    case "$*" in
+      *accesskit*) exit 1 ;;
+    esac
+  fi
+  echo "$NATIVE"
   exit 0
 elif [ "$2" = "-c" ]; then
   cp "$NATIVE" "$4"
 elif [ "$2" = "-tags" ] && [ "$3" = "ambi_metrics" ]; then
-  echo "ambi_metrics" >> "$CALL_LOG"
-  if [ "$MODE" = "ambi-metrics-fail" ]; then
-    echo "panic: ambi_metrics test crashed" >&2
-    exit 2
-  fi
+  case "$7" in
+    *TestAccessKitExternalEventNotification*)
+      echo "ambi_metrics_accesskit:$ak" >> "$CALL_LOG"
+      if [ "$MODE" = "ambi-metrics-fail" ]; then
+        echo "panic: accesskit ambi_metrics test crashed" >&2
+        exit 2
+      fi
+      ;;
+    *)
+      echo "ambi_metrics_native:$ak" >> "$CALL_LOG"
+      if [ "$MODE" = "native-ambi-metrics-fail" ]; then
+        echo "panic: native ambi_metrics test crashed" >&2
+        exit 2
+      fi
+      ;;
+  esac
 elif [ "$4" = "./e2e/" ]; then
-  if [ "${AMBI_ACCESSKIT:-}" = "0" ]; then
-    echo "unexpected AMBI_ACCESSKIT=0 for ./e2e/" >&2
-    exit 1
-  fi
+  echo "e2e:$ak" >> "$CALL_LOG"
   case "$MODE" in
-    pass|accesskit-missing|ambi-metrics-fail)
+    pass|accesskit-missing|outer-env-isolated|ambi-metrics-fail|native-ambi-metrics-fail)
       echo "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)"
       echo "    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)"
       ;;
@@ -123,21 +144,29 @@ elif [ "$4" = "./e2e/" ]; then
 fi
 `)
 	for _, tc := range []struct {
-		mode            string
-		want            int
-		omitAccessKit   bool
-		wantTestRun     bool
-		wantAmbiMetrics bool
+		mode                string
+		want                int
+		omitAccessKit       bool
+		invalidAccessKitEnv bool
+		outerAK             string
+		wantTestSkip        bool
+		wantTestRun         bool
+		wantNativeMetrics   bool
+		wantAccessKitMetric bool
+		wantE2E             bool
 	}{
-		{mode: "pass", want: 0, wantTestRun: true, wantAmbiMetrics: true},
-		{mode: "accesskit-missing", want: 2, omitAccessKit: true, wantTestRun: false, wantAmbiMetrics: false},
-		{mode: "ambi-metrics-fail", want: 1, wantTestRun: true, wantAmbiMetrics: true},
-		{mode: "idle", want: 2, wantTestRun: true, wantAmbiMetrics: true},
-		{mode: "onnextframe-skip", want: 2, wantTestRun: true, wantAmbiMetrics: true},
-		{mode: "onnextframe-missing", want: 1, wantTestRun: true, wantAmbiMetrics: true},
+		{mode: "pass", want: 0, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "accesskit-missing", want: 0, omitAccessKit: true, wantTestSkip: true, wantNativeMetrics: true, wantE2E: true},
+		{mode: "invalid-accesskit-env", want: 1, invalidAccessKitEnv: true},
+		{mode: "outer-env-isolated", want: 0, outerAK: "1", wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "native-ambi-metrics-fail", want: 1, wantTestSkip: true, wantNativeMetrics: true},
+		{mode: "ambi-metrics-fail", want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true},
+		{mode: "idle", want: 2, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "onnextframe-skip", want: 2, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "onnextframe-missing", want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
 		{mode: "-test.list", want: 1},
-		{mode: "-test.skip", want: 1},
-		{mode: "-test.run", want: 1, wantTestRun: true},
+		{mode: "-test.skip", want: 1, wantTestSkip: true},
+		{mode: "-test.run", want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			callLog := filepath.Join(t.TempDir(), "calls.log")
@@ -148,19 +177,36 @@ fi
 				"MODE=" + tc.mode,
 				"CALL_LOG=" + callLog,
 			}
-			if tc.omitAccessKit {
-				env = append(env, "AMBI_AUTO_FETCH=")
-			} else {
+			if tc.outerAK != "" {
+				env = append(env, "AMBI_ACCESSKIT="+tc.outerAK)
+			}
+			switch {
+			case tc.omitAccessKit:
+				env = append(env, "OMIT_ACCESSKIT=1", "AMBI_AUTO_FETCH=1")
+			case tc.invalidAccessKitEnv:
+				env = append(env, "AMBI_ACCESSKIT_LIB="+filepath.Join(dir, "does-not-exist.dylib"))
+			default:
 				env = append(env, "AMBI_ACCESSKIT_LIB="+bin)
 			}
 			runGateScript(t, dir, "mac-gui-check.sh", tc.want, env...)
 			raw, _ := os.ReadFile(callLog)
 			calls := string(raw)
-			if got := strings.Contains(calls, "test-run"); got != tc.wantTestRun {
-				t.Fatalf("mode=%s test-run invoked=%v, want %v (calls=%q)", tc.mode, got, tc.wantTestRun, calls)
+			check := func(entry string, want bool) {
+				t.Helper()
+				if got := strings.Contains(calls, entry); got != want {
+					t.Errorf("mode=%s %q present=%v, want %v (calls=%q)", tc.mode, entry, got, want, calls)
+				}
 			}
-			if got := strings.Contains(calls, "ambi_metrics"); got != tc.wantAmbiMetrics {
-				t.Fatalf("mode=%s ambi_metrics invoked=%v, want %v (calls=%q)", tc.mode, got, tc.wantAmbiMetrics, calls)
+			check("test-skip:<unset>", tc.wantTestSkip)
+			check("ambi_metrics_native:<unset>", tc.wantNativeMetrics)
+			check("e2e:<unset>", tc.wantE2E)
+			check("test-run:1", tc.wantTestRun)
+			check("ambi_metrics_accesskit:1", tc.wantAccessKitMetric)
+			if strings.Contains(calls, "test-skip:1") || strings.Contains(calls, "ambi_metrics_native:1") || strings.Contains(calls, "e2e:1") {
+				t.Errorf("mode=%s leaked AMBI_ACCESSKIT=1 into default flow (calls=%q)", tc.mode, calls)
+			}
+			if strings.Contains(calls, "install:") {
+				t.Errorf("mode=%s unexpectedly invoked ambi-dependencies install (calls=%q)", tc.mode, calls)
 			}
 		})
 	}

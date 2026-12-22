@@ -40,9 +40,9 @@ SOFTWARE.
 - Upstream project: https://github.com/AccessKit/accesskit-c
 - Fork (Linux builds): https://github.com/linuxsong/accesskit-c (linking https://github.com/linuxsong/accesskit)
 - Version:
-  - macOS (`darwin/arm64`) and optional Windows reference: upstream `0.23.2` (commit `99023c87eca49531a8e1efc4657e35779257a463`, unmodified)
-  - Linux (`linux/amd64`, `linux/arm64`): patched fork `0.23.2+ambi.1` (release tag `atspi-teardown-v1`, commit `fe956f2dcabca9adbe1f91f59d91f544` in `linuxsong/accesskit-c` linking commit `3edb2b23b85b0b5f82f7bab6144b62805cec7bd2` in `linuxsong/accesskit`)
-- Used in: default AccessKit desktop accessibility backend on macOS and Linux, loaded dynamically at runtime (`cmd/ambi-dependencies` installs the per-target shared library alongside `LICENSE-MIT`, `LICENSE-APACHE`, and `LICENSE.chromium`, which `cmd/ambi-bundle` embeds in distributed packages when AccessKit is enabled).
+  - Windows (`windows/amd64`, default) and macOS (`darwin/arm64`, optional fallback only): upstream `0.23.2` (commit `99023c87eca49531a8e1efc4657e35779257a463`, unmodified)
+  - Linux (`linux/amd64`, `linux/arm64`, default): patched fork `0.23.2+ambi.1` (release tag `atspi-teardown-v1`, commit `fe956f2dcabca9adbe1f91f59d91f544` in `linuxsong/accesskit-c` linking commit `3edb2b23b85b0b5f82f7bab6144b62805cec7bd2` in `linuxsong/accesskit`)
+- Used in: default desktop accessibility backend on Linux and Windows, loaded dynamically at runtime; macOS uses the built-in pure-Go `NSAccessibility` backend by default, and `darwin/arm64` AccessKit is retained only as an optional fallback installed explicitly via `cmd/ambi-dependencies install -target darwin-arm64 -components accesskit` and bundled explicitly via `cmd/ambi-bundle -accesskit <path>` (`cmd/ambi-dependencies` installs the per-target shared library alongside `LICENSE-MIT`, `LICENSE-APACHE`, and `LICENSE.chromium`, which `cmd/ambi-bundle` embeds in distributed packages when AccessKit is included).
 - License: MIT or Apache-2.0 (`LICENSE-MIT` / `LICENSE-APACHE`), plus `LICENSE.chromium` for Chromium-derived tree/role concepts.
 
 **Notice of Modifications (Apache-2.0 §4(b) — Linux Fork):**

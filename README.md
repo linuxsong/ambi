@@ -122,7 +122,7 @@ func TestCounter(t *testing.T) {
 
 ## Packaging & Distribution
 
-Go code builds with `CGO_ENABLED=0` and supports cross-compilation; native runtime libraries (`libwgpu_native.dylib`, `libwgpu_native.so`, `wgpu_native.dll`, AccessKit on macOS/Linux/Windows, and optional `WebView2Loader.dll` on Windows) are loaded via `purego` at startup. Runtime search order for `wgpu-native`: `AMBI_WGPU_LIB` → next to the executable → `../Frameworks` (macOS) / `../lib` (Linux) → `third_party/wgpu/<os>-<arch>/` upward from the working directory.
+Go code builds with `CGO_ENABLED=0` and supports cross-compilation; native runtime libraries (`libwgpu_native.dylib`, `libwgpu_native.so`, `wgpu_native.dll`, AccessKit on Linux/Windows by default and optional on macOS, and optional `WebView2Loader.dll` on Windows) are loaded via `purego` at startup. Runtime search order for `wgpu-native`: `AMBI_WGPU_LIB` → next to the executable → `../Frameworks` (macOS) / `../lib` (Linux) → `third_party/wgpu/<os>-<arch>/` upward from the working directory.
 
 Install the pinned native dependencies for the target platform(s) first, then package with `cmd/ambi-bundle`:
 
@@ -172,7 +172,7 @@ func main() {
 Notes:
 - When the package path is `.`, pass `-exe` to name the output executable (subdirectory paths such as `./examples/todo` default to the final path segment).
 - Pre-release versions (such as `0.1.0-alpha.1`) require `-build-number N` (`1..65535`). Once you start using `-build-number`, keep passing a strictly increasing build number on every subsequent release (including stable versions) so macOS `CFBundleVersion` and Windows `FILEVERSION` sort monotonically.
-- Pass `-without-accesskit` on macOS, Linux, or Windows to omit AccessKit (`accesskit.dll` on Windows), or `-without-webview2` on Windows when your application does not use `ui.WebView`.
+- macOS uses the built-in pure-Go `NSAccessibility` backend by default and omits `libaccesskit.dylib` unless you explicitly pass `-accesskit <path>`. On Linux and Windows, pass `-without-accesskit` to omit AccessKit (`accesskit.dll` on Windows), or `-without-webview2` on Windows when your application does not use `ui.WebView`.
 - Each packaged artifact bundles `LICENSE` and `THIRD-PARTY-NOTICES.txt` (or `/usr/share/doc/<pkg>/copyright` in `.deb`).
 - When packaging for Windows, `ambi-bundle` temporarily writes `ambi_bundle_windows_amd64.syso` in the main package directory; build from a writable directory and remove any stale `.syso` only after confirming no other packaging process is running.
 - ambi does not sign applications or distribute pre-signed binaries. For macOS Developer ID signing, notarization/stapling, and Windows Authenticode signing + repackaging manifests (covering `<exe>.exe`, `wgpu_native.dll`, and default `accesskit.dll`), see [Packaging & Signing in docs/GUIDE.md](docs/GUIDE.md#packaging-and-distribution).
@@ -188,7 +188,7 @@ Notes:
 
 Pinned native libraries verified by `cmd/ambi-dependencies` (SHA-256 per archive and installed file):
 - `wgpu-native` `v29.0.1.1` (all desktop targets)
-- `AccessKit` `0.23.2` (`darwin/arm64`, `windows/amd64`) and `0.23.2+ambi.1` (`linux/amd64`, `linux/arm64`)
+- `AccessKit` `0.23.2` (`windows/amd64` default; `darwin/arm64` optional) and `0.23.2+ambi.1` (`linux/amd64`, `linux/arm64` default)
 - `WebView2` loader `1.0.4314.35` (`windows/amd64`, optional with `-without-webview2`)
 
 ## Features
@@ -217,7 +217,7 @@ Pinned native libraries verified by `cmd/ambi-dependencies` (SHA-256 per archive
 - **Missing or mismatched native library**:
   Run `go run github.com/linuxsong/ambi/cmd/ambi-dependencies install` inside your module (or append `@v0.1.0-alpha.1` outside a module). Run `go run github.com/linuxsong/ambi/cmd/ambi-dependencies verify` to check installed SHA-256 digests.
 - **Using a custom-built library**:
-  Set `AMBI_WGPU_LIB=/path/to/libwgpu_native.{dylib,so,dll}` (or `AMBI_ACCESSKIT_LIB` for AccessKit) to override discovery.
+  Set `AMBI_WGPU_LIB=/path/to/libwgpu_native.{dylib,so,dll}` to override `wgpu-native` discovery (or `AMBI_ACCESSKIT_LIB` when AccessKit is active—by default on Linux/Windows, or with `AMBI_ACCESSKIT=1` on macOS).
 - **Linux Vulkan / software rendering**:
   Ensure `libvulkan1` and a Vulkan ICD are installed. On Debian/Ubuntu, install `mesa-vulkan-drivers` (which also includes the `lavapipe` software adapter).
 - **Proxies, mirrors, and offline installation**:

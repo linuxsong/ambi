@@ -1260,13 +1260,18 @@ func TestR2ShrinkDropsStaleComputedWithoutPanic(t *testing.T) {
 		// All-unmatched delete-to-empty must NOT advance outVer while still dropping comp.
 		src2 := core.NewList(1, 2, 3)
 		div2 := core.NewState(2)
+		comp2Calls := 0
 		comp2 := core.NewComputed(func(rc core.ReadContext) int {
+			comp2Calls++
 			return 10 / div2.Get(rc)
 		})
 		f2 := collections.NewFilterList(src2, func(rc core.ReadContext, v int) bool {
-			return v > 100 && comp2.Get(rc) > 0
+			return comp2.Get(rc) > 0 && v > 100
 		})
 		vInit := f2.Version(nil)
+		if comp2Calls != 1 {
+			t.Fatalf("expected comp2Calls=1 after initial sync, got %d", comp2Calls)
+		}
 		src2.Splice(0, 3)
 		div2.Set(0)
 		if got := f2.PeekSlice(); got != nil {
@@ -1279,6 +1284,9 @@ func TestR2ShrinkDropsStaleComputedWithoutPanic(t *testing.T) {
 		div2.Set(5)
 		if got := f2.PeekLen(); got != 0 || f2.Version(nil) != vInit {
 			t.Fatalf("stale comp remained subscribed after unmatched delete all")
+		}
+		if comp2Calls != 1 {
+			t.Fatalf("expected comp2Calls to stay 1 after dropping comp2, got %d", comp2Calls)
 		}
 	})
 
@@ -1446,7 +1454,10 @@ func TestR2WriteAfterReadNoStaleNoExtraRecompute(t *testing.T) {
 	t.Run("pure_readonly_replace_zero_extra_recompute", func(t *testing.T) {
 		t.Parallel()
 		src := &countingVersionList{inner: core.NewList(1, 2)}
-		f := collections.NewFilterList(src, func(core.ReadContext, int) bool { return true })
+		minVal := core.NewState(0)
+		f := collections.NewFilterList(src, func(rc core.ReadContext, v int) bool {
+			return v >= minVal.Get(rc)
+		})
 		_ = f.PeekSlice()
 		src.inner.Replace([]int{3, 4})
 		if got := f.PeekSlice(); !slices.Equal(got, []int{3, 4}) {

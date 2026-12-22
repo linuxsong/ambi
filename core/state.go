@@ -279,18 +279,30 @@ func (p *notifyPass) addEffect(eff *effectNode, dirty bool) {
 }
 
 func (p *notifyPass) clearQueued() {
+	var markSeen map[subscriber]struct{}
 	for i := range p.selCount {
-		if sel := p.inlineSels[i]; sel != nil {
-			sel.queued = false
-			p.inlineSels[i] = nil
+		sel := p.inlineSels[i]
+		p.inlineSels[i] = nil
+		if sel == nil {
+			continue
 		}
+		sel.queued = false
+		if markSeen == nil {
+			markSeen = make(map[subscriber]struct{})
+		}
+		sel.markSubsCheckOnly(markSeen)
 	}
 	p.selCount = 0
 	for i, sel := range p.selectors {
-		if sel != nil {
-			sel.queued = false
-			p.selectors[i] = nil
+		p.selectors[i] = nil
+		if sel == nil {
+			continue
 		}
+		sel.queued = false
+		if markSeen == nil {
+			markSeen = make(map[subscriber]struct{})
+		}
+		sel.markSubsCheckOnly(markSeen)
 	}
 	p.selectors = nil
 	for i, eff := range p.effects {
@@ -347,9 +359,7 @@ func (p *notifyPass) finalize() {
 	p.drainEffectsToApp()
 	p.parkSelectorsOnApp()
 	p.clearQueued()
-	if p.app != nil && p.app.batchDepth == 0 && phaseAllowsImmediateFlush(p.app.phase) && p.app.hasPendingPostWork() {
-		p.app.schedulePost()
-	}
+	p.app.schedulePostIfReady()
 }
 
 func (p *notifyPass) finishOnExit(completed bool) {
@@ -362,7 +372,7 @@ func (p *notifyPass) finishOnExit(completed bool) {
 
 func (p *notifyPass) flush() {
 	defer p.finalize()
-	if p.app != nil && (p.app.batchDepth > 0 || !phaseAllowsImmediateFlush(p.app.phase)) {
+	if p.app != nil && !p.app.canFlushNow() {
 		p.parkSelectorsOnApp()
 		p.drainEffectsToApp()
 		return
@@ -406,14 +416,14 @@ func (s *sourceCore) depVersion() uint64 { return s.version }
 
 func (s *sourceCore) depIsStale() bool { return false }
 
-func (s *sourceCore) depPull(*notifyPass, string, *App) *verifyReadContext { return nil }
+func (s *sourceCore) depPull(*notifyPass, string, *App, *computedContext) *verifyReadContext {
+	return nil
+}
 
 func (s *sourceCore) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
-	var vrcApp *App
 	if vrc != nil {
-		vrcApp = vrc.app
+		checkOwnerMatch(s.ownerApp, requireVerifyReadApp(vrc), "State")
 	}
-	checkGraphOwner(s.ownerApp, nil, vrcApp, "State")
 	return s.version
 }
 

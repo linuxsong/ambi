@@ -255,6 +255,7 @@ func TestR4LocalSinkPanicAndUnwindSurvival(t *testing.T) {
 			// and receives peerEff into localSink.effects before panicking.
 			peerSel.sel.queued = false
 			app.pendingSel = nil
+			app.postScheduled = false
 
 			shouldPanic := true
 			boomSel := NewSelector(func(rc ReadContext) int {

@@ -50,7 +50,7 @@ type depNode interface {
 	depAssignOwner(app *App, seen map[depNode]struct{})
 	depVersion() uint64
 	depIsStale() bool
-	depPull(sink *notifyPass, peekOp string, expectedApp *App) *verifyReadContext
+	depPull(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext) *verifyReadContext
 	depPeekVersionReadOnly(vrc *verifyReadContext) uint64
 	depSubscribe(sub subscriber)
 	depUnsubscribe(sub subscriber)
@@ -115,9 +115,9 @@ func checkWriteAllowed(app *App, op string) {
 	if app.isVerifyReadOnly() {
 		panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
 	}
-	switch app.phase {
+	switch eff := app.effectivePhase(); eff {
 	case phaseBuild, phaseComputed, phaseStyle, phasePaint, phaseMeasure, phaseVerifyReadOnly:
-		panic(lifecyclePhaseError{op: op, phase: app.phase.String()})
+		panic(lifecyclePhaseError{op: op, phase: eff.String()})
 	default:
 	}
 }
@@ -127,11 +127,18 @@ func checkPeekAllowed(app *App, op string) {
 		return
 	}
 	app.checkUIThread(op)
-	switch app.phase {
+	switch eff := app.effectivePhase(); eff {
 	case phaseBuild, phaseComputed:
-		panic(lifecyclePhaseError{op: op, phase: app.phase.String()})
+		panic(lifecyclePhaseError{op: op, phase: eff.String()})
 	default:
 	}
+}
+
+func requireVerifyReadApp(vrc *verifyReadContext) *App {
+	if vrc == nil || vrc.app == nil {
+		panic("core: verifyReadContext requires a non-nil App")
+	}
+	return vrc.app
 }
 
 func bindOwnerApp(cur **App, target *App, op string) {
@@ -167,6 +174,7 @@ func phaseAllowsImmediateFlush(p framePhase) bool {
 type App struct {
 	thread           threadGuard //nolint:unused // read under ambi_dev or race build tags.
 	phase            framePhase
+	computedDepth    int
 	verifyCtx        *verifyReadContext
 	notifySeq        uint64
 	batchDepth       int
@@ -179,6 +187,26 @@ type App struct {
 	pendingEffects   []*effectNode
 	pendingSel       []*selectorCore
 	diagnostics      []error
+}
+
+func (a *App) effectivePhase() framePhase {
+	if a == nil {
+		return phaseIdle
+	}
+	if a.computedDepth > 0 {
+		return phaseComputed
+	}
+	return a.phase
+}
+
+func (a *App) canFlushNow() bool {
+	return a != nil && a.batchDepth == 0 && phaseAllowsImmediateFlush(a.effectivePhase())
+}
+
+func (a *App) schedulePostIfReady() {
+	if a != nil && !a.postScheduled && a.flushingSelDepth == 0 && a.canFlushNow() && a.hasPendingPostWork() {
+		a.schedulePost()
+	}
 }
 
 func hasPendingSelectors(app *App, sink *notifyPass) bool {
@@ -212,6 +240,8 @@ func (a *App) verifyCtxForReadOnly() *verifyReadContext {
 	return &verifyReadContext{app: a}
 }
 
+// withPhase enters p for the duration of fn. phaseVerifyReadOnly is a frame-boundary
+// read-only scope and must not be inverted mid-way inside an active Computed callback.
 func (a *App) withPhase(p framePhase, fn func()) {
 	if a == nil {
 		fn()
@@ -227,7 +257,7 @@ func (a *App) withPhase(p framePhase, fn func()) {
 	defer func() {
 		a.phase = prevPhase
 		a.verifyCtx = prevVRC
-		if a.batchDepth != 0 || !phaseAllowsImmediateFlush(a.phase) || !a.hasPendingPostWork() {
+		if !a.canFlushNow() || !a.hasPendingPostWork() {
 			return
 		}
 		if completed {
@@ -235,7 +265,7 @@ func (a *App) withPhase(p framePhase, fn func()) {
 			return
 		}
 		// During panic unwinding, skip user Selector callbacks but keep queued work scheduled.
-		a.schedulePost()
+		a.schedulePostIfReady()
 	}()
 	fn()
 	completed = true
@@ -256,7 +286,7 @@ func (a *App) Batch(fn func()) {
 	completed := false
 	defer func() {
 		a.batchDepth--
-		if a.batchDepth != 0 || !phaseAllowsImmediateFlush(a.phase) {
+		if !a.canFlushNow() {
 			return
 		}
 		if completed {
@@ -264,9 +294,7 @@ func (a *App) Batch(fn func()) {
 			return
 		}
 		// During panic unwinding, skip user Selector callbacks but keep queued work scheduled.
-		if a.hasPendingPostWork() {
-			a.schedulePost()
-		}
+		a.schedulePostIfReady()
 	}()
 	fn()
 	completed = true
@@ -295,7 +323,7 @@ func (a *App) enqueueEffect(eff *effectNode) {
 }
 
 func (a *App) schedulePost() {
-	if a == nil || a.draining || a.batchDepth > 0 || !phaseAllowsImmediateFlush(a.phase) {
+	if a == nil || a.draining || !a.canFlushNow() {
 		return
 	}
 	a.postScheduled = true
@@ -311,9 +339,7 @@ func (a *App) post(fn func()) bool {
 		return false
 	}
 	a.postQueue = append(a.postQueue, fn)
-	if a.batchDepth == 0 && phaseAllowsImmediateFlush(a.phase) {
-		a.schedulePost()
-	}
+	a.schedulePostIfReady()
 	return true
 }
 
@@ -329,9 +355,7 @@ func (a *App) drainPost() {
 	defer func() {
 		a.phase = prevPhase
 		a.draining = false
-		if a.hasPendingPostWork() && a.batchDepth == 0 && phaseAllowsImmediateFlush(a.phase) {
-			a.schedulePost()
-		}
+		a.schedulePostIfReady()
 	}()
 	a.drainPostQueue()
 	a.drainPendingEffects()
@@ -602,17 +626,20 @@ func (r *readRecorder) record(dep depNode) {
 
 // computedContext implements ONLY ReadContext so Computed and ReadTracker callbacks
 // cannot read tree-scoped EnvironmentContext or FrameClock at compile time.
+// It solely owns App.computedDepth and read-only verifyCtx push/pop guards.
 type computedContext struct {
-	app         *App
-	expectedApp *App
-	capturedApp *App
-	readOnly    bool
-	verifyCtx   *verifyReadContext
-	sink        *notifyPass
-	peekOp      string
-	recorder    readRecorder
-	phasePushed bool
-	prevPhase   framePhase
+	app          *App
+	expectedApp  *App
+	capturedApp  *App
+	parent       *computedContext
+	guardApp     *App
+	prevVRC      *verifyReadContext
+	readOnly     bool
+	pushedVerify bool
+	verifyCtx    *verifyReadContext
+	sink         *notifyPass
+	peekOp       string
+	recorder     readRecorder
 }
 
 func (c *computedContext) effectiveApp() *App {
@@ -625,14 +652,55 @@ func (c *computedContext) effectiveApp() *App {
 	return c.capturedApp
 }
 
+func (c *computedContext) isReadOnly() bool {
+	for cur := c; cur != nil; cur = cur.parent {
+		if cur.readOnly {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *computedContext) activeVerifyCtx() *verifyReadContext {
+	for cur := c; cur != nil; cur = cur.parent {
+		if cur.verifyCtx != nil {
+			return cur.verifyCtx
+		}
+	}
+	return nil
+}
+
 func (c *computedContext) constraintApp() *App {
-	if c == nil {
-		return nil
+	for cur := c; cur != nil; cur = cur.parent {
+		if eff := cur.effectiveApp(); eff != nil {
+			return eff
+		}
+		if cur.expectedApp != nil {
+			return cur.expectedApp
+		}
 	}
-	if cur := c.effectiveApp(); cur != nil {
-		return cur
+	return nil
+}
+
+func (c *computedContext) attachGuard(target *App) {
+	if c == nil || target == nil || c.guardApp != nil {
+		return
 	}
-	return c.expectedApp
+	c.guardApp = target
+	target.computedDepth++
+	if c.isReadOnly() {
+		if vrc := c.activeVerifyCtx(); vrc != nil && target.verifyCtx != vrc {
+			c.prevVRC = target.verifyCtx
+			target.verifyCtx = vrc
+			c.pushedVerify = true
+		}
+	}
+}
+
+func (c *computedContext) begin(initialGuardApp *App) {
+	if initialGuardApp != nil {
+		c.attachGuard(initialGuardApp)
+	}
 }
 
 func (c *computedContext) captureApp(target *App, op string) {
@@ -643,61 +711,86 @@ func (c *computedContext) captureApp(target *App, op string) {
 		checkOwnerMatch(cur, target, op)
 		return
 	}
-	if c.expectedApp != nil && target != c.expectedApp {
-		panic(lifecyclePhaseError{op: op, phase: "cross-app access"})
-	}
+	checkOwnerMatch(c.constraintApp(), target, op)
 	target.checkUIThread(op)
-	if c.peekOp != "" {
+	if c.parent != nil {
+		c.parent.captureApp(target, op)
+		c.peekOp = ""
+	} else if c.peekOp != "" {
 		checkPeekAllowed(target, c.peekOp)
 		c.peekOp = ""
 	}
-	if c.readOnly || target.isVerifyReadOnly() {
-		c.capturedApp = target
-		c.enterVerifyReadOnly(target.verifyCtxForReadOnly())
-		return
-	}
 	c.capturedApp = target
-	c.prevPhase = target.phase
-	target.phase = phaseComputed
-	c.phasePushed = true
+	if c.isReadOnly() || target.isVerifyReadOnly() {
+		c.readOnly = true
+		if c.verifyCtx == nil {
+			if active := c.activeVerifyCtx(); active != nil {
+				c.verifyCtx = active
+			} else {
+				c.verifyCtx = target.verifyCtxForReadOnly()
+			}
+		}
+	}
+	c.attachGuard(target)
 }
 
 func (c *computedContext) enterVerifyReadOnly(vrc *verifyReadContext) {
 	if c == nil {
 		return
 	}
-	if vrc != nil {
-		checkOwnerMatch(vrc.app, c.constraintApp(), "Computed")
+	vrcApp := requireVerifyReadApp(vrc)
+	checkOwnerMatch(vrcApp, c.constraintApp(), "Computed")
+	if c.parent != nil {
+		c.parent.enterVerifyReadOnly(vrc)
+		c.peekOp = ""
+	} else if c.effectiveApp() == nil && c.peekOp != "" {
+		checkPeekAllowed(vrcApp, c.peekOp)
+		c.peekOp = ""
 	}
 	c.readOnly = true
 	if c.verifyCtx == nil {
-		if vrc != nil {
-			c.verifyCtx = vrc
-		} else {
-			c.verifyCtx = &verifyReadContext{app: c.constraintApp()}
-		}
+		c.verifyCtx = vrc
 	}
-	if c.capturedApp != nil && c.verifyCtx.app == nil {
-		c.verifyCtx.app = c.capturedApp
+	if c.effectiveApp() == nil {
+		c.capturedApp = vrcApp
 	}
-	c.restorePhase()
-	if c.effectiveApp() == nil && c.verifyCtx.app != nil {
-		c.capturedApp = c.verifyCtx.app
-	}
+	c.attachGuard(vrcApp)
 }
 
-func (c *computedContext) restorePhase() {
-	if c != nil && c.phasePushed && c.capturedApp != nil {
-		c.capturedApp.phase = c.prevPhase
-		c.phasePushed = false
+func (c *computedContext) releaseGuard() *App {
+	if c == nil || c.guardApp == nil {
+		return nil
 	}
+	target := c.guardApp
+	c.guardApp = nil
+	if c.pushedVerify {
+		target.verifyCtx = c.prevVRC
+		c.prevVRC = nil
+		c.pushedVerify = false
+	}
+	target.computedDepth--
+	return target
+}
+
+func (c *computedContext) end() {
+	c.releaseGuard().schedulePostIfReady()
 }
 
 func (c *computedContext) recordRead(dep depNode) {
-	if c == nil || c.readOnly {
+	if c == nil || c.isReadOnly() {
 		return
 	}
 	c.recorder.record(dep)
+}
+
+func captureNodeApp(cc *computedContext, ownerApp *App, deps []depRecord, op string) {
+	if ownerApp != nil {
+		cc.captureApp(ownerApp, op)
+	} else if len(deps) > 0 {
+		if foundApp := collectGraphApp(deps, op); foundApp != nil {
+			cc.captureApp(foundApp, op)
+		}
+	}
 }
 
 func readSourceDep(rc ReadContext, dep depNode, op string) {
@@ -708,17 +801,14 @@ func readSourceDep(rc ReadContext, dep depNode, op string) {
 		return
 	}
 	if vrc != nil {
-		resolved := checkGraphOwner(owner, nil, app, op)
-		if cc, ok := rc.(*computedContext); ok && cc.constraintApp() == nil && resolved != nil {
-			cc.capturedApp = resolved
-		}
+		checkGraphOwner(owner, nil, app, op)
 		return
 	}
 	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
 		if owner != nil {
 			cc.captureApp(owner, op)
 		}
-		if !cc.readOnly {
+		if !cc.isReadOnly() {
 			cc.recordRead(dep)
 		}
 		return
@@ -741,17 +831,18 @@ func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track
 		if ctx == nil {
 			return nil, nil, false, true
 		}
-		return ctx.app, ctx, false, false
+		return requireVerifyReadApp(ctx), ctx, false, false
 	case *computedContext:
 		if ctx == nil {
 			return nil, nil, false, true
 		}
-		if ctx.readOnly {
-			roApp := ctx.constraintApp()
-			if roApp == nil && ctx.verifyCtx != nil {
-				roApp = ctx.verifyCtx.app
-			}
-			return roApp, ctx.verifyCtx, false, false
+		if ctx.isReadOnly() {
+			activeVRC := ctx.activeVerifyCtx()
+			return requireVerifyReadApp(activeVRC), activeVRC, false, false
+		}
+		if cur := ctx.constraintApp(); cur != nil && cur.isVerifyReadOnly() {
+			curVRC := cur.verifyCtxForReadOnly()
+			return cur, curVRC, false, false
 		}
 		return ctx.effectiveApp(), nil, true, false
 	case *Cx:

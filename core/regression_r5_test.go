@@ -15,7 +15,7 @@ func TestR5ResolvePullAppAndEvalComputedPhaseApp(t *testing.T) {
 	// Cold unbound node pulled with expectedApp in VerifyReadOnly evaluates read-only without mutating cache.
 	cold := NewComputed(func(rc ReadContext) int { return s1.Get(rc) + 1 })
 	app1.withPhase(phaseVerifyReadOnly, func() {
-		got, roVrc := cold.pull(nil, "", app1)
+		got, roVrc := cold.pull(nil, "", app1, nil)
 		if got != 11 || roVrc == nil {
 			t.Fatalf("cold pull in VerifyReadOnly = (%d, %v), want (11, non-nil)", got, roVrc)
 		}
@@ -35,10 +35,10 @@ func TestR5ResolvePullAppAndEvalComputedPhaseApp(t *testing.T) {
 			return 1
 		})
 		assertLifecyclePanic(t, "evalComputed expectedApp first-line "+op, func() {
-			_, _ = evalComputed(&cFirstLine.core, &cFirstLine.value, cFirstLine.equal, cFirstLine.fn, nil, "", app1)
+			_, _ = evalComputed(&cFirstLine.core, &cFirstLine.value, cFirstLine.equal, cFirstLine.fn, nil, "", app1, nil)
 		})
-		if app1.phase != phaseIdle || cFirstLine.core.evaluating {
-			t.Fatalf("evalComputed leaked phase (%v) or evaluating (%v) after %s panic", app1.phase, cFirstLine.core.evaluating, op)
+		if app1.effectivePhase() != phaseIdle || app1.computedDepth != 0 || cFirstLine.core.evaluating {
+			t.Fatalf("evalComputed leaked phase (%v) depth (%d) or evaluating (%v) after %s panic", app1.effectivePhase(), app1.computedDepth, cFirstLine.core.evaluating, op)
 		}
 	}
 
@@ -46,7 +46,7 @@ func TestR5ResolvePullAppAndEvalComputedPhaseApp(t *testing.T) {
 	cNoWedge := NewComputed(func(rc ReadContext) int { return s1.Get(rc) + 5 })
 	app1.withPhase(phaseBuild, func() {
 		assertLifecyclePanic(t, "evalComputed Build Peek block", func() {
-			_, _ = evalComputed(&cNoWedge.core, &cNoWedge.value, cNoWedge.equal, cNoWedge.fn, nil, "Computed.Peek", app1)
+			_, _ = evalComputed(&cNoWedge.core, &cNoWedge.value, cNoWedge.equal, cNoWedge.fn, nil, "Computed.Peek", app1, nil)
 		})
 	})
 	if cNoWedge.core.evaluating {
@@ -96,8 +96,8 @@ func TestR5MultiDepPullDynamicExpectedAppAndVerifyReadOnlyOrder(t *testing.T) {
 	c2.core.state = computedDirty
 	cParent.core.state = computedCheck
 	assertLifecyclePanic(t, "multi-dep dynamic expectedApp cross-app", func() { _ = cParent.Peek() })
-	if app1.phase != phaseIdle || app2.phase != phaseIdle {
-		t.Fatalf("phase leaked after multi-dep cross-app panic: app1=%v app2=%v", app1.phase, app2.phase)
+	if app1.effectivePhase() != phaseIdle || app1.computedDepth != 0 || app2.effectivePhase() != phaseIdle || app2.computedDepth != 0 {
+		t.Fatalf("phase leaked after multi-dep cross-app panic: app1=%v/%d app2=%v/%d", app1.effectivePhase(), app1.computedDepth, app2.effectivePhase(), app2.computedDepth)
 	}
 
 	// VerifyReadOnly nested inside phaseBuild/phaseComputed must still block unbound Peek and Track(nil).
@@ -148,12 +148,12 @@ func TestR5VerifyReadOnlyCachePreCheckTempBindAndTrack(t *testing.T) {
 	_ = s2.Get(cx2)
 
 	// Populate vrc1.checks with ubC/ubTr under app1 first, then prove app2 vrc checks BEFORE cache lookup.
-	vrcNil := &verifyReadContext{}
-	if got := ubC.Get(vrcNil); got != 10 {
-		t.Fatalf("ubC.Get(vrcNil) = %d, want 10", got)
+	vrc1 := &verifyReadContext{app: app1}
+	if got := ubC.Get(vrc1); got != 10 {
+		t.Fatalf("ubC.Get(vrc1) = %d, want 10", got)
 	}
-	if vrcNil.app != nil {
-		t.Fatalf("vrcNil.app leaked after temporary bind: got %p", vrcNil.app)
+	if vrc1.app != app1 {
+		t.Fatalf("vrc1.app changed unexpectedly: got %p", vrc1.app)
 	}
 	// Reading app2 state inside a Computed that already resolved ubC via vrcNil must fail cross-app.
 	vrcWithCheck := &verifyReadContext{app: app2}
@@ -205,8 +205,8 @@ func TestR5VerifyReadOnlyCachePreCheckTempBindAndTrack(t *testing.T) {
 	if trNoPollute.ownerApp != nil || len(trNoPollute.deps) != 0 {
 		t.Fatalf("trackFromUnboundComputed half-committed tracker before parentCC.captureApp check")
 	}
-	if app1.phase != phaseIdle || app2.phase != phaseIdle {
-		t.Fatalf("phase leaked after Track tests: app1=%v app2=%v", app1.phase, app2.phase)
+	if app1.effectivePhase() != phaseIdle || app1.computedDepth != 0 || app2.effectivePhase() != phaseIdle || app2.computedDepth != 0 {
+		t.Fatalf("phase leaked after Track tests: app1=%v/%d app2=%v/%d", app1.effectivePhase(), app1.computedDepth, app2.effectivePhase(), app2.computedDepth)
 	}
 }
 

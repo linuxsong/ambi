@@ -113,14 +113,14 @@ func (d *listDepNode) depVersion() uint64 { return d.src.version }
 
 func (d *listDepNode) depIsStale() bool { return false }
 
-func (d *listDepNode) depPull(*notifyPass, string, *App) *verifyReadContext { return nil }
+func (d *listDepNode) depPull(*notifyPass, string, *App, *computedContext) *verifyReadContext {
+	return nil
+}
 
 func (d *listDepNode) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
-	var vrcApp *App
 	if vrc != nil {
-		vrcApp = vrc.app
+		checkOwnerMatch(d.depOwner(), requireVerifyReadApp(vrc), "List")
 	}
-	checkGraphOwner(d.depOwner(), nil, vrcApp, "List")
 	return d.src.version
 }
 

@@ -156,7 +156,7 @@ func (n *effectNode) checkDepsChanged() bool {
 		}
 	}()
 	for _, rec := range n.deps {
-		if roVrc := rec.dep.depPull(&localSink, "", n.app); roVrc != nil {
+		if roVrc := rec.dep.depPull(&localSink, "", n.app, nil); roVrc != nil {
 			if rec.dep.depPeekVersionReadOnly(roVrc) != rec.version {
 				changed = true
 				break
@@ -252,7 +252,7 @@ func (n *effectNode) runIfDirty(cx *Cx) {
 		}
 		if n.app != nil {
 			n.app.enqueueEffect(n)
-			if !n.app.draining && n.app.batchDepth == 0 && phaseAllowsImmediateFlush(n.app.phase) {
+			if !n.app.draining && n.app.canFlushNow() {
 				n.app.schedulePost()
 			}
 		}
@@ -320,7 +320,7 @@ func Effect(scope Scope, fn func(cx *Cx) (cleanup func())) EffectHandle {
 		node.state = computedDirty
 		if cx.app != nil {
 			cx.app.enqueueEffect(node)
-			if !cx.app.draining && cx.app.batchDepth == 0 && phaseAllowsImmediateFlush(cx.app.phase) {
+			if !cx.app.draining && cx.app.canFlushNow() {
 				cx.app.schedulePost()
 			}
 		}

@@ -41,9 +41,10 @@ func TestCrossThreadWriteAndPeekPanic(t *testing.T) {
 	_ = ubSel2.Is(nil, 5)
 	ubTr2.Track(nil, func(rc ReadContext) { _ = sUnbound.Get(rc) })
 	_ = sUnbound.Get(cx)
-	vrcNil := &verifyReadContext{}
-	runOffThread("VerifyReadOnly unbound Computed.Get", func() { _ = ubC2.Get(vrcNil) })
-	runOffThread("VerifyReadOnly unbound Selector.Is", func() { _ = ubSel2.Is(vrcNil, 5) })
-	runOffThread("VerifyReadOnly unbound ReadTracker.Version", func() { _ = ubTr2.Version(vrcNil) })
-	runOffThread("VerifyReadOnly unbound ReadTracker.Track", func() { ubTr2.Track(vrcNil, func(ReadContext) {}) })
+	vrc := &verifyReadContext{app: app}
+	runOffThread("VerifyReadOnly unbound Computed.Get", func() { _ = ubC2.Get(vrc) })
+	runOffThread("VerifyReadOnly unbound Selector.Is", func() { _ = ubSel2.Is(vrc, 5) })
+	runOffThread("VerifyReadOnly unbound ReadTracker.Version", func() { _ = ubTr2.Version(vrc) })
+	runOffThread("VerifyReadOnly unbound ReadTracker.Track", func() { ubTr2.Track(vrc, func(ReadContext) {}) })
+	runOffThread("unbound Computed.Peek leaf check", func() { _ = ubC2.Peek() })
 }

@@ -96,7 +96,13 @@ func TestFontconfigDynamicFallbackRealSystem(t *testing.T) {
 				t.Errorf("CJK %s selected %q, want %q", tc.lang, hanFams[tc.lang], tc.wantRegion)
 			}
 		}
-		if hanPixels["zh-Hans"] != "" && hanPixels["zh-Hans"] == hanPixels["ja"] {
+		if hanPixels["zh-Hans"] == "" {
+			t.Errorf("zh-Hans failed to rasterize 直 (%s)", hanFams["zh-Hans"])
+		}
+		if hanPixels["ja"] == "" {
+			t.Errorf("ja failed to rasterize 直 (%s)", hanFams["ja"])
+		}
+		if hanPixels["zh-Hans"] != "" && hanPixels["ja"] != "" && hanPixels["zh-Hans"] == hanPixels["ja"] {
 			t.Errorf("zh-Hans and ja rendered identical pixels for 直 (%s vs %s)", hanFams["zh-Hans"], hanFams["ja"])
 		}
 	}

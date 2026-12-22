@@ -613,13 +613,21 @@ func TestFCFallbackStateMachineAndCaches(t *testing.T) {
 	})
 
 	t.Run("ConcurrentSameRuneNoDuplicateInsertAndCloseStress", func(t *testing.T) {
+		closeLangs := []string{"de", "fr", "es", "it", "pt", "nl", "sv", "pl"}
 		for range 8 {
 			fs := newGoFS(t)
 			fs.system = true
 			st := newFCFallbackState()
 			var hits atomic.Int32
-			st.queryFn = func(fcFallbackQuery) ([]fcFallbackCandidate, bool) {
-				hits.Add(1)
+			bothEntered := make(chan struct{})
+			st.queryFn = func(q fcFallbackQuery) ([]fcFallbackCandidate, bool) {
+				if slices.Equal(q.runes, []rune{varRune}) {
+					return []fcFallbackCandidate{{path: varFontPath, index: 0, hasCharset: true, coversAll: true}}, true
+				}
+				if hits.Add(1) == 2 {
+					close(bothEntered)
+				}
+				<-bothEntered
 				return []fcFallbackCandidate{{path: rareFont, index: 0, hasCharset: true, coversAll: true}}, true
 			}
 			fs.fcFallback = st
@@ -629,12 +637,18 @@ func TestFCFallbackStateMachineAndCaches(t *testing.T) {
 			for range 4 {
 				wg.Go(func() {
 					<-start
-					_ = fs.Layout(string(rareA), Style{Size: 16}, LayoutOptions{})
+					p := fs.Layout(string(rareA), Style{Size: 16}, LayoutOptions{})
+					if len(p.Lines) != 1 || len(p.Lines[0].Glyphs) != 1 || p.Lines[0].Glyphs[0].ID != 36 {
+						t.Errorf("concurrent worker layout unexpected: %+v", p.Lines)
+					}
 				})
 			}
 			close(start)
 			wg.Wait()
 
+			if got := hits.Load(); got < 2 {
+				t.Fatalf("expected at least 2 concurrent queryFn entries, got %d", got)
+			}
 			ch := fs.chainFor(WeightRegular, "", false, "")
 			seenIDs := map[uint32]int{}
 			for _, f := range ch.faces {
@@ -644,7 +658,8 @@ func TestFCFallbackStateMachineAndCaches(t *testing.T) {
 				}
 			}
 
-			// Race concurrent Layout + Close.
+			// Race concurrent unlocked Fontconfig query and metadata load (varRune /
+			// varFontPath across distinct chains) against FontSystem.Close.
 			closeStart := make(chan struct{})
 			var closeWG sync.WaitGroup
 			closeWG.Go(func() {
@@ -654,12 +669,54 @@ func TestFCFallbackStateMachineAndCaches(t *testing.T) {
 			})
 			closeWG.Go(func() {
 				<-closeStart
-				for range 8 {
-					_ = fs.Layout(string(rareB), Style{Size: 16}, LayoutOptions{})
+				for _, lang := range closeLangs {
+					_ = fs.Layout(string(varRune), Style{Size: 16, Lang: lang}, LayoutOptions{})
 				}
 			})
 			close(closeStart)
 			closeWG.Wait()
 		}
 	})
+}
+
+func TestFCFallbackPanicReacquiresMutex(t *testing.T) {
+	dir := t.TempDir()
+	const rareA = rune(0x13000)
+	rareFont := writeTestFallbackFont(t, dir, "PanicRecoveryFC.ttf", []struct {
+		r   rune
+		gid uint32
+	}{{rareA, 36}}, false)
+
+	fs := newGoFS(t)
+	defer fs.Close()
+	fs.system = true
+	st := newFCFallbackState()
+	const boom = "injected fontconfig query panic"
+	st.queryFn = func(fcFallbackQuery) ([]fcFallbackCandidate, bool) {
+		panic(boom)
+	}
+	fs.fcFallback = st
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_ = fs.Layout(string(rareA), Style{Size: 16}, LayoutOptions{})
+	}()
+	if recovered != boom {
+		t.Fatalf("recovered = %v, want %q", recovered, boom)
+	}
+
+	// Subsequent Layout and Close must acquire fs.mu cleanly without deadlocking
+	// or aborting on double unlock.
+	fs.mu.Lock()
+	st.queryFn = func(fcFallbackQuery) ([]fcFallbackCandidate, bool) {
+		return []fcFallbackCandidate{{path: rareFont, index: 0, hasCharset: true, coversAll: true}}, true
+	}
+	fs.mu.Unlock()
+
+	p := fs.Layout(string(rareA), Style{Size: 16}, LayoutOptions{})
+	if len(p.Lines) != 1 || len(p.Lines[0].Glyphs) != 1 || p.Lines[0].Glyphs[0].ID != 36 {
+		t.Fatalf("post-panic Layout unexpected: %+v", p.Lines)
+	}
+	fs.Close()
 }

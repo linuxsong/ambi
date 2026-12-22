@@ -338,6 +338,21 @@ func (fs *FontSystem) fallbackFaceFC(ch *chain, g []rune, allowEmoji bool) *face
 	return fs.pickFCFallbackCandidateLocked(st, ch, qk, g, w, allowEmoji, cands, cachedHit)
 }
 
+func (fs *FontSystem) queryFCFallbackUnlocked(
+	queryFn func(fcFallbackQuery) ([]fcFallbackCandidate, bool),
+	q fcFallbackQuery,
+) ([]fcFallbackCandidate, bool) {
+	fs.mu.Unlock()
+	defer fs.mu.Lock()
+	return runFCFallbackQuery(queryFn, q)
+}
+
+func (fs *FontSystem) describeFCFallbackUnlocked(path string, index int) (faceDesc, ColorFormat, *cmapEntry, bool) {
+	fs.mu.Unlock()
+	defer fs.mu.Lock()
+	return describeFallbackFile(path, index)
+}
+
 func (fs *FontSystem) loadFCFallbackCandidatesLocked(
 	st *fcFallbackState,
 	qk fcFallbackQueryKey,
@@ -350,9 +365,7 @@ func (fs *FontSystem) loadFCFallbackCandidatesLocked(
 	}
 	queryFn := st.queryFn
 	st.cache.fcCalls++
-	fs.mu.Unlock()
-	res, ok := runFCFallbackQuery(queryFn, q)
-	fs.mu.Lock()
+	res, ok := fs.queryFCFallbackUnlocked(queryFn, q)
 	if !fs.fcStateValidLocked(st) || !ok {
 		return nil, false
 	}
@@ -423,9 +436,7 @@ func (fs *FontSystem) resolveFCFallbackMetaLocked(st *fcFallbackState, path stri
 	}
 
 	st.cache.fileLoads++
-	fs.mu.Unlock()
-	desc, col, cmEnt, ok := describeFallbackFile(path, index)
-	fs.mu.Lock()
+	desc, col, cmEnt, ok := fs.describeFCFallbackUnlocked(path, index)
 	if !fs.fcStateValidLocked(st) {
 		return nil
 	}

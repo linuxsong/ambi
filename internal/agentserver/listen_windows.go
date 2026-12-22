@@ -73,7 +73,7 @@ func listenAgentSocket(path string) (net.Listener, error) {
 		}
 		return nil, fmt.Errorf("agentserver: agent socket: protect DACL on %q: %w", path, errors.Join(err, closeErr, removeErr))
 	}
-	return listener, nil
+	return &onceCloseListener{Listener: listener}, nil
 }
 
 // validateWindowsAgentDirectory checks both grants on the directory and

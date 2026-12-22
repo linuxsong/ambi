@@ -32,8 +32,10 @@ func (l *unlinkUnixListener) Addr() net.Addr {
 
 func (l *unlinkUnixListener) Close() error {
 	l.closeOnce.Do(func() {
-		l.closeErr = l.UnixListener.Close()
-		if err := removeIfSameSocket(l.path, l.info); err != nil && !os.IsNotExist(err) {
+		if err := l.UnixListener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			l.closeErr = err
+		}
+		if err := removeIfSameSocket(l.path, l.info); err != nil {
 			l.closeErr = errors.Join(l.closeErr, err)
 		}
 	})
@@ -69,8 +71,9 @@ func verifyPeerUID(conn *net.UnixConn, wantUID int) error {
 }
 
 func validAgentSocketPath(path string) bool {
-	// Keep room for the trailing NUL and require a filesystem address.
-	return path != "" && path[0] != '@' && !strings.ContainsRune(path, 0) && len(path) < len(syscall.RawSockaddrUnix{}.Path)
+	// Keep room for the trailing NUL, require a filesystem address, and reject trailing slashes.
+	return path != "" && path[0] != '@' && path[len(path)-1] != '/' &&
+		!strings.ContainsRune(path, 0) && len(path) < len(syscall.RawSockaddrUnix{}.Path)
 }
 
 func statOwnedSocket(path string) (os.FileInfo, error) {
@@ -90,7 +93,17 @@ func checkAgentSocket(path string) error {
 	return err
 }
 
+func isTrustedDirOwner(info os.FileInfo) bool {
+	uid := os.Getuid()
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && uid >= 0 && (st.Uid == uint32(uid) || st.Uid == 0)
+}
+
 func isOwnerPrivateDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	dir = filepath.Clean(dir)
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return false
@@ -100,18 +113,31 @@ func isOwnerPrivateDir(dir string) bool {
 }
 
 func validateSharedSocketDir(dir string) error {
-	info, err := os.Stat(dir)
+	if dir == "" {
+		return errors.New("agentserver: socket parent directory is empty")
+	}
+	dir = filepath.Clean(dir)
+	linfo, err := os.Lstat(dir)
 	if err != nil {
 		return fmt.Errorf("agentserver: socket parent directory %q: %w", dir, err)
+	}
+	info := linfo
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		if !isTrustedDirOwner(linfo) {
+			return fmt.Errorf("agentserver: socket parent symlink %q is owned by an untrusted user", dir)
+		}
+		info, err = os.Stat(dir)
+		if err != nil {
+			return fmt.Errorf("agentserver: socket parent directory %q: %w", dir, err)
+		}
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("agentserver: socket parent %q is not a directory", dir)
 	}
-	if info.Mode().Perm()&0o022 == 0 {
-		return nil
+	if !isTrustedDirOwner(info) {
+		return fmt.Errorf("agentserver: shared socket directory %q is owned by an untrusted user", dir)
 	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if info.Mode()&os.ModeSticky == 0 || !ok || (int(st.Uid) != os.Getuid() && st.Uid != 0) {
+	if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 {
 		return fmt.Errorf("agentserver: shared socket directory %q is writable without sticky protection", dir)
 	}
 	return nil
@@ -138,7 +164,7 @@ func removeStaleAgentSocket(path string) error {
 	if !errors.Is(dialErr, syscall.ECONNREFUSED) {
 		return fmt.Errorf("agentserver: probe existing agent socket %q: %w", path, dialErr)
 	}
-	if err := removeIfSameSocket(path, staleInfo); err != nil && !os.IsNotExist(err) {
+	if err := removeIfSameSocket(path, staleInfo); err != nil {
 		return fmt.Errorf("agentserver: remove stale agent socket: %w", err)
 	}
 	return nil
@@ -169,7 +195,7 @@ func verifyPublishedSocket(path string, tmpInfo os.FileInfo) error {
 		return fmt.Errorf("agentserver: agent socket: %w", err)
 	}
 	st, ok := cur.Sys().(*syscall.Stat_t)
-	if cur.Mode()&os.ModeSocket == 0 || !os.SameFile(tmpInfo, cur) || !ok || int(st.Uid) != os.Getuid() {
+	if !ok || cur.Mode()&os.ModeSocket == 0 || !os.SameFile(tmpInfo, cur) || int(st.Uid) != os.Getuid() {
 		return fmt.Errorf("agentserver: published socket %q does not match expected inode", path)
 	}
 	return nil
@@ -236,8 +262,17 @@ func listenViaPrivateTempDir(dir, path string) (net.Listener, error) {
 
 func removeIfSameSocket(path string, want os.FileInfo) error {
 	cur, err := os.Lstat(path)
-	if err == nil && cur.Mode()&os.ModeSocket != 0 && os.SameFile(want, cur) {
-		return os.Remove(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if cur.Mode()&os.ModeSocket == 0 || !os.SameFile(want, cur) {
+		return nil
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	return nil
 }
@@ -249,12 +284,22 @@ func listenAgentSocket(path string) (net.Listener, error) {
 	if !validAgentSocketPath(path) {
 		return nil, fmt.Errorf("agentserver: invalid agent socket path %q", path)
 	}
-	if err := removeStaleAgentSocket(path); err != nil {
-		return nil, err
+	path = filepath.Clean(path)
+	if !validAgentSocketPath(path) {
+		return nil, fmt.Errorf("agentserver: invalid agent socket path %q", path)
 	}
 	dir := filepath.Dir(path)
 	if isOwnerPrivateDir(dir) {
+		if err := removeStaleAgentSocket(path); err != nil {
+			return nil, err
+		}
 		return listenInPrivateDir(path)
+	}
+	if err := validateSharedSocketDir(dir); err != nil {
+		return nil, err
+	}
+	if err := removeStaleAgentSocket(path); err != nil {
+		return nil, err
 	}
 	return listenViaPrivateTempDir(dir, path)
 }

@@ -34,9 +34,10 @@ func WithActTimeout(d time.Duration) Option {
 // Server manages Agent protocol sessions, listeners, and per-window waiters
 // for a single corebridge.AppHandle instance.
 type Server struct {
-	app        corebridge.AppHandle
-	runtime    corebridge.AgentRuntime
-	actTimeout time.Duration
+	app            corebridge.AppHandle
+	runtime        corebridge.AgentRuntime
+	actTimeout     time.Duration
+	listenSocketFn func(path string) (net.Listener, error)
 
 	mu               sync.Mutex
 	stopped          bool
@@ -49,10 +50,6 @@ type Server struct {
 
 	// waiters is accessed exclusively on the UI thread, keyed by window InstanceID.
 	waiters map[uint64]*windowWaiters
-
-	shutdownOnce sync.Once
-	shutdownDone chan struct{}
-	closeErr     error
 }
 
 // Attach binds a new Server to app and registers its lifecycle hook.
@@ -67,10 +64,9 @@ func Attach(app corebridge.AppHandle, opts ...Option) (*Server, error) {
 		return nil, errors.New("agentserver: app handle does not implement AgentRuntime")
 	}
 	s := &Server{
-		app:          app,
-		runtime:      rt,
-		actTimeout:   defaultActTimeout,
-		shutdownDone: make(chan struct{}),
+		app:        app,
+		runtime:    rt,
+		actTimeout: defaultActTimeout,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -94,7 +90,7 @@ func Attach(app corebridge.AppHandle, opts ...Option) (*Server, error) {
 	return s, nil
 }
 
-func (s *Server) shutdownResources(waitForStart bool) error {
+func (s *Server) closeListenerAndDetach(waitForStart bool) error {
 	s.mu.Lock()
 	s.stopped = true
 	sd := s.startDone
@@ -104,35 +100,28 @@ func (s *Server) shutdownResources(waitForStart bool) error {
 		<-sd
 	}
 
-	s.shutdownOnce.Do(func() {
-		defer close(s.shutdownDone)
-		s.mu.Lock()
-		ln := s.listener
-		s.listener = nil
-		detach := s.detachHook
-		s.detachHook = nil
-		s.mu.Unlock()
+	s.mu.Lock()
+	ln := s.listener
+	detach := s.detachHook
+	s.detachHook = nil
+	s.mu.Unlock()
 
-		var errs []error
-		if ln != nil {
-			if err := ln.Close(); err != nil {
-				errs = append(errs, err)
-			}
-		}
-		if detach != nil {
-			detach()
-		}
-		s.closeErr = errors.Join(errs...)
-	})
-	<-s.shutdownDone
-	return s.closeErr
+	var err error
+	if ln != nil {
+		err = ln.Close()
+		s.clearListener(ln)
+	}
+	if detach != nil {
+		detach()
+	}
+	return err
 }
 
 // Close immediately closes the listener (waiting for any in-flight Start call),
 // detaches the app hook, and tears down all active sessions without touching
 // UI-thread-only session fields.
 func (s *Server) Close() error {
-	err := s.shutdownResources(true)
+	err := s.closeListenerAndDetach(true)
 	for _, sess := range s.snapshotSessions() {
 		if sess.closeFn != nil {
 			sess.closeFn()
@@ -185,10 +174,10 @@ func (s *Server) OnResolveWaiters(window any) {
 
 // OnAppClosing implements corebridge.AgentHook on the UI thread. It closes the
 // listener, gracefully drains active sessions (deferring sessions currently
-// inside handle() by 100ms), and sweeps stale waiters belonging to idle or
-// detached sessions without hiding live sessions from concurrent Close().
+// inside handle() by 100ms), and sweeps stale waiters belonging to idle,
+// closed, or detached sessions without hiding live sessions from concurrent Close().
 func (s *Server) OnAppClosing() {
-	_ = s.shutdownResources(false)
+	_ = s.closeListenerAndDetach(false)
 	for _, sess := range s.snapshotSessions() {
 		if sess.inHandle > 0 {
 			sess.drainTimeout = defaultDrainTimeout
@@ -208,7 +197,7 @@ func (s *Server) sweepIdleWaiters() {
 	for id, ws := range s.waiters {
 		keep := ws.waiters[:0]
 		for _, wt := range ws.waiters {
-			if wt.session == nil || wt.session.inHandle == 0 {
+			if wt.session == nil || wt.session.inHandle == 0 || wt.session.closed.Load() {
 				wt.stopResolved()
 				continue
 			}

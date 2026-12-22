@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -13,6 +14,21 @@ const (
 	maxAcceptRetries   = 8
 	acceptRetryBackoff = 5 * time.Millisecond
 )
+
+type onceCloseListener struct {
+	net.Listener
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (l *onceCloseListener) Close() error {
+	l.closeOnce.Do(func() {
+		if err := l.Listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			l.closeErr = err
+		}
+	})
+	return l.closeErr
+}
 
 // Start enables the Agent protocol according to spec:
 //
@@ -64,29 +80,51 @@ func (s *Server) listen(path string) error {
 	startDone := make(chan struct{})
 	s.starting = true
 	s.startDone = startDone
+	listenFn := s.listenSocketFn
 	s.mu.Unlock()
 
-	ln, err := listenAgentSocket(path)
-
-	s.mu.Lock()
-	s.starting = false
-	s.startDone = nil
-	close(startDone)
+	if listenFn == nil {
+		listenFn = listenAgentSocket
+	}
+	ln, err := listenFn(path)
 	if err != nil {
+		s.mu.Lock()
+		s.starting = false
+		s.startDone = nil
 		s.mu.Unlock()
+		close(startDone)
 		return err
 	}
+
+	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
+		// Close and unlink before releasing startDone waiters.
 		_ = ln.Close()
+		s.mu.Lock()
+		s.starting = false
+		s.startDone = nil
+		s.mu.Unlock()
+		close(startDone)
 		return errors.New("agentserver: server closed")
 	}
 	s.transportStarted = true
 	s.listener = ln
+	s.starting = false
+	s.startDone = nil
 	s.mu.Unlock()
+	close(startDone)
 
 	go s.acceptLoop(ln)
 	return nil
+}
+
+func (s *Server) clearListener(ln net.Listener) {
+	s.mu.Lock()
+	if s.listener == ln {
+		s.listener = nil
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) isStopped() bool {
@@ -106,12 +144,8 @@ func isRetryableAcceptError(err error) bool {
 
 func (s *Server) acceptLoop(ln net.Listener) {
 	defer func() {
-		s.mu.Lock()
-		if s.listener == ln {
-			s.listener = nil
-		}
-		s.mu.Unlock()
 		_ = ln.Close()
+		s.clearListener(ln)
 	}()
 	retries := 0
 	for {

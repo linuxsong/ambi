@@ -20,7 +20,7 @@ func TestAgentUnixSocketPathAndPermissions(t *testing.T) {
 	t.Parallel()
 	maxBytes := len(syscall.RawSockaddrUnix{}.Path) - 1
 	longest := "/tmp/" + strings.Repeat("x", maxBytes-5)
-	for _, path := range []string{"", "@foo", "\x00foo", "a\x00b", longest + "x", longest + "xx", longest[:maxBytes-1] + "é"} {
+	for _, path := range []string{"", "/", "/tmp/foo/", "@foo", "\x00foo", "a\x00b", longest + "x", longest + "xx", longest[:maxBytes-1] + "é"} {
 		if validAgentSocketPath(path) {
 			t.Fatalf("accepted invalid socket path %q", path)
 		}
@@ -200,7 +200,7 @@ func TestAgentUnixSocketSharedDirAndConcurrentStart(t *testing.T) {
 		t.Fatal("expected 0755 directory to take shared tmpDir+link path")
 	}
 
-	// World-writable directory without sticky bit must be rejected.
+	// World-writable directory without sticky bit must be rejected BEFORE removeStaleAgentSocket.
 	unsafeDir := filepath.Join(dir, "unsafe")
 	if err := os.Mkdir(unsafeDir, 0o777); err != nil {
 		t.Fatal(err)
@@ -208,10 +208,58 @@ func TestAgentUnixSocketSharedDirAndConcurrentStart(t *testing.T) {
 	if err := os.Chmod(unsafeDir, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	if ln, err := listenAgentSocket(filepath.Join(unsafeDir, "u.sock")); err == nil {
+	unsafeTarget := filepath.Join(unsafeDir, "u.sock")
+	if err := os.WriteFile(unsafeTarget, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ln, err := listenAgentSocket(unsafeTarget); err == nil {
 		_ = ln.Close()
 		t.Fatal("accepted non-sticky world-writable directory")
+	} else if !strings.Contains(err.Error(), "writable without sticky protection") {
+		t.Fatalf("expected dir validation before stale probe, got %v", err)
 	}
+	if data, err := os.ReadFile(unsafeTarget); err != nil || string(data) != "keep" {
+		t.Fatalf("unsafe dir file touched: %q, %v", data, err)
+	}
+
+	// Symlink to unsafe dir is rejected; owner symlink to 0755 dir is accepted.
+	unsafeLink := filepath.Join(dir, "unsafe-link")
+	if err := os.Symlink(unsafeDir, unsafeLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateSharedSocketDir(unsafeLink); err == nil {
+		t.Fatal("accepted symlink to non-sticky world-writable directory")
+	}
+	goodDir := filepath.Join(dir, "good")
+	if err := os.Mkdir(goodDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	goodLink := filepath.Join(dir, "good-link")
+	if err := os.Symlink(goodDir, goodLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateSharedSocketDir(goodLink); err != nil {
+		t.Fatalf("rejected owner symlink to 0755 directory: %v", err)
+	}
+	if err := validateSharedSocketDir(""); err == nil {
+		t.Fatal("accepted empty shared socket directory")
+	}
+	if isOwnerPrivateDir("") {
+		t.Fatal("accepted empty private socket directory")
+	}
+
+	// Lexical .. path is cleaned so parent directory matches the target directory.
+	dotPath := filepath.Join(unsafeDir, "..", "dot.sock")
+	dotClean := filepath.Clean(dotPath)
+	dln, err := listenAgentSocket(dotPath)
+	if err != nil {
+		t.Fatalf("cleaned .. path failed: %v", err)
+	}
+	if dln.Addr().String() != dotClean {
+		_ = dln.Close()
+		t.Fatalf("dot path Addr() = %q, want %q", dln.Addr().String(), dotClean)
+	}
+	_ = dln.Close()
 
 	// Normal shared-dir bind: Addr() returns final path, mode is 0600, Close unlinks.
 	sockPath := filepath.Join(dir, "s.sock")

@@ -153,10 +153,20 @@ func (sess *session) handle(req agent.Request) {
 	sess.inHandle++
 	defer func() {
 		sess.inHandle--
-		if sess.inHandle == 0 && sess.drainTimeout > 0 && sess.drainFn != nil {
-			d := sess.drainTimeout
+		if sess.inHandle != 0 {
+			return
+		}
+		if d := sess.drainTimeout; d > 0 {
 			sess.drainTimeout = 0
-			sess.drainFn(d)
+			if sess.drainFn != nil {
+				sess.drainFn(d)
+			} else if sess.closeFn != nil {
+				sess.closeFn()
+			}
+			sess.closeUI()
+			return
+		}
+		if sess.closed.Load() {
 			sess.closeUI()
 		}
 	}()

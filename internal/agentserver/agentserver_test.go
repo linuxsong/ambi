@@ -1539,3 +1539,260 @@ func (l *flakyListener) Close() error {
 }
 
 func (l *flakyListener) Addr() net.Addr { return &net.UnixAddr{Name: "flaky", Net: "unix"} }
+
+type stubCloseListener struct {
+	closeErr   error
+	closeCalls atomic.Int32
+}
+
+func (l *stubCloseListener) Accept() (net.Conn, error) { return nil, net.ErrClosed }
+func (l *stubCloseListener) Close() error {
+	l.closeCalls.Add(1)
+	return l.closeErr
+}
+func (l *stubCloseListener) Addr() net.Addr { return &net.UnixAddr{Name: "stub", Net: "unix"} }
+
+func TestR3CloseAndLifecycleHardening(t *testing.T) {
+	t.Parallel()
+
+	t.Run("once_close_listener_filters_err_closed", func(t *testing.T) {
+		t.Parallel()
+		closedInner := &stubCloseListener{closeErr: net.ErrClosed}
+		ln := &onceCloseListener{Listener: closedInner}
+		var wg sync.WaitGroup
+		errs := make([]error, 2)
+		for i := range 2 {
+			wg.Go(func() { errs[i] = ln.Close() })
+		}
+		wg.Wait()
+		if closedInner.closeCalls.Load() != 1 || errs[0] != nil || errs[1] != nil {
+			t.Fatalf("closeCalls=%d errs=%v, want 1 / nil", closedInner.closeCalls.Load(), errs)
+		}
+
+		wantErr := errors.New("real close error")
+		realInner := &stubCloseListener{closeErr: wantErr}
+		ln2 := &onceCloseListener{Listener: realInner}
+		if err := ln2.Close(); !errors.Is(err, wantErr) {
+			t.Fatalf("first close err = %v, want %v", err, wantErr)
+		}
+		if err := ln2.Close(); !errors.Is(err, wantErr) || realInner.closeCalls.Load() != 1 {
+			t.Fatalf("second close err = %v calls = %d", err, realInner.closeCalls.Load())
+		}
+	})
+
+	t.Run("zero_value_and_reentrant_detach", func(t *testing.T) {
+		t.Parallel()
+		var zero Server
+		if err := zero.Close(); err != nil {
+			t.Fatalf("zero Server.Close() = %v", err)
+		}
+		zero.OnAppClosing()
+
+		var srv *Server
+		var detaches atomic.Int32
+		app := &attachRaceApp{
+			mockApp: newMockApp(false),
+			attachFn: func(hook corebridge.AgentHook) (func(), error) {
+				return func() {
+					detaches.Add(1)
+					if srv != nil {
+						_ = srv.Close()
+						srv.OnAppClosing()
+					}
+				}, nil
+			},
+		}
+		defer app.stop()
+		var err error
+		srv, err = Attach(app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Close(); err != nil {
+			t.Fatalf("reentrant Close = %v", err)
+		}
+		if detaches.Load() != 1 {
+			t.Fatalf("detach ran %d times, want 1", detaches.Load())
+		}
+	})
+
+	t.Run("inflight_listen_cancel_waits_for_close", func(t *testing.T) {
+		t.Parallel()
+		app := newMockApp(false)
+		defer app.stop()
+		srv, err := Attach(app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		stub := &stubCloseListener{}
+		srv.listenSocketFn = func(string) (net.Listener, error) {
+			close(entered)
+			<-release
+			return stub, nil
+		}
+
+		startErr := make(chan error, 1)
+		go func() { startErr <- srv.Start("unix:/tmp/ignored.sock") }()
+		<-entered
+
+		closeDone := make(chan error, 1)
+		go func() { closeDone <- srv.Close() }()
+		waitUntil(t, time.Second, func() bool {
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			return srv.stopped
+		})
+		close(release)
+		if err := <-closeDone; err != nil {
+			t.Fatalf("Close = %v", err)
+		}
+		if stub.closeCalls.Load() != 1 {
+			t.Fatalf("expected listener closed before Close returned, calls=%d", stub.closeCalls.Load())
+		}
+		srv.mu.Lock()
+		leftLn := srv.listener
+		srv.mu.Unlock()
+		if leftLn != nil {
+			t.Fatal("expected listener cleared after Close")
+		}
+		if err := <-startErr; err == nil {
+			t.Fatal("expected canceled Start to return error")
+		}
+	})
+
+	t.Run("concurrent_close_in_handle_and_app_closing_sweeps_waiters", func(t *testing.T) {
+		t.Parallel()
+		app := newMockApp(false)
+		defer app.stop()
+		w := newMockWindow(1, "main")
+		app.windows = []*mockWindow{w}
+		srv, err := Attach(app)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entered := make(chan struct{})
+		closed := make(chan struct{})
+		handleDone := make(chan struct{})
+		var sweptWhileInHandle atomic.Bool
+		w.mu.Lock()
+		w.observeFn = func(bool) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
+			defer close(handleDone)
+			close(entered)
+			<-closed
+			// inHandle > 0 and sess.closed == true: sweepIdleWaiters must drop it immediately.
+			srv.sweepIdleWaiters()
+			sweptWhileInHandle.Store(len(srv.waiters) == 0)
+			return corebridge.AgentObserveSnapshot{
+				Window: "main",
+				Rev:    1,
+				Frame:  1,
+				Tree:   &corebridge.AgentNodeSnapshot{ID: "root", Role: "window"},
+			}, nil
+		}
+		w.mu.Unlock()
+
+		c := newPipeClient(t, srv)
+		if _, err := c.Hello(agent.HelloParams{}); err != nil {
+			t.Fatal(err)
+		}
+		seeded := make(chan struct{})
+		app.Post(func() {
+			ws := srv.ensureWindowWaiters(1)
+			var sess *session
+			srv.mu.Lock()
+			for s := range srv.sessions {
+				sess = s
+			}
+			srv.mu.Unlock()
+			ws.waiters = append(ws.waiters, &waiter{session: sess, timer: time.AfterFunc(time.Minute, func() {}), done: func(uint64, bool) {}})
+			close(seeded)
+		})
+		<-seeded
+
+		obsErr := make(chan error, 1)
+		go func() {
+			_, err := c.Observe(agent.ObserveParams{})
+			obsErr <- err
+		}()
+		<-entered
+		if err := srv.Close(); err != nil {
+			t.Fatal(err)
+		}
+		close(closed)
+		<-handleDone
+		<-obsErr
+		if !sweptWhileInHandle.Load() {
+			t.Fatal("expected sweepIdleWaiters to clear closed session waiter while inHandle > 0")
+		}
+
+		// Also verify handle() defer invokes closeUI() when sess.closed is true and drainTimeout == 0.
+		app2 := newMockApp(false)
+		defer app2.stop()
+		w2 := newMockWindow(2, "w2")
+		app2.windows = []*mockWindow{w2}
+		srv2, err := Attach(app2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entered2 := make(chan struct{})
+		release2 := make(chan struct{})
+		handleDone2 := make(chan struct{})
+		w2.mu.Lock()
+		w2.observeFn = func(bool) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
+			defer close(handleDone2)
+			close(entered2)
+			<-release2
+			return corebridge.AgentObserveSnapshot{
+				Window: "w2",
+				Rev:    1,
+				Frame:  1,
+				Tree:   &corebridge.AgentNodeSnapshot{ID: "root", Role: "window"},
+			}, nil
+		}
+		w2.mu.Unlock()
+		c2 := newPipeClient(t, srv2)
+		if _, err := c2.Hello(agent.HelloParams{}); err != nil {
+			t.Fatal(err)
+		}
+		seeded2 := make(chan struct{})
+		app2.Post(func() {
+			ws := srv2.ensureWindowWaiters(2)
+			var sess *session
+			srv2.mu.Lock()
+			for s := range srv2.sessions {
+				sess = s
+			}
+			srv2.mu.Unlock()
+			ws.waiters = append(ws.waiters, &waiter{session: sess, timer: time.AfterFunc(time.Minute, func() {}), done: func(uint64, bool) {}})
+			close(seeded2)
+		})
+		<-seeded2
+		obsErr2 := make(chan error, 1)
+		go func() {
+			_, err := c2.Observe(agent.ObserveParams{})
+			obsErr2 <- err
+		}()
+		<-entered2
+		app2.rejectPost.Store(true)
+		if err := srv2.Close(); err != nil {
+			t.Fatal(err)
+		}
+		close(release2)
+		<-handleDone2
+		<-obsErr2
+		app2.rejectPost.Store(false)
+		ch := make(chan int, 1)
+		app2.Post(func() {
+			if ws := srv2.waiters[2]; ws != nil {
+				ch <- len(ws.waiters)
+				return
+			}
+			ch <- 0
+		})
+		if got := <-ch; got != 0 {
+			t.Fatalf("expected handle defer closeUI to clear waiter on closed session, got %d", got)
+		}
+	})
+}

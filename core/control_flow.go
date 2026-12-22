@@ -203,6 +203,8 @@ func isNilReadContext(rc ReadContext) bool {
 		return ctx == nil
 	case *verifyReadContext:
 		return ctx == nil
+	case *paintReadCtx:
+		return ctx == nil
 	default:
 		return false
 	}

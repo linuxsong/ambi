@@ -670,6 +670,29 @@ func (cx *Cx) Batch(fn func()) {
 	cx.app.Batch(fn)
 }
 
+// paintReadCtx is the read-only FrameClock passed to PaintBindings callbacks.
+type paintReadCtx struct {
+	app        *App
+	readTarget *readRecorder
+	now        time.Time
+}
+
+func (c *paintReadCtx) recordRead(dep depNode) {
+	if c == nil || c.readTarget == nil || c.app.isVerifyReadOnly() {
+		return
+	}
+	c.readTarget.record(dep)
+}
+
+func (c *paintReadCtx) frameTime() time.Time {
+	if c == nil {
+		return time.Time{}
+	}
+	return c.now
+}
+
+func (c *paintReadCtx) stillMoving() {}
+
 // verifyReadContext runs reactive reads strictly read-only without mutating caches
 // or registering subscriptions.
 type verifyReadContext struct {
@@ -970,6 +993,14 @@ func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track
 			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false
 		}
 		return ctx.app, nil, true, false
+	case *paintReadCtx:
+		if ctx == nil {
+			return nil, nil, false, true
+		}
+		if ctx.app.isVerifyReadOnly() {
+			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false
+		}
+		return ctx.app, nil, true, false
 	default:
 		return nil, nil, true, false
 	}
@@ -1096,6 +1127,8 @@ var (
 	_ EnvironmentContext = (*Cx)(nil)
 	_ FrameClock         = (*Cx)(nil)
 	_ Scope              = (*Cx)(nil)
+	_ ReadContext        = (*paintReadCtx)(nil)
+	_ FrameClock         = (*paintReadCtx)(nil)
 	_ ReadContext        = (*computedContext)(nil)
 	_ ReadContext        = (*verifyReadContext)(nil)
 	_ EnvironmentContext = (*verifyReadContext)(nil)

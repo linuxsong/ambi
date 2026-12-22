@@ -1,6 +1,13 @@
 package core
 
-import "reflect"
+import (
+	"reflect"
+
+	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/text"
+)
+
+const invalidLayoutID = layout.NodeID(^uint32(0))
 
 type dirtyFlags uint16
 
@@ -8,10 +15,43 @@ const (
 	dirtyReconcile    dirtyFlags = 1 << iota // Phase 1: reconcile subtree
 	subDirtyReconcile                        // Phase 1: descendant needs reconcile
 	dirtyStyle                               // Phase 2: recompute style and inherited context
+	subDirtyStyle                            // Phase 2: descendant needs style
 	dirtyLayout                              // Phase 3: relayout subtree
+	subDirtyLayout                           // Phase 3: descendant needs layout
 	dirtyPaint                               // Phase 4a: repaint node
+	subDirtyPaint                            // Phase 4a: descendant needs paint
 	dirtySemantics                           // Phase 4b: rebuild semantics export
 	dirtySummary                             // Phase 3d: recompute subtree summary
+	subDirtySummary                          // Phase 3d: descendant needs summary
+)
+
+type inheritedDirtyMask uint16
+
+const (
+	inhTheme inheritedDirtyMask = 1 << iota
+	inhTextStyle
+	inhTextColor
+	inhDisabled
+	inhHidden
+	inhPrivate
+	inhControlSize
+	inhLayoutDir
+)
+
+const inhAll = inhTheme | inhTextStyle | inhTextColor | inhDisabled | inhHidden | inhPrivate | inhControlSize | inhLayoutDir
+
+const (
+	arenaFlagDirShift = 0
+	arenaFlagDirMask  = uint16(0x3)
+	arenaFlagInhShift = 4
+	arenaFlagInhMask  = uint16(0x0fff)
+)
+
+type subtreeFlags uint8
+
+const (
+	subHasPrivate subtreeFlags = 1 << iota
+	subHasOpaque
 )
 
 type nodeKind uint8
@@ -41,10 +81,24 @@ func kindTagName(k nodeKind) string {
 type nodeFlags uint32
 
 const (
-	flagMounted    nodeFlags = 1 << iota // committed at least once
-	flagOwnPrivate                       // node explicitly sets Private()
-	flagDead                             // unmounted; awaiting end-of-frame arena recycle
+	flagMounted     nodeFlags = 1 << iota // committed at least once
+	flagOwnPrivate                        // node explicitly sets Private()
+	flagDead                              // unmounted; awaiting end-of-frame arena recycle
+	flagPrivate                           // effective private (own or inherited)
+	flagHidden                            // effective hidden (own or inherited)
+	flagOwnHidden                         // node explicitly sets Hidden(true)
+	flagDisabled                          // effective disabled (own or inherited)
+	flagOwnDisabled                       // node explicitly sets disabled
+	flagOpaque                            // opaque background fast-cull hint
+	flagClips                             // clips descendants to bounds
+	flagHasHover                          // pointer currently hovers this node
+	flagHasFocus                          // node currently holds focus
+	flagHasActive                         // node currently pressed/active
 )
+
+const stateStyleFlags = flagHasHover | flagHasFocus | flagHasActive | flagDisabled
+
+const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips
 
 // RenderNode is the mutable retained UI tree node owned exclusively by the UI thread.
 // All pointer fields live in the first 32 bytes so Go GC ptrdata stays <= 32 B.
@@ -56,10 +110,21 @@ type RenderNode struct {
 	children      []*RenderNode
 
 	// Value-only hot block (zero pointers).
-	id    NodeID
-	flags nodeFlags
-	dirty dirtyFlags
-	kind  nodeKind
+	id          NodeID
+	layoutID    layout.NodeID
+	flags       nodeFlags
+	dirty       dirtyFlags
+	kind        nodeKind
+	sub         subtreeFlags
+	below       subtreeFlags
+	arenaFlags  uint16
+	opacity     float32
+	bounds      Rect
+	clipRect    Rect
+	inkBounds   Rect
+	hitExtent   Rect
+	prevBounds  Rect
+	contentSize Size
 }
 
 type nodeEnvScope struct {
@@ -72,8 +137,36 @@ type themeScopeCold struct {
 	dep      *sourceCore
 }
 
+type dynamicStyleCold struct {
+	resolved         resolvedStyle
+	hasResolved      bool
+	lastRawTextColor Color
+	hasRawTextColor  bool
+	lastStateFlags   nodeFlags
+	paintSub         *nodeSubscriber
+}
+
 type textCold struct {
-	content string
+	content        string
+	fontSize       float32
+	lineHeight     float32
+	weight         Weight
+	color          ResolvedColor
+	underline      UnderlineStyle
+	textAlign      Align
+	maxLines       int
+	truncate       bool
+	overflowWrap   OverflowWrap
+	lang           langID
+	family         familyID
+	para           *text.Paragraph
+	leaf           *textLeaf
+	layoutW        float32
+	lastScale      float32
+	lastMaxWidth   float32
+	lastWrap       bool
+	lastBreakWords bool
+	lastRTL        bool
 }
 
 type eachSlotKey struct {
@@ -88,6 +181,7 @@ type eachState struct {
 type nodeCold struct {
 	// Identity and logical slot coordinates.
 	slotIndex       int32
+	hasSlotIndex    bool
 	flowPath        uint64
 	key             string
 	hasKey          bool
@@ -102,6 +196,7 @@ type nodeCold struct {
 	// Style extensions.
 	styleChain    styleChain
 	paintBindings *PaintBindings
+	dynStyle      *dynamicStyleCold
 
 	// Text payload.
 	text *textCold
@@ -129,7 +224,7 @@ func (n *RenderNode) ensureCold() *nodeCold {
 }
 
 func (n *RenderNode) logicalSlotIndex(physicalIndex int) int32 {
-	if n != nil && n.cold != nil {
+	if n != nil && n.cold != nil && n.cold.hasSlotIndex {
 		return n.cold.slotIndex
 	}
 	return int32(physicalIndex)
@@ -158,4 +253,96 @@ func (n *RenderNode) globalKey() GlobalKey {
 
 func (n *RenderNode) hasPaintBindings() bool {
 	return n != nil && n.cold != nil && n.cold.paintBindings != nil
+}
+
+func (n *RenderNode) themeOverride() *Theme {
+	if n != nil && n.cold != nil && n.cold.theme != nil && n.cold.theme.override != nil {
+		return n.cold.theme.override
+	}
+	return nil
+}
+
+func (n *RenderNode) effectiveLayoutDir() LayoutDirection {
+	if n == nil {
+		return LayoutDirectionLeftToRight
+	}
+	if LayoutDirection(n.arenaFlags&arenaFlagDirMask) == LayoutDirectionRightToLeft {
+		return LayoutDirectionRightToLeft
+	}
+	return LayoutDirectionLeftToRight
+}
+
+func (n *RenderNode) setEffectiveLayoutDir(dir LayoutDirection) {
+	if dir != LayoutDirectionRightToLeft {
+		dir = LayoutDirectionLeftToRight
+	}
+	n.arenaFlags = (n.arenaFlags &^ arenaFlagDirMask) | (uint16(dir) & arenaFlagDirMask)
+}
+
+func (n *RenderNode) inhDirtyMask() inheritedDirtyMask {
+	return inheritedDirtyMask((n.arenaFlags >> arenaFlagInhShift) & arenaFlagInhMask)
+}
+
+func (n *RenderNode) addInhDirtyMask(m inheritedDirtyMask) {
+	if n == nil || m == 0 {
+		return
+	}
+	n.setInhDirtyMask(n.inhDirtyMask() | m)
+}
+
+func (n *RenderNode) setInhDirtyMask(m inheritedDirtyMask) {
+	bits := (uint16(m) & arenaFlagInhMask) << arenaFlagInhShift
+	n.arenaFlags = (n.arenaFlags &^ (arenaFlagInhMask << arenaFlagInhShift)) | bits
+}
+
+func (n *RenderNode) isTransparentHost() bool {
+	return n.kind == kindComponent || n.kind == kindFunc
+}
+
+func (n *RenderNode) hasStaticStyleOnly() bool {
+	if n.declaredStyle.spec != nil && n.declaredStyle.spec.states != nil {
+		return false
+	}
+	if n.cold == nil {
+		return true
+	}
+	if n.cold.paintBindings != nil || n.cold.styleChain.s1 != nil || n.cold.styleChain.more != nil {
+		return false
+	}
+	return n.cold.styleChain.s0 == nil || n.cold.styleChain.s0.states == nil
+}
+
+func (n *RenderNode) ensureDynStyle() *dynamicStyleCold {
+	c := n.ensureCold()
+	if c.dynStyle == nil {
+		c.dynStyle = &dynamicStyleCold{}
+	}
+	return c.dynStyle
+}
+
+func (n *RenderNode) hasResolvedDynStyle() bool {
+	return n != nil && n.cold != nil && n.cold.dynStyle != nil && n.cold.dynStyle.hasResolved
+}
+
+func (n *RenderNode) paintSubscriber() *nodeSubscriber {
+	if n != nil && n.cold != nil && n.cold.dynStyle != nil {
+		return n.cold.dynStyle.paintSub
+	}
+	return nil
+}
+
+func (n *RenderNode) effectiveResolvedStyle() (rs *resolvedStyle, isResolved bool) {
+	if n == nil {
+		return nil, false
+	}
+	if n.hasResolvedDynStyle() {
+		return &n.cold.dynStyle.resolved, true
+	}
+	if n.declaredStyle.spec != nil {
+		return &n.declaredStyle.spec.core, false
+	}
+	if n.cold != nil && n.cold.styleChain.s0 != nil {
+		return &n.cold.styleChain.s0.core, false
+	}
+	return nil, false
 }

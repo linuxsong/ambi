@@ -75,15 +75,12 @@ func TestRenderNodeSizeAndPtrData(t *testing.T) {
 		t.Skip("64-bit struct size assertions only")
 	}
 	size := unsafe.Sizeof(RenderNode{})
-	if size > 256 {
-		t.Fatalf("sizeof(RenderNode) = %d, want <= 256", size)
+	if size > 176 {
+		t.Fatalf("sizeof(RenderNode) = %d, want <= 176 (ADR-127 cap 256)", size)
 	}
 	ptrData := typePtrData(reflect.TypeFor[RenderNode]())
-	if ptrData > 48 {
-		t.Fatalf("ptrdata(RenderNode) = %d, want <= 48", ptrData)
-	}
-	if ptrData > 32 {
-		t.Fatalf("ptrdata(RenderNode) = %d, expected pointer prefix <= 32", ptrData)
+	if ptrData != 32 {
+		t.Fatalf("ptrdata(RenderNode) = %d, want 32 (ADR-127 cap 48)", ptrData)
 	}
 }
 
@@ -98,7 +95,8 @@ func TestStaticSemanticStyleDivStaysColdNil(t *testing.T) {
 		)
 	}
 	tree := newTreeStore(NewApp())
-	tree.runRoot(buildRoot(), true)
+	pipe := newFramePipeline(tree, nil)
+	pipe.runSyncFrame(buildRoot(), 400, 300, 1)
 
 	root := tree.rootNode()
 	if root == nil || len(root.children) != 3 {
@@ -107,7 +105,7 @@ func TestStaticSemanticStyleDivStaysColdNil(t *testing.T) {
 	ids := make([]NodeID, 3)
 	for i, ch := range root.children {
 		if ch.cold != nil {
-			t.Fatalf("child[%d] cold must remain nil for static single-style semantic Div", i)
+			t.Fatalf("child[%d] cold must remain nil after 4-phase frame for static single-style semantic Div", i)
 		}
 		if ch.declaredStyle != semanticStyle {
 			t.Fatalf("child[%d] declaredStyle mismatch", i)
@@ -116,10 +114,11 @@ func TestStaticSemanticStyleDivStaysColdNil(t *testing.T) {
 	}
 
 	tree.runRoot(buildRoot(), true)
+	pipe.runSyncFrame(buildRoot(), 400, 300, 1)
 	root = tree.rootNode()
 	for i, ch := range root.children {
 		if ch.cold != nil {
-			t.Fatalf("child[%d] cold became non-nil after reconcile", i)
+			t.Fatalf("child[%d] cold became non-nil after reconcile + 4-phase frame", i)
 		}
 		if ch.id != ids[i] {
 			t.Fatalf("child[%d] NodeID changed: got %d want %d", i, ch.id, ids[i])

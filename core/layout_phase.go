@@ -1,0 +1,720 @@
+package core
+
+import "github.com/linuxsong/ambi/internal/layout"
+
+func (p *framePipeline) runLayoutPhase(root *RenderNode, width, height, scale float32, forceAll bool) {
+	if root == nil || p.tree == nil || p.tree.layout == nil {
+		return
+	}
+	scale = normalizeScale(scale)
+	if !forceAll && root.dirty&(dirtyLayout|subDirtyLayout) == 0 && width == p.lastWidth && height == p.lastHeight && scale == p.lastScale {
+		return
+	}
+	p.layoutScale = scale
+	rootLID := p.syncLayoutTree(root)
+	if rootLID == invalidLayoutID {
+		clearLayoutDirty(root)
+		return
+	}
+	avail := layout.Size[layout.AvailableSpace]{
+		Width:  layout.Definite(width),
+		Height: layout.Definite(height),
+	}
+	if err := p.tree.layout.Compute(rootLID, avail, layout.Options{RoundingScale: scale}); err != nil {
+		p.tree.nodeErrors = append(p.tree.nodeErrors, err)
+	}
+	p.placeNode(root, 0, 0, scale)
+	p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
+	p.counters.Layouts++
+	clearLayoutDirty(root)
+}
+
+func (p *framePipeline) syncLayoutTree(n *RenderNode) layout.NodeID {
+	if n == nil || n.flags&flagDead != 0 {
+		return invalidLayoutID
+	}
+	if n.isTransparentHost() {
+		for _, ch := range n.children {
+			if lid := p.syncLayoutTree(ch); lid != invalidLayoutID {
+				return lid
+			}
+		}
+		return invalidLayoutID
+	}
+	rs, _ := n.effectiveResolvedStyle()
+	ls := toLayoutStyle(rs, n.effectiveLayoutDir(), n.flags&flagHidden != 0)
+	if n.layoutID == invalidLayoutID {
+		if n.kind == kindText {
+			n.layoutID = p.tree.layout.NewLeaf(ls, p.ensureTextLeaf(n))
+		} else {
+			n.layoutID = p.tree.layout.NewNode(ls)
+		}
+	} else {
+		p.tree.layout.SetStyle(n.layoutID, ls)
+	}
+	if n.kind == kindText {
+		return n.layoutID
+	}
+	base := len(p.layoutScratch)
+	defer func() { p.layoutScratch = p.layoutScratch[:base] }()
+	for _, ch := range n.children {
+		p.appendSyncedChildIDs(ch)
+	}
+	p.tree.layout.SetChildren(n.layoutID, p.layoutScratch[base:]...)
+	return n.layoutID
+}
+
+func (p *framePipeline) appendSyncedChildIDs(n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	if n.isTransparentHost() {
+		for _, ch := range n.children {
+			p.appendSyncedChildIDs(ch)
+		}
+		return
+	}
+	lid := p.syncLayoutTree(n)
+	if lid != invalidLayoutID {
+		p.layoutScratch = append(p.layoutScratch, lid)
+	}
+}
+
+func (p *framePipeline) ensureTextLeaf(n *RenderNode) layout.SizingLeaf {
+	if n.cold != nil && n.cold.text != nil && n.cold.text.leaf != nil {
+		return n.cold.text.leaf
+	}
+	leaf := &textLeaf{pipeline: p, nodeID: n.id}
+	if n.cold != nil && n.cold.text != nil {
+		n.cold.text.leaf = leaf
+	}
+	return leaf
+}
+
+func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	prevBounds := n.bounds
+	prevContent := n.contentSize
+	if n.isTransparentHost() {
+		for _, ch := range n.children {
+			p.placeNode(ch, parentX, parentY, scale)
+		}
+		if len(n.children) == 1 && n.children[0] != nil {
+			n.bounds = n.children[0].bounds
+		} else {
+			n.bounds = Rect{}
+		}
+		if n.bounds != prevBounds {
+			p.tree.markDirty(n, dirtySummary)
+		}
+		return
+	}
+	if n.layoutID == invalidLayoutID {
+		n.bounds = Rect{}
+		n.contentSize = Size{}
+		return
+	}
+	l := p.tree.layout.Layout(n.layoutID)
+	n.bounds = Rect{
+		X:      parentX + l.Location.X,
+		Y:      parentY + l.Location.Y,
+		Width:  l.Size.Width,
+		Height: l.Size.Height,
+	}
+	n.contentSize = Size{
+		Width:  l.ContentSize.Width,
+		Height: l.ContentSize.Height,
+	}
+	if n.bounds != prevBounds || n.contentSize != prevContent {
+		p.tree.markDirty(n, dirtySummary)
+	}
+	if n.kind == kindText {
+		p.ensureTextParagraphForBounds(n, scale)
+		return
+	}
+	for _, ch := range n.children {
+		p.placeNode(ch, n.bounds.X, n.bounds.Y, scale)
+	}
+}
+
+func (p *framePipeline) ensureTextParagraphForBounds(n *RenderNode, scale float32) {
+	if n.cold == nil || n.cold.text == nil || p.fonts == nil {
+		return
+	}
+	rs, _ := n.effectiveResolvedStyle()
+	dir := n.effectiveLayoutDir()
+	pad := resolvedPadding(rs, dir)
+	border := resolvedBorderWidths(rs, dir)
+	contentW := n.bounds.Width - pad[3] - pad[1] - border[3] - border[1]
+	p.layoutTextForWidth(n, contentW, scale)
+}
+
+func clearLayoutDirty(n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	n.dirty &^= dirtyLayout | subDirtyLayout
+	for _, ch := range n.children {
+		clearLayoutDirty(ch)
+	}
+}
+
+func (p *framePipeline) runSummaryPhase(root *RenderNode, baseTheme *Theme, viewport Rect, forceAll bool) {
+	if root == nil {
+		return
+	}
+	if !forceAll && root.dirty&(dirtySummary|subDirtySummary) == 0 {
+		return
+	}
+	p.summarizeNode(root, baseTheme, viewport, forceAll)
+}
+
+func (p *framePipeline) summarizeNode(n *RenderNode, th *Theme, parentClip Rect, forceAll bool) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	nodeTheme := th
+	if ov := n.themeOverride(); ov != nil {
+		nodeTheme = ov
+	}
+	if n.flags&flagHidden != 0 {
+		n.clipRect = Rect{}
+		n.inkBounds = Rect{}
+		n.hitExtent = Rect{}
+		n.sub = 0
+		n.below = 0
+		clearSubtreeSummaryDirty(n)
+		return
+	}
+	myClip := parentClip
+	if n.flags&flagClips != 0 {
+		myClip = parentClip.Intersect(n.bounds)
+	}
+	clipChanged := myClip != n.clipRect
+	selfDirty := forceAll || clipChanged || n.dirty&dirtySummary != 0
+	subDirty := n.dirty&subDirtySummary != 0
+	if !selfDirty && !subDirty {
+		return
+	}
+	n.clipRect = myClip
+
+	for _, ch := range n.children {
+		if ch == nil {
+			continue
+		}
+		if !selfDirty && ch.dirty&(dirtySummary|subDirtySummary) == 0 {
+			continue
+		}
+		p.summarizeNode(ch, nodeTheme, myClip, forceAll || clipChanged)
+	}
+
+	p.aggregateNodeSummary(n, nodeTheme, myClip)
+	n.dirty &^= dirtySummary | subDirtySummary
+}
+
+func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, myClip Rect) {
+	ink := n.bounds
+	hit := n.bounds
+	if rs, _ := n.effectiveResolvedStyle(); rs != nil && rs.set[1]&sShadow != 0 {
+		sh := rs.resolveShadow(nodeTheme)
+		if sh.Color.Resolve(nodeTheme).A > 0 {
+			ink = ink.Union(shadowExtentRect(n.bounds, sh))
+		}
+	}
+	if n.layoutID != invalidLayoutID && p.tree != nil && p.tree.layout != nil {
+		cs := p.tree.layout.Layout(n.layoutID).ContentSize
+		n.contentSize = Size{Width: cs.Width, Height: cs.Height}
+	}
+	clips := n.flags&flagClips != 0
+	var maxW, maxH float32
+	var below subtreeFlags
+	for _, ch := range n.children {
+		if ch == nil || ch.flags&flagDead != 0 || ch.flags&flagHidden != 0 {
+			continue
+		}
+		below |= ch.sub
+		if clips {
+			ink = ink.Union(ch.inkBounds.Intersect(myClip))
+			hit = hit.Union(ch.hitExtent.Intersect(myClip))
+			if rx := (ch.bounds.X - n.bounds.X) + ch.bounds.Width; rx > maxW {
+				maxW = rx
+			}
+			if ry := (ch.bounds.Y - n.bounds.Y) + ch.bounds.Height; ry > maxH {
+				maxH = ry
+			}
+		} else {
+			ink = ink.Union(ch.inkBounds)
+			hit = hit.Union(ch.hitExtent)
+		}
+	}
+	if clips {
+		if maxW > n.contentSize.Width {
+			n.contentSize.Width = maxW
+		}
+		if maxH > n.contentSize.Height {
+			n.contentSize.Height = maxH
+		}
+	}
+	var sub subtreeFlags
+	if n.flags&flagPrivate != 0 {
+		sub |= subHasPrivate
+	}
+	if n.flags&flagOpaque != 0 {
+		sub |= subHasOpaque
+	}
+	n.inkBounds = ink
+	n.hitExtent = hit
+	n.below = below
+	n.sub = sub | below
+}
+
+func clearSubtreeSummaryDirty(n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	n.dirty &^= dirtySummary | subDirtySummary
+	for _, ch := range n.children {
+		clearSubtreeSummaryDirty(ch)
+	}
+}
+
+func commitPrevBounds(n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	n.prevBounds = n.bounds
+	for _, ch := range n.children {
+		commitPrevBounds(ch)
+	}
+}
+
+func shadowExtentRect(bounds Rect, sh BoxShadow) Rect {
+	const minShadowSigma = 0.2
+	expand := sh.Spread + 3*max(sh.Blur*0.5, minShadowSigma)
+	w := bounds.Width + 2*expand
+	h := bounds.Height + 2*expand
+	if !isFinite(w) || !isFinite(h) || w <= 0 || h <= 0 {
+		return Rect{}
+	}
+	return Rect{
+		X:      bounds.X + sh.Offset.X - expand,
+		Y:      bounds.Y + sh.Offset.Y - expand,
+		Width:  w,
+		Height: h,
+	}
+}
+
+// resolvedPadding returns [top, right, bottom, left] non-negative padding values
+// with logical start/end resolved against dir.
+func resolvedPadding(rs *resolvedStyle, dir LayoutDirection) [4]float32 {
+	if rs == nil {
+		return [4]float32{}
+	}
+	p := [4]float32{
+		max(normFiniteZero(rs.padding[0]), 0),
+		max(normFiniteZero(rs.padding[1]), 0),
+		max(normFiniteZero(rs.padding[2]), 0),
+		max(normFiniteZero(rs.padding[3]), 0),
+	}
+	if rs.set[1]&(sPadStart|sPadEnd) == 0 {
+		return p
+	}
+	lr := rs.layoutRareValues()
+	rtl := dir == LayoutDirectionRightToLeft
+	if rs.set[1]&sPadStart != 0 {
+		v := max(normFiniteZero(lr.paddingLogical[0]), 0)
+		if rtl {
+			p[1] = v
+		} else {
+			p[3] = v
+		}
+	}
+	if rs.set[1]&sPadEnd != 0 {
+		v := max(normFiniteZero(lr.paddingLogical[1]), 0)
+		if rtl {
+			p[3] = v
+		} else {
+			p[1] = v
+		}
+	}
+	return p
+}
+
+// resolvedBorderWidths returns [top, right, bottom, left] non-negative border widths
+// with logical start/end resolved against dir.
+func resolvedBorderWidths(rs *resolvedStyle, dir LayoutDirection) [4]float32 {
+	if rs == nil {
+		return [4]float32{}
+	}
+	b := [4]float32{
+		max(normFiniteZero(rs.borderW[0]), 0),
+		max(normFiniteZero(rs.borderW[1]), 0),
+		max(normFiniteZero(rs.borderW[2]), 0),
+		max(normFiniteZero(rs.borderW[3]), 0),
+	}
+	if rs.set[1]&(sBorderStart|sBorderEnd) == 0 {
+		return b
+	}
+	lr := rs.layoutRareValues()
+	rtl := dir == LayoutDirectionRightToLeft
+	if rs.set[1]&sBorderStart != 0 {
+		v := max(normFiniteZero(lr.borderLogical[0]), 0)
+		if rtl {
+			b[1] = v
+		} else {
+			b[3] = v
+		}
+	}
+	if rs.set[1]&sBorderEnd != 0 {
+		v := max(normFiniteZero(lr.borderLogical[1]), 0)
+		if rtl {
+			b[3] = v
+		} else {
+			b[1] = v
+		}
+	}
+	return b
+}
+
+func toLayoutStyle(rs *resolvedStyle, dir LayoutDirection, hidden bool) layout.Style {
+	ls := layout.DefaultStyle()
+	if dir == LayoutDirectionRightToLeft {
+		ls.Direction = layout.DirectionRTL
+	}
+	if hidden {
+		ls.Display = layout.DisplayNone
+		return ls
+	}
+	if rs == nil {
+		return ls
+	}
+	applyHotLayoutStyle(&ls, rs, dir)
+	if rs.set[1]&(sMarStart|sMarEnd|sInsetStart|sInsetEnd|sGridBits) != 0 {
+		lr := rs.layoutRareValues()
+		applyLogicalEdgesToLayout(&ls, &lr, rs.set[1], dir == LayoutDirectionRightToLeft)
+		applyGridToLayout(&ls, &lr, rs.set[1])
+	}
+	return ls
+}
+
+func applyHotLayoutStyle(ls *layout.Style, rs *resolvedStyle, dir LayoutDirection) {
+	m0 := rs.set[0]
+	if m0&sDirection != 0 {
+		switch rs.direction {
+		case dirGrid:
+			ls.Display = layout.DisplayGrid
+		case dirColumn:
+			ls.FlexDirection = layout.FlexDirectionColumn
+		case dirRowReverse:
+			ls.FlexDirection = layout.FlexDirectionRowReverse
+		case dirColumnReverse:
+			ls.FlexDirection = layout.FlexDirectionColumnReverse
+		case dirRow:
+			ls.FlexDirection = layout.FlexDirectionRow
+		default:
+			ls.FlexDirection = layout.FlexDirectionRow
+		}
+	}
+	if m0&sWrap != 0 && rs.wrap {
+		ls.FlexWrap = layout.FlexWrapWrap
+	}
+	if m0&sGapX != 0 {
+		ls.Gap.Width = layout.Length(max(normFiniteZero(rs.gapX), 0))
+	}
+	if m0&sGapY != 0 {
+		ls.Gap.Height = layout.Length(max(normFiniteZero(rs.gapY), 0))
+	}
+	ls.Padding = toLayoutNonNegEdges(resolvedPadding(rs, dir))
+	ls.Border = toLayoutNonNegEdges(resolvedBorderWidths(rs, dir))
+	if m0&sMargin != 0 {
+		ls.Margin = toLayoutSignedEdges(rs.margin)
+	}
+	if m0&sWidth != 0 {
+		ls.Size.Width = toLayoutNonNegDim(rs.width)
+	}
+	if m0&sHeight != 0 {
+		ls.Size.Height = toLayoutNonNegDim(rs.height)
+	}
+	if m0&sMinW != 0 {
+		ls.MinSize.Width = toLayoutNonNegDim(rs.minW)
+	}
+	if m0&sMinH != 0 {
+		ls.MinSize.Height = toLayoutNonNegDim(rs.minH)
+	}
+	if m0&sMaxW != 0 {
+		ls.MaxSize.Width = toLayoutNonNegDim(rs.maxW)
+	}
+	if m0&sMaxH != 0 {
+		ls.MaxSize.Height = toLayoutNonNegDim(rs.maxH)
+	}
+	if m0&sGrow != 0 {
+		ls.FlexGrow = max(normFiniteZero(rs.grow), 0)
+	}
+	if m0&sShrink != 0 {
+		ls.FlexShrink = max(normFiniteZero(rs.shrink), 0)
+	}
+	if m0&sBasis != 0 {
+		ls.FlexBasis = toLayoutNonNegDim(rs.basis)
+	}
+	if m0&sAlignItems != 0 {
+		ls.AlignItems = mapAlignItems(rs.alignItems)
+	}
+	if m0&sAlignSelf != 0 {
+		ls.AlignSelf = mapAlignSelf(rs.alignSelf)
+	}
+	if m0&sAlignContent != 0 {
+		ls.AlignContent = mapAlignContent(rs.alignCont)
+	}
+	if m0&sJustify != 0 {
+		ls.JustifyContent = mapJustifyContent(rs.justify)
+	}
+	if m0&sAbsolute != 0 && rs.absolute {
+		ls.Position = layout.PositionAbsolute
+	}
+	if m0&sInset != 0 {
+		applyInsetEdges(&ls.Inset, rs.inset, m0)
+	}
+	if m0&sOverflowX != 0 {
+		ls.Overflow.X = mapOverflow(rs.overflowX)
+	}
+	if m0&sOverflowY != 0 {
+		ls.Overflow.Y = mapOverflow(rs.overflowY)
+	}
+}
+
+func applyInsetEdges(dst *layout.Rect[layout.Dimension], inset [4]length, m0 uint64) {
+	if m0&sInsetTop != 0 {
+		dst.Top = toLayoutDim(inset[0])
+	}
+	if m0&sInsetRight != 0 {
+		dst.Right = toLayoutDim(inset[1])
+	}
+	if m0&sInsetBottom != 0 {
+		dst.Bottom = toLayoutDim(inset[2])
+	}
+	if m0&sInsetLeft != 0 {
+		dst.Left = toLayoutDim(inset[3])
+	}
+}
+
+func applyLogicalEdgesToLayout(ls *layout.Style, lr *layoutRareStyle, m1 uint64, rtl bool) {
+	if m1&sMarStart != 0 {
+		v := layout.Length(normFiniteZero(lr.marginLogical[0]))
+		if rtl {
+			ls.Margin.Right = v
+		} else {
+			ls.Margin.Left = v
+		}
+	}
+	if m1&sMarEnd != 0 {
+		v := layout.Length(normFiniteZero(lr.marginLogical[1]))
+		if rtl {
+			ls.Margin.Left = v
+		} else {
+			ls.Margin.Right = v
+		}
+	}
+	if m1&sInsetStart != 0 {
+		v := toLayoutDim(lr.insetLogical[0])
+		if rtl {
+			ls.Inset.Right = v
+		} else {
+			ls.Inset.Left = v
+		}
+	}
+	if m1&sInsetEnd != 0 {
+		v := toLayoutDim(lr.insetLogical[1])
+		if rtl {
+			ls.Inset.Left = v
+		} else {
+			ls.Inset.Right = v
+		}
+	}
+}
+
+func applyGridToLayout(ls *layout.Style, lr *layoutRareStyle, m1 uint64) {
+	if m1&sGridColumns != 0 {
+		ls.GridTemplateColumns = lr.gridColumns
+	}
+	if m1&sGridRows != 0 {
+		ls.GridTemplateRows = lr.gridRows
+	}
+	if m1&sGridAutoRows != 0 {
+		ls.GridAutoRows = lr.gridAutoRows
+	}
+	if m1&sGridAutoColumns != 0 {
+		ls.GridAutoColumns = lr.gridAutoColumns
+	}
+	if m1&sGridAutoFlow != 0 {
+		switch lr.gridAutoFlow {
+		case GridAutoFlowColumn:
+			ls.GridAutoFlow = layout.GridAutoFlowColumn
+		case GridAutoFlowRowDense:
+			ls.GridAutoFlow = layout.GridAutoFlowRowDense
+		case GridAutoFlowColumnDense:
+			ls.GridAutoFlow = layout.GridAutoFlowColumnDense
+		case GridAutoFlowRow:
+			ls.GridAutoFlow = layout.GridAutoFlowRow
+		default:
+			ls.GridAutoFlow = layout.GridAutoFlowRow
+		}
+	}
+	if m1&sJustifyItems != 0 {
+		ls.JustifyItems = mapAlignItems(lr.justifyItems)
+	}
+	if m1&sJustifySelf != 0 {
+		ls.JustifySelf = mapAlignSelf(lr.justifySelf)
+	}
+	if m1&(sGridColumn|sGridColumnSpan) != 0 {
+		ls.GridColumn = buildGridLine(lr.gridColumn, lr.gridColumnSpan)
+	}
+	if m1&(sGridRow|sGridRowSpan) != 0 {
+		ls.GridRow = buildGridLine(lr.gridRow, lr.gridRowSpan)
+	}
+}
+
+func buildGridLine(start, span int16) layout.Line[layout.GridPlacement] {
+	var line layout.Line[layout.GridPlacement]
+	if start > 0 {
+		line.Start = layout.GridPlacementLine(start)
+	}
+	if span > 0 {
+		line.End = layout.GridPlacementSpan(uint16(span))
+	}
+	return line
+}
+
+func mapOverflow(m overflowMode) layout.Overflow {
+	switch m {
+	case overflowHidden:
+		return layout.OverflowHidden
+	case overflowScroll:
+		return layout.OverflowScroll
+	case overflowVisible:
+		return layout.OverflowVisible
+	default:
+		return layout.OverflowVisible
+	}
+}
+
+func toLayoutDim(l length) layout.Dimension {
+	switch l.kind {
+	case lenPx:
+		return layout.Length(normFiniteZero(l.v))
+	case lenPercent:
+		return layout.Percent(normFiniteZero(l.v))
+	case lenAuto:
+		return layout.Auto()
+	default:
+		return layout.Auto()
+	}
+}
+
+func toLayoutNonNegDim(l length) layout.Dimension {
+	switch l.kind {
+	case lenPx:
+		return layout.Length(max(normFiniteZero(l.v), 0))
+	case lenPercent:
+		return layout.Percent(max(normFiniteZero(l.v), 0))
+	case lenAuto:
+		return layout.Auto()
+	default:
+		return layout.Auto()
+	}
+}
+
+func toLayoutNonNegEdges(e [4]float32) layout.Rect[layout.Dimension] {
+	return layout.Rect[layout.Dimension]{
+		Top:    layout.Length(max(normFiniteZero(e[0]), 0)),
+		Right:  layout.Length(max(normFiniteZero(e[1]), 0)),
+		Bottom: layout.Length(max(normFiniteZero(e[2]), 0)),
+		Left:   layout.Length(max(normFiniteZero(e[3]), 0)),
+	}
+}
+
+func toLayoutSignedEdges(e [4]float32) layout.Rect[layout.Dimension] {
+	return layout.Rect[layout.Dimension]{
+		Top:    layout.Length(normFiniteZero(e[0])),
+		Right:  layout.Length(normFiniteZero(e[1])),
+		Bottom: layout.Length(normFiniteZero(e[2])),
+		Left:   layout.Length(normFiniteZero(e[3])),
+	}
+}
+
+func mapAlignItems(a Align) layout.AlignItems {
+	switch a {
+	case Start:
+		return layout.AlignItemsStart
+	case End:
+		return layout.AlignItemsEnd
+	case Center:
+		return layout.AlignItemsCenter
+	case Stretch:
+		return layout.AlignItemsStretch
+	case Baseline:
+		return layout.AlignItemsBaseline
+	default:
+		return layout.AlignItemsNormal
+	}
+}
+
+func mapAlignSelf(a Align) layout.AlignSelf {
+	switch a {
+	case Start:
+		return layout.AlignSelfStart
+	case End:
+		return layout.AlignSelfEnd
+	case Center:
+		return layout.AlignSelfCenter
+	case Stretch:
+		return layout.AlignSelfStretch
+	case Baseline:
+		return layout.AlignSelfBaseline
+	default:
+		return layout.AlignSelfAuto
+	}
+}
+
+func mapAlignContent(a Align) layout.AlignContent {
+	switch a {
+	case Start:
+		return layout.AlignContentStart
+	case End:
+		return layout.AlignContentEnd
+	case Center:
+		return layout.AlignContentCenter
+	case Stretch:
+		return layout.AlignContentStretch
+	case SpaceBetween:
+		return layout.AlignContentSpaceBetween
+	case SpaceAround:
+		return layout.AlignContentSpaceAround
+	case SpaceEvenly:
+		return layout.AlignContentSpaceEvenly
+	default:
+		return layout.AlignContentNormal
+	}
+}
+
+func mapJustifyContent(a Align) layout.JustifyContent {
+	switch a {
+	case Start:
+		return layout.JustifyContentStart
+	case End:
+		return layout.JustifyContentEnd
+	case Center:
+		return layout.JustifyContentCenter
+	case Stretch:
+		return layout.JustifyContentStretch
+	case SpaceBetween:
+		return layout.JustifyContentSpaceBetween
+	case SpaceAround:
+		return layout.JustifyContentSpaceAround
+	case SpaceEvenly:
+		return layout.JustifyContentSpaceEvenly
+	default:
+		return layout.JustifyContentNormal
+	}
+}

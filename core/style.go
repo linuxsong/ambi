@@ -400,6 +400,26 @@ func (s *resolvedStyle) resolveTextColor(th *Theme) ResolvedColor {
 	return decodeColorSlot(s.textColor, s.colorTokens.get(colorTokenSlotText), th)
 }
 
+// rawTextColor reconstructs the unmaterialized text Color (preserving semantic
+// token IDs and WithAlpha/ScaleAlpha modifiers) before resolveColorTokens runs.
+func (s *resolvedStyle) rawTextColor() Color {
+	if s == nil {
+		return Color{}
+	}
+	tok := s.colorTokens.get(colorTokenSlotText)
+	if tok == colorTokenLiteral {
+		return s.textColor.Color()
+	}
+	switch s.textColor.R {
+	case float32(alphaReplace):
+		return Color{a: clamp01Finite(s.textColor.A), token: tok, alphaMode: alphaReplace}
+	case float32(alphaScale):
+		return Color{a: clamp01Finite(s.textColor.A), token: tok, alphaMode: alphaScale}
+	default:
+		return Color{token: tok}
+	}
+}
+
 func (s *resolvedStyle) resolveShadow(th *Theme) BoxShadow {
 	if s.set[1]&sShadow == 0 {
 		return BoxShadow{}

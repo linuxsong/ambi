@@ -580,7 +580,7 @@ func TestGUIAXBaseExtAttrsAndConcurrency(t *testing.T) {
 				ID: "ext", Role: "button", Label: "Race",
 				Busy: i%2 == 0, Invalid: i%3 == 0, Live: "polite", HasPopup: "dialog", Checked: -1,
 			}, axCtxNone)
-			syncAXRegistry(w, axKey{id: "ext"}, extEl, &platform.AXNode{ID: "ext", Role: "button"}, spec, true, true)
+			syncAXRegistry(w, axKey{id: "ext"}, extEl, w.ax.nodes[axKey{id: "ext"}].elemID, &platform.AXNode{ID: "ext", Role: "button"}, spec, true, true)
 		})
 	}
 	close(stop)

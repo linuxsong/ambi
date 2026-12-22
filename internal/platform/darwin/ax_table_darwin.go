@@ -66,16 +66,20 @@ func isTableCellRole(role string) bool {
 	return role == "cell" || role == "gridcell" || role == "columnheader"
 }
 
-func hasTableContent(n *platform.AXNode) bool {
+func hasTableContent(n *platform.AXNode, allowList bool) bool {
 	for _, c := range n.Children {
 		if c == nil {
 			continue
 		}
 		switch c.Role {
-		case "row", "list":
+		case "row":
 			return true
+		case "list":
+			if allowList {
+				return true
+			}
 		case "group", "scrollarea":
-			if hasTableContent(c) {
+			if hasTableContent(c, allowList) {
 				return true
 			}
 		}
@@ -125,7 +129,7 @@ func (b *axTablePlanBuilder) scan(nodes []*platform.AXNode, dx, dy float32, clip
 			cdx, cdy, cclip := advanceTableSpace(c, dx, dy, clip)
 			b.scan(c.Children, cdx, cdy, cclip, true)
 		case "group", "scrollarea":
-			if !hasTableContent(c) {
+			if !hasTableContent(c, b.dataList == nil) {
 				b.children = append(b.children, axTableChild{node: c, dx: dx, dy: dy, clip: clip})
 				continue
 			}

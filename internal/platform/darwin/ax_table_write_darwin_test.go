@@ -252,7 +252,9 @@ func TestGUIAXTablePenetrationAndScroll(t *testing.T) {
 								{ID: "empty-tbl/msg", Role: "statictext", Label: "No rows", Checked: -1},
 							}},
 							{ID: "empty-tbl/list2", Role: "list", Label: "First", Checked: -1},
-							{ID: "empty-tbl/extra", Role: "list", Label: "Second", Checked: -1},
+							{ID: "empty-tbl/footer", Role: "group", Label: "Footer", Checked: -1, Children: []*platform.AXNode{
+								{ID: "empty-tbl/extra", Role: "list", Label: "Second", Checked: -1},
+							}},
 						},
 					},
 				},
@@ -266,8 +268,8 @@ func TestGUIAXTablePenetrationAndScroll(t *testing.T) {
 		if w.ax.nodes[axKey{id: "empty-tbl/list2"}] != nil {
 			t.Errorf("first data list was not unwrapped")
 		}
-		if w.ax.nodes[axKey{id: "empty-tbl/extra"}] == nil {
-			t.Errorf("second list was unexpectedly unwrapped")
+		if w.ax.nodes[axKey{id: "empty-tbl/footer"}] == nil || w.ax.nodes[axKey{id: "empty-tbl/extra"}] == nil {
+			t.Errorf("secondary list wrapper group was unexpectedly unwrapped")
 		}
 		notes = nil
 		publishAXNow(w, makeCollections(open, 1))
@@ -288,6 +290,90 @@ func TestGUIAXTablePenetrationAndScroll(t *testing.T) {
 			if !slices.Contains(notes, want) {
 				t.Errorf("expected notification %s, got %v", want, notes)
 			}
+		}
+
+		// Reusing a shared cell pointer in a table row must still refresh
+		// AXColumnIndexRange when preceding siblings shift its column index.
+		sharedCell := &platform.AXNode{ID: "shift/shared", Role: "cell", Label: "Shared", Checked: -1}
+		shiftSep := &platform.AXNode{ID: "shift/sep", Role: "separator", Checked: -1}
+		shiftC0 := &platform.AXNode{ID: "shift/c0", Role: "cell", Label: "C0", Checked: -1}
+		shiftC0Jump := &platform.AXNode{ID: "shift/c0", Role: "cell", Label: "C0", ColumnIndex: new(3), Checked: -1}
+		publishShiftRow := func(kids ...*platform.AXNode) {
+			publishAXNow(w, &platform.AXNode{
+				Role: "window", Checked: -1,
+				Children: []*platform.AXNode{{
+					ID: "shift-tbl", Role: "table", Checked: -1,
+					Children: []*platform.AXNode{{ID: "shift-tbl/r0", Role: "row", Checked: -1, Children: kids}},
+				}},
+			})
+		}
+		publishShiftRow(shiftSep, sharedCell)
+		sharedEl := w.ax.nodes[axKey{id: "shift/shared"}].el
+		if got := msgRange(sharedEl, sel("accessibilityColumnIndexRange")); got != (nsRange{Location: 0, Length: 1}) {
+			t.Errorf("initial shared cell col range = %+v, want {0,1}", got)
+		}
+		publishShiftRow(shiftC0, sharedCell)
+		if got := msgRange(sharedEl, sel("accessibilityColumnIndexRange")); got != (nsRange{Location: 1, Length: 1}) {
+			t.Errorf("shifted shared cell col range = %+v, want {1,1}", got)
+		}
+		publishShiftRow(shiftC0Jump, sharedCell)
+		if got := msgRange(sharedEl, sel("accessibilityColumnIndexRange")); got != (nsRange{Location: 4, Length: 1}) {
+			t.Errorf("explicit-col shifted shared cell col range = %+v, want {4,1}", got)
+		}
+
+		// Moving a cell out of a table rebuilds it so stale row/column ranges clear.
+		publishAXNow(w, &platform.AXNode{
+			Role: "window", Checked: -1,
+			Children: []*platform.AXNode{{
+				ID: "plain-list", Role: "list", Checked: -1,
+				Children: []*platform.AXNode{{ID: "plain-list/r0", Role: "row", Checked: -1, Children: []*platform.AXNode{sharedCell}}},
+			}},
+		})
+		movedCellEl := w.ax.nodes[axKey{id: "shift/shared"}].el
+		if movedCellEl == sharedEl {
+			t.Errorf("cell moved out of table was not rebuilt")
+		}
+		if got := msgRange(movedCellEl, sel("accessibilityRowIndexRange")); got != (nsRange{}) {
+			t.Errorf("moved cell retained AXRowIndexRange %+v", got)
+		}
+		if got := msgRange(movedCellEl, sel("accessibilityColumnIndexRange")); got != (nsRange{}) {
+			t.Errorf("moved cell retained AXColumnIndexRange %+v", got)
+		}
+
+		// Switching treegrid <-> tree (both AXOutline) rebuilds to clear table-only attributes.
+		hdrRow := &platform.AXNode{ID: "morph-col/h", Role: "row", Checked: -1, Children: []*platform.AXNode{
+			{ID: "morph-col/h0", Role: "columnheader", Label: "Name", Checked: -1},
+		}}
+		dataRow := &platform.AXNode{ID: "morph-col/r0", Role: "row", Selected: true, Checked: -1}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			{ID: "morph-col", Role: "treegrid", Checked: -1, Children: []*platform.AXNode{hdrRow, dataRow}},
+		}})
+		tgEl := w.ax.nodes[axKey{id: "morph-col"}].el
+		if len(axArray(send(tgEl, "accessibilityColumnHeaderUIElements"))) != 1 || len(axArray(send(tgEl, "accessibilityRows"))) != 2 {
+			t.Errorf("treegrid did not expose headers and rows before morph")
+		}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			{ID: "morph-col", Role: "tree", Checked: -1, Children: []*platform.AXNode{
+				{ID: "morph-col/i0", Role: "treeitem", Selected: true, Checked: -1},
+			}},
+		}})
+		treeEl := w.ax.nodes[axKey{id: "morph-col"}].el
+		if treeEl == tgEl {
+			t.Errorf("treegrid -> tree morph did not rebuild element")
+		}
+		if len(axArray(send(treeEl, "accessibilityColumnHeaderUIElements"))) != 0 || len(axArray(send(treeEl, "accessibilityRows"))) != 0 {
+			t.Errorf("tree retained table-only attributes after morph")
+		}
+		// Morph back tree -> treegrid and verify rebuild clears selected children state.
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			{ID: "morph-col", Role: "treegrid", Checked: -1, Children: []*platform.AXNode{hdrRow}},
+		}})
+		tgEl2 := w.ax.nodes[axKey{id: "morph-col"}].el
+		if tgEl2 == treeEl {
+			t.Errorf("tree -> treegrid morph did not rebuild element")
+		}
+		if len(axArray(send(tgEl2, "accessibilitySelectedChildren"))) != 0 {
+			t.Errorf("treegrid retained AXSelectedChildren after morph")
 		}
 	})
 }
@@ -332,6 +418,7 @@ func TestGUIAXWritableSubclassesAndNoSelfTrigger(t *testing.T) {
 			{ID: "opt", Role: "option", Label: "Opt", Selected: false, Checked: -1, Actions: []string{"press", "select", "deselect"}},
 			{ID: "opt-on", Role: "option", Label: "OptOn", Selected: true, Checked: -1, Actions: []string{"select"}},
 			{ID: "disc", Role: "button", Label: "Details", Expanded: &closed, Checked: -1, Actions: []string{"press", "expand", "collapse"}},
+			{ID: "sel-exp", Role: "option", Label: "GroupOpt", Expanded: &closed, Selected: false, Checked: -1, Actions: []string{"select", "deselect", "expand", "collapse"}},
 			{ID: "disc-only", Role: "treeitem", Label: "BranchOnly", Expanded: &closed, Checked: -1, Actions: []string{"expand", "collapse"}},
 			{ID: "ti", Role: "treeitem", Label: "Branch", Expanded: &closed, Selected: false, Checked: -1, Actions: []string{"select", "deselect", "expand", "collapse"}},
 			{ID: "color", Role: "colorwell", Label: "Tint", Value: "#112233", Checked: -1, Actions: []string{"set_value"}},
@@ -357,6 +444,7 @@ func TestGUIAXWritableSubclassesAndNoSelfTrigger(t *testing.T) {
 			{"sugg", clsAXSelectable, true, false, false, false, false, false},
 			{"opt", clsAXSelectable, true, false, false, false, false, false},
 			{"disc", clsAXExpandable, false, true, false, false, false, false},
+			{"sel-exp", clsAXSelectableExpand, true, true, false, false, false, false},
 			{"disc-only", clsAXDisclosable, false, false, true, false, false, false},
 			{"ti", clsAXSelectableDisclose, true, false, true, false, false, false},
 			{"color", clsAXValue, false, false, false, true, false, false},
@@ -390,18 +478,22 @@ func TestGUIAXWritableSubclassesAndNoSelfTrigger(t *testing.T) {
 		// Publishing updates to Selected/Expanded/Disclosed/Value must go
 		// through objc_msgSendSuper2 and emit zero fabricated actions.
 		next := slices.Clone(tree.Children)
-		tiOpen := *next[7]
-		tiOpen.Selected, tiOpen.Expanded = true, &open
-		next[7] = &tiOpen
-		discOpen := *next[5]
-		discOpen.Expanded = &open
-		next[5] = &discOpen
-		colorNext := *next[8]
-		colorNext.Value = "#445566"
-		next[8] = &colorNext
-		svNext := *next[11]
-		svNext.Value = "5"
-		next[11] = &svNext
+		replaceNode := func(id string, edit func(*platform.AXNode)) {
+			for i, child := range next {
+				if child.ID == id {
+					cp := *child
+					edit(&cp)
+					next[i] = &cp
+					return
+				}
+			}
+			t.Fatalf("missing node %s", id)
+		}
+		replaceNode("ti", func(n *platform.AXNode) { n.Selected, n.Expanded = true, &open })
+		replaceNode("sel-exp", func(n *platform.AXNode) { n.Selected, n.Expanded = true, &open })
+		replaceNode("disc", func(n *platform.AXNode) { n.Expanded = &open })
+		replaceNode("color", func(n *platform.AXNode) { n.Value = "#445566" })
+		replaceNode("slider-val", func(n *platform.AXNode) { n.Value = "5" })
 		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: next})
 	})
 	onMain(t, func() {})
@@ -554,6 +646,20 @@ func TestGUIAXActionTOCTOURevalidation(t *testing.T) {
 			},
 			mutate: func() { publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1}) },
 			fire:   func(el objc.ID) { sendBool(el, "accessibilityPerformPress") },
+		},
+		{
+			name: "recreated_same_id_after_remove",
+			setup: func() objc.ID {
+				publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{baseBtn(false, []string{"press"}, "button")}})
+				return w.ax.nodes[axKey{id: "b"}].el
+			},
+			mutate: func() {
+				// Separate publishes allow the allocator to reuse the freed ObjC
+				// pointer; monotonic elemID must still reject the stale action.
+				publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1})
+				publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{baseBtn(false, []string{"press"}, "button")}})
+			},
+			fire: func(el objc.ID) { sendBool(el, "accessibilityPerformPress") },
 		},
 		{
 			name: "expand_already_flipped_staged",
@@ -896,8 +1002,9 @@ func TestAXTableWriteWebViewClientProcess(t *testing.T) {
 		t.Fatalf("missing content AXGroup under window")
 	}
 	topKids := axArray(attr(contentGroup, "AXChildren"))
-	if len(topKids) < 3 ||
-		goString(attr(topKids[0], "AXIdentifier")) != "btn-a" ||
+	if len(topKids) < 3 {
+		t.Errorf("IPC WebView sibling order mismatch: got len=%d, want >= 3", len(topKids))
+	} else if goString(attr(topKids[0], "AXIdentifier")) != "btn-a" ||
 		goString(attr(topKids[1], "AXIdentifier")) == "btn-a" ||
 		goString(attr(topKids[1], "AXIdentifier")) == "btn-b" ||
 		goString(attr(topKids[2], "AXIdentifier")) != "btn-b" {

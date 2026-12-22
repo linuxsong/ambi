@@ -49,9 +49,10 @@ type axState struct {
 	// standIns are the native views that stood in for nodes at the last
 	// publish; placed maps the node IDs they stood in for to their parent
 	// key.
-	standIns []axStandIn
-	placed   map[string]axKey
-	gen      uint64 // publishes
+	standIns   []axStandIn
+	placed     map[string]axKey
+	gen        uint64 // publishes
+	nextElemID uint64 // monotonic element identity to prevent cross-publish ABA
 	// contentH and frame are the content height and window frame the
 	// elements' screen frames were computed for.
 	contentH float64
@@ -65,6 +66,7 @@ type axState struct {
 
 type axInfo struct {
 	el        objc.ID          // owned, +1
+	elemID    uint64           // monotonic identity assigned on creation
 	node      *platform.AXNode // published node
 	parent    objc.ID          // AX parent element
 	parentKey axKey            // zero under the content view
@@ -146,6 +148,7 @@ type axStandIn struct {
 type axActionTarget struct {
 	key           axKey
 	el            objc.ID
+	elemID        uint64
 	id            string
 	role          string
 	editable      bool
@@ -704,7 +707,7 @@ func (w *window) axChildren(nodes, prev []*platform.AXNode, kids []axKid, parent
 			continue
 		}
 		childPos := tableChildPos(isTableRow, parentRowPos, n, &colSeq)
-		if same && !pub.full && i < len(prev) && i < len(kids) && prev[i] == n && kids[i].el != 0 && !kids[i].standIn && !pub.dirty[kids[i].key] {
+		if same && !isTableRow && !pub.full && i < len(prev) && i < len(kids) && prev[i] == n && kids[i].el != 0 && !kids[i].standIn && !pub.dirty[kids[i].key] {
 			out[i] = kids[i] // published unchanged at the same key
 			continue
 		}
@@ -754,13 +757,17 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 	prevKidsNode := axElementChildren(prev.node)
 	prevKids := prev.kids
 	el := prev.el
-	if el != 0 && axNeedsRebuild(prev, spec, n.Secure) {
+	elemID := prev.elemID
+	isTable := isTableContainerRole(n.Role)
+	if el != 0 && axNeedsRebuild(prev, spec, n.Secure, isTable, tablePos) {
 		w.retireAX(key, pub)
-		el, existed, info = 0, false, nil
+		el, elemID, existed, info = 0, 0, false, nil
 		prev = axInfo{}
 	}
 	if el == 0 {
 		el = createAXElement(w, n, spec)
+		ax.nextElemID++
+		elemID = ax.nextElemID
 		pub.changed = true
 	}
 	if info == nil {
@@ -770,16 +777,15 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 	bx, by, bw, bh := clipNodeBounds(n, dx, dy, clip)
 	kdx, kdy, kclip := advanceTableSpace(n, dx, dy, clip)
 	kctx := nextAXCollectionCtx(n.Role, ctx)
-	isTable := isTableContainerRole(n.Role)
 	var tablePlan axTablePlan
 	focused, focusActiveID := n.Focused, n.ActiveDescendantID
 	if isTable {
 		tablePlan = buildAXTablePlan(n, kdx, kdy, kclip)
 		focused, focusActiveID = tablePlan.focused, tablePlan.focusActiveID
 	}
-	inRegistry := syncAXRegistry(w, key, el, n, spec, existed, prev.inRegistry)
+	inRegistry := syncAXRegistry(w, key, el, elemID, n, spec, existed, prev.inRegistry)
 	*info = axInfo{
-		el: el, node: n, parent: parent, parentKey: parentKey, gen: pub.gen,
+		el: el, elemID: elemID, node: n, parent: parent, parentKey: parentKey, gen: pub.gen,
 		role: spec.role, subrole: spec.subrole, secure: n.Secure,
 		title: spec.title, desc: spec.desc, value: spec.value, valueText: spec.valueText,
 		help: n.Description, placeholder: n.Placeholder,
@@ -1002,7 +1008,7 @@ func (w *window) axActionLive(fp axActionTarget, action string) bool {
 		return false
 	}
 	info := w.ax.nodes[fp.key]
-	if info == nil || info.el != fp.el || !sameAXActionTarget(fp, info.node) || !axActionAllowed(action, info.node) {
+	if info == nil || info.el != fp.el || fp.elemID == 0 || info.elemID != fp.elemID || !sameAXActionTarget(fp, info.node) || !axActionAllowed(action, info.node) {
 		return false
 	}
 	if w.ax.updateNeeded {

@@ -698,9 +698,12 @@ func axSortDirection(s string) int64 {
 	}
 }
 
-func axNeedsRebuild(prev axInfo, spec axNodeSpec, secure bool) bool {
+func axNeedsRebuild(prev axInfo, spec axNodeSpec, secure, isTable bool, tablePos axTablePos) bool {
 	return prev.role != spec.role || prev.subrole != spec.subrole ||
-		prev.secure != secure || prev.classKind != spec.classKind
+		prev.secure != secure || prev.classKind != spec.classKind ||
+		(prev.table != nil) != isTable ||
+		(prev.tablePos.hasRow && !tablePos.hasRow) ||
+		(prev.tablePos.hasCol && !tablePos.hasCol)
 }
 
 func createAXElement(w *window, n *platform.AXNode, spec axNodeSpec) objc.ID {
@@ -883,7 +886,7 @@ func syncAXCollectionAttrs(el objc.ID, n *platform.AXNode, subrole string, ctx a
 	}
 }
 
-func syncAXRegistry(w *window, key axKey, el objc.ID, n *platform.AXNode, spec axNodeSpec, existed bool, wasRegistered bool) bool {
+func syncAXRegistry(w *window, key axKey, el objc.ID, elemID uint64, n *platform.AXNode, spec axNodeSpec, existed bool, wasRegistered bool) bool {
 	if !spec.needsRegistry() {
 		if existed && wasRegistered {
 			axRegistry.Lock()
@@ -899,6 +902,7 @@ func syncAXRegistry(w *window, key axKey, el objc.ID, n *platform.AXNode, spec a
 	fp := axActionTarget{
 		key:           key,
 		el:            el,
+		elemID:        elemID,
 		id:            n.ID,
 		role:          n.Role,
 		editable:      n.Editable,

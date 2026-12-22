@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,11 +27,17 @@ import (
 	"github.com/linuxsong/ambi/internal/nativedeps"
 )
 
-const defaultOperationTimeout = 10 * time.Minute
+const (
+	defaultOperationTimeout = 10 * time.Minute
+	maxHTTPAttempts         = 3
+	baseRetryDelay          = 200 * time.Millisecond
+	maxRetryDelay           = 10 * time.Second
+)
 
 var (
 	errArchiveLimit          = errors.New("archive limit or integrity constraint violated")
 	errAtomicSwapUnsupported = errors.New("atomic directory exchange unsupported")
+	errFetchPolicy           = errors.New("fetch policy violation")
 )
 
 type managerConfig struct {
@@ -44,17 +52,35 @@ type managerConfig struct {
 	Stderr     io.Writer
 	HTTPClient *http.Client
 	Timeout    time.Duration
+
+	clientMu       sync.Mutex
+	resolvedClient *http.Client
 }
 
 func defaultHTTPClient() *http.Client {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	transport.Proxy = http.ProxyFromEnvironment
+	transport.DialContext = dialer.DialContext
+	transport.ForceAttemptHTTP2 = true
+	transport.TLSHandshakeTimeout = 15 * time.Second
+	transport.ResponseHeaderTimeout = 30 * time.Second
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.ExpectContinueTimeout = 1 * time.Second
 	return &http.Client{
-		Timeout: defaultOperationTimeout,
-		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-		},
+		Timeout:   defaultOperationTimeout,
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
+				return fmt.Errorf("%w: stopped after 10 redirects", errFetchPolicy)
 			}
 			return validateFetchURL(req.URL)
 		},
@@ -74,10 +100,147 @@ func validateFetchURL(u *url.URL) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("refusing insecure non-HTTPS URL %q", nativedeps.RedactURL(u.String()))
+	return fmt.Errorf("%w: refusing insecure non-HTTPS URL %q", errFetchPolicy, nativedeps.RedactURL(u.String()))
 }
 
-var newHTTPClient = defaultHTTPClient
+func isFatalFetchError(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, errFetchPolicy)
+}
+
+var (
+	newHTTPClient = defaultHTTPClient
+	retrySleep    = sleepWithContext
+)
+
+func sleepWithContext(ctx context.Context, delay time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func isRetryableHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return 0, false
+	}
+	if isASCIIDigits(s) {
+		maxSeconds := int64(maxRetryDelay / time.Second)
+		secs, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return maxRetryDelay, true
+			}
+			return 0, false
+		}
+		if secs > maxSeconds {
+			return maxRetryDelay, true
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+	if s[0] == '-' {
+		return 0, false
+	}
+	t, err := http.ParseTime(s)
+	if err != nil {
+		return 0, false
+	}
+	d := t.Sub(now)
+	if d < 0 {
+		return 0, true
+	}
+	if d > maxRetryDelay {
+		return maxRetryDelay, true
+	}
+	return d, true
+}
+
+func retryDelay(resp *http.Response, attempt int, now time.Time) time.Duration {
+	if resp != nil {
+		if d, ok := parseRetryAfter(resp.Header.Get("Retry-After"), now); ok {
+			return d
+		}
+	}
+	d := baseRetryDelay << attempt
+	if d > maxRetryDelay {
+		return maxRetryDelay
+	}
+	return d
+}
+
+// doHTTPWithRetry executes an idempotent HTTP request with bounded retries on
+// transient status codes and non-fatal transport errors. On the final attempt,
+// it returns the response directly without closing its body so callers keep
+// their existing error and fallback handling.
+func doHTTPWithRetry(ctx context.Context, client *http.Client, buildReq func() (*http.Request, error)) (*http.Response, error) {
+	var lastErr error
+	for attempt := range maxHTTPAttempts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		req, err := buildReq()
+		if err != nil {
+			return nil, err
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			if !isRetryableHTTPStatus(resp.StatusCode) || attempt == maxHTTPAttempts-1 {
+				return resp, nil
+			}
+			delay := retryDelay(resp, attempt, time.Now())
+			drainBounded(resp.Body, maxErrorBodyDrainBytes)
+			resp.Body.Close()
+			if sleepErr := retrySleep(ctx, delay); sleepErr != nil {
+				return nil, sleepErr
+			}
+			continue
+		}
+		lastErr = err
+		if isFatalFetchError(ctx, err) || attempt == maxHTTPAttempts-1 {
+			return nil, err
+		}
+		if sleepErr := retrySleep(ctx, retryDelay(nil, attempt, time.Now())); sleepErr != nil {
+			return nil, sleepErr
+		}
+	}
+	return nil, lastErr
+}
 
 func defaultCacheDir() string {
 	if val, set := os.LookupEnv("AMBI_DEPENDENCIES_CACHE"); set {
@@ -94,7 +257,22 @@ func (c *managerConfig) httpClient() *http.Client {
 	if c.HTTPClient != nil {
 		return c.HTTPClient
 	}
-	return newHTTPClient()
+	c.clientMu.Lock()
+	defer c.clientMu.Unlock()
+	if c.resolvedClient == nil {
+		c.resolvedClient = newHTTPClient()
+	}
+	return c.resolvedClient
+}
+
+func (c *managerConfig) close() {
+	c.clientMu.Lock()
+	client := c.resolvedClient
+	c.resolvedClient = nil
+	c.clientMu.Unlock()
+	if client != nil {
+		client.CloseIdleConnections()
+	}
 }
 
 func (c *managerConfig) operationTimeout() time.Duration {
@@ -453,8 +631,9 @@ func (c *managerConfig) stageArchiveFiles(ctx context.Context, pkg nativedeps.Pa
 			extractErr := extractZipMembers(zr, files, stageRoot)
 			if extractErr == nil {
 				if verifyErr := verifyFileListInRoot(stageRoot, files); verifyErr == nil {
+					stats := ra.snapshotStats()
 					c.logf("ambi-dependencies: %s (%s) fetched %d bytes via HTTP Range (archive total %d bytes, %d requests, %d cache evictions, %d slow-path reads)",
-						pkg.Component, pkg.Target, ra.stats.BytesFetched, ra.Size(), ra.stats.Requests, ra.stats.CacheEvictions, ra.stats.SlowPathReads)
+						pkg.Component, pkg.Target, stats.BytesFetched, ra.Size(), stats.Requests, stats.CacheEvictions, stats.SlowPathReads)
 					return nil
 				}
 			} else if !isRecoverableRangeExtractionError(extractErr, ra) {
@@ -478,10 +657,11 @@ func (c *managerConfig) stageArchiveFiles(ctx context.Context, pkg nativedeps.Pa
 }
 
 func isRecoverableRangeExtractionError(err error, ra *httpRangeReaderAt) bool {
-	if ra != nil && ra.fatalErr != nil {
+	if ra != nil && ra.fatalError() != nil {
 		return false
 	}
-	if errors.Is(err, errArchiveLimit) ||
+	if errors.Is(err, errFetchPolicy) ||
+		errors.Is(err, errArchiveLimit) ||
 		errors.Is(err, errRangeProtocol) ||
 		errors.Is(err, errRangeBudgetExceeded) ||
 		errors.Is(err, context.DeadlineExceeded) ||
@@ -827,28 +1007,42 @@ func copyToVerifiedSnapshot(srcPath string, src nativedeps.Source, snapRoot *os.
 	return out, n, nil
 }
 
+func (c *managerConfig) writeVerifiedCache(pkg nativedeps.Package, src nativedeps.Source, snapFile *os.File, size int64) {
+	if c.CacheDir == "" {
+		return
+	}
+	name, err := sourceFileName(src.URL)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(c.CacheDir, 0o755); err != nil {
+		return
+	}
+	cacheBase, err := os.OpenRoot(c.CacheDir)
+	if err != nil {
+		return
+	}
+	defer cacheBase.Close()
+	cacheDirRoot, err := ensureNoSymlinkRoot(cacheBase, pkg.Component+"/"+pkg.Version)
+	if err != nil {
+		return
+	}
+	defer cacheDirRoot.Close()
+	_ = writeReaderToRootVerified(cacheDirRoot, name, snapFile, src.SHA256, size, 0o644)
+}
+
 func (c *managerConfig) downloadAndVerifySnapshot(ctx context.Context, pkg nativedeps.Package, src nativedeps.Source, targetURL string, snapRoot *os.Root, snapName string) (*os.File, int64, error) {
 	snapFile, size, err := c.downloadToSnapshot(ctx, targetURL, src, snapRoot, snapName)
 	if err != nil {
 		return nil, 0, err
 	}
 	if c.CacheDir != "" {
-		if name, nameErr := sourceFileName(src.URL); nameErr == nil {
-			if err := os.MkdirAll(c.CacheDir, 0o755); err == nil {
-				if cacheBase, openErr := os.OpenRoot(c.CacheDir); openErr == nil {
-					if cacheDirRoot, subErr := ensureNoSymlinkRoot(cacheBase, pkg.Component+"/"+pkg.Version); subErr == nil {
-						_ = writeReaderToRootVerified(cacheDirRoot, name, snapFile, src.SHA256, size, 0o644)
-						_ = cacheDirRoot.Close()
-					}
-					_ = cacheBase.Close()
-				}
-			}
-			// Always rewind snapFile and keep reading from the private verified handle;
-			// never reopen from the shared cache directory.
-			if _, seekErr := snapFile.Seek(0, io.SeekStart); seekErr != nil {
-				_ = snapFile.Close()
-				return nil, 0, seekErr
-			}
+		c.writeVerifiedCache(pkg, src, snapFile, size)
+		// Always rewind snapFile and keep reading from the private verified handle;
+		// never reopen from the shared cache directory.
+		if _, seekErr := snapFile.Seek(0, io.SeekStart); seekErr != nil {
+			_ = snapFile.Close()
+			return nil, 0, seekErr
 		}
 	}
 	return snapFile, size, nil
@@ -884,11 +1078,17 @@ func (c *managerConfig) downloadToSnapshot(ctx context.Context, targetURL string
 		return nil, 0, fmt.Errorf("%w: pinned size %d exceeds limit %d for %s",
 			errArchiveLimit, src.Size, maxArchiveDownloadBytes, redactedURL)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, 0, nativedeps.SanitizeError(err, targetURL)
+	var reqBuildErr error
+	resp, err := doHTTPWithRetry(ctx, c.httpClient(), func() (*http.Request, error) {
+		req, buildErr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if buildErr != nil {
+			reqBuildErr = buildErr
+		}
+		return req, buildErr
+	})
+	if reqBuildErr != nil {
+		return nil, 0, nativedeps.SanitizeError(reqBuildErr, targetURL)
 	}
-	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("download %s: %w", redactedURL, nativedeps.SanitizeError(err, targetURL))
 	}

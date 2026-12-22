@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/linuxsong/ambi/internal/nativedeps"
 )
@@ -63,10 +64,12 @@ type httpRangeReaderAt struct {
 	maxChunks   int
 	maxRequests int
 	maxBytes    int64
-	chunks      map[int64][]byte
-	order       []int64
-	stats       rangeStats
-	fatalErr    error
+
+	mu       sync.Mutex
+	chunks   map[int64][]byte
+	order    []int64
+	stats    rangeStats
+	fatalErr error
 }
 
 func newHTTPRangeReaderAt(ctx context.Context, client *http.Client, targetURL string) (*httpRangeReaderAt, error) {
@@ -99,8 +102,22 @@ func newHTTPRangeReaderAtWithExpectedSize(ctx context.Context, client *http.Clie
 }
 
 func (r *httpRangeReaderAt) setLimits(maxRequests int, maxBytes int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.maxRequests = maxRequests
 	r.maxBytes = maxBytes
+}
+
+func (r *httpRangeReaderAt) snapshotStats() rangeStats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stats
+}
+
+func (r *httpRangeReaderAt) fatalError() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.fatalErr
 }
 
 func drainBounded(body io.Reader, limit int64) {
@@ -111,40 +128,52 @@ func probeRemoteLength(ctx context.Context, client *http.Client, targetURL, reda
 	if err := ctx.Err(); err != nil {
 		return 0, "", err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, targetURL, nil)
-	if err == nil {
-		resp, doErr := client.Do(req)
-		if doErr == nil {
-			drainBounded(resp.Body, maxErrorBodyDrainBytes)
-			resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.ContentLength > 0 {
-				if resp.ContentLength > maxArchiveDownloadBytes {
-					return 0, "", fmt.Errorf("%w: remote content length %d exceeds limit %d for %s",
-						errRangeBudgetExceeded, resp.ContentLength, maxArchiveDownloadBytes, redactedURL)
-				}
-				if expectedSize > 0 && resp.ContentLength != expectedSize {
-					return 0, "", fmt.Errorf("%w: HEAD content length %d != pinned size %d for %s",
-						errRangeFallback, resp.ContentLength, expectedSize, redactedURL)
-				}
-				return resp.ContentLength, resp.Header.Get("ETag"), nil
-			}
-		} else if ctx.Err() != nil {
-			return 0, "", nativedeps.SanitizeError(doErr, targetURL)
+	var reqBuildErr error
+	resp, doErr := doHTTPWithRetry(ctx, client, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, targetURL, nil)
+		if err != nil {
+			reqBuildErr = err
 		}
-	} else {
-		return 0, "", nativedeps.SanitizeError(err, targetURL)
+		return req, err
+	})
+	if reqBuildErr != nil {
+		return 0, "", nativedeps.SanitizeError(reqBuildErr, targetURL)
+	}
+	if doErr == nil {
+		drainBounded(resp.Body, maxErrorBodyDrainBytes)
+		resp.Body.Close()
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.ContentLength > 0 {
+			if resp.ContentLength > maxArchiveDownloadBytes {
+				return 0, "", fmt.Errorf("%w: remote content length %d exceeds limit %d for %s",
+					errRangeBudgetExceeded, resp.ContentLength, maxArchiveDownloadBytes, redactedURL)
+			}
+			if expectedSize > 0 && resp.ContentLength != expectedSize {
+				return 0, "", fmt.Errorf("%w: HEAD content length %d != pinned size %d for %s",
+					errRangeFallback, resp.ContentLength, expectedSize, redactedURL)
+			}
+			return resp.ContentLength, resp.Header.Get("ETag"), nil
+		}
+	} else if isFatalFetchError(ctx, doErr) {
+		return 0, "", nativedeps.SanitizeError(doErr, targetURL)
 	}
 
 	// Fallback to a 1-byte closed range GET for servers/presigned URLs that reject HEAD.
-	req, err = http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return 0, "", nativedeps.SanitizeError(err, targetURL)
+	reqBuildErr = nil
+	resp, err := doHTTPWithRetry(ctx, client, func() (*http.Request, error) {
+		req, buildErr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if buildErr != nil {
+			reqBuildErr = buildErr
+			return nil, buildErr
+		}
+		req.Header.Set("Range", "bytes=0-0")
+		return req, nil
+	})
+	if reqBuildErr != nil {
+		return 0, "", nativedeps.SanitizeError(reqBuildErr, targetURL)
 	}
-	req.Header.Set("Range", "bytes=0-0")
-	resp, err := client.Do(req)
 	if err != nil {
 		sanitized := nativedeps.SanitizeError(err, targetURL)
-		if ctx.Err() != nil {
+		if isFatalFetchError(ctx, err) {
 			return 0, "", sanitized
 		}
 		return 0, "", fmt.Errorf("%w: %v", errRangeFallback, sanitized)
@@ -257,6 +286,9 @@ func (r *httpRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 		eof = true
 	}
 
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
 	// Slow path for reads larger than one chunk: issue bounded direct range reads
 	// instead of churning the small-read chunk cache.
 	if int64(want) > r.chunkSize {
@@ -352,15 +384,22 @@ func (r *httpRangeReaderAt) fetchRange(start, end int64) ([]byte, error) {
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, r.url, nil)
-	if err != nil {
-		return nil, nativedeps.SanitizeError(err, r.url)
+	var reqBuildErr error
+	resp, err := doHTTPWithRetry(r.ctx, r.client, func() (*http.Request, error) {
+		req, buildErr := http.NewRequestWithContext(r.ctx, http.MethodGet, r.url, nil)
+		if buildErr != nil {
+			reqBuildErr = buildErr
+			return nil, buildErr
+		}
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+		return req, nil
+	})
+	if reqBuildErr != nil {
+		return nil, nativedeps.SanitizeError(reqBuildErr, r.url)
 	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	resp, err := r.client.Do(req)
 	if err != nil {
 		sanitized := nativedeps.SanitizeError(err, r.url)
-		if r.ctx.Err() != nil {
+		if isFatalFetchError(r.ctx, err) {
 			r.fatalErr = sanitized
 			return nil, sanitized
 		}
@@ -401,7 +440,7 @@ func (r *httpRangeReaderAt) fetchRange(start, end int64) ([]byte, error) {
 	n, err := io.Copy(&buf, io.LimitReader(resp.Body, expectedLen+1))
 	if err != nil {
 		sanitized := nativedeps.SanitizeError(err, r.url)
-		if r.ctx.Err() != nil {
+		if isFatalFetchError(r.ctx, err) {
 			r.fatalErr = sanitized
 		}
 		return nil, sanitized
@@ -425,8 +464,8 @@ func openRemoteZip(ctx context.Context, client *http.Client, targetURL string, e
 	// Bound central directory scanning strictly before opening members.
 	ra.setLimits(maxZipDirectoryRequests, maxZipDirectoryBytes)
 	zr, err := zip.NewReader(ra, ra.Size())
-	if ra.fatalErr != nil {
-		return nil, nil, ra.fatalErr
+	if ferr := ra.fatalError(); ferr != nil {
+		return nil, nil, ferr
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %v", errRangeFallback, nativedeps.SanitizeError(err, targetURL))

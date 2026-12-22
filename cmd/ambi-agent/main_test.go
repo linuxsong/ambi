@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"runtime"
 	"strings"
@@ -168,6 +169,46 @@ func TestSettleDoesNotWaitForTasks(t *testing.T) {
 	err = run(t.Context(), c, options{timeout: time.Second}, []string{"wait"})
 	if p := <-waits; !p.Idle || err == nil {
 		t.Fatalf("wait: wait %+v err %v", p, err)
+	}
+}
+
+func TestTimeoutMillis(t *testing.T) {
+	maxWant := int(min(uint64(9223372036855), uint64(math.MaxInt)))
+	for _, tc := range []struct {
+		name string
+		d    time.Duration
+		want int
+	}{
+		{"zero", 0, 0},
+		{"negative", -time.Second, 0},
+		{"one_ns", 1, 1},
+		{"half_ms", 500 * time.Microsecond, 1},
+		{"one_ms", time.Millisecond, 1},
+		{"one_and_half_ms", 1500 * time.Microsecond, 2},
+		{"max_duration", math.MaxInt64, maxWant},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := timeoutMillis(tc.d); got != tc.want {
+				t.Fatalf("timeoutMillis(%v) = %d, want %d", tc.d, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSubMillisecondWaitTimeout(t *testing.T) {
+	c, waits := fakeApp(t)
+	defer c.Close()
+	_ = captureStdout(t, func() {
+		if err := run(t.Context(), c, options{timeout: 500 * time.Microsecond}, []string{"tree"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if p := <-waits; !p.Stable || p.Idle || p.TimeoutMS != 1 {
+		t.Fatalf("tree wait params = %+v, want Stable=true Idle=false TimeoutMS=1", p)
+	}
+	err := run(t.Context(), c, options{timeout: 500 * time.Microsecond}, []string{"wait"})
+	if p := <-waits; !p.Idle || p.TimeoutMS != 1 || err == nil {
+		t.Fatalf("wait params = %+v err=%v, want Idle=true TimeoutMS=1 and timeout error", p, err)
 	}
 }
 

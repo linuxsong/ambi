@@ -29,8 +29,9 @@ echo '{"id":2,"result":{"windows":[]}}'`, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
-			// Keep the shell alive after its response until the CLI cleans up.
-			cmd := "echo $$ > child.pid\nread -r request\n" + tt.reply + "\nread -r request"
+			// Spawn a detached-I/O grandchild before replying so teardown must
+			// kill the full process group rather than just the shell leader.
+			cmd := "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > grandchild.pid\necho $$ > child.pid\nread -r request\n" + tt.reply + "\nread -r request"
 			err := execute("", cmd, agent.CapRead, options{timeout: 3 * time.Second}, []string{"windows"})
 			if (err != nil) != (tt.wantCode != "") || agent.ErrorCode(err) != tt.wantCode {
 				t.Fatalf("execute returned %v, want code %q", err, tt.wantCode)
@@ -45,6 +46,28 @@ echo '{"id":2,"result":{"windows":[]}}'`, ""},
 			}
 			if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
 				t.Fatalf("child %d was not reaped: %v", pid, err)
+			}
+			gcData, err := os.ReadFile("grandchild.pid")
+			if err != nil {
+				t.Fatal(err)
+			}
+			gcPID, err := strconv.Atoi(strings.TrimSpace(string(gcData)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_ = syscall.Kill(gcPID, syscall.SIGKILL)
+			})
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				err = syscall.Kill(gcPID, 0)
+				if errors.Is(err, syscall.ESRCH) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("grandchild %d was not reaped: %v", gcPID, err)
+				}
+				time.Sleep(10 * time.Millisecond)
 			}
 		})
 	}

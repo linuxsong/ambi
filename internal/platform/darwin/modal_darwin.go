@@ -35,11 +35,11 @@ func isNativeSheetOptions(parent *window, kind platform.WindowKind, modality pla
 }
 
 func (w *window) usesNativeSheet() bool {
-	return w != nil && w.nativeSheet
+	return w != nil && w.parent != nil && w.nativeSheet
 }
 
 func (w *window) isNativeSheetClosingOrHeld() bool {
-	return w.usesNativeSheet() && (w.attach == attachSheetActive || w.attach == attachSheetEnding || w.sheetHeld)
+	return w != nil && w.nativeSheet && (w.attach == attachSheetActive || w.attach == attachSheetEnding || w.sheetHeld)
 }
 
 func (w *window) isDialogOrUtility() bool {
@@ -342,6 +342,32 @@ func (w *window) detachChildAttachmentsVisited(visited map[*window]struct{}) {
 	}
 }
 
+// detachDescendantSheetsVisited ends descendant native sheets bottom-up along
+// contiguous sheet links without detaching modeless child windows anchored to
+// an independent non-modal descendant.
+func (w *window) detachDescendantSheetsVisited(visited map[*window]struct{}) {
+	if w == nil || len(w.children) == 0 {
+		return
+	}
+	if _, seen := visited[w]; seen {
+		return
+	}
+	visited[w] = struct{}{}
+	for _, c := range slices.Clone(w.children) {
+		if c == nil || !c.nativeSheet {
+			continue
+		}
+		c.detachDescendantSheetsVisited(visited)
+		switch c.attach {
+		case attachSheetActive:
+			c.endSheet()
+		case attachSheetQueued:
+			c.attach = attachNone
+		case attachNone, attachChildWindow, attachSheetEnding:
+		}
+	}
+}
+
 func (w *window) detachTreeOnClose() {
 	if w == nil {
 		return
@@ -356,10 +382,10 @@ func (w *window) detachTreeOnClose() {
 		if c == nil {
 			continue
 		}
-		// Tear down descendant sheets bottom-up before clearing c.parent so
-		// nested sheets receive endSheet: against their still-attached parent.
+		// Tear down contiguous descendant sheets bottom-up before clearing
+		// c.parent so nested sheets receive endSheet: against their live parent.
 		if c.usesNativeSheet() {
-			c.detachChildAttachmentsVisited(visited)
+			c.detachDescendantSheetsVisited(visited)
 		}
 		c.pendingReveal = false
 		c.detachChildWindowFromParent()

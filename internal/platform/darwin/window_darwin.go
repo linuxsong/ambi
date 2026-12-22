@@ -750,7 +750,7 @@ func (w *window) inFullScreen() bool {
 // frame requested while ordering out (resigning key reports a focus change)
 // must get the fallback timer, as the display link stops firing.
 func (w *window) finishHide() {
-	if !w.usesNativeSheet() {
+	if !w.usesNativeSheet() && !w.isNativeSheetClosingOrHeld() {
 		w.refreshPlacement()
 	}
 	w.draggingExited()
@@ -956,7 +956,7 @@ func (w *window) teardown() {
 	if w.app != nil {
 		w.app.cancelFilePanelForWindow(w)
 	}
-	if !w.usesNativeSheet() {
+	if !w.usesNativeSheet() && !w.isNativeSheetClosingOrHeld() {
 		w.refreshPlacement()
 	}
 	w.reportedState = w.currentState()

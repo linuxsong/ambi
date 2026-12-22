@@ -546,7 +546,8 @@ func TestWebViewCmdCloseResetsWebTransaction(t *testing.T) {
 	onAnyMain(t, func() {
 		cls, err := loadTestLayerSpyClass()
 		if err != nil {
-			t.Fatalf("register layer spy: %v", err)
+			t.Errorf("register layer spy: %v", err)
+			return
 		}
 		var layer objc.ID
 		withPool(func() {
@@ -570,16 +571,20 @@ func TestWebViewCmdCloseResetsWebTransaction(t *testing.T) {
 		w.webOrder = []*webHost{h1, h2}
 
 		if err := w.HostCommand("w1", platform.WebViewCommand{Kind: platform.WebViewCmdClose}); err != nil {
-			t.Fatalf("close w1: %v", err)
+			t.Errorf("close w1: %v", err)
+			return
 		}
 		if !w.webTransaction || len(testLayerTxFlagCalls) != 0 {
-			t.Fatalf("closing non-last host reset webTransaction prematurely: tx=%v calls=%v", w.webTransaction, testLayerTxFlagCalls)
+			t.Errorf("closing non-last host reset webTransaction prematurely: tx=%v calls=%v", w.webTransaction, testLayerTxFlagCalls)
+			return
 		}
 		if err := w.HostCommand("w2", platform.WebViewCommand{Kind: platform.WebViewCmdClose}); err != nil {
-			t.Fatalf("close w2: %v", err)
+			t.Errorf("close w2: %v", err)
+			return
 		}
 		if w.webTransaction || len(testLayerTxFlagCalls) != 1 || testLayerTxFlagCalls[0] {
-			t.Fatalf("closing last host did not reset webTransaction: tx=%v calls=%v", w.webTransaction, testLayerTxFlagCalls)
+			t.Errorf("closing last host did not reset webTransaction: tx=%v calls=%v", w.webTransaction, testLayerTxFlagCalls)
+			return
 		}
 	})
 }

@@ -1524,10 +1524,13 @@ func TestGUINestedSheetParentCloseHidden(t *testing.T) {
 					s.attach = attachSheetActive
 				}
 				root.Close()
-				for _, s := range sheets {
-					if s.attach != attachSheetEnding || !s.usesNativeSheet() || !s.isNativeSheetClosingOrHeld() {
+				for i, s := range sheets {
+					if s.attach != attachSheetEnding || !s.isNativeSheetClosingOrHeld() {
 						t.Errorf("sheet %p after root.Close: attach=%v nativeSheet=%v held=%v",
-							s, s.attach, s.usesNativeSheet(), s.sheetHeld)
+							s, s.attach, s.nativeSheet, s.sheetHeld)
+					}
+					if i == 0 && s.usesNativeSheet() {
+						t.Errorf("direct detached sheet %p still reports usesNativeSheet()==true", s)
 					}
 					s.Close()
 					if !s.closed || !s.destroyPending || s.destroyed || s.destroyHolds.Load() != 1 {
@@ -1559,5 +1562,33 @@ func TestGUINestedSheetParentCloseHidden(t *testing.T) {
 				return ok
 			})
 		})
+	}
+}
+
+func TestGUIHiddenDetachedSheetActivate(t *testing.T) {
+	requireVisibleGUI(t)
+
+	root := openWindow(t, platform.WindowOptions{
+		Title: "ambi hidden detached root", Width: 400, Height: 260, Hidden: true,
+	}, &recorder{})
+	dlgRec := &recorder{}
+	dlg := openWindow(t, platform.WindowOptions{
+		Title: "ambi hidden detached sheet", Width: 280, Height: 160,
+		Parent: root, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow, Hidden: true,
+	}, dlgRec)
+
+	onMain(t, func() {
+		root.Close()
+		if dlg.usesNativeSheet() || dlg.isNativeSheetClosingOrHeld() {
+			t.Errorf("detached unattached dialog kept sheet state: usesNativeSheet=%v closingOrHeld=%v",
+				dlg.usesNativeSheet(), dlg.isNativeSheetClosingOrHeld())
+		}
+		dlg.Activate()
+	})
+	waitState(t, dlg, "detached sheet became visible top-level window", 3*time.Second, func(s windowState) bool {
+		return s.visible
+	})
+	if got := visibilityOf(dlgRec); !slices.Equal(got, []bool{true}) {
+		t.Fatalf("detached sheet VisibilityChanged history = %v, want [true]", got)
 	}
 }

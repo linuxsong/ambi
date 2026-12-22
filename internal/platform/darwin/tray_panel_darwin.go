@@ -128,12 +128,17 @@ func (a *app) NewTrayPanel(tr platform.Tray, opts platform.TrayPanelOptions, h p
 	}
 	var w *window
 	var err error
-	withPool(func() { w, err = initWindow(a, nsWin, rect, winOpts, nil, p, h) })
+	withPool(func() {
+		w, err = initWindow(a, nsWin, rect, winOpts, nil, p, h)
+		if err != nil {
+			return
+		}
+		p.window = w
+		owner.setPanel(p)
+	})
 	if err != nil {
 		return nil, err
 	}
-	p.window = w
-	owner.setPanel(p)
 	return p, nil
 }
 

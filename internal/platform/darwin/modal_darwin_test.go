@@ -4,6 +4,9 @@ package darwin
 
 import (
 	"context"
+	"errors"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -56,8 +59,12 @@ func TestWindowUsesNativeSheetAndUtilityHelpers(t *testing.T) {
 		t.Fatal("Dialog with parent and WindowModalityWindow should use native sheet")
 	}
 	sheetDialog.parent = nil
-	if !sheetDialog.usesNativeSheet() {
-		t.Fatal("nativeSheet flag must remain immutable after parent is cleared")
+	if sheetDialog.usesNativeSheet() {
+		t.Fatal("detached sheet with nil parent must stop reporting usesNativeSheet")
+	}
+	sheetDialog.attach = attachSheetEnding
+	if !sheetDialog.isNativeSheetClosingOrHeld() {
+		t.Fatal("detached sheet still ending must remain protected by isNativeSheetClosingOrHeld")
 	}
 	sheetRegular := &window{parent: parent, kind: platform.WindowKindRegular, modality: platform.WindowModalityWindow, nativeSheet: isNativeSheetOptions(parent, platform.WindowKindRegular, platform.WindowModalityWindow)}
 	if !sheetRegular.usesNativeSheet() {
@@ -289,16 +296,76 @@ func TestResolveFilePanelCompletionState(t *testing.T) {
 	})
 }
 
+var (
+	testSheetHostOnce    sync.Once
+	testSheetHostClass   objc.Class
+	testEndSheetCalls    []objc.ID
+	testFilePanelOnce    sync.Once
+	testFilePanelClass   objc.Class
+	testPanelBeginSheet  int
+	testPanelBeginWindow int
+	testPanelCancelCalls int
+)
+
+func registerTestSheetHostSpy() objc.Class {
+	testSheetHostOnce.Do(func() {
+		cls, err := objc.RegisterClass("AmbiTestSheetHostSpy", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
+			{Cmd: sel("endSheet:"), Fn: func(_ objc.ID, _ objc.SEL, sheet objc.ID) {
+				testEndSheetCalls = append(testEndSheetCalls, sheet)
+			}},
+			{Cmd: sel("isMiniaturized"), Fn: func(objc.ID, objc.SEL) bool { return false }},
+			{Cmd: sel("close"), Fn: func(objc.ID, objc.SEL) {}},
+		})
+		if err != nil {
+			panic(err)
+		}
+		testSheetHostClass = cls
+	})
+	return testSheetHostClass
+}
+
+func registerTestFilePanelSpy() objc.Class {
+	testFilePanelOnce.Do(func() {
+		cls, err := objc.RegisterClass("AmbiTestFilePanelSpy", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
+			{Cmd: sel("setAppearance:"), Fn: func(objc.ID, objc.SEL, objc.ID) {}},
+			{Cmd: sel("sheetParent"), Fn: func(objc.ID, objc.SEL) objc.ID { return 0 }},
+			{Cmd: sel("cancel:"), Fn: func(objc.ID, objc.SEL, objc.ID) { testPanelCancelCalls++ }},
+			{Cmd: sel("beginWithCompletionHandler:"), Fn: func(objc.ID, objc.SEL, objc.Block) { testPanelBeginWindow++ }},
+			{Cmd: sel("beginSheetModalForWindow:completionHandler:"), Fn: func(objc.ID, objc.SEL, objc.ID, objc.Block) { testPanelBeginSheet++ }},
+		})
+		if err != nil {
+			panic(err)
+		}
+		testFilePanelClass = cls
+	})
+	return testFilePanelClass
+}
+
 func TestNestedSheetParentCloseAndCycleGuard(t *testing.T) {
 	if err := loadRuntime(); err != nil {
 		t.Fatal(err)
 	}
+	hostCls := registerTestSheetHostSpy()
 	onAnyMain(t, func() {
+		var hosts []objc.ID
+		makeHost := func() objc.ID {
+			var id objc.ID
+			withPool(func() { id = send(send(objc.ID(hostCls), "alloc"), "init") })
+			hosts = append(hosts, id)
+			return id
+		}
+		defer withPool(func() {
+			for _, id := range hosts {
+				send(id, "release")
+			}
+		})
+
 		a := &app{running: true}
 		newSheet := func(parent *window) *window {
 			s := &window{
 				app:         a,
 				h:           &darwinLifecycleStubHandler{},
+				nsWindow:    makeHost(),
 				parent:      parent,
 				kind:        platform.WindowKindDialog,
 				modality:    platform.WindowModalityWindow,
@@ -310,22 +377,32 @@ func TestNestedSheetParentCloseAndCycleGuard(t *testing.T) {
 			parent.children = append(parent.children, s)
 			return s
 		}
-		root := &window{app: a, h: &darwinLifecycleStubHandler{}}
+		testEndSheetCalls = nil
+		root := &window{app: a, h: &darwinLifecycleStubHandler{}, nsWindow: makeHost()}
 		sheet1 := newSheet(root)
 		sheet2 := newSheet(sheet1)
 		sheet3 := newSheet(sheet2)
 
-		// Closing root must detach sheet3 -> sheet2 -> sheet1 bottom-up before
-		// clearing sheet1.parent, while keeping immutable nativeSheet intact.
+		// Closing root must emit endSheet: bottom-up (sheet3 -> sheet2 -> sheet1)
+		// before clearing sheet1.parent, while preserving closing/held protection.
 		root.detachTreeOnClose()
+		wantOrder := []objc.ID{sheet3.nsWindow, sheet2.nsWindow, sheet1.nsWindow}
+		if !slices.Equal(testEndSheetCalls, wantOrder) {
+			t.Errorf("endSheet: order = %v, want %v", testEndSheetCalls, wantOrder)
+			return
+		}
 		for name, s := range map[string]*window{"sheet1": sheet1, "sheet2": sheet2, "sheet3": sheet3} {
-			if s.attach != attachSheetEnding || !s.usesNativeSheet() || !s.isNativeSheetClosingOrHeld() {
+			if s.attach != attachSheetEnding || !s.isNativeSheetClosingOrHeld() {
 				t.Errorf("%s state after root detach: attach=%v nativeSheet=%v held=%v",
-					name, s.attach, s.usesNativeSheet(), s.sheetHeld)
+					name, s.attach, s.nativeSheet, s.sheetHeld)
 			}
 		}
+		if sheet1.usesNativeSheet() {
+			t.Error("detached sheet1 must report usesNativeSheet()==false while keeping isNativeSheetClosingOrHeld()==true")
+		}
 		if sheet1.parent != nil || len(root.children) != 0 {
-			t.Fatalf("root detach did not clear direct edge: sheet1.parent=%v root.children=%d", sheet1.parent, len(root.children))
+			t.Errorf("root detach did not clear direct edge: sheet1.parent=%v root.children=%d", sheet1.parent, len(root.children))
+			return
 		}
 
 		// sheet1.Close while running must enter the guarded branch despite parent == nil,
@@ -347,6 +424,26 @@ func TestNestedSheetParentCloseAndCycleGuard(t *testing.T) {
 				t.Errorf("%s did not release hold onSheetEnded: attach=%v sheetHeld=%v holds=%d",
 					name, s.attach, s.sheetHeld, s.destroyHolds.Load())
 			}
+		}
+
+		// R(hidden) -> S(hidden sheet) -> B(visible modeless) -> D(visible modeless
+		// attached to B): closing R must not walk past B or detach D from B.
+		rHidden := &window{app: a, hidden: true}
+		sHidden := &window{
+			app: a, parent: rHidden, hidden: true,
+			kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow, nativeSheet: true,
+		}
+		rHidden.children = []*window{sHidden}
+		bModeless := &window{app: a, parent: sHidden, attach: attachNone}
+		sHidden.children = []*window{bModeless}
+		dAttached := &window{app: a, parent: bModeless, attach: attachChildWindow}
+		bModeless.children = []*window{dAttached}
+		rHidden.detachTreeOnClose()
+		if sHidden.parent != nil || sHidden.usesNativeSheet() {
+			t.Errorf("hidden detached sheet retained parent state: parent=%v usesNativeSheet=%v", sHidden.parent, sHidden.usesNativeSheet())
+		}
+		if dAttached.attach != attachChildWindow || dAttached.parent != bModeless {
+			t.Errorf("root close detached modeless child D from B: attach=%v parent=%v", dAttached.attach, dAttached.parent)
 		}
 
 		// Non-modal child window keeps its own active sheet when root closes.
@@ -375,23 +472,98 @@ func TestNestedSheetParentCloseAndCycleGuard(t *testing.T) {
 }
 
 func TestResolveFilePanelParentHidden(t *testing.T) {
-	a := &app{}
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{running: true}
 	other := &app{}
 	hidden := &window{app: a, nsWindow: 10, hidden: true}
-	if id, err := a.resolveFilePanelParent(hidden); err != nil || id != 0 {
-		t.Fatalf("hidden parent = (%#x, %v), want (0, nil)", id, err)
+	if ownerID, sheetID, err := a.resolveFilePanelParent(hidden); err != nil || ownerID != 10 || sheetID != 0 {
+		t.Fatalf("hidden parent = (owner=%#x, sheet=%#x, %v), want (10, 0, nil)", ownerID, sheetID, err)
 	}
 	visible := &window{app: a, nsWindow: 11}
-	if id, err := a.resolveFilePanelParent(visible); err != nil || id != 11 {
-		t.Fatalf("visible parent = (%#x, %v), want (11, nil)", id, err)
+	if ownerID, sheetID, err := a.resolveFilePanelParent(visible); err != nil || ownerID != 11 || sheetID != 11 {
+		t.Fatalf("visible parent = (owner=%#x, sheet=%#x, %v), want (11, 11, nil)", ownerID, sheetID, err)
+	}
+	if ownerID, sheetID, err := a.resolveFilePanelParent(nil); err != nil || ownerID != 0 || sheetID != 0 {
+		t.Fatalf("nil parent = (owner=%#x, sheet=%#x, %v), want (0, 0, nil)", ownerID, sheetID, err)
 	}
 	for _, bad := range []platform.Window{
 		&window{app: other, nsWindow: 12},
 		&window{app: a, nsWindow: 13, closed: true},
 		&window{app: a, nsWindow: 14, panel: &trayPanel{}},
 	} {
-		if id, err := a.resolveFilePanelParent(bad); err == nil || id != 0 {
-			t.Fatalf("invalid parent %+v = (%#x, %v), want (0, error)", bad, id, err)
+		if ownerID, sheetID, err := a.resolveFilePanelParent(bad); err == nil || ownerID != 0 || sheetID != 0 {
+			t.Fatalf("invalid parent %+v = (owner=%#x, sheet=%#x, %v), want (0, 0, error)", bad, ownerID, sheetID, err)
 		}
 	}
+
+	panelCls := registerTestFilePanelSpy()
+	onAnyMain(t, func() {
+		testPanelBeginSheet = 0
+		testPanelBeginWindow = 0
+		testPanelCancelCalls = 0
+		var panels []objc.ID
+		defer withPool(func() {
+			for _, p := range panels {
+				send(p, "release")
+			}
+		})
+		makePanel := func() objc.ID {
+			p := send(send(objc.ID(panelCls), "alloc"), "init")
+			panels = append(panels, p)
+			return send(p, "autorelease")
+		}
+
+		// Independent parent==nil panel owns slot 0 without interfering with hidden parent slot.
+		var unownedCanceled int
+		a.beginNativeFilePanel(context.Background(), nil, 0, makePanel, nil, nil, func() {
+			unownedCanceled++
+		}, nil)
+		// Hidden parent panel owns slot hidden.nsWindow while presenting as unattached window.
+		var hiddenCanceled int
+		a.beginNativeFilePanel(context.Background(), hidden, 0, makePanel, nil, nil, func() {
+			hiddenCanceled++
+		}, nil)
+		if testPanelBeginWindow != 2 || testPanelBeginSheet != 0 {
+			t.Errorf("expected both unowned and hidden-parent panels to use beginWithCompletionHandler: win=%d sheet=%d",
+				testPanelBeginWindow, testPanelBeginSheet)
+			return
+		}
+		if a.activeFilePanel(0) == 0 || a.activeFilePanel(hidden.nsWindow) == 0 || a.activeFilePanel(0) == a.activeFilePanel(hidden.nsWindow) {
+			t.Errorf("file panel slots collided: unowned=%#x hidden=%#x", a.activeFilePanel(0), a.activeFilePanel(hidden.nsWindow))
+			return
+		}
+
+		// After the hidden parent becomes visible, a second request must still be rejected as busy.
+		hidden.hidden = false
+		var dupErr error
+		a.beginNativeFilePanel(context.Background(), hidden, 0, makePanel, nil, nil, nil, func(err error) {
+			dupErr = err
+		})
+		a.drainPostedBatch(func() {})
+		if !errors.Is(dupErr, errFilePanelShown) {
+			t.Errorf("duplicate file panel after parent unhide err = %v, want %v", dupErr, errFilePanelShown)
+			return
+		}
+
+		// Closing hidden cancels only hidden's panel once, leaving slot 0 intact.
+		a.cancelFilePanelForWindow(hidden)
+		a.drainPostedBatch(func() {})
+		if hiddenCanceled != 1 || unownedCanceled != 0 || testPanelCancelCalls != 1 {
+			t.Errorf("cancel isolation failed: hidden=%d unowned=%d cancelCalls=%d",
+				hiddenCanceled, unownedCanceled, testPanelCancelCalls)
+			return
+		}
+		if a.activeFilePanel(hidden.nsWindow) != 0 || a.activeFilePanel(0) == 0 {
+			t.Errorf("slot state after closing hidden parent: hidden=%#x unowned=%#x",
+				a.activeFilePanel(hidden.nsWindow), a.activeFilePanel(0))
+			return
+		}
+
+		a.cancelAllFilePanels()
+		if unownedCanceled != 1 || len(a.filePanels) != 0 {
+			t.Errorf("cancelAllFilePanels did not drain unowned slot: unowned=%d len=%d", unownedCanceled, len(a.filePanels))
+		}
+	})
 }

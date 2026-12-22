@@ -1008,6 +1008,19 @@ func registerTestShareSpies() (objc.Class, objc.Class) {
 	return testSharePickerClass, testShareDelClass
 }
 
+type reentrantCancelImage struct {
+	*fakeImage
+	onCancel func()
+}
+
+func (r *reentrantCancelImage) Cancel() {
+	r.canceled.Store(true)
+	if r.onCancel != nil {
+		r.onCancel()
+	}
+	r.finish(nil)
+}
+
 func TestDarwinShareDeferredReleaseAndShutdown(t *testing.T) {
 	pickerCls, delCls := registerTestShareSpies()
 	onAnyMain(t, func() {
@@ -1067,8 +1080,8 @@ func TestDarwinShareDeferredReleaseAndShutdown(t *testing.T) {
 			t.Errorf("outer pool drain released %d objects, want 3", len(testShareDeallocs))
 		}
 
-		// 3. shutdown() synchronously settles active share sessions and pending
-		// image/text shares, cancels PendingImage, and ignores late completion.
+		// 3. shutdown() cancels active pending requests/sessions and ignores a
+		// stale presentShare closure that fires afterwards.
 		testShareCloseCalls = 0
 		testShareDeallocs = nil
 		aShut := &app{running: true}
@@ -1086,6 +1099,7 @@ func TestDarwinShareDeferredReleaseAndShutdown(t *testing.T) {
 		aShut.Share(context.Background(), win, platform.ShareData{Clipboard: platform.ClipboardData{Image: img}}, platform.Rect{}, func(err error) {
 			imgPendingDone = append(imgPendingDone, err)
 		})
+		imgGen := aShut.shareGen
 		aShut.running = false
 		aShut.shutdown()
 		if !img.canceled.Load() {
@@ -1100,12 +1114,15 @@ func TestDarwinShareDeferredReleaseAndShutdown(t *testing.T) {
 		if len(activeDone) != 1 || !errors.Is(activeDone[0], platform.ErrCanceled) {
 			t.Errorf("superseded active share callback dropped by shutdown = %v, want [ErrCanceled]", activeDone)
 		}
-		// Late image completion after shutdown must not deliver a second callback.
-		img.finish(nil)
-		aShut.drainPostedBatch(func() {})
+		// Trigger a real stale presentShare after shutdown; it must be a no-op.
+		aShut.presentShare(context.Background(), win, imgGen, platform.ClipboardData{Image: img}, nil, platform.Rect{}, func(err error) {
+			imgPendingDone = append(imgPendingDone, err)
+		})
+		aShut.drainShareCompletions()
 		if len(imgPendingDone) != 1 {
-			t.Errorf("late image completion after shutdown fired duplicate callback: %v", imgPendingDone)
+			t.Errorf("stale presentShare after shutdown fired duplicate callback: %v", imgPendingDone)
 		}
+
 		// Separate window active session survives until shutdown itself.
 		aShut2 := &app{running: true}
 		win2 := &window{app: aShut2, ready: true, view: 1, nsWindow: 1}
@@ -1120,9 +1137,130 @@ func TestDarwinShareDeferredReleaseAndShutdown(t *testing.T) {
 		if len(activeOnlyDone) != 1 || !errors.Is(activeOnlyDone[0], platform.ErrCanceled) {
 			t.Errorf("active share session after shutdown = %v, want [ErrCanceled]", activeOnlyDone)
 		}
-		if len(aShut.sharePending) != 0 || len(aShut.shareSessions) != 0 || len(aShut2.shareSessions) != 0 {
-			t.Errorf("share maps not emptied by shutdown: pending=%d s1=%d s2=%d",
-				len(aShut.sharePending), len(aShut.shareSessions), len(aShut2.shareSessions))
+		if len(aShut.sharePending) != 0 || len(aShut.shareSessions) != 0 || len(aShut.shareCompletions) != 0 || len(aShut2.shareSessions) != 0 {
+			t.Errorf("share state not emptied by shutdown: pending=%d s1=%d comp=%d s2=%d",
+				len(aShut.sharePending), len(aShut.shareSessions), len(aShut.shareCompletions), len(aShut2.shareSessions))
+		}
+
+		// 4. Decided completion results (nil, native error, ErrUnsupported) are
+		// preserved verbatim across shutdown instead of overwritten by ErrCanceled.
+		nativeErr := errors.New("native sharing failed")
+		aPreserve := &app{running: true, shareSessions: map[objc.ID]*shareSession{}}
+		winP := &window{app: aPreserve, ready: true, view: 1, nsWindow: 1}
+		pOk := send(send(objc.ID(pickerCls), "alloc"), "init")
+		dOk := send(send(objc.ID(delCls), "alloc"), "init")
+		pErr := send(send(objc.ID(pickerCls), "alloc"), "init")
+		dErr := send(send(objc.ID(delCls), "alloc"), "init")
+		var gotOk, gotNative, gotUnsup []error
+		aPreserve.shareSessions[dOk] = &shareSession{win: winP, picker: pOk, delegate: dOk, done: func(err error) { gotOk = append(gotOk, err) }}
+		aPreserve.shareSessions[dErr] = &shareSession{win: winP, picker: pErr, delegate: dErr, done: func(err error) { gotNative = append(gotNative, err) }}
+		aPreserve.finishShareForDelegate(dOk, nil)
+		aPreserve.finishShareForDelegate(dErr, nativeErr)
+		aPreserve.Share(context.Background(), winP, platform.ShareData{StreamFiles: []platform.ShareStreamFile{{Name: "v"}}}, platform.Rect{}, func(err error) {
+			gotUnsup = append(gotUnsup, err)
+		})
+		aPreserve.running = false
+		aPreserve.shutdown()
+		if len(gotOk) != 1 || gotOk[0] != nil {
+			t.Errorf("shutdown overwrote success result: %v", gotOk)
+		}
+		if len(gotNative) != 1 || !errors.Is(gotNative[0], nativeErr) {
+			t.Errorf("shutdown overwrote native error: %v", gotNative)
+		}
+		if len(gotUnsup) != 1 || !errors.Is(gotUnsup[0], platform.ErrUnsupported) {
+			t.Errorf("shutdown overwrote ErrUnsupported: %v", gotUnsup)
+		}
+
+		// 5. Calling Share reentrantly from a completion callback during shutdown
+		// returns before the nested callback executes (iterative, non-reentrant).
+		aReent := &app{running: true, shareSessions: map[objc.ID]*shareSession{}}
+		winR := &window{app: aReent, ready: true, view: 1, nsWindow: 1}
+		pR := send(send(objc.ID(pickerCls), "alloc"), "init")
+		dR := send(send(objc.ID(delCls), "alloc"), "init")
+		var shareReturned, nestedRanAfterReturn bool
+		var nestedErr error
+		aReent.shareSessions[dR] = &shareSession{
+			win: winR, picker: pR, delegate: dR,
+			done: func(error) {
+				shareReturned = false
+				aReent.Share(context.Background(), winR, platform.ShareData{Clipboard: platform.ClipboardData{Text: "nested"}}, platform.Rect{}, func(err error) {
+					nestedRanAfterReturn = shareReturned
+					nestedErr = err
+				})
+				shareReturned = true
+			},
+		}
+		aReent.running = false
+		aReent.shutdown()
+		if !nestedRanAfterReturn || !errors.Is(nestedErr, platform.ErrCanceled) {
+			t.Errorf("reentrant Share during shutdown ran synchronously: afterReturn=%v err=%v", nestedRanAfterReturn, nestedErr)
+		}
+
+		// 6. PendingImage.Cancel synchronously closing the window reentrantly must
+		// settle done exactly once.
+		aCancelReent := &app{running: true}
+		winCObj := send(send(objc.ID(pickerCls), "alloc"), "init")
+		defer withPool(func() { send(winCObj, "release") })
+		winC := &window{app: aCancelReent, ready: true, view: 1, nsWindow: winCObj, phase: phaseInitializing, panel: &trayPanel{}, h: &darwinLifecycleStubHandler{}}
+		var reentDoneCalls int
+		cbImg := &reentrantCancelImage{
+			fakeImage: newFakeImage(),
+			onCancel:  func() { winC.Close() },
+		}
+		aCancelReent.Share(context.Background(), winC, platform.ShareData{Clipboard: platform.ClipboardData{Image: cbImg}}, platform.Rect{}, func(error) {
+			reentDoneCalls++
+		})
+		aCancelReent.cancelShareSessionsForWindow(winC)
+		aCancelReent.drainPostedBatch(func() {})
+		if !cbImg.canceled.Load() || reentDoneCalls != 1 {
+			t.Errorf("reentrant Cancel close: canceled=%v calls=%d, want (true, 1)", cbImg.canceled.Load(), reentDoneCalls)
+		}
+
+		// 7. A PendingImage shared across two windows is canceled only after the
+		// last active Share referencing it ends (including ctx cancellation).
+		aShared := &app{running: true}
+		wShared1 := &window{app: aShared, ready: true, view: 1, nsWindow: 1}
+		wShared2 := &window{app: aShared, ready: true, view: 1, nsWindow: 2}
+		sharedImg := newFakeImage()
+		ctx1, cancelCtx1 := context.WithCancel(context.Background())
+		var sharedDone1, sharedDone2 int
+		aShared.Share(ctx1, wShared1, platform.ShareData{Clipboard: platform.ClipboardData{Image: sharedImg}}, platform.Rect{}, func(error) {
+			sharedDone1++
+		})
+		gen1 := aShared.shareGen
+		aShared.Share(context.Background(), wShared2, platform.ShareData{Clipboard: platform.ClipboardData{Image: sharedImg}}, platform.Rect{}, func(error) {
+			sharedDone2++
+		})
+		cancelCtx1()
+		// Exercise the main-thread cancellation route directly for deterministic check.
+		aShared.cancelPendingShare(gen1, platform.ErrCanceled)
+		if sharedImg.canceled.Load() {
+			t.Error("shared PendingImage was canceled while wShared2 still awaited it")
+		}
+		aShared.cancelShareSessionsForWindow(wShared2)
+		if !sharedImg.canceled.Load() {
+			t.Error("shared PendingImage was not canceled after last referencing window ended")
+		}
+		aShared.drainPostedBatch(func() {})
+		if sharedDone1 != 1 || sharedDone2 != 1 {
+			t.Errorf("shared image done counts = (%d, %d), want (1, 1)", sharedDone1, sharedDone2)
+		}
+		sharedImg.finish(nil)
+
+		// 8. Replacing an active picker inside shutdownHook under the same outer
+		// withPool boundary Run() uses releases all objects cleanly with zero leaks.
+		testShareCloseCalls = 0
+		testShareDeallocs = nil
+		aHook := &app{running: false, shareSessions: map[objc.ID]*shareSession{}}
+		pHook := send(send(objc.ID(pickerCls), "alloc"), "init")
+		dHook := send(send(objc.ID(delCls), "alloc"), "init")
+		aHook.shareSessions[dHook] = &shareSession{picker: pHook, delegate: dHook}
+		withPool(func() {
+			aHook.finishShareForDelegate(dHook, nil)
+			aHook.shutdown()
+		})
+		if len(testShareDeallocs) != 2 || len(aHook.pendingReleases) != 0 {
+			t.Errorf("shutdownHook pool did not release picker/delegate: deallocs=%v pending=%v", testShareDeallocs, aHook.pendingReleases)
 		}
 	})
 }

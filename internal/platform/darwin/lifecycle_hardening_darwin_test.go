@@ -1137,19 +1137,22 @@ func TestDarwinEndTitleBarObservationIdempotent(t *testing.T) {
 			w := &window{nsWindow: nsWin, delegate: del, titleBar: &overlayTitleBar{}}
 			w.endTitleBarObservation()
 			if w.titleBar != nil {
-				t.Fatal("endTitleBarObservation did not clear w.titleBar")
+				t.Error("endTitleBarObservation did not clear w.titleBar")
+				return
 			}
 
 			// Starting and ending twice must remain idempotent with zero NSRangeException.
 			w.titleBar = &overlayTitleBar{}
 			w.startTitleBarObservation()
 			if !w.titleBar.observingLayout {
-				t.Fatal("startTitleBarObservation did not mark observingLayout")
+				t.Error("startTitleBarObservation did not mark observingLayout")
+				return
 			}
 			w.endTitleBarObservation()
 			w.endTitleBarObservation()
 			if w.titleBar != nil {
-				t.Fatal("repeated endTitleBarObservation left w.titleBar populated")
+				t.Error("repeated endTitleBarObservation left w.titleBar populated")
+				return
 			}
 		})
 	})

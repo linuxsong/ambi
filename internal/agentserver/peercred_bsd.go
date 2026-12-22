@@ -1,4 +1,4 @@
-//go:build freebsd || dragonfly
+//go:build freebsd
 
 package agentserver
 
@@ -7,6 +7,8 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+const peerCredSupported = true
 
 func peerUIDFromFD(fd int) (int, error) {
 	cred, err := unix.GetsockoptXucred(fd, 0, unix.LOCAL_PEERCRED)

@@ -49,7 +49,13 @@ func TestAgentDTOAndInterfaces(t *testing.T) {
 	var _ = AgentActionInfo{Name: "open", Capability: AgentCapRead, HasArg: true}
 	var _ = AgentObserveSnapshot{Window: "w1", Rev: 3, Frame: 2, Tree: &node}
 	var _ = AgentActRequest{Rev: 3, Target: "root", Op: "set_value", Value: []byte(`"hi"`), ValueString: "hi", ValueIsString: true}
-	var _ = AgentInvokeRequest{Action: "open", Arg: []byte(`1`), Target: "root", GrantedCap: AgentCapMutate}
+	var _ = AgentInvokeRequest{
+		Action:     "open",
+		Arg:        []byte(`1`),
+		DecodeArg:  func([]byte, any) error { return nil },
+		Target:     "root",
+		GrantedCap: AgentCapMutate,
+	}
 	var _ = AgentExecResult{NextGen: 4, Executed: true, Err: &errVal}
 }
 

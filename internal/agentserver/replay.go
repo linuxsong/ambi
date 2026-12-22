@@ -154,10 +154,10 @@ func (sess *session) finishOnce(requestID string, pending *pendingRequest, resp 
 	if requestID == "" || pending == nil {
 		return
 	}
-	// Only side-effecting executions that settled cleanly or returned business
-	// ErrFailed are replayed; pre-flight/transient rejections (such as window
-	// busy, stale rev, denied, not found, timeout) may succeed on retry.
-	if executed && (resp.Error == nil || resp.Error.Code == agent.ErrFailed) {
+	// All successful responses enter the replay cache to preserve idempotency
+	// and conflict detection. ErrFailed entries are cached only when the
+	// handler actually executed, so pre-flight/transient rejections can retry.
+	if resp.Error == nil || (executed && resp.Error.Code == agent.ErrFailed) {
 		sess.replay.put(requestID, replayEntry{Response: resp, intent: pending.intent})
 	}
 	delete(sess.pending, requestID)

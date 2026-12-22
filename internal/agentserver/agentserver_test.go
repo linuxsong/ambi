@@ -101,6 +101,39 @@ func TestAttachValidation(t *testing.T) {
 	if _, err := Attach(app); !errors.Is(err, wantErr) {
 		t.Fatalf("Attach hook error = %v, want %v", err, wantErr)
 	}
+
+	// Hook invoking OnAppClosing synchronously during Attach must detach cleanly.
+	var syncDetachCalls atomic.Int32
+	syncApp := &attachRaceApp{
+		mockApp: newMockApp(false),
+		attachFn: func(hook corebridge.AgentHook) (func(), error) {
+			hook.OnAppClosing()
+			return func() { syncDetachCalls.Add(1) }, nil
+		},
+	}
+	defer syncApp.stop()
+	syncSrv, err := Attach(syncApp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if syncDetachCalls.Load() != 1 {
+		t.Fatalf("expected detach called immediately after sync OnAppClosing, got %d", syncDetachCalls.Load())
+	}
+	syncSrv.mu.Lock()
+	leftover := syncSrv.detachHook
+	syncSrv.mu.Unlock()
+	if leftover != nil {
+		t.Fatal("expected detachHook left nil after sync OnAppClosing")
+	}
+}
+
+type attachRaceApp struct {
+	*mockApp
+	attachFn func(hook corebridge.AgentHook) (func(), error)
+}
+
+func (a *attachRaceApp) AttachAgentHook(hook corebridge.AgentHook) (func(), error) {
+	return a.attachFn(hook)
 }
 
 func TestFullSevenMethodsAndPermissions(t *testing.T) {
@@ -197,6 +230,52 @@ func TestFullSevenMethodsAndPermissions(t *testing.T) {
 		t.Fatalf("only-sensitive granted = %v, want [read]", onlySensRes.Granted)
 	}
 
+	// Pre-flight requireOn blocks CapRead from act and blocks hidden windows before flush.
+	w1.mu.Lock()
+	flushesBefore := w1.flushes
+	w1.mu.Unlock()
+	var actCalled atomic.Bool
+	w1.mu.Lock()
+	w1.actFn = func(corebridge.AgentActRequest) corebridge.AgentExecResult {
+		actCalled.Store(true)
+		return corebridge.AgentExecResult{NextGen: 1, Executed: true}
+	}
+	w1.mu.Unlock()
+	if _, err := cOnlySens.Act(agent.ActParams{Rev: 1, Target: "root/child", Op: agent.OpActivate}); agent.ErrorCode(err) != agent.ErrDenied {
+		t.Fatalf("CapRead act err = %v, want ErrDenied", err)
+	}
+	if actCalled.Load() || w1.flushes != flushesBefore {
+		t.Fatalf("CapRead act reached handler or flushed: called=%v flushes=%d->%d", actCalled.Load(), flushesBefore, w1.flushes)
+	}
+
+	// Hidden window with default hiddenMax=CapRead denies act and Interact+ invoke, allows CapRead invoke.
+	var hiddenActCalls, hiddenInvokeCalls atomic.Int32
+	wHidden.mu.Lock()
+	wHidden.actFn = func(corebridge.AgentActRequest) corebridge.AgentExecResult {
+		hiddenActCalls.Add(1)
+		return corebridge.AgentExecResult{NextGen: 1, Executed: true}
+	}
+	wHidden.invokeFn = func(corebridge.AgentInvokeRequest) corebridge.AgentExecResult {
+		hiddenInvokeCalls.Add(1)
+		return corebridge.AgentExecResult{NextGen: 1, Executed: true}
+	}
+	wHidden.mu.Unlock()
+	if _, err := c.Act(agent.ActParams{Window: "tray", Rev: 1, Target: "root", Op: agent.OpActivate}); agent.ErrorCode(err) != agent.ErrDenied {
+		t.Fatalf("hidden act err = %v, want ErrDenied", err)
+	}
+	if _, err := c.Invoke(agent.InvokeParams{Window: "tray", Action: "doc.open"}); agent.ErrorCode(err) != agent.ErrDenied {
+		t.Fatalf("hidden interact invoke err = %v, want ErrDenied", err)
+	}
+	if hiddenActCalls.Load() != 0 || hiddenInvokeCalls.Load() != 0 || wHidden.flushes != 0 {
+		t.Fatalf("hidden denied ops reached window: act=%d invoke=%d flushes=%d", hiddenActCalls.Load(), hiddenInvokeCalls.Load(), wHidden.flushes)
+	}
+	if _, err := c.Invoke(agent.InvokeParams{Window: "tray", Action: "doc.read"}); err != nil {
+		t.Fatalf("hidden read invoke err = %v", err)
+	}
+	if hiddenInvokeCalls.Load() != 1 {
+		t.Fatalf("hidden read invoke calls = %d, want 1", hiddenInvokeCalls.Load())
+	}
+
 	// Unknown method after hello returns ErrBadRequest.
 	if err := c.Call("nope", nil, &dummy); agent.ErrorCode(err) != agent.ErrBadRequest {
 		t.Fatalf("unknown after hello: %v", err)
@@ -270,6 +349,7 @@ func TestFullSevenMethodsAndPermissions(t *testing.T) {
 
 	// Observe and screenshot recheck !Closed && HasPresented after FlushDiscreteInput.
 	w1.mu.Lock()
+	w1.actFn = nil
 	w1.flushFn = func() {
 		w1.mu.Lock()
 		w1.info.HasPresented = false
@@ -291,8 +371,46 @@ func TestFullSevenMethodsAndPermissions(t *testing.T) {
 		return corebridge.AgentObserveSnapshot{}, nil
 	}
 	w1.mu.Unlock()
+	// Observe returning nil Tree defensively returns ErrNotFound.
+	w1.mu.Lock()
+	w1.flushFn = nil
+	w1.info.HasPresented = true
+	w1.observeFn = func(bool) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
+		return corebridge.AgentObserveSnapshot{}, nil
+	}
+	w1.mu.Unlock()
 	if _, err := c.Observe(agent.ObserveParams{}); agent.ErrorCode(err) != agent.ErrNotFound {
 		t.Fatalf("observe with nil tree: %v", err)
+	}
+
+	// Verify DecodeArg decodes nested structured payloads for ActionOf[T].
+	type complexArg struct {
+		Name  string         `json:"name"`
+		Items []int          `json:"items"`
+		Meta  map[string]int `json:"meta"`
+		Flag  *bool          `json:"flag"`
+	}
+	var decodedWin complexArg
+	w1.mu.Lock()
+	w1.observeFn = nil
+	w1.invokeFn = func(req corebridge.AgentInvokeRequest) corebridge.AgentExecResult {
+		if req.DecodeArg == nil {
+			return corebridge.AgentExecResult{Err: &corebridge.AgentError{Code: corebridge.AgentErrFailed, Message: "nil DecodeArg"}}
+		}
+		if err := req.DecodeArg(req.Arg, &decodedWin); err != nil {
+			return corebridge.AgentExecResult{Err: &corebridge.AgentError{Code: corebridge.AgentErrBadRequest, Message: err.Error()}}
+		}
+		return corebridge.AgentExecResult{NextGen: 2, Executed: true}
+	}
+	w1.mu.Unlock()
+	if _, err := c.Invoke(agent.InvokeParams{
+		Action: "doc.save",
+		Arg:    json.RawMessage(`{"name":"n","items":[1,2],"meta":{"k":3},"flag":true}`),
+	}); err != nil {
+		t.Fatalf("invoke DecodeArg failed: %v", err)
+	}
+	if decodedWin.Name != "n" || !slices.Equal(decodedWin.Items, []int{1, 2}) || decodedWin.Meta["k"] != 3 || decodedWin.Flag == nil || !*decodedWin.Flag {
+		t.Fatalf("unexpected decoded invoke arg: %+v", decodedWin)
 	}
 }
 
@@ -387,6 +505,7 @@ func TestRedactionAndOptionsFidelity(t *testing.T) {
 				Options:         []string{"a", "b"},
 				InlineSemantics: []corebridge.AgentInlineSemanticSpan{{Start: 0, End: 7, Role: "code"}},
 				Children: []*corebridge.AgentNodeSnapshot{
+					nil,
 					{ID: "priv-child", Role: "text", Label: "nested secret"},
 				},
 			},
@@ -420,8 +539,11 @@ func TestRedactionAndOptionsFidelity(t *testing.T) {
 		priv.InlineSemantics != nil {
 		t.Fatalf("private fields leaked: %+v", priv)
 	}
-	if priv.Find("priv-child").Label != "" {
-		t.Fatalf("private descendant leaked label: %+v", priv.Find("priv-child"))
+	if priv.Find("priv-child").Label != "" || !priv.Find("priv-child").Private {
+		t.Fatalf("private descendant leaked label or dropped Private flag: %+v", priv.Find("priv-child"))
+	}
+	if pruned := redacted.Prune(2); pruned == nil || pruned.Find("priv-child") == nil {
+		t.Fatalf("Prune failed on converted tree containing skipped nil child: %+v", pruned)
 	}
 	if priv.ID != "priv" || priv.Role != "textfield" || !priv.Focused || !priv.Selected {
 		t.Fatalf("non-sensitive private fields lost: %+v", priv)
@@ -668,6 +790,61 @@ func TestReplayIntentCoalescingAndP0_07(t *testing.T) {
 		if timeoutRuns != 2 {
 			t.Fatalf("timeout was cached: runs=%d, want 2", timeoutRuns)
 		}
+
+		// 6. Success (Err == nil) with Executed=false MUST still enter replay cache for idempotency and conflict detection.
+		noopRuns := 0
+		w.mu.Lock()
+		w.waitState.Stable = true
+		w.waitState.WaitersReady = true
+		w.waitState.Gen = 1
+		w.waitState.PresentedGen = 1
+		w.actFn = func(corebridge.AgentActRequest) corebridge.AgentExecResult {
+			noopRuns++
+			return corebridge.AgentExecResult{NextGen: 1, Executed: false}
+		}
+		w.mu.Unlock()
+		p6 := agent.ActParams{Rev: 1, Target: "b", Op: agent.OpActivate, RequestID: "noop-ok"}
+		for range 2 {
+			if res, err := c.Act(p6); err != nil || !res.OK {
+				t.Fatalf("noop ok replay = %+v, %v", res, err)
+			}
+		}
+		if noopRuns != 1 {
+			t.Fatalf("noop success ran %d times, want 1", noopRuns)
+		}
+		conflict := p6
+		conflict.Op = agent.OpFocus
+		if _, err := c.Act(conflict); agent.ErrorCode(err) != agent.ErrBadRequest {
+			t.Fatalf("conflict against cached noop success = %v, want ErrBadRequest", err)
+		}
+
+		// 7. Failed commit followed by window close (Closed=true, Gen>=NextGen, PresentedGen<NextGen) returns ErrFailed and replays.
+		closedCommitRuns := 0
+		w.mu.Lock()
+		w.actFn = func(corebridge.AgentActRequest) corebridge.AgentExecResult {
+			closedCommitRuns++
+			w.mu.Lock()
+			w.info.Closed = true
+			w.waitState.Closed = true
+			w.waitState.HasPresented = true
+			w.waitState.Gen = 12
+			w.waitState.PresentedGen = 11
+			w.mu.Unlock()
+			return corebridge.AgentExecResult{NextGen: 12, Executed: true}
+		}
+		w.mu.Unlock()
+		p7 := agent.ActParams{Rev: 1, Target: "b", Op: agent.OpActivate, RequestID: "closed-commit-fail"}
+		if _, err := c.Act(p7); agent.ErrorCode(err) != agent.ErrFailed {
+			t.Fatalf("closed failed commit = %v, want ErrFailed", err)
+		}
+		// Restore presented state so replay hits the cache rather than failing window lookup.
+		w.mu.Lock()
+		w.info.Closed = false
+		w.waitState.Closed = false
+		w.mu.Unlock()
+		if _, err := c.Act(p7); agent.ErrorCode(err) != agent.ErrFailed || closedCommitRuns != 1 {
+			t.Fatalf("closed failed commit replay ran %d times, err=%v", closedCommitRuns, err)
+		}
 	})
 
 	t.Run("windowless_invoke_app", func(t *testing.T) {
@@ -706,19 +883,32 @@ func TestReplayIntentCoalescingAndP0_07(t *testing.T) {
 		if _, err := c.Invoke(agent.InvokeParams{Action: "app.quit", Target: "x"}); agent.ErrorCode(err) != agent.ErrNotFound {
 			t.Fatalf("target without window: %v", err)
 		}
-		var calls int
-		app.invokeAppFn = func(string, []byte) corebridge.AgentExecResult {
+		var (
+			calls   int
+			decoded struct {
+				Count int `json:"count"`
+			}
+		)
+		app.invokeAppFn = func(_ string, rawArg []byte, decodeArg func([]byte, any) error) corebridge.AgentExecResult {
 			calls++
+			if decodeArg == nil {
+				return corebridge.AgentExecResult{Err: &corebridge.AgentError{Code: corebridge.AgentErrFailed, Message: "nil decodeArg"}}
+			}
+			if len(rawArg) > 0 {
+				if err := decodeArg(rawArg, &decoded); err != nil {
+					return corebridge.AgentExecResult{Err: &corebridge.AgentError{Code: corebridge.AgentErrBadRequest, Message: err.Error()}}
+				}
+			}
 			return corebridge.AgentExecResult{Executed: true}
 		}
-		p := agent.InvokeParams{Action: "app.quit", RequestID: "app-op"}
+		p := agent.InvokeParams{Action: "app.quit", Arg: json.RawMessage(`{"count":7}`), RequestID: "app-op"}
 		for range 2 {
 			if res, err := c.Invoke(p); err != nil || !res.OK {
 				t.Fatalf("invokeApp: %+v, %v", res, err)
 			}
 		}
-		if calls != 1 {
-			t.Fatalf("invokeApp ran %d times, want 1", calls)
+		if calls != 1 || decoded.Count != 7 {
+			t.Fatalf("invokeApp ran %d times decoded=%+v, want 1/7", calls, decoded)
 		}
 	})
 }
@@ -886,6 +1076,14 @@ func TestWaiterLifecycleDisconnectAndAppClosing(t *testing.T) {
 		release := make(chan struct{})
 		w.mu.Lock()
 		w.observeFn = func(bool) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
+			// Re-enter OnAppClosing on the UI thread while handle() is active.
+			srv.OnAppClosing()
+			srv.mu.Lock()
+			stopped := srv.stopped
+			srv.mu.Unlock()
+			if !stopped {
+				t.Error("expected server stopped after OnAppClosing")
+			}
 			close(entered)
 			<-release
 			return corebridge.AgentObserveSnapshot{
@@ -901,27 +1099,43 @@ func TestWaiterLifecycleDisconnectAndAppClosing(t *testing.T) {
 		if _, err := c.Hello(agent.HelloParams{}); err != nil {
 			t.Fatal(err)
 		}
+		// Seed a pending waiter on the same session so deferred closeUI cleans it.
+		seeded := make(chan struct{})
+		app.Post(func() {
+			ws := srv.ensureWindowWaiters(1)
+			var sess *session
+			srv.mu.Lock()
+			for s := range srv.sessions {
+				sess = s
+			}
+			srv.mu.Unlock()
+			ws.waiters = append(ws.waiters, &waiter{session: sess, done: func(uint64, bool) {}})
+			close(seeded)
+		})
+		<-seeded
+
 		obsDone := make(chan error, 1)
 		go func() {
 			_, err := c.Observe(agent.ObserveParams{})
 			obsDone <- err
 		}()
 		<-entered
-
-		// Trigger OnAppClosing directly while handle() is in progress.
-		srv.mu.Lock()
-		var sess *session
-		for s := range srv.sessions {
-			sess = s
-		}
-		srv.mu.Unlock()
-		srv.OnAppClosing()
-		if sess.drainTimeout != defaultDrainTimeout {
-			t.Fatalf("drainTimeout = %v, want %v", sess.drainTimeout, defaultDrainTimeout)
-		}
+		app.rejectPost.Store(true)
 		close(release)
 		if err := <-obsDone; err != nil {
 			t.Fatalf("in-flight observe should complete during deferred drain, got %v", err)
+		}
+		app.rejectPost.Store(false)
+		waitLeft := make(chan int, 1)
+		app.Post(func() {
+			if ws := srv.waiters[1]; ws != nil {
+				waitLeft <- len(ws.waiters)
+				return
+			}
+			waitLeft <- 0
+		})
+		if got := <-waitLeft; got != 0 {
+			t.Fatalf("expected waiter cleaned synchronously after deferred drain even when Post rejected, got %d", got)
 		}
 	})
 }
@@ -1202,13 +1416,16 @@ func TestLimitsAndSlowPaths(t *testing.T) {
 			t.Fatalf("screenshot nil image = %v", err)
 		}
 
-		// Invalid InstanceID=0 is rejected on act/invoke without panicking.
+		// Invalid InstanceID=0 is rejected on act/invoke/wait without panicking.
 		wZero := newMockWindow(0, "zero")
 		app.mu.Lock()
 		app.windows = []*mockWindow{wZero}
 		app.mu.Unlock()
 		if _, err := cErr.Act(agent.ActParams{Window: "zero", Rev: 1, Target: "b", Op: agent.OpActivate}); agent.ErrorCode(err) != agent.ErrFailed {
 			t.Fatalf("zero instance id act = %v", err)
+		}
+		if _, err := cErr.Wait(agent.WaitParams{Window: "zero", TimeoutMS: 20}); agent.ErrorCode(err) != agent.ErrFailed {
+			t.Fatalf("zero instance id wait = %v", err)
 		}
 		// Malformed JSON line produces ErrBadRequest response without crashing session.
 		pr, pw := io.Pipe()
@@ -1243,6 +1460,9 @@ func TestLimitsAndSlowPaths(t *testing.T) {
 		<-doneClose
 		if err := srvIdle.Start("unix:/tmp/after-close.sock"); err == nil {
 			t.Fatal("Start after OnAppClosing succeeded")
+		}
+		if err := srvIdle.Start("stdio"); err == nil {
+			t.Fatal("Start(stdio) after OnAppClosing succeeded")
 		}
 	})
 

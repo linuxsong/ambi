@@ -150,20 +150,24 @@ type AgentActRequest struct {
 }
 
 // AgentInvokeRequest carries a named action invocation into core on the UI
-// thread. Arg holds raw JSON bytes (nil when omitted).
+// thread. Arg holds raw JSON bytes (nil when omitted). DecodeArg is injected
+// by internal/agentserver so core can decode typed ActionOf[T] payloads
+// without importing encoding/json.
 type AgentInvokeRequest struct {
 	Action       string
 	Arg          []byte
+	DecodeArg    func(raw []byte, dst any) error
 	Target       string
 	GrantedCap   uint8
 	HiddenMaxCap uint8
 }
 
-// AgentExecResult reports the outcome of an act or invoke execution. Executed
-// is true only when execution actually entered a side-effecting handler;
-// pre-flight or transient rejections (such as window busy, stale revision, or
-// denied capability) must leave Executed false so they never poison the
-// idempotent replay cache.
+// AgentExecResult reports the outcome of an act or invoke execution.
+// Successful responses (Err == nil) always enter the replay cache to preserve
+// idempotency and conflict detection. Executed distinguishes side-effecting
+// handler failures from pre-flight or transient rejections (such as window
+// busy, stale revision, or denied capability) so only Executed failures enter
+// the AgentErrFailed replay cache.
 type AgentExecResult struct {
 	NextGen  uint64
 	Executed bool
@@ -180,7 +184,7 @@ type AgentRuntime interface {
 	AgentActionsUpTo(maxCap uint8) []AgentActionInfo
 	AgentLookupAction(name string) (AgentActionInfo, bool)
 	AgentAppModalBlocker() (blockerID string, blocked bool)
-	AgentInvokeApp(action string, rawArg []byte) AgentExecResult
+	AgentInvokeApp(action string, rawArg []byte, decodeArg func([]byte, any) error) AgentExecResult
 }
 
 // AgentWindow is the UI-thread-only per-window contract consumed by

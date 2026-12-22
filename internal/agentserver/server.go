@@ -39,10 +39,12 @@ type Server struct {
 	detachHook func()
 	actTimeout time.Duration
 
-	mu       sync.Mutex
-	stopped  bool
-	sessions map[*session]struct{}
-	listener net.Listener
+	mu               sync.Mutex
+	stopped          bool
+	starting         bool
+	transportStarted bool
+	sessions         map[*session]struct{}
+	listener         net.Listener
 
 	// waiters is accessed exclusively on the UI thread, keyed by window InstanceID.
 	waiters map[uint64]*windowWaiters
@@ -76,7 +78,16 @@ func Attach(app corebridge.AppHandle, opts ...Option) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		if detach != nil {
+			detach()
+		}
+		return s, nil
+	}
 	s.detachHook = detach
+	s.mu.Unlock()
 	return s, nil
 }
 
@@ -183,6 +194,7 @@ func (s *Server) OnAppClosing() {
 		} else if sess.closeFn != nil {
 			sess.closeFn()
 		}
+		sess.closeUI()
 	}
 }
 

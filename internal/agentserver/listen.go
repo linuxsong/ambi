@@ -3,8 +3,15 @@ package agentserver
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
+	"time"
+)
+
+const (
+	maxAcceptRetries   = 8
+	acceptRetryBackoff = 5 * time.Millisecond
 )
 
 // Start enables the Agent protocol according to spec:
@@ -17,13 +24,28 @@ func (s *Server) Start(spec string) error {
 	case spec == "":
 		return nil
 	case spec == "stdio":
-		s.Serve(os.Stdin, os.Stdout)
-		return nil
+		return s.startStdio()
 	case strings.HasPrefix(spec, "unix:"):
 		return s.listen(strings.TrimPrefix(spec, "unix:"))
 	default:
 		return fmt.Errorf("agentserver: AMBI_AGENT=%q: want stdio or unix:<path>", spec)
 	}
+}
+
+func (s *Server) startStdio() error {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return errors.New("agentserver: server closed")
+	}
+	if s.starting || s.transportStarted {
+		s.mu.Unlock()
+		return errors.New("agentserver: transport already started")
+	}
+	s.transportStarted = true
+	s.mu.Unlock()
+	s.Serve(os.Stdin, os.Stdout)
+	return nil
 }
 
 func (s *Server) listen(path string) error {
@@ -35,43 +57,66 @@ func (s *Server) listen(path string) error {
 		s.mu.Unlock()
 		return errors.New("agentserver: server closed")
 	}
-	if s.listener != nil {
+	if s.starting || s.transportStarted {
 		s.mu.Unlock()
-		return errors.New("agentserver: listener already started")
+		return errors.New("agentserver: transport already started")
 	}
+	s.starting = true
 	s.mu.Unlock()
 
 	ln, err := listenAgentSocket(path)
-	if err != nil {
-		return err
-	}
 
 	s.mu.Lock()
+	s.starting = false
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	if s.stopped {
 		s.mu.Unlock()
 		_ = ln.Close()
 		return errors.New("agentserver: server closed")
 	}
-	if s.listener != nil {
-		s.mu.Unlock()
-		_ = ln.Close()
-		return errors.New("agentserver: listener already started")
-	}
+	s.transportStarted = true
 	s.listener = ln
 	s.mu.Unlock()
 
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			if !agentPeerAllowed(c) {
-				_ = c.Close()
+	go s.acceptLoop(ln)
+	return nil
+}
+
+func (s *Server) isStopped() bool {
+	s.mu.Lock()
+	stopped := s.stopped
+	s.mu.Unlock()
+	return stopped
+}
+
+func (s *Server) acceptLoop(ln net.Listener) {
+	defer func() {
+		s.mu.Lock()
+		if s.listener == ln {
+			s.listener = nil
+		}
+		s.mu.Unlock()
+	}()
+	retries := 0
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && !s.isStopped() && retries < maxAcceptRetries {
+				retries++
+				time.Sleep(acceptRetryBackoff)
 				continue
 			}
-			s.ServeConn(c)
+			return
 		}
-	}()
-	return nil
+		retries = 0
+		if !agentPeerAllowed(c) {
+			_ = c.Close()
+			continue
+		}
+		s.ServeConn(c)
+	}
 }

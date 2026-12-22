@@ -22,7 +22,7 @@ type mockApp struct {
 	actions         []corebridge.AgentActionInfo
 	modalBlockerID  string
 	modalBlocked    bool
-	invokeAppFn     func(action string, rawArg []byte) corebridge.AgentExecResult
+	invokeAppFn     func(action string, rawArg []byte, decodeArg func([]byte, any) error) corebridge.AgentExecResult
 	windows         []*mockWindow
 	hook            corebridge.AgentHook
 	attachHookCalls int
@@ -194,12 +194,12 @@ func (a *mockApp) AgentAppModalBlocker() (string, bool) {
 	return a.modalBlockerID, a.modalBlocked
 }
 
-func (a *mockApp) AgentInvokeApp(action string, rawArg []byte) corebridge.AgentExecResult {
+func (a *mockApp) AgentInvokeApp(action string, rawArg []byte, decodeArg func([]byte, any) error) corebridge.AgentExecResult {
 	a.mu.Lock()
 	fn := a.invokeAppFn
 	a.mu.Unlock()
 	if fn != nil {
-		return fn(action, rawArg)
+		return fn(action, rawArg, decodeArg)
 	}
 	return corebridge.AgentExecResult{Executed: true}
 }

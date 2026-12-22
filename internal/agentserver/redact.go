@@ -99,6 +99,7 @@ func convertAgentNode(src *corebridge.AgentNodeSnapshot, redactPrivate, parentPr
 	}
 
 	inPrivate := parentPrivate || dst.Private
+	dst.Private = inPrivate
 	if redactPrivate {
 		if inPrivate {
 			dst.Label = ""
@@ -116,9 +117,12 @@ func convertAgentNode(src *corebridge.AgentNodeSnapshot, redactPrivate, parentPr
 	}
 
 	if src.Children != nil {
-		dst.Children = make([]*agent.Node, len(src.Children))
-		for i, child := range src.Children {
-			dst.Children[i] = convertAgentNode(child, redactPrivate, inPrivate)
+		dst.Children = make([]*agent.Node, 0, len(src.Children))
+		for _, child := range src.Children {
+			if child == nil {
+				continue
+			}
+			dst.Children = append(dst.Children, convertAgentNode(child, redactPrivate, inPrivate))
 		}
 	}
 	return dst

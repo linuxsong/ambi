@@ -96,6 +96,20 @@ func (sess *session) require(c uint8) *agent.Error {
 	return nil
 }
 
+func (sess *session) requireOn(w corebridge.AgentWindow, c, hiddenMax uint8) *agent.Error {
+	if e := sess.require(c); e != nil {
+		return e
+	}
+	info := w.Info()
+	if info.Hidden && c > hiddenMax {
+		return &agent.Error{
+			Code:    agent.ErrDenied,
+			Message: fmt.Sprintf("window %s is hidden: capability is limited to %s", info.ID, capName(hiddenMax)),
+		}
+	}
+	return nil
+}
+
 func (sess *session) windowList() []agent.WindowInfo {
 	raw := sess.server.runtime.AgentWindows()
 	out := make([]agent.WindowInfo, 0, len(raw))
@@ -143,6 +157,7 @@ func (sess *session) handle(req agent.Request) {
 			d := sess.drainTimeout
 			sess.drainTimeout = 0
 			sess.drainFn(d)
+			sess.closeUI()
 		}
 	}()
 	if req.Method != "hello" {
@@ -301,6 +316,10 @@ func (sess *session) handleWait(req agent.Request) {
 		sess.fail(req, agent.ErrNotFound, "no window")
 		return
 	}
+	if w.Info().InstanceID == 0 {
+		sess.fail(req, agent.ErrFailed, "invalid window instance id")
+		return
+	}
 	timeout := time.Duration(p.TimeoutMS) * time.Millisecond
 	if timeout <= 0 {
 		timeout = defaultActTimeout
@@ -334,6 +353,9 @@ func (sess *session) handleAct(req agent.Request) {
 	op := agentOperation{window: p.Window, target: p.Target, name: p.Op, rev: p.Rev, arg: p.Value}
 	sess.once(req, p.RequestID, op, func(w corebridge.AgentWindow) corebridge.AgentExecResult {
 		_, hiddenMax := sess.server.runtime.AgentCapabilities()
+		if e := sess.requireOn(w, corebridge.AgentCapInteract, hiddenMax); e != nil {
+			return corebridge.AgentExecResult{Err: &corebridge.AgentError{Code: e.Code, Message: e.Message}}
+		}
 		return w.Act(corebridge.AgentActRequest{
 			Rev:           p.Rev,
 			Target:        p.Target,
@@ -355,9 +377,15 @@ func (sess *session) handleInvoke(req agent.Request) {
 	op := agentOperation{window: p.Window, target: p.Target, name: p.Action, arg: p.Arg}
 	sess.once(req, p.RequestID, op, func(w corebridge.AgentWindow) corebridge.AgentExecResult {
 		_, hiddenMax := sess.server.runtime.AgentCapabilities()
+		if meta, ok := sess.server.runtime.AgentLookupAction(p.Action); ok {
+			if e := sess.requireOn(w, meta.Capability, hiddenMax); e != nil {
+				return corebridge.AgentExecResult{Err: &corebridge.AgentError{Code: e.Code, Message: e.Message}}
+			}
+		}
 		return w.Invoke(corebridge.AgentInvokeRequest{
 			Action:       p.Action,
 			Arg:          p.Arg,
+			DecodeArg:    json.Unmarshal,
 			Target:       p.Target,
 			GrantedCap:   sess.granted,
 			HiddenMaxCap: hiddenMax,
@@ -390,7 +418,7 @@ func (sess *session) invokeApp(p agent.InvokeParams) corebridge.AgentExecResult 
 			Message: "no window is open for target " + p.Target,
 		}}
 	}
-	return sess.server.runtime.AgentInvokeApp(p.Action, p.Arg)
+	return sess.server.runtime.AgentInvokeApp(p.Action, p.Arg, json.Unmarshal)
 }
 
 func actOKResponse(id int64, rev uint64) agent.Response {
@@ -475,7 +503,8 @@ func (sess *session) awaitExecSettlement(
 		}
 		st := w.WaitState()
 		// A failed build consumes a generation while keeping the prior presented frame.
-		if !st.Closed && st.Gen >= res.NextGen && (!st.HasPresented || st.PresentedGen < res.NextGen) {
+		// Check even if the window subsequently closed so failed commits never cache OK.
+		if st.Gen >= res.NextGen && (!st.HasPresented || st.PresentedGen < res.NextGen) {
 			record(agent.Response{ID: req.ID, Error: &agent.Error{
 				Code:    agent.ErrFailed,
 				Message: "the action may have run, but its frame failed to commit",

@@ -65,7 +65,6 @@ var (
 	procGetMessageTime                = user32.NewProc("GetMessageTime")
 	procGetMessageW                   = user32.NewProc("GetMessageW")
 	procGetMonitorInfoW               = user32.NewProc("GetMonitorInfoW")
-	procGetPointerInfo                = user32.NewProc("GetPointerInfo")
 	procGetPointerPenInfo             = user32.NewProc("GetPointerPenInfo")
 	procGetPointerTouchInfo           = user32.NewProc("GetPointerTouchInfo")
 	procGetPointerType                = user32.NewProc("GetPointerType")

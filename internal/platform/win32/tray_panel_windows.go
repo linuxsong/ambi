@@ -190,19 +190,28 @@ func (tp *trayPanel) HidePanel() {
 	if tp.closed || tp.hidden {
 		return
 	}
+	tp.cancelAllPointers(false)
+	if tp.closed || tp.hidden {
+		return
+	}
 	tp.hidden = true
 	tp.clearAccessibilityAnnouncements()
 	tp.frameRequested = false
 	tp.commitComposition()
-	if tp.closed {
+	if tp.closed || !tp.hidden {
 		return
 	}
 	call(procShowWindow, tp.hwnd, swHide)
-	if !tp.closed {
-		tp.p.enterUI()
-		tp.h.VisibilityChanged(false)
-		tp.p.leaveUI()
+	if tp.closed || !tp.hidden {
+		return
 	}
+	tp.cancelAllPointers(false)
+	if tp.closed || !tp.hidden {
+		return
+	}
+	tp.p.enterUI()
+	tp.h.VisibilityChanged(false)
+	tp.p.leaveUI()
 }
 
 // SetContentSize implements platform.TrayPanel.

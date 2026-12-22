@@ -21,7 +21,6 @@ var (
 func probePointerAPIs() bool {
 	pointerAPIsOnce.Do(func() {
 		pointerAPIsAvail = procGetPointerType.Find() == nil &&
-			procGetPointerInfo.Find() == nil &&
 			procGetPointerTouchInfo.Find() == nil &&
 			procGetPointerPenInfo.Find() == nil &&
 			procGetMessageExtraInfo.Find() == nil
@@ -29,20 +28,34 @@ func probePointerAPIs() bool {
 	return pointerAPIsAvail
 }
 
+func (w *window) pointerInputBlocked() bool {
+	return w.closed || w.hidden || w.modalBlocked
+}
+
 // suppressMouseMessage drops residual OS-synthesized client WM_MOUSE* events
 // originated by touch or pen input while WM_POINTER handling is active.
-// Non-client mouse messages are never suppressed because WM_NCPOINTER* is left
-// to DefWindowProc so overlay caption buttons and window dragging continue to
-// work under touch and pen input.
+// Non-client mouse messages and client move/up messages during an active
+// non-client capture are preserved so overlay title bars keep native drag,
+// resize, and caption buttons working under touch and pen input.
 func (w *window) suppressMouseMessage(m uint32) (uintptr, bool) {
 	if !probePointerAPIs() {
 		return 0, false
 	}
 	var ret uintptr
 	switch m {
-	case wmMouseMove, wmLButtonDown, wmLButtonUp, wmRButtonDown, wmRButtonUp, wmMButtonDown, wmMButtonUp:
+	case wmMouseMove, wmLButtonUp, wmRButtonUp, wmMButtonUp:
+		if w.ncCapture {
+			return 0, false
+		}
 		ret = 0
-	case wmXButtonDown, wmXButtonUp:
+	case wmLButtonDown, wmRButtonDown, wmMButtonDown:
+		ret = 0
+	case wmXButtonUp:
+		if w.ncCapture {
+			return 0, false
+		}
+		ret = 1
+	case wmXButtonDown:
 		ret = 1
 	default:
 		return 0, false
@@ -51,6 +64,13 @@ func (w *window) suppressMouseMessage(m uint32) (uintptr, bool) {
 		return 0, false
 	}
 	return ret, true
+}
+
+func shouldEarlyHandoffNCPointer(pt, m uint32) bool {
+	if pt == ptTouch {
+		return m == wmPointerUpdate || m == wmPointerUp || m == wmPointerLeave
+	}
+	return pt == ptPen && (m == wmPointerUp || m == wmPointerLeave)
 }
 
 // handlePointerMessage handles WM_POINTER* exclusively for PT_TOUCH and PT_PEN.
@@ -75,18 +95,95 @@ func (w *window) handlePointerMessage(m uint32, wParam, _ uintptr) (uintptr, boo
 	if !shouldHandlePointerType(pt) {
 		return 0, false
 	}
-	if w.modalBlocked {
+	if w.pointerInputBlocked() {
 		w.cancelPointerByOSID(osID, postedTime())
 		return 0, true
 	}
-	if m == wmPointerDown && !w.preparePointerDown() {
+	if pt == ptTouch && m == wmPointerEnter {
 		return 0, true
 	}
-	at := postedTime()
-	if pt == ptTouch {
-		return w.handleTouchPointer(m, osID, at)
+	if w.ncCapture && !w.pointers.hasActiveContact(osID) && shouldEarlyHandoffNCPointer(pt, m) {
+		var at time.Time
+		if w.pointers.hasActive(osID) {
+			at = postedTime()
+		}
+		return w.handoffNCPointer(osID, at)
 	}
-	return w.handlePenPointer(m, osID, at)
+	msgTime := uint32(call(procGetMessageTime))
+	at := postedTime()
+	mods := w.mods()
+	if pt == ptTouch {
+		return w.handleTouchPointerMessage(m, osID, msgTime, mods, at)
+	}
+	return w.handlePenPointerMessage(m, osID, msgTime, mods, at)
+}
+
+func (w *window) handleTouchPointerMessage(m, osID, msgTime uint32, mods platform.Modifiers, at time.Time) (uintptr, bool) {
+	var info pointerTouchInfo
+	if call(procGetPointerTouchInfo, uintptr(osID), uintptr(unsafe.Pointer(&info))) == 0 {
+		w.cancelPointerByOSID(osID, at)
+		return 0, true
+	}
+	pi := &info.pointerInfo
+	if m == wmPointerDown && !w.preparePointerDownTransition(osID, platform.PointerTouch, pi.pointerFlags, mods, at) {
+		return 0, true
+	}
+	in := w.pointerInput(m, pi.ptPixelLocation, msgTime, mods, at, m == wmPointerDown)
+	batch := w.pointers.handleTouch(&info, in)
+	w.dispatchPointerBatch(&batch)
+	return 0, true
+}
+
+func (w *window) handlePenPointerMessage(m, osID, msgTime uint32, mods platform.Modifiers, at time.Time) (uintptr, bool) {
+	var info pointerPenInfo
+	if call(procGetPointerPenInfo, uintptr(osID), uintptr(unsafe.Pointer(&info))) == 0 {
+		w.cancelPointerByOSID(osID, at)
+		return 0, true
+	}
+	pi := &info.pointerInfo
+	if w.ncCapture && !w.pointers.hasActiveContact(osID) && m == wmPointerUpdate && pi.pointerFlags&pointerFlagInContact != 0 {
+		return w.handoffNCPointer(osID, at)
+	}
+	if !w.preparePenTransition(m, osID, pi.pointerFlags, mods, at) {
+		return 0, true
+	}
+	needMetrics := m == wmPointerDown || (m == wmPointerUpdate && w.pointers.penUpdateNeedsClickMetrics(osID, pi.pointerFlags, info.penFlags))
+	in := w.pointerInput(m, pi.ptPixelLocation, msgTime, mods, at, needMetrics)
+	w.dispatchPenSteps(osID, &info, in)
+	return 0, true
+}
+
+func (w *window) preparePointerDownTransition(osID uint32, expectedType platform.PointerType, flags uint32, mods platform.Modifiers, at time.Time) bool {
+	if flags&pointerFlagCanceled != 0 {
+		w.cancelPointerByOSID(osID, at)
+		return false
+	}
+	if !w.preparePointerDown() {
+		return false
+	}
+	w.retireConflictingPointer(osID, expectedType, mods, at)
+	return !w.pointerInputBlocked() && !w.pointers.hasDownConflict(osID, expectedType)
+}
+
+func (w *window) preparePenTransition(m, osID, flags uint32, mods platform.Modifiers, at time.Time) bool {
+	if m == wmPointerDown {
+		return w.preparePointerDownTransition(osID, platform.PointerPen, flags, mods, at)
+	}
+	if (m == wmPointerEnter || m == wmPointerUpdate) && w.pointers.hasCrossTypeConflict(osID, platform.PointerPen) {
+		w.retireConflictingPointer(osID, platform.PointerPen, mods, at)
+		return !w.pointerInputBlocked() && !w.pointers.hasCrossTypeConflict(osID, platform.PointerPen)
+	}
+	return true
+}
+
+func (w *window) handoffNCPointer(osID uint32, at time.Time) (uintptr, bool) {
+	if w.pointers.hasActive(osID) {
+		w.cancelPointerByOSID(osID, at)
+		if w.closed || !w.ncCapture {
+			return 0, true
+		}
+	}
+	return 0, false
 }
 
 func (w *window) handlePointerCaptureChanged(osID uint32) (uintptr, bool) {
@@ -103,69 +200,61 @@ func (w *window) preparePointerDown() bool {
 		w.webFocused.returnWebFocus(0)
 	}
 	w.commitComposition()
-	return !w.closed && !w.hidden && !w.modalBlocked
+	return !w.pointerInputBlocked()
 }
 
-func (w *window) handleTouchPointer(m uint32, osID uint32, at time.Time) (uintptr, bool) {
-	var info pointerTouchInfo
-	if call(procGetPointerTouchInfo, uintptr(osID), uintptr(unsafe.Pointer(&info))) == 0 {
-		return w.handlePointerInfoFailure(osID, at)
-	}
-	in := w.pointerInput(m, info.pointerInfo.ptPixelLocation, at)
-	batch := w.pointers.handleTouch(&info, in)
+func (w *window) retireConflictingPointer(osID uint32, expectedType platform.PointerType, mods platform.Modifiers, at time.Time) {
+	batch := w.pointers.retireConflictingPointer(osID, expectedType, mods, at)
 	w.dispatchPointerBatch(&batch)
-	return 0, true
 }
 
-func (w *window) handlePenPointer(m uint32, osID uint32, at time.Time) (uintptr, bool) {
-	var info pointerPenInfo
-	if call(procGetPointerPenInfo, uintptr(osID), uintptr(unsafe.Pointer(&info))) == 0 {
-		return w.handlePointerInfoFailure(osID, at)
+func (w *window) pointerInput(m uint32, screenPt point, msgTime uint32, mods platform.Modifiers, at time.Time, needClickMetrics bool) win32PointerInput {
+	in := win32PointerInput{
+		msg:      m,
+		clientPt: w.clientPoint(screenPt),
+		scale:    w.scale(),
+		mods:     mods,
+		msgTime:  msgTime,
+		at:       at,
 	}
-	in := w.pointerInput(m, info.pointerInfo.ptPixelLocation, at)
-	batch := w.pointers.handlePen(&info, in)
-	w.dispatchPointerBatch(&batch)
-	return 0, true
-}
-
-func (w *window) handlePointerInfoFailure(osID uint32, at time.Time) (uintptr, bool) {
-	if w.pointers.hasActive(osID) {
-		w.cancelPointerByOSID(osID, at)
-		return 0, true
+	if needClickMetrics {
+		in.doubleClickMS = uint32(call(procGetDoubleClickTime))
+		in.slopX = systemMetric(smCXDoubleClk, w.dpi)
+		in.slopY = systemMetric(smCYDoubleClk, w.dpi)
 	}
-	return 0, false
-}
-
-func (w *window) pointerInput(m uint32, screenPt point, at time.Time) win32PointerInput {
-	return win32PointerInput{
-		msg:           m,
-		clientPt:      w.clientPoint(screenPt),
-		scale:         w.scale(),
-		mods:          w.mods(),
-		doubleClickMS: uint32(call(procGetDoubleClickTime)),
-		slopX:         systemMetric(smCXDoubleClk, w.dpi),
-		slopY:         systemMetric(smCYDoubleClk, w.dpi),
-		at:            at,
-	}
+	return in
 }
 
 func (w *window) cancelPointerByOSID(osID uint32, at time.Time) {
-	ev, ok := w.pointers.cancelByOSID(osID, w.mods(), at)
-	if !ok {
-		return
+	batch := w.pointers.cancelByOSID(osID, w.mods(), at)
+	w.dispatchPointerBatch(&batch)
+}
+
+func (w *window) dispatchPenSteps(osID uint32, info *pointerPenInfo, in win32PointerInput) {
+	for range 2 {
+		res := w.pointers.stepPen(info, in)
+		w.dispatchPointerBatch(&res.batch)
+		if !res.more || w.pointerInputBlocked() {
+			return
+		}
+		if _, ok := w.pointers.penStepIndex(osID, res.trackedID, res.expectedButtons); !ok {
+			return
+		}
 	}
-	w.p.enterUI()
-	w.h.Pointer(ev)
-	w.p.leaveUI()
 }
 
 func (w *window) dispatchPointerBatch(batch *win32PointerBatch) {
 	for i := range batch.n {
+		ev := batch.events[i]
 		if w.closed {
 			return
 		}
+		isTerminal := ev.Phase == platform.PointerCancel || ev.Phase == platform.PointerLeave
+		if !isTerminal && (w.hidden || w.modalBlocked) {
+			return
+		}
 		w.p.enterUI()
-		w.h.Pointer(batch.events[i])
+		w.h.Pointer(ev)
 		w.p.leaveUI()
 	}
 }
@@ -178,8 +267,8 @@ func (w *window) cancelAllPointers(closing bool) {
 	if len(w.pointers.entries) == 0 {
 		return
 	}
-	var buf [8]platform.PointerEvent
-	events := w.pointers.drainAll(buf[:0], w.mods(), time.Time{})
+	var buf [16]platform.PointerEvent
+	events := w.pointers.drainAll(buf[:0], w.mods())
 	for i := range events {
 		if !closing && w.closed {
 			return

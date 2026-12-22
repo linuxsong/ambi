@@ -93,6 +93,10 @@ const (
 const (
 	miWPSignature     uint32 = 0xff515700
 	miWPSignatureMask uint32 = 0xffffff00
+
+	// maxActivePointers bounds per-window concurrent touch and pen entries to
+	// guard against stuck or malformed digitizer streams.
+	maxActivePointers = 64
 )
 
 // pointerInfo matches Win32 POINTER_INFO (96 B on 64-bit, 88 B on 32-bit).
@@ -165,6 +169,10 @@ type win32PointerEntry struct {
 	downClicks [platform.PointerButtonCount]int
 }
 
+func (e *win32PointerEntry) isContact() bool {
+	return e.inContact || e.buttons != 0
+}
+
 // win32PointerState tracks active touch contacts and pen sessions for one
 // window. All transitions mutate state purely and return value events so
 // callers always finish state retirement before invoking reentrant handlers.
@@ -180,9 +188,53 @@ func (s *win32PointerState) hasActive(osID uint32) bool {
 	return s.indexByOSID(osID) >= 0
 }
 
+func (s *win32PointerState) hasActiveContact(osID uint32) bool {
+	idx := s.indexByOSID(osID)
+	return idx >= 0 && s.entries[idx].isContact()
+}
+
+func (s *win32PointerState) hasCrossTypeConflict(osID uint32, expectedType platform.PointerType) bool {
+	idx := s.indexByOSID(osID)
+	return idx >= 0 && s.entries[idx].typ != expectedType
+}
+
+func (s *win32PointerState) hasDownConflict(osID uint32, expectedType platform.PointerType) bool {
+	idx := s.indexByOSID(osID)
+	if idx < 0 {
+		return false
+	}
+	entry := &s.entries[idx]
+	if entry.typ != expectedType || expectedType == platform.PointerTouch {
+		return true
+	}
+	return entry.isContact()
+}
+
+//nolint:unparam // Returns the matched index alongside ok for callers inspecting step continuity.
+func (s *win32PointerState) penStepIndex(osID uint32, trackedID int, expectedButtons platform.PointerButtons) (int, bool) {
+	idx := s.indexByOSIDAndType(osID, platform.PointerPen)
+	if idx < 0 {
+		return -1, false
+	}
+	entry := &s.entries[idx]
+	if entry.pointerID != trackedID || entry.buttons != expectedButtons {
+		return -1, false
+	}
+	return idx, true
+}
+
 func (s *win32PointerState) indexByOSID(osID uint32) int {
 	for i := range s.entries {
 		if s.entries[i].osID == osID {
+			return i
+		}
+	}
+	return -1
+}
+
+func (s *win32PointerState) indexByOSIDAndType(osID uint32, typ platform.PointerType) int {
+	for i := range s.entries {
+		if s.entries[i].osID == osID && s.entries[i].typ == typ {
 			return i
 		}
 	}
@@ -196,6 +248,18 @@ func (s *win32PointerState) hasActiveType(typ platform.PointerType) bool {
 		}
 	}
 	return false
+}
+
+func (s *win32PointerState) penUpdateNeedsClickMetrics(osID, flags, penFlags uint32) bool {
+	if flags&pointerFlagCanceled != 0 {
+		return false
+	}
+	idx := s.indexByOSIDAndType(osID, platform.PointerPen)
+	if idx < 0 || !s.entries[idx].isContact() {
+		return false
+	}
+	newButtons := penButtonsFromFlags(flags, penFlags)
+	return newButtons&^s.entries[idx].buttons != 0
 }
 
 func (s *win32PointerState) allocID() int {
@@ -229,18 +293,55 @@ func (s *win32PointerState) removeAt(idx int) win32PointerEntry {
 	return entry
 }
 
+func (s *win32PointerState) resetClicksFor(typ platform.PointerType) {
+	if typ == platform.PointerTouch {
+		s.touchClicks.reset()
+	} else {
+		s.penClicks.reset()
+	}
+}
+
+// retireAt is the single retirement primitive for active entries: contacts
+// always emit [PointerCancel, PointerLeave], while hovering entries emit
+// [PointerLeave].
+func (s *win32PointerState) retireAt(idx int, mods platform.Modifiers, at time.Time) win32PointerBatch {
+	var out win32PointerBatch
+	old := s.removeAt(idx)
+	if old.isContact() {
+		s.resetClicksFor(old.typ)
+		out.add(cancelEventForEntry(old, mods, at))
+	}
+	out.add(leaveEventForEntry(old, mods, at))
+	return out
+}
+
+// retireConflictingPointer retires any existing entry sharing osID except a
+// hovering pen session reused by a subsequent pen down or hover update.
+func (s *win32PointerState) retireConflictingPointer(osID uint32, expectedType platform.PointerType, mods platform.Modifiers, at time.Time) win32PointerBatch {
+	idx := s.indexByOSID(osID)
+	if idx < 0 {
+		return win32PointerBatch{}
+	}
+	entry := &s.entries[idx]
+	if entry.typ == expectedType && expectedType == platform.PointerPen && !entry.isContact() {
+		return win32PointerBatch{}
+	}
+	return s.retireAt(idx, mods, at)
+}
+
 type win32PointerInput struct {
 	msg           uint32
 	clientPt      point
 	scale         float32
 	mods          platform.Modifiers
+	msgTime       uint32
 	doubleClickMS uint32
 	slopX, slopY  int32
 	at            time.Time
 }
 
 type win32PointerBatch struct {
-	events [3]platform.PointerEvent
+	events [2]platform.PointerEvent
 	n      int
 }
 
@@ -282,12 +383,15 @@ func (s *win32PointerState) touchDown(
 	x, y, cw, ch float32, in win32PointerInput, canceled bool,
 ) win32PointerBatch {
 	var out win32PointerBatch
-	if idx := s.indexByOSID(pi.pointerID); idx >= 0 {
-		old := s.removeAt(idx)
-		s.touchClicks.reset()
-		out.add(cancelEventForEntry(old, in.mods, in.at))
-	}
 	if canceled {
+		if idx := s.indexByOSIDAndType(pi.pointerID, platform.PointerTouch); idx >= 0 {
+			return s.retireAt(idx, in.mods, in.at)
+		}
+		return out
+	}
+	// Callers retire conflicting entries first via retireConflictingPointer so
+	// terminal events run before a new contact starts.
+	if s.hasDownConflict(pi.pointerID, platform.PointerTouch) || len(s.entries) >= maxActivePointers {
 		return out
 	}
 	primary := !s.touchPrimaryActive
@@ -298,13 +402,15 @@ func (s *win32PointerState) touchDown(
 	if primary {
 		clicks = s.touchClicks.press(
 			platform.PointerButtonPrimary,
-			pi.dwTime,
-			pi.ptPixelLocation.x,
-			pi.ptPixelLocation.y,
+			clickEventTime(pi.dwTime, in.msgTime),
+			in.clientPt.x,
+			in.clientPt.y,
 			in.doubleClickMS,
 			in.slopX,
 			in.slopY,
 		)
+	} else {
+		s.touchClicks.reset()
 	}
 	entry := win32PointerEntry{
 		osID:      pi.pointerID,
@@ -342,16 +448,12 @@ func (s *win32PointerState) touchUpdate(
 	x, y, cw, ch float32, in win32PointerInput, canceled bool,
 ) win32PointerBatch {
 	var out win32PointerBatch
-	idx := s.indexByOSID(pi.pointerID)
+	idx := s.indexByOSIDAndType(pi.pointerID, platform.PointerTouch)
 	if idx < 0 {
 		return out
 	}
 	if canceled {
-		entry := s.removeAt(idx)
-		s.touchClicks.reset()
-		out.add(cancelEventForEntry(entry, in.mods, in.at))
-		out.add(leaveEventForEntry(entry, in.mods, in.at))
-		return out
+		return s.retireAt(idx, in.mods, in.at)
 	}
 	entry := &s.entries[idx]
 	entry.lastX, entry.lastY = x, y
@@ -377,18 +479,16 @@ func (s *win32PointerState) touchUp(
 	osID uint32, x, y, cw, ch float32, in win32PointerInput, canceled bool,
 ) win32PointerBatch {
 	var out win32PointerBatch
-	idx := s.indexByOSID(osID)
+	idx := s.indexByOSIDAndType(osID, platform.PointerTouch)
 	if idx < 0 {
 		return out
 	}
+	if canceled {
+		s.entries[idx].lastX, s.entries[idx].lastY = x, y
+		return s.retireAt(idx, in.mods, in.at)
+	}
 	entry := s.removeAt(idx)
 	entry.lastX, entry.lastY = x, y
-	if canceled {
-		s.touchClicks.reset()
-		out.add(cancelEventForEntry(entry, in.mods, in.at))
-		out.add(leaveEventForEntry(entry, in.mods, in.at))
-		return out
-	}
 	out.add(platform.PointerEvent{
 		Phase:         platform.PointerUp,
 		Type:          platform.PointerTouch,
@@ -409,22 +509,23 @@ func (s *win32PointerState) touchUp(
 }
 
 func (s *win32PointerState) touchLeave(osID uint32, in win32PointerInput) win32PointerBatch {
-	var out win32PointerBatch
-	idx := s.indexByOSID(osID)
+	idx := s.indexByOSIDAndType(osID, platform.PointerTouch)
 	if idx < 0 {
-		return out
+		return win32PointerBatch{}
 	}
-	entry := s.removeAt(idx)
-	s.touchClicks.reset()
-	out.add(cancelEventForEntry(entry, in.mods, in.at))
-	out.add(leaveEventForEntry(entry, in.mods, in.at))
-	return out
+	return s.retireAt(idx, in.mods, in.at)
 }
 
-func (s *win32PointerState) handlePen(info *pointerPenInfo, in win32PointerInput) win32PointerBatch {
-	var out win32PointerBatch
+type penStepResult struct {
+	batch           win32PointerBatch
+	trackedID       int
+	expectedButtons platform.PointerButtons
+	more            bool
+}
+
+func (s *win32PointerState) stepPen(info *pointerPenInfo, in win32PointerInput) penStepResult {
 	if info == nil {
-		return out
+		return penStepResult{}
 	}
 	pi := &info.pointerInfo
 	x, y := logicalPoint(in.clientPt, in.scale)
@@ -433,26 +534,29 @@ func (s *win32PointerState) handlePen(info *pointerPenInfo, in win32PointerInput
 
 	switch in.msg {
 	case wmPointerEnter:
-		return s.penEnter(pi, x, y, axes, in, canceled)
+		return penStepResult{batch: s.penEnter(pi, x, y, axes, in, canceled)}
 	case wmPointerDown:
-		return s.penDown(pi, x, y, axes, in, canceled)
+		return s.penDownStep(pi, info.penFlags, x, y, axes, in, canceled)
 	case wmPointerUpdate:
-		return s.penUpdate(pi, x, y, axes, in, canceled)
+		return s.penUpdateStep(pi, info.penFlags, x, y, axes, in, canceled)
 	case wmPointerUp:
-		return s.penUp(pi, x, y, axes, in, canceled)
+		return s.penUpStep(pi, x, y, axes, in, canceled)
 	case wmPointerLeave:
-		return s.penLeave(pi.pointerID, in)
+		return penStepResult{batch: s.penLeave(pi.pointerID, in)}
 	default:
-		return out
+		return penStepResult{}
 	}
 }
 
 func (s *win32PointerState) ensurePenHover(pi *pointerInfo, x, y float32) int {
-	if idx := s.indexByOSID(pi.pointerID); idx >= 0 {
+	if idx := s.indexByOSIDAndType(pi.pointerID, platform.PointerPen); idx >= 0 {
 		s.entries[idx].lastX, s.entries[idx].lastY = x, y
 		return idx
 	}
-	primary := pi.pointerFlags&pointerFlagPrimary != 0 || !s.hasActiveType(platform.PointerPen)
+	if s.hasCrossTypeConflict(pi.pointerID, platform.PointerPen) || len(s.entries) >= maxActivePointers {
+		return -1
+	}
+	primary := !s.hasActiveType(platform.PointerPen)
 	s.entries = append(s.entries, win32PointerEntry{
 		osID:      pi.pointerID,
 		pointerID: s.allocID(),
@@ -475,204 +579,218 @@ func (s *win32PointerState) penEnter(
 		return out
 	}
 	idx := s.ensurePenHover(pi, x, y)
-	out.add(penMoveEvent(&s.entries[idx], x, y, axes, false, in))
+	if idx < 0 {
+		return out
+	}
+	out.add(penMoveEvent(&s.entries[idx], x, y, axes, s.entries[idx].isContact(), in))
 	return out
 }
 
-func (s *win32PointerState) penDown(
-	pi *pointerInfo, x, y float32, axes penAxes, in win32PointerInput, canceled bool,
-) win32PointerBatch {
-	var out win32PointerBatch
-	idx := s.indexByOSID(pi.pointerID)
-	if idx >= 0 && s.entries[idx].inContact {
-		old := s.removeAt(idx)
-		s.penClicks.reset()
-		out.add(cancelEventForEntry(old, in.mods, in.at))
-		idx = -1
-	}
+func (s *win32PointerState) penDownStep(
+	pi *pointerInfo, penFlags uint32,
+	x, y float32, axes penAxes, in win32PointerInput, canceled bool,
+) penStepResult {
+	var res penStepResult
+	idx := s.indexByOSIDAndType(pi.pointerID, platform.PointerPen)
 	if canceled {
 		if idx >= 0 {
-			old := s.removeAt(idx)
-			out.add(leaveEventForEntry(old, in.mods, in.at))
+			res.batch = s.retireAt(idx, in.mods, in.at)
 		}
-		return out
+		return res
 	}
 	if idx < 0 {
 		idx = s.ensurePenHover(pi, x, y)
+		if idx < 0 {
+			return res
+		}
 	}
-	newButtons := penButtonsFromFlags(pi.pointerFlags)
-	if newButtons == 0 {
-		newButtons = platform.PointerButtonsPrimary
-	}
-	btn := pickPenDownButton(pi.buttonChangeType, newButtons)
 	entry := &s.entries[idx]
+	target := penButtonsFromFlags(pi.pointerFlags, penFlags)
+	if target == 0 {
+		target = platform.PointerButtonsPrimary
+	}
+	pending := target &^ entry.buttons
+	if pending == 0 {
+		return res
+	}
+	btn := pickPenDownButton(pi.buttonChangeType, pending)
+	mask, _ := btn.Mask()
 	entry.inContact = true
-	entry.buttons = newButtons
+	entry.buttons |= mask
 	entry.lastX, entry.lastY = x, y
-	clicks := s.recordPenPress(btn, pi, in)
-	out.add(penButtonEvent(entry, platform.PointerDown, btn, newButtons, x, y, clicks, axes, true, in))
-	return out
+	clicks := s.recordPenPress(entry, btn, pi, in)
+	res.batch.add(penButtonEvent(entry, platform.PointerDown, btn, entry.buttons, x, y, clicks, axes, true, in))
+	res.trackedID = entry.pointerID
+	res.expectedButtons = entry.buttons
+	res.more = target&^entry.buttons != 0
+	return res
 }
 
-func (s *win32PointerState) penUpdate(
-	pi *pointerInfo, x, y float32, axes penAxes, in win32PointerInput, canceled bool,
-) win32PointerBatch {
-	var out win32PointerBatch
-	idx := s.indexByOSID(pi.pointerID)
+func (s *win32PointerState) penUpdateStep(
+	pi *pointerInfo, penFlags uint32,
+	x, y float32, axes penAxes, in win32PointerInput, canceled bool,
+) penStepResult {
+	var res penStepResult
+	idx := s.indexByOSIDAndType(pi.pointerID, platform.PointerPen)
 	if canceled {
-		return s.penLeave(pi.pointerID, in)
+		if idx >= 0 {
+			res.batch = s.retireAt(idx, in.mods, in.at)
+		}
+		return res
 	}
-	if idx < 0 {
-		idx = s.ensurePenHover(pi, x, y)
+	newButtons := penButtonsFromFlags(pi.pointerFlags, penFlags)
+	wantsContact := pi.pointerFlags&pointerFlagInContact != 0 || newButtons != 0
+
+	// Never synthesize PointerDown from a WM_POINTERUPDATE without a prior Down.
+	if idx < 0 || !s.entries[idx].isContact() {
+		if wantsContact {
+			return res
+		}
+		if idx < 0 {
+			idx = s.ensurePenHover(pi, x, y)
+			if idx < 0 {
+				return res
+			}
+		} else {
+			s.entries[idx].lastX, s.entries[idx].lastY = x, y
+		}
+		res.batch.add(penMoveEvent(&s.entries[idx], x, y, axes, false, in))
+		return res
 	}
+
 	entry := &s.entries[idx]
-	prevButtons := entry.buttons
-	newButtons := penButtonsFromFlags(pi.pointerFlags)
-	inContact := pi.pointerFlags&pointerFlagInContact != 0 || newButtons != 0
-	entry.inContact = inContact
-	entry.buttons = newButtons
 	entry.lastX, entry.lastY = x, y
-
-	if prevButtons == newButtons {
-		out.add(penMoveEvent(entry, x, y, axes, inContact, in))
-		return out
+	if entry.buttons == newButtons {
+		res.batch.add(penMoveEvent(entry, x, y, axes, entry.buttons != 0, in))
+		return res
 	}
-	s.emitPenButtonTransitions(&out, entry, prevButtons, newButtons, pi, x, y, axes, in)
-	return out
+
+	// Process newly pressed buttons before releases so transitions such as
+	// Primary -> Secondary keep implicit capture continuously held.
+	if toPress := newButtons &^ entry.buttons; toPress != 0 {
+		btn := pickPenDownButton(pi.buttonChangeType, toPress)
+		mask, _ := btn.Mask()
+		entry.buttons |= mask
+		entry.inContact = entry.buttons != 0
+		clicks := s.recordPenPress(entry, btn, pi, in)
+		res.batch.add(penButtonEvent(entry, platform.PointerDown, btn, entry.buttons, x, y, clicks, axes, entry.buttons != 0, in))
+	} else {
+		toRelease := entry.buttons &^ newButtons
+		btn := pickPenUpButton(pi.buttonChangeType, toRelease)
+		mask, _ := btn.Mask()
+		entry.buttons &^= mask
+		entry.inContact = entry.buttons != 0
+		btnIdx, _ := btn.Index()
+		clicks := entry.downClicks[btnIdx]
+		entry.downClicks[btnIdx] = 0
+		res.batch.add(penButtonEvent(entry, platform.PointerUp, btn, entry.buttons, x, y, clicks, axes, entry.buttons != 0, in))
+	}
+	res.trackedID = entry.pointerID
+	res.expectedButtons = entry.buttons
+	res.more = entry.buttons != newButtons
+	return res
 }
 
-func (s *win32PointerState) emitPenButtonTransitions(
-	out *win32PointerBatch, entry *win32PointerEntry,
-	prevButtons, newButtons platform.PointerButtons,
-	pi *pointerInfo, x, y float32, axes penAxes, in win32PointerInput,
-) {
-	buttons := [2]platform.PointerButton{platform.PointerButtonPrimary, platform.PointerButtonSecondary}
-	for _, b := range buttons {
-		mask, _ := b.Mask()
-		wasDown := prevButtons&mask != 0
-		isDown := newButtons&mask != 0
-		if wasDown == isDown {
-			continue
-		}
-		if isDown {
-			clicks := s.recordPenPress(b, pi, in)
-			out.add(penButtonEvent(entry, platform.PointerDown, b, newButtons, x, y, clicks, axes, true, in))
-			continue
-		}
-		idx, _ := b.Index()
-		clicks := entry.downClicks[idx]
-		entry.downClicks[idx] = 0
-		out.add(penButtonEvent(entry, platform.PointerUp, b, newButtons, x, y, clicks, axes, newButtons != 0, in))
-	}
-}
-
-func (s *win32PointerState) penUp(
+func (s *win32PointerState) penUpStep(
 	pi *pointerInfo, x, y float32, axes penAxes, in win32PointerInput, canceled bool,
-) win32PointerBatch {
-	var out win32PointerBatch
-	idx := s.indexByOSID(pi.pointerID)
+) penStepResult {
+	var res penStepResult
+	idx := s.indexByOSIDAndType(pi.pointerID, platform.PointerPen)
 	if idx < 0 {
-		return out
+		return res
+	}
+	if canceled {
+		s.entries[idx].lastX, s.entries[idx].lastY = x, y
+		res.batch = s.retireAt(idx, in.mods, in.at)
+		return res
 	}
 	inRange := pi.pointerFlags&pointerFlagInRange != 0
-	entry := s.entries[idx]
+	entry := &s.entries[idx]
 	entry.lastX, entry.lastY = x, y
-	if canceled || !inRange {
-		s.removeAt(idx)
-	} else {
-		s.entries[idx].inContact = false
-		s.entries[idx].buttons = platform.PointerButtonsNone
-		s.entries[idx].downClicks = [platform.PointerButtonCount]int{}
-		s.entries[idx].lastX, s.entries[idx].lastY = x, y
+	if !entry.isContact() {
+		if !inRange {
+			res.batch.add(leaveEventForEntry(s.removeAt(idx), in.mods, in.at))
+		}
+		return res
 	}
-	if canceled {
-		s.penClicks.reset()
-		out.add(cancelEventForEntry(entry, in.mods, in.at))
-		out.add(leaveEventForEntry(entry, in.mods, in.at))
-		return out
-	}
-	s.emitPenUpButtons(&out, &entry, pi.buttonChangeType, x, y, axes, in)
-	if !inRange {
-		out.add(leaveEventForEntry(entry, in.mods, in.at))
-	}
-	return out
-}
 
-func (s *win32PointerState) emitPenUpButtons(
-	out *win32PointerBatch, entry *win32PointerEntry,
-	change int32, x, y float32, axes penAxes, in win32PointerInput,
-) {
-	first, second := platform.PointerButtonPrimary, platform.PointerButtonSecondary
-	if change == pointerChangeSecondButtonUp {
-		first, second = second, first
-	}
 	rem := entry.buttons
 	if rem == 0 {
 		rem = platform.PointerButtonsPrimary
 	}
-	for _, b := range [2]platform.PointerButton{first, second} {
-		mask, _ := b.Mask()
-		if rem&mask == 0 {
-			continue
-		}
-		rem &^= mask
-		btnIdx, _ := b.Index()
-		out.add(penButtonEvent(entry, platform.PointerUp, b, rem, x, y, entry.downClicks[btnIdx], axes, false, in))
+	btn := pickPenUpButton(pi.buttonChangeType, rem)
+	mask, _ := btn.Mask()
+	nextRem := rem &^ mask
+	btnIdx, _ := btn.Index()
+	clicks := entry.downClicks[btnIdx]
+	entry.downClicks[btnIdx] = 0
+
+	if nextRem != 0 {
+		entry.buttons = nextRem
+		entry.inContact = true
+		res.batch.add(penButtonEvent(entry, platform.PointerUp, btn, nextRem, x, y, clicks, axes, false, in))
+		res.trackedID = entry.pointerID
+		res.expectedButtons = nextRem
+		res.more = true
+		return res
 	}
+
+	snapshot := *entry
+	if !inRange {
+		s.removeAt(idx)
+	} else {
+		entry.inContact = false
+		entry.buttons = platform.PointerButtonsNone
+		entry.downClicks = [platform.PointerButtonCount]int{}
+	}
+	res.batch.add(penButtonEvent(&snapshot, platform.PointerUp, btn, platform.PointerButtonsNone, x, y, clicks, axes, false, in))
+	if !inRange {
+		res.batch.add(leaveEventForEntry(snapshot, in.mods, in.at))
+	}
+	return res
 }
 
 func (s *win32PointerState) penLeave(osID uint32, in win32PointerInput) win32PointerBatch {
-	var out win32PointerBatch
-	idx := s.indexByOSID(osID)
+	idx := s.indexByOSIDAndType(osID, platform.PointerPen)
 	if idx < 0 {
-		return out
+		return win32PointerBatch{}
 	}
-	entry := s.removeAt(idx)
-	if entry.inContact || entry.buttons != 0 {
+	return s.retireAt(idx, in.mods, in.at)
+}
+
+func (s *win32PointerState) recordPenPress(entry *win32PointerEntry, b platform.PointerButton, pi *pointerInfo, in win32PointerInput) int {
+	if !entry.primary {
 		s.penClicks.reset()
-		out.add(cancelEventForEntry(entry, in.mods, in.at))
+		return 1
 	}
-	out.add(leaveEventForEntry(entry, in.mods, in.at))
-	return out
+	return s.penClicks.press(b, clickEventTime(pi.dwTime, in.msgTime), in.clientPt.x, in.clientPt.y, in.doubleClickMS, in.slopX, in.slopY)
 }
 
-func (s *win32PointerState) recordPenPress(b platform.PointerButton, pi *pointerInfo, in win32PointerInput) int {
-	return s.penClicks.press(b, pi.dwTime, pi.ptPixelLocation.x, pi.ptPixelLocation.y, in.doubleClickMS, in.slopX, in.slopY)
-}
-
-// cancelByOSID removes an active touch or pen entry after WM_POINTERCAPTURECHANGED
-// (or a failed info query) and returns its cancellation or leave event.
-func (s *win32PointerState) cancelByOSID(osID uint32, mods platform.Modifiers, at time.Time) (platform.PointerEvent, bool) {
+// cancelByOSID removes an active touch or pen entry after WM_POINTERCAPTURECHANGED,
+// modal blocking, or a failed info query and returns its terminal events.
+//
+//nolint:unparam // Windows callers in pointer_windows.go pass postedTime() when available.
+func (s *win32PointerState) cancelByOSID(osID uint32, mods platform.Modifiers, at time.Time) win32PointerBatch {
 	idx := s.indexByOSID(osID)
 	if idx < 0 {
-		return platform.PointerEvent{}, false
+		return win32PointerBatch{}
 	}
-	entry := s.removeAt(idx)
-	if entry.inContact || entry.buttons != 0 {
-		if entry.typ == platform.PointerTouch {
-			s.touchClicks.reset()
-		} else {
-			s.penClicks.reset()
-		}
-		return cancelEventForEntry(entry, mods, at), true
-	}
-	return leaveEventForEntry(entry, mods, at), true
+	return s.retireAt(idx, mods, at)
 }
 
 // drainAll retires every active touch and pen entry before any user callback
-// runs and appends their terminal PointerCancel (or PointerLeave for hovering
-// pens) events to dst.
-func (s *win32PointerState) drainAll(dst []platform.PointerEvent, mods platform.Modifiers, at time.Time) []platform.PointerEvent {
+// runs and appends their terminal events ([PointerCancel, PointerLeave] for
+// contacts, [PointerLeave] for hovering pens) to dst.
+func (s *win32PointerState) drainAll(dst []platform.PointerEvent, mods platform.Modifiers) []platform.PointerEvent {
 	if len(s.entries) == 0 {
 		return dst
 	}
 	for i := range s.entries {
 		entry := s.entries[i]
-		if entry.inContact || entry.buttons != 0 {
-			dst = append(dst, cancelEventForEntry(entry, mods, at))
-		} else {
-			dst = append(dst, leaveEventForEntry(entry, mods, at))
+		if entry.isContact() {
+			dst = append(dst, cancelEventForEntry(entry, mods, time.Time{}))
 		}
+		dst = append(dst, leaveEventForEntry(entry, mods, time.Time{}))
 	}
 	clear(s.entries)
 	s.entries = s.entries[:0]
@@ -721,12 +839,12 @@ func (a penAxes) pressureFor(active bool) float32 {
 	return defaultContactPressure
 }
 
-func penButtonsFromFlags(flags uint32) platform.PointerButtons {
+func penButtonsFromFlags(flags, penFlags uint32) platform.PointerButtons {
 	var buttons platform.PointerButtons
 	if flags&pointerFlagFirstButton != 0 {
 		buttons |= platform.PointerButtonsPrimary
 	}
-	if flags&pointerFlagSecondButton != 0 {
+	if flags&pointerFlagSecondButton != 0 || (flags&pointerFlagInContact != 0 && penFlags&penFlagBarrel != 0) {
 		buttons |= platform.PointerButtonsSecondary
 	}
 	if flags&pointerFlagInContact != 0 && buttons == 0 {
@@ -736,17 +854,36 @@ func penButtonsFromFlags(flags uint32) platform.PointerButtons {
 }
 
 func pickPenDownButton(change int32, buttons platform.PointerButtons) platform.PointerButton {
-	switch change {
-	case pointerChangeSecondButtonDown:
+	if change == pointerChangeSecondButtonDown && buttons.Has(platform.PointerButtonSecondary) {
 		return platform.PointerButtonSecondary
-	case pointerChangeFirstButtonDown:
-		return platform.PointerButtonPrimary
-	default:
-		if buttons.Has(platform.PointerButtonSecondary) && !buttons.Has(platform.PointerButtonPrimary) {
-			return platform.PointerButtonSecondary
-		}
+	}
+	if change == pointerChangeFirstButtonDown && buttons.Has(platform.PointerButtonPrimary) {
 		return platform.PointerButtonPrimary
 	}
+	if buttons.Has(platform.PointerButtonPrimary) {
+		return platform.PointerButtonPrimary
+	}
+	return platform.PointerButtonSecondary
+}
+
+func pickPenUpButton(change int32, buttons platform.PointerButtons) platform.PointerButton {
+	if change == pointerChangeSecondButtonUp && buttons.Has(platform.PointerButtonSecondary) {
+		return platform.PointerButtonSecondary
+	}
+	if change == pointerChangeFirstButtonUp && buttons.Has(platform.PointerButtonPrimary) {
+		return platform.PointerButtonPrimary
+	}
+	if buttons.Has(platform.PointerButtonPrimary) {
+		return platform.PointerButtonPrimary
+	}
+	return platform.PointerButtonSecondary
+}
+
+func clickEventTime(dwTime, msgTime uint32) uint32 {
+	if dwTime != 0 {
+		return dwTime
+	}
+	return msgTime
 }
 
 func penMoveEvent(entry *win32PointerEntry, x, y float32, axes penAxes, inContact bool, in win32PointerInput) platform.PointerEvent {

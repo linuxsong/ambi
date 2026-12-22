@@ -67,6 +67,7 @@ func (c *clickCounter) reset() { c.valid = false }
 
 type mouseCapture struct {
 	buttons    platform.PointerButtons
+	ncCapture  bool
 	downClicks [platform.PointerButtonCount]int
 	clicks     clickCounter
 }
@@ -78,7 +79,7 @@ func (c *mouseCapture) cancel(mods platform.Modifiers, send func(platform.Pointe
 	if c.buttons == 0 {
 		return
 	}
-	c.buttons, c.downClicks = 0, [platform.PointerButtonCount]int{}
+	c.buttons, c.ncCapture, c.downClicks = 0, false, [platform.PointerButtonCount]int{}
 	c.clicks.reset()
 	send(platform.PointerEvent{
 		Phase:   platform.PointerCancel,

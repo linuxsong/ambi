@@ -170,6 +170,23 @@ func testPenInfo(osID, flags, penFlags, penMask, pressure, rotation uint32, tilt
 	}
 }
 
+func drivePen(s *win32PointerState, info *pointerPenInfo, in win32PointerInput) []platform.PointerEvent {
+	var out []platform.PointerEvent
+	for range 2 {
+		res := s.stepPen(info, in)
+		for i := range res.batch.n {
+			out = append(out, res.batch.events[i])
+		}
+		if !res.more {
+			break
+		}
+		if _, ok := s.penStepIndex(info.pointerInfo.pointerID, res.trackedID, res.expectedButtons); !ok {
+			break
+		}
+	}
+	return out
+}
+
 func TestWin32MultiTouchPrimaryAndOSIDReuse(t *testing.T) {
 	var s win32PointerState
 	now := time.Unix(10, 0)
@@ -201,7 +218,7 @@ func TestWin32MultiTouchPrimaryAndOSIDReuse(t *testing.T) {
 		t.Fatalf("unexpected finger1 down: %+v", e1)
 	}
 
-	// Finger 2 down while finger 1 active: non-primary even if OS sets POINTER_FLAG_PRIMARY.
+	// Finger 2 down while finger 1 active: non-primary even if OS sets POINTER_FLAG_PRIMARY; resets touch click streak.
 	ti2 := testTouchInfo(11, pointerFlagInContact|pointerFlagPrimary, 1020, touchMaskPressure, 256, 300, 450, rect{})
 	b2 := s.handleTouch(&ti2, in(wmPointerDown, point{x: 300, y: 450}))
 	e2 := b2.events[0]
@@ -224,7 +241,7 @@ func TestWin32MultiTouchPrimaryAndOSIDReuse(t *testing.T) {
 		t.Fatalf("unexpected finger3 down after osID reuse: %+v", b3)
 	}
 
-	// Move finger 2 and finger 3 independently.
+	// Move finger 2 independently.
 	bm2 := s.handleTouch(&ti2, in(wmPointerUpdate, point{x: 330, y: 465}))
 	if bm2.n != 1 || bm2.events[0].Phase != platform.PointerMove || bm2.events[0].PointerID != e2.PointerID ||
 		bm2.events[0].X != 220 || bm2.events[0].Y != 310 {
@@ -235,10 +252,10 @@ func TestWin32MultiTouchPrimaryAndOSIDReuse(t *testing.T) {
 	s.handleTouch(&ti2, in(wmPointerUp, point{x: 330, y: 465}))
 	s.handleTouch(&ti3, in(wmPointerUp, point{x: 150, y: 300}))
 
-	// New batch: finger 4 becomes primary and double-click counter works across new osID.
+	// New batch: finger 4 becomes primary, and Clicks resets to 1 because multi-touch broke the double-click sequence.
 	ti4 := testTouchInfo(42, pointerFlagInContact, 1200, touchMaskNone, 0, 150, 300, rect{})
 	b4 := s.handleTouch(&ti4, in(wmPointerDown, point{x: 150, y: 300}))
-	if b4.n != 1 || !b4.events[0].Primary || b4.events[0].Clicks != 2 {
+	if b4.n != 1 || !b4.events[0].Primary || b4.events[0].Clicks != 1 {
 		t.Fatalf("unexpected new-batch finger4 down: %+v", b4)
 	}
 
@@ -251,18 +268,102 @@ func TestWin32MultiTouchPrimaryAndOSIDReuse(t *testing.T) {
 	}
 }
 
-func TestWin32TouchDuplicateOSIDDownCancelsOld(t *testing.T) {
+func TestWin32TouchSingleFingerMultiClickAndDwTimeFallback(t *testing.T) {
+	var s win32PointerState
+	in := func(msg uint32, msgTime uint32, pt point) win32PointerInput {
+		return win32PointerInput{
+			msg:           msg,
+			clientPt:      pt,
+			scale:         1,
+			msgTime:       msgTime,
+			doubleClickMS: 500,
+			slopX:         4,
+			slopY:         4,
+		}
+	}
+	for i, want := range []int{1, 2, 3} {
+		// dwTime == 0 falls back to msgTime; slop uses clientPt.
+		ti := testTouchInfo(uint32(10+i), pointerFlagInContact, 0, touchMaskNone, 0, 9999, 9999, rect{})
+		bd := s.handleTouch(&ti, in(wmPointerDown, uint32(1000+i*150), point{x: 50 + int32(i), y: 60}))
+		if bd.n != 1 || bd.events[0].Clicks != want {
+			t.Fatalf("tap %d clicks = %d, want %d (%+v)", i+1, bd.events[0].Clicks, want, bd)
+		}
+		bu := s.handleTouch(&ti, in(wmPointerUp, uint32(1050+i*150), point{x: 50 + int32(i), y: 60}))
+		if bu.n != 2 || bu.events[0].Clicks != want || bu.events[1].Phase != platform.PointerLeave {
+			t.Fatalf("tap %d up = %+v", i+1, bu)
+		}
+	}
+}
+
+func TestWin32TouchDuplicateOSIDDownRetiresOldThenStartsFresh(t *testing.T) {
 	var s win32PointerState
 	ti := testTouchInfo(7, pointerFlagInContact, 100, touchMaskNone, 0, 20, 40, rect{})
 	in := win32PointerInput{msg: wmPointerDown, clientPt: point{x: 20, y: 40}, scale: 2, doubleClickMS: 500, slopX: 4, slopY: 4}
 	first := s.handleTouch(&ti, in)
+	if blocked := s.handleTouch(&ti, in); blocked.n != 0 {
+		t.Fatalf("unretired duplicate down should be rejected, got %+v", blocked)
+	}
+	retired := s.retireConflictingPointer(7, platform.PointerTouch, platform.ModCtrl, time.Time{})
+	if retired.n != 2 || retired.events[0].Phase != platform.PointerCancel ||
+		retired.events[0].PointerID != first.events[0].PointerID ||
+		retired.events[1].Phase != platform.PointerLeave ||
+		retired.events[1].PointerID != first.events[0].PointerID {
+		t.Fatalf("retired = %+v, want [Cancel, Leave]", retired)
+	}
 	second := s.handleTouch(&ti, in)
-	if second.n != 2 || second.events[0].Phase != platform.PointerCancel ||
-		second.events[0].PointerID != first.events[0].PointerID ||
-		second.events[1].Phase != platform.PointerDown ||
-		second.events[1].PointerID == first.events[0].PointerID ||
-		!second.events[1].Primary {
-		t.Fatalf("expected cancel-then-down with fresh ID, got %+v", second)
+	if second.n != 1 || second.events[0].Phase != platform.PointerDown ||
+		second.events[0].PointerID == first.events[0].PointerID ||
+		!second.events[0].Primary {
+		t.Fatalf("expected fresh primary down after retirement, got %+v", second)
+	}
+}
+
+func TestWin32CrossTypeOSIDIsolation(t *testing.T) {
+	var s win32PointerState
+	in := func(msg uint32) win32PointerInput {
+		return win32PointerInput{msg: msg, clientPt: point{x: 10, y: 20}, scale: 1, doubleClickMS: 500}
+	}
+	ti := testTouchInfo(5, pointerFlagInContact, 100, touchMaskNone, 0, 10, 20, rect{})
+	bTouch := s.handleTouch(&ti, in(wmPointerDown))
+	if bTouch.n != 1 || !s.hasCrossTypeConflict(5, platform.PointerPen) || !s.hasDownConflict(5, platform.PointerPen) {
+		t.Fatalf("expected cross-type conflict for osID 5: %+v", bTouch)
+	}
+
+	// Out-of-order pen events with same osID must never read, mutate, or cancel the touch entry.
+	pen := testPenInfo(5, pointerFlagInRange, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 110)
+	if evs := drivePen(&s, &pen, in(wmPointerEnter)); len(evs) != 0 {
+		t.Fatalf("pen enter polluted touch entry: %+v", evs)
+	}
+	if evs := drivePen(&s, &pen, in(wmPointerUpdate)); len(evs) != 0 {
+		t.Fatalf("pen update polluted touch entry: %+v", evs)
+	}
+	if evs := drivePen(&s, &pen, in(wmPointerLeave)); len(evs) != 0 {
+		t.Fatalf("pen leave canceled touch entry: %+v", evs)
+	}
+	if !s.hasActiveContact(5) || s.indexByOSIDAndType(5, platform.PointerTouch) != 0 {
+		t.Fatal("touch entry was disturbed by cross-type pen messages")
+	}
+
+	// Explicit conflict retirement emits [Cancel, Leave] for touch before pen proceeds.
+	retired := s.retireConflictingPointer(5, platform.PointerPen, 0, time.Time{})
+	if retired.n != 2 || retired.events[0].Type != platform.PointerTouch ||
+		retired.events[0].Phase != platform.PointerCancel || retired.events[1].Phase != platform.PointerLeave {
+		t.Fatalf("retireConflictingPointer = %+v, want touch [Cancel, Leave]", retired)
+	}
+	penDown := testPenInfo(5, pointerFlagInRange|pointerFlagInContact|pointerFlagFirstButton, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeFirstButtonDown, 120)
+	evs := drivePen(&s, &penDown, in(wmPointerDown))
+	if len(evs) != 1 || evs[0].Type != platform.PointerPen || evs[0].PointerID == bTouch.events[0].PointerID {
+		t.Fatalf("expected fresh pen session after touch retirement, got %+v", evs)
+	}
+	// Out-of-order touch up/leave must not touch the pen entry.
+	if bu := s.handleTouch(&ti, in(wmPointerUp)); bu.n != 0 {
+		t.Fatalf("touch up polluted pen entry: %+v", bu)
+	}
+	if bl := s.handleTouch(&ti, in(wmPointerLeave)); bl.n != 0 {
+		t.Fatalf("touch leave polluted pen entry: %+v", bl)
+	}
+	if !s.hasActiveContact(5) || !s.hasCrossTypeConflict(5, platform.PointerTouch) {
+		t.Fatal("pen entry was removed by cross-type touch message")
 	}
 }
 
@@ -280,7 +381,7 @@ func TestWin32TouchCanceledFlagAndPointerIDWrap(t *testing.T) {
 	in.msg = wmPointerUpdate
 	bc := s.handleTouch(&ti, in)
 	if bc.n != 2 || bc.events[0].Phase != platform.PointerCancel || bc.events[1].Phase != platform.PointerLeave {
-		t.Fatalf("canceled update = %+v, want cancel + leave", bc)
+		t.Fatalf("canceled update = %+v, want [Cancel, Leave]", bc)
 	}
 }
 
@@ -300,137 +401,319 @@ func TestWin32PenHoverAxesButtonsAndEraser(t *testing.T) {
 
 	// Hover enter: Pressure == 0, Buttons == 0, tilt and twist populated.
 	enter := testPenInfo(5, pointerFlagInRange, penFlagNone, penMaskTiltX|penMaskTiltY|penMaskRotation|penMaskPressure, 768, 45, -30, 120, pointerChangeNone, 100)
-	be := s.handlePen(&enter, in(wmPointerEnter, point{x: 20, y: 40}, 0))
-	if be.n != 1 {
-		t.Fatalf("pen enter count = %d, want 1", be.n)
+	evs := drivePen(&s, &enter, in(wmPointerEnter, point{x: 20, y: 40}, 0))
+	if len(evs) != 1 {
+		t.Fatalf("pen enter count = %d, want 1", len(evs))
 	}
-	ep := be.events[0]
+	ep := evs[0]
 	if ep.Phase != platform.PointerMove || ep.Type != platform.PointerPen || !ep.Primary ||
 		ep.Buttons != 0 || ep.Pressure != 0 || ep.TiltX != -30 || ep.TiltY != 90 || ep.Twist != 45 ||
 		ep.X != 10 || ep.Y != 20 || ep.Eraser {
 		t.Fatalf("unexpected pen enter: %+v", ep)
 	}
 
+	// Barrel flag while hovering without POINTER_FLAG_SECONDBUTTON must not start a contact or emit Down(Secondary).
+	hoverBarrel := testPenInfo(5, pointerFlagInRange, penFlagBarrel, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 110)
+	if evs = drivePen(&s, &hoverBarrel, in(wmPointerUpdate, point{x: 22, y: 42}, 0)); len(evs) != 1 || evs[0].Phase != platform.PointerMove || evs[0].Buttons != 0 {
+		t.Fatalf("hover barrel should stay hover move: %+v", evs)
+	}
+
 	// Pen down with tip + pressure + eraser inverted flag: keeps same PointerID as hover session.
 	down := testPenInfo(5, pointerFlagInRange|pointerFlagInContact|pointerFlagFirstButton,
 		penFlagInverted|penFlagEraser, penMaskPressure|penMaskTiltX|penMaskTiltY|penMaskRotation,
 		512, 359, 15, -100, pointerChangeFirstButtonDown, 120)
-	bd := s.handlePen(&down, in(wmPointerDown, point{x: 24, y: 44}, platform.ModCtrl))
-	if bd.n != 1 {
-		t.Fatalf("pen down count = %d, want 1", bd.n)
+	evs = drivePen(&s, &down, in(wmPointerDown, point{x: 24, y: 44}, platform.ModCtrl))
+	if len(evs) != 1 {
+		t.Fatalf("pen down count = %d, want 1", len(evs))
 	}
-	ed := bd.events[0]
+	ed := evs[0]
 	if ed.Phase != platform.PointerDown || ed.PointerID != ep.PointerID || !ed.Eraser ||
 		ed.Button != platform.PointerButtonPrimary || ed.Buttons != platform.PointerButtonsPrimary ||
 		ed.Pressure != 0.5 || ed.TiltX != 15 || ed.TiltY != -90 || ed.Twist != 359 || ed.Mods != platform.ModCtrl {
 		t.Fatalf("unexpected pen down: %+v", ed)
 	}
 
-	// Press barrel button during contact: chorded independent PointerDown(Secondary).
-	barrelDown := testPenInfo(5, pointerFlagInRange|pointerFlagInContact|pointerFlagFirstButton|pointerFlagSecondButton,
-		penFlagBarrel, penMaskPressure, 768, 0, 0, 0, pointerChangeSecondButtonDown, 140)
-	bbd := s.handlePen(&barrelDown, in(wmPointerUpdate, point{x: 30, y: 50}, 0))
-	if bbd.n != 1 || bbd.events[0].Phase != platform.PointerDown ||
-		bbd.events[0].Button != platform.PointerButtonSecondary ||
-		bbd.events[0].Buttons != platform.PointerButtonsPrimary|platform.PointerButtonsSecondary ||
-		bbd.events[0].Pressure != 0.75 {
-		t.Fatalf("unexpected barrel down: %+v", bbd)
+	// Pressing PEN_FLAG_BARREL during contact (without POINTER_FLAG_SECONDBUTTON) emits independent PointerDown(Secondary).
+	barrelDown := testPenInfo(5, pointerFlagInRange|pointerFlagInContact|pointerFlagFirstButton,
+		penFlagBarrel, penMaskPressure, 768, 0, 0, 0, pointerChangeNone, 140)
+	if !s.penUpdateNeedsClickMetrics(5, barrelDown.pointerInfo.pointerFlags, barrelDown.penFlags) {
+		t.Fatal("expected penUpdateNeedsClickMetrics to be true for barrel press")
+	}
+	evs = drivePen(&s, &barrelDown, in(wmPointerUpdate, point{x: 30, y: 50}, 0))
+	if len(evs) != 1 || evs[0].Phase != platform.PointerDown ||
+		evs[0].Button != platform.PointerButtonSecondary ||
+		evs[0].Buttons != platform.PointerButtonsPrimary|platform.PointerButtonsSecondary ||
+		evs[0].Pressure != 0.75 {
+		t.Fatalf("unexpected barrel down: %+v", evs)
+	}
+
+	// Steady move does not request click metrics.
+	if s.penUpdateNeedsClickMetrics(5, barrelDown.pointerInfo.pointerFlags, barrelDown.penFlags) {
+		t.Fatal("steady contact move must not request click metrics")
 	}
 
 	// Release barrel button: chorded independent PointerUp(Secondary) with Primary still held.
 	barrelUp := testPenInfo(5, pointerFlagInRange|pointerFlagInContact|pointerFlagFirstButton,
 		penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeSecondButtonUp, 160)
-	bbu := s.handlePen(&barrelUp, in(wmPointerUpdate, point{x: 32, y: 52}, 0))
-	if bbu.n != 1 || bbu.events[0].Phase != platform.PointerUp ||
-		bbu.events[0].Button != platform.PointerButtonSecondary ||
-		bbu.events[0].Buttons != platform.PointerButtonsPrimary ||
-		bbu.events[0].Pressure != 0.5 { // no pressure mask while Primary still held -> 0.5 fallback
-		t.Fatalf("unexpected barrel up: %+v", bbu)
+	evs = drivePen(&s, &barrelUp, in(wmPointerUpdate, point{x: 32, y: 52}, 0))
+	if len(evs) != 1 || evs[0].Phase != platform.PointerUp ||
+		evs[0].Button != platform.PointerButtonSecondary ||
+		evs[0].Buttons != platform.PointerButtonsPrimary ||
+		evs[0].Pressure != 0.5 {
+		t.Fatalf("unexpected barrel up: %+v", evs)
+	}
+
+	// Primary -> Secondary swap in one update emits Down(Secondary) before Up(Primary) so capture stays held.
+	swap := testPenInfo(5, pointerFlagInRange|pointerFlagInContact|pointerFlagSecondButton,
+		penFlagBarrel, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 170)
+	evs = drivePen(&s, &swap, in(wmPointerUpdate, point{x: 33, y: 53}, 0))
+	if len(evs) != 2 ||
+		evs[0].Phase != platform.PointerDown || evs[0].Button != platform.PointerButtonSecondary ||
+		evs[0].Buttons != platform.PointerButtonsPrimary|platform.PointerButtonsSecondary ||
+		evs[1].Phase != platform.PointerUp || evs[1].Button != platform.PointerButtonPrimary ||
+		evs[1].Buttons != platform.PointerButtonsSecondary {
+		t.Fatalf("unexpected Primary->Secondary transition: %+v", evs)
 	}
 
 	// Lift pen tip while remaining in range: stays alive in hover state (no PointerLeave).
-	upInRange := testPenInfo(5, pointerFlagInRange, penFlagNone, penMaskPressure, 500, 0, 0, 0, pointerChangeFirstButtonUp, 180)
-	bu := s.handlePen(&upInRange, in(wmPointerUp, point{x: 34, y: 54}, 0))
-	if bu.n != 1 || bu.events[0].Phase != platform.PointerUp || bu.events[0].Buttons != 0 || bu.events[0].Pressure != 0 {
-		t.Fatalf("unexpected pen up in range: %+v", bu)
+	upInRange := testPenInfo(5, pointerFlagInRange, penFlagNone, penMaskPressure, 500, 0, 0, 0, pointerChangeSecondButtonUp, 180)
+	evs = drivePen(&s, &upInRange, in(wmPointerUp, point{x: 34, y: 54}, 0))
+	if len(evs) != 1 || evs[0].Phase != platform.PointerUp || evs[0].Button != platform.PointerButtonSecondary ||
+		evs[0].Buttons != 0 || evs[0].Pressure != 0 {
+		t.Fatalf("unexpected pen up in range: %+v", evs)
 	}
 
 	// Hover move still carries same PointerID, zero buttons and zero pressure.
 	hover := testPenInfo(5, pointerFlagInRange, penFlagNone, penMaskPressure, 999, 0, 0, 0, pointerChangeNone, 200)
-	bh := s.handlePen(&hover, in(wmPointerUpdate, point{x: 40, y: 60}, 0))
-	if bh.n != 1 || bh.events[0].Phase != platform.PointerMove || bh.events[0].PointerID != ep.PointerID ||
-		bh.events[0].Buttons != 0 || bh.events[0].Pressure != 0 {
-		t.Fatalf("unexpected pen hover after up: %+v", bh)
+	evs = drivePen(&s, &hover, in(wmPointerUpdate, point{x: 40, y: 60}, 0))
+	if len(evs) != 1 || evs[0].Phase != platform.PointerMove || evs[0].PointerID != ep.PointerID ||
+		evs[0].Buttons != 0 || evs[0].Pressure != 0 {
+		t.Fatalf("unexpected pen hover after up: %+v", evs)
 	}
 
 	// Leave removes pen entry and emits PointerLeave.
-	bl := s.handlePen(&hover, in(wmPointerLeave, point{x: 40, y: 60}, 0))
-	if bl.n != 1 || bl.events[0].Phase != platform.PointerLeave || bl.events[0].PointerID != ep.PointerID ||
+	evs = drivePen(&s, &hover, in(wmPointerLeave, point{x: 40, y: 60}, 0))
+	if len(evs) != 1 || evs[0].Phase != platform.PointerLeave || evs[0].PointerID != ep.PointerID ||
 		s.hasActive(5) {
-		t.Fatalf("unexpected pen leave: %+v active=%v", bl, s.hasActive(5))
+		t.Fatalf("unexpected pen leave: %+v active=%v", evs, s.hasActive(5))
 	}
 }
 
-func TestWin32PenNoPressureFallbackAndCancelOnLeave(t *testing.T) {
+func TestWin32PenNeverSynthesizesDownAndDualPenPrimary(t *testing.T) {
 	var s win32PointerState
-	in := win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 10}, scale: 1, doubleClickMS: 500}
-	down := testPenInfo(9, pointerFlagInContact|pointerFlagSecondButton, penFlagBarrel, penMaskNone, 0, 0, 0, 0, pointerChangeSecondButtonDown, 100)
-	bd := s.handlePen(&down, in)
-	if bd.n != 1 || bd.events[0].Button != platform.PointerButtonSecondary || bd.events[0].Pressure != 0.5 {
-		t.Fatalf("unexpected barrel-only down: %+v", bd)
+	in := func(msg uint32) win32PointerInput {
+		return win32PointerInput{msg: msg, clientPt: point{x: 10, y: 10}, scale: 1, doubleClickMS: 500}
 	}
-	in.msg = wmPointerLeave
-	bl := s.handlePen(&down, in)
-	if bl.n != 2 || bl.events[0].Phase != platform.PointerCancel || bl.events[1].Phase != platform.PointerLeave ||
-		s.hasActive(9) {
-		t.Fatalf("leave while in contact should cancel then leave: %+v", bl)
+
+	// Untracked pen update with InContact must be ignored.
+	untracked := testPenInfo(1, pointerFlagInRange|pointerFlagInContact|pointerFlagFirstButton, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 100)
+	if evs := drivePen(&s, &untracked, in(wmPointerUpdate)); len(evs) != 0 || s.hasActive(1) {
+		t.Fatalf("untracked in-contact pen update synthesized %+v", evs)
+	}
+
+	// Hovering pen update with InContact must also be ignored without prior Down.
+	hover := testPenInfo(2, pointerFlagInRange, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 110)
+	drivePen(&s, &hover, in(wmPointerEnter))
+	contactUpdate := testPenInfo(2, pointerFlagInRange|pointerFlagInContact|pointerFlagFirstButton, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 120)
+	if evs := drivePen(&s, &contactUpdate, in(wmPointerUpdate)); len(evs) != 0 || s.hasActiveContact(2) {
+		t.Fatalf("hovering in-contact pen update synthesized %+v", evs)
+	}
+
+	// Stray WM_POINTERUP while hovering in-range does not emit Up or Cancel; out-of-range emits Leave only.
+	if evs := drivePen(&s, &hover, in(wmPointerUp)); len(evs) != 0 || !s.hasActive(2) {
+		t.Fatalf("stray in-range hover up = %+v active=%v", evs, s.hasActive(2))
+	}
+	outOfRange := testPenInfo(2, 0, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeFirstButtonUp, 130)
+	if evs := drivePen(&s, &outOfRange, in(wmPointerUp)); len(evs) != 1 || evs[0].Phase != platform.PointerLeave || s.hasActive(2) {
+		t.Fatalf("stray out-of-range hover up = %+v active=%v", evs, s.hasActive(2))
+	}
+
+	// Dual pens: second pen is non-primary even if OS sets POINTER_FLAG_PRIMARY, and resets penClicks.
+	p1 := testPenInfo(3, pointerFlagInContact|pointerFlagFirstButton|pointerFlagPrimary, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeFirstButtonDown, 200)
+	p2 := testPenInfo(4, pointerFlagInContact|pointerFlagFirstButton|pointerFlagPrimary, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeFirstButtonDown, 220)
+	evs1 := drivePen(&s, &p1, in(wmPointerDown))
+	evs2 := drivePen(&s, &p2, in(wmPointerDown))
+	if len(evs1) != 1 || !evs1[0].Primary || len(evs2) != 1 || evs2[0].Primary || evs2[0].Clicks != 1 {
+		t.Fatalf("dual pen primary mismatch: p1=%+v p2=%+v", evs1, evs2)
 	}
 }
 
-func TestWin32PointerCaptureChangedAndDrainAllReentrancy(t *testing.T) {
+func TestWin32PenChordedDownAndUpSteps(t *testing.T) {
+	var s win32PointerState
+	in := func(msg uint32) win32PointerInput {
+		return win32PointerInput{msg: msg, clientPt: point{x: 10, y: 10}, scale: 1, doubleClickMS: 500}
+	}
+	// Dual-button Down advances in two atomic steps respecting change hint only when present.
+	down := testPenInfo(9, pointerFlagInRange|pointerFlagInContact|pointerFlagFirstButton|pointerFlagSecondButton,
+		penFlagBarrel, penMaskNone, 0, 0, 0, 0, pointerChangeSecondButtonDown, 100)
+	evs := drivePen(&s, &down, in(wmPointerDown))
+	if len(evs) != 2 ||
+		evs[0].Phase != platform.PointerDown || evs[0].Button != platform.PointerButtonSecondary || evs[0].Buttons != platform.PointerButtonsSecondary ||
+		evs[1].Phase != platform.PointerDown || evs[1].Button != platform.PointerButtonPrimary || evs[1].Buttons != platform.PointerButtonsPrimary|platform.PointerButtonsSecondary {
+		t.Fatalf("chorded pen down = %+v", evs)
+	}
+
+	// Simulate interruption between step 1 and step 2 of Up: entry stays tracked with remaining button.
+	up := testPenInfo(9, 0, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeSecondButtonUp, 120)
+	step1 := s.stepPen(&up, in(wmPointerUp))
+	if !step1.more || step1.batch.n != 1 || step1.batch.events[0].Button != platform.PointerButtonSecondary ||
+		step1.batch.events[0].Buttons != platform.PointerButtonsPrimary || !s.hasActiveContact(9) {
+		t.Fatalf("unexpected pen up step1: %+v active=%v", step1, s.hasActiveContact(9))
+	}
+	// Canceling between steps breaks the second step cleanly via penStepIndex.
+	if cancelled := s.cancelByOSID(9, 0, time.Time{}); cancelled.n != 2 || cancelled.events[0].Phase != platform.PointerCancel || cancelled.events[1].Phase != platform.PointerLeave {
+		t.Fatalf("mid-step cancel = %+v", cancelled)
+	}
+	if _, ok := s.penStepIndex(9, step1.trackedID, step1.expectedButtons); ok {
+		t.Fatal("penStepIndex should fail after mid-step cancellation")
+	}
+
+	// Full out-of-range chorded Up releases both buttons and emits trailing Leave.
+	drivePen(&s, &down, in(wmPointerDown))
+	evs = drivePen(&s, &up, in(wmPointerUp))
+	if len(evs) != 3 ||
+		evs[0].Phase != platform.PointerUp || evs[0].Button != platform.PointerButtonSecondary ||
+		evs[1].Phase != platform.PointerUp || evs[1].Button != platform.PointerButtonPrimary ||
+		evs[2].Phase != platform.PointerLeave {
+		t.Fatalf("chorded pen up out-of-range = %+v", evs)
+	}
+}
+
+func TestWin32PointerCaptureChangedAndDrainAllBuffers(t *testing.T) {
 	var s win32PointerState
 	for osID := uint32(1); osID <= 3; osID++ {
 		ti := testTouchInfo(osID, pointerFlagInContact, 100, touchMaskNone, 0, int32(osID*10), 20, rect{})
 		s.handleTouch(&ti, win32PointerInput{msg: wmPointerDown, clientPt: point{x: int32(osID * 10), y: 20}, scale: 1})
 	}
-	// Single-point capture changed cancels only osID 2.
-	ev, ok := s.cancelByOSID(2, platform.ModAlt, time.Time{})
-	if !ok || ev.Phase != platform.PointerCancel || ev.Mods != platform.ModAlt || s.hasActive(2) || len(s.entries) != 2 {
-		t.Fatalf("cancelByOSID(2) = (%+v, %v), remaining=%d", ev, ok, len(s.entries))
+	// Single-point capture changed emits [Cancel, Leave] only for osID 2.
+	cancelAt := time.Unix(10, 0)
+	cb := s.cancelByOSID(2, platform.ModAlt, cancelAt)
+	if cb.n != 2 || cb.events[0].Phase != platform.PointerCancel || cb.events[1].Phase != platform.PointerLeave ||
+		cb.events[0].Mods != platform.ModAlt || !cb.events[0].Time.Equal(cancelAt) || s.hasActive(2) || len(s.entries) != 2 {
+		t.Fatalf("cancelByOSID(2) = %+v remaining=%d", cb, len(s.entries))
 	}
-	if _, ok := s.cancelByOSID(2, 0, time.Time{}); ok {
-		t.Fatal("duplicate cancelByOSID(2) should be ignored")
-	}
-
-	// Drain all remaining points before invoking any handler so reentrant close/modal calls cannot double-cancel.
-	var buf [8]platform.PointerEvent
-	drained := s.drainAll(buf[:0], platform.ModCtrl, time.Time{})
-	if len(drained) != 2 || len(s.entries) != 0 {
-		t.Fatalf("drained=%d remaining=%d, want 2 and 0", len(drained), len(s.entries))
-	}
-	for _, e := range drained {
-		if e.Phase != platform.PointerCancel || e.Buttons != 0 || e.Mods != platform.ModCtrl {
-			t.Fatalf("unexpected drained event: %+v", e)
-		}
-		if again := s.drainAll(nil, 0, time.Time{}); len(again) != 0 {
-			t.Fatalf("reentrant drainAll emitted duplicates: %+v", again)
-		}
+	if dup := s.cancelByOSID(2, 0, time.Time{}); dup.n != 0 {
+		t.Fatalf("duplicate cancelByOSID(2) emitted %+v", dup)
 	}
 
-	// Drain more than the 8-element stack buffer to verify slice growth cleanly.
-	for osID := uint32(1); osID <= 10; osID++ {
+	// Capture changed on a hovering pen emits [Leave] only.
+	penHover := testPenInfo(50, pointerFlagInRange, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 120)
+	drivePen(&s, &penHover, win32PointerInput{msg: wmPointerEnter, clientPt: point{x: 5, y: 5}, scale: 1})
+	hb := s.cancelByOSID(50, 0, time.Time{})
+	if hb.n != 1 || hb.events[0].Phase != platform.PointerLeave {
+		t.Fatalf("hovering pen capture changed = %+v, want [Leave]", hb)
+	}
+
+	// Drain all remaining entries before callbacks so reentrant close/modal calls cannot double-cancel.
+	var buf [16]platform.PointerEvent
+	drained := s.drainAll(buf[:0], platform.ModCtrl)
+	if len(drained) != 4 || len(s.entries) != 0 {
+		t.Fatalf("drained=%d remaining=%d, want 4 ([Cancel,Leave]*2) and 0", len(drained), len(s.entries))
+	}
+	if drained[0].Phase != platform.PointerCancel || drained[1].Phase != platform.PointerLeave ||
+		drained[2].Phase != platform.PointerCancel || drained[3].Phase != platform.PointerLeave {
+		t.Fatalf("unexpected drained sequence: %+v", drained)
+	}
+	if again := s.drainAll(nil, 0); len(again) != 0 {
+		t.Fatalf("reentrant drainAll emitted duplicates: %+v", again)
+	}
+
+	// Exact 16-event stack buffer boundary: 8 active touches -> 16 terminal events, 0 heap allocations.
+	for osID := uint32(1); osID <= 8; osID++ {
+		ti := testTouchInfo(osID, pointerFlagInContact, 200, touchMaskNone, 0, int32(osID), 1, rect{})
+		s.handleTouch(&ti, win32PointerInput{msg: wmPointerDown, clientPt: point{x: int32(osID), y: 1}, scale: 1})
+	}
+	drained = s.drainAll(buf[:0], 0)
+	if len(drained) != 16 {
+		t.Fatalf("8-touch drain emitted %d events, want 16", len(drained))
+	}
+
+	// Overflow boundary: 8 active touches + 1 hovering pen -> 17 events (> 16 stack buf, grows on heap).
+	for osID := uint32(1); osID <= 8; osID++ {
 		ti := testTouchInfo(osID, pointerFlagInContact, 200, touchMaskNone, 0, int32(osID), 1, rect{})
 		s.handleTouch(&ti, win32PointerInput{msg: wmPointerDown, clientPt: point{x: int32(osID), y: 1}, scale: 1})
 	}
 	pen := testPenInfo(99, pointerFlagInRange, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 210)
-	s.handlePen(&pen, win32PointerInput{msg: wmPointerEnter, clientPt: point{x: 5, y: 5}, scale: 1})
-
-	drained = s.drainAll(buf[:0], 0, time.Time{})
-	if len(drained) != 11 {
-		t.Fatalf("drained %d events, want 11 (10 touches + 1 hovering pen)", len(drained))
+	drivePen(&s, &pen, win32PointerInput{msg: wmPointerEnter, clientPt: point{x: 5, y: 5}, scale: 1})
+	drained = s.drainAll(buf[:0], 0)
+	if len(drained) != 17 || drained[16].Type != platform.PointerPen || drained[16].Phase != platform.PointerLeave {
+		t.Fatalf("17-event overflow drain = len %d last %+v", len(drained), drained[len(drained)-1])
 	}
-	if drained[10].Type != platform.PointerPen || drained[10].Phase != platform.PointerLeave {
-		t.Fatalf("hovering pen drain event = %+v, want PointerLeave", drained[10])
+}
+
+func TestWin32PointerCapacityLimitAndHoverReuse(t *testing.T) {
+	var s win32PointerState
+	in := func(msg uint32) win32PointerInput {
+		return win32PointerInput{msg: msg, clientPt: point{x: 10, y: 20}, scale: 1, doubleClickMS: 500}
+	}
+	// Fill to 63 touches + 1 hovering pen == maxActivePointers (64).
+	for osID := uint32(1); osID <= maxActivePointers-1; osID++ {
+		ti := testTouchInfo(osID, pointerFlagInContact, 100, touchMaskNone, 0, int32(osID), 1, rect{})
+		if b := s.handleTouch(&ti, in(wmPointerDown)); b.n != 1 {
+			t.Fatalf("touch %d rejected unexpectedly", osID)
+		}
+	}
+	penHover := testPenInfo(500, pointerFlagInRange, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 120)
+	if evs := drivePen(&s, &penHover, in(wmPointerEnter)); len(evs) != 1 {
+		t.Fatalf("64th hovering pen rejected: %+v", evs)
+	}
+	if len(s.entries) != maxActivePointers {
+		t.Fatalf("len(entries) = %d, want %d", len(s.entries), maxActivePointers)
+	}
+
+	// 65th new touch and new pen are dropped without mutating nextID or entries.
+	savedNextID := s.nextID
+	extraTouch := testTouchInfo(900, pointerFlagInContact, 130, touchMaskNone, 0, 1, 1, rect{})
+	if b := s.handleTouch(&extraTouch, in(wmPointerDown)); b.n != 0 {
+		t.Fatalf("65th touch accepted: %+v", b)
+	}
+	extraPen := testPenInfo(901, pointerFlagInRange, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 140)
+	if evs := drivePen(&s, &extraPen, in(wmPointerEnter)); len(evs) != 0 {
+		t.Fatalf("65th pen accepted: %+v", evs)
+	}
+	if s.nextID != savedNextID || len(s.entries) != maxActivePointers {
+		t.Fatalf("capacity rejection mutated state: nextID=%d (want %d) len=%d", s.nextID, savedNextID, len(s.entries))
+	}
+
+	// Existing hovering pen can still transition to Down at capacity.
+	penDown := testPenInfo(500, pointerFlagInRange|pointerFlagInContact|pointerFlagFirstButton, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeFirstButtonDown, 150)
+	if evs := drivePen(&s, &penDown, in(wmPointerDown)); len(evs) != 1 || evs[0].Phase != platform.PointerDown {
+		t.Fatalf("existing hovering pen down failed at capacity: %+v", evs)
+	}
+
+	// After retiring one entry, a new touch is accepted again.
+	s.cancelByOSID(1, 0, time.Time{})
+	if b := s.handleTouch(&extraTouch, in(wmPointerDown)); b.n != 1 {
+		t.Fatalf("touch after release rejected: %+v", b)
+	}
+}
+
+func TestWin32PointerSteadyAllocZero(t *testing.T) {
+	var s win32PointerState
+	ti := testTouchInfo(1, pointerFlagInContact, 100, touchMaskPressure|touchMaskContactArea, 512, 10, 20, rect{left: 0, top: 0, right: 20, bottom: 20})
+	s.handleTouch(&ti, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 20}, scale: 1})
+	touchMove := win32PointerInput{msg: wmPointerUpdate, clientPt: point{x: 12, y: 22}, scale: 1}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = s.handleTouch(&ti, touchMove)
+	}); allocs != 0 {
+		t.Fatalf("steady touch update allocated %v times", allocs)
+	}
+
+	pen := testPenInfo(2, pointerFlagInRange|pointerFlagInContact|pointerFlagFirstButton, penFlagNone, penMaskPressure|penMaskTiltX|penMaskTiltY|penMaskRotation, 512, 90, 10, -10, pointerChangeFirstButtonDown, 120)
+	_ = s.stepPen(&pen, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 20}, scale: 1})
+	penMove := win32PointerInput{msg: wmPointerUpdate, clientPt: point{x: 14, y: 24}, scale: 1}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = s.stepPen(&pen, penMove)
+	}); allocs != 0 {
+		t.Fatalf("steady pen update allocated %v times", allocs)
+	}
+
+	var buf [16]platform.PointerEvent
+	if allocs := testing.AllocsPerRun(50, func() {
+		s.entries = append(s.entries, win32PointerEntry{osID: 10, pointerID: 10, typ: platform.PointerTouch, inContact: true, buttons: platform.PointerButtonsPrimary})
+		_ = s.drainAll(buf[:0], 0)
+	}); allocs != 0 {
+		t.Fatalf("stack-buffered drainAll allocated %v times", allocs)
 	}
 }
 
@@ -444,84 +727,37 @@ func TestWin32PointerEdgeNormalization(t *testing.T) {
 		b.events[0].ContactWidth != 0 || b.events[0].ContactHeight != 0 || b.events[0].Pressure != 0 {
 		t.Fatalf("unexpected normalized touch event: %+v", b)
 	}
-	// Pen rotation >= 360 wraps into [0, 359]; pen in-range up clears state without leaving.
+	// Pen rotation >= 360 wraps into [0, 359]; canceled touch/pen down & leave normalize cleanly.
 	pen := testPenInfo(2, pointerFlagInContact|pointerFlagFirstButton, penFlagNone, penMaskRotation|penMaskTiltX|penMaskTiltY, 0, 725, 45, -45, pointerChangeFirstButtonDown, 120)
-	bp := s.handlePen(&pen, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 20}, scale: 1})
-	if bp.n != 1 || bp.events[0].Twist != 5 || bp.events[0].Pressure != 0.5 || bp.events[0].TiltX != 45 || bp.events[0].TiltY != -45 {
-		t.Fatalf("unexpected normalized pen down: %+v", bp)
+	evs := drivePen(&s, &pen, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 20}, scale: 1})
+	if len(evs) != 1 || evs[0].Twist != 5 || evs[0].Pressure != 0.5 || evs[0].TiltX != 45 || evs[0].TiltY != -45 {
+		t.Fatalf("unexpected normalized pen down: %+v", evs)
 	}
-	// Lift pen out of range: emits PointerUp and PointerLeave and removes entry.
-	pen.pointerInfo.pointerFlags = 0
-	pen.pointerInfo.buttonChangeType = pointerChangeFirstButtonUp
-	bu := s.handlePen(&pen, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 10, y: 20}, scale: 1})
-	if bu.n != 2 || bu.events[0].Phase != platform.PointerUp || bu.events[1].Phase != platform.PointerLeave || s.hasActive(2) {
-		t.Fatalf("unexpected out-of-range pen up: %+v active=%v", bu, s.hasActive(2))
+	// Canceled touch up and active touch leave both emit [Cancel, Leave].
+	ti.pointerInfo.pointerFlags |= pointerFlagCanceled
+	if bc := s.handleTouch(&ti, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 10, y: 20}, scale: 1}); bc.n != 2 || bc.events[0].Phase != platform.PointerCancel || bc.events[1].Phase != platform.PointerLeave {
+		t.Fatalf("canceled touch up = %+v, want [Cancel, Leave]", bc)
+	}
+	ti.pointerInfo.pointerFlags = pointerFlagInContact
+	s.handleTouch(&ti, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 20}, scale: 1})
+	if bl := s.handleTouch(&ti, win32PointerInput{msg: wmPointerLeave}); bl.n != 2 || bl.events[0].Phase != platform.PointerCancel || bl.events[1].Phase != platform.PointerLeave {
+		t.Fatalf("active touch leave = %+v, want [Cancel, Leave]", bl)
 	}
 	// Explicit nil info is ignored cleanly.
 	if bn := s.handleTouch(nil, win32PointerInput{msg: wmPointerDown}); bn.n != 0 {
 		t.Fatalf("nil touch info emitted %+v", bn)
 	}
-	if bn := s.handlePen(nil, win32PointerInput{msg: wmPointerDown}); bn.n != 0 {
-		t.Fatalf("nil pen info emitted %+v", bn)
+	if evs := drivePen(&s, nil, win32PointerInput{msg: wmPointerDown}); len(evs) != 0 {
+		t.Fatalf("nil pen info emitted %+v", evs)
 	}
-}
-
-func TestWin32PointerRemainingBranchBoundaries(t *testing.T) {
-	var s win32PointerState
-	in := func(msg uint32) win32PointerInput {
-		return win32PointerInput{msg: msg, clientPt: point{x: 10, y: 20}, scale: 1}
-	}
-
-	// Touch up with POINTER_FLAG_CANCELED and active touch leave without prior up both cancel then leave.
-	ti := testTouchInfo(1, pointerFlagInContact, 100, touchMaskNone, 0, 10, 20, rect{})
-	s.handleTouch(&ti, in(wmPointerDown))
-	ti.pointerInfo.pointerFlags |= pointerFlagCanceled
-	if bc := s.handleTouch(&ti, in(wmPointerUp)); bc.n != 2 || bc.events[0].Phase != platform.PointerCancel || bc.events[1].Phase != platform.PointerLeave {
-		t.Fatalf("canceled touch up = %+v, want cancel + leave", bc)
-	}
-	ti.pointerInfo.pointerFlags = pointerFlagInContact
-	s.handleTouch(&ti, in(wmPointerDown))
-	if bl := s.handleTouch(&ti, in(wmPointerLeave)); bl.n != 2 || bl.events[0].Phase != platform.PointerCancel || bl.events[1].Phase != platform.PointerLeave {
-		t.Fatalf("active touch leave = %+v, want cancel + leave", bl)
-	}
-
 	// PointerID wrap skips IDs still in use.
 	s.nextID = math.MaxInt
 	ti1 := testTouchInfo(10, pointerFlagInContact, 100, touchMaskNone, 0, 1, 1, rect{})
-	b1 := s.handleTouch(&ti1, in(wmPointerDown))
+	b1 := s.handleTouch(&ti1, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 1, y: 1}, scale: 1})
 	s.nextID = math.MaxInt
 	ti2 := testTouchInfo(11, pointerFlagInContact, 101, touchMaskNone, 0, 2, 2, rect{})
-	b2 := s.handleTouch(&ti2, in(wmPointerDown))
-	if b1.events[0].PointerID != 1 || b2.events[0].PointerID != 2 {
-		t.Fatalf("wrap collision skip = (%d, %d), want (1, 2)", b1.events[0].PointerID, b2.events[0].PointerID)
-	}
-
-	// Pen duplicate in-contact down cancels old contact and starts fresh ID; no changeType derives button from flags.
-	pen := testPenInfo(20, pointerFlagInContact|pointerFlagSecondButton, penFlagBarrel, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 200)
-	bp1 := s.handlePen(&pen, in(wmPointerDown))
-	bp2 := s.handlePen(&pen, in(wmPointerDown))
-	if bp1.n != 1 || bp1.events[0].Button != platform.PointerButtonSecondary ||
-		bp2.n != 2 || bp2.events[0].Phase != platform.PointerCancel || bp2.events[1].Phase != platform.PointerDown ||
-		bp2.events[1].PointerID == bp1.events[0].PointerID {
-		t.Fatalf("pen duplicate down = (%+v, %+v)", bp1, bp2)
-	}
-
-	// Capture changed on a hovering pen emits PointerLeave rather than PointerCancel.
-	penHover := testPenInfo(21, pointerFlagInRange, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 210)
-	s.handlePen(&penHover, in(wmPointerEnter))
-	if ev, ok := s.cancelByOSID(21, 0, time.Time{}); !ok || ev.Phase != platform.PointerLeave {
-		t.Fatalf("hovering pen capture changed = (%+v, %v), want PointerLeave", ev, ok)
-	}
-
-	// Out-of-range pen up with both buttons held releases chorded buttons cleanly before leaving.
-	penChord := testPenInfo(22, pointerFlagInRange|pointerFlagInContact|pointerFlagFirstButton|pointerFlagSecondButton, penFlagBarrel, penMaskNone, 0, 0, 0, 0, pointerChangeFirstButtonDown, 220)
-	s.handlePen(&penChord, in(wmPointerDown))
-	penChord.pointerInfo.pointerFlags = 0
-	penChord.pointerInfo.buttonChangeType = pointerChangeSecondButtonUp
-	bu := s.handlePen(&penChord, in(wmPointerUp))
-	if bu.n != 3 || bu.events[0].Phase != platform.PointerUp || bu.events[0].Button != platform.PointerButtonSecondary ||
-		bu.events[1].Phase != platform.PointerUp || bu.events[1].Button != platform.PointerButtonPrimary ||
-		bu.events[2].Phase != platform.PointerLeave {
-		t.Fatalf("chorded pen up out-of-range = %+v, want Secondary Up + Primary Up + Leave", bu)
+	b2 := s.handleTouch(&ti2, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 2, y: 2}, scale: 1})
+	if b1.events[0].PointerID == b2.events[0].PointerID || b2.events[0].PointerID <= 0 {
+		t.Fatalf("wrap collision skip = (%d, %d)", b1.events[0].PointerID, b2.events[0].PointerID)
 	}
 }

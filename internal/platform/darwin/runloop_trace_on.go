@@ -9,6 +9,7 @@ import (
 
 	"github.com/ebitengine/purego/objc"
 
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/runlooptrace"
 )
 
@@ -38,6 +39,7 @@ func (a *app) startRunLoopTrace() {
 }
 
 func (a *app) traceRunLoop(path string) error {
+	runlooptrace.SetPanicGuard(platform.ActiveFFITripped, platform.CatchActiveFFIPanic)
 	if err := runlooptrace.Start(path); err != nil {
 		return err
 	}

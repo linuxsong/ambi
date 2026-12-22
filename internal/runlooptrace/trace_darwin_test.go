@@ -217,3 +217,75 @@ func TestStartObservesRunLoop(t *testing.T) {
 		t.Errorf("records after Stop: last is %+v", s[len(s)-1])
 	}
 }
+
+func TestSetPanicGuardCapturesAndSuppresses(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := load(); err != nil {
+		t.Fatal(err)
+	}
+	origClock := caCurrentMediaTime
+	origActive := active
+	defer func() {
+		caCurrentMediaTime = origClock
+		active = origActive
+		SetPanicGuard(nil, nil)
+	}()
+
+	var tripped bool
+	var caught []any
+	var clockCalls int
+	SetPanicGuard(
+		func() bool { return tripped },
+		func(v any) {
+			if !tripped {
+				tripped = true
+				caught = append(caught, v)
+			}
+		},
+	)
+	caCurrentMediaTime = func() float64 {
+		clockCalls++
+		panic("trace-boom")
+	}
+	active = &Recorder{}
+
+	// firstCB catches panic and sets tripped.
+	purego.SyscallN(firstCB, 0, activityEntry, 0)
+	if !tripped || len(caught) != 1 || caught[0] != "trace-boom" || clockCalls != 1 {
+		t.Fatalf("after firstCB: tripped=%v caught=%v clockCalls=%d", tripped, caught, clockCalls)
+	}
+
+	// Subsequent observer callbacks must short-circuit when tripped.
+	purego.SyscallN(firstCB, 0, activityEntry, 0)
+	purego.SyscallN(lastCB, 0, 0, 0)
+	if clockCalls != 1 {
+		t.Fatalf("observer ran after tripped: clockCalls=%d", clockCalls)
+	}
+
+	// sendEvent: skips Event(Send, event) when tripped but still forwards to super.
+	cls, err := testTargetClass()
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj := objc.ID(cls).Send(objc.RegisterName("new"))
+	defer obj.Send(objc.RegisterName("release"))
+	if err := InterceptSendEvent(obj); err != nil {
+		t.Fatal(err)
+	}
+	testSent = 0
+	obj.Send(selSendEvent, objc.ID(0))
+	if testSent != 1 || clockCalls != 1 {
+		t.Fatalf("tripped sendEvent: testSent=%d clockCalls=%d, want 1/1", testSent, clockCalls)
+	}
+
+	// Reset tripped and confirm sendEvent: captures Event panic while still forwarding to super.
+	tripped = false
+	caught = nil
+	clockCalls = 0
+	testSent = 0
+	obj.Send(selSendEvent, objc.ID(0))
+	if !tripped || len(caught) != 1 || caught[0] != "trace-boom" || testSent != 1 {
+		t.Fatalf("panicking sendEvent: tripped=%v caught=%v testSent=%d", tripped, caught, testSent)
+	}
+}

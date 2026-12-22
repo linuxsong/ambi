@@ -274,17 +274,27 @@ func (w *window) finishOpening() {
 	}
 }
 
+func wndProcFallback(hwnd, m, wParam, lParam uintptr) uintptr {
+	if uint32(m) == wmClose || uint32(m) == wmQueryEndSession {
+		return 0
+	}
+	return defWindowProc(hwnd, m, wParam, lParam)
+}
+
 // wndProc is the window procedure of every Ambi window.
 func wndProc(hwnd, m, wParam, lParam uintptr) (ret uintptr) {
-	if platform.ActiveFFITripped() {
-		return defWindowProc(hwnd, m, wParam, lParam)
-	}
 	defer func() {
 		if r := recover(); r != nil {
 			platform.CatchActiveFFIPanic(r)
-			ret = defWindowProc(hwnd, m, wParam, lParam)
+			ret = wndProcFallback(hwnd, m, wParam, lParam)
 		}
 	}()
+	if platform.ActiveFFITripped() {
+		if p := active.Load(); p != nil && p.ffi.state.Load() == 1 {
+			p.handleFatalAbortOnUI()
+		}
+		return wndProcFallback(hwnd, m, wParam, lParam)
+	}
 	p := active.Load()
 	if p == nil {
 		return defWindowProc(hwnd, m, wParam, lParam)

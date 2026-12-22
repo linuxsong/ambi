@@ -156,18 +156,13 @@ func TestFFIGuardReportedPreventsConcurrentDoubleWrite(t *testing.T) {
 	g.Catch("race-check")
 	fp := g.Fatal()
 
-	// Exercise default fireTimeout branch vs RethrowIfFatal concurrently.
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		<-start
-		g.fireTimeout(fp)
-	}()
-	go func() {
-		defer wg.Done()
-		<-start
+	// DisarmWatchdog must prevent any subsequent fireTimeout from writing or exiting.
+	g.DisarmWatchdog()
+	g.fireTimeout(fp)
+	if got := exitCode.Load(); got != 0 {
+		t.Fatalf("fireTimeout exited with %d after DisarmWatchdog", got)
+	}
+	func() {
 		defer func() {
 			if r := recover(); r != fp {
 				t.Errorf("rethrow panic = %#v, want %#v", r, fp)
@@ -175,19 +170,71 @@ func TestFFIGuardReportedPreventsConcurrentDoubleWrite(t *testing.T) {
 		}()
 		g.RethrowIfFatal()
 	}()
+	mu.Lock()
+	if writes != 1 || !strings.Contains(buf.String(), "race-check") {
+		mu.Unlock()
+		t.Fatalf("after disarm+rethrow writes=%d buf=%q", writes, buf.String())
+	}
+	buf.Reset()
+	writes = 0
+	mu.Unlock()
+
+	// Concurrent fireTimeout vs RethrowIfFatal must still write stderr exactly once.
+	g2 := NewFFIGuard(nil)
+	g2.timeout = time.Hour
+	g2.Catch("race-once")
+	fp2 := g2.Fatal()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		g2.fireTimeout(fp2)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		defer func() {
+			if r := recover(); r != fp2 {
+				t.Errorf("rethrow panic = %#v, want %#v", r, fp2)
+			}
+		}()
+		g2.RethrowIfFatal()
+	}()
 	close(start)
 	wg.Wait()
 
 	mu.Lock()
 	defer mu.Unlock()
 	if writes != 1 {
-		t.Fatalf("stderr writes = %d, want 1", writes)
+		t.Fatalf("concurrent stderr writes = %d, want 1", writes)
 	}
-	if !strings.Contains(buf.String(), "race-check") {
+	if !strings.Contains(buf.String(), "race-once") {
 		t.Fatalf("stderr missing panic value: %q", buf.String())
 	}
-	if code := exitCode.Load(); code != 0 && code != 2 {
-		t.Fatalf("unexpected exit code %d", code)
+}
+
+func TestFFIGuardCatchAfterDisarmSkipsAbortAndWatchdog(t *testing.T) {
+	t.Parallel()
+	var aborts atomic.Int32
+	var timedOut atomic.Bool
+	g := NewFFIGuard(func() { aborts.Add(1) })
+	g.timeout = 15 * time.Millisecond
+	g.onTimeout = func(*FFIFatalPanic) { timedOut.Store(true) }
+
+	g.DisarmWatchdog()
+	g.Catch("late-after-disarm")
+	time.Sleep(40 * time.Millisecond)
+
+	if !g.Tripped() || g.Fatal().Value != "late-after-disarm" {
+		t.Fatalf("late panic not preserved: %#v", g.Fatal())
+	}
+	if got := aborts.Load(); got != 0 {
+		t.Fatalf("abort ran %d times after DisarmWatchdog, want 0", got)
+	}
+	if timedOut.Load() {
+		t.Fatal("watchdog fired for Catch after DisarmWatchdog")
 	}
 }
 
@@ -338,7 +385,9 @@ func TestFFIGuardFireTimeoutNoOpWhenDisarmed(t *testing.T) {
 
 	g2 := NewFFIGuard(nil)
 	g2.onTimeout = func(*FFIFatalPanic) { fired.Store(true) }
-	g2.reported.Store(true)
+	g2.mu.Lock()
+	g2.reported = true
+	g2.mu.Unlock()
 	g2.fireTimeout(&FFIFatalPanic{Value: "already-reported"})
 	if fired.Load() {
 		t.Fatal("fireTimeout ran when already reported")

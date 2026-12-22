@@ -49,6 +49,9 @@ func runFFIFailFastChild(scenario string) int {
 	a := p.(*app)
 	a.suppressWorkspacePrompts = true
 	a.SetShutdownHook(func() {
+		if scenario == "teardown" {
+			return
+		}
 		fmt.Fprintln(os.Stderr, "UNEXPECTED_SHUTDOWN_HOOK")
 	})
 
@@ -58,7 +61,7 @@ func runFFIFailFastChild(scenario string) int {
 		},
 	}
 	switch scenario {
-	case "objc", "watchdog":
+	case "objc", "watchdog", "teardown":
 		h.onCloseRequested = func() {
 			panic("darwin-" + scenario + "-boom")
 		}
@@ -90,6 +93,11 @@ func runFFIFailFastChild(scenario string) int {
 				p.Post(func() {
 					send(w.delegate, "windowShouldClose:", w.nsWindow)
 				})
+			case "teardown":
+				a.SetShutdownHook(func() {
+					send(w.delegate, "windowShouldClose:", w.nsWindow)
+				})
+				p.Quit()
 			case "watchdog":
 				p.Post(func() {
 					send(w.delegate, "windowShouldClose:", w.nsWindow)
@@ -187,6 +195,24 @@ func TestFFIFailFastDarwinSubprocess(t *testing.T) {
 			if strings.Contains(stderr, forbid) {
 				t.Fatalf("stderr unexpectedly contains %q:\n%s", forbid, stderr)
 			}
+		}
+	})
+
+	t.Run("TeardownLatePanicRethrowsAndSkipsWindowClose", func(t *testing.T) {
+		stderr, code, err := spawnFFIFailFastChild(t, "teardown", 5*time.Second)
+		if err != nil {
+			t.Fatalf("spawn teardown child: %v\nstderr:\n%s", err, stderr)
+		}
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, stderr)
+		}
+		for _, want := range []string{"darwin-teardown-boom", "RETHROWN_OK:darwin-teardown-boom", "CloseRequested"} {
+			if !strings.Contains(stderr, want) {
+				t.Fatalf("stderr missing %q:\n%s", want, stderr)
+			}
+		}
+		if strings.Contains(stderr, "UNEXPECTED_WINDOW_CLOSED") {
+			t.Fatalf("stderr unexpectedly contains UNEXPECTED_WINDOW_CLOSED:\n%s", stderr)
 		}
 	})
 
@@ -293,6 +319,40 @@ func TestFFIFailFastDarwinSafeFallbackValues(t *testing.T) {
 	if got := rangeRectFn(0, 0, nsRange{}, &actual); got != (nsRect{}) || actual.Location != nsNotFound {
 		t.Fatalf("rangeRectFn = %+v actual=%+v, want zero rect / nsNotFound", got, actual)
 	}
+
+	// Verify all 4 nsRange/nsNotFound signatures return NSNotFound on panic path too.
+	panicCases := []struct {
+		name string
+		run  func() bool
+	}{
+		{"self_cmd_nsRange", func() bool {
+			fn := wrapObjCMethod(func(objc.ID, objc.SEL) nsRange { panic("r0") }).(func(objc.ID, objc.SEL) nsRange)
+			return fn(0, 0) == (nsRange{Location: nsNotFound})
+		}},
+		{"nsPoint_uint64", func() bool {
+			fn := wrapObjCMethod(func(objc.ID, objc.SEL, nsPoint) uint64 { panic("r1") }).(func(objc.ID, objc.SEL, nsPoint) uint64)
+			return fn(0, 0, nsPoint{}) == nsNotFound
+		}},
+		{"nsPoint_nsRange", func() bool {
+			fn := wrapObjCMethod(func(objc.ID, objc.SEL, nsPoint) nsRange { panic("r2") }).(func(objc.ID, objc.SEL, nsPoint) nsRange)
+			return fn(0, 0, nsPoint{}) == (nsRange{Location: nsNotFound})
+		}},
+		{"int64_nsRange", func() bool {
+			fn := wrapObjCMethod(func(objc.ID, objc.SEL, int64) nsRange { panic("r3") }).(func(objc.ID, objc.SEL, int64) nsRange)
+			return fn(0, 0, 0) == (nsRange{Location: nsNotFound})
+		}},
+	}
+	for _, tc := range panicCases {
+		gp := platform.NewFFIGuard(nil)
+		platform.BeginActiveFFIGuard(gp)
+		ok := tc.run()
+		tripped := gp.Tripped()
+		gp.DisarmWatchdog()
+		platform.EndActiveFFIGuard(gp)
+		if !ok || !tripped {
+			t.Fatalf("%s panic fallback ok=%v tripped=%v, want true/true", tc.name, ok, tripped)
+		}
+	}
 }
 
 func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
@@ -312,6 +372,9 @@ func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
 		blk := objc.NewBlock(func(_ objc.Block, policy uintptr) {
 			calls++
 			lastPolicy = policy
+			// Simulate a synchronous re-entrant panic inside the completion handler;
+			// the original panic must remain recorded because CatchActiveFFIPanic ran first.
+			platform.CatchActiveFFIPanic("reentrant-decision-boom")
 		})
 		defer blk.Release()
 
@@ -319,8 +382,8 @@ func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
 			panic("decision-boom")
 		})
 		wrapped(0, 0, 0, 0, blk)
-		if calls != 1 || lastPolicy != 0 || !g.Tripped() {
-			t.Fatalf("panic path calls=%d policy=%d tripped=%v", calls, lastPolicy, g.Tripped())
+		if calls != 1 || lastPolicy != 0 || !g.Tripped() || g.Fatal().Value != "decision-boom" {
+			t.Fatalf("panic path calls=%d policy=%d fatal=%#v", calls, lastPolicy, g.Fatal())
 		}
 		lastPolicy = 99
 		wrapped(0, 0, 0, 0, blk)

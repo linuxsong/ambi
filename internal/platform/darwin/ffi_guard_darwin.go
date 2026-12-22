@@ -57,11 +57,11 @@ func wrapWebDecisionMethod(fn func(objc.ID, objc.SEL, objc.ID, objc.ID, objc.Blo
 		var called bool
 		defer func() {
 			if r := recover(); r != nil {
+				platform.CatchActiveFFIPanic(r)
 				if !called {
 					called = true
 					webDecision(decision, false)
 				}
-				platform.CatchActiveFFIPanic(r)
 			}
 		}()
 		if platform.ActiveFFITripped() {
@@ -78,8 +78,8 @@ func wrapWebDialogMethod(kind webRequestKind, fn func(objc.ID, objc.SEL, objc.ID
 		var reqID uint64
 		defer func() {
 			if r := recover(); r != nil {
-				completeWebRequestOnAbort(self, kind, handler, reqID)
 				platform.CatchActiveFFIPanic(r)
+				completeWebRequestOnAbort(self, kind, handler, reqID)
 			}
 		}()
 		if platform.ActiveFFITripped() {
@@ -95,8 +95,8 @@ func wrapWebPromptMethod(fn func(objc.ID, objc.SEL, objc.ID, objc.ID, objc.ID, o
 		var reqID uint64
 		defer func() {
 			if r := recover(); r != nil {
-				completeWebRequestOnAbort(self, webRequestPrompt, handler, reqID)
 				platform.CatchActiveFFIPanic(r)
+				completeWebRequestOnAbort(self, webRequestPrompt, handler, reqID)
 			}
 		}()
 		if platform.ActiveFFITripped() {
@@ -122,11 +122,11 @@ func wrapUNWillPresentMethod(fn func(objc.ID, objc.SEL, objc.ID, objc.ID, objc.I
 		var called bool
 		defer func() {
 			if r := recover(); r != nil {
+				platform.CatchActiveFFIPanic(r)
 				if !called {
 					called = true
 					invokeForeignBlock(uintptr(handler), 0)
 				}
-				platform.CatchActiveFFIPanic(r)
 			}
 		}()
 		if platform.ActiveFFITripped() {
@@ -143,11 +143,11 @@ func wrapUNDidReceiveMethod(fn func(objc.ID, objc.SEL, objc.ID, objc.ID, objc.ID
 		var called bool
 		defer func() {
 			if r := recover(); r != nil {
+				platform.CatchActiveFFIPanic(r)
 				if !called {
 					called = true
 					invokeForeignBlock(uintptr(handler))
 				}
-				platform.CatchActiveFFIPanic(r)
 			}
 		}()
 		if platform.ActiveFFITripped() {
@@ -279,12 +279,13 @@ func wrapObjCMethod(fn any) any {
 			return f(self, cmd)
 		}
 	case func(objc.ID, objc.SEL) nsRange:
-		return func(self objc.ID, cmd objc.SEL) nsRange {
+		return func(self objc.ID, cmd objc.SEL) (ret nsRange) {
 			if platform.ActiveFFITripped() {
 				return nsRange{Location: nsNotFound}
 			}
 			defer func() {
 				if r := recover(); r != nil {
+					ret = nsRange{Location: nsNotFound}
 					platform.CatchActiveFFIPanic(r)
 				}
 			}()
@@ -387,24 +388,26 @@ func wrapObjCMethod(fn any) any {
 			return f(self, cmd, a0)
 		}
 	case func(objc.ID, objc.SEL, nsPoint) uint64:
-		return func(self objc.ID, cmd objc.SEL, a0 nsPoint) uint64 {
+		return func(self objc.ID, cmd objc.SEL, a0 nsPoint) (ret uint64) {
 			if platform.ActiveFFITripped() {
 				return nsNotFound
 			}
 			defer func() {
 				if r := recover(); r != nil {
+					ret = nsNotFound
 					platform.CatchActiveFFIPanic(r)
 				}
 			}()
 			return f(self, cmd, a0)
 		}
 	case func(objc.ID, objc.SEL, nsPoint) nsRange:
-		return func(self objc.ID, cmd objc.SEL, a0 nsPoint) nsRange {
+		return func(self objc.ID, cmd objc.SEL, a0 nsPoint) (ret nsRange) {
 			if platform.ActiveFFITripped() {
 				return nsRange{Location: nsNotFound}
 			}
 			defer func() {
 				if r := recover(); r != nil {
+					ret = nsRange{Location: nsNotFound}
 					platform.CatchActiveFFIPanic(r)
 				}
 			}()
@@ -423,12 +426,13 @@ func wrapObjCMethod(fn any) any {
 			return f(self, cmd, a0)
 		}
 	case func(objc.ID, objc.SEL, int64) nsRange:
-		return func(self objc.ID, cmd objc.SEL, a0 int64) nsRange {
+		return func(self objc.ID, cmd objc.SEL, a0 int64) (ret nsRange) {
 			if platform.ActiveFFITripped() {
 				return nsRange{Location: nsNotFound}
 			}
 			defer func() {
 				if r := recover(); r != nil {
+					ret = nsRange{Location: nsNotFound}
 					platform.CatchActiveFFIPanic(r)
 				}
 			}()

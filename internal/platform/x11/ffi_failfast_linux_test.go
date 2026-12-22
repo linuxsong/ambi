@@ -32,6 +32,8 @@ func TestFFIFailFastShutdownSkipsCloseAndLoopSteps(t *testing.T) {
 	var closed, secondPosted bool
 	p := &plat{
 		running: true,
+		pipeR:   -1,
+		pipeW:   -1,
 		order: []*window{
 			{h: &ffiTestHandler{onClosed: func() { closed = true }}},
 		},
@@ -58,8 +60,34 @@ func TestFFIFailFastShutdownSkipsCloseAndLoopSteps(t *testing.T) {
 	if !p.isDead() {
 		t.Fatal("expected minimalTeardownOnFatal to mark plat dead")
 	}
-	if platform.ActiveFFIGuard() != nil {
-		t.Fatal("expected ActiveFFIGuard to be cleared")
+	if platform.ActiveFFIGuard() != g {
+		t.Fatal("expected ActiveFFIGuard to remain set until process exit")
+	}
+	p.abortFromFFI()
+}
+
+func TestFFIFailFastAbortSkipsZeroAndClosedFDs(t *testing.T) {
+	var zero plat
+	zero.abortFromFFI()
+	if !zero.quit.Load() {
+		t.Fatal("expected zero plat abortFromFFI to set quit")
+	}
+
+	var fds [2]int
+	if err := syscall.Pipe2(fds[:], syscall.O_NONBLOCK|syscall.O_CLOEXEC); err != nil {
+		t.Fatalf("Pipe2: %v", err)
+	}
+	defer syscall.Close(fds[0])
+	p := &plat{pipeR: fds[0], pipeW: fds[1]}
+	p.renderAbandoned.Store(true)
+	p.shutdown()
+	if p.pipeR != -1 || p.pipeW != -1 {
+		t.Fatalf("pipe fds after shutdown = (%d, %d), want (-1, -1)", p.pipeR, p.pipeW)
+	}
+	p.abortFromFFI()
+	var buf [1]byte
+	if n, _ := syscall.Read(fds[0], buf[:]); n != 0 {
+		t.Fatalf("unexpected wake byte written after shutdown: n=%d", n)
 	}
 }
 

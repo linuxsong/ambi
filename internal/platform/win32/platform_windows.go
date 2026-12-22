@@ -219,12 +219,23 @@ func (p *plat) Run(ready func()) error {
 	p.ffi.helperHWND.Store(0)
 	platform.BeginActiveFFIGuard(g)
 	defer func() {
+		p.running = false
 		if g.Tripped() {
-			p.minimalTeardownOnFatal(g)
+			p.minimalTeardownOnFatal()
+			g.RethrowIfFatal()
 			return
 		}
 		p.shutdown()
+		if g.Tripped() {
+			p.minimalTeardownOnFatal()
+			g.RethrowIfFatal()
+			return
+		}
 		platform.EndActiveFFIGuard(g)
+		g.DisarmWatchdog()
+		if g.Tripped() {
+			g.RethrowIfFatal()
+		}
 	}()
 	// A hidden top-level window rather than a message-only one: those get
 	// no broadcasts (WM_SETTINGCHANGE, WM_QUERYENDSESSION, WM_ENDSESSION).
@@ -268,13 +279,15 @@ func (p *plat) Run(ready func()) error {
 		p.flushPendingDestroys()
 	}
 	if g.Tripped() {
-		p.minimalTeardownOnFatal(g)
-		g.RethrowIfFatal()
+		return nil
 	}
 	p.running = false
 	if hook := p.shutdownHook; hook != nil {
 		p.shutdownHook = nil
 		hook()
+		if g.Tripped() {
+			return nil
+		}
 	}
 	return nil
 }
@@ -283,6 +296,8 @@ func (p *plat) ffiTripped() bool {
 	return p.ffi.guard != nil && p.ffi.guard.Tripped()
 }
 
+const maxAbortWakeRetries = 3
+
 func (p *plat) abortFromFFI() {
 	p.ffi.state.CompareAndSwap(0, 1)
 	p.quit.Store(true)
@@ -290,10 +305,17 @@ func (p *plat) abortFromFFI() {
 		p.handleFatalAbortOnUI()
 		return
 	}
-	if h := p.ffi.helperHWND.Load(); h != 0 {
-		// Bypass wakePending and p.mu so a stalled UI thread or a panic
-		// holding p.mu cannot suppress the abort wakeup.
-		postWakeMessage(h, wmAmbiPost, 0, 0)
+	h := p.ffi.helperHWND.Load()
+	if h == 0 {
+		return
+	}
+	// Bypass wakePending and p.mu so a stalled UI thread or a panic
+	// holding p.mu cannot suppress the abort wakeup. Retry boundedly in
+	// case the posted message queue is transiently full.
+	for range maxAbortWakeRetries {
+		if postWakeMessage(h, wmAmbiPost, 0, 0) {
+			return
+		}
 	}
 }
 
@@ -308,7 +330,7 @@ func (p *plat) handleFatalAbortOnUI() {
 	call(procPostQuitMessage, 1)
 }
 
-func (p *plat) minimalTeardownOnFatal(g *platform.FFIGuard) {
+func (p *plat) minimalTeardownOnFatal() {
 	p.running = false
 	p.shuttingDown = true
 	p.mu.Lock()
@@ -321,10 +343,8 @@ func (p *plat) minimalTeardownOnFatal(g *platform.FFIGuard) {
 		p.frameStop = nil
 	}
 	p.ffi.helperHWND.Store(0)
-	p.ffi.guard = nil
 	p.setThread(0)
 	active.CompareAndSwap(p, nil)
-	platform.EndActiveFFIGuard(g)
 }
 
 var _ platform.ShutdownSafety = (*plat)(nil)
@@ -433,22 +453,46 @@ func (p *plat) flushPendingDestroys() {
 // a later Run on this thread does not see this one's WM_QUIT.
 func (p *plat) shutdown() {
 	if p.ffiTripped() {
-		p.minimalTeardownOnFatal(p.ffi.guard)
+		p.minimalTeardownOnFatal()
 		return
 	}
 	p.running = false
 	p.shuttingDown = true
 	p.stopPrefsWatch()
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	p.stopScrollbarWatch()
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	p.stopWebViews()
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	p.stopNotifications()
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	p.cleanupShareSessions()
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	for len(p.order) > 0 {
 		progressed := false
 		for _, w := range postOrderWin32Windows(p.order) {
 			if w != nil && !w.closed {
 				progressed = true
 				w.Close()
+				if p.ffiTripped() {
+					p.minimalTeardownOnFatal()
+					return
+				}
 			}
 		}
 		if !progressed {
@@ -458,6 +502,10 @@ func (p *plat) shutdown() {
 	for _, t := range slices.Clone(p.trays) {
 		if t != nil {
 			t.Close()
+			if p.ffiTripped() {
+				p.minimalTeardownOnFatal()
+				return
+			}
 		}
 	}
 	for range maxDestroyWindowRetries {
@@ -465,6 +513,10 @@ func (p *plat) shutdown() {
 			break
 		}
 		p.flushPendingDestroys()
+		if p.ffiTripped() {
+			p.minimalTeardownOnFatal()
+			return
+		}
 		if len(p.pendingDestroys) == 0 {
 			break
 		}
@@ -480,7 +532,15 @@ func (p *plat) shutdown() {
 		}
 	}
 	p.cleanupShareSessions()
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	p.WatchDisplays(nil)
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	p.mu.Lock()
 	p.dead = true
 	q := p.queue
@@ -490,15 +550,29 @@ func (p *plat) shutdown() {
 	clear(q)
 	if p.frameStop != nil {
 		close(p.frameStop)
+		p.frameStop = nil
 	}
 	if p.winEventHook != 0 {
 		call(procUnhookWinEvent, p.winEventHook)
 	}
 	if helper != 0 && !p.renderAbandoned.Load() && p.activeDestroyHolds.Load() == 0 {
 		p.flushClipboard()
+		if p.ffiTripped() {
+			p.minimalTeardownOnFatal()
+			return
+		}
+		p.ffi.helperHWND.Store(0)
 		call(procDestroyWindow, helper)
+		if p.ffiTripped() {
+			p.minimalTeardownOnFatal()
+			return
+		}
 	}
 	p.releaseWebEnvironment()
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	var m msg
 	for range 10000 {
 		if !peekMessage(&m, 0, 0, 0, pmRemove) {
@@ -637,6 +711,12 @@ func (p *plat) terminate() {
 // the wake, frame, file dialog and tray messages, owns the clipboard and
 // the tray icons and gets the broadcasts.
 func helperProc(hwnd, m, wParam, lParam uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.CatchActiveFFIPanic(r)
+			ret = defWindowProc(hwnd, m, wParam, lParam)
+		}
+	}()
 	p := active.Load()
 	if platform.ActiveFFITripped() {
 		if p != nil && (m == wmAmbiPost || p.ffi.state.Load() == 1) {
@@ -644,12 +724,6 @@ func helperProc(hwnd, m, wParam, lParam uintptr) (ret uintptr) {
 		}
 		return defWindowProc(hwnd, m, wParam, lParam)
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			platform.CatchActiveFFIPanic(r)
-			ret = defWindowProc(hwnd, m, wParam, lParam)
-		}
-	}()
 	if p == nil || hwnd != p.helper {
 		return defWindowProc(hwnd, m, wParam, lParam)
 	}

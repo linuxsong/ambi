@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -43,10 +44,12 @@ func (f *FFIFatalPanic) Error() string {
 // FFIGuard coordinates controlled fail-fast unwinding across native FFI
 // callbacks for a single event-loop run.
 type FFIGuard struct {
-	fatal    atomic.Pointer[FFIFatalPanic]
-	watchdog atomic.Pointer[time.Timer]
-	disarmed atomic.Bool
-	reported atomic.Bool
+	fatal atomic.Pointer[FFIFatalPanic]
+
+	mu       sync.Mutex
+	watchdog *time.Timer
+	disarmed bool
+	reported bool
 
 	abort     func()
 	timeout   time.Duration
@@ -90,16 +93,16 @@ func (g *FFIGuard) Catch(val any) {
 	if !g.fatal.CompareAndSwap(nil, fp) {
 		return
 	}
-	if !g.disarmed.Load() {
-		t := time.AfterFunc(g.effectiveTimeout(), func() {
+	shouldAbort := false
+	g.mu.Lock()
+	if !g.disarmed {
+		g.watchdog = time.AfterFunc(g.effectiveTimeout(), func() {
 			g.fireTimeout(fp)
 		})
-		g.watchdog.Store(t)
-		if g.disarmed.Load() && g.watchdog.CompareAndSwap(t, nil) {
-			t.Stop()
-		}
+		shouldAbort = true
 	}
-	if g.abort != nil {
+	g.mu.Unlock()
+	if shouldAbort && g.abort != nil {
 		g.abort()
 	}
 }
@@ -110,8 +113,12 @@ func (g *FFIGuard) DisarmWatchdog() {
 	if g == nil {
 		return
 	}
-	g.disarmed.Store(true)
-	if t := g.watchdog.Swap(nil); t != nil {
+	g.mu.Lock()
+	g.disarmed = true
+	t := g.watchdog
+	g.watchdog = nil
+	g.mu.Unlock()
+	if t != nil {
 		t.Stop()
 	}
 }
@@ -123,8 +130,19 @@ func (g *FFIGuard) RethrowIfFatal() {
 	if fp == nil {
 		return
 	}
-	g.DisarmWatchdog()
-	if g.reported.CompareAndSwap(false, true) {
+	g.mu.Lock()
+	g.disarmed = true
+	t := g.watchdog
+	g.watchdog = nil
+	shouldReport := !g.reported
+	if shouldReport {
+		g.reported = true
+	}
+	g.mu.Unlock()
+	if t != nil {
+		t.Stop()
+	}
+	if shouldReport {
 		ffiWriteStderr(fp.String())
 	}
 	panic(fp)
@@ -138,14 +156,16 @@ func (g *FFIGuard) effectiveTimeout() time.Duration {
 }
 
 func (g *FFIGuard) fireTimeout(fp *FFIFatalPanic) {
-	if g.disarmed.Load() {
+	g.mu.Lock()
+	if g.disarmed || g.reported {
+		g.mu.Unlock()
 		return
 	}
-	if !g.reported.CompareAndSwap(false, true) {
-		return
-	}
-	if g.onTimeout != nil {
-		g.onTimeout(fp)
+	g.reported = true
+	onTimeout := g.onTimeout
+	g.mu.Unlock()
+	if onTimeout != nil {
+		onTimeout(fp)
 		return
 	}
 	ffiWriteStderr(fp.String())

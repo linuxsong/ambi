@@ -111,6 +111,7 @@ type plat struct {
 
 	// Shared with Post and Quit, which may run on any goroutine.
 	mu                 sync.Mutex
+	wakeMu             sync.Mutex // ordered after mu; guards pipeR/pipeW/dead for wakeWrite & shutdown
 	queue              []func()
 	wakePending        bool
 	dead               bool
@@ -356,12 +357,23 @@ func (p *plat) Run(ready func()) error {
 	// Runs after shutdown: a SIGTERM during it belongs to the same quit.
 	defer stopSIGTERM()
 	defer func() {
+		p.running = false
 		if g.Tripped() {
-			p.minimalTeardownOnFatal(g)
+			p.minimalTeardownOnFatal()
+			g.RethrowIfFatal()
 			return
 		}
 		p.shutdown()
+		if g.Tripped() {
+			p.minimalTeardownOnFatal()
+			g.RethrowIfFatal()
+			return
+		}
 		platform.EndActiveFFIGuard(g)
+		g.DisarmWatchdog()
+		if g.Tripped() {
+			g.RethrowIfFatal()
+		}
 	}()
 	if ready != nil {
 		ready()
@@ -370,13 +382,15 @@ func (p *plat) Run(ready func()) error {
 		p.iterate()
 	}
 	if g.Tripped() {
-		p.minimalTeardownOnFatal(g)
-		g.RethrowIfFatal()
+		return nil
 	}
 	p.running = false
 	if hook := p.shutdownHook; hook != nil {
 		p.shutdownHook = nil
 		hook()
+		if g.Tripped() {
+			return nil
+		}
 	}
 	return nil
 }
@@ -387,17 +401,17 @@ func (p *plat) ffiTripped() bool {
 
 func (p *plat) abortFromFFI() {
 	p.quit.Store(true)
-	p.wakeLocked()
+	p.wakeWrite()
 }
 
-func (p *plat) minimalTeardownOnFatal(g *platform.FFIGuard) {
+func (p *plat) minimalTeardownOnFatal() {
 	p.running = false
 	p.shuttingDown = true
 	p.mu.Lock()
+	p.wakeMu.Lock()
 	p.dead, p.queue = true, nil
+	p.wakeMu.Unlock()
 	p.mu.Unlock()
-	p.ffi = nil
-	platform.EndActiveFFIGuard(g)
 }
 
 // handleSIGTERM makes the first SIGTERM end the application on the UI
@@ -465,6 +479,9 @@ func (p *plat) iterate() {
 	}
 	if p.imReopen {
 		p.reopenIM()
+		if p.ffiTripped() {
+			return
+		}
 	}
 	p.syncIM()
 	if p.ffiTripped() {
@@ -600,6 +617,9 @@ func (p *plat) dispatch(ev *xEvent) {
 		return
 	}
 	consumed := p.x.filterEvent(ev, 0) != 0
+	if p.ffiTripped() {
+		return
+	}
 	p.deliverPreedit() // preedit callbacks run inside XFilterEvent
 	if consumed {
 		return // consumed by the input method
@@ -804,6 +824,18 @@ func (p *plat) isDead() bool {
 // wakeLocked writes one byte to the self-pipe; p.mu must be held. A full
 // pipe already guarantees a wakeup, so EAGAIN is ignored.
 func (p *plat) wakeLocked() {
+	p.wakeWrite()
+}
+
+// wakeWrite holds only wakeMu (never p.mu), ordered after p.mu when both are
+// acquired, so abortFromFFI can wake the loop without risking deadlock or
+// writing to a closed or zero-value fd.
+func (p *plat) wakeWrite() {
+	p.wakeMu.Lock()
+	defer p.wakeMu.Unlock()
+	if p.dead || p.pipeW < 0 || p.pipeR == p.pipeW {
+		return
+	}
 	b := [1]byte{1}
 	syscall.Write(p.pipeW, b[:])
 }
@@ -894,14 +926,22 @@ func (p *plat) releaseNativeResources() {
 // callback registrations.
 func (p *plat) shutdown() {
 	if p.ffiTripped() {
-		p.minimalTeardownOnFatal(p.ffi)
+		p.minimalTeardownOnFatal()
 		return
 	}
 	p.running = false
 	p.shuttingDown = true
 	p.WatchDisplays(nil)
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	if p.Services != nil {
 		p.Services.Close()
+		if p.ffiTripped() {
+			p.minimalTeardownOnFatal()
+			return
+		}
 	}
 	for len(p.order) > 0 {
 		progressed := false
@@ -909,6 +949,10 @@ func (p *plat) shutdown() {
 			if w != nil && !w.closed {
 				progressed = true
 				w.Close()
+				if p.ffiTripped() {
+					p.minimalTeardownOnFatal()
+					return
+				}
 			}
 		}
 		if !progressed {
@@ -916,11 +960,23 @@ func (p *plat) shutdown() {
 		}
 	}
 	p.FlushPendingDestroys()
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	if p.wpe != nil {
 		p.wpe.Close()
 		p.wpe = nil
+		if p.ffiTripped() {
+			p.minimalTeardownOnFatal()
+			return
+		}
 	}
 	p.finishClipboard()
+	if p.ffiTripped() {
+		p.minimalTeardownOnFatal()
+		return
+	}
 	if p.xi != nil {
 		p.xi.gesture = xiScrollGesture{}
 		p.xi.pinch = xiPinch{}
@@ -930,16 +986,31 @@ func (p *plat) shutdown() {
 	p.scrollbarPreferenceChanged = nil
 	if !p.skipNativeCleanup() {
 		p.FlushPendingDestroys()
+		if p.ffiTripped() {
+			p.minimalTeardownOnFatal()
+			return
+		}
 		p.releaseNativeResources()
+		if p.ffiTripped() {
+			p.minimalTeardownOnFatal()
+			return
+		}
 	} else {
 		p.forgetIMPlatform()
 	}
 	p.pendingDestroys = nil
 	p.shutdownHook = nil
 	p.mu.Lock()
+	p.wakeMu.Lock()
 	p.dead, p.queue = true, nil
-	syscall.Close(p.pipeR)
-	syscall.Close(p.pipeW)
+	if p.pipeR >= 0 {
+		syscall.Close(p.pipeR)
+	}
+	if p.pipeW >= 0 && p.pipeW != p.pipeR {
+		syscall.Close(p.pipeW)
+	}
+	p.pipeR, p.pipeW = -1, -1
+	p.wakeMu.Unlock()
 	p.mu.Unlock()
 }
 

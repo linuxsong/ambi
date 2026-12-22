@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -51,7 +52,35 @@ var (
 	selSendEvent        = objc.RegisterName("sendEvent:")
 	sendEventSubclasses = map[objc.Class]objc.Class{}
 	modeNameBuf         [256]byte
+	ffiPanicGuard       atomic.Pointer[panicGuard]
 )
+
+type panicGuard struct {
+	tripped func() bool
+	catch   func(any)
+}
+
+// SetPanicGuard installs callbacks allowing the host platform to capture panics
+// raised inside run-loop observer and sendEvent: trampolines without creating a
+// reverse dependency on internal/platform.
+func SetPanicGuard(tripped func() bool, catch func(any)) {
+	if tripped == nil && catch == nil {
+		ffiPanicGuard.Store(nil)
+		return
+	}
+	ffiPanicGuard.Store(&panicGuard{tripped: tripped, catch: catch})
+}
+
+func guardTripped() bool {
+	g := ffiPanicGuard.Load()
+	return g != nil && g.tripped != nil && g.tripped()
+}
+
+func guardCatch(val any) {
+	if g := ffiPanicGuard.Load(); g != nil && g.catch != nil {
+		g.catch(val)
+	}
+}
 
 // objcSuper is struct objc_super for objc_msgSendSuper2: lookup starts at
 // the superclass of class. The overriding class is passed explicitly, as in
@@ -126,6 +155,14 @@ func loadLibs() error {
 		return errors.New("runlooptrace: kCFRunLoopCommonModes is nil")
 	}
 	firstCB = purego.NewCallback(func(_ uintptr, activity uint64, _ uintptr) {
+		defer func() {
+			if r := recover(); r != nil {
+				guardCatch(r)
+			}
+		}()
+		if guardTripped() {
+			return
+		}
 		r := active
 		if r == nil {
 			return
@@ -151,6 +188,14 @@ func loadLibs() error {
 		r.Add(t, k, 0, currentMode(r))
 	})
 	lastCB = purego.NewCallback(func(_ uintptr, _ uint64, _ uintptr) {
+		defer func() {
+			if r := recover(); r != nil {
+				guardCatch(r)
+			}
+		}()
+		if guardTripped() {
+			return
+		}
 		if r := active; r != nil {
 			r.Add(caCurrentMediaTime(), Wait1, 0, currentMode(r))
 		}
@@ -282,7 +327,19 @@ func InterceptSendEvent(obj objc.ID) error {
 		var err error
 		sub, err = objc.RegisterClass(fmt.Sprintf("RunLoopTraceSendEvent%d", len(sendEventSubclasses)+1), orig, nil, nil,
 			[]objc.MethodDef{{Cmd: selSendEvent, Fn: func(self objc.ID, cmd objc.SEL, event objc.ID) {
-				Event(Send, event)
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							guardCatch(r)
+						}
+					}()
+					if guardTripped() {
+						return
+					}
+					Event(Send, event)
+				}()
+				// Always forward sendEvent: so AppKit consumes [NSApp stop:]'s
+				// dummy event and unwinds the loop cleanly.
 				msgSuperID(&objcSuper{receiver: self, class: defined}, cmd, event)
 			}}})
 		if err != nil {

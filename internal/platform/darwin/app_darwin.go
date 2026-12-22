@@ -231,13 +231,21 @@ func (a *app) Run(ready func()) error {
 	defer func() {
 		a.running = false
 		if g.Tripped() {
-			a.minimalTeardownOnFatal(g)
+			a.minimalTeardownOnFatal()
+			g.RethrowIfFatal()
 			return
 		}
-		a.WatchScrollbarPreference(nil)
-		a.WatchSystemPreferences(nil)
-		a.WatchDisplays(nil)
+		a.stopRunWatches(g)
+		if g.Tripped() {
+			a.minimalTeardownOnFatal()
+			g.RethrowIfFatal()
+			return
+		}
 		platform.EndActiveFFIGuard(g)
+		g.DisarmWatchdog()
+		if g.Tripped() {
+			g.RethrowIfFatal()
+		}
 	}()
 	if a.launched {
 		// A second Run does not finish launching again; deliver ready from
@@ -260,20 +268,46 @@ func (a *app) Run(ready func()) error {
 		send(a.nsApp, "run")
 	})
 	if g.Tripped() {
-		a.minimalTeardownOnFatal(g)
-		g.RethrowIfFatal()
+		return nil
 	}
 	a.running = false
 	if hook := a.shutdownHook; hook != nil {
 		a.shutdownHook = nil
 		hook()
+		if g.Tripped() {
+			return nil
+		}
 	}
 	a.shutdown()
+	if g.Tripped() {
+		return nil
+	}
 	a.flushClipboard()
+	if g.Tripped() {
+		return nil
+	}
 	a.finishPresentationFeedback()
+	if g.Tripped() {
+		return nil
+	}
 	a.stopRunLoopTrace()
-	platform.EndActiveFFIGuard(g)
 	return nil
+}
+
+func (a *app) ffiTripped() bool {
+	return a.ffi != nil && a.ffi.Tripped()
+}
+
+func (a *app) stopRunWatches(g *platform.FFIGuard) {
+	a.WatchScrollbarPreference(nil)
+	if g.Tripped() {
+		return
+	}
+	a.WatchSystemPreferences(nil)
+	if g.Tripped() {
+		return
+	}
+	a.WatchDisplays(nil)
 }
 
 func (a *app) trackWindow(w *window) {
@@ -401,12 +435,28 @@ func (a *app) FlushPendingDestroys() {
 }
 
 func (a *app) shutdown() {
+	if a.ffiTripped() {
+		a.minimalTeardownOnFatal()
+		return
+	}
 	a.shuttingDown = true
 	a.cancelAllFilePanels()
+	if a.ffiTripped() {
+		a.minimalTeardownOnFatal()
+		return
+	}
 	a.cancelAllWebDataClears()
+	if a.ffiTripped() {
+		a.minimalTeardownOnFatal()
+		return
+	}
 	for _, t := range slices.Clone(a.trays) {
 		if t != nil {
 			t.Close()
+			if a.ffiTripped() {
+				a.minimalTeardownOnFatal()
+				return
+			}
 		}
 	}
 	for len(a.windows) > 0 {
@@ -417,6 +467,10 @@ func (a *app) shutdown() {
 			if w != nil && !w.closed {
 				progressed = true
 				w.Close()
+				if a.ffiTripped() {
+					a.minimalTeardownOnFatal()
+					return
+				}
 			}
 		}
 		if !progressed {
@@ -426,9 +480,17 @@ func (a *app) shutdown() {
 	for _, w := range slices.Clone(a.windows) {
 		if w != nil {
 			w.releaseSheetHold()
+			if a.ffiTripped() {
+				a.minimalTeardownOnFatal()
+				return
+			}
 		}
 	}
 	a.FlushPendingDestroys()
+	if a.ffiTripped() {
+		a.minimalTeardownOnFatal()
+		return
+	}
 	a.mu.Lock()
 	a.dead.Store(true)
 	q := a.queue
@@ -562,34 +624,39 @@ func (a *app) unwindOnMainForFatal() {
 	if a == nil || a.nsApp == 0 || !isMainThread() {
 		return
 	}
-	if menu := send(a.nsApp, "mainMenu"); menu != 0 {
-		send(menu, "cancelTrackingWithoutAnimation")
-	}
-	for _, t := range a.trays {
-		if t != nil && t.menu != 0 {
-			send(t.menu, "cancelTrackingWithoutAnimation")
+	withPool(func() {
+		if menu := send(a.nsApp, "mainMenu"); menu != 0 {
+			send(menu, "cancelTrackingWithoutAnimation")
 		}
-	}
-	if send(a.nsApp, "modalWindow") != 0 && a.abortModalWakes.Add(1) <= maxAbortModalWakes {
-		send(a.nsApp, "stopModal")
+		for _, t := range a.trays {
+			if t != nil && t.menu != 0 {
+				send(t.menu, "cancelTrackingWithoutAnimation")
+			}
+		}
+		if send(a.nsApp, "modalWindow") != 0 && a.abortModalWakes.Add(1) <= maxAbortModalWakes {
+			send(a.nsApp, "stopModal")
+			send(a.nsApp, "postEvent:atStart:", applicationDefinedEvent(), true)
+			a.wake()
+			return
+		}
+		send(a.nsApp, "stop:", objc.ID(0))
 		send(a.nsApp, "postEvent:atStart:", applicationDefinedEvent(), true)
-		a.wake()
-		return
-	}
-	send(a.nsApp, "stop:", objc.ID(0))
-	send(a.nsApp, "postEvent:atStart:", applicationDefinedEvent(), true)
+	})
 }
 
-func (a *app) minimalTeardownOnFatal(g *platform.FFIGuard) {
+func (a *app) minimalTeardownOnFatal() {
 	a.running = false
 	a.dead.Store(true)
-	a.ffi = nil
-	platform.EndActiveFFIGuard(g)
 }
 
 // runLoopPerformCallback is the CFRunLoopSource perform function, created
 // once per process.
 var runLoopPerformCallback = purego.NewCallback(func(info uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.CatchActiveFFIPanic(r)
+		}
+	}()
 	a := testRunLoopApp.Load()
 	if a == nil {
 		a = theApp
@@ -600,25 +667,20 @@ var runLoopPerformCallback = purego.NewCallback(func(info uintptr) {
 		}
 		return
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			platform.CatchActiveFFIPanic(r)
-		}
-	}()
 	if a != nil {
 		a.drainPosted()
 	}
 })
 
 var reclaimRunLoopPerformCallback = purego.NewCallback(func(info uintptr) {
-	if platform.ActiveFFITripped() {
-		return
-	}
 	defer func() {
 		if r := recover(); r != nil {
 			platform.CatchActiveFFIPanic(r)
 		}
 	}()
+	if platform.ActiveFFITripped() {
+		return
+	}
 	if a := testRunLoopApp.Load(); a != nil {
 		a.drainReclaimSafepoint()
 		return

@@ -8,7 +8,7 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
-func TestFFIFailFastAbortBypassesWakePending(t *testing.T) {
+func TestFFIFailFastAbortBypassesWakePendingAndRetries(t *testing.T) {
 	origPost := postWakeMessage
 	defer func() { postWakeMessage = origPost }()
 
@@ -18,7 +18,7 @@ func TestFFIFailFastAbortBypassesWakePending(t *testing.T) {
 		posts++
 		postedHWND = hwnd
 		postedMsg = m
-		return true
+		return posts >= 3
 	}
 
 	p := &plat{wakePending: true}
@@ -32,8 +32,29 @@ func TestFFIFailFastAbortBypassesWakePending(t *testing.T) {
 	if p.ffi.state.Load() != 1 {
 		t.Fatalf("abort state = %d, want 1", p.ffi.state.Load())
 	}
-	if posts != 1 || postedHWND != 0x1234 || postedMsg != wmAmbiPost {
-		t.Fatalf("postWakeMessage posts=%d hwnd=%#x msg=%#x", posts, postedHWND, postedMsg)
+	if posts != 3 || postedHWND != 0x1234 || postedMsg != wmAmbiPost {
+		t.Fatalf("postWakeMessage posts=%d hwnd=%#x msg=%#x, want 3/0x1234/wmAmbiPost", posts, postedHWND, postedMsg)
+	}
+}
+
+func TestFFIFailFastWndProcBlocksCloseAndQueryEndSession(t *testing.T) {
+	g := platform.NewFFIGuard(nil)
+	defer g.DisarmWatchdog()
+	platform.BeginActiveFFIGuard(g)
+	defer platform.EndActiveFFIGuard(g)
+
+	g.Catch("win32-close-guard")
+	if got := wndProc(0, wmClose, 0, 0); got != 0 {
+		t.Fatalf("tripped wndProc(WM_CLOSE) = %d, want 0", got)
+	}
+	if got := wndProc(0, wmQueryEndSession, 0, 0); got != 0 {
+		t.Fatalf("tripped wndProc(WM_QUERYENDSESSION) = %d, want 0", got)
+	}
+	if got := wndProcFallback(0, wmClose, 0, 0); got != 0 {
+		t.Fatalf("wndProcFallback(WM_CLOSE) = %d, want 0", got)
+	}
+	if got := wndProcFallback(0, wmQueryEndSession, 0, 0); got != 0 {
+		t.Fatalf("wndProcFallback(WM_QUERYENDSESSION) = %d, want 0", got)
 	}
 }
 
@@ -76,7 +97,8 @@ func TestFFIFailFastShutdownShortCircuitsWhenTripped(t *testing.T) {
 	if !p.isDead() {
 		t.Fatal("expected minimalTeardownOnFatal to mark plat dead")
 	}
-	if platform.ActiveFFIGuard() != nil {
-		t.Fatal("expected ActiveFFIGuard to be cleared")
+	// ActiveFFIGuard must stay armed until RethrowIfFatal unwinds or next Run replaces it.
+	if platform.ActiveFFIGuard() != g {
+		t.Fatal("expected ActiveFFIGuard to remain set until process exit")
 	}
 }

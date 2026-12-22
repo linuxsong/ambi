@@ -53,6 +53,12 @@ type AppHandle interface {
 // AgentHook receives instance-scoped lifecycle and waiter notifications from a
 // core app so internal/agentserver can track windows and tear down sessions
 // without importing ambi/core or maintaining global registries.
+//
+// The window argument carries an AgentWindow; hooks must tolerate and ignore
+// values that do not implement AgentWindow. OnWindowRemoved drains waiters with
+// onClose=true semantics. While core calls OnResolveWaiters(window) from the
+// post_commit exit, window.WaitState() reports WaitersReady and Stable with
+// allowProducing=true (permitting framePostCommit).
 type AgentHook interface {
 	OnWindowAdded(window any)
 	OnWindowRemoved(window any)

@@ -119,30 +119,6 @@ func stageVerifiedReaderIntoRoot(in io.Reader, dstRoot *os.Root, dstName, wantSH
 
 var lookupPinnedPackage = nativedeps.Lookup
 
-// stagePinnedDependency copies src into dir, verifies its SHA-256 digest and
-// pinned size against internal/nativedeps, and returns the private staged copy
-// path. Packaging only reads the staged copy so reinstalling libraries
-// concurrently cannot mutate the final bundle.
-func stagePinnedDependency(component, target, srcPath, dir string) (string, error) {
-	pkg, ok := lookupPinnedPackage(component, target)
-	if !ok {
-		return "", fmt.Errorf("no pinned %s dependency for target %s", component, target)
-	}
-	var primarySize int64
-	for _, f := range pkg.Files {
-		if f.Path == pkg.PrimaryFile {
-			primarySize = f.Size
-			break
-		}
-	}
-	dstRoot, err := os.OpenRoot(dir)
-	if err != nil {
-		return "", err
-	}
-	defer dstRoot.Close()
-	return stageVerifiedFileIntoRoot(srcPath, dstRoot, component+"-"+randomStageSuffix(), pkg.PrimarySHA256, primarySize, 0o755, component, pkg.Version, target)
-}
-
 // stagePinnedBundleComponent snapshots and verifies the pinned primary binary
 // together with all distribution license notices and version sidecar metadata
 // into an isolated component staging directory inside dir, eliminating TOCTOU

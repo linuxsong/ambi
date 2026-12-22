@@ -387,7 +387,7 @@ func TestWindowsBundleRejectsEmptyAccessKitFileOrVersion(t *testing.T) {
 		if err := os.WriteFile(s.AccessKit+".VERSION", []byte("0.23.2\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		// Simulate stagePinnedDependency relocating s.AccessKit into a temp path while preserving accessKitSrc.
+		// Simulate stagePinnedBundleComponent relocating s.AccessKit into a temp path while preserving accessKitSrc.
 		staged := filepath.Join(t.TempDir(), "accesskit-staged")
 		if err := os.WriteFile(staged, []byte("accesskit fixture"), 0o644); err != nil {
 			t.Fatal(err)

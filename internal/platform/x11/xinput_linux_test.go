@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"math"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 	"unsafe"
@@ -227,6 +228,9 @@ func verifyXInputSelection(t *testing.T, p *plat, window uint64) {
 	}
 	purego.RegisterFunc(&getSelected, sym)
 	windowEvents := []int{xiMotion, xiButtonPress, xiButtonRelease}
+	if p.xi.minor >= 2 {
+		windowEvents = append(windowEvents, xiTouchBegin, xiTouchUpdate, xiTouchEnd, xiTouchOwnership)
+	}
 	if p.xi.minor >= 4 {
 		windowEvents = append(windowEvents, xiPinchBegin, xiPinchUpdate, xiPinchEnd)
 	}
@@ -281,6 +285,8 @@ func TestXInputLayouts(t *testing.T) {
 	var info xiDeviceInfo
 	var val xiValuatorInfo
 	var scr xiScrollInfo
+	var touchCls xiTouchClassInfo
+	var touchOwn xiTouchOwnershipEvent
 	var pinch xiPinchEvent
 	check("sizeof XGenericEventCookie", unsafe.Sizeof(cookie), 56)
 	check("XGenericEventCookie.extension", unsafe.Offsetof(cookie.Extension), 32)
@@ -301,6 +307,18 @@ func TestXInputLayouts(t *testing.T) {
 	check("XIValuatorClassInfo.value", unsafe.Offsetof(val.Value), 40)
 	check("sizeof XIScrollClassInfo", unsafe.Sizeof(scr), 32)
 	check("XIScrollClassInfo.increment", unsafe.Offsetof(scr.Increment), 16)
+	check("sizeof XITouchClassInfo", unsafe.Sizeof(touchCls), 16)
+	check("XITouchClassInfo.mode", unsafe.Offsetof(touchCls.Mode), 8)
+	check("XITouchClassInfo.num_touches", unsafe.Offsetof(touchCls.NumTouches), 12)
+	check("sizeof XITouchOwnershipEvent", unsafe.Sizeof(touchOwn), 96)
+	check("XITouchOwnershipEvent.time", unsafe.Offsetof(touchOwn.Time), 40)
+	check("XITouchOwnershipEvent.deviceid", unsafe.Offsetof(touchOwn.Device), 48)
+	check("XITouchOwnershipEvent.sourceid", unsafe.Offsetof(touchOwn.Source), 52)
+	check("XITouchOwnershipEvent.touchid", unsafe.Offsetof(touchOwn.TouchID), 56)
+	check("XITouchOwnershipEvent.root", unsafe.Offsetof(touchOwn.Root), 64)
+	check("XITouchOwnershipEvent.event", unsafe.Offsetof(touchOwn.Event), 72)
+	check("XITouchOwnershipEvent.child", unsafe.Offsetof(touchOwn.Child), 80)
+	check("XITouchOwnershipEvent.flags", unsafe.Offsetof(touchOwn.Flags), 88)
 	check("sizeof XIGesturePinchEvent", unsafe.Sizeof(pinch), 208)
 	check("XIGesturePinchEvent.scale", unsafe.Offsetof(pinch.Scale), 152)
 	check("XIGesturePinchEvent.flags", unsafe.Offsetof(pinch.Flags), 168)
@@ -326,7 +344,13 @@ func TestXInputInitFallbacks(t *testing.T) {
 				}
 				return 0
 			},
-			internAtom: func(_ uintptr, name string, _ int32) uint64 {
+			internAtom: func(_ uintptr, name string, onlyIfExists int32) uint64 {
+				if name == "Abs MT Pressure" {
+					if onlyIfExists != 0 {
+						t.Errorf("Abs MT Pressure must be interned with onlyIfExists=0, got %d", onlyIfExists)
+					}
+					return 401
+				}
 				for i, prop := range xiTouchpadProperties {
 					if prop == name {
 						return uint64(300 + i)
@@ -412,13 +436,48 @@ func TestXInputInitFallbacks(t *testing.T) {
 		if p.xi == nil || !p.xi.xwayland || p.xi.minor != 1 {
 			t.Fatalf("unexpected xi state: %+v", p.xi)
 		}
-		p.xi.selectWindow(0, 42)
-		if len(windowMasks) != 1 || windowMasks[0][xiPinchBegin/8]&(1<<(xiPinchBegin%8)) != 0 {
-			t.Fatalf("XI 2.1 selectWindow masks = %x, expected single non-pinch mask", windowMasks)
+		p.xi.selectWindow(0, 42, nil)
+		if len(windowMasks) != 1 || xiMaskHasAll(windowMasks[0], []int{xiTouchBegin}) || xiMaskHasAll(windowMasks[0], []int{xiPinchBegin}) {
+			t.Fatalf("XI 2.1 selectWindow masks = %x, expected single mouse-only mask", windowMasks)
+		}
+		if p.xi.touch.isSelected(42) {
+			t.Fatal("XI 2.1 must not mark touch selected")
 		}
 	})
 
-	t.Run("XI 2.4 selects scroll then pinch", func(t *testing.T) {
+	t.Run("XI 2.2 selects scroll then touch", func(t *testing.T) {
+		var windowMasks [][]byte
+		p := &plat{x: newStubXlib(true, false), root: 1}
+		p.initXInput(&xiAPI{
+			queryVersion: func(_ uintptr, major, minor *int32) int32 {
+				*major, *minor = 2, 2
+				return 0
+			},
+			selectEvents: func(_ uintptr, win uint64, mask *xiEventMask, _ int32) int32 {
+				if win != p.root {
+					windowMasks = append(windowMasks, append([]byte(nil), unsafe.Slice(mask.Mask, mask.Length)...))
+				}
+				return 0
+			},
+			queryDevice: func(_ uintptr, _ int32, count *int32) *xiDeviceInfo {
+				*count = 0
+				return nil
+			},
+		})
+		if p.xi == nil || p.xi.minor != 2 || p.xi.pressureAtom != 401 {
+			t.Fatalf("unexpected xi state: %+v", p.xi)
+		}
+		p.xi.selectWindow(0, 42, nil)
+		touchEvents := []int{xiTouchBegin, xiTouchUpdate, xiTouchEnd, xiTouchOwnership}
+		if len(windowMasks) != 2 || !xiMaskHasAll(windowMasks[1], touchEvents) || xiMaskHasAll(windowMasks[1], []int{xiPinchBegin}) {
+			t.Fatalf("XI 2.2 selectWindow masks = %x, expected mouse then touch without pinch", windowMasks)
+		}
+		if !p.xi.touch.isSelected(42) {
+			t.Fatal("XI 2.2 must mark touch selected")
+		}
+	})
+
+	t.Run("XI 2.4 selects scroll then touch then pinch", func(t *testing.T) {
 		var windowMasks [][]byte
 		p := &plat{x: newStubXlib(true, false), root: 1}
 		p.initXInput(&xiAPI{
@@ -437,15 +496,136 @@ func TestXInputInitFallbacks(t *testing.T) {
 				return nil
 			},
 		})
-		if p.xi == nil || p.xi.xwayland || p.xi.minor != 4 {
+		if p.xi == nil || p.xi.xwayland || p.xi.minor != 4 || p.xi.pressureAtom != 401 {
 			t.Fatalf("unexpected xi state: %+v", p.xi)
 		}
-		p.xi.selectWindow(0, 42)
-		if len(windowMasks) != 2 || windowMasks[1][xiPinchBegin/8]&(1<<(xiPinchBegin%8)) == 0 {
-			t.Fatalf("XI 2.4 selectWindow masks = %x, expected scroll+pinch fallback pair", windowMasks)
+		p.xi.selectWindow(0, 42, nil)
+		touchEvents := []int{xiTouchBegin, xiTouchUpdate, xiTouchEnd, xiTouchOwnership}
+		pinchEvents := []int{xiPinchBegin, xiPinchUpdate, xiPinchEnd}
+		if len(windowMasks) != 3 || !xiMaskHasAll(windowMasks[1], touchEvents) || !xiMaskHasAll(windowMasks[2], append(touchEvents, pinchEvents...)) {
+			t.Fatalf("XI 2.4 selectWindow masks = %x, expected mouse -> touch -> touch+pinch", windowMasks)
 		}
-		if p.xi.selectEvents(0, 42, xiAllMasterDevices, -1, 99) || len(windowMasks) != 2 {
+		if !p.xi.touch.isSelected(42) {
+			t.Fatal("XI 2.4 must mark touch selected")
+		}
+		if p.xi.selectEvents(0, 42, xiAllMasterDevices, -1, 99) || len(windowMasks) != 3 {
 			t.Fatalf("out-of-range events should not send empty mask: masks=%x", windowMasks)
+		}
+	})
+
+	t.Run("XI 2.4 server rejects touch mask asynchronously", func(t *testing.T) {
+		var windowMasks [][]byte
+		var selectedMask [4]byte
+		selectedMask[xiMotion/8] |= 1 << (xiMotion % 8)
+		selectedMask[xiButtonPress/8] |= 1 << (xiButtonPress % 8)
+		selectedMask[xiButtonRelease/8] |= 1 << (xiButtonRelease % 8)
+		selected := []xiEventMask{
+			{Device: xiAllDevices, Length: int32(len(selectedMask)), Mask: &selectedMask[0]},
+			{Device: xiAllMasterDevices, Length: int32(len(selectedMask)), Mask: &selectedMask[0]},
+		}
+		freed := 0
+		p := &plat{x: newStubXlib(true, false), root: 1}
+		p.initXInput(&xiAPI{
+			queryVersion: func(_ uintptr, major, minor *int32) int32 {
+				*major, *minor = 2, 4
+				return 0
+			},
+			selectEvents: func(_ uintptr, win uint64, mask *xiEventMask, _ int32) int32 {
+				if win != p.root {
+					windowMasks = append(windowMasks, append([]byte(nil), unsafe.Slice(mask.Mask, mask.Length)...))
+				}
+				return 0
+			},
+			getSelectedEvents: func(_ uintptr, _ uint64, count *int32) *xiEventMask {
+				*count = int32(len(selected))
+				return &selected[0]
+			},
+			queryDevice: func(_ uintptr, _ int32, count *int32) *xiDeviceInfo {
+				*count = 0
+				return nil
+			},
+		})
+		p.xi.selectWindow(0, 42, func(unsafe.Pointer) int32 { freed++; return 0 })
+		if freed != 1 {
+			t.Fatalf("expected XFree once on getSelectedEvents buffer, got %d", freed)
+		}
+		if p.xi.touch.isSelected(42) {
+			t.Fatal("rejected touch mask must not mark window selected")
+		}
+		mouseEvents := []int{xiMotion, xiButtonPress, xiButtonRelease}
+		pinchEvents := []int{xiPinchBegin, xiPinchUpdate, xiPinchEnd}
+		if len(windowMasks) != 4 ||
+			!xiMaskHasAll(windowMasks[2], mouseEvents) || xiMaskHasAll(windowMasks[2], []int{xiTouchBegin}) ||
+			!xiMaskHasAll(windowMasks[3], append(slices.Clone(mouseEvents), pinchEvents...)) || xiMaskHasAll(windowMasks[3], []int{xiTouchBegin}) {
+			t.Fatalf("XI 2.4 fallback masks = %x, expected mouse -> withTouch -> mouse -> mouse+pinch without touch", windowMasks)
+		}
+		// Verify nil return, non-positive count, and non-zero dpy without getSelectedEvents stub fail closed.
+		p.xi.api.getSelectedEvents = func(_ uintptr, _ uint64, count *int32) *xiEventMask {
+			*count = 0
+			return nil
+		}
+		if p.xi.touchSelectionAccepted(0, 42, nil) {
+			t.Fatal("nil getSelectedEvents must fail closed")
+		}
+		p.xi.api.getSelectedEvents = func(_ uintptr, _ uint64, count *int32) *xiEventMask {
+			*count = 0
+			return &selected[0]
+		}
+		if p.xi.touchSelectionAccepted(0, 42, func(unsafe.Pointer) int32 { freed++; return 0 }) || freed != 2 {
+			t.Fatalf("zero count must fail closed and free buffer, freed=%d", freed)
+		}
+		var fullTouchMask [4]byte
+		for _, ev := range []int{xiTouchBegin, xiTouchUpdate, xiTouchEnd, xiTouchOwnership} {
+			fullTouchMask[ev/8] |= 1 << (ev % 8)
+		}
+		accepted := []xiEventMask{{Device: xiAllMasterDevices, Length: int32(len(fullTouchMask)), Mask: &fullTouchMask[0]}}
+		p.xi.api.getSelectedEvents = func(_ uintptr, _ uint64, count *int32) *xiEventMask {
+			*count = int32(len(accepted))
+			return &accepted[0]
+		}
+		if !p.xi.touchSelectionAccepted(0, 42, func(unsafe.Pointer) int32 { freed++; return 0 }) || freed != 3 {
+			t.Fatalf("full touch mask must be accepted and freed, freed=%d", freed)
+		}
+		p.xi.api.getSelectedEvents = nil
+		if p.xi.touchSelectionAccepted(1, 42, nil) {
+			t.Fatal("real display without getSelectedEvents must fail closed")
+		}
+	})
+
+	t.Run("XI 2.2 server rejects touch mask resets to mouse", func(t *testing.T) {
+		var windowMasks [][]byte
+		p := &plat{x: newStubXlib(true, false), root: 1}
+		p.initXInput(&xiAPI{
+			queryVersion: func(_ uintptr, major, minor *int32) int32 {
+				*major, *minor = 2, 2
+				return 0
+			},
+			selectEvents: func(_ uintptr, win uint64, mask *xiEventMask, _ int32) int32 {
+				if win != p.root {
+					windowMasks = append(windowMasks, append([]byte(nil), unsafe.Slice(mask.Mask, mask.Length)...))
+				}
+				return 0
+			},
+			getSelectedEvents: func(_ uintptr, _ uint64, count *int32) *xiEventMask {
+				*count = 0
+				return nil
+			},
+			queryDevice: func(_ uintptr, _ int32, count *int32) *xiDeviceInfo {
+				*count = 0
+				return nil
+			},
+		})
+		p.xi.selectWindow(0, 42, nil)
+		if p.xi.touch.isSelected(42) {
+			t.Fatal("rejected touch mask must not mark XI 2.2 window selected")
+		}
+		mouseEvents := []int{xiMotion, xiButtonPress, xiButtonRelease}
+		if len(windowMasks) != 3 ||
+			!xiMaskHasAll(windowMasks[1], []int{xiTouchBegin, xiTouchUpdate, xiTouchEnd, xiTouchOwnership}) ||
+			!xiMaskHasAll(windowMasks[2], mouseEvents) ||
+			xiMaskHasAll(windowMasks[2], []int{xiTouchBegin}) ||
+			xiMaskHasAll(windowMasks[2], []int{xiPinchBegin}) {
+			t.Fatalf("XI 2.2 fallback masks = %x, expected mouse -> withTouch -> mouse", windowMasks)
 		}
 	})
 }

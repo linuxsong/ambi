@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/bits"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -22,22 +23,31 @@ const (
 	xiButtonRelease    = 5
 	xiMotion           = 6
 	xiHierarchyChanged = 11
+	xiTouchBegin       = 18
+	xiTouchUpdate      = 19
+	xiTouchEnd         = 20
+	xiTouchOwnership   = 21
 	xiPointerEmulated  = 1 << 16
+	xiTouchPendingEnd  = 1 << 16
 
 	xiSlavePointer     = 3
 	xiValuatorClass    = 2
 	xiScrollClass      = 3
+	xiTouchClass       = 8
 	xiScrollVertical   = 1
 	xiScrollHorizontal = 2
+	xiDirectTouch      = 1
+	xiDependentTouch   = 2
 )
 
 type xiAPI struct {
-	queryVersion     func(uintptr, *int32, *int32) int32
-	selectEvents     func(uintptr, uint64, *xiEventMask, int32) int32
-	queryDevice      func(uintptr, int32, *int32) *xiDeviceInfo
-	freeDeviceInfo   func(*xiDeviceInfo)
-	getProperty      func(uintptr, int32, uint64, int64, int64, int32, uint64, *uint64, *int32, *uint64, *uint64, **byte) int32
-	getClientPointer func(uintptr, uint64, *int32) int32
+	queryVersion      func(uintptr, *int32, *int32) int32
+	selectEvents      func(uintptr, uint64, *xiEventMask, int32) int32
+	getSelectedEvents func(uintptr, uint64, *int32) *xiEventMask
+	queryDevice       func(uintptr, int32, *int32) *xiDeviceInfo
+	freeDeviceInfo    func(*xiDeviceInfo)
+	getProperty       func(uintptr, int32, uint64, int64, int64, int32, uint64, *uint64, *int32, *uint64, *uint64, **byte) int32
+	getClientPointer  func(uintptr, uint64, *int32) int32
 }
 
 var loadXInput = sync.OnceValue(func() *xiAPI {
@@ -52,6 +62,7 @@ var loadXInput = sync.OnceValue(func() *xiAPI {
 	}{
 		{"XIQueryVersion", &xi.queryVersion},
 		{"XISelectEvents", &xi.selectEvents},
+		{"XIGetSelectedEvents", &xi.getSelectedEvents},
 		{"XIQueryDevice", &xi.queryDevice},
 		{"XIFreeDeviceInfo", &xi.freeDeviceInfo},
 		{"XIGetProperty", &xi.getProperty},
@@ -147,6 +158,39 @@ type xiScrollInfo struct {
 	Flags             int32
 }
 
+type xiTouchClassInfo struct {
+	xiClass
+	Mode       int32
+	NumTouches int32
+}
+
+type xiTouchOwnershipEvent struct {
+	xiHeader
+	Time    uint64
+	Device  int32
+	Source  int32
+	TouchID uint32
+	_       uint32
+	Root    uint64
+	Event   uint64
+	Child   uint64
+	Flags   int32
+	_       int32
+}
+
+const (
+	xiTouchNone uint8 = iota
+	xiTouchDirect
+	xiTouchDependent
+)
+
+type xiPressureAxis struct {
+	number int32
+	min    float64
+	max    float64
+	valid  bool
+}
+
 type xiAxis struct {
 	number    int32
 	direction uint8
@@ -156,8 +200,10 @@ type xiAxis struct {
 }
 
 type xiDevice struct {
-	axes    []xiAxis
-	precise bool
+	axes      []xiAxis
+	precise   bool
+	touchMode uint8
+	pressure  xiPressureAxis
 
 	// A first absolute sample establishes the baseline after entering a
 	// window. A legacy button paired with that sample can supply a notch.
@@ -171,14 +217,16 @@ const (
 )
 
 type xInput struct {
-	api        *xiAPI
-	opcode     int32
-	minor      int32
-	xwayland   bool
-	properties [3]uint64
-	devices    map[int32]*xiDevice
-	gesture    xiScrollGesture
-	pinch      xiPinch
+	api          *xiAPI
+	opcode       int32
+	minor        int32
+	xwayland     bool
+	properties   [3]uint64
+	pressureAtom uint64
+	devices      map[int32]*xiDevice
+	gesture      xiScrollGesture
+	pinch        xiPinch
+	touch        xiTouchState
 }
 
 var xiTouchpadProperties = [...]string{"libinput Tapping Enabled", "Synaptics Off", "Raw Touch Passthrough"}
@@ -203,19 +251,79 @@ func (p *plat) initXInput(api *xiAPI) {
 	for i, name := range xiTouchpadProperties {
 		xi.properties[i] = p.x.internAtom(p.dpy, name, 0)
 	}
+	xi.pressureAtom = p.x.internAtom(p.dpy, "Abs MT Pressure", 0)
 	p.xi = xi
 	p.refreshXInputDevices()
 }
 
-func (xi *xInput) selectWindow(dpy uintptr, window uint64) {
+func (xi *xInput) selectWindow(dpy uintptr, window uint64, free func(unsafe.Pointer) int32) {
 	events := []int{xiMotion, xiButtonPress, xiButtonRelease}
 	xi.selectEvents(dpy, window, xiAllMasterDevices, events...)
-	if xi.minor >= 4 {
-		// A rejected pinch selection must leave scrolling available. The
-		// second selection replaces the first on success.
-		events = append(events, xiPinchBegin, xiPinchUpdate, xiPinchEnd)
-		xi.selectEvents(dpy, window, xiAllMasterDevices, events...)
+	if xi.minor >= 2 {
+		withTouch := []int{
+			xiMotion, xiButtonPress, xiButtonRelease,
+			xiTouchBegin, xiTouchUpdate, xiTouchEnd, xiTouchOwnership,
+		}
+		ok := xi.selectEvents(dpy, window, xiAllMasterDevices, withTouch...)
+		if ok && xi.touchSelectionAccepted(dpy, window, free) {
+			events = withTouch
+			xi.touch.markSelected(window)
+		} else if ok {
+			// Restore the mouse-only mask when the server rejected touch bits
+			// asynchronously so neither XI 2.2/2.3 nor a failed XI 2.4 pinch
+			// selection leaves stale touch bits active.
+			xi.selectEvents(dpy, window, xiAllMasterDevices, events...)
+		}
 	}
+	if xi.minor >= 4 {
+		// A rejected pinch selection must leave scroll and touch available.
+		// The subsequent selection replaces the prior one on success.
+		withPinch := append(slices.Clone(events), xiPinchBegin, xiPinchUpdate, xiPinchEnd)
+		xi.selectEvents(dpy, window, xiAllMasterDevices, withPinch...)
+	}
+}
+
+func (xi *xInput) touchSelectionAccepted(dpy uintptr, window uint64, free func(unsafe.Pointer) int32) bool {
+	if xi.api != nil && xi.api.getSelectedEvents != nil {
+		return xi.verifySelectedEvents(dpy, window, free, xiAllMasterDevices,
+			xiTouchBegin, xiTouchUpdate, xiTouchEnd, xiTouchOwnership)
+	}
+	// Pure unit tests without a display connection or getSelectedEvents stub
+	// trust selectEvents directly.
+	return dpy == 0
+}
+
+func (xi *xInput) verifySelectedEvents(dpy uintptr, window uint64, free func(unsafe.Pointer) int32, device int32, events ...int) bool {
+	var count int32
+	selected := xi.api.getSelectedEvents(dpy, window, &count)
+	if selected == nil {
+		return false
+	}
+	if free != nil {
+		defer free(unsafe.Pointer(selected))
+	}
+	if count <= 0 {
+		return false
+	}
+	for _, selection := range unsafe.Slice(selected, count) {
+		if selection.Device != device || selection.Mask == nil || selection.Length <= 0 {
+			continue
+		}
+		mask := unsafe.Slice(selection.Mask, selection.Length)
+		if xiMaskHasAll(mask, events) {
+			return true
+		}
+	}
+	return false
+}
+
+func xiMaskHasAll(mask []byte, events []int) bool {
+	for _, event := range events {
+		if event < 0 || event/8 >= len(mask) || mask[event/8]&(1<<(event%8)) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (xi *xInput) selectEvents(dpy uintptr, window uint64, device int32, events ...int) bool {
@@ -259,14 +367,7 @@ func (p *plat) refreshXInputDevices() {
 		if info.Classes != nil && info.ClassCount > 0 {
 			classes = unsafe.Slice(info.Classes, info.ClassCount)
 		}
-		for _, class := range classes {
-			if class != nil && class.Type == xiScrollClass {
-				scroll := (*xiScrollInfo)(unsafe.Pointer(class))
-				if axis := xiLoadAxis(scroll, classes); axis.increment != 0 {
-					d.axes = append(d.axes, axis)
-				}
-			}
-		}
+		xi.parseDeviceClasses(d, classes)
 		if !xi.xwayland && !xiXWaylandDevice(info.Name) {
 			for _, atom := range xi.properties {
 				if p.xiBoolProperty(info.ID, atom) {
@@ -278,6 +379,52 @@ func (p *plat) refreshXInputDevices() {
 		devices[info.ID] = d
 	}
 	xi.devices = devices
+}
+
+func (xi *xInput) parseDeviceClasses(d *xiDevice, classes []*xiClass) {
+	for _, class := range classes {
+		if class == nil {
+			continue
+		}
+		switch class.Type {
+		case xiScrollClass:
+			scroll := (*xiScrollInfo)(unsafe.Pointer(class))
+			if axis := xiLoadAxis(scroll, classes); axis.increment != 0 {
+				d.axes = append(d.axes, axis)
+			}
+		case xiTouchClass:
+			tc := (*xiTouchClassInfo)(unsafe.Pointer(class))
+			switch tc.Mode {
+			case xiDirectTouch:
+				d.touchMode = xiTouchDirect
+			case xiDependentTouch:
+				d.touchMode = xiTouchDependent
+			}
+		case xiValuatorClass:
+			if xi.pressureAtom == 0 {
+				continue
+			}
+			v := (*xiValuatorInfo)(unsafe.Pointer(class))
+			span := v.Max - v.Min
+			if v.Label == xi.pressureAtom && v.Number >= 0 && isFinite(v.Min) && isFinite(v.Max) && isFinite(span) && span > 0 {
+				d.pressure = xiPressureAxis{number: v.Number, min: v.Min, max: v.Max, valid: true}
+			}
+		}
+	}
+}
+
+func (xi *xInput) acceptsDirectTouch(source int32) bool {
+	d := xi.devices[source]
+	return d == nil || d.touchMode != xiTouchDependent
+}
+
+func (xi *xInput) isDirectTouchEmulationSource(source int32) bool {
+	d := xi.devices[source]
+	return (d != nil && d.touchMode == xiTouchDirect) || xi.touch.hasActiveSource(source)
+}
+
+func (xi *xInput) shouldSuppressEmulatedPointer(w *window, e *xiDeviceEvent) bool {
+	return w != nil && xi.touch.isSelected(w.id) && e.Flags&xiPointerEmulated != 0 && xi.isDirectTouchEmulationSource(e.Source)
 }
 
 func xiXWaylandDevice(name *byte) bool {
@@ -354,8 +501,18 @@ func (p *plat) dispatchXInput(ev *xEvent) {
 	switch cookie.EventType {
 	case xiHierarchyChanged:
 		xi.gesture.end()
+		if p.ffiTripped() || p.xi == nil {
+			return
+		}
 		xi.pinch.end()
+		if p.ffiTripped() || p.xi == nil {
+			return
+		}
 		p.refreshXInputDevices()
+		if p.ffiTripped() || p.xi == nil {
+			return
+		}
+		p.xi.cancelRemovedDeviceTouches(p)
 	case xiMotion, xiButtonPress, xiButtonRelease:
 		if cookie.Data == nil {
 			return
@@ -363,6 +520,22 @@ func (p *plat) dispatchXInput(ev *xEvent) {
 		event := (*xiDeviceEvent)(cookie.Data)
 		if w := p.windows[event.Event]; w != nil {
 			xi.pointer(w, event)
+		}
+	case xiTouchBegin, xiTouchUpdate, xiTouchEnd:
+		if cookie.Data == nil {
+			return
+		}
+		event := (*xiDeviceEvent)(cookie.Data)
+		if w := p.windows[event.Event]; w != nil {
+			xi.dispatchTouch(w, event)
+		}
+	case xiTouchOwnership:
+		if cookie.Data == nil {
+			return
+		}
+		event := (*xiTouchOwnershipEvent)(cookie.Data)
+		if w := p.windows[event.Event]; w != nil {
+			xi.dispatchTouchOwnership(w, event)
 		}
 	case xiPinchBegin, xiPinchUpdate, xiPinchEnd:
 		if cookie.Data == nil {
@@ -395,6 +568,9 @@ func (xi *xInput) pointer(w *window, e *xiDeviceEvent) {
 				return
 			}
 		}
+		if xi.shouldSuppressEmulatedPointer(w, e) {
+			return
+		}
 		w.pointerMove(int32(math.Floor(e.X)), int32(math.Floor(e.Y)), e.Mods.Effective, inputTime(e.Time))
 		return
 	}
@@ -404,6 +580,9 @@ func (xi *xInput) pointer(w *window, e *xiDeviceEvent) {
 		if e.EventType == xiButtonPress && device.useWheelButton(e, dx != 0) {
 			xi.scroll(w, e, dx, dy, device != nil && device.precise)
 		}
+		return
+	}
+	if xi.shouldSuppressEmulatedPointer(w, e) {
 		return
 	}
 	eventType := int32(evButtonRelease)
@@ -440,16 +619,47 @@ func (d *xiDevice) useWheelButton(e *xiDeviceEvent, horizontal bool) bool {
 // missed crossing transitions re-seed the baseline instead of leaping.
 const xiMaxScrollSteps = 256
 
-func (d *xiDevice) scroll(v xiValuatorState) (x, y float32, seededAxes uint8) {
-	if v.Length <= 0 || v.Mask == nil || v.Values == nil || len(d.axes) == 0 {
-		return 0, 0, 0
+func decodeXIValuators(v xiValuatorState) ([]byte, []float64, bool) {
+	if v.Length <= 0 || v.Mask == nil || v.Values == nil {
+		return nil, nil, false
 	}
 	mask := unsafe.Slice(v.Mask, v.Length)
 	count := 0
 	for _, b := range mask {
 		count += bits.OnesCount8(b)
 	}
-	values := unsafe.Slice(v.Values, count)
+	return mask, unsafe.Slice(v.Values, count), true
+}
+
+// xiValuatorSample looks up valuator number in mask and values and returns the
+// raw value without filtering non-finite samples so callers decide whether to
+// invalidate state or ignore the sample.
+func xiValuatorSample(mask []byte, values []float64, number int32) (float64, bool) {
+	if number < 0 {
+		return 0, false
+	}
+	index, bit := int(number)/8, byte(1<<(uint32(number)%8))
+	if index >= len(mask) || mask[index]&bit == 0 {
+		return 0, false
+	}
+	offset := bits.OnesCount8(mask[index] & (bit - 1))
+	for _, b := range mask[:index] {
+		offset += bits.OnesCount8(b)
+	}
+	if offset >= len(values) {
+		return 0, false
+	}
+	return values[offset], true
+}
+
+func (d *xiDevice) scroll(v xiValuatorState) (x, y float32, seededAxes uint8) {
+	if len(d.axes) == 0 {
+		return 0, 0, 0
+	}
+	mask, values, ok := decodeXIValuators(v)
+	if !ok {
+		return 0, 0, 0
+	}
 	for i := range d.axes {
 		axis := &d.axes[i]
 		delta, seeded := axis.delta(mask, values)
@@ -472,21 +682,13 @@ func (d *xiDevice) scroll(v xiValuatorState) (x, y float32, seededAxes uint8) {
 }
 
 func (a *xiAxis) delta(mask []byte, values []float64) (delta float32, seeded bool) {
-	if a.number < 0 || !isFiniteNonZero(a.increment) {
+	if !isFiniteNonZero(a.increment) {
 		return 0, false
 	}
-	index, bit := int(a.number)/8, byte(1<<(uint32(a.number)%8))
-	if index >= len(mask) || mask[index]&bit == 0 {
+	value, ok := xiValuatorSample(mask, values, a.number)
+	if !ok {
 		return 0, false
 	}
-	offset := bits.OnesCount8(mask[index] & (bit - 1))
-	for _, b := range mask[:index] {
-		offset += bits.OnesCount8(b)
-	}
-	if offset >= len(values) {
-		return 0, false
-	}
-	value := values[offset]
 	if !isFinite(value) {
 		a.valid = false
 		return 0, false
@@ -511,6 +713,7 @@ func (xi *xInput) endWindowGestures(w *window) {
 	if xi.pinch.window == w {
 		xi.pinch.end()
 	}
+	xi.cancelWindowTouches(w)
 }
 
 func (xi *xInput) resetAxes() {

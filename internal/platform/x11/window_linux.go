@@ -228,7 +228,7 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 		return nil, errors.New("x11: XCreateWindow failed")
 	}
 	if p.xi != nil {
-		p.xi.selectWindow(dpy, w.id)
+		p.xi.selectWindow(dpy, w.id, x.free)
 	}
 	protocols := p.atoms.wmDeleteWindow
 	x.setWMProtocols(dpy, w.id, &protocols, 1)
@@ -1348,6 +1348,7 @@ func (w *window) Hide() {
 	w.hidden = true
 	w.clearAccessibilityAnnouncements()
 	w.mapping.generation++
+	gen := w.mapping.generation
 	if awaitWithdraw {
 		w.mapping.phase = x11MapWithdrawing
 		w.mapping.withdrawDeadline = time.Now().Add(x11WithdrawTimeout)
@@ -1367,11 +1368,14 @@ func (w *window) Hide() {
 	w.pendingResize = x11PendingResize{}
 	w.normalCandidate = x11NormalCandidate{}
 	w.leaveExternalDrag()
+	if w.closed || !w.hidden || w.mapping.generation != gen || p.ffiTripped() {
+		return
+	}
 	w.resetPointerButtons()
 	if p.xi != nil {
 		p.xi.endWindowGestures(w)
 	}
-	if w.closed {
+	if w.closed || !w.hidden || w.mapping.generation != gen || p.ffiTripped() {
 		return
 	}
 	p.x.withdrawWindow(p.dpy, w.id, p.x.defaultScreen(p.dpy))
@@ -1693,15 +1697,18 @@ func (w *window) handle(ev *xEvent) {
 			w.mapping.phase = x11MapHidden
 		}
 		w.occlusion.mapped = false
-		if p.xi != nil {
-			p.xi.endWindowGestures(w)
-		}
-		w.syncAccessibilityFocus()
 		w.resetPointerButtons()
 		if d := w.decoration; d != nil {
 			d.moveResize = false
 		}
 		w.setResizeCursor(0)
+		if p.xi != nil {
+			p.xi.endWindowGestures(w)
+		}
+		if w.closed || p.ffiTripped() {
+			return
+		}
+		w.syncAccessibilityFocus()
 		w.noteOcclusionTransition(wasOccluded)
 	case evVisibilityNotify:
 		wasOccluded := w.occlusion.occluded()

@@ -179,7 +179,7 @@ func (p *plat) NewTrayPanel(tr platform.Tray, opts platform.TrayPanelOptions, h 
 		return nil, errors.New("x11: XCreateWindow tray panel failed")
 	}
 	if p.xi != nil {
-		p.xi.selectWindow(p.dpy, w.id)
+		p.xi.selectWindow(p.dpy, w.id, p.x.free)
 	}
 
 	protocols := p.atoms.wmDeleteWindow
@@ -262,6 +262,7 @@ func (tp *trayPanel) ShowAtTray(anchor *platform.TrayAnchor) {
 	tp.setPanelStateAtoms()
 	tp.p.x.moveResizeWindow(tp.p.dpy, tp.id, x, y, pw, ph)
 	if wasHidden {
+		tp.mapping.generation++
 		tp.hidden = false
 		tp.p.x.mapWindow(tp.p.dpy, tp.id)
 	}
@@ -294,6 +295,8 @@ func (tp *trayPanel) HidePanel() {
 		return
 	}
 	tp.hidden = true
+	tp.mapping.generation++
+	gen := tp.mapping.generation
 	tp.clearAccessibilityAnnouncements()
 	tp.frameRequested = false
 	tp.contentLost = false
@@ -303,7 +306,7 @@ func (tp *trayPanel) HidePanel() {
 	if tp.p.xi != nil {
 		tp.p.xi.endWindowGestures(tp.window)
 	}
-	if tp.closed {
+	if tp.closed || !tp.hidden || tp.mapping.generation != gen || tp.p.ffiTripped() {
 		return
 	}
 	tp.p.x.withdrawWindow(tp.p.dpy, tp.id, tp.p.x.defaultScreen(tp.p.dpy))

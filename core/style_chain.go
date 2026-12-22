@@ -2,7 +2,7 @@ package core
 
 // styleChain holds immutable *styleSpec references in exactly 24 bytes.
 // Entries are normalized with no leading holes: s0 -> s1 -> *more.
-type styleChain struct {
+type styleChain struct { //nolint:recvcheck // append/foldCore use pointer receivers for mutation and nil guards; equal uses a value receiver for non-addressable comparisons.
 	s0, s1 *styleSpec
 	more   *[]*styleSpec
 }
@@ -33,7 +33,7 @@ func (c *styleChain) appendSpec(spec *styleSpec) {
 
 // foldCore applies every styleSpec core in c left-to-right onto dst with zero allocations.
 func (c *styleChain) foldCore(dst *resolvedStyle) {
-	if dst == nil || c.s0 == nil {
+	if c == nil || dst == nil || c.s0 == nil {
 		return
 	}
 	dst.apply(&c.s0.core)
@@ -45,21 +45,24 @@ func (c *styleChain) foldCore(dst *resolvedStyle) {
 		return
 	}
 	for _, sp := range *c.more {
-		dst.apply(&sp.core)
+		if sp != nil {
+			dst.apply(&sp.core)
+		}
 	}
 }
 
-func (c *styleChain) equal(other styleChain) bool {
+func (c styleChain) moreSlice() []*styleSpec {
+	if c.more == nil {
+		return nil
+	}
+	return *c.more
+}
+
+func (c styleChain) equal(other styleChain) bool {
 	if c.s0 != other.s0 || c.s1 != other.s1 {
 		return false
 	}
-	if c.more == other.more {
-		return true
-	}
-	if c.more == nil || other.more == nil {
-		return false
-	}
-	a, b := *c.more, *other.more
+	a, b := c.moreSlice(), other.moreSlice()
 	if len(a) != len(b) {
 		return false
 	}

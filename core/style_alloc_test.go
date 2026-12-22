@@ -64,3 +64,37 @@ func TestPreparePartStyleEmptyZeroAllocs(t *testing.T) {
 		t.Fatalf("empty PreparePartStyle allocated %v allocs/op, want 0", allocs)
 	}
 }
+
+func TestHoverFuncAllocsBudget(t *testing.T) {
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = NewStyle().HoverFunc(nil).Build()
+	}); allocs != 0 {
+		t.Fatalf("HoverFunc(nil) allocated %v allocs/op, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = NewStyle().HoverFunc(func(*StyleBuilder) {}).Build()
+	}); allocs > 1 {
+		t.Fatalf("empty HoverFunc allocated %v allocs/op, want <= 1", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = NewStyle().HoverFunc(func(s *StyleBuilder) {
+			s.Background(RGB(0x112233))
+		}).Build()
+	}); allocs > 4 {
+		t.Fatalf("non-empty HoverFunc allocated %v allocs/op, want <= 4", allocs)
+	}
+}
+
+func TestPaintCompatibleSemanticShadowZeroAllocs(t *testing.T) {
+	dark := DarkTheme()
+	a := NewStyle().Shadow(BoxShadow{Offset: Point{Y: 2}, Blur: 6, Color: ColorBorder.ScaleAlpha(0.8)}).Build().spec.core
+	b := NewStyle().Shadow(BoxShadow{Offset: Point{Y: 2}, Blur: 6, Color: dark.Border.ScaleAlpha(0.8).Resolve(dark).Color()}).Build().spec.core
+	allocs := testing.AllocsPerRun(100, func() {
+		if !paintCompatible(&a, &b, dark) {
+			t.Fatal("semantic shadow and matching literal shadow must be paintCompatible")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("paintCompatible semantic shadow allocated %v allocs/op, want 0", allocs)
+	}
+}

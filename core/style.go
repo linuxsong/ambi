@@ -414,6 +414,9 @@ func (s *resolvedStyle) resolveShadow(th *Theme) BoxShadow {
 // resolveColorTokens materializes all 3 hot color slots and paintRare.shadow.Color
 // against th and clears colorTokens to 0.
 func (s *resolvedStyle) resolveColorTokens(th *Theme) {
+	if s == nil {
+		return
+	}
 	if s.colorTokens != 0 {
 		if tok := s.colorTokens.get(colorTokenSlotBg); tok != colorTokenLiteral {
 			s.bg = decodeColorSlot(s.bg, tok, th)
@@ -889,6 +892,16 @@ func paintCompatible(a, b *resolvedStyle, th *Theme) bool {
 	ca.colorTokens, cb.colorTokens = 0, 0
 	ca.cursor, cb.cursor = 0, 0
 	ca.underline, cb.underline = UnderlineNone, UnderlineNone
+	if ca.paintRare != cb.paintRare && ca.set[1]&sShadow != 0 && cb.set[1]&sShadow != 0 {
+		pa, pb := ca.paintRareValues(), cb.paintRareValues()
+		if pa.shadow.Color.IsSemantic() || pb.shadow.Color.IsSemantic() {
+			pa.shadow.Color = pa.shadow.Color.Resolve(th).Color()
+			pb.shadow.Color = pb.shadow.Color.Resolve(th).Color()
+			if pa == pb {
+				cb.paintRare = ca.paintRare
+			}
+		}
+	}
 	if ca != cb {
 		return false
 	}

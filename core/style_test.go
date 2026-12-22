@@ -1,7 +1,9 @@
 package core
 
 import (
+	"fmt"
 	"math"
+	"sync"
 	"testing"
 	"time"
 )
@@ -98,7 +100,86 @@ func TestStyleBuilderStatesAndGuards(t *testing.T) {
 		s.Apply(s2)
 	})
 	expectPanic("use sealed sub-builder after return", func() { leaked.Opacity(0.5) })
+	if leaked.active != nil {
+		t.Fatal("sealed sub-builder active pointer must be cleared on return")
+	}
 	expectPanic("nil StyleBuilder", func() { var nilB *StyleBuilder; nilB.Padding(4) })
+
+	// 1. Clearing the sole property in HoverFunc after Build removes the state slot
+	//    (yielding zero Style{} when core is empty) without mutating the built Style.
+	monoBuilder := NewStyle().HoverFunc(func(s *StyleBuilder) { s.Mono() })
+	monoBuilt := monoBuilder.Build()
+	if monoBuilt.IsZero() || monoBuilt.spec.states == nil || monoBuilt.spec.states.hover == nil {
+		t.Fatal("expected mono hover state slot")
+	}
+	cleared := monoBuilder.HoverFunc(func(s *StyleBuilder) {
+		s.FontFamily(FontFamily{})
+	}).Build()
+	if !cleared.IsZero() {
+		t.Fatalf("expected clearing sole hover property to yield zero Style{}, got %+v", cleared)
+	}
+	if monoBuilt.spec.states == nil || monoBuilt.spec.states.hover == nil || monoBuilt.spec.states.hover.set[1]&sFontFamily == 0 {
+		t.Fatal("clearing after Build mutated previously built Style")
+	}
+
+	// 2. Re-entrant clearing of the same slot before outer callback finishes clearing it must not nil-deref.
+	reClear := NewStyle().HoverFunc(func(s *StyleBuilder) { s.Mono() })
+	reClear.HoverFunc(func(s *StyleBuilder) {
+		reClear.HoverFunc(func(inner *StyleBuilder) {
+			inner.FontFamily(FontFamily{})
+		})
+		s.FontFamily(FontFamily{})
+	})
+	if !reClear.Build().IsZero() {
+		t.Fatal("expected re-entrant slot clear to yield zero Style{}")
+	}
+
+	// 3. Re-entrant Build inside HoverFunc must not be mutated when outer callback commits.
+	reBuild := NewStyle().HoverFunc(func(s *StyleBuilder) { s.Background(RGB(0x010203)) })
+	var snap Style
+	reBuild.HoverFunc(func(s *StyleBuilder) {
+		snap = reBuild.Build()
+		s.Background(RGB(0x040506))
+	})
+	after := reBuild.Build()
+	if snap.spec == after.spec ||
+		snap.spec.states.hover.resolveBg(nil) != RGB(0x010203).Resolve(nil) ||
+		after.spec.states.hover.resolveBg(nil) != RGB(0x040506).Resolve(nil) {
+		t.Fatal("outer commit mutated re-entrantly built Style")
+	}
+
+	// 4. sub.Apply(Style{}) must not trigger COW or clone spec.
+	applyNoop := NewStyle().Hover(s1)
+	applyBuilt := applyNoop.Build()
+	var copiedFlag bool
+	var origPtr *resolvedStyle
+	applyNoop.HoverFunc(func(s *StyleBuilder) {
+		origPtr = s.active
+		s.Apply(Style{})
+		copiedFlag = s.flags&flagCopyActive != 0
+		if s.active != origPtr {
+			t.Fatal("sub.Apply(Style{}) unexpectedly cloned sub.active")
+		}
+	})
+	if !copiedFlag || applyNoop.Build().spec != applyBuilt.spec {
+		t.Fatal("sub.Apply(Style{}) unexpectedly cleared flagCopyActive or cloned spec")
+	}
+
+	// 5. Top-level Apply merges state tables and preserves COW immutability after Build.
+	stateSrc := NewStyle().
+		Padding(6).
+		HoverFunc(func(s *StyleBuilder) { s.Background(RGB(0x112233)) }).
+		FocusFunc(func(s *StyleBuilder) { s.BorderColor(ColorFocus) }).
+		Build()
+	dstB := NewStyle().Apply(stateSrc)
+	dstBuilt := dstB.Build()
+	dstMut := dstB.Apply(NewStyle().HoverFunc(func(s *StyleBuilder) { s.Opacity(0.2) }).Build()).Build()
+	if dstBuilt.spec == dstMut.spec ||
+		dstBuilt.spec.states.hover.set[0]&sOpacity != 0 ||
+		dstMut.spec.states.hover.opacity != 0.2 ||
+		dstMut.spec.states.focus == nil {
+		t.Fatal("mergeStateTable or post-Build COW failed")
+	}
 }
 
 func TestStyleBuilderSanitizesNonFiniteAndCoversSetters(t *testing.T) {
@@ -231,6 +312,24 @@ func TestPaintCompatibleAndShadowThreshold(t *testing.T) {
 	if paintCompatible(&a, &pad, light) {
 		t.Fatal("layout property change must break paintCompatible")
 	}
+
+	// Semantic shadow color matches materialized literal shadow in the same theme.
+	shSem := NewStyle().Shadow(BoxShadow{Offset: Point{Y: 2}, Blur: 6, Color: ColorDanger.ScaleAlpha(0.5)}).Build().spec.core
+	shLit := NewStyle().Shadow(BoxShadow{Offset: Point{Y: 2}, Blur: 6, Color: dark.Danger.ScaleAlpha(0.5).Resolve(dark).Color()}).Build().spec.core
+	if !paintCompatible(&shSem, &shLit, dark) {
+		t.Fatal("matching semantic and literal shadows must be paintCompatible")
+	}
+	shDiffColor := NewStyle().Shadow(BoxShadow{Offset: Point{Y: 2}, Blur: 6, Color: ColorAccent}).Build().spec.core
+	if paintCompatible(&shSem, &shDiffColor, dark) {
+		t.Fatal("different shadow colors must not be paintCompatible")
+	}
+	shDiffBlur := NewStyle().Shadow(BoxShadow{Offset: Point{Y: 2}, Blur: 12, Color: dark.Danger.ScaleAlpha(0.5).Resolve(dark).Color()}).Build().spec.core
+	if paintCompatible(&shSem, &shDiffBlur, dark) {
+		t.Fatal("different shadow blur must not be paintCompatible")
+	}
+	// nil safety on resolveColorTokens.
+	var nilStyle *resolvedStyle
+	nilStyle.resolveColorTokens(dark)
 }
 
 func TestPaintBindingsAndZeroReflectionNilGuard(t *testing.T) {
@@ -401,10 +500,20 @@ func TestStyleChainOverflowAndInternerSlowPaths(t *testing.T) {
 	if !c.equal(same) || c.equal(diff) {
 		t.Fatal("styleChain.equal mismatch on overflow path")
 	}
+	emptySlice := []*styleSpec{}
+	emptyWithPtr := styleChain{s0: s1.spec, more: &emptySlice}
+	emptyWithNil := styleChain{s0: s1.spec}
+	if !emptyWithPtr.equal(emptyWithNil) {
+		t.Fatal("styleChain.equal must treat nil and empty more slice identically")
+	}
+	var nilChain *styleChain
 	var dst resolvedStyle
-	c.foldCore(&dst)
+	nilChain.foldCore(&dst)
+	withNilElem := []*styleSpec{s3.spec, nil, s4.spec}
+	cNilElem := styleChain{s0: s1.spec, s1: s2.spec, more: &withNilElem}
+	cNilElem.foldCore(&dst)
 	if dst.padding != [4]float32{1, 2, 3, 4} {
-		t.Fatalf("styleChain.foldCore overflow = %+v, want [1 2 3 4]", dst.padding)
+		t.Fatalf("styleChain.foldCore with nil elem = %+v, want [1 2 3 4]", dst.padding)
 	}
 
 	// familyInterner cap / cap+1 overflow returns 0.
@@ -436,6 +545,31 @@ func TestStyleChainOverflowAndInternerSlowPaths(t *testing.T) {
 	if li.intern("") != 0 || li.lookup(0) != "" || li.lookup(99) != "" {
 		t.Fatal("langInterner boundary lookup mismatch")
 	}
+}
+
+func TestInternersConcurrentRace(t *testing.T) {
+	fi := newFamilyInterner(12)
+	li := newLangInterner(8)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 20 {
+				fam := fmt.Sprintf("font-%d-%d", worker%4, i%10)
+				id := fi.intern(fam)
+				if id != 0 && fi.lookup(id) != fam {
+					t.Errorf("family lookup mismatch for id=%d", id)
+				}
+				tag := fmt.Sprintf("l-%d-%d", worker%4, i%10)
+				lid := li.intern(tag)
+				if lid != 0 && li.lookup(lid) != tag {
+					t.Errorf("lang lookup mismatch for id=%d", lid)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }
 
 func TestEasingAndGridErrorBranches(t *testing.T) {

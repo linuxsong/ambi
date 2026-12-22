@@ -169,15 +169,11 @@ func resolveThemeFontSize(th *Theme) float32 {
 }
 
 func makeLightTheme() Theme {
-	bg := RGB(0xf6f7f9)
-	surface := RGB(0xffffff)
-	surfaceHover := RGB(0xeef1f5)
-	surfaceActive := RGB(0xe2e7ee)
 	return Theme{
-		Background:        bg,
-		Surface:           surface,
-		SurfaceHover:      surfaceHover,
-		SurfaceActive:     surfaceActive,
+		Background:        RGB(0xf6f7f9),
+		Surface:           RGB(0xffffff),
+		SurfaceHover:      RGB(0xeef1f5),
+		SurfaceActive:     RGB(0xe2e7ee),
 		Border:            RGB(0xd5dbe3),
 		BorderStrong:      RGB(0xaab4c2),
 		Text:              RGB(0x1d2330),
@@ -201,7 +197,6 @@ func makeLightTheme() Theme {
 		SelectionInactive: RGBA(0x808080, 0.25),
 		Scrim:             RGBA(0x000000, 0.35),
 		Knob:              White,
-		Surfaces:          [4]Color{bg, surface, surfaceHover, surfaceActive},
 		Spacing:           defaultSpacing(),
 		FontSize:          defaultFontSize,
 		RadiusSmall:       defaultRadiusSmall,
@@ -219,15 +214,11 @@ func makeLightTheme() Theme {
 }
 
 func makeDarkTheme() Theme {
-	bg := RGB(0x16181d)
-	surface := RGB(0x1f2229)
-	surfaceHover := RGB(0x2a2e37)
-	surfaceActive := RGB(0x343945)
 	return Theme{
-		Background:        bg,
-		Surface:           surface,
-		SurfaceHover:      surfaceHover,
-		SurfaceActive:     surfaceActive,
+		Background:        RGB(0x16181d),
+		Surface:           RGB(0x1f2229),
+		SurfaceHover:      RGB(0x2a2e37),
+		SurfaceActive:     RGB(0x343945),
 		Border:            RGB(0x343945),
 		BorderStrong:      RGB(0x4d5462),
 		Text:              RGB(0xe6e8ec),
@@ -251,7 +242,6 @@ func makeDarkTheme() Theme {
 		SelectionInactive: RGBA(0x8c8c8c, 0.3),
 		Scrim:             RGBA(0x000000, 0.35),
 		Knob:              White,
-		Surfaces:          [4]Color{bg, surface, surfaceHover, surfaceActive},
 		Spacing:           defaultSpacing(),
 		FontSize:          defaultFontSize,
 		RadiusSmall:       defaultRadiusSmall,
@@ -354,7 +344,7 @@ func normalizeThemeValue(t Theme) Theme {
 	t.Radius = sanitizeNonNegativeMetric(t.Radius, defaultRadius)
 	t.RadiusLarge = sanitizeNonNegativeMetric(t.RadiusLarge, defaultRadiusLarge)
 	t.RadiusExtraLarge = sanitizeNonNegativeMetric(t.RadiusExtraLarge, defaultRadiusExtraLarge)
-	t.ControlHeight = sanitizeNonNegativeMetric(t.ControlHeight, defaultControlHeight)
+	t.ControlHeight = sanitizePositiveMetric(t.ControlHeight, defaultControlHeight)
 
 	if t.DurationFast <= 0 {
 		t.DurationFast = defaultDurationFast

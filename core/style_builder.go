@@ -76,10 +76,41 @@ var (
 type builderFlags uint8
 
 const (
-	flagBuilt   builderFlags = 1 << iota // spec already handed to Build(); further mutation COW-clones spec
-	flagInState                          // inside *Func callback: forbids Build, state methods, Apply(withStates)
-	flagSealed                           // *Func callback returned: any further call panics immediately
+	flagBuilt      builderFlags = 1 << iota // spec already handed to Build(); further mutation COW-clones spec
+	flagInState                             // inside *Func callback: forbids Build, state methods, Apply(withStates)
+	flagSealed                              // *Func callback returned: any further call panics immediately
+	flagCopyActive                          // sub.active aliases an existing state slot; first write clones it
 )
+
+type stateSlotKind uint8
+
+const (
+	stateSlotHover stateSlotKind = iota
+	stateSlotFocus
+	stateSlotActive
+	stateSlotDisabled
+	stateSlotDragging
+	stateSlotDragOver
+)
+
+func stateSlotPtr(t *stateStyleTable, kind stateSlotKind) **resolvedStyle {
+	switch kind {
+	case stateSlotHover:
+		return &t.hover
+	case stateSlotFocus:
+		return &t.focus
+	case stateSlotActive:
+		return &t.active
+	case stateSlotDisabled:
+		return &t.disabled
+	case stateSlotDragging:
+		return &t.dragging
+	case stateSlotDragOver:
+		return &t.dragOver
+	default:
+		panic("core: invalid state slot")
+	}
+}
 
 // StyleBuilder is a 24-byte control handle that lazily allocates its backing
 // *styleSpec on the first mutation. Build hands it out as an immutable Style.
@@ -133,7 +164,16 @@ func (b *StyleBuilder) cloneSpecIfBuilt() {
 
 func (b *StyleBuilder) ensureWritable() *resolvedStyle {
 	b.checkNotSealed()
-	if b.active != nil {
+	if b.flags&flagInState != 0 {
+		if b.active == nil {
+			b.active = &resolvedStyle{}
+			return b.active
+		}
+		if b.flags&flagCopyActive != 0 {
+			cp := *b.active
+			b.active = &cp
+			b.flags &^= flagCopyActive
+		}
 		return b.active
 	}
 	if b.spec == nil {
@@ -214,115 +254,121 @@ func mergeStateSlot(dst **resolvedStyle, src *resolvedStyle) {
 	(*dst).apply(src)
 }
 
-func (b *StyleBuilder) applyStateStyle(op string, slot func(*stateStyleTable) **resolvedStyle, style Style) *StyleBuilder {
+func (b *StyleBuilder) applyStateStyle(op string, kind stateSlotKind, style Style) *StyleBuilder {
 	b.checkCanMutateState(op)
 	if style.spec == nil || style.spec.core.set == ([2]uint64{}) {
 		return b
 	}
-	mergeStateSlot(slot(b.ensureStates()), &style.spec.core)
+	mergeStateSlot(stateSlotPtr(b.ensureStates(), kind), &style.spec.core)
 	return b
 }
 
-func (b *StyleBuilder) applyStateFunc(op string, slot func(*stateStyleTable) **resolvedStyle, fn func(*StyleBuilder)) *StyleBuilder {
+func (b *StyleBuilder) applyStateFunc(op string, kind stateSlotKind, fn func(*StyleBuilder)) *StyleBuilder {
 	b.checkCanMutateState(op)
 	if fn == nil {
 		return b
 	}
-	var tmp resolvedStyle
-	var existing *resolvedStyle
+	sub := StyleBuilder{flags: flagInState}
 	if b.spec != nil && b.spec.states != nil {
-		existing = *slot(b.spec.states)
-		if existing != nil {
-			tmp = *existing
+		if existing := *stateSlotPtr(b.spec.states, kind); existing != nil {
+			sub.active = existing
+			sub.flags |= flagCopyActive
 		}
 	}
-	sub := StyleBuilder{active: &tmp, flags: flagInState}
-	defer func() { sub.flags |= flagSealed }()
+	defer func() {
+		sub.flags |= flagSealed
+		sub.active = nil
+	}()
 	fn(&sub)
-	if tmp.set == ([2]uint64{}) {
-		return b
-	}
-	if existing != nil && tmp == *existing {
-		return b
-	}
-	dstSlot := slot(b.ensureStates())
-	if *dstSlot == nil {
-		cp := tmp
-		*dstSlot = &cp
-		return b
-	}
-	**dstSlot = tmp
-	return b
+	return b.commitStateFunc(kind, &sub)
 }
 
-func hoverSlot(t *stateStyleTable) **resolvedStyle    { return &t.hover }
-func focusSlot(t *stateStyleTable) **resolvedStyle    { return &t.focus }
-func activeSlot(t *stateStyleTable) **resolvedStyle   { return &t.active }
-func disabledSlot(t *stateStyleTable) **resolvedStyle { return &t.disabled }
-func draggingSlot(t *stateStyleTable) **resolvedStyle { return &t.dragging }
-func dragOverSlot(t *stateStyleTable) **resolvedStyle { return &t.dragOver }
+func (b *StyleBuilder) commitStateFunc(kind stateSlotKind, sub *StyleBuilder) *StyleBuilder {
+	if sub.active == nil || sub.flags&flagCopyActive != 0 {
+		return b
+	}
+	var cur *resolvedStyle
+	if b.spec != nil && b.spec.states != nil {
+		cur = *stateSlotPtr(b.spec.states, kind)
+	}
+	if sub.active.set == ([2]uint64{}) {
+		if cur != nil {
+			b.cloneSpecIfBuilt()
+			*stateSlotPtr(b.spec.states, kind) = nil
+			if b.spec.states.isEmpty() {
+				b.spec.states = nil
+			}
+		}
+		return b
+	}
+	if cur != nil && *sub.active == *cur {
+		return b
+	}
+	*stateSlotPtr(b.ensureStates(), kind) = sub.active
+	return b
+}
 
 // Interaction state methods. Resolved precedence order:
 // Hover < Focus < Active < Disabled < Dragging < DragOver.
 
 // Hover merges style.core into the hover interaction state.
 func (b *StyleBuilder) Hover(style Style) *StyleBuilder {
-	return b.applyStateStyle("Hover", hoverSlot, style)
+	return b.applyStateStyle("Hover", stateSlotHover, style)
 }
 
 // HoverFunc edits the hover interaction state inline using a sealed sub-builder.
 func (b *StyleBuilder) HoverFunc(fn func(*StyleBuilder)) *StyleBuilder {
-	return b.applyStateFunc("HoverFunc", hoverSlot, fn)
+	return b.applyStateFunc("HoverFunc", stateSlotHover, fn)
 }
 
 // Focus merges style.core into the focus interaction state.
 func (b *StyleBuilder) Focus(style Style) *StyleBuilder {
-	return b.applyStateStyle("Focus", focusSlot, style)
+	return b.applyStateStyle("Focus", stateSlotFocus, style)
 }
 
 // FocusFunc edits the focus interaction state inline using a sealed sub-builder.
 func (b *StyleBuilder) FocusFunc(fn func(*StyleBuilder)) *StyleBuilder {
-	return b.applyStateFunc("FocusFunc", focusSlot, fn)
+	return b.applyStateFunc("FocusFunc", stateSlotFocus, fn)
 }
 
 // Active merges style.core into the pressed/active interaction state.
 func (b *StyleBuilder) Active(style Style) *StyleBuilder {
-	return b.applyStateStyle("Active", activeSlot, style)
+	return b.applyStateStyle("Active", stateSlotActive, style)
 }
 
 // ActiveFunc edits the pressed/active interaction state inline using a sealed sub-builder.
 func (b *StyleBuilder) ActiveFunc(fn func(*StyleBuilder)) *StyleBuilder {
-	return b.applyStateFunc("ActiveFunc", activeSlot, fn)
+	return b.applyStateFunc("ActiveFunc", stateSlotActive, fn)
 }
 
 // Disabled merges style.core into the disabled interaction state.
 func (b *StyleBuilder) Disabled(style Style) *StyleBuilder {
-	return b.applyStateStyle("Disabled", disabledSlot, style)
+	return b.applyStateStyle("Disabled", stateSlotDisabled, style)
 }
 
 // DisabledFunc edits the disabled interaction state inline using a sealed sub-builder.
 func (b *StyleBuilder) DisabledFunc(fn func(*StyleBuilder)) *StyleBuilder {
-	return b.applyStateFunc("DisabledFunc", disabledSlot, fn)
+	return b.applyStateFunc("DisabledFunc", stateSlotDisabled, fn)
 }
 
 // Dragging merges style.core into the dragging interaction state.
 func (b *StyleBuilder) Dragging(style Style) *StyleBuilder {
-	return b.applyStateStyle("Dragging", draggingSlot, style)
+	return b.applyStateStyle("Dragging", stateSlotDragging, style)
 }
 
 // DraggingFunc edits the dragging interaction state inline using a sealed sub-builder.
 func (b *StyleBuilder) DraggingFunc(fn func(*StyleBuilder)) *StyleBuilder {
-	return b.applyStateFunc("DraggingFunc", draggingSlot, fn)
+	return b.applyStateFunc("DraggingFunc", stateSlotDragging, fn)
 }
 
 // DragOver merges style.core into the drag-over interaction state.
 func (b *StyleBuilder) DragOver(style Style) *StyleBuilder {
-	return b.applyStateStyle("DragOver", dragOverSlot, style)
+	return b.applyStateStyle("DragOver", stateSlotDragOver, style)
 }
 
 // DragOverFunc edits the drag-over interaction state inline using a sealed sub-builder.
 func (b *StyleBuilder) DragOverFunc(fn func(*StyleBuilder)) *StyleBuilder {
-	return b.applyStateFunc("DragOverFunc", dragOverSlot, fn)
+	return b.applyStateFunc("DragOverFunc", stateSlotDragOver, fn)
 }
 
 // --- Orthogonal style property setters (139 methods) ---

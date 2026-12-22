@@ -261,7 +261,7 @@ func (c Color) WithAlpha(alpha float32) Color {
 
 // ScaleAlpha returns c with alpha multiplied by factor clamped to [0, 1].
 // For literal colors, RGB channels are preserved even when the resulting alpha is zero.
-// For semantic colors, this stores a relative multiplier resolved against the active theme token alpha.
+// For semantic colors, scaling composes algebraically with any prior WithAlpha or ScaleAlpha modifier.
 func (c Color) ScaleAlpha(factor float32) Color {
 	f := clamp01Finite(factor)
 	if c.token == colorTokenLiteral {
@@ -272,7 +272,14 @@ func (c Color) ScaleAlpha(factor float32) Color {
 			a: clamp01Finite(clamp01Finite(c.a) * f),
 		}
 	}
-	return Color{a: f, token: c.token, alphaMode: alphaScale}
+	switch c.alphaMode {
+	case alphaReplace:
+		return Color{a: clamp01Finite(clamp01Finite(c.a) * f), token: c.token, alphaMode: alphaReplace}
+	case alphaScale:
+		return Color{a: clamp01Finite(clamp01Finite(c.a) * f), token: c.token, alphaMode: alphaScale}
+	default:
+		return Color{a: f, token: c.token, alphaMode: alphaScale}
+	}
 }
 
 // IsSemantic reports whether c references a semantic Theme color token.

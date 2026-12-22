@@ -39,7 +39,7 @@ func TestColorNormalizationAndEquality(t *testing.T) {
 		t.Fatalf("ScaleAlpha(NaN) unexpected result: %+v", got)
 	}
 
-	// Semantic alpha modifier idempotence and relative scaling.
+	// Semantic alpha modifier idempotence, algebraic composition, and homomorphism.
 	if ColorDanger.WithAlpha(0.2).WithAlpha(0.7) != ColorDanger.WithAlpha(0.7) {
 		t.Fatal("semantic WithAlpha must be idempotent")
 	}
@@ -49,8 +49,32 @@ func TestColorNormalizationAndEquality(t *testing.T) {
 	if !ColorDanger.IsSemantic() || RGB(0x123456).IsSemantic() {
 		t.Fatal("IsSemantic mismatch")
 	}
-	if ColorBorder.ScaleAlpha(0.5) != ColorBorder.WithAlpha(0.5).ScaleAlpha(0.5) {
-		t.Fatal("semantic ScaleAlpha must replace previous alpha modifier")
+	dark := DarkTheme()
+	if got := ColorDanger.WithAlpha(0).ScaleAlpha(0.5); got != ColorDanger.WithAlpha(0) || got.Resolve(dark).A != 0 {
+		t.Fatalf("ColorDanger.WithAlpha(0).ScaleAlpha(0.5) = %+v (A=%v), want 0", got, got.Resolve(dark).A)
+	}
+	if got := ColorDanger.WithAlpha(0.4).ScaleAlpha(0.5).Resolve(dark); !almostEqual(got.A, 0.2, 1e-6) {
+		t.Fatalf("ColorDanger.WithAlpha(0.4).ScaleAlpha(0.5).A = %v, want 0.2", got.A)
+	}
+	if got := ColorDanger.ScaleAlpha(0.5).ScaleAlpha(0.5).Resolve(dark); !almostEqual(got.A, 0.25, 1e-6) {
+		t.Fatalf("ColorDanger.ScaleAlpha(0.5).ScaleAlpha(0.5).A = %v, want 0.25", got.A)
+	}
+	if got := ColorScrim.ScaleAlpha(0.5).ScaleAlpha(0.5).Resolve(dark); !almostEqual(got.A, dark.Scrim.Resolve(dark).A*0.25, 1e-6) {
+		t.Fatalf("ColorScrim.ScaleAlpha(0.5).ScaleAlpha(0.5).A = %v, want %v", got.A, dark.Scrim.Resolve(dark).A*0.25)
+	}
+	for _, base := range []Color{
+		ColorScrim,
+		ColorScrim.WithAlpha(0.4),
+		ColorScrim.ScaleAlpha(0.5),
+		ColorDanger.WithAlpha(0),
+	} {
+		for _, f := range []float32{0, 0.5, 1, 2, float32(math.NaN())} {
+			lhs := base.ScaleAlpha(f).Resolve(dark)
+			rhs := base.Resolve(dark).Color().ScaleAlpha(f).Resolve(dark)
+			if !almostEqual(lhs.R, rhs.R, 1e-6) || !almostEqual(lhs.G, rhs.G, 1e-6) || !almostEqual(lhs.B, rhs.B, 1e-6) || !almostEqual(lhs.A, rhs.A, 1e-6) {
+				t.Errorf("homomorphism failed for base=%+v f=%v: lhs=%+v rhs=%+v", base, f, lhs, rhs)
+			}
+		}
 	}
 
 	// Clamp non-finite and out-of-range values.
@@ -240,7 +264,26 @@ func TestThemeSurfacesTextRolesAndNormalize(t *testing.T) {
 		t.Fatal("default Surfaces mismatch")
 	}
 
-	// Zero Surfaces entries fall back cleanly.
+	// Default themes keep Surfaces zero so overrides to Background/Surface stay linked.
+	if th.Surfaces != ([4]Color{}) || DarkTheme().Surfaces != ([4]Color{}) {
+		t.Fatal("default themes must leave Surfaces zero-valued")
+	}
+	customLight := LightTheme()
+	customLight.Background = RGB(0x102030)
+	customLight.Surface = RGB(0x405060)
+	if customLight.SurfaceColor(Surface0) != customLight.Background || customLight.SurfaceColor(Surface1) != customLight.Surface {
+		t.Fatal("LightTheme SurfaceColor did not follow modified Background/Surface")
+	}
+	customDark := DarkTheme()
+	customDark.Background = RGB(0x010203)
+	customDark.Surface = RGB(0x040506)
+	if customDark.SurfaceColor(Surface0) != customDark.Background || customDark.SurfaceColor(Surface1) != customDark.Surface {
+		t.Fatal("DarkTheme SurfaceColor did not follow modified Background/Surface")
+	}
+	th.Surfaces[Surface1] = RGB(0xabcdef)
+	if th.SurfaceColor(Surface1) != RGB(0xabcdef) {
+		t.Fatal("explicit Surfaces override must take precedence")
+	}
 	th.Surfaces = [4]Color{}
 	if th.SurfaceColor(Surface0) != th.Background ||
 		th.SurfaceColor(Surface1) != th.Surface ||
@@ -339,6 +382,9 @@ func TestThemeSurfacesTextRolesAndNormalize(t *testing.T) {
 	}
 	if normalizeTheme(nil).FontSize != defaultFontSize {
 		t.Fatal("normalizeTheme(nil) mismatch")
+	}
+	if zeroHeight := normalizeTheme(&Theme{ControlHeight: 0}); zeroHeight.ControlHeight != defaultControlHeight {
+		t.Fatalf("ControlHeight 0 normalized to %v, want %v", zeroHeight.ControlHeight, defaultControlHeight)
 	}
 
 	// Verify blendColorOver branches directly.

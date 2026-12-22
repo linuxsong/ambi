@@ -232,38 +232,71 @@ func TestR2VerifyReadOnlyNoMutationAndLiveReturn(t *testing.T) {
 	}
 	s.Set(2)
 
-	// ReadTracker.Track(nil, ...) during phaseVerifyReadOnly must not mutate Computed/Selector caches.
+	// Orphan ReadTracker.Track(nil, ...) rejects mid-evaluation VerifyReadOnly inversion.
 	tr := NewReadTracker()
 	app.withPhase(phaseVerifyReadOnly, func() {
-		tr.Track(nil, func(rc ReadContext) {
+		assertLifecyclePanic(t, "orphan Track(nil) hitting VerifyReadOnly", func() {
+			tr.Track(nil, func(rc ReadContext) {
+				_ = staleComp.Get(rc)
+			})
+		})
+		// Valid read-only entry via verifyReadContext returns live values without mutating caches.
+		tr.Track(&verifyReadContext{app: app}, func(rc ReadContext) {
 			if got := staleComp.Get(rc); got != 20 {
-				t.Fatalf("staleComp in Track(nil) RO = %d, want 20", got)
+				t.Fatalf("staleComp in Track(vrc) RO = %d, want 20", got)
 			}
 			if !staleSel.Is(rc, 2) {
-				t.Fatalf("staleSel in Track(nil) RO should match 2")
+				t.Fatalf("staleSel in Track(vrc) RO should match 2")
 			}
 		})
 	})
-	if staleComp.value != 10 || staleSel.activeKey != 1 || len(tr.deps) != 0 {
-		t.Fatalf("VerifyReadOnly mutated caches: comp=%d sel=%d deps=%d", staleComp.value, staleSel.activeKey, len(tr.deps))
+	if staleComp.value != 10 || staleSel.activeKey != 1 || len(tr.deps) != 0 || app.computedDepth != 0 {
+		t.Fatalf("VerifyReadOnly mutated caches or leaked depth: comp=%d sel=%d deps=%d depth=%d", staleComp.value, staleSel.activeKey, len(tr.deps), app.computedDepth)
 	}
 
-	// Unbound Computed.Peek() and Selector.Is(nil, k) capturing phaseVerifyReadOnly return live value without mutating state.
+	// Orphan Computed.Peek() and Selector.Is(nil, k) reject mid-evaluation VerifyReadOnly inversion;
+	// explicit verifyReadContext and unbound nodes with a bound dependency route read-only at entry.
 	ubComp := NewComputed(func(rc ReadContext) int { return s.Get(rc) * 5 })
 	ubSel := NewSelector(func(rc ReadContext) int { return s.Get(rc) })
 	app.withPhase(phaseVerifyReadOnly, func() {
-		if got := ubComp.Peek(); got != 10 {
-			t.Fatalf("unbound Computed.Peek() in VerifyReadOnly = %d, want 10", got)
+		assertLifecyclePanic(t, "orphan Computed.Peek() hitting VerifyReadOnly", func() {
+			_ = ubComp.Peek()
+		})
+		assertLifecyclePanic(t, "orphan Selector.Is(nil, 2) hitting VerifyReadOnly", func() {
+			_ = ubSel.Is(nil, 2)
+		})
+		if got := ubComp.Get(&verifyReadContext{app: app}); got != 10 {
+			t.Fatalf("orphan Computed.Get(vrc) = %d, want 10", got)
 		}
-		if !ubSel.Is(nil, 2) {
-			t.Fatalf("unbound Selector.Is(nil, 2) in VerifyReadOnly = false, want true")
+		if !ubSel.Is(&verifyReadContext{app: app}, 2) {
+			t.Fatalf("orphan Selector.Is(vrc, 2) = false, want true")
 		}
 	})
-	if ubComp.core.ownerApp != nil || ubComp.core.hasValue || ubComp.core.state != computedClean {
-		t.Fatalf("unbound Computed mutated during VerifyReadOnly: owner=%v hasValue=%v state=%d", ubComp.core.ownerApp, ubComp.core.hasValue, ubComp.core.state)
+	if ubComp.core.ownerApp != nil || ubComp.core.hasValue || ubComp.core.evaluating || app.computedDepth != 0 {
+		t.Fatalf("unbound Computed mutated or leaked during VerifyReadOnly: owner=%v hasValue=%v eval=%v depth=%d", ubComp.core.ownerApp, ubComp.core.hasValue, ubComp.core.evaluating, app.computedDepth)
 	}
-	if ubSel.sel.core.ownerApp != nil || ubSel.hasBroadcast || ubSel.sel.core.state != computedClean {
-		t.Fatalf("unbound Selector mutated during VerifyReadOnly")
+	if ubSel.sel.core.ownerApp != nil || ubSel.hasBroadcast || ubSel.sel.core.evaluating {
+		t.Fatalf("unbound Selector mutated or leaked during VerifyReadOnly")
+	}
+
+	// Unbound nodes primed before binding leaf s2 still route read-only cleanly at entry.
+	s2 := NewState(2)
+	depComp := NewComputed(func(rc ReadContext) int { return s2.Get(rc) * 5 })
+	depSel := NewSelector(func(rc ReadContext) int { return s2.Get(rc) })
+	_ = depComp.Peek()
+	_ = depSel.Is(nil, 2)
+	_ = s2.Get(cx)
+	s2.Set(4)
+	app.withPhase(phaseVerifyReadOnly, func() {
+		if got := depComp.Peek(); got != 20 {
+			t.Fatalf("dep-bound Computed.Peek() in VerifyReadOnly = %d, want 20", got)
+		}
+		if !depSel.Is(nil, 4) {
+			t.Fatalf("dep-bound Selector.Is(nil, 4) in VerifyReadOnly = false, want true")
+		}
+	})
+	if depComp.core.ownerApp != nil || depComp.value != 10 || depSel.sel.core.ownerApp != nil || depSel.activeKey != 2 {
+		t.Fatalf("dep-bound nodes mutated during VerifyReadOnly: comp=%p/%d sel=%p/%d", depComp.core.ownerApp, depComp.value, depSel.sel.core.ownerApp, depSel.activeKey)
 	}
 }
 

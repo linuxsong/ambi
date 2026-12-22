@@ -1107,7 +1107,53 @@ func TestDarwinAccessKitFlushAndQueryReschedule(t *testing.T) {
 			cleanNQ()
 		}
 	})
-	if !libOK {
+	if !libOK && !t.Failed() {
 		t.Skip("AccessKit library unavailable")
 	}
+}
+
+func TestDarwinEndTitleBarObservationIdempotent(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatalf("loadRuntime: %v", err)
+	}
+	if err := registerClasses(); err != nil {
+		t.Fatalf("registerClasses: %v", err)
+	}
+	onAnyMain(t, func() {
+		withPool(func() {
+			send(class("NSApplication"), "sharedApplication")
+			rect := nsRect{Size: nsSize{W: 240, H: 160}}
+			nsWin := send(send(class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:",
+				rect, uint64(styleTitled|styleClosable|styleFullSizeContentView), uint64(backingBuffered), true)
+			send(nsWin, "setReleasedWhenClosed:", false)
+			del := send(send(class("NSObject"), "alloc"), "init")
+			defer func() {
+				send(nsWin, "close")
+				send(nsWin, "release")
+				send(del, "release")
+			}()
+
+			// Calling endTitleBarObservation before startTitleBarObservation must not raise NSRangeException.
+			w := &window{nsWindow: nsWin, delegate: del, titleBar: &overlayTitleBar{}}
+			w.endTitleBarObservation()
+			if w.titleBar != nil {
+				t.Error("endTitleBarObservation did not clear w.titleBar")
+				return
+			}
+
+			// Starting and ending twice must remain idempotent with zero NSRangeException.
+			w.titleBar = &overlayTitleBar{}
+			w.startTitleBarObservation()
+			if !w.titleBar.observingLayout {
+				t.Error("startTitleBarObservation did not mark observingLayout")
+				return
+			}
+			w.endTitleBarObservation()
+			w.endTitleBarObservation()
+			if w.titleBar != nil {
+				t.Error("repeated endTitleBarObservation left w.titleBar populated")
+				return
+			}
+		})
+	})
 }

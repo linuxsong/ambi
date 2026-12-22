@@ -117,7 +117,21 @@ func TestGUIAccessKitFallback(t *testing.T) {
 
 func TestGUIAccessKit(t *testing.T) {
 	requireVisibleGUIAccessKit(t)
-	const title = "AccessKit trial controls"
+	runGUIAXSuite(t, false)
+}
+
+func TestGUIAccessibilityNative(t *testing.T) {
+	t.Setenv("AMBI_ACCESSKIT", "0")
+	requireVisibleGUI(t)
+	runGUIAXSuite(t, true)
+}
+
+func runGUIAXSuite(t *testing.T, native bool) {
+	t.Helper()
+	title := "AccessKit trial controls"
+	if native {
+		title = "Native AX controls"
+	}
 	r := &accessKitRecorder{text: platform.AccessibleText{
 		ID: "notes", Text: "ab\ncd", Anchor: 1, Caret: 4,
 		Lines: []platform.TextLine{
@@ -141,7 +155,9 @@ func TestGUIAccessKit(t *testing.T) {
 		if err != nil {
 			panic(err)
 		}
-		if w.accessKit == nil {
+		if native && w.accessKit != nil {
+			t.Errorf("native backend was not selected exclusively")
+		} else if !native && w.accessKit == nil {
 			t.Errorf("trial backend was not selected exclusively")
 		}
 		w.SetAccessibility(root)

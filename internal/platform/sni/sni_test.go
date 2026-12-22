@@ -730,7 +730,7 @@ func TestUpdate(t *testing.T) {
 
 	same := spec
 	same.Icon = uniform(32, 32, color.NRGBA{R: 0xff, A: 0xff})
-	same.Menu = cloneItems(spec.Menu)
+	same.Menu = platform.CloneMenuItems(spec.Menu)
 	it.Update(same)
 	spec.Tooltip = "two"
 	it.Update(spec)

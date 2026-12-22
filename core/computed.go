@@ -21,7 +21,7 @@ type computedCore struct {
 	hasValue       bool
 	selfSub        subscriber
 	deps           []depRecord
-	pullFn         func(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext) *verifyReadContext
+	pullFn         func(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext)
 	peekVersionRO  func(vrc *verifyReadContext) uint64
 }
 
@@ -100,11 +100,36 @@ func (c *computedCore) depVersion() uint64 { return c.version }
 
 func (c *computedCore) depIsStale() bool { return c.state != computedClean || !c.hasValue }
 
-func (c *computedCore) depPull(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext) *verifyReadContext {
-	if c.pullFn != nil {
-		return c.pullFn(sink, peekOp, expectedApp, parent)
+func (c *computedCore) depHasDrift(seen *map[depNode]struct{}, walkActive bool) bool {
+	if c.depIsStale() {
+		return true
 	}
-	return nil
+	if *seen == nil {
+		*seen = make(map[depNode]struct{})
+	}
+	if _, ok := (*seen)[c]; ok {
+		return false
+	}
+	(*seen)[c] = struct{}{}
+	if !c.active || walkActive {
+		return depsHaveDrift(c.deps, seen, walkActive)
+	}
+	return false
+}
+
+func depsHaveDrift(deps []depRecord, seen *map[depNode]struct{}, walkActive bool) bool {
+	for _, rec := range deps {
+		if rec.dep.depVersion() != rec.version || rec.dep.depHasDrift(seen, walkActive) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *computedCore) depPull(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext) {
+	if c.pullFn != nil {
+		c.pullFn(sink, peekOp, expectedApp, parent)
+	}
 }
 
 func (c *computedCore) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
@@ -179,7 +204,22 @@ func depEdgeApp(dep depNode, op string) *App {
 	return found
 }
 
-func (c *computedCore) depsChanged(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext) (changed bool, resolvedApp *App, roVrc *verifyReadContext) {
+func checkWritablePhaseApp(ownerApp, expectedApp *App, op string) {
+	phaseApp := ownerApp
+	if phaseApp == nil {
+		phaseApp = expectedApp
+	}
+	if phaseApp == nil {
+		return
+	}
+	phaseApp.checkUIThread(op)
+	if phaseApp.isVerifyReadOnly() {
+		panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
+	}
+}
+
+func (c *computedCore) depsChanged(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext) (changed bool, resolvedApp *App) {
+	checkWritablePhaseApp(c.ownerApp, expectedApp, "Computed")
 	c.evaluating = true
 	defer func() { c.evaluating = false }()
 	childPeek := peekOp
@@ -187,9 +227,7 @@ func (c *computedCore) depsChanged(sink *notifyPass, peekOp string, expectedApp 
 		childPeek = ""
 	}
 	for _, rec := range c.deps {
-		if vrc := rec.dep.depPull(sink, childPeek, expectedApp, parent); vrc != nil {
-			return false, expectedApp, vrc
-		}
+		rec.dep.depPull(sink, childPeek, expectedApp, parent)
 		if depApp := depEdgeApp(rec.dep, "Computed"); depApp != nil {
 			checkOwnerMatch(depApp, expectedApp, "Computed")
 			expectedApp = depApp
@@ -203,15 +241,14 @@ func (c *computedCore) depsChanged(sink *notifyPass, peekOp string, expectedApp 
 				childPeek = ""
 			}
 			if expectedApp.isVerifyReadOnly() {
-				vrc := expectedApp.verifyCtxForReadOnly()
-				return false, expectedApp, vrc
+				panic(lifecyclePhaseError{op: "Computed", phase: phaseVerifyReadOnly.String()})
 			}
 		}
 		if rec.dep.depVersion() != rec.version {
-			return true, expectedApp, nil
+			return true, expectedApp
 		}
 	}
-	return false, expectedApp, nil
+	return false, expectedApp
 }
 
 func (c *computedCore) replaceDeps(next []depRecord) {
@@ -290,7 +327,7 @@ func checkGraphOwner(ownerApp *App, deps []depRecord, app *App, op string) *App 
 	return app
 }
 
-func resolvePullApp(ownerApp *App, deps []depRecord, expectedApp *App, peekOp, op string, parent *computedContext) (resolved *App, nextPeekOp string, roVrc *verifyReadContext) {
+func resolvePullApp(ownerApp *App, deps []depRecord, expectedApp *App, peekOp, op string, parent *computedContext) (resolved *App, nextPeekOp string) {
 	var nodeApp *App
 	if ownerApp != nil {
 		checkOwnerMatch(ownerApp, expectedApp, op)
@@ -314,10 +351,9 @@ func resolvePullApp(ownerApp *App, deps []depRecord, expectedApp *App, peekOp, o
 		peekOp = ""
 	}
 	if resolved != nil && resolved.isVerifyReadOnly() {
-		vrc := resolved.verifyCtxForReadOnly()
-		return resolved, peekOp, vrc
+		panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
 	}
-	return resolved, peekOp, nil
+	return resolved, peekOp
 }
 
 func evalComputed[T any](
@@ -329,7 +365,7 @@ func evalComputed[T any](
 	peekOp string,
 	expectedApp *App,
 	parent *computedContext,
-) (val T, roVrc *verifyReadContext) {
+) T {
 	if c.evaluating {
 		panic("core: cycle detected in Computed evaluation")
 	}
@@ -339,11 +375,18 @@ func evalComputed[T any](
 		phaseApp = expectedApp
 	}
 	nextPeekOp := peekOp
+	if phaseApp != nil {
+		phaseApp.checkUIThread("Computed")
+		if parent == nil && nextPeekOp != "" {
+			// Check Peek phase before setting c.evaluating so an expected panic never wedges the node.
+			checkPeekAllowed(phaseApp, nextPeekOp)
+			nextPeekOp = ""
+		}
+		if phaseApp.isVerifyReadOnly() {
+			panic(lifecyclePhaseError{op: "Computed", phase: phaseVerifyReadOnly.String()})
+		}
+	}
 	if parent != nil {
-		nextPeekOp = ""
-	} else if phaseApp != nil && nextPeekOp != "" {
-		// Check Peek phase before setting c.evaluating so an expected panic never wedges the node.
-		checkPeekAllowed(phaseApp, nextPeekOp)
 		nextPeekOp = ""
 	}
 	c.evaluating = true
@@ -352,15 +395,12 @@ func evalComputed[T any](
 	succeeded := false
 	defer func() {
 		c.evaluating = false
-		if !succeeded && !ctx.isReadOnly() {
+		if !succeeded {
 			c.state = computedDirty
 		}
 		ctx.end()
 	}()
 	next := fn(&ctx)
-	if ctx.isReadOnly() {
-		return next, ctx.activeVerifyCtx()
-	}
 	if ctx.capturedApp != nil {
 		validateAndBindWithDeps(c, ctx.recorder.reads, ctx.capturedApp, "Computed")
 	}
@@ -373,7 +413,7 @@ func evalComputed[T any](
 	c.hasValue = true
 	c.state = computedClean
 	succeeded = true
-	return *dst, nil
+	return *dst
 }
 
 func evalReadOnlyWithCache[T any](
@@ -384,6 +424,9 @@ func evalReadOnlyWithCache[T any](
 ) T {
 	vrcApp := requireVerifyReadApp(vrc)
 	resolved := checkGraphOwner(c.ownerApp, c.deps, vrcApp, "Computed")
+	if c.evaluating {
+		panic(cycleMsg)
+	}
 	if vrc.checks == nil {
 		vrc.checks = make(map[depNode]any)
 	}
@@ -447,9 +490,8 @@ func newComputedWithEqual[T any](fn func(rc ReadContext) T, equal func(a, b T) b
 		fn:    fn,
 		equal: equal,
 	}
-	c.core.pullFn = func(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext) *verifyReadContext {
-		_, roVrc := c.pull(sink, peekOp, expectedApp, parent)
-		return roVrc
+	c.core.pullFn = func(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext) {
+		_ = c.pull(sink, peekOp, expectedApp, parent)
 	}
 	c.core.peekVersionRO = func(vrc *verifyReadContext) uint64 {
 		next := c.getReadOnly(vrc)
@@ -465,14 +507,11 @@ func (c *Computed[T]) isNilSource() bool { return c == nil }
 
 func (c *Computed[T]) readSource(fc FrameClock) T { return c.Get(fc) }
 
-func (c *Computed[T]) pull(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext) (T, *verifyReadContext) {
+func (c *Computed[T]) pull(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext) T {
 	if c.core.evaluating {
 		panic("core: cycle detected in Computed evaluation")
 	}
-	resolved, nextPeekOp, roVrc := resolvePullApp(c.core.ownerApp, c.core.deps, expectedApp, peekOp, "Computed", parent)
-	if roVrc != nil {
-		return c.getReadOnly(roVrc), roVrc
-	}
+	resolved, nextPeekOp := resolvePullApp(c.core.ownerApp, c.core.deps, expectedApp, peekOp, "Computed", parent)
 	if resolved != nil {
 		expectedApp = resolved
 		peekOp = nextPeekOp
@@ -481,12 +520,9 @@ func (c *Computed[T]) pull(sink *notifyPass, peekOp string, expectedApp *App, pa
 		return evalComputed(&c.core, &c.value, c.equal, c.fn, sink, peekOp, expectedApp, parent)
 	}
 	if c.core.ownerApp != nil && c.core.state == computedClean && c.core.active && !hasPendingSelectors(c.core.ownerApp, sink) {
-		return c.value, nil
+		return c.value
 	}
-	changed, resolvedApp, roVrc := c.core.depsChanged(sink, peekOp, expectedApp, parent)
-	if roVrc != nil {
-		return c.getReadOnly(roVrc), roVrc
-	}
+	changed, resolvedApp := c.core.depsChanged(sink, peekOp, expectedApp, parent)
 	if resolvedApp != nil {
 		expectedApp = resolvedApp
 		peekOp = ""
@@ -495,10 +531,10 @@ func (c *Computed[T]) pull(sink *notifyPass, peekOp string, expectedApp *App, pa
 		return evalComputed(&c.core, &c.value, c.equal, c.fn, sink, peekOp, expectedApp, parent)
 	}
 	c.core.state = computedClean
-	return c.value, nil
+	return c.value
 }
 
-func (c *Computed[T]) pullWithLocalSink(peekOp string) (T, *verifyReadContext) {
+func (c *Computed[T]) pullWithLocalSink(peekOp string) T {
 	var localSink notifyPass
 	completed := false
 	defer func() {
@@ -506,9 +542,9 @@ func (c *Computed[T]) pullWithLocalSink(peekOp string) (T, *verifyReadContext) {
 			localSink.finishOnExit(completed)
 		}
 	}()
-	val, roVrc := c.pull(&localSink, peekOp, nil, nil)
+	val := c.pull(&localSink, peekOp, nil, nil)
 	completed = true
-	return val, roVrc
+	return val
 }
 
 func (c *Computed[T]) getReadOnly(vrc *verifyReadContext) T {
@@ -530,22 +566,18 @@ func (c *Computed[T]) Get(rc ReadContext) T {
 		checkGraphOwner(c.core.ownerApp, c.core.deps, app, "Computed.Get")
 		return c.getReadOnly(vrc)
 	}
+	checkWritableComputedContext(rc, "Computed.Get")
 	if cc, ok := rc.(*computedContext); ok && cc.app == nil {
 		captureNodeApp(cc, c.core.ownerApp, c.core.deps, "Computed.Get")
-		if cc.isReadOnly() {
-			return c.getReadOnly(cc.activeVerifyCtx())
-		}
-		val, roVrc := c.pull(cc.sink, "", cc.constraintApp(), cc)
-		if roVrc != nil {
-			cc.enterVerifyReadOnly(roVrc)
-			return val
-		}
+		val := c.pull(cc.sink, "", cc.constraintApp(), cc)
 		captureNodeApp(cc, c.core.ownerApp, c.core.deps, "Computed.Get")
-		if cc.isReadOnly() {
-			return c.getReadOnly(cc.activeVerifyCtx())
-		}
 		cc.recordRead(&c.core)
 		return val
+	}
+	if app == nil {
+		if nodeApp := checkGraphOwner(c.core.ownerApp, c.core.deps, nil, "Computed.Get"); nodeApp != nil && nodeApp.isVerifyReadOnly() {
+			return c.getReadOnly(nodeApp.verifyCtxForReadOnly())
+		}
 	}
 	if track && app != nil {
 		c.core.depBind(app, "Computed.Get")
@@ -553,11 +585,7 @@ func (c *Computed[T]) Get(rc ReadContext) T {
 		checkOwnerMatch(c.core.ownerApp, app, "Computed.Get")
 	}
 	if cc, ok := rc.(*computedContext); ok {
-		val, roVrc := c.pull(cc.sink, "", cc.constraintApp(), cc)
-		if roVrc != nil {
-			cc.enterVerifyReadOnly(roVrc)
-			return val
-		}
+		val := c.pull(cc.sink, "", cc.constraintApp(), cc)
 		cc.recordRead(&c.core)
 		return val
 	}
@@ -568,8 +596,8 @@ func (c *Computed[T]) Get(rc ReadContext) T {
 		}
 		return c.value
 	}
-	val, roVrc := c.pullWithLocalSink("")
-	if track && roVrc == nil {
+	val := c.pullWithLocalSink("")
+	if track {
 		rc.recordRead(&c.core)
 	}
 	return val
@@ -582,14 +610,14 @@ func (c *Computed[T]) Peek() T {
 		var zero T
 		return zero
 	}
-	checkPeekAllowed(c.core.ownerApp, "Computed.Peek")
-	if c.core.ownerApp != nil && c.core.ownerApp.isVerifyReadOnly() {
-		return c.getReadOnly(c.core.ownerApp.verifyCtxForReadOnly())
+	nodeApp := checkGraphOwner(c.core.ownerApp, c.core.deps, nil, "Computed.Peek")
+	checkPeekAllowed(nodeApp, "Computed.Peek")
+	if nodeApp != nil && nodeApp.isVerifyReadOnly() {
+		return c.getReadOnly(nodeApp.verifyCtxForReadOnly())
 	}
 	if c.core.ownerApp != nil && c.core.state == computedClean && c.core.active && c.core.hasValue &&
 		!c.core.evaluating && !hasPendingSelectors(c.core.ownerApp, nil) {
 		return c.value
 	}
-	val, _ := c.pullWithLocalSink("Computed.Peek")
-	return val
+	return c.pullWithLocalSink("Computed.Peek")
 }

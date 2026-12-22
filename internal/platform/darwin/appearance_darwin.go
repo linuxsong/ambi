@@ -188,48 +188,66 @@ func (a *app) SystemPreferences() platform.SystemPreferencesSnapshot {
 		}
 		// Resolve controlAccentColor against NSApp's effective appearance so
 		// Aqua / Dark Aqua dynamic accents match the app appearance.
-		prevApp := send(class("NSAppearance"), "currentAppearance")
+		var eff objc.ID
 		if a.nsApp != 0 {
-			if eff := send(a.nsApp, "effectiveAppearance"); eff != 0 {
-				send(class("NSAppearance"), "setCurrentAppearance:", eff)
-			}
+			eff = send(a.nsApp, "effectiveAppearance")
 		}
-		accent := send(class("NSColor"), "controlAccentColor")
-		if accent != 0 {
-			if srgb := send(class("NSColorSpace"), "sRGBColorSpace"); srgb != 0 {
-				if conv := send(accent, "colorUsingColorSpace:", srgb); conv != 0 {
-					snap.AccentRGBA = [4]float32{
-						float32(msgF64(conv, sel("redComponent"))),
-						float32(msgF64(conv, sel("greenComponent"))),
-						float32(msgF64(conv, sel("blueComponent"))),
-						1,
-					}
-					snap.HasAccent = true
-				}
+		withCurrentAppearance(eff, func() {
+			accent := send(class("NSColor"), "controlAccentColor")
+			if accent == 0 {
+				return
 			}
-		}
-		send(class("NSAppearance"), "setCurrentAppearance:", prevApp)
+			srgb := send(class("NSColorSpace"), "sRGBColorSpace")
+			if srgb == 0 {
+				return
+			}
+			conv := send(accent, "colorUsingColorSpace:", srgb)
+			if conv == 0 {
+				return
+			}
+			snap.AccentRGBA = [4]float32{
+				float32(msgF64(conv, sel("redComponent"))),
+				float32(msgF64(conv, sel("greenComponent"))),
+				float32(msgF64(conv, sel("blueComponent"))),
+				1,
+			}
+			snap.HasAccent = true
+		})
 
 		defaults := send(class("NSUserDefaults"), "standardUserDefaults")
 		if defaults != 0 {
-			objOn := send(defaults, "objectForKey:", nsString("NSTextInsertionPointBlinkPeriodOn"))
-			objOff := send(defaults, "objectForKey:", nsString("NSTextInsertionPointBlinkPeriodOff"))
-			var hasOn, hasOff bool
-			var onMs, offMs float64
-			if objOn != 0 {
-				hasOn = true
-				onMs = msgF64(objOn, sel("doubleValue"))
-			}
-			if objOff != 0 {
-				hasOff = true
-				offMs = msgF64(objOff, sel("doubleValue"))
-			}
+			onMs, hasOn := defaultsBlinkPeriodMs(send(defaults, "objectForKey:", nsString("NSTextInsertionPointBlinkPeriodOn")))
+			offMs, hasOff := defaultsBlinkPeriodMs(send(defaults, "objectForKey:", nsString("NSTextInsertionPointBlinkPeriodOff")))
 			snap.CaretBlinkInterval = darwinCaretBlinkInterval(hasOn, onMs, hasOff, offMs)
 		} else {
 			snap.CaretBlinkInterval = time.Duration(darwinDefaultCaretBlinkMs) * time.Millisecond
 		}
 	})
 	return snap
+}
+
+func withCurrentAppearance(eff objc.ID, fn func()) {
+	prev := send(class("NSAppearance"), "currentAppearance")
+	if prev != 0 {
+		send(prev, "retain")
+		defer send(prev, "release")
+	}
+	defer send(class("NSAppearance"), "setCurrentAppearance:", prev)
+	if eff != 0 {
+		send(class("NSAppearance"), "setCurrentAppearance:", eff)
+	}
+	fn()
+}
+
+func defaultsBlinkPeriodMs(obj objc.ID) (float64, bool) {
+	if obj == 0 || !sendBool(obj, "isKindOfClass:", class("NSNumber")) {
+		return 0, false
+	}
+	v := msgF64(obj, sel("doubleValue"))
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
 }
 
 // WatchSystemPreferences observes system appearance, accent color, display

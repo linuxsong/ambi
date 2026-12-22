@@ -32,8 +32,10 @@ type ListSource[T any] interface {
 	At(rc ReadContext, index int) T
 	Version(rc ReadContext) uint64
 	// SplicesSince performs a read-only query of the splice ring produced by the most
-	// recent synchronization; callers must call Version(rc) (or Len(rc)/PeekLen())
+	// recent mutable commit; callers must call Version(rc) (or Len(rc)/PeekLen())
 	// first to ensure the source is synchronized before calling SplicesSince.
+	// During VerifyReadOnly, if a shadow version causes currentVersion != curVer,
+	// callers naturally fall back to a full read-only read.
 	SplicesSince(sinceVersion uint64) (splices []ListSplice, currentVersion uint64, ok bool)
 	PeekLen() int
 	PeekAt(index int) T
@@ -113,9 +115,9 @@ func (d *listDepNode) depVersion() uint64 { return d.src.version }
 
 func (d *listDepNode) depIsStale() bool { return false }
 
-func (d *listDepNode) depPull(*notifyPass, string, *App, *computedContext) *verifyReadContext {
-	return nil
-}
+func (d *listDepNode) depPull(*notifyPass, string, *App, *computedContext) {}
+
+func (d *listDepNode) depHasDrift(*map[depNode]struct{}, bool) bool { return false }
 
 func (d *listDepNode) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
 	if vrc != nil {

@@ -224,7 +224,7 @@ var axEditableTextMethods = []axMethod{
 	}},
 	{"setAccessibilitySelectedTextRanges:", "v24@0:8@16", func(self objc.ID, _ objc.SEL, ranges objc.ID) {
 		// One selection: the first range.
-		if ranges == 0 || send(ranges, "count") == 0 {
+		if ranges == 0 || !sendBool(ranges, "isKindOfClass:", class("NSArray")) || send(ranges, "count") == 0 {
 			return
 		}
 		if v := send(ranges, "objectAtIndex:", uint64(0)); sendBool(v, "isKindOfClass:", class("NSValue")) {

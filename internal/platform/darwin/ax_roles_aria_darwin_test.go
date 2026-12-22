@@ -244,7 +244,18 @@ func TestGUIAXExistingRoleFixesAndNaming(t *testing.T) {
 			t.Errorf("treegrid AXRowCount = %d, want 9", int(send(tg, "accessibilityRowCount")))
 		}
 
-		// Row subroles propagate across wrapper containers and reset inside cells.
+		// Row subroles propagate across unwrapped table/treegrid wrappers,
+		// bind rows directly to AXTable/AXOutline, and reset inside cells.
+		if w.ax.nodes[axKey{id: "tbl/wrap"}] != nil || w.ax.nodes[axKey{id: "tg/list"}] != nil {
+			t.Errorf("table/treegrid wrapper containers were not unwrapped")
+		}
+		tblEl := w.ax.nodes[axKey{id: "tbl"}].el
+		if got := send(w.ax.nodes[axKey{id: "tbl/row"}].el, "accessibilityParent"); got != tblEl {
+			t.Errorf("tbl/row parent = %#x, want AXTable %#x", got, tblEl)
+		}
+		if got := send(w.ax.nodes[axKey{id: "tg/row"}].el, "accessibilityParent"); got != tg {
+			t.Errorf("tg/row parent = %#x, want AXOutline %#x", got, tg)
+		}
 		if got := goString(send(w.ax.nodes[axKey{id: "tbl/row"}].el, "accessibilitySubrole")); got != "AXTableRow" {
 			t.Errorf("tbl/row subrole = %q, want AXTableRow", got)
 		}
@@ -354,9 +365,9 @@ func TestGUIAXExistingRoleFixesAndNaming(t *testing.T) {
 		rebuilt := &platform.AXNode{ID: "morph", Role: "group", Label: "PlainMorph", Checked: -1}
 		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{rebuilt}})
 		morphInfo := w.ax.nodes[axKey{id: "morph"}]
-		if morphInfo.selectedChildren || morphInfo.ranged || send(morphInfo.el, "accessibilityValue") != 0 {
-			t.Errorf("rebuilt element leaked prior prev state: ranged=%v selChildren=%v value=%#x",
-				morphInfo.ranged, morphInfo.selectedChildren, send(morphInfo.el, "accessibilityValue"))
+		if len(morphInfo.selectedKeys) > 0 || morphInfo.ranged || send(morphInfo.el, "accessibilityValue") != 0 {
+			t.Errorf("rebuilt element leaked prior prev state: ranged=%v selKeys=%v value=%#x",
+				morphInfo.ranged, morphInfo.selectedKeys, send(morphInfo.el, "accessibilityValue"))
 		}
 	})
 }
@@ -569,7 +580,7 @@ func TestGUIAXBaseExtAttrsAndConcurrency(t *testing.T) {
 				ID: "ext", Role: "button", Label: "Race",
 				Busy: i%2 == 0, Invalid: i%3 == 0, Live: "polite", HasPopup: "dialog", Checked: -1,
 			}, axCtxNone)
-			syncAXRegistry(w, extEl, &platform.AXNode{ID: "ext", Role: "button"}, spec, true, true)
+			syncAXRegistry(w, axKey{id: "ext"}, extEl, w.ax.nodes[axKey{id: "ext"}].elemID, &platform.AXNode{ID: "ext", Role: "button"}, spec, true, true)
 		})
 	}
 	close(stop)

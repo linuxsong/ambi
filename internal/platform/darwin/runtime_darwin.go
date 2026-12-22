@@ -43,6 +43,7 @@ var (
 	msgRange      func(objc.ID, objc.SEL) nsRange
 	msgRangeAt    func(objc.ID, objc.SEL, uint64) nsRange
 	msgRangeOf    func(objc.ID, objc.SEL, nsRange) nsRange
+	msgSetRange   func(objc.ID, objc.SEL, nsRange)
 	msgSetFrame   func(objc.ID, objc.SEL, nsRect, bool)
 	// showRelativeToRect:ofView:preferredEdge: (NSSharingServicePicker).
 	msgShowRelativeToRect func(objc.ID, objc.SEL, nsRect, objc.ID, uint64)
@@ -62,6 +63,7 @@ var (
 	msgSuperRetID   func(sup *objcSuper, sel objc.SEL) objc.ID
 	msgSuperIDRetID func(sup *objcSuper, sel objc.SEL, arg objc.ID) objc.ID
 	msgSuperBool    func(sup *objcSuper, sel objc.SEL) bool
+	msgSuperSetBool func(sup *objcSuper, sel objc.SEL, v bool)
 	msgSuperIDBool  func(sup *objcSuper, sel objc.SEL, arg objc.ID) bool
 	msgSuperRange   func(sup *objcSuper, sel objc.SEL, r nsRange)
 
@@ -207,6 +209,7 @@ func doLoadRuntime() error {
 	purego.RegisterFunc(&msgRange, msgSend)
 	purego.RegisterFunc(&msgRangeAt, msgSend)
 	purego.RegisterFunc(&msgRangeOf, msgSend)
+	purego.RegisterFunc(&msgSetRange, msgSend)
 	purego.RegisterFunc(&msgSetFrame, msgSend)
 	purego.RegisterFunc(&msgShowRelativeToRect, msgSend)
 	purego.RegisterFunc(&msgKeyEvent, msgSend)
@@ -221,6 +224,7 @@ func doLoadRuntime() error {
 	purego.RegisterFunc(&msgSuperRetID, msgSendSuper2)
 	purego.RegisterFunc(&msgSuperIDRetID, msgSendSuper2)
 	purego.RegisterFunc(&msgSuperBool, msgSendSuper2)
+	purego.RegisterFunc(&msgSuperSetBool, msgSendSuper2)
 	purego.RegisterFunc(&msgSuperIDBool, msgSendSuper2)
 	purego.RegisterFunc(&msgSuperRange, msgSendSuper2)
 

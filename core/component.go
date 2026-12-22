@@ -156,13 +156,7 @@ func (n *effectNode) checkDepsChanged() bool {
 		}
 	}()
 	for _, rec := range n.deps {
-		if roVrc := rec.dep.depPull(&localSink, "", n.app, nil); roVrc != nil {
-			if rec.dep.depPeekVersionReadOnly(roVrc) != rec.version {
-				changed = true
-				break
-			}
-			continue
-		}
+		rec.dep.depPull(&localSink, "", n.app, nil)
 		if rec.dep.depVersion() != rec.version {
 			changed = true
 			break
@@ -399,7 +393,9 @@ type Mounted[C any] struct {
 
 func (Mounted[C]) isElement() {}
 
-func (Mounted[C]) isNilElem() bool { return false }
+func (Mounted[C]) isNonNilValueElem() {}
+
+func (m *Mounted[C]) isNilElem() bool { return m == nil }
 
 // Key returns a copy of m with the explicit key set.
 func (m Mounted[C]) Key(key string) Mounted[C] {
@@ -571,15 +567,17 @@ func (s *componentSlot) discard() {
 }
 
 var (
-	_ Scope           = (*InitContext)(nil)
-	_ Scope           = (*Cx)(nil)
-	_ ReadSource[int] = (*State[int])(nil)
-	_ Source[int]     = (*State[int])(nil)
-	_ ReadSource[int] = (*CustomState[int])(nil)
-	_ Source[int]     = (*CustomState[int])(nil)
-	_ ReadSource[int] = (*Computed[int])(nil)
-	_ Source[int]     = (*Computed[int])(nil)
-	_ ReadSource[int] = (*propsSlot[int])(nil)
-	_ Source[int]     = (*propsSlot[int])(nil)
-	_ Element         = Mounted[Component]{}
+	_ Scope              = (*InitContext)(nil)
+	_ Scope              = (*Cx)(nil)
+	_ ReadSource[int]    = (*State[int])(nil)
+	_ Source[int]        = (*State[int])(nil)
+	_ ReadSource[int]    = (*CustomState[int])(nil)
+	_ Source[int]        = (*CustomState[int])(nil)
+	_ ReadSource[int]    = (*Computed[int])(nil)
+	_ Source[int]        = (*Computed[int])(nil)
+	_ ReadSource[int]    = (*propsSlot[int])(nil)
+	_ Source[int]        = (*propsSlot[int])(nil)
+	_ Element            = Mounted[Component]{}
+	_ nilCheckable       = (*Mounted[Component])(nil)
+	_ nonNilValueElement = Mounted[Component]{}
 )

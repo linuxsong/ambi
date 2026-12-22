@@ -3,6 +3,7 @@
 package darwin
 
 import (
+	"math"
 	"slices"
 	"strconv"
 	"sync"
@@ -48,9 +49,10 @@ type axState struct {
 	// standIns are the native views that stood in for nodes at the last
 	// publish; placed maps the node IDs they stood in for to their parent
 	// key.
-	standIns []axStandIn
-	placed   map[string]axKey
-	gen      uint64 // publishes
+	standIns   []axStandIn
+	placed     map[string]axKey
+	gen        uint64 // publishes
+	nextElemID uint64 // monotonic element identity to prevent cross-publish ABA
 	// contentH and frame are the content height and window frame the
 	// elements' screen frames were computed for.
 	contentH float64
@@ -64,6 +66,7 @@ type axState struct {
 
 type axInfo struct {
 	el        objc.ID          // owned, +1
+	elemID    uint64           // monotonic identity assigned on creation
 	node      *platform.AXNode // published node
 	parent    objc.ID          // AX parent element
 	parentKey axKey            // zero under the content view
@@ -83,11 +86,14 @@ type axInfo struct {
 	checked          int8
 	selected         bool
 	focused          bool
+	focusActiveID    string
 	classKind        axClassKind
 	inRegistry       bool
 	x, y, w, h       float32
-	selectedChildren bool
+	selectedKeys     []axKey
 	collection       axCollection
+	table            *axTableState
+	tablePos         axTablePos
 	ext              axExtAttrs
 
 	// dx, dy offset the node's space and kdx, kdy its children's into
@@ -137,15 +143,37 @@ type axStandIn struct {
 	view objc.ID
 }
 
+// axActionTarget captures the immutable identity and capability fingerprint of
+// a published element when an accessibility callback enqueues work.
+type axActionTarget struct {
+	key           axKey
+	el            objc.ID
+	elemID        uint64
+	id            string
+	role          string
+	editable      bool
+	secure        bool
+	multiline     bool
+	highlightable bool
+	actions       []string
+}
+
 // axRecord is what native AX callbacks may read. The registry is guarded
 // by a mutex because assistive-technology requests are not guaranteed to
 // arrive on the main thread; callbacks only enqueue work through Post.
 type axRecord struct {
 	win                  *window
 	id                   string
+	target               axActionTarget
 	press, toggle, focus bool
 	adjust               bool // increment and decrement
+	highlightable        bool
+	hasSelect            bool
+	hasDeselect          bool
+	hasSetValue          bool
 	disabled, focused    bool
+	selected             bool
+	expanded             int8       // 0 none, 1 collapsed, 2 expanded
 	text                 bool       // a text field element (axtext_darwin.go)
 	editable             bool       // its value can be set (set_value)
 	value                string     // its published value
@@ -476,7 +504,7 @@ func (w *window) publishAX(root *platform.AXNode) {
 	prevFocusKey := ax.focusKey
 	prevFocusEl := w.axFocused()
 	w.markStandIns(pub)
-	kids, changed := w.axChildren(top, ax.topNodes, ax.top, axKey{}, w.view, 0, 0, axClip{}, axCtxNone, true, pub)
+	kids, changed := w.axChildren(top, ax.topNodes, ax.top, axKey{}, w.view, 0, 0, axClip{}, axCtxNone, axTablePos{}, true, pub)
 	if changed {
 		send(w.view, "setAccessibilityChildren:", axKidsArray(kids))
 	}
@@ -512,8 +540,8 @@ func (w *window) resolveAXFocus(pub *axPublish, prevFocusKey axKey, prevFocusEl 
 	ax.rawFocusKey = pub.focusKey
 	effectiveKey, effectiveEl := pub.focusKey, pub.focused
 	if effectiveKey != (axKey{}) {
-		if owner := ax.nodes[effectiveKey]; owner != nil && owner.node != nil && owner.node.ActiveDescendantID != "" {
-			targetKey := axKey{id: owner.node.ActiveDescendantID}
+		if owner := ax.nodes[effectiveKey]; owner != nil && owner.focusActiveID != "" {
+			targetKey := axKey{id: owner.focusActiveID}
 			if target := ax.nodes[targetKey]; target != nil && target.el != 0 {
 				effectiveKey, effectiveEl = targetKey, target.el
 			}
@@ -617,49 +645,29 @@ func (pub *axPublish) mark(w *window, key axKey) {
 	}
 }
 
-// axChildren publishes nodes, the children of the node with the key
-// parentKey and the element parent, offset by dx, dy into window
-// coordinates. prev are the children it was published with and kids what
-// they were published as; same tells parent is the element they were
-// published under, at the same offset. It returns what nodes are published
-// as, and whether that changed.
-func (w *window) axChildren(nodes, prev []*platform.AXNode, kids []axKid, parentKey axKey, parent objc.ID, dx, dy float32, clip axClip, ctx axCollectionCtx, same bool, pub *axPublish) ([]axKid, bool) {
+func clearPlacedStandIns(ax *axState, kids []axKid, parentKey axKey) {
+	if len(ax.placed) == 0 {
+		return
+	}
+	for _, k := range kids {
+		if k.standIn && ax.placed[k.key.id] == parentKey {
+			delete(ax.placed, k.key.id)
+		}
+	}
+}
+
+func recordPlacedStandIn(ax *axState, id string, parentKey axKey) {
+	if ax.placed == nil {
+		ax.placed = map[string]axKey{}
+	}
+	ax.placed[id] = parentKey
+}
+
+func (w *window) diffAXKids(out, prev []axKid, parentKey axKey, pub *axPublish) bool {
+	if slices.Equal(out, prev) {
+		return false
+	}
 	ax := &w.ax
-	if len(ax.placed) > 0 {
-		for _, k := range kids {
-			if k.standIn && ax.placed[k.key.id] == parentKey {
-				delete(ax.placed, k.key.id)
-			}
-		}
-	}
-	var out []axKid
-	if len(nodes) > 0 {
-		out = make([]axKid, len(nodes))
-	}
-	for i, n := range nodes {
-		if n == nil {
-			continue
-		}
-		if same && !pub.full && i < len(prev) && i < len(kids) && prev[i] == n && kids[i].el != 0 && !kids[i].standIn && !pub.dirty[kids[i].key] {
-			out[i] = kids[i] // published unchanged at the same key
-			continue
-		}
-		key := nodeKey(n, parentKey, i)
-		if v := pub.standIn(n); v != 0 {
-			out[i] = axKid{key: key, el: v, standIn: true}
-			if ax.placed == nil {
-				ax.placed = map[string]axKey{}
-			}
-			ax.placed[n.ID] = parentKey
-			continue
-		}
-		if el := w.axElement(n, key, parentKey, parent, dx, dy, clip, ctx, pub); el != 0 {
-			out[i] = axKid{key: key, el: el}
-		}
-	}
-	if slices.Equal(out, kids) {
-		return out, false
-	}
 	// Keys no longer listed here are retired after the walk, unless
 	// listed under another parent by then.
 	for _, k := range out {
@@ -670,13 +678,50 @@ func (w *window) axChildren(nodes, prev []*platform.AXNode, kids []axKid, parent
 			ax.listed[k.key] = true
 		}
 	}
-	for _, k := range kids {
+	for _, k := range prev {
 		if k.el != 0 && !k.standIn && !ax.listed[k.key] {
 			pub.removed = append(pub.removed, axRemoval{k.key, parentKey})
 		}
 	}
 	clear(ax.listed)
-	return out, true
+	return true
+}
+
+// axChildren publishes nodes, the children of the node with the key
+// parentKey and the element parent, offset by dx, dy into window
+// coordinates. prev are the children it was published with and kids what
+// they were published as; same tells parent is the element they were
+// published under, at the same offset. It returns what nodes are published
+// as, and whether that changed.
+func (w *window) axChildren(nodes, prev []*platform.AXNode, kids []axKid, parentKey axKey, parent objc.ID, dx, dy float32, clip axClip, ctx axCollectionCtx, parentRowPos axTablePos, same bool, pub *axPublish) ([]axKid, bool) {
+	ax := &w.ax
+	clearPlacedStandIns(ax, kids, parentKey)
+	var out []axKid
+	if len(nodes) > 0 {
+		out = make([]axKid, len(nodes))
+	}
+	isTableRow := parentRowPos.hasRow
+	colSeq := 0
+	for i, n := range nodes {
+		if n == nil {
+			continue
+		}
+		childPos := tableChildPos(isTableRow, parentRowPos, n, &colSeq)
+		if same && !isTableRow && !pub.full && i < len(prev) && i < len(kids) && prev[i] == n && kids[i].el != 0 && !kids[i].standIn && !pub.dirty[kids[i].key] {
+			out[i] = kids[i] // published unchanged at the same key
+			continue
+		}
+		key := nodeKey(n, parentKey, i)
+		if v := pub.standIn(n); v != 0 {
+			out[i] = axKid{key: key, el: v, standIn: true}
+			recordPlacedStandIn(ax, n.ID, parentKey)
+			continue
+		}
+		if el := w.axElement(n, key, parentKey, parent, dx, dy, clip, ctx, childPos, pub); el != 0 {
+			out[i] = axKid{key: key, el: el}
+		}
+	}
+	return out, w.diffAXKids(out, kids, parentKey, pub)
 }
 
 // axKidsArray returns an autoreleased NSArray of the elements of kids.
@@ -693,7 +738,7 @@ func axKidsArray(kids []axKid) objc.ID {
 // axElement publishes n at key under parent, offset by dx, dy into window
 // coordinates, and returns its element, or 0 for a key already published
 // (a duplicate).
-func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc.ID, dx, dy float32, clip axClip, ctx axCollectionCtx, pub *axPublish) objc.ID {
+func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc.ID, dx, dy float32, clip axClip, ctx axCollectionCtx, tablePos axTablePos, pub *axPublish) objc.ID {
 	ax := &w.ax
 	info := ax.nodes[key]
 	var prev axInfo
@@ -702,7 +747,7 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 			return 0 // duplicate key: publish the first occurrence only
 		}
 		if info.node == n && info.parent == parent && info.dx == dx && info.dy == dy &&
-			info.clip == clip && info.ctx == ctx && !pub.full && !pub.dirty[key] {
+			info.clip == clip && info.ctx == ctx && info.tablePos == tablePos && !pub.full && !pub.dirty[key] {
 			return info.el
 		}
 		prev = *info
@@ -712,13 +757,17 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 	prevKidsNode := axElementChildren(prev.node)
 	prevKids := prev.kids
 	el := prev.el
-	if el != 0 && axNeedsRebuild(prev, spec, n.Secure) {
+	elemID := prev.elemID
+	isTable := isTableContainerRole(n.Role)
+	if el != 0 && axNeedsRebuild(prev, spec, n.Secure, isTable, tablePos) {
 		w.retireAX(key, pub)
-		el, existed, info = 0, false, nil
+		el, elemID, existed, info = 0, 0, false, nil
 		prev = axInfo{}
 	}
 	if el == 0 {
 		el = createAXElement(w, n, spec)
+		ax.nextElemID++
+		elemID = ax.nextElemID
 		pub.changed = true
 	}
 	if info == nil {
@@ -726,38 +775,54 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 		ax.nodes[key] = info
 	}
 	bx, by, bw, bh := clipNodeBounds(n, dx, dy, clip)
-	kdx, kdy := dx, dy
-	if n.Scroller {
-		kdx, kdy = dx+n.ShiftX, dy+n.ShiftY
+	kdx, kdy, kclip := advanceTableSpace(n, dx, dy, clip)
+	kctx := nextAXCollectionCtx(n.Role)
+	var tablePlan axTablePlan
+	focused, focusActiveID := n.Focused, n.ActiveDescendantID
+	if isTable {
+		tablePlan = buildAXTablePlan(n, kdx, kdy, kclip)
+		focused, focusActiveID = tablePlan.focused, tablePlan.focusActiveID
 	}
-	kclip := clip.childClipFor(n)
-	kctx := nextAXCollectionCtx(n.Role, ctx)
-	inRegistry := syncAXRegistry(w, el, n, spec, existed, prev.inRegistry)
+	inRegistry := syncAXRegistry(w, key, el, elemID, n, spec, existed, prev.inRegistry)
 	*info = axInfo{
-		el: el, node: n, parent: parent, parentKey: parentKey, gen: pub.gen,
+		el: el, elemID: elemID, node: n, parent: parent, parentKey: parentKey, gen: pub.gen,
 		role: spec.role, subrole: spec.subrole, secure: n.Secure,
 		title: spec.title, desc: spec.desc, value: spec.value, valueText: spec.valueText,
 		help: n.Description, placeholder: n.Placeholder,
 		orientation: spec.orientation, sortDirection: spec.sortDirection,
 		modal: n.Modal, required: n.Required, ranged: spec.ranged,
-		checked: n.Checked, selected: n.Selected, focused: n.Focused,
-		classKind: spec.classKind, inRegistry: inRegistry,
+		checked: n.Checked, selected: n.Selected, focused: focused,
+		focusActiveID: focusActiveID,
+		classKind:     spec.classKind, inRegistry: inRegistry,
 		x: bx, y: by, w: bw, h: bh,
 		dx: dx, dy: dy, kdx: kdx, kdy: kdy,
 		clip: clip, kclip: kclip, ctx: ctx, kctx: kctx,
-		collection: spec.collection, ext: spec.ext,
+		collection: spec.collection, tablePos: tablePos, ext: spec.ext,
 	}
-	syncAXElementAttrs(w, el, n, spec, prev, existed, info, pub.contentH)
+	syncAXElementAttrs(w, el, n, spec, ctx, prev, existed, info, pub.contentH)
+	syncAXTablePosAttrs(el, n, ctx, tablePos, prev.tablePos, existed)
 	valueChanged := existed && axSemanticValueChanged(prev, n, spec)
 	if !existed || valueChanged {
 		pub.contentRev++
 	}
-	children := axElementChildren(n)
-	// A scroll shift, viewport clip change, or collection context change
-	// requires revisiting children even when AXNode pointers are shared.
-	same := existed && prev.kdx == kdx && prev.kdy == kdy && prev.kclip == kclip && prev.kctx == kctx
 	revBefore := pub.contentRev
-	kids, changed := w.axChildren(children, prevKidsNode, prevKids, key, el, kdx, kdy, kclip, kctx, same, pub)
+	var kids []axKid
+	var changed bool
+	var children []*platform.AXNode
+	if isTable {
+		kids, changed = w.axTableChildren(tablePlan, prevKids, key, el, kctx, pub)
+	} else {
+		children = axElementChildren(n)
+		// A scroll shift, viewport clip change, collection context change, or
+		// table position change requires revisiting children even when pointers
+		// are shared.
+		same := existed && prev.kdx == kdx && prev.kdy == kdy && prev.kclip == kclip && prev.kctx == kctx && prev.tablePos == tablePos
+		var parentRowPos axTablePos
+		if n.Role == "row" && ctx != axCtxNone {
+			parentRowPos = tablePos
+		}
+		kids, changed = w.axChildren(children, prevKidsNode, prevKids, key, el, kdx, kdy, kclip, kctx, parentRowPos, same, pub)
+	}
 	if changed {
 		pub.contentRev++
 	}
@@ -766,10 +831,14 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 	if changed || (!existed && len(kids) > 0) {
 		send(el, "setAccessibilityChildren:", axKidsArray(kids))
 	}
-	syncAXTabGroupTabs(el, n, children, kids, existed, changed)
-	info.selectedChildren = syncAXSelectedChildren(el, n, children, kids, prev.selectedChildren)
+	if isTable {
+		info.table = w.syncAXTableAttrs(el, tablePlan, kids, prev.table, existed, pub)
+	} else {
+		syncAXTabGroupTabs(el, n, children, kids, existed, changed)
+		info.selectedKeys = syncAXSelectedChildren(el, n, children, kids, prev.selectedKeys, existed, pub)
+	}
 	collectAXNotes(pub, el, existed, prev, spec, valueChanged, subtreeChanged)
-	if n.Focused && pub.focused == 0 {
+	if focused && pub.focused == 0 {
 		pub.focused, pub.focusKey = el, key
 	}
 	return el
@@ -891,17 +960,116 @@ func axRecordLive(r axRecord) bool {
 	return true
 }
 
-// axEnqueue never touches UI state; the action runs later on the UI thread.
+func sameAXActionTarget(fp axActionTarget, n *platform.AXNode) bool {
+	return n != nil && !n.Disabled && n.ID == fp.id &&
+		n.Role == fp.role && n.Editable == fp.editable &&
+		n.Secure == fp.secure && n.Multiline == fp.multiline &&
+		n.HighlightableSuggestion == fp.highlightable &&
+		slices.Equal(n.Actions, fp.actions)
+}
+
+func axActionAllowed(action string, n *platform.AXNode) bool {
+	if n == nil {
+		return false
+	}
+	switch action {
+	case "press", "toggle", "focus", "increment", "decrement", "select", "deselect":
+		return hasAction(n, action)
+	case "highlight_suggestion":
+		return n.HighlightableSuggestion
+	case "expand":
+		return n.Expanded != nil && !*n.Expanded && (hasAction(n, "expand") || hasAction(n, "collapse"))
+	case "collapse":
+		return n.Expanded != nil && *n.Expanded && (hasAction(n, "expand") || hasAction(n, "collapse"))
+	case "set_value":
+		return hasAction(n, "set_value") && !n.Secure && !isTextInputRole(n.Role)
+	default:
+		return false
+	}
+}
+
+func findAXNodeByID(root *platform.AXNode, id string) *platform.AXNode {
+	if root == nil || id == "" {
+		return nil
+	}
+	if root.ID == id {
+		return root
+	}
+	for _, child := range root.Children {
+		if found := findAXNodeByID(child, id); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func (w *window) axActionLive(fp axActionTarget, action string) bool {
+	if !w.live() || !w.ax.active {
+		return false
+	}
+	info := w.ax.nodes[fp.key]
+	if info == nil || info.el != fp.el || fp.elemID == 0 || info.elemID != fp.elemID || !sameAXActionTarget(fp, info.node) || !axActionAllowed(action, info.node) {
+		return false
+	}
+	if w.ax.updateNeeded {
+		staged := findAXNodeByID(w.ax.root, fp.id)
+		if !sameAXActionTarget(fp, staged) || !axActionAllowed(action, staged) {
+			return false
+		}
+	}
+	return true
+}
+
+// axEnqueue never touches UI state; the action runs later on the UI thread
+// after re-validating the target fingerprint against the live and staged trees.
 func axEnqueue(r axRecord, action string) {
-	w, id := r.win, r.id
+	w := r.win
 	if w == nil || w.app == nil {
 		return
 	}
+	fp := r.target
 	w.app.Post(func() {
-		if w.live() {
-			w.h.AXAction(id, action)
+		if w.axActionLive(fp, action) {
+			w.h.AXAction(fp.id, action)
 		}
 	})
+}
+
+func axEnqueueValue(r axRecord, value string) {
+	w := r.win
+	if w == nil || w.app == nil {
+		return
+	}
+	fp := r.target
+	w.app.Post(func() {
+		if !w.axActionLive(fp, "set_value") {
+			return
+		}
+		if vh, ok := w.h.(platform.AXValueHandler); ok {
+			vh.AXSetValue(fp.id, value)
+		}
+	})
+}
+
+func resolveAXPressAction(r axRecord) (string, bool) {
+	switch {
+	case r.highlightable:
+		return "highlight_suggestion", true
+	case r.hasSelect:
+		if !r.selected {
+			return "select", true
+		}
+		if r.hasDeselect {
+			return "deselect", true
+		}
+		return "", false
+	case r.toggle:
+		return "toggle", true
+	case r.press:
+		return "press", true
+	default:
+		return "", false
+	}
 }
 
 func axPerformPress(self objc.ID, _ objc.SEL) bool {
@@ -913,15 +1081,90 @@ func axPerformPress(self objc.ID, _ objc.SEL) bool {
 	if r.disabled {
 		return false
 	}
-	switch {
-	case r.press:
-		axEnqueue(r, "press")
-	case r.toggle:
-		axEnqueue(r, "toggle")
-	default:
+	action, ok := resolveAXPressAction(r)
+	if !ok {
 		return false
 	}
+	axEnqueue(r, action)
 	return true
+}
+
+func axSetSelected(self objc.ID, _ objc.SEL, selected bool) {
+	r, ok := axLookup(self)
+	if !ok || !axRecordLive(r) {
+		return
+	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
+	if r.disabled {
+		return
+	}
+	switch {
+	case r.highlightable:
+		if selected {
+			axEnqueue(r, "highlight_suggestion")
+		}
+	case selected && r.hasSelect && !r.selected:
+		axEnqueue(r, "select")
+	case !selected && r.hasDeselect && r.selected:
+		axEnqueue(r, "deselect")
+	}
+}
+
+func axSetExpanded(self objc.ID, _ objc.SEL, expanded bool) {
+	axSetDisclosureState(self, expanded)
+}
+
+func axSetDisclosed(self objc.ID, _ objc.SEL, disclosed bool) {
+	axSetDisclosureState(self, disclosed)
+}
+
+func axSetDisclosureState(self objc.ID, target bool) {
+	r, ok := axLookup(self)
+	if !ok || !axRecordLive(r) {
+		return
+	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
+	if r.disabled || r.expanded == 0 {
+		return
+	}
+	if (r.expanded == 2) == target {
+		return
+	}
+	action := "collapse"
+	if target {
+		action = "expand"
+	}
+	axEnqueue(r, action)
+}
+
+func axValueArg(v objc.ID) (string, bool) {
+	if v == 0 {
+		return "", false
+	}
+	if sendBool(v, "isKindOfClass:", class("NSNumber")) {
+		f := msgF64(v, sel("doubleValue"))
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return "", false
+		}
+		return strconv.FormatFloat(f, 'g', -1, 64), true
+	}
+	return axStringArg(v)
+}
+
+func axSetValue(self objc.ID, _ objc.SEL, v objc.ID) {
+	r, ok := axLookup(self)
+	if !ok || !axRecordLive(r) {
+		return
+	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
+	if r.disabled || !r.hasSetValue {
+		return
+	}
+	val, ok := axValueArg(v)
+	if !ok {
+		return
+	}
+	axEnqueueValue(r, val)
 }
 
 func axPerformIncrement(self objc.ID, _ objc.SEL) bool { return axStep(self, "increment") }

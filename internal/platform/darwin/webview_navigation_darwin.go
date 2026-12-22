@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -391,9 +392,34 @@ func (h *webHost) clearPending() {
 	h.pending, h.pendingNav = "", 0
 }
 
+// isValidJSONFragment checks value before passing it to NSJSONSerialization,
+// because purego cannot catch the NSInvalidArgumentException raised for
+// non-JSON objects or non-finite numbers.
+func isValidJSONFragment(value objc.ID) bool {
+	if value == 0 {
+		return true
+	}
+	if sendBool(value, "isKindOfClass:", class("NSNull")) ||
+		sendBool(value, "isKindOfClass:", class("NSString")) {
+		return true
+	}
+	if sendBool(value, "isKindOfClass:", class("NSNumber")) {
+		v := msgF64(value, sel("doubleValue"))
+		return !math.IsNaN(v) && !math.IsInf(v, 0)
+	}
+	if sendBool(value, "isKindOfClass:", class("NSArray")) ||
+		sendBool(value, "isKindOfClass:", class("NSDictionary")) {
+		return sendBool(class("NSJSONSerialization"), "isValidJSONObject:", value)
+	}
+	return false
+}
+
 func webEvalResult(value objc.ID) (string, error) {
 	if value == 0 {
 		return "null", nil
+	}
+	if !isValidJSONFragment(value) {
+		return "", errors.New("darwin: WebView result is not JSON")
 	}
 	data := send(class("NSJSONSerialization"), "dataWithJSONObject:options:error:", value, uint64(1<<2), uintptr(0))
 	if data == 0 {

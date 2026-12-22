@@ -536,13 +536,37 @@ func TestInterfaceNilEnvUnboundOwnerCaptureVerifyCycleAndBlankFields(t *testing.
 	}
 	assertLifecyclePanic(t, "cold Computed rejected by app2", func() { _ = coldInner.Get(cx2) })
 
-	// P1-4: ReadTracker.Track(nil, fn) honors phaseVerifyReadOnly.
+	// D4481: orphan ReadTracker.Track(nil, fn) rejects mid-evaluation VerifyReadOnly inversion;
+	// explicit verifyReadContext or a tracker already reaching app1 enters read-only at entry.
 	roTracker := NewReadTracker()
 	app1.withPhase(phaseVerifyReadOnly, func() {
-		roTracker.Track(nil, func(rc ReadContext) { _ = sApp1.Get(rc) })
+		assertLifecyclePanic(t, "orphan Track(nil) hitting VerifyReadOnly", func() {
+			roTracker.Track(nil, func(rc ReadContext) { _ = sApp1.Get(rc) })
+		})
+		roTracker.Track(&verifyReadContext{app: app1}, func(rc ReadContext) {
+			if !IsVerifyReadOnly(rc) {
+				t.Fatalf("expected IsVerifyReadOnly(rc) == true under verifyReadContext")
+			}
+			_ = sApp1.Get(rc)
+		})
 	})
-	if len(roTracker.deps) != 0 {
-		t.Fatalf("Track(nil) during VerifyReadOnly mutated deps")
+	if len(roTracker.deps) != 0 || app1.computedDepth != 0 {
+		t.Fatalf("Track during VerifyReadOnly mutated deps=%d or leaked depth=%d", len(roTracker.deps), app1.computedDepth)
+	}
+	boundDepState := NewState(1)
+	boundDepTracker := NewReadTracker()
+	boundDepTracker.Track(nil, func(rc ReadContext) { _ = boundDepState.Get(rc) })
+	_ = boundDepState.Get(cx1) // bind leaf only; tracker remains unbound
+	app1.withPhase(phaseVerifyReadOnly, func() {
+		boundDepTracker.Track(nil, func(rc ReadContext) {
+			if !IsVerifyReadOnly(rc) {
+				t.Fatalf("expected IsVerifyReadOnly(rc) == true for tracker reaching read-only app")
+			}
+			_ = sApp1.Get(rc)
+		})
+	})
+	if boundDepTracker.ownerApp != nil || len(boundDepTracker.deps) != 1 || app1.computedDepth != 0 {
+		t.Fatalf("bound-dep Track(nil) in VerifyReadOnly mutated state: owner=%p deps=%d depth=%d", boundDepTracker.ownerApp, len(boundDepTracker.deps), app1.computedDepth)
 	}
 
 	// P1-5: ReadTracker.depPeekVersionReadOnly catches cycles via vrc.checks sentinel.

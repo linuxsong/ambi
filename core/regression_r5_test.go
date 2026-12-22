@@ -12,16 +12,24 @@ func TestR5ResolvePullAppAndEvalComputedPhaseApp(t *testing.T) {
 	s1 := NewState(10)
 	_ = s1.Get(cx1)
 
-	// Cold unbound node pulled with expectedApp in VerifyReadOnly evaluates read-only without mutating cache.
+	// Cold unbound node pulled directly with expectedApp in VerifyReadOnly fails fast without mutating cache;
+	// reading through Cx enters VerifyReadOnly cleanly at the entry boundary.
 	cold := NewComputed(func(rc ReadContext) int { return s1.Get(rc) + 1 })
 	app1.withPhase(phaseVerifyReadOnly, func() {
-		got, roVrc := cold.pull(nil, "", app1, nil)
-		if got != 11 || roVrc == nil {
-			t.Fatalf("cold pull in VerifyReadOnly = (%d, %v), want (11, non-nil)", got, roVrc)
+		assertLifecyclePanic(t, "cold writable pull in VerifyReadOnly", func() {
+			_ = cold.pull(nil, "", app1, nil)
+		})
+	})
+	if cold.core.hasValue || cold.core.ownerApp != nil || app1.computedDepth != 0 {
+		t.Fatalf("cold node mutated or leaked depth during VerifyReadOnly pull")
+	}
+	app1.withPhase(phaseVerifyReadOnly, func() {
+		if got := cold.Get(cx1); got != 11 {
+			t.Fatalf("cold Get(cx1) in VerifyReadOnly = %d, want 11", got)
 		}
 	})
-	if cold.core.hasValue || cold.core.ownerApp != nil {
-		t.Fatalf("cold node mutated during VerifyReadOnly pull")
+	if cold.core.hasValue || cold.core.ownerApp != nil || app1.computedDepth != 0 {
+		t.Fatalf("cold node mutated during VerifyReadOnly Get(cx1)")
 	}
 
 	// evalComputed with expectedApp pushes phaseComputed so first-line Set/Peek are blocked.
@@ -35,7 +43,7 @@ func TestR5ResolvePullAppAndEvalComputedPhaseApp(t *testing.T) {
 			return 1
 		})
 		assertLifecyclePanic(t, "evalComputed expectedApp first-line "+op, func() {
-			_, _ = evalComputed(&cFirstLine.core, &cFirstLine.value, cFirstLine.equal, cFirstLine.fn, nil, "", app1, nil)
+			_ = evalComputed(&cFirstLine.core, &cFirstLine.value, cFirstLine.equal, cFirstLine.fn, nil, "", app1, nil)
 		})
 		if app1.effectivePhase() != phaseIdle || app1.computedDepth != 0 || cFirstLine.core.evaluating {
 			t.Fatalf("evalComputed leaked phase (%v) depth (%d) or evaluating (%v) after %s panic", app1.effectivePhase(), app1.computedDepth, cFirstLine.core.evaluating, op)
@@ -46,7 +54,7 @@ func TestR5ResolvePullAppAndEvalComputedPhaseApp(t *testing.T) {
 	cNoWedge := NewComputed(func(rc ReadContext) int { return s1.Get(rc) + 5 })
 	app1.withPhase(phaseBuild, func() {
 		assertLifecyclePanic(t, "evalComputed Build Peek block", func() {
-			_, _ = evalComputed(&cNoWedge.core, &cNoWedge.value, cNoWedge.equal, cNoWedge.fn, nil, "Computed.Peek", app1, nil)
+			_ = evalComputed(&cNoWedge.core, &cNoWedge.value, cNoWedge.equal, cNoWedge.fn, nil, "Computed.Peek", app1, nil)
 		})
 	})
 	if cNoWedge.core.evaluating {

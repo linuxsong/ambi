@@ -128,7 +128,21 @@ func collectAccessKitNamedElements(root objc.ID) map[string]objc.ID {
 
 func TestGUIAccessKitToolbar(t *testing.T) {
 	requireVisibleGUIAccessKit(t)
+	runGUIToolbarSuite(t, false)
+}
+
+func TestGUIAccessibilityNativeToolbar(t *testing.T) {
+	t.Setenv("AMBI_ACCESSKIT", "0")
+	requireVisibleGUI(t)
+	runGUIToolbarSuite(t, true)
+}
+
+func runGUIToolbarSuite(t *testing.T, native bool) {
+	t.Helper()
 	title := fmt.Sprintf("AccessKit Toolbar %d", os.Getpid())
+	if native {
+		title = fmt.Sprintf("Native AX Toolbar %d", os.Getpid())
+	}
 
 	var w *window
 	r := &toolbarAXRecorder{}
@@ -145,7 +159,11 @@ func TestGUIAccessKitToolbar(t *testing.T) {
 			return
 		}
 		w = pw.(*window)
-		if w.accessKit == nil {
+		if native && w.accessKit != nil {
+			t.Error("expected native NSAccessibility bridge, got active AccessKit")
+			return
+		}
+		if !native && w.accessKit == nil {
 			t.Error("expected AccessKit bridge to be active")
 			return
 		}
@@ -183,7 +201,11 @@ func TestGUIAccessKitToolbar(t *testing.T) {
 		)
 		orientH := int64(send(tbH, "accessibilityOrientation"))
 		orientV := int64(send(tbV, "accessibilityOrientation"))
-		t.Logf("accesskit-c toolbar accessibilityOrientation orientH=%d orientV=%d", orientH, orientV)
+		backend := "accesskit-c"
+		if native {
+			backend = "native AX"
+		}
+		t.Logf("%s toolbar accessibilityOrientation orientH=%d orientV=%d", backend, orientH, orientV)
 		if orientH != axOrientHorizontal {
 			t.Errorf("horizontal toolbar accessibilityOrientation = %d, want %d (NSAccessibilityOrientationHorizontal)", orientH, axOrientHorizontal)
 		}

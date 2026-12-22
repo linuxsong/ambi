@@ -3,6 +3,7 @@
 package darwin
 
 import (
+	"math"
 	"os/exec"
 	"strings"
 	"sync/atomic"
@@ -280,4 +281,85 @@ func TestDarwinCaretBlinkRules(t *testing.T) {
 	if got := darwinCaretBlinkInterval(false, 0, true, 440); got != 500*time.Millisecond {
 		t.Fatalf("Off=440 only = %v, want 500ms", got)
 	}
+}
+
+func TestDarwinAppearanceDefaultsTypeGuardAndCurrentRetention(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	onAnyMain(t, func() {
+		withPool(func() {
+			numCls := class("NSNumber")
+			arr := send(class("NSArray"), "array")
+			dict := send(class("NSDictionary"), "dictionary")
+			date := send(class("NSDate"), "date")
+			dataObj := send(class("NSData"), "data")
+			decNaN := send(class("NSDecimalNumber"), "notANumber")
+			for _, tc := range []struct {
+				name   string
+				obj    objc.ID
+				want   float64
+				wantOK bool
+			}{
+				{"nil", 0, 0, false},
+				{"number-int", send(numCls, "numberWithInt:", 400), 400, true},
+				{"number-float", send(numCls, "numberWithDouble:", 560.5), 560.5, true},
+				{"number-zero", send(numCls, "numberWithDouble:", 0), 0, true},
+				{"number-nan", send(numCls, "numberWithDouble:", math.NaN()), 0, false},
+				{"number-pos-inf", send(numCls, "numberWithDouble:", math.Inf(1)), 0, false},
+				{"number-neg-inf", send(numCls, "numberWithDouble:", math.Inf(-1)), 0, false},
+				{"decimal-nan", decNaN, 0, false},
+				{"string-numeric", nsString("400"), 0, false},
+				{"string-text", nsString("steady"), 0, false},
+				{"array", arr, 0, false},
+				{"dict", dict, 0, false},
+				{"date", date, 0, false},
+				{"data", dataObj, 0, false},
+			} {
+				got, ok := defaultsBlinkPeriodMs(tc.obj)
+				if ok != tc.wantOK || got != tc.want {
+					t.Errorf("%s: got (%v, %v), want (%v, %v)", tc.name, got, ok, tc.want, tc.wantOK)
+				}
+			}
+
+			// Keep a freshly allocated NSAppearance solely owned by NSAppearance.currentAppearance
+			// so replacing currentAppearance without retaining prev would trigger MRC UAF / zombie.
+			prevSaved := send(class("NSAppearance"), "currentAppearance")
+			if prevSaved != 0 {
+				send(prevSaved, "retain")
+				defer func() {
+					send(class("NSAppearance"), "setCurrentAppearance:", prevSaved)
+					send(prevSaved, "release")
+				}()
+			} else {
+				defer send(class("NSAppearance"), "setCurrentAppearance:", objc.ID(0))
+			}
+
+			var custom objc.ID
+			withPool(func() {
+				custom = send(send(class("NSAppearance"), "alloc"), "initWithAppearanceNamed:bundle:", nsAppearanceNameDarkAqua, objc.ID(0))
+				if custom == 0 {
+					t.Error("failed to allocate NSAppearance")
+					return
+				}
+				send(class("NSAppearance"), "setCurrentAppearance:", custom)
+				send(custom, "release")
+			})
+			if custom == 0 {
+				return
+			}
+			aqua := send(class("NSAppearance"), "appearanceNamed:", nsAppearanceNameAqua)
+			var inside, after objc.ID
+			withCurrentAppearance(aqua, func() {
+				inside = send(class("NSAppearance"), "currentAppearance")
+			})
+			after = send(class("NSAppearance"), "currentAppearance")
+			if inside != aqua {
+				t.Errorf("currentAppearance inside = %#x, want Aqua %#x", inside, aqua)
+			}
+			if after != custom {
+				t.Errorf("currentAppearance after = %#x, want restored %#x", after, custom)
+			}
+		})
+	})
 }

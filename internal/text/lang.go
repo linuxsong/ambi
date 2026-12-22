@@ -187,11 +187,12 @@ func (fs *FontSystem) hanLocale(tag string) cjkLocale {
 
 // chainLang reduces a canonical tag to what selects fallback fonts, so
 // texts that would pick the same fonts share a chain. Chinese, Japanese
-// and Korean map to their Han convention. With DirectWrite non-CJK tags keep
-// their full canonical form (including region, such as "pa-PK" vs "pa-IN" or
-// "en-US") so fallback queries preserve regional script selection; with
-// CoreText the language[-script] subtags are kept; elsewhere only the Han
-// convention matters, and other languages share the default chain.
+// and Korean map to their Han convention. With DirectWrite or Fontconfig
+// dynamic fallback, non-CJK tags keep their full canonical form (including
+// region, such as "pa-PK" vs "pa-IN" or "en-US") so fallback queries preserve
+// regional script selection; with CoreText the language[-script] subtags are
+// kept; elsewhere only the Han convention matters, and other languages share
+// the default chain.
 func (fs *FontSystem) chainLang(tag string) string {
 	if tag == "" {
 		return ""
@@ -208,6 +209,9 @@ func (fs *FontSystem) chainLang(tag string) string {
 			return lang + "-" + script
 		}
 		return lang
+	}
+	if fs.fcFallbackEnabled() {
+		return tag
 	}
 	return ""
 }

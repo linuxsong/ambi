@@ -3,13 +3,16 @@
 package wayland
 
 import (
+	"errors"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
+	"golang.org/x/sys/unix"
 )
 
 func TestWheelFrame(t *testing.T) {
@@ -398,7 +401,7 @@ func TestWaylandButtonMappingAndChordButtonsMask(t *testing.T) {
 
 	s.pointerEvent(3, []uintptr{1, 10, 0x110, 1}) // primary down
 	s.pointerEvent(3, []uintptr{2, 20, 0x113, 1}) // back down (chord)
-	s.motion(30*256, 40*256, time.Time{})
+	s.motion(0, 30*256, 40*256)
 	s.pointerEvent(3, []uintptr{3, 30, 0x113, 0}) // back up
 	s.pointerEvent(3, []uintptr{4, 40, 0x110, 0}) // primary up
 
@@ -479,4 +482,792 @@ func TestWaylandSharedPointerIDPerButtonClicksAndCaptionGrabCleanup(t *testing.T
 		h.pointers[0].Phase != platform.PointerCancel || h.pointers[0].Button != platform.PointerButtonNone {
 		t.Fatalf("directGrab pointerLeave grab=%v pressSeat=%d ptrs=%+v", s1.captionGrabs[w], w.pressSeat, h.pointers)
 	}
+}
+
+type motionOrderRecorder struct {
+	platform.Handler
+	events     []string
+	pointers   []platform.PointerEvent
+	scrolls    []platform.ScrollEvent
+	keys       []platform.KeyEvent
+	closed     int
+	visibility []bool
+	region     platform.WindowRegion
+	onPointer  func(platform.PointerEvent)
+}
+
+func pointerEventName(p platform.PointerPhase) string {
+	switch p {
+	case platform.PointerMove:
+		return "pointer:move"
+	case platform.PointerDown:
+		return "pointer:down"
+	case platform.PointerUp:
+		return "pointer:up"
+	case platform.PointerLeave:
+		return "pointer:leave"
+	case platform.PointerCancel:
+		return "pointer:cancel"
+	default:
+		return "pointer:unknown"
+	}
+}
+
+func scrollEventName(p platform.ScrollPhase) string {
+	switch p {
+	case platform.ScrollNoPhase:
+		return "scroll:none"
+	case platform.ScrollBegin:
+		return "scroll:begin"
+	case platform.ScrollUpdate:
+		return "scroll:update"
+	case platform.ScrollEnd:
+		return "scroll:end"
+	case platform.ScrollMomentum:
+		return "scroll:momentum"
+	case platform.ScrollMomentumEnd:
+		return "scroll:momentum_end"
+	default:
+		return "scroll:unknown"
+	}
+}
+
+func (r *motionOrderRecorder) WindowRegionAt(_, _ float32) platform.WindowRegion { return r.region }
+func (r *motionOrderRecorder) Pointer(e platform.PointerEvent) {
+	r.pointers = append(r.pointers, e)
+	r.events = append(r.events, pointerEventName(e.Phase))
+	if r.onPointer != nil {
+		r.onPointer(e)
+	}
+}
+func (r *motionOrderRecorder) Scroll(e platform.ScrollEvent) {
+	r.scrolls = append(r.scrolls, e)
+	r.events = append(r.events, scrollEventName(e.Phase))
+}
+func (r *motionOrderRecorder) Key(e platform.KeyEvent) bool {
+	r.keys = append(r.keys, e)
+	r.events = append(r.events, "key:"+e.Key)
+	return false
+}
+func (r *motionOrderRecorder) Closed() {
+	r.closed++
+	r.events = append(r.events, "closed")
+}
+func (r *motionOrderRecorder) VisibilityChanged(v bool) {
+	r.visibility = append(r.visibility, v)
+	if v {
+		r.events = append(r.events, "visible")
+	} else {
+		r.events = append(r.events, "hidden")
+	}
+}
+func (*motionOrderRecorder) FocusChanged(bool) {}
+
+func newMotionTestHarness(t *testing.T, version uint32) (*Platform, *window, *motionOrderRecorder, *inputSeat, *[][2]uintptr) {
+	t.Helper()
+	var cursorReqs [][2]uintptr
+	p := &Platform{
+		windows:        make(map[uintptr]*window),
+		proxies:        make(map[uintptr]struct{}),
+		tokens:         make(map[uintptr]uintptr),
+		feedbackTokens: make(map[uintptr]uintptr),
+		wake:           [2]int{-1, -1},
+		client: &client{
+			version:       func(uintptr) uint32 { return 1 },
+			destroyProxy:  func(uintptr) {},
+			addDispatcher: func(uintptr, uintptr, uintptr, uintptr) int32 { return 0 },
+			marshal: func(proxy uintptr, op uint32, _ *wlInterface, _, _ uint32, args *uintptr) uintptr {
+				if proxy == 17 && op == 1 {
+					cursorReqs = append(cursorReqs, *(*[2]uintptr)(unsafe.Pointer(args)))
+				}
+				return 0
+			},
+		},
+	}
+	in := &input{p: p, seats: make(map[uint32]*inputSeat)}
+	p.input = in
+	h := &motionOrderRecorder{region: platform.WindowRegionClient}
+	w := &window{p: p, handler: h, surface: 5, width: 100, height: 80, current: wlConfigureState{csd: true}, options: platform.WindowOptions{Resizable: true}}
+	p.windows[w.surface] = w
+	s := &inputSeat{input: in, proxy: 7, pointer: 3, version: version}
+	s.cursorDevice = 17
+	in.seats[1] = s
+	p.listenPointer(s, s.pointer, s.pointerEvent)
+	t.Cleanup(func() { p.forgetListenersLocal() })
+	return p, w, h, s, &cursorReqs
+}
+
+func registeredListener(t *testing.T, p *Platform, proxy uintptr) listener {
+	t.Helper()
+	raw, ok := listeners.Load(p.tokens[proxy])
+	if !ok {
+		t.Fatalf("missing listener for proxy %d", proxy)
+	}
+	return raw.(listener)
+}
+
+func monotonicNowMs(t *testing.T) uint32 {
+	t.Helper()
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		t.Fatalf("ClockGettime: %v", err)
+	}
+	return uint32(ts.Sec*1000 + ts.Nsec/1e6)
+}
+
+func TestPointerMotionCoalescingBatchAndAllocs(t *testing.T) {
+	for _, mode := range []string{"single", "bulk"} {
+		t.Run("multi_frame_dispatch_batch_"+mode, func(t *testing.T) {
+			p, w, h, s, cursorReqs := newMotionTestHarness(t, 9)
+			ptrFn := registeredListener(t, p, s.pointer)
+			ptrFn(0, []uintptr{10, w.surface, 1 * 256, 1 * 256})
+			h.pointers = nil
+			*cursorReqs = nil
+
+			nowMs := monotonicNowMs(t)
+			tFirst := nowMs - 80
+			tMid := nowMs - 40
+			tLast := nowMs - 10
+			steps := []struct {
+				ts, x, y uintptr
+			}{
+				{uintptr(tFirst), 10 * 256, 11 * 256},
+				{uintptr(tMid), 99 * 256, 79 * 256},
+				{uintptr(tLast), 70 * 256, 60 * 256},
+			}
+			idx := 0
+			emit := func() bool {
+				stepIdx := idx / 2
+				if stepIdx >= len(steps) {
+					return false
+				}
+				if idx%2 == 0 {
+					st := steps[stepIdx]
+					ptrFn(2, []uintptr{st.ts, st.x, st.y})
+				} else {
+					ptrFn(5, nil)
+				}
+				idx++
+				return true
+			}
+			if mode == "single" {
+				p.dispatchSingle = func(_, _ uintptr) int32 {
+					if emit() {
+						return 1
+					}
+					return 0
+				}
+			} else {
+				p.client.dispatchPending = func(uintptr) int32 {
+					for emit() {
+					}
+					return int32(idx)
+				}
+			}
+			if !p.dispatchBatch(0) {
+				t.Fatal("dispatchBatch failed")
+			}
+			if p.input.dispatching || p.input.pendingMotion.valid {
+				t.Fatalf("batch left state dirty: dispatching=%v pending=%v", p.input.dispatching, p.input.pendingMotion.valid)
+			}
+			if len(h.pointers) != 1 || h.pointers[0].X != 70 || h.pointers[0].Y != 60 {
+				t.Fatalf("batch pointers = %+v, want single (70,60)", h.pointers)
+			}
+			if platform.MeasureInputTime {
+				gotAge := time.Since(h.pointers[0].Time)
+				if h.pointers[0].Time.IsZero() || gotAge < 60*time.Millisecond || gotAge > 5*time.Second {
+					t.Fatalf("coalesced event time did not retain earliest timestamp (~80ms ago): time=%v age=%v", h.pointers[0].Time, gotAge)
+				}
+			}
+			if len(*cursorReqs) != 1 || (*cursorReqs)[0] != [2]uintptr{10, uintptr(shapeDefault)} {
+				t.Fatalf("cursor requests = %v, want single final shapeDefault", *cursorReqs)
+			}
+		})
+	}
+
+	t.Run("zero_timestamp_filled_by_later_nonzero", func(t *testing.T) {
+		p, w, h, s, _ := newMotionTestHarness(t, 9)
+		ptrFn := registeredListener(t, p, s.pointer)
+		ptrFn(0, []uintptr{1, w.surface, 5 * 256, 5 * 256})
+		h.pointers = nil
+		nowMs := monotonicNowMs(t)
+		tSecond := nowMs - 60
+		tThird := nowMs - 10
+		emitted := false
+		p.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				ptrFn(2, []uintptr{0, 10 * 256, 10 * 256})
+				ptrFn(2, []uintptr{uintptr(tSecond), 20 * 256, 20 * 256})
+				ptrFn(2, []uintptr{uintptr(tThird), 30 * 256, 30 * 256})
+			}
+			return 3
+		}
+		p.dispatchBatch(0)
+		if len(h.pointers) != 1 || h.pointers[0].X != 30 || h.pointers[0].Y != 30 {
+			t.Fatalf("pointers = %+v, want single (30,30)", h.pointers)
+		}
+		if platform.MeasureInputTime {
+			gotAge := time.Since(h.pointers[0].Time)
+			if h.pointers[0].Time.IsZero() || gotAge < 40*time.Millisecond || gotAge > 5*time.Second {
+				t.Fatalf("expected timestamp filled by second nonzero (~60ms ago), got time=%v age=%v", h.pointers[0].Time, gotAge)
+			}
+		}
+	})
+
+	t.Run("non_batch_immediate_for_v9_and_v4_batch_coalesces", func(t *testing.T) {
+		for _, ver := range []uint32{4, 9} {
+			p, w, h, s, _ := newMotionTestHarness(t, ver)
+			ptrFn := registeredListener(t, p, s.pointer)
+			ptrFn(0, []uintptr{1, w.surface, 1 * 256, 1 * 256})
+			h.pointers = nil
+
+			ptrFn(2, []uintptr{1, 10 * 256, 10 * 256})
+			ptrFn(2, []uintptr{2, 20 * 256, 20 * 256})
+			if len(h.pointers) != 2 || h.pointers[0].X != 10 || h.pointers[1].X != 20 {
+				t.Fatalf("v%d non-batch pointers = %+v, want immediate delivery of both", ver, h.pointers)
+			}
+
+			h.pointers = nil
+			emitted := false
+			p.client.dispatchPending = func(uintptr) int32 {
+				if !emitted {
+					emitted = true
+					ptrFn(2, []uintptr{3, 30 * 256, 30 * 256})
+					ptrFn(5, nil)
+					ptrFn(2, []uintptr{4, 50 * 256, 55 * 256})
+				}
+				return 3
+			}
+			p.dispatchBatch(0)
+			if len(h.pointers) != 1 || h.pointers[0].X != 50 || h.pointers[0].Y != 55 {
+				t.Fatalf("v%d batch pointers = %+v, want single (50,55)", ver, h.pointers)
+			}
+		}
+	})
+
+	t.Run("zero_allocs_per_coalesced_motion", func(t *testing.T) {
+		p, w, h, s, _ := newMotionTestHarness(t, 9)
+		ptrFn := registeredListener(t, p, s.pointer)
+		ptrFn(0, []uintptr{1, w.surface, 5 * 256, 5 * 256})
+		h.pointers = nil
+		args := [3]uintptr{10, 20 * 256, 25 * 256}
+		p.client.dispatchPending = func(uintptr) int32 {
+			for i := range 8 {
+				args[1] = uintptr((20 + i) * 256)
+				ptrFn(2, args[:])
+				ptrFn(5, nil)
+			}
+			return 16
+		}
+		// Warm slice backing before measuring steady-state allocations.
+		h.pointers = make([]platform.PointerEvent, 0, 16)
+		h.events = make([]string, 0, 16)
+		allocs := testing.AllocsPerRun(100, func() {
+			h.pointers = h.pointers[:0]
+			h.events = h.events[:0]
+			p.dispatchBatch(0)
+		})
+		if allocs != 0 {
+			t.Fatalf("coalesced motion batch allocs = %v, want 0", allocs)
+		}
+	})
+}
+
+func TestPointerMotionBarrierCloseInMoveCallback(t *testing.T) {
+	t.Run("button_after_move_closes_window", func(t *testing.T) {
+		p, w, h, s, _ := newMotionTestHarness(t, 9)
+		ptrFn := registeredListener(t, p, s.pointer)
+		ptrFn(0, []uintptr{1, w.surface, 10 * 256, 10 * 256})
+		h.pointers = nil
+		h.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerMove {
+				w.closed = true
+				p.input.windowClosed(w)
+			}
+		}
+		emitted := false
+		p.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				ptrFn(2, []uintptr{10, 20 * 256, 20 * 256})
+				ptrFn(3, []uintptr{99, 20, 0x110, 1})
+			}
+			return 2
+		}
+		p.dispatchBatch(0)
+		if len(h.pointers) != 1 || h.pointers[0].Phase != platform.PointerMove || s.clicks != 0 || s.downClicks != ([platform.PointerButtonCount]int{}) {
+			t.Fatalf("close in move polluted button state: ptrs=%+v clicks=%d downClicks=%v", h.pointers, s.clicks, s.downClicks)
+		}
+	})
+
+	t.Run("axis_after_move_closes_window", func(t *testing.T) {
+		p, w, h, s, _ := newMotionTestHarness(t, 9)
+		ptrFn := registeredListener(t, p, s.pointer)
+		ptrFn(0, []uintptr{1, w.surface, 10 * 256, 10 * 256})
+		h.pointers = nil
+		h.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerMove {
+				w.closed = true
+				p.input.windowClosed(w)
+			}
+		}
+		emitted := false
+		p.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				ptrFn(2, []uintptr{10, 20 * 256, 20 * 256})
+				ptrFn(4, []uintptr{20, 0, 512})
+			}
+			return 2
+		}
+		p.dispatchBatch(0)
+		if len(h.pointers) != 1 || h.pointers[0].Phase != platform.PointerMove || s.scroll.hasFrameState() {
+			t.Fatalf("close in move polluted scroll state: ptrs=%+v scroll=%+v", h.pointers, s.scroll)
+		}
+	})
+}
+
+func TestPointerMotionStaleLeaveAndEmptyScrollFrame(t *testing.T) {
+	t.Run("stale_leave_keeps_coalescing_and_cursor", func(t *testing.T) {
+		p, w, h, s, cursorReqs := newMotionTestHarness(t, 9)
+		other := &window{p: p, handler: &motionOrderRecorder{}, surface: 99}
+		p.windows[other.surface] = other
+		ptrFn := registeredListener(t, p, s.pointer)
+		ptrFn(0, []uintptr{7, w.surface, 20 * 256, 20 * 256})
+		h.pointers = nil
+		*cursorReqs = nil
+
+		emitted := false
+		p.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				ptrFn(2, []uintptr{1, 30 * 256, 30 * 256})
+				ptrFn(1, []uintptr{8, other.surface}) // stale leave
+				ptrFn(2, []uintptr{2, 99 * 256, 79 * 256})
+			}
+			return 3
+		}
+		p.dispatchBatch(0)
+		if len(h.pointers) != 1 || h.pointers[0].X != 99 || h.pointers[0].Y != 79 {
+			t.Fatalf("stale leave split coalesced motions: %+v", h.pointers)
+		}
+		if len(*cursorReqs) != 1 || (*cursorReqs)[0] != [2]uintptr{7, uintptr(shapeSouthEast)} {
+			t.Fatalf("stale leave dropped resize cursor: %v", *cursorReqs)
+		}
+	})
+
+	t.Run("axis_then_motion_then_frame_and_empty_scroll_frames", func(t *testing.T) {
+		p, w, h, s, _ := newMotionTestHarness(t, 9)
+		ptrFn := registeredListener(t, p, s.pointer)
+		ptrFn(0, []uintptr{1, w.surface, 1 * 256, 1 * 256})
+		h.pointers, h.scrolls, h.events = nil, nil, nil
+
+		emitted := false
+		p.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				ptrFn(4, []uintptr{1, 0, 256})
+				ptrFn(2, []uintptr{2, 42 * 256, 43 * 256})
+				ptrFn(5, nil)
+			}
+			return 3
+		}
+		p.dispatchBatch(0)
+		if !slices.Equal(h.events, []string{"pointer:move", "scroll:none"}) || h.pointers[0].X != 42 || h.scrolls[0].X != 42 || h.scrolls[0].DY != 1 {
+			t.Fatalf("axis->motion->frame events=%v ptrs=%+v scrolls=%+v", h.events, h.pointers, h.scrolls)
+		}
+
+		// Empty scroll frames (axis_source / axis_stop / axis_value120(0)) must clear
+		// frame state without emitting orphan ScrollEnd or leaking finger into the next wheel frame.
+		h.pointers, h.scrolls, h.events = nil, nil, nil
+		emitted = false
+		p.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				ptrFn(6, []uintptr{1})
+				ptrFn(5, nil)
+				ptrFn(7, []uintptr{3, 0})
+				ptrFn(5, nil)
+				ptrFn(9, []uintptr{0, 0})
+				ptrFn(5, nil)
+				ptrFn(4, []uintptr{4, 0, 256})
+				ptrFn(5, nil)
+			}
+			return 8
+		}
+		p.dispatchBatch(0)
+		if len(h.scrolls) != 1 || h.scrolls[0].Precise || h.scrolls[0].Phase != platform.ScrollNoPhase || h.scrolls[0].DY != 1 {
+			t.Fatalf("empty scroll frame leaked state: %+v", h.scrolls)
+		}
+		if s.scroll.hasFrameState() {
+			t.Fatalf("scroll frame state not cleared: %+v", s.scroll)
+		}
+	})
+}
+
+func TestPointerMotionSourceGateBarriers(t *testing.T) {
+	t.Run("keyboard_touch_tablet_pinch_xdg_dnd_ime_via_listen", func(t *testing.T) {
+		p, w, h, s, _ := newMotionTestHarness(t, 9)
+		ptrFn := registeredListener(t, p, s.pointer)
+		ptrFn(0, []uintptr{1, w.surface, 1 * 256, 1 * 256})
+
+		registerBarrier := func(proxy uintptr, label string, cb func()) listener {
+			p.listen(proxy, func(uint32, []uintptr) {
+				h.events = append(h.events, label)
+				if cb != nil {
+					cb()
+				}
+			})
+			return registeredListener(t, p, proxy)
+		}
+		kbdFn := registerBarrier(30, "kbd", nil)
+		touchFn := registerBarrier(31, "touch", nil)
+		tabletFn := registerBarrier(32, "tablet", nil)
+		pinchFn := registerBarrier(33, "pinch", nil)
+		xdgFn := registerBarrier(34, "xdg", nil)
+		dndFn := registerBarrier(35, "dnd", nil)
+		imeFn := registerBarrier(36, "ime", nil)
+
+		cases := []struct {
+			name string
+			fn   listener
+			x    uintptr
+		}{
+			{"kbd", kbdFn, 11 * 256},
+			{"touch", touchFn, 12 * 256},
+			{"tablet", tabletFn, 13 * 256},
+			{"pinch", pinchFn, 14 * 256},
+			{"xdg", xdgFn, 15 * 256},
+			{"dnd", dndFn, 16 * 256},
+			{"ime", imeFn, 17 * 256},
+		}
+		for _, tc := range cases {
+			h.pointers, h.events = nil, nil
+			emitted := false
+			p.client.dispatchPending = func(uintptr) int32 {
+				if !emitted {
+					emitted = true
+					ptrFn(2, []uintptr{1, tc.x, 20 * 256})
+					tc.fn(0, nil)
+				}
+				return 2
+			}
+			p.dispatchBatch(0)
+			if !slices.Equal(h.events, []string{"pointer:move", tc.name}) || h.pointers[0].X != inputFixed(tc.x) {
+				t.Fatalf("%s barrier failed: events=%v ptrs=%+v", tc.name, h.events, h.pointers)
+			}
+		}
+	})
+
+	t.Run("cross_seat_caption_grab_and_other_seat_cursor_apply", func(t *testing.T) {
+		p, w, h, s1, cursorReqs := newMotionTestHarness(t, 9)
+		h.region = platform.WindowRegionMove
+		s2 := &inputSeat{input: p.input, proxy: 8, pointer: 4, version: 9}
+		s2.cursorDevice = 17
+		p.input.seats[2] = s2
+		p.listenPointer(s2, s2.pointer, s2.pointerEvent)
+		ptr1 := registeredListener(t, p, s1.pointer)
+		ptr2 := registeredListener(t, p, s2.pointer)
+
+		ptr1(0, []uintptr{1, w.surface, 10 * 256, 10 * 256})
+		ptr1(3, []uintptr{2, 20, 0x110, 1})
+		ptr2(0, []uintptr{3, w.surface, 20 * 256, 20 * 256})
+		h.pointers = nil
+		*cursorReqs = nil
+
+		// Seat 1 has pending motion on resize edge; seat 2 entering must flush seat 1 with applyCursor=true.
+		emitted := false
+		p.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				ptr1(2, []uintptr{25, 99 * 256, 79 * 256})
+				ptr2(0, []uintptr{4, w.surface, 30 * 256, 30 * 256})
+			}
+			return 2
+		}
+		p.dispatchBatch(0)
+		if len(h.pointers) != 1 || h.pointers[0].X != 99 || h.pointers[0].Y != 79 {
+			t.Fatalf("cross-seat flush ptrs=%+v", h.pointers)
+		}
+		if !slices.Contains(*cursorReqs, [2]uintptr{1, uintptr(shapeSouthEast)}) {
+			t.Fatalf("other seat cursor was not applied before enter: %v", *cursorReqs)
+		}
+	})
+
+	t.Run("cross_window_direct_grab_close_suppresses_ghost_motion", func(t *testing.T) {
+		p, winA, hA, s, _ := newMotionTestHarness(t, 9)
+		hB := &motionOrderRecorder{region: platform.WindowRegionClient}
+		winB := &window{p: p, handler: hB, surface: 6, width: 100, height: 80}
+		p.windows[winB.surface] = winB
+		ptrFn := registeredListener(t, p, s.pointer)
+
+		ptrFn(0, []uintptr{1, winB.surface, 5 * 256, 5 * 256})
+		hA.pointers, hB.pointers = nil, nil
+		s.directGrab = &s.touchPoint
+		s.touchPoint.window = winA
+
+		emitted := false
+		p.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				ptrFn(2, []uintptr{10, 88 * 256, 77 * 256})
+				winA.closed = true
+				p.input.windowClosed(winA)
+			}
+			return 2
+		}
+		p.dispatchBatch(0)
+		if len(hB.pointers) != 0 || p.input.pendingMotion.valid || s.xPos != 88 || s.yPos != 77 {
+			t.Fatalf("cross-window directGrab close leaked motion: b=%+v pending=%v pos=(%v,%v)", hB.pointers, p.input.pendingMotion.valid, s.xPos, s.yPos)
+		}
+	})
+
+	t.Run("main_queue_feedback_flushes_before_lock_check_and_reentry", func(t *testing.T) {
+		p, w, h, s, _ := newMotionTestHarness(t, 9)
+		// feedbackQueue == 0 selects the main-queue path in listenFeedbackLocked.
+		ptrFn := registeredListener(t, p, s.pointer)
+		ptrFn(0, []uintptr{1, w.surface, 5 * 256, 5 * 256})
+		h.pointers, h.events = nil, nil
+
+		const fbProxy = uintptr(77)
+		p.feedbackMu.Lock()
+		ok := p.listenFeedbackLocked(fbProxy, func(uint32, []uintptr) {
+			h.events = append(h.events, "feedback")
+			p.feedbackMu.Lock()
+			p.destroyFeedbackLocked(fbProxy)
+			p.feedbackMu.Unlock()
+		})
+		fbID := p.feedbackTokens[fbProxy]
+		p.feedbackMu.Unlock()
+		if !ok {
+			t.Fatal("listenFeedbackLocked failed")
+		}
+		raw, ok := listeners.Load(fbID)
+		if !ok {
+			t.Fatal("feedback listener missing")
+		}
+		fbFn := raw.(listener)
+
+		emitted := false
+		p.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				ptrFn(2, []uintptr{10, 40 * 256, 50 * 256})
+				fbFn(0, nil)
+			}
+			return 2
+		}
+		p.dispatchBatch(0)
+		if !slices.Equal(h.events, []string{"pointer:move", "feedback"}) || h.pointers[0].X != 40 || h.pointers[0].Y != 50 {
+			t.Fatalf("feedback barrier failed: events=%v ptrs=%+v", h.events, h.pointers)
+		}
+		if _, exists := ownedListeners.Load(fbID); exists {
+			t.Fatal("destroyed feedback listener leaked in ownedListeners")
+		}
+	})
+}
+
+func makeTestPipeFD(t *testing.T) int {
+	t.Helper()
+	var fds [2]int
+	if err := unix.Pipe2(fds[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+		t.Fatalf("Pipe2: %v", err)
+	}
+	_ = unix.Close(fds[1])
+	t.Cleanup(func() { _ = unix.Close(fds[0]) })
+	return fds[0]
+}
+
+func cStringBytes(s string) *byte {
+	b := append([]byte(s), 0)
+	return &b[0]
+}
+
+func TestDispatchListenerOwnedArgsCleanup(t *testing.T) {
+	t.Run("skipped_fd_and_new_id_cleaned_up", func(t *testing.T) {
+		var destroyed []uintptr
+		p, _, _, _, _ := newMotionTestHarness(t, 9)
+		p.client.destroyProxy = func(proxy uintptr) { destroyed = append(destroyed, proxy) }
+		const proxy = uintptr(51)
+		p.listen(proxy, func(uint32, []uintptr) { t.Fatal("inactive listener invoked") })
+		id := p.tokens[proxy]
+		delete(p.tokens, proxy) // mark inactive
+
+		for _, sig := range []string{"sh", "uhu"} {
+			fd := makeTestPipeFD(t)
+			args := []uintptr{0, uintptr(fd)}
+			if sig == "uhu" {
+				args = []uintptr{0, uintptr(fd), 0}
+			}
+			msg := &wlMessage{signature: cStringBytes(sig)}
+			dispatchListener(p.client, id, 0, msg, args)
+			if err := unix.Close(fd); !errors.Is(err, syscall.EBADF) {
+				t.Fatalf("sig %q did not close skipped fd %d: err=%v", sig, fd, err)
+			}
+		}
+		for _, sig := range []string{"n", "2n"} {
+			msg := &wlMessage{signature: cStringBytes(sig)}
+			dispatchListener(p.client, id, 0, msg, []uintptr{901})
+		}
+		if !slices.Equal(destroyed, []uintptr{901, 901}) {
+			t.Fatalf("destroyed proxies = %v, want [901 901]", destroyed)
+		}
+	})
+
+	t.Run("panic_during_flush_closes_fd_but_skips_destroyProxy", func(t *testing.T) {
+		var destroyed []uintptr
+		p, w, h, s, _ := newMotionTestHarness(t, 9)
+		p.client.destroyProxy = func(proxy uintptr) { destroyed = append(destroyed, proxy) }
+		h.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerMove {
+				panic("flush boom")
+			}
+		}
+		const proxy = uintptr(52)
+		p.listen(proxy, func(uint32, []uintptr) { t.Fatal("listener invoked after flush panic") })
+		id := p.tokens[proxy]
+
+		s.pointed = w
+		p.input.dispatching = true
+		p.input.pendingMotion = pendingPointerMotion{seat: s, window: w, x: 10, y: 10, valid: true}
+
+		fd := makeTestPipeFD(t)
+		msg := &wlMessage{signature: cStringBytes("hn")}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected panic from flush")
+				}
+			}()
+			dispatchListener(p.client, id, 0, msg, []uintptr{uintptr(fd), 902})
+		}()
+		if err := unix.Close(fd); !errors.Is(err, syscall.EBADF) {
+			t.Fatalf("flush panic leaked fd %d: err=%v", fd, err)
+		}
+		if len(destroyed) != 0 {
+			t.Fatalf("flush panic must not call destroyProxy: %v", destroyed)
+		}
+	})
+
+	t.Run("panic_after_entering_listener_does_not_double_close_or_destroy", func(t *testing.T) {
+		var destroyed []uintptr
+		p, _, _, _, _ := newMotionTestHarness(t, 9)
+		p.client.destroyProxy = func(proxy uintptr) { destroyed = append(destroyed, proxy) }
+		const proxy = uintptr(53)
+		p.listen(proxy, func(uint32, []uintptr) { panic("handler boom") })
+		id := p.tokens[proxy]
+
+		fd := makeTestPipeFD(t)
+		msg := &wlMessage{signature: cStringBytes("hn")}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected panic from handler")
+				}
+			}()
+			dispatchListener(p.client, id, 0, msg, []uintptr{uintptr(fd), 903})
+		}()
+		if err := unix.Close(fd); err != nil {
+			t.Fatalf("handler panic double-closed fd %d: err=%v", fd, err)
+		}
+		if len(destroyed) != 0 {
+			t.Fatalf("handler panic destroyed owned proxy: %v", destroyed)
+		}
+	})
+
+	t.Run("skip_native_cleanup_closes_fd_only_and_forget_clears_both_maps", func(t *testing.T) {
+		var destroyed []uintptr
+		p, _, _, _, _ := newMotionTestHarness(t, 9)
+		p.renderAbandoned.Store(true)
+		p.client.destroyProxy = func(proxy uintptr) { destroyed = append(destroyed, proxy) }
+		const proxy = uintptr(54)
+		p.listen(proxy, func(uint32, []uintptr) { t.Fatal("inactive listener invoked") })
+		id := p.tokens[proxy]
+		delete(p.tokens, proxy)
+
+		fd := makeTestPipeFD(t)
+		dispatchListener(p.client, id, 0, &wlMessage{signature: cStringBytes("hn")}, []uintptr{uintptr(fd), 904})
+		if err := unix.Close(fd); !errors.Is(err, syscall.EBADF) {
+			t.Fatalf("skipNativeCleanup leaked fd %d: err=%v", fd, err)
+		}
+		if len(destroyed) != 0 {
+			t.Fatalf("skipNativeCleanup called destroyProxy: %v", destroyed)
+		}
+
+		const liveProxy = uintptr(55)
+		p.listen(liveProxy, func(uint32, []uintptr) {})
+		liveID := p.tokens[liveProxy]
+		p.forgetListenersLocal()
+		if _, ok := listeners.Load(liveID); ok {
+			t.Fatal("listeners map retained id after forgetListenersLocal")
+		}
+		if _, ok := ownedListeners.Load(liveID); ok {
+			t.Fatal("ownedListeners map retained id after forgetListenersLocal")
+		}
+	})
+}
+
+func TestPointerMotionAbortAndErrorPaths(t *testing.T) {
+	t.Run("dispatch_batch_error_discards_pending", func(t *testing.T) {
+		p, w, h, s, cursorReqs := newMotionTestHarness(t, 9)
+		ptrFn := registeredListener(t, p, s.pointer)
+		ptrFn(0, []uintptr{1, w.surface, 5 * 256, 5 * 256})
+		h.pointers = nil
+		*cursorReqs = nil
+		p.dispatchSingle = func(_, _ uintptr) int32 {
+			if !p.input.pendingMotion.valid {
+				ptrFn(2, []uintptr{1, 99 * 256, 79 * 256})
+				return 1
+			}
+			return -1
+		}
+		if p.dispatchBatch(0) {
+			t.Fatal("expected dispatchBatch error")
+		}
+		if len(h.pointers) != 0 || len(*cursorReqs) != 0 || p.input.pendingMotion.valid || p.input.dispatching {
+			t.Fatalf("error path flushed pending motion: ptrs=%+v cursors=%v pending=%v dispatching=%v",
+				h.pointers, *cursorReqs, p.input.pendingMotion.valid, p.input.dispatching)
+		}
+	})
+
+	t.Run("ffi_tripped_discards_pending", func(t *testing.T) {
+		p, w, h, s, cursorReqs := newMotionTestHarness(t, 9)
+		p.ffi = platform.NewFFIGuard(nil)
+		t.Cleanup(p.ffi.DisarmWatchdog)
+		ptrFn := registeredListener(t, p, s.pointer)
+		ptrFn(0, []uintptr{1, w.surface, 5 * 256, 5 * 256})
+		h.pointers = nil
+		*cursorReqs = nil
+		emitted := false
+		p.client.dispatchPending = func(uintptr) int32 {
+			if !emitted {
+				emitted = true
+				ptrFn(2, []uintptr{1, 99 * 256, 79 * 256})
+				p.ffi.Catch("trip")
+			}
+			return 1
+		}
+		p.dispatchBatch(0)
+		if len(h.pointers) != 0 || len(*cursorReqs) != 0 || p.input.pendingMotion.valid {
+			t.Fatalf("ffi tripped path flushed pending motion: ptrs=%+v cursors=%v pending=%v",
+				h.pointers, *cursorReqs, p.input.pendingMotion.valid)
+		}
+	})
+
+	t.Run("shutdown_discards_pending_without_callbacks", func(t *testing.T) {
+		p, w, h, s, cursorReqs := newMotionTestHarness(t, 9)
+		p.renderAbandoned.Store(true)
+		ptrFn := registeredListener(t, p, s.pointer)
+		ptrFn(0, []uintptr{1, w.surface, 5 * 256, 5 * 256})
+		h.pointers = nil
+		*cursorReqs = nil
+		p.input.dispatching = true
+		p.input.pendingMotion = pendingPointerMotion{seat: s, window: w, x: 99, y: 79, valid: true}
+		p.shutdown()
+		if len(h.pointers) != 0 || len(*cursorReqs) != 0 || p.input.pendingMotion.valid {
+			t.Fatalf("shutdown flushed pending motion: ptrs=%+v cursors=%v pending=%v",
+				h.pointers, *cursorReqs, p.input.pendingMotion.valid)
+		}
+	})
 }

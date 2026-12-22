@@ -1,13 +1,12 @@
 package sni
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
 	"os"
 	"path/filepath"
-	"reflect"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -66,7 +65,7 @@ func New(spec platform.TraySpec, h platform.TrayHandler, post func(func())) (*It
 		id:   filepath.Base(os.Args[0]),
 	}
 	it.props, it.activate = it.itemProps(spec), spec.Activate
-	it.items, it.menu = cloneItems(spec.Menu), it.newMenu(spec.Menu)
+	it.items, it.menu = platform.CloneMenuItems(spec.Menu), it.newMenu(spec.Menu)
 	if err := it.start(); err != nil {
 		conn.Close()
 		return nil, err
@@ -136,8 +135,8 @@ func (it *Item) Update(spec platform.TraySpec) {
 	}
 	props := it.itemProps(spec)
 	var m *menu
-	if !reflect.DeepEqual(spec.Menu, it.items) {
-		it.items, m = cloneItems(spec.Menu), it.newMenu(spec.Menu)
+	if !platform.MenuItemsEqual(spec.Menu, it.items) {
+		it.items, m = platform.CloneMenuItems(spec.Menu), it.newMenu(spec.Menu)
 	}
 	it.mu.Lock()
 	old := it.props
@@ -146,12 +145,14 @@ func (it *Item) Update(spec platform.TraySpec) {
 		it.menu = m
 	}
 	it.mu.Unlock()
-	for _, c := range [...]struct{ prop, signal string }{
-		{"IconPixmap", "NewIcon"}, {"Title", "NewTitle"}, {"ToolTip", "NewToolTip"},
-	} {
-		if !reflect.DeepEqual(old[c.prop].Value(), props[c.prop].Value()) {
-			it.conn.Emit(itemPath, itemIface+"."+c.signal)
-		}
+	if !variantEqual(old["IconPixmap"], props["IconPixmap"], pixmapsEqual) {
+		_ = it.conn.Emit(itemPath, itemIface+".NewIcon")
+	}
+	if !variantEqual(old["Title"], props["Title"], func(a, b string) bool { return a == b }) {
+		_ = it.conn.Emit(itemPath, itemIface+".NewTitle")
+	}
+	if !variantEqual(old["ToolTip"], props["ToolTip"], toolTipEqual) {
+		_ = it.conn.Emit(itemPath, itemIface+".NewToolTip")
 	}
 	if old["ItemIsMenu"].Value() != props["ItemIsMenu"].Value() {
 		it.conn.Emit(itemPath, propsIface+".PropertiesChanged", itemIface,
@@ -291,12 +292,29 @@ func pixmaps(img image.Image) []pixmap {
 	return out
 }
 
-func cloneItems(items []platform.MenuItem) []platform.MenuItem {
-	items = slices.Clone(items)
-	for i := range items {
-		items[i].Items = cloneItems(items[i].Items)
+func variantEqual[T any](a, b dbus.Variant, eq func(T, T) bool) bool {
+	av, aOK := a.Value().(T)
+	bv, bOK := b.Value().(T)
+	return aOK && bOK && eq(av, bv)
+}
+
+func pixmapsEqual(a, b []pixmap) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
 	}
-	return items
+	for i := range a {
+		if a[i].Width != b[i].Width || a[i].Height != b[i].Height || !bytes.Equal(a[i].Data, b[i].Data) {
+			return false
+		}
+	}
+	return true
+}
+
+func toolTipEqual(a, b toolTip) bool {
+	return a.IconName == b.IconName &&
+		a.Title == b.Title &&
+		a.Description == b.Description &&
+		pixmapsEqual(a.IconPixmap, b.IconPixmap)
 }
 
 // statusNotifier exports the org.kde.StatusNotifierItem methods of an Item.

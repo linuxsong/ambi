@@ -124,6 +124,25 @@ func (s *subList) removeSpilled(sub subscriber) {
 	}
 }
 
+func (s *subList) notifyNodeSubsOnly() bool {
+	if len(s.more) > 0 {
+		return false
+	}
+	for i := range s.n {
+		if _, ok := s.inline[i].(*nodeSubscriber); !ok {
+			return false
+		}
+	}
+	snap := s.inline
+	n := s.n
+	for i := range n {
+		if ns, ok := snap[i].(*nodeSubscriber); ok {
+			ns.onInvalidate(nil, true)
+		}
+	}
+	return true
+}
+
 func (s *subList) notify(pass *notifyPass, dirty bool) {
 	total := s.len()
 	if total == 0 {
@@ -434,6 +453,9 @@ func (s *sourceCore) depUnsubscribe(sub subscriber) { s.subs.remove(sub) }
 func (s *sourceCore) notifyChanged() {
 	s.version++
 	if s.subs.len() == 0 {
+		return
+	}
+	if s.subs.notifyNodeSubsOnly() {
 		return
 	}
 	pass := newNotifyPass(s.ownerApp)

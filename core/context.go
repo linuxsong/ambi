@@ -188,6 +188,8 @@ type App struct {
 	pendingEffects   []*effectNode
 	pendingSel       []*selectorCore
 	diagnostics      []error
+	theme            *Theme
+	layoutDir        LayoutDirection
 }
 
 func (a *App) effectivePhase() framePhase {
@@ -225,6 +227,62 @@ func newApp() *App {
 	a := &App{}
 	a.bindUIThread()
 	return a
+}
+
+// NewApp creates an isolated App initialized with LightTheme and left-to-right layout direction.
+func NewApp() *App {
+	a := newApp()
+	a.theme = LightTheme()
+	a.layoutDir = LayoutDirectionLeftToRight
+	return a
+}
+
+// Theme returns the application default Theme, falling back to LightTheme when unset.
+func (a *App) Theme() *Theme {
+	if a == nil || a.theme == nil {
+		return LightTheme()
+	}
+	return a.theme
+}
+
+// SetTheme updates the application default Theme after normalizing t.
+// A nil t normalizes to LightTheme. Guarded by UI-thread and writable-phase checks.
+func (a *App) SetTheme(t *Theme) {
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.SetTheme")
+	next := normalizeTheme(t)
+	if a.theme != nil && *a.theme == *next {
+		return
+	}
+	a.theme = next
+}
+
+// LayoutDirection returns the application default layout direction.
+// LayoutDirectionAutomatic resolves to LayoutDirectionLeftToRight.
+func (a *App) LayoutDirection() LayoutDirection {
+	if a == nil || a.layoutDir == LayoutDirectionAutomatic {
+		return LayoutDirectionLeftToRight
+	}
+	return a.layoutDir
+}
+
+// SetLayoutDirection updates the application default layout direction.
+// Out-of-range values normalize to LayoutDirectionAutomatic.
+// Guarded by UI-thread and writable-phase checks.
+func (a *App) SetLayoutDirection(dir LayoutDirection) {
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.SetLayoutDirection")
+	if dir > LayoutDirectionRightToLeft {
+		dir = LayoutDirectionAutomatic
+	}
+	if a.layoutDir == dir {
+		return
+	}
+	a.layoutDir = dir
 }
 
 func (a *App) isVerifyReadOnly() bool {
@@ -468,16 +526,55 @@ type envScope struct {
 
 // Cx carries per-frame read, environment, animation clock, and lifecycle scope access.
 type Cx struct {
-	app        *App
-	env        *envScope
-	now        time.Time
-	moving     bool
-	scope      Scope
-	readTarget *readRecorder
+	app            *App
+	env            *envScope
+	theme          *Theme
+	themeDep       *sourceCore
+	layoutDir      LayoutDirection
+	layoutDirDep   *sourceCore
+	defaultEnvDeps map[uint32]*sourceCore
+	now            time.Time
+	moving         bool
+	scope          Scope
+	readTarget     *readRecorder
 }
 
 func newCx(app *App) *Cx {
 	return &Cx{app: app}
+}
+
+// Theme returns the active Theme for cx, subscribing to its scope theme dependency when tracked.
+func (cx *Cx) Theme() *Theme {
+	if cx == nil {
+		return LightTheme()
+	}
+	if cx.themeDep != nil {
+		cx.recordRead(cx.themeDep)
+	}
+	if cx.theme != nil {
+		return cx.theme
+	}
+	if cx.app != nil {
+		return cx.app.Theme()
+	}
+	return LightTheme()
+}
+
+// LayoutDirection returns the active layout direction for cx, subscribing when tracked.
+func (cx *Cx) LayoutDirection() LayoutDirection {
+	if cx == nil {
+		return LayoutDirectionLeftToRight
+	}
+	if cx.layoutDirDep != nil {
+		cx.recordRead(cx.layoutDirDep)
+	}
+	if cx.layoutDir != LayoutDirectionAutomatic {
+		return cx.layoutDir
+	}
+	if cx.app != nil {
+		return cx.app.LayoutDirection()
+	}
+	return LayoutDirectionLeftToRight
 }
 
 func (cx *Cx) withScope(scope Scope) *Cx {
@@ -516,6 +613,14 @@ func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
 			}
 			return s.val, true
 		}
+	}
+	if cx.defaultEnvDeps != nil && cx.readTarget != nil && !cx.app.isVerifyReadOnly() {
+		dep := cx.defaultEnvDeps[keyID]
+		if dep == nil {
+			dep = &sourceCore{ownerApp: cx.app}
+			cx.defaultEnvDeps[keyID] = dep
+		}
+		cx.recordRead(dep)
 	}
 	return nil, false
 }

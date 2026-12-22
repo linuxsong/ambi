@@ -1,6 +1,9 @@
 package core
 
-import "slices"
+import (
+	"reflect"
+	"slices"
+)
 
 type funcElement struct {
 	fn func(cx *Cx) Element
@@ -381,11 +384,21 @@ func (p *propsSlot[P]) updateInReconcile(next P) bool {
 	return true
 }
 
+type mountedElement interface {
+	Element
+	mountedType() reflect.Type
+	mountedHasProps() bool
+	mountedMeta() (key string, hasKey bool, gk GlobalKey, id, scopeID string)
+	createSlot() *componentSlot
+	updateSlotProps(slot *componentSlot) bool
+}
+
 // Mounted represents a stateful Component declaration implementing Element with fluent identity modifiers.
 type Mounted[C any] struct {
 	create      func(ic *InitContext) Component
 	updateProps func(slot any) bool
 	key         string
+	hasKey      bool
 	globalKey   GlobalKey
 	id          string
 	scopeID     string
@@ -397,9 +410,30 @@ func (Mounted[C]) isNonNilValueElem() {}
 
 func (m *Mounted[C]) isNilElem() bool { return m == nil }
 
+func (Mounted[C]) mountedType() reflect.Type {
+	return reflect.TypeFor[C]()
+}
+
+func (m Mounted[C]) mountedHasProps() bool {
+	return m.updateProps != nil
+}
+
+func (m Mounted[C]) mountedMeta() (key string, hasKey bool, gk GlobalKey, id, scopeID string) {
+	return m.key, m.hasKey, m.globalKey, m.id, m.scopeID
+}
+
+func (m Mounted[C]) createSlot() *componentSlot {
+	return newComponentSlot(m)
+}
+
+func (m Mounted[C]) updateSlotProps(slot *componentSlot) bool {
+	return slot.updatePropsFromMounted(m.updateProps)
+}
+
 // Key returns a copy of m with the explicit key set.
 func (m Mounted[C]) Key(key string) Mounted[C] {
 	m.key = key
+	m.hasKey = true
 	return m
 }
 
@@ -578,6 +612,7 @@ var (
 	_ ReadSource[int]    = (*propsSlot[int])(nil)
 	_ Source[int]        = (*propsSlot[int])(nil)
 	_ Element            = Mounted[Component]{}
+	_ mountedElement     = Mounted[Component]{}
 	_ nilCheckable       = (*Mounted[Component])(nil)
 	_ nonNilValueElement = Mounted[Component]{}
 )

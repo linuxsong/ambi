@@ -12,21 +12,21 @@ var (
 	errMultiElementInSingleSlot = errors.New("core: multi-element control flow must be a direct child of a container")
 )
 
-// branchSlot wraps a non-empty single-result branch with a deterministic lossless tag.
+// branchSlot wraps a non-empty single-result IfElse branch with a deterministic boolean tag.
 type branchSlot struct {
-	branch int     // 1/0 for IfElse; 1..N for Switch Case index; -1 for Switch Default
-	child  Element // non-nil and non-emptySlot when produced by constructors
+	child      Element // non-nil and non-emptySlot when produced by constructors
+	thenBranch bool
 }
 
 func (*branchSlot) isElement() {}
 
 func (b *branchSlot) isNilElem() bool { return b == nil }
 
-func wrapBranch(branch int, el Element) Element {
+func wrapBranch(thenBranch bool, el Element) Element {
 	if isEmptyElement(el) {
 		return emptySlotSingleton
 	}
-	return &branchSlot{branch: branch, child: el}
+	return &branchSlot{child: el, thenBranch: thenBranch}
 }
 
 // When occupies one logical slot and returns el directly without wrapping when cond is true
@@ -52,82 +52,34 @@ func WhenFunc(cond bool, build func() Element) Element {
 	return el
 }
 
-// IfElse selects thenEl (branch tag 1) when cond is true or elseEl (branch tag 0) otherwise.
+// IfElse selects thenEl (thenBranch=true) when cond is true or elseEl (thenBranch=false) otherwise.
 // Empty selections return emptySlotSingleton with zero allocations.
+// Switching between then and else unmounts and resets stateful components inside the branch;
+// to preserve element state and change only appearance or attributes, use a single element
+// with StyleWhen or conditional properties instead.
 func IfElse(cond bool, thenEl, elseEl Element) Element {
 	if cond {
-		return wrapBranch(1, thenEl)
+		return wrapBranch(true, thenEl)
 	}
-	return wrapBranch(0, elseEl)
+	return wrapBranch(false, elseEl)
 }
 
 // IfElseFunc lazily evaluates only the selected branch synchronously on the caller stack.
 // A nil selected closure or empty result returns emptySlotSingleton with zero allocations.
+// Switching between then and else unmounts and resets stateful components inside the branch;
+// to preserve element state and change only appearance or attributes, use a single element
+// with StyleWhen or conditional properties instead.
 func IfElseFunc(cond bool, thenFn, elseFn func() Element) Element {
 	if cond {
 		if thenFn == nil {
 			return emptySlotSingleton
 		}
-		return wrapBranch(1, thenFn())
+		return wrapBranch(true, thenFn())
 	}
 	if elseFn == nil {
 		return emptySlotSingleton
 	}
-	return wrapBranch(0, elseFn())
-}
-
-// SwitchCase describes a single branch inside Switch.
-type SwitchCase[T comparable] struct {
-	match     T
-	isDefault bool
-	build     func() Element
-}
-
-// Case declares a Switch branch matching value == match.
-func Case[T comparable](match T, build func() Element) SwitchCase[T] {
-	return SwitchCase[T]{
-		match: match,
-		build: build,
-	}
-}
-
-// Default declares the fallback Switch branch used when no Case matches.
-func Default[T comparable](build func() Element) SwitchCase[T] {
-	return SwitchCase[T]{
-		isDefault: true,
-		build:     build,
-	}
-}
-
-// Switch scans cases in order and synchronously invokes the first matching Case (tagged with
-// its 1-based index), or the first Default (tagged with -1) if no Case matches.
-// Unmatched switches, nil closures, and empty results return emptySlotSingleton.
-// Dynamic uncomparable values for interface T panic and NaN fails equality per Go's == rules.
-func Switch[T comparable](value T, cases ...SwitchCase[T]) Element {
-	defaultIdx := -1
-	for i := range cases {
-		if cases[i].isDefault {
-			if defaultIdx < 0 {
-				defaultIdx = i
-			}
-			continue
-		}
-		if cases[i].match == value {
-			build := cases[i].build
-			if build == nil {
-				return emptySlotSingleton
-			}
-			return wrapBranch(i+1, build())
-		}
-	}
-	if defaultIdx >= 0 {
-		build := cases[defaultIdx].build
-		if build == nil {
-			return emptySlotSingleton
-		}
-		return wrapBranch(-1, build())
-	}
-	return emptySlotSingleton
+	return wrapBranch(false, elseFn())
 }
 
 type fragmentElement struct {
@@ -167,7 +119,7 @@ type eachReconcileTarget interface {
 type eachElement[T any] struct {
 	items []T
 	key   func(T) string
-	row   func(cx *Cx, item T) Element
+	row   func(cx *Cx, index int, item T) Element
 }
 
 func (*eachElement[T]) isElement() {}
@@ -186,7 +138,7 @@ func (e *eachElement[T]) eachKeyAt(_ ReadContext, index int) string {
 }
 
 func (e *eachElement[T]) eachBuildAt(cx *Cx, index int) Element {
-	return e.row(cx, e.items[index])
+	return e.row(cx, index, e.items[index])
 }
 
 func (e *eachElement[T]) eachVersion(ReadContext) (uint64, bool) {
@@ -199,7 +151,7 @@ func (e *eachElement[T]) eachSplicesSince(uint64) ([]ListSplice, uint64, bool) {
 
 // Each renders a keyed sequence from items for reconciliation.
 // Keys may contain any UTF-8 characters, including '/'. Panics if key or row is nil.
-func Each[T any](items []T, key func(T) string, row func(cx *Cx, item T) Element) Element {
+func Each[T any](items []T, key func(T) string, row func(cx *Cx, index int, item T) Element) Element {
 	if key == nil {
 		panic("core: Each requires a non-nil key function")
 	}
@@ -234,7 +186,7 @@ func isNilListSource[T any](list ListSource[T]) bool {
 type eachListElement[T any] struct {
 	list ListSource[T]
 	key  func(T) string
-	row  func(cx *Cx, item T) Element
+	row  func(cx *Cx, index int, item T) Element
 }
 
 func (*eachListElement[T]) isElement() {}
@@ -286,7 +238,7 @@ func (e *eachListElement[T]) eachBuildAt(cx *Cx, index int) Element {
 	} else {
 		item = e.list.At(cx, index)
 	}
-	return e.row(cx, item)
+	return e.row(cx, index, item)
 }
 
 func (e *eachListElement[T]) eachVersion(rc ReadContext) (uint64, bool) {
@@ -310,7 +262,7 @@ func (e *eachListElement[T]) eachSplicesSince(sinceVersion uint64) ([]ListSplice
 // and filtered/sorted collection views). A nil list (including typed-nil implementations)
 // is safely treated as an empty list. Keys may contain any UTF-8 characters, including '/'.
 // Panics if key or row is nil.
-func EachList[T any](list ListSource[T], key func(T) string, row func(cx *Cx, item T) Element) Element {
+func EachList[T any](list ListSource[T], key func(T) string, row func(cx *Cx, index int, item T) Element) Element {
 	if key == nil {
 		panic("core: EachList requires a non-nil key function")
 	}
@@ -415,9 +367,12 @@ func elementHasContent(rc ReadContext, el Element, depth int) (bool, error) {
 }
 
 const (
-	flowSeedBasis uint64 = 0x9e3779b97f4a7c15
-	flowTagBranch uint64 = 0xbf58476d1ce4e5b9
-	flowTagFrag   uint64 = 0x94d049bb133111eb
+	flowSeedBasis   uint64 = 0x9e3779b97f4a7c15
+	flowTagBranch   uint64 = 1
+	flowTagFragment uint64 = 2
+	flowTagKey      uint64 = 3
+	fnvOffset64     uint64 = 14695981039346656037
+	fnvPrime64      uint64 = 1099511628211
 )
 
 func splitMix64(x uint64) uint64 {
@@ -427,21 +382,37 @@ func splitMix64(x uint64) uint64 {
 	return x ^ (x >> 31)
 }
 
-func mixFlowTagged(flowPath, tag uint64, value int) uint64 {
+func mixFlowTagged(flowPath, tag, value uint64) uint64 {
 	h := splitMix64(flowPath ^ tag)
-	h = splitMix64(h ^ uint64(value))
+	h = splitMix64(h ^ value)
 	if h == 0 {
 		return flowSeedBasis
 	}
 	return h
 }
 
-func mixFlowBranch(flowPath uint64, branch int) uint64 {
+func mixFlowBranch(flowPath uint64, thenBranch bool) uint64 {
+	var branch uint64
+	if thenBranch {
+		branch = 1
+	}
 	return mixFlowTagged(flowPath, flowTagBranch, branch)
 }
 
 func mixFlowFragment(flowPath uint64, index int) uint64 {
-	return mixFlowTagged(flowPath, flowTagFrag, index)
+	return mixFlowTagged(flowPath, flowTagFragment, uint64(index))
+}
+
+func mixFlowKey(flowPath uint64, key string) uint64 {
+	// Hash raw bytes via FNV-1a (never range over runes, avoiding invalid UTF-8 folding)
+	// and mix len(key) without allocating hash/fnv or []byte(key).
+	h := fnvOffset64
+	for i := range len(key) {
+		h ^= uint64(key[i])
+		h *= fnvPrime64
+	}
+	mixed := mixFlowTagged(flowPath, flowTagKey, h)
+	return mixFlowTagged(mixed, flowTagKey, uint64(len(key)))
 }
 
 var (

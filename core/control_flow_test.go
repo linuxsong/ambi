@@ -2,7 +2,6 @@ package core
 
 import (
 	"errors"
-	"math"
 	"slices"
 	"testing"
 )
@@ -88,7 +87,7 @@ func (v valueListSource) PeekSlice() []string                              { ret
 func wrapBranchDepth(el Element, depth int) Element {
 	cur := el
 	for i := range depth {
-		cur = &branchSlot{branch: i + 1, child: cur}
+		cur = &branchSlot{child: cur, thenBranch: i%2 == 0}
 	}
 	return cur
 }
@@ -98,7 +97,7 @@ func wrapMixedDepth(el Element, depth int) Element {
 	for i := range depth {
 		switch i % 3 {
 		case 0:
-			cur = &branchSlot{branch: i + 1, child: cur}
+			cur = &branchSlot{child: cur, thenBranch: i%2 == 0}
 		case 1:
 			cur = WithID("w", cur)
 		default:
@@ -173,13 +172,13 @@ func TestIfElseAndIfElseFunc(t *testing.T) {
 
 	thenRes := IfElse(true, thenLeaf, elseLeaf)
 	bsThen, ok := thenRes.(*branchSlot)
-	if !ok || bsThen.branch != 1 || bsThen.child != thenLeaf {
-		t.Fatalf("IfElse(true) = %#v, want branchSlot{1, thenLeaf}", thenRes)
+	if !ok || !bsThen.thenBranch || bsThen.child != thenLeaf {
+		t.Fatalf("IfElse(true) = %#v, want branchSlot{thenLeaf, true}", thenRes)
 	}
 	elseRes := IfElse(false, thenLeaf, elseLeaf)
 	bsElse, ok := elseRes.(*branchSlot)
-	if !ok || bsElse.branch != 0 || bsElse.child != elseLeaf {
-		t.Fatalf("IfElse(false) = %#v, want branchSlot{0, elseLeaf}", elseRes)
+	if !ok || bsElse.thenBranch || bsElse.child != elseLeaf {
+		t.Fatalf("IfElse(false) = %#v, want branchSlot{elseLeaf, false}", elseRes)
 	}
 
 	if got := IfElse(true, nil, elseLeaf); got != emptySlotSingleton {
@@ -195,7 +194,7 @@ func TestIfElseAndIfElseFunc(t *testing.T) {
 		func() Element { elseCalls++; return elseLeaf },
 	)
 	bsFnThen, ok := fnThen.(*branchSlot)
-	if !ok || bsFnThen.branch != 1 || bsFnThen.child != thenLeaf || thenCalls != 1 || elseCalls != 0 {
+	if !ok || !bsFnThen.thenBranch || bsFnThen.child != thenLeaf || thenCalls != 1 || elseCalls != 0 {
 		t.Fatalf("IfElseFunc(true) mismatch: res=%#v calls=(%d,%d)", fnThen, thenCalls, elseCalls)
 	}
 
@@ -205,7 +204,7 @@ func TestIfElseAndIfElseFunc(t *testing.T) {
 		func() Element { elseCalls++; return elseLeaf },
 	)
 	bsFnElse, ok := fnElse.(*branchSlot)
-	if !ok || bsFnElse.branch != 0 || bsFnElse.child != elseLeaf || thenCalls != 0 || elseCalls != 1 {
+	if !ok || bsFnElse.thenBranch || bsFnElse.child != elseLeaf || thenCalls != 0 || elseCalls != 1 {
 		t.Fatalf("IfElseFunc(false) mismatch: res=%#v calls=(%d,%d)", fnElse, thenCalls, elseCalls)
 	}
 
@@ -218,84 +217,6 @@ func TestIfElseAndIfElseFunc(t *testing.T) {
 	if got := IfElseFunc(true, func() Element { return emptySlotSingleton }, nil); got != emptySlotSingleton {
 		t.Fatalf("IfElseFunc empty result = %#v, want emptySlotSingleton", got)
 	}
-}
-
-func TestSwitchCaseAndDefault(t *testing.T) {
-	t.Parallel()
-	leafA := &stubElem{tag: "a"}
-	leafB := &stubElem{tag: "b"}
-	leafDef := &stubElem{tag: "default"}
-
-	// First matching Case wins even when Default appears earlier and another Case duplicates the match.
-	res := Switch("b",
-		Default[string](func() Element { t.Fatal("default should not run"); return leafDef }),
-		Case("a", func() Element { t.Fatal("case a should not run"); return leafA }),
-		Case("b", func() Element { return leafB }),
-		Case("b", func() Element { t.Fatal("duplicate case b should not run"); return leafA }),
-	)
-	bs, ok := res.(*branchSlot)
-	if !ok || bs.branch != 3 || bs.child != leafB {
-		t.Fatalf("Switch matched case = %#v, want branchSlot{3, leafB}", res)
-	}
-
-	// Matching Case with nil build returns emptySlotSingleton instead of falling back to Default.
-	if got := Switch("x",
-		Default[string](func() Element { t.Fatal("default should not run"); return leafDef }),
-		Case[string]("x", nil),
-	); got != emptySlotSingleton {
-		t.Fatalf("Switch matched nil build = %#v, want emptySlotSingleton", got)
-	}
-
-	// Matching Case returning empty returns emptySlotSingleton.
-	if got := Switch("x", Case("x", func() Element { return nil })); got != emptySlotSingleton {
-		t.Fatalf("Switch matched empty result = %#v, want emptySlotSingleton", got)
-	}
-
-	// No match falls back to the first Default with branch -1.
-	defRes := Switch("z",
-		Case("a", func() Element { return leafA }),
-		Default[string](func() Element { return leafDef }),
-		Default[string](func() Element { t.Fatal("second default should not run"); return leafA }),
-	)
-	bsDef, ok := defRes.(*branchSlot)
-	if !ok || bsDef.branch != -1 || bsDef.child != leafDef {
-		t.Fatalf("Switch default = %#v, want branchSlot{-1, leafDef}", defRes)
-	}
-
-	// Default with nil build or empty result returns emptySlotSingleton.
-	if got := Switch("z", Default[string](nil)); got != emptySlotSingleton {
-		t.Fatalf("Switch nil default = %#v, want emptySlotSingleton", got)
-	}
-	if got := Switch("z", Default[string](func() Element { return emptySlotSingleton })); got != emptySlotSingleton {
-		t.Fatalf("Switch empty default = %#v, want emptySlotSingleton", got)
-	}
-
-	// No match and no Default returns emptySlotSingleton.
-	if got := Switch(42, Case(1, func() Element { return leafA })); got != emptySlotSingleton {
-		t.Fatalf("Switch unmatched = %#v, want emptySlotSingleton", got)
-	}
-	if got := Switch(42); got != emptySlotSingleton {
-		t.Fatalf("Switch no cases = %#v, want emptySlotSingleton", got)
-	}
-
-	// NaN obeys Go == semantics (NaN != NaN) and falls into Default or emptySlotSingleton.
-	nan := math.NaN()
-	nanWithDef := Switch(nan,
-		Case(nan, func() Element { t.Fatal("NaN case must not match"); return leafA }),
-		Default[float64](func() Element { return leafDef }),
-	)
-	bsNaN, ok := nanWithDef.(*branchSlot)
-	if !ok || bsNaN.branch != -1 || bsNaN.child != leafDef {
-		t.Fatalf("Switch NaN with default = %#v, want branchSlot{-1, leafDef}", nanWithDef)
-	}
-	if got := Switch(nan, Case(nan, func() Element { return leafA })); got != emptySlotSingleton {
-		t.Fatalf("Switch NaN without default = %#v, want emptySlotSingleton", got)
-	}
-
-	// Uncomparable dynamic values in Switch[any] panic per Go == semantics.
-	assertPanics(t, "Switch uncomparable any", func() {
-		_ = Switch[any]([]int{1}, Case[any]([]int{1}, func() Element { return leafA }))
-	})
 }
 
 func TestFragmentPreservesSlotsAndHasNonEmptyChild(t *testing.T) {
@@ -343,7 +264,7 @@ func TestFragmentPreservesSlotsAndHasNonEmptyChild(t *testing.T) {
 	var gotErr error
 	app.withPhase(phaseBuild, func() {
 		got, gotErr = hasNonEmptyChild(buildCx, []Element{
-			Fragment(EachList(list, func(s string) string { return s }, func(*Cx, string) Element { return leaf })),
+			Fragment(EachList(list, func(s string) string { return s }, func(*Cx, int, string) Element { return leaf })),
 		})
 	})
 	if gotErr != nil || got {
@@ -368,7 +289,7 @@ func TestFragmentPreservesSlotsAndHasNonEmptyChild(t *testing.T) {
 	}
 	app.withPhase(phaseBuild, func() {
 		got, gotErr = hasNonEmptyChild(buildCx, []Element{
-			EachList(list, func(s string) string { return s }, func(*Cx, string) Element { return leaf }),
+			EachList(list, func(s string) string { return s }, func(*Cx, int, string) Element { return leaf }),
 		})
 	})
 	if gotErr != nil || !got {
@@ -376,10 +297,10 @@ func TestFragmentPreservesSlotsAndHasNonEmptyChild(t *testing.T) {
 	}
 
 	// Verify non-empty Each also reports true and empty Each reports false.
-	if ok, err := hasNonEmptyChild(nil, []Element{Each([]int{}, func(int) string { return "" }, func(*Cx, int) Element { return leaf })}); err != nil || ok {
+	if ok, err := hasNonEmptyChild(nil, []Element{Each([]int{}, func(int) string { return "" }, func(*Cx, int, int) Element { return leaf })}); err != nil || ok {
 		t.Fatalf("hasNonEmptyChild(empty Each) = (%v, %v), want (false, nil)", ok, err)
 	}
-	if ok, err := hasNonEmptyChild(nil, []Element{Each([]int{1}, func(int) string { return "1" }, func(*Cx, int) Element { return leaf })}); err != nil || !ok {
+	if ok, err := hasNonEmptyChild(nil, []Element{Each([]int{1}, func(int) string { return "1" }, func(*Cx, int, int) Element { return leaf })}); err != nil || !ok {
 		t.Fatalf("hasNonEmptyChild(non-empty Each) = (%v, %v), want (true, nil)", ok, err)
 	}
 }
@@ -387,7 +308,11 @@ func TestFragmentPreservesSlotsAndHasNonEmptyChild(t *testing.T) {
 func TestEachAndEachListContracts(t *testing.T) {
 	t.Parallel()
 	keyFn := func(s string) string { return s }
-	rowFn := func(_ *Cx, item string) Element { return &stubElem{tag: item} }
+	gotIdx := -1
+	rowFn := func(_ *Cx, index int, item string) Element {
+		gotIdx = index
+		return &stubElem{tag: item}
+	}
 
 	assertPanics(t, "Each nil key", func() { _ = Each([]string{"a"}, nil, rowFn) })
 	assertPanics(t, "Each nil row", func() { _ = Each([]string{"a"}, keyFn, nil) })
@@ -407,8 +332,13 @@ func TestEachAndEachListContracts(t *testing.T) {
 	if got := et.eachKeyAt(nil, 0); got != "dir/sub%1" {
 		t.Fatalf("Each.eachKeyAt(0) = %q", got)
 	}
-	if built, ok := et.eachBuildAt(nil, 1).(*stubElem); !ok || built.tag != "a/b/c" {
-		t.Fatalf("Each.eachBuildAt(1) = %#v", built)
+	gotIdx = -1
+	if built, ok := et.eachBuildAt(nil, 0).(*stubElem); !ok || built.tag != "dir/sub%1" || gotIdx != 0 {
+		t.Fatalf("Each.eachBuildAt(0) = (%#v, idx=%d)", built, gotIdx)
+	}
+	gotIdx = -1
+	if built, ok := et.eachBuildAt(nil, 1).(*stubElem); !ok || built.tag != "a/b/c" || gotIdx != 1 {
+		t.Fatalf("Each.eachBuildAt(1) = (%#v, idx=%d)", built, gotIdx)
 	}
 	if ver, reactive := et.eachVersion(nil); ver != 0 || reactive {
 		t.Fatalf("Each.eachVersion = (%d, %v), want (0, false)", ver, reactive)
@@ -457,8 +387,9 @@ func TestEachAndEachListContracts(t *testing.T) {
 		if k := listTgt.eachKeyAt(buildCx, 0); k != "root/a%1" {
 			t.Fatalf("eachKeyAt(buildCx, 0) = %q", k)
 		}
-		if built, ok := listTgt.eachBuildAt(buildCx, 1).(*stubElem); !ok || built.tag != "root/b/c" {
-			t.Fatalf("eachBuildAt(buildCx, 1) = %#v", built)
+		gotIdx = -1
+		if built, ok := listTgt.eachBuildAt(buildCx, 1).(*stubElem); !ok || built.tag != "root/b/c" || gotIdx != 1 {
+			t.Fatalf("eachBuildAt(buildCx, 1) = (%#v, idx=%d)", built, gotIdx)
 		}
 		v0, reactive = listTgt.eachVersion(buildCx)
 	})
@@ -479,8 +410,13 @@ func TestEachAndEachListContracts(t *testing.T) {
 	if listTgt.eachKeyAt(nil, 0) != "root/a%1" {
 		t.Fatalf("EachList.eachKeyAt(nil, 0) mismatch")
 	}
-	if built, ok := listTgt.eachBuildAt(nil, 1).(*stubElem); !ok || built.tag != "root/b/c" {
-		t.Fatalf("EachList.eachBuildAt(nil, 1) = %#v", built)
+	gotIdx = -1
+	if built, ok := listTgt.eachBuildAt(nil, 0).(*stubElem); !ok || built.tag != "root/a%1" || gotIdx != 0 {
+		t.Fatalf("EachList.eachBuildAt(nil, 0) = (%#v, idx=%d)", built, gotIdx)
+	}
+	gotIdx = -1
+	if built, ok := listTgt.eachBuildAt(nil, 1).(*stubElem); !ok || built.tag != "root/b/c" || gotIdx != 1 {
+		t.Fatalf("EachList.eachBuildAt(nil, 1) = (%#v, idx=%d)", built, gotIdx)
 	}
 	list.Splice(1, 0, "root/mid")
 	splices, v1, ok := listTgt.eachSplicesSince(v0)
@@ -523,11 +459,13 @@ func TestEachAndEachListContracts(t *testing.T) {
 		t.Fatalf("custom eachKeyAt(rc) did not call At(rc)")
 	}
 	wantPeekAt := len(nilContexts) + 1
-	if built, ok := customTgt.eachBuildAt(nil, 0).(*stubElem); !ok || built.tag != "c/0" || custom.peekAtCnt != wantPeekAt {
-		t.Fatalf("custom eachBuildAt(nil) mismatch: %#v peekAt=%d want=%d", built, custom.peekAtCnt, wantPeekAt)
+	gotIdx = -1
+	if built, ok := customTgt.eachBuildAt(nil, 0).(*stubElem); !ok || built.tag != "c/0" || gotIdx != 0 || custom.peekAtCnt != wantPeekAt {
+		t.Fatalf("custom eachBuildAt(nil) mismatch: %#v idx=%d peekAt=%d want=%d", built, gotIdx, custom.peekAtCnt, wantPeekAt)
 	}
-	if built, ok := customTgt.eachBuildAt(buildCx, 1).(*stubElem); !ok || built.tag != "c/1" || custom.atCalls != 2 {
-		t.Fatalf("custom eachBuildAt(cx) mismatch: %#v at=%d", built, custom.atCalls)
+	gotIdx = -1
+	if built, ok := customTgt.eachBuildAt(buildCx, 1).(*stubElem); !ok || built.tag != "c/1" || gotIdx != 1 || custom.atCalls != 2 {
+		t.Fatalf("custom eachBuildAt(cx) mismatch: %#v idx=%d at=%d", built, gotIdx, custom.atCalls)
 	}
 	if ver, isReac := customTgt.eachVersion(buildCx); ver != 3 || !isReac || custom.verCalls != 1 {
 		t.Fatalf("custom eachVersion = (%d, %v) verCalls=%d", ver, isReac, custom.verCalls)
@@ -550,8 +488,8 @@ func TestUnwrapSingleSlotAndGuards(t *testing.T) {
 		typedNil,
 		When(false, leaf),
 		IfElse(true, nil, leaf),
-		&branchSlot{branch: 1, child: nil},
-		WithID("x", &branchSlot{branch: 1, child: emptySlotSingleton}),
+		&branchSlot{child: nil, thenBranch: true},
+		WithID("x", &branchSlot{child: emptySlotSingleton, thenBranch: true}),
 		&singleSlotGuard{child: nil},
 		&singleSlotGuard{child: emptySlotSingleton},
 		&singleSlotGuard{child: When(false, leaf)},
@@ -589,11 +527,11 @@ func TestUnwrapSingleSlotAndGuards(t *testing.T) {
 		{"WithID Fragment", WithID("x", Fragment(leaf))},
 		{"singleSlotGuard Fragment", &singleSlotGuard{child: Fragment(leaf)}},
 		{"WithID singleSlotGuard Fragment", WithID("x", &singleSlotGuard{child: Fragment(leaf)})},
-		{"singleSlotGuard Each", &singleSlotGuard{child: Each([]int{1}, func(int) string { return "1" }, func(*Cx, int) Element { return leaf })}},
-		{"singleSlotGuard EachList", &singleSlotGuard{child: EachList(NewList(1), func(int) string { return "1" }, func(*Cx, int) Element { return leaf })}},
-		{"IfElse Each", IfElse(true, Each([]int{1}, func(int) string { return "1" }, func(*Cx, int) Element { return leaf }), nil)},
-		{"IfElse EachList", IfElse(true, EachList(NewList(1), func(int) string { return "1" }, func(*Cx, int) Element { return leaf }), nil)},
-		{"nested EachList", WithScopeID("s", EachList(nil, func(int) string { return "" }, func(*Cx, int) Element { return leaf }))},
+		{"singleSlotGuard Each", &singleSlotGuard{child: Each([]int{1}, func(int) string { return "1" }, func(*Cx, int, int) Element { return leaf })}},
+		{"singleSlotGuard EachList", &singleSlotGuard{child: EachList(NewList(1), func(int) string { return "1" }, func(*Cx, int, int) Element { return leaf })}},
+		{"IfElse Each", IfElse(true, Each([]int{1}, func(int) string { return "1" }, func(*Cx, int, int) Element { return leaf }), nil)},
+		{"IfElse EachList", IfElse(true, EachList(NewList(1), func(int) string { return "1" }, func(*Cx, int, int) Element { return leaf }), nil)},
+		{"nested EachList", WithScopeID("s", EachList(nil, func(int) string { return "" }, func(*Cx, int, int) Element { return leaf }))},
 	}
 	for _, tc := range multiCases {
 		res, hasContent, err := unwrapSingleSlot(tc.el)
@@ -692,17 +630,29 @@ func TestControlFlowNilCheckableZeroReflection(t *testing.T) {
 	}
 }
 
-func TestMixFlowBranchAndFragment(t *testing.T) {
+func TestMixFlowBranchFragmentAndKey(t *testing.T) {
 	t.Parallel()
 	// Deterministic output.
-	if a, b := mixFlowBranch(0, 1), mixFlowBranch(0, 1); a != b {
+	if a, b := mixFlowBranch(0, true), mixFlowBranch(0, true); a != b {
 		t.Fatalf("mixFlowBranch is not deterministic: %d != %d", a, b)
+	}
+	if a, b := mixFlowBranch(0, false), mixFlowBranch(0, false); a != b {
+		t.Fatalf("mixFlowBranch(false) is not deterministic: %d != %d", a, b)
 	}
 	if a, b := mixFlowFragment(0, 2), mixFlowFragment(0, 2); a != b {
 		t.Fatalf("mixFlowFragment is not deterministic: %d != %d", a, b)
 	}
+	if a, b := mixFlowKey(0, "row/1%a"), mixFlowKey(0, "row/1%a"); a != b {
+		t.Fatalf("mixFlowKey is not deterministic: %d != %d", a, b)
+	}
+	// Neither branch may short-circuit and return flowPath unchanged.
+	for _, base := range []uint64{0, 42, mixFlowKey(0, "scope")} {
+		if mixFlowBranch(base, false) == base || mixFlowBranch(base, true) == base {
+			t.Fatalf("mixFlowBranch short-circuited on base %#x", base)
+		}
+	}
 
-	// Zero collisions across distinct root/nested branch & fragment tags, and never equals 0.
+	// Zero collisions across branch, fragment, and key domains, and never equals 0.
 	seen := make(map[uint64]string, 256)
 	record := func(h uint64, label string) {
 		if h == 0 {
@@ -714,17 +664,25 @@ func TestMixFlowBranchAndFragment(t *testing.T) {
 		seen[h] = label
 	}
 
-	for _, b := range []int{-1, 0, 1, 2, 3, 10, 100} {
-		record(mixFlowBranch(0, b), "branch-root")
-	}
+	record(mixFlowBranch(0, false), "branch-root-false")
+	record(mixFlowBranch(0, true), "branch-root-true")
 	for _, i := range []int{0, 1, 2, 3, 10, 100} {
 		record(mixFlowFragment(0, i), "frag-root")
 	}
-	// Non-commutative nesting check.
-	record(mixFlowBranch(mixFlowFragment(0, 0), 1), "frag0->branch1")
-	record(mixFlowFragment(mixFlowBranch(0, 1), 0), "branch1->frag0")
-	record(mixFlowBranch(mixFlowBranch(0, 1), 0), "branch1->branch0")
-	record(mixFlowBranch(mixFlowBranch(0, 0), 1), "branch0->branch1")
+	for _, k := range []string{"", "\x00", "\x00\x00", "a", "b", "ab", "a/b", "a%2Fb", "\xff", "\xef\xbf\xbd"} {
+		record(mixFlowKey(0, k), "key-root:"+k)
+	}
+	// Non-commutative nesting checks across branch, fragment, and key domains.
+	record(mixFlowBranch(mixFlowFragment(0, 0), true), "frag0->branchTrue")
+	record(mixFlowFragment(mixFlowBranch(0, true), 0), "branchTrue->frag0")
+	record(mixFlowBranch(mixFlowBranch(0, true), false), "branchTrue->branchFalse")
+	record(mixFlowBranch(mixFlowBranch(0, false), true), "branchFalse->branchTrue")
 	record(mixFlowFragment(mixFlowFragment(0, 0), 1), "frag0->frag1")
 	record(mixFlowFragment(mixFlowFragment(0, 1), 0), "frag1->frag0")
+	record(mixFlowKey(mixFlowKey(0, "a"), "b"), "key-a->key-b")
+	record(mixFlowKey(mixFlowKey(0, "b"), "a"), "key-b->key-a")
+	record(mixFlowKey(mixFlowBranch(0, true), "a"), "branchTrue->key-a")
+	record(mixFlowBranch(mixFlowKey(0, "a"), true), "key-a->branchTrue")
+	record(mixFlowKey(mixFlowFragment(0, 1), "a"), "frag1->key-a")
+	record(mixFlowFragment(mixFlowKey(0, "a"), 1), "key-a->frag1")
 }

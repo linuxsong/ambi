@@ -33,12 +33,9 @@ func TestControlFlowEmptyPathsZeroAllocs(t *testing.T) {
 		{"IfElseFunc nil then", func() { _ = IfElseFunc(true, nil, func() Element { return leaf }) }},
 		{"IfElseFunc empty then", func() { _ = IfElseFunc(true, func() Element { return nil }, nil) }},
 		{"IfElseFunc empty else", func() { _ = IfElseFunc(false, nil, func() Element { return emptySlotSingleton }) }},
-		{"Switch no cases", func() { _ = Switch(1) }},
-		{"Switch unmatched", func() { _ = Switch(99, Case(1, func() Element { return leaf })) }},
-		{"Switch matched nil build", func() { _ = Switch(1, Case[int](1, nil)) }},
-		{"Switch matched empty result", func() { _ = Switch(1, Case(1, func() Element { return nil })) }},
-		{"Switch nil default", func() { _ = Switch(99, Default[int](nil)) }},
-		{"Switch empty default", func() { _ = Switch(99, Default[int](func() Element { return emptySlotSingleton })) }},
+		{"mixFlowKey empty", func() { _ = mixFlowKey(0, "") }},
+		{"mixFlowKey plain", func() { _ = mixFlowKey(12345, "plain-key") }},
+		{"mixFlowKey slash", func() { _ = mixFlowKey(12345, "dir/sub%1/item") }},
 	}
 
 	for _, tc := range cases {

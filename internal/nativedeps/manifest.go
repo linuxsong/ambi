@@ -473,15 +473,27 @@ func VerifyFile(path, wantSHA256 string) error {
 // VerifyFileExact hashes path and verifies that it matches wantSHA256 and,
 // when wantSize > 0, has exact byte size wantSize.
 func VerifyFileExact(path, wantSHA256 string, wantSize int64) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%q is not a regular file", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if wantSize > 0 {
-		if fi, statErr := f.Stat(); statErr == nil && fi.Size() != wantSize {
-			return fmt.Errorf("size mismatch at %q: expected %d bytes, got %d bytes", path, wantSize, fi.Size())
-		}
+	fi, err = f.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%q is not a regular file", path)
+	}
+	if wantSize > 0 && fi.Size() != wantSize {
+		return fmt.Errorf("size mismatch at %q: expected %d bytes, got %d bytes", path, wantSize, fi.Size())
 	}
 	if _, err := VerifyReader(f, wantSHA256, wantSize); err != nil {
 		return fmt.Errorf("at %q: %w", path, err)
@@ -835,11 +847,37 @@ func looksLikeRedactedCandidate(token string) bool {
 	return false
 }
 
+// indexHTTPSchemeFold locates a lowercase ASCII scheme prefix in s without
+// lowercasing the whole string, preserving exact UTF-8 byte offsets.
+func indexHTTPSchemeFold(s, scheme string) int {
+	if len(scheme) == 0 || len(s) < len(scheme) {
+		return -1
+	}
+	limit := len(s) - len(scheme)
+	for i := 0; i <= limit; i++ {
+		matched := true
+		for j := 0; j < len(scheme); j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != scheme[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
+		}
+	}
+	return -1
+}
+
 func redactInlineHTTPURLs(msg string) string {
 	for _, scheme := range []string{"https://", "http://"} {
 		offset := 0
 		for {
-			idx := strings.Index(msg[offset:], scheme)
+			idx := indexHTTPSchemeFold(msg[offset:], scheme)
 			if idx < 0 {
 				break
 			}

@@ -114,6 +114,17 @@ func (w *window) canShowSystemMenu() bool {
 		w.canOpenMenu() && call(procIsIconic, w.hwnd) == 0
 }
 
+func (w *window) prepareSystemMenu(canShow func() bool) bool {
+	if w.buttons != 0 {
+		w.releaseOwnCapture()
+		if !canShow() {
+			return false
+		}
+	}
+	w.cancelAllPointers(false)
+	return canShow()
+}
+
 func (w *window) showSystemMenu(x, y uintptr) {
 	if !w.canShowSystemMenu() {
 		return
@@ -124,14 +135,7 @@ func (w *window) showSystemMenu(x, y uintptr) {
 	}
 	// The popup may consume the physical button-up. Finish any Ambi
 	// capture via WM_CAPTURECHANGED before the system takes ownership.
-	if w.buttons != 0 {
-		w.releaseOwnCapture()
-		if !w.canShowSystemMenu() {
-			return
-		}
-	}
-	w.cancelAllPointers(false)
-	if !w.canShowSystemMenu() {
+	if !w.prepareSystemMenu(w.canShowSystemMenu) {
 		return
 	}
 	minimized, maximized := call(procIsIconic, w.hwnd) != 0, w.Maximized()

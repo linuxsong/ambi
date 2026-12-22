@@ -221,4 +221,111 @@ func TestWin32PointerTerminalDeliveryAndNCCaptureHandoff(t *testing.T) {
 	if len(hStep.pointers) != 1 || hStep.pointers[0].Phase != platform.PointerDown || hStep.pointers[0].Button != platform.PointerButtonPrimary {
 		t.Fatalf("dispatchPenSteps should abort step 2 after Hide: %+v", hStep.pointers)
 	}
+
+	// dispatchPenSteps stops before step 2 via penStepIndex when step 1 mutates entry state without blocking the window.
+	hMutate := &win32PointerSpyHandler{}
+	wMutate := &window{p: p, h: hMutate, ready: true}
+	hMutate.onPointer = func(e platform.PointerEvent) {
+		if e.Phase == platform.PointerDown && len(wMutate.pointers.entries) > 0 {
+			wMutate.pointers.entries[0].buttons = platform.PointerButtonsSecondary
+		}
+	}
+	penMutate := pen
+	penMutate.pointerInfo.pointerID = 21
+	wMutate.dispatchPenSteps(21, &penMutate, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 20}, scale: 1})
+	if len(hMutate.pointers) != 1 || wMutate.pointerInputBlocked() {
+		t.Fatalf("dispatchPenSteps should abort via penStepIndex when unblocked state changes: %+v", hMutate.pointers)
+	}
+
+	// WM_CANCELMODE clears altTap, cancels active pointers, and returns 0 when callback closes window.
+	_ = withStubDestroyWindow(t)
+	hCancel := &win32PointerSpyHandler{}
+	var wCancel *window
+	hCancel.onPointer = func(e platform.PointerEvent) {
+		if e.Phase == platform.PointerCancel {
+			wCancel.Close()
+		}
+	}
+	wCancel = &window{p: p, h: hCancel, ready: true, altTap: true}
+	seedActiveTouch(wCancel, 30)
+	res := wCancel.handle(wmCancelMode, 0, 0)
+	if res != 0 || wCancel.altTap || !wCancel.closed || len(hCancel.pointers) != 2 ||
+		hCancel.pointers[0].Phase != platform.PointerCancel || hCancel.pointers[1].Phase != platform.PointerLeave {
+		t.Fatalf("wmCancelMode result: res=%d altTap=%v closed=%v events=%+v", res, wCancel.altTap, wCancel.closed, hCancel.pointers)
+	}
+
+	// handoffNCPointer returns (0, true) when Leave callback closes the window or clears ncCapture.
+	for _, tc := range []struct {
+		name   string
+		mutate func(*window)
+	}{
+		{name: "close", mutate: func(w *window) { w.Close() }},
+		{name: "clearNCCapture", mutate: func(w *window) { w.ncCapture = false }},
+	} {
+		t.Run("handoff_"+tc.name, func(t *testing.T) {
+			hp := &win32PointerSpyHandler{}
+			hw := &window{p: p, h: hp, ready: true}
+			hw.buttons = platform.PointerButtonsPrimary
+			hw.ncCapture = true
+			hp.onPointer = func(e platform.PointerEvent) {
+				if e.Phase == platform.PointerLeave {
+					tc.mutate(hw)
+				}
+			}
+			seedHoveringPen(hw, 31)
+			if r, ok := hw.handoffNCPointer(31, time.Time{}); !ok || r != 0 {
+				t.Fatalf("handoffNCPointer(%s) = (%d, %v), want (0, true)", tc.name, r, ok)
+			}
+		})
+	}
+
+	// prepareSystemMenu cancels active pointers and aborts when the callback hides or blocks the window.
+	for _, tc := range []struct {
+		name   string
+		mutate func(*window)
+		want   bool
+	}{
+		{name: "staysOpen", mutate: func(*window) {}, want: true},
+		{name: "hides", mutate: func(w *window) { w.hidden = true }, want: false},
+		{name: "blocks", mutate: func(w *window) { w.modalBlocked = true }, want: false},
+	} {
+		t.Run("prepareSystemMenu_"+tc.name, func(t *testing.T) {
+			mp := &win32PointerSpyHandler{}
+			mw := &window{p: p, h: mp, ready: true}
+			mp.onPointer = func(e platform.PointerEvent) {
+				if e.Phase == platform.PointerCancel {
+					tc.mutate(mw)
+				}
+			}
+			seedActiveTouch(mw, 32)
+			canShow := func() bool { return !mw.closed && !mw.hidden && !mw.modalBlocked }
+			if got := mw.prepareSystemMenu(canShow); got != tc.want {
+				t.Fatalf("prepareSystemMenu(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+			if len(mp.pointers) != 2 || mp.pointers[0].Phase != platform.PointerCancel || mp.pointers[1].Phase != platform.PointerLeave {
+				t.Fatalf("prepareSystemMenu(%s) events = %+v", tc.name, mp.pointers)
+			}
+		})
+	}
+}
+
+func TestWin32GetPointerTypeFailureCancelsTrackedOnly(t *testing.T) {
+	if !probePointerAPIs() {
+		t.Skip("WM_POINTER APIs unavailable")
+	}
+	p := &plat{windows: make(map[uintptr]*window)}
+	h := &win32PointerSpyHandler{}
+	w := &window{p: p, h: h, ready: true}
+	const bogusOSID uint32 = 0xffff
+	if res, ok := w.handlePointerMessage(wmPointerUpdate, uintptr(bogusOSID), 0); ok || res != 0 {
+		t.Fatalf("inactive bogus osID = (%d, %v), want (0, false)", res, ok)
+	}
+	seedActiveTouch(w, bogusOSID)
+	if res, ok := w.handlePointerMessage(wmPointerUpdate, uintptr(bogusOSID), 0); !ok || res != 0 {
+		t.Fatalf("active bogus osID = (%d, %v), want (0, true)", res, ok)
+	}
+	if len(h.pointers) != 2 || h.pointers[0].Phase != platform.PointerCancel ||
+		h.pointers[1].Phase != platform.PointerLeave || w.pointers.hasActive(bogusOSID) {
+		t.Fatalf("unexpected GetPointerType failure events: %+v active=%v", h.pointers, w.pointers.hasActive(bogusOSID))
+	}
 }

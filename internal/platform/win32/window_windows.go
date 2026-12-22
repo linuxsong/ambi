@@ -1031,10 +1031,13 @@ func (w *window) handleActivate(wParam, lParam uintptr) bool {
 			w.panel.noteDeactivating(lParam)
 		}
 	}
-	if !active {
+	if !active && len(w.pointers.entries) > 0 {
 		w.cancelAllPointers(false)
 		if w.closed {
 			return false
+		}
+		if w.hwnd != 0 && call(procGetActiveWindow) == w.hwnd {
+			return true
 		}
 	}
 	w.webActivation(active)

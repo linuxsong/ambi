@@ -87,8 +87,9 @@ func (w *window) handlePointerMessage(m uint32, wParam, _ uintptr) (uintptr, boo
 	}
 	var pt uint32
 	if call(procGetPointerType, uintptr(osID), uintptr(unsafe.Pointer(&pt))) == 0 {
-		if m == wmPointerLeave {
-			return w.handlePointerCaptureChanged(osID)
+		if w.pointers.hasActive(osID) {
+			w.cancelPointerByOSID(osID, postedTime())
+			return 0, true
 		}
 		return 0, false
 	}
@@ -121,14 +122,20 @@ func (w *window) handlePointerMessage(m uint32, wParam, _ uintptr) (uintptr, boo
 func (w *window) handleTouchPointerMessage(m, osID, msgTime uint32, mods platform.Modifiers, at time.Time) (uintptr, bool) {
 	var info pointerTouchInfo
 	if call(procGetPointerTouchInfo, uintptr(osID), uintptr(unsafe.Pointer(&info))) == 0 {
-		w.cancelPointerByOSID(osID, at)
+		w.cancelPointerByOSIDWithMods(osID, mods, at)
 		return 0, true
 	}
 	pi := &info.pointerInfo
+	clientPt := w.clientPoint(pi.ptPixelLocation)
+	dpi := w.dpi
+	scale := scaleForDPI(dpi)
 	if m == wmPointerDown && !w.preparePointerDownTransition(osID, platform.PointerTouch, pi.pointerFlags, mods, at) {
 		return 0, true
 	}
-	in := w.pointerInput(m, pi.ptPixelLocation, msgTime, mods, at, m == wmPointerDown)
+	in := win32PointerInput{msg: m, clientPt: clientPt, scale: scale, mods: mods, msgTime: msgTime, at: at}
+	if m == wmPointerDown {
+		fillPointerClickMetrics(&in, dpi)
+	}
 	batch := w.pointers.handleTouch(&info, in)
 	w.dispatchPointerBatch(&batch)
 	return 0, true
@@ -137,25 +144,30 @@ func (w *window) handleTouchPointerMessage(m, osID, msgTime uint32, mods platfor
 func (w *window) handlePenPointerMessage(m, osID, msgTime uint32, mods platform.Modifiers, at time.Time) (uintptr, bool) {
 	var info pointerPenInfo
 	if call(procGetPointerPenInfo, uintptr(osID), uintptr(unsafe.Pointer(&info))) == 0 {
-		w.cancelPointerByOSID(osID, at)
+		w.cancelPointerByOSIDWithMods(osID, mods, at)
 		return 0, true
 	}
 	pi := &info.pointerInfo
-	if w.ncCapture && !w.pointers.hasActiveContact(osID) && m == wmPointerUpdate && pi.pointerFlags&pointerFlagInContact != 0 {
+	clientPt := w.clientPoint(pi.ptPixelLocation)
+	dpi := w.dpi
+	scale := scaleForDPI(dpi)
+	if w.ncCapture && !w.pointers.hasActiveContact(osID) && m == wmPointerUpdate && penWantsContact(pi.pointerFlags, info.penFlags) {
 		return w.handoffNCPointer(osID, at)
 	}
 	if !w.preparePenTransition(m, osID, pi.pointerFlags, mods, at) {
 		return 0, true
 	}
-	needMetrics := m == wmPointerDown || (m == wmPointerUpdate && w.pointers.penUpdateNeedsClickMetrics(osID, pi.pointerFlags, info.penFlags))
-	in := w.pointerInput(m, pi.ptPixelLocation, msgTime, mods, at, needMetrics)
+	in := win32PointerInput{msg: m, clientPt: clientPt, scale: scale, mods: mods, msgTime: msgTime, at: at}
+	if m == wmPointerDown || (m == wmPointerUpdate && w.pointers.penUpdateNeedsClickMetrics(osID, pi.pointerFlags, info.penFlags)) {
+		fillPointerClickMetrics(&in, dpi)
+	}
 	w.dispatchPenSteps(osID, &info, in)
 	return 0, true
 }
 
 func (w *window) preparePointerDownTransition(osID uint32, expectedType platform.PointerType, flags uint32, mods platform.Modifiers, at time.Time) bool {
 	if flags&pointerFlagCanceled != 0 {
-		w.cancelPointerByOSID(osID, at)
+		w.cancelPointerByOSIDWithMods(osID, mods, at)
 		return false
 	}
 	if !w.preparePointerDown() {
@@ -208,26 +220,19 @@ func (w *window) retireConflictingPointer(osID uint32, expectedType platform.Poi
 	w.dispatchPointerBatch(&batch)
 }
 
-func (w *window) pointerInput(m uint32, screenPt point, msgTime uint32, mods platform.Modifiers, at time.Time, needClickMetrics bool) win32PointerInput {
-	in := win32PointerInput{
-		msg:      m,
-		clientPt: w.clientPoint(screenPt),
-		scale:    w.scale(),
-		mods:     mods,
-		msgTime:  msgTime,
-		at:       at,
-	}
-	if needClickMetrics {
-		in.doubleClickMS = uint32(call(procGetDoubleClickTime))
-		in.slopX = systemMetric(smCXDoubleClk, w.dpi)
-		in.slopY = systemMetric(smCYDoubleClk, w.dpi)
-	}
-	return in
+func fillPointerClickMetrics(in *win32PointerInput, dpi uint32) {
+	in.doubleClickMS = uint32(call(procGetDoubleClickTime))
+	in.slopX = systemMetric(smCXDoubleClk, dpi)
+	in.slopY = systemMetric(smCYDoubleClk, dpi)
+}
+
+func (w *window) cancelPointerByOSIDWithMods(osID uint32, mods platform.Modifiers, at time.Time) {
+	batch := w.pointers.cancelByOSID(osID, mods, at)
+	w.dispatchPointerBatch(&batch)
 }
 
 func (w *window) cancelPointerByOSID(osID uint32, at time.Time) {
-	batch := w.pointers.cancelByOSID(osID, w.mods(), at)
-	w.dispatchPointerBatch(&batch)
+	w.cancelPointerByOSIDWithMods(osID, w.mods(), at)
 }
 
 func (w *window) dispatchPenSteps(osID uint32, info *pointerPenInfo, in win32PointerInput) {

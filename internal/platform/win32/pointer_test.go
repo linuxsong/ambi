@@ -293,6 +293,12 @@ func TestWin32TouchSingleFingerMultiClickAndDwTimeFallback(t *testing.T) {
 			t.Fatalf("tap %d up = %+v", i+1, bu)
 		}
 	}
+	// With dwTime == 0, a msgTime gap exceeding doubleClickMS (1300 -> 2000) resets Clicks to 1.
+	late := testTouchInfo(19, pointerFlagInContact, 0, touchMaskNone, 0, 9999, 9999, rect{})
+	bd := s.handleTouch(&late, in(wmPointerDown, 2000, point{x: 52, y: 60}))
+	if bd.n != 1 || bd.events[0].Clicks != 1 {
+		t.Fatalf("late fallback tap clicks = %d, want 1 (%+v)", bd.events[0].Clicks, bd)
+	}
 }
 
 func TestWin32TouchDuplicateOSIDDownRetiresOldThenStartsFresh(t *testing.T) {

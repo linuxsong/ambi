@@ -639,7 +639,7 @@ func (s *win32PointerState) penUpdateStep(
 		return res
 	}
 	newButtons := penButtonsFromFlags(pi.pointerFlags, penFlags)
-	wantsContact := pi.pointerFlags&pointerFlagInContact != 0 || newButtons != 0
+	wantsContact := penWantsContact(pi.pointerFlags, penFlags)
 
 	// Never synthesize PointerDown from a WM_POINTERUPDATE without a prior Down.
 	if idx < 0 || !s.entries[idx].isContact() {
@@ -851,6 +851,10 @@ func penButtonsFromFlags(flags, penFlags uint32) platform.PointerButtons {
 		buttons = platform.PointerButtonsPrimary
 	}
 	return buttons
+}
+
+func penWantsContact(flags, penFlags uint32) bool {
+	return flags&pointerFlagInContact != 0 || penButtonsFromFlags(flags, penFlags) != 0
 }
 
 func pickPenDownButton(change int32, buttons platform.PointerButtons) platform.PointerButton {

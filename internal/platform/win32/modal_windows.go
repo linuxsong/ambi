@@ -165,8 +165,14 @@ func (w *window) SetModalBlocked(blocked bool) {
 		return
 	}
 	w.modalBlocked = blocked
-	if blocked && w.p != nil && w.p.menuWindow == w {
-		call(procEndMenu)
+	if blocked {
+		w.cancelAllPointers(false)
+		if !w.isLiveRegular() || !w.modalBlocked {
+			return
+		}
+		if w.p != nil && w.p.menuWindow == w {
+			call(procEndMenu)
+		}
 	}
 	w.syncModalEnabled()
 }

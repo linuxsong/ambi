@@ -80,6 +80,7 @@ type window struct {
 	tracking          bool // TrackMouseEvent(TME_LEAVE) is armed
 	trackingNonClient bool // likewise for TME_NONCLIENT
 	mouseCapture
+	pointers win32PointerState
 
 	// Keyboard state.
 	altGr       bool              // AltGr is held (see key)
@@ -636,29 +637,44 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 			}
 		}
 	case wmMouseMove:
+		if res, ok := w.suppressMouseMessage(m); ok {
+			return res
+		}
 		w.mouseMove(lParamPoint(lParam), false)
 		return 0
 	case wmMouseLeave:
 		w.mouseLeave(false)
 		return 0
 	case wmLButtonDown, wmRButtonDown, wmMButtonDown:
+		if res, ok := w.suppressMouseMessage(m); ok {
+			return res
+		}
 		w.altTap = false
 		if b, ok := win32PointerButton(m, wParam); ok {
 			w.buttonDown(b, lParamPoint(lParam))
 		}
 		return 0
 	case wmLButtonUp, wmRButtonUp, wmMButtonUp:
+		if res, ok := w.suppressMouseMessage(m); ok {
+			return res
+		}
 		if b, ok := win32PointerButton(m, wParam); ok {
 			w.buttonUp(b, lParamPoint(lParam))
 		}
 		return 0
 	case wmXButtonDown:
+		if res, ok := w.suppressMouseMessage(m); ok {
+			return res
+		}
 		w.altTap = false
 		if b, ok := win32PointerButton(m, wParam); ok {
 			w.buttonDown(b, lParamPoint(lParam))
 			return 1
 		}
 	case wmXButtonUp:
+		if res, ok := w.suppressMouseMessage(m); ok {
+			return res
+		}
 		if b, ok := win32PointerButton(m, wParam); ok {
 			w.buttonUp(b, lParamPoint(lParam))
 			return 1
@@ -712,6 +728,10 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 		if w.dm.ready {
 			w.handleDMPointerHitTest(wParam)
 			return 0
+		}
+	case wmPointerEnter, wmPointerLeave, wmPointerDown, wmPointerUpdate, wmPointerUp, wmPointerCaptureChanged:
+		if res, ok := w.handlePointerMessage(m, wParam, lParam); ok {
+			return res
 		}
 	case wmKeyDown, wmSysKeyDown, wmKeyUp, wmSysKeyUp:
 		return w.key(m, wParam, lParam)
@@ -1448,6 +1468,10 @@ func (w *window) Hide() {
 	if w.geomPhase.isPending() {
 		w.geomPhase = win32PhaseIdle
 	}
+	w.cancelAllPointers(false)
+	if w.closed || w.hidden {
+		return
+	}
 	w.leaveExternalDrag()
 	if w.geomPhase.isFullScreen() {
 		w.exitFullScreen(false)
@@ -1481,6 +1505,7 @@ func (w *window) retire() {
 	w.refreshPlacement()
 	w.reportedState = w.currentState()
 	w.closed = true
+	w.cancelAllPointers(true)
 	w.leaveExternalDragOnClose()
 	if w.geomPhase.fullScreenStyleActive() && w.menu != 0 {
 		call(procDestroyMenu, w.menu)

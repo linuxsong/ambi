@@ -61,9 +61,13 @@ var (
 	procGetGUIThreadInfo              = user32.NewProc("GetGUIThreadInfo")
 	procGetKeyState                   = user32.NewProc("GetKeyState")
 	procGetKeyboardLayout             = user32.NewProc("GetKeyboardLayout")
+	procGetMessageExtraInfo           = user32.NewProc("GetMessageExtraInfo")
 	procGetMessageTime                = user32.NewProc("GetMessageTime")
 	procGetMessageW                   = user32.NewProc("GetMessageW")
 	procGetMonitorInfoW               = user32.NewProc("GetMonitorInfoW")
+	procGetPointerInfo                = user32.NewProc("GetPointerInfo")
+	procGetPointerPenInfo             = user32.NewProc("GetPointerPenInfo")
+	procGetPointerTouchInfo           = user32.NewProc("GetPointerTouchInfo")
 	procGetPointerType                = user32.NewProc("GetPointerType")
 	procGetSystemMenu                 = user32.NewProc("GetSystemMenu")
 	procGetSysColor                   = user32.NewProc("GetSysColor")
@@ -378,7 +382,6 @@ const (
 	spiSetWorkArea                = 0x002f
 	spiSetClientAreaAnimation     = 0x1043
 	msgfltAllow                   = 1
-	ptTouchpad                    = 5 // POINTER_INPUT_TYPE::PT_TOUCHPAD
 )
 
 // Window styles and ShowWindow/SetWindowPos arguments.

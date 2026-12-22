@@ -22,6 +22,14 @@ const (
 	axClassPlain axClassKind = iota
 	axClassElement
 	axClassSlider
+	axClassSliderValue
+	axClassSelectable
+	axClassExpandable
+	axClassDisclosable
+	axClassSelectableExpand
+	axClassSelectableDisclose
+	axClassValue
+	axClassExpandableValue
 	axClassTextField
 	axClassEditableText
 )
@@ -40,8 +48,24 @@ func (k axClassKind) objcClass() objc.ID {
 		return objc.ID(clsAXEditableText)
 	case axClassTextField:
 		return objc.ID(clsAXTextField)
+	case axClassSliderValue:
+		return objc.ID(clsAXSliderValue)
 	case axClassSlider:
 		return objc.ID(clsAXSlider)
+	case axClassSelectableExpand:
+		return objc.ID(clsAXSelectableExpand)
+	case axClassSelectableDisclose:
+		return objc.ID(clsAXSelectableDisclose)
+	case axClassExpandableValue:
+		return objc.ID(clsAXExpandableValue)
+	case axClassSelectable:
+		return objc.ID(clsAXSelectable)
+	case axClassExpandable:
+		return objc.ID(clsAXExpandable)
+	case axClassDisclosable:
+		return objc.ID(clsAXDisclosable)
+	case axClassValue:
+		return objc.ID(clsAXValue)
 	case axClassElement:
 		return objc.ID(clsAXElement)
 	default:
@@ -444,36 +468,89 @@ type axNodeSpec struct {
 	ranged        bool
 	press, toggle bool
 	focus, adjust bool
+	highlightable bool
+	hasSelect     bool
+	hasDeselect   bool
+	hasSetValue   bool
 	classKind     axClassKind
 	collection    axCollection
 	ext           axExtAttrs
+}
+
+func isTextInputRole(role string) bool {
+	return role == "textfield" || role == "searchbox"
 }
 
 func (s axNodeSpec) needsRegistry() bool {
 	return s.classKind.isActionable() || s.ext.hasAny()
 }
 
+type axClassFlags struct {
+	baseActionable bool
+	text           bool
+	editable       bool
+	adjust         bool
+	selectable     bool
+	expandable     bool
+	disclosed      bool
+	setValue       bool
+}
+
+func resolveAXClassKind(f axClassFlags) axClassKind {
+	switch {
+	case f.editable:
+		return axClassEditableText
+	case f.text:
+		return axClassTextField
+	case f.adjust && f.setValue:
+		return axClassSliderValue
+	case f.adjust:
+		return axClassSlider
+	case f.expandable && f.setValue && !f.disclosed:
+		return axClassExpandableValue
+	case f.selectable && f.disclosed:
+		return axClassSelectableDisclose
+	case f.selectable && f.expandable:
+		return axClassSelectableExpand
+	case f.disclosed:
+		return axClassDisclosable
+	case f.expandable:
+		return axClassExpandable
+	case f.setValue:
+		return axClassValue
+	case f.selectable:
+		return axClassSelectable
+	case f.baseActionable:
+		return axClassElement
+	default:
+		return axClassPlain
+	}
+}
+
 func resolveAXSpec(n *platform.AXNode, ctx axCollectionCtx) axNodeSpec {
 	press, toggle, focus := hasAction(n, "press"), hasAction(n, "toggle"), hasAction(n, "focus")
 	adjust := hasAction(n, "increment") || hasAction(n, "decrement")
-	actionable := press || toggle || focus || adjust
-	text := (n.Role == "textfield" || n.Role == "searchbox") && !n.Secure && actionable && !adjust
+	hasSelect, hasDeselect := hasAction(n, "select"), hasAction(n, "deselect")
+	selectable := n.HighlightableSuggestion || hasSelect || hasDeselect
+	expandable := n.Expanded != nil && (hasAction(n, "expand") || hasAction(n, "collapse"))
+	baseActionable := press || toggle || focus || adjust
+	isTextRole := isTextInputRole(n.Role)
+	text := isTextRole && !n.Secure && baseActionable && !adjust
 	editable := text && hasAction(n, "set_value")
-
-	classKind := axClassPlain
-	switch {
-	case editable:
-		classKind = axClassEditableText
-	case text:
-		classKind = axClassTextField
-	case adjust:
-		classKind = axClassSlider
-	case actionable:
-		classKind = axClassElement
-	}
+	setValue := !isTextRole && !n.Secure && hasAction(n, "set_value")
 
 	staticDocList := isStaticDocList(n)
 	role, subrole := resolveAXRole(n, ctx, staticDocList)
+	classKind := resolveAXClassKind(axClassFlags{
+		baseActionable: baseActionable,
+		text:           text,
+		editable:       editable,
+		adjust:         adjust,
+		selectable:     selectable,
+		expandable:     expandable,
+		disclosed:      expandable && subrole == "AXOutlineRow",
+		setValue:       setValue,
+	})
 	title, desc, value := resolveAXNameAndValue(n)
 	valueText := n.ValueText
 	if n.Secure {
@@ -493,6 +570,10 @@ func resolveAXSpec(n *platform.AXNode, ctx axCollectionCtx) axNodeSpec {
 		toggle:        toggle,
 		focus:         focus,
 		adjust:        adjust,
+		highlightable: n.HighlightableSuggestion,
+		hasSelect:     hasSelect,
+		hasDeselect:   hasDeselect,
+		hasSetValue:   setValue,
 		classKind:     classKind,
 		collection:    axCollectionOf(n, staticDocList),
 		ext:           axExtAttrsOf(n),
@@ -654,7 +735,7 @@ func createAXElement(w *window, n *platform.AXNode, spec axNodeSpec) objc.ID {
 	return el
 }
 
-func syncAXElementAttrs(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec, prev axInfo, existed bool, info *axInfo, contentH float64) {
+func syncAXElementAttrs(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec, ctx axCollectionCtx, prev axInfo, existed bool, info *axInfo, contentH float64) {
 	send(el, "setAccessibilityParent:", info.parent)
 	if (!existed && spec.title != "") || (existed && prev.title != spec.title) {
 		send(el, "setAccessibilityTitle:", nsNullableString(spec.title))
@@ -692,9 +773,9 @@ func syncAXElementAttrs(w *window, el objc.ID, n *platform.AXNode, spec axNodeSp
 	if existed {
 		was = prev.collection
 	}
-	syncAXCollectionAttrs(el, n, spec.subrole, info.collection, was)
+	syncAXCollectionAttrs(el, n, spec.subrole, ctx, info.tablePos, info.collection, was)
 	send(el, "setAccessibilityEnabled:", !n.Disabled)
-	send(el, "setAccessibilitySelected:", n.Selected)
+	msgSuperSetBool(&objcSuper{receiver: el, class: clsAXBase}, sel("setAccessibilitySelected:"), n.Selected)
 	send(el, "setAccessibilityFrame:", w.screenRect(info.x, info.y, info.w, info.h, contentH))
 }
 
@@ -717,14 +798,10 @@ func setAXElementFocused(info *axInfo, focused bool) {
 	send(info.el, "setAccessibilityFocused:", focused)
 }
 
-func setAXElementValue(el objc.ID, isText bool, v objc.ID) {
-	if isText {
-		// AmbiPlatformAXEditableTextField's setter is an assistive
-		// technology's edit.
-		msgSuperID(&objcSuper{receiver: el, class: clsAXTextField}, sel("setAccessibilityValue:"), v)
-		return
-	}
-	send(el, "setAccessibilityValue:", v)
+func setAXElementValue(el objc.ID, _ bool, v objc.ID) {
+	// Bypass writable subclass setters so publishing never fabricates external
+	// accessibility actions.
+	msgSuperID(&objcSuper{receiver: el, class: clsAXBase}, sel("setAccessibilityValue:"), v)
 }
 
 func syncAXElementValue(el objc.ID, n *platform.AXNode, spec axNodeSpec, prev axInfo, existed bool) {
@@ -780,7 +857,7 @@ func isCheckableAXRole(role string) bool {
 	}
 }
 
-func syncAXCollectionAttrs(el objc.ID, n *platform.AXNode, subrole string, cur, was axCollection) {
+func syncAXCollectionAttrs(el objc.ID, n *platform.AXNode, subrole string, ctx axCollectionCtx, tablePos axTablePos, cur, was axCollection) {
 	if cur == was {
 		return
 	}
@@ -790,21 +867,23 @@ func syncAXCollectionAttrs(el objc.ID, n *platform.AXNode, subrole string, cur, 
 		send(el, "setAccessibilityDisclosureLevel:", int64(max(cur.level-1, 0)))
 	}
 	if cur.expanded != was.expanded {
+		sup := &objcSuper{receiver: el, class: clsAXBase}
 		if subrole == "AXOutlineRow" {
-			send(el, "setAccessibilityDisclosed:", cur.expanded == 2)
+			msgSuperSetBool(sup, sel("setAccessibilityDisclosed:"), cur.expanded == 2)
 		} else {
-			send(el, "setAccessibilityExpanded:", cur.expanded == 2)
+			msgSuperSetBool(sup, sel("setAccessibilityExpanded:"), cur.expanded == 2)
 		}
 	}
-	if cur.index != was.index {
+	tableRow := n.Role == "row" && ctx != axCtxNone && tablePos.hasRow
+	if !tableRow && cur.index != was.index {
 		send(el, "setAccessibilityIndex:", int64(max(cur.index-1, 0)))
 	}
-	if cur.count != was.count {
+	if !isTableContainerRole(n.Role) && cur.count != was.count {
 		send(el, "setAccessibilityRowCount:", int64(max(cur.count-1, 0)))
 	}
 }
 
-func syncAXRegistry(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec, existed bool, wasRegistered bool) bool {
+func syncAXRegistry(w *window, key axKey, el objc.ID, n *platform.AXNode, spec axNodeSpec, existed bool, wasRegistered bool) bool {
 	if !spec.needsRegistry() {
 		if existed && wasRegistered {
 			axRegistry.Lock()
@@ -812,6 +891,21 @@ func syncAXRegistry(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec, 
 			axRegistry.Unlock()
 		}
 		return false
+	}
+	var actions []string
+	if len(n.Actions) > 0 {
+		actions = slices.Clone(n.Actions)
+	}
+	fp := axActionTarget{
+		key:           key,
+		el:            el,
+		id:            n.ID,
+		role:          n.Role,
+		editable:      n.Editable,
+		secure:        n.Secure,
+		multiline:     n.Multiline,
+		highlightable: n.HighlightableSuggestion,
+		actions:       actions,
 	}
 	axRegistry.Lock()
 	// Preserve the resolved focus flag on existing records so off-main readers
@@ -821,18 +915,25 @@ func syncAXRegistry(w *window, el objc.ID, n *platform.AXNode, spec axNodeSpec, 
 		focused = prevRec.focused
 	}
 	axRegistry.m[el] = axRecord{
-		win:      w,
-		id:       n.ID,
-		press:    spec.press,
-		toggle:   spec.toggle,
-		focus:    spec.focus,
-		adjust:   spec.adjust,
-		disabled: n.Disabled,
-		focused:  focused,
-		text:     spec.classKind.hasText(),
-		editable: spec.classKind.isEditable(),
-		value:    spec.value,
-		ext:      spec.ext,
+		win:           w,
+		id:            n.ID,
+		target:        fp,
+		press:         spec.press,
+		toggle:        spec.toggle,
+		focus:         spec.focus,
+		adjust:        spec.adjust,
+		highlightable: spec.highlightable,
+		hasSelect:     spec.hasSelect,
+		hasDeselect:   spec.hasDeselect,
+		hasSetValue:   spec.hasSetValue,
+		disabled:      n.Disabled,
+		focused:       focused,
+		selected:      n.Selected,
+		expanded:      spec.collection.expanded,
+		text:          spec.classKind.hasText(),
+		editable:      spec.classKind.isEditable(),
+		value:         spec.value,
+		ext:           spec.ext,
 	}
 	axRegistry.Unlock()
 	return true
@@ -851,18 +952,27 @@ func syncAXTabGroupTabs(el objc.ID, n *platform.AXNode, children []*platform.AXN
 	send(el, "setAccessibilityTabs:", tabs)
 }
 
-func syncAXSelectedChildren(el objc.ID, n *platform.AXNode, children []*platform.AXNode, kids []axKid, prevSelected bool) bool {
-	if n.Role != "list" && n.Role != "listbox" && n.Role != "tree" && n.Role != "scrollarea" && !(n.GridView && n.Role == "grid") && !prevSelected {
-		return false
+func syncAXSelectedChildren(el objc.ID, n *platform.AXNode, children []*platform.AXNode, kids []axKid, prevSelected []axKey, existed bool, pub *axPublish) []axKey {
+	if n.Role != "list" && n.Role != "listbox" && n.Role != "tree" && n.Role != "scrollarea" && !(n.GridView && n.Role == "grid") && len(prevSelected) == 0 {
+		return nil
 	}
 	selected := send(class("NSMutableArray"), "array")
+	var keys []axKey
 	for i, c := range children {
 		if k := kids[i]; c != nil && c.Selected && c.ID != "" && k.el != 0 && !k.standIn {
 			send(selected, "addObject:", k.el)
+			keys = append(keys, k.key)
 		}
 	}
 	send(el, "setAccessibilitySelectedChildren:", selected)
-	return send(selected, "count") != 0
+	if existed && !slices.Equal(prevSelected, keys) {
+		note := "AXSelectedChildrenChanged"
+		if n.Role == "tree" {
+			note = "AXSelectedRowsChanged"
+		}
+		pub.notes = append(pub.notes, axNote{el, note})
+	}
+	return keys
 }
 
 func isActiveLiveRegion(live string) bool {
@@ -890,6 +1000,14 @@ func collectAXNotes(pub *axPublish, el objc.ID, existed bool, prev axInfo, spec 
 	if prev.ext.busy != spec.ext.busy {
 		pub.notes = append(pub.notes, axNote{el, "AXElementBusyChanged"})
 	}
+	if spec.subrole == "AXOutlineRow" && prev.collection.expanded != 0 && spec.collection.expanded != 0 &&
+		prev.collection.expanded != spec.collection.expanded {
+		if spec.collection.expanded == 2 {
+			pub.notes = append(pub.notes, axNote{el, "AXRowExpanded"})
+		} else {
+			pub.notes = append(pub.notes, axNote{el, "AXRowCollapsed"})
+		}
+	}
 	if liveNow && liveBefore && (valueChanged || prev.ext.live != spec.ext.live || subtreeChanged) {
 		pub.notes = append(pub.notes, axNote{el, "AXLiveRegionChanged"})
 	}
@@ -906,6 +1024,9 @@ func axElementChildren(n *platform.AXNode) []*platform.AXNode {
 	}
 	var cells []*platform.AXNode
 	for _, row := range n.Children {
+		if row == nil {
+			continue
+		}
 		if row.Role == "row" {
 			cells = append(cells, row.Children...)
 		} else {

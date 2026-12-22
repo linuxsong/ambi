@@ -70,7 +70,15 @@ func checkAXElements(t *testing.T, w *window, root *platform.AXNode) {
 			if got := send(el, "accessibilityParent"); got != parent {
 				t.Errorf("%v: parent %#x, want %#x", key, got, parent)
 			}
-			want := walk(n.Children, key, el)
+			kids := n.Children
+			if isTableContainerRole(n.Role) {
+				plan := buildAXTablePlan(n, 0, 0, axClip{})
+				kids = make([]*platform.AXNode, len(plan.children))
+				for j, tc := range plan.children {
+					kids[j] = tc.node
+				}
+			}
+			want := walk(kids, key, el)
 			if got := axArray(send(el, "accessibilityChildren")); !slices.Equal(got, want) {
 				t.Errorf("%v: children %v, want %v", key, got, want)
 			}
@@ -778,6 +786,17 @@ func TestGUIGridViewAccessibility(t *testing.T) {
 			w.ax.focusKey.id != a.ID || !sendBool(cells[1], "accessibilityPerformPress") {
 			t.Error("initial selected/focused cell or default action mismatch")
 		}
+	})
+	onMain(t, func() {})
+	rec.get(func() {
+		if !slices.Contains(rec.axActions, b.ID+":press") {
+			t.Errorf("gridcell AXPress delivered %v", rec.axActions)
+		}
+		rec.axActions = nil
+	})
+	onMain(t, func() {
+		grid := w.ax.nodes[axKey{id: "photos"}].el
+		cells := axArray(send(grid, "accessibilityChildren"))
 		save := axArray(send(cells[1], "accessibilityChildren"))
 		if len(save) != 1 || goString(send(save[0], "accessibilityTitle")) != "Save" {
 			t.Errorf("nested cell controls %v", save)
@@ -793,6 +812,11 @@ func TestGUIGridViewAccessibility(t *testing.T) {
 			w.ax.focusKey.id != b.ID || sendBool(cells[0], "isAccessibilityFocused") || !sendBool(cells[1], "isAccessibilityFocused") {
 			t.Error("resized grid lost cell identities, selection or focus")
 		}
+		// Queue a press on cell B and scroll it out before the queue drains;
+		// deferred TOCTOU revalidation must discard the stale action.
+		if !sendBool(cells[1], "accessibilityPerformPress") {
+			t.Error("cell B press rejected before scroll-out")
+		}
 		// The focused model item was scrolled out of the published range.
 		publish(true, row(&nextA))
 		if !slices.Equal(axArray(send(grid, "accessibilityChildren")), cells[:1]) ||
@@ -802,8 +826,8 @@ func TestGUIGridViewAccessibility(t *testing.T) {
 	})
 	onMain(t, func() {})
 	rec.get(func() {
-		if !slices.Contains(rec.axActions, b.ID+":press") {
-			t.Errorf("gridcell AXPress delivered %v", rec.axActions)
+		if len(rec.axActions) != 0 {
+			t.Errorf("stale scrolled-out gridcell AXPress delivered %v", rec.axActions)
 		}
 	})
 }

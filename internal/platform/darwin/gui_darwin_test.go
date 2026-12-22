@@ -1546,8 +1546,15 @@ func TestGUIAccessibilitySlider(t *testing.T) {
 		after := axArray(send(w.view, "accessibilityChildren"))
 		sameElement = after[0] == kids[0]
 		second = read(after[0])
-
-		disabled := changed
+	})
+	waitFor(t, "AX actions", 2*time.Second, func() (ok bool) {
+		rec.get(func() { ok = len(rec.axActions) >= 2 })
+		return
+	})
+	onMain(t, func() {
+		disabled := *slider
+		low2 := 1.0
+		disabled.Value, disabled.Min, disabled.Max = "4", &low2, nil
 		disabled.Disabled = true
 		w.SetAccessibility(&platform.AXNode{ID: "root", Role: "window", Children: []*platform.AXNode{&disabled, button}})
 		disabledStep = sendBool(axArray(send(w.view, "accessibilityChildren"))[0], "accessibilityPerformIncrement")
@@ -1561,10 +1568,6 @@ func TestGUIAccessibilitySlider(t *testing.T) {
 	if !incremented || !decremented || buttonSteps || disabledStep {
 		t.Errorf("increment %v, decrement %v, button steps %v, disabled step %v", incremented, decremented, buttonSteps, disabledStep)
 	}
-	waitFor(t, "AX actions", 2*time.Second, func() (ok bool) {
-		rec.get(func() { ok = len(rec.axActions) >= 2 })
-		return
-	})
 	rec.get(func() {
 		if got := strings.Join(rec.axActions, ","); got != "volume:increment,volume:decrement" {
 			t.Errorf("AX actions = %v", got)

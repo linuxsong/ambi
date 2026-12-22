@@ -18,22 +18,30 @@ var (
 	classesOnce sync.Once
 	classesErr  error
 
-	clsView               objc.Class // AmbiPlatformView : NSView
-	clsWindowDelegate     objc.Class // AmbiPlatformWindowDelegate : NSObject
-	clsAppDelegate        objc.Class // AmbiPlatformAppDelegate : NSObject
-	clsMenuTarget         objc.Class // AmbiPlatformMenuTarget : NSObject
-	clsTrayTarget         objc.Class // AmbiPlatformTrayTarget : NSObject
-	clsTrayPanel          objc.Class // AmbiPlatformPanel : NSPanel
-	clsAXBase             objc.Class // AmbiPlatformAXBase : NSAccessibilityElement
-	clsAXElement          objc.Class // AmbiPlatformAXElement : AmbiPlatformAXBase
-	clsAXSlider           objc.Class // AmbiPlatformAXSlider : AmbiPlatformAXElement
-	clsAXTextField        objc.Class // AmbiPlatformAXTextField : AmbiPlatformAXElement
-	clsAXEditableText     objc.Class // AmbiPlatformAXEditableTextField : AmbiPlatformAXTextField
-	clsPasteboardOwner    objc.Class // AmbiPlatformPasteboardOwner : NSObject
-	clsSharingDelegate    objc.Class // AmbiPlatformSharingDelegate : NSObject
-	clsMetalLayerDelegate objc.Class // AmbiMetalLayerDelegate : NSObject (thread-safe sublayer delegate)
-	metalLayerNSNull      objc.ID    // retained [NSNull null]
-	metalLayerOcclusions  sync.Map   // objc.ID -> *atomic.Uint64
+	clsView                 objc.Class // AmbiPlatformView : NSView
+	clsWindowDelegate       objc.Class // AmbiPlatformWindowDelegate : NSObject
+	clsAppDelegate          objc.Class // AmbiPlatformAppDelegate : NSObject
+	clsMenuTarget           objc.Class // AmbiPlatformMenuTarget : NSObject
+	clsTrayTarget           objc.Class // AmbiPlatformTrayTarget : NSObject
+	clsTrayPanel            objc.Class // AmbiPlatformPanel : NSPanel
+	clsAXBase               objc.Class // AmbiPlatformAXBase : NSAccessibilityElement
+	clsAXElement            objc.Class // AmbiPlatformAXElement : AmbiPlatformAXBase
+	clsAXSlider             objc.Class // AmbiPlatformAXSlider : AmbiPlatformAXElement
+	clsAXSliderValue        objc.Class // AmbiPlatformAXSliderValue : AmbiPlatformAXSlider
+	clsAXSelectable         objc.Class // AmbiPlatformAXSelectable : AmbiPlatformAXElement
+	clsAXExpandable         objc.Class // AmbiPlatformAXExpandable : AmbiPlatformAXElement
+	clsAXDisclosable        objc.Class // AmbiPlatformAXDisclosable : AmbiPlatformAXElement
+	clsAXSelectableExpand   objc.Class // AmbiPlatformAXSelectableExpandable : AmbiPlatformAXSelectable
+	clsAXSelectableDisclose objc.Class // AmbiPlatformAXSelectableDisclosable : AmbiPlatformAXSelectable
+	clsAXValue              objc.Class // AmbiPlatformAXValue : AmbiPlatformAXElement
+	clsAXExpandableValue    objc.Class // AmbiPlatformAXExpandableValue : AmbiPlatformAXExpandable
+	clsAXTextField          objc.Class // AmbiPlatformAXTextField : AmbiPlatformAXElement
+	clsAXEditableText       objc.Class // AmbiPlatformAXEditableTextField : AmbiPlatformAXTextField
+	clsPasteboardOwner      objc.Class // AmbiPlatformPasteboardOwner : NSObject
+	clsSharingDelegate      objc.Class // AmbiPlatformSharingDelegate : NSObject
+	clsMetalLayerDelegate   objc.Class // AmbiMetalLayerDelegate : NSObject (thread-safe sublayer delegate)
+	metalLayerNSNull        objc.ID    // retained [NSNull null]
+	metalLayerOcclusions    sync.Map   // objc.ID -> *atomic.Uint64
 )
 
 func registerClasses() error {
@@ -95,6 +103,32 @@ func doRegisterClasses() error {
 	clsAXSlider = reg("AmbiPlatformAXSlider", "AmbiPlatformAXElement", []objc.MethodDef{
 		{Cmd: sel("accessibilityPerformIncrement"), Fn: axPerformIncrement},
 		{Cmd: sel("accessibilityPerformDecrement"), Fn: axPerformDecrement},
+	})
+	// Non-text writable subclasses expose only the setters supported by each
+	// node so AppKit reports attribute settability accurately.
+	clsAXSliderValue = reg("AmbiPlatformAXSliderValue", "AmbiPlatformAXSlider", []objc.MethodDef{
+		{Cmd: sel("setAccessibilityValue:"), Fn: axSetValue},
+	})
+	clsAXSelectable = reg("AmbiPlatformAXSelectable", "AmbiPlatformAXElement", []objc.MethodDef{
+		{Cmd: sel("setAccessibilitySelected:"), Fn: axSetSelected},
+	})
+	clsAXExpandable = reg("AmbiPlatformAXExpandable", "AmbiPlatformAXElement", []objc.MethodDef{
+		{Cmd: sel("setAccessibilityExpanded:"), Fn: axSetExpanded},
+	})
+	clsAXDisclosable = reg("AmbiPlatformAXDisclosable", "AmbiPlatformAXElement", []objc.MethodDef{
+		{Cmd: sel("setAccessibilityDisclosed:"), Fn: axSetDisclosed},
+	})
+	clsAXSelectableExpand = reg("AmbiPlatformAXSelectableExpandable", "AmbiPlatformAXSelectable", []objc.MethodDef{
+		{Cmd: sel("setAccessibilityExpanded:"), Fn: axSetExpanded},
+	})
+	clsAXSelectableDisclose = reg("AmbiPlatformAXSelectableDisclosable", "AmbiPlatformAXSelectable", []objc.MethodDef{
+		{Cmd: sel("setAccessibilityDisclosed:"), Fn: axSetDisclosed},
+	})
+	clsAXValue = reg("AmbiPlatformAXValue", "AmbiPlatformAXElement", []objc.MethodDef{
+		{Cmd: sel("setAccessibilityValue:"), Fn: axSetValue},
+	})
+	clsAXExpandableValue = reg("AmbiPlatformAXExpandableValue", "AmbiPlatformAXExpandable", []objc.MethodDef{
+		{Cmd: sel("setAccessibilityValue:"), Fn: axSetValue},
 	})
 	// Text fields: the text attributes (axtext_darwin.go), added with the
 	// protocol's encodings like the view's NSTextInputClient methods.

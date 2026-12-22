@@ -12,8 +12,16 @@ import (
 
 type touchCallbackHandler struct {
 	*recorder
-	onPointer func(platform.PointerEvent)
-	onScroll  func(platform.ScrollEvent)
+	onPointer      func(platform.PointerEvent)
+	onScroll       func(platform.ScrollEvent)
+	onExternalDrag func(platform.ExternalDragEvent) platform.DragOperation
+}
+
+func (h *touchCallbackHandler) ExternalDrag(_ platform.Window, e platform.ExternalDragEvent) platform.DragOperation {
+	if h.onExternalDrag != nil {
+		return h.onExternalDrag(e)
+	}
+	return platform.DragNone
 }
 
 func (h *touchCallbackHandler) Pointer(e platform.PointerEvent) {
@@ -487,26 +495,46 @@ func TestTouchReentrancyAndLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("HidePanel reentrant Show skips withdrawWindow", func(t *testing.T) {
+	t.Run("HidePanel reentrant ShowAtTray then HidePanel ABA skips duplicate withdraw", func(t *testing.T) {
 		p, _, _ := newTouchTestFixture(1)
 		withdrawCalls := 0
 		p.x.withdrawWindow = func(uintptr, uint64, int32) int32 { withdrawCalls++; return 1 }
+		p.x.setWMNormalHints = func(uintptr, uint64, *xSizeHints) {}
+		p.x.changeProperty = func(uintptr, uint64, uint64, uint64, int32, int32, *byte, int32) int32 { return 1 }
+		p.x.moveResizeWindow = func(uintptr, uint64, int32, int32, uint32, uint32) int32 { return 1 }
+		p.x.mapWindow = func(uintptr, uint64) int32 { return 1 }
+		p.x.raiseWindow = func(uintptr, uint64) int32 { return 1 }
+		p.x.moveWindow = func(uintptr, uint64, int32, int32) int32 { return 1 }
+		p.x.sync = func(uintptr, int32) int32 { return 1 }
+		p.x.setInputFocus = func(uintptr, uint64, int32, uint64) int32 { return 1 }
+		p.x.getGeometry = func(uintptr, uint64, *uint64, *int32, *int32, *uint32, *uint32, *uint32, *uint32) int32 {
+			return 0
+		}
+		p.x.getWindowProperty = func(uintptr, uint64, uint64, int64, int64, int32, uint64, *uint64, *int32, *uint64, *uint64, **byte) int32 {
+			return 1
+		}
 		var r recorder
-		tp := &trayPanel{window: &window{id: 201, p: p}}
+		tp := &trayPanel{
+			window:      &window{id: 201, p: p},
+			panelWidth:  200,
+			panelHeight: 150,
+		}
 		tp.h = &touchCallbackHandler{
 			recorder: &r,
 			onPointer: func(e platform.PointerEvent) {
 				if e.Phase == platform.PointerCancel {
-					tp.hidden = false
+					tp.ShowAtTray(&platform.TrayAnchor{HasPoint: true, X: 100, Y: 100})
+					tp.HidePanel()
 				}
 			},
 		}
 		p.windows[tp.id] = tp.window
 		b := makeTouchEvent(xiTouchBegin, 10, 1, tp.id, 100, 10, 10, 0)
 		p.xi.dispatchTouch(tp.window, &b)
+		genBefore := tp.mapping.generation
 		tp.HidePanel()
-		if withdrawCalls != 0 || len(r.visibility) != 0 {
-			t.Fatalf("HidePanel reentrant show must abort withdraw: withdraw=%d visibility=%+v", withdrawCalls, r.visibility)
+		if withdrawCalls != 1 || len(r.visibility) != 2 || !r.visibility[0] || r.visibility[1] || tp.mapping.generation <= genBefore {
+			t.Fatalf("HidePanel ABA failed: withdraw=%d visibility=%+v gen=%d->%d", withdrawCalls, r.visibility, genBefore, tp.mapping.generation)
 		}
 	})
 
@@ -730,4 +758,126 @@ func TestTouchDispatchGenericCookiesAndXIDReuse(t *testing.T) {
 		t.Fatalf("Close must silently clear touch state and selected XID: pointers=%d contacts=%d selected=%v",
 			len(r.pointers)-beforeClose, len(p.xi.touch.contacts), p.xi.touch.isSelected(w.id))
 	}
+}
+
+func TestTouchCancelWindowClearsClickCounter(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		isPanel   bool
+		isClose   bool
+		trigger   func(w *window, tp *trayPanel)
+		restoreFn func(w *window, tp *trayPanel)
+	}{
+		{
+			name:    "Close",
+			isClose: true,
+			trigger: func(w *window, _ *trayPanel) { w.Close() },
+		},
+		{
+			name:      "Hide",
+			trigger:   func(w *window, _ *trayPanel) { w.Hide() },
+			restoreFn: func(w *window, _ *trayPanel) { w.hidden = false },
+		},
+		{
+			name:      "SetModalBlocked",
+			trigger:   func(w *window, _ *trayPanel) { w.SetModalBlocked(true) },
+			restoreFn: func(w *window, _ *trayPanel) { w.SetModalBlocked(false) },
+		},
+		{
+			name:      "HidePanel",
+			isPanel:   true,
+			trigger:   func(_ *window, tp *trayPanel) { tp.HidePanel() },
+			restoreFn: func(_ *window, tp *trayPanel) { tp.hidden = false },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, w, r := newTouchTestFixture(1)
+			var tp *trayPanel
+			if tc.isPanel {
+				tp = &trayPanel{window: w}
+				w.panel = tp
+			}
+			// Complete an owned tap so xi.touch.click stays armed with no active contacts.
+			begin := makeTouchEvent(xiTouchBegin, 10, 1, w.id, 100, 20, 20, 0)
+			own := makeOwnershipEvent(10, 1, w.id, 101)
+			end := makeTouchEvent(xiTouchEnd, 10, 1, w.id, 110, 20, 20, 0)
+			p.xi.dispatchTouch(w, &begin)
+			p.xi.dispatchTouchOwnership(w, &own)
+			p.xi.dispatchTouch(w, &end)
+			if len(p.xi.touch.contacts) != 0 || p.xi.touch.click.window != w || !p.xi.touch.click.counter.valid {
+				t.Fatalf("precondition failed: contacts=%d clickWindow=%v valid=%v",
+					len(p.xi.touch.contacts), p.xi.touch.click.window, p.xi.touch.click.counter.valid)
+			}
+
+			tc.trigger(w, tp)
+			if p.xi.touch.click.window != nil || p.xi.touch.click.counter.valid {
+				t.Fatalf("%s must clear touch click counter: window=%v valid=%v",
+					tc.name, p.xi.touch.click.window, p.xi.touch.click.counter.valid)
+			}
+			if tc.isClose {
+				return
+			}
+			tc.restoreFn(w, tp)
+			begin2 := makeTouchEvent(xiTouchBegin, 10, 2, w.id, 150, 20, 20, 0)
+			p.xi.dispatchTouch(w, &begin2)
+			if got := r.pointers[len(r.pointers)-1].Clicks; got != 1 {
+				t.Fatalf("expected Clicks=1 after %s, got %d", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestTouchHideLeaveExternalDragReentrancy(t *testing.T) {
+	t.Run("reentrant Activate skips endWindowGestures", func(t *testing.T) {
+		p, w, r := newTouchTestFixture(1)
+		withdrawCalls := 0
+		p.x.withdrawWindow = func(uintptr, uint64, int32) int32 { withdrawCalls++; return 1 }
+		p.x.setWMNormalHints = func(uintptr, uint64, *xSizeHints) {}
+		w.resizable = true
+		w.mapping.wmManaged = true
+		w.xdnd.active = true
+		w.h = &touchCallbackHandler{
+			recorder: r,
+			onExternalDrag: func(e platform.ExternalDragEvent) platform.DragOperation {
+				if e.Kind == platform.ExternalDragLeave {
+					w.Activate()
+				}
+				return platform.DragNone
+			},
+		}
+		b := makeTouchEvent(xiTouchBegin, 10, 1, w.id, 100, 10, 10, 0)
+		p.xi.dispatchTouch(w, &b)
+		w.Hide()
+		if w.hidden || withdrawCalls != 0 || len(p.xi.touch.contacts) != 1 || len(r.visibility) != 1 || !r.visibility[0] {
+			t.Fatalf("reentrant Activate from leaveExternalDrag failed: hidden=%v withdraw=%d contacts=%d visibility=%+v",
+				w.hidden, withdrawCalls, len(p.xi.touch.contacts), r.visibility)
+		}
+	})
+
+	t.Run("ABA Activate then Hide exits by generation mismatch", func(t *testing.T) {
+		p, w, r := newTouchTestFixture(1)
+		withdrawCalls := 0
+		p.x.withdrawWindow = func(uintptr, uint64, int32) int32 { withdrawCalls++; return 1 }
+		p.x.setWMNormalHints = func(uintptr, uint64, *xSizeHints) {}
+		w.resizable = true
+		w.mapping.wmManaged = true
+		w.xdnd.active = true
+		w.h = &touchCallbackHandler{
+			recorder: r,
+			onExternalDrag: func(e platform.ExternalDragEvent) platform.DragOperation {
+				if e.Kind == platform.ExternalDragLeave {
+					w.Activate()
+					w.Hide()
+				}
+				return platform.DragNone
+			},
+		}
+		b := makeTouchEvent(xiTouchBegin, 10, 1, w.id, 100, 10, 10, 0)
+		p.xi.dispatchTouch(w, &b)
+		w.Hide()
+		if !w.hidden || withdrawCalls != 1 || len(p.xi.touch.contacts) != 0 || len(r.visibility) != 2 || !r.visibility[0] || r.visibility[1] {
+			t.Fatalf("ABA from leaveExternalDrag failed: hidden=%v withdraw=%d contacts=%d visibility=%+v",
+				w.hidden, withdrawCalls, len(p.xi.touch.contacts), r.visibility)
+		}
+	})
 }

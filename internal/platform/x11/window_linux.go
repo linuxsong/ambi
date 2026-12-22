@@ -1348,6 +1348,7 @@ func (w *window) Hide() {
 	w.hidden = true
 	w.clearAccessibilityAnnouncements()
 	w.mapping.generation++
+	gen := w.mapping.generation
 	if awaitWithdraw {
 		w.mapping.phase = x11MapWithdrawing
 		w.mapping.withdrawDeadline = time.Now().Add(x11WithdrawTimeout)
@@ -1367,8 +1368,10 @@ func (w *window) Hide() {
 	w.pendingResize = x11PendingResize{}
 	w.normalCandidate = x11NormalCandidate{}
 	w.leaveExternalDrag()
+	if w.closed || !w.hidden || w.mapping.generation != gen || p.ffiTripped() {
+		return
+	}
 	w.resetPointerButtons()
-	gen := w.mapping.generation
 	if p.xi != nil {
 		p.xi.endWindowGestures(w)
 	}

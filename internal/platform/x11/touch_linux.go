@@ -509,6 +509,9 @@ func (xi *xInput) cancelWindowTouches(w *window) {
 	if w == nil {
 		return
 	}
+	if xi.touch.click.window == w {
+		xi.touch.click.reset()
+	}
 	var stack [inlineTouchCancelCap]xiTouchContact
 	removed := xi.touch.drainContacts(stack[:0], func(c xiTouchContact) bool {
 		return c.window == w

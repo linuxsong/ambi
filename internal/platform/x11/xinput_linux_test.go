@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"math"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 	"unsafe"
@@ -551,9 +552,12 @@ func TestXInputInitFallbacks(t *testing.T) {
 		if p.xi.touch.isSelected(42) {
 			t.Fatal("rejected touch mask must not mark window selected")
 		}
+		mouseEvents := []int{xiMotion, xiButtonPress, xiButtonRelease}
 		pinchEvents := []int{xiPinchBegin, xiPinchUpdate, xiPinchEnd}
-		if len(windowMasks) != 3 || !xiMaskHasAll(windowMasks[2], pinchEvents) || xiMaskHasAll(windowMasks[2], []int{xiTouchBegin}) {
-			t.Fatalf("XI 2.4 fallback masks = %x, expected pinch without rejected touch bits", windowMasks)
+		if len(windowMasks) != 4 ||
+			!xiMaskHasAll(windowMasks[2], mouseEvents) || xiMaskHasAll(windowMasks[2], []int{xiTouchBegin}) ||
+			!xiMaskHasAll(windowMasks[3], append(slices.Clone(mouseEvents), pinchEvents...)) || xiMaskHasAll(windowMasks[3], []int{xiTouchBegin}) {
+			t.Fatalf("XI 2.4 fallback masks = %x, expected mouse -> withTouch -> mouse -> mouse+pinch without touch", windowMasks)
 		}
 		// Verify nil return, non-positive count, and non-zero dpy without getSelectedEvents stub fail closed.
 		p.xi.api.getSelectedEvents = func(_ uintptr, _ uint64, count *int32) *xiEventMask {
@@ -585,6 +589,43 @@ func TestXInputInitFallbacks(t *testing.T) {
 		p.xi.api.getSelectedEvents = nil
 		if p.xi.touchSelectionAccepted(1, 42, nil) {
 			t.Fatal("real display without getSelectedEvents must fail closed")
+		}
+	})
+
+	t.Run("XI 2.2 server rejects touch mask resets to mouse", func(t *testing.T) {
+		var windowMasks [][]byte
+		p := &plat{x: newStubXlib(true, false), root: 1}
+		p.initXInput(&xiAPI{
+			queryVersion: func(_ uintptr, major, minor *int32) int32 {
+				*major, *minor = 2, 2
+				return 0
+			},
+			selectEvents: func(_ uintptr, win uint64, mask *xiEventMask, _ int32) int32 {
+				if win != p.root {
+					windowMasks = append(windowMasks, append([]byte(nil), unsafe.Slice(mask.Mask, mask.Length)...))
+				}
+				return 0
+			},
+			getSelectedEvents: func(_ uintptr, _ uint64, count *int32) *xiEventMask {
+				*count = 0
+				return nil
+			},
+			queryDevice: func(_ uintptr, _ int32, count *int32) *xiDeviceInfo {
+				*count = 0
+				return nil
+			},
+		})
+		p.xi.selectWindow(0, 42, nil)
+		if p.xi.touch.isSelected(42) {
+			t.Fatal("rejected touch mask must not mark XI 2.2 window selected")
+		}
+		mouseEvents := []int{xiMotion, xiButtonPress, xiButtonRelease}
+		if len(windowMasks) != 3 ||
+			!xiMaskHasAll(windowMasks[1], []int{xiTouchBegin, xiTouchUpdate, xiTouchEnd, xiTouchOwnership}) ||
+			!xiMaskHasAll(windowMasks[2], mouseEvents) ||
+			xiMaskHasAll(windowMasks[2], []int{xiTouchBegin}) ||
+			xiMaskHasAll(windowMasks[2], []int{xiPinchBegin}) {
+			t.Fatalf("XI 2.2 fallback masks = %x, expected mouse -> withTouch -> mouse", windowMasks)
 		}
 	})
 }

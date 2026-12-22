@@ -16,20 +16,19 @@ import (
 )
 
 const (
-	evGeneric               = 35
-	xiAllDevices            = 0
-	xiAllMasterDevices      = 1
-	xiButtonPress           = 4
-	xiButtonRelease         = 5
-	xiMotion                = 6
-	xiHierarchyChanged      = 11
-	xiTouchBegin            = 18
-	xiTouchUpdate           = 19
-	xiTouchEnd              = 20
-	xiTouchOwnership        = 21
-	xiPointerEmulated       = 1 << 16
-	xiTouchPendingEnd       = 1 << 16
-	xiTouchEmulatingPointer = 1 << 17
+	evGeneric          = 35
+	xiAllDevices       = 0
+	xiAllMasterDevices = 1
+	xiButtonPress      = 4
+	xiButtonRelease    = 5
+	xiMotion           = 6
+	xiHierarchyChanged = 11
+	xiTouchBegin       = 18
+	xiTouchUpdate      = 19
+	xiTouchEnd         = 20
+	xiTouchOwnership   = 21
+	xiPointerEmulated  = 1 << 16
+	xiTouchPendingEnd  = 1 << 16
 
 	xiSlavePointer     = 3
 	xiValuatorClass    = 2
@@ -269,6 +268,11 @@ func (xi *xInput) selectWindow(dpy uintptr, window uint64, free func(unsafe.Poin
 		if ok && xi.touchSelectionAccepted(dpy, window, free) {
 			events = withTouch
 			xi.touch.markSelected(window)
+		} else if ok {
+			// Restore the mouse-only mask when the server rejected touch bits
+			// asynchronously so neither XI 2.2/2.3 nor a failed XI 2.4 pinch
+			// selection leaves stale touch bits active.
+			xi.selectEvents(dpy, window, xiAllMasterDevices, events...)
 		}
 	}
 	if xi.minor >= 4 {

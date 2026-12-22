@@ -711,7 +711,14 @@ func (fs *FontSystem) fallbackFace(ch *chain, g []rune) *faceRec {
 		_, allowEmoji := classifyEmoji(g)
 		return fs.fallbackFaceDW(ch, g, allowEmoji)
 	}
-	if !fs.coreText || ch.misses[string(g)] {
+	if !fs.coreText {
+		if fs.fcFallbackEnabled() {
+			_, allowEmoji := classifyEmoji(g)
+			return fs.fallbackFaceFC(ch, g, allowEmoji)
+		}
+		return nil
+	}
+	if ch.misses[string(g)] {
 		return nil
 	}
 	if ch.query == nil {

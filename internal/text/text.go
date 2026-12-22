@@ -460,6 +460,8 @@ type FontSystem struct {
 	directWrite bool
 	// dwFallback lazily caches DirectWrite per-character fallback state (under mu).
 	dwFallback *dwFallbackState
+	// fcFallback lazily caches Fontconfig per-character fallback state (under mu).
+	fcFallback *fcFallbackState
 	// freeType loads system disk font faces through libfreetype.so.6 on LP64 Linux.
 	freeType bool
 	// ftLib lazily owns FontSystem's private FreeType library (under mu).
@@ -586,6 +588,10 @@ func (fs *FontSystem) Close() {
 	if fs.dwFallback != nil {
 		fs.dwFallback.close()
 		fs.dwFallback = nil
+	}
+	if fs.fcFallback != nil {
+		fs.fcFallback.close()
+		fs.fcFallback = nil
 	}
 	if fs.ftLib != nil {
 		fs.ftLib.close()

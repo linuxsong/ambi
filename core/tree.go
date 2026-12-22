@@ -4,15 +4,26 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+
+	"github.com/linuxsong/ambi/internal/layout"
+)
+
+type subscriberKind uint8
+
+const (
+	subReconcile subscriberKind = iota
+	subPaint
 )
 
 type nodeSubscriber struct {
 	tree      *treeStore
 	nodeID    NodeID
+	kind      subscriberKind
 	isRoot    bool
 	state     computedState
+	recording bool
 	deps      []depRecord
-	nextReads *readRecorder
+	nextReads readRecorder
 }
 
 func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
@@ -24,7 +35,16 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 	if s.isRoot || s.tree == nil {
 		return
 	}
-	if target := s.tree.arena.resolve(s.nodeID); target != nil {
+	target := s.tree.arena.resolve(s.nodeID)
+	if target == nil {
+		return
+	}
+	switch s.kind {
+	case subPaint:
+		// Both dirty writes and check-only signals only mark dirtyStyle;
+		// Phase 2 checks whether values changed before marking dirtyPaint.
+		s.tree.markDirty(target, dirtyStyle)
+	case subReconcile:
 		// Propagate only subDirtyReconcile for check-only invalidations so clean
 		// components can short-circuit Check->Clean without a forced rebuild.
 		flag := subDirtyReconcile
@@ -32,22 +52,51 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 			flag = dirtyReconcile
 		}
 		s.tree.markDirty(target, flag)
+	default:
+		panic("core: invalid subscriberKind")
 	}
 }
 
 func (s *nodeSubscriber) beginRecord() *readRecorder {
-	rec := &readRecorder{}
-	s.nextReads = rec
-	return rec
+	clear(s.nextReads.reads)
+	s.nextReads.reads = s.nextReads.reads[:0]
+	if s.nextReads.index != nil {
+		clear(s.nextReads.index)
+	}
+	s.nextReads.readScope = false
+	s.recording = true
+	return &s.nextReads
+}
+
+func sameDepSet(a, b []depRecord) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].dep != b[i].dep {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *nodeSubscriber) commitRecord() {
-	if s.nextReads == nil {
+	if !s.recording {
 		return
 	}
+	s.recording = false
 	next := s.nextReads.reads
-	s.nextReads = nil
 	old := s.deps
+	if sameDepSet(old, next) {
+		copy(old, next)
+		clear(next)
+		s.nextReads.reads = next[:0]
+		if s.nextReads.index != nil {
+			clear(s.nextReads.index)
+		}
+		s.state = computedClean
+		return
+	}
 	for _, oldRec := range old {
 		if !containsDep(next, oldRec.dep) {
 			oldRec.dep.depUnsubscribe(s)
@@ -60,11 +109,24 @@ func (s *nodeSubscriber) commitRecord() {
 	}
 	clear(old)
 	s.deps = next
+	s.nextReads.reads = old[:0]
+	if s.nextReads.index != nil {
+		clear(s.nextReads.index)
+	}
 	s.state = computedClean
 }
 
 func (s *nodeSubscriber) abortRecord() {
-	s.nextReads = nil
+	if !s.recording {
+		return
+	}
+	s.recording = false
+	clear(s.nextReads.reads)
+	s.nextReads.reads = s.nextReads.reads[:0]
+	if s.nextReads.index != nil {
+		clear(s.nextReads.index)
+	}
+	s.nextReads.readScope = false
 }
 
 func (s *nodeSubscriber) clearDeps() {
@@ -73,7 +135,12 @@ func (s *nodeSubscriber) clearDeps() {
 	}
 	clear(s.deps)
 	s.deps = nil
-	s.nextReads = nil
+	clear(s.nextReads.reads)
+	s.nextReads.reads = nil
+	s.nextReads.index = nil
+	s.nextReads.readScope = false
+	s.recording = false
+	s.state = computedDirty
 }
 
 func (s *nodeSubscriber) needsRun(app *App) bool {
@@ -281,6 +348,7 @@ func (idx *idIndex) pathOf(id NodeID) string {
 type treeStore struct {
 	app               *App
 	arena             nodeArena
+	layout            *layout.Tree
 	root              NodeID
 	rootSub           *nodeSubscriber
 	globalKeys        map[GlobalKey]NodeID
@@ -335,7 +403,8 @@ func (t *treeStore) onThemeChanged() {
 	}
 	t.themeDep.notifyChanged()
 	if root := t.rootNode(); root != nil {
-		t.markDirty(root, dirtyStyle|dirtyPaint)
+		root.addInhDirtyMask(inhTheme)
+		t.markDirty(root, dirtyStyle|dirtyPaint|dirtySummary)
 	}
 }
 
@@ -345,7 +414,8 @@ func (t *treeStore) onLayoutDirectionChanged() {
 	}
 	t.layoutDirDep.notifyChanged()
 	if root := t.rootNode(); root != nil {
-		t.markDirty(root, dirtyStyle|dirtyPaint)
+		root.addInhDirtyMask(inhLayoutDir)
+		t.markDirty(root, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
 	}
 }
 
@@ -354,15 +424,37 @@ func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 		return
 	}
 	n.dirty |= flags
-	if flags&(dirtyReconcile|subDirtyReconcile) == 0 {
+	bubble := subDirtyBubbleMask(flags)
+	if bubble == 0 {
 		return
 	}
 	for p := n.parentPtr; p != nil; p = p.parentPtr {
-		if p.dirty&subDirtyReconcile != 0 {
+		missing := bubble &^ p.dirty
+		if missing == 0 {
 			return
 		}
-		p.dirty |= subDirtyReconcile
+		p.dirty |= missing
 	}
+}
+
+func subDirtyBubbleMask(flags dirtyFlags) dirtyFlags {
+	var bubble dirtyFlags
+	if flags&(dirtyReconcile|subDirtyReconcile) != 0 {
+		bubble |= subDirtyReconcile
+	}
+	if flags&(dirtyStyle|subDirtyStyle) != 0 {
+		bubble |= subDirtyStyle
+	}
+	if flags&(dirtyLayout|subDirtyLayout) != 0 {
+		bubble |= subDirtyLayout
+	}
+	if flags&(dirtyPaint|subDirtyPaint) != 0 {
+		bubble |= subDirtyPaint
+	}
+	if flags&(dirtySummary|subDirtySummary) != 0 {
+		bubble |= subDirtySummary
+	}
+	return bubble
 }
 
 func isDescendantOrSelf(n, ancestor *RenderNode) bool {
@@ -444,6 +536,12 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
+	if n.layoutID != invalidLayoutID {
+		if t.layout != nil {
+			t.layout.Remove(n.layoutID)
+		}
+		n.layoutID = invalidLayoutID
+	}
 	if c := n.cold; c != nil {
 		if c.globalKey.Valid() && t.globalKeys[c.globalKey] == n.id {
 			delete(t.globalKeys, c.globalKey)
@@ -457,6 +555,13 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		if c.buildSub != nil {
 			c.buildSub.clearDeps()
 			c.buildSub = nil
+		}
+		if c.dynStyle != nil {
+			if c.dynStyle.paintSub != nil {
+				c.dynStyle.paintSub.clearDeps()
+				c.dynStyle.paintSub = nil
+			}
+			c.dynStyle = nil
 		}
 		if c.comp != nil {
 			c.comp.ownerTree = nil

@@ -1,0 +1,774 @@
+package core
+
+type inheritedStyleCtx struct {
+	theme               *Theme
+	layoutDir           LayoutDirection
+	textColor           Color
+	fontSize            float32
+	hasExplicitFontSize bool
+	lineHeight          float32
+	weight              Weight
+	textAlign           Align
+	maxLines            int
+	truncate            bool
+	overflowW           OverflowWrap
+	lang                langID
+	family              familyID
+	hasExplicitFamily   bool
+	hidden              bool
+	disabled            bool
+	private             bool
+	controlSize         ControlSize
+}
+
+func baseInheritedStyleCtx(th *Theme, dir LayoutDirection) inheritedStyleCtx {
+	if th == nil {
+		th = &lightThemeBase
+	}
+	if dir != LayoutDirectionRightToLeft {
+		dir = LayoutDirectionLeftToRight
+	}
+	return inheritedStyleCtx{
+		theme:     th,
+		layoutDir: dir,
+		textColor: ColorText,
+		fontSize:  resolveThemeFontSize(th),
+		weight:    Regular,
+		family:    th.FontFamily.id,
+	}
+}
+
+func (p *framePipeline) runStylePhase(root *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool) {
+	p.checkWritablePhase("runStylePhase")
+	if root == nil {
+		return
+	}
+	var inhMask inheritedDirtyMask
+	if forceAll {
+		inhMask = inhAll
+	}
+	if !forceAll && root.dirty&(dirtyStyle|subDirtyStyle) == 0 && root.inhDirtyMask() == 0 {
+		return
+	}
+	ctx := baseInheritedStyleCtx(baseTheme, baseDir)
+	p.resolveStyleNode(root, ctx, inhMask, forceAll)
+}
+
+func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyleCtx, inhMask inheritedDirtyMask, forceAll bool) {
+	p.checkWritablePhase("resolveStyleNode")
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	effMask := inhMask | n.inhDirtyMask()
+	hadSelfDirty := n.dirty&dirtyStyle != 0
+	hadSubDirty := n.dirty&subDirtyStyle != 0
+	if !forceAll && !hadSelfDirty && !hadSubDirty && effMask == 0 {
+		return
+	}
+	childCtx := parentCtx
+	childInh := effMask
+	if ov := n.themeOverride(); ov != nil {
+		childCtx.theme = ov
+		themeChanged := effMask&inhTheme != 0 || forceAll
+		if !childCtx.hasExplicitFontSize {
+			nextSize := resolveThemeFontSize(ov)
+			if nextSize != childCtx.fontSize {
+				childCtx.fontSize = nextSize
+				if themeChanged {
+					childInh |= inhTextStyle
+				}
+			}
+		}
+		if !childCtx.hasExplicitFamily && ov.FontFamily.id != childCtx.family {
+			childCtx.family = ov.FontFamily.id
+			if themeChanged {
+				childInh |= inhTextStyle
+			}
+		}
+	}
+	if forceAll || hadSelfDirty || effMask != 0 {
+		nextCtx, nextInh := p.resolveSingleNodeStyle(n, childCtx, effMask)
+		childCtx = nextCtx
+		childInh |= nextInh
+	} else {
+		childCtx = inheritFromCleanNode(n, childCtx)
+	}
+	n.dirty &^= dirtyStyle | subDirtyStyle
+	n.setInhDirtyMask(0)
+	if len(n.children) == 0 {
+		return
+	}
+	if !forceAll && childInh == 0 && hadSubDirty {
+		for _, ch := range n.children {
+			if ch != nil && (ch.dirty&(dirtyStyle|subDirtyStyle) != 0 || ch.inhDirtyMask() != 0) {
+				p.resolveStyleNode(ch, childCtx, 0, false)
+			}
+		}
+		return
+	}
+	if !forceAll && childInh == 0 {
+		return
+	}
+	for _, ch := range n.children {
+		p.resolveStyleNode(ch, childCtx, childInh, forceAll)
+	}
+}
+
+func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCtx {
+	if n.isTransparentHost() {
+		ctx.hidden = ctx.hidden || n.flags&flagHidden != 0
+		ctx.disabled = ctx.disabled || n.flags&flagDisabled != 0
+		ctx.private = ctx.private || n.flags&flagPrivate != 0
+		return ctx
+	}
+	rs, isResolved := n.effectiveResolvedStyle()
+	var rawText Color
+	var hasRawText bool
+	if isResolved {
+		dyn := n.cold.dynStyle
+		rawText = dyn.lastRawTextColor
+		hasRawText = dyn.hasRawTextColor
+	} else if rs != nil && rs.set[0]&sTextColor != 0 {
+		rawText = rs.rawTextColor()
+		hasRawText = true
+	}
+	ctx = applyStyleInheritance(rs, ctx, rawText, hasRawText)
+	ctx.hidden = ctx.hidden || n.flags&flagHidden != 0
+	ctx.disabled = ctx.disabled || n.flags&flagDisabled != 0
+	ctx.private = ctx.private || n.flags&flagPrivate != 0
+	return ctx
+}
+
+func (p *framePipeline) resolveSingleNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
+	if n.isTransparentHost() {
+		return p.resolveHostNodeStyle(n, ctx, effMask)
+	}
+	if n.hasStaticStyleOnly() {
+		return p.resolveStaticNodeStyle(n, ctx, effMask)
+	}
+	return p.resolveDynamicNodeStyle(n, ctx, effMask)
+}
+
+func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
+	prevFlags := n.flags
+	var childInh inheritedDirtyMask
+	ownPrivate := n.flags&flagOwnPrivate != 0
+	ownDisabled := n.flags&flagOwnDisabled != 0
+	ownHidden := n.flags&flagOwnHidden != 0
+	effPrivate := ownPrivate || ctx.private
+	effDisabled := ownDisabled || ctx.disabled
+	effHidden := ownHidden || ctx.hidden
+	updateFlag(&n.flags, flagPrivate, effPrivate)
+	updateFlag(&n.flags, flagDisabled, effDisabled)
+	updateFlag(&n.flags, flagHidden, effHidden)
+	ctx.private = effPrivate
+	ctx.disabled = effDisabled
+	ctx.hidden = effHidden
+	if n.flags&flagPrivate != prevFlags&flagPrivate {
+		childInh |= inhPrivate
+	}
+	if n.flags&flagDisabled != prevFlags&flagDisabled {
+		childInh |= inhDisabled
+	}
+	if n.flags&flagHidden != prevFlags&flagHidden {
+		childInh |= inhHidden
+	}
+	if n.flags&summaryAffectingFlags != prevFlags&summaryAffectingFlags {
+		p.tree.markDirty(n, dirtySummary)
+	}
+	if n.flags&flagHidden != prevFlags&flagHidden {
+		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+	} else if n.flags != prevFlags {
+		p.tree.markDirty(n, dirtySemantics|dirtyPaint)
+	}
+	_ = effMask
+	return ctx, childInh
+}
+
+func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
+	if n.cold != nil && n.cold.dynStyle != nil {
+		n.cold.dynStyle.hasResolved = false
+		n.cold.dynStyle.hasRawTextColor = false
+		n.cold.dynStyle.lastRawTextColor = Color{}
+	}
+	var rs *resolvedStyle
+	if n.declaredStyle.spec != nil {
+		rs = &n.declaredStyle.spec.core
+	}
+	var rawText Color
+	hasRawText := rs != nil && rs.set[0]&sTextColor != 0
+	if hasRawText {
+		rawText = rs.rawTextColor()
+	}
+	prevFlags := n.flags
+	prevOpacity := n.opacity
+	prevDir := n.effectiveLayoutDir()
+
+	nextCtx := applyStyleInheritance(rs, ctx, rawText, hasRawText)
+	ownHidden := rs != nil && rs.set[0]&sDisplay != 0 && rs.hidden
+	effHidden := ownHidden || nextCtx.hidden
+	effDisabled := n.flags&flagOwnDisabled != 0 || nextCtx.disabled
+	effPrivate := n.flags&flagOwnPrivate != 0 || nextCtx.private
+	nextCtx.hidden = effHidden
+	nextCtx.disabled = effDisabled
+	nextCtx.private = effPrivate
+
+	opacity := float32(1)
+	if rs != nil && rs.set[0]&sOpacity != 0 {
+		opacity = rs.opacity
+	}
+	n.opacity = opacity
+	n.setEffectiveLayoutDir(nextCtx.layoutDir)
+
+	updateFlag(&n.flags, flagOwnHidden, ownHidden)
+	updateFlag(&n.flags, flagHidden, effHidden)
+	updateFlag(&n.flags, flagDisabled, effDisabled)
+	updateFlag(&n.flags, flagPrivate, effPrivate)
+	clips := rs != nil && ((rs.set[0]&sOverflowX != 0 && rs.overflowX != overflowVisible) ||
+		(rs.set[0]&sOverflowY != 0 && rs.overflowY != overflowVisible))
+	updateFlag(&n.flags, flagClips, clips)
+	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, rs, nextCtx.theme))
+
+	var childInh inheritedDirtyMask
+	if n.flags&flagHidden != prevFlags&flagHidden {
+		childInh |= inhHidden
+	}
+	if n.flags&flagDisabled != prevFlags&flagDisabled {
+		childInh |= inhDisabled
+	}
+	if n.flags&flagPrivate != prevFlags&flagPrivate {
+		childInh |= inhPrivate
+	}
+	if prevDir != nextCtx.layoutDir {
+		childInh |= inhLayoutDir
+	}
+
+	p.markStaticStyleDirty(n, rs, prevFlags, prevOpacity, prevDir, effMask, nextCtx.layoutDir)
+	if n.kind == kindText {
+		p.syncTextColdFromStyle(n, rs, nextCtx, effMask)
+	}
+	return nextCtx, childInh
+}
+
+func (p *framePipeline) markStaticStyleDirty(
+	n *RenderNode,
+	rs *resolvedStyle,
+	prevFlags nodeFlags,
+	prevOpacity float32,
+	prevDir LayoutDirection,
+	effMask inheritedDirtyMask,
+	nextDir LayoutDirection,
+) {
+	if n.flags&flagHidden != prevFlags&flagHidden || (prevOpacity == 0) != (n.opacity == 0) || prevDir != nextDir {
+		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		return
+	}
+	if n.flags&summaryAffectingFlags != prevFlags&summaryAffectingFlags {
+		p.tree.markDirty(n, dirtySummary)
+	}
+	if n.flags&flagDisabled != prevFlags&flagDisabled || n.flags&flagPrivate != prevFlags&flagPrivate {
+		p.tree.markDirty(n, dirtySemantics|dirtyPaint)
+	}
+	if prevOpacity != n.opacity || (effMask&inhTheme != 0 && styleUsesThemeColor(rs)) {
+		p.tree.markDirty(n, dirtyPaint)
+	}
+	if effMask&inhTheme != 0 && styleUsesThemeShadow(rs) {
+		p.tree.markDirty(n, dirtySummary)
+	}
+}
+
+func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
+	dyn := n.ensureDynStyle()
+	var b *PaintBindings
+	if n.cold != nil {
+		b = n.cold.paintBindings
+	}
+	app := p.tree.app
+	readOnly := app.isVerifyReadOnly()
+	// Defense-in-depth guard against passing a live node with paintSub into a verify pipeline.
+	if readOnly && dyn.paintSub != nil {
+		panic(lifecyclePhaseError{op: "resolveStyleNode on live node", phase: phaseVerifyReadOnly.String()})
+	}
+	effDisabled := n.flags&flagOwnDisabled != 0 || ctx.disabled
+	desiredStateFlags := n.flags & (flagHasHover | flagHasFocus | flagHasActive)
+	if effDisabled {
+		desiredStateFlags |= flagDisabled
+	}
+
+	// Short-circuit when only a paintSub check-only signal woke Phase 2 and
+	// upstream Computed values remained unchanged (0 Paint, 0 Layout).
+	if !readOnly && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
+		desiredStateFlags == dyn.lastStateFlags && !dyn.paintSub.needsRun(app) {
+		nextCtx := applyStyleInheritance(&dyn.resolved, ctx, dyn.lastRawTextColor, dyn.hasRawTextColor)
+		nextCtx.hidden = n.flags&flagHidden != 0
+		nextCtx.disabled = effDisabled
+		nextCtx.private = n.flags&flagPrivate != 0
+		return nextCtx, 0
+	}
+
+	hadResolved := dyn.hasResolved
+	var oldHasRaw bool
+	var oldRaw Color
+	if hadResolved {
+		p.styleScratch = dyn.resolved
+		oldHasRaw = dyn.hasRawTextColor
+		oldRaw = dyn.lastRawTextColor
+	} else {
+		p.styleScratch = resolvedStyle{}
+	}
+	prevFlags := n.flags
+	prevOpacity := n.opacity
+	prevDir := n.effectiveLayoutDir()
+
+	// Fold declared core and active interaction states in place to avoid allocations.
+	dst := &dyn.resolved
+	*dst = resolvedStyle{}
+	foldNodeCoreAndStates(n, desiredStateFlags, dst)
+
+	if b != nil {
+		p.evalNodePaintBindings(n, dyn, b, ctx.theme, dst, readOnly)
+	}
+
+	// Extract raw text Color BEFORE resolveColorTokens clears semantic colorTokens,
+	// so nested WithTheme scopes still resolve inherited semantic tokens dynamically.
+	hasRawText := dst.set[0]&sTextColor != 0
+	var rawText Color
+	if hasRawText {
+		rawText = dst.rawTextColor()
+	}
+
+	nextCtx := applyStyleInheritance(dst, ctx, rawText, hasRawText)
+	ownHidden := dst.set[0]&sDisplay != 0 && dst.hidden
+	effHidden := ownHidden || nextCtx.hidden
+	effPrivate := n.flags&flagOwnPrivate != 0 || nextCtx.private
+	nextCtx.hidden = effHidden
+	nextCtx.disabled = effDisabled
+	nextCtx.private = effPrivate
+
+	dst.resolveColorTokens(nextCtx.theme)
+
+	opacity := float32(1)
+	if dst.set[0]&sOpacity != 0 {
+		opacity = dst.opacity
+	}
+	n.opacity = opacity
+	n.setEffectiveLayoutDir(nextCtx.layoutDir)
+
+	updateFlag(&n.flags, flagOwnHidden, ownHidden)
+	updateFlag(&n.flags, flagHidden, effHidden)
+	updateFlag(&n.flags, flagDisabled, effDisabled)
+	updateFlag(&n.flags, flagPrivate, effPrivate)
+	clips := (dst.set[0]&sOverflowX != 0 && dst.overflowX != overflowVisible) ||
+		(dst.set[0]&sOverflowY != 0 && dst.overflowY != overflowVisible)
+	updateFlag(&n.flags, flagClips, clips)
+	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, dst, nextCtx.theme))
+
+	dyn.hasResolved = true
+	dyn.hasRawTextColor = hasRawText
+	dyn.lastRawTextColor = rawText
+	dyn.lastStateFlags = n.flags & stateStyleFlags
+
+	childInh := diffInheritedMask(&p.styleScratch, oldHasRaw, oldRaw, dst, hasRawText, rawText)
+	if n.flags&flagHidden != prevFlags&flagHidden {
+		childInh |= inhHidden
+	}
+	if n.flags&flagDisabled != prevFlags&flagDisabled {
+		childInh |= inhDisabled
+	}
+	if n.flags&flagPrivate != prevFlags&flagPrivate {
+		childInh |= inhPrivate
+	}
+	if prevDir != nextCtx.layoutDir {
+		childInh |= inhLayoutDir
+	}
+
+	p.applyDynamicDiffDirty(n, &p.styleScratch, dst, hadResolved, prevFlags, prevOpacity, prevDir, nextCtx.theme, nextCtx.layoutDir, effMask)
+	if n.kind == kindText {
+		p.syncTextColdFromStyle(n, dst, nextCtx, effMask)
+	}
+	return nextCtx, childInh
+}
+
+func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCold, b *PaintBindings, th *Theme, dst *resolvedStyle, readOnly bool) {
+	app := p.tree.app
+	if readOnly {
+		// Under phaseVerifyReadOnly, evaluate strictly read-only without
+		// mutating App.phase or registering paintSub dependencies.
+		p.paintRC = paintReadCtx{app: app}
+		defer func() { p.paintRC.readTarget = nil }()
+		evalPaintBindings(&p.paintRC, th, *b, dst)
+		return
+	}
+	if dyn.paintSub == nil {
+		dyn.paintSub = &nodeSubscriber{
+			tree:   p.tree,
+			nodeID: n.id,
+			kind:   subPaint,
+			state:  computedDirty,
+		}
+	}
+	rec := dyn.paintSub.beginRecord()
+	committed := false
+	var prevPhase framePhase
+	if app != nil {
+		prevPhase = app.phase
+		app.phase = phasePaint
+	}
+	defer func() {
+		if app != nil {
+			app.phase = prevPhase
+		}
+		p.paintRC.readTarget = nil
+		if !committed {
+			dyn.paintSub.abortRecord()
+		}
+		if app != nil && app.canFlushNow() && app.hasPendingPostWork() {
+			if committed {
+				app.flushAfterBatch()
+			} else {
+				app.schedulePostIfReady()
+			}
+		}
+	}()
+	p.paintRC = paintReadCtx{app: app, readTarget: rec}
+	evalPaintBindings(&p.paintRC, th, *b, dst)
+	dyn.paintSub.commitRecord()
+	committed = true
+}
+
+func foldNodeCoreAndStates(n *RenderNode, activeFlags nodeFlags, dst *resolvedStyle) {
+	if n.declaredStyle.spec != nil {
+		dst.apply(&n.declaredStyle.spec.core)
+		if activeFlags != 0 && n.declaredStyle.spec.states != nil {
+			applyActiveStates(n.declaredStyle.spec.states, activeFlags, dst)
+		}
+		return
+	}
+	if n.cold == nil {
+		return
+	}
+	c := &n.cold.styleChain
+	c.foldCore(dst)
+	if activeFlags == 0 {
+		return
+	}
+	// Apply interaction states across the chain in canonical specificity order:
+	// Hover < Focus < Active < Disabled.
+	applyChainStateSlot(c, activeFlags, flagHasHover, stateSlotHover, dst)
+	applyChainStateSlot(c, activeFlags, flagHasFocus, stateSlotFocus, dst)
+	applyChainStateSlot(c, activeFlags, flagHasActive, stateSlotActive, dst)
+	applyChainStateSlot(c, activeFlags, flagDisabled, stateSlotDisabled, dst)
+}
+
+func applyActiveStates(st *stateStyleTable, activeFlags nodeFlags, dst *resolvedStyle) {
+	if activeFlags&flagHasHover != 0 && st.hover != nil {
+		dst.apply(st.hover)
+	}
+	if activeFlags&flagHasFocus != 0 && st.focus != nil {
+		dst.apply(st.focus)
+	}
+	if activeFlags&flagHasActive != 0 && st.active != nil {
+		dst.apply(st.active)
+	}
+	if activeFlags&flagDisabled != 0 && st.disabled != nil {
+		dst.apply(st.disabled)
+	}
+}
+
+func applyChainStateSlot(c *styleChain, activeFlags, flag nodeFlags, kind stateSlotKind, dst *resolvedStyle) {
+	if activeFlags&flag == 0 || c.s0 == nil {
+		return
+	}
+	applySpecState(c.s0, kind, dst)
+	if c.s1 == nil {
+		return
+	}
+	applySpecState(c.s1, kind, dst)
+	if c.more == nil {
+		return
+	}
+	for _, sp := range *c.more {
+		applySpecState(sp, kind, dst)
+	}
+}
+
+func applySpecState(sp *styleSpec, kind stateSlotKind, dst *resolvedStyle) {
+	if sp == nil || sp.states == nil {
+		return
+	}
+	if slot := *stateSlotPtr(sp.states, kind); slot != nil {
+		dst.apply(slot)
+	}
+}
+
+func (p *framePipeline) applyDynamicDiffDirty(
+	n *RenderNode,
+	old *resolvedStyle,
+	next *resolvedStyle,
+	hadResolved bool,
+	prevFlags nodeFlags,
+	prevOpacity float32,
+	prevDir LayoutDirection,
+	th *Theme,
+	nextDir LayoutDirection,
+	effMask inheritedDirtyMask,
+) {
+	if !hadResolved {
+		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		return
+	}
+	hiddenChanged := n.flags&flagHidden != prevFlags&flagHidden
+	opacityCrossZero := (prevOpacity == 0) != (n.opacity == 0)
+	if hiddenChanged || opacityCrossZero || nextDir != prevDir {
+		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		return
+	}
+	if n.flags&summaryAffectingFlags != prevFlags&summaryAffectingFlags {
+		p.tree.markDirty(n, dirtySummary)
+	}
+	if n.flags&flagDisabled != prevFlags&flagDisabled || n.flags&flagPrivate != prevFlags&flagPrivate {
+		p.tree.markDirty(n, dirtySemantics)
+	}
+	if isPaintOnlyStyleChange(old, next, th) {
+		if *old != *next || effMask&inhTheme != 0 || prevOpacity != n.opacity {
+			p.tree.markDirty(n, dirtyPaint)
+		}
+		return
+	}
+	p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+}
+
+func applyStyleInheritance(rs *resolvedStyle, ctx inheritedStyleCtx, rawText Color, hasRawText bool) inheritedStyleCtx {
+	if rs == nil {
+		return ctx
+	}
+	if rs.set[0]&sLayoutDirection != 0 && rs.layoutDirection != LayoutDirectionAutomatic {
+		ctx.layoutDir = rs.layoutDirection
+	}
+	if hasRawText {
+		ctx.textColor = rawText
+	}
+	if rs.set[1]&sTextRole != 0 && rs.textRole != TextRoleInherit {
+		rfSize, rfLine, rfWeight := ctx.theme.ResolveTextRole(rs.textRole)
+		if rfSize > 0 && rs.set[0]&sFontSize == 0 {
+			ctx.fontSize = rfSize
+			ctx.hasExplicitFontSize = true
+		}
+		if rs.set[0]&sLineHeight == 0 {
+			ctx.lineHeight = rfLine
+		}
+		if rfWeight != 0 && rs.set[0]&sWeight == 0 {
+			ctx.weight = rfWeight
+		}
+	}
+	if rs.set[0]&sFontSize != 0 {
+		ctx.fontSize = rs.fontSize
+		ctx.hasExplicitFontSize = true
+	}
+	if rs.set[0]&sLineHeight != 0 {
+		ctx.lineHeight = rs.lineHeight
+	}
+	if rs.set[0]&sWeight != 0 {
+		ctx.weight = rs.weight
+	}
+	if rs.set[0]&sTextAlign != 0 {
+		ctx.textAlign = rs.textAlign
+	}
+	if rs.set[0]&sMaxLines != 0 {
+		ctx.maxLines = rs.maxLines
+	}
+	if rs.set[0]&sTruncate != 0 {
+		ctx.truncate = rs.truncate
+	}
+	if rs.set[1]&sOverflowWrap != 0 {
+		ctx.overflowW = rs.overflowWrap
+	}
+	if rs.set[0]&sLang != 0 {
+		ctx.lang = rs.lang
+	}
+	if rs.set[1]&sFontFamily != 0 {
+		ctx.family = rs.fontFamily
+		ctx.hasExplicitFamily = rs.fontFamily != 0
+	}
+	if rs.set[1]&sControlSize != 0 {
+		if cs := rs.layoutRareValues().controlSize; cs != ControlSizeInherit {
+			ctx.controlSize = cs
+		}
+	}
+	return ctx
+}
+
+func (s *resolvedStyle) controlSizeValue() ControlSize {
+	if s == nil || s.set[1]&sControlSize == 0 {
+		return ControlSizeInherit
+	}
+	return s.layoutRareValues().controlSize
+}
+
+func diffInheritedMask(old *resolvedStyle, oldHasRaw bool, oldRaw Color, next *resolvedStyle, nextHasRaw bool, nextRaw Color) inheritedDirtyMask {
+	if old == nil && next == nil {
+		return 0
+	}
+	var zero resolvedStyle
+	if old == nil {
+		old = &zero
+	}
+	if next == nil {
+		next = &zero
+	}
+	var mask inheritedDirtyMask
+	if oldHasRaw != nextHasRaw || (oldHasRaw && oldRaw != nextRaw) {
+		mask |= inhTextColor
+	}
+	if textStyleInheritedChanged(old, next) {
+		mask |= inhTextStyle
+	}
+	oldHidden := old.set[0]&sDisplay != 0 && old.hidden
+	nextHidden := next.set[0]&sDisplay != 0 && next.hidden
+	if oldHidden != nextHidden {
+		mask |= inhHidden
+	}
+	if old.set[1]&sControlSize != next.set[1]&sControlSize || old.controlSizeValue() != next.controlSizeValue() {
+		mask |= inhControlSize
+	}
+	if old.set[0]&sLayoutDirection != next.set[0]&sLayoutDirection || old.layoutDirection != next.layoutDirection {
+		mask |= inhLayoutDir
+	}
+	return mask
+}
+
+func textStyleInheritedChanged(a, b *resolvedStyle) bool {
+	const mask0 = sFontSize | sWeight | sTextAlign | sLineHeight | sMaxLines | sTruncate | sLang
+	const mask1 = sFontFamily | sOverflowWrap | sTextScaleFixed | sTextRole
+	if a.set[0]&mask0 != b.set[0]&mask0 || a.set[1]&mask1 != b.set[1]&mask1 {
+		return true
+	}
+	return a.fontSize != b.fontSize ||
+		a.weight != b.weight ||
+		a.textAlign != b.textAlign ||
+		a.lineHeight != b.lineHeight ||
+		a.maxLines != b.maxLines ||
+		a.truncate != b.truncate ||
+		a.lang != b.lang ||
+		a.fontFamily != b.fontFamily ||
+		a.overflowWrap != b.overflowWrap ||
+		a.textScaleFixed != b.textScaleFixed ||
+		a.textRole != b.textRole
+}
+
+func stylesPaintCompatible(a, b *resolvedStyle, th *Theme) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	var zero resolvedStyle
+	if a == nil {
+		a = &zero
+	}
+	if b == nil {
+		b = &zero
+	}
+	return isPaintOnlyStyleChange(a, b, th)
+}
+
+func isPaintOnlyStyleChange(a, b *resolvedStyle, th *Theme) bool {
+	if paintCompatible(a, b, th) {
+		return true
+	}
+	// Non-zero-crossing Opacity changes stay on the paint-only fast path.
+	ca, cb := *a, *b
+	opA := float32(1)
+	if ca.set[0]&sOpacity != 0 {
+		opA = ca.opacity
+	}
+	opB := float32(1)
+	if cb.set[0]&sOpacity != 0 {
+		opB = cb.opacity
+	}
+	if (opA == 0) != (opB == 0) {
+		return false
+	}
+	ca.set[0] &^= sOpacity
+	cb.set[0] &^= sOpacity
+	ca.opacity, cb.opacity = 0, 0
+	return paintCompatible(&ca, &cb, th)
+}
+
+func styleUsesThemeShadow(rs *resolvedStyle) bool {
+	return rs != nil && rs.set[1]&sShadow != 0 && rs.paintRareValues().shadow.Color.IsSemantic()
+}
+
+func styleUsesThemeColor(rs *resolvedStyle) bool {
+	if rs == nil {
+		return false
+	}
+	if rs.colorTokens != 0 {
+		return true
+	}
+	return styleUsesThemeShadow(rs)
+}
+
+func isNodeOpaque(n *RenderNode, rs *resolvedStyle, th *Theme) bool {
+	if rs == nil || n.flags&flagHidden != 0 || n.opacity < 1 {
+		return false
+	}
+	if rs.set[0]&(sBg|sDefaultBg) == 0 {
+		return false
+	}
+	if hasPositiveRadius(resolvedRadii(rs, n.effectiveLayoutDir())) {
+		return false
+	}
+	if rs.set[0]&(sScaleEffect|sRotationEffect) != 0 {
+		eff := rs.effects()
+		if (rs.set[0]&sScaleEffect != 0 && eff.scale != 1) ||
+			(rs.set[0]&sRotationEffect != 0 && eff.rotation != 0) {
+			return false
+		}
+	}
+	return rs.resolveBg(th).A >= 1
+}
+
+func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, ctx inheritedStyleCtx, effMask inheritedDirtyMask) {
+	if n.cold == nil || n.cold.text == nil {
+		return
+	}
+	tc := n.cold.text
+	prev := *tc
+	tc.fontSize = ctx.fontSize
+	if tc.fontSize <= 0 {
+		tc.fontSize = resolveThemeFontSize(ctx.theme)
+	}
+	tc.lineHeight = ctx.lineHeight
+	tc.weight = ctx.weight
+	tc.textAlign = ctx.textAlign
+	tc.maxLines = ctx.maxLines
+	tc.truncate = ctx.truncate
+	tc.overflowWrap = ctx.overflowW
+	tc.lang = ctx.lang
+	tc.family = ctx.family
+	tc.color = ctx.textColor.Resolve(ctx.theme)
+	if rs != nil && rs.set[0]&sUnderline != 0 {
+		tc.underline = rs.underline
+	} else {
+		tc.underline = UnderlineNone
+	}
+	metricsDirty := tc.metricsChanged(prev) || (effMask&inhTheme != 0 && (tc.fontSize != prev.fontSize || tc.family != prev.family))
+	if metricsDirty {
+		tc.para = nil
+		if n.layoutID != invalidLayoutID && p.tree.layout != nil {
+			p.tree.layout.MarkDirty(n.layoutID)
+		}
+		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
+		return
+	}
+	if tc.color != prev.color || tc.underline != prev.underline {
+		p.tree.markDirty(n, dirtyPaint)
+	}
+}
+
+func updateFlag(dst *nodeFlags, bit nodeFlags, on bool) {
+	if on {
+		*dst |= bit
+		return
+	}
+	*dst &^= bit
+}

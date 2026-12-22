@@ -35,8 +35,10 @@ func (a *nodeArena) alloc() *RenderNode {
 	id := packNodeID(a.gens[slot], slot)
 	node := &a.chunks[ci][oi]
 	*node = RenderNode{
-		id:   id,
-		kind: kindDiv,
+		id:       id,
+		layoutID: invalidLayoutID,
+		kind:     kindDiv,
+		opacity:  1,
 	}
 	a.liveInChunk[ci]++
 	a.liveCount++

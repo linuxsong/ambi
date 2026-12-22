@@ -1,0 +1,457 @@
+package core
+
+import (
+	"math"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/scene"
+	"github.com/linuxsong/ambi/internal/text"
+)
+
+type renderBridge struct {
+	buffers      [2]*scene.Scene
+	front        int
+	visualStale  bool
+	hasPresented bool
+}
+
+func newRenderBridge() renderBridge {
+	return renderBridge{
+		buffers:     [2]*scene.Scene{{}, {}},
+		visualStale: true,
+	}
+}
+
+func (rb *renderBridge) workBuffer() *scene.Scene {
+	return rb.buffers[1-rb.front]
+}
+
+func (rb *renderBridge) presentedScene() *scene.Scene {
+	return rb.buffers[rb.front]
+}
+
+func (rb *renderBridge) swap() {
+	rb.front = 1 - rb.front
+	rb.visualStale = false
+}
+
+type framePipeline struct {
+	tree          *treeStore
+	layoutScratch []layout.NodeID
+	fonts         *text.FontSystem
+	render        renderBridge
+	counters      corebridge.FrameCounters
+	paintRC       paintReadCtx
+	styleScratch  resolvedStyle
+	layoutScale   float32
+	lastWidth     float32
+	lastHeight    float32
+	lastScale     float32
+	verifyOnly    bool
+}
+
+func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
+	if tree == nil {
+		tree = newTreeStore(NewApp())
+	}
+	if tree.layout == nil {
+		tree.layout = layout.NewTree()
+	}
+	if fonts == nil {
+		fs, err := text.NewFontSystem(text.Options{System: false})
+		if err != nil {
+			panic(err)
+		}
+		fonts = fs
+	}
+	return &framePipeline{
+		tree:   tree,
+		fonts:  fonts,
+		render: newRenderBridge(),
+	}
+}
+
+func newVerifyFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
+	p := newFramePipeline(tree, fonts)
+	p.verifyOnly = true
+	return p
+}
+
+func (p *framePipeline) checkWritablePhase(op string) {
+	if p != nil && p.tree != nil && p.tree.app.isVerifyReadOnly() && !p.verifyOnly {
+		panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
+	}
+}
+
+func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
+	p.checkWritablePhase("runSyncFrame")
+	if p == nil || p.tree == nil {
+		return
+	}
+	scale = normalizeScale(scale)
+	app := p.tree.app
+	root := p.tree.rootNode()
+	if root == nil || p.tree.rootSub.needsRun(app) || root.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
+		p.tree.runRoot(rootEl, false)
+		p.counters.Renders++
+		root = p.tree.rootNode()
+	}
+	th := app.Theme()
+	if root == nil {
+		p.clearEmptyFrame(th, width, height, scale)
+		return
+	}
+	if width != p.lastWidth || height != p.lastHeight || scale != p.lastScale {
+		p.render.visualStale = true
+	}
+	dir := app.LayoutDirection()
+	p.runStylePhase(root, th, dir, false)
+	layoutsBefore := p.counters.Layouts
+	p.runLayoutPhase(root, width, height, scale, false)
+	viewport := Rect{Width: width, Height: height}
+	p.runSummaryPhase(root, th, viewport, false)
+	p.runPaintPhase(root, th, width, height, scale)
+	if p.counters.Layouts != layoutsBefore {
+		commitPrevBounds(root)
+	}
+}
+
+func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32) {
+	clearColor := toSceneColor(th.Background.Resolve(th))
+	needClear := p.render.hasPresented ||
+		p.render.visualStale ||
+		width != p.lastWidth ||
+		height != p.lastHeight ||
+		scale != p.lastScale ||
+		p.render.presentedScene().Clear != clearColor
+	if !needClear {
+		return
+	}
+	physW := int(math.Round(float64(width) * float64(scale)))
+	physH := int(math.Round(float64(height) * float64(scale)))
+	sc := p.render.workBuffer()
+	sc.Reset(physW, physH, clearColor)
+	sc.SetTransform(scene.Transform{Scale: scale})
+	p.render.swap()
+	p.render.hasPresented = false
+	p.counters.Paints++
+	p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
+}
+
+func (p *framePipeline) runPaintPhase(root *RenderNode, th *Theme, width, height, scale float32) {
+	p.checkWritablePhase("runPaintPhase")
+	if root == nil {
+		return
+	}
+	if root.dirty&(dirtyPaint|subDirtyPaint) == 0 && !p.render.visualStale {
+		return
+	}
+	scale = normalizeScale(scale)
+	physW := int(math.Round(float64(width) * float64(scale)))
+	physH := int(math.Round(float64(height) * float64(scale)))
+	sc := p.render.workBuffer()
+	clearColor := toSceneColor(th.Background.Resolve(th))
+	sc.Reset(physW, physH, clearColor)
+	sc.SetTransform(scene.Transform{Scale: scale})
+	viewport := Rect{Width: width, Height: height}
+	p.paintNode(sc, root, th, 1, viewport, scale)
+	p.render.swap()
+	p.render.hasPresented = true
+	p.counters.Paints++
+	clearPaintDirty(root)
+}
+
+func (p *framePipeline) paintNode(sc *scene.Scene, n *RenderNode, th *Theme, parentOpacity float32, viewport Rect, scale float32) {
+	if n == nil || n.flags&flagDead != 0 || n.flags&flagHidden != 0 {
+		return
+	}
+	// Resolve nodeTheme before transparent-host recursion so WithTheme(dark, Mount(...))
+	// and WithTheme(dark, Func(...)) pass the overridden theme to descendants.
+	nodeTheme := th
+	if ov := n.themeOverride(); ov != nil {
+		nodeTheme = ov
+	}
+	if n.isTransparentHost() {
+		for _, ch := range n.children {
+			p.paintNode(sc, ch, nodeTheme, parentOpacity, viewport, scale)
+		}
+		return
+	}
+	effOpacity := parentOpacity * n.opacity
+	if effOpacity <= 0 {
+		return
+	}
+	if !viewport.Empty() && !n.inkBounds.Empty() && n.inkBounds.Intersect(viewport).Empty() {
+		return
+	}
+	pushedLayer := false
+	if n.opacity < 1 {
+		// Always pass Scale: 1 and empty Bounds so PopLayer shrinks tightly
+		// around drawn ink including overflowing shadows and clipped content.
+		sc.PushLayer(scene.Layer{Opacity: n.opacity, Scale: 1})
+		pushedLayer = true
+	}
+	rs, isResolved := n.effectiveResolvedStyle()
+	dir := n.effectiveLayoutDir()
+	radii := resolvedRadii(rs, dir)
+	borderW := resolvedBorderWidths(rs, dir)
+	if rs != nil {
+		p.paintNodeBox(sc, n, rs, isResolved, nodeTheme, borderW, radii)
+	}
+	pushedClip := false
+	if n.flags&flagClips != 0 {
+		inner := paddingBoxRect(n.bounds, borderW)
+		if inner.Empty() || !hasPositiveRadius(radii) {
+			sc.PushClip(toSceneRect(inner))
+		} else if borderW == ([4]float32{}) {
+			sc.PushRoundedClip(toSceneRect(inner), radii)
+		} else {
+			sc.PushInsetClip(toSceneRect(inner), radii, borderW)
+		}
+		pushedClip = true
+	}
+	if n.kind == kindText {
+		p.paintTextNode(sc, n, scale)
+	}
+	for _, ch := range n.children {
+		p.paintNode(sc, ch, nodeTheme, effOpacity, viewport, scale)
+	}
+	if pushedClip {
+		sc.PopClip()
+	}
+	if pushedLayer {
+		sc.PopLayer()
+	}
+}
+
+func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolvedStyle, isResolved bool, th *Theme, borderW [4]float32, radii [4]float32) {
+	if rs.set[1]&sShadow != 0 {
+		sh := rs.paintRareValues().shadow
+		scCol := sh.Color.Resolve(th)
+		if scCol.A > 0 {
+			sc.AddShadow(scene.Shadow{
+				Bounds: toSceneRect(Rect{
+					X:      n.bounds.X + sh.Offset.X,
+					Y:      n.bounds.Y + sh.Offset.Y,
+					Width:  n.bounds.Width,
+					Height: n.bounds.Height,
+				}),
+				Radii:  radii,
+				Blur:   sh.Blur,
+				Spread: sh.Spread,
+				Color:  toSceneColor(scCol),
+			})
+		}
+	}
+	var bg ResolvedColor
+	if rs.set[0]&(sBg|sDefaultBg) != 0 {
+		if isResolved {
+			bg = rs.bg
+		} else {
+			bg = rs.resolveBg(th)
+		}
+	}
+	rawHasBorder := borderW[0] > 0 || borderW[1] > 0 || borderW[2] > 0 || borderW[3] > 0
+	var borderC ResolvedColor
+	if rawHasBorder {
+		if isResolved {
+			borderC = rs.borderC
+		} else {
+			borderC = rs.resolveBorderColor(th)
+		}
+	}
+	hasBorder := rawHasBorder && borderC.A > 0
+	if bg.A <= 0 && !hasBorder {
+		return
+	}
+	q := scene.Quad{
+		Bounds: toSceneRect(n.bounds),
+		Fill:   toSceneColor(bg),
+		Radii:  radii,
+	}
+	if !hasBorder {
+		sc.AddQuad(q)
+		return
+	}
+	q.BorderColor = toSceneColor(borderC)
+	if allEqual4(borderW) {
+		q.BorderWidth = borderW[0]
+		sc.AddQuad(q)
+		return
+	}
+	sc.AddBorderQuad(q, borderW)
+}
+
+func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale float32) {
+	if n.cold == nil || n.cold.text == nil {
+		return
+	}
+	tc := n.cold.text
+	scale = normalizeScale(scale)
+	rs, _ := n.effectiveResolvedStyle()
+	dir := n.effectiveLayoutDir()
+	pad := resolvedPadding(rs, dir)
+	border := resolvedBorderWidths(rs, dir)
+	contentX := n.bounds.X + pad[3] + border[3]
+	contentY := n.bounds.Y + pad[0] + border[0]
+	contentW := n.bounds.Width - pad[3] - pad[1] - border[3] - border[1]
+	if tc.para == nil {
+		p.layoutTextForWidth(n, contentW, scale)
+	}
+	if tc.para == nil {
+		return
+	}
+	col := toSceneColor(tc.color)
+	if col.A <= 0 {
+		return
+	}
+	invScale := 1 / scale
+	availW := max(contentW, 0)
+	for i := range tc.para.Lines {
+		line := &tc.para.Lines[i]
+		lineW := line.Width * invScale
+		originX := contentX + alignedLineOffsetX(availW, lineW, tc.textAlign, line.RightToLeft)
+		baseY := contentY + line.Baseline*invScale
+		if len(line.Glyphs) > 0 {
+			buf := sc.GlyphBufferN(len(line.Glyphs))
+			for _, g := range line.Glyphs {
+				buf = append(buf, scene.Glyph{
+					Key: scene.GlyphKey{
+						Face:  g.Face,
+						Glyph: g.ID,
+						Size:  g.Size * invScale,
+					},
+					X:     originX + g.X*invScale,
+					Y:     baseY + g.Y*invScale,
+					Color: col,
+				})
+			}
+			sc.AddGlyphs(buf)
+		}
+		if tc.underline != UnderlineNone && lineW > 0 {
+			paintTextUnderline(sc, originX, baseY, lineW, tc.fontSize, tc.underline, col)
+		}
+	}
+}
+
+func alignedLineOffsetX(availW, lineW float32, align Align, rtl bool) float32 {
+	rem := availW - lineW
+	switch align {
+	case Center:
+		return rem * 0.5
+	case End:
+		if rtl {
+			return 0
+		}
+		return rem
+	default:
+		if rtl {
+			return rem
+		}
+		return 0
+	}
+}
+
+func paintTextUnderline(sc *scene.Scene, x, baseY, width, fontSize float32, style UnderlineStyle, col scene.Color) {
+	if fontSize <= 0 || !isFinite(fontSize) {
+		fontSize = defaultFontSize
+	}
+	thickness := max(1, fontSize/14)
+	y := baseY + max(1.5, fontSize*0.12)
+	switch style {
+	case UnderlineSolid:
+		sc.AddQuad(scene.Quad{
+			Bounds: scene.Rect{X: x, Y: y, W: width, H: thickness},
+			Fill:   col,
+		})
+	case UnderlineDotted:
+		step := thickness * 2.5
+		for dx := float32(0); dx < width; dx += step {
+			segW := min(thickness, width-dx)
+			sc.AddQuad(scene.Quad{
+				Bounds: scene.Rect{X: x + dx, Y: y, W: segW, H: thickness},
+				Fill:   col,
+			})
+		}
+	case UnderlineDashed:
+		dash := thickness * 4
+		gap := thickness * 2
+		for dx := float32(0); dx < width; dx += dash + gap {
+			segW := min(dash, width-dx)
+			sc.AddQuad(scene.Quad{
+				Bounds: scene.Rect{X: x + dx, Y: y, W: segW, H: thickness},
+				Fill:   col,
+			})
+		}
+	case UnderlineNone:
+	default:
+	}
+}
+
+func clearPaintDirty(n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	n.dirty &^= dirtyPaint | subDirtyPaint
+	for _, ch := range n.children {
+		clearPaintDirty(ch)
+	}
+}
+
+func resolvedRadii(rs *resolvedStyle, dir LayoutDirection) [4]float32 {
+	if rs == nil {
+		return [4]float32{}
+	}
+	r := rs.radii
+	if rs.set[1]&sRadiusLogical == 0 {
+		return r
+	}
+	lr := rs.paintRareValues().radiiLogical
+	rtl := dir == LayoutDirectionRightToLeft
+	if rs.set[1]&sRadiusTopStart != 0 {
+		if rtl {
+			r[1] = lr[0]
+		} else {
+			r[0] = lr[0]
+		}
+	}
+	if rs.set[1]&sRadiusTopEnd != 0 {
+		if rtl {
+			r[0] = lr[1]
+		} else {
+			r[1] = lr[1]
+		}
+	}
+	if rs.set[1]&sRadiusBottomEnd != 0 {
+		if rtl {
+			r[3] = lr[2]
+		} else {
+			r[2] = lr[2]
+		}
+	}
+	if rs.set[1]&sRadiusBottomStart != 0 {
+		if rtl {
+			r[2] = lr[3]
+		} else {
+			r[3] = lr[3]
+		}
+	}
+	return r
+}
+
+func hasPositiveRadius(r [4]float32) bool {
+	return r[0] > 0 || r[1] > 0 || r[2] > 0 || r[3] > 0
+}
+
+func allEqual4(a [4]float32) bool {
+	return a[0] == a[1] && a[1] == a[2] && a[2] == a[3]
+}
+
+func toSceneColor(c ResolvedColor) scene.Color {
+	return scene.Color{R: c.R, G: c.G, B: c.B, A: c.A}
+}
+
+func toSceneRect(r Rect) scene.Rect {
+	return scene.Rect{X: r.X, Y: r.Y, W: r.Width, H: r.Height}
+}

@@ -724,7 +724,8 @@ func (t *treeStore) applyNodeCommon(
 	n.parentPtr = rc.parent
 
 	if migrated {
-		n.dirty |= dirtyStyle | dirtyLayout | dirtyPaint | dirtySemantics | dirtySummary
+		n.addInhDirtyMask(inhAll)
+		t.markDirty(n, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
 	wasPrivate := n.flags&flagOwnPrivate != 0
 	if wasPrivate != ownPrivate {
@@ -733,7 +734,8 @@ func (t *treeStore) applyNodeCommon(
 		} else {
 			n.flags &^= flagOwnPrivate
 		}
-		n.dirty |= dirtyStyle | dirtySemantics
+		n.addInhDirtyMask(inhPrivate)
+		t.markDirty(n, dirtyStyle|dirtySemantics)
 	}
 
 	if n.cold == nil && !needMetaCold(rc) && ref == nil {
@@ -741,6 +743,7 @@ func (t *treeStore) applyNodeCommon(
 	}
 	c := n.ensureCold()
 	c.slotIndex = rc.slotIndex
+	c.hasSlotIndex = true
 	c.flowPath = rc.flowPath
 	c.key = rc.meta.key
 	c.hasKey = rc.meta.hasKey
@@ -754,7 +757,7 @@ func (t *treeStore) applyNodeCommon(
 	if rowChanged || c.explicitID != rc.meta.explicitID || !slices.Equal(c.scopeIDs, rc.meta.scopeIDs) {
 		c.explicitID = rc.meta.explicitID
 		c.scopeIDs = slices.Clone(rc.meta.scopeIDs)
-		n.dirty |= dirtySemantics
+		t.markDirty(n, dirtySemantics)
 	}
 	if c.ref != ref {
 		if c.ref != nil && c.ref.NodeID() == n.id {
@@ -838,7 +841,8 @@ func (t *treeStore) reconcileThemeScope(n *RenderNode, parentCx *Cx, nextTheme *
 		oldDep := c.theme.dep
 		c.theme = nil
 		oldDep.notifyChanged()
-		n.dirty |= dirtyStyle | dirtyPaint
+		n.addInhDirtyMask(inhTheme)
+		t.markDirty(n, dirtyStyle|dirtyPaint|dirtySummary)
 		return
 	}
 	norm := normalizeTheme(nextTheme)
@@ -850,14 +854,83 @@ func (t *treeStore) reconcileThemeScope(n *RenderNode, parentCx *Cx, nextTheme *
 		if parentCx != nil && parentCx.themeDep != nil {
 			t.markDepSubscribersInSubtree(n, parentCx.themeDep)
 		}
-		n.dirty |= dirtyStyle | dirtyPaint
+		n.addInhDirtyMask(inhTheme)
+		t.markDirty(n, dirtyStyle|dirtyPaint|dirtySummary)
 		return
 	}
 	if *c.theme.override != *norm {
 		c.theme.override = norm
 		c.theme.dep.notifyChanged()
-		n.dirty |= dirtyStyle | dirtyPaint
+		n.addInhDirtyMask(inhTheme)
+		t.markDirty(n, dirtyStyle|dirtyPaint|dirtySummary)
 	}
+}
+
+func snapshotNodePrevStyle(n *RenderNode, scratch *resolvedStyle) (rs *resolvedStyle, hasRaw bool, raw Color) {
+	if n == nil {
+		return nil, false, Color{}
+	}
+	if n.hasResolvedDynStyle() {
+		dyn := n.cold.dynStyle
+		return &dyn.resolved, dyn.hasRawTextColor, dyn.lastRawTextColor
+	}
+	if n.declaredStyle.spec != nil {
+		rs = &n.declaredStyle.spec.core
+	} else if n.cold != nil && n.cold.styleChain.s0 != nil {
+		if n.cold.styleChain.s1 == nil && n.cold.styleChain.more == nil {
+			rs = &n.cold.styleChain.s0.core
+		} else {
+			*scratch = resolvedStyle{}
+			n.cold.styleChain.foldCore(scratch)
+			rs = scratch
+		}
+	}
+	if rs != nil && rs.set[0]&sTextColor != 0 {
+		raw = rs.rawTextColor()
+		return rs, true, raw
+	}
+	return rs, false, Color{}
+}
+
+func foldChainPreview(chain styleChain, scratch *resolvedStyle) (rs *resolvedStyle, hasRaw bool, raw Color) {
+	if chain.s0 == nil {
+		return nil, false, Color{}
+	}
+	if chain.s1 == nil && chain.more == nil {
+		rs = &chain.s0.core
+	} else {
+		*scratch = resolvedStyle{}
+		chain.foldCore(scratch)
+		rs = scratch
+	}
+	if rs.set[0]&sTextColor != 0 {
+		raw = rs.rawTextColor()
+		return rs, true, raw
+	}
+	return rs, false, Color{}
+}
+
+func clearNodePaintSub(n *RenderNode) {
+	if sub := n.paintSubscriber(); sub != nil {
+		sub.clearDeps()
+	}
+}
+
+func markNodePaintSubDirty(n *RenderNode) {
+	if sub := n.paintSubscriber(); sub != nil {
+		sub.state = computedDirty
+	}
+}
+
+func (t *treeStore) markStyleDiffDirty(n *RenderNode, oldRS *resolvedStyle, oldHasRaw bool, oldRaw Color, newRS *resolvedStyle, newHasRaw bool, newRaw Color, paintRemoved bool) {
+	if inh := diffInheritedMask(oldRS, oldHasRaw, oldRaw, newRS, newHasRaw, newRaw); inh != 0 {
+		n.addInhDirtyMask(inh)
+	}
+	if paintRemoved || !stylesPaintCompatible(oldRS, newRS, t.app.Theme()) {
+		t.markDirty(n, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+		return
+	}
+	t.markDirty(n, dirtyStyle|dirtyPaint)
 }
 
 func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintBindings) {
@@ -865,14 +938,25 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 	if chain.s1 == nil && chain.more == nil && paint == nil {
 		nextDecl := Style{spec: chain.s0}
 		hadExtra := n.cold != nil && (n.cold.styleChain.s0 != nil || n.cold.paintBindings != nil)
-		if n.declaredStyle != nextDecl || hadExtra {
-			n.declaredStyle = nextDecl
-			if n.cold != nil {
-				n.cold.styleChain = styleChain{}
-				n.cold.paintBindings = nil
-			}
-			n.dirty |= dirtyStyle | dirtyLayout | dirtyPaint
+		if n.declaredStyle == nextDecl && !hadExtra {
+			return
 		}
+		var oldScratch, newScratch resolvedStyle
+		oldRS, oldHasRaw, oldRaw := snapshotNodePrevStyle(n, &oldScratch)
+		newRS, newHasRaw, newRaw := foldChainPreview(chain, &newScratch)
+		paintRemoved := n.cold != nil && n.cold.paintBindings != nil
+		n.declaredStyle = nextDecl
+		if n.cold != nil {
+			n.cold.styleChain = styleChain{}
+			n.cold.paintBindings = nil
+			if n.cold.dynStyle != nil {
+				n.cold.dynStyle.hasResolved = false
+				n.cold.dynStyle.hasRawTextColor = false
+				n.cold.dynStyle.lastRawTextColor = Color{}
+			}
+			clearNodePaintSub(n)
+		}
+		t.markStyleDiffDirty(n, oldRS, oldHasRaw, oldRaw, newRS, newHasRaw, newRaw, paintRemoved)
 		return
 	}
 	c := n.ensureCold()
@@ -882,20 +966,30 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 	if !declChanged && !chainChanged && !paintChanged {
 		return
 	}
+	var oldScratch, newScratch resolvedStyle
+	oldRS, oldHasRaw, oldRaw := snapshotNodePrevStyle(n, &oldScratch)
+	newRS, newHasRaw, newRaw := foldChainPreview(chain, &newScratch)
+	paintRemoved := c.paintBindings != nil && paint == nil
+
 	n.declaredStyle = Style{}
 	c.styleChain = chain
 	if paintChanged {
 		if paint == nil {
 			c.paintBindings = nil
+			clearNodePaintSub(n)
 		} else {
 			cp := *paint
 			c.paintBindings = &cp
+			markNodePaintSubDirty(n)
 		}
-		n.dirty |= dirtyStyle | dirtyPaint
+	} else if declChanged || chainChanged {
+		markNodePaintSubDirty(n)
 	}
-	if declChanged || chainChanged {
-		n.dirty |= dirtyStyle | dirtyLayout | dirtyPaint
+	if declChanged || chainChanged || paintRemoved {
+		t.markStyleDiffDirty(n, oldRS, oldHasRaw, oldRaw, newRS, newHasRaw, newRaw, paintRemoved)
+		return
 	}
+	t.markDirty(n, dirtyStyle|dirtyPaint)
 }
 
 func paintBindingsChanged(a, b *PaintBindings) bool {
@@ -927,16 +1021,24 @@ func sameSource[T any](a, b Source[T]) bool {
 
 func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcileContext) *RenderNode {
 	node, migrated := t.matchCandidate(st, &rc, kindDiv, nil, nil)
-	if node == nil {
+	created := node == nil
+	if created {
 		node = t.arena.alloc()
 		node.kind = kindDiv
 	}
 	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, migrated)
+	if created {
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+	}
 	t.syncNodeStyle(node, elem.style, elem.paint)
 	oldChildren := node.children
 	if len(elem.children) > 0 || len(oldChildren) > 0 {
 		childCx := childCxForNode(rc.cx, node)
-		node.children = t.reconcileContainerChildren(st, node, childCx, elem.children, oldChildren, migrated || rc.parentMigrated)
+		newChildren := t.reconcileContainerChildren(st, node, childCx, elem.children, oldChildren, migrated || rc.parentMigrated)
+		if !slices.Equal(oldChildren, newChildren) {
+			t.markDirty(node, dirtyLayout|dirtyPaint|dirtySummary)
+		}
+		node.children = newChildren
 	} else if node.cold != nil && len(node.cold.eachMap) > 0 {
 		clear(node.cold.eachMap)
 		node.cold.eachMap = nil
@@ -955,10 +1057,14 @@ func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconci
 	c := node.ensureCold()
 	if c.text == nil {
 		c.text = &textCold{content: elem.content}
-		node.dirty |= dirtyStyle | dirtyLayout | dirtyPaint | dirtySemantics
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	} else if c.text.content != elem.content {
 		c.text.content = elem.content
-		node.dirty |= dirtyLayout | dirtyPaint | dirtySemantics
+		c.text.para = nil
+		if t.layout != nil && node.layoutID != invalidLayoutID {
+			t.layout.MarkDirty(node.layoutID)
+		}
+		t.markDirty(node, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
 	t.syncNodeStyle(node, elem.style, elem.paint)
 	node.dirty &^= dirtyReconcile | subDirtyReconcile
@@ -1002,6 +1108,9 @@ func (t *treeStore) reconcileComponent(st *phase1State, elem mountedElement, rc 
 		created = true
 	}
 	t.applyNodeCommon(st, node, rc, nil, false, migrated)
+	if created {
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+	}
 	if !created {
 		_ = elem.updateSlotProps(node.cold.comp)
 		if migrated || rc.parentMigrated {
@@ -1046,7 +1155,8 @@ func (t *treeStore) rebuildComponentBody(st *phase1State, n *RenderNode, childCx
 
 func (t *treeStore) reconcileFunc(st *phase1State, elem *funcElement, rc reconcileContext) *RenderNode {
 	node, migrated := t.matchCandidate(st, &rc, kindFunc, nil, nil)
-	if node == nil {
+	created := node == nil
+	if created {
 		node = t.arena.alloc()
 		node.kind = kindFunc
 		c := node.ensureCold()
@@ -1057,6 +1167,9 @@ func (t *treeStore) reconcileFunc(st *phase1State, elem *funcElement, rc reconci
 		}
 	}
 	t.applyNodeCommon(st, node, rc, nil, false, migrated)
+	if created {
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+	}
 	node.ensureCold().buildFn = elem.fn
 	childCx := childCxForNode(rc.cx, node)
 	t.rebuildFuncBody(st, node, childCx, migrated || rc.parentMigrated)
@@ -1112,10 +1225,17 @@ func (t *treeStore) replaceSingleChild(st *phase1State, parent *RenderNode, body
 		}
 		st.queueSubtreeDetach(cand)
 	}
+	changed := (newChild == nil && len(oldChildren) != 0) ||
+		(newChild != nil && (len(oldChildren) != 1 || oldChildren[0] != newChild))
 	if newChild != nil {
 		newChild.parentPtr = parent
-		parent.children = []*RenderNode{newChild}
+		if changed {
+			parent.children = []*RenderNode{newChild}
+		}
 	} else {
 		parent.children = nil
+	}
+	if changed {
+		t.markDirty(parent, dirtyLayout|dirtyPaint|dirtySummary)
 	}
 }

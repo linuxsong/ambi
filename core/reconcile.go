@@ -938,8 +938,7 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 	if chain.s1 == nil && chain.more == nil && paint == nil {
 		nextDecl := Style{spec: chain.s0}
 		hadExtra := n.cold != nil && (n.cold.styleChain.s0 != nil || n.cold.paintBindings != nil)
-		hadDyn := n.hasResolvedDynStyle()
-		if n.declaredStyle == nextDecl && !hadExtra && !hadDyn {
+		if n.declaredStyle == nextDecl && !hadExtra {
 			return
 		}
 		var oldScratch, newScratch resolvedStyle
@@ -1022,12 +1021,15 @@ func sameSource[T any](a, b Source[T]) bool {
 
 func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcileContext) *RenderNode {
 	node, migrated := t.matchCandidate(st, &rc, kindDiv, nil, nil)
-	if node == nil {
+	created := node == nil
+	if created {
 		node = t.arena.alloc()
 		node.kind = kindDiv
-		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
 	}
 	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, migrated)
+	if created {
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+	}
 	t.syncNodeStyle(node, elem.style, elem.paint)
 	oldChildren := node.children
 	if len(elem.children) > 0 || len(oldChildren) > 0 {
@@ -1050,7 +1052,6 @@ func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconci
 	if node == nil {
 		node = t.arena.alloc()
 		node.kind = kindText
-		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
 	}
 	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, migrated)
 	c := node.ensureCold()
@@ -1105,9 +1106,11 @@ func (t *treeStore) reconcileComponent(st *phase1State, elem mountedElement, rc 
 		}
 		st.pendingMount = append(st.pendingMount, node)
 		created = true
-		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
 	}
 	t.applyNodeCommon(st, node, rc, nil, false, migrated)
+	if created {
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+	}
 	if !created {
 		_ = elem.updateSlotProps(node.cold.comp)
 		if migrated || rc.parentMigrated {
@@ -1152,7 +1155,8 @@ func (t *treeStore) rebuildComponentBody(st *phase1State, n *RenderNode, childCx
 
 func (t *treeStore) reconcileFunc(st *phase1State, elem *funcElement, rc reconcileContext) *RenderNode {
 	node, migrated := t.matchCandidate(st, &rc, kindFunc, nil, nil)
-	if node == nil {
+	created := node == nil
+	if created {
 		node = t.arena.alloc()
 		node.kind = kindFunc
 		c := node.ensureCold()
@@ -1161,9 +1165,11 @@ func (t *treeStore) reconcileFunc(st *phase1State, elem *funcElement, rc reconci
 			nodeID: node.id,
 			state:  computedDirty,
 		}
-		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
 	}
 	t.applyNodeCommon(st, node, rc, nil, false, migrated)
+	if created {
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+	}
 	node.ensureCold().buildFn = elem.fn
 	childCx := childCxForNode(rc.cx, node)
 	t.rebuildFuncBody(st, node, childCx, migrated || rc.parentMigrated)

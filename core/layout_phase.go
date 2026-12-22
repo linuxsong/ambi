@@ -3,6 +3,7 @@ package core
 import "github.com/linuxsong/ambi/internal/layout"
 
 func (p *framePipeline) runLayoutPhase(root *RenderNode, width, height, scale float32, forceAll bool) {
+	p.checkWritablePhase("runLayoutPhase")
 	if root == nil || p.tree == nil || p.tree.layout == nil {
 		return
 	}
@@ -13,6 +14,9 @@ func (p *framePipeline) runLayoutPhase(root *RenderNode, width, height, scale fl
 	p.layoutScale = scale
 	rootLID := p.syncLayoutTree(root)
 	if rootLID == invalidLayoutID {
+		p.placeNode(root, 0, 0, scale)
+		p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
+		p.counters.Layouts++
 		clearLayoutDirty(root)
 		return
 	}
@@ -131,7 +135,9 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 		p.tree.markDirty(n, dirtySummary)
 	}
 	if n.kind == kindText {
-		p.ensureTextParagraphForBounds(n, scale)
+		if n.flags&flagHidden == 0 {
+			p.ensureTextParagraphForBounds(n, scale)
+		}
 		return
 	}
 	for _, ch := range n.children {
@@ -162,10 +168,11 @@ func clearLayoutDirty(n *RenderNode) {
 }
 
 func (p *framePipeline) runSummaryPhase(root *RenderNode, baseTheme *Theme, viewport Rect, forceAll bool) {
+	p.checkWritablePhase("runSummaryPhase")
 	if root == nil {
 		return
 	}
-	if !forceAll && root.dirty&(dirtySummary|subDirtySummary) == 0 {
+	if !forceAll && root.dirty&(dirtySummary|subDirtySummary) == 0 && viewport == root.clipRect {
 		return
 	}
 	p.summarizeNode(root, baseTheme, viewport, forceAll)
@@ -180,41 +187,39 @@ func (p *framePipeline) summarizeNode(n *RenderNode, th *Theme, parentClip Rect,
 		nodeTheme = ov
 	}
 	if n.flags&flagHidden != 0 {
-		n.clipRect = Rect{}
-		n.inkBounds = Rect{}
-		n.hitExtent = Rect{}
-		n.sub = 0
-		n.below = 0
 		clearSubtreeSummaryDirty(n)
 		return
 	}
-	myClip := parentClip
-	if n.flags&flagClips != 0 {
-		myClip = parentClip.Intersect(n.bounds)
-	}
-	clipChanged := myClip != n.clipRect
+	clipChanged := parentClip != n.clipRect
 	selfDirty := forceAll || clipChanged || n.dirty&dirtySummary != 0
 	subDirty := n.dirty&subDirtySummary != 0
 	if !selfDirty && !subDirty {
 		return
 	}
-	n.clipRect = myClip
+	n.clipRect = parentClip
+	childClip := parentClip
+	if n.flags&flagClips != 0 {
+		rs, _ := n.effectiveResolvedStyle()
+		borderW := resolvedBorderWidths(rs, n.effectiveLayoutDir())
+		childClip = parentClip.Intersect(paddingBoxRect(n.bounds, borderW))
+	}
 
 	for _, ch := range n.children {
 		if ch == nil {
 			continue
 		}
-		if !selfDirty && ch.dirty&(dirtySummary|subDirtySummary) == 0 {
+		if !forceAll && ch.dirty&(dirtySummary|subDirtySummary) == 0 &&
+			(ch.clipRect == childClip || ch.flags&flagHidden != 0) {
 			continue
 		}
-		p.summarizeNode(ch, nodeTheme, myClip, forceAll || clipChanged)
+		p.summarizeNode(ch, nodeTheme, childClip, forceAll)
 	}
 
-	p.aggregateNodeSummary(n, nodeTheme, myClip)
+	p.aggregateNodeSummary(n, nodeTheme, childClip)
 	n.dirty &^= dirtySummary | subDirtySummary
 }
 
-func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, myClip Rect) {
+func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, childClip Rect) {
 	ink := n.bounds
 	hit := n.bounds
 	if rs, _ := n.effectiveResolvedStyle(); rs != nil && rs.set[1]&sShadow != 0 {
@@ -228,7 +233,6 @@ func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, my
 		n.contentSize = Size{Width: cs.Width, Height: cs.Height}
 	}
 	clips := n.flags&flagClips != 0
-	var maxW, maxH float32
 	var below subtreeFlags
 	for _, ch := range n.children {
 		if ch == nil || ch.flags&flagDead != 0 || ch.flags&flagHidden != 0 {
@@ -236,25 +240,11 @@ func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, my
 		}
 		below |= ch.sub
 		if clips {
-			ink = ink.Union(ch.inkBounds.Intersect(myClip))
-			hit = hit.Union(ch.hitExtent.Intersect(myClip))
-			if rx := (ch.bounds.X - n.bounds.X) + ch.bounds.Width; rx > maxW {
-				maxW = rx
-			}
-			if ry := (ch.bounds.Y - n.bounds.Y) + ch.bounds.Height; ry > maxH {
-				maxH = ry
-			}
+			ink = ink.Union(ch.inkBounds.Intersect(childClip))
+			hit = hit.Union(ch.hitExtent.Intersect(childClip))
 		} else {
 			ink = ink.Union(ch.inkBounds)
 			hit = hit.Union(ch.hitExtent)
-		}
-	}
-	if clips {
-		if maxW > n.contentSize.Width {
-			n.contentSize.Width = maxW
-		}
-		if maxH > n.contentSize.Height {
-			n.contentSize.Height = maxH
 		}
 	}
 	var sub subtreeFlags
@@ -274,9 +264,24 @@ func clearSubtreeSummaryDirty(n *RenderNode) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
+	n.clipRect = Rect{}
+	n.inkBounds = Rect{}
+	n.hitExtent = Rect{}
+	n.contentSize = Size{}
+	n.sub = 0
+	n.below = 0
 	n.dirty &^= dirtySummary | subDirtySummary
 	for _, ch := range n.children {
 		clearSubtreeSummaryDirty(ch)
+	}
+}
+
+func paddingBoxRect(bounds Rect, border [4]float32) Rect {
+	return Rect{
+		X:      bounds.X + border[3],
+		Y:      bounds.Y + border[0],
+		Width:  max(0, bounds.Width-border[3]-border[1]),
+		Height: max(0, bounds.Height-border[0]-border[2]),
 	}
 }
 

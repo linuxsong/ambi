@@ -10,9 +10,10 @@ import (
 )
 
 type renderBridge struct {
-	buffers     [2]*scene.Scene
-	front       int
-	visualStale bool
+	buffers      [2]*scene.Scene
+	front        int
+	visualStale  bool
+	hasPresented bool
 }
 
 func newRenderBridge() renderBridge {
@@ -47,6 +48,7 @@ type framePipeline struct {
 	lastWidth     float32
 	lastHeight    float32
 	lastScale     float32
+	verifyOnly    bool
 }
 
 func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
@@ -70,7 +72,20 @@ func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 	}
 }
 
+func newVerifyFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
+	p := newFramePipeline(tree, fonts)
+	p.verifyOnly = true
+	return p
+}
+
+func (p *framePipeline) checkWritablePhase(op string) {
+	if p != nil && p.tree != nil && p.tree.app.isVerifyReadOnly() && !p.verifyOnly {
+		panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
+	}
+}
+
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
+	p.checkWritablePhase("runSyncFrame")
 	if p == nil || p.tree == nil {
 		return
 	}
@@ -82,23 +97,50 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 		p.counters.Renders++
 		root = p.tree.rootNode()
 	}
+	th := app.Theme()
 	if root == nil {
+		p.clearEmptyFrame(th, width, height, scale)
 		return
 	}
 	if width != p.lastWidth || height != p.lastHeight || scale != p.lastScale {
 		p.render.visualStale = true
 	}
-	th := app.Theme()
 	dir := app.LayoutDirection()
 	p.runStylePhase(root, th, dir, false)
+	layoutsBefore := p.counters.Layouts
 	p.runLayoutPhase(root, width, height, scale, false)
 	viewport := Rect{Width: width, Height: height}
 	p.runSummaryPhase(root, th, viewport, false)
 	p.runPaintPhase(root, th, width, height, scale)
-	commitPrevBounds(root)
+	if p.counters.Layouts != layoutsBefore {
+		commitPrevBounds(root)
+	}
+}
+
+func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32) {
+	clearColor := toSceneColor(th.Background.Resolve(th))
+	needClear := p.render.hasPresented ||
+		p.render.visualStale ||
+		width != p.lastWidth ||
+		height != p.lastHeight ||
+		scale != p.lastScale ||
+		p.render.presentedScene().Clear != clearColor
+	if !needClear {
+		return
+	}
+	physW := int(math.Round(float64(width) * float64(scale)))
+	physH := int(math.Round(float64(height) * float64(scale)))
+	sc := p.render.workBuffer()
+	sc.Reset(physW, physH, clearColor)
+	sc.SetTransform(scene.Transform{Scale: scale})
+	p.render.swap()
+	p.render.hasPresented = false
+	p.counters.Paints++
+	p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
 }
 
 func (p *framePipeline) runPaintPhase(root *RenderNode, th *Theme, width, height, scale float32) {
+	p.checkWritablePhase("runPaintPhase")
 	if root == nil {
 		return
 	}
@@ -115,6 +157,7 @@ func (p *framePipeline) runPaintPhase(root *RenderNode, th *Theme, width, height
 	viewport := Rect{Width: width, Height: height}
 	p.paintNode(sc, root, th, 1, viewport, scale)
 	p.render.swap()
+	p.render.hasPresented = true
 	p.counters.Paints++
 	clearPaintDirty(root)
 }
@@ -144,29 +187,29 @@ func (p *framePipeline) paintNode(sc *scene.Scene, n *RenderNode, th *Theme, par
 	}
 	pushedLayer := false
 	if n.opacity < 1 {
-		// Pass Scale: 1 and empty Bounds for unclipped translucent nodes so
-		// PopLayer shrinks tightly around drawn ink including overflowing shadows.
-		var layerBounds scene.Rect
-		if n.flags&flagClips != 0 {
-			layerBounds = toSceneRect(n.bounds)
-		}
-		sc.PushLayer(scene.Layer{Bounds: layerBounds, Opacity: n.opacity, Scale: 1})
+		// Always pass Scale: 1 and empty Bounds so PopLayer shrinks tightly
+		// around drawn ink including overflowing shadows and clipped content.
+		sc.PushLayer(scene.Layer{Opacity: n.opacity, Scale: 1})
 		pushedLayer = true
 	}
 	rs, isResolved := n.effectiveResolvedStyle()
 	dir := n.effectiveLayoutDir()
 	radii := resolvedRadii(rs, dir)
+	borderW := resolvedBorderWidths(rs, dir)
+	if rs != nil {
+		p.paintNodeBox(sc, n, rs, isResolved, nodeTheme, borderW, radii)
+	}
 	pushedClip := false
 	if n.flags&flagClips != 0 {
-		if hasPositiveRadius(radii) {
-			sc.PushRoundedClip(toSceneRect(n.bounds), radii)
+		inner := paddingBoxRect(n.bounds, borderW)
+		if inner.Empty() || !hasPositiveRadius(radii) {
+			sc.PushClip(toSceneRect(inner))
+		} else if borderW == ([4]float32{}) {
+			sc.PushRoundedClip(toSceneRect(inner), radii)
 		} else {
-			sc.PushClip(toSceneRect(n.bounds))
+			sc.PushInsetClip(toSceneRect(inner), radii, borderW)
 		}
 		pushedClip = true
-	}
-	if rs != nil {
-		p.paintNodeBox(sc, n, rs, isResolved, nodeTheme, dir, radii)
 	}
 	if n.kind == kindText {
 		p.paintTextNode(sc, n, scale)
@@ -182,7 +225,7 @@ func (p *framePipeline) paintNode(sc *scene.Scene, n *RenderNode, th *Theme, par
 	}
 }
 
-func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolvedStyle, isResolved bool, th *Theme, dir LayoutDirection, radii [4]float32) {
+func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolvedStyle, isResolved bool, th *Theme, borderW [4]float32, radii [4]float32) {
 	if rs.set[1]&sShadow != 0 {
 		sh := rs.paintRareValues().shadow
 		scCol := sh.Color.Resolve(th)
@@ -209,26 +252,30 @@ func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolve
 			bg = rs.resolveBg(th)
 		}
 	}
-	borderW := resolvedBorderWidths(rs, dir)
-	hasBorder := borderW[0] > 0 || borderW[1] > 0 || borderW[2] > 0 || borderW[3] > 0
+	rawHasBorder := borderW[0] > 0 || borderW[1] > 0 || borderW[2] > 0 || borderW[3] > 0
 	var borderC ResolvedColor
-	if hasBorder {
+	if rawHasBorder {
 		if isResolved {
 			borderC = rs.borderC
 		} else {
 			borderC = rs.resolveBorderColor(th)
 		}
 	}
-	if bg.A <= 0 && (!hasBorder || borderC.A <= 0) {
+	hasBorder := rawHasBorder && borderC.A > 0
+	if bg.A <= 0 && !hasBorder {
 		return
 	}
 	q := scene.Quad{
-		Bounds:      toSceneRect(n.bounds),
-		Fill:        toSceneColor(bg),
-		BorderColor: toSceneColor(borderC),
-		Radii:       radii,
+		Bounds: toSceneRect(n.bounds),
+		Fill:   toSceneColor(bg),
+		Radii:  radii,
 	}
-	if !hasBorder || allEqual4(borderW) {
+	if !hasBorder {
+		sc.AddQuad(q)
+		return
+	}
+	q.BorderColor = toSceneColor(borderC)
+	if allEqual4(borderW) {
 		q.BorderWidth = borderW[0]
 		sc.AddQuad(q)
 		return
@@ -290,9 +337,6 @@ func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale floa
 
 func alignedLineOffsetX(availW, lineW float32, align Align, rtl bool) float32 {
 	rem := availW - lineW
-	if rem <= 0 {
-		return 0
-	}
 	switch align {
 	case Center:
 		return rem * 0.5

@@ -129,7 +129,7 @@ func TestPaintReadCtxGuards(t *testing.T) {
 		})
 	})
 
-	t.Run("verifyReadOnly leaves phase cache and subs untouched", func(t *testing.T) {
+	t.Run("verifyReadOnly dual-tree isolation and live-pipeline guard", func(t *testing.T) {
 		app, tree, pipe := newTestPipeline()
 		src := NewState(1)
 		evals := 0
@@ -140,36 +140,105 @@ func TestPaintReadCtxGuards(t *testing.T) {
 			}
 			return RGB(0xcc2244)
 		})
-		el := Div().Style(NewStyle().Width(50).Height(50).Build()).Paint(PaintBindings{
-			Background: comp,
-		})
-		pipe.runSyncFrame(el, 200, 100, 1)
-		root := tree.rootNode()
-		sub := root.cold.dynStyle.paintSub
-		depsBefore := len(sub.deps)
+		buildEl := func() Element {
+			return Column(
+				Div().Style(NewStyle().Width(50).Height(50).Build()).Paint(PaintBindings{
+					Background: comp,
+				}),
+				Div().Style(NewStyle().Width(40).Height(20).Background(RGB(0x111111)).
+					Hover(NewStyle().Background(RGB(0x222222)).Build()).Build()),
+				Div(Text("static")).Style(NewStyle().Width(40).Height(20).Build()),
+			)
+		}
+		pipe.runSyncFrame(buildEl(), 200, 120, 1)
+		mainRoot := tree.rootNode()
+		boundNode := mainRoot.children[0]
+		hoverNode := mainRoot.children[1]
+		staticNode := mainRoot.children[2]
+		sub := boundNode.cold.dynStyle.paintSub
 		evalsAfterFrame := evals
-		src.Set(2) // Marks computed dirty/stale; read-only eval must not update cache.
 
+		// Prepare an independent reference tree sharing the same App and FontSystem.
+		refTree := newTreeStore(app)
+		refPipe := newVerifyFramePipeline(refTree, pipe.fonts)
+		refTree.runRoot(buildEl(), true)
+		refRoot := refTree.rootNode()
+
+		src.Set(2) // Marks computed dirty/stale and notifies main paintSub with dirtyStyle.
+		// Snapshot live main tree AFTER src.Set(2) so we assert verifyReadOnly causes zero mutation.
+		depsBefore := len(sub.deps)
+		resolvedBefore := boundNode.cold.dynStyle.resolved
+		hasResolvedBefore := boundNode.cold.dynStyle.hasResolved
+		dirtyBefore := boundNode.dirty
 		app.withPhase(phaseVerifyReadOnly, func() {
 			if !IsVerifyReadOnly(&paintReadCtx{app: app}) {
 				t.Fatal("IsVerifyReadOnly(&paintReadCtx) must be true under phaseVerifyReadOnly")
 			}
-			pipe.resolveStyleNode(root, baseInheritedStyleCtx(app.Theme(), app.LayoutDirection()), inhAll, true)
-			if app.phase != phaseVerifyReadOnly {
-				t.Fatalf("app.phase mutated to %v during verifyReadOnly PaintBindings eval", app.phase)
+			// Independent verify pipeline reads green strictly read-only.
+			refPipe.runStylePhase(refRoot, app.Theme(), app.LayoutDirection(), true)
+			refBound := refRoot.children[0]
+			if got := refBound.cold.dynStyle.resolved.bg; got != RGB(0x22cc44).Resolve(app.Theme()) {
+				t.Fatalf("verify pipeline resolved bg = %+v, want green", got)
 			}
+			if app.phase != phaseVerifyReadOnly {
+				t.Fatalf("app.phase mutated to %v during verifyOnly eval", app.phase)
+			}
+			// Live production pipeline must panic at every entry before any early return.
+			assertPanicsLifecycleError(t, "live pipe runSyncFrame in verifyReadOnly", func() {
+				pipe.runSyncFrame(nil, 200, 120, 1)
+			})
+			assertPanicsLifecycleError(t, "live pipe runStylePhase in verifyReadOnly", func() {
+				pipe.runStylePhase(mainRoot, app.Theme(), app.LayoutDirection(), false)
+			})
+			assertPanicsLifecycleError(t, "live pipe runLayoutPhase in verifyReadOnly", func() {
+				pipe.runLayoutPhase(mainRoot, 200, 120, 1, false)
+			})
+			assertPanicsLifecycleError(t, "live pipe runSummaryPhase in verifyReadOnly", func() {
+				pipe.runSummaryPhase(mainRoot, app.Theme(), Rect{Width: 200, Height: 120}, false)
+			})
+			assertPanicsLifecycleError(t, "live pipe runPaintPhase in verifyReadOnly", func() {
+				pipe.runPaintPhase(mainRoot, app.Theme(), 200, 120, 1)
+			})
+			baseCtx := baseInheritedStyleCtx(app.Theme(), app.LayoutDirection())
+			for _, tc := range []struct {
+				name string
+				node *RenderNode
+			}{
+				{"PaintBindings node", boundNode},
+				{"Hover dynamic node", hoverNode},
+				{"static Div node", staticNode},
+				{"static Text node", staticNode.children[0]},
+			} {
+				assertPanicsLifecycleError(t, "live pipe resolveStyleNode on "+tc.name, func() {
+					pipe.resolveStyleNode(tc.node, baseCtx, inhAll, true)
+				})
+			}
+			// Defense-in-depth: passing a live node with paintSub into verifyOnly pipeline must panic.
+			assertPanicsLifecycleError(t, "verify pipe resolveStyleNode on live paintSub node", func() {
+				refPipe.resolveStyleNode(boundNode, baseCtx, inhAll, true)
+			})
 		})
-		if len(sub.deps) != depsBefore {
-			t.Fatalf("paintSub deps changed during verifyReadOnly: %d -> %d", depsBefore, len(sub.deps))
+		if boundNode.cold.dynStyle.resolved != resolvedBefore ||
+			boundNode.cold.dynStyle.hasResolved != hasResolvedBefore ||
+			boundNode.dirty != dirtyBefore ||
+			len(sub.deps) != depsBefore {
+			t.Fatal("verifyReadOnly mutated live main tree node state or paintSub")
+		}
+		if evals <= evalsAfterFrame {
+			t.Fatal("expected verifyOnly pipeline to evaluate Computed read-only")
 		}
 		if comp.core.hasValue && comp.value == RGB(0x22cc44) {
 			t.Fatal("verifyReadOnly mutated Computed cached value")
 		}
-		if evals <= evalsAfterFrame {
-			t.Fatal("expected verifyReadOnly to evaluate Computed read-only")
-		}
 		if !comp.core.depIsStale() {
 			t.Fatal("Computed must remain stale after verifyReadOnly read")
+		}
+
+		// Restoring src to 1 keeps the main tree cleanly red.
+		src.Set(1)
+		pipe.runSyncFrame(buildEl(), 200, 120, 1)
+		if got := firstQuadFill(t, pipe.render.presentedScene()); got != toSceneColor(RGB(0xcc2244).Resolve(app.Theme())) {
+			t.Fatalf("main tree fill after restore = %+v, want red", got)
 		}
 	})
 }
@@ -497,16 +566,31 @@ func TestInheritanceChannelsAndWithdrawal(t *testing.T) {
 			t.Fatalf("positive radius must clear opaque bits, flags=%#x sub=%#x", child.flags, root.sub)
 		}
 
-		// Theme surface becoming translucent clears opaque on static semantic Div.
+		// Theme surface becoming translucent clears opaque on a pure static semantic Div (cold == nil).
 		rad.Set(0)
 		pipe.runSyncFrame(rootEl, 200, 100, 1)
+		staticTree := newTreeStore(app)
+		staticPipe := newFramePipeline(staticTree, pipe.fonts)
+		staticEl := Div(Div().Style(NewStyle().Width(40).Height(40).Background(ColorSurface).Build()))
+		staticPipe.runSyncFrame(staticEl, 200, 100, 1)
+		staticRoot := staticTree.rootNode()
+		staticChild := staticRoot.children[0]
+		if staticChild.cold != nil {
+			t.Fatal("static semantic Div must keep cold == nil")
+		}
+		if staticChild.flags&flagOpaque == 0 || staticRoot.sub&subHasOpaque == 0 {
+			t.Fatalf("expected opaque static semantic Div before theme change, flags=%#x sub=%#x", staticChild.flags, staticRoot.sub)
+		}
 		th := LightTheme()
 		th.Surface = RGBA(0xffffff, 0.4)
 		app.SetTheme(th)
-		tree.onThemeChanged()
-		pipe.runSyncFrame(rootEl, 200, 100, 1)
-		if child.flags&flagOpaque != 0 || root.sub&subHasOpaque != 0 {
-			t.Fatalf("translucent theme surface must clear opaque bits, flags=%#x sub=%#x", child.flags, root.sub)
+		staticTree.onThemeChanged()
+		staticPipe.runSyncFrame(staticEl, 200, 100, 1)
+		if staticChild.cold != nil {
+			t.Fatal("static semantic Div must keep cold == nil after theme change")
+		}
+		if staticChild.flags&flagOpaque != 0 || staticRoot.sub&subHasOpaque != 0 {
+			t.Fatalf("translucent theme surface must clear opaque bits on static Div, flags=%#x sub=%#x", staticChild.flags, staticRoot.sub)
 		}
 	})
 }
@@ -691,13 +775,20 @@ func TestNegativeMarginLogicalBorderAndSummarize(t *testing.T) {
 	})
 
 	t.Run("summarizeNode theme shadow, overflow contentSize, clipRect, hitExtent, subHasPrivate, prevBounds", func(t *testing.T) {
-		_, tree, pipe := newTestPipeline()
+		app, tree, pipe := newTestPipeline()
+		outerTheme := LightTheme()
+		outerTheme.Accent = RGBA(0x00ff00, 0) // Fully transparent outside so shadow expansion proves inner theme.
+		app.SetTheme(outerTheme)
 		customDark := DarkTheme()
 		customDark.Accent = RGBA(0x00ff00, 0.9)
 		shadowed := NewStyle().Width(40).Height(40).
 			Shadow(BoxShadow{Blur: 10, Spread: 2, Color: ColorAccent}).Build()
 		overflowChild := NewStyle().Width(180).Height(140).Shrink(0).Build()
-		overflowBox := NewStyle().Width(80).Height(60).OverflowHidden().Build()
+		borderW := [4]float32{2, 4, 2, 6}
+		overflowBox := NewStyle().Width(80).Height(60).
+			BorderTopWidth(borderW[0]).BorderRightWidth(borderW[1]).
+			BorderBottomWidth(borderW[2]).BorderLeftWidth(borderW[3]).
+			OverflowHidden().Build()
 
 		pos := NewState(float32(0))
 		rootEl := Func(func(cx *Cx) Element {
@@ -711,17 +802,23 @@ func TestNegativeMarginLogicalBorderAndSummarize(t *testing.T) {
 		root := tree.rootNode().children[0]
 		shadowNode := root.children[0]
 		clipNode := root.children[1]
+		clippedChild := clipNode.children[0]
 		moveNode := root.children[2]
 
-		// Shadow inkBounds expands beyond bounds using inner nodeTheme.
+		// Shadow inkBounds expands beyond bounds strictly via inner nodeTheme.
 		if shadowNode.inkBounds.Width <= shadowNode.bounds.Width {
 			t.Fatalf("expected shadow inkBounds %+v > bounds %+v", shadowNode.inkBounds, shadowNode.bounds)
 		}
 		if clipNode.contentSize.Width < 180 || clipNode.contentSize.Height < 140 {
 			t.Fatalf("overflow contentSize = %+v, want >= (180, 140)", clipNode.contentSize)
 		}
-		if clipNode.clipRect != clipNode.bounds {
-			t.Fatalf("clipRect = %+v, want %+v", clipNode.clipRect, clipNode.bounds)
+		wantViewport := Rect{Width: 400, Height: 300}
+		if clipNode.clipRect != wantViewport {
+			t.Fatalf("clipNode.clipRect = %+v, want ancestor viewport %+v", clipNode.clipRect, wantViewport)
+		}
+		wantChildClip := paddingBoxRect(clipNode.bounds, borderW)
+		if clippedChild.clipRect != wantChildClip {
+			t.Fatalf("clippedChild.clipRect = %+v, want padding box %+v", clippedChild.clipRect, wantChildClip)
 		}
 		if clipNode.hitExtent != clipNode.bounds {
 			t.Fatalf("clipped hitExtent = %+v, want %+v", clipNode.hitExtent, clipNode.bounds)
@@ -733,11 +830,45 @@ func TestNegativeMarginLogicalBorderAndSummarize(t *testing.T) {
 			t.Fatalf("commitPrevBounds did not sync prevBounds=%+v bounds=%+v", moveNode.prevBounds, moveNode.bounds)
 		}
 
-		// Move moveNode and verify clipChanged pruning still updates moveNode.prevBounds and summary.
+		// Shrinking the viewport must propagate tighter clipRect down into clipNode and clippedChild.
+		pipe.runSyncFrame(rootEl, 100, 60, 1)
+		shrunkViewport := Rect{Width: 100, Height: 60}
+		if clipNode.clipRect != shrunkViewport {
+			t.Fatalf("shrunk clipNode.clipRect = %+v, want %+v", clipNode.clipRect, shrunkViewport)
+		}
+		wantShrunkChildClip := shrunkViewport.Intersect(paddingBoxRect(clipNode.bounds, borderW))
+		if clippedChild.clipRect != wantShrunkChildClip {
+			t.Fatalf("shrunk clippedChild.clipRect = %+v, want %+v", clippedChild.clipRect, wantShrunkChildClip)
+		}
+
+		// Move moveNode and verify its bounds and prevBounds advance together.
 		pos.Set(25)
 		pipe.runSyncFrame(rootEl, 400, 300, 1)
 		if moveNode.bounds.X != 25 || moveNode.prevBounds != moveNode.bounds {
 			t.Fatalf("after move bounds=%+v prevBounds=%+v", moveNode.bounds, moveNode.prevBounds)
+		}
+
+		// Switching OverflowHidden -> OverflowVisible restores child clipRect to viewport.
+		vis := NewState(false)
+		visEl := Func(func(cx *Cx) Element {
+			st := overflowBox
+			if vis.Get(cx) {
+				st = NewStyle().Width(80).Height(60).Build()
+			}
+			return Div(Div().Style(overflowChild)).Style(st)
+		})
+		visTree := newTreeStore(NewApp())
+		visPipe := newFramePipeline(visTree, pipe.fonts)
+		visPipe.runSyncFrame(visEl, 400, 300, 1)
+		visBox := visTree.rootNode().children[0]
+		visChild := visBox.children[0]
+		if visChild.clipRect != paddingBoxRect(visBox.bounds, borderW) {
+			t.Fatalf("initial clipped child clipRect = %+v", visChild.clipRect)
+		}
+		vis.Set(true)
+		visPipe.runSyncFrame(visEl, 400, 300, 1)
+		if visChild.clipRect != wantViewport {
+			t.Fatalf("restored visible child clipRect = %+v, want %+v", visChild.clipRect, wantViewport)
 		}
 	})
 }

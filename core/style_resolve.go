@@ -39,6 +39,7 @@ func baseInheritedStyleCtx(th *Theme, dir LayoutDirection) inheritedStyleCtx {
 }
 
 func (p *framePipeline) runStylePhase(root *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool) {
+	p.checkWritablePhase("runStylePhase")
 	if root == nil {
 		return
 	}
@@ -54,6 +55,7 @@ func (p *framePipeline) runStylePhase(root *RenderNode, baseTheme *Theme, baseDi
 }
 
 func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyleCtx, inhMask inheritedDirtyMask, forceAll bool) {
+	p.checkWritablePhase("resolveStyleNode")
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
@@ -67,22 +69,29 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 	childInh := effMask
 	if ov := n.themeOverride(); ov != nil {
 		childCtx.theme = ov
+		themeChanged := effMask&inhTheme != 0 || forceAll
 		if !childCtx.hasExplicitFontSize {
 			nextSize := resolveThemeFontSize(ov)
 			if nextSize != childCtx.fontSize {
 				childCtx.fontSize = nextSize
-				childInh |= inhTextStyle
+				if themeChanged {
+					childInh |= inhTextStyle
+				}
 			}
 		}
 		if !childCtx.hasExplicitFamily && ov.FontFamily.id != childCtx.family {
 			childCtx.family = ov.FontFamily.id
-			childInh |= inhTextStyle
+			if themeChanged {
+				childInh |= inhTextStyle
+			}
 		}
 	}
 	if forceAll || hadSelfDirty || effMask != 0 {
 		nextCtx, nextInh := p.resolveSingleNodeStyle(n, childCtx, effMask)
 		childCtx = nextCtx
 		childInh |= nextInh
+	} else {
+		childCtx = inheritFromCleanNode(n, childCtx)
 	}
 	n.dirty &^= dirtyStyle | subDirtyStyle
 	n.setInhDirtyMask(0)
@@ -105,11 +114,36 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 	}
 }
 
+func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCtx {
+	if n.isTransparentHost() {
+		ctx.hidden = ctx.hidden || n.flags&flagHidden != 0
+		ctx.disabled = ctx.disabled || n.flags&flagDisabled != 0
+		ctx.private = ctx.private || n.flags&flagPrivate != 0
+		return ctx
+	}
+	rs, isResolved := n.effectiveResolvedStyle()
+	var rawText Color
+	var hasRawText bool
+	if isResolved {
+		dyn := n.cold.dynStyle
+		rawText = dyn.lastRawTextColor
+		hasRawText = dyn.hasRawTextColor
+	} else if rs != nil && rs.set[0]&sTextColor != 0 {
+		rawText = rs.rawTextColor()
+		hasRawText = true
+	}
+	ctx = applyStyleInheritance(rs, ctx, rawText, hasRawText)
+	ctx.hidden = ctx.hidden || n.flags&flagHidden != 0
+	ctx.disabled = ctx.disabled || n.flags&flagDisabled != 0
+	ctx.private = ctx.private || n.flags&flagPrivate != 0
+	return ctx
+}
+
 func (p *framePipeline) resolveSingleNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
 	if n.isTransparentHost() {
 		return p.resolveHostNodeStyle(n, ctx, effMask)
 	}
-	if n.hasStaticStyleOnly() && n.flags&(flagHasHover|flagHasFocus|flagHasActive) == 0 && !ctx.disabled && n.flags&flagOwnDisabled == 0 {
+	if n.hasStaticStyleOnly() {
 		return p.resolveStaticNodeStyle(n, ctx, effMask)
 	}
 	return p.resolveDynamicNodeStyle(n, ctx, effMask)
@@ -152,6 +186,11 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 }
 
 func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
+	if n.cold != nil && n.cold.dynStyle != nil {
+		n.cold.dynStyle.hasResolved = false
+		n.cold.dynStyle.hasRawTextColor = false
+		n.cold.dynStyle.lastRawTextColor = Color{}
+	}
 	var rs *resolvedStyle
 	if n.declaredStyle.spec != nil {
 		rs = &n.declaredStyle.spec.core
@@ -233,6 +272,9 @@ func (p *framePipeline) markStaticStyleDirty(
 	if prevOpacity != n.opacity || (effMask&inhTheme != 0 && styleUsesThemeColor(rs)) {
 		p.tree.markDirty(n, dirtyPaint)
 	}
+	if effMask&inhTheme != 0 && styleUsesThemeShadow(rs) {
+		p.tree.markDirty(n, dirtySummary)
+	}
 }
 
 func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
@@ -243,6 +285,10 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	}
 	app := p.tree.app
 	readOnly := app.isVerifyReadOnly()
+	// Defense-in-depth guard against passing a live node with paintSub into a verify pipeline.
+	if readOnly && dyn.paintSub != nil {
+		panic(lifecyclePhaseError{op: "resolveStyleNode on live node", phase: phaseVerifyReadOnly.String()})
+	}
 	effDisabled := n.flags&flagOwnDisabled != 0 || ctx.disabled
 	desiredStateFlags := n.flags & (flagHasHover | flagHasFocus | flagHasActive)
 	if effDisabled {
@@ -261,10 +307,12 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	}
 
 	hadResolved := dyn.hasResolved
-	oldHasRaw := dyn.hasRawTextColor
-	oldRaw := dyn.lastRawTextColor
+	var oldHasRaw bool
+	var oldRaw Color
 	if hadResolved {
 		p.styleScratch = dyn.resolved
+		oldHasRaw = dyn.hasRawTextColor
+		oldRaw = dyn.lastRawTextColor
 	} else {
 		p.styleScratch = resolvedStyle{}
 	}
@@ -320,10 +368,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	dyn.lastRawTextColor = rawText
 	dyn.lastStateFlags = n.flags & stateStyleFlags
 
-	var childInh inheritedDirtyMask
-	if hadResolved {
-		childInh |= diffInheritedMask(&p.styleScratch, oldHasRaw, oldRaw, dst, hasRawText, rawText)
-	}
+	childInh := diffInheritedMask(&p.styleScratch, oldHasRaw, oldRaw, dst, hasRawText, rawText)
 	if n.flags&flagHidden != prevFlags&flagHidden {
 		childInh |= inhHidden
 	}
@@ -648,6 +693,10 @@ func isPaintOnlyStyleChange(a, b *resolvedStyle, th *Theme) bool {
 	return paintCompatible(&ca, &cb, th)
 }
 
+func styleUsesThemeShadow(rs *resolvedStyle) bool {
+	return rs != nil && rs.set[1]&sShadow != 0 && rs.paintRareValues().shadow.Color.IsSemantic()
+}
+
 func styleUsesThemeColor(rs *resolvedStyle) bool {
 	if rs == nil {
 		return false
@@ -655,7 +704,7 @@ func styleUsesThemeColor(rs *resolvedStyle) bool {
 	if rs.colorTokens != 0 {
 		return true
 	}
-	return rs.set[1]&sShadow != 0 && rs.paintRareValues().shadow.Color.IsSemantic()
+	return styleUsesThemeShadow(rs)
 }
 
 func isNodeOpaque(n *RenderNode, rs *resolvedStyle, th *Theme) bool {

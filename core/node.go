@@ -146,6 +146,14 @@ type dynamicStyleCold struct {
 	paintSub         *nodeSubscriber
 }
 
+type textWidthMode uint8
+
+const (
+	textWidthDefinite textWidthMode = iota
+	textWidthMinContent
+	textWidthMaxContent
+)
+
 type textCold struct {
 	content        string
 	fontSize       float32
@@ -161,6 +169,7 @@ type textCold struct {
 	family         familyID
 	para           *text.Paragraph
 	leaf           *textLeaf
+	lastWidthMode  textWidthMode
 	layoutW        float32
 	lastScale      float32
 	lastMaxWidth   float32

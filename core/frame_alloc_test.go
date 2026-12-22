@@ -25,15 +25,26 @@ func TestPaintBindingsSteadyFrameZeroAllocs(t *testing.T) {
 	rendersBefore := pipe.counters.Renders
 	layoutsBefore := pipe.counters.Layouts
 	paintsBefore := pipe.counters.Paints
+	wantAlt := toSceneColor(alt.Resolve(app.Theme()))
+	wantBase := toSceneColor(base.Resolve(app.Theme()))
 	toggle := false
 	allocs := testing.AllocsPerRun(100, func() {
+		prevPaints := pipe.counters.Paints
 		toggle = !toggle
+		want := wantBase
 		if toggle {
 			bg.Set(alt)
+			want = wantAlt
 		} else {
 			bg.Set(base)
 		}
 		pipe.runSyncFrame(rootEl, 400, 300, 1)
+		if pipe.counters.Paints != prevPaints+1 {
+			t.Fatalf("Paints did not advance by 1: %d -> %d", prevPaints, pipe.counters.Paints)
+		}
+		if got := pipe.render.presentedScene().Quads[0].Fill; got != want {
+			t.Fatalf("PaintBindings fill = %+v, want %+v", got, want)
+		}
 	})
 	if allocs != 0 {
 		t.Fatalf("PaintBindings paint-only frame allocated %v allocs/op, want 0", allocs)
@@ -71,16 +82,27 @@ func TestHoverPaintOnlyZeroAllocs(t *testing.T) {
 	rendersBefore := pipe.counters.Renders
 	layoutsBefore := pipe.counters.Layouts
 	paintsBefore := pipe.counters.Paints
+	wantBase := toSceneColor(RGB(0x202020).Resolve(app.Theme()))
+	wantHover := toSceneColor(RGB(0x804020).Resolve(app.Theme()))
 	hovered := false
 	allocs := testing.AllocsPerRun(100, func() {
+		prevPaints := pipe.counters.Paints
 		hovered = !hovered
+		want := wantBase
 		if hovered {
 			root.flags |= flagHasHover
+			want = wantHover
 		} else {
 			root.flags &^= flagHasHover
 		}
 		tree.markDirty(root, dirtyStyle)
 		pipe.runSyncFrame(rootEl, 400, 300, 1)
+		if pipe.counters.Paints != prevPaints+1 {
+			t.Fatalf("hover Paints did not advance by 1: %d -> %d", prevPaints, pipe.counters.Paints)
+		}
+		if got := pipe.render.presentedScene().Quads[0].Fill; got != want {
+			t.Fatalf("hover fill = %+v, want %+v", got, want)
+		}
 	})
 	if allocs != 0 {
 		t.Fatalf("hover paint-only toggle allocated %v allocs/op, want 0", allocs)

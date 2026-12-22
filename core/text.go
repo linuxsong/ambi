@@ -180,11 +180,12 @@ func (tc *textCold) metricsChanged(other textCold) bool {
 		tc.family != other.family
 }
 
-func (tc *textCold) layoutCached(fonts *text.FontSystem, layoutW, maxWidthPx, scale float32, wrap, breakWords, rtl bool) *text.Paragraph {
+func (tc *textCold) layoutCached(fonts *text.FontSystem, mode textWidthMode, layoutW, maxWidthPx, scale float32, wrap, breakWords, rtl bool) *text.Paragraph {
 	if fonts == nil {
 		return nil
 	}
 	if tc.para != nil &&
+		tc.lastWidthMode == mode &&
 		tc.layoutW == layoutW &&
 		tc.lastScale == scale &&
 		tc.lastMaxWidth == maxWidthPx &&
@@ -197,6 +198,7 @@ func (tc *textCold) layoutCached(fonts *text.FontSystem, layoutW, maxWidthPx, sc
 	opt := tc.layoutOptions(maxWidthPx, wrap, breakWords, scale)
 	para := fonts.Layout(tc.content, st, opt)
 	tc.para = para
+	tc.lastWidthMode = mode
 	tc.layoutW = layoutW
 	tc.lastScale = scale
 	tc.lastMaxWidth = maxWidthPx
@@ -213,17 +215,16 @@ func (p *framePipeline) layoutTextForWidth(n *RenderNode, contentW, scale float3
 	tc := n.cold.text
 	scale = normalizeScale(scale)
 	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
+	normW := max(contentW, 0)
 	wrap := !tc.truncate
 	breakWords := tc.overflowWrap == OverflowWrapAnywhere || tc.overflowWrap == OverflowWrapBreakWord
 	// internal/text treats MaxWidth <= 0 as unbounded; clamp non-positive widths to 1 px.
-	maxWidthPx := contentW * scale
-	if contentW <= 0 {
+	// Definite widths keep OverflowWrapBreakWord enabled (only MinContent disables it).
+	maxWidthPx := normW * scale
+	if normW <= 0 {
 		maxWidthPx = 1
-		if tc.overflowWrap != OverflowWrapAnywhere {
-			breakWords = false
-		}
 	}
-	tc.layoutCached(p.fonts, contentW, maxWidthPx, scale, wrap, breakWords, rtl)
+	tc.layoutCached(p.fonts, textWidthDefinite, normW, maxWidthPx, scale, wrap, breakWords, rtl)
 }
 
 type textLeaf struct {
@@ -246,11 +247,11 @@ func (l *textLeaf) Measure(known layout.Size[float32], available layout.Size[lay
 	tc := n.cold.text
 	scale := normalizeScale(l.pipeline.layoutScale)
 	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
-	layoutW, maxWidthPx, wrap, breakWords := resolveTextWidthConstraint(known.Width, available.Width, scale, tc)
+	mode, layoutW, maxWidthPx, wrap, breakWords := resolveTextWidthConstraint(known.Width, available.Width, scale, tc)
 	if tc.truncate {
 		wrap = false
 	}
-	para := tc.layoutCached(l.pipeline.fonts, layoutW, maxWidthPx, scale, wrap, breakWords, rtl)
+	para := tc.layoutCached(l.pipeline.fonts, mode, layoutW, maxWidthPx, scale, wrap, breakWords, rtl)
 	if para == nil {
 		return layout.Size[float32]{}
 	}
@@ -275,10 +276,14 @@ func (l *textLeaf) Baselines(content layout.Size[float32]) layout.LeafBaselines 
 		return layout.LeafBaselines{}
 	}
 	n := l.pipeline.tree.arena.resolve(l.nodeID)
-	if n == nil || n.cold == nil || n.cold.text == nil || n.cold.text.para == nil {
+	if n == nil || n.cold == nil || n.cold.text == nil {
 		return layout.LeafBaselines{}
 	}
 	scale := normalizeScale(l.pipeline.layoutScale)
+	l.pipeline.layoutTextForWidth(n, content.Width, scale)
+	if n.cold.text.para == nil {
+		return layout.LeafBaselines{}
+	}
 	b := n.cold.text.para.Baseline / scale
 	if b > content.Height && content.Height > 0 {
 		b = content.Height
@@ -286,25 +291,29 @@ func (l *textLeaf) Baselines(content layout.Size[float32]) layout.LeafBaselines 
 	return layout.LeafBaselines{First: b, Last: b, HasFirst: true, HasLast: true}
 }
 
-func resolveTextWidthConstraint(knownW float32, availW layout.AvailableSpace, scale float32, tc *textCold) (layoutW, maxWidthPx float32, wrap, breakWords bool) {
+func resolveTextWidthConstraint(knownW float32, availW layout.AvailableSpace, scale float32, tc *textCold) (mode textWidthMode, layoutW, maxWidthPx float32, wrap, breakWords bool) {
 	breakWords = tc.overflowWrap == OverflowWrapAnywhere || tc.overflowWrap == OverflowWrapBreakWord
 	if !math.IsNaN(float64(knownW)) {
-		if knownW <= 0 {
-			return knownW, 1, true, tc.overflowWrap == OverflowWrapAnywhere
+		normW := max(knownW, 0)
+		maxW := normW * scale
+		if normW <= 0 {
+			maxW = 1
 		}
-		return knownW, knownW * scale, true, breakWords
+		return textWidthDefinite, normW, maxW, true, breakWords
 	}
 	switch availW.Kind {
 	case layout.AvailableDefinite:
-		if availW.Value <= 0 {
-			return availW.Value, 1, true, tc.overflowWrap == OverflowWrapAnywhere
+		normW := max(availW.Value, 0)
+		maxW := normW * scale
+		if normW <= 0 {
+			maxW = 1
 		}
-		return availW.Value, availW.Value * scale, true, breakWords
+		return textWidthDefinite, normW, maxW, true, breakWords
 	case layout.AvailableMinContent:
-		return float32(math.NaN()), 1, true, tc.overflowWrap == OverflowWrapAnywhere
+		return textWidthMinContent, 0, 1, true, tc.overflowWrap == OverflowWrapAnywhere
 	case layout.AvailableMaxContent:
-		return float32(math.NaN()), 0, false, breakWords
+		return textWidthMaxContent, 0, 0, false, breakWords
 	default:
-		return float32(math.NaN()), 0, false, breakWords
+		return textWidthMaxContent, 0, 0, false, breakWords
 	}
 }

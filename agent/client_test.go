@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -218,5 +221,166 @@ func TestClientTypedContextMethods(t *testing.T) {
 	}
 	if wt, err := c.WaitContext(ctx, agent.WaitParams{}); err != nil || wt.Rev != 4 {
 		t.Fatalf("WaitContext: %+v, %v", wt, err)
+	}
+}
+
+type trackedReadCloser struct {
+	readFn    func([]byte) (int, error)
+	closeErr  error
+	closes    atomic.Int32
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newTrackedReadCloser(readFn func([]byte) (int, error), closeErr error) *trackedReadCloser {
+	return &trackedReadCloser{
+		readFn:   readFn,
+		closeErr: closeErr,
+		closed:   make(chan struct{}),
+	}
+}
+
+func (r *trackedReadCloser) Read(p []byte) (int, error) { return r.readFn(p) }
+
+func (r *trackedReadCloser) Close() error {
+	r.closes.Add(1)
+	r.closeOnce.Do(func() { close(r.closed) })
+	return r.closeErr
+}
+
+type trackedWriteCloser struct {
+	wrote     chan struct{}
+	wroteOnce sync.Once
+	closeErr  error
+	closes    atomic.Int32
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func newTrackedWriteCloser(closeErr error) *trackedWriteCloser {
+	return &trackedWriteCloser{
+		wrote:    make(chan struct{}),
+		closeErr: closeErr,
+		closed:   make(chan struct{}),
+	}
+}
+
+func (w *trackedWriteCloser) Write(p []byte) (int, error) {
+	w.wroteOnce.Do(func() { close(w.wrote) })
+	return len(p), nil
+}
+
+func (w *trackedWriteCloser) Close() error {
+	w.closes.Add(1)
+	w.closeOnce.Do(func() { close(w.closed) })
+	return w.closeErr
+}
+
+func waitClosed(t *testing.T, name string, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s to close", name)
+	}
+}
+
+func TestClientReadExitClosesStreams(t *testing.T) {
+	t.Run("peer EOF closes streams once", func(t *testing.T) {
+		r := newTrackedReadCloser(func([]byte) (int, error) { return 0, io.EOF }, nil)
+		w := newTrackedWriteCloser(nil)
+		c := agent.NewClient(r, w)
+		waitClosed(t, "reader", r.closed)
+		waitClosed(t, "writer", w.closed)
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close after EOF: %v", err)
+		}
+		if r.closes.Load() != 1 || w.closes.Load() != 1 {
+			t.Fatalf("close counts: r=%d w=%d, want 1/1", r.closes.Load(), w.closes.Load())
+		}
+	})
+
+	t.Run("reader error fails pending and closes streams", func(t *testing.T) {
+		readErr := errors.New("boom read")
+		release := make(chan struct{})
+		r := newTrackedReadCloser(func([]byte) (int, error) {
+			<-release
+			return 0, readErr
+		}, nil)
+		w := newTrackedWriteCloser(nil)
+		c := agent.NewClient(r, w)
+
+		callErr := make(chan error, 1)
+		go func() {
+			_, err := c.Windows()
+			callErr <- err
+		}()
+		select {
+		case <-w.wrote:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for request write")
+		}
+		close(release)
+
+		select {
+		case err := <-callErr:
+			if !errors.Is(err, readErr) {
+				t.Fatalf("pending call error = %v, want %v", err, readErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for pending call failure")
+		}
+		waitClosed(t, "reader", r.closed)
+		waitClosed(t, "writer", w.closed)
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close after reader error: %v", err)
+		}
+		if r.closes.Load() != 1 || w.closes.Load() != 1 {
+			t.Fatalf("close counts: r=%d w=%d, want 1/1", r.closes.Load(), w.closes.Load())
+		}
+	})
+
+	t.Run("subsequent Close returns first close error", func(t *testing.T) {
+		closeErrR := errors.New("close r")
+		closeErrW := errors.New("close w")
+		r := newTrackedReadCloser(func([]byte) (int, error) { return 0, io.EOF }, closeErrR)
+		w := newTrackedWriteCloser(closeErrW)
+		c := agent.NewClient(r, w)
+		waitClosed(t, "reader", r.closed)
+		waitClosed(t, "writer", w.closed)
+
+		for i := range 2 {
+			err := c.Close()
+			if !errors.Is(err, closeErrR) || !errors.Is(err, closeErrW) {
+				t.Fatalf("Close call %d error = %v, want both %v and %v", i+1, err, closeErrR, closeErrW)
+			}
+		}
+		if r.closes.Load() != 1 || w.closes.Load() != 1 {
+			t.Fatalf("close counts: r=%d w=%d, want 1/1", r.closes.Load(), w.closes.Load())
+		}
+	})
+}
+
+func TestErrorCode(t *testing.T) {
+	var typedNil *agent.Error
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"nil", nil, ""},
+		{"typed nil", typedNil, ""},
+		{"wrapped typed nil", fmt.Errorf("wrap: %w", typedNil), ""},
+		{"direct", &agent.Error{Code: agent.ErrFailed, Message: "failed"}, agent.ErrFailed},
+		{"multi-layer wrap", fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", &agent.Error{Code: agent.ErrStale})), agent.ErrStale},
+		{"joined", errors.Join(errors.New("other"), &agent.Error{Code: agent.ErrTimeout}), agent.ErrTimeout},
+		{"plain error", errors.New("plain"), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := agent.ErrorCode(tc.err); got != tc.want {
+				t.Fatalf("ErrorCode(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
 	}
 }

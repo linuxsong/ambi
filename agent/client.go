@@ -24,6 +24,7 @@ type Client struct {
 	err       error
 	done      chan struct{}
 	closeOnce sync.Once
+	closeErr  error
 }
 
 // NewClient starts reading responses from r and writes requests to w.
@@ -62,7 +63,6 @@ func (c *Client) failPending(err error) {
 }
 
 func (c *Client) closeStreams() error {
-	var closeErr error
 	c.closeOnce.Do(func() {
 		var errs []error
 		var rc io.Closer
@@ -77,9 +77,9 @@ func (c *Client) closeStreams() error {
 				errs = append(errs, err)
 			}
 		}
-		closeErr = errors.Join(errs...)
+		c.closeErr = errors.Join(errs...)
 	})
-	return closeErr
+	return c.closeErr
 }
 
 func isStdFile(v any, std *os.File) bool {
@@ -125,7 +125,7 @@ func (c *Client) read(r io.Reader) {
 		resp, err := decodeResponse(sc.Bytes())
 		if err != nil {
 			c.failPending(fmt.Errorf("agent: invalid response: %w", err))
-			c.closeStreams()
+			_ = c.closeStreams()
 			return
 		}
 		c.mu.Lock()
@@ -139,6 +139,7 @@ func (c *Client) read(r io.Reader) {
 		}
 	}
 	c.failPending(sc.Err())
+	_ = c.closeStreams()
 }
 
 // write holds the send slot until Write actually returns. An arbitrary
@@ -339,7 +340,8 @@ func (c *Client) WaitContext(ctx context.Context, p WaitParams) (WaitResult, err
 
 // ErrorCode returns the protocol error code of err, or "".
 func ErrorCode(err error) string {
-	if e, ok := err.(*Error); ok {
+	var e *Error
+	if errors.As(err, &e) && e != nil {
 		return e.Code
 	}
 	return ""

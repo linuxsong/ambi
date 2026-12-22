@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -296,5 +297,69 @@ func TestFormatURIListAndGnomeCopiedFilesRoundTrip(t *testing.T) {
 	}
 	if got := FormatFileURI("relative/path.txt"); got != "" {
 		t.Fatalf("FormatFileURI relative = %q, want empty", got)
+	}
+}
+
+func TestFormatFileURI(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"empty", "", ""},
+		{"nul only", "\x00", ""},
+		{"relative", "relative/path.txt", ""},
+		{"posix backslash", `/tmp/a\b.txt`, "file:///tmp/a%5Cb.txt"},
+		{"posix leading backslash", `/\server/share`, "file:///%5Cserver/share"},
+		{"posix triple slash backslash", `///tmp/a\b.txt`, "file:///tmp/a%5Cb.txt"},
+		{"posix triple slash leading backslash", `///\server/share`, "file:///%5Cserver/share"},
+		{"windows drive backslash", `C:\Users\demo\dir a\b.txt`, "file:///C:/Users/demo/dir%20a/b.txt"},
+		{"windows drive slash", `C:/a/b`, "file:///C:/a/b"},
+		{"windows drive root", `C:`, "file:///C:/"},
+		{"windows drive relative", `C:foo`, ""},
+		{"unc backslash path", `\\fileserver\share\dir a\b.txt`, "file://fileserver/share/dir%20a/b.txt"},
+		{"unc backslash host only", `\\fileserver`, "file://fileserver/"},
+		{"unc fqdn trailing dot", `\\fileserver.local.\share\a.txt`, "file://fileserver.local./share/a.txt"},
+		{"unc ipv4", `\\192.168.1.10\share\a.txt`, "file://192.168.1.10/share/a.txt"},
+		{"unc ipv6", `\\[2001:db8::1]\share\a.txt`, "file://[2001:db8::1]/share/a.txt"},
+		{"unc slash path", `//fileserver/share/a.txt`, "file://fileserver/share/a.txt"},
+		{"unc slash host only", `//fileserver`, "file://fileserver/"},
+		{"reject two backslashes", `\\`, ""},
+		{"reject three backslashes", `\\\`, ""},
+		{"reject two backslashes and slash", `\\/`, ""},
+		{"reject two slashes", `//`, ""},
+		{"reject slash unc backslash host", `//\server/share`, ""},
+		{"reject slash unc single backslash", `//\`, ""},
+		{"reject slash unc embedded backslash", `//a\b/share`, ""},
+		{"reject device dot", `\\.\pipe\foo`, ""},
+		{"reject dotdot", `\\..\share`, ""},
+		{"reject triple dot", `\\...\share`, ""},
+		{"reject leading dot host", `\\.foo\share`, ""},
+		{"reject double dot host", `\\foo..bar\share`, ""},
+		{"reject extended prefix", `\\?\C:\foo`, ""},
+		{"reject userinfo", `\\evil@host\share`, ""},
+		{"reject space in host", `\\host name\share`, ""},
+		{"reject query in host", `\\host?q=1\share`, ""},
+		{"reject fragment in host", `\\host#frag\share`, ""},
+		{"reject port in host", `\\host:445\share`, ""},
+		{"reject percent in host", `\\host%2fbad\share`, ""},
+		{"reject bad ipv6", `//[bad-ipv6]/share`, ""},
+		{"reject zoned ipv6", `//[fe80::1%eth0]/share`, ""},
+		{"reject overlong host", "//" + strings.Repeat("a", 256) + "/share", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := FormatFileURI(tc.in); got != tc.want {
+				t.Fatalf("FormatFileURI(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+	if runtime.GOOS != "windows" {
+		const orig = `/tmp/a\b.txt`
+		uri := FormatFileURI(orig)
+		got, ok := DecodeFileURI(uri)
+		if !ok || got != orig {
+			t.Fatalf("DecodeFileURI(%q) = (%q, %v), want (%q, true)", uri, got, ok, orig)
+		}
 	}
 }

@@ -423,6 +423,9 @@ func (n *Node) prune(levels int) *Node {
 	c.Children = nil
 	if levels > 0 {
 		for _, k := range n.Children {
+			if k == nil {
+				continue
+			}
 			c.Children = append(c.Children, k.prune(levels-1))
 		}
 	}

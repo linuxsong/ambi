@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/netip"
 	"path"
 	"slices"
 	"strings"
@@ -432,35 +433,66 @@ func isASCIIAlpha(b byte) bool {
 }
 
 // FormatFileURI encodes an absolute local filesystem path (POSIX, Windows drive,
-// or Windows UNC) as a file:// URI. Relative paths return "".
+// or Windows UNC) as a file:// URI. Relative paths and invalid hosts return "".
 func FormatFileURI(rawPath string) string {
 	cleanedRaw := strings.ReplaceAll(rawPath, "\x00", "")
 	if cleanedRaw == "" {
 		return ""
 	}
-	slashed := strings.ReplaceAll(cleanedRaw, "\\", "/")
-	if len(slashed) >= 2 && isASCIIAlpha(slashed[0]) && slashed[1] == ':' {
-		if len(slashed) > 2 && slashed[2] != '/' {
+	if len(cleanedRaw) >= 2 && isASCIIAlpha(cleanedRaw[0]) && cleanedRaw[1] == ':' {
+		if len(cleanedRaw) > 2 && cleanedRaw[2] != '\\' && cleanedRaw[2] != '/' {
 			return "" // drive-relative path (e.g. C:foo)
 		}
-		rest := path.Clean("/" + slashed[2:])
-		return "file:///" + string(slashed[0]) + ":" + escapeURIPath(rest)
+		rest := strings.ReplaceAll(cleanedRaw[2:], "\\", "/")
+		return "file:///" + string(cleanedRaw[0]) + ":" + escapeURIPath(path.Clean("/"+rest))
 	}
-	if strings.HasPrefix(slashed, "//") && (len(slashed) == 2 || slashed[2] != '/') {
-		withoutSlashes := strings.TrimPrefix(slashed, "//")
-		host, rest, hasRest := strings.Cut(withoutSlashes, "/")
-		if host == "" || hasASCIIControl(host) {
+	if strings.HasPrefix(cleanedRaw, "\\\\") {
+		if len(cleanedRaw) <= 2 || cleanedRaw[2] == '\\' || cleanedRaw[2] == '/' {
 			return ""
 		}
-		if !hasRest {
-			return "file://" + host + "/"
-		}
-		return "file://" + host + escapeURIPath(path.Clean("/"+rest))
+		return formatUNCFileURI(cleanedRaw[2:], true)
 	}
-	if !strings.HasPrefix(slashed, "/") {
+	if strings.HasPrefix(cleanedRaw, "//") && (len(cleanedRaw) == 2 || cleanedRaw[2] != '/') {
+		return formatUNCFileURI(cleanedRaw[2:], false)
+	}
+	if !strings.HasPrefix(cleanedRaw, "/") {
 		return ""
 	}
-	return "file://" + escapeURIPath(path.Clean(slashed))
+	return "file://" + escapeURIPath(path.Clean(cleanedRaw))
+}
+
+func formatUNCFileURI(raw string, convertBackslash bool) string {
+	if convertBackslash {
+		raw = strings.ReplaceAll(raw, "\\", "/")
+	}
+	host, rest, hasRest := strings.Cut(raw, "/")
+	if !isValidUNCHost(host) {
+		return ""
+	}
+	if !hasRest {
+		return "file://" + host + "/"
+	}
+	return "file://" + host + escapeURIPath(path.Clean("/"+rest))
+}
+
+func isValidUNCHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		addr, err := netip.ParseAddr(host[1 : len(host)-1])
+		return err == nil && addr.Is6() && addr.Zone() == ""
+	}
+	if len(host) > 255 || strings.HasPrefix(host, ".") || strings.Contains(host, "..") {
+		return false
+	}
+	for i := range len(host) {
+		c := host[i]
+		if !isASCIIAlpha(c) && (c < '0' || c > '9') && c != '-' && c != '.' && c != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func escapeURIPath(p string) string {

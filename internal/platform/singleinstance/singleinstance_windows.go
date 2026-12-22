@@ -46,9 +46,9 @@ func (l *winLock) Close() error {
 }
 
 func (l *winLock) closeHandles(closeHandle func(windows.Handle) error) {
-	// We requested no initial ownership from CreateMutex. Drop our handle
-	// first so new launches can become primary before the pipe goes away.
-	for _, h := range []*windows.Handle{&l.mutex, &l.pipe, &l.stopEvent} {
+	// Close the pipe before releasing the mutex so a new primary can
+	// immediately claim FILE_FLAG_FIRST_PIPE_INSTANCE.
+	for _, h := range []*windows.Handle{&l.pipe, &l.stopEvent, &l.mutex} {
 		if *h != 0 {
 			_ = closeHandle(*h)
 			*h = 0
@@ -136,8 +136,8 @@ func Acquire(appID string, payload ForwardPayload, onForward func(ForwardPayload
 	}
 	stopEvent, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
-		_ = windows.CloseHandle(h)
 		_ = windows.CloseHandle(pipe)
+		_ = windows.CloseHandle(h)
 		return nil, false, err
 	}
 
@@ -147,8 +147,8 @@ func Acquire(appID string, payload ForwardPayload, onForward func(ForwardPayload
 	return l, false, nil
 }
 
-// A previous primary can still be closing its pipe just after releasing
-// the mutex. Keep first-instance protection on every attempt.
+// A just-closed primary can briefly leave client handles releasing before the
+// OS allows recreating the pipe. Keep first-instance protection on every attempt.
 func createPrimaryPipe(create func() (windows.Handle, error)) (windows.Handle, error) {
 	for attempt := 0; ; attempt++ {
 		h, err := create()
@@ -167,42 +167,82 @@ func (l *winLock) serve(onForward func(ForwardPayload)) {
 	}
 	defer func() { _ = windows.CloseHandle(ioEvent) }()
 
-	for !l.closed.Load() {
-		if !l.waitConnect(ioEvent) {
-			if l.closed.Load() {
-				return
-			}
-			continue
-		}
-		l.handleClient(ioEvent, onForward)
-		_ = windows.DisconnectNamedPipe(l.pipe)
-	}
+	runPipeServeLoop(
+		l.closed.Load,
+		func() pipeAcceptStatus { return l.waitConnect(ioEvent) },
+		func() { l.handleClient(ioEvent, onForward) },
+		l.disconnectPipe,
+		func(d time.Duration) bool { return waitStopOrTimeout(l.stopEvent, d) },
+	)
 }
 
-func (l *winLock) waitConnect(ioEvent windows.Handle) bool {
+func (l *winLock) disconnectPipe() bool {
+	err := windows.DisconnectNamedPipe(l.pipe)
+	return err == nil || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED)
+}
+
+func classifyPipeConnectError(err error) pipeAcceptStatus {
+	if errors.Is(err, windows.ERROR_NO_DATA) ||
+		errors.Is(err, windows.ERROR_BROKEN_PIPE) ||
+		errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) ||
+		errors.Is(err, windows.ERROR_OPERATION_ABORTED) {
+		return pipeAcceptRetry
+	}
+	return pipeAcceptFatal
+}
+
+func waitStopOrTimeout(stopEvent windows.Handle, d time.Duration) bool {
+	var ms uint32
+	if d > 0 {
+		msInt := min(max(d.Milliseconds(), 1), int64(windows.INFINITE)-1)
+		ms = uint32(msInt)
+	}
+	wait, err := windows.WaitForSingleObject(stopEvent, ms)
+	return err == nil && wait == uint32(windows.WAIT_TIMEOUT)
+}
+
+func (l *winLock) waitConnect(ioEvent windows.Handle) pipeAcceptStatus {
 	if err := windows.ResetEvent(ioEvent); err != nil {
-		return false
+		if l.closed.Load() {
+			return pipeAcceptClosed
+		}
+		return pipeAcceptFatal
 	}
 	ov := windows.Overlapped{HEvent: ioEvent}
 	err := windows.ConnectNamedPipe(l.pipe, &ov)
 	if err == nil || errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
-		return !l.closed.Load()
+		if l.closed.Load() {
+			return pipeAcceptClosed
+		}
+		return pipeAcceptConnected
 	}
 	if !errors.Is(err, windows.ERROR_IO_PENDING) {
-		return false
+		if l.closed.Load() {
+			return pipeAcceptClosed
+		}
+		return classifyPipeConnectError(err)
 	}
 	wait, err := windows.WaitForMultipleObjects([]windows.Handle{l.stopEvent, ioEvent}, false, windows.INFINITE)
 	if err != nil || wait != windows.WAIT_OBJECT_0+1 {
 		_ = windows.CancelIoEx(l.pipe, &ov)
 		var dummy uint32
 		_ = windows.GetOverlappedResult(l.pipe, &ov, &dummy, true)
-		return false
+		if (err == nil && wait == windows.WAIT_OBJECT_0) || l.closed.Load() {
+			return pipeAcceptClosed
+		}
+		return pipeAcceptFatal
 	}
 	var dummy uint32
 	if err := windows.GetOverlappedResult(l.pipe, &ov, &dummy, false); err != nil && !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
-		return false
+		if l.closed.Load() {
+			return pipeAcceptClosed
+		}
+		return classifyPipeConnectError(err)
 	}
-	return !l.closed.Load()
+	if l.closed.Load() {
+		return pipeAcceptClosed
+	}
+	return pipeAcceptConnected
 }
 
 func (l *winLock) handleClient(ioEvent windows.Handle, onForward func(ForwardPayload)) {

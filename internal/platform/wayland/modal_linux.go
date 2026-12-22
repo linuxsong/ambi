@@ -155,19 +155,12 @@ func (w *window) SetModalBlocked(blocked bool) {
 	if w.closed || w.panel != nil || w.modalBlocked == blocked {
 		return
 	}
-	syncCursor := w.p != nil && w.p.input != nil && !w.p.skipNativeCleanup()
-	if syncCursor {
-		w.p.input.flushWindowMotion(w, false)
-		if w.closed || w.modalBlocked == blocked || w.p.ffiTripped() {
-			return
-		}
-	}
 	w.modalBlocked = blocked
 	if blocked {
 		w.pressSeat = 0
 		w.pressSerial = 0
 	}
-	if syncCursor {
+	if w.p != nil && w.p.input != nil && !w.p.skipNativeCleanup() {
 		for _, s := range w.p.input.seats {
 			if s != nil && s.pointed == w {
 				s.applyCursor()

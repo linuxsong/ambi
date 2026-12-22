@@ -499,14 +499,18 @@ func loadSingleDispatch() func(display, queue uintptr) int32 {
 // Give each queue its own budget so input cannot crowd out frame feedback.
 const maxEventsPerQueue = 64
 
-func (p *Platform) dispatchBatch(queue uintptr) bool {
+func (p *Platform) dispatchBatch(queue uintptr) (ok bool) {
 	if queue == 0 && p.input != nil {
 		prev := p.input.dispatching
 		p.input.dispatching = true
 		defer func() {
 			p.input.dispatching = prev
-			if !prev && !p.ffiTripped() {
-				p.input.flushPendingMotions()
+			if !prev {
+				if ok && !p.ffiTripped() && !p.shuttingDown {
+					p.input.flushPendingMotion(true)
+				} else {
+					p.input.discardPendingMotion()
+				}
 			}
 		}()
 	}
@@ -776,16 +780,12 @@ func postOrderWaylandWindows(windows map[uintptr]*window) []*window {
 func (p *Platform) forgetListenersLocal() {
 	p.feedbackMu.Lock()
 	for proxy, id := range p.feedbackTokens {
-		if id != 0 {
-			listeners.Delete(id)
-		}
+		deleteListener(id)
 		delete(p.feedbackTokens, proxy)
 	}
 	p.feedbackMu.Unlock()
 	for proxy, id := range p.tokens {
-		if id != 0 {
-			listeners.Delete(id)
-		}
+		deleteListener(id)
 		delete(p.tokens, proxy)
 	}
 }
@@ -836,6 +836,9 @@ func (p *Platform) shutdown() {
 	}
 	p.running = false
 	p.shuttingDown = true
+	if p.input != nil {
+		p.input.discardPendingMotion()
+	}
 	p.WatchDisplays(nil)
 	if p.ffiTripped() {
 		p.minimalTeardownOnFatal()

@@ -112,10 +112,6 @@ func (s *inputSeat) directDown(d *directPointer, serial, time uint32) {
 	if w == nil || w.closed || w.hidden || w.handler == nil {
 		return
 	}
-	s.flushPendingMotion(true)
-	if w.closed || w.hidden || w.handler == nil || s.ffiTripped() {
-		return
-	}
 	s.recordSerial(serial, w)
 	if s.directGrab != nil || s.pressedButtons != 0 || s.captionGrabs[w] != nil {
 		return
@@ -149,8 +145,7 @@ func (s *inputSeat) directDown(d *directPointer, serial, time uint32) {
 }
 
 func (s *inputSeat) directMove(d *directPointer) {
-	s.flushPendingMotion(true)
-	if w := d.window; w != nil && !w.closed && !w.hidden && w.handler != nil && !s.ffiTripped() &&
+	if w := d.window; w != nil && !w.closed && !w.hidden && w.handler != nil &&
 		s.pressedButtons == 0 && (s.directGrab == nil || s.directGrab == d) && !d.chromeOnly {
 		w.resumeInput()
 		w.handler.Pointer(s.directEvent(d, platform.PointerMove))
@@ -158,12 +153,6 @@ func (s *inputSeat) directMove(d *directPointer) {
 }
 
 func (s *inputSeat) directUp(d *directPointer, cancelled bool) {
-	if s.directGrab != d {
-		return
-	}
-	// Flush pointer motions received under directGrab before clearing it so
-	// suppressed mouse moves cannot leak out as post-release events.
-	s.flushPendingMotion(true)
 	if s.directGrab != d {
 		return
 	}
@@ -188,10 +177,9 @@ func (s *inputSeat) directUp(d *directPointer, cancelled bool) {
 }
 
 func (s *inputSeat) directLeave(d *directPointer) {
-	s.flushPendingMotion(true)
 	w := d.window
 	d.window = nil
-	if w != nil && !w.closed && w.handler != nil && !s.ffiTripped() && s.pressedButtons == 0 && s.directGrab == nil {
+	if w != nil && !w.closed && w.handler != nil && s.pressedButtons == 0 && s.directGrab == nil {
 		w.handler.Pointer(s.directEvent(d, platform.PointerLeave))
 	}
 }

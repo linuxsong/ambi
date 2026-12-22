@@ -1094,18 +1094,8 @@ func (w *window) exitFullscreenForHide() bool {
 	return w.stillHiding()
 }
 
-func (w *window) flushPendingMotionForLifecycle() {
-	if w.p != nil && w.p.input != nil && !w.p.shuttingDown && !w.p.ffiTripped() {
-		w.p.input.flushWindowMotion(w, false)
-	}
-}
-
 func (w *window) hideSurface() {
 	if w.hidden || w.closed {
-		return
-	}
-	w.flushPendingMotionForLifecycle()
-	if w.hidden || w.closed || w.p.ffiTripped() {
 		return
 	}
 	// Mark hidden up front so synchronous teardown callbacks (such as IME Preedit)
@@ -1402,10 +1392,6 @@ func (w *window) SetFullScreen(fullScreen bool) {
 // Placement implements platform.GeometryWindow (always empty on Wayland).
 func (w *window) Placement() string { return "" }
 func (w *window) Close() {
-	if w.closed || w.p.ffiTripped() {
-		return
-	}
-	w.flushPendingMotionForLifecycle()
 	if w.closed || w.p.ffiTripped() {
 		return
 	}

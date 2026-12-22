@@ -156,9 +156,6 @@ func (s *inputSeat) setKeymap(format uint32, fd, size int) {
 }
 
 func (s *inputSeat) resetKeys() {
-	if s.mods != 0 {
-		s.flushPendingMotion(true)
-	}
 	s.stopRepeat()
 	s.mods = 0
 	if s.x != nil && s.compose != 0 {
@@ -231,7 +228,6 @@ func (s *inputSeat) keyboardEvent(op uint32, a []uintptr) {
 			s.focus(nil)
 		}
 	case 3: // key: the evdev offset is part of the XKB v1 keymap contract.
-		s.flushPendingMotion(true)
 		if s.focused != nil && uint32(a[3]) < 2 {
 			s.recordSerial(uint32(a[0]), s.focused)
 		}
@@ -259,15 +255,11 @@ func (s *inputSeat) keyboardEvent(op uint32, a []uintptr) {
 			return
 		}
 		s.x.updateMask(s.state, uint32(a[1]), uint32(a[2]), uint32(a[3]), 0, 0, uint32(a[4]))
-		var nextMods platform.Modifiers
+		s.mods = 0
 		for j, name := range [...]string{"Shift", "Control", "Mod1", "Mod4"} {
 			if s.x.modActive(s.state, name, 1<<3) > 0 {
-				nextMods |= 1 << j
+				s.mods |= 1 << j
 			}
-		}
-		if nextMods != s.mods {
-			s.flushPendingMotion(true)
-			s.mods = nextMods
 		}
 	case 5: // repeat_info
 		s.stopRepeat()

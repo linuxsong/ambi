@@ -358,8 +358,11 @@ func TestEachAndEachListContracts(t *testing.T) {
 		if ver, reactive := tgt.eachVersion(nil); ver != 0 || reactive {
 			t.Fatalf("nil source %d eachVersion = (%d, %v), want (0, false)", i, ver, reactive)
 		}
-		if splices, ver, ok := tgt.eachSplicesSince(0); splices != nil || ver != 0 || !ok {
-			t.Fatalf("nil source %d eachSplicesSince = (%v, %d, %v), want (nil, 0, true)", i, splices, ver, ok)
+		if splices, ver, ok := tgt.eachSplicesSince(0); splices != nil || ver != 0 || ok {
+			t.Fatalf("nil source %d eachSplicesSince(0) = (%v, %d, %v), want (nil, 0, false)", i, splices, ver, ok)
+		}
+		if splices, ver, ok := tgt.eachSplicesSince(5); splices != nil || ver != 0 || ok {
+			t.Fatalf("nil source %d eachSplicesSince(5) = (%v, %d, %v), want (nil, 0, false)", i, splices, ver, ok)
 		}
 		assertPanics(t, "empty EachList eachKeyAt", func() { _ = tgt.eachKeyAt(nil, 0) })
 		assertPanics(t, "empty EachList eachBuildAt", func() { _ = tgt.eachBuildAt(nil, 0) })
@@ -397,6 +400,8 @@ func TestEachAndEachListContracts(t *testing.T) {
 		t.Fatalf("EachList.eachVersion = (%d, %v), want (0, true)", v0, reactive)
 	}
 	var nilCx *Cx
+	var nilCC *computedContext
+	var nilVRC *verifyReadContext
 	for _, ph := range []framePhase{phaseBuild, phaseComputed} {
 		app.withPhase(ph, func() {
 			assertLifecyclePanic(t, ph.String()+" eachLen(nil)", func() { _ = listTgt.eachLen(nil) })
@@ -405,6 +410,9 @@ func TestEachAndEachListContracts(t *testing.T) {
 			assertLifecyclePanic(t, ph.String()+" eachKeyAt((*Cx)(nil), 0)", func() { _ = listTgt.eachKeyAt(nilCx, 0) })
 			assertLifecyclePanic(t, ph.String()+" eachBuildAt(nil, 0)", func() { _ = listTgt.eachBuildAt(nil, 0) })
 			assertLifecyclePanic(t, ph.String()+" eachVersion(nil)", func() { _, _ = listTgt.eachVersion(nil) })
+			assertLifecyclePanic(t, ph.String()+" eachVersion((*Cx)(nil))", func() { _, _ = listTgt.eachVersion(nilCx) })
+			assertLifecyclePanic(t, ph.String()+" eachVersion((*computedContext)(nil))", func() { _, _ = listTgt.eachVersion(nilCC) })
+			assertLifecyclePanic(t, ph.String()+" eachVersion((*verifyReadContext)(nil))", func() { _, _ = listTgt.eachVersion(nilVRC) })
 		})
 	}
 	if listTgt.eachKeyAt(nil, 0) != "root/a%1" {
@@ -628,6 +636,21 @@ func TestControlFlowNilCheckableZeroReflection(t *testing.T) {
 	if splices, ver, ok := nilEach.eachSplicesSince(0); splices != nil || ver != 0 || ok {
 		t.Fatalf("nil eachElement.eachSplicesSince = (%v, %d, %v)", splices, ver, ok)
 	}
+	if ver, reac := nilEachList.eachVersion(nil); ver != 0 || reac {
+		t.Fatalf("nil eachListElement.eachVersion = (%d, %v)", ver, reac)
+	}
+	if splices, ver, ok := nilEachList.eachSplicesSince(0); splices != nil || ver != 0 || ok {
+		t.Fatalf("nil eachListElement.eachSplicesSince(0) = (%v, %d, %v), want (nil, 0, false)", splices, ver, ok)
+	}
+	if splices, ver, ok := nilEachList.eachSplicesSince(5); splices != nil || ver != 0 || ok {
+		t.Fatalf("nil eachListElement.eachSplicesSince(5) = (%v, %d, %v), want (nil, 0, false)", splices, ver, ok)
+	}
+	if child, ok := unwrapFlowStep(nilBranch); child != nil || ok {
+		t.Fatalf("unwrapFlowStep(nilBranch) = (%#v, %v), want (nil, false)", child, ok)
+	}
+	if child, ok := unwrapFlowStep(nilGuard); child != nil || ok {
+		t.Fatalf("unwrapFlowStep(nilGuard) = (%#v, %v), want (nil, false)", child, ok)
+	}
 }
 
 func TestMixFlowBranchFragmentAndKey(t *testing.T) {
@@ -685,4 +708,33 @@ func TestMixFlowBranchFragmentAndKey(t *testing.T) {
 	record(mixFlowBranch(mixFlowKey(0, "a"), true), "key-a->branchTrue")
 	record(mixFlowKey(mixFlowFragment(0, 1), "a"), "frag1->key-a")
 	record(mixFlowFragment(mixFlowKey(0, "a"), 1), "key-a->frag1")
+	// Cross-base anti-cancellation check against domain tag mixing.
+	if mixFlowBranch(3, false) == mixFlowFragment(0, 0) {
+		t.Fatalf("mixFlowBranch(3, false) collided with mixFlowFragment(0, 0)")
+	}
+	// Exact golden vectors locking domain-separated SplitMix64 mixing.
+	goldens := []struct {
+		name string
+		got  uint64
+		want uint64
+	}{
+		{"mixFlowBranch(0, false)", mixFlowBranch(0, false), 0x88e95cd813dc6174},
+		{"mixFlowBranch(0, true)", mixFlowBranch(0, true), 0x6057d0d3bfd233ef},
+		{"mixFlowBranch(3, false)", mixFlowBranch(3, false), 0x9e0274ebfb65d8fa},
+		{"mixFlowFragment(0, 0)", mixFlowFragment(0, 0), 0x722ad0df58b64a88},
+		{"mixFlowKey(0, empty)", mixFlowKey(0, ""), 0xa64ed74409d8db9a},
+		{"mixFlowKey(0, a/b)", mixFlowKey(0, "a/b"), 0x2a568b6c055edf42},
+	}
+	for _, g := range goldens {
+		if g.got != g.want {
+			t.Fatalf("%s = %#x, want %#x", g.name, g.got, g.want)
+		}
+	}
+	// Independent checks for raw-byte invalid UTF-8 and same-prefix unequal-length keys.
+	if mixFlowKey(0, "\xff") == mixFlowKey(0, "\xef\xbf\xbd") {
+		t.Fatalf("mixFlowKey folded invalid UTF-8 byte into replacement rune")
+	}
+	if mixFlowKey(0, "prefix") == mixFlowKey(0, "prefix\x00") {
+		t.Fatalf("mixFlowKey collided on same-prefix unequal-length keys")
+	}
 }

@@ -33,6 +33,14 @@ func TestControlFlowEmptyPathsZeroAllocs(t *testing.T) {
 		{"IfElseFunc nil then", func() { _ = IfElseFunc(true, nil, func() Element { return leaf }) }},
 		{"IfElseFunc empty then", func() { _ = IfElseFunc(true, func() Element { return nil }, nil) }},
 		{"IfElseFunc empty else", func() { _ = IfElseFunc(false, nil, func() Element { return emptySlotSingleton }) }},
+		{"IfElseFunc empty capturing", func() {
+			_ = IfElseFunc(val == 42, func() Element {
+				if val == 42 {
+					return nil
+				}
+				return leaf
+			}, nil)
+		}},
 		{"mixFlowKey empty", func() { _ = mixFlowKey(0, "") }},
 		{"mixFlowKey plain", func() { _ = mixFlowKey(12345, "plain-key") }},
 		{"mixFlowKey slash", func() { _ = mixFlowKey(12345, "dir/sub%1/item") }},

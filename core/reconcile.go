@@ -139,8 +139,8 @@ func (t *treeStore) runRootPhase1(rootEl Element, baseCx *Cx, forceRun bool) *ph
 	t.app.withPhase(phaseBuild, func() {
 		oldRoot := t.rootNode()
 		if forceRun || t.rootSub.needsRun(t.app) {
-			t.runRootRebuild(st, baseCx, oldRoot, rootEl)
 			t.ids.dirty = true
+			t.runRootRebuild(st, baseCx, oldRoot, rootEl)
 			return
 		}
 		if oldRoot == nil {
@@ -149,8 +149,8 @@ func (t *treeStore) runRootPhase1(rootEl Element, baseCx *Cx, forceRun bool) *ph
 		if oldRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
 			skipCx := *baseCx
 			skipCx.readTarget = nil
-			t.reconcileExistingNode(st, oldRoot, &skipCx)
 			t.ids.dirty = true
+			t.reconcileExistingNode(st, oldRoot, &skipCx)
 			return
 		}
 		t.markExistingActive(st, oldRoot)

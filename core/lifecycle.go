@@ -152,9 +152,7 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 		for _, slot := range discardSlots {
 			slot.discard()
 		}
-		for _, slot := range unmountSlots {
-			slot.commitUnmount()
-		}
+		runComponentUnmounts(unmountSlots)
 		for _, id := range mount {
 			if p.win != nil && p.win.closed {
 				return
@@ -207,4 +205,31 @@ func (p *framePipeline) drainPostEvents() {
 		}
 	}
 	completed = true
+}
+
+func callSlotUnmount(slot *componentSlot) (panicVal any) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicVal = r
+		}
+	}()
+	slot.commitUnmount()
+	return nil
+}
+
+func runComponentUnmounts(slots []*componentSlot) {
+	var firstPanic any
+	hasPanic := false
+	for _, slot := range slots {
+		if slot == nil {
+			continue
+		}
+		if pv := callSlotUnmount(slot); pv != nil && !hasPanic {
+			firstPanic = pv
+			hasPanic = true
+		}
+	}
+	if hasPanic {
+		panic(firstPanic)
+	}
 }

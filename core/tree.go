@@ -253,8 +253,6 @@ func (idx *idIndex) reset() {
 	clear(idx.explicitByBareID)
 	clear(idx.disambigByID)
 	clear(idx.byDisambigID)
-	clear(idx.duplicateErrors)
-	idx.duplicateErrors = nil
 	idx.dirty = false
 }
 

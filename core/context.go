@@ -197,6 +197,7 @@ type App struct {
 	alive            bool
 	closedCh         chan struct{}
 	extPostQueue     []func()
+	extDraining      bool
 	agentHooks       []agentHookEntry
 	uiGID            atomic.Uint64
 }

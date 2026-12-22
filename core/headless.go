@@ -374,9 +374,6 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	}
 	pipe.win = win
 
-	app.windows = append(app.windows, win)
-	app.notifyWindowAdded(win)
-
 	hc := &headlessCore{
 		app:     app,
 		ownsApp: ownsApp,
@@ -388,6 +385,9 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 			hc.Close()
 		}
 	}()
+
+	app.windows = append(app.windows, win)
+	app.notifyWindowAdded(win)
 	hc.Frame()
 	committed = true
 	return hc
@@ -471,9 +471,7 @@ func (hc *headlessCore) Close() {
 		for _, slot := range discardSlots {
 			slot.discard()
 		}
-		for _, slot := range unmountSlots {
-			slot.commitUnmount()
-		}
+		runComponentUnmounts(unmountSlots)
 	})
 }
 

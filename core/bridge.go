@@ -204,28 +204,29 @@ func (a *App) drainExternalPosts() {
 		return
 	}
 	a.postMu.Lock()
-	if !a.alive || len(a.extPostQueue) == 0 {
+	if !a.alive || a.extDraining || len(a.extPostQueue) == 0 {
 		a.postMu.Unlock()
 		return
 	}
 	batch := a.extPostQueue
 	a.extPostQueue = nil
+	a.extDraining = true
 	a.postMu.Unlock()
 
 	idx := 0
 	completed := false
 	defer func() {
-		if completed || idx+1 >= len(batch) {
-			return
-		}
 		a.postMu.Lock()
-		if a.alive {
-			rem := make([]func(), len(batch)-(idx+1)+len(a.extPostQueue))
-			n := copy(rem, batch[idx+1:])
-			copy(rem[n:], a.extPostQueue)
-			a.extPostQueue = rem
+		a.extDraining = false
+		if !completed && idx+1 < len(batch) {
+			if a.alive {
+				rem := make([]func(), len(batch)-(idx+1)+len(a.extPostQueue))
+				n := copy(rem, batch[idx+1:])
+				copy(rem[n:], a.extPostQueue)
+				a.extPostQueue = rem
+			}
+			clear(batch[idx+1:])
 		}
-		clear(batch[idx+1:])
 		a.postMu.Unlock()
 	}()
 

@@ -11,17 +11,23 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/text"
 )
 
 type testAgentHook struct {
-	mu     sync.Mutex
-	events []string
+	mu      sync.Mutex
+	events  []string
+	onAdded func(any)
 }
 
-func (h *testAgentHook) OnWindowAdded(any) {
+func (h *testAgentHook) OnWindowAdded(w any) {
 	h.mu.Lock()
 	h.events = append(h.events, "added")
+	cb := h.onAdded
 	h.mu.Unlock()
+	if cb != nil {
+		cb(w)
+	}
 }
 
 func (h *testAgentHook) OnWindowRemoved(any) {
@@ -249,13 +255,29 @@ func TestRunSyncCrossGoroutineStateMachine(t *testing.T) {
 
 	// 5. Callback closes its own App and returns normally (CAS fails, waits <-done -> nil).
 	selfCloseErr := make(chan error, 1)
+	started5 := make(chan struct{})
+	release5 := make(chan struct{})
 	go func() {
 		selfCloseErr <- h2.RunSync(context.Background(), func() {
-			app2.closeApp()
+			close(started5)
+			<-release5
 		})
 	}()
 	waitForExtQueue(t, app2)
-	app2.drainExternalPosts()
+	uiDone5 := make(chan struct{})
+	go func() {
+		app2.drainExternalPosts()
+		close(uiDone5)
+	}()
+	<-started5
+	app2.closeApp()
+	select {
+	case err := <-selfCloseErr:
+		t.Fatalf("self-closing RunSync returned before fn completed: %v", err)
+	case <-time.After(15 * time.Millisecond):
+	}
+	close(release5)
+	<-uiDone5
 	if err := <-selfCloseErr; err != nil {
 		t.Fatalf("self-closing RunSync err = %v, want nil", err)
 	}
@@ -264,6 +286,7 @@ func TestRunSyncCrossGoroutineStateMachine(t *testing.T) {
 	app3 := NewApp()
 	h3 := corebridge.AppBridge(app3)
 	selfClosePanic := make(chan any, 1)
+	uiPanic3 := make(chan any, 1)
 	started3 := make(chan struct{})
 	release3 := make(chan struct{})
 	go func() {
@@ -279,14 +302,22 @@ func TestRunSyncCrossGoroutineStateMachine(t *testing.T) {
 	uiDone3 := make(chan struct{})
 	go func() {
 		defer func() {
-			_ = recover()
+			uiPanic3 <- recover()
 			close(uiDone3)
 		}()
 		app3.drainExternalPosts()
 	}()
 	<-started3
+	select {
+	case got := <-selfClosePanic:
+		t.Fatalf("self-close RunSync panicked early before release: %v", got)
+	case <-time.After(15 * time.Millisecond):
+	}
 	close(release3)
 	<-uiDone3
+	if got := <-uiPanic3; got != nil {
+		t.Fatalf("drainExternalPosts leaked RunSync panic to UI goroutine: %v", got)
+	}
 	if got := <-selfClosePanic; got != "self-close-panic" {
 		t.Fatalf("self-close panic recovered = %v, want self-close-panic", got)
 	}
@@ -337,6 +368,26 @@ func TestDrainExternalPostsPanicCloseAndStarvationGuard(t *testing.T) {
 	app.drainExternalPosts()
 	if !slices.Equal(order, []string{"first"}) {
 		t.Fatalf("drain after closeApp ran %v, want [first]", order)
+	}
+
+	// 4. Reentrant Frame()/drainExternalPosts() inside an external post callback keeps new posts queued.
+	reenterHC := newTestHeadless(t, corebridge.HeadlessConfig{Root: Div().ID("static-reenter")})
+	defer reenterHC.Close()
+	rh := corebridge.AppBridge(reenterHC.app)
+	secondRan := false
+	secondRanInside := false
+	rh.Post(func() {
+		rh.Post(func() { secondRan = true })
+		reenterHC.Frame()
+		secondRanInside = secondRan
+	})
+	reenterHC.Frame()
+	if secondRanInside || secondRan {
+		t.Fatalf("reentrant drainExternalPosts bypassed single-batch boundary: inside=%v after=%v", secondRanInside, secondRan)
+	}
+	reenterHC.Frame()
+	if !secondRan {
+		t.Fatal("queued post must execute on the next Frame after extDraining resets")
 	}
 }
 
@@ -418,11 +469,16 @@ func TestLifecycleAntiZombieEffectAndCloseRecovery(t *testing.T) {
 	if effectRuns != 1 {
 		t.Fatalf("initial effectRuns = %d, want 1", effectRuns)
 	}
+	postCalls := 0
+	hc.app.postHook = func() {
+		postCalls++
+		hc.app.drainPost()
+	}
 	envVal.Set(2)
 	show.Set(false)
 	hc.Frame()
-	if effectRuns != 1 || cleanupRuns != 1 {
-		t.Fatalf("effectRuns=%d cleanupRuns=%d after same-frame unmount, want 1 and 1", effectRuns, cleanupRuns)
+	if effectRuns != 1 || cleanupRuns != 1 || postCalls > 1 {
+		t.Fatalf("effectRuns=%d cleanupRuns=%d postCalls=%d after same-frame unmount, want 1, 1, <=1", effectRuns, cleanupRuns, postCalls)
 	}
 	hc.Close()
 
@@ -501,23 +557,41 @@ func TestLifecycleAntiZombieEffectAndCloseRecovery(t *testing.T) {
 
 	// 5. First-frame Build mid-way panic (root == nil) sweeps orphan nodes via forEachLive.
 	appFirst := NewApp()
-	firstHook := &testAgentHook{}
+	var capturedWin *Window
+	firstHook := &testAgentHook{
+		onAdded: func(w any) {
+			if win, ok := w.(*Window); ok {
+				capturedWin = win
+			}
+		},
+	}
 	_, _ = corebridge.AppBridge(appFirst).AttachAgentHook(firstHook)
-	orphanUnmounted := false
+	var orphanCreated, orphanUnmounted bool
+	var orphanEff EffectHandle
+	orphanRef := NewRef()
 	expectPanicMsg(t, "first-build-boom", func() {
 		corebridge.NewHeadless(corebridge.HeadlessConfig{
 			App: appFirst,
 			Root: Column(
-				Mount(func(*InitContext) *probeComp {
+				Mount(func(ic *InitContext) *probeComp {
+					orphanCreated = true
+					orphanEff = Effect(ic, func(*Cx) func() { return nil })
 					return &probeComp{
 						unmountFn: func() { orphanUnmounted = true },
-						buildFn:   func(*Cx) Element { return Text("ok") },
+						buildFn:   func(*Cx) Element { return Text("ok").Ref(orphanRef) },
 					}
 				}),
 				Func(func(*Cx) Element { panic("first-build-boom") }),
 			),
 		})
 	})
+	if !orphanCreated || orphanEff.node == nil || !orphanEff.node.disposed || orphanRef.NodeID() != 0 {
+		t.Fatalf("first-frame orphan not cleaned: created=%v disposed=%v ref=%d",
+			orphanCreated, orphanEff.node != nil && orphanEff.node.disposed, orphanRef.NodeID())
+	}
+	if capturedWin == nil || capturedWin.pipeline.tree.arena.liveCount != 0 {
+		t.Fatalf("first-frame panic arena leak: win=%v", capturedWin)
+	}
 	if orphanUnmounted {
 		t.Fatal("uncommitted orphan from first-frame panic must be discarded, not unmounted")
 	}
@@ -530,35 +604,51 @@ func TestLifecycleAntiZombieEffectAndCloseRecovery(t *testing.T) {
 
 	// 6. Non-first-frame panic (root != nil) with detached node + new orphan sweeps both on Close.
 	step := NewState(0)
-	var liveUnmounted, orphan2Unmounted bool
+	var liveUnmounted, orphan2Created, orphan2Unmounted bool
+	var orphan2Eff EffectHandle
 	hc2 := newTestHeadless(t, corebridge.HeadlessConfig{
 		Root: Func(func(cx *Cx) Element {
 			if step.Get(cx) == 0 {
 				return Column(
-					Mount(func(*InitContext) *probeComp {
-						return &probeComp{
-							unmountFn: func() { liveUnmounted = true },
-							buildFn:   func(*Cx) Element { return Text("old") },
-						}
-					}),
+					Div(
+						Mount(func(*InitContext) *probeComp {
+							return &probeComp{
+								unmountFn: func() { liveUnmounted = true },
+								buildFn:   func(*Cx) Element { return Text("old") },
+							}
+						}),
+					),
+					Div(),
 				)
 			}
 			return Column(
-				Mount(func(*InitContext) *probeComp {
-					return &probeComp{
-						unmountFn: func() { orphan2Unmounted = true },
-						buildFn:   func(*Cx) Element { return Text("new") },
-					}
-				}),
-				Func(func(*Cx) Element { panic("second-build-boom") }),
+				Div(),
+				Div(
+					Mount(func(ic *InitContext) *probeComp {
+						orphan2Created = true
+						orphan2Eff = Effect(ic, func(*Cx) func() { return nil })
+						return &probeComp{
+							unmountFn: func() { orphan2Unmounted = true },
+							buildFn:   func(*Cx) Element { return Text("new") },
+						}
+					}).Key("new-orphan"),
+					Func(func(*Cx) Element { panic("second-build-boom") }),
+				),
 			)
 		}),
 	})
 	step.Set(1)
 	expectPanicMsg(t, "second-build-boom", hc2.Frame)
+	if !hc2.win.pipeline.tree.ids.dirty {
+		t.Fatal("ids.dirty must already be true after mid-Phase-1 panic")
+	}
 	hc2.Close()
 	if !liveUnmounted {
-		t.Fatal("previously mounted node must be unmounted during Close recovery")
+		t.Fatal("detached mounted node must be unmounted during Stage 2 Close recovery")
+	}
+	if !orphan2Created || orphan2Eff.node == nil || !orphan2Eff.node.disposed {
+		t.Fatalf("non-first-frame orphan not discarded: created=%v disposed=%v",
+			orphan2Created, orphan2Eff.node != nil && orphan2Eff.node.disposed)
 	}
 	if orphan2Unmounted {
 		t.Fatal("new uncommitted orphan must be discarded, not unmounted")
@@ -598,6 +688,74 @@ func TestLifecycleAntiZombieEffectAndCloseRecovery(t *testing.T) {
 	if !discSlot.discarded || discUnmounted {
 		t.Fatalf("expected uncommitted pendingUnmount node to be discarded: discarded=%v unmounted=%v", discSlot.discarded, discUnmounted)
 	}
+}
+
+func TestRunComponentUnmountsPanicIsolation(t *testing.T) {
+	t.Parallel()
+
+	runCase := func(t *testing.T, useClose bool) {
+		t.Helper()
+		show := NewState(true)
+		var unmounted []string
+		var cleaned []string
+		var effs [3]EffectHandle
+		mkItem := func(idx int, name string, shouldPanic bool) Element {
+			return Mount(func(ic *InitContext) *probeComp {
+				effs[idx] = Effect(ic, func(*Cx) func() {
+					return func() { cleaned = append(cleaned, name) }
+				})
+				return &probeComp{
+					unmountFn: func() {
+						unmounted = append(unmounted, name)
+						if shouldPanic {
+							panic("unmount-mid-boom")
+						}
+					},
+				}
+			})
+		}
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				if !show.Get(cx) {
+					return Div()
+				}
+				return Column(
+					mkItem(0, "B", false),
+					mkItem(1, "A", true),
+					mkItem(2, "C", false),
+				)
+			}),
+		})
+		if useClose {
+			expectPanicMsg(t, "unmount-mid-boom", hc.Close)
+		} else {
+			show.Set(false)
+			expectPanicMsg(t, "unmount-mid-boom", hc.Frame)
+			hc.Close()
+		}
+		for _, want := range []string{"B", "A", "C"} {
+			if !slices.Contains(unmounted, want) || !slices.Contains(cleaned, want) {
+				t.Fatalf("useClose=%v missing cleanup for %s: unmounted=%v cleaned=%v", useClose, want, unmounted, cleaned)
+			}
+		}
+		for i, eh := range effs {
+			if eh.node == nil || !eh.node.disposed || len(eh.node.deps) != 0 {
+				t.Fatalf("useClose=%v effect[%d] still active or subscribed", useClose, i)
+			}
+		}
+		if hc.win.pipeline.tree.arena.liveCount != 0 {
+			t.Fatalf("useClose=%v liveCount=%d, want 0", useClose, hc.win.pipeline.tree.arena.liveCount)
+		}
+	}
+
+	t.Run("commitAndDrain", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, false)
+	})
+	t.Run("Close", func(t *testing.T) {
+		t.Parallel()
+		runCase(t, true)
+	})
 }
 
 func TestEmptyRootPostEventsAndDynamicRootClear(t *testing.T) {
@@ -850,12 +1008,24 @@ func TestWindowDirectionClockLocaleAndAppBroadcast(t *testing.T) {
 	}
 
 	// 6. External post closing the window stops drainAppWork before drainPost/runFrame.
-	postCloseHC := newTestHeadless(t, corebridge.HeadlessConfig{Root: Div().ID("pc")})
+	postCloseState := NewState(0)
+	postCloseHC := newTestHeadless(t, corebridge.HeadlessConfig{
+		Root: Func(func(cx *Cx) Element {
+			_ = postCloseState.Get(cx)
+			return Div().ID("pc")
+		}),
+	})
 	postRenders := postCloseHC.Counters().Renders
-	corebridge.AppBridge(postCloseHC.app).Post(func() { postCloseHC.Close() })
+	postRan := false
+	postCloseHC.app.post(func() { postRan = true })
+	corebridge.AppBridge(postCloseHC.app).Post(func() {
+		postCloseState.Set(1)
+		postCloseHC.Close()
+	})
 	postCloseHC.Frame()
-	if postCloseHC.Counters().Renders != postRenders {
-		t.Fatal("external post closing window must stop before runFrame")
+	if postRan || postCloseHC.Counters().Renders != postRenders {
+		t.Fatalf("external post closing window must stop before drainPost/runFrame: postRan=%v renders=%d want=%d",
+			postRan, postCloseHC.Counters().Renders, postRenders)
 	}
 }
 
@@ -940,6 +1110,9 @@ func TestInspectIDIndexHiddenAndFiveDimensions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Inspect(inner) err = %v", err)
 	}
+	if innerInfo.VisibleRect.Width != 52 || innerInfo.VisibleRect.Height != 42 {
+		t.Fatalf("inner VisibleRect = %+v, want 52x42", innerInfo.VisibleRect)
+	}
 	if !approxF32(innerInfo.Style.EffectiveOpacity, 0.2, 1e-4) {
 		t.Fatalf("EffectiveOpacity = %v, want 0.2", innerInfo.Style.EffectiveOpacity)
 	}
@@ -1007,6 +1180,18 @@ func TestInspectIDIndexHiddenAndFiveDimensions(t *testing.T) {
 	}
 	if !approxF32(hostInfo.Text.LineHeight, 21, 0.5) {
 		t.Fatalf("scaled logical LineHeight = %v, want ~21", hostInfo.Text.LineHeight)
+	}
+
+	// Explicit para != nil uses para.LineHeight / lastScale rather than fontSize * lineHeight fallback.
+	fromPara := buildInspectText(&textCold{
+		content:    "x",
+		para:       &text.Paragraph{LineHeight: 48},
+		lastScale:  2,
+		fontSize:   14,
+		lineHeight: 1.5,
+	})
+	if !approxF32(fromPara.LineHeight, 24, 1e-4) {
+		t.Fatalf("para LineHeight = %v, want 24 (48/2)", fromPara.LineHeight)
 	}
 
 	// Fallback LineHeight when para == nil.
@@ -1093,8 +1278,12 @@ func TestInspectIDIndexHiddenAndFiveDimensions(t *testing.T) {
 	if err != nil || a1.ExplicitID != "a" {
 		t.Fatalf("Inspect(a) = %+v err=%v", a1, err)
 	}
+	a2, err := allowHC.Inspect("a#2")
+	if err != nil || a2.ExplicitID != "a#2" || a2.Path != "a#2" || a2.NodeID == a1.NodeID {
+		t.Fatalf("Inspect(a#2) = %+v err=%v", a2, err)
+	}
 	a3, err := allowHC.Inspect("a#3")
-	if err != nil || a3.ExplicitID != "a#3" {
+	if err != nil || a3.ExplicitID != "a#3" || a3.NodeID == a2.NodeID {
 		t.Fatalf("Inspect(a#3) = %+v err=%v", a3, err)
 	}
 	xy2, err := allowHC.Inspect("x/y#2")
@@ -1179,7 +1368,7 @@ func TestInspectIDIndexHiddenAndFiveDimensions(t *testing.T) {
 		t.Fatal("mapConfigDirection mismatch")
 	}
 
-	// 5. After Close, Inspect/InspectPath return closed error and Errors() is idempotent.
+	// 5. After Close, Inspect/InspectPath return closed error and Errors() preserves snapshot idempotently.
 	allowHC.Close()
 	if _, err := allowHC.Inspect("a"); !errors.Is(err, errHeadlessClosed) {
 		t.Fatalf("closed Inspect err = %v, want errHeadlessClosed", err)
@@ -1187,15 +1376,17 @@ func TestInspectIDIndexHiddenAndFiveDimensions(t *testing.T) {
 	if _, err := allowHC.InspectPath("a"); !errors.Is(err, errHeadlessClosed) {
 		t.Fatalf("closed InspectPath err = %v, want errHeadlessClosed", err)
 	}
-	e1 := allowHC.Errors()
-	e2 := allowHC.Errors()
-	if len(e1) != len(e2) {
-		t.Fatalf("closed Errors() not idempotent: %v vs %v", e1, e2)
+	errHC := newTestHeadless(t, corebridge.HeadlessConfig{
+		Root: Column(Div().ID("dup"), Div().ID("dup")),
+	})
+	if got := errHC.Errors(); len(got) != 1 {
+		t.Fatalf("open duplicate Errors() = %v, want len 1", got)
 	}
-	for i := range e1 {
-		if e1[i].Error() != e2[i].Error() {
-			t.Fatalf("closed Errors()[%d] mismatch: %v vs %v", i, e1[i], e2[i])
-		}
+	errHC.Close()
+	e1 := errHC.Errors()
+	e2 := errHC.Errors()
+	if len(e1) != 1 || len(e2) != 1 || e1[0].Error() != e2[0].Error() {
+		t.Fatalf("closed duplicate Errors() snapshot mismatch: %v vs %v", e1, e2)
 	}
 }
 
@@ -1258,6 +1449,28 @@ func TestHeadlessConfigValidation(t *testing.T) {
 	expectPanicMsg(t, "HeadlessConfig.Root", func() {
 		corebridge.NewHeadless(corebridge.HeadlessConfig{Root: "bad"})
 	})
+
+	// OnWindowAdded panic still closes and cleans fonts and app.windows.
+	addApp := NewApp()
+	var addedWin *Window
+	addHook := &testAgentHook{
+		onAdded: func(w any) {
+			if win, ok := w.(*Window); ok {
+				addedWin = win
+			}
+			panic("on-window-added-boom")
+		},
+	}
+	_, _ = corebridge.AppBridge(addApp).AttachAgentHook(addHook)
+	expectPanicMsg(t, "on-window-added-boom", func() {
+		corebridge.NewHeadless(corebridge.HeadlessConfig{App: addApp, Root: Div()})
+	})
+	if addedWin == nil || addedWin.fonts != nil || addedWin.pipeline.fonts != nil {
+		t.Fatalf("OnWindowAdded panic leaked fonts: win=%v", addedWin)
+	}
+	if len(addApp.windows) != 0 {
+		t.Fatalf("OnWindowAdded panic leaked app.windows: %d", len(addApp.windows))
+	}
 }
 
 func waitForExtQueue(t *testing.T, app *App) {

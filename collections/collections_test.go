@@ -747,6 +747,8 @@ func TestReactiveFaultyUpstreamFallsBack(t *testing.T) {
 		retVer  uint64
 	}{
 		{name: "negative_edit", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: -1}}, retVer: 2},
+		{name: "negative_delete", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: 0, DeleteCount: -1}}, retVer: 2},
+		{name: "negative_insert", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: 0, InsertCount: -1}}, retVer: 2},
 		{name: "edit_oob", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: 1, DeleteCount: 5}}, retVer: 2},
 		{name: "set_oob", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceSet, Index: 99, DeleteCount: 1, InsertCount: 1}}, retVer: 2},
 		{name: "unknown_kind", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceKind(99)}}, retVer: 2},
@@ -754,6 +756,12 @@ func TestReactiveFaultyUpstreamFallsBack(t *testing.T) {
 		{name: "version_mismatch", next: []int{10, 20, 30}, splices: nil, retVer: 999},
 		{name: "huge_insert_count", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: 0, InsertCount: 1 << 30}}, retVer: 2},
 		{name: "max_int32_insert", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: 0, InsertCount: math.MaxInt32}}, retVer: 2},
+		{name: "after_del_plus_insert_overflow", next: []int{10, 20, 30}, splices: []core.ListSplice{{Kind: core.ListSpliceEdit, Index: 0, InsertCount: math.MaxInt32 - 1}}, retVer: 2},
+		{name: "cumulative_inserts_overflow", next: []int{10, 20}, splices: []core.ListSplice{
+			{Kind: core.ListSpliceEdit, Index: 0, InsertCount: math.MaxInt32/2 + 1},
+			{Kind: core.ListSpliceEdit, Index: 0, DeleteCount: math.MaxInt32/2 + 1},
+			{Kind: core.ListSpliceEdit, Index: 0, InsertCount: math.MaxInt32/2 + 1},
+		}, retVer: 2},
 		{name: "cancelling_huge_insert_delete", next: []int{10, 20}, splices: []core.ListSplice{
 			{Kind: core.ListSpliceEdit, Index: 0, InsertCount: 1 << 30},
 			{Kind: core.ListSpliceEdit, Index: 0, DeleteCount: 1 << 30},
@@ -1162,6 +1170,444 @@ func TestR1ReplacePointerPayloadAndNoSourceLeak(t *testing.T) {
 		}
 		if sp, cur, ok := f.SplicesSince(vInc); !ok || sp != nil || cur != vInc {
 			t.Fatalf("expected incremental ring preserved, got ok=%v sp=%v cur=%d", ok, sp, cur)
+		}
+	})
+}
+
+type countingVersionList struct {
+	inner    *core.List[int]
+	verCalls int
+}
+
+func (s *countingVersionList) Len(rc core.ReadContext) int       { return s.inner.Len(rc) }
+func (s *countingVersionList) At(rc core.ReadContext, i int) int { return s.inner.At(rc, i) }
+func (s *countingVersionList) Version(rc core.ReadContext) uint64 {
+	s.verCalls++
+	return s.inner.Version(rc)
+}
+func (s *countingVersionList) SplicesSince(since uint64) ([]core.ListSplice, uint64, bool) {
+	return s.inner.SplicesSince(since)
+}
+func (s *countingVersionList) PeekLen() int     { return s.inner.PeekLen() }
+func (s *countingVersionList) PeekAt(i int) int { return s.inner.PeekAt(i) }
+func (s *countingVersionList) PeekSlice() []int { return s.inner.PeekSlice() }
+
+func TestR2ShrinkDropsStaleComputedWithoutPanic(t *testing.T) {
+	t.Parallel()
+
+	t.Run("filter_replace_nil_no_div0", func(t *testing.T) {
+		t.Parallel()
+		src := core.NewList(1, 2, 3)
+		divisor := core.NewState(2)
+		comp := core.NewComputed(func(rc core.ReadContext) int {
+			return 10 / divisor.Get(rc)
+		})
+		f := collections.NewFilterList(src, func(rc core.ReadContext, v int) bool {
+			return v < comp.Get(rc)
+		})
+		if got := f.PeekSlice(); !slices.Equal(got, []int{1, 2, 3}) {
+			t.Fatalf("initial = %v", got)
+		}
+		src.Replace(nil)
+		divisor.Set(0)
+		if got := f.PeekSlice(); got != nil {
+			t.Fatalf("after Replace(nil) + divisor=0 = %v, want nil", got)
+		}
+	})
+
+	t.Run("sort_replace_nil_no_div0", func(t *testing.T) {
+		t.Parallel()
+		src := core.NewList(3, 1, 2)
+		divisor := core.NewState(2)
+		comp := core.NewComputed(func(rc core.ReadContext) int {
+			return 10 / divisor.Get(rc)
+		})
+		s := collections.NewSortList(src, func(rc core.ReadContext, a, b int) int {
+			_ = comp.Get(rc)
+			return cmp.Compare(a, b)
+		})
+		if got := s.PeekSlice(); !slices.Equal(got, []int{1, 2, 3}) {
+			t.Fatalf("initial = %v", got)
+		}
+		src.Replace(nil)
+		divisor.Set(0)
+		if got := s.PeekSlice(); got != nil {
+			t.Fatalf("after Replace(nil) + divisor=0 = %v, want nil", got)
+		}
+	})
+
+	t.Run("filter_splice_delete_all_matched_and_unmatched", func(t *testing.T) {
+		t.Parallel()
+		src := core.NewList(1, 2, 3)
+		divisor := core.NewState(2)
+		comp := core.NewComputed(func(rc core.ReadContext) int {
+			return 10 / divisor.Get(rc)
+		})
+		f := collections.NewFilterList(src, func(rc core.ReadContext, v int) bool {
+			return v < comp.Get(rc)
+		})
+		v0 := f.Version(nil)
+		src.Splice(0, 3)
+		divisor.Set(0)
+		if got := f.PeekSlice(); got != nil {
+			t.Fatalf("after Splice delete all = %v, want nil", got)
+		}
+		sp, cur, ok := f.SplicesSince(v0)
+		if !ok || len(sp) != 3 || cur != v0+3 {
+			t.Fatalf("expected 3 delete splices preserved, got ok=%v len=%d cur=%d", ok, len(sp), cur)
+		}
+
+		// All-unmatched delete-to-empty must NOT advance outVer while still dropping comp.
+		src2 := core.NewList(1, 2, 3)
+		div2 := core.NewState(2)
+		comp2 := core.NewComputed(func(rc core.ReadContext) int {
+			return 10 / div2.Get(rc)
+		})
+		f2 := collections.NewFilterList(src2, func(rc core.ReadContext, v int) bool {
+			return v > 100 && comp2.Get(rc) > 0
+		})
+		vInit := f2.Version(nil)
+		src2.Splice(0, 3)
+		div2.Set(0)
+		if got := f2.PeekSlice(); got != nil {
+			t.Fatalf("unmatched delete all = %v, want nil", got)
+		}
+		if f2.Version(nil) != vInit {
+			t.Fatalf("unmatched delete all advanced outVer: %d -> %d", vInit, f2.Version(nil))
+		}
+		// Further divisor changes must remain ignored.
+		div2.Set(5)
+		if got := f2.PeekLen(); got != 0 || f2.Version(nil) != vInit {
+			t.Fatalf("stale comp remained subscribed after unmatched delete all")
+		}
+	})
+
+	t.Run("sort_splice_shrink_to_one_and_set_no_div0", func(t *testing.T) {
+		t.Parallel()
+		src := core.NewList(30, 10, 20)
+		divisor := core.NewState(2)
+		comp := core.NewComputed(func(rc core.ReadContext) int {
+			return 10 / divisor.Get(rc)
+		})
+		s := collections.NewSortList(src, func(rc core.ReadContext, a, b int) int {
+			_ = comp.Get(rc)
+			return cmp.Compare(a, b)
+		})
+		v0 := s.Version(nil)
+		src.Splice(0, 2)
+		divisor.Set(0)
+		if got := s.PeekSlice(); !slices.Equal(got, []int{20}) {
+			t.Fatalf("shrink to one = %v, want [20]", got)
+		}
+		sp, cur, ok := s.SplicesSince(v0)
+		if !ok || len(sp) != 2 || cur != v0+2 {
+			t.Fatalf("expected 2 delete splices on shrink to 1, got ok=%v len=%d cur=%d", ok, len(sp), cur)
+		}
+
+		// Variant: shrink to 1 and Set that single surviving item in the same batch.
+		src2 := core.NewList(30, 10, 20)
+		div2 := core.NewState(2)
+		comp2 := core.NewComputed(func(rc core.ReadContext) int {
+			return 10 / div2.Get(rc)
+		})
+		s2 := collections.NewSortList(src2, func(rc core.ReadContext, a, b int) int {
+			_ = comp2.Get(rc)
+			return cmp.Compare(a, b)
+		})
+		vInit := s2.Version(nil)
+		src2.Splice(0, 2)
+		src2.Set(0, 99)
+		div2.Set(0)
+		if got := s2.PeekSlice(); !slices.Equal(got, []int{99}) {
+			t.Fatalf("shrink+set to one = %v, want [99]", got)
+		}
+		sp2, cur2, ok2 := s2.SplicesSince(vInit)
+		if !ok2 || len(sp2) != 4 || cur2 != vInit+4 {
+			t.Fatalf("expected exact incremental splices (2 del + 1 dirty del + 1 insert), got ok=%v sp=%+v cur=%d", ok2, sp2, cur2)
+		}
+	})
+
+	t.Run("need_full_rebuild_replace_nil_no_div0", func(t *testing.T) {
+		t.Parallel()
+		for _, isSort := range []bool{false, true} {
+			src := core.NewList(1, 2, 3)
+			divisor := core.NewState(2)
+			comp := core.NewComputed(func(rc core.ReadContext) int {
+				return 10 / divisor.Get(rc)
+			})
+			boom := false
+			if !isSort {
+				f := collections.NewFilterList(src, func(rc core.ReadContext, v int) bool {
+					if boom && v == 99 {
+						panic("filter inc boom")
+					}
+					return v < comp.Get(rc)
+				})
+				_ = f.PeekSlice()
+				boom = true
+				src.Splice(3, 0, 99)
+				assertPanics(t, "filter inc boom", func() { _ = f.PeekLen() })
+				boom = false
+				src.Replace(nil)
+				divisor.Set(0)
+				if got := f.PeekSlice(); got != nil {
+					t.Fatalf("filter recovery Replace(nil) = %v, want nil", got)
+				}
+				continue
+			}
+			s := collections.NewSortList(src, func(rc core.ReadContext, a, b int) int {
+				if boom && (a == 99 || b == 99) {
+					panic("sort inc boom")
+				}
+				_ = comp.Get(rc)
+				return cmp.Compare(a, b)
+			})
+			_ = s.PeekSlice()
+			boom = true
+			src.Set(0, 99)
+			assertPanics(t, "sort inc boom", func() { _ = s.PeekLen() })
+			boom = false
+			src.Replace(nil)
+			divisor.Set(0)
+			if got := s.PeekSlice(); got != nil {
+				t.Fatalf("sort recovery Replace(nil) = %v, want nil", got)
+			}
+		}
+	})
+}
+
+func TestR2WriteAfterReadNoStaleNoExtraRecompute(t *testing.T) {
+	t.Parallel()
+	checkPath := func(t *testing.T, name string, setup func(src *countingVersionList, flag *core.State[int], cond *core.State[int], armed *bool, boom *bool, f *collections.FilterList[int])) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			src := &countingVersionList{inner: core.NewList(1, 2)}
+			flag := core.NewState(0)
+			cond := core.NewState(0)
+			armed := false
+			boom := false
+			f := collections.NewFilterList(src, func(rc core.ReadContext, v int) bool {
+				_ = cond.Get(rc)
+				if boom && v == 99 {
+					panic("stage needFullRebuild")
+				}
+				if armed && v == 1 {
+					if flag.Get(rc) == 0 {
+						flag.Set(1)
+						return true
+					}
+					return false
+				}
+				return true
+			})
+			setup(src, flag, cond, &armed, &boom, f)
+			if got := f.PeekSlice(); !slices.Equal(got, []int{1, 2}) {
+				t.Fatalf("first read after write-after-read = %v, want [1 2]", got)
+			}
+			if got := f.PeekSlice(); !slices.Equal(got, []int{2}) {
+				t.Fatalf("second read must converge via Replace newDrifted: got %v, want [2]", got)
+			}
+			callsBefore := src.verCalls
+			if got := f.PeekSlice(); !slices.Equal(got, []int{2}) {
+				t.Fatalf("third read = %v, want [2]", got)
+			}
+			if src.verCalls != callsBefore {
+				t.Fatalf("third read triggered redundant recompute: verCalls %d -> %d", callsBefore, src.verCalls)
+			}
+		})
+	}
+
+	checkPath(t, "cold_start", func(_ *countingVersionList, _ *core.State[int], _ *core.State[int], armed *bool, _ *bool, _ *collections.FilterList[int]) {
+		*armed = true
+	})
+	checkPath(t, "cond_ver_changed", func(_ *countingVersionList, _ *core.State[int], cond *core.State[int], armed *bool, _ *bool, f *collections.FilterList[int]) {
+		_ = f.PeekSlice()
+		*armed = true
+		cond.Set(1)
+	})
+	checkPath(t, "source_replace", func(src *countingVersionList, _ *core.State[int], _ *core.State[int], armed *bool, _ *bool, f *collections.FilterList[int]) {
+		src.inner.Replace(nil)
+		_ = f.PeekSlice()
+		*armed = true
+		src.inner.Replace([]int{1, 2})
+	})
+	checkPath(t, "need_full_rebuild_recovery", func(src *countingVersionList, _ *core.State[int], _ *core.State[int], armed *bool, boom *bool, f *collections.FilterList[int]) {
+		src.inner.Replace([]int{2, 3})
+		_ = f.PeekSlice()
+		*boom = true
+		src.inner.Splice(2, 0, 99)
+		assertPanics(t, "stage needFullRebuild", func() { _ = f.PeekLen() })
+		*boom = false
+		*armed = true
+		src.inner.Replace([]int{1, 2})
+	})
+
+	t.Run("pure_readonly_replace_zero_extra_recompute", func(t *testing.T) {
+		t.Parallel()
+		src := &countingVersionList{inner: core.NewList(1, 2)}
+		f := collections.NewFilterList(src, func(core.ReadContext, int) bool { return true })
+		_ = f.PeekSlice()
+		src.inner.Replace([]int{3, 4})
+		if got := f.PeekSlice(); !slices.Equal(got, []int{3, 4}) {
+			t.Fatalf("after Replace = %v, want [3 4]", got)
+		}
+		callsBefore := src.verCalls
+		if got := f.PeekSlice(); !slices.Equal(got, []int{3, 4}) {
+			t.Fatalf("steady read = %v, want [3 4]", got)
+		}
+		if src.verCalls != callsBefore {
+			t.Fatalf("pure readonly Replace caused extra recompute: verCalls %d -> %d", callsBefore, src.verCalls)
+		}
+	})
+}
+
+func TestR2RebuildPanicPreservationFilterReplaceAndPointerDelete(t *testing.T) {
+	t.Parallel()
+
+	t.Run("initialized_rebuild_panic_preserves_old_state", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			replace bool
+		}{
+			{name: "cond_change", replace: false},
+			{name: "source_replace", replace: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				srcF := core.NewList(1, 2, 3)
+				condF := core.NewState(0)
+				boomF := false
+				f := collections.NewFilterList(srcF, func(rc core.ReadContext, v int) bool {
+					if boomF {
+						panic("filter rebuild boom")
+					}
+					return v >= condF.Get(rc)
+				})
+				v0 := f.Version(nil)
+				if got := f.PeekSlice(); !slices.Equal(got, []int{1, 2, 3}) {
+					t.Fatalf("initial filter = %v", got)
+				}
+				boomF = true
+				if tc.replace {
+					srcF.Replace([]int{10, 20})
+				} else {
+					condF.Set(2)
+				}
+				assertPanics(t, "filter rebuild panic", func() { _ = f.PeekLen() })
+				// Because rebuildFull performs zero writes before callbacks succeed, SplicesSince stays intact.
+				if sp, cur, ok := f.SplicesSince(v0); !ok || sp != nil || cur != v0 {
+					t.Fatalf("filter SplicesSince corrupted by rebuild panic: ok=%v sp=%v cur=%d", ok, sp, cur)
+				}
+				boomF = false
+				wantF := []int{2, 3}
+				if tc.replace {
+					wantF = []int{10, 20}
+				}
+				if got := f.PeekSlice(); !slices.Equal(got, wantF) {
+					t.Fatalf("filter recovery = %v, want %v", got, wantF)
+				}
+
+				srcS := core.NewList(30, 10, 20)
+				descS := core.NewState(false)
+				boomS := false
+				s := collections.NewSortList(srcS, func(rc core.ReadContext, a, b int) int {
+					if boomS {
+						panic("sort rebuild boom")
+					}
+					d := cmp.Compare(a, b)
+					if descS.Get(rc) {
+						return -d
+					}
+					return d
+				})
+				vs0 := s.Version(nil)
+				if got := s.PeekSlice(); !slices.Equal(got, []int{10, 20, 30}) {
+					t.Fatalf("initial sort = %v", got)
+				}
+				boomS = true
+				if tc.replace {
+					srcS.Replace([]int{5, 1})
+				} else {
+					descS.Set(true)
+				}
+				assertPanics(t, "sort rebuild panic", func() { _ = s.PeekLen() })
+				if sp, cur, ok := s.SplicesSince(vs0); !ok || sp != nil || cur != vs0 {
+					t.Fatalf("sort SplicesSince corrupted by rebuild panic: ok=%v sp=%v cur=%d", ok, sp, cur)
+				}
+				boomS = false
+				wantS := []int{30, 20, 10}
+				if tc.replace {
+					wantS = []int{1, 5}
+				}
+				if got := s.PeekSlice(); !slices.Equal(got, wantS) {
+					t.Fatalf("sort recovery = %v, want %v", got, wantS)
+				}
+			})
+		}
+	})
+
+	t.Run("filter_replace_nil_releases_and_reacquires_cond", func(t *testing.T) {
+		t.Parallel()
+		src := core.NewList(1, 2, 3)
+		minVal := core.NewState(2)
+		evals := 0
+		f := collections.NewFilterList(src, func(rc core.ReadContext, v int) bool {
+			evals++
+			return v >= minVal.Get(rc)
+		})
+		if got := f.PeekSlice(); !slices.Equal(got, []int{2, 3}) {
+			t.Fatalf("initial filter = %v", got)
+		}
+		src.Replace(nil)
+		if got := f.PeekSlice(); got != nil {
+			t.Fatalf("empty filter = %v, want nil", got)
+		}
+		evalsBefore := evals
+		minVal.Set(10)
+		if got := f.PeekSlice(); got != nil || evals != evalsBefore {
+			t.Fatalf("stale minVal triggered eval on empty FilterList: evals %d -> %d", evalsBefore, evals)
+		}
+		src.Splice(0, 0, 5, 15)
+		if got := f.PeekSlice(); !slices.Equal(got, []int{15}) {
+			t.Fatalf("after reinsert = %v, want [15]", got)
+		}
+		minVal.Set(1)
+		if got := f.PeekSlice(); !slices.Equal(got, []int{5, 15}) {
+			t.Fatalf("reacquired minVal did not update filter: got %v, want [5 15]", got)
+		}
+	})
+
+	t.Run("sort_pointer_payload_set_then_delete", func(t *testing.T) {
+		t.Parallel()
+		type row struct {
+			id    int
+			score int
+		}
+		r1 := &row{id: 1, score: 10}
+		r2 := &row{id: 2, score: 20}
+		r3 := &row{id: 3, score: 30}
+		r4 := &row{id: 4, score: 40}
+		src := core.NewList(r1, r2, r3, r4)
+		s := collections.NewSortList(src, func(_ core.ReadContext, a, b *row) int {
+			return cmp.Compare(a.score, b.score)
+		})
+		_ = s.PeekSlice()
+
+		// Mutate payloads in place, Set r2 then delete r2 in the same batch.
+		r1.score = 100
+		src.Set(0, r1)
+		r2.score = 1
+		src.Set(1, r2)
+		src.Splice(1, 1) // remove r2 after marking dirty
+		r4.score = 5
+		src.Set(2, r4) // index shifted after deleting r2
+
+		got := s.PeekSlice()
+		want := []*row{r4, r3, r1}
+		if !slices.Equal(got, want) {
+			t.Fatalf("pointer SortList after set+delete = %v, want %v", got, want)
 		}
 	})
 }

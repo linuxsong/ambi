@@ -46,14 +46,22 @@ func setEntryOrderTag[T any](e *derivedEntry[T], v uint64) {
 	e.orderTag = v
 }
 
+type snapshotKind uint8
+
+const (
+	snapshotLive snapshotKind = iota
+	snapshotCleanReadOnly
+	snapshotShadow
+)
+
 type syncSnapshot[T any] struct {
-	outVer   uint64
-	shadow   []T
-	isShadow bool
+	outVer uint64
+	shadow []T
+	kind   snapshotKind
 }
 
 // syncSnapshotEqual compares only outVer: writable evaluations never persist
-// isShadow=true, and clean read-only evaluations keep outVer equal so
+// kind == snapshotShadow, and clean read-only evaluations keep outVer equal so
 // Computed.peekVersionRO reports zero false positives.
 func syncSnapshotEqual[T any](a, b syncSnapshot[T]) bool {
 	return a.outVer == b.outVer
@@ -94,36 +102,64 @@ func (c *derivedListCore[T]) init(
 	c.sync = core.NewCustomComputed(syncSnapshotEqual[T], c.recompute)
 }
 
-func (c *derivedListCore[T]) isSynced(curSrcVer, curCondVer uint64) bool {
-	return c.initialized && !c.needFullRebuild && curSrcVer == c.syncedSrcVer && curCondVer == c.syncedCondVer
+func (c *derivedListCore[T]) dropsCondOnShrink(baseLen, targetLen int) bool {
+	if targetLen == 0 && baseLen > 0 {
+		return true
+	}
+	return c.mode == derivedModeSort && targetLen == 1 && baseLen > 1
 }
 
 func (c *derivedListCore[T]) recompute(rc core.ReadContext) syncSnapshot[T] {
 	curSrcVer := c.source.Version(rc)
-	curCondVer := c.condTracker.Version(rc)
 	if core.IsVerifyReadOnly(rc) {
-		return c.recomputeReadOnly(rc, curSrcVer, curCondVer)
+		return c.recomputeReadOnly(rc, curSrcVer)
 	}
-	if c.isSynced(curSrcVer, curCondVer) {
-		return syncSnapshot[T]{outVer: c.outVer}
+	if !c.initialized {
+		curCondVer := c.condTracker.Version(rc)
+		return c.rebuildFull(rc, curSrcVer, curCondVer, true)
 	}
-	if !c.initialized || c.needFullRebuild || curCondVer != c.syncedCondVer {
-		return c.rebuildFull(rc, curSrcVer)
+	if c.needFullRebuild {
+		return c.rebuildFull(rc, curSrcVer, 0, false)
 	}
-	splices, srcCurVer, ok := c.source.SplicesSince(c.syncedSrcVer)
-	if !ok || srcCurVer != curSrcVer {
-		return c.rebuildFull(rc, curSrcVer)
+	if curSrcVer == c.syncedSrcVer {
+		curCondVer := c.condTracker.Version(rc)
+		if curCondVer == c.syncedCondVer {
+			return syncSnapshot[T]{outVer: c.outVer}
+		}
+		return c.rebuildFull(rc, curSrcVer, curCondVer, true)
 	}
-	return c.applyIncremental(rc, curSrcVer, curCondVer, splices)
+	return c.recomputeOnSourceChange(rc, curSrcVer)
 }
 
-func (c *derivedListCore[T]) recomputeReadOnly(rc core.ReadContext, curSrcVer, curCondVer uint64) syncSnapshot[T] {
-	if c.isSynced(curSrcVer, curCondVer) {
-		return syncSnapshot[T]{outVer: c.outVer, shadow: c.copyOutSlice(), isShadow: true}
+func (c *derivedListCore[T]) recomputeOnSourceChange(rc core.ReadContext, curSrcVer uint64) syncSnapshot[T] {
+	splices, srcCurVer, ok := c.source.SplicesSince(c.syncedSrcVer)
+	if !ok || srcCurVer != curSrcVer {
+		return c.rebuildFull(rc, curSrcVer, 0, false)
+	}
+	baseLen := c.srcTree.len()
+	targetLen := c.source.Len(rc)
+	if !validateSplices(baseLen, targetLen, splices) {
+		return c.rebuildFull(rc, curSrcVer, 0, false)
+	}
+	if c.dropsCondOnShrink(baseLen, targetLen) {
+		return c.applyIncremental(rc, curSrcVer, 0, splices, true)
+	}
+	curCondVer := c.condTracker.Version(rc)
+	if curCondVer != c.syncedCondVer {
+		return c.rebuildFull(rc, curSrcVer, curCondVer, true)
+	}
+	return c.applyIncremental(rc, curSrcVer, curCondVer, splices, false)
+}
+
+func (c *derivedListCore[T]) recomputeReadOnly(rc core.ReadContext, curSrcVer uint64) syncSnapshot[T] {
+	if c.initialized && !c.needFullRebuild && curSrcVer == c.syncedSrcVer {
+		if c.condTracker.Version(rc) == c.syncedCondVer {
+			return syncSnapshot[T]{outVer: c.outVer, kind: snapshotCleanReadOnly}
+		}
 	}
 	n := c.source.Len(rc)
 	if n <= 0 {
-		return syncSnapshot[T]{outVer: c.outVer + 1, isShadow: true}
+		return syncSnapshot[T]{outVer: c.outVer + 1, kind: snapshotShadow}
 	}
 	items := make([]T, n)
 	for i := range n {
@@ -138,7 +174,7 @@ func (c *derivedListCore[T]) recomputeReadOnly(rc core.ReadContext, curSrcVer, c
 				}
 			}
 		})
-		return syncSnapshot[T]{outVer: c.outVer + 1, shadow: shadow, isShadow: true}
+		return syncSnapshot[T]{outVer: c.outVer + 1, shadow: shadow, kind: snapshotShadow}
 	}
 	if n > 1 {
 		c.condTracker.Track(rc, func(trc core.ReadContext) {
@@ -147,7 +183,7 @@ func (c *derivedListCore[T]) recomputeReadOnly(rc core.ReadContext, curSrcVer, c
 			})
 		})
 	}
-	return syncSnapshot[T]{outVer: c.outVer + 1, shadow: items, isShadow: true}
+	return syncSnapshot[T]{outVer: c.outVer + 1, shadow: items, kind: snapshotShadow}
 }
 
 func (c *derivedListCore[T]) resetOutBaseline() {
@@ -189,7 +225,12 @@ func (c *derivedListCore[T]) loadEntries(rc core.ReadContext, n int) ([]*derived
 	return entries, srcNodes, outNodes
 }
 
-func (c *derivedListCore[T]) rebuildFull(rc core.ReadContext, curSrcVer uint64) syncSnapshot[T] {
+func (c *derivedListCore[T]) rebuildFull(
+	rc core.ReadContext,
+	curSrcVer uint64,
+	curCondVer uint64,
+	hasCondVer bool,
+) syncSnapshot[T] {
 	n := c.source.Len(rc)
 	var entries []*derivedEntry[T]
 	var srcNodes []*orderRBNode[derivedEntry[T]]
@@ -198,13 +239,27 @@ func (c *derivedListCore[T]) rebuildFull(rc core.ReadContext, curSrcVer uint64) 
 		entries, srcNodes, outNodes = c.loadEntries(rc, n)
 	}
 
+	tracker := c.condTracker
+	syncedCondVer := curCondVer
+	if !hasCondVer {
+		// Allocate a fresh empty tracker and subscribe rc BEFORE Replace so:
+		// (1) discarded old dependencies on c.condTracker are never pulled;
+		// (2) Version(rc) is NEVER called after Replace, preserving any deferred
+		//     write-after-read newDrifted check without poisoning c.sync.deps;
+		// (3) if user callbacks panic, c.condTracker and old trees stay untouched.
+		tracker = core.NewReadTracker()
+		syncedCondVer = tracker.Version(rc)
+	}
+
 	// Execute all fallible user callbacks via Replace before touching either tree
 	// or the output splice ring so panics leave existing state untouched.
 	if n <= 0 || (c.mode == derivedModeSort && n == 1) {
-		c.condTracker.Replace(rc, nil)
+		if hasCondVer {
+			tracker.Replace(rc, nil)
+		}
 	} else if c.mode == derivedModeFilter {
 		outNodes = make([]*orderRBNode[derivedEntry[T]], 0, n)
-		c.condTracker.Replace(rc, func(trc core.ReadContext) {
+		tracker.Replace(rc, func(trc core.ReadContext) {
 			for _, e := range entries {
 				if c.match(trc, e.item) {
 					outNodes = append(outNodes, &e.outNode)
@@ -212,7 +267,7 @@ func (c *derivedListCore[T]) rebuildFull(rc core.ReadContext, curSrcVer uint64) 
 			}
 		})
 	} else {
-		c.condTracker.Replace(rc, func(trc core.ReadContext) {
+		tracker.Replace(rc, func(trc core.ReadContext) {
 			slices.SortStableFunc(outNodes, func(a, b *orderRBNode[derivedEntry[T]]) int {
 				if d := c.compare(trc, a.entry.item, b.entry.item); d != 0 {
 					return d
@@ -222,7 +277,10 @@ func (c *derivedListCore[T]) rebuildFull(rc core.ReadContext, curSrcVer uint64) 
 		})
 	}
 
-	condVer := c.condTracker.Version(rc)
+	if !hasCondVer {
+		c.condTracker.Reset()
+		c.condTracker = tracker
+	}
 	if len(srcNodes) == 0 {
 		c.srcTree.clear()
 	} else {
@@ -235,7 +293,7 @@ func (c *derivedListCore[T]) rebuildFull(rc core.ReadContext, curSrcVer uint64) 
 	}
 	c.resetOutBaseline()
 	c.syncedSrcVer = curSrcVer
-	c.syncedCondVer = condVer
+	c.syncedCondVer = syncedCondVer
 	c.initialized = true
 	c.needFullRebuild = false
 	return syncSnapshot[T]{outVer: c.outVer}
@@ -282,12 +340,8 @@ func (c *derivedListCore[T]) applyIncremental(
 	curSrcVer uint64,
 	curCondVer uint64,
 	splices []core.ListSplice,
+	dropCond bool,
 ) syncSnapshot[T] {
-	targetLen := c.source.Len(rc)
-	if !validateSplices(c.srcTree.len(), targetLen, splices) {
-		return c.rebuildFull(rc, curSrcVer)
-	}
-
 	// Mark needFullRebuild before mutating trees so any mid-batch panic forces
 	// SplicesSince fallback and a clean full rebuild on the next evaluation.
 	c.needFullRebuild = true
@@ -299,8 +353,14 @@ func (c *derivedListCore[T]) applyIncremental(
 
 	// Phase 2: materialize surviving new/dirty entries outside Track, then apply
 	// match/compare updates inside a single Track scope without touching source or rc.
-	c.applyPending(rc, pending, &batchOutCount)
+	c.applyPending(rc, pending, &batchOutCount, dropCond)
 
+	if dropCond {
+		tracker := core.NewReadTracker()
+		curCondVer = tracker.Version(rc)
+		c.condTracker.Reset()
+		c.condTracker = tracker
+	}
 	if batchOutCount > spliceRingCap {
 		c.ringBaseVer = c.outVer
 		clear(c.ring[:])
@@ -396,7 +456,12 @@ func (c *derivedListCore[T]) removeDirtySortNodes(pending []*derivedEntry[T], ba
 	}
 }
 
-func (c *derivedListCore[T]) applyPending(rc core.ReadContext, pending []*derivedEntry[T], batchOutCount *int) {
+func (c *derivedListCore[T]) applyPending(
+	rc core.ReadContext,
+	pending []*derivedEntry[T],
+	batchOutCount *int,
+	dropCond bool,
+) {
 	if len(pending) == 0 {
 		return
 	}
@@ -416,6 +481,19 @@ func (c *derivedListCore[T]) applyPending(rc core.ReadContext, pending []*derive
 		live = append(live, e)
 	}
 	if len(live) == 0 {
+		return
+	}
+	if dropCond && len(live) == 1 {
+		// SortList shrinking to a single new/dirty entry has an empty outTree after
+		// removeDirtySortNodes; attach directly with zero compare calls or Track.
+		e := live[0]
+		c.outTree.attach(nil, &e.outNode, false)
+		c.recordOutSplice(core.ListSplice{
+			Kind:        core.ListSpliceEdit,
+			Index:       0,
+			InsertCount: 1,
+		}, batchOutCount)
+		e.state = entryClean
 		return
 	}
 
@@ -513,30 +591,57 @@ func (c *derivedListCore[T]) splicesSince(sinceVersion uint64) (splices []core.L
 }
 
 func (c *derivedListCore[T]) snapshotLen(snap syncSnapshot[T]) int {
-	if snap.isShadow {
+	if snap.kind == snapshotShadow {
 		return len(snap.shadow)
 	}
 	return c.outTree.len()
 }
 
 func (c *derivedListCore[T]) snapshotAt(op string, snap syncSnapshot[T], index int) T {
-	if snap.isShadow {
+	switch snap.kind {
+	case snapshotShadow:
 		if index < 0 || index >= len(snap.shadow) {
 			panic(fmt.Sprintf("collections: %s index %d out of bounds [0, %d)", op, index, len(snap.shadow)))
 		}
 		return snap.shadow[index]
+	case snapshotCleanReadOnly:
+		return c.itemAtReadOnly(op, index)
+	case snapshotLive:
+		return c.itemAt(op, index)
 	}
-	return c.itemAt(op, index)
+	panic(fmt.Sprintf("collections: %s invalid snapshot kind %d", op, snap.kind))
 }
 
 func (c *derivedListCore[T]) snapshotSlice(snap syncSnapshot[T]) []T {
-	if snap.isShadow {
+	if snap.kind == snapshotShadow {
 		if len(snap.shadow) == 0 {
 			return nil
 		}
 		return slices.Clone(snap.shadow)
 	}
 	return c.copyOutSlice()
+}
+
+func (c *derivedListCore[T]) itemAtReadOnly(op string, index int) T {
+	n := c.outTree.len()
+	if index < 0 || index >= n {
+		panic(fmt.Sprintf("collections: %s index %d out of bounds [0, %d)", op, index, n))
+	}
+	cur := c.outTree.root
+	rem := index
+	for cur != nil {
+		leftSize := int(orderNodeSize(cur.left))
+		switch {
+		case rem < leftSize:
+			cur = cur.left
+		case rem == leftSize:
+			return cur.entry.item
+		default:
+			rem -= leftSize + 1
+			cur = cur.right
+		}
+	}
+	panic(fmt.Sprintf("collections: %s index %d out of bounds [0, %d)", op, index, n))
 }
 
 func (c *derivedListCore[T]) itemAt(op string, index int) T {
@@ -567,7 +672,8 @@ type FilterList[T any] struct {
 
 // NewFilterList creates an incremental filtered projection over source in source order.
 // Panics if source or match is nil.
-// match may read reactive *core.State / *core.Computed via rc.
+// match may read reactive *core.State / *core.Computed via rc, and must be a pure read-only
+// callback (writing reactive state while bound to an App triggers lifecyclePhaseError).
 func NewFilterList[T any](
 	source core.ListSource[T],
 	match func(rc core.ReadContext, item T) bool,
@@ -666,7 +772,8 @@ type SortList[T any] struct {
 // NewSortList creates an incremental stably-sorted projection over source.
 // Panics if source or compare is nil.
 // compare returns <0, 0, >0 and may read reactive *core.State / *core.Computed via rc;
-// ties are broken deterministically by source order tag.
+// compare must be a pure read-only callback (writing reactive state while bound to an App
+// triggers lifecyclePhaseError). Ties are broken deterministically by source order tag.
 func NewSortList[T any](
 	source core.ListSource[T],
 	compare func(rc core.ReadContext, a, b T) int,

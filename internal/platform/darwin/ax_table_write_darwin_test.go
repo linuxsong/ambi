@@ -230,6 +230,9 @@ func TestGUIAXTablePenetrationAndScroll(t *testing.T) {
 							{ID: "tg/list", Role: "list", Checked: -1, Children: []*platform.AXNode{
 								{ID: "tg/r0", Role: "row", Label: "Branch", Expanded: new(expanded), Selected: selIdx == 0, Checked: -1, Actions: []string{"select", "expand", "collapse"}},
 							}},
+							{ID: "tg/extra", Role: "list", Label: "Secondary", Checked: -1, Children: []*platform.AXNode{
+								{ID: "tg/extra/r0", Role: "row", Label: "PlainRow", Expanded: new(expanded), Checked: -1, Actions: []string{"expand", "collapse"}},
+							}},
 						},
 					},
 					{
@@ -253,7 +256,9 @@ func TestGUIAXTablePenetrationAndScroll(t *testing.T) {
 							}},
 							{ID: "empty-tbl/list2", Role: "list", Label: "First", Checked: -1},
 							{ID: "empty-tbl/footer", Role: "group", Label: "Footer", Checked: -1, Children: []*platform.AXNode{
-								{ID: "empty-tbl/extra", Role: "list", Label: "Second", Checked: -1},
+								{ID: "empty-tbl/extra", Role: "list", Label: "Second", Checked: -1, Children: []*platform.AXNode{
+									{ID: "empty-tbl/extra/r0", Role: "row", Label: "SecondaryRow", Checked: -1},
+								}},
 							}},
 						},
 					},
@@ -270,6 +275,17 @@ func TestGUIAXTablePenetrationAndScroll(t *testing.T) {
 		}
 		if w.ax.nodes[axKey{id: "empty-tbl/footer"}] == nil || w.ax.nodes[axKey{id: "empty-tbl/extra"}] == nil {
 			t.Errorf("secondary list wrapper group was unexpectedly unwrapped")
+		}
+		if got := goString(send(w.ax.nodes[axKey{id: "empty-tbl/extra/r0"}].el, "accessibilitySubrole")); got != "" {
+			t.Errorf("retained secondary table list row subrole = %q, want empty", got)
+		}
+		tgExtraRow := w.ax.nodes[axKey{id: "tg/extra/r0"}].el
+		if got := goString(send(tgExtraRow, "accessibilitySubrole")); got != "" {
+			t.Errorf("retained secondary treegrid list row subrole = %q, want empty", got)
+		}
+		if tgExtraRow.Class() != clsAXExpandable {
+			t.Errorf("retained secondary treegrid list row class = %s, want AmbiPlatformAXExpandable",
+				goString(send(objc.ID(tgExtraRow.Class()), "className")))
 		}
 		notes = nil
 		publishAXNow(w, makeCollections(open, 1))

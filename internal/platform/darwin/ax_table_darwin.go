@@ -249,7 +249,11 @@ func (w *window) axTableChildren(plan axTablePlan, prevKids []axKid, parentKey a
 			recordPlacedStandIn(ax, tc.node.ID, parentKey)
 			continue
 		}
-		if el := w.axElement(tc.node, key, parentKey, parent, tc.dx, tc.dy, tc.clip, ctx, tc.rowPos, pub); el != 0 {
+		childCtx := axCtxNone
+		if tc.node.Role == "row" {
+			childCtx = ctx
+		}
+		if el := w.axElement(tc.node, key, parentKey, parent, tc.dx, tc.dy, tc.clip, childCtx, tc.rowPos, pub); el != 0 {
 			out[i] = axKid{key: key, el: el}
 		}
 	}

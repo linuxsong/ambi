@@ -776,7 +776,7 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 	}
 	bx, by, bw, bh := clipNodeBounds(n, dx, dy, clip)
 	kdx, kdy, kclip := advanceTableSpace(n, dx, dy, clip)
-	kctx := nextAXCollectionCtx(n.Role, ctx)
+	kctx := nextAXCollectionCtx(n.Role)
 	var tablePlan axTablePlan
 	focused, focusActiveID := n.Focused, n.ActiveDescendantID
 	if isTable {

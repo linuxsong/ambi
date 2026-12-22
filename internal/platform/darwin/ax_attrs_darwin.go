@@ -73,8 +73,8 @@ func (k axClassKind) objcClass() objc.ID {
 	}
 }
 
-// axCollectionCtx tracks the enclosing table or treegrid semantics so rows
-// inherit their table/outline subrole even across wrapper containers.
+// axCollectionCtx tracks the enclosing table or treegrid semantics for its
+// direct flattened row children; retained child containers reset it to none.
 type axCollectionCtx uint8
 
 const (
@@ -83,14 +83,12 @@ const (
 	axCtxTreeGrid
 )
 
-func nextAXCollectionCtx(role string, cur axCollectionCtx) axCollectionCtx {
+func nextAXCollectionCtx(role string) axCollectionCtx {
 	switch role {
 	case "table":
 		return axCtxTable
 	case "treegrid":
 		return axCtxTreeGrid
-	case "list", "group", "scrollarea", "":
-		return cur
 	default:
 		return axCtxNone
 	}

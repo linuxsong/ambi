@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -183,6 +184,14 @@ type App struct {
 	postScheduled    bool
 	draining         bool
 	inPostHook       bool
+	alive            bool
+	uiGID            atomic.Uint64
+	theme            *Theme
+	layoutDir        LayoutDirection
+	windows          []*Window
+	agentHooks       []agentHookEntry
+	postMu           sync.Mutex
+	extPostQueue     []func()
 	postHook         func()
 	postQueue        []func()
 	pendingEffects   []*effectNode
@@ -222,9 +231,70 @@ func (a *App) hasPendingPostWork() bool {
 }
 
 func newApp() *App {
-	a := &App{}
+	th := LightTheme()
+	a := &App{
+		alive:     true,
+		theme:     th,
+		layoutDir: LayoutDirectionLeftToRight,
+	}
+	a.uiGID.Store(readCurrentGID())
 	a.bindUIThread()
 	return a
+}
+
+// NewApp creates a new isolated application runtime bound to the calling UI goroutine.
+func NewApp() *App {
+	return newApp()
+}
+
+// Theme returns the application's active normalized read-only Theme.
+func (a *App) Theme() *Theme {
+	if a == nil || a.theme == nil {
+		return &lightThemeBase
+	}
+	return a.theme
+}
+
+// SetTheme updates the application's active Theme and notifies all attached windows.
+func (a *App) SetTheme(th *Theme) {
+	if a == nil {
+		return
+	}
+	a.checkUIThread("App.SetTheme")
+	next := normalizeTheme(th)
+	if a.theme != nil && *a.theme == *next {
+		return
+	}
+	a.theme = next
+	for _, w := range a.windows {
+		w.onAppThemeChanged()
+	}
+}
+
+// LayoutDirection returns the application's default layout direction.
+func (a *App) LayoutDirection() LayoutDirection {
+	if a == nil || a.layoutDir == LayoutDirectionAutomatic {
+		return LayoutDirectionLeftToRight
+	}
+	return a.layoutDir
+}
+
+// SetLayoutDirection updates the application's default layout direction and marks attached windows dirty.
+func (a *App) SetLayoutDirection(dir LayoutDirection) {
+	if a == nil {
+		return
+	}
+	a.checkUIThread("App.SetLayoutDirection")
+	if dir > LayoutDirectionRightToLeft {
+		dir = LayoutDirectionAutomatic
+	}
+	if a.layoutDir == dir {
+		return
+	}
+	a.layoutDir = dir
+	for _, w := range a.windows {
+		w.onAppLayoutDirectionChanged()
+	}
 }
 
 func (a *App) isVerifyReadOnly() bool {
@@ -468,16 +538,50 @@ type envScope struct {
 
 // Cx carries per-frame read, environment, animation clock, and lifecycle scope access.
 type Cx struct {
-	app        *App
-	env        *envScope
-	now        time.Time
-	moving     bool
-	scope      Scope
-	readTarget *readRecorder
+	app            *App
+	env            *envScope
+	now            time.Time
+	moving         bool
+	scope          Scope
+	readTarget     *readRecorder
+	verify         *verifyReadContext
+	theme          *Theme
+	themeDep       *sourceCore
+	layoutDir      LayoutDirection
+	window         *Window
+	defaultEnvDeps map[uint32]*sourceCore
 }
 
 func newCx(app *App) *Cx {
 	return &Cx{app: app}
+}
+
+// Theme returns the effective read-only Theme for cx and subscribes cx to theme changes.
+func (cx *Cx) Theme() *Theme {
+	if cx == nil {
+		return &lightThemeBase
+	}
+	if cx.verify == nil && cx.themeDep != nil {
+		cx.recordRead(cx.themeDep)
+	}
+	if cx.theme != nil {
+		return cx.theme
+	}
+	if cx.app != nil {
+		return cx.app.Theme()
+	}
+	return &lightThemeBase
+}
+
+// LayoutDirection returns the effective inline layout direction for cx.
+func (cx *Cx) LayoutDirection() LayoutDirection {
+	if cx != nil && cx.layoutDir != LayoutDirectionAutomatic {
+		return cx.layoutDir
+	}
+	if cx != nil && cx.app != nil {
+		return cx.app.LayoutDirection()
+	}
+	return LayoutDirectionLeftToRight
 }
 
 func (cx *Cx) withScope(scope Scope) *Cx {
@@ -499,7 +603,7 @@ func (cx *Cx) withEnv(keyID uint32, val any, dep *sourceCore) *Cx {
 }
 
 func (cx *Cx) recordRead(dep depNode) {
-	if cx == nil || cx.readTarget == nil || cx.app.isVerifyReadOnly() {
+	if cx == nil || cx.readTarget == nil || cx.verify != nil || cx.app.isVerifyReadOnly() {
 		return
 	}
 	cx.readTarget.record(dep)
@@ -511,11 +615,19 @@ func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
 	}
 	for s := cx.env; s != nil; s = s.parent {
 		if s.keyID == keyID {
-			if s.dep != nil {
+			if cx.verify == nil && s.dep != nil {
 				cx.recordRead(s.dep)
 			}
 			return s.val, true
 		}
+	}
+	if cx.verify == nil && cx.defaultEnvDeps != nil && cx.readTarget != nil {
+		dep := cx.defaultEnvDeps[keyID]
+		if dep == nil {
+			dep = &sourceCore{ownerApp: cx.app}
+			cx.defaultEnvDeps[keyID] = dep
+		}
+		cx.recordRead(dep)
 	}
 	return nil, false
 }
@@ -559,10 +671,11 @@ func (cx *Cx) Batch(fn func()) {
 // verifyReadContext runs reactive reads strictly read-only without mutating caches
 // or registering subscriptions.
 type verifyReadContext struct {
-	app    *App
-	env    *envScope
-	now    time.Time
-	checks map[depNode]any
+	app            *App
+	env            *envScope
+	now            time.Time
+	checks         map[depNode]any
+	propsOverrides map[any]any
 }
 
 func (v *verifyReadContext) recordRead(depNode) {}
@@ -850,6 +963,9 @@ func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track
 	case *Cx:
 		if ctx == nil {
 			return nil, nil, false, true
+		}
+		if ctx.verify != nil {
+			return requireVerifyReadApp(ctx.verify), ctx.verify, false, false
 		}
 		if ctx.app.isVerifyReadOnly() {
 			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false

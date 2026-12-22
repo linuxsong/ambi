@@ -1,0 +1,281 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"runtime"
+	"sync"
+	"sync/atomic"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+)
+
+var (
+	errAppClosed = errors.New("core: app is closed")
+	errNilHook   = errors.New("core: agent hook must not be nil")
+)
+
+type agentHookEntry struct {
+	id   uint64
+	hook corebridge.AgentHook
+}
+
+var nextAgentHookID atomic.Uint64
+
+func init() {
+	corebridge.Register(corebridge.Extractor{
+		AppBridge:   appBridgeFromAny,
+		NewHeadless: newHeadlessFromConfig,
+	})
+}
+
+func appBridgeFromAny(app any) corebridge.AppHandle {
+	a, ok := app.(*App)
+	if !ok || a == nil {
+		return nil
+	}
+	return a.newBridgeHandle()
+}
+
+func newHeadlessFromConfig(cfg corebridge.HeadlessConfig) corebridge.HeadlessHandle {
+	return newHeadlessCore(cfg)
+}
+
+func (a *App) newBridgeHandle() corebridge.AppHandle {
+	return &appBridgeHandle{app: a}
+}
+
+type appBridgeHandle struct {
+	app *App
+}
+
+func (h *appBridgeHandle) Post(fn func()) bool {
+	if h == nil || h.app == nil || fn == nil {
+		return false
+	}
+	a := h.app
+	a.postMu.Lock()
+	if !a.alive {
+		a.postMu.Unlock()
+		return false
+	}
+	a.extPostQueue = append(a.extPostQueue, fn)
+	a.postMu.Unlock()
+	return true
+}
+
+func (h *appBridgeHandle) RunSync(ctx context.Context, fn func()) error {
+	if h == nil || h.app == nil {
+		return errAppClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	a := h.app
+	if !h.Alive() {
+		return errAppClosed
+	}
+	if fn == nil {
+		return nil
+	}
+	if a.isSameGoroutineAsCreator() {
+		fn()
+		return nil
+	}
+	done := make(chan struct{})
+	var cancelled atomic.Bool
+	var panicVal any
+	ok := h.Post(func() {
+		if cancelled.Load() {
+			close(done)
+			return
+		}
+		defer func() {
+			panicVal = recover()
+			close(done)
+		}()
+		fn()
+	})
+	if !ok {
+		return errAppClosed
+	}
+	select {
+	case <-done:
+		if panicVal != nil {
+			panic(panicVal)
+		}
+		return nil
+	case <-ctx.Done():
+		cancelled.Store(true)
+		return ctx.Err()
+	}
+}
+
+func (h *appBridgeHandle) Alive() bool {
+	if h == nil || h.app == nil {
+		return false
+	}
+	a := h.app
+	a.postMu.Lock()
+	alive := a.alive
+	a.postMu.Unlock()
+	return alive
+}
+
+func (h *appBridgeHandle) AttachAgentHook(hook corebridge.AgentHook) (detach func(), err error) {
+	if h == nil || h.app == nil {
+		return nil, errAppClosed
+	}
+	if isNilAgentHook(hook) {
+		return nil, errNilHook
+	}
+	a := h.app
+	id := nextAgentHookID.Add(1)
+	a.postMu.Lock()
+	if !a.alive {
+		a.postMu.Unlock()
+		return nil, errAppClosed
+	}
+	a.agentHooks = append(a.agentHooks, agentHookEntry{id: id, hook: hook})
+	a.postMu.Unlock()
+	var once sync.Once
+	detach = func() {
+		once.Do(func() {
+			a.postMu.Lock()
+			for i, entry := range a.agentHooks {
+				if entry.id == id {
+					copy(a.agentHooks[i:], a.agentHooks[i+1:])
+					a.agentHooks[len(a.agentHooks)-1] = agentHookEntry{}
+					a.agentHooks = a.agentHooks[:len(a.agentHooks)-1]
+					break
+				}
+			}
+			a.postMu.Unlock()
+		})
+	}
+	return detach, nil
+}
+
+func isNilAgentHook(h corebridge.AgentHook) bool {
+	if h == nil {
+		return true
+	}
+	rv := reflect.ValueOf(h)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan, reflect.Interface:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+func (a *App) drainExternalPosts() {
+	if a == nil {
+		return
+	}
+	a.postMu.Lock()
+	if len(a.extPostQueue) == 0 {
+		a.postMu.Unlock()
+		return
+	}
+	batch := a.extPostQueue
+	a.extPostQueue = nil
+	a.postMu.Unlock()
+	for _, fn := range batch {
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
+func (a *App) removeWindow(win *Window) {
+	if a == nil {
+		return
+	}
+	for i, w := range a.windows {
+		if w == win {
+			copy(a.windows[i:], a.windows[i+1:])
+			a.windows[len(a.windows)-1] = nil
+			a.windows = a.windows[:len(a.windows)-1]
+			break
+		}
+	}
+}
+
+func (a *App) snapshotHooks() []agentHookEntry {
+	a.postMu.Lock()
+	if len(a.agentHooks) == 0 {
+		a.postMu.Unlock()
+		return nil
+	}
+	out := make([]agentHookEntry, len(a.agentHooks))
+	copy(out, a.agentHooks)
+	a.postMu.Unlock()
+	return out
+}
+
+func (a *App) notifyWindowAdded(w *Window) {
+	for _, entry := range a.snapshotHooks() {
+		entry.hook.OnWindowAdded(w)
+	}
+}
+
+func (a *App) notifyWindowRemoved(w *Window) {
+	for _, entry := range a.snapshotHooks() {
+		entry.hook.OnWindowRemoved(w)
+	}
+}
+
+func (a *App) closeApp() {
+	a.postMu.Lock()
+	if !a.alive {
+		a.postMu.Unlock()
+		return
+	}
+	a.alive = false
+	hooks := a.agentHooks
+	a.agentHooks = nil
+	a.extPostQueue = nil
+	a.postMu.Unlock()
+	for _, entry := range hooks {
+		entry.hook.OnAppClosing()
+	}
+}
+
+func (a *App) isSameGoroutineAsCreator() bool {
+	if a == nil {
+		return false
+	}
+	gid := readCurrentGID()
+	if gid == 0 {
+		return false
+	}
+	return a.uiGID.Load() == gid
+}
+
+func readCurrentGID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	const prefix = "goroutine "
+	if n <= len(prefix) {
+		return 0
+	}
+	var id uint64
+	for i := len(prefix); i < n; i++ {
+		c := buf[i]
+		if c == ' ' {
+			return id
+		}
+		if c < '0' || c > '9' {
+			return 0
+		}
+		id = id*10 + uint64(c-'0')
+	}
+	return id
+}
+
+var _ corebridge.AppHandle = (*appBridgeHandle)(nil)

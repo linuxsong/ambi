@@ -1,6 +1,9 @@
 package core
 
-import "slices"
+import (
+	"reflect"
+	"slices"
+)
 
 type funcElement struct {
 	fn func(cx *Cx) Element
@@ -351,12 +354,69 @@ func (p *propsSlot[P]) isNilSource() bool { return p == nil }
 
 func (p *propsSlot[P]) readSource(fc FrameClock) P { return p.Get(fc) }
 
+func (p *propsSlot[P]) depOwner() *App { return p.src.ownerApp }
+
+func (p *propsSlot[P]) depValidateOwner(app *App, op string, seen map[depNode]struct{}) {
+	p.src.depValidateOwner(app, op, seen)
+}
+
+func (p *propsSlot[P]) depCollectApp(found **App, op string, seen *map[depNode]struct{}) {
+	p.src.depCollectApp(found, op, seen)
+}
+
+func (p *propsSlot[P]) depBind(app *App, op string) {
+	p.src.depBind(app, op)
+}
+
+func (p *propsSlot[P]) depAssignOwner(app *App, seen map[depNode]struct{}) {
+	p.src.depAssignOwner(app, seen)
+}
+
+func (p *propsSlot[P]) depVersion() uint64 { return p.src.version }
+
+func (p *propsSlot[P]) depIsStale() bool { return false }
+
+func (p *propsSlot[P]) depHasDrift(*map[depNode]struct{}, bool) bool { return false }
+
+func (p *propsSlot[P]) depPull(*notifyPass, string, *App, *computedContext) {}
+
+func (p *propsSlot[P]) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
+	if vrc != nil {
+		checkOwnerMatch(p.src.ownerApp, requireVerifyReadApp(vrc), "propsSlot")
+		if vrc.propsOverrides != nil {
+			if ov, ok := vrc.propsOverrides[p]; ok && !equalAnyWithKind(p.cmp, p.value, ov) {
+				return p.src.version + 1
+			}
+		}
+	}
+	return p.src.version
+}
+
+func (p *propsSlot[P]) depSubscribe(sub subscriber) { p.src.depSubscribe(sub) }
+
+func (p *propsSlot[P]) depUnsubscribe(sub subscriber) { p.src.depUnsubscribe(sub) }
+
 func (p *propsSlot[P]) Get(rc ReadContext) P {
 	if p == nil {
 		var zero P
 		return zero
 	}
-	readSourceDep(rc, &p.src, "propsSlot.Get")
+	app, vrc, _, isNil := inspectReadContext(rc)
+	if isNil {
+		return p.Peek()
+	}
+	if vrc != nil {
+		checkGraphOwner(p.src.ownerApp, nil, app, "propsSlot.Get")
+		if vrc.propsOverrides != nil {
+			if ov, ok := vrc.propsOverrides[p]; ok {
+				if typed, ok := decodeEnvValue[P](ov, isNilInterfaceType[P]()); ok {
+					return typed
+				}
+			}
+		}
+		return p.value
+	}
+	readSourceDep(rc, p, "propsSlot.Get")
 	return p.value
 }
 
@@ -381,14 +441,26 @@ func (p *propsSlot[P]) updateInReconcile(next P) bool {
 	return true
 }
 
+// mountedElement is an internal non-generic interface allowing the reconciler
+// to manage Mounted[C] values without reflection dispatch.
+type mountedElement interface {
+	Element
+	componentType() reflect.Type
+	createSlot() *componentSlot
+	applyProps(slot *componentSlot) bool
+	applyVerifyProps(slot *componentSlot, vrc *verifyReadContext)
+	mountedMeta() (key string, gk GlobalKey, id, scopeID string)
+}
+
 // Mounted represents a stateful Component declaration implementing Element with fluent identity modifiers.
 type Mounted[C any] struct {
-	create      func(ic *InitContext) Component
-	updateProps func(slot any) bool
-	key         string
-	globalKey   GlobalKey
-	id          string
-	scopeID     string
+	create            func(ic *InitContext) Component
+	updateProps       func(slot any) bool
+	updateVerifyProps func(slot any, vrc *verifyReadContext)
+	key               string
+	globalKey         GlobalKey
+	id                string
+	scopeID           string
 }
 
 func (Mounted[C]) isElement() {}
@@ -396,6 +468,32 @@ func (Mounted[C]) isElement() {}
 func (Mounted[C]) isNonNilValueElem() {}
 
 func (m *Mounted[C]) isNilElem() bool { return m == nil }
+
+func (m Mounted[C]) componentType() reflect.Type {
+	return reflect.TypeFor[C]()
+}
+
+func (m Mounted[C]) createSlot() *componentSlot {
+	return newComponentSlot(m)
+}
+
+func (m Mounted[C]) applyProps(slot *componentSlot) bool {
+	if slot == nil {
+		return false
+	}
+	return slot.updatePropsFromMounted(m.updateProps)
+}
+
+func (m Mounted[C]) applyVerifyProps(slot *componentSlot, vrc *verifyReadContext) {
+	if slot == nil || vrc == nil || m.updateVerifyProps == nil {
+		return
+	}
+	m.updateVerifyProps(slot.propsSlot, vrc)
+}
+
+func (m Mounted[C]) mountedMeta() (key string, gk GlobalKey, id, scopeID string) {
+	return m.key, m.globalKey, m.id, m.scopeID
+}
 
 // Key returns a copy of m with the explicit key set.
 func (m Mounted[C]) Key(key string) Mounted[C] {
@@ -453,6 +551,16 @@ func MountWith[P any, C Component](props P, init func(ic *InitContext, props Rea
 				return false
 			}
 			return ps.updateInReconcile(p)
+		},
+		updateVerifyProps: func(slot any, vrc *verifyReadContext) {
+			ps, ok := slot.(*propsSlot[P])
+			if !ok || ps == nil {
+				return
+			}
+			if vrc.propsOverrides == nil {
+				vrc.propsOverrides = make(map[any]any)
+			}
+			vrc.propsOverrides[ps] = p
 		},
 	}
 }
@@ -577,7 +685,9 @@ var (
 	_ Source[int]        = (*Computed[int])(nil)
 	_ ReadSource[int]    = (*propsSlot[int])(nil)
 	_ Source[int]        = (*propsSlot[int])(nil)
+	_ depNode            = (*propsSlot[int])(nil)
 	_ Element            = Mounted[Component]{}
+	_ mountedElement     = Mounted[Component]{}
 	_ nilCheckable       = (*Mounted[Component])(nil)
 	_ nonNilValueElement = Mounted[Component]{}
 )

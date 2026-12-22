@@ -548,6 +548,9 @@ func (cx *Cx) Theme() *Theme {
 	if cx == nil {
 		return LightTheme()
 	}
+	if cx.readTarget != nil && !cx.app.isVerifyReadOnly() {
+		cx.readTarget.readScope = true
+	}
 	if cx.themeDep != nil {
 		cx.recordRead(cx.themeDep)
 	}
@@ -564,6 +567,9 @@ func (cx *Cx) Theme() *Theme {
 func (cx *Cx) LayoutDirection() LayoutDirection {
 	if cx == nil {
 		return LayoutDirectionLeftToRight
+	}
+	if cx.readTarget != nil && !cx.app.isVerifyReadOnly() {
+		cx.readTarget.readScope = true
 	}
 	if cx.layoutDirDep != nil {
 		cx.recordRead(cx.layoutDirDep)
@@ -605,6 +611,9 @@ func (cx *Cx) recordRead(dep depNode) {
 func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
 	if cx == nil {
 		return nil, false
+	}
+	if cx.readTarget != nil && !cx.app.isVerifyReadOnly() {
+		cx.readTarget.readScope = true
 	}
 	for s := cx.env; s != nil; s = s.parent {
 		if s.keyID == keyID {
@@ -695,8 +704,9 @@ func (v *verifyReadContext) stillMoving() {}
 
 // readRecorder deduplicates reactive dependencies collected during one evaluation.
 type readRecorder struct {
-	reads []depRecord
-	index map[depNode]int
+	reads     []depRecord
+	index     map[depNode]int
+	readScope bool
 }
 
 type depRecord struct {

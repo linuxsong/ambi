@@ -220,15 +220,27 @@ func collectIDEntries(n *RenderNode, scope idScope, entries *[]idEntry, reserved
 func advanceNodeIDScope(scope idScope, c *nodeCold) idScope {
 	next := scope
 	enteredNew := false
+	if c.inEachRow {
+		pos := min(max(c.eachRowScopePos, 0), len(c.scopeIDs))
+		for _, seg := range c.scopeIDs[:pos] {
+			if seg != "" {
+				next.prefix, next.hasScope = appendScopeSegment(next.prefix, next.hasScope, seg, false)
+			}
+		}
+		next.prefix, next.hasScope = appendScopeSegment(next.prefix, next.hasScope, c.eachRowKey, true)
+		for _, seg := range c.scopeIDs[pos:] {
+			if seg != "" {
+				next.prefix, next.hasScope = appendScopeSegment(next.prefix, next.hasScope, seg, false)
+			}
+		}
+		next.counts = make(map[nodeKind]int)
+		return next
+	}
 	for _, seg := range c.scopeIDs {
 		if seg == "" {
 			continue
 		}
 		next.prefix, next.hasScope = appendScopeSegment(next.prefix, next.hasScope, seg, false)
-		enteredNew = true
-	}
-	if c.inEachRow {
-		next.prefix, next.hasScope = appendScopeSegment(next.prefix, next.hasScope, c.eachRowKey, true)
 		enteredNew = true
 	}
 	// Give every new ScopeID or Each row its own anonymous counter map so deleting
@@ -367,22 +379,43 @@ func (t *treeStore) markDepSubscribersInSubtree(ancestor *RenderNode, dep *sourc
 	}
 	root := t.rootNode()
 	dep.subs.forEach(func(sub subscriber) {
-		ns, ok := sub.(*nodeSubscriber)
-		if !ok || ns == nil {
+		t.invalidateSubtreeSubscriber(ancestor, root, sub)
+	})
+}
+
+func (t *treeStore) invalidateSubtreeSubscriber(ancestor, root *RenderNode, sub subscriber) {
+	switch s := sub.(type) {
+	case *nodeSubscriber:
+		if s == nil {
 			return
 		}
-		if ns.isRoot {
+		if s.isRoot {
 			if ancestor == root {
-				ns.state = computedDirty
+				s.state = computedDirty
 			}
 			return
 		}
-		target := t.arena.resolve(ns.nodeID)
-		if target != nil && isDescendantOrSelf(target, ancestor) {
-			ns.state = computedDirty
+		if target := t.arena.resolve(s.nodeID); target != nil && isDescendantOrSelf(target, ancestor) {
+			s.state = computedDirty
 			t.markDirty(target, dirtyReconcile)
 		}
-	})
+	case *effectNode:
+		if s == nil || !s.activated || s.disposed || s.running {
+			return
+		}
+		slot, ok := s.scope.(*componentSlot)
+		if !ok || slot == nil || slot.ownerTree != t {
+			return
+		}
+		target := t.arena.resolve(slot.ownerNodeID)
+		if target == nil || !isDescendantOrSelf(target, ancestor) {
+			return
+		}
+		s.state = computedDirty
+		t.app.enqueueEffect(s)
+		t.app.schedulePostIfReady()
+	default:
+	}
 }
 
 func (t *treeStore) findEnvDep(parent *envScope, keyID uint32) *sourceCore {
@@ -423,6 +456,10 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		if c.buildSub != nil {
 			c.buildSub.clearDeps()
 			c.buildSub = nil
+		}
+		if c.comp != nil {
+			c.comp.ownerTree = nil
+			c.comp.ownerNodeID = 0
 		}
 		clear(c.envScopes)
 		c.envScopes = nil

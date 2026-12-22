@@ -87,16 +87,17 @@ type eachState struct {
 
 type nodeCold struct {
 	// Identity and logical slot coordinates.
-	slotIndex  int32
-	flowPath   uint64
-	key        string
-	hasKey     bool
-	globalKey  GlobalKey
-	explicitID string
-	scopeIDs   []string
-	inEachRow  bool
-	eachRowKey string
-	ref        *Ref
+	slotIndex       int32
+	flowPath        uint64
+	key             string
+	hasKey          bool
+	globalKey       GlobalKey
+	explicitID      string
+	scopeIDs        []string
+	inEachRow       bool
+	eachRowKey      string
+	eachRowScopePos int
+	ref             *Ref
 
 	// Style extensions.
 	styleChain    styleChain
@@ -106,10 +107,11 @@ type nodeCold struct {
 	text *textCold
 
 	// Component / Func payload.
-	comp     *componentSlot
-	compType reflect.Type
-	buildFn  func(*Cx) Element
-	buildSub *nodeSubscriber
+	comp      *componentSlot
+	compType  reflect.Type
+	propsType reflect.Type
+	buildFn   func(*Cx) Element
+	buildSub  *nodeSubscriber
 
 	// Environment and theme scopes.
 	envScopes []nodeEnvScope

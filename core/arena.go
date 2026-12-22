@@ -166,13 +166,28 @@ func (a *nodeArena) shrinkWarmChunks() {
 			}
 		}
 	}
-	// Release oversized backing storage after peak spikes so retired generations retain zero tail memory.
-	if cap(a.gens) > limit && cap(a.gens) >= limit+arenaChunkSize*arenaWarmChunks {
+	// Release oversized backing storage after peak spikes so retired slots retain zero tail memory.
+	shrinkCapThreshold := limit + arenaChunkSize*arenaWarmChunks
+	if cap(a.gens) > limit && cap(a.gens) >= shrinkCapThreshold {
 		shrunkGens := make([]uint64, limit)
 		copy(shrunkGens, a.gens[:limit])
 		a.gens = shrunkGens
 	} else {
 		a.gens = a.gens[:limit]
+	}
+	if cap(a.free) >= shrinkCapThreshold && cap(a.free) > len(a.free) {
+		shrunkFree := make([]uint32, len(a.free))
+		copy(shrunkFree, a.free)
+		a.free = shrunkFree
+	}
+	if cap(a.pendingFree) >= shrinkCapThreshold && cap(a.pendingFree) > len(a.pendingFree) {
+		if len(a.pendingFree) == 0 {
+			a.pendingFree = nil
+		} else {
+			shrunkPending := make([]NodeID, len(a.pendingFree))
+			copy(shrunkPending, a.pendingFree)
+			a.pendingFree = shrunkPending
+		}
 	}
 }
 

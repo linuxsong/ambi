@@ -65,17 +65,18 @@ func (ic *InitContext) registerScopeResource(r scopedLifecycle) {
 }
 
 type effectNode struct {
-	app       *App
-	scope     Scope
-	env       *envScope
-	fn        func(cx *Cx) (cleanup func())
-	cleanup   func()
-	deps      []depRecord
-	state     computedState
-	activated bool
-	queued    bool
-	running   bool
-	disposed  bool
+	app        *App
+	scope      Scope
+	env        *envScope
+	fn         func(cx *Cx) (cleanup func())
+	cleanup    func()
+	deps       []depRecord
+	state      computedState
+	readsScope bool
+	activated  bool
+	queued     bool
+	running    bool
+	disposed   bool
 }
 
 func (n *effectNode) activate(cx *Cx) {
@@ -124,9 +125,10 @@ func (n *effectNode) clearDeps() {
 	}
 	clear(n.deps)
 	n.deps = n.deps[:0]
+	n.readsScope = false
 }
 
-func (n *effectNode) replaceDeps(next []depRecord) {
+func (n *effectNode) replaceDeps(next []depRecord, readsScope bool) {
 	oldDeps := n.deps
 	for _, oldRec := range oldDeps {
 		if !containsDep(next, oldRec.dep) {
@@ -140,6 +142,7 @@ func (n *effectNode) replaceDeps(next []depRecord) {
 	}
 	clear(oldDeps)
 	n.deps = next
+	n.readsScope = readsScope
 }
 
 func (n *effectNode) onInvalidate(pass *notifyPass, dirty bool) {
@@ -174,6 +177,16 @@ func (n *effectNode) buildEffectCx(cx *Cx, recorder *readRecorder) *Cx {
 	if scope == nil {
 		scope = n.scope
 	}
+	if slot, ok := scope.(*componentSlot); ok && slot != nil && slot.ownerTree != nil {
+		if node := slot.ownerTree.arena.resolve(slot.ownerNodeID); node != nil {
+			nodeCx := slot.ownerTree.buildNodeCx(node, slot.ownerTree.baseCx())
+			effCx := *nodeCx
+			effCx.now = cx.now
+			effCx.scope = scope
+			effCx.readTarget = recorder
+			return &effCx
+		}
+	}
 	effCx := cx.withScope(scope)
 	if effCx.env == nil {
 		effCx.env = n.env
@@ -206,7 +219,7 @@ func (n *effectNode) runIfDirty(cx *Cx) {
 			return
 		}
 		if startedFn {
-			n.replaceDeps(recorder.reads)
+			n.replaceDeps(recorder.reads, recorder.readScope)
 		}
 	}()
 	if old := n.cleanup; old != nil {
@@ -229,7 +242,7 @@ func (n *effectNode) runIfDirty(cx *Cx) {
 		return
 	}
 	n.cleanup = cleanup
-	n.replaceDeps(recorder.reads)
+	n.replaceDeps(recorder.reads, recorder.readScope)
 	needDirty := false
 	needCheck := false
 	for _, rec := range n.deps {
@@ -387,7 +400,7 @@ func (p *propsSlot[P]) updateInReconcile(next P) bool {
 type mountedElement interface {
 	Element
 	mountedType() reflect.Type
-	mountedHasProps() bool
+	mountedPropsType() reflect.Type
 	mountedMeta() (key string, hasKey bool, gk GlobalKey, id, scopeID string)
 	createSlot() *componentSlot
 	updateSlotProps(slot *componentSlot) bool
@@ -397,6 +410,7 @@ type mountedElement interface {
 type Mounted[C any] struct {
 	create      func(ic *InitContext) Component
 	updateProps func(slot any) bool
+	propsType   reflect.Type
 	key         string
 	hasKey      bool
 	globalKey   GlobalKey
@@ -414,8 +428,8 @@ func (Mounted[C]) mountedType() reflect.Type {
 	return reflect.TypeFor[C]()
 }
 
-func (m Mounted[C]) mountedHasProps() bool {
-	return m.updateProps != nil
+func (m Mounted[C]) mountedPropsType() reflect.Type {
+	return m.propsType
 }
 
 func (m Mounted[C]) mountedMeta() (key string, hasKey bool, gk GlobalKey, id, scopeID string) {
@@ -476,6 +490,7 @@ func MountWith[P any, C Component](props P, init func(ic *InitContext, props Rea
 	}
 	p := props
 	return Mounted[C]{
+		propsType: reflect.TypeFor[P](),
 		create: func(ic *InitContext) Component {
 			slot := newPropsSlot(p)
 			ic.propsSlot = slot
@@ -492,13 +507,15 @@ func MountWith[P any, C Component](props P, init func(ic *InitContext, props Rea
 }
 
 type componentSlot struct {
-	comp      Component
-	propsSlot any
-	resources []scopedLifecycle
-	effects   []*effectNode
-	mounted   bool
-	unmounted bool
-	discarded bool
+	comp        Component
+	ownerTree   *treeStore
+	ownerNodeID NodeID
+	propsSlot   any
+	resources   []scopedLifecycle
+	effects     []*effectNode
+	mounted     bool
+	unmounted   bool
+	discarded   bool
 }
 
 func (s *componentSlot) registerScopeResource(r scopedLifecycle) {

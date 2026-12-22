@@ -60,18 +60,20 @@ type elemMeta struct {
 }
 
 type reconcileContext struct {
-	cx             *Cx
-	parent         *RenderNode
-	candidates     []*RenderNode
-	used           []bool
-	slotIndex      int32
-	childIndex     int
-	flowPath       uint64
-	flowDepth      int
-	inEachRow      bool
-	eachRowKey     string
-	parentMigrated bool
-	meta           elemMeta
+	cx              *Cx
+	parent          *RenderNode
+	candidates      []*RenderNode
+	used            []bool
+	seenEach        map[eachSlotKey]struct{}
+	slotIndex       int32
+	childIndex      int
+	flowPath        uint64
+	flowDepth       int
+	inEachRow       bool
+	eachRowKey      string
+	eachRowScopePos int
+	parentMigrated  bool
+	meta            elemMeta
 }
 
 func (rc reconcileContext) withFlowDepth() reconcileContext {
@@ -134,27 +136,29 @@ func (t *treeStore) runRoot(rootEl Element, forceRun bool) {
 	st := newPhase1State(t)
 	t.nodeErrors = t.nodeErrors[:0]
 
-	t.app.withPhase(phaseBuild, func() {
-		oldRoot := t.rootNode()
-		if oldRoot == nil || forceRun || t.rootSub.needsRun(t.app) {
-			t.runRootRebuild(st, baseCx, oldRoot, rootEl)
-			return
-		}
-		if oldRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
-			skipCx := *baseCx
-			skipCx.readTarget = nil
-			t.reconcileExistingNode(st, oldRoot, &skipCx)
-			return
-		}
-		t.markExistingActive(st, oldRoot)
-	})
+	t.app.Batch(func() {
+		t.app.withPhase(phaseBuild, func() {
+			oldRoot := t.rootNode()
+			if oldRoot == nil || forceRun || t.rootSub.needsRun(t.app) {
+				t.runRootRebuild(st, baseCx, oldRoot, rootEl)
+				return
+			}
+			if oldRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
+				skipCx := *baseCx
+				skipCx.readTarget = nil
+				t.reconcileExistingNode(st, oldRoot, &skipCx)
+				return
+			}
+			t.markExistingActive(st, oldRoot)
+		})
 
-	t.finalizeDetached(st)
-	commitReconcileLifecycle(t, st, baseCx)
-	t.ids.rebuild(t.rootNode(), t.allowDuplicateIDs)
-	if len(t.ids.duplicateErrors) > 0 {
-		t.nodeErrors = append(t.nodeErrors, t.ids.duplicateErrors...)
-	}
+		t.finalizeDetached(st)
+		commitReconcileLifecycle(t, st, baseCx)
+		t.ids.rebuild(t.rootNode(), t.allowDuplicateIDs)
+		if len(t.ids.duplicateErrors) > 0 {
+			t.nodeErrors = append(t.nodeErrors, t.ids.duplicateErrors...)
+		}
+	})
 }
 
 func (t *treeStore) runRootRebuild(st *phase1State, baseCx *Cx, oldRoot *RenderNode, rootEl Element) {
@@ -231,7 +235,7 @@ func (t *treeStore) finalizeDetached(st *phase1State) {
 		}
 		st.pendingUnmount = append(st.pendingUnmount, u)
 	}
-	for _, root := range st.detachedRoots {
+	for _, root := range slices.Backward(st.detachedRoots) {
 		prune(root)
 	}
 	st.detachedRoots = st.detachedRoots[:0]
@@ -401,6 +405,10 @@ func (t *treeStore) reconcileContainerChildren(
 	if len(oldChildren) > 0 {
 		used = make([]bool, len(oldChildren))
 	}
+	var seenEach map[eachSlotKey]struct{}
+	if parent.cold != nil && len(parent.cold.eachMap) > 0 {
+		seenEach = make(map[eachSlotKey]struct{}, len(parent.cold.eachMap))
+	}
 	var out []*RenderNode
 	for i, child := range children {
 		if isEmptyElement(child) {
@@ -411,11 +419,22 @@ func (t *treeStore) reconcileContainerChildren(
 			parent:         parent,
 			candidates:     oldChildren,
 			used:           used,
+			seenEach:       seenEach,
 			slotIndex:      int32(i),
 			childIndex:     len(out),
 			parentMigrated: parentMigrated,
 		}
 		t.reconcileContainerChild(st, child, childRC, &out)
+	}
+	if seenEach != nil && parent.cold != nil {
+		for k := range parent.cold.eachMap {
+			if _, ok := seenEach[k]; !ok {
+				delete(parent.cold.eachMap, k)
+			}
+		}
+		if len(parent.cold.eachMap) == 0 {
+			parent.cold.eachMap = nil
+		}
 	}
 	for ci, cand := range oldChildren {
 		if cand == nil || used[ci] {
@@ -467,9 +486,19 @@ func (t *treeStore) reconcileContainerChild(st *phase1State, el Element, rc reco
 
 func (t *treeStore) reconcileEach(st *phase1State, target eachReconcileTarget, rc reconcileContext, out *[]*RenderNode) {
 	rc = rc.withFlowDepth()
+	slotKey := eachSlotKey{flowPath: rc.flowPath, slotIndex: rc.slotIndex}
+	count := target.eachLen(rc.cx)
+	if count == 0 {
+		if rc.parent.cold != nil {
+			if es := rc.parent.cold.eachMap[slotKey]; es != nil {
+				clear(es.rows)
+			}
+		}
+		return
+	}
+
 	// Mix the fixed container slot index before row keys so adjacent Each blocks never collide.
 	eachFlow := mixFlowFragment(rc.flowPath, int(rc.slotIndex))
-	slotKey := eachSlotKey{flowPath: rc.flowPath, slotIndex: rc.slotIndex}
 	pc := rc.parent.ensureCold()
 	if pc.eachMap == nil {
 		pc.eachMap = make(map[eachSlotKey]*eachState)
@@ -479,16 +508,8 @@ func (t *treeStore) reconcileEach(st *phase1State, target eachReconcileTarget, r
 		es = &eachState{}
 		pc.eachMap[slotKey] = es
 	}
-
-	count := target.eachLen(rc.cx)
-	if count == 0 {
-		for _, oldID := range es.rows {
-			if old := t.arena.resolve(oldID); old != nil {
-				st.queueSubtreeDetach(old)
-			}
-		}
-		clear(es.rows)
-		return
+	if rc.seenEach != nil {
+		rc.seenEach[slotKey] = struct{}{}
 	}
 
 	effectiveKeys := buildEffectiveEachKeys(target, rc.cx, count)
@@ -499,29 +520,23 @@ func (t *treeStore) reconcileEach(st *phase1State, target eachReconcileTarget, r
 		rowEl := target.eachBuildAt(rc.cx, i)
 		rowCands, rowUsed := lookupEachRowCandidate(t, rc.parent, es.rows, ek)
 		rowRC := reconcileContext{
-			cx:             rc.cx,
-			parent:         rc.parent,
-			candidates:     rowCands,
-			used:           rowUsed,
-			slotIndex:      rc.slotIndex,
-			childIndex:     len(*out),
-			flowPath:       rowFlow,
-			flowDepth:      rc.flowDepth,
-			inEachRow:      true,
-			eachRowKey:     ek,
-			parentMigrated: rc.parentMigrated,
+			cx:              rc.cx,
+			parent:          rc.parent,
+			candidates:      rowCands,
+			used:            rowUsed,
+			slotIndex:       rc.slotIndex,
+			childIndex:      len(*out),
+			flowPath:        rowFlow,
+			flowDepth:       rc.flowDepth,
+			inEachRow:       true,
+			eachRowKey:      ek,
+			eachRowScopePos: len(rc.meta.scopeIDs),
+			parentMigrated:  rc.parentMigrated,
+			meta:            elemMeta{scopeIDs: rc.meta.scopeIDs},
 		}
 		if node := t.reconcileSingleRoot(st, rowEl, rowRC); node != nil {
 			nextRows[ek] = node.id
 			*out = append(*out, node)
-		}
-	}
-	for ek, oldID := range es.rows {
-		if nextRows[ek] == oldID {
-			continue
-		}
-		if old := t.arena.resolve(oldID); old != nil {
-			st.queueSubtreeDetach(old)
 		}
 	}
 	es.rows = nextRows
@@ -590,7 +605,7 @@ func (t *treeStore) reconcileConcreteNode(st *phase1State, el Element, rc reconc
 	}
 }
 
-func nodeMatchesSpec(cand *RenderNode, kind nodeKind, compType reflect.Type, hasProps bool) bool {
+func nodeMatchesSpec(cand *RenderNode, kind nodeKind, compType, propsType reflect.Type) bool {
 	if cand == nil || cand.kind != kind {
 		return false
 	}
@@ -600,7 +615,7 @@ func nodeMatchesSpec(cand *RenderNode, kind nodeKind, compType reflect.Type, has
 	if cand.cold == nil || cand.cold.comp == nil {
 		return false
 	}
-	return cand.cold.compType == compType && (cand.cold.comp.propsSlot != nil) == hasProps
+	return cand.cold.compType == compType && cand.cold.propsType == propsType
 }
 
 func (t *treeStore) matchCandidate(
@@ -608,14 +623,14 @@ func (t *treeStore) matchCandidate(
 	rc *reconcileContext,
 	kind nodeKind,
 	compType reflect.Type,
-	hasProps bool,
+	propsType reflect.Type,
 ) (existing *RenderNode, migrated bool) {
 	if rc.meta.globalKey.Valid() {
 		if _, dup := st.seenGlobalKeys[rc.meta.globalKey]; dup {
 			panic(errDuplicateGlobalKey)
 		}
 		if id, ok := t.globalKeys[rc.meta.globalKey]; ok {
-			if cand := t.arena.resolve(id); cand != nil && nodeMatchesSpec(cand, kind, compType, hasProps) {
+			if cand := t.arena.resolve(id); cand != nil && nodeMatchesSpec(cand, kind, compType, propsType) {
 				markCandidateUsed(rc, cand)
 				return cand, cand.parentPtr != rc.parent
 			}
@@ -623,7 +638,7 @@ func (t *treeStore) matchCandidate(
 		return nil, false
 	}
 	for ci, cand := range rc.candidates {
-		if !t.localCandidateMatches(st, rc, ci, cand, kind, compType, hasProps) {
+		if !t.localCandidateMatches(st, rc, ci, cand, kind, compType, propsType) {
 			continue
 		}
 		if ci < len(rc.used) {
@@ -650,7 +665,7 @@ func (t *treeStore) localCandidateMatches(
 	cand *RenderNode,
 	kind nodeKind,
 	compType reflect.Type,
-	hasProps bool,
+	propsType reflect.Type,
 ) bool {
 	if cand == nil || (ci < len(rc.used) && rc.used[ci]) {
 		return false
@@ -661,12 +676,10 @@ func (t *treeStore) localCandidateMatches(
 	if cand.parentPtr != rc.parent {
 		return false
 	}
-	if oldGK := cand.globalKey(); oldGK.Valid() {
-		if _, claimed := st.seenGlobalKeys[oldGK]; claimed {
-			return false
-		}
+	if cand.globalKey().Valid() {
+		return false
 	}
-	if !nodeMatchesSpec(cand, kind, compType, hasProps) {
+	if !nodeMatchesSpec(cand, kind, compType, propsType) {
 		return false
 	}
 	if cand.logicalSlotIndex(ci) != rc.slotIndex || cand.nodeFlowPath() != rc.flowPath {
@@ -732,10 +745,13 @@ func (t *treeStore) applyNodeCommon(
 	c.key = rc.meta.key
 	c.hasKey = rc.meta.hasKey
 	c.globalKey = rc.meta.globalKey
+
+	rowChanged := c.inEachRow != rc.inEachRow || c.eachRowKey != rc.eachRowKey || c.eachRowScopePos != rc.eachRowScopePos
 	c.inEachRow = rc.inEachRow
 	c.eachRowKey = rc.eachRowKey
+	c.eachRowScopePos = rc.eachRowScopePos
 
-	if c.explicitID != rc.meta.explicitID || !slices.Equal(c.scopeIDs, rc.meta.scopeIDs) {
+	if rowChanged || c.explicitID != rc.meta.explicitID || !slices.Equal(c.scopeIDs, rc.meta.scopeIDs) {
 		c.explicitID = rc.meta.explicitID
 		c.scopeIDs = slices.Clone(rc.meta.scopeIDs)
 		n.dirty |= dirtySemantics
@@ -761,33 +777,32 @@ func (t *treeStore) reconcileEnvScopes(n *RenderNode, parentCx *Cx, next []envSc
 	}
 	old := c.envScopes
 	if len(next) == 0 {
+		// Detach scopes before notifying so any observer inspecting the node sees the updated chain.
+		c.envScopes = nil
 		for _, entry := range old {
-			entry.scope.dep.version++
-			t.markDepSubscribersInSubtree(n, entry.scope.dep)
+			entry.scope.dep.notifyChanged()
 		}
 		clear(old)
-		c.envScopes = nil
 		return
 	}
 
 	curParent := parentCx.env
 	out := make([]nodeEnvScope, len(next))
+	var removed []*sourceCore
 	for i, spec := range next {
 		if i < len(old) && old[i].scope.keyID == spec.keyID {
 			sc := old[i].scope
 			sc.parent = curParent
 			if !spec.equal(sc.val, spec.val) {
 				sc.val = spec.val
-				sc.dep.version++
-				t.markDepSubscribersInSubtree(n, sc.dep)
+				sc.dep.notifyChanged()
 			}
 			out[i] = nodeEnvScope{scope: sc, equal: spec.equal}
 			curParent = sc
 			continue
 		}
 		if i < len(old) {
-			old[i].scope.dep.version++
-			t.markDepSubscribersInSubtree(n, old[i].scope.dep)
+			removed = append(removed, old[i].scope.dep)
 		}
 		// Notify consumers reading the shadowed key from curParent (or defaultEnvDeps when unset).
 		if shadowed := t.findEnvDep(curParent, spec.keyID); shadowed != nil {
@@ -803,10 +818,12 @@ func (t *treeStore) reconcileEnvScopes(n *RenderNode, parentCx *Cx, next []envSc
 		curParent = sc
 	}
 	for i := len(next); i < len(old); i++ {
-		old[i].scope.dep.version++
-		t.markDepSubscribersInSubtree(n, old[i].scope.dep)
+		removed = append(removed, old[i].scope.dep)
 	}
 	c.envScopes = out
+	for _, dep := range removed {
+		dep.notifyChanged()
+	}
 }
 
 func (t *treeStore) reconcileThemeScope(n *RenderNode, parentCx *Cx, nextTheme *Theme) {
@@ -820,8 +837,7 @@ func (t *treeStore) reconcileThemeScope(n *RenderNode, parentCx *Cx, nextTheme *
 		}
 		oldDep := c.theme.dep
 		c.theme = nil
-		oldDep.version++
-		t.markDepSubscribersInSubtree(n, oldDep)
+		oldDep.notifyChanged()
 		n.dirty |= dirtyStyle | dirtyPaint
 		return
 	}
@@ -839,8 +855,7 @@ func (t *treeStore) reconcileThemeScope(n *RenderNode, parentCx *Cx, nextTheme *
 	}
 	if *c.theme.override != *norm {
 		c.theme.override = norm
-		c.theme.dep.version++
-		t.markDepSubscribersInSubtree(n, c.theme.dep)
+		c.theme.dep.notifyChanged()
 		n.dirty |= dirtyStyle | dirtyPaint
 	}
 }
@@ -911,7 +926,7 @@ func sameSource[T any](a, b Source[T]) bool {
 }
 
 func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcileContext) *RenderNode {
-	node, migrated := t.matchCandidate(st, &rc, kindDiv, nil, false)
+	node, migrated := t.matchCandidate(st, &rc, kindDiv, nil, nil)
 	if node == nil {
 		node = t.arena.alloc()
 		node.kind = kindDiv
@@ -922,13 +937,16 @@ func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcile
 	if len(elem.children) > 0 || len(oldChildren) > 0 {
 		childCx := childCxForNode(rc.cx, node)
 		node.children = t.reconcileContainerChildren(st, node, childCx, elem.children, oldChildren, migrated || rc.parentMigrated)
+	} else if node.cold != nil && len(node.cold.eachMap) > 0 {
+		clear(node.cold.eachMap)
+		node.cold.eachMap = nil
 	}
 	node.dirty &^= dirtyReconcile | subDirtyReconcile
 	return node
 }
 
 func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconcileContext) *RenderNode {
-	node, migrated := t.matchCandidate(st, &rc, kindText, nil, false)
+	node, migrated := t.matchCandidate(st, &rc, kindText, nil, nil)
 	if node == nil {
 		node = t.arena.alloc()
 		node.kind = kindText
@@ -947,17 +965,34 @@ func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconci
 	return node
 }
 
+func (t *treeStore) scheduleMigratedScopeEffects(n *RenderNode) {
+	if n == nil || n.cold == nil || n.cold.comp == nil {
+		return
+	}
+	for _, eff := range n.cold.comp.effects {
+		if eff == nil || !eff.activated || eff.disposed || eff.running || !eff.readsScope {
+			continue
+		}
+		eff.state = computedDirty
+		t.app.enqueueEffect(eff)
+		t.app.schedulePostIfReady()
+	}
+}
+
 func (t *treeStore) reconcileComponent(st *phase1State, elem mountedElement, rc reconcileContext) *RenderNode {
 	compType := elem.mountedType()
-	hasProps := elem.mountedHasProps()
-	node, migrated := t.matchCandidate(st, &rc, kindComponent, compType, hasProps)
+	propsType := elem.mountedPropsType()
+	node, migrated := t.matchCandidate(st, &rc, kindComponent, compType, propsType)
 	created := false
 	if node == nil {
 		node = t.arena.alloc()
 		node.kind = kindComponent
 		c := node.ensureCold()
 		c.comp = elem.createSlot()
+		c.comp.ownerTree = t
+		c.comp.ownerNodeID = node.id
 		c.compType = compType
+		c.propsType = propsType
 		c.buildSub = &nodeSubscriber{
 			tree:   t,
 			nodeID: node.id,
@@ -969,6 +1004,9 @@ func (t *treeStore) reconcileComponent(st *phase1State, elem mountedElement, rc 
 	t.applyNodeCommon(st, node, rc, nil, false, migrated)
 	if !created {
 		_ = elem.updateSlotProps(node.cold.comp)
+		if migrated || rc.parentMigrated {
+			t.scheduleMigratedScopeEffects(node)
+		}
 	}
 	childCx := childCxForNode(rc.cx, node)
 	if t.needsBodyRebuild(node, created, migrated, rc.parentMigrated) {
@@ -1007,8 +1045,7 @@ func (t *treeStore) rebuildComponentBody(st *phase1State, n *RenderNode, childCx
 }
 
 func (t *treeStore) reconcileFunc(st *phase1State, elem *funcElement, rc reconcileContext) *RenderNode {
-	node, migrated := t.matchCandidate(st, &rc, kindFunc, nil, false)
-	created := false
+	node, migrated := t.matchCandidate(st, &rc, kindFunc, nil, nil)
 	if node == nil {
 		node = t.arena.alloc()
 		node.kind = kindFunc
@@ -1018,23 +1055,11 @@ func (t *treeStore) reconcileFunc(st *phase1State, elem *funcElement, rc reconci
 			nodeID: node.id,
 			state:  computedDirty,
 		}
-		created = true
 	}
 	t.applyNodeCommon(st, node, rc, nil, false, migrated)
 	node.ensureCold().buildFn = elem.fn
 	childCx := childCxForNode(rc.cx, node)
-	if t.needsBodyRebuild(node, created, migrated, rc.parentMigrated) {
-		t.rebuildFuncBody(st, node, childCx, migrated || rc.parentMigrated)
-		return node
-	}
-	if node.dirty&subDirtyReconcile != 0 {
-		skipCx := *childCx
-		skipCx.readTarget = nil
-		t.reconcileExistingSubtree(st, node, &skipCx)
-		node.dirty &^= dirtyReconcile | subDirtyReconcile
-		return node
-	}
-	t.markExistingActive(st, node)
+	t.rebuildFuncBody(st, node, childCx, migrated || rc.parentMigrated)
 	return node
 }
 

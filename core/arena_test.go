@@ -35,6 +35,7 @@ func TestNodeArenaChunkBoundaryAndABARetiredMaxGen(t *testing.T) {
 		t.Fatalf("expected chunkCount > %d, got %d", arenaWarmChunks, arena.chunkCount())
 	}
 	peakCap := cap(arena.gens)
+	peakPendingCap := cap(arena.pendingFree)
 
 	// Record a tail slot ID, recycle it twice to bump its generation, then shrink.
 	tailIdx := len(extra) - 1
@@ -49,6 +50,9 @@ func TestNodeArenaChunkBoundaryAndABARetiredMaxGen(t *testing.T) {
 	for _, n := range extra[:tailIdx] {
 		arena.markDead(n)
 	}
+	if cap(arena.pendingFree) > peakPendingCap {
+		peakPendingCap = cap(arena.pendingFree)
+	}
 	recycled := 0
 	arena.drainPendingFree(func(*RenderNode) { recycled++ })
 	if recycled != tailIdx {
@@ -59,6 +63,9 @@ func TestNodeArenaChunkBoundaryAndABARetiredMaxGen(t *testing.T) {
 	}
 	if cap(arena.gens) >= peakCap {
 		t.Fatalf("gens cap did not shrink after spike: got %d, peak %d", cap(arena.gens), peakCap)
+	}
+	if peakPendingCap >= arenaChunkSize*(arenaWarmChunks*2) && cap(arena.pendingFree) >= peakPendingCap {
+		t.Fatalf("pendingFree cap did not shrink after spike: got %d, peak %d", cap(arena.pendingFree), peakPendingCap)
 	}
 	if arena.retiredMaxGen < nodeGeneration(oldTailID)+1 {
 		t.Fatalf("retiredMaxGen = %d, want >= %d", arena.retiredMaxGen, nodeGeneration(oldTailID)+1)
@@ -173,5 +180,46 @@ func TestNodeArenaMildShrinkReusesGensCapacity(t *testing.T) {
 	arena.drainPendingFree(nil)
 	if arena.resolve(live.id) != live {
 		t.Fatal("live node must survive stale pendingFree entry")
+	}
+}
+
+func TestNodeArenaShrinkOversizedFreeAndPendingFree(t *testing.T) {
+	t.Parallel()
+	var arena nodeArena
+	bigCount := arenaChunkSize * (arenaWarmChunks*2 + 2)
+	nodes := make([]*RenderNode, bigCount)
+	for i := range nodes {
+		nodes[i] = arena.alloc()
+	}
+	// Mark all nodes except chunk 0 dead, leaving oversized free capacity after shrink.
+	for _, n := range nodes[arenaChunkSize:] {
+		arena.markDead(n)
+	}
+	peakFree := cap(arena.free)
+	arena.drainPendingFree(nil)
+	if cap(arena.free) > peakFree && peakFree > arenaChunkSize*arenaWarmChunks {
+		t.Fatalf("free cap grew unexpectedly: got %d peak %d", cap(arena.free), peakFree)
+	}
+	if arena.pendingFree != nil {
+		t.Fatalf("expected oversized empty pendingFree to be released, got cap=%d", cap(arena.pendingFree))
+	}
+
+	// Verify non-empty pendingFree shrink branch directly when shrinking chunks.
+	extra := make([]*RenderNode, arenaChunkSize*(arenaWarmChunks+1))
+	for i := range extra {
+		extra[i] = arena.alloc()
+	}
+	for _, n := range extra {
+		arena.liveInChunk[int(nodeSlotIndex(n.id)/arenaChunkSize)] = 0
+	}
+	// Keep chunk 0 alive so warm chunks remain allocated while tail chunks shrink.
+	arena.liveInChunk[0] = 1
+	arena.free = make([]uint32, 1, bigCount)
+	arena.free[0] = 0
+	arena.pendingFree = make([]NodeID, 1, bigCount)
+	arena.pendingFree[0] = nodes[0].id
+	arena.shrinkWarmChunks()
+	if cap(arena.free) >= bigCount || cap(arena.pendingFree) >= bigCount {
+		t.Fatalf("oversized free/pendingFree not shrunk: free=%d pendingFree=%d", cap(arena.free), cap(arena.pendingFree))
 	}
 }

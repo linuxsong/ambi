@@ -382,7 +382,14 @@ func TestGlobalKeyDuplicateMatrixAndDeepNestedRescue(t *testing.T) {
 					}),
 					Func(func(cx *Cx) Element {
 						_ = rightTrig.Get(cx)
-						return Div(Func(func(*Cx) Element { return Div().GlobalKey(gk) }))
+						return Div(Mount(func(*InitContext) *probeComp {
+							return &probeComp{
+								name: "right-clean-inner",
+								buildFn: func(*Cx) Element {
+									return Div().GlobalKey(gk)
+								},
+							}
+						}))
 					}),
 				)
 				tree.runRoot(root, false)
@@ -804,6 +811,17 @@ func TestIDIndexEachCollisionsEmptyKeysAndScopes(t *testing.T) {
 	if lenient.ids.pathOf(d2.NodeID()) != "a#2" || lenient.ids.pathOf(d1.NodeID()) != "a#3" {
 		t.Fatalf("literal collision dodge failed: d1=%q d2=%q", lenient.ids.pathOf(d1.NodeID()), lenient.ids.pathOf(d2.NodeID()))
 	}
+	rChildren := lenient.rootNode().children
+	if len(rChildren) != 6 {
+		t.Fatalf("lenient children = %d, want 6", len(rChildren))
+	}
+	wantEachPaths := []string{"x/row", "x#dup3/row", "x#dup2/row"}
+	for i, wantPath := range wantEachPaths {
+		gotPath := lenient.ids.pathOf(rChildren[3+i].id)
+		if gotPath != wantPath {
+			t.Fatalf("each row[%d] path = %q, want %q", i, gotPath, wantPath)
+		}
+	}
 }
 
 func TestLifecycleOrderingAndControlFlowGuards(t *testing.T) {
@@ -1026,5 +1044,350 @@ func TestKeyedFragmentWithThemeSwitchAndPostOrderHelpers(t *testing.T) {
 	pTree.runRoot(pRoot, false)
 	if titleBuilds != 1 {
 		t.Fatalf("unrelated prop change must keep titleBuilds = 1, got %d", titleBuilds)
+	}
+}
+
+func TestR2FuncClosureRefreshGlobalKeyNoHijackAndPropsType(t *testing.T) {
+	t.Parallel()
+	// R1-1: Parent rebuild passes a new Func closure capturing a fresh local variable.
+	parentState := NewState("first")
+	tree := newTreeStore(NewApp())
+	parentRoot := Func(func(cx *Cx) Element {
+		captured := parentState.Get(cx)
+		return Func(func(*Cx) Element {
+			return Text(captured)
+		})
+	})
+	tree.runRoot(parentRoot, false)
+	if got := tree.rootNode().children[0].children[0].cold.text.content; got != "first" {
+		t.Fatalf("initial Func text = %q, want first", got)
+	}
+	parentState.Set("second")
+	tree.runRoot(parentRoot, false)
+	if got := tree.rootNode().children[0].children[0].cold.text.content; got != "second" {
+		t.Fatalf("updated Func text = %q, want second", got)
+	}
+	// forceRun=true with a fresh closure also updates the Func body immediately.
+	tree.runRoot(Func(func(*Cx) Element { return Text("forced") }), true)
+	if got := tree.rootNode().children[0].cold.text.content; got != "forced" {
+		t.Fatalf("forced Func text = %q, want forced", got)
+	}
+
+	// R1-2: Unkeyed local slot must not hijack a node carrying GlobalKey.
+	gk := NewGlobalKey()
+	moveRec := &lifecycleRecorder{}
+	swapped := NewState(false)
+	gkTree := newTreeStore(NewApp())
+	gkRoot := Func(func(cx *Cx) Element {
+		mover := Mount(func(*InitContext) *probeComp {
+			return &probeComp{name: "mover", rec: moveRec}
+		}).GlobalKey(gk)
+		if !swapped.Get(cx) {
+			return Row(mover, Text("placeholder"))
+		}
+		return Row(Div(), mover)
+	})
+	gkTree.runRoot(gkRoot, false)
+	origID := gkTree.globalKeys[gk]
+	swapped.Set(true)
+	gkTree.runRoot(gkRoot, false)
+	if gkTree.globalKeys[gk] != origID {
+		t.Fatal("local unkeyed Div hijacked GlobalKey node instead of migrating it")
+	}
+	if !slices.Equal(moveRec.events, []string{"mount:mover"}) {
+		t.Fatalf("migration events = %v, want [mount:mover]", moveRec.events)
+	}
+
+	// R1-2: Wrapping an existing GlobalKey node inside an outer container preserves instance.
+	wrapGK := NewGlobalKey()
+	wrapRec := &lifecycleRecorder{}
+	wrapped := NewState(false)
+	wTree := newTreeStore(NewApp())
+	wRoot := Func(func(cx *Cx) Element {
+		inner := Mount(func(*InitContext) *probeComp {
+			return &probeComp{name: "inner", rec: wrapRec}
+		}).GlobalKey(wrapGK)
+		if !wrapped.Get(cx) {
+			return Div(inner)
+		}
+		return Div(Div(inner))
+	})
+	wTree.runRoot(wRoot, false)
+	wrapID := wTree.globalKeys[wrapGK]
+	wrapped.Set(true)
+	wTree.runRoot(wRoot, false)
+	if wTree.globalKeys[wrapGK] != wrapID {
+		t.Fatal("wrapping GlobalKey node lost its NodeID")
+	}
+	if !slices.Equal(wrapRec.events, []string{"mount:inner"}) {
+		t.Fatalf("wrap migration events = %v, want [mount:inner]", wrapRec.events)
+	}
+
+	// R1-3: MountWith[int, C] replaced by MountWith[string, C] unmounts old and mounts new.
+	ptRec := &lifecycleRecorder{}
+	useString := NewState(false)
+	ptTree := newTreeStore(NewApp())
+	ptRoot := Func(func(cx *Cx) Element {
+		if !useString.Get(cx) {
+			return MountWith(1, func(*InitContext, ReadSource[int]) *probeComp {
+				return &probeComp{name: "int", rec: ptRec}
+			})
+		}
+		return MountWith("s", func(*InitContext, ReadSource[string]) *probeComp {
+			return &probeComp{name: "string", rec: ptRec}
+		})
+	})
+	ptTree.runRoot(ptRoot, false)
+	useString.Set(true)
+	ptTree.runRoot(ptRoot, false)
+	if !slices.Equal(ptRec.events, []string{"mount:int", "unmount:int", "mount:string"}) {
+		t.Fatalf("propsType switch events = %v", ptRec.events)
+	}
+}
+
+func TestR2EachScopeLexicalOrderEachMapCleanupAndLIFO(t *testing.T) {
+	t.Parallel()
+	// R1-4: Div(WithScopeID("group", Each(["r"], row -> WithScopeID("inner", Text("x").ID("leaf")))))
+	sTree := newTreeStore(NewApp())
+	leafRef := NewRef()
+	sTree.runRoot(Div(WithScopeID("group", Each([]string{"r"}, func(s string) string { return s }, func(_ *Cx, _ int, _ string) Element {
+		return WithScopeID("inner", Text("x").ID("leaf").Ref(leafRef))
+	}))), true)
+	if got := sTree.ids.pathOf(leafRef.NodeID()); got != "group/r/inner/leaf" {
+		t.Fatalf("lexical Each scope path = %q, want group/r/inner/leaf", got)
+	}
+	// Multi-element Each wrapped in WithScopeID is still rejected at a single-root boundary.
+	expectPanicIs(t, errMultiElementInSingleSlot, func() {
+		sTree.runRoot(WithScopeID("group", Each([]string{"r"}, func(s string) string { return s }, func(_ *Cx, _ int, _ string) Element {
+			return Text("x")
+		})), true)
+	})
+
+	// R1-7: Deleting children from Column(Each([r1, r2]), B) and Column(A, B) unmounts strictly LIFO.
+	lifoRec := &lifecycleRecorder{}
+	mkItem := func(name string) Element {
+		return Mount(func(*InitContext) *probeComp { return &probeComp{name: name, rec: lifoRec} })
+	}
+	lTree := newTreeStore(NewApp())
+	lTree.runRoot(Column(
+		Each([]string{"r1", "r2"}, func(s string) string { return s }, func(_ *Cx, _ int, s string) Element {
+			return mkItem(s)
+		}),
+		mkItem("B"),
+	), true)
+	lifoRec.events = nil
+	lTree.runRoot(Column(), true)
+	wantLIFO := []string{"unmount:B", "unmount:r2", "unmount:r1"}
+	if !slices.Equal(lifoRec.events, wantLIFO) {
+		t.Fatalf("Each+sibling LIFO unmount = %v, want %v", lifoRec.events, wantLIFO)
+	}
+	lifoRec.events = nil
+	lTree.runRoot(Column(mkItem("A"), mkItem("B")), true)
+	lifoRec.events = nil
+	lTree.runRoot(Column(), true)
+	if !slices.Equal(lifoRec.events, []string{"unmount:B", "unmount:A"}) {
+		t.Fatalf("plain sibling LIFO unmount = %v, want [unmount:B unmount:A]", lifoRec.events)
+	}
+
+	// R1-8: Empty Each never allocates eachMap; removing Each or emptying Div clears eachMap to nil.
+	eTree := newTreeStore(NewApp())
+	eTree.runRoot(Div(Each([]int{}, func(i int) string { return fmt.Sprintf("%d", i) }, func(_ *Cx, _ int, _ int) Element {
+		return Text("x")
+	})), true)
+	if eTree.rootNode().cold != nil && eTree.rootNode().cold.eachMap != nil {
+		t.Fatal("initial empty Each must not allocate eachMap")
+	}
+	eTree.runRoot(Div(Each([]int{1}, func(i int) string { return fmt.Sprintf("%d", i) }, func(_ *Cx, _ int, _ int) Element {
+		return Text("x")
+	})), true)
+	if eTree.rootNode().cold == nil || len(eTree.rootNode().cold.eachMap) != 1 {
+		t.Fatal("non-empty Each must populate eachMap")
+	}
+	eTree.runRoot(Div(Each([]int{}, func(i int) string { return fmt.Sprintf("%d", i) }, func(_ *Cx, _ int, _ int) Element {
+		return Text("x")
+	})), true)
+	if eTree.rootNode().cold.eachMap != nil {
+		t.Fatal("emptying Each must prune eachMap to nil")
+	}
+	eTree.runRoot(Div(Each([]int{1}, func(i int) string { return fmt.Sprintf("%d", i) }, func(_ *Cx, _ int, _ int) Element {
+		return Text("x")
+	})), true)
+	eTree.runRoot(Div(), true)
+	if eTree.rootNode().cold.eachMap != nil {
+		t.Fatal("emptying Div with prior Each must clear eachMap to nil")
+	}
+}
+
+func TestR2EffectBatchNoZombieEnvShadowAndMigratedScopeEffect(t *testing.T) {
+	t.Parallel()
+	// 1. Same-frame WithEnvironment update + unmount of subscribed Effect with synchronous postHook
+	// must NOT re-run the removed component's Effect and must fire postHook at most once.
+	envKey := NewEnvironmentKey(1)
+	envVal := NewState(10)
+	showChild := NewState(true)
+	app := NewApp()
+	postCalls := 0
+	app.postHook = func() {
+		postCalls++
+		app.drainPost()
+	}
+	effectRuns := 0
+	tree := newTreeStore(app)
+	root := Func(func(cx *Cx) Element {
+		var child Element
+		if showChild.Get(cx) {
+			child = Mount(func(ic *InitContext) *probeComp {
+				Effect(ic, func(ecx *Cx) func() {
+					_ = ReadEnvironment(ecx, envKey)
+					effectRuns++
+					return nil
+				})
+				return &probeComp{name: "eff-child"}
+			})
+		}
+		return WithEnvironment(envKey, envVal.Get(cx), Div(child))
+	})
+	tree.runRoot(root, false)
+	if effectRuns != 1 {
+		t.Fatalf("initial effectRuns = %d, want 1", effectRuns)
+	}
+	postCalls = 0
+	effectRuns = 0
+	app.Batch(func() {
+		envVal.Set(20)
+		showChild.Set(false)
+	})
+	tree.runRoot(root, false)
+	if effectRuns != 0 {
+		t.Fatalf("unmounted Effect zombie-ran %d times", effectRuns)
+	}
+	if postCalls > 1 {
+		t.Fatalf("postHook fired %d times during single runRoot, want <= 1", postCalls)
+	}
+
+	// 2. Shadowing an outer/default env key wakes activated Effect inside subtree.
+	shadowApp := NewApp()
+	shadowEnv := NewEnvironmentKey(5)
+	shadowAdded := NewState(false)
+	shadowVals := []int{}
+	sTree := newTreeStore(shadowApp)
+	sRoot := Func(func(cx *Cx) Element {
+		inner := Mount(func(ic *InitContext) *probeComp {
+			Effect(ic, func(ecx *Cx) func() {
+				shadowVals = append(shadowVals, ReadEnvironment(ecx, shadowEnv))
+				return nil
+			})
+			return &probeComp{name: "shadow-eff"}
+		})
+		if shadowAdded.Get(cx) {
+			return WithEnvironment(shadowEnv, 88, inner)
+		}
+		return inner
+	})
+	sTree.runRoot(sRoot, false)
+	shadowApp.drainPost()
+	shadowAdded.Set(true)
+	sTree.runRoot(sRoot, false)
+	shadowApp.drainPost()
+	if !slices.Equal(shadowVals, []int{5, 88}) {
+		t.Fatalf("shadowed Effect values = %v, want [5 88]", shadowVals)
+	}
+
+	// 3. Effect that reads env then panics retains readsScope across recovery and re-runs on GlobalKey migration,
+	// while an unrelated Effect that never reads scope does NOT re-run on migration.
+	migApp := NewApp()
+	migKey := NewEnvironmentKey(100)
+	gk := NewGlobalKey()
+	onRight := NewState(false)
+	shouldPanic := true
+	scopedVals := []int{}
+	plainRuns := 0
+	mTree := newTreeStore(migApp)
+	mRoot := Func(func(cx *Cx) Element {
+		mover := Mount(func(ic *InitContext) *probeComp {
+			Effect(ic, func(*Cx) func() {
+				plainRuns++
+				return nil
+			})
+			Effect(ic, func(ecx *Cx) func() {
+				v := ReadEnvironment(ecx, migKey)
+				if shouldPanic {
+					shouldPanic = false
+					panic("transient-effect-boom")
+				}
+				scopedVals = append(scopedVals, v)
+				return nil
+			})
+			return &probeComp{name: "mig-eff"}
+		}).GlobalKey(gk)
+		if !onRight.Get(cx) {
+			return Row(WithEnvironment(migKey, 10, mover), Div())
+		}
+		return Row(Div(), WithEnvironment(migKey, 20, mover))
+	})
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected initial Effect panic")
+			}
+		}()
+		mTree.runRoot(mRoot, false)
+	}()
+	// Complete remaining mount activation after the transient panic on the first Effect.
+	migApp.drainPost()
+	plainRunsBefore := plainRuns
+	onRight.Set(true)
+	mTree.runRoot(mRoot, false)
+	migApp.drainPost()
+	if !slices.Equal(scopedVals, []int{20}) {
+		t.Fatalf("migrated Effect after panic saw %v, want [20]", scopedVals)
+	}
+	if plainRuns != plainRunsBefore {
+		t.Fatalf("non-scope Effect ran on GlobalKey migration: before=%d after=%d", plainRunsBefore, plainRuns)
+	}
+}
+
+func TestR2WhenAndIfElseControlFlowRegression(t *testing.T) {
+	t.Parallel()
+	show := NewState(false)
+	branch := NewState(true)
+	rec := &lifecycleRecorder{}
+	tree := newTreeStore(NewApp())
+	root := Func(func(cx *Cx) Element {
+		s := show.Get(cx)
+		b := branch.Get(cx)
+		return Column(
+			When(s, Text("when")),
+			WhenFunc(s, func() Element { return Text("when-func") }),
+			IfElse(b,
+				Mount(func(*InitContext) *probeComp { return &probeComp{name: "then", rec: rec} }),
+				Mount(func(*InitContext) *probeComp { return &probeComp{name: "else", rec: rec} }),
+			),
+			IfElseFunc(b,
+				func() Element { return Text("then-fn") },
+				func() Element { return Text("else-fn") },
+			),
+			Div().Key("stable"),
+		)
+	})
+	tree.runRoot(root, false)
+	sibID := tree.rootNode().children[len(tree.rootNode().children)-1].id
+	if !slices.Equal(rec.events, []string{"mount:then"}) {
+		t.Fatalf("initial events = %v", rec.events)
+	}
+
+	show.Set(true)
+	tree.runRoot(root, false)
+	if got := tree.rootNode().children[len(tree.rootNode().children)-1].id; got != sibID {
+		t.Fatal("When toggle shifted sibling identity")
+	}
+
+	branch.Set(false)
+	tree.runRoot(root, false)
+	if got := tree.rootNode().children[len(tree.rootNode().children)-1].id; got != sibID {
+		t.Fatal("IfElse toggle shifted sibling identity")
+	}
+	if !slices.Equal(rec.events, []string{"mount:then", "unmount:then", "mount:else"}) {
+		t.Fatalf("branch switch events = %v", rec.events)
 	}
 }

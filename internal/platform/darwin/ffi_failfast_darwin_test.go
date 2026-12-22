@@ -561,3 +561,33 @@ func TestFFIFailFastDarwinBatchAndTeardownShortCircuit(t *testing.T) {
 		t.Fatal("window.teardown called Handler.Closed() after guard tripped")
 	}
 }
+
+func TestFFIFailFastDarwinReclaimReleasesShortCircuit(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatalf("loadRuntime: %v", err)
+	}
+	var releaseCalls int
+	cls, err := registerClassGuarded("AmbiTestReleaseTripSpy", objc.GetClass("NSObject"), nil, []objc.MethodDef{
+		{Cmd: sel("release"), Fn: func(objc.ID, objc.SEL) {
+			releaseCalls++
+			panic("release-boom")
+		}},
+	})
+	if err != nil {
+		t.Fatalf("registerClassGuarded: %v", err)
+	}
+	obj1 := send(objc.ID(cls), "new")
+	obj2 := send(objc.ID(cls), "new")
+
+	a := &app{pendingReleases: []objc.ID{obj1, obj2}}
+	g := platform.NewFFIGuard(nil)
+	defer g.DisarmWatchdog()
+	a.ffi = g
+	platform.BeginActiveFFIGuard(g)
+	defer platform.EndActiveFFIGuard(g)
+
+	a.reclaimPendingDestroys()
+	if releaseCalls != 1 || !g.Tripped() || g.Fatal().Value != "release-boom" {
+		t.Fatalf("reclaimPendingDestroys releaseCalls=%d fatal=%#v, want 1/release-boom", releaseCalls, g.Fatal())
+	}
+}

@@ -258,6 +258,71 @@ func TestFFIGuardCatchAfterDisarmFailsFastAndSecondCatchKeepsFirst(t *testing.T)
 	}
 }
 
+func TestFFIGuardLateCatchWaitedByRethrowWithoutPanic(t *testing.T) {
+	// Not parallel: overrides package-level stderr/exit hooks.
+	origWrite, origExit := ffiWriteStderr, ffiExit
+	defer func() { ffiWriteStderr, ffiExit = origWrite, origExit }()
+
+	writeStarted := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	var writes atomic.Int32
+	var exits atomic.Int32
+	var exitCode atomic.Int32
+	var lateFinished atomic.Bool
+
+	ffiWriteStderr = func(string) {
+		if writes.Add(1) == 1 {
+			close(writeStarted)
+			<-releaseWrite
+		}
+	}
+	ffiExit = func(code int) {
+		exits.Add(1)
+		exitCode.Store(int32(code))
+		lateFinished.Store(true)
+	}
+
+	g := NewFFIGuard(nil)
+	g.DisarmWatchdog()
+
+	catchDone := make(chan struct{})
+	go func() {
+		g.Catch("late-race-boom")
+		close(catchDone)
+	}()
+
+	<-writeStarted
+	rethrowDone := make(chan struct{})
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("RethrowIfFatal panicked unexpectedly during late Catch: %#v", r)
+			}
+			close(rethrowDone)
+		}()
+		g.RethrowIfFatal()
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-rethrowDone:
+		t.Fatal("RethrowIfFatal returned before late Catch completed")
+	default:
+	}
+
+	close(releaseWrite)
+	<-rethrowDone
+	<-catchDone
+
+	if !lateFinished.Load() {
+		t.Fatal("RethrowIfFatal returned before late Catch finished exiting")
+	}
+	if writes.Load() != 1 || exits.Load() != 1 || exitCode.Load() != 2 {
+		t.Fatalf("late Catch+Rethrow counts: writes=%d exits=%d code=%d, want 1/1/2",
+			writes.Load(), exits.Load(), exitCode.Load())
+	}
+}
+
 func TestFFIGuardDisarmWaitsForInFlightAbortAndTimeout(t *testing.T) {
 	t.Parallel()
 

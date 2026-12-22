@@ -685,12 +685,15 @@ func (w *window) Activate() {
 // Close closes the window; Handler.Closed runs from windowWillClose.
 func (w *window) Close() {
 	assertMain("Window.Close")
-	if w.closed {
+	if w.closed || w.app.ffiTripped() {
 		return
 	}
 	w.pendingReveal = false
 	if w.app != nil {
 		w.app.cancelFilePanelForWindow(w)
+		if w.app.ffiTripped() {
+			return
+		}
 	}
 	if w.usesNativeSheet() && (w.attach == attachSheetActive || w.attach == attachSheetEnding) {
 		if w.app == nil || !w.app.running || w.app.shuttingDown {
@@ -712,6 +715,9 @@ func (w *window) Close() {
 		return
 	}
 	w.detachTreeOnClose()
+	if w.app.ffiTripped() {
+		return
+	}
 	withPool(func() { send(w.nsWindow, "close") })
 	if w.app.ffiTripped() {
 		return
@@ -969,6 +975,9 @@ func (w *window) teardown() {
 	w.reportedState = w.currentState()
 	w.closed = true
 	w.detachTreeOnClose()
+	if w.app.ffiTripped() {
+		return
+	}
 	w.draggingExitedForClose()
 	if w.app.ffiTripped() {
 		return

@@ -423,6 +423,9 @@ func (a *app) reclaimPendingDestroys() {
 			for _, id := range rels {
 				if id != 0 {
 					send(id, "release")
+					if a.ffiTripped() {
+						return
+					}
 				}
 			}
 		})
@@ -510,6 +513,9 @@ func (a *app) shutdown() {
 			for _, id := range rels {
 				if id != 0 {
 					send(id, "release")
+					if a.ffiTripped() {
+						return
+					}
 				}
 			}
 		})

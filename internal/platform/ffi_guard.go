@@ -46,11 +46,12 @@ func (f *FFIFatalPanic) Error() string {
 type FFIGuard struct {
 	fatal atomic.Pointer[FFIFatalPanic]
 
-	mu       sync.Mutex
-	watchdog *time.Timer
-	disarmed bool
-	reported bool
-	inFlight sync.WaitGroup
+	mu           sync.Mutex
+	watchdog     *time.Timer
+	disarmed     bool
+	reported     bool
+	lateExitDone chan struct{}
+	inFlight     sync.WaitGroup
 
 	abort     func()
 	timeout   time.Duration
@@ -102,9 +103,12 @@ func (g *FFIGuard) Catch(val any) {
 	if g.disarmed {
 		// Run() already finished its clean exit and will never call
 		// RethrowIfFatal; fail fast immediately instead of swallowing val.
+		done := make(chan struct{})
+		g.lateExitDone = done
 		g.fatal.Store(fp)
 		g.reported = true
 		g.mu.Unlock()
+		defer close(done)
 		ffiWriteStderr(fp.String())
 		ffiExit(2)
 		return
@@ -132,6 +136,11 @@ func (g *FFIGuard) DisarmWatchdog() {
 		return
 	}
 	g.mu.Lock()
+	if done := g.lateExitDone; done != nil {
+		g.mu.Unlock()
+		<-done
+		return
+	}
 	g.disarmed = true
 	t := g.watchdog
 	g.watchdog = nil
@@ -150,6 +159,11 @@ func (g *FFIGuard) RethrowIfFatal() {
 		return
 	}
 	g.mu.Lock()
+	if done := g.lateExitDone; done != nil {
+		g.mu.Unlock()
+		<-done
+		return
+	}
 	g.disarmed = true
 	t := g.watchdog
 	g.watchdog = nil

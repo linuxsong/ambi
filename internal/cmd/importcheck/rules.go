@@ -86,17 +86,12 @@ func checkLoadedSet(set loadedSet) []violation {
 
 func appendLoadedSet(dst []violation, set *loadedSet) []violation {
 	c := &ruleChecker{spec: set.spec, violations: dst}
-	if set.spec.cgoOnly {
-		for i := range set.pkgs {
-			p := &set.pkgs[i]
-			if len(p.CgoFiles) > 0 {
-				c.add("cgo is not allowed (D1200)", p.ImportPath, strings.Join(p.CgoFiles, ","))
-			}
-		}
-		return c.violations
-	}
 	for i := range set.pkgs {
-		c.checkPackage(&set.pkgs[i])
+		p := &set.pkgs[i]
+		if set.spec.cgoEnabled == "1" && len(p.CgoFiles) > 0 {
+			c.add("cgo is not allowed (D1200)", p.ImportPath, strings.Join(p.CgoFiles, ","))
+		}
+		c.checkPackage(p)
 	}
 	return c.violations
 }
@@ -312,11 +307,12 @@ func isCoreForbiddenDirectImport(imp string, isDevBuild bool) bool {
 	if matchesAnyTree(imp,
 		"net/http", "regexp", "encoding/json",
 		modPrefix+"/internal/cldr",
+		modPrefix+"/agent",
 		modPrefix+"/ui",
 	) || imp == "flag" {
 		return true
 	}
-	if !isDevBuild && (matchesTree(imp, modPrefix+"/internal/agentserver") || matchesTree(imp, modPrefix+"/agent")) {
+	if !isDevBuild && matchesTree(imp, modPrefix+"/internal/agentserver") {
 		return true
 	}
 	for _, pkg := range layer234Pkgs {
@@ -329,7 +325,7 @@ func isCoreForbiddenDirectImport(imp string, isDevBuild bool) bool {
 
 func coreDirectImportRuleMsg(isDevBuild bool) string {
 	if isDevBuild {
-		return "core (-tags ambi_dev) must not directly import net/http, regexp, flag, encoding/json, internal/cldr or upper public layers"
+		return "core (-tags ambi_dev) must not directly import net/http, regexp, flag, encoding/json, internal/cldr, agent or upper public layers"
 	}
 	return "core default build must not directly import net/http, regexp, flag, encoding/json, internal/cldr, internal/agentserver, agent or upper public layers"
 }
@@ -405,10 +401,7 @@ func (c *ruleChecker) checkNonCoreLayerRules(p *pkgInfo, top string) {
 	}
 
 	c.checkUpperPublicInternalImports(p, top)
-	if isPrivateSubpackage(ip, top) {
-		return
-	}
-	c.checkNonCoreTestsD2Q5(p)
+	c.checkNonCoreTestsD2Q5(p, isPrivateSubpackage(ip, top))
 }
 
 func (c *ruleChecker) checkUpperPublicInternalImports(p *pkgInfo, top string) {
@@ -425,9 +418,6 @@ func (c *ruleChecker) checkUpperPublicInternalImports(p *pkgInfo, top string) {
 	c.forbidImports(p, func(imp string) bool {
 		return matchesTree(imp, modPrefix+"/internal") && !matchesAnyTree(imp, allowed...)
 	}, rule)
-	if isPrivateSubpackage(p.ImportPath, top) {
-		return
-	}
 	c.forbidTestImports(p, func(imp string) bool {
 		if !matchesTree(imp, modPrefix+"/internal") {
 			return false
@@ -439,13 +429,12 @@ func (c *ruleChecker) checkUpperPublicInternalImports(p *pkgInfo, top string) {
 	}, rule+" from tests (only internal/testexcl is additionally allowed)")
 }
 
-func (c *ruleChecker) checkNonCoreTestsD2Q5(p *pkgInfo) {
-	if c.spec.tags != "" && c.spec.tags != "ambi_dev" && c.spec.tags != "ambi_metrics" {
-		return
-	}
-	for _, file := range p.TestGoFiles {
-		if !isAllowedInternalTestFile(file) {
-			c.add("non-core public package in-package tests must use *_internal_test.go naming (D2-Q5)", p.ImportPath, file)
+func (c *ruleChecker) checkNonCoreTestsD2Q5(p *pkgInfo, isPrivate bool) {
+	if !isPrivate {
+		for _, file := range p.TestGoFiles {
+			if !isAllowedInternalTestFile(file) {
+				c.add("non-core public package in-package tests must use *_internal_test.go naming (D2-Q5)", p.ImportPath, file)
+			}
 		}
 	}
 	for _, imp := range p.TestImports {
@@ -551,19 +540,19 @@ func (c *ruleChecker) checkMobileAndInputRules(p *pkgInfo) {
 		if matchesTree(ip, modPrefix+"/core") {
 			c.forbidDeps(p, isDesktopBackendOrPurego, c.spec.target.goos+" core has no desktop backend or purego binding")
 		}
-		if ip == modPrefix+"/internal/text" {
-			c.forbidImports(p, func(imp string) bool {
-				return matchesTree(imp, puregoPkg)
+		if matchesTree(ip, modPrefix+"/internal/text") {
+			c.forbidDeps(p, func(dep string) bool {
+				return matchesTree(dep, puregoPkg)
 			}, c.spec.target.goos+" text has no desktop purego binding")
 		}
 		if matchesTree(ip, modPrefix+"/internal/platform") {
-			c.forbidImports(p, func(imp string) bool {
-				return matchesTree(imp, puregoPkg)
+			c.forbidDeps(p, func(dep string) bool {
+				return matchesTree(dep, puregoPkg)
 			}, c.spec.target.goos+" platform packages have no desktop purego binding")
 		}
 		if ip == modPrefix+"/internal/inputinject" {
-			c.forbidImports(p, func(imp string) bool {
-				return matchesTree(imp, puregoPkg)
+			c.forbidDeps(p, func(dep string) bool {
+				return matchesTree(dep, puregoPkg)
 			}, c.spec.target.goos+" input injection has no desktop purego binding")
 		}
 	}
@@ -589,14 +578,12 @@ func (c *ruleChecker) checkChartRules(p *pkgInfo) {
 		}, "chart uses the standard library, core and chart only")
 		return
 	}
-	if matchesTree(ip, modPrefix+"/chart/internal") {
-		c.onlyAllowed(p, func(imp string) bool {
-			return isStdlib(imp) || matchesTree(imp, modPrefix+"/chart")
-		}, "chart internals use the standard library and chart internals only")
-		c.forbidImports(p, func(imp string) bool {
-			return matchesTree(imp, modPrefix+"/internal")
-		}, "chart internals do not use ambi internals")
-	}
+	c.onlyAllowed(p, func(imp string) bool {
+		return isStdlib(imp) || matchesTree(imp, modPrefix+"/chart")
+	}, "chart internals use the standard library and chart internals only")
+	c.forbidImports(p, func(imp string) bool {
+		return matchesTree(imp, modPrefix+"/internal")
+	}, "chart internals do not use ambi internals")
 	if matchesAnyTree(ip, modPrefix+"/chart/internal/scale", modPrefix+"/chart/internal/shape") {
 		c.forbidImports(p, func(imp string) bool {
 			return matchesAnyTree(imp, modPrefix+"/ui", modPrefix+"/core", modPrefix+"/agent", modPrefix+"/internal")

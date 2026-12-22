@@ -135,6 +135,7 @@ func TestEmitDiagnosticReportSuppressesWhenRequested(t *testing.T) {
 	t.Setenv(InfoEnv, "1")
 	var buf bytes.Buffer
 	rep := &OpenReport{FormatVersion: DiagnosticReportVersion, Backend: webgpu.BackendMetal}
+	emitDiagnosticReportTo(nil, rep, false)
 	emitDiagnosticReportTo(&buf, rep, true)
 	emitDiagnosticReportTo(&buf, rep, false)
 	got := buf.String()

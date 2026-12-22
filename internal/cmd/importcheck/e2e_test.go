@@ -43,3 +43,67 @@ func TestRunDetectsViolationsAcrossTempModule(t *testing.T) {
 		}
 	}
 }
+
+func TestRunPassesCleanTempModuleWithMain(t *testing.T) {
+	root := t.TempDir()
+	writeTempModFile(t, root, "go.mod", "module github.com/linuxsong/ambi\n\ngo 1.27.0\n")
+	writeTempModFile(t, root, "agent/protocol.go", "package agent\nfunc Hello() string { return \"ok\" }\n")
+	writeTempModFile(t, root, "agent/protocol_test.go", "package agent_test\nimport (\n\t\"testing\"\n\t\"github.com/linuxsong/ambi/agent\"\n)\nfunc TestHello(t *testing.T) {\n\tif agent.Hello() != \"ok\" { t.Fatal(\"bad\") }\n}\n")
+	writeTempModFile(t, root, "cmd/ambi-agent/main.go", "package main\nimport \"github.com/linuxsong/ambi/agent\"\nfunc main() { _ = agent.Hello() }\n")
+
+	var stdout, stderr bytes.Buffer
+	code := run(t.Context(), root, defaultLoadMatrix, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run exit = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestRunRejectsIOSMainMissingImport(t *testing.T) {
+	root := t.TempDir()
+	writeTempModFile(t, root, "go.mod", "module github.com/linuxsong/ambi\n\ngo 1.27.0\n")
+	writeTempModFile(t, root, "agent/protocol.go", "package agent\n")
+	writeTempModFile(t, root, "cmd/ambi-ios-probe/main.go", "//go:build ios && !cgo\n\npackage main\nimport _ \"github.com/linuxsong/ambi/doesnotexist\"\nfunc main() {}\n")
+
+	var stdout, stderr bytes.Buffer
+	code := run(t.Context(), root, defaultLoadMatrix, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("run exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "doesnotexist") {
+		t.Fatalf("expected stderr to mention missing import doesnotexist:\n%s", stderr.String())
+	}
+}
+
+func TestRunRejectsTaggedCgoAndCgoImportViolation(t *testing.T) {
+	t.Run("cgo_ambi_dev_import_C", func(t *testing.T) {
+		root := t.TempDir()
+		writeTempModFile(t, root, "go.mod", "module github.com/linuxsong/ambi\n\ngo 1.27.0\n")
+		writeTempModFile(t, root, "agent/protocol.go", "package agent\n")
+		writeTempModFile(t, root, "internal/probe/probe.go", "//go:build cgo && ambi_dev\n\npackage probe\n/*\nint x;\n*/\nimport \"C\"\nfunc X() int { return int(C.x) }\n")
+
+		var stdout, stderr bytes.Buffer
+		code := run(t.Context(), root, defaultLoadMatrix, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("run exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "ambi_dev,cgo=1") || !strings.Contains(stdout.String(), "cgo is not allowed") {
+			t.Fatalf("expected ambi_dev,cgo=1 cgo violation:\nstdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+		}
+	})
+
+	t.Run("cgo_only_import_rule_violation", func(t *testing.T) {
+		root := t.TempDir()
+		writeTempModFile(t, root, "go.mod", "module github.com/linuxsong/ambi\n\ngo 1.27.0\n")
+		writeTempModFile(t, root, "agent/agent.go", "package agent\n")
+		writeTempModFile(t, root, "internal/swrender/bad_cgo.go", "//go:build cgo\n\npackage swrender\nimport _ \"github.com/linuxsong/ambi/agent\"\n")
+
+		var stdout, stderr bytes.Buffer
+		code := run(t.Context(), root, defaultLoadMatrix, &stdout, &stderr)
+		if code != 1 {
+			t.Fatalf("run exit = %d, want 1\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "default,cgo=1") || !strings.Contains(stdout.String(), "low-level internal packages must not import public packages") {
+			t.Fatalf("expected default,cgo=1 import violation:\n%s", stdout.String())
+		}
+	})
+}

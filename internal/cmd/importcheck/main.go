@@ -19,6 +19,9 @@ func run(ctx context.Context, dir string, load matrixLoader, stdout, stderr io.W
 	if stdout == nil {
 		stdout = io.Discard
 	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
 	results, err := load(ctx, dir, buildLoadSpecs())
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "importcheck: %v\n", err)

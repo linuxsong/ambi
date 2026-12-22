@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -50,17 +51,17 @@ type loadSpec struct {
 	target     target
 	tags       string
 	cgoEnabled string
-	cgoOnly    bool
 }
 
 func (s loadSpec) label() string {
-	if s.cgoOnly {
-		return "cgo=1"
+	tags := s.tags
+	if tags == "" {
+		tags = "default"
 	}
-	if s.tags == "" {
-		return "default"
+	if s.cgoEnabled == "1" {
+		return tags + ",cgo=1"
 	}
-	return s.tags
+	return tags
 }
 
 type pkgError struct {
@@ -90,19 +91,15 @@ type matrixLoader func(ctx context.Context, dir string, specs []loadSpec) ([]loa
 func buildLoadSpecs() []loadSpec {
 	var specs []loadSpec
 	for _, t := range matrixTargets {
-		specs = append(specs,
-			loadSpec{target: t, tags: "", cgoEnabled: "0"},
-			loadSpec{target: t, tags: "ambi_dev", cgoEnabled: "0"},
-			loadSpec{target: t, tags: "ambi_metrics", cgoEnabled: "0"},
-		)
+		tags := []string{"", "ambi_dev", "ambi_metrics"}
 		if t.isDarwinArm64() {
-			specs = append(specs,
-				loadSpec{target: t, tags: "ambi_metal_native", cgoEnabled: "0"},
-				loadSpec{target: t, tags: "ambi_metrics,ambi_metal_native", cgoEnabled: "0"},
-			)
+			tags = append(tags, "ambi_metal_native", "ambi_metrics,ambi_metal_native")
 		}
-		if t.isDesktop() {
-			specs = append(specs, loadSpec{target: t, cgoEnabled: "1", cgoOnly: true})
+		for _, tag := range tags {
+			specs = append(specs, loadSpec{target: t, tags: tag, cgoEnabled: "0"})
+			if t.isDesktop() {
+				specs = append(specs, loadSpec{target: t, tags: tag, cgoEnabled: "1"})
+			}
 		}
 	}
 	return specs
@@ -145,9 +142,34 @@ func defaultLoadMatrix(ctx context.Context, dir string, specs []loadSpec) ([]loa
 }
 
 func runGoList(ctx context.Context, dir string, spec loadSpec) ([]pkgInfo, error) {
-	args := []string{"list"}
 	allowIOSMainErr := spec.target.goos == "ios" && spec.target.goarch == "arm64" && spec.cgoEnabled == "0"
-	if allowIOSMainErr {
+	pkgs, err := execGoList(ctx, dir, spec, allowIOSMainErr, []string{"./..."})
+	if err != nil {
+		return nil, err
+	}
+	iosMainImports, err := validateLoadedPackages(spec, pkgs)
+	if err != nil {
+		return nil, err
+	}
+	if len(iosMainImports) == 0 {
+		return pkgs, nil
+	}
+	// Re-check imported library packages without -e so missing packages,
+	// dependency errors, or import cycles referenced by an ios/arm64 main
+	// package are never masked by the main-linking error tolerance.
+	closure, err := execGoList(ctx, dir, spec, false, iosMainImports)
+	if err != nil {
+		return nil, fmt.Errorf("ios main import closure (%s %s): %w", spec.target, spec.label(), err)
+	}
+	if err := validateImportClosure(spec, closure); err != nil {
+		return nil, err
+	}
+	return pkgs, nil
+}
+
+func execGoList(ctx context.Context, dir string, spec loadSpec, withErrFlag bool, patterns []string) ([]pkgInfo, error) {
+	args := []string{"list"}
+	if withErrFlag {
 		// ios/arm64 rejects linking main packages without cgo; -e still reports
 		// their metadata so validateLoadedPackages can enforce the exact error.
 		args = append(args, "-e")
@@ -155,7 +177,8 @@ func runGoList(ctx context.Context, dir string, spec loadSpec) ([]pkgInfo, error
 	if spec.tags != "" {
 		args = append(args, "-tags", spec.tags)
 	}
-	args = append(args, "-json", "./...")
+	args = append(args, "-json")
+	args = append(args, patterns...)
 
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = dir
@@ -180,9 +203,6 @@ func runGoList(ctx context.Context, dir string, spec loadSpec) ([]pkgInfo, error
 	if err != nil {
 		return nil, fmt.Errorf("decode go list (%s %s): %w", spec.target, spec.label(), err)
 	}
-	if err := validateLoadedPackages(spec, pkgs); err != nil {
-		return nil, err
-	}
 	return pkgs, nil
 }
 
@@ -203,23 +223,49 @@ func decodePackages(data []byte) ([]pkgInfo, error) {
 	return pkgs, nil
 }
 
-func validateLoadedPackages(spec loadSpec, pkgs []pkgInfo) error {
+func validateLoadedPackages(spec loadSpec, pkgs []pkgInfo) ([]string, error) {
 	if len(pkgs) == 0 {
-		return fmt.Errorf("go list returned no packages (%s %s)", spec.target, spec.label())
+		return nil, fmt.Errorf("go list returned no packages (%s %s)", spec.target, spec.label())
 	}
 	allowIOSMainErr := spec.target.goos == "ios" && spec.target.goarch == "arm64" && spec.cgoEnabled == "0"
+	var iosMainImports []string
 	for i := range pkgs {
 		p := &pkgs[i]
 		if len(p.DepsErrors) > 0 {
-			return fmt.Errorf("go list dependency error (%s %s) in %s: %s", spec.target, spec.label(), p.ImportPath, p.DepsErrors[0].Err)
+			return nil, fmt.Errorf("go list dependency error (%s %s) in %s: %s", spec.target, spec.label(), p.ImportPath, p.DepsErrors[0].Err)
 		}
 		if p.Error == nil {
 			continue
 		}
-		if allowIOSMainErr && p.Name == "main" && p.Error.Err == iosNoCgoLinkErr {
-			continue
+		if !allowIOSMainErr || p.Name != "main" || p.Error.Err != iosNoCgoLinkErr {
+			return nil, fmt.Errorf("go list package error (%s %s) in %s (name=%q): %s", spec.target, spec.label(), p.ImportPath, p.Name, p.Error.Err)
 		}
-		return fmt.Errorf("go list package error (%s %s) in %s (name=%q): %s", spec.target, spec.label(), p.ImportPath, p.Name, p.Error.Err)
+		for _, imp := range p.Imports {
+			if imp == "C" {
+				return nil, fmt.Errorf("ios/arm64 main package %s must not import C", p.ImportPath)
+			}
+			iosMainImports = append(iosMainImports, imp)
+		}
+	}
+	if len(iosMainImports) == 0 {
+		return nil, nil
+	}
+	slices.Sort(iosMainImports)
+	return slices.Compact(iosMainImports), nil
+}
+
+func validateImportClosure(spec loadSpec, pkgs []pkgInfo) error {
+	if len(pkgs) == 0 {
+		return fmt.Errorf("ios main import closure returned no packages (%s %s)", spec.target, spec.label())
+	}
+	for i := range pkgs {
+		p := &pkgs[i]
+		if len(p.DepsErrors) > 0 {
+			return fmt.Errorf("ios main import closure dependency error (%s %s) in %s: %s", spec.target, spec.label(), p.ImportPath, p.DepsErrors[0].Err)
+		}
+		if p.Error != nil {
+			return fmt.Errorf("ios main import closure package error (%s %s) in %s (name=%q): %s", spec.target, spec.label(), p.ImportPath, p.Name, p.Error.Err)
+		}
 	}
 	return nil
 }

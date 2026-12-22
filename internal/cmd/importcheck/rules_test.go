@@ -67,12 +67,16 @@ func TestValidateLoadedPackagesIOSPrecise(t *testing.T) {
 	linuxSpec := loadSpec{target: target{goos: "linux", goarch: "amd64"}, cgoEnabled: "0"}
 
 	t.Run("ios_allows_exact_main_cgo_link_error", func(t *testing.T) {
-		err := validateLoadedPackages(iosSpec, []pkgInfo{
-			{ImportPath: modPrefix + "/cmd/ambi-agent", Name: "main", Error: &pkgError{Err: iosNoCgoLinkErr}},
+		imports, err := validateLoadedPackages(iosSpec, []pkgInfo{
+			{ImportPath: modPrefix + "/cmd/ambi-agent", Name: "main", Imports: []string{"fmt", modPrefix + "/agent", "fmt"}, Error: &pkgError{Err: iosNoCgoLinkErr}},
 			{ImportPath: modPrefix + "/agent", Name: "agent"},
 		})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"fmt", modPrefix + "/agent"}
+		if len(imports) != len(want) || imports[0] != want[0] || imports[1] != want[1] {
+			t.Fatalf("iosMainImports = %v, want %v", imports, want)
 		}
 	})
 
@@ -98,6 +102,11 @@ func TestValidateLoadedPackagesIOSPrecise(t *testing.T) {
 				pkgs: []pkgInfo{{ImportPath: modPrefix + "/cmd/x", Name: "main", Error: &pkgError{Err: "syntax error"}}},
 			},
 			{
+				name: "main_importing_C",
+				spec: iosSpec,
+				pkgs: []pkgInfo{{ImportPath: modPrefix + "/cmd/x", Name: "main", Imports: []string{"C"}, Error: &pkgError{Err: iosNoCgoLinkErr}}},
+			},
+			{
 				name: "deps_error",
 				spec: iosSpec,
 				pkgs: []pkgInfo{{ImportPath: modPrefix + "/core", Name: "core", DepsErrors: []pkgError{{Err: "missing dep"}}}},
@@ -110,10 +119,25 @@ func TestValidateLoadedPackagesIOSPrecise(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				if err := validateLoadedPackages(tc.spec, tc.pkgs); err == nil {
+				if _, err := validateLoadedPackages(tc.spec, tc.pkgs); err == nil {
 					t.Fatalf("expected error for %s, got nil", tc.name)
 				}
 			})
+		}
+	})
+
+	t.Run("validate_import_closure", func(t *testing.T) {
+		if err := validateImportClosure(iosSpec, []pkgInfo{{ImportPath: "fmt", Name: "fmt"}}); err != nil {
+			t.Fatalf("unexpected closure error: %v", err)
+		}
+		if err := validateImportClosure(iosSpec, nil); err == nil {
+			t.Fatal("expected error for empty closure")
+		}
+		if err := validateImportClosure(iosSpec, []pkgInfo{{ImportPath: modPrefix + "/x", Error: &pkgError{Err: "missing"}}}); err == nil {
+			t.Fatal("expected error for closure package error")
+		}
+		if err := validateImportClosure(iosSpec, []pkgInfo{{ImportPath: modPrefix + "/x", DepsErrors: []pkgError{{Err: "cycle"}}}}); err == nil {
+			t.Fatal("expected error for closure deps error")
 		}
 	})
 }
@@ -132,17 +156,31 @@ func TestRulesMatrixTable(t *testing.T) {
 		wantFail bool
 		wantSub  string
 	}{
-		// Zero CGO check (P0).
+		// Zero CGO + full rules check under CGO_ENABLED=1 (P0 / P1).
 		{
 			name:     "cgo_files_rejected",
-			spec:     loadSpec{target: linux, cgoEnabled: "1", cgoOnly: true},
+			spec:     loadSpec{target: linux, cgoEnabled: "1"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/x11", CgoFiles: []string{"bridge.go"}},
 			wantFail: true,
 			wantSub:  "cgo is not allowed",
 		},
 		{
+			name:     "cgo_files_rejected_under_ambi_dev",
+			spec:     loadSpec{target: linux, tags: "ambi_dev", cgoEnabled: "1"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", CgoFiles: []string{"dev_cgo.go"}},
+			wantFail: true,
+			wantSub:  "cgo is not allowed",
+		},
+		{
+			name:     "cgo_build_still_enforces_import_rules",
+			spec:     loadSpec{target: linux, cgoEnabled: "1"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/corebridge", Imports: []string{modPrefix + "/core"}},
+			wantFail: true,
+			wantSub:  "corebridge uses the standard library only",
+		},
+		{
 			name: "cgo_empty_ok",
-			spec: loadSpec{target: darwin, cgoEnabled: "1", cgoOnly: true},
+			spec: loadSpec{target: darwin, cgoEnabled: "1"},
 			pkg:  pkgInfo{ImportPath: modPrefix + "/core"},
 		},
 		// Inherited general rules.
@@ -276,9 +314,37 @@ func TestRulesMatrixTable(t *testing.T) {
 			wantSub:  "*_internal_test.go",
 		},
 		{
-			name: "p1_1_internal_test_filename_allowed_and_private_subpkg_exempt",
+			name: "p1_1_private_subpkg_test_filename_exempt",
 			spec: loadSpec{target: linux, tags: "ambi_dev", cgoEnabled: "0"},
-			pkg:  pkgInfo{ImportPath: modPrefix + "/chart/internal/scale", TestGoFiles: []string{"scale_test.go"}, TestImports: []string{modPrefix + "/dev"}},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/chart/internal/scale", TestGoFiles: []string{"scale_test.go"}},
+		},
+		{
+			name:     "p1_1_private_subpkg_test_imports_dev_rejected",
+			spec:     loadSpec{target: linux, tags: "ambi_dev", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/chart/internal/scale", TestGoFiles: []string{"scale_test.go"}, TestImports: []string{modPrefix + "/dev"}},
+			wantFail: true,
+			wantSub:  "must not import ambi/dev",
+		},
+		{
+			name:     "p1_1_private_subpkg_test_imports_internal_rejected",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/chart/internal/scale", XTestImports: []string{modPrefix + "/internal/scene"}},
+			wantFail: true,
+			wantSub:  "must not import ambi internals from tests",
+		},
+		{
+			name:     "p1_1_d2q5_enforced_under_ambi_metal_native",
+			spec:     loadSpec{target: darwin, tags: "ambi_metal_native", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/widgets", TestGoFiles: []string{"metal_test.go"}, TestImports: []string{modPrefix + "/dev"}},
+			wantFail: true,
+			wantSub:  "*_internal_test.go",
+		},
+		{
+			name:     "p1_1_d2q5_dev_import_rejected_under_ambi_metal_native",
+			spec:     loadSpec{target: darwin, tags: "ambi_metal_native", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/widgets", TestGoFiles: []string{"metal_internal_test.go"}, TestImports: []string{modPrefix + "/dev"}},
+			wantFail: true,
+			wantSub:  "must not import ambi/dev",
 		},
 		{
 			name:     "p1_1_internal_test_dev_import_rejected_under_ambi_metrics",
@@ -378,11 +444,18 @@ func TestRulesMatrixTable(t *testing.T) {
 			wantSub:  "linux core must not transitively depend on regexp",
 		},
 		{
-			name: "p1_2_core_ambi_dev_allows_agent_dep_and_darwin_regexp_dep",
+			name:     "p1_2_core_ambi_dev_rejects_direct_agent_import",
+			spec:     loadSpec{target: linux, tags: "ambi_dev", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{modPrefix + "/agent"}},
+			wantFail: true,
+			wantSub:  "core (-tags ambi_dev) must not directly import",
+		},
+		{
+			name: "p1_2_core_ambi_dev_allows_agentserver_and_transitive_agent_and_darwin_regexp",
 			spec: loadSpec{target: darwin, tags: "ambi_dev", cgoEnabled: "0"},
 			pkg: pkgInfo{
 				ImportPath: modPrefix + "/core",
-				Imports:    []string{modPrefix + "/internal/agentserver", modPrefix + "/agent"},
+				Imports:    []string{modPrefix + "/internal/agentserver"},
 				Deps:       []string{modPrefix + "/agent", "regexp"},
 			},
 		},
@@ -434,11 +507,46 @@ func TestRulesMatrixTable(t *testing.T) {
 			wantSub:  "chart internals use the standard library and chart internals only",
 		},
 		{
+			name:     "p1_2_chart_nested_private_subpkg_rejects_core",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/chart/series/internal/helper", Imports: []string{modPrefix + "/core"}},
+			wantFail: true,
+			wantSub:  "chart internals use the standard library and chart internals only",
+		},
+		{
+			name:     "p1_2_chart_nested_private_subpkg_rejects_ambi_internal",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/chart/series/internal/helper", Imports: []string{modPrefix + "/internal/scene"}},
+			wantFail: true,
+			wantSub:  "chart internals do not use ambi internals",
+		},
+		{
 			name:     "p1_2_chart_internal_scale_rejects_agent",
 			spec:     loadSpec{target: linux, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/chart/internal/scale", Imports: []string{modPrefix + "/agent"}},
 			wantFail: true,
 			wantSub:  "chart scales and shapes are pure",
+		},
+		{
+			name:     "p2_js_text_subpkg_rejects_transitive_purego",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/text/shaper", Deps: []string{puregoPkg + "/objc"}},
+			wantFail: true,
+			wantSub:  "js text has no desktop purego binding",
+		},
+		{
+			name:     "p2_android_platform_rejects_transitive_purego",
+			spec:     loadSpec{target: android, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/touch", Deps: []string{puregoPkg}},
+			wantFail: true,
+			wantSub:  "android platform packages have no desktop purego binding",
+		},
+		{
+			name:     "p2_ios_inputinject_rejects_transitive_purego",
+			spec:     loadSpec{target: ios, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/inputinject", Deps: []string{puregoPkg}},
+			wantFail: true,
+			wantSub:  "ios input injection has no desktop purego binding",
 		},
 		{
 			name:     "p1_2_future_swrender_internal_rejects_core",

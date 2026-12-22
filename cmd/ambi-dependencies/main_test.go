@@ -1797,9 +1797,11 @@ func TestHTTPDoWithRetry(t *testing.T) {
 				}
 			}),
 		}
-		resp, err := doHTTPWithRetry(context.Background(), client, func() (*http.Request, error) {
-			return http.NewRequestWithContext(context.Background(), http.MethodGet, "https://retry.test/a", nil)
-		})
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://retry.test/a", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := doHTTPWithRetry(context.Background(), client, req, retryHooks{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1822,9 +1824,11 @@ func TestHTTPDoWithRetry(t *testing.T) {
 					return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader("no")), Request: req}, nil
 				}),
 			}
-			resp, err := doHTTPWithRetry(context.Background(), client, func() (*http.Request, error) {
-				return http.NewRequestWithContext(context.Background(), http.MethodGet, "https://retry.test/b", nil)
-			})
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://retry.test/b", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := doHTTPWithRetry(context.Background(), client, req, retryHooks{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1848,9 +1852,11 @@ func TestHTTPDoWithRetry(t *testing.T) {
 				}, nil
 			}),
 		}
-		resp, err := doHTTPWithRetry(context.Background(), client, func() (*http.Request, error) {
-			return http.NewRequestWithContext(context.Background(), http.MethodGet, "https://retry.test/c", nil)
-		})
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://retry.test/c", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := doHTTPWithRetry(context.Background(), client, req, retryHooks{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1872,9 +1878,11 @@ func TestHTTPDoWithRetry(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("busy")), Request: req}, nil
 			}),
 		}
-		if resp, err := doHTTPWithRetry(ctx, client, func() (*http.Request, error) {
-			return http.NewRequestWithContext(ctx, http.MethodGet, "https://retry.test/d", nil)
-		}); !errors.Is(err, context.Canceled) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://retry.test/d", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp, err := doHTTPWithRetry(ctx, client, req, retryHooks{}); !errors.Is(err, context.Canceled) {
 			if resp != nil {
 				resp.Body.Close()
 			}
@@ -2030,4 +2038,176 @@ func TestHTTPRangeReaderAtConcurrentReadAt(t *testing.T) {
 	if stats.CacheHits == 0 || stats.CacheEvictions == 0 || stats.SlowPathReads == 0 {
 		t.Fatalf("expected cache hits, evictions, and slow-path reads, got %+v", stats)
 	}
+}
+
+func TestHTTPRangeReaderAtRetryCountsAgainstBudget(t *testing.T) {
+	if got := drainBounded(strings.NewReader("0123456789"), 4); got != 4 {
+		t.Fatalf("drainBounded truncated = %d, want 4", got)
+	}
+	origSleep := retrySleep
+	t.Cleanup(func() { retrySleep = origSleep })
+
+	payload := []byte("0123456789abcdef")
+	errBody := "transient-error-body"
+
+	newReader := func(t *testing.T, rt http.RoundTripper) *httpRangeReaderAt {
+		t.Helper()
+		client := &http.Client{Transport: rt}
+		ra, err := newHTTPRangeReaderAt(context.Background(), client, "https://range.test/budget.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ra
+	}
+
+	headOK := func(req *http.Request) *http.Response {
+		h := make(http.Header)
+		h.Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        h,
+			ContentLength: int64(len(payload)),
+			Body:          io.NopCloser(strings.NewReader("")),
+			Request:       req,
+		}
+	}
+
+	range503 := func(req *http.Request) *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Body:       io.NopCloser(strings.NewReader(errBody)),
+			Request:    req,
+		}
+	}
+
+	range206 := func(req *http.Request) *http.Response {
+		h := make(http.Header)
+		h.Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload)))
+		h.Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+		return &http.Response{
+			StatusCode:    http.StatusPartialContent,
+			Header:        h,
+			ContentLength: int64(len(payload)),
+			Body:          io.NopCloser(bytes.NewReader(payload)),
+			Request:       req,
+		}
+	}
+
+	t.Run("503_503_206_counts_attempts_and_drained_bytes", func(t *testing.T) {
+		sleeps := 0
+		retrySleep = func(context.Context, time.Duration) error {
+			sleeps++
+			return nil
+		}
+		rangeCalls := 0
+		ra := newReader(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodHead {
+				return headOK(req), nil
+			}
+			rangeCalls++
+			if rangeCalls <= 2 {
+				return range503(req), nil
+			}
+			return range206(req), nil
+		}))
+
+		buf := make([]byte, len(payload))
+		n, err := ra.ReadAt(buf, 0)
+		if err != nil || n != len(payload) || !bytes.Equal(buf, payload) {
+			t.Fatalf("ReadAt = (%d, %v, %q), want (%d, nil, %q)", n, err, string(buf), len(payload), string(payload))
+		}
+		stats := ra.snapshotStats()
+		wantBytes := int64(2*len(errBody) + len(payload))
+		if stats.Requests != 3 || stats.BytesFetched != wantBytes || sleeps != 2 {
+			t.Fatalf("stats=%+v sleeps=%d, want Requests=3 BytesFetched=%d sleeps=2", stats, sleeps, wantBytes)
+		}
+	})
+
+	t.Run("max_requests_2_short_circuits_without_sleep_or_fallback", func(t *testing.T) {
+		sleeps := 0
+		retrySleep = func(context.Context, time.Duration) error {
+			sleeps++
+			return nil
+		}
+		rangeCalls := 0
+		fullCalls := 0
+		ra := newReader(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodHead {
+				return headOK(req), nil
+			}
+			if req.Header.Get("Range") == "" {
+				fullCalls++
+				return headOK(req), nil
+			}
+			rangeCalls++
+			if rangeCalls <= 2 {
+				return range503(req), nil
+			}
+			return range206(req), nil
+		}))
+		ra.setLimits(2, 0)
+
+		buf := make([]byte, len(payload))
+		_, err := ra.ReadAt(buf, 0)
+		if !errors.Is(err, errRangeBudgetExceeded) || ra.fatalError() == nil {
+			t.Fatalf("err=%v fatal=%v, want errRangeBudgetExceeded and non-nil fatalError", err, ra.fatalError())
+		}
+		if rangeCalls != 2 || sleeps != 1 || fullCalls != 0 {
+			t.Fatalf("rangeCalls=%d sleeps=%d fullCalls=%d, want 2, 1, 0", rangeCalls, sleeps, fullCalls)
+		}
+	})
+
+	t.Run("drained_503_bytes_exhaust_max_bytes_before_sleep", func(t *testing.T) {
+		sleeps := 0
+		retrySleep = func(context.Context, time.Duration) error {
+			sleeps++
+			return nil
+		}
+		rangeCalls := 0
+		ra := newReader(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodHead {
+				return headOK(req), nil
+			}
+			rangeCalls++
+			return range503(req), nil
+		}))
+		// First attempt fits (0 + 16 <= 30), while drained 503 (20 bytes) makes 20 + 16 > 30.
+		ra.setLimits(3, int64(len(payload)+len(errBody)-6))
+
+		buf := make([]byte, len(payload))
+		_, err := ra.ReadAt(buf, 0)
+		if !errors.Is(err, errRangeBudgetExceeded) || ra.fatalError() == nil {
+			t.Fatalf("err=%v fatal=%v, want errRangeBudgetExceeded and non-nil fatalError", err, ra.fatalError())
+		}
+		stats := ra.snapshotStats()
+		if rangeCalls != 1 || sleeps != 0 || stats.BytesFetched != int64(len(errBody)) {
+			t.Fatalf("rangeCalls=%d sleeps=%d stats=%+v, want 1, 0, BytesFetched=%d", rangeCalls, sleeps, stats, len(errBody))
+		}
+	})
+
+	t.Run("transport_retry_exhausts_max_requests_1_before_sleep", func(t *testing.T) {
+		sleeps := 0
+		retrySleep = func(context.Context, time.Duration) error {
+			sleeps++
+			return nil
+		}
+		rangeCalls := 0
+		ra := newReader(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodHead {
+				return headOK(req), nil
+			}
+			rangeCalls++
+			return nil, errors.New("temporary reset")
+		}))
+		ra.setLimits(1, 0)
+
+		buf := make([]byte, len(payload))
+		_, err := ra.ReadAt(buf, 0)
+		if !errors.Is(err, errRangeBudgetExceeded) || ra.fatalError() == nil {
+			t.Fatalf("err=%v fatal=%v, want errRangeBudgetExceeded and non-nil fatalError", err, ra.fatalError())
+		}
+		if rangeCalls != 1 || sleeps != 0 {
+			t.Fatalf("rangeCalls=%d sleeps=%d, want 1 and 0", rangeCalls, sleeps)
+		}
+	})
 }

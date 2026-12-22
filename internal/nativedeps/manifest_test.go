@@ -485,6 +485,30 @@ func TestRedactInlineHTTPURLsCaseInsensitiveAndUTF8(t *testing.T) {
 			want: "outer https://a.example/x and http://c.example/z",
 			bad:  []string{"u1", "p1", "k=2", "u2", "p2", "t=3"},
 		},
+		{
+			name: "nested_same_scheme_in_path",
+			in:   "HTTPS://outer.example/https://alice:secret@inner.example/x",
+			want: "https://outer.example/https://inner.example/x",
+			bad:  []string{"alice", "secret"},
+		},
+		{
+			name: "nested_same_scheme_in_query",
+			in:   "HTTPS://outer.example/?k=1/https://alice:secret@inner.example/x",
+			want: "https://outer.example/",
+			bad:  []string{"alice", "secret", "k=1"},
+		},
+		{
+			name: "shortened_url_adjacent_to_next_url",
+			in:   "a https://u:p@ https://alice:secret@inner.example/x",
+			want: "a https: https://inner.example/x",
+			bad:  []string{"u:p", "alice", "secret"},
+		},
+		{
+			name: "shortened_query_before_delimiter_and_url",
+			in:   "https://?tok=1)https://alice:secret@inner.example/x",
+			want: "https:)https://inner.example/x",
+			bad:  []string{"tok=1", "alice", "secret"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

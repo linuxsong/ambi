@@ -62,14 +62,14 @@ type httpRangeReaderAt struct {
 	etag        string
 	chunkSize   int64
 	maxChunks   int
+
+	mu          sync.Mutex
 	maxRequests int
 	maxBytes    int64
-
-	mu       sync.Mutex
-	chunks   map[int64][]byte
-	order    []int64
-	stats    rangeStats
-	fatalErr error
+	chunks      map[int64][]byte
+	order       []int64
+	stats       rangeStats
+	fatalErr    error
 }
 
 func newHTTPRangeReaderAt(ctx context.Context, client *http.Client, targetURL string) (*httpRangeReaderAt, error) {
@@ -120,25 +120,35 @@ func (r *httpRangeReaderAt) fatalError() error {
 	return r.fatalErr
 }
 
-func drainBounded(body io.Reader, limit int64) {
-	_, _ = io.Copy(io.Discard, io.LimitReader(body, limit))
+func drainBounded(body io.Reader, limit int64) int64 {
+	n, _ := io.Copy(io.Discard, io.LimitReader(body, limit))
+	return n
+}
+
+func (r *httpRangeReaderAt) checkNextAttemptBudget(expectedLen int64) error {
+	if r.maxRequests > 0 && r.stats.Requests >= r.maxRequests {
+		err := fmt.Errorf("%w: exceeded max range requests (%d) for %s", errRangeBudgetExceeded, r.maxRequests, r.redactedURL)
+		r.fatalErr = err
+		return err
+	}
+	if r.maxBytes > 0 && r.stats.BytesFetched+expectedLen > r.maxBytes {
+		err := fmt.Errorf("%w: range transfer (%d + %d bytes) exceeds budget (%d bytes) for %s",
+			errRangeBudgetExceeded, r.stats.BytesFetched, expectedLen, r.maxBytes, r.redactedURL)
+		r.fatalErr = err
+		return err
+	}
+	return nil
 }
 
 func probeRemoteLength(ctx context.Context, client *http.Client, targetURL, redactedURL string, expectedSize int64) (int64, string, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, "", err
 	}
-	var reqBuildErr error
-	resp, doErr := doHTTPWithRetry(ctx, client, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodHead, targetURL, nil)
-		if err != nil {
-			reqBuildErr = err
-		}
-		return req, err
-	})
-	if reqBuildErr != nil {
-		return 0, "", nativedeps.SanitizeError(reqBuildErr, targetURL)
+	headReq, err := http.NewRequestWithContext(ctx, http.MethodHead, targetURL, nil)
+	if err != nil {
+		return 0, "", nativedeps.SanitizeError(err, targetURL)
 	}
+	resp, doErr := doHTTPWithRetry(ctx, client, headReq, retryHooks{})
 	if doErr == nil {
 		drainBounded(resp.Body, maxErrorBodyDrainBytes)
 		resp.Body.Close()
@@ -158,19 +168,12 @@ func probeRemoteLength(ctx context.Context, client *http.Client, targetURL, reda
 	}
 
 	// Fallback to a 1-byte closed range GET for servers/presigned URLs that reject HEAD.
-	reqBuildErr = nil
-	resp, err := doHTTPWithRetry(ctx, client, func() (*http.Request, error) {
-		req, buildErr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-		if buildErr != nil {
-			reqBuildErr = buildErr
-			return nil, buildErr
-		}
-		req.Header.Set("Range", "bytes=0-0")
-		return req, nil
-	})
-	if reqBuildErr != nil {
-		return 0, "", nativedeps.SanitizeError(reqBuildErr, targetURL)
+	getReq, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return 0, "", nativedeps.SanitizeError(err, targetURL)
 	}
+	getReq.Header.Set("Range", "bytes=0-0")
+	resp, err = doHTTPWithRetry(ctx, client, getReq, retryHooks{})
 	if err != nil {
 		sanitized := nativedeps.SanitizeError(err, targetURL)
 		if isFatalFetchError(ctx, err) {
@@ -372,32 +375,28 @@ func (r *httpRangeReaderAt) fetchRange(start, end int64) ([]byte, error) {
 		return nil, fmt.Errorf("invalid range %d-%d for size %d", start, end, r.size)
 	}
 	expectedLen := end - start + 1
-	if r.maxRequests > 0 && r.stats.Requests >= r.maxRequests {
-		err := fmt.Errorf("%w: exceeded max range requests (%d) for %s", errRangeBudgetExceeded, r.maxRequests, r.redactedURL)
-		r.fatalErr = err
-		return nil, err
-	}
-	if r.maxBytes > 0 && r.stats.BytesFetched+expectedLen > r.maxBytes {
-		err := fmt.Errorf("%w: range transfer (%d + %d bytes) exceeds budget (%d bytes) for %s",
-			errRangeBudgetExceeded, r.stats.BytesFetched, expectedLen, r.maxBytes, r.redactedURL)
-		r.fatalErr = err
-		return nil, err
-	}
-
-	var reqBuildErr error
-	resp, err := doHTTPWithRetry(r.ctx, r.client, func() (*http.Request, error) {
-		req, buildErr := http.NewRequestWithContext(r.ctx, http.MethodGet, r.url, nil)
-		if buildErr != nil {
-			reqBuildErr = buildErr
-			return nil, buildErr
-		}
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-		return req, nil
-	})
-	if reqBuildErr != nil {
-		return nil, nativedeps.SanitizeError(reqBuildErr, r.url)
-	}
+	req, err := http.NewRequestWithContext(r.ctx, http.MethodGet, r.url, nil)
 	if err != nil {
+		return nil, nativedeps.SanitizeError(err, r.url)
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	resp, err := doHTTPWithRetry(r.ctx, r.client, req, retryHooks{
+		beforeAttempt: func() error {
+			if err := r.checkNextAttemptBudget(expectedLen); err != nil {
+				return err
+			}
+			r.stats.Requests++
+			return nil
+		},
+		onRetry: func(drained int64) error {
+			r.stats.BytesFetched += drained
+			return r.checkNextAttemptBudget(expectedLen)
+		},
+	})
+	if err != nil {
+		if errors.Is(err, errRangeBudgetExceeded) {
+			return nil, err
+		}
 		sanitized := nativedeps.SanitizeError(err, r.url)
 		if isFatalFetchError(r.ctx, err) {
 			r.fatalErr = sanitized
@@ -408,12 +407,12 @@ func (r *httpRangeReaderAt) fetchRange(start, end int64) ([]byte, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusPartialContent {
-		drainBounded(resp.Body, maxErrorBodyDrainBytes)
+		r.stats.BytesFetched += drainBounded(resp.Body, maxErrorBodyDrainBytes)
 		return nil, fmt.Errorf("%w: status %d for bytes=%d-%d (%s)", errRangeFallback, resp.StatusCode, start, end, r.redactedURL)
 	}
 	if r.etag != "" {
 		if gotETag := resp.Header.Get("ETag"); gotETag != "" && gotETag != r.etag {
-			drainBounded(resp.Body, maxErrorBodyDrainBytes)
+			r.stats.BytesFetched += drainBounded(resp.Body, maxErrorBodyDrainBytes)
 			return nil, fmt.Errorf("%w: remote ETag changed (%q -> %q)", errRangeFallback, r.etag, gotETag)
 		}
 	}
@@ -421,14 +420,14 @@ func (r *httpRangeReaderAt) fetchRange(start, end int64) ([]byte, error) {
 	crValues := resp.Header.Values("Content-Range")
 	gotStart, gotEnd, gotTotal, crErr := parseSingleContentRangeHeader(crValues)
 	if crErr != nil || gotStart != start || gotEnd != end || gotTotal != r.size {
-		drainBounded(resp.Body, maxErrorBodyDrainBytes)
+		r.stats.BytesFetched += drainBounded(resp.Body, maxErrorBodyDrainBytes)
 		err := fmt.Errorf("%w: Content-Range %q != expected bytes %d-%d/%d for %s",
 			errRangeProtocol, strings.Join(crValues, ", "), start, end, r.size, r.redactedURL)
 		r.fatalErr = err
 		return nil, err
 	}
 	if resp.ContentLength >= 0 && resp.ContentLength != expectedLen {
-		drainBounded(resp.Body, maxErrorBodyDrainBytes)
+		r.stats.BytesFetched += drainBounded(resp.Body, maxErrorBodyDrainBytes)
 		err := fmt.Errorf("%w: Content-Length %d != expected %d for bytes=%d-%d (%s)",
 			errRangeProtocol, resp.ContentLength, expectedLen, start, end, r.redactedURL)
 		r.fatalErr = err
@@ -438,6 +437,7 @@ func (r *httpRangeReaderAt) fetchRange(start, end int64) ([]byte, error) {
 	var buf bytes.Buffer
 	buf.Grow(int(expectedLen))
 	n, err := io.Copy(&buf, io.LimitReader(resp.Body, expectedLen+1))
+	r.stats.BytesFetched += n
 	if err != nil {
 		sanitized := nativedeps.SanitizeError(err, r.url)
 		if isFatalFetchError(r.ctx, err) {
@@ -451,8 +451,6 @@ func (r *httpRangeReaderAt) fetchRange(start, end int64) ([]byte, error) {
 		r.fatalErr = err
 		return nil, err
 	}
-	r.stats.Requests++
-	r.stats.BytesFetched += n
 	return buf.Bytes(), nil
 }
 

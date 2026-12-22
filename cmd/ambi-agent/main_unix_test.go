@@ -55,13 +55,17 @@ echo '{"id":2,"result":{"windows":[]}}'`, ""},
 			if err != nil {
 				t.Fatal(err)
 			}
+			reaped := false
 			t.Cleanup(func() {
-				_ = syscall.Kill(gcPID, syscall.SIGKILL)
+				if !reaped {
+					_ = syscall.Kill(gcPID, syscall.SIGKILL)
+				}
 			})
 			deadline := time.Now().Add(2 * time.Second)
 			for {
 				err = syscall.Kill(gcPID, 0)
 				if errors.Is(err, syscall.ESRCH) {
+					reaped = true
 					break
 				}
 				if time.Now().After(deadline) {

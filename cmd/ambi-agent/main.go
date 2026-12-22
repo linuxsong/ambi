@@ -172,6 +172,12 @@ func connect(ctx context.Context, socket, command string) (*agent.Client, func()
 	if err != nil {
 		in.Close()
 		out.Close()
+		if pipe, ok := cmd.Stdin.(io.Closer); ok {
+			pipe.Close()
+		}
+		if pipe, ok := cmd.Stdout.(io.Closer); ok {
+			pipe.Close()
+		}
 		return nil, nil, err
 	}
 	return agent.NewClient(out, in), stop, nil

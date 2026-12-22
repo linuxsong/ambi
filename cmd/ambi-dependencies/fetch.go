@@ -204,28 +204,40 @@ func retryDelay(resp *http.Response, attempt int, now time.Time) time.Duration {
 	return d
 }
 
-// doHTTPWithRetry executes an idempotent HTTP request with bounded retries on
+type retryHooks struct {
+	beforeAttempt func() error
+	onRetry       func(drained int64) error
+}
+
+// doHTTPWithRetry executes a bodyless idempotent HTTP request (req.Body must
+// be nil because each attempt clones req with ctx) with bounded retries on
 // transient status codes and non-fatal transport errors. On the final attempt,
 // it returns the response directly without closing its body so callers keep
 // their existing error and fallback handling.
-func doHTTPWithRetry(ctx context.Context, client *http.Client, buildReq func() (*http.Request, error)) (*http.Response, error) {
+func doHTTPWithRetry(ctx context.Context, client *http.Client, req *http.Request, hooks retryHooks) (*http.Response, error) {
 	var lastErr error
 	for attempt := range maxHTTPAttempts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		req, err := buildReq()
-		if err != nil {
-			return nil, err
+		if hooks.beforeAttempt != nil {
+			if err := hooks.beforeAttempt(); err != nil {
+				return nil, err
+			}
 		}
-		resp, err := client.Do(req)
+		resp, err := client.Do(req.Clone(ctx))
 		if err == nil {
 			if !isRetryableHTTPStatus(resp.StatusCode) || attempt == maxHTTPAttempts-1 {
 				return resp, nil
 			}
 			delay := retryDelay(resp, attempt, time.Now())
-			drainBounded(resp.Body, maxErrorBodyDrainBytes)
+			drained := drainBounded(resp.Body, maxErrorBodyDrainBytes)
 			resp.Body.Close()
+			if hooks.onRetry != nil {
+				if hookErr := hooks.onRetry(drained); hookErr != nil {
+					return nil, hookErr
+				}
+			}
 			if sleepErr := retrySleep(ctx, delay); sleepErr != nil {
 				return nil, sleepErr
 			}
@@ -234,6 +246,11 @@ func doHTTPWithRetry(ctx context.Context, client *http.Client, buildReq func() (
 		lastErr = err
 		if isFatalFetchError(ctx, err) || attempt == maxHTTPAttempts-1 {
 			return nil, err
+		}
+		if hooks.onRetry != nil {
+			if hookErr := hooks.onRetry(0); hookErr != nil {
+				return nil, hookErr
+			}
 		}
 		if sleepErr := retrySleep(ctx, retryDelay(nil, attempt, time.Now())); sleepErr != nil {
 			return nil, sleepErr
@@ -1078,17 +1095,11 @@ func (c *managerConfig) downloadToSnapshot(ctx context.Context, targetURL string
 		return nil, 0, fmt.Errorf("%w: pinned size %d exceeds limit %d for %s",
 			errArchiveLimit, src.Size, maxArchiveDownloadBytes, redactedURL)
 	}
-	var reqBuildErr error
-	resp, err := doHTTPWithRetry(ctx, c.httpClient(), func() (*http.Request, error) {
-		req, buildErr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-		if buildErr != nil {
-			reqBuildErr = buildErr
-		}
-		return req, buildErr
-	})
-	if reqBuildErr != nil {
-		return nil, 0, nativedeps.SanitizeError(reqBuildErr, targetURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, 0, nativedeps.SanitizeError(err, targetURL)
 	}
+	resp, err := doHTTPWithRetry(ctx, c.httpClient(), req, retryHooks{})
 	if err != nil {
 		return nil, 0, fmt.Errorf("download %s: %w", redactedURL, nativedeps.SanitizeError(err, targetURL))
 	}

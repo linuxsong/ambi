@@ -894,10 +894,11 @@ func redactInlineHTTPURLs(msg string) string {
 			redacted := RedactURL(candidate)
 			if redacted != candidate {
 				msg = msg[:start] + redacted + msg[end:]
-				offset = start + len(redacted)
-			} else {
-				offset = end
 			}
+			// Advance by at most the scheme width (and never past the replacement)
+			// so nested same-scheme URLs and shortened forms are still inspected.
+			step := max(1, min(len(scheme), len(redacted)))
+			offset = min(start+step, len(msg))
 		}
 	}
 	return msg

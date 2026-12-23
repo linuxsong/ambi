@@ -339,3 +339,192 @@ func TestX11TrayPanel(t *testing.T) {
 		}
 	})
 }
+
+type stubX11PlatformTray struct {
+	platform.Tray
+	closed int
+}
+
+func (s *stubX11PlatformTray) Close() { s.closed++ }
+
+type x11FocusLossSpyHandler struct {
+	platform.Handler
+	onFocus func(bool)
+}
+
+func (h *x11FocusLossSpyHandler) FocusChanged(focused bool) {
+	if h.onFocus != nil {
+		h.onFocus(focused)
+	}
+}
+
+func TestX11TrayRelinkAndFanInStaleEdge(t *testing.T) {
+	t1 := &x11Tray{Tray: &stubX11PlatformTray{}}
+	t2 := &x11Tray{Tray: &stubX11PlatformTray{}}
+	p1 := &trayPanel{window: &window{hidden: true}}
+	p2 := &trayPanel{window: &window{hidden: true}}
+
+	relinkPanel(t1, p1)
+	gen1 := p1.relinkGen
+	if p1.owner != t1 || t1.livePanel() != p1 || gen1 == 0 {
+		t.Fatalf("initial relink failed: owner=%v live=%v gen=%d", p1.owner, t1.livePanel(), gen1)
+	}
+	relinkPanel(t1, p1)
+	if p1.relinkGen != gen1 {
+		t.Fatalf("idempotent relink bumped relinkGen from %d to %d", gen1, p1.relinkGen)
+	}
+	relinkPanel(t1, p2)
+	if p1.owner != nil || p1.relinkGen <= gen1 || p2.owner != t1 || t1.livePanel() != p2 {
+		t.Fatalf("replace relink wrong: p1.owner=%v p2.owner=%v t1.live=%v", p1.owner, p2.owner, t1.livePanel())
+	}
+	relinkPanel(t2, p2)
+	if t1.livePanel() != nil || p2.owner != t2 || t2.livePanel() != p2 {
+		t.Fatalf("relink to t2 wrong: t1.live=%v p2.owner=%v t2.live=%v", t1.livePanel(), p2.owner, t2.livePanel())
+	}
+
+	// White-box fan-in stale edge: T1.panel == P && T2.panel == P && P.owner == T2.
+	t1.panel = p2
+	t1.Close()
+	if p2.owner != t2 || t2.livePanel() != p2 || t1.panel != nil {
+		t.Fatalf("T1.Close corrupted T2 ownership: p2.owner=%v t2.live=%v t1.panel=%v", p2.owner, t2.livePanel(), t1.panel)
+	}
+	t2.Close()
+	if p2.owner != nil || t2.panel != nil {
+		t.Fatalf("T2.Close left dangling edge: p2.owner=%v t2.panel=%v", p2.owner, t2.panel)
+	}
+
+	// Stale mirror cache self-heals on livePanel() and shouldSuppressToggle treats it as hidden.
+	t3 := &x11Tray{Tray: &stubX11PlatformTray{}, panel: p1, suppressToggleUntil: time.Now().Add(time.Second)}
+	p1.hidden = false
+	p1.owner = nil
+	if !t3.shouldSuppressToggle(time.Now()) {
+		t.Fatal("shouldSuppressToggle did not treat stale mirror edge as hidden")
+	}
+	if t3.panel != nil {
+		t.Fatal("livePanel did not lazily clear stale mirror cache")
+	}
+
+	// window.retire() detaches panel and removes window before synchronous drag-leave callback.
+	p := &plat{windows: make(map[uint64]*window)}
+	t4 := &x11Tray{Tray: &stubX11PlatformTray{}, p: p}
+	var sawOwnerNil, sawRemoved bool
+	h4 := &x11LifecycleSpyHandler{
+		onDrag: func(platform.ExternalDragEvent) {
+			sawOwnerNil = t4.panel == nil
+			_, exists := p.windows[99]
+			sawRemoved = !exists
+		},
+	}
+	w4 := &window{p: p, id: 99, h: h4}
+	w4.xdnd.active = true
+	tp4 := &trayPanel{window: w4}
+	w4.panel = tp4
+	p.windows[99] = w4
+	p.order = []*window{w4}
+	relinkPanel(t4, tp4)
+	w4.retire()
+	if !sawOwnerNil || !sawRemoved || tp4.owner != nil || t4.panel != nil {
+		t.Fatalf("retire ordering wrong: ownerNil=%v removed=%v owner=%v panel=%v", sawOwnerNil, sawRemoved, tp4.owner, t4.panel)
+	}
+}
+
+func TestX11PanelFocusLossTokenFourCases(t *testing.T) {
+	newHarness := func() (*x11Tray, *x11Tray, *window, *trayPanel, *x11FocusLossSpyHandler) {
+		p := &plat{
+			scale:   1,
+			windows: make(map[uint64]*window),
+			x: &xlibAPI{
+				queryPointer: func(_ uintptr, _ uint64, _, _ *uint64, rx, ry, _, _ *int32, _ *uint32) int32 {
+					*rx, *ry = 100, 100
+					return 1
+				},
+				getGeometry: func(uintptr, uint64, *uint64, *int32, *int32, *uint32, *uint32, *uint32, *uint32) int32 {
+					return 0
+				},
+				getWindowProperty: func(uintptr, uint64, uint64, int64, int64, int32, uint64, *uint64, *int32, *uint64, *uint64, **byte) int32 {
+					return 1
+				},
+			},
+		}
+		t1 := &x11Tray{Tray: &stubX11PlatformTray{}, p: p}
+		t2 := &x11Tray{Tray: &stubX11PlatformTray{}, p: p}
+		h := &x11FocusLossSpyHandler{}
+		w := &window{p: p, focused: true, h: h}
+		tp := &trayPanel{
+			window:        w,
+			hasLastAnchor: true,
+			lastAnchor:    x11AnchorInput{hasPoint: true, pt: x11Point{x: 100, y: 100}},
+		}
+		w.panel = tp
+		relinkPanel(t1, tp)
+		return t1, t2, w, tp, h
+	}
+
+	ev := &xFocusChangeEvent{Type: evFocusOut}
+
+	t.Run("initially-hidden-returns-zero-token", func(t *testing.T) {
+		t1, _, w, _, _ := newHarness()
+		w.hidden = true
+		w.focusChange(ev)
+		if !t1.suppressToggleUntil.IsZero() {
+			t.Fatalf("initially hidden panel armed suppression: %v", t1.suppressToggleUntil)
+		}
+	})
+
+	t.Run("reentrant-close-in-focus-callback", func(t *testing.T) {
+		t1, _, w, tp, h := newHarness()
+		h.onFocus = func(f bool) {
+			if !f {
+				w.hidden = true
+				w.closed = true
+				relinkPanel(nil, tp)
+			}
+		}
+		w.focusChange(ev)
+		if !t1.suppressToggleUntil.IsZero() {
+			t.Fatalf("closed panel armed suppression: %v", t1.suppressToggleUntil)
+		}
+	})
+
+	t.Run("reentrant-relink-to-t2", func(t *testing.T) {
+		t1, t2, w, tp, h := newHarness()
+		h.onFocus = func(f bool) {
+			if !f {
+				w.hidden = true
+				relinkPanel(t2, tp)
+			}
+		}
+		w.focusChange(ev)
+		if !t1.suppressToggleUntil.IsZero() || !t2.suppressToggleUntil.IsZero() {
+			t.Fatalf("relinked panel armed suppression: t1=%v t2=%v", t1.suppressToggleUntil, t2.suppressToggleUntil)
+		}
+	})
+
+	t.Run("reentrant-detach-reattach-same-owner-aba", func(t *testing.T) {
+		t1, _, w, tp, h := newHarness()
+		h.onFocus = func(f bool) {
+			if !f {
+				w.hidden = true
+				relinkPanel(nil, tp)
+				relinkPanel(t1, tp)
+			}
+		}
+		w.focusChange(ev)
+		if !t1.suppressToggleUntil.IsZero() {
+			t.Fatalf("ABA relink armed suppression: %v", t1.suppressToggleUntil)
+		}
+	})
+
+	t.Run("normal-hide-arms-owner", func(t *testing.T) {
+		t1, _, w, _, h := newHarness()
+		h.onFocus = func(f bool) {
+			if !f {
+				w.hidden = true
+			}
+		}
+		w.focusChange(ev)
+		if t1.suppressToggleUntil.IsZero() {
+			t.Fatal("normal FocusOut hide did not arm suppression")
+		}
+	})
+}

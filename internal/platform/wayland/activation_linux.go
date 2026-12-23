@@ -280,16 +280,23 @@ func (t *waylandTray) Close() {
 		return
 	}
 	t.closed = true
-	if t.panel != nil {
-		t.panel.detachOwner()
-	}
-	t.clearSuppressToggle()
+	relinkPanel(t, nil)
 	t.Tray.Close()
 }
 
+func (t *waylandTray) livePanel() *trayPanel {
+	if t == nil || t.panel == nil {
+		return nil
+	}
+	if t.panel.owner != t {
+		t.panel = nil
+		return nil
+	}
+	return t.panel
+}
+
 func (t *waylandTray) setPanel(tp *trayPanel) {
-	t.panel = tp
-	t.clearSuppressToggle()
+	relinkPanel(t, tp)
 }
 
 func (t *waylandTray) clearSuppressToggle() {
@@ -300,7 +307,13 @@ func (t *waylandTray) armSuppressToggle(d time.Duration) {
 	if d <= 0 {
 		return
 	}
-	t.suppressToggleUntil = time.Now().Add(d)
+	until := time.Now().Add(d)
+	// Ensure consecutive arms on different seats produce strictly distinct
+	// timestamps so an older seat's enter() cannot clear a newer dismissal.
+	if !t.suppressToggleUntil.IsZero() && !until.After(t.suppressToggleUntil) {
+		until = t.suppressToggleUntil.Add(time.Nanosecond)
+	}
+	t.suppressToggleUntil = until
 }
 
 func (t *waylandTray) shouldSuppressToggle(now time.Time) bool {
@@ -309,7 +322,8 @@ func (t *waylandTray) shouldSuppressToggle(now time.Time) bool {
 	}
 	until := t.suppressToggleUntil
 	t.clearSuppressToggle()
-	hidden := t.panel == nil || t.panel.hidden
+	p := t.livePanel()
+	hidden := p == nil || p.hidden
 	return shouldConsumeWaylandSuppressToggle(now, until, hidden)
 }
 

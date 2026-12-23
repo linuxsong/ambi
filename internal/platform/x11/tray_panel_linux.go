@@ -36,16 +36,23 @@ func (t *x11Tray) Close() {
 		return
 	}
 	t.closed = true
-	if t.panel != nil {
-		t.panel.detachOwner()
-	}
-	t.clearSuppressToggle()
+	relinkPanel(t, nil)
 	t.Tray.Close()
 }
 
+func (t *x11Tray) livePanel() *trayPanel {
+	if t == nil || t.panel == nil {
+		return nil
+	}
+	if t.panel.owner != t {
+		t.panel = nil
+		return nil
+	}
+	return t.panel
+}
+
 func (t *x11Tray) setPanel(tp *trayPanel) {
-	t.panel = tp
-	t.clearSuppressToggle()
+	relinkPanel(t, tp)
 }
 
 func (t *x11Tray) clearSuppressToggle() {
@@ -65,7 +72,8 @@ func (t *x11Tray) shouldSuppressToggle(now time.Time) bool {
 	}
 	until := t.suppressToggleUntil
 	t.clearSuppressToggle()
-	hidden := t.panel == nil || t.panel.hidden
+	p := t.livePanel()
+	hidden := p == nil || p.hidden
 	return shouldConsumeX11SuppressToggle(now, until, hidden)
 }
 
@@ -133,10 +141,96 @@ func (p *plat) NewTray(spec platform.TraySpec, h platform.TrayHandler) (platform
 type trayPanel struct {
 	*window
 	owner         *x11Tray
+	relinkGen     uint64
 	panelWidth    float32
 	panelHeight   float32
 	hasLastAnchor bool
 	lastAnchor    x11AnchorInput
+}
+
+func (tp *trayPanel) isClosed() bool {
+	return tp == nil || tp.window == nil || tp.window.closed
+}
+
+func clearTrayPanel(t *x11Tray) {
+	if t == nil {
+		return
+	}
+	t.panel = nil
+	t.clearSuppressToggle()
+}
+
+func detachPanel(tp *trayPanel) {
+	if tp == nil || tp.owner == nil {
+		return
+	}
+	prev := tp.owner
+	tp.owner = nil
+	tp.relinkGen++
+	if prev.panel == tp {
+		prev.panel = nil
+	}
+	prev.clearSuppressToggle()
+}
+
+// relinkPanel is the sole mutator of trayPanel.owner and its tray.panel mirror
+// cache. Passing target==nil detaches tp; passing tp==nil clears target and
+// detaches target.panel only if target still owns it.
+func relinkPanel(target *x11Tray, tp *trayPanel) {
+	if target == nil {
+		detachPanel(tp)
+		return
+	}
+	if old := target.panel; old != nil && old != tp {
+		if old.owner == target {
+			detachPanel(old)
+		}
+		clearTrayPanel(target)
+	}
+	if tp == nil {
+		clearTrayPanel(target)
+		return
+	}
+	if tp.owner != nil && tp.owner != target {
+		detachPanel(tp)
+	}
+	changed := tp.owner != target || target.panel != tp
+	tp.owner = target
+	target.panel = tp
+	if changed {
+		tp.relinkGen++
+	}
+	target.clearSuppressToggle()
+}
+
+type panelFocusLoss struct {
+	panel    *trayPanel
+	owner    *x11Tray
+	suppress time.Duration
+	gen      uint64
+}
+
+func (tp *trayPanel) prepareFocusLoss(suppress time.Duration) panelFocusLoss {
+	if tp.isClosed() || tp.window.hidden || tp.owner == nil || tp.owner.closed || suppress <= 0 {
+		return panelFocusLoss{}
+	}
+	return panelFocusLoss{
+		panel:    tp,
+		owner:    tp.owner,
+		suppress: suppress,
+		gen:      tp.relinkGen,
+	}
+}
+
+func (loss panelFocusLoss) commit() {
+	if loss.suppress <= 0 || loss.panel.isClosed() || !loss.panel.window.hidden || loss.panel.window.focused {
+		return
+	}
+	if loss.owner == nil || loss.owner.closed || loss.panel.owner != loss.owner ||
+		loss.panel.relinkGen != loss.gen || loss.owner.livePanel() != loss.panel {
+		return
+	}
+	loss.owner.armSuppressToggle(loss.suppress)
 }
 
 // NewTrayPanel implements platform.TrayPanelSupport with an undecorated,
@@ -167,7 +261,6 @@ func (p *plat) NewTrayPanel(tr platform.Tray, opts platform.TrayPanelOptions, h 
 	}
 	tp := &trayPanel{
 		window:      w,
-		owner:       owner,
 		panelWidth:  pwLogical,
 		panelHeight: phLogical,
 	}
@@ -192,7 +285,7 @@ func (p *plat) NewTrayPanel(tr platform.Tray, opts platform.TrayPanelOptions, h 
 	p.windows[w.id] = w
 	p.order = append(p.order, w)
 	w.initAccessibility()
-	owner.setPanel(tp)
+	relinkPanel(owner, tp)
 	return tp, nil
 }
 
@@ -374,13 +467,7 @@ func (tp *trayPanel) WorkAreaSize(anchor *platform.TrayAnchor) (float32, float32
 }
 
 func (tp *trayPanel) detachOwner() {
-	if tp.owner != nil {
-		o := tp.owner
-		tp.owner = nil
-		if o.panel == tp {
-			o.setPanel(nil)
-		}
-	}
+	relinkPanel(nil, tp)
 }
 
 func (tp *trayPanel) armOwnerSuppress(d time.Duration) {

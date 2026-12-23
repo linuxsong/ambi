@@ -555,7 +555,7 @@ func (w *window) initialCommit() {
 	w.setAppID()
 	w.p.send(w.surface, 6) // xdg-shell initial commit must have no buffer.
 	w.committedLimits = w.sentLimits
-	w.reattachVisibleChildren()
+	w.reattachVisibleChildren(true)
 	if newBar != oldBar && !w.closed {
 		w.handler.TitleBarChanged()
 		w.updateSize()
@@ -1292,6 +1292,7 @@ func (w *window) activateSurface() {
 		w.inputGen++
 		w.notifyGen++
 		showGen := w.inputGen
+		canceledDeferredUnmap := w.unmapDeferred
 		w.unmapDeferred = false
 		w.syncAccessibilityFocus()
 		if !w.initialSent && !w.unmapPending() {
@@ -1301,6 +1302,9 @@ func (w *window) activateSurface() {
 			snap := w.deferred
 			w.deferred = wlConfigureState{}
 			w.applyConfigure(snap)
+		}
+		if canceledDeferredUnmap && !w.closed && !w.hidden && w.initialSent && !w.unmapPending() {
+			w.reattachVisibleChildren(false)
 		}
 		if !w.closed && !w.hidden && w.inputGen == showGen && w.handler != nil {
 			w.handler.VisibilityChanged(true)
@@ -1481,7 +1485,7 @@ func (w *window) retire() {
 	w.fs.deadline = time.Time{}
 	w.pacing = framePacing{}
 	if w.panel != nil {
-		w.panel.detachOwner()
+		relinkPanel(nil, w.panel)
 	}
 	if p != nil {
 		delete(p.windows, w.surface)

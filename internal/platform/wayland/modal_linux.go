@@ -118,7 +118,7 @@ func (w *window) reconcileParent(commit bool) {
 	}
 }
 
-func (w *window) reattachVisibleChildren() {
+func (w *window) reattachVisibleChildren(forceReset bool) {
 	if len(w.children) == 0 || w.closed || w.hidden || w.top == 0 || !w.initialSent || !w.canSendProtocol() {
 		return
 	}
@@ -126,8 +126,10 @@ func (w *window) reattachVisibleChildren() {
 		if child == nil || child.closed || child.hidden || child.top == 0 || !child.initialSent {
 			continue
 		}
-		// Reset appliedParent so a freshly mapped parent forces a new set_parent.
-		child.appliedParent = 0
+		if forceReset {
+			// Reset appliedParent so a freshly mapped parent forces a new set_parent.
+			child.appliedParent = 0
+		}
 		if child.inFlightPresents == 0 {
 			child.reconcileParent(true)
 		}

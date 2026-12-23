@@ -139,8 +139,8 @@ func (w *window) parentCenterAnchor() (x11Rect, bool) {
 		return x11Rect{}, false
 	}
 	pExt, ok := parent.frameExtents()
-	if !ok && parent.decoration == nil && parent.placement.saved != "" {
-		if saved, valid := decodeX11Placement(parent.placement.saved); valid {
+	if !ok && parent.decoration == nil {
+		if _, saved, valid := resolveX11Placement(parent.placement.pending, parent.placement.saved); valid {
 			pExt = saved.frame
 		}
 	}

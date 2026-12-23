@@ -758,7 +758,7 @@ func (w *window) CompletePresent(frame platform.PresentationFrame, presented boo
 		if !w.hasBuffer {
 			w.hasBuffer = true
 			w.afterInitialPresent()
-			w.reattachVisibleChildren()
+			w.reattachVisibleChildren(true)
 			w.armFullscreenDeadline()
 		}
 	}

@@ -177,14 +177,12 @@ func (s *inputSeat) focus(w *window) {
 		old.focused = false
 		old.syncAccessibilityFocus()
 		if old.panel != nil {
-			wasOpen := !old.hidden
+			loss := old.panel.prepareFocusLoss(waylandSuppressToggleWindow)
 			if old.handler != nil {
 				old.handler.FocusChanged(false)
 			}
-			if w == nil && wasOpen && old.hidden && old.panel.owner != nil {
-				old.panel.armOwnerSuppress(waylandSuppressToggleWindow)
-				until := &old.panel.owner.suppressToggleUntil
-				s.trayLoss = trayFocusLoss{deadline: until, armed: *until}
+			if w == nil && s.focused == nil {
+				s.trayLoss = loss.commit()
 			}
 		} else if old.handler != nil {
 			old.handler.FocusChanged(false)

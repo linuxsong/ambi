@@ -599,3 +599,64 @@ func TestX11ParentChildDialogUtilityAndModalHints(t *testing.T) {
 		})
 	})
 }
+
+func TestX11ResolvePlacementAndPendingParentCenterAnchor(t *testing.T) {
+	savedFrame := encodeX11Placement(x11SavedPlacement{
+		x:       100,
+		y:       80,
+		w:       600,
+		h:       400,
+		frame:   platform.FrameInsets{Left: 2, Right: 2, Top: 20, Bottom: 2},
+		monitor: x11Rect{x: 0, y: 0, width: 1920, height: 1080},
+		scale:   1,
+	})
+	pendingFrame := encodeX11Placement(x11SavedPlacement{
+		x:       120,
+		y:       90,
+		w:       640,
+		h:       480,
+		frame:   platform.FrameInsets{Left: 6, Right: 6, Top: 32, Bottom: 8},
+		monitor: x11Rect{x: 0, y: 0, width: 1920, height: 1080},
+		scale:   1,
+	})
+
+	if raw, parsed, ok := resolveX11Placement(pendingFrame, savedFrame); !ok || raw != pendingFrame || parsed.frame.Top != 32 {
+		t.Fatalf("expected valid pending to win: ok=%v raw=%q frame=%+v", ok, raw, parsed.frame)
+	}
+	if raw, parsed, ok := resolveX11Placement("corrupt", savedFrame); !ok || raw != savedFrame || parsed.frame.Top != 20 {
+		t.Fatalf("expected invalid pending to fall back to saved: ok=%v raw=%q frame=%+v", ok, raw, parsed.frame)
+	}
+	if raw, _, ok := resolveX11Placement("corrupt", ""); ok || raw != "" {
+		t.Fatalf("expected invalid/empty pair to fail: ok=%v raw=%q", ok, raw)
+	}
+
+	// parentCenterAnchor reads parent.placement.pending frame extents when
+	// frameExtents() is unavailable and placement.saved is still empty.
+	p := &plat{
+		x: &xlibAPI{
+			getWindowProperty: func(uintptr, uint64, uint64, int64, int64, int32, uint64, *uint64, *int32, *uint64, *uint64, **byte) int32 {
+				return 1
+			},
+		},
+	}
+	parent := &window{
+		p:           p,
+		currentSize: x11Size{w: 640, h: 480},
+		mapping:     x11MappingState{phase: x11MapMapping},
+		placement: x11PlacementState{
+			hintActive: true,
+			hintX:      120,
+			hintY:      90,
+			pending:    pendingFrame,
+		},
+	}
+	child := &window{p: p, parent: parent}
+	rect, ok := child.parentCenterAnchor()
+	if !ok {
+		t.Fatal("parentCenterAnchor returned false with pending placement")
+	}
+	want := x11Rect{x: 120, y: 90, width: 640 + 12, height: 480 + 40}
+	if rect != want {
+		t.Fatalf("parentCenterAnchor = %+v, want %+v", rect, want)
+	}
+}

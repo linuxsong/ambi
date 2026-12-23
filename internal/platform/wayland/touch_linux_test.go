@@ -278,7 +278,7 @@ func TestTouchReentrancyABAAndPlaceholder(t *testing.T) {
 		}
 	})
 
-	t.Run("hide_activate_aba_and_reentrant_frame_entry_max_pointer_id", func(t *testing.T) {
+	t.Run("hide_activate_aba_and_reentrant_frame_queues_fifo", func(t *testing.T) {
 		h1, h2 := &directTestHandler{}, &directTestHandler{}
 		w1 := &window{handler: h1, width: 200, height: 150}
 		w2 := &window{handler: h2, width: 200, height: 150}
@@ -290,12 +290,12 @@ func TestTouchReentrancyABAAndPlaceholder(t *testing.T) {
 				reentered = true
 				w1.Hide()
 				w1.Activate()
-				// Reentrant down+frame for id=2 allocates a pointerID > entryMaxPointerID.
+				// Reentrant down+frame for id=2 is queued behind the active outer frame via FIFO.
 				s.touchEvent(0, []uintptr{50, 50, 6, 2, fixed(22), fixed(33)})
 				s.touchEvent(3, nil)
 			}
 		}
-		// Outer frame: op0 down(w1, id=1), op1 down(w1, id=3) blocked by inputGen, op2 motion/up(id=2) must NOT hit reentrant id=2.
+		// Outer frame: op0 down(w1, id=1), op1 down(w1, id=3) blocked by inputGen, op2 motion/up(id=2) runs before queued frame.
 		s.touchEvent(0, []uintptr{1, 10, 5, 1, fixed(5), fixed(5)})
 		s.touchEvent(0, []uintptr{2, 11, 5, 3, fixed(6), fixed(6)})
 		s.touchEvent(2, []uintptr{12, 2, fixed(99), fixed(99)})

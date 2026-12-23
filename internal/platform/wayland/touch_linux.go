@@ -3,6 +3,7 @@
 package wayland
 
 import (
+	"slices"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -13,6 +14,7 @@ const (
 	maxPendingTouchOps     = 128
 	inlineTouchFrameCap    = 8
 	inlineTouchCancelCap   = 8
+	maxQueuedTouchFrames   = 8
 	defaultContactPressure = float32(0.5)
 )
 
@@ -51,14 +53,17 @@ type pendingTouchOp struct {
 }
 
 type wlTouchState struct {
-	contacts   []wlTouchContact
-	pending    []pendingTouchOp
-	cancelGen  uint64
-	lastWindow *window
-	lastX      float32
-	lastY      float32
-	lastPress  uint32
-	clicks     int
+	contacts        []wlTouchContact
+	pending         []pendingTouchOp
+	readyFrames     [][]pendingTouchOp
+	flushing        bool
+	readyOverflowed bool
+	cancelGen       uint64
+	lastWindow      *window
+	lastX           float32
+	lastY           float32
+	lastPress       uint32
+	clicks          int
 }
 
 func (st *wlTouchState) hasContactOn(w *window) bool {
@@ -81,6 +86,7 @@ func (s *inputSeat) touchCapabilities(enabled bool) {
 	if !enabled && s.touchProxy != 0 {
 		s.touch.cancelGen++
 		s.clearTouchPending()
+		s.clearTouchReadyFrames()
 		var stack [inlineTouchCancelCap]wlTouchContact
 		retired := s.detachTouchContacts(func(*wlTouchContact) bool { return true }, stack[:0])
 		proxy := s.touchProxy
@@ -97,6 +103,11 @@ func (s *inputSeat) touchCapabilities(enabled bool) {
 func (s *inputSeat) clearTouchPending() {
 	clear(s.touch.pending)
 	s.touch.pending = s.touch.pending[:0]
+}
+
+func (s *inputSeat) clearTouchReadyFrames() {
+	clear(s.touch.readyFrames)
+	s.touch.readyFrames = s.touch.readyFrames[:0]
 }
 
 func (s *inputSeat) touchEvent(op uint32, a []uintptr) {
@@ -219,20 +230,11 @@ func (s *inputSeat) touchIndexByPointerID(pointerID int) int {
 	return -1
 }
 
-func (s *inputSeat) findTouchContact(id int32, pointerID int, exact bool) int {
-	for i := range s.touch.contacts {
-		c := &s.touch.contacts[i]
-		if c.id != id {
-			continue
-		}
-		if exact && c.pointerID == pointerID {
-			return i
-		}
-		if !exact && c.pointerID <= pointerID {
-			return i
-		}
+func (s *inputSeat) touchTargetIndex(op *pendingTouchOp, pointerID int, hasDown bool) int {
+	if hasDown {
+		return s.touchIndexByPointerID(pointerID)
 	}
-	return -1
+	return s.touchIndexByID(op.id)
 }
 
 func (s *inputSeat) removeTouchContactAt(idx int) {
@@ -243,7 +245,7 @@ func (s *inputSeat) removeTouchContactAt(idx int) {
 }
 
 func (s *inputSeat) touchFrameStale(frameCancelGen uint64) bool {
-	return s.inputStopped() || s.touch.cancelGen != frameCancelGen
+	return s.inputStopped() || s.touch.cancelGen != frameCancelGen || s.touch.readyOverflowed
 }
 
 func (s *inputSeat) touchDownStillValid(op *pendingTouchOp, frameCancelGen uint64) bool {
@@ -283,34 +285,74 @@ func (s *inputSeat) snapshotTouchPending(stack *[inlineTouchFrameCap]pendingTouc
 }
 
 func (s *inputSeat) flushTouchFrame() {
-	if len(s.touch.pending) == 0 {
+	if s.inputStopped() || len(s.touch.pending) == 0 {
 		return
 	}
+	if s.touch.flushing {
+		if s.touch.readyOverflowed || len(s.touch.readyFrames) >= maxQueuedTouchFrames {
+			s.clearTouchPending()
+			s.touch.readyOverflowed = true
+			return
+		}
+		s.touch.readyFrames = append(s.touch.readyFrames, slices.Clone(s.touch.pending))
+		s.clearTouchPending()
+		return
+	}
+	s.touch.flushing = true
+	defer func() {
+		s.touch.flushing = false
+		s.touch.readyOverflowed = false
+		s.clearTouchReadyFrames()
+	}()
 	var stack [inlineTouchFrameCap]pendingTouchOp
 	snap := s.snapshotTouchPending(&stack)
+	for {
+		s.runTouchFrameOps(snap)
+		if s.inputStopped() {
+			break
+		}
+		if s.touch.readyOverflowed {
+			s.clearTouchPending()
+			s.clearTouchReadyFrames()
+			// Keep readyOverflowed set across cancelTouch callbacks so late reentrant frames drop immediately.
+			s.cancelTouch()
+			break
+		}
+		if len(s.touch.readyFrames) == 0 {
+			break
+		}
+		snap = s.touch.readyFrames[0]
+		s.touch.readyFrames[0] = nil
+		s.touch.readyFrames = s.touch.readyFrames[1:]
+		if len(s.touch.readyFrames) == 0 {
+			s.touch.readyFrames = s.touch.readyFrames[:0]
+		}
+	}
+}
+
+func (s *inputSeat) runTouchFrameOps(snap []pendingTouchOp) {
 	frameCancelGen := s.touch.cancelGen
-	entryMaxPointerID := s.input.nextPointerID
 	for i := range snap {
 		if s.touchFrameStale(frameCancelGen) {
 			break
 		}
 		op := &snap[i]
-		matchID, exact := entryMaxPointerID, false
+		targetID, hasDown := 0, false
 		if op.hasDown {
-			targetID, ok := s.applyTouchDown(op, frameCancelGen)
+			id, ok := s.applyTouchDown(op, frameCancelGen)
 			if !ok {
 				continue
 			}
-			matchID, exact = targetID, true
+			targetID, hasDown = id, true
 			if s.touchFrameStale(frameCancelGen) {
 				break
 			}
 		}
-		s.applyTouchUpdate(op, matchID, exact)
+		s.applyTouchUpdate(op, targetID, hasDown)
 		if s.touchFrameStale(frameCancelGen) {
 			break
 		}
-		s.applyTouchUp(op, matchID, exact)
+		s.applyTouchUp(op, targetID, hasDown)
 	}
 }
 
@@ -403,8 +445,8 @@ func (s *inputSeat) applyTouchDown(op *pendingTouchOp, frameCancelGen uint64) (p
 	return pointerID, true
 }
 
-func (s *inputSeat) applyTouchUpdate(op *pendingTouchOp, pointerID int, exact bool) {
-	idx := s.findTouchContact(op.id, pointerID, exact)
+func (s *inputSeat) applyTouchUpdate(op *pendingTouchOp, targetID int, hasDown bool) {
+	idx := s.touchTargetIndex(op, targetID, hasDown)
 	if idx < 0 {
 		return
 	}
@@ -428,9 +470,9 @@ func (s *inputSeat) applyTouchUpdate(op *pendingTouchOp, pointerID int, exact bo
 	if !s.acceptsVisiblePointer(w) {
 		return
 	}
-	targetID := c.pointerID
+	ptrID := c.pointerID
 	w.resumeInput()
-	idx = s.touchIndexByPointerID(targetID)
+	idx = s.touchIndexByPointerID(ptrID)
 	if idx < 0 || !s.acceptsVisiblePointer(w) {
 		return
 	}
@@ -459,11 +501,11 @@ func (s *inputSeat) applyTouchUpdate(op *pendingTouchOp, pointerID int, exact bo
 	})
 }
 
-func (s *inputSeat) applyTouchUp(op *pendingTouchOp, pointerID int, exact bool) {
+func (s *inputSeat) applyTouchUp(op *pendingTouchOp, targetID int, hasDown bool) {
 	if !op.hasUp {
 		return
 	}
-	idx := s.findTouchContact(op.id, pointerID, exact)
+	idx := s.touchTargetIndex(op, targetID, hasDown)
 	if idx < 0 {
 		return
 	}
@@ -511,6 +553,7 @@ func (s *inputSeat) applyTouchUp(op *pendingTouchOp, pointerID int, exact bool) 
 func (s *inputSeat) cancelTouch() {
 	s.touch.cancelGen++
 	s.clearTouchPending()
+	s.clearTouchReadyFrames()
 	var stack [inlineTouchCancelCap]wlTouchContact
 	retired := s.detachTouchContacts(func(*wlTouchContact) bool { return true }, stack[:0])
 	s.deliverTouchCancels(retired)
@@ -585,6 +628,25 @@ func (s *inputSeat) deliverTouchCancels(retired []wlTouchContact) {
 	}
 }
 
+func clearTouchOpsWindow(ops []pendingTouchOp, w *window) {
+	for i := range ops {
+		if ops[i].downWindow == w {
+			ops[i].downWindow = nil
+		}
+	}
+}
+
+func (s *inputSeat) clearTouchWindowRefs(w *window) {
+	if s.touch.lastWindow == w {
+		s.touch.lastWindow = nil
+		s.touch.clicks = 0
+	}
+	clearTouchOpsWindow(s.touch.pending, w)
+	for _, frame := range s.touch.readyFrames {
+		clearTouchOpsWindow(frame, w)
+	}
+}
+
 func (s *inputSeat) detachTouchWindowClosed(w *window) {
 	contacts := s.touch.contacts
 	if len(contacts) > 0 {
@@ -599,13 +661,5 @@ func (s *inputSeat) detachTouchWindowClosed(w *window) {
 		clear(contacts[kept:])
 		s.touch.contacts = contacts[:kept]
 	}
-	if s.touch.lastWindow == w {
-		s.touch.lastWindow = nil
-		s.touch.clicks = 0
-	}
-	for i := range s.touch.pending {
-		if s.touch.pending[i].downWindow == w {
-			s.touch.pending[i].downWindow = nil
-		}
-	}
+	s.clearTouchWindowRefs(w)
 }

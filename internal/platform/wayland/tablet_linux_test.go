@@ -84,10 +84,10 @@ func TestTabletSegmentedFrameAndOverflow(t *testing.T) {
 			t.Fatalf("3-segment frame wrong: win=%v hA=%d hB=%d", tool.window, len(hA.pointers), len(hB.pointers))
 		}
 
-		// Exceed tabletStepsInlineCap (4 -> 5) and maxPendingTabletSteps (64 -> 65).
+		// Exact maxPendingTabletSteps (64) dispatches cleanly via inline + extraSteps.
 		hA.pointers = nil
 		s.tabletToolEvent(tool, 6, []uintptr{20, 10, 5})
-		for i := range maxPendingTabletSteps + 1 {
+		for i := range maxPendingTabletSteps {
 			if i%2 == 0 {
 				s.tabletToolEvent(tool, 8, []uintptr{uintptr(30 + i)})
 			} else {
@@ -95,12 +95,34 @@ func TestTabletSegmentedFrameAndOverflow(t *testing.T) {
 			}
 		}
 		seg := tool.pending.tail()
-		if seg.totalSteps() != maxPendingTabletSteps || len(seg.extraSteps) != maxPendingTabletSteps-tabletStepsInlineCap {
-			t.Fatalf("steps=%d extra=%d", seg.totalSteps(), len(seg.extraSteps))
+		if seg.totalSteps() != maxPendingTabletSteps || len(seg.extraSteps) != maxPendingTabletSteps-tabletStepsInlineCap || seg.overflowed {
+			t.Fatalf("steps=%d extra=%d overflowed=%v", seg.totalSteps(), len(seg.extraSteps), seg.overflowed)
 		}
 		s.tabletToolEvent(tool, 18, []uintptr{210})
 		if len(hA.pointers) != maxPendingTabletSteps {
 			t.Fatalf("dispatched steps=%d, want %d", len(hA.pointers), maxPendingTabletSteps)
+		}
+
+		// Exceed maxPendingTabletSteps (65): marks segment overflowed and retires active session cleanly.
+		s.tabletToolEvent(tool, 6, []uintptr{25, 10, 5})
+		s.tabletToolEvent(tool, 10, []uintptr{fixed(10), fixed(10)})
+		s.tabletToolEvent(tool, 8, []uintptr{26})
+		s.tabletToolEvent(tool, 18, []uintptr{211})
+		hA.pointers = nil
+		for i := range maxPendingTabletSteps + 1 {
+			if i%2 == 0 {
+				s.tabletToolEvent(tool, 8, []uintptr{uintptr(40 + i)})
+			} else {
+				s.tabletToolEvent(tool, 9, nil)
+			}
+		}
+		if !tool.pending.overflowed || !tool.pending.tail().overflowed {
+			t.Fatalf("65th step did not mark segment and queue overflowed: q=%v seg=%v",
+				tool.pending.overflowed, tool.pending.tail().overflowed)
+		}
+		s.tabletToolEvent(tool, 18, []uintptr{212})
+		if tool.window != nil || len(hA.pointers) != 2 || hA.pointers[0].Phase != platform.PointerCancel || hA.pointers[1].Phase != platform.PointerLeave {
+			t.Fatalf("65th step overflow did not retire active session: win=%v ptrs=%+v", tool.window, hA.pointers)
 		}
 
 		// Exceed maxPendingTabletSegments (8): tail gets leaveAfter=true and overflowed=true blocks 9th segment.
@@ -422,8 +444,8 @@ func TestTabletReentrancyLifecycleAndPadObjects(t *testing.T) {
 	})
 }
 
-func TestTabletR1Regressions(t *testing.T) {
-	t.Run("reentrant_frame_gen_aborts_stale_up_and_prox_in_and_ignores_empty_frame", func(t *testing.T) {
+func TestTabletReentrantFramesAndCapabilityGuards(t *testing.T) {
+	t.Run("fifo_reentrant_frames_drain_in_order_and_ignore_empty_frame", func(t *testing.T) {
 		hA, hB, hC := &directTestHandler{}, &directTestHandler{}, &directTestHandler{}
 		wA := &window{handler: hA, width: 200, height: 150}
 		wB := &window{handler: hB, width: 200, height: 150}
@@ -432,19 +454,19 @@ func TestTabletR1Regressions(t *testing.T) {
 		tool := new(tabletTool)
 		s.tabletTools = map[uintptr]*tabletTool{1: tool}
 
-		// Empty frame (only ignored axis after done) must not bump frameGen.
+		// Empty frame (only ignored axis after done) leaves tool idle and allocates nothing.
 		s.tabletToolEvent(tool, 4, nil) // done with no caps
-		prevFrameGen := tool.frameGen
 		s.tabletToolEvent(tool, 13, []uintptr{fixed(10), fixed(20)})
 		s.tabletToolEvent(tool, 18, []uintptr{50})
-		if tool.frameGen != prevFrameGen {
-			t.Fatalf("empty frame bumped frameGen: got %d want %d", tool.frameGen, prevFrameGen)
+		if tool.window != nil || len(tool.readyFrames) != 0 {
+			t.Fatalf("empty frame mutated state: win=%v queued=%d", tool.window, len(tool.readyFrames))
 		}
 
-		// Outer down+up: down callback reenters flushTabletFrame with up+down; stale outer up must not release.
+		// Outer down+up: down callback queues up+down via FIFO; outer up completes, then queued frame re-presses.
 		s.tabletToolEvent(tool, 6, []uintptr{1, 10, 5})
 		s.tabletToolEvent(tool, 10, []uintptr{fixed(10), fixed(10)})
 		s.tabletToolEvent(tool, 18, []uintptr{100})
+		hA.pointers = nil
 		reentered := false
 		hA.onPointer = func(e platform.PointerEvent) {
 			if e.Phase == platform.PointerDown && !reentered {
@@ -457,11 +479,12 @@ func TestTabletR1Regressions(t *testing.T) {
 		s.tabletToolEvent(tool, 8, []uintptr{2})
 		s.tabletToolEvent(tool, 9, nil)
 		s.tabletToolEvent(tool, 18, []uintptr{101})
-		if !tool.buttons.Has(platform.PointerButtonPrimary) {
-			t.Fatalf("stale outer up released reentrant press: buttons=%#x ptrs=%+v", tool.buttons, hA.pointers)
+		if !tool.buttons.Has(platform.PointerButtonPrimary) || len(hA.pointers) != 3 ||
+			hA.pointers[0].Phase != platform.PointerDown || hA.pointers[1].Phase != platform.PointerUp || hA.pointers[2].Phase != platform.PointerDown {
+			t.Fatalf("FIFO down+up reentrancy wrong: buttons=%#x ptrs=%+v", tool.buttons, hA.pointers)
 		}
 
-		// Outer proxIn(wB) retires wA; cancel callback reenters flushTabletFrame into wC; outer must not overwrite wC.
+		// Outer proxIn(wB) retires wA; cancel callback queues proxIn(wC)+down; outer runs wB, then FIFO switches to wC.
 		hA.onPointer = func(e platform.PointerEvent) {
 			if e.Phase == platform.PointerCancel {
 				s.tabletToolEvent(tool, 6, []uintptr{5, 10, 7})
@@ -473,11 +496,14 @@ func TestTabletR1Regressions(t *testing.T) {
 		s.tabletToolEvent(tool, 6, []uintptr{4, 10, 6})
 		s.tabletToolEvent(tool, 8, []uintptr{7})
 		s.tabletToolEvent(tool, 18, []uintptr{105})
-		if tool.window != wC || len(hB.pointers) != 0 {
-			t.Fatalf("stale outer proxIn overwrote reentrant session: win=%v hB=%+v", tool.window, hB.pointers)
+		if tool.window != wC || len(hB.pointers) != 3 || hB.pointers[0].Phase != platform.PointerDown ||
+			hB.pointers[1].Phase != platform.PointerCancel || hB.pointers[2].Phase != platform.PointerLeave ||
+			len(hC.pointers) != 2 || hC.pointers[1].Phase != platform.PointerDown {
+			t.Fatalf("FIFO proxIn reentrancy wrong: win=%v hB=%+v hC=%+v", tool.window, hB.pointers, hC.pointers)
 		}
 
 		// proxIn retiring wC triggers wB.Hide()+wB.Activate(); ABA check must drop stale proxIn(wB).
+		hB.pointers = nil
 		hC.onPointer = func(e platform.PointerEvent) {
 			if e.Phase == platform.PointerCancel {
 				wB.Hide()

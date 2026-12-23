@@ -97,6 +97,11 @@ func TestReadRejects(t *testing.T) {
 		"runlooptrace 1\nmode 0 kCFRunLoopDefaultMode\n",
 		"runlooptrace 1\nmode 2 kCFRunLoopDefaultMode\n",
 		"runlooptrace 1\n1.0 wake\n",
+		"runlooptrace 1\nNaN wake 0 0\n",
+		"runlooptrace 1\nInf wake 0 0\n",
+		"runlooptrace 1\n-Inf wake 0 0\n",
+		"runlooptrace 1\n1.0 scroll NaN 0\n",
+		"runlooptrace 1\n1.0 scroll Inf 0\n",
 	} {
 		if _, err := Read(strings.NewReader(in)); err == nil {
 			t.Errorf("Read(%q) succeeded", in)
@@ -244,5 +249,79 @@ func TestAnalyzePendingWakes(t *testing.T) {
 	s.Write(&out)
 	if want := "those wakes: 1 ran a frame callback, 1 sent other events, 1 did neither"; !strings.Contains(out.String(), want) {
 		t.Errorf("summary lacks %q:\n%s", want, out.String())
+	}
+}
+
+func TestRecorderLosslessFloatRoundTrip(t *testing.T) {
+	var b bytes.Buffer
+	r, err := NewRecorder(&b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := 12345.123456789123
+	arg := 98765.987654321987
+	r.Add(ts, Scroll, arg, 1)
+	if err := r.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	tr, err := Read(&b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tr.Records) != 1 || tr.Records[0].T != ts || tr.Records[0].Arg != arg {
+		t.Fatalf("round-trip lost precision: got %+v, want T=%v Arg=%v", tr.Records, ts, arg)
+	}
+}
+
+func TestAnalyzeSameTimestampAndDroppedRecordGuards(t *testing.T) {
+	ms := func(x float64) float64 { return 10 + x/1000 }
+	rec := func(at float64, k Kind, arg float64) Record {
+		if arg != 0 {
+			arg = ms(arg)
+		}
+		return Record{T: ms(at), Kind: k, Arg: arg, Aux: 1}
+	}
+
+	// Same-timestamp causal ordering: Wake, Tick, Wake, Send, Scroll, Handled at 5.0 ms.
+	// Pending scroll stamped at 4.0 ms before Wait1 at 4.5 ms must see Tick between Wake[wk] and Wake[wi].
+	sameTS := []Record{
+		rec(4.5, Wait1, 0),
+		rec(5.0, Wake, 0),
+		rec(5.0, Tick, 0),
+		rec(5.0, Wake, 0),
+		rec(5.0, Send, 4.0),
+		rec(5.0, Scroll, 4.0),
+		rec(5.0, Handled, 0),
+	}
+	s := Analyze(&Trace{Records: sameTS, Modes: []string{"m"}}, ms(0), ms(10))
+	if s.Pending != 1 || s.PendingWoke != 1 || s.PendingWokeTick != 1 || s.SendToScroll.N != 1 || s.Handler.N != 1 {
+		t.Fatalf("same-timestamp analyze = %+v", s)
+	}
+
+	// Dropped records must not pair across the next Tick:
+	// 1. Missing TickEnd on frame 1 must not count AwakeInTick from frame 2's TickEnd.
+	// 2. Missing Wait1 on frame 1 must not pair with frame 2's Wait1.
+	// 3. Missing Wake on frame 2 must not pair with frame 3's Wake.
+	dropped := []Record{
+		rec(0.9, Wake, 0), rec(1.0, Tick, 0), rec(1.8, Scroll, 1.5), // missing TickEnd, Wait0, Wait1
+		rec(2.0, Tick, 0), rec(3.0, TickEnd, 0), rec(3.2, Wait0, 0), // missing Wait1
+		rec(4.0, Tick, 0), rec(5.0, TickEnd, 0), rec(5.2, Wait0, 0), rec(5.4, Wait1, 0), // missing Wake
+		rec(6.0, Tick, 0), rec(7.0, TickEnd, 0), rec(7.2, Wait0, 0), rec(7.4, Wait1, 0), rec(8.0, Wake, 0),
+	}
+	sd := Analyze(&Trace{Records: dropped, Modes: []string{"m"}}, ms(0), ms(10))
+	if sd.AwakeInTick != 0 || sd.Wait0Wait1.N != 2 || sd.Sleep.N != 1 || sd.TickToWait0.N != 3 {
+		t.Fatalf("dropped-guard analyze: AwakeInTick=%d Wait0Wait1.N=%d Sleep.N=%d TickToWait0.N=%d",
+			sd.AwakeInTick, sd.Wait0Wait1.N, sd.Sleep.N, sd.TickToWait0.N)
+	}
+
+	// Same-timestamp order Scroll(5.0, e=5.0), Tick(5.0), TickEnd(6.0) must not count AwakeInTick.
+	scrollBeforeTick := []Record{
+		rec(4.0, Wake, 0),
+		rec(5.0, Scroll, 5.0),
+		rec(5.0, Tick, 0),
+		rec(6.0, TickEnd, 0),
+	}
+	if got := Analyze(&Trace{Records: scrollBeforeTick, Modes: []string{"m"}}, ms(0), ms(10)); got.AwakeInTick != 0 {
+		t.Fatalf("Scroll before same-timestamp Tick counted AwakeInTick=%d, want 0", got.AwakeInTick)
 	}
 }

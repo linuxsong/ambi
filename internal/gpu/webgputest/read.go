@@ -28,7 +28,26 @@ func (d *Device) MapRead(buffer webgpu.Buffer, offset, size uint64, done func([]
 		done(nil, d.fault)
 		return
 	}
-	if r.mapped || offset > r.size || size > r.size-offset {
+	if d.Strict {
+		var msg string
+		switch {
+		case r.bufferUsage&webgpu.BufferUsageMapRead == 0:
+			msg = "MapRead buffer lacks BufferUsageMapRead"
+		case r.mapped:
+			msg = "MapRead buffer is already mapped"
+		case offset%8 != 0:
+			msg = "MapRead offset must be a multiple of 8"
+		case size%4 != 0:
+			msg = "MapRead size must be a multiple of 4"
+		case offset > r.size || size > r.size-offset:
+			msg = "MapRead range exceeds buffer size"
+		}
+		if msg != "" {
+			d.violation("%s (buffer %d, offset %d, size %d, bufSize %d)", msg, buffer, offset, size, r.size)
+			done(nil, d.Violations[len(d.Violations)-1])
+			return
+		}
+	} else if r.mapped || offset > r.size || size > r.size-offset {
 		done(nil, errors.New("webgputest: invalid map range or already mapped"))
 		return
 	}

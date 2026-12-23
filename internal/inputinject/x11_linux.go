@@ -23,27 +23,104 @@ var xl struct {
 	once sync.Once
 	err  error
 
-	openDisplay  func(name uintptr) uintptr
-	closeDisplay func(dpy uintptr) int32
-	defaultRoot  func(dpy uintptr) uint64
-	internAtom   func(dpy uintptr, name string, onlyIfExists int32) uint64
-	getProperty  func(dpy uintptr, w, prop uint64, offset, length int64, del int32, reqType uint64, actualType *uint64, actualFormat *int32, nitems, after *uint64, data **byte) int32
-	free         func(p unsafe.Pointer) int32
-	queryTree    func(dpy uintptr, w uint64, root, parent *uint64, children **uint64, n *uint32) int32
-	attributes   func(dpy uintptr, w uint64, attrs *xWindowAttributes) int32
-	getGeometry  func(dpy uintptr, d uint64, root *uint64, x, y *int32, w, h, border, depth *uint32) int32
-	translate    func(dpy uintptr, src, dst uint64, x, y int32, dx, dy *int32, child *uint64) int32
-	raise        func(dpy uintptr, w uint64) int32
-	setFocus     func(dpy uintptr, w uint64, revert int32, time uint64) int32
-	getFocus     func(dpy uintptr, w *uint64, revert *int32) int32
-	keysymToCode func(dpy uintptr, sym uint64) uint8
-	codeToKeysym func(dpy uintptr, code uint32, group, level int32) uint64
-	flush        func(dpy uintptr) int32
-	sync         func(dpy uintptr, discard int32) int32
+	openDisplay   func(name uintptr) uintptr
+	closeDisplay  func(dpy uintptr) int32
+	defaultRoot   func(dpy uintptr) uint64
+	internAtom    func(dpy uintptr, name string, onlyIfExists int32) uint64
+	getProperty   func(dpy uintptr, w, prop uint64, offset, length int64, del int32, reqType uint64, actualType *uint64, actualFormat *int32, nitems, after *uint64, data **byte) int32
+	free          func(p unsafe.Pointer) int32
+	queryTree     func(dpy uintptr, w uint64, root, parent *uint64, children **uint64, n *uint32) int32
+	attributes    func(dpy uintptr, w uint64, attrs *xWindowAttributes) int32
+	getGeometry   func(dpy uintptr, d uint64, root *uint64, x, y *int32, w, h, border, depth *uint32) int32
+	translate     func(dpy uintptr, src, dst uint64, x, y int32, dx, dy *int32, child *uint64) int32
+	raise         func(dpy uintptr, w uint64) int32
+	setFocus      func(dpy uintptr, w uint64, revert int32, time uint64) int32
+	getFocus      func(dpy uintptr, w *uint64, revert *int32) int32
+	keysymToCode  func(dpy uintptr, sym uint64) uint8
+	codeToKeysym  func(dpy uintptr, code uint32, group, level int32) uint64
+	flush         func(dpy uintptr) int32
+	sync          func(dpy uintptr, discard int32) int32
+	setErrHandler func(cb uintptr) uintptr
 
 	fakeKey    func(dpy uintptr, keycode uint32, press int32, delay uint64) int32
 	fakeMotion func(dpy uintptr, screen int32, x, y int32, delay uint64) int32
 	fakeButton func(dpy uintptr, button uint32, press int32, delay uint64) int32
+}
+
+const (
+	badWindow   uint8 = 3
+	badMatch    uint8 = 8
+	badDrawable uint8 = 9
+)
+
+// xErrorEvent mirrors XErrorEvent on LP64, as in internal/platform/x11.
+type xErrorEvent struct {
+	Type                              int32
+	_                                 int32
+	Display                           uintptr
+	ResourceID                        uint64
+	Serial                            uint64
+	ErrorCode, RequestCode, MinorCode uint8
+}
+
+type x11ErrorRecord struct {
+	seq   uint64
+	dpy   uintptr
+	resID uint64
+	code  uint8
+}
+
+var (
+	x11ErrMu       sync.Mutex
+	x11LastErr     x11ErrorRecord
+	x11Unexpected  uint64
+	x11ErrCallback uintptr
+)
+
+func recordX11Error(dpy uintptr, resID uint64, code uint8) {
+	var count uint64
+	x11ErrMu.Lock()
+	x11LastErr = x11ErrorRecord{
+		seq:   x11LastErr.seq + 1,
+		dpy:   dpy,
+		resID: resID,
+		code:  code,
+	}
+	if code != badWindow && code != badMatch && code != badDrawable {
+		x11Unexpected++
+		count = x11Unexpected
+	}
+	x11ErrMu.Unlock()
+	if count != 0 && (count <= 10 || count%100 == 0) {
+		fmt.Fprintf(os.Stderr, "inputinject: X11 error code=%d resource=%#x (count=%d)\n", code, resID, count)
+	}
+}
+
+func handleX11ErrorEvent(dpy uintptr, e *xErrorEvent) uintptr {
+	defer func() { _ = recover() }()
+	if e == nil {
+		return 0
+	}
+	errDpy := e.Display
+	if errDpy == 0 {
+		errDpy = dpy
+	}
+	recordX11Error(errDpy, e.ResourceID, e.ErrorCode)
+	return 0
+}
+
+func x11ErrSeq() uint64 {
+	x11ErrMu.Lock()
+	seq := x11LastErr.seq
+	x11ErrMu.Unlock()
+	return seq
+}
+
+func x11LastError() x11ErrorRecord {
+	x11ErrMu.Lock()
+	rec := x11LastErr
+	x11ErrMu.Unlock()
+	return rec
 }
 
 func loadX() error {
@@ -80,6 +157,7 @@ func loadX() error {
 			{x11, "XkbKeycodeToKeysym", &xl.codeToKeysym},
 			{x11, "XFlush", &xl.flush},
 			{x11, "XSync", &xl.sync},
+			{x11, "XSetErrorHandler", &xl.setErrHandler},
 			{xt, "XTestFakeKeyEvent", &xl.fakeKey},
 			{xt, "XTestFakeMotionEvent", &xl.fakeMotion},
 			{xt, "XTestFakeButtonEvent", &xl.fakeButton},
@@ -90,6 +168,11 @@ func loadX() error {
 			}
 			purego.RegisterLibFunc(f.fn, f.lib, f.name)
 		}
+		// Register once for the life of the process to avoid exhausting purego callback slots.
+		x11ErrCallback = purego.NewCallback(func(dpy uintptr, e *xErrorEvent) uintptr {
+			return handleX11ErrorEvent(dpy, e)
+		})
+		xl.setErrHandler(x11ErrCallback)
 	})
 	return xl.err
 }
@@ -229,18 +312,26 @@ func (x *xWindow) property(w, prop uint64) (format int32, items []byte, n uint64
 		return 0, nil, 0
 	}
 	defer xl.free(unsafe.Pointer(data))
-	size := n
-	if format == 32 {
-		size *= 8 // Xlib returns 32-bit items as longs
-	} else {
-		size *= uint64(format / 8)
+	if n == 0 {
+		return format, nil, 0
 	}
-	return format, append([]byte(nil), unsafe.Slice(data, size)...), n
+	var itemSize uint64
+	switch format {
+	case 8:
+		itemSize = 1
+	case 16:
+		itemSize = 2
+	case 32:
+		itemSize = 8 // Xlib returns 32-bit items as longs
+	default:
+		return 0, nil, 0
+	}
+	return format, append([]byte(nil), unsafe.Slice(data, n*itemSize)...), n
 }
 
 func (x *xWindow) cardinal(w, prop uint64) (uint64, bool) {
 	format, b, n := x.property(w, prop)
-	if format != 32 || n == 0 {
+	if format != 32 || n == 0 || len(b) < 8 {
 		return 0, false
 	}
 	return *(*uint64)(unsafe.Pointer(&b[0])), true
@@ -276,27 +367,62 @@ func (x *xWindow) content() (Rect, bool, error) {
 	return Rect{float64(px), float64(py), float64(w), float64(h)}, false, nil
 }
 
+func waitXWindowFocus(
+	dpy uintptr,
+	win uint64,
+	getFocus func() uint64,
+	raiseAndFocus func(),
+	errSeq func() uint64,
+	lastErr func() x11ErrorRecord,
+	now func() time.Time,
+	sleep func(time.Duration),
+	timeout time.Duration,
+) error {
+	deadline := now().Add(timeout)
+	for {
+		if getFocus() == win {
+			return nil
+		}
+		before := errSeq()
+		raiseAndFocus()
+		if rec := lastErr(); rec.seq > before && rec.dpy == dpy && rec.resID == win && rec.code == badWindow {
+			return fmt.Errorf("%w: target window %#x destroyed during activation", ErrNoWindow, win)
+		}
+		if getFocus() == win {
+			return nil
+		}
+		if now().After(deadline) {
+			return ErrNotFrontmost
+		}
+		sleep(20 * time.Millisecond)
+	}
+}
+
 // activate raises the window and gives it the input focus directly, which
 // is what a window manager would do; with a window manager running, it may
 // override this.
 func (x *xWindow) activate() error {
 	const revertToParent, currentTime = 2, 0
-	xl.raise(x.dpy, x.w)
-	xl.setFocus(x.dpy, x.w, revertToParent, currentTime)
-	xl.sync(x.dpy, 0)
-	var focus uint64
-	var revert int32
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		xl.getFocus(x.dpy, &focus, &revert)
-		if focus == x.w {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return ErrNotFrontmost
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	return waitXWindowFocus(
+		x.dpy,
+		x.w,
+		func() uint64 {
+			var focus uint64
+			var revert int32
+			xl.getFocus(x.dpy, &focus, &revert)
+			return focus
+		},
+		func() {
+			xl.raise(x.dpy, x.w)
+			xl.setFocus(x.dpy, x.w, revertToParent, currentTime)
+			xl.sync(x.dpy, 0)
+		},
+		x11ErrSeq,
+		x11LastError,
+		time.Now,
+		time.Sleep,
+		2*time.Second,
+	)
 }
 
 func (x *xWindow) move(px, py float64, _ []Button, _ bool) error {
@@ -311,6 +437,9 @@ func (x *xWindow) move(px, py float64, _ []Button, _ bool) error {
 var xButtons = [...]uint32{ButtonLeft: 1, ButtonRight: 3, ButtonMiddle: 2}
 
 func (x *xWindow) button(_, _ float64, b Button, down bool) error {
+	if err := validateButton(b); err != nil {
+		return err
+	}
 	defer xl.flush(x.dpy)
 	return x.fakeButton(xButtons[b], down)
 }

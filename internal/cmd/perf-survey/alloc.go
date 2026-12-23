@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/csv"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -20,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -122,6 +126,9 @@ func runAllocations(args []string) error {
 		return err
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	var leaves []*leaf
 	type task struct {
 		pkg *benchPackage
@@ -129,7 +136,10 @@ func runAllocations(args []string) error {
 	}
 	var tasks []task
 	for _, p := range pkgs {
-		p.binary = filepath.Join(o.out, "bin", slug(p.importPath)+".test")
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		p.binary = filepath.Join(o.out, "bin", slug(p.importPath)+".test"+binarySuffix(runtime.GOOS))
 		if o.reuse {
 			// The profiles name the code of the binary that wrote them.
 			if _, err := os.Stat(p.binary); err != nil {
@@ -138,13 +148,19 @@ func runAllocations(args []string) error {
 			}
 		} else {
 			fmt.Fprintf(os.Stderr, "build %s\n", p.importPath)
-			if _, err := command("go", "test", "-c", "-o", p.binary, p.importPath); err != nil {
+			if _, err := commandContext(ctx, "go", "test", "-c", "-o", p.binary, p.importPath); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				leaves = append(leaves, &leaf{pkg: p, name: "(build)", status: "fail", note: firstLine(err.Error())})
 				continue
 			}
 		}
-		out, err := runBinary(context.Background(), p, o.timeout, "-test.list", "^Benchmark")
+		out, err := runBinary(ctx, p, o.timeout, "-test.list", "^Benchmark")
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			leaves = append(leaves, &leaf{pkg: p, name: "(list)", status: "fail", note: tail(out, err)})
 			continue
 		}
@@ -163,8 +179,11 @@ func runAllocations(args []string) error {
 	for range o.jobs {
 		wg.Go(func() {
 			for t := range next {
+				if ctx.Err() != nil {
+					return
+				}
 				start := time.Now()
-				got := surveyBenchmark(o, t.pkg, t.top)
+				got := surveyBenchmark(ctx, o, t.pkg, t.top)
 				mu.Lock()
 				leaves = append(leaves, got...)
 				done++
@@ -173,11 +192,19 @@ func runAllocations(args []string) error {
 			}
 		})
 	}
+sendTasks:
 	for _, t := range tasks {
-		next <- t
+		select {
+		case <-ctx.Done():
+			break sendTasks
+		case next <- t:
+		}
 	}
 	close(next)
 	wg.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 
 	slices.SortFunc(leaves, func(a, b *leaf) int {
 		return cmp.Or(cmp.Compare(a.pkg.importPath, b.pkg.importPath), cmp.Compare(a.name, b.name))
@@ -275,8 +302,8 @@ func benchmarkNames(file string) []string {
 
 // surveyBenchmark finds the leaves of a top-level benchmark with a run of
 // one iteration and measures each.
-func surveyBenchmark(o allocOptions, p *benchPackage, top string) []*leaf {
-	out, err := runLogged(o, p, filepath.Join(o.out, "log", slug(p.importPath+"."+top)+"-1.txt"),
+func surveyBenchmark(ctx context.Context, o allocOptions, p *benchPackage, top string) []*leaf {
+	out, err := runLogged(ctx, o, p, filepath.Join(o.out, "log", slug(p.importPath, top)+"-1.txt"),
 		"-test.run=^$", "-test.bench="+benchPattern(top), "-test.benchtime=1x", "-test.v", "-test.cpu="+strconv.Itoa(o.cpu))
 	res := parseBenchOutput(out, o.cpu)
 	var leaves []*leaf
@@ -297,9 +324,12 @@ func surveyBenchmark(o allocOptions, p *benchPackage, top string) []*leaf {
 		add(top, "fail", tail(out, err))
 	}
 	for _, l := range leaves {
+		if ctx.Err() != nil {
+			return leaves
+		}
 		if l.status == "ok" {
 			start := time.Now()
-			measureLeaf(o, l)
+			measureLeaf(ctx, o, l)
 			l.elapsed = time.Since(start)
 		}
 	}
@@ -308,13 +338,13 @@ func surveyBenchmark(o allocOptions, p *benchPackage, top string) []*leaf {
 
 // measureLeaf runs a leaf benchmark K1 and K2 times and takes the
 // difference of the two memory profiles.
-func measureLeaf(o allocOptions, l *leaf) {
+func measureLeaf(ctx context.Context, o allocOptions, l *leaf) {
 	pattern := benchPattern(l.name)
-	base := filepath.Join(o.out, "prof", slug(l.pkg.importPath+"."+l.name))
+	base := filepath.Join(o.out, "prof", slug(l.pkg.importPath, l.name))
 	var runs [2]*benchResult
 	for i, k := range []int{o.k1, o.k2} {
 		suffix := "-" + strconv.Itoa(k)
-		out, err := runLogged(o, l.pkg, filepath.Join(o.out, "log", filepath.Base(base)+suffix+".txt"),
+		out, err := runLogged(ctx, o, l.pkg, filepath.Join(o.out, "log", filepath.Base(base)+suffix+".txt"),
 			"-test.run=^$", "-test.bench="+pattern, "-test.benchtime="+strconv.Itoa(k)+"x", "-test.benchmem", "-test.v",
 			"-test.cpu="+strconv.Itoa(o.cpu), "-test.memprofilerate=1", "-test.memprofile="+base+suffix+".pprof")
 		res := parseBenchOutput(out, o.cpu)
@@ -339,7 +369,7 @@ func measureLeaf(o allocOptions, l *leaf) {
 	l.benchAllocs = (float64(runs[1].n)*runs[1].allocs - float64(runs[0].n)*runs[0].allocs) / n
 	l.funcs = make(map[funcKey]*funcCost)
 	for _, index := range []string{"alloc_space", "alloc_objects"} {
-		top, err := pprofDiff(o, l.pkg.binary, base+"-"+strconv.Itoa(o.k1)+".pprof", base+"-"+strconv.Itoa(o.k2)+".pprof", index)
+		top, err := pprofDiff(ctx, o, l.pkg.binary, base+"-"+strconv.Itoa(o.k1)+".pprof", base+"-"+strconv.Itoa(o.k2)+".pprof", index)
 		if err != nil {
 			l.status, l.note = "fail", firstLine(err.Error())
 			return
@@ -393,7 +423,7 @@ func disagreement(l *leaf) string {
 // runLogged runs the test binary of p and saves its output to log; with
 // -reuse it returns the output saved there instead. A saved run that
 // failed has no "ok" or "PASS" line and is reported as failed again.
-func runLogged(o allocOptions, p *benchPackage, log string, args ...string) (string, error) {
+func runLogged(ctx context.Context, o allocOptions, p *benchPackage, log string, args ...string) (string, error) {
 	if o.reuse {
 		data, err := os.ReadFile(log)
 		if err != nil {
@@ -405,8 +435,10 @@ func runLogged(o allocOptions, p *benchPackage, log string, args ...string) (str
 		}
 		return out, nil
 	}
-	out, err := runBinary(context.Background(), p, o.timeout, args...)
-	os.WriteFile(log, []byte(out), 0o644)
+	out, err := runBinary(ctx, p, o.timeout, args...)
+	if ctx.Err() == nil {
+		_ = os.WriteFile(log, []byte(out), 0o644)
+	}
 	return out, err
 }
 
@@ -511,13 +543,13 @@ type pprofRow struct {
 
 // pprofDiff returns the flat allocations of each function of this module
 // in prof minus base, and in total the net allocations of prof minus base.
-func pprofDiff(o allocOptions, binary, base, prof, index string) (pprofTop, error) {
+func pprofDiff(ctx context.Context, o allocOptions, binary, base, prof, index string) (pprofTop, error) {
 	args := []string{"tool", "pprof", "-top", "-nodecount=1000000", "-nodefraction=0", "-edgefraction=0",
 		"-sample_index=" + index, "-base=" + base}
 	if index == "alloc_space" {
 		args = append(args, "-unit=B")
 	}
-	out, err := command("go", append(args, "-filefunctions", "-show="+o.show, binary, prof)...)
+	out, err := commandContext(ctx, "go", append(args, "-filefunctions", "-show="+o.show, binary, prof)...)
 	if err != nil {
 		return pprofTop{}, err
 	}
@@ -529,7 +561,7 @@ func pprofDiff(o allocOptions, binary, base, prof, index string) (pprofTop, erro
 	// drops frames: an allocation the two runs made from different stacks
 	// adds up there instead of cancelling out. With nothing dropped, the
 	// flat values of all nodes sum to the net.
-	out, err = command("go", append(args, "-files", binary, prof)...)
+	out, err = commandContext(ctx, "go", append(args, "-files", binary, prof)...)
 	if err != nil {
 		return top, err
 	}
@@ -566,12 +598,15 @@ func parsePprofHeader(out string) (pprofTop, error) {
 
 // parsePprofTop reads go tool pprof -top -filefunctions output. A row is
 // "flat flat% sum% cum cum% name file [(inline)|(partial-inline)]"; generic shapes can put
-// spaces in the name, never " /", which starts the absolute file path.
+// spaces in the name. It matches known root prefixes first (handling spaces
+// in module paths and Windows drive case), then falls back to POSIX, drive,
+// or UNC path markers.
 func parsePprofTop(out, root string) (pprofTop, error) {
 	t, err := parsePprofHeader(out)
 	if err != nil {
 		return t, err
 	}
+	prefixes := rootPrefixes(root)
 	rows := false
 	for line := range strings.Lines(out) {
 		line = strings.TrimSpace(line)
@@ -600,14 +635,57 @@ func parsePprofTop(out, root string) (pprofTop, error) {
 		if k := strings.LastIndex(rest, " ("); k >= 0 && strings.HasSuffix(rest, "inline)") {
 			rest = rest[:k]
 		}
-		row := pprofRow{flat: flat, name: rest}
-		if k := strings.LastIndex(rest, " /"); k >= 0 {
-			row.name = rest[:k]
-			row.file = strings.TrimPrefix(rest[k+1:], root+"/")
-		}
-		t.rows = append(t.rows, row)
+		name, file := splitPprofNameFile(rest, prefixes)
+		t.rows = append(t.rows, pprofRow{flat: flat, name: name, file: file})
 	}
 	return t, nil
+}
+
+func splitPprofNameFile(rest string, prefixes []string) (name, file string) {
+	normRest := strings.ReplaceAll(rest, "\\", "/")
+	for _, pref := range prefixes {
+		if idx, rel := findPrefixedFile(normRest, pref); idx >= 0 {
+			return rest[:idx], strings.TrimPrefix(normalizePath(rel), "/")
+		}
+	}
+	if idx := findFallbackFileStart(rest); idx >= 0 {
+		raw := rest[idx+1:]
+		if rel, ok := stripRootPrefix(raw, prefixes); ok {
+			return rest[:idx], rel
+		}
+		return rest[:idx], normalizePath(raw)
+	}
+	return rest, ""
+}
+
+func findPrefixedFile(normRest, pref string) (int, string) {
+	for i := len(normRest) - 1; i >= 0; i-- {
+		if normRest[i] != ' ' {
+			continue
+		}
+		if rel, ok := matchRootPrefix(normRest[i+1:], pref); ok && rel != "" {
+			return i, rel
+		}
+	}
+	return -1, ""
+}
+
+func findFallbackFileStart(rest string) int {
+	for i := len(rest) - 1; i >= 0; i-- {
+		if rest[i] != ' ' {
+			continue
+		}
+		tail := rest[i+1:]
+		switch {
+		case strings.HasPrefix(tail, "/"):
+			return i
+		case strings.HasPrefix(tail, `\\`):
+			return i
+		case len(tail) >= 3 && isASCIILetter(tail[0]) && tail[1] == ':' && (tail[2] == '/' || tail[2] == '\\'):
+			return i
+		}
+	}
+	return -1
 }
 
 // parseQuantity parses a pprof value: a number, with a B suffix under
@@ -739,7 +817,7 @@ func writeFiles(path, root string) error {
 		}
 		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
 			rel, _ := filepath.Rel(root, p)
-			rel = filepath.ToSlash(rel)
+			rel = normalizePath(rel)
 			records = append(records, []string{rel, moduleOf(rel)})
 		}
 		return nil
@@ -986,14 +1064,40 @@ func percent(part, total float64) string {
 
 func num(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
-func slug(s string) string {
-	return strings.Map(func(r rune) rune {
+func slug(parts ...string) string {
+	h := sha256.New()
+	for i, p := range parts {
+		if i > 0 {
+			h.Write([]byte{0})
+		}
+		h.Write([]byte(p))
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	digest := hex.EncodeToString(sum[:8])
+	prefix := safeSlugPrefix(strings.Join(parts, "_"))
+	if prefix == "" {
+		return digest
+	}
+	return prefix + "-" + digest
+}
+
+func safeSlugPrefix(s string) string {
+	const maxPrefixLen = 96
+	s = strings.TrimPrefix(s, "github.com/linuxsong/ambi/")
+	var b strings.Builder
+	for _, r := range s {
+		if b.Len() >= maxPrefixLen {
+			break
+		}
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-', r == '_':
-			return r
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
 		}
-		return '_'
-	}, strings.TrimPrefix(s, "github.com/linuxsong/ambi/"))
+	}
+	return b.String()
 }
 
 func firstLine(s string) string {

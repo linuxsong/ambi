@@ -3,6 +3,7 @@
 package inputinject
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
@@ -54,5 +55,25 @@ func TestMacScrollPixels(t *testing.T) {
 	w.scrollPixels(0.5, -0.5, PhaseBegin)
 	if x, y := w.scrollPixels(0, 0, PhaseEnd); x != 0 || y != 0 {
 		t.Fatalf("zero delta moved %d,%d", x, y)
+	}
+}
+
+func TestMacRejectsInvalidButtonAndPhase(t *testing.T) {
+	prev := mac.setWindowLoc
+	mac.setWindowLoc = func(uintptr, cgPoint) {}
+	t.Cleanup(func() { mac.setWindowLoc = prev })
+
+	w := macWindow{id: 1, scrollRemainder: cgPoint{0.25, -0.25}}
+	if err := w.scroll(10, 20, 1, 2, PhaseMomentumEnd+1); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("scroll invalid phase err = %v, want ErrUnsupported", err)
+	}
+	if w.scrollRemainder != (cgPoint{0.25, -0.25}) {
+		t.Fatalf("invalid scroll corrupted remainder: %+v", w.scrollRemainder)
+	}
+	if err := w.button(10, 20, ButtonMiddle+1, true); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("button invalid err = %v, want ErrUnsupported", err)
+	}
+	if err := w.move(10, 20, []Button{ButtonMiddle + 1}, false); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("move invalid held button err = %v, want ErrUnsupported", err)
 	}
 }

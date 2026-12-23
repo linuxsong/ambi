@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -219,11 +220,11 @@ func (r *Recorder) Flush() error {
 	r.modesOut += len(modes)
 	for ; t < h; t++ {
 		rec := r.ring[t%ringLen]
-		b := strconv.AppendFloat(r.line[:0], rec.T, 'f', 7, 64)
+		b := strconv.AppendFloat(r.line[:0], rec.T, 'g', -1, 64)
 		b = append(b, ' ')
 		b = append(b, rec.Kind.String()...)
 		b = append(b, ' ')
-		b = strconv.AppendFloat(b, rec.Arg, 'f', 7, 64)
+		b = strconv.AppendFloat(b, rec.Arg, 'g', -1, 64)
 		b = append(b, ' ')
 		b = strconv.AppendUint(b, uint64(rec.Aux), 10)
 		b = append(b, '\n')
@@ -312,6 +313,9 @@ func Read(r io.Reader) (*Trace, error) {
 			aux, err3 := strconv.ParseUint(f[3], 10, 32)
 			if rec.Kind, ok = parseKind(f[1]); !ok || err1 != nil || err2 != nil || err3 != nil {
 				return nil, bad("bad record")
+			}
+			if math.IsNaN(ts) || math.IsInf(ts, 0) || math.IsNaN(arg) || math.IsInf(arg, 0) {
+				return nil, bad("non-finite float")
 			}
 			rec.T, rec.Arg, rec.Aux = ts, arg, uint32(aux)
 			t.Records = append(t.Records, rec)

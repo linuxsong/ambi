@@ -116,15 +116,9 @@ func Analyze(t *Trace, from, to float64) Summary {
 	}
 	// lastAt returns the index in at[k] of the last record at or before x,
 	// or -1; firstAfter the index of the first record after x, or len.
+	// Used only when comparing against external NSEvent.timestamp values.
 	lastAt := func(k Kind, x float64) int { return sort.SearchFloat64s(at[k], math.Nextafter(x, math.Inf(1))) - 1 }
 	firstAfter := func(k Kind, x float64) int { return lastAt(k, x) + 1 }
-	inf := math.Inf(1)
-	timeOr := func(k Kind, i int, or float64) float64 {
-		if i < 0 || i >= len(at[k]) {
-			return or
-		}
-		return at[k][i]
-	}
 
 	var wait, stampWake, wakeDispatch, pendWake, pendAge, busy, toTick, sendScroll, handler []float64
 	ms := func(d float64) float64 { return d * 1000 }
@@ -137,27 +131,40 @@ func Analyze(t *Trace, from, to float64) Summary {
 		s.Scrolls++
 		wait = append(wait, ms(d-e))
 
-		if j := lastAt(Send, d); j >= 0 && recs[idx[Send][j]].Arg == e {
-			sendScroll = append(sendScroll, ms(d-at[Send][j]))
+		if sIdx, ok := lastAtIdx(idx[Send], i); ok && recs[sIdx].Arg == e {
+			sendScroll = append(sendScroll, ms(d-recs[sIdx].T))
 		}
-		nextScroll := timeOr(Scroll, n+1, inf)
-		if h := timeOr(Handled, firstAfter(Handled, d), inf); h < nextScroll {
-			handler = append(handler, ms(h-d))
+		nextScrollIdx := len(recs)
+		if n+1 < len(idx[Scroll]) {
+			nextScrollIdx = idx[Scroll][n+1]
+		}
+		if hIdx, ok := firstAfterIdx(idx[Handled], i); ok && hIdx < nextScrollIdx {
+			handler = append(handler, ms(recs[hIdx].T-d))
 		}
 
-		wi := lastAt(Wake, d)
-		if wi < 0 {
+		wIdx, ok := lastAtIdx(idx[Wake], i)
+		if !ok {
 			s.NoWake++
 			continue
 		}
-		w := at[Wake][wi]
-		sleep := timeOr(Wait1, lastAt(Wait1, w), math.Inf(-1))
+		w := recs[wIdx].T
+		sleep := math.Inf(-1)
+		if slIdx, ok := lastAtIdx(idx[Wait1], wIdx); ok {
+			sleep = recs[slIdx].T
+		}
 		switch {
 		case e >= w:
 			s.Awake++
 			busy = append(busy, ms(d-e))
-			if ti := lastAt(Tick, e); ti >= 0 && timeOr(TickEnd, firstAfter(TickEnd, at[Tick][ti]), inf) > e {
-				s.AwakeInTick++
+			ti := sort.Search(len(idx[Tick]), func(k int) bool { return at[Tick][k] > e || idx[Tick][k] >= i }) - 1
+			if ti >= 0 {
+				nextTickIdx := len(recs)
+				if ti+1 < len(idx[Tick]) {
+					nextTickIdx = idx[Tick][ti+1]
+				}
+				if teIdx, ok := firstAfterIdx(idx[TickEnd], idx[Tick][ti]); ok && teIdx < nextTickIdx && recs[teIdx].T > e {
+					s.AwakeInTick++
+				}
 			}
 		case e >= sleep:
 			s.Asleep++
@@ -167,11 +174,14 @@ func Analyze(t *Trace, from, to float64) Summary {
 			s.Pending++
 			pendWake = append(pendWake, ms(w-e))
 			pendAge = append(pendAge, ms(sleep-e))
-			if wk := firstAfter(Wake, e); wk < wi {
+			if wk := firstAfter(Wake, e); wk < len(idx[Wake]) && idx[Wake][wk] < wIdx {
 				s.PendingWoke++
 				// The wakes from wk up to W, each until the next wake.
-				lo, hi := at[Wake][wk], w
-				has := func(k Kind) bool { return timeOr(k, firstAfter(k, math.Nextafter(lo, math.Inf(-1))), inf) < hi }
+				wkRecIdx := idx[Wake][wk]
+				has := func(k Kind) bool {
+					kIdx, ok := firstAfterIdx(idx[k], wkRecIdx)
+					return ok && kIdx < wIdx
+				}
 				switch {
 				case has(Tick):
 					s.PendingWokeTick++
@@ -183,45 +193,53 @@ func Analyze(t *Trace, from, to float64) Summary {
 			}
 		}
 
-		nextSleep := timeOr(Wait1, firstAfter(Wait1, d), inf)
-		before := lastAt(Tick, d) >= 0 && at[Tick][lastAt(Tick, d)] >= w
-		next := timeOr(Tick, firstAfter(Tick, d), inf)
-		after := next < nextSleep
+		nextSleepIdx := len(recs)
+		if nsIdx, ok := firstAfterIdx(idx[Wait1], i); ok {
+			nextSleepIdx = nsIdx
+		}
+		prevTickIdx, hasPrevTick := lastAtIdx(idx[Tick], i)
+		before := hasPrevTick && prevTickIdx >= wIdx
+		nextTickIdx, hasNextTick := firstAfterIdx(idx[Tick], i)
+		after := hasNextTick && nextTickIdx < nextSleepIdx
 		if before || after {
 			s.WithTick++
 		}
 		if after {
 			s.TickAfter++
-			toTick = append(toTick, ms(next-d))
+			toTick = append(toTick, ms(recs[nextTickIdx].T-d))
 		}
 	}
 
 	var tw0, w01, slept []float64
-	for n, t0 := range at[Tick] {
+	for n, tIdx := range idx[Tick] {
+		t0 := recs[tIdx].T
 		if !in(t0) {
 			continue
 		}
 		s.Frames++
-		nextTick := timeOr(Tick, n+1, inf)
-		end := timeOr(TickEnd, firstAfter(TickEnd, t0), inf)
-		if end >= nextTick {
+		nextTickIdx := len(recs)
+		if n+1 < len(idx[Tick]) {
+			nextTickIdx = idx[Tick][n+1]
+		}
+		endIdx, ok := firstAfterIdx(idx[TickEnd], tIdx)
+		if !ok || endIdx >= nextTickIdx {
 			continue
 		}
-		w0 := timeOr(Wait0, firstAfter(Wait0, end), inf)
-		if w0 >= nextTick {
-			if nextTick < inf {
+		w0Idx, ok := firstAfterIdx(idx[Wait0], endIdx)
+		if !ok || w0Idx >= nextTickIdx {
+			if nextTickIdx < len(recs) {
 				s.NoSleep++
 			}
 			continue
 		}
-		tw0 = append(tw0, ms(w0-end))
-		w1 := timeOr(Wait1, firstAfter(Wait1, w0), inf)
-		if w1 == inf {
+		tw0 = append(tw0, ms(recs[w0Idx].T-recs[endIdx].T))
+		w1Idx, ok := firstAfterIdx(idx[Wait1], w0Idx)
+		if !ok || w1Idx >= nextTickIdx {
 			continue
 		}
-		w01 = append(w01, ms(w1-w0))
-		if wk := timeOr(Wake, firstAfter(Wake, w1), inf); wk < inf {
-			slept = append(slept, ms(wk-w1))
+		w01 = append(w01, ms(recs[w1Idx].T-recs[w0Idx].T))
+		if wkIdx, ok := firstAfterIdx(idx[Wake], w1Idx); ok && wkIdx < nextTickIdx {
+			slept = append(slept, ms(recs[wkIdx].T-recs[w1Idx].T))
 		}
 	}
 
@@ -230,6 +248,24 @@ func Analyze(t *Trace, from, to float64) Summary {
 	s.DispatchToTick, s.SendToScroll, s.Handler = distOf(toTick), distOf(sendScroll), distOf(handler)
 	s.TickToWait0, s.Wait0Wait1, s.Sleep = distOf(tw0), distOf(w01), distOf(slept)
 	return s
+}
+
+// firstAfterIdx returns the first record index in idx strictly after afterRecIdx.
+func firstAfterIdx(idx []int, afterRecIdx int) (int, bool) {
+	j := sort.Search(len(idx), func(k int) bool { return idx[k] > afterRecIdx })
+	if j == len(idx) {
+		return 0, false
+	}
+	return idx[j], true
+}
+
+// lastAtIdx returns the last record index in idx at or before atOrBeforeRecIdx.
+func lastAtIdx(idx []int, atOrBeforeRecIdx int) (int, bool) {
+	j := sort.Search(len(idx), func(k int) bool { return idx[k] > atOrBeforeRecIdx }) - 1
+	if j < 0 {
+		return 0, false
+	}
+	return idx[j], true
 }
 
 // Write writes s as text.

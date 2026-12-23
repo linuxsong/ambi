@@ -38,11 +38,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -89,13 +93,97 @@ func moduleRoot() (dir, path string, err error) {
 
 // command runs a command and returns its standard output.
 func command(name string, args ...string) (string, error) {
+	return commandContext(context.Background(), name, args...)
+}
+
+// commandContext runs a command bound to ctx and returns its standard output.
+func commandContext(ctx context.Context, name string, args ...string) (string, error) {
 	var out, stderr bytes.Buffer
-	cmd := exec.Command(name, args...)
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdout, cmd.Stderr = &out, &stderr
 	if err := cmd.Run(); err != nil {
-		return out.String(), fmt.Errorf("%s %s: %v\n%s", name, strings.Join(args, " "), err, stderr.String())
+		return out.String(), fmt.Errorf("%s %s: %w\n%s", name, strings.Join(args, " "), err, stderr.String())
 	}
 	return out.String(), nil
+}
+
+func binarySuffix(goos string) string {
+	if goos == "windows" {
+		return ".exe"
+	}
+	return ""
+}
+
+// normalizePath converts both POSIX and Windows separators to "/" and cleans
+// the path without relying on the host OS separator.
+func normalizePath(p string) string {
+	p = strings.ReplaceAll(p, "\\", "/")
+	if strings.HasPrefix(p, "//") && !strings.HasPrefix(p, "///") {
+		return "//" + strings.TrimPrefix(path.Clean("/"+p[2:]), "/")
+	}
+	return path.Clean(p)
+}
+
+func rootPrefixes(root string) []string {
+	if root == "" {
+		return nil
+	}
+	var out []string
+	add := func(p string) {
+		n := normalizePath(p)
+		if n == "" || n == "." {
+			return
+		}
+		if !strings.HasSuffix(n, "/") {
+			n += "/"
+		}
+		if !slices.Contains(out, n) {
+			out = append(out, n)
+		}
+	}
+	add(root)
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		add(resolved)
+	}
+	return out
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func isWindowsDrivePrefix(s string) bool {
+	return len(s) >= 3 && isASCIILetter(s[0]) && s[1] == ':' && s[2] == '/'
+}
+
+func asciiLower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func matchRootPrefix(s, pref string) (string, bool) {
+	if strings.HasPrefix(s, pref) {
+		return s[len(pref):], true
+	}
+	// Fold only the ASCII drive letter; match the remaining bytes verbatim to avoid UTF-8 fold length drift.
+	if isWindowsDrivePrefix(pref) && isWindowsDrivePrefix(s) &&
+		asciiLower(s[0]) == asciiLower(pref[0]) &&
+		strings.HasPrefix(s[1:], pref[1:]) {
+		return s[len(pref):], true
+	}
+	return "", false
+}
+
+func stripRootPrefix(file string, prefixes []string) (string, bool) {
+	norm := normalizePath(file)
+	for _, pref := range prefixes {
+		if rel, ok := matchRootPrefix(norm, pref); ok {
+			return rel, true
+		}
+	}
+	return "", false
 }
 
 // environment describes the machine and the checkout for the summaries:

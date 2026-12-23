@@ -535,7 +535,7 @@ func TestStopRestWithDeadlineExpiredStillSendsSIGKILL(t *testing.T) {
 	killGroupOnCleanup(t, pidFile)
 	script := writeScript(t, dir, "ign-term.sh", `trap '' TERM
 echo $$ >`+pidFile+`
-sleep 60
+exec sleep 60
 `)
 	cmd := exec.Command(script)
 	setProcessGroup(cmd)

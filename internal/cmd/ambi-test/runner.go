@@ -2201,16 +2201,16 @@ func (g *processGroup) stopRestWithDeadline(p *os.Process, termGrace time.Durati
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if processGroupAlive(p) {
-		killProcessGroup(p)
-	}
-	for time.Now().Before(killDeadline) {
+	for {
 		if !processGroupAlive(p) {
-			break
+			return true
+		}
+		killProcessGroup(p)
+		if !time.Now().Before(killDeadline) {
+			return true
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	return true
 }
 
 // removeSessionContainers removes every container labelled with the run's

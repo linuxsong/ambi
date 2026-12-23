@@ -297,22 +297,6 @@ func pairRemainingClosures(before, after []closureStat, matchedBefore, matchedAf
 	usedBefore := slices.Clone(matchedBefore)
 	usedAfter := slices.Clone(matchedAfter)
 	greedyMatchSimilarClosures(before, after, usedBefore, usedAfter, pairOf)
-
-	remBeforeIdx := 0
-	for i := range after {
-		if usedAfter[i] {
-			continue
-		}
-		for remBeforeIdx < len(before) && usedBefore[remBeforeIdx] {
-			remBeforeIdx++
-		}
-		if remBeforeIdx >= len(before) {
-			break
-		}
-		pairOf[i] = remBeforeIdx
-		usedBefore[remBeforeIdx] = true
-		usedAfter[i] = true
-	}
 	return pairOf
 }
 

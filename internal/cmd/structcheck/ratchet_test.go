@@ -255,6 +255,61 @@ func hostWithClosures(a, b bool) {
 		}
 	})
 
+	t.Run("unrelated deep replacement closure fails as added", func(t *testing.T) {
+		base := `package p
+func host(alpha, beta, gamma bool) {
+	oldClosure := func() {
+		if alpha {
+			if beta {
+				if gamma {
+					if alpha {
+						if beta {
+							_ = gamma
+						}
+					}
+				}
+			}
+		}
+	}
+	_ = oldClosure
+}
+`
+		repo := newTempRepo(t, map[string]string{"p/closures.go": base})
+
+		// A slightly modified deep closure keeps high token similarity and passes via ratchet.
+		modified := strings.Replace(base, "_ = gamma", "_ = alpha", 1)
+		repo.writeFile("p/closures.go", modified)
+		code, stdout, _ := repo.runCLI("--base", "main")
+		if code != 0 || !strings.Contains(stdout, "MODIFIED") || !strings.Contains(stdout, "PASS (ratchet:") {
+			t.Fatalf("slightly modified deep closure should pass via MODIFIED ratchet: code=%d stdout=\n%s", code, stdout)
+		}
+
+		// Replacing it with a disjoint 0-similarity deep closure must fail as ADDED.
+		replaced := `package p
+func host(alpha, beta, gamma bool) {
+	newClosure := func(px, py, pz, pw, pq int) {
+		for k1 := range px {
+			for k2 := range py {
+				for k3 := range pz {
+					for k4 := range pw {
+						for k5 := range pq {
+							println(k1, k2, k3, k4, k5)
+						}
+					}
+				}
+			}
+		}
+	}
+	newClosure(1, 2, 3, 4, 5)
+}
+`
+		repo.writeFile("p/closures.go", replaced)
+		code, stdout, _ = repo.runCLI("--base", "main")
+		if code != 1 || !strings.Contains(stdout, "ADDED") || !strings.Contains(stdout, "FAIL (") {
+			t.Fatalf("unrelated replacement closure should fail as ADDED: code=%d stdout=\n%s", code, stdout)
+		}
+	})
+
 	t.Run("test files and generated files are skipped", func(t *testing.T) {
 		repo := newTempRepo(t, map[string]string{"p/base.go": "package p\n"})
 		repo.writeFile("p/deep_test.go", strings.Replace(sixLayerFunc, "package p", "package p\nimport \"testing\"\nfunc TestX(t *testing.T) {}", 1))

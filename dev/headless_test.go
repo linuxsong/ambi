@@ -2,6 +2,7 @@ package dev_test
 
 import (
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -97,7 +98,7 @@ func checkExportedDecls(t *testing.T, fset *token.FileSet, fileName string, file
 						continue
 					}
 					checkFieldList(t, fset, fileName, s.Name.Name, s.TypeParams, banned, false)
-					checkExportedTypeExpr(t, fset, fileName, s.Name.Name, s.Type, banned)
+					checkExportedTypeExpr(t, fset, fileName, s.Name.Name, s.Type, banned, true)
 				case *ast.ValueSpec:
 					hasExported := false
 					for _, n := range s.Names {
@@ -119,11 +120,11 @@ func checkExportedDecls(t *testing.T, fset *token.FileSet, fileName string, file
 	}
 }
 
-func checkExportedTypeExpr(t *testing.T, fset *token.FileSet, fileName, sym string, expr ast.Expr, banned map[string]string) {
+func checkExportedTypeExpr(t *testing.T, fset *token.FileSet, fileName, sym string, expr ast.Expr, banned map[string]string, allowUnexportedStructFields bool) {
 	t.Helper()
 	switch x := expr.(type) {
 	case *ast.StructType:
-		checkFieldList(t, fset, fileName, sym, x.Fields, banned, true)
+		checkFieldList(t, fset, fileName, sym, x.Fields, banned, allowUnexportedStructFields)
 	case *ast.InterfaceType:
 		checkFieldList(t, fset, fileName, sym, x.Methods, banned, false)
 	default:
@@ -140,7 +141,7 @@ func checkFieldList(t *testing.T, fset *token.FileSet, fileName, sym string, fl 
 		if exportedOnly && !fieldIsExported(f) {
 			continue
 		}
-		checkExportedTypeExpr(t, fset, fileName, sym, f.Type, banned)
+		checkExportedTypeExpr(t, fset, fileName, sym, f.Type, banned, false)
 	}
 }
 
@@ -255,18 +256,33 @@ func TestHeadlessLifecycleOptionsAndGuards(t *testing.T) {
 	}
 	hOpts.EnableManualClock()
 
-	// Exercise LayoutDirectionLeftToRight and default (Automatic / out-of-range).
-	for _, dir := range []core.LayoutDirection{
-		core.LayoutDirectionAutomatic,
-		core.LayoutDirectionLeftToRight,
-		core.LayoutDirection(255),
+	// Exercise RTL, LTR, Automatic, and out-of-range directions end-to-end.
+	for _, tc := range []struct {
+		input      core.LayoutDirection
+		wantDir    core.LayoutDirection
+		wantBorder [4]float32
+	}{
+		{core.LayoutDirectionRightToLeft, core.LayoutDirectionRightToLeft, [4]float32{0, 6, 0, 0}},
+		{core.LayoutDirectionLeftToRight, core.LayoutDirectionLeftToRight, [4]float32{0, 0, 0, 6}},
+		{core.LayoutDirectionAutomatic, core.LayoutDirectionLeftToRight, [4]float32{0, 0, 0, 6}},
+		{core.LayoutDirection(255), core.LayoutDirectionLeftToRight, [4]float32{0, 0, 0, 6}},
 	} {
-		hd := dev.NewHeadless(core.Div().ID("r"), dev.WithDirection(dir))
-		if _, err := dev.Inspect(hd, "r"); err != nil {
-			hd.Close()
-			t.Fatalf("direction %d Inspect(r): %v", dir, err)
-		}
+		var gotDir core.LayoutDirection
+		hd := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			gotDir = cx.LayoutDirection()
+			return core.Div().ID("r").Style(core.NewStyle().BorderStartWidth(6).Build())
+		}), dev.WithDirection(tc.input))
+		rInfo, err := dev.Inspect(hd, "r")
 		hd.Close()
+		if err != nil {
+			t.Fatalf("direction %d Inspect(r): %v", tc.input, err)
+		}
+		if gotDir != tc.wantDir {
+			t.Fatalf("direction %d resolved cx.LayoutDirection() = %v, want %v", tc.input, gotDir, tc.wantDir)
+		}
+		if rInfo.Style.BorderWidths != tc.wantBorder {
+			t.Fatalf("direction %d BorderWidths = %v, want %v", tc.input, rInfo.Style.BorderWidths, tc.wantBorder)
+		}
 	}
 
 	// Run(nil) drains dirty state and renders just like Frame().
@@ -287,14 +303,14 @@ func TestHeadlessLifecycleOptionsAndGuards(t *testing.T) {
 	}
 
 	// NewHeadlessApp: panics on nil and closed app; Close() leaves external app alive.
-	expectPanic(t, func() {
+	expectPanicContaining(t, "non-nil", func() {
 		dev.NewHeadlessApp(nil)
 	})
 	owned := dev.NewHeadless(core.Text("owned"))
 	closedApp := owned.App()
 	owned.Close()
 	owned.Close() // idempotent
-	expectPanic(t, func() {
+	expectPanicContaining(t, "closed", func() {
 		dev.NewHeadlessApp(closedApp)
 	})
 
@@ -372,6 +388,19 @@ func TestNilZeroAndClosedHeadlessGuards(t *testing.T) {
 	if len(postCloseErrs) != len(preCloseErrs) {
 		t.Fatalf("post-close Errors len = %d, want %d", len(postCloseErrs), len(preCloseErrs))
 	}
+	for i := range preCloseErrs {
+		if postCloseErrs[i].Error() != preCloseErrs[i].Error() {
+			t.Fatalf("post-close Errors[%d] = %q, want %q", i, postCloseErrs[i].Error(), preCloseErrs[i].Error())
+		}
+	}
+	closedCalled := false
+	h.Run(func(*core.App) { closedCalled = true })
+	if closedCalled {
+		t.Fatal("Run must not invoke callback on closed handle")
+	}
+	h.Frame()
+	h.Resize(100, 100, 1)
+	h.EnableManualClock()
 	if _, err := dev.Inspect(h, "dup"); err == nil {
 		t.Fatal("Inspect on closed handle must return error")
 	}
@@ -430,8 +459,8 @@ func TestInspectFiveDimensionsAndPathRoundTrip(t *testing.T) {
 			core.Text("anon-text"),
 		).ID("anon-host").ScopeID("anon-host").Style(core.NewStyle().Column().Build()),
 		core.Div(
-			core.Div().ID("clip-child").Style(core.NewStyle().Width(120).Height(90).Build()),
-		).ID("styled").Style(core.NewStyle().
+			core.Div().ID("clip-child").Style(core.NewStyle().Width(120).Height(90).Shrink(0).Build()),
+		).ID("styled").Key("styled-key").Style(core.NewStyle().
 			Row().
 			Width(80).
 			Height(60).
@@ -461,6 +490,7 @@ func TestInspectFiveDimensionsAndPathRoundTrip(t *testing.T) {
 		core.Div().ID("grabbing-box").Style(core.NewStyle().Cursor(core.CursorGrabbing).Build()),
 		core.Div().ID("default-box").Style(core.NewStyle().Cursor(core.CursorDefault).Build()),
 		core.Text("hello\nworld").ID("label").Private().Style(core.NewStyle().FontSize(14).Build()),
+		core.Text("very long truncating headline text").ID("trunc").Style(core.NewStyle().Width(24).MaxLines(1).Truncate().Build()),
 		core.Each([]rowItem{{key: "x/y%z", text: "each-row"}}, func(r rowItem) string { return r.key }, func(_ *core.Cx, _ int, r rowItem) core.Element {
 			return core.Text(r.text).ID("each-leaf")
 		}),
@@ -484,6 +514,12 @@ func TestInspectFiveDimensionsAndPathRoundTrip(t *testing.T) {
 	if styledByPath.NodeID != styled.NodeID || styledByPath.Bounds != styled.Bounds {
 		t.Fatalf("round-trip mismatch: byID=%+v byPath=%+v", styled, styledByPath)
 	}
+	if styled.NodeID == 0 || styled.ExplicitID != "styled" || styled.Key != "styled-key" || styled.Hidden || styled.Disabled {
+		t.Fatalf("unexpected styled identity/flags: %+v", styled)
+	}
+	if styled.Bounds.Width != 80 || styled.Bounds.Height < 60 {
+		t.Fatalf("unexpected styled bounds: %+v", styled.Bounds)
+	}
 	if styled.Role != core.RoleGroup || styled.ChildCount != 1 {
 		t.Fatalf("styled role/children = %q/%d, want group/1", styled.Role, styled.ChildCount)
 	}
@@ -502,6 +538,12 @@ func TestInspectFiveDimensionsAndPathRoundTrip(t *testing.T) {
 		!approx(styled.Style.Background.A, 1) {
 		t.Fatalf("unexpected Background: %+v", styled.Style.Background)
 	}
+	if !approx(styled.Style.BorderColor.R, float32(0x88)/255) ||
+		!approx(styled.Style.BorderColor.G, float32(0xaa)/255) ||
+		!approx(styled.Style.BorderColor.B, 0) ||
+		!approx(styled.Style.BorderColor.A, 1) {
+		t.Fatalf("unexpected BorderColor: %+v", styled.Style.BorderColor)
+	}
 	if !approx(styled.Style.Opacity, 0.5) || !approx(styled.Style.EffectiveOpacity, 0.5) {
 		t.Fatalf("unexpected Opacity=%v EffectiveOpacity=%v", styled.Style.Opacity, styled.Style.EffectiveOpacity)
 	}
@@ -515,13 +557,29 @@ func TestInspectFiveDimensionsAndPathRoundTrip(t *testing.T) {
 		t.Fatalf("elevation/cursor = %v/%v", styled.Style.Elevation, styled.Style.Cursor)
 	}
 
-	// Clipped child VisibleRect is narrower than Bounds.
+	// Clipped child overflows parent padding box and inherits effective opacity.
 	clipChild, err := dev.Inspect(h, "clip-child")
 	if err != nil {
 		t.Fatalf("Inspect(clip-child): %v", err)
 	}
-	if clipChild.VisibleRect.Width > styled.Bounds.Width || clipChild.VisibleRect.Height > styled.Bounds.Height {
-		t.Fatalf("clip-child visible rect %+v exceeds parent clip %+v", clipChild.VisibleRect, clipChild.ClipRect)
+	if clipChild.NodeID == 0 || clipChild.Bounds.Width != 120 || clipChild.Bounds.Height != 90 {
+		t.Fatalf("unexpected clip-child identity/bounds: %+v", clipChild)
+	}
+	wantClip := core.Rect{
+		X:      styled.Bounds.X + 4,
+		Y:      styled.Bounds.Y + 1,
+		Width:  styled.Bounds.Width - 6,
+		Height: styled.Bounds.Height - 4,
+	}
+	if clipChild.ClipRect != wantClip {
+		t.Fatalf("clip-child ClipRect = %+v, want %+v", clipChild.ClipRect, wantClip)
+	}
+	wantVisible := clipChild.Bounds.Intersect(clipChild.ClipRect)
+	if clipChild.VisibleRect != wantVisible || clipChild.VisibleRect.Width <= 0 || clipChild.VisibleRect.Height <= 0 || clipChild.VisibleRect.Width >= clipChild.Bounds.Width {
+		t.Fatalf("clip-child VisibleRect = %+v, want clipped %+v (bounds=%+v)", clipChild.VisibleRect, wantVisible, clipChild.Bounds)
+	}
+	if !approx(clipChild.Style.Opacity, 1) || !approx(clipChild.Style.EffectiveOpacity, 0.5) {
+		t.Fatalf("clip-child opacity=%v effective=%v, want 1 / 0.5", clipChild.Style.Opacity, clipChild.Style.EffectiveOpacity)
 	}
 
 	// Enum mapping coverage across Overflow, Direction, Elevation, Cursor.
@@ -589,6 +647,17 @@ func TestInspectFiveDimensionsAndPathRoundTrip(t *testing.T) {
 	if label.Text.FontSize != 14 {
 		t.Fatalf("label FontSize = %v, want 14", label.Text.FontSize)
 	}
+	if label.Text.LineHeight <= 0 || label.Text.Truncated {
+		t.Fatalf("label LineHeight=%v Truncated=%v, want >0 / false", label.Text.LineHeight, label.Text.Truncated)
+	}
+
+	trunc, err := dev.Inspect(h, "trunc")
+	if err != nil {
+		t.Fatalf("Inspect(trunc): %v", err)
+	}
+	if trunc.Text == nil || !trunc.Text.Truncated || trunc.Text.LineHeight <= 0 || trunc.Text.Lines != 1 {
+		t.Fatalf("trunc text = %+v, want truncated single line with LineHeight>0", trunc.Text)
+	}
 
 	// Escaped '/' and '%' keys in Each and EachList round-trip cleanly.
 	eachInfo, err := dev.Inspect(h, "each-leaf")
@@ -630,14 +699,14 @@ func TestDuplicateIDStrictAndAllowModes(t *testing.T) {
 	if len(hStrict.Errors()) == 0 {
 		t.Fatal("strict mode must record duplicate ID error")
 	}
-	if _, err := dev.Inspect(hStrict, "dup"); err == nil {
-		t.Fatal("strict mode Inspect(dup) must return ambiguity error")
+	if _, err := dev.Inspect(hStrict, "dup"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("strict mode Inspect(dup) err = %v, want ambiguous error", err)
 	}
 
 	// Hidden node and keyed Each row template IDs do not trigger false duplicates.
 	hClean := dev.NewHeadless(core.Div(
-		core.Div().ID("only-one"),
-		core.Div().ID("only-one").Style(core.NewStyle().Hidden(true).Build()),
+		core.Text("shown").ID("only-one"),
+		core.Text("concealed").ID("only-one").Style(core.NewStyle().Hidden(true).Build()),
 		core.Each([]string{"r1", "r2"}, func(s string) string { return s }, func(_ *core.Cx, _ int, s string) core.Element {
 			return core.Text(s).ID("row-label")
 		}),
@@ -646,8 +715,9 @@ func TestDuplicateIDStrictAndAllowModes(t *testing.T) {
 	if errs := hClean.Errors(); len(errs) != 0 {
 		t.Fatalf("hidden/keyed IDs must not report duplicates, got: %v", errs)
 	}
-	if _, err := dev.Inspect(hClean, "only-one"); err != nil {
-		t.Fatalf("Inspect(only-one) failed: %v", err)
+	onlyInfo, err := dev.Inspect(hClean, "only-one")
+	if err != nil || onlyInfo.Hidden || onlyInfo.Text == nil || onlyInfo.Text.Content != "shown" {
+		t.Fatalf("Inspect(only-one) = %+v text=%+v, err = %v", onlyInfo, onlyInfo.Text, err)
 	}
 	if _, err := dev.InspectPath(hClean, "r1/row-label"); err != nil {
 		t.Fatalf("InspectPath(r1/row-label) failed: %v", err)
@@ -758,6 +828,10 @@ func TestCountersVerifyIncrementalAndDynamicOracle(t *testing.T) {
 		useDark.Set(true)
 		items.Splice(1, 0, "mid")
 	})
+	compInfo, err := dev.Inspect(h, "comp-text")
+	if err != nil || compInfo.Text == nil || compInfo.Text.Content != "p:env-1:1" {
+		t.Fatalf("MountWith dynamic update inspect = %+v text=%+v, err = %v", compInfo, compInfo.Text, err)
+	}
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental after dynamic update (enabled): %v", err)
 	}
@@ -775,14 +849,32 @@ func TestCountersVerifyIncrementalAndDynamicOracle(t *testing.T) {
 		t.Fatalf("VerifyIncremental after Frame(): %v", err)
 	}
 
-	// Explicit VerifyIncremental also works when WithVerifyIncremental(false).
+	// Explicit VerifyIncremental still executes the read-only oracle when WithVerifyIncremental(false).
 	s := core.NewState(10)
+	seenRO := 0
 	hOff := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+		if core.IsVerifyReadOnly(cx) {
+			seenRO++
+		}
 		return core.Text(strconv.Itoa(s.Get(cx))).ID("v")
 	}), dev.WithVerifyIncremental(false))
 	defer hOff.Close()
+	if seenRO != 0 {
+		t.Fatalf("expected auto oracle disabled on initial frame, seenRO = %d", seenRO)
+	}
+	s.Set(11)
+	if err := hOff.VerifyIncremental(); err == nil || seenRO != 0 {
+		t.Fatalf("dirty VerifyIncremental err=%v seenRO=%d, want non-nil err and seenRO=0", err, seenRO)
+	}
+	hOff.Frame()
+	if seenRO != 0 {
+		t.Fatalf("expected auto oracle disabled on Frame(), seenRO = %d", seenRO)
+	}
 	if err := hOff.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental with option disabled: %v", err)
+	}
+	if seenRO == 0 {
+		t.Fatal("explicit VerifyIncremental must actually run the read-only oracle pass")
 	}
 }
 
@@ -933,7 +1025,7 @@ func TestErrorBoundaryCrossPackage(t *testing.T) {
 	}
 
 	// 2. Without an enclosing ErrorBoundary, panics propagate natively.
-	expectPanic(t, func() {
+	expectPanicContaining(t, "unbounded-panic", func() {
 		dev.NewHeadless(core.Func(func(*core.Cx) core.Element {
 			panic("unbounded-panic")
 		}))
@@ -944,11 +1036,15 @@ func approx(a, b float32) bool {
 	return float32(math.Abs(float64(a-b))) < 0.002
 }
 
-func expectPanic(t *testing.T, fn func()) {
+func expectPanicContaining(t *testing.T, wantSub string, fn func()) {
 	t.Helper()
 	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("expected panic, got none")
+		r := recover()
+		if r == nil {
+			t.Fatalf("expected panic containing %q, got none", wantSub)
+		}
+		if got := fmt.Sprint(r); !strings.Contains(got, wantSub) {
+			t.Fatalf("panic %q does not contain %q", got, wantSub)
 		}
 	}()
 	fn()

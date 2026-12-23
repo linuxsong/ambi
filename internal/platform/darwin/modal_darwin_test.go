@@ -775,10 +775,11 @@ func TestDetachedSheetVisibilityABAPermutations(t *testing.T) {
 		}
 		endingSheet.hidden = false
 		endingSheet.phase = phaseIdle
-		endingSheet.savedPlacement = ""
+		endingSheet.placement = macSavedPlacement{}
+		endingSheet.hasPlacement = false
 		endingSheet.refreshPlacement()
-		if endingSheet.savedPlacement != "" {
-			t.Error("refreshPlacement mutated savedPlacement on ending sheet")
+		if endingSheet.hasPlacement {
+			t.Error("refreshPlacement mutated placement on ending sheet")
 		}
 		if endingSheet.canMaximize() || endingSheet.canFullScreen() || endingSheet.shouldZoom(nsRect{}) {
 			t.Error("ending sheet allowed maximize/fullscreen/zoom")

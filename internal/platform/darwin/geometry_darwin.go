@@ -53,7 +53,7 @@ func (w *window) applySizeLimitsOnScreen(screenIdx int) {
 		if screenIdx < 0 {
 			winScreen = send(w.nsWindow, "screen")
 		}
-		displays, _, curIdx := queryMacDisplays(winScreen)
+		displays, _, curIdx := w.displaysForScreen(winScreen)
 		idx := screenIdx
 		if idx < 0 || idx >= len(displays) {
 			idx = curIdx
@@ -366,10 +366,40 @@ func (w *window) SetFullScreen(fullScreen bool) {
 // Placement implements platform.GeometryWindow.
 func (w *window) Placement() string {
 	assertMain("Window.Placement")
-	if w.panel != nil {
+	if w.panel != nil || !w.hasPlacement {
 		return ""
 	}
-	return w.savedPlacement
+	return encodeMacPlacement(w.placement)
+}
+
+type displaySnapshot struct {
+	valid    bool
+	primaryH float64
+	displays []platform.DisplayInfo
+	byCGID   map[uint32]int
+}
+
+func macScreenNumber(s objc.ID) (uint32, bool) {
+	if s == 0 {
+		return 0, false
+	}
+	desc := send(s, "deviceDescription")
+	if desc == 0 {
+		return 0, false
+	}
+	key := nsKeyScreenNumber
+	if key == 0 {
+		key = nsString("NSScreenNumber")
+	}
+	num := send(desc, "objectForKey:", key)
+	if num == 0 {
+		return 0, false
+	}
+	cgID := uint32(send(num, "unsignedIntValue"))
+	if cgID == 0 {
+		return 0, false
+	}
+	return cgID, true
 }
 
 func macScreenUUID(displayID uint32) string {
@@ -391,21 +421,14 @@ func macScreenUUID(displayID uint32) string {
 }
 
 func macScreenDisplayID(s objc.ID) string {
-	if s == 0 {
+	cgID, ok := macScreenNumber(s)
+	if !ok {
 		return ""
 	}
-	desc := send(s, "deviceDescription")
-	if desc == 0 {
-		return ""
-	}
-	num := send(desc, "objectForKey:", nsString("NSScreenNumber"))
-	if num == 0 {
-		return ""
-	}
-	return macScreenUUID(uint32(send(num, "unsignedIntValue")))
+	return macScreenUUID(cgID)
 }
 
-func macDisplayInfoFromScreen(s objc.ID, primaryH float64, primary bool) platform.DisplayInfo {
+func macDisplayInfoFromScreen(s objc.ID, id string, primaryH float64, primary bool) platform.DisplayInfo {
 	bounds := appKitRectToTopLeft(msgRect(s, sel("frame")), primaryH)
 	work := appKitRectToTopLeft(msgRect(s, sel("visibleFrame")), primaryH)
 	scale := float32(msgF64(s, sel("backingScaleFactor")))
@@ -421,7 +444,7 @@ func macDisplayInfoFromScreen(s objc.ID, primaryH float64, primary bool) platfor
 	// AppKit exposes headroom rather than a stable HDR-enabled mode toggle,
 	// so HDR stays conservatively false.
 	return platform.DisplayInfo{
-		ID:            macScreenDisplayID(s),
+		ID:            id,
 		Name:          goString(send(s, "localizedName")),
 		Primary:       primary,
 		Bounds:        bounds,
@@ -446,8 +469,20 @@ func displayIndexByID(displays []platform.DisplayInfo, id string) int {
 	return -1
 }
 
-func queryMacDisplays(matchScreen objc.ID) (displays []platform.DisplayInfo, primaryH float64, matchedIdx int) {
-	var matchedID string
+func buildDisplayCGIDIndex(displays []platform.DisplayInfo, idToCGID map[string]uint32) map[uint32]int {
+	if len(displays) == 0 || len(idToCGID) == 0 {
+		return nil
+	}
+	byCGID := make(map[uint32]int, len(displays))
+	for i, d := range displays {
+		if cgID, ok := idToCGID[d.ID]; ok && cgID != 0 {
+			byCGID[cgID] = i
+		}
+	}
+	return byCGID
+}
+
+func enumerateMacDisplays() (displays []platform.DisplayInfo, primaryH float64, byCGID map[uint32]int) {
 	withPool(func() {
 		nsScreens := send(class("NSScreen"), "screens")
 		count := int(send(nsScreens, "count"))
@@ -460,53 +495,50 @@ func queryMacDisplays(matchScreen objc.ID) (displays []platform.DisplayInfo, pri
 			return
 		}
 		raw := make([]platform.DisplayInfo, 0, count)
+		idToCGID := make(map[string]uint32, count)
 		for i := 0; i < count; i++ {
 			s := send(nsScreens, "objectAtIndex:", uint64(i))
-			info := macDisplayInfoFromScreen(s, primaryH, i == 0)
-			if s == matchScreen && matchScreen != 0 {
-				matchedID = info.ID
+			cgID, ok := macScreenNumber(s)
+			var id string
+			if ok {
+				id = macScreenUUID(cgID)
+				if _, exists := idToCGID[id]; !exists {
+					idToCGID[id] = cgID
+				}
 			}
-			raw = append(raw, info)
+			raw = append(raw, macDisplayInfoFromScreen(s, id, primaryH, i == 0))
 		}
 		displays = platform.NormalizeDisplays(raw)
+		// Build the CGDirectDisplayID index only after NormalizeDisplays finalizes order and filtering.
+		byCGID = buildDisplayCGIDIndex(displays, idToCGID)
 	})
-	return displays, primaryH, displayIndexByID(displays, matchedID)
+	if len(displays) == 0 || primaryH <= 0 {
+		return nil, 0, nil
+	}
+	return displays, primaryH, byCGID
 }
 
-func (w *window) hasRegularNSWindow() bool {
-	return !w.closed && w.panel == nil && w.nsWindow != 0
-}
-
-// Displays implements platform.DisplayManager using NSScreen.
-func (a *app) Displays() []platform.DisplayInfo {
-	assertMain("Displays")
-	displays, _, _ := queryMacDisplays(0)
-	return displays
-}
-
-// WatchDisplays implements platform.DisplayManager. Passing nil stops observing
-// NSApplicationDidChangeScreenParametersNotification and is idempotent.
-func (a *app) WatchDisplays(changed func()) {
-	assertMain("WatchDisplays")
-	a.displaysChanged = changed
-	if changed == nil {
-		if !a.observingDisplays {
-			return
-		}
-		a.observingDisplays = false
+func queryMacDisplays(matchScreen objc.ID) (displays []platform.DisplayInfo, primaryH float64, matchedIdx int) {
+	var byCGID map[uint32]int
+	displays, primaryH, byCGID = enumerateMacDisplays()
+	matchedIdx = -1
+	if matchScreen != 0 {
 		withPool(func() {
-			nc := send(class("NSNotificationCenter"), "defaultCenter")
-			if nc != 0 {
-				send(nc, "removeObserver:name:object:", a.delegate,
-					nsString("NSApplicationDidChangeScreenParametersNotification"), objc.ID(0))
+			if cgID, ok := macScreenNumber(matchScreen); ok {
+				if idx, hit := byCGID[cgID]; hit {
+					matchedIdx = idx
+				}
 			}
 		})
+	}
+	return displays, primaryH, matchedIdx
+}
+
+func (a *app) observeDisplayChanges() {
+	if a.screenObserverActive {
 		return
 	}
-	if a.observingDisplays {
-		return
-	}
-	a.observingDisplays = true
+	a.screenObserverActive = true
 	withPool(func() {
 		nc := send(class("NSNotificationCenter"), "defaultCenter")
 		if nc != 0 {
@@ -516,7 +548,128 @@ func (a *app) WatchDisplays(changed func()) {
 	})
 }
 
+func (a *app) invalidateDisplayCache() {
+	if a == nil {
+		return
+	}
+	a.displayCache = displaySnapshot{}
+}
+
+func (a *app) refreshDisplayCache() bool {
+	if a == nil {
+		return false
+	}
+	fn := a.enumerateDisplays
+	if fn == nil {
+		fn = enumerateMacDisplays
+	}
+	displays, primaryH, byCGID := fn()
+	if len(displays) == 0 || primaryH <= 0 {
+		a.invalidateDisplayCache()
+		return false
+	}
+	a.displayCache = displaySnapshot{
+		valid:    true,
+		primaryH: primaryH,
+		displays: displays,
+		byCGID:   byCGID,
+	}
+	return true
+}
+
+func (a *app) cachedDisplaysForCGID(cgID uint32) (displays []platform.DisplayInfo, primaryH float64, idx int) {
+	if a == nil {
+		return nil, 0, -1
+	}
+	refreshed := false
+	if !a.displayCache.valid {
+		refreshed = true
+		if !a.refreshDisplayCache() {
+			return nil, 0, -1
+		}
+	}
+	if cgID == 0 {
+		return a.displayCache.displays, a.displayCache.primaryH, -1
+	}
+	if hitIdx, hit := a.displayCache.byCGID[cgID]; hit {
+		return a.displayCache.displays, a.displayCache.primaryH, hitIdx
+	}
+	if !refreshed && a.refreshDisplayCache() {
+		if hitIdx, hit := a.displayCache.byCGID[cgID]; hit {
+			return a.displayCache.displays, a.displayCache.primaryH, hitIdx
+		}
+		return a.displayCache.displays, a.displayCache.primaryH, -1
+	}
+	if !a.displayCache.valid {
+		return nil, 0, -1
+	}
+	return a.displayCache.displays, a.displayCache.primaryH, -1
+}
+
+func (a *app) cachedDisplayIDForCGID(cgID uint32) string {
+	if cgID == 0 {
+		return ""
+	}
+	displays, _, idx := a.cachedDisplaysForCGID(cgID)
+	if idx >= 0 && idx < len(displays) {
+		return displays[idx].ID
+	}
+	return macScreenUUID(cgID)
+}
+
+func (w *window) displaysForScreen(screen objc.ID) (displays []platform.DisplayInfo, primaryH float64, idx int) {
+	if w.app == nil {
+		return queryMacDisplays(screen)
+	}
+	var cgID uint32
+	if screen != 0 {
+		withPool(func() {
+			cgID, _ = macScreenNumber(screen)
+		})
+	}
+	return w.app.cachedDisplaysForCGID(cgID)
+}
+
+func (w *window) displayIDForScreen(screen objc.ID) string {
+	if screen == 0 {
+		return ""
+	}
+	var cgID uint32
+	var ok bool
+	withPool(func() {
+		cgID, ok = macScreenNumber(screen)
+	})
+	if !ok {
+		return ""
+	}
+	if w.app == nil {
+		return macScreenUUID(cgID)
+	}
+	return w.app.cachedDisplayIDForCGID(cgID)
+}
+
+func (w *window) hasRegularNSWindow() bool {
+	return !w.closed && w.panel == nil && w.nsWindow != 0
+}
+
+// Displays implements platform.DisplayManager using NSScreen.
+func (a *app) Displays() []platform.DisplayInfo {
+	assertMain("Displays")
+	if !a.refreshDisplayCache() {
+		return nil
+	}
+	return slices.Clone(a.displayCache.displays)
+}
+
+// WatchDisplays implements platform.DisplayManager. Passing nil clears the
+// callback while keeping the process-wide screen-parameter observer active.
+func (a *app) WatchDisplays(changed func()) {
+	assertMain("WatchDisplays")
+	a.displaysChanged = changed
+}
+
 func (a *app) handleScreenParametersChanged() {
+	a.invalidateDisplayCache()
 	if a.shuttingDown {
 		return
 	}
@@ -549,19 +702,19 @@ func (w *window) resolveCurrentDisplayID() string {
 	if !w.hasRegularNSWindow() {
 		return ""
 	}
-	var id string
+	var s objc.ID
 	withPool(func() {
-		if s := send(w.nsWindow, "screen"); s != 0 {
-			id = macScreenDisplayID(s)
-		}
+		s = send(w.nsWindow, "screen")
 	})
-	if id != "" {
-		return id
+	if s != 0 {
+		if id := w.displayIDForScreen(s); id != "" {
+			return id
+		}
 	}
 	if w.lastDisplayID == "" || (!w.hidden && !sendBool(w.nsWindow, "isMiniaturized")) {
 		return ""
 	}
-	displays, _, _ := queryMacDisplays(0)
+	displays, _, _ := w.displaysForScreen(0)
 	if displayIndexByID(displays, w.lastDisplayID) >= 0 {
 		return w.lastDisplayID
 	}
@@ -650,7 +803,7 @@ func (w *window) applyRestorePlacementBeforeShow(placementStr string, keepExisti
 	if w.closed || w.panel != nil || w.nsWindow == 0 {
 		return
 	}
-	displays, primaryH, _ := queryMacDisplays(0)
+	displays, primaryH, _ := w.displaysForScreen(0)
 	insets := w.frameInsets()
 	clamped := macResolveRestorePlacement(
 		placementStr,
@@ -729,13 +882,14 @@ func (w *window) refreshPlacement() {
 	if fromLiveNormal {
 		winScreen = send(w.nsWindow, "screen")
 	}
-	displays, primaryH, idx := queryMacDisplays(winScreen)
+	displays, primaryH, idx := w.displaysForScreen(winScreen)
 	if len(displays) == 0 || primaryH <= 0 {
 		return
 	}
 	outer := appKitRectToTopLeft(normFrame, primaryH)
-	if encoded := macResolveRefreshPlacement(outer, fromLiveNormal, w.savedPlacement, idx, displays); encoded != "" {
-		w.savedPlacement = encoded
+	if next, ok := macResolveRefreshPlacementValue(outer, fromLiveNormal, w.placement, w.hasPlacement, idx, displays); ok {
+		w.placement = next
+		w.hasPlacement = true
 	}
 }
 

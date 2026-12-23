@@ -376,12 +376,38 @@ func TestMacPlacementCodecAndClamp(t *testing.T) {
 		); gotKeep != savedExt {
 			t.Fatalf("maximized/fullscreen unplugged refresh = %q, want preserved %q", gotKeep, savedExt)
 		}
-		// Non-normal refresh with empty previous placement and no intersection drops instead of picking primary.
+		// Non-intersecting non-normal refresh with empty previous placement drops instead of picking primary.
 		if gotDrop := macResolveRefreshPlacement(
 			platform.Rect{X: 3000, Y: 50, W: 600, H: 428},
 			false, "", -1, []platform.DisplayInfo{retina},
 		); gotDrop != "" {
 			t.Fatalf("non-intersecting non-normal empty prev = %q, want empty", gotDrop)
+		}
+		// macResolveRefreshPlacementValue validates next and rejects invalid values without allocation.
+		prevVal, okPrev := decodeMacPlacement(savedExt)
+		if !okPrev {
+			t.Fatalf("decodeMacPlacement(savedExt) failed")
+		}
+		nanRect := platform.Rect{X: float32(math.NaN()), Y: 50, W: 600, H: 428}
+		if _, ok := macResolveRefreshPlacementValue(nanRect, true, prevVal, true, 0, displays); ok {
+			t.Fatal("expected NaN outer rect to be rejected")
+		}
+		zeroSizeRect := platform.Rect{X: 10, Y: 20, W: 0, H: 400}
+		if _, ok := macResolveRefreshPlacementValue(zeroSizeRect, true, prevVal, true, 0, displays); ok {
+			t.Fatal("expected zero width outer rect to be rejected")
+		}
+		badDisplays := []platform.DisplayInfo{{ID: "bad", Bounds: platform.Rect{X: 0, Y: 0, W: -10, H: 100}}}
+		if _, ok := macResolveRefreshPlacementValue(platform.Rect{X: 10, Y: 20, W: 300, H: 200}, true, prevVal, true, 0, badDisplays); ok {
+			t.Fatal("expected invalid display bounds to be rejected")
+		}
+		if kept, ok := macResolveRefreshPlacementValue(nanRect, false, prevVal, true, -1, displays); !ok || kept != prevVal {
+			t.Fatalf("expected valid prev to be preserved on non-normal refresh: got (%+v, %v)", kept, ok)
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			_, _ = macResolveRefreshPlacementValue(platform.Rect{X: 10, Y: 20, W: 300, H: 200}, true, prevVal, true, 0, displays)
+		})
+		if allocs != 0 {
+			t.Fatalf("macResolveRefreshPlacementValue allocated %.2f times per run, want 0", allocs)
 		}
 
 		// Tiny work area leaving < 1 logical point content drops HasPosition.

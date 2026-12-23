@@ -103,6 +103,7 @@ var (
 	nsAccessibilityAnnouncementRequestedNotification objc.ID // NSString*
 	nsAccessibilityAnnouncementKey                   objc.ID // NSString*
 	nsAccessibilityPriorityKey                       objc.ID // NSString*
+	nsKeyScreenNumber                                objc.ID // retained NSString* "NSScreenNumber"
 
 	hasUTType bool
 )
@@ -324,6 +325,9 @@ func doLoadRuntime() error {
 		return err
 	}
 	nsAccessibilityPriorityKey = objc.ID(p)
+	withPool(func() {
+		nsKeyScreenNumber = send(nsString("NSScreenNumber"), "retain")
+	})
 	return nil
 }
 

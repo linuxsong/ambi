@@ -59,9 +59,10 @@ type window struct {
 	liveResizeStart           optionalRect        // frame recorded on windowWillStartLiveResize while live-resizing
 	pendingAction             pendingWindowAction // initial show target, queued transition request, or pending Hide
 	reportedState             platform.WindowState
-	pendingPlacement          string // validated opaque placement awaiting first show when created Hidden
-	savedPlacement            string // latest normal-state opaque placement (empty until first shown)
-	lastDisplayID             string // latest canonical display ID reported for this window
+	pendingPlacement          string            // validated opaque placement awaiting first show when created Hidden
+	placement                 macSavedPlacement // latest validated normal-state placement
+	hasPlacement              bool              // true once placement holds a valid snapshot
+	lastDisplayID             string            // latest canonical display ID reported for this window
 	displaySyncQueued         bool
 
 	width, height, scale float64 // last reported logical size and scale
@@ -274,7 +275,7 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 				w.pendingPlacement = opts.Placement
 			}
 			// Clamp initial hidden size against target/primary work area while keeping system center until first show.
-			displays, _, _ := queryMacDisplays(0)
+			displays, _, _ := w.displaysForScreen(0)
 			if len(displays) > 0 {
 				clamped := macResolveRestorePlacement(
 					w.pendingPlacement,
@@ -614,9 +615,12 @@ func (w *window) Activate() {
 	w.pendingHideNotify = false
 	wasHidden := w.hidden
 	firstShow := false
+	aborted := func() bool {
+		return w.closed || w.hidden || (firstShow && w.hasPlacement)
+	}
 	prevPhase := w.phase
 	if wasHidden {
-		firstShow = w.savedPlacement == ""
+		firstShow = !w.hasPlacement
 		w.hidden = false
 		if firstShow {
 			if prevPhase == phaseIdle {
@@ -624,7 +628,7 @@ func (w *window) Activate() {
 			}
 			keepPos := w.pendingPlacement == "" && w.parent == nil && !w.nativeSheet
 			w.applyRestorePlacementBeforeShow(w.pendingPlacement, keepPos)
-			if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
+			if aborted() {
 				if firstShow && prevPhase == phaseIdle && w.phase == phaseInitializing {
 					w.phase = phaseIdle
 				}
@@ -635,12 +639,12 @@ func (w *window) Activate() {
 	withPool(func() {
 		if sendBool(w.nsWindow, "isMiniaturized") {
 			send(w.nsWindow, "deminiaturize:", objc.ID(0))
-			if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
+			if aborted() {
 				return
 			}
 		}
 		send(w.nsWindow, "makeKeyAndOrderFront:", objc.ID(0))
-		if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
+		if aborted() {
 			return
 		}
 		activateApp(w.app.nsApp)
@@ -655,7 +659,7 @@ func (w *window) Activate() {
 	if firstShow && prevPhase == phaseIdle && w.phase == phaseInitializing {
 		w.phase = phaseIdle
 	}
-	if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
+	if aborted() {
 		if w.hidden && !w.closed {
 			w.detachChildAttachmentsForHideOrTransition()
 			w.detachChildWindowFromParent()

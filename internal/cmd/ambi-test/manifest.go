@@ -133,7 +133,7 @@ const (
 	DefaultDailyRev           = "origin/main"
 	DefaultDailyFetch         = "1"
 	DefaultDailyMaxAge        = "48"
-	DefaultRacePattern        = `(^|[^A-Za-z0-9_.])go (func|[A-Za-z_][A-Za-z0-9_.]*\()|sync\.|sync/atomic|atomic\.|chan |<-|t\.Parallel\(\)|runtime\.LockOSThread`
+	DefaultRacePattern        = `(^|[^A-Za-z0-9_.])go (func|[A-Za-z_][A-Za-z0-9_.]*(\[[^\]]+\])?\()|sync\.|sync/atomic|atomic\.|chan |<-|t\.Parallel\(\)|runtime\.LockOSThread|time\.AfterFunc\(|\.(R?Lock|TryR?Lock|Unlock|RUnlock|CompareAndSwap[A-Za-z0-9_]*)\(`
 	DefaultNotifyKnown        = "scripts/verify-notify-known.txt"
 	DefaultNotifySkip         = `^TestFrameClockWithoutPredictionIsCurrentTime$`
 	DefaultFuzzTests          = `^TestIncrementalRandom`

@@ -703,13 +703,13 @@ func (r *Runner) runStep(name string, ctx *stepContext, out io.Writer) int {
 			fmt.Fprintf(out, "race: invalid AMBI_TEST_RACE_PATTERN %q: %v\n", patStr, err)
 			return 1
 		}
-		needed, why := EvalConcurrency(
+		needed, why := EvalConcurrencyInRepo(
+			ctx.workDir,
+			ctx.mergeBase,
 			ctx.hasBase,
 			ctx.changed,
 			r.Config.Fields("AMBI_TEST_RACE_PATHS"),
 			re,
-			func(f string) ([]byte, error) { return readRepoFile(ctx.workDir, f) },
-			func(f string) ([]byte, error) { return readGitShowFile(ctx.workDir, ctx.mergeBase, f) },
 		)
 		if needed {
 			ctx.raceTriggered = true

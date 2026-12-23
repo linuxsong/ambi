@@ -402,7 +402,7 @@ func (s *inputSeat) ffiTripped() bool {
 }
 
 func (s *inputSeat) inputStopped() bool {
-	return s.ffiTripped() || (s != nil && s.input != nil && s.input.p != nil && s.input.p.shuttingDown)
+	return s.ffiTripped() || (s != nil && s.input != nil && s.input.p != nil && s.input.p.isShuttingDown())
 }
 
 func (s *inputSeat) skipNativeCleanup() bool {
@@ -876,7 +876,7 @@ func (i *input) flushPendingMotion(applyCursor bool) {
 	}
 	pm := i.pendingMotion
 	i.pendingMotion = pendingPointerMotion{}
-	if i.p != nil && (i.p.ffiTripped() || i.p.shuttingDown) {
+	if i.p != nil && (i.p.ffiTripped() || i.p.isShuttingDown()) {
 		return
 	}
 	if pm.seat == nil || pm.window == nil || pm.window != pm.seat.pointed ||

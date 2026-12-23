@@ -1107,7 +1107,7 @@ func TestWaylandShutdownCoordinatorOrderAndListenersCleanup(t *testing.T) {
 		var hookSawShuttingDown, hookSawRunning bool
 		var disconnectBeforeHook int
 		coord.SetShutdownHook(func() {
-			hookSawShuttingDown = p.shuttingDown
+			hookSawShuttingDown = p.isShuttingDown()
 			hookSawRunning = p.running
 			mc.mu.Lock()
 			disconnectBeforeHook = mc.disconnectCalls

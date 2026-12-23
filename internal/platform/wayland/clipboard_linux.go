@@ -164,7 +164,7 @@ func (s *inputSeat) closeDataDevice() {
 		s.p.release(proxy, 2)
 	}
 	s.offers = nil
-	if s.p.client.version(s.dataDevice) >= 2 {
+	if s.p.client != nil && s.p.client.version != nil && !s.p.skipNativeCleanup() && s.p.client.version(s.dataDevice) >= 2 {
 		s.p.release(s.dataDevice, 2)
 	} else {
 		s.p.destroy(s.dataDevice)
@@ -275,7 +275,7 @@ func (p *Platform) writeSelection(d platform.ClipboardData, hasText bool) error 
 		p.dropClipboardSource(old)
 	}
 	p.clipboardSource = source
-	_ = p.client.flush(p.display)
+	p.flushDisplay()
 	return nil
 }
 
@@ -325,7 +325,7 @@ func (p *Platform) ClearClipboard() error {
 		p.destroy(seat.clearSync)
 		seat.clearSync = 0
 	})
-	_ = p.client.flush(p.display)
+	p.flushDisplay()
 	return nil
 }
 

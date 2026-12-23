@@ -223,12 +223,17 @@ func dispatchOwnedListener(c *client, id uintptr, op uint32, sig *byte, args []u
 		if fallback, okFallback := listeners.Load(id); okFallback {
 			if fn, okFn := fallback.(listener); okFn {
 				fn(op, args)
+				return
 			}
 		}
+		// Unlistened proxies may still deliver late events with owned 'h' FDs;
+		// close them in pure Go without issuing any FFI destroyProxy call.
+		cleanupOwnedArgs(c, nil, sig, args, false)
 		return
 	}
 	ol, ok := raw.(ownedListener)
 	if !ok || ol.call == nil {
+		cleanupOwnedArgs(c, nil, sig, args, false)
 		return
 	}
 	entered := false
@@ -271,7 +276,7 @@ func cleanupOwnedArgs(c *client, p *Platform, sig *byte, args []uintptr, allowDe
 }
 
 func (p *Platform) listenerActive(proxy, id uintptr) bool {
-	return !p.ffiTripped() && !p.shuttingDown && p.tokens[proxy] == id
+	return !p.ffiTripped() && !p.isShuttingDown() && p.tokens[proxy] == id
 }
 
 func (p *Platform) flushBeforeListener(proxy, id uintptr, applyCursor bool) bool {
@@ -351,22 +356,63 @@ func (p *Platform) listenPointer(s *inputSeat, proxy uintptr, fn func(uint32, []
 		}
 	})
 }
-func (p *Platform) forget(proxy uintptr) {
-	delete(p.proxies, proxy)
+func (p *Platform) unlisten(proxy uintptr) {
+	if p == nil || proxy == 0 || p.tokens == nil {
+		return
+	}
 	if id := p.tokens[proxy]; id != 0 {
 		deleteListener(id)
 		delete(p.tokens, proxy)
 	}
 }
+
+func (p *Platform) unlistenFeedbackLocked(proxy uintptr) {
+	if p == nil || proxy == 0 || p.feedbackTokens == nil {
+		return
+	}
+	if id := p.feedbackTokens[proxy]; id != 0 {
+		deleteListener(id)
+		delete(p.feedbackTokens, proxy)
+	}
+}
+
+func (p *Platform) flushDisplay() {
+	if p == nil || p.skipNativeCleanup() || p.display == 0 || p.client == nil || p.client.flush == nil {
+		return
+	}
+	_ = p.client.flush(p.display)
+}
+
+func (p *Platform) forget(proxy uintptr) {
+	if p == nil || proxy == 0 {
+		return
+	}
+	delete(p.proxies, proxy)
+	p.unlisten(proxy)
+}
 func (p *Platform) destroy(proxy uintptr) {
-	if proxy != 0 {
-		p.forget(proxy)
+	if p == nil || proxy == 0 {
+		return
+	}
+	if p.skipNativeCleanup() {
+		p.unlisten(proxy)
+		return
+	}
+	p.forget(proxy)
+	if p.client != nil && p.client.destroyProxy != nil {
 		p.client.destroyProxy(proxy)
 	}
 }
 func (p *Platform) release(proxy uintptr, opcode uint32) {
-	if proxy != 0 {
-		p.forget(proxy)
+	if p == nil || proxy == 0 {
+		return
+	}
+	if p.skipNativeCleanup() {
+		p.unlisten(proxy)
+		return
+	}
+	p.forget(proxy)
+	if p.client != nil && p.client.marshal != nil && p.client.version != nil {
 		p.client.marshal(proxy, opcode, nil, p.client.version(proxy), 1, nil)
 	}
 }
@@ -398,7 +444,10 @@ func (p *Platform) newWrapper(proxy uintptr) uintptr {
 }
 
 func (p *Platform) destroyWrapper(wrapper uintptr) {
-	if wrapper != 0 && p.client.destroyWrapper != nil {
+	if p == nil || wrapper == 0 || p.skipNativeCleanup() {
+		return
+	}
+	if p.client != nil && p.client.destroyWrapper != nil {
 		p.client.destroyWrapper(wrapper)
 	}
 }
@@ -426,7 +475,7 @@ func (p *Platform) listenFeedbackLocked(proxy uintptr, fn func(uint32, []uintptr
 			p.feedbackMu.Lock()
 			active := p.feedbackTokens[proxy] == id
 			p.feedbackMu.Unlock()
-			if !active || p.ffiTripped() || p.shuttingDown {
+			if !active || p.ffiTripped() || p.isShuttingDown() {
 				return
 			}
 			if entered != nil {
@@ -450,14 +499,27 @@ func (p *Platform) listenFeedbackLocked(proxy uintptr, fn func(uint32, []uintptr
 	return true
 }
 
-// destroyFeedbackLocked forgets and destroys a feedback proxy; caller must hold p.feedbackMu.
+// destroyFeedbackLocked unregisters a feedback listener and destroys its proxy
+// when native cleanup is allowed; caller must hold p.feedbackMu.
 func (p *Platform) destroyFeedbackLocked(proxy uintptr) {
-	if proxy == 0 {
+	if p == nil || proxy == 0 {
 		return
 	}
-	if id := p.feedbackTokens[proxy]; id != 0 {
-		deleteListener(id)
+	p.unlistenFeedbackLocked(proxy)
+	if p.skipNativeCleanup() {
+		// Retain the key with a zero listener token so releaseNativeResources
+		// can still destroy the native proxy if sibling holds clear before
+		// shutdown crosses its abandoning decision point.
+		if p.feedbackTokens == nil {
+			p.feedbackTokens = make(map[uintptr]uintptr)
+		}
+		p.feedbackTokens[proxy] = 0
+		return
+	}
+	if p.feedbackTokens != nil {
 		delete(p.feedbackTokens, proxy)
 	}
-	p.client.destroyProxy(proxy)
+	if p.client != nil && p.client.destroyProxy != nil {
+		p.client.destroyProxy(proxy)
+	}
 }

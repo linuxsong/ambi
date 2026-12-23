@@ -8,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
+	"golang.org/x/sys/unix"
 )
 
 type waylandLifecycleSpyHandler struct {
@@ -210,8 +212,8 @@ func TestWaylandShutdownRejectsWindowTrayAndPanelCreation(t *testing.T) {
 		name string
 		prep func(*Platform)
 	}{
-		{name: "shuttingDown", prep: func(p *Platform) { p.shuttingDown = true }},
-		{name: "quit", prep: func(p *Platform) { p.quit.Store(true) }},
+		{name: "shuttingDown", prep: func(p *Platform) { p.advanceLifecycle(lifecycleShuttingDown) }},
+		{name: "quit", prep: func(p *Platform) { p.advanceLifecycle(lifecycleQuitting) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &Platform{
@@ -310,8 +312,8 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 		// Emulate Run exiting without draining p.posted; shutdown() must still flush
 		// every tracked pendingOutbound callback exactly once before marking dead.
 		p.shutdown()
-		if !p.dead || len(p.pendingOutbound) != 0 {
-			t.Fatalf("shutdown did not flush outbound: dead=%v remaining=%d", p.dead, len(p.pendingOutbound))
+		if !p.isDead() || len(p.pendingOutbound) != 0 {
+			t.Fatalf("shutdown did not flush outbound: dead=%v remaining=%d", p.isDead(), len(p.pendingOutbound))
 		}
 		for name, got := range map[string]struct {
 			calls int
@@ -496,4 +498,281 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			t.Fatalf("handoff RevealFile result = (calls=%d err=%v), want 1 real Services error", revealCalls, revealErr)
 		}
 	})
+}
+
+func TestWaylandAbandoningIsStickyAndBlocksLateDestroy(t *testing.T) {
+	var destroyCalls, marshalCalls, disconnectCalls, destroyWrapperCalls int
+	p := &Platform{
+		display: 1,
+		wake:    [2]int{-1, -1},
+		windows: make(map[uintptr]*window),
+		proxies: make(map[uintptr]struct{}),
+		tokens:  make(map[uintptr]uintptr),
+		client: &client{
+			version:        func(uintptr) uint32 { return 1 },
+			destroyProxy:   func(uintptr) { destroyCalls++ },
+			destroyWrapper: func(uintptr) { destroyWrapperCalls++ },
+			marshal:        func(uintptr, uint32, *wlInterface, uint32, uint32, *uintptr) uintptr { marshalCalls++; return 0 },
+			disconnect:     func(uintptr) { disconnectCalls++ },
+		},
+	}
+	w := &window{p: p, surface: 10, surfaceWrapper: 20, handler: &waylandLifecycleSpyHandler{}}
+	p.windows[w.surface] = w
+
+	release := w.HoldDestroy()
+	if release == nil {
+		t.Fatal("HoldDestroy returned nil on active window")
+	}
+	w.Close()
+	if w.destroyed {
+		t.Fatal("window destroyed while hold active")
+	}
+
+	// Cross shutdown's terminal decision point with the hold still active.
+	p.shutdown()
+	if !p.isAbandoning() || !p.isDead() {
+		t.Fatalf("lifecycle after abandoned shutdown = %v, want >= Abandoning/Dead", p.lifecycleState())
+	}
+	release()
+	if p.activeDestroyHolds.Load() != 0 {
+		t.Fatalf("activeDestroyHolds = %d, want 0", p.activeDestroyHolds.Load())
+	}
+	if !p.skipNativeCleanup() {
+		t.Fatal("skipNativeCleanup flipped false after hold released in Abandoning state")
+	}
+	w.finishDestroy()
+	if destroyCalls != 0 || marshalCalls != 0 || disconnectCalls != 0 || destroyWrapperCalls != 0 {
+		t.Fatalf("native cleanup ran after Abandoning: destroy=%d marshal=%d disconnect=%d wrapper=%d",
+			destroyCalls, marshalCalls, disconnectCalls, destroyWrapperCalls)
+	}
+
+	// HoldDestroy must reject when FFI guard is tripped.
+	g := platform.NewFFIGuard(func() {})
+	defer g.DisarmWatchdog()
+	p2 := &Platform{ffi: g, windows: make(map[uintptr]*window), wake: [2]int{-1, -1}}
+	w2 := &window{p: p2}
+	g.Catch("wayland-hold-ffi")
+	if rel := w2.HoldDestroy(); rel != nil {
+		t.Fatal("HoldDestroy succeeded while ffiTripped")
+	}
+
+	// Check recoverable window: hold cleared in shutdownHook (before terminal decision point).
+	var recDestroy, recDisconnect int
+	p3 := &Platform{
+		display: 2,
+		wake:    [2]int{-1, -1},
+		windows: make(map[uintptr]*window),
+		proxies: map[uintptr]struct{}{77: {}},
+		tokens:  make(map[uintptr]uintptr),
+		client: &client{
+			version:      func(uintptr) uint32 { return 1 },
+			destroyProxy: func(uintptr) { recDestroy++ },
+			disconnect:   func(uintptr) { recDisconnect++ },
+		},
+	}
+	w3 := &window{p: p3, surface: 30, handler: &waylandLifecycleSpyHandler{}}
+	p3.windows[w3.surface] = w3
+	rel3 := w3.HoldDestroy()
+	w3.Close()
+	p3.shutdownHook = func() {
+		rel3()
+		p3.drainPostedForTest()
+	}
+	// Run shutdownHook manually as Run does before shutdown().
+	p3.shutdownHook()
+	p3.shutdown()
+	if recDestroy != 1 || recDisconnect != 1 || !w3.destroyed {
+		t.Fatalf("recoverable shutdown failed: destroy=%d disconnect=%d destroyed=%v", recDestroy, recDisconnect, w3.destroyed)
+	}
+}
+
+func (p *Platform) drainPostedForTest() {
+	p.mu.Lock()
+	q := p.posted
+	p.posted = nil
+	p.mu.Unlock()
+	for _, fn := range q {
+		fn()
+	}
+}
+
+func TestWaylandDispatchOwnedListenerUnlistenedClosesFD(t *testing.T) {
+	sigBytes := []byte("hn\x00")
+	sig := &sigBytes[0]
+
+	makePipe := func(t *testing.T) int {
+		t.Helper()
+		var fds [2]int
+		if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil {
+			t.Fatalf("Pipe2: %v", err)
+		}
+		_ = unix.Close(fds[1])
+		return fds[0]
+	}
+
+	var destroyCalls, marshalCalls int
+	c := &client{
+		version:       func(uintptr) uint32 { return 1 },
+		addDispatcher: func(uintptr, uintptr, uintptr, uintptr) int32 { return 0 },
+		destroyProxy:  func(uintptr) { destroyCalls++ },
+		marshal:       func(uintptr, uint32, *wlInterface, uint32, uint32, *uintptr) uintptr { marshalCalls++; return 0 },
+	}
+	p := &Platform{
+		client:  c,
+		proxies: map[uintptr]struct{}{900: {}},
+		tokens:  make(map[uintptr]uintptr),
+	}
+	p.listen(900, func(uint32, []uintptr) {
+		t.Fatal("unlistened callback unexpectedly ran")
+	})
+	id := p.tokens[900]
+	if id == 0 {
+		t.Fatal("missing listener token")
+	}
+
+	// Under renderAbandoned, release only unlistens and leaves proxy in p.proxies.
+	p.renderAbandoned.Store(true)
+	p.release(900, 1)
+	if _, ok := p.proxies[900]; !ok {
+		t.Fatal("release under renderAbandoned unexpectedly removed proxy from p.proxies")
+	}
+	if p.tokens[900] != 0 || marshalCalls != 0 {
+		t.Fatalf("release under renderAbandoned state: token=%d marshal=%d", p.tokens[900], marshalCalls)
+	}
+
+	// Late "hn" event on unlistened id closes 'h' FD without calling destroyProxy.
+	fd := makePipe(t)
+	dispatchOwnedListener(c, id, 0, sig, []uintptr{uintptr(fd), 901})
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); !errors.Is(err, unix.EBADF) {
+		_ = unix.Close(fd)
+		t.Fatalf("late unlistened 'h' fd=%d not closed: err=%v", fd, err)
+	}
+	if destroyCalls != 0 {
+		t.Fatalf("late unlistened 'n' called destroyProxy %d times", destroyCalls)
+	}
+
+	// listeners fallback runs without double-closing the FD it owns.
+	fbID := nextListener.Add(1)
+	fdFB := makePipe(t)
+	var fbRan bool
+	listeners.Store(fbID, listener(func(op uint32, args []uintptr) {
+		fbRan = true
+	}))
+	defer listeners.Delete(fbID)
+	dispatchOwnedListener(c, fbID, 0, sig, []uintptr{uintptr(fdFB), 902})
+	if !fbRan {
+		_ = unix.Close(fdFB)
+		t.Fatal("fallback listener did not run")
+	}
+	if err := unix.Fstat(fdFB, &st); err != nil {
+		t.Fatalf("fallback listener fd closed prematurely: %v", err)
+	}
+	_ = unix.Close(fdFB)
+
+	// ownedListener with nil call still closes 'h' FD without calling destroyProxy.
+	nilID := nextListener.Add(1)
+	fdNil := makePipe(t)
+	ownedListeners.Store(nilID, ownedListener{p: p, call: nil})
+	defer ownedListeners.Delete(nilID)
+	dispatchOwnedListener(c, nilID, 0, sig, []uintptr{uintptr(fdNil), 903})
+	if err := unix.Fstat(fdNil, &st); !errors.Is(err, unix.EBADF) {
+		_ = unix.Close(fdNil)
+		t.Fatalf("nil ownedListener 'h' fd=%d not closed: err=%v", fdNil, err)
+	}
+	if destroyCalls != 0 {
+		t.Fatalf("nil ownedListener called destroyProxy %d times", destroyCalls)
+	}
+}
+
+func TestWaylandCentralizedReleaseUnderHoldDestroysOnRecovery(t *testing.T) {
+	destroyed := make(map[uintptr]int)
+	var marshalCalls, flushCalls, versionCalls, wrapperCalls atomic.Int32
+	p := &Platform{
+		display: 1,
+		wake:    [2]int{-1, -1},
+		windows: make(map[uintptr]*window),
+		outputs: make(map[uintptr]*output),
+		proxies: make(map[uintptr]struct{}),
+		tokens:  make(map[uintptr]uintptr),
+		client: &client{
+			version:        func(uintptr) uint32 { versionCalls.Add(1); return 2 },
+			destroyProxy:   func(proxy uintptr) { destroyed[proxy]++ },
+			destroyWrapper: func(uintptr) { wrapperCalls.Add(1) },
+			marshal:        func(uintptr, uint32, *wlInterface, uint32, uint32, *uintptr) uintptr { marshalCalls.Add(1); return 0 },
+			flush:          func(uintptr) int32 { flushCalls.Add(1); return 0 },
+			disconnect:     func(uintptr) {},
+		},
+	}
+	p.advanceLifecycle(lifecycleShuttingDown)
+	p.activeDestroyHolds.Store(1)
+
+	tracked := []uintptr{101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112}
+	for _, proxy := range tracked {
+		p.proxies[proxy] = struct{}{}
+		p.tokens[proxy] = nextListener.Add(1)
+		listeners.Store(p.tokens[proxy], listener(func(uint32, []uintptr) {}))
+	}
+
+	// activation
+	extReq := &externalActivationRequest{p: p, req: 101, stopCh: make(chan struct{})}
+	extReq.finish("", true)
+	w := &window{p: p, activationRequest: 102}
+	w.cancelActivation()
+	// modal
+	expReq := &xdgForeignExportRequest{p: p, exported: 103, stopCh: make(chan struct{})}
+	expReq.destroyExported()
+	p.activeExports = map[uintptr]*window{104: w}
+	p.releaseExportedHandle(104)
+	// touch
+	s := &inputSeat{input: &input{p: p}, touchProxy: 105, tabletObjects: map[uintptr]uint32{106: 0}, tabletSeat: 107}
+	s.touchCapabilities(false)
+	// tablet
+	s.releaseTabletObject(106)
+	s.closeTablet()
+	// dnd
+	offer := &selectionOffer{proxy: 108}
+	s.releaseOffer(offer)
+	// clipboard closeDataDevice must skip version() under skipNativeCleanup
+	s.dataDevice = 109
+	s.closeDataDevice()
+	// platform globals
+	p.outputs[110] = &output{id: 1, xdgOutput: 111, version: 3}
+	p.removeOutputGlobal(1)
+	p.xdgExporterID = 2
+	p.xdgExporter = 112
+	p.removeExporterGlobal(2)
+	// destroyWrapper & flushDisplay
+	p.destroyWrapper(200)
+	p.flushDisplay()
+	// destroyFeedbackLocked when feedbackTokens starts nil
+	p.feedbackTokens = nil
+	p.feedbackMu.Lock()
+	p.destroyFeedbackLocked(301)
+	p.feedbackMu.Unlock()
+	if tok, ok := p.feedbackTokens[301]; !ok || tok != 0 {
+		t.Fatalf("destroyFeedbackLocked(nil map) under hold = (%d, %v), want (0, true)", tok, ok)
+	}
+
+	if marshalCalls.Load() != 0 || flushCalls.Load() != 0 || versionCalls.Load() != 0 || wrapperCalls.Load() != 0 || len(destroyed) != 0 {
+		t.Fatalf("native call leaked under hold: marshal=%d flush=%d version=%d wrapper=%d destroyed=%v",
+			marshalCalls.Load(), flushCalls.Load(), versionCalls.Load(), wrapperCalls.Load(), destroyed)
+	}
+	for _, proxy := range tracked {
+		if _, ok := p.proxies[proxy]; !ok {
+			t.Fatalf("proxy %d lost from p.proxies under hold (bypass forget?)", proxy)
+		}
+		if p.tokens[proxy] != 0 {
+			t.Fatalf("proxy %d retained listener token under hold", proxy)
+		}
+	}
+
+	// Clearing the hold before the terminal decision point destroys every retained proxy exactly once.
+	p.activeDestroyHolds.Store(0)
+	p.releaseNativeResources(nil)
+	for _, proxy := range append(tracked, 301) {
+		if destroyed[proxy] != 1 {
+			t.Fatalf("proxy %d destroyed %d times, want 1", proxy, destroyed[proxy])
+		}
+	}
 }

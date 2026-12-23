@@ -486,7 +486,7 @@ func (w *window) isLiveRegularWindow() bool {
 }
 
 func (p *plat) flushDisplayChanges() {
-	if p == nil || !p.displaysDirty || p.shuttingDown {
+	if p == nil || !p.displaysDirty || p.isShuttingDown() {
 		return
 	}
 	p.displaysDirty = false

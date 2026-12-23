@@ -57,6 +57,17 @@ var cursorShapes = [...]uint32{
 	platform.CursorGrabbing: 52,  // fleur
 }
 
+// platformLifecycle tracks monotonic shutdown progression on plat.
+type platformLifecycle uint32
+
+const (
+	lifecycleActive platformLifecycle = iota
+	lifecycleQuitting
+	lifecycleShuttingDown
+	lifecycleAbandoning
+	lifecycleDead
+)
+
 type plat struct {
 	x      *xlibAPI
 	dpy    uintptr
@@ -111,13 +122,11 @@ type plat struct {
 
 	// Shared with Post and Quit, which may run on any goroutine.
 	mu                 sync.Mutex
-	wakeMu             sync.Mutex // ordered after mu; guards pipeR/pipeW/dead for wakeWrite & shutdown
+	wakeMu             sync.Mutex // ordered after mu; guards pipeR/pipeW/lifecycleDead for wakeWrite & shutdown
 	queue              []func()
 	wakePending        bool
-	dead               bool
 	pipeR, pipeW       int
-	quit               atomic.Bool
-	shuttingDown       bool
+	lifecycle          atomic.Uint32
 	renderAbandoned    atomic.Bool
 	activeDestroyHolds atomic.Int32
 
@@ -381,7 +390,7 @@ func (p *plat) Run(ready func()) error {
 	if ready != nil {
 		ready()
 	}
-	for !p.quit.Load() && !g.Tripped() {
+	for !p.isQuitting() && !g.Tripped() {
 		p.iterate()
 	}
 	if g.Tripped() {
@@ -403,16 +412,17 @@ func (p *plat) ffiTripped() bool {
 }
 
 func (p *plat) abortFromFFI() {
-	p.quit.Store(true)
+	p.advanceLifecycle(lifecycleQuitting)
 	p.wakeWrite()
 }
 
 func (p *plat) minimalTeardownOnFatal() {
 	p.running = false
-	p.shuttingDown = true
+	p.advanceLifecycle(lifecycleAbandoning)
 	p.mu.Lock()
 	p.wakeMu.Lock()
-	p.dead, p.queue = true, nil
+	p.advanceLifecycle(lifecycleDead)
+	p.queue = nil
 	p.wakeMu.Unlock()
 	p.mu.Unlock()
 }
@@ -458,11 +468,11 @@ func (p *plat) terminate() {
 func (p *plat) iterate() {
 	p.iterations++
 	p.runPosted()
-	if p.quit.Load() || p.ffiTripped() {
+	if p.isQuitting() || p.ffiTripped() {
 		return
 	}
 	p.pumpEvents()
-	if p.quit.Load() || p.ffiTripped() {
+	if p.isQuitting() || p.ffiTripped() {
 		return
 	}
 	now := time.Now()
@@ -476,7 +486,7 @@ func (p *plat) iterate() {
 	}
 	if p.xi != nil && !p.xi.gesture.deadline.IsZero() && !now.Before(p.xi.gesture.deadline) {
 		p.xi.gesture.end()
-		if p.quit.Load() || p.ffiTripped() {
+		if p.isQuitting() || p.ffiTripped() {
 			return
 		}
 	}
@@ -492,7 +502,7 @@ func (p *plat) iterate() {
 	}
 	if now := time.Now(); p.frameDue(now) {
 		p.deliverFrames(now)
-		if p.quit.Load() || p.ffiTripped() {
+		if p.isQuitting() || p.ffiTripped() {
 			return
 		}
 		p.syncIM() // what the frames changed, unless events arrived meanwhile
@@ -541,7 +551,7 @@ func (p *plat) pumpEvents() {
 	// (see syncIM). Handlers may remove queued events (clipboard waits), so
 	// the queue is checked before every XNextEvent.
 	p.x.pending(p.dpy)
-	for !p.quit.Load() && !p.ffiTripped() && p.x.eventsQueued(p.dpy, queuedAlready) > 0 {
+	for !p.isQuitting() && !p.ffiTripped() && p.x.eventsQueued(p.dpy, queuedAlready) > 0 {
 		p.x.nextEvent(p.dpy, &ev)
 		p.dispatch(&ev)
 		if p.ffiTripped() {
@@ -824,10 +834,42 @@ func (p *plat) hasPosted() bool {
 	return len(p.queue) > 0
 }
 
+func (p *plat) lifecycleState() platformLifecycle {
+	if p == nil {
+		return lifecycleDead
+	}
+	return platformLifecycle(p.lifecycle.Load())
+}
+
+func (p *plat) advanceLifecycle(target platformLifecycle) {
+	if p == nil {
+		return
+	}
+	for {
+		cur := p.lifecycle.Load()
+		if cur >= uint32(target) {
+			return
+		}
+		if p.lifecycle.CompareAndSwap(cur, uint32(target)) {
+			return
+		}
+	}
+}
+
+func (p *plat) isQuitting() bool {
+	return p.lifecycleState() >= lifecycleQuitting
+}
+
+func (p *plat) isShuttingDown() bool {
+	return p.lifecycleState() >= lifecycleShuttingDown
+}
+
+func (p *plat) isAbandoning() bool {
+	return p.lifecycleState() >= lifecycleAbandoning
+}
+
 func (p *plat) isDead() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.dead
+	return p.lifecycleState() >= lifecycleDead
 }
 
 // wakeLocked writes one byte to the self-pipe; p.mu must be held. A full
@@ -842,7 +884,7 @@ func (p *plat) wakeLocked() {
 func (p *plat) wakeWrite() {
 	p.wakeMu.Lock()
 	defer p.wakeMu.Unlock()
-	if p.dead || p.pipeW < 0 || p.pipeR == p.pipeW {
+	if p.isDead() || p.pipeW < 0 || p.pipeR == p.pipeW {
 		return
 	}
 	b := [1]byte{1}
@@ -857,7 +899,7 @@ func (p *plat) Post(fn func()) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.dead {
+	if p.isDead() {
 		return
 	}
 	p.queue = append(p.queue, fn)
@@ -869,16 +911,17 @@ func (p *plat) Post(fn func()) {
 
 // Quit implements platform.Platform. Safe from any goroutine.
 func (p *plat) Quit() {
-	p.quit.Store(true)
+	p.advanceLifecycle(lifecycleQuitting)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.dead {
+	if !p.isDead() {
 		p.wakeLocked()
 	}
 }
 
 func (p *plat) skipNativeCleanup() bool {
-	return p != nil && (p.renderAbandoned.Load() || (p.shuttingDown && p.activeDestroyHolds.Load() > 0))
+	return p != nil && (p.renderAbandoned.Load() || p.isAbandoning() || p.ffiTripped() ||
+		(p.isShuttingDown() && p.activeDestroyHolds.Load() > 0))
 }
 
 // postOrderX11Windows orders windows with children before parents so shutdown
@@ -939,7 +982,7 @@ func (p *plat) shutdown() {
 		return
 	}
 	p.running = false
-	p.shuttingDown = true
+	p.advanceLifecycle(lifecycleShuttingDown)
 	p.WatchDisplays(nil)
 	if p.ffiTripped() {
 		p.minimalTeardownOnFatal()
@@ -994,7 +1037,14 @@ func (p *plat) shutdown() {
 		p.xi = nil
 	}
 	p.scrollbarPreferenceChanged = nil
-	if !p.skipNativeCleanup() {
+	// Terminal native-cleanup decision point: crossing this with skipNativeCleanup
+	// true permanently latches lifecycleAbandoning so late hold releases never flip
+	// back to native destruction.
+	skipNativeCleanup := p.skipNativeCleanup()
+	if skipNativeCleanup {
+		p.advanceLifecycle(lifecycleAbandoning)
+	}
+	if !skipNativeCleanup {
 		p.FlushPendingDestroys()
 		if p.ffiTripped() {
 			p.minimalTeardownOnFatal()
@@ -1012,7 +1062,8 @@ func (p *plat) shutdown() {
 	p.shutdownHook = nil
 	p.mu.Lock()
 	p.wakeMu.Lock()
-	p.dead, p.queue = true, nil
+	p.advanceLifecycle(lifecycleDead)
+	p.queue = nil
 	if p.pipeR >= 0 {
 		syscall.Close(p.pipeR)
 	}
@@ -1191,7 +1242,7 @@ func (p *plat) resolvePortalParentWindow(ctx context.Context, parent platform.Wi
 		done(linuxdesktop.ParentWindowResult{}, errors.New("x11: invalid or closed parent window"))
 		return
 	}
-	if p.isDead() || p.shuttingDown || p.quit.Load() || (ctx != nil && ctx.Err() != nil) {
+	if p.isQuitting() || (ctx != nil && ctx.Err() != nil) {
 		done(linuxdesktop.ParentWindowResult{}, platform.ErrCanceled)
 		return
 	}

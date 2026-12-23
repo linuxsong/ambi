@@ -195,7 +195,7 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 	if h == nil {
 		return nil, errors.New("x11: nil window handler")
 	}
-	if p.isDead() || p.shuttingDown || p.quit.Load() {
+	if p.isQuitting() {
 		return nil, errors.New("x11: platform has stopped")
 	}
 	parent, err := validateWindowCreationOptions(p, opts)
@@ -1482,7 +1482,7 @@ func (w *window) Close() {
 // HoldDestroy implements platform.DeferredDestroy. Must be called on the UI
 // thread; the returned release function may be called from any goroutine.
 func (w *window) HoldDestroy() func() {
-	if w.destroyed || w.p.shuttingDown || w.p.renderAbandoned.Load() {
+	if w.destroyed || w.p.isShuttingDown() || w.p.renderAbandoned.Load() || w.p.ffiTripped() {
 		return nil
 	}
 	w.destroyHolds.Add(1)
@@ -1504,7 +1504,8 @@ func (w *window) finishDestroy() {
 		return
 	}
 	p := w.p
-	if !p.renderAbandoned.Load() && p.shuttingDown && p.activeDestroyHolds.Load() > 0 {
+	if !p.renderAbandoned.Load() && !p.isAbandoning() && !p.ffiTripped() &&
+		p.isShuttingDown() && p.activeDestroyHolds.Load() > 0 {
 		// Keep w queued in pendingDestroys while sibling holds are still active
 		// so shutdown's final FlushPendingDestroys can destroy it once all holds clear.
 		return
@@ -1517,7 +1518,7 @@ func (w *window) finishDestroy() {
 		delete(p.windows, w.id)
 		p.order = slices.DeleteFunc(p.order, func(o *window) bool { return o == w })
 	}
-	if p.renderAbandoned.Load() {
+	if p.skipNativeCleanup() {
 		return
 	}
 	p.x.destroyWindow(p.dpy, w.id)

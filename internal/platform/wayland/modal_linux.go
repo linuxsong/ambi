@@ -189,7 +189,7 @@ func (p *Platform) resolvePortalParentWindow(ctx context.Context, parent platfor
 		done(linuxdesktop.ParentWindowResult{}, errors.New("wayland: invalid or closed parent window"))
 		return
 	}
-	if p.shuttingDown || p.dead || p.quit.Load() || (ctx != nil && ctx.Err() != nil) {
+	if p.isQuitting() || (ctx != nil && ctx.Err() != nil) {
 		done(linuxdesktop.ParentWindowResult{}, platform.ErrCanceled)
 		return
 	}
@@ -230,9 +230,7 @@ func (p *Platform) resolvePortalParentWindow(ctx context.Context, parent platfor
 			}
 		}()
 	}
-	if p.display != 0 && p.client.flush != nil {
-		p.client.flush(p.display)
-	}
+	p.flushDisplay()
 }
 
 func (r *xdgForeignExportRequest) finish(handle string, canceled bool) {
@@ -247,7 +245,7 @@ func (r *xdgForeignExportRequest) finish(handle string, canceled bool) {
 	if p != nil && p.pendingExports != nil {
 		delete(p.pendingExports, r)
 	}
-	shuttingDown := p != nil && (p.shuttingDown || p.dead || p.quit.Load())
+	shuttingDown := p != nil && p.isQuitting()
 	winGone := r.w == nil || r.w.closed || r.w.destroyed
 	if canceled || shuttingDown || winGone {
 		r.destroyExported()
@@ -286,16 +284,8 @@ func (r *xdgForeignExportRequest) finish(handle string, canceled bool) {
 
 func (r *xdgForeignExportRequest) destroyExported() {
 	if r.p != nil && r.exported != 0 {
-		if r.p.skipNativeCleanup() {
-			r.p.forget(r.exported)
-		} else if r.p.client != nil && r.p.client.marshal != nil {
-			r.p.release(r.exported, 0)
-			if r.p.display != 0 && r.p.client.flush != nil {
-				r.p.client.flush(r.p.display)
-			}
-		} else {
-			r.p.forget(r.exported)
-		}
+		r.p.release(r.exported, 0)
+		r.p.flushDisplay()
 		r.exported = 0
 	}
 }
@@ -308,18 +298,8 @@ func (p *Platform) releaseExportedHandle(exported uintptr) {
 		return
 	}
 	delete(p.activeExports, exported)
-	if p.dead || p.skipNativeCleanup() {
-		p.forget(exported)
-		return
-	}
-	if p.client != nil && p.client.marshal != nil {
-		p.release(exported, 0)
-		if p.display != 0 && p.client.flush != nil {
-			p.client.flush(p.display)
-		}
-		return
-	}
-	p.forget(exported)
+	p.release(exported, 0)
+	p.flushDisplay()
 }
 
 func (p *Platform) cancelPendingExports() {

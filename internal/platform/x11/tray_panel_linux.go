@@ -116,7 +116,7 @@ func (p *plat) NewTray(spec platform.TraySpec, h platform.TrayHandler) (platform
 	if h == nil {
 		return nil, errors.New("x11: NewTray without a handler")
 	}
-	if p.isDead() || p.shuttingDown || p.quit.Load() {
+	if p.isQuitting() {
 		return nil, errors.New("x11: NewTray called when platform stopped")
 	}
 	xt := &x11Tray{p: p}
@@ -145,7 +145,7 @@ func (p *plat) NewTrayPanel(tr platform.Tray, opts platform.TrayPanelOptions, h 
 	if h == nil {
 		return nil, errors.New("x11: NewTrayPanel requires a handler")
 	}
-	if p.isDead() || p.shuttingDown || p.quit.Load() || p.dpy == 0 {
+	if p.isQuitting() || p.dpy == 0 {
 		return nil, errors.New("x11: NewTrayPanel called when platform stopped")
 	}
 	owner, ok := tr.(*x11Tray)

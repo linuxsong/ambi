@@ -3,6 +3,7 @@
 package x11
 
 import (
+	"errors"
 	"syscall"
 	"testing"
 
@@ -19,7 +20,7 @@ func TestFFIFailFastAbortSetsQuitAndWakesPipe(t *testing.T) {
 
 	p := &plat{pipeR: fds[0], pipeW: fds[1]}
 	p.abortFromFFI()
-	if !p.quit.Load() {
+	if !p.isQuitting() {
 		t.Fatal("abortFromFFI did not set quit")
 	}
 	var buf [1]byte
@@ -74,7 +75,7 @@ func TestFFIFailFastShutdownSkipsCloseAndLoopSteps(t *testing.T) {
 func TestFFIFailFastAbortSkipsZeroAndClosedFDs(t *testing.T) {
 	var zero plat
 	zero.abortFromFFI()
-	if !zero.quit.Load() {
+	if !zero.isQuitting() {
 		t.Fatal("expected zero plat abortFromFFI to set quit")
 	}
 
@@ -91,8 +92,8 @@ func TestFFIFailFastAbortSkipsZeroAndClosedFDs(t *testing.T) {
 	}
 	p.abortFromFFI()
 	var buf [1]byte
-	if n, _ := syscall.Read(fds[0], buf[:]); n != 0 {
-		t.Fatalf("unexpected wake byte written after shutdown: n=%d", n)
+	if n, err := syscall.Read(fds[0], buf[:]); n > 0 || !errors.Is(err, syscall.EBADF) {
+		t.Fatalf("expected closed wake pipe after shutdown (EBADF, n<=0), got n=%d err=%v", n, err)
 	}
 }
 

@@ -3,6 +3,7 @@
 package wayland
 
 import (
+	"errors"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -20,7 +21,7 @@ func TestFFIFailFastAbortSetsQuitAndWakesPipe(t *testing.T) {
 
 	p := &Platform{wake: fds}
 	p.abortFromFFI()
-	if !p.quit.Load() {
+	if !p.isQuitting() {
 		t.Fatal("abortFromFFI did not set quit")
 	}
 	var buf [1]byte
@@ -73,7 +74,7 @@ func TestFFIFailFastShutdownSkipsCloseAndDisconnect(t *testing.T) {
 func TestFFIFailFastAbortSkipsZeroAndClosedFDs(t *testing.T) {
 	var zero Platform
 	zero.abortFromFFI()
-	if !zero.quit.Load() {
+	if !zero.isQuitting() {
 		t.Fatal("expected zero Platform abortFromFFI to set quit")
 	}
 
@@ -89,8 +90,8 @@ func TestFFIFailFastAbortSkipsZeroAndClosedFDs(t *testing.T) {
 	}
 	p.abortFromFFI()
 	var buf [1]byte
-	if n, _ := unix.Read(fds[0], buf[:]); n != 0 {
-		t.Fatalf("unexpected wake byte written after shutdown: n=%d", n)
+	if n, err := unix.Read(fds[0], buf[:]); n > 0 || !errors.Is(err, unix.EBADF) {
+		t.Fatalf("expected closed wake pipe after shutdown (EBADF, n<=0), got n=%d err=%v", n, err)
 	}
 }
 

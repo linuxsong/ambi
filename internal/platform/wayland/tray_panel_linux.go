@@ -31,10 +31,7 @@ func (p *Platform) NewTrayPanel(tr platform.Tray, opts platform.TrayPanelOptions
 	if h == nil {
 		return nil, errors.New("wayland: NewTrayPanel requires a handler")
 	}
-	p.mu.Lock()
-	dead := p.dead
-	p.mu.Unlock()
-	if dead || p.shuttingDown || p.quit.Load() || p.display == 0 {
+	if p.isQuitting() || p.display == 0 {
 		return nil, errors.New("wayland: NewTrayPanel called when platform stopped")
 	}
 	owner, ok := tr.(*waylandTray)

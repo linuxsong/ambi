@@ -298,7 +298,7 @@ func (p *Platform) WatchDisplays(changed func()) {
 }
 
 func (p *Platform) flushDisplayChanges() {
-	if p == nil || !p.displayDirty || p.shuttingDown || p.ffiTripped() {
+	if p == nil || !p.displayDirty || p.isShuttingDown() || p.ffiTripped() {
 		return
 	}
 	p.displayDirty = false
@@ -621,7 +621,7 @@ func (f *waylandPresentFrame) BeforePresent() {
 					w.callback = cb
 					f.callbackProxy.Store(cb)
 				} else {
-					p.client.destroyProxy(cb)
+					p.destroyFeedbackLocked(cb)
 				}
 			}
 		}
@@ -681,7 +681,7 @@ func (f *waylandPresentFrame) registerPresentationFeedbackLocked(w *window, p *P
 		f.trackFeedbackProxy(fb)
 		w.feedback[fb] = true
 	} else {
-		p.client.destroyProxy(fb)
+		p.destroyFeedbackLocked(fb)
 	}
 }
 

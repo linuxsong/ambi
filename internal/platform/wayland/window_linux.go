@@ -201,7 +201,7 @@ func normalizeInitialWindowState(opts platform.WindowOptions) platform.WindowSta
 }
 
 func (p *Platform) newToplevelWindow(opts platform.WindowOptions, h platform.Handler, panel *trayPanel) (*window, error) {
-	if p.shuttingDown || p.dead || p.quit.Load() {
+	if p.isQuitting() {
 		return nil, errors.New("wayland: NewWindow called when platform stopped")
 	}
 	parent, err := validateWindowCreationOptions(p, opts)
@@ -1406,7 +1406,7 @@ func (w *window) Close() {
 // HoldDestroy implements platform.DeferredDestroy. Must be called on the UI
 // thread; the returned release function may be called from any goroutine.
 func (w *window) HoldDestroy() func() {
-	if w.destroyed || w.p.shuttingDown || w.p.renderAbandoned.Load() {
+	if w.destroyed || w.p.isShuttingDown() || w.p.renderAbandoned.Load() || w.p.ffiTripped() {
 		return nil
 	}
 	w.destroyHolds.Add(1)
@@ -1427,7 +1427,8 @@ func (w *window) finishDestroy() {
 	if w.destroyed || !w.destroyPending || w.destroyHolds.Load() != 0 {
 		return
 	}
-	if !w.p.renderAbandoned.Load() && w.p.shuttingDown && w.p.activeDestroyHolds.Load() > 0 {
+	if !w.p.renderAbandoned.Load() && !w.p.isAbandoning() && !w.p.ffiTripped() &&
+		w.p.isShuttingDown() && w.p.activeDestroyHolds.Load() > 0 {
 		// Keep w queued in pendingDestroys while sibling holds are still active
 		// so shutdown's final FlushPendingDestroys can still destroy its native
 		// surface and wrapper once activeDestroyHolds reaches zero.
@@ -1436,7 +1437,7 @@ func (w *window) finishDestroy() {
 	w.destroyed = true
 	w.p.untrackPendingDestroy(w)
 	delete(w.p.windows, w.surface)
-	if w.p.renderAbandoned.Load() {
+	if w.p.skipNativeCleanup() {
 		return
 	}
 	w.destroyObjects()

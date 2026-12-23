@@ -283,12 +283,12 @@ func TestX11ModalValidationAndStateUnit(t *testing.T) {
 	if canceledErr != platform.ErrCanceled {
 		t.Fatalf("resolvePortalParentWindow(canceled) err = %v, want ErrCanceled", canceledErr)
 	}
-	p.shuttingDown = true
+	p.advanceLifecycle(lifecycleShuttingDown)
 	var shutdownErr error
 	p.resolvePortalParentWindow(context.Background(), parent, func(_ linuxdesktop.ParentWindowResult, err error) {
 		shutdownErr = err
 	})
-	p.shuttingDown = false
+	p.lifecycle.Store(uint32(lifecycleActive))
 	if shutdownErr != platform.ErrCanceled {
 		t.Fatalf("resolvePortalParentWindow(shuttingDown) err = %v, want ErrCanceled", shutdownErr)
 	}

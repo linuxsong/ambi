@@ -816,7 +816,7 @@ func (p *plat) expireIncr(now time.Time) time.Duration {
 // the INCR transfers before the connection closes, for at most
 // platform.ClipboardQuitWait; what remains is refused or dropped.
 func (p *plat) finishClipboard() {
-	skipNative := p.renderAbandoned.Load() || p.activeDestroyHolds.Load() > 0 || p.x == nil || p.x.checkTypedEvent == nil
+	skipNative := p.skipNativeCleanup() || p.x == nil || p.x.checkTypedEvent == nil
 	if !skipNative && (p.clip.owned || len(p.clipWaits) > 0 || len(p.clipSends) > 0) {
 		deadline := time.Now().Add(platform.ClipboardQuitWait)
 		for {

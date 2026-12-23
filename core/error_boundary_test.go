@@ -696,6 +696,7 @@ func TestErrorBoundaryOnErrorVerifyOnlyAndSyncArena(t *testing.T) {
 			vpipe := newVerifyFramePipeline(vt, nil)
 			onErrs := 0
 			failNow := false
+			var fbPhase framePhase
 			vroot := ErrorBoundary(
 				func(*Cx) Element {
 					if vp == "phase2" {
@@ -710,7 +711,12 @@ func TestErrorBoundaryOnErrorVerifyOnlyAndSyncArena(t *testing.T) {
 					}
 					return Div().Style(NewStyle().Width(20).Height(20).Build()).ID("vo-d")
 				},
-				func(error, func()) Element { return Text("vo-fb").ID("vo-fb") },
+				func(error, func()) Element {
+					fbPhase = va.phase
+					return Mount(func(*InitContext) *probeComp {
+						return &probeComp{buildFn: func(*Cx) Element { return Text("vo-fb").ID("vo-fb") }}
+					})
+				},
 			).OnError(func(error) { onErrs++ })
 			va.withPhase(phaseVerifyReadOnly, func() {
 				vpipe.runSyncFrame(vroot, 200, 100, 1)
@@ -733,8 +739,11 @@ func TestErrorBoundaryOnErrorVerifyOnlyAndSyncArena(t *testing.T) {
 					t.Fatalf("app.phase mutated to %v during verifyOnly %s recovery", va.phase, vp)
 				}
 			})
-			if onErrs != 0 {
-				t.Fatalf("verifyOnly %s invoked OnError %d times, want 0", vp, onErrs)
+			if fbPhase != phaseVerifyReadOnly {
+				t.Fatalf("verifyOnly %s fallback phase = %v, want phaseVerifyReadOnly", vp, fbPhase)
+			}
+			if onErrs != 0 || len(vpipe.lifecycle.pendingOnError) != 0 || len(vpipe.lifecycle.pendingMount) != 0 {
+				t.Fatalf("verifyOnly %s leaked lifecycle: onErrs=%d pendingOnError=%d pendingMount=%d", vp, onErrs, len(vpipe.lifecycle.pendingOnError), len(vpipe.lifecycle.pendingMount))
 			}
 			if findNodeByID(vt.rootNode(), "vo-fb") == nil {
 				t.Fatalf("verifyOnly %s did not transition to fallback", vp)
@@ -2414,7 +2423,7 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 func TestErrorBoundaryRecoveryRoundCaps(t *testing.T) {
 	t.Parallel()
 
-	// 1. Nested 3-layer Phase 1 explicit cascade: 2 levels succeed, 3rd hits maxErrorRecoveryRounds and fails fast.
+	// 1. Nested 3-layer Phase 1 explicit cascade: 2 recovery attempts fail, 3rd hits maxErrorRecoveryRounds and fails fast.
 	e3 := errors.New("e3")
 	fb3 := errors.New("fb3")
 	fb2 := errors.New("fb2")
@@ -2582,33 +2591,43 @@ func TestErrorBoundaryRecoveryRoundCaps(t *testing.T) {
 
 	// 5. Already-failed inner boundary passthrough does NOT consume outer cascadeDepth budget.
 	// EB_outer (round 2) <- EB_mid (round 1) <- EB_inner (already failed, passthrough).
-	ptFail := false
+	ptFail := NewState(false)
+	ptInnerOrig := errors.New("pt-inner-orig")
+	ptInnerFbBoom := errors.New("pt-inner-fb-boom")
+	ptMidFbBoom := errors.New("pt-mid-fb-boom")
+	var outerErr error
 	hcPass := newTestHeadless(t, corebridge.HeadlessConfig{
 		Root: ErrorBoundary(
 			func(*Cx) Element {
 				return ErrorBoundary(
 					func(*Cx) Element {
 						return ErrorBoundary(
-							func(*Cx) Element { return Fail(errors.New("pt-inner-orig")) },
+							func(*Cx) Element { return Fail(ptInnerOrig) },
 							func(error, func()) Element {
-								if ptFail {
-									return Fail(errors.New("pt-inner-fb-boom"))
-								}
-								return Text("pt-inner-ok")
+								return Func(func(cx *Cx) Element {
+									if ptFail.Get(cx) {
+										return Fail(ptInnerFbBoom)
+									}
+									return Text("pt-inner-ok")
+								})
 							},
 						)
 					},
-					func(error, func()) Element { return Fail(errors.New("pt-mid-fb-boom")) },
+					func(error, func()) Element { return Fail(ptMidFbBoom) },
 				)
 			},
-			func(error, func()) Element { return Text("outer-recovered").ID("pt-outer-ok") },
+			func(err error, _ func()) Element {
+				outerErr = err
+				return Text("outer-recovered").ID("pt-outer-ok")
+			},
 		),
 	})
 	defer hcPass.Close()
-	ptFail = true
-	ptInner := findFirstKind(hcPass.win.pipeline.tree.rootNode().children[0].children[0], kindErrorBoundary)
-	hcPass.win.pipeline.tree.markDirty(ptInner, dirtyReconcile)
+	ptFail.Set(true)
 	hcPass.Frame()
+	if !errors.Is(outerErr, ptInnerOrig) || !errors.Is(outerErr, ptInnerFbBoom) || !errors.Is(outerErr, ptMidFbBoom) {
+		t.Fatalf("unexpected passthrough outerErr chain: %v", outerErr)
+	}
 	if info, err := hcPass.Inspect("pt-outer-ok"); err != nil || info.Text.Content != "outer-recovered" {
 		t.Fatalf("failed inner passthrough consumed cascadeDepth budget: %+v err=%v", info, err)
 	}

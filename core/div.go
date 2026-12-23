@@ -12,6 +12,8 @@ type DivElement struct {
 	hasKey    bool
 	globalKey GlobalKey
 	private   bool
+	disabled  bool
+	interact  *divInteract
 }
 
 func (*DivElement) isElement() {}
@@ -87,6 +89,103 @@ func (d *DivElement) Private() *DivElement {
 		return nil
 	}
 	d.private = true
+	return d
+}
+
+// Disabled sets whether this container and its descendants are explicitly disabled.
+func (d *DivElement) Disabled(disabled bool) *DivElement {
+	if d == nil {
+		return nil
+	}
+	d.disabled = disabled
+	return d
+}
+
+func (d *DivElement) ensureInteract() *divInteract {
+	if d.interact == nil {
+		d.interact = &divInteract{}
+	}
+	return d.interact
+}
+
+func (d *DivElement) pruneInteract() {
+	if d.interact.isEmpty() {
+		d.interact = nil
+	}
+}
+
+// OnClick sets the primary click callback for this container; passing nil clears it.
+func (d *DivElement) OnClick(fn func(cx *Cx)) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onClick = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
+// OnDoubleClick sets the primary double-click callback for this container; passing nil clears it.
+func (d *DivElement) OnDoubleClick(fn func(cx *Cx)) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onDoubleClick = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
+// OnPointer sets the pointer event callback for this container; passing nil clears it.
+func (d *DivElement) OnPointer(fn PointerHandler) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onPointer = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
+// OnDrag sets the semantic drag callback for this container; passing nil clears it.
+func (d *DivElement) OnDrag(fn DragHandler) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onDrag = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
+// OnContextMenu sets the context-menu callback for this container; passing nil clears it.
+func (d *DivElement) OnContextMenu(fn ContextMenuHandler) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onContextMenu = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
 	return d
 }
 

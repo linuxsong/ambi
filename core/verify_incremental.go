@@ -13,7 +13,7 @@ import (
 	"github.com/linuxsong/ambi/internal/text"
 )
 
-const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagOwnDisabled
+const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive
 
 type oracleMismatchError struct {
 	msg string
@@ -880,7 +880,38 @@ func compareNodePair(
 	if err := compareNodeText(path, mn, rn); err != nil {
 		return err
 	}
+	if err := compareNodeInteract(path, mn, rn); err != nil {
+		return err
+	}
 	return compareNodeBoundary(path, mn, rn)
+}
+
+func compareNodeInteract(path string, mn, rn *RenderNode) error {
+	var mi, ri *interactCold
+	if mn.cold != nil {
+		mi = mn.cold.interact
+	}
+	if rn.cold != nil {
+		ri = rn.cold.interact
+	}
+	if (mi == nil) != (ri == nil) {
+		return mismatchf("%s interact presence mismatch: main=%v ref=%v", path, mi != nil, ri != nil)
+	}
+	if mi == nil {
+		return nil
+	}
+	if (mi.onClick == nil) != (ri.onClick == nil) ||
+		(mi.onDoubleClick == nil) != (ri.onDoubleClick == nil) ||
+		(mi.onPointer == nil) != (ri.onPointer == nil) ||
+		(mi.onDrag == nil) != (ri.onDrag == nil) ||
+		(mi.onContextMenu == nil) != (ri.onContextMenu == nil) {
+		return mismatchf("%s interact callback presence mismatch", path)
+	}
+	if len(mi.wrapPointers) != len(ri.wrapPointers) || len(mi.wrapContextMenus) != len(ri.wrapContextMenus) {
+		return mismatchf("%s interact wrapper chain len mismatch: main=(%d,%d) ref=(%d,%d)",
+			path, len(mi.wrapPointers), len(mi.wrapContextMenus), len(ri.wrapPointers), len(ri.wrapContextMenus))
+	}
+	return nil
 }
 
 func compareNodeHot(path string, mn, rn *RenderNode, mci, rci int) error {

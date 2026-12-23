@@ -250,6 +250,33 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 				},
 			},
 			{
+				name:    "tamper_interact_presence",
+				root:    Div().Style(plainStyle).OnClick(func(*Cx) {}).ID("ibox"),
+				wantSub: "interact presence mismatch",
+				mutate: func(_ *testing.T, hc *headlessCore) {
+					n := findNodeByID(hc.win.pipeline.tree.rootNode(), "ibox")
+					n.cold.interact = nil
+				},
+			},
+			{
+				name:    "tamper_interact_callback",
+				root:    Div().Style(plainStyle).OnClick(func(*Cx) {}).OnDrag(func(*Cx, DragEvent) {}).ID("icbox"),
+				wantSub: "interact callback presence mismatch",
+				mutate: func(_ *testing.T, hc *headlessCore) {
+					n := findNodeByID(hc.win.pipeline.tree.rootNode(), "icbox")
+					n.cold.interact.onDrag = nil
+				},
+			},
+			{
+				name:    "tamper_interact_wrapper_len",
+				root:    OnPointer(func(*Cx, PointerEvent) bool { return false }, Div().Style(plainStyle).OnClick(func(*Cx) {}).ID("iwbox")),
+				wantSub: "interact wrapper chain len mismatch",
+				mutate: func(_ *testing.T, hc *headlessCore) {
+					n := findNodeByID(hc.win.pipeline.tree.rootNode(), "iwbox")
+					n.cold.interact.wrapPointers = nil
+				},
+			},
+			{
 				name:    "tamper_global_keys_table",
 				root:    Div().GlobalKey(NewGlobalKey()).ID("gkbox"),
 				wantSub: "globalKeys",
@@ -1543,6 +1570,7 @@ func TestIncrementalOracleRefsTextEmptyAndErrors(t *testing.T) {
 	// Duplicate *Ref binding in same frame, static anonymous Div with flags/prevBounds, and hidden Text.
 	ref := NewRef()
 	hide := NewState(false)
+	anonDisabled := NewState(false)
 	hc := newOracleHeadless(t, corebridge.HeadlessConfig{
 		Root: Func(func(cx *Cx) Element {
 			h := hide.Get(cx)
@@ -1553,16 +1581,17 @@ func TestIncrementalOracleRefsTextEmptyAndErrors(t *testing.T) {
 			return Column(
 				Div().Ref(ref).Style(NewStyle().Width(10).Height(10).Build()),
 				Div().Ref(ref).Style(NewStyle().Width(10).Height(10).Build()),
-				Div(),
+				Div().Disabled(anonDisabled.Get(cx)),
 				Text("secret-hidden").Style(s.Build()).ID("ht"),
 			)
 		}),
 	})
 	defer hc.Close()
 	anon := hc.win.pipeline.tree.rootNode().children[0].children[2]
-	anon.flags |= flagHasHover | flagOwnDisabled
+	anon.flags |= flagHasHover
 	anon.prevBounds = Rect{X: 1, Y: 2, Width: 3, Height: 4}
 	hc.win.pipeline.tree.markDirty(anon, dirtyStyle)
+	anonDisabled.Set(true)
 	mustOracleFrame(t, hc)
 	hide.Set(true)
 	mustOracleFrame(t, hc)
@@ -1825,6 +1854,7 @@ func TestIncrementalRandomChanges(t *testing.T) {
 	propVal := NewState(1)
 	deepState := NewState(0)
 	paintCol := NewState(RGB(0x2266aa))
+	paintBoxDisabled := NewState(false)
 	items := NewList("k0", "k1", "k2")
 	gk := NewGlobalKey()
 	var savedRetry func()
@@ -1881,7 +1911,7 @@ func TestIncrementalRandomChanges(t *testing.T) {
 						},
 					}
 				}),
-				Div().Style(hoverStyle).Paint(PaintBindings{Background: paintCol}).ID("paint-box"),
+				Div().Style(hoverStyle).Disabled(paintBoxDisabled.Get(cx)).Paint(PaintBindings{Background: paintCol}).ID("paint-box"),
 			),
 			Each(itemsSlice, func(s string) string { return s }, func(_ *Cx, _ int, s string) Element {
 				return Text("e:" + s)
@@ -1993,9 +2023,12 @@ func TestIncrementalRandomChanges(t *testing.T) {
 			}
 			eachListHits++
 		case 11:
-			if node := findNodeByID(hc.win.pipeline.tree.rootNode(), "paint-box"); node != nil {
-				flags := []nodeFlags{flagHasHover, flagHasFocus, flagHasActive, flagOwnDisabled}
-				node.flags ^= flags[rng.IntN(len(flags))]
+			pick := rng.IntN(4)
+			if pick == 3 {
+				paintBoxDisabled.Set(!paintBoxDisabled.Peek())
+			} else if node := findNodeByID(hc.win.pipeline.tree.rootNode(), "paint-box"); node != nil {
+				flags := []nodeFlags{flagHasHover, flagHasFocus, flagHasActive}
+				node.flags ^= flags[pick]
 				hc.win.pipeline.tree.markDirty(node, dirtyStyle)
 			}
 		case 12:

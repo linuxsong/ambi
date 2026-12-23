@@ -510,6 +510,7 @@ func (t *treeStore) rootNode() *RenderNode {
 func (t *treeStore) baseCx() *Cx {
 	return &Cx{
 		app:            t.app,
+		tree:           t,
 		theme:          t.app.Theme(),
 		themeDep:       t.themeDep,
 		layoutDir:      t.effectiveLayoutDir(),
@@ -697,6 +698,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		clear(c.eachMap)
 		c.eachMap = nil
 		c.boundary = nil
+		c.interact = nil
 	}
 	n.children = nil
 	t.arena.markDead(n)

@@ -68,11 +68,9 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 	if n == nil {
 		return corebridge.InspectInfo{}, fmt.Errorf("core: node %d not found", id)
 	}
-	geomNode := n
-	if n.isTransparentHost() {
-		if vis := firstVisualChild(n); vis != nil {
-			geomNode = vis
-		}
+	geomNode := eventGeometryNode(n)
+	if geomNode == nil {
+		geomNode = n
 	}
 	rs, isResolved := geomNode.effectiveResolvedStyle()
 	th := w.effectiveThemeForNode(geomNode)
@@ -581,6 +579,14 @@ func (hc *headlessCore) InspectPath(path string) (corebridge.InspectInfo, error)
 		return corebridge.InspectInfo{}, err
 	}
 	return hc.win.inspectNode(nid)
+}
+
+func (hc *headlessCore) HitTest(x, y float32) (uint64, bool) {
+	if hc.isClosed() {
+		return 0, false
+	}
+	id, ok := hc.win.hitTest(Point{X: x, Y: y})
+	return uint64(id), ok
 }
 
 func (hc *headlessCore) Counters() corebridge.FrameCounters {

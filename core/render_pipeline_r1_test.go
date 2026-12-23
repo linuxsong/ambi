@@ -19,19 +19,19 @@ func TestR1CleanAncestorPassThrough(t *testing.T) {
 			Hover(NewStyle().Background(RGB(0x333333)).Build()).Build()
 		staticStyle := NewStyle().FontSize(20).LayoutDirection(LayoutDirectionRightToLeft).Hidden(true).Build()
 
+		ancDisabled := NewState(false)
 		rootEl := Div(
-			Func(func(*Cx) Element {
+			Func(func(cx *Cx) Element {
 				return Div(
 					Div(
 						Text("leaf").Style(hoverChild),
 					).Style(dynStyle),
-				).Style(staticStyle).Private()
+				).Style(staticStyle).Private().Disabled(ancDisabled.Get(cx))
 			}),
 		)
 		pipe.runSyncFrame(rootEl, 200, 120, 1)
 		staticAnc := tree.rootNode().children[0].children[0]
-		staticAnc.flags |= flagOwnDisabled
-		tree.markDirty(staticAnc, dirtyStyle)
+		ancDisabled.Set(true)
 		pipe.runSyncFrame(rootEl, 200, 120, 1)
 
 		dynAnc := staticAnc.children[0]
@@ -142,15 +142,15 @@ func TestR1NewChildBubblesSubDirtyStyleAfterAttach(t *testing.T) {
 func TestR1StyleResolveConvergence(t *testing.T) {
 	t.Run("static node under disabled ancestor stays cold nil", func(t *testing.T) {
 		_, tree, pipe := newTestPipeline()
-		rootEl := Div(
-			Div().Style(NewStyle().Width(20).Height(20).Background(ColorSurface).Build()),
-		)
-		pipe.runSyncFrame(rootEl, 200, 100, 1)
+		childStyle := NewStyle().Width(20).Height(20).Background(ColorSurface).Build()
+		pipe.runSyncFrame(Div(Div().Style(childStyle)), 200, 100, 1)
 		root := tree.rootNode()
 		child := root.children[0]
-		root.flags |= flagOwnDisabled
-		tree.markDirty(root, dirtyStyle)
-		pipe.runSyncFrame(rootEl, 200, 100, 1)
+		tree.rootSub.state = computedDirty
+		pipe.runSyncFrame(Div(Div().Style(childStyle)).Disabled(true), 200, 100, 1)
+		if root.cold != nil {
+			t.Fatal("disabled static root Div must keep cold == nil")
+		}
 		if child.cold != nil {
 			t.Fatal("static child under disabled ancestor must keep cold == nil")
 		}

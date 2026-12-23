@@ -385,6 +385,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	effDisabled := n.flags&flagOwnDisabled != 0 || ctx.disabled
 	desiredStateFlags := n.flags & (flagHasHover | flagHasFocus | flagHasActive)
 	if effDisabled {
+		desiredStateFlags &^= flagHasHover | flagHasActive
 		desiredStateFlags |= flagDisabled
 	}
 
@@ -461,7 +462,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	dyn.hasResolved = true
 	dyn.hasRawTextColor = hasRawText
 	dyn.lastRawTextColor = rawText
-	dyn.lastStateFlags = n.flags & stateStyleFlags
+	dyn.lastStateFlags = desiredStateFlags
 
 	childInh := diffInheritedMask(&p.styleScratch, oldHasRaw, oldRaw, dst, hasRawText, rawText) | fbInh
 	if n.flags&flagHidden != prevFlags&flagHidden {

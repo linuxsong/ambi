@@ -571,12 +571,12 @@ func (r *Renderer) flushLayerRefs(lc *layerContext, dst *image.RGBA, fp *framePl
 	lc.hasDrawn = true
 	w, h := dst.Rect.Dx(), dst.Rect.Dy()
 	bandCount := (h + bandHeight - 1) / bandHeight
+	if err := r.chargeLayerBandExpansion(lc.refs, fp, bandCount); err != nil {
+		return err
+	}
 	procs := runtime.GOMAXPROCS(0)
 	if allowParallel && w*h >= parallelMinPixels && procs > 1 && runtime.GOOS != "js" && bandCount > 1 {
-		localBuckets, err := r.bucketLayerRefs(lc.refs, fp, bandCount)
-		if err != nil {
-			return err
-		}
+		localBuckets := buildLayerBuckets(lc.refs, fp, bandCount)
 		lc.refs = lc.refs[:0]
 		r.renderBands(dst, scene.Color{}, false, fp, localBuckets)
 		return nil
@@ -596,7 +596,33 @@ func (r *Renderer) flushLayerRefs(lc *layerContext, dst *image.RGBA, fp *framePl
 	return nil
 }
 
-func (r *Renderer) bucketLayerRefs(refs []bandRef, fp *framePlan, bandCount int) ([][]bandRef, error) {
+// chargeLayerBandExpansion charges extra band slots beyond the 1 slot already
+// recorded by emitTargetRef so single-threaded and parallel layer flushes share
+// the exact same maxFrameBandItems accounting.
+func (r *Renderer) chargeLayerBandExpansion(refs []bandRef, fp *framePlan, bandCount int) error {
+	if bandCount <= 1 {
+		return nil
+	}
+	for _, ref := range refs {
+		rect := refRect(fp, ref)
+		if rect.empty() {
+			continue
+		}
+		b0 := max(rect.y0/bandHeight, 0)
+		b1 := min((rect.y1-1)/bandHeight, bandCount-1)
+		extra := b1 - b0
+		if extra <= 0 {
+			continue
+		}
+		if extra > r.maxFrameBandItems-fp.bandItemCount {
+			return fmt.Errorf("swrender: frame band items exceed limit %d", r.maxFrameBandItems)
+		}
+		fp.bandItemCount += extra
+	}
+	return nil
+}
+
+func buildLayerBuckets(refs []bandRef, fp *framePlan, bandCount int) [][]bandRef {
 	localBuckets := make([][]bandRef, bandCount)
 	for _, ref := range refs {
 		rect := refRect(fp, ref)
@@ -606,17 +632,10 @@ func (r *Renderer) bucketLayerRefs(refs []bandRef, fp *framePlan, bandCount int)
 		b0 := max(rect.y0/bandHeight, 0)
 		b1 := min((rect.y1-1)/bandHeight, bandCount-1)
 		for b := b0; b <= b1; b++ {
-			// emitTargetRef already charged 1 slot for this ref.
-			if b > b0 {
-				if fp.bandItemCount >= r.maxFrameBandItems {
-					return nil, fmt.Errorf("swrender: frame band items exceed limit %d", r.maxFrameBandItems)
-				}
-				fp.bandItemCount++
-			}
 			localBuckets[b] = append(localBuckets[b], ref)
 		}
 	}
-	return localBuckets, nil
+	return localBuckets
 }
 
 func refRect(fp *framePlan, ref bandRef) intRect {

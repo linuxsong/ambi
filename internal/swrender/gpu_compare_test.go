@@ -316,6 +316,62 @@ func TestSWRenderMatchesGPU(t *testing.T) {
 				return &sc
 			},
 		},
+		{
+			name:     "RoundedShadowW220R100Blur6001",
+			maxRMSE:  8.0,
+			maxLocal: 7,
+			build: func() *scene.Scene {
+				var sc scene.Scene
+				sc.Reset(260, 260, scene.Color{R: 1, G: 1, B: 1, A: 1})
+				sc.AddShadow(scene.Shadow{
+					Bounds: scene.Rect{X: 20, Y: 20, W: 220, H: 220}, Radii: scene.UniformRadii(100),
+					Blur: 6.001, Color: scene.Color{R: 0, G: 0, B: 0, A: 1},
+				})
+				return &sc
+			},
+		},
+		{
+			name:     "RoundedShadowW300R140Blur6001",
+			maxRMSE:  8.0,
+			maxLocal: 7,
+			build: func() *scene.Scene {
+				var sc scene.Scene
+				sc.Reset(340, 340, scene.Color{R: 1, G: 1, B: 1, A: 1})
+				sc.AddShadow(scene.Shadow{
+					Bounds: scene.Rect{X: 20, Y: 20, W: 300, H: 300}, Radii: scene.UniformRadii(140),
+					Blur: 6.001, Color: scene.Color{R: 0, G: 0, B: 0, A: 1},
+				})
+				return &sc
+			},
+		},
+		{
+			name:     "RoundedShadowWideW420R140Blur8",
+			maxRMSE:  8.0,
+			maxLocal: 7,
+			build: func() *scene.Scene {
+				var sc scene.Scene
+				sc.Reset(460, 380, scene.Color{R: 1, G: 1, B: 1, A: 1})
+				sc.AddShadow(scene.Shadow{
+					Bounds: scene.Rect{X: 20, Y: 20, W: 420, H: 340}, Radii: scene.UniformRadii(140),
+					Blur: 8.0, Color: scene.Color{R: 0, G: 0, B: 0, A: 1},
+				})
+				return &sc
+			},
+		},
+		{
+			name:     "RoundedShadowDownsampleCritW240R96Blur8",
+			maxRMSE:  8.0,
+			maxLocal: 7,
+			build: func() *scene.Scene {
+				var sc scene.Scene
+				sc.Reset(280, 280, scene.Color{R: 1, G: 1, B: 1, A: 1})
+				sc.AddShadow(scene.Shadow{
+					Bounds: scene.Rect{X: 20, Y: 20, W: 240, H: 240}, Radii: scene.UniformRadii(96),
+					Blur: 8.0, Color: scene.Color{R: 0, G: 0, B: 0, A: 1},
+				})
+				return &sc
+			},
+		},
 	}
 
 	for _, tc := range cases {

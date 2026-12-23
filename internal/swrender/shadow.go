@@ -8,11 +8,12 @@ import (
 )
 
 const (
-	erfLUTMaxArg      = 4.0
-	minShadowSigma    = 0.2
-	shadowDownBlurMin = 6.0
-	invSqrt2          = 0.7071067811865476
-	sqrt2Pi           = 2.5066282746310002
+	erfLUTMaxArg         = 4.0
+	minShadowSigma       = 0.2
+	shadowDownBlurMin    = 8.0
+	shadowDownRadiusCoef = 6.0
+	invSqrt2             = 0.7071067811865476
+	sqrt2Pi              = 2.5066282746310002
 )
 
 type compiledShadow struct {
@@ -125,9 +126,11 @@ func compileShadow(sh *scene.Shadow, dx, dy float32, scissor intRect, clipHead i
 		scissor:  intRect{x0: sx0, y0: sy0, x1: sx1, y1: sy1},
 	}
 	initShadowSafeGrid(&cs)
-	// Only downsample the four safe corners of a non-degenerate 9-grid shadow.
-	// Degenerate high-curvature shadows (circles/pills) always evaluate full-res.
-	cs.downsample = cs.useNineGrid && sh.Blur > shadowDownBlurMin
+	// Downsample the four safe corners of a non-degenerate 9-grid shadow only
+	// when vertical blur slope is wide enough (Blur >= 8) and corner curvature
+	// relative to sigma keeps 2px bilinear interpolation ripple within 3% (7 LSB).
+	maxR := float64(max(max(spreadR[0], spreadR[1]), max(spreadR[2], spreadR[3])))
+	cs.downsample = cs.useNineGrid && sh.Blur >= shadowDownBlurMin && maxR <= shadowDownRadiusCoef*sigma*sigma
 	return cs, cs.scissor, true
 }
 

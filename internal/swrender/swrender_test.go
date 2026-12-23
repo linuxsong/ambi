@@ -394,25 +394,40 @@ func TestValidationAndFrameBudgets(t *testing.T) {
 			t.Fatal("expected maxFrameLoadBytes error on second negative glyph cache entry")
 		}
 
-		// Parallel offscreen layer band expansion must enforce maxFrameBandItems.
-		if runtime.GOOS != "js" && runtime.GOMAXPROCS(0) > 1 {
-			rb6 := New()
-			rb6.maxFrameBandItems = 3
+		// Parallel and single-threaded offscreen layer band expansion share the exact same maxFrameBandItems accounting.
+		makeLayerBandScene := func() *scene.Scene {
 			var layBandSc scene.Scene
 			layBandSc.Reset(640, 480, scene.Color{A: 1})
 			layBandSc.PushLayer(scene.Layer{Bounds: scene.Rect{W: 640, H: 480}, Opacity: 0.9, Scale: 1})
 			layBandSc.AddQuad(scene.Quad{Bounds: scene.Rect{W: 640, H: 480}, Fill: scene.Color{R: 1, A: 0.5}})
 			layBandSc.AddQuad(scene.Quad{Bounds: scene.Rect{W: 100, H: 100}, Fill: scene.Color{G: 1, A: 0.5}})
 			layBandSc.PopLayer()
-			if _, err := rb6.RenderImage(&layBandSc, nil); err == nil {
+			return &layBandSc
+		}
+		if runtime.GOOS != "js" && runtime.GOMAXPROCS(0) > 1 {
+			rb6 := New()
+			rb6.maxFrameBandItems = 3
+			if _, err := rb6.RenderImage(makeLayerBandScene(), nil); err == nil {
 				t.Fatal("expected maxFrameBandItems error on parallel offscreen layer expansion")
 			}
 			if len(rb6.layerPool) != 1 {
 				t.Fatalf("expected failed offscreen layer returned to pool, got %d", len(rb6.layerPool))
 			}
 		}
+		rb6st := New()
+		rb6st.maxFrameBandItems = 3
+		prevProcs := runtime.GOMAXPROCS(1)
+		_, stErr := rb6st.RenderImage(makeLayerBandScene(), nil)
+		runtime.GOMAXPROCS(prevProcs)
+		if stErr == nil {
+			t.Fatal("expected maxFrameBandItems error on single-threaded offscreen layer expansion")
+		}
+		if len(rb6st.layerPool) != 1 {
+			t.Fatalf("expected failed single-threaded offscreen layer returned to pool, got %d", len(rb6st.layerPool))
+		}
 
-		// Duplicate CmdClip commands reuse interned entries; distinct chains enforce maxFrameClips.
+		// Duplicate CmdClip commands reuse interned entries; distinct dx/dy gets separate entries;
+		// distinct chains enforce maxFrameClips.
 		rb7 := New()
 		rb7.maxFrameClips = 1
 		var dupClipSc scene.Scene
@@ -425,6 +440,25 @@ func TestValidationAndFrameBudgets(t *testing.T) {
 		if _, err := rb7.RenderImage(&dupClipSc, nil); err != nil {
 			t.Fatalf("expected repeated CmdClip to deduplicate within maxFrameClips=1, got: %v", err)
 		}
+		rb7.maxFrameClips = 4
+		fp := &framePlan{}
+		id0, err := rb7.compileClipChain(fp, &dupClipSc, 0, 0, 0)
+		if err != nil {
+			t.Fatalf("compileClipChain(0,0) failed: %v", err)
+		}
+		id0Dup, err := rb7.compileClipChain(fp, &dupClipSc, 0, 0, 0)
+		if err != nil || id0Dup != id0 || len(fp.clips) != 1 {
+			t.Fatalf("same mask/dx/dy = (%d,%v,len=%d), want (%d,nil,1)", id0Dup, err, len(fp.clips), id0)
+		}
+		idOff, err := rb7.compileClipChain(fp, &dupClipSc, 0, 4, 8)
+		if err != nil || idOff == id0 || len(fp.clips) != 2 {
+			t.Fatalf("same mask different dx/dy = (%d,%v,len=%d), want distinct idx with len=2", idOff, err, len(fp.clips))
+		}
+		idOffDup, err := rb7.compileClipChain(fp, &dupClipSc, 0, 4, 8)
+		if err != nil || idOffDup != idOff || len(fp.clips) != 2 {
+			t.Fatalf("same mask/offset repeat = (%d,%v,len=%d), want (%d,nil,2)", idOffDup, err, len(fp.clips), idOff)
+		}
+		rb7.maxFrameClips = 1
 		dupClipSc.ClipMasks = append(dupClipSc.ClipMasks, scene.ClipMask{Rect: scene.Rect{W: 20, H: 20}, Radii: scene.UniformRadii(4), Parent: -1})
 		dupClipSc.Clips = append(dupClipSc.Clips, scene.Clip{Rect: scene.Rect{W: 20, H: 20}, MaskIndex: 1})
 		dupClipSc.Cmds = append(dupClipSc.Cmds, scene.Cmd{Kind: scene.CmdClip, Start: 1})
@@ -653,12 +687,30 @@ func TestShadowsSeparableAndRoundedSafeGrid(t *testing.T) {
 	if !hugeShadow.useNineGrid || hugeShadow.ix0 != 0 || hugeShadow.ix1 != 64 || hugeShadow.iy0 != 0 || hugeShadow.iy1 != 64 {
 		t.Fatalf("huge shadow safe grid = %+v, want clamped [0,64)x[0,64)", hugeShadow)
 	}
-	// Degenerate rounded shadow with Blur > 6 must stay full-resolution (downsample == false).
-	degSh, _, ok := compileShadow(&scene.Shadow{
-		Bounds: scene.Rect{X: 10, Y: 10, W: 300, H: 300}, Radii: scene.UniformRadii(150), Blur: 6.01, Color: scene.Color{A: 1},
-	}, 0, 0, intRect{x0: 0, y0: 0, x1: 340, y1: 340}, -1, nil)
-	if !ok || degSh.useNineGrid || degSh.downsample {
-		t.Fatalf("degenerate shadow = (ok=%v useNineGrid=%v downsample=%v), want (true, false, false)", ok, degSh.useNineGrid, degSh.downsample)
+	// Verify rounded shadow downsampling admission rule (useNineGrid && Blur >= 8 && maxR <= 6*sigma^2).
+	downCases := []struct {
+		name           string
+		w, h, r, blur  float32
+		wantNineGrid   bool
+		wantDownsample bool
+	}{
+		{"degenerate_circle_blur601", 300, 300, 150, 6.01, false, false},
+		{"ninegrid_blur_below_8", 180, 180, 60, 6.01, true, false},
+		{"ninegrid_w220_r100_blur6001", 220, 220, 100, 6.001, true, false},
+		{"ninegrid_wide_r140_blur8_over_curv", 600, 340, 140, 8.0, true, false},
+		{"ninegrid_huge_r1000_blur12_over_curv", 2000, 2000, 1000, 12.0, false, false},
+		{"ninegrid_wide_r1000_blur12_over_curv", 2200, 2200, 1000, 12.0, true, false},
+		{"ninegrid_critical_w240_r96_blur8", 240, 240, 96, 8.0, true, true},
+		{"ninegrid_card_r14_blur12", 180, 120, 14, 12.0, true, true},
+	}
+	for _, tc := range downCases {
+		cs, _, ok := compileShadow(&scene.Shadow{
+			Bounds: scene.Rect{X: 20, Y: 20, W: tc.w, H: tc.h}, Radii: scene.UniformRadii(tc.r), Blur: tc.blur, Color: scene.Color{A: 1},
+		}, 0, 0, intRect{x0: 0, y0: 0, x1: int(tc.w) + 60, y1: int(tc.h) + 60}, -1, nil)
+		if !ok || cs.useNineGrid != tc.wantNineGrid || cs.downsample != tc.wantDownsample {
+			t.Fatalf("%s: got (ok=%v useNineGrid=%v downsample=%v), want (true, %v, %v)",
+				tc.name, ok, cs.useNineGrid, cs.downsample, tc.wantNineGrid, tc.wantDownsample)
+		}
 	}
 	sc.Shadows = append(sc.Shadows, scene.Shadow{
 		Bounds: scene.Rect{X: 10, Y: 10, W: 20, H: 20},

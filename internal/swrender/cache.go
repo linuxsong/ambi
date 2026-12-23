@@ -35,7 +35,7 @@ const (
 	defaultMaxFrameLayers   = 64_000_000
 	defaultMaxLayerDepth    = 64
 	defaultMaxFrameLoad     = 64 << 20
-	defaultMaxFrameClips    = 1 << 20
+	defaultMaxFrameClips    = 65536
 
 	bandHeight        = 64
 	parallelMinPixels = 262_144

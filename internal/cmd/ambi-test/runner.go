@@ -185,10 +185,23 @@ func (r *Runner) ResolveSteps(explicitTier string) (tier Tier, steps []string, r
 	return tier, steps, runName, fullDaily, nil
 }
 
-// remotePrestartAfterIndex returns the index of the last local Exclusive step
-// preceding the first gui or gui-if-touched step, or -1 if remote Linux
-// pre-start should run before the step loop (or is not needed).
-func remotePrestartAfterIndex(m Manifest, steps []string) int {
+type remotePrestartMode int
+
+const (
+	remotePrestartNone remotePrestartMode = iota
+	remotePrestartBeforeLoop
+	remotePrestartAfterIndex
+)
+
+type remotePrestartSchedule struct {
+	mode       remotePrestartMode
+	afterIndex int
+}
+
+// planRemotePrestart determines whether remote Linux pre-start should be
+// skipped, launched before the step loop, or launched after the last local
+// Exclusive step preceding the first gui or gui-if-touched step.
+func planRemotePrestart(m Manifest, steps []string) remotePrestartSchedule {
 	firstGUI := -1
 	for i, name := range steps {
 		if name == "gui" || name == "gui-if-touched" {
@@ -197,7 +210,7 @@ func remotePrestartAfterIndex(m Manifest, steps []string) int {
 		}
 	}
 	if firstGUI <= 0 {
-		return -1
+		return remotePrestartSchedule{mode: remotePrestartNone}
 	}
 	lastExcl := -1
 	for i, name := range steps[:firstGUI] {
@@ -205,7 +218,10 @@ func remotePrestartAfterIndex(m Manifest, steps []string) int {
 			lastExcl = i
 		}
 	}
-	return lastExcl
+	if lastExcl >= 0 {
+		return remotePrestartSchedule{mode: remotePrestartAfterIndex, afterIndex: lastExcl}
+	}
+	return remotePrestartSchedule{mode: remotePrestartBeforeLoop}
 }
 
 // RunTier executes commit, stage, or daily (or a custom AMBI_TEST_STEPS run).
@@ -273,11 +289,8 @@ func (r *Runner) RunTier(explicitTier string) int {
 				_ = os.RemoveAll(tmpDir)
 			})
 		}
-		unregWorktree := cleanups.push(cleanupWorktree)
-		defer func() {
-			cleanupWorktree()
-			unregWorktree()
-		}()
+		runOrYieldWorktree := cleanups.pushScoped(cleanupWorktree, cleanupWorktree)
+		defer runOrYieldWorktree()
 
 		// Link untracked native libraries (falling back to the main repo via
 		// --git-common-dir when invoked from a linked worktree after verifying
@@ -365,8 +378,8 @@ func (r *Runner) RunTier(explicitTier string) int {
 		headRev:   headRev,
 		cleanups:  &cleanups,
 	}
-	prestartAfter := remotePrestartAfterIndex(r.Manifest, steps)
-	if prestartAfter < 0 {
+	prestart := planRemotePrestart(r.Manifest, steps)
+	if prestart.mode == remotePrestartBeforeLoop {
 		r.maybeStartRemoteLinuxPrestart(rootCtx, stepTimeout, steps, ctx)
 	}
 	defer func() {
@@ -401,20 +414,22 @@ func (r *Runner) RunTier(explicitTier string) int {
 		if code == 1 && !keepGoing {
 			break
 		}
-		if i == prestartAfter {
+		if prestart.mode == remotePrestartAfterIndex && i == prestart.afterIndex {
 			// Pass rootCtx so the pre-started task outlives the finished step.
 			r.maybeStartRemoteLinuxPrestart(rootCtx, stepTimeout, steps, ctx)
 		}
 	}
 
-	if rem := ctx.consumeRemote(); rem != nil {
-		rem.stopAndWait()
-		appendRemoteEnvReport(logDir, "", rem, rem.wait())
+	if rootCtx.Err() == nil {
+		if rem := ctx.consumeRemote(); rem != nil {
+			rem.stopAndWait()
+			appendRemoteEnvReport(logDir, "", rem, rem.wait())
+		}
 	}
 
 	overall := SummarizeExitCodes(results)
 	// An interrupted run records nothing: its stopped steps did not fail.
-	recorded := signals.finish(func() {
+	recorded := signals.claimAndFinish(func() {
 		if fullDaily {
 			r.recordDaily(overall, steps, results, headRev, logDir)
 		}
@@ -434,6 +449,7 @@ func (r *Runner) RunTier(explicitTier string) int {
 	default:
 		fmt.Fprintln(r.Stdout, "test: FAIL")
 	}
+	cleanups.runAll()
 	return overall
 }
 
@@ -525,9 +541,12 @@ type cleanupEntry struct {
 // standalone benchmark signal handler so step cleanups run before worktree
 // teardown without signal-handler data races or preemption.
 type cleanupStack struct {
-	mu      sync.Mutex
-	nextID  uint64
-	entries []cleanupEntry
+	mu         sync.Mutex
+	nextID     uint64
+	entries    []cleanupEntry
+	draining   bool
+	inFlight   int
+	inFlightCh chan struct{}
 }
 
 func (s *cleanupStack) push(fn func()) (unregister func()) {
@@ -551,12 +570,90 @@ func (s *cleanupStack) push(fn func()) (unregister func()) {
 	}
 }
 
+// beginDrain prevents subsequent pushScoped normal-path closures from starting
+// while a signal shutdown drains the stack.
+func (s *cleanupStack) beginDrain() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.draining = true
+	s.mu.Unlock()
+}
+
+// pushScoped registers a resource cleanup owned jointly by normal scope exit
+// (onNormal) and signal teardown (onSignal). The returned closure either runs
+// onNormal once (blocking runAll until it completes) or yields when draining or
+// already executed by runAll.
+func (s *cleanupStack) pushScoped(onSignal, onNormal func()) (runOrYield func()) {
+	if s == nil {
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				if onNormal != nil {
+					onNormal()
+				}
+			})
+		}
+	}
+	if onSignal == nil && onNormal == nil {
+		return func() {}
+	}
+	s.mu.Lock()
+	s.nextID++
+	id := s.nextID
+	s.entries = append(s.entries, cleanupEntry{id: id, fn: onSignal})
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		if s.draining {
+			s.mu.Unlock()
+			return
+		}
+		found := false
+		for i := len(s.entries) - 1; i >= 0; i-- {
+			if s.entries[i].id == id {
+				s.entries = append(s.entries[:i], s.entries[i+1:]...)
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.mu.Unlock()
+			return
+		}
+		s.inFlight++
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			s.inFlight--
+			if s.inFlight == 0 && s.inFlightCh != nil {
+				close(s.inFlightCh)
+				s.inFlightCh = nil
+			}
+			s.mu.Unlock()
+		}()
+		if onNormal != nil {
+			onNormal()
+		}
+	}
+}
+
 func (s *cleanupStack) runAll() {
 	if s == nil {
 		return
 	}
 	for {
 		s.mu.Lock()
+		if s.inFlight > 0 {
+			if s.inFlightCh == nil {
+				s.inFlightCh = make(chan struct{})
+			}
+			ch := s.inFlightCh
+			s.mu.Unlock()
+			<-ch
+			continue
+		}
 		n := len(s.entries)
 		if n == 0 {
 			s.mu.Unlock()
@@ -565,9 +662,19 @@ func (s *cleanupStack) runAll() {
 		fn := s.entries[n-1].fn
 		s.entries = s.entries[:n-1]
 		s.mu.Unlock()
-		fn()
+		if fn != nil {
+			fn()
+		}
 	}
 }
+
+type signalPhase int
+
+const (
+	signalPhaseRunning signalPhase = iota
+	signalPhaseClaimed
+	signalPhaseShuttingDown
+)
 
 // signalHandler runs the cleanups on SIGINT, SIGTERM or SIGHUP (see
 // shutdownSignals): it cancels the run, which stops the running step's
@@ -577,9 +684,9 @@ type signalHandler struct {
 	sigCh  chan os.Signal
 	doneCh chan struct{}
 
-	mu           sync.Mutex
-	stopped      bool
-	shuttingDown bool
+	mu      sync.Mutex
+	stopped bool
+	phase   signalPhase
 }
 
 func installCleanupSignalHandler(cancel context.CancelFunc, stack *cleanupStack) *signalHandler {
@@ -592,31 +699,64 @@ func installCleanupSignalHandler(cancel context.CancelFunc, stack *cleanupStack)
 			return
 		case sig = <-h.sigCh:
 		}
-		if !h.beginShutdown() {
-			return
-		}
-		code := signalExitCode(sig)
-		go func() {
-			<-h.sigCh
-			os.Exit(code)
-		}()
-		if cancel != nil {
-			cancel()
-		}
-		stack.runAll()
-		os.Exit(code)
+		h.onFirstSignal(sig, cancel, stack, os.Exit)
 	}()
 	return h
+}
+
+func (h *signalHandler) onFirstSignal(sig os.Signal, cancel context.CancelFunc, stack *cleanupStack, exitFn func(int)) {
+	h.mu.Lock()
+	if h.stopped || h.phase == signalPhaseShuttingDown {
+		h.mu.Unlock()
+		return
+	}
+	if h.phase == signalPhaseClaimed {
+		h.mu.Unlock()
+		select {
+		case <-h.doneCh:
+			return
+		default:
+		}
+		select {
+		case <-h.doneCh:
+			return
+		case s2 := <-h.sigCh:
+			exitFn(signalExitCode(s2))
+			return
+		}
+	}
+	h.phase = signalPhaseShuttingDown
+	h.mu.Unlock()
+
+	code := signalExitCode(sig)
+	secondDone := make(chan struct{})
+	defer close(secondDone)
+	go func() {
+		select {
+		case <-secondDone:
+			return
+		case <-h.doneCh:
+			return
+		case <-h.sigCh:
+			exitFn(code)
+		}
+	}()
+	stack.beginDrain()
+	if cancel != nil {
+		cancel()
+	}
+	stack.runAll()
+	exitFn(code)
 }
 
 // beginShutdown marks the run as interrupted unless it already finished.
 func (h *signalHandler) beginShutdown() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.stopped {
+	if h.stopped || h.phase != signalPhaseRunning {
 		return false
 	}
-	h.shuttingDown = true
+	h.phase = signalPhaseShuttingDown
 	return true
 }
 
@@ -626,10 +766,25 @@ func (h *signalHandler) beginShutdown() bool {
 func (h *signalHandler) finish(fn func()) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.shuttingDown {
+	if h.phase == signalPhaseShuttingDown {
 		return false
 	}
 	fn()
+	return true
+}
+
+// claimAndFinish atomically runs fn and claims normal teardown so a late first
+// signal lets normal teardown finish (while a second signal still exits at once).
+func (h *signalHandler) claimAndFinish(fn func()) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopped || h.phase != signalPhaseRunning {
+		return false
+	}
+	if fn != nil {
+		fn()
+	}
+	h.phase = signalPhaseClaimed
 	return true
 }
 
@@ -638,14 +793,23 @@ func (h *signalHandler) finish(fn func()) bool {
 // the run cannot exit with a step's status first.
 func (h *signalHandler) stop() {
 	h.mu.Lock()
-	h.stopped = true
-	down := h.shuttingDown
-	h.mu.Unlock()
-	if down {
+	if h.stopped {
+		h.mu.Unlock()
+		return
+	}
+	if h.phase == signalPhaseShuttingDown {
+		h.stopped = true
+		h.mu.Unlock()
 		select {}
 	}
-	signal.Stop(h.sigCh)
-	close(h.doneCh)
+	h.stopped = true
+	h.mu.Unlock()
+	if h.sigCh != nil {
+		signal.Stop(h.sigCh)
+	}
+	if h.doneCh != nil {
+		close(h.doneCh)
+	}
 }
 
 func raceScopeForTier(tier Tier) string {
@@ -777,11 +941,7 @@ func (r *Runner) runStep(name string, ctx *stepContext, out io.Writer) int {
 				return 1
 			}
 			if !ok {
-				if err := WriteStateLine(r.StateDir, "bench-base", ctx.headRev); err != nil {
-					fmt.Fprintf(out, "bench: write bench-base: %v\n", err)
-					return 1
-				}
-				fmt.Fprintf(out, "bench: first daily run, baseline is now %s\n", ctx.headRev)
+				fmt.Fprintf(out, "bench: first daily run, baseline will be set to %s when daily completes\n", ctx.headRev)
 				return 0
 			}
 			base = bb
@@ -842,17 +1002,19 @@ func (r *Runner) holdExclusiveLock(ctx *stepContext, step string, out io.Writer)
 	}
 	lockPath := ResolveExclusiveLockPath(r.Config)
 	meta := BuildLockMeta(ctx.workDir, step, string(ctx.tier), ctx.headRev, r.Now())
-	lock, err := acquireLockWith(lockPath, true, meta, lockWait, r.lockPollInterval, out, r.Now, time.Sleep)
+	lock, err := acquireLockContextWith(ctx.ctx, lockPath, true, meta, lockWait, r.lockPollInterval, out, r.Now, sleepContext)
 	if err != nil {
 		fmt.Fprintf(out, "%s: %v\n", step, err)
 		return nil, false
 	}
 	ctx.exclusiveOwnerPID = os.Getpid()
-	unregLock := ctx.cleanups.push(func() { lock.Release() })
+	runOrYield := ctx.cleanups.pushScoped(
+		func() { _ = lock.release() },
+		func() { _ = lock.release() },
+	)
 	return func() {
 		ctx.exclusiveOwnerPID = 0
-		lock.Release()
-		unregLock()
+		runOrYield()
 	}, true
 }
 
@@ -1228,17 +1390,16 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 			}
 		}
 		lockPath := ResolveExclusiveLockPath(r.Config)
-		meta := BuildLockMeta(ctx.workDir, stepName, string(ctx.tier), ctx.headRev, r.Now())
-		lock, lockErr := acquireLockWith(lockPath, false, meta, lockWait, r.lockPollInterval, out, r.Now, time.Sleep)
+		lock, lockErr := acquireLockContextWith(ctx.ctx, lockPath, false, LockMeta{}, lockWait, r.lockPollInterval, out, r.Now, sleepContext)
 		if lockErr != nil {
 			fmt.Fprintf(out, "gui: %v\n", lockErr)
 			return 1
 		}
-		unregLock := ctx.cleanups.push(func() { lock.Release() })
-		defer func() {
-			lock.Release()
-			unregLock()
-		}()
+		runOrYieldLock := ctx.cleanups.pushScoped(
+			func() { _ = lock.release() },
+			func() { _ = lock.release() },
+		)
+		defer runOrYieldLock()
 
 		for i := range targets {
 			if !targets[i].isRemoteLinux {
@@ -1246,11 +1407,18 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 			}
 			rem := ctx.consumeRemote()
 			prevSess := ""
-			if rem != nil && !slices.Equal(rem.groups, targets[i].remotePlan.groups) {
-				prevSess = rem.session
-				rem.stopAndWait()
-				appendRemoteEnvReport(ctx.logDir, stepName+"-prestarted", rem, rem.wait())
-				rem = nil
+			if rem != nil {
+				_, _, _, _, _, remClass, _ := rem.snapshotInfo()
+				if remClass == remoteOutcomePrepLockSkipped {
+					prevSess = rem.session
+					_ = rem.wait()
+					rem = nil
+				} else if !slices.Equal(rem.groups, targets[i].remotePlan.groups) {
+					prevSess = rem.session
+					rem.stopAndWait()
+					appendRemoteEnvReport(ctx.logDir, stepName+"-prestarted", rem, rem.wait())
+					rem = nil
+				}
 			}
 			if rem == nil {
 				sess := newSessionID()
@@ -1262,7 +1430,7 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 					workDir = r.RepoDir
 				}
 				var taskErr error
-				rem, taskErr = r.newRemoteTask(sess, workDir, r.RepoDir, r.Config.Get("AMBI_TEST_REV"), ctx.logDir, r.remoteStepTimeout(), targets[i].remotePlan.groups)
+				rem, taskErr = r.newRemoteTask(sess, workDir, r.RepoDir, r.Config.Get("AMBI_TEST_REV"), ctx.logDir, r.remoteStepTimeout(), targets[i].remotePlan.groups, false)
 				if taskErr != nil {
 					fmt.Fprintf(out, "gui: remote linux setup error: %v\n", taskErr)
 					return 1
@@ -1355,6 +1523,32 @@ type guiOutcome struct {
 
 func (r *Runner) runRemoteGUITarget(ctx *stepContext, stepName string, t guiTarget, o *guiOutcome) int {
 	remOut := t.remoteTask.waitContext(ctx.ctx)
+	if remOut.class == remoteOutcomePrepLockSkipped {
+		if ctx.ctx != nil && ctx.ctx.Err() != nil {
+			o.remoteTask = t.remoteTask
+			o.remoteOut = remOut
+			return 1
+		}
+		prevSess := t.remoteTask.session
+		sess := newSessionID()
+		for sess == prevSess {
+			sess = newSessionID()
+		}
+		workDir := ctx.workDir
+		if workDir == "" {
+			workDir = r.RepoDir
+		}
+		retryTask, taskErr := r.newRemoteTask(sess, workDir, r.RepoDir, r.Config.Get("AMBI_TEST_REV"), ctx.logDir, r.remoteStepTimeout(), t.remotePlan.groups, false)
+		if taskErr != nil {
+			o.remoteTask = t.remoteTask
+			o.remoteOut = remOut
+			fmt.Fprintf(&o.log, "gui: remote linux retry setup error: %v\n", taskErr)
+			return 1
+		}
+		retryTask.start(ctx.ctx, ctx.cleanups)
+		t.remoteTask = retryTask
+		remOut = retryTask.waitContext(ctx.ctx)
+	}
 	o.remoteTask = t.remoteTask
 	o.remoteOut = remOut
 
@@ -1402,6 +1596,8 @@ func (r *Runner) runRemoteGUITarget(ctx *stepContext, stepName string, t guiTarg
 		}
 		return 2
 	case remoteOutcomeCancelled:
+		return 1
+	case remoteOutcomePrepLockSkipped:
 		return 1
 	case remoteOutcomeTestFail, remoteOutcomeTimeout, remoteOutcomeOOM:
 		fmt.Fprintf(&o.log, "gui: linux (remote %s) failed [%s]: %s\n", t.remoteTask.cfg.Host, remOut.class, safeNote)
@@ -1500,15 +1696,19 @@ func (r *Runner) runGUITarget(ctx *stepContext, stepName string, t guiTarget, o 
 		}
 		w = f
 	}
-	removeContainers, unregRemove := func() {}, func() {}
+	runOrYieldContainers := func() {}
 	if t.host == HostLinux {
-		var once sync.Once
-		removeContainers = func() { once.Do(func() { r.removeSessionContainers(ctx.session, t.env, w) }) }
-		unregRemove = ctx.cleanups.push(removeContainers)
+		var containerOnce sync.Once
+		removeTo := func(dst io.Writer) {
+			containerOnce.Do(func() { r.removeSessionContainers(ctx.session, t.env, dst) })
+		}
+		runOrYieldContainers = ctx.cleanups.pushScoped(
+			func() { removeTo(io.Discard) },
+			func() { removeTo(w) },
+		)
 	}
 	rc := r.execStepCmd(ctx, t.env, w, t.cmd)
-	removeContainers()
-	unregRemove()
+	runOrYieldContainers()
 	code, _ := NormalizeExitCode(rc)
 	if f != nil {
 		if err := errors.Join(f.Sync(), f.Close()); err != nil {
@@ -1980,6 +2180,37 @@ func (g *processGroup) stopRest(p *os.Process, grace time.Duration) bool {
 		time.Sleep(20 * time.Millisecond)
 	}
 	return true
+}
+
+// stopRestWithDeadline stops any remaining processes in p's group after its
+// leader exits, escalating to SIGKILL at min(g.termAt+termGrace, killDeadline)
+// and bounding polling by killDeadline. When killDeadline has already passed
+// and the group is still alive, SIGKILL is still delivered before returning.
+func (g *processGroup) stopRestWithDeadline(p *os.Process, termGrace time.Duration, killDeadline time.Time) bool {
+	if !processGroupAlive(p) {
+		return false
+	}
+	g.terminate(p)
+	g.mu.Lock()
+	termAt := g.termAt
+	g.mu.Unlock()
+	termDeadline := minTime(termAt.Add(termGrace), killDeadline)
+	for time.Now().Before(termDeadline) {
+		if !processGroupAlive(p) {
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for {
+		if !processGroupAlive(p) {
+			return true
+		}
+		killProcessGroup(p)
+		if !time.Now().Before(killDeadline) {
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // removeSessionContainers removes every container labelled with the run's

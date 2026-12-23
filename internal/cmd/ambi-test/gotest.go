@@ -275,6 +275,52 @@ func runGoTestCommand(args, rawEnv []string, repoDir string, cfg *Config, stdout
 	return rc
 }
 
+// syncBuffer guards a bytes.Buffer for concurrent reads and writes across
+// subprocess output goroutines and ErrWaitDelay teardown.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Clone(b.buf.Bytes())
+}
+
+const (
+	gotestStopBudget   = 6 * time.Second
+	gotestTermGrace    = 3 * time.Second
+	gotestWaitDelay    = 2 * time.Second
+	shardConvWaitDelay = 1 * time.Second
+)
+
+func stopKillDeadline(budget time.Time) time.Time {
+	if !budget.IsZero() {
+		return budget
+	}
+	return time.Now().Add(gotestStopBudget - gotestWaitDelay)
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
 // goTester runs one gotest invocation.
 type goTester struct {
 	passes     []*goTestPass
@@ -294,10 +340,30 @@ type goTester struct {
 	out       io.Writer
 	now       func() time.Time
 
-	test2jsonOnce sync.Once
-	test2jsonArgv []string
-	replayed      bool
-	replayMu      sync.Mutex
+	test2jsonOnce  sync.Once
+	test2jsonArgv  []string
+	replayed       bool
+	replayMu       sync.Mutex
+	cancelOnce     sync.Once
+	cancelDeadline time.Time
+}
+
+func (g *goTester) cancelBudgetDeadline(ctx context.Context) time.Time {
+	if g == nil || ctx == nil || ctx.Err() == nil {
+		return time.Time{}
+	}
+	g.cancelOnce.Do(func() {
+		g.cancelDeadline = time.Now().Add(gotestStopBudget)
+	})
+	return g.cancelDeadline
+}
+
+func (g *goTester) watchCancelBudget(ctx context.Context) func() {
+	if g == nil || ctx == nil {
+		return func() {}
+	}
+	stop := context.AfterFunc(ctx, func() { g.cancelBudgetDeadline(ctx) })
+	return func() { stop() }
 }
 
 type listedPackage struct {
@@ -458,6 +524,8 @@ func (g *goTester) shouldShardPackage(p *goTestPass, lp listedPackage) bool {
 // It calls submitted once its shard jobs are in the pool and returns when
 // all of them and the plain go test have ended.
 func (g *goTester) runShared(ctx context.Context, p *goTestPass, pool *shardPool, submitted func()) *passRun {
+	stopBudget := g.watchCancelBudget(ctx)
+	defer stopBudget()
 	defer submitted()
 	pr := &passRun{p: p}
 	plainOnly := !g.passUsesShardPool(p)
@@ -518,7 +586,7 @@ func (g *goTester) runShared(ctx context.Context, p *goTestPass, pool *shardPool
 			continue
 		}
 		pr.runs = append(pr.runs, sr)
-		sr.submit(ctx, pool, g.test2json(ctx))
+		sr.submit(ctx, pool, g.test2json(ctx), g.cancelBudgetDeadline)
 	}
 	submitted()
 	for _, sr := range pr.runs {
@@ -631,6 +699,8 @@ func splitRunPattern(re string) []string {
 // then evaluates its sharded packages. It returns the pass's result and
 // how long its exclusive tests took.
 func (g *goTester) runExclusive(ctx context.Context, pr *passRun) (int, time.Duration) {
+	stopBudget := g.watchCancelBudget(ctx)
+	defer stopBudget()
 	p := pr.p
 	rc := pr.rc
 	start := g.now()
@@ -646,6 +716,7 @@ func (g *goTester) runExclusive(ctx context.Context, pr *passRun) (int, time.Dur
 			fmt.Fprintf(p.out, "gotest: %s: exclusive phase: %d tests\n", sr.variant, len(sr.plan.Exclusive))
 			cfg := sr.cfg
 			cfg.env = p.exclEnv
+			cfg.cancelDeadline = g.cancelBudgetDeadline
 			spec := newShardSpec("exclusive", "exclusive", sr.plan.Exclusive, sr.expected)
 			sr.results = append(sr.results, runShard(ctx, cfg, spec))
 		}
@@ -678,59 +749,80 @@ type goTestEvent struct {
 // one of the names, with the pass's flags. Every expected name has to report
 // a result, as in a shard.
 func (g *goTester) runPlainExclusive(ctx context.Context, pr *passRun) int {
+	stopBudget := g.watchCancelBudget(ctx)
+	defer stopBudget()
 	p, pe := pr.p, pr.plain
+	if ctx.Err() != nil {
+		fmt.Fprintf(p.out, "gotest: go test: %v\n", ctx.Err())
+		return 1
+	}
 	args := append(slices.Clone(p.args.otherFlags), "-json", "-p", "1", "-run", pe.re+pe.runRest)
 	for _, lp := range pe.pkgs {
 		args = append(args, lp.ImportPath)
 	}
 	fmt.Fprintf(p.out, "gotest: exclusive phase: go test -p 1 -run %s %s\n", shellQuote(pe.re+pe.runRest), strings.Join(args[len(args)-len(pe.pkgs):], " "))
+	pipeR, pipeW := io.Pipe()
 	cmd := exec.CommandContext(ctx, "go", append([]string{"test"}, args...)...)
 	cmd.Dir = g.repoDir
 	cmd.Env = p.exclEnv
-	var stderr bytes.Buffer
+	cmd.Stdout = pipeW
+	var stderr syncBuffer
 	cmd.Stderr = &stderr
-	cmd.Cancel = func() error { return terminateProcess(cmd.Process) }
-	cmd.WaitDelay = shardStopGrace
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		fmt.Fprintf(p.out, "gotest: go test: %v\n", err)
-		return 1
+	setProcessGroup(cmd)
+	var group processGroup
+	cmd.Cancel = func() error {
+		if ctx.Err() != nil {
+			g.cancelBudgetDeadline(ctx)
+		}
+		group.terminate(cmd.Process)
+		return nil
 	}
+	cmd.WaitDelay = gotestWaitDelay
 	if err := cmd.Start(); err != nil {
+		_ = pipeW.Close()
+		_ = pipeR.Close()
 		fmt.Fprintf(p.out, "gotest: go test: %v\n", err)
 		return 1
 	}
 	type key struct{ pkg, test string }
 	status := map[key]string{}
 	output := map[key][]string{}
-	dec := json.NewDecoder(stdout)
-	for {
-		var ev goTestEvent
-		if err := dec.Decode(&ev); err != nil {
-			if err != io.EOF {
-				fmt.Fprintf(p.out, "gotest: go test -json: %v\n", err)
-				_, _ = io.Copy(p.out, stdout)
+	decodeDone := make(chan struct{})
+	go func() {
+		defer close(decodeDone)
+		defer pipeR.Close()
+		dec := json.NewDecoder(pipeR)
+		for {
+			var ev goTestEvent
+			if err := dec.Decode(&ev); err != nil {
+				if err != io.EOF {
+					fmt.Fprintf(p.out, "gotest: go test -json: %v\n", err)
+					_, _ = io.Copy(p.out, pipeR)
+				}
+				break
 			}
-			break
-		}
-		top, _, sub := strings.Cut(ev.Test, "/")
-		k := key{ev.Package, top}
-		switch {
-		case ev.Action == "build-output":
-			_, _ = io.WriteString(p.out, ev.Output)
-		case ev.Action == "output" && ev.Test == "":
-			if ev.Output != "PASS\n" {
+			top, _, sub := strings.Cut(ev.Test, "/")
+			k := key{ev.Package, top}
+			switch {
+			case ev.Action == "build-output":
 				_, _ = io.WriteString(p.out, ev.Output)
-			}
-		case ev.Action == "output":
-			output[k] = append(output[k], ev.Output)
-		case !sub && (ev.Action == "pass" || ev.Action == "fail" || ev.Action == "skip") && ev.Test != "":
-			if status[k] != "fail" {
-				status[k] = ev.Action
+			case ev.Action == "output" && ev.Test == "":
+				if ev.Output != "PASS\n" {
+					_, _ = io.WriteString(p.out, ev.Output)
+				}
+			case ev.Action == "output":
+				output[k] = append(output[k], ev.Output)
+			case !sub && (ev.Action == "pass" || ev.Action == "fail" || ev.Action == "skip") && ev.Test != "":
+				if status[k] != "fail" {
+					status[k] = ev.Action
+				}
 			}
 		}
-	}
+	}()
 	waitErr := cmd.Wait()
+	_ = pipeW.Close()
+	<-decodeDone
+	group.stopRestWithDeadline(cmd.Process, gotestTermGrace, stopKillDeadline(g.cancelBudgetDeadline(ctx)))
 	_, _ = p.out.Write(stderr.Bytes())
 
 	rc := 0
@@ -773,14 +865,44 @@ func (g *goTester) runPlainExclusive(ctx context.Context, pr *passRun) int {
 
 // goTest runs a plain go test.
 func (g *goTester) goTest(ctx context.Context, env, args []string, out io.Writer) int {
+	stopBudget := g.watchCancelBudget(ctx)
+	defer stopBudget()
+	if ctx.Err() != nil {
+		fmt.Fprintf(out, "gotest: go test: %v\n", ctx.Err())
+		return 1
+	}
+	pipeR, pipeW := io.Pipe()
 	cmd := exec.CommandContext(ctx, "go", append([]string{"test"}, args...)...)
 	cmd.Dir = g.repoDir
 	cmd.Env = env
-	cmd.Stdout = out
-	cmd.Stderr = out
-	cmd.Cancel = func() error { return terminateProcess(cmd.Process) }
-	cmd.WaitDelay = shardStopGrace
-	err := cmd.Run()
+	cmd.Stdout = pipeW
+	cmd.Stderr = pipeW
+	setProcessGroup(cmd)
+	var group processGroup
+	cmd.Cancel = func() error {
+		if ctx.Err() != nil {
+			g.cancelBudgetDeadline(ctx)
+		}
+		group.terminate(cmd.Process)
+		return nil
+	}
+	cmd.WaitDelay = gotestWaitDelay
+	if err := cmd.Start(); err != nil {
+		_ = pipeW.Close()
+		_ = pipeR.Close()
+		fmt.Fprintf(out, "gotest: go test: %v\n", err)
+		return 1
+	}
+	copyDone := make(chan struct{})
+	go func() {
+		defer close(copyDone)
+		defer pipeR.Close()
+		_, _ = io.Copy(out, pipeR)
+	}()
+	err := cmd.Wait()
+	_ = pipeW.Close()
+	<-copyDone
+	group.stopRestWithDeadline(cmd.Process, gotestTermGrace, stopKillDeadline(g.cancelBudgetDeadline(ctx)))
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
@@ -793,16 +915,56 @@ func (g *goTester) goTest(ctx context.Context, env, args []string, out io.Writer
 	}
 }
 
+func (g *goTester) runCaptured(ctx context.Context, dir string, env []string, combineStderr bool, name string, args ...string) ([]byte, error) {
+	stopBudget := g.watchCancelBudget(ctx)
+	defer stopBudget()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	var stdout, stderr syncBuffer
+	cmd.Stdout = &stdout
+	if combineStderr {
+		cmd.Stderr = &stdout
+	} else {
+		cmd.Stderr = &stderr
+	}
+	setProcessGroup(cmd)
+	var group processGroup
+	cmd.Cancel = func() error {
+		if ctx.Err() != nil {
+			g.cancelBudgetDeadline(ctx)
+		}
+		group.terminate(cmd.Process)
+		return nil
+	}
+	cmd.WaitDelay = gotestWaitDelay
+	err := cmd.Run()
+	if cmd.Process != nil {
+		group.stopRestWithDeadline(cmd.Process, gotestTermGrace, stopKillDeadline(g.cancelBudgetDeadline(ctx)))
+	}
+	if err != nil {
+		if !combineStderr {
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+				if b := stderr.Bytes(); len(b) > 0 {
+					exitErr.Stderr = b
+				}
+			}
+		}
+		return stdout.Bytes(), err
+	}
+	return stdout.Bytes(), nil
+}
+
 func (g *goTester) listPackages(ctx context.Context, p *goTestPass) ([]listedPackage, error) {
 	args := []string{"list", "-json=ImportPath,Dir,TestGoFiles,XTestGoFiles"}
 	if p.args.tags != "" {
 		args = append(args, "-tags", p.args.tags)
 	}
 	args = append(args, p.args.patterns...)
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = g.repoDir
-	cmd.Env = p.env
-	out, err := cmd.Output()
+	out, err := g.runCaptured(ctx, g.repoDir, p.env, false, "go", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -823,9 +985,7 @@ func (g *goTester) listPackages(ctx context.Context, p *goTestPass) ([]listedPac
 func (g *goTester) test2json(ctx context.Context) []string {
 	g.test2jsonOnce.Do(func() {
 		g.test2jsonArgv = []string{"go", "tool", "test2json"}
-		cmd := exec.CommandContext(ctx, "go", "tool", "-n", "test2json")
-		cmd.Dir = g.repoDir
-		if out, err := cmd.Output(); err == nil {
+		if out, err := g.runCaptured(ctx, g.repoDir, nil, false, "go", "tool", "-n", "test2json"); err == nil {
 			if p := strings.TrimSpace(string(out)); p != "" && !strings.ContainsAny(p, " \n") {
 				if _, err := os.Stat(p); err == nil {
 					g.test2jsonArgv = []string{p}
@@ -1019,8 +1179,9 @@ func (g *goTester) prepareSharded(ctx context.Context, p *goTestPass, lp listedP
 
 // submit queues the shard processes of sr in the pool, weighted by the peak
 // memory of one process in the last passing run, or an estimate.
-func (sr *shardedRun) submit(ctx context.Context, pool *shardPool, test2json []string) {
+func (sr *shardedRun) submit(ctx context.Context, pool *shardPool, test2json []string, cancelDeadline func(context.Context) time.Time) {
 	sr.cfg.test2json = test2json
+	sr.cfg.cancelDeadline = cancelDeadline
 	sr.results = make([]*shardResult, len(sr.specs))
 	weight := uint64(plainProcBytes)
 	if sr.pass.args.race {
@@ -1216,12 +1377,7 @@ func (g *goTester) shardLogDir(variant string) (string, bool, error) {
 // capture runs a command with the pass's environment and returns its
 // combined output.
 func (g *goTester) capture(ctx context.Context, p *goTestPass, dir, name string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Dir = dir
-	cmd.Env = append(slices.Clone(p.env), "PWD="+dir)
-	cmd.Cancel = func() error { return terminateProcess(cmd.Process) }
-	cmd.WaitDelay = shardStopGrace
-	out, err := cmd.CombinedOutput()
+	out, err := g.runCaptured(ctx, dir, append(slices.Clone(p.env), "PWD="+dir), true, name, args...)
 	return string(out), err
 }
 

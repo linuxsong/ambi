@@ -1392,7 +1392,7 @@ func TestRemoteLinuxPrestartConcurrencyAndEarlyAbortCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	r3, _ := env3.newRunner()
-	task, err := r3.newRemoteTask("ctrlc-sess", env3.repo, env3.repo, "", "", time.Minute, []string{"x11"})
+	task, err := r3.newRemoteTask("ctrlc-sess", env3.repo, env3.repo, "", "", time.Minute, []string{"x11"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2671,7 +2671,7 @@ exec %q "$@" < "$stdin_tmp"
 	rB, _ := envB.newRunner("AMBI_TEST_STEPS=gui-if-touched")
 	rB.remoteHooks.sshBin = wrapB
 	rB.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
-	task, err := rB.newRemoteTask("cancel-term", envB.repo, envB.repo, "", t.TempDir(), 5*time.Minute, []string{"x11"})
+	task, err := rB.newRemoteTask("cancel-term", envB.repo, envB.repo, "", t.TempDir(), 5*time.Minute, []string{"x11"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2745,7 +2745,7 @@ func TestRemoteR2LockDeadlineClampNativeCacheChunkFailAndMiscP2(t *testing.T) {
 	sum := sha256.Sum256(payload)
 	wantHex := hex.EncodeToString(sum[:])
 	rCache, _ := envCache.newRunner()
-	tCache, err := rCache.newRemoteTask("deps-snap", envCache.repo, envCache.repo, "", "", time.Minute, []string{"x11"})
+	tCache, err := rCache.newRemoteTask("deps-snap", envCache.repo, envCache.repo, "", "", time.Minute, []string{"x11"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2766,7 +2766,7 @@ func TestRemoteR2LockDeadlineClampNativeCacheChunkFailAndMiscP2(t *testing.T) {
 		t.Fatal(err)
 	}
 	rTrunc, _ := envTrunc.newRunner()
-	tTrunc, err := rTrunc.newRemoteTask("chunk-trunc", envTrunc.repo, envTrunc.repo, "", "", time.Minute, []string{"x11"})
+	tTrunc, err := rTrunc.newRemoteTask("chunk-trunc", envTrunc.repo, envTrunc.repo, "", "", time.Minute, []string{"x11"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2941,7 +2941,7 @@ func TestRemoteR3EdgeCasesAndFixes(t *testing.T) {
 	if err := os.WriteFile(expEnvPath, []byte("# env\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	expTask, err := rExp.newRemoteTask("exp-prestart", expEnv.repo, expEnv.repo, "", expLogDir, 5*time.Minute, []string{"x11"})
+	expTask, err := rExp.newRemoteTask("exp-prestart", expEnv.repo, expEnv.repo, "", expLogDir, 5*time.Minute, []string{"x11"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2990,7 +2990,7 @@ func TestRemoteR3EdgeCasesAndFixes(t *testing.T) {
 	}
 	// Prestart task with x11 only (simulating prestart from earlier gui-if-touched),
 	// then pass into unnarrowed "gui" expecting ["all"].
-	x11PreTask, err := rMulti.newRemoteTask("pre-x11-only", multiEnv.repo, multiEnv.repo, "", multiLogDir, 5*time.Minute, []string{"x11"})
+	x11PreTask, err := rMulti.newRemoteTask("pre-x11-only", multiEnv.repo, multiEnv.repo, "", multiLogDir, 5*time.Minute, []string{"x11"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3180,7 +3180,7 @@ func TestRemoteR4PrestartEarlyExitAndReplacementUniqueSession(t *testing.T) {
 	if err := os.WriteFile(dlEnvPath, []byte("# env\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	dlTask, err := rDl.newRemoteTask("dl-early-pre", envDl.repo, envDl.repo, "", dlLogDir, 5*time.Minute, []string{"x11"})
+	dlTask, err := rDl.newRemoteTask("dl-early-pre", envDl.repo, envDl.repo, "", dlLogDir, 5*time.Minute, []string{"x11"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3289,7 +3289,7 @@ exec %q "$@" < "$stdin_tmp"
 	if err := os.WriteFile(repEnvPath, []byte("# env\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	abandonedTask, err := rRep.newRemoteTask(sharedCtxSess, envRep.repo, envRep.repo, "", repLogDir, 5*time.Minute, []string{"x11"})
+	abandonedTask, err := rRep.newRemoteTask(sharedCtxSess, envRep.repo, envRep.repo, "", repLogDir, 5*time.Minute, []string{"x11"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3360,18 +3360,18 @@ func TestRemotePrestartAfterIndex(t *testing.T) {
 	cases := []struct {
 		name  string
 		steps []string
-		want  int
+		want  remotePrestartSchedule
 	}{
-		{"bench_before_gui", []string{"daily-status", "bench", "race-if-touched", "gui-if-touched"}, 1},
-		{"no_local_excl_before_gui", []string{"notify", "gui-if-touched"}, -1},
-		{"gui_first", []string{"gui-if-touched", "bench"}, -1},
-		{"multiple_local_excl_before_gui", []string{"bench", "profile-overhead", "race-if-touched", "gui-if-touched"}, 1},
-		{"no_gui", []string{"daily-status", "bench", "race-if-touched"}, -1},
+		{"bench_before_gui", []string{"daily-status", "bench", "race-if-touched", "gui-if-touched"}, remotePrestartSchedule{mode: remotePrestartAfterIndex, afterIndex: 1}},
+		{"no_local_excl_before_gui", []string{"notify", "gui-if-touched"}, remotePrestartSchedule{mode: remotePrestartBeforeLoop}},
+		{"gui_first", []string{"gui-if-touched", "bench"}, remotePrestartSchedule{mode: remotePrestartNone}},
+		{"multiple_local_excl_before_gui", []string{"bench", "profile-overhead", "race-if-touched", "gui-if-touched"}, remotePrestartSchedule{mode: remotePrestartAfterIndex, afterIndex: 1}},
+		{"no_gui", []string{"daily-status", "bench", "race-if-touched"}, remotePrestartSchedule{mode: remotePrestartNone}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := remotePrestartAfterIndex(m, tc.steps); got != tc.want {
-				t.Fatalf("remotePrestartAfterIndex(%v) = %d, want %d", tc.steps, got, tc.want)
+			if got := planRemotePrestart(m, tc.steps); got != tc.want {
+				t.Fatalf("planRemotePrestart(%v) = %+v, want %+v", tc.steps, got, tc.want)
 			}
 		})
 	}
@@ -3502,4 +3502,178 @@ func TestRemotePrestartDelayedAfterLocalExclusiveSteps(t *testing.T) {
 			t.Fatalf("events = %v, want [bench profile-overhead race-if-touched]", events)
 		}
 	})
+}
+
+func TestClassifyRemoteUnitResultExit75AfterLockAcquired(t *testing.T) {
+	acquired := classifyRemoteUnitResult(remotePollResult{
+		lockAcquired: true,
+		hasRC:        true,
+		rcVal:        remoteLockTimeoutExitCode,
+	}, nil)
+	if acquired.class != remoteOutcomeTestFail {
+		t.Fatalf("acquired exit 75 class = %s, want %s", acquired.class, remoteOutcomeTestFail)
+	}
+	notAcquired := classifyRemoteUnitResult(remotePollResult{
+		lockAcquired: false,
+		hasRC:        true,
+		rcVal:        remoteLockTimeoutExitCode,
+	}, nil)
+	if notAcquired.class != remoteOutcomeInfraFail {
+		t.Fatalf("unacquired exit 75 class = %s, want %s", notAcquired.class, remoteOutcomeInfraFail)
+	}
+}
+
+func TestRemoteTaskWaitContextTimeoutUnregistersCleanup(t *testing.T) {
+	var cleanups cleanupStack
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	doneCh := make(chan struct{})
+	task := &remoteTask{
+		phase:  remotePhaseRunning,
+		ctx:    ctx,
+		cancel: cancel,
+		doneCh: doneCh,
+	}
+	task.unregCleanup = cleanups.push(func() { task.stopAndWait() })
+	go func() {
+		<-ctx.Done()
+		close(doneCh)
+	}()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer waitCancel()
+	out := task.waitContext(waitCtx)
+	if out.class != remoteOutcomeCancelled {
+		t.Fatalf("waitContext class = %s, want cancelled", out.class)
+	}
+	cleanups.mu.Lock()
+	remaining := len(cleanups.entries)
+	cleanups.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("waitContext timeout left %d cleanup entries registered, want 0", remaining)
+	}
+}
+
+func TestRemotePrestartPrepLockBusyAndRetry(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+		t.Skip("requires unix mock ssh and flock")
+	}
+
+	// 1. prepareLocalPayload returns remoteOutcomePrepLockSkipped when LOCK_EX is held and wait=0.
+	env := newFakeRemoteEnv(t)
+	lockPath := filepath.Join(t.TempDir(), "prep.lock")
+	exLock, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "bench"}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _ := env.newRunner("AMBI_TEST_LOCK_FILE="+lockPath, "AMBI_TEST_LOCK_WAIT=0")
+	tSkip, err := r.newRemoteTask("prep-busy", env.repo, env.repo, "", t.TempDir(), time.Minute, []string{"x11"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tSkip.ctx, tSkip.cancel = context.WithCancel(context.Background())
+	defer tSkip.cancel()
+	_, _, _, failOut := tSkip.prepareLocalPayload()
+	if failOut == nil || failOut.class != remoteOutcomePrepLockSkipped {
+		t.Fatalf("prepareLocalPayload under LOCK_EX = %+v, want prep_lock_skipped", failOut)
+	}
+	exLock.Release()
+
+	// 2. runGUITargets drops already-skipped prestarted task, unregisters its cleanup, and retries with needsPrepLock=false.
+	env2 := newFakeRemoteEnv(t)
+	env2.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	r2, out2 := env2.newRunner("AMBI_TEST_LOCK_FILE="+filepath.Join(t.TempDir(), "gui2.lock"), "AMBI_TEST_LOCK_WAIT=0")
+	r2.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
+	var cleanups2 cleanupStack
+	skippedPre := &remoteTask{
+		session: "pre-skip-done",
+		groups:  []string{"all"},
+		phase:   remotePhaseDone,
+		outcome: remoteOutcome{class: remoteOutcomePrepLockSkipped, rc: 1, note: "busy"},
+		doneCh:  make(chan struct{}),
+	}
+	close(skippedPre.doneCh)
+	skippedPre.unregCleanup = cleanups2.push(func() {})
+	ctx2 := &stepContext{
+		ctx:      context.Background(),
+		session:  "gui-sess-2",
+		tier:     TierStage,
+		workDir:  env2.repo,
+		hasBase:  true,
+		changed:  []string{"internal/platform/x11/win_linux.go"},
+		logDir:   t.TempDir(),
+		cleanups: &cleanups2,
+		remote:   skippedPre,
+	}
+	if rc := r2.runGUITargets(ctx2, "gui", []string{"linux"}, false, GUIPlan{}, out2); rc != 0 {
+		t.Fatalf("runGUITargets retry after skipped prestart rc=%d, want 0\n%s", rc, out2.String())
+	}
+	cleanups2.mu.Lock()
+	rem2 := len(cleanups2.entries)
+	cleanups2.mu.Unlock()
+	if rem2 != 0 {
+		t.Fatalf("expected skipped prestart cleanup to be unregistered, got %d remaining", rem2)
+	}
+
+	// 3. runRemoteGUITarget intercepts in-flight prep_lock_skipped before writing logs,
+	// retries once with new session & needsPrepLock=false, and returns 0 with no stale log.
+	env3 := newFakeRemoteEnv(t)
+	r3, _ := env3.newRunner("AMBI_TEST_LOCK_FILE="+filepath.Join(t.TempDir(), "gui3.lock"), "AMBI_TEST_LOCK_WAIT=0")
+	inFlightDone := make(chan struct{})
+	inFlight := &remoteTask{
+		session: "pre-inflight-skip",
+		cfg:     resolveRemoteLinuxConfig(r3.Config),
+		groups:  []string{"x11"},
+		phase:   remotePhaseRunning,
+		doneCh:  inFlightDone,
+	}
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		inFlight.mu.Lock()
+		inFlight.outcome = remoteOutcome{class: remoteOutcomePrepLockSkipped, rc: 1, note: "STALE_SKIP_NOTE"}
+		inFlight.phase = remotePhaseDone
+		inFlight.mu.Unlock()
+		close(inFlightDone)
+	}()
+	var o3 guiOutcome
+	ctx3 := &stepContext{
+		ctx:      context.Background(),
+		session:  "gui-sess-3",
+		tier:     TierStage,
+		workDir:  env3.repo,
+		logDir:   t.TempDir(),
+		cleanups: &cleanupStack{},
+	}
+	tgt3 := guiTarget{
+		osName:        "linux",
+		isRemoteLinux: true,
+		remotePlan:    linuxGUIPlan{useRemote: true, groups: []string{"x11"}},
+		remoteTask:    inFlight,
+	}
+	if rc := r3.runRemoteGUITarget(ctx3, "gui", tgt3, &o3); rc != 0 {
+		t.Fatalf("runRemoteGUITarget in-flight retry rc=%d, want 0\n%s", rc, o3.log.String())
+	}
+	if o3.remoteTask == nil || o3.remoteTask.session == "pre-inflight-skip" || o3.remoteTask.needsPrepLock {
+		t.Fatalf("expected retry task with new session and needsPrepLock=false, got %+v", o3.remoteTask)
+	}
+	if strings.Contains(o3.log.String(), "STALE_SKIP_NOTE") {
+		t.Fatalf("stale skip log leaked into retry outcome:\n%s", o3.log.String())
+	}
+
+	// 4. Cancelled ctx prevents retry in runRemoteGUITarget.
+	cCtx, cCancel := context.WithCancel(context.Background())
+	cCancel()
+	done4 := make(chan struct{})
+	close(done4)
+	skip4 := &remoteTask{
+		session: "pre-cancel",
+		phase:   remotePhaseDone,
+		outcome: remoteOutcome{class: remoteOutcomePrepLockSkipped, rc: 1},
+		doneCh:  done4,
+	}
+	var o4 guiOutcome
+	ctx4 := &stepContext{ctx: cCtx, workDir: env3.repo, logDir: t.TempDir(), cleanups: &cleanupStack{}}
+	tgt4 := guiTarget{osName: "linux", isRemoteLinux: true, remotePlan: linuxGUIPlan{useRemote: true, groups: []string{"x11"}}, remoteTask: skip4}
+	if rc := r3.runRemoteGUITarget(ctx4, "gui", tgt4, &o4); rc != 1 || o4.remoteTask != skip4 {
+		t.Fatalf("cancelled runRemoteGUITarget = (rc=%d task=%v), want (1, original)", rc, o4.remoteTask)
+	}
 }

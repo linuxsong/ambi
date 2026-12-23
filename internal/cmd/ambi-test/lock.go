@@ -23,6 +23,28 @@ const (
 	exclusiveOwnerPIDEnv = "_AMBI_TEST_EXCLUSIVE_OWNER_PID"
 )
 
+// ErrLockBusy is returned (wrapped) when a lock acquisition, probe wait, or
+// non-atomic downgrade fails due to contention or wait timeout.
+var ErrLockBusy = errors.New("lock busy")
+
+// sleepContext waits for d or until ctx is cancelled.
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // LockMeta describes the active holder of the host-wide exclusive test lock
 // and is stored in the companion `<lockPath>.meta.json` file.
 type LockMeta struct {
@@ -50,20 +72,199 @@ type ExclusiveLock struct {
 // holding the kernel lock, then releases the kernel lock and closes the file
 // descriptor. Safe for concurrent and repeated calls.
 func (l *ExclusiveLock) Release() {
+	_ = l.release()
+}
+
+// release releases the lock and reports whether it released an active
+// exclusive (LOCK_EX) lock.
+func (l *ExclusiveLock) release() bool {
 	if l == nil {
-		return
+		return false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.file == nil {
-		return
+		return false
 	}
-	if l.exclusive {
+	wasExclusive := l.exclusive
+	if wasExclusive {
 		_ = os.Remove(lockMetaPath(l.path))
 	}
+	l.exclusive = false
 	_ = unlockFileOS(l.file)
 	_ = l.file.Close()
 	l.file = nil
+	return wasExclusive
+}
+
+// DowngradeToShared converts an active exclusive (LOCK_EX) lock into a shared
+// (LOCK_SH) lock. On Unix it performs an atomic in-place flock downgrade.
+func (l *ExclusiveLock) DowngradeToShared(ctx context.Context, wait, poll time.Duration, out io.Writer) error {
+	_, err := l.downgradeToSharedWith(ctx, wait, poll, out, time.Now, nil)
+	return err
+}
+
+func (l *ExclusiveLock) downgradeToSharedWith(
+	ctx context.Context,
+	wait time.Duration,
+	pollInterval time.Duration,
+	out io.Writer,
+	now func() time.Time,
+	sleepFn func(context.Context, time.Duration) error,
+) (wasExclusive bool, err error) {
+	return l.downgradeToSharedMode(ctx, atomicDowngradeOS(), wait, pollInterval, out, now, sleepFn)
+}
+
+func (l *ExclusiveLock) downgradeToSharedMode(
+	ctx context.Context,
+	atomic bool,
+	wait time.Duration,
+	pollInterval time.Duration,
+	out io.Writer,
+	now func() time.Time,
+	sleepFn func(context.Context, time.Duration) error,
+) (wasExclusive bool, err error) {
+	if l == nil {
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if pollInterval <= 0 {
+		pollInterval = defaultLockPollInterval
+	}
+	if now == nil {
+		now = time.Now
+	}
+	if sleepFn == nil {
+		sleepFn = sleepContext
+	}
+
+	l.mu.Lock()
+	f := l.file
+	if f == nil || !l.exclusive {
+		l.mu.Unlock()
+		return false, nil
+	}
+	path := l.path
+	if atomic {
+		locked, lockErr := tryLockFileOS(f, false)
+		if lockErr != nil {
+			l.mu.Unlock()
+			return false, fmt.Errorf("downgrade lock %s: %w", path, lockErr)
+		}
+		if !locked {
+			l.mu.Unlock()
+			return false, fmt.Errorf("exclusive lock %s could not be downgraded in place: %w", path, ErrLockBusy)
+		}
+		_ = os.Remove(lockMetaPath(path))
+		l.exclusive = false
+		l.mu.Unlock()
+		return true, nil
+	}
+
+	// Non-atomic platforms (Windows / other): remove companion metadata and
+	// clear l.exclusive before unlocking so concurrent Release or signal
+	// cleanup cannot remove a subsequent holder's .meta.json.
+	_ = os.Remove(lockMetaPath(path))
+	l.exclusive = false
+	if unlockErr := unlockFileOS(f); unlockErr != nil {
+		_ = f.Close()
+		l.file = nil
+		l.mu.Unlock()
+		return true, fmt.Errorf("unlock exclusive lock %s during downgrade: %w", path, unlockErr)
+	}
+	locked, lockErr := tryLockFileOS(f, false)
+	if lockErr != nil {
+		_ = f.Close()
+		l.file = nil
+		l.mu.Unlock()
+		return true, fmt.Errorf("downgrade lock %s: %w", path, lockErr)
+	}
+	if locked {
+		l.mu.Unlock()
+		return true, nil
+	}
+	l.mu.Unlock()
+
+	return true, l.pollSharedLockAfterUnlock(ctx, f, path, wait, pollInterval, out, now, sleepFn)
+}
+
+func (l *ExclusiveLock) pollSharedLockAfterUnlock(
+	ctx context.Context,
+	f *os.File,
+	path string,
+	wait time.Duration,
+	pollInterval time.Duration,
+	out io.Writer,
+	now func() time.Time,
+	sleepFn func(context.Context, time.Duration) error,
+) error {
+	finishFailed := func(retErr error) error {
+		l.mu.Lock()
+		if l.file == f {
+			_ = f.Close()
+			l.file = nil
+		}
+		l.mu.Unlock()
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		return retErr
+	}
+
+	var waited time.Duration
+	for {
+		if err := ctx.Err(); err != nil {
+			return finishFailed(err)
+		}
+		// Never pass f outside l.mu: a concurrent Release may have closed it.
+		holder := formatLockMeta(conflictHolderMeta(nil, path, false), now())
+		if wait <= 0 {
+			return finishFailed(fmt.Errorf("exclusive lock %s is held (%s) during downgrade: %w", path, holder, ErrLockBusy))
+		}
+		remaining := wait - waited
+		if remaining <= 0 {
+			return finishFailed(fmt.Errorf("timed out after %s waiting for exclusive lock %s downgrade (%s): %w", waited.Round(time.Second), path, holder, ErrLockBusy))
+		}
+		if out != nil {
+			fmt.Fprintf(out, "lock: waiting for %s during downgrade (%s, remaining %s)\n", path, holder, remaining.Round(time.Second))
+		}
+		sleepFor := min(pollInterval, remaining)
+		before := now()
+		if err := sleepFn(ctx, sleepFor); err != nil {
+			return finishFailed(err)
+		}
+		step := max(now().Sub(before), sleepFor)
+		waited += step
+		if err := ctx.Err(); err != nil {
+			return finishFailed(err)
+		}
+
+		l.mu.Lock()
+		if l.file != f {
+			l.mu.Unlock()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return errors.New("lock released during downgrade")
+		}
+		locked, lockErr := tryLockFileOS(f, false)
+		if lockErr != nil {
+			_ = f.Close()
+			l.file = nil
+			l.mu.Unlock()
+			return fmt.Errorf("downgrade lock %s: %w", path, lockErr)
+		}
+		if locked {
+			l.mu.Unlock()
+			return nil
+		}
+		l.mu.Unlock()
+	}
 }
 
 // ResolveExclusiveLockPath returns the configured AMBI_TEST_LOCK_FILE or the
@@ -187,8 +388,41 @@ func acquireLockWith(
 	now func() time.Time,
 	sleepFn func(time.Duration),
 ) (*ExclusiveLock, error) {
+	return acquireLockContextWith(context.Background(), path, exclusive, meta, wait, pollInterval, out, now, wrapDurationSleep(sleepFn))
+}
+
+func wrapDurationSleep(sleepFn func(time.Duration)) func(context.Context, time.Duration) error {
+	if sleepFn == nil {
+		return sleepContext
+	}
+	return func(ctx context.Context, d time.Duration) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		sleepFn(d)
+		return ctx.Err()
+	}
+}
+
+func acquireLockContextWith(
+	ctx context.Context,
+	path string,
+	exclusive bool,
+	meta LockMeta,
+	wait time.Duration,
+	pollInterval time.Duration,
+	out io.Writer,
+	now func() time.Time,
+	sleepFn func(context.Context, time.Duration) error,
+) (*ExclusiveLock, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if path == "" {
 		return nil, errors.New("lock path is empty")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if pollInterval <= 0 {
 		pollInterval = defaultLockPollInterval
@@ -197,7 +431,7 @@ func acquireLockWith(
 		now = time.Now
 	}
 	if sleepFn == nil {
-		sleepFn = time.Sleep
+		sleepFn = sleepContext
 	}
 	if err := ensureLockDirOS(filepath.Dir(path)); err != nil {
 		return nil, fmt.Errorf("create lock dir: %w", err)
@@ -210,6 +444,10 @@ func acquireLockWith(
 
 	var waited time.Duration
 	for {
+		if err := ctx.Err(); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
 		locked, err := tryLockFileOS(f, exclusive)
 		if err != nil {
 			_ = f.Close()
@@ -242,23 +480,23 @@ func acquireLockWith(
 		holder := formatLockMeta(conflictHolderMeta(f, path, exclusive), now())
 		if wait <= 0 {
 			_ = f.Close()
-			return nil, fmt.Errorf("exclusive lock %s is held (%s); wait or set AMBI_TEST_LOCK_WAIT (e.g. 15m)", path, holder)
+			return nil, fmt.Errorf("exclusive lock %s is held (%s); wait or set AMBI_TEST_LOCK_WAIT (e.g. 15m): %w", path, holder, ErrLockBusy)
 		}
 		remaining := wait - waited
 		if remaining <= 0 {
 			_ = f.Close()
-			return nil, fmt.Errorf("timed out after %s waiting for exclusive lock %s (%s)", waited.Round(time.Second), path, holder)
+			return nil, fmt.Errorf("timed out after %s waiting for exclusive lock %s (%s): %w", waited.Round(time.Second), path, holder, ErrLockBusy)
 		}
 		if out != nil {
 			fmt.Fprintf(out, "lock: waiting for %s (%s, remaining %s)\n", path, holder, remaining.Round(time.Second))
 		}
 		sleepFor := min(pollInterval, remaining)
 		before := now()
-		sleepFn(sleepFor)
-		step := now().Sub(before)
-		if step < sleepFor {
-			step = sleepFor
+		if err := sleepFn(ctx, sleepFor); err != nil {
+			_ = f.Close()
+			return nil, err
 		}
+		step := max(now().Sub(before), sleepFor)
 		waited += step
 	}
 }
@@ -318,6 +556,22 @@ func waitForLockProbeWith(
 	now func() time.Time,
 	sleepFn func(time.Duration),
 ) (time.Duration, error) {
+	return waitForLockProbeContextWith(context.Background(), path, wantExclusive, wait, pollInterval, out, now, wrapDurationSleep(sleepFn))
+}
+
+func waitForLockProbeContextWith(
+	ctx context.Context,
+	path string,
+	wantExclusive bool,
+	wait time.Duration,
+	pollInterval time.Duration,
+	out io.Writer,
+	now func() time.Time,
+	sleepFn func(context.Context, time.Duration) error,
+) (time.Duration, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if pollInterval <= 0 {
 		pollInterval = defaultLockPollInterval
 	}
@@ -325,10 +579,13 @@ func waitForLockProbeWith(
 		now = time.Now
 	}
 	if sleepFn == nil {
-		sleepFn = time.Sleep
+		sleepFn = sleepContext
 	}
 	var waited time.Duration
 	for {
+		if err := ctx.Err(); err != nil {
+			return waited, err
+		}
 		held, meta, err := probeLockConflict(path, wantExclusive)
 		if err != nil {
 			return waited, fmt.Errorf("probe lock %s: %w", path, err)
@@ -338,22 +595,21 @@ func waitForLockProbeWith(
 		}
 		holder := formatLockMeta(meta, now())
 		if wait <= 0 {
-			return waited, fmt.Errorf("exclusive lock %s is held (%s); wait or set AMBI_TEST_LOCK_WAIT (e.g. 15m)", path, holder)
+			return waited, fmt.Errorf("exclusive lock %s is held (%s); wait or set AMBI_TEST_LOCK_WAIT (e.g. 15m): %w", path, holder, ErrLockBusy)
 		}
 		remaining := wait - waited
 		if remaining <= 0 {
-			return waited, fmt.Errorf("timed out after %s waiting for exclusive lock %s (%s)", waited.Round(time.Second), path, holder)
+			return waited, fmt.Errorf("timed out after %s waiting for exclusive lock %s (%s): %w", waited.Round(time.Second), path, holder, ErrLockBusy)
 		}
 		if out != nil {
 			fmt.Fprintf(out, "lock: waiting for active lock %s (%s, remaining %s)\n", path, holder, remaining.Round(time.Second))
 		}
 		sleepFor := min(pollInterval, remaining)
 		before := now()
-		sleepFn(sleepFor)
-		step := now().Sub(before)
-		if step < sleepFor {
-			step = sleepFor
+		if err := sleepFn(ctx, sleepFor); err != nil {
+			return waited, err
 		}
+		step := max(now().Sub(before), sleepFor)
 		waited += step
 	}
 }
@@ -381,12 +637,7 @@ func waitUntilExclusiveLockFreeWith(
 		now = time.Now
 	}
 	if sleepFn == nil {
-		sleepFn = func(ctx context.Context, d time.Duration) error {
-			if !sleepWithContext(ctx, d) {
-				return ctx.Err()
-			}
-			return nil
-		}
+		sleepFn = sleepContext
 	}
 	var waited time.Duration
 	for {
@@ -402,11 +653,11 @@ func waitUntilExclusiveLockFreeWith(
 		}
 		holder := formatLockMeta(meta, now())
 		if wait <= 0 {
-			return fmt.Errorf("exclusive lock %s is held (%s); wait or set AMBI_TEST_LOCK_WAIT (e.g. 15m)", path, holder)
+			return fmt.Errorf("exclusive lock %s is held (%s); wait or set AMBI_TEST_LOCK_WAIT (e.g. 15m): %w", path, holder, ErrLockBusy)
 		}
 		remaining := wait - waited
 		if remaining <= 0 {
-			return fmt.Errorf("timed out after %s waiting for exclusive lock %s (%s)", waited.Round(time.Second), path, holder)
+			return fmt.Errorf("timed out after %s waiting for exclusive lock %s (%s): %w", waited.Round(time.Second), path, holder, ErrLockBusy)
 		}
 		if out != nil {
 			fmt.Fprintf(out, "lock: waiting for active lock %s (%s, remaining %s)\n", path, holder, remaining.Round(time.Second))
@@ -455,7 +706,7 @@ func readLockMetaWithRetry(lockPath string) (LockMeta, bool) {
 // because active LOCK_SH holder(s) hold the lock (ignoring any stale .meta.json
 // left behind by a previously SIGKILLed LOCK_EX holder).
 func conflictHolderMeta(f *os.File, path string, wantExclusive bool) LockMeta {
-	if wantExclusive {
+	if wantExclusive && f != nil {
 		if shOK, err := tryLockFileOS(f, false); err == nil && shOK {
 			_ = unlockFileOS(f)
 			return LockMeta{}

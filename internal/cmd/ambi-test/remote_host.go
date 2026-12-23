@@ -578,13 +578,14 @@ func computeLinuxDockerfileDigests(ctx context.Context, workDir, commitHash stri
 type remoteOutcomeClass string
 
 const (
-	remoteOutcomePass      remoteOutcomeClass = "pass"
-	remoteOutcomeAttention remoteOutcomeClass = "attention"
-	remoteOutcomeTestFail  remoteOutcomeClass = "test_fail"
-	remoteOutcomeTimeout   remoteOutcomeClass = "timeout"
-	remoteOutcomeOOM       remoteOutcomeClass = "oom"
-	remoteOutcomeInfraFail remoteOutcomeClass = "infra_fail"
-	remoteOutcomeCancelled remoteOutcomeClass = "cancelled"
+	remoteOutcomePass            remoteOutcomeClass = "pass"
+	remoteOutcomeAttention       remoteOutcomeClass = "attention"
+	remoteOutcomeTestFail        remoteOutcomeClass = "test_fail"
+	remoteOutcomeTimeout         remoteOutcomeClass = "timeout"
+	remoteOutcomeOOM             remoteOutcomeClass = "oom"
+	remoteOutcomeInfraFail       remoteOutcomeClass = "infra_fail"
+	remoteOutcomeCancelled       remoteOutcomeClass = "cancelled"
+	remoteOutcomePrepLockSkipped remoteOutcomeClass = "prep_lock_skipped"
 )
 
 type remoteOutcome struct {
@@ -622,15 +623,16 @@ const (
 // remoteTask encapsulates the minimal SSOT state for an asynchronous remote Linux
 // execution (pre-started after ResolveSteps or started on-demand in gui).
 type remoteTask struct {
-	runner      *Runner
-	hooks       remoteLinuxHooks
-	cfg         remoteLinuxConfig
-	session     string
-	workDir     string
-	logDir      string
-	stepTimeout time.Duration
-	lockWait    time.Duration
-	groups      []string
+	runner        *Runner
+	hooks         remoteLinuxHooks
+	cfg           remoteLinuxConfig
+	session       string
+	workDir       string
+	logDir        string
+	stepTimeout   time.Duration
+	lockWait      time.Duration
+	needsPrepLock bool
+	groups        []string
 
 	worktreeKey string
 	unit        string
@@ -702,7 +704,7 @@ func (r *Runner) maybeStartRemoteLinuxPrestart(rootCtx context.Context, stepTime
 		return
 	}
 
-	task, err := r.newRemoteTask(newSessionID(), ctx.workDir, r.RepoDir, r.Config.Get("AMBI_TEST_REV"), ctx.logDir, stepTimeout, plan.groups)
+	task, err := r.newRemoteTask(newSessionID(), ctx.workDir, r.RepoDir, r.Config.Get("AMBI_TEST_REV"), ctx.logDir, stepTimeout, plan.groups, true)
 	if err != nil {
 		return
 	}
@@ -710,7 +712,7 @@ func (r *Runner) maybeStartRemoteLinuxPrestart(rootCtx context.Context, stepTime
 	ctx.remote = task
 }
 
-func (r *Runner) newRemoteTask(session, workDir, repoDir, revSpec, logDir string, stepTimeout time.Duration, groups []string) (*remoteTask, error) {
+func (r *Runner) newRemoteTask(session, workDir, repoDir, revSpec, logDir string, stepTimeout time.Duration, groups []string, needsPrepLock bool) (*remoteTask, error) {
 	cfg := resolveRemoteLinuxConfig(r.Config)
 	hooks := r.remoteHooksOrDefault()
 	lockWait := 10 * time.Minute
@@ -723,22 +725,23 @@ func (r *Runner) newRemoteTask(session, workDir, repoDir, revSpec, logDir string
 	}
 	wtKey := calcWorktreeKey(workDir, repoDir, revSpec)
 	return &remoteTask{
-		runner:      r,
-		hooks:       hooks,
-		cfg:         cfg,
-		session:     session,
-		workDir:     workDir,
-		logDir:      logDir,
-		stepTimeout: stepTimeout,
-		lockWait:    lockWait,
-		groups:      slices.Clone(groups),
-		worktreeKey: wtKey,
-		unit:        fmt.Sprintf("ambi-test-%s-linux-gui-amd64.service", session),
-		controlPath: ctlPath,
-		controlDir:  ctlDir,
-		phase:       remotePhasePending,
-		sweepState:  remoteSweepUnrun,
-		doneCh:      make(chan struct{}),
+		runner:        r,
+		hooks:         hooks,
+		cfg:           cfg,
+		session:       session,
+		workDir:       workDir,
+		logDir:        logDir,
+		stepTimeout:   stepTimeout,
+		lockWait:      lockWait,
+		needsPrepLock: needsPrepLock,
+		groups:        slices.Clone(groups),
+		worktreeKey:   wtKey,
+		unit:          fmt.Sprintf("ambi-test-%s-linux-gui-amd64.service", session),
+		controlPath:   ctlPath,
+		controlDir:    ctlDir,
+		phase:         remotePhasePending,
+		sweepState:    remoteSweepUnrun,
+		doneCh:        make(chan struct{}),
 	}, nil
 }
 
@@ -846,6 +849,9 @@ func (t *remoteTask) waitContext(waitCtx context.Context) remoteOutcome {
 	case <-t.doneCh:
 	case <-waitCtx.Done():
 		t.stopAndWait()
+		if t.unregCleanup != nil {
+			t.unregCleanup()
+		}
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		if t.phase == remotePhaseDone && t.outcome.class != remoteOutcomeCancelled && t.outcome.class != "" {
@@ -975,70 +981,124 @@ func (t *remoteTask) executeLifecycle() remoteOutcome {
 		}
 	}
 
+	commitHash, neededImages, runtimeBudget, failOutcome := t.prepareLocalPayload()
+	if failOutcome != nil {
+		return *failOutcome
+	}
+
+	// 6. Run optional non-unattended prepare + test groups atomically in one systemd unit under run.lock.
+	return t.runRemoteTransientUnit(commitHash, neededImages, wpeImage, runtimeBudget)
+}
+
+// prepareLocalPayload runs local stages 3-5 (git snapshot/push, native deps
+// sync, Dockerfile digest computation). Pre-started tasks hold a cancellable
+// shared LOCK_SH strictly across these stages so they do not contend with a
+// local exclusive step.
+func (t *remoteTask) prepareLocalPayload() (commitHash string, neededImages []string, runtimeBudget time.Duration, failOutcome *remoteOutcome) {
+	if t.needsPrepLock && t.runner != nil {
+		prepWait, err := resolveRunnerLockWait(t.runner.Config)
+		if err != nil {
+			out := remoteOutcome{
+				class: remoteOutcomeInfraFail,
+				rc:    2,
+				note:  sanitizeRemoteError(fmt.Sprintf("resolve prep lock wait: %v", err)),
+			}
+			return "", nil, 0, &out
+		}
+		lockPath := ResolveExclusiveLockPath(t.runner.Config)
+		prepLock, err := acquireLockContextWith(t.ctx, lockPath, false, LockMeta{}, prepWait, t.runner.lockPollInterval, nil, t.runner.Now, sleepContext)
+		if err != nil {
+			if t.ctx.Err() != nil {
+				out := remoteOutcome{class: remoteOutcomeCancelled, rc: 1}
+				return "", nil, 0, &out
+			}
+			if errors.Is(err, ErrLockBusy) {
+				out := remoteOutcome{
+					class: remoteOutcomePrepLockSkipped,
+					rc:    1,
+					note:  sanitizeRemoteError(fmt.Sprintf("prestart skipped due to busy lock: %v", err)),
+				}
+				return "", nil, 0, &out
+			}
+			out := remoteOutcome{
+				class: remoteOutcomeInfraFail,
+				rc:    2,
+				note:  sanitizeRemoteError(fmt.Sprintf("acquire prestart shared lock: %v", err)),
+			}
+			return "", nil, 0, &out
+		}
+		defer prepLock.Release()
+	}
+
 	// 3. Create temporary-index git snapshot and push to bare repo under unique ref.
 	// Worktree checkout + clean runs inside the systemd transient unit once run.lock is acquired.
-	treeHash, commitHash, err := createGitSnapshot(t.ctx, t.workDir, t.session)
+	treeHash, snapCommit, err := createGitSnapshot(t.ctx, t.workDir, t.session)
 	if err != nil {
 		if t.ctx.Err() != nil {
-			return remoteOutcome{class: remoteOutcomeCancelled, rc: 1}
+			out := remoteOutcome{class: remoteOutcomeCancelled, rc: 1}
+			return "", nil, 0, &out
 		}
-		return remoteOutcome{
+		out := remoteOutcome{
 			class: remoteOutcomeInfraFail,
 			rc:    2,
 			note:  sanitizeRemoteError(fmt.Sprintf("create git snapshot failed: %v", err)),
 		}
+		return "", nil, 0, &out
 	}
 	t.mu.Lock()
 	t.treeHash = treeHash
-	t.snapshotCommit = commitHash
+	t.snapshotCommit = snapCommit
 	t.mu.Unlock()
 
 	pushCtx, cancelPush := context.WithTimeout(t.ctx, 5*time.Minute)
-	pushErr := pushGitSnapshot(pushCtx, t.workDir, t.hooks.sshBin, t.controlPath, t.cfg.Host, t.cfg.Root, t.worktreeKey, treeHash, commitHash)
+	pushErr := pushGitSnapshot(pushCtx, t.workDir, t.hooks.sshBin, t.controlPath, t.cfg.Host, t.cfg.Root, t.worktreeKey, treeHash, snapCommit)
 	cancelPush()
 	if pushErr != nil {
 		if t.ctx.Err() != nil {
-			return remoteOutcome{class: remoteOutcomeCancelled, rc: 1}
+			out := remoteOutcome{class: remoteOutcomeCancelled, rc: 1}
+			return "", nil, 0, &out
 		}
-		return remoteOutcome{
+		out := remoteOutcome{
 			class: remoteOutcomeInfraFail,
 			rc:    2,
 			note:  sanitizeRemoteError(fmt.Sprintf("git snapshot sync to %s failed: %v", t.cfg.Host, pushErr)),
 		}
+		return "", nil, 0, &out
 	}
 
 	// 4. Sync remote native dependencies offline cache against snapshot commit before prepare/run.
-	if err := t.syncRemoteNativeDepsCache(commitHash); err != nil {
+	if err := t.syncRemoteNativeDepsCache(snapCommit); err != nil {
 		if t.ctx.Err() != nil {
-			return remoteOutcome{class: remoteOutcomeCancelled, rc: 1}
+			out := remoteOutcome{class: remoteOutcomeCancelled, rc: 1}
+			return "", nil, 0, &out
 		}
-		return remoteOutcome{
+		out := remoteOutcome{
 			class: remoteOutcomeInfraFail,
 			rc:    2,
 			note:  sanitizeRemoteError(fmt.Sprintf("sync remote native deps cache on %s failed: %v", t.cfg.Host, err)),
 		}
+		return "", nil, 0, &out
 	}
 
 	// 5. Compute required images and reserve on-demand prepare budget (capped by stepTimeout);
 	// authoritative docker image inspect + prepare + tests execute inside run.lock.
-	neededImages, err := computeLinuxDockerfileDigests(t.ctx, t.workDir, commitHash, t.groups)
+	neededImages, err = computeLinuxDockerfileDigests(t.ctx, t.workDir, snapCommit, t.groups)
 	if err != nil {
-		return remoteOutcome{
+		out := remoteOutcome{
 			class: remoteOutcomeInfraFail,
 			rc:    2,
 			note:  sanitizeRemoteError(fmt.Sprintf("compute Dockerfile digest: %v", err)),
 		}
+		return "", nil, 0, &out
 	}
-	runtimeBudget := calcRemoteRuntimeMaxSec(t.groups, t.stepTimeout)
+	runtimeBudget = calcRemoteRuntimeMaxSec(t.groups, t.stepTimeout)
 	if len(neededImages) > 0 {
 		runtimeBudget += defaultRemotePrepareTimeout
 		if t.stepTimeout > 0 {
 			runtimeBudget = min(runtimeBudget, t.stepTimeout)
 		}
 	}
-
-	// 6. Run optional non-unattended prepare + test groups atomically in one systemd unit under run.lock.
-	return t.runRemoteTransientUnit(commitHash, neededImages, wpeImage, runtimeBudget)
+	return snapCommit, neededImages, runtimeBudget, nil
 }
 
 type remoteSweepResult struct {
@@ -2133,7 +2193,7 @@ func classifyRemoteUnitResult(poll remotePollResult, summaryLines []string) remo
 	// Lock wait exhaustion/timeout always precedes test outcomes and triggers fallback.
 	if poll.lockTimeout ||
 		(!poll.lockAcquired && effResult == "timeout") ||
-		(poll.hasRC && poll.rcVal == remoteLockTimeoutExitCode) ||
+		(!poll.lockAcquired && poll.hasRC && poll.rcVal == remoteLockTimeoutExitCode) ||
 		(!poll.lockAcquired && poll.hasExecStatus && poll.execMainStatus == remoteLockTimeoutExitCode && !poll.hasRC) {
 		return remoteOutcome{
 			class:        remoteOutcomeInfraFail,

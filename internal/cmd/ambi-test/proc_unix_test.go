@@ -35,17 +35,11 @@ func writeScript(t *testing.T, dir, rel, body string) string {
 // waitPID waits for a script to record a PID in path.
 func waitPID(t *testing.T, path string) int {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
-	for time.Now().Before(deadline) {
-		if data, err := os.ReadFile(path); err == nil {
-			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
-				return pid
-			}
-		}
-		time.Sleep(10 * time.Millisecond)
+	pid, err := waitPIDErr(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("no PID in %s", path)
-	return 0
+	return pid
 }
 
 func groupGone(pgid int) bool {
@@ -496,6 +490,359 @@ func TestRunnerKeepsRunningOnIgnoredSIGHUP(t *testing.T) {
 	if code := p.signalAndWait(t, syscall.SIGINT); code != 130 {
 		t.Fatalf("runner exit = %d after SIGINT, want 130\n%s", code, p.out.String())
 	}
+}
+
+func waitPIDErr(path string) (int, error) {
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(path); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+				return pid, nil
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return 0, errors.New("no PID in " + path)
+}
+
+func mustReadDeadPID(t *testing.T, path string) {
+	t.Helper()
+	pidBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("parse pid from %s (%q): %v", path, string(pidBytes), err)
+	}
+	if !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+		t.Fatalf("process from %s (pid %d) survived", path, pid)
+	}
+}
+
+func waitFileSnippet(path string) string {
+	return `i=0
+while [ ! -s "` + path + `" ] && [ "$i" -lt 200 ]; do
+  sleep 0.01
+  i=$((i+1))
+done
+`
+}
+
+func TestStopRestWithDeadlineExpiredStillSendsSIGKILL(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	killGroupOnCleanup(t, pidFile)
+	script := writeScript(t, dir, "ign-term.sh", `trap '' TERM
+echo $$ >`+pidFile+`
+exec sleep 60
+`)
+	cmd := exec.Command(script)
+	setProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pgid := waitPID(t, pidFile)
+	var g processGroup
+	past := time.Now().Add(-time.Second)
+	start := time.Now()
+	if !g.stopRestWithDeadline(cmd.Process, gotestTermGrace, past) {
+		t.Fatal("stopRestWithDeadline returned false for live group")
+	}
+	_ = cmd.Wait()
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("stopRestWithDeadline waited too long on expired deadline: %s", time.Since(start))
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !groupGone(pgid) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !groupGone(pgid) {
+		t.Fatalf("process group %d survived expired-deadline SIGKILL", pgid)
+	}
+}
+
+func TestGoTestSubprocessTreeHarvestedOnHangingGrandchild(t *testing.T) {
+	// 1. goTest with raw bytes.Buffer + hanging grandchild inheriting stdout/stderr.
+	t.Run("goTest_hanging_grandchild", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := filepath.Join(dir, "bin")
+		grandPID := filepath.Join(dir, "grand.pid")
+		killGroupOnCleanup(t, grandPID)
+		writeScript(t, binDir, "go", `sh -c 'trap "" TERM; echo $$ >`+grandPID+`; exec sleep 60' &
+`+waitFileSnippet(grandPID)+`echo "started"
+exit 0
+`)
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		var rawBuf bytes.Buffer
+		g := &goTester{repoDir: dir}
+		start := time.Now()
+		rc := g.goTest(context.Background(), os.Environ(), []string{"./pkg"}, &rawBuf)
+		elapsed := time.Since(start)
+		if rc != 1 || !strings.Contains(rawBuf.String(), "started") {
+			t.Fatalf("goTest = (rc=%d out=%q), want rc=1 with started output", rc, rawBuf.String())
+		}
+		if elapsed > 7500*time.Millisecond {
+			t.Fatalf("goTest took %s to harvest hanging grandchild, want <= 7.5s", elapsed)
+		}
+		mustReadDeadPID(t, grandPID)
+	})
+
+	// 2. capture with hanging grandchild + ctx cancel.
+	t.Run("capture_hanging_grandchild_cancel", func(t *testing.T) {
+		dir := t.TempDir()
+		grandPID := filepath.Join(dir, "grand.pid")
+		killGroupOnCleanup(t, grandPID)
+		script := writeScript(t, dir, "hang.sh", `sh -c 'trap "" TERM; echo $$ >`+grandPID+`; exec sleep 60' &
+`+waitFileSnippet(grandPID)+`sleep 60
+`)
+		g := &goTester{repoDir: dir}
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			defer cancel()
+			_, err := waitPIDErr(grandPID)
+			errCh <- err
+		}()
+		start := time.Now()
+		_, err := g.capture(ctx, &goTestPass{env: os.Environ()}, dir, script)
+		elapsed := time.Since(start)
+		if wErr := <-errCh; wErr != nil {
+			t.Fatal(wErr)
+		}
+		if err == nil || elapsed > 7500*time.Millisecond {
+			t.Fatalf("capture = (err=%v elapsed=%s), want cancel error within 7.5s", err, elapsed)
+		}
+		mustReadDeadPID(t, grandPID)
+	})
+
+	// 3. runPlainExclusive with hanging grandchild inheriting stdout/stderr.
+	t.Run("runPlainExclusive_hanging_grandchild", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := filepath.Join(dir, "bin")
+		grandPID := filepath.Join(dir, "grand.pid")
+		killGroupOnCleanup(t, grandPID)
+		writeScript(t, binDir, "go", `echo '{"Action":"run","Package":"example/p","Test":"TestExcl"}'
+echo '{"Action":"pass","Package":"example/p","Test":"TestExcl"}'
+sh -c 'trap "" TERM; echo $$ >`+grandPID+`; exec sleep 60' &
+`+waitFileSnippet(grandPID)+`exit 0
+`)
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		var out syncBuffer
+		g := &goTester{repoDir: dir}
+		pr := &passRun{
+			p: &goTestPass{exclEnv: os.Environ(), out: &out},
+			plain: plainExclusive{
+				re:       "^TestExcl$",
+				pkgs:     []listedPackage{{ImportPath: "example/p", Dir: dir}},
+				expected: map[string][]string{"example/p": {"TestExcl"}},
+			},
+		}
+		start := time.Now()
+		rc := g.runPlainExclusive(context.Background(), pr)
+		elapsed := time.Since(start)
+		if rc != 1 {
+			t.Fatalf("runPlainExclusive rc = %d, want 1 (out=%q)", rc, out.String())
+		}
+		if elapsed > 7500*time.Millisecond {
+			t.Fatalf("runPlainExclusive took %s to harvest hanging grandchild, want <= 7.5s", elapsed)
+		}
+		mustReadDeadPID(t, grandPID)
+	})
+
+	// 4. runShard with hanging grandchild AND hanging test2json converter ignoring SIGTERM.
+	t.Run("runShard_hanging_grandchild_and_conv", func(t *testing.T) {
+		dir := t.TempDir()
+		logDir := t.TempDir()
+		grandPID := filepath.Join(dir, "grand.pid")
+		convPID := filepath.Join(dir, "conv.pid")
+		killGroupOnCleanup(t, grandPID)
+		killGroupOnCleanup(t, convPID)
+		fakeBin := writeScript(t, dir, "fake.test", `echo "=== RUN   TestA"
+sh -c 'trap "" TERM; echo $$ >`+grandPID+`; exec sleep 60' &
+`+waitFileSnippet(grandPID)+`echo "--- PASS: TestA (0.00s)"
+sleep 60
+`)
+		fakeConv := writeScript(t, dir, "fake-conv", `trap '' TERM
+echo $$ >`+convPID+`
+echo '{"Action":"pass","Test":"TestA","Elapsed":0.01}'
+exec sleep 60
+`)
+		g := &goTester{repoDir: dir}
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			defer cancel()
+			if _, err := waitPIDErr(grandPID); err != nil {
+				errCh <- err
+				return
+			}
+			if _, err := waitPIDErr(convPID); err != nil {
+				errCh <- err
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+			errCh <- nil
+		}()
+		cfg := shardRunConfig{
+			bin:            fakeBin,
+			dir:            dir,
+			pkg:            "example/p",
+			env:            os.Environ(),
+			timeout:        30 * time.Second,
+			test2json:      []string{fakeConv},
+			logDir:         logDir,
+			cancelDeadline: g.cancelBudgetDeadline,
+		}
+		start := time.Now()
+		res := runShard(ctx, cfg, shardSpec{label: "shard 1", file: "shard-1", names: []string{"TestA"}, expected: []string{"TestA"}})
+		elapsed := time.Since(start)
+		if wErr := <-errCh; wErr != nil {
+			t.Fatal(wErr)
+		}
+		if !res.interrupted || elapsed > 7500*time.Millisecond {
+			t.Fatalf("runShard = (interrupted=%v convErr=%v elapsed=%s), want interrupted within 7.5s", res.interrupted, res.convErr, elapsed)
+		}
+		mustReadDeadPID(t, grandPID)
+		mustReadDeadPID(t, convPID)
+	})
+
+	// 5. runShard converter backpressure deadlock: test writes >= 512 KiB while
+	// converter and its stdin-inheriting grandchild ignore SIGTERM and never read stdin.
+	t.Run("runShard_conv_backpressure_deadlock", func(t *testing.T) {
+		dir := t.TempDir()
+		logDir := t.TempDir()
+		testPID := filepath.Join(dir, "test.pid")
+		testGrandPID := filepath.Join(dir, "test-grand.pid")
+		convPID := filepath.Join(dir, "conv.pid")
+		convGrandPID := filepath.Join(dir, "conv-grand.pid")
+		killGroupOnCleanup(t, testPID)
+		killGroupOnCleanup(t, testGrandPID)
+		killGroupOnCleanup(t, convPID)
+		killGroupOnCleanup(t, convGrandPID)
+		fakeBin := writeScript(t, dir, "fake-bp.test", `echo $$ >`+testPID+`
+sh -c 'trap "" TERM; echo $$ >`+testGrandPID+`; exec sleep 60' &
+`+waitFileSnippet(testGrandPID)+`echo "=== RUN   TestBP"
+dd if=/dev/zero bs=4096 count=256 2>/dev/null | tr '\0' 'A'
+sleep 60
+`)
+		fakeConv := writeScript(t, dir, "fake-bp-conv", `trap '' TERM
+echo $$ >`+convPID+`
+sh -c 'trap "" TERM; echo $$ >`+convGrandPID+`; exec sleep 60' &
+`+waitFileSnippet(convGrandPID)+`exec sleep 60
+`)
+		g := &goTester{repoDir: dir}
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			defer cancel()
+			for _, pf := range []string{testPID, testGrandPID, convPID, convGrandPID} {
+				if _, err := waitPIDErr(pf); err != nil {
+					errCh <- err
+					return
+				}
+			}
+			// Wait briefly for the pipe buffer to saturate and block cmd.Stdout.
+			time.Sleep(150 * time.Millisecond)
+			errCh <- nil
+		}()
+		cfg := shardRunConfig{
+			bin:            fakeBin,
+			dir:            dir,
+			pkg:            "example/p",
+			env:            os.Environ(),
+			timeout:        30 * time.Second,
+			test2json:      []string{fakeConv},
+			logDir:         logDir,
+			cancelDeadline: g.cancelBudgetDeadline,
+		}
+		start := time.Now()
+		res := runShard(ctx, cfg, shardSpec{label: "shard 1", file: "shard-bp", names: []string{"TestBP"}, expected: []string{"TestBP"}})
+		elapsed := time.Since(start)
+		if wErr := <-errCh; wErr != nil {
+			t.Fatal(wErr)
+		}
+		if !res.interrupted || elapsed > 6*time.Second {
+			t.Fatalf("backpressure runShard = (interrupted=%v convErr=%v elapsed=%s), want interrupted within 6s", res.interrupted, res.convErr, elapsed)
+		}
+		for _, pf := range []string{testPID, testGrandPID, convPID, convGrandPID} {
+			mustReadDeadPID(t, pf)
+		}
+	})
+
+	// 6. Pre-cancelled entry checks and explicit cmd.Cancel hits for goTest/runPlainExclusive.
+	t.Run("precancel_and_cmd_cancel", func(t *testing.T) {
+		dir := t.TempDir()
+		logDir := t.TempDir()
+		cCtx, cCancel := context.WithCancel(context.Background())
+		cCancel()
+		var out syncBuffer
+		gPre := &goTester{repoDir: dir}
+		prPre := &passRun{p: &goTestPass{exclEnv: os.Environ(), out: &out}, plain: plainExclusive{re: "^T$"}}
+		if rc := gPre.runPlainExclusive(cCtx, prPre); rc != 1 {
+			t.Fatalf("pre-cancelled runPlainExclusive rc = %d, want 1", rc)
+		}
+		if rc := gPre.goTest(cCtx, os.Environ(), []string{"./p"}, &out); rc != 1 {
+			t.Fatalf("pre-cancelled goTest rc = %d, want 1", rc)
+		}
+		if _, err := gPre.runCaptured(cCtx, dir, os.Environ(), true, "echo", "hi"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("pre-cancelled runCaptured err = %v, want context.Canceled", err)
+		}
+		if res := runShard(cCtx, shardRunConfig{logDir: logDir}, shardSpec{file: "pre"}); !res.interrupted {
+			t.Fatal("pre-cancelled runShard must set interrupted=true")
+		}
+
+		// Cancel running goTest and runPlainExclusive to hit cmd.Cancel paths.
+		binDir := filepath.Join(dir, "bin")
+		pidGT := filepath.Join(dir, "gt.pid")
+		pidPE := filepath.Join(dir, "pe.pid")
+		killGroupOnCleanup(t, pidGT)
+		killGroupOnCleanup(t, pidPE)
+		writeScript(t, binDir, "go", `echo $$ >"$TEST_PID_FILE"
+sleep 60
+`)
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		ctxGT, cancelGT := context.WithCancel(context.Background())
+		errGT := make(chan error, 1)
+		go func() {
+			defer cancelGT()
+			_, err := waitPIDErr(pidGT)
+			errGT <- err
+		}()
+		gGT := &goTester{repoDir: dir}
+		startGT := time.Now()
+		rcGT := gGT.goTest(ctxGT, append(os.Environ(), "TEST_PID_FILE="+pidGT), []string{"./p"}, &out)
+		if wErr := <-errGT; wErr != nil {
+			t.Fatal(wErr)
+		}
+		if rcGT == 0 || time.Since(startGT) > 6*time.Second {
+			t.Fatalf("cancelled goTest = (rc=%d elapsed=%s), want non-zero within 6s", rcGT, time.Since(startGT))
+		}
+		mustReadDeadPID(t, pidGT)
+
+		ctxPE, cancelPE := context.WithCancel(context.Background())
+		errPE := make(chan error, 1)
+		go func() {
+			defer cancelPE()
+			_, err := waitPIDErr(pidPE)
+			errPE <- err
+		}()
+		gPE := &goTester{repoDir: dir}
+		prPE := &passRun{
+			p:     &goTestPass{exclEnv: append(os.Environ(), "TEST_PID_FILE="+pidPE), out: &out},
+			plain: plainExclusive{re: "^T$", pkgs: []listedPackage{{ImportPath: "example/p", Dir: dir}}},
+		}
+		startPE := time.Now()
+		rcPE := gPE.runPlainExclusive(ctxPE, prPE)
+		if wErr := <-errPE; wErr != nil {
+			t.Fatal(wErr)
+		}
+		if rcPE == 0 || time.Since(startPE) > 6*time.Second {
+			t.Fatalf("cancelled runPlainExclusive = (rc=%d elapsed=%s), want non-zero within 6s", rcPE, time.Since(startPE))
+		}
+		mustReadDeadPID(t, pidPE)
+	})
 }
 
 func TestLockStatusWaitSignalExitCode(t *testing.T) {

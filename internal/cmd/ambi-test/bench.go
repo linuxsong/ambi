@@ -524,10 +524,7 @@ func (cmds stepCommands) defaultBenchHostProbe(goos string, dockerEnv []string) 
 			return cmds.detectTopCPUProcesses(selfPID, 15.0, 5)
 		},
 		Sleep: func(d time.Duration) {
-			select {
-			case <-cmds.ctx.Done():
-			case <-time.After(d):
-			}
+			_ = sleepContext(cmds.ctx, d)
 		},
 	}
 }
@@ -603,7 +600,7 @@ var (
 	otherBenchProcRE = regexp.MustCompile(`-test\.bench|go test .*-bench`)
 	// heavyProcRE also matches the shard processes of gotest, which run a
 	// test binary directly (D3403).
-	heavyProcRE = regexp.MustCompile(`-test\.bench|\bgo (test|vet|build)\b|\.test(\.exe)?\s.*-test\.(run|v)\b|TestIncrementalRandom|qemu-system-`)
+	heavyProcRE = regexp.MustCompile(`-test\.bench|\bgo (test|vet|build)\b|\.test(\.exe)?\s.*-test\.(run|v)\b|TestIncrementalRandom|qemu-system-|\bambi-dependencies\b|\bgit[- ]pack-objects\b`)
 )
 
 func (cmds stepCommands) detectCompetingProcesses(selfPID int, benchOnly bool, dockerEnv []string) []string {
@@ -780,6 +777,7 @@ func formatNoiseContext(loadBefore, loadAfter string, topCPU []string) string {
 // budget for quiet-host checks across startup, benchmark groups, and reruns
 // (D2094). Time spent running benchmarks does not consume the wait budget.
 type benchTimingWaiter struct {
+	ctx      context.Context
 	settings BenchSettings
 	probe    BenchHostProbe
 	now      func() time.Time
@@ -788,8 +786,12 @@ type benchTimingWaiter struct {
 	waited   time.Duration
 }
 
-func newBenchTimingWaiter(settings BenchSettings, probe BenchHostProbe, now func() time.Time, selfPID int, out io.Writer) *benchTimingWaiter {
+func newBenchTimingWaiter(ctx context.Context, settings BenchSettings, probe BenchHostProbe, now func() time.Time, selfPID int, out io.Writer) *benchTimingWaiter {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return &benchTimingWaiter{
+		ctx:      ctx,
 		settings: settings,
 		probe:    probe,
 		now:      now,
@@ -811,18 +813,31 @@ func (w *benchTimingWaiter) checkPower() []string {
 	return reasons
 }
 
-func (w *benchTimingWaiter) waitQuiet(stage string) []string {
+func (w *benchTimingWaiter) waitQuiet(stage string) ([]string, error) {
+	ctx := w.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if w.settings.MaxLoad <= 0 {
-		return nil
+		return nil, nil
 	}
 	const pollInterval = 15 * time.Second
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		load1, rawLoad, hasLoad := w.probe.LoadAvg()
 		heavy := w.probe.HeavyWorkloads(w.selfPID)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		loadHigh := hasLoad && load1 >= w.settings.MaxLoad
 		if !loadHigh && len(heavy) == 0 {
-			return nil
+			return nil, nil
 		}
 
 		remaining := w.settings.Wait - w.waited
@@ -847,7 +862,7 @@ func (w *benchTimingWaiter) waitQuiet(stage string) []string {
 					reasons = append(reasons, fmt.Sprintf("%sother heavy workloads running (%d)", prefix, len(heavy)))
 				}
 			}
-			return reasons
+			return reasons, nil
 		}
 
 		sleepFor := min(pollInterval, remaining)
@@ -860,10 +875,10 @@ func (w *benchTimingWaiter) waitQuiet(stage string) []string {
 		}
 		before := w.now()
 		w.probe.Sleep(sleepFor)
-		elapsed := w.now().Sub(before)
-		if elapsed < sleepFor {
-			elapsed = sleepFor
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
+		elapsed := max(w.now().Sub(before), sleepFor)
 		w.waited += elapsed
 	}
 }
@@ -873,18 +888,116 @@ func (w *benchTimingWaiter) waitQuiet(stage string) []string {
 // Returns the list of reasons preventing timing judgment (empty if timing can
 // be judged).
 func evaluateTimingPreconditions(
+	ctx context.Context,
 	settings BenchSettings,
 	probe BenchHostProbe,
 	now func() time.Time,
 	selfPID int,
 	out io.Writer,
-) []string {
-	waiter := newBenchTimingWaiter(settings, probe, now, selfPID, out)
+) ([]string, error) {
+	waiter := newBenchTimingWaiter(ctx, settings, probe, now, selfPID, out)
 	if reasons := waiter.checkPower(); len(reasons) > 0 {
 		// Timing is already unjudged; do not waste time waiting for low load.
-		return reasons
+		return reasons, nil
 	}
 	return waiter.waitQuiet("startup")
+}
+
+// acquireBenchInitialLock determines whether timing can be judged and acquires
+// the initial exclusive (LOCK_EX) or shared (LOCK_SH) benchmark lock.
+func (r *Runner) acquireBenchInitialLock(
+	ctx context.Context,
+	hostAllowed bool,
+	host string,
+	settings BenchSettings,
+	lockPath string,
+	lockMeta LockMeta,
+	waiter *benchTimingWaiter,
+	probe BenchHostProbe,
+	out io.Writer,
+) (*ExclusiveLock, []string, int) {
+	var timingBlocked []string
+	if !hostAllowed {
+		// Non-judging hosts still run and judge machine-independent allocation
+		// metrics (allocs/op, B/op) without waiting for quiet load or claiming
+		// the exclusive timing lock (D2095).
+		timingBlocked = []string{fmt.Sprintf("host %s does not judge timing (AMBI_TEST_BENCH_HOSTS: %s)", host, strings.Join(settings.Hosts, " "))}
+	} else {
+		timingBlocked = waiter.checkPower()
+	}
+
+	sleepFn := wrapDurationSleep(probe.Sleep)
+	if len(timingBlocked) > 0 {
+		// Allocation-only branch: hold shared LOCK_SH without waitQuiet.
+		sh, lockErr := acquireLockContextWith(ctx, lockPath, false, lockMeta, settings.LockWait, r.lockPollInterval, out, r.Now, sleepFn)
+		if lockErr != nil {
+			fmt.Fprintf(out, "bench: %v\n", lockErr)
+			return nil, nil, 1
+		}
+		return sh, timingBlocked, 0
+	}
+
+	// Timing branch: check/wait for any conflicting LOCK_EX or LOCK_SH BEFORE
+	// waitQuiet("startup") so lock contention with wait=0 fails immediately
+	// instead of stalling 10m inside waitQuiet, and waiting for a running lock
+	// holder does not burn AMBI_TEST_BENCH_WAIT (D2094, D2097).
+	remainingLockWait := settings.LockWait
+	lockWaited, probeErr := waitForLockProbeContextWith(ctx, lockPath, true, remainingLockWait, r.lockPollInterval, out, r.Now, sleepFn)
+	if probeErr != nil {
+		if ctx.Err() != nil || settings.LockWait <= 0 {
+			fmt.Fprintf(out, "bench: %v\n", probeErr)
+			return nil, nil, 1
+		}
+		// Bounded wait expired while blocked: downgrade to alloc-only and take LOCK_SH.
+		// If an active LOCK_EX still holds the lock, taking LOCK_SH fails fast (exit 1)
+		// rather than disturbing the timing run.
+		shLock, shErr := acquireLockContextWith(ctx, lockPath, false, lockMeta, 0, r.lockPollInterval, out, r.Now, sleepFn)
+		if shErr != nil {
+			fmt.Fprintf(out, "bench: %v\n", probeErr)
+			return nil, nil, 1
+		}
+		timingBlocked = append(timingBlocked, probeErr.Error())
+		return shLock, timingBlocked, 0
+	}
+
+	if remainingLockWait > 0 {
+		remainingLockWait = max(remainingLockWait-lockWaited, 0)
+	}
+	var waitErr error
+	timingBlocked, waitErr = waiter.waitQuiet("startup")
+	if waitErr != nil {
+		fmt.Fprintf(out, "bench: %v\n", waitErr)
+		return nil, nil, 1
+	}
+	if ctx.Err() != nil {
+		return nil, nil, 1
+	}
+	if len(timingBlocked) > 0 {
+		shLock, shErr := acquireLockContextWith(ctx, lockPath, false, lockMeta, remainingLockWait, r.lockPollInterval, out, r.Now, sleepFn)
+		if shErr != nil {
+			fmt.Fprintf(out, "bench: %v\n", shErr)
+			return nil, nil, 1
+		}
+		return shLock, timingBlocked, 0
+	}
+
+	exLock, lockErr := acquireLockContextWith(ctx, lockPath, true, lockMeta, remainingLockWait, r.lockPollInterval, out, r.Now, sleepFn)
+	if lockErr == nil {
+		return exLock, timingBlocked, 0
+	}
+	if ctx.Err() != nil || settings.LockWait <= 0 {
+		fmt.Fprintf(out, "bench: %v\n", lockErr)
+		return nil, nil, 1
+	}
+	// LOCK_EX wait expired (for example blocked by concurrent LOCK_SH):
+	// downgrade to alloc-only by taking LOCK_SH.
+	shLock, shErr := acquireLockContextWith(ctx, lockPath, false, lockMeta, 0, r.lockPollInterval, out, r.Now, sleepFn)
+	if shErr != nil {
+		fmt.Fprintf(out, "bench: %v\n", lockErr)
+		return nil, nil, 1
+	}
+	timingBlocked = append(timingBlocked, lockErr.Error())
+	return shLock, timingBlocked, 0
 }
 
 // RunBench executes ADR-009 §2.9 alternating A/B benchmarks against baseSpec
@@ -1042,7 +1155,7 @@ func (r *Runner) runBench(ctx context.Context, workDir, baseSpec string, groups 
 		return 0
 	}
 
-	// The lock helpers accept a wait budget, not a context.
+	// Clamp LockWait to the context deadline while preserving caller wait budgets.
 	if deadline, ok := ctx.Deadline(); ok {
 		settings.LockWait = min(settings.LockWait, max(0, time.Until(deadline)))
 	}
@@ -1059,114 +1172,44 @@ func (r *Runner) runBench(ctx context.Context, workDir, baseSpec string, groups 
 	}
 	releaseLock := func(announce bool) {
 		cleanupMu.Lock()
-		defer cleanupMu.Unlock()
 		l := activeLock
 		activeLock = nil
-		if l != nil {
-			l.Release()
-			if announce && l.exclusive {
-				fmt.Fprintln(out, "bench: exclusive lock released")
-			}
+		cleanupMu.Unlock()
+		if l != nil && l.release() && announce {
+			fmt.Fprintln(out, "bench: exclusive lock released")
 		}
 	}
-	unregLock := cleanups.push(func() { releaseLock(false) })
-	defer func() {
-		releaseLock(true)
-		unregLock()
-	}()
+	runOrYieldLock := cleanups.pushScoped(
+		func() { releaseLock(false) },
+		func() { releaseLock(true) },
+	)
+	defer runOrYieldLock()
 
 	probe := r.BenchProbe
 	if probe.LoadAvg == nil {
 		probe = cmds.defaultBenchHostProbe(r.OS, r.linuxDockerEnv())
 	}
 	swapToSharedLock := func() error {
-		releaseLock(true)
-		sh, err := acquireLockWith(lockPath, false, lockMeta, 0, r.lockPollInterval, out, r.Now, probe.Sleep)
-		if err != nil {
-			return err
+		cleanupMu.Lock()
+		l := activeLock
+		cleanupMu.Unlock()
+		if l == nil {
+			return nil
 		}
-		setActiveLock(sh)
-		return nil
+		downgradeWait := min(max(settings.LockWait, 0), 30*time.Second)
+		wasExcl, err := l.downgradeToSharedWith(ctx, downgradeWait, r.lockPollInterval, out, r.Now, wrapDurationSleep(probe.Sleep))
+		if wasExcl {
+			fmt.Fprintln(out, "bench: exclusive lock released")
+		}
+		return err
 	}
 
-	waiter := newBenchTimingWaiter(settings, probe, r.Now, os.Getpid(), out)
-	var timingBlocked []string
-	if !hostAllowed {
-		// Non-judging hosts still run and judge machine-independent allocation
-		// metrics (allocs/op, B/op) without waiting for quiet load or claiming
-		// the exclusive timing lock (D2095).
-		timingBlocked = []string{fmt.Sprintf("host %s does not judge timing (AMBI_TEST_BENCH_HOSTS: %s)", host, strings.Join(settings.Hosts, " "))}
-	} else {
-		timingBlocked = waiter.checkPower()
+	waiter := newBenchTimingWaiter(ctx, settings, probe, r.Now, os.Getpid(), out)
+	initialLock, timingBlocked, lockRC := r.acquireBenchInitialLock(ctx, hostAllowed, host, settings, lockPath, lockMeta, waiter, probe, out)
+	if lockRC != 0 {
+		return lockRC
 	}
-
-	if len(timingBlocked) > 0 {
-		// Allocation-only branch: hold shared LOCK_SH without waitQuiet.
-		sh, lockErr := acquireLockWith(lockPath, false, lockMeta, settings.LockWait, r.lockPollInterval, out, r.Now, probe.Sleep)
-		if lockErr != nil {
-			fmt.Fprintf(out, "bench: %v\n", lockErr)
-			return 1
-		}
-		setActiveLock(sh)
-	} else {
-		// Timing branch: check/wait for any conflicting LOCK_EX or LOCK_SH BEFORE
-		// waitQuiet("startup") so lock contention with wait=0 fails immediately
-		// instead of stalling 10m inside waitQuiet, and waiting for a running lock
-		// holder does not burn AMBI_TEST_BENCH_WAIT (D2094, D2097).
-		remainingLockWait := settings.LockWait
-		lockWaited, probeErr := waitForLockProbeWith(lockPath, true, remainingLockWait, r.lockPollInterval, out, r.Now, probe.Sleep)
-		if probeErr != nil {
-			if settings.LockWait <= 0 {
-				fmt.Fprintf(out, "bench: %v\n", probeErr)
-				return 1
-			}
-			// Bounded wait expired while blocked: downgrade to alloc-only and take LOCK_SH.
-			// If an active LOCK_EX still holds the lock, taking LOCK_SH fails fast (exit 1)
-			// rather than disturbing the timing run.
-			shLock, shErr := acquireLockWith(lockPath, false, lockMeta, 0, r.lockPollInterval, out, r.Now, probe.Sleep)
-			if shErr != nil {
-				fmt.Fprintf(out, "bench: %v\n", probeErr)
-				return 1
-			}
-			setActiveLock(shLock)
-			timingBlocked = append(timingBlocked, probeErr.Error())
-		} else {
-			if remainingLockWait > 0 {
-				remainingLockWait = max(remainingLockWait-lockWaited, 0)
-			}
-			timingBlocked = waiter.waitQuiet("startup")
-			if ctx.Err() != nil {
-				return 1
-			}
-			if len(timingBlocked) == 0 {
-				exLock, lockErr := acquireLockWith(lockPath, true, lockMeta, remainingLockWait, r.lockPollInterval, out, r.Now, probe.Sleep)
-				if lockErr != nil {
-					if settings.LockWait <= 0 {
-						fmt.Fprintf(out, "bench: %v\n", lockErr)
-						return 1
-					}
-					// LOCK_EX wait expired (for example blocked by concurrent LOCK_SH):
-					// downgrade to alloc-only by taking LOCK_SH.
-					shLock, shErr := acquireLockWith(lockPath, false, lockMeta, 0, r.lockPollInterval, out, r.Now, probe.Sleep)
-					if shErr != nil {
-						fmt.Fprintf(out, "bench: %v\n", lockErr)
-						return 1
-					}
-					setActiveLock(shLock)
-					timingBlocked = append(timingBlocked, lockErr.Error())
-				} else {
-					setActiveLock(exLock)
-				}
-			} else {
-				shLock, shErr := acquireLockWith(lockPath, false, lockMeta, remainingLockWait, r.lockPollInterval, out, r.Now, probe.Sleep)
-				if shErr != nil {
-					fmt.Fprintf(out, "bench: %v\n", shErr)
-					return 1
-				}
-				setActiveLock(shLock)
-			}
-		}
-	}
+	setActiveLock(initialLock)
 
 	workTmp, err := os.MkdirTemp("", "ambi-bench.*")
 	if err != nil {
@@ -1182,14 +1225,16 @@ func (r *Runner) runBench(ctx context.Context, workDir, baseSpec string, groups 
 			_ = os.RemoveAll(workTmp)
 		})
 	}
-	unregWork := cleanups.push(cleanupWork)
-	defer func() {
-		cleanupWork()
-		unregWork()
-	}()
+	runOrYieldWork := cleanups.pushScoped(cleanupWork, cleanupWork)
+	defer runOrYieldWork()
 
 	if len(timingBlocked) == 0 {
-		timingBlocked = waiter.waitQuiet("lock")
+		var waitErr error
+		timingBlocked, waitErr = waiter.waitQuiet("lock")
+		if waitErr != nil {
+			fmt.Fprintf(out, "bench: %v\n", waitErr)
+			return 1
+		}
 		if len(timingBlocked) > 0 {
 			if err := swapToSharedLock(); err != nil {
 				fmt.Fprintf(out, "bench: downgrade to shared lock: %v\n", err)
@@ -1300,8 +1345,15 @@ func (r *Runner) runBench(ctx context.Context, workDir, baseSpec string, groups 
 
 		for round := startRound; round <= endRound; round++ {
 			for _, side := range roundSideOrder(sides, round) {
+				if err := cmds.ctx.Err(); err != nil {
+					return err
+				}
 				if len(timingBlocked) == 0 && !otherBenchDetected {
-					if busy := probe.OtherBenchmarks(os.Getpid()); len(busy) > 0 {
+					busy := probe.OtherBenchmarks(os.Getpid())
+					if err := cmds.ctx.Err(); err != nil {
+						return err
+					}
+					if len(busy) > 0 {
 						otherBenchDetected = true
 						if err := swapToSharedLock(); err != nil {
 							return fmt.Errorf("downgrade to shared lock: %w", err)
@@ -1396,7 +1448,11 @@ func (r *Runner) runBench(ctx context.Context, workDir, baseSpec string, groups 
 		if len(timingBlocked) > 0 || otherBenchDetected {
 			return nil
 		}
-		if reasons := waiter.waitQuiet(stage); len(reasons) > 0 {
+		reasons, err := waiter.waitQuiet(stage)
+		if err != nil {
+			return err
+		}
+		if len(reasons) > 0 {
 			if err := swapToSharedLock(); err != nil {
 				return fmt.Errorf("downgrade to shared lock: %w", err)
 			}

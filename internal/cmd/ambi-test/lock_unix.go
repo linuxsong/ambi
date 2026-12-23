@@ -13,6 +13,8 @@ import (
 
 func hasKernelProcessLock() bool { return true }
 
+func atomicDowngradeOS() bool { return true }
+
 func defaultExclusiveLockPath() string {
 	uid := os.Getuid()
 	if xdg := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); xdg != "" {

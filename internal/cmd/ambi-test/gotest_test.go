@@ -1011,3 +1011,77 @@ func TestRunGoTestCommandWaitsOnExclusiveLockAndHonorsOwnerPID(t *testing.T) {
 		t.Fatalf("owner-exempt gotest must bypass lock wait, rc=%d stderr=%q", rc, stderr.String())
 	}
 }
+
+func TestGoTestSequentialMultiPackageExclusives(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the fixture")
+	}
+	stamps := t.TempDir()
+	rc, out := runFixtureEnv(t, []string{"GOTEST_FIXTURE_STAMPS=" + stamps}, 1, t.TempDir(), "", "",
+		"-timeout", "60s", "./small", "./other")
+	if rc != 0 {
+		t.Fatalf("rc = %d\n%s", rc, out)
+	}
+	if !strings.Contains(out, "gotest: exclusive phase: go test -p 1 -run '^(TestSame)$' fixture/small fixture/other") {
+		t.Fatalf("output missing exclusive phase command:\n%s", out)
+	}
+	got := fixtureStamps(t, stamps)
+	for _, n := range []string{"small/TestSlowPlain", "small/TestSame", "other/TestSame"} {
+		if _, ok := got[n]; !ok {
+			t.Fatalf("%s did not run: %v", n, got)
+		}
+	}
+	if got["small/TestSame"][0] < got["small/TestSlowPlain"][1] {
+		t.Errorf("small/TestSame started before shared phase finished: %v", got)
+	}
+	if got["other/TestSame"][0] < got["small/TestSlowPlain"][1] {
+		t.Errorf("other/TestSame started before shared phase finished: %v", got)
+	}
+
+	// Shared-phase failure stops before the exclusive phase.
+	failStamps := t.TempDir()
+	rc, out = runFixtureEnv(t, []string{"GOTEST_FIXTURE=fail", "GOTEST_FIXTURE_STAMPS=" + failStamps}, 1, t.TempDir(), "", "",
+		"-timeout", "60s", "./big", "./small", "./other")
+	if rc != 1 {
+		t.Fatalf("fail-fast rc = %d, want 1\n%s", rc, out)
+	}
+	if strings.Contains(out, "gotest: exclusive phase:") {
+		t.Fatalf("exclusive phase ran after shared-phase failure:\n%s", out)
+	}
+
+	// Multi-package pass without exclusive matches still runs cleanly with sharedEnv.
+	rc, out = runFixture(t, "", 1, t.TempDir(), "", "", "-run", "^TestOne$", "-timeout", "60s", "./small", "./other")
+	if rc != 0 || !strings.Contains(out, "fixture/small") || !strings.Contains(out, "fixture/other") {
+		t.Fatalf("no-exclusive sequential multi-pkg rc = %d:\n%s", rc, out)
+	}
+}
+
+func TestGoTestReplayWithSingleShardRoutesPrecisely(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the fixture")
+	}
+	stateDir, logDir := t.TempDir(), t.TempDir()
+	rc, out := runFixture(t, "", 2, stateDir, logDir, "", "-timeout", "60s", "./big")
+	if rc != 0 {
+		t.Fatalf("seed plan rc = %d\n%s", rc, out)
+	}
+	planPath := filepath.Join(logDir, "big", "plan.json")
+
+	// Matching pass replays even when shards=1.
+	rc, out = runFixture(t, "", 1, stateDir, logDir, planPath, "-timeout", "60s", "./big")
+	if rc != 0 || !strings.Contains(out, "(replay plan)") {
+		t.Fatalf("shards=1 replay rc = %d:\n%s", rc, out)
+	}
+
+	// Non-matching variant pass stays plain and reports matched no pass.
+	rc, out = runFixture(t, "", 1, stateDir, logDir, planPath, "-race", "-timeout", "60s", "./big")
+	if rc != 0 || strings.Contains(out, "(replay plan)") || !strings.Contains(out, "matched no pass") {
+		t.Fatalf("shards=1 unmatched replay rc = %d:\n%s", rc, out)
+	}
+
+	// Subtest -run with "/" must not bypass !plainOnly guard into sharding.
+	rc, out = runFixture(t, "", 1, stateDir, logDir, planPath, "-run", "TestSlowShared/none", "-timeout", "60s", "./big")
+	if rc != 0 || !strings.Contains(out, "selects subtests; running go test unsharded") || !strings.Contains(out, "matched no pass") {
+		t.Fatalf("shards=1 subtest replay rc = %d:\n%s", rc, out)
+	}
+}

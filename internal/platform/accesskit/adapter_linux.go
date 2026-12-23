@@ -225,10 +225,14 @@ func (a *UnixAdapter) registryChanged(r *unixRegistration) {
 		return
 	}
 	a.setPublication(0)
-	if a.registration != r || a.nativeEpoch != r.epoch.Load() {
+	if a.registration != r || a.nativeEpoch != r.epoch.Load() || a.publishing != 0 {
 		return
 	}
-	if ready && a.activeEpoch == a.nativeEpoch && a.nativeEpoch != 0 {
+	listeners, ready = a.monitor.count(r)
+	if !ready || listeners > 0 {
+		return
+	}
+	if a.activeEpoch == a.nativeEpoch && a.nativeEpoch != 0 {
 		// Invalidate the old token before freeing it. The replacement starts
 		// a fresh watch only once Rust confirms activation on the bus.
 		a.Close()

@@ -1707,6 +1707,100 @@ func TestUnixAdapterR2ReentrancyAndPanicDeferral(t *testing.T) {
 		}
 	})
 
+	t.Run("registryChanged-changed-reentry-skips-rebuild", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			syncPost bool
+			notify   func(*registryMonitor)
+			wantPub  bool
+		}{
+			{
+				name:     "sync-listener-restored-reopens-publishing",
+				syncPost: true,
+				notify:   func(m *registryMonitor) { m.notify(1, true) },
+				wantPub:  true,
+			},
+			{
+				name:     "async-listener-restored-rereads-count",
+				syncPost: false,
+				notify:   func(m *registryMonitor) { m.notify(1, true) },
+				wantPub:  false,
+			},
+			{
+				name:     "async-monitor-unready-rereads-ready",
+				syncPost: false,
+				notify:   func(m *registryMonitor) { m.notify(0, false) },
+				wantPub:  false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var lib Library
+				stubCommonProcedures(&lib.common)
+				var newCalls, freeCalls int
+				lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr {
+					newCalls++
+					return token
+				}
+				lib.platform.freeAdapter = func(uintptr) { freeCalls++ }
+				lib.platform.updateWindowFocus = func(uintptr, bool) {}
+				var posted []func()
+				post := func(fn func()) {
+					if tc.syncPost {
+						fn()
+						return
+					}
+					posted = append(posted, fn)
+				}
+				drain := func() {
+					for len(posted) > 0 {
+						q := posted
+						posted = nil
+						for _, fn := range q {
+							fn()
+						}
+					}
+				}
+				var a *UnixAdapter
+				var r *unixRegistration
+				var monitor *registryMonitor
+				var trigger bool
+				changed := func() {
+					if trigger {
+						trigger = false
+						tc.notify(monitor)
+					}
+				}
+				a = lib.NewUnixAdapter(&unixActionRecorder{}, 1, post, changed, nil)
+				defer a.Close()
+				monitor = &registryMonitor{stop: func() {}}
+				a.monitor = monitor
+				r = a.registration
+				notifyUnixPublication(r.token, true)
+				drain()
+				monitor.notify(1, true)
+				drain()
+				if !a.Publishes() {
+					t.Fatal("failed to activate adapter")
+				}
+				a.activeEpoch = a.nativeEpoch
+				newBefore, freeBefore := newCalls, freeCalls
+				trigger = true
+				monitor.notify(0, true)
+				if !tc.syncPost && len(posted) > 0 {
+					// Run only the outer registryChanged(0, true) before the nested notify task
+					// so the post-setPublication(0) monitor.count(r) check executes directly.
+					first := posted[0]
+					posted = posted[1:]
+					first()
+				}
+				if a.registration != r || newCalls != newBefore || freeCalls != freeBefore || a.Publishes() != tc.wantPub {
+					t.Fatalf("unexpected rebuild/state: sameReg=%v new=%d->%d free=%d->%d publishes=%v wantPub=%v",
+						a.registration == r, newBefore, newCalls, freeBefore, freeCalls, a.Publishes(), tc.wantPub)
+				}
+			})
+		}
+	})
+
 	t.Run("textLines-panic-keeps-pendingNotify-deferred-until-next-safepoint", func(t *testing.T) {
 		var lib Library
 		stubCommonProcedures(&lib.common)

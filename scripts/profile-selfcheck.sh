@@ -86,6 +86,12 @@ esac
 echo "profile-selfcheck: symbols ok"
 [[ -n ${SYMBOLS_ONLY:-} ]] && exit 0
 
+max_overhead_pct=${AMBI_PROFILE_MAX_OVERHEAD_PCT:-10.0}
+if ! awk -v v="$max_overhead_pct" 'BEGIN { x = v + 0; exit !(v ~ /^([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$/ && x >= 0 && tolower(sprintf("%g", x)) !~ /inf|nan/) }'; then
+  echo "profile-selfcheck: invalid AMBI_PROFILE_MAX_OVERHEAD_PCT=$max_overhead_pct" >&2
+  exit 1
+fi
+
 go test -c -o "$work/default.test" ./ui
 go test -c -tags ambi_metrics -o "$work/metrics.test" ./ui
 for ((i = 1; i <= rounds; i++)); do
@@ -95,11 +101,6 @@ for ((i = 1; i <= rounds; i++)); do
   done
   echo "profile-selfcheck: round $i/$rounds"
 done
-max_overhead_pct=${AMBI_PROFILE_MAX_OVERHEAD_PCT:-10.0}
-if ! awk -v v="$max_overhead_pct" 'BEGIN { exit !(v ~ /^([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$/ && v+0 >= 0) }'; then
-  echo "profile-selfcheck: invalid AMBI_PROFILE_MAX_OVERHEAD_PCT=$max_overhead_pct" >&2
-  exit 1
-fi
 
 benchstat_cmd_str=${AMBI_TEST_BENCHSTAT:-go run golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c}
 read -r -a benchstat_cmd <<<"$benchstat_cmd_str"
@@ -154,7 +155,7 @@ LC_ALL=C awk -v max_pct="$max_overhead_pct" '
     }
     delta = f[didx]
     sub(/(¹|²|³|⁰|⁴|⁵|⁶|⁷|⁸|⁹)+$/, "", delta)
-    if (delta == "~") {
+    if (delta == "~" || delta ~ /^0(\.0+)?%$/) {
       next
     }
     if (delta == "?") {
@@ -175,7 +176,7 @@ LC_ALL=C awk -v max_pct="$max_overhead_pct" '
       }
       next
     }
-    printf "profile-selfcheck: unrecognized benchstat delta %q in row: %s\n", delta, trimmed >"/dev/stderr"
+    printf "profile-selfcheck: unrecognized benchstat delta %c%s%c in row: %s\n", 39, delta, 39, trimmed >"/dev/stderr"
     bad = 1
   }
   END {

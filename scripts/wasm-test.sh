@@ -10,7 +10,7 @@ export GOOS=js GOARCH=wasm
 
 list_selected_packages() {
   local all_pkgs
-  all_pkgs=$(go list ./...)
+  all_pkgs=$(go list ./...) || return $?
   printf '%s\n' "$all_pkgs" |
     { grep -vE '^github\.com/linuxsong/ambi/(cmd|e2e|scripts)(/|$)|^github\.com/linuxsong/ambi/internal/cmd/ambi-test(/|$)' || [[ $? -eq 1 ]]; }
 }
@@ -40,8 +40,13 @@ while (( i < ${#args[@]} )); do
     -*)
       name=${tok#-}
       name=${name#-}
+      name=${name#test.}
       case "$name" in
         p|run|skip|bench|benchtime|count|cpu|parallel|timeout|tags|fuzz|fuzztime|fuzzminimizetime|list|shuffle|vet|outputdir|covermode|coverpkg|coverprofile|cpuprofile|memprofile|memprofilerate|blockprofile|blockprofilerate|mutexprofile|mutexprofilefraction|trace|o|exec|ldflags|gcflags|asmflags|mod|modfile|overlay|pkgdir|C|toolexec|buildmode|compiler|gccgoflags|installsuffix|pgo)
+          if (( i + 1 >= ${#args[@]} )); then
+            echo "wasm-test: missing value for $tok" >&2
+            exit 2
+          fi
           i=$((i + 2))
           continue
           ;;

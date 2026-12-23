@@ -204,17 +204,17 @@ class TestAtspiScripts(unittest.TestCase):
     def test_withdrawn_disconnect_toctou_retries(self):
         err_cls = self.FakeGLibError
         dbus = self.tree.DBUS
+        counts = {"introspect": 0, "app_children_err": 0, "disabled_absent": 0}
 
         for err_name in (dbus + ".Error.ServiceUnknown", dbus + ".Error.NameHasNoOwner"):
             # Case A: absent(old_branch) disconnects after is_enabled() returned True.
-            def handler_absent(_dest, _path, _iface, method, _args, n=err_name):
+            def handler_absent(dest, _path, _iface, method, _args, n=err_name):
                 if method == "GetChildren":
-                    if _path == self.tree.ROOT:
-                        return ([ (":1.app", self.tree.ROOT) ],)
-                    return ([],)
+                    return ([ (":1.app", self.tree.ROOT) ],) if dest == self.tree.REGISTRY else ([],)
                 if method == "GetConnectionUnixProcessID":
                     return (99,)
                 if method == "Introspect":
+                    counts["introspect"] += 1
                     raise err_cls(n)
                 raise AssertionError(method)
 
@@ -222,10 +222,11 @@ class TestAtspiScripts(unittest.TestCase):
             self.assertFalse(self.tree._check_withdrawn(reg, 99, (":1.app", "/old")))
 
             # Case B: app_children disconnects after app(pid) succeeded.
-            def handler_children(_dest, path, _iface, method, _args, n=err_name):
+            def handler_children(dest, _path, _iface, method, _args, n=err_name):
                 if method == "GetChildren":
-                    if path == self.tree.ROOT:
+                    if dest == self.tree.REGISTRY:
                         return ([ (":1.app", self.tree.ROOT) ],)
+                    counts["app_children_err"] += 1
                     raise err_cls(n)
                 if method == "GetConnectionUnixProcessID":
                     return (99,)
@@ -233,6 +234,22 @@ class TestAtspiScripts(unittest.TestCase):
 
             reg2 = self._make_registry(handler_children, enabled=True)
             self.assertFalse(self.tree._check_withdrawn(reg2, 99, (":1.app", "/old")))
+
+            # Case C: is_enabled() is already False and old branch is disconnected.
+            def handler_disabled(dest, _path, _iface, method, _args, n=err_name):
+                if method == "GetChildren":
+                    return ([],) if dest == self.tree.REGISTRY else ([],)
+                if method == "Introspect":
+                    counts["disabled_absent"] += 1
+                    raise err_cls(n)
+                raise AssertionError(method)
+
+            reg3 = self._make_registry(handler_disabled, enabled=False)
+            self.assertTrue(self.tree._check_withdrawn(reg3, 99, (":1.app", "/old")))
+
+        self.assertEqual(counts["introspect"], 2)
+        self.assertEqual(counts["app_children_err"], 2)
+        self.assertEqual(counts["disabled_absent"], 2)
 
         # Non-disconnect D-Bus error must still propagate immediately.
         def handler_denied(dest, _path, _iface, method, _args):

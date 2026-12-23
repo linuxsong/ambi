@@ -188,8 +188,8 @@ func TestLoadFindsThirdParty(t *testing.T) {
 			}
 			relSuffix := filepath.Join("third_party", "wgpu", runtime.GOOS+"-"+runtime.GOARCH, libName)
 			if root, ok := strings.CutSuffix(filepath.Clean(origAbs), string(filepath.Separator)+relSuffix); ok {
-				if root == "" {
-					root = string(filepath.Separator)
+				if root == "" || root == filepath.VolumeName(origAbs) {
+					root += string(filepath.Separator)
 				}
 				t.Chdir(root)
 			} else {

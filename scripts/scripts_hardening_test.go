@@ -124,11 +124,13 @@ exit 0
 		darwinLog string
 		e2eLog    string
 		wantRC    int
+		wantSub   string
 	}{
 		{
-			name:   "unknown_e2e_skip_not_downgraded_by_idle_attention",
-			e2eLog: "--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/idle\n--- SKIP: TestUnknownThing (0.01s)\n    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
-			wantRC: 1,
+			name:    "unknown_e2e_skip_not_downgraded_by_idle_attention",
+			e2eLog:  "--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/idle\n--- SKIP: TestUnknownThing (0.01s)\n    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			wantRC:  1,
+			wantSub: "unexpected skip in ./e2e/",
 		},
 		{
 			name:   "allowed_e2e_skips_without_padding_or_duration",
@@ -136,22 +138,25 @@ exit 0
 			wantRC: 0,
 		},
 		{
-			name:   "unexpected_gpu_skip_fails",
-			gpuLog: "--- SKIP: TestUnexpectedGPU (0.01s)\n",
-			e2eLog: "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
-			wantRC: 1,
+			name:    "unexpected_gpu_skip_fails",
+			gpuLog:  "--- SKIP: TestUnexpectedGPU (0.01s)\n",
+			e2eLog:  "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			wantRC:  1,
+			wantSub: "unexpected skip in ./internal/gpu/...",
 		},
 		{
-			name:   "gpu_unavailable_in_gpu_log_fails",
-			gpuLog: "    render_test.go:45: gpu unavailable: no GPU adapter\n",
-			e2eLog: "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
-			wantRC: 1,
+			name:    "gpu_unavailable_in_gpu_log_fails",
+			gpuLog:  "    render_test.go:45: gpu unavailable: no GPU adapter\n",
+			e2eLog:  "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			wantRC:  1,
+			wantSub: "check-no-gpu-skip:",
 		},
 		{
 			name:      "gpu_unavailable_in_darwin_log_fails",
 			darwinLog: "    gpu_smoke_darwin_test.go:28: gpu unavailable: wgpu-native unavailable\n",
 			e2eLog:    "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
 			wantRC:    1,
+			wantSub:   "check-no-gpu-skip:",
 		},
 		{
 			name:      "darwin_opt_in_skip_is_allowed",
@@ -185,6 +190,9 @@ exit 0
 			if gotRC != tc.wantRC {
 				t.Fatalf("rc=%d, want %d\n%s", gotRC, tc.wantRC, out)
 			}
+			if tc.wantSub != "" && !strings.Contains(string(out), tc.wantSub) {
+				t.Fatalf("output missing %q:\n%s", tc.wantSub, out)
+			}
 		})
 	}
 }
@@ -204,8 +212,9 @@ func TestProfileSelfcheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(scriptData), wantBenchstat) {
-		t.Fatalf("profile-selfcheck.sh does not pin DefaultBenchstat %q", wantBenchstat)
+	assignRe := regexp.MustCompile(`(?m)^benchstat_cmd_str=\$\{AMBI_TEST_BENCHSTAT:-` + regexp.QuoteMeta(wantBenchstat) + `\}$`)
+	if !assignRe.Match(scriptData) {
+		t.Fatalf("profile-selfcheck.sh assignment does not pin DefaultBenchstat %q", wantBenchstat)
 	}
 
 	// Build a temporary repo fixture so the script runs past the examples/hello early exit.
@@ -267,6 +276,10 @@ case "$1" in
     fi
     ;;
   test)
+    if [[ ${MOCK_FAIL_ON_GO_TEST:-0} == 1 ]]; then
+      echo "unexpected go test invocation before threshold validation" >&2
+      exit 99
+    fi
     out=""
     prev=""
     for a in "$@"; do
@@ -317,7 +330,10 @@ esac
 		benchstatOut  string
 		benchstatFail bool
 		recAllocs     string
+		maxPct        string
+		failOnGoTest  bool
 		wantRC        int
+		wantSub       string
 	}{
 		{
 			name:         "pass_with_footnote_under_threshold",
@@ -326,22 +342,66 @@ esac
 			wantRC:       0,
 		},
 		{
+			name:         "pass_unsigned_zero_percent",
+			benchstatOut: makeBenchstat("ProfileOverhead-8    1.000m ± 1%    1.000m ± 1%  0.00% (p=0.010 n=10)"),
+			recAllocs:    "0",
+			wantRC:       0,
+		},
+		{
 			name:         "fail_over_threshold_with_spaced_footnote",
 			benchstatOut: makeBenchstat("ProfileOverhead-8    1.000m ± 1%    1.125m ± 1%  +12.50% ² (p=0.001 n=10)"),
 			recAllocs:    "0",
 			wantRC:       1,
+			wantSub:      "exceeds limit +10.0%",
+		},
+		{
+			name:         "fail_inconclusive_delta",
+			benchstatOut: makeBenchstat("ProfileOverhead-8    1.000m ± 1%    1.010m ± 1%  ? (p=0.020 n=3)"),
+			recAllocs:    "0",
+			wantRC:       1,
+			wantSub:      "inconclusive benchstat delta (?)",
+		},
+		{
+			name:         "fail_unrecognized_delta_inf",
+			benchstatOut: makeBenchstat("ProfileOverhead-8    1.000m ± 1%    1.010m ± 1%  +Inf% (p=0.001 n=10)"),
+			recAllocs:    "0",
+			wantRC:       1,
+			wantSub:      "unrecognized benchstat delta '+Inf%' in row:",
+		},
+		{
+			name:         "fail_unrecognized_delta_bogus",
+			benchstatOut: makeBenchstat("ProfileOverhead-8    1.000m ± 1%    1.010m ± 1%  bogus (p=0.001 n=10)"),
+			recAllocs:    "0",
+			wantRC:       1,
+			wantSub:      "unrecognized benchstat delta 'bogus' in row:",
+		},
+		{
+			name:         "fail_invalid_max_pct_overflow_before_go_test",
+			maxPct:       "1e999",
+			failOnGoTest: true,
+			wantRC:       1,
+			wantSub:      "invalid AMBI_PROFILE_MAX_OVERHEAD_PCT=1e999",
+		},
+		{
+			name:         "fail_invalid_max_pct_negative_before_go_test",
+			maxPct:       "-1",
+			failOnGoTest: true,
+			wantRC:       1,
+			wantSub:      "invalid AMBI_PROFILE_MAX_OVERHEAD_PCT=-1",
 		},
 		{
 			name:         "fail_recording_allocs_nonzero",
 			benchstatOut: makeBenchstat("ProfileOverhead-8    1.000m ± 1%    1.001m ± 1%  ~ (p=0.900 n=10)"),
 			recAllocs:    "1",
 			wantRC:       1,
+			wantSub:      "allocated 1 allocs/op",
 		},
 		{
 			name:          "fail_benchstat_error_not_swallowed",
 			benchstatFail: true,
 			recAllocs:     "0",
 			wantRC:        1,
+			wantSub:       "benchstat failed",
 		},
 	}
 
@@ -359,6 +419,12 @@ esac
 			if tc.benchstatFail {
 				env = append(env, "MOCK_BENCHSTAT_FAIL=1")
 			}
+			if tc.maxPct != "" {
+				env = append(env, "AMBI_PROFILE_MAX_OVERHEAD_PCT="+tc.maxPct)
+			}
+			if tc.failOnGoTest {
+				env = append(env, "MOCK_FAIL_ON_GO_TEST=1")
+			}
 			cmd.Env = append(os.Environ(), env...)
 			out, err := cmd.CombinedOutput()
 			gotRC := 0
@@ -370,6 +436,9 @@ esac
 			}
 			if gotRC != tc.wantRC {
 				t.Fatalf("rc=%d, want %d\n%s", gotRC, tc.wantRC, out)
+			}
+			if tc.wantSub != "" && !strings.Contains(string(out), tc.wantSub) {
+				t.Fatalf("output missing %q:\n%s", tc.wantSub, out)
 			}
 		})
 	}
@@ -489,5 +558,17 @@ exit 0
 	h3 := runOnce()
 	if h2 == h3 || h1 == h3 {
 		t.Fatalf("modifying go.sum did not change runner hash: h1=%s h2=%s h3=%s", h1, h2, h3)
+	}
+}
+
+func TestAtspiScriptsPythonUnitTests(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	cmd := exec.Command(py, "-B", "-m", "unittest", "scripts/linux/test_atspi_scripts.py")
+	cmd.Dir = ".."
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("python3 AT-SPI unit tests failed: %v\n%s", err, out)
 	}
 }

@@ -98,6 +98,12 @@ exit 0
 			wantList: false,
 			wantTest: "--tags foo --timeout=5m ./core",
 		},
+		{
+			name:     "test_prefix_valued_flags_still_discover_packages",
+			args:     []string{"-test.run", "^TestFoo$", "-test.bench", ".", "-test.timeout", "5m"},
+			wantList: true,
+			wantTest: "-test.run ^TestFoo$ -test.bench . -test.timeout 5m github.com/linuxsong/ambi/core",
+		},
 	}
 
 	for _, tc := range cases {
@@ -139,4 +145,35 @@ exit 0
 			}
 		})
 	}
+
+	t.Run("missing_value_for_valued_flag_exits_2", func(t *testing.T) {
+		cmd := exec.Command("bash", "wasm-test.sh", "-run")
+		cmd.Env = append(os.Environ(),
+			"PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"STUB_GO_LOG="+logFile,
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 2 {
+			t.Fatalf("wasm-test.sh -run err=%v, want exit 2\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "missing value for -run") {
+			t.Fatalf("unexpected output: %s", out)
+		}
+	})
+
+	t.Run("go_list_exit_code_propagated_on_normal_run", func(t *testing.T) {
+		failDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(failDir, "node"), []byte("#!/usr/bin/env bash\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(failDir, "go"), []byte("#!/usr/bin/env bash\nif [[ $1 == list ]]; then exit 7; fi\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("bash", "wasm-test.sh", "-p", "1")
+		cmd.Env = append(os.Environ(), "PATH="+failDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 7 {
+			t.Fatalf("wasm-test.sh -p 1 with failing go list err=%v, want exit 7\n%s", err, out)
+		}
+	})
 }

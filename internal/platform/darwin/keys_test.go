@@ -3,6 +3,7 @@ package darwin
 import (
 	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -408,5 +409,61 @@ func TestUTF16Offsets(t *testing.T) {
 	}
 	if r := range16(s, 7, 1); r != (nsRange{Location: 1, Length: 4}) {
 		t.Errorf("range16(7, 1) = %+v", r)
+	}
+}
+
+func TestFindClusterWindowBoundaries(t *testing.T) {
+	longASCII := strings.Repeat("a", 500)
+	longCJK := strings.Repeat("中", 300)
+	flags := strings.Repeat("🇺🇸", 30)
+	zalgo := "e" + strings.Repeat("\u0301", 150) + "z"
+
+	cases := []struct {
+		name      string
+		s         string
+		loc, len  uint64
+		wantAtEnd bool
+	}{
+		{"empty", "", 0, 0, true},
+		{"ascii mid", longASCII, 250, 5, false},
+		{"cjk mid", longCJK, 150, 3, false},
+		{"surrogate interior", "a😀b", 2, 2, false},
+		{"zwj family", "x👨‍👩‍👧‍👦y", 2, 1, false},
+		{"long regional indicators", "a" + flags + "b", 10, 4, false},
+		{"long zalgo", "a" + zalgo + "b", 20, 2, false},
+		{"crlf on cr", strings.Repeat("a", 200) + "\r\n" + strings.Repeat("b", 200), 200, 0, false},
+		{"crlf on lf", strings.Repeat("a", 200) + "\r\n" + strings.Repeat("b", 200), 201, 0, false},
+		{"nul and invalid utf8", "a\x00\xff\xfeb", 1, 3, false},
+		{"exact end", "a😀b", 4, 0, true},
+		{"overflow length", "a😀b", 0x8000000000000000, 0x8000000000000005, true},
+		{"nsNotFound", "a😀b", nsNotFound, 1, true},
+	}
+
+	for _, tc := range cases {
+		winStart, winEnd, winStart16, total16, atEnd := findClusterWindow(tc.s, tc.loc, tc.len)
+		if atEnd != tc.wantAtEnd {
+			t.Errorf("%s: atEnd=%v, want %v", tc.name, atEnd, tc.wantAtEnd)
+			continue
+		}
+		if atEnd {
+			if want := utf16Index(tc.s, len(tc.s)); total16 != want {
+				t.Errorf("%s: total16=%d, want %d", tc.name, total16, want)
+			}
+			continue
+		}
+		if winStart < 0 || winStart >= winEnd || winEnd > len(tc.s) {
+			t.Errorf("%s: invalid window [%d,%d) for len %d", tc.name, winStart, winEnd, len(tc.s))
+			continue
+		}
+		if got := utf16Index(tc.s, winStart); winStart16 != got {
+			t.Errorf("%s: winStart16=%d, want %d (winStart=%d)", tc.name, winStart16, got, winStart)
+		}
+		if winStart16 > tc.loc {
+			t.Errorf("%s: winStart16=%d > loc=%d", tc.name, winStart16, tc.loc)
+		}
+		winEnd16 := winStart16 + utf16Index(tc.s[winStart:winEnd], winEnd-winStart)
+		if winEnd16 <= tc.loc {
+			t.Errorf("%s: winEnd16=%d <= loc=%d", tc.name, winEnd16, tc.loc)
+		}
 	}
 }

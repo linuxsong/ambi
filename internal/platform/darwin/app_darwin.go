@@ -71,8 +71,11 @@ type app struct {
 	localeChanged   func()
 	observingLocale bool
 	// displaysChanged is the WatchDisplays function.
-	displaysChanged   func()
-	observingDisplays bool
+	displaysChanged      func()
+	screenObserverActive bool
+	displayCache         displaySnapshot
+	// enumerateDisplays replaces NSScreen enumeration in tests.
+	enumerateDisplays func() ([]platform.DisplayInfo, float64, map[uint32]int)
 	// scrollbarPreferenceChanged is subscribed on the main thread.
 	scrollbarPreferenceChanged func()
 
@@ -198,6 +201,7 @@ func newApp() (*app, error) {
 		send(a.nsApp, "setDelegate:", a.delegate)
 		send(class("NSWindow"), "setAllowsAutomaticWindowTabbing:", false)
 		a.observeMenuTracking()
+		a.observeDisplayChanges()
 		a.installMenus(nil, nil)
 		a.startRunLoopTrace()
 	})
@@ -218,6 +222,7 @@ func (a *app) Run(ready func()) error {
 		return errors.New("darwin: Run is already active")
 	}
 	a.shuttingDown = false
+	a.invalidateDisplayCache()
 	a.abortModalWakes.Store(0)
 	a.mu.Lock()
 	a.dead.Store(false)
@@ -435,6 +440,7 @@ func (a *app) reclaimPendingDestroys() {
 			}
 		})
 	}
+	a.invalidateDisplayCache()
 }
 
 // FlushPendingDestroys synchronously finalizes closed windows and tray objects
@@ -532,6 +538,7 @@ func (a *app) shutdown() {
 			}
 		})
 	}
+	a.invalidateDisplayCache()
 }
 
 func (a *app) wakeOccludedWindows() {
@@ -671,6 +678,7 @@ func (a *app) unwindOnMainForFatal() {
 func (a *app) minimalTeardownOnFatal() {
 	a.running = false
 	a.dead.Store(true)
+	a.invalidateDisplayCache()
 }
 
 // runLoopPerformCallback is the CFRunLoopSource perform function, created

@@ -57,3 +57,36 @@ func TestLinkFrameSignal(t *testing.T) {
 		}
 	}
 }
+
+func TestDecideFrameTimer(t *testing.T) {
+	now := time.Unix(2000, 0)
+	cases := []struct {
+		name       string
+		hasTimer   bool
+		timerValid bool
+		fireAt     time.Time
+		intent     frameTimerIntent
+		want       frameTimerAction
+	}{
+		{"extend without timer keeps", false, false, time.Time{}, timerExtendWatchdog, timerKeep},
+		{"extend invalid timer releases only", true, false, now.Add(10 * time.Millisecond), timerExtendWatchdog, timerReleaseOnly},
+		{"extend near watchdog reschedules", true, true, now.Add(frameWatchdogDuration/2 - time.Millisecond), timerExtendWatchdog, timerReschedule},
+		{"extend exact half keeps", true, true, now.Add(frameWatchdogDuration / 2), timerExtendWatchdog, timerKeep},
+		{"extend far watchdog keeps", true, true, now.Add(80 * time.Millisecond), timerExtendWatchdog, timerKeep},
+		{"fallback missing creates", false, false, time.Time{}, timerFallback, timerCreate},
+		{"fallback invalid creates", true, false, now.Add(5 * time.Millisecond), timerFallback, timerCreate},
+		{"fallback shortens watchdog", true, true, now.Add(frameWatchdogDuration), timerFallback, timerReschedule},
+		{"fallback keeps active within budget", true, true, now.Add(frameFallbackDuration / 2), timerFallback, timerKeep},
+		{"fallback overdue never extends", true, true, now.Add(-10 * time.Millisecond), timerFallback, timerKeep},
+		{"watchdog missing creates", false, false, time.Time{}, timerWatchdog, timerCreate},
+		{"watchdog invalid creates", true, false, now.Add(5 * time.Millisecond), timerWatchdog, timerCreate},
+		{"watchdog shortens far timer", true, true, now.Add(2 * frameWatchdogDuration), timerWatchdog, timerReschedule},
+		{"watchdog extends near timer", true, true, now.Add(frameFallbackDuration), timerWatchdog, timerReschedule},
+		{"watchdog keeps comfortable timer", true, true, now.Add(frameWatchdogDuration/2 + time.Millisecond), timerWatchdog, timerKeep},
+	}
+	for _, tc := range cases {
+		if got := decideFrameTimer(tc.hasTimer, tc.timerValid, now, tc.fireAt, tc.intent); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

@@ -59,9 +59,10 @@ type window struct {
 	liveResizeStart           optionalRect        // frame recorded on windowWillStartLiveResize while live-resizing
 	pendingAction             pendingWindowAction // initial show target, queued transition request, or pending Hide
 	reportedState             platform.WindowState
-	pendingPlacement          string // validated opaque placement awaiting first show when created Hidden
-	savedPlacement            string // latest normal-state opaque placement (empty until first shown)
-	lastDisplayID             string // latest canonical display ID reported for this window
+	pendingPlacement          string            // validated opaque placement awaiting first show when created Hidden
+	placement                 macSavedPlacement // latest validated normal-state placement
+	hasPlacement              bool              // true once placement holds a valid snapshot
+	lastDisplayID             string            // latest canonical display ID reported for this window
 	displaySyncQueued         bool
 
 	width, height, scale float64 // last reported logical size and scale
@@ -74,8 +75,8 @@ type window struct {
 	occlusionArgs          [2]uintptr // reusable receiver and selector for SyscallN
 	link                   objc.ID    // CADisplayLink from -[NSView displayLinkWithTarget:selector:]
 	linkPaused             bool
-	linkFiring             bool    // display link ticked since last pause/fallback
-	timer                  objc.ID // one-shot NSTimer when no display link is available
+	linkFiring             bool // display link ticked since last pause/fallback
+	frameTimerState
 
 	cursor        platform.Cursor
 	pointerInside bool
@@ -129,12 +130,6 @@ const (
 	eventTypeKeyDown = 10 // NSEventTypeKeyDown
 
 	layerContentsPlacementTopLeft = 11 // NSViewLayerContentsPlacementTopLeft
-
-	frameFallbackInterval = 1.0 / 60
-	// Watchdog timer used when occluded on a display whose CADisplayLink
-	// may still tick (avoiding a 60 Hz timer race while still recovering
-	// cleanly if the display link stops on sleep or lock).
-	frameWatchdogInterval = 0.1
 )
 
 func newWindow(a *app, opts platform.WindowOptions, h platform.Handler) (*window, error) {
@@ -280,7 +275,7 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 				w.pendingPlacement = opts.Placement
 			}
 			// Clamp initial hidden size against target/primary work area while keeping system center until first show.
-			displays, _, _ := queryMacDisplays(0)
+			displays, _, _ := w.displaysForScreen(0)
 			if len(displays) > 0 {
 				clamped := macResolveRestorePlacement(
 					w.pendingPlacement,
@@ -620,9 +615,12 @@ func (w *window) Activate() {
 	w.pendingHideNotify = false
 	wasHidden := w.hidden
 	firstShow := false
+	aborted := func() bool {
+		return w.closed || w.hidden || (firstShow && w.hasPlacement)
+	}
 	prevPhase := w.phase
 	if wasHidden {
-		firstShow = w.savedPlacement == ""
+		firstShow = !w.hasPlacement
 		w.hidden = false
 		if firstShow {
 			if prevPhase == phaseIdle {
@@ -630,7 +628,7 @@ func (w *window) Activate() {
 			}
 			keepPos := w.pendingPlacement == "" && w.parent == nil && !w.nativeSheet
 			w.applyRestorePlacementBeforeShow(w.pendingPlacement, keepPos)
-			if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
+			if aborted() {
 				if firstShow && prevPhase == phaseIdle && w.phase == phaseInitializing {
 					w.phase = phaseIdle
 				}
@@ -641,12 +639,12 @@ func (w *window) Activate() {
 	withPool(func() {
 		if sendBool(w.nsWindow, "isMiniaturized") {
 			send(w.nsWindow, "deminiaturize:", objc.ID(0))
-			if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
+			if aborted() {
 				return
 			}
 		}
 		send(w.nsWindow, "makeKeyAndOrderFront:", objc.ID(0))
-		if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
+		if aborted() {
 			return
 		}
 		activateApp(w.app.nsApp)
@@ -661,7 +659,7 @@ func (w *window) Activate() {
 	if firstShow && prevPhase == phaseIdle && w.phase == phaseInitializing {
 		w.phase = phaseIdle
 	}
-	if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
+	if aborted() {
 		if w.hidden && !w.closed {
 			w.detachChildAttachmentsForHideOrTransition()
 			w.detachChildWindowFromParent()
@@ -1181,6 +1179,109 @@ func (w *window) RequestFrame() {
 	}
 }
 
+type frameTimerOps struct {
+	isValid     func(objc.ID) bool
+	setFireDate func(objc.ID, float64)
+	create      func(float64, objc.ID) objc.ID
+	invalidate  func(objc.ID)
+	release     func(objc.ID)
+}
+
+var defaultFrameTimerOps = frameTimerOps{
+	isValid: func(t objc.ID) bool {
+		return sendBool(t, "isValid")
+	},
+	setFireDate: func(t objc.ID, sec float64) {
+		send(t, "setFireDate:", send(class("NSDate"), "dateWithTimeIntervalSinceNow:", sec))
+	},
+	create: func(sec float64, delegate objc.ID) objc.ID {
+		t := send(class("NSTimer"), "timerWithTimeInterval:target:selector:userInfo:repeats:",
+			sec, delegate, sel("frameTimerFired:"), objc.ID(0), false)
+		if t == 0 {
+			return 0
+		}
+		send(t, "retain")
+		send(send(class("NSRunLoop"), "mainRunLoop"), "addTimer:forMode:", t, nsRunLoopCommonModes)
+		return t
+	},
+	invalidate: func(t objc.ID) {
+		send(t, "invalidate")
+	},
+	release: func(t objc.ID) {
+		send(t, "release")
+	},
+}
+
+// frameTimerState is the single write authority for a window's one-shot
+// fallback/watchdog timer handle and expected fire timestamp.
+type frameTimerState struct {
+	timer  objc.ID
+	fireAt time.Time
+}
+
+func (s *frameTimerState) hasTimer() bool {
+	return s.timer != 0
+}
+
+func (s *frameTimerState) clear(ops frameTimerOps, invalidate bool) {
+	if s.timer != 0 {
+		t := s.timer
+		s.timer = 0
+		if invalidate {
+			ops.invalidate(t)
+		}
+		ops.release(t)
+	}
+	s.fireAt = time.Time{}
+}
+
+func (s *frameTimerState) cancel(ops frameTimerOps) {
+	s.clear(ops, true)
+}
+
+func (s *frameTimerState) onFired(ops frameTimerOps) {
+	// A fired one-shot timer invalidates itself, so only release is needed.
+	s.clear(ops, false)
+}
+
+func (s *frameTimerState) sync(delegate objc.ID, intent frameTimerIntent, now time.Time, ops frameTimerOps) {
+	if intent == timerCancel {
+		s.cancel(ops)
+		return
+	}
+	if s.timer == 0 && (intent == timerExtendWatchdog || delegate == 0) {
+		return
+	}
+	valid := s.timer != 0 && ops.isValid(s.timer)
+	desired, _ := frameTimerDuration(intent)
+	switch decideFrameTimer(s.timer != 0, valid, now, s.fireAt, intent) {
+	case timerKeep:
+		return
+	case timerReleaseOnly:
+		s.clear(ops, false)
+	case timerReschedule:
+		ops.setFireDate(s.timer, desired.Seconds())
+		s.fireAt = now.Add(desired)
+	case timerCreate:
+		if s.timer != 0 {
+			s.clear(ops, false)
+		}
+		if delegate == 0 {
+			return
+		}
+		t := ops.create(desired.Seconds(), delegate)
+		if t == 0 {
+			return
+		}
+		s.timer = t
+		s.fireAt = now.Add(desired)
+	}
+}
+
+func (w *window) syncFrameTimer(intent frameTimerIntent, now time.Time) {
+	w.frameTimerState.sync(w.delegate, intent, now, defaultFrameTimerOps)
+}
+
 func (w *window) scheduleFrame() {
 	if w.panel != nil && w.hidden {
 		return
@@ -1195,20 +1296,14 @@ func (w *window) scheduleFrame() {
 			return
 		}
 	}
-	if w.timer == 0 && w.delegate != 0 {
-		interval := frameFallbackInterval
-		if w.link != 0 && w.linkFiring && !w.hidden {
-			// When occluded with an active display link, keep a slow watchdog
-			// timer so we do not interleave 60 Hz timer frames with link ticks,
-			// while still falling back to 60 Hz if the link stalls on sleep/lock.
-			interval = frameWatchdogInterval
-		}
-		t := send(class("NSTimer"), "timerWithTimeInterval:target:selector:userInfo:repeats:",
-			interval, w.delegate, sel("frameTimerFired:"), objc.ID(0), false)
-		send(t, "retain")
-		send(send(class("NSRunLoop"), "mainRunLoop"), "addTimer:forMode:", t, nsRunLoopCommonModes)
-		w.timer = t
+	intent := timerFallback
+	if w.link != 0 && w.linkFiring && !w.hidden {
+		// When occluded with an active display link, keep a slow watchdog
+		// timer so we do not interleave 60 Hz timer frames with link ticks,
+		// while still falling back to 60 Hz if the link stalls on sleep/lock.
+		intent = timerWatchdog
 	}
+	w.syncFrameTimer(intent, time.Now())
 }
 
 func (w *window) pauseFrames() {
@@ -1216,15 +1311,12 @@ func (w *window) pauseFrames() {
 		send(w.link, "setPaused:", true)
 		w.linkPaused = true
 	}
+	w.linkFiring = false
 	w.cancelFrameTimer()
 }
 
 func (w *window) cancelFrameTimer() {
-	if w.timer != 0 {
-		send(w.timer, "invalidate")
-		send(w.timer, "release")
-		w.timer = 0
-	}
+	w.frameTimerState.cancel(defaultFrameTimerOps)
 }
 
 func (w *window) stopFrames() {
@@ -1242,7 +1334,7 @@ func (w *window) stopFrames() {
 // tick runs from the display link or the fallback timer. The link stays
 // running only while the handler keeps requesting frames.
 func (w *window) tick(info platform.FrameInfo) {
-	if w.closed {
+	if w.closed || w.inFrame {
 		return
 	}
 	if w.frameRequested && w.ready {
@@ -1258,7 +1350,17 @@ func (w *window) tick(info platform.FrameInfo) {
 func (w *window) linkTick() {
 	traceTick(false)
 	defer traceTickEnd()
-	w.cancelFrameTimer()
+	if w.closed {
+		w.cancelFrameTimer()
+		return
+	}
+	if w.hasTimer() {
+		if w.hidden || !w.occluded() {
+			w.cancelFrameTimer()
+		} else {
+			w.syncFrameTimer(timerExtendWatchdog, time.Now())
+		}
+	}
 	w.linkFiring = true
 	var info platform.FrameInfo
 	if w.link != 0 && caCurrentMediaTime != nil {
@@ -1271,10 +1373,7 @@ func (w *window) linkTick() {
 func (w *window) timerFired() {
 	traceTick(true)
 	defer traceTickEnd()
-	if w.timer != 0 {
-		send(w.timer, "release") // a fired one-shot timer invalidates itself
-		w.timer = 0
-	}
+	w.frameTimerState.onFired(defaultFrameTimerOps)
 	w.linkFiring = false
 	w.tick(platform.FrameInfo{}) // the fallback timer knows no display time
 }

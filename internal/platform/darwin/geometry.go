@@ -295,10 +295,15 @@ func parseMacFloat32(s string) (float32, bool) {
 	return v, true
 }
 
+func macSavedPlacementValid(p macSavedPlacement) bool {
+	return isFiniteFloat32(p.X) && isFiniteFloat32(p.Y) &&
+		isFinitePos32(p.W) && isFinitePos32(p.H) &&
+		isFiniteFloat32(p.DisplayBounds.X) && isFiniteFloat32(p.DisplayBounds.Y) &&
+		isFinitePos32(p.DisplayBounds.W) && isFinitePos32(p.DisplayBounds.H)
+}
+
 func encodeMacPlacement(p macSavedPlacement) string {
-	if !isFiniteFloat32(p.X) || !isFiniteFloat32(p.Y) || !isFinitePos32(p.W) || !isFinitePos32(p.H) ||
-		!isFiniteFloat32(p.DisplayBounds.X) || !isFiniteFloat32(p.DisplayBounds.Y) ||
-		!isFinitePos32(p.DisplayBounds.W) || !isFinitePos32(p.DisplayBounds.H) {
+	if !macSavedPlacementValid(p) {
 		return ""
 	}
 	var b strings.Builder
@@ -468,6 +473,37 @@ func macPickScreenIndex(outer platform.Rect, displays []platform.DisplayInfo, fa
 	return platform.PickDisplayForRect(outer, displays, fallbackPrimary)
 }
 
+func macResolveRefreshPlacementValue(
+	outer platform.Rect,
+	fromLiveNormal bool,
+	prev macSavedPlacement,
+	hasPrev bool,
+	preferredIdx int,
+	displays []platform.DisplayInfo,
+) (macSavedPlacement, bool) {
+	if !fromLiveNormal && hasPrev && macSavedPlacementValid(prev) {
+		return prev, true
+	}
+	if len(displays) == 0 {
+		return macSavedPlacement{}, false
+	}
+	idx := preferredIdx
+	if idx < 0 || idx >= len(displays) {
+		idx = macPickScreenIndex(outer, displays, fromLiveNormal)
+	}
+	if idx < 0 || idx >= len(displays) {
+		return macSavedPlacement{}, false
+	}
+	next := macSavedPlacement{
+		X: outer.X, Y: outer.Y, W: outer.W, H: outer.H,
+		DisplayID: displays[idx].ID, DisplayBounds: displays[idx].Bounds,
+	}
+	if !macSavedPlacementValid(next) {
+		return macSavedPlacement{}, false
+	}
+	return next, true
+}
+
 func macResolveRefreshPlacement(
 	outer platform.Rect,
 	fromLiveNormal bool,
@@ -475,23 +511,10 @@ func macResolveRefreshPlacement(
 	preferredIdx int,
 	displays []platform.DisplayInfo,
 ) string {
-	if !fromLiveNormal && prevSaved != "" {
-		if _, ok := decodeMacPlacement(prevSaved); ok {
-			return prevSaved
-		}
-	}
-	if len(displays) == 0 {
+	prev, hasPrev := decodeMacPlacement(prevSaved)
+	next, ok := macResolveRefreshPlacementValue(outer, fromLiveNormal, prev, hasPrev, preferredIdx, displays)
+	if !ok {
 		return ""
 	}
-	idx := preferredIdx
-	if idx < 0 || idx >= len(displays) {
-		idx = macPickScreenIndex(outer, displays, fromLiveNormal)
-	}
-	if idx < 0 || idx >= len(displays) {
-		return ""
-	}
-	return encodeMacPlacement(macSavedPlacement{
-		X: outer.X, Y: outer.Y, W: outer.W, H: outer.H,
-		DisplayID: displays[idx].ID, DisplayBounds: displays[idx].Bounds,
-	})
+	return encodeMacPlacement(next)
 }

@@ -202,11 +202,6 @@ func (p *trayPanel) HidePanel() {
 	p.hidden = true
 	p.frameRequested = false
 	p.pauseFrames()
-	if p.timer != 0 {
-		send(p.timer, "invalidate")
-		send(p.timer, "release")
-		p.timer = 0
-	}
 	p.resetPointerState()
 	p.endComposition()
 	p.updateSecureInput(false)

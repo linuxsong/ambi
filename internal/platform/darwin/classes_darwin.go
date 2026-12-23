@@ -736,6 +736,9 @@ func appDelegateMethods() []objc.MethodDef {
 		{Cmd: sel("screenParametersDidChange:"), Fn: func(objc.ID, objc.SEL, objc.ID) {
 			platform.NoteExternalEvent(platform.ExternalEventSystemPref)
 			if a := theApp; a != nil {
+				if isMainThread() {
+					a.invalidateDisplayCache()
+				}
 				a.Post(a.handleScreenParametersChanged)
 			}
 		}},

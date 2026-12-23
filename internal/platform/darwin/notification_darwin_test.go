@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"unsafe"
 
+	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -289,5 +291,33 @@ func TestWriteTempNotificationIconPNGAndWithBgPool(t *testing.T) {
 	withBgPool(func() { ran = true })
 	if !ran {
 		t.Fatal("withBgPool did not execute fn")
+	}
+}
+
+func TestUNDelegateClassConformsToProtocol(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := purego.Dlopen("/System/Library/Frameworks/UserNotifications.framework/UserNotifications", purego.RTLD_LAZY|purego.RTLD_LOCAL); err != nil {
+		t.Fatalf("dlopen UserNotifications: %v", err)
+	}
+	proto := objc.GetProtocol("UNUserNotificationCenterDelegate")
+	if proto == nil {
+		t.Fatal("UNUserNotificationCenterDelegate protocol not found")
+	}
+	var err error
+	onAnyMain(t, func() {
+		registerUNDelegateClass()
+		cls := objc.GetClass("AmbiUNCenterDelegate")
+		if cls == 0 {
+			err = fmt.Errorf("AmbiUNCenterDelegate class not registered")
+			return
+		}
+		if !sendBool(objc.ID(cls), "conformsToProtocol:", uintptr(unsafe.Pointer(proto))) {
+			err = fmt.Errorf("AmbiUNCenterDelegate does not conform to UNUserNotificationCenterDelegate")
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

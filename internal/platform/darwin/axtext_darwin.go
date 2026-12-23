@@ -367,11 +367,13 @@ func hardLine(s string, line int64) (start, end int) {
 // characterRange returns the composed character sequence of s at UTF-16
 // index u, or an empty range at the end.
 func characterRange(s string, u uint64) nsRange {
-	str := nsStringUTF16(s)
-	if n := uint64(send(str, "length")); u >= n {
-		return nsRange{Location: n}
+	winStart, winEnd, winStart16, total16, atOrBeyondEnd := findClusterWindow(s, u, 0)
+	if atOrBeyondEnd {
+		return nsRange{Location: total16}
 	}
-	return msgRangeAt(str, sel("rangeOfComposedCharacterSequenceAtIndex:"), u)
+	winStr := nsStringUTF16(s[winStart:winEnd])
+	localRes := msgRangeAt(winStr, sel("rangeOfComposedCharacterSequenceAtIndex:"), u-winStart16)
+	return nsRange{Location: winStart16 + localRes.Location, Length: localRes.Length}
 }
 
 // axTextSelected tells assistive technologies that the selection of the

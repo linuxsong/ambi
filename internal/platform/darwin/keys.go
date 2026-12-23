@@ -289,27 +289,130 @@ func utf16Index(s string, b int) uint64 {
 	return uint64(n)
 }
 
-// byteIndex returns the byte offset of UTF-16 index u of s, clamped to s.
-// An index inside a surrogate pair moves to the end of the pair with up,
-// to its start otherwise.
-func byteIndex(s string, u uint64, up bool) int {
+// advanceUTF16 walks s from byte 0 until reaching UTF-16 unit target.
+// An index inside a surrogate pair moves to the end of the pair when roundUp
+// is true, or to its start otherwise. When target reaches or exceeds the end
+// of s, reachedEnd is true and u16 holds the document's total UTF-16 length.
+func advanceUTF16(s string, target uint64, roundUp bool) (byteIdx int, u16 uint64, reachedEnd bool) {
 	var n uint64
 	for i := 0; i < len(s); {
-		if n >= u {
-			return i
+		if n >= target {
+			return i, n, false
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		w := uint64(runeLen16(r))
-		if n+w > u {
-			if up {
-				return i + size
+		if n+w > target {
+			if roundUp {
+				return i + size, n + w, false
 			}
-			return i
+			return i, n, false
 		}
 		n += w
 		i += size
 	}
-	return len(s)
+	return len(s), n, true
+}
+
+// byteIndex returns the byte offset of UTF-16 index u of s, clamped to s.
+// An index inside a surrogate pair moves to the end of the pair with up,
+// to its start otherwise.
+func byteIndex(s string, u uint64, up bool) int {
+	i, _, _ := advanceUTF16(s, u, up)
+	return i
+}
+
+const clusterWindowRadius = 128
+
+// isGraphemeSafeIsolator reports whether a rune lies outside every stateful
+// UAX #29 and NSString composed-sequence rule (not Control/CR/LF, Prepend,
+// Extend, ZWJ, SpacingMark, RI, Hangul, Extended_Pictographic, or Indic
+// consonant/linker), so two adjacent isolators always form a true boundary.
+func isGraphemeSafeIsolator(r rune) bool {
+	return (r >= 0x20 && r <= 0x7E) || (r >= 0x4E00 && r <= 0x9FFF)
+}
+
+func findSafeWinStart(s string, startByte int) int {
+	paraStart := 0
+	if nl := strings.LastIndexByte(s[:startByte], '\n'); nl >= 0 {
+		paraStart = nl + 1
+	}
+	if startByte-paraStart <= clusterWindowRadius {
+		return paraStart
+	}
+	pos := startByte - clusterWindowRadius
+	for pos > paraStart && !utf8.RuneStart(s[pos]) {
+		pos--
+	}
+	if pos <= paraStart {
+		return paraStart
+	}
+	rRight, _ := utf8.DecodeRuneInString(s[pos:startByte])
+	for pos > paraStart {
+		rLeft, sz := utf8.DecodeLastRuneInString(s[paraStart:pos])
+		if isGraphemeSafeIsolator(rLeft) && isGraphemeSafeIsolator(rRight) {
+			return pos
+		}
+		pos -= sz
+		rRight = rLeft
+	}
+	return paraStart
+}
+
+func findSafeWinEnd(s string, winStart, rightBase int) int {
+	paraEnd := len(s)
+	if nl := strings.IndexByte(s[rightBase:], '\n'); nl >= 0 {
+		paraEnd = rightBase + nl + 1
+	}
+	if paraEnd-rightBase <= clusterWindowRadius {
+		return paraEnd
+	}
+	pos := rightBase + clusterWindowRadius
+	for pos < paraEnd && !utf8.RuneStart(s[pos]) {
+		pos++
+	}
+	if pos >= paraEnd || pos <= winStart {
+		return paraEnd
+	}
+	rLeft, _ := utf8.DecodeLastRuneInString(s[winStart:pos])
+	for pos < paraEnd {
+		rRight, sz := utf8.DecodeRuneInString(s[pos:paraEnd])
+		if isGraphemeSafeIsolator(rLeft) && isGraphemeSafeIsolator(rRight) {
+			return pos
+		}
+		pos += sz
+		rLeft = rRight
+	}
+	return paraEnd
+}
+
+// findClusterWindow returns byte bounds [winStart:winEnd] around UTF-16 range
+// [loc, loc+length) whose edges sit on safe composed-sequence boundaries, along
+// with winStart16 (the UTF-16 index of winStart). When loc reaches or exceeds
+// the end of s, atOrBeyondEnd is true and total16 holds the UTF-16 length.
+func findClusterWindow(s string, loc, length uint64) (winStart, winEnd int, winStart16, total16 uint64, atOrBeyondEnd bool) {
+	startByte, startByteU16, reachedEnd := advanceUTF16(s, loc, false)
+	if reachedEnd {
+		return len(s), len(s), startByteU16, startByteU16, true
+	}
+	end16 := uint64(math.MaxUint64)
+	if length <= math.MaxUint64-loc {
+		end16 = loc + length
+	}
+	var rightBase int
+	if length == 0 {
+		_, sz := utf8.DecodeRuneInString(s[startByte:])
+		rightBase = startByte + sz
+	} else {
+		rightBase = startByte
+		if end16 > startByteU16 {
+			rel, _, _ := advanceUTF16(s[startByte:], end16-startByteU16, true)
+			rightBase = startByte + rel
+		}
+	}
+	winStart = findSafeWinStart(s, startByte)
+	winStart16 = startByteU16 - utf16Index(s[winStart:startByte], startByte-winStart)
+	winEnd = findSafeWinEnd(s, winStart, rightBase)
+	return winStart, winEnd, winStart16, 0, false
 }
 
 // byteRange converts an input method range of s to byte offsets, clamped

@@ -3,7 +3,9 @@
 package darwin
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ebitengine/purego/objc"
@@ -68,5 +70,176 @@ func TestFirstTextRectActualUTF16Range(t *testing.T) {
 	box, actual, ok := firstTextRect(firstRectHandler{}, "中😀\nx", nsRange{Location: 1, Length: 4})
 	if !ok || box.W != 20 || actual != (nsRange{Location: 1, Length: 2}) {
 		t.Fatalf("first rect = %+v, actual = %+v, ok = %v", box, actual, ok)
+	}
+}
+
+func TestClusterWindowMatchesFullNSStringOracle(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	longASCII := strings.Repeat("x", 600)
+	longCJK := strings.Repeat("汉", 400)
+	flags := "p" + strings.Repeat("🇺🇸", 30) + "q"
+	zalgo := "p" + "e" + strings.Repeat("\u0301", 150) + "z" + "q"
+	longCRLF := strings.Repeat("a", 200) + "\r\n" + strings.Repeat("b", 200)
+	docs := []struct {
+		name   string
+		text   string
+		ranges []nsRange
+	}{
+		{
+			name:   "empty",
+			text:   "",
+			ranges: []nsRange{{0, 0}, {0, 3}, {1, 0}, {nsNotFound, 0}},
+		},
+		{
+			name:   "ascii-long",
+			text:   longASCII,
+			ranges: []nsRange{{0, 0}, {0, 10}, {300, 0}, {300, 5}, {599, 10}, {600, 0}, {601, 1}},
+		},
+		{
+			name:   "cjk-long",
+			text:   longCJK,
+			ranges: []nsRange{{0, 0}, {200, 0}, {200, 4}, {399, 5}, {400, 0}, {401, 0}},
+		},
+		{
+			name:   "surrogate-pair",
+			text:   "a😀b",
+			ranges: []nsRange{{0, 0}, {1, 0}, {2, 0}, {2, 2}, {2, 1}, {3, 1}, {4, 0}, {5, 1}, {0x8000000000000000, 0x8000000000000005}, {nsNotFound, 0}},
+		},
+		{
+			name:   "zwj-family",
+			text:   "a👨‍👩‍👧‍👦b",
+			ranges: []nsRange{{0, 1}, {1, 0}, {2, 0}, {2, 3}, {5, 2}, {11, 0}, {12, 1}, {13, 0}},
+		},
+		{
+			name:   "ri-flags-30",
+			text:   flags,
+			ranges: []nsRange{{0, 0}, {1, 0}, {3, 0}, {15, 2}, {60, 4}, {120, 2}, {121, 0}, {122, 0}},
+		},
+		{
+			name:   "zalgo-150",
+			text:   zalgo,
+			ranges: []nsRange{{0, 0}, {1, 0}, {2, 0}, {50, 0}, {50, 10}, {152, 2}, {153, 0}, {154, 0}},
+		},
+		{
+			name:   "crlf-boundary",
+			text:   longCRLF,
+			ranges: []nsRange{{199, 0}, {200, 0}, {201, 0}, {200, 1}, {201, 1}, {199, 3}, {200, 2}},
+		},
+		{
+			name:   "nul-and-invalid-utf8",
+			text:   "a\x00\xff\xfeb",
+			ranges: []nsRange{{0, 0}, {1, 0}, {1, 1}, {2, 0}, {2, 2}, {3, 1}, {4, 1}, {5, 0}, {6, 0}},
+		},
+	}
+
+	var err error
+	onAnyMain(t, func() {
+		withPool(func() {
+			for _, doc := range docs {
+				full := nsStringUTF16(doc.text)
+				fullLen := uint64(send(full, "length"))
+				for _, r := range doc.ranges {
+					wantRange := composedRange(full, fullLen, r)
+					wantInBounds := r.Location <= fullLen
+					wantSub := ""
+					if wantInBounds {
+						wantSub = goString(send(full, "substringWithRange:", wantRange))
+					}
+					gotRange, gotSubObj, gotInBounds := composedRangeInWindow(doc.text, r, true)
+					if gotInBounds != wantInBounds || gotRange != wantRange {
+						err = fmt.Errorf("%s range %+v: got (%+v, inBounds=%v), want (%+v, inBounds=%v)",
+							doc.name, r, gotRange, gotInBounds, wantRange, wantInBounds)
+						return
+					}
+					if wantInBounds {
+						gotSub := goString(gotSubObj)
+						if gotSub != wantSub {
+							err = fmt.Errorf("%s range %+v substr: got %q, want %q", doc.name, r, gotSub, wantSub)
+							return
+						}
+					}
+					gotNoSub, gotZero, gotNoSubIn := composedRangeInWindow(doc.text, r, false)
+					if gotNoSub != wantRange || gotNoSubIn != wantInBounds || gotZero != 0 {
+						err = fmt.Errorf("%s range %+v no-substr mismatch: got (%+v, %#x, %v)",
+							doc.name, r, gotNoSub, gotZero, gotNoSubIn)
+						return
+					}
+					// Compare characterRange against full NSString oracle at r.Location.
+					var wantChar nsRange
+					if r.Location >= fullLen {
+						wantChar = nsRange{Location: fullLen}
+					} else {
+						wantChar = msgRangeAt(full, sel("rangeOfComposedCharacterSequenceAtIndex:"), r.Location)
+					}
+					if gotChar := characterRange(doc.text, r.Location); gotChar != wantChar {
+						err = fmt.Errorf("%s charRange(%d): got %+v, want %+v", doc.name, r.Location, gotChar, wantChar)
+						return
+					}
+				}
+			}
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClusterWindowLargeDocAllocations(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	const targetBytes = 1 << 20
+	const maxBytesPerOp = 32 << 10
+	docs := []struct {
+		name string
+		text string
+		loc  uint64
+	}{
+		{"1MB-ASCII", strings.Repeat("a", targetBytes), targetBytes / 2},
+		{"1MB-CJK", strings.Repeat("中", targetBytes/3), uint64(targetBytes / 6)},
+	}
+	for _, doc := range docs {
+		var err error
+		onAnyMain(t, func() {
+			resSub := testing.Benchmark(func(b *testing.B) {
+				b.Helper()
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					withPool(func() {
+						_, _, ok := composedRangeInWindow(doc.text, nsRange{Location: doc.loc, Length: 4}, true)
+						if !ok {
+							err = fmt.Errorf("%s composedRangeInWindow returned !ok", doc.name)
+						}
+					})
+				}
+			})
+			resChar := testing.Benchmark(func(b *testing.B) {
+				b.Helper()
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					withPool(func() {
+						r := characterRange(doc.text, doc.loc)
+						if r.Length == 0 {
+							err = fmt.Errorf("%s characterRange returned empty range", doc.name)
+						}
+					})
+				}
+			})
+			t.Logf("%s allocs: composedRangeInWindow=%d B/op (%d allocs/op), characterRange=%d B/op (%d allocs/op)",
+				doc.name, resSub.AllocedBytesPerOp(), resSub.AllocsPerOp(),
+				resChar.AllocedBytesPerOp(), resChar.AllocsPerOp())
+			if resSub.AllocedBytesPerOp() >= maxBytesPerOp {
+				err = fmt.Errorf("%s composedRangeInWindow alloc=%d B/op >= %d", doc.name, resSub.AllocedBytesPerOp(), maxBytesPerOp)
+				return
+			}
+			if resChar.AllocedBytesPerOp() >= maxBytesPerOp {
+				err = fmt.Errorf("%s characterRange alloc=%d B/op >= %d", doc.name, resChar.AllocedBytesPerOp(), maxBytesPerOp)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 }

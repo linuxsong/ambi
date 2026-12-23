@@ -137,10 +137,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 fonts-noto-cjk fonts-dejavu-core
           scripts/fetch-wgpu.sh linux-amd64
       - name: GPU and screenshot tests
+        env:
+          AMBI_REQUIRE_GPU: "1"
         run: |
           set -o pipefail
-          pkgs=(./internal/gpu/)
+          pkgs=(./internal/gpu/...)
           if [[ -d ui ]]; then pkgs+=(./ui/); fi
+          if [[ -d chart ]]; then pkgs+=(./chart/); fi
           go test -count=1 -v "${pkgs[@]}" 2>&1 | tee gpu.log
           # The adapter and library must be present: no test may skip for lack of them.
           scripts/check-no-gpu-skip.sh gpu.log

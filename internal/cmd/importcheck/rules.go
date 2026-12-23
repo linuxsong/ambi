@@ -210,10 +210,7 @@ func (c *ruleChecker) checkLowLevelInternalRules(p *pkgInfo) {
 				modPrefix+"/ui",
 				modPrefix+"/agent",
 				modPrefix+"/internal/layout",
-				modPrefix+"/internal/platform/darwin",
-				modPrefix+"/internal/platform/x11",
-				modPrefix+"/internal/platform/win32",
-			)
+			) || strings.HasPrefix(imp, modPrefix+"/internal/platform/")
 		}, "gpu renders scenes only")
 	}
 }

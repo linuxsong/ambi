@@ -2884,6 +2884,7 @@ func TestContainerAndVMScriptsWithMocks(t *testing.T) {
 		}
 	}
 	for _, rel := range []string{
+		"scripts/check-no-gpu-skip.sh",
 		"scripts/lib/native-deps.sh",
 		"scripts/lib/container-prune.sh",
 		"scripts/linux/container-test.sh",
@@ -3367,10 +3368,23 @@ func main() {
 	if !strings.Contains(string(logData), "ps -aq --filter label=ambi.test.session=sess-1") {
 		t.Fatalf("exit trap did not look up the session's containers:\n%s", logData)
 	}
-	// gpu group must pass -p 1 to go test (ADR-098 Q9).
+	// gpu group must pass -p 1, -timeout, ./internal/gpu/..., AMBI_REQUIRE_GPU=1,
+	// and forward AMBI_GPU_TEST_TIMEOUT into the container (ADR-098 Q9).
 	gpuArgs, err := os.ReadFile(filepath.Join(extractRoot, "gpu.args"))
-	if err != nil || !strings.Contains(string(gpuArgs), "go test -p 1 -json -count=1 ./internal/gpu/ ./ui/ ./chart/") {
-		t.Fatalf("gpu group args missing -p 1: %v\n%s", err, gpuArgs)
+	if err != nil {
+		t.Fatalf("read gpu.args: %v", err)
+	}
+	gpuArgsStr := string(gpuArgs)
+	for _, want := range []string{
+		"-e AMBI_GPU_TEST_TIMEOUT=",
+		"AMBI_REQUIRE_GPU=1",
+		"go test -p 1 -json -count=1 -timeout",
+		"./internal/gpu/...",
+		"scripts/check-no-gpu-skip.sh /tmp/gpu.log",
+	} {
+		if !strings.Contains(gpuArgsStr, want) {
+			t.Fatalf("gpu group args missing %q:\n%s", want, gpuArgsStr)
+		}
 	}
 
 	// Architecture flags (--arch, --arch=), AMBI_LINUX_ARCH, uname -m inference,
@@ -4907,7 +4921,16 @@ exit 0
 	// run publishing its failing log to the shared last-result.log meanwhile.
 	writeMock("mcopy", `for a in "$@"; do last=$a; done
 for a in "$@"; do
-  if [[ $a == ::/ambi-job/result.log ]]; then printf '### pkg\nPASS\n' >"$last"; fi
+  if [[ -n ${MOCK_RUN_CMD_OUT:-} && -d $a && -f $a/run.cmd ]]; then
+    cp "$a/run.cmd" "$MOCK_RUN_CMD_OUT"
+  fi
+  if [[ $a == ::/ambi-job/result.log ]]; then
+    if [[ -n ${MOCK_VM_RESULT:-} ]]; then
+      printf '%s' "$MOCK_VM_RESULT" >"$last"
+    else
+      printf '### pkg\nPASS\n' >"$last"
+    fi
+  fi
 done
 exit 0
 `)
@@ -4943,8 +4966,18 @@ echo 0
 			t.Fatal(err)
 		}
 	}
-	if rc, out := run("scripts/windows/vm-test.sh", nil, vmEnv); rc != 0 || !strings.Contains(out, "passed") {
+	runCmdOut := filepath.Join(t.TempDir(), "run.cmd")
+	vmPassEnv := append([]string{"MOCK_RUN_CMD_OUT=" + runCmdOut}, vmEnv...)
+	if rc, out := run("scripts/windows/vm-test.sh", nil, vmPassEnv); rc != 0 || !strings.Contains(out, "passed") {
 		t.Fatalf("vm-test rc=%d, want 0 from its own result\n%s", rc, out)
+	}
+	runCmdData, err := os.ReadFile(runCmdOut)
+	if err != nil || !strings.Contains(string(runCmdData), "set AMBI_REQUIRE_GPU=1\r\n") {
+		t.Fatalf("run.cmd missing set AMBI_REQUIRE_GPU=1: err=%v\n%s", err, runCmdData)
+	}
+	vmSkipEnv := append([]string{"MOCK_VM_RESULT=### pkg\n    render_test.go:45: gpu unavailable: no GPU adapter\nPASS\n"}, vmEnv...)
+	if rc, out := run("scripts/windows/vm-test.sh", nil, vmSkipEnv); rc != 1 || !strings.Contains(out, "skipped or degraded without GPU") {
+		t.Fatalf("vm-test gpu unavailable skip rc=%d, want 1\n%s", rc, out)
 	}
 	if _, err := os.Stat(filepath.Join(wtDir, "third_party")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("vm-test wrote to the worktree's third_party: %v", err)

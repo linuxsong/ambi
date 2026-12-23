@@ -95,7 +95,7 @@ func acquire(t *testing.T, s *Surface) webgpu.Texture {
 			s.c.draw.ReleaseTexture(texture)
 		}
 	}
-	t.Skip("no surface texture acquired")
+	skipOrRequireGPU(t, errors.New("no surface texture acquired"))
 	return 0
 }
 

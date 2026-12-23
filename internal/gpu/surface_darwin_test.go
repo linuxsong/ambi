@@ -4,13 +4,12 @@ package gpu
 
 import (
 	"errors"
+	"fmt"
 	"testing"
-
-	"github.com/linuxsong/ambi/internal/gpu/webgpu"
-	"github.com/linuxsong/ambi/internal/gpu/wgpunative"
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
+	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 )
@@ -20,11 +19,11 @@ import (
 func newMetalLayer(t *testing.T, w, h float64) objc.ID {
 	t.Helper()
 	if _, err := purego.Dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", purego.RTLD_GLOBAL|purego.RTLD_NOW); err != nil {
-		t.Skipf("QuartzCore: %v", err)
+		skipOrRequireGPU(t, fmt.Errorf("QuartzCore: %w", err))
 	}
 	layer := objc.ID(objc.GetClass("CAMetalLayer")).Send(objc.RegisterName("new"))
 	if layer == 0 {
-		t.Skip("CAMetalLayer unavailable")
+		skipOrRequireGPU(t, errors.New("CAMetalLayer unavailable"))
 	}
 	t.Cleanup(func() { layer.Send(objc.RegisterName("release")) })
 	type cgSize struct{ W, H float64 }
@@ -104,19 +103,10 @@ func TestSurfaceMetalLayer(t *testing.T) {
 }
 
 func TestContextWithCompatibleSurface(t *testing.T) {
-	lib, err := wgpunative.Load()
-	if err != nil {
-		t.Skip(err)
-	}
+	loadWGPU(t)
 	layer := newMetalLayer(t, 16, 16)
 	target := platform.SurfaceTarget{Kind: platform.SurfaceMetalLayer, MetalLayer: uintptr(layer)}
-	device, err := wgpunative.Open(lib, &target)
-	if errors.Is(err, webgpu.ErrNoAdapter) {
-		t.Skip(err)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	device := openWGPU(t, &target)
 	c, err := NewContext(device)
 	if err != nil {
 		t.Fatal(err)

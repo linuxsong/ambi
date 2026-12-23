@@ -562,6 +562,39 @@ func TestRulesMatrixTable(t *testing.T) {
 		},
 		// GPU & metalnative rules.
 		{
+			name: "gpu_allows_platform_root_package",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: gpuPkg, Imports: []string{modPrefix + "/internal/platform"}},
+		},
+		{
+			name:     "gpu_rejects_platform_wayland",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg, Imports: []string{modPrefix + "/internal/platform/wayland"}},
+			wantFail: true,
+			wantSub:  "gpu renders scenes only",
+		},
+		{
+			name:     "gpu_rejects_platform_accesskit",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg, Imports: []string{modPrefix + "/internal/platform/accesskit"}},
+			wantFail: true,
+			wantSub:  "gpu renders scenes only",
+		},
+		{
+			name:     "gpu_rejects_platform_sni",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg, Imports: []string{modPrefix + "/internal/platform/sni"}},
+			wantFail: true,
+			wantSub:  "gpu renders scenes only",
+		},
+		{
+			name:     "gpu_rejects_platform_linuxwpe",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg, Imports: []string{modPrefix + "/internal/platform/linuxwpe"}},
+			wantFail: true,
+			wantSub:  "gpu renders scenes only",
+		},
+		{
 			name: "metalnative_darwin_arm64_allows_purego_objc",
 			spec: loadSpec{target: darwin, tags: "ambi_metal_native", cgoEnabled: "0"},
 			pkg:  pkgInfo{ImportPath: gpuPkg + "/metalnative", Imports: []string{gpuPkg + "/webgpu", modPrefix + "/internal/platform", puregoPkg + "/objc"}},

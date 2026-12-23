@@ -1,0 +1,574 @@
+//go:build unix
+
+package scripts
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestCheckNoGPUSkip(t *testing.T) {
+	dir := t.TempDir()
+	runCheck := func(args ...string) (int, string) {
+		cmd := exec.Command("bash", append([]string{"check-no-gpu-skip.sh"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			if cmd.ProcessState == nil {
+				t.Fatalf("check-no-gpu-skip failed to start: %v", err)
+			}
+			return cmd.ProcessState.ExitCode(), string(out)
+		}
+		return 0, string(out)
+	}
+
+	if rc, _ := runCheck(); rc != 2 {
+		t.Fatalf("missing arg rc=%d, want 2", rc)
+	}
+	if rc, _ := runCheck(filepath.Join(dir, "does-not-exist.log")); rc != 2 {
+		t.Fatalf("missing file rc=%d, want 2", rc)
+	}
+	if rc, _ := runCheck(dir); rc != 2 {
+		t.Fatalf("directory arg rc=%d, want 2", rc)
+	}
+
+	cleanLog := filepath.Join(dir, "clean.log")
+	cleanBody := strings.Join([]string{
+		"=== RUN   TestRenderQuads",
+		"    render_test.go:100: adapter \"lavapipe\" backend 1 software true",
+		"stderr: simulated negative test gpu unavailable: expected",
+		"--- PASS: TestRenderQuads (0.10s)",
+	}, "\n") + "\n"
+	if err := os.WriteFile(cleanLog, []byte(cleanBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rc, out := runCheck(cleanLog); rc != 0 {
+		t.Fatalf("clean log rc=%d, want 0\n%s", rc, out)
+	}
+
+	badPhrases := []string{
+		"gpu unavailable: no GPU adapter",
+		"no usable GPU adapter",
+		"library not found",
+		"no GPU renderer",
+		"real wgpu-native renderer unavailable",
+		"GPU backend unavailable",
+		"GPU backend unavailable on this target",
+		"wgpu-native unavailable (run scripts/fetch-wgpu.sh)",
+		"wgpu-native not installed",
+		"no GPU adapter",
+		"CAMetalLayer unavailable",
+		"QuartzCore: dlopen failed",
+		"no surface texture acquired",
+		"Metal framework unavailable",
+		"no Metal GPU device available",
+		"failed to create Metal command queue",
+		"no Vulkan adapter for the X11 surface",
+	}
+	for i, phrase := range badPhrases {
+		logPath := filepath.Join(dir, fmt.Sprintf("bad-%d.log", i))
+		content := fmt.Sprintf("    render_test.go:%d: %s\n", 10+i, phrase)
+		if err := os.WriteFile(logPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if rc, out := runCheck(logPath); rc != 1 {
+			t.Fatalf("phrase %q rc=%d, want 1\n%s", phrase, rc, out)
+		}
+	}
+}
+
+func TestMacGUICheckSkipOrderingAndGPULogGuards(t *testing.T) {
+	dir := t.TempDir()
+	nativeBin := filepath.Join(dir, "native")
+	nativeScript := `#!/usr/bin/env bash
+if [[ $1 == -test.list ]]; then
+  echo TestGUIAccessKitSmoke
+  exit 0
+fi
+if [[ $1 == -test.v && $2 == -test.skip ]]; then
+  printf '%s' "${DARWIN_LOG:-}"
+fi
+exit 0
+`
+	if err := os.WriteFile(nativeBin, []byte(nativeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	goStub := filepath.Join(dir, "go")
+	goScript := `#!/usr/bin/env bash
+if [[ $2 == -c ]]; then
+  cp "$NATIVE" "$4"
+  exit 0
+fi
+if [[ $4 == ./internal/gpu/... ]]; then
+  printf '%s' "${GPU_LOG:-}"
+  exit 0
+fi
+if [[ $4 == ./e2e/ ]]; then
+  printf '%s' "${E2E_LOG:-}"
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(goStub, []byte(goScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		gpuLog    string
+		darwinLog string
+		e2eLog    string
+		wantRC    int
+		wantSub   string
+	}{
+		{
+			name:    "unknown_e2e_skip_not_downgraded_by_idle_attention",
+			e2eLog:  "--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/idle\n--- SKIP: TestUnknownThing (0.01s)\n    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			wantRC:  1,
+			wantSub: "unexpected skip in ./e2e/",
+		},
+		{
+			name:   "allowed_e2e_skips_without_padding_or_duration",
+			e2eLog: "--- SKIP: TestLoadSmoke\n--- SKIP: TestInjectPointer/scroll\n    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			wantRC: 0,
+		},
+		{
+			name:    "unexpected_gpu_skip_fails",
+			gpuLog:  "--- SKIP: TestUnexpectedGPU (0.01s)\n",
+			e2eLog:  "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			wantRC:  1,
+			wantSub: "unexpected skip in ./internal/gpu/...",
+		},
+		{
+			name:    "gpu_unavailable_in_gpu_log_fails",
+			gpuLog:  "    render_test.go:45: gpu unavailable: no GPU adapter\n",
+			e2eLog:  "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			wantRC:  1,
+			wantSub: "check-no-gpu-skip:",
+		},
+		{
+			name:      "gpu_unavailable_in_darwin_log_fails",
+			darwinLog: "    gpu_smoke_darwin_test.go:28: gpu unavailable: wgpu-native unavailable\n",
+			e2eLog:    "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			wantRC:    1,
+			wantSub:   "check-no-gpu-skip:",
+		},
+		{
+			name:      "darwin_opt_in_skip_is_allowed",
+			darwinLog: "--- SKIP: TestSomeOptIn (0.01s)\n",
+			e2eLog:    "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			wantRC:    0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("bash", "mac-gui-check.sh")
+			cmd.Env = append(os.Environ(),
+				"PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"AMBI_WGPU_LIB="+nativeBin,
+				"AMBI_ACCESSKIT_LIB="+nativeBin,
+				"AMBI_MAC_GUI_FORCE_E2E=1",
+				"NATIVE="+nativeBin,
+				"GPU_LOG="+tc.gpuLog,
+				"DARWIN_LOG="+tc.darwinLog,
+				"E2E_LOG="+tc.e2eLog,
+			)
+			out, err := cmd.CombinedOutput()
+			gotRC := 0
+			if err != nil {
+				if cmd.ProcessState == nil {
+					t.Fatalf("mac-gui-check failed to start: %v", err)
+				}
+				gotRC = cmd.ProcessState.ExitCode()
+			}
+			if gotRC != tc.wantRC {
+				t.Fatalf("rc=%d, want %d\n%s", gotRC, tc.wantRC, out)
+			}
+			if tc.wantSub != "" && !strings.Contains(string(out), tc.wantSub) {
+				t.Fatalf("output missing %q:\n%s", tc.wantSub, out)
+			}
+		})
+	}
+}
+
+func TestProfileSelfcheck(t *testing.T) {
+	manifestData, err := os.ReadFile(filepath.Join("..", "internal", "cmd", "ambi-test", "manifest.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := regexp.MustCompile(`DefaultBenchstat\s*=\s*"([^"]+)"`)
+	m := re.FindStringSubmatch(string(manifestData))
+	if m == nil {
+		t.Fatal("DefaultBenchstat not found in manifest.go")
+	}
+	wantBenchstat := m[1]
+	scriptData, err := os.ReadFile("profile-selfcheck.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignRe := regexp.MustCompile(`(?m)^benchstat_cmd_str=\$\{AMBI_TEST_BENCHSTAT:-` + regexp.QuoteMeta(wantBenchstat) + `\}$`)
+	if !assignRe.Match(scriptData) {
+		t.Fatalf("profile-selfcheck.sh assignment does not pin DefaultBenchstat %q", wantBenchstat)
+	}
+
+	// Build a temporary repo fixture so the script runs past the examples/hello early exit.
+	repo := t.TempDir()
+	for _, d := range []string{"scripts", "examples/hello", "ui"} {
+		if err := os.MkdirAll(filepath.Join(repo, filepath.FromSlash(d)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "scripts", "profile-selfcheck.sh"), scriptData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	commonSyms := []string{
+		"ui.nextPresentationSubmitSeq",
+		"gpu.(*renderPresentationGuard).",
+	}
+	metricsOnlySyms := []string{
+		"ui.(*profileSession).writeFrame",
+		"ui.appendStartupInfo",
+		"ui.idleProbeNotePresentReceipt",
+		"ui.appendInputMetrics",
+	}
+	if runtime.GOOS == "darwin" {
+		commonSyms = append(commonSyms,
+			"darwin.(*presentSlotPool)",
+			"darwin.(*layerBinder)",
+			"darwin.ensureMetalLayerSlots",
+			"darwin.metalMediaClock",
+		)
+		if runtime.GOARCH == "arm64" {
+			metricsOnlySyms = append(metricsOnlySyms, "runlooptrace.InterceptSendEvent")
+		}
+	}
+	defaultNM := strings.Join(commonSyms, "\n") + "\n"
+	metricsNM := strings.Join(append(commonSyms, metricsOnlySyms...), "\n") + "\n"
+
+	stubBin := t.TempDir()
+	goStub := filepath.Join(stubBin, "go")
+	goScript := `#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+  build)
+    out=""
+    prev=""
+    for a in "$@"; do
+      if [[ $prev == -o ]]; then out=$a; fi
+      prev=$a
+    done
+    : >"$out"
+    ;;
+  tool)
+    if [[ ${2:-} == nm ]]; then
+      if [[ ${3:-} == *.metrics ]]; then
+        printf '%s' "$MOCK_NM_METRICS"
+      else
+        printf '%s' "$MOCK_NM_DEFAULT"
+      fi
+    fi
+    ;;
+  test)
+    if [[ ${MOCK_FAIL_ON_GO_TEST:-0} == 1 ]]; then
+      echo "unexpected go test invocation before threshold validation" >&2
+      exit 99
+    fi
+    out=""
+    prev=""
+    for a in "$@"; do
+      if [[ $prev == -o ]]; then out=$a; fi
+      prev=$a
+    done
+    cat >"$out" <<'EOF'
+#!/usr/bin/env bash
+if [[ $* == *BenchmarkProfileOverhead* ]]; then
+  echo "BenchmarkProfileOverhead-8    30    1000 ns/op    0 B/op    0 allocs/op"
+else
+  echo "BenchmarkProfileRecording-8    1000    50 ns/op    0 B/op    ${MOCK_REC_ALLOCS:-0} allocs/op"
+fi
+EOF
+    chmod +x "$out"
+    ;;
+  run)
+    if [[ ${MOCK_BENCHSTAT_FAIL:-0} == 1 ]]; then
+      echo "benchstat failed" >&2
+      exit 1
+    fi
+    printf '%s' "$MOCK_BENCHSTAT_OUT"
+    ;;
+esac
+`
+	if err := os.WriteFile(goStub, []byte(goScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	makeBenchstat := func(secRow string) string {
+		return strings.Join([]string{
+			"goos: " + runtime.GOOS,
+			"goarch: " + runtime.GOARCH,
+			"pkg: github.com/linuxsong/ambi/ui",
+			"                   │   default    │                metrics                │",
+			"                   │    sec/op    │    sec/op      vs base                │",
+			secRow,
+			"geomean              1.000m         1.020m        +2.00%",
+			"",
+			"                   │   default    │                metrics                │",
+			"                   │     B/op     │     B/op       vs base                │",
+			"ProfileOverhead-8     0.000 ± 0%     0.000 ± 0%  +99.00% (p=0.001 n=10)",
+		}, "\n") + "\n"
+	}
+
+	cases := []struct {
+		name          string
+		benchstatOut  string
+		benchstatFail bool
+		recAllocs     string
+		maxPct        string
+		failOnGoTest  bool
+		wantRC        int
+		wantSub       string
+	}{
+		{
+			name:         "pass_with_footnote_under_threshold",
+			benchstatOut: makeBenchstat("ProfileOverhead-8    1.000m ± 1%    1.021m ± 1%  +2.11%¹ (p=0.023 n=10)"),
+			recAllocs:    "0",
+			wantRC:       0,
+		},
+		{
+			name:         "pass_unsigned_zero_percent",
+			benchstatOut: makeBenchstat("ProfileOverhead-8    1.000m ± 1%    1.000m ± 1%  0.00% (p=0.010 n=10)"),
+			recAllocs:    "0",
+			wantRC:       0,
+		},
+		{
+			name:         "fail_over_threshold_with_spaced_footnote",
+			benchstatOut: makeBenchstat("ProfileOverhead-8    1.000m ± 1%    1.125m ± 1%  +12.50% ² (p=0.001 n=10)"),
+			recAllocs:    "0",
+			wantRC:       1,
+			wantSub:      "exceeds limit +10.0%",
+		},
+		{
+			name:         "fail_inconclusive_delta",
+			benchstatOut: makeBenchstat("ProfileOverhead-8    1.000m ± 1%    1.010m ± 1%  ? (p=0.020 n=3)"),
+			recAllocs:    "0",
+			wantRC:       1,
+			wantSub:      "inconclusive benchstat delta (?)",
+		},
+		{
+			name:         "fail_unrecognized_delta_inf",
+			benchstatOut: makeBenchstat("ProfileOverhead-8    1.000m ± 1%    1.010m ± 1%  +Inf% (p=0.001 n=10)"),
+			recAllocs:    "0",
+			wantRC:       1,
+			wantSub:      "unrecognized benchstat delta '+Inf%' in row:",
+		},
+		{
+			name:         "fail_unrecognized_delta_bogus",
+			benchstatOut: makeBenchstat("ProfileOverhead-8    1.000m ± 1%    1.010m ± 1%  bogus (p=0.001 n=10)"),
+			recAllocs:    "0",
+			wantRC:       1,
+			wantSub:      "unrecognized benchstat delta 'bogus' in row:",
+		},
+		{
+			name:         "fail_invalid_max_pct_overflow_before_go_test",
+			maxPct:       "1e999",
+			failOnGoTest: true,
+			wantRC:       1,
+			wantSub:      "invalid AMBI_PROFILE_MAX_OVERHEAD_PCT=1e999",
+		},
+		{
+			name:         "fail_invalid_max_pct_negative_before_go_test",
+			maxPct:       "-1",
+			failOnGoTest: true,
+			wantRC:       1,
+			wantSub:      "invalid AMBI_PROFILE_MAX_OVERHEAD_PCT=-1",
+		},
+		{
+			name:         "fail_recording_allocs_nonzero",
+			benchstatOut: makeBenchstat("ProfileOverhead-8    1.000m ± 1%    1.001m ± 1%  ~ (p=0.900 n=10)"),
+			recAllocs:    "1",
+			wantRC:       1,
+			wantSub:      "allocated 1 allocs/op",
+		},
+		{
+			name:          "fail_benchstat_error_not_swallowed",
+			benchstatFail: true,
+			recAllocs:     "0",
+			wantRC:        1,
+			wantSub:       "benchstat failed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("bash", "scripts/profile-selfcheck.sh", "1")
+			cmd.Dir = repo
+			env := []string{
+				"PATH=" + stubBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"MOCK_NM_DEFAULT=" + defaultNM,
+				"MOCK_NM_METRICS=" + metricsNM,
+				"MOCK_BENCHSTAT_OUT=" + tc.benchstatOut,
+				"MOCK_REC_ALLOCS=" + tc.recAllocs,
+			}
+			if tc.benchstatFail {
+				env = append(env, "MOCK_BENCHSTAT_FAIL=1")
+			}
+			if tc.maxPct != "" {
+				env = append(env, "AMBI_PROFILE_MAX_OVERHEAD_PCT="+tc.maxPct)
+			}
+			if tc.failOnGoTest {
+				env = append(env, "MOCK_FAIL_ON_GO_TEST=1")
+			}
+			cmd.Env = append(os.Environ(), env...)
+			out, err := cmd.CombinedOutput()
+			gotRC := 0
+			if err != nil {
+				if cmd.ProcessState == nil {
+					t.Fatalf("profile-selfcheck failed to start: %v", err)
+				}
+				gotRC = cmd.ProcessState.ExitCode()
+			}
+			if gotRC != tc.wantRC {
+				t.Fatalf("rc=%d, want %d\n%s", gotRC, tc.wantRC, out)
+			}
+			if tc.wantSub != "" && !strings.Contains(string(out), tc.wantSub) {
+				t.Fatalf("output missing %q:\n%s", tc.wantSub, out)
+			}
+		})
+	}
+}
+
+func TestTestShRunnerHashCoversInternalDeps(t *testing.T) {
+	testShBytes, err := os.ReadFile("test.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	testSh := string(testShBytes)
+	if !strings.Contains(testSh, "cat go.sum") {
+		t.Fatal("scripts/test.sh runner_hash must include go.sum")
+	}
+
+	depsCmd := exec.Command("go", "list", "-deps", "./internal/cmd/ambi-test")
+	depsCmd.Dir = ".."
+	depsOut, err := depsCmd.Output()
+	if err != nil {
+		t.Fatalf("go list -deps ./internal/cmd/ambi-test: %v", err)
+	}
+	const prefix = "github.com/linuxsong/ambi/"
+	for line := range strings.FieldsSeq(string(depsOut)) {
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		rel := strings.TrimPrefix(line, prefix)
+		wantGlob := rel + "/*.go"
+		if !strings.Contains(testSh, wantGlob) {
+			t.Fatalf("scripts/test.sh runner_hash does not cover internal dependency %s (want %q)", rel, wantGlob)
+		}
+	}
+
+	// Verify empirically that changing internal/nativedeps/*.go or go.sum alters the binary hash.
+	repo := t.TempDir()
+	for _, d := range []string{"scripts", "internal/cmd/ambi-test", "internal/nativedeps"} {
+		if err := os.MkdirAll(filepath.Join(repo, filepath.FromSlash(d)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "scripts", "test.sh"), testShBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/test\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "go.sum"), []byte("sum-v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "internal", "cmd", "ambi-test", "main.go"), []byte("package main\nfunc main(){}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "internal", "nativedeps", "deps.go"), []byte("package nativedeps\nconst V = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stubBin := t.TempDir()
+	buildLog := filepath.Join(stubBin, "build.log")
+	goStub := filepath.Join(stubBin, "go")
+	goScript := `#!/usr/bin/env bash
+set -euo pipefail
+if [[ $1 == version ]]; then
+  echo "go version go1.27.3"
+  exit 0
+fi
+if [[ $1 == build ]]; then
+  out=""
+  prev=""
+  for a in "$@"; do
+    if [[ $prev == -o ]]; then out=$a; fi
+    prev=$a
+  done
+  printf '%s\n' "$out" >>"$MOCK_BUILD_LOG"
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$out"
+  chmod +x "$out"
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(goStub, []byte(goScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir := t.TempDir()
+	runOnce := func() string {
+		if err := os.WriteFile(buildLog, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("bash", "scripts/test.sh")
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"PATH="+stubBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"AMBI_TEST_STATE_DIR="+stateDir,
+			"MOCK_BUILD_LOG="+buildLog,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("scripts/test.sh failed: %v\n%s", err, out)
+		}
+		raw, err := os.ReadFile(buildLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Base(strings.TrimSpace(string(raw)))
+	}
+
+	h1 := runOnce()
+	if err := os.WriteFile(filepath.Join(repo, "internal", "nativedeps", "deps.go"), []byte("package nativedeps\nconst V = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h2 := runOnce()
+	if h1 == h2 {
+		t.Fatalf("modifying internal/nativedeps did not change runner hash: %s", h1)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "go.sum"), []byte("sum-v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	h3 := runOnce()
+	if h2 == h3 || h1 == h3 {
+		t.Fatalf("modifying go.sum did not change runner hash: h1=%s h2=%s h3=%s", h1, h2, h3)
+	}
+}
+
+func TestAtspiScriptsPythonUnitTests(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	cmd := exec.Command(py, "-B", "-m", "unittest", "scripts/linux/test_atspi_scripts.py")
+	cmd.Dir = ".."
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("python3 AT-SPI unit tests failed: %v\n%s", err, out)
+	}
+}

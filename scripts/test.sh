@@ -17,7 +17,8 @@ runner_hash=$(
 	{
 		go version
 		cat go.mod
-		for f in internal/cmd/ambi-test/*.go; do
+		cat go.sum
+		for f in internal/cmd/ambi-test/*.go internal/nativedeps/*.go; do
 			[[ $f == *_test.go ]] && continue
 			printf '=== %s ===\n' "$f"
 			cat "$f"

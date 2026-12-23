@@ -9,9 +9,6 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/linuxsong/ambi/internal/gpu/webgpu"
-	"github.com/linuxsong/ambi/internal/gpu/wgpunative"
-
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 	"golang.org/x/sys/windows"
@@ -128,17 +125,7 @@ func (w *win32Window) resize(width, height int) {
 
 func TestSurfaceWin32(t *testing.T) {
 	win, target := newWin32Window(t, 64, 48)
-	lib, err := wgpunative.Load()
-	if err != nil {
-		t.Skip(err)
-	}
-	device, err := wgpunative.Open(lib, &target)
-	if errors.Is(err, webgpu.ErrNoAdapter) {
-		t.Skip(err)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	device := openWGPU(t, &target)
 	c, err := NewContext(device)
 	if err != nil {
 		t.Fatal(err)

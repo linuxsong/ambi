@@ -18,7 +18,7 @@ if [[ \${1:-} == "--version" ]]; then
 	exit 0
 fi
 if [[ -n "$log_file" ]]; then
-	printf '%s\n' "\$*" >"$log_file"
+	printf '%s\n' "\$*" >>"$log_file"
 fi
 exit 0
 EOF
@@ -239,8 +239,12 @@ EOF
 : >"$lint_log"
 PATH="$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main >"$work/t2b.out"
 got_args=$(cat "$lint_log")
-if [[ $got_args != "run --new-from-merge-base=origin/main ./okpkg" ]]; then
-	echo "expected golangci-lint args 'run --new-from-merge-base=origin/main ./okpkg', got: $got_args" >&2
+want_args=$(printf 'run --new-from-merge-base=origin/main ./okpkg\nrun --build-tags=ambi_metrics --new-from-merge-base=origin/main ./okpkg')
+if [[ $got_args != "$want_args" ]]; then
+	echo "expected golangci-lint args:" >&2
+	printf '%s\n' "$want_args" >&2
+	echo "got:" >&2
+	printf '%s\n' "$got_args" >&2
 	exit 1
 fi
 if ! grep -q "winonly/win.go" "$work/t2b.out" || ! grep -q "okpkg/ok.go" "$work/t2b.out"; then
@@ -258,7 +262,46 @@ if PATH="$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/
 	cat "$work/t2c.out" >&2
 	exit 1
 fi
+if PATH="$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main ./okpkg >"$work/t2c_exp.out" 2>&1; then
+	echo "expected explicit lint-diff.sh to fail on package conflict, got 0:" >&2
+	cat "$work/t2c_exp.out" >&2
+	exit 1
+fi
 rm -f "$t2_repo/okpkg/bad_test.go"
+
+# Case 2d: Explicit targets targeting ambi_metrics-only and !ambi_metrics-only packages
+# invoke only the matching build-tag pass without failing on build-constraint exclusions.
+mkdir -p "$t2_repo/metricsonly" "$t2_repo/nometrics"
+cat >"$t2_repo/metricsonly/m.go" <<'EOF'
+//go:build ambi_metrics
+
+package metricsonly
+
+func m() {}
+EOF
+cat >"$t2_repo/nometrics/n.go" <<'EOF'
+//go:build !ambi_metrics
+
+package nometrics
+
+func n() {}
+EOF
+: >"$lint_log"
+PATH="$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main ./metricsonly >"$work/t2d_m.out"
+got_args=$(cat "$lint_log")
+want_args="run --build-tags=ambi_metrics --new-from-merge-base=origin/main ./metricsonly"
+if [[ $got_args != "$want_args" ]]; then
+	echo "case 2d metricsonly args mismatch: got=$got_args want=$want_args" >&2
+	exit 1
+fi
+: >"$lint_log"
+PATH="$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main ./nometrics >"$work/t2d_n.out"
+got_args=$(cat "$lint_log")
+want_args="run --new-from-merge-base=origin/main ./nometrics"
+if [[ $got_args != "$want_args" ]]; then
+	echo "case 2d nometrics args mismatch: got=$got_args want=$want_args" >&2
+	exit 1
+fi
 
 echo "=== 3. CI base resolution 5 scenarios ==="
 ci_remote="$work/ci_remote.git"

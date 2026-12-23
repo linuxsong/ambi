@@ -13,7 +13,7 @@ import (
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/gpu/wgpunative"
-
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
@@ -37,38 +37,108 @@ func openTestContext(t testing.TB) *Context {
 	return openTestContextWithQuota(t, nil)
 }
 
-func skipOrRequireGPU(t testing.TB, err error) {
-	t.Helper()
-	if os.Getenv("AMBI_REQUIRE_GPU") != "" {
-		t.Fatalf("AMBI_REQUIRE_GPU is set, but GPU renderer unavailable: %v", err)
+func skipOrRequireGPU(tb testing.TB, err error) {
+	tb.Helper()
+	if os.Getenv("AMBI_REQUIRE_GPU") == "1" {
+		tb.Fatalf("AMBI_REQUIRE_GPU=1, but gpu unavailable: %v", err)
 	}
-	t.Skipf("%v", err)
+	tb.Skipf("gpu unavailable: %v", err)
 }
 
-func openTestContextWithQuota(t testing.TB, quota *AbandonedQuota) *Context {
-	t.Helper()
-	runtime.LockOSThread()
-	t.Cleanup(runtime.UnlockOSThread)
+func loadWGPU(tb testing.TB) *wgpunative.Library {
+	tb.Helper()
 	lib, err := wgpunative.Load()
 	if errors.Is(err, wgpunative.ErrLibraryNotFound) {
-		skipOrRequireGPU(t, fmt.Errorf("wgpu-native unavailable (run scripts/fetch-wgpu.sh): %w", err))
+		skipOrRequireGPU(tb, fmt.Errorf("wgpu-native unavailable (run scripts/fetch-wgpu.sh): %w", err))
 	}
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
-	device, err := wgpunative.Open(lib, nil)
+	return lib
+}
+
+func openWGPU(tb testing.TB, target ...*platform.SurfaceTarget) *wgpunative.Device {
+	tb.Helper()
+	if len(target) > 1 {
+		tb.Fatalf("openWGPU: got %d targets, want at most 1", len(target))
+	}
+	lib := loadWGPU(tb)
+	var tgt *platform.SurfaceTarget
+	if len(target) == 1 {
+		tgt = target[0]
+	}
+	device, err := wgpunative.Open(lib, tgt)
 	if errors.Is(err, webgpu.ErrNoAdapter) {
-		skipOrRequireGPU(t, fmt.Errorf("no GPU adapter: %w", err))
+		skipOrRequireGPU(tb, fmt.Errorf("no GPU adapter: %w", err))
 	}
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
+	return device
+}
+
+type gpuFakeTBStop struct{}
+
+type gpuFakeTB struct {
+	testing.TB
+	skipped bool
+	fataled bool
+	msg     string
+}
+
+func (f *gpuFakeTB) Helper() {}
+func (f *gpuFakeTB) Skipf(format string, args ...any) {
+	f.skipped = true
+	f.msg = fmt.Sprintf(format, args...)
+	panic(gpuFakeTBStop{})
+}
+func (f *gpuFakeTB) Fatalf(format string, args ...any) {
+	f.fataled = true
+	f.msg = fmt.Sprintf(format, args...)
+	panic(gpuFakeTBStop{})
+}
+
+func TestSkipOrRequireGPU(t *testing.T) {
+	call := func(tb testing.TB, err error) {
+		tb.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatal("skipOrRequireGPU did not terminate test")
+			}
+			if _, ok := r.(gpuFakeTBStop); !ok {
+				panic(r)
+			}
+		}()
+		skipOrRequireGPU(tb, err)
+	}
+
+	t.Setenv("AMBI_REQUIRE_GPU", "")
+	tb := &gpuFakeTB{}
+	call(tb, errors.New("missing adapter"))
+	if !tb.skipped || tb.fataled || tb.msg != "gpu unavailable: missing adapter" {
+		t.Fatalf("unset: skipped=%v fataled=%v msg=%q", tb.skipped, tb.fataled, tb.msg)
+	}
+
+	t.Setenv("AMBI_REQUIRE_GPU", "1")
+	tb = &gpuFakeTB{}
+	call(tb, errors.New("missing adapter"))
+	if tb.skipped || !tb.fataled || tb.msg != "AMBI_REQUIRE_GPU=1, but gpu unavailable: missing adapter" {
+		t.Fatalf("required: skipped=%v fataled=%v msg=%q", tb.skipped, tb.fataled, tb.msg)
+	}
+}
+
+func openTestContextWithQuota(tb testing.TB, quota *AbandonedQuota) *Context {
+	tb.Helper()
+	runtime.LockOSThread()
+	tb.Cleanup(runtime.UnlockOSThread)
+	device := openWGPU(tb)
 	c, err := NewContextWithQuota(device, quota)
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
-	t.Cleanup(c.Close)
-	t.Logf("adapter %q backend %d software %v", c.Adapter().Name, c.Adapter().Backend, c.Adapter().Software)
+	tb.Cleanup(c.Close)
+	tb.Logf("adapter %q backend %d software %v", c.Adapter().Name, c.Adapter().Backend, c.Adapter().Software)
 	return c
 }
 

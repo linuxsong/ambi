@@ -33,11 +33,6 @@ func finite32(v float32) bool {
 	return finite64(float64(v))
 }
 
-func rectHasNaN(r [4]float32) bool {
-	return math.IsNaN(float64(r[0])) || math.IsNaN(float64(r[1])) ||
-		math.IsNaN(float64(r[2])) || math.IsNaN(float64(r[3]))
-}
-
 func rectAllFinite(r scene.Rect) bool {
 	return finite32(r.X) && finite32(r.Y) && finite32(r.W) && finite32(r.H)
 }
@@ -139,11 +134,12 @@ func clampSpan(minV, maxV float64, lo, hi int) (int, int, bool) {
 
 // clampWholeOrigin converts a finite whole-pixel coordinate to int safely
 // against float-to-int overflow on any architecture.
-func clampWholeOrigin(v float64, minBound, maxBound int) (int, bool) {
+func clampWholeOrigin(v float64) (int, bool) {
 	if !finite64(v) {
 		return 0, false
 	}
-	if v < float64(minBound) || v > float64(maxBound) {
+	const lim = float64(maxRenderDim * 2)
+	if v < -lim || v > lim {
 		return 0, false
 	}
 	return int(v), true

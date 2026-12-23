@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"maps"
 	"slices"
 
 	"github.com/linuxsong/ambi/internal/scene"
@@ -321,9 +322,7 @@ func trimLRUCache[K comparable, V any](
 	}
 	if needsRebuild {
 		rebuilt := make(map[K]V, len(m))
-		for k, v := range m {
-			rebuilt[k] = v
-		}
+		maps.Copy(rebuilt, m)
 		m = rebuilt
 	}
 	return m, totalBytes, len(m)

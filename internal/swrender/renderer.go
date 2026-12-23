@@ -56,6 +56,9 @@ const (
 	itemGlyph
 	itemMask
 	itemGradMask
+	itemShadow
+	itemImage
+	itemLayer
 )
 
 type bandRef struct {
@@ -63,13 +66,32 @@ type bandRef struct {
 	index uint32
 }
 
+type layerContext struct {
+	isMain   bool
+	layerIdx int
+	plan     layerPlan
+	buf      *image.RGBA
+	pixels   int64
+	dx, dy   float32
+	scissor  intRect
+	maskHead int32
+	refs     []bandRef
+	hasDrawn bool
+}
+
 type framePlan struct {
-	clips          []compiledClipMask
-	quads          []compiledQuad
-	coverages      []compiledCoverage
-	gradMasks      []compiledGradMask
-	frameLoadBytes int64
-	bandItemCount  int
+	clips             []compiledClipMask
+	quads             []compiledQuad
+	coverages         []compiledCoverage
+	gradMasks         []compiledGradMask
+	shadows           []compiledShadow
+	images            []compiledImage
+	layers            []compiledLayer
+	topLayers         []*image.RGBA
+	openStack         []*layerContext
+	activeLayerPixels int64
+	frameLoadBytes    int64
+	bandItemCount     int
 }
 
 type bandScratch struct {
@@ -104,7 +126,7 @@ func New() *Renderer {
 }
 
 func initErfLUT(lut *[erfLUTSize]float32) {
-	const maxArg = 4.0
+	const maxArg = erfLUTMaxArg
 	for i := range erfLUTSize {
 		x := maxArg * float64(i) / float64(erfLUTSize-1)
 		lut[i] = float32(math.Erf(x))
@@ -138,17 +160,33 @@ func (r *Renderer) RenderImage(sc *scene.Scene, raster scene.GlyphRasterizer) (*
 	}
 	r.frame++
 	fp := &framePlan{}
-	defer r.trimCaches()
+	defer r.cleanupFrame(fp)
 
 	w, h := sc.Width, sc.Height
 	bandCount := (h + bandHeight - 1) / bandHeight
 	r.resetBandBuckets(bandCount)
-	if err := r.prepareMainPass(fp, sc, raster, w, h, bandCount); err != nil {
+	if err := r.prepareScene(fp, sc, raster, w, h, bandCount); err != nil {
 		return nil, err
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	r.renderBands(dst, sc.Clear, fp, r.bandBuckets[:bandCount])
+	r.renderBands(dst, sc.Clear, true, fp, r.bandBuckets[:bandCount])
 	return dst, nil
+}
+
+func (r *Renderer) cleanupFrame(fp *framePlan) {
+	for _, lc := range fp.openStack {
+		if lc != nil && lc.buf != nil {
+			r.releaseLayer(lc.buf)
+			fp.activeLayerPixels -= lc.pixels
+			lc.buf = nil
+		}
+	}
+	for _, buf := range fp.topLayers {
+		r.releaseLayer(buf)
+	}
+	fp.openStack = nil
+	fp.topLayers = nil
+	r.trimCaches()
 }
 
 func validateScene(sc *scene.Scene, raster scene.GlyphRasterizer) error {
@@ -310,14 +348,8 @@ func (r *Renderer) addBandItem(fp *framePlan, buckets [][]bandRef, ref bandRef, 
 	if rect.empty() {
 		return nil
 	}
-	b0 := rect.y0 / bandHeight
-	b1 := (rect.y1 - 1) / bandHeight
-	if b0 < 0 {
-		b0 = 0
-	}
-	if b1 >= len(buckets) {
-		b1 = len(buckets) - 1
-	}
+	b0 := max(rect.y0/bandHeight, 0)
+	b1 := min((rect.y1-1)/bandHeight, len(buckets)-1)
 	for b := b0; b <= b1; b++ {
 		if fp.bandItemCount >= r.maxFrameBandItems {
 			return fmt.Errorf("swrender: frame band items exceed limit %d", r.maxFrameBandItems)
@@ -328,56 +360,246 @@ func (r *Renderer) addBandItem(fp *framePlan, buckets [][]bandRef, ref bandRef, 
 	return nil
 }
 
-func (r *Renderer) prepareMainPass(fp *framePlan, sc *scene.Scene, raster scene.GlyphRasterizer, w, h, bandCount int) error {
-	bucketizer, _ := raster.(scene.GlyphToneBucketizer)
-	scissor := intRect{x0: 0, y0: 0, x1: w, y1: h}
-	clipHead := int32(-1)
-	buckets := r.bandBuckets[:bandCount]
-	for _, cmd := range sc.Cmds {
-		switch cmd.Kind {
-		case scene.CmdClip:
-			cl := sc.Clips[cmd.Start]
-			scissor = computeScissor(cl.Rect, w, h)
-			clipHead = r.compileClipChain(fp, sc, cl.MaskIndex, 0, 0)
-		case scene.CmdQuads:
-			if err := r.enqueueQuads(fp, buckets, sc, cmd, 0, 0, scissor, clipHead); err != nil {
-				return err
-			}
-		case scene.CmdGlyphs:
-			if err := r.enqueueGlyphs(fp, buckets, sc, cmd, raster, bucketizer, 0, 0, scissor, clipHead); err != nil {
-				return err
-			}
-		case scene.CmdMasks:
-			if err := r.enqueueMasks(fp, buckets, sc, cmd, 0, 0, scissor, clipHead); err != nil {
-				return err
-			}
-		case scene.CmdGradMasks:
-			if err := r.enqueueGradMasks(fp, buckets, sc, cmd, 0, 0, scissor, clipHead); err != nil {
-				return err
-			}
-		}
+func (r *Renderer) emitTargetRef(fp *framePlan, target *layerContext, buckets [][]bandRef, ref bandRef, rect intRect) error {
+	if rect.empty() {
+		return nil
 	}
+	if target.isMain {
+		return r.addBandItem(fp, buckets, ref, rect)
+	}
+	if fp.bandItemCount >= r.maxFrameBandItems {
+		return fmt.Errorf("swrender: frame band items exceed limit %d", r.maxFrameBandItems)
+	}
+	target.refs = append(target.refs, ref)
+	fp.bandItemCount++
 	return nil
 }
 
-func (r *Renderer) enqueueQuads(fp *framePlan, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd, dx, dy float32, scissor intRect, clipHead int32) error {
-	for i := cmd.Start; i < cmd.End; i++ {
-		cq, rect, ok := compileQuad(sc, i, dx, dy, scissor, clipHead, fp.clips)
-		if !ok {
+func (r *Renderer) prepareScene(fp *framePlan, sc *scene.Scene, raster scene.GlyphRasterizer, w, h, bandCount int) error {
+	bucketizer, _ := raster.(scene.GlyphToneBucketizer)
+	main := &layerContext{
+		isMain:   true,
+		layerIdx: -1,
+		scissor:  intRect{x0: 0, y0: 0, x1: w, y1: h},
+		maskHead: -1,
+	}
+	fp.openStack = []*layerContext{main}
+	buckets := r.bandBuckets[:bandCount]
+	hidden := 0
+	for _, cmd := range sc.Cmds {
+		if hidden > 0 {
+			switch cmd.Kind {
+			case scene.CmdLayer:
+				hidden++
+			case scene.CmdLayerEnd:
+				hidden--
+			default:
+			}
 			continue
 		}
-		idx := uint32(len(fp.quads))
-		fp.quads = append(fp.quads, cq)
-		if err := r.addBandItem(fp, buckets, bandRef{kind: itemQuad, index: idx}, rect); err != nil {
+		if cmd.Kind == scene.CmdLayer {
+			entered, err := r.enterLayer(fp, sc, cmd.Start)
+			if err != nil {
+				return err
+			}
+			if !entered {
+				hidden = 1
+			}
+			continue
+		}
+		if cmd.Kind == scene.CmdLayerEnd {
+			if err := r.leaveLayer(fp, sc, buckets); err != nil {
+				return err
+			}
+			continue
+		}
+		top := fp.openStack[len(fp.openStack)-1]
+		if err := r.prepareTargetCmd(fp, top, buckets, sc, cmd, raster, bucketizer); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *Renderer) enqueueGlyphs(fp *framePlan, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd, raster scene.GlyphRasterizer, bucketizer scene.GlyphToneBucketizer, dx, dy float32, scissor intRect, clipHead int32) error {
+func (r *Renderer) prepareTargetCmd(fp *framePlan, top *layerContext, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd, raster scene.GlyphRasterizer, bucketizer scene.GlyphToneBucketizer) error {
+	switch cmd.Kind {
+	case scene.CmdClip:
+		cl := sc.Clips[cmd.Start]
+		if top.isMain {
+			top.scissor = computeScissor(cl.Rect, sc.Width, sc.Height)
+		} else {
+			shifted := scene.Rect{X: cl.Rect.X + top.dx, Y: cl.Rect.Y + top.dy, W: cl.Rect.W, H: cl.Rect.H}
+			bounds := intRect{x0: top.plan.pad, y0: top.plan.pad, x1: top.plan.pad + top.plan.w, y1: top.plan.pad + top.plan.h}
+			top.scissor = computeScissor(shifted, top.buf.Rect.Dx(), top.buf.Rect.Dy()).intersect(bounds)
+		}
+		top.maskHead = r.compileClipChain(fp, sc, cl.MaskIndex, top.dx, top.dy)
+		return nil
+	case scene.CmdQuads:
+		return r.enqueueQuads(fp, top, buckets, sc, cmd)
+	case scene.CmdGlyphs:
+		return r.enqueueGlyphs(fp, top, buckets, sc, cmd, raster, bucketizer)
+	case scene.CmdMasks:
+		return r.enqueueMasks(fp, top, buckets, sc, cmd)
+	case scene.CmdGradMasks:
+		return r.enqueueGradMasks(fp, top, buckets, sc, cmd)
+	case scene.CmdShadows:
+		return r.enqueueShadows(fp, top, buckets, sc, cmd)
+	case scene.CmdImages:
+		return r.enqueueImages(fp, top, buckets, sc, cmd)
+	case scene.CmdLayer, scene.CmdLayerEnd:
+		// Handled by prepareScene before dispatching target commands.
+		return nil
+	}
+	return nil
+}
+
+func sceneLayerTransform(sc *scene.Scene, idx int) *scene.LayerTransform {
+	if k := sc.Layers[idx].TransformPlusOne; k != 0 {
+		return &sc.LayerTransforms[k-1]
+	}
+	return nil
+}
+
+func (r *Renderer) enterLayer(fp *framePlan, sc *scene.Scene, layerIdx int) (bool, error) {
+	pl, ok := layerRegion(&sc.Layers[layerIdx], sceneLayerTransform(sc, layerIdx))
+	if !ok {
+		return false, nil
+	}
+	// openStack includes the main target at index 0.
+	if len(fp.openStack)-1 >= r.maxLayerDepth {
+		return false, fmt.Errorf("swrender: layer nesting depth exceeds limit %d", r.maxLayerDepth)
+	}
+	bufW := pl.w + 2*pl.pad
+	bufH := pl.h + 2*pl.pad
+	pixels := int64(bufW) * int64(bufH)
+	if fp.activeLayerPixels > r.maxFrameLayerPixels-pixels {
+		return false, fmt.Errorf("swrender: active layer pixels exceed limit %d", r.maxFrameLayerPixels)
+	}
+	buf := r.acquireLayer(bufW, bufH)
+	fp.activeLayerPixels += pixels
+	lc := &layerContext{
+		layerIdx: layerIdx,
+		plan:     pl,
+		buf:      buf,
+		pixels:   pixels,
+		dx:       float32(pl.pad - pl.x),
+		dy:       float32(pl.pad - pl.y),
+		scissor:  intRect{x0: pl.pad, y0: pl.pad, x1: pl.pad + pl.w, y1: pl.pad + pl.h},
+		maskHead: -1,
+	}
+	fp.openStack = append(fp.openStack, lc)
+	return true, nil
+}
+
+func (r *Renderer) leaveLayer(fp *framePlan, sc *scene.Scene, buckets [][]bandRef) error {
+	child := fp.openStack[len(fp.openStack)-1]
+	fp.openStack = fp.openStack[:len(fp.openStack)-1]
+	parent := fp.openStack[len(fp.openStack)-1]
+
+	// Rasterize child layer contents into child.buf before compositing.
+	r.flushLayerRefs(child, fp, true)
+
+	buf := child.buf
+	child.buf = nil
+	cl, rect, shown := compileLayerComposite(
+		&sc.Layers[child.layerIdx],
+		sceneLayerTransform(sc, child.layerIdx),
+		child.plan,
+		buf,
+		parent.dx, parent.dy,
+		parent.scissor, parent.maskHead,
+		fp.clips,
+	)
+	if !shown || !child.hasDrawn {
+		r.releaseLayer(buf)
+		fp.activeLayerPixels -= child.pixels
+		return nil
+	}
+	if !parent.isMain {
+		// Depth >= 2: flush pending parent draws, composite child, return buffer immediately.
+		r.flushLayerRefs(parent, fp, false)
+		rasterLayerComposite(parent.buf, &cl, fp.clips, 0, parent.buf.Rect.Dy())
+		parent.hasDrawn = true
+		r.releaseLayer(buf)
+		fp.activeLayerPixels -= child.pixels
+		return nil
+	}
+	// Depth == 1: retain buffer until main pass workers finish, then release via cleanupFrame.
+	idx := uint32(len(fp.layers))
+	fp.layers = append(fp.layers, cl)
+	fp.topLayers = append(fp.topLayers, buf)
+	return r.addBandItem(fp, buckets, bandRef{kind: itemLayer, index: idx}, rect)
+}
+
+func (r *Renderer) flushLayerRefs(lc *layerContext, fp *framePlan, allowParallel bool) {
+	if len(lc.refs) == 0 {
+		return
+	}
+	lc.hasDrawn = true
+	w, h := lc.buf.Rect.Dx(), lc.buf.Rect.Dy()
+	bandCount := (h + bandHeight - 1) / bandHeight
+	procs := runtime.GOMAXPROCS(0)
+	if allowParallel && w*h >= parallelMinPixels && procs > 1 && runtime.GOOS != "js" && bandCount > 1 {
+		localBuckets := make([][]bandRef, bandCount)
+		for _, ref := range lc.refs {
+			rect := refRect(fp, ref)
+			if rect.empty() {
+				continue
+			}
+			b0 := max(rect.y0/bandHeight, 0)
+			b1 := min((rect.y1-1)/bandHeight, bandCount-1)
+			for b := b0; b <= b1; b++ {
+				localBuckets[b] = append(localBuckets[b], ref)
+			}
+		}
+		lc.refs = lc.refs[:0]
+		r.renderBands(lc.buf, scene.Color{}, false, fp, localBuckets)
+		return
+	}
+	var ws bandScratch
+	for _, ref := range lc.refs {
+		r.rasterRef(lc.buf, fp, ref, 0, h, &ws)
+	}
+	lc.refs = lc.refs[:0]
+}
+
+func refRect(fp *framePlan, ref bandRef) intRect {
+	switch ref.kind {
+	case itemQuad:
+		return fp.quads[ref.index].scissor
+	case itemGlyph, itemMask:
+		return fp.coverages[ref.index].scissor
+	case itemGradMask:
+		return fp.gradMasks[ref.index].scissor
+	case itemShadow:
+		return fp.shadows[ref.index].scissor
+	case itemImage:
+		return fp.images[ref.index].scissor
+	case itemLayer:
+		return fp.layers[ref.index].scissor
+	default:
+		return intRect{}
+	}
+}
+
+func (r *Renderer) enqueueQuads(fp *framePlan, top *layerContext, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd) error {
 	for i := cmd.Start; i < cmd.End; i++ {
-		cg, rect, ok, err := compileGlyph(r, fp, &sc.Glyphs[i], raster, bucketizer, dx, dy, scissor, clipHead, fp.clips)
+		cq, rect, ok := compileQuad(sc, i, top.dx, top.dy, top.scissor, top.maskHead, fp.clips)
+		if !ok {
+			continue
+		}
+		idx := uint32(len(fp.quads))
+		fp.quads = append(fp.quads, cq)
+		if err := r.emitTargetRef(fp, top, buckets, bandRef{kind: itemQuad, index: idx}, rect); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Renderer) enqueueGlyphs(fp *framePlan, top *layerContext, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd, raster scene.GlyphRasterizer, bucketizer scene.GlyphToneBucketizer) error {
+	for i := cmd.Start; i < cmd.End; i++ {
+		cg, rect, ok, err := compileGlyph(r, fp, &sc.Glyphs[i], raster, bucketizer, top.dx, top.dy, top.scissor, top.maskHead, fp.clips)
 		if err != nil {
 			return err
 		}
@@ -386,16 +608,16 @@ func (r *Renderer) enqueueGlyphs(fp *framePlan, buckets [][]bandRef, sc *scene.S
 		}
 		idx := uint32(len(fp.coverages))
 		fp.coverages = append(fp.coverages, cg)
-		if err := r.addBandItem(fp, buckets, bandRef{kind: itemGlyph, index: idx}, rect); err != nil {
+		if err := r.emitTargetRef(fp, top, buckets, bandRef{kind: itemGlyph, index: idx}, rect); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *Renderer) enqueueMasks(fp *framePlan, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd, dx, dy float32, scissor intRect, clipHead int32) error {
+func (r *Renderer) enqueueMasks(fp *framePlan, top *layerContext, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd) error {
 	for i := cmd.Start; i < cmd.End; i++ {
-		cm, rect, ok, err := compileMask(r, fp, &sc.Masks[i], dx, dy, scissor, clipHead, fp.clips)
+		cm, rect, ok, err := compileMask(r, fp, &sc.Masks[i], top.dx, top.dy, top.scissor, top.maskHead, fp.clips)
 		if err != nil {
 			return err
 		}
@@ -404,16 +626,16 @@ func (r *Renderer) enqueueMasks(fp *framePlan, buckets [][]bandRef, sc *scene.Sc
 		}
 		idx := uint32(len(fp.coverages))
 		fp.coverages = append(fp.coverages, cm)
-		if err := r.addBandItem(fp, buckets, bandRef{kind: itemMask, index: idx}, rect); err != nil {
+		if err := r.emitTargetRef(fp, top, buckets, bandRef{kind: itemMask, index: idx}, rect); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *Renderer) enqueueGradMasks(fp *framePlan, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd, dx, dy float32, scissor intRect, clipHead int32) error {
+func (r *Renderer) enqueueGradMasks(fp *framePlan, top *layerContext, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd) error {
 	for i := cmd.Start; i < cmd.End; i++ {
-		gm, rect, ok, err := compileGradMask(r, fp, &sc.GradMasks[i], dx, dy, scissor, clipHead, fp.clips)
+		gm, rect, ok, err := compileGradMask(r, fp, &sc.GradMasks[i], top.dx, top.dy, top.scissor, top.maskHead, fp.clips)
 		if err != nil {
 			return err
 		}
@@ -422,14 +644,47 @@ func (r *Renderer) enqueueGradMasks(fp *framePlan, buckets [][]bandRef, sc *scen
 		}
 		idx := uint32(len(fp.gradMasks))
 		fp.gradMasks = append(fp.gradMasks, gm)
-		if err := r.addBandItem(fp, buckets, bandRef{kind: itemGradMask, index: idx}, rect); err != nil {
+		if err := r.emitTargetRef(fp, top, buckets, bandRef{kind: itemGradMask, index: idx}, rect); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *Renderer) renderBands(dst *image.RGBA, clearColor scene.Color, fp *framePlan, buckets [][]bandRef) {
+func (r *Renderer) enqueueShadows(fp *framePlan, top *layerContext, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd) error {
+	for i := cmd.Start; i < cmd.End; i++ {
+		cs, rect, ok := compileShadow(&sc.Shadows[i], top.dx, top.dy, top.scissor, top.maskHead, fp.clips)
+		if !ok {
+			continue
+		}
+		idx := uint32(len(fp.shadows))
+		fp.shadows = append(fp.shadows, cs)
+		if err := r.emitTargetRef(fp, top, buckets, bandRef{kind: itemShadow, index: idx}, rect); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Renderer) enqueueImages(fp *framePlan, top *layerContext, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd) error {
+	for i := cmd.Start; i < cmd.End; i++ {
+		ci, rect, ok, err := compileImage(r, fp, &sc.Images[i], top.dx, top.dy, top.scissor, top.maskHead, fp.clips)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		idx := uint32(len(fp.images))
+		fp.images = append(fp.images, ci)
+		if err := r.emitTargetRef(fp, top, buckets, bandRef{kind: itemImage, index: idx}, rect); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Renderer) renderBands(dst *image.RGBA, clearColor scene.Color, doClear bool, fp *framePlan, buckets [][]bandRef) {
 	w, h := dst.Rect.Dx(), dst.Rect.Dy()
 	cr, cg, cb, ca := straightToPM8(clearColor)
 	bandCount := len(buckets)
@@ -437,7 +692,7 @@ func (r *Renderer) renderBands(dst *image.RGBA, clearColor scene.Color, fp *fram
 	if w*h < parallelMinPixels || procs <= 1 || runtime.GOOS == "js" || bandCount <= 1 {
 		var ws bandScratch
 		for b := range bandCount {
-			r.rasterBand(dst, b, h, cr, cg, cb, ca, fp, buckets[b], &ws)
+			r.rasterBand(dst, b, h, cr, cg, cb, ca, doClear, fp, buckets[b], &ws)
 		}
 		return
 	}
@@ -454,25 +709,37 @@ func (r *Renderer) renderBands(dst *image.RGBA, clearColor scene.Color, fp *fram
 				if b >= bandCount {
 					return
 				}
-				r.rasterBand(dst, b, h, cr, cg, cb, ca, fp, buckets[b], &ws)
+				r.rasterBand(dst, b, h, cr, cg, cb, ca, doClear, fp, buckets[b], &ws)
 			}
 		}()
 	}
 	wg.Wait()
 }
 
-func (r *Renderer) rasterBand(dst *image.RGBA, band, h int, cr, cg, cb, ca uint8, fp *framePlan, refs []bandRef, _ *bandScratch) {
+func (r *Renderer) rasterBand(dst *image.RGBA, band, h int, cr, cg, cb, ca uint8, doClear bool, fp *framePlan, refs []bandRef, ws *bandScratch) {
 	y0 := band * bandHeight
 	y1 := min(y0+bandHeight, h)
-	fillBandClear(dst, y0, y1, cr, cg, cb, ca)
+	if doClear {
+		fillBandClear(dst, y0, y1, cr, cg, cb, ca)
+	}
 	for _, ref := range refs {
-		switch ref.kind {
-		case itemQuad:
-			rasterQuad(dst, &fp.quads[ref.index], fp.clips, y0, y1)
-		case itemGlyph, itemMask:
-			rasterCoverage(dst, &fp.coverages[ref.index], fp.clips, y0, y1)
-		case itemGradMask:
-			rasterGradMask(dst, &fp.gradMasks[ref.index], fp.clips, y0, y1)
-		}
+		r.rasterRef(dst, fp, ref, y0, y1, ws)
+	}
+}
+
+func (r *Renderer) rasterRef(dst *image.RGBA, fp *framePlan, ref bandRef, y0, y1 int, ws *bandScratch) {
+	switch ref.kind {
+	case itemQuad:
+		rasterQuad(dst, &fp.quads[ref.index], fp.clips, y0, y1)
+	case itemGlyph, itemMask:
+		rasterCoverage(dst, &fp.coverages[ref.index], fp.clips, y0, y1)
+	case itemGradMask:
+		rasterGradMask(dst, &fp.gradMasks[ref.index], fp.clips, y0, y1)
+	case itemShadow:
+		rasterShadow(dst, &r.erfLUT, &fp.shadows[ref.index], fp.clips, y0, y1, ws)
+	case itemImage:
+		rasterImage(dst, &fp.images[ref.index], fp.clips, y0, y1)
+	case itemLayer:
+		rasterLayerComposite(dst, &fp.layers[ref.index], fp.clips, y0, y1)
 	}
 }

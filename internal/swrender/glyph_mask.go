@@ -74,8 +74,8 @@ func compileGlyph(
 	}
 	fx := float64(whole) + float64(dx) + float64(e.offsetX)
 	fy := math.Floor(float64(g.Y)+0.5) + float64(dy) + float64(e.offsetY)
-	ix, okX := clampWholeOrigin(fx, -maxRenderDim*2, maxRenderDim*2)
-	iy, okY := clampWholeOrigin(fy, -maxRenderDim*2, maxRenderDim*2)
+	ix, okX := clampWholeOrigin(fx)
+	iy, okY := clampWholeOrigin(fy)
 	if !okX || !okY {
 		return compiledCoverage{}, intRect{}, false, nil
 	}
@@ -113,8 +113,8 @@ func compileMask(
 	}
 	fx := math.Floor(float64(m.X)+0.5) + float64(dx)
 	fy := math.Floor(float64(m.Y)+0.5) + float64(dy)
-	ix, okX := clampWholeOrigin(fx, -maxRenderDim*2, maxRenderDim*2)
-	iy, okY := clampWholeOrigin(fy, -maxRenderDim*2, maxRenderDim*2)
+	ix, okX := clampWholeOrigin(fx)
+	iy, okY := clampWholeOrigin(fy)
 	if !okX || !okY {
 		return compiledCoverage{}, intRect{}, false, nil
 	}
@@ -159,8 +159,8 @@ func compileGradMask(
 	}
 	fx := math.Floor(float64(m.X)+0.5) + float64(dx)
 	fy := math.Floor(float64(m.Y)+0.5) + float64(dy)
-	ix, okX := clampWholeOrigin(fx, -maxRenderDim*2, maxRenderDim*2)
-	iy, okY := clampWholeOrigin(fy, -maxRenderDim*2, maxRenderDim*2)
+	ix, okX := clampWholeOrigin(fx)
+	iy, okY := clampWholeOrigin(fy)
 	if !okX || !okY {
 		return compiledGradMask{}, intRect{}, false, nil
 	}

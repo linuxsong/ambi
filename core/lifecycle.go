@@ -17,11 +17,17 @@ const framePhaseDirtyMask = dirtyReconcile | subDirtyReconcile |
 	dirtySummary | subDirtySummary
 
 type lifecycleHub struct {
-	unmountSlots   []*componentSlot
-	discardSlots   []*componentSlot
-	pendingOnError []pendingBoundaryError
-	pendingMount   []NodeID
-	postEvents     []func()
+	unmountSlots       []*componentSlot
+	discardSlots       []*componentSlot
+	pendingOnError     []pendingBoundaryError
+	pendingMount       []NodeID
+	postEvents         []func()
+	postHead           int
+	drainingPostEvents bool
+}
+
+func (l *lifecycleHub) hasPostEvents() bool {
+	return l != nil && l.postHead < len(l.postEvents)
 }
 
 func (p *framePipeline) enqueueBoundaryError(fn func(error), err error) {
@@ -40,7 +46,7 @@ func (p *framePipeline) hasPendingLifecycleWork() bool {
 		len(l.discardSlots) > 0 ||
 		len(l.pendingOnError) > 0 ||
 		len(l.pendingMount) > 0 ||
-		len(l.postEvents) > 0
+		l.hasPostEvents()
 }
 
 func (p *framePipeline) prepareFrameRecoveryState() {
@@ -91,6 +97,9 @@ func (p *framePipeline) recoverBoundarySingle(bn *RenderNode, err error, baseThe
 	b := bn.boundaryCold()
 	if b == nil {
 		return err
+	}
+	if !p.verifyOnly && p.win != nil {
+		p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
 	}
 	p.stageSubtreeUnmount(bn.children)
 	bn.children = nil
@@ -209,18 +218,19 @@ func (p *framePipeline) runIdleOracleCheck() {
 }
 
 func (p *framePipeline) runFrame() {
-	p.checkWritablePhase("runFrame")
 	if p == nil || p.tree == nil {
 		return
 	}
+	checkFrameStartAllowed(p.tree.app, p, "runFrame")
 	p.prepareFrameRecoveryState()
 	app := p.tree.app
 	needFrame := p.hasFrameWork()
-	hasPostEvents := len(p.lifecycle.postEvents) > 0
+	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
+	hasDrainablePostEvents := canDrainPost && p.lifecycle.hasPostEvents()
 	if needFrame && !p.manualClock {
 		p.now = time.Now()
 	}
-	if !needFrame && !hasPostEvents {
+	if !needFrame && !hasDrainablePostEvents {
 		if p.shouldVerifyIncremental() {
 			p.runIdleOracleCheck()
 		}
@@ -242,8 +252,16 @@ func (p *framePipeline) runFrame() {
 }
 
 func (p *framePipeline) executeFramePipeline(app *App) {
-	baseCx := p.tree.baseCx()
-	baseCx.now = p.now
+	p.producingFrame = true
+	defer func() {
+		p.producingFrame = false
+		if p.win != nil {
+			p.win.input.clearPreFrameSnapshots()
+		}
+	}()
+	var baseCx *Cx
+	th := app.Theme()
+	dir := p.tree.effectiveLayoutDir()
 	layoutsBefore := p.counters.Layouts
 	vpChanged := p.viewportChanged()
 	scale := normalizeScale(p.viewScale)
@@ -260,6 +278,11 @@ func (p *framePipeline) executeFramePipeline(app *App) {
 
 	root := p.tree.rootNode()
 	if p.tree.rootSub.needsRun(app) || (root != nil && root.dirty&(dirtyReconcile|subDirtyReconcile) != 0) {
+		if !p.verifyOnly && p.win != nil {
+			p.win.input.ensurePreFrameSnapshots(p.tree, p.now, false)
+		}
+		baseCx = p.tree.baseCx()
+		baseCx.now = p.now
 		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle)
 		p.appendLifecycleFromPhase1(st)
 		p.counters.Renders++
@@ -269,19 +292,22 @@ func (p *framePipeline) executeFramePipeline(app *App) {
 		if vpChanged {
 			p.render.visualStale = true
 		}
-		p.runStylePhase(root, baseCx.theme, baseCx.layoutDir, false)
+		p.runStylePhase(root, th, dir, false)
 		p.runLayoutPhase(root, p.viewWidth, p.viewHeight, scale, false)
 		viewport := Rect{Width: p.viewWidth, Height: p.viewHeight}
-		p.runSummaryPhase(root, baseCx.theme, viewport, false)
-		p.runPaintPhase(root, baseCx.theme, p.viewWidth, p.viewHeight, scale)
+		p.runSummaryPhase(root, th, viewport, false)
+		p.runPaintPhase(root, th, p.viewWidth, p.viewHeight, scale)
 	} else {
-		p.clearEmptyFrame(baseCx.theme, p.viewWidth, p.viewHeight, scale)
+		p.clearEmptyFrame(th, p.viewWidth, p.viewHeight, scale)
 	}
 	if p.tree.ids.dirty {
 		p.tree.ids.rebuild(root, p.tree.allowDuplicateIDs)
 	}
 	if verify {
 		p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, scale, preTree, oracle.tape)
+	}
+	if !p.verifyOnly && p.win != nil {
+		p.win.input.retireOnCommit(root)
 	}
 	p.commitAndDrain(root, baseCx, p.counters.Layouts != layoutsBefore)
 }
@@ -312,15 +338,20 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 	onErrors := p.lifecycle.pendingOnError
 	p.lifecycle.pendingOnError = nil
 
-	p.tree.arena.drainPendingFree(nil)
-
 	if root != nil && layoutsChanged {
 		commitPrevBounds(root)
 	}
+	p.tree.arena.drainPendingFree(nil)
+	p.producingFrame = false
 
-	hasDrainWork := len(discardSlots) > 0 || len(unmountSlots) > 0 || len(mount) > 0 || len(onErrors) > 0 || len(p.lifecycle.postEvents) > 0
+	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
+	hasDrainWork := len(discardSlots) > 0 || len(unmountSlots) > 0 || len(mount) > 0 || len(onErrors) > 0 || (canDrainPost && p.lifecycle.hasPostEvents())
 	if !hasDrainWork {
 		return
+	}
+	if len(mount) > 0 && baseCx == nil {
+		baseCx = p.tree.baseCx()
+		baseCx.now = p.now
 	}
 	p.tree.app.withPhase(phaseDraining, func() {
 		for _, slot := range discardSlots {
@@ -347,41 +378,44 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 				cb.fn(cb.err)
 			}
 		}
-		p.drainPostEvents()
+		if canDrainPost {
+			p.drainPostEvents()
+		}
 	})
 }
 
 func (p *framePipeline) drainPostEvents() {
-	if p == nil || len(p.lifecycle.postEvents) == 0 {
+	if p == nil || p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
 		return
 	}
-	q := p.lifecycle.postEvents
-	count := min(len(q), maxPostCommitEventsPerBatch)
-	batch := slices.Clone(q[:count])
-	rem := copy(q, q[count:])
-	clear(q[rem:])
-	p.lifecycle.postEvents = q[:rem]
-
-	idx := 0
+	l := &p.lifecycle
+	l.drainingPostEvents = true
 	completed := false
 	defer func() {
-		if completed || idx+1 >= len(batch) || (p.win != nil && p.win.closed) {
+		l.drainingPostEvents = false
+		if p.win != nil && p.win.closed {
+			l.postEvents = nil
+			l.postHead = 0
 			return
 		}
-		tail := batch[idx+1:]
-		merged := make([]func(), len(tail)+len(p.lifecycle.postEvents))
-		n := copy(merged, tail)
-		copy(merged[n:], p.lifecycle.postEvents)
-		p.lifecycle.postEvents = merged
+		if l.postHead > 0 {
+			rem := copy(l.postEvents, l.postEvents[l.postHead:])
+			clear(l.postEvents[rem:])
+			l.postEvents = l.postEvents[:rem]
+			l.postHead = 0
+		}
+		if completed && l.hasPostEvents() && p.win != nil && p.win.onNeedsFrame != nil {
+			p.win.onNeedsFrame()
+		}
 	}()
-
-	for idx = range batch {
+	for drained := 0; drained < maxPostCommitEventsPerBatch && l.postHead < len(l.postEvents); drained++ {
 		if p.win != nil && p.win.closed {
 			completed = true
 			return
 		}
-		fn := batch[idx]
-		batch[idx] = nil
+		fn := l.postEvents[l.postHead]
+		l.postEvents[l.postHead] = nil
+		l.postHead++
 		if fn != nil {
 			fn()
 		}

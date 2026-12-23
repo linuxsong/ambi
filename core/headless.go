@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
@@ -16,16 +17,77 @@ const (
 )
 
 var (
+	nextWindowID                    atomic.Uint64
 	errHeadlessClosed               = errors.New("core: headless window is closed")
 	errVerifyIncrementalPendingWork = errors.New("core: incremental verification requires a settled frame with no pending work")
 )
 
 // Window owns a retained node tree, four-stage frame pipeline, and exported scene.
 type Window struct {
-	app      *App
-	pipeline *framePipeline
-	fonts    *text.FontSystem
-	closed   bool
+	id           uint64
+	app          *App
+	pipeline     *framePipeline
+	fonts        *text.FontSystem
+	active       bool
+	hidden       bool
+	closed       bool
+	hideGen      uint64
+	onNeedsFrame func()
+	input        inputRouter
+}
+
+func (w *Window) flushPostEventsIfSafe() {
+	if w == nil || w.closed || w.pipeline == nil || w.app == nil {
+		return
+	}
+	p := w.pipeline
+	if p.producingFrame || w.input.dispatchDepth > 0 || p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
+		return
+	}
+	if w.app.isVerifyReadOnly() || !phaseAllowsImmediateFlush(w.app.effectivePhase()) {
+		return
+	}
+	w.app.withPhase(phaseDraining, p.drainPostEvents)
+}
+
+func (w *Window) hide() {
+	if w == nil || w.closed {
+		return
+	}
+	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.hide")
+	if w.hidden {
+		return
+	}
+	w.hidden = true
+	w.hideGen++
+	w.input.retireAll(deliveryNotify)
+	w.flushPostEventsIfSafe()
+}
+
+func (w *Window) show() {
+	if w == nil || w.closed {
+		return
+	}
+	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.show")
+	if !w.hidden {
+		return
+	}
+	w.hidden = false
+}
+
+func (w *Window) setActive(active bool) {
+	if w == nil || w.closed {
+		return
+	}
+	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.setActive")
+	if w.active == active {
+		return
+	}
+	w.active = active
+	if !active {
+		w.input.retireAll(deliveryNotify)
+		w.flushPostEventsIfSafe()
+	}
 }
 
 func (w *Window) drainAppWork() bool {
@@ -371,10 +433,14 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	}
 
 	win := &Window{
+		id:       nextWindowID.Add(1),
 		app:      app,
 		pipeline: pipe,
 		fonts:    fonts,
+		active:   true,
 	}
+	win.input.win = win
+	tree.win = win
 	pipe.win = win
 
 	hc := &headlessCore{
@@ -400,9 +466,12 @@ func (hc *headlessCore) Close() {
 	if hc == nil || hc.closed {
 		return
 	}
-	hc.closed = true
 	win := hc.win
 	app := hc.app
+	if win != nil && !win.closed {
+		checkWindowStateWriteAllowed(app, win.pipeline, "Window.Close")
+	}
+	hc.closed = true
 	if win == nil || win.closed {
 		if hc.ownsApp && app != nil {
 			app.closeApp()
@@ -410,6 +479,7 @@ func (hc *headlessCore) Close() {
 		return
 	}
 	win.closed = true
+	win.input.retireAll(deliverySilent)
 	defer func() {
 		if win.fonts != nil {
 			win.fonts.Close()
@@ -492,6 +562,7 @@ func (hc *headlessCore) Run(fn func(app any)) {
 	if hc.isClosed() {
 		return
 	}
+	checkFrameStartAllowed(hc.app, hc.win.pipeline, "Window.Run")
 	if fn != nil {
 		fn(hc.app)
 	}
@@ -509,6 +580,7 @@ func (hc *headlessCore) Resize(width, height, scale float32) {
 	if hc.isClosed() {
 		return
 	}
+	checkFrameStartAllowed(hc.app, hc.win.pipeline, "Window.Resize")
 	p := hc.win.pipeline
 	changed := updatePositiveDim(&p.viewWidth, width)
 	changed = updatePositiveDim(&p.viewHeight, height) || changed
@@ -589,6 +661,129 @@ func (hc *headlessCore) HitTest(x, y float32) (uint64, bool) {
 	return uint64(id), ok
 }
 
+func mapBridgePointerToCore(in corebridge.PointerInput) PointerEvent {
+	return PointerEvent{
+		Phase:       mapBridgePointerPhase(in.Phase),
+		Type:        mapBridgePointerType(in.Type),
+		Primary:     in.Primary,
+		Button:      mapBridgePointerButton(in.Button),
+		Buttons:     mapBridgePointerButtons(in.Buttons),
+		Eraser:      in.Eraser,
+		Modifiers:   mapBridgeModifiers(in.Modifiers),
+		PointerID:   PointerID(in.PointerID),
+		Clicks:      in.Clicks,
+		Position:    Point{X: in.PositionX, Y: in.PositionY},
+		Pressure:    in.Pressure,
+		TiltX:       in.TiltX,
+		TiltY:       in.TiltY,
+		Twist:       in.Twist,
+		ContactSize: Size{Width: in.ContactW, Height: in.ContactH},
+	}
+}
+
+func mapBridgePointerPhase(p uint8) PointerPhase {
+	switch p {
+	case corebridge.PointerPhaseMove:
+		return PointerMove
+	case corebridge.PointerPhaseDown:
+		return PointerDown
+	case corebridge.PointerPhaseUp:
+		return PointerUp
+	case corebridge.PointerPhaseEnter:
+		return PointerEnter
+	case corebridge.PointerPhaseLeave:
+		return PointerLeave
+	case corebridge.PointerPhaseCancel:
+		return PointerCancel
+	default:
+		return 0
+	}
+}
+
+func mapBridgePointerType(t uint8) PointerType {
+	switch t {
+	case corebridge.PointerTypeMouse:
+		return PointerMouse
+	case corebridge.PointerTypeTouch:
+		return PointerTouch
+	case corebridge.PointerTypePen:
+		return PointerPen
+	default:
+		// core.PointerMouse is 0, so map unknown bridge values to an out-of-range sentinel.
+		return PointerType(0xFF)
+	}
+}
+
+func mapBridgePointerButton(b uint8) PointerButton {
+	switch b {
+	case corebridge.PointerButtonNone:
+		return PointerButtonNone
+	case corebridge.PointerButtonPrimary:
+		return PointerButtonPrimary
+	case corebridge.PointerButtonSecondary:
+		return PointerButtonSecondary
+	case corebridge.PointerButtonMiddle:
+		return PointerButtonMiddle
+	case corebridge.PointerButtonBack:
+		return PointerButtonBack
+	case corebridge.PointerButtonForward:
+		return PointerButtonForward
+	default:
+		return PointerButton(0xFF)
+	}
+}
+
+func mapBridgePointerButtons(mask uint8) PointerButtons {
+	var out PointerButtons
+	if mask&corebridge.PointerButtonsPrimary != 0 {
+		out |= PointerButtonsPrimary
+	}
+	if mask&corebridge.PointerButtonsSecondary != 0 {
+		out |= PointerButtonsSecondary
+	}
+	if mask&corebridge.PointerButtonsMiddle != 0 {
+		out |= PointerButtonsMiddle
+	}
+	if mask&corebridge.PointerButtonsBack != 0 {
+		out |= PointerButtonsBack
+	}
+	if mask&corebridge.PointerButtonsForward != 0 {
+		out |= PointerButtonsForward
+	}
+	return out
+}
+
+func mapBridgeModifiers(mask uint8) Modifiers {
+	var out Modifiers
+	if mask&corebridge.ModifierShift != 0 {
+		out |= ModifierShift
+	}
+	if mask&corebridge.ModifierControl != 0 {
+		out |= ModifierControl
+	}
+	if mask&corebridge.ModifierAlt != 0 {
+		out |= ModifierAlt
+	}
+	if mask&corebridge.ModifierCommand != 0 {
+		out |= ModifierCommand
+	}
+	return out
+}
+
+func (hc *headlessCore) SendPointer(ev corebridge.PointerInput) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendPointer(mapBridgePointerToCore(ev))
+}
+
+func (hc *headlessCore) SetWindowActive(active bool) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.setActive(active)
+}
+
 func (hc *headlessCore) Counters() corebridge.FrameCounters {
 	pipe := hc.pipeline()
 	if pipe == nil {
@@ -605,7 +800,12 @@ func (hc *headlessCore) VerifyIncremental() error {
 	if p.lastVerifyErr != nil {
 		return p.lastVerifyErr
 	}
-	if hc.app.isBusyOrPending() || p.hasPendingLifecycleWork() || p.hasUnsettledFrameWork() {
+	if hc.app.isBusyOrPending() ||
+		p.hasPendingLifecycleWork() ||
+		p.hasUnsettledFrameWork() ||
+		hc.win.input.dispatchDepth > 0 ||
+		p.producingFrame ||
+		p.lifecycle.drainingPostEvents {
 		return errVerifyIncrementalPendingWork
 	}
 	preTree := clonePreFrameTree(p.tree)

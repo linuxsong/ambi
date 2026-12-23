@@ -1,0 +1,271 @@
+package dev
+
+import (
+	"fmt"
+
+	"github.com/linuxsong/ambi/core"
+	"github.com/linuxsong/ambi/internal/corebridge"
+)
+
+func visibleTargetCenter(info InspectInfo) (core.Point, error) {
+	if info.Hidden || info.VisibleRect.Width <= 0 || info.VisibleRect.Height <= 0 {
+		label := info.Path
+		if label == "" {
+			label = info.ExplicitID
+		}
+		return core.Point{}, fmt.Errorf("dev: target %q is not visible", label)
+	}
+	return info.VisibleRect.Center(), nil
+}
+
+func mapCorePointerToBridge(ev core.PointerEvent) corebridge.PointerInput {
+	return corebridge.PointerInput{
+		Phase:     mapCorePointerPhase(ev.Phase),
+		Type:      mapCorePointerType(ev.Type),
+		Primary:   ev.Primary,
+		Button:    mapCorePointerButton(ev.Button),
+		Buttons:   mapCorePointerButtons(ev.Buttons),
+		Eraser:    ev.Eraser,
+		Modifiers: mapCoreModifiers(ev.Modifiers),
+		PointerID: int(ev.PointerID),
+		Clicks:    ev.Clicks,
+		PositionX: ev.Position.X,
+		PositionY: ev.Position.Y,
+		Pressure:  ev.Pressure,
+		TiltX:     ev.TiltX,
+		TiltY:     ev.TiltY,
+		Twist:     ev.Twist,
+		ContactW:  ev.ContactSize.Width,
+		ContactH:  ev.ContactSize.Height,
+	}
+}
+
+func mapCorePointerPhase(p core.PointerPhase) uint8 {
+	switch p {
+	case core.PointerMove:
+		return corebridge.PointerPhaseMove
+	case core.PointerDown:
+		return corebridge.PointerPhaseDown
+	case core.PointerUp:
+		return corebridge.PointerPhaseUp
+	case core.PointerEnter:
+		return corebridge.PointerPhaseEnter
+	case core.PointerLeave:
+		return corebridge.PointerPhaseLeave
+	case core.PointerCancel:
+		return corebridge.PointerPhaseCancel
+	default:
+		return 0
+	}
+}
+
+func mapCorePointerType(t core.PointerType) uint8 {
+	switch t {
+	case core.PointerMouse:
+		return corebridge.PointerTypeMouse
+	case core.PointerTouch:
+		return corebridge.PointerTypeTouch
+	case core.PointerPen:
+		return corebridge.PointerTypePen
+	default:
+		return 0
+	}
+}
+
+func mapCorePointerButton(b core.PointerButton) uint8 {
+	switch b {
+	case core.PointerButtonNone:
+		return corebridge.PointerButtonNone
+	case core.PointerButtonPrimary:
+		return corebridge.PointerButtonPrimary
+	case core.PointerButtonSecondary:
+		return corebridge.PointerButtonSecondary
+	case core.PointerButtonMiddle:
+		return corebridge.PointerButtonMiddle
+	case core.PointerButtonBack:
+		return corebridge.PointerButtonBack
+	case core.PointerButtonForward:
+		return corebridge.PointerButtonForward
+	default:
+		return 0xFF
+	}
+}
+
+func mapCorePointerButtons(mask core.PointerButtons) uint8 {
+	var out uint8
+	if mask&core.PointerButtonsPrimary != 0 {
+		out |= corebridge.PointerButtonsPrimary
+	}
+	if mask&core.PointerButtonsSecondary != 0 {
+		out |= corebridge.PointerButtonsSecondary
+	}
+	if mask&core.PointerButtonsMiddle != 0 {
+		out |= corebridge.PointerButtonsMiddle
+	}
+	if mask&core.PointerButtonsBack != 0 {
+		out |= corebridge.PointerButtonsBack
+	}
+	if mask&core.PointerButtonsForward != 0 {
+		out |= corebridge.PointerButtonsForward
+	}
+	return out
+}
+
+func mapCoreModifiers(mask core.Modifiers) uint8 {
+	var out uint8
+	if mask&core.ModifierShift != 0 {
+		out |= corebridge.ModifierShift
+	}
+	if mask&core.ModifierControl != 0 {
+		out |= corebridge.ModifierControl
+	}
+	if mask&core.ModifierAlt != 0 {
+		out |= corebridge.ModifierAlt
+	}
+	if mask&core.ModifierCommand != 0 {
+		out |= corebridge.ModifierCommand
+	}
+	return out
+}
+
+// SendPointer injects a single unified pointer event without automatically
+// running a frame.
+func (h *Headless) SendPointer(ev core.PointerEvent) {
+	if h.isNil() {
+		return
+	}
+	h.handle.SendPointer(mapCorePointerToBridge(ev))
+}
+
+// ClickAt moves the primary mouse pointer to pt, clicks the primary button, and
+// runs a frame.
+func (h *Headless) ClickAt(pt core.Point) {
+	if h.isNil() {
+		return
+	}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: pt})
+	h.Frame()
+}
+
+// Click clicks the center of the visible rectangle of the node identified by id
+// and runs a frame. It returns an error without running a frame if the target
+// is missing or not visible.
+func (h *Headless) Click(id string) error {
+	if h.isNil() {
+		return errNilHeadless
+	}
+	info, err := Inspect(h, id)
+	if err != nil {
+		return err
+	}
+	pt, err := visibleTargetCenter(info)
+	if err != nil {
+		return err
+	}
+	h.ClickAt(pt)
+	return nil
+}
+
+// ClickPath clicks the center of the visible rectangle of the node at canonical
+// path and runs a frame. It returns an error without running a frame if the
+// target is missing or not visible.
+func (h *Headless) ClickPath(path string) error {
+	if h.isNil() {
+		return errNilHeadless
+	}
+	info, err := InspectPath(h, path)
+	if err != nil {
+		return err
+	}
+	pt, err := visibleTargetCenter(info)
+	if err != nil {
+		return err
+	}
+	h.ClickAt(pt)
+	return nil
+}
+
+// DoubleClick double-clicks the center of the visible rectangle of the node
+// identified by id and runs a frame. It returns an error without running a
+// frame if the target is missing or not visible.
+func (h *Headless) DoubleClick(id string) error {
+	if h.isNil() {
+		return errNilHeadless
+	}
+	info, err := Inspect(h, id)
+	if err != nil {
+		return err
+	}
+	pt, err := visibleTargetCenter(info)
+	if err != nil {
+		return err
+	}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: pt})
+	h.Frame()
+	return nil
+}
+
+// Hover moves the primary mouse pointer to the center of the visible rectangle
+// of the node identified by id and runs a frame. It returns an error without
+// running a frame if the target is missing or not visible.
+func (h *Headless) Hover(id string) error {
+	if h.isNil() {
+		return errNilHeadless
+	}
+	info, err := Inspect(h, id)
+	if err != nil {
+		return err
+	}
+	pt, err := visibleTargetCenter(info)
+	if err != nil {
+		return err
+	}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+	h.Frame()
+	return nil
+}
+
+// HoverPath moves the primary mouse pointer to the center of the visible
+// rectangle of the node at canonical path and runs a frame. It returns an error
+// without running a frame if the target is missing or not visible.
+func (h *Headless) HoverPath(path string) error {
+	if h.isNil() {
+		return errNilHeadless
+	}
+	info, err := InspectPath(h, path)
+	if err != nil {
+		return err
+	}
+	pt, err := visibleTargetCenter(info)
+	if err != nil {
+		return err
+	}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+	h.Frame()
+	return nil
+}
+
+// LeaveWindow sends a mouse PointerLeave event for the window and runs a frame.
+func (h *Headless) LeaveWindow() {
+	if h.isNil() {
+		return
+	}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerLeave, Type: core.PointerMouse, PointerID: core.MousePointerID})
+	h.Frame()
+}
+
+// SetWindowActive updates the window active state without running a frame.
+// Deactivating the window synchronously retires active pointers and drains
+// safe post-events.
+func (h *Headless) SetWindowActive(active bool) {
+	if h.isNil() {
+		return
+	}
+	h.handle.SetWindowActive(active)
+}

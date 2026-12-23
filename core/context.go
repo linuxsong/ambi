@@ -110,6 +110,30 @@ func (e lifecyclePhaseError) Error() string {
 
 func (e lifecyclePhaseError) isLifecyclePhaseError() bool { return true }
 
+func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
+	if app != nil {
+		app.checkUIThread(op)
+		if app.isVerifyReadOnly() {
+			panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
+		}
+		if eff := app.effectivePhase(); eff != phaseIdle {
+			panic(lifecyclePhaseError{op: op, phase: eff.String()})
+		}
+	}
+	if p != nil && p.producingFrame {
+		panic(lifecyclePhaseError{op: op, phase: "producingFrame"})
+	}
+}
+
+func checkWindowStateWriteAllowed(app *App, p *framePipeline, op string) {
+	if app != nil {
+		checkWriteAllowed(app, op)
+	}
+	if p != nil && p.producingFrame {
+		panic(lifecyclePhaseError{op: op, phase: "producingFrame"})
+	}
+}
+
 func checkWriteAllowed(app *App, op string) {
 	if app == nil {
 		return
@@ -624,7 +648,9 @@ type envScope struct {
 // Cx carries per-frame read, environment, animation clock, and lifecycle scope access.
 type Cx struct {
 	app            *App
+	win            *Window
 	tree           *treeStore
+	offline        *offlineNodeCtx
 	env            *envScope
 	theme          *Theme
 	themeDep       *sourceCore
@@ -785,7 +811,19 @@ func (cx *Cx) NodeBounds(id NodeID) (Rect, bool) {
 			panic(lifecyclePhaseError{op: "NodeBounds", phase: eff.String()})
 		}
 	}
-	if cx.tree == nil || !id.Valid() {
+	if cx.win != nil && cx.win.closed {
+		return Rect{}, false
+	}
+	if !id.Valid() {
+		return Rect{}, false
+	}
+	if cx.offline != nil && id == cx.offline.targetID {
+		if !cx.offline.boundsValid {
+			return Rect{}, false
+		}
+		return cx.offline.bounds, true
+	}
+	if cx.tree == nil {
 		return Rect{}, false
 	}
 	n := cx.tree.arena.resolve(id)
@@ -797,6 +835,49 @@ func (cx *Cx) NodeBounds(id NodeID) (Rect, bool) {
 		return Rect{}, false
 	}
 	return geom.bounds, true
+}
+
+// CapturePointer requests explicit pointer capture for pointerID on target
+// during an active PointerDown or PointerMove dispatch. It returns the zero
+// handle if window, phase, dispatch, button, ownership, or target guards reject
+// the request. Calling CapturePointer during forbidden frame phases or while
+// producing a frame panics with lifecyclePhaseError.
+func (cx *Cx) CapturePointer(target NodeID, pointerID PointerID, onLost func(*Cx)) CaptureHandle {
+	if cx == nil || cx.app == nil {
+		return CaptureHandle{}
+	}
+	var p *framePipeline
+	if cx.win != nil {
+		p = cx.win.pipeline
+	}
+	checkWindowStateWriteAllowed(cx.app, p, "Cx.CapturePointer")
+	if cx.win == nil {
+		return CaptureHandle{}
+	}
+	return cx.win.capturePointer(target, pointerID, onLost)
+}
+
+// ReleasePointer releases the explicit pointer capture identified by h.
+// Stale, cross-window, or mismatched handles are ignored. Calling
+// ReleasePointer during forbidden frame phases or while producing a frame
+// panics with lifecyclePhaseError.
+func (cx *Cx) ReleasePointer(h CaptureHandle) {
+	if cx == nil || !h.Valid() {
+		return
+	}
+	app := cx.app
+	var p *framePipeline
+	if cx.win != nil {
+		if app == nil {
+			app = cx.win.app
+		}
+		p = cx.win.pipeline
+	}
+	checkWindowStateWriteAllowed(app, p, "Cx.ReleasePointer")
+	if cx.win == nil {
+		return
+	}
+	cx.win.releasePointer(h)
 }
 
 // paintReadCtx is the read-only FrameClock passed to PaintBindings callbacks.

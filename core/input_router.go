@@ -1,0 +1,2237 @@
+package core
+
+import (
+	"math"
+	"slices"
+	"time"
+)
+
+const (
+	doubleClickMaxInterval = 500 * time.Millisecond
+	doubleClickMaxDistSq   = 16.0
+	eventCxStackCap        = 8
+	eventEnvStackCap       = 8
+	nodeChainStackCap      = 16
+)
+
+type retirementDelivery uint8
+
+const (
+	deliverySilent retirementDelivery = iota
+	deliveryNotify
+)
+
+type offlineNodeCtx struct {
+	targetID    NodeID
+	bounds      Rect
+	boundsValid bool
+}
+
+type frozenInteractNode struct {
+	id           NodeID
+	bounds       Rect
+	boundsValid  bool
+	onPointer    PointerHandler
+	wrapPointers []PointerHandler
+	offlineCx    *Cx
+}
+
+func (f *frozenInteractNode) hasPointerHandler() bool {
+	return f != nil && (f.onPointer != nil || hasNonNilPointerWrapper(f.wrapPointers))
+}
+
+type pointerCapture struct {
+	targetID  NodeID
+	owningBtn PointerButton
+	gen       uint64
+	onLost    func(*Cx)
+}
+
+type buttonPress struct {
+	active        bool
+	targetID      NodeID
+	startPos      Point
+	clicks        int
+	clickEligible bool
+	downNotified  []NodeID
+}
+
+type pointerSession struct {
+	id            PointerID
+	typ           PointerType
+	primary       bool
+	downButtons   PointerButtons
+	lastPos       Point
+	hasLastPos    bool
+	implicitChain []NodeID
+	presses       [5]buttonPress
+	capture       pointerCapture
+}
+
+type clickRecord struct {
+	pointerID   PointerID
+	pointerType PointerType
+	targetID    NodeID
+	pos         Point
+	at          time.Time
+	count       int
+}
+
+type cancelObligation struct {
+	pointerID PointerID
+	typ       PointerType
+	primary   bool
+	button    PointerButton
+	buttons   PointerButtons
+	pos       Point
+	targetID  NodeID
+	frozen    frozenInteractNode
+	livePref  bool
+}
+
+type lostObligation struct {
+	targetID NodeID
+	onLost   func(*Cx)
+	frozenCx *Cx
+	livePref bool
+}
+
+type leaveObligation struct {
+	pointerID PointerID
+	typ       PointerType
+	primary   bool
+	buttons   PointerButtons
+	pos       Point
+	targetID  NodeID
+	frozen    frozenInteractNode
+	livePref  bool
+}
+
+type retireKey struct {
+	pointerID PointerID
+	typ       PointerType
+	targetID  NodeID
+}
+
+type inputRouter struct {
+	win *Window
+
+	dispatchDepth        int
+	commitGen            uint64
+	activePointerID      PointerID
+	activePointerType    PointerType
+	activePhase          PointerPhase
+	activeButton         PointerButton
+	activeStartCommitGen uint64
+	activeStartHideGen   uint64
+	activeAborted        bool
+
+	pointers           []pointerSession
+	primaryTouchActive bool
+	nextCaptureGen     uint64
+
+	hoverID      PointerID
+	hoverType    PointerType
+	hoverChain   []NodeID
+	hoverScratch []NodeID
+	lastClick    clickRecord
+
+	preFrameSnapshots      []frozenInteractNode
+	preFrameSnapshotsReady bool
+
+	eventCxStack  [eventCxStackCap]Cx
+	eventEnvStack [eventCxStackCap][eventEnvStackCap]envScope
+	eventCxDepth  int
+}
+
+func (r *inputRouter) canAcceptSyncInput() bool {
+	if r == nil || r.win == nil || r.win.closed || r.win.hidden || !r.win.active {
+		return false
+	}
+	if r.win.app == nil || r.win.pipeline == nil {
+		return false
+	}
+	if r.win.app.isVerifyReadOnly() || r.win.app.effectivePhase() != phaseIdle {
+		return false
+	}
+	return !r.win.pipeline.producingFrame && !r.win.pipeline.lifecycle.drainingPostEvents && r.dispatchDepth == 0
+}
+
+func (r *inputRouter) enterInputDispatch(id PointerID, typ PointerType, phase PointerPhase, btn PointerButton) {
+	r.dispatchDepth++
+	r.activePointerID = id
+	r.activePointerType = typ
+	r.activePhase = phase
+	r.activeButton = btn
+	r.activeStartCommitGen = r.commitGen
+	if r.win != nil {
+		r.activeStartHideGen = r.win.hideGen
+	} else {
+		r.activeStartHideGen = 0
+	}
+	r.activeAborted = false
+}
+
+func (r *inputRouter) leaveInputDispatch() {
+	if r.dispatchDepth > 0 {
+		r.dispatchDepth--
+	}
+	if r.dispatchDepth == 0 {
+		r.activePointerID = 0
+		r.activePointerType = PointerMouse
+		r.activePhase = 0
+		r.activeButton = PointerButtonNone
+		r.activeStartCommitGen = 0
+		r.activeStartHideGen = 0
+		r.activeAborted = false
+	}
+}
+
+func (r *inputRouter) dispatchRevoked() bool {
+	return r == nil ||
+		r.win == nil ||
+		r.win.closed ||
+		r.win.hidden ||
+		!r.win.active ||
+		r.commitGen != r.activeStartCommitGen ||
+		r.win.hideGen != r.activeStartHideGen ||
+		r.activeAborted
+}
+
+func (r *inputRouter) tree() *treeStore {
+	if r == nil || r.win == nil || r.win.pipeline == nil {
+		return nil
+	}
+	return r.win.pipeline.tree
+}
+
+func (r *inputRouter) eventNow() time.Time {
+	if r != nil && r.win != nil && r.win.pipeline != nil && r.win.pipeline.manualClock {
+		return r.win.pipeline.now
+	}
+	return time.Now()
+}
+
+func (r *inputRouter) findSessionIdx(id PointerID, typ PointerType) int {
+	for i := range r.pointers {
+		if r.pointers[i].id == id && r.pointers[i].typ == typ {
+			return i
+		}
+	}
+	return -1
+}
+
+func (r *inputRouter) ensureSessionIdx(id PointerID, typ PointerType) int {
+	if idx := r.findSessionIdx(id, typ); idx >= 0 {
+		return idx
+	}
+	primary := true
+	if typ == PointerTouch {
+		primary = !r.primaryTouchActive
+		if primary {
+			r.primaryTouchActive = true
+		}
+	}
+	r.pointers = append(r.pointers, pointerSession{
+		id:      id,
+		typ:     typ,
+		primary: primary,
+	})
+	return len(r.pointers) - 1
+}
+
+func (r *inputRouter) removeSessionAt(idx int) pointerSession {
+	removed := r.pointers[idx]
+	last := len(r.pointers) - 1
+	if idx != last {
+		r.pointers[idx] = r.pointers[last]
+	}
+	r.pointers[last] = pointerSession{}
+	r.pointers = r.pointers[:last]
+	if removed.typ == PointerTouch {
+		r.recomputePrimaryTouchActive()
+	}
+	return removed
+}
+
+func (r *inputRouter) recomputePrimaryTouchActive() {
+	for i := range r.pointers {
+		if r.pointers[i].typ == PointerTouch {
+			r.primaryTouchActive = true
+			return
+		}
+	}
+	r.primaryTouchActive = false
+}
+
+func (r *inputRouter) hasAnyActiveTarget() bool {
+	if len(r.hoverChain) > 0 {
+		return true
+	}
+	for i := range r.pointers {
+		s := &r.pointers[i]
+		if s.capture.targetID.Valid() || len(s.implicitChain) > 0 {
+			return true
+		}
+		for b := range s.presses {
+			if s.presses[b].targetID.Valid() || len(s.presses[b].downNotified) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *inputRouter) isActiveFlagTarget(id NodeID) bool {
+	if !id.Valid() {
+		return false
+	}
+	for i := range r.pointers {
+		s := &r.pointers[i]
+		if s.capture.targetID == id {
+			return true
+		}
+		for b := range s.presses {
+			if s.presses[b].active && s.presses[b].targetID == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *inputRouter) syncActiveFlag(id NodeID) bool {
+	t := r.tree()
+	if t == nil || !id.Valid() {
+		return false
+	}
+	n := t.arena.resolve(id)
+	if n == nil || n.flags&flagDead != 0 {
+		return false
+	}
+	want := r.isActiveFlagTarget(id)
+	had := n.flags&flagHasActive != 0
+	if want == had {
+		return false
+	}
+	if want {
+		n.flags |= flagHasActive
+		if nodeEligibleForPointer(n) && !n.hasStaticStyleOnly() {
+			t.markDirty(n, dirtyStyle)
+		}
+		return false
+	}
+	n.flags &^= flagHasActive
+	if n.hasResolvedDynStyle() && n.cold.dynStyle.lastStateFlags&flagHasActive != 0 {
+		t.markDirty(n, dirtyStyle)
+		return true
+	}
+	return false
+}
+
+func (r *inputRouter) clearHoverFlag(id NodeID) bool {
+	t := r.tree()
+	if t == nil || !id.Valid() {
+		return false
+	}
+	n := t.arena.resolve(id)
+	if n == nil || n.flags&flagDead != 0 || n.flags&flagHasHover == 0 {
+		return false
+	}
+	n.flags &^= flagHasHover
+	if n.hasResolvedDynStyle() && n.cold.dynStyle.lastStateFlags&flagHasHover != 0 {
+		t.markDirty(n, dirtyStyle)
+		return true
+	}
+	return false
+}
+
+func (r *inputRouter) setHoverFlag(id NodeID) {
+	t := r.tree()
+	if t == nil || !id.Valid() {
+		return
+	}
+	n := t.arena.resolve(id)
+	if n == nil || n.flags&flagDead != 0 || n.flags&flagHasHover != 0 {
+		return
+	}
+	n.flags |= flagHasHover
+	if nodeEligibleForPointer(n) && !n.hasStaticStyleOnly() {
+		t.markDirty(n, dirtyStyle)
+	}
+}
+
+func (r *inputRouter) appendActiveTargets(dst []NodeID) []NodeID {
+	dst = appendUniqueIDs(dst, r.hoverChain)
+	for i := range r.pointers {
+		s := &r.pointers[i]
+		dst = appendUniqueID(dst, s.capture.targetID)
+		dst = appendUniqueIDs(dst, s.implicitChain)
+		for b := range s.presses {
+			dst = appendUniqueID(dst, s.presses[b].targetID)
+			dst = appendUniqueIDs(dst, s.presses[b].downNotified)
+		}
+	}
+	return dst
+}
+
+func appendUniqueID(dst []NodeID, id NodeID) []NodeID {
+	if !id.Valid() || slices.Contains(dst, id) {
+		return dst
+	}
+	return append(dst, id)
+}
+
+func appendUniqueIDs(dst, src []NodeID) []NodeID {
+	for _, id := range src {
+		dst = appendUniqueID(dst, id)
+	}
+	return dst
+}
+
+func (r *inputRouter) clearPreFrameSnapshots() {
+	if r == nil {
+		return
+	}
+	clear(r.preFrameSnapshots)
+	r.preFrameSnapshots = r.preFrameSnapshots[:0]
+	r.preFrameSnapshotsReady = false
+}
+
+// ensurePreFrameSnapshots records read-only snapshots of every active pointer
+// target once before Phase 1 mutation or Phase 2-4a ErrorBoundary teardown.
+func (r *inputRouter) ensurePreFrameSnapshots(tree *treeStore, now time.Time, usePrevBounds bool) {
+	if r == nil || tree == nil || r.preFrameSnapshotsReady || !r.hasAnyActiveTarget() {
+		return
+	}
+	r.preFrameSnapshotsReady = true
+	var buf [nodeChainStackCap]NodeID
+	ids := r.appendActiveTargets(buf[:0])
+	r.preFrameSnapshots = r.preFrameSnapshots[:0]
+	for _, id := range ids {
+		n := tree.arena.resolve(id)
+		if n == nil || n.flags&flagDead != 0 {
+			continue
+		}
+		r.preFrameSnapshots = append(r.preFrameSnapshots, buildFrozenInteractNode(tree, n, now, usePrevBounds))
+	}
+}
+
+func (r *inputRouter) lookupPreFrameSnapshot(id NodeID) (frozenInteractNode, bool) {
+	for i := range r.preFrameSnapshots {
+		if r.preFrameSnapshots[i].id == id {
+			return r.preFrameSnapshots[i], true
+		}
+	}
+	return frozenInteractNode{}, false
+}
+
+func (r *inputRouter) resolveFrozenForRetire(tree *treeStore, id NodeID, now time.Time) frozenInteractNode {
+	if snap, ok := r.lookupPreFrameSnapshot(id); ok {
+		return snap
+	}
+	if tree != nil {
+		if n := tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
+			return buildFrozenInteractNode(tree, n, now, true)
+		}
+	}
+	return frozenInteractNode{
+		id:        id,
+		offlineCx: &Cx{app: treeApp(tree), win: treeWin(tree), tree: tree, now: now, offline: &offlineNodeCtx{targetID: id}},
+	}
+}
+
+func treeApp(t *treeStore) *App {
+	if t == nil {
+		return nil
+	}
+	return t.app
+}
+
+func treeWin(t *treeStore) *Window {
+	if t == nil {
+		return nil
+	}
+	return t.win
+}
+
+func buildFrozenInteractNode(tree *treeStore, n *RenderNode, now time.Time, usePrevBounds bool) frozenInteractNode {
+	bounds, boundsValid := nodeSnapshotBounds(n, usePrevBounds)
+	var onPtr PointerHandler
+	var wraps []PointerHandler
+	if n.cold != nil && n.cold.interact != nil {
+		onPtr = n.cold.interact.onPointer
+		wraps = n.cold.interact.wrapPointers
+	}
+	return frozenInteractNode{
+		id:           n.id,
+		bounds:       bounds,
+		boundsValid:  boundsValid,
+		onPointer:    onPtr,
+		wrapPointers: wraps,
+		offlineCx:    freezeOfflineNodeCx(tree, n, now, bounds, boundsValid),
+	}
+}
+
+func nodeSnapshotBounds(n *RenderNode, usePrevBounds bool) (Rect, bool) {
+	geom := eventGeometryNode(n)
+	if geom == nil {
+		return Rect{}, false
+	}
+	if usePrevBounds {
+		return geom.prevBounds, true
+	}
+	if geom.flags&flagHidden != 0 {
+		return Rect{}, false
+	}
+	return geom.bounds, true
+}
+
+func nodeLiveBounds(n *RenderNode) (Rect, bool) {
+	geom := eventGeometryNode(n)
+	if geom == nil || geom.flags&flagHidden != 0 {
+		return Rect{}, false
+	}
+	return geom.bounds, true
+}
+
+func collectAncestors(n *RenderNode, buf *[nodeChainStackCap]*RenderNode) []*RenderNode {
+	anc := buf[:0]
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		anc = append(anc, cur)
+	}
+	slices.Reverse(anc)
+	return anc
+}
+
+func populateNodeCx(dst *Cx, envBuf *[eventEnvStackCap]envScope, tree *treeStore, n *RenderNode, now time.Time) {
+	var ancBuf [nodeChainStackCap]*RenderNode
+	anc := collectAncestors(n, &ancBuf)
+	th := treeApp(tree).Theme()
+	var envHead *envScope
+	envUsed := 0
+	var scope Scope
+	for _, cur := range anc {
+		if ov := cur.themeOverride(); ov != nil {
+			th = ov
+		}
+		if cur.cold != nil {
+			for _, es := range cur.cold.envScopes {
+				if es.scope == nil {
+					continue
+				}
+				var slot *envScope
+				if envBuf != nil && envUsed < len(envBuf) {
+					slot = &envBuf[envUsed]
+					envUsed++
+				} else {
+					slot = &envScope{}
+				}
+				*slot = envScope{
+					parent: envHead,
+					keyID:  es.scope.keyID,
+					val:    es.scope.val,
+				}
+				envHead = slot
+			}
+			if cur.kind == kindComponent && cur.flags&flagDead == 0 && cur.cold.comp != nil {
+				scope = cur.cold.comp
+			}
+		}
+	}
+	dir := tree.effectiveLayoutDir()
+	if geom := eventGeometryNode(n); geom != nil {
+		dir = geom.effectiveLayoutDir()
+	}
+	*dst = Cx{
+		app:       treeApp(tree),
+		win:       treeWin(tree),
+		tree:      tree,
+		env:       envHead,
+		theme:     th,
+		layoutDir: dir,
+		now:       now,
+		scope:     scope,
+	}
+}
+
+func freezeOfflineNodeCx(tree *treeStore, n *RenderNode, now time.Time, bounds Rect, boundsValid bool) *Cx {
+	cx := &Cx{}
+	populateNodeCx(cx, nil, tree, n, now)
+	cx.scope = nil
+	cx.offline = &offlineNodeCtx{
+		targetID:    n.id,
+		bounds:      bounds,
+		boundsValid: boundsValid,
+	}
+	return cx
+}
+
+func (r *inputRouter) pushEventCx(tree *treeStore, n *RenderNode, now time.Time) (*Cx, int) {
+	depth := r.eventCxDepth
+	r.eventCxDepth++
+	if depth < len(r.eventCxStack) {
+		cx := &r.eventCxStack[depth]
+		populateNodeCx(cx, &r.eventEnvStack[depth], tree, n, now)
+		return cx, depth
+	}
+	cx := &Cx{}
+	populateNodeCx(cx, nil, tree, n, now)
+	return cx, depth
+}
+
+func (r *inputRouter) popEventCx(depth int) {
+	if depth < len(r.eventCxStack) {
+		r.eventCxStack[depth] = Cx{}
+		clear(r.eventEnvStack[depth][:])
+	}
+	if r.eventCxDepth > 0 {
+		r.eventCxDepth--
+	}
+}
+
+func hasNonNilPointerWrapper(wraps []PointerHandler) bool {
+	for _, fn := range wraps {
+		if fn != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeHasPointerHandler(n *RenderNode) bool {
+	if n == nil || n.cold == nil || n.cold.interact == nil {
+		return false
+	}
+	ic := n.cold.interact
+	return ic.onPointer != nil || hasNonNilPointerWrapper(ic.wrapPointers)
+}
+
+func nodeEligibleForPointer(n *RenderNode) bool {
+	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 {
+		return false
+	}
+	geom := eventGeometryNode(n)
+	return geom != nil && geom.flags&(flagDead|flagHidden|flagDisabled) == 0
+}
+
+func styleSpecHasActive(sp *styleSpec) bool {
+	return sp != nil && sp.states != nil && sp.states.active != nil
+}
+
+func nodeHasActiveStyle(n *RenderNode) bool {
+	if styleSpecHasActive(n.declaredStyle.spec) {
+		return true
+	}
+	if n.cold == nil {
+		return false
+	}
+	c := &n.cold.styleChain
+	if styleSpecHasActive(c.s0) || styleSpecHasActive(c.s1) {
+		return true
+	}
+	if c.more == nil {
+		return false
+	}
+	return slices.ContainsFunc(*c.more, styleSpecHasActive)
+}
+
+func hasClickOrActiveTarget(n *RenderNode) bool {
+	if n == nil {
+		return false
+	}
+	if n.cold != nil && n.cold.interact != nil {
+		ic := n.cold.interact
+		if ic.onClick != nil || ic.onDoubleClick != nil || ic.onDrag != nil {
+			return true
+		}
+	}
+	return nodeHasActiveStyle(n)
+}
+
+func buttonIndex(b PointerButton) (int, bool) {
+	if b < PointerButtonPrimary || b > PointerButtonForward {
+		return -1, false
+	}
+	return int(b - PointerButtonPrimary), true
+}
+
+func isSingleButtonMask(m PointerButtons) (PointerButton, bool) {
+	switch m {
+	case PointerButtonsPrimary:
+		return PointerButtonPrimary, true
+	case PointerButtonsSecondary:
+		return PointerButtonSecondary, true
+	case PointerButtonsMiddle:
+		return PointerButtonMiddle, true
+	case PointerButtonsBack:
+		return PointerButtonBack, true
+	case PointerButtonsForward:
+		return PointerButtonForward, true
+	default:
+		return PointerButtonNone, false
+	}
+}
+
+func clampUnitFloat32(v float32) float32 {
+	if !isFinite(v) || v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func clampTilt(v float32) float32 {
+	if !isFinite(v) {
+		return 0
+	}
+	if v < -90 {
+		return -90
+	}
+	if v > 90 {
+		return 90
+	}
+	return v
+}
+
+func normalizeTwist(v float32) float32 {
+	if !isFinite(v) {
+		return 0
+	}
+	m := math.Mod(float64(v), 360)
+	if m < 0 {
+		m += 360
+	}
+	return float32(m)
+}
+
+func clampNonNegFloat32(v float32) float32 {
+	if !isFinite(v) || v < 0 {
+		return 0
+	}
+	return v
+}
+
+func distSq(a, b Point) float64 {
+	dx := float64(a.X) - float64(b.X)
+	dy := float64(a.Y) - float64(b.Y)
+	return dx*dx + dy*dy
+}
+
+func (r *inputRouter) normalizePointerInput(ev PointerEvent) (PointerEvent, bool) {
+	switch ev.Phase {
+	case PointerMove, PointerDown, PointerUp, PointerLeave, PointerCancel:
+	default:
+		return ev, false
+	}
+	switch ev.Type {
+	case PointerMouse:
+		if ev.PointerID != MousePointerID {
+			return ev, false
+		}
+		ev.Primary = true
+	case PointerTouch, PointerPen:
+		if ev.PointerID <= 0 {
+			return ev, false
+		}
+	default:
+		return ev, false
+	}
+	ev.Modifiers &= modifierKnownMask
+	if ev.Type == PointerTouch && (ev.Phase == PointerDown || ev.Phase == PointerUp) && ev.Button == PointerButtonNone {
+		ev.Button = PointerButtonPrimary
+	}
+	if !validButtonForPhase(ev.Phase, &ev.Button) {
+		return ev, false
+	}
+	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
+	var sess *pointerSession
+	if sessIdx >= 0 {
+		sess = &r.pointers[sessIdx]
+	}
+	if ev.Type == PointerTouch && ev.Phase != PointerDown && sess == nil {
+		return ev, false
+	}
+	if !normalizePositionForPhase(ev.Phase, sess, &ev.Position) {
+		return ev, false
+	}
+	if ev.Phase != PointerDown {
+		ev.Clicks = 0
+	}
+	if (ev.Phase == PointerMove || ev.Phase == PointerUp) && sess != nil && sess.hasLastPos {
+		ev.Delta = ev.Position.Sub(sess.lastPos)
+	} else {
+		ev.Delta = Point{}
+	}
+	var curButtons PointerButtons
+	if sess != nil {
+		curButtons = sess.downButtons
+		if ev.Type == PointerTouch {
+			ev.Primary = sess.primary
+		}
+	} else if ev.Type == PointerTouch {
+		ev.Primary = !r.primaryTouchActive
+	} else {
+		ev.Primary = true
+	}
+	ev.Buttons = curButtons
+	ev.Pressure = clampUnitFloat32(ev.Pressure)
+	ev.TiltX = clampTilt(ev.TiltX)
+	ev.TiltY = clampTilt(ev.TiltY)
+	ev.Twist = normalizeTwist(ev.Twist)
+	ev.ContactSize = Size{
+		Width:  clampNonNegFloat32(ev.ContactSize.Width),
+		Height: clampNonNegFloat32(ev.ContactSize.Height),
+	}
+	return ev, true
+}
+
+func validButtonForPhase(phase PointerPhase, btn *PointerButton) bool {
+	switch phase {
+	case PointerDown, PointerUp:
+		_, ok := btn.Mask()
+		return ok
+	case PointerCancel:
+		if *btn == PointerButtonNone {
+			return true
+		}
+		_, ok := btn.Mask()
+		return ok
+	case PointerMove, PointerLeave:
+		*btn = PointerButtonNone
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizePositionForPhase(phase PointerPhase, sess *pointerSession, pos *Point) bool {
+	finite := isFinite(pos.X) && isFinite(pos.Y)
+	if finite {
+		return true
+	}
+	if phase != PointerLeave && phase != PointerCancel {
+		return false
+	}
+	if sess != nil && sess.hasLastPos {
+		*pos = sess.lastPos
+		return true
+	}
+	*pos = Point{}
+	return true
+}
+
+func (w *Window) sendPointer(ev PointerEvent) {
+	if w == nil || !w.input.canAcceptSyncInput() {
+		return
+	}
+	r := &w.input
+	norm, ok := r.normalizePointerInput(ev)
+	if !ok {
+		return
+	}
+	r.enterInputDispatch(norm.PointerID, norm.Type, norm.Phase, norm.Button)
+	completed := false
+	defer func() {
+		r.leaveInputDispatch()
+		if completed && r.dispatchDepth == 0 {
+			w.flushPostEventsIfSafe()
+		}
+	}()
+	switch norm.Phase {
+	case PointerMove:
+		r.handleMove(norm)
+	case PointerDown:
+		r.handleDown(norm)
+	case PointerUp:
+		r.handleUp(norm)
+	case PointerCancel:
+		r.handleCancel(norm)
+	case PointerLeave:
+		r.handleLeave(norm)
+	case PointerEnter:
+	default:
+	}
+	completed = true
+}
+
+func (w *Window) capturePointer(target NodeID, pointerID PointerID, onLost func(*Cx)) CaptureHandle {
+	if w == nil || w.closed || w.hidden || !w.active || w.app == nil || w.pipeline == nil {
+		return CaptureHandle{}
+	}
+	if w.app.effectivePhase() != phaseIdle || w.pipeline.lifecycle.drainingPostEvents {
+		return CaptureHandle{}
+	}
+	r := &w.input
+	if r.dispatchDepth <= 0 || r.dispatchRevoked() || r.activePointerID != pointerID {
+		return CaptureHandle{}
+	}
+	if r.activePhase != PointerDown && r.activePhase != PointerMove {
+		return CaptureHandle{}
+	}
+	sessIdx := r.findSessionIdx(r.activePointerID, r.activePointerType)
+	if sessIdx < 0 || r.pointers[sessIdx].downButtons == 0 {
+		return CaptureHandle{}
+	}
+	sess := &r.pointers[sessIdx]
+	owningBtn, ok := resolveCaptureOwningButton(r.activePhase, r.activeButton, sess.downButtons)
+	if !ok {
+		return CaptureHandle{}
+	}
+	t := r.tree()
+	if t == nil || !target.Valid() || !nodeEligibleForPointer(t.arena.resolve(target)) {
+		return CaptureHandle{}
+	}
+	if sess.capture.targetID.Valid() {
+		if sess.capture.targetID == target && sess.id == pointerID {
+			sess.capture.onLost = onLost
+			return CaptureHandle{winID: w.id, pointerID: sess.id, target: target, gen: sess.capture.gen}
+		}
+		return CaptureHandle{}
+	}
+	r.nextCaptureGen++
+	gen := r.nextCaptureGen
+	sess.capture = pointerCapture{
+		targetID:  target,
+		owningBtn: owningBtn,
+		gen:       gen,
+		onLost:    onLost,
+	}
+	var oldTarget NodeID
+	if btnIdx, valid := buttonIndex(owningBtn); valid {
+		press := &sess.presses[btnIdx]
+		oldTarget = press.targetID
+		press.active = false
+		press.targetID = 0
+		press.startPos = Point{}
+		press.clicks = 0
+		press.clickEligible = false
+		// Preserve press.downNotified so subsequent Cancel still notifies Down listeners.
+	}
+	if oldTarget.Valid() {
+		r.syncActiveFlag(oldTarget)
+	}
+	r.syncActiveFlag(target)
+	return CaptureHandle{winID: w.id, pointerID: sess.id, target: target, gen: gen}
+}
+
+func resolveCaptureOwningButton(phase PointerPhase, activeBtn PointerButton, down PointerButtons) (PointerButton, bool) {
+	if phase == PointerDown {
+		_, ok := activeBtn.Mask()
+		return activeBtn, ok
+	}
+	return isSingleButtonMask(down)
+}
+
+func (w *Window) releasePointer(h CaptureHandle) {
+	if w == nil || w.closed || !h.Valid() || w.id != h.winID {
+		return
+	}
+	r := &w.input
+	for i := range r.pointers {
+		s := &r.pointers[i]
+		if s.id != h.pointerID || s.capture.targetID != h.target || s.capture.gen != h.gen {
+			continue
+		}
+		capInfo := s.capture
+		s.capture = pointerCapture{}
+		r.syncActiveFlag(capInfo.targetID)
+		if capInfo.onLost != nil {
+			r.enqueueLostObligation(lostObligation{
+				targetID: capInfo.targetID,
+				onLost:   capInfo.onLost,
+				frozenCx: r.freezeFallbackCx(capInfo.targetID),
+				livePref: true,
+			})
+		}
+		w.flushPostEventsIfSafe()
+		return
+	}
+}
+
+func (r *inputRouter) hitTestEnabled(pt Point) *RenderNode {
+	t := r.tree()
+	if t == nil {
+		return nil
+	}
+	hit := hitTestNode(t.rootNode(), pt)
+	if hit == nil || hit.flags&flagDisabled != 0 {
+		return nil
+	}
+	return hit
+}
+
+func (r *inputRouter) fillNodeChain(dst []NodeID, leaf *RenderNode) []NodeID {
+	dst = dst[:0]
+	for cur := leaf; cur != nil; cur = cur.parentPtr {
+		dst = append(dst, cur.id)
+	}
+	slices.Reverse(dst)
+	return dst
+}
+
+func (r *inputRouter) copyNodeChain(src []NodeID, buf *[nodeChainStackCap]NodeID) []NodeID {
+	if len(src) <= len(buf) {
+		out := buf[:len(src)]
+		copy(out, src)
+		return out
+	}
+	out := make([]NodeID, len(src))
+	copy(out, src)
+	return out
+}
+
+func (r *inputRouter) findClickTarget(chain []NodeID) NodeID {
+	t := r.tree()
+	if t == nil {
+		return 0
+	}
+	for _, id := range slices.Backward(chain) {
+		n := t.arena.resolve(id)
+		if nodeEligibleForPointer(n) && hasClickOrActiveTarget(n) {
+			return n.id
+		}
+	}
+	return 0
+}
+
+func (r *inputRouter) resolveDownClicks(ev PointerEvent, clickTarget NodeID) int {
+	if ev.Button != PointerButtonPrimary {
+		r.lastClick = clickRecord{}
+		if ev.Clicks < 1 {
+			return 1
+		}
+		return ev.Clicks
+	}
+	prev := r.lastClick
+	r.lastClick = clickRecord{}
+	if ev.Clicks >= 1 {
+		return ev.Clicks
+	}
+	if !clickTarget.Valid() || prev.targetID != clickTarget || prev.pointerID != ev.PointerID || prev.pointerType != ev.Type {
+		return 1
+	}
+	dt := r.eventNow().Sub(prev.at)
+	if dt < 0 || dt > doubleClickMaxInterval || distSq(ev.Position, prev.pos) > doubleClickMaxDistSq {
+		return 1
+	}
+	return prev.count + 1
+}
+
+func (r *inputRouter) handleMove(ev PointerEvent) {
+	sessIdx := r.ensureSessionIdx(ev.PointerID, ev.Type)
+	sess := &r.pointers[sessIdx]
+	sess.lastPos = ev.Position
+	sess.hasLastPos = true
+	ev.Primary = sess.primary
+	ev.Buttons = sess.downButtons
+	if ev.Pressure == 0 && ev.Buttons != 0 {
+		ev.Pressure = 0.5
+	}
+	if sess.capture.targetID.Valid() {
+		r.activePhase = PointerMove
+		r.activeButton = PointerButtonNone
+		r.dispatchSinglePointer(sess.capture.targetID, ev)
+		return
+	}
+	var chainBuf [nodeChainStackCap]NodeID
+	var chain []NodeID
+	if ev.Type == PointerMouse || (ev.Type == PointerPen && len(sess.implicitChain) == 0) {
+		hit := r.hitTestEnabled(ev.Position)
+		if !r.syncHoverChain(ev.PointerID, ev.Type, ev.Primary, ev.Buttons, ev, hit) {
+			return
+		}
+		if r.dispatchRevoked() {
+			return
+		}
+		chain = r.copyNodeChain(r.hoverChain, &chainBuf)
+	} else {
+		chain = r.copyNodeChain(sess.implicitChain, &chainBuf)
+	}
+	r.activePhase = PointerMove
+	r.activeButton = PointerButtonNone
+	r.dispatchChainPointer(chain, ev, -1)
+}
+
+func (r *inputRouter) handleDown(ev PointerEvent) {
+	sessIdx := r.ensureSessionIdx(ev.PointerID, ev.Type)
+	sess := &r.pointers[sessIdx]
+	sess.lastPos = ev.Position
+	sess.hasLastPos = true
+	ev.Primary = sess.primary
+	prevButtons := sess.downButtons
+	mask, _ := ev.Button.Mask()
+	btnIdx, _ := buttonIndex(ev.Button)
+
+	if sess.capture.targetID.Valid() {
+		r.handleCapturedDown(sessIdx, btnIdx, mask, ev)
+		return
+	}
+	var chainBuf [nodeChainStackCap]NodeID
+	chain, ok := r.prepareUnCapturedDownChain(ev, prevButtons, &chainBuf)
+	if !ok || r.dispatchRevoked() {
+		return
+	}
+	sessIdx = r.findSessionIdx(ev.PointerID, ev.Type)
+	if sessIdx < 0 {
+		return
+	}
+	sess = &r.pointers[sessIdx]
+	sess.downButtons |= mask
+	r.clearPressSlot(sess, btnIdx)
+	clickTarget := r.findClickTarget(chain)
+	ev.Clicks = r.resolveDownClicks(ev, clickTarget)
+	ev.Buttons = sess.downButtons
+	if ev.Pressure == 0 && ev.Buttons != 0 {
+		ev.Pressure = 0.5
+	}
+	r.activePhase = PointerDown
+	r.activeButton = ev.Button
+	handled := r.dispatchChainPointer(chain, ev, btnIdx)
+	if handled || r.dispatchRevoked() {
+		return
+	}
+	sessIdx = r.findSessionIdx(ev.PointerID, ev.Type)
+	if sessIdx < 0 || r.pointers[sessIdx].capture.targetID.Valid() || !clickTarget.Valid() {
+		return
+	}
+	sess = &r.pointers[sessIdx]
+	sess.presses[btnIdx].active = true
+	sess.presses[btnIdx].targetID = clickTarget
+	sess.presses[btnIdx].startPos = ev.Position
+	sess.presses[btnIdx].clicks = ev.Clicks
+	sess.presses[btnIdx].clickEligible = ev.Button == PointerButtonPrimary
+	r.syncActiveFlag(clickTarget)
+}
+
+func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask PointerButtons, ev PointerEvent) {
+	sess := &r.pointers[sessIdx]
+	capTarget := sess.capture.targetID
+	sess.downButtons |= mask
+	r.clearPressSlot(sess, btnIdx)
+	ev.Clicks = r.resolveDownClicks(ev, 0)
+	ev.Buttons = sess.downButtons
+	if ev.Pressure == 0 && ev.Buttons != 0 {
+		ev.Pressure = 0.5
+	}
+	r.activePhase = PointerDown
+	r.activeButton = ev.Button
+	r.recordDownNotified(ev.PointerID, ev.Type, btnIdx, capTarget)
+	r.dispatchSinglePointer(capTarget, ev)
+}
+
+func (r *inputRouter) prepareUnCapturedDownChain(ev PointerEvent, prevButtons PointerButtons, buf *[nodeChainStackCap]NodeID) ([]NodeID, bool) {
+	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
+	if sessIdx < 0 {
+		return nil, false
+	}
+	if ev.Type == PointerTouch {
+		if len(r.pointers[sessIdx].implicitChain) == 0 {
+			hit := r.hitTestEnabled(ev.Position)
+			if !r.enterTouchImplicitChain(ev, prevButtons, hit) {
+				return nil, false
+			}
+		}
+		sessIdx = r.findSessionIdx(ev.PointerID, ev.Type)
+		if sessIdx < 0 {
+			return nil, false
+		}
+		return r.copyNodeChain(r.pointers[sessIdx].implicitChain, buf), true
+	}
+	if ev.Type == PointerPen && len(r.pointers[sessIdx].implicitChain) > 0 {
+		return r.copyNodeChain(r.pointers[sessIdx].implicitChain, buf), true
+	}
+	hit := r.hitTestEnabled(ev.Position)
+	if !r.syncHoverChain(ev.PointerID, ev.Type, ev.Primary, prevButtons, ev, hit) {
+		return nil, false
+	}
+	if ev.Type == PointerPen {
+		sessIdx = r.findSessionIdx(ev.PointerID, ev.Type)
+		if sessIdx < 0 {
+			return nil, false
+		}
+		r.pointers[sessIdx].implicitChain = append(r.pointers[sessIdx].implicitChain[:0], r.hoverChain...)
+	}
+	return r.copyNodeChain(r.hoverChain, buf), true
+}
+
+func (r *inputRouter) enterTouchImplicitChain(ev PointerEvent, buttons PointerButtons, hit *RenderNode) bool {
+	var chainBuf [nodeChainStackCap]NodeID
+	chain := r.fillNodeChain(chainBuf[:0], hit)
+	enterCommitted := false
+	defer func() {
+		if !enterCommitted {
+			r.abortPendingTouchEnter(ev.PointerID, ev.Type, ev.Position, buttons)
+		}
+	}()
+	for _, id := range chain {
+		if r.dispatchRevoked() {
+			return false
+		}
+		sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
+		if sessIdx < 0 {
+			return false
+		}
+		t := r.tree()
+		n := t.arena.resolve(id)
+		if !nodeEligibleForPointer(n) {
+			continue
+		}
+		r.pointers[sessIdx].implicitChain = append(r.pointers[sessIdx].implicitChain, id)
+		r.activePhase = PointerEnter
+		r.activeButton = PointerButtonNone
+		enterEv := PointerEvent{
+			Phase:       PointerEnter,
+			Type:        ev.Type,
+			Primary:     r.pointers[sessIdx].primary,
+			Button:      PointerButtonNone,
+			Buttons:     buttons,
+			Eraser:      ev.Eraser,
+			Modifiers:   ev.Modifiers,
+			PointerID:   ev.PointerID,
+			Position:    ev.Position,
+			Pressure:    ev.Pressure,
+			TiltX:       ev.TiltX,
+			TiltY:       ev.TiltY,
+			Twist:       ev.Twist,
+			ContactSize: ev.ContactSize,
+		}
+		r.dispatchSinglePointer(id, enterEv)
+		if r.dispatchRevoked() {
+			return false
+		}
+	}
+	enterCommitted = true
+	return true
+}
+
+func (r *inputRouter) abortPendingTouchEnter(id PointerID, typ PointerType, pos Point, buttons PointerButtons) {
+	sessIdx := r.findSessionIdx(id, typ)
+	if sessIdx < 0 || r.pointers[sessIdx].downButtons != 0 {
+		return
+	}
+	removed := r.removeSessionAt(sessIdx)
+	r.enqueueTouchLeaves(removed, pos, buttons)
+}
+
+func (r *inputRouter) handleUp(ev PointerEvent) {
+	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
+	if sessIdx < 0 {
+		return
+	}
+	sess := &r.pointers[sessIdx]
+	sess.lastPos = ev.Position
+	sess.hasLastPos = true
+	ev.Primary = sess.primary
+	mask, _ := ev.Button.Mask()
+	btnIdx, _ := buttonIndex(ev.Button)
+	if sess.capture.targetID.Valid() {
+		r.handleCapturedUp(sessIdx, btnIdx, mask, ev)
+		return
+	}
+	press := sess.presses[btnIdx]
+	sess.presses[btnIdx] = buttonPress{}
+	sess.downButtons &^= mask
+	ev.Buttons = sess.downButtons
+	if ev.Pressure == 0 && ev.Buttons != 0 {
+		ev.Pressure = 0.5
+	}
+	if press.active && press.targetID.Valid() {
+		r.syncActiveFlag(press.targetID)
+	}
+	var chainBuf [nodeChainStackCap]NodeID
+	var chain []NodeID
+	if ev.Type == PointerTouch || (ev.Type == PointerPen && len(sess.implicitChain) > 0) {
+		chain = r.copyNodeChain(sess.implicitChain, &chainBuf)
+	} else {
+		chain = r.fillNodeChain(chainBuf[:0], r.hitTestEnabled(ev.Position))
+	}
+	if ev.Type == PointerTouch && sess.downButtons == 0 {
+		removed := r.removeSessionAt(sessIdx)
+		r.enqueueTouchLeaves(removed, ev.Position, 0)
+	}
+	r.activePhase = PointerUp
+	r.activeButton = ev.Button
+	handled := r.dispatchChainPointer(chain, ev, -1)
+	if !handled && !r.dispatchRevoked() && press.clickEligible && press.targetID.Valid() {
+		r.dispatchClickAndDoubleClick(press, ev)
+	}
+	r.afterNonTouchUp(ev)
+}
+
+func (r *inputRouter) handleCapturedUp(sessIdx, btnIdx int, mask PointerButtons, ev PointerEvent) {
+	sess := &r.pointers[sessIdx]
+	capInfo := sess.capture
+	sess.presses[btnIdx] = buttonPress{}
+	sess.downButtons &^= mask
+	ev.Buttons = sess.downButtons
+	if ev.Pressure == 0 && ev.Buttons != 0 {
+		ev.Pressure = 0.5
+	}
+	if ev.Button != capInfo.owningBtn && sess.downButtons != 0 {
+		r.activePhase = PointerUp
+		r.activeButton = ev.Button
+		r.dispatchSinglePointer(capInfo.targetID, ev)
+		return
+	}
+	sess.capture = pointerCapture{}
+	r.syncActiveFlag(capInfo.targetID)
+	var touchRemoved *pointerSession
+	if ev.Type == PointerTouch && sess.downButtons == 0 {
+		rm := r.removeSessionAt(sessIdx)
+		touchRemoved = &rm
+	}
+	// Enqueue onLost (and touch Leave) before invoking OnPointer(Up) so panics
+	// or reentrant Frame() teardowns never lose the retirement obligations.
+	if capInfo.onLost != nil {
+		r.enqueueLostObligation(lostObligation{
+			targetID: capInfo.targetID,
+			onLost:   capInfo.onLost,
+			frozenCx: r.freezeFallbackCx(capInfo.targetID),
+			livePref: true,
+		})
+	}
+	if touchRemoved != nil {
+		r.enqueueTouchLeaves(*touchRemoved, ev.Position, 0)
+	}
+	r.activePhase = PointerUp
+	r.activeButton = ev.Button
+	r.dispatchSinglePointer(capInfo.targetID, ev)
+	r.afterNonTouchUp(ev)
+}
+
+func (r *inputRouter) afterNonTouchUp(ev PointerEvent) {
+	if ev.Type == PointerTouch || r.dispatchRevoked() {
+		return
+	}
+	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
+	if ev.Type == PointerPen && sessIdx >= 0 && r.pointers[sessIdx].downButtons == 0 {
+		r.pointers[sessIdx].implicitChain = nil
+	}
+	if ev.Type == PointerMouse || (ev.Type == PointerPen && (sessIdx < 0 || r.pointers[sessIdx].downButtons == 0)) {
+		var buttons PointerButtons
+		if sessIdx >= 0 {
+			buttons = r.pointers[sessIdx].downButtons
+		}
+		hit := r.hitTestEnabled(ev.Position)
+		r.syncHoverChain(ev.PointerID, ev.Type, ev.Primary, buttons, ev, hit)
+	}
+}
+
+func (r *inputRouter) dispatchClickAndDoubleClick(press buttonPress, ev PointerEvent) {
+	t := r.tree()
+	if t == nil {
+		return
+	}
+	upHit := r.hitTestEnabled(ev.Position)
+	targetNode := t.arena.resolve(press.targetID)
+	if upHit == nil || !nodeEligibleForPointer(targetNode) || !isDescendantOrSelf(upHit, targetNode) {
+		return
+	}
+	r.lastClick = clickRecord{
+		pointerID:   ev.PointerID,
+		pointerType: ev.Type,
+		targetID:    press.targetID,
+		pos:         ev.Position,
+		at:          r.eventNow(),
+		count:       press.clicks,
+	}
+	if targetNode.cold != nil && targetNode.cold.interact != nil && targetNode.cold.interact.onClick != nil {
+		fn := targetNode.cold.interact.onClick
+		cx, depth := r.pushEventCx(t, targetNode, r.eventNow())
+		func() {
+			defer r.popEventCx(depth)
+			fn(cx)
+		}()
+	}
+	if press.clicks != 2 || r.dispatchRevoked() {
+		return
+	}
+	targetNode = t.arena.resolve(press.targetID)
+	if !nodeEligibleForPointer(targetNode) || targetNode.cold == nil || targetNode.cold.interact == nil || targetNode.cold.interact.onDoubleClick == nil {
+		return
+	}
+	fn := targetNode.cold.interact.onDoubleClick
+	cx, depth := r.pushEventCx(t, targetNode, r.eventNow())
+	defer r.popEventCx(depth)
+	fn(cx)
+}
+
+func (r *inputRouter) handleCancel(ev PointerEvent) {
+	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
+	if ev.Button == PointerButtonNone {
+		r.handleFullCancel(sessIdx, ev)
+		return
+	}
+	r.handleSingleButtonCancel(sessIdx, ev)
+}
+
+func (r *inputRouter) handleFullCancel(sessIdx int, ev PointerEvent) {
+	var cancels []cancelObligation
+	var losts []lostObligation
+	var leaves []leaveObligation
+	var seenCancel map[retireKey]struct{}
+	var seenLeave map[retireKey]struct{}
+	var flagTargets [nodeChainStackCap]NodeID
+	flags := flagTargets[:0]
+
+	if sessIdx >= 0 {
+		s := r.pointers[sessIdx]
+		cancels, _ = r.collectSessionCancels(cancels, seenCancel, &s, PointerButtonNone, 0, ev.Position, true)
+		if s.capture.targetID.Valid() {
+			flags = appendUniqueID(flags, s.capture.targetID)
+			if s.capture.onLost != nil {
+				losts = append(losts, lostObligation{
+					targetID: s.capture.targetID,
+					onLost:   s.capture.onLost,
+					frozenCx: r.freezeFallbackCx(s.capture.targetID),
+					livePref: true,
+				})
+			}
+		}
+		for b := range s.presses {
+			flags = appendUniqueID(flags, s.presses[b].targetID)
+		}
+		if s.typ == PointerTouch {
+			leaves, seenLeave = r.collectLeaves(leaves, seenLeave, s.id, s.typ, s.primary, 0, ev.Position, s.implicitChain)
+			r.removeSessionAt(sessIdx)
+		} else {
+			if s.typ == PointerPen && len(s.implicitChain) > 0 && (r.hoverType != s.typ || r.hoverID != s.id) {
+				leaves, seenLeave = r.collectLeaves(leaves, seenLeave, s.id, s.typ, s.primary, 0, ev.Position, s.implicitChain)
+			}
+			sp := &r.pointers[sessIdx]
+			sp.downButtons = 0
+			sp.capture = pointerCapture{}
+			clear(sp.presses[:])
+			if sp.typ == PointerPen {
+				sp.implicitChain = nil
+			}
+		}
+	}
+	r.lastClick = clickRecord{}
+	if ev.Type != PointerTouch && len(r.hoverChain) > 0 && r.hoverType == ev.Type && r.hoverID == ev.PointerID {
+		var hBuf [nodeChainStackCap]NodeID
+		oldHover := r.copyNodeChain(r.hoverChain, &hBuf)
+		r.hoverChain = r.hoverChain[:0]
+		for _, id := range slices.Backward(oldHover) {
+			r.clearHoverFlag(id)
+		}
+		leaves, _ = r.collectLeaves(leaves, seenLeave, ev.PointerID, ev.Type, ev.Primary, 0, ev.Position, oldHover)
+	}
+	for _, id := range flags {
+		r.syncActiveFlag(id)
+	}
+	r.enqueueRetireObligations(cancels, losts, leaves)
+}
+
+func (r *inputRouter) handleSingleButtonCancel(sessIdx int, ev PointerEvent) {
+	if sessIdx < 0 {
+		return
+	}
+	mask, ok := ev.Button.Mask()
+	if !ok {
+		return
+	}
+	btnIdx, _ := buttonIndex(ev.Button)
+	sess := &r.pointers[sessIdx]
+	hasBtnDown := sess.downButtons&mask != 0
+	hasPress := sess.presses[btnIdx].active || sess.presses[btnIdx].targetID.Valid() || len(sess.presses[btnIdx].downNotified) > 0
+	hasCap := sess.capture.targetID.Valid() && sess.capture.owningBtn == ev.Button
+	if !hasBtnDown && !hasPress && !hasCap {
+		return
+	}
+	sess.downButtons &^= mask
+	remainingButtons := sess.downButtons
+	var cancels []cancelObligation
+	var losts []lostObligation
+	var leaves []leaveObligation
+	var seenCancel map[retireKey]struct{}
+	var flagTargets [nodeChainStackCap]NodeID
+	flags := flagTargets[:0]
+
+	if hasCap {
+		capInfo := sess.capture
+		sess.capture = pointerCapture{}
+		flags = appendUniqueID(flags, capInfo.targetID)
+		cancels, seenCancel = r.appendCancelIfNeeded(cancels, seenCancel, sess.id, sess.typ, sess.primary, ev.Button, remainingButtons, ev.Position, capInfo.targetID, true)
+		if capInfo.onLost != nil {
+			losts = append(losts, lostObligation{
+				targetID: capInfo.targetID,
+				onLost:   capInfo.onLost,
+				frozenCx: r.freezeFallbackCx(capInfo.targetID),
+				livePref: true,
+			})
+		}
+	}
+	press := sess.presses[btnIdx]
+	sess.presses[btnIdx] = buttonPress{}
+	flags = appendUniqueID(flags, press.targetID)
+	cancels, seenCancel = r.appendCancelIfNeeded(cancels, seenCancel, sess.id, sess.typ, sess.primary, ev.Button, remainingButtons, ev.Position, press.targetID, true)
+	for _, id := range press.downNotified {
+		cancels, seenCancel = r.appendCancelIfNeeded(cancels, seenCancel, sess.id, sess.typ, sess.primary, ev.Button, remainingButtons, ev.Position, id, true)
+	}
+	if sess.downButtons == 0 {
+		switch sess.typ {
+		case PointerPen:
+			sess.implicitChain = nil
+		case PointerTouch:
+			removed := r.removeSessionAt(sessIdx)
+			leaves, _ = r.collectLeaves(leaves, nil, removed.id, removed.typ, removed.primary, 0, ev.Position, removed.implicitChain)
+		case PointerMouse:
+		default:
+		}
+	}
+	for _, id := range flags {
+		r.syncActiveFlag(id)
+	}
+	r.enqueueRetireObligations(cancels, losts, leaves)
+}
+
+func (r *inputRouter) handleLeave(ev PointerEvent) {
+	r.lastClick = clickRecord{}
+	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
+	var sess *pointerSession
+	if sessIdx >= 0 {
+		sess = &r.pointers[sessIdx]
+	}
+	hoverable := ev.Type == PointerMouse || (ev.Type == PointerPen && (sess == nil || (sess.downButtons == 0 && len(sess.implicitChain) == 0)))
+	if !hoverable || (sess != nil && sess.capture.targetID.Valid()) {
+		return
+	}
+	if len(r.hoverChain) > 0 && r.hoverType == ev.Type && r.hoverID == ev.PointerID {
+		var buttons PointerButtons
+		if sess != nil {
+			buttons = sess.downButtons
+		}
+		r.syncHoverChain(ev.PointerID, ev.Type, ev.Primary, buttons, ev, nil)
+	}
+	if sessIdx = r.findSessionIdx(ev.PointerID, ev.Type); sessIdx >= 0 {
+		r.pointers[sessIdx].hasLastPos = false
+	}
+}
+
+func (r *inputRouter) syncHoverChain(id PointerID, typ PointerType, primary bool, buttons PointerButtons, ev PointerEvent, hit *RenderNode) bool {
+	r.hoverScratch = r.fillNodeChain(r.hoverScratch, hit)
+	sameOwner := len(r.hoverChain) == 0 || (r.hoverID == id && r.hoverType == typ)
+	common := 0
+	if sameOwner {
+		limit := min(len(r.hoverChain), len(r.hoverScratch))
+		for common < limit && r.hoverChain[common] == r.hoverScratch[common] {
+			common++
+		}
+	}
+	leaveCount := len(r.hoverChain) - common
+	enterCount := len(r.hoverScratch) - common
+	if leaveCount == 0 && enterCount == 0 {
+		r.hoverID = id
+		r.hoverType = typ
+		return true
+	}
+	var leaveBuf [nodeChainStackCap]NodeID
+	var enterBuf [nodeChainStackCap]NodeID
+	leaveNodes := r.copyNodeChain(r.hoverChain[common:], &leaveBuf)
+	enterNodes := r.copyNodeChain(r.hoverScratch[common:], &enterBuf)
+	oldID, oldType := r.hoverID, r.hoverType
+	oldPrimary, oldButtons := r.hoverOwnerState(oldID, oldType, primary, buttons)
+
+	// Phase 1: truncate hoverChain and clear flags before dispatching Leave so
+	// reentrant hide()/setActive(false) never fakes Leave on un-entered nodes
+	// or repeats Leave on already-truncated descendants.
+	r.hoverChain = r.hoverChain[:common]
+	for _, nid := range slices.Backward(leaveNodes) {
+		r.clearHoverFlag(nid)
+	}
+	for _, nid := range slices.Backward(leaveNodes) {
+		if r.dispatchRevoked() {
+			return false
+		}
+		r.activePhase = PointerLeave
+		r.activeButton = PointerButtonNone
+		leaveEv := PointerEvent{
+			Phase:       PointerLeave,
+			Type:        oldType,
+			Primary:     oldPrimary,
+			Button:      PointerButtonNone,
+			Buttons:     oldButtons,
+			Eraser:      ev.Eraser,
+			Modifiers:   ev.Modifiers,
+			PointerID:   oldID,
+			Position:    ev.Position,
+			Pressure:    ev.Pressure,
+			TiltX:       ev.TiltX,
+			TiltY:       ev.TiltY,
+			Twist:       ev.Twist,
+			ContactSize: ev.ContactSize,
+		}
+		r.dispatchSinglePointer(nid, leaveEv)
+		if r.dispatchRevoked() {
+			return false
+		}
+	}
+	r.hoverID = id
+	r.hoverType = typ
+	// Phase 2: append entered nodes one at a time before invoking OnPointerEnter.
+	for _, nid := range enterNodes {
+		if r.dispatchRevoked() {
+			return false
+		}
+		t := r.tree()
+		n := t.arena.resolve(nid)
+		if !nodeEligibleForPointer(n) {
+			continue
+		}
+		r.hoverChain = append(r.hoverChain, nid)
+		r.setHoverFlag(nid)
+		r.activePhase = PointerEnter
+		r.activeButton = PointerButtonNone
+		enterEv := PointerEvent{
+			Phase:       PointerEnter,
+			Type:        typ,
+			Primary:     primary,
+			Button:      PointerButtonNone,
+			Buttons:     buttons,
+			Eraser:      ev.Eraser,
+			Modifiers:   ev.Modifiers,
+			PointerID:   id,
+			Position:    ev.Position,
+			Pressure:    ev.Pressure,
+			TiltX:       ev.TiltX,
+			TiltY:       ev.TiltY,
+			Twist:       ev.Twist,
+			ContactSize: ev.ContactSize,
+		}
+		r.dispatchSinglePointer(nid, enterEv)
+		if r.dispatchRevoked() {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *inputRouter) hoverOwnerState(id PointerID, typ PointerType, fallbackPrimary bool, fallbackButtons PointerButtons) (bool, PointerButtons) {
+	if idx := r.findSessionIdx(id, typ); idx >= 0 {
+		s := &r.pointers[idx]
+		return s.primary, s.downButtons
+	}
+	if len(r.hoverChain) == 0 {
+		return fallbackPrimary, fallbackButtons
+	}
+	return typ == PointerMouse || typ == PointerPen, 0
+}
+
+func (r *inputRouter) recordDownNotified(id PointerID, typ PointerType, btnIdx int, targetID NodeID) {
+	sessIdx := r.findSessionIdx(id, typ)
+	if sessIdx < 0 || !targetID.Valid() {
+		return
+	}
+	press := &r.pointers[sessIdx].presses[btnIdx]
+	if !slices.Contains(press.downNotified, targetID) {
+		press.downNotified = append(press.downNotified, targetID)
+	}
+}
+
+func (r *inputRouter) clearPressSlot(sess *pointerSession, btnIdx int) {
+	old := sess.presses[btnIdx]
+	sess.presses[btnIdx] = buttonPress{}
+	if old.active && old.targetID.Valid() {
+		r.syncActiveFlag(old.targetID)
+	}
+}
+
+func (r *inputRouter) dispatchChainPointer(chain []NodeID, ev PointerEvent, downBtnIdx int) bool {
+	t := r.tree()
+	if t == nil {
+		return false
+	}
+	for _, id := range slices.Backward(chain) {
+		if r.dispatchRevoked() {
+			return false
+		}
+		n := t.arena.resolve(id)
+		if !nodeEligibleForPointer(n) || !nodeHasPointerHandler(n) {
+			continue
+		}
+		if downBtnIdx >= 0 {
+			r.recordDownNotified(ev.PointerID, ev.Type, downBtnIdx, n.id)
+		}
+		if r.invokeNodePointer(t, n, ev) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *inputRouter) dispatchSinglePointer(id NodeID, ev PointerEvent) {
+	t := r.tree()
+	if t == nil || !id.Valid() {
+		return
+	}
+	n := t.arena.resolve(id)
+	if !nodeEligibleForPointer(n) || !nodeHasPointerHandler(n) {
+		return
+	}
+	r.invokeNodePointer(t, n, ev)
+}
+
+func (r *inputRouter) invokeNodePointer(t *treeStore, n *RenderNode, ev PointerEvent) bool {
+	ic := n.cold.interact
+	bounds, valid := nodeLiveBounds(n)
+	ev.Target = n.id
+	if valid {
+		ev.TargetSize = Size{Width: bounds.Width, Height: bounds.Height}
+		ev.LocalPosition = ev.Position.Sub(Point{X: bounds.X, Y: bounds.Y})
+	} else {
+		ev.TargetSize = Size{}
+		ev.LocalPosition = Point{}
+	}
+	cx, depth := r.pushEventCx(t, n, r.eventNow())
+	defer r.popEventCx(depth)
+	return invokePointerHandlers(cx, ev, ic.onPointer, ic.wrapPointers)
+}
+
+func invokePointerHandlers(cx *Cx, ev PointerEvent, onPointer PointerHandler, wraps []PointerHandler) bool {
+	if onPointer != nil && onPointer(cx, ev) {
+		return true
+	}
+	for _, fn := range slices.Backward(wraps) {
+		if fn != nil && fn(cx, ev) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *inputRouter) retireAll(delivery retirementDelivery) {
+	if r.dispatchDepth > 0 {
+		r.activeAborted = true
+	}
+	t := r.tree()
+	var cancels []cancelObligation
+	var losts []lostObligation
+	var leaves []leaveObligation
+	var seenCancel map[retireKey]struct{}
+	var seenLeave map[retireKey]struct{}
+	var flagTargets [nodeChainStackCap]NodeID
+	flags := flagTargets[:0]
+
+	if delivery == deliveryNotify {
+		for i := range r.pointers {
+			s := &r.pointers[i]
+			pos := Point{}
+			if s.hasLastPos {
+				pos = s.lastPos
+			}
+			cancels, seenCancel = r.collectSessionCancels(cancels, seenCancel, s, PointerButtonNone, 0, pos, true)
+			if s.capture.targetID.Valid() {
+				flags = appendUniqueID(flags, s.capture.targetID)
+				if s.capture.onLost != nil {
+					losts = append(losts, lostObligation{
+						targetID: s.capture.targetID,
+						onLost:   s.capture.onLost,
+						frozenCx: r.freezeFallbackCx(s.capture.targetID),
+						livePref: true,
+					})
+				}
+			}
+			for b := range s.presses {
+				flags = appendUniqueID(flags, s.presses[b].targetID)
+			}
+			if len(s.implicitChain) > 0 {
+				leaves, seenLeave = r.collectLeaves(leaves, seenLeave, s.id, s.typ, s.primary, 0, pos, s.implicitChain)
+			}
+		}
+		if len(r.hoverChain) > 0 {
+			pos := Point{}
+			if idx := r.findSessionIdx(r.hoverID, r.hoverType); idx >= 0 && r.pointers[idx].hasLastPos {
+				pos = r.pointers[idx].lastPos
+			}
+			primary := r.hoverType == PointerMouse || r.hoverType == PointerPen
+			leaves, _ = r.collectLeaves(leaves, seenLeave, r.hoverID, r.hoverType, primary, 0, pos, r.hoverChain)
+		}
+	} else {
+		for i := range r.pointers {
+			s := &r.pointers[i]
+			flags = appendUniqueID(flags, s.capture.targetID)
+			for b := range s.presses {
+				flags = appendUniqueID(flags, s.presses[b].targetID)
+			}
+		}
+	}
+
+	var hBuf [nodeChainStackCap]NodeID
+	oldHover := r.copyNodeChain(r.hoverChain, &hBuf)
+	r.hoverChain = r.hoverChain[:0]
+	clear(r.hoverScratch)
+	r.hoverScratch = r.hoverScratch[:0]
+	clear(r.pointers)
+	r.pointers = r.pointers[:0]
+	r.primaryTouchActive = false
+	r.lastClick = clickRecord{}
+	if delivery == deliverySilent {
+		r.clearPreFrameSnapshots()
+	}
+
+	needWake := false
+	if t != nil {
+		for _, id := range oldHover {
+			if r.clearHoverFlag(id) {
+				needWake = true
+			}
+		}
+		for _, id := range flags {
+			if r.syncActiveFlag(id) {
+				needWake = true
+			}
+		}
+	}
+	if delivery == deliveryNotify {
+		r.enqueueRetireObligations(cancels, losts, leaves)
+		if needWake && r.win != nil && r.win.onNeedsFrame != nil {
+			r.win.onNeedsFrame()
+		}
+	}
+}
+
+func (r *inputRouter) retireOnCommit(_ *RenderNode) {
+	r.commitGen++
+	defer r.clearPreFrameSnapshots()
+	if !r.hasAnyActiveTarget() {
+		return
+	}
+	t := r.tree()
+	now := r.eventNow()
+	var cancels []cancelObligation
+	var losts []lostObligation
+	var leaves []leaveObligation
+	var seenCancel map[retireKey]struct{}
+	var seenLeave map[retireKey]struct{}
+	var flagTargets [nodeChainStackCap]NodeID
+	flags := flagTargets[:0]
+	var hoverCleared [nodeChainStackCap]NodeID
+	clearedHover := hoverCleared[:0]
+
+	for i := range r.pointers {
+		s := &r.pointers[i]
+		pos := Point{}
+		if s.hasLastPos {
+			pos = s.lastPos
+		}
+		// Never clear sess.downButtons on commit retirement because physical buttons remain held.
+		cancels, seenCancel, losts, flags = r.retireSessionCapture(s, t, now, pos, cancels, seenCancel, losts, flags)
+		cancels, seenCancel, flags = r.retireSessionPresses(s, t, now, pos, cancels, seenCancel, flags)
+		if len(s.implicitChain) > 0 {
+			leaves, seenLeave, _ = r.retireChainSlice(&s.implicitChain, t, now, s.id, s.typ, s.primary, 0, pos, leaves, seenLeave, nil, false)
+		}
+	}
+
+	if len(r.hoverChain) > 0 {
+		pos := Point{}
+		if idx := r.findSessionIdx(r.hoverID, r.hoverType); idx >= 0 && r.pointers[idx].hasLastPos {
+			pos = r.pointers[idx].lastPos
+		}
+		primary := r.hoverType == PointerMouse || r.hoverType == PointerPen
+		leaves, _, clearedHover = r.retireChainSlice(&r.hoverChain, t, now, r.hoverID, r.hoverType, primary, 0, pos, leaves, seenLeave, clearedHover, true)
+	}
+
+	if r.lastClick.targetID.Valid() {
+		n := t.arena.resolve(r.lastClick.targetID)
+		if !nodeEligibleForPointer(n) || !hasClickOrActiveTarget(n) {
+			r.lastClick = clickRecord{}
+		}
+	}
+
+	needWake := false
+	for _, id := range clearedHover {
+		if r.clearHoverFlag(id) {
+			needWake = true
+		}
+	}
+	for _, id := range flags {
+		if r.syncActiveFlag(id) {
+			needWake = true
+		}
+	}
+	r.enqueueRetireObligations(cancels, losts, leaves)
+	if needWake && r.win != nil && r.win.onNeedsFrame != nil {
+		r.win.onNeedsFrame()
+	}
+}
+
+func (r *inputRouter) retireSessionCapture(
+	s *pointerSession,
+	t *treeStore,
+	now time.Time,
+	pos Point,
+	cancels []cancelObligation,
+	seenCancel map[retireKey]struct{},
+	losts []lostObligation,
+	flags []NodeID,
+) ([]cancelObligation, map[retireKey]struct{}, []lostObligation, []NodeID) {
+	if !s.capture.targetID.Valid() {
+		return cancels, seenCancel, losts, flags
+	}
+	n := t.arena.resolve(s.capture.targetID)
+	if nodeEligibleForPointer(n) && nodeHasPointerHandler(n) {
+		return cancels, seenCancel, losts, flags
+	}
+	capInfo := s.capture
+	s.capture = pointerCapture{}
+	flags = appendUniqueID(flags, capInfo.targetID)
+	snap := r.resolveFrozenForRetire(t, capInfo.targetID, now)
+	if snap.hasPointerHandler() {
+		cancels, seenCancel = r.appendFrozenCancel(cancels, seenCancel, s.id, s.typ, s.primary, PointerButtonNone, 0, pos, snap, false)
+	}
+	if capInfo.onLost != nil {
+		losts = append(losts, lostObligation{
+			targetID: capInfo.targetID,
+			onLost:   capInfo.onLost,
+			frozenCx: snap.offlineCx,
+			livePref: false,
+		})
+	}
+	return cancels, seenCancel, losts, flags
+}
+
+func (r *inputRouter) retireSessionPresses(
+	s *pointerSession,
+	t *treeStore,
+	now time.Time,
+	pos Point,
+	cancels []cancelObligation,
+	seenCancel map[retireKey]struct{},
+	flags []NodeID,
+) ([]cancelObligation, map[retireKey]struct{}, []NodeID) {
+	for b := range s.presses {
+		p := &s.presses[b]
+		if p.targetID.Valid() {
+			n := t.arena.resolve(p.targetID)
+			if !nodeEligibleForPointer(n) || !hasClickOrActiveTarget(n) {
+				flags = appendUniqueID(flags, p.targetID)
+				p.active = false
+				p.targetID = 0
+				p.clickEligible = false
+			}
+		}
+		kept := p.downNotified[:0]
+		for _, id := range p.downNotified {
+			n := t.arena.resolve(id)
+			if nodeEligibleForPointer(n) && nodeHasPointerHandler(n) {
+				kept = append(kept, id)
+				continue
+			}
+			snap := r.resolveFrozenForRetire(t, id, now)
+			if snap.hasPointerHandler() {
+				cancels, seenCancel = r.appendFrozenCancel(cancels, seenCancel, s.id, s.typ, s.primary, PointerButtonNone, 0, pos, snap, false)
+			}
+		}
+		clear(p.downNotified[len(kept):])
+		p.downNotified = kept
+	}
+	return cancels, seenCancel, flags
+}
+
+func (r *inputRouter) retireChainSlice(
+	chainPtr *[]NodeID,
+	t *treeStore,
+	now time.Time,
+	id PointerID,
+	typ PointerType,
+	primary bool,
+	buttons PointerButtons,
+	pos Point,
+	leaves []leaveObligation,
+	seenLeave map[retireKey]struct{},
+	clearedHover []NodeID,
+	trackHover bool,
+) ([]leaveObligation, map[retireKey]struct{}, []NodeID) {
+	chain := *chainPtr
+	// Collect Leave obligations inner-to-outer before compacting the chain.
+	for _, nid := range slices.Backward(chain) {
+		n := t.arena.resolve(nid)
+		if !nodeEligibleForPointer(n) {
+			if trackHover {
+				clearedHover = appendUniqueID(clearedHover, nid)
+			}
+			snap := r.resolveFrozenForRetire(t, nid, now)
+			if snap.hasPointerHandler() {
+				leaves, seenLeave = appendUniqueLeave(leaves, seenLeave, leaveObligation{
+					pointerID: id, typ: typ, primary: primary, buttons: buttons, pos: pos,
+					targetID: nid, frozen: snap, livePref: false,
+				})
+			}
+			continue
+		}
+		if !nodeHasPointerHandler(n) {
+			// Live eligible node dropped OnPointer: keep hoverChain/flagHasHover
+			// intact, but deliver one offline Leave to the previous handler.
+			if snap, ok := r.lookupPreFrameSnapshot(nid); ok && snap.hasPointerHandler() {
+				leaves, seenLeave = appendUniqueLeave(leaves, seenLeave, leaveObligation{
+					pointerID: id, typ: typ, primary: primary, buttons: buttons, pos: pos,
+					targetID: nid, frozen: snap, livePref: false,
+				})
+			}
+		}
+	}
+	kept := chain[:0]
+	for _, nid := range chain {
+		if nodeEligibleForPointer(t.arena.resolve(nid)) {
+			kept = append(kept, nid)
+		}
+	}
+	clear(chain[len(kept):])
+	*chainPtr = kept
+	return leaves, seenLeave, clearedHover
+}
+
+func (r *inputRouter) freezeFallbackCx(id NodeID) *Cx {
+	t := r.tree()
+	now := r.eventNow()
+	if t != nil {
+		if n := t.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
+			bounds, valid := nodeLiveBounds(n)
+			return freezeOfflineNodeCx(t, n, now, bounds, valid)
+		}
+	}
+	if snap, ok := r.lookupPreFrameSnapshot(id); ok && snap.offlineCx != nil {
+		return snap.offlineCx
+	}
+	return &Cx{app: treeApp(t), win: treeWin(t), tree: t, now: now, offline: &offlineNodeCtx{targetID: id}}
+}
+
+func (r *inputRouter) buildLiveFrozenNode(id NodeID) (frozenInteractNode, bool) {
+	t := r.tree()
+	if t == nil || !id.Valid() {
+		return frozenInteractNode{}, false
+	}
+	n := t.arena.resolve(id)
+	if n == nil || n.flags&flagDead != 0 || !nodeHasPointerHandler(n) {
+		return frozenInteractNode{}, false
+	}
+	return buildFrozenInteractNode(t, n, r.eventNow(), false), true
+}
+
+func (r *inputRouter) collectSessionCancels(
+	cancels []cancelObligation,
+	seen map[retireKey]struct{},
+	s *pointerSession,
+	button PointerButton,
+	buttons PointerButtons,
+	pos Point,
+	livePref bool,
+) ([]cancelObligation, map[retireKey]struct{}) {
+	if s.capture.targetID.Valid() {
+		cancels, seen = r.appendCancelIfNeeded(cancels, seen, s.id, s.typ, s.primary, button, buttons, pos, s.capture.targetID, livePref)
+	}
+	for b := range s.presses {
+		cancels, seen = r.appendCancelIfNeeded(cancels, seen, s.id, s.typ, s.primary, button, buttons, pos, s.presses[b].targetID, livePref)
+		for _, id := range s.presses[b].downNotified {
+			cancels, seen = r.appendCancelIfNeeded(cancels, seen, s.id, s.typ, s.primary, button, buttons, pos, id, livePref)
+		}
+	}
+	return cancels, seen
+}
+
+func (r *inputRouter) appendCancelIfNeeded(
+	cancels []cancelObligation,
+	seen map[retireKey]struct{},
+	id PointerID,
+	typ PointerType,
+	primary bool,
+	button PointerButton,
+	buttons PointerButtons,
+	pos Point,
+	targetID NodeID,
+	livePref bool,
+) ([]cancelObligation, map[retireKey]struct{}) {
+	if !targetID.Valid() {
+		return cancels, seen
+	}
+	frozen, ok := r.buildLiveFrozenNode(targetID)
+	if !ok {
+		return cancels, seen
+	}
+	return r.appendFrozenCancel(cancels, seen, id, typ, primary, button, buttons, pos, frozen, livePref)
+}
+
+func (r *inputRouter) appendFrozenCancel(
+	cancels []cancelObligation,
+	seen map[retireKey]struct{},
+	id PointerID,
+	typ PointerType,
+	primary bool,
+	button PointerButton,
+	buttons PointerButtons,
+	pos Point,
+	frozen frozenInteractNode,
+	livePref bool,
+) ([]cancelObligation, map[retireKey]struct{}) {
+	key := retireKey{pointerID: id, typ: typ, targetID: frozen.id}
+	if seen == nil {
+		seen = make(map[retireKey]struct{})
+	}
+	if _, dup := seen[key]; dup {
+		return cancels, seen
+	}
+	seen[key] = struct{}{}
+	return append(cancels, cancelObligation{
+		pointerID: id,
+		typ:       typ,
+		primary:   primary,
+		button:    button,
+		buttons:   buttons,
+		pos:       pos,
+		targetID:  frozen.id,
+		frozen:    frozen,
+		livePref:  livePref,
+	}), seen
+}
+
+func (r *inputRouter) collectLeaves(
+	leaves []leaveObligation,
+	seen map[retireKey]struct{},
+	id PointerID,
+	typ PointerType,
+	primary bool,
+	buttons PointerButtons,
+	pos Point,
+	chain []NodeID,
+) ([]leaveObligation, map[retireKey]struct{}) {
+	for _, nid := range slices.Backward(chain) {
+		frozen, ok := r.buildLiveFrozenNode(nid)
+		if !ok {
+			continue
+		}
+		leaves, seen = appendUniqueLeave(leaves, seen, leaveObligation{
+			pointerID: id,
+			typ:       typ,
+			primary:   primary,
+			buttons:   buttons,
+			pos:       pos,
+			targetID:  nid,
+			frozen:    frozen,
+			livePref:  true,
+		})
+	}
+	return leaves, seen
+}
+
+func appendUniqueLeave(leaves []leaveObligation, seen map[retireKey]struct{}, ob leaveObligation) ([]leaveObligation, map[retireKey]struct{}) {
+	key := retireKey{pointerID: ob.pointerID, typ: ob.typ, targetID: ob.targetID}
+	if seen == nil {
+		seen = make(map[retireKey]struct{})
+	}
+	if _, dup := seen[key]; dup {
+		return leaves, seen
+	}
+	seen[key] = struct{}{}
+	return append(leaves, ob), seen
+}
+
+func (r *inputRouter) enqueueTouchLeaves(removed pointerSession, pos Point, buttons PointerButtons) {
+	leaves, _ := r.collectLeaves(nil, nil, removed.id, removed.typ, removed.primary, buttons, pos, removed.implicitChain)
+	for _, ob := range leaves {
+		r.enqueueLeaveObligation(ob)
+	}
+}
+
+func (r *inputRouter) enqueueRetireObligations(cancels []cancelObligation, losts []lostObligation, leaves []leaveObligation) {
+	for _, ob := range cancels {
+		r.enqueueCancelObligation(ob)
+	}
+	for _, ob := range losts {
+		r.enqueueLostObligation(ob)
+	}
+	for _, ob := range leaves {
+		r.enqueueLeaveObligation(ob)
+	}
+}
+
+func (r *inputRouter) enqueueCancelObligation(ob cancelObligation) {
+	if r.win == nil || r.win.pipeline == nil {
+		return
+	}
+	w := r.win
+	w.pipeline.enqueuePostEvent(func() {
+		if w.closed {
+			return
+		}
+		ev := PointerEvent{
+			Phase:     PointerCancel,
+			Type:      ob.typ,
+			Primary:   ob.primary,
+			Button:    ob.button,
+			Buttons:   ob.buttons,
+			PointerID: ob.pointerID,
+			Position:  ob.pos,
+		}
+		w.input.deliverDeferredPointer(ob.frozen, ev, ob.livePref)
+	})
+}
+
+func (r *inputRouter) enqueueLeaveObligation(ob leaveObligation) {
+	if r.win == nil || r.win.pipeline == nil {
+		return
+	}
+	w := r.win
+	w.pipeline.enqueuePostEvent(func() {
+		if w.closed {
+			return
+		}
+		ev := PointerEvent{
+			Phase:     PointerLeave,
+			Type:      ob.typ,
+			Primary:   ob.primary,
+			Button:    PointerButtonNone,
+			Buttons:   ob.buttons,
+			PointerID: ob.pointerID,
+			Position:  ob.pos,
+		}
+		w.input.deliverDeferredPointer(ob.frozen, ev, ob.livePref)
+	})
+}
+
+func (r *inputRouter) enqueueLostObligation(ob lostObligation) {
+	if r.win == nil || r.win.pipeline == nil || ob.onLost == nil {
+		return
+	}
+	w := r.win
+	w.pipeline.enqueuePostEvent(func() {
+		if w.closed {
+			return
+		}
+		t := w.input.tree()
+		if ob.livePref && t != nil {
+			if n := t.arena.resolve(ob.targetID); nodeEligibleForPointer(n) {
+				cx, depth := w.input.pushEventCx(t, n, w.input.eventNow())
+				defer w.input.popEventCx(depth)
+				ob.onLost(cx)
+				return
+			}
+		}
+		ob.onLost(ob.frozenCx)
+	})
+}
+
+func (r *inputRouter) deliverDeferredPointer(frozen frozenInteractNode, ev PointerEvent, livePref bool) {
+	t := r.tree()
+	if livePref && t != nil {
+		if n := t.arena.resolve(frozen.id); nodeEligibleForPointer(n) && nodeHasPointerHandler(n) {
+			r.invokeNodePointer(t, n, ev)
+			return
+		}
+	}
+	if !frozen.hasPointerHandler() || frozen.offlineCx == nil {
+		return
+	}
+	ev.Target = frozen.id
+	if frozen.boundsValid {
+		ev.TargetSize = Size{Width: frozen.bounds.Width, Height: frozen.bounds.Height}
+		ev.LocalPosition = ev.Position.Sub(Point{X: frozen.bounds.X, Y: frozen.bounds.Y})
+	} else {
+		ev.TargetSize = Size{}
+		ev.LocalPosition = Point{}
+	}
+	invokePointerHandlers(frozen.offlineCx, ev, frozen.onPointer, frozen.wrapPointers)
+}

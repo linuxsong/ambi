@@ -402,6 +402,7 @@ func (idx *idIndex) pathOf(id NodeID) string {
 // external ID index, and scope dependency roots for a single tree instance.
 type treeStore struct {
 	app               *App
+	win               *Window
 	arena             nodeArena
 	layout            *layout.Tree
 	root              NodeID
@@ -510,6 +511,7 @@ func (t *treeStore) rootNode() *RenderNode {
 func (t *treeStore) baseCx() *Cx {
 	return &Cx{
 		app:            t.app,
+		win:            t.win,
 		tree:           t,
 		theme:          t.app.Theme(),
 		themeDep:       t.themeDep,

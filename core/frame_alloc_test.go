@@ -2,7 +2,11 @@
 
 package core
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+)
 
 func TestPaintBindingsSteadyFrameZeroAllocs(t *testing.T) {
 	app := NewApp()
@@ -115,5 +119,66 @@ func TestHoverPaintOnlyZeroAllocs(t *testing.T) {
 	}
 	if pipe.counters.Paints <= paintsBefore {
 		t.Fatalf("expected Paints to advance during hover toggle: %d -> %d", paintsBefore, pipe.counters.Paints)
+	}
+}
+
+func TestPointerMoveHoverSwitchZeroAllocs(t *testing.T) {
+	hoverStyle := NewStyle().Width(100).Height(40).Background(RGB(0x202020)).
+		Hover(NewStyle().Background(RGB(0x804020)).Build()).
+		Build()
+	rootEl := Row(
+		Div().Style(hoverStyle),
+		Div().Style(hoverStyle),
+	)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 rootEl,
+		Width:                400,
+		Height:               300,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+	pipe := hc.win.pipeline
+	ptA := Point{X: 50, Y: 20}
+	ptB := Point{X: 150, Y: 20}
+
+	// Warm hover chains, both double-buffered scenes, and lazy dynamicStyleCold storage.
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: ptA})
+	pipe.runFrame()
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: ptB})
+	pipe.runFrame()
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: ptA})
+	pipe.runFrame()
+
+	rendersBefore := pipe.counters.Renders
+	layoutsBefore := pipe.counters.Layouts
+	paintsBefore := pipe.counters.Paints
+	toB := false
+	allocs := testing.AllocsPerRun(100, func() {
+		prevPaints := pipe.counters.Paints
+		toB = !toB
+		pt := ptA
+		if toB {
+			pt = ptB
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: pt})
+		pipe.runFrame()
+		if pipe.counters.Paints != prevPaints+1 {
+			t.Fatalf("hover switch Paints did not advance by 1: %d -> %d", prevPaints, pipe.counters.Paints)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("PointerMove + runFrame cross-node hover switch allocated %v allocs/op, want 0", allocs)
+	}
+	if pipe.counters.Renders != rendersBefore {
+		t.Fatalf("Renders incremented during hover switch: %d -> %d", rendersBefore, pipe.counters.Renders)
+	}
+	if pipe.counters.Layouts != layoutsBefore {
+		t.Fatalf("Layouts incremented during hover switch: %d -> %d", layoutsBefore, pipe.counters.Layouts)
+	}
+	if pipe.counters.Paints <= paintsBefore {
+		t.Fatalf("expected Paints to advance during hover switch: %d -> %d", paintsBefore, pipe.counters.Paints)
 	}
 }

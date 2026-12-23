@@ -28,6 +28,23 @@ func (m Modifiers) Alt() bool { return m&ModifierAlt != 0 }
 // Command reports whether the Command/Meta/Super modifier is active.
 func (m Modifiers) Command() bool { return m&ModifierCommand != 0 }
 
+const modifierKnownMask = ModifierShift | ModifierControl | ModifierAlt | ModifierCommand
+
+// CaptureHandle identifies an explicit pointer capture held by a target node
+// within a specific window (32 B, ptrdata == 0).
+type CaptureHandle struct {
+	winID     uint64
+	pointerID PointerID
+	target    NodeID
+	gen       uint64
+}
+
+// Valid reports whether h carries a non-zero window ID, target NodeID, and
+// generation. MousePointerID (0) is a valid pointer ID.
+func (h CaptureHandle) Valid() bool {
+	return h.winID != 0 && h.target.Valid() && h.gen != 0
+}
+
 // PointerID uniquely identifies an active pointer stream within a window.
 type PointerID int
 

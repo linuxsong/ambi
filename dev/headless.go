@@ -227,6 +227,17 @@ func (h *Headless) EnableManualClock() {
 	h.handle.EnableManualClock()
 }
 
+// HitTest returns the topmost visible node at pt in window logical coordinates.
+// It returns (0, false) for nil, zero-value, or closed windows, non-finite
+// coordinates, and misses.
+func (h *Headless) HitTest(pt core.Point) (core.NodeID, bool) {
+	if h.isNil() {
+		return 0, false
+	}
+	id, ok := h.handle.HitTest(pt.X, pt.Y)
+	return core.NodeID(id), ok
+}
+
 // Counters returns the monotonic frame pipeline counters recorded for this
 // headless window.
 func (h *Headless) Counters() FrameCounters {

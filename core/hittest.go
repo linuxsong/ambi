@@ -1,0 +1,153 @@
+package core
+
+import (
+	"slices"
+
+	"github.com/linuxsong/ambi/internal/scene"
+)
+
+// eventGeometryNode projects a transparent host node (Component, Func,
+// ErrorBoundary) to its first visual descendant, returning nil for empty hosts.
+func eventGeometryNode(n *RenderNode) *RenderNode {
+	if n == nil {
+		return nil
+	}
+	if !n.isTransparentHost() {
+		return n
+	}
+	return firstVisualChild(n)
+}
+
+func (w *Window) hitTest(pt Point) (NodeID, bool) {
+	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil || !isFinite(pt.X) || !isFinite(pt.Y) {
+		return 0, false
+	}
+	n := hitTestNode(w.pipeline.tree.rootNode(), pt)
+	if n == nil {
+		return 0, false
+	}
+	return n.id, true
+}
+
+func hitTestNode(n *RenderNode, pt Point) *RenderNode {
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 {
+		return nil
+	}
+	// Prune using both subtree hitExtent and inherited parent clipRect so
+	// viewport-outside points and clipped ancestor-outside points are rejected
+	// without excluding a node's own border box or in-viewport overflow children.
+	if !n.hitExtent.Contains(pt) || !n.clipRect.Contains(pt) {
+		return nil
+	}
+	if len(n.children) > 0 && (n.flags&flagClips == 0 || hitInnerClip(n, pt)) {
+		for _, ch := range slices.Backward(n.children) {
+			if hit := hitTestNode(ch, pt); hit != nil {
+				return hit
+			}
+		}
+	}
+	if n.isTransparentHost() {
+		return nil
+	}
+	// Opacity(0) and flagDisabled nodes remain hit-testable and occlude siblings below.
+	rs, _ := n.effectiveResolvedStyle()
+	radii := resolvedRadii(rs, n.effectiveLayoutDir())
+	if pointInRoundedRect(n.bounds, radii, pt) {
+		return n
+	}
+	return nil
+}
+
+// pointInRoundedRect reports whether pt lies inside bounds rounded by CSS-normalized
+// corner radii (TL, TR, BR, BL), testing all four corner boxes independently in
+// float64 without midline splits.
+func pointInRoundedRect(bounds Rect, radii [4]float32, pt Point) bool {
+	if !bounds.Contains(pt) {
+		return false
+	}
+	if !hasPositiveRadius(radii) {
+		return true
+	}
+	nr := scene.NormalizeRadii(toSceneRect(bounds), radii)
+	lx := float64(pt.X) - float64(bounds.X)
+	ly := float64(pt.Y) - float64(bounds.Y)
+	w := float64(bounds.Width)
+	h := float64(bounds.Height)
+	if r := float64(nr[0]); r > 0 && lx < r && ly < r {
+		dx, dy := r-lx, r-ly
+		if dx*dx+dy*dy > r*r {
+			return false
+		}
+	}
+	if r := float64(nr[1]); r > 0 && lx > w-r && ly < r {
+		dx, dy := lx-(w-r), r-ly
+		if dx*dx+dy*dy > r*r {
+			return false
+		}
+	}
+	if r := float64(nr[2]); r > 0 && lx > w-r && ly > h-r {
+		dx, dy := lx-(w-r), ly-(h-r)
+		if dx*dx+dy*dy > r*r {
+			return false
+		}
+	}
+	if r := float64(nr[3]); r > 0 && lx < r && ly > h-r {
+		dx, dy := r-lx, ly-(h-r)
+		if dx*dx+dy*dy > r*r {
+			return false
+		}
+	}
+	return true
+}
+
+func insideCornerEllipse(towardX, towardY, rx, ry float64) bool {
+	if rx <= 0 || ry <= 0 || towardX <= 0 || towardY <= 0 {
+		return true
+	}
+	nx, ny := towardX/rx, towardY/ry
+	return nx*nx+ny*ny <= 1
+}
+
+// hitInnerClip matches Scene's PushClip / PushRoundedClip / PushInsetClip math
+// (aligned with internal/gpu/pipeline.go:126-194): inner border ellipses keep
+// outer corner centers fixed on n.bounds and shrink each semi-axis by the
+// adjacent border width, evaluating all four corner boxes independently in float64.
+func hitInnerClip(n *RenderNode, pt Point) bool {
+	rs, _ := n.effectiveResolvedStyle()
+	dir := n.effectiveLayoutDir()
+	borderW := resolvedBorderWidths(rs, dir)
+	inner := paddingBoxRect(n.bounds, borderW)
+	if !inner.Contains(pt) {
+		return false
+	}
+	radii := resolvedRadii(rs, dir)
+	if !hasPositiveRadius(radii) {
+		return true
+	}
+	if borderW == ([4]float32{}) {
+		return pointInRoundedRect(inner, radii, pt)
+	}
+	outerRadii := scene.NormalizeRadii(toSceneRect(n.bounds), radii)
+	top, right, bottom, left := float64(borderW[0]), float64(borderW[1]), float64(borderW[2]), float64(borderW[3])
+	sx := float64(n.bounds.X) + left
+	sy := float64(n.bounds.Y) + top
+	ex := float64(n.bounds.X) + float64(n.bounds.Width) - right
+	ey := float64(n.bounds.Y) + float64(n.bounds.Height) - bottom
+	px, py := float64(pt.X), float64(pt.Y)
+	r0, r1, r2, r3 := float64(outerRadii[0]), float64(outerRadii[1]), float64(outerRadii[2]), float64(outerRadii[3])
+
+	rxTL, ryTL := r0-left, r0-top
+	if !insideCornerEllipse(sx-px+rxTL, sy-py+ryTL, rxTL, ryTL) {
+		return false
+	}
+	rxTR, ryTR := r1-right, r1-top
+	if !insideCornerEllipse(px-ex+rxTR, sy-py+ryTR, rxTR, ryTR) {
+		return false
+	}
+	rxBR, ryBR := r2-right, r2-bottom
+	if !insideCornerEllipse(px-ex+rxBR, py-ey+ryBR, rxBR, ryBR) {
+		return false
+	}
+	rxBL, ryBL := r3-left, r3-bottom
+	return insideCornerEllipse(sx-px+rxBL, py-ey+ryBL, rxBL, ryBL)
+}

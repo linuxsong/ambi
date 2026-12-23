@@ -36,6 +36,7 @@ type HeadlessHandle interface {
 	EnableManualClock()
 	Inspect(id string) (InspectInfo, error)
 	InspectPath(path string) (InspectInfo, error)
+	HitTest(x, y float32) (uint64, bool)
 	Counters() FrameCounters
 	VerifyIncremental() error
 }

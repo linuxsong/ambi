@@ -127,6 +127,7 @@ func TestPublicAPIContracts(t *testing.T) {
 		divPtr func(*core.DivElement, core.PointerHandler) *core.DivElement,
 		onDrag func(*core.DivElement, core.DragHandler) *core.DivElement,
 		divCtx func(*core.DivElement, core.ContextMenuHandler) *core.DivElement,
+		nodeBounds func(*core.Cx, core.NodeID) (core.Rect, bool),
 		mods core.Modifiers,
 		ptrID core.PointerID,
 		phase core.PointerPhase,
@@ -138,6 +139,7 @@ func TestPublicAPIContracts(t *testing.T) {
 	) {
 		_, _, _, _, _, _, _, _, _ = add, sub, scale, contains, shift, ctrl, alt, cmd, btnMask
 		_, _, _, _, _, _, _, _, _ = btnsHas, onPtr, onCtx, disabled, onClick, onDbl, divPtr, onDrag, divCtx
+		_ = nodeBounds
 		_, _, _, _, _, _, _, _ = mods, ptrID, phase, ptrType, btn, btns, dragPhase, ctxSrc
 	}
 	checkD4461(
@@ -159,6 +161,7 @@ func TestPublicAPIContracts(t *testing.T) {
 		(*core.DivElement).OnPointer,
 		(*core.DivElement).OnDrag,
 		(*core.DivElement).OnContextMenu,
+		(*core.Cx).NodeBounds,
 		core.ModifierNone|core.ModifierShift|core.ModifierControl|core.ModifierAlt|core.ModifierCommand,
 		core.MousePointerID,
 		core.PointerMove|core.PointerDown|core.PointerUp|core.PointerEnter|core.PointerLeave|core.PointerCancel,

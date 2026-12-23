@@ -510,6 +510,7 @@ func (t *treeStore) rootNode() *RenderNode {
 func (t *treeStore) baseCx() *Cx {
 	return &Cx{
 		app:            t.app,
+		tree:           t,
 		theme:          t.app.Theme(),
 		themeDep:       t.themeDep,
 		layoutDir:      t.effectiveLayoutDir(),

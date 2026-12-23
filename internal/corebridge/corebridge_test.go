@@ -68,6 +68,7 @@ func (h *dummyHeadless) Errors() []error                         { return nil }
 func (h *dummyHeadless) EnableManualClock()                      { h.cfg.ManualClock = true }
 func (h *dummyHeadless) Inspect(string) (InspectInfo, error)     { return InspectInfo{}, nil }
 func (h *dummyHeadless) InspectPath(string) (InspectInfo, error) { return InspectInfo{}, nil }
+func (h *dummyHeadless) HitTest(float32, float32) (uint64, bool) { return 0, false }
 func (h *dummyHeadless) Counters() FrameCounters                 { return FrameCounters{} }
 func (h *dummyHeadless) VerifyIncremental() error                { return nil }
 

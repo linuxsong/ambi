@@ -624,6 +624,7 @@ type envScope struct {
 // Cx carries per-frame read, environment, animation clock, and lifecycle scope access.
 type Cx struct {
 	app            *App
+	tree           *treeStore
 	env            *envScope
 	theme          *Theme
 	themeDep       *sourceCore
@@ -765,6 +766,37 @@ func (cx *Cx) Batch(fn func()) {
 		return
 	}
 	cx.app.Batch(fn)
+}
+
+// NodeBounds returns the layout bounds of the live node identified by id in
+// window logical coordinates. Transparent hosts (Component, Func, ErrorBoundary)
+// project to their first visual descendant. Calling NodeBounds outside idle or
+// post-drain phases (or during VerifyReadOnly) panics with lifecyclePhaseError.
+func (cx *Cx) NodeBounds(id NodeID) (Rect, bool) {
+	if cx == nil {
+		return Rect{}, false
+	}
+	if cx.app != nil {
+		cx.app.checkUIThread("NodeBounds")
+		if cx.app.isVerifyReadOnly() {
+			panic(lifecyclePhaseError{op: "NodeBounds", phase: phaseVerifyReadOnly.String()})
+		}
+		if eff := cx.app.effectivePhase(); !phaseAllowsImmediateFlush(eff) {
+			panic(lifecyclePhaseError{op: "NodeBounds", phase: eff.String()})
+		}
+	}
+	if cx.tree == nil || !id.Valid() {
+		return Rect{}, false
+	}
+	n := cx.tree.arena.resolve(id)
+	if n == nil || n.flags&flagHidden != 0 {
+		return Rect{}, false
+	}
+	geom := eventGeometryNode(n)
+	if geom == nil || geom.flags&flagHidden != 0 {
+		return Rect{}, false
+	}
+	return geom.bounds, true
 }
 
 // paintReadCtx is the read-only FrameClock passed to PaintBindings callbacks.

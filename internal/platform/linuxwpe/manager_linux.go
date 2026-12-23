@@ -614,11 +614,11 @@ func (wh *WindowHosts) HostIsComposited(kind platform.HostKind) bool {
 // SyncScale updates the HiDPI scale factor of every live WebView host in this
 // window when display scale changes without changing logical HostSpec geometry.
 func (wh *WindowHosts) SyncScale(scale float32) {
-	if wh == nil || wh.closed || !wh.live() {
+	if !wh.isLive() {
 		return
 	}
 	for id, h := range wh.hosts {
-		if wh.closed || !wh.live() {
+		if !wh.isLive() {
 			return
 		}
 		if h != nil && wh.hosts[id] == h {
@@ -629,7 +629,7 @@ func (wh *WindowHosts) SyncScale(scale float32) {
 
 // SyncHosts implements platform.Window.SyncHosts.
 func (wh *WindowHosts) SyncHosts(specs []platform.HostSpec) {
-	if wh == nil || wh.closed || !wh.live() {
+	if !wh.isLive() {
 		return
 	}
 
@@ -849,6 +849,10 @@ func (wh *WindowHosts) post(fn func()) {
 		return
 	}
 	fn()
+}
+
+func (wh *WindowHosts) isLive() bool {
+	return wh != nil && !wh.closed && wh.live()
 }
 
 func (wh *WindowHosts) live() bool {

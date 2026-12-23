@@ -124,16 +124,25 @@ func (h *webViewHost) onOptionMenu(menu, rectPtr uintptr) bool {
 		rt.gObjectRef == nil {
 		return false
 	}
+	h.beginNative()
+	defer h.endNative()
+
 	h.closePopups()
+	if h.destroyed {
+		return false
+	}
 
 	n := int(rt.webkitOptionMenuGetNItems(menu))
-	if n <= 0 {
+	if n <= 0 || h.destroyed {
 		return false
 	}
 	capHint := min(n, 64)
 	items := make([]platform.WebViewOptionItem, 0, capHint)
 	indices := make([]uint32, 0, capHint)
 	for i := 0; i < n; i++ {
+		if h.destroyed {
+			return false
+		}
 		item := rt.webkitOptionMenuGetItem(menu, uint32(i))
 		if item == 0 {
 			continue
@@ -146,7 +155,7 @@ func (h *webViewHost) onOptionMenu(menu, rectPtr uintptr) bool {
 			Selected: rt.webkitOptionMenuItemIsSelected(item) != 0,
 		})
 	}
-	if len(items) == 0 {
+	if len(items) == 0 || h.destroyed {
 		return false
 	}
 
@@ -183,6 +192,9 @@ func (h *webViewHost) selectOptionMenu(reqID uint64, ok bool, index int) {
 	if h.destroyed || h.optMenu == nil || h.optMenu.reqID != reqID {
 		return
 	}
+	h.beginNative()
+	defer h.endNative()
+
 	pm := h.optMenu
 	h.optMenu = nil
 	if pm.obj == 0 || h.rt == nil {
@@ -199,12 +211,21 @@ func (h *webViewHost) onContextMenu(menu, hitTest uintptr) bool {
 	if h.destroyed || menu == 0 || rt == nil || rt.gObjectRef == nil {
 		return true
 	}
+	h.beginNative()
+	defer h.endNative()
+
 	h.closePopups()
+	if h.destroyed {
+		return true
+	}
 
 	x, y := float32(h.lastX), float32(h.lastY)
 	var px, py int32
 	if rt.webkitContextMenuGetPosition != nil && rt.webkitContextMenuGetPosition(menu, &px, &py) != 0 {
 		x, y = float32(px), float32(py)
+	}
+	if h.destroyed {
+		return true
 	}
 
 	var linkURI, imageURI, mediaURI string
@@ -222,11 +243,14 @@ func (h *webViewHost) onContextMenu(menu, hitTest uintptr) bool {
 			mediaURI = goString(rt.webkitHitTestResultGetMediaURI(hitTest))
 		}
 	}
+	if h.destroyed {
+		return true
+	}
 
 	actions := make(map[uint32]contextMenuActionEntry)
 	visited := make(map[uintptr]bool)
 	items := h.collectContextMenuItems(menu, actions, visited, 0, "", false)
-	if len(items) == 0 {
+	if h.destroyed || len(items) == 0 {
 		(&pendingContextMenu{actions: actions}).close(rt)
 		return true
 	}
@@ -360,11 +384,14 @@ func (h *webViewHost) activateContextMenu(reqID uint64, ok bool, actionID uint32
 	if h.destroyed || h.ctxMenu == nil || h.ctxMenu.reqID != reqID {
 		return
 	}
+	h.beginNative()
+	defer h.endNative()
+
 	pm := h.ctxMenu
 	h.ctxMenu = nil
 	defer pm.close(h.rt)
 
-	if !ok || h.rt == nil || h.wv == 0 {
+	if !ok || !h.nativeViewReady() {
 		return
 	}
 	act, found := pm.actions[actionID]
@@ -403,7 +430,7 @@ func (h *webViewHost) activateContextMenu(reqID uint64, ok bool, actionID uint32
 		return
 	case webkitContextMenuActionPaste:
 		h.mgr.syncExternalClipboardToWPE()
-		if rt.webkitWebViewExecEditingCommand != nil {
+		if h.nativeViewReady() && rt.webkitWebViewExecEditingCommand != nil {
 			rt.webkitWebViewExecEditingCommand(h.wv, "Paste")
 		}
 		return

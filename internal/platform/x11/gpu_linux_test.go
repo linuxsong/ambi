@@ -5,6 +5,7 @@ package x11
 import (
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -17,6 +18,65 @@ import (
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
+func skipOrRequireGPU(tb testing.TB, err error) {
+	tb.Helper()
+	if os.Getenv("AMBI_REQUIRE_GPU") == "1" {
+		tb.Fatalf("AMBI_REQUIRE_GPU=1, but gpu unavailable: %v", err)
+	}
+	tb.Skipf("gpu unavailable: %v", err)
+}
+
+type gpuFakeTBStop struct{}
+
+type gpuFakeTB struct {
+	testing.TB
+	skipped bool
+	fataled bool
+	msg     string
+}
+
+func (f *gpuFakeTB) Helper() {}
+func (f *gpuFakeTB) Skipf(format string, args ...any) {
+	f.skipped = true
+	f.msg = fmt.Sprintf(format, args...)
+	panic(gpuFakeTBStop{})
+}
+func (f *gpuFakeTB) Fatalf(format string, args ...any) {
+	f.fataled = true
+	f.msg = fmt.Sprintf(format, args...)
+	panic(gpuFakeTBStop{})
+}
+
+func TestSkipOrRequireGPU(t *testing.T) {
+	call := func(tb testing.TB, err error) {
+		tb.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatal("skipOrRequireGPU did not terminate test")
+			}
+			if _, ok := r.(gpuFakeTBStop); !ok {
+				panic(r)
+			}
+		}()
+		skipOrRequireGPU(tb, err)
+	}
+
+	t.Setenv("AMBI_REQUIRE_GPU", "")
+	tb := &gpuFakeTB{}
+	call(tb, errors.New("no vulkan adapter"))
+	if !tb.skipped || tb.fataled || tb.msg != "gpu unavailable: no vulkan adapter" {
+		t.Fatalf("unset: skipped=%v fataled=%v msg=%q", tb.skipped, tb.fataled, tb.msg)
+	}
+
+	t.Setenv("AMBI_REQUIRE_GPU", "1")
+	tb = &gpuFakeTB{}
+	call(tb, errors.New("no vulkan adapter"))
+	if tb.skipped || !tb.fataled || tb.msg != "AMBI_REQUIRE_GPU=1, but gpu unavailable: no vulkan adapter" {
+		t.Fatalf("required: skipped=%v fataled=%v msg=%q", tb.skipped, tb.fataled, tb.msg)
+	}
+}
+
 // TestX11GPUSurface presents a frame through internal/gpu (wgpu-native,
 // Vulkan Xlib surface) into an X11 window and reads the pixels back with
 // XGetImage. Built only with -tags ambigpu (scripts/linux/x11-test.sh sets
@@ -25,7 +85,7 @@ func TestX11GPUSurface(t *testing.T) {
 	requireX11(t)
 	lib, err := wgpunative.Load()
 	if errors.Is(err, wgpunative.ErrLibraryNotFound) {
-		t.Skipf("wgpu-native unavailable: %v", err)
+		skipOrRequireGPU(t, fmt.Errorf("wgpu-native unavailable: %w", err))
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -41,6 +101,7 @@ func TestX11GPUSurface(t *testing.T) {
 	purego.RegisterLibFunc(&getPixel, xl, "XGetPixel")
 	purego.RegisterLibFunc(&destroyImage, xl, "XDestroyImage")
 
+	var noAdapterErr error
 	runHarness(t, func(h *harness) {
 		tx := h.tx
 		r := &recorder{}
@@ -87,7 +148,8 @@ func TestX11GPUSurface(t *testing.T) {
 		})
 		if setupErr != nil {
 			if ctx == nil && errors.Is(setupErr, webgpu.ErrNoAdapter) {
-				h.t.Skipf("no Vulkan adapter for the X11 surface: %v", setupErr)
+				noAdapterErr = fmt.Errorf("no Vulkan adapter for the X11 surface: %w", setupErr)
+				return
 			}
 			h.fatalf("gpu: %v", setupErr)
 		}
@@ -130,4 +192,7 @@ func TestX11GPUSurface(t *testing.T) {
 		})
 		h.waitFor("window destroyed", func() bool { return !tx.exists(w.id) }, func() string { return fmt.Sprint(r.closed) })
 	})
+	if noAdapterErr != nil {
+		skipOrRequireGPU(t, noAdapterErr)
+	}
 }

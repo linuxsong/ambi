@@ -130,9 +130,13 @@ resolve_ci_base() {
 }
 
 list_host_buildable_dirs() {
-	local mod_path imp pkg_list
+	local tags=${1:-} mod_path imp pkg_list
+	local tag_args=()
+	if [[ -n $tags ]]; then
+		tag_args=(-tags "$tags")
+	fi
 	mod_path=$(go list -m -f '{{.Path}}') || return $?
-	pkg_list=$(go list -f '{{if or (gt (len .GoFiles) 0) (gt (len .TestGoFiles) 0) (gt (len .XTestGoFiles) 0)}}{{.ImportPath}}{{end}}' ./...) || return $?
+	pkg_list=$(go list ${tag_args[@]+"${tag_args[@]}"} -f '{{if or (gt (len .GoFiles) 0) (gt (len .TestGoFiles) 0) (gt (len .XTestGoFiles) 0)}}{{.ImportPath}}{{end}}' ./...) || return $?
 	while IFS= read -r imp; do
 		[[ -n $imp ]] || continue
 		if [[ $imp == "$mod_path" ]]; then
@@ -141,6 +145,51 @@ list_host_buildable_dirs() {
 			printf './%s\n' "${imp#"$mod_path"/}"
 		fi
 	done <<<"$pkg_list"
+}
+
+match_changed_dirs() {
+	local raw_sorted=$1 host_dirs=$2
+	[[ -n $host_dirs ]] || return 0
+	local host_sorted
+	host_sorted=$(printf '%s\n' "$host_dirs" | LC_ALL=C sort -u)
+	LC_ALL=C comm -12 <(printf '%s\n' "$raw_sorted") <(printf '%s\n' "$host_sorted")
+}
+
+filter_explicit_targets() {
+	local tags=$1
+	shift
+	local mod_path list_out kind imp errstr
+	local tag_args=()
+	if [[ -n $tags ]]; then
+		tag_args=(-tags "$tags")
+	fi
+	mod_path=$(go list -m -f '{{.Path}}') || return $?
+	# Use go list -e so build-constraint-only exclusions can be skipped per pass
+	# while real load errors (package conflicts, missing paths) still fail hard.
+	list_out=$(go list -e ${tag_args[@]+"${tag_args[@]}"} -f '{{if .Error}}{{printf "ERR\t%s\t%q\n" .ImportPath .Error.Err}}{{else if or (gt (len .GoFiles) 0) (gt (len .TestGoFiles) 0) (gt (len .XTestGoFiles) 0)}}{{printf "OK\t%s\n" .ImportPath}}{{else}}{{printf "EMPTY\t%s\n" .ImportPath}}{{end}}' -- "$@") || return $?
+	while IFS=$'\t' read -r kind imp errstr; do
+		case $kind in
+		OK)
+			if [[ $imp == "$mod_path" ]]; then
+				printf '.\n'
+			elif [[ $imp == "$mod_path"/* ]]; then
+				printf './%s\n' "${imp#"$mod_path"/}"
+			else
+				printf '%s\n' "$imp"
+			fi
+			;;
+		ERR)
+			if [[ $errstr == *"build constraints exclude all Go files"* ]]; then
+				continue
+			fi
+			echo "lint-diff: go list error for $imp: $errstr" >&2
+			return 1
+			;;
+		EMPTY | "")
+			continue
+			;;
+		esac
+	done <<<"$list_out" | LC_ALL=C sort -u
 }
 
 base_ref="origin/main"
@@ -266,7 +315,8 @@ if [[ ${#pkgs[@]} -gt 0 ]]; then
 	explicit_targets=1
 fi
 
-lint_pkgs=()
+lint_default_pkgs=()
+lint_metrics_pkgs=()
 if [[ $explicit_targets -eq 0 ]]; then
 	changed_files=()
 	while IFS= read -r -d '' f; do
@@ -291,17 +341,28 @@ if [[ $explicit_targets -eq 0 ]]; then
 		raw_dirs[${#raw_dirs[@]}]=$dir
 	done
 
-	host_dirs=$(list_host_buildable_dirs)
-	if [[ -n $host_dirs ]]; then
-		raw_sorted=$(printf '%s\n' "${raw_dirs[@]}" | LC_ALL=C sort -u)
-		host_sorted=$(printf '%s\n' "$host_dirs" | LC_ALL=C sort -u)
-		matched_dirs=$(LC_ALL=C comm -12 <(printf '%s\n' "$raw_sorted") <(printf '%s\n' "$host_sorted"))
-		while IFS= read -r dir; do
-			[[ -n $dir ]] && lint_pkgs[${#lint_pkgs[@]}]=$dir
-		done <<<"$matched_dirs"
-	fi
+	raw_sorted=$(printf '%s\n' "${raw_dirs[@]}" | LC_ALL=C sort -u)
+	host_default_dirs=$(list_host_buildable_dirs "")
+	matched_default=$(match_changed_dirs "$raw_sorted" "$host_default_dirs")
+	while IFS= read -r dir; do
+		[[ -n $dir ]] && lint_default_pkgs[${#lint_default_pkgs[@]}]=$dir
+	done <<<"$matched_default"
+
+	host_metrics_dirs=$(list_host_buildable_dirs "ambi_metrics")
+	matched_metrics=$(match_changed_dirs "$raw_sorted" "$host_metrics_dirs")
+	while IFS= read -r dir; do
+		[[ -n $dir ]] && lint_metrics_pkgs[${#lint_metrics_pkgs[@]}]=$dir
+	done <<<"$matched_metrics"
 else
-	lint_pkgs=("${pkgs[@]}")
+	matched_default=$(filter_explicit_targets "" "${pkgs[@]}")
+	while IFS= read -r dir; do
+		[[ -n $dir ]] && lint_default_pkgs[${#lint_default_pkgs[@]}]=$dir
+	done <<<"$matched_default"
+
+	matched_metrics=$(filter_explicit_targets "ambi_metrics" "${pkgs[@]}")
+	while IFS= read -r dir; do
+		[[ -n $dir ]] && lint_metrics_pkgs[${#lint_metrics_pkgs[@]}]=$dir
+	done <<<"$matched_metrics"
 fi
 
 if ! golangci_bin=$(find_golangci_lint); then
@@ -310,9 +371,15 @@ if ! golangci_bin=$(find_golangci_lint); then
 fi
 check_golangci_lint_version "$golangci_bin"
 
-if [[ ${#lint_pkgs[@]} -gt 0 ]]; then
-	echo "lint-diff: running golangci-lint ($lint_flag) on ${#lint_pkgs[@]} package(s): ${lint_pkgs[*]}"
-	"$golangci_bin" run "$lint_flag" "${lint_pkgs[@]}"
+if [[ ${#lint_default_pkgs[@]} -gt 0 || ${#lint_metrics_pkgs[@]} -gt 0 ]]; then
+	if [[ ${#lint_default_pkgs[@]} -gt 0 ]]; then
+		echo "lint-diff: running golangci-lint ($lint_flag) on ${#lint_default_pkgs[@]} package(s): ${lint_default_pkgs[*]}"
+		"$golangci_bin" run "$lint_flag" "${lint_default_pkgs[@]}"
+	fi
+	if [[ ${#lint_metrics_pkgs[@]} -gt 0 ]]; then
+		echo "lint-diff: running golangci-lint (--build-tags=ambi_metrics $lint_flag) on ${#lint_metrics_pkgs[@]} package(s): ${lint_metrics_pkgs[*]}"
+		"$golangci_bin" run --build-tags=ambi_metrics "$lint_flag" "${lint_metrics_pkgs[@]}"
+	fi
 else
 	echo "lint-diff: no host-buildable Go packages touched; skipping golangci-lint"
 fi

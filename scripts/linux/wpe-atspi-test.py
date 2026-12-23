@@ -105,6 +105,60 @@ def walk(bus, dest, path, depth, max_depth, seen, out):
             walk(bus, child_dest, child_path, depth + 1, max_depth, seen, out)
 
 
+def read_log_tail(logf, limit=65536):
+    logf.flush()
+    logf.seek(0, os.SEEK_END)
+    size = logf.tell()
+    start = max(0, size - limit)
+    logf.seek(start)
+    data = logf.read(limit)
+    text = data.decode("utf-8", errors="replace")
+    if start > 0:
+        return f"[truncated {start} bytes]\n{text}"
+    return text
+
+
+def stop_process(proc, timeout=5):
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=timeout)
+
+
+def run_fixture_with_log(cmd, env, poll_fn, timeout=15.0, poll_interval=0.15, log_tail_bytes=65536):
+    # Redirect stdout+stderr to an unlinked temporary file instead of PIPE so
+    # chatty fixtures (>64 KiB) never deadlock while the parent polls AT-SPI.
+    with tempfile.TemporaryFile(mode="w+b") as logf:
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=logf,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.monotonic() + timeout
+        last_result = None
+        try:
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    proc.wait(timeout=2)
+                    raise RuntimeError(
+                        f"fixture exited prematurely rc={proc.returncode}\noutput:\n"
+                        f"{read_log_tail(logf, log_tail_bytes)}"
+                    )
+                done, last_result = poll_fn()
+                if done:
+                    return True, last_result, ""
+                time.sleep(poll_interval)
+            stop_process(proc)
+            return False, last_result, read_log_tail(logf, log_tail_bytes)
+        finally:
+            stop_process(proc)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", choices=("wayland", "x11"), required=True)
@@ -122,78 +176,55 @@ def main():
     env.pop("AMBI_ACCESSKIT", None)
     env.pop("AMBI_AGENT", None)
 
+    def poll_atspi():
+        nodes = []
+        seen = set()
+        try:
+            apps, = call(a11y_bus, REGISTRY, ROOT, ACCESSIBLE, "GetChildren")
+        except GLib.Error:
+            apps = []
+        for dest, path in apps:
+            walk(a11y_bus, dest, path, 0, 12, seen, nodes)
+        flags = (
+            any("WebView Stage 3 Linux test" in name for _, _, _, name in nodes),
+            any("Ambi Host Button" in name for _, _, _, name in nodes),
+            any("loaded:1 err:0" in name for _, _, _, name in nodes),
+            any("Ambi WPE Accessibility Heading" in name for _, _, _, name in nodes),
+            any("Ambi Web DOM Button" in name for _, _, _, name in nodes),
+        )
+        return all(flags), (nodes, flags)
+
     with tempfile.TemporaryDirectory(prefix="ambi-wpe-atspi-") as tmpdir:
-        proc = subprocess.Popen(
+        ok, result, tail = run_fixture_with_log(
             [args.binary, tmpdir],
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            poll_fn=poll_atspi,
+            timeout=15.0,
+            poll_interval=0.15,
         )
-        try:
-            found_accesskit_window = False
-            found_accesskit_btn = False
-            found_accesskit_status = False
-            found_web_heading = False
-            found_web_button = False
-            last_nodes = []
-            deadline = time.monotonic() + 15.0
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    out, err = proc.communicate(timeout=2)
-                    raise RuntimeError(
-                        f"fixture exited prematurely rc={proc.returncode}\nstdout:\n{out}\nstderr:\n{err}"
-                    )
-                nodes = []
-                seen = set()
-                try:
-                    apps, = call(a11y_bus, REGISTRY, ROOT, ACCESSIBLE, "GetChildren")
-                except GLib.Error:
-                    apps = []
-                for dest, path in apps:
-                    walk(a11y_bus, dest, path, 0, 12, seen, nodes)
-                last_nodes = nodes
-                found_accesskit_window = any("WebView Stage 3 Linux test" in name for _, _, _, name in nodes)
-                found_accesskit_btn = any("Ambi Host Button" in name for _, _, _, name in nodes)
-                found_accesskit_status = any("loaded:1 err:0" in name for _, _, _, name in nodes)
-                found_web_heading = any("Ambi WPE Accessibility Heading" in name for _, _, _, name in nodes)
-                found_web_button = any("Ambi Web DOM Button" in name for _, _, _, name in nodes)
-                if (
-                    found_accesskit_window
-                    and found_accesskit_btn
-                    and found_accesskit_status
-                    and found_web_heading
-                    and found_web_button
-                ):
-                    break
-                time.sleep(0.15)
+        last_nodes, flags = result if result is not None else ([], (False,) * 5)
+        (
+            found_accesskit_window,
+            found_accesskit_btn,
+            found_accesskit_status,
+            found_web_heading,
+            found_web_button,
+        ) = flags
 
-            print(f"backend={args.backend} total_atspi_nodes={len(last_nodes)}")
-            print(
-                f"found_accesskit_window={found_accesskit_window} found_accesskit_btn={found_accesskit_btn} "
-                f"found_accesskit_status={found_accesskit_status} found_web_heading={found_web_heading} "
-                f"found_web_button={found_web_button}"
-            )
-            for depth, dest, role, name in last_nodes:
-                if name:
-                    print(f"{'  ' * depth}[{role}] {name!r} ({dest})")
-            if not (
-                found_accesskit_window
-                and found_accesskit_btn
-                and found_accesskit_status
-                and found_web_heading
-                and found_web_button
-            ):
-                return 1
-            return 0
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
+        print(f"backend={args.backend} total_atspi_nodes={len(last_nodes)}")
+        print(
+            f"found_accesskit_window={found_accesskit_window} found_accesskit_btn={found_accesskit_btn} "
+            f"found_accesskit_status={found_accesskit_status} found_web_heading={found_web_heading} "
+            f"found_web_button={found_web_button}"
+        )
+        for depth, dest, role, name in last_nodes:
+            if name:
+                print(f"{'  ' * depth}[{role}] {name!r} ({dest})")
+        if not ok:
+            if tail:
+                print(f"fixture log tail:\n{tail}", file=sys.stderr)
+            return 1
+        return 0
 
 
 if __name__ == "__main__":

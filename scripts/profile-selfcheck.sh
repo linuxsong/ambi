@@ -95,11 +95,130 @@ for ((i = 1; i <= rounds; i++)); do
   done
   echo "profile-selfcheck: round $i/$rounds"
 done
-if command -v benchstat >/dev/null; then
-  (cd "$work" && benchstat default metrics)
-else
-  (cd "$work" && go run golang.org/x/perf/cmd/benchstat@v0.0.0-20261009192801-be2c69fb417e default metrics) ||
-    grep -h '^Benchmark' "$work/default" "$work/metrics"
+max_overhead_pct=${AMBI_PROFILE_MAX_OVERHEAD_PCT:-10.0}
+if ! awk -v v="$max_overhead_pct" 'BEGIN { exit !(v ~ /^([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$/ && v+0 >= 0) }'; then
+  echo "profile-selfcheck: invalid AMBI_PROFILE_MAX_OVERHEAD_PCT=$max_overhead_pct" >&2
+  exit 1
 fi
+
+benchstat_cmd_str=${AMBI_TEST_BENCHSTAT:-go run golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c}
+read -r -a benchstat_cmd <<<"$benchstat_cmd_str"
+benchstat_out="$work/benchstat.txt"
+"${benchstat_cmd[@]}" "default=$work/default" "metrics=$work/metrics" | tee "$benchstat_out"
+
+LC_ALL=C awk -v max_pct="$max_overhead_pct" '
+  function is_footnote(tok) {
+    return (tok ~ /^(¹|²|³|⁰|⁴|⁵|⁶|⁷|⁸|⁹|\*)+$/)
+  }
+  {
+    line = $0
+    if (index(line, "│") > 0) {
+      if (line ~ /│[[:space:]]*sec\/op[[:space:]]*│/) {
+        in_sec = 1
+        next
+      }
+      if (line ~ /│[[:space:]]*(B\/op|allocs\/op|.*\/op|.*\/s|bytes|s)[[:space:]]*│/) {
+        in_sec = 0
+        next
+      }
+    }
+    if (line ~ /^[[:space:]]*$/) {
+      in_sec = 0
+      next
+    }
+    if (!in_sec) {
+      next
+    }
+    trimmed = line
+    sub(/^[[:space:]]+/, "", trimmed)
+    if (trimmed !~ /^ProfileOverhead([\/-]|[[:space:]]|$)/) {
+      next
+    }
+    matched++
+    n = split(trimmed, f, /[[:space:]]+/)
+    pidx = 0
+    for (i = 2; i <= n; i++) {
+      if (f[i] ~ /^\((p|n)=/) {
+        pidx = i
+        break
+      }
+    }
+    if (pidx < 2) {
+      printf "profile-selfcheck: unable to locate (p=/(n= clause in benchstat row: %s\n", trimmed >"/dev/stderr"
+      bad = 1
+      next
+    }
+    didx = pidx - 1
+    while (didx >= 2 && is_footnote(f[didx])) {
+      didx--
+    }
+    delta = f[didx]
+    sub(/(¹|²|³|⁰|⁴|⁵|⁶|⁷|⁸|⁹)+$/, "", delta)
+    if (delta == "~") {
+      next
+    }
+    if (delta == "?") {
+      printf "profile-selfcheck: inconclusive benchstat delta (?) in row: %s\n", trimmed >"/dev/stderr"
+      bad = 1
+      next
+    }
+    if (delta ~ /^-[0-9]+(\.[0-9]+)?%$/) {
+      next
+    }
+    if (delta ~ /^\+[0-9]+(\.[0-9]+)?%$/) {
+      val = delta
+      sub(/^\+/, "", val)
+      sub(/%$/, "", val)
+      if (val + 0 > max_pct + 0) {
+        printf "profile-selfcheck: ProfileOverhead delta %s exceeds limit +%s%%: %s\n", delta, max_pct, trimmed >"/dev/stderr"
+        bad = 1
+      }
+      next
+    }
+    printf "profile-selfcheck: unrecognized benchstat delta %q in row: %s\n", delta, trimmed >"/dev/stderr"
+    bad = 1
+  }
+  END {
+    if (matched < 1) {
+      print "profile-selfcheck: no ProfileOverhead rows found under │ sec/op │ section" >"/dev/stderr"
+      exit 1
+    }
+    if (bad) {
+      exit 1
+    }
+  }
+' "$benchstat_out"
+
 # The recording alone, per frame, with no frame work around it.
-(cd ui && "$work/metrics.test" -test.run '^$' -test.bench '^BenchmarkProfileRecording$' -test.benchmem -test.count=5) | grep '^Benchmark'
+rec_out="$work/recording.txt"
+(cd ui && "$work/metrics.test" -test.run '^$' -test.bench '^BenchmarkProfileRecording$' -test.benchmem -test.count=5) >"$rec_out"
+cat "$rec_out" | grep '^Benchmark' || true
+awk '
+  /^BenchmarkProfileRecording([\/-]|[[:space:]])/ {
+    matched++
+    found_alloc = 0
+    for (i = 2; i <= NF; i++) {
+      if ($i == "allocs/op") {
+        found_alloc = 1
+        if ($(i-1) != "0") {
+          printf "profile-selfcheck: BenchmarkProfileRecording allocated %s allocs/op: %s\n", $(i-1), $0 >"/dev/stderr"
+          bad = 1
+        }
+        break
+      }
+    }
+    if (!found_alloc) {
+      printf "profile-selfcheck: BenchmarkProfileRecording line missing allocs/op: %s\n", $0 >"/dev/stderr"
+      bad = 1
+    }
+  }
+  END {
+    if (matched < 1) {
+      print "profile-selfcheck: no BenchmarkProfileRecording output lines matched" >"/dev/stderr"
+      exit 1
+    }
+    if (bad) {
+      exit 1
+    }
+  }
+' "$rec_out"

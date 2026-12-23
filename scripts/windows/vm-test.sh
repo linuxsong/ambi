@@ -476,7 +476,7 @@ build_job() {
 	printf 'set "work=%%SystemDrive%%\\ambi-job"\r\n' >>"$job/run.cmd"
 	# The agent runs in the auto-logon session, on the interactive desktop:
 	# the tests that open real windows and send them input run too.
-	printf 'set AMBI_GUI_TESTS=1\r\nset AMBI_GPU_ERROR_DIALOG=0\r\nset "AMBI_VM_SCREENSHOTS=%%~dp0screenshots"\r\nset "AMBI_VM_ARTIFACTS=%%~dp0artifacts"\r\n' >>"$job/run.cmd"
+	printf 'set AMBI_GUI_TESTS=1\r\nset AMBI_REQUIRE_GPU=1\r\nset AMBI_GPU_ERROR_DIALOG=0\r\nset "AMBI_VM_SCREENSHOTS=%%~dp0screenshots"\r\nset "AMBI_VM_ARTIFACTS=%%~dp0artifacts"\r\n' >>"$job/run.cmd"
 	# Keep the probe credentials in sync with vm-setup.cmd. Leave them
 	# unset on older images that lack the standard local account.
 	printf 'set AMBI_AGENT_PROBE_USER=\r\nset AMBI_AGENT_PROBE_PASSWORD=\r\nnet user ambi-probe >nul 2>&1\r\nif not errorlevel 1 (\r\n  set AMBI_AGENT_PROBE_USER=ambi-probe\r\n  set AMBI_AGENT_PROBE_PASSWORD=SocketVM-2026\r\n)\r\n' >>"$job/run.cmd"
@@ -642,8 +642,10 @@ run_job() {
 	fi
 	# The VM has the GPU, WebView2, and AccessKit libraries: no test may skip
 	# for lack of them. Platform-specific and opt-in tests skip (as in ci.yml).
-	if grep -E 'no usable GPU adapter|library not found|no GPU renderer|no installed AccessKit library|AccessKit library not available|win32: AccessKit unavailable' "$result"; then
-		die "tests were skipped or degraded without GPU or AccessKit (log: $dir/last-result.log)"
+	bash "$root/scripts/check-no-gpu-skip.sh" "$result" ||
+		die "tests were skipped or degraded without GPU (log: $dir/last-result.log)"
+	if grep -E 'no installed AccessKit library|AccessKit library not available|win32: AccessKit unavailable' "$result"; then
+		die "tests were skipped or degraded without AccessKit (log: $dir/last-result.log)"
 	fi
 	if grep -qE '^--- SKIP: TestOnNextFrameInWindow \(' "$result"; then
 		die "TestOnNextFrameInWindow skipped in Windows VM (log: $dir/last-result.log)"

@@ -7,18 +7,74 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export GOOS=js GOARCH=wasm
-packages=$(go list ./... |
-  grep -vE '^github\.com/linuxsong/ambi/(cmd|e2e|scripts)(/|$)|^github\.com/linuxsong/ambi/internal/cmd/ambi-test$')
+
+list_selected_packages() {
+  local all_pkgs
+  all_pkgs=$(go list ./...)
+  printf '%s\n' "$all_pkgs" |
+    { grep -vE '^github\.com/linuxsong/ambi/(cmd|e2e|scripts)(/|$)|^github\.com/linuxsong/ambi/internal/cmd/ambi-test(/|$)' || [[ $? -eq 1 ]]; }
+}
+
 if [[ ${1:-} == --list ]]; then
-  printf '%s\n' "$packages"
+  list_selected_packages
   exit 0
 fi
-command -v node >/dev/null || { echo "wasm-test: node is required"; exit 1; }
+
+command -v node >/dev/null || { echo "wasm-test: node is required" >&2; exit 1; }
+
+has_pkg=0
+term_idx=-1
+args=("$@")
+i=0
+while (( i < ${#args[@]} )); do
+  tok=${args[$i]}
+  case "$tok" in
+    --|-args|--args)
+      term_idx=$i
+      break
+      ;;
+    --*=*|-*=*)
+      i=$((i + 1))
+      continue
+      ;;
+    -*)
+      name=${tok#-}
+      name=${name#-}
+      case "$name" in
+        p|run|skip|bench|benchtime|count|cpu|parallel|timeout|tags|fuzz|fuzztime|fuzzminimizetime|list|shuffle|vet|outputdir|covermode|coverpkg|coverprofile|cpuprofile|memprofile|memprofilerate|blockprofile|blockprofilerate|mutexprofile|mutexprofilefraction|trace|o|exec|ldflags|gcflags|asmflags|mod|modfile|overlay|pkgdir|C|toolexec|buildmode|compiler|gccgoflags|installsuffix|pgo)
+          i=$((i + 2))
+          continue
+          ;;
+        *)
+          i=$((i + 1))
+          continue
+          ;;
+      esac
+      ;;
+    *)
+      has_pkg=1
+      i=$((i + 1))
+      ;;
+  esac
+done
+
+if (( has_pkg == 1 )); then
+  exec go test -exec "$PWD/scripts/wasm-exec.sh" "$@"
+fi
+
+packages=$(list_selected_packages)
 if [[ -z $packages ]]; then
   echo "wasm-test: no packages selected" >&2
   exit 1
 fi
-set -f
-# Split the newline-delimited import paths from go list.
-# shellcheck disable=SC2086
-go test -exec "$PWD/scripts/wasm-exec.sh" "$@" $packages
+pkg_list=()
+while IFS= read -r pkg; do
+  [[ -n $pkg ]] && pkg_list[${#pkg_list[@]}]=$pkg
+done <<<"$packages"
+
+if (( term_idx >= 0 )); then
+  before=("${args[@]:0:$term_idx}")
+  after=("${args[@]:$term_idx}")
+  exec go test -exec "$PWD/scripts/wasm-exec.sh" ${before[@]+"${before[@]}"} "${pkg_list[@]}" "${after[@]}"
+fi
+exec go test -exec "$PWD/scripts/wasm-exec.sh" ${args[@]+"${args[@]}"} "${pkg_list[@]}"

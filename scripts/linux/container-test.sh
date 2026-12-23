@@ -542,6 +542,9 @@ run_group() {
   if [[ $group == loads ]]; then
     docker_env+=(-e "AMBI_LOAD_DURATION=${AMBI_LOAD_DURATION:-}" -e "AMBI_LOAD_STARTUPS=${AMBI_LOAD_STARTUPS:-}" -e "AMBI_LOAD_RUN=${AMBI_LOAD_RUN:-^TestLoad}")
   fi
+  if [[ $group == gpu ]]; then
+    docker_env+=(-e "AMBI_GPU_TEST_TIMEOUT=${AMBI_GPU_TEST_TIMEOUT:-18m}")
+  fi
   local go_build_volume
   if [[ $arch == arm64 ]]; then
     go_build_volume=ambi-gui-go-build
@@ -627,59 +630,59 @@ run_group() {
             scripts/linux/wpe-e2e-test.sh
             ;;
           gpu)
-            go test -p 1 -json -count=1 ./internal/gpu/ ./ui/ ./chart/ 2>&1 | python3 -c "$(cat <<\PY
-import collections
+            export AMBI_REQUIRE_GPU=1
+            gpu_timeout=${AMBI_GPU_TEST_TIMEOUT:-18m}
+            pkgs=(./internal/gpu/...)
+            required=("github.com/linuxsong/ambi/internal/gpu TestRenderQuads" "github.com/linuxsong/ambi/internal/gpu/wgpunative TestLoadFindsThirdParty")
+            if [[ -d ui ]]; then
+              pkgs+=(./ui/)
+              required+=("github.com/linuxsong/ambi/ui TestColorPickerRenderedPixels")
+            fi
+            if [[ -d chart ]]; then
+              pkgs+=(./chart/)
+              required+=("github.com/linuxsong/ambi/chart TestChartScreenshots")
+            fi
+            printf '%s\n' "${required[@]}" >/tmp/gpu.required
+            py_rc=0
+            go test -p 1 -json -count=1 -timeout "$gpu_timeout" "${pkgs[@]}" 2>&1 | python3 -c "$(cat <<\PY
 import json
-import re
 import sys
 
-skip_re = re.compile(
-    r"no usable GPU adapter|library not found|no GPU renderer|"
-    r"wgpu-native unavailable|wgpu-native not installed|"
-    r"GPU backend unavailable|real wgpu-native renderer unavailable"
-)
-required = (
-    ("github.com/linuxsong/ambi/internal/gpu", "TestRenderQuads"),
-    ("github.com/linuxsong/ambi/ui", "TestColorPickerRenderedPixels"),
-    ("github.com/linuxsong/ambi/chart", "TestChartScreenshots"),
-)
+required = []
+with open("/tmp/gpu.required", "r", encoding="utf-8") as rf:
+    for line in rf:
+        parts = line.strip().split()
+        if len(parts) == 2:
+            required.append((parts[0], parts[1]))
 
-outputs = collections.defaultdict(list)
 outcomes = {}
 pkg_failed = False
 
-for line in sys.stdin:
-    try:
-        ev = json.loads(line)
-    except json.JSONDecodeError:
-        sys.stdout.write(line)
-        continue
-    pkg = ev.get("Package", "")
-    test = ev.get("Test", "")
-    action = ev.get("Action", "")
-    out = ev.get("Output")
-    if out is not None:
-        sys.stdout.write(out)
-        if pkg and test:
-            outputs[(pkg, test)].append(out)
-    if pkg and action in ("pass", "fail", "skip"):
-        if test:
-            outcomes[(pkg, test)] = action
-        elif action == "fail":
+with open("/tmp/gpu.log", "w", encoding="utf-8") as logf:
+    for line in sys.stdin:
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            sys.stdout.write(line)
+            logf.write(line)
+            continue
+        pkg = ev.get("Package", "")
+        test = ev.get("Test", "")
+        action = ev.get("Action", "")
+        out = ev.get("Output")
+        if out is not None:
+            sys.stdout.write(out)
+            logf.write(out)
+        if pkg and action in ("pass", "fail", "skip"):
+            if test:
+                outcomes[(pkg, test)] = action
+            elif action == "fail":
+                pkg_failed = True
+        elif action == "build-fail":
             pkg_failed = True
-    elif action == "build-fail":
-        pkg_failed = True
 
 sys.stdout.flush()
 failed = pkg_failed
-for (pkg, test), action in outcomes.items():
-    if action != "skip":
-        continue
-    text = "".join(outputs.get((pkg, test), ()))
-    if skip_re.search(text):
-        print(f"container-test: gpu unavailable skip in {pkg} {test}", file=sys.stderr)
-        failed = True
-
 for key in required:
     status = outcomes.get(key)
     if status != "pass":
@@ -689,7 +692,10 @@ for key in required:
 if failed:
     sys.exit(1)
 PY
-)"
+)" || py_rc=$?
+            skip_rc=0
+            bash scripts/check-no-gpu-skip.sh /tmp/gpu.log || skip_rc=$?
+            (( py_rc == 0 && skip_rc == 0 )) || exit 1
             ;;
         esac
       ' bash "$group" "$oom_marker_in" \

@@ -7,9 +7,6 @@ import (
 	"os"
 	"testing"
 
-	"github.com/linuxsong/ambi/internal/gpu/webgpu"
-	"github.com/linuxsong/ambi/internal/gpu/wgpunative"
-
 	"github.com/ebitengine/purego"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
@@ -65,17 +62,7 @@ func newXWindow(t *testing.T, w, h uint32) (*xlib, platform.SurfaceTarget) {
 
 func TestSurfaceXlib(t *testing.T) {
 	x, target := newXWindow(t, 64, 48)
-	lib, err := wgpunative.Load()
-	if err != nil {
-		t.Skip(err)
-	}
-	device, err := wgpunative.Open(lib, &target)
-	if errors.Is(err, webgpu.ErrNoAdapter) {
-		t.Skip(err)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	device := openWGPU(t, &target)
 	c, err := NewContext(device)
 	if err != nil {
 		t.Fatal(err)

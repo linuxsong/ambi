@@ -4,6 +4,7 @@ package darwin
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"runtime"
@@ -109,7 +110,7 @@ func TestGUIRenderThreadMetalProbe(t *testing.T) {
 	requireVisibleGUI(t)
 	lib, err := wgpunative.Load()
 	if errors.Is(err, wgpunative.ErrLibraryNotFound) {
-		t.Skipf("wgpu-native unavailable (run scripts/fetch-wgpu.sh): %v", err)
+		skipOrRequireGPU(t, fmt.Errorf("wgpu-native unavailable (run scripts/fetch-wgpu.sh): %w", err))
 	}
 	if err != nil {
 		t.Fatal(err)

@@ -4,6 +4,8 @@ package wgpunative
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -149,11 +151,84 @@ func TestExecutablePathsPackaged(t *testing.T) {
 	}
 }
 
+func copyTestFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
 func TestLoadFindsThirdParty(t *testing.T) {
+	origLib := os.Getenv(LibraryEnv)
+	var origAbs string
+	if origLib != "" {
+		abs, err := filepath.Abs(origLib)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origAbs = abs
+	}
 	t.Setenv(LibraryEnv, "")
 	lib, err := Load()
+	if errors.Is(err, ErrLibraryNotFound) && origAbs != "" {
+		if _, statErr := os.Stat(origAbs); statErr == nil {
+			libName, nameErr := libraryFileName()
+			if nameErr != nil {
+				t.Fatal(nameErr)
+			}
+			relSuffix := filepath.Join("third_party", "wgpu", runtime.GOOS+"-"+runtime.GOARCH, libName)
+			if root, ok := strings.CutSuffix(filepath.Clean(origAbs), string(filepath.Separator)+relSuffix); ok {
+				if root == "" {
+					root = string(filepath.Separator)
+				}
+				t.Chdir(root)
+			} else {
+				tmp := t.TempDir()
+				dst := filepath.Join(tmp, relSuffix)
+				if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(origAbs, dst); err != nil {
+					if runtime.GOOS == "windows" {
+						// Windows LoadLibraryEx maps a loaded DLL for the process lifetime and never
+						// unloads it; use os.MkdirTemp with best-effort cleanup so t.TempDir() does
+						// not fail with Access is denied on copied DLLs.
+						copyDir, mkErr := os.MkdirTemp("", "ambi-wgpu-test-*") //nolint:usetesting // DLL mapped by LoadLibraryEx stays locked, so t.TempDir() cleanup fails on Windows.
+						if mkErr != nil {
+							t.Fatal(mkErr)
+						}
+						t.Cleanup(func() { _ = os.RemoveAll(copyDir) })
+						tmp = copyDir
+						dst = filepath.Join(tmp, relSuffix)
+						if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := copyTestFile(origAbs, dst); err != nil {
+						t.Fatal(err)
+					}
+				}
+				sub := filepath.Join(tmp, "a", "b")
+				if err := os.MkdirAll(sub, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Chdir(sub)
+			}
+			lib, err = Load()
+		}
+	}
 	if errors.Is(err, ErrLibraryNotFound) {
-		t.Skipf("wgpu-native not installed (run scripts/fetch-wgpu.sh): %v", err)
+		skipOrRequireGPU(t, fmt.Errorf("wgpu-native not installed (run scripts/fetch-wgpu.sh): %w", err))
 	}
 	if err != nil {
 		t.Fatal(err)

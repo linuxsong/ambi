@@ -160,7 +160,7 @@ const (
 	DefaultBenchstat          = "go run golang.org/x/perf/cmd/benchstat@v0.0.0-20261117185222-4febdb082b2c"
 	DefaultGUIDarwin          = "scripts/mac-gui-check.sh"
 	DefaultGUILinux           = "scripts/linux/container-test.sh all"
-	DefaultGUIWindows         = "scripts/windows/vm-test.sh ./internal/gpu ./internal/platform/win32 ./e2e"
+	DefaultGUIWindows         = "scripts/windows/vm-test.sh ./internal/gpu/... ./internal/platform/win32 ./e2e"
 	DefaultProfileRounds      = "10"
 	DefaultLoads              = "scripts/load-matrix.sh local"
 	DefaultLoadDuration       = "20s"

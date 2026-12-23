@@ -4,6 +4,7 @@ package wgpunative
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
@@ -12,7 +13,7 @@ import (
 func TestFaultOpenStages(t *testing.T) {
 	lib, err := Load()
 	if errors.Is(err, ErrLibraryNotFound) {
-		t.Skipf("wgpu-native unavailable: %v", err)
+		skipOrRequireGPU(t, fmt.Errorf("wgpu-native unavailable: %w", err))
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +56,7 @@ func TestFaultOpenStages(t *testing.T) {
 	webgpu.SetFaultForTest("")
 	dev, rep, err = OpenWithOptions(lib, nil, OpenOptions{})
 	if errors.Is(err, webgpu.ErrNoAdapter) {
-		t.Skipf("no GPU adapter accessible in this environment: %v", err)
+		skipOrRequireGPU(t, fmt.Errorf("no GPU adapter accessible in this environment: %w", err))
 	}
 	if err != nil {
 		t.Fatalf("clean OpenWithOptions failed: %v", err)

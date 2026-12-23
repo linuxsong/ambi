@@ -3,6 +3,8 @@
 package darwin
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -130,19 +132,19 @@ func TestGUIMetalLayerPresentationFeedbackAndTrayIsolation(t *testing.T) {
 
 	metalLib, err := purego.Dlopen("/System/Library/Frameworks/Metal.framework/Metal", purego.RTLD_NOW|purego.RTLD_GLOBAL)
 	if err != nil {
-		t.Skipf("Metal framework unavailable: %v", err)
+		skipOrRequireGPU(t, fmt.Errorf("Metal framework unavailable: %w", err))
 	}
 	var createDevice func() objc.ID
 	purego.RegisterLibFunc(&createDevice, metalLib, "MTLCreateSystemDefaultDevice")
 	device := createDevice()
 	if device == 0 {
-		t.Skip("no Metal GPU device available")
+		skipOrRequireGPU(t, errors.New("no Metal GPU device available"))
 	}
 	defer send(device, "release")
 
 	queue := send(device, "newCommandQueue")
 	if queue == 0 {
-		t.Skip("failed to create Metal command queue")
+		skipOrRequireGPU(t, errors.New("failed to create Metal command queue"))
 	}
 	defer send(queue, "release")
 

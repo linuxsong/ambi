@@ -223,7 +223,7 @@ func TestGUITrayPanel(t *testing.T) {
 	t.Run("GPURenderAndReopenLatencyAndHiddenZeroFrames", func(t *testing.T) {
 		lib, err := wgpunative.Load()
 		if errors.Is(err, wgpunative.ErrLibraryNotFound) {
-			t.Skipf("wgpu-native unavailable: %v", err)
+			skipOrRequireGPU(t, fmt.Errorf("wgpu-native unavailable: %w", err))
 		}
 		if err != nil {
 			t.Fatal(err)

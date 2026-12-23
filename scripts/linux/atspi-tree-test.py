@@ -45,6 +45,29 @@ def call(bus, destination, path, interface, method, args=None):
     ).unpack()
 
 
+def _is_remote_dbus_error(err, names):
+    return Gio.DBusError.get_remote_error(err) in names
+
+
+def _check_withdrawn(registry, pid, old_branch):
+    if not registry.is_enabled():
+        return registry.app(pid) is None and registry.absent(old_branch, allow_disconnected=True)
+    current = registry.app(pid)
+    if current is None:
+        return False
+    children = registry.app_children(*current, allow_disconnected=True)
+    if children != []:
+        return False
+    try:
+        return registry.absent(old_branch)
+    except GLib.Error as err:
+        # Handle disconnect TOCTOU between is_enabled() and absent(): retry via
+        # until() so the next iteration re-checks registry.is_enabled().
+        if _is_remote_dbus_error(err, (DBUS + ".Error.ServiceUnknown", DBUS + ".Error.NameHasNoOwner")):
+            return False
+        raise
+
+
 class Registry:
     def __init__(self, enabled):
         session = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -73,7 +96,7 @@ class Registry:
         try:
             self.events()
         except GLib.Error as err:
-            if Gio.DBusError.get_remote_error(err) != DBUS + ".Error.ServiceUnknown":
+            if not _is_remote_dbus_error(err, (DBUS + ".Error.ServiceUnknown",)):
                 raise
             return False
         return True
@@ -82,24 +105,36 @@ class Registry:
         children, = call(self.bus, destination, path, ACCESSIBLE, "GetChildren")
         return children
 
-    def app_children(self, destination, path):
+    def app_children(self, destination, path, allow_disconnected=False):
         # AccessKit embeds the application root before registering
         # org.a11y.atspi.Accessible on that path; retry only those startup
-        # not-ready errors so other D-Bus failures still surface immediately.
+        # not-ready errors (and disconnect errors when allowed) so other D-Bus
+        # failures still surface immediately.
+        allowed = (
+            DBUS + ".Error.UnknownInterface",
+            DBUS + ".Error.UnknownObject",
+        )
+        if allow_disconnected:
+            allowed += (
+                DBUS + ".Error.ServiceUnknown",
+                DBUS + ".Error.NameHasNoOwner",
+            )
         try:
             return self.children(destination, path)
         except GLib.Error as err:
-            if Gio.DBusError.get_remote_error(err) in (
-                DBUS + ".Error.UnknownInterface",
-                DBUS + ".Error.UnknownObject",
-            ):
+            if _is_remote_dbus_error(err, allowed):
                 return None
             raise
 
     def app(self, pid):
         for name, path in self.children(REGISTRY, ROOT):
-            process, = call(self.bus, DBUS, "/org/freedesktop/DBus", DBUS, "GetConnectionUnixProcessID",
-                            GLib.Variant("(s)", (name,)))
+            try:
+                process, = call(self.bus, DBUS, "/org/freedesktop/DBus", DBUS, "GetConnectionUnixProcessID",
+                                GLib.Variant("(s)", (name,)))
+            except GLib.Error as err:
+                if _is_remote_dbus_error(err, (DBUS + ".Error.NameHasNoOwner",)):
+                    continue
+                raise
             if process == pid:
                 assert path == ROOT, (name, path)
                 return name, path
@@ -107,13 +142,16 @@ class Registry:
 
     def absent(self, reference, allow_disconnected=False):
         name, path = reference
-        allowed = (DBUS + ".Error.UnknownObject", DBUS + ".Error.ServiceUnknown") if allow_disconnected else (
-            DBUS + ".Error.UnknownObject",
-        )
+        allowed = (DBUS + ".Error.UnknownObject",)
+        if allow_disconnected:
+            allowed += (
+                DBUS + ".Error.ServiceUnknown",
+                DBUS + ".Error.NameHasNoOwner",
+            )
         try:
             call(self.bus, name, path, DBUS + ".Introspectable", "Introspect")
         except GLib.Error as err:
-            if Gio.DBusError.get_remote_error(err) not in allowed:
+            if not _is_remote_dbus_error(err, allowed):
                 raise
             return True
         return False
@@ -742,13 +780,7 @@ def external_tree(registry, binary, title, library, backend):
             # with zero children; at-spi2-core 2.61+ flips IsEnabled=false on
             # zero listeners so AccessKit detaches the entire bus connection.
             def withdrawn():
-                if not registry.is_enabled():
-                    return registry.app(pid) is None and registry.absent(old_branch, allow_disconnected=True)
-                current = registry.app(pid)
-                if current is None:
-                    return False
-                children = registry.app_children(*current)
-                return children == [] and registry.absent(old_branch)
+                return _check_withdrawn(registry, pid, old_branch)
 
             until("window removed and old adapter branch unregistered", withdrawn)
             detached = not registry.is_enabled()

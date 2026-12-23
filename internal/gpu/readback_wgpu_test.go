@@ -3,33 +3,17 @@
 package gpu
 
 import (
-	"errors"
-	"fmt"
 	"runtime"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
-	"github.com/linuxsong/ambi/internal/gpu/wgpunative"
 )
 
 func openCountingWGPURenderContext(t *testing.T) (*Context, *countingRenderDevice) {
 	t.Helper()
 	runtime.LockOSThread()
 	t.Cleanup(runtime.UnlockOSThread)
-	lib, err := wgpunative.Load()
-	if errors.Is(err, wgpunative.ErrLibraryNotFound) {
-		skipOrRequireGPU(t, fmt.Errorf("wgpu-native unavailable (run scripts/fetch-wgpu.sh): %w", err))
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	dev, err := wgpunative.Open(lib, nil)
-	if errors.Is(err, webgpu.ErrNoAdapter) {
-		skipOrRequireGPU(t, fmt.Errorf("no GPU adapter: %w", err))
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	dev := openWGPU(t)
 	wrapped := &countingRenderDevice{RenderDevice: dev}
 	c, err := newContext(wrapped, nil, NewAbandonedQuota())
 	if err != nil {

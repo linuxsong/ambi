@@ -410,6 +410,9 @@ func registerUNDelegateClass() {
 	if err != nil || cls == 0 {
 		return
 	}
+	if proto := objc.GetProtocol("UNUserNotificationCenterDelegate"); proto != nil {
+		cls.AddProtocol(proto)
+	}
 	cls.AddMethod(
 		sel("userNotificationCenter:willPresentNotification:withCompletionHandler:"),
 		objc.NewIMP(wrapUNWillPresentMethod(func(_ objc.ID, _ objc.SEL, _ objc.ID, notification objc.ID, handler objc.ID, called *bool) {

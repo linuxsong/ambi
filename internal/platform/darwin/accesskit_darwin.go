@@ -202,9 +202,17 @@ func (w *window) webAXHitTest(cmd objc.SEL, screen nsPoint) objc.ID {
 	return 0
 }
 
-func accessKitChildren(self objc.ID, _ objc.SEL) objc.ID {
+func liveAccessKitWindow(self objc.ID) *window {
 	w := viewWindow(self)
 	if w == nil || !w.live() || w.accessKit == nil {
+		return nil
+	}
+	return w
+}
+
+func accessKitChildren(self objc.ID, _ objc.SEL) objc.ID {
+	w := liveAccessKitWindow(self)
+	if w == nil {
 		return 0
 	}
 	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
@@ -233,8 +241,8 @@ func accessKitChildren(self objc.ID, _ objc.SEL) objc.ID {
 }
 
 func accessKitFocused(self objc.ID, _ objc.SEL) objc.ID {
-	w := viewWindow(self)
-	if w == nil || !w.live() || w.accessKit == nil {
+	w := liveAccessKitWindow(self)
+	if w == nil {
 		return 0
 	}
 	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
@@ -259,8 +267,8 @@ func accessKitFocused(self objc.ID, _ objc.SEL) objc.ID {
 }
 
 func accessKitHitTest(self objc.ID, cmd objc.SEL, screen nsPoint) objc.ID {
-	w := viewWindow(self)
-	if w == nil || !w.live() || w.accessKit == nil {
+	w := liveAccessKitWindow(self)
+	if w == nil {
 		return 0
 	}
 	platform.NoteExternalEvent(platform.ExternalEventAccessibility)

@@ -122,16 +122,16 @@ var textInputMethods = []struct {
 		if !ok {
 			return 0
 		}
-		str := nsStringUTF16(st.Text)
-		n := uint64(send(str, "length"))
-		if r.Location > n {
+		res, sub, inBounds := composedRangeInWindow(st.Text, r, true)
+		if !inBounds {
 			return 0 // includes NSNotFound
 		}
-		r = composedRange(str, n, r)
 		if actual != nil {
-			*actual = r
+			*actual = res
 		}
-		sub := send(str, "substringWithRange:", r)
+		if sub == 0 {
+			sub = send(class("NSString"), "string")
+		}
 		return send(send(send(class("NSAttributedString"), "alloc"), "initWithString:", sub), "autorelease")
 	}},
 	{"validAttributesForMarkedText", func(objc.ID, objc.SEL) objc.ID {
@@ -153,12 +153,11 @@ var textInputMethods = []struct {
 		if !ok {
 			return nsRect{}
 		}
-		str := nsStringUTF16(st.Text)
 		if r.Location == nsNotFound {
 			r = range16(st.Text, st.SelStart, st.SelEnd)
 		}
-		r = composedRange(str, uint64(send(str, "length")), r)
-		box, covered, ok := firstTextRect(w.h, st.Text, r)
+		resolved, _, _ := composedRangeInWindow(st.Text, r, false)
+		box, covered, ok := firstTextRect(w.h, st.Text, resolved)
 		if !ok || !w.live() {
 			return nsRect{}
 		}
@@ -271,6 +270,27 @@ func stringArg(str objc.ID) string {
 		str = send(str, "string")
 	}
 	return goString(str)
+}
+
+// composedRangeInWindow resolves proposed UTF-16 range r inside a single
+// safe-boundary local NSString window. When r.Location exceeds the document
+// length, inBounds is false and actual is {total16, 0}; when r.Location equals
+// total16, inBounds is true with actual {total16, 0} and substr 0.
+func composedRangeInWindow(s string, r nsRange, wantSubstr bool) (actual nsRange, substr objc.ID, inBounds bool) {
+	winStart, winEnd, winStart16, total16, atOrBeyondEnd := findClusterWindow(s, r.Location, r.Length)
+	if atOrBeyondEnd {
+		return nsRange{Location: total16}, 0, r.Location == total16
+	}
+	winStr := nsStringUTF16(s[winStart:winEnd])
+	winLen16 := uint64(send(winStr, "length"))
+	localLoc := r.Location - winStart16
+	localLen := min(r.Length, winLen16-localLoc)
+	localRes := composedRange(winStr, winLen16, nsRange{Location: localLoc, Length: localLen})
+	actual = nsRange{Location: winStart16 + localRes.Location, Length: localRes.Length}
+	if wantSubstr {
+		substr = send(winStr, "substringWithRange:", localRes)
+	}
+	return actual, substr, true
 }
 
 // composedRange clamps r to str (n UTF-16 units long) and widens it to whole

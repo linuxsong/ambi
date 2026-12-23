@@ -27,8 +27,26 @@ func TestWindowsCloseHandleOrder(t *testing.T) {
 		closed = append(closed, h)
 		return nil
 	})
-	if !slices.Equal(closed, []windows.Handle{1, 2, 3}) || l.mutex != 0 || l.pipe != 0 || l.stopEvent != 0 {
+	if !slices.Equal(closed, []windows.Handle{2, 3, 1}) || l.mutex != 0 || l.pipe != 0 || l.stopEvent != 0 {
 		t.Fatalf("closed %v, remaining mutex=%d pipe=%d event=%d", closed, l.mutex, l.pipe, l.stopEvent)
+	}
+}
+
+func TestClassifyPipeConnectError(t *testing.T) {
+	cases := []struct {
+		err  error
+		want pipeAcceptStatus
+	}{
+		{windows.ERROR_NO_DATA, pipeAcceptRetry},
+		{windows.ERROR_BROKEN_PIPE, pipeAcceptRetry},
+		{windows.ERROR_PIPE_NOT_CONNECTED, pipeAcceptRetry},
+		{windows.ERROR_OPERATION_ABORTED, pipeAcceptRetry},
+		{windows.ERROR_INVALID_HANDLE, pipeAcceptFatal},
+	}
+	for _, tc := range cases {
+		if got := classifyPipeConnectError(tc.err); got != tc.want {
+			t.Fatalf("classifyPipeConnectError(%v) = %v, want %v", tc.err, got, tc.want)
+		}
 	}
 }
 

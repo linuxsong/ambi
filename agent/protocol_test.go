@@ -21,6 +21,35 @@ func TestPrune(t *testing.T) {
 	}
 }
 
+func TestNodePruneSkipsNilChildren(t *testing.T) {
+	if p := (*agent.Node)(nil).Prune(1); p != nil {
+		t.Fatalf("nil Prune(1) = %+v, want nil", p)
+	}
+	tree := &agent.Node{
+		ID: "root",
+		Children: []*agent.Node{
+			nil,
+			{ID: "a", Children: []*agent.Node{nil, {ID: "b"}}},
+			nil,
+		},
+	}
+	if tree.Prune(0) != tree || tree.Prune(-1) != tree {
+		t.Fatal("Prune with depth <= 0 must return the receiver unchanged")
+	}
+	p1 := tree.Prune(1)
+	if len(p1.Children) != 1 || p1.Children[0].ID != "a" || p1.Children[0].Children != nil {
+		t.Fatalf("Prune(1) = %+v", p1)
+	}
+	p2 := tree.Prune(2)
+	if len(p2.Children) != 1 || p2.Children[0].ID != "a" || len(p2.Children[0].Children) != 1 || p2.Children[0].Children[0].ID != "b" {
+		t.Fatalf("Prune(2) = %+v", p2)
+	}
+	if len(tree.Children) != 3 || tree.Children[0] != nil || tree.Children[2] != nil ||
+		len(tree.Children[1].Children) != 2 || tree.Children[1].Children[0] != nil {
+		t.Fatalf("original tree modified: %+v", tree)
+	}
+}
+
 func TestGridCoordinatesJSON(t *testing.T) {
 	for _, v := range []*int{nil, new(0), new(7)} {
 		n := agent.Node{Role: "grid", RowCount: v, ColumnCount: v, RowIndex: v, ColumnIndex: v}

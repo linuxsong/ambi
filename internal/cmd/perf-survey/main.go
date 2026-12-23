@@ -156,11 +156,21 @@ func isWindowsDrivePrefix(s string) bool {
 	return len(s) >= 3 && isASCIILetter(s[0]) && s[1] == ':' && s[2] == '/'
 }
 
+func asciiLower(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
 func matchRootPrefix(s, pref string) (string, bool) {
 	if strings.HasPrefix(s, pref) {
 		return s[len(pref):], true
 	}
-	if isWindowsDrivePrefix(pref) && isWindowsDrivePrefix(s) && len(s) >= len(pref) && strings.EqualFold(s[:len(pref)], pref) {
+	// Fold only the ASCII drive letter; match the remaining bytes verbatim to avoid UTF-8 fold length drift.
+	if isWindowsDrivePrefix(pref) && isWindowsDrivePrefix(s) &&
+		asciiLower(s[0]) == asciiLower(pref[0]) &&
+		strings.HasPrefix(s[1:], pref[1:]) {
 		return s[len(pref):], true
 	}
 	return "", false

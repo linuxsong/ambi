@@ -211,6 +211,10 @@ func (d *Device) CopyTextureToBuffer(encoder webgpu.CommandEncoder, source webgp
 	if !d.validateTexRegion("CopyTextureToBuffer", source.Origin, size, src) {
 		return
 	}
+	if destination.Layout.Offset%4 != 0 {
+		d.violation("CopyTextureToBuffer offset %d must be a multiple of 4", destination.Layout.Offset)
+		return
+	}
 	d.validateTexLayout("CopyTextureToBuffer", bpp, size, destination.Layout, dst.size, true)
 }
 

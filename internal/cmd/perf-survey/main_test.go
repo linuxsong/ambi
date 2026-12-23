@@ -269,8 +269,20 @@ func TestCrossOSPprofAndPathHelpers(t *testing.T) {
 		{
 			name: "windows drive case-insensitive backslash",
 			root: `C:\Work\Ambi`,
-			row:  `pkg.Fn c:\work\ambi\internal\gpu\batch.go`,
+			row:  `pkg.Fn c:\Work\Ambi\internal\gpu\batch.go`,
 			want: pprofRow{16, "pkg.Fn", "internal/gpu/batch.go"},
+		},
+		{
+			name: "windows non-drive case mismatch stays unstripped",
+			root: `C:\Work\İmbi`,
+			row:  `pkg.Fn c:\Work\imbi\internal\gpu\batch.go`,
+			want: pprofRow{16, "pkg.Fn", "c:/Work/imbi/internal/gpu/batch.go"},
+		},
+		{
+			name: "double slash after root trimmed",
+			root: "/src/ambi",
+			row:  `pkg.Fn /src/ambi//ui/build.go`,
+			want: pprofRow{16, "pkg.Fn", "ui/build.go"},
 		},
 		{
 			name: "windows root with spaces",

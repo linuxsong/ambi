@@ -436,7 +436,9 @@ func runLogged(ctx context.Context, o allocOptions, p *benchPackage, log string,
 		return out, nil
 	}
 	out, err := runBinary(ctx, p, o.timeout, args...)
-	os.WriteFile(log, []byte(out), 0o644)
+	if ctx.Err() == nil {
+		_ = os.WriteFile(log, []byte(out), 0o644)
+	}
 	return out, err
 }
 
@@ -643,7 +645,7 @@ func splitPprofNameFile(rest string, prefixes []string) (name, file string) {
 	normRest := strings.ReplaceAll(rest, "\\", "/")
 	for _, pref := range prefixes {
 		if idx, rel := findPrefixedFile(normRest, pref); idx >= 0 {
-			return rest[:idx], normalizePath(rel)
+			return rest[:idx], strings.TrimPrefix(normalizePath(rel), "/")
 		}
 	}
 	if idx := findFallbackFileStart(rest); idx >= 0 {

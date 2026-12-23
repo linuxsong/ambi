@@ -156,7 +156,8 @@ func Analyze(t *Trace, from, to float64) Summary {
 		case e >= w:
 			s.Awake++
 			busy = append(busy, ms(d-e))
-			if ti := lastAt(Tick, e); ti >= 0 {
+			ti := sort.Search(len(idx[Tick]), func(k int) bool { return at[Tick][k] > e || idx[Tick][k] >= i }) - 1
+			if ti >= 0 {
 				nextTickIdx := len(recs)
 				if ti+1 < len(idx[Tick]) {
 					nextTickIdx = idx[Tick][ti+1]

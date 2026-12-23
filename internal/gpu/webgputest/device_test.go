@@ -845,13 +845,22 @@ func TestStrictEncoderPassPipelineDrawAndSurfaceLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Invalid ConfigureSurface must not mark surface configured.
-	assertViolation(t, d, "invalid config", func() {
-		d.ConfigureSurface(s, webgpu.SurfaceConfiguration{Width: 800, Height: 600, Format: webgpu.TextureFormatUndefined, Usage: webgpu.TextureUsageRenderAttachment})
+	// Isolate invalid ConfigureSurface negative test on its own Device so d stays clean.
+	cfgDev := New()
+	cfgDev.Strict = true
+	cfgSurf, err := cfgDev.CreateSurface(platform.SurfaceTarget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertViolation(t, cfgDev, "invalid config", func() {
+		cfgDev.ConfigureSurface(cfgSurf, webgpu.SurfaceConfiguration{Width: 800, Height: 600, Format: webgpu.TextureFormatUndefined, Usage: webgpu.TextureUsageRenderAttachment})
 	})
-	if tex, st := d.CurrentTexture(s); tex != 0 || st != webgpu.SurfaceStatusError {
+	if tex, st := cfgDev.CurrentTexture(cfgSurf); tex != 0 || st != webgpu.SurfaceStatusError {
 		t.Fatalf("CurrentTexture after invalid configure = (%d, %v), want (0, Error)", tex, st)
 	}
+	cfgDev.ReleaseSurface(cfgSurf)
+	cfgDev.Close()
+
 	d.ConfigureSurface(s, webgpu.SurfaceConfiguration{Width: 16, Height: 16, Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment})
 	surfTex, st := d.CurrentTexture(s)
 	if surfTex == 0 || st != webgpu.SurfaceStatusOptimal {
@@ -1090,5 +1099,57 @@ func TestNonStrictCompatibilityAndMappedVertexBuffer(t *testing.T) {
 	sd.Close()
 	if len(sd.Violations) != beforeClose {
 		t.Fatalf("unexpected close violations: %v", sd.Violations[beforeClose:])
+	}
+}
+
+func TestStrictCopyAlignmentAndDrawWithoutPipeline(t *testing.T) {
+	d := New()
+	d.Strict = true
+
+	tex := d.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageCopySource | webgpu.TextureUsageRenderAttachment,
+		Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	view := d.CreateTextureView(tex)
+	buf := d.CreateBuffer(webgpu.BufferDescriptor{
+		Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
+		Size:  512,
+	})
+	enc := d.CreateCommandEncoder()
+
+	// CopyTextureToBuffer single-row BytesPerRow == 0 and zero-height copies pass.
+	d.CopyTextureToBuffer(enc, webgpu.TextureCopy{Texture: tex}, webgpu.BufferCopy{Buffer: buf, Layout: webgpu.TextureDataLayout{Offset: 0, BytesPerRow: 0}}, webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1})
+	d.CopyTextureToBuffer(enc, webgpu.TextureCopy{Texture: tex}, webgpu.BufferCopy{Buffer: buf, Layout: webgpu.TextureDataLayout{Offset: 0, BytesPerRow: 0}}, webgpu.Extent3D{Width: 4, Height: 0, DepthOrArrayLayers: 1})
+	if len(d.Violations) != 0 {
+		t.Fatalf("valid single-row/zero-height CopyTextureToBuffer violations: %v", d.Violations)
+	}
+
+	// Single-row non-zero unaligned BytesPerRow must be rejected to match metalnative.
+	assertViolation(t, d, "multiple of 256", func() {
+		d.CopyTextureToBuffer(enc, webgpu.TextureCopy{Texture: tex}, webgpu.BufferCopy{Buffer: buf, Layout: webgpu.TextureDataLayout{Offset: 0, BytesPerRow: 16}}, webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1})
+	})
+	// CopyTextureToBuffer offset must be 4-byte aligned.
+	for _, badOffset := range []uint64{1, 2} {
+		assertViolation(t, d, "multiple of 4", func() {
+			d.CopyTextureToBuffer(enc, webgpu.TextureCopy{Texture: tex}, webgpu.BufferCopy{Buffer: buf, Layout: webgpu.TextureDataLayout{Offset: badOffset, BytesPerRow: 256}}, webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1})
+		})
+	}
+
+	// Draw without bound RenderPipeline hits rp.boundPipeline == 0 guard.
+	rp := d.BeginRenderPass(enc, webgpu.RenderPassDescriptor{ColorAttachment: webgpu.RenderPassColorAttachment{View: view}})
+	assertViolation(t, d, "without bound RenderPipeline", func() {
+		d.Draw(rp, 3, 1, 0, 0)
+	})
+	d.EndRenderPass(rp)
+
+	d.ReleaseCommandEncoder(enc)
+	d.ReleaseBuffer(buf)
+	d.ReleaseTextureView(view)
+	d.ReleaseTexture(tex)
+	beforeClose := len(d.Violations)
+	d.Close()
+	if len(d.Violations) != beforeClose {
+		t.Fatalf("unexpected close violations: %v", d.Violations[beforeClose:])
 	}
 }

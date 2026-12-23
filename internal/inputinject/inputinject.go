@@ -416,6 +416,9 @@ func newMapping(r Rect, inFrame bool, width, height float64) (mapping, error) {
 		}
 		r.Y += r.Height - h
 		r.Height = h
+		if !isFinite(r.Y) || !isFinite(r.Height) {
+			return mapping{}, fmt.Errorf("inputinject: non-finite frame mapping %+v", r)
+		}
 	} else {
 		// Each client dimension may have rounded by half a pixel. The
 		// implied scale ranges must overlap. Use the longer axis for
@@ -424,8 +427,10 @@ func newMapping(r Rect, inFrame bool, width, height float64) (mapping, error) {
 		if !isFinite(scaleY) || scaleY <= 0 {
 			return mapping{}, fmt.Errorf("inputinject: invalid vertical scale %g for logical %gx%g and %+v", scaleY, width, height, r)
 		}
-		// Negated comparison rejects NaN if multiplying huge finite sizes overflows.
-		if !(math.Abs(r.Width*height-r.Height*width) <= (width+height)/2) {
+		// Guard against non-finite products or tolerance when multiplying huge finite sizes.
+		diff := math.Abs(r.Width*height - r.Height*width)
+		tol := (width + height) / 2
+		if !isFinite(diff) || !isFinite(tol) || !(diff <= tol) {
 			return mapping{}, fmt.Errorf("inputinject: inconsistent client scales %g and %g for logical %gx%g and %+v", scale, scaleY, width, height, r)
 		}
 		if height > width {

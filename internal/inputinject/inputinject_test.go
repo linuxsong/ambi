@@ -88,6 +88,8 @@ func TestMappingErrors(t *testing.T) {
 		{"infinite scale", Rect{0, 0, 1e308, 1e308}, true, 1e-308, 1},
 		{"infinite scaleY", Rect{0, 0, 1, 1e308}, false, 1, 1e-308},
 		{"infinite frame content height", Rect{0, 0, 1e308, 1e308}, true, 1, 1e308},
+		{"infinite frame origin after shift", Rect{0, 1e308, 100, 1e308}, true, 100, 1},
+		{"infinite aspect tolerance", Rect{0, 0, 1e308, 1e308}, false, 1e308, 1e308},
 	} {
 		if _, err := newMapping(tc.r, tc.inFrame, tc.width, tc.height); err == nil {
 			t.Errorf("%s: no error", tc.name)

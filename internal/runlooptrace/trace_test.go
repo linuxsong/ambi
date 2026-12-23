@@ -313,4 +313,15 @@ func TestAnalyzeSameTimestampAndDroppedRecordGuards(t *testing.T) {
 		t.Fatalf("dropped-guard analyze: AwakeInTick=%d Wait0Wait1.N=%d Sleep.N=%d TickToWait0.N=%d",
 			sd.AwakeInTick, sd.Wait0Wait1.N, sd.Sleep.N, sd.TickToWait0.N)
 	}
+
+	// Same-timestamp order Scroll(5.0, e=5.0), Tick(5.0), TickEnd(6.0) must not count AwakeInTick.
+	scrollBeforeTick := []Record{
+		rec(4.0, Wake, 0),
+		rec(5.0, Scroll, 5.0),
+		rec(5.0, Tick, 0),
+		rec(6.0, TickEnd, 0),
+	}
+	if got := Analyze(&Trace{Records: scrollBeforeTick, Modes: []string{"m"}}, ms(0), ms(10)); got.AwakeInTick != 0 {
+		t.Fatalf("Scroll before same-timestamp Tick counted AwakeInTick=%d, want 0", got.AwakeInTick)
+	}
 }

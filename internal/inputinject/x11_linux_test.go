@@ -110,8 +110,11 @@ func TestXErrorEventLayoutAndHandler(t *testing.T) {
 		t.Fatalf("badWindow rec = %+v", rec)
 	}
 	handleX11ErrorEvent(0x11, &xErrorEvent{Display: 0x22, ResourceID: 0x456, ErrorCode: 1})
-	if x11LastError().dpy != 0x22 || x11Unexpected != 1 {
-		t.Fatalf("unexpected err rec=%+v count=%d", x11LastError(), x11Unexpected)
+	x11ErrMu.Lock()
+	unexp := x11Unexpected
+	x11ErrMu.Unlock()
+	if x11LastError().dpy != 0x22 || unexp != 1 {
+		t.Fatalf("unexpected err rec=%+v count=%d", x11LastError(), unexp)
 	}
 }
 
@@ -141,12 +144,13 @@ func TestXWindowPropertyAndCardinalValidation(t *testing.T) {
 		n       uint64
 		wantFmt int32
 		wantLen int
+		wantN   uint64
 	}{
-		{8, 3, 8, 3},
-		{16, 2, 16, 4},
-		{32, 1, 32, 8},
-		{24, 1, 0, 0},
-		{32, 0, 32, 0},
+		{8, 3, 8, 3, 3},
+		{16, 2, 16, 4, 2},
+		{32, 1, 32, 8, 1},
+		{24, 1, 0, 0, 0},
+		{32, 0, 32, 0, 0},
 	} {
 		curFormat, curN = tc.format, tc.n
 		before := frees
@@ -154,8 +158,8 @@ func TestXWindowPropertyAndCardinalValidation(t *testing.T) {
 		if frees != before+1 {
 			t.Fatalf("format=%d n=%d: free calls=%d, want %d", tc.format, tc.n, frees-before, 1)
 		}
-		if gotFmt != tc.wantFmt || len(gotBytes) != tc.wantLen || gotN != tc.n {
-			t.Fatalf("format=%d n=%d: got fmt=%d len=%d n=%d", tc.format, tc.n, gotFmt, len(gotBytes), gotN)
+		if gotFmt != tc.wantFmt || len(gotBytes) != tc.wantLen || gotN != tc.wantN {
+			t.Fatalf("format=%d n=%d: got fmt=%d len=%d n=%d, want fmt=%d len=%d n=%d", tc.format, tc.n, gotFmt, len(gotBytes), gotN, tc.wantFmt, tc.wantLen, tc.wantN)
 		}
 	}
 	curFormat, curN = 32, 1

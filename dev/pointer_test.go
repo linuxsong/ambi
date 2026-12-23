@@ -2,6 +2,7 @@ package dev_test
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"testing"
 
@@ -292,6 +293,184 @@ func TestHeadlessPointerDrivers(t *testing.T) {
 		t.Fatalf("SetWindowActive(false) ran frame: %+v -> %+v", cAct0, cAct1)
 	}
 	h.SetWindowActive(true)
+	h.Frame()
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental: %v", err)
+	}
+}
+
+func TestHeadlessDragAndRightClick(t *testing.T) {
+	t.Parallel()
+
+	// Nil, zero-value, and closed guards across all 4 new methods.
+	var nilHeadless *dev.Headless
+	var zeroHeadless dev.Headless
+	closedHeadless := dev.NewHeadless(core.Div().ID("target"), dev.WithSize(100, 100))
+	closedHeadless.Close()
+	for _, tc := range []struct {
+		name string
+		h    *dev.Headless
+	}{
+		{name: "nil", h: nilHeadless},
+		{name: "zero", h: &zeroHeadless},
+		{name: "closed", h: closedHeadless},
+	} {
+		t.Run("guard_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.h.RightClickAt(core.Point{X: 10, Y: 10})
+			tc.h.Drag(core.Point{X: 10, Y: 10}, core.Point{X: 40, Y: 10}, 3)
+			if err := tc.h.RightClick("target"); err == nil {
+				t.Fatalf("%s RightClick must return error", tc.name)
+			}
+			if err := tc.h.RightClickPath("target"); err == nil {
+				t.Fatalf("%s RightClickPath must return error", tc.name)
+			}
+		})
+	}
+
+	var dragEvents []core.DragEvent
+	var menuEvents []core.ContextMenuEvent
+	var ptrPhases []core.PointerPhase
+	var clicks int
+	var capLost int
+	frameTick := core.NewState(0)
+	targetRef := core.NewRef()
+	root := core.Func(func(cx *core.Cx) core.Element {
+		_ = frameTick.Get(cx)
+		return core.Div(
+			core.Div().ID("target").Ref(targetRef).
+				Style(core.NewStyle().Absolute().Left(10).Top(10).Width(100).Height(60).Build()).
+				OnClick(func(*core.Cx) { clicks++ }).
+				OnPointer(func(cx *core.Cx, ev core.PointerEvent) bool {
+					ptrPhases = append(ptrPhases, ev.Phase)
+					if ev.Phase == core.PointerDown && ev.Modifiers == core.ModifierCommand {
+						cx.CapturePointer(targetRef.NodeID(), ev.PointerID, func(*core.Cx) { capLost++ })
+					}
+					return false
+				}).
+				OnDrag(func(_ *core.Cx, ev core.DragEvent) {
+					dragEvents = append(dragEvents, ev)
+					if ev.Phase == core.DragEnd {
+						frameTick.Set(frameTick.Peek() + 1)
+					}
+				}).
+				OnContextMenu(func(_ *core.Cx, ev core.ContextMenuEvent) bool {
+					menuEvents = append(menuEvents, ev)
+					frameTick.Set(frameTick.Peek() + 1)
+					return true
+				}),
+			core.Div(
+				core.Div().ID("clipped").Style(core.NewStyle().Absolute().Left(200).Top(200).Width(40).Height(40).Build()),
+			).Style(core.NewStyle().Absolute().Left(130).Top(10).Width(40).Height(40).OverflowHidden().Build()),
+		).Style(core.NewStyle().Width(200).Height(120).Build())
+	})
+
+	h := dev.NewHeadless(root, dev.WithSize(200, 120), dev.WithManualClock(), dev.WithVerifyIncremental(true))
+	t.Cleanup(h.Close)
+
+	// Clipped targets return "not visible" without advancing frame counters.
+	clippedInfo, err := dev.Inspect(h, "clipped")
+	if err != nil {
+		t.Fatalf("Inspect(clipped): %v", err)
+	}
+	c0 := h.Counters()
+	if err := h.RightClick("clipped"); err == nil || !strings.Contains(err.Error(), "not visible") {
+		t.Fatalf("RightClick(clipped) = %v, want 'not visible'", err)
+	}
+	if err := h.RightClickPath(clippedInfo.Path); err == nil || !strings.Contains(err.Error(), "not visible") {
+		t.Fatalf("RightClickPath(clipped) = %v, want 'not visible'", err)
+	}
+	if c1 := h.Counters(); c1 != c0 {
+		t.Fatalf("failing RightClick ran frame: %+v -> %+v", c0, c1)
+	}
+
+	// Drag with steps <= 0 clamps to 1 step and runs one frame.
+	cDrag0 := h.Counters()
+	h.Drag(core.Point{X: 20, Y: 20}, core.Point{X: 50, Y: 20}, 0)
+	if len(dragEvents) != 3 || dragEvents[0].Phase != core.DragStart || dragEvents[1].Phase != core.DragMove || dragEvents[2].Phase != core.DragEnd {
+		t.Fatalf("Drag(steps=0) events = %+v", dragEvents)
+	}
+	if cDrag1 := h.Counters(); cDrag1.Renders != cDrag0.Renders+1 {
+		t.Fatalf("Drag(steps=0) renders = %d -> %d", cDrag0.Renders, cDrag1.Renders)
+	}
+
+	// Drag with steps = 5 verifies Translation and ΣDelta tolerance <= 1e-4.
+	dragEvents = nil
+	clicks = 0
+	from := core.Point{X: 20, Y: 20}
+	to := core.Point{X: 83, Y: 57}
+	h.Drag(from, to, 5)
+	if clicks != 0 || len(dragEvents) != 7 || dragEvents[0].Phase != core.DragStart || dragEvents[len(dragEvents)-1].Phase != core.DragEnd {
+		t.Fatalf("Drag(steps=5) clicks=%d events=%+v", clicks, dragEvents)
+	}
+	var sumDelta core.Point
+	for i, ev := range dragEvents {
+		sumDelta = sumDelta.Add(ev.Delta)
+		wantTrans := ev.Position.Sub(from)
+		if ev.Translation != wantTrans {
+			t.Fatalf("ev[%d].Translation = %+v, want %+v", i, ev.Translation, wantTrans)
+		}
+		if math.Abs(float64(sumDelta.X-ev.Translation.X)) > 1e-4 || math.Abs(float64(sumDelta.Y-ev.Translation.Y)) > 1e-4 {
+			t.Fatalf("ev[%d] sumDelta=%+v diverges from Translation=%+v", i, sumDelta, ev.Translation)
+		}
+	}
+
+	// Dead-zone Drag clicks without emitting Drag* events.
+	dragEvents = nil
+	clicks = 0
+	h.Drag(core.Point{X: 20, Y: 20}, core.Point{X: 22, Y: 22}, 2)
+	if len(dragEvents) != 0 || clicks != 1 {
+		t.Fatalf("dead-zone Drag: events=%d clicks=%d, want 0/1", len(dragEvents), clicks)
+	}
+
+	// RightClick, RightClickPath, and RightClickAt deliver ContextMenuPointer with AnchorRect and swallow ghost Up.
+	info, err := dev.Inspect(h, "target")
+	if err != nil {
+		t.Fatalf("Inspect(target): %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"RightClick", func() error { return h.RightClick("target") }},
+		{"RightClickPath", func() error { return h.RightClickPath(info.Path) }},
+		{"RightClickAt", func() error { h.RightClickAt(core.Point{X: 30, Y: 30}); return nil }},
+	} {
+		menuEvents = nil
+		ptrPhases = nil
+		cBefore := h.Counters()
+		if err := tc.fn(); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if len(menuEvents) != 1 || menuEvents[0].Source != core.ContextMenuPointer || menuEvents[0].AnchorNode != targetRef.NodeID() || menuEvents[0].AnchorRect != (core.Rect{X: 10, Y: 10, Width: 100, Height: 60}) {
+			t.Fatalf("%s menuEvents = %+v", tc.name, menuEvents)
+		}
+		if slices.Contains(ptrPhases, core.PointerUp) || !slices.Contains(ptrPhases, core.PointerCancel) {
+			t.Fatalf("%s ptrPhases = %v, want Cancel and no ghost Up", tc.name, ptrPhases)
+		}
+		if cAfter := h.Counters(); cAfter.Renders != cBefore.Renders+1 {
+			t.Fatalf("%s renders = %d -> %d", tc.name, cBefore.Renders, cAfter.Renders)
+		}
+	}
+
+	// M1.3a-2a R1 P2-2: SendPointer(PointerCancel) actually delivers PointerCancel, onLost, and DragCancel.
+	dragEvents = nil
+	ptrPhases = nil
+	capLost = 0
+	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: core.Point{X: 20, Y: 20}})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: core.Point{X: 40, Y: 20}})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerCancel, Type: core.PointerMouse, PointerID: core.MousePointerID})
+	if len(dragEvents) != 3 || dragEvents[2].Phase != core.DragCancel || !slices.Contains(ptrPhases, core.PointerCancel) {
+		t.Fatalf("PointerCancel under active drag: drag=%+v ptr=%v", dragEvents, ptrPhases)
+	}
+
+	ptrPhases = nil
+	capLost = 0
+	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Modifiers: core.ModifierCommand, Position: core.Point{X: 20, Y: 20}})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerCancel, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary})
+	if !slices.Contains(ptrPhases, core.PointerCancel) || capLost != 1 {
+		t.Fatalf("PointerCancel under active capture: ptr=%v capLost=%d", ptrPhases, capLost)
+	}
 	h.Frame()
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental: %v", err)

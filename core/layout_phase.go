@@ -26,6 +26,7 @@ func (p *framePipeline) runLayoutPhase(root *RenderNode, width, height, scale fl
 		}
 		curNode := p.tree.arena.resolve(pep.nodeID)
 		curErr := pep.err
+		p.resetLayoutTreeForRecovery()
 		for {
 			bn, routedErr := p.findEnclosingBoundary(curNode, nil, curErr)
 			if bn == nil {
@@ -43,7 +44,6 @@ func (p *framePipeline) runLayoutPhase(root *RenderNode, width, height, scale fl
 			if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), nil, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false); styleErr != nil {
 				panic(styleErr)
 			}
-			p.resetLayoutTreeForRecovery()
 			root = p.tree.rootNode()
 			if root == nil {
 				return

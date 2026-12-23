@@ -12,6 +12,7 @@ import (
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/layout"
 	"github.com/linuxsong/ambi/internal/scene"
+	"github.com/linuxsong/ambi/internal/text"
 )
 
 type sliceErr []string
@@ -148,16 +149,12 @@ func TestErrorBoundaryPhase1BasicsAndNilSlots(t *testing.T) {
 
 	// Nil build / nil fallback act as empty slots and unsubscribe old build deps.
 	oldState := NewState(1)
-	useNilBuild := NewState(false)
-	useNilFallback := false
+	useNilFallback := NewState(false)
 	buildCalls := 0
 	hc2 := newTestHeadless(t, corebridge.HeadlessConfig{
 		Root: Func(func(cx *Cx) Element {
-			if useNilBuild.Get(cx) {
-				return ErrorBoundary(nil, func(error, func()) Element { return Text("unused") })
-			}
 			var fb func(error, func()) Element
-			if !useNilFallback {
+			if !useNilFallback.Get(cx) {
 				fb = func(error, func()) Element { return Text("fb") }
 			}
 			return ErrorBoundary(
@@ -177,10 +174,14 @@ func TestErrorBoundaryPhase1BasicsAndNilSlots(t *testing.T) {
 	if buildCalls != 1 {
 		t.Fatalf("initial buildCalls = %d, want 1", buildCalls)
 	}
-	// Transition to nil fallback: old body removed and oldState unsubscribed.
-	useNilFallback = true
+	// Transition to nil fallback: old body removed, children empty, and oldState unsubscribed.
+	useNilFallback.Set(true)
 	oldState.Set(2)
 	hc2.Frame()
+	ebNode2 := findFirstKind(hc2.win.pipeline.tree.rootNode(), kindErrorBoundary)
+	if ebNode2 == nil || len(ebNode2.children) != 0 {
+		t.Fatalf("expected empty children after nil fallback, got %+v", ebNode2)
+	}
 	if _, err := hc2.Inspect("body"); err == nil {
 		t.Fatal("expected old body to be cleared on fallback transition")
 	}
@@ -191,10 +192,44 @@ func TestErrorBoundaryPhase1BasicsAndNilSlots(t *testing.T) {
 		t.Fatalf("oldState mutation woke failed boundary build: %d -> %d", bcBefore, buildCalls)
 	}
 
-	// Nil build clears prior children cleanly.
+	// Healthy boundary (!b.failed) switching to build == nil clears old child, unsubscribes deps, and stays clean.
+	nilBodyState := NewState(1)
+	useNilBuild := NewState(false)
+	nilBodyRuns := 0
+	hcNilBuild := newTestHeadless(t, corebridge.HeadlessConfig{
+		Root: Func(func(cx *Cx) Element {
+			if useNilBuild.Get(cx) {
+				return ErrorBoundary(nil, func(error, func()) Element { return Text("unused") })
+			}
+			return ErrorBoundary(
+				func(bcx *Cx) Element {
+					nilBodyRuns++
+					return Text(fmt.Sprintf("alive-%d", nilBodyState.Get(bcx))).ID("alive")
+				},
+				func(error, func()) Element { return Text("unused") },
+			)
+		}),
+	})
+	defer hcNilBuild.Close()
+	if _, err := hcNilBuild.Inspect("alive"); err != nil {
+		t.Fatalf("expected alive node initially: %v", err)
+	}
 	useNilBuild.Set(true)
-	hc2.Frame()
-	if hc2.win.pipeline.hasFrameWork() {
+	hcNilBuild.Frame()
+	ebNil := findFirstKind(hcNilBuild.win.pipeline.tree.rootNode(), kindErrorBoundary)
+	if ebNil == nil || len(ebNil.children) != 0 {
+		t.Fatalf("expected empty children after nil build, got %+v", ebNil)
+	}
+	if _, err := hcNilBuild.Inspect("alive"); err == nil {
+		t.Fatal("expected alive node to be unmounted after nil build")
+	}
+	runsBeforeNil := nilBodyRuns
+	nilBodyState.Set(2)
+	hcNilBuild.Frame()
+	if nilBodyRuns != runsBeforeNil {
+		t.Fatalf("nilBodyState mutation woke nil build boundary: %d -> %d", runsBeforeNil, nilBodyRuns)
+	}
+	if hcNilBuild.win.pipeline.hasFrameWork() {
 		t.Fatal("expected clean frame after switching to nil build")
 	}
 
@@ -350,6 +385,73 @@ func TestErrorBoundaryComputedCheckOnlyPanics(t *testing.T) {
 		t.Fatalf("fallback double-wrapped inner error: %v", gotB)
 	}
 
+	// Case B2: without outer boundary, boundarySubNeedsRun clears innerEB.children on rollback and reclaims arena on commit.
+	srcB2 := NewState(1)
+	compB2 := NewComputed(func(rc ReadContext) int {
+		v := srcB2.Get(rc)
+		if v == 2 {
+			panic("computed-fb-b2")
+		}
+		return v
+	})
+	appB2 := NewApp()
+	treeB2 := newTreeStore(appB2)
+	pipeB2 := newFramePipeline(treeB2, nil)
+	rootElB2 := ErrorBoundary(
+		func(*Cx) Element { return Fail(origB) },
+		func(error, func()) Element { return Text("fb-b2") },
+	)
+	pipeB2.runSyncFrame(rootElB2, 200, 100, 1)
+	ebB2 := treeB2.rootNode()
+	recB2 := ebB2.cold.buildSub.beginRecord()
+	recB2.record(&compB2.core)
+	_ = compB2.Get(&computedContext{app: appB2})
+	ebB2.cold.buildSub.commitRecord()
+	srcB2.Set(2)
+	ebB2.dirty &^= dirtyReconcile
+	ebB2.dirty |= subDirtyReconcile
+	pvB2 := expectErrorBoundaryPanic(t, func() { pipeB2.runSyncFrame(rootElB2, 200, 100, 1) })
+	var dbeB2 boundaryDoubleError
+	if errB2, ok := pvB2.(error); !ok || !errors.As(errB2, &dbeB2) {
+		t.Fatalf("expected boundaryDoubleError without outer boundary, got %T (%v)", pvB2, pvB2)
+	}
+	if len(ebB2.children) != 0 {
+		t.Fatalf("boundarySubNeedsRun failed to clear children on rollback: len=%d", len(ebB2.children))
+	}
+
+	srcB3 := NewState(1)
+	compB3 := NewComputed(func(rc ReadContext) int {
+		v := srcB3.Get(rc)
+		if v == 2 {
+			panic("computed-fb-b3")
+		}
+		return v
+	})
+	appB3 := NewApp()
+	treeB3 := newTreeStore(appB3)
+	pipeB3 := newFramePipeline(treeB3, nil)
+	rootElB3 := ErrorBoundary(
+		func(*Cx) Element { return Fail(origB) },
+		func(error, func()) Element { return Text("fb-b3") },
+	)
+	pipeB3.runSyncFrame(rootElB3, 200, 100, 1)
+	ebB3 := treeB3.rootNode()
+	recB3 := ebB3.cold.buildSub.beginRecord()
+	recB3.record(&compB3.core)
+	_ = compB3.Get(&computedContext{app: appB3})
+	ebB3.cold.buildSub.commitRecord()
+	srcB3.Set(2)
+	ebB3.dirty &^= dirtyReconcile
+	stB3 := newPhase1State(treeB3)
+	_ = expectErrorBoundaryPanic(t, func() {
+		treeB3.reconcileExistingBoundary(stB3, ebB3, ebB3.boundaryCold(), treeB3.baseCx())
+	})
+	treeB3.finalizeDetached(stB3)
+	commitReconcileLifecycle(treeB3, stB3, treeB3.baseCx())
+	if treeB3.arena.liveCount != 1 {
+		t.Fatalf("boundarySubNeedsRun detach did not reclaim old fallback child: liveCount=%d want 1", treeB3.arena.liveCount)
+	}
+
 	// Case C: Phase 2 PaintBindings reads Computed, frame 2 triggers check-only panic in paintSubNeedsRunSafe.
 	srcC := NewState(1)
 	compC := NewComputed(func(rc ReadContext) Color {
@@ -385,21 +487,23 @@ func TestErrorBoundaryOnErrorVerifyOnlyAndSyncArena(t *testing.T) {
 	t.Parallel()
 
 	// 1. OnError fires once in phaseDraining across runFrame and runSyncFrame (including fallback==nil and root==nil).
-	var phases []framePhase
+	app1 := NewApp()
+	var runFramePhase framePhase
 	var seen []error
 	boom := errors.New("onerror-boom")
 	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		App: app1,
 		Root: ErrorBoundary(
 			func(*Cx) Element { return Fail(boom) },
 			nil,
 		).OnError(func(err error) {
-			phases = append(phases, framePhase(0))
+			runFramePhase = app1.phase
 			seen = append(seen, err)
 		}),
 	})
-	defer hc.Close()
-	if len(seen) != 1 || !errors.Is(seen[0], boom) {
-		t.Fatalf("runFrame OnError seen = %v, want [%v]", seen, boom)
+	t.Cleanup(hc.Close)
+	if len(seen) != 1 || !errors.Is(seen[0], boom) || runFramePhase != phaseDraining {
+		t.Fatalf("runFrame OnError seen=%v phase=%v, want [%v] phaseDraining", seen, runFramePhase, boom)
 	}
 	// Trigger second frame with no change: OnError must not fire again.
 	hc.Frame()
@@ -407,7 +511,76 @@ func TestErrorBoundaryOnErrorVerifyOnlyAndSyncArena(t *testing.T) {
 		t.Fatalf("OnError fired more than once: %d", len(seen))
 	}
 
-	// Verify phaseDraining via runSyncFrame and root==nil exit.
+	// Verify OnError fires once in phaseDraining for Phase 2, Phase 3a, and Phase 4a recoveries.
+	for _, phase := range []string{"phase2", "phase3a", "phase4a"} {
+		t.Run("on_error_"+phase, func(t *testing.T) {
+			t.Parallel()
+			ap := NewApp()
+			var gotPhase framePhase
+			var count int
+			var gotErr error
+			failP2 := NewState(false)
+			h := newTestHeadless(t, corebridge.HeadlessConfig{
+				App: ap,
+				Root: ErrorBoundary(
+					func(*Cx) Element {
+						if phase == "phase2" {
+							return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+								Background: NewComputed(func(rc ReadContext) Color {
+									if failP2.Get(rc) {
+										panic("oe-p2")
+									}
+									return RGB(0x111111)
+								}),
+							})
+						}
+						if phase == "phase3a" {
+							return Text("oe-t").ID("oe-t")
+						}
+						return Div().Style(NewStyle().Width(20).Height(20).Build()).ID("oe-d")
+					},
+					func(error, func()) Element { return Text("oe-fb") },
+				).OnError(func(err error) {
+					gotPhase = ap.phase
+					gotErr = err
+					count++
+				}),
+			})
+			defer h.Close()
+			switch phase {
+			case "phase2":
+				failP2.Set(true)
+			case "phase3a":
+				tn := findNodeByID(h.win.pipeline.tree.rootNode(), "oe-t")
+				h.win.pipeline.tree.leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+					if id == tn.id {
+						panic("oe-p3a")
+					}
+					return layout.Size[float32]{}, false
+				}
+				h.win.pipeline.tree.layout.MarkDirty(tn.layoutID)
+				h.win.pipeline.tree.markDirty(tn, dirtyLayout)
+			case "phase4a":
+				dn := findNodeByID(h.win.pipeline.tree.rootNode(), "oe-d")
+				h.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+					if n == dn {
+						panic("oe-p4a")
+					}
+				}
+				h.win.pipeline.render.visualStale = true
+			}
+			h.Frame()
+			if count != 1 || gotPhase != phaseDraining || gotErr == nil {
+				t.Fatalf("%s OnError count=%d phase=%v err=%v, want 1 phaseDraining non-nil", phase, count, gotPhase, gotErr)
+			}
+			h.Frame()
+			if count != 1 {
+				t.Fatalf("%s OnError fired more than once: %d", phase, count)
+			}
+		})
+	}
+
+	// Verify phaseDraining via runSyncFrame including root==nil exit.
 	app := NewApp()
 	tree := newTreeStore(app)
 	pipe := newFramePipeline(tree, nil)
@@ -423,7 +596,17 @@ func TestErrorBoundaryOnErrorVerifyOnlyAndSyncArena(t *testing.T) {
 	if syncCount != 1 || syncPhase != phaseDraining {
 		t.Fatalf("runSyncFrame OnError count=%d phase=%v, want 1 phaseDraining", syncCount, syncPhase)
 	}
-	_ = phases
+	var emptyRootPhase framePhase
+	var emptyRootCount int
+	pipeEmpty := newFramePipeline(newTreeStore(app), nil)
+	pipeEmpty.enqueueBoundaryError(func(error) {
+		emptyRootPhase = app.phase
+		emptyRootCount++
+	}, boom)
+	pipeEmpty.runSyncFrame(nil, 200, 100, 1)
+	if emptyRootCount != 1 || emptyRootPhase != phaseDraining {
+		t.Fatalf("runSyncFrame root==nil OnError count=%d phase=%v, want 1 phaseDraining", emptyRootCount, emptyRootPhase)
+	}
 
 	// runSyncFrame unmounting plain Div/Text strictly reclaims arena.liveCount.
 	showTree := NewState(true)
@@ -479,11 +662,93 @@ func TestErrorBoundaryOnErrorVerifyOnlyAndSyncArena(t *testing.T) {
 	if verifyOnErrCalls != 0 || verifyMounts != 0 || verifyUnmounts != 0 {
 		t.Fatalf("verifyOnly ran side effects: onErr=%d mount=%d unmount=%d", verifyOnErrCalls, verifyMounts, verifyUnmounts)
 	}
-	// Verify verifyOnly skip path in reconcileComponent avoids updateSlotProps / scheduleMigratedScopeEffects.
+	if refTree.arena.liveCount != 2 {
+		t.Fatalf("verifyOnly Phase 1 rollback leaked arena nodes: liveCount=%d want 2", refTree.arena.liveCount)
+	}
+
+	// Verify verifyOnly reclaims private refTree.arena nodes when Phase 1 unmounts via st.pendingUnmount.
+	refTreeU := newTreeStore(refApp)
+	refPipeU := newVerifyFramePipeline(refTreeU, nil)
+	refApp.withPhase(phaseVerifyReadOnly, func() {
+		refPipeU.runSyncFrame(Div(Text("a"), Text("b")).Key("k1"), 200, 100, 1)
+		if refTreeU.arena.liveCount != 3 {
+			t.Fatalf("verifyOnly initial liveCount = %d, want 3", refTreeU.arena.liveCount)
+		}
+		refTreeU.rootSub.state = computedDirty
+		refPipeU.runSyncFrame(Text("c").Key("k2"), 200, 100, 1)
+		if refApp.phase != phaseVerifyReadOnly {
+			t.Fatalf("app.phase mutated to %v during verifyOnly unmount", refApp.phase)
+		}
+	})
+	if refTreeU.rootNode() == nil || refTreeU.rootNode().cold.text == nil || refTreeU.rootNode().cold.text.content != "c" {
+		t.Fatalf("verifyOnly unmount did not replace root with Text(c)")
+	}
+	if refTreeU.arena.liveCount != 1 {
+		t.Fatalf("verifyOnly failed to reclaim unmounted nodes from private refTree.arena: liveCount=%d want 1", refTreeU.arena.liveCount)
+	}
+
+	// Verify verifyOnly Phase 2 and Phase 4a recoveries never invoke OnError and never mutate app.phase.
+	for _, vp := range []string{"phase2", "phase4a"} {
+		t.Run("verify_only_"+vp, func(t *testing.T) {
+			t.Parallel()
+			va := NewApp()
+			vt := newTreeStore(va)
+			vpipe := newVerifyFramePipeline(vt, nil)
+			onErrs := 0
+			failNow := false
+			vroot := ErrorBoundary(
+				func(*Cx) Element {
+					if vp == "phase2" {
+						return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+							Background: NewComputed(func(ReadContext) Color {
+								if failNow {
+									panic("vo-p2")
+								}
+								return RGB(0x222222)
+							}),
+						})
+					}
+					return Div().Style(NewStyle().Width(20).Height(20).Build()).ID("vo-d")
+				},
+				func(error, func()) Element { return Text("vo-fb").ID("vo-fb") },
+			).OnError(func(error) { onErrs++ })
+			va.withPhase(phaseVerifyReadOnly, func() {
+				vpipe.runSyncFrame(vroot, 200, 100, 1)
+			})
+			if vp == "phase2" {
+				failNow = true
+				vt.markDirty(findFirstKind(vt.rootNode(), kindDiv), dirtyStyle)
+			} else {
+				dn := findNodeByID(vt.rootNode(), "vo-d")
+				vt.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+					if n == dn {
+						panic("vo-p4a")
+					}
+				}
+				vpipe.render.visualStale = true
+			}
+			va.withPhase(phaseVerifyReadOnly, func() {
+				vpipe.runSyncFrame(vroot, 200, 100, 1)
+				if va.phase != phaseVerifyReadOnly {
+					t.Fatalf("app.phase mutated to %v during verifyOnly %s recovery", va.phase, vp)
+				}
+			})
+			if onErrs != 0 {
+				t.Fatalf("verifyOnly %s invoked OnError %d times, want 0", vp, onErrs)
+			}
+			if findNodeByID(vt.rootNode(), "vo-fb") == nil {
+				t.Fatalf("verifyOnly %s did not transition to fallback", vp)
+			}
+		})
+	}
+
+	// Verify verifyOnly skip path in reconcileComponent avoids updateSlotProps and scheduleMigratedScopeEffects.
 	refTree2 := newTreeStore(refApp)
 	refPipe2 := newVerifyFramePipeline(refTree2, nil)
+	compGK := NewGlobalKey()
 	var effCount int
 	var compNode *RenderNode
+	var oldParent *RenderNode
 	mkComp := func(p int) Element {
 		return MountWith(p, func(ic *InitContext, props ReadSource[int]) *probeComp {
 			Effect(ic, func(*Cx) func() {
@@ -491,19 +756,28 @@ func TestErrorBoundaryOnErrorVerifyOnlyAndSyncArena(t *testing.T) {
 				return nil
 			})
 			return &probeComp{buildFn: func(cx *Cx) Element { return Text(fmt.Sprintf("%d", props.Get(cx))) }}
-		})
+		}).GlobalKey(compGK)
 	}
 	refApp.withPhase(phaseVerifyReadOnly, func() {
-		refPipe2.runSyncFrame(mkComp(1), 200, 100, 1)
-		compNode = refTree2.rootNode()
+		refPipe2.runSyncFrame(Div(mkComp(1)).Key("p1"), 200, 100, 1)
+		compNode = findFirstKind(refTree2.rootNode(), kindComponent)
+		oldParent = compNode.parentPtr
 		compNode.cold.comp.effects[0].activated = true
 		compNode.cold.comp.effects[0].readsScope = true
-		refPipe2.runSyncFrame(mkComp(2), 200, 100, 1)
+		compNode.cold.comp.effects[0].state = computedClean
+		refTree2.rootSub.state = computedDirty
+		refPipe2.runSyncFrame(Column(Text("x"), mkComp(2)).Key("p2"), 200, 100, 1)
+		refTree2.scheduleMigratedScopeEffects(compNode)
 	})
+	if compNode == nil || compNode.parentPtr == oldParent {
+		t.Fatal("expected GlobalKey component to migrate to a different parent")
+	}
 	if len(refApp.pendingEffects) != 0 || effCount != 0 {
 		t.Fatalf("verifyOnly mutated pendingEffects=%d effCount=%d", len(refApp.pendingEffects), effCount)
 	}
-	// Confirm propsSlot stayed at 1 under verifyOnly.
+	if compNode.cold.comp.effects[0].state == computedDirty {
+		t.Fatal("verifyOnly scheduleMigratedScopeEffects marked effect dirty")
+	}
 	if got := compNode.cold.comp.propsSlot.(*propsSlot[int]).value; got != 1 {
 		t.Fatalf("verifyOnly mutated propsSlot to %d, want 1", got)
 	}
@@ -512,12 +786,14 @@ func TestErrorBoundaryOnErrorVerifyOnlyAndSyncArena(t *testing.T) {
 func TestErrorBoundaryResetKeyAndRetry(t *testing.T) {
 	t.Parallel()
 
-	// NaN -> NaN stays failed; uncomparable struct exits error state without panic.
+	// NaN -> NaN stays failed (tick forces reconcileErrorBoundary to run valuesEqual); uncomparable struct exits error state without panic.
 	failNow := true
 	rk := NewState[any](math.NaN())
+	tick := NewState(0)
 	buildCount := 0
 	hc := newTestHeadless(t, corebridge.HeadlessConfig{
 		Root: Func(func(cx *Cx) Element {
+			_ = tick.Get(cx)
 			key := rk.Get(cx)
 			return ErrorBoundary(
 				func(*Cx) Element {
@@ -537,9 +813,13 @@ func TestErrorBoundaryResetKeyAndRetry(t *testing.T) {
 	}
 	beforeNaN := buildCount
 	rk.Set(math.NaN())
+	tick.Set(1)
 	hc.Frame()
 	if buildCount != beforeNaN {
 		t.Fatalf("NaN->NaN resetKey should not exit error state: %d -> %d", beforeNaN, buildCount)
+	}
+	if _, err := hc.Inspect("fb"); err != nil {
+		t.Fatalf("expected boundary to stay in error state after NaN->NaN: %v", err)
 	}
 	// Switch to uncomparable struct: must not panic and must exit error state.
 	failNow = false
@@ -602,6 +882,53 @@ func TestErrorBoundaryResetKeyAndRetry(t *testing.T) {
 	}
 	hcR.win.pipeline.tree.leafMeasureHook = nil
 
+	// Real Build (Func/Component) and PaintBindings callbacks calling retry() must propagate lifecyclePhaseError.
+	for _, tc := range []struct {
+		name string
+		root Element
+	}{
+		{
+			name: "func_build",
+			root: ErrorBoundary(
+				func(*Cx) Element { return Func(func(*Cx) Element { savedRetry(); return Text("x") }) },
+				func(error, func()) Element { return Text("must-not-catch") },
+			),
+		},
+		{
+			name: "component_build",
+			root: ErrorBoundary(
+				func(*Cx) Element {
+					return Mount(func(*InitContext) *probeComp {
+						return &probeComp{buildFn: func(*Cx) Element { savedRetry(); return Text("x") }}
+					})
+				},
+				func(error, func()) Element { return Text("must-not-catch") },
+			),
+		},
+		{
+			name: "paint_bindings",
+			root: ErrorBoundary(
+				func(*Cx) Element {
+					return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
+						Background: NewComputed(func(ReadContext) Color {
+							savedRetry()
+							return RGB(0x111111)
+						}),
+					})
+				},
+				func(error, func()) Element { return Text("must-not-catch") },
+			),
+		},
+	} {
+		pv := expectErrorBoundaryPanic(t, func() {
+			h := newHeadlessCore(corebridge.HeadlessConfig{App: appR, Root: tc.root})
+			h.Close()
+		})
+		if !isUncatchablePanic(pv) {
+			t.Fatalf("retry in real %s panicked with %T (%v), want lifecyclePhaseError", tc.name, pv, pv)
+		}
+	}
+
 	// 4-frame fail -> retry -> fail -> retry cycle without any other state mutation.
 	for round := range 2 {
 		shouldFail = false
@@ -631,14 +958,14 @@ func TestErrorBoundaryComponentLifecycleAndCleanup(t *testing.T) {
 
 	// Init(ic) panic mid-way discards registered Effect and Resource with 0 commitMount and 0 arena leak.
 	res := &mockResource{}
-	mounts := 0
+	var initEff EffectHandle
 	var cleaned int
 	hcInit := newTestHeadless(t, corebridge.HeadlessConfig{
 		Root: ErrorBoundary(
 			func(*Cx) Element {
 				return Mount(func(ic *InitContext) *probeComp {
 					ic.registerScopeResource(res)
-					Effect(ic, func(*Cx) func() {
+					initEff = Effect(ic, func(*Cx) func() {
 						return func() { cleaned++ }
 					})
 					panic("init-boom")
@@ -648,8 +975,11 @@ func TestErrorBoundaryComponentLifecycleAndCleanup(t *testing.T) {
 		),
 	})
 	t.Cleanup(hcInit.Close)
-	if mounts != 0 || res.activated != 0 || cleaned != 0 {
-		t.Fatalf("unexpected Init panic side effects: mounts=%d activated=%d cleaned=%d", mounts, res.activated, cleaned)
+	if initEff.node == nil || !initEff.node.disposed {
+		t.Fatalf("expected Init panic effect handle to be disposed: %+v", initEff.node)
+	}
+	if res.activated != 0 || cleaned != 0 {
+		t.Fatalf("unexpected Init panic side effects: activated=%d cleaned=%d", res.activated, cleaned)
 	}
 	// Only ErrorBoundary + Text("init-fb") should remain live.
 	if hcInit.win.pipeline.tree.arena.liveCount != 2 {
@@ -658,12 +988,14 @@ func TestErrorBoundaryComponentLifecycleAndCleanup(t *testing.T) {
 
 	// Build panic mid-way discards uncommitted slot with 0 commitMount.
 	buildRes := &mockResource{}
+	var buildEff EffectHandle
 	buildMounts := 0
 	hcBuild := newTestHeadless(t, corebridge.HeadlessConfig{
 		Root: ErrorBoundary(
 			func(*Cx) Element {
 				return Mount(func(ic *InitContext) *probeComp {
 					ic.registerScopeResource(buildRes)
+					buildEff = Effect(ic, func(*Cx) func() { return nil })
 					return &probeComp{
 						mountFn: func(*Cx) { buildMounts++ },
 						buildFn: func(*Cx) Element { panic("comp-build-boom") },
@@ -674,6 +1006,9 @@ func TestErrorBoundaryComponentLifecycleAndCleanup(t *testing.T) {
 		),
 	})
 	t.Cleanup(hcBuild.Close)
+	if buildEff.node == nil || !buildEff.node.disposed {
+		t.Fatalf("expected Build panic effect handle to be disposed: %+v", buildEff.node)
+	}
 	if buildMounts != 0 || buildRes.activated != 0 {
 		t.Fatalf("unexpected Build panic side effects: mounts=%d activated=%d", buildMounts, buildRes.activated)
 	}
@@ -1249,53 +1584,79 @@ func TestErrorBoundaryGlobalKeyFiveCases(t *testing.T) {
 func TestErrorBoundaryContextInheritanceSiblingsAndPrivate(t *testing.T) {
 	t.Parallel()
 
-	// 1. DarkTheme + Environment + RTL window direction preserved across Phase 2/3a/4a recovery.
+	// 1. DarkTheme + Environment + RTL window direction preserved across Phase 2, Phase 3a, and Phase 4a recoveries.
 	envKey := NewEnvironmentKey("default")
-	app := NewApp()
-	tree := newTreeStore(app)
-	tree.windowDir = LayoutDirectionRightToLeft
-	pipe := newFramePipeline(tree, nil)
-	var fbTheme *Theme
-	var fbEnv string
-	var fbDir LayoutDirection
-	failP2 := NewState(false)
-	rootEl := WithTheme(DarkTheme(), WithEnvironment(envKey, "secret-env", Div(
-		ErrorBoundary(
-			func(*Cx) Element {
-				return Div().Style(NewStyle().Width(40).Height(20).Build()).Paint(PaintBindings{
-					Background: NewComputed(func(rc ReadContext) Color {
-						if failP2.Get(rc) {
-							panic("ctx-boom")
-						}
-						return RGB(0x333333)
-					}),
-				})
-			},
-			func(error, func()) Element {
-				return Func(func(cx *Cx) Element {
-					fbTheme = cx.Theme()
-					fbEnv = ReadEnvironment(cx, envKey)
-					fbDir = cx.LayoutDirection()
-					return Text("secret-text").ID("ctx-fb")
-				})
-			},
-		),
-	).Private()))
-	pipe.runSyncFrame(rootEl, 300, 120, 1)
-	failP2.Set(true)
-	pipe.runSyncFrame(rootEl, 300, 120, 1)
-	if fbTheme == nil || *fbTheme != *DarkTheme() || fbEnv != "secret-env" || fbDir != LayoutDirectionRightToLeft {
-		t.Fatalf("context lost on recovery: themeDark=%v env=%q dir=%v", fbTheme != nil && *fbTheme == *DarkTheme(), fbEnv, fbDir)
-	}
-	// Text inside Private error fallback must be redacted.
-	ctxText := findNodeByID(tree.rootNode(), "ctx-fb")
-	if ctxText == nil || ctxText.flags&flagRedacted == 0 || !ctxText.cold.text.redacted {
-		t.Fatalf("expected fallback text under Private to be redacted: %+v", ctxText)
+	for _, phase := range []string{"phase2", "phase3a", "phase4a"} {
+		app := NewApp()
+		tree := newTreeStore(app)
+		tree.windowDir = LayoutDirectionRightToLeft
+		pipe := newFramePipeline(tree, nil)
+		var fbTheme *Theme
+		var fbEnv string
+		var fbDir LayoutDirection
+		failP2 := NewState(false)
+		rootEl := WithTheme(DarkTheme(), WithEnvironment(envKey, "secret-env", Div(
+			ErrorBoundary(
+				func(*Cx) Element {
+					if phase == "phase2" {
+						return Div().Style(NewStyle().Width(40).Height(20).Build()).Paint(PaintBindings{
+							Background: NewComputed(func(rc ReadContext) Color {
+								if failP2.Get(rc) {
+									panic("ctx-boom-p2")
+								}
+								return RGB(0x333333)
+							}),
+						})
+					}
+					if phase == "phase3a" {
+						return Text("ctx-t").ID("ctx-t")
+					}
+					return Div().Style(NewStyle().Width(40).Height(20).Build()).ID("ctx-d")
+				},
+				func(error, func()) Element {
+					return Func(func(cx *Cx) Element {
+						fbTheme = cx.Theme()
+						fbEnv = ReadEnvironment(cx, envKey)
+						fbDir = cx.LayoutDirection()
+						return Text("secret-text").ID("ctx-fb")
+					})
+				},
+			),
+		).Private()))
+		pipe.runSyncFrame(rootEl, 300, 120, 1)
+		switch phase {
+		case "phase2":
+			failP2.Set(true)
+		case "phase3a":
+			tn := findNodeByID(tree.rootNode(), "ctx-t")
+			tree.leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+				if id == tn.id {
+					panic("ctx-boom-p3a")
+				}
+				return layout.Size[float32]{}, false
+			}
+			tree.layout.MarkDirty(tn.layoutID)
+			tree.markDirty(tn, dirtyLayout)
+		case "phase4a":
+			dn := findNodeByID(tree.rootNode(), "ctx-d")
+			tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+				if n == dn {
+					panic("ctx-boom-p4a")
+				}
+			}
+			pipe.render.visualStale = true
+		}
+		pipe.runSyncFrame(rootEl, 300, 120, 1)
+		if fbTheme == nil || *fbTheme != *DarkTheme() || fbEnv != "secret-env" || fbDir != LayoutDirectionRightToLeft {
+			t.Fatalf("%s context lost on recovery: themeDark=%v env=%q dir=%v", phase, fbTheme != nil && *fbTheme == *DarkTheme(), fbEnv, fbDir)
+		}
+		ctxText := findNodeByID(tree.rootNode(), "ctx-fb")
+		if ctxText == nil || ctxText.flags&flagRedacted == 0 || !ctxText.cold.text.redacted {
+			t.Fatalf("%s expected fallback text under Private to be redacted: %+v", phase, ctxText)
+		}
 	}
 
 	// 2. Phase 2 sibling protection: switching to DarkTheme gives BranchC new theme color after recovery.
-	branchCEval := NewState(0)
-	_ = branchCEval
 	failMid := false
 	hcSib := newTestHeadless(t, corebridge.HeadlessConfig{
 		Root: Column(
@@ -1403,6 +1764,82 @@ func TestErrorBoundaryContextInheritanceSiblingsAndPrivate(t *testing.T) {
 	}
 	if unredInfo.Bounds.Width <= 0 {
 		t.Fatalf("unredacted width = %v, want > 0", unredInfo.Bounds.Width)
+	}
+
+	// 4. Existing Text node redaction flip & remeasure when exiting error state via retry (same NodeID).
+	var retryFlip func()
+	flipFail := true
+	hcFlip1 := newTestHeadless(t, corebridge.HeadlessConfig{
+		Root: Div(
+			ErrorBoundary(
+				func(*Cx) Element {
+					if flipFail {
+						return Fail(errors.New("flip-boom"))
+					}
+					return Column(Text("secret").ID("reuse-t")).Style(NewStyle().AlignItems(Start).Build())
+				},
+				func(_ error, retry func()) Element {
+					retryFlip = retry
+					return Column(Text("secret").ID("reuse-t")).Style(NewStyle().AlignItems(Start).Build())
+				},
+			),
+		).Private(),
+	})
+	defer hcFlip1.Close()
+	tBefore := findNodeByID(hcFlip1.win.pipeline.tree.rootNode(), "reuse-t")
+	if tBefore == nil || tBefore.flags&flagRedacted == 0 || !tBefore.cold.text.redacted || tBefore.bounds.Width != 0 {
+		t.Fatalf("expected reused text to start redacted with 0 width: %+v", tBefore)
+	}
+	flipID := tBefore.id
+	flipFail = false
+	hcFlip1.Run(func(any) { retryFlip() })
+	tAfter := findNodeByID(hcFlip1.win.pipeline.tree.rootNode(), "reuse-t")
+	if tAfter == nil || tAfter.id != flipID || tAfter.flags&flagRedacted != 0 || tAfter.cold.text.redacted || tAfter.bounds.Width <= 0 {
+		t.Fatalf("expected same NodeID %d unredacted with width > 0 after retry: %+v", flipID, tAfter)
+	}
+
+	// 5. Dynamic removal of ancestor .Private() while staying in error state clears tc.redacted and Quad.Redact (same NodeID).
+	isPriv := NewState(true)
+	hcFlip2 := newTestHeadless(t, corebridge.HeadlessConfig{
+		Root: Func(func(cx *Cx) Element {
+			inner := Div(
+				ErrorBoundary(
+					func(*Cx) Element { return Fail(errors.New("stay-failed")) },
+					func(error, func()) Element {
+						return Column(
+							Text("secret").ID("dyn-t"),
+							Div().Style(NewStyle().Width(80).Height(20).Build()).ID("dyn-d"),
+						).Style(NewStyle().AlignItems(Start).Build())
+					},
+				),
+			)
+			if isPriv.Get(cx) {
+				inner.Private()
+			}
+			return inner
+		}),
+	})
+	defer hcFlip2.Close()
+	dtBefore := findNodeByID(hcFlip2.win.pipeline.tree.rootNode(), "dyn-t")
+	ddBefore := findNodeByID(hcFlip2.win.pipeline.tree.rootNode(), "dyn-d")
+	if dtBefore == nil || !dtBefore.cold.text.redacted || dtBefore.bounds.Width != 0 || ddBefore.flags&flagRedacted == 0 {
+		t.Fatalf("expected initial redacted state: t=%+v d=%+v", dtBefore, ddBefore)
+	}
+	dtID, ddID := dtBefore.id, ddBefore.id
+	isPriv.Set(false)
+	hcFlip2.Frame()
+	dtAfter := findNodeByID(hcFlip2.win.pipeline.tree.rootNode(), "dyn-t")
+	ddAfter := findNodeByID(hcFlip2.win.pipeline.tree.rootNode(), "dyn-d")
+	if dtAfter == nil || dtAfter.id != dtID || dtAfter.cold.text.redacted || dtAfter.bounds.Width <= 0 {
+		t.Fatalf("expected same Text NodeID %d unredacted after removing Private: %+v", dtID, dtAfter)
+	}
+	if ddAfter == nil || ddAfter.id != ddID || ddAfter.flags&flagRedacted != 0 {
+		t.Fatalf("expected same Div NodeID %d unredacted after removing Private: %+v", ddID, ddAfter)
+	}
+	for _, q := range hcFlip2.win.pipeline.render.presentedScene().Quads {
+		if q.Redact {
+			t.Fatalf("unexpected remaining Redact quad after removing Private: %+v", q)
+		}
 	}
 }
 
@@ -1529,8 +1966,24 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 	}
 	hcInnerDirty.win.pipeline.render.visualStale = true
 	hcInnerDirty.Frame()
+	rootInnerDirty := hcInnerDirty.win.pipeline.tree.rootNode()
+	innerEBDirty := findFirstKind(rootInnerDirty.children[0], kindErrorBoundary)
+	if rootInnerDirty.dirty&subDirtyLayout == 0 || rootInnerDirty.dirty&subDirtyPaint == 0 {
+		t.Fatalf("root lost subDirty bits from nested EB_inner paint recovery: dirty=%#x", rootInnerDirty.dirty)
+	}
+	if innerEBDirty == nil || innerEBDirty.dirty&dirtyLayout == 0 || innerEBDirty.dirty&dirtyPaint == 0 {
+		t.Fatalf("innerEB lost dirtyLayout|dirtyPaint after window root cleanup: %+v", innerEBDirty)
+	}
 	if !hcInnerDirty.win.pipeline.hasFrameWork() {
 		t.Fatal("nested non-window EB_inner dirty flags must survive window visual root cleanup")
+	}
+	hcInnerDirty.Frame()
+	innerFBInfo, err := hcInnerDirty.Inspect("wr2-inner-fb")
+	if err != nil || innerFBInfo.Bounds.Width != 120 || innerFBInfo.Bounds.Height != 60 {
+		t.Fatalf("expected wr2-inner-fb relayout to 120x60 on frame 2, got %+v err=%v", innerFBInfo, err)
+	}
+	if hcInnerDirty.win.pipeline.hasFrameWork() {
+		t.Fatal("expected clean frame after nested EB_inner frame 2 relayout")
 	}
 
 	// 0x0 viewport and fallback == nil on window visual root do not loop dirty.
@@ -1553,27 +2006,29 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 		t.Fatal("0x0 window visual root with nil fallback must not stay dirty")
 	}
 
-	// 3. Non-window visual root (vp != nil) with offset (40,30), 80x30 inside OverflowHidden ancestor.
+	// 3. Non-window visual root (vp != nil) with partial overlap: origClip=50x40, targetRect=80x30 -> fbClip={40,30,50,30}.
 	hcNonWin := newTestHeadless(t, corebridge.HeadlessConfig{
 		Width: 300, Height: 200,
 		Root: Div(
-			Div().Style(NewStyle().Width(300).Height(30).Build()),
+			Div().Style(NewStyle().Width(300).Height(30).Build()).ID("nw-top"),
 			Row(
-				Div().Style(NewStyle().Width(40).Height(30).Build()),
+				Div().Style(NewStyle().Width(40).Height(30).Build()).ID("nw-left"),
 				Div(
 					ErrorBoundary(
-						func(*Cx) Element { return Div().Style(NewStyle().Width(80).Height(30).Build()).ID("nw-body") },
+						func(*Cx) Element { return Div().Style(NewStyle().Width(80).Height(30).Shrink(0).Build()).ID("nw-body") },
 						func(error, func()) Element {
-							return Div().Style(NewStyle().Width(180).Height(90).Background(RGB(0x00aa00)).Build()).ID("nw-fb")
+							return Div().Style(NewStyle().Width(180).Height(90).Shrink(0).Background(RGB(0x00aa00)).Build()).ID("nw-fb")
 						},
 					),
-				).Style(NewStyle().Width(80).Height(30).OverflowHidden().Build()).ID("nw-clip"),
+				).Style(NewStyle().Width(50).Height(40).OverflowHidden().Build()).ID("nw-clip"),
 			),
 		).Style(NewStyle().Column().Build()),
 	})
 	t.Cleanup(hcNonWin.Close)
 	pipeNW := hcNonWin.win.pipeline
 	origW, origH := pipeNW.lastWidth, pipeNW.lastHeight
+	topBounds := findNodeByID(pipeNW.tree.rootNode(), "nw-top").bounds
+	leftBounds := findNodeByID(pipeNW.tree.rootNode(), "nw-left").bounds
 	pipeNW.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
 		if n.cold != nil && n.cold.explicitID == "nw-body" {
 			panic("nw-boom")
@@ -1588,11 +2043,30 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 		t.Fatalf("non-window recovery mutated lastWidth/Height: %v/%v -> %v/%v", origW, origH, pipeNW.lastWidth, pipeNW.lastHeight)
 	}
 	nwFB := findNodeByID(pipeNW.tree.rootNode(), "nw-fb")
-	wantClip := Rect{X: 40, Y: 30, Width: 80, Height: 30}
+	wantClip := Rect{X: 40, Y: 30, Width: 50, Height: 30}
 	if nwFB == nil || nwFB.clipRect != wantClip {
 		t.Fatalf("non-window fallback clipRect = %+v, want %+v", nwFB, wantClip)
 	}
+	foundClip := false
+	for _, cl := range pipeNW.render.presentedScene().Clips {
+		if cl.Rect == toSceneRect(wantClip) {
+			foundClip = true
+			break
+		}
+	}
+	if !foundClip {
+		t.Fatalf("expected Scene.Clips to push fbClip %+v, got %+v", wantClip, pipeNW.render.presentedScene().Clips)
+	}
 	hcNonWin.Frame()
+	if nwFB.bounds.Width != 180 || nwFB.bounds.Height != 90 {
+		t.Fatalf("expected nw-fb relayout to 180x90 on frame 2, got %+v", nwFB.bounds)
+	}
+	if got := findNodeByID(pipeNW.tree.rootNode(), "nw-top").bounds; got != topBounds {
+		t.Fatalf("top sibling moved: %+v -> %+v", topBounds, got)
+	}
+	if got := findNodeByID(pipeNW.tree.rootNode(), "nw-left").bounds; got != leftBounds {
+		t.Fatalf("left sibling moved: %+v -> %+v", leftBounds, got)
+	}
 	if pipeNW.hasFrameWork() {
 		t.Fatal("expected clean frame after non-window next-frame relayout")
 	}
@@ -1656,6 +2130,90 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 	if hcAbort.win.pipeline.tree.arena.liveCount != 2 {
 		t.Fatalf("aborted runFallbackInPaint leaked nodes: liveCount=%d want 2", hcAbort.win.pipeline.tree.arena.liveCount)
 	}
+
+	// 4a. Isolated Step 2 (PaintBindings panic) rollback without outer ErrorBoundary, verified BEFORE Close().
+	hcIsoA := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width: 200, Height: 100,
+		Root: ErrorBoundary(
+			func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()).ID("iso-a-body") },
+			func(error, func()) Element {
+				return Mount(func(ic *InitContext) *probeComp {
+					Effect(ic, func(*Cx) func() { return nil })
+					return &probeComp{
+						buildFn: func(*Cx) Element {
+							return Div().Style(NewStyle().Width(40).Height(20).Build()).Paint(PaintBindings{
+								Background: NewComputed(func(ReadContext) Color { panic("iso-a-p2") }),
+							})
+						},
+					}
+				})
+			},
+		),
+	})
+	pipeIsoA := hcIsoA.win.pipeline
+	ebIsoA := pipeIsoA.tree.rootNode()
+	pipeIsoA.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+		if n.cold != nil && n.cold.explicitID == "iso-a-body" {
+			panic("iso-a-p4")
+		}
+	}
+	pipeIsoA.render.visualStale = true
+	_ = expectErrorBoundaryPanic(t, hcIsoA.Frame)
+	if len(ebIsoA.children) != 0 {
+		t.Fatalf("isoA failed to clear eb.children before Close: len=%d", len(ebIsoA.children))
+	}
+	if len(pipeIsoA.lifecycle.pendingMount) != 1 {
+		t.Fatalf("isoA pendingMount len = %d, want 1", len(pipeIsoA.lifecycle.pendingMount))
+	}
+	rawIsoA := pipeIsoA.tree.arena.resolveRaw(pipeIsoA.lifecycle.pendingMount[0])
+	if rawIsoA == nil || rawIsoA.flags&flagDead == 0 {
+		t.Fatalf("isoA uncommitted fallback node not marked dead before Close: %+v", rawIsoA)
+	}
+	if len(pipeIsoA.lifecycle.discardSlots) != 1 || len(pipeIsoA.lifecycle.unmountSlots) != 0 {
+		t.Fatalf("isoA slot counts discard=%d unmount=%d, want 1/0", len(pipeIsoA.lifecycle.discardSlots), len(pipeIsoA.lifecycle.unmountSlots))
+	}
+	hcIsoA.Close()
+	if pipeIsoA.tree.arena.liveCount != 0 {
+		t.Fatalf("isoA arena leaked after Close: liveCount=%d", pipeIsoA.tree.arena.liveCount)
+	}
+
+	// 4b. Isolated Step 4 (container child fallback paint panic) removes fbLID from vp before Close().
+	hcIsoB := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width: 200, Height: 100,
+		Root: Column(
+			ErrorBoundary(
+				func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()).ID("iso-b-body") },
+				func(error, func()) Element { return Text("iso-b-fb").ID("iso-b-fb") },
+			),
+		).ID("iso-b-vp"),
+	})
+	pipeIsoB := hcIsoB.win.pipeline
+	vpIsoB := findNodeByID(pipeIsoB.tree.rootNode(), "iso-b-vp")
+	ebIsoB := findFirstKind(vpIsoB, kindErrorBoundary)
+	pipeIsoB.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+		if n.cold != nil && n.cold.explicitID == "iso-b-body" {
+			panic("iso-b-p4")
+		}
+		if n.cold != nil && n.cold.explicitID == "iso-b-fb" {
+			panic("iso-b-fb-p4")
+		}
+	}
+	pipeIsoB.render.visualStale = true
+	_ = expectErrorBoundaryPanic(t, hcIsoB.Frame)
+	if len(ebIsoB.children) != 0 {
+		t.Fatalf("isoB failed to clear eb.children before Close: len=%d", len(ebIsoB.children))
+	}
+	if pipeIsoB.tree.layout.Len() != 1 {
+		t.Fatalf("isoB layout.Len() = %d, want 1 (only vp)", pipeIsoB.tree.layout.Len())
+	}
+	if err := pipeIsoB.tree.layout.Compute(
+		vpIsoB.layoutID,
+		layout.Size[layout.AvailableSpace]{Width: layout.Definite(200), Height: layout.Definite(100)},
+		layout.Options{RoundingScale: 1},
+	); err != nil {
+		t.Fatalf("isoB parent layout.Compute failed after rollback: %v", err)
+	}
+	hcIsoB.Close()
 
 	// 5. Phase 4a HiDPI (scale=2) local Compute/Measure failure resets layout tree cleanly for outer recovery.
 	hcHiDPI := newTestHeadless(t, corebridge.HeadlessConfig{
@@ -1793,6 +2351,63 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 	)
 	if capErr == nil || !strings.Contains(capErr.Error(), "cap-outer-orig") || !strings.Contains(capErr.Error(), "cap-meas-boom") {
 		t.Fatalf("computeFallbackLayoutScoped cap+1 err = %v, want full chain", capErr)
+	}
+
+	// 9. computeFallbackLayoutScoped non-panic compErr wraps original error cleanly.
+	hcCompErr := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width: 200, Height: 120,
+		Root: ErrorBoundary(
+			func(*Cx) Element { return Div().Style(NewStyle().Width(80).Height(30).Build()) },
+			func(error, func()) Element { return Text("comp-err-fb") },
+		),
+	})
+	t.Cleanup(hcCompErr.Close)
+	compEB := findFirstKind(hcCompErr.win.pipeline.tree.rootNode(), kindErrorBoundary)
+	hcCompErr.win.pipeline.tree.layout.MarkDirty(invalidLayoutID)
+	compErr := hcCompErr.win.pipeline.runFallbackInPaint(
+		hcCompErr.win.pipeline.render.workBuffer(),
+		compEB,
+		errors.New("comp-outer-orig"),
+		LightTheme(),
+		1,
+		Rect{Width: 200, Height: 120},
+		1,
+		Rect{Width: 200, Height: 120},
+		Rect{Width: 200, Height: 120},
+	)
+	var compDBE boundaryDoubleError
+	if !errors.As(compErr, &compDBE) || !strings.Contains(compErr.Error(), "comp-outer-orig") || !strings.Contains(compErr.Error(), "does not exist") {
+		t.Fatalf("expected boundaryDoubleError wrapping layout compErr, got %v", compErr)
+	}
+
+	// 10. leafMeasureHook handled==true overrides measured size, and textLeaf.Baselines panic wraps as phaseErrorPanic.
+	hcLeaf := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width: 200, Height: 120,
+		Root: Column(Text("custom").ID("leaf-custom")).Style(NewStyle().AlignItems(Start).Build()),
+	})
+	t.Cleanup(hcLeaf.Close)
+	leafNode := findNodeByID(hcLeaf.win.pipeline.tree.rootNode(), "leaf-custom")
+	hcLeaf.win.pipeline.tree.leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+		if id == leafNode.id {
+			return layout.Size[float32]{Width: 77, Height: 33}, true
+		}
+		return layout.Size[float32]{}, false
+	}
+	hcLeaf.win.pipeline.tree.layout.MarkDirty(leafNode.layoutID)
+	hcLeaf.win.pipeline.tree.markDirty(leafNode, dirtyLayout)
+	hcLeaf.Frame()
+	if leafNode.bounds.Width != 77 || leafNode.bounds.Height != 33 {
+		t.Fatalf("leafMeasureHook handled=true bounds = %+v, want 77x33", leafNode.bounds)
+	}
+	origFonts := hcLeaf.win.pipeline.fonts
+	hcLeaf.win.pipeline.fonts = &text.FontSystem{}
+	leafNode.cold.text.para = nil
+	pvBase := expectErrorBoundaryPanic(t, func() {
+		defer func() { hcLeaf.win.pipeline.fonts = origFonts }()
+		_ = leafNode.cold.text.leaf.Baselines(layout.Size[float32]{Width: 50, Height: 20})
+	})
+	if _, ok := pvBase.(phaseErrorPanic); !ok {
+		t.Fatalf("textLeaf.Baselines panic = %T (%v), want phaseErrorPanic", pvBase, pvBase)
 	}
 }
 
@@ -1963,5 +2578,38 @@ func TestErrorBoundaryRecoveryRoundCaps(t *testing.T) {
 	pvCross := expectErrorBoundaryPanic(t, hcCross.Frame)
 	if err, ok := pvCross.(error); !ok || !strings.Contains(err.Error(), crossErr.Error()) {
 		t.Fatalf("cross-stage cap panic = %v, want %v", pvCross, crossErr)
+	}
+
+	// 5. Already-failed inner boundary passthrough does NOT consume outer cascadeDepth budget.
+	// EB_outer (round 2) <- EB_mid (round 1) <- EB_inner (already failed, passthrough).
+	ptFail := false
+	hcPass := newTestHeadless(t, corebridge.HeadlessConfig{
+		Root: ErrorBoundary(
+			func(*Cx) Element {
+				return ErrorBoundary(
+					func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element { return Fail(errors.New("pt-inner-orig")) },
+							func(error, func()) Element {
+								if ptFail {
+									return Fail(errors.New("pt-inner-fb-boom"))
+								}
+								return Text("pt-inner-ok")
+							},
+						)
+					},
+					func(error, func()) Element { return Fail(errors.New("pt-mid-fb-boom")) },
+				)
+			},
+			func(error, func()) Element { return Text("outer-recovered").ID("pt-outer-ok") },
+		),
+	})
+	defer hcPass.Close()
+	ptFail = true
+	ptInner := findFirstKind(hcPass.win.pipeline.tree.rootNode().children[0].children[0], kindErrorBoundary)
+	hcPass.win.pipeline.tree.markDirty(ptInner, dirtyReconcile)
+	hcPass.Frame()
+	if info, err := hcPass.Inspect("pt-outer-ok"); err != nil || info.Text.Content != "outer-recovered" {
+		t.Fatalf("failed inner passthrough consumed cascadeDepth budget: %+v err=%v", info, err)
 	}
 }

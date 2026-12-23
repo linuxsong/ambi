@@ -127,6 +127,9 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 		st := p.tree.runRootPhase1(rootEl, baseCx, false, onErr)
 		if !p.verifyOnly {
 			p.appendLifecycleFromPhase1(st)
+		} else if len(st.pendingUnmount) > 0 {
+			p.stageUnmountNodes(st.pendingUnmount)
+			st.pendingUnmount = st.pendingUnmount[:0]
 		}
 		p.counters.Renders++
 		root = p.tree.rootNode()

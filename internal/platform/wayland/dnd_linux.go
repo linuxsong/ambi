@@ -302,7 +302,7 @@ func (s *inputSeat) dragEnter(serial uint32, surface uintptr, x, y float32, offe
 		delete(s.offers, offerProxy)
 	}
 	w := s.p.windows[surface]
-	if offer == nil || w == nil || w.closed {
+	if offer == nil || !w.acceptsVisibleInput() {
 		s.releaseOffer(offer)
 		return
 	}
@@ -407,18 +407,6 @@ func (s *inputSeat) dropDragWithClosed(closing bool) {
 		}
 	}
 	s.releaseOffer(d.offer)
-}
-
-func (s *inputSeat) windowLeftDrag(w *window) {
-	if s.drag.window == w {
-		s.dropDrag()
-	}
-}
-
-func (s *inputSeat) windowLeftDragForClose(w *window) {
-	if s.drag.window == w {
-		s.dropDragForClose()
-	}
 }
 
 func (d seatDragState) actionConfirmed(version uint32) bool {

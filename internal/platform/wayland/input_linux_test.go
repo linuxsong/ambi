@@ -16,8 +16,9 @@ import (
 )
 
 func TestWheelFrame(t *testing.T) {
+	w := &window{handler: &inputRecorder{}}
 	for _, source := range []uintptr{0, 2, 3, 99} {
-		s := inputSeat{version: 9}
+		s := inputSeat{version: 9, pointed: w}
 		s.pointerEvent(6, []uintptr{source})
 		s.pointerEvent(4, []uintptr{1, 0, 2560})
 		s.pointerEvent(4, []uintptr{1, 1, 1280})
@@ -29,7 +30,7 @@ func TestWheelFrame(t *testing.T) {
 			t.Errorf("source %d frame = %+v, end %v", source, e, end)
 		}
 	}
-	s := inputSeat{version: 5}
+	s := inputSeat{version: 5, pointed: w}
 	s.pointerEvent(4, []uintptr{1, 1, 128})
 	s.pointerEvent(4, []uintptr{2, 1, 320})
 	e, _ := s.scroll.finish()
@@ -39,7 +40,7 @@ func TestWheelFrame(t *testing.T) {
 }
 
 func TestFingerFrame(t *testing.T) {
-	s := inputSeat{version: 9}
+	s := inputSeat{version: 9, pointed: &window{handler: &inputRecorder{}}}
 	s.pointerEvent(4, []uintptr{1, 0, 512})
 	s.pointerEvent(6, []uintptr{1})
 	s.pointerEvent(4, []uintptr{1, 1, 128})
@@ -1298,18 +1299,18 @@ func TestPointerMotionAbortAndErrorPaths(t *testing.T) {
 	})
 }
 
-type r1CloseTestHandler struct {
+type closeSpyTestHandler struct {
 	directTestHandler
 	onClosed func()
 }
 
-func (h *r1CloseTestHandler) Closed() {
+func (h *closeSpyTestHandler) Closed() {
 	if h.onClosed != nil {
 		h.onClosed()
 	}
 }
 
-func TestPointerR1Regressions(t *testing.T) {
+func TestPointerSuppressionAndLifecycleGuards(t *testing.T) {
 	t.Run("window_region_at_reentry_records_ignored_buttons", func(t *testing.T) {
 		for _, mode := range []string{"other_seat_caption", "same_seat_direct"} {
 			t.Run(mode, func(t *testing.T) {
@@ -1431,7 +1432,7 @@ func TestPointerR1Regressions(t *testing.T) {
 
 	t.Run("close_clears_press_owner_with_and_without_input", func(t *testing.T) {
 		var moveCalls int
-		h := &r1CloseTestHandler{}
+		h := &closeSpyTestHandler{}
 		h.region = platform.WindowRegionMove
 		w := &window{handler: h, options: platform.WindowOptions{Resizable: true}, top: 77, width: 200, height: 150, current: wlConfigureState{csd: true}}
 		p, s := newDirectTestPlatform(map[uintptr]*window{5: w})
@@ -1459,7 +1460,7 @@ func TestPointerR1Regressions(t *testing.T) {
 		}
 
 		// Minimal platform with p.input == nil still clears press owner fields.
-		w2 := &window{p: &Platform{}, handler: &r1CloseTestHandler{}, pressSeat: 9, pressPointerID: 4, pressSerial: 12}
+		w2 := &window{p: &Platform{}, handler: &closeSpyTestHandler{}, pressSeat: 9, pressPointerID: 4, pressSerial: 12}
 		w2.Close()
 		if w2.pressSeat != 0 || w2.pressPointerID != 0 || w2.pressSerial != 0 {
 			t.Fatalf("Close with nil input left press owner: seat=%d ptr=%d serial=%d", w2.pressSeat, w2.pressPointerID, w2.pressSerial)

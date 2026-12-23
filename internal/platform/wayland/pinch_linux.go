@@ -25,11 +25,21 @@ func (s *inputSeat) bindPinch() {
 func (s *inputSeat) pinchEvent(op uint32, a []uintptr) {
 	switch op {
 	case 0: // begin
+		if len(a) < 3 {
+			return
+		}
 		s.endPinch()
-		s.pinchWindow = s.p.windows[a[2]]
+		w := s.p.windows[a[2]]
+		if !s.acceptsVisiblePointer(w) {
+			return
+		}
+		s.pinchWindow = w
 		s.pinchScale = 1
 		s.dispatchPinch(s.pinchWindow, platform.ScrollBegin, 0, inputTime(uint32(a[1])))
 	case 1: // update
+		if len(a) < 4 {
+			return
+		}
 		scale := inputFixed(a[3])
 		if s.pinchWindow != nil && scale > 0 && scale != s.pinchScale {
 			magnify := scale/s.pinchScale - 1
@@ -37,6 +47,9 @@ func (s *inputSeat) pinchEvent(op uint32, a []uintptr) {
 			s.dispatchPinch(s.pinchWindow, platform.ScrollUpdate, magnify, inputTime(uint32(a[0])))
 		}
 	case 2: // end, including cancellation
+		if len(a) < 2 {
+			return
+		}
 		s.endPinchAt(inputTime(uint32(a[1])))
 	}
 }

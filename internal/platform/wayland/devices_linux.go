@@ -44,7 +44,7 @@ func (s *inputSeat) forEachSeat(fn func(*inputSeat) bool) {
 }
 
 func (s *inputSeat) acceptsVisiblePointer(w *window) bool {
-	return s.acceptsPointer(w) && !w.hidden
+	return w.acceptsVisibleInput() && w.handler != nil && !s.inputStopped()
 }
 
 func (s *inputSeat) otherSeatHoldsCaptionGrab(w *window) bool {
@@ -115,19 +115,6 @@ func (s *inputSeat) hasDirectContactOn(w *window) bool {
 
 func (s *inputSeat) hasActiveDirectContact() bool {
 	return len(s.touch.contacts) > 0 || s.hasAnyPressedTablet()
-}
-
-func (s *inputSeat) cancelDirectForWindow(w *window) {
-	if s == nil || s.input == nil || w == nil {
-		return
-	}
-	var touchStack [inlineTouchCancelCap]wlTouchContact
-	retired := s.detachTouchContacts(func(c *wlTouchContact) bool { return c.window == w }, touchStack[:0])
-	tabletPlans := s.detachTabletsForWindow(w)
-	s.deliverTouchCancels(retired)
-	for _, plan := range tabletPlans {
-		s.deliverTabletRetire(plan)
-	}
 }
 
 func (s *inputSeat) directWindowClosed(w *window) {

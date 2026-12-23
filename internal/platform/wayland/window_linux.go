@@ -167,6 +167,7 @@ type window struct {
 
 	pressSeat      uintptr
 	pressSerial    uint32
+	retiringInput  bool
 	pressPointerID int
 	inputGen       uint64
 }
@@ -994,53 +995,27 @@ func (w *window) Hide() {
 	w.hideSurface()
 }
 
-func (w *window) stillHiding() bool {
-	return !w.closed && w.hidden
+func (w *window) acceptsVisibleInput() bool {
+	return w != nil && !w.closed && !w.hidden && !w.retiringInput
 }
 
-func (w *window) teardownInputForHide() bool {
-	if w.p == nil || w.p.input == nil {
-		return w.stillHiding()
-	}
-	w.p.input.discardPendingMotionForWindow(w)
-	w.p.input.windowLeftDrag(w)
-	if !w.stillHiding() {
-		return false
-	}
-	for _, seat := range w.p.input.seats {
-		if seat.pinchWindow == w {
-			seat.endPinch()
-			if !w.stillHiding() {
-				return false
-			}
-		}
-		seat.cancelDirectForWindow(w)
-		if !w.stillHiding() {
-			return false
-		}
-		if seat.textWindow == w {
-			seat.resetTextInputOnHide()
-			if !w.stillHiding() {
-				return false
-			}
-		}
-	}
-	return w.stillHiding()
+func (w *window) stillHiding(hideGen uint64) bool {
+	return !w.closed && w.hidden && w.inputGen == hideGen
 }
 
-func (w *window) exitFullscreenForHide() bool {
+func (w *window) exitFullscreenForHide(hideGen uint64) bool {
 	if w.panel != nil {
-		return w.stillHiding()
+		return w.stillHiding(hideGen)
 	}
 	if w.fs.phase == wlFSEnterQueued {
 		w.fs = wlFSState{}
 		if w.inFlightPresents == 0 && w.top != 0 {
 			w.reconcileSizeLimits(false)
 		}
-		return w.stillHiding()
+		return w.stillHiding(hideGen)
 	}
 	if !(w.current.fullscreen || w.fs.phase == wlFSEnterSent || w.fs.phase == wlFSReenterQueued) {
-		return w.stillHiding()
+		return w.stillHiding(hideGen)
 	}
 	wasMax := w.current.maximized || w.maxIntent == wlMaxSentEnter || w.maxIntent == wlMaxQueuedExit
 	alreadySentExit := w.fs.phase == wlFSExitSent
@@ -1076,18 +1051,18 @@ func (w *window) exitFullscreenForHide() bool {
 	}
 	if oldBar != newBar {
 		w.handler.TitleBarChanged()
-		if !w.stillHiding() {
+		if !w.stillHiding(hideGen) {
 			return false
 		}
 	}
 	if w.State() != oldState {
 		w.handler.StateChanged()
-		if !w.stillHiding() {
+		if !w.stillHiding(hideGen) {
 			return false
 		}
 	}
 	w.updateSize()
-	return w.stillHiding()
+	return w.stillHiding(hideGen)
 }
 
 func (w *window) hideSurface() {
@@ -1098,7 +1073,13 @@ func (w *window) hideSurface() {
 	// cannot re-enter hideSurface or re-enable text input on the hiding surface.
 	w.hidden = true
 	w.inputGen++
-	if !w.teardownInputForHide() || !w.exitFullscreenForHide() {
+	hideGen := w.inputGen
+	if w.p != nil {
+		w.p.input.retireWindow(w, retireHide)
+	} else {
+		w.pressSeat, w.pressPointerID, w.pressSerial = 0, 0, 0
+	}
+	if !w.stillHiding(hideGen) || !w.exitFullscreenForHide(hideGen) {
 		return
 	}
 	if w.accessibility != nil {
@@ -1106,7 +1087,7 @@ func (w *window) hideSurface() {
 	}
 	w.syncAccessibilityFocus()
 	w.cancelActivation()
-	if !w.stillHiding() {
+	if !w.stillHiding(hideGen) {
 		return
 	}
 	if w.inFlightPresents > 0 {
@@ -1114,7 +1095,7 @@ func (w *window) hideSurface() {
 	} else {
 		w.performUnmap()
 	}
-	if !w.stillHiding() {
+	if !w.stillHiding(hideGen) {
 		return
 	}
 	w.clock.resetPrediction()
@@ -1212,6 +1193,7 @@ func (w *window) Activate() {
 func (w *window) activateSurface() {
 	if w.hidden && !w.closed {
 		w.hidden = false
+		w.inputGen++
 		w.unmapDeferred = false
 		w.syncAccessibilityFocus()
 		if !w.initialSent && !w.unmapPending() {
@@ -1397,7 +1379,6 @@ func (w *window) Close() {
 	w.detachTreeOnClose()
 	w.p.cancelWindowExports(w, true)
 	w.p.releaseWindowActiveExports(w)
-	w.p.input.windowLeftDragForClose(w)
 	w.unmapDeferred = false
 	w.fs.deadline = time.Time{}
 	w.p.feedbackMu.Lock()

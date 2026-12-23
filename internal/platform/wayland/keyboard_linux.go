@@ -218,17 +218,35 @@ func (s *inputSeat) keyboardEvent(op uint32, a []uintptr) {
 	case 0: // keymap
 		s.setKeymap(uint32(a[0]), int(int32(a[1])), int(uint32(a[2])))
 	case 1: // enter: the keys in the array are already held; do not replay them.
+		if len(a) < 2 {
+			return
+		}
 		w := s.p.windows[a[1]]
+		if w != nil && w.closed {
+			w = nil
+		}
+		if w != nil && w.retiringInput {
+			if w == s.focused {
+				return
+			}
+			w = nil
+		}
 		if w != nil {
 			s.recordSerial(uint32(a[0]), w)
 		}
 		s.focus(w)
 	case 2: // leave
+		if len(a) < 2 {
+			return
+		}
 		if s.focused == s.p.windows[a[1]] {
 			s.focus(nil)
 		}
 	case 3: // key: the evdev offset is part of the XKB v1 keymap contract.
-		if s.focused != nil && uint32(a[3]) < 2 {
+		if len(a) < 4 {
+			return
+		}
+		if s.focused != nil && !s.focused.closed && !s.focused.retiringInput && uint32(a[3]) < 2 {
 			s.recordSerial(uint32(a[0]), s.focused)
 		}
 		code := uint32(a[2]) + 8
@@ -239,7 +257,7 @@ func (s *inputSeat) keyboardEvent(op uint32, a []uintptr) {
 			}
 			s.key(code, false, false, inputTime(uint32(a[1])))
 		case 1:
-			if s.state != 0 && s.focused != nil && s.x.repeats(s.keymap, code) != 0 {
+			if s.state != 0 && s.focused != nil && !s.focused.closed && !s.focused.retiringInput && s.x.repeats(s.keymap, code) != 0 {
 				s.stopRepeat()
 				if s.repeatRate > 0 {
 					s.repeatKey = code
@@ -298,6 +316,10 @@ func (s *inputSeat) repeatTick(epoch uint64, at time.Time) {
 	if s.repeatEpoch != epoch {
 		return
 	}
+	if s.focused == nil || s.focused.closed || s.focused.retiringInput || s.inputStopped() {
+		s.stopRepeat()
+		return
+	}
 	s.key(s.repeatKey, true, true, at)
 	if s.repeatEpoch == epoch {
 		s.scheduleRepeat(s.repeatRate)
@@ -306,11 +328,11 @@ func (s *inputSeat) repeatTick(epoch uint64, at time.Time) {
 
 func (s *inputSeat) key(code uint32, down, repeat bool, at time.Time) {
 	w := s.focused
-	if w == nil || w.handler == nil || s.state == 0 {
+	if w == nil || w.closed || w.retiringInput || w.handler == nil || s.state == 0 {
 		return
 	}
 	w.resumeInput()
-	if s.focused != w || s.state == 0 {
+	if s.focused != w || w.closed || w.retiringInput || s.state == 0 {
 		return
 	}
 	x := s.x

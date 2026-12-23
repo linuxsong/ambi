@@ -335,6 +335,10 @@ func (p *Platform) listenPointer(s *inputSeat, proxy uintptr, fn func(uint32, []
 				if !p.flushBeforeListener(proxy, id, p.hasOtherSeatPendingMotion(s)) {
 					return
 				}
+			case 3: // button
+				if !p.flushBeforeListener(proxy, id, true) {
+					return
+				}
 			default:
 				if !s.flushPendingForPointedEvent() || !p.listenerActive(proxy, id) {
 					return

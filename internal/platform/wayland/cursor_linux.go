@@ -174,7 +174,7 @@ func (s *inputSeat) releaseCursor() {
 
 func (s *inputSeat) applyCursor() {
 	w := s.pointed
-	if w == nil || w.closed || s.pointer == 0 {
+	if !w.acceptsVisibleInput() || s.pointer == 0 {
 		return
 	}
 	shape := platformCursorShape(w.cursor)

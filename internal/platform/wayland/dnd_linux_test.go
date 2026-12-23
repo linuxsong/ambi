@@ -329,6 +329,15 @@ func TestWaylandDataDeviceExternalDropV3AndV2(t *testing.T) {
 	if len(h.events) != 2 || h.events[1].Kind != platform.ExternalDragLeave || seat.drag.offer != nil {
 		t.Fatalf("hideSurface mid-drag: events=%+v drag=%+v", h.events, seat.drag)
 	}
+	// Hidden window rejects new dragEnter offers without emitting events.
+	hiddenOffer := uintptr(199)
+	seat.dataDeviceEvent(0, []uintptr{hiddenOffer})
+	invokeProxy(hiddenOffer, 0, emitCString("text/uri-list"))
+	seat.dataDeviceEvent(1, []uintptr{100, 5, 50 * 256, 50 * 256, hiddenOffer})
+	if len(h.events) != 2 || seat.drag.offer != nil {
+		t.Fatalf("hidden window accepted dragEnter: events=%+v drag=%+v", h.events, seat.drag)
+	}
+	w.hidden = false
 
 	// --- Scenario 4: Move-only v3 offer rejected on hover (even if source_actions arrives after enter) ---
 	h.events = nil

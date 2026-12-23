@@ -70,8 +70,8 @@ func TestX11ShutdownAndQuitRejectWindowTrayCreation(t *testing.T) {
 		name string
 		prep func(*plat)
 	}{
-		{name: "shuttingDown", prep: func(p *plat) { p.shuttingDown = true }},
-		{name: "quit", prep: func(p *plat) { p.quit.Store(true) }},
+		{name: "shuttingDown", prep: func(p *plat) { p.advanceLifecycle(lifecycleShuttingDown) }},
+		{name: "quit", prep: func(p *plat) { p.advanceLifecycle(lifecycleQuitting) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &plat{dpy: 1, windows: make(map[uint64]*window)}
@@ -91,5 +91,57 @@ func TestX11ShutdownAndQuitRejectWindowTrayCreation(t *testing.T) {
 				t.Fatalf("NewTrayPanel err = %v, want stopped error", panelErr)
 			}
 		})
+	}
+}
+
+func TestX11AbandoningIsStickyAndHoldDestroyFFIGuard(t *testing.T) {
+	var destroyCalls, flushCalls, closeCalls, checkEventCalls int
+	p := &plat{
+		dpy:     1,
+		pipeR:   -1,
+		pipeW:   -1,
+		windows: make(map[uint64]*window),
+		x: &xlibAPI{
+			unmapWindow:     func(uintptr, uint64) int32 { return 0 },
+			destroyWindow:   func(uintptr, uint64) int32 { destroyCalls++; return 0 },
+			flush:           func(uintptr) int32 { flushCalls++; return 0 },
+			closeDisplay:    func(uintptr) int32 { closeCalls++; return 0 },
+			checkTypedEvent: func(uintptr, int32, *xEvent) int32 { checkEventCalls++; return 0 },
+		},
+	}
+	w := &window{p: p, id: 10, h: &x11LifecycleSpyHandler{}}
+	p.windows[w.id] = w
+	p.order = []*window{w}
+	p.clipWaits = []clipWait{{req: selRequest{requestor: 1}}}
+
+	rel := w.HoldDestroy()
+	if rel == nil {
+		t.Fatal("HoldDestroy returned nil on active window")
+	}
+	w.Close()
+	flushCalls = 0
+	p.shutdown()
+	if !p.isAbandoning() || !p.isDead() {
+		t.Fatalf("lifecycle after abandoned shutdown = %v, want >= Abandoning/Dead", p.lifecycleState())
+	}
+	if checkEventCalls != 0 {
+		t.Fatalf("finishClipboard polled X events under hold: %d", checkEventCalls)
+	}
+	rel()
+	if !p.skipNativeCleanup() {
+		t.Fatal("skipNativeCleanup flipped false after hold released in Abandoning state")
+	}
+	w.finishDestroy()
+	if destroyCalls != 0 || flushCalls != 0 || closeCalls != 0 {
+		t.Fatalf("native cleanup ran after Abandoning: destroy=%d flush=%d close=%d", destroyCalls, flushCalls, closeCalls)
+	}
+
+	g := platform.NewFFIGuard(func() {})
+	defer g.DisarmWatchdog()
+	p2 := &plat{ffi: g, pipeR: -1, pipeW: -1, windows: make(map[uint64]*window)}
+	w2 := &window{p: p2}
+	g.Catch("x11-hold-ffi")
+	if hold := w2.HoldDestroy(); hold != nil {
+		t.Fatal("HoldDestroy succeeded while ffiTripped")
 	}
 }

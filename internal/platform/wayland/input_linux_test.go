@@ -2058,16 +2058,16 @@ func TestMouseButtonControllerAndRetirePanicRecovery(t *testing.T) {
 		w1.retiringInput = false
 
 		// Stopped platform drops button events in both pointerEvent case 3 and listenPointer case 3.
-		p.shuttingDown = true
+		p.advanceLifecycle(lifecycleShuttingDown)
 		s1.pointerEvent(3, []uintptr{10, 15, 0x110, 1})
-		p.shuttingDown = false
+		p.lifecycle.Store(uint32(lifecycleActive))
 		if s1.pressedButtons != 0 || s1.ignoredButtons != 0 {
 			t.Fatalf("stopped pointerEvent case 3 mutated state: pressed=%#x ignored=%#x", s1.pressedButtons, s1.ignoredButtons)
 		}
 
 		p2, w3, _, s3, _ := newMotionTestHarness(t, 9)
 		ptrFn := registeredListener(t, p2, s3.pointer)
-		p2.shuttingDown = true
+		p2.advanceLifecycle(lifecycleShuttingDown)
 		ptrFn(3, []uintptr{11, 16, 0x110, 1})
 		if s3.pressedButtons != 0 || s3.ignoredButtons != 0 || w3.pressSeat != 0 {
 			t.Fatalf("stopped listenPointer case 3 mutated state: pressed=%#x ignored=%#x", s3.pressedButtons, s3.ignoredButtons)
@@ -2175,9 +2175,9 @@ func TestKeyboardVisibleInputFenceAndRepeatStop(t *testing.T) {
 	// Stopped platform ignores keyboard enter, key down, and repeat ticks without leaking timers.
 	s.focused = nil
 	prevOrder := s.serial.order
-	p.shuttingDown = true
+	p.advanceLifecycle(lifecycleShuttingDown)
 	s.keyboardEvent(1, []uintptr{3, 6, 0})
-	p.shuttingDown = false
+	p.lifecycle.Store(uint32(lifecycleActive))
 	if s.focused != nil || s.serial.order != prevOrder {
 		t.Fatalf("stopped enter mutated focus/serial: focused=%v order=%d/%d", s.focused, s.serial.order, prevOrder)
 	}
@@ -2185,10 +2185,10 @@ func TestKeyboardVisibleInputFenceAndRepeatStop(t *testing.T) {
 	s.timer = nil
 	prevEpoch := s.repeatEpoch
 	prevOrder = s.serial.order
-	p.shuttingDown = true
+	p.advanceLifecycle(lifecycleShuttingDown)
 	s.keyboardEvent(3, []uintptr{31, 10, 30, 1})
 	if s.serial.order != prevOrder || s.timer != nil || s.repeatEpoch != prevEpoch || len(h2.keys) != 0 {
-		p.shuttingDown = false
+		p.lifecycle.Store(uint32(lifecycleActive))
 		t.Fatalf("stopped key down mutated state: order=%d/%d timer=%v epoch=%d/%d keys=%+v",
 			s.serial.order, prevOrder, s.timer, s.repeatEpoch, prevEpoch, h2.keys)
 	}
@@ -2196,7 +2196,7 @@ func TestKeyboardVisibleInputFenceAndRepeatStop(t *testing.T) {
 	s.repeatEpoch = 11
 	s.timer = time.AfterFunc(time.Hour, func() {})
 	s.repeatTick(11, time.Time{})
-	p.shuttingDown = false
+	p.lifecycle.Store(uint32(lifecycleActive))
 	if s.timer != nil || s.repeatEpoch == 11 || len(h2.keys) != 0 {
 		t.Fatalf("stopped repeatTick did not stop repeat: timer=%v epoch=%d keys=%+v", s.timer, s.repeatEpoch, h2.keys)
 	}
@@ -2329,11 +2329,11 @@ func TestCursorReplayOnActivateAndRegionAtGuards(t *testing.T) {
 	s.appliedShape = 0
 	*cursorReqs = nil
 	spy.onRegionAt = func(float32, float32) platform.WindowRegion {
-		p.shuttingDown = true
+		p.advanceLifecycle(lifecycleShuttingDown)
 		return platform.WindowRegionClient
 	}
 	s.applyCursor()
-	p.shuttingDown = false
+	p.lifecycle.Store(uint32(lifecycleActive))
 	if len(*cursorReqs) != 0 || s.appliedShape != 0 {
 		t.Fatalf("WindowRegionAt shutdown leaked cursor request: shape=%d reqs=%v", s.appliedShape, *cursorReqs)
 	}

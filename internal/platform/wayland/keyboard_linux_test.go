@@ -290,3 +290,193 @@ func TestKeyTextBufferOverflowBoundaries(t *testing.T) {
 		}
 	}
 }
+
+type stubPlatformTray struct {
+	platform.Tray
+	closed int
+}
+
+func (s *stubPlatformTray) Close() { s.closed++ }
+
+type callbackFocusHandler struct {
+	inputRecorder
+	onFocus func(bool)
+}
+
+func (h *callbackFocusHandler) FocusChanged(focused bool) {
+	h.focus = append(h.focus, focused)
+	if h.onFocus != nil {
+		h.onFocus(focused)
+	}
+}
+
+func TestWaylandTrayRelinkAndFanInStaleEdge(t *testing.T) {
+	t1 := &waylandTray{Tray: &stubPlatformTray{}}
+	t2 := &waylandTray{Tray: &stubPlatformTray{}}
+	p1 := &trayPanel{window: &window{hidden: true}}
+	p2 := &trayPanel{window: &window{hidden: true}}
+
+	// Bind, duplicate idempotent bind, replace, and relink across trays.
+	relinkPanel(t1, p1)
+	gen1 := p1.relinkGen
+	if p1.owner != t1 || t1.livePanel() != p1 || gen1 == 0 {
+		t.Fatalf("initial relink failed: owner=%v live=%v gen=%d", p1.owner, t1.livePanel(), gen1)
+	}
+	relinkPanel(t1, p1)
+	if p1.relinkGen != gen1 {
+		t.Fatalf("idempotent relink bumped relinkGen from %d to %d", gen1, p1.relinkGen)
+	}
+	relinkPanel(t1, p2)
+	if p1.owner != nil || p1.relinkGen <= gen1 || p2.owner != t1 || t1.livePanel() != p2 {
+		t.Fatalf("replace relink wrong: p1.owner=%v p2.owner=%v t1.live=%v", p1.owner, p2.owner, t1.livePanel())
+	}
+	relinkPanel(t2, p2)
+	if t1.livePanel() != nil || p2.owner != t2 || t2.livePanel() != p2 {
+		t.Fatalf("relink to t2 wrong: t1.live=%v p2.owner=%v t2.live=%v", t1.livePanel(), p2.owner, t2.livePanel())
+	}
+
+	// White-box fan-in stale edge: T1.panel == P && T2.panel == P && P.owner == T2.
+	t1.panel = p2
+	t1.Close()
+	if p2.owner != t2 || t2.livePanel() != p2 || t1.panel != nil {
+		t.Fatalf("T1.Close corrupted T2 ownership: p2.owner=%v t2.live=%v t1.panel=%v", p2.owner, t2.livePanel(), t1.panel)
+	}
+	t2.Close()
+	if p2.owner != nil || t2.panel != nil {
+		t.Fatalf("T2.Close left dangling edge: p2.owner=%v t2.panel=%v", p2.owner, t2.panel)
+	}
+
+	// Stale mirror cache self-heals on livePanel() and shouldSuppressToggle treats it as hidden.
+	t3 := &waylandTray{Tray: &stubPlatformTray{}, panel: p1, suppressToggleUntil: time.Now().Add(time.Second)}
+	p1.hidden = false
+	p1.owner = nil
+	if !t3.shouldSuppressToggle(time.Now()) {
+		t.Fatal("shouldSuppressToggle did not treat stale mirror edge as hidden")
+	}
+	if t3.panel != nil {
+		t.Fatal("livePanel did not lazily clear stale mirror cache")
+	}
+	if t3.livePanel() != nil {
+		t.Fatal("expected nil livePanel")
+	}
+	// window.retire() detaches panel via relinkPanel(nil, w.panel).
+	t4 := &waylandTray{Tray: &stubPlatformTray{}}
+	w4 := &window{p: &Platform{windows: map[uintptr]*window{}, input: &input{seats: map[uint32]*inputSeat{}}}}
+	p4 := &trayPanel{window: w4}
+	w4.panel = p4
+	relinkPanel(t4, p4)
+	w4.retire()
+	if p4.owner != nil || t4.panel != nil {
+		t.Fatalf("window.retire did not detach tray panel: owner=%v panel=%v", p4.owner, t4.panel)
+	}
+}
+
+func TestWaylandPanelFocusLossTokenFourCasesAndTwoSeats(t *testing.T) {
+	newHarness := func() (*Platform, *waylandTray, *waylandTray, *window, *trayPanel, *inputSeat, *callbackFocusHandler) {
+		t1 := &waylandTray{Tray: &stubPlatformTray{}}
+		t2 := &waylandTray{Tray: &stubPlatformTray{}}
+		h := &callbackFocusHandler{}
+		w := &window{focused: true, handler: h}
+		tp := &trayPanel{window: w}
+		w.panel = tp
+		relinkPanel(t1, tp)
+		p := &Platform{windows: map[uintptr]*window{1: w}}
+		s := &inputSeat{input: &input{p: p}, focused: w}
+		return p, t1, t2, w, tp, s, h
+	}
+
+	t.Run("initially-hidden-returns-zero-token", func(t *testing.T) {
+		_, t1, _, w, _, s, _ := newHarness()
+		w.hidden = true
+		s.keyboardEvent(2, []uintptr{1, 1})
+		if !t1.suppressToggleUntil.IsZero() {
+			t.Fatalf("initially hidden panel armed suppression: %v", t1.suppressToggleUntil)
+		}
+	})
+
+	t.Run("reentrant-close-in-focus-callback", func(t *testing.T) {
+		_, t1, _, w, _, s, h := newHarness()
+		h.onFocus = func(f bool) {
+			if !f {
+				w.hidden = true
+				w.closed = true
+				relinkPanel(nil, w.panel)
+			}
+		}
+		s.keyboardEvent(2, []uintptr{1, 1})
+		if !t1.suppressToggleUntil.IsZero() {
+			t.Fatalf("closed panel armed suppression: %v", t1.suppressToggleUntil)
+		}
+	})
+
+	t.Run("reentrant-relink-to-t2", func(t *testing.T) {
+		_, t1, t2, w, tp, s, h := newHarness()
+		h.onFocus = func(f bool) {
+			if !f {
+				w.hidden = true
+				relinkPanel(t2, tp)
+			}
+		}
+		s.keyboardEvent(2, []uintptr{1, 1})
+		if !t1.suppressToggleUntil.IsZero() || !t2.suppressToggleUntil.IsZero() {
+			t.Fatalf("relinked panel armed suppression: t1=%v t2=%v", t1.suppressToggleUntil, t2.suppressToggleUntil)
+		}
+	})
+
+	t.Run("reentrant-detach-reattach-same-owner-aba", func(t *testing.T) {
+		_, t1, _, w, tp, s, h := newHarness()
+		h.onFocus = func(f bool) {
+			if !f {
+				w.hidden = true
+				relinkPanel(nil, tp)
+				relinkPanel(t1, tp)
+			}
+		}
+		s.keyboardEvent(2, []uintptr{1, 1})
+		if !t1.suppressToggleUntil.IsZero() {
+			t.Fatalf("ABA relink armed suppression: %v", t1.suppressToggleUntil)
+		}
+	})
+
+	t.Run("two-seats-distinct-armed-timestamps", func(t *testing.T) {
+		p, t1, _, w, _, seatA, h := newHarness()
+		other := &window{handler: &inputRecorder{}}
+		p.windows[2] = other
+		h.onFocus = func(f bool) {
+			if !f {
+				w.hidden = true
+			}
+		}
+		seatB := &inputSeat{input: &input{p: p}}
+
+		// Force identical base timestamp to verify +1ns monotonic bump on seatB.
+		seatA.keyboardEvent(2, []uintptr{1, 1})
+		armedA := t1.suppressToggleUntil
+		if armedA.IsZero() || seatA.trayLoss.armed != armedA {
+			t.Fatalf("seatA did not arm trayLoss: until=%v armed=%v", armedA, seatA.trayLoss.armed)
+		}
+
+		// Re-open panel and dismiss via seatB (even if time.Now() matches armedA - d).
+		w.hidden = false
+		w.focused = true
+		seatB.focused = w
+		t1.suppressToggleUntil = time.Now().Add(waylandSuppressToggleWindow + time.Second)
+		prevB := t1.suppressToggleUntil
+		seatB.keyboardEvent(2, []uintptr{2, 1})
+		armedB := t1.suppressToggleUntil
+		if !armedB.After(prevB) || seatB.trayLoss.armed != armedB {
+			t.Fatalf("seatB arm not strictly monotonic: prev=%v armedB=%v trayLoss=%v", prevB, armedB, seatB.trayLoss.armed)
+		}
+
+		// seatA entering another window must not clear seatB's newer deadline.
+		seatA.keyboardEvent(1, []uintptr{3, 2, 0})
+		if t1.suppressToggleUntil != armedB {
+			t.Fatalf("seatA enter cleared seatB deadline: got=%v want=%v", t1.suppressToggleUntil, armedB)
+		}
+		// seatB entering clears its own deadline.
+		seatB.keyboardEvent(1, []uintptr{4, 2, 0})
+		if !t1.suppressToggleUntil.IsZero() {
+			t.Fatalf("seatB enter did not clear its own deadline: %v", t1.suppressToggleUntil)
+		}
+	})
+}

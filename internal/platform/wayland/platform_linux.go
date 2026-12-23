@@ -23,6 +23,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// platformLifecycle tracks monotonic shutdown progression on Platform.
+type platformLifecycle uint32
+
+const (
+	lifecycleActive platformLifecycle = iota
+	lifecycleQuitting
+	lifecycleShuttingDown
+	lifecycleAbandoning
+	lifecycleDead
+)
+
 // Platform owns one connection and the default event queue. WSI uses its own
 // queue on the same connection. Only Post and Quit run off the UI thread.
 type Platform struct {
@@ -72,12 +83,10 @@ type Platform struct {
 	feedbackTokens map[uintptr]uintptr
 
 	wake               [2]int
-	wakeMu             sync.Mutex // ordered after mu; guards wake/dead for wakeLoop & shutdown
+	wakeMu             sync.Mutex // ordered after mu; guards wake/lifecycleDead for wakeLoop & shutdown
 	mu                 sync.Mutex
 	posted             []func()
-	dead               bool
-	shuttingDown       bool
-	quit               atomic.Bool
+	lifecycle          atomic.Uint32
 	renderAbandoned    atomic.Bool
 	activeDestroyHolds atomic.Int32
 	shutdownHook       func()
@@ -100,10 +109,42 @@ func (p *Platform) SetShutdownHook(fn func()) {
 	p.shutdownHook = fn
 }
 
+func (p *Platform) lifecycleState() platformLifecycle {
+	if p == nil {
+		return lifecycleDead
+	}
+	return platformLifecycle(p.lifecycle.Load())
+}
+
+func (p *Platform) advanceLifecycle(target platformLifecycle) {
+	if p == nil {
+		return
+	}
+	for {
+		cur := p.lifecycle.Load()
+		if cur >= uint32(target) {
+			return
+		}
+		if p.lifecycle.CompareAndSwap(cur, uint32(target)) {
+			return
+		}
+	}
+}
+
+func (p *Platform) isQuitting() bool {
+	return p.lifecycleState() >= lifecycleQuitting
+}
+
+func (p *Platform) isShuttingDown() bool {
+	return p.lifecycleState() >= lifecycleShuttingDown
+}
+
+func (p *Platform) isAbandoning() bool {
+	return p.lifecycleState() >= lifecycleAbandoning
+}
+
 func (p *Platform) isDead() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.dead
+	return p.lifecycleState() >= lifecycleDead
 }
 
 // FlushPendingDestroys implements platform.ShutdownCoordinator.
@@ -269,7 +310,7 @@ func (p *Platform) removeOutputGlobal(id uint32) {
 		for _, w := range p.windows {
 			w.outputLeft(proxy)
 		}
-		if o.xdgOutput != 0 && !p.skipNativeCleanup() {
+		if o.xdgOutput != 0 {
 			p.release(o.xdgOutput, 0)
 			o.xdgOutput = 0
 		}
@@ -286,7 +327,7 @@ func (p *Platform) removeExporterGlobal(id uint32) {
 	if p.xdgExporterID != id {
 		return
 	}
-	if p.xdgExporter != 0 && !p.skipNativeCleanup() {
+	if p.xdgExporter != 0 {
 		p.release(p.xdgExporter, 0)
 	}
 	p.xdgExporter = 0
@@ -431,7 +472,7 @@ func (p *Platform) Run(ready func()) error {
 	if ready != nil {
 		ready()
 	}
-	for !p.quit.Load() && !g.Tripped() && p.err == nil {
+	for !p.isQuitting() && !g.Tripped() && p.err == nil {
 		p.iterate()
 	}
 	if g.Tripped() {
@@ -453,16 +494,16 @@ func (p *Platform) ffiTripped() bool {
 }
 
 func (p *Platform) abortFromFFI() {
-	p.quit.Store(true)
+	p.advanceLifecycle(lifecycleQuitting)
 	p.wakeLoop()
 }
 
 func (p *Platform) minimalTeardownOnFatal() {
 	p.running = false
-	p.shuttingDown = true
+	p.advanceLifecycle(lifecycleAbandoning)
 	p.mu.Lock()
 	p.wakeMu.Lock()
-	p.dead = true
+	p.advanceLifecycle(lifecycleDead)
 	p.posted = nil
 	p.wakeMu.Unlock()
 	p.mu.Unlock()
@@ -506,7 +547,7 @@ func (p *Platform) dispatchBatch(queue uintptr) (ok bool) {
 		defer func() {
 			p.input.dispatching = prev
 			if !prev {
-				if ok && !p.ffiTripped() && !p.shuttingDown {
+				if ok && !p.ffiTripped() && !p.isShuttingDown() {
 					p.input.flushPendingMotion(true)
 				} else {
 					p.input.discardPendingMotion()
@@ -582,7 +623,7 @@ func (p *Platform) iterate() {
 			return
 		}
 	}
-	if p.quit.Load() || p.err != nil {
+	if p.isQuitting() || p.err != nil {
 		return
 	}
 	var next time.Time
@@ -690,7 +731,7 @@ func (p *Platform) drainWakeLocked() {
 func (p *Platform) Post(fn func()) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.dead || fn == nil {
+	if p.isDead() || fn == nil {
 		return
 	}
 	p.posted = append(p.posted, fn)
@@ -705,7 +746,7 @@ func (p *Platform) Post(fn func()) {
 func (p *Platform) wakeLoop() {
 	p.wakeMu.Lock()
 	defer p.wakeMu.Unlock()
-	if p.dead || p.wake[1] < 0 || p.wake[0] == p.wake[1] {
+	if p.isDead() || p.wake[1] < 0 || p.wake[0] == p.wake[1] {
 		return
 	}
 	for {
@@ -733,13 +774,14 @@ func (p *Platform) prepareReadAll() bool {
 func (p *Platform) Quit() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.quit.Store(true)
-	if !p.dead {
+	p.advanceLifecycle(lifecycleQuitting)
+	if !p.isDead() {
 		p.wakeLoop()
 	}
 }
 func (p *Platform) skipNativeCleanup() bool {
-	return p != nil && (p.renderAbandoned.Load() || (p.shuttingDown && p.activeDestroyHolds.Load() > 0))
+	return p != nil && (p.renderAbandoned.Load() || p.isAbandoning() || p.ffiTripped() ||
+		(p.isShuttingDown() && p.activeDestroyHolds.Load() > 0))
 }
 
 // postOrderWaylandWindows orders windows with children before parents so
@@ -835,7 +877,7 @@ func (p *Platform) shutdown() {
 		return
 	}
 	p.running = false
-	p.shuttingDown = true
+	p.advanceLifecycle(lifecycleShuttingDown)
 	if p.input != nil {
 		p.input.discardPendingMotion()
 	}
@@ -903,7 +945,13 @@ func (p *Platform) shutdown() {
 		p.minimalTeardownOnFatal()
 		return
 	}
+	// Terminal native-cleanup decision point: crossing this with skipNativeCleanup
+	// true permanently latches lifecycleAbandoning so late hold releases never flip
+	// back to native destruction.
 	skipNativeCleanup := p.skipNativeCleanup()
+	if skipNativeCleanup {
+		p.advanceLifecycle(lifecycleAbandoning)
+	}
 	if p.input != nil {
 		p.input.close(skipNativeCleanup)
 		if p.ffiTripped() {
@@ -929,7 +977,7 @@ func (p *Platform) shutdown() {
 	p.shutdownHook = nil
 	p.mu.Lock()
 	p.wakeMu.Lock()
-	p.dead = true
+	p.advanceLifecycle(lifecycleDead)
 	p.posted = nil
 	if p.wake[0] >= 0 {
 		unix.Close(p.wake[0])

@@ -91,8 +91,10 @@ func (w *window) abortPresentationFeedback(f *waylandPresentFrame) {
 	}
 	if fb := f.feedbackProxy.Swap(0); fb != 0 {
 		w.p.feedbackMu.Lock()
-		delete(w.feedback, fb)
-		w.p.destroyFeedbackLocked(fb)
+		if _, ok := w.feedback[fb]; ok {
+			delete(w.feedback, fb)
+			w.p.destroyFeedbackLocked(fb)
+		}
 		w.p.feedbackMu.Unlock()
 	}
 }

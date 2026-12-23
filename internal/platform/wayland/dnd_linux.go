@@ -43,7 +43,7 @@ type pendingOutboundItem struct {
 }
 
 func (p *Platform) trackOutbound(done func(error), defaultErr error) *pendingOutboundItem {
-	if done == nil || p.shuttingDown || p.dead {
+	if done == nil || p.isShuttingDown() {
 		return nil
 	}
 	item := &pendingOutboundItem{p: p, done: done, err: defaultErr}
@@ -103,12 +103,12 @@ func (p *Platform) guardOutbound(ctx context.Context, done func(error)) bool {
 	if done == nil {
 		return false
 	}
-	if p.shuttingDown || p.dead {
+	if p.isShuttingDown() {
 		// Shutdown drain rejects late retries synchronously without queueing or
 		// calling done so terminating callbacks cannot re-populate pendingOutbound.
 		return false
 	}
-	if p.quit.Load() {
+	if p.isQuitting() {
 		p.scheduleOutboundErr(done, platform.ErrCanceled)
 		return false
 	}
@@ -184,7 +184,7 @@ func (p *Platform) Share(ctx context.Context, _ platform.Window, _ platform.Shar
 		return
 	}
 	err := platform.ErrUnsupported
-	if p.shuttingDown || p.dead || p.quit.Load() || (ctx != nil && ctx.Err() != nil) {
+	if p.isQuitting() || (ctx != nil && ctx.Err() != nil) {
 		err = platform.ErrCanceled
 	}
 	p.scheduleOutboundErr(done, err)
@@ -264,7 +264,7 @@ func (s *inputSeat) releaseOffer(o *selectionOffer) {
 		return
 	}
 	o.destroyed = true
-	if s.p != nil && s.p.client != nil && o.proxy != 0 && !s.p.skipNativeCleanup() {
+	if s.p != nil && o.proxy != 0 {
 		s.p.release(o.proxy, 2)
 	}
 	o.proxy = 0
@@ -381,9 +381,7 @@ func (s *inputSeat) evaluateDragMove() {
 		sup, pref := platformDragOperationToWL(op, allowed)
 		s.sendDataOfferActions(d.offer, sup, pref)
 	}
-	if s.p != nil && s.p.display != 0 && s.p.client != nil && s.p.client.flush != nil {
-		s.p.client.flush(s.p.display)
-	}
+	s.p.flushDisplay()
 }
 
 func (s *inputSeat) dragLeave() {
@@ -426,9 +424,7 @@ func (s *inputSeat) dragDrop() {
 		!d.actionConfirmed(s.offerVersion(d.offer)) {
 		emitLeave()
 		s.releaseOffer(d.offer)
-		if p != nil && p.display != 0 && p.client != nil && p.client.flush != nil {
-			p.client.flush(p.display)
-		}
+		p.flushDisplay()
 		return
 	}
 
@@ -438,9 +434,7 @@ func (s *inputSeat) dragDrop() {
 	if !started || err != nil {
 		emitLeave()
 		s.releaseOffer(d.offer)
-		if p != nil && p.display != 0 && p.client != nil && p.client.flush != nil {
-			p.client.flush(p.display)
-		}
+		p.flushDisplay()
 	}
 }
 
@@ -486,8 +480,6 @@ func (s *inputSeat) completeDragDrop(d seatDragState, data platform.ClipboardDat
 			p.send(d.offer.proxy, 3) // wl_data_offer.finish
 		}
 		s.releaseOffer(d.offer)
-		if p.display != 0 && p.client.flush != nil {
-			p.client.flush(p.display)
-		}
+		p.flushDisplay()
 	}
 }

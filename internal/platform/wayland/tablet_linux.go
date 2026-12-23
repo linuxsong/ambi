@@ -364,11 +364,7 @@ func (s *inputSeat) watchTabletPad(proxy uintptr) {
 			s.tabletObjects[group] = 0
 			s.p.listen(group, func(op uint32, a []uintptr) {
 				if (op == 1 || op == 2) && len(a) >= 1 { // unsupported ring/strip
-					if s.skipNativeCleanup() {
-						s.p.forget(a[0])
-					} else {
-						s.p.release(a[0], 1)
-					}
+					s.p.release(a[0], 1)
 				}
 			})
 		case 7: // removed
@@ -386,10 +382,6 @@ func (s *inputSeat) releaseTabletObject(proxy uintptr) {
 		return
 	}
 	delete(s.tabletObjects, proxy)
-	if s.skipNativeCleanup() {
-		s.p.forget(proxy)
-		return
-	}
 	s.p.release(proxy, op)
 }
 
@@ -952,11 +944,7 @@ func (s *inputSeat) closeTablet() {
 	seatProxy := s.tabletSeat
 	s.tabletSeat = 0
 	if seatProxy != 0 {
-		if s.skipNativeCleanup() {
-			s.p.forget(seatProxy)
-		} else {
-			s.p.release(seatProxy, 0)
-		}
+		s.p.release(seatProxy, 0)
 	}
 	slices.SortFunc(plans, func(a, b tabletRetirePlan) int {
 		return cmp.Compare(a.pointerID, b.pointerID)

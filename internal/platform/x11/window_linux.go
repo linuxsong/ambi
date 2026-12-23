@@ -195,7 +195,7 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 	if h == nil {
 		return nil, errors.New("x11: nil window handler")
 	}
-	if p.isDead() || p.shuttingDown || p.quit.Load() {
+	if p.isQuitting() {
 		return nil, errors.New("x11: platform has stopped")
 	}
 	parent, err := validateWindowCreationOptions(p, opts)
@@ -1195,16 +1195,27 @@ func (w *window) completeWithdraw() {
 	}
 }
 
+func resolveX11Placement(pending, saved string) (raw string, parsed x11SavedPlacement, ok bool) {
+	if pending != "" {
+		if p, valid := decodeX11Placement(pending); valid {
+			return pending, p, true
+		}
+	}
+	if saved != "" {
+		if p, valid := decodeX11Placement(saved); valid {
+			return saved, p, true
+		}
+	}
+	return "", x11SavedPlacement{}, false
+}
+
 func (w *window) finishActivateMap() {
 	if w.panel != nil || w.closed || w.hidden || w.mapping.phase != x11MapHidden {
 		return
 	}
 	p, gen := w.p, w.mapping.generation
 	w.applyWindowRoleHints()
-	restoreStr := w.placement.pending
-	if restoreStr == "" {
-		restoreStr = w.placement.saved
-	}
+	restoreStr, _, _ := resolveX11Placement(w.placement.pending, w.placement.saved)
 	sizeChanged, work, frame := w.applyRestorePlacementBeforeShow(restoreStr)
 	if w.needsInitialCenter {
 		w.needsInitialCenter = false
@@ -1424,6 +1435,11 @@ func (w *window) Hide() {
 func (w *window) retire() {
 	p := w.p
 	w.closed = true
+	if w.panel != nil {
+		relinkPanel(nil, w.panel)
+	}
+	delete(p.windows, w.id)
+	p.order = slices.DeleteFunc(p.order, func(o *window) bool { return o == w })
 	w.detachTreeOnClose()
 	w.leaveExternalDrag()
 	w.mapping.pendingMax = 0
@@ -1439,16 +1455,11 @@ func (w *window) retire() {
 		p.xi.endWindowGestures(w)
 	}
 	w.closeWebHosts()
-	if w.panel != nil {
-		w.panel.detachOwner()
-	}
 	if w.accessibility != nil {
 		w.publishAccessibility = false
 		w.accessibility.adapter.Close()
 		w.accessibility = nil
 	}
-	delete(p.windows, w.id)
-	p.order = slices.DeleteFunc(p.order, func(o *window) bool { return o == w })
 	w.destroyIC()
 }
 
@@ -1482,7 +1493,7 @@ func (w *window) Close() {
 // HoldDestroy implements platform.DeferredDestroy. Must be called on the UI
 // thread; the returned release function may be called from any goroutine.
 func (w *window) HoldDestroy() func() {
-	if w.destroyed || w.p.shuttingDown || w.p.renderAbandoned.Load() {
+	if w.destroyed || w.p.isShuttingDown() || w.p.renderAbandoned.Load() || w.p.ffiTripped() {
 		return nil
 	}
 	w.destroyHolds.Add(1)
@@ -1504,7 +1515,8 @@ func (w *window) finishDestroy() {
 		return
 	}
 	p := w.p
-	if !p.renderAbandoned.Load() && p.shuttingDown && p.activeDestroyHolds.Load() > 0 {
+	if !p.renderAbandoned.Load() && !p.isAbandoning() && !p.ffiTripped() &&
+		p.isShuttingDown() && p.activeDestroyHolds.Load() > 0 {
 		// Keep w queued in pendingDestroys while sibling holds are still active
 		// so shutdown's final FlushPendingDestroys can destroy it once all holds clear.
 		return
@@ -1517,7 +1529,7 @@ func (w *window) finishDestroy() {
 		delete(p.windows, w.id)
 		p.order = slices.DeleteFunc(p.order, func(o *window) bool { return o == w })
 	}
-	if p.renderAbandoned.Load() {
+	if p.skipNativeCleanup() {
 		return
 	}
 	p.x.destroyWindow(p.dpy, w.id)
@@ -1784,12 +1796,9 @@ func (w *window) focusChange(e *xFocusChangeEvent) {
 	w.syncAccessibilityFocus()
 	w.updateICFocus()
 	if w.panel != nil && !focused {
-		wasOpen := !w.hidden
-		suppress := w.panel.classifyDeactivateSuppress()
+		loss := w.panel.prepareFocusLoss(w.panel.classifyDeactivateSuppress())
 		w.h.FocusChanged(false)
-		if wasOpen && w.hidden && suppress > 0 {
-			w.panel.armOwnerSuppress(suppress)
-		}
+		loss.commit()
 		return
 	}
 	w.h.FocusChanged(focused)

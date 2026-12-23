@@ -398,3 +398,55 @@ type titleBarRecorder struct {
 }
 
 func (t titleBarRecorder) TitleBarChanged() { t.changed() }
+
+func TestPortalTitleBarChangedSkipsClosedSibling(t *testing.T) {
+	startPortalBus(t)
+	portal, f := servePortal(t)
+	p := &Platform{wake: [2]int{-1, -1}}
+	p.startDesktopServices()
+	defer p.Services.Close()
+
+	select {
+	case <-f.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no portal ReadAll")
+	}
+	f.reply <- portalValues{}
+
+	var calls int
+	var w1, w2 *window
+	w1 = &window{
+		p:       p,
+		current: wlConfigureState{csd: true},
+		handler: titleBarRecorder{changed: func() {
+			calls++
+			w2.closed = true
+		}},
+	}
+	w2 = &window{
+		p:       p,
+		current: wlConfigureState{csd: true},
+		handler: titleBarRecorder{changed: func() {
+			calls++
+			w1.closed = true
+		}},
+	}
+	p.windows = map[uintptr]*window{1: w1, 2: w2}
+
+	changeSetting(t, portal, gnomeWindowManagerGroup, "button-layout", "close:maximize")
+	for limit := time.Now().Add(3 * time.Second); time.Now().Before(limit); time.Sleep(time.Millisecond) {
+		p.mu.Lock()
+		work := p.posted
+		p.posted = nil
+		p.mu.Unlock()
+		for _, fn := range work {
+			fn()
+		}
+		if calls > 0 {
+			break
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("TitleBarChanged calls = %d, want 1 (closed sibling must be skipped)", calls)
+	}
+}

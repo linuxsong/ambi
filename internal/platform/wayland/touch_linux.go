@@ -91,11 +91,7 @@ func (s *inputSeat) touchCapabilities(enabled bool) {
 		retired := s.detachTouchContacts(func(*wlTouchContact) bool { return true }, stack[:0])
 		proxy := s.touchProxy
 		s.touchProxy = 0
-		if s.skipNativeCleanup() {
-			s.p.forget(proxy)
-		} else {
-			s.releaseDevice(proxy, 0, 3)
-		}
+		s.releaseDevice(proxy, 0, 3)
 		s.deliverTouchCancels(retired)
 	}
 }

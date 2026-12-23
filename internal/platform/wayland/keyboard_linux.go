@@ -177,14 +177,14 @@ func (s *inputSeat) focus(w *window) {
 		old.focused = false
 		old.syncAccessibilityFocus()
 		if old.panel != nil {
-			wasOpen := !old.hidden
+			loss := old.panel.prepareFocusLoss(waylandSuppressToggleWindow)
 			if old.handler != nil {
 				old.handler.FocusChanged(false)
 			}
-			if w == nil && wasOpen && old.hidden && old.panel.owner != nil {
-				old.panel.armOwnerSuppress(waylandSuppressToggleWindow)
-				until := &old.panel.owner.suppressToggleUntil
-				s.trayLoss = trayFocusLoss{deadline: until, armed: *until}
+			if w == nil && s.focused == nil {
+				if armed := loss.commit(); armed.deadline != nil {
+					s.trayLoss = armed
+				}
 			}
 		} else if old.handler != nil {
 			old.handler.FocusChanged(false)
@@ -243,7 +243,7 @@ func (s *inputSeat) keyboardEvent(op uint32, a []uintptr) {
 		if len(a) < 2 {
 			return
 		}
-		if s.focused == s.p.windows[a[1]] {
+		if w := s.p.windows[a[1]]; w != nil && s.focused == w {
 			s.focus(nil)
 		}
 	case 3: // key: the evdev offset is part of the XKB v1 keymap contract.

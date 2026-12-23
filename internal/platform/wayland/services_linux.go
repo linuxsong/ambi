@@ -28,7 +28,7 @@ func (p *Platform) startDesktopServices() {
 		p.notifyPrefsChanged()
 		if previous.TitleBar != value.TitleBar {
 			for _, w := range p.windows {
-				if w.current.csd {
+				if !w.closed && w.current.csd {
 					w.handler.TitleBarChanged()
 				}
 			}

@@ -751,7 +751,7 @@ func TestTouchFIFOQueueAndOverflow(t *testing.T) {
 		p, s := newDirectTestPlatform(map[uintptr]*window{5: w})
 		h.onPointer = func(e platform.PointerEvent) {
 			if e.Phase == platform.PointerDown {
-				p.shuttingDown = true
+				p.advanceLifecycle(lifecycleShuttingDown)
 			}
 		}
 		s.touchEvent(0, []uintptr{1, 10, 5, 1, fixed(5), fixed(5)})

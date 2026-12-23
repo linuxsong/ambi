@@ -63,7 +63,7 @@ func (r *externalActivationRequest) finish(token string, canceled bool) {
 	if !r.claimed.CompareAndSwap(false, true) {
 		return
 	}
-	if r.p != nil && (r.p.shuttingDown || r.p.dead || r.p.quit.Load()) {
+	if r.p != nil && r.p.isQuitting() {
 		token = ""
 		canceled = true
 	}
@@ -72,11 +72,7 @@ func (r *externalActivationRequest) finish(token string, canceled bool) {
 	}
 	close(r.stopCh)
 	if r.p != nil && r.req != 0 {
-		if r.p.skipNativeCleanup() {
-			r.p.forget(r.req)
-		} else {
-			r.p.release(r.req, 4)
-		}
+		r.p.release(r.req, 4)
 		r.req = 0
 	}
 	if r.onDone != nil {
@@ -169,7 +165,7 @@ func (w *window) afterInitialPresent() {
 }
 
 func (w *window) cancelActivation() {
-	if w.activationRequest != 0 && !w.p.skipNativeCleanup() {
+	if w.activationRequest != 0 {
 		w.p.release(w.activationRequest, 4)
 	}
 	w.activationRequest = 0
@@ -184,7 +180,7 @@ const externalActivationTokenTimeout = 150 * time.Millisecond
 // Every in-flight request is tracked on Platform and canceled on shutdown so
 // context-watcher goroutines never leak after the Post queue clears.
 func (p *Platform) requestExternalActivationToken(ctx context.Context, from platform.Window, done func(token string, canceled bool)) {
-	if p.shuttingDown || p.dead || p.quit.Load() {
+	if p.isQuitting() {
 		done("", true)
 		return
 	}
@@ -255,9 +251,7 @@ func (p *Platform) requestExternalActivationToken(ctx context.Context, from plat
 		p.send(req, 2, recent.serial.window.surface)
 	}
 	p.send(req, 3)
-	if p.display != 0 && p.client.flush != nil {
-		p.client.flush(p.display)
-	}
+	p.flushDisplay()
 }
 
 func (p *Platform) cancelPendingExternalActivations() {
@@ -286,16 +280,23 @@ func (t *waylandTray) Close() {
 		return
 	}
 	t.closed = true
-	if t.panel != nil {
-		t.panel.detachOwner()
-	}
-	t.clearSuppressToggle()
+	relinkPanel(t, nil)
 	t.Tray.Close()
 }
 
+func (t *waylandTray) livePanel() *trayPanel {
+	if t == nil || t.panel == nil {
+		return nil
+	}
+	if t.panel.owner != t {
+		t.panel = nil
+		return nil
+	}
+	return t.panel
+}
+
 func (t *waylandTray) setPanel(tp *trayPanel) {
-	t.panel = tp
-	t.clearSuppressToggle()
+	relinkPanel(t, tp)
 }
 
 func (t *waylandTray) clearSuppressToggle() {
@@ -306,7 +307,13 @@ func (t *waylandTray) armSuppressToggle(d time.Duration) {
 	if d <= 0 {
 		return
 	}
-	t.suppressToggleUntil = time.Now().Add(d)
+	until := time.Now().Add(d)
+	// Ensure consecutive arms on different seats produce strictly distinct
+	// timestamps so an older seat's enter() cannot clear a newer dismissal.
+	if !t.suppressToggleUntil.IsZero() && !until.After(t.suppressToggleUntil) {
+		until = t.suppressToggleUntil.Add(time.Nanosecond)
+	}
+	t.suppressToggleUntil = until
 }
 
 func (t *waylandTray) shouldSuppressToggle(now time.Time) bool {
@@ -315,7 +322,8 @@ func (t *waylandTray) shouldSuppressToggle(now time.Time) bool {
 	}
 	until := t.suppressToggleUntil
 	t.clearSuppressToggle()
-	hidden := t.panel == nil || t.panel.hidden
+	p := t.livePanel()
+	hidden := p == nil || p.hidden
 	return shouldConsumeWaylandSuppressToggle(now, until, hidden)
 }
 
@@ -372,7 +380,7 @@ func (h *activationTrayHandler) MenuOpening() {
 }
 
 func (p *Platform) NewTray(spec platform.TraySpec, h platform.TrayHandler) (platform.Tray, error) {
-	if p.shuttingDown || p.dead || p.quit.Load() {
+	if p.isQuitting() {
 		return nil, errors.New("wayland: NewTray called when platform stopped")
 	}
 	wt := &waylandTray{p: p}

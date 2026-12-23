@@ -295,7 +295,7 @@ func sigterm(h *harness) {
 	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
 		h.fatalf("kill: %v", err)
 	}
-	for deadline := time.Now().Add(20 * time.Second); !h.p.quit.Load(); time.Sleep(5 * time.Millisecond) {
+	for deadline := time.Now().Add(20 * time.Second); !h.p.isQuitting(); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			h.fatalf("SIGTERM did not quit")
 		}
@@ -919,7 +919,7 @@ func TestX11ShutdownCoordinatorOrderAndPackageMapCleanup(t *testing.T) {
 
 		var hookSawShuttingDown, hookSawRunning bool
 		coord.SetShutdownHook(func() {
-			hookSawShuttingDown = p.shuttingDown
+			hookSawShuttingDown = p.isShuttingDown()
 			hookSawRunning = p.running
 			log = append(log, "hook")
 			child.Close()

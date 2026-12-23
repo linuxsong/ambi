@@ -342,7 +342,7 @@ func TestWaylandModalValidationAndSetParentProtocol(t *testing.T) {
 	child.inFlightPresents = 1
 	mc.takeCalls()
 	parent.hasBuffer = true
-	parent.reattachVisibleChildren()
+	parent.reattachVisibleChildren(true)
 	if calls := mc.takeCalls(); len(calls) != 0 {
 		t.Fatalf("reattachVisibleChildren wrote protocol while child inFlightPresents=1: %+v", calls)
 	}
@@ -392,7 +392,7 @@ func TestWaylandModalValidationAndSetParentProtocol(t *testing.T) {
 		t.Fatalf("deferred set_parent(0) failed: appliedParent=%d calls=%+v", child.appliedParent, calls)
 	}
 	parent.hidden = false
-	parent.reattachVisibleChildren()
+	parent.reattachVisibleChildren(true)
 	mc.takeCalls()
 
 	// 5. Parent Hide() clears child parent before destroying role; Activate() re-binds new parent.top.
@@ -839,4 +839,57 @@ func TestWaylandXDGForeignExportLifecycle(t *testing.T) {
 		t.Fatalf("window Close did not revoke active export: destroyed=%v active=%d", mc.destroyed[secondExported], len(p2.activeExports))
 	}
 	liveRes.Release() // idempotent after window Close already revoked it
+}
+
+func TestWaylandActivateCancelingDeferredUnmapReattachesChildren(t *testing.T) {
+	mc := newModalMockClient()
+	p := newModalMockPlatform(t, mc)
+	parentPW, err := p.NewWindow(platform.WindowOptions{Title: "parent", Width: 400, Height: 300}, &modalMockHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := parentPW.(*window)
+	childKeptPW, err := p.NewWindow(platform.WindowOptions{Title: "kept", Width: 150, Height: 120, Parent: parent}, &modalMockHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childLostPW, err := p.NewWindow(platform.WindowOptions{Title: "lost", Width: 150, Height: 120, Parent: parent}, &modalMockHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childKept := childKeptPW.(*window)
+	childLost := childLostPW.(*window)
+
+	// Parent hides while an in-flight present defers unmap, so parent.top stays alive.
+	parent.inFlightPresents = 1
+	parent.hideSurface()
+	if !parent.unmapDeferred {
+		t.Fatal("expected unmapDeferred=true while inFlightPresents=1")
+	}
+	// Simulate childLost clearing appliedParent while parent stayed deferred,
+	// whereas childKept still points at parent.top.
+	childLost.appliedParent = 0
+	childKept.appliedParent = parent.top
+	mc.takeCalls()
+
+	parent.activateSurface()
+	calls := mc.takeCalls()
+	if parent.unmapDeferred {
+		t.Fatal("activateSurface did not clear unmapDeferred")
+	}
+	var keptSetParent, lostSetParent int
+	for _, c := range calls {
+		if c.iface == "xdg_toplevel" && c.op == 1 && len(c.args) == 1 && c.args[0] == parent.top {
+			switch c.proxy {
+			case childKept.top:
+				keptSetParent++
+			case childLost.top:
+				lostSetParent++
+			}
+		}
+	}
+	if keptSetParent != 0 || lostSetParent != 1 || childLost.appliedParent != parent.top {
+		t.Fatalf("canceled deferred unmap reattach = (kept:%d lost:%d appliedLost:%d), want (0, 1, %d)",
+			keptSetParent, lostSetParent, childLost.appliedParent, parent.top)
+	}
 }

@@ -69,6 +69,7 @@ type UnixAdapter struct {
 	pendingUpdate bool
 	pendingReset  bool
 	pendingBounds bool
+	pendingNotify func()
 	tx            unixStagedTx
 }
 
@@ -157,6 +158,11 @@ func (a *UnixAdapter) leaveProtected() {
 		a.reset()
 	}
 	a.leaseLeave(false, a.freeFunc(), deleteUnixToken)
+	for a.pendingNotify != nil && a.depth == 0 {
+		fn := a.pendingNotify
+		a.pendingNotify = nil
+		fn()
+	}
 }
 
 func notifyUnixPublication(token uintptr, enabled bool) {
@@ -179,7 +185,7 @@ func notifyUnixPublication(token uintptr, enabled bool) {
 			return
 		}
 		if a.leaseBusy() {
-			r.post(deliver)
+			a.pendingNotify = deliver
 			return
 		}
 		a.monitor.remove(r)
@@ -204,9 +210,7 @@ func (a *UnixAdapter) registryChanged(r *unixRegistration) {
 		return
 	}
 	if a.leaseBusy() {
-		if r.post != nil {
-			r.post(func() { a.registryChanged(r) })
-		}
+		a.pendingNotify = func() { a.registryChanged(r) }
 		return
 	}
 	listeners, ready := a.monitor.count(r)
@@ -268,6 +272,7 @@ func (a *UnixAdapter) Close() {
 	a.registration = nil
 	a.publishing, a.nativeEpoch, a.activeEpoch = 0, 0, 0
 	a.pendingUpdate, a.pendingBounds = false, false
+	a.pendingNotify = nil
 	a.tx = unixStagedTx{}
 	if a.leaseBusy() {
 		a.root, a.dirty = nil, false
@@ -409,6 +414,7 @@ func (a *UnixAdapter) planSafepointAction(nativeRejected bool) safepointAction {
 
 func (a *UnixAdapter) executeSafepointAction(act safepointAction) bool {
 	switch act {
+	case safepointDone:
 	case safepointReset:
 		a.pendingReset = false
 		a.reset()
@@ -450,7 +456,7 @@ func (a *UnixAdapter) sendFocusSnapshot(focused bool) {
 }
 
 func (a *UnixAdapter) updateAborted() bool {
-	return a.pendingReset || !a.currentPublication() || a.handle == 0
+	return a.pendingReset || !a.currentPublication() || a.handle == 0 || a.root == nil
 }
 
 func (a *UnixAdapter) runUnixTreeUpdate() bool {
@@ -550,10 +556,10 @@ func (a *UnixAdapter) prepareUnixUpdate() (treeUpdate, bool) {
 		}
 	}()
 	update := a.mapper.updateUnixWithAnnounce(a.root, fHandler, uHandler, false)
-	inPrep = false
 	if a.updateAborted() {
 		return treeUpdate{}, false
 	}
+	inPrep = false
 	return update, true
 }
 
@@ -584,14 +590,13 @@ func buildUnixUpdate(token uintptr) uintptr {
 	default:
 		preview = a.tx.update
 	}
-	snap := a.mapper.buildActionSnapshot(r.actions.Load())
 	out := a.library.common.makeUpdate(preview, a.tx.scale)
 	if out == 0 {
 		a.tx.state = unixTxRejected
 		return 0
 	}
 	a.mapper.commitAnnounceSlot(plan)
-	if snap != nil {
+	if snap := a.mapper.buildActionSnapshot(r.actions.Load()); snap != nil {
 		r.actions.Store(snap)
 	}
 	a.activeEpoch = a.tx.expectedEpoch

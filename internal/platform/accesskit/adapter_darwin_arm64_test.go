@@ -981,7 +981,6 @@ func TestMacOSBuildUpdateRejectsUnstagedAndPreparePanicCleansUp(t *testing.T) {
 		defer a.Close()
 		a.Children()
 		a.SetRoot(windowTree(&platform.AXNode{ID: "tf", Role: "textfield", Label: "Notes", Value: "hi", Focused: true, Checked: -1}))
-		a.stagedUpdate = nil
 
 		if got := buildUpdate(lib, a.token); got != 0x5151 || updateNewCalls != 1 || treeNewCalls != 1 || textCalls != 0 {
 			t.Fatalf("unstaged buildUpdate = %#x updateNew=%d treeNew=%d textCalls=%d, want 0x5151/1/1/0",

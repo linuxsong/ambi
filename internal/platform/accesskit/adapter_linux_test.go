@@ -961,7 +961,7 @@ func TestUnixQueuedActions(t *testing.T) {
 	})
 }
 
-func newActiveUnixTestAdapter(t *testing.T, lib *Library, h platform.Handler, post func(func()), drain func()) (*UnixAdapter, func()) {
+func newActiveUnixTestAdapter(t *testing.T, lib *Library, h platform.Handler, post func(func()), drain func()) *UnixAdapter {
 	t.Helper()
 	var posted []func()
 	if post == nil {
@@ -991,7 +991,7 @@ func newActiveUnixTestAdapter(t *testing.T, lib *Library, h platform.Handler, po
 	if !a.Publishes() {
 		t.Fatal("failed to activate unix test adapter")
 	}
-	return a, drain
+	return a
 }
 
 func TestUnixAdapterTextLinesPanicRecovery(t *testing.T) {
@@ -1018,7 +1018,7 @@ func TestUnixAdapterTextLinesPanicRecovery(t *testing.T) {
 			}
 		},
 	}
-	a, _ := newActiveUnixTestAdapter(t, &lib, h, nil, nil)
+	a := newActiveUnixTestAdapter(t, &lib, h, nil, nil)
 	a.Announce("Queued during panic", false)
 	a.SetRoot(windowTree(&platform.AXNode{ID: "notes", Role: "textfield", Label: "Notes", Value: "abc", Focused: true, Checked: -1}))
 
@@ -1040,7 +1040,46 @@ func TestUnixAdapterTextLinesPanicRecovery(t *testing.T) {
 			updateCalls, len(a.mapper.announce.queue), a.mapper.announce.publishedMsg)
 	}
 
+	// Non-panic abort via SetRoot(nil) inside TextLines must roll back unpublished tree and skip updateIfActive.
+	updateCalls = 0
+	h.onTextLines = func(string) {
+		a.SetRoot(nil)
+	}
+	a.SetRoot(windowTree(&platform.AXNode{ID: "notes", Role: "textfield", Label: "Notes", Value: "ab", Focused: true, Checked: -1}))
+	a.Update()
+	if updateCalls != 0 || !a.dirty || a.mapper.byID != nil {
+		t.Fatalf("SetRoot(nil) abort mismatch: calls=%d dirty=%v byIDNil=%v", updateCalls, a.dirty, a.mapper.byID == nil)
+	}
+
+	// Non-panic abort via background epoch advance inside TextLines must roll back and skip updateIfActive.
+	h.onTextLines = func(string) {
+		a.registration.epoch.Add(1)
+	}
+	a.SetRoot(windowTree(&platform.AXNode{ID: "notes", Role: "textfield", Label: "Notes", Value: "abcde", Focused: true, Checked: -1}))
+	a.Update()
+	if updateCalls != 0 || !a.dirty || a.mapper.byID != nil {
+		t.Fatalf("epoch abort mismatch: calls=%d dirty=%v byIDNil=%v", updateCalls, a.dirty, a.mapper.byID == nil)
+	}
+
+	// UnfocusedTextLines panic must roll back dirty and unpublished tree cleanly.
+	a.registration.epoch.Store(a.publishing)
+	h.onTextLines = nil
+	h.onUnfocusedTL = func(string) {
+		panic("unfocused-boom")
+	}
+	a.SetRoot(windowTree(&platform.AXNode{ID: "notes", Role: "textfield", Label: "Notes", Value: "xy", Focused: false, Checked: -1}))
+	recovered = nil
+	func() {
+		defer func() { recovered = recover() }()
+		a.Update()
+	}()
+	if recovered != "unfocused-boom" || updateCalls != 0 || a.leaseBusy() || !a.dirty || a.mapper.byID != nil {
+		t.Fatalf("UnfocusedTextLines panic mismatch: rec=%v calls=%d busy=%v dirty=%v byIDNil=%v",
+			recovered, updateCalls, a.leaseBusy(), a.dirty, a.mapper.byID == nil)
+	}
+
 	// Close + panic inside TextLines must trigger leaveProtected pendingReset cleanup.
+	h.onUnfocusedTL = nil
 	h.onTextLines = func(string) {
 		a.Close()
 		panic("close-boom")
@@ -1077,8 +1116,10 @@ func TestUnixAdapterMakeUpdateFailureAndPanicCommitLast(t *testing.T) {
 			var cur captured
 			var nextNode uintptr = 0x900
 			nodeLabels := map[uintptr]string{}
+			var treeNewCalls, updateSetTreeCalls, nodeNewCalls, updatePushCalls int
 			var lib Library
 			lib.common.nodeNew = func(role) uintptr {
+				nodeNewCalls++
 				nextNode++
 				return nextNode
 			}
@@ -1091,7 +1132,10 @@ func TestUnixAdapterMakeUpdateFailureAndPanicCommitLast(t *testing.T) {
 			lib.common.setLive = func(uintptr, live) {}
 			lib.common.setChildren = func(uintptr, uintptr, *uint64) {}
 			lib.common.addAction = func(uintptr, action) {}
-			lib.common.treeNew = func(uint64) uintptr { return 1 }
+			lib.common.treeNew = func(uint64) uintptr {
+				treeNewCalls++
+				return 1
+			}
 			fail := false
 			lib.common.updateNew = func(uintptr, uint64) uintptr {
 				cur = captured{}
@@ -1103,8 +1147,12 @@ func TestUnixAdapterMakeUpdateFailureAndPanicCommitLast(t *testing.T) {
 				}
 				return 0x6001
 			}
-			lib.common.updateSetTree = func(uintptr, uintptr) { cur.hasTree = true }
+			lib.common.updateSetTree = func(uintptr, uintptr) {
+				updateSetTreeCalls++
+				cur.hasTree = true
+			}
 			lib.common.updatePush = func(_ uintptr, _ uint64, native uintptr) {
+				updatePushCalls++
 				cur.labels = append(cur.labels, nodeLabels[native])
 			}
 			lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
@@ -1123,18 +1171,19 @@ func TestUnixAdapterMakeUpdateFailureAndPanicCommitLast(t *testing.T) {
 				}
 			}
 
-			a, _ = newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, nil, nil)
+			a = newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, nil, nil)
 			root1 := windowTree(&platform.AXNode{ID: "btn1", Role: "button", Label: "V1", Checked: -1})
 			a.SetRoot(root1)
 			a.Update()
 			a.Announce("X", false)
 			snapBefore := a.registration.actions.Load()
 			epochBefore := a.activeEpoch
-			if snapBefore == nil || a.mapper.announce.publishedMsg != "X" {
-				t.Fatalf("setup failed: snap=%v publishedMsg=%q", snapBefore, a.mapper.announce.publishedMsg)
+			if snapBefore == nil || snapBefore.last != a.mapper.next || a.mapper.announce.publishedMsg != "X" {
+				t.Fatalf("setup failed: snap=%+v next=%d publishedMsg=%q", snapBefore, a.mapper.next, a.mapper.announce.publishedMsg)
 			}
 
 			batches = nil
+			treeNewCalls, updateSetTreeCalls, nodeNewCalls, updatePushCalls = 0, 0, 0, 0
 			fail = true
 			var recovered any
 			run := func() {
@@ -1149,6 +1198,11 @@ func TestUnixAdapterMakeUpdateFailureAndPanicCommitLast(t *testing.T) {
 				}
 			}
 			run()
+
+			if !tc.doPanic && (treeNewCalls != 0 || updateSetTreeCalls != 0 || nodeNewCalls != 0 || updatePushCalls != 0) {
+				t.Fatalf("updateNew==0 still touched native update/nodes: treeNew=%d setTree=%d nodeNew=%d push=%d",
+					treeNewCalls, updateSetTreeCalls, nodeNewCalls, updatePushCalls)
+			}
 
 			if tc.doPanic && recovered != "make-boom" {
 				t.Fatalf("expected panic make-boom, got %v", recovered)
@@ -1219,7 +1273,7 @@ func TestUnixAdapterBudgetYieldSynchronousPost(t *testing.T) {
 	lib.platform.updateIfActive = func(_, _, token uintptr) {
 		calls++
 		buildUnixUpdate(token)
-		// Enqueue 20 extra announcements inside the first native call so the initial
+		// Enqueue 20 extra announcements inside the second native call so the initial
 		// budget (16) is exceeded while bounds and blur also become pending.
 		if calls == 2 {
 			for i := range 20 {
@@ -1235,7 +1289,7 @@ func TestUnixAdapterBudgetYieldSynchronousPost(t *testing.T) {
 		syncPosts++
 		fn()
 	}
-	a, _ = newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, syncPost, nil)
+	a = newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, syncPost, nil)
 	postsBefore := syncPosts
 	a.SetFocused(true)
 	a.SetRoot(windowTree(&platform.AXNode{ID: "btn", Role: "button", Label: "OK", Checked: -1}))
@@ -1266,14 +1320,14 @@ func TestUnixAdapterNoOpUpdateSkipsFFIAndPreservesFocus(t *testing.T) {
 		buildUnixUpdate(token)
 	}
 
-	a, _ := newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, nil, nil)
+	a := newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, nil, nil)
 	a.SetRoot(windowTree(&platform.AXNode{ID: "btn", Role: "button", Label: "OK", Checked: -1}))
 	a.Update()
 	if updateCalls != 1 {
 		t.Fatalf("initial updateCalls = %d, want 1", updateCalls)
 	}
 
-	// Clean tree with no editor or text fields: Update must skip FFI and not set nativeRejected.
+	// Clean tree with no editor or text fields: Update must skip updateIfActive and not set nativeRejected.
 	a.focused = true
 	a.publishedFocus = false
 	focusEvents = nil
@@ -1346,7 +1400,6 @@ func TestUnixAdapterReentrancyEpochRebuildAndNotifyLockFree(t *testing.T) {
 		// Rebuild failing newAdapter==0 exits cleanly without calling updateWindowFocus(0, ...).
 		focusCalls = nil
 		failNew = true
-		a.activeEpoch = a.nativeEpoch
 		notifyUnixPublication(a.registration.token, true)
 		monitor.notify(1, true)
 		a.activeEpoch = a.nativeEpoch
@@ -1386,7 +1439,7 @@ func TestUnixAdapterReentrancyEpochRebuildAndNotifyLockFree(t *testing.T) {
 			sawEpochMismatch = buildUnixUpdate(token)
 		}
 
-		a, _ := newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, post, drain)
+		a := newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, post, drain)
 		a.SetRoot(windowTree(&platform.AXNode{ID: "btn", Role: "button", Label: "OK", Checked: -1}))
 		a.Update()
 		if sawEpochMismatch != 0x4321 || updateNewCalls != 1 || a.tx.state != unixTxNone || !a.dirty {
@@ -1397,28 +1450,72 @@ func TestUnixAdapterReentrancyEpochRebuildAndNotifyLockFree(t *testing.T) {
 		if got := buildUnixUpdate(a.registration.token); got != 0x4321 {
 			t.Fatalf("buildUnixUpdate without pending tx = %#x, want 0x4321", got)
 		}
-		// While leaseBusy(), registryChanged and notifyUnixPublication both requeue.
-		a.leaseEnter()
-		a.nativeEpoch = a.registration.epoch.Load()
-		a.registryChanged(a.registration)
-		if len(posted) != 1 {
-			t.Fatalf("busy registryChanged was not requeued: len=%d", len(posted))
+		// While leaseBusy(), registryChanged and notifyUnixPublication record pendingNotify
+		// instead of re-posting, and leaveProtected() drains it when depth returns to 0.
+		func() {
+			a.leaseEnter()
+			defer a.leaveProtected()
+			a.nativeEpoch = a.registration.epoch.Load()
+			a.registryChanged(a.registration)
+			if len(posted) != 0 || a.pendingNotify == nil {
+				t.Fatalf("busy registryChanged re-posted instead of deferring: posted=%d pending=%v",
+					len(posted), a.pendingNotify != nil)
+			}
+			notifyUnixPublication(a.registration.token, false)
+			if len(posted) != 1 {
+				t.Fatalf("expected 1 queued notification, got %d", len(posted))
+			}
+			fn := posted[0]
+			posted = nil
+			fn()
+			if len(posted) != 0 || a.pendingNotify == nil || a.publishing == 0 || a.nativeEpoch == 0 {
+				t.Fatalf("busy notification re-posted or ran early: posted=%d pending=%v publishing=%d nativeEpoch=%d",
+					len(posted), a.pendingNotify != nil, a.publishing, a.nativeEpoch)
+			}
+		}()
+		if a.pendingNotify != nil || a.publishing != 0 || a.nativeEpoch != 0 || a.Publishes() {
+			t.Fatalf("leaveProtected did not drain deactivation: pending=%v publishing=%d nativeEpoch=%d publishes=%v",
+				a.pendingNotify != nil, a.publishing, a.nativeEpoch, a.Publishes())
 		}
-		posted = nil
-		notifyUnixPublication(a.registration.token, false)
-		if len(posted) != 1 {
-			t.Fatalf("expected 1 queued notification, got %d", len(posted))
+	})
+
+	t.Run("sync-post-busy-registryChanged-and-deactivation-defer-without-recursion", func(t *testing.T) {
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+		lib.platform.freeAdapter = func(uintptr) {}
+		lib.platform.updateWindowFocus = func(uintptr, bool) {}
+		syncPost := func(fn func()) { fn() }
+		a := newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, syncPost, nil)
+		func() {
+			a.leaseEnter()
+			defer a.leaveProtected()
+			a.nativeEpoch = a.registration.epoch.Load()
+			a.registryChanged(a.registration)
+			if a.pendingNotify == nil || !a.Publishes() {
+				t.Fatalf("sync registryChanged did not defer: pending=%v publishes=%v", a.pendingNotify != nil, a.Publishes())
+			}
+		}()
+		if a.pendingNotify != nil {
+			t.Fatal("sync leaveProtected did not drain registryChanged")
 		}
-		fn := posted[0]
-		posted = nil
-		fn()
-		if len(posted) != 1 {
-			t.Fatalf("busy notification was not requeued: len=%d", len(posted))
-		}
-		a.leaseLeave(false, a.freeFunc(), deleteUnixToken)
-		drain()
-		if a.Publishes() {
-			t.Fatal("deactivation notification did not close publication after lease unwound")
+		func() {
+			a.leaseEnter()
+			defer a.leaveProtected()
+			a.nativeEpoch = a.registration.epoch.Load()
+			a.registryChanged(a.registration)
+			if a.pendingNotify == nil || !a.Publishes() {
+				t.Fatalf("sync registryChanged did not defer: pending=%v publishes=%v", a.pendingNotify != nil, a.Publishes())
+			}
+			notifyUnixPublication(a.registration.token, false)
+			if a.pendingNotify == nil || a.publishing == 0 || a.nativeEpoch == 0 {
+				t.Fatalf("sync deactivation did not defer: pending=%v publishing=%d nativeEpoch=%d",
+					a.pendingNotify != nil, a.publishing, a.nativeEpoch)
+			}
+		}()
+		if a.pendingNotify != nil || a.publishing != 0 || a.nativeEpoch != 0 || a.Publishes() {
+			t.Fatalf("sync leaveProtected did not drain deactivation: pending=%v publishing=%d nativeEpoch=%d publishes=%v",
+				a.pendingNotify != nil, a.publishing, a.nativeEpoch, a.Publishes())
 		}
 	})
 
@@ -1449,7 +1546,7 @@ func TestUnixAdapterReentrancyEpochRebuildAndNotifyLockFree(t *testing.T) {
 		lib.platform.freeAdapter = func(uintptr) {}
 		lib.platform.updateWindowFocus = func(uintptr, bool) {}
 		lib.platform.updateIfActive = func(_, _, token uintptr) { buildUnixUpdate(token) }
-		active, _ := newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, nil, nil)
+		active := newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, nil, nil)
 		active.pendingUpdate = true
 		active.SetRoot(nil)
 		if active.pendingUpdate {

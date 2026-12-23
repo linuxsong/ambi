@@ -136,9 +136,6 @@ type shardRunConfig struct {
 // after its -test.timeout is stopped.
 const shardKillGrace = time.Minute
 
-// shardStopGrace is the time between SIGQUIT or SIGTERM and SIGKILL.
-const shardStopGrace = 15 * time.Second
-
 const shardTailLines = 80
 
 // runShard runs one shard: the test binary with -test.v=test2json, its
@@ -159,6 +156,10 @@ func runShard(ctx context.Context, cfg shardRunConfig, spec shardSpec) *shardRes
 	if ctx.Err() != nil {
 		r.interrupted = true
 		return r
+	}
+	if cfg.cancelDeadline != nil {
+		stopBudget := context.AfterFunc(ctx, func() { cfg.cancelDeadline(ctx) })
+		defer stopBudget()
 	}
 
 	raw, err := os.Create(filepath.Join(cfg.logDir, spec.file+".log"))
@@ -235,16 +236,61 @@ func runShard(ctx context.Context, cfg shardRunConfig, spec shardSpec) *shardRes
 			// dump first, as go test does.
 			return quitProcess(cmd.Process)
 		}
+		if cfg.cancelDeadline != nil {
+			cfg.cancelDeadline(ctx)
+		}
 		cmdGroup.terminate(cmd.Process)
 		return nil
 	}
 	cmd.WaitDelay = gotestWaitDelay
 
+	cmdDone := make(chan struct{})
+	guardDone := make(chan struct{})
+	stopConvGuard := context.AfterFunc(runCtx, func() {
+		defer close(guardDone)
+		waitBeforeCancel := gotestWaitDelay
+		if ctx.Err() != nil {
+			var b time.Time
+			if cfg.cancelDeadline != nil {
+				b = cfg.cancelDeadline(ctx)
+			} else {
+				b = time.Now().Add(gotestStopBudget)
+			}
+			waitBeforeCancel = min(gotestWaitDelay, max(0, time.Until(b)-shardConvWaitDelay))
+		}
+		select {
+		case <-cmdDone:
+			return
+		default:
+		}
+		if waitBeforeCancel > 0 {
+			t1 := time.NewTimer(waitBeforeCancel)
+			select {
+			case <-cmdDone:
+				t1.Stop()
+				return
+			case <-t1.C:
+			}
+		}
+		convCancel()
+		t2 := time.NewTimer(shardConvWaitDelay)
+		select {
+		case <-cmdDone:
+			t2.Stop()
+			return
+		case <-t2.C:
+		}
+		killProcessGroup(conv.Process)
+	})
 	waitErr := cmd.Start()
 	if waitErr == nil {
 		waitErr = cmd.Wait()
 	} else {
 		r.startErr = waitErr
+	}
+	close(cmdDone)
+	if !stopConvGuard() {
+		<-guardDone
 	}
 	if ps := cmd.ProcessState; ps != nil {
 		r.cpu = ps.UserTime() + ps.SystemTime()
@@ -257,22 +303,23 @@ func runShard(ctx context.Context, cfg shardRunConfig, spec shardSpec) *shardRes
 		budget = time.Now().Add(gotestStopBudget)
 	}
 	if cmd.Process != nil {
-		termDL, killDL := stopDeadlinesFromBudget(budget)
-		cmdGroup.stopRestWithDeadline(cmd.Process, termDL, killDL)
+		cmdGroup.stopRestWithDeadline(cmd.Process, gotestTermGrace, stopKillDeadline(budget))
 	}
 	_ = convIn.Close()
 	drainTimeout := shardConvWaitDelay
 	if !budget.IsZero() {
-		drainTimeout = min(shardConvWaitDelay, max(0, time.Until(budget)))
+		drainTimeout = min(shardConvWaitDelay, max(0, time.Until(budget)-shardConvWaitDelay))
 	}
-	drainTimer := time.AfterFunc(drainTimeout, convCancel)
-	defer drainTimer.Stop()
+	if drainTimeout == 0 {
+		convCancel()
+	} else {
+		drainTimer := time.AfterFunc(drainTimeout, convCancel)
+		defer drainTimer.Stop()
+	}
 	convErr := conv.Wait()
 	_ = pipeW.Close()
 	parseErr := <-parsed
-	convTermDL, convKillDL := stopDeadlinesFromBudget(budget)
-	convTermDL = minTime(convTermDL, time.Now().Add(shardConvWaitDelay))
-	convGroup.stopRestWithDeadline(conv.Process, convTermDL, convKillDL)
+	convGroup.stopRestWithDeadline(conv.Process, shardConvWaitDelay, stopKillDeadline(budget))
 
 	switch {
 	case ctx.Err() != nil:
@@ -420,5 +467,5 @@ func (s *shardSink) tail() []string {
 	if len(out) > shardTailLines {
 		out = out[len(out)-shardTailLines:]
 	}
-	return out
+	return slices.Clone(out)
 }

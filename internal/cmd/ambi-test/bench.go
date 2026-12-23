@@ -814,12 +814,15 @@ func (w *benchTimingWaiter) checkPower() []string {
 }
 
 func (w *benchTimingWaiter) waitQuiet(stage string) ([]string, error) {
-	if w.settings.MaxLoad <= 0 {
-		return nil, nil
-	}
 	ctx := w.ctx
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if w.settings.MaxLoad <= 0 {
+		return nil, nil
 	}
 	const pollInterval = 15 * time.Second
 
@@ -1152,7 +1155,7 @@ func (r *Runner) runBench(ctx context.Context, workDir, baseSpec string, groups 
 		return 0
 	}
 
-	// The lock helpers accept a wait budget, not a context.
+	// Clamp LockWait to the context deadline while preserving caller wait budgets.
 	if deadline, ok := ctx.Deadline(); ok {
 		settings.LockWait = min(settings.LockWait, max(0, time.Until(deadline)))
 	}

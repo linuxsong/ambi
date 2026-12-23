@@ -302,22 +302,16 @@ func (b *syncBuffer) Bytes() []byte {
 
 const (
 	gotestStopBudget   = 6 * time.Second
-	gotestTermGrace    = 4 * time.Second
+	gotestTermGrace    = 3 * time.Second
 	gotestWaitDelay    = 2 * time.Second
 	shardConvWaitDelay = 1 * time.Second
 )
 
-func stopDeadlinesFromBudget(budget time.Time) (termDeadline, killDeadline time.Time) {
-	now := time.Now()
-	if budget.IsZero() {
-		return now.Add(gotestTermGrace), now.Add(gotestStopBudget)
+func stopKillDeadline(budget time.Time) time.Time {
+	if !budget.IsZero() {
+		return budget
 	}
-	if !now.Before(budget) {
-		return now, now
-	}
-	killDeadline = budget
-	termDeadline = minTime(now.Add(gotestTermGrace), killDeadline)
-	return termDeadline, killDeadline
+	return time.Now().Add(gotestStopBudget - gotestWaitDelay)
 }
 
 func minTime(a, b time.Time) time.Time {
@@ -362,6 +356,14 @@ func (g *goTester) cancelBudgetDeadline(ctx context.Context) time.Time {
 		g.cancelDeadline = time.Now().Add(gotestStopBudget)
 	})
 	return g.cancelDeadline
+}
+
+func (g *goTester) watchCancelBudget(ctx context.Context) func() {
+	if g == nil || ctx == nil {
+		return func() {}
+	}
+	stop := context.AfterFunc(ctx, func() { g.cancelBudgetDeadline(ctx) })
+	return func() { stop() }
 }
 
 type listedPackage struct {
@@ -522,6 +524,8 @@ func (g *goTester) shouldShardPackage(p *goTestPass, lp listedPackage) bool {
 // It calls submitted once its shard jobs are in the pool and returns when
 // all of them and the plain go test have ended.
 func (g *goTester) runShared(ctx context.Context, p *goTestPass, pool *shardPool, submitted func()) *passRun {
+	stopBudget := g.watchCancelBudget(ctx)
+	defer stopBudget()
 	defer submitted()
 	pr := &passRun{p: p}
 	plainOnly := !g.passUsesShardPool(p)
@@ -695,6 +699,8 @@ func splitRunPattern(re string) []string {
 // then evaluates its sharded packages. It returns the pass's result and
 // how long its exclusive tests took.
 func (g *goTester) runExclusive(ctx context.Context, pr *passRun) (int, time.Duration) {
+	stopBudget := g.watchCancelBudget(ctx)
+	defer stopBudget()
 	p := pr.p
 	rc := pr.rc
 	start := g.now()
@@ -743,6 +749,8 @@ type goTestEvent struct {
 // one of the names, with the pass's flags. Every expected name has to report
 // a result, as in a shard.
 func (g *goTester) runPlainExclusive(ctx context.Context, pr *passRun) int {
+	stopBudget := g.watchCancelBudget(ctx)
+	defer stopBudget()
 	p, pe := pr.p, pr.plain
 	if ctx.Err() != nil {
 		fmt.Fprintf(p.out, "gotest: go test: %v\n", ctx.Err())
@@ -763,6 +771,9 @@ func (g *goTester) runPlainExclusive(ctx context.Context, pr *passRun) int {
 	setProcessGroup(cmd)
 	var group processGroup
 	cmd.Cancel = func() error {
+		if ctx.Err() != nil {
+			g.cancelBudgetDeadline(ctx)
+		}
 		group.terminate(cmd.Process)
 		return nil
 	}
@@ -811,8 +822,7 @@ func (g *goTester) runPlainExclusive(ctx context.Context, pr *passRun) int {
 	waitErr := cmd.Wait()
 	_ = pipeW.Close()
 	<-decodeDone
-	termDL, killDL := stopDeadlinesFromBudget(g.cancelBudgetDeadline(ctx))
-	group.stopRestWithDeadline(cmd.Process, termDL, killDL)
+	group.stopRestWithDeadline(cmd.Process, gotestTermGrace, stopKillDeadline(g.cancelBudgetDeadline(ctx)))
 	_, _ = p.out.Write(stderr.Bytes())
 
 	rc := 0
@@ -855,6 +865,8 @@ func (g *goTester) runPlainExclusive(ctx context.Context, pr *passRun) int {
 
 // goTest runs a plain go test.
 func (g *goTester) goTest(ctx context.Context, env, args []string, out io.Writer) int {
+	stopBudget := g.watchCancelBudget(ctx)
+	defer stopBudget()
 	if ctx.Err() != nil {
 		fmt.Fprintf(out, "gotest: go test: %v\n", ctx.Err())
 		return 1
@@ -868,6 +880,9 @@ func (g *goTester) goTest(ctx context.Context, env, args []string, out io.Writer
 	setProcessGroup(cmd)
 	var group processGroup
 	cmd.Cancel = func() error {
+		if ctx.Err() != nil {
+			g.cancelBudgetDeadline(ctx)
+		}
 		group.terminate(cmd.Process)
 		return nil
 	}
@@ -887,8 +902,7 @@ func (g *goTester) goTest(ctx context.Context, env, args []string, out io.Writer
 	err := cmd.Wait()
 	_ = pipeW.Close()
 	<-copyDone
-	termDL, killDL := stopDeadlinesFromBudget(g.cancelBudgetDeadline(ctx))
-	group.stopRestWithDeadline(cmd.Process, termDL, killDL)
+	group.stopRestWithDeadline(cmd.Process, gotestTermGrace, stopKillDeadline(g.cancelBudgetDeadline(ctx)))
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil:
@@ -902,6 +916,8 @@ func (g *goTester) goTest(ctx context.Context, env, args []string, out io.Writer
 }
 
 func (g *goTester) runCaptured(ctx context.Context, dir string, env []string, combineStderr bool, name string, args ...string) ([]byte, error) {
+	stopBudget := g.watchCancelBudget(ctx)
+	defer stopBudget()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -918,14 +934,16 @@ func (g *goTester) runCaptured(ctx context.Context, dir string, env []string, co
 	setProcessGroup(cmd)
 	var group processGroup
 	cmd.Cancel = func() error {
+		if ctx.Err() != nil {
+			g.cancelBudgetDeadline(ctx)
+		}
 		group.terminate(cmd.Process)
 		return nil
 	}
 	cmd.WaitDelay = gotestWaitDelay
 	err := cmd.Run()
 	if cmd.Process != nil {
-		termDL, killDL := stopDeadlinesFromBudget(g.cancelBudgetDeadline(ctx))
-		group.stopRestWithDeadline(cmd.Process, termDL, killDL)
+		group.stopRestWithDeadline(cmd.Process, gotestTermGrace, stopKillDeadline(g.cancelBudgetDeadline(ctx)))
 	}
 	if err != nil {
 		if !combineStderr {

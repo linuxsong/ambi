@@ -1006,8 +1006,7 @@ func (t *remoteTask) prepareLocalPayload() (commitHash string, neededImages []st
 			return "", nil, 0, &out
 		}
 		lockPath := ResolveExclusiveLockPath(t.runner.Config)
-		meta := BuildLockMeta(t.workDir, "gui-prestart", "prestart", "", t.runner.Now())
-		prepLock, err := acquireLockContextWith(t.ctx, lockPath, false, meta, prepWait, t.runner.lockPollInterval, nil, t.runner.Now, sleepContext)
+		prepLock, err := acquireLockContextWith(t.ctx, lockPath, false, LockMeta{}, prepWait, t.runner.lockPollInterval, nil, t.runner.Now, sleepContext)
 		if err != nil {
 			if t.ctx.Err() != nil {
 				out := remoteOutcome{class: remoteOutcomeCancelled, rc: 1}

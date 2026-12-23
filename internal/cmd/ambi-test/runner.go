@@ -729,9 +729,17 @@ func (h *signalHandler) onFirstSignal(sig os.Signal, cancel context.CancelFunc, 
 	h.mu.Unlock()
 
 	code := signalExitCode(sig)
+	secondDone := make(chan struct{})
+	defer close(secondDone)
 	go func() {
-		<-h.sigCh
-		exitFn(code)
+		select {
+		case <-secondDone:
+			return
+		case <-h.doneCh:
+			return
+		case <-h.sigCh:
+			exitFn(code)
+		}
 	}()
 	stack.beginDrain()
 	if cancel != nil {
@@ -1382,8 +1390,7 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 			}
 		}
 		lockPath := ResolveExclusiveLockPath(r.Config)
-		meta := BuildLockMeta(ctx.workDir, stepName, string(ctx.tier), ctx.headRev, r.Now())
-		lock, lockErr := acquireLockWith(lockPath, false, meta, lockWait, r.lockPollInterval, out, r.Now, time.Sleep)
+		lock, lockErr := acquireLockContextWith(ctx.ctx, lockPath, false, LockMeta{}, lockWait, r.lockPollInterval, out, r.Now, sleepContext)
 		if lockErr != nil {
 			fmt.Fprintf(out, "gui: %v\n", lockErr)
 			return 1
@@ -2176,14 +2183,18 @@ func (g *processGroup) stopRest(p *os.Process, grace time.Duration) bool {
 }
 
 // stopRestWithDeadline stops any remaining processes in p's group after its
-// leader exits, escalating to SIGKILL at termDeadline and bounding polling by
-// killDeadline. When killDeadline has already passed and the group is still
-// alive, SIGKILL is still delivered before returning.
-func (g *processGroup) stopRestWithDeadline(p *os.Process, termDeadline, killDeadline time.Time) bool {
+// leader exits, escalating to SIGKILL at min(g.termAt+termGrace, killDeadline)
+// and bounding polling by killDeadline. When killDeadline has already passed
+// and the group is still alive, SIGKILL is still delivered before returning.
+func (g *processGroup) stopRestWithDeadline(p *os.Process, termGrace time.Duration, killDeadline time.Time) bool {
 	if !processGroupAlive(p) {
 		return false
 	}
 	g.terminate(p)
+	g.mu.Lock()
+	termAt := g.termAt
+	g.mu.Unlock()
+	termDeadline := minTime(termAt.Add(termGrace), killDeadline)
 	for time.Now().Before(termDeadline) {
 		if !processGroupAlive(p) {
 			return true

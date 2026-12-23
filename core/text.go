@@ -177,7 +177,8 @@ func (tc *textCold) metricsChanged(other textCold) bool {
 		tc.truncate != other.truncate ||
 		tc.overflowWrap != other.overflowWrap ||
 		tc.lang != other.lang ||
-		tc.family != other.family
+		tc.family != other.family ||
+		tc.redacted != other.redacted
 }
 
 func (tc *textCold) layoutCached(fonts *text.FontSystem, mode textWidthMode, layoutW, maxWidthPx, scale float32, wrap, breakWords, rtl bool) *text.Paragraph {
@@ -196,7 +197,11 @@ func (tc *textCold) layoutCached(fonts *text.FontSystem, mode textWidthMode, lay
 	}
 	st := tc.buildTextStyle(scale, rtl)
 	opt := tc.layoutOptions(maxWidthPx, wrap, breakWords, scale)
-	para := fonts.Layout(tc.content, st, opt)
+	content := tc.content
+	if tc.redacted {
+		content = ""
+	}
+	para := fonts.Layout(content, st, opt)
 	tc.para = para
 	tc.lastWidthMode = mode
 	tc.layoutW = layoutW
@@ -244,7 +249,34 @@ func (l *textLeaf) Measure(known layout.Size[float32], available layout.Size[lay
 	if n == nil || n.cold == nil || n.cold.text == nil {
 		return layout.Size[float32]{}
 	}
+	app := l.pipeline.tree.app
+	trackPhase := l.pipeline.shouldTrackPhase()
+	var prevPhase framePhase
+	if trackPhase {
+		prevPhase = app.phase
+		app.phase = phaseMeasure
+	}
+	defer func() {
+		r := recover()
+		if trackPhase {
+			app.phase = prevPhase
+		}
+		if r != nil {
+			if isUncatchablePanic(r) {
+				panic(r)
+			}
+			panic(phaseErrorPanic{nodeID: l.nodeID, err: recoveredToError(r)})
+		}
+	}()
+	if hook := l.pipeline.tree.leafMeasureHook; hook != nil {
+		if sz, handled := hook(l.nodeID, known, available); handled {
+			return sz
+		}
+	}
 	tc := n.cold.text
+	if tc.redacted {
+		return layout.Size[float32]{}
+	}
 	scale := normalizeScale(l.pipeline.layoutScale)
 	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
 	mode, layoutW, maxWidthPx, wrap, breakWords := resolveTextWidthConstraint(known.Width, available.Width, scale, tc)
@@ -277,6 +309,28 @@ func (l *textLeaf) Baselines(content layout.Size[float32]) layout.LeafBaselines 
 	}
 	n := l.pipeline.tree.arena.resolve(l.nodeID)
 	if n == nil || n.cold == nil || n.cold.text == nil {
+		return layout.LeafBaselines{}
+	}
+	app := l.pipeline.tree.app
+	trackPhase := l.pipeline.shouldTrackPhase()
+	var prevPhase framePhase
+	if trackPhase {
+		prevPhase = app.phase
+		app.phase = phaseMeasure
+	}
+	defer func() {
+		r := recover()
+		if trackPhase {
+			app.phase = prevPhase
+		}
+		if r != nil {
+			if isUncatchablePanic(r) {
+				panic(r)
+			}
+			panic(phaseErrorPanic{nodeID: l.nodeID, err: recoveredToError(r)})
+		}
+	}()
+	if n.cold.text.redacted {
 		return layout.LeafBaselines{}
 	}
 	scale := normalizeScale(l.pipeline.layoutScale)

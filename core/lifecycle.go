@@ -1,6 +1,7 @@
 package core
 
 import (
+	"maps"
 	"slices"
 	"time"
 )
@@ -16,9 +17,146 @@ const framePhaseDirtyMask = dirtyReconcile | subDirtyReconcile |
 	dirtySummary | subDirtySummary
 
 type lifecycleHub struct {
-	pendingUnmount []*RenderNode
+	unmountSlots   []*componentSlot
+	discardSlots   []*componentSlot
+	pendingOnError []pendingBoundaryError
 	pendingMount   []NodeID
 	postEvents     []func()
+}
+
+func (p *framePipeline) enqueueBoundaryError(fn func(error), err error) {
+	if p == nil || fn == nil || !p.shouldTrackPhase() {
+		return
+	}
+	p.lifecycle.pendingOnError = append(p.lifecycle.pendingOnError, pendingBoundaryError{fn: fn, err: err})
+}
+
+func (p *framePipeline) hasPendingLifecycleWork() bool {
+	if p == nil {
+		return false
+	}
+	l := &p.lifecycle
+	return len(l.unmountSlots) > 0 ||
+		len(l.discardSlots) > 0 ||
+		len(l.pendingOnError) > 0 ||
+		len(l.pendingMount) > 0 ||
+		len(l.postEvents) > 0
+}
+
+func (p *framePipeline) prepareFrameRecoveryState() {
+	if p == nil {
+		return
+	}
+	p.frameRecoveryRounds = 0
+}
+
+func (p *framePipeline) stageUnmountNodes(nodes []*RenderNode) {
+	if p == nil || p.tree == nil || len(nodes) == 0 {
+		return
+	}
+	for _, u := range nodes {
+		if u == nil || u.flags&flagDead != 0 {
+			continue
+		}
+		if !p.verifyOnly {
+			classifyUnmountSlot(u, &p.lifecycle.unmountSlots, &p.lifecycle.discardSlots)
+		}
+		markNodeDead(p.tree, u)
+	}
+}
+
+func (p *framePipeline) stageSubtreeUnmount(roots []*RenderNode) {
+	if p == nil || p.tree == nil || len(roots) == 0 {
+		return
+	}
+	var walk func(n *RenderNode)
+	walk = func(n *RenderNode) {
+		if n == nil || n.flags&flagDead != 0 {
+			return
+		}
+		for _, ch := range slices.Backward(n.children) {
+			walk(ch)
+		}
+		if !p.verifyOnly {
+			classifyUnmountSlot(n, &p.lifecycle.unmountSlots, &p.lifecycle.discardSlots)
+		}
+		markNodeDead(p.tree, n)
+	}
+	for _, r := range slices.Backward(roots) {
+		walk(r)
+	}
+}
+
+func (p *framePipeline) recoverBoundarySingle(bn *RenderNode, err error, baseTheme *Theme, baseDir LayoutDirection) error {
+	b := bn.boundaryCold()
+	if b == nil {
+		return err
+	}
+	p.stageSubtreeUnmount(bn.children)
+	bn.children = nil
+	b.failed = true
+	b.err = err
+	trackPhase := p.shouldTrackPhase()
+	if trackPhase {
+		p.enqueueBoundaryError(b.onError, err)
+	}
+
+	baseCx := p.tree.baseCx()
+	baseCx.now = p.now
+	if baseTheme != nil {
+		baseCx.theme = baseTheme
+	}
+	if baseDir != LayoutDirectionAutomatic {
+		baseCx.layoutDir = baseDir
+	}
+	st := newPhase1State(p.tree)
+	st.baseCx = baseCx
+	st.cascadeDepth = p.frameRecoveryRounds
+	if trackPhase {
+		st.onBoundaryError = p.enqueueBoundaryError
+	}
+	maps.Copy(st.seenGlobalKeys, p.tree.globalKeys)
+	defer func() {
+		p.tree.finalizeDetached(st)
+		p.stageUnmountNodes(st.pendingUnmount)
+		st.pendingUnmount = st.pendingUnmount[:0]
+	}()
+	if fbErr := p.runFallbackReconcile(st, bn, err, baseCx); fbErr != nil {
+		return fbErr
+	}
+	if trackPhase {
+		for _, n := range st.pendingMount {
+			if n != nil && n.flags&flagDead == 0 && n.id != 0 {
+				p.lifecycle.pendingMount = append(p.lifecycle.pendingMount, n.id)
+			}
+		}
+	}
+	st.pendingMount = st.pendingMount[:0]
+	p.tree.markDirty(bn, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+	bn.addInhDirtyMask(inhAll)
+	p.tree.ids.dirty = true
+	return nil
+}
+
+func (p *framePipeline) runFallbackReconcile(st *phase1State, bn *RenderNode, err error, baseCx *Cx) (fbErr error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if isUncatchablePanic(r) {
+				panic(r)
+			}
+			fbErr = recoveredToError(r)
+		}
+	}()
+	fbCx := p.tree.buildNodeCx(bn, baseCx)
+	runBody := func() {
+		p.tree.reconcileBoundaryFallback(st, bn, fbCx, err, false)
+	}
+	if p.shouldTrackPhase() {
+		p.tree.app.withPhase(phaseBuild, runBody)
+		return nil
+	}
+	runBody()
+	return nil
 }
 
 func (p *framePipeline) enqueuePostEvent(fn func()) {
@@ -48,6 +186,7 @@ func (p *framePipeline) runFrame() {
 	if p == nil || p.tree == nil {
 		return
 	}
+	p.prepareFrameRecoveryState()
 	app := p.tree.app
 	if !p.manualClock {
 		p.now = time.Now()
@@ -79,7 +218,7 @@ func (p *framePipeline) executeFramePipeline(app *App) {
 	root := p.tree.rootNode()
 	if p.tree.rootSub.needsRun(app) || (root != nil && root.dirty&(dirtyReconcile|subDirtyReconcile) != 0) {
 		p.tree.nodeErrors = p.tree.nodeErrors[:0]
-		st := p.tree.runRootPhase1(p.rootEl, baseCx, false)
+		st := p.tree.runRootPhase1(p.rootEl, baseCx, false, p.enqueueBoundaryError)
 		p.appendLifecycleFromPhase1(st)
 		p.counters.Renders++
 		root = p.tree.rootNode()
@@ -107,7 +246,7 @@ func (p *framePipeline) appendLifecycleFromPhase1(st *phase1State) {
 		return
 	}
 	if len(st.pendingUnmount) > 0 {
-		p.lifecycle.pendingUnmount = append(p.lifecycle.pendingUnmount, st.pendingUnmount...)
+		p.stageUnmountNodes(st.pendingUnmount)
 		st.pendingUnmount = st.pendingUnmount[:0]
 	}
 	for _, n := range st.pendingMount {
@@ -119,32 +258,22 @@ func (p *framePipeline) appendLifecycleFromPhase1(st *phase1State) {
 }
 
 func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChanged bool) {
-	unmount := p.lifecycle.pendingUnmount
-	p.lifecycle.pendingUnmount = nil
+	unmountSlots := p.lifecycle.unmountSlots
+	p.lifecycle.unmountSlots = nil
+	discardSlots := p.lifecycle.discardSlots
+	p.lifecycle.discardSlots = nil
 	mount := p.lifecycle.pendingMount
 	p.lifecycle.pendingMount = nil
+	onErrors := p.lifecycle.pendingOnError
+	p.lifecycle.pendingOnError = nil
 
-	var unmountSlots, discardSlots []*componentSlot
-	for _, u := range unmount {
-		if u == nil || u.flags&flagDead != 0 {
-			continue
-		}
-		if u.cold != nil && u.cold.comp != nil {
-			if u.flags&flagMounted != 0 {
-				unmountSlots = append(unmountSlots, u.cold.comp)
-			} else {
-				discardSlots = append(discardSlots, u.cold.comp)
-			}
-		}
-		markNodeDead(p.tree, u)
-	}
 	p.tree.arena.drainPendingFree(nil)
 
 	if root != nil && layoutsChanged {
 		commitPrevBounds(root)
 	}
 
-	hasDrainWork := len(discardSlots) > 0 || len(unmountSlots) > 0 || len(mount) > 0 || len(p.lifecycle.postEvents) > 0
+	hasDrainWork := len(discardSlots) > 0 || len(unmountSlots) > 0 || len(mount) > 0 || len(onErrors) > 0 || len(p.lifecycle.postEvents) > 0
 	if !hasDrainWork {
 		return
 	}
@@ -164,6 +293,14 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 			nodeCx := p.tree.buildNodeCx(n, baseCx)
 			n.flags |= flagMounted
 			n.cold.comp.commitMount(nodeCx)
+		}
+		for _, cb := range onErrors {
+			if p.win != nil && p.win.closed {
+				return
+			}
+			if cb.fn != nil {
+				cb.fn(cb.err)
+			}
 		}
 		p.drainPostEvents()
 	})

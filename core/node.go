@@ -36,9 +36,10 @@ const (
 	inhPrivate
 	inhControlSize
 	inhLayoutDir
+	inhFallback
 )
 
-const inhAll = inhTheme | inhTextStyle | inhTextColor | inhDisabled | inhHidden | inhPrivate | inhControlSize | inhLayoutDir
+const inhAll = inhTheme | inhTextStyle | inhTextColor | inhDisabled | inhHidden | inhPrivate | inhControlSize | inhLayoutDir | inhFallback
 
 const (
 	arenaFlagDirShift = 0
@@ -61,6 +62,7 @@ const (
 	kindText
 	kindComponent
 	kindFunc
+	kindErrorBoundary
 )
 
 func kindTagName(k nodeKind) string {
@@ -73,6 +75,8 @@ func kindTagName(k nodeKind) string {
 		return "component"
 	case kindFunc:
 		return "func"
+	case kindErrorBoundary:
+		return "error-boundary"
 	default:
 		return "node"
 	}
@@ -81,19 +85,21 @@ func kindTagName(k nodeKind) string {
 type nodeFlags uint32
 
 const (
-	flagMounted     nodeFlags = 1 << iota // committed at least once
-	flagOwnPrivate                        // node explicitly sets Private()
-	flagDead                              // unmounted; awaiting end-of-frame arena recycle
-	flagPrivate                           // effective private (own or inherited)
-	flagHidden                            // effective hidden (own or inherited)
-	flagOwnHidden                         // node explicitly sets Hidden(true)
-	flagDisabled                          // effective disabled (own or inherited)
-	flagOwnDisabled                       // node explicitly sets disabled
-	flagOpaque                            // opaque background fast-cull hint
-	flagClips                             // clips descendants to bounds
-	flagHasHover                          // pointer currently hovers this node
-	flagHasFocus                          // node currently holds focus
-	flagHasActive                         // node currently pressed/active
+	flagMounted         nodeFlags = 1 << iota // committed at least once
+	flagOwnPrivate                            // node explicitly sets Private()
+	flagDead                                  // unmounted; awaiting end-of-frame arena recycle
+	flagPrivate                               // effective private (own or inherited)
+	flagHidden                                // effective hidden (own or inherited)
+	flagOwnHidden                             // node explicitly sets Hidden(true)
+	flagDisabled                              // effective disabled (own or inherited)
+	flagOwnDisabled                           // node explicitly sets disabled
+	flagOpaque                                // opaque background fast-cull hint
+	flagClips                                 // clips descendants to bounds
+	flagHasHover                              // pointer currently hovers this node
+	flagHasFocus                              // node currently holds focus
+	flagHasActive                             // node currently pressed/active
+	flagRedacted                              // effective PII redaction inside an error fallback
+	flagInErrorFallback                       // node is inside a failed ErrorBoundary fallback
 )
 
 const stateStyleFlags = flagHasHover | flagHasFocus | flagHasActive | flagDisabled
@@ -176,6 +182,7 @@ type textCold struct {
 	lastWrap       bool
 	lastBreakWords bool
 	lastRTL        bool
+	redacted       bool
 }
 
 type eachSlotKey struct {
@@ -223,6 +230,9 @@ type nodeCold struct {
 
 	// Keyed Each / EachList row mapping (key -> live NodeID).
 	eachMap map[eachSlotKey]*eachState
+
+	// ErrorBoundary runtime state.
+	boundary *errorBoundaryCold
 }
 
 func (n *RenderNode) ensureCold() *nodeCold {
@@ -305,7 +315,14 @@ func (n *RenderNode) setInhDirtyMask(m inheritedDirtyMask) {
 }
 
 func (n *RenderNode) isTransparentHost() bool {
-	return n.kind == kindComponent || n.kind == kindFunc
+	return n.kind == kindComponent || n.kind == kindFunc || n.kind == kindErrorBoundary
+}
+
+func (n *RenderNode) boundaryCold() *errorBoundaryCold {
+	if n == nil || n.kind != kindErrorBoundary || n.cold == nil {
+		return nil
+	}
+	return n.cold.boundary
 }
 
 func (n *RenderNode) hasStaticStyleOnly() bool {

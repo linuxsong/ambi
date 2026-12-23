@@ -10,12 +10,16 @@ import (
 var errDuplicateGlobalKey = errors.New("core: duplicate GlobalKey within the same frame")
 
 type phase1State struct {
-	tree           *treeStore
-	activeNodes    map[NodeID]struct{}
-	seenGlobalKeys map[GlobalKey]NodeID
-	detachedRoots  []*RenderNode
-	pendingMount   []*RenderNode
-	pendingUnmount []*RenderNode
+	tree            *treeStore
+	baseCx          *Cx
+	onBoundaryError func(fn func(error), err error)
+	claimedOrder    []*RenderNode
+	activeNodes     map[NodeID]struct{}
+	seenGlobalKeys  map[GlobalKey]NodeID
+	detachedRoots   []*RenderNode
+	pendingMount    []*RenderNode
+	pendingUnmount  []*RenderNode
+	cascadeDepth    uint8
 }
 
 func newPhase1State(t *treeStore) *phase1State {
@@ -26,6 +30,24 @@ func newPhase1State(t *treeStore) *phase1State {
 	}
 }
 
+func (st *phase1State) claimNode(n *RenderNode) {
+	if n == nil {
+		return
+	}
+	if _, exists := st.activeNodes[n.id]; exists {
+		return
+	}
+	st.activeNodes[n.id] = struct{}{}
+	st.claimedOrder = append(st.claimedOrder, n)
+}
+
+func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
+	n := st.tree.arena.alloc()
+	n.kind = kind
+	st.claimNode(n)
+	return n
+}
+
 func (st *phase1State) claimExistingNode(n *RenderNode) {
 	if gk := n.globalKey(); gk.Valid() {
 		if prevID, dup := st.seenGlobalKeys[gk]; dup && prevID != n.id {
@@ -33,7 +55,7 @@ func (st *phase1State) claimExistingNode(n *RenderNode) {
 		}
 		st.seenGlobalKeys[gk] = n.id
 	}
-	st.activeNodes[n.id] = struct{}{}
+	st.claimNode(n)
 }
 
 func (st *phase1State) queueSubtreeDetach(n *RenderNode) {
@@ -131,12 +153,14 @@ func childCxForNode(parentCx *Cx, n *RenderNode) *Cx {
 //  2. oldRoot == nil: return immediately without nil dereference.
 //  3. oldRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0: walk dirty subtrees.
 //  4. Otherwise: mark oldRoot active without re-running Build.
-func (t *treeStore) runRootPhase1(rootEl Element, baseCx *Cx, forceRun bool) *phase1State {
+func (t *treeStore) runRootPhase1(rootEl Element, baseCx *Cx, forceRun bool, onBoundaryError func(func(error), error)) *phase1State {
 	if t == nil {
 		return nil
 	}
 	st := newPhase1State(t)
-	t.app.withPhase(phaseBuild, func() {
+	st.baseCx = baseCx
+	st.onBoundaryError = onBoundaryError
+	runBody := func() {
 		oldRoot := t.rootNode()
 		if forceRun || t.rootSub.needsRun(t.app) {
 			t.ids.dirty = true
@@ -154,7 +178,12 @@ func (t *treeStore) runRootPhase1(rootEl Element, baseCx *Cx, forceRun bool) *ph
 			return
 		}
 		t.markExistingActive(st, oldRoot)
-	})
+	}
+	if t.app != nil && !t.app.isVerifyReadOnly() {
+		t.app.withPhase(phaseBuild, runBody)
+	} else {
+		runBody()
+	}
 	t.finalizeDetached(st)
 	return st
 }
@@ -169,7 +198,7 @@ func (t *treeStore) runRoot(rootEl Element, forceRun bool) {
 	t.nodeErrors = t.nodeErrors[:0]
 
 	t.app.Batch(func() {
-		st := t.runRootPhase1(rootEl, baseCx, forceRun)
+		st := t.runRootPhase1(rootEl, baseCx, forceRun, nil)
 		commitReconcileLifecycle(t, st, baseCx)
 		t.ids.rebuild(t.rootNode(), t.allowDuplicateIDs)
 	})
@@ -260,6 +289,16 @@ func (t *treeStore) markExistingActive(st *phase1State, n *RenderNode) {
 		return
 	}
 	st.claimExistingNode(n)
+	if n.kind == kindErrorBoundary {
+		t.callInBoundary(st, n, nil, func() {
+			t.markExistingChildrenActive(st, n)
+		})
+		return
+	}
+	t.markExistingChildrenActive(st, n)
+}
+
+func (t *treeStore) markExistingChildrenActive(st *phase1State, n *RenderNode) {
 	for _, ch := range n.children {
 		if ch == nil {
 			continue
@@ -277,6 +316,10 @@ func (t *treeStore) reconcileExistingNode(st *phase1State, n *RenderNode, parent
 	}
 	st.claimExistingNode(n)
 	childCx := childCxForNode(parentCx, n)
+	if b := n.boundaryCold(); b != nil {
+		t.reconcileExistingBoundary(st, n, b, childCx)
+		return
+	}
 	if n.kind == kindComponent || n.kind == kindFunc {
 		subNeeds := n.cold != nil && n.cold.buildSub != nil && n.cold.buildSub.needsRun(t.app)
 		if n.dirty&dirtyReconcile != 0 || subNeeds {
@@ -294,6 +337,38 @@ func (t *treeStore) reconcileExistingNode(st *phase1State, n *RenderNode, parent
 		return
 	}
 	t.markExistingActive(st, n)
+}
+
+func (t *treeStore) reconcileExistingBoundary(st *phase1State, n *RenderNode, b *errorBoundaryCold, childCx *Cx) {
+	if !b.failed {
+		t.callInBoundary(st, n, childCx, func() {
+			subNeeds := n.cold.buildSub != nil && n.cold.buildSub.needsRun(t.app)
+			if n.dirty&dirtyReconcile != 0 || subNeeds {
+				t.rebuildBoundaryBodyInner(st, n, childCx, false)
+				return
+			}
+			if n.dirty&subDirtyReconcile != 0 {
+				t.reconcileExistingSubtree(st, n, childCx)
+				n.dirty &^= dirtyReconcile | subDirtyReconcile
+				return
+			}
+			t.markExistingChildrenActive(st, n)
+		})
+		return
+	}
+	subNeeds := t.boundarySubNeedsRun(st, n, b)
+	if n.dirty&dirtyReconcile != 0 || subNeeds {
+		t.reconcileBoundaryFallback(st, n, childCx, b.err, false)
+		return
+	}
+	t.callInBoundary(st, n, childCx, func() {
+		if n.dirty&subDirtyReconcile != 0 {
+			t.reconcileExistingSubtree(st, n, childCx)
+			n.dirty &^= dirtyReconcile | subDirtyReconcile
+			return
+		}
+		t.markExistingChildrenActive(st, n)
+	})
 }
 
 func (t *treeStore) reconcileExistingSubtree(st *phase1State, n *RenderNode, childCx *Cx) {
@@ -610,6 +685,13 @@ func (t *treeStore) reconcileConcreteNode(st *phase1State, el Element, rc reconc
 		return t.reconcileText(st, v, rc)
 	case *funcElement:
 		return t.reconcileFunc(st, v, rc)
+	case *failElement:
+		if v.err == nil {
+			return nil
+		}
+		panic(v.err)
+	case *ErrorBoundaryElement:
+		return t.reconcileErrorBoundary(st, v, rc)
 	case mountedElement:
 		k, hasKey, gk, id, scopeID := v.mountedMeta()
 		rc.meta = mergeElemMeta(rc.meta, k, hasKey, gk, id, scopeID)
@@ -734,7 +816,7 @@ func (t *treeStore) applyNodeCommon(
 		st.seenGlobalKeys[rc.meta.globalKey] = n.id
 		t.globalKeys[rc.meta.globalKey] = n.id
 	}
-	st.activeNodes[n.id] = struct{}{}
+	st.claimNode(n)
 	n.parentPtr = rc.parent
 
 	if migrated {
@@ -1037,8 +1119,7 @@ func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcile
 	node, migrated := t.matchCandidate(st, &rc, kindDiv, nil, nil)
 	created := node == nil
 	if created {
-		node = t.arena.alloc()
-		node.kind = kindDiv
+		node = st.allocNode(kindDiv)
 	}
 	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, migrated)
 	if created {
@@ -1064,8 +1145,7 @@ func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcile
 func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconcileContext) *RenderNode {
 	node, migrated := t.matchCandidate(st, &rc, kindText, nil, nil)
 	if node == nil {
-		node = t.arena.alloc()
-		node.kind = kindText
+		node = st.allocNode(kindText)
 	}
 	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, migrated)
 	c := node.ensureCold()
@@ -1086,7 +1166,7 @@ func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconci
 }
 
 func (t *treeStore) scheduleMigratedScopeEffects(n *RenderNode) {
-	if n == nil || n.cold == nil || n.cold.comp == nil {
+	if n == nil || n.cold == nil || n.cold.comp == nil || (t.app != nil && t.app.isVerifyReadOnly()) {
 		return
 	}
 	for _, eff := range n.cold.comp.effects {
@@ -1105,10 +1185,11 @@ func (t *treeStore) reconcileComponent(st *phase1State, elem mountedElement, rc 
 	node, migrated := t.matchCandidate(st, &rc, kindComponent, compType, propsType)
 	created := false
 	if node == nil {
-		node = t.arena.alloc()
-		node.kind = kindComponent
+		// Initialize slot before allocating RenderNode so Init panics leave zero arena orphans.
+		slot := elem.createSlot(t.app)
+		node = st.allocNode(kindComponent)
 		c := node.ensureCold()
-		c.comp = elem.createSlot(t.app)
+		c.comp = slot
 		c.comp.ownerTree = t
 		c.comp.ownerNodeID = node.id
 		c.compType = compType
@@ -1125,7 +1206,7 @@ func (t *treeStore) reconcileComponent(st *phase1State, elem mountedElement, rc 
 	if created {
 		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
 	}
-	if !created {
+	if !created && (t.app == nil || !t.app.isVerifyReadOnly()) {
 		_ = elem.updateSlotProps(node.cold.comp)
 		if migrated || rc.parentMigrated {
 			t.scheduleMigratedScopeEffects(node)
@@ -1171,8 +1252,7 @@ func (t *treeStore) reconcileFunc(st *phase1State, elem *funcElement, rc reconci
 	node, migrated := t.matchCandidate(st, &rc, kindFunc, nil, nil)
 	created := node == nil
 	if created {
-		node = t.arena.alloc()
-		node.kind = kindFunc
+		node = st.allocNode(kindFunc)
 		c := node.ensureCold()
 		c.buildSub = &nodeSubscriber{
 			tree:   t,
@@ -1252,4 +1332,253 @@ func (t *treeStore) replaceSingleChild(st *phase1State, parent *RenderNode, body
 	if changed {
 		t.markDirty(parent, dirtyLayout|dirtyPaint|dirtySummary)
 	}
+}
+
+func (t *treeStore) reconcileErrorBoundary(st *phase1State, elem *ErrorBoundaryElement, rc reconcileContext) *RenderNode {
+	rc.meta = mergeElemMeta(rc.meta, elem.key, elem.hasKey, elem.globalKey, elem.id, "")
+	node, migrated := t.matchCandidate(st, &rc, kindErrorBoundary, nil, nil)
+	created := node == nil
+	if created {
+		node = st.allocNode(kindErrorBoundary)
+		c := node.ensureCold()
+		c.boundary = &errorBoundaryCold{}
+		c.buildSub = &nodeSubscriber{
+			tree:   t,
+			nodeID: node.id,
+			state:  computedDirty,
+		}
+	}
+	t.applyNodeCommon(st, node, rc, nil, false, migrated)
+	if created {
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+	}
+	b := node.boundaryCold()
+	b.build = elem.build
+	b.fallback = elem.fallback
+	b.onError = elem.onError
+	resetChanged := !created && (b.hasResetKey != elem.hasResetKey || (elem.hasResetKey && !valuesEqual(b.resetKey, elem.resetKey)))
+	b.resetKey = elem.resetKey
+	b.hasResetKey = elem.hasResetKey
+	if resetChanged && b.failed {
+		b.failed = false
+		b.err = nil
+		if node.cold.buildSub != nil {
+			node.cold.buildSub.state = computedDirty
+		}
+		t.markDirty(node, dirtyReconcile|dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		node.addInhDirtyMask(inhFallback)
+		t.ids.dirty = true
+	}
+	childCx := childCxForNode(rc.cx, node)
+	propMigrated := migrated || rc.parentMigrated
+	if !b.failed {
+		t.rebuildBoundaryBody(st, node, childCx, propMigrated)
+		return node
+	}
+	t.reconcileBoundaryFallback(st, node, childCx, b.err, propMigrated)
+	return node
+}
+
+func (t *treeStore) rebuildBoundaryBody(st *phase1State, n *RenderNode, childCx *Cx, parentMigrated bool) {
+	t.callInBoundary(st, n, childCx, func() {
+		t.rebuildBoundaryBodyInner(st, n, childCx, parentMigrated)
+	})
+}
+
+func (t *treeStore) rebuildBoundaryBodyInner(st *phase1State, n *RenderNode, childCx *Cx, parentMigrated bool) {
+	b := n.boundaryCold()
+	sub := n.cold.buildSub
+	rec := sub.beginRecord()
+	committed := false
+	defer func() {
+		if !committed {
+			sub.abortRecord()
+		}
+	}()
+	bodyCx := *childCx
+	bodyCx.readTarget = rec
+	var el Element
+	if b.build != nil {
+		el = b.build(&bodyCx)
+	}
+	t.replaceSingleChild(st, n, &bodyCx, el, parentMigrated)
+	sub.commitRecord()
+	committed = true
+	n.dirty &^= dirtyReconcile | subDirtyReconcile
+}
+
+func (t *treeStore) boundarySubNeedsRun(st *phase1State, n *RenderNode, b *errorBoundaryCold) (needs bool) {
+	if n.dirty&dirtyReconcile != 0 || n.cold.buildSub == nil {
+		return false
+	}
+	oldChildren := slices.Clone(n.children)
+	claimMark := len(st.claimedOrder)
+	mountMark := len(st.pendingMount)
+	defer func() {
+		if r := recover(); r != nil {
+			t.rollbackBoundarySubtree(st, n, oldChildren, claimMark, mountMark)
+			if isUncatchablePanic(r) {
+				panic(r)
+			}
+			panic(wrapBoundaryDoubleError(b.err, recoveredToError(r)))
+		}
+	}()
+	return n.cold.buildSub.needsRun(t.app)
+}
+
+func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, childCx *Cx, err error, parentMigrated bool) {
+	b := bn.boundaryCold()
+	sub := bn.cold.buildSub
+	oldChildren := slices.Clone(bn.children)
+	claimMark := len(st.claimedOrder)
+	mountMark := len(st.pendingMount)
+	rec := sub.beginRecord()
+	committed := false
+	defer func() {
+		r := recover()
+		if !committed {
+			sub.abortRecord()
+		}
+		if r != nil {
+			t.rollbackBoundarySubtree(st, bn, oldChildren, claimMark, mountMark)
+			if isUncatchablePanic(r) {
+				panic(r)
+			}
+			panic(wrapBoundaryDoubleError(err, recoveredToError(r)))
+		}
+	}()
+	fbCx := *childCx
+	fbCx.readTarget = rec
+	var el Element
+	if b.fallback != nil {
+		el = b.fallback(err, bn.ensureRetryFn(t))
+	}
+	t.replaceSingleChild(st, bn, &fbCx, el, parentMigrated)
+	sub.commitRecord()
+	committed = true
+	bn.dirty &^= dirtyReconcile | subDirtyReconcile
+}
+
+func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx, fn func()) {
+	oldChildren := slices.Clone(bn.children)
+	claimMark := len(st.claimedOrder)
+	mountMark := len(st.pendingMount)
+	prevCascade := st.cascadeDepth
+	var caught any
+	failed := false
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				caught = r
+				failed = true
+			}
+		}()
+		fn()
+	}()
+	if !failed {
+		return
+	}
+	if isUncatchablePanic(caught) {
+		panic(caught)
+	}
+	err := recoveredToError(caught)
+	t.rollbackBoundarySubtree(st, bn, oldChildren, claimMark, mountMark)
+	b := bn.boundaryCold()
+	if b.failed {
+		panic(wrapBoundaryDoubleError(b.err, err))
+	}
+	if st.cascadeDepth >= maxErrorRecoveryRounds {
+		panic(err)
+	}
+	b.failed = true
+	b.err = err
+	if st.onBoundaryError != nil && b.onError != nil {
+		st.onBoundaryError(b.onError, err)
+	}
+	t.markDirty(bn, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+	bn.addInhDirtyMask(inhAll)
+	t.ids.dirty = true
+	if childCx == nil {
+		base := st.baseCx
+		if base == nil {
+			base = t.baseCx()
+		}
+		childCx = t.buildNodeCx(bn, base)
+	}
+	st.cascadeDepth++
+	t.reconcileBoundaryFallback(st, bn, childCx, err, false)
+	st.cascadeDepth = prevCascade
+}
+
+func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, oldChildren []*RenderNode, claimMark, mountMark int) {
+	if mountMark < len(st.pendingMount) {
+		clear(st.pendingMount[mountMark:])
+		st.pendingMount = st.pendingMount[:mountMark]
+	}
+	if claimMark < len(st.claimedOrder) {
+		for i := len(st.claimedOrder) - 1; i >= claimMark; i-- {
+			u := st.claimedOrder[i]
+			if u == nil || u == bn {
+				continue
+			}
+			delete(st.activeNodes, u.id)
+			if gk := u.globalKey(); gk.Valid() {
+				st.seenGlobalKeys[gk] = NodeID(0)
+			}
+			st.queueSubtreeDetach(u)
+		}
+		clear(st.claimedOrder[claimMark:])
+		st.claimedOrder = st.claimedOrder[:claimMark]
+	}
+	for _, old := range oldChildren {
+		t.releaseFailedSubtree(st, old, bn)
+	}
+	bn.children = nil
+}
+
+func (t *treeStore) releaseFailedSubtree(st *phase1State, u, expectedParent *RenderNode) {
+	if u == nil || u.parentPtr != expectedParent {
+		return
+	}
+	for i := range u.children {
+		ch := u.children[i]
+		if ch == nil {
+			continue
+		}
+		if ch.parentPtr != u {
+			u.children[i] = nil
+			continue
+		}
+		t.releaseFailedSubtree(st, ch, u)
+	}
+	delete(st.activeNodes, u.id)
+	st.queueSubtreeDetach(u)
+}
+
+func (n *RenderNode) ensureRetryFn(t *treeStore) func() {
+	b := n.boundaryCold()
+	if b == nil {
+		return nil
+	}
+	if b.retryFn != nil {
+		return b.retryFn
+	}
+	bnID := n.id
+	b.retryFn = func() {
+		checkWriteAllowed(t.app, "ErrorBoundary.retry")
+		bn := t.arena.resolve(bnID)
+		bc := bn.boundaryCold()
+		if bc == nil || !bc.failed {
+			return
+		}
+		bc.failed = false
+		bc.err = nil
+		if bn.cold.buildSub != nil {
+			bn.cold.buildSub.state = computedDirty
+		}
+		t.markDirty(bn, dirtyReconcile|dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		bn.addInhDirtyMask(inhFallback)
+		t.ids.dirty = true
+	}
+	return b.retryFn
 }

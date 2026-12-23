@@ -161,8 +161,13 @@ func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Th
 }
 
 func buildInspectText(tc *textCold) *corebridge.InspectText {
+	content := tc.content
+	if tc.redacted {
+		content = ""
+	}
 	out := &corebridge.InspectText{
-		Content:  tc.content,
+		Content:  content,
+		Redacted: tc.redacted,
 		FontSize: tc.fontSize,
 	}
 	if tc.para != nil {
@@ -429,16 +434,10 @@ func (hc *headlessCore) Close() {
 		return
 	}
 	tree := pipe.tree
-	var unmountSlots, discardSlots []*componentSlot
+	unmountSlots := pipe.lifecycle.unmountSlots
+	discardSlots := pipe.lifecycle.discardSlots
 	collectNode := func(n *RenderNode) {
-		if n.cold == nil || n.cold.comp == nil {
-			return
-		}
-		if n.flags&flagMounted != 0 {
-			unmountSlots = append(unmountSlots, n.cold.comp)
-		} else {
-			discardSlots = append(discardSlots, n.cold.comp)
-		}
+		classifyUnmountSlot(n, &unmountSlots, &discardSlots)
 	}
 
 	// Stage 1: collect the live tree post-order to preserve LIFO unmount order.
@@ -463,6 +462,7 @@ func (hc *headlessCore) Close() {
 	tree.root = 0
 	tree.ids.reset()
 	pipe.lifecycle = lifecycleHub{}
+	pipe.frameRecoveryRounds = 0
 
 	if len(discardSlots) == 0 && len(unmountSlots) == 0 {
 		return

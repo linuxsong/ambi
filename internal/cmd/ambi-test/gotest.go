@@ -438,6 +438,9 @@ func (g *goTester) shouldShardPackage(p *goTestPass, lp listedPackage) bool {
 	if p.shards > 1 || g.slice.active() {
 		return true
 	}
+	if g.replay == nil {
+		return false
+	}
 	_, variant := g.packageVariant(p, lp)
 	return lp.ImportPath == g.replay.Package && variant == g.replay.Variant
 }

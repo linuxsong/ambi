@@ -1085,3 +1085,53 @@ func TestGoTestReplayWithSingleShardRoutesPrecisely(t *testing.T) {
 		t.Fatalf("shards=1 subtest replay rc = %d:\n%s", rc, out)
 	}
 }
+
+func TestShouldShardPackage(t *testing.T) {
+	repo := t.TempDir()
+	lp := listedPackage{ImportPath: "fixture/big", Dir: filepath.Join(repo, "big")}
+	plan := &shardPlan{Package: "fixture/big", Variant: "big"}
+	cases := []struct {
+		name string
+		g    *goTester
+		p    *goTestPass
+		want bool
+	}{
+		{
+			name: "multi_shard",
+			g:    &goTester{repoDir: repo},
+			p:    &goTestPass{shards: 2},
+			want: true,
+		},
+		{
+			name: "slice_active",
+			g:    &goTester{repoDir: repo, slice: shardSlice{index: 1, total: 2}},
+			p:    &goTestPass{shards: 1},
+			want: true,
+		},
+		{
+			name: "single_shard_no_replay",
+			g:    &goTester{repoDir: repo},
+			p:    &goTestPass{shards: 1},
+			want: false,
+		},
+		{
+			name: "replay_match",
+			g:    &goTester{repoDir: repo, replay: plan},
+			p:    &goTestPass{shards: 1},
+			want: true,
+		},
+		{
+			name: "replay_variant_mismatch",
+			g:    &goTester{repoDir: repo, replay: plan},
+			p:    &goTestPass{shards: 1, args: goTestArgs{race: true}},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.g.shouldShardPackage(tc.p, lp); got != tc.want {
+				t.Fatalf("shouldShardPackage() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

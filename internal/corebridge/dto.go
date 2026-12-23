@@ -26,6 +26,73 @@ const (
 	LayoutDirectionRightToLeft uint8 = 2
 )
 
+// PointerPhase encoding values for PointerInput.Phase. Value 0 is invalid.
+const (
+	PointerPhaseMove   uint8 = 1
+	PointerPhaseDown   uint8 = 2
+	PointerPhaseUp     uint8 = 3
+	PointerPhaseEnter  uint8 = 4
+	PointerPhaseLeave  uint8 = 5
+	PointerPhaseCancel uint8 = 6
+)
+
+// PointerType encoding values for PointerInput.Type. Value 0 is invalid.
+const (
+	PointerTypeMouse uint8 = 1
+	PointerTypeTouch uint8 = 2
+	PointerTypePen   uint8 = 3
+)
+
+// PointerButton encoding values for PointerInput.Button.
+const (
+	PointerButtonNone      uint8 = 0
+	PointerButtonPrimary   uint8 = 1
+	PointerButtonSecondary uint8 = 2
+	PointerButtonMiddle    uint8 = 3
+	PointerButtonBack      uint8 = 4
+	PointerButtonForward   uint8 = 5
+)
+
+// PointerButtons bitmask values for PointerInput.Buttons.
+const (
+	PointerButtonsNone      uint8 = 0
+	PointerButtonsPrimary   uint8 = 1 << 0
+	PointerButtonsSecondary uint8 = 1 << 1
+	PointerButtonsMiddle    uint8 = 1 << 2
+	PointerButtonsBack      uint8 = 1 << 3
+	PointerButtonsForward   uint8 = 1 << 4
+)
+
+// Modifier bitmask values for PointerInput.Modifiers.
+const (
+	ModifierNone    uint8 = 0
+	ModifierShift   uint8 = 1 << 0
+	ModifierControl uint8 = 1 << 1
+	ModifierAlt     uint8 = 1 << 2
+	ModifierCommand uint8 = 1 << 3
+)
+
+// PointerInput carries pure-value unified pointer input from dev drivers to core.
+type PointerInput struct {
+	Phase     uint8
+	Type      uint8
+	Primary   bool
+	Button    uint8
+	Buttons   uint8
+	Eraser    bool
+	Modifiers uint8
+	PointerID int
+	Clicks    int
+	PositionX float32
+	PositionY float32
+	Pressure  float32
+	TiltX     float32
+	TiltY     float32
+	Twist     float32
+	ContactW  float32
+	ContactH  float32
+}
+
 // Rect is a pure-value rectangle in logical coordinates.
 type Rect struct {
 	X, Y, Width, Height float32

@@ -171,4 +171,24 @@ func TestPublicAPIContracts(t *testing.T) {
 		core.DragStart|core.DragMove|core.DragEnd|core.DragCancel,
 		core.ContextMenuPointer|core.ContextMenuKeyboard|core.ContextMenuSemantic,
 	)
+
+	// Lock D4462 pointer capture exported signatures.
+	checkD4462 := func(
+		valid func(core.CaptureHandle) bool,
+		capture func(*core.Cx, core.NodeID, core.PointerID, func(*core.Cx)) core.CaptureHandle,
+		release func(*core.Cx, core.CaptureHandle),
+	) {
+		var zero core.CaptureHandle
+		if valid(zero) {
+			t.Fatal("zero CaptureHandle must not be valid")
+		}
+		if capture == nil || release == nil {
+			t.Fatal("capture/release signatures must be non-nil")
+		}
+	}
+	checkD4462(
+		core.CaptureHandle.Valid,
+		(*core.Cx).CapturePointer,
+		(*core.Cx).ReleasePointer,
+	)
 }

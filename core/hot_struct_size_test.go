@@ -167,6 +167,9 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(ContextMenuEvent{}); got != 48 {
 		t.Fatalf("sizeof(ContextMenuEvent) = %d, want 48", got)
 	}
+	if got := unsafe.Sizeof(CaptureHandle{}); got != 32 {
+		t.Fatalf("sizeof(CaptureHandle) = %d, want 32", got)
+	}
 	if typeContainsPointer(reflect.TypeFor[PointerEvent]()) {
 		t.Fatal("PointerEvent must be pointer-free")
 	}
@@ -175,6 +178,9 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	}
 	if typeContainsPointer(reflect.TypeFor[ContextMenuEvent]()) {
 		t.Fatal("ContextMenuEvent must be pointer-free")
+	}
+	if got := typePtrData(reflect.TypeFor[CaptureHandle]()); got != 0 {
+		t.Fatalf("ptrdata(CaptureHandle) = %d, want 0", got)
 	}
 	tree := newTreeStore(NewApp())
 	pipe := newFramePipeline(tree, nil)

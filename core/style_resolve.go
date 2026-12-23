@@ -384,8 +384,10 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	}
 	effDisabled := n.flags&flagOwnDisabled != 0 || ctx.disabled
 	desiredStateFlags := n.flags & (flagHasHover | flagHasFocus | flagHasActive)
-	if effDisabled {
+	if effDisabled || ctx.hidden {
 		desiredStateFlags &^= flagHasHover | flagHasActive
+	}
+	if effDisabled {
 		desiredStateFlags |= flagDisabled
 	}
 
@@ -419,6 +421,18 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	dst := &dyn.resolved
 	*dst = resolvedStyle{}
 	foldNodeCoreAndStates(n, desiredStateFlags, dst)
+	// Strip hover/active only when the underlying non-hover/active state is itself
+	// ownHidden, preserving styles such as .Hover(Hidden(true)) and ensuring
+	// evalNodePaintBindings runs at most once.
+	if desiredStateFlags&(flagHasHover|flagHasActive) != 0 && dst.set[0]&sDisplay != 0 && dst.hidden {
+		baseFlags := desiredStateFlags &^ (flagHasHover | flagHasActive)
+		var baseStyle resolvedStyle
+		foldNodeCoreAndStates(n, baseFlags, &baseStyle)
+		if baseStyle.set[0]&sDisplay != 0 && baseStyle.hidden {
+			desiredStateFlags = baseFlags
+			*dst = baseStyle
+		}
+	}
 
 	if b != nil {
 		p.evalNodePaintBindings(n, dyn, b, ctx.theme, dst, readOnly)

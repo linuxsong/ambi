@@ -61,6 +61,7 @@ type framePipeline struct {
 	lastHeight          float32
 	lastScale           float32
 	verifyOnly          bool
+	producingFrame      bool
 	frameRecoveryRounds uint8
 }
 
@@ -102,9 +103,14 @@ func (p *framePipeline) shouldTrackPhase() bool {
 }
 
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
-	p.checkWritablePhase("runSyncFrame")
 	if p == nil || p.tree == nil {
+		p.checkWritablePhase("runSyncFrame")
 		return
+	}
+	if !p.verifyOnly {
+		checkFrameStartAllowed(p.tree.app, p, "runSyncFrame")
+	} else {
+		p.checkWritablePhase("runSyncFrame")
 	}
 	p.prepareFrameRecoveryState()
 	scale = normalizeScale(scale)
@@ -115,6 +121,15 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 		app.beginBatch()
 		defer func() {
 			app.endBatch(completed)
+		}()
+	}
+	if !p.verifyOnly {
+		p.producingFrame = true
+		defer func() {
+			p.producingFrame = false
+			if p.win != nil {
+				p.win.input.clearPreFrameSnapshots()
+			}
 		}()
 	}
 	var preTree *treeStore
@@ -129,6 +144,9 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 	layoutsBefore := p.counters.Layouts
 	root := p.tree.rootNode()
 	if root == nil || p.tree.rootSub.needsRun(app) || root.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
+		if !p.verifyOnly && p.win != nil {
+			p.win.input.ensurePreFrameSnapshots(p.tree, p.now, false)
+		}
 		baseCx := p.tree.baseCx()
 		baseCx.now = p.now
 		var onErr func(func(error), error)
@@ -165,15 +183,26 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 	if verify {
 		p.lastVerifyErr = p.verifyFrameAgainstOracle(rootEl, width, height, scale, preTree, oracle.tape)
 	}
+	if !p.verifyOnly && p.win != nil {
+		p.win.input.retireOnCommit(root)
+	}
 	if root != nil && p.counters.Layouts != layoutsBefore {
 		commitPrevBounds(root)
 	}
-	if !p.verifyOnly && p.hasPendingLifecycleWork() {
-		baseCx := p.tree.baseCx()
-		baseCx.now = p.now
-		p.commitAndDrain(root, baseCx, false)
-	} else if len(p.tree.arena.pendingFree) > 0 {
+	if len(p.tree.arena.pendingFree) > 0 {
 		p.tree.arena.drainPendingFree(nil)
+	}
+	p.producingFrame = false
+	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
+	l := &p.lifecycle
+	hasDrainWork := len(l.unmountSlots) > 0 || len(l.discardSlots) > 0 || len(l.pendingOnError) > 0 || len(l.pendingMount) > 0 || (canDrainPost && l.hasPostEvents())
+	if !p.verifyOnly && hasDrainWork {
+		var baseCx *Cx
+		if len(l.pendingMount) > 0 {
+			baseCx = p.tree.baseCx()
+			baseCx.now = p.now
+		}
+		p.commitAndDrain(root, baseCx, false)
 	}
 	completed = true
 }

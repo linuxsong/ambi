@@ -54,8 +54,10 @@ func (h *dummyAppHandle) AttachAgentHook(hook AgentHook) (detach func(), err err
 }
 
 type dummyHeadless struct {
-	cfg    HeadlessConfig
-	closed bool
+	cfg      HeadlessConfig
+	closed   bool
+	pointers []PointerInput
+	active   []bool
 }
 
 func (h *dummyHeadless) Close()                                  { h.closed = true }
@@ -69,6 +71,8 @@ func (h *dummyHeadless) EnableManualClock()                      { h.cfg.ManualC
 func (h *dummyHeadless) Inspect(string) (InspectInfo, error)     { return InspectInfo{}, nil }
 func (h *dummyHeadless) InspectPath(string) (InspectInfo, error) { return InspectInfo{}, nil }
 func (h *dummyHeadless) HitTest(float32, float32) (uint64, bool) { return 0, false }
+func (h *dummyHeadless) SendPointer(ev PointerInput)             { h.pointers = append(h.pointers, ev) }
+func (h *dummyHeadless) SetWindowActive(active bool)             { h.active = append(h.active, active) }
 func (h *dummyHeadless) Counters() FrameCounters                 { return FrameCounters{} }
 func (h *dummyHeadless) VerifyIncremental() error                { return nil }
 
@@ -438,6 +442,27 @@ func TestM12DTOAndEncodingConstants(t *testing.T) {
 		Direction:            LayoutDirectionRightToLeft,
 		VerifyIncremental:    false,
 		VerifyIncrementalSet: true,
+	}
+	if PointerPhaseMove != 1 || PointerPhaseDown != 2 || PointerPhaseUp != 3 || PointerPhaseEnter != 4 || PointerPhaseLeave != 5 || PointerPhaseCancel != 6 {
+		t.Fatalf("unexpected PointerPhase constants")
+	}
+	if PointerTypeMouse != 1 || PointerTypeTouch != 2 || PointerTypePen != 3 {
+		t.Fatalf("unexpected PointerType constants: %d %d %d", PointerTypeMouse, PointerTypeTouch, PointerTypePen)
+	}
+	if PointerButtonNone != 0 || PointerButtonPrimary != 1 || PointerButtonSecondary != 2 || PointerButtonMiddle != 3 || PointerButtonBack != 4 || PointerButtonForward != 5 {
+		t.Fatalf("unexpected PointerButton constants")
+	}
+	if PointerButtonsNone != 0 || PointerButtonsPrimary != 1 || PointerButtonsSecondary != 2 || PointerButtonsMiddle != 4 || PointerButtonsBack != 8 || PointerButtonsForward != 16 {
+		t.Fatalf("unexpected PointerButtons constants")
+	}
+	if ModifierNone != 0 || ModifierShift != 1 || ModifierControl != 2 || ModifierAlt != 4 || ModifierCommand != 8 {
+		t.Fatalf("unexpected Modifier constants")
+	}
+	var dh dummyHeadless
+	dh.SendPointer(PointerInput{Phase: PointerPhaseMove, Type: PointerTypeMouse, PositionX: 12, PositionY: 34})
+	dh.SetWindowActive(false)
+	if len(dh.pointers) != 1 || dh.pointers[0].Type != PointerTypeMouse || len(dh.active) != 1 || dh.active[0] {
+		t.Fatalf("unexpected dummyHeadless pointer/active state: %+v %+v", dh.pointers, dh.active)
 	}
 }
 

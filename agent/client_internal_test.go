@@ -200,3 +200,75 @@ func TestIsStdFile(t *testing.T) {
 		t.Fatal("isStdFile mismatch")
 	}
 }
+
+func mustTempFile(t *testing.T, pattern string) *os.File {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), pattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	return f
+}
+
+func TestNewClientStdStreamSnapshot(t *testing.T) {
+	origStdin, origStdout := os.Stdin, os.Stdout
+	restoreStd := func() {
+		os.Stdin = origStdin
+		os.Stdout = origStdout
+	}
+
+	t.Run("std files at construction stay open after redirect", func(t *testing.T) {
+		defer restoreStd()
+		inF := mustTempFile(t, "stdin-*")
+		outF := mustTempFile(t, "stdout-*")
+		otherIn := mustTempFile(t, "other-in-*")
+		otherOut := mustTempFile(t, "other-out-*")
+
+		os.Stdin = inF
+		os.Stdout = outF
+		c := NewClient(inF, outF)
+
+		os.Stdin = otherIn
+		os.Stdout = otherOut
+		if c.closeR != nil || c.closeW != nil {
+			t.Fatalf("closeR/closeW = %v/%v, want nil/nil for std streams", c.closeR, c.closeW)
+		}
+		<-c.done
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if _, err := inF.Stat(); err != nil {
+			t.Fatalf("std reader unexpectedly closed: %v", err)
+		}
+		if _, err := outF.Stat(); err != nil {
+			t.Fatalf("std writer unexpectedly closed: %v", err)
+		}
+		if _, err := outF.WriteString("ok"); err != nil {
+			t.Fatalf("std writer write failed after Close: %v", err)
+		}
+	})
+
+	t.Run("non-std files close even after globals redirect to them", func(t *testing.T) {
+		defer restoreStd()
+		inF := mustTempFile(t, "nonstd-in-*")
+		outF := mustTempFile(t, "nonstd-out-*")
+
+		c := NewClient(inF, outF)
+		os.Stdin = inF
+		os.Stdout = outF
+		if c.closeR != inF || c.closeW != outF {
+			t.Fatalf("closeR/closeW = %v/%v, want %v/%v", c.closeR, c.closeW, inF, outF)
+		}
+		<-c.done
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if _, err := inF.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("non-std reader Stat() = %v, want os.ErrClosed", err)
+		}
+		if _, err := outF.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("non-std writer Stat() = %v, want os.ErrClosed", err)
+		}
+	})
+}

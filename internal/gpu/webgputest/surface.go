@@ -36,9 +36,16 @@ func (d *Device) ConfigureSurface(surface webgpu.Surface, config webgpu.SurfaceC
 	if d.Strict && d.fault != nil {
 		d.violation("ConfigureSurface after fault")
 	}
-	if r := d.idleSurface(surface, "ConfigureSurface"); r != nil {
-		r.configured = true
+	r := d.idleSurface(surface, "ConfigureSurface")
+	if r == nil {
+		return
 	}
+	if d.Strict && (config.Width == 0 || config.Height == 0 || config.Format == webgpu.TextureFormatUndefined || config.Usage&webgpu.TextureUsageRenderAttachment == 0) {
+		d.violation("ConfigureSurface invalid config %+v", config)
+		return
+	}
+	r.configured = true
+	r.surfCfg = config
 }
 
 func (d *Device) UnconfigureSurface(surface webgpu.Surface) {
@@ -62,7 +69,12 @@ func (d *Device) CurrentTexture(surface webgpu.Surface) (webgpu.Texture, webgpu.
 	case step.Status == webgpu.SurfaceStatusOptimal || step.Status == webgpu.SurfaceStatusSuboptimal:
 		texture = webgpu.Texture(d.allocate("Texture"))
 		r.current = texture
-		d.live[uint64(texture)].surface = surface
+		tr := d.live[uint64(texture)]
+		tr.surface = surface
+		tr.texFormat = r.surfCfg.Format
+		tr.texUsage = r.surfCfg.Usage
+		tr.texWidth = r.surfCfg.Width
+		tr.texHeight = r.surfCfg.Height
 	case step.WithTexture:
 		texture = webgpu.Texture(d.allocate("Texture"))
 	}
@@ -79,6 +91,9 @@ func (d *Device) Present(surface webgpu.Surface) webgpu.SurfaceStatus {
 	if d.Strict && (r.current == 0 || r.abandoned || d.fault != nil) {
 		d.violation("Present without a usable acquired texture on surface %d", surface)
 		return webgpu.SurfaceStatusError
+	}
+	if tr := d.live[uint64(r.current)]; tr != nil {
+		tr.texRetired = true
 	}
 	if d.PresentStatus != 0 && d.PresentStatus != webgpu.SurfaceStatusOptimal {
 		d.abandon(surface, r)

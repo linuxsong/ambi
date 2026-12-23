@@ -228,8 +228,25 @@ func (d *Driver) moveTo(x, y float32, hover bool) error {
 	return nil
 }
 
+func validateButton(b Button) error {
+	if b > ButtonMiddle {
+		return fmt.Errorf("%w: button %d", ErrUnsupported, b)
+	}
+	return nil
+}
+
+func validatePhase(phase Phase) error {
+	if phase > PhaseMomentumEnd {
+		return fmt.Errorf("%w: scroll phase %d", ErrUnsupported, phase)
+	}
+	return nil
+}
+
 // Press moves to (x, y) and presses button b.
 func (d *Driver) Press(x, y float32, b Button) error {
+	if err := validateButton(b); err != nil {
+		return err
+	}
 	if err := d.moveTo(x, y, false); err != nil {
 		return err
 	}
@@ -243,6 +260,9 @@ func (d *Driver) Press(x, y float32, b Button) error {
 // Release moves to (x, y) and releases button b. If the move fails while b
 // is held, b is still released where the pointer last was.
 func (d *Driver) Release(x, y float32, b Button) error {
+	if err := validateButton(b); err != nil {
+		return err
+	}
 	err := d.moveTo(x, y, false)
 	if err != nil && !slices.Contains(d.held, b) {
 		return err
@@ -308,6 +328,9 @@ func (d *Driver) Wheel(x, y float32, dx, dy int) error {
 // Scroll sends a precise (touchpad) scroll of dx, dy logical units at
 // (x, y), with the same signs as Wheel. Only macOS supports it.
 func (d *Driver) Scroll(x, y, dx, dy float32, phase Phase) error {
+	if err := validatePhase(phase); err != nil {
+		return err
+	}
 	if err := d.moveTo(x, y, false); err != nil {
 		return err
 	}
@@ -371,17 +394,24 @@ type mapping struct {
 	scale   float64
 }
 
+func isFinite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
 // newMapping maps a logical size onto rectangle r. With inFrame, r is the
 // whole window frame and the content is its bottom part, under the title
 // bar, as wide as the frame.
 func newMapping(r Rect, inFrame bool, width, height float64) (mapping, error) {
-	if width <= 0 || height <= 0 || r.Width <= 0 || r.Height <= 0 {
+	if !isFinite(width) || !isFinite(height) || !isFinite(r.Width) || !isFinite(r.Height) ||
+		!isFinite(r.X) || !isFinite(r.Y) ||
+		width <= 0 || height <= 0 || r.Width <= 0 || r.Height <= 0 {
 		return mapping{}, fmt.Errorf("inputinject: cannot map logical %gx%g onto %+v", width, height, r)
 	}
 	scale := r.Width / width
+	if !isFinite(scale) || scale <= 0 {
+		return mapping{}, fmt.Errorf("inputinject: invalid scale %g for logical %gx%g and %+v", scale, width, height, r)
+	}
 	if inFrame {
 		h := height * scale
-		if h > r.Height+0.5 {
+		if !isFinite(h) || !(h <= r.Height+0.5) {
 			return mapping{}, fmt.Errorf("inputinject: logical %gx%g at scale %g is taller than frame %+v", width, height, scale, r)
 		}
 		r.Y += r.Height - h
@@ -391,7 +421,11 @@ func newMapping(r Rect, inFrame bool, width, height float64) (mapping, error) {
 		// implied scale ranges must overlap. Use the longer axis for
 		// precision, especially for tall windows.
 		scaleY := r.Height / height
-		if math.Abs(r.Width*height-r.Height*width) > (width+height)/2 {
+		if !isFinite(scaleY) || scaleY <= 0 {
+			return mapping{}, fmt.Errorf("inputinject: invalid vertical scale %g for logical %gx%g and %+v", scaleY, width, height, r)
+		}
+		// Negated comparison rejects NaN if multiplying huge finite sizes overflows.
+		if !(math.Abs(r.Width*height-r.Height*width) <= (width+height)/2) {
 			return mapping{}, fmt.Errorf("inputinject: inconsistent client scales %g and %g for logical %gx%g and %+v", scale, scaleY, width, height, r)
 		}
 		if height > width {

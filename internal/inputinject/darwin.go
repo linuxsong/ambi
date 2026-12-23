@@ -382,6 +382,9 @@ func (w *macWindow) move(x, y float64, held []Button, hover bool) error {
 	}
 	kinds := [...]uint32{ButtonLeft: cgLeftDragged, ButtonRight: cgRightDragged, ButtonMiddle: cgOtherDragged}
 	b := held[len(held)-1]
+	if int(b) >= len(kinds) {
+		return fmt.Errorf("%w: button %d", ErrUnsupported, b)
+	}
 	return w.postPointer(w.mouseEvent(kinds[b], x, y, b), x, y)
 }
 
@@ -428,6 +431,9 @@ func (c *macClicks) state(at cgPoint, b Button, down bool, now time.Time, interv
 }
 
 func (w *macWindow) button(x, y float64, b Button, down bool) error {
+	if err := validateButton(b); err != nil {
+		return err
+	}
 	if err := w.pointer(); err != nil {
 		return err
 	}
@@ -473,6 +479,9 @@ func (w *macWindow) scrollPixels(dx, dy float64, phase Phase) (int32, int32) {
 }
 
 func (w *macWindow) scroll(x, y, dx, dy float64, phase Phase) error {
+	if err := validatePhase(phase); err != nil {
+		return err
+	}
 	if err := w.pointer(); err != nil {
 		return err
 	}

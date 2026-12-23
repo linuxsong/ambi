@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"flag"
@@ -10,6 +11,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -44,7 +46,7 @@ type memSample struct {
 	at     time.Duration
 	err    string
 
-	// Bytes. footprint is phys_footprint on macOS and Rss on Linux; peak
+	// Bytes. footprint is phys_footprint on macOS and Rss + Swap on Linux; peak
 	// is phys_footprint_peak on macOS, 0 on Linux.
 	footprint, peak float64
 	categories      map[string]memCategory
@@ -117,17 +119,23 @@ func runMemory(args []string) error {
 	}
 	env := environment(o.root)
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	built := map[string]bool{}
 	for _, t := range targets {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if built[t.name] {
 			continue
 		}
 		built[t.name] = true
 		fmt.Fprintf(os.Stderr, "build %s\n", t.name)
-		if _, err := command("go", "build", "-o", binaryPath(o, t, buildDefault), "./examples/"+t.name); err != nil {
+		if _, err := commandContext(ctx, "go", "build", "-o", binaryPath(o, t, buildDefault), "./examples/"+t.name); err != nil {
 			return err
 		}
-		if _, err := command("go", "build", "-tags", "ambi_metrics", "-o", binaryPath(o, t, buildMetrics), "./examples/"+t.name); err != nil {
+		if _, err := commandContext(ctx, "go", "build", "-tags", "ambi_metrics", "-o", binaryPath(o, t, buildMetrics), "./examples/"+t.name); err != nil {
 			return err
 		}
 	}
@@ -137,13 +145,18 @@ func runMemory(args []string) error {
 	for run := 1; run <= o.n; run++ {
 		for _, t := range targets {
 			for _, b := range []string{buildDefault, buildMetrics} {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				loads = append(loads, fmt.Sprintf("run %d %s %s: %s", run, t.label, b, busiestProcesses()))
-				got := measureProcess(o, t, b, run)
+				got := measureProcess(ctx, o, t, b, run)
 				samples = append(samples, got...)
 				for _, s := range got {
 					fmt.Fprintf(os.Stderr, "run %d %s %s %s: footprint %s live %s %s\n", run, t.label, b, s.at, formatMiB(s.footprint), formatMiB(s.live), s.err)
 				}
-				time.Sleep(5 * time.Second)
+				if err := sleepContext(ctx, 5*time.Second); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -177,17 +190,78 @@ func parseTarget(label string) memTarget {
 	return t
 }
 
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func binaryPath(o memOptions, t memTarget, build string) string {
 	p := filepath.Join(o.out, "bin", t.name)
 	if build == buildMetrics {
 		p += "-metrics"
 	}
-	return p
+	return p + binarySuffix(runtime.GOOS)
+}
+
+func terminateProcess(proc *os.Process, done <-chan struct{}, grace time.Duration) {
+	select {
+	case <-done:
+		return
+	default:
+	}
+	if grace > 0 {
+		if err := proc.Signal(syscall.SIGTERM); err != nil {
+			_ = proc.Kill()
+			<-done
+			return
+		}
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return
+		case <-timer.C:
+		}
+	}
+	_ = proc.Kill()
+	<-done
+}
+
+func waitForSample(ctx context.Context, done <-chan struct{}, watch *time.Ticker, due time.Time, logPath string) (exited bool, startupErr string, canceled bool) {
+	timer := time.NewTimer(time.Until(due))
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false, "", true
+		case <-done:
+			return true, startupFailure(logPath), false
+		case <-watch.C:
+			if msg := startupFailure(logPath); msg != "" {
+				return false, msg, false
+			}
+		case <-timer.C:
+			return false, "", false
+		}
+	}
 }
 
 // measureProcess starts a build of a target, samples it at each -at time
 // and stops it.
-func measureProcess(o memOptions, t memTarget, build string, run int) []*memSample {
+func measureProcess(ctx context.Context, o memOptions, t memTarget, build string, run int) []*memSample {
+	cmd := exec.CommandContext(ctx, binaryPath(o, t, build), t.args...)
+	// Let terminateProcess handle graceful SIGTERM and timed Kill escalation.
+	cmd.Cancel = func() error { return nil }
+	return measureProcessCmd(ctx, o, t, build, run, cmd, 15*time.Second)
+}
+
+func measureProcessCmd(ctx context.Context, o memOptions, t memTarget, build string, run int, cmd *exec.Cmd, grace time.Duration) []*memSample {
 	var samples []*memSample
 	for _, at := range o.at {
 		samples = append(samples, &memSample{run: run, target: t.label, build: build, at: at})
@@ -204,7 +278,6 @@ func measureProcess(o memOptions, t memTarget, build string, run int) []*memSamp
 		return fail(0, err.Error())
 	}
 	defer logFile.Close()
-	cmd := exec.Command(binaryPath(o, t, build), t.args...)
 	cmd.Dir = o.root
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	var environ []string
@@ -226,36 +299,36 @@ func measureProcess(o memOptions, t memTarget, build string, run int) []*memSamp
 		return fail(0, err.Error())
 	}
 	pid := cmd.Process.Pid
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
-	kill := func() {
-		cmd.Process.Kill()
-		<-exited
-	}
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+	}()
+	defer terminateProcess(cmd.Process, done, grace)
 	watch := time.NewTicker(250 * time.Millisecond)
 	defer watch.Stop()
 	for i, s := range samples {
-		due := time.After(time.Until(start.Add(s.at)))
-	wait:
-		for {
-			select {
-			case err := <-exited:
-				if msg := startupFailure(logFile.Name()); msg != "" {
-					return fail(0, msg)
-				}
-				return fail(i, fmt.Sprintf("exited after %s: %v", time.Since(start).Round(time.Second), err))
-			case <-watch.C:
-				if msg := startupFailure(logFile.Name()); msg != "" {
-					kill()
-					return fail(0, msg)
-				}
-			case <-due:
-				break wait
+		exited, msg, canceled := waitForSample(ctx, done, watch, start.Add(s.at), logFile.Name())
+		if canceled {
+			return fail(i, ctx.Err().Error())
+		}
+		if exited {
+			if msg != "" {
+				return fail(0, msg)
 			}
+			return fail(i, fmt.Sprintf("exited after %s: %v", time.Since(start).Round(time.Second), waitErr))
+		}
+		if msg != "" {
+			terminateProcess(cmd.Process, done, 0)
+			return fail(0, msg)
 		}
 		s.load1 = load1()
-		if err := sampleFootprint(s, pid); err != nil {
+		if err := sampleFootprint(ctx, s, pid); err != nil {
 			s.err = err.Error()
+			if ctx.Err() != nil {
+				return fail(i, ctx.Err().Error())
+			}
 		}
 		if build == buildMetrics {
 			if err := sampleMetricsCSV(s, profileDir, pid); err != nil && s.err == "" {
@@ -264,14 +337,8 @@ func measureProcess(o memOptions, t memTarget, build string, run int) []*memSamp
 		}
 	}
 	if msg := startupFailure(logFile.Name()); msg != "" {
-		kill()
+		terminateProcess(cmd.Process, done, 0)
 		return fail(0, msg)
-	}
-	cmd.Process.Signal(syscall.SIGTERM)
-	select {
-	case <-exited:
-	case <-time.After(15 * time.Second):
-		kill()
 	}
 	return samples
 }
@@ -305,7 +372,7 @@ const (
 	gpuErrorDialogEnv = "AMBI_GPU_ERROR_DIALOG"
 )
 
-func sampleFootprint(s *memSample, pid int) error {
+func sampleFootprint(ctx context.Context, s *memSample, pid int) error {
 	switch runtime.GOOS {
 	case "darwin":
 		f, err := os.CreateTemp("", "perf-survey-footprint-*.json")
@@ -315,7 +382,7 @@ func sampleFootprint(s *memSample, pid int) error {
 		path := f.Name()
 		f.Close()
 		defer os.Remove(path)
-		if _, err := command("footprint", "-j", path, "-p", strconv.Itoa(pid)); err != nil {
+		if _, err := commandContext(ctx, "footprint", "-j", path, "-p", strconv.Itoa(pid)); err != nil {
 			return fmt.Errorf("footprint: %v", firstLine(err.Error()))
 		}
 		data, err := os.ReadFile(path)
@@ -389,7 +456,7 @@ func parseSmapsRollup(s *memSample, data []byte) error {
 	if !ok {
 		return fmt.Errorf("smaps_rollup: no Rss")
 	}
-	s.footprint = rss.bytes
+	s.footprint = rss.bytes + s.categories["Swap"].bytes
 	return nil
 }
 
@@ -458,7 +525,7 @@ func parseMetricsCSV(s *memSample, data []byte) error {
 		}
 	}
 	s.sinceGC = since
-	s.nonGo = s.footprint - s.goHeld
+	s.nonGo = max(0, s.footprint-s.goHeld)
 	s.hasMetrics = true
 	return nil
 }
@@ -556,10 +623,10 @@ func writeMemorySummary(w *bytes.Buffer, o memOptions, env []string, targets []m
 	}
 	primary := "phys_footprint (footprint -j)"
 	if runtime.GOOS == "linux" {
-		primary = "Rss (/proc/<pid>/smaps_rollup)"
+		primary = "Rss + Swap (/proc/<pid>/smaps_rollup)"
 	}
 	fmt.Fprintf(w, "- footprint: %s; %d runs of each target and build, one process at a time\n", primary, o.n)
-	fmt.Fprintf(w, "\nMiB. With more than one run, the median and the range. Go held is /memory/classes/total less heap/released; non-Go is the footprint less Go held.\n\n")
+	fmt.Fprintf(w, "\nMiB. With more than one run, the median and the range. Go held is /memory/classes/total less heap/released; non-Go is max(0, footprint - Go held), a lower bound when footprint excludes swapped or unmapped memory.\n\n")
 	fmt.Fprintf(w, "| target | build | at | footprint | peak | live heap | Go held | non-Go | heap goal | since GC | load1 |\n")
 	fmt.Fprintf(w, "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n")
 	type key struct {

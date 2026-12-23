@@ -31,15 +31,39 @@ type resource struct {
 	surface               webgpu.Surface // source of an acquired texture
 	current               webgpu.Texture // outstanding acquired image
 	configured, abandoned bool
-	bglKnown              bool
-	bglCount              uint32
-	bglEntries            [4]webgpu.BindGroupLayoutEntry
-	bindGroupLayout       webgpu.BindGroupLayout
-	layoutCount           uint32
-	layouts               [2]webgpu.BindGroupLayout
-	pipelineLayout        webgpu.PipelineLayout
-	boundPipeline         webgpu.RenderPipeline
-	boundGroups           [2]webgpu.BindGroup
+	surfCfg               webgpu.SurfaceConfiguration
+
+	texFormat  webgpu.TextureFormat
+	texUsage   webgpu.TextureUsage
+	texWidth   uint32
+	texHeight  uint32
+	texRetired bool
+	viewTexRes *resource
+
+	encFinished   bool
+	encActivePass webgpu.RenderPassEncoder
+	cmdSubmitted  bool
+
+	passEncoder    webgpu.CommandEncoder
+	passColorFmt   webgpu.TextureFormat
+	passWidth      uint32
+	passHeight     uint32
+	passVertexBuf  webgpu.Buffer
+	passVertexSize uint64
+
+	pipeColorFormat webgpu.TextureFormat
+	pipeArrayStride uint64
+	pipeNeedsVertex bool
+
+	bglKnown        bool
+	bglCount        uint32
+	bglEntries      [4]webgpu.BindGroupLayoutEntry
+	bindGroupLayout webgpu.BindGroupLayout
+	layoutCount     uint32
+	layouts         [2]webgpu.BindGroupLayout
+	pipelineLayout  webgpu.PipelineLayout
+	boundPipeline   webgpu.RenderPipeline
+	boundGroups     [2]webgpu.BindGroup
 }
 
 // Acquisition scripts CurrentTexture. Optimal and suboptimal always return a
@@ -177,6 +201,10 @@ func (d *Device) require(handle uint64, kind string) *resource {
 		return nil
 	}
 	return r
+}
+
+func (d *Device) isViewRetired(v *resource) bool {
+	return v.texRetired || (v.viewTexRes != nil && v.viewTexRes.texRetired)
 }
 
 func (d *Device) release(handle uint64, kind string) {

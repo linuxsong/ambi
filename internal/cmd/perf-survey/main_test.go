@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"math"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParsePprofTop(t *testing.T) {
@@ -231,6 +234,145 @@ func TestParseMetricsCSV(t *testing.T) {
 	}
 	if s.metricsAt != 3 || s.live != 12 || s.goHeld != 110 || s.nonGo != 40 || s.gcCycles != 4 || math.Abs(s.sinceGC-1) > 1e-9 {
 		t.Errorf("sample = %+v", s)
+	}
+	clamped := memSample{footprint: 80}
+	if err := parseMetricsCSV(&clamped, []byte(csv)); err != nil {
+		t.Fatal(err)
+	}
+	if clamped.nonGo != 0 {
+		t.Errorf("nonGo = %v, want 0 when goHeld exceeds footprint", clamped.nonGo)
+	}
+}
+
+func TestCrossOSPprofAndPathHelpers(t *testing.T) {
+	if got := binarySuffix("windows"); got != ".exe" {
+		t.Fatalf("binarySuffix(windows) = %q, want .exe", got)
+	}
+	if got := binarySuffix("linux"); got != "" {
+		t.Fatalf("binarySuffix(linux) = %q, want empty", got)
+	}
+	if got := normalizePath(`\\srv\share\ambi\ui\..\ui\build.go`); got != "//srv/share/ambi/ui/build.go" {
+		t.Fatalf("normalizePath UNC = %q", got)
+	}
+	cases := []struct {
+		name string
+		root string
+		row  string
+		want pprofRow
+	}{
+		{
+			name: "posix root with spaces",
+			root: "/Users/dev/My Repo/ambi",
+			row:  `pkg.Fn[go.shape.struct { a int }] /Users/dev/My Repo/ambi/ui/build.go (inline)`,
+			want: pprofRow{16, "pkg.Fn[go.shape.struct { a int }]", "ui/build.go"},
+		},
+		{
+			name: "windows drive case-insensitive backslash",
+			root: `C:\Work\Ambi`,
+			row:  `pkg.Fn c:\work\ambi\internal\gpu\batch.go`,
+			want: pprofRow{16, "pkg.Fn", "internal/gpu/batch.go"},
+		},
+		{
+			name: "windows root with spaces",
+			root: `D:\My Repos\ambi`,
+			row:  `pkg.Fn D:\My Repos\ambi\ui\layout.go`,
+			want: pprofRow{16, "pkg.Fn", "ui/layout.go"},
+		},
+		{
+			name: "fallback windows drive outside root",
+			root: `C:\Other`,
+			row:  `pkg.Fn D:\External\lib.go`,
+			want: pprofRow{16, "pkg.Fn", "D:/External/lib.go"},
+		},
+		{
+			name: "fallback UNC outside root",
+			root: "/src/ambi",
+			row:  `pkg.Fn \\server\share\pkg\a.go`,
+			want: pprofRow{16, "pkg.Fn", "//server/share/pkg/a.go"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := "Showing nodes accounting for 16B, 100% of 16B total\n      flat  flat%   sum%        cum   cum%\n       16B 100% 100% 16B 100%  " + tc.row + "\n"
+			top, err := parsePprofTop(out, tc.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(top.rows) != 1 || top.rows[0] != tc.want {
+				t.Fatalf("got %+v, want %+v", top.rows, tc.want)
+			}
+		})
+	}
+	// Symlink root fallback (skip only if OS rejects symlinks).
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	linkDir := filepath.Join(dir, "link")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realDir, linkDir); err == nil {
+		resolved, err := filepath.EvalSymlinks(linkDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := "Showing nodes accounting for 16B, 100% of 16B total\n      flat  flat%   sum%        cum   cum%\n       16B 100% 100% 16B 100%  pkg.Fn " + filepath.Join(resolved, "ui", "a.go") + "\n"
+		top, err := parsePprofTop(out, linkDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(top.rows) != 1 || top.rows[0].file != "ui/a.go" {
+			t.Fatalf("symlink root got %+v, want ui/a.go", top.rows)
+		}
+	}
+}
+
+func TestSlugCollisionResistanceAndLengthCap(t *testing.T) {
+	if slug("a/b") == slug("a_b") {
+		t.Fatal("a/b collided with a_b")
+	}
+	if slug("x=1") == slug("x:1") {
+		t.Fatal("x=1 collided with x:1")
+	}
+	if slug("CaseA") == slug("casea") {
+		t.Fatal("case variants collided")
+	}
+	if slug("a.b", "c") == slug("a", "b.c") {
+		t.Fatal("segment boundary collided")
+	}
+	d1, d2 := slug("pkg", "BenchmarkFoo"), slug("pkg", "BenchmarkFoo")
+	if d1 != d2 {
+		t.Fatal("slug is not deterministic")
+	}
+	longA := strings.Repeat("x", 150) + "A"
+	longB := strings.Repeat("x", 150) + "B"
+	sa, sb := slug(longA), slug(longB)
+	if sa == sb {
+		t.Fatal("long names with same prefix collided")
+	}
+	if len(sa) > 96+1+16 || len(sb) > 96+1+16 {
+		t.Fatalf("slug exceeded max length: %d, %d", len(sa), len(sb))
+	}
+}
+
+func TestParseSmapsRollupIncludesSwapAndSummaryText(t *testing.T) {
+	var s memSample
+	err := parseSmapsRollup(&s, []byte("Rss: 2048 kB\nPss: 1024 kB\nSwap: 512 kB\nPrivate_Dirty: 256 kB\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.footprint != (2048+512)*1024 {
+		t.Fatalf("footprint = %v, want %d", s.footprint, (2048+512)*1024)
+	}
+	if s.categories["Rss"].bytes != 2048*1024 || s.categories["Swap"].bytes != 512*1024 || s.categories["Private_Dirty"].bytes != 256*1024 {
+		t.Fatalf("categories missing expected fields: %+v", s.categories)
+	}
+	var buf bytes.Buffer
+	writeMemorySummary(&buf, memOptions{at: []time.Duration{time.Second}, n: 1}, nil, nil, nil, nil)
+	if !strings.Contains(buf.String(), "lower bound") {
+		t.Fatalf("summary lacks lower bound wording:\n%s", buf.String())
+	}
+	if runtime.GOOS == "linux" && !strings.Contains(buf.String(), "Rss + Swap (/proc/<pid>/smaps_rollup)") {
+		t.Fatalf("linux summary lacks Rss + Swap label:\n%s", buf.String())
 	}
 }
 

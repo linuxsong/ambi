@@ -3,6 +3,7 @@ package inputinject
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 )
@@ -81,6 +82,12 @@ func TestMappingErrors(t *testing.T) {
 		{"stale height", Rect{0, 0, 1200, 750}, false, 800, 600},
 		{"stale width", Rect{0, 0, 1198, 900}, false, 800, 600},
 		{"content taller than the frame", Rect{0, 0, 800, 500}, true, 800, 600},
+		{"NaN width", Rect{0, 0, math.NaN(), 600}, false, 800, 600},
+		{"Inf origin", Rect{math.Inf(1), 0, 800, 600}, false, 800, 600},
+		{"huge finite overflow NaN", Rect{0, 0, 1e200, 1e200}, false, 1e200, 1e200},
+		{"infinite scale", Rect{0, 0, 1e308, 1e308}, true, 1e-308, 1},
+		{"infinite scaleY", Rect{0, 0, 1, 1e308}, false, 1, 1e-308},
+		{"infinite frame content height", Rect{0, 0, 1e308, 1e308}, true, 1, 1e308},
 	} {
 		if _, err := newMapping(tc.r, tc.inFrame, tc.width, tc.height); err == nil {
 			t.Errorf("%s: no error", tc.name)
@@ -341,5 +348,35 @@ func TestButtonReleaseRetryAndClose(t *testing.T) {
 		if !b.closed || len(d.held) != 0 || !slices.Equal(b.buttons, want) {
 			t.Fatalf("after %d failures: closed %t, held %v, events %q", failures, b.closed, d.held, b.buttons)
 		}
+	}
+}
+
+type trackingMoveBackend struct {
+	nopBackend
+	moves int
+}
+
+func (b *trackingMoveBackend) move(float64, float64, []Button, bool) error {
+	b.moves++
+	return nil
+}
+
+func TestDriverRejectsInvalidButtonAndPhaseBeforeMove(t *testing.T) {
+	b := &trackingMoveBackend{}
+	d := &Driver{b: b}
+	if err := d.Locate(800, 600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Press(10, 20, ButtonMiddle+1); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("Press invalid button err = %v, want ErrUnsupported", err)
+	}
+	if err := d.Release(10, 20, ButtonMiddle+1); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("Release invalid button err = %v, want ErrUnsupported", err)
+	}
+	if err := d.Scroll(10, 20, 0, 1, PhaseMomentumEnd+1); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("Scroll invalid phase err = %v, want ErrUnsupported", err)
+	}
+	if b.moves != 0 {
+		t.Fatalf("invalid input moved pointer %d times", b.moves)
 	}
 }

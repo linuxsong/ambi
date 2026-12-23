@@ -175,22 +175,38 @@ func MouseInput(flags uint32, data int32) Input {
 	return r
 }
 
-// MoveInput is an absolute move to screen pixel (x, y) of the virtual
-// screen. Absolute coordinates are 0..65535 across the virtual screen; a
-// coordinate maps to pixel floor(c*size/65536), so it rounds up.
-func MoveInput(x, y int32) Input {
+func moveInputFor(x, y, x0, y0, cx, cy int32) (Input, error) {
+	if cx <= 0 || cy <= 0 {
+		return Input{}, fmt.Errorf("%w: invalid virtual screen size %dx%d", ErrUnsupported, cx, cy)
+	}
 	norm := func(v, origin, size int32) int32 {
 		return int32((int64(v-origin)*65536 + int64(size) - 1) / int64(size))
 	}
+	return Input{
+		kind: inputMouse,
+		data: mouseInput{
+			dx:    norm(x, x0, cx),
+			dy:    norm(y, y0, cy),
+			flags: MouseMove | MouseAbsolute | MouseVirtualDesk,
+		},
+	}, nil
+}
+
+func virtualScreenMoveInput(x, y int32) (Input, error) {
 	metric := func(i uintptr) int32 { return int32(call(procGetSystemMetrics, i)) }
-	x0, y0 := metric(smXVirtualScreen), metric(smYVirtualScreen)
-	cx, cy := metric(smCXVirtualScreen), metric(smCYVirtualScreen)
-	r := Input{kind: inputMouse}
-	r.data = mouseInput{
-		dx: norm(x, x0, cx), dy: norm(y, y0, cy),
-		flags: MouseMove | MouseAbsolute | MouseVirtualDesk,
+	return moveInputFor(x, y, metric(smXVirtualScreen), metric(smYVirtualScreen), metric(smCXVirtualScreen), metric(smCYVirtualScreen))
+}
+
+// MoveInput is an absolute move to screen pixel (x, y) of the virtual
+// screen. Absolute coordinates are 0..65535 across the virtual screen; a
+// coordinate maps to pixel floor(c*size/65536), so it rounds up.
+// If the virtual screen metrics are invalid, it returns a zero Input.
+func MoveInput(x, y int32) Input {
+	in, err := virtualScreenMoveInput(x, y)
+	if err != nil {
+		return Input{}
 	}
-	return r
+	return in
 }
 
 // Send injects the records in one SendInput call, so no other input comes
@@ -254,13 +270,16 @@ func sendInput(in []Input) (int, error) {
 // pointer acceleration or rounding misses the pixel, it puts the pointer
 // in place with SetCursorPos and reports the miss.
 func MoveTo(x, y int32) (missed bool, err error) {
-	if err := Send(MoveInput(x, y)); err != nil {
+	in, err := virtualScreenMoveInput(x, y)
+	if err != nil {
+		return false, err
+	}
+	if err := Send(in); err != nil {
 		return false, err
 	}
 	var got struct{ x, y int32 }
 	for range 20 {
-		call(procGetCursorPos, uintptr(unsafe.Pointer(&got)))
-		if got.x == x && got.y == y {
+		if call(procGetCursorPos, uintptr(unsafe.Pointer(&got))) != 0 && got.x == x && got.y == y {
 			return false, nil
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -423,12 +442,17 @@ func (w *winWindow) move(x, y float64, _ []Button, _ bool) error {
 	return err
 }
 
+var winButtonFlags = [...][2]uint32{
+	ButtonLeft:   {MouseLeftDown, MouseLeftUp},
+	ButtonRight:  {MouseRightDown, MouseRightUp},
+	ButtonMiddle: {MouseMiddleDown, MouseMiddleUp},
+}
+
 func (w *winWindow) button(_, _ float64, b Button, down bool) error {
-	flags := [...][2]uint32{
-		ButtonLeft:   {MouseLeftDown, MouseLeftUp},
-		ButtonRight:  {MouseRightDown, MouseRightUp},
-		ButtonMiddle: {MouseMiddleDown, MouseMiddleUp},
-	}[b]
+	if err := validateButton(b); err != nil {
+		return err
+	}
+	flags := winButtonFlags[b]
 	if down {
 		return Send(MouseInput(flags[0], 0))
 	}

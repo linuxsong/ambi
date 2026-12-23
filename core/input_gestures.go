@@ -382,12 +382,9 @@ func (r *inputRouter) invokeDrag(
 	}
 	if valid {
 		ev.TargetSize = Size{Width: bounds.Width, Height: bounds.Height}
-		if phase == DragStart {
-			ev.LocalPosition = localStart
-		} else {
-			ev.LocalPosition = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
-		}
-	} else if phase == DragStart {
+		ev.LocalPosition = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
+	}
+	if phase == DragStart {
 		ev.LocalPosition = localStart
 	}
 	fn := n.cold.interact.onDrag

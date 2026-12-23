@@ -293,8 +293,33 @@ func TestOnDragCaptureCoexistenceAndPendingSuppression(t *testing.T) {
 		if !slices.Equal(leaveLog, []string{"cancel", "dragCancel", "onLost", "leave"}) {
 			t.Fatalf("deactivate order = %v, want [cancel dragCancel onLost leave]", leaveLog)
 		}
+
+		// Duplicate Down(Primary) inside handleCapturedDown cancels coexisting dragActive without releasing capture.
+		log = nil
+		win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+		win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 30, Y: 20}})
+		if !capHandle.Valid() || dragNode.flags&flagHasActive == 0 || capNode.flags&flagHasActive == 0 {
+			t.Fatalf("before captured duplicate Down: capValid=%v dragActive=%v capActive=%v", capHandle.Valid(), dragNode.flags&flagHasActive != 0, capNode.flags&flagHasActive != 0)
+		}
+		log = nil
+		win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+		if !slices.Equal(log, []string{"dragCancel"}) {
+			t.Fatalf("captured duplicate Down(Primary) log = %v, want [dragCancel]", log)
+		}
+		if dragNode.flags&flagHasActive != 0 || capNode.flags&flagHasActive == 0 {
+			t.Fatalf("after captured duplicate Down(Primary): dragActive=%v capActive=%v, want false/true", dragNode.flags&flagHasActive != 0, capNode.flags&flagHasActive != 0)
+		}
+		log = nil
+		win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 45, Y: 20}})
+		if slices.Contains(log, "dragMove") {
+			t.Fatalf("old drag emitted DragMove after captured duplicate Down: %v", log)
+		}
+		win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 45, Y: 20}})
+
 		hc.Frame()
 		assertOracleClean(t, hc)
+		hc2.Frame()
+		assertOracleClean(t, hc2)
 	})
 
 	t.Run("secondary_capture_clears_pending_drag_and_non_owning_up_ends_drag", func(t *testing.T) {
@@ -315,7 +340,7 @@ func TestOnDragCaptureCoexistenceAndPendingSuppression(t *testing.T) {
 			})
 		hc := newPointerTestHeadless(t, root, 200, 100)
 		win = hc.win
-		// Disable default context-menu takeover so Secondary Down reaches OnPointer and creates capture cleanly.
+		// Use contextMenuOnUp solely to avoid contextMenuOnDown takeover interfering with verifying that secondary capture clears dragPending.
 		win.input.contextMenuPolicy = contextMenuOnUp
 
 		// Primary dragPending, then Secondary acquires capture, drags 100px, releases capture, micro-moves 1px: 0 DragStart.
@@ -515,7 +540,7 @@ func TestOnDragRetireMutationsAndOfflineSnapshot(t *testing.T) {
 
 func TestOnDragReentryAndPanicWakeSafety(t *testing.T) {
 	t.Run("dragStart_reentry_blocks_same_tick_move_and_dragEnd_close_no_cancel", func(t *testing.T) {
-		for _, action := range []string{"hide", "frame"} {
+		for _, action := range []string{"hide", "frame", "deactivate", "close"} {
 			var log []DragPhase
 			show := NewState(true)
 			var hc *headlessCore
@@ -526,21 +551,51 @@ func TestOnDragReentryAndPanicWakeSafety(t *testing.T) {
 				return Div().Style(NewStyle().Width(100).Height(60).Build()).OnDrag(func(_ *Cx, ev DragEvent) {
 					log = append(log, ev.Phase)
 					if ev.Phase == DragStart {
-						if action == "hide" {
+						switch action {
+						case "hide":
 							hc.win.hide()
-						} else {
+						case "frame":
 							show.Set(false)
 							hc.Frame()
+						case "deactivate":
+							hc.win.setActive(false)
+						case "close":
+							hc.Close()
 						}
 					}
 				})
 			}), 100, 60)
 			hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
 			hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 25, Y: 10}})
-			if !slices.Equal(log, []DragPhase{DragStart, DragCancel}) {
-				t.Fatalf("%s DragStart reentry log = %v, want [dragStart dragCancel]", action, log)
+			want := []DragPhase{DragStart, DragCancel}
+			if action == "close" {
+				want = []DragPhase{DragStart}
+			}
+			if !slices.Equal(log, want) {
+				t.Fatalf("%s DragStart reentry log = %v, want %v", action, log, want)
 			}
 		}
+
+		// CapturePointer + ReleasePointer inside DragMove keeps dragActive alive.
+		var capInMove CaptureHandle
+		var moveLog []DragPhase
+		moveRef := NewRef()
+		var hcMove *headlessCore
+		hcMove = newPointerTestHeadless(t, Div().Ref(moveRef).Style(NewStyle().Width(100).Height(60).Build()).OnDrag(func(cx *Cx, ev DragEvent) {
+			moveLog = append(moveLog, ev.Phase)
+			if ev.Phase == DragMove && !capInMove.Valid() {
+				capInMove = cx.CapturePointer(moveRef.NodeID(), ev.PointerID, nil)
+				hcMove.win.releasePointer(capInMove)
+			}
+		}), 100, 60)
+		hcMove.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
+		hcMove.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 20, Y: 10}})
+		hcMove.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 30, Y: 10}})
+		hcMove.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 35, Y: 10}})
+		if !capInMove.Valid() || !slices.Equal(moveLog, []DragPhase{DragStart, DragMove, DragMove, DragEnd}) {
+			t.Fatalf("DragMove capture+release: capValid=%v log=%v", capInMove.Valid(), moveLog)
+		}
+		assertOracleClean(t, hcMove)
 
 		// DragEnd Consume-Before-Notify: hide/close inside DragEnd emits zero duplicate DragCancel.
 		for _, mode := range []string{"hide", "close"} {
@@ -565,8 +620,100 @@ func TestOnDragReentryAndPanicWakeSafety(t *testing.T) {
 		}
 	})
 
+	t.Run("full_cancel_and_silent_retire_with_active_drag", func(t *testing.T) {
+		var order []string
+		var cancelMods Modifiers
+		var cancelDelta Point
+		ref := NewRef()
+		root := Div().Ref(ref).Style(NewStyle().Width(100).Height(80).Active(NewStyle().Background(RGB(0x445566)).Build()).Build()).
+			OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				switch ev.Phase {
+				case PointerCancel:
+					order = append(order, "cancel")
+				case PointerLeave:
+					order = append(order, "leave")
+				default:
+				}
+				return false
+			}).
+			OnDrag(func(cx *Cx, ev DragEvent) {
+				if ev.Phase == DragStart {
+					cx.CapturePointer(ref.NodeID(), ev.PointerID, func(*Cx) { order = append(order, "onLost") })
+				}
+				if ev.Phase == DragCancel {
+					order = append(order, "dragCancel")
+					cancelMods = ev.Modifiers
+					cancelDelta = ev.Delta
+				}
+			})
+		hc := newPointerTestHeadless(t, root, 100, 80)
+		node := hc.win.pipeline.tree.arena.resolve(ref.NodeID())
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 25, Y: 10}})
+		order = nil
+		hc.win.sendPointer(PointerEvent{Phase: PointerCancel, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonNone, Modifiers: ModifierShift | ModifierAlt})
+		if !slices.Equal(order, []string{"cancel", "dragCancel", "onLost", "leave"}) {
+			t.Fatalf("full cancel order = %v, want [cancel dragCancel onLost leave]", order)
+		}
+		if cancelMods != (ModifierShift|ModifierAlt) || cancelDelta != (Point{}) || node.flags&flagHasActive != 0 {
+			t.Fatalf("full cancel payload: mods=%v delta=%+v active=%v", cancelMods, cancelDelta, node.flags&flagHasActive != 0)
+		}
+		hc.Frame()
+		assertOracleClean(t, hc)
+
+		// Live-tree silent retirement clears dragActive :active flag with zero callbacks or queued post-events.
+		silentCallbacks := 0
+		silentRef := NewRef()
+		hcSilent := newPointerTestHeadless(t, Div().Ref(silentRef).Style(NewStyle().Width(100).Height(80).Active(NewStyle().Background(RGB(0x556677)).Build()).Build()).
+			OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				if ev.Phase == PointerCancel || ev.Phase == PointerLeave {
+					silentCallbacks++
+				}
+				return false
+			}).
+			OnDrag(func(_ *Cx, ev DragEvent) {
+				if ev.Phase == DragCancel {
+					silentCallbacks++
+				}
+			}), 100, 80)
+		silentNode := hcSilent.win.pipeline.tree.arena.resolve(silentRef.NodeID())
+		hcSilent.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
+		hcSilent.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 25, Y: 10}})
+		if silentNode.flags&flagHasActive == 0 {
+			t.Fatal("expected flagHasActive before retireAll(deliverySilent)")
+		}
+		silentCallbacks = 0
+		hcSilent.win.input.retireAll(deliverySilent)
+		if silentNode.flags&flagDead != 0 || silentNode.flags&flagHasActive != 0 || hcSilent.win.pipeline.lifecycle.hasPostEvents() || len(hcSilent.win.input.pointers) != 0 || silentCallbacks != 0 {
+			t.Fatalf("retireAll(deliverySilent): dead=%v active=%v hasPost=%v ptrs=%d cbs=%d",
+				silentNode.flags&flagDead != 0, silentNode.flags&flagHasActive != 0, hcSilent.win.pipeline.lifecycle.hasPostEvents(), len(hcSilent.win.input.pointers), silentCallbacks)
+		}
+
+		// End-to-end Close() while dragActive emits zero callbacks and clears all pointer sessions.
+		closeCallbacks := 0
+		hcClose := newPointerTestHeadless(t, Div().Style(NewStyle().Width(100).Height(80).Build()).
+			OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				if ev.Phase == PointerCancel || ev.Phase == PointerLeave {
+					closeCallbacks++
+				}
+				return false
+			}).
+			OnDrag(func(_ *Cx, ev DragEvent) {
+				if ev.Phase == DragCancel {
+					closeCallbacks++
+				}
+			}), 100, 80)
+		hcClose.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
+		hcClose.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 25, Y: 10}})
+		closeCallbacks = 0
+		hcClose.Close()
+		if closeCallbacks != 0 || len(hcClose.win.input.pointers) != 0 {
+			t.Fatalf("Close during dragActive: cbs=%d ptrs=%d", closeCallbacks, len(hcClose.win.input.pointers))
+		}
+	})
+
 	t.Run("handleMove_panics_abort_drag_and_wake_next_frame", func(t *testing.T) {
-		for _, site := range []string{"pending_move", "active_noncap_move", "active_cap_move", "active_hover_leave", "drag_start", "drag_move"} {
+		for _, site := range []string{"pending_move", "active_noncap_move", "active_cap_move", "active_hover_leave", "active_hover_enter", "drag_start", "drag_move"} {
 			t.Run(site, func(t *testing.T) {
 				var dragLog []DragPhase
 				wakes := 0
@@ -603,7 +750,13 @@ func TestOnDragReentryAndPanicWakeSafety(t *testing.T) {
 							panic("drag-move-panic")
 						}
 					})
-				boxB := Div().Style(NewStyle().Absolute().Left(110).Top(0).Width(80).Height(80).Build())
+				boxB := Div().Style(NewStyle().Absolute().Left(110).Top(0).Width(80).Height(80).Build()).
+					OnPointer(func(_ *Cx, ev PointerEvent) bool {
+						if panicArmed && site == "active_hover_enter" && ev.Phase == PointerEnter {
+							panic("hover-enter-panic")
+						}
+						return false
+					})
 				hc := newPointerTestHeadless(t, Div(boxA, boxB).Style(NewStyle().Width(200).Height(100).Build()), 200, 100)
 				hc.win.onNeedsFrame = func() { wakes++ }
 				node := hc.win.pipeline.tree.arena.resolve(ref.NodeID())
@@ -615,7 +768,7 @@ func TestOnDragReentryAndPanicWakeSafety(t *testing.T) {
 				wakes = 0
 				panicArmed = true
 				targetPos := Point{X: 40, Y: 20}
-				if site == "active_hover_leave" {
+				if site == "active_hover_leave" || site == "active_hover_enter" {
 					targetPos = Point{X: 120, Y: 20}
 				}
 				var recovered any
@@ -671,17 +824,20 @@ func TestOnDragReentryAndPanicWakeSafety(t *testing.T) {
 			{"cap_hide", PointerMouse, MousePointerID, true, "hide", []string{"up", "dragCancel", "onLost", "leave"}},
 			{"cap_close", PointerMouse, MousePointerID, true, "close", []string{"up"}},
 			{"cap_panic", PointerMouse, MousePointerID, true, "panic", []string{"up", "dragCancel", "onLost"}},
+			{"cap_frame_unmount", PointerMouse, MousePointerID, true, "frame_unmount", []string{"up", "dragCancel", "onLost", "leave"}},
 			{"touch_hide", PointerTouch, 1, false, "hide", []string{"up", "dragCancel", "leave"}},
 			{"touch_close", PointerTouch, 1, false, "close", []string{"up"}},
 			{"touch_panic", PointerTouch, 1, false, "panic", []string{"up", "dragCancel", "leave"}},
+			{"touch_frame_unmount", PointerTouch, 1, false, "frame_unmount", []string{"up", "dragCancel", "leave"}},
 			{"dragEnd_panic_cap", PointerTouch, 2, true, "dragEndPanic", []string{"up", "dragEnd", "onLost", "leave"}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var log []string
 				wakes := 0
+				show := NewState(true)
 				ref := NewRef()
 				var hc *headlessCore
-				hc = newPointerTestHeadless(t, Div().Ref(ref).Style(NewStyle().Width(100).Height(80).Build()).
+				target := Div().Ref(ref).Style(NewStyle().Width(100).Height(80).Build()).
 					OnPointer(func(_ *Cx, ev PointerEvent) bool {
 						switch ev.Phase {
 						case PointerUp:
@@ -691,6 +847,9 @@ func TestOnDragReentryAndPanicWakeSafety(t *testing.T) {
 								hc.win.hide()
 							case "close":
 								hc.Close()
+							case "frame_unmount":
+								show.Set(false)
+								hc.Frame()
 							case "panic":
 								panic("up-panic")
 							}
@@ -704,13 +863,24 @@ func TestOnDragReentryAndPanicWakeSafety(t *testing.T) {
 						if ev.Phase == DragStart && tc.cap {
 							cx.CapturePointer(ref.NodeID(), ev.PointerID, func(*Cx) { log = append(log, "onLost") })
 						}
+						if ev.Phase == DragCancel && tc.action == "frame_unmount" {
+							if hc.win.pipeline.tree.arena.resolve(ref.NodeID()) != nil {
+								t.Fatal("frame_unmount DragCancel expected unmounted target")
+							}
+							if ev.TargetSize != (Size{Width: 100, Height: 80}) {
+								t.Fatalf("frame_unmount offline TargetSize = %+v, want 100x80", ev.TargetSize)
+							}
+						}
 						if ev.Phase == DragEnd || ev.Phase == DragCancel {
 							log = append(log, ev.Phase.String())
 						}
 						if ev.Phase == DragEnd && tc.action == "dragEndPanic" {
 							panic("drag-end-panic")
 						}
-					}), 100, 80)
+					})
+				hc = newPointerTestHeadless(t, Func(func(cx *Cx) Element {
+					return When(show.Get(cx), target)
+				}), 100, 80)
 				hc.win.onNeedsFrame = func() { wakes++ }
 				hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: tc.typ, PointerID: tc.id, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
 				hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: tc.typ, PointerID: tc.id, Position: Point{X: 25, Y: 10}})
@@ -735,10 +905,17 @@ func TestOnDragReentryAndPanicWakeSafety(t *testing.T) {
 				if !slices.Equal(log, tc.want) {
 					t.Fatalf("%s log = %v, want %v", tc.name, log, tc.want)
 				}
+				if tc.action != "close" {
+					assertOracleClean(t, hc)
+				}
 			})
 		}
 	})
 }
+
+type contextMenuWrapComp struct{ child Element }
+
+func (w *contextMenuWrapComp) Build(*Cx) Element { return w.child }
 
 func TestOnContextMenuPoliciesWrappersAndSuppression(t *testing.T) {
 	t.Run("pure_onContextMenu_touch_ignored_wrappers_clip_and_disabled", func(t *testing.T) {
@@ -746,6 +923,19 @@ func TestOnContextMenuPoliciesWrappersAndSuppression(t *testing.T) {
 		var gotEv ContextMenuEvent
 		var captureResult CaptureHandle
 		childRef := NewRef()
+		innerChild := Mount(func(*InitContext) *contextMenuWrapComp {
+			return &contextMenuWrapComp{
+				child: ErrorBoundary(func(*Cx) Element {
+					return Func(func(*Cx) Element {
+						return Div().Ref(childRef).Style(NewStyle().Absolute().Left(10).Top(10).Width(80).Height(60).Build()).
+							OnContextMenu(func(_ *Cx, ev ContextMenuEvent) bool {
+								order = append(order, "self")
+								return false
+							})
+					})
+				}, func(error, func()) Element { return nil }),
+			}
+		})
 		root := Div(
 			Div(
 				OnContextMenu(func(_ *Cx, ev ContextMenuEvent) bool {
@@ -756,13 +946,7 @@ func TestOnContextMenuPoliciesWrappersAndSuppression(t *testing.T) {
 					order = append(order, "inner")
 					captureResult = cx.CapturePointer(childRef.NodeID(), MousePointerID, nil)
 					return false
-				}, Func(func(*Cx) Element {
-					return Div().Ref(childRef).Style(NewStyle().Absolute().Left(10).Top(10).Width(80).Height(60).Build()).
-						OnContextMenu(func(_ *Cx, ev ContextMenuEvent) bool {
-							order = append(order, "self")
-							return false
-						})
-				}))),
+				}, innerChild)),
 				Div().Style(NewStyle().Absolute().Left(10).Top(80).Width(60).Height(30).Build()).Disabled(true),
 			).Style(NewStyle().Absolute().Left(10).Top(10).Width(60).Height(50).OverflowHidden().Build()).
 				OnContextMenu(func(_ *Cx, _ ContextMenuEvent) bool {
@@ -914,16 +1098,52 @@ func TestOnContextMenuPoliciesWrappersAndSuppression(t *testing.T) {
 		if staleRan {
 			t.Fatal("stale wrapper ran after self OnContextMenu committed Frame()")
 		}
+
+		// Window exit reentry (hide / close) inside OnContextMenu must exit finalizeContextMenuTakeover early.
+		for _, mode := range []string{"hide", "close"} {
+			cancelCount := 0
+			var hcExit *headlessCore
+			hcExit = newPointerTestHeadless(t, Div().Style(NewStyle().Width(100).Height(80).Build()).
+				OnPointer(func(_ *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerCancel {
+						cancelCount++
+					}
+					return false
+				}).
+				OnContextMenu(func(_ *Cx, _ ContextMenuEvent) bool {
+					if mode == "hide" {
+						hcExit.win.hide()
+					} else {
+						hcExit.Close()
+					}
+					return true
+				}), 100, 80)
+			hcExit.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 20, Y: 20}})
+			wantCancels := 1
+			if mode == "close" {
+				wantCancels = 0
+			}
+			if cancelCount != wantCancels || len(hcExit.win.input.pointers) != 0 {
+				t.Fatalf("onContextMenu %s reentry: cancels=%d ptrs=%d, want %d/0", mode, cancelCount, len(hcExit.win.input.pointers), wantCancels)
+			}
+		}
 	})
 
 	t.Run("suppressed_button_capture_exit_and_chord_pressure", func(t *testing.T) {
 		var capOK bool
+		var cancelCount, upCount int
 		var leavePressures []float32
 		ref := NewRef()
 		root := Div(
 			Div().Ref(ref).Style(NewStyle().Absolute().Left(0).Top(0).Width(80).Height(80).Build()).
 				OnContextMenu(func(_ *Cx, _ ContextMenuEvent) bool { return true }).
 				OnPointer(func(cx *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerCancel {
+						cancelCount++
+					}
+					if ev.Phase == PointerUp {
+						upCount++
+					}
 					if ev.Phase == PointerMove && ev.Modifiers == ModifierShift {
 						capOK = cx.CapturePointer(ref.NodeID(), ev.PointerID, nil).Valid()
 					}
@@ -950,6 +1170,10 @@ func TestOnContextMenuPoliciesWrappersAndSuppression(t *testing.T) {
 			if exit != "single_cancel" {
 				w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 20, Y: 20}})
 			}
+			if got := w.input.pointers[0].secondary.suppressedUpButtons; got != PointerButtonsSecondary {
+				t.Fatalf("%s precondition: suppressedUpButtons = %#x, want %#x", exit, got, PointerButtonsSecondary)
+			}
+			cancelBefore := cancelCount
 			switch exit {
 			case "single_cancel":
 				w.sendPointer(PointerEvent{Phase: PointerCancel, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary})
@@ -960,14 +1184,27 @@ func TestOnContextMenuPoliciesWrappersAndSuppression(t *testing.T) {
 				w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 20, Y: 20}})
 				w.input.contextMenuPolicy = contextMenuOnDown
 			}
+			if got := w.input.pointers[0].secondary.suppressedUpButtons; got != PointerButtonsNone {
+				t.Fatalf("%s: suppressedUpButtons not cleared immediately: %#x", exit, got)
+			}
+			if cancelCount != cancelBefore {
+				t.Fatalf("%s: unexpected duplicate OnPointerCancel (%d -> %d)", exit, cancelBefore, cancelCount)
+			}
+			if exit != "new_down" {
+				w.input.contextMenuPolicy = contextMenuOnUp
+				w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 20, Y: 20}})
+			}
 			capOK = false
 			w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Modifiers: ModifierShift, Position: Point{X: 25, Y: 20}})
-			if exit == "new_down" && !capOK {
+			if !capOK {
 				t.Fatalf("%s: expected CapturePointer to succeed after clearing suppression", exit)
 			}
 			w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 20, Y: 20}})
+			if exit != "new_down" {
+				w.input.contextMenuPolicy = contextMenuOnDown
+			}
 			if w.input.pointers[0].secondary.suppressedUpButtons != PointerButtonsNone {
-				t.Fatalf("%s: suppressedUpButtons not cleared: %#x", exit, w.input.pointers[0].secondary.suppressedUpButtons)
+				t.Fatalf("%s: suppressedUpButtons not cleared after Up: %#x", exit, w.input.pointers[0].secondary.suppressedUpButtons)
 			}
 		}
 
@@ -989,10 +1226,15 @@ func TestOnContextMenuPoliciesWrappersAndSuppression(t *testing.T) {
 			}
 			w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 20, Y: 20}})
 			w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Modifiers: ModifierControl, Position: Point{X: 20, Y: 20}})
+			wantMask := PointerButtonsSecondary | PointerButtonsPrimary
+			if got := w.input.pointers[0].secondary.suppressedUpButtons; got != wantMask {
+				t.Fatalf("dual suppression precondition first=%v: mask=%#x, want %#x", first, got, wantMask)
+			}
+			upCount = 0
 			w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: first, Position: Point{X: 20, Y: 20}})
 			w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: second, Position: Point{X: 20, Y: 20}})
-			if w.input.pointers[0].secondary.suppressedUpButtons != PointerButtonsNone {
-				t.Fatalf("dual suppression not cleared for first=%v", first)
+			if upCount != 0 || w.input.pointers[0].secondary.suppressedUpButtons != PointerButtonsNone {
+				t.Fatalf("dual suppression failed for first=%v: upCount=%d mask=%#x", first, upCount, w.input.pointers[0].secondary.suppressedUpButtons)
 			}
 		}
 
@@ -1031,15 +1273,26 @@ func TestOnContextMenuPoliciesWrappersAndSuppression(t *testing.T) {
 		var bTriggered bool
 		var clicks, dbls int
 		var drags []DragPhase
+		var onLeaveRevoke, consumeUpOnly bool
 		showA := NewState(true)
+		leaveTick := NewState(0)
 		aRef := NewRef()
+		var hc *headlessCore
 		root := Func(func(cx *Cx) Element {
+			_ = leaveTick.Get(cx)
 			var aEl Element
 			if showA.Get(cx) {
 				aEl = Div().Ref(aRef).Style(NewStyle().Absolute().Left(0).Top(0).Width(60).Height(60).Build()).
 					OnClick(func(*Cx) { clicks++ }).
 					OnDoubleClick(func(*Cx) { dbls++ }).
-					OnDrag(func(_ *Cx, ev DragEvent) { drags = append(drags, ev.Phase) })
+					OnDrag(func(_ *Cx, ev DragEvent) { drags = append(drags, ev.Phase) }).
+					OnPointer(func(cx *Cx, ev PointerEvent) bool {
+						if onLeaveRevoke && ev.Phase == PointerLeave {
+							leaveTick.Set(leaveTick.Get(cx) + 1)
+							hc.Frame()
+						}
+						return consumeUpOnly && ev.Phase == PointerUp
+					})
 			}
 			bEl := Div().Style(NewStyle().Absolute().Left(60).Top(0).Width(60).Height(60).Build()).
 				OnContextMenu(func(_ *Cx, _ ContextMenuEvent) bool {
@@ -1052,7 +1305,7 @@ func TestOnContextMenuPoliciesWrappersAndSuppression(t *testing.T) {
 					return true
 				})
 		})
-		hc := newPointerTestHeadless(t, root, 200, 100)
+		hc = newPointerTestHeadless(t, root, 200, 100)
 		w := hc.win
 		w.input.contextMenuPolicy = contextMenuOnUp
 		w.input.ctrlPrimaryContextMenu = true
@@ -1067,13 +1320,40 @@ func TestOnContextMenuPoliciesWrappersAndSuppression(t *testing.T) {
 			t.Fatalf("onUp sibling slide: b=%v events=%+v", bTriggered, menuEvents)
 		}
 
-		// Move >= 4 px cancels pending menu.
+		// Move >= 4 px then return to start before Up proves handleMoveBody cancels pending menu early.
 		menuEvents = nil
 		w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 20, Y: 20}})
 		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 24, Y: 20}})
-		w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 24, Y: 20}})
+		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 20, Y: 20}})
+		w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 20, Y: 20}})
 		if len(menuEvents) != 0 {
-			t.Fatalf("move >= 4px failed to cancel pending menu: %+v", menuEvents)
+			t.Fatalf("move >= 4px then return failed to cancel pending menu: %+v", menuEvents)
+		}
+
+		// OnPointerLeave committing Frame() during Move >= 4 px still leaves pending menu cancelled on return Up.
+		menuEvents = nil
+		onLeaveRevoke = true
+		w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 20, Y: 20}})
+		genBefore := w.input.commitGen
+		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 70, Y: 20}})
+		onLeaveRevoke = false
+		if w.input.commitGen <= genBefore {
+			t.Fatalf("expected commitGen to advance during OnPointerLeave Frame(): %d -> %d", genBefore, w.input.commitGen)
+		}
+		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 20, Y: 20}})
+		w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 20, Y: 20}})
+		if len(menuEvents) != 0 {
+			t.Fatalf("leave-revoked move >= 4px failed to cancel pending menu: %+v", menuEvents)
+		}
+
+		// Consuming only PointerUp (< 4 px) blocks contextMenuOnUp.
+		menuEvents = nil
+		consumeUpOnly = true
+		w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 20, Y: 20}})
+		w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 20, Y: 20}})
+		consumeUpOnly = false
+		if len(menuEvents) != 0 {
+			t.Fatalf("consumed Up leaked contextMenuOnUp: %+v", menuEvents)
 		}
 
 		// Jump >= 4 px directly on Up (zero Move) also cancels pending menu.
@@ -1081,6 +1361,13 @@ func TestOnContextMenuPoliciesWrappersAndSuppression(t *testing.T) {
 		w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 24, Y: 20}})
 		if len(menuEvents) != 0 {
 			t.Fatalf("direct jump >= 4px Up failed to cancel pending menu: %+v", menuEvents)
+		}
+
+		// Up outside viewport with distSq < 16 hits dispatchPendingContextMenuOnUp upHit == nil guard.
+		w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 2, Y: 20}})
+		w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: -1, Y: 20}})
+		if len(menuEvents) != 0 {
+			t.Fatalf("out-of-viewport Up fired pending menu: %+v", menuEvents)
 		}
 
 		// Single-button cancel clears pending menu.

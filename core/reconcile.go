@@ -74,13 +74,15 @@ type envScopeSpec struct {
 }
 
 type elemMeta struct {
-	key        string
-	hasKey     bool
-	globalKey  GlobalKey
-	explicitID string
-	scopeIDs   []string
-	theme      *Theme
-	envScopes  []envScopeSpec
+	key                 string
+	hasKey              bool
+	globalKey           GlobalKey
+	explicitID          string
+	scopeIDs            []string
+	theme               *Theme
+	envScopes           []envScopeSpec
+	pointerHandlers     []PointerHandler
+	contextMenuHandlers []ContextMenuHandler
 }
 
 type reconcileContext struct {
@@ -468,6 +470,18 @@ func (t *treeStore) reconcileSingleRoot(st *phase1State, el Element, rc reconcil
 				equal: v.equal,
 			})
 			el = v.child
+		case *pointerWrapperElement:
+			rc = rc.withFlowDepth()
+			if v.handler != nil {
+				rc.meta.pointerHandlers = append(slices.Clone(rc.meta.pointerHandlers), v.handler)
+			}
+			el = v.child
+		case *contextMenuWrapperElement:
+			rc = rc.withFlowDepth()
+			if v.handler != nil {
+				rc.meta.contextMenuHandlers = append(slices.Clone(rc.meta.contextMenuHandlers), v.handler)
+			}
+			el = v.child
 		case *fragmentElement, eachReconcileTarget:
 			panic(errMultiElementInSingleSlot)
 		default:
@@ -578,7 +592,7 @@ func (t *treeStore) reconcileContainerChild(st *phase1State, el Element, rc reco
 		return
 	}
 	switch v := el.(type) {
-	case *singleSlotGuard, *themeScopeElement, *envElement:
+	case *singleSlotGuard, *themeScopeElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement:
 		rc.childIndex = len(*out)
 		if node := t.reconcileSingleRoot(st, el, rc); node != nil {
 			*out = append(*out, node)
@@ -854,7 +868,45 @@ func needMetaCold(rc reconcileContext) bool {
 		len(rc.meta.scopeIDs) > 0 ||
 		rc.inEachRow ||
 		len(rc.meta.envScopes) > 0 ||
-		rc.meta.theme != nil
+		rc.meta.theme != nil ||
+		len(rc.meta.pointerHandlers) > 0 ||
+		len(rc.meta.contextMenuHandlers) > 0
+}
+
+func syncNodeInteract(c *nodeCold, elemInteract *divInteract, wrapPointers []PointerHandler, wrapContextMenus []ContextMenuHandler) {
+	hasElem := elemInteract != nil && !elemInteract.isEmpty()
+	if !hasElem && len(wrapPointers) == 0 && len(wrapContextMenus) == 0 {
+		c.interact = nil
+		return
+	}
+	ic := c.interact
+	if ic == nil {
+		ic = &interactCold{}
+		c.interact = ic
+	}
+	if hasElem {
+		ic.onClick = elemInteract.onClick
+		ic.onDoubleClick = elemInteract.onDoubleClick
+		ic.onPointer = elemInteract.onPointer
+		ic.onDrag = elemInteract.onDrag
+		ic.onContextMenu = elemInteract.onContextMenu
+	} else {
+		ic.onClick = nil
+		ic.onDoubleClick = nil
+		ic.onPointer = nil
+		ic.onDrag = nil
+		ic.onContextMenu = nil
+	}
+	if len(wrapPointers) == 0 {
+		ic.wrapPointers = nil
+	} else {
+		ic.wrapPointers = slices.Clone(wrapPointers)
+	}
+	if len(wrapContextMenus) == 0 {
+		ic.wrapContextMenus = nil
+	} else {
+		ic.wrapContextMenus = slices.Clone(wrapContextMenus)
+	}
 }
 
 func (t *treeStore) applyNodeCommon(
@@ -863,6 +915,8 @@ func (t *treeStore) applyNodeCommon(
 	rc reconcileContext,
 	ref *Ref,
 	ownPrivate bool,
+	ownDisabled bool,
+	elemInteract *divInteract,
 	migrated bool,
 ) {
 	oldGK := n.globalKey()
@@ -893,8 +947,19 @@ func (t *treeStore) applyNodeCommon(
 		n.addInhDirtyMask(inhPrivate)
 		t.markDirty(n, dirtyStyle|dirtySemantics)
 	}
+	wasDisabled := n.flags&flagOwnDisabled != 0
+	if wasDisabled != ownDisabled {
+		if ownDisabled {
+			n.flags |= flagOwnDisabled
+		} else {
+			n.flags &^= flagOwnDisabled
+		}
+		n.addInhDirtyMask(inhDisabled)
+		t.markDirty(n, dirtyStyle|dirtySemantics)
+	}
 
-	if n.cold == nil && !needMetaCold(rc) && ref == nil {
+	hasElemInteract := elemInteract != nil && !elemInteract.isEmpty()
+	if n.cold == nil && !needMetaCold(rc) && ref == nil && !hasElemInteract {
 		return
 	}
 	c := n.ensureCold()
@@ -928,6 +993,7 @@ func (t *treeStore) applyNodeCommon(
 
 	t.reconcileEnvScopes(n, rc.cx, rc.meta.envScopes)
 	t.reconcileThemeScope(n, rc.cx, rc.meta.theme)
+	syncNodeInteract(c, elemInteract, rc.meta.pointerHandlers, rc.meta.contextMenuHandlers)
 }
 
 func (t *treeStore) reconcileEnvScopes(n *RenderNode, parentCx *Cx, next []envScopeSpec) {
@@ -1182,7 +1248,7 @@ func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcile
 	if created {
 		node = st.allocNode(kindDiv)
 	}
-	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, migrated)
+	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, elem.interact, migrated)
 	if created {
 		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
 	}
@@ -1208,7 +1274,7 @@ func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconci
 	if node == nil {
 		node = st.allocNode(kindText)
 	}
-	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, migrated)
+	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, false, nil, migrated)
 	c := node.ensureCold()
 	if c.text == nil {
 		c.text = &textCold{content: elem.content}
@@ -1313,7 +1379,7 @@ func (t *treeStore) reconcileComponent(st *phase1State, elem mountedElement, rc 
 		st.pendingMount = append(st.pendingMount, node)
 		created = true
 	}
-	t.applyNodeCommon(st, node, rc, nil, false, migrated)
+	t.applyNodeCommon(st, node, rc, nil, false, false, nil, migrated)
 	if created {
 		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
 	}
@@ -1375,7 +1441,7 @@ func (t *treeStore) reconcileFunc(st *phase1State, elem *funcElement, rc reconci
 			state:  computedDirty,
 		}
 	}
-	t.applyNodeCommon(st, node, rc, nil, false, migrated)
+	t.applyNodeCommon(st, node, rc, nil, false, false, nil, migrated)
 	if created {
 		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
 	}
@@ -1463,7 +1529,7 @@ func (t *treeStore) reconcileErrorBoundary(st *phase1State, elem *ErrorBoundaryE
 			state:  computedDirty,
 		}
 	}
-	t.applyNodeCommon(st, node, rc, nil, false, migrated)
+	t.applyNodeCommon(st, node, rc, nil, false, false, nil, migrated)
 	if created {
 		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
 	}

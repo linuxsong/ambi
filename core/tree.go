@@ -697,6 +697,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		clear(c.eachMap)
 		c.eachMap = nil
 		c.boundary = nil
+		c.interact = nil
 	}
 	n.children = nil
 	t.arena.markDead(n)

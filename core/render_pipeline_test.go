@@ -348,6 +348,7 @@ func TestInheritanceChannelsAndWithdrawal(t *testing.T) {
 		styled := NewState(true)
 		ownPriv := NewState(true)
 		dirRTL := NewState(true)
+		ownDisabled := NewState(false)
 
 		textStyle := NewStyle().
 			Hidden(true).
@@ -368,6 +369,9 @@ func TestInheritanceChannelsAndWithdrawal(t *testing.T) {
 			if ownPriv.Get(cx) {
 				parent.Private()
 			}
+			if ownDisabled.Get(cx) {
+				parent.Disabled(true)
+			}
 			if dirRTL.Get(cx) {
 				parent.Style(NewStyle().LayoutDirection(LayoutDirectionRightToLeft).Build())
 			}
@@ -378,8 +382,7 @@ func TestInheritanceChannelsAndWithdrawal(t *testing.T) {
 		pipe.runSyncFrame(rootEl, 300, 200, 1)
 
 		parent := tree.rootNode().children[0]
-		parent.flags |= flagOwnDisabled
-		tree.markDirty(parent, dirtyStyle)
+		ownDisabled.Set(true)
 		pipe.runSyncFrame(rootEl, 300, 200, 1)
 
 		leaf := parent.children[0].children[0]
@@ -399,8 +402,7 @@ func TestInheritanceChannelsAndWithdrawal(t *testing.T) {
 		styled.Set(false)
 		ownPriv.Set(false)
 		dirRTL.Set(false)
-		parent.flags &^= flagOwnDisabled
-		tree.markDirty(parent, dirtyStyle)
+		ownDisabled.Set(false)
 		pipe.runSyncFrame(rootEl, 300, 200, 1)
 
 		if leaf.flags&(flagHidden|flagPrivate|flagDisabled) != 0 {

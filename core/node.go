@@ -102,8 +102,6 @@ const (
 	flagInErrorFallback                       // node is inside a failed ErrorBoundary fallback
 )
 
-const stateStyleFlags = flagHasHover | flagHasFocus | flagHasActive | flagDisabled
-
 const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips
 
 // RenderNode is the mutable retained UI tree node owned exclusively by the UI thread.
@@ -233,6 +231,9 @@ type nodeCold struct {
 
 	// ErrorBoundary runtime state.
 	boundary *errorBoundaryCold
+
+	// Reconciled interaction callbacks and transparent wrapper chains.
+	interact *interactCold
 }
 
 func (n *RenderNode) ensureCold() *nodeCold {

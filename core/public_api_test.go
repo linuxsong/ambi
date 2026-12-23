@@ -106,4 +106,66 @@ func TestPublicAPIContracts(t *testing.T) {
 	}
 	_ = core.NewRef()
 	_ = core.NewGlobalKey()
+
+	// Lock D4461 static input exported signatures.
+	checkD4461 := func(
+		add func(core.Point, core.Point) core.Point,
+		sub func(core.Point, core.Point) core.Point,
+		scale func(core.Point, float32) core.Point,
+		contains func(core.Modifiers, core.Modifiers) bool,
+		shift func(core.Modifiers) bool,
+		ctrl func(core.Modifiers) bool,
+		alt func(core.Modifiers) bool,
+		cmd func(core.Modifiers) bool,
+		btnMask func(core.PointerButton) (core.PointerButtons, bool),
+		btnsHas func(core.PointerButtons, core.PointerButton) bool,
+		onPtr func(core.PointerHandler, core.Element) core.Element,
+		onCtx func(core.ContextMenuHandler, core.Element) core.Element,
+		disabled func(*core.DivElement, bool) *core.DivElement,
+		onClick func(*core.DivElement, func(*core.Cx)) *core.DivElement,
+		onDbl func(*core.DivElement, func(*core.Cx)) *core.DivElement,
+		divPtr func(*core.DivElement, core.PointerHandler) *core.DivElement,
+		onDrag func(*core.DivElement, core.DragHandler) *core.DivElement,
+		divCtx func(*core.DivElement, core.ContextMenuHandler) *core.DivElement,
+		mods core.Modifiers,
+		ptrID core.PointerID,
+		phase core.PointerPhase,
+		ptrType core.PointerType,
+		btn core.PointerButton,
+		btns core.PointerButtons,
+		dragPhase core.DragPhase,
+		ctxSrc core.ContextMenuSource,
+	) {
+		_, _, _, _, _, _, _, _, _ = add, sub, scale, contains, shift, ctrl, alt, cmd, btnMask
+		_, _, _, _, _, _, _, _, _ = btnsHas, onPtr, onCtx, disabled, onClick, onDbl, divPtr, onDrag, divCtx
+		_, _, _, _, _, _, _, _ = mods, ptrID, phase, ptrType, btn, btns, dragPhase, ctxSrc
+	}
+	checkD4461(
+		core.Point.Add,
+		core.Point.Sub,
+		core.Point.Scale,
+		core.Modifiers.Contains,
+		core.Modifiers.Shift,
+		core.Modifiers.Control,
+		core.Modifiers.Alt,
+		core.Modifiers.Command,
+		core.PointerButton.Mask,
+		core.PointerButtons.Has,
+		core.OnPointer,
+		core.OnContextMenu,
+		(*core.DivElement).Disabled,
+		(*core.DivElement).OnClick,
+		(*core.DivElement).OnDoubleClick,
+		(*core.DivElement).OnPointer,
+		(*core.DivElement).OnDrag,
+		(*core.DivElement).OnContextMenu,
+		core.ModifierNone|core.ModifierShift|core.ModifierControl|core.ModifierAlt|core.ModifierCommand,
+		core.MousePointerID,
+		core.PointerMove|core.PointerDown|core.PointerUp|core.PointerEnter|core.PointerLeave|core.PointerCancel,
+		core.PointerMouse|core.PointerTouch|core.PointerPen,
+		core.PointerButtonNone|core.PointerButtonPrimary|core.PointerButtonSecondary|core.PointerButtonMiddle|core.PointerButtonBack|core.PointerButtonForward,
+		core.PointerButtonsNone|core.PointerButtonsPrimary|core.PointerButtonsSecondary|core.PointerButtonsMiddle|core.PointerButtonsBack|core.PointerButtonsForward,
+		core.DragStart|core.DragMove|core.DragEnd|core.DragCancel,
+		core.ContextMenuPointer|core.ContextMenuKeyboard|core.ContextMenuSemantic,
+	)
 }

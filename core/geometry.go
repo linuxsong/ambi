@@ -5,6 +5,15 @@ import "math"
 // Point represents a 2D position in logical pixels.
 type Point struct{ X, Y float32 }
 
+// Add returns the vector sum p + other.
+func (p Point) Add(other Point) Point { return Point{X: p.X + other.X, Y: p.Y + other.Y} }
+
+// Sub returns the vector difference p - other.
+func (p Point) Sub(other Point) Point { return Point{X: p.X - other.X, Y: p.Y - other.Y} }
+
+// Scale returns p multiplied by factor.
+func (p Point) Scale(factor float32) Point { return Point{X: p.X * factor, Y: p.Y * factor} }
+
 // Size represents a 2D extent in logical pixels.
 type Size struct{ Width, Height float32 }
 

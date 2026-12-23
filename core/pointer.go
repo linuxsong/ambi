@@ -1,0 +1,320 @@
+package core
+
+// Modifiers encodes keyboard modifier keys held during an input event.
+type Modifiers uint8
+
+// Explicit bit values (avoid mixing non-iota and iota in one const block per golangci-lint iotamixing).
+const (
+	ModifierNone    Modifiers = 0
+	ModifierShift   Modifiers = 1 << 0 // 1
+	ModifierControl Modifiers = 1 << 1 // 2
+	ModifierAlt     Modifiers = 1 << 2 // 4
+	ModifierCommand Modifiers = 1 << 3 // 8
+)
+
+// Contains reports whether m contains every modifier bit in mask (m&mask == mask).
+// Contains(ModifierNone) is always true; use == for exact modifier matching.
+func (m Modifiers) Contains(mask Modifiers) bool { return m&mask == mask }
+
+// Shift reports whether the Shift modifier is active.
+func (m Modifiers) Shift() bool { return m&ModifierShift != 0 }
+
+// Control reports whether the Control modifier is active.
+func (m Modifiers) Control() bool { return m&ModifierControl != 0 }
+
+// Alt reports whether the Alt/Option modifier is active.
+func (m Modifiers) Alt() bool { return m&ModifierAlt != 0 }
+
+// Command reports whether the Command/Meta/Super modifier is active.
+func (m Modifiers) Command() bool { return m&ModifierCommand != 0 }
+
+// PointerID uniquely identifies an active pointer stream within a window.
+type PointerID int
+
+// MousePointerID identifies the primary mouse pointer stream.
+const MousePointerID PointerID = 0
+
+// PointerPhase identifies the lifecycle phase of a PointerEvent.
+type PointerPhase uint8
+
+const (
+	// PointerMove reports pointer movement.
+	PointerMove PointerPhase = iota + 1
+	// PointerDown reports a pointer button or contact press.
+	PointerDown
+	// PointerUp reports a pointer button or contact release.
+	PointerUp
+	// PointerEnter reports pointer entry into a node's bounds.
+	PointerEnter
+	// PointerLeave reports pointer exit from a node's bounds.
+	PointerLeave
+	// PointerCancel reports cancellation of an active pointer stream.
+	PointerCancel
+)
+
+// PointerType identifies the physical input device kind for a pointer stream.
+type PointerType uint8
+
+const (
+	// PointerMouse represents a mouse or trackpad pointer.
+	PointerMouse PointerType = iota
+	// PointerTouch represents a direct touch contact.
+	PointerTouch
+	// PointerPen represents a stylus or pen input device.
+	PointerPen
+)
+
+// PointerButton identifies a single pointer button.
+type PointerButton uint8
+
+const (
+	// PointerButtonNone represents no specific button.
+	PointerButtonNone PointerButton = iota
+	// PointerButtonPrimary represents the primary (typically left) button.
+	PointerButtonPrimary
+	// PointerButtonSecondary represents the secondary (typically right) button.
+	PointerButtonSecondary
+	// PointerButtonMiddle represents the middle or wheel button.
+	PointerButtonMiddle
+	// PointerButtonBack represents the back navigation button.
+	PointerButtonBack
+	// PointerButtonForward represents the forward navigation button.
+	PointerButtonForward
+)
+
+// Mask returns the single-button bitmask for b, or (PointerButtonsNone, false) for
+// PointerButtonNone and any out-of-range button value.
+func (b PointerButton) Mask() (PointerButtons, bool) {
+	switch b {
+	case PointerButtonPrimary:
+		return PointerButtonsPrimary, true
+	case PointerButtonSecondary:
+		return PointerButtonsSecondary, true
+	case PointerButtonMiddle:
+		return PointerButtonsMiddle, true
+	case PointerButtonBack:
+		return PointerButtonsBack, true
+	case PointerButtonForward:
+		return PointerButtonsForward, true
+	default:
+		return PointerButtonsNone, false
+	}
+}
+
+// PointerButtons encodes the bitmask of currently pressed pointer buttons.
+type PointerButtons uint8
+
+const (
+	// PointerButtonsNone indicates no pointer buttons are pressed.
+	PointerButtonsNone PointerButtons = 0
+	// PointerButtonsPrimary indicates the primary button is pressed.
+	PointerButtonsPrimary PointerButtons = 1 << (PointerButtonPrimary - 1)
+	// PointerButtonsSecondary indicates the secondary button is pressed.
+	PointerButtonsSecondary PointerButtons = 1 << (PointerButtonSecondary - 1)
+	// PointerButtonsMiddle indicates the middle button is pressed.
+	PointerButtonsMiddle PointerButtons = 1 << (PointerButtonMiddle - 1)
+	// PointerButtonsBack indicates the back button is pressed.
+	PointerButtonsBack PointerButtons = 1 << (PointerButtonBack - 1)
+	// PointerButtonsForward indicates the forward button is pressed.
+	PointerButtonsForward PointerButtons = 1 << (PointerButtonForward - 1)
+)
+
+// Has reports whether m includes b. Always returns false for PointerButtonNone or
+// out-of-range values.
+func (m PointerButtons) Has(b PointerButton) bool {
+	mask, ok := b.Mask()
+	return ok && m&mask != 0
+}
+
+// PointerEvent carries unified mouse, touch, and pen input in logical pixels (88 B, ptrdata == 0).
+type PointerEvent struct {
+	Phase         PointerPhase
+	Type          PointerType
+	Primary       bool
+	Button        PointerButton
+	Buttons       PointerButtons
+	Eraser        bool
+	Modifiers     Modifiers
+	PointerID     PointerID
+	Clicks        int
+	Target        NodeID
+	Position      Point
+	LocalPosition Point
+	Delta         Point
+	TargetSize    Size
+	Pressure      float32
+	TiltX         float32
+	TiltY         float32
+	Twist         float32
+	ContactSize   Size
+}
+
+// PointerHandler handles a PointerEvent and returns true to stop propagation.
+type PointerHandler func(cx *Cx, ev PointerEvent) bool
+
+// DragPhase identifies the lifecycle phase of a DragEvent.
+type DragPhase uint8
+
+const (
+	// DragStart fires once movement crosses the drag threshold.
+	DragStart DragPhase = iota + 1
+	// DragMove reports updates during an active semantic drag.
+	DragMove
+	// DragEnd reports normal completion of an active semantic drag.
+	DragEnd
+	// DragCancel reports interruption of an active semantic drag.
+	DragCancel
+)
+
+// DragEvent carries threshold-confirmed semantic drag updates (80 B, ptrdata == 0).
+type DragEvent struct {
+	Phase         DragPhase
+	PointerType   PointerType
+	Modifiers     Modifiers
+	PointerID     PointerID
+	Target        NodeID
+	Position      Point
+	LocalPosition Point
+	Start         Point
+	LocalStart    Point
+	Delta         Point
+	Translation   Point
+	TargetSize    Size
+}
+
+// DragHandler receives semantic drag lifecycle events.
+type DragHandler func(cx *Cx, ev DragEvent)
+
+// ContextMenuSource identifies what triggered a context-menu request.
+type ContextMenuSource uint8
+
+const (
+	// ContextMenuPointer indicates a pointer trigger (such as right click).
+	ContextMenuPointer ContextMenuSource = iota + 1
+	// ContextMenuKeyboard indicates a keyboard trigger (such as Shift+F10 or Menu key).
+	ContextMenuKeyboard
+	// ContextMenuSemantic indicates an accessibility or automation trigger.
+	ContextMenuSemantic
+)
+
+// ContextMenuEvent carries semantic context-menu trigger source and anchor geometry (48 B, ptrdata == 0).
+type ContextMenuEvent struct {
+	Source        ContextMenuSource
+	Modifiers     Modifiers
+	AnchorNode    NodeID
+	AnchorRect    Rect
+	Position      Point
+	LocalPosition Point
+}
+
+// ContextMenuHandler handles a ContextMenuEvent and returns true to stop propagation.
+type ContextMenuHandler func(cx *Cx, ev ContextMenuEvent) bool
+
+// divInteract stores the 5 optional interaction callbacks behind a single cold
+// pointer on DivElement so static layout containers pay zero extra per-callback slots.
+type divInteract struct {
+	onClick       func(cx *Cx)
+	onDoubleClick func(cx *Cx)
+	onPointer     PointerHandler
+	onDrag        DragHandler
+	onContextMenu ContextMenuHandler
+}
+
+func (di *divInteract) isEmpty() bool {
+	return di == nil ||
+		(di.onClick == nil &&
+			di.onDoubleClick == nil &&
+			di.onPointer == nil &&
+			di.onDrag == nil &&
+			di.onContextMenu == nil)
+}
+
+// interactCold holds reconciled node interaction callbacks and enclosing
+// transparent wrapper chains stored outer-to-inner for innermost-first dispatch.
+type interactCold struct {
+	onClick          func(cx *Cx)
+	onDoubleClick    func(cx *Cx)
+	onPointer        PointerHandler
+	onDrag           DragHandler
+	onContextMenu    ContextMenuHandler
+	wrapPointers     []PointerHandler
+	wrapContextMenus []ContextMenuHandler
+}
+
+type pointerWrapperElement struct {
+	handler PointerHandler
+	child   Element
+}
+
+func (*pointerWrapperElement) isElement() {}
+
+func (w *pointerWrapperElement) isNilElem() bool { return w == nil }
+
+func (w *pointerWrapperElement) wrappedChild() Element {
+	if w == nil {
+		return nil
+	}
+	return w.child
+}
+
+type contextMenuWrapperElement struct {
+	handler ContextMenuHandler
+	child   Element
+}
+
+func (*contextMenuWrapperElement) isElement() {}
+
+func (w *contextMenuWrapperElement) isNilElem() bool { return w == nil }
+
+func (w *contextMenuWrapperElement) wrappedChild() Element {
+	if w == nil {
+		return nil
+	}
+	return w.child
+}
+
+// OnPointer attaches a transparent pointer handler around a 0/1-root child without creating a RenderNode.
+// Multiple nested OnPointer wrappers on the same node chain innermost-first.
+// Valid empty single-slot subtrees return emptySlotSingleton with zero allocation;
+// multi-element control flow is rejected during reconciliation via reconcileSingleRoot.
+func OnPointer(handler PointerHandler, child Element) Element {
+	if isEmptyElement(child) {
+		return emptySlotSingleton
+	}
+	_, hasContent, err := unwrapSingleSlot(child)
+	if err == nil && !hasContent {
+		return emptySlotSingleton
+	}
+	return &pointerWrapperElement{
+		handler: handler,
+		child:   child,
+	}
+}
+
+// OnContextMenu attaches a transparent context-menu handler around a 0/1-root child without creating a RenderNode.
+// Multiple nested OnContextMenu wrappers on the same node chain innermost-first.
+// Valid empty single-slot subtrees return emptySlotSingleton with zero allocation;
+// multi-element control flow is rejected during reconciliation via reconcileSingleRoot.
+func OnContextMenu(handler ContextMenuHandler, child Element) Element {
+	if isEmptyElement(child) {
+		return emptySlotSingleton
+	}
+	_, hasContent, err := unwrapSingleSlot(child)
+	if err == nil && !hasContent {
+		return emptySlotSingleton
+	}
+	return &contextMenuWrapperElement{
+		handler: handler,
+		child:   child,
+	}
+}
+
+var (
+	_ Element            = (*pointerWrapperElement)(nil)
+	_ nilCheckable       = (*pointerWrapperElement)(nil)
+	_ transparentWrapper = (*pointerWrapperElement)(nil)
+
+	_ Element            = (*contextMenuWrapperElement)(nil)
+	_ nilCheckable       = (*contextMenuWrapperElement)(nil)
+	_ transparentWrapper = (*contextMenuWrapperElement)(nil)
+)

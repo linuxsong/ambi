@@ -149,3 +149,37 @@ func TestStyleHotStructSizes(t *testing.T) {
 		t.Fatalf("sizeof(paintRareStyle) = %d, want <= 64", got)
 	}
 }
+
+func TestInputEventAndDivElementSizes(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	if got := unsafe.Sizeof(DivElement{}); got != 144 {
+		t.Fatalf("sizeof(DivElement) = %d, want 144", got)
+	}
+	if got := unsafe.Sizeof(PointerEvent{}); got != 88 {
+		t.Fatalf("sizeof(PointerEvent) = %d, want 88", got)
+	}
+	if got := unsafe.Sizeof(DragEvent{}); got != 80 {
+		t.Fatalf("sizeof(DragEvent) = %d, want 80", got)
+	}
+	if got := unsafe.Sizeof(ContextMenuEvent{}); got != 48 {
+		t.Fatalf("sizeof(ContextMenuEvent) = %d, want 48", got)
+	}
+	if typeContainsPointer(reflect.TypeFor[PointerEvent]()) {
+		t.Fatal("PointerEvent must be pointer-free")
+	}
+	if typeContainsPointer(reflect.TypeFor[DragEvent]()) {
+		t.Fatal("DragEvent must be pointer-free")
+	}
+	if typeContainsPointer(reflect.TypeFor[ContextMenuEvent]()) {
+		t.Fatal("ContextMenuEvent must be pointer-free")
+	}
+	tree := newTreeStore(NewApp())
+	pipe := newFramePipeline(tree, nil)
+	pipe.runSyncFrame(Div().Disabled(true), 200, 100, 1)
+	if root := tree.rootNode(); root == nil || root.cold != nil {
+		t.Fatalf("static Div().Disabled(true) must keep cold == nil, got %+v", root)
+	}
+}

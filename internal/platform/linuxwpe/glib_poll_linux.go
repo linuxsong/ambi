@@ -82,6 +82,8 @@ type GLibPpollBridge struct {
 
 // NewGLibPpollBridge constructs a bridge backed by unix.Ppoll, bound to the
 // shared dispatch lease for non-zero ctx (falling back to ownLease when ctx == 0).
+// Callers must use the bridge exclusively from the single UI thread, and ctx
+// must be the default or a static GMainContext that outlives the bridge.
 func NewGLibPpollBridge(ops GLibPollOps, ctx uintptr) *GLibPpollBridge {
 	return newGLibPpollBridgeWithLease(ops, ctx, sharedDispatchLease(ctx))
 }
@@ -248,19 +250,19 @@ func (b *GLibPpollBridge) PrepareAndPoll(baseFDs []unix.PollFd, maxWait time.Dur
 	return nReady, nil
 }
 
-// releaseOwned clears acquired before invoking ops.Release so any synchronous
-// reentrancy observed during ops.Release sees acquired == false while
-// lease.dispatchOwner remains non-nil until Release returns.
+// releaseOwned clears prepared state and acquired before invoking ops.Release
+// so any synchronous reentrancy observed during ops.Release sees acquired == false
+// while lease.dispatchOwner remains non-nil until Release returns or panics.
 func (b *GLibPpollBridge) releaseOwned(lease *nativeDispatchLease) {
+	defer lease.clearDispatchOwner(b)
+	b.lastGSlice = nil
+	b.readyBeforePoll = false
 	if b.acquired {
 		b.acquired = false
 		if b.ops != nil {
 			b.ops.Release(b.ctx)
 		}
 	}
-	b.lastGSlice = nil
-	b.readyBeforePoll = false
-	lease.dispatchOwner = nil
 }
 
 // Release releases GMainContext ownership if still held from a PrepareAndPoll
@@ -282,7 +284,7 @@ func (b *GLibPpollBridge) Release() {
 	lease.enter()
 	defer lease.leave()
 	lease.dispatchOwner = b
-	defer b.releaseOwned(lease)
+	b.releaseOwned(lease)
 }
 
 // CheckAndDispatch checks the revents recorded by the preceding PrepareAndPoll,
@@ -320,13 +322,11 @@ func (b *GLibPpollBridge) CheckAndDispatch() {
 
 // Iterate executes PrepareAndPoll followed immediately by CheckAndDispatch.
 func (b *GLibPpollBridge) Iterate(baseFDs []unix.PollFd, maxWait time.Duration) (int, error) {
-	if b == nil {
+	if b == nil || b.leaseOrOwn().dispatchOwner != nil {
 		return 0, platform.ErrUnsupported
 	}
 	_, err := b.PrepareAndPoll(baseFDs, maxWait)
 	if err != nil && err != unix.EINTR {
-		b.lastGSlice = nil
-		b.readyBeforePoll = false
 		return 0, err
 	}
 	b.CheckAndDispatch()

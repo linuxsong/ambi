@@ -352,12 +352,33 @@ func TestPrepareAndPollCloseBalancesOwnership(t *testing.T) {
 		ops := &fakeGLibOps{timeoutMs: -1}
 		b := newGLibPpollBridgeWithLease(ops, ctx, lease)
 		b.poll = func([]unix.PollFd, *unix.Timespec) (int, error) { return 0, nil }
-		rt := &Runtime{
-			gObjectUnref: func(uintptr) { seq = append(seq, "unref") },
+		wrappedOps := &hookReleaseOps{
+			fakeGLibOps: ops,
+			onRelease: func() {
+				seq = append(seq, "release")
+			},
 		}
-		mgr := NewManager(nil)
+		b.ops = wrappedOps
+		var mgr *Manager
+		rt := &Runtime{
+			gObjectUnref: func(obj uintptr) {
+				if b.acquired || lease.dispatchOwner != nil {
+					t.Fatalf("unref(%#x) ran with acquired=%v owner=%v", obj, b.acquired, lease.dispatchOwner)
+				}
+				if obj == 0x301 {
+					seq = append(seq, "unref_host")
+					return
+				}
+				seq = append(seq, "unref_mgr")
+			},
+		}
+		mgr = NewManager(nil)
 		mgr.bindLease(ctx)
 		mgr.rt, mgr.bridge, mgr.display, mgr.available, mgr.probed = rt, b, 0x300, true, true
+		wh := mgr.NewWindowHosts(WindowCallbacks{Live: func() bool { return true }})
+		wh.hosts = map[string]*webViewHost{
+			"wv": {wh: wh, mgr: mgr, rt: rt, wv: 0x301},
+		}
 		mgr.pendingClears = map[uintptr]pendingClearOp{
 			1: {done: func(error) { seq = append(seq, "clearDone") }},
 		}
@@ -370,11 +391,14 @@ func TestPrepareAndPollCloseBalancesOwnership(t *testing.T) {
 		}
 		mgr.Close()
 		mgr.CheckAndDispatch()
+		if _, err := mgr.PrepareAndPoll(nil, -1); !errors.Is(err, platform.ErrUnsupported) {
+			t.Fatalf("closed Manager.PrepareAndPoll err = %v, want ErrUnsupported", err)
+		}
 		if ops.acquireCalls != ops.releaseCalls || ops.releaseCalls != 2 {
 			t.Fatalf("after Close: acq=%d rel=%d, want 2/2 (Release + Iterate)", ops.acquireCalls, ops.releaseCalls)
 		}
-		if !slices.Equal(seq, []string{"unref", "clearDone"}) {
-			t.Fatalf("Close seq = %v, want [unref clearDone]", seq)
+		if !slices.Equal(seq, []string{"release", "unref_host", "unref_mgr", "release", "clearDone"}) {
+			t.Fatalf("Close seq = %v, want [release unref_host unref_mgr release clearDone]", seq)
 		}
 	})
 
@@ -411,6 +435,9 @@ func TestPollBridgeCrossBridgeAndReleaseReentrancyShortCircuit(t *testing.T) {
 		if _, err := b2.PrepareAndPoll(nil, -1); !errors.Is(err, platform.ErrUnsupported) {
 			t.Fatalf("%s: b2.PrepareAndPoll err = %v, want ErrUnsupported", phase, err)
 		}
+		if _, err := b2.Iterate(nil, -1); !errors.Is(err, platform.ErrUnsupported) {
+			t.Fatalf("%s: b2.Iterate err = %v, want ErrUnsupported", phase, err)
+		}
 		b1.CheckAndDispatch()
 		b2.CheckAndDispatch()
 		b1.Release()
@@ -425,7 +452,7 @@ func TestPollBridgeCrossBridgeAndReleaseReentrancyShortCircuit(t *testing.T) {
 			reenterChecks("dispatch")
 		},
 	}
-	ops2 = &fakeGLibOps{timeoutMs: -1, checkReady: true}
+	ops2 = &fakeGLibOps{timeoutMs: -1, checkReady: true, readyBefore: true, fds: makeFakeFDs(1, 77)}
 	wrappedOps1 := &hookReleaseOps{
 		fakeGLibOps: ops1,
 		onRelease: func() {
@@ -458,14 +485,27 @@ func TestPollBridgeCrossBridgeAndReleaseReentrancyShortCircuit(t *testing.T) {
 		t.Fatalf("reentrant calls leaked: ops1=(d=%d r=%d) ops2=(d=%d r=%d)",
 			ops1.dispatched, ops1.releaseCalls, ops2.dispatched, ops2.releaseCalls)
 	}
+	// b2's prepared state must remain intact after reentrant b2.Iterate() conflict.
+	if !b2.acquired || len(b2.lastGSlice) != 1 || !b2.readyBeforePoll {
+		t.Fatalf("b2 prepared state clobbered: acquired=%v gslice=%d readyBefore=%v",
+			b2.acquired, len(b2.lastGSlice), b2.readyBeforePoll)
+	}
+	b2.CheckAndDispatch()
+	if ops2.dispatched != 1 || ops2.releaseCalls != 1 || ops2.acquireCalls != 1 {
+		t.Fatalf("b2 follow-up CheckAndDispatch mismatch: disp=%d acq=%d rel=%d",
+			ops2.dispatched, ops2.acquireCalls, ops2.releaseCalls)
+	}
 
 	// Non-dispatch ReleasePoll releases b2 cleanly and second Release is no-op.
+	if _, err := b2.PrepareAndPoll(nil, -1); err != nil {
+		t.Fatal(err)
+	}
 	m2 := NewManager(nil)
 	m2.bindLease(ctx)
 	m2.bridge = b2
 	m2.ReleasePoll()
 	b2.Release()
-	if ops2.acquireCalls != 1 || ops2.releaseCalls != 1 {
+	if ops2.acquireCalls != 2 || ops2.releaseCalls != 2 {
 		t.Fatalf("b2 ReleasePoll mismatch: acq=%d rel=%d", ops2.acquireCalls, ops2.releaseCalls)
 	}
 
@@ -545,15 +585,28 @@ func TestEnsureInitAndCreateHostRollbackOnReentrantClose(t *testing.T) {
 			}
 			m = NewManager(nil)
 			m.bindLease(ctx)
-			err := m.initLocked(rt, ctx)
+			mLease := m.lease()
+			runInit := func() error {
+				mLease.enter()
+				defer mLease.leave()
+				return m.initLocked(rt, ctx)
+			}
+			err := runInit()
 			if err == nil || m.available {
 				t.Fatalf("%s: initLocked err=%v available=%v", stage, err, m.available)
 			}
 			if stage == "clip_signal" && disconnected != 99 {
 				t.Fatalf("clip_signal did not disconnect sigID 99: got %d", disconnected)
 			}
-			if len(unrefs) == 0 {
-				t.Fatalf("%s: expected rollback unrefs", stage)
+			wantUnrefs := map[string][]uintptr{
+				"disp":         {0x10},
+				"connect_fail": {0x10},
+				"connect_ok":   {0x10},
+				"webctx":       {0x20, 0x10},
+				"clip_signal":  {0x20, 0x10},
+			}[stage]
+			if !slices.Equal(unrefs, wantUnrefs) {
+				t.Fatalf("%s: unrefs=%v, want %v", stage, unrefs, wantUnrefs)
 			}
 		})
 	}
@@ -686,9 +739,30 @@ func TestEnsureInitAndCreateHostRollbackOnReentrantClose(t *testing.T) {
 			if h, err := wh.createHost(spec, 1); h != nil || err == nil {
 				t.Fatalf("%s: expected rollback error, got (%v, %v)", stage, h, err)
 			}
-			if len(wh.hosts) != 0 || mgr.activeViews != 0 || len(unrefs) == 0 {
-				t.Fatalf("%s: hosts=%v active=%d unrefs=%v scriptUnrefs=%d unreg=%d",
-					stage, wh.hosts, mgr.activeViews, unrefs, scriptUnrefs, unreg)
+			wantUnrefs := map[string][]uintptr{
+				"ephemeral":    {0x101},
+				"ucm":          {0x102, 0x101},
+				"msg_ambi":     {0x102, 0x101},
+				"msg_focus":    {0x102, 0x101},
+				"script":       {0x102, 0x101},
+				"focus_script": {0x102, 0x101},
+				"wv":           {0x105, 0x102, 0x101},
+				"settings":     {0x105, 0x102, 0x101},
+				"wpeview":      {0x105, 0x102, 0x101},
+				"toplevel":     {0x108, 0x105, 0x102, 0x101},
+			}[stage]
+			if len(wh.hosts) != 0 || mgr.activeViews != 0 || !slices.Equal(unrefs, wantUnrefs) {
+				t.Fatalf("%s: hosts=%v active=%d unrefs=%v want=%v scriptUnrefs=%d unreg=%d",
+					stage, wh.hosts, mgr.activeViews, unrefs, wantUnrefs, scriptUnrefs, unreg)
+			}
+			if stage == "script" && scriptUnrefs != 1 {
+				t.Fatalf("script rollback did not unref user script: %d", scriptUnrefs)
+			}
+			if stage == "focus_script" && scriptUnrefs != 2 {
+				t.Fatalf("focus_script rollback did not unref both user scripts: %d", scriptUnrefs)
+			}
+			if (stage == "msg_ambi" || stage == "msg_focus") && unreg != 2 {
+				t.Fatalf("%s rollback unreg=%d, want 2", stage, unreg)
 			}
 		})
 	}
@@ -1114,7 +1188,7 @@ func TestAllGoToCAndCToGoReentrantGuards(t *testing.T) {
 	// 3b. Additional Go->C and C->Go reentrant destroy coverage (reload, eval,
 	// notify, create, scriptMessage, scriptDialog, fileChooser, clipboard callbacks).
 	t.Run("remaining_callbacks", func(t *testing.T) {
-		var posted, reloaded, dlgRefs, fcRefs, clipWrites int
+		var posted, reloaded, dlgMsgCalls, dlgRefs, fcMultCalls, fcRefs, clipWrites int
 		var h *webViewHost
 		var mgr *Manager
 		cURI := cStringBytes("https://example.com/")
@@ -1139,14 +1213,19 @@ func TestAllGoToCAndCToGoReentrantGuards(t *testing.T) {
 				h.destroy()
 				return 1
 			},
-			webkitURIRequestGetURI:       func(uintptr) uintptr { return uintptr(unsafe.Pointer(&cURI[0])) },
-			jscValueIsString:             func(uintptr) int32 { return 1 },
-			jscValueToString:             func(uintptr) uintptr { return uintptr(unsafe.Pointer(&cMsg[0])) },
-			gFree:                        func(uintptr) { h.destroy() },
-			webkitScriptDialogGetType:    func(uintptr) uint32 { return webkitScriptDialogAlert },
-			webkitScriptDialogGetMessage: func(uintptr) uintptr { h.destroy(); return 0 },
-			webkitScriptDialogRef:        func(uintptr) uintptr { dlgRefs++; return 1 },
+			webkitURIRequestGetURI:    func(uintptr) uintptr { return uintptr(unsafe.Pointer(&cURI[0])) },
+			jscValueIsString:          func(uintptr) int32 { return 1 },
+			jscValueToString:          func(uintptr) uintptr { return uintptr(unsafe.Pointer(&cMsg[0])) },
+			gFree:                     func(uintptr) { h.destroy() },
+			webkitScriptDialogGetType: func(uintptr) uint32 { return webkitScriptDialogAlert },
+			webkitScriptDialogGetMessage: func(uintptr) uintptr {
+				dlgMsgCalls++
+				h.destroy()
+				return 0
+			},
+			webkitScriptDialogRef: func(uintptr) uintptr { dlgRefs++; return 1 },
 			webkitFileChooserGetSelectMultiple: func(uintptr) int32 {
+				fcMultCalls++
 				h.destroy()
 				return 0
 			},
@@ -1175,8 +1254,18 @@ func TestAllGoToCAndCToGoReentrantGuards(t *testing.T) {
 		reset().onNotifyTitle()
 		_ = reset().onCreate(1)
 		reset().onScriptMessage(1, false)
-		_ = reset().onScriptDialog(1)
-		_ = reset().onFileChooser(1)
+		dlgHost := reset()
+		dlgHost.terminated = false
+		_ = dlgHost.onScriptDialog(1)
+		if !dlgHost.destroyed || dlgMsgCalls != 1 || dlgRefs != 0 {
+			t.Fatalf("onScriptDialog reentrancy: destroyed=%v msgCalls=%d refs=%d", dlgHost.destroyed, dlgMsgCalls, dlgRefs)
+		}
+		fcHost := reset()
+		fcHost.terminated = false
+		_ = fcHost.onFileChooser(1)
+		if !fcHost.destroyed || fcMultCalls != 1 || fcRefs != 0 {
+			t.Fatalf("onFileChooser reentrancy: destroyed=%v multCalls=%d refs=%d", fcHost.destroyed, fcMultCalls, fcRefs)
+		}
 		evHost := reset()
 		evHost.terminated = false
 		evHost.finishEvalCallback(1, 1, rt, 0x10, 0x11)
@@ -1184,9 +1273,9 @@ func TestAllGoToCAndCToGoReentrantGuards(t *testing.T) {
 		runtime.KeepAlive(cURI)
 		runtime.KeepAlive(cTitle)
 		runtime.KeepAlive(cMsg)
-		if posted != 0 || dlgRefs != 0 || fcRefs != 0 || clipWrites != 0 {
-			t.Fatalf("unexpected side effects after destroy: posted=%d dlgRefs=%d fcRefs=%d clipWrites=%d",
-				posted, dlgRefs, fcRefs, clipWrites)
+		if posted != 0 || clipWrites != 0 {
+			t.Fatalf("unexpected side effects after destroy: posted=%d clipWrites=%d",
+				posted, clipWrites)
 		}
 
 		// writeClipboardText closes manager during WriteText -> skips setWPEClipboardText.
@@ -1230,7 +1319,7 @@ func TestAllGoToCAndCToGoReentrantGuards(t *testing.T) {
 	// 5. sync / applyScale / onLoadChanged / onProcessTerminated reentrancy & wh.Close() in SyncScale.
 	t.Run("sync_load_terminated", func(t *testing.T) {
 		var wh *WindowHosts
-		var scaleCalls, termEvents int
+		var scaleCalls, focusInCalls, termEvents int
 		var h *webViewHost
 		rt := &Runtime{
 			wpeToplevelScaleChanged: func(uintptr, float64) {
@@ -1238,7 +1327,7 @@ func TestAllGoToCAndCToGoReentrantGuards(t *testing.T) {
 				wh.Close()
 			},
 			wpeViewFocusOut:       func(uintptr) { h.destroy() },
-			wpeViewFocusIn:        func(uintptr) { h.destroy() },
+			wpeViewFocusIn:        func(uintptr) { focusInCalls++; h.destroy() },
 			webkitOptionMenuClose: func(uintptr) { h.destroy() },
 			webkitWebViewGetURI:   func(uintptr) uintptr { t.Fatal("url called on destroyed host"); return 0 },
 			gObjectUnref:          func(uintptr) {},
@@ -1261,9 +1350,10 @@ func TestAllGoToCAndCToGoReentrantGuards(t *testing.T) {
 		}
 
 		h2 := &webViewHost{wh: wh, mgr: mgr, rt: rt, wv: 0x11, wpeView: 0x21, toplevel: 0x31, scale: 1, focused: false}
-		h2.sync(platform.HostSpec{Mode: platform.HostLive, Focus: true}, 1)
-		if h2.focused {
-			t.Fatal("sync set focused=true on destroyed host")
+		h = h2
+		h2.sync(platform.HostSpec{Mode: platform.HostLive, Rect: platform.Rect{W: 100, H: 100}, Focus: true}, 1)
+		if focusInCalls != 1 || !h2.destroyed || h2.focused {
+			t.Fatalf("sync focusIn reentrancy: calls=%d destroyed=%v focused=%v", focusInCalls, h2.destroyed, h2.focused)
 		}
 
 		h3 := &webViewHost{wh: wh, mgr: mgr, rt: rt, wv: 0x12, wpeView: 0x22, toplevel: 0x32, scale: 1, focused: true}
@@ -1295,4 +1385,217 @@ func (r *reenterNavPolicyHandler) HostAllowNavigation(string, string) bool {
 		return r.onAllow()
 	}
 	return true
+}
+
+func TestReleaseOwnedPanicClearsDispatchOwner(t *testing.T) {
+	const ctx uintptr = 0x77201
+	lease := testAcquireSharedLease(t, ctx)
+	var ownerInPending *GLibPpollBridge
+	shouldPanic := true
+	baseOps := &fakeGLibOps{timeoutMs: -1, checkReady: true}
+	ops := &hookReleaseOps{
+		fakeGLibOps: baseOps,
+		onRelease: func() {
+			if shouldPanic {
+				shouldPanic = false
+				lease.runOrDefer(func() {
+					ownerInPending = lease.dispatchOwner
+				})
+				panic("release-boom")
+			}
+		},
+	}
+	b := newGLibPpollBridgeWithLease(ops, ctx, lease)
+	b.poll = func([]unix.PollFd, *unix.Timespec) (int, error) { return 0, nil }
+
+	if _, err := b.PrepareAndPoll(nil, -1); err != nil {
+		t.Fatal(err)
+	}
+	var gotPanic any
+	func() {
+		defer func() { gotPanic = recover() }()
+		b.CheckAndDispatch()
+	}()
+	if gotPanic != "release-boom" {
+		t.Fatalf("panic = %v, want release-boom", gotPanic)
+	}
+	if b.acquired || lease.dispatchOwner != nil || ownerInPending != nil {
+		t.Fatalf("after panic: acquired=%v owner=%v ownerInPending=%v", b.acquired, lease.dispatchOwner, ownerInPending)
+	}
+	if _, err := b.PrepareAndPoll(nil, -1); err != nil {
+		t.Fatalf("subsequent PrepareAndPoll failed: %v", err)
+	}
+	b.CheckAndDispatch()
+	if baseOps.acquireCalls != 2 || baseOps.releaseCalls != 2 {
+		t.Fatalf("post-panic cycle mismatch: acq=%d rel=%d", baseOps.acquireCalls, baseOps.releaseCalls)
+	}
+}
+
+func TestLeaseDrainPendingAndReleaseNativeResourcesPanicSafety(t *testing.T) {
+	// 1. drainPending runs remaining tasks (including nested appends) and rethrows first panic;
+	// non-busy runOrDefer preserves FIFO through drainPending.
+	var lease nativeDispatchLease
+	var order []string
+	var gotPanic any
+	func() {
+		defer func() { gotPanic = recover() }()
+		lease.runOrDefer(func() {
+			order = append(order, "fn1")
+			lease.runOrDefer(func() {
+				order = append(order, "fn2")
+			})
+			lease.runOrDefer(func() {
+				order = append(order, "fn3")
+				panic("second-panic")
+			})
+			panic("first-panic")
+		})
+	}()
+	if gotPanic != "first-panic" || !slices.Equal(order, []string{"fn1", "fn2", "fn3"}) {
+		t.Fatalf("drainPending panic=%v order=%v", gotPanic, order)
+	}
+	if lease.draining || lease.depth != 0 || len(lease.pending) != 0 {
+		t.Fatalf("lease state dirty after panic: draining=%v depth=%d pending=%d", lease.draining, lease.depth, len(lease.pending))
+	}
+
+	// 2. im.unref() panic must still unref wv, toplevel, and ucm once and stay idempotent.
+	var unrefs []uintptr
+	rt := &Runtime{
+		gObjectUnref: func(obj uintptr) {
+			unrefs = append(unrefs, obj)
+			if obj == 0x901 {
+				panic("im-unref-boom")
+			}
+		},
+	}
+	h := &webViewHost{
+		rt:       rt,
+		im:       &imContext{rt: rt, obj: 0x901},
+		wv:       0x902,
+		toplevel: 0x903,
+		ucm:      0x904,
+	}
+	var gotUnrefPanic any
+	func() {
+		defer func() { gotUnrefPanic = recover() }()
+		h.releaseNativeResources()
+	}()
+	if gotUnrefPanic != "im-unref-boom" {
+		t.Fatalf("releaseNativeResources panic = %v, want im-unref-boom", gotUnrefPanic)
+	}
+	if !slices.Equal(unrefs, []uintptr{0x901, 0x902, 0x903, 0x904}) {
+		t.Fatalf("unrefs after im panic = %v, want [0x901 0x902 0x903 0x904]", unrefs)
+	}
+	h.releaseNativeResources()
+	if len(unrefs) != 4 {
+		t.Fatalf("second releaseNativeResources was not idempotent: %v", unrefs)
+	}
+}
+
+func TestClearWebsiteDataAsyncCallbackAndEvalPaths(t *testing.T) {
+	// 1. ClearWebsiteData async callback: normal, close during cancel unref, close during ClearFinish.
+	for _, mode := range []string{"ok", "close_in_cancel_unref", "close_in_finish"} {
+		t.Run("clear_"+mode, func(t *testing.T) {
+			var m *Manager
+			var cbID uintptr
+			var gotErrs []error
+			var freedErrs int
+			rt := &Runtime{
+				webkitNetworkSessionGetDataManager: func(uintptr) uintptr { return 0x701 },
+				gCancellableNew:                    func() uintptr { return 0x702 },
+				gObjectUnref: func(obj uintptr) {
+					if obj == 0x702 && mode == "close_in_cancel_unref" {
+						m.Close()
+					}
+				},
+				webkitWebsiteDataManagerClear: func(_ uintptr, _ uint32, _ int64, _ uintptr, _ uintptr, id uintptr) {
+					cbID = id
+				},
+				webkitWebsiteDataManagerClearFinish: func(_ uintptr, _ uintptr, gerr **GError) int32 {
+					if mode == "close_in_finish" {
+						*gerr = &GError{Code: 9}
+						m.Close()
+					}
+					return 1
+				},
+				gErrorFree: func(uintptr) { freedErrs++ },
+			}
+			m = NewManager(nil)
+			m.probed, m.available, m.rt, m.session = true, true, rt, 0x700
+			m.ClearWebsiteData(func(err error) { gotErrs = append(gotErrs, err) })
+			if cbID == 0 {
+				t.Fatal("clear callback id not registered")
+			}
+			purego.SyscallN(callbacks.trampClearAsync, 0x701, 0x703, cbID)
+			if len(gotErrs) != 1 {
+				t.Fatalf("%s: gotErrs=%v, want len 1", mode, gotErrs)
+			}
+			if mode == "ok" && gotErrs[0] != nil {
+				t.Fatalf("ok mode returned error: %v", gotErrs[0])
+			}
+			if mode != "ok" && !errors.Is(gotErrs[0], platform.ErrCanceled) {
+				t.Fatalf("%s: err=%v, want ErrCanceled", mode, gotErrs[0])
+			}
+			if mode == "close_in_finish" && freedErrs != 1 {
+				t.Fatalf("close_in_finish did not free GError: %d", freedErrs)
+			}
+		})
+	}
+
+	// 2. h.eval() registration and trampEvalAsync execution (normal JSON + destroy mid-Finish).
+	jsonBytes := cStringBytes(`"ok"`)
+	var cbID uintptr
+	var events []platform.WebViewEvent
+	var destroyInFinish bool
+	var h *webViewHost
+	rt := &Runtime{
+		webkitWebViewEvaluateJS: func(_ uintptr, _ string, _ int64, _ uintptr, _ uintptr, _ uintptr, _ uintptr, id uintptr) {
+			cbID = id
+		},
+		webkitWebViewEvaluateJSFinish: func(uintptr, uintptr, **GError) uintptr {
+			if destroyInFinish {
+				h.destroy()
+			}
+			return 0x880
+		},
+		jscValueToJSON: func(uintptr, uint32) uintptr { return uintptr(unsafe.Pointer(&jsonBytes[0])) },
+		gFree:          func(uintptr) {},
+		gObjectUnref:   func(uintptr) {},
+	}
+	wh := NewManager(nil).NewWindowHosts(WindowCallbacks{
+		Handler: func() platform.Handler {
+			return &testEvalHandler{onEvent: func(ev platform.WebViewEvent) { events = append(events, ev) }}
+		},
+	})
+	h = &webViewHost{wh: wh, mgr: wh.mgr, rt: rt, wv: 0x10}
+	if err := h.eval("1+1", 7); err != nil || cbID == 0 {
+		t.Fatalf("eval failed: err=%v cbID=%d", err, cbID)
+	}
+	purego.SyscallN(callbacks.trampEvalAsync, 0x10, 0x11, cbID)
+	runtime.KeepAlive(jsonBytes)
+	if len(events) != 1 || events[0].Kind != platform.WebViewEventEval || events[0].Result != `"ok"` {
+		t.Fatalf("eval events = %+v, want single result \"ok\"", events)
+	}
+	destroyInFinish = true
+	cbID = 0
+	if err := h.eval("2+2", 8); err != nil || cbID == 0 {
+		t.Fatalf("second eval failed: err=%v cbID=%d", err, cbID)
+	}
+	purego.SyscallN(callbacks.trampEvalAsync, 0x10, 0x12, cbID)
+	if len(events) != 1 || !h.destroyed {
+		t.Fatalf("destroy mid-Finish leaked event: events=%+v destroyed=%v", events, h.destroyed)
+	}
+
+	// 3. AddTestScaleHost handles reentrant wh.Close() inside detachAndDestroy without nil-map panic.
+	whScale := NewManager(nil).NewWindowHosts(WindowCallbacks{})
+	whScale.hosts = map[string]*webViewHost{
+		"s": {wh: whScale, mgr: whScale.mgr, rt: &Runtime{
+			gSignalDisconnect: func(uintptr, uintptr) { whScale.Close() },
+			gObjectUnref:      func(uintptr) {},
+		}, wv: 0x10, sigIDs: []signalBinding{{obj: 0x10, sigID: 1}}},
+	}
+	whScale.AddTestScaleHost("s", 1, nil)
+	if !whScale.closed {
+		t.Fatal("expected whScale closed")
+	}
 }

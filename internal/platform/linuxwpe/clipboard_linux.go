@@ -20,7 +20,7 @@ func (m *Manager) attachClipboard() {
 		return
 	}
 	clip := m.rt.wpeDisplayGetClipboard(m.display)
-	if clip == 0 {
+	if clip == 0 || m.closed {
 		return
 	}
 	callbacks.ensureInit()

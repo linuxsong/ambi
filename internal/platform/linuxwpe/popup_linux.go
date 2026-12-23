@@ -124,8 +124,8 @@ func (h *webViewHost) onOptionMenu(menu, rectPtr uintptr) bool {
 		rt.gObjectRef == nil {
 		return false
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 
 	h.closePopups()
 	if h.destroyed {
@@ -192,8 +192,8 @@ func (h *webViewHost) selectOptionMenu(reqID uint64, ok bool, index int) {
 	if h.destroyed || h.optMenu == nil || h.optMenu.reqID != reqID {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 
 	pm := h.optMenu
 	h.optMenu = nil
@@ -211,8 +211,8 @@ func (h *webViewHost) onContextMenu(menu, hitTest uintptr) bool {
 	if h.destroyed || menu == 0 || rt == nil || rt.gObjectRef == nil {
 		return true
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 
 	h.closePopups()
 	if h.destroyed {
@@ -384,8 +384,8 @@ func (h *webViewHost) activateContextMenu(reqID uint64, ok bool, actionID uint32
 	if h.destroyed || h.ctxMenu == nil || h.ctxMenu.reqID != reqID {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 
 	pm := h.ctxMenu
 	h.ctxMenu = nil

@@ -257,7 +257,7 @@ func (m *Manager) initLocked(rt *Runtime, glibCtx uintptr) error {
 // PrepareAndPoll runs phase 1 of the unified GLib + baseFDs unix.Ppoll wait.
 // Callers must invoke CheckAndDispatch after releasing any display read locks.
 func (m *Manager) PrepareAndPoll(baseFDs []unix.PollFd, maxWait time.Duration) (int, error) {
-	if m == nil || m.bridge == nil {
+	if m == nil || m.closed || m.bridge == nil {
 		return 0, platform.ErrUnsupported
 	}
 	return m.bridge.PrepareAndPoll(baseFDs, maxWait)
@@ -265,7 +265,7 @@ func (m *Manager) PrepareAndPoll(baseFDs []unix.PollFd, maxWait time.Duration) (
 
 // CheckAndDispatch runs phase 2 of the unified GLib poll cycle.
 func (m *Manager) CheckAndDispatch() {
-	if m != nil && m.bridge != nil {
+	if m != nil && !m.closed && m.bridge != nil {
 		m.bridge.CheckAndDispatch()
 	}
 }
@@ -394,6 +394,10 @@ func (m *Manager) ClearWebsiteData(done func(error)) {
 			rt.gObjectUnref(op.cancel)
 		}
 		if m.closed {
+			if op.done != nil {
+				cancelErr := fmt.Errorf("linuxwpe: ClearWebsiteData canceled on close: %w", platform.ErrCanceled)
+				cbLease.runOrDefer(func() { op.done(cancelErr) })
+			}
 			return
 		}
 		var gerr *GError
@@ -411,6 +415,10 @@ func (m *Manager) ClearWebsiteData(done func(error)) {
 			}
 		}
 		if m.closed {
+			if op.done != nil {
+				cancelErr := fmt.Errorf("linuxwpe: ClearWebsiteData canceled on close: %w", platform.ErrCanceled)
+				cbLease.runOrDefer(func() { op.done(cancelErr) })
+			}
 			return
 		}
 		postDone(err)
@@ -474,6 +482,13 @@ func (m *Manager) Close() {
 	defer lease.leave()
 
 	m.closed = true
+	snapBridge := m.bridge
+	m.bridge = nil
+	m.available = false
+	if snapBridge != nil {
+		lease.runOrDefer(snapBridge.Release)
+	}
+
 	for wh := range m.windows {
 		wh.Close()
 	}
@@ -487,17 +502,11 @@ func (m *Manager) Close() {
 	snapSession := m.session
 	snapWebCtx := m.webCtx
 	snapDisplay := m.display
-	snapBridge := m.bridge
 	m.session = 0
 	m.webCtx = 0
 	m.display = 0
-	m.bridge = nil
-	m.available = false
 
 	lease.runOrDefer(func() {
-		if snapBridge != nil {
-			snapBridge.Release()
-		}
 		if rt != nil {
 			if rt.gObjectUnref != nil {
 				if snapSession != 0 {
@@ -567,6 +576,9 @@ func (wh *WindowHosts) AddTestScaleHost(id string, initialScale float64, onScale
 	}
 	if prev := wh.hosts[id]; prev != nil {
 		wh.detachAndDestroy(id)
+		if wh.closed {
+			return
+		}
 	}
 	if math.IsNaN(initialScale) || math.IsInf(initialScale, 0) || initialScale <= 0 {
 		initialScale = 1

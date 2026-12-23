@@ -45,6 +45,12 @@ func (l *nativeDispatchLease) enter() {
 	l.depth++
 }
 
+func (l *nativeDispatchLease) clearDispatchOwner(owner *GLibPpollBridge) {
+	if l.dispatchOwner == owner {
+		l.dispatchOwner = nil
+	}
+}
+
 func (l *nativeDispatchLease) leave() {
 	if l.depth > 0 {
 		l.depth--
@@ -55,19 +61,35 @@ func (l *nativeDispatchLease) leave() {
 	l.drainPending()
 }
 
+func runProtected(hasPanic *bool, firstPanic *any, fn func()) {
+	if fn == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil && !*hasPanic {
+			*hasPanic = true
+			*firstPanic = r
+		}
+	}()
+	fn()
+}
+
 func (l *nativeDispatchLease) drainPending() {
 	l.draining = true
+	var hasPanic bool
+	var firstPanic any
 	defer func() {
 		clear(l.pending)
 		l.pending = l.pending[:0]
 		l.draining = false
+		if hasPanic {
+			panic(firstPanic)
+		}
 	}()
 	for i := 0; i < len(l.pending); i++ {
 		fn := l.pending[i]
 		l.pending[i] = nil
-		if fn != nil {
-			fn()
-		}
+		runProtected(&hasPanic, &firstPanic, fn)
 	}
 }
 
@@ -75,9 +97,9 @@ func (l *nativeDispatchLease) runOrDefer(fn func()) {
 	if fn == nil {
 		return
 	}
+	l.pending = append(l.pending, fn)
 	if l.busy() {
-		l.pending = append(l.pending, fn)
 		return
 	}
-	fn()
+	l.drainPending()
 }

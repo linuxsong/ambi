@@ -60,9 +60,8 @@ func withLiveIM(ctx uintptr, fn func(*imContext)) {
 	if !st.liveNative() {
 		return
 	}
-	h := st.host
-	h.beginNative()
-	defer h.endNative()
+	lease := st.host.enterNative()
+	defer lease.leave()
 	fn(st)
 }
 
@@ -103,10 +102,6 @@ func fillPreeditOutputs(st *imContext, outTextPtr, outUnderlinesPtr, outCursorPt
 				return
 			}
 		}
-	}
-	if !st.liveNative() {
-		rollbackPreedit(rt, textPtr, listPtr, ulPtr, outTextPtr, outUnderlinesPtr, outCursorPtr)
-		return
 	}
 	if outTextPtr != 0 {
 		*(*uintptr)(cPtr(outTextPtr)) = textPtr
@@ -339,8 +334,8 @@ func (st *imContext) emitTextInput() {
 		return
 	}
 	h := st.host
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 
 	var ti platform.WebViewTextInput
 	if st.focused {
@@ -375,9 +370,8 @@ func (st *imContext) emitNoArg(sigName string) {
 		st.rt.gValueSetObject == nil || st.rt.gSignalEmitv == nil || st.rt.gValueUnset == nil {
 		return
 	}
-	h := st.host
-	h.beginNative()
-	defer h.endNative()
+	lease := st.host.enterNative()
+	defer lease.leave()
 
 	sigID := st.rt.gSignalLookup(sigName, st.rt.imGType)
 	if sigID == 0 || !st.liveNative() {
@@ -397,9 +391,8 @@ func (st *imContext) emitCommit(text string) {
 		st.rt.gSignalEmitv == nil || st.rt.gValueUnset == nil {
 		return
 	}
-	h := st.host
-	h.beginNative()
-	defer h.endNative()
+	lease := st.host.enterNative()
+	defer lease.leave()
 
 	sigID := st.rt.gSignalLookup("committed", st.rt.imGType)
 	if sigID == 0 || !st.liveNative() {
@@ -420,9 +413,8 @@ func (st *imContext) handleIME(ev platform.HostIMEEvent) bool {
 	if !st.liveNative() {
 		return false
 	}
-	h := st.host
-	h.beginNative()
-	defer h.endNative()
+	lease := st.host.enterNative()
+	defer lease.leave()
 
 	switch ev.Kind {
 	case platform.HostIMEPreedit:

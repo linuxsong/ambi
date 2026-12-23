@@ -105,9 +105,8 @@ type webViewHost struct {
 	lastX, lastY  float64
 	heldButtons   platform.PointerButtons
 
-	destroyed      bool
-	nativeReleased bool
-	soloLease      nativeDispatchLease
+	destroyed bool
+	soloLease nativeDispatchLease
 }
 
 func (h *webViewHost) lease() *nativeDispatchLease {
@@ -120,12 +119,10 @@ func (h *webViewHost) lease() *nativeDispatchLease {
 	return &h.soloLease
 }
 
-func (h *webViewHost) beginNative() {
-	h.lease().enter()
-}
-
-func (h *webViewHost) endNative() {
-	h.lease().leave()
+func (h *webViewHost) enterNative() *nativeDispatchLease {
+	l := h.lease()
+	l.enter()
+	return l
 }
 
 func (h *webViewHost) nativeViewReady() bool {
@@ -293,7 +290,7 @@ func (wh *WindowHosts) createHost(s platform.HostSpec, scale float32) (*webViewH
 		unref(wv)
 		rollbackUCM()
 		if wpeView == 0 {
-			return nil, fmt.Errorf("linuxwpe: WPEView/WPEToplevel creation failed")
+			return nil, errors.New("linuxwpe: WPEView/WPEToplevel creation failed")
 		}
 		return nil, platform.ErrUnsupported
 	}
@@ -301,7 +298,7 @@ func (wh *WindowHosts) createHost(s platform.HostSpec, scale float32) (*webViewH
 	if tl == 0 {
 		unref(wv)
 		rollbackUCM()
-		return nil, fmt.Errorf("linuxwpe: WPEView/WPEToplevel creation failed")
+		return nil, errors.New("linuxwpe: WPEView/WPEToplevel creation failed")
 	}
 	if !stillLive() {
 		unref(tl)
@@ -573,8 +570,8 @@ func (h *webViewHost) destroy() {
 		return
 	}
 	h.destroyed = true
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 
 	rt := h.rt
 	// Sever all inbound routes before canceling requests so any synchronous
@@ -602,75 +599,90 @@ func (h *webViewHost) destroy() {
 		h.mgr.activeViews--
 	}
 
-	h.lease().runOrDefer(h.releaseNativeResources)
+	lease.runOrDefer(h.releaseNativeResources)
 }
 
 func (h *webViewHost) releaseNativeResources() {
-	if h.nativeReleased {
-		return
-	}
-	h.nativeReleased = true
 	rt := h.rt
+	var hasPanic bool
+	var firstPanic any
 
-	if h.ucm != 0 && rt != nil {
-		rt.unregisterScriptMessageHandler(h.ucm, "ambi", 0)
-		if len(h.worldCName) > 0 {
-			rt.unregisterScriptMessageHandler(h.ucm, "ambiFocus", uintptr(unsafe.Pointer(&h.worldCName[0])))
-			runtime.KeepAlive(h.worldCName)
-		}
-		if rt.webkitUserContentManagerRemoveScripts != nil {
-			rt.webkitUserContentManagerRemoveScripts(h.ucm)
-		}
+	// Snapshot and clear every owned handle up front so reentrancy or panics
+	// never double-unref, and run each teardown stage under recover protection.
+	ucm := h.ucm
+	h.ucm = 0
+	wv := h.wv
+	h.wv = 0
+	im := h.im
+	h.im = nil
+	wpeView := h.wpeView
+	wasFocused := h.focused
+	h.wpeView = 0
+	h.focused = false
+	toplevel := h.toplevel
+	h.toplevel = 0
+
+	if ucm != 0 && rt != nil {
+		runProtected(&hasPanic, &firstPanic, func() {
+			rt.unregisterScriptMessageHandler(ucm, "ambi", 0)
+			if len(h.worldCName) > 0 {
+				rt.unregisterScriptMessageHandler(ucm, "ambiFocus", uintptr(unsafe.Pointer(&h.worldCName[0])))
+				runtime.KeepAlive(h.worldCName)
+			}
+			if rt.webkitUserContentManagerRemoveScripts != nil {
+				rt.webkitUserContentManagerRemoveScripts(ucm)
+			}
+		})
 	}
-	if h.wv != 0 && rt != nil {
+	if wv != 0 && rt != nil {
 		if rt.webkitWebViewStopLoading != nil {
-			rt.webkitWebViewStopLoading(h.wv)
+			runProtected(&hasPanic, &firstPanic, func() { rt.webkitWebViewStopLoading(wv) })
 		}
-		if h.im != nil && rt.webkitWebViewSetIMContext != nil {
-			rt.webkitWebViewSetIMContext(h.wv, 0)
+		if im != nil && rt.webkitWebViewSetIMContext != nil {
+			runProtected(&hasPanic, &firstPanic, func() { rt.webkitWebViewSetIMContext(wv, 0) })
 		}
 	}
-	if h.im != nil {
-		h.im.unref()
-		h.im = nil
+	if im != nil {
+		runProtected(&hasPanic, &firstPanic, im.unref)
 	}
-	if h.wpeView != 0 {
-		if rt != nil {
-			if h.focused && rt.wpeViewFocusOut != nil {
-				rt.wpeViewFocusOut(h.wpeView)
+	if wpeView != 0 && rt != nil {
+		runProtected(&hasPanic, &firstPanic, func() {
+			if wasFocused && rt.wpeViewFocusOut != nil {
+				rt.wpeViewFocusOut(wpeView)
 			}
 			if rt.wpeViewSetVisible != nil {
-				rt.wpeViewSetVisible(h.wpeView, 0)
+				rt.wpeViewSetVisible(wpeView, 0)
 			}
 			if rt.wpeViewUnmap != nil {
-				rt.wpeViewUnmap(h.wpeView)
+				rt.wpeViewUnmap(wpeView)
 			}
 			if rt.wpeViewSetToplevel != nil {
-				rt.wpeViewSetToplevel(h.wpeView, 0)
+				rt.wpeViewSetToplevel(wpeView, 0)
 			}
-		}
-		h.focused = false
-		h.wpeView = 0
+		})
 	}
-	unref := func(obj uintptr) {
-		if obj != 0 && rt != nil && rt.gObjectUnref != nil {
-			rt.gObjectUnref(obj)
+	if rt != nil && rt.gObjectUnref != nil {
+		if wv != 0 {
+			runProtected(&hasPanic, &firstPanic, func() { rt.gObjectUnref(wv) })
+		}
+		if toplevel != 0 {
+			runProtected(&hasPanic, &firstPanic, func() { rt.gObjectUnref(toplevel) })
+		}
+		if ucm != 0 {
+			runProtected(&hasPanic, &firstPanic, func() { rt.gObjectUnref(ucm) })
 		}
 	}
-	unref(h.wv)
-	h.wv = 0
-	unref(h.toplevel)
-	h.toplevel = 0
-	unref(h.ucm)
-	h.ucm = 0
+	if hasPanic {
+		panic(firstPanic)
+	}
 }
 
 func (h *webViewHost) sync(s platform.HostSpec, scale float32) {
 	if h.destroyed {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 
 	h.spec = s
 	wasVisible := h.visible
@@ -717,8 +729,8 @@ func (h *webViewHost) applyScale(scale float32) {
 	if sc == h.scale {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	if h.nativeToplevelReady() && h.rt.wpeToplevelScaleChanged != nil {
 		h.rt.wpeToplevelScaleChanged(h.toplevel, sc)
 	}
@@ -739,8 +751,8 @@ func (h *webViewHost) applyGeometry(s platform.HostSpec, scale float32) {
 	if h.destroyed {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	h.applyScale(scale)
 	if h.destroyed {
 		return
@@ -824,8 +836,8 @@ func (h *webViewHost) onBufferRendered(buf uintptr) {
 		rt.wpeBufferImportToPixels == nil || rt.gBytesGetData == nil {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 
 	w := int(rt.wpeBufferGetWidth(buf))
 	ht := int(rt.wpeBufferGetHeight(buf))
@@ -873,8 +885,8 @@ func (h *webViewHost) onCursorChanged(name string) {
 	if h.destroyed {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	h.postEvent(platform.WebViewEvent{
 		Kind:   platform.WebViewEventCursor,
 		Cursor: MapCursorName(name),
@@ -885,8 +897,8 @@ func (h *webViewHost) url() string {
 	if !h.nativeViewReady() || h.rt.webkitWebViewGetURI == nil {
 		return ""
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	return goString(h.rt.webkitWebViewGetURI(h.wv))
 }
 
@@ -906,8 +918,8 @@ func (h *webViewHost) navigate(raw string) error {
 	if !h.nativeViewReady() || h.rt.webkitWebViewLoadURI == nil {
 		return platform.ErrUnsupported
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	if !h.allows(raw) {
 		return fmt.Errorf("linuxwpe: WebView navigation denied")
 	}
@@ -924,8 +936,8 @@ func (h *webViewHost) back() {
 	if !h.nativeViewReady() || h.rt.webkitWebViewGoBack == nil {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	h.rt.webkitWebViewGoBack(h.wv)
 }
 
@@ -933,8 +945,8 @@ func (h *webViewHost) reload() error {
 	if !h.nativeViewReady() || h.rt.webkitWebViewReload == nil {
 		return platform.ErrUnsupported
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	if h.terminated {
 		if h.pending != "" {
 			return h.navigate(h.pending)
@@ -952,8 +964,8 @@ func (h *webViewHost) reload() error {
 }
 
 func (h *webViewHost) finishEvalCallback(cbID uintptr, reqID uint64, rt *Runtime, wv, res uintptr) {
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	delete(h.pendingEvals, cbID)
 	if h.destroyed {
 		return
@@ -1006,8 +1018,8 @@ func (h *webViewHost) eval(js string, reqID uint64) error {
 	if h.terminated || !h.nativeViewReady() || h.rt.webkitWebViewEvaluateJS == nil || h.rt.webkitWebViewEvaluateJSFinish == nil {
 		return platform.ErrUnavailable
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	callbacks.ensureInit()
 	rt := h.rt
 	callbacks.mu.Lock()
@@ -1021,13 +1033,6 @@ func (h *webViewHost) eval(js string, reqID uint64) error {
 	}
 	callbacks.mu.Unlock()
 
-	if !h.nativeViewReady() {
-		callbacks.mu.Lock()
-		delete(callbacks.evalAsyncHandlers, cbID)
-		callbacks.mu.Unlock()
-		delete(h.pendingEvals, cbID)
-		return platform.ErrUnavailable
-	}
 	rt.webkitWebViewEvaluateJS(h.wv, js, int64(len(js)), 0, 0, 0, callbacks.trampEvalAsync, cbID)
 	return nil
 }
@@ -1062,8 +1067,8 @@ func (h *webViewHost) onLoadChanged(ev uint32) {
 	if h.destroyed {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	switch ev {
 	case webkitLoadStarted:
 		h.terminated = false
@@ -1100,8 +1105,8 @@ func (h *webViewHost) onLoadFailed(_ uint32, failingURIPtr, gerrPtr uintptr) boo
 	if h.destroyed {
 		return true
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 
 	domain, code, msg := readGError(gerrPtr)
 	failingURI := goString(failingURIPtr)
@@ -1148,8 +1153,8 @@ func (h *webViewHost) onNotifyURI() {
 	if h.destroyed {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	u := h.url()
 	if h.destroyed {
 		return
@@ -1164,8 +1169,8 @@ func (h *webViewHost) onNotifyTitle() {
 	if !h.nativeViewReady() || h.rt.webkitWebViewGetTitle == nil {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	title := goString(h.rt.webkitWebViewGetTitle(h.wv))
 	if h.destroyed {
 		return
@@ -1182,8 +1187,8 @@ func (h *webViewHost) onDecidePolicy(decision uintptr, policyType uint32) bool {
 		rt.webkitPolicyDecisionUse == nil || rt.webkitPolicyDecisionIgnore == nil {
 		return false
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	switch policyType {
 	case webkitPolicyDecisionNavigationAction:
 		if rt.webkitNavPolicyDecisionGetAction == nil || rt.webkitNavActionGetRequest == nil || rt.webkitURIRequestGetURI == nil {
@@ -1242,8 +1247,8 @@ func (h *webViewHost) onCreate(navAction uintptr) uintptr {
 		h.rt.webkitNavActionGetRequest == nil || h.rt.webkitURIRequestGetURI == nil {
 		return 0
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	req := h.rt.webkitNavActionGetRequest(navAction)
 	if req == 0 || h.destroyed {
 		return 0
@@ -1267,12 +1272,14 @@ func (h *webViewHost) emitNewWindow(u string) {
 func (h *webViewHost) onScriptMessage(jscVal uintptr, isFocusWorld bool) {
 	rt := h.rt
 	if h.destroyed || jscVal == 0 || rt == nil ||
-		rt.jscValueIsString == nil || rt.jscValueToString == nil ||
-		rt.jscValueIsString(jscVal) == 0 {
+		rt.jscValueIsString == nil || rt.jscValueToString == nil {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
+	if rt.jscValueIsString(jscVal) == 0 {
+		return
+	}
 	cstr := rt.jscValueToString(jscVal)
 	if cstr == 0 {
 		return
@@ -1310,8 +1317,8 @@ func (h *webViewHost) leaveFocus(delta int) {
 	if h.destroyed || !h.focused {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	h.focused = false
 	if h.nativeWPEViewReady() && h.rt.wpeViewFocusOut != nil {
 		h.rt.wpeViewFocusOut(h.wpeView)
@@ -1326,8 +1333,8 @@ func (h *webViewHost) onScriptDialog(dialog uintptr) bool {
 	if h.destroyed || dialog == 0 || rt == nil || rt.webkitScriptDialogGetType == nil {
 		return false
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	kind := rt.webkitScriptDialogGetType(dialog)
 	if h.destroyed {
 		return true
@@ -1394,8 +1401,8 @@ func (h *webViewHost) onFileChooser(req uintptr) bool {
 		rt.webkitFileChooserGetSelectMultiple == nil || rt.gObjectRef == nil {
 		return false
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	if h.terminated {
 		if rt.webkitFileChooserCancel != nil {
 			rt.webkitFileChooserCancel(req)
@@ -1420,8 +1427,8 @@ func (h *webViewHost) onProcessTerminated(_ uint32) {
 	if h.destroyed {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	h.terminated = true
 	h.loading = false
 	if h.im != nil {
@@ -1467,8 +1474,8 @@ func (h *webViewHost) finishRequest(r webRequest, ok bool, text string, paths []
 	if r.obj == 0 || rt == nil {
 		return
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	closeDialog := func() {
 		if rt.webkitScriptDialogClose != nil {
 			rt.webkitScriptDialogClose(r.obj)
@@ -1513,8 +1520,8 @@ func (h *webViewHost) finishRequest(r webRequest, ok bool, text string, paths []
 }
 
 func (h *webViewHost) cancelRequests() {
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	h.closePopups()
 	if len(h.requests) == 0 {
 		return
@@ -1539,8 +1546,8 @@ func (h *webViewHost) dispatchWPEEvent(ev uintptr) {
 		return
 	}
 	rt := h.rt
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	if rt.wpeEventUnref != nil {
 		defer rt.wpeEventUnref(ev)
 	}
@@ -1554,8 +1561,8 @@ func (h *webViewHost) pointer(ev platform.PointerEvent) bool {
 		return false
 	}
 	rt := h.rt
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 
 	ts := wpeTimestamp()
 	x, y := float64(ev.X), float64(ev.Y)
@@ -1648,8 +1655,8 @@ func (h *webViewHost) scroll(ev platform.ScrollEvent) bool {
 	if ev.Pinch || !h.nativeWPEViewReady() || h.rt.wpeEventScrollNew == nil {
 		return false
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	dx, dy, precise, isStop := ScrollDeltas(ev)
 	src := wpeInputSourceMouse
 	if ev.Precise {
@@ -1668,8 +1675,8 @@ func (h *webViewHost) key(ev platform.KeyEvent) bool {
 	if !h.nativeWPEViewReady() || h.rt.wpeEventKeyboardNew == nil {
 		return false
 	}
-	h.beginNative()
-	defer h.endNative()
+	lease := h.enterNative()
+	defer lease.leave()
 	if IsPasteKey(ev) {
 		h.mgr.syncExternalClipboardToWPE()
 		if !h.nativeWPEViewReady() || h.rt.wpeEventKeyboardNew == nil {

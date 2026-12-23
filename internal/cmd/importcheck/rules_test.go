@@ -556,6 +556,35 @@ func TestRulesMatrixTable(t *testing.T) {
 			wantSub:  "low-level internal packages must not import public packages",
 		},
 		{
+			name: "swrender_allows_stdlib_scene_and_self",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/internal/swrender",
+				Imports:    []string{"image", "math", "sync", modPrefix + "/internal/scene", modPrefix + "/internal/swrender/sub"},
+			},
+		},
+		{
+			name:     "swrender_rejects_gpu",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/swrender", Imports: []string{gpuPkg}},
+			wantFail: true,
+			wantSub:  "swrender uses stdlib and internal/scene only",
+		},
+		{
+			name:     "swrender_subpkg_rejects_paint_and_text_and_platform",
+			spec:     loadSpec{target: darwin, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/swrender/sub", Imports: []string{modPrefix + "/internal/paint", modPrefix + "/internal/text", modPrefix + "/internal/platform"}},
+			wantFail: true,
+			wantSub:  "swrender uses stdlib and internal/scene only",
+		},
+		{
+			name:     "swrender_rejects_external_dep",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/swrender", Imports: []string{puregoPkg}},
+			wantFail: true,
+			wantSub:  "swrender uses stdlib and internal/scene only",
+		},
+		{
 			name: "p1_2_internal_cmd_gen_loads_excluded",
 			spec: loadSpec{target: linux, cgoEnabled: "0"},
 			pkg:  pkgInfo{ImportPath: modPrefix + "/internal/loads/bench", Imports: []string{modPrefix + "/core"}},

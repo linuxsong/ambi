@@ -556,33 +556,56 @@ func TestWaylandAbandoningIsStickyAndBlocksLateDestroy(t *testing.T) {
 		t.Fatal("HoldDestroy succeeded while ffiTripped")
 	}
 
-	// Check recoverable window: hold cleared in shutdownHook (before terminal decision point).
+	// Check recoverable window: hold cleared during ShuttingDown before terminal decision point.
 	var recDestroy, recDisconnect int
+	var releasedProxies []uintptr
 	p3 := &Platform{
 		display: 2,
 		wake:    [2]int{-1, -1},
 		windows: make(map[uintptr]*window),
-		proxies: map[uintptr]struct{}{77: {}},
+		proxies: map[uintptr]struct{}{30: {}, 77: {}},
 		tokens:  make(map[uintptr]uintptr),
 		client: &client{
 			version:      func(uintptr) uint32 { return 1 },
 			destroyProxy: func(uintptr) { recDestroy++ },
-			disconnect:   func(uintptr) { recDisconnect++ },
+			marshal: func(proxy uintptr, _ uint32, _ *wlInterface, _ uint32, flags uint32, _ *uintptr) uintptr {
+				if flags == 1 {
+					releasedProxies = append(releasedProxies, proxy)
+				}
+				return 0
+			},
+			disconnect: func(uintptr) { recDisconnect++ },
 		},
 	}
 	w3 := &window{p: p3, surface: 30, handler: &waylandLifecycleSpyHandler{}}
+	wSib := &window{p: p3, surface: 31, handler: &waylandLifecycleSpyHandler{}}
 	p3.windows[w3.surface] = w3
+	p3.windows[wSib.surface] = wSib
 	rel3 := w3.HoldDestroy()
+	relSib := wSib.HoldDestroy()
+	p3.advanceLifecycle(lifecycleShuttingDown)
 	w3.Close()
-	p3.shutdownHook = func() {
-		rel3()
-		p3.drainPostedForTest()
+	if w3.destroyed {
+		t.Fatal("w3 destroyed while its hold was active")
 	}
-	// Run shutdownHook manually as Run does before shutdown().
-	p3.shutdownHook()
+	// Release w3's hold while sibling hold still keeps activeDestroyHolds > 0.
+	rel3()
+	p3.drainPostedForTest()
+	p3.FlushPendingDestroys()
+	if w3.destroyed || len(releasedProxies) != 0 {
+		t.Fatalf("w3 destroyed prematurely with sibling hold active: destroyed=%v released=%v", w3.destroyed, releasedProxies)
+	}
+	// Clear sibling hold before shutdown crosses its terminal decision point.
+	relSib()
+	p3.drainPostedForTest()
+	p3.FlushPendingDestroys()
+	if !w3.destroyed || len(releasedProxies) != 1 || releasedProxies[0] != 30 {
+		t.Fatalf("FlushPendingDestroys did not release w3.surface=30: destroyed=%v released=%v", w3.destroyed, releasedProxies)
+	}
 	p3.shutdown()
-	if recDestroy != 1 || recDisconnect != 1 || !w3.destroyed {
-		t.Fatalf("recoverable shutdown failed: destroy=%d disconnect=%d destroyed=%v", recDestroy, recDisconnect, w3.destroyed)
+	if recDestroy != 1 || recDisconnect != 1 || !w3.destroyed || !wSib.destroyed {
+		t.Fatalf("recoverable shutdown failed: destroy=%d disconnect=%d destroyed=(%v,%v)",
+			recDestroy, recDisconnect, w3.destroyed, wSib.destroyed)
 	}
 }
 

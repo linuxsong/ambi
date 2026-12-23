@@ -182,7 +182,9 @@ func (s *inputSeat) focus(w *window) {
 				old.handler.FocusChanged(false)
 			}
 			if w == nil && s.focused == nil {
-				s.trayLoss = loss.commit()
+				if armed := loss.commit(); armed.deadline != nil {
+					s.trayLoss = armed
+				}
 			}
 		} else if old.handler != nil {
 			old.handler.FocusChanged(false)

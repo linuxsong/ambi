@@ -1510,12 +1510,16 @@ func (w *window) retire() {
 		p.feedbackMu.Unlock()
 	}
 	w.detachTreeOnClose()
-	w.p.cancelWindowExports(w, true)
-	w.p.releaseWindowActiveExports(w)
+	if p != nil {
+		p.cancelWindowExports(w, true)
+		p.releaseWindowActiveExports(w)
+	}
 	w.closeWebHosts()
 	w.closeAccessibility()
 	w.cancelActivation()
-	w.p.input.windowClosed(w)
+	if p != nil {
+		p.input.windowClosed(w)
+	}
 }
 
 func (w *window) Close() {

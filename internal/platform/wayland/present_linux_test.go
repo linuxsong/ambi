@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/linuxwpe"
 )
 
 type mockMarshalCall struct {
@@ -1514,11 +1515,15 @@ func TestWaylandRetireDuringHoldSilencesAllProxiesAndCompletePresent(t *testing.
 			w.inFlightPresents, w.callback, w.feedback)
 	}
 
-	// Unlistened leave event on removed surface with nil seat focus must not invoke focus(nil).
-	seat.trayLoss = trayFocusLoss{deadline: new(time.Time)}
+	// Unlistened leave event on removed surface must neither change another
+	// focused window nor clear an armed trayLoss deadline.
+	otherWin := &window{handler: &retireOrderSpyHandler{}}
+	deadline := time.Now().Add(time.Second)
+	seat.focused = otherWin
+	seat.trayLoss = trayFocusLoss{deadline: &deadline, armed: deadline}
 	seat.keyboardEvent(2, []uintptr{10, surf})
-	if seat.focused != nil {
-		t.Fatal("unexpected focus mutation on stale leave")
+	if seat.focused != otherWin || deadline.IsZero() {
+		t.Fatalf("stale leave mutated unrelated focus/trayLoss: focused=%v deadline=%v", seat.focused, deadline)
 	}
 
 	hold()
@@ -1559,6 +1564,23 @@ func TestWaylandFeedbackCallbacksNoDoubleFreeAndRegisterFailureFallback(t *testi
 	mc.mu.Unlock()
 	if destCB != 1 || destFB != 1 {
 		t.Fatalf("feedback destroy counts = (cb:%d fb:%d), want (1, 1)", destCB, destFB)
+	}
+
+	// cancelFeedback clears w.feedback while leaving pf.feedbackProxy non-zero;
+	// abortPresentationFeedback must hit the ok==false branch without double-freeing.
+	pfCancel := w.PreparePresent().(*waylandPresentFrame)
+	pfCancel.BeforePresent()
+	fbCancel := pfCancel.feedbackProxy.Load()
+	if fbCancel == 0 {
+		t.Fatal("expected presentation feedback proxy")
+	}
+	w.cancelFeedback()
+	w.abortPresentationFeedback(pfCancel)
+	mc.mu.Lock()
+	destCancelFB := mc.destroyed[fbCancel]
+	mc.mu.Unlock()
+	if destCancelFB != 1 {
+		t.Fatalf("cancelFeedback + abortPresentationFeedback destroyed proxy %d times, want 1", destCancelFB)
 	}
 
 	// Failure inside listenFeedbackLocked (lines 624/684) under skipNativeCleanup
@@ -1608,10 +1630,10 @@ func TestWaylandFeedbackCallbacksNoDoubleFreeAndRegisterFailureFallback(t *testi
 }
 
 func TestWaylandApplyConfigurePlanOrderAndReentrancyGuards(t *testing.T) {
-	newWin := func(t *testing.T) (*Platform, *window, *retireOrderSpyHandler) {
+	newWin := func(t *testing.T) (*window, *retireOrderSpyHandler) {
 		t.Helper()
 		mc := newMockWaylandClient()
-		p, w, _ := newTestWaylandWindow(mc)
+		_, w, _ := newTestWaylandWindow(mc)
 		spy := &retireOrderSpyHandler{}
 		w.handler = spy
 		w.options.Resizable = true
@@ -1623,14 +1645,24 @@ func TestWaylandApplyConfigurePlanOrderAndReentrancyGuards(t *testing.T) {
 		w.pacing.configured = true
 		w.pacing.callbackDue = time.Time{}
 		w.pacing.lastNoCommit = time.Time{}
-		return p, w, spy
+		return w, spy
 	}
 
 	t.Run("ordered-5-step-dispatch", func(t *testing.T) {
-		_, w, spy := newWin(t)
+		w, spy := newWin(t)
+		w.webHosts = linuxwpe.NewManager(w.p.Post).NewWindowHosts(linuxwpe.WindowCallbacks{
+			Scale: func() float32 { return w.scale },
+			Live:  func() bool { return !w.closed },
+		})
+		w.webHosts.AddTestScaleHost("wv", 1, func(sc float64) {
+			spy.events = append(spy.events, "syncscale")
+			if sc != 2 {
+				t.Errorf("SyncScale got %v, want 2", sc)
+			}
+		})
 		w.scale120 = 240 // triggers scaleChanged (1 -> 2)
 		w.applyConfigure(wlConfigureState{csd: false, maximized: true, suspended: true, width: 800, height: 600, hasToplevel: true})
-		want := []string{"titlebar", "state", "resized", "frame"}
+		want := []string{"titlebar", "state", "syncscale", "resized", "frame"}
 		if !slices.Equal(spy.events, want) {
 			t.Fatalf("events = %v, want %v", spy.events, want)
 		}
@@ -1639,8 +1671,52 @@ func TestWaylandApplyConfigurePlanOrderAndReentrancyGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("hide-in-syncscale-stops-remaining", func(t *testing.T) {
+		w, spy := newWin(t)
+		w.webHosts = linuxwpe.NewManager(w.p.Post).NewWindowHosts(linuxwpe.WindowCallbacks{
+			Scale: func() float32 { return w.scale },
+			Live:  func() bool { return !w.closed },
+		})
+		w.webHosts.AddTestScaleHost("wv", 1, func(float64) {
+			spy.events = append(spy.events, "syncscale")
+			w.hideSurface()
+		})
+		w.scale120 = 240
+		w.applyConfigure(wlConfigureState{csd: false, maximized: true, suspended: true, width: 800, height: 600, hasToplevel: true})
+		want := []string{"titlebar", "state", "syncscale", "visibility"}
+		if !slices.Equal(spy.events, want) {
+			t.Fatalf("events = %v, want %v", spy.events, want)
+		}
+	})
+
+	t.Run("setcontentsize-in-syncscale-blocks-stale-resized", func(t *testing.T) {
+		w, spy := newWin(t)
+		tp := &trayPanel{window: w, panelWidth: 300, panelHeight: 200}
+		w.panel = tp
+		w.webHosts = linuxwpe.NewManager(w.p.Post).NewWindowHosts(linuxwpe.WindowCallbacks{
+			Scale: func() float32 { return w.scale },
+			Live:  func() bool { return !w.closed },
+		})
+		w.webHosts.AddTestScaleHost("wv", 1, func(float64) {
+			spy.events = append(spy.events, "syncscale")
+			genBefore := tp.notifyGen
+			tp.SetContentSize(480, 360)
+			if tp.notifyGen != genBefore+1 {
+				t.Errorf("SetContentSize did not increment notifyGen: before=%d after=%d", genBefore, tp.notifyGen)
+			}
+		})
+		w.scale120 = 240
+		w.applyConfigure(wlConfigureState{suspended: true, width: 800, height: 600, hasToplevel: true})
+		if len(spy.sizes) != 1 || spy.sizes[0][0] != 480 || spy.sizes[0][1] != 360 {
+			t.Fatalf("expected only SetContentSize(480,360) Resized, got %v (events=%v)", spy.sizes, spy.events)
+		}
+		if slices.Contains(spy.events, "frame") {
+			t.Fatalf("stale revokePresentation leaked after SetContentSize: %v", spy.events)
+		}
+	})
+
 	t.Run("close-in-titlebar-stops-remaining", func(t *testing.T) {
-		_, w, spy := newWin(t)
+		w, spy := newWin(t)
 		spy.onTitleBar = func() { w.Close() }
 		w.applyConfigure(wlConfigureState{csd: false, maximized: true, suspended: true, width: 800, height: 600, hasToplevel: true})
 		want := []string{"titlebar", "closed"}
@@ -1650,7 +1726,7 @@ func TestWaylandApplyConfigurePlanOrderAndReentrancyGuards(t *testing.T) {
 	})
 
 	t.Run("hide-activate-aba-in-titlebar-stops-stale-plan", func(t *testing.T) {
-		_, w, spy := newWin(t)
+		w, spy := newWin(t)
 		spy.onTitleBar = func() {
 			w.hideSurface()
 			w.activateSurface()
@@ -1663,7 +1739,7 @@ func TestWaylandApplyConfigurePlanOrderAndReentrancyGuards(t *testing.T) {
 	})
 
 	t.Run("setsize-in-titlebar-blocks-stale-resized", func(t *testing.T) {
-		_, w, spy := newWin(t)
+		w, spy := newWin(t)
 		spy.onTitleBar = func() {
 			w.SetSize(500, 400)
 		}
@@ -1678,7 +1754,7 @@ func TestWaylandApplyConfigurePlanOrderAndReentrancyGuards(t *testing.T) {
 	})
 
 	t.Run("hide-inside-activate-deferred-configure-suppresses-visibility-true", func(t *testing.T) {
-		_, w, spy := newWin(t)
+		w, spy := newWin(t)
 		w.hidden = true
 		w.initialSent = true
 		w.deferred = wlConfigureState{serial: 42, hasSerial: true, csd: false, width: 400, height: 300, hasToplevel: true}

@@ -181,7 +181,11 @@ func (tp *trayPanel) SetContentSize(width, height float32) {
 	}
 	pw, ph := normalizeTrayPanelSize(width, height)
 	tp.panelWidth, tp.panelHeight = pw, ph
-	tp.width, tp.height = ceilTrayPanelDimension(pw), ceilTrayPanelDimension(ph)
+	newW, newH := ceilTrayPanelDimension(pw), ceilTrayPanelDimension(ph)
+	if newW != tp.width || newH != tp.height {
+		tp.width, tp.height = newW, newH
+		tp.notifyGen++
+	}
 	tp.reconcileSizeLimits(false)
 	if !tp.hidden && !tp.closed {
 		tp.updateSize()

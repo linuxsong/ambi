@@ -11,6 +11,7 @@ func (p *framePipeline) runLayoutPhase(root *RenderNode, width, height, scale fl
 	if !forceAll && root.dirty&(dirtyLayout|subDirtyLayout) == 0 && width == p.lastWidth && height == p.lastHeight && scale == p.lastScale {
 		return
 	}
+	p.tree.nodeErrors = p.tree.nodeErrors[:0]
 	p.layoutScale = scale
 	for {
 		_, pep, compErr := p.computeLayoutSafe(root, width, height, scale)

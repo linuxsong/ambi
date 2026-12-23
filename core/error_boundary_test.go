@@ -152,6 +152,8 @@ func TestErrorBoundaryPhase1BasicsAndNilSlots(t *testing.T) {
 	useNilFallback := NewState(false)
 	buildCalls := 0
 	hc2 := newTestHeadless(t, corebridge.HeadlessConfig{
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    false,
 		Root: Func(func(cx *Cx) Element {
 			var fb func(error, func()) Element
 			if !useNilFallback.Get(cx) {
@@ -444,7 +446,7 @@ func TestErrorBoundaryComputedCheckOnlyPanics(t *testing.T) {
 	ebB3.dirty &^= dirtyReconcile
 	stB3 := newPhase1State(treeB3)
 	_ = expectErrorBoundaryPanic(t, func() {
-		treeB3.reconcileExistingBoundary(stB3, ebB3, ebB3.boundaryCold(), treeB3.baseCx())
+		treeB3.reconcileExistingBoundary(stB3, ebB3, ebB3.boundaryCold(), treeB3.baseCx(), "")
 	})
 	treeB3.finalizeDetached(stB3)
 	commitReconcileLifecycle(treeB3, stB3, treeB3.baseCx())
@@ -521,7 +523,9 @@ func TestErrorBoundaryOnErrorVerifyOnlyAndSyncArena(t *testing.T) {
 			var gotErr error
 			failP2 := NewState(false)
 			h := newTestHeadless(t, corebridge.HeadlessConfig{
-				App: ap,
+				App:                  ap,
+				VerifyIncrementalSet: phase == "phase3a" || phase == "phase4a",
+				VerifyIncremental:    false,
 				Root: ErrorBoundary(
 					func(*Cx) Element {
 						if phase == "phase2" {
@@ -842,6 +846,8 @@ func TestErrorBoundaryResetKeyAndRetry(t *testing.T) {
 	var savedRetry func()
 	shouldFail := true
 	hcR := newTestHeadless(t, corebridge.HeadlessConfig{
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    false,
 		Root: ErrorBoundary(
 			func(*Cx) Element {
 				if shouldFail {
@@ -1044,6 +1050,8 @@ func TestErrorBoundaryComponentLifecycleAndCleanup(t *testing.T) {
 			failP1 := NewState(false)
 			failP2 := NewState(false)
 			hc := newTestHeadless(t, corebridge.HeadlessConfig{
+				VerifyIncrementalSet: phase == "phase3a" || phase == "phase4a",
+				VerifyIncremental:    false,
 				Root: ErrorBoundary(
 					func(cx *Cx) Element {
 						if failP1.Get(cx) {
@@ -1237,6 +1245,8 @@ func TestErrorBoundaryUncatchableFailFastAndNesting(t *testing.T) {
 	innerP4Err := errors.New("inner-p4-leaf")
 	failOuterP4 := false
 	hcP4Nested := newTestHeadless(t, corebridge.HeadlessConfig{
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    false,
 		Root: ErrorBoundary(
 			func(*Cx) Element { return Div().Style(NewStyle().Width(100).Height(60).Build()).ID("outer-body") },
 			func(error, func()) Element {
@@ -1281,6 +1291,8 @@ func TestErrorBoundaryUncatchableFailFastAndNesting(t *testing.T) {
 	var topGot error
 	triggerTop := false
 	hcEsc := newTestHeadless(t, corebridge.HeadlessConfig{
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    false,
 		Root: ErrorBoundary(
 			func(*Cx) Element {
 				return ErrorBoundary(
@@ -1540,7 +1552,7 @@ func TestErrorBoundaryGlobalKeyFiveCases(t *testing.T) {
 		st := newPhase1State(hc.win.pipeline.tree)
 		st.onBoundaryError = hc.win.pipeline.enqueueBoundaryError
 		st.seenGlobalKeys[gk] = NodeID(999999) // force conflict
-		hc.win.pipeline.tree.markExistingActive(st, eb)
+		hc.win.pipeline.tree.markExistingActive(st, eb, "")
 		if !errors.Is(caught, errDuplicateGlobalKey) {
 			t.Fatalf("markExistingActive did not catch dup GlobalKey: %v", caught)
 		}
@@ -1668,6 +1680,8 @@ func TestErrorBoundaryContextInheritanceSiblingsAndPrivate(t *testing.T) {
 	// 2. Phase 2 sibling protection: switching to DarkTheme gives BranchC new theme color after recovery.
 	failMid := false
 	hcSib := newTestHeadless(t, corebridge.HeadlessConfig{
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    false,
 		Root: Column(
 			Text("A").ID("branchA"),
 			ErrorBoundary(
@@ -1705,6 +1719,8 @@ func TestErrorBoundaryContextInheritanceSiblingsAndPrivate(t *testing.T) {
 	var retryPriv func()
 	privFail := true
 	hcPriv := newTestHeadless(t, corebridge.HeadlessConfig{
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    false,
 		Root: Column(
 			Text("").ID("ordinary-empty"),
 			ErrorBoundary(
@@ -1779,6 +1795,8 @@ func TestErrorBoundaryContextInheritanceSiblingsAndPrivate(t *testing.T) {
 	var retryFlip func()
 	flipFail := true
 	hcFlip1 := newTestHeadless(t, corebridge.HeadlessConfig{
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    false,
 		Root: Div(
 			ErrorBoundary(
 				func(*Cx) Element {
@@ -1858,6 +1876,8 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 	// 1. Phase 4a beforePaintNode panic after dirty Transform/PushClip/PushLayer rewinds cleanly.
 	failPaint := true
 	hcRewind := newTestHeadless(t, corebridge.HeadlessConfig{
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    false,
 		Root: Column(
 			Div().Style(NewStyle().Width(50).Height(20).Background(RGB(0x111111)).Build()),
 			ErrorBoundary(
@@ -1924,7 +1944,12 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 					pipe.runSyncFrame(rootEl, 320, 240, 2)
 				} else {
 					hc := newTestHeadless(t, corebridge.HeadlessConfig{
-						Width: 320, Height: 240, Scale: 2, Root: mkRoot(),
+						Width:                320,
+						Height:               240,
+						Scale:                2,
+						Root:                 mkRoot(),
+						VerifyIncrementalSet: true,
+						VerifyIncremental:    false,
 					})
 					defer hc.Close()
 					pipe = hc.win.pipeline
@@ -1949,7 +1974,10 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 
 	// Window visual root with nested non-window EB_inner failing in paint keeps EB_inner dirty for next frame.
 	hcInnerDirty := newTestHeadless(t, corebridge.HeadlessConfig{
-		Width: 300, Height: 200,
+		Width:                300,
+		Height:               200,
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    false,
 		Root: ErrorBoundary(
 			func(*Cx) Element { return Div().Style(NewStyle().Width(300).Height(200).Build()).ID("wr2-body") },
 			func(error, func()) Element {
@@ -2017,7 +2045,10 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 
 	// 3. Non-window visual root (vp != nil) with partial overlap: origClip=50x40, targetRect=80x30 -> fbClip={40,30,50,30}.
 	hcNonWin := newTestHeadless(t, corebridge.HeadlessConfig{
-		Width: 300, Height: 200,
+		Width:                300,
+		Height:               200,
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    false,
 		Root: Div(
 			Div().Style(NewStyle().Width(300).Height(30).Build()).ID("nw-top"),
 			Row(
@@ -2111,7 +2142,10 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 
 	// 4. Phase 4a runFallbackInPaint failure cleans up uncommitted fallback children via defer.
 	hcAbort := newTestHeadless(t, corebridge.HeadlessConfig{
-		Width: 200, Height: 100,
+		Width:                200,
+		Height:               100,
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    false,
 		Root: ErrorBoundary(
 			func(*Cx) Element {
 				return Div(
@@ -2226,7 +2260,11 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 
 	// 5. Phase 4a HiDPI (scale=2) local Compute/Measure failure resets layout tree cleanly for outer recovery.
 	hcHiDPI := newTestHeadless(t, corebridge.HeadlessConfig{
-		Width: 200, Height: 120, Scale: 2,
+		Width:                200,
+		Height:               120,
+		Scale:                2,
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    false,
 		Root: ErrorBoundary(
 			func(*Cx) Element {
 				return Div(
@@ -2260,7 +2298,10 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 
 	// 6. computeFallbackLayoutScoped recovers healthy inner boundary in place AND restarts Compute cleanly.
 	hcScopedOK := newTestHeadless(t, corebridge.HeadlessConfig{
-		Width: 200, Height: 120,
+		Width:                200,
+		Height:               120,
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    false,
 		Root: ErrorBoundary(
 			func(*Cx) Element { return Div().Style(NewStyle().Width(80).Height(30).Build()).ID("sc-body") },
 			func(error, func()) Element {
@@ -2391,8 +2432,11 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 
 	// 10. leafMeasureHook handled==true overrides measured size, and textLeaf.Baselines panic wraps as phaseErrorPanic.
 	hcLeaf := newTestHeadless(t, corebridge.HeadlessConfig{
-		Width: 200, Height: 120,
-		Root: Column(Text("custom").ID("leaf-custom")).Style(NewStyle().AlignItems(Start).Build()),
+		Width:                200,
+		Height:               120,
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    false,
+		Root:                 Column(Text("custom").ID("leaf-custom")).Style(NewStyle().AlignItems(Start).Build()),
 	})
 	t.Cleanup(hcLeaf.Close)
 	leafNode := findNodeByID(hcLeaf.win.pipeline.tree.rootNode(), "leaf-custom")

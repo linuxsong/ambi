@@ -142,10 +142,16 @@ type pendingBoundaryError struct {
 }
 
 func isUncatchablePanic(v any) bool {
+	if _, ok := v.(oracleMismatchError); ok {
+		return true
+	}
 	if lpe, ok := v.(interface{ isLifecyclePhaseError() bool }); ok && lpe.isLifecyclePhaseError() {
 		return true
 	}
 	if err, ok := v.(error); ok {
+		if _, ok := errors.AsType[oracleMismatchError](err); ok {
+			return true
+		}
 		var lpe lifecyclePhaseError
 		return errors.As(err, &lpe)
 	}

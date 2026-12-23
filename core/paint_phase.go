@@ -54,6 +54,8 @@ type framePipeline struct {
 	now                 time.Time
 	manualClock         bool
 	verifyIncremental   bool
+	oracle              *frameOracleRun
+	lastVerifyErr       error
 	layoutScale         float32
 	lastWidth           float32
 	lastHeight          float32
@@ -115,16 +117,25 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 			app.endBatch(completed)
 		}()
 	}
+	var preTree *treeStore
+	var oracle *frameOracleRun
+	verify := p.shouldVerifyIncremental()
+	if verify {
+		preTree = clonePreFrameTree(p.tree)
+		oracle = &frameOracleRun{tape: newVerifyBuildTape()}
+		p.oracle = oracle
+		defer func() { p.oracle = nil }()
+	}
+	layoutsBefore := p.counters.Layouts
 	root := p.tree.rootNode()
 	if root == nil || p.tree.rootSub.needsRun(app) || root.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
-		p.tree.nodeErrors = p.tree.nodeErrors[:0]
 		baseCx := p.tree.baseCx()
 		baseCx.now = p.now
 		var onErr func(func(error), error)
 		if batched {
 			onErr = p.enqueueBoundaryError
 		}
-		st := p.tree.runRootPhase1(rootEl, baseCx, false, onErr)
+		st := p.tree.runRootPhase1WithOracle(rootEl, baseCx, false, onErr, p.oracle)
 		if !p.verifyOnly {
 			p.appendLifecycleFromPhase1(st)
 		} else if len(st.pendingUnmount) > 0 {
@@ -143,17 +154,19 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 		}
 		dir := p.tree.effectiveLayoutDir()
 		p.runStylePhase(root, th, dir, false)
-		layoutsBefore := p.counters.Layouts
 		p.runLayoutPhase(root, width, height, scale, false)
 		viewport := Rect{Width: width, Height: height}
 		p.runSummaryPhase(root, th, viewport, false)
 		p.runPaintPhase(root, th, width, height, scale)
-		if p.counters.Layouts != layoutsBefore {
-			commitPrevBounds(root)
-		}
 	}
 	if p.tree.ids.dirty {
 		p.tree.ids.rebuild(root, p.tree.allowDuplicateIDs)
+	}
+	if verify {
+		p.lastVerifyErr = p.verifyFrameAgainstOracle(rootEl, width, height, scale, preTree, oracle.tape)
+	}
+	if root != nil && p.counters.Layouts != layoutsBefore {
+		commitPrevBounds(root)
 	}
 	if !p.verifyOnly && p.hasPendingLifecycleWork() {
 		baseCx := p.tree.baseCx()
@@ -166,6 +179,7 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 }
 
 func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32) {
+	p.tree.nodeErrors = p.tree.nodeErrors[:0]
 	clearColor := toSceneColor(th.Background.Resolve(th))
 	needClear := p.render.hasPresented ||
 		p.render.visualStale ||

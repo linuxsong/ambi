@@ -887,6 +887,97 @@ func evaluateTimingPreconditions(
 	return waiter.waitQuiet("startup")
 }
 
+// acquireBenchInitialLock determines whether timing can be judged and acquires
+// the initial exclusive (LOCK_EX) or shared (LOCK_SH) benchmark lock.
+func (r *Runner) acquireBenchInitialLock(
+	ctx context.Context,
+	hostAllowed bool,
+	host string,
+	settings BenchSettings,
+	lockPath string,
+	lockMeta LockMeta,
+	waiter *benchTimingWaiter,
+	probe BenchHostProbe,
+	out io.Writer,
+) (*ExclusiveLock, []string, int) {
+	var timingBlocked []string
+	if !hostAllowed {
+		// Non-judging hosts still run and judge machine-independent allocation
+		// metrics (allocs/op, B/op) without waiting for quiet load or claiming
+		// the exclusive timing lock (D2095).
+		timingBlocked = []string{fmt.Sprintf("host %s does not judge timing (AMBI_TEST_BENCH_HOSTS: %s)", host, strings.Join(settings.Hosts, " "))}
+	} else {
+		timingBlocked = waiter.checkPower()
+	}
+
+	if len(timingBlocked) > 0 {
+		// Allocation-only branch: hold shared LOCK_SH without waitQuiet.
+		sh, lockErr := acquireLockWith(lockPath, false, lockMeta, settings.LockWait, r.lockPollInterval, out, r.Now, probe.Sleep)
+		if lockErr != nil {
+			fmt.Fprintf(out, "bench: %v\n", lockErr)
+			return nil, nil, 1
+		}
+		return sh, timingBlocked, 0
+	}
+
+	// Timing branch: check/wait for any conflicting LOCK_EX or LOCK_SH BEFORE
+	// waitQuiet("startup") so lock contention with wait=0 fails immediately
+	// instead of stalling 10m inside waitQuiet, and waiting for a running lock
+	// holder does not burn AMBI_TEST_BENCH_WAIT (D2094, D2097).
+	remainingLockWait := settings.LockWait
+	lockWaited, probeErr := waitForLockProbeWith(lockPath, true, remainingLockWait, r.lockPollInterval, out, r.Now, probe.Sleep)
+	if probeErr != nil {
+		if settings.LockWait <= 0 {
+			fmt.Fprintf(out, "bench: %v\n", probeErr)
+			return nil, nil, 1
+		}
+		// Bounded wait expired while blocked: downgrade to alloc-only and take LOCK_SH.
+		// If an active LOCK_EX still holds the lock, taking LOCK_SH fails fast (exit 1)
+		// rather than disturbing the timing run.
+		shLock, shErr := acquireLockWith(lockPath, false, lockMeta, 0, r.lockPollInterval, out, r.Now, probe.Sleep)
+		if shErr != nil {
+			fmt.Fprintf(out, "bench: %v\n", probeErr)
+			return nil, nil, 1
+		}
+		timingBlocked = append(timingBlocked, probeErr.Error())
+		return shLock, timingBlocked, 0
+	}
+
+	if remainingLockWait > 0 {
+		remainingLockWait = max(remainingLockWait-lockWaited, 0)
+	}
+	timingBlocked = waiter.waitQuiet("startup")
+	if ctx.Err() != nil {
+		return nil, nil, 1
+	}
+	if len(timingBlocked) > 0 {
+		shLock, shErr := acquireLockWith(lockPath, false, lockMeta, remainingLockWait, r.lockPollInterval, out, r.Now, probe.Sleep)
+		if shErr != nil {
+			fmt.Fprintf(out, "bench: %v\n", shErr)
+			return nil, nil, 1
+		}
+		return shLock, timingBlocked, 0
+	}
+
+	exLock, lockErr := acquireLockWith(lockPath, true, lockMeta, remainingLockWait, r.lockPollInterval, out, r.Now, probe.Sleep)
+	if lockErr == nil {
+		return exLock, timingBlocked, 0
+	}
+	if settings.LockWait <= 0 {
+		fmt.Fprintf(out, "bench: %v\n", lockErr)
+		return nil, nil, 1
+	}
+	// LOCK_EX wait expired (for example blocked by concurrent LOCK_SH):
+	// downgrade to alloc-only by taking LOCK_SH.
+	shLock, shErr := acquireLockWith(lockPath, false, lockMeta, 0, r.lockPollInterval, out, r.Now, probe.Sleep)
+	if shErr != nil {
+		fmt.Fprintf(out, "bench: %v\n", lockErr)
+		return nil, nil, 1
+	}
+	timingBlocked = append(timingBlocked, lockErr.Error())
+	return shLock, timingBlocked, 0
+}
+
 // RunBench executes ADR-009 §2.9 alternating A/B benchmarks against baseSpec
 // for the requested groups (or AMBI_TEST_BENCH_GROUPS when groups is empty).
 func (r *Runner) RunBench(workDir, baseSpec string, groups []string, outDirOverride string, out io.Writer) int {
@@ -1090,83 +1181,11 @@ func (r *Runner) runBench(ctx context.Context, workDir, baseSpec string, groups 
 	}
 
 	waiter := newBenchTimingWaiter(settings, probe, r.Now, os.Getpid(), out)
-	var timingBlocked []string
-	if !hostAllowed {
-		// Non-judging hosts still run and judge machine-independent allocation
-		// metrics (allocs/op, B/op) without waiting for quiet load or claiming
-		// the exclusive timing lock (D2095).
-		timingBlocked = []string{fmt.Sprintf("host %s does not judge timing (AMBI_TEST_BENCH_HOSTS: %s)", host, strings.Join(settings.Hosts, " "))}
-	} else {
-		timingBlocked = waiter.checkPower()
+	initialLock, timingBlocked, lockRC := r.acquireBenchInitialLock(ctx, hostAllowed, host, settings, lockPath, lockMeta, waiter, probe, out)
+	if lockRC != 0 {
+		return lockRC
 	}
-
-	if len(timingBlocked) > 0 {
-		// Allocation-only branch: hold shared LOCK_SH without waitQuiet.
-		sh, lockErr := acquireLockWith(lockPath, false, lockMeta, settings.LockWait, r.lockPollInterval, out, r.Now, probe.Sleep)
-		if lockErr != nil {
-			fmt.Fprintf(out, "bench: %v\n", lockErr)
-			return 1
-		}
-		setActiveLock(sh)
-	} else {
-		// Timing branch: check/wait for any conflicting LOCK_EX or LOCK_SH BEFORE
-		// waitQuiet("startup") so lock contention with wait=0 fails immediately
-		// instead of stalling 10m inside waitQuiet, and waiting for a running lock
-		// holder does not burn AMBI_TEST_BENCH_WAIT (D2094, D2097).
-		remainingLockWait := settings.LockWait
-		lockWaited, probeErr := waitForLockProbeWith(lockPath, true, remainingLockWait, r.lockPollInterval, out, r.Now, probe.Sleep)
-		if probeErr != nil {
-			if settings.LockWait <= 0 {
-				fmt.Fprintf(out, "bench: %v\n", probeErr)
-				return 1
-			}
-			// Bounded wait expired while blocked: downgrade to alloc-only and take LOCK_SH.
-			// If an active LOCK_EX still holds the lock, taking LOCK_SH fails fast (exit 1)
-			// rather than disturbing the timing run.
-			shLock, shErr := acquireLockWith(lockPath, false, lockMeta, 0, r.lockPollInterval, out, r.Now, probe.Sleep)
-			if shErr != nil {
-				fmt.Fprintf(out, "bench: %v\n", probeErr)
-				return 1
-			}
-			setActiveLock(shLock)
-			timingBlocked = append(timingBlocked, probeErr.Error())
-		} else {
-			if remainingLockWait > 0 {
-				remainingLockWait = max(remainingLockWait-lockWaited, 0)
-			}
-			timingBlocked = waiter.waitQuiet("startup")
-			if ctx.Err() != nil {
-				return 1
-			}
-			if len(timingBlocked) == 0 {
-				exLock, lockErr := acquireLockWith(lockPath, true, lockMeta, remainingLockWait, r.lockPollInterval, out, r.Now, probe.Sleep)
-				if lockErr != nil {
-					if settings.LockWait <= 0 {
-						fmt.Fprintf(out, "bench: %v\n", lockErr)
-						return 1
-					}
-					// LOCK_EX wait expired (for example blocked by concurrent LOCK_SH):
-					// downgrade to alloc-only by taking LOCK_SH.
-					shLock, shErr := acquireLockWith(lockPath, false, lockMeta, 0, r.lockPollInterval, out, r.Now, probe.Sleep)
-					if shErr != nil {
-						fmt.Fprintf(out, "bench: %v\n", lockErr)
-						return 1
-					}
-					setActiveLock(shLock)
-					timingBlocked = append(timingBlocked, lockErr.Error())
-				} else {
-					setActiveLock(exLock)
-				}
-			} else {
-				shLock, shErr := acquireLockWith(lockPath, false, lockMeta, remainingLockWait, r.lockPollInterval, out, r.Now, probe.Sleep)
-				if shErr != nil {
-					fmt.Fprintf(out, "bench: %v\n", shErr)
-					return 1
-				}
-				setActiveLock(shLock)
-			}
-		}
-	}
+	setActiveLock(initialLock)
 
 	workTmp, err := os.MkdirTemp("", "ambi-bench.*")
 	if err != nil {

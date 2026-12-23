@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -464,11 +466,14 @@ func TestEvaluateTimingPreconditions(t *testing.T) {
 			Sleep:          func(time.Duration) { slept = true },
 		}
 		var out bytes.Buffer
-		reasons := evaluateTimingPreconditions(BenchSettings{
+		reasons, err := evaluateTimingPreconditions(context.Background(), BenchSettings{
 			RequireAC: true,
 			MaxLoad:   3.0,
 			Wait:      5 * time.Minute,
 		}, probe, func() time.Time { return baseNow }, 1, &out)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
 		if len(reasons) != 1 || !strings.Contains(reasons[0], "on battery") {
 			t.Fatalf("reasons = %v, want on battery", reasons)
 		}
@@ -486,11 +491,14 @@ func TestEvaluateTimingPreconditions(t *testing.T) {
 			Sleep:          func(time.Duration) {},
 		}
 		var out bytes.Buffer
-		reasons := evaluateTimingPreconditions(BenchSettings{
+		reasons, err := evaluateTimingPreconditions(context.Background(), BenchSettings{
 			RequireAC: true,
 			MaxLoad:   3.0,
 			Wait:      time.Minute,
 		}, probe, func() time.Time { return baseNow }, 1, &out)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
 		if len(reasons) != 1 || !strings.Contains(reasons[0], "Low Power Mode") {
 			t.Fatalf("reasons = %v, want Low Power Mode", reasons)
 		}
@@ -506,11 +514,14 @@ func TestEvaluateTimingPreconditions(t *testing.T) {
 			Sleep:          func(time.Duration) { slept = true },
 		}
 		var out bytes.Buffer
-		reasons := evaluateTimingPreconditions(BenchSettings{
+		reasons, err := evaluateTimingPreconditions(context.Background(), BenchSettings{
 			RequireAC: false,
 			MaxLoad:   3.0,
 			Wait:      time.Minute,
 		}, probe, func() time.Time { return baseNow }, 1, &out)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
 		if len(reasons) != 1 || !strings.Contains(reasons[0], "Low Power Mode") {
 			t.Fatalf("reasons = %v, want Low Power Mode", reasons)
 		}
@@ -536,11 +547,14 @@ func TestEvaluateTimingPreconditions(t *testing.T) {
 			Sleep:          func(d time.Duration) { cur = cur.Add(d) },
 		}
 		var out bytes.Buffer
-		reasons := evaluateTimingPreconditions(BenchSettings{
+		reasons, err := evaluateTimingPreconditions(context.Background(), BenchSettings{
 			RequireAC: false,
 			MaxLoad:   3.0,
 			Wait:      time.Minute,
 		}, probe, func() time.Time { return cur }, 1, &out)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
 		if len(reasons) != 0 {
 			t.Fatalf("expected battery without Low Power Mode to pass after load dropped, got %v", reasons)
 		}
@@ -566,11 +580,14 @@ func TestEvaluateTimingPreconditions(t *testing.T) {
 			Sleep:          func(d time.Duration) { cur = cur.Add(d) },
 		}
 		var out bytes.Buffer
-		reasons := evaluateTimingPreconditions(BenchSettings{
+		reasons, err := evaluateTimingPreconditions(context.Background(), BenchSettings{
 			RequireAC: true,
 			MaxLoad:   3.0,
 			Wait:      time.Minute,
 		}, probe, func() time.Time { return cur }, 1, &out)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
 		if len(reasons) != 0 {
 			t.Fatalf("expected quiet host after load dropped, got %v", reasons)
 		}
@@ -589,11 +606,14 @@ func TestEvaluateTimingPreconditions(t *testing.T) {
 			Sleep:          func(d time.Duration) { cur = cur.Add(d) },
 		}
 		var out bytes.Buffer
-		reasons := evaluateTimingPreconditions(BenchSettings{
+		reasons, err := evaluateTimingPreconditions(context.Background(), BenchSettings{
 			RequireAC: true,
 			MaxLoad:   3.0,
 			Wait:      30 * time.Second,
 		}, probe, func() time.Time { return cur }, 1, &out)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
 		if len(reasons) != 2 {
 			t.Fatalf("expected load and heavy workload reasons, got %v", reasons)
 		}
@@ -1023,21 +1043,24 @@ func TestTimingWaiterSharedBudgetAcrossStages(t *testing.T) {
 		Sleep:          func(d time.Duration) { cur = cur.Add(d) },
 	}
 	var out bytes.Buffer
-	w := newBenchTimingWaiter(BenchSettings{
+	w := newBenchTimingWaiter(context.Background(), BenchSettings{
 		RequireAC: true,
 		MaxLoad:   3.0,
 		Wait:      30 * time.Second,
 	}, probe, func() time.Time { return cur }, 1, &out)
 
 	// Startup waits 15s (uses 15s of 30s budget) and succeeds when load drops to 1.5.
-	if reasons := w.waitQuiet("startup"); len(reasons) != 0 {
-		t.Fatalf("startup reasons = %v, want nil", reasons)
+	if reasons, err := w.waitQuiet("startup"); err != nil || len(reasons) != 0 {
+		t.Fatalf("startup = (%v, %v), want (nil, nil)", reasons, err)
 	}
 	// Simulate 5 minutes of benchmark execution time: must NOT consume wait budget.
 	cur = cur.Add(5 * time.Minute)
 
 	// Before next group ("value"), load is still high: should wait only the remaining 15s and then time out.
-	reasons := w.waitQuiet("value")
+	reasons, err := w.waitQuiet("value")
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
 	if len(reasons) != 1 || !strings.Contains(reasons[0], "before value:") {
 		t.Fatalf("value reasons = %v, want timeout before value", reasons)
 	}
@@ -2057,5 +2080,130 @@ Demo-2,1,0%,1,0%,~,p=1.000 n=10
 	rc, outStr, reportStr = runCase(t, "alloc-only", "otheros/otherarch", false)
 	if rc != 2 || strings.Contains(outStr, releaseLine) || strings.Contains(reportStr, releaseLine) {
 		t.Fatalf("alloc-only: rc=%d count=%d\n%s", rc, strings.Count(outStr, releaseLine), outStr)
+	}
+}
+
+func TestTimingWaiterCancelStopsWithoutAdvancingWaited(t *testing.T) {
+	// 1. Entry cancel.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	cancel1()
+	var out bytes.Buffer
+	w1 := newBenchTimingWaiter(ctx1, BenchSettings{MaxLoad: 3.0, Wait: time.Minute}, BenchHostProbe{
+		LoadAvg:        func() (float64, string, bool) { t.Fatal("probe must not run on cancelled entry"); return 0, "", false },
+		HeavyWorkloads: func(int) []string { return nil },
+		Sleep:          func(time.Duration) { t.Fatal("sleep must not run") },
+	}, time.Now, 1, &out)
+	if reasons, err := w1.waitQuiet("lock"); !errors.Is(err, context.Canceled) || reasons != nil || w1.waited != 0 {
+		t.Fatalf("entry cancel = (%v, %v, waited=%s), want (nil, canceled, 0)", reasons, err, w1.waited)
+	}
+
+	// 2. Cancel during probe.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	w2 := newBenchTimingWaiter(ctx2, BenchSettings{MaxLoad: 3.0, Wait: time.Minute}, BenchHostProbe{
+		LoadAvg: func() (float64, string, bool) { return 9.0, "9.0", true },
+		HeavyWorkloads: func(int) []string {
+			cancel2()
+			return []string{"999 go test"}
+		},
+		Sleep: func(time.Duration) { t.Fatal("sleep must not run after probe cancel") },
+	}, time.Now, 1, &out)
+	if _, err := w2.waitQuiet("lock"); !errors.Is(err, context.Canceled) || w2.waited != 0 {
+		t.Fatalf("probe cancel = (err=%v waited=%s), want (canceled, 0)", err, w2.waited)
+	}
+
+	// 3. Cancel during sleep does not advance waited.
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	cur := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	w3 := newBenchTimingWaiter(ctx3, BenchSettings{MaxLoad: 3.0, Wait: time.Minute}, BenchHostProbe{
+		LoadAvg:        func() (float64, string, bool) { return 9.0, "9.0", true },
+		HeavyWorkloads: func(int) []string { return nil },
+		Sleep: func(d time.Duration) {
+			cur = cur.Add(d)
+			cancel3()
+		},
+	}, func() time.Time { return cur }, 1, &out)
+	if _, err := w3.waitQuiet("value"); !errors.Is(err, context.Canceled) || w3.waited != 0 {
+		t.Fatalf("sleep cancel = (err=%v waited=%s), want (canceled, 0)", err, w3.waited)
+	}
+}
+
+func TestRunBenchWaitQuietCancelSkipsDowngrade(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+		t.Skip("shell mock benchstat requires unix")
+	}
+	repo := initBenchTestGitRepo(t)
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	lockPath := filepath.Join(tmp, "bench.lock")
+	cfg, err := LoadConfig(DefaultManifest(), []string{
+		"HOME=" + stateDir,
+		"PATH=" + os.Getenv("PATH"),
+		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(stateDir, "none"),
+		"AMBI_TEST_STATE_DIR=" + stateDir,
+		"AMBI_TEST_LOCK_FILE=" + lockPath,
+		"AMBI_TEST_LOCK_WAIT=0",
+		"AMBI_TEST_BENCH_WAIT=0",
+		"AMBI_TEST_BENCH_HOSTS=" + runtime.GOOS + "/" + runtime.GOARCH,
+		"AMBI_TEST_BENCH_GROUPS=demo",
+		"AMBI_TEST_BENCH_GROUP_demo=pkg 30x ^BenchmarkDemo$",
+		"AMBI_TEST_BENCH_ROUNDS=1",
+		"AMBI_TEST_BENCH_ALLOC_ROUNDS=1",
+		"AMBI_TEST_BENCH_FORCE=1",
+		"AMBI_TEST_BENCHSTAT=false",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	r, err := NewRunner(DefaultManifest(), cfg, repo, &out, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	heavyCalls := 0
+	r.BenchProbe = BenchHostProbe{
+		OnBattery:       func() (bool, error) { return false, nil },
+		LowPowerMode:    func() (bool, error) { return false, nil },
+		LoadAvg:         func() (float64, string, bool) { return 0.5, "0.50 0.50 0.50", true },
+		OtherBenchmarks: func(int) []string { return nil },
+		HeavyWorkloads: func(int) []string {
+			heavyCalls++
+			if heavyCalls == 2 {
+				cancel()
+				return []string{"999 go test"}
+			}
+			return nil
+		},
+		Sleep: func(time.Duration) {},
+	}
+	rc := r.runBench(ctx, repo, "HEAD", nil, filepath.Join(tmp, "out"), "bench", &cleanupStack{}, &out)
+	gotOut := out.String()
+	cancelIdx := strings.Index(gotOut, "bench: context canceled")
+	releaseIdx := strings.Index(gotOut, "bench: exclusive lock released")
+	if rc != 1 || cancelIdx < 0 || strings.Contains(gotOut, "downgrade to shared lock") || strings.Contains(gotOut, "timing unjudged") || (releaseIdx >= 0 && releaseIdx < cancelIdx) {
+		t.Fatalf("cancel during waitQuiet(lock): rc=%d out=%s", rc, gotOut)
+	}
+	if held, _, err := ProbeExclusiveLock(lockPath); held || err != nil {
+		t.Fatalf("lock leaked after cancel: held=%v err=%v", held, err)
+	}
+}
+
+func TestHeavyProcREMatchesDepsAndPackObjects(t *testing.T) {
+	for _, cmd := range []string{
+		"/usr/local/bin/ambi-dependencies verify -components wgpu",
+		"git pack-objects --revs --thin --stdout",
+		"/usr/libexec/git-core/git-pack-objects --all-progress",
+	} {
+		if !heavyProcRE.MatchString(cmd) {
+			t.Errorf("heavyProcRE should match %q", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		"/tmp/benchstat -alpha 0.05 base.txt cand.txt",
+		"go version",
+	} {
+		if heavyProcRE.MatchString(cmd) {
+			t.Errorf("heavyProcRE should not match %q", cmd)
+		}
 	}
 }

@@ -128,6 +128,8 @@ type shardRunConfig struct {
 	logDir    string
 	// extraArgs are more test binary flags, such as -test.count.
 	extraArgs []string
+	// cancelDeadline returns the shared cancellation stop deadline once ctx is cancelled.
+	cancelDeadline func(context.Context) time.Time
 }
 
 // shardKillGrace matches go test: a test binary still running a minute
@@ -154,6 +156,10 @@ func runShard(ctx context.Context, cfg shardRunConfig, spec shardSpec) *shardRes
 	}
 	start := time.Now()
 	defer func() { r.wall = time.Since(start) }()
+	if ctx.Err() != nil {
+		r.interrupted = true
+		return r
+	}
 
 	raw, err := os.Create(filepath.Join(cfg.logDir, spec.file+".log"))
 	if err != nil {
@@ -168,27 +174,41 @@ func runShard(ctx context.Context, cfg shardRunConfig, spec shardSpec) *shardRes
 	}
 	defer events.Close()
 
-	conv := exec.Command(cfg.test2json[0], append(slices.Clone(cfg.test2json[1:]), "-t", "-p", cfg.pkg)...)
+	convCtx, convCancel := context.WithCancel(context.Background())
+	defer convCancel()
+	conv := exec.CommandContext(convCtx, cfg.test2json[0], append(slices.Clone(cfg.test2json[1:]), "-t", "-p", cfg.pkg)...)
 	conv.Dir = cfg.dir
 	conv.Env = cfg.env
-	var convStderr bytes.Buffer
+	var convStderr syncBuffer
 	conv.Stderr = &convStderr
+	pipeR, pipeW := io.Pipe()
+	conv.Stdout = pipeW
+	setProcessGroup(conv)
+	var convGroup processGroup
+	conv.Cancel = func() error {
+		convGroup.terminate(conv.Process)
+		return nil
+	}
+	conv.WaitDelay = shardConvWaitDelay
 	convIn, err := conv.StdinPipe()
 	if err != nil {
-		r.startErr = err
-		return r
-	}
-	convOut, err := conv.StdoutPipe()
-	if err != nil {
+		_ = pipeW.Close()
+		_ = pipeR.Close()
 		r.startErr = err
 		return r
 	}
 	if err := conv.Start(); err != nil {
+		_ = convIn.Close()
+		_ = pipeW.Close()
+		_ = pipeR.Close()
 		r.startErr = fmt.Errorf("test2json: %w", err)
 		return r
 	}
 	parsed := make(chan error, 1)
-	go func() { parsed <- r.collectEvents(convOut, events) }()
+	go func() {
+		defer pipeR.Close()
+		parsed <- r.collectEvents(pipeR, events)
+	}()
 
 	var (
 		runCtx context.Context
@@ -207,15 +227,18 @@ func runShard(ctx context.Context, cfg shardRunConfig, spec shardSpec) *shardRes
 	sink := &shardSink{raw: raw, conv: convIn}
 	cmd.Stdout = sink
 	cmd.Stderr = sink
+	setProcessGroup(cmd)
+	var cmdGroup processGroup
 	cmd.Cancel = func() error {
 		if ctx.Err() == nil {
 			// The kill grace after -test.timeout ran out: ask for a goroutine
 			// dump first, as go test does.
 			return quitProcess(cmd.Process)
 		}
-		return terminateProcess(cmd.Process)
+		cmdGroup.terminate(cmd.Process)
+		return nil
 	}
-	cmd.WaitDelay = shardStopGrace
+	cmd.WaitDelay = gotestWaitDelay
 
 	waitErr := cmd.Start()
 	if waitErr == nil {
@@ -227,9 +250,29 @@ func runShard(ctx context.Context, cfg shardRunConfig, spec shardSpec) *shardRes
 		r.cpu = ps.UserTime() + ps.SystemTime()
 		r.maxRSS = maxRSSBytes(ps)
 	}
+	var budget time.Time
+	if cfg.cancelDeadline != nil {
+		budget = cfg.cancelDeadline(ctx)
+	} else if ctx.Err() != nil {
+		budget = time.Now().Add(gotestStopBudget)
+	}
+	if cmd.Process != nil {
+		termDL, killDL := stopDeadlinesFromBudget(budget)
+		cmdGroup.stopRestWithDeadline(cmd.Process, termDL, killDL)
+	}
 	_ = convIn.Close()
-	parseErr := <-parsed
+	drainTimeout := shardConvWaitDelay
+	if !budget.IsZero() {
+		drainTimeout = min(shardConvWaitDelay, max(0, time.Until(budget)))
+	}
+	drainTimer := time.AfterFunc(drainTimeout, convCancel)
+	defer drainTimer.Stop()
 	convErr := conv.Wait()
+	_ = pipeW.Close()
+	parseErr := <-parsed
+	convTermDL, convKillDL := stopDeadlinesFromBudget(budget)
+	convTermDL = minTime(convTermDL, time.Now().Add(shardConvWaitDelay))
+	convGroup.stopRestWithDeadline(conv.Process, convTermDL, convKillDL)
 
 	switch {
 	case ctx.Err() != nil:
@@ -245,7 +288,7 @@ func runShard(ctx context.Context, cfg shardRunConfig, spec shardSpec) *shardRes
 	case r.startErr == nil:
 		r.startErr = waitErr
 	}
-	if err := errors.Join(parseErr, sink.convErr, convErr); err != nil {
+	if err := errors.Join(parseErr, sink.convError(), convErr); err != nil {
 		if s := strings.TrimSpace(convStderr.String()); s != "" {
 			err = fmt.Errorf("%w: %s", err, s)
 		}
@@ -332,9 +375,16 @@ type shardSink struct {
 
 func (s *shardSink) Write(p []byte) (int, error) {
 	_, _ = s.raw.Write(p)
-	if s.convErr == nil {
+	s.mu.Lock()
+	skipConv := s.convErr != nil
+	s.mu.Unlock()
+	if !skipConv {
 		if _, err := s.conv.Write(p); err != nil {
-			s.convErr = err
+			s.mu.Lock()
+			if s.convErr == nil {
+				s.convErr = err
+			}
+			s.mu.Unlock()
 		}
 	}
 	s.mu.Lock()
@@ -352,6 +402,12 @@ func (s *shardSink) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+func (s *shardSink) convError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.convErr
 }
 
 func (s *shardSink) tail() []string {

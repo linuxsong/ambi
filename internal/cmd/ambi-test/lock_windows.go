@@ -24,6 +24,8 @@ var (
 
 func hasKernelProcessLock() bool { return true }
 
+func atomicDowngradeOS() bool { return false }
+
 func defaultExclusiveLockPath() string {
 	return filepath.Join(os.TempDir(), "ambi-test-exclusive.lock")
 }

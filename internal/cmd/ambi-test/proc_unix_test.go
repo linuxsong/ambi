@@ -498,6 +498,177 @@ func TestRunnerKeepsRunningOnIgnoredSIGHUP(t *testing.T) {
 	}
 }
 
+func TestStopRestWithDeadlineExpiredStillSendsSIGKILL(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	killGroupOnCleanup(t, pidFile)
+	script := writeScript(t, dir, "ign-term.sh", `trap '' TERM
+echo $$ >`+pidFile+`
+sleep 60
+`)
+	cmd := exec.Command(script)
+	setProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pgid := waitPID(t, pidFile)
+	var g processGroup
+	past := time.Now().Add(-time.Second)
+	start := time.Now()
+	if !g.stopRestWithDeadline(cmd.Process, past, past) {
+		t.Fatal("stopRestWithDeadline returned false for live group")
+	}
+	_ = cmd.Wait()
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("stopRestWithDeadline waited too long on expired deadline: %s", time.Since(start))
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !groupGone(pgid) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !groupGone(pgid) {
+		t.Fatalf("process group %d survived expired-deadline SIGKILL", pgid)
+	}
+}
+
+func TestGoTestSubprocessTreeHarvestedOnHangingGrandchild(t *testing.T) {
+	// 1. goTest with raw bytes.Buffer + hanging grandchild inheriting stdout/stderr.
+	t.Run("goTest_hanging_grandchild", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := filepath.Join(dir, "bin")
+		grandPID := filepath.Join(dir, "grand.pid")
+		killGroupOnCleanup(t, grandPID)
+		writeScript(t, binDir, "go", `sh -c 'trap "" TERM; echo $$ >`+grandPID+`; exec sleep 60' &
+echo "started"
+exit 0
+`)
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		var rawBuf bytes.Buffer
+		g := &goTester{repoDir: dir}
+		start := time.Now()
+		_ = g.goTest(context.Background(), os.Environ(), []string{"./pkg"}, &rawBuf)
+		elapsed := time.Since(start)
+		if elapsed > 10*time.Second {
+			t.Fatalf("goTest took %s to harvest hanging grandchild, want <= 10s", elapsed)
+		}
+		if pidBytes, err := os.ReadFile(grandPID); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes))); err == nil && !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+				t.Fatalf("grandchild pid %d survived goTest", pid)
+			}
+		}
+	})
+
+	// 2. capture with hanging grandchild + ctx cancel.
+	t.Run("capture_hanging_grandchild_cancel", func(t *testing.T) {
+		dir := t.TempDir()
+		grandPID := filepath.Join(dir, "grand.pid")
+		killGroupOnCleanup(t, grandPID)
+		script := writeScript(t, dir, "hang.sh", `sh -c 'trap "" TERM; echo $$ >`+grandPID+`; exec sleep 60' &
+sleep 60
+`)
+		g := &goTester{repoDir: dir}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			waitPID(t, grandPID)
+			cancel()
+		}()
+		start := time.Now()
+		_, err := g.capture(ctx, &goTestPass{env: os.Environ()}, dir, script)
+		elapsed := time.Since(start)
+		if err == nil || elapsed > 9*time.Second {
+			t.Fatalf("capture = (err=%v elapsed=%s), want cancel error within budget", err, elapsed)
+		}
+		if pid := waitPID(t, grandPID); !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			t.Fatalf("grandchild pid %d survived capture", pid)
+		}
+	})
+
+	// 3. runPlainExclusive with hanging grandchild inheriting stdout/stderr.
+	t.Run("runPlainExclusive_hanging_grandchild", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := filepath.Join(dir, "bin")
+		grandPID := filepath.Join(dir, "grand.pid")
+		killGroupOnCleanup(t, grandPID)
+		writeScript(t, binDir, "go", `echo '{"Action":"run","Package":"example/p","Test":"TestExcl"}'
+echo '{"Action":"pass","Package":"example/p","Test":"TestExcl"}'
+sh -c 'trap "" TERM; echo $$ >`+grandPID+`; exec sleep 60' &
+exit 0
+`)
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		var out syncBuffer
+		g := &goTester{repoDir: dir}
+		pr := &passRun{
+			p: &goTestPass{exclEnv: os.Environ(), out: &out},
+			plain: plainExclusive{
+				re:       "^TestExcl$",
+				pkgs:     []listedPackage{{ImportPath: "example/p", Dir: dir}},
+				expected: map[string][]string{"example/p": {"TestExcl"}},
+			},
+		}
+		start := time.Now()
+		_ = g.runPlainExclusive(context.Background(), pr)
+		if elapsed := time.Since(start); elapsed > 10*time.Second {
+			t.Fatalf("runPlainExclusive took %s to harvest hanging grandchild", elapsed)
+		}
+		if pidBytes, err := os.ReadFile(grandPID); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes))); err == nil && !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+				t.Fatalf("grandchild pid %d survived runPlainExclusive", pid)
+			}
+		}
+	})
+
+	// 4. runShard with hanging grandchild AND hanging test2json converter ignoring SIGTERM.
+	t.Run("runShard_hanging_grandchild_and_conv", func(t *testing.T) {
+		dir := t.TempDir()
+		logDir := t.TempDir()
+		grandPID := filepath.Join(dir, "grand.pid")
+		convPID := filepath.Join(dir, "conv.pid")
+		killGroupOnCleanup(t, grandPID)
+		killGroupOnCleanup(t, convPID)
+		fakeBin := writeScript(t, dir, "fake.test", `echo "=== RUN   TestA"
+sh -c 'trap "" TERM; echo $$ >`+grandPID+`; exec sleep 60' &
+echo "--- PASS: TestA (0.00s)"
+exit 0
+`)
+		fakeConv := writeScript(t, dir, "fake-conv", `trap '' TERM
+echo $$ >`+convPID+`
+echo '{"Action":"pass","Test":"TestA","Elapsed":0.01}'
+exec sleep 60
+`)
+		g := &goTester{repoDir: dir}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			waitPID(t, grandPID)
+			waitPID(t, convPID)
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+		}()
+		cfg := shardRunConfig{
+			bin:            fakeBin,
+			dir:            dir,
+			pkg:            "example/p",
+			env:            os.Environ(),
+			timeout:        30 * time.Second,
+			test2json:      []string{fakeConv},
+			logDir:         logDir,
+			cancelDeadline: g.cancelBudgetDeadline,
+		}
+		start := time.Now()
+		res := runShard(ctx, cfg, shardSpec{label: "shard 1", file: "shard-1", names: []string{"TestA"}, expected: []string{"TestA"}})
+		elapsed := time.Since(start)
+		if !res.interrupted || elapsed > 9*time.Second {
+			t.Fatalf("runShard = (interrupted=%v convErr=%v elapsed=%s), want interrupted within 9s budget", res.interrupted, res.convErr, elapsed)
+		}
+		for _, pf := range []string{grandPID, convPID} {
+			if pidBytes, err := os.ReadFile(pf); err == nil {
+				if pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes))); err == nil && !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+					t.Fatalf("process from %s (pid %d) survived runShard", pf, pid)
+				}
+			}
+		}
+	})
+}
+
 func TestLockStatusWaitSignalExitCode(t *testing.T) {
 	repo := initTestGitRepo(t)
 	work := t.TempDir()

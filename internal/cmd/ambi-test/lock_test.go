@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,23 +18,6 @@ import (
 )
 
 const lockHelperEnv = "AMBI_TEST_LOCK_HELPER"
-
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
 
 func TestHelperExclusiveLockProcess(t *testing.T) {
 	if os.Getenv(lockHelperEnv) != "1" {
@@ -669,4 +651,201 @@ func TestWaitUntilExclusiveLockFreeWith(t *testing.T) {
 	if !strings.Contains(waitBuf.String(), "lock: waiting for active lock") {
 		t.Fatalf("expected waiting progress log, got %q", waitBuf.String())
 	}
+}
+
+func TestLockBusyErrorWrapping(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("requires kernel file locks")
+	}
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "busy.lock")
+	exLock, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "bench"}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer exLock.Release()
+
+	// Helper process needed? For acquireLockWith / waitForLockProbeWith on Unix,
+	// flock is per-open-file-description so opening again in the same process conflicts.
+	if _, err := acquireLockWith(lockPath, false, LockMeta{}, 0, time.Millisecond, nil, time.Now, nil); !errors.Is(err, ErrLockBusy) || !strings.Contains(err.Error(), "exclusive lock") {
+		t.Fatalf("acquireLockWith wait=0 err = %v, want ErrLockBusy with exclusive lock", err)
+	}
+	if _, err := acquireLockWith(lockPath, false, LockMeta{}, time.Millisecond, time.Millisecond, nil, time.Now, func(time.Duration) {}); !errors.Is(err, ErrLockBusy) {
+		t.Fatalf("acquireLockWith timeout err = %v, want ErrLockBusy", err)
+	}
+	if _, err := waitForLockProbeWith(lockPath, true, 0, time.Millisecond, nil, time.Now, nil); !errors.Is(err, ErrLockBusy) {
+		t.Fatalf("waitForLockProbeWith wait=0 err = %v, want ErrLockBusy", err)
+	}
+	if _, err := waitForLockProbeWith(lockPath, true, time.Millisecond, time.Millisecond, nil, time.Now, func(time.Duration) {}); !errors.Is(err, ErrLockBusy) {
+		t.Fatalf("waitForLockProbeWith timeout err = %v, want ErrLockBusy", err)
+	}
+	if err := waitUntilExclusiveLockFreeWith(context.Background(), lockPath, 0, 0, time.Millisecond, nil, time.Now, nil); !errors.Is(err, ErrLockBusy) {
+		t.Fatalf("waitUntilExclusiveLockFreeWith wait=0 err = %v, want ErrLockBusy", err)
+	}
+	if err := waitUntilExclusiveLockFreeWith(context.Background(), lockPath, 0, time.Millisecond, time.Millisecond, nil, time.Now, func(context.Context, time.Duration) error { return nil }); !errors.Is(err, ErrLockBusy) {
+		t.Fatalf("waitUntilExclusiveLockFreeWith timeout err = %v, want ErrLockBusy", err)
+	}
+	// Pre-cancelled context on acquireLockContextWith returns context.Canceled immediately.
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := acquireLockContextWith(cCtx, lockPath, false, LockMeta{}, time.Minute, time.Second, nil, time.Now, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-cancelled acquireLockContextWith err = %v, want context.Canceled", err)
+	}
+	// conflictHolderMeta guards nil file when wantExclusive is true.
+	_ = conflictHolderMeta(nil, lockPath, true)
+}
+
+func TestDowngradeToSharedAtomicEntryCancelAndNonAtomicPaths(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("requires kernel file locks")
+	}
+	dir := t.TempDir()
+
+	// 1. Entry ctx.Err() leaves LOCK_EX and metadata intact and returns (false, context.Canceled).
+	p1 := filepath.Join(dir, "entry-cancel.lock")
+	l1, err := AcquireLock(p1, true, LockMeta{PID: os.Getpid(), Step: "bench"}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if wasExcl, err := l1.downgradeToSharedWith(cCtx, time.Second, time.Millisecond, nil, time.Now, nil); wasExcl || !errors.Is(err, context.Canceled) {
+		t.Fatalf("entry cancel downgrade = (%v, %v), want (false, context.Canceled)", wasExcl, err)
+	}
+	if _, ok := readLockMeta(p1); !ok {
+		t.Fatal("entry cancel must preserve .meta.json")
+	}
+	if held, _, _ := ProbeExclusiveLock(p1); !held {
+		t.Fatal("entry cancel must keep LOCK_EX held")
+	}
+	if !l1.release() {
+		t.Fatal("release after entry cancel should report wasExclusive=true")
+	}
+	if l1.release() {
+		t.Fatal("second release must report wasExclusive=false")
+	}
+
+	// 2. Unix atomic downgrade converts LOCK_EX -> LOCK_SH in place and removes metadata.
+	p2 := filepath.Join(dir, "atomic.lock")
+	l2, err := AcquireLock(p2, true, LockMeta{PID: os.Getpid(), Step: "bench"}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l2.DowngradeToShared(context.Background(), time.Second, time.Millisecond, nil); err != nil {
+		t.Fatalf("DowngradeToShared failed: %v", err)
+	}
+	if _, ok := readLockMeta(p2); ok {
+		t.Fatal("DowngradeToShared must remove .meta.json")
+	}
+	// Shared lock now allowed, exclusive lock still blocked.
+	shPeer, err := AcquireLock(p2, false, LockMeta{}, 0, nil)
+	if err != nil {
+		t.Fatalf("peer LOCK_SH after downgrade failed: %v", err)
+	}
+	shPeer.Release()
+	if _, err := AcquireLock(p2, true, LockMeta{}, 0, nil); !errors.Is(err, ErrLockBusy) {
+		t.Fatalf("peer LOCK_EX after downgrade err = %v, want ErrLockBusy", err)
+	}
+	// Repeated downgrade is a no-op returning (false, nil).
+	if wasExcl, err := l2.downgradeToSharedWith(context.Background(), time.Second, time.Millisecond, nil, time.Now, nil); wasExcl || err != nil {
+		t.Fatalf("repeat downgrade = (%v, %v), want (false, nil)", wasExcl, err)
+	}
+	if l2.release() {
+		t.Fatal("release after downgrade should report wasExclusive=false")
+	}
+
+	// 3. Concurrent DowngradeToShared and Release race test.
+	for range 32 {
+		pr := filepath.Join(dir, "race.lock")
+		lr, err := AcquireLock(pr, true, LockMeta{PID: os.Getpid(), Step: "bench"}, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = lr.DowngradeToShared(context.Background(), 50*time.Millisecond, time.Millisecond, nil)
+		}()
+		go func() {
+			defer wg.Done()
+			lr.Release()
+		}()
+		wg.Wait()
+	}
+
+	// 4. Non-atomic downgrade mode (Windows semantics): uncontested succeeds.
+	p4 := filepath.Join(dir, "nonatomic-ok.lock")
+	l4, err := AcquireLock(p4, true, LockMeta{PID: os.Getpid(), Step: "bench"}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wasExcl, err := l4.downgradeToSharedMode(context.Background(), false, time.Second, time.Millisecond, nil, time.Now, nil); !wasExcl || err != nil {
+		t.Fatalf("non-atomic uncontested = (%v, %v), want (true, nil)", wasExcl, err)
+	}
+	if _, ok := readLockMeta(p4); ok {
+		t.Fatal("non-atomic downgrade must remove .meta.json")
+	}
+	l4.Release()
+
+	// 5. Non-atomic downgrade wait=0 under contention returns (true, ErrLockBusy) and closes f.
+	p5 := filepath.Join(dir, "nonatomic-wait0.lock")
+	l5, err := AcquireLock(p5, true, LockMeta{PID: os.Getpid(), Step: "bench"}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace l5.file with a contending file lock? We can hold LOCK_EX from another fd
+	// only after l5 unlocks; instead use pollSharedLockAfterUnlock directly against a held lock.
+	blocker, err := AcquireLock(p5+".blk", true, LockMeta{PID: os.Getpid(), Step: "other"}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Release()
+	f5, err := os.OpenFile(p5+".blk", os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeLock := &ExclusiveLock{path: p5 + ".blk", file: f5, exclusive: false}
+	if err := fakeLock.pollSharedLockAfterUnlock(context.Background(), f5, p5+".blk", 0, time.Millisecond, nil, time.Now, nil); !errors.Is(err, ErrLockBusy) {
+		t.Fatalf("pollSharedLockAfterUnlock wait=0 err = %v, want ErrLockBusy", err)
+	}
+	if fakeLock.file != nil {
+		t.Fatal("pollSharedLockAfterUnlock must clear l.file on failure")
+	}
+
+	// 6. Non-atomic poll timeout returns ErrLockBusy; sleep cancel returns context.Canceled;
+	// concurrent Release during sleep reports "lock released during downgrade".
+	f6, err := os.OpenFile(p5+".blk", os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake6 := &ExclusiveLock{path: p5 + ".blk", file: f6, exclusive: false}
+	var out6 syncBuffer
+	if err := fake6.pollSharedLockAfterUnlock(context.Background(), f6, p5+".blk", 2*time.Millisecond, time.Millisecond, &out6, time.Now, func(context.Context, time.Duration) error { return nil }); !errors.Is(err, ErrLockBusy) {
+		t.Fatalf("pollSharedLockAfterUnlock timeout err = %v, want ErrLockBusy", err)
+	}
+	f7, err := os.OpenFile(p5+".blk", os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake7 := &ExclusiveLock{path: p5 + ".blk", file: f7, exclusive: false}
+	pollCtx, pollCancel := context.WithCancel(context.Background())
+	if err := fake7.pollSharedLockAfterUnlock(pollCtx, f7, p5+".blk", time.Second, time.Millisecond, nil, time.Now, func(context.Context, time.Duration) error {
+		pollCancel()
+		return pollCtx.Err()
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pollSharedLockAfterUnlock cancel err = %v, want context.Canceled", err)
+	}
+	f8, err := os.OpenFile(p5+".blk", os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake8 := &ExclusiveLock{path: p5 + ".blk", file: f8, exclusive: false}
+	if err := fake8.pollSharedLockAfterUnlock(context.Background(), f8, p5+".blk", time.Second, time.Millisecond, nil, time.Now, func(context.Context, time.Duration) error {
+		fake8.Release()
+		return nil
+	}); err == nil || !strings.Contains(err.Error(), "lock released during downgrade") {
+		t.Fatalf("pollSharedLockAfterUnlock released err = %v, want lock released during downgrade", err)
+	}
+	l5.Release()
 }

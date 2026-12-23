@@ -407,6 +407,48 @@ func debVersion(version string) (string, error) {
 	return version, nil
 }
 
+// parseGLIBCVersionNumbers parses dot-separated pure ASCII decimal segments.
+func parseGLIBCVersionNumbers(version string) ([]int, bool) {
+	if version == "" {
+		return nil, false
+	}
+	parts := strings.Split(version, ".")
+	numbers := make([]int, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return nil, false
+		}
+		for j := 0; j < len(part); j++ {
+			if part[j] < '0' || part[j] > '9' {
+				return nil, false
+			}
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			return nil, false
+		}
+		numbers[i] = n
+	}
+	return numbers, true
+}
+
+func updateHighestGLIBC(fileName string, symbols []elf.Symbol, highest []int, minimum string) ([]int, string, error) {
+	for _, symbol := range symbols {
+		version, ok := strings.CutPrefix(symbol.Version, "GLIBC_")
+		if !ok || symbol.Section != elf.SHN_UNDEF {
+			continue
+		}
+		numbers, valid := parseGLIBCVersionNumbers(version)
+		if !valid {
+			return nil, "", fmt.Errorf("%s: cannot determine Debian libc6 dependency for %s@%s", fileName, symbol.Name, symbol.Version)
+		}
+		if slices.Compare(numbers, highest) > 0 {
+			highest, minimum = numbers, version
+		}
+	}
+	return highest, minimum, nil
+}
+
 // glibcDependency reads imported symbol versions from the exact ELF bytes
 // going into the package, including versions attached to weak imports.
 func glibcDependency(files []entry) (string, error) {
@@ -424,22 +466,9 @@ func glibcDependency(files []entry) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("%s: read ELF dynamic symbols: %w", file.Name, err)
 		}
-		for _, symbol := range symbols {
-			version, ok := strings.CutPrefix(symbol.Version, "GLIBC_")
-			if !ok || symbol.Section != elf.SHN_UNDEF {
-				continue
-			}
-			parts := strings.Split(version, ".")
-			numbers := make([]int, len(parts))
-			for i, part := range parts {
-				numbers[i], err = strconv.Atoi(part)
-				if err != nil {
-					return "", fmt.Errorf("%s: cannot determine Debian libc6 dependency for %s@%s", file.Name, symbol.Name, symbol.Version)
-				}
-			}
-			if slices.Compare(numbers, highest) > 0 {
-				highest, minimum = numbers, version
-			}
+		highest, minimum, err = updateHighestGLIBC(file.Name, symbols, highest, minimum)
+		if err != nil {
+			return "", err
 		}
 	}
 	if minimum == "" {

@@ -150,7 +150,7 @@ func bundleMacOS(s spec, bin string) (string, error) {
 					return "", err
 				}
 			}
-			verify := exec.Command("codesign", "--verify", "--strict", "--deep", stagingApp)
+			verify := exec.Command("codesign", codesignVerifyArgs(stagingApp)...) //nolint:noctx // Synchronous CLI step without caller context.
 			if out, err := verify.CombinedOutput(); err != nil {
 				return "", fmt.Errorf("codesign --verify: %v\n%s", err, out)
 			}
@@ -340,10 +340,7 @@ func readMacBundleIdentifier(outRoot *os.Root, bundleName string) (string, error
 	return foundID, nil
 }
 
-// codesign signs path ad hoc ("-") or with a Developer ID identity, which
-// also enables the hardened runtime and a secure timestamp (both required
-// for notarization).
-func codesign(s spec, path string) error {
+func codesignSignArgs(s spec, path string) []string {
 	args := []string{"--force", "--sign", s.Sign}
 	if s.Sign == "-" {
 		args = append(args, "--timestamp=none")
@@ -353,7 +350,18 @@ func codesign(s spec, path string) error {
 	if s.Entitlements != "" && strings.HasSuffix(path, ".app") {
 		args = append(args, "--entitlements", s.Entitlements)
 	}
-	cmd := exec.Command("codesign", append(args, path)...)
+	return append(args, "--", path)
+}
+
+func codesignVerifyArgs(path string) []string {
+	return []string{"--verify", "--strict", "--deep", "--", path}
+}
+
+// codesign signs path ad hoc ("-") or with a Developer ID identity, which
+// also enables the hardened runtime and a secure timestamp (both required
+// for notarization).
+func codesign(s spec, path string) error {
+	cmd := exec.Command("codesign", codesignSignArgs(s, path)...) //nolint:noctx // Synchronous CLI step without caller context.
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("codesign %s: %v\n%s", path, err, out)
 	}

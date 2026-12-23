@@ -32,6 +32,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"strconv"
@@ -167,14 +168,35 @@ func connect(ctx context.Context, socket, command string) (*agent.Client, func()
 		}
 		return nil, nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	stop, err := startShellProcess(cmd)
+	if err != nil {
+		in.Close()
+		out.Close()
+		if pipe, ok := cmd.Stdin.(io.Closer); ok {
+			pipe.Close()
+		}
+		if pipe, ok := cmd.Stdout.(io.Closer); ok {
+			pipe.Close()
+		}
 		return nil, nil, err
 	}
-	stop := func() {
-		cmd.Process.Kill()
-		cmd.Wait()
-	}
 	return agent.NewClient(out, in), stop, nil
+}
+
+// timeoutMillis converts a duration to whole milliseconds, rounding positive
+// sub-millisecond values up so server-side wait calls do not see 0.
+func timeoutMillis(d time.Duration) int {
+	if d <= 0 {
+		return 0
+	}
+	ms := d / time.Millisecond
+	if d%time.Millisecond != 0 {
+		ms++
+	}
+	if ms > math.MaxInt {
+		return math.MaxInt
+	}
+	return int(ms)
 }
 
 // options are the flags that shape how commands wait.
@@ -186,7 +208,7 @@ type options struct {
 
 func run(ctx context.Context, c *agent.Client, o options, args []string) error {
 	window := o.window
-	timeoutMS := int(o.timeout / time.Millisecond)
+	timeoutMS := timeoutMillis(o.timeout)
 	settle := func() (agent.ObserveResult, error) {
 		// A stable UI is enough to observe it: a slow background load
 		// would otherwise look like a hung app. Observe reports it.

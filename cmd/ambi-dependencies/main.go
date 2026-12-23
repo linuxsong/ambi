@@ -222,6 +222,7 @@ func runInstall(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		Stdout:     stdout,
 		Stderr:     stderr,
 	}
+	defer cfg.close()
 	for _, pkg := range pkgs {
 		if err := cfg.installPackage(ctx, pkg); err != nil {
 			return err
@@ -260,6 +261,7 @@ func runDownload(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		Stdout:     stdout,
 		Stderr:     stderr,
 	}
+	defer cfg.close()
 	for _, pkg := range pkgs {
 		if err := cfg.downloadPackage(ctx, pkg, outDir); err != nil {
 			return err

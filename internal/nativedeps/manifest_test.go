@@ -421,3 +421,106 @@ func TestVerifyDirectoryRejectsSymlinksAndSizeMismatch(t *testing.T) {
 		t.Fatalf("expected symlink root rejection, got %v", err)
 	}
 }
+
+func TestVerifyFileExactRejectsDirectoryAndAcceptsRegularSymlink(t *testing.T) {
+	dir := t.TempDir()
+	payload := []byte("verified-bytes")
+	sum := sha256.Sum256(payload)
+	hexSum := hex.EncodeToString(sum[:])
+
+	if err := VerifyFileExact(dir, hexSum, int64(len(payload))); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("directory error = %v, want not a regular file", err)
+	}
+
+	filePath := filepath.Join(dir, "ok.bin")
+	if err := os.WriteFile(filePath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyFileExact(filePath, hexSum, int64(len(payload))); err != nil {
+		t.Fatalf("regular file VerifyFileExact failed: %v", err)
+	}
+	if err := VerifyFileExact(filePath, hexSum, int64(len(payload))+1); err == nil || !strings.Contains(err.Error(), "size mismatch") {
+		t.Fatalf("size mismatch error = %v, want size mismatch", err)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	linkPath := filepath.Join(dir, "ok.link")
+	if err := os.Symlink(filePath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyFileExact(linkPath, hexSum, int64(len(payload))); err != nil {
+		t.Fatalf("symlink to regular file VerifyFileExact failed: %v", err)
+	}
+}
+
+func TestRedactInlineHTTPURLsCaseInsensitiveAndUTF8(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+		bad  []string
+	}{
+		{
+			name: "mixed_case_scheme",
+			in:   "fetch HtTpS://alice:pw@mirror.example/pkg.zip?token=sec#frag failed",
+			want: "fetch https://mirror.example/pkg.zip failed",
+			bad:  []string{"alice", "pw", "token", "sec", "frag"},
+		},
+		{
+			name: "leading_expanding_utf8_char",
+			in:   "İ HTTPS://u:p@h.example/x?k=1 done",
+			want: "İ https://h.example/x done",
+			bad:  []string{"u:p", "k=1"},
+		},
+		{
+			name: "uppercase_without_credentials_no_loop",
+			in:   "see HTTPS://host.example/path",
+			want: "see https://host.example/path",
+		},
+		{
+			name: "nested_and_multiple_urls",
+			in:   "outer https://a.example/x?next=HTTP://u1:p1@b.example/y?k=2 and HtTp://u2:p2@c.example/z?t=3",
+			want: "outer https://a.example/x and http://c.example/z",
+			bad:  []string{"u1", "p1", "k=2", "u2", "p2", "t=3"},
+		},
+		{
+			name: "nested_same_scheme_in_path",
+			in:   "HTTPS://outer.example/https://alice:secret@inner.example/x",
+			want: "https://outer.example/https://inner.example/x",
+			bad:  []string{"alice", "secret"},
+		},
+		{
+			name: "nested_same_scheme_in_query",
+			in:   "HTTPS://outer.example/?k=1/https://alice:secret@inner.example/x",
+			want: "https://outer.example/",
+			bad:  []string{"alice", "secret", "k=1"},
+		},
+		{
+			name: "shortened_url_adjacent_to_next_url",
+			in:   "a https://u:p@ https://alice:secret@inner.example/x",
+			want: "a https: https://inner.example/x",
+			bad:  []string{"u:p", "alice", "secret"},
+		},
+		{
+			name: "shortened_query_before_delimiter_and_url",
+			in:   "https://?tok=1)https://alice:secret@inner.example/x",
+			want: "https:)https://inner.example/x",
+			bad:  []string{"tok=1", "alice", "secret"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactInlineHTTPURLs(tc.in)
+			if got != tc.want {
+				t.Fatalf("redactInlineHTTPURLs(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+			for _, secret := range tc.bad {
+				if strings.Contains(got, secret) {
+					t.Fatalf("leaked %q in %q", secret, got)
+				}
+			}
+		})
+	}
+}

@@ -78,9 +78,6 @@ func TestBundleRejectsWrongWGPU(t *testing.T) {
 }
 
 func TestBundleRejectsWrongAccessKitAndWebView2(t *testing.T) {
-	dir := t.TempDir()
-	// Supply valid-sized fake files whose SHA-256 fails on the second staged dep.
-	// Using a wrong AccessKit directly verifies digest check on darwin/arm64 and linux/amd64.
 	for _, tc := range []struct {
 		target string
 		id     string
@@ -89,24 +86,31 @@ func TestBundleRejectsWrongAccessKitAndWebView2(t *testing.T) {
 		{"linux/amd64", ""},
 		{"windows/amd64", ""},
 	} {
-		ak := filepath.Join(dir, strings.ReplaceAll(tc.target, "/", "-")+"-ak")
-		badAK := []byte("wrong accesskit")
-		if err := os.WriteFile(ak, badAK, 0o644); err != nil {
+		t.Run("accesskit/"+tc.target, func(t *testing.T) {
+			srcDir := t.TempDir()
+			stageDir := t.TempDir()
+			ak := filepath.Join(srcDir, "accesskit-bad")
+			if err := os.WriteFile(ak, []byte("wrong accesskit"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := stagePinnedBundleComponent(nativedeps.ComponentAccessKit, tc.target, ak, stageDir); err == nil ||
+				!strings.Contains(err.Error(), "SHA-256 mismatch") ||
+				!strings.Contains(err.Error(), "cmd/ambi-dependencies install") {
+				t.Fatalf("%s: expected SHA-256 mismatch error, got %v", tc.target, err)
+			}
+		})
+	}
+	t.Run("webview2/windows/amd64", func(t *testing.T) {
+		srcDir := t.TempDir()
+		stageDir := t.TempDir()
+		wv := filepath.Join(srcDir, "WebView2Loader.dll")
+		if err := os.WriteFile(wv, []byte("wrong webview2"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := stagePinnedDependency(nativedeps.ComponentAccessKit, tc.target, ak, dir); err == nil ||
+		if _, _, err := stagePinnedBundleComponent(nativedeps.ComponentWebView2, "windows/amd64", wv, stageDir); err == nil ||
 			!strings.Contains(err.Error(), "SHA-256 mismatch") ||
 			!strings.Contains(err.Error(), "cmd/ambi-dependencies install") {
-			t.Fatalf("%s: expected SHA-256 mismatch error, got %v", tc.target, err)
+			t.Fatalf("webview2: expected SHA-256 mismatch error, got %v", err)
 		}
-	}
-	wv := filepath.Join(dir, "WebView2Loader.dll")
-	if err := os.WriteFile(wv, []byte("wrong webview2"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := stagePinnedDependency(nativedeps.ComponentWebView2, "windows/amd64", wv, dir); err == nil ||
-		!strings.Contains(err.Error(), "SHA-256 mismatch") ||
-		!strings.Contains(err.Error(), "cmd/ambi-dependencies install") {
-		t.Fatalf("webview2: expected SHA-256 mismatch error, got %v", err)
-	}
+	})
 }

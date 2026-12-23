@@ -1225,10 +1225,10 @@ func TestThirdPartySymlinkEscapeAndTOCTOUAndAtomicPublish(t *testing.T) {
 
 			cfgNew := managerConfig{RootDir: root, FromPath: fromNew, DisableNet: true, Force: true, Stdout: io.Discard, Stderr: io.Discard}
 			for i := range 3 {
-				cur := cfgNew
+				cur := &cfgNew
 				curPkg := newPkg
 				if i%2 == 1 {
-					cur = cfgOld
+					cur = &cfgOld
 					curPkg = oldPkg
 				}
 				if err := cur.installPackage(context.Background(), curPkg); err != nil {
@@ -1637,4 +1637,577 @@ func TestMirrorCredentialRedactionAndDryRunHygiene(t *testing.T) {
 	if err := nativedeps.VerifyInstalled(offlineRoot, pkg); err != nil {
 		t.Fatalf("offline installed tree invalid: %v", err)
 	}
+}
+
+type closingRoundTripper struct {
+	fn     func(*http.Request) (*http.Response, error)
+	closed int
+}
+
+func (c *closingRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return c.fn(r)
+}
+
+func (c *closingRoundTripper) CloseIdleConnections() {
+	c.closed++
+}
+
+func TestDefaultHTTPClientTransportTimeouts(t *testing.T) {
+	checkTransport := func(t *testing.T, tr *http.Transport) {
+		t.Helper()
+		if tr.Proxy == nil || tr.DialContext == nil || !tr.ForceAttemptHTTP2 {
+			t.Fatalf("unexpected transport setup: proxy=%v dial=%v http2=%v", tr.Proxy != nil, tr.DialContext != nil, tr.ForceAttemptHTTP2)
+		}
+		if tr.TLSHandshakeTimeout != 15*time.Second ||
+			tr.ResponseHeaderTimeout != 30*time.Second ||
+			tr.IdleConnTimeout != 90*time.Second ||
+			tr.ExpectContinueTimeout != time.Second {
+			t.Fatalf("unexpected transport timeouts: %+v", tr)
+		}
+	}
+
+	c := defaultHTTPClient()
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T, want *http.Transport", c.Transport)
+	}
+	checkTransport(t, tr)
+
+	// Non-*http.Transport DefaultTransport must fall back cleanly to a fresh Transport.
+	orig := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("unused")
+	})
+	t.Cleanup(func() { http.DefaultTransport = orig })
+
+	fallbackClient := defaultHTTPClient()
+	fallbackTr, ok := fallbackClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("fallback transport type = %T, want *http.Transport", fallbackClient.Transport)
+	}
+	checkTransport(t, fallbackTr)
+
+	// Exceeding 10 redirects must wrap errFetchPolicy.
+	via := make([]*http.Request, 10)
+	req, _ := http.NewRequest(http.MethodGet, "https://example.com/final", nil)
+	if err := c.CheckRedirect(req, via); !errors.Is(err, errFetchPolicy) {
+		t.Fatalf("CheckRedirect err = %v, want errFetchPolicy", err)
+	}
+}
+
+func TestManagerConfigReusesAndClosesClient(t *testing.T) {
+	origFactory := newHTTPClient
+	t.Cleanup(func() { newHTTPClient = origFactory })
+
+	var created []*closingRoundTripper
+	newHTTPClient = func() *http.Client {
+		rt := &closingRoundTripper{
+			fn: func(req *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok")), Request: req}, nil
+			},
+		}
+		created = append(created, rt)
+		return &http.Client{Transport: rt}
+	}
+
+	var cfg managerConfig
+	first := cfg.httpClient()
+	second := cfg.httpClient()
+	if first != second || len(created) != 1 {
+		t.Fatalf("expected reused single client, created=%d same=%v", len(created), first == second)
+	}
+	cfg.close()
+	if created[0].closed != 1 {
+		t.Fatalf("CloseIdleConnections count = %d, want 1", created[0].closed)
+	}
+	// Closing clears resolvedClient so a subsequent call initializes a fresh client safely.
+	third := cfg.httpClient()
+	if third == first || len(created) != 2 {
+		t.Fatalf("expected re-init after close, created=%d same=%v", len(created), third == first)
+	}
+	cfg.close()
+	if created[1].closed != 1 {
+		t.Fatalf("second CloseIdleConnections count = %d, want 1", created[1].closed)
+	}
+
+	// External HTTPClient must be returned directly and never closed by cfg.close().
+	extRT := &closingRoundTripper{}
+	extClient := &http.Client{Transport: extRT}
+	extCfg := managerConfig{HTTPClient: extClient}
+	if extCfg.httpClient() != extClient {
+		t.Fatal("expected external HTTPClient to be returned directly")
+	}
+	extCfg.close()
+	if extRT.closed != 0 || len(created) != 2 {
+		t.Fatalf("external client closed=%d created=%d, want 0 and 2", extRT.closed, len(created))
+	}
+}
+
+func TestHTTPDoWithRetry(t *testing.T) {
+	origSleep := retrySleep
+	t.Cleanup(func() { retrySleep = origSleep })
+
+	var delays []time.Duration
+	retrySleep = func(ctx context.Context, d time.Duration) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		delays = append(delays, d)
+		return nil
+	}
+
+	now := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		header string
+		want   time.Duration
+		wantOK bool
+	}{
+		{"empty", "", 0, false},
+		{"seconds", "3", 3 * time.Second, true},
+		{"seconds_clamped", "99", maxRetryDelay, true},
+		{"seconds_overflow", "999999999999999999999999999", maxRetryDelay, true},
+		{"negative", "-5", 0, false},
+		{"http_date_future", now.Add(4 * time.Second).Format(http.TimeFormat), 4 * time.Second, true},
+		{"http_date_clamped", now.Add(30 * time.Second).Format(http.TimeFormat), maxRetryDelay, true},
+		{"http_date_past", now.Add(-5 * time.Second).Format(http.TimeFormat), 0, true},
+		{"invalid", "soon", 0, false},
+	} {
+		got, ok := parseRetryAfter(tc.header, now)
+		if ok != tc.wantOK || got != tc.want {
+			t.Errorf("parseRetryAfter(%q) = (%v, %v), want (%v, %v)", tc.header, got, ok, tc.want, tc.wantOK)
+		}
+	}
+
+	t.Run("429_and_503_recover", func(t *testing.T) {
+		delays = nil
+		attempts := 0
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				attempts++
+				h := make(http.Header)
+				switch attempts {
+				case 1:
+					h.Set("Retry-After", "2")
+					return &http.Response{StatusCode: http.StatusTooManyRequests, Header: h, Body: io.NopCloser(strings.NewReader("wait")), Request: req}, nil
+				case 2:
+					return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: h, Body: io.NopCloser(strings.NewReader("busy")), Request: req}, nil
+				default:
+					return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader("ok")), Request: req}, nil
+				}
+			}),
+		}
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://retry.test/a", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := doHTTPWithRetry(context.Background(), client, req, retryHooks{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || attempts != 3 {
+			t.Fatalf("status=%d attempts=%d, want 200 and 3", resp.StatusCode, attempts)
+		}
+		if len(delays) != 2 || delays[0] != 2*time.Second || delays[1] != 2*baseRetryDelay {
+			t.Fatalf("delays = %v, want [2s 400ms]", delays)
+		}
+	})
+
+	t.Run("404_and_501_do_not_retry", func(t *testing.T) {
+		for _, code := range []int{http.StatusNotFound, http.StatusNotImplemented} {
+			delays = nil
+			attempts := 0
+			client := &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					attempts++
+					return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader("no")), Request: req}, nil
+				}),
+			}
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://retry.test/b", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := doHTTPWithRetry(context.Background(), client, req, retryHooks{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if attempts != 1 || len(delays) != 0 || resp.StatusCode != code {
+				t.Fatalf("code=%d: attempts=%d delays=%v status=%d", code, attempts, delays, resp.StatusCode)
+			}
+		}
+	})
+
+	t.Run("exhaustion_returns_final_response_body", func(t *testing.T) {
+		delays = nil
+		attempts := 0
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				attempts++
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Body:       io.NopCloser(strings.NewReader(fmt.Sprintf("attempt-%d", attempts))),
+					Request:    req,
+				}, nil
+			}),
+		}
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://retry.test/c", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := doHTTPWithRetry(context.Background(), client, req, retryHooks{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if attempts != maxHTTPAttempts || resp.StatusCode != http.StatusServiceUnavailable || string(body) != "attempt-3" {
+			t.Fatalf("attempts=%d status=%d body=%q", attempts, resp.StatusCode, string(body))
+		}
+	})
+
+	t.Run("context_cancel_stops_immediately", func(t *testing.T) {
+		retrySleep = sleepWithContext
+		ctx, cancel := context.WithCancel(context.Background())
+		attempts := 0
+		client := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				attempts++
+				cancel()
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("busy")), Request: req}, nil
+			}),
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://retry.test/d", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp, err := doHTTPWithRetry(ctx, client, req, retryHooks{}); !errors.Is(err, context.Canceled) {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			t.Fatalf("err = %v, want context.Canceled", err)
+		} else if resp != nil {
+			resp.Body.Close()
+		}
+		if attempts != 1 {
+			t.Fatalf("attempts = %d, want 1", attempts)
+		}
+		if err := sleepWithContext(context.Background(), 0); err != nil {
+			t.Fatalf("sleepWithContext(0) = %v", err)
+		}
+		if err := sleepWithContext(context.Background(), time.Millisecond); err != nil {
+			t.Fatalf("sleepWithContext(1ms) = %v", err)
+		}
+		if err := sleepWithContext(ctx, time.Second); !errors.Is(err, context.Canceled) {
+			t.Fatalf("sleepWithContext(canceled) = %v, want context.Canceled", err)
+		}
+		waitCtx, cancelWait := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(5 * time.Millisecond)
+			cancelWait()
+		}()
+		if err := sleepWithContext(waitCtx, time.Second); !errors.Is(err, context.Canceled) {
+			t.Fatalf("sleepWithContext(canceled during wait) = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func TestRangeFetchPolicyErrorDoesNotFallback(t *testing.T) {
+	payload := []byte("zip-payload")
+	zipBytes := buildTestZip(t, map[string][]byte{"lib/demo.so": payload})
+	pkg := nativedeps.Package{
+		Component:     "wgpu",
+		Target:        "linux/amd64",
+		Version:       "v29.0.1.1",
+		InstallSubdir: "wgpu/linux-amd64",
+		PrimaryFile:   "demo.so",
+		PrimarySHA256: sha256Hex(payload),
+		Archive: nativedeps.Source{
+			URL:    "https://range.test/wgpu.zip",
+			SHA256: sha256Hex(zipBytes),
+			Size:   int64(len(zipBytes)),
+			Format: nativedeps.FormatZip,
+		},
+		Files: []nativedeps.File{
+			{Path: "demo.so", ArchivePath: "lib/demo.so", SHA256: sha256Hex(payload), Size: int64(len(payload))},
+		},
+	}
+
+	for _, stage := range []string{"head_redirect", "probe_get_redirect", "fetch_range_redirect"} {
+		t.Run(stage, func(t *testing.T) {
+			fullRequests := 0
+			client := newTestHTTPClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.Header.Get("Range") == "" {
+					fullRequests++
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(zipBytes)
+					return
+				}
+				switch stage {
+				case "head_redirect":
+					http.Redirect(w, r, "http://insecure.example/wgpu.zip", http.StatusFound)
+				case "probe_get_redirect":
+					if r.Method == http.MethodHead {
+						w.WriteHeader(http.StatusMethodNotAllowed)
+						return
+					}
+					http.Redirect(w, r, "http://insecure.example/wgpu.zip", http.StatusFound)
+				case "fetch_range_redirect":
+					if r.Method == http.MethodHead {
+						w.Header().Set("Content-Length", fmt.Sprintf("%d", len(zipBytes)))
+						w.WriteHeader(http.StatusOK)
+						return
+					}
+					http.Redirect(w, r, "http://insecure.example/wgpu.zip", http.StatusFound)
+				}
+			}))
+			cfg := managerConfig{RootDir: t.TempDir(), Stdout: io.Discard, Stderr: io.Discard, HTTPClient: client}
+			err := cfg.installPackage(context.Background(), pkg)
+			if !errors.Is(err, errFetchPolicy) {
+				t.Fatalf("%s: err = %v, want errFetchPolicy", stage, err)
+			}
+			if fullRequests != 0 {
+				t.Fatalf("%s: full archive download requests = %d, want 0", stage, fullRequests)
+			}
+		})
+	}
+}
+
+func TestHTTPRangeReaderAtConcurrentReadAt(t *testing.T) {
+	totalChunks := maxRangeChunks + 4
+	payload := makeLargeDummyBytes(totalChunks*rangeChunkSize, 29)
+	spy := &rangeServerSpy{data: payload, etag: `"v1"`, rangeMode: "normal"}
+	client := newTestHTTPClient(spy)
+
+	ra, err := newHTTPRangeReaderAt(context.Background(), client, "https://range.test/concurrent.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Raise the transfer budget because 8 concurrent workers intentionally churn
+	// the FIFO cache beyond the default 2*size single-reader budget.
+	ra.setLimits(maxRangeTotalRequests, maxArchiveDownloadBytes)
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for w := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			smallBuf := make([]byte, rangeChunkSize)
+			bigBuf := make([]byte, rangeChunkSize+128)
+			for iter := range maxRangeChunks + 4 {
+				chunkIdx := (iter + id) % totalChunks
+				off := int64(chunkIdx) * rangeChunkSize
+				n, err := ra.ReadAt(smallBuf, off)
+				if err != nil || n != len(smallBuf) {
+					errs <- fmt.Errorf("worker %d chunk %d: n=%d err=%w", id, chunkIdx, n, err)
+					return
+				}
+				if !bytes.Equal(smallBuf, payload[off:off+int64(len(smallBuf))]) {
+					errs <- fmt.Errorf("worker %d chunk %d content mismatch", id, chunkIdx)
+					return
+				}
+				if iter%5 == 0 {
+					bigOff := int64((chunkIdx)%max(totalChunks-2, 1)) * rangeChunkSize
+					bn, berr := ra.ReadAt(bigBuf, bigOff)
+					if berr != nil || bn != len(bigBuf) {
+						errs <- fmt.Errorf("worker %d slow path: n=%d err=%w", id, bn, berr)
+						return
+					}
+					if !bytes.Equal(bigBuf, payload[bigOff:bigOff+int64(len(bigBuf))]) {
+						errs <- fmt.Errorf("worker %d slow path content mismatch", id)
+						return
+					}
+				}
+				_ = ra.snapshotStats()
+				if ferr := ra.fatalError(); ferr != nil {
+					errs <- ferr
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	stats := ra.snapshotStats()
+	if stats.CacheHits == 0 || stats.CacheEvictions == 0 || stats.SlowPathReads == 0 {
+		t.Fatalf("expected cache hits, evictions, and slow-path reads, got %+v", stats)
+	}
+}
+
+func TestHTTPRangeReaderAtRetryCountsAgainstBudget(t *testing.T) {
+	if got := drainBounded(strings.NewReader("0123456789"), 4); got != 4 {
+		t.Fatalf("drainBounded truncated = %d, want 4", got)
+	}
+	origSleep := retrySleep
+	t.Cleanup(func() { retrySleep = origSleep })
+
+	payload := []byte("0123456789abcdef")
+	errBody := "transient-error-body"
+
+	newReader := func(t *testing.T, rt http.RoundTripper) *httpRangeReaderAt {
+		t.Helper()
+		client := &http.Client{Transport: rt}
+		ra, err := newHTTPRangeReaderAt(context.Background(), client, "https://range.test/budget.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ra
+	}
+
+	headOK := func(req *http.Request) *http.Response {
+		h := make(http.Header)
+		h.Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        h,
+			ContentLength: int64(len(payload)),
+			Body:          io.NopCloser(strings.NewReader("")),
+			Request:       req,
+		}
+	}
+
+	range503 := func(req *http.Request) *http.Response {
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Body:       io.NopCloser(strings.NewReader(errBody)),
+			Request:    req,
+		}
+	}
+
+	range206 := func(req *http.Request) *http.Response {
+		h := make(http.Header)
+		h.Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload)))
+		h.Set("Content-Length", fmt.Sprintf("%d", len(payload)))
+		return &http.Response{
+			StatusCode:    http.StatusPartialContent,
+			Header:        h,
+			ContentLength: int64(len(payload)),
+			Body:          io.NopCloser(bytes.NewReader(payload)),
+			Request:       req,
+		}
+	}
+
+	t.Run("503_503_206_counts_attempts_and_drained_bytes", func(t *testing.T) {
+		sleeps := 0
+		retrySleep = func(context.Context, time.Duration) error {
+			sleeps++
+			return nil
+		}
+		rangeCalls := 0
+		ra := newReader(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodHead {
+				return headOK(req), nil
+			}
+			rangeCalls++
+			if rangeCalls <= 2 {
+				return range503(req), nil
+			}
+			return range206(req), nil
+		}))
+
+		buf := make([]byte, len(payload))
+		n, err := ra.ReadAt(buf, 0)
+		if err != nil || n != len(payload) || !bytes.Equal(buf, payload) {
+			t.Fatalf("ReadAt = (%d, %v, %q), want (%d, nil, %q)", n, err, string(buf), len(payload), string(payload))
+		}
+		stats := ra.snapshotStats()
+		wantBytes := int64(2*len(errBody) + len(payload))
+		if stats.Requests != 3 || stats.BytesFetched != wantBytes || sleeps != 2 {
+			t.Fatalf("stats=%+v sleeps=%d, want Requests=3 BytesFetched=%d sleeps=2", stats, sleeps, wantBytes)
+		}
+	})
+
+	t.Run("max_requests_2_short_circuits_without_sleep_or_fallback", func(t *testing.T) {
+		sleeps := 0
+		retrySleep = func(context.Context, time.Duration) error {
+			sleeps++
+			return nil
+		}
+		rangeCalls := 0
+		fullCalls := 0
+		ra := newReader(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodHead {
+				return headOK(req), nil
+			}
+			if req.Header.Get("Range") == "" {
+				fullCalls++
+				return headOK(req), nil
+			}
+			rangeCalls++
+			if rangeCalls <= 2 {
+				return range503(req), nil
+			}
+			return range206(req), nil
+		}))
+		ra.setLimits(2, 0)
+
+		buf := make([]byte, len(payload))
+		_, err := ra.ReadAt(buf, 0)
+		if !errors.Is(err, errRangeBudgetExceeded) || ra.fatalError() == nil {
+			t.Fatalf("err=%v fatal=%v, want errRangeBudgetExceeded and non-nil fatalError", err, ra.fatalError())
+		}
+		if rangeCalls != 2 || sleeps != 1 || fullCalls != 0 {
+			t.Fatalf("rangeCalls=%d sleeps=%d fullCalls=%d, want 2, 1, 0", rangeCalls, sleeps, fullCalls)
+		}
+	})
+
+	t.Run("drained_503_bytes_exhaust_max_bytes_before_sleep", func(t *testing.T) {
+		sleeps := 0
+		retrySleep = func(context.Context, time.Duration) error {
+			sleeps++
+			return nil
+		}
+		rangeCalls := 0
+		ra := newReader(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodHead {
+				return headOK(req), nil
+			}
+			rangeCalls++
+			return range503(req), nil
+		}))
+		// First attempt fits (0 + 16 <= 30), while drained 503 (20 bytes) makes 20 + 16 > 30.
+		ra.setLimits(3, int64(len(payload)+len(errBody)-6))
+
+		buf := make([]byte, len(payload))
+		_, err := ra.ReadAt(buf, 0)
+		if !errors.Is(err, errRangeBudgetExceeded) || ra.fatalError() == nil {
+			t.Fatalf("err=%v fatal=%v, want errRangeBudgetExceeded and non-nil fatalError", err, ra.fatalError())
+		}
+		stats := ra.snapshotStats()
+		if rangeCalls != 1 || sleeps != 0 || stats.BytesFetched != int64(len(errBody)) {
+			t.Fatalf("rangeCalls=%d sleeps=%d stats=%+v, want 1, 0, BytesFetched=%d", rangeCalls, sleeps, stats, len(errBody))
+		}
+	})
+
+	t.Run("transport_retry_exhausts_max_requests_1_before_sleep", func(t *testing.T) {
+		sleeps := 0
+		retrySleep = func(context.Context, time.Duration) error {
+			sleeps++
+			return nil
+		}
+		rangeCalls := 0
+		ra := newReader(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodHead {
+				return headOK(req), nil
+			}
+			rangeCalls++
+			return nil, errors.New("temporary reset")
+		}))
+		ra.setLimits(1, 0)
+
+		buf := make([]byte, len(payload))
+		_, err := ra.ReadAt(buf, 0)
+		if !errors.Is(err, errRangeBudgetExceeded) || ra.fatalError() == nil {
+			t.Fatalf("err=%v fatal=%v, want errRangeBudgetExceeded and non-nil fatalError", err, ra.fatalError())
+		}
+		if rangeCalls != 1 || sleeps != 0 {
+			t.Fatalf("rangeCalls=%d sleeps=%d, want 1 and 0", rangeCalls, sleeps)
+		}
+	})
 }

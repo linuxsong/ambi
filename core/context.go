@@ -363,6 +363,30 @@ func (a *App) withPhase(p framePhase, fn func()) {
 	completed = true
 }
 
+func (a *App) beginBatch() {
+	if a == nil {
+		return
+	}
+	a.checkUIThread("App.Batch")
+	a.batchDepth++
+}
+
+func (a *App) endBatch(completed bool) {
+	if a == nil {
+		return
+	}
+	a.batchDepth--
+	if !a.canFlushNow() || !a.hasPendingPostWork() {
+		return
+	}
+	if completed {
+		a.flushAfterBatch()
+		return
+	}
+	// During panic unwinding, skip user Selector callbacks but keep queued work scheduled.
+	a.schedulePostIfReady()
+}
+
 // Batch defers reactive selector reconciliations and Effect microtask scheduling
 // until the outermost Batch on a returns. Batch is reentrant and panic-safe.
 func (a *App) Batch(fn func()) {
@@ -373,20 +397,10 @@ func (a *App) Batch(fn func()) {
 		fn()
 		return
 	}
-	a.checkUIThread("App.Batch")
-	a.batchDepth++
+	a.beginBatch()
 	completed := false
 	defer func() {
-		a.batchDepth--
-		if !a.canFlushNow() {
-			return
-		}
-		if completed {
-			a.flushAfterBatch()
-			return
-		}
-		// During panic unwinding, skip user Selector callbacks but keep queued work scheduled.
-		a.schedulePostIfReady()
+		a.endBatch(completed)
 	}()
 	fn()
 	completed = true

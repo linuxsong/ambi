@@ -12,25 +12,185 @@ func (p *framePipeline) runLayoutPhase(root *RenderNode, width, height, scale fl
 		return
 	}
 	p.layoutScale = scale
-	rootLID := p.syncLayoutTree(root)
+	for {
+		_, pep, compErr := p.computeLayoutSafe(root, width, height, scale)
+		if pep == nil {
+			if compErr != nil {
+				p.tree.nodeErrors = append(p.tree.nodeErrors, compErr)
+			}
+			p.placeNode(root, 0, 0, scale)
+			p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
+			p.counters.Layouts++
+			clearLayoutDirty(root)
+			return
+		}
+		curNode := p.tree.arena.resolve(pep.nodeID)
+		curErr := pep.err
+		p.resetLayoutTreeForRecovery()
+		for {
+			bn, routedErr := p.findEnclosingBoundary(curNode, nil, curErr)
+			if bn == nil {
+				panic(routedErr)
+			}
+			if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
+				panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
+			}
+			p.frameRecoveryRounds++
+			if fbErr := p.recoverBoundarySingle(bn, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir()); fbErr != nil {
+				curNode = bn.parentPtr
+				curErr = fbErr
+				continue
+			}
+			if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), nil, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false); styleErr != nil {
+				panic(styleErr)
+			}
+			root = p.tree.rootNode()
+			if root == nil {
+				return
+			}
+			break
+		}
+	}
+}
+
+func (p *framePipeline) computeLayoutSafe(root *RenderNode, width, height, scale float32) (rootLID layout.NodeID, pep *phaseErrorPanic, compErr error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if pErr, ok := r.(phaseErrorPanic); ok {
+				pep = &pErr
+				return
+			}
+			panic(r)
+		}
+	}()
+	rootLID = p.syncLayoutTree(root)
 	if rootLID == invalidLayoutID {
-		p.placeNode(root, 0, 0, scale)
-		p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
-		p.counters.Layouts++
-		clearLayoutDirty(root)
-		return
+		return invalidLayoutID, nil, nil
 	}
 	avail := layout.Size[layout.AvailableSpace]{
 		Width:  layout.Definite(width),
 		Height: layout.Definite(height),
 	}
 	if err := p.tree.layout.Compute(rootLID, avail, layout.Options{RoundingScale: scale}); err != nil {
-		p.tree.nodeErrors = append(p.tree.nodeErrors, err)
+		return rootLID, nil, err
 	}
-	p.placeNode(root, 0, 0, scale)
-	p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
-	p.counters.Layouts++
-	clearLayoutDirty(root)
+	return rootLID, nil, nil
+}
+
+func (p *framePipeline) computeSubtreeLayoutSafe(fbLID layout.NodeID, targetRect Rect, scale float32) (pep *phaseErrorPanic, compErr error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if pErr, ok := r.(phaseErrorPanic); ok {
+				pep = &pErr
+				return
+			}
+			panic(r)
+		}
+	}()
+	avail := layout.Size[layout.AvailableSpace]{
+		Width:  layout.Definite(targetRect.Width),
+		Height: layout.Definite(targetRect.Height),
+	}
+	opts := layout.Options{
+		RoundingScale:  scale,
+		RoundingOrigin: layout.Point[float32]{X: targetRect.X, Y: targetRect.Y},
+	}
+	if err := p.tree.layout.Compute(fbLID, avail, opts); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect Rect, scale float32) (fbLID layout.NodeID, err error) {
+	prevScale := p.layoutScale
+	p.layoutScale = normalizeScale(scale)
+	defer func() {
+		p.layoutScale = prevScale
+	}()
+	for {
+		fbLID = p.syncLayoutTree(bn)
+		if fbLID == invalidLayoutID || targetRect.Width <= 0 || targetRect.Height <= 0 {
+			return fbLID, nil
+		}
+		pep, compErr := p.computeSubtreeLayoutSafe(fbLID, targetRect, scale)
+		if pep == nil && compErr == nil {
+			return fbLID, nil
+		}
+		p.resetLayoutTreeForRecovery()
+		if pep == nil {
+			return invalidLayoutID, wrapBoundaryDoubleError(bn.boundaryCold().err, compErr)
+		}
+		curNode := p.tree.arena.resolve(pep.nodeID)
+		curErr := pep.err
+		for {
+			innerBN, routedErr := p.findEnclosingBoundary(curNode, bn, curErr)
+			if innerBN == nil {
+				return invalidLayoutID, routedErr
+			}
+			if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
+				return invalidLayoutID, p.collectFailedAncestors(innerBN.parentPtr, bn, routedErr)
+			}
+			p.frameRecoveryRounds++
+			if fbErr := p.recoverBoundarySingle(innerBN, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir()); fbErr != nil {
+				curNode = innerBN.parentPtr
+				curErr = fbErr
+				continue
+			}
+			if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), bn, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false); styleErr != nil {
+				return invalidLayoutID, styleErr
+			}
+			break
+		}
+	}
+}
+
+func (p *framePipeline) resetLayoutTreeForRecovery() {
+	if p == nil || p.tree == nil || p.tree.layout == nil {
+		return
+	}
+	p.tree.layout.Reset()
+	root := p.tree.rootNode()
+	resetLayoutIDs(root)
+	if root != nil {
+		p.tree.markDirty(root, dirtyLayout|dirtyPaint|dirtySummary)
+	}
+}
+
+func resetLayoutIDs(n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	n.layoutID = invalidLayoutID
+	for _, ch := range n.children {
+		resetLayoutIDs(ch)
+	}
+}
+
+func (p *framePipeline) syncVisualParentChildren(vp *RenderNode) {
+	if vp == nil || vp.layoutID == invalidLayoutID || p.tree == nil || p.tree.layout == nil {
+		return
+	}
+	base := len(p.layoutScratch)
+	defer func() { p.layoutScratch = p.layoutScratch[:base] }()
+	for _, ch := range vp.children {
+		p.appendExistingVisualChildIDs(ch)
+	}
+	p.tree.layout.SetChildren(vp.layoutID, p.layoutScratch[base:]...)
+}
+
+func (p *framePipeline) appendExistingVisualChildIDs(n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	if n.isTransparentHost() {
+		for _, ch := range n.children {
+			p.appendExistingVisualChildIDs(ch)
+		}
+		return
+	}
+	if n.layoutID != invalidLayoutID {
+		p.layoutScratch = append(p.layoutScratch, n.layoutID)
+	}
 }
 
 func (p *framePipeline) syncLayoutTree(n *RenderNode) layout.NodeID {

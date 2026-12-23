@@ -574,7 +574,13 @@ func newComponentSlot[C any](m Mounted[C]) *componentSlot {
 
 func newComponentSlotWithApp[C any](m Mounted[C], app *App) *componentSlot {
 	ic := &InitContext{app: app}
-	defer func() { ic.sealed = true }()
+	committed := false
+	defer func() {
+		ic.sealed = true
+		if !committed {
+			(&componentSlot{resources: ic.resources, effects: ic.effects}).discard()
+		}
+	}()
 	comp := m.create(ic)
 	slot := &componentSlot{
 		comp:      comp,
@@ -585,6 +591,7 @@ func newComponentSlotWithApp[C any](m Mounted[C], app *App) *componentSlot {
 	for _, eff := range slot.effects {
 		eff.scope = slot
 	}
+	committed = true
 	return slot
 }
 

@@ -18,6 +18,7 @@ type inheritedStyleCtx struct {
 	hidden              bool
 	disabled            bool
 	private             bool
+	inErrorFallback     bool
 	controlSize         ControlSize
 }
 
@@ -39,19 +40,105 @@ func baseInheritedStyleCtx(th *Theme, dir LayoutDirection) inheritedStyleCtx {
 }
 
 func (p *framePipeline) runStylePhase(root *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool) {
+	if err := p.runStylePhaseScoped(root, nil, baseTheme, baseDir, forceAll); err != nil {
+		panic(err)
+	}
+}
+
+func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool) error {
 	p.checkWritablePhase("runStylePhase")
+	if root == nil || (!forceAll && root.dirty&(dirtyStyle|subDirtyStyle) == 0 && root.inhDirtyMask() == 0) {
+		return nil
+	}
+	for {
+		pep := p.resolveStyleSafe(root, baseTheme, baseDir, forceAll)
+		if pep == nil {
+			return nil
+		}
+		curNode := p.tree.arena.resolve(pep.nodeID)
+		curErr := pep.err
+		for {
+			bn, routedErr := p.findEnclosingBoundary(curNode, stopAt, curErr)
+			if bn == nil {
+				return routedErr
+			}
+			if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
+				return p.collectFailedAncestors(bn.parentPtr, stopAt, routedErr)
+			}
+			p.frameRecoveryRounds++
+			if fbErr := p.recoverBoundarySingle(bn, routedErr, baseTheme, baseDir); fbErr != nil {
+				curNode = bn.parentPtr
+				curErr = fbErr
+				continue
+			}
+			root = p.tree.rootNode()
+			break
+		}
+	}
+}
+
+func (p *framePipeline) resolveStyleSafe(root *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool) (pep *phaseErrorPanic) {
 	if root == nil {
-		return
+		return nil
 	}
 	var inhMask inheritedDirtyMask
 	if forceAll {
 		inhMask = inhAll
 	}
-	if !forceAll && root.dirty&(dirtyStyle|subDirtyStyle) == 0 && root.inhDirtyMask() == 0 {
-		return
-	}
+	defer func() {
+		if r := recover(); r != nil {
+			if pErr, ok := r.(phaseErrorPanic); ok {
+				pep = &pErr
+				return
+			}
+			panic(r)
+		}
+	}()
 	ctx := baseInheritedStyleCtx(baseTheme, baseDir)
 	p.resolveStyleNode(root, ctx, inhMask, forceAll)
+	return nil
+}
+
+func (p *framePipeline) applyFallbackAndRedaction(n *RenderNode, ctx inheritedStyleCtx) (inheritedStyleCtx, inheritedDirtyMask) {
+	b := n.boundaryCold()
+	effInFallback := ctx.inErrorFallback || (b != nil && b.failed)
+	effRedacted := effInFallback && ctx.private
+	ctx.inErrorFallback = effInFallback
+
+	var childInh inheritedDirtyMask
+	if (n.flags&flagInErrorFallback != 0) != effInFallback {
+		updateFlag(&n.flags, flagInErrorFallback, effInFallback)
+		childInh |= inhFallback
+	}
+	if (n.flags&flagRedacted != 0) != effRedacted {
+		updateFlag(&n.flags, flagRedacted, effRedacted)
+		if n.kind != kindText {
+			p.tree.markDirty(n, dirtyPaint)
+		}
+	}
+	return ctx, childInh
+}
+
+func paintSubNeedsRunSafe(n *RenderNode, sub *nodeSubscriber, app *App) bool {
+	if sub == nil || sub.state == computedDirty {
+		return true
+	}
+	if sub.state == computedClean {
+		return false
+	}
+	return callPaintSubNeedsRun(n.id, sub, app)
+}
+
+func callPaintSubNeedsRun(nodeID NodeID, sub *nodeSubscriber, app *App) bool {
+	defer func() {
+		if r := recover(); r != nil {
+			if isUncatchablePanic(r) {
+				panic(r)
+			}
+			panic(phaseErrorPanic{nodeID: nodeID, err: recoveredToError(r)})
+		}
+	}()
+	return sub.needsRun(app)
 }
 
 func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyleCtx, inhMask inheritedDirtyMask, forceAll bool) {
@@ -93,25 +180,26 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 	} else {
 		childCtx = inheritFromCleanNode(n, childCtx)
 	}
-	n.dirty &^= dirtyStyle | subDirtyStyle
-	n.setInhDirtyMask(0)
-	if len(n.children) == 0 {
-		return
+	if childInh != 0 {
+		n.addInhDirtyMask(childInh)
 	}
-	if !forceAll && childInh == 0 && hadSubDirty {
-		for _, ch := range n.children {
-			if ch != nil && (ch.dirty&(dirtyStyle|subDirtyStyle) != 0 || ch.inhDirtyMask() != 0) {
-				p.resolveStyleNode(ch, childCtx, 0, false)
+	if len(n.children) > 0 {
+		if forceAll || childInh != 0 {
+			for _, ch := range n.children {
+				p.resolveStyleNode(ch, childCtx, childInh, forceAll)
+			}
+		} else if hadSubDirty {
+			for _, ch := range n.children {
+				if ch != nil && (ch.dirty&(dirtyStyle|subDirtyStyle) != 0 || ch.inhDirtyMask() != 0) {
+					p.resolveStyleNode(ch, childCtx, 0, false)
+				}
 			}
 		}
-		return
 	}
-	if !forceAll && childInh == 0 {
-		return
-	}
-	for _, ch := range n.children {
-		p.resolveStyleNode(ch, childCtx, childInh, forceAll)
-	}
+	// Clear style dirty flags and inheritance mask only after descendants complete
+	// so recovery restarts never drop sibling inheritance updates.
+	n.dirty &^= dirtyStyle | subDirtyStyle
+	n.setInhDirtyMask(0)
 }
 
 func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCtx {
@@ -119,6 +207,7 @@ func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCt
 		ctx.hidden = ctx.hidden || n.flags&flagHidden != 0
 		ctx.disabled = ctx.disabled || n.flags&flagDisabled != 0
 		ctx.private = ctx.private || n.flags&flagPrivate != 0
+		ctx.inErrorFallback = ctx.inErrorFallback || n.flags&flagInErrorFallback != 0
 		return ctx
 	}
 	rs, isResolved := n.effectiveResolvedStyle()
@@ -136,6 +225,7 @@ func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCt
 	ctx.hidden = ctx.hidden || n.flags&flagHidden != 0
 	ctx.disabled = ctx.disabled || n.flags&flagDisabled != 0
 	ctx.private = ctx.private || n.flags&flagPrivate != 0
+	ctx.inErrorFallback = ctx.inErrorFallback || n.flags&flagInErrorFallback != 0
 	return ctx
 }
 
@@ -164,6 +254,8 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 	ctx.private = effPrivate
 	ctx.disabled = effDisabled
 	ctx.hidden = effHidden
+	ctx, fbInh := p.applyFallbackAndRedaction(n, ctx)
+	childInh |= fbInh
 	if n.flags&flagPrivate != prevFlags&flagPrivate {
 		childInh |= inhPrivate
 	}
@@ -212,6 +304,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	nextCtx.hidden = effHidden
 	nextCtx.disabled = effDisabled
 	nextCtx.private = effPrivate
+	nextCtx, fbInh := p.applyFallbackAndRedaction(n, nextCtx)
 
 	opacity := float32(1)
 	if rs != nil && rs.set[0]&sOpacity != 0 {
@@ -229,7 +322,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	updateFlag(&n.flags, flagClips, clips)
 	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, rs, nextCtx.theme))
 
-	var childInh inheritedDirtyMask
+	childInh := fbInh
 	if n.flags&flagHidden != prevFlags&flagHidden {
 		childInh |= inhHidden
 	}
@@ -298,11 +391,12 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	// Short-circuit when only a paintSub check-only signal woke Phase 2 and
 	// upstream Computed values remained unchanged (0 Paint, 0 Layout).
 	if !readOnly && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
-		desiredStateFlags == dyn.lastStateFlags && !dyn.paintSub.needsRun(app) {
+		desiredStateFlags == dyn.lastStateFlags && !paintSubNeedsRunSafe(n, dyn.paintSub, app) {
 		nextCtx := applyStyleInheritance(&dyn.resolved, ctx, dyn.lastRawTextColor, dyn.hasRawTextColor)
 		nextCtx.hidden = n.flags&flagHidden != 0
 		nextCtx.disabled = effDisabled
 		nextCtx.private = n.flags&flagPrivate != 0
+		nextCtx.inErrorFallback = ctx.inErrorFallback || n.flags&flagInErrorFallback != 0
 		return nextCtx, 0
 	}
 
@@ -344,6 +438,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	nextCtx.hidden = effHidden
 	nextCtx.disabled = effDisabled
 	nextCtx.private = effPrivate
+	nextCtx, fbInh := p.applyFallbackAndRedaction(n, nextCtx)
 
 	dst.resolveColorTokens(nextCtx.theme)
 
@@ -368,7 +463,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	dyn.lastRawTextColor = rawText
 	dyn.lastStateFlags = n.flags & stateStyleFlags
 
-	childInh := diffInheritedMask(&p.styleScratch, oldHasRaw, oldRaw, dst, hasRawText, rawText)
+	childInh := diffInheritedMask(&p.styleScratch, oldHasRaw, oldRaw, dst, hasRawText, rawText) | fbInh
 	if n.flags&flagHidden != prevFlags&flagHidden {
 		childInh |= inhHidden
 	}
@@ -395,7 +490,15 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 		// Under phaseVerifyReadOnly, evaluate strictly read-only without
 		// mutating App.phase or registering paintSub dependencies.
 		p.paintRC = paintReadCtx{app: app, now: p.now}
-		defer func() { p.paintRC.readTarget = nil }()
+		defer func() {
+			p.paintRC.readTarget = nil
+			if r := recover(); r != nil {
+				if isUncatchablePanic(r) {
+					panic(r)
+				}
+				panic(phaseErrorPanic{nodeID: n.id, err: recoveredToError(r)})
+			}
+		}()
 		evalPaintBindings(&p.paintRC, th, *b, dst)
 		return
 	}
@@ -415,6 +518,7 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 		app.phase = phasePaint
 	}
 	defer func() {
+		r := recover()
 		if app != nil {
 			app.phase = prevPhase
 		}
@@ -423,11 +527,17 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 			dyn.paintSub.abortRecord()
 		}
 		if app != nil && app.canFlushNow() && app.hasPendingPostWork() {
-			if committed {
+			if committed && r == nil {
 				app.flushAfterBatch()
 			} else {
 				app.schedulePostIfReady()
 			}
+		}
+		if r != nil {
+			if isUncatchablePanic(r) {
+				panic(r)
+			}
+			panic(phaseErrorPanic{nodeID: n.id, err: recoveredToError(r)})
 		}
 	}()
 	p.paintRC = paintReadCtx{app: app, readTarget: rec, now: p.now}
@@ -746,6 +856,7 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 	tc.lang = ctx.lang
 	tc.family = ctx.family
 	tc.color = ctx.textColor.Resolve(ctx.theme)
+	tc.redacted = n.flags&flagRedacted != 0
 	if rs != nil && rs.set[0]&sUnderline != 0 {
 		tc.underline = rs.underline
 	} else {
@@ -757,7 +868,7 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 		if n.layoutID != invalidLayoutID && p.tree.layout != nil {
 			p.tree.layout.MarkDirty(n.layoutID)
 		}
-		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
+		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		return
 	}
 	if tc.color != prev.color || tc.underline != prev.underline {

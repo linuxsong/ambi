@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/scene"
 )
 
 type subscriberKind uint8
@@ -413,6 +414,8 @@ type treeStore struct {
 	nodeErrors        []error
 	windowDir         LayoutDirection
 	allowDuplicateIDs bool
+	leafMeasureHook   func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
+	beforePaintNode   func(*scene.Scene, *RenderNode)
 }
 
 func newTreeStore(app *App) *treeStore {
@@ -693,6 +696,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		c.theme = nil
 		clear(c.eachMap)
 		c.eachMap = nil
+		c.boundary = nil
 	}
 	n.children = nil
 	t.arena.markDead(n)
@@ -724,6 +728,18 @@ func (t *treeStore) buildNodeCx(n *RenderNode, baseCx *Cx) *Cx {
 	return cx
 }
 
+func classifyUnmountSlot(n *RenderNode, unmountSlots, discardSlots *[]*componentSlot) {
+	if n == nil || n.cold == nil || n.cold.comp == nil {
+		return
+	}
+	if n.flags&flagMounted != 0 {
+		n.flags &^= flagMounted
+		*unmountSlots = append(*unmountSlots, n.cold.comp)
+		return
+	}
+	*discardSlots = append(*discardSlots, n.cold.comp)
+}
+
 func commitReconcileLifecycle(t *treeStore, st *phase1State, baseCx *Cx) {
 	if t == nil || st == nil {
 		return
@@ -732,22 +748,22 @@ func commitReconcileLifecycle(t *treeStore, st *phase1State, baseCx *Cx) {
 		t.arena.drainPendingFree(nil)
 		return
 	}
-	t.app.withPhase(phaseDraining, func() {
-		for _, u := range st.pendingUnmount {
-			if u == nil || u.flags&flagDead != 0 {
-				continue
-			}
-			if u.cold != nil && u.cold.comp != nil {
-				if u.flags&flagMounted != 0 {
-					u.cold.comp.commitUnmount()
-				} else {
-					u.cold.comp.discard()
-				}
-			}
-			markNodeDead(t, u)
+	var unmountSlots, discardSlots []*componentSlot
+	for _, u := range st.pendingUnmount {
+		if u == nil || u.flags&flagDead != 0 {
+			continue
 		}
-		st.pendingUnmount = st.pendingUnmount[:0]
+		classifyUnmountSlot(u, &unmountSlots, &discardSlots)
+		markNodeDead(t, u)
+	}
+	st.pendingUnmount = st.pendingUnmount[:0]
+	t.arena.drainPendingFree(nil)
 
+	t.app.withPhase(phaseDraining, func() {
+		for _, slot := range discardSlots {
+			slot.discard()
+		}
+		runComponentUnmounts(unmountSlots)
 		for _, n := range st.pendingMount {
 			if n == nil || n.flags&flagDead != 0 || n.cold == nil || n.cold.comp == nil {
 				continue
@@ -758,5 +774,4 @@ func commitReconcileLifecycle(t *treeStore, st *phase1State, baseCx *Cx) {
 		}
 		st.pendingMount = st.pendingMount[:0]
 	})
-	t.arena.drainPendingFree(nil)
 }

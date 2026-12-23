@@ -715,7 +715,7 @@ func TestLifecycleAntiZombieEffectAndCloseRecovery(t *testing.T) {
 		t.Fatalf("unmountCount = %d, want 1", unmountCount)
 	}
 
-	// 8. Unmounted node queued in lifecycle.pendingUnmount is discarded (not unmounted) by commitAndDrain.
+	// 8. Unmounted node staged via stageUnmountNodes is discarded (not unmounted) by commitAndDrain.
 	discHC := newTestHeadless(t, corebridge.HeadlessConfig{Root: Div()})
 	defer discHC.Close()
 	discNode := discHC.win.pipeline.tree.arena.alloc()
@@ -723,10 +723,10 @@ func TestLifecycleAntiZombieEffectAndCloseRecovery(t *testing.T) {
 	discUnmounted := false
 	discSlot := &componentSlot{comp: &probeComp{unmountFn: func() { discUnmounted = true }}}
 	discNode.ensureCold().comp = discSlot
-	discHC.win.pipeline.lifecycle.pendingUnmount = append(discHC.win.pipeline.lifecycle.pendingUnmount, discNode)
+	discHC.win.pipeline.stageUnmountNodes([]*RenderNode{discNode})
 	discHC.win.pipeline.commitAndDrain(discHC.win.pipeline.tree.rootNode(), discHC.win.pipeline.tree.baseCx(), false)
 	if !discSlot.discarded || discUnmounted {
-		t.Fatalf("expected uncommitted pendingUnmount node to be discarded: discarded=%v unmounted=%v", discSlot.discarded, discUnmounted)
+		t.Fatalf("expected uncommitted staged node to be discarded: discarded=%v unmounted=%v", discSlot.discarded, discUnmounted)
 	}
 }
 

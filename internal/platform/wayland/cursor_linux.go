@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -140,14 +141,30 @@ var loadCursorLibrary = sync.OnceValues(func() (*cursorLibrary, error) {
 
 func (w *window) SetCursor(cursor platform.Cursor) {
 	w.cursor = cursor
-	if w.closed {
+	if !w.closed {
+		w.applyCursorForSeats()
+	}
+}
+
+func (w *window) applyCursorForSeats() {
+	if w == nil || w.p == nil || w.p.input == nil || len(w.p.input.seats) == 0 {
 		return
 	}
-	for _, s := range w.p.input.seats {
-		if s.pointed == w {
+	inp := w.p.input
+	keys := make([]uint32, 0, len(inp.seats))
+	for name := range inp.seats {
+		keys = append(keys, name)
+	}
+	slices.Sort(keys)
+	for _, name := range keys {
+		if s := inp.seats[name]; s != nil && s.pointed == w {
 			s.applyCursor()
 		}
 	}
+}
+
+func (s *inputSeat) canSendCursor() bool {
+	return s.pointer != 0 && s.input != nil && s.p != nil && s.p.client != nil && !s.inputStopped() && !s.p.skipNativeCleanup()
 }
 
 func (w *window) resizeEdgeAt(x, y float32) linuxdesktop.ResizeEdge {
@@ -174,15 +191,34 @@ func (s *inputSeat) releaseCursor() {
 
 func (s *inputSeat) applyCursor() {
 	w := s.pointed
-	if w == nil || w.closed || s.pointer == 0 {
+	if !w.acceptsVisibleInput() {
+		s.appliedShape = 0
 		return
 	}
-	shape := platformCursorShape(w.cursor)
-	if edge := w.resizeEdgeAt(s.xPos, s.yPos); edge != linuxdesktop.ResizeEdgeNone {
+	if !s.canSendCursor() {
+		return
+	}
+	edge := w.resizeEdgeAt(s.xPos, s.yPos)
+	if edge != linuxdesktop.ResizeEdgeNone && w.handler != nil {
 		region := w.handler.WindowRegionAt(s.xPos, s.yPos)
-		if region == platform.WindowRegionClient || region == platform.WindowRegionMove {
-			shape = edgeCursorShapes[edge]
+		if !w.acceptsVisibleInput() {
+			s.appliedShape = 0
+			return
 		}
+		if s.pointed != w || !s.canSendCursor() {
+			return
+		}
+		if region == platform.WindowRegionClient || region == platform.WindowRegionMove {
+			edge = w.resizeEdgeAt(s.xPos, s.yPos)
+		} else {
+			edge = linuxdesktop.ResizeEdgeNone
+		}
+	} else {
+		edge = linuxdesktop.ResizeEdgeNone
+	}
+	shape := platformCursorShape(w.cursor)
+	if edge != linuxdesktop.ResizeEdgeNone {
+		shape = edgeCursorShapes[edge]
 	}
 	if s.cursorDevice != 0 {
 		if s.appliedShape != shape {

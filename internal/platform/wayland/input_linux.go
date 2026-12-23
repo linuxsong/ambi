@@ -3,6 +3,7 @@
 package wayland
 
 import (
+	"slices"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -22,7 +23,7 @@ type input struct {
 	p             *Platform
 	x             *xkbLibrary
 	seats         map[uint32]*inputSeat
-	captionGrabs  map[*window]*inputSeat
+	captionGrabs  map[*window]captionGrabOwner
 	inputOrder    uint64
 	nextPointerID int
 	dispatching   bool
@@ -32,12 +33,13 @@ type input struct {
 // pendingPointerMotion coalesces consecutive wl_pointer.motion events within a
 // single main-queue dispatch batch.
 type pendingPointerMotion struct {
-	seat   *inputSeat
-	window *window
-	x, y   float32
-	at     time.Time
-	mods   platform.Modifiers
-	valid  bool
+	seat      *inputSeat
+	window    *window
+	windowGen uint64
+	x, y      float32
+	at        time.Time
+	mods      platform.Modifiers
+	valid     bool
 }
 
 type inputSeat struct {
@@ -51,6 +53,7 @@ type inputSeat struct {
 	proxy, pointer, keyboard uintptr
 	version                  uint32
 	pointed, focused         *window
+	retiringMouse            *retireMouseLeave
 	trayLoss                 trayFocusLoss
 	xPos, yPos               float32
 	clicks                   int
@@ -126,6 +129,7 @@ func (s *inputSeat) capabilities(caps uint32) {
 		}
 	} else if caps&1 == 0 && s.pointer != 0 {
 		s.pointerLeave()
+		s.resetMouseButtons()
 		s.releaseCursor()
 		s.p.release(s.pinchProxy, 0)
 		s.pinchProxy = 0
@@ -149,10 +153,11 @@ func (s *inputSeat) capabilities(caps uint32) {
 func (i *input) removeSeat(name uint32) {
 	if s := i.seats[name]; s != nil {
 		s.capabilities(0)
+		s.resetMouseButtons()
 		s.closeDataDevice()
 		prevText := s.textWindow
 		s.textWindow = nil
-		s.resetTextInputForWindow(prevText, false, false)
+		s.resetTextInputForWindow(prevText, false)
 		s.p.release(s.textInputProxy, 0)
 		s.textInputProxy = 0
 		s.closeTablet()
@@ -181,59 +186,210 @@ func (i *input) close(skipNative bool) {
 	i.x.close()
 }
 
-func (i *input) windowLeftDrag(w *window) {
-	if i == nil {
-		return
-	}
-	for _, s := range i.seats {
-		s.windowLeftDrag(w)
-	}
+type windowRetireMode uint8
+
+const (
+	retireHide windowRetireMode = iota + 1
+	retireClose
+)
+
+type retireMouseLeave struct {
+	w             *window
+	deferredLeave bool
+	leaveEvent    platform.PointerEvent
 }
 
-func (i *input) windowLeftDragForClose(w *window) {
-	if i == nil {
-		return
-	}
-	for _, s := range i.seats {
-		s.windowLeftDragForClose(w)
-	}
+type seatRetireSnapshot struct {
+	seat          *inputSeat
+	x, y          float32
+	mods          platform.Modifiers
+	hadDrag       bool
+	drag          seatDragState
+	hadPinch      bool
+	mouseScroll   bool
+	mousePressed  platform.PointerButtons
+	mouseHooked   bool
+	prevMouse     *retireMouseLeave
+	mouseLeave    retireMouseLeave
+	retiredTouch  []wlTouchContact
+	tabletPlans   []tabletRetirePlan
+	prevTextField string
 }
 
 func (i *input) windowClosed(w *window) {
-	if i == nil {
+	i.retireWindow(w, retireClose)
+}
+
+func (i *input) retireWindow(w *window, mode windowRetireMode) {
+	if w != nil {
+		w.pressSeat, w.pressPointerID, w.pressSerial = 0, 0, 0
+	}
+	if i == nil || w == nil {
 		return
 	}
-	if pm := i.pendingMotion; pm.valid {
-		if pm.window == w {
-			i.discardPendingMotion()
-		} else if pm.seat != nil && pm.seat.directGrab != nil && pm.seat.directGrab.window == w {
-			pm.seat.xPos, pm.seat.yPos = pm.x, pm.y
-			i.discardPendingMotion()
+	prev := w.retiringInput
+	w.retiringInput = true
+	defer func() { w.retiringInput = prev }()
+
+	i.discardPendingMotionForWindow(w)
+	delete(i.captionGrabs, w)
+
+	keys := make([]uint32, 0, len(i.seats))
+	for name := range i.seats {
+		keys = append(keys, name)
+	}
+	slices.Sort(keys)
+
+	snaps := make([]seatRetireSnapshot, 0, len(keys))
+	for _, name := range keys {
+		if s := i.seats[name]; s != nil {
+			snaps = append(snaps, s.retirePhase1(w, mode))
 		}
 	}
-	delete(i.captionGrabs, w)
-	for _, s := range i.seats {
-		s.windowLeftDrag(w)
-		s.directWindowClosed(w)
-		if s.pointed == w {
+	for idx := range snaps {
+		sn := &snaps[idx]
+		s := sn.seat
+		if sn.prevTextField != "" && s.textInputProxy != 0 && s.p != nil && !s.p.skipNativeCleanup() {
+			s.p.send(s.textInputProxy, 2)
+			s.commitTextInput("disable")
+		}
+	}
+	if mode == retireHide {
+		for idx := range snaps {
+			if snaps[idx].mouseScroll || snaps[idx].mousePressed != 0 {
+				s := snaps[idx].seat
+				snaps[idx].mouseLeave.w = w
+				snaps[idx].prevMouse = s.retiringMouse
+				s.retiringMouse = &snaps[idx].mouseLeave
+				snaps[idx].mouseHooked = true
+			}
+		}
+		defer func() {
+			for idx := range snaps {
+				if snaps[idx].mouseHooked {
+					snaps[idx].seat.retiringMouse = snaps[idx].prevMouse
+					snaps[idx].mouseHooked = false
+				}
+			}
+		}()
+	}
+	for idx := range snaps {
+		retirePhase2(w, mode, &snaps[idx])
+	}
+	w.retiringInput = prev
+	if !prev && w.acceptsVisibleInput() {
+		w.applyCursorForSeats()
+	}
+}
+
+func (s *inputSeat) retirePhase1(w *window, mode windowRetireMode) seatRetireSnapshot {
+	snap := seatRetireSnapshot{seat: s, x: s.xPos, y: s.yPos, mods: s.mods}
+	if s.drag.window == w {
+		snap.hadDrag = true
+		snap.drag = s.drag
+		s.drag = seatDragState{}
+	}
+	if s.pinchWindow == w {
+		snap.hadPinch = true
+		s.pinchWindow, s.pinchScale = nil, 0
+	}
+	if s.pointed == w {
+		snap.mouseScroll = s.scroll.active != 0
+		s.scroll = pointerScroll{}
+		snap.mousePressed = s.retireMouseHeld()
+		s.clicks = 0
+		s.downClicks = [platform.PointerButtonCount]int{}
+		if mode == retireClose {
 			s.pointed = nil
-			s.ignoredButtons = 0
-			s.pressedButtons = 0
-			s.clicks = 0
-			s.downClicks = [platform.PointerButtonCount]int{}
-			s.scroll = pointerScroll{}
+			s.appliedShape = 0
 		}
-		if s.pinchWindow == w {
-			s.endPinch()
+	}
+	if mode == retireHide {
+		snap.retiredTouch = s.detachTouchContacts(func(c *wlTouchContact) bool { return c.window == w }, nil)
+		s.clearTouchWindowRefs(w)
+		snap.tabletPlans = s.detachTabletsForWindow(w)
+		for _, t := range s.tabletTools {
+			if t != nil {
+				t.clearWindowRefs(w)
+			}
 		}
-		if s.textWindow == w {
+	} else {
+		s.directWindowClosed(w)
+	}
+	if s.textWindow == w {
+		snap.prevTextField = s.field
+		s.field, s.batch, s.sent = "", textInputBatch{}, textInputSnapshot{}
+		s.waitForDone = false
+		s.cause = imeChangeOther
+		if mode == retireClose {
 			s.textWindow = nil
-			s.resetTextInputForWindow(w, true, false)
 		}
-		if s.focused == w {
+	}
+	if s.focused == w {
+		if mode == retireHide {
+			s.stopRepeat()
+		} else {
 			s.resetKeys()
 			s.focused = nil
 		}
+	}
+	return snap
+}
+
+func retirePhase2(w *window, mode windowRetireMode, sn *seatRetireSnapshot) {
+	s := sn.seat
+	if sn.hadDrag {
+		emit := (mode == retireClose && w.handler != nil && !s.ffiTripped()) ||
+			(mode == retireHide && w.acceptsInput() && !s.inputStopped())
+		if emit {
+			if eh, ok := w.handler.(platform.ExternalDragHandler); ok {
+				eh.ExternalDrag(w, platform.ExternalDragEvent{Kind: platform.ExternalDragLeave})
+			}
+		}
+		s.releaseOffer(sn.drag.offer)
+	}
+	if mode != retireHide {
+		return
+	}
+	if sn.hadPinch && s.acceptsPointer(w) {
+		w.handler.Scroll(platform.ScrollEvent{
+			X: sn.x, Y: sn.y, Mods: sn.mods, Phase: platform.ScrollEnd, Precise: true, Pinch: true,
+		})
+	}
+	if sn.mouseScroll && s.acceptsPointer(w) {
+		w.handler.Scroll(platform.ScrollEvent{
+			X: sn.x, Y: sn.y, Mods: sn.mods, Phase: platform.ScrollEnd, Precise: true,
+		})
+	}
+	if sn.mousePressed != 0 && s.acceptsPointer(w) {
+		cancel := platform.PointerEvent{
+			Phase:   platform.PointerCancel,
+			Type:    platform.PointerMouse,
+			Primary: true,
+			X:       sn.x,
+			Y:       sn.y,
+			Button:  platform.PointerButtonNone,
+			Buttons: 0,
+			Mods:    sn.mods,
+		}
+		w.pointerChrome(s.proxy, 0, cancel, platform.WindowRegionClient)
+		if s.acceptsPointer(w) {
+			w.handler.Pointer(cancel)
+		}
+	}
+	if sn.mouseHooked {
+		s.retiringMouse = sn.prevMouse
+		sn.mouseHooked = false
+		if sn.mouseLeave.deferredLeave && s.acceptsPointer(w) {
+			s.deliverPointerLeave(w, sn.mouseLeave.leaveEvent, 0)
+		}
+	}
+	s.deliverTouchCancels(sn.retiredTouch)
+	for _, plan := range sn.tabletPlans {
+		s.deliverTabletRetire(plan)
+	}
+	if sn.prevTextField != "" && s.field == "" && !s.inputStopped() && s.matchesTextField(w, sn.prevTextField, true) {
+		w.handler.Preedit("", 0)
 	}
 }
 
@@ -267,6 +423,70 @@ func (i *input) discardPendingMotion() {
 	}
 }
 
+func (i *input) discardPendingMotionForWindow(w *window) {
+	if i == nil || w == nil || !i.pendingMotion.valid {
+		return
+	}
+	pm := i.pendingMotion
+	if pm.window == w || (pm.seat != nil && pm.seat.hasDirectContactOn(w)) {
+		if pm.seat != nil {
+			pm.seat.xPos, pm.seat.yPos = pm.x, pm.y
+		}
+		i.discardPendingMotion()
+	}
+}
+
+func (s *inputSeat) suppressMouseButton(bit platform.PointerButtons) {
+	if bit != 0 && s.pressedButtons&bit == 0 {
+		s.ignoredButtons |= bit
+	}
+}
+
+func (s *inputSeat) consumeSuppressedRelease(bit platform.PointerButtons) bool {
+	if bit == 0 || s.ignoredButtons&bit == 0 {
+		return false
+	}
+	s.ignoredButtons &^= bit
+	return true
+}
+
+func (s *inputSeat) clearSuppressedDown(bit platform.PointerButtons) {
+	s.ignoredButtons &^= bit
+}
+
+func (s *inputSeat) commitMouseDown(bit platform.PointerButtons) {
+	s.ignoredButtons &^= bit
+	s.pressedButtons |= bit
+}
+
+func (s *inputSeat) releaseMouseButton(phase platform.PointerPhase, bit platform.PointerButtons) {
+	if phase == platform.PointerCancel && bit == 0 {
+		s.pressedButtons = 0
+		return
+	}
+	s.pressedButtons &^= bit
+}
+
+func (s *inputSeat) retireMouseHeld() platform.PointerButtons {
+	pressed := s.pressedButtons
+	s.ignoredButtons |= pressed
+	s.pressedButtons = 0
+	return pressed
+}
+
+func (s *inputSeat) resetMouseButtons() {
+	s.pressedButtons = 0
+	s.ignoredButtons = 0
+}
+
+func (s *inputSeat) captionGrabBlocksMouseDown(w *window) bool {
+	return s != nil && s.input != nil && w != nil && s.captionGrabs[w].seat != nil
+}
+
+func (s *inputSeat) prepareScrollAxisEvent() bool {
+	return s.flushPendingForPointedEvent() && s.acceptsVisiblePointer(s.pointed)
+}
+
 func (s *inputSeat) flushPendingForPointedEvent() bool {
 	if s.inputStopped() {
 		return false
@@ -293,8 +513,7 @@ func (s *inputSeat) pointerLeave() {
 		s.input.flushPendingMotion(s.input.pendingMotion.seat != s)
 	}
 	w := s.pointed
-	pressed := s.pressedButtons
-	s.pressedButtons = 0
+	pressed := s.retireMouseHeld()
 	if s.pinchWindow != nil && s.pinchWindow == w {
 		if s.inputStopped() {
 			s.pinchWindow, s.pinchScale = nil, 0
@@ -304,7 +523,6 @@ func (s *inputSeat) pointerLeave() {
 	}
 	s.pointed = nil
 	s.appliedShape = 0
-	s.ignoredButtons = 0
 	s.clicks = 0
 	s.downClicks = [platform.PointerButtonCount]int{}
 	wasScrolling := s.scroll.active != 0
@@ -316,13 +534,12 @@ func (s *inputSeat) pointerLeave() {
 	if wasScrolling {
 		w.handler.Scroll(platform.ScrollEvent{X: s.xPos, Y: s.yPos, Mods: s.mods, Precise: true, Phase: platform.ScrollEnd})
 	}
-	if !s.acceptsPointer(w) || (s.directGrab != nil && pressed == 0) {
+	hasDirect := s.hasActiveDirectContact()
+	if !s.acceptsPointer(w) || (hasDirect && pressed == 0) {
 		return
 	}
-	if s.directGrab != nil {
-		if owner := s.captionGrabs[w]; owner == s {
-			delete(s.captionGrabs, w)
-		}
+	if hasDirect {
+		s.releaseCaptionGrab(w, 0)
 		cancel := platform.PointerEvent{
 			Phase:   platform.PointerCancel,
 			Type:    platform.PointerMouse,
@@ -339,12 +556,6 @@ func (s *inputSeat) pointerLeave() {
 		}
 		return
 	}
-	if owner := s.captionGrabs[w]; owner != nil {
-		if owner != s {
-			return
-		}
-		delete(s.captionGrabs, w)
-	}
 	e := platform.PointerEvent{
 		Phase:   platform.PointerLeave,
 		Type:    platform.PointerMouse,
@@ -353,14 +564,28 @@ func (s *inputSeat) pointerLeave() {
 		Y:       s.yPos,
 		Mods:    s.mods,
 	}
-	w.pointerChrome(s.proxy, 0, e, platform.WindowRegionClient)
+	if s.retiringMouse != nil && s.retiringMouse.w == w {
+		s.retiringMouse.deferredLeave = true
+		s.retiringMouse.leaveEvent = e
+		s.releaseCaptionGrab(w, 0)
+		return
+	}
+	s.deliverPointerLeave(w, e, pressed)
+}
+
+func (s *inputSeat) deliverPointerLeave(w *window, leaveEv platform.PointerEvent, pressed platform.PointerButtons) {
+	w.pointerChrome(s.proxy, 0, leaveEv, platform.WindowRegionClient)
 	if !s.acceptsPointer(w) {
 		return
 	}
+	if owner := s.captionGrabs[w]; owner.seat != nil && (owner.seat != s || owner.pointerID != 0) {
+		return
+	}
+	s.releaseCaptionGrab(w, 0)
 	// Capability loss and compositor grabs can both end a pointer
 	// stream without a matching button release.
 	if pressed != 0 {
-		cancel := e
+		cancel := leaveEv
 		cancel.Phase = platform.PointerCancel
 		cancel.Button = platform.PointerButtonNone
 		cancel.Buttons = 0
@@ -369,7 +594,7 @@ func (s *inputSeat) pointerLeave() {
 			return
 		}
 	}
-	w.handler.Pointer(e)
+	w.handler.Pointer(leaveEv)
 }
 
 func (s *inputSeat) pointerEvent(op uint32, a []uintptr) {
@@ -388,6 +613,12 @@ func (s *inputSeat) pointerEvent(op uint32, a []uintptr) {
 		if w != nil && w.closed {
 			w = nil
 		}
+		if w != nil && w.retiringInput {
+			if w == s.pointed {
+				return
+			}
+			w = nil
+		}
 		if w != s.pointed {
 			s.pointerLeave()
 			if s.inputStopped() {
@@ -395,6 +626,12 @@ func (s *inputSeat) pointerEvent(op uint32, a []uintptr) {
 			}
 		}
 		if w != nil && w.closed {
+			w = nil
+		}
+		if w != nil && w.retiringInput {
+			if w == s.pointed {
+				return
+			}
 			w = nil
 		}
 		s.pointed = w
@@ -418,40 +655,43 @@ func (s *inputSeat) pointerEvent(op uint32, a []uintptr) {
 		}
 		s.motion(uint32(a[0]), a[1], a[2])
 	case 3: // button
-		if len(a) < 4 || !s.flushPendingForPointedEvent() {
+		if len(a) < 4 {
 			return
+		}
+		if s.input != nil && s.input.pendingMotion.valid {
+			s.input.flushPendingMotion(true)
 		}
 		if s.pointed != nil && s.pointed.closed {
 			s.pointerLeave()
 		}
-		if s.pointed != nil {
-			s.recordSerial(uint32(a[0]), s.pointed)
+		if s.inputStopped() {
+			return
 		}
 		button, ok := waylandPointerButton(uint32(a[2]))
 		if !ok {
 			return
 		}
+		bit, okMask := button.Mask()
 		idx, okIdx := button.Index()
-		if !okIdx {
+		if !okMask || !okIdx {
 			return
 		}
 		phase := platform.PointerUp
-		clicks := max(s.downClicks[idx], 1)
 		if uint32(a[3]) != 0 {
 			phase = platform.PointerDown
-			dx, dy := s.xPos-s.clickX, s.yPos-s.clickY
-			if s.clicks != 0 && button == s.clickButton && uint32(a[1])-s.clickTime <= s.doubleClickLimitMs() && dx >= -4 && dx <= 4 && dy >= -4 && dy <= 4 {
-				s.clicks++
-			} else {
-				s.clicks = 1
-			}
-			s.clickButton, s.clickTime, s.clickX, s.clickY = button, uint32(a[1]), s.xPos, s.yPos
-			s.downClicks[idx] = s.clicks
-			clicks = s.clicks
 		}
-		s.dispatchPointer(uint32(a[0]), platform.PointerEvent{Phase: phase, Button: button, Clicks: clicks, Mods: s.mods, Time: inputTime(uint32(a[1]))})
+		if phase == platform.PointerUp && s.consumeSuppressedRelease(bit) {
+			return
+		}
+		if phase == platform.PointerDown && !s.acceptPressOrSuppress(bit) {
+			return
+		}
+		if phase == platform.PointerUp && s.dropOrphanMouseRelease(bit) {
+			return
+		}
+		s.recordMouseButtonAndDispatch(a, button, idx, phase)
 	case 4: // axis
-		if len(a) < 3 || !s.flushPendingForPointedEvent() {
+		if len(a) < 3 || !s.prepareScrollAxisEvent() {
 			return
 		}
 		if axis := uint32(a[1]); axis < 2 {
@@ -475,12 +715,12 @@ func (s *inputSeat) pointerEvent(op uint32, a []uintptr) {
 			s.flushScroll()
 		}
 	case 6: // axis_source
-		if len(a) < 1 || !s.flushPendingForPointedEvent() {
+		if len(a) < 1 || !s.prepareScrollAxisEvent() {
 			return
 		}
 		s.scroll.finger = uint32(a[0]) == 1
 	case 7: // axis_stop
-		if len(a) < 2 || !s.flushPendingForPointedEvent() {
+		if len(a) < 2 || !s.prepareScrollAxisEvent() {
 			return
 		}
 		if axis := uint32(a[1]); axis < 2 {
@@ -488,7 +728,7 @@ func (s *inputSeat) pointerEvent(op uint32, a []uintptr) {
 			s.scroll.stopped |= 1 << axis
 		}
 	case 8: // axis_discrete
-		if len(a) < 2 || !s.flushPendingForPointedEvent() {
+		if len(a) < 2 || !s.prepareScrollAxisEvent() {
 			return
 		}
 		if index := uint32(a[0]); index < 2 {
@@ -497,7 +737,7 @@ func (s *inputSeat) pointerEvent(op uint32, a []uintptr) {
 			axis.hasDiscrete = true
 		}
 	case 9: // axis_value120
-		if len(a) < 2 || !s.flushPendingForPointedEvent() {
+		if len(a) < 2 || !s.prepareScrollAxisEvent() {
 			return
 		}
 		if index := uint32(a[0]); index < 2 {
@@ -506,6 +746,46 @@ func (s *inputSeat) pointerEvent(op uint32, a []uintptr) {
 			axis.has120 = true
 		}
 	}
+}
+
+func (s *inputSeat) acceptPressOrSuppress(bit platform.PointerButtons) bool {
+	if !s.acceptsVisiblePointer(s.pointed) || s.hasActiveDirectContact() || s.captionGrabBlocksMouseDown(s.pointed) {
+		if s.pressedButtons&bit == 0 {
+			s.suppressMouseButton(bit)
+		}
+		return false
+	}
+	s.clearSuppressedDown(bit)
+	return true
+}
+
+func (s *inputSeat) dropOrphanMouseRelease(bit platform.PointerButtons) bool {
+	if s.pointed == nil {
+		return true
+	}
+	if !s.acceptsVisiblePointer(s.pointed) && s.pressedButtons&bit == 0 {
+		return true
+	}
+	return s.hasActiveDirectContact() && s.pressedButtons&bit == 0
+}
+
+func (s *inputSeat) recordMouseButtonAndDispatch(a []uintptr, button platform.PointerButton, idx int, phase platform.PointerPhase) {
+	if s.pointed != nil {
+		s.recordSerial(uint32(a[0]), s.pointed)
+	}
+	clicks := max(s.downClicks[idx], 1)
+	if phase == platform.PointerDown {
+		dx, dy := s.xPos-s.clickX, s.yPos-s.clickY
+		if s.clicks != 0 && button == s.clickButton && uint32(a[1])-s.clickTime <= s.doubleClickLimitMs() && dx >= -4 && dx <= 4 && dy >= -4 && dy <= 4 {
+			s.clicks++
+		} else {
+			s.clicks = 1
+		}
+		s.clickButton, s.clickTime, s.clickX, s.clickY = button, uint32(a[1]), s.xPos, s.yPos
+		s.downClicks[idx] = s.clicks
+		clicks = s.clicks
+	}
+	s.dispatchPointer(uint32(a[0]), platform.PointerEvent{Phase: phase, Button: button, Clicks: clicks, Mods: s.mods, Time: inputTime(uint32(a[1]))})
 }
 
 func waylandPointerButton(code uint32) (platform.PointerButton, bool) {
@@ -546,20 +826,20 @@ func (s *inputSeat) motion(ts uint32, x, y uintptr) {
 		return
 	}
 	pm := &s.input.pendingMotion
-	if pm.valid && (pm.seat != s || pm.window != s.pointed || pm.mods != s.mods) {
+	if pm.valid && (pm.seat != s || pm.window == nil || s.pointed == nil || pm.window != s.pointed || pm.windowGen != s.pointed.inputGen || pm.mods != s.mods) {
 		s.input.flushPendingMotion(true)
 		if s.inputStopped() {
 			return
 		}
 	}
-	if !s.pointed.acceptsInput() {
+	if !s.acceptsVisiblePointer(s.pointed) {
 		if pm.valid && pm.seat == s {
 			s.input.discardPendingMotion()
 		}
 		s.xPos, s.yPos = fx, fy
 		return
 	}
-	if pm.valid && pm.seat == s && pm.window == s.pointed && pm.mods == s.mods {
+	if pm.valid && pm.seat == s && pm.window == s.pointed && pm.windowGen == s.pointed.inputGen && pm.mods == s.mods {
 		pm.x, pm.y = fx, fy
 		if pm.at.IsZero() && ts != 0 {
 			pm.at = inputTime(ts)
@@ -567,19 +847,23 @@ func (s *inputSeat) motion(ts uint32, x, y uintptr) {
 		return
 	}
 	*pm = pendingPointerMotion{
-		seat:   s,
-		window: s.pointed,
-		x:      fx,
-		y:      fy,
-		at:     inputTime(ts),
-		mods:   s.mods,
-		valid:  true,
+		seat:      s,
+		window:    s.pointed,
+		windowGen: s.pointed.inputGen,
+		x:         fx,
+		y:         fy,
+		at:        inputTime(ts),
+		mods:      s.mods,
+		valid:     true,
 	}
 }
 
 func (s *inputSeat) dispatchMotion(x, y float32, at time.Time, mods platform.Modifiers, applyCursor bool) {
 	w := s.pointed
 	s.xPos, s.yPos = x, y
+	if !s.acceptsVisiblePointer(w) {
+		return
+	}
 	s.dispatchPointer(0, platform.PointerEvent{Phase: platform.PointerMove, Time: at, Mods: mods})
 	if applyCursor && s.pointed == w && !s.inputStopped() && !s.skipNativeCleanup() {
 		s.applyCursor()
@@ -595,7 +879,8 @@ func (i *input) flushPendingMotion(applyCursor bool) {
 	if i.p != nil && (i.p.ffiTripped() || i.p.shuttingDown) {
 		return
 	}
-	if pm.seat == nil || pm.window == nil || pm.window != pm.seat.pointed || !pm.seat.acceptsPointer(pm.window) {
+	if pm.seat == nil || pm.window == nil || pm.window != pm.seat.pointed ||
+		pm.window.inputGen != pm.windowGen || !pm.seat.acceptsVisiblePointer(pm.window) {
 		return
 	}
 	pm.seat.dispatchMotion(pm.x, pm.y, pm.at, pm.mods, applyCursor)
@@ -608,7 +893,15 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 	}
 	bit, _ := e.Button.Mask()
 	releaseOrCancelHeld := (e.Phase == platform.PointerUp || e.Phase == platform.PointerCancel) && bit != 0 && s.pressedButtons&bit != 0
-	if s.directGrab != nil && !releaseOrCancelHeld {
+	hasDirect := s.hasActiveDirectContact()
+	if hasDirect && !releaseOrCancelHeld {
+		switch e.Phase {
+		case platform.PointerDown:
+			s.suppressMouseButton(bit)
+		case platform.PointerUp:
+			s.consumeSuppressedRelease(bit)
+		case platform.PointerMove, platform.PointerLeave, platform.PointerCancel:
+		}
 		return
 	}
 	e.Type, e.Primary = platform.PointerMouse, true
@@ -623,70 +916,85 @@ func (s *inputSeat) dispatchPointer(serial uint32, e platform.PointerEvent) {
 	owner := s.captionGrabs[w]
 	endsCaptionGrab := (e.Phase == platform.PointerUp && e.Button == platform.PointerButtonPrimary) ||
 		(e.Phase == platform.PointerCancel && (e.Button == platform.PointerButtonPrimary || e.Button == platform.PointerButtonNone))
-	if releaseOrCancelHeld && s.directGrab != nil {
-		s.pressedButtons &^= bit
-		e.Buttons = s.pressedButtons
-		if owner == s && endsCaptionGrab {
-			delete(s.captionGrabs, w)
-		}
-		if endsCaptionGrab {
-			w.pointerChrome(s.proxy, serial, e, platform.WindowRegionClient)
-			if s.pointed != w || !s.acceptsPointer(w) {
-				return
-			}
-		}
-		w.handler.Pointer(e)
+	if releaseOrCancelHeld && hasDirect {
+		s.finishMouseRelease(w, serial, e, bit, endsCaptionGrab)
 		return
 	}
 	// The UI represents one active caption drag per window. Keep that drag
 	// on its triggering seat until release, including the threshold motion.
-	if e.Phase == platform.PointerUp && s.ignoredButtons&bit != 0 {
-		s.ignoredButtons &^= bit
+	if e.Phase == platform.PointerUp && s.consumeSuppressedRelease(bit) {
 		return
 	}
 	if e.Phase == platform.PointerDown {
 		// A compositor grab may have consumed the previous release.
-		s.ignoredButtons &^= bit
+		s.clearSuppressedDown(bit)
 	}
-	if owner != nil && (owner != s || e.Phase == platform.PointerDown) {
+	if owner.seat != nil && (owner.seat != s || owner.pointerID != 0 || e.Phase == platform.PointerDown) {
 		if e.Phase == platform.PointerDown {
-			s.ignoredButtons |= bit
+			s.suppressMouseButton(bit)
 		}
 		return
 	}
-	region := platform.WindowRegionClient
-	if e.Phase == platform.PointerDown && e.Button == platform.PointerButtonPrimary && w.current.csd {
-		region = w.handler.WindowRegionAt(e.X, e.Y)
-	}
-	if w.pointerChrome(s.proxy, serial, e, region) {
-		s.ignoredButtons |= bit
-		return
-	}
-	if region == platform.WindowRegionMove {
-		if s.captionGrabs == nil {
-			s.captionGrabs = make(map[*window]*inputSeat)
+	if e.Phase == platform.PointerDown {
+		if !s.dispatchPointerDownChrome(w, serial, e, bit) {
+			return
 		}
-		s.captionGrabs[w] = s
-	}
-	if owner == s && endsCaptionGrab {
-		delete(s.captionGrabs, w)
-	}
-	if s.pointed == w {
-		switch e.Phase {
-		case platform.PointerDown:
-			s.pressedButtons |= bit
-		case platform.PointerUp:
-			s.pressedButtons &^= bit
-		case platform.PointerCancel:
-			if bit == 0 {
-				s.pressedButtons = 0
-			} else {
-				s.pressedButtons &^= bit
-			}
+		if s.pointed != w || !s.acceptsPointer(w) {
+			return
 		}
+		s.commitMouseDown(bit)
 		e.Buttons = s.pressedButtons
 		w.handler.Pointer(e)
+		return
 	}
+	if e.Phase == platform.PointerUp || e.Phase == platform.PointerCancel {
+		s.finishMouseRelease(w, serial, e, bit, endsCaptionGrab)
+		return
+	}
+	e.Buttons = s.pressedButtons
+	w.handler.Pointer(e)
+}
+
+func (s *inputSeat) finishMouseRelease(w *window, serial uint32, e platform.PointerEvent, bit platform.PointerButtons, endsCaptionGrab bool) {
+	s.releaseMouseButton(e.Phase, bit)
+	e.Buttons = s.pressedButtons
+	if endsCaptionGrab {
+		s.releaseCaptionGrab(w, 0)
+	}
+	if endsCaptionGrab || s.pressedButtons == 0 {
+		w.pointerChrome(s.proxy, serial, e, platform.WindowRegionClient)
+		if s.pointed != w || !s.acceptsPointer(w) {
+			return
+		}
+	}
+	w.handler.Pointer(e)
+}
+
+func (s *inputSeat) dispatchPointerDownChrome(w *window, serial uint32, e platform.PointerEvent, bit platform.PointerButtons) bool {
+	region := platform.WindowRegionClient
+	if e.Button == platform.PointerButtonPrimary && s.canClaimChromeOn(w, 0) {
+		ptrBefore := s.pointer
+		gen := w.inputGen
+		region = w.handler.WindowRegionAt(e.X, e.Y)
+		if s.inputStopped() || (ptrBefore != 0 && s.pointer != ptrBefore) {
+			return false
+		}
+		if s.pointed != w || !s.acceptsVisiblePointer(w) || w.inputGen != gen || s.hasActiveDirectContact() || s.captionGrabs[w].seat != nil {
+			s.suppressMouseButton(bit)
+			return false
+		}
+	}
+	if !s.canClaimChromeOn(w, 0) {
+		return true
+	}
+	if w.pointerChrome(s.proxy, serial, e, region) {
+		s.suppressMouseButton(bit)
+		return false
+	}
+	if region == platform.WindowRegionMove {
+		s.setCaptionGrab(w, 0)
+	}
+	return true
 }
 
 type scrollAxis struct {
@@ -748,9 +1056,13 @@ func (s *pointerScroll) finish() (delta platform.ScrollEvent, end bool) {
 }
 
 func (s *inputSeat) flushScroll() {
-	e, end := s.scroll.finish()
 	w := s.pointed
-	if !s.acceptsPointer(w) || (e.DX == 0 && e.DY == 0 && !end) {
+	if !s.acceptsVisiblePointer(w) {
+		s.scroll = pointerScroll{}
+		return
+	}
+	e, end := s.scroll.finish()
+	if e.DX == 0 && e.DY == 0 && !end {
 		return
 	}
 	w.resumeInput()
@@ -761,7 +1073,7 @@ func (s *inputSeat) flushScroll() {
 	if e.DX != 0 || e.DY != 0 {
 		w.handler.Scroll(e)
 	}
-	if end && s.pointed == w && s.acceptsPointer(w) {
+	if end && s.pointed == w && s.acceptsPointer(w) && s.scroll.active == 0 {
 		e.DX, e.DY, e.Precise, e.Phase = 0, 0, true, platform.ScrollEnd
 		w.handler.Scroll(e)
 	}

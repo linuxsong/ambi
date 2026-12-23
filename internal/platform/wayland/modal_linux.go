@@ -157,8 +157,10 @@ func (w *window) SetModalBlocked(blocked bool) {
 	}
 	w.modalBlocked = blocked
 	if blocked {
-		w.pressSeat = 0
-		w.pressSerial = 0
+		w.pressSeat, w.pressSerial, w.pressPointerID = 0, 0, 0
+		if w.p != nil && w.p.input != nil {
+			delete(w.p.input.captionGrabs, w)
+		}
 	}
 	if w.p != nil && w.p.input != nil && !w.p.skipNativeCleanup() {
 		for _, s := range w.p.input.seats {

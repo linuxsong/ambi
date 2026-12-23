@@ -74,31 +74,54 @@ func (w *window) SetTextInput(value *platform.TextInput) {
 func (s *inputSeat) textInputEvent(op uint32, a []uintptr) {
 	switch op {
 	case 0: // enter
+		if len(a) < 1 {
+			return
+		}
+		if s.p != nil {
+			if next := s.p.windows[a[0]]; next != nil && !next.closed && next == s.textWindow && next.retiringInput {
+				return
+			}
+		}
 		prev := s.textWindow
 		s.textWindow = nil
-		s.resetTextInputForWindow(prev, false, false)
-		if s.textInputProxy == 0 {
+		s.resetTextInputForWindow(prev, false)
+		if s.textInputProxy == 0 || s.p == nil {
 			return
 		}
 		next := s.p.windows[a[0]]
-		if next == nil || next.closed {
+		if next == nil || next.closed || next.retiringInput {
 			return
 		}
 		s.textWindow = next
 		s.syncTextInput()
 	case 1: // leave
+		if len(a) < 1 {
+			return
+		}
 		if s.textWindow != nil && a[0] != 0 && s.textWindow.surface == a[0] {
 			prev := s.textWindow
 			s.textWindow = nil
-			s.resetTextInputForWindow(prev, false, false)
+			s.resetTextInputForWindow(prev, false)
 		}
 	case 2: // preedit_string
+		if len(a) < 2 {
+			return
+		}
 		s.batch.preedit, s.batch.caret = nativeString(a[0]), int32(a[1])
 	case 3: // commit_string
+		if len(a) < 1 {
+			return
+		}
 		s.batch.commit = nativeString(a[0])
 	case 4: // delete_surrounding_text
+		if len(a) < 2 {
+			return
+		}
 		s.batch.before, s.batch.after = uint32(a[0]), uint32(a[1])
 	case 5: // done
+		if len(a) < 1 {
+			return
+		}
 		s.applyTextInput(uint32(a[0]))
 	}
 }
@@ -133,17 +156,10 @@ func (s *inputSeat) currentTextField() bool {
 }
 
 func (s *inputSeat) resetTextInput(disable bool) {
-	s.resetTextInputForWindow(s.textWindow, disable, false)
+	s.resetTextInputForWindow(s.textWindow, disable)
 }
 
-// resetTextInputOnHide disables active text input when a window is hiding:
-// w.hidden is already true so reentrant SetTextInput cannot re-enable it, while
-// one final Preedit("", 0) is still dispatched to clear any active composition.
-func (s *inputSeat) resetTextInputOnHide() {
-	s.resetTextInputForWindow(s.textWindow, true, true)
-}
-
-func (s *inputSeat) resetTextInputForWindow(w *window, disable, allowHidden bool) {
+func (s *inputSeat) resetTextInputForWindow(w *window, disable bool) {
 	prevField := s.field
 	// Clear internal state before protocol disable and synchronous Preedit
 	// dispatch so reentrant SetTextInput/Close never observes stale state or
@@ -158,7 +174,7 @@ func (s *inputSeat) resetTextInputForWindow(w *window, disable, allowHidden bool
 		s.p.send(s.textInputProxy, 2)
 		s.commitTextInput("disable")
 	}
-	if s.matchesTextField(w, prevField, allowHidden) {
+	if s.matchesTextField(w, prevField, false) {
 		w.handler.Preedit("", 0)
 	}
 }
@@ -316,7 +332,7 @@ func (s *inputSeat) applyTextInput(serial uint32) {
 	// Edits can synchronously change focus or enable a new generation,
 	// even for the same field. Never deliver the rest of the old batch there.
 	current := func() bool {
-		return w != nil && s.textWindow == w && s.field == field && s.enabledAt == enabledAt &&
+		return w != nil && !w.retiringInput && s.textWindow == w && s.field == field && s.enabledAt == enabledAt &&
 			w.textInput != nil && !w.textInput.Secure && w.textInput.ID == field &&
 			(s.keyboard == 0 || s.focused == w) && s.currentTextField()
 	}

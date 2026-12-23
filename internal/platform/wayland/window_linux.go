@@ -165,8 +165,11 @@ type window struct {
 	feedbackDisabled bool // guarded by p.feedbackMu
 	windowPresentationFeedback
 
-	pressSeat   uintptr
-	pressSerial uint32
+	pressSeat      uintptr
+	pressSerial    uint32
+	retiringInput  bool
+	pressPointerID int
+	inputGen       uint64
 }
 
 var (
@@ -992,59 +995,27 @@ func (w *window) Hide() {
 	w.hideSurface()
 }
 
-func (w *window) stillHiding() bool {
-	return !w.closed && w.hidden
+func (w *window) acceptsVisibleInput() bool {
+	return w != nil && !w.closed && !w.hidden && !w.retiringInput
 }
 
-func (w *window) teardownInputForHide() bool {
-	if w.p == nil || w.p.input == nil {
-		return w.stillHiding()
-	}
-	w.p.input.windowLeftDrag(w)
-	if !w.stillHiding() {
-		return false
-	}
-	for _, seat := range w.p.input.seats {
-		if seat.pinchWindow == w {
-			seat.endPinch()
-			if !w.stillHiding() {
-				return false
-			}
-		}
-		if seat.directGrab != nil && seat.directGrab.window == w {
-			d := seat.directGrab
-			seat.directUp(d, true)
-			if !w.stillHiding() {
-				return false
-			}
-			seat.directLeave(d)
-			if !w.stillHiding() {
-				return false
-			}
-		}
-		if seat.textWindow == w {
-			seat.resetTextInputOnHide()
-			if !w.stillHiding() {
-				return false
-			}
-		}
-	}
-	return w.stillHiding()
+func (w *window) stillHiding(hideGen uint64) bool {
+	return !w.closed && w.hidden && w.inputGen == hideGen
 }
 
-func (w *window) exitFullscreenForHide() bool {
+func (w *window) exitFullscreenForHide(hideGen uint64) bool {
 	if w.panel != nil {
-		return w.stillHiding()
+		return w.stillHiding(hideGen)
 	}
 	if w.fs.phase == wlFSEnterQueued {
 		w.fs = wlFSState{}
 		if w.inFlightPresents == 0 && w.top != 0 {
 			w.reconcileSizeLimits(false)
 		}
-		return w.stillHiding()
+		return w.stillHiding(hideGen)
 	}
 	if !(w.current.fullscreen || w.fs.phase == wlFSEnterSent || w.fs.phase == wlFSReenterQueued) {
-		return w.stillHiding()
+		return w.stillHiding(hideGen)
 	}
 	wasMax := w.current.maximized || w.maxIntent == wlMaxSentEnter || w.maxIntent == wlMaxQueuedExit
 	alreadySentExit := w.fs.phase == wlFSExitSent
@@ -1080,18 +1051,18 @@ func (w *window) exitFullscreenForHide() bool {
 	}
 	if oldBar != newBar {
 		w.handler.TitleBarChanged()
-		if !w.stillHiding() {
+		if !w.stillHiding(hideGen) {
 			return false
 		}
 	}
 	if w.State() != oldState {
 		w.handler.StateChanged()
-		if !w.stillHiding() {
+		if !w.stillHiding(hideGen) {
 			return false
 		}
 	}
 	w.updateSize()
-	return w.stillHiding()
+	return w.stillHiding(hideGen)
 }
 
 func (w *window) hideSurface() {
@@ -1101,7 +1072,14 @@ func (w *window) hideSurface() {
 	// Mark hidden up front so synchronous teardown callbacks (such as IME Preedit)
 	// cannot re-enter hideSurface or re-enable text input on the hiding surface.
 	w.hidden = true
-	if !w.teardownInputForHide() || !w.exitFullscreenForHide() {
+	w.inputGen++
+	hideGen := w.inputGen
+	if w.p != nil {
+		w.p.input.retireWindow(w, retireHide)
+	} else {
+		w.pressSeat, w.pressPointerID, w.pressSerial = 0, 0, 0
+	}
+	if !w.stillHiding(hideGen) || !w.exitFullscreenForHide(hideGen) {
 		return
 	}
 	if w.accessibility != nil {
@@ -1109,7 +1087,7 @@ func (w *window) hideSurface() {
 	}
 	w.syncAccessibilityFocus()
 	w.cancelActivation()
-	if !w.stillHiding() {
+	if !w.stillHiding(hideGen) {
 		return
 	}
 	if w.inFlightPresents > 0 {
@@ -1117,7 +1095,7 @@ func (w *window) hideSurface() {
 	} else {
 		w.performUnmap()
 	}
-	if !w.stillHiding() {
+	if !w.stillHiding(hideGen) {
 		return
 	}
 	w.clock.resetPrediction()
@@ -1215,6 +1193,7 @@ func (w *window) Activate() {
 func (w *window) activateSurface() {
 	if w.hidden && !w.closed {
 		w.hidden = false
+		w.inputGen++
 		w.unmapDeferred = false
 		w.syncAccessibilityFocus()
 		if !w.initialSent && !w.unmapPending() {
@@ -1225,8 +1204,11 @@ func (w *window) activateSurface() {
 			w.deferred = wlConfigureState{}
 			w.applyConfigure(snap)
 		}
-		if !w.closed {
+		if !w.closed && w.handler != nil {
 			w.handler.VisibilityChanged(true)
+		}
+		if w.acceptsVisibleInput() {
+			w.applyCursorForSeats()
 		}
 	}
 	w.requestActivation()
@@ -1396,10 +1378,10 @@ func (w *window) Close() {
 		return
 	}
 	w.closed = true
+	w.inputGen++
 	w.detachTreeOnClose()
 	w.p.cancelWindowExports(w, true)
 	w.p.releaseWindowActiveExports(w)
-	w.p.input.windowLeftDragForClose(w)
 	w.unmapDeferred = false
 	w.fs.deadline = time.Time{}
 	w.p.feedbackMu.Lock()
@@ -1543,33 +1525,30 @@ func (w *window) TitleBarGesture(g platform.TitleBarGesture, x, y float32) {
 	}
 }
 func (w *window) pointerChrome(seat uintptr, serial uint32, e platform.PointerEvent, region platform.WindowRegion) bool {
-	if w.panel != nil || !w.current.csd {
-		return false
-	}
-	if w.modalBlocked {
-		if e.Phase == platform.PointerUp || e.Phase == platform.PointerLeave || e.Phase == platform.PointerCancel || e.Phase == platform.PointerDown {
-			if seat == w.pressSeat {
-				w.pressSeat = 0
-			}
+	isRelease := e.Phase == platform.PointerUp || e.Phase == platform.PointerLeave || e.Phase == platform.PointerCancel
+	if isRelease || w.modalBlocked {
+		if seat == w.pressSeat && e.PointerID == w.pressPointerID {
+			w.pressSeat, w.pressSerial, w.pressPointerID = 0, 0, 0
 		}
 		return false
 	}
-	switch e.Phase {
-	case platform.PointerUp, platform.PointerLeave, platform.PointerCancel:
-		if seat == w.pressSeat {
-			w.pressSeat = 0
-		}
-	case platform.PointerDown:
-		w.pressSeat, w.pressSerial = seat, serial
-		if e.Button == platform.PointerButtonPrimary && (region == platform.WindowRegionClient || region == platform.WindowRegionMove) {
-			if edge := w.resizeEdgeAt(e.X, e.Y); edge != linuxdesktop.ResizeEdgeNone {
-				if w.top != 0 {
-					w.p.send(w.top, 6, seat, uintptr(serial), uintptr(edge))
-				}
-				w.pressSeat = 0
-				return true
-			}
-		}
+	if w.panel != nil || !w.current.csd || e.Phase != platform.PointerDown {
+		return false
 	}
-	return false
+	if w.pressSeat != 0 && (w.pressSeat != seat || w.pressPointerID != e.PointerID) {
+		return false
+	}
+	w.pressSeat, w.pressSerial, w.pressPointerID = seat, serial, e.PointerID
+	if e.Button != platform.PointerButtonPrimary || (region != platform.WindowRegionClient && region != platform.WindowRegionMove) {
+		return false
+	}
+	edge := w.resizeEdgeAt(e.X, e.Y)
+	if edge == linuxdesktop.ResizeEdgeNone {
+		return false
+	}
+	if w.top != 0 {
+		w.p.send(w.top, 6, seat, uintptr(serial), uintptr(edge))
+	}
+	w.pressSeat, w.pressSerial, w.pressPointerID = 0, 0, 0
+	return true
 }

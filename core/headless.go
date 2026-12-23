@@ -16,8 +16,8 @@ const (
 )
 
 var (
-	errHeadlessClosed            = errors.New("core: headless window is closed")
-	errVerifyIncrementalNotReady = errors.New("core: incremental verification oracle is not implemented yet")
+	errHeadlessClosed               = errors.New("core: headless window is closed")
+	errVerifyIncrementalPendingWork = errors.New("core: incremental verification requires a settled frame with no pending work")
 )
 
 // Window owns a retained node tree, four-stage frame pipeline, and exported scene.
@@ -463,6 +463,7 @@ func (hc *headlessCore) Close() {
 	tree.ids.reset()
 	pipe.lifecycle = lifecycleHub{}
 	pipe.frameRecoveryRounds = 0
+	pipe.oracle = nil
 
 	if len(discardSlots) == 0 && len(unmountSlots) == 0 {
 		return
@@ -534,12 +535,18 @@ func (hc *headlessCore) Errors() []error {
 		tree.ids.rebuild(tree.rootNode(), tree.allowDuplicateIDs)
 	}
 	n := len(tree.nodeErrors) + len(tree.ids.duplicateErrors)
+	if pipe.lastVerifyErr != nil {
+		n++
+	}
 	if n == 0 {
 		return nil
 	}
 	out := make([]error, 0, n)
 	out = append(out, tree.nodeErrors...)
 	out = append(out, tree.ids.duplicateErrors...)
+	if pipe.lastVerifyErr != nil {
+		out = append(out, pipe.lastVerifyErr)
+	}
 	return out
 }
 
@@ -588,7 +595,15 @@ func (hc *headlessCore) VerifyIncremental() error {
 	if hc.isClosed() {
 		return errHeadlessClosed
 	}
-	return errVerifyIncrementalNotReady
+	p := hc.win.pipeline
+	if p.lastVerifyErr != nil {
+		return p.lastVerifyErr
+	}
+	if hc.app.isBusyOrPending() || p.hasPendingLifecycleWork() || p.hasUnsettledFrameWork() {
+		return errVerifyIncrementalPendingWork
+	}
+	preTree := clonePreFrameTree(p.tree)
+	return p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), preTree, nil)
 }
 
 var _ corebridge.HeadlessHandle = (*headlessCore)(nil)

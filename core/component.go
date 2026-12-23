@@ -382,14 +382,84 @@ func newPropsSlot[P any](initial P) *propsSlot[P] {
 
 func (p *propsSlot[P]) isNilSource() bool { return p == nil }
 
+func (p *propsSlot[P]) isStableSource() {}
+
 func (p *propsSlot[P]) readSource(fc FrameClock) P { return p.Get(fc) }
+
+func (p *propsSlot[P]) depOwner() *App { return p.src.depOwner() }
+
+func (p *propsSlot[P]) depValidateOwner(app *App, op string, seen map[depNode]struct{}) {
+	p.src.depValidateOwner(app, op, seen)
+}
+
+func (p *propsSlot[P]) depCollectApp(found **App, op string, seen *map[depNode]struct{}) {
+	p.src.depCollectApp(found, op, seen)
+}
+
+func (p *propsSlot[P]) depBind(app *App, op string) { p.src.depBind(app, op) }
+
+func (p *propsSlot[P]) depAssignOwner(app *App, seen map[depNode]struct{}) {
+	p.src.depAssignOwner(app, seen)
+}
+
+func (p *propsSlot[P]) depVersion() uint64 { return p.src.depVersion() }
+
+func (p *propsSlot[P]) depIsStale() bool { return p.src.depIsStale() }
+
+func (p *propsSlot[P]) depHasDrift(seen *map[depNode]struct{}, walkActive bool) bool {
+	return p.src.depHasDrift(seen, walkActive)
+}
+
+func (p *propsSlot[P]) depPull(sink *notifyPass, peekOp string, expectedApp *App, parent *computedContext) {
+	p.src.depPull(sink, peekOp, expectedApp, parent)
+}
+
+func (p *propsSlot[P]) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
+	if vrc != nil {
+		checkOwnerMatch(p.src.ownerApp, requireVerifyReadApp(vrc), "propsSlot")
+		if vrc.propsOverrides != nil {
+			if ov, ok := vrc.propsOverrides[p]; ok && !oraclePropsEqual(p.cmp, p.value, ov) {
+				return p.src.version + 1
+			}
+		}
+	}
+	return p.src.version
+}
+
+func (p *propsSlot[P]) depSubscribe(sub subscriber) { p.src.depSubscribe(sub) }
+
+func (p *propsSlot[P]) depUnsubscribe(sub subscriber) { p.src.depUnsubscribe(sub) }
+
+func (p *propsSlot[P]) oracleCurrentValue(vrc *verifyReadContext) any {
+	if p == nil {
+		var zero P
+		return zero
+	}
+	if vrc != nil && vrc.propsOverrides != nil {
+		if ov, ok := vrc.propsOverrides[p]; ok {
+			return ov
+		}
+	}
+	return p.value
+}
 
 func (p *propsSlot[P]) Get(rc ReadContext) P {
 	if p == nil {
 		var zero P
 		return zero
 	}
-	readSourceDep(rc, &p.src, "propsSlot.Get")
+	readSourceDep(rc, p, "propsSlot.Get")
+	_, vrc, _, _ := inspectReadContext(rc)
+	if vrc == nil && p.src.ownerApp != nil && p.src.ownerApp.isVerifyReadOnly() {
+		vrc = p.src.ownerApp.verifyCtx
+	}
+	if vrc != nil && vrc.propsOverrides != nil {
+		if ov, ok := vrc.propsOverrides[p]; ok {
+			if typed, ok := decodeEnvValue[P](ov, isNilInterfaceType[P]()); ok {
+				return typed
+			}
+		}
+	}
 	return p.value
 }
 
@@ -399,6 +469,15 @@ func (p *propsSlot[P]) Peek() P {
 		return zero
 	}
 	checkPeekAllowed(p.src.ownerApp, "propsSlot.Peek")
+	if p.src.ownerApp != nil && p.src.ownerApp.isVerifyReadOnly() {
+		if vrc := p.src.ownerApp.verifyCtx; vrc != nil && vrc.propsOverrides != nil {
+			if ov, ok := vrc.propsOverrides[p]; ok {
+				if typed, ok := decodeEnvValue[P](ov, isNilInterfaceType[P]()); ok {
+					return typed
+				}
+			}
+		}
+	}
 	return p.value
 }
 
@@ -421,12 +500,14 @@ type mountedElement interface {
 	mountedMeta() (key string, hasKey bool, gk GlobalKey, id, scopeID string)
 	createSlot(app *App) *componentSlot
 	updateSlotProps(slot *componentSlot) bool
+	applyVerifyProps(slot *componentSlot, vrc *verifyReadContext)
 }
 
 // Mounted represents a stateful Component declaration implementing Element with fluent identity modifiers.
 type Mounted[C any] struct {
 	create      func(ic *InitContext) Component
 	updateProps func(slot any) bool
+	verifyProps func(slot any, vrc *verifyReadContext)
 	propsType   reflect.Type
 	key         string
 	hasKey      bool
@@ -459,6 +540,13 @@ func (m Mounted[C]) createSlot(app *App) *componentSlot {
 
 func (m Mounted[C]) updateSlotProps(slot *componentSlot) bool {
 	return slot.updatePropsFromMounted(m.updateProps)
+}
+
+func (m Mounted[C]) applyVerifyProps(slot *componentSlot, vrc *verifyReadContext) {
+	if vrc == nil || slot == nil || m.verifyProps == nil {
+		return
+	}
+	m.verifyProps(slot.propsSlot, vrc)
 }
 
 // Key returns a copy of m with the explicit key set.
@@ -511,7 +599,12 @@ func MountWith[P any, C Component](props P, init func(ic *InitContext, props Rea
 		create: func(ic *InitContext) Component {
 			slot := newPropsSlot(p)
 			ic.propsSlot = slot
-			return init(ic, slot)
+			comp := init(ic, slot)
+			// Bind ownerApp only after init returns so init-time Peek/Get(nil) stays allowed.
+			if slot.src.ownerApp == nil {
+				slot.src.ownerApp = ic.app
+			}
+			return comp
 		},
 		updateProps: func(slot any) bool {
 			ps, ok := slot.(*propsSlot[P])
@@ -520,11 +613,186 @@ func MountWith[P any, C Component](props P, init func(ic *InitContext, props Rea
 			}
 			return ps.updateInReconcile(p)
 		},
+		verifyProps: func(slot any, vrc *verifyReadContext) {
+			ps, ok := slot.(*propsSlot[P])
+			if !ok || ps == nil || vrc == nil {
+				return
+			}
+			applyPropsOverride(ps, p, typeMayContainFunc(reflect.TypeFor[P](), nil), vrc)
+		},
 	}
+}
+
+func applyPropsOverride[P any](ps *propsSlot[P], next P, mayHaveFunc bool, vrc *verifyReadContext) {
+	prev, hasOv := vrc.propsOverrides[ps]
+	if mayHaveFunc && valueContainsNonNilFunc(reflect.ValueOf(next), nil) {
+		if vrc.propsOverrides == nil {
+			vrc.propsOverrides = make(map[any]any)
+		}
+		vrc.propsOverrides[ps] = next
+		if len(vrc.checks) > 0 {
+			clear(vrc.checks)
+		}
+		return
+	}
+	if !hasOv && oraclePropsEqual(ps.cmp, ps.value, next) {
+		return
+	}
+	base := any(ps.value)
+	if hasOv {
+		base = prev
+	}
+	if !oraclePropsEqual(ps.cmp, base, next) && len(vrc.checks) > 0 {
+		clear(vrc.checks)
+	}
+	if oraclePropsEqual(ps.cmp, ps.value, next) {
+		delete(vrc.propsOverrides, ps)
+		return
+	}
+	if vrc.propsOverrides == nil {
+		vrc.propsOverrides = make(map[any]any)
+	}
+	vrc.propsOverrides[ps] = next
+}
+
+type visitPtr struct {
+	ptr uintptr
+	n   int
+	typ reflect.Type
+}
+
+func typeMayContainFunc(t reflect.Type, visited map[reflect.Type]struct{}) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind() {
+	case reflect.Func, reflect.Interface:
+		return true
+	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map, reflect.Struct:
+	default:
+		return false
+	}
+	if visited == nil {
+		visited = make(map[reflect.Type]struct{})
+	} else if _, seen := visited[t]; seen {
+		return false
+	}
+	visited[t] = struct{}{}
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		return typeMayContainFunc(t.Elem(), visited)
+	case reflect.Map:
+		return typeMayContainFunc(t.Key(), visited) || typeMayContainFunc(t.Elem(), visited)
+	case reflect.Struct:
+		for f := range t.Fields() {
+			if f.Name == "_" {
+				continue
+			}
+			if typeMayContainFunc(f.Type, visited) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func valueContainsNonNilFunc(rv reflect.Value, visited map[visitPtr]struct{}) bool {
+	if !rv.IsValid() {
+		return false
+	}
+	switch rv.Kind() {
+	case reflect.Func:
+		return !rv.IsNil()
+	case reflect.Interface:
+		if rv.IsNil() {
+			return false
+		}
+		return valueContainsNonNilFunc(rv.Elem(), visited)
+	case reflect.Pointer:
+		return pointerContainsNonNilFunc(rv, visited)
+	case reflect.Slice:
+		return sliceContainsNonNilFunc(rv, visited)
+	case reflect.Map:
+		return mapContainsNonNilFunc(rv, visited)
+	case reflect.Array:
+		for i := range rv.Len() {
+			if valueContainsNonNilFunc(rv.Index(i), visited) {
+				return true
+			}
+		}
+		return false
+	case reflect.Struct:
+		t := rv.Type()
+		for i := range t.NumField() {
+			if t.Field(i).Name == "_" {
+				continue
+			}
+			if valueContainsNonNilFunc(rv.Field(i), visited) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func markVisitedPtr(visited *map[visitPtr]struct{}, key visitPtr) bool {
+	if *visited == nil {
+		*visited = make(map[visitPtr]struct{})
+	} else if _, seen := (*visited)[key]; seen {
+		return false
+	}
+	(*visited)[key] = struct{}{}
+	return true
+}
+
+func pointerContainsNonNilFunc(rv reflect.Value, visited map[visitPtr]struct{}) bool {
+	if rv.IsNil() {
+		return false
+	}
+	if !markVisitedPtr(&visited, visitPtr{ptr: rv.Pointer(), typ: rv.Type()}) {
+		return false
+	}
+	return valueContainsNonNilFunc(rv.Elem(), visited)
+}
+
+func sliceContainsNonNilFunc(rv reflect.Value, visited map[visitPtr]struct{}) bool {
+	if rv.IsNil() || rv.Len() == 0 {
+		return false
+	}
+	if !markVisitedPtr(&visited, visitPtr{ptr: rv.Pointer(), n: rv.Len(), typ: rv.Type()}) {
+		return false
+	}
+	for i := range rv.Len() {
+		if valueContainsNonNilFunc(rv.Index(i), visited) {
+			return true
+		}
+	}
+	return false
+}
+
+func mapContainsNonNilFunc(rv reflect.Value, visited map[visitPtr]struct{}) bool {
+	if rv.IsNil() || rv.Len() == 0 {
+		return false
+	}
+	if !markVisitedPtr(&visited, visitPtr{ptr: rv.Pointer(), typ: rv.Type()}) {
+		return false
+	}
+	iter := rv.MapRange()
+	for iter.Next() {
+		if valueContainsNonNilFunc(iter.Key(), visited) || valueContainsNonNilFunc(iter.Value(), visited) {
+			return true
+		}
+	}
+	return false
 }
 
 type componentSlot struct {
 	comp        Component
+	origin      *componentSlot
 	ownerTree   *treeStore
 	ownerNodeID NodeID
 	propsSlot   any
@@ -679,6 +947,7 @@ var (
 	_ Source[int]        = (*Computed[int])(nil)
 	_ ReadSource[int]    = (*propsSlot[int])(nil)
 	_ Source[int]        = (*propsSlot[int])(nil)
+	_ depNode            = (*propsSlot[int])(nil)
 	_ Element            = Mounted[Component]{}
 	_ mountedElement     = Mounted[Component]{}
 	_ nilCheckable       = (*Mounted[Component])(nil)

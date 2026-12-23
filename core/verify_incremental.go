@@ -1,0 +1,1437 @@
+package core
+
+import (
+	"fmt"
+	"maps"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/scene"
+	"github.com/linuxsong/ambi/internal/text"
+)
+
+const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagOwnDisabled
+
+type oracleMismatchError struct {
+	msg string
+}
+
+func (e oracleMismatchError) Error() string {
+	return "core: incremental verification mismatch: " + e.msg
+}
+
+func mismatchf(format string, args ...any) error {
+	return oracleMismatchError{msg: fmt.Sprintf(format, args...)}
+}
+
+type oracleCompEntry struct {
+	compType  reflect.Type
+	propsType reflect.Type
+	slot      *componentSlot
+	initPanic any
+}
+
+type oracleCompQueue struct {
+	items []oracleCompEntry
+	pos   int
+}
+
+type verifyBuildTape struct {
+	byPath             map[string]*oracleCompQueue
+	byGlobalKey        map[GlobalKey]*oracleCompQueue
+	forcedResetsByPath map[string]int
+	forcedResetsByGK   map[GlobalKey]int
+	replayOnly         bool
+}
+
+type frameOracleRun struct {
+	tape *verifyBuildTape
+}
+
+func newVerifyBuildTape() *verifyBuildTape {
+	return &verifyBuildTape{}
+}
+
+func (t *verifyBuildTape) recordComponent(gk GlobalKey, path string, entry oracleCompEntry) {
+	if t == nil || t.replayOnly {
+		return
+	}
+	if gk.Valid() {
+		if t.byGlobalKey == nil {
+			t.byGlobalKey = make(map[GlobalKey]*oracleCompQueue)
+		}
+		q := t.byGlobalKey[gk]
+		if q == nil {
+			q = &oracleCompQueue{}
+			t.byGlobalKey[gk] = q
+		}
+		q.items = append(q.items, entry)
+		return
+	}
+	if t.byPath == nil {
+		t.byPath = make(map[string]*oracleCompQueue)
+	}
+	q := t.byPath[path]
+	if q == nil {
+		q = &oracleCompQueue{}
+		t.byPath[path] = q
+	}
+	q.items = append(q.items, entry)
+}
+
+func consumeOracleCompEntry(t *verifyBuildTape, gk GlobalKey, path string, compType, propsType reflect.Type) (oracleCompEntry, bool) {
+	if t == nil {
+		return oracleCompEntry{}, false
+	}
+	var q *oracleCompQueue
+	if gk.Valid() {
+		q = t.byGlobalKey[gk]
+	} else {
+		q = t.byPath[path]
+	}
+	if q == nil || q.pos >= len(q.items) {
+		return oracleCompEntry{}, false
+	}
+	entry := q.items[q.pos]
+	q.pos++
+	if entry.compType != compType || entry.propsType != propsType {
+		return oracleCompEntry{}, false
+	}
+	return entry, true
+}
+
+func (t *verifyBuildTape) recordForcedReset(gk GlobalKey, path string) {
+	if t == nil || t.replayOnly {
+		return
+	}
+	if gk.Valid() {
+		if t.forcedResetsByGK == nil {
+			t.forcedResetsByGK = make(map[GlobalKey]int)
+		}
+		t.forcedResetsByGK[gk]++
+		return
+	}
+	if t.forcedResetsByPath == nil {
+		t.forcedResetsByPath = make(map[string]int)
+	}
+	t.forcedResetsByPath[path]++
+}
+
+func (t *verifyBuildTape) consumeForcedReset(gk GlobalKey, path string) bool {
+	if t == nil {
+		return false
+	}
+	if gk.Valid() {
+		if t.forcedResetsByGK[gk] <= 0 {
+			return false
+		}
+		t.forcedResetsByGK[gk]--
+		return true
+	}
+	if t.forcedResetsByPath[path] <= 0 {
+		return false
+	}
+	t.forcedResetsByPath[path]--
+	return true
+}
+
+func (t *verifyBuildTape) cloneForReplay() *verifyBuildTape {
+	if t == nil {
+		return nil
+	}
+	cp := &verifyBuildTape{
+		replayOnly:         true,
+		forcedResetsByPath: maps.Clone(t.forcedResetsByPath),
+		forcedResetsByGK:   maps.Clone(t.forcedResetsByGK),
+	}
+	if len(t.byPath) > 0 {
+		cp.byPath = make(map[string]*oracleCompQueue, len(t.byPath))
+		for k, q := range t.byPath {
+			cp.byPath[k] = &oracleCompQueue{items: slices.Clone(q.items)}
+		}
+	}
+	if len(t.byGlobalKey) > 0 {
+		cp.byGlobalKey = make(map[GlobalKey]*oracleCompQueue, len(t.byGlobalKey))
+		for k, q := range t.byGlobalKey {
+			cp.byGlobalKey[k] = &oracleCompQueue{items: slices.Clone(q.items)}
+		}
+	}
+	return cp
+}
+
+func (t *verifyBuildTape) unconsumedSummary() string {
+	if t == nil {
+		return ""
+	}
+	for path, q := range t.byPath {
+		if q.pos < len(q.items) {
+			return fmt.Sprintf("unconsumed recorded component(s) at path %q (%d remaining)", path, len(q.items)-q.pos)
+		}
+	}
+	for gk, q := range t.byGlobalKey {
+		if q.pos < len(q.items) {
+			return fmt.Sprintf("unconsumed recorded component(s) for globalKey %v (%d remaining)", gk, len(q.items)-q.pos)
+		}
+	}
+	for path, rem := range t.forcedResetsByPath {
+		if rem > 0 {
+			return fmt.Sprintf("unconsumed forced reset(s) at path %q (%d remaining)", path, rem)
+		}
+	}
+	for gk, rem := range t.forcedResetsByGK {
+		if rem > 0 {
+			return fmt.Sprintf("unconsumed forced reset(s) for globalKey %v (%d remaining)", gk, rem)
+		}
+	}
+	return ""
+}
+
+// oraclePropsEqual matches props equality across applyPropsOverride and
+// propsSlot.depPeekVersionReadOnly so ReadTracker sees zero false drift.
+func oraclePropsEqual(cmp cmpKind, a, b any) bool {
+	if cmp != cmpInterface && equalAnyWithKind(cmp, a, b) {
+		return true
+	}
+	return oracleValuesEqual(a, b)
+}
+
+type visitPair struct {
+	pa  uintptr
+	pb  uintptr
+	n   int
+	typ reflect.Type
+}
+
+// oracleValuesEqual performs read-only cycle-safe structural equality without
+// calling Interface() on unexported fields. Component identity is checked via
+// componentSlot.origin instead of this helper.
+func oracleValuesEqual(a, b any) bool {
+	if valuesEqual(a, b) {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if reflect.TypeOf(a) != reflect.TypeOf(b) {
+		return false
+	}
+	return oracleReflectEqual(reflect.ValueOf(a), reflect.ValueOf(b), nil)
+}
+
+func markVisitPair(visited *map[visitPair]struct{}, key visitPair) bool {
+	if *visited == nil {
+		*visited = make(map[visitPair]struct{})
+	} else if _, seen := (*visited)[key]; seen {
+		return false
+	}
+	(*visited)[key] = struct{}{}
+	return true
+}
+
+func oracleReflectEqual(a, b reflect.Value, visited map[visitPair]struct{}) bool {
+	if !a.IsValid() || !b.IsValid() {
+		return !a.IsValid() && !b.IsValid()
+	}
+	if a.Type() != b.Type() {
+		return false
+	}
+	switch a.Kind() {
+	case reflect.Bool:
+		return a.Bool() == b.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return a.Int() == b.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return a.Uint() == b.Uint()
+	case reflect.Float32, reflect.Float64:
+		return float64Equal(a.Float(), b.Float())
+	case reflect.Complex64, reflect.Complex128:
+		return complex128Equal(a.Complex(), b.Complex())
+	case reflect.String:
+		return a.String() == b.String()
+	case reflect.Chan, reflect.UnsafePointer:
+		return a.Pointer() == b.Pointer()
+	case reflect.Func:
+		return a.IsNil() == b.IsNil()
+	case reflect.Interface:
+		return oracleInterfaceEqual(a, b, visited)
+	case reflect.Pointer:
+		return oraclePointerEqual(a, b, visited)
+	case reflect.Slice:
+		return oracleSliceEqual(a, b, visited)
+	case reflect.Map:
+		return oracleMapEqual(a, b, visited)
+	case reflect.Array:
+		return oracleArrayEqual(a, b, visited)
+	case reflect.Struct:
+		return oracleStructEqual(a, b, visited)
+	default:
+		return false
+	}
+}
+
+func oracleInterfaceEqual(a, b reflect.Value, visited map[visitPair]struct{}) bool {
+	aNil, bNil := a.IsNil(), b.IsNil()
+	if aNil || bNil {
+		return aNil && bNil
+	}
+	return oracleReflectEqual(a.Elem(), b.Elem(), visited)
+}
+
+func oraclePointerEqual(a, b reflect.Value, visited map[visitPair]struct{}) bool {
+	if a.IsNil() || b.IsNil() {
+		return a.IsNil() == b.IsNil()
+	}
+	if a.Pointer() == b.Pointer() {
+		return true
+	}
+	if !markVisitPair(&visited, visitPair{pa: a.Pointer(), pb: b.Pointer(), typ: a.Type()}) {
+		return true
+	}
+	return oracleReflectEqual(a.Elem(), b.Elem(), visited)
+}
+
+func oracleSliceEqual(a, b reflect.Value, visited map[visitPair]struct{}) bool {
+	if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+		return false
+	}
+	if a.Len() == 0 {
+		return true
+	}
+	if !markVisitPair(&visited, visitPair{pa: a.Pointer(), pb: b.Pointer(), n: a.Len(), typ: a.Type()}) {
+		return true
+	}
+	for i := range a.Len() {
+		if !oracleReflectEqual(a.Index(i), b.Index(i), visited) {
+			return false
+		}
+	}
+	return true
+}
+
+type kvPair struct {
+	k, v reflect.Value
+}
+
+func oracleMapEqual(a, b reflect.Value, visited map[visitPair]struct{}) bool {
+	if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+		return false
+	}
+	if a.Len() == 0 {
+		return true
+	}
+	if !markVisitPair(&visited, visitPair{pa: a.Pointer(), pb: b.Pointer(), typ: a.Type()}) {
+		return true
+	}
+	var unmatchedA []kvPair
+	iter := a.MapRange()
+	for iter.Next() {
+		bv := b.MapIndex(iter.Key())
+		if !bv.IsValid() {
+			unmatchedA = append(unmatchedA, kvPair{k: iter.Key(), v: iter.Value()})
+			continue
+		}
+		if !oracleReflectEqual(iter.Value(), bv, visited) {
+			return false
+		}
+	}
+	if len(unmatchedA) == 0 {
+		return true
+	}
+	return matchUnmatchedMapEntries(a, b, unmatchedA, visited)
+}
+
+func matchUnmatchedMapEntries(a, b reflect.Value, unmatchedA []kvPair, visited map[visitPair]struct{}) bool {
+	unmatchedB := make([]kvPair, 0, len(unmatchedA))
+	iterB := b.MapRange()
+	for iterB.Next() {
+		// Skip keys already paired by the fast MapIndex path to avoid double matching.
+		if !a.MapIndex(iterB.Key()).IsValid() {
+			unmatchedB = append(unmatchedB, kvPair{k: iterB.Key(), v: iterB.Value()})
+		}
+	}
+	if len(unmatchedA) != len(unmatchedB) {
+		return false
+	}
+	usedB := make([]bool, len(unmatchedB))
+	for _, ea := range unmatchedA {
+		matched := false
+		for j, eb := range unmatchedB {
+			if usedB[j] {
+				continue
+			}
+			// Clone visited per trial so failed pairings cannot poison subsequent candidates.
+			trial := maps.Clone(visited)
+			if oracleReflectEqual(ea.k, eb.k, trial) && oracleReflectEqual(ea.v, eb.v, trial) {
+				visited = trial
+				usedB[j] = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func oracleArrayEqual(a, b reflect.Value, visited map[visitPair]struct{}) bool {
+	for i := range a.Len() {
+		if !oracleReflectEqual(a.Index(i), b.Index(i), visited) {
+			return false
+		}
+	}
+	return true
+}
+
+func oracleStructEqual(a, b reflect.Value, visited map[visitPair]struct{}) bool {
+	t := a.Type()
+	for i := range t.NumField() {
+		if t.Field(i).Name == "_" {
+			continue
+		}
+		if !oracleReflectEqual(a.Field(i), b.Field(i), visited) {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalSegmentKey(kind nodeKind, slotIndex int32, flowPath uint64, key string, hasKey bool) string {
+	var b strings.Builder
+	b.WriteString(kindTagName(kind))
+	if hasKey {
+		b.WriteString("@k")
+		if flowPath != 0 {
+			b.WriteString(":f")
+			b.WriteString(strconv.FormatUint(flowPath, 16))
+		}
+		b.WriteByte('=')
+		writeEscapedSegment(&b, key)
+		return b.String()
+	}
+	b.WriteByte('@')
+	b.WriteString(strconv.Itoa(int(slotIndex)))
+	if flowPath != 0 {
+		b.WriteString(":f")
+		b.WriteString(strconv.FormatUint(flowPath, 16))
+	}
+	return b.String()
+}
+
+func formatCanonicalSegment(kind nodeKind, slotIndex int32, flowPath uint64, key string, hasKey bool, occ int) string {
+	var b strings.Builder
+	b.WriteString(kindTagName(kind))
+	if hasKey {
+		b.WriteString("@k")
+		if flowPath != 0 {
+			b.WriteString(":f")
+			b.WriteString(strconv.FormatUint(flowPath, 16))
+		}
+		if occ >= 1 {
+			b.WriteString("#occ")
+			b.WriteString(strconv.Itoa(occ))
+		}
+		b.WriteByte('=')
+		writeEscapedSegment(&b, key)
+		return b.String()
+	}
+	b.WriteByte('@')
+	b.WriteString(strconv.Itoa(int(slotIndex)))
+	if flowPath != 0 {
+		b.WriteString(":f")
+		b.WriteString(strconv.FormatUint(flowPath, 16))
+	}
+	if occ >= 1 {
+		b.WriteString("#occ")
+		b.WriteString(strconv.Itoa(occ))
+	}
+	return b.String()
+}
+
+func canonicalSegmentKeyOfNode(n *RenderNode, physicalIndex int) string {
+	key, hasKey := n.nodeKey()
+	return canonicalSegmentKey(n.kind, n.logicalSlotIndex(physicalIndex), n.nodeFlowPath(), key, hasKey)
+}
+
+func formatNodeCanonicalSegment(n *RenderNode, physicalIndex, occ int) string {
+	key, hasKey := n.nodeKey()
+	return formatCanonicalSegment(n.kind, n.logicalSlotIndex(physicalIndex), n.nodeFlowPath(), key, hasKey, occ)
+}
+
+func joinCanonicalPath(parentPath, seg string) string {
+	if parentPath == "" {
+		return seg
+	}
+	return parentPath + "/" + seg
+}
+
+func computeChildCanonicalPath(rc reconcileContext, kind nodeKind) string {
+	occ := 0
+	if rc.siblingCounts != nil {
+		segKey := canonicalSegmentKey(kind, rc.slotIndex, rc.flowPath, rc.meta.key, rc.meta.hasKey)
+		occ = rc.siblingCounts[segKey]
+		rc.siblingCounts[segKey] = occ + 1
+	}
+	seg := formatCanonicalSegment(kind, rc.slotIndex, rc.flowPath, rc.meta.key, rc.meta.hasKey, occ)
+	return joinCanonicalPath(rc.parentPath, seg)
+}
+
+func nextChildNodeCanonicalPath(parentPath string, sibCounts map[string]int, ch *RenderNode, ci int) string {
+	occ := 0
+	if sibCounts != nil {
+		segKey := canonicalSegmentKeyOfNode(ch, ci)
+		occ = sibCounts[segKey]
+		sibCounts[segKey] = occ + 1
+	}
+	return joinCanonicalPath(parentPath, formatNodeCanonicalSegment(ch, ci, occ))
+}
+
+func canonicalPathOfNode(n *RenderNode) string {
+	if n == nil {
+		return ""
+	}
+	var stack [16]*RenderNode
+	anc := stack[:0]
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		anc = append(anc, cur)
+	}
+	path := ""
+	for _, cur := range slices.Backward(anc) {
+		if cur.parentPtr == nil {
+			path = formatNodeCanonicalSegment(cur, 0, 0)
+			continue
+		}
+		parent := cur.parentPtr
+		ci := slices.Index(parent.children, cur)
+		if ci < 0 {
+			path = joinCanonicalPath(path, formatNodeCanonicalSegment(cur, 0, 0))
+			continue
+		}
+		segKey := canonicalSegmentKeyOfNode(cur, ci)
+		occ := 0
+		for j := range ci {
+			sib := parent.children[j]
+			if sib == nil {
+				continue
+			}
+			if canonicalSegmentKeyOfNode(sib, j) == segKey {
+				occ++
+			}
+		}
+		path = joinCanonicalPath(path, formatNodeCanonicalSegment(cur, ci, occ))
+	}
+	return path
+}
+
+func needsPreFrameCold(src *RenderNode) bool {
+	c := src.cold
+	if c == nil {
+		return src.kind == kindFunc
+	}
+	return c.hasSlotIndex ||
+		c.flowPath != 0 ||
+		c.hasKey ||
+		c.globalKey.Valid() ||
+		c.inEachRow ||
+		c.eachRowKey != "" ||
+		c.eachRowScopePos != 0 ||
+		c.comp != nil ||
+		src.kind == kindFunc ||
+		c.boundary != nil ||
+		c.eachMap != nil
+}
+
+// clonePreFrameTree builds an isolated skeleton of mainTree carrying only
+// non-derived pre-frame state (matching identity, interactive flags, prevBounds,
+// and shared component/propsSlot handles behind isolated componentSlot shells).
+func clonePreFrameTree(mainTree *treeStore) *treeStore {
+	if mainTree == nil {
+		return nil
+	}
+	refTree := newTreeStore(mainTree.app)
+	refTree.windowDir = mainTree.windowDir
+	refTree.allowDuplicateIDs = mainTree.allowDuplicateIDs
+	mainRoot := mainTree.rootNode()
+	if mainRoot == nil {
+		return refTree
+	}
+	idMap := make(map[NodeID]NodeID)
+	var eachPairs []struct {
+		src *RenderNode
+		dst *RenderNode
+	}
+	var cloneNode func(src, parent *RenderNode) *RenderNode
+	cloneNode = func(src, parent *RenderNode) *RenderNode {
+		if src == nil || src.flags&flagDead != 0 {
+			return nil
+		}
+		dst := refTree.arena.alloc()
+		dst.parentPtr = parent
+		dst.kind = src.kind
+		dst.prevBounds = src.prevBounds
+		dst.flags = src.flags & (flagMounted | oraclePreservedFlags)
+		idMap[src.id] = dst.id
+		if needsPreFrameCold(src) {
+			clonePreFrameCold(refTree, src, dst)
+			if src.cold != nil && src.cold.eachMap != nil {
+				eachPairs = append(eachPairs, struct {
+					src *RenderNode
+					dst *RenderNode
+				}{src: src, dst: dst})
+			}
+		}
+		if len(src.children) > 0 {
+			dst.children = make([]*RenderNode, 0, len(src.children))
+			for _, ch := range src.children {
+				if cloned := cloneNode(ch, dst); cloned != nil {
+					dst.children = append(dst.children, cloned)
+				}
+			}
+		}
+		return dst
+	}
+	refRoot := cloneNode(mainRoot, nil)
+	if refRoot == nil {
+		return refTree
+	}
+	refTree.root = refRoot.id
+	for _, pair := range eachPairs {
+		cloneEachMap(pair.src.cold.eachMap, pair.dst.cold, idMap)
+	}
+	return refTree
+}
+
+func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
+	dc := dst.ensureCold()
+	sc := src.cold
+	if sc != nil {
+		dc.slotIndex = sc.slotIndex
+		dc.hasSlotIndex = sc.hasSlotIndex
+		dc.flowPath = sc.flowPath
+		dc.key = sc.key
+		dc.hasKey = sc.hasKey
+		dc.globalKey = sc.globalKey
+		if sc.globalKey.Valid() {
+			refTree.globalKeys[sc.globalKey] = dst.id
+		}
+		dc.inEachRow = sc.inEachRow
+		dc.eachRowKey = sc.eachRowKey
+		dc.eachRowScopePos = sc.eachRowScopePos
+		if sc.comp != nil {
+			dc.comp = &componentSlot{
+				comp:        sc.comp.comp,
+				propsSlot:   sc.comp.propsSlot,
+				origin:      sc.comp,
+				ownerTree:   refTree,
+				ownerNodeID: dst.id,
+				mounted:     sc.comp.mounted,
+			}
+			dc.compType = sc.compType
+			dc.propsType = sc.propsType
+			dc.buildSub = &nodeSubscriber{
+				tree:   refTree,
+				nodeID: dst.id,
+				state:  computedDirty,
+			}
+		}
+		if sc.boundary != nil {
+			dc.boundary = &errorBoundaryCold{
+				resetKey:    sc.boundary.resetKey,
+				hasResetKey: sc.boundary.hasResetKey,
+				failed:      sc.boundary.failed,
+				err:         sc.boundary.err,
+			}
+			dc.buildSub = &nodeSubscriber{
+				tree:   refTree,
+				nodeID: dst.id,
+				state:  computedDirty,
+			}
+		}
+	}
+	if src.kind == kindFunc && dc.buildSub == nil {
+		dc.buildSub = &nodeSubscriber{
+			tree:   refTree,
+			nodeID: dst.id,
+			state:  computedDirty,
+		}
+	}
+}
+
+func cloneEachMap(src map[eachSlotKey]*eachState, dstCold *nodeCold, idMap map[NodeID]NodeID) {
+	dstMap := make(map[eachSlotKey]*eachState, len(src))
+	for k, es := range src {
+		if es == nil {
+			continue
+		}
+		rows := make(map[string]NodeID, len(es.rows))
+		for rk, oldID := range es.rows {
+			if newID, ok := idMap[oldID]; ok {
+				rows[rk] = newID
+			}
+		}
+		dstMap[k] = &eachState{rows: rows}
+	}
+	dstCold.eachMap = dstMap
+}
+
+func (p *framePipeline) verifyFrameAgainstOracle(
+	rootEl Element,
+	width, height, scale float32,
+	refTree *treeStore,
+	tape *verifyBuildTape,
+) (err error) {
+	if p == nil || p.tree == nil || refTree == nil {
+		return nil
+	}
+	app := p.tree.app
+	scale = normalizeScale(scale)
+	refPipe := newVerifyFramePipeline(refTree, p.fonts)
+	refPipe.now = p.now
+	refPipe.viewWidth = width
+	refPipe.viewHeight = height
+	refPipe.viewScale = scale
+	refPipe.rootEl = rootEl
+
+	replayTape := tape.cloneForReplay()
+	refPipe.oracle = &frameOracleRun{tape: replayTape}
+	defer func() {
+		refPipe.oracle = nil
+	}()
+
+	vrc := &verifyReadContext{app: app, now: p.now}
+	app.withVerifyReadOnly(vrc, func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if ome, ok := r.(oracleMismatchError); ok {
+					err = ome
+					return
+				}
+				panic(r)
+			}
+		}()
+		refBaseCx := refTree.baseCx()
+		refBaseCx.now = p.now
+		st := refTree.runRootPhase1WithOracle(rootEl, refBaseCx, true, refPipe.enqueueBoundaryError, refPipe.oracle)
+		if len(st.pendingUnmount) > 0 {
+			refPipe.stageUnmountNodes(st.pendingUnmount)
+			st.pendingUnmount = st.pendingUnmount[:0]
+		}
+		refRoot := refTree.rootNode()
+		if refRoot != nil {
+			refPipe.runStylePhase(refRoot, refBaseCx.theme, refBaseCx.layoutDir, true)
+			refPipe.runLayoutPhase(refRoot, width, height, scale, true)
+			refPipe.runSummaryPhase(refRoot, refBaseCx.theme, Rect{Width: width, Height: height}, true)
+			refPipe.runPaintPhase(refRoot, refBaseCx.theme, width, height, scale)
+		} else {
+			refPipe.clearEmptyFrame(app.Theme(), width, height, scale)
+		}
+		if refTree.ids.dirty {
+			refTree.ids.rebuild(refRoot, refTree.allowDuplicateIDs)
+		}
+		if rem := replayTape.unconsumedSummary(); rem != "" {
+			err = mismatchf("%s", rem)
+			return
+		}
+		err = compareTreesAndScenes(p, refPipe, vrc)
+	})
+	return err
+}
+
+type oracleNodeEntry struct {
+	node       *RenderNode
+	parentPath string
+	childIndex int
+	childPaths []string
+	effTheme   *Theme
+}
+
+type oracleTreeView struct {
+	entries        map[string]oracleNodeEntry
+	order          []string
+	pathByLayoutID map[layout.NodeID]string
+}
+
+func collectOracleTreeView(tree *treeStore) oracleTreeView {
+	view := oracleTreeView{
+		entries:        make(map[string]oracleNodeEntry),
+		pathByLayoutID: make(map[layout.NodeID]string),
+	}
+	root := tree.rootNode()
+	if root == nil {
+		return view
+	}
+	var walk func(n *RenderNode, parentPath, path string, childIndex int, parentTheme *Theme)
+	walk = func(n *RenderNode, parentPath, path string, childIndex int, parentTheme *Theme) {
+		effTheme := parentTheme
+		if ov := n.themeOverride(); ov != nil {
+			effTheme = ov
+		}
+		childPaths := make([]string, 0, len(n.children))
+		sibCounts := make(map[string]int, len(n.children))
+		view.order = append(view.order, path)
+		if n.layoutID != invalidLayoutID {
+			view.pathByLayoutID[n.layoutID] = path
+		}
+		for ci, ch := range n.children {
+			if ch == nil {
+				continue
+			}
+			chPath := nextChildNodeCanonicalPath(path, sibCounts, ch, ci)
+			childPaths = append(childPaths, chPath)
+			walk(ch, path, chPath, ci, effTheme)
+		}
+		view.entries[path] = oracleNodeEntry{
+			node:       n,
+			parentPath: parentPath,
+			childIndex: childIndex,
+			childPaths: childPaths,
+			effTheme:   effTheme,
+		}
+	}
+	rootPath := formatNodeCanonicalSegment(root, 0, 0)
+	walk(root, "", rootPath, 0, tree.app.Theme())
+	return view
+}
+
+func compareTreesAndScenes(mainPipe, refPipe *framePipeline, vrc *verifyReadContext) error {
+	mainTree, refTree := mainPipe.tree, refPipe.tree
+	if mainTree.ids.dirty {
+		return mismatchf("main tree idIndex is dirty after frame")
+	}
+	if refTree.ids.dirty {
+		return mismatchf("reference tree idIndex is dirty after frame")
+	}
+	mv := collectOracleTreeView(mainTree)
+	rv := collectOracleTreeView(refTree)
+	if len(mv.order) != len(rv.order) {
+		return mismatchf("node count main=%d ref=%d", len(mv.order), len(rv.order))
+	}
+	if (mainTree.rootNode() == nil) != (refTree.rootNode() == nil) {
+		return mismatchf("root presence mismatch: mainNil=%v refNil=%v", mainTree.rootNode() == nil, refTree.rootNode() == nil)
+	}
+	mainToRef := make(map[NodeID]NodeID, len(mv.order))
+	for i, path := range mv.order {
+		if rv.order[i] != path {
+			return mismatchf("preorder path[%d] main=%q ref=%q", i, path, rv.order[i])
+		}
+		me := mv.entries[path]
+		re, ok := rv.entries[path]
+		if !ok {
+			return mismatchf("missing node at path %q in reference tree", path)
+		}
+		if me.parentPath != re.parentPath || !slices.Equal(me.childPaths, re.childPaths) {
+			return mismatchf("topology mismatch at path %q: mainChildren=%v refChildren=%v", path, me.childPaths, re.childPaths)
+		}
+		mainToRef[me.node.id] = re.node.id
+	}
+	lastMainIDByRef := make(map[*Ref]NodeID)
+	for _, path := range mv.order {
+		me := mv.entries[path]
+		re := rv.entries[path]
+		if err := compareNodePair(path, mainTree, refTree, me, re, mainToRef, lastMainIDByRef, vrc); err != nil {
+			return err
+		}
+	}
+	for ref, wantID := range lastMainIDByRef {
+		if ref.NodeID() != wantID {
+			return mismatchf("Ref binding mismatch: ref.NodeID()=%d want=%d", ref.NodeID(), wantID)
+		}
+	}
+	if err := compareGlobalKeys(mainTree.globalKeys, refTree.globalKeys, mainToRef); err != nil {
+		return err
+	}
+	if err := compareNodeErrors(mainTree.nodeErrors, refTree.nodeErrors, mv.pathByLayoutID, rv.pathByLayoutID); err != nil {
+		return err
+	}
+	if err := compareIDIndex(mainTree, refTree, mv, rv, mainToRef); err != nil {
+		return err
+	}
+	return compareRenderBridges(&mainPipe.render, &refPipe.render)
+}
+
+func compareNodePair(
+	path string,
+	mainTree, refTree *treeStore,
+	me, re oracleNodeEntry,
+	mainToRef map[NodeID]NodeID,
+	lastMainIDByRef map[*Ref]NodeID,
+	vrc *verifyReadContext,
+) error {
+	mn, rn := me.node, re.node
+	if err := compareNodeHot(path, mn, rn, me.childIndex, re.childIndex); err != nil {
+		return err
+	}
+	if err := compareNodeIdentityAndScopes(path, mn, rn, mainTree, refTree, lastMainIDByRef); err != nil {
+		return err
+	}
+	if err := compareNodeComponent(path, mn, rn, vrc); err != nil {
+		return err
+	}
+	if err := compareNodeEachMap(path, mn, rn, mainToRef); err != nil {
+		return err
+	}
+	if err := compareNodeStyles(path, mn, rn, me.effTheme, re.effTheme); err != nil {
+		return err
+	}
+	if err := compareNodeText(path, mn, rn); err != nil {
+		return err
+	}
+	return compareNodeBoundary(path, mn, rn)
+}
+
+func compareNodeHot(path string, mn, rn *RenderNode, mci, rci int) error {
+	if mn.kind != rn.kind {
+		return mismatchf("%s kind main=%v ref=%v", path, mn.kind, rn.kind)
+	}
+	if mn.flags&flagDead != 0 || rn.flags&flagDead != 0 {
+		return mismatchf("%s dead flag set on live tree node: main=0x%x ref=0x%x", path, mn.flags, rn.flags)
+	}
+	if (mn.flags &^ (flagMounted | flagDead)) != (rn.flags &^ (flagMounted | flagDead)) {
+		return mismatchf("%s flags main=0x%x ref=0x%x", path, mn.flags, rn.flags)
+	}
+	if (mn.dirty & framePhaseDirtyMask) != (rn.dirty & framePhaseDirtyMask) {
+		return mismatchf("%s dirty main=0x%x ref=0x%x", path, mn.dirty&framePhaseDirtyMask, rn.dirty&framePhaseDirtyMask)
+	}
+	if mn.inhDirtyMask() != rn.inhDirtyMask() {
+		return mismatchf("%s inhDirtyMask main=0x%x ref=0x%x", path, mn.inhDirtyMask(), rn.inhDirtyMask())
+	}
+	if mn.effectiveLayoutDir() != rn.effectiveLayoutDir() {
+		return mismatchf("%s layoutDir main=%v ref=%v", path, mn.effectiveLayoutDir(), rn.effectiveLayoutDir())
+	}
+	if mn.logicalSlotIndex(mci) != rn.logicalSlotIndex(rci) {
+		return mismatchf("%s logicalSlotIndex main=%d ref=%d", path, mn.logicalSlotIndex(mci), rn.logicalSlotIndex(rci))
+	}
+	if !float32Equal(mn.opacity, rn.opacity) {
+		return mismatchf("%s opacity main=%v ref=%v", path, mn.opacity, rn.opacity)
+	}
+	if mn.bounds != rn.bounds || mn.clipRect != rn.clipRect || mn.inkBounds != rn.inkBounds ||
+		mn.hitExtent != rn.hitExtent || mn.contentSize != rn.contentSize || mn.prevBounds != rn.prevBounds {
+		return mismatchf("%s geometry mismatch: main=(bounds=%+v clip=%+v ink=%+v hit=%+v content=%+v prev=%+v) ref=(bounds=%+v clip=%+v ink=%+v hit=%+v content=%+v prev=%+v)",
+			path, mn.bounds, mn.clipRect, mn.inkBounds, mn.hitExtent, mn.contentSize, mn.prevBounds,
+			rn.bounds, rn.clipRect, rn.inkBounds, rn.hitExtent, rn.contentSize, rn.prevBounds)
+	}
+	if mn.sub != rn.sub || mn.below != rn.below {
+		return mismatchf("%s summary main=(%d,%d) ref=(%d,%d)", path, mn.sub, mn.below, rn.sub, rn.below)
+	}
+	return nil
+}
+
+func nodeExplicitID(n *RenderNode) string {
+	if n == nil || n.cold == nil {
+		return ""
+	}
+	return n.cold.explicitID
+}
+
+func nodeScopeIDs(n *RenderNode) []string {
+	if n == nil || n.cold == nil {
+		return nil
+	}
+	return n.cold.scopeIDs
+}
+
+func nodeRef(n *RenderNode) *Ref {
+	if n == nil || n.cold == nil {
+		return nil
+	}
+	return n.cold.ref
+}
+
+func nodeEachInfo(n *RenderNode) (bool, string, int) {
+	if n == nil || n.cold == nil {
+		return false, "", 0
+	}
+	return n.cold.inEachRow, n.cold.eachRowKey, n.cold.eachRowScopePos
+}
+
+func compareNodeIdentityAndScopes(
+	path string,
+	mn, rn *RenderNode,
+	_, _ *treeStore,
+	lastMainIDByRef map[*Ref]NodeID,
+) error {
+	if nodeExplicitID(mn) != nodeExplicitID(rn) {
+		return mismatchf("%s explicitID main=%q ref=%q", path, nodeExplicitID(mn), nodeExplicitID(rn))
+	}
+	if !slices.Equal(nodeScopeIDs(mn), nodeScopeIDs(rn)) {
+		return mismatchf("%s scopeIDs main=%v ref=%v", path, nodeScopeIDs(mn), nodeScopeIDs(rn))
+	}
+	mk, mh := mn.nodeKey()
+	rk, rh := rn.nodeKey()
+	if mh != rh || mk != rk {
+		return mismatchf("%s key main=(%q,%v) ref=(%q,%v)", path, mk, mh, rk, rh)
+	}
+	if mn.globalKey() != rn.globalKey() {
+		return mismatchf("%s globalKey main=%v ref=%v", path, mn.globalKey(), rn.globalKey())
+	}
+	mIn, mKey, mPos := nodeEachInfo(mn)
+	rIn, rKey, rPos := nodeEachInfo(rn)
+	if mIn != rIn || mKey != rKey || mPos != rPos {
+		return mismatchf("%s eachRow main=(%v,%q,%d) ref=(%v,%q,%d)", path, mIn, mKey, mPos, rIn, rKey, rPos)
+	}
+	mRef, rRef := nodeRef(mn), nodeRef(rn)
+	if mRef != rRef {
+		return mismatchf("%s ref pointer mismatch", path)
+	}
+	if mRef != nil {
+		lastMainIDByRef[mRef] = mn.id
+	}
+	mt, rt := mn.themeOverride(), rn.themeOverride()
+	if (mt == nil) != (rt == nil) || (mt != nil && *mt != *rt) {
+		return mismatchf("%s themeOverride mismatch", path)
+	}
+	var mEnv, rEnv []nodeEnvScope
+	if mn.cold != nil {
+		mEnv = mn.cold.envScopes
+	}
+	if rn.cold != nil {
+		rEnv = rn.cold.envScopes
+	}
+	if len(mEnv) != len(rEnv) {
+		return mismatchf("%s envScopes len main=%d ref=%d", path, len(mEnv), len(rEnv))
+	}
+	for i := range mEnv {
+		if mEnv[i].scope.keyID != rEnv[i].scope.keyID {
+			return mismatchf("%s envScopes[%d].keyID main=%d ref=%d", path, i, mEnv[i].scope.keyID, rEnv[i].scope.keyID)
+		}
+		eq := mEnv[i].equal
+		if eq != nil {
+			if !eq(mEnv[i].scope.val, rEnv[i].scope.val) {
+				return mismatchf("%s envScopes[%d] value mismatch", path, i)
+			}
+			continue
+		}
+		if !oracleValuesEqual(mEnv[i].scope.val, rEnv[i].scope.val) {
+			return mismatchf("%s envScopes[%d] value mismatch", path, i)
+		}
+	}
+	return nil
+}
+
+type oraclePropsReader interface {
+	oracleCurrentValue(vrc *verifyReadContext) any
+}
+
+func compareNodeComponent(path string, mn, rn *RenderNode, vrc *verifyReadContext) error {
+	if mn.kind != kindComponent {
+		return nil
+	}
+	if mn.cold == nil || rn.cold == nil || mn.cold.comp == nil || rn.cold.comp == nil {
+		return mismatchf("%s missing componentSlot", path)
+	}
+	if mn.cold.compType != rn.cold.compType || mn.cold.propsType != rn.cold.propsType {
+		return mismatchf("%s component types main=(%v,%v) ref=(%v,%v)", path, mn.cold.compType, mn.cold.propsType, rn.cold.compType, rn.cold.propsType)
+	}
+	ms, rs := mn.cold.comp, rn.cold.comp
+	if rs.origin != ms {
+		return mismatchf("%s component instance origin mismatch", path)
+	}
+	if ms.propsSlot != rs.propsSlot {
+		return mismatchf("%s propsSlot identity mismatch", path)
+	}
+	if ms.propsSlot != nil {
+		pr, ok := ms.propsSlot.(oraclePropsReader)
+		if !ok {
+			return mismatchf("%s propsSlot does not implement oraclePropsReader", path)
+		}
+		mv := pr.oracleCurrentValue(nil)
+		rv := pr.oracleCurrentValue(vrc)
+		if !oracleValuesEqual(mv, rv) {
+			return mismatchf("%s props value mismatch: main=%#v ref=%#v", path, mv, rv)
+		}
+	}
+	return nil
+}
+
+func compareNodeEachMap(path string, mn, rn *RenderNode, mainToRef map[NodeID]NodeID) error {
+	var mm, rm map[eachSlotKey]*eachState
+	if mn.cold != nil {
+		mm = mn.cold.eachMap
+	}
+	if rn.cold != nil {
+		rm = rn.cold.eachMap
+	}
+	if len(mm) != len(rm) {
+		return mismatchf("%s eachMap len main=%d ref=%d", path, len(mm), len(rm))
+	}
+	for k, mes := range mm {
+		res, ok := rm[k]
+		if !ok || (mes == nil) != (res == nil) {
+			return mismatchf("%s eachMap key %+v missing", path, k)
+		}
+		if mes == nil {
+			continue
+		}
+		if len(mes.rows) != len(res.rows) {
+			return mismatchf("%s eachMap[%+v] row len main=%d ref=%d", path, k, len(mes.rows), len(res.rows))
+		}
+		for rk, mid := range mes.rows {
+			rid, ok := res.rows[rk]
+			if !ok || mainToRef[mid] != rid {
+				return mismatchf("%s eachMap[%+v][%q] node mismatch", path, k, rk)
+			}
+		}
+	}
+	return nil
+}
+
+func eqResolvedPtr(a, b *resolvedStyle) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func styleSpecEqual(a, b *styleSpec) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || a.core != b.core {
+		return false
+	}
+	if a.states.isEmpty() && b.states.isEmpty() {
+		return true
+	}
+	if a.states == nil || b.states == nil {
+		return false
+	}
+	return eqResolvedPtr(a.states.hover, b.states.hover) &&
+		eqResolvedPtr(a.states.focus, b.states.focus) &&
+		eqResolvedPtr(a.states.active, b.states.active) &&
+		eqResolvedPtr(a.states.disabled, b.states.disabled) &&
+		eqResolvedPtr(a.states.dragging, b.states.dragging) &&
+		eqResolvedPtr(a.states.dragOver, b.states.dragOver)
+}
+
+func styleChainValueEqual(a, b styleChain) bool {
+	if !styleSpecEqual(a.s0, b.s0) || !styleSpecEqual(a.s1, b.s1) {
+		return false
+	}
+	am, bm := a.moreSlice(), b.moreSlice()
+	if len(am) != len(bm) {
+		return false
+	}
+	for i := range am {
+		if !styleSpecEqual(am[i], bm[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func nodeStyleChain(n *RenderNode) styleChain {
+	if n == nil || n.cold == nil {
+		return styleChain{}
+	}
+	return n.cold.styleChain
+}
+
+func sameOracleSource[T any](a, b Source[T]) bool {
+	aNil, bNil := isNilSource(a), isNilSource(b)
+	if aNil || bNil {
+		return aNil && bNil
+	}
+	if reflect.TypeOf(a) != reflect.TypeOf(b) {
+		return false
+	}
+	if _, stable := any(a).(stableSourceIdentity); stable {
+		return any(a) == any(b)
+	}
+	return true
+}
+
+func comparePaintBindings(path string, mn, rn *RenderNode) error {
+	if mn.hasPaintBindings() != rn.hasPaintBindings() {
+		return mismatchf("%s hasPaintBindings main=%v ref=%v", path, mn.hasPaintBindings(), rn.hasPaintBindings())
+	}
+	if !mn.hasPaintBindings() {
+		return nil
+	}
+	mb, rb := mn.cold.paintBindings, rn.cold.paintBindings
+	if !sameOracleSource(mb.Background, rb.Background) ||
+		!sameOracleSource(mb.BorderColor, rb.BorderColor) ||
+		!sameOracleSource(mb.TextColor, rb.TextColor) ||
+		!sameOracleSource(mb.Opacity, rb.Opacity) ||
+		!sameOracleSource(mb.ScaleEffect, rb.ScaleEffect) ||
+		!sameOracleSource(mb.RotationEffect, rb.RotationEffect) ||
+		(mb.Style == nil) != (rb.Style == nil) {
+		return mismatchf("%s PaintBindings mismatch", path)
+	}
+	return nil
+}
+
+func compareNodeStyles(path string, mn, rn *RenderNode, mainTheme, refTheme *Theme) error {
+	if *mainTheme != *refTheme {
+		return mismatchf("%s effective theme mismatch", path)
+	}
+	if !styleSpecEqual(mn.declaredStyle.spec, rn.declaredStyle.spec) {
+		return mismatchf("%s declaredStyle mismatch", path)
+	}
+	if !styleChainValueEqual(nodeStyleChain(mn), nodeStyleChain(rn)) {
+		return mismatchf("%s styleChain mismatch", path)
+	}
+	if err := comparePaintBindings(path, mn, rn); err != nil {
+		return err
+	}
+	mrs, mRes := mn.effectiveResolvedStyle()
+	rrs, rRes := rn.effectiveResolvedStyle()
+	if mRes != rRes || (mrs == nil) != (rrs == nil) {
+		return mismatchf("%s resolved style state mismatch: main=(%v,%v) ref=(%v,%v)", path, mrs != nil, mRes, rrs != nil, rRes)
+	}
+	if mrs == nil {
+		return nil
+	}
+	if !mRes {
+		mc, rc := *mrs, *rrs
+		mc.resolveColorTokens(mainTheme)
+		rc.resolveColorTokens(refTheme)
+		if mc != rc {
+			return mismatchf("%s materialized static style mismatch", path)
+		}
+		return nil
+	}
+	if *mrs != *rrs {
+		return mismatchf("%s resolved dynamic style mismatch", path)
+	}
+	md, rd := mn.cold.dynStyle, rn.cold.dynStyle
+	if md.hasRawTextColor != rd.hasRawTextColor || md.lastRawTextColor != rd.lastRawTextColor || md.lastStateFlags != rd.lastStateFlags {
+		return mismatchf("%s dynamic style metadata mismatch", path)
+	}
+	return nil
+}
+
+func compareNodeText(path string, mn, rn *RenderNode) error {
+	var mt, rt *textCold
+	if mn.cold != nil {
+		mt = mn.cold.text
+	}
+	if rn.cold != nil {
+		rt = rn.cold.text
+	}
+	if (mt == nil) != (rt == nil) {
+		return mismatchf("%s textCold presence main=%v ref=%v", path, mt != nil, rt != nil)
+	}
+	if mt == nil {
+		return nil
+	}
+	if mt.content != rt.content ||
+		!float32Equal(mt.fontSize, rt.fontSize) ||
+		!float32Equal(mt.lineHeight, rt.lineHeight) ||
+		mt.weight != rt.weight ||
+		mt.color != rt.color ||
+		mt.underline != rt.underline ||
+		mt.textAlign != rt.textAlign ||
+		mt.maxLines != rt.maxLines ||
+		mt.truncate != rt.truncate ||
+		mt.overflowWrap != rt.overflowWrap ||
+		mt.lang != rt.lang ||
+		mt.family != rt.family ||
+		mt.redacted != rt.redacted {
+		return mismatchf("%s text semantics mismatch", path)
+	}
+	if mn.flags&flagHidden != 0 {
+		return nil
+	}
+	if mt.lastWidthMode != rt.lastWidthMode ||
+		!float32Equal(mt.layoutW, rt.layoutW) ||
+		!float32Equal(mt.lastScale, rt.lastScale) ||
+		!float32Equal(mt.lastMaxWidth, rt.lastMaxWidth) ||
+		mt.lastWrap != rt.lastWrap ||
+		mt.lastBreakWords != rt.lastBreakWords ||
+		mt.lastRTL != rt.lastRTL {
+		return mismatchf("%s text layout cache mismatch", path)
+	}
+	if !paragraphsEqual(mt.para, rt.para) {
+		return mismatchf("%s text paragraph mismatch", path)
+	}
+	return nil
+}
+
+func paragraphsEqual(a, b *text.Paragraph) bool {
+	if a == b {
+		return true
+	}
+	return oracleValuesEqual(a, b)
+}
+
+func compareNodeBoundary(path string, mn, rn *RenderNode) error {
+	mb, rb := mn.boundaryCold(), rn.boundaryCold()
+	if (mb == nil) != (rb == nil) {
+		return mismatchf("%s errorBoundaryCold presence main=%v ref=%v", path, mb != nil, rb != nil)
+	}
+	if mb == nil {
+		return nil
+	}
+	if mb.failed != rb.failed || mb.hasResetKey != rb.hasResetKey || !oracleValuesEqual(mb.resetKey, rb.resetKey) {
+		return mismatchf("%s errorBoundary state main=(failed=%v hasRK=%v rk=%#v) ref=(failed=%v hasRK=%v rk=%#v)",
+			path, mb.failed, mb.hasResetKey, mb.resetKey, rb.failed, rb.hasResetKey, rb.resetKey)
+	}
+	if (mb.err == nil) != (rb.err == nil) || (mb.err != nil && mb.err.Error() != rb.err.Error()) {
+		return mismatchf("%s errorBoundary err main=%v ref=%v", path, mb.err, rb.err)
+	}
+	return nil
+}
+
+func normalizeLayoutNodeError(msg string, pathByLayoutID map[layout.NodeID]string) string {
+	const prefix = "layout: node "
+	if !strings.HasPrefix(msg, prefix) {
+		return msg
+	}
+	rest := msg[len(prefix):]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 || end >= len(rest) || (rest[end] != ':' && rest[end] != ' ') {
+		return msg
+	}
+	val, err := strconv.ParseUint(rest[:end], 10, 32)
+	if err != nil {
+		return msg
+	}
+	path, ok := pathByLayoutID[layout.NodeID(val)]
+	if !ok {
+		return msg
+	}
+	return prefix + path + rest[end:]
+}
+
+func compareNodeErrors(mainErrs, refErrs []error, mainPaths, refPaths map[layout.NodeID]string) error {
+	if len(mainErrs) != len(refErrs) {
+		return mismatchf("nodeErrors len main=%d (%v) ref=%d (%v)", len(mainErrs), mainErrs, len(refErrs), refErrs)
+	}
+	for i := range mainErrs {
+		ms := normalizeLayoutNodeError(mainErrs[i].Error(), mainPaths)
+		rs := normalizeLayoutNodeError(refErrs[i].Error(), refPaths)
+		if ms != rs {
+			return mismatchf("nodeErrors[%d] main=%q ref=%q", i, ms, rs)
+		}
+	}
+	return nil
+}
+
+func compareIDIndex(mainTree, refTree *treeStore, mv, rv oracleTreeView, mainToRef map[NodeID]NodeID) error {
+	mi, ri := &mainTree.ids, &refTree.ids
+	if len(mi.duplicateErrors) != len(ri.duplicateErrors) {
+		return mismatchf("idIndex.duplicateErrors len main=%d ref=%d", len(mi.duplicateErrors), len(ri.duplicateErrors))
+	}
+	for i := range mi.duplicateErrors {
+		if mi.duplicateErrors[i].Error() != ri.duplicateErrors[i].Error() {
+			return mismatchf("idIndex.duplicateErrors[%d] main=%q ref=%q", i, mi.duplicateErrors[i], ri.duplicateErrors[i])
+		}
+	}
+	if len(mi.pathByID) != len(ri.pathByID) || len(mi.idByPath) != len(ri.idByPath) {
+		return mismatchf("idIndex size mismatch main=(%d,%d) ref=(%d,%d)", len(mi.pathByID), len(mi.idByPath), len(ri.pathByID), len(ri.idByPath))
+	}
+	for _, path := range mv.order {
+		mn, rn := mv.entries[path].node, rv.entries[path].node
+		mp, rp := mi.pathOf(mn.id), ri.pathOf(rn.id)
+		if mp != rp {
+			return mismatchf("%s idIndex path main=%q ref=%q", path, mp, rp)
+		}
+		if mainTree.explicitDisplayID(mn) != refTree.explicitDisplayID(rn) {
+			return mismatchf("%s explicitDisplayID main=%q ref=%q", path, mainTree.explicitDisplayID(mn), refTree.explicitDisplayID(rn))
+		}
+		if mp != "" && mainToRef[mi.resolveByPath(mp)] != ri.resolveByPath(mp) {
+			return mismatchf("%s idIndex resolveByPath(%q) mismatch", path, mp)
+		}
+	}
+	if err := compareIDSliceMap("explicitByBareID", mi.explicitByBareID, ri.explicitByBareID, mainToRef); err != nil {
+		return err
+	}
+	return compareIDMap("byDisambigID", mi.byDisambigID, ri.byDisambigID, mainToRef)
+}
+
+func compareIDSliceMap(name string, m, r map[string][]NodeID, mainToRef map[NodeID]NodeID) error {
+	if len(m) != len(r) {
+		return mismatchf("%s len main=%d ref=%d", name, len(m), len(r))
+	}
+	for k, ms := range m {
+		rs, ok := r[k]
+		if !ok || len(ms) != len(rs) {
+			return mismatchf("%s[%q] len mismatch", name, k)
+		}
+		for i := range ms {
+			if mainToRef[ms[i]] != rs[i] {
+				return mismatchf("%s[%q][%d] node mismatch", name, k, i)
+			}
+		}
+	}
+	return nil
+}
+
+func compareGlobalKeys(mainGKs, refGKs map[GlobalKey]NodeID, mainToRef map[NodeID]NodeID) error {
+	if len(mainGKs) != len(refGKs) {
+		return mismatchf("globalKeys len main=%d ref=%d", len(mainGKs), len(refGKs))
+	}
+	for gk, mid := range mainGKs {
+		mapped, okM := mainToRef[mid]
+		rid, okR := refGKs[gk]
+		if !okM || !okR || mapped != rid {
+			return mismatchf("globalKeys[%v] mismatch: main=%d mapped=%d okM=%v ref=%d okR=%v", gk, mid, mapped, okM, rid, okR)
+		}
+	}
+	return nil
+}
+
+func compareIDMap(name string, m, r map[string]NodeID, mainToRef map[NodeID]NodeID) error {
+	if len(m) != len(r) {
+		return mismatchf("%s len main=%d ref=%d", name, len(m), len(r))
+	}
+	for k, mid := range m {
+		rid, ok := r[k]
+		if !ok || mainToRef[mid] != rid {
+			return mismatchf("%s[%q] node mismatch", name, k)
+		}
+	}
+	return nil
+}
+
+func compareRenderBridges(mainRB, refRB *renderBridge) error {
+	if mainRB.hasPresented != refRB.hasPresented {
+		return mismatchf("render.hasPresented main=%v ref=%v", mainRB.hasPresented, refRB.hasPresented)
+	}
+	return scenesEqual(mainRB.presentedScene(), refRB.presentedScene())
+}
+
+func scenesEqual(a, b *scene.Scene) error {
+	if a == nil || b == nil {
+		if a != b {
+			return mismatchf("scene nil mismatch")
+		}
+		return nil
+	}
+	if a.ClipDepth() != 0 || a.LayerDepth() != 0 || b.ClipDepth() != 0 || b.LayerDepth() != 0 {
+		return mismatchf("scene stack depth non-zero: main=(%d,%d) ref=(%d,%d)", a.ClipDepth(), a.LayerDepth(), b.ClipDepth(), b.LayerDepth())
+	}
+	if a.Width != b.Width || a.Height != b.Height || a.Clear != b.Clear || a.Transform() != b.Transform() {
+		return mismatchf("scene header mismatch: main=(%dx%d %+v %+v) ref=(%dx%d %+v %+v)",
+			a.Width, a.Height, a.Clear, a.Transform(), b.Width, b.Height, b.Clear, b.Transform())
+	}
+	if !slices.Equal(a.Cmds, b.Cmds) || !slices.Equal(a.Quads, b.Quads) {
+		return mismatchf("scene Cmds/Quads mismatch")
+	}
+	for i := range a.Quads {
+		ab, aok := a.BorderWidths(i)
+		bb, bok := b.BorderWidths(i)
+		if aok != bok || ab != bb {
+			return mismatchf("scene BorderWidths[%d] mismatch", i)
+		}
+	}
+	if !slices.Equal(a.Glyphs, b.Glyphs) ||
+		!slices.Equal(a.Shadows, b.Shadows) ||
+		!slices.Equal(a.Images, b.Images) ||
+		!slices.Equal(a.Masks, b.Masks) ||
+		!slices.Equal(a.GradMasks, b.GradMasks) ||
+		!slices.Equal(a.Clips, b.Clips) ||
+		!slices.Equal(a.ClipMasks, b.ClipMasks) ||
+		!slices.Equal(a.Layers, b.Layers) ||
+		!slices.Equal(a.LayerTransforms, b.LayerTransforms) {
+		return mismatchf("scene payload slice mismatch")
+	}
+	return nil
+}

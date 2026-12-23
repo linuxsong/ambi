@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -995,10 +996,12 @@ func TestWindowDirectionClockLocaleAndAppBroadcast(t *testing.T) {
 	rtHC := newTestHeadless(t, corebridge.HeadlessConfig{
 		Root: Func(func(cx *Cx) Element {
 			_ = rtTick.Get(cx)
-			if rt1.IsZero() {
-				rt1 = cx.frameTime()
-			} else {
-				rt2 = cx.frameTime()
+			if !IsVerifyReadOnly(cx) {
+				if rt1.IsZero() {
+					rt1 = cx.frameTime()
+				} else {
+					rt2 = cx.frameTime()
+				}
 			}
 			return Div()
 		}),
@@ -1438,14 +1441,19 @@ func TestVerifyIncrementalTransitionContract(t *testing.T) {
 		if hc.win.pipeline.verifyIncremental {
 			t.Fatal("expected verifyIncremental == false when env is empty")
 		}
-		if err := hc.VerifyIncremental(); !errors.Is(err, errVerifyIncrementalNotReady) {
-			t.Fatalf("VerifyIncremental() = %v, want errVerifyIncrementalNotReady", err)
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental() = %v, want nil on settled frame", err)
 		}
 	})
 
 	t.Run("inherit env 1 and explicit false override", func(t *testing.T) {
 		t.Setenv("AMBI_VERIFY_INCREMENTAL", "1")
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{Root: Div().ID("r")})
+		count := NewState(0)
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				return Text(fmt.Sprintf("%d", count.Get(cx))).ID("r")
+			}),
+		})
 		defer hc.Close()
 		if !hc.win.pipeline.verifyIncremental {
 			t.Fatal("expected verifyIncremental == true when env is 1")
@@ -1455,8 +1463,37 @@ func TestVerifyIncrementalTransitionContract(t *testing.T) {
 		if errs := hc.Errors(); len(errs) != 0 {
 			t.Fatalf("Errors() with verifyIncremental=true: %v", errs)
 		}
-		if err := hc.VerifyIncremental(); !errors.Is(err, errVerifyIncrementalNotReady) {
-			t.Fatalf("VerifyIncremental() = %v, want errVerifyIncrementalNotReady", err)
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental() = %v, want nil", err)
+		}
+		count.Set(1)
+		if err := hc.VerifyIncremental(); !errors.Is(err, errVerifyIncrementalPendingWork) {
+			t.Fatalf("dirty VerifyIncremental() = %v, want errVerifyIncrementalPendingWork", err)
+		}
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("settled VerifyIncremental() = %v, want nil", err)
+		}
+
+		var inBatchErr error
+		hc.app.Batch(func() {
+			inBatchErr = hc.VerifyIncremental()
+		})
+		if !errors.Is(inBatchErr, errVerifyIncrementalPendingWork) {
+			t.Fatalf("in-batch VerifyIncremental() = %v, want errVerifyIncrementalPendingWork", inBatchErr)
+		}
+
+		var inExtPostErr error
+		bridge := corebridge.AppBridge(hc.app)
+		bridge.Post(func() {
+			inExtPostErr = hc.VerifyIncremental()
+		})
+		if err := hc.VerifyIncremental(); !errors.Is(err, errVerifyIncrementalPendingWork) {
+			t.Fatalf("pending extPost VerifyIncremental() = %v, want errVerifyIncrementalPendingWork", err)
+		}
+		hc.Frame()
+		if !errors.Is(inExtPostErr, errVerifyIncrementalPendingWork) {
+			t.Fatalf("in-extPost VerifyIncremental() = %v, want errVerifyIncrementalPendingWork", inExtPostErr)
 		}
 
 		hcOverride := newTestHeadless(t, corebridge.HeadlessConfig{

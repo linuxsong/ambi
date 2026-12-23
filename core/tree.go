@@ -671,7 +671,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 			delete(t.globalKeys, c.globalKey)
 		}
 		if c.ref != nil {
-			if c.ref.NodeID() == n.id {
+			if (t.app == nil || !t.app.isVerifyReadOnly()) && c.ref.NodeID() == n.id {
 				c.ref.unbind()
 			}
 			c.ref = nil

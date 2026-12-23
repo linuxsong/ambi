@@ -233,6 +233,26 @@ func (a *App) hasPendingPostWork() bool {
 	return a != nil && (len(a.pendingSel) > 0 || len(a.pendingEffects) > 0 || len(a.postQueue) > 0)
 }
 
+func (a *App) hasPendingExternalPostOrDraining() bool {
+	if a == nil {
+		return false
+	}
+	a.postMu.Lock()
+	defer a.postMu.Unlock()
+	return len(a.extPostQueue) > 0 || a.extDraining
+}
+
+func (a *App) isBusyOrPending() bool {
+	return a != nil && (a.phase != phaseIdle ||
+		a.verifyCtx != nil ||
+		a.computedDepth > 0 ||
+		a.batchDepth > 0 ||
+		a.flushingSelDepth > 0 ||
+		a.draining ||
+		a.hasPendingPostWork() ||
+		a.hasPendingExternalPostOrDraining())
+}
+
 func newApp() *App {
 	a := &App{
 		alive:    true,
@@ -361,6 +381,39 @@ func (a *App) withPhase(p framePhase, fn func()) {
 	}()
 	fn()
 	completed = true
+}
+
+// withVerifyReadOnly executes fn strictly in phaseVerifyReadOnly bound to vrc
+// without flushing selectors or scheduling post work on exit.
+func (a *App) withVerifyReadOnly(vrc *verifyReadContext, fn func()) {
+	if a == nil {
+		fn()
+		return
+	}
+	if a.effectivePhase() == phaseComputed && !a.isVerifyReadOnly() {
+		panic(lifecyclePhaseError{op: "App.withVerifyReadOnly", phase: phaseVerifyReadOnly.String()})
+	}
+	targetVRC := vrc
+	if targetVRC != nil {
+		if targetVRC.app != nil {
+			checkOwnerMatch(targetVRC.app, a, "App.withVerifyReadOnly")
+		} else {
+			targetVRC.app = a
+		}
+	} else if a.verifyCtx != nil {
+		targetVRC = a.verifyCtx
+	} else {
+		targetVRC = &verifyReadContext{app: a}
+	}
+	prevPhase := a.phase
+	prevVRC := a.verifyCtx
+	a.phase = phaseVerifyReadOnly
+	a.verifyCtx = targetVRC
+	defer func() {
+		a.phase = prevPhase
+		a.verifyCtx = prevVRC
+	}()
+	fn()
 }
 
 func (a *App) beginBatch() {
@@ -740,10 +793,11 @@ func (c *paintReadCtx) stillMoving() {}
 // verifyReadContext runs reactive reads strictly read-only without mutating caches
 // or registering subscriptions.
 type verifyReadContext struct {
-	app    *App
-	env    *envScope
-	now    time.Time
-	checks map[depNode]any
+	app            *App
+	env            *envScope
+	now            time.Time
+	checks         map[depNode]any
+	propsOverrides map[any]any
 }
 
 func (v *verifyReadContext) recordRead(depNode) {}

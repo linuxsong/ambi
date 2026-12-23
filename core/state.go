@@ -399,6 +399,10 @@ func (p *notifyPass) flush() {
 	p.flushSelectors()
 }
 
+type stableSourceIdentity interface {
+	isStableSource()
+}
+
 type sourceCore struct {
 	ownerApp *App
 	version  uint64
@@ -487,6 +491,8 @@ func NewState[T comparable](initial T) *State[T] {
 
 func (s *State[T]) isNilSource() bool { return s == nil }
 
+func (s *State[T]) isStableSource() {}
+
 func (s *State[T]) readSource(fc FrameClock) T { return s.Get(fc) }
 
 // Get returns the current value and subscribes rc when rc tracks dependencies.
@@ -560,6 +566,8 @@ func NewCustomState[T any](initial T, equal func(a, b T) bool) *CustomState[T] {
 }
 
 func (s *CustomState[T]) isNilSource() bool { return s == nil }
+
+func (s *CustomState[T]) isStableSource() {}
 
 func (s *CustomState[T]) readSource(fc FrameClock) T { return s.Get(fc) }
 

@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strconv"
@@ -12,6 +13,7 @@ var errDuplicateGlobalKey = errors.New("core: duplicate GlobalKey within the sam
 type phase1State struct {
 	tree            *treeStore
 	baseCx          *Cx
+	oracle          *frameOracleRun
 	onBoundaryError func(fn func(error), err error)
 	claimedOrder    []*RenderNode
 	activeNodes     map[NodeID]struct{}
@@ -95,6 +97,9 @@ type reconcileContext struct {
 	eachRowKey      string
 	eachRowScopePos int
 	parentMigrated  bool
+	parentPath      string
+	nodePath        string
+	siblingCounts   map[string]int
 	meta            elemMeta
 }
 
@@ -154,11 +159,16 @@ func childCxForNode(parentCx *Cx, n *RenderNode) *Cx {
 //  3. oldRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0: walk dirty subtrees.
 //  4. Otherwise: mark oldRoot active without re-running Build.
 func (t *treeStore) runRootPhase1(rootEl Element, baseCx *Cx, forceRun bool, onBoundaryError func(func(error), error)) *phase1State {
+	return t.runRootPhase1WithOracle(rootEl, baseCx, forceRun, onBoundaryError, nil)
+}
+
+func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun bool, onBoundaryError func(func(error), error), oracle *frameOracleRun) *phase1State {
 	if t == nil {
 		return nil
 	}
 	st := newPhase1State(t)
 	st.baseCx = baseCx
+	st.oracle = oracle
 	st.onBoundaryError = onBoundaryError
 	runBody := func() {
 		oldRoot := t.rootNode()
@@ -170,14 +180,18 @@ func (t *treeStore) runRootPhase1(rootEl Element, baseCx *Cx, forceRun bool, onB
 		if oldRoot == nil {
 			return
 		}
+		var rootPath string
+		if st.oracle != nil {
+			rootPath = formatNodeCanonicalSegment(oldRoot, 0, 0)
+		}
 		if oldRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
 			skipCx := *baseCx
 			skipCx.readTarget = nil
 			t.ids.dirty = true
-			t.reconcileExistingNode(st, oldRoot, &skipCx)
+			t.reconcileExistingNode(st, oldRoot, &skipCx, rootPath)
 			return
 		}
-		t.markExistingActive(st, oldRoot)
+		t.markExistingActive(st, oldRoot, rootPath)
 	}
 	if t.app != nil && !t.app.isVerifyReadOnly() {
 		t.app.withPhase(phaseBuild, runBody)
@@ -195,7 +209,6 @@ func (t *treeStore) runRoot(rootEl Element, forceRun bool) {
 		return
 	}
 	baseCx := t.baseCx()
-	t.nodeErrors = t.nodeErrors[:0]
 
 	t.app.Batch(func() {
 		st := t.runRootPhase1(rootEl, baseCx, forceRun, nil)
@@ -284,106 +297,122 @@ func (t *treeStore) finalizeDetached(st *phase1State) {
 	st.detachedRoots = st.detachedRoots[:0]
 }
 
-func (t *treeStore) markExistingActive(st *phase1State, n *RenderNode) {
+func (t *treeStore) markExistingActive(st *phase1State, n *RenderNode, nodePath string) {
 	if n == nil {
 		return
 	}
 	st.claimExistingNode(n)
 	if n.kind == kindErrorBoundary {
-		t.callInBoundary(st, n, nil, func() {
-			t.markExistingChildrenActive(st, n)
+		t.callInBoundary(st, n, nil, nodePath, func() {
+			t.markExistingChildrenActive(st, n, nodePath)
 		})
 		return
 	}
-	t.markExistingChildrenActive(st, n)
+	t.markExistingChildrenActive(st, n, nodePath)
 }
 
-func (t *treeStore) markExistingChildrenActive(st *phase1State, n *RenderNode) {
-	for _, ch := range n.children {
+func (t *treeStore) markExistingChildrenActive(st *phase1State, n *RenderNode, parentPath string) {
+	var sibCounts map[string]int
+	if st.oracle != nil && len(n.children) > 0 {
+		sibCounts = make(map[string]int, len(n.children))
+	}
+	for ci, ch := range n.children {
 		if ch == nil {
 			continue
 		}
 		if ch.parentPtr != n {
 			panic(errDuplicateGlobalKey)
 		}
-		t.markExistingActive(st, ch)
+		var chPath string
+		if st.oracle != nil {
+			chPath = nextChildNodeCanonicalPath(parentPath, sibCounts, ch, ci)
+		}
+		t.markExistingActive(st, ch, chPath)
 	}
 }
 
-func (t *treeStore) reconcileExistingNode(st *phase1State, n *RenderNode, parentCx *Cx) {
+func (t *treeStore) reconcileExistingNode(st *phase1State, n *RenderNode, parentCx *Cx, nodePath string) {
 	if n == nil {
 		return
 	}
 	st.claimExistingNode(n)
 	childCx := childCxForNode(parentCx, n)
 	if b := n.boundaryCold(); b != nil {
-		t.reconcileExistingBoundary(st, n, b, childCx)
+		t.reconcileExistingBoundary(st, n, b, childCx, nodePath)
 		return
 	}
 	if n.kind == kindComponent || n.kind == kindFunc {
 		subNeeds := n.cold != nil && n.cold.buildSub != nil && n.cold.buildSub.needsRun(t.app)
 		if n.dirty&dirtyReconcile != 0 || subNeeds {
 			if n.kind == kindComponent {
-				t.rebuildComponentBody(st, n, childCx, false)
+				t.rebuildComponentBody(st, n, childCx, false, nodePath)
 			} else {
-				t.rebuildFuncBody(st, n, childCx, false)
+				t.rebuildFuncBody(st, n, childCx, false, nodePath)
 			}
 			return
 		}
 	}
 	if n.dirty&subDirtyReconcile != 0 {
-		t.reconcileExistingSubtree(st, n, childCx)
+		t.reconcileExistingSubtree(st, n, childCx, nodePath)
 		n.dirty &^= dirtyReconcile | subDirtyReconcile
 		return
 	}
-	t.markExistingActive(st, n)
+	t.markExistingActive(st, n, nodePath)
 }
 
-func (t *treeStore) reconcileExistingBoundary(st *phase1State, n *RenderNode, b *errorBoundaryCold, childCx *Cx) {
+func (t *treeStore) reconcileExistingBoundary(st *phase1State, n *RenderNode, b *errorBoundaryCold, childCx *Cx, nodePath string) {
 	if !b.failed {
-		t.callInBoundary(st, n, childCx, func() {
+		t.callInBoundary(st, n, childCx, nodePath, func() {
 			subNeeds := n.cold.buildSub != nil && n.cold.buildSub.needsRun(t.app)
 			if n.dirty&dirtyReconcile != 0 || subNeeds {
-				t.rebuildBoundaryBodyInner(st, n, childCx, false)
+				t.rebuildBoundaryBodyInner(st, n, childCx, false, nodePath)
 				return
 			}
 			if n.dirty&subDirtyReconcile != 0 {
-				t.reconcileExistingSubtree(st, n, childCx)
+				t.reconcileExistingSubtree(st, n, childCx, nodePath)
 				n.dirty &^= dirtyReconcile | subDirtyReconcile
 				return
 			}
-			t.markExistingChildrenActive(st, n)
+			t.markExistingChildrenActive(st, n, nodePath)
 		})
 		return
 	}
 	subNeeds := t.boundarySubNeedsRun(st, n, b)
 	if n.dirty&dirtyReconcile != 0 || subNeeds {
-		t.reconcileBoundaryFallback(st, n, childCx, b.err, false)
+		t.reconcileBoundaryFallback(st, n, childCx, b.err, false, nodePath)
 		return
 	}
-	t.callInBoundary(st, n, childCx, func() {
+	t.callInBoundary(st, n, childCx, nodePath, func() {
 		if n.dirty&subDirtyReconcile != 0 {
-			t.reconcileExistingSubtree(st, n, childCx)
+			t.reconcileExistingSubtree(st, n, childCx, nodePath)
 			n.dirty &^= dirtyReconcile | subDirtyReconcile
 			return
 		}
-		t.markExistingChildrenActive(st, n)
+		t.markExistingChildrenActive(st, n, nodePath)
 	})
 }
 
-func (t *treeStore) reconcileExistingSubtree(st *phase1State, n *RenderNode, childCx *Cx) {
-	for _, ch := range n.children {
+func (t *treeStore) reconcileExistingSubtree(st *phase1State, n *RenderNode, childCx *Cx, parentPath string) {
+	var sibCounts map[string]int
+	if st.oracle != nil && len(n.children) > 0 {
+		sibCounts = make(map[string]int, len(n.children))
+	}
+	for ci, ch := range n.children {
 		if ch == nil {
 			continue
 		}
 		if ch.parentPtr != n {
 			panic(errDuplicateGlobalKey)
 		}
+		var chPath string
+		if st.oracle != nil {
+			chPath = nextChildNodeCanonicalPath(parentPath, sibCounts, ch, ci)
+		}
 		if ch.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
-			t.reconcileExistingNode(st, ch, childCx)
+			t.reconcileExistingNode(st, ch, childCx, chPath)
 			continue
 		}
-		t.markExistingActive(st, ch)
+		t.markExistingActive(st, ch, chPath)
 	}
 }
 
@@ -489,6 +518,7 @@ func (t *treeStore) reconcileContainerChildren(
 	children []Element,
 	oldChildren []*RenderNode,
 	parentMigrated bool,
+	parentPath string,
 ) []*RenderNode {
 	var used []bool
 	if len(oldChildren) > 0 {
@@ -497,6 +527,10 @@ func (t *treeStore) reconcileContainerChildren(
 	var seenEach map[eachSlotKey]struct{}
 	if parent.cold != nil && len(parent.cold.eachMap) > 0 {
 		seenEach = make(map[eachSlotKey]struct{}, len(parent.cold.eachMap))
+	}
+	var sibCounts map[string]int
+	if st.oracle != nil && len(children) > 0 {
+		sibCounts = make(map[string]int, len(children))
 	}
 	var out []*RenderNode
 	for i, child := range children {
@@ -512,6 +546,8 @@ func (t *treeStore) reconcileContainerChildren(
 			slotIndex:      int32(i),
 			childIndex:     len(out),
 			parentMigrated: parentMigrated,
+			parentPath:     parentPath,
+			siblingCounts:  sibCounts,
 		}
 		t.reconcileContainerChild(st, child, childRC, &out)
 	}
@@ -621,6 +657,8 @@ func (t *treeStore) reconcileEach(st *phase1State, target eachReconcileTarget, r
 			eachRowKey:      ek,
 			eachRowScopePos: len(rc.meta.scopeIDs),
 			parentMigrated:  rc.parentMigrated,
+			parentPath:      rc.parentPath,
+			siblingCounts:   rc.siblingCounts,
 			meta:            elemMeta{scopeIDs: rc.meta.scopeIDs},
 		}
 		if node := t.reconcileSingleRoot(st, rowEl, rowRC); node != nil {
@@ -679,11 +717,20 @@ func (t *treeStore) reconcileConcreteNode(st *phase1State, el Element, rc reconc
 	switch v := el.(type) {
 	case *DivElement:
 		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindDiv)
+		}
 		return t.reconcileDiv(st, v, rc)
 	case *TextElement:
 		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindText)
+		}
 		return t.reconcileText(st, v, rc)
 	case *funcElement:
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindFunc)
+		}
 		return t.reconcileFunc(st, v, rc)
 	case *failElement:
 		if v.err == nil {
@@ -691,10 +738,17 @@ func (t *treeStore) reconcileConcreteNode(st *phase1State, el Element, rc reconc
 		}
 		panic(v.err)
 	case *ErrorBoundaryElement:
+		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, "")
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindErrorBoundary)
+		}
 		return t.reconcileErrorBoundary(st, v, rc)
 	case mountedElement:
 		k, hasKey, gk, id, scopeID := v.mountedMeta()
 		rc.meta = mergeElemMeta(rc.meta, k, hasKey, gk, id, scopeID)
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindComponent)
+		}
 		return t.reconcileComponent(st, v, rc)
 	default:
 		panic("core: unsupported Element type in reconciliation")
@@ -778,11 +832,17 @@ func (t *treeStore) localCandidateMatches(
 	if !nodeMatchesSpec(cand, kind, compType, propsType) {
 		return false
 	}
-	if cand.logicalSlotIndex(ci) != rc.slotIndex || cand.nodeFlowPath() != rc.flowPath {
+	if cand.nodeFlowPath() != rc.flowPath {
 		return false
 	}
 	ck, cHasKey := cand.nodeKey()
-	return cHasKey == rc.meta.hasKey && (!cHasKey || ck == rc.meta.key)
+	if cHasKey != rc.meta.hasKey {
+		return false
+	}
+	if cHasKey {
+		return ck == rc.meta.key
+	}
+	return cand.logicalSlotIndex(ci) == rc.slotIndex
 }
 
 func needMetaCold(rc reconcileContext) bool {
@@ -855,13 +915,14 @@ func (t *treeStore) applyNodeCommon(
 		c.scopeIDs = slices.Clone(rc.meta.scopeIDs)
 		t.markDirty(n, dirtySemantics)
 	}
+	verifyRO := t.app != nil && t.app.isVerifyReadOnly()
 	if c.ref != ref {
-		if c.ref != nil && c.ref.NodeID() == n.id {
+		if !verifyRO && c.ref != nil && c.ref.NodeID() == n.id {
 			c.ref.unbind()
 		}
 		c.ref = ref
 	}
-	if ref != nil {
+	if !verifyRO && ref != nil {
 		ref.bind(n.id)
 	}
 
@@ -1129,7 +1190,7 @@ func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcile
 	oldChildren := node.children
 	if len(elem.children) > 0 || len(oldChildren) > 0 {
 		childCx := childCxForNode(rc.cx, node)
-		newChildren := t.reconcileContainerChildren(st, node, childCx, elem.children, oldChildren, migrated || rc.parentMigrated)
+		newChildren := t.reconcileContainerChildren(st, node, childCx, elem.children, oldChildren, migrated || rc.parentMigrated, rc.nodePath)
 		if !slices.Equal(oldChildren, newChildren) {
 			t.markDirty(node, dirtyLayout|dirtyPaint|dirtySummary)
 		}
@@ -1179,14 +1240,64 @@ func (t *treeStore) scheduleMigratedScopeEffects(n *RenderNode) {
 	}
 }
 
+func (t *treeStore) createSlotRecordingOracle(st *phase1State, elem mountedElement, gk GlobalKey, nodePath string, compType, propsType reflect.Type) *componentSlot {
+	record := t.app != nil && !t.app.isVerifyReadOnly() && st.oracle != nil && st.oracle.tape != nil && !st.oracle.tape.replayOnly
+	if !record {
+		return elem.createSlot(t.app)
+	}
+	var slot *componentSlot
+	var initPanic any
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				initPanic = r
+			}
+		}()
+		slot = elem.createSlot(t.app)
+	}()
+	if initPanic != nil {
+		if !isUncatchablePanic(initPanic) {
+			st.oracle.tape.recordComponent(gk, nodePath, oracleCompEntry{
+				compType:  compType,
+				propsType: propsType,
+				initPanic: initPanic,
+			})
+		}
+		panic(initPanic)
+	}
+	st.oracle.tape.recordComponent(gk, nodePath, oracleCompEntry{
+		compType:  compType,
+		propsType: propsType,
+		slot:      slot,
+	})
+	return slot
+}
+
 func (t *treeStore) reconcileComponent(st *phase1State, elem mountedElement, rc reconcileContext) *RenderNode {
 	compType := elem.mountedType()
 	propsType := elem.mountedPropsType()
 	node, migrated := t.matchCandidate(st, &rc, kindComponent, compType, propsType)
+	verifyRO := t.app != nil && t.app.isVerifyReadOnly()
 	created := false
 	if node == nil {
-		// Initialize slot before allocating RenderNode so Init panics leave zero arena orphans.
-		slot := elem.createSlot(t.app)
+		var slot *componentSlot
+		if verifyRO && st.oracle != nil {
+			entry, ok := consumeOracleCompEntry(st.oracle.tape, rc.meta.globalKey, rc.nodePath, compType, propsType)
+			if !ok {
+				panic(oracleMismatchError{msg: fmt.Sprintf("missing or mismatched recorded component slot at path %q (globalKey=%v, comp=%v, props=%v)", rc.nodePath, rc.meta.globalKey, compType, propsType)})
+			}
+			if entry.initPanic != nil {
+				panic(entry.initPanic)
+			}
+			slot = &componentSlot{
+				comp:      entry.slot.comp,
+				propsSlot: entry.slot.propsSlot,
+				origin:    entry.slot,
+			}
+		} else {
+			// Initialize slot before allocating RenderNode so Init panics leave zero arena orphans.
+			slot = t.createSlotRecordingOracle(st, elem, rc.meta.globalKey, rc.nodePath, compType, propsType)
+		}
 		node = st.allocNode(kindComponent)
 		c := node.ensureCold()
 		c.comp = slot
@@ -1206,7 +1317,11 @@ func (t *treeStore) reconcileComponent(st *phase1State, elem mountedElement, rc 
 	if created {
 		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
 	}
-	if !created && (t.app == nil || !t.app.isVerifyReadOnly()) {
+	if verifyRO {
+		if node.cold.comp.propsSlot != nil {
+			elem.applyVerifyProps(node.cold.comp, t.app.verifyCtx)
+		}
+	} else if !created {
 		_ = elem.updateSlotProps(node.cold.comp)
 		if migrated || rc.parentMigrated {
 			t.scheduleMigratedScopeEffects(node)
@@ -1214,21 +1329,21 @@ func (t *treeStore) reconcileComponent(st *phase1State, elem mountedElement, rc 
 	}
 	childCx := childCxForNode(rc.cx, node)
 	if t.needsBodyRebuild(node, created, migrated, rc.parentMigrated) {
-		t.rebuildComponentBody(st, node, childCx, migrated || rc.parentMigrated)
+		t.rebuildComponentBody(st, node, childCx, migrated || rc.parentMigrated, rc.nodePath)
 		return node
 	}
 	if node.dirty&subDirtyReconcile != 0 {
 		skipCx := *childCx
 		skipCx.readTarget = nil
-		t.reconcileExistingSubtree(st, node, &skipCx)
+		t.reconcileExistingSubtree(st, node, &skipCx, rc.nodePath)
 		node.dirty &^= dirtyReconcile | subDirtyReconcile
 		return node
 	}
-	t.markExistingActive(st, node)
+	t.markExistingActive(st, node, rc.nodePath)
 	return node
 }
 
-func (t *treeStore) rebuildComponentBody(st *phase1State, n *RenderNode, childCx *Cx, parentMigrated bool) {
+func (t *treeStore) rebuildComponentBody(st *phase1State, n *RenderNode, childCx *Cx, parentMigrated bool, nodePath string) {
 	c := n.cold
 	sub := c.buildSub
 	rec := sub.beginRecord()
@@ -1242,7 +1357,7 @@ func (t *treeStore) rebuildComponentBody(st *phase1State, n *RenderNode, childCx
 	compCx.readTarget = rec
 	compCx.scope = c.comp
 	el := c.comp.comp.Build(&compCx)
-	t.replaceSingleChild(st, n, &compCx, el, parentMigrated)
+	t.replaceSingleChild(st, n, &compCx, el, parentMigrated, nodePath)
 	sub.commitRecord()
 	committed = true
 	n.dirty &^= dirtyReconcile | subDirtyReconcile
@@ -1266,7 +1381,7 @@ func (t *treeStore) reconcileFunc(st *phase1State, elem *funcElement, rc reconci
 	}
 	node.ensureCold().buildFn = elem.fn
 	childCx := childCxForNode(rc.cx, node)
-	t.rebuildFuncBody(st, node, childCx, migrated || rc.parentMigrated)
+	t.rebuildFuncBody(st, node, childCx, migrated || rc.parentMigrated, rc.nodePath)
 	return node
 }
 
@@ -1277,7 +1392,7 @@ func (t *treeStore) needsBodyRebuild(n *RenderNode, created, migrated, parentMig
 	return n.cold.buildSub.needsRun(t.app)
 }
 
-func (t *treeStore) rebuildFuncBody(st *phase1State, n *RenderNode, childCx *Cx, parentMigrated bool) {
+func (t *treeStore) rebuildFuncBody(st *phase1State, n *RenderNode, childCx *Cx, parentMigrated bool, nodePath string) {
 	c := n.cold
 	sub := c.buildSub
 	rec := sub.beginRecord()
@@ -1290,13 +1405,13 @@ func (t *treeStore) rebuildFuncBody(st *phase1State, n *RenderNode, childCx *Cx,
 	fnCx := *childCx
 	fnCx.readTarget = rec
 	el := c.buildFn(&fnCx)
-	t.replaceSingleChild(st, n, &fnCx, el, parentMigrated)
+	t.replaceSingleChild(st, n, &fnCx, el, parentMigrated, nodePath)
 	sub.commitRecord()
 	committed = true
 	n.dirty &^= dirtyReconcile | subDirtyReconcile
 }
 
-func (t *treeStore) replaceSingleChild(st *phase1State, parent *RenderNode, bodyCx *Cx, el Element, parentMigrated bool) {
+func (t *treeStore) replaceSingleChild(st *phase1State, parent *RenderNode, bodyCx *Cx, el Element, parentMigrated bool, parentPath string) {
 	oldChildren := parent.children
 	var used []bool
 	if len(oldChildren) > 0 {
@@ -1308,6 +1423,7 @@ func (t *treeStore) replaceSingleChild(st *phase1State, parent *RenderNode, body
 		candidates:     oldChildren,
 		used:           used,
 		parentMigrated: parentMigrated,
+		parentPath:     parentPath,
 	}
 	newChild := t.reconcileSingleRoot(st, el, childRC)
 	for ci, cand := range oldChildren {
@@ -1335,7 +1451,6 @@ func (t *treeStore) replaceSingleChild(st *phase1State, parent *RenderNode, body
 }
 
 func (t *treeStore) reconcileErrorBoundary(st *phase1State, elem *ErrorBoundaryElement, rc reconcileContext) *RenderNode {
-	rc.meta = mergeElemMeta(rc.meta, elem.key, elem.hasKey, elem.globalKey, elem.id, "")
 	node, migrated := t.matchCandidate(st, &rc, kindErrorBoundary, nil, nil)
 	created := node == nil
 	if created {
@@ -1356,7 +1471,7 @@ func (t *treeStore) reconcileErrorBoundary(st *phase1State, elem *ErrorBoundaryE
 	b.build = elem.build
 	b.fallback = elem.fallback
 	b.onError = elem.onError
-	resetChanged := !created && (b.hasResetKey != elem.hasResetKey || (elem.hasResetKey && !valuesEqual(b.resetKey, elem.resetKey)))
+	resetChanged := resolveBoundaryResetChanged(t, st, b, elem, created, rc.meta.globalKey, rc.nodePath)
 	b.resetKey = elem.resetKey
 	b.hasResetKey = elem.hasResetKey
 	if resetChanged && b.failed {
@@ -1372,20 +1487,50 @@ func (t *treeStore) reconcileErrorBoundary(st *phase1State, elem *ErrorBoundaryE
 	childCx := childCxForNode(rc.cx, node)
 	propMigrated := migrated || rc.parentMigrated
 	if !b.failed {
-		t.rebuildBoundaryBody(st, node, childCx, propMigrated)
+		t.rebuildBoundaryBody(st, node, childCx, propMigrated, rc.nodePath)
 		return node
 	}
-	t.reconcileBoundaryFallback(st, node, childCx, b.err, propMigrated)
+	t.reconcileBoundaryFallback(st, node, childCx, b.err, propMigrated, rc.nodePath)
 	return node
 }
 
-func (t *treeStore) rebuildBoundaryBody(st *phase1State, n *RenderNode, childCx *Cx, parentMigrated bool) {
-	t.callInBoundary(st, n, childCx, func() {
-		t.rebuildBoundaryBodyInner(st, n, childCx, parentMigrated)
+func resolveBoundaryResetChanged(
+	t *treeStore,
+	st *phase1State,
+	b *errorBoundaryCold,
+	elem *ErrorBoundaryElement,
+	created bool,
+	gk GlobalKey,
+	nodePath string,
+) bool {
+	if created {
+		return false
+	}
+	verifyRO := t.app != nil && t.app.isVerifyReadOnly()
+	if verifyRO {
+		changed := b.hasResetKey != elem.hasResetKey || (elem.hasResetKey && !oracleValuesEqual(b.resetKey, elem.resetKey))
+		if !changed && b.failed && elem.hasResetKey && b.hasResetKey &&
+			st.oracle != nil && st.oracle.tape != nil && st.oracle.tape.consumeForcedReset(gk, nodePath) {
+			return true
+		}
+		return changed
+	}
+	changed := b.hasResetKey != elem.hasResetKey || (elem.hasResetKey && !valuesEqual(b.resetKey, elem.resetKey))
+	if changed && b.failed && elem.hasResetKey && b.hasResetKey &&
+		oracleValuesEqual(b.resetKey, elem.resetKey) &&
+		st.oracle != nil && st.oracle.tape != nil && !st.oracle.tape.replayOnly {
+		st.oracle.tape.recordForcedReset(gk, nodePath)
+	}
+	return changed
+}
+
+func (t *treeStore) rebuildBoundaryBody(st *phase1State, n *RenderNode, childCx *Cx, parentMigrated bool, nodePath string) {
+	t.callInBoundary(st, n, childCx, nodePath, func() {
+		t.rebuildBoundaryBodyInner(st, n, childCx, parentMigrated, nodePath)
 	})
 }
 
-func (t *treeStore) rebuildBoundaryBodyInner(st *phase1State, n *RenderNode, childCx *Cx, parentMigrated bool) {
+func (t *treeStore) rebuildBoundaryBodyInner(st *phase1State, n *RenderNode, childCx *Cx, parentMigrated bool, nodePath string) {
 	b := n.boundaryCold()
 	sub := n.cold.buildSub
 	rec := sub.beginRecord()
@@ -1401,7 +1546,7 @@ func (t *treeStore) rebuildBoundaryBodyInner(st *phase1State, n *RenderNode, chi
 	if b.build != nil {
 		el = b.build(&bodyCx)
 	}
-	t.replaceSingleChild(st, n, &bodyCx, el, parentMigrated)
+	t.replaceSingleChild(st, n, &bodyCx, el, parentMigrated, nodePath)
 	sub.commitRecord()
 	committed = true
 	n.dirty &^= dirtyReconcile | subDirtyReconcile
@@ -1426,7 +1571,7 @@ func (t *treeStore) boundarySubNeedsRun(st *phase1State, n *RenderNode, b *error
 	return n.cold.buildSub.needsRun(t.app)
 }
 
-func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, childCx *Cx, err error, parentMigrated bool) {
+func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, childCx *Cx, err error, parentMigrated bool, nodePath string) {
 	b := bn.boundaryCold()
 	sub := bn.cold.buildSub
 	oldChildren := slices.Clone(bn.children)
@@ -1453,13 +1598,13 @@ func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, c
 	if b.fallback != nil {
 		el = b.fallback(err, bn.ensureRetryFn(t))
 	}
-	t.replaceSingleChild(st, bn, &fbCx, el, parentMigrated)
+	t.replaceSingleChild(st, bn, &fbCx, el, parentMigrated, nodePath)
 	sub.commitRecord()
 	committed = true
 	bn.dirty &^= dirtyReconcile | subDirtyReconcile
 }
 
-func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx, fn func()) {
+func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx, nodePath string, fn func()) {
 	oldChildren := slices.Clone(bn.children)
 	claimMark := len(st.claimedOrder)
 	mountMark := len(st.pendingMount)
@@ -1506,7 +1651,7 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 		childCx = t.buildNodeCx(bn, base)
 	}
 	st.cascadeDepth++
-	t.reconcileBoundaryFallback(st, bn, childCx, err, false)
+	t.reconcileBoundaryFallback(st, bn, childCx, err, false, nodePath)
 	st.cascadeDepth = prevCascade
 }
 

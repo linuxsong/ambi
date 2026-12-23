@@ -111,9 +111,14 @@ func (p *framePipeline) recoverBoundarySingle(bn *RenderNode, err error, baseThe
 	}
 	st := newPhase1State(p.tree)
 	st.baseCx = baseCx
+	st.oracle = p.oracle
 	st.cascadeDepth = p.frameRecoveryRounds
 	if trackPhase {
 		st.onBoundaryError = p.enqueueBoundaryError
+	}
+	var nodePath string
+	if st.oracle != nil {
+		nodePath = canonicalPathOfNode(bn)
 	}
 	maps.Copy(st.seenGlobalKeys, p.tree.globalKeys)
 	defer func() {
@@ -121,7 +126,7 @@ func (p *framePipeline) recoverBoundarySingle(bn *RenderNode, err error, baseThe
 		p.stageUnmountNodes(st.pendingUnmount)
 		st.pendingUnmount = st.pendingUnmount[:0]
 	}()
-	if fbErr := p.runFallbackReconcile(st, bn, err, baseCx); fbErr != nil {
+	if fbErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); fbErr != nil {
 		return fbErr
 	}
 	if trackPhase {
@@ -138,7 +143,7 @@ func (p *framePipeline) recoverBoundarySingle(bn *RenderNode, err error, baseThe
 	return nil
 }
 
-func (p *framePipeline) runFallbackReconcile(st *phase1State, bn *RenderNode, err error, baseCx *Cx) (fbErr error) {
+func (p *framePipeline) runFallbackReconcile(st *phase1State, bn *RenderNode, err error, baseCx *Cx, nodePath string) (fbErr error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if isUncatchablePanic(r) {
@@ -149,7 +154,7 @@ func (p *framePipeline) runFallbackReconcile(st *phase1State, bn *RenderNode, er
 	}()
 	fbCx := p.tree.buildNodeCx(bn, baseCx)
 	runBody := func() {
-		p.tree.reconcileBoundaryFallback(st, bn, fbCx, err, false)
+		p.tree.reconcileBoundaryFallback(st, bn, fbCx, err, false, nodePath)
 	}
 	if p.shouldTrackPhase() {
 		p.tree.app.withPhase(phaseBuild, runBody)
@@ -181,6 +186,28 @@ func (p *framePipeline) hasFrameWork() bool {
 	return root != nil && (root.dirty&framePhaseDirtyMask != 0 || root.inhDirtyMask() != 0)
 }
 
+// hasUnsettledFrameWork reports whether the pipeline has pending frame work
+// without calling depPull or mutating any subscriber state.
+func (p *framePipeline) hasUnsettledFrameWork() bool {
+	if p == nil || p.tree == nil {
+		return false
+	}
+	if p.tree.rootSub == nil || p.tree.rootSub.state != computedClean || p.tree.ids.dirty || p.render.visualStale || p.viewportChanged() {
+		return true
+	}
+	root := p.tree.rootNode()
+	return root != nil && (root.dirty&framePhaseDirtyMask != 0 || root.inhDirtyMask() != 0)
+}
+
+func (p *framePipeline) shouldVerifyIncremental() bool {
+	return p != nil && p.tree != nil && p.verifyIncremental && !p.verifyOnly && !p.tree.app.isVerifyReadOnly()
+}
+
+func (p *framePipeline) runIdleOracleCheck() {
+	preTree := clonePreFrameTree(p.tree)
+	p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), preTree, nil)
+}
+
 func (p *framePipeline) runFrame() {
 	p.checkWritablePhase("runFrame")
 	if p == nil || p.tree == nil {
@@ -188,13 +215,19 @@ func (p *framePipeline) runFrame() {
 	}
 	p.prepareFrameRecoveryState()
 	app := p.tree.app
-	if !p.manualClock {
-		p.now = time.Now()
-	}
 	needFrame := p.hasFrameWork()
 	hasPostEvents := len(p.lifecycle.postEvents) > 0
+	if needFrame && !p.manualClock {
+		p.now = time.Now()
+	}
 	if !needFrame && !hasPostEvents {
+		if p.shouldVerifyIncremental() {
+			p.runIdleOracleCheck()
+		}
 		return
+	}
+	if !needFrame && p.shouldVerifyIncremental() {
+		p.runIdleOracleCheck()
 	}
 	app.Batch(func() {
 		if !needFrame {
@@ -215,10 +248,19 @@ func (p *framePipeline) executeFramePipeline(app *App) {
 	vpChanged := p.viewportChanged()
 	scale := normalizeScale(p.viewScale)
 
+	var preTree *treeStore
+	var oracle *frameOracleRun
+	verify := p.shouldVerifyIncremental()
+	if verify {
+		preTree = clonePreFrameTree(p.tree)
+		oracle = &frameOracleRun{tape: newVerifyBuildTape()}
+		p.oracle = oracle
+		defer func() { p.oracle = nil }()
+	}
+
 	root := p.tree.rootNode()
 	if p.tree.rootSub.needsRun(app) || (root != nil && root.dirty&(dirtyReconcile|subDirtyReconcile) != 0) {
-		p.tree.nodeErrors = p.tree.nodeErrors[:0]
-		st := p.tree.runRootPhase1(p.rootEl, baseCx, false, p.enqueueBoundaryError)
+		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle)
 		p.appendLifecycleFromPhase1(st)
 		p.counters.Renders++
 		root = p.tree.rootNode()
@@ -237,6 +279,9 @@ func (p *framePipeline) executeFramePipeline(app *App) {
 	}
 	if p.tree.ids.dirty {
 		p.tree.ids.rebuild(root, p.tree.allowDuplicateIDs)
+	}
+	if verify {
+		p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, scale, preTree, oracle.tape)
 	}
 	p.commitAndDrain(root, baseCx, p.counters.Layouts != layoutsBefore)
 }

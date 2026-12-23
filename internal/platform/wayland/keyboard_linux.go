@@ -243,7 +243,7 @@ func (s *inputSeat) keyboardEvent(op uint32, a []uintptr) {
 		if len(a) < 2 {
 			return
 		}
-		if s.focused == s.p.windows[a[1]] {
+		if w := s.p.windows[a[1]]; w != nil && s.focused == w {
 			s.focus(nil)
 		}
 	case 3: // key: the evdev offset is part of the XKB v1 keymap contract.

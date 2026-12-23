@@ -170,6 +170,7 @@ type window struct {
 	retiringInput  bool
 	pressPointerID int
 	inputGen       uint64
+	notifyGen      uint64
 }
 
 var (
@@ -651,6 +652,9 @@ func (w *window) reconcileSizeLimits(commit bool) {
 	}
 }
 func (w *window) surfaceEvent(op uint32, a []uintptr) {
+	if w.closed {
+		return
+	}
 	switch op {
 	case 0:
 		if w.p.outputs[a[0]] != nil {
@@ -667,17 +671,26 @@ func (w *window) surfaceEvent(op uint32, a []uintptr) {
 	}
 }
 func (w *window) outputLeft(proxy uintptr) {
+	if w.closed {
+		return
+	}
 	if w.outputs[proxy] {
 		delete(w.outputs, proxy)
 		w.outputChanged()
 	}
 }
 func (w *window) outputClockChanged() {
+	if w.closed {
+		return
+	}
 	w.clock.changeOutputs(w.outputs, w.p.outputs)
 	w.updateSize()
 }
 
 func (w *window) outputChanged() {
+	if w.closed {
+		return
+	}
 	w.outputClockChanged()
 	notify := !w.p.displayDirty || w.p.watchDisplays == nil
 	w.refreshDisplayOwnership(notify)
@@ -715,7 +728,7 @@ func (w *window) refreshDisplayOwnership(notify bool) {
 }
 
 func (w *window) toplevelEvent(op uint32, a []uintptr) {
-	if w.ignoringRoleEvents() && op != 1 {
+	if w.closed || (w.ignoringRoleEvents() && op != 1) {
 		return
 	}
 	type wlArray struct {
@@ -770,7 +783,7 @@ func (w *window) toplevelEvent(op uint32, a []uintptr) {
 func (w *window) configure(_ uint32, a []uintptr) {
 	// Mesa may make an intervening commit while retiring the old swapchain.
 	// Acknowledge a resize only with the matching geometry and new buffer.
-	if w.ignoringRoleEvents() {
+	if w.closed || w.ignoringRoleEvents() {
 		return
 	}
 	snap := w.staged
@@ -802,7 +815,90 @@ func (w *window) configure(_ uint32, a []uintptr) {
 	w.applyConfigure(snap)
 }
 
-func (w *window) applyConfigure(snap wlConfigureState) {
+type configureNotifyPlan struct {
+	gen                uint64
+	chromeChanged      bool
+	stateChanged       bool
+	scaleChanged       bool
+	scale              float32
+	width, height      int32
+	revokePresentation bool
+}
+
+func (w *window) applyManagedConfigureSize(snap wlConfigureState, oldBar, newBar int32) {
+	w.height += newBar - oldBar
+	if snap.width > 0 {
+		w.width = snap.width
+	}
+	if snap.height > 0 {
+		w.height = snap.height
+	}
+}
+
+func (w *window) applyNormalConfigureSize(snap wlConfigureState, wasManaged bool, newBar int32) {
+	if wasManaged && snap.hasToplevel && snap.width == 0 && w.normalWidth > 0 {
+		w.width = w.normalWidth
+	} else if snap.width > 0 {
+		w.width = snap.width
+	}
+	if wasManaged && snap.hasToplevel && snap.height == 0 && w.normalHeight > 0 {
+		w.height = w.normalHeight + newBar
+	} else if snap.height > 0 {
+		w.height = snap.height
+	}
+	if snap.hasToplevel && snap.width == 0 && w.current.hasBounds && w.current.boundsW > 0 && w.width > w.current.boundsW {
+		minSurfW := int32(1)
+		if !w.options.Resizable && w.normalWidth > 0 {
+			minSurfW = w.normalWidth
+		} else if w.minWidth > 0 {
+			minSurfW = int32(w.minWidth)
+		}
+		w.width = max(minSurfW, w.current.boundsW)
+	}
+	if snap.hasToplevel && snap.height == 0 && w.current.hasBounds && w.current.boundsH > 0 && w.height > w.current.boundsH {
+		minSurfH := int32(1) + newBar
+		if !w.options.Resizable && w.normalHeight > 0 {
+			minSurfH = w.normalHeight + newBar
+		} else if w.minHeight > 0 {
+			minSurfH = int32(w.minHeight) + newBar
+		}
+		w.height = max(minSurfH, w.current.boundsH)
+	}
+	w.normalWidth = max(1, w.width)
+	w.normalHeight = max(1, w.height-newBar)
+}
+
+func (w *window) updateGeometryFromConfigure(snap, prev wlConfigureState, prevW, prevH, oldBar, newBar int32) {
+	if w.panel != nil {
+		if snap.width > 0 {
+			w.width = snap.width
+		}
+		if snap.height > 0 {
+			w.height = snap.height
+		} else {
+			w.height += newBar - oldBar
+		}
+		return
+	}
+	wasManaged := prev.maximized || prev.fullscreen || prev.tiled != 0
+	nowManaged := w.current.maximized || w.current.fullscreen || w.current.tiled != 0
+	if !wasManaged && nowManaged {
+		w.normalWidth = max(1, prevW)
+		w.normalHeight = max(1, prevH-oldBar)
+	}
+	if nowManaged {
+		w.applyManagedConfigureSize(snap, oldBar, newBar)
+		return
+	}
+	if !wasManaged || !snap.hasToplevel || snap.height != 0 || w.normalHeight <= 0 {
+		if snap.height == 0 {
+			w.height += newBar - oldBar
+		}
+	}
+	w.applyNormalConfigureSize(snap, wasManaged, newBar)
+}
+
+func (w *window) commitConfigureState(snap wlConfigureState) configureNotifyPlan {
 	if w.panel != nil {
 		snap.csd = false
 		snap.maximized = false
@@ -832,65 +928,11 @@ func (w *window) applyConfigure(snap wlConfigureState) {
 		w.fs = wlFSState{phase: wlFSIdle}
 	}
 
-	if w.panel != nil {
-		if snap.width > 0 {
-			w.width = snap.width
-		}
-		if snap.height > 0 {
-			w.height = snap.height
-		} else {
-			w.height += newBar - oldBar
-		}
-	} else {
-		wasManaged := prev.maximized || prev.fullscreen || prev.tiled != 0
-		nowManaged := w.current.maximized || w.current.fullscreen || w.current.tiled != 0
-		if !wasManaged && nowManaged {
-			w.normalWidth = max(1, prevW)
-			w.normalHeight = max(1, prevH-oldBar)
-		}
-		if !nowManaged {
-			if wasManaged && snap.hasToplevel && snap.width == 0 && w.normalWidth > 0 {
-				w.width = w.normalWidth
-			} else if snap.width > 0 {
-				w.width = snap.width
-			}
-			if wasManaged && snap.hasToplevel && snap.height == 0 && w.normalHeight > 0 {
-				w.height = w.normalHeight + newBar
-			} else if snap.height > 0 {
-				w.height = snap.height
-			} else {
-				w.height += newBar - oldBar
-			}
-			if snap.hasToplevel && snap.width == 0 && w.current.hasBounds && w.current.boundsW > 0 && w.width > w.current.boundsW {
-				minSurfW := int32(1)
-				if !w.options.Resizable && w.normalWidth > 0 {
-					minSurfW = w.normalWidth
-				} else if w.minWidth > 0 {
-					minSurfW = int32(w.minWidth)
-				}
-				w.width = max(minSurfW, w.current.boundsW)
-			}
-			if snap.hasToplevel && snap.height == 0 && w.current.hasBounds && w.current.boundsH > 0 && w.height > w.current.boundsH {
-				minSurfH := int32(1) + newBar
-				if !w.options.Resizable && w.normalHeight > 0 {
-					minSurfH = w.normalHeight + newBar
-				} else if w.minHeight > 0 {
-					minSurfH = int32(w.minHeight) + newBar
-				}
-				w.height = max(minSurfH, w.current.boundsH)
-			}
-			w.normalWidth = max(1, w.width)
-			w.normalHeight = max(1, w.height-newBar)
-		} else {
-			w.height += newBar - oldBar
-			if snap.width > 0 {
-				w.width = snap.width
-			}
-			if snap.height > 0 {
-				w.height = snap.height
-			}
-		}
-	}
+	w.updateGeometryFromConfigure(snap, prev, prevW, prevH, oldBar, newBar)
+
+	scale := w.computeScale()
+	scaleChanged := scale != w.scale
+	w.scale = scale
 
 	wasAllowed := w.pacing.allowed()
 	w.pacing.configure(time.Now(), w.current.suspended)
@@ -915,39 +957,92 @@ func (w *window) applyConfigure(snap wlConfigureState) {
 		}
 	}
 	w.reconcile()
-	if chromeChanged {
+	w.notifyGen++
+	return configureNotifyPlan{
+		gen:                w.notifyGen,
+		chromeChanged:      chromeChanged,
+		stateChanged:       w.State() != wasState,
+		scaleChanged:       scaleChanged,
+		scale:              scale,
+		width:              w.width,
+		height:             w.height,
+		revokePresentation: wasAllowed && !w.pacing.allowed(),
+	}
+}
+
+func (w *window) dispatchConfigureNotifications(plan configureNotifyPlan) {
+	stillLive := func() bool {
+		return !w.closed && !w.hidden && w.notifyGen == plan.gen
+	}
+	if !stillLive() {
+		return
+	}
+	if plan.chromeChanged {
 		w.handler.TitleBarChanged()
+		if !stillLive() {
+			return
+		}
 	}
-	if w.State() != wasState {
+	if plan.stateChanged {
 		w.handler.StateChanged()
+		if !stillLive() {
+			return
+		}
 	}
-	w.updateSize()
-	if wasAllowed && !w.closed && !w.hidden && !w.pacing.allowed() {
+	if plan.scaleChanged && w.webHosts != nil {
+		w.webHosts.SyncScale(plan.scale)
+		if !stillLive() {
+			return
+		}
+	}
+	w.handler.Resized(float32(plan.width), float32(plan.height), plan.scale)
+	if !stillLive() {
+		return
+	}
+	if plan.revokePresentation {
 		w.revokePresentation()
 	}
 }
-func (w *window) updateSize() {
-	if w.closed {
-		return
+
+func (w *window) applyConfigure(snap wlConfigureState) {
+	plan := w.commitConfigureState(snap)
+	w.dispatchConfigureNotifications(plan)
+}
+
+func (w *window) computeScale() float32 {
+	if w.scale120 > 0 {
+		return float32(w.scale120) / 120
 	}
-	version := w.p.client.version(w.surface)
+	var version uint32
+	if w.p != nil && w.p.client != nil && w.p.client.version != nil {
+		version = w.p.client.version(w.surface)
+	}
+	if version >= 6 {
+		return float32(max(1, w.preferred))
+	}
 	scale := float32(1)
-	switch {
-	case w.scale120 > 0:
-		scale = float32(w.scale120) / 120
-	case version >= 6:
-		scale = float32(max(1, w.preferred))
-	case version >= 3:
+	if version >= 3 {
 		for proxy := range w.outputs {
 			if o := w.p.outputs[proxy]; o != nil {
 				scale = max(scale, float32(o.scale))
 			}
 		}
 	}
+	return scale
+}
+
+func (w *window) updateSize() {
+	if w.closed {
+		return
+	}
+	scale := w.computeScale()
 	oldScale := w.scale
 	w.scale = scale
-	if scale != oldScale && w.webHosts != nil {
-		w.webHosts.SyncScale(scale)
+	if scale != oldScale {
+		w.notifyGen++
+		if w.webHosts != nil {
+			w.webHosts.SyncScale(scale)
+		}
 	}
 	w.handler.Resized(float32(w.width), float32(w.height), scale)
 }
@@ -1073,6 +1168,7 @@ func (w *window) hideSurface() {
 	// cannot re-enter hideSurface or re-enable text input on the hiding surface.
 	w.hidden = true
 	w.inputGen++
+	w.notifyGen++
 	hideGen := w.inputGen
 	if w.p != nil {
 		w.p.input.retireWindow(w, retireHide)
@@ -1194,6 +1290,8 @@ func (w *window) activateSurface() {
 	if w.hidden && !w.closed {
 		w.hidden = false
 		w.inputGen++
+		w.notifyGen++
+		showGen := w.inputGen
 		w.unmapDeferred = false
 		w.syncAccessibilityFocus()
 		if !w.initialSent && !w.unmapPending() {
@@ -1204,7 +1302,7 @@ func (w *window) activateSurface() {
 			w.deferred = wlConfigureState{}
 			w.applyConfigure(snap)
 		}
-		if !w.closed && w.handler != nil {
+		if !w.closed && !w.hidden && w.inputGen == showGen && w.handler != nil {
 			w.handler.VisibilityChanged(true)
 		}
 		if w.acceptsVisibleInput() {
@@ -1261,6 +1359,7 @@ func (w *window) SetSize(width, height float32) {
 	}
 	w.normalWidth, w.normalHeight = nw, nh
 	w.width, w.height = surfW, surfH
+	w.notifyGen++
 	w.reconcile()
 	w.updateSize()
 	if !w.hidden && !w.closed {
@@ -1373,27 +1472,53 @@ func (w *window) SetFullScreen(fullScreen bool) {
 
 // Placement implements platform.GeometryWindow (always empty on Wayland).
 func (w *window) Placement() string { return "" }
-func (w *window) Close() {
-	if w.closed || w.p.ffiTripped() {
-		return
-	}
+func (w *window) retire() {
+	p := w.p
 	w.closed = true
 	w.inputGen++
-	w.detachTreeOnClose()
-	w.p.cancelWindowExports(w, true)
-	w.p.releaseWindowActiveExports(w)
+	w.notifyGen++
 	w.unmapDeferred = false
 	w.fs.deadline = time.Time{}
-	w.p.feedbackMu.Lock()
-	w.feedbackDisabled = true
-	w.p.feedbackMu.Unlock()
+	w.pacing = framePacing{}
 	if w.panel != nil {
 		w.panel.detachOwner()
 	}
+	if p != nil {
+		delete(p.windows, w.surface)
+		for _, proxy := range [8]uintptr{
+			w.surface,
+			w.fractional,
+			w.xdg,
+			w.top,
+			w.decoration,
+			w.activationRequest,
+			w.unmapFeedback,
+			w.unmapSync,
+		} {
+			p.unlisten(proxy)
+		}
+		p.feedbackMu.Lock()
+		w.feedbackDisabled = true
+		p.unlistenFeedbackLocked(w.callback)
+		for fb := range w.feedback {
+			p.unlistenFeedbackLocked(fb)
+		}
+		p.feedbackMu.Unlock()
+	}
+	w.detachTreeOnClose()
+	w.p.cancelWindowExports(w, true)
+	w.p.releaseWindowActiveExports(w)
 	w.closeWebHosts()
 	w.closeAccessibility()
 	w.cancelActivation()
 	w.p.input.windowClosed(w)
+}
+
+func (w *window) Close() {
+	if w.closed || w.p.ffiTripped() {
+		return
+	}
+	w.retire()
 	if w.p.ffiTripped() {
 		return
 	}

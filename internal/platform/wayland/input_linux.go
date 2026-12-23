@@ -333,6 +333,9 @@ func (s *inputSeat) retirePhase1(w *window, mode windowRetireMode) seatRetireSna
 			s.focused = nil
 		}
 	}
+	if mode == retireClose && s.serial.window == w {
+		s.serial.window = nil
+	}
 	return snap
 }
 

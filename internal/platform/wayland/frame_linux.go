@@ -430,7 +430,7 @@ func (w *window) pacingInterval() time.Duration {
 }
 
 func (w *window) nextFrame() time.Time {
-	if w.panel != nil && w.hidden {
+	if w.closed || (w.panel != nil && w.hidden) {
 		return time.Time{}
 	}
 	w.pacing.interval = w.pacingInterval()
@@ -458,7 +458,7 @@ func (w *window) revokePresentation() {
 }
 
 func (w *window) tick(now time.Time) {
-	if w.panel != nil && w.hidden {
+	if w.closed || (w.panel != nil && w.hidden) {
 		return
 	}
 	if !w.fs.deadline.IsZero() && !now.Before(w.fs.deadline) {
@@ -611,8 +611,8 @@ func (f *waylandPresentFrame) BeforePresent() {
 					matched := w.callback == cb
 					if matched {
 						w.callback = 0
+						p.destroyFeedbackLocked(cb)
 					}
-					p.destroyFeedbackLocked(cb)
 					p.feedbackMu.Unlock()
 					if matched && !w.closed {
 						w.pacing.done(time.Now())
@@ -674,8 +674,10 @@ func (f *waylandPresentFrame) registerPresentationFeedbackLocked(w *window, p *P
 		}
 		f.clearFeedbackProxy(fb)
 		p.feedbackMu.Lock()
-		delete(w.feedback, fb)
-		p.destroyFeedbackLocked(fb)
+		if _, ok := w.feedback[fb]; ok {
+			delete(w.feedback, fb)
+			p.destroyFeedbackLocked(fb)
+		}
 		p.feedbackMu.Unlock()
 	}) {
 		f.trackFeedbackProxy(fb)
@@ -693,6 +695,20 @@ func (w *window) CompletePresent(frame platform.PresentationFrame, presented boo
 	}
 	if w.inFlightPresents > 0 {
 		w.inFlightPresents--
+	}
+	if w.closed {
+		if cb := f.callbackProxy.Load(); cb != 0 && !presented {
+			w.p.feedbackMu.Lock()
+			if w.callback == cb {
+				w.p.destroyFeedbackLocked(cb)
+				w.callback = 0
+			}
+			w.p.feedbackMu.Unlock()
+		}
+		if !presented {
+			w.abortPresentationFeedback(f)
+		}
+		return
 	}
 	if cb := f.callbackProxy.Load(); cb != 0 {
 		w.p.feedbackMu.Lock()

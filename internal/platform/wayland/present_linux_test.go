@@ -493,8 +493,8 @@ func TestWaylandDeferredDestroy(t *testing.T) {
 		t.Fatalf("Close did not defer destruction cleanly: closed=%v destroyed=%v wrapper=%d release=%v",
 			w.closed, w.destroyed, w.surfaceWrapper, release != nil)
 	}
-	if _, ok := p.windows[w.surface]; !ok {
-		t.Fatal("window removed from p.windows before DeferredDestroy release")
+	if _, ok := p.windows[w.surface]; ok {
+		t.Fatal("window remained in p.windows after Close before DeferredDestroy release")
 	}
 
 	// Verify late BeforePresent calls skip feedback creation once feedbackDisabled is set.
@@ -1363,6 +1363,331 @@ func TestWaylandShutdownCoordinatorOrderAndListenersCleanup(t *testing.T) {
 		if !winB.destroyed || winB.surfaceWrapper != 0 || winB.surface != 0 || destWrapB == 0 || disc != 1 {
 			t.Fatalf("winB or disconnect incomplete: destroyed=%v wrap=%d surf=%d destWrapB=%d disc=%d",
 				winB.destroyed, winB.surfaceWrapper, winB.surface, destWrapB, disc)
+		}
+	})
+}
+
+type retireOrderSpyHandler struct {
+	platform.Handler
+	events     []string
+	sizes      [][3]float32
+	visibility []bool
+	frames     int
+	onTitleBar func()
+	onState    func()
+	onResized  func(w, h, s float32)
+}
+
+func (h *retireOrderSpyHandler) TitleBarChanged() {
+	h.events = append(h.events, "titlebar")
+	if h.onTitleBar != nil {
+		h.onTitleBar()
+	}
+}
+
+func (h *retireOrderSpyHandler) StateChanged() {
+	h.events = append(h.events, "state")
+	if h.onState != nil {
+		h.onState()
+	}
+}
+
+func (h *retireOrderSpyHandler) Resized(w, hgt, s float32) {
+	h.events = append(h.events, "resized")
+	h.sizes = append(h.sizes, [3]float32{w, hgt, s})
+	if h.onResized != nil {
+		h.onResized(w, hgt, s)
+	}
+}
+
+func (h *retireOrderSpyHandler) Frame(platform.FrameInfo) {
+	h.frames++
+	h.events = append(h.events, "frame")
+}
+
+func (h *retireOrderSpyHandler) VisibilityChanged(visible bool) {
+	h.visibility = append(h.visibility, visible)
+	h.events = append(h.events, "visibility")
+}
+
+func (h *retireOrderSpyHandler) Closed() {
+	h.events = append(h.events, "closed")
+}
+
+func TestWaylandRetireDuringHoldSilencesAllProxiesAndCompletePresent(t *testing.T) {
+	mc := newMockWaylandClient()
+	p, w, _ := newTestWaylandWindow(mc)
+	spy := &retireOrderSpyHandler{}
+	w.handler = spy
+	w.fractional = 201
+	w.top = 202
+	w.decoration = 203
+	w.activationRequest = 204
+	w.unmapFeedback = 205
+	w.unmapSync = 206
+	w.callback = 207
+	w.feedback = map[uintptr]bool{208: true}
+	w.pacing.request(time.Now())
+	w.pacing.configured = true
+
+	proxies := [8]uintptr{w.surface, w.fractional, w.xdg, w.top, w.decoration, w.activationRequest, w.unmapFeedback, w.unmapSync}
+	mainIDs := make([]uintptr, 0, len(proxies))
+	for _, px := range proxies {
+		p.proxies[px] = struct{}{}
+		id := nextListener.Add(1)
+		p.tokens[px] = id
+		listeners.Store(id, listener(func(uint32, []uintptr) { t.Fatalf("late main event fired on proxy %d", px) }))
+		ownedListeners.Store(id, ownedListener{p: p, call: func(uint32, []uintptr, *bool) { t.Fatalf("late owned event fired on proxy %d", px) }})
+		mainIDs = append(mainIDs, id)
+	}
+	var fbIDs []uintptr
+	for _, fb := range []uintptr{207, 208} {
+		id := nextListener.Add(1)
+		p.feedbackTokens[fb] = id
+		listeners.Store(id, listener(func(uint32, []uintptr) { t.Fatalf("late feedback fired on proxy %d", fb) }))
+		ownedListeners.Store(id, ownedListener{p: p, call: func(uint32, []uintptr, *bool) { t.Fatalf("late owned feedback fired on proxy %d", fb) }})
+		fbIDs = append(fbIDs, id)
+	}
+	seat := &inputSeat{input: p.input, focused: w}
+	seat.serial = inputSerial{value: 9, order: 1, window: w}
+	p.input.seats[1] = seat
+	p.input.p = p
+
+	fTrue := &waylandPresentFrame{w: w, frameGen: 5, snap: wlFrameSnapshot{roleGen: w.roleGen, valid: true}}
+	fTrue.ran.Store(true)
+	fTrue.callbackProxy.Store(207)
+	fFalse := &waylandPresentFrame{w: w, frameGen: 6}
+	fFalse.callbackProxy.Store(207)
+	fFalse.feedbackProxy.Store(208)
+	w.inFlightPresents = 2
+
+	hold := w.HoldDestroy()
+	if hold == nil {
+		t.Fatal("HoldDestroy returned nil")
+	}
+	surf := w.surface
+	w.Close()
+
+	if _, ok := p.windows[surf]; ok {
+		t.Fatal("closed window remained in p.windows")
+	}
+	if seat.serial.window != nil || seat.focused != nil {
+		t.Fatalf("retirePhase1 did not clear seat refs: focused=%v serial.window=%v", seat.focused, seat.serial.window)
+	}
+	for i, px := range proxies {
+		if p.tokens[px] != 0 {
+			t.Fatalf("proxy %d retained listener token after retire", px)
+		}
+		if _, ok := listeners.Load(mainIDs[i]); ok {
+			t.Fatalf("proxy %d listener still in global listeners map", px)
+		}
+	}
+	for i, fb := range []uintptr{207, 208} {
+		if p.feedbackTokens[fb] != 0 {
+			t.Fatalf("feedback proxy %d retained listener token after retire", fb)
+		}
+		if _, ok := listeners.Load(fbIDs[i]); ok {
+			t.Fatalf("feedback proxy %d listener still in global listeners map", fb)
+		}
+	}
+	if !w.nextFrame().IsZero() {
+		t.Fatal("closed window still reported nextFrame")
+	}
+	w.tick(time.Now().Add(time.Second))
+	if spy.frames != 0 {
+		t.Fatalf("closed window tick delivered %d frames", spy.frames)
+	}
+	if (w.pacing != framePacing{}) {
+		t.Fatalf("retire did not zero pacing: %+v", w.pacing)
+	}
+
+	// CompletePresent(true) on closed window must only decrement inFlightPresents.
+	w.CompletePresent(fTrue, true)
+	if w.inFlightPresents != 1 || w.hasBuffer || w.committedFrame.valid || !w.pacing.callbackDue.IsZero() {
+		t.Fatalf("CompletePresent(true) mutated closed window: inflight=%d hasBuf=%v committed=%v cbDue=%v",
+			w.inFlightPresents, w.hasBuffer, w.committedFrame.valid, w.pacing.callbackDue)
+	}
+	// CompletePresent(false) on closed window cleans cb/feedback without writing pacing.
+	w.CompletePresent(fFalse, false)
+	if w.inFlightPresents != 0 || w.callback != 0 || len(w.feedback) != 0 {
+		t.Fatalf("CompletePresent(false) did not clean closed feedback: inflight=%d cb=%d fb=%v",
+			w.inFlightPresents, w.callback, w.feedback)
+	}
+
+	// Unlistened leave event on removed surface with nil seat focus must not invoke focus(nil).
+	seat.trayLoss = trayFocusLoss{deadline: new(time.Time)}
+	seat.keyboardEvent(2, []uintptr{10, surf})
+	if seat.focused != nil {
+		t.Fatal("unexpected focus mutation on stale leave")
+	}
+
+	hold()
+	drainPosted(p)
+}
+
+func TestWaylandFeedbackCallbacksNoDoubleFreeAndRegisterFailureFallback(t *testing.T) {
+	mc := newMockWaylandClient()
+	p, w, _ := newTestWaylandWindow(mc)
+	w.surfaceWrapper = p.newWrapper(w.surface)
+	w.inFlightPresents = 1
+
+	pf := w.PreparePresent().(*waylandPresentFrame)
+	pf.BeforePresent()
+	cb := pf.callbackProxy.Load()
+	fb := pf.feedbackProxy.Load()
+	if cb == 0 || fb == 0 {
+		t.Fatalf("expected cb and fb proxies, got cb=%d fb=%d", cb, fb)
+	}
+	p.feedbackMu.Lock()
+	cbID := p.feedbackTokens[cb]
+	fbID := p.feedbackTokens[fb]
+	p.feedbackMu.Unlock()
+	cbRaw, _ := listeners.Load(cbID)
+	fbRaw, _ := listeners.Load(fbID)
+	cbFn := cbRaw.(listener)
+	fbFn := fbRaw.(listener)
+
+	// Abort first via CompletePresent(false), then fire late callbacks and abort again.
+	w.CompletePresent(pf, false)
+	cbFn(0, nil)
+	fbFn(2, nil)
+	w.abortPresentationFeedback(pf)
+
+	mc.mu.Lock()
+	destCB := mc.destroyed[cb]
+	destFB := mc.destroyed[fb]
+	mc.mu.Unlock()
+	if destCB != 1 || destFB != 1 {
+		t.Fatalf("feedback destroy counts = (cb:%d fb:%d), want (1, 1)", destCB, destFB)
+	}
+
+	// Failure inside listenFeedbackLocked (lines 624/684) under skipNativeCleanup
+	// must record zero-token keys without destroying, then destroy once on recovery.
+	mc2 := newMockWaylandClient()
+	p2, w2, _ := newTestWaylandWindow(mc2)
+	p2.client.addDispatcher = func(uintptr, uintptr, uintptr, uintptr) int32 { return -1 }
+	p2.advanceLifecycle(lifecycleShuttingDown)
+	p2.activeDestroyHolds.Store(1)
+
+	pf2 := &waylandPresentFrame{
+		w: w2, xdg: w2.xdg, surface: w2.surface, surfaceWrapper: w2.surfaceWrapper,
+		presentation: p2.presentationWrapper, width: 100, height: 100,
+	}
+	pf2.BeforePresent()
+	mc2.mu.Lock()
+	if len(mc2.destroyed) != 0 {
+		mc2.mu.Unlock()
+		t.Fatalf("listenFeedbackLocked failure destroyed proxy under hold: %v", mc2.destroyed)
+	}
+	mc2.mu.Unlock()
+	p2.feedbackMu.Lock()
+	if len(p2.feedbackTokens) != 2 {
+		p2.feedbackMu.Unlock()
+		t.Fatalf("expected 2 retained zero-token feedback keys, got %v", p2.feedbackTokens)
+	}
+	var retained []uintptr
+	for px, tok := range p2.feedbackTokens {
+		if tok != 0 {
+			p2.feedbackMu.Unlock()
+			t.Fatalf("expected zero token for proxy %d, got %d", px, tok)
+		}
+		retained = append(retained, px)
+	}
+	p2.feedbackMu.Unlock()
+
+	p2.activeDestroyHolds.Store(0)
+	p2.releaseNativeResources(nil)
+	mc2.mu.Lock()
+	for _, px := range retained {
+		if mc2.destroyed[px] != 1 {
+			mc2.mu.Unlock()
+			t.Fatalf("retained feedback proxy %d destroyed %d times, want 1", px, mc2.destroyed[px])
+		}
+	}
+	mc2.mu.Unlock()
+}
+
+func TestWaylandApplyConfigurePlanOrderAndReentrancyGuards(t *testing.T) {
+	newWin := func(t *testing.T) (*Platform, *window, *retireOrderSpyHandler) {
+		t.Helper()
+		mc := newMockWaylandClient()
+		p, w, _ := newTestWaylandWindow(mc)
+		spy := &retireOrderSpyHandler{}
+		w.handler = spy
+		w.options.Resizable = true
+		w.scale120 = 120
+		w.scale = 1
+		w.width, w.height = 300, 200
+		w.normalWidth, w.normalHeight = 300, 200
+		w.current = wlConfigureState{csd: true}
+		w.pacing.configured = true
+		w.pacing.callbackDue = time.Time{}
+		w.pacing.lastNoCommit = time.Time{}
+		return p, w, spy
+	}
+
+	t.Run("ordered-5-step-dispatch", func(t *testing.T) {
+		_, w, spy := newWin(t)
+		w.scale120 = 240 // triggers scaleChanged (1 -> 2)
+		w.applyConfigure(wlConfigureState{csd: false, maximized: true, suspended: true, width: 800, height: 600, hasToplevel: true})
+		want := []string{"titlebar", "state", "resized", "frame"}
+		if !slices.Equal(spy.events, want) {
+			t.Fatalf("events = %v, want %v", spy.events, want)
+		}
+		if len(spy.sizes) != 1 || spy.sizes[0] != ([3]float32{800, 600, 2}) {
+			t.Fatalf("sizes = %v, want [800 600 2]", spy.sizes)
+		}
+	})
+
+	t.Run("close-in-titlebar-stops-remaining", func(t *testing.T) {
+		_, w, spy := newWin(t)
+		spy.onTitleBar = func() { w.Close() }
+		w.applyConfigure(wlConfigureState{csd: false, maximized: true, suspended: true, width: 800, height: 600, hasToplevel: true})
+		want := []string{"titlebar", "closed"}
+		if !slices.Equal(spy.events, want) {
+			t.Fatalf("events = %v, want %v", spy.events, want)
+		}
+	})
+
+	t.Run("hide-activate-aba-in-titlebar-stops-stale-plan", func(t *testing.T) {
+		_, w, spy := newWin(t)
+		spy.onTitleBar = func() {
+			w.hideSurface()
+			w.activateSurface()
+		}
+		w.applyConfigure(wlConfigureState{csd: false, maximized: true, suspended: true, width: 800, height: 600, hasToplevel: true})
+		want := []string{"titlebar", "visibility", "visibility"}
+		if !slices.Equal(spy.events, want) {
+			t.Fatalf("events = %v, want %v", spy.events, want)
+		}
+	})
+
+	t.Run("setsize-in-titlebar-blocks-stale-resized", func(t *testing.T) {
+		_, w, spy := newWin(t)
+		spy.onTitleBar = func() {
+			w.SetSize(500, 400)
+		}
+		// Keep state normal so SetSize applies and increments notifyGen.
+		w.applyConfigure(wlConfigureState{csd: false, suspended: true, width: 800, height: 600, hasToplevel: true})
+		if len(spy.sizes) != 1 || spy.sizes[0][0] != 500 || spy.sizes[0][1] != 400 {
+			t.Fatalf("expected only SetSize(500,400) Resized, got %v (events=%v)", spy.sizes, spy.events)
+		}
+		if slices.Contains(spy.events, "frame") {
+			t.Fatalf("stale revokePresentation leaked after SetSize: %v", spy.events)
+		}
+	})
+
+	t.Run("hide-inside-activate-deferred-configure-suppresses-visibility-true", func(t *testing.T) {
+		_, w, spy := newWin(t)
+		w.hidden = true
+		w.initialSent = true
+		w.deferred = wlConfigureState{serial: 42, hasSerial: true, csd: false, width: 400, height: 300, hasToplevel: true}
+		spy.onTitleBar = func() {
+			w.hideSurface()
+		}
+		w.activateSurface()
+		if slices.Contains(spy.visibility, true) {
+			t.Fatalf("VisibilityChanged(true) fired after reentrant hideSurface: %v", spy.visibility)
 		}
 	})
 }

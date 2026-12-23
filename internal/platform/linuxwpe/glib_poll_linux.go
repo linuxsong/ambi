@@ -49,9 +49,11 @@ type PollFunc func(fds []unix.PollFd, ts *unix.Timespec) (int, error)
 // CheckAndDispatch so Wayland can finish wl_display_read_events /
 // wl_display_cancel_read before GLib callbacks re-enter the platform.
 type GLibPpollBridge struct {
-	ops  GLibPollOps
-	ctx  uintptr
-	poll PollFunc
+	ops      GLibPollOps
+	ctx      uintptr
+	poll     PollFunc
+	lease    *nativeDispatchLease
+	ownLease nativeDispatchLease
 
 	// Fixed inline scratch storage owned by the bridge (single-threaded UI loop)
 	// so passing pointers to GLib/Ppoll does not heap-allocate per iteration.
@@ -78,15 +80,28 @@ type GLibPpollBridge struct {
 	LastUsedHeap  bool
 }
 
-// NewGLibPpollBridge constructs a bridge backed by unix.Ppoll.
+// NewGLibPpollBridge constructs a bridge backed by unix.Ppoll, bound to the
+// shared dispatch lease for non-zero ctx (falling back to ownLease when ctx == 0).
 func NewGLibPpollBridge(ops GLibPollOps, ctx uintptr) *GLibPpollBridge {
+	return newGLibPpollBridgeWithLease(ops, ctx, sharedDispatchLease(ctx))
+}
+
+func newGLibPpollBridgeWithLease(ops GLibPollOps, ctx uintptr, lease *nativeDispatchLease) *GLibPpollBridge {
 	return &GLibPpollBridge{
-		ops: ops,
-		ctx: ctx,
+		ops:   ops,
+		ctx:   ctx,
+		lease: lease,
 		poll: func(fds []unix.PollFd, ts *unix.Timespec) (int, error) {
 			return unix.Ppoll(fds, ts, nil)
 		},
 	}
+}
+
+func (b *GLibPpollBridge) leaseOrOwn() *nativeDispatchLease {
+	if b.lease != nil {
+		return b.lease
+	}
+	return &b.ownLease
 }
 
 // PrepareAndPoll acquires ownership of the GLib GMainContext, prepares it,
@@ -100,6 +115,9 @@ func NewGLibPpollBridge(ops GLibPollOps, ctx uintptr) *GLibPpollBridge {
 // returning.
 func (b *GLibPpollBridge) PrepareAndPoll(baseFDs []unix.PollFd, maxWait time.Duration) (int, error) {
 	if b == nil || b.ops == nil || b.poll == nil {
+		return 0, platform.ErrUnsupported
+	}
+	if b.leaseOrOwn().dispatchOwner != nil {
 		return 0, platform.ErrUnsupported
 	}
 	b.acquired = b.ops.Acquire(b.ctx)
@@ -230,20 +248,41 @@ func (b *GLibPpollBridge) PrepareAndPoll(baseFDs []unix.PollFd, maxWait time.Dur
 	return nReady, nil
 }
 
+// releaseOwned clears acquired before invoking ops.Release so any synchronous
+// reentrancy observed during ops.Release sees acquired == false while
+// lease.dispatchOwner remains non-nil until Release returns.
+func (b *GLibPpollBridge) releaseOwned(lease *nativeDispatchLease) {
+	if b.acquired {
+		b.acquired = false
+		if b.ops != nil {
+			b.ops.Release(b.ctx)
+		}
+	}
+	b.lastGSlice = nil
+	b.readyBeforePoll = false
+	lease.dispatchOwner = nil
+}
+
 // Release releases GMainContext ownership if still held from a PrepareAndPoll
-// cycle that aborted before CheckAndDispatch.
+// cycle that aborted before CheckAndDispatch. Reentrant calls during an active
+// dispatch on the same GMainContext lease are ignored.
 func (b *GLibPpollBridge) Release() {
 	if b == nil {
 		return
 	}
-	if b.acquired {
-		if b.ops != nil {
-			b.ops.Release(b.ctx)
-		}
-		b.acquired = false
+	lease := b.leaseOrOwn()
+	if lease.dispatchOwner != nil {
+		return
 	}
-	b.lastGSlice = nil
-	b.readyBeforePoll = false
+	if !b.acquired {
+		b.lastGSlice = nil
+		b.readyBeforePoll = false
+		return
+	}
+	lease.enter()
+	defer lease.leave()
+	lease.dispatchOwner = b
+	defer b.releaseOwned(lease)
 }
 
 // CheckAndDispatch checks the revents recorded by the preceding PrepareAndPoll,
@@ -252,13 +291,21 @@ func (b *GLibPpollBridge) CheckAndDispatch() {
 	if b == nil {
 		return
 	}
+	lease := b.leaseOrOwn()
+	if lease.dispatchOwner != nil {
+		return
+	}
 	if !b.acquired || b.ops == nil {
 		b.acquired = false
 		b.lastGSlice = nil
 		b.readyBeforePoll = false
 		return
 	}
-	defer b.Release()
+	lease.enter()
+	defer lease.leave()
+	lease.dispatchOwner = b
+	defer b.releaseOwned(lease)
+
 	n := len(b.lastGSlice)
 	var gPtr *GPollFD
 	if n > 0 {

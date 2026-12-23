@@ -105,7 +105,39 @@ type webViewHost struct {
 	lastX, lastY  float64
 	heldButtons   platform.PointerButtons
 
-	destroyed bool
+	destroyed      bool
+	nativeReleased bool
+	soloLease      nativeDispatchLease
+}
+
+func (h *webViewHost) lease() *nativeDispatchLease {
+	if h.mgr != nil {
+		return h.mgr.lease()
+	}
+	if h.wh != nil && h.wh.mgr != nil {
+		return h.wh.mgr.lease()
+	}
+	return &h.soloLease
+}
+
+func (h *webViewHost) beginNative() {
+	h.lease().enter()
+}
+
+func (h *webViewHost) endNative() {
+	h.lease().leave()
+}
+
+func (h *webViewHost) nativeViewReady() bool {
+	return h != nil && !h.destroyed && h.wv != 0 && h.rt != nil
+}
+
+func (h *webViewHost) nativeWPEViewReady() bool {
+	return h != nil && !h.destroyed && h.wpeView != 0 && h.rt != nil
+}
+
+func (h *webViewHost) nativeToplevelReady() bool {
+	return h != nil && !h.destroyed && h.toplevel != 0 && h.rt != nil
 }
 
 func generateMessageNonce() string {
@@ -121,9 +153,24 @@ func (wh *WindowHosts) createHost(s platform.HostSpec, scale float32) (*webViewH
 	if err := wh.mgr.ensureInit(); err != nil {
 		return nil, err
 	}
+	lease := wh.mgr.lease()
+	lease.enter()
+	defer lease.leave()
+
+	stillLive := func() bool {
+		return !wh.closed && wh.live() && !wh.mgr.closed
+	}
+	if !stillLive() {
+		return nil, platform.ErrUnsupported
+	}
 	rt := wh.mgr.rt
 	if rt == nil || wh.mgr.display == 0 {
 		return nil, platform.ErrUnsupported
+	}
+	unref := func(obj uintptr) {
+		if obj != 0 && rt.gObjectUnref != nil {
+			rt.gObjectUnref(obj)
+		}
 	}
 	cfg, _ := s.Config.(platform.WebViewConfig)
 
@@ -133,7 +180,7 @@ func (wh *WindowHosts) createHost(s platform.HostSpec, scale float32) (*webViewH
 		if session == 0 {
 			return nil, fmt.Errorf("linuxwpe: webkit_network_session_new_ephemeral failed")
 		}
-		defer rt.gObjectUnref(session) // WebKitWebView retains its network-session property.
+		defer unref(session) // WebKitWebView retains its network-session property.
 	} else {
 		var err error
 		session, err = wh.mgr.persistentSession()
@@ -141,61 +188,130 @@ func (wh *WindowHosts) createHost(s platform.HostSpec, scale float32) (*webViewH
 			return nil, err
 		}
 	}
+	if !stillLive() {
+		return nil, platform.ErrUnsupported
+	}
 
 	ucm := rt.webkitUserContentManagerNew()
 	if ucm == 0 {
 		return nil, fmt.Errorf("linuxwpe: webkit_user_content_manager_new failed")
 	}
+	if !stillLive() {
+		unref(ucm)
+		return nil, platform.ErrUnsupported
+	}
 
 	nonce := generateMessageNonce()
 	worldBytes := cStringBytes(wpeFocusWorld)
+	rollbackUCM := func() {
+		rt.unregisterScriptMessageHandler(ucm, "ambi", 0)
+		if len(worldBytes) > 0 {
+			rt.unregisterScriptMessageHandler(ucm, "ambiFocus", uintptr(unsafe.Pointer(&worldBytes[0])))
+			runtime.KeepAlive(worldBytes)
+		}
+		if rt.webkitUserContentManagerRemoveScripts != nil {
+			rt.webkitUserContentManagerRemoveScripts(ucm)
+		}
+		unref(ucm)
+	}
 
 	// Register main-world message bridge ("ambi") and isolated-world Tab focus handler ("ambiFocus").
 	rt.registerScriptMessageHandler(ucm, "ambi", 0)
+	if !stillLive() {
+		rollbackUCM()
+		return nil, platform.ErrUnsupported
+	}
 	rt.registerScriptMessageHandler(ucm, "ambiFocus", uintptr(unsafe.Pointer(&worldBytes[0])))
 	runtime.KeepAlive(worldBytes)
+	if !stillLive() {
+		rollbackUCM()
+		return nil, platform.ErrUnsupported
+	}
 
-	addTopScript := func(src string) {
+	addTopScript := func(src string) bool {
 		if src == "" {
-			return
+			return true
 		}
 		us := rt.webkitUserScriptNew(src, webkitUserContentInjectTopFrame, webkitUserScriptInjectAtDocumentStart, 0, 0)
+		if !stillLive() {
+			if us != 0 && rt.webkitUserScriptUnref != nil {
+				rt.webkitUserScriptUnref(us)
+			}
+			return false
+		}
 		if us != 0 {
 			rt.webkitUserContentManagerAddScript(ucm, us)
 			rt.webkitUserScriptUnref(us)
 		}
+		return stillLive()
 	}
-	addTopScript(makePageBridgeScript(nonce))
-	addTopScript(cfg.Script)
+	if !addTopScript(makePageBridgeScript(nonce)) || !addTopScript(cfg.Script) {
+		rollbackUCM()
+		return nil, platform.ErrUnsupported
+	}
 	if us := rt.webkitUserScriptNewForWorld(wpeFocusScript, webkitUserContentInjectTopFrame, webkitUserScriptInjectAtDocumentStart, wpeFocusWorld, 0, 0); us != 0 {
+		if !stillLive() {
+			if rt.webkitUserScriptUnref != nil {
+				rt.webkitUserScriptUnref(us)
+			}
+			rollbackUCM()
+			return nil, platform.ErrUnsupported
+		}
 		rt.webkitUserContentManagerAddScript(ucm, us)
 		rt.webkitUserScriptUnref(us)
+	}
+	if !stillLive() {
+		rollbackUCM()
+		return nil, platform.ErrUnsupported
 	}
 
 	wv := rt.newWebKitWebView(wh.mgr.display, wh.mgr.webCtx, session, ucm)
 	// JSC may have initialized even if WebView construction failed.
 	EnsureJSCSignalStacks()
 	if wv == 0 {
-		rt.gObjectUnref(ucm)
+		rollbackUCM()
 		return nil, fmt.Errorf("linuxwpe: WebKitWebView creation failed")
+	}
+	if !stillLive() {
+		unref(wv)
+		rollbackUCM()
+		return nil, platform.ErrUnsupported
 	}
 
 	if settings := rt.webkitWebViewGetSettings(wv); settings != 0 {
 		rt.webkitSettingsSetJSCanOpenWindows(settings, 0)
 		rt.webkitSettingsSetEnableDevExtras(settings, 0)
 	}
-
-	wpeView := rt.webkitWebViewGetWPEView(wv)
-	tl := rt.wpeDisplayCreateToplevel(wh.mgr.display, 1)
-	if wpeView == 0 || tl == 0 {
-		if tl != 0 {
-			rt.gObjectUnref(tl)
-		}
-		rt.gObjectUnref(wv)
-		rt.gObjectUnref(ucm)
-		return nil, fmt.Errorf("linuxwpe: WPEView/WPEToplevel creation failed")
+	if !stillLive() {
+		unref(wv)
+		rollbackUCM()
+		return nil, platform.ErrUnsupported
 	}
 
+	wpeView := rt.webkitWebViewGetWPEView(wv)
+	if wpeView == 0 || !stillLive() {
+		unref(wv)
+		rollbackUCM()
+		if wpeView == 0 {
+			return nil, fmt.Errorf("linuxwpe: WPEView/WPEToplevel creation failed")
+		}
+		return nil, platform.ErrUnsupported
+	}
+	tl := rt.wpeDisplayCreateToplevel(wh.mgr.display, 1)
+	if tl == 0 {
+		unref(wv)
+		rollbackUCM()
+		return nil, fmt.Errorf("linuxwpe: WPEView/WPEToplevel creation failed")
+	}
+	if !stillLive() {
+		unref(tl)
+		unref(wv)
+		rollbackUCM()
+		return nil, platform.ErrUnsupported
+	}
+
+	// Publish host immediately before attaching IM/signals so any reentrant
+	// destroy/Close transfers cleanup cleanly through WindowHosts.
 	h := &webViewHost{
 		wh:         wh,
 		mgr:        wh.mgr,
@@ -209,21 +325,50 @@ func (wh *WindowHosts) createHost(s platform.HostSpec, scale float32) (*webViewH
 		worldCName: worldBytes,
 		scale:      1,
 	}
+	if wh.hosts == nil {
+		wh.hosts = make(map[string]*webViewHost)
+	}
+	wh.hosts[s.ID] = h
+	wh.mgr.activeViews++
 
 	if rt.webkitWebViewSetIMContext != nil {
-		if h.im = rt.newIMContext(h); h.im != nil {
-			rt.webkitWebViewSetIMContext(wv, h.im.obj)
+		if im := rt.newIMContext(h); im != nil {
+			if h.destroyed {
+				im.detach()
+				im.unref()
+				return h, nil
+			}
+			h.im = im
+			rt.webkitWebViewSetIMContext(wv, im.obj)
 		}
 	}
+	if h.destroyed {
+		return h, nil
+	}
 	h.connectSignals()
-
-	rt.wpeViewSetToplevel(wpeView, tl)
+	if h.destroyed {
+		return h, nil
+	}
+	if h.nativeWPEViewReady() && h.nativeToplevelReady() && rt.wpeViewSetToplevel != nil {
+		rt.wpeViewSetToplevel(wpeView, tl)
+	}
+	if h.destroyed {
+		return h, nil
+	}
 	h.applyGeometry(s, scale)
-	rt.wpeViewMap(wpeView)
+	if h.destroyed {
+		return h, nil
+	}
+	if h.nativeWPEViewReady() && rt.wpeViewMap != nil {
+		rt.wpeViewMap(wpeView)
+	}
+	if h.destroyed {
+		return h, nil
+	}
 	h.visible = s.Visible()
-	rt.wpeViewSetVisible(wpeView, boolToInt32(h.visible))
-
-	wh.mgr.activeViews++
+	if h.nativeWPEViewReady() && rt.wpeViewSetVisible != nil {
+		rt.wpeViewSetVisible(wpeView, boolToInt32(h.visible))
+	}
 	return h, nil
 }
 
@@ -235,15 +380,16 @@ func (h *webViewHost) connectSignals() {
 
 	// 1. WPEView::buffer-rendered & cursor vtable handler
 	if h.wpeView != 0 {
+		view := h.wpeView
 		callbacks.mu.Lock()
 		bufID := callbacks.allocIDLocked()
 		callbacks.bufferHandlers[bufID] = func(_, buf uintptr) { h.onBufferRendered(buf) }
-		callbacks.cursorHandlers[h.wpeView] = func(name string) { h.onCursorChanged(name) }
+		callbacks.cursorHandlers[view] = func(name string) { h.onCursorChanged(name) }
 		callbacks.mu.Unlock()
-		h.bindSignal(h.wpeView, "buffer-rendered", callbacks.trampBuffer, bufID, func() {
+		h.bindSignal(view, "buffer-rendered", callbacks.trampBuffer, bufID, func() {
 			callbacks.mu.Lock()
 			delete(callbacks.bufferHandlers, bufID)
-			delete(callbacks.cursorHandlers, h.wpeView)
+			delete(callbacks.cursorHandlers, view)
 			callbacks.mu.Unlock()
 		})
 	}
@@ -395,13 +541,22 @@ func (h *webViewHost) connectSignals() {
 }
 
 func (h *webViewHost) bindSignal(obj uintptr, sig string, tramp, userData uintptr, clean func()) {
-	if obj == 0 || h.rt == nil || h.rt.gSignalConnectData == nil {
+	if h.destroyed || obj == 0 || h.rt == nil || h.rt.gSignalConnectData == nil {
 		if clean != nil {
 			clean()
 		}
 		return
 	}
 	sigID := h.rt.gSignalConnectData(obj, sig, tramp, userData, 0, 0)
+	if h.destroyed {
+		if sigID != 0 && h.rt.gSignalDisconnect != nil {
+			h.rt.gSignalDisconnect(obj, sigID)
+		}
+		if clean != nil {
+			clean()
+		}
+		return
+	}
 	h.sigIDs = append(h.sigIDs, signalBinding{obj: obj, sigID: sigID})
 	if clean != nil {
 		h.cbClean = append(h.cbClean, clean)
@@ -413,13 +568,12 @@ func (h *webViewHost) destroy() {
 		return
 	}
 	h.destroyed = true
+	h.beginNative()
+	defer h.endNative()
+
 	rt := h.rt
-
-	h.cancelRequests()
-	// Host is already marked destroyed, so pending evals only detach callbacks
-	// without allocating an error or posting events.
-	h.failPendingEvals(nil)
-
+	// Sever all inbound routes before canceling requests so any synchronous
+	// callbacks fired during cancellation observe a disconnected host.
 	for _, b := range h.sigIDs {
 		if b.obj != 0 && b.sigID != 0 && rt != nil && rt.gSignalDisconnect != nil {
 			rt.gSignalDisconnect(b.obj, b.sigID)
@@ -430,6 +584,28 @@ func (h *webViewHost) destroy() {
 		fn()
 	}
 	h.cbClean = nil
+	// Host is already marked destroyed, so pending evals only detach callbacks
+	// without allocating an error or posting events.
+	h.failPendingEvals(nil)
+	if h.im != nil {
+		h.im.detach()
+	}
+
+	h.cancelRequests()
+	h.frames.Reset()
+	if h.mgr != nil && h.mgr.activeViews > 0 {
+		h.mgr.activeViews--
+	}
+
+	h.lease().runOrDefer(h.releaseNativeResources)
+}
+
+func (h *webViewHost) releaseNativeResources() {
+	if h.nativeReleased {
+		return
+	}
+	h.nativeReleased = true
+	rt := h.rt
 
 	if h.ucm != 0 && rt != nil {
 		rt.unregisterScriptMessageHandler(h.ucm, "ambi", 0)
@@ -450,7 +626,7 @@ func (h *webViewHost) destroy() {
 		}
 	}
 	if h.im != nil {
-		h.im.close()
+		h.im.unref()
 		h.im = nil
 	}
 	if h.wpeView != 0 {
@@ -482,10 +658,6 @@ func (h *webViewHost) destroy() {
 	h.toplevel = 0
 	unref(h.ucm)
 	h.ucm = 0
-	h.frames.Reset()
-	if h.mgr != nil && h.mgr.activeViews > 0 {
-		h.mgr.activeViews--
-	}
 }
 
 func (h *webViewHost) sync(s platform.HostSpec, scale float32) {
@@ -1122,15 +1294,24 @@ func (h *webViewHost) addRequest(kind webRequestKind, obj uintptr) uint64 {
 }
 
 func (h *webViewHost) reply(reqID uint64, ok bool, text string, paths []string) {
+	if h.destroyed {
+		return
+	}
 	r, found := h.requests[reqID]
 	if !found {
 		return
 	}
 	delete(h.requests, reqID)
+	h.finishRequest(r, ok, text, paths)
+}
+
+func (h *webViewHost) finishRequest(r webRequest, ok bool, text string, paths []string) {
 	rt := h.rt
 	if r.obj == 0 || rt == nil {
 		return
 	}
+	h.beginNative()
+	defer h.endNative()
 	closeDialog := func() {
 		if rt.webkitScriptDialogClose != nil {
 			rt.webkitScriptDialogClose(r.obj)
@@ -1175,6 +1356,8 @@ func (h *webViewHost) reply(reqID uint64, ok bool, text string, paths []string) 
 }
 
 func (h *webViewHost) cancelRequests() {
+	h.beginNative()
+	defer h.endNative()
 	h.closePopups()
 	if len(h.requests) == 0 {
 		return
@@ -1185,7 +1368,12 @@ func (h *webViewHost) cancelRequests() {
 	}
 	slices.Sort(ids)
 	for _, id := range ids {
-		h.reply(id, false, "", nil)
+		r, found := h.requests[id]
+		if !found {
+			continue
+		}
+		delete(h.requests, id)
+		h.finishRequest(r, false, "", nil)
 	}
 }
 

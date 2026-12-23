@@ -32,11 +32,16 @@ func (m *Manager) attachClipboard() {
 	callbacks.mu.Unlock()
 	m.clip = clip
 	sigID := m.rt.gSignalConnectData(clip, "notify::change-count", callbacks.trampNotify, cbID, 0, 0)
-	if sigID == 0 {
+	if sigID == 0 || m.closed || m.clip != clip {
+		if sigID != 0 && m.rt.gSignalDisconnect != nil {
+			m.rt.gSignalDisconnect(clip, sigID)
+		}
 		callbacks.mu.Lock()
 		delete(callbacks.notifyHandlers, cbID)
 		callbacks.mu.Unlock()
-		m.clip = 0
+		if m.clip == clip {
+			m.clip = 0
+		}
 		return
 	}
 	m.clipSigID = sigID
@@ -65,12 +70,15 @@ func (m *Manager) onWPEClipboardChanged(clip uintptr) {
 		m.rt.wpeClipboardGetContent == nil || m.clipboard.WriteText == nil {
 		return
 	}
+	lease := m.lease()
+	lease.enter()
+	defer lease.leave()
 	content := m.rt.wpeClipboardGetContent(clip)
-	if content == 0 {
+	if content == 0 || m.closed {
 		return
 	}
 	text, ok := m.extractClipboardText(content)
-	if !ok {
+	if !ok || m.closed {
 		return
 	}
 	m.clipboard.WriteText(text)
@@ -108,6 +116,9 @@ func (m *Manager) setWPEClipboardText(text string, hasText bool) {
 	if m == nil || m.closed || m.rt == nil || m.clip == 0 || m.rt.wpeClipboardSetContent == nil {
 		return
 	}
+	lease := m.lease()
+	lease.enter()
+	defer lease.leave()
 	// NULL clears the local clipboard so an unavailable or non-text selection
 	// cannot paste a previous WebView's contents.
 	var content uintptr
@@ -116,8 +127,14 @@ func (m *Manager) setWPEClipboardText(text string, hasText bool) {
 		content = m.rt.wpeClipboardContentNew()
 		if content != 0 {
 			defer m.rt.wpeClipboardContentUnref(content)
+			if m.closed {
+				return
+			}
 			m.rt.wpeClipboardContentSetTxt(content, text)
 		}
+	}
+	if m.closed || m.rt == nil || m.clip == 0 || m.rt.wpeClipboardSetContent == nil {
+		return
 	}
 	prev := m.syncingClipboard
 	m.syncingClipboard = true
@@ -131,7 +148,14 @@ func (m *Manager) syncExternalClipboardToWPE() {
 	if m == nil || m.closed || m.rt == nil || m.clip == 0 || m.clipboard.ReadText == nil {
 		return
 	}
-	m.setWPEClipboardText(m.clipboard.ReadText())
+	lease := m.lease()
+	lease.enter()
+	defer lease.leave()
+	text, ok := m.clipboard.ReadText()
+	if m.closed {
+		return
+	}
+	m.setWPEClipboardText(text, ok)
 }
 
 // writeClipboardText writes text to both the host system clipboard and WPE's
@@ -140,8 +164,14 @@ func (m *Manager) writeClipboardText(text string) {
 	if m == nil || m.closed {
 		return
 	}
+	lease := m.lease()
+	lease.enter()
+	defer lease.leave()
 	if m.clipboard.WriteText != nil {
 		m.clipboard.WriteText(text)
+	}
+	if m.closed {
+		return
 	}
 	m.setWPEClipboardText(text, true)
 }

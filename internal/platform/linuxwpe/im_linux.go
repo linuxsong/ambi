@@ -223,19 +223,39 @@ func (r *Runtime) newIMContext(host *webViewHost) *imContext {
 	return st
 }
 
-func (st *imContext) close() {
+func (st *imContext) liveNative() bool {
+	return st != nil && st.obj != 0 && st.rt != nil && st.host != nil && !st.host.destroyed
+}
+
+func (st *imContext) detach() {
+	if st == nil {
+		return
+	}
+	st.host = nil
+	if st.obj != 0 {
+		imMu.Lock()
+		delete(imByObj, st.obj)
+		imMu.Unlock()
+	}
+}
+
+func (st *imContext) unref() {
 	if st == nil || st.obj == 0 {
 		return
 	}
 	obj := st.obj
 	st.obj = 0
-	st.host = nil
-	imMu.Lock()
-	delete(imByObj, obj)
-	imMu.Unlock()
 	if st.rt != nil && st.rt.gObjectUnref != nil {
 		st.rt.gObjectUnref(obj)
 	}
+}
+
+func (st *imContext) close() {
+	if st == nil || st.obj == 0 {
+		return
+	}
+	st.detach()
+	st.unref()
 }
 
 func (st *imContext) onFocusIn() {

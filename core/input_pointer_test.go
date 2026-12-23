@@ -332,6 +332,7 @@ func TestOldWound3HoverReentryAndPhaseGates(t *testing.T) {
 
 		bg := NewState(RGB(0x112233))
 		checkPhase := false
+		reentrantMoveCalls := 0
 		root := Func(func(cx *Cx) Element {
 			triggered := triggerPhaseChecks.Get(cx)
 			checkPhase = triggered
@@ -360,14 +361,25 @@ func TestOldWound3HoverReentryAndPhaseGates(t *testing.T) {
 						return c
 					}),
 				}).OnPointer(func(cx *Cx, ev PointerEvent) bool {
-					if ev.Phase == PointerDown {
-						cx.CapturePointer(ref.NodeID(), ev.PointerID, func(*Cx) {
-							before := hc.win.input.dispatchDepth
+					switch ev.Phase {
+					case PointerDown:
+						var h CaptureHandle
+						h = cx.CapturePointer(ref.NodeID(), ev.PointerID, func(*Cx) {
+							if hc.win.input.canAcceptSyncInput() {
+								t.Fatal("canAcceptSyncInput must be false during phaseDraining")
+							}
 							hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 30, Y: 30}})
-							sendRejectedInDrain = (before == 0 && hc.win.input.dispatchDepth == 0)
+							sendRejectedInDrain = reentrantMoveCalls == 0
 						})
-					} else if ev.Phase == PointerMove && hc.win.pipeline.lifecycle.drainingPostEvents {
-						sendRejectedInDrain = false
+						// Reentrant Move while dispatchDepth > 0 must be rejected.
+						hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 25, Y: 25}})
+						if reentrantMoveCalls != 0 {
+							t.Fatalf("reentrant Move during dispatchDepth>0 delivered %d times", reentrantMoveCalls)
+						}
+						cx.ReleasePointer(h)
+					case PointerMove:
+						reentrantMoveCalls++
+					default:
 					}
 					return true
 				}),
@@ -375,12 +387,18 @@ func TestOldWound3HoverReentryAndPhaseGates(t *testing.T) {
 			)
 		})
 		hc = newPointerTestHeadless(t, root, 200, 120)
-		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
-		hc.win.setActive(false)
-		if !sendRejectedInDrain {
-			t.Fatal("expected SendPointer during drainPostEvents to be rejected")
+		// Force producingFrame==true while app.effectivePhase()==phaseIdle to hit defense-in-depth gate.
+		hc.win.pipeline.producingFrame = true
+		if hc.win.input.canAcceptSyncInput() {
+			t.Fatal("canAcceptSyncInput must reject producingFrame==true")
 		}
-		hc.win.setActive(true)
+		hc.win.pipeline.producingFrame = false
+
+		// ReleasePointer runs while window stays active && !hidden, exercising phaseDraining guard cleanly.
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
+		if !sendRejectedInDrain || reentrantMoveCalls != 0 {
+			t.Fatalf("expected Move during phaseDraining rejected: flag=%v calls=%d", sendRejectedInDrain, reentrantMoveCalls)
+		}
 		triggerPhaseChecks.Set(true)
 		bg.Set(RGB(0x223344))
 		hc.Frame()
@@ -1421,4 +1439,488 @@ func TestD3612SlowPathsAndBoundedStacks(t *testing.T) {
 			t.Fatalf("unknown bridge pointer button = %d, want 255", got)
 		}
 	})
+}
+
+func TestR1RegressionsAndInvariants(t *testing.T) {
+	t.Run("p0_1_captured_up_clears_other_button_active_flag", func(t *testing.T) {
+		refA := NewRef()
+		refB := NewRef()
+		root := Div(
+			Div().Ref(refA).Style(NewStyle().Absolute().Left(0).Top(0).Width(80).Height(60).Active(NewStyle().Background(RGB(0x442211)).Build()).Build()),
+			Div().Ref(refB).Style(NewStyle().Absolute().Left(100).Top(0).Width(80).Height(60).Active(NewStyle().Background(RGB(0x112244)).Build()).Build()).
+				OnPointer(func(cx *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerDown && ev.Button == PointerButtonSecondary {
+						cx.CapturePointer(refB.NodeID(), ev.PointerID, nil)
+					}
+					return true
+				}),
+		).Style(NewStyle().Width(200).Height(100).Build())
+		hc := newPointerTestHeadless(t, root, 200, 100)
+		win := hc.win
+		win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+		win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 120, Y: 20}})
+		win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 120, Y: 20}})
+		nA := win.pipeline.tree.arena.resolve(refA.NodeID())
+		nB := win.pipeline.tree.arena.resolve(refB.NodeID())
+		if nA.flags&flagHasActive != 0 {
+			t.Fatal("A flagHasActive must clear when primary button releases during B secondary capture")
+		}
+		if nB.flags&flagHasActive == 0 {
+			t.Fatal("B flagHasActive must remain set while secondary capture holds")
+		}
+		win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 120, Y: 20}})
+		hc.Frame()
+		assertOracleClean(t, hc)
+	})
+
+	t.Run("p1_1_last_click_cleared_on_commit_even_without_active_targets", func(t *testing.T) {
+		for _, mode := range []string{"disabled", "hidden", "dropClick"} {
+			t.Run(mode, func(t *testing.T) {
+				makeRoot := func(toggle *State[bool], dbls *int) Element {
+					return Func(func(cx *Cx) Element {
+						flag := toggle.Get(cx)
+						d := Div().Style(NewStyle().Absolute().Left(10).Top(10).Width(80).Height(40).Build())
+						switch mode {
+						case "disabled":
+							d = d.Disabled(flag).OnClick(func(*Cx) {}).OnDoubleClick(func(*Cx) { *dbls++ })
+						case "hidden":
+							d = d.Style(NewStyle().Absolute().Left(10).Top(10).Width(80).Height(40).Hidden(flag).Build()).OnClick(func(*Cx) {}).OnDoubleClick(func(*Cx) { *dbls++ })
+						case "dropClick":
+							if !flag {
+								d = d.OnClick(func(*Cx) {}).OnDoubleClick(func(*Cx) { *dbls++ })
+							}
+						}
+						return Div(d).Style(NewStyle().Width(200).Height(100).Build())
+					})
+				}
+				// Path A: touch click leaves zero active targets.
+				toggleT := NewState(false)
+				dblsT := 0
+				hcT := newPointerTestHeadless(t, makeRoot(toggleT, &dblsT), 200, 100)
+				hcT.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerTouch, PointerID: 1, Position: Point{X: 20, Y: 20}})
+				hcT.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 1, Position: Point{X: 20, Y: 20}})
+				toggleT.Set(true)
+				hcT.Frame()
+				toggleT.Set(false)
+				hcT.Frame()
+				hcT.win.pipeline.now = hcT.win.pipeline.now.Add(100 * time.Millisecond)
+				hcT.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerTouch, PointerID: 1, Position: Point{X: 20, Y: 20}})
+				hcT.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 1, Position: Point{X: 20, Y: 20}})
+				if dblsT != 0 {
+					t.Fatalf("touch mode %s: dbls = %d, want 0", mode, dblsT)
+				}
+
+				// Path B: mouse click then move to empty space leaves zero active targets.
+				toggleM := NewState(false)
+				dblsM := 0
+				hcM := newPointerTestHeadless(t, makeRoot(toggleM, &dblsM), 200, 100)
+				hcM.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+				hcM.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+				hcM.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 190, Y: 90}})
+				toggleM.Set(true)
+				hcM.Frame()
+				toggleM.Set(false)
+				hcM.Frame()
+				hcM.win.pipeline.now = hcM.win.pipeline.now.Add(100 * time.Millisecond)
+				hcM.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+				hcM.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+				if dblsM != 0 {
+					t.Fatalf("mouse mode %s: dbls = %d, want 0", mode, dblsM)
+				}
+			})
+		}
+	})
+
+	t.Run("double_click_explicit_without_leave_id_type_split_and_up_outside", func(t *testing.T) {
+		clicks := 0
+		dbls := 0
+		hc := newPointerTestHeadless(t, Div(
+			Div().Style(NewStyle().Absolute().Left(0).Top(0).Width(80).Height(40).Build()).
+				OnClick(func(*Cx) { clicks++ }).
+				OnDoubleClick(func(*Cx) { dbls++ }),
+		).Style(NewStyle().Width(200).Height(100).Build()), 200, 100)
+		win := hc.win
+		pt := Point{X: 20, Y: 20}
+		tap := func(typ PointerType, id PointerID, explicit int, upPos Point) {
+			win.sendPointer(PointerEvent{Phase: PointerDown, Type: typ, PointerID: id, Button: PointerButtonPrimary, Position: pt, Clicks: explicit})
+			win.sendPointer(PointerEvent{Phase: PointerUp, Type: typ, PointerID: id, Button: PointerButtonPrimary, Position: upPos})
+		}
+		// Valid click followed immediately by explicit Clicks:1 (no Leave) then auto click => Clicks:2.
+		tap(PointerMouse, MousePointerID, 0, pt)
+		tap(PointerMouse, MousePointerID, 1, pt)
+		tap(PointerMouse, MousePointerID, 0, pt)
+		if dbls != 1 {
+			t.Fatalf("explicit Clicks:1 without Leave dbls = %d, want 1", dbls)
+		}
+		// Explicit Clicks:2 without prior Leave.
+		tap(PointerMouse, MousePointerID, 2, pt)
+		if dbls != 2 {
+			t.Fatalf("explicit Clicks:2 without Leave dbls = %d, want 2", dbls)
+		}
+		// Same ID, different Type: Touch(7) vs Pen(7).
+		tap(PointerTouch, 7, 0, pt)
+		tap(PointerPen, 7, 0, pt)
+		// Same Type, different ID: Touch(7) vs Touch(8).
+		tap(PointerTouch, 7, 0, pt)
+		tap(PointerTouch, 8, 0, pt)
+		// Up outside breaks double-click.
+		tap(PointerMouse, MousePointerID, 0, pt)
+		tap(PointerMouse, MousePointerID, 0, Point{X: 180, Y: 80})
+		tap(PointerMouse, MousePointerID, 0, pt)
+		if dbls != 2 || clicks < 9 {
+			t.Fatalf("id/type/outside breakers: clicks=%d dbls=%d, want dbls=2 clicks>=9", clicks, dbls)
+		}
+	})
+
+	t.Run("p1_2_capture_without_onpointer_survives_and_dropping_handler_retires", func(t *testing.T) {
+		tick := NewState(0)
+		refA := NewRef()
+		refB := NewRef()
+		lostB := 0
+		root := Func(func(cx *Cx) Element {
+			_ = tick.Get(cx)
+			return Div(
+				Div().Ref(refA).Style(NewStyle().Absolute().Left(0).Top(0).Width(80).Height(60).Build()).
+					OnPointer(func(cx *Cx, ev PointerEvent) bool {
+						if ev.Phase == PointerDown {
+							cx.CapturePointer(refB.NodeID(), ev.PointerID, func(*Cx) { lostB++ })
+						}
+						return true
+					}),
+				Div().Ref(refB).Style(NewStyle().Absolute().Left(100).Top(0).Width(80).Height(60).Active(NewStyle().Background(RGB(0x552211)).Build()).Build()),
+			).Style(NewStyle().Width(200).Height(100).Build())
+		})
+		hc := newPointerTestHeadless(t, root, 200, 100)
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+		tick.Set(1)
+		hc.Frame()
+		nB := hc.win.pipeline.tree.arena.resolve(refB.NodeID())
+		if lostB != 0 || nB.flags&flagHasActive == 0 {
+			t.Fatalf("capture on non-OnPointer node must survive unrelated frame: lostB=%d active=%v", lostB, nB.flags&flagHasActive != 0)
+		}
+		assertOracleClean(t, hc)
+
+		// Capture target with OnPointer that later drops OnPointer fires frozen Cancel + onLost.
+		hasPtr := NewState(true)
+		refC := NewRef()
+		var cLog []string
+		dropRoot := Func(func(cx *Cx) Element {
+			d := Div().Ref(refC).Style(NewStyle().Width(80).Height(60).Build())
+			if hasPtr.Get(cx) {
+				d = d.OnPointer(func(cx *Cx, ev PointerEvent) bool {
+					switch ev.Phase {
+					case PointerDown:
+						cx.CapturePointer(refC.NodeID(), ev.PointerID, func(*Cx) { cLog = append(cLog, "onLost") })
+					case PointerCancel:
+						cLog = append(cLog, "cancel")
+					default:
+					}
+					return true
+				})
+			}
+			return d
+		})
+		hcDrop := newPointerTestHeadless(t, dropRoot, 200, 100)
+		hcDrop.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+		hasPtr.Set(false)
+		hcDrop.Frame()
+		if !slices.Equal(cLog, []string{"cancel", "onLost"}) {
+			t.Fatalf("dropping OnPointer on captured node log = %v, want [cancel onLost]", cLog)
+		}
+		assertOracleClean(t, hcDrop)
+	})
+
+	t.Run("p1_3_pen_cross_device_no_double_leave_and_sanitize_and_idle_reclaim", func(t *testing.T) {
+		for _, path := range []string{"cancel", "deactivate", "hideNode"} {
+			t.Run(path, func(t *testing.T) {
+				var leaves []PointerEvent
+				hideA := NewState(false)
+				root := Func(func(cx *Cx) Element {
+					return Div(
+						Div().Style(NewStyle().Absolute().Left(0).Top(0).Width(80).Height(60).Hidden(hideA.Get(cx)).Build()).
+							OnPointer(func(_ *Cx, ev PointerEvent) bool {
+								if ev.Phase == PointerLeave {
+									leaves = append(leaves, ev)
+								}
+								return true
+							}),
+						Div().Style(NewStyle().Absolute().Left(100).Top(0).Width(80).Height(60).Build()),
+					).Style(NewStyle().Width(200).Height(100).Build())
+				})
+				hc := newPointerTestHeadless(t, root, 200, 100)
+				win := hc.win
+				win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerPen, PointerID: 7, Button: PointerButtonPrimary, Position: Point{X: 22, Y: 33}})
+				// Mouse takes hover ownership with non-zero Modifiers and different Position.
+				win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Modifiers: ModifierShift | ModifierControl, Position: Point{X: 120, Y: 40}})
+				if len(leaves) != 1 || leaves[0].Type != PointerPen || leaves[0].PointerID != 7 || leaves[0].Position != (Point{X: 22, Y: 33}) || leaves[0].Modifiers != 0 {
+					t.Fatalf("unexpected pen leave on mouse hijack: %+v", leaves)
+				}
+				switch path {
+				case "cancel":
+					win.sendPointer(PointerEvent{Phase: PointerCancel, Type: PointerPen, PointerID: 7, Button: PointerButtonNone})
+					if win.input.findSessionIdx(7, PointerPen) >= 0 {
+						t.Fatal("expected Pen(7) session reclaimed on full Cancel")
+					}
+				case "deactivate":
+					win.setActive(false)
+				case "hideNode":
+					hideA.Set(true)
+					hc.Frame()
+				}
+				if len(leaves) != 1 {
+					t.Fatalf("path %s emitted duplicate pen Leave: %+v", path, leaves)
+				}
+			})
+		}
+
+		// Reverse cross-device sanitize: Mouse(0) hovers A, Pen(7) with full non-zero attrs hijacks to B.
+		var mouseLeaves []PointerEvent
+		hcRev := newPointerTestHeadless(t, Div(
+			Div().Style(NewStyle().Absolute().Left(0).Top(0).Width(80).Height(60).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				if ev.Phase == PointerLeave {
+					mouseLeaves = append(mouseLeaves, ev)
+				}
+				return true
+			}),
+			Div().Style(NewStyle().Absolute().Left(100).Top(0).Width(80).Height(60).Build()),
+		).Style(NewStyle().Width(200).Height(100).Build()), 200, 100)
+		hcRev.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 17, Y: 29}})
+		hcRev.win.sendPointer(PointerEvent{
+			Phase:       PointerMove,
+			Type:        PointerPen,
+			PointerID:   7,
+			Eraser:      true,
+			Modifiers:   ModifierShift,
+			Position:    Point{X: 130, Y: 45},
+			Pressure:    0.8,
+			TiltX:       20,
+			TiltY:       -15,
+			Twist:       45,
+			ContactSize: Size{Width: 10, Height: 12},
+		})
+		if len(mouseLeaves) != 1 {
+			t.Fatalf("mouseLeaves len = %d, want 1", len(mouseLeaves))
+		}
+		ml := mouseLeaves[0]
+		if ml.Type != PointerMouse || ml.PointerID != MousePointerID || ml.Position != (Point{X: 17, Y: 29}) ||
+			ml.Eraser || ml.Modifiers != 0 || ml.Pressure != 0 || ml.TiltX != 0 || ml.TiltY != 0 || ml.Twist != 0 || ml.ContactSize != (Size{}) {
+			t.Fatalf("cross-device mouse Leave leaked pen fields: %+v", ml)
+		}
+		// Pen LeaveWindow reclaims idle pen session.
+		hcRev.win.sendPointer(PointerEvent{Phase: PointerLeave, Type: PointerPen, PointerID: 7})
+		if hcRev.win.input.findSessionIdx(7, PointerPen) >= 0 {
+			t.Fatal("expected idle Pen(7) session reclaimed on LeaveWindow")
+		}
+	})
+
+	t.Run("hover_owner_reset_on_frame_revoke_and_panic", func(t *testing.T) {
+		for _, mode := range []string{"frame", "panic"} {
+			t.Run(mode, func(t *testing.T) {
+				var hc *headlessCore
+				bump := NewState(0)
+				root := Func(func(cx *Cx) Element {
+					_ = bump.Get(cx)
+					return Div(
+						Div().Style(NewStyle().Absolute().Left(0).Top(0).Width(80).Height(60).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
+							if ev.Phase == PointerLeave {
+								if mode != "frame" {
+									panic("leave boom")
+								}
+								bump.Set(1)
+								hc.Frame()
+							}
+							return false
+						}),
+					).Style(NewStyle().Width(200).Height(100).Build())
+				})
+				hc = newPointerTestHeadless(t, root, 200, 100)
+				hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerPen, PointerID: 7, Position: Point{X: 20, Y: 20}})
+				func() {
+					if mode == "panic" {
+						defer func() { _ = recover() }()
+					}
+					hc.win.sendPointer(PointerEvent{Phase: PointerLeave, Type: PointerPen, PointerID: 7})
+				}()
+				if len(hc.win.input.hoverChain) != 0 || hc.win.input.hoverID != 0 || hc.win.input.hoverType != PointerMouse {
+					t.Fatalf("hover invariant violated (%s): chain=%v id=%d typ=%d", mode, hc.win.input.hoverChain, hc.win.input.hoverID, hc.win.input.hoverType)
+				}
+			})
+		}
+	})
+
+	t.Run("p1_4_pre_frame_snapshots_idempotent_zero_live_and_panic_clear", func(t *testing.T) {
+		hc := newPointerTestHeadless(t, Div().Style(NewStyle().Width(80).Height(60).Build()), 200, 100)
+		r := &hc.win.input
+		// All-dead active target records non-nil emptyPreFrameSnapshots sentinel and is idempotent.
+		r.hoverChain = []NodeID{999999}
+		r.ensurePreFrameSnapshots(hc.win.pipeline.tree, time.Unix(0, 0), false)
+		if r.preFrameSnapshots == nil || len(r.preFrameSnapshots) != 0 {
+			t.Fatalf("expected non-nil zero-length sentinel, got nil=%v len=%d", r.preFrameSnapshots == nil, len(r.preFrameSnapshots))
+		}
+		r.ensurePreFrameSnapshots(hc.win.pipeline.tree, time.Unix(0, 0), false)
+		r.clearPreFrameSnapshots()
+		if r.preFrameSnapshots != nil {
+			t.Fatal("clearPreFrameSnapshots must reset to nil")
+		}
+		r.hoverChain = nil
+		// Phase 1 panic unwind clears preFrameSnapshots back to nil.
+		boom := NewState(false)
+		hcPanic := newPointerTestHeadless(t, Func(func(cx *Cx) Element {
+			if boom.Get(cx) {
+				panic("p1 boom")
+			}
+			return Div().Style(NewStyle().Width(80).Height(60).Build())
+		}), 200, 100)
+		hcPanic.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 20, Y: 20}})
+		boom.Set(true)
+		func() {
+			defer func() { _ = recover() }()
+			hcPanic.Frame()
+		}()
+		if hcPanic.win.input.preFrameSnapshots != nil {
+			t.Fatal("Phase 1 panic defer must clear preFrameSnapshots to nil")
+		}
+	})
+
+	t.Run("real_pressed_single_button_cancel_and_p2_boundaries", func(t *testing.T) {
+		// 1. Real chord single-button cancel: secondary preserves primary capture & hover;
+		//    primary cancels capture + onLost while preserving hover.
+		var log []string
+		refA := NewRef()
+		refB := NewRef()
+		hc := newPointerTestHeadless(t, Div(
+			Div().Ref(refA).Style(NewStyle().Absolute().Left(0).Top(0).Width(80).Height(60).Build()).OnPointer(func(cx *Cx, ev PointerEvent) bool {
+				switch ev.Phase {
+				case PointerDown:
+					if ev.Button == PointerButtonPrimary {
+						cx.CapturePointer(refB.NodeID(), ev.PointerID, func(*Cx) { log = append(log, "B:onLost") })
+					}
+				case PointerCancel:
+					log = append(log, "A:cancel:"+ev.Button.String())
+				default:
+				}
+				return true
+			}),
+			Div().Ref(refB).Style(NewStyle().Absolute().Left(100).Top(0).Width(80).Height(60).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				if ev.Phase == PointerCancel {
+					log = append(log, "B:cancel:"+ev.Button.String())
+				}
+				return true
+			}),
+		).Style(NewStyle().Width(200).Height(100).Build()), 200, 100)
+		win := hc.win
+		win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+		win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 20, Y: 20}})
+		win.sendPointer(PointerEvent{Phase: PointerCancel, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary})
+		if len(win.input.hoverChain) == 0 || !win.input.pointers[0].capture.targetID.Valid() {
+			t.Fatal("canceling secondary button must preserve primary capture and hoverChain")
+		}
+		log = nil
+		win.sendPointer(PointerEvent{Phase: PointerCancel, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary})
+		if !slices.Equal(log, []string{"B:cancel:1", "A:cancel:1", "B:onLost"}) || len(win.input.hoverChain) == 0 {
+			t.Fatalf("primary single-button cancel log=%v hoverLen=%d", log, len(win.input.hoverChain))
+		}
+
+		// 2. P2-1: Secondary held while Primary clicks (sets real lastClick), then Secondary cancel clears lastClick.
+		dbls := 0
+		var hoverPressures []float32
+		hcP2 := newPointerTestHeadless(t, Div(
+			Div().Style(NewStyle().Absolute().Left(0).Top(0).Width(80).Height(60).Build()).
+				OnPointer(func(_ *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerEnter && ev.Buttons != 0 {
+						hoverPressures = append(hoverPressures, ev.Pressure)
+					}
+					return false
+				}).
+				OnClick(func(*Cx) {}).
+				OnDoubleClick(func(*Cx) { dbls++ }),
+		).Style(NewStyle().Width(200).Height(100).Build()), 200, 100)
+		w2 := hcP2.win
+		w2.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary, Position: Point{X: 150, Y: 80}})
+		// P2-2: moving into target during chord Down supplies Pressure == 0.5 on syncHoverChain Enter.
+		w2.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+		if !slices.Equal(hoverPressures, []float32{0.5}) {
+			t.Fatalf("hover Enter pressures with prevButtons!=0 = %v, want [0.5]", hoverPressures)
+		}
+		w2.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+		w2.sendPointer(PointerEvent{Phase: PointerCancel, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonSecondary})
+		w2.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+		w2.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
+		if dbls != 0 {
+			t.Fatalf("secondary single-button cancel must break double-click, got dbls=%d", dbls)
+		}
+
+		// 3. P2-3: normalizeTwist(-1e-7) returns positive zero.
+		gotTwist := normalizeTwist(-1e-7)
+		if gotTwist != 0 || math.Signbit(float64(gotTwist)) {
+			t.Fatalf("normalizeTwist(-1e-7) = %v (signbit=%v), want +0", gotTwist, math.Signbit(float64(gotTwist)))
+		}
+		// 4. Touch concurrent with mouse hover does not disturb hoverChain.
+		w2.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 20, Y: 20}})
+		origHover := slices.Clone(w2.input.hoverChain)
+		w2.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerTouch, PointerID: 3, Position: Point{X: 150, Y: 80}})
+		w2.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 3, Position: Point{X: 150, Y: 80}})
+		if !slices.Equal(w2.input.hoverChain, origHover) {
+			t.Fatalf("touch disturbed mouse hoverChain: %v -> %v", origHover, w2.input.hoverChain)
+		}
+		// 5. Ancestor env/theme mutation + live child dropping OnPointer reads old env/theme.
+		ek := NewEnvironmentKey("e0")
+		es := NewState("old")
+		useDark := NewState(false)
+		keepPtr := NewState(true)
+		var offEnv string
+		var offBg Color
+		hcLiveDrop := newPointerTestHeadless(t, Func(func(cx *Cx) Element {
+			th := LightTheme()
+			if useDark.Get(cx) {
+				th = DarkTheme()
+			}
+			d := Div().Style(NewStyle().Width(80).Height(60).Build())
+			if keepPtr.Get(cx) {
+				d = d.OnPointer(func(cx *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerLeave {
+						offEnv = ReadEnvironment(cx, ek)
+						offBg = cx.Theme().Background
+					}
+					return true
+				})
+			}
+			return WithTheme(th, WithEnvironment(ek, es.Get(cx), d))
+		}), 200, 100)
+		hcLiveDrop.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 20, Y: 20}})
+		useDark.Set(true)
+		es.Set("new")
+		keepPtr.Set(false)
+		hcLiveDrop.Frame()
+		if offEnv != "old" || offBg != LightTheme().Background {
+			t.Fatalf("live OnPointer drop read wrong snapshot env=%q bg=%+v", offEnv, offBg)
+		}
+		// 6. Touch Up reentering hide() emits zero duplicate Cancel/Leave.
+		var tuLog []string
+		var hcTU *headlessCore
+		hcTU = newPointerTestHeadless(t, Div().Style(NewStyle().Width(80).Height(60).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
+			tuLog = append(tuLog, ev.Phase.String())
+			if ev.Phase == PointerUp {
+				hcTU.win.hide()
+			}
+			return true
+		}), 200, 100)
+		hcTU.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerTouch, PointerID: 4, Position: Point{X: 20, Y: 20}})
+		tuLog = nil
+		hcTU.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerTouch, PointerID: 4, Position: Point{X: 20, Y: 20}})
+		if !slices.Equal(tuLog, []string{"up", "leave"}) {
+			t.Fatalf("touch Up reentering hide log = %v, want [up leave]", tuLog)
+		}
+	})
+}
+
+func (b PointerButton) String() string {
+	switch b {
+	case PointerButtonPrimary:
+		return "1"
+	case PointerButtonSecondary:
+		return "2"
+	default:
+		return "other"
+	}
 }

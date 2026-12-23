@@ -113,6 +113,18 @@ type retireKey struct {
 	targetID  NodeID
 }
 
+var emptyPreFrameSnapshots = []frozenInteractNode{}
+
+type retireBatch struct {
+	cancels      []cancelObligation
+	losts        []lostObligation
+	leaves       []leaveObligation
+	seenCancel   map[retireKey]struct{}
+	seenLeave    map[retireKey]struct{}
+	flags        []NodeID
+	clearedHover []NodeID
+}
+
 type inputRouter struct {
 	win *Window
 
@@ -136,12 +148,27 @@ type inputRouter struct {
 	hoverScratch []NodeID
 	lastClick    clickRecord
 
-	preFrameSnapshots      []frozenInteractNode
-	preFrameSnapshotsReady bool
+	// nil means not captured yet; emptyPreFrameSnapshots means captured with zero live targets.
+	preFrameSnapshots []frozenInteractNode
 
 	eventCxStack  [eventCxStackCap]Cx
 	eventEnvStack [eventCxStackCap][eventEnvStackCap]envScope
 	eventCxDepth  int
+}
+
+func (r *inputRouter) resetHoverOwner() {
+	r.hoverID = 0
+	r.hoverType = PointerMouse
+}
+
+func (r *inputRouter) isHoverOwner(id PointerID, typ PointerType) bool {
+	return len(r.hoverChain) > 0 && r.hoverID == id && r.hoverType == typ
+}
+
+func (r *inputRouter) wakeIfNeeded(needWake bool) {
+	if needWake && r.win != nil && r.win.onNeedsFrame != nil {
+		r.win.onNeedsFrame()
+	}
 }
 
 func (r *inputRouter) canAcceptSyncInput() bool {
@@ -394,27 +421,29 @@ func (r *inputRouter) clearPreFrameSnapshots() {
 		return
 	}
 	clear(r.preFrameSnapshots)
-	r.preFrameSnapshots = r.preFrameSnapshots[:0]
-	r.preFrameSnapshotsReady = false
+	r.preFrameSnapshots = nil
 }
 
 // ensurePreFrameSnapshots records read-only snapshots of every active pointer
 // target once before Phase 1 mutation or Phase 2-4a ErrorBoundary teardown.
 func (r *inputRouter) ensurePreFrameSnapshots(tree *treeStore, now time.Time, usePrevBounds bool) {
-	if r == nil || tree == nil || r.preFrameSnapshotsReady || !r.hasAnyActiveTarget() {
+	if r == nil || tree == nil || r.preFrameSnapshots != nil || !r.hasAnyActiveTarget() {
 		return
 	}
-	r.preFrameSnapshotsReady = true
 	var buf [nodeChainStackCap]NodeID
 	ids := r.appendActiveTargets(buf[:0])
-	r.preFrameSnapshots = r.preFrameSnapshots[:0]
+	snaps := emptyPreFrameSnapshots
 	for _, id := range ids {
 		n := tree.arena.resolve(id)
 		if n == nil || n.flags&flagDead != 0 {
 			continue
 		}
-		r.preFrameSnapshots = append(r.preFrameSnapshots, buildFrozenInteractNode(tree, n, now, usePrevBounds))
+		if len(snaps) == 0 {
+			snaps = make([]frozenInteractNode, 0, len(ids))
+		}
+		snaps = append(snaps, buildFrozenInteractNode(tree, n, now, usePrevBounds))
 	}
+	r.preFrameSnapshots = snaps
 }
 
 func (r *inputRouter) lookupPreFrameSnapshot(id NodeID) (frozenInteractNode, bool) {
@@ -704,7 +733,11 @@ func normalizeTwist(v float32) float32 {
 	if m < 0 {
 		m += 360
 	}
-	return float32(m)
+	out := float32(m)
+	if out >= 360 || out == 0 {
+		return 0
+	}
+	return out
 }
 
 func clampNonNegFloat32(v float32) float32 {
@@ -1118,7 +1151,12 @@ func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask PointerButton
 	}
 	r.activePhase = PointerDown
 	r.activeButton = ev.Button
-	r.recordDownNotified(ev.PointerID, ev.Type, btnIdx, capTarget)
+	if t := r.tree(); t != nil {
+		n := t.arena.resolve(capTarget)
+		if nodeEligibleForPointer(n) && nodeHasPointerHandler(n) {
+			r.recordDownNotified(ev.PointerID, ev.Type, btnIdx, capTarget)
+		}
+	}
 	r.dispatchSinglePointer(capTarget, ev)
 }
 
@@ -1127,10 +1165,14 @@ func (r *inputRouter) prepareUnCapturedDownChain(ev PointerEvent, prevButtons Po
 	if sessIdx < 0 {
 		return nil, false
 	}
+	hoverEv := ev
+	if prevButtons != 0 && hoverEv.Pressure == 0 {
+		hoverEv.Pressure = 0.5
+	}
 	if ev.Type == PointerTouch {
 		if len(r.pointers[sessIdx].implicitChain) == 0 {
 			hit := r.hitTestEnabled(ev.Position)
-			if !r.enterTouchImplicitChain(ev, prevButtons, hit) {
+			if !r.enterTouchImplicitChain(hoverEv, prevButtons, hit) {
 				return nil, false
 			}
 		}
@@ -1144,7 +1186,7 @@ func (r *inputRouter) prepareUnCapturedDownChain(ev PointerEvent, prevButtons Po
 		return r.copyNodeChain(r.pointers[sessIdx].implicitChain, buf), true
 	}
 	hit := r.hitTestEnabled(ev.Position)
-	if !r.syncHoverChain(ev.PointerID, ev.Type, ev.Primary, prevButtons, ev, hit) {
+	if !r.syncHoverChain(ev.PointerID, ev.Type, ev.Primary, prevButtons, hoverEv, hit) {
 		return nil, false
 	}
 	if ev.Type == PointerPen {
@@ -1264,7 +1306,7 @@ func (r *inputRouter) handleUp(ev PointerEvent) {
 func (r *inputRouter) handleCapturedUp(sessIdx, btnIdx int, mask PointerButtons, ev PointerEvent) {
 	sess := &r.pointers[sessIdx]
 	capInfo := sess.capture
-	sess.presses[btnIdx] = buttonPress{}
+	r.clearPressSlot(sess, btnIdx)
 	sess.downButtons &^= mask
 	ev.Buttons = sess.downButtons
 	if ev.Pressure == 0 && ev.Buttons != 0 {
@@ -1394,27 +1436,26 @@ func (r *inputRouter) handleFullCancel(sessIdx int, ev PointerEvent) {
 		for b := range s.presses {
 			flags = appendUniqueID(flags, s.presses[b].targetID)
 		}
-		if s.typ == PointerTouch {
+		switch s.typ {
+		case PointerTouch:
 			leaves, seenLeave = r.collectLeaves(leaves, seenLeave, s.id, s.typ, s.primary, 0, ev.Position, s.implicitChain)
 			r.removeSessionAt(sessIdx)
-		} else {
-			if s.typ == PointerPen && len(s.implicitChain) > 0 && (r.hoverType != s.typ || r.hoverID != s.id) {
-				leaves, seenLeave = r.collectLeaves(leaves, seenLeave, s.id, s.typ, s.primary, 0, ev.Position, s.implicitChain)
-			}
+		case PointerPen:
+			r.removeSessionAt(sessIdx)
+		case PointerMouse:
 			sp := &r.pointers[sessIdx]
 			sp.downButtons = 0
 			sp.capture = pointerCapture{}
 			clear(sp.presses[:])
-			if sp.typ == PointerPen {
-				sp.implicitChain = nil
-			}
+		default:
 		}
 	}
 	r.lastClick = clickRecord{}
-	if ev.Type != PointerTouch && len(r.hoverChain) > 0 && r.hoverType == ev.Type && r.hoverID == ev.PointerID {
+	if ev.Type != PointerTouch && r.isHoverOwner(ev.PointerID, ev.Type) {
 		var hBuf [nodeChainStackCap]NodeID
 		oldHover := r.copyNodeChain(r.hoverChain, &hBuf)
 		r.hoverChain = r.hoverChain[:0]
+		r.resetHoverOwner()
 		for _, id := range slices.Backward(oldHover) {
 			r.clearHoverFlag(id)
 		}
@@ -1442,6 +1483,7 @@ func (r *inputRouter) handleSingleButtonCancel(sessIdx int, ev PointerEvent) {
 	if !hasBtnDown && !hasPress && !hasCap {
 		return
 	}
+	r.lastClick = clickRecord{}
 	sess.downButtons &^= mask
 	remainingButtons := sess.downButtons
 	var cancels []cancelObligation
@@ -1489,6 +1531,19 @@ func (r *inputRouter) handleSingleButtonCancel(sessIdx int, ev PointerEvent) {
 	r.enqueueRetireObligations(cancels, losts, leaves)
 }
 
+func isPenSessionIdle(s *pointerSession) bool {
+	if s.downButtons != 0 || s.capture.targetID.Valid() || len(s.implicitChain) != 0 {
+		return false
+	}
+	for b := range s.presses {
+		p := &s.presses[b]
+		if p.active || p.targetID.Valid() || len(p.downNotified) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *inputRouter) handleLeave(ev PointerEvent) {
 	r.lastClick = clickRecord{}
 	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
@@ -1500,7 +1555,7 @@ func (r *inputRouter) handleLeave(ev PointerEvent) {
 	if !hoverable || (sess != nil && sess.capture.targetID.Valid()) {
 		return
 	}
-	if len(r.hoverChain) > 0 && r.hoverType == ev.Type && r.hoverID == ev.PointerID {
+	if r.isHoverOwner(ev.PointerID, ev.Type) {
 		var buttons PointerButtons
 		if sess != nil {
 			buttons = sess.downButtons
@@ -1508,7 +1563,11 @@ func (r *inputRouter) handleLeave(ev PointerEvent) {
 		r.syncHoverChain(ev.PointerID, ev.Type, ev.Primary, buttons, ev, nil)
 	}
 	if sessIdx = r.findSessionIdx(ev.PointerID, ev.Type); sessIdx >= 0 {
-		r.pointers[sessIdx].hasLastPos = false
+		s := &r.pointers[sessIdx]
+		s.hasLastPos = false
+		if ev.Type == PointerPen && isPenSessionIdle(s) && !r.isHoverOwner(ev.PointerID, ev.Type) {
+			r.removeSessionAt(sessIdx)
+		}
 	}
 }
 
@@ -1525,8 +1584,9 @@ func (r *inputRouter) syncHoverChain(id PointerID, typ PointerType, primary bool
 	leaveCount := len(r.hoverChain) - common
 	enterCount := len(r.hoverScratch) - common
 	if leaveCount == 0 && enterCount == 0 {
-		r.hoverID = id
-		r.hoverType = typ
+		if len(r.hoverChain) == 0 {
+			r.resetHoverOwner()
+		}
 		return true
 	}
 	var leaveBuf [nodeChainStackCap]NodeID
@@ -1535,11 +1595,21 @@ func (r *inputRouter) syncHoverChain(id PointerID, typ PointerType, primary bool
 	enterNodes := r.copyNodeChain(r.hoverScratch[common:], &enterBuf)
 	oldID, oldType := r.hoverID, r.hoverType
 	oldPrimary, oldButtons := r.hoverOwnerState(oldID, oldType, primary, buttons)
+	oldPos := ev.Position
+	if !sameOwner {
+		oldPos = Point{}
+		if idx := r.findSessionIdx(oldID, oldType); idx >= 0 && r.pointers[idx].hasLastPos {
+			oldPos = r.pointers[idx].lastPos
+		}
+	}
 
-	// Phase 1: truncate hoverChain and clear flags before dispatching Leave so
-	// reentrant hide()/setActive(false) never fakes Leave on un-entered nodes
-	// or repeats Leave on already-truncated descendants.
+	// Phase 1: truncate hoverChain, reset owner if emptied, and clear flags
+	// before dispatching Leave so reentrant hide()/setActive(false)/Frame() or
+	// panics never leave a stale owner or fake Leave on un-entered nodes.
 	r.hoverChain = r.hoverChain[:common]
+	if len(r.hoverChain) == 0 {
+		r.resetHoverOwner()
+	}
 	for _, nid := range slices.Backward(leaveNodes) {
 		r.clearHoverFlag(nid)
 	}
@@ -1550,29 +1620,29 @@ func (r *inputRouter) syncHoverChain(id PointerID, typ PointerType, primary bool
 		r.activePhase = PointerLeave
 		r.activeButton = PointerButtonNone
 		leaveEv := PointerEvent{
-			Phase:       PointerLeave,
-			Type:        oldType,
-			Primary:     oldPrimary,
-			Button:      PointerButtonNone,
-			Buttons:     oldButtons,
-			Eraser:      ev.Eraser,
-			Modifiers:   ev.Modifiers,
-			PointerID:   oldID,
-			Position:    ev.Position,
-			Pressure:    ev.Pressure,
-			TiltX:       ev.TiltX,
-			TiltY:       ev.TiltY,
-			Twist:       ev.Twist,
-			ContactSize: ev.ContactSize,
+			Phase:     PointerLeave,
+			Type:      oldType,
+			Primary:   oldPrimary,
+			Button:    PointerButtonNone,
+			Buttons:   oldButtons,
+			PointerID: oldID,
+			Position:  oldPos,
+		}
+		if sameOwner {
+			leaveEv.Eraser = ev.Eraser
+			leaveEv.Modifiers = ev.Modifiers
+			leaveEv.Pressure = ev.Pressure
+			leaveEv.TiltX = ev.TiltX
+			leaveEv.TiltY = ev.TiltY
+			leaveEv.Twist = ev.Twist
+			leaveEv.ContactSize = ev.ContactSize
 		}
 		r.dispatchSinglePointer(nid, leaveEv)
 		if r.dispatchRevoked() {
 			return false
 		}
 	}
-	r.hoverID = id
-	r.hoverType = typ
-	// Phase 2: append entered nodes one at a time before invoking OnPointerEnter.
+	// Phase 2: append entered nodes one at a time and assign owner only on actual append.
 	for _, nid := range enterNodes {
 		if r.dispatchRevoked() {
 			return false
@@ -1583,6 +1653,8 @@ func (r *inputRouter) syncHoverChain(id PointerID, typ PointerType, primary bool
 			continue
 		}
 		r.hoverChain = append(r.hoverChain, nid)
+		r.hoverID = id
+		r.hoverType = typ
 		r.setHoverFlag(nid)
 		r.activePhase = PointerEnter
 		r.activeButton = PointerButtonNone
@@ -1738,7 +1810,7 @@ func (r *inputRouter) retireAll(delivery retirementDelivery) {
 			for b := range s.presses {
 				flags = appendUniqueID(flags, s.presses[b].targetID)
 			}
-			if len(s.implicitChain) > 0 {
+			if s.typ == PointerTouch && len(s.implicitChain) > 0 {
 				leaves, seenLeave = r.collectLeaves(leaves, seenLeave, s.id, s.typ, s.primary, 0, pos, s.implicitChain)
 			}
 		}
@@ -1763,6 +1835,7 @@ func (r *inputRouter) retireAll(delivery retirementDelivery) {
 	var hBuf [nodeChainStackCap]NodeID
 	oldHover := r.copyNodeChain(r.hoverChain, &hBuf)
 	r.hoverChain = r.hoverChain[:0]
+	r.resetHoverOwner()
 	clear(r.hoverScratch)
 	r.hoverScratch = r.hoverScratch[:0]
 	clear(r.pointers)
@@ -1788,29 +1861,34 @@ func (r *inputRouter) retireAll(delivery retirementDelivery) {
 	}
 	if delivery == deliveryNotify {
 		r.enqueueRetireObligations(cancels, losts, leaves)
-		if needWake && r.win != nil && r.win.onNeedsFrame != nil {
-			r.win.onNeedsFrame()
-		}
+		r.wakeIfNeeded(needWake)
 	}
 }
 
 func (r *inputRouter) retireOnCommit(_ *RenderNode) {
 	r.commitGen++
 	defer r.clearPreFrameSnapshots()
+	t := r.tree()
+	if r.lastClick.targetID.Valid() {
+		if t == nil {
+			r.lastClick = clickRecord{}
+		} else {
+			n := t.arena.resolve(r.lastClick.targetID)
+			if !nodeEligibleForPointer(n) || !hasClickOrActiveTarget(n) {
+				r.lastClick = clickRecord{}
+			}
+		}
+	}
 	if !r.hasAnyActiveTarget() {
 		return
 	}
-	t := r.tree()
 	now := r.eventNow()
-	var cancels []cancelObligation
-	var losts []lostObligation
-	var leaves []leaveObligation
-	var seenCancel map[retireKey]struct{}
-	var seenLeave map[retireKey]struct{}
 	var flagTargets [nodeChainStackCap]NodeID
-	flags := flagTargets[:0]
 	var hoverCleared [nodeChainStackCap]NodeID
-	clearedHover := hoverCleared[:0]
+	batch := retireBatch{
+		flags:        flagTargets[:0],
+		clearedHover: hoverCleared[:0],
+	}
 
 	for i := range r.pointers {
 		s := &r.pointers[i]
@@ -1819,10 +1897,15 @@ func (r *inputRouter) retireOnCommit(_ *RenderNode) {
 			pos = s.lastPos
 		}
 		// Never clear sess.downButtons on commit retirement because physical buttons remain held.
-		cancels, seenCancel, losts, flags = r.retireSessionCapture(s, t, now, pos, cancels, seenCancel, losts, flags)
-		cancels, seenCancel, flags = r.retireSessionPresses(s, t, now, pos, cancels, seenCancel, flags)
-		if len(s.implicitChain) > 0 {
-			leaves, seenLeave, _ = r.retireChainSlice(&s.implicitChain, t, now, s.id, s.typ, s.primary, 0, pos, leaves, seenLeave, nil, false)
+		batch = r.retireSessionCapture(batch, s, t, now, pos)
+		batch = r.retireSessionPresses(batch, s, t, now, pos)
+		if len(s.implicitChain) == 0 {
+			continue
+		}
+		if s.typ == PointerTouch {
+			batch = r.retireChainSlice(batch, &s.implicitChain, t, now, s.id, s.typ, s.primary, 0, pos, false)
+		} else {
+			compactEligibleChain(&s.implicitChain, t)
 		}
 	}
 
@@ -1832,83 +1915,74 @@ func (r *inputRouter) retireOnCommit(_ *RenderNode) {
 			pos = r.pointers[idx].lastPos
 		}
 		primary := r.hoverType == PointerMouse || r.hoverType == PointerPen
-		leaves, _, clearedHover = r.retireChainSlice(&r.hoverChain, t, now, r.hoverID, r.hoverType, primary, 0, pos, leaves, seenLeave, clearedHover, true)
-	}
-
-	if r.lastClick.targetID.Valid() {
-		n := t.arena.resolve(r.lastClick.targetID)
-		if !nodeEligibleForPointer(n) || !hasClickOrActiveTarget(n) {
-			r.lastClick = clickRecord{}
+		batch = r.retireChainSlice(batch, &r.hoverChain, t, now, r.hoverID, r.hoverType, primary, 0, pos, true)
+		if len(r.hoverChain) == 0 {
+			r.resetHoverOwner()
 		}
 	}
 
 	needWake := false
-	for _, id := range clearedHover {
+	for _, id := range batch.clearedHover {
 		if r.clearHoverFlag(id) {
 			needWake = true
 		}
 	}
-	for _, id := range flags {
+	for _, id := range batch.flags {
 		if r.syncActiveFlag(id) {
 			needWake = true
 		}
 	}
-	r.enqueueRetireObligations(cancels, losts, leaves)
-	if needWake && r.win != nil && r.win.onNeedsFrame != nil {
-		r.win.onNeedsFrame()
-	}
+	r.enqueueRetireObligations(batch.cancels, batch.losts, batch.leaves)
+	r.wakeIfNeeded(needWake)
 }
 
-func (r *inputRouter) retireSessionCapture(
-	s *pointerSession,
-	t *treeStore,
-	now time.Time,
-	pos Point,
-	cancels []cancelObligation,
-	seenCancel map[retireKey]struct{},
-	losts []lostObligation,
-	flags []NodeID,
-) ([]cancelObligation, map[retireKey]struct{}, []lostObligation, []NodeID) {
+func compactEligibleChain(chainPtr *[]NodeID, t *treeStore) {
+	chain := *chainPtr
+	kept := chain[:0]
+	for _, nid := range chain {
+		if nodeEligibleForPointer(t.arena.resolve(nid)) {
+			kept = append(kept, nid)
+		}
+	}
+	clear(chain[len(kept):])
+	*chainPtr = kept
+}
+
+func (r *inputRouter) retireSessionCapture(batch retireBatch, s *pointerSession, t *treeStore, now time.Time, pos Point) retireBatch {
 	if !s.capture.targetID.Valid() {
-		return cancels, seenCancel, losts, flags
+		return batch
 	}
 	n := t.arena.resolve(s.capture.targetID)
-	if nodeEligibleForPointer(n) && nodeHasPointerHandler(n) {
-		return cancels, seenCancel, losts, flags
+	preSnap, hadSnap := r.lookupPreFrameSnapshot(s.capture.targetID)
+	droppedHandler := hadSnap && preSnap.hasPointerHandler() && !nodeHasPointerHandler(n)
+	if nodeEligibleForPointer(n) && !droppedHandler {
+		return batch
 	}
 	capInfo := s.capture
 	s.capture = pointerCapture{}
-	flags = appendUniqueID(flags, capInfo.targetID)
+	batch.flags = appendUniqueID(batch.flags, capInfo.targetID)
 	snap := r.resolveFrozenForRetire(t, capInfo.targetID, now)
 	if snap.hasPointerHandler() {
-		cancels, seenCancel = r.appendFrozenCancel(cancels, seenCancel, s.id, s.typ, s.primary, PointerButtonNone, 0, pos, snap, false)
+		batch.cancels, batch.seenCancel = r.appendFrozenCancel(batch.cancels, batch.seenCancel, s.id, s.typ, s.primary, PointerButtonNone, 0, pos, snap, false)
 	}
 	if capInfo.onLost != nil {
-		losts = append(losts, lostObligation{
+		batch.losts = append(batch.losts, lostObligation{
 			targetID: capInfo.targetID,
 			onLost:   capInfo.onLost,
 			frozenCx: snap.offlineCx,
 			livePref: false,
 		})
 	}
-	return cancels, seenCancel, losts, flags
+	return batch
 }
 
-func (r *inputRouter) retireSessionPresses(
-	s *pointerSession,
-	t *treeStore,
-	now time.Time,
-	pos Point,
-	cancels []cancelObligation,
-	seenCancel map[retireKey]struct{},
-	flags []NodeID,
-) ([]cancelObligation, map[retireKey]struct{}, []NodeID) {
+func (r *inputRouter) retireSessionPresses(batch retireBatch, s *pointerSession, t *treeStore, now time.Time, pos Point) retireBatch {
 	for b := range s.presses {
 		p := &s.presses[b]
 		if p.targetID.Valid() {
 			n := t.arena.resolve(p.targetID)
 			if !nodeEligibleForPointer(n) || !hasClickOrActiveTarget(n) {
-				flags = appendUniqueID(flags, p.targetID)
+				batch.flags = appendUniqueID(batch.flags, p.targetID)
 				p.active = false
 				p.targetID = 0
 				p.clickEligible = false
@@ -1923,16 +1997,17 @@ func (r *inputRouter) retireSessionPresses(
 			}
 			snap := r.resolveFrozenForRetire(t, id, now)
 			if snap.hasPointerHandler() {
-				cancels, seenCancel = r.appendFrozenCancel(cancels, seenCancel, s.id, s.typ, s.primary, PointerButtonNone, 0, pos, snap, false)
+				batch.cancels, batch.seenCancel = r.appendFrozenCancel(batch.cancels, batch.seenCancel, s.id, s.typ, s.primary, PointerButtonNone, 0, pos, snap, false)
 			}
 		}
 		clear(p.downNotified[len(kept):])
 		p.downNotified = kept
 	}
-	return cancels, seenCancel, flags
+	return batch
 }
 
 func (r *inputRouter) retireChainSlice(
+	batch retireBatch,
 	chainPtr *[]NodeID,
 	t *treeStore,
 	now time.Time,
@@ -1941,22 +2016,19 @@ func (r *inputRouter) retireChainSlice(
 	primary bool,
 	buttons PointerButtons,
 	pos Point,
-	leaves []leaveObligation,
-	seenLeave map[retireKey]struct{},
-	clearedHover []NodeID,
 	trackHover bool,
-) ([]leaveObligation, map[retireKey]struct{}, []NodeID) {
+) retireBatch {
 	chain := *chainPtr
 	// Collect Leave obligations inner-to-outer before compacting the chain.
 	for _, nid := range slices.Backward(chain) {
 		n := t.arena.resolve(nid)
 		if !nodeEligibleForPointer(n) {
 			if trackHover {
-				clearedHover = appendUniqueID(clearedHover, nid)
+				batch.clearedHover = appendUniqueID(batch.clearedHover, nid)
 			}
 			snap := r.resolveFrozenForRetire(t, nid, now)
 			if snap.hasPointerHandler() {
-				leaves, seenLeave = appendUniqueLeave(leaves, seenLeave, leaveObligation{
+				batch.leaves, batch.seenLeave = appendUniqueLeave(batch.leaves, batch.seenLeave, leaveObligation{
 					pointerID: id, typ: typ, primary: primary, buttons: buttons, pos: pos,
 					targetID: nid, frozen: snap, livePref: false,
 				})
@@ -1967,22 +2039,15 @@ func (r *inputRouter) retireChainSlice(
 			// Live eligible node dropped OnPointer: keep hoverChain/flagHasHover
 			// intact, but deliver one offline Leave to the previous handler.
 			if snap, ok := r.lookupPreFrameSnapshot(nid); ok && snap.hasPointerHandler() {
-				leaves, seenLeave = appendUniqueLeave(leaves, seenLeave, leaveObligation{
+				batch.leaves, batch.seenLeave = appendUniqueLeave(batch.leaves, batch.seenLeave, leaveObligation{
 					pointerID: id, typ: typ, primary: primary, buttons: buttons, pos: pos,
 					targetID: nid, frozen: snap, livePref: false,
 				})
 			}
 		}
 	}
-	kept := chain[:0]
-	for _, nid := range chain {
-		if nodeEligibleForPointer(t.arena.resolve(nid)) {
-			kept = append(kept, nid)
-		}
-	}
-	clear(chain[len(kept):])
-	*chainPtr = kept
-	return leaves, seenLeave, clearedHover
+	compactEligibleChain(chainPtr, t)
+	return batch
 }
 
 func (r *inputRouter) freezeFallbackCx(id NodeID) *Cx {

@@ -15,8 +15,9 @@ import (
 // Client speaks protocol v2 over a pair of streams. It is safe for
 // concurrent use; responses are matched to requests by ID.
 type Client struct {
-	r         io.Reader
 	w         io.Writer
+	closeR    io.Closer
+	closeW    io.Closer
 	writing   chan struct{}
 	mu        sync.Mutex
 	nextID    int64
@@ -30,8 +31,17 @@ type Client struct {
 // NewClient starts reading responses from r and writes requests to w.
 // A malformed response closes the client and fails all pending calls.
 func NewClient(r io.Reader, w io.Writer) *Client {
+	// Snapshot std-stream identity before spawning read so closeStreams never
+	// reads mutable os.Stdin/os.Stdout globals from another goroutine.
+	var closeR, closeW io.Closer
+	if cl, ok := r.(io.Closer); ok && !isStdFile(r, os.Stdin) {
+		closeR = cl
+	}
+	if cl, ok := w.(io.Closer); ok && !isStdFile(w, os.Stdout) && !sameCloser(closeR, cl) {
+		closeW = cl
+	}
 	c := &Client{
-		r: r, w: w, writing: make(chan struct{}, 1), done: make(chan struct{}),
+		w: w, closeR: closeR, closeW: closeW, writing: make(chan struct{}, 1), done: make(chan struct{}),
 		pending: map[int64]chan Response{},
 	}
 	go c.read(r)
@@ -65,15 +75,13 @@ func (c *Client) failPending(err error) {
 func (c *Client) closeStreams() error {
 	c.closeOnce.Do(func() {
 		var errs []error
-		var rc io.Closer
-		if cl, ok := c.r.(io.Closer); ok && !isStdFile(c.r, os.Stdin) {
-			rc = cl
-			if err := cl.Close(); err != nil {
+		if c.closeR != nil {
+			if err := c.closeR.Close(); err != nil {
 				errs = append(errs, err)
 			}
 		}
-		if cl, ok := c.w.(io.Closer); ok && !isStdFile(c.w, os.Stdout) && !sameCloser(rc, cl) {
-			if err := cl.Close(); err != nil {
+		if c.closeW != nil {
+			if err := c.closeW.Close(); err != nil {
 				errs = append(errs, err)
 			}
 		}

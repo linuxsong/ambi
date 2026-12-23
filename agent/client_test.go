@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -383,4 +384,94 @@ func TestErrorCode(t *testing.T) {
 			}
 		})
 	}
+}
+
+func mustPipe(t *testing.T) (*os.File, *os.File) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = r.Close()
+		_ = w.Close()
+	})
+	return r, w
+}
+
+func waitFileClosed(t *testing.T, name string, f *os.File) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, err := f.Stat()
+		if errors.Is(err, os.ErrClosed) {
+			return
+		}
+		if err != nil {
+			t.Fatalf("%s.Stat() = %v, want os.ErrClosed", name, err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s to close", name)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestClientStdStreamSnapshot(t *testing.T) {
+	origStdin, origStdout := os.Stdin, os.Stdout
+	restoreStd := func() {
+		os.Stdin = origStdin
+		os.Stdout = origStdout
+	}
+
+	t.Run("std streams at construction stay open after redirect", func(t *testing.T) {
+		defer restoreStd()
+		inR, inW := mustPipe(t)
+		_, outW := mustPipe(t)
+		otherInR, _ := mustPipe(t)
+		_, otherOutW := mustPipe(t)
+
+		os.Stdin = inR
+		os.Stdout = outW
+		c := agent.NewClient(inR, outW)
+
+		os.Stdin = otherInR
+		os.Stdout = otherOutW
+		if err := inW.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Windows(); err == nil {
+			t.Fatal("Windows succeeded after stdin EOF")
+		}
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if _, err := inR.Stat(); err != nil {
+			t.Fatalf("std reader unexpectedly closed: %v", err)
+		}
+		if _, err := outW.Stat(); err != nil {
+			t.Fatalf("std writer unexpectedly closed: %v", err)
+		}
+		if _, err := outW.WriteString("ok"); err != nil {
+			t.Fatalf("std writer write failed after Close: %v", err)
+		}
+	})
+
+	t.Run("non-std pipes close even after globals redirect to them", func(t *testing.T) {
+		defer restoreStd()
+		inR, inW := mustPipe(t)
+		_, outW := mustPipe(t)
+
+		c := agent.NewClient(inR, outW)
+		os.Stdin = inR
+		os.Stdout = outW
+		if err := inW.Close(); err != nil {
+			t.Fatal(err)
+		}
+		waitFileClosed(t, "non-std reader", inR)
+		waitFileClosed(t, "non-std writer", outW)
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	})
 }

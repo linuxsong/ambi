@@ -629,3 +629,135 @@ func TestTouchFullQueueActiveUpAndDuplicateUp(t *testing.T) {
 		t.Fatalf("full-queue active up was not delivered: ptrs=%+v", h.pointers)
 	}
 }
+
+func TestTouchFIFOQueueAndOverflow(t *testing.T) {
+	t.Run("reentrant_same_op_down_up_and_second_window_and_cancel_recovery", func(t *testing.T) {
+		h1, h2 := &directTestHandler{}, &directTestHandler{}
+		w1 := &window{handler: h1, width: 200, height: 150}
+		w2 := &window{handler: h2, width: 200, height: 150}
+		_, s := newDirectTestPlatform(map[uintptr]*window{5: w1, 6: w2})
+
+		reentered := false
+		h1.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerDown && !reentered {
+				reentered = true
+				s.touchEvent(0, []uintptr{20, 20, 5, 3, fixed(15), fixed(25)})
+				s.touchEvent(1, []uintptr{21, 21, 3})
+				s.touchEvent(3, nil)
+			}
+		}
+		s.touchEvent(0, []uintptr{1, 10, 5, 1, fixed(5), fixed(5)})
+		s.touchEvent(0, []uintptr{2, 11, 6, 2, fixed(6), fixed(6)})
+		s.touchEvent(3, nil)
+
+		if len(h2.pointers) != 1 || h2.pointers[0].Phase != platform.PointerDown {
+			t.Fatalf("second window op dropped during reentrant FIFO drain: %+v", h2.pointers)
+		}
+		if len(h1.pointers) != 4 || h1.pointers[0].Phase != platform.PointerDown ||
+			h1.pointers[1].Phase != platform.PointerDown || h1.pointers[2].Phase != platform.PointerUp ||
+			h1.pointers[3].Phase != platform.PointerLeave {
+			t.Fatalf("reentrant down+up sequence wrong: %+v", h1.pointers)
+		}
+		if s.touchIndexByID(3) >= 0 || s.touch.flushing {
+			t.Fatalf("reentrant touch contact stayed stuck or flushing left true: contacts=%d flushing=%v", len(s.touch.contacts), s.touch.flushing)
+		}
+
+		// cancelTouch inside an outer frame stops remaining ops, clears queues, and lets later frames drain normally.
+		s.touchEvent(1, []uintptr{22, 11, 2})
+		s.touchEvent(3, nil)
+		h1.pointers, h2.pointers = nil, nil
+		canceled := false
+		h1.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerDown && !canceled {
+				canceled = true
+				s.touchEvent(0, []uintptr{30, 30, 6, 8, fixed(1), fixed(2)})
+				s.touchEvent(3, nil)
+				s.cancelTouch()
+			}
+		}
+		s.touchEvent(0, []uintptr{3, 12, 5, 4, fixed(10), fixed(10)})
+		s.touchEvent(0, []uintptr{4, 13, 6, 5, fixed(12), fixed(12)})
+		s.touchEvent(3, nil)
+		if len(h2.pointers) != 0 || len(s.touch.readyFrames) != 0 || s.touch.flushing {
+			t.Fatalf("cancelTouch did not halt outer frame and clear queue: h2=%+v ready=%d flushing=%v",
+				h2.pointers, len(s.touch.readyFrames), s.touch.flushing)
+		}
+		h1.onPointer = nil
+		s.touchEvent(0, []uintptr{5, 14, 6, 6, fixed(30), fixed(40)})
+		s.touchEvent(3, nil)
+		if len(h2.pointers) != 1 || h2.pointers[0].Phase != platform.PointerDown {
+			t.Fatalf("touch frame after cancelTouch failed: %+v", h2.pointers)
+		}
+	})
+
+	t.Run("overflow_truncates_outer_frame_and_drops_cancel_reentry", func(t *testing.T) {
+		h1, h2 := &directTestHandler{}, &directTestHandler{}
+		w1 := &window{handler: h1, width: 200, height: 150}
+		w2 := &window{handler: h2, width: 200, height: 150}
+		_, s := newDirectTestPlatform(map[uintptr]*window{5: w1, 6: w2})
+
+		overflowed := false
+		cancelReentered := false
+		h1.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerDown && !overflowed {
+				overflowed = true
+				for i := range maxQueuedTouchFrames + 1 {
+					s.touchEvent(0, []uintptr{uintptr(100 + i), uintptr(100 + i), 6, uintptr(50 + i), fixed(1), fixed(1)})
+					s.touchEvent(3, nil)
+				}
+			}
+			if e.Phase == platform.PointerCancel && !cancelReentered {
+				cancelReentered = true
+				s.touchEvent(0, []uintptr{200, 200, 6, 99, fixed(9), fixed(9)})
+				s.touchEvent(3, nil)
+			}
+		}
+		s.touchEvent(0, []uintptr{1, 10, 5, 1, fixed(5), fixed(5)})
+		s.touchEvent(0, []uintptr{2, 11, 6, 2, fixed(6), fixed(6)})
+		s.touchEvent(3, nil)
+		if !cancelReentered || len(h2.pointers) != 0 || len(s.touch.contacts) != 0 ||
+			s.touch.flushing || s.touch.readyOverflowed || len(s.touch.readyFrames) != 0 {
+			t.Fatalf("overflow failed: cancelReentered=%v h2=%+v contacts=%d flushing=%v ov=%v ready=%d",
+				cancelReentered, h2.pointers, len(s.touch.contacts), s.touch.flushing, s.touch.readyOverflowed, len(s.touch.readyFrames))
+		}
+		// Subsequent frames after overflow unwind work normally again.
+		h1.onPointer = nil
+		s.touchEvent(0, []uintptr{3, 12, 6, 7, fixed(15), fixed(25)})
+		s.touchEvent(3, nil)
+		if len(h2.pointers) != 1 || h2.pointers[0].Phase != platform.PointerDown {
+			t.Fatalf("frame after overflow failed: %+v", h2.pointers)
+		}
+	})
+
+	t.Run("touch_capabilities_disabled_clears_ready_frames_and_window_refs", func(t *testing.T) {
+		h := &directTestHandler{}
+		w := &window{handler: h, width: 200, height: 150}
+		_, s := newDirectTestPlatform(map[uintptr]*window{5: w})
+		s.touchProxy = 44
+		s.touch.readyFrames = [][]pendingTouchOp{{{id: 1, hasDown: true, downWindow: w}}}
+		s.clearTouchWindowRefs(w)
+		if s.touch.readyFrames[0][0].downWindow != nil {
+			t.Fatal("clearTouchWindowRefs left downWindow in readyFrames")
+		}
+		s.touchCapabilities(false)
+		if s.touchProxy != 0 || len(s.touch.readyFrames) != 0 {
+			t.Fatalf("touchCapabilities(false) left state: proxy=%d ready=%d", s.touchProxy, len(s.touch.readyFrames))
+		}
+	})
+
+	t.Run("shutdown_during_frame_breaks_outer_loop_cleanly", func(t *testing.T) {
+		h := &directTestHandler{}
+		w := &window{handler: h, width: 200, height: 150}
+		p, s := newDirectTestPlatform(map[uintptr]*window{5: w})
+		h.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerDown {
+				p.shuttingDown = true
+			}
+		}
+		s.touchEvent(0, []uintptr{1, 10, 5, 1, fixed(5), fixed(5)})
+		s.touchEvent(3, nil)
+		if s.touch.flushing || s.touch.readyOverflowed {
+			t.Fatalf("shutdown left flushing flags: flushing=%v ov=%v", s.touch.flushing, s.touch.readyOverflowed)
+		}
+	})
+}

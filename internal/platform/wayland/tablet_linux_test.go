@@ -582,3 +582,220 @@ func TestTabletReentrantFramesAndCapabilityGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestTabletFIFOOverflowAndSegOverflow(t *testing.T) {
+	t.Run("ready_queue_overflow_aborts_segment_and_drops_cancel_reentry", func(t *testing.T) {
+		hA, hB := &directTestHandler{}, &directTestHandler{}
+		wA := &window{handler: hA, width: 200, height: 150}
+		wB := &window{handler: hB, width: 200, height: 150}
+		_, s := newDirectTestPlatform(map[uintptr]*window{5: wA, 6: wB})
+		tool := new(tabletTool)
+		s.tabletTools = map[uintptr]*tabletTool{1: tool}
+
+		overflowed := false
+		cancelReentered := false
+		hA.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerDown && !overflowed {
+				overflowed = true
+				for i := range maxQueuedTabletFrames + 1 {
+					s.tabletToolEvent(tool, 6, []uintptr{uintptr(100 + i), 10, 6})
+					s.tabletToolEvent(tool, 10, []uintptr{fixed(1), fixed(1)})
+					s.tabletToolEvent(tool, 8, []uintptr{uintptr(200 + i)})
+					s.tabletToolEvent(tool, 18, []uintptr{uintptr(50 + i)})
+				}
+			}
+			if e.Phase == platform.PointerCancel && !cancelReentered {
+				cancelReentered = true
+				s.tabletToolEvent(tool, 6, []uintptr{999, 10, 6})
+				s.tabletToolEvent(tool, 10, []uintptr{fixed(9), fixed(9)})
+				s.tabletToolEvent(tool, 8, []uintptr{998})
+				s.tabletToolEvent(tool, 18, []uintptr{900})
+			}
+		}
+		// Segment 0: proxIn wA + down + up; Segment 1: proxIn wB + down.
+		s.tabletToolEvent(tool, 6, []uintptr{1, 10, 5})
+		s.tabletToolEvent(tool, 10, []uintptr{fixed(10), fixed(10)})
+		s.tabletToolEvent(tool, 8, []uintptr{2})
+		s.tabletToolEvent(tool, 9, nil)
+		s.tabletToolEvent(tool, 6, []uintptr{3, 10, 6})
+		s.tabletToolEvent(tool, 10, []uintptr{fixed(20), fixed(20)})
+		s.tabletToolEvent(tool, 8, []uintptr{4})
+		s.tabletToolEvent(tool, 18, []uintptr{10})
+
+		if !cancelReentered || tool.window != nil || tool.flushing || tool.readyOverflowed ||
+			len(tool.readyFrames) != 0 || len(hB.pointers) != 0 {
+			t.Fatalf("tablet overflow failed: cancelReentered=%v win=%v flushing=%v ov=%v ready=%d hB=%+v",
+				cancelReentered, tool.window, tool.flushing, tool.readyOverflowed, len(tool.readyFrames), hB.pointers)
+		}
+		if len(hA.pointers) != 4 || hA.pointers[1].Phase != platform.PointerDown ||
+			hA.pointers[2].Phase != platform.PointerCancel || hA.pointers[3].Phase != platform.PointerLeave {
+			t.Fatalf("tablet overflow did not abort remaining step cleanly: hA=%+v", hA.pointers)
+		}
+	})
+
+	t.Run("prox_in_retire_callback_overflow_blocks_new_prox_in", func(t *testing.T) {
+		hA, hB := &directTestHandler{}, &directTestHandler{}
+		wA := &window{handler: hA, width: 200, height: 150}
+		wB := &window{handler: hB, width: 200, height: 150}
+		_, s := newDirectTestPlatform(map[uintptr]*window{5: wA, 6: wB})
+		tool := new(tabletTool)
+		s.tabletTools = map[uintptr]*tabletTool{1: tool}
+
+		s.tabletToolEvent(tool, 6, []uintptr{1, 10, 5})
+		s.tabletToolEvent(tool, 10, []uintptr{fixed(5), fixed(5)})
+		s.tabletToolEvent(tool, 8, []uintptr{2})
+		s.tabletToolEvent(tool, 18, []uintptr{10})
+
+		hA.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerCancel {
+				for i := range maxQueuedTabletFrames + 1 {
+					s.tabletToolEvent(tool, 6, []uintptr{uintptr(100 + i), 10, 6})
+					s.tabletToolEvent(tool, 18, []uintptr{uintptr(50 + i)})
+				}
+			}
+		}
+		s.tabletToolEvent(tool, 6, []uintptr{3, 10, 6})
+		s.tabletToolEvent(tool, 8, []uintptr{4})
+		s.tabletToolEvent(tool, 18, []uintptr{20})
+		if tool.window != nil || len(hB.pointers) != 0 {
+			t.Fatalf("proxIn retire overflow leaked into wB: win=%v hB=%+v", tool.window, hB.pointers)
+		}
+	})
+
+	t.Run("overflowed_segment_without_active_window_is_noop", func(t *testing.T) {
+		h := &directTestHandler{}
+		w := &window{handler: h, width: 200, height: 150}
+		_, s := newDirectTestPlatform(map[uintptr]*window{5: w})
+		tool := new(tabletTool)
+		s.tabletTools = map[uintptr]*tabletTool{1: tool}
+		for i := range maxPendingTabletSteps + 1 {
+			s.tabletToolEvent(tool, 8, []uintptr{uintptr(1 + i)})
+		}
+		s.tabletToolEvent(tool, 18, []uintptr{30})
+		if tool.window != nil || len(h.pointers) != 0 {
+			t.Fatalf("idle overflowed segment mutated state: win=%v ptrs=%+v", tool.window, h.pointers)
+		}
+	})
+
+	t.Run("clear_window_refs_clears_ready_frames", func(t *testing.T) {
+		w := &window{handler: &directTestHandler{}, width: 200, height: 150}
+		var q tabletFrameQueue
+		q.pushSegment().hasProxIn = true
+		q.inline[0].proxInWindow = w
+		tool := &tabletTool{readyFrames: []queuedTabletFrame{{q: q}}}
+		tool.clearWindowRefs(w)
+		if tool.readyFrames[0].q.inline[0].proxInWindow != nil {
+			t.Fatal("clearWindowRefs left proxInWindow in readyFrames")
+		}
+	})
+
+	t.Run("step_after_prox_out_is_dropped_by_active_segment", func(t *testing.T) {
+		w := &window{handler: &directTestHandler{}, width: 200, height: 150}
+		_, s := newDirectTestPlatform(map[uintptr]*window{5: w})
+		tool := new(tabletTool)
+		s.tabletTools = map[uintptr]*tabletTool{1: tool}
+		s.tabletToolEvent(tool, 6, []uintptr{1, 10, 5})
+		s.tabletToolEvent(tool, 7, nil)
+		s.tabletToolEvent(tool, 8, []uintptr{2})
+		if tool.pending.inline[0].stepCount != 0 {
+			t.Fatalf("step after proxOut was appended: %+v", tool.pending.inline[0])
+		}
+	})
+}
+
+func TestTabletBarrelFirstWithTipOnResizeEdge(t *testing.T) {
+	t.Run("barrel_first_then_tip_on_resize_edge_preserves_secondary", func(t *testing.T) {
+		h := &directTestHandler{region: platform.WindowRegionClient}
+		w := &window{
+			handler: h,
+			options: platform.WindowOptions{Resizable: true},
+			width:   200,
+			height:  150,
+			current: wlConfigureState{csd: true},
+		}
+		_, s := newDirectTestPlatform(map[uintptr]*window{5: w})
+		tool := new(tabletTool)
+		s.tabletTools = map[uintptr]*tabletTool{1: tool}
+
+		s.tabletToolEvent(tool, 6, []uintptr{1, 10, 5})
+		s.tabletToolEvent(tool, 10, []uintptr{fixed(198), fixed(50)})
+		s.tabletToolEvent(tool, 17, []uintptr{2, 0x14b, 1}) // barrel Secondary down
+		s.tabletToolEvent(tool, 18, []uintptr{10})
+		if tool.buttons != platform.PointerButtonsSecondary || tool.chromeOnly {
+			t.Fatalf("barrel down state wrong: buttons=%#x chromeOnly=%v", tool.buttons, tool.chromeOnly)
+		}
+
+		// Tip lands on resize edge while barrel Secondary is held: chrome claims tip only.
+		h.pointers = nil
+		s.tabletToolEvent(tool, 8, []uintptr{77})
+		s.tabletToolEvent(tool, 18, []uintptr{11})
+		if tool.chromeOnly || tool.buttons != platform.PointerButtonsSecondary || s.serial.value != 77 || len(h.pointers) != 0 {
+			t.Fatalf("tip on resize edge corrupted barrel hold: chromeOnly=%v buttons=%#x serial=%d ptrs=%+v",
+				tool.chromeOnly, tool.buttons, s.serial.value, h.pointers)
+		}
+
+		// Releasing barrel button delivers PointerUp(Secondary) cleanly.
+		s.tabletToolEvent(tool, 17, []uintptr{78, 0x14b, 0})
+		s.tabletToolEvent(tool, 18, []uintptr{12})
+		if len(h.pointers) != 1 || h.pointers[0].Phase != platform.PointerUp ||
+			h.pointers[0].Button != platform.PointerButtonSecondary || tool.buttons != 0 || w.pressSeat != 0 {
+			t.Fatalf("barrel release failed: buttons=%#x pressSeat=%d ptrs=%+v", tool.buttons, w.pressSeat, h.pointers)
+		}
+	})
+
+	t.Run("region_at_reentry_changes_buttons_or_hides_and_chrome_only_barrel", func(t *testing.T) {
+		h := &directTestHandler{region: platform.WindowRegionClient}
+		w := &window{
+			handler: h,
+			options: platform.WindowOptions{Resizable: true},
+			width:   200,
+			height:  150,
+			current: wlConfigureState{csd: true},
+		}
+		_, s := newDirectTestPlatform(map[uintptr]*window{5: w})
+		tool := new(tabletTool)
+		s.tabletTools = map[uintptr]*tabletTool{1: tool}
+
+		// Tip-first on resize edge enters chromeOnly; subsequent barrel press/release stays chrome-only.
+		s.tabletToolEvent(tool, 6, []uintptr{1, 10, 5})
+		s.tabletToolEvent(tool, 10, []uintptr{fixed(198), fixed(50)})
+		s.tabletToolEvent(tool, 8, []uintptr{2})
+		s.tabletToolEvent(tool, 17, []uintptr{3, 0x14b, 1})
+		s.tabletToolEvent(tool, 18, []uintptr{10})
+		if !tool.chromeOnly || tool.buttons != (platform.PointerButtonsPrimary|platform.PointerButtonsSecondary) {
+			t.Fatalf("chrome-only chord state wrong: chromeOnly=%v buttons=%#x", tool.chromeOnly, tool.buttons)
+		}
+		s.tabletToolEvent(tool, 17, []uintptr{4, 0x14b, 0})
+		s.tabletToolEvent(tool, 9, nil)
+		s.tabletToolEvent(tool, 18, []uintptr{11})
+		if tool.chromeOnly || tool.buttons != 0 {
+			t.Fatalf("chrome-only release left state: chromeOnly=%v buttons=%#x", tool.chromeOnly, tool.buttons)
+		}
+
+		// WindowRegionAt releasing barrel button aborts tip chrome claim.
+		s.tabletToolEvent(tool, 17, []uintptr{5, 0x14b, 1})
+		s.tabletToolEvent(tool, 18, []uintptr{12})
+		h.onRegionAt = func(float32, float32) platform.WindowRegion {
+			tool.buttons = 0
+			return platform.WindowRegionClient
+		}
+		h.pointers = nil
+		s.tabletToolEvent(tool, 8, []uintptr{6})
+		s.tabletToolEvent(tool, 18, []uintptr{13})
+		if tool.chromeOnly || tool.buttons != 0 || len(h.pointers) != 0 {
+			t.Fatalf("WindowRegionAt button change did not abort tip claim: chromeOnly=%v buttons=%#x ptrs=%+v",
+				tool.chromeOnly, tool.buttons, h.pointers)
+		}
+
+		// WindowRegionAt hiding the window terminates session check cleanly.
+		h.onRegionAt = func(float32, float32) platform.WindowRegion {
+			w.Hide()
+			return platform.WindowRegionClient
+		}
+		s.tabletToolEvent(tool, 8, []uintptr{7})
+		s.tabletToolEvent(tool, 18, []uintptr{14})
+		if tool.window != nil {
+			t.Fatalf("WindowRegionAt hide kept tablet window: %v", tool.window)
+		}
+	})
+}

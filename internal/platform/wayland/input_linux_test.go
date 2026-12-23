@@ -1467,3 +1467,583 @@ func TestPointerSuppressionAndLifecycleGuards(t *testing.T) {
 		}
 	})
 }
+
+type retireSpyHandler struct {
+	closeSpyTestHandler
+	scrolls       []platform.ScrollEvent
+	keys          []platform.KeyEvent
+	preedits      []string
+	drags         []platform.ExternalDragEvent
+	visibilities  []bool
+	titleBarCalls int
+	stateCalls    int
+	focusedID     string
+	onScroll      func(platform.ScrollEvent)
+	onTitleBar    func()
+	onState       func()
+	onDrag        func(platform.ExternalDragEvent)
+	onPreedit     func(string, int)
+	onFocus       func(bool)
+}
+
+func (h *retireSpyHandler) Scroll(e platform.ScrollEvent) {
+	h.scrolls = append(h.scrolls, e)
+	if h.onScroll != nil {
+		h.onScroll(e)
+	}
+}
+func (h *retireSpyHandler) Key(e platform.KeyEvent) bool { h.keys = append(h.keys, e); return false }
+func (h *retireSpyHandler) Preedit(text string, caret int) {
+	h.preedits = append(h.preedits, text)
+	if h.onPreedit != nil {
+		h.onPreedit(text, caret)
+	}
+}
+func (h *retireSpyHandler) TextInputFocused(id string) bool { return h.focusedID == id }
+func (h *retireSpyHandler) TextState() (platform.TextState, bool) {
+	return platform.TextState{}, false
+}
+func (h *retireSpyHandler) TextLines(string) (platform.AccessibleText, bool) {
+	return platform.AccessibleText{}, false
+}
+func (h *retireSpyHandler) TextRect(int, int) (float32, float32, float32, float32, bool) {
+	return 0, 0, 0, 0, false
+}
+func (h *retireSpyHandler) Text(string)                       {}
+func (h *retireSpyHandler) Resized(float32, float32, float32) {}
+func (h *retireSpyHandler) ExternalDrag(_ platform.Window, e platform.ExternalDragEvent) platform.DragOperation {
+	h.drags = append(h.drags, e)
+	if h.onDrag != nil {
+		h.onDrag(e)
+	}
+	return platform.DragCopy
+}
+func (h *retireSpyHandler) VisibilityChanged(v bool) { h.visibilities = append(h.visibilities, v) }
+func (h *retireSpyHandler) TitleBarChanged() {
+	h.titleBarCalls++
+	if h.onTitleBar != nil {
+		h.onTitleBar()
+	}
+}
+func (h *retireSpyHandler) StateChanged() {
+	h.stateCalls++
+	if h.onState != nil {
+		h.onState()
+	}
+}
+func (h *retireSpyHandler) FocusChanged(v bool) {
+	if h.onFocus != nil {
+		h.onFocus(v)
+	}
+}
+
+func TestRetireWindowFenceAndDeferredLeave(t *testing.T) {
+	t.Run("multi_seat_hide_blocks_reentrant_inbound_allows_text_input_and_defers_leave", func(t *testing.T) {
+		h1 := &retireSpyHandler{focusedID: "f1"}
+		h2 := &retireSpyHandler{}
+		w1 := &window{handler: h1, width: 200, height: 150, textInput: &platform.TextInput{ID: "f1"}}
+		w2 := &window{handler: h2, width: 200, height: 150}
+		p, s1 := newDirectTestPlatform(map[uintptr]*window{5: w1, 6: w2})
+		p.client.version = func(uintptr) uint32 { return 3 }
+		s2 := &inputSeat{input: p.input, proxy: 101, version: 10}
+		p.input.seats[2] = s2
+		s1.pointer, s2.pointer = 201, 202
+		s1.keyboard = 301
+		s1.textInputProxy = 401
+		s1.pinchProxy = 501
+		s1.offers = map[uintptr]*selectionOffer{}
+		s1.pointed, s2.pointed = w1, w1
+		s1.focused = w1
+		w1.focused = true
+		s1.repeatKey = 38
+		s1.repeatEpoch = 7
+		s1.timer = time.AfterFunc(time.Hour, func() {})
+		defer s1.stopRepeat()
+		s1.scroll.active = 1
+		s1.pressedButtons = platform.PointerButtonsPrimary
+		s2.pressedButtons = platform.PointerButtonsPrimary
+		s1.pinchWindow, s1.pinchScale = w1, 1
+		s1.drag = seatDragState{window: w1, offer: &selectionOffer{proxy: 601}}
+		s1.textWindow = w1
+		s1.field = "f1"
+		s1.enabledAt = 1
+		s1.commits = 1
+		s1.batch = textInputBatch{preedit: "dirty"}
+
+		var s1Order []platform.PointerPhase
+		var s2LeaveCount int
+		reentered := false
+		h1.onScroll = func(e platform.ScrollEvent) {
+			if e.Phase == platform.ScrollEnd && !e.Pinch && !reentered {
+				reentered = true
+				if !w1.retiringInput || s1.timer != nil {
+					t.Fatalf("expected retiringInput=true and repeat stopped: retiring=%v timer=%v", w1.retiringInput, s1.timer)
+				}
+				// Application API Activate and SetTextInput remain allowed during retire.
+				w1.Activate()
+				h1.focusedID = "f2"
+				w1.SetTextInput(&platform.TextInput{ID: "f2"})
+
+				// Reentrant inbound events on retiring w1 are fenced.
+				s1.pointerEvent(3, []uintptr{50, 50, 0x111, 1}) // Right down -> suppressed debt
+				s1.pointerEvent(0, []uintptr{51, 5, fixed(1), fixed(1)})
+				s1.pointerEvent(4, []uintptr{52, 0, fixed(10)})
+				s1.pointerEvent(6, []uintptr{1})
+				s1.pointerEvent(7, []uintptr{52, 0})
+				s1.pointerEvent(8, []uintptr{0, 1})
+				s1.pointerEvent(9, []uintptr{0, 120})
+				s1.scroll = pointerScroll{axes: [2]scrollAxis{{distance: 10}}}
+				s1.flushScroll()
+				s1.pinchEvent(0, []uintptr{53, 53, 5})
+				s1.offers[602] = &selectionOffer{proxy: 602}
+				s1.dragEnter(54, 5, 1, 1, 602)
+				s1.keyboardEvent(1, []uintptr{55, 5, 0})
+				prevOrder := s1.serial.order
+				s1.keyboardEvent(3, []uintptr{56, 56, 30, 1})
+				if s1.serial.order != prevOrder {
+					t.Fatal("keyboardEvent recorded serial while retiring")
+				}
+				s1.repeatTick(s1.repeatEpoch, time.Time{})
+				s1.key(38, true, false, time.Time{})
+				s1.textInputEvent(0, []uintptr{5})
+				s1.textInputEvent(2, []uintptr{0, 0})
+				s1.textInputEvent(3, []uintptr{0})
+				s1.textInputEvent(4, []uintptr{1, 1})
+				s1.textInputEvent(5, []uintptr{1})
+				if s1.batch != (textInputBatch{}) {
+					t.Fatalf("textInputEvent done did not clear batch: %+v", s1.batch)
+				}
+				// pointerLeave during Phase 2 defers Leave until after PointerCancel.
+				s1.pointerLeave()
+			}
+		}
+		h1.onPointer = func(e platform.PointerEvent) {
+			s1Order = append(s1Order, e.Phase)
+			if e.Phase == platform.PointerCancel && s2.pointer != 0 && s2LeaveCount == 0 && len(s1Order) >= 3 {
+				s2LeaveCount++
+				p.input.removeSeat(2)
+			}
+		}
+
+		w1.Hide()
+
+		if s1.ignoredButtons&platform.PointerButtonsSecondary == 0 || s1.pressedButtons != 0 {
+			t.Fatalf("reentrant Right down state wrong: ignored=%#x pressed=%#x", s1.ignoredButtons, s1.pressedButtons)
+		}
+		if s1.field != "f2" || len(h1.preedits) != 0 {
+			t.Fatalf("SetTextInput during retire was blocked or old Preedit fired: field=%q preedits=%v", s1.field, h1.preedits)
+		}
+		wantOrder := []platform.PointerPhase{
+			platform.PointerCancel, platform.PointerLeave, // s1 deferred leave after cancel
+			platform.PointerCancel, platform.PointerLeave, // s2 hot-unplug leave after cancel
+		}
+		if !slices.Equal(s1Order, wantOrder) {
+			t.Fatalf("phase 2 cancel/leave ordering wrong: got %v, want %v", s1Order, wantOrder)
+		}
+		if s1.retiringMouse != nil || w1.retiringInput {
+			t.Fatalf("retire defer did not restore guards: retiringMouse=%v retiringInput=%v", s1.retiringMouse, w1.retiringInput)
+		}
+		if len(h1.drags) != 1 || h1.drags[0].Kind != platform.ExternalDragLeave {
+			t.Fatalf("expected single ExternalDragLeave, got %+v", h1.drags)
+		}
+		if _, ok := p.input.seats[2]; ok {
+			t.Fatal("removeSeat did not remove seat 2")
+		}
+	})
+
+	t.Run("retire_hide_emits_disable_preedit_and_enter_closed_priority_and_short_args", func(t *testing.T) {
+		h1, h2 := &retireSpyHandler{focusedID: "f1"}, &retireSpyHandler{}
+		w1 := &window{handler: h1, width: 200, height: 150, textInput: &platform.TextInput{ID: "f1"}}
+		w2 := &window{handler: h2, width: 200, height: 150}
+		p, s := newDirectTestPlatform(map[uintptr]*window{5: w1, 6: w2})
+		var disableCalls int
+		origMarshal := p.client.marshal
+		p.client.marshal = func(proxy uintptr, op uint32, iface *wlInterface, ver, flags uint32, args *uintptr) uintptr {
+			if proxy == 401 && op == 2 {
+				disableCalls++
+			}
+			return origMarshal(proxy, op, iface, ver, flags, args)
+		}
+		s.textInputProxy = 401
+		s.textWindow = w1
+		s.field = "f1"
+		s.enabledAt = 1
+		s.commits = 1
+		w1.Hide()
+		if disableCalls != 1 || !slices.Equal(h1.preedits, []string{""}) {
+			t.Fatalf("retireHide IME disable wrong: calls=%d preedits=%v", disableCalls, h1.preedits)
+		}
+
+		// Retiring enters targeting a different window clear the old binding without rebinding w1.
+		w1.retiringInput = true
+		s.pointed, s.focused, s.textWindow = w2, w2, w2
+		s.pointerEvent(0, []uintptr{1, 5, fixed(1), fixed(1)})
+		s.keyboardEvent(1, []uintptr{2, 5, 0})
+		s.textInputEvent(0, []uintptr{5})
+		if s.pointed != nil || s.focused != nil || s.textWindow != nil {
+			t.Fatalf("different retiring window remained bound: p=%v f=%v t=%v", s.pointed, s.focused, s.textWindow)
+		}
+		// Closed window wins over retiringInput on all three enter paths.
+		w1.closed = true
+		s.pointed, s.focused, s.textWindow = w2, w2, w2
+		s.pointerEvent(0, []uintptr{3, 5, fixed(1), fixed(1)})
+		s.keyboardEvent(1, []uintptr{4, 5, 0})
+		s.textInputEvent(0, []uintptr{5})
+		if s.pointed != nil || s.focused != nil || s.textWindow != nil {
+			t.Fatalf("closed+retiring window did not clear bindings: p=%v f=%v t=%v", s.pointed, s.focused, s.textWindow)
+		}
+		// pointerLeave callback turning target window retiring prevents rebinding w1.
+		w1.closed, w1.retiringInput = false, false
+		s.pointed = w2
+		h2.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerLeave {
+				w1.retiringInput = true
+			}
+		}
+		s.pointerEvent(0, []uintptr{5, 5, fixed(1), fixed(1)})
+		if s.pointed != nil {
+			t.Fatalf("pointerEvent bound window that became retiring during leave: %v", s.pointed)
+		}
+		// textInputEvent case 0 tolerates s.p == nil.
+		bare := &inputSeat{input: &input{}}
+		bare.textInputEvent(0, []uintptr{5})
+		// Short args on pinch/keyboard/textInput are ignored safely.
+		s.pinchEvent(0, []uintptr{1, 2})
+		s.pinchEvent(1, []uintptr{1, 2, 3})
+		s.pinchEvent(2, []uintptr{1})
+		s.keyboardEvent(1, []uintptr{1})
+		s.keyboardEvent(2, []uintptr{1})
+		s.keyboardEvent(3, []uintptr{1, 2, 3})
+		for _, op := range []uint32{0, 1, 2, 3, 4, 5} {
+			s.textInputEvent(op, nil)
+		}
+		// Repeat tick stops when window is hidden/retiring or input stopped.
+		s.focused = w1
+		w1.retiringInput = true
+		s.repeatEpoch = 3
+		s.repeatTick(3, time.Time{})
+		if s.repeatEpoch == 3 {
+			t.Fatal("repeatTick did not stop repeat for retiring window")
+		}
+	})
+}
+
+func TestPhysicalSuppressionDebtAcrossHideLeaveAndActivate(t *testing.T) {
+	h1, h2 := &retireSpyHandler{}, &retireSpyHandler{}
+	w1 := &window{handler: h1, width: 200, height: 150}
+	w2 := &window{handler: h2, width: 200, height: 150}
+	_, s := newDirectTestPlatform(map[uintptr]*window{5: w1, 6: w2})
+	s.pointer = 201
+	s.pointed = w1
+
+	w1.Hide()
+	// Down while hidden records physical suppression debt.
+	s.pointerEvent(3, []uintptr{1, 10, 0x110, 1})
+	if s.ignoredButtons&platform.PointerButtonsPrimary == 0 || s.pressedButtons != 0 {
+		t.Fatalf("hidden down did not record suppression debt: ignored=%#x pressed=%#x", s.ignoredButtons, s.pressedButtons)
+	}
+	// pointerLeave preserves physical suppression debt.
+	s.pointerLeave()
+	if s.ignoredButtons&platform.PointerButtonsPrimary == 0 {
+		t.Fatalf("pointerLeave cleared suppression debt: ignored=%#x", s.ignoredButtons)
+	}
+	// Switching to w2 (or reactivating w1) and releasing consumes debt with zero orphan PointerUp.
+	s.pointerEvent(0, []uintptr{2, 6, fixed(10), fixed(10)})
+	h2.pointers = nil
+	s.pointerEvent(3, []uintptr{3, 20, 0x110, 0})
+	if len(h2.pointers) != 0 || s.ignoredButtons != 0 {
+		t.Fatalf("orphan Up leaked after hide+leave+switch: ptrs=%+v ignored=%#x", h2.pointers, s.ignoredButtons)
+	}
+
+	// capabilities losing wl_pointer resets physical suppression debt.
+	s.pointerEvent(3, []uintptr{4, 30, 0x110, 1}) // delivered
+	w1.Activate()
+	s.pointerEvent(0, []uintptr{5, 5, fixed(1), fixed(1)})
+	w1.Hide()
+	s.pointerEvent(3, []uintptr{6, 40, 0x111, 1}) // suppressed
+	s.capabilities(0)
+	if s.pressedButtons != 0 || s.ignoredButtons != 0 {
+		t.Fatalf("capabilities(0) left button state: pressed=%#x ignored=%#x", s.pressedButtons, s.ignoredButtons)
+	}
+}
+
+func TestHideSurfaceDoubleUnmapGuard(t *testing.T) {
+	for _, stage := range []string{"retire_cancel", "title_bar", "state_changed"} {
+		t.Run(stage, func(t *testing.T) {
+			h := &retireSpyHandler{}
+			w := &window{
+				handler:     h,
+				width:       200,
+				height:      150,
+				hasBuffer:   true,
+				initialSent: true,
+				top:         77,
+				xdg:         78,
+				current:     wlConfigureState{csd: true, fullscreen: true},
+			}
+			p, s := newDirectTestPlatform(map[uintptr]*window{5: w})
+			s.pointed = w
+			s.pressedButtons = platform.PointerButtonsPrimary
+			unmapCommits := 0
+			origMarshal := p.client.marshal
+			p.client.marshal = func(proxy uintptr, op uint32, iface *wlInterface, ver, flags uint32, args *uintptr) uintptr {
+				if proxy == w.surface && op == 1 {
+					unmapCommits++
+				}
+				return origMarshal(proxy, op, iface, ver, flags, args)
+			}
+			triggered := false
+			rehide := func() {
+				if !triggered {
+					triggered = true
+					w.Activate()
+					w.hasBuffer = true
+					w.initialSent = true
+					w.Hide()
+				}
+			}
+			switch stage {
+			case "retire_cancel":
+				h.onPointer = func(e platform.PointerEvent) {
+					if e.Phase == platform.PointerCancel {
+						rehide()
+					}
+				}
+			case "title_bar":
+				h.onTitleBar = rehide
+			case "state_changed":
+				h.onTitleBar = nil
+				w.current.csd = false
+				h.onState = rehide
+			}
+			w.Hide()
+			if !triggered || unmapCommits != 1 || !slices.Equal(h.visibilities, []bool{true, false}) {
+				t.Fatalf("%s double unmap guard failed: triggered=%v unmaps=%d vis=%v", stage, triggered, unmapCommits, h.visibilities)
+			}
+		})
+	}
+
+	// hideSurface with nil platform still clears press owner fields.
+	w := &window{pressSeat: 10, pressPointerID: 3, pressSerial: 9}
+	w.hideSurface()
+	if w.pressSeat != 0 || w.pressPointerID != 0 || w.pressSerial != 0 {
+		t.Fatalf("hideSurface with nil platform left press owner: seat=%d ptr=%d serial=%d", w.pressSeat, w.pressPointerID, w.pressSerial)
+	}
+}
+
+func TestDispatchBatchMotionClosePreservesButtonSuppression(t *testing.T) {
+	p, w1, h1, s, _ := newMotionTestHarness(t, 9)
+	h2 := &motionOrderRecorder{region: platform.WindowRegionClient}
+	w2 := &window{p: p, handler: h2, surface: 6, width: 100, height: 80}
+	p.windows[w2.surface] = w2
+	ptrFn := registeredListener(t, p, s.pointer)
+
+	ptrFn(0, []uintptr{1, w1.surface, 5 * 256, 5 * 256})
+	h1.pointers = nil
+	h1.onPointer = func(e platform.PointerEvent) {
+		if e.Phase == platform.PointerMove {
+			w1.Close()
+		}
+	}
+	emitted := false
+	p.client.dispatchPending = func(uintptr) int32 {
+		if !emitted {
+			emitted = true
+			ptrFn(2, []uintptr{10, 40 * 256, 50 * 256})
+			ptrFn(3, []uintptr{11, 12, 0x110, 1})
+		}
+		return 2
+	}
+	p.dispatchBatch(0)
+
+	if !w1.closed || s.pressedButtons != 0 || s.ignoredButtons&platform.PointerButtonsPrimary == 0 {
+		t.Fatalf("batch motion Close dropped button suppression: closed=%v pressed=%#x ignored=%#x",
+			w1.closed, s.pressedButtons, s.ignoredButtons)
+	}
+	// Release on w2 is swallowed by the recorded suppression debt.
+	ptrFn(0, []uintptr{20, w2.surface, 5 * 256, 5 * 256})
+	h2.pointers = nil
+	ptrFn(3, []uintptr{21, 22, 0x110, 0})
+	if len(h2.pointers) != 0 || s.ignoredButtons != 0 {
+		t.Fatalf("orphan Up leaked after batch Close: ptrs=%+v ignored=%#x", h2.pointers, s.ignoredButtons)
+	}
+}
+
+func TestHiddenWindowInputGuardsAndScrollEndPairing(t *testing.T) {
+	t.Run("hidden_window_blocks_enter_motion_scroll_cursor_and_pending_gen", func(t *testing.T) {
+		p, w, h, s, cursorReqs := newMotionTestHarness(t, 9)
+		ptrFn := registeredListener(t, p, s.pointer)
+		w.hidden = true
+		w.inputGen = 2
+
+		// Enter + non-batch motion update coordinates without emitting callbacks or cursor requests.
+		ptrFn(0, []uintptr{1, w.surface, 10 * 256, 20 * 256})
+		ptrFn(2, []uintptr{2, 30 * 256, 40 * 256})
+		if len(h.pointers) != 0 || len(*cursorReqs) != 0 || s.xPos != 30 || s.yPos != 40 {
+			t.Fatalf("hidden enter/motion polluted output: ptrs=%+v cursors=%v pos=(%v,%v)", h.pointers, *cursorReqs, s.xPos, s.yPos)
+		}
+		// Axis events and flushScroll clear frame state without emitting scroll events.
+		s.pointerEvent(4, []uintptr{3, 0, 256})
+		s.pointerEvent(6, []uintptr{1})
+		s.pointerEvent(7, []uintptr{3, 0})
+		s.pointerEvent(8, []uintptr{0, 1})
+		s.pointerEvent(9, []uintptr{0, 120})
+		s.scroll = pointerScroll{axes: [2]scrollAxis{{distance: 12}}}
+		s.flushScroll()
+		s.applyCursor()
+		if len(h.scrolls) != 0 || s.scroll != (pointerScroll{}) || len(*cursorReqs) != 0 {
+			t.Fatalf("hidden axis/flushScroll/applyCursor polluted state: scrolls=%+v scroll=%+v cursors=%v", h.scrolls, s.scroll, *cursorReqs)
+		}
+
+		// Batched motion discards stale pendingMotion when window becomes hidden or inputGen changes.
+		p.input.dispatching = true
+		w.hidden = false
+		s.motion(10, 15*256, 25*256)
+		w.hidden = true
+		s.motion(11, 55*256, 65*256)
+		if p.input.pendingMotion.valid || s.xPos != 55 || s.yPos != 65 {
+			t.Fatalf("hidden batch motion kept pending: valid=%v pos=(%v,%v)", p.input.pendingMotion.valid, s.xPos, s.yPos)
+		}
+		w.hidden = false
+		s.motion(12, 16*256, 26*256)
+		w.inputGen++
+		s.motion(13, 75*256, 85*256)
+		if !p.input.pendingMotion.valid || p.input.pendingMotion.x != 75 || p.input.pendingMotion.y != 85 || len(h.pointers) != 0 {
+			t.Fatalf("stale windowGen pending motion was not discarded before replacement: valid=%v pos=(%v,%v) ptrs=%+v",
+				p.input.pendingMotion.valid, p.input.pendingMotion.x, p.input.pendingMotion.y, h.pointers)
+		}
+		w.inputGen++
+		p.input.flushPendingMotion(false)
+		if len(h.pointers) != 0 || p.input.pendingMotion.valid {
+			t.Fatalf("flushPendingMotion leaked stale windowGen motion: valid=%v ptrs=%+v", p.input.pendingMotion.valid, h.pointers)
+		}
+		p.input.dispatching = false
+	})
+
+	t.Run("same_frame_scroll_begin_hide_emits_single_paired_scroll_end", func(t *testing.T) {
+		h := &retireSpyHandler{}
+		w := &window{handler: h, width: 200, height: 150}
+		_, s := newDirectTestPlatform(map[uintptr]*window{5: w})
+		s.version = 9
+		s.pointed = w
+		h.onScroll = func(e platform.ScrollEvent) {
+			if e.Phase == platform.ScrollBegin {
+				w.Hide()
+			}
+		}
+		s.pointerEvent(6, []uintptr{1}) // finger
+		s.pointerEvent(4, []uintptr{1, 0, fixed(10)})
+		s.pointerEvent(7, []uintptr{1, 0}) // axis_stop in same frame -> end=true
+		s.flushScroll()
+
+		if len(h.scrolls) != 2 || h.scrolls[0].Phase != platform.ScrollBegin ||
+			h.scrolls[1].Phase != platform.ScrollEnd || s.scroll.active != 0 {
+			t.Fatalf("scroll begin+stop hide emitted wrong sequence: scrolls=%+v active=%d", h.scrolls, s.scroll.active)
+		}
+	})
+}
+
+func TestMouseButtonControllerAndRetirePanicRecovery(t *testing.T) {
+	t.Run("orphan_release_cancel_all_and_direct_and_caption_guards", func(t *testing.T) {
+		h1, h2 := &retireSpyHandler{}, &retireSpyHandler{}
+		w1 := &window{handler: h1, width: 200, height: 150}
+		w2 := &window{handler: h2, width: 200, height: 150}
+		p, s1 := newDirectTestPlatform(map[uintptr]*window{5: w1, 6: w2})
+		s2 := &inputSeat{input: p.input, proxy: 101, version: 10}
+		p.input.seats[2] = s2
+		s1.pointer = 201
+
+		// Orphan release with nil pointed and with hidden pointed and zero pressedButtons.
+		s1.pointed = nil
+		s1.pointerEvent(3, []uintptr{1, 10, 0x110, 0})
+		s1.pointed = w1
+		w1.hidden = true
+		s1.pointerEvent(3, []uintptr{2, 11, 0x110, 0})
+		w1.hidden = false
+		if len(h1.pointers) != 0 {
+			t.Fatalf("orphan Up leaked: %+v", h1.pointers)
+		}
+
+		// pendingMotion flushed directly in pointerEvent case 3.
+		p.input.pendingMotion = pendingPointerMotion{seat: s1, window: w1, windowGen: w1.inputGen, x: 12, y: 13, valid: true}
+		s1.pointerEvent(3, []uintptr{3, 12, 0x110, 1})
+		if p.input.pendingMotion.valid || s1.pressedButtons != platform.PointerButtonsPrimary {
+			t.Fatalf("case 3 did not flush pendingMotion and record down: valid=%v pressed=%#x",
+				p.input.pendingMotion.valid, s1.pressedButtons)
+		}
+
+		// PointerCancel with PointerButtonNone clears all held buttons.
+		s1.dispatchPointer(0, platform.PointerEvent{Phase: platform.PointerCancel, Button: platform.PointerButtonNone})
+		if s1.pressedButtons != 0 {
+			t.Fatalf("cancel-all left pressedButtons=%#x", s1.pressedButtons)
+		}
+
+		// Direct dispatchPointer guards during active touch and cross-seat caption grab.
+		s1.touchEvent(0, []uintptr{4, 13, 5, 1, fixed(5), fixed(5)})
+		s1.touchEvent(3, nil)
+		s1.dispatchPointer(5, platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary})
+		s1.dispatchPointer(6, platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary})
+		s1.dispatchPointer(0, platform.PointerEvent{Phase: platform.PointerMove})
+		if s1.ignoredButtons != 0 {
+			t.Fatalf("direct suppressed down+up left ignoredButtons=%#x", s1.ignoredButtons)
+		}
+		s1.touchEvent(1, []uintptr{7, 14, 1})
+		s1.touchEvent(3, nil)
+		s2.setCaptionGrab(w1, 0)
+		s1.dispatchPointer(8, platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary})
+		if s1.ignoredButtons&platform.PointerButtonsPrimary == 0 {
+			t.Fatalf("cross-seat caption grab did not suppress down: ignored=%#x", s1.ignoredButtons)
+		}
+		s2.releaseCaptionGrab(w1, 0)
+		s1.resetMouseButtons()
+
+		// pointerLeave callback rebinding s.pointed to retiring w1 triggers post-leave guard.
+		s1.pointed = w2
+		w1.retiringInput = false
+		h2.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerLeave {
+				w1.retiringInput = true
+				s1.pointed = w1
+			}
+		}
+		s1.pointerEvent(0, []uintptr{9, 5, fixed(1), fixed(1)})
+		w1.retiringInput = false
+
+		// Stopped platform drops button events in both pointerEvent case 3 and listenPointer case 3.
+		p.shuttingDown = true
+		s1.pointerEvent(3, []uintptr{10, 15, 0x110, 1})
+		p.shuttingDown = false
+
+		p2, w3, _, s3, _ := newMotionTestHarness(t, 9)
+		ptrFn := registeredListener(t, p2, s3.pointer)
+		p2.shuttingDown = true
+		ptrFn(3, []uintptr{11, 16, 0x110, 1})
+		if s3.pressedButtons != 0 || s3.ignoredButtons != 0 || w3.pressSeat != 0 {
+			t.Fatalf("stopped listenPointer case 3 mutated state: pressed=%#x ignored=%#x", s3.pressedButtons, s3.ignoredButtons)
+		}
+	})
+
+	t.Run("retire_window_panic_restores_guards", func(t *testing.T) {
+		h := &retireSpyHandler{}
+		w := &window{handler: h, width: 200, height: 150}
+		_, s := newDirectTestPlatform(map[uintptr]*window{5: w})
+		s.pointed = w
+		s.pressedButtons = platform.PointerButtonsPrimary
+		h.onPointer = func(e platform.PointerEvent) {
+			if e.Phase == platform.PointerCancel {
+				panic("simulated callback panic")
+			}
+		}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected callback panic")
+				}
+			}()
+			w.Hide()
+		}()
+		if s.retiringMouse != nil || w.retiringInput {
+			t.Fatalf("panic leaked retire guards: retiringMouse=%v retiringInput=%v", s.retiringMouse, w.retiringInput)
+		}
+	})
+}

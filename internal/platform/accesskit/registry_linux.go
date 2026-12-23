@@ -53,6 +53,11 @@ func (m *registryMonitor) count(registration *unixRegistration) (int, bool) {
 	return m.listeners, joined && m.ready
 }
 
+type notifyTarget struct {
+	reg  *unixRegistration
+	post func(func())
+}
+
 // start is called with mu held. Keep a canceled watch installed until it
 // finishes closing so its replacement cannot open a second connection.
 func (m *registryMonitor) start(observe listenerObserver) {
@@ -65,15 +70,15 @@ func (m *registryMonitor) start(observe listenerObserver) {
 			watch, stop := context.WithCancel(ctx)
 			observe(watch, func(listeners int) {
 				m.mu.Lock()
-				defer m.mu.Unlock()
+				var targets []notifyTarget
 				if watch.Err() == nil {
-					m.notify(listeners, true)
+					targets = m.takeNotifyTargets(listeners, true)
 				}
+				m.mu.Unlock()
+				dispatchNotifyTargets(targets)
 			})
 			stop()
-			m.mu.Lock()
 			m.notify(0, false)
-			m.mu.Unlock()
 			select {
 			case <-ctx.Done():
 			case <-time.After(delay):
@@ -90,12 +95,32 @@ func (m *registryMonitor) start(observe listenerObserver) {
 	}()
 }
 
-func (m *registryMonitor) notify(listeners int, ready bool) {
+// takeNotifyTargets updates the snapshot under mu and returns the registrations
+// to notify after releasing mu so post callbacks never run while holding mu.
+func (m *registryMonitor) takeNotifyTargets(listeners int, ready bool) []notifyTarget {
 	changed := m.ready != ready || (m.listeners > 0) != (listeners > 0)
 	m.listeners, m.ready = listeners, ready
-	if changed {
-		for r := range m.members {
-			r.adapter.post(func() { r.adapter.registryChanged(r) })
+	if !changed {
+		return nil
+	}
+	targets := make([]notifyTarget, 0, len(m.members))
+	for r := range m.members {
+		if r.post != nil {
+			targets = append(targets, notifyTarget{reg: r, post: r.post})
 		}
 	}
+	return targets
+}
+
+func dispatchNotifyTargets(targets []notifyTarget) {
+	for _, t := range targets {
+		t.post(func() { t.reg.adapter.registryChanged(t.reg) })
+	}
+}
+
+func (m *registryMonitor) notify(listeners int, ready bool) {
+	m.mu.Lock()
+	targets := m.takeNotifyTargets(listeners, ready)
+	m.mu.Unlock()
+	dispatchNotifyTargets(targets)
 }

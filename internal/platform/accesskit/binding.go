@@ -124,11 +124,6 @@ func (p *procedures) table() []symbolBinding {
 	}
 }
 
-type stagedTreeUpdate struct {
-	update treeUpdate
-	scale  float64
-}
-
 func (p *procedures) minimalUpdate() uintptr {
 	return p.makeUpdate(treeUpdate{
 		root:  rootID,

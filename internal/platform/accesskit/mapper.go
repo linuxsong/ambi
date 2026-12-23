@@ -256,53 +256,102 @@ func (s *announceSlot) node(step announceStep) node {
 	return node{id: s.id, role: roleStatus, label: step.msg, live: l}
 }
 
-func (m *mapper) applyAnnounceSlot(result *treeUpdate) {
-	if step, ok := m.popAnnouncementStep(); ok {
-		if m.announce.id == 0 {
-			m.announce.id = m.allocate()
-		}
-		if step.clear {
-			m.announce.publishedMsg = ""
-		} else {
-			m.announce.publishedMsg = step.msg
-		}
-		result.nodes = append(result.nodes, m.announce.node(step))
-	}
-	if m.announce.id == 0 {
-		return
-	}
-	rootIdx := -1
-	for i := range result.nodes {
-		if result.nodes[i].id == rootID {
-			rootIdx = i
-			break
+type announcePlan struct {
+	hasStep      bool
+	step         announceStep
+	slotID       uint64
+	allocateSlot bool
+	attachRoot   bool
+}
+
+func findNodeIndex(nodes []node, id uint64) int {
+	for i := range nodes {
+		if nodes[i].id == id {
+			return i
 		}
 	}
-	if rootIdx >= 0 {
-		if !slices.Contains(result.nodes[rootIdx].children, m.announce.id) {
-			result.nodes[rootIdx].children = append(slices.Clone(result.nodes[rootIdx].children), m.announce.id)
+	return -1
+}
+
+func (m *mapper) peekAnnounceSlot(base treeUpdate) (treeUpdate, announcePlan) {
+	hasStep := len(m.announce.queue) > 0
+	if !hasStep && m.announce.id == 0 {
+		return base, announcePlan{}
+	}
+	if !hasStep && m.announce.attached && findNodeIndex(base.nodes, rootID) < 0 {
+		return base, announcePlan{}
+	}
+	plan := announcePlan{
+		hasStep: hasStep,
+		slotID:  m.announce.id,
+	}
+	preview := base
+	preview.nodes = slices.Clone(base.nodes)
+	if hasStep {
+		plan.step = m.announce.queue[0]
+		if plan.slotID == 0 {
+			plan.slotID = m.next + 1
+			plan.allocateSlot = true
 		}
-		m.announce.attached = true
-		return
+		slot := announceSlot{id: plan.slotID}
+		preview.nodes = append(preview.nodes, slot.node(plan.step))
+	}
+	if plan.slotID == 0 {
+		return preview, plan
+	}
+	if rootIdx := findNodeIndex(preview.nodes, rootID); rootIdx >= 0 {
+		if !slices.Contains(preview.nodes[rootIdx].children, plan.slotID) {
+			preview.nodes[rootIdx].children = append(slices.Clone(preview.nodes[rootIdx].children), plan.slotID)
+		}
+		plan.attachRoot = true
+		return preview, plan
 	}
 	if !m.announce.attached {
 		if rootEntry := m.byID[rootID]; rootEntry != nil {
 			rootNode := rootEntry.node
-			rootNode.children = append(slices.Clone(rootNode.children), m.announce.id)
-			result.nodes = append(result.nodes, rootNode)
-			m.announce.attached = true
+			rootNode.children = append(slices.Clone(rootNode.children), plan.slotID)
+			preview.nodes = append(preview.nodes, rootNode)
+			plan.attachRoot = true
 		}
+	}
+	return preview, plan
+}
+
+func (m *mapper) commitAnnounceSlot(plan announcePlan) {
+	if plan.hasStep {
+		m.popAnnouncementStep()
+		if plan.allocateSlot {
+			m.announce.id = m.allocate()
+		}
+		if plan.step.clear {
+			m.announce.publishedMsg = ""
+		} else {
+			m.announce.publishedMsg = plan.step.msg
+		}
+	}
+	if plan.attachRoot {
+		m.announce.attached = true
 	}
 }
 
-func (m *mapper) slotOnlyUpdate() treeUpdate {
+func (m *mapper) applyAnnounceSlot(result *treeUpdate) {
+	preview, plan := m.peekAnnounceSlot(*result)
+	m.commitAnnounceSlot(plan)
+	*result = preview
+}
+
+func (m *mapper) previewSlotOnlyUpdate() (treeUpdate, announcePlan) {
 	focus := m.lastFocus
 	if focus == 0 {
 		focus = rootID
 	}
-	result := treeUpdate{focus: focus}
-	m.applyAnnounceSlot(&result)
-	return result
+	return m.peekAnnounceSlot(treeUpdate{focus: focus})
+}
+
+func (m *mapper) slotOnlyUpdate() treeUpdate {
+	preview, plan := m.previewSlotOnlyUpdate()
+	m.commitAnnounceSlot(plan)
+	return preview
 }
 
 var emptyRoot = platform.AXNode{Role: "window", Checked: -1}

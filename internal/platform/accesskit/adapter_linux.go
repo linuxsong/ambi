@@ -11,9 +11,40 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
+type unixTxState uint8
+
+const (
+	unixTxNone unixTxState = iota
+	unixTxPending
+	unixTxCommitted
+	unixTxRejected
+)
+
+type unixStagedTx struct {
+	state         unixTxState
+	slotOnly      bool
+	expectedEpoch uint64
+	update        treeUpdate
+	scale         float64
+}
+
+type safepointAction uint8
+
+const (
+	safepointDone safepointAction = iota
+	safepointReset
+	safepointBounds
+	safepointBlur
+	safepointTreeUpdate
+	safepointAnnounceSlot
+	safepointAnnounceWithTree
+	safepointFocus
+)
+
 // UnixAdapter owns the AccessKit tree for one window. Outside the native
 // callbacks it is used only from the window's UI thread.
 type UnixAdapter struct {
+	nativeLease
 	library          *Library
 	handler          platform.Handler
 	post             func(func())
@@ -22,7 +53,6 @@ type UnixAdapter struct {
 	observeListeners listenerObserver
 
 	registration *unixRegistration
-	handle       uintptr
 	nativeEpoch  uint64
 	publishing   uint64
 	activeEpoch  uint64
@@ -30,28 +60,26 @@ type UnixAdapter struct {
 	root           *platform.AXNode
 	mapper         mapper
 	dirty          bool
-	announceOnly   bool
 	scale          float64
 	focused        bool
 	publishedFocus bool
 	outer, inner   image.Rectangle
 	hasBounds      bool
 
-	inNative           int
-	building           bool
-	pendingReset       bool
-	pendingBounds      bool
-	stagedUpdate       *stagedTreeUpdate
-	pendingDeleteToken uintptr
-	pendingFree        uintptr
+	pendingUpdate bool
+	pendingReset  bool
+	pendingBounds bool
+	tx            unixStagedTx
 }
 
 type unixCallbacks struct{ activation, deactivation, action, factory uintptr }
 
 // Each native adapter gets its own token and epoch. An in-flight callback
 // cannot advance the epoch of a replacement even if it already has the token.
+// post is copied from UnixAdapter.post at registration time and never mutates.
 type unixRegistration struct {
 	adapter *UnixAdapter
+	post    func(func())
 	token   uintptr
 	epoch   atomic.Uint64
 	closed  atomic.Bool
@@ -95,12 +123,40 @@ func (l *Library) NewUnixAdapter(handler platform.Handler, scale float64, post f
 }
 
 func (a *UnixAdapter) register() {
-	r := &unixRegistration{adapter: a, token: nextUnixAdapterToken.Add(1)}
+	r := &unixRegistration{
+		adapter: a,
+		post:    a.post,
+		token:   nextUnixAdapterToken.Add(1),
+	}
 	a.registration = r
 	unixAdapterTokens.Store(r.token, r)
 	p := &a.library.platform
 	c := p.callbacks
-	a.handle = p.newAdapter(c.activation, r.token, c.action, r.token, c.deactivation, r.token)
+	a.leaseOpen(p.newAdapter(c.activation, r.token, c.action, r.token, c.deactivation, r.token))
+	if a.handle == 0 {
+		r.closed.Store(true)
+		unixAdapterTokens.Delete(r.token)
+		a.registration = nil
+	}
+}
+
+func deleteUnixToken(token uintptr) {
+	unixAdapterTokens.Delete(token)
+}
+
+func (a *UnixAdapter) freeFunc() func(uintptr) {
+	if a.library == nil {
+		return nil
+	}
+	return a.library.platform.freeAdapter
+}
+
+func (a *UnixAdapter) leaveProtected() {
+	if a.depth == 1 && a.pendingReset {
+		a.pendingReset = false
+		a.reset()
+	}
+	a.leaseLeave(false, a.freeFunc(), deleteUnixToken)
 }
 
 func notifyUnixPublication(token uintptr, enabled bool) {
@@ -112,10 +168,18 @@ func notifyUnixPublication(token uintptr, enabled bool) {
 	if r.closed.Load() {
 		return
 	}
-	a := r.adapter
 	epoch := r.epoch.Add(1)
-	a.post(func() {
+	if r.post == nil {
+		return
+	}
+	a := r.adapter
+	var deliver func()
+	deliver = func() {
 		if a.registration != r || epoch != r.epoch.Load() {
+			return
+		}
+		if a.leaseBusy() {
+			r.post(deliver)
 			return
 		}
 		a.monitor.remove(r)
@@ -129,7 +193,8 @@ func notifyUnixPublication(token uintptr, enabled bool) {
 			a.monitor.add(r)
 			a.registryChanged(r)
 		}
-	})
+	}
+	r.post(deliver)
 }
 
 // registryChanged runs on the UI thread. Read the latest snapshot even if a
@@ -138,8 +203,10 @@ func (a *UnixAdapter) registryChanged(r *unixRegistration) {
 	if r == nil || a.registration != r || a.nativeEpoch != r.epoch.Load() {
 		return
 	}
-	if a.inNative > 0 || a.building {
-		a.post(func() { a.registryChanged(r) })
+	if a.leaseBusy() {
+		if r.post != nil {
+			r.post(func() { a.registryChanged(r) })
+		}
 		return
 	}
 	listeners, ready := a.monitor.count(r)
@@ -153,91 +220,62 @@ func (a *UnixAdapter) registryChanged(r *unixRegistration) {
 		// a fresh watch only once Rust confirms activation on the bus.
 		a.Close()
 		a.register()
-		handle := a.handle
-		a.enterNative()
-		a.library.platform.updateWindowFocus(handle, a.focused)
-		a.leaveNative()
-		a.publishedFocus = a.focused
-		if a.hasBounds {
-			a.sendWindowBounds()
+		if a.handle == 0 {
+			return
 		}
+		if a.hasBounds {
+			a.pendingBounds = true
+		}
+		func() {
+			a.leaseEnter()
+			defer a.leaveProtected()
+			a.sendFocusSnapshot(a.focused)
+		}()
+		a.flushAtSafepoint()
 	}
 }
 
 func (a *UnixAdapter) setPublication(epoch uint64) {
 	if a.publishing != epoch {
 		a.publishing = epoch
-		a.registration.actions.Store(nil)
+		if a.registration != nil {
+			a.registration.actions.Store(nil)
+		}
 		a.reset()
 		a.changed()
 	}
 }
 
 func (a *UnixAdapter) reset() {
-	a.root, a.dirty, a.announceOnly = nil, false, false
+	a.root, a.dirty, a.pendingUpdate = nil, false, false
 	// A numeric ID from an older publication must never address a different
 	// element, even if an AT-SPI client queues an action during reactivation.
 	a.mapper = mapper{next: a.mapper.next}
 }
 
+// Close releases the native adapter and invalidates its callback token while
+// retaining post, observeListeners, and library for deferred unwind cleanup.
 func (a *UnixAdapter) Close() {
 	if a.handle == 0 {
 		return
 	}
-	r := a.registration
-	if r != nil {
+	var token uintptr
+	if r := a.registration; r != nil {
 		r.closed.Store(true)
-		if a.inNative > 0 {
-			a.pendingDeleteToken = r.token
-		}
 		a.monitor.remove(r)
+		token = r.token
 	}
-	handle := a.handle
-	freeFn := a.library.platform.freeAdapter
-	a.registration, a.handle, a.publishing = nil, 0, 0
-	a.nativeEpoch, a.activeEpoch = 0, 0
-	a.stagedUpdate = nil
-	a.pendingBounds = false
-	if a.building {
+	a.registration = nil
+	a.publishing, a.nativeEpoch, a.activeEpoch = 0, 0, 0
+	a.pendingUpdate, a.pendingBounds = false, false
+	a.tx = unixStagedTx{}
+	if a.leaseBusy() {
 		a.root, a.dirty = nil, false
 		a.pendingReset = true
 	} else {
 		a.reset()
 	}
-	if freeFn != nil {
-		if a.inNative > 0 {
-			a.pendingFree = handle
-		} else {
-			freeFn(handle)
-		}
-	}
-	if r != nil && a.inNative == 0 {
-		unixAdapterTokens.Delete(r.token)
-	}
-}
-
-func (a *UnixAdapter) enterNative() {
-	a.inNative++
-}
-
-func (a *UnixAdapter) leaveNative() {
-	a.inNative--
-	if a.inNative == 0 {
-		if a.pendingFree != 0 {
-			handle := a.pendingFree
-			a.pendingFree = 0
-			if a.library != nil && a.library.platform.freeAdapter != nil {
-				a.library.platform.freeAdapter(handle)
-			}
-		}
-		if a.pendingDeleteToken != 0 {
-			unixAdapterTokens.Delete(a.pendingDeleteToken)
-			a.pendingDeleteToken = 0
-		}
-		if a.handle != 0 && a.pendingBounds && !a.building {
-			a.sendWindowBounds()
-		}
-	}
+	a.leaseClose(token, false, a.freeFunc(), deleteUnixToken)
 }
 
 func (a *UnixAdapter) Publishes() bool {
@@ -251,6 +289,9 @@ func (a *UnixAdapter) currentPublication() bool {
 func (a *UnixAdapter) SetRoot(root *platform.AXNode) {
 	if a.Publishes() {
 		a.root, a.dirty = root, true
+		if root == nil {
+			a.pendingUpdate = false
+		}
 	}
 }
 
@@ -259,27 +300,12 @@ func (a *UnixAdapter) SetWindowBounds(outer, inner image.Rectangle) {
 		return
 	}
 	a.outer, a.inner, a.hasBounds = outer, inner, true
-	a.sendWindowBounds()
-}
-
-func (a *UnixAdapter) sendWindowBounds() {
 	if a.handle == 0 {
 		a.pendingBounds = false
 		return
 	}
-	if a.inNative > 0 || a.building {
-		a.pendingBounds = true
-		return
-	}
-	a.pendingBounds = false
-	convert := func(r image.Rectangle) rect {
-		return rect{float64(r.Min.X), float64(r.Min.Y), float64(r.Max.X), float64(r.Max.Y)}
-	}
-	handle := a.handle
-	fn := a.library.platform.setWindowBounds
-	a.enterNative()
-	fn(handle, convert(a.outer), convert(a.inner))
-	a.leaveNative()
+	a.pendingBounds = true
+	a.flushAtSafepoint()
 }
 
 func (a *UnixAdapter) SetFocused(focused bool) {
@@ -287,18 +313,8 @@ func (a *UnixAdapter) SetFocused(focused bool) {
 	// A static window may never produce another frame. Only defer focus
 	// acquisition when the native tree is missing or about to change.
 	if !focused || a.currentPublication() && a.root != nil && !a.dirty {
-		a.syncFocus()
+		a.flushAtSafepoint()
 	}
-}
-
-func (a *UnixAdapter) syncFocus() {
-	if a.focused == a.publishedFocus || a.handle == 0 || a.inNative > 0 || a.building {
-		return
-	}
-	a.publishedFocus = a.focused
-	a.enterNative()
-	a.library.platform.updateWindowFocus(a.handle, a.focused)
-	a.leaveNative()
 }
 
 // Announce updates the adapter's internal live-region status slot without
@@ -310,7 +326,7 @@ func (a *UnixAdapter) Announce(message string, assertive bool) {
 		return
 	}
 	a.mapper.enqueueAnnouncement(message, assertive)
-	a.flushAnnouncements()
+	a.flushAtSafepoint()
 }
 
 // ClearAnnouncements discards any pending announcement steps.
@@ -318,88 +334,164 @@ func (a *UnixAdapter) ClearAnnouncements() {
 	a.mapper.clearAnnouncements()
 }
 
-func (a *UnixAdapter) flushAnnouncements() {
-	for a.currentPublication() && a.root != nil && a.inNative == 0 && !a.building && a.mapper.hasPendingAnnouncement() {
-		before := len(a.mapper.announce.queue)
-		if !a.dirty && a.mapper.canUpdateAnnounceOnly() {
-			handle := a.handle
-			token := a.registration.token
-			fn := a.library.platform.updateIfActive
-			factoryCB := a.library.platform.callbacks.factory
-			func() {
-				a.announceOnly = true
-				a.enterNative()
-				defer func() {
-					a.announceOnly = false
-					a.leaveNative()
-				}()
-				fn(handle, factoryCB, token)
-			}()
-		} else {
-			prepared, ok := a.prepareUnixUpdate()
-			if !ok || !a.currentPublication() {
-				break
-			}
-			a.stagedUpdate = &prepared
-			handle := a.handle
-			token := a.registration.token
-			fn := a.library.platform.updateIfActive
-			factoryCB := a.library.platform.callbacks.factory
-			func() {
-				a.enterNative()
-				defer a.leaveNative()
-				fn(handle, factoryCB, token)
-			}()
-			if a.stagedUpdate != nil {
-				// Native updateIfActive skipped factory (async deactivation race):
-				// discard the unconsumed delta and reset the unpublished mapper state
-				// while preserving queued announcements so recovery emits a complete tree.
-				a.stagedUpdate = nil
-				a.mapper.resetUnpublishedTree()
-				a.dirty = true
-				break
-			}
-		}
-		if len(a.mapper.announce.queue) >= before {
-			break
-		}
+// Update is called after the frame handler returns. Tree construction (including
+// TextLines queries) completes before entering updateIfActive so a reentrant
+// Close inside TextLines never enters the native adapter mid-update.
+func (a *UnixAdapter) Update() {
+	if a.currentPublication() && a.root != nil {
+		a.pendingUpdate = true
+	}
+	a.flushAtSafepoint()
+}
+
+// flushAtSafepoint drains staged transitions under a single native lease.
+// The per-call budget bounds work per UI turn; when more work remains,
+// it schedules a follow-up turn after releasing the lease (supporting both
+// synchronous and asynchronous post callbacks). Eventual convergence after
+// concurrent epoch advances relies on a non-nil UI-thread post callback.
+func (a *UnixAdapter) flushAtSafepoint() {
+	if a.leaseBusy() {
+		return
+	}
+	needMore := a.runSafepointProtected()
+	if needMore && a.handle != 0 && a.post != nil {
+		a.post(a.flushAtSafepoint)
 	}
 }
 
-// Update is called after the frame handler returns. Tree construction (including
-// TextLines queries) completes on Go's side before entering the native adapter
-// update so a reentrant Close inside TextLines never borrows or frees the native
-// adapter mid-update.
-func (a *UnixAdapter) Update() {
-	if !a.currentPublication() || a.root == nil || a.inNative > 0 || a.building {
-		return
-	}
-	if a.dirty || a.mapper.editor.field != 0 || len(a.mapper.textFields) != 0 {
-		prepared, ok := a.prepareUnixUpdate()
-		if !ok || !a.currentPublication() {
-			return
+func (a *UnixAdapter) runSafepointProtected() bool {
+	a.leaseEnter()
+	defer a.leaveProtected()
+	budget := max(16, len(a.mapper.announce.queue)+16)
+	nativeRejected := false
+	for range budget {
+		act := a.planSafepointAction(nativeRejected)
+		if act == safepointDone {
+			a.pendingUpdate = false
+			return false
 		}
-		a.stagedUpdate = &prepared
-		handle := a.handle
-		token := a.registration.token
-		fn := a.library.platform.updateIfActive
-		factoryCB := a.library.platform.callbacks.factory
-		func() {
-			a.enterNative()
-			defer a.leaveNative()
-			fn(handle, factoryCB, token)
-		}()
-		if a.stagedUpdate != nil {
-			a.stagedUpdate = nil
+		if a.executeSafepointAction(act) {
+			nativeRejected = true
+		}
+	}
+	return a.handle != 0 && a.planSafepointAction(nativeRejected) != safepointDone
+}
+
+func (a *UnixAdapter) planSafepointAction(nativeRejected bool) safepointAction {
+	if a.pendingReset {
+		return safepointReset
+	}
+	if a.handle == 0 {
+		return safepointDone
+	}
+	if a.pendingBounds {
+		return safepointBounds
+	}
+	if !a.focused && a.publishedFocus {
+		return safepointBlur
+	}
+	if !nativeRejected && a.currentPublication() && a.root != nil {
+		if a.pendingUpdate {
+			return safepointTreeUpdate
+		}
+		if a.mapper.hasPendingAnnouncement() {
+			if !a.dirty && a.mapper.canUpdateAnnounceOnly() {
+				return safepointAnnounceSlot
+			}
+			return safepointAnnounceWithTree
+		}
+		if a.focused && !a.publishedFocus && !a.dirty {
+			return safepointFocus
+		}
+	}
+	return safepointDone
+}
+
+func (a *UnixAdapter) executeSafepointAction(act safepointAction) bool {
+	switch act {
+	case safepointReset:
+		a.pendingReset = false
+		a.reset()
+	case safepointBounds:
+		a.sendBoundsSnapshot()
+	case safepointBlur:
+		a.sendFocusSnapshot(false)
+	case safepointFocus:
+		a.sendFocusSnapshot(true)
+	case safepointTreeUpdate:
+		a.pendingUpdate = false
+		if !a.dirty && a.mapper.editor.field == 0 && len(a.mapper.textFields) == 0 {
+			return false
+		}
+		return a.runUnixTreeUpdate()
+	case safepointAnnounceSlot:
+		return a.runUnixSlotUpdate()
+	case safepointAnnounceWithTree:
+		return a.runUnixTreeUpdate()
+	}
+	return false
+}
+
+func (a *UnixAdapter) sendBoundsSnapshot() {
+	a.pendingBounds = false
+	outer, inner := a.outer, a.inner
+	handle := a.handle
+	fn := a.library.platform.setWindowBounds
+	convert := func(r image.Rectangle) rect {
+		return rect{float64(r.Min.X), float64(r.Min.Y), float64(r.Max.X), float64(r.Max.Y)}
+	}
+	fn(handle, convert(outer), convert(inner))
+}
+
+func (a *UnixAdapter) sendFocusSnapshot(focused bool) {
+	a.publishedFocus = focused
+	handle := a.handle
+	a.library.platform.updateWindowFocus(handle, focused)
+}
+
+func (a *UnixAdapter) updateAborted() bool {
+	return a.pendingReset || !a.currentPublication() || a.handle == 0
+}
+
+func (a *UnixAdapter) runUnixTreeUpdate() bool {
+	prepared, ok := a.prepareUnixUpdate()
+	if !ok {
+		return false
+	}
+	a.tx = unixStagedTx{
+		state:         unixTxPending,
+		expectedEpoch: a.registration.epoch.Load(),
+		update:        prepared,
+		scale:         a.scale,
+	}
+	return a.invokeUnixUpdate()
+}
+
+func (a *UnixAdapter) runUnixSlotUpdate() bool {
+	a.tx = unixStagedTx{
+		state:         unixTxPending,
+		slotOnly:      true,
+		expectedEpoch: a.registration.epoch.Load(),
+		scale:         a.scale,
+	}
+	return a.invokeUnixUpdate()
+}
+
+func (a *UnixAdapter) invokeUnixUpdate() bool {
+	handle := a.handle
+	token := a.registration.token
+	fn := a.library.platform.updateIfActive
+	factoryCB := a.library.platform.callbacks.factory
+	defer func() {
+		st, slotOnly := a.tx.state, a.tx.slotOnly
+		a.tx = unixStagedTx{}
+		if st != unixTxCommitted && !slotOnly && !a.pendingReset && a.handle != 0 {
 			a.mapper.resetUnpublishedTree()
 			a.dirty = true
-			return
 		}
-	}
-	a.flushAnnouncements()
-	if a.currentPublication() {
-		a.syncFocus()
-	}
+	}()
+	fn(handle, factoryCB, token)
+	return a.tx.state != unixTxCommitted
 }
 
 type unixTextGuard struct {
@@ -430,9 +522,9 @@ func (g unixTextGuard) UnfocusedTextLines(id string, previous platform.Unfocused
 	return tx, ok
 }
 
-func (a *UnixAdapter) prepareUnixUpdate() (stagedTreeUpdate, bool) {
+func (a *UnixAdapter) prepareUnixUpdate() (treeUpdate, bool) {
 	if !a.currentPublication() || a.root == nil {
-		return stagedTreeUpdate{}, false
+		return treeUpdate{}, false
 	}
 	focused, hasFocused := a.handler.(platform.TextLinesHandler)
 	unfocused, hasUnfocused := a.handler.(platform.UnfocusedTextLinesHandler)
@@ -446,21 +538,23 @@ func (a *UnixAdapter) prepareUnixUpdate() (stagedTreeUpdate, bool) {
 		uHandler = guard
 	}
 	a.dirty = false
-	a.building = true
-	update := a.mapper.updateUnixWithAnnounce(a.root, fHandler, uHandler, false)
-	a.building = false
-	if a.pendingReset || !a.currentPublication() {
-		a.pendingReset = false
-		a.reset()
-		if a.handle != 0 && a.pendingBounds && a.inNative == 0 {
-			a.sendWindowBounds()
+	inPrep := true
+	defer func() {
+		if !inPrep {
+			return
 		}
-		return stagedTreeUpdate{}, false
+		a.tx = unixStagedTx{}
+		if !a.pendingReset && a.handle != 0 {
+			a.mapper.resetUnpublishedTree()
+			a.dirty = true
+		}
+	}()
+	update := a.mapper.updateUnixWithAnnounce(a.root, fHandler, uHandler, false)
+	inPrep = false
+	if a.updateAborted() {
+		return treeUpdate{}, false
 	}
-	if a.handle != 0 && a.pendingBounds && a.inNative == 0 {
-		a.sendWindowBounds()
-	}
-	return stagedTreeUpdate{update: update, scale: a.scale}, true
+	return update, true
 }
 
 func buildUnixUpdate(token uintptr) uintptr {
@@ -470,52 +564,59 @@ func buildUnixUpdate(token uintptr) uintptr {
 	}
 	r := entry.(*unixRegistration)
 	a := r.adapter
-	a.activeEpoch = r.epoch.Load()
-	if a.stagedUpdate != nil {
-		u := *a.stagedUpdate
-		a.stagedUpdate = nil
-		if !a.currentPublication() {
+	if a == nil || a.tx.state != unixTxPending {
+		if a != nil && a.library != nil {
 			return a.library.common.minimalUpdate()
 		}
-		if u.update.root == 0 {
-			a.mapper.applyAnnounceSlot(&u.update)
-		}
-		a.mapper.publishActions(&r.actions)
-		return a.library.common.makeUpdate(u.update, u.scale)
+		return 0
 	}
-	if !a.currentPublication() {
-		// Rust may have entered Pending after Update checked the epoch. Its
-		// factory must return an owned update even when the staged tree expired.
+	if !a.currentPublication() || r.epoch.Load() != a.tx.expectedEpoch {
+		a.tx.state = unixTxRejected
 		return a.library.common.minimalUpdate()
 	}
-	if a.announceOnly && !a.dirty && a.mapper.canUpdateAnnounceOnly() {
-		return a.library.common.makeUpdate(a.mapper.slotOnlyUpdate(), a.scale)
+	var preview treeUpdate
+	var plan announcePlan
+	switch {
+	case a.tx.slotOnly:
+		preview, plan = a.mapper.previewSlotOnlyUpdate()
+	case a.tx.update.root == 0:
+		preview, plan = a.mapper.peekAnnounceSlot(a.tx.update)
+	default:
+		preview = a.tx.update
 	}
-	prepared, ok := a.prepareUnixUpdate()
-	if !ok {
-		return a.library.common.minimalUpdate()
+	snap := a.mapper.buildActionSnapshot(r.actions.Load())
+	out := a.library.common.makeUpdate(preview, a.tx.scale)
+	if out == 0 {
+		a.tx.state = unixTxRejected
+		return 0
 	}
-	if prepared.update.root == 0 {
-		a.mapper.applyAnnounceSlot(&prepared.update)
+	a.mapper.commitAnnounceSlot(plan)
+	if snap != nil {
+		r.actions.Store(snap)
 	}
-	a.mapper.publishActions(&r.actions)
-	return a.library.common.makeUpdate(prepared.update, prepared.scale)
+	a.activeEpoch = a.tx.expectedEpoch
+	a.tx.state = unixTxCommitted
+	return out
 }
 
 func dispatchUnixAction(l *Library, request *nativeActionRequest, token uintptr) {
 	entry, live := unixAdapterTokens.Load(token)
 	if !live {
-		l.common.actionRequestFree(request)
+		if l != nil && l.common.actionRequestFree != nil {
+			l.common.actionRequestFree(request)
+		}
 		return
 	}
 	r := entry.(*unixRegistration)
 	epoch := r.epoch.Load()
 	snapshot := r.actions.Load()
 	req, ok := request.copy()
-	l.common.actionRequestFree(request)
-	if ok && snapshot != nil && !r.closed.Load() {
+	if l != nil && l.common.actionRequestFree != nil {
+		l.common.actionRequestFree(request)
+	}
+	if ok && snapshot != nil && !r.closed.Load() && r.post != nil {
 		req.snapshot = snapshot
-		r.adapter.post(func() { r.adapter.perform(r, epoch, req) })
+		r.post(func() { r.adapter.perform(r, epoch, req) })
 	}
 }
 
@@ -524,25 +625,8 @@ func (a *UnixAdapter) perform(registration *unixRegistration, epoch uint64, requ
 		return
 	}
 	op, ok := a.mapper.action(request)
-	if !ok || !a.mapper.liveAction(op, a.root, a.handler) {
+	if !ok {
 		return
 	}
-	switch op.name {
-	case "set_value":
-		if h, ok := a.handler.(platform.AXValueHandler); ok {
-			h.AXSetValue(op.id, op.value)
-		}
-	case "select_text", "replace_text":
-		state, ok := a.handler.TextState()
-		if !ok || state.MarkStart >= 0 {
-			return
-		}
-		if op.name == "replace_text" {
-			a.handler.ReplaceText(state.SelStart, state.SelEnd, op.value)
-		} else if state.Text == op.text {
-			a.handler.SelectText(op.anchor, op.caret)
-		}
-	default:
-		a.handler.AXAction(op.id, op.name)
-	}
+	performOperation(a.handler, &a.mapper, a.root, op)
 }

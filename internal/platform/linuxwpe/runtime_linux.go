@@ -152,6 +152,7 @@ type Runtime struct {
 	gFree                 func(mem uintptr)
 	gStrdup               func(s string) uintptr
 	gListAppend           func(list, data uintptr) uintptr
+	gListFree             func(list uintptr)
 	gVariantRef           func(v uintptr) uintptr
 	gVariantUnref         func(v uintptr)
 	gVariantGetTypeString func(v uintptr) uintptr
@@ -242,6 +243,7 @@ type Runtime struct {
 	webkitIMContextGetType                func() uintptr
 	webkitIMContextGetInputPurpose        func(imCtx uintptr) uint32
 	webkitIMUnderlineNew                  func(start, end uint32) uintptr
+	webkitIMUnderlineFree                 func(ul uintptr)
 	webkitOptionMenuGetNItems             func(menu uintptr) uint32
 	webkitOptionMenuGetItem               func(menu uintptr, index uint32) uintptr
 	webkitOptionMenuActivateItem          func(menu uintptr, index uint32)
@@ -557,6 +559,7 @@ func (r *Runtime) symbolBindings() []symBinding {
 	bindSym(&r.gFree, r.libGLib, "g_free")
 	bindSym(&r.gStrdup, r.libGLib, "g_strdup")
 	bindSym(&r.gListAppend, r.libGLib, "g_list_append")
+	bindSym(&r.gListFree, r.libGLib, "g_list_free")
 	bindSym(&r.gVariantRef, r.libGLib, "g_variant_ref")
 	bindSym(&r.gVariantUnref, r.libGLib, "g_variant_unref")
 	bindSym(&r.gVariantGetTypeString, r.libGLib, "g_variant_get_type_string")
@@ -647,6 +650,7 @@ func (r *Runtime) symbolBindings() []symBinding {
 	bindSym(&r.webkitIMContextGetType, r.libWPE, "webkit_input_method_context_get_type")
 	bindSym(&r.webkitIMContextGetInputPurpose, r.libWPE, "webkit_input_method_context_get_input_purpose")
 	bindSym(&r.webkitIMUnderlineNew, r.libWPE, "webkit_input_method_underline_new")
+	bindSym(&r.webkitIMUnderlineFree, r.libWPE, "webkit_input_method_underline_free")
 	bindSym(&r.webkitOptionMenuGetNItems, r.libWPE, "webkit_option_menu_get_n_items")
 	bindSym(&r.webkitOptionMenuGetItem, r.libWPE, "webkit_option_menu_get_item")
 	bindSym(&r.webkitOptionMenuActivateItem, r.libWPE, "webkit_option_menu_activate_item")
@@ -1048,6 +1052,7 @@ type cbRegistry struct {
 	contextMenuHandlers  map[uintptr]func(wv, menu, hit uintptr) bool
 	terminatedHandlers   map[uintptr]func(wv uintptr, reason uint32)
 	cursorHandlers       map[uintptr]func(name string)
+	cursorLeases         map[uintptr]*nativeDispatchLease
 }
 
 var callbacks = cbRegistry{
@@ -1066,6 +1071,7 @@ var callbacks = cbRegistry{
 	contextMenuHandlers:  make(map[uintptr]func(wv, menu, hit uintptr) bool),
 	terminatedHandlers:   make(map[uintptr]func(wv uintptr, reason uint32)),
 	cursorHandlers:       make(map[uintptr]func(name string)),
+	cursorLeases:         make(map[uintptr]*nativeDispatchLease),
 }
 
 func (c *cbRegistry) ensureInit() {
@@ -1235,7 +1241,12 @@ func (c *cbRegistry) ensureInit() {
 				c.mu.Lock()
 				prev := c.prevCursorVFunc
 				fn := c.cursorHandlers[view]
+				lease := c.cursorLeases[view]
 				c.mu.Unlock()
+				if lease != nil {
+					lease.enter()
+					defer lease.leave()
+				}
 				if prev != 0 {
 					purego.SyscallN(prev, view, namePtr)
 				}

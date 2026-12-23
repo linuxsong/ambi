@@ -956,7 +956,7 @@ func TestDefensiveNilAndTypeBoundsGuards(t *testing.T) {
 		wpeBufferSHMGetFormat:  func(uintptr) uint32 { return bufSHMFmt },
 		wpeBufferDMABufGetType: func() uintptr { return bufDMAType },
 	}
-	hBounds := &webViewHost{rt: boundsRT, toplevel: 0xabc, scale: 1}
+	hBounds := &webViewHost{rt: boundsRT, toplevel: 0xabc, scale: 1, visible: true}
 	hBounds.applyScale(float32(math.NaN()))
 	hBounds.applyScale(float32(math.Inf(1)))
 	hBounds.applyScale(float32(math.Inf(-1)))
@@ -1097,10 +1097,11 @@ func TestOnBufferRenderedTightRowsAndPixelFormats(t *testing.T) {
 		},
 	})
 	h := &webViewHost{
-		wh:   wh,
-		mgr:  mgr,
-		rt:   rt,
-		spec: platform.HostSpec{ID: "web", Kind: platform.HostWebView},
+		wh:      wh,
+		mgr:     mgr,
+		rt:      rt,
+		spec:    platform.HostSpec{ID: "web", Kind: platform.HostWebView},
+		visible: true,
 	}
 
 	checkRGBA := func(t *testing.T, img *image.RGBA, x, y int, r, g, b, a uint8) {

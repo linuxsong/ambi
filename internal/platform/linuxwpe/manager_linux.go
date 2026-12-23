@@ -39,6 +39,8 @@ type Manager struct {
 	identity      *platform.AppIdentity
 	session       uintptr // shared persistent WebKitNetworkSession, owned
 	glibCtx       uintptr
+	leasePtr      *nativeDispatchLease
+	ownLease      nativeDispatchLease
 	bridge        *GLibPpollBridge
 	windows       map[*WindowHosts]struct{}
 	activeViews   int
@@ -70,18 +72,40 @@ func (m *Manager) SetClipboard(cb ClipboardCallbacks) {
 	m.clipboard = cb
 }
 
+func (m *Manager) bindLease(glibCtx uintptr) {
+	if glibCtx == 0 {
+		m.leasePtr = &m.ownLease
+		return
+	}
+	m.leasePtr = sharedDispatchLease(glibCtx)
+}
+
+func (m *Manager) lease() *nativeDispatchLease {
+	if m == nil {
+		return nil
+	}
+	if m.leasePtr != nil {
+		return m.leasePtr
+	}
+	return &m.ownLease
+}
+
 // NewTestManager constructs an active Manager backed by a fake GLibPollOps
 // so Wayland and X11 event-loop tests can exercise PrepareAndPoll and
 // CheckAndDispatch deterministically without loading libWPEWebKit.
+// It binds an isolated ownLease so mock ctx=1 instances never alias each other
+// or production shared dispatch leases.
 func NewTestManager(post func(func()), ops GLibPollOps) *Manager {
-	return &Manager{
+	m := &Manager{
 		post:        post,
 		probed:      true,
 		available:   true,
-		bridge:      NewGLibPpollBridge(ops, 1),
 		windows:     make(map[*WindowHosts]struct{}),
 		activeViews: 1,
 	}
+	m.leasePtr = &m.ownLease
+	m.bridge = newGLibPpollBridgeWithLease(ops, 1, &m.ownLease)
+	return m
 }
 
 // Available probes WPEPlatform 2.54.3+ lazily and reports whether composited
@@ -133,15 +157,47 @@ func (m *Manager) ensureInit() error {
 		m.initErr = err
 		return err
 	}
+	if m.closed {
+		m.initErr = platform.ErrUnsupported
+		return platform.ErrUnsupported
+	}
+
+	var glibCtx uintptr
+	if rt.gMainContextDefault != nil {
+		glibCtx = rt.gMainContextDefault()
+	}
+	m.bindLease(glibCtx)
+	lease := m.lease()
+	lease.enter()
+	defer lease.leave()
+
+	return m.initLocked(rt, glibCtx)
+}
+
+func (m *Manager) initLocked(rt *Runtime, glibCtx uintptr) error {
+	if m.closed {
+		m.initErr = platform.ErrUnsupported
+		return platform.ErrUnsupported
+	}
+	unref := func(obj uintptr) {
+		if obj != 0 && rt.gObjectUnref != nil {
+			rt.gObjectUnref(obj)
+		}
+	}
 
 	disp := rt.wpeDisplayHeadlessNew()
 	if disp == 0 {
 		m.initErr = fmt.Errorf("linuxwpe: wpe_display_headless_new failed: %w", platform.ErrUnavailable)
 		return m.initErr
 	}
+	if m.closed {
+		unref(disp)
+		m.initErr = platform.ErrUnsupported
+		return platform.ErrUnsupported
+	}
 	var gerr *GError
 	if rt.wpeDisplayConnect(disp, &gerr) == 0 {
-		rt.gObjectUnref(disp)
+		unref(disp)
 		if gerr != nil {
 			m.initErr = fmt.Errorf("linuxwpe: wpe_display_connect: %w", rt.takeGError(gerr))
 		} else {
@@ -150,24 +206,50 @@ func (m *Manager) ensureInit() error {
 		slog.Warn("linuxwpe: headless display connect failed", "err", m.initErr)
 		return m.initErr
 	}
+	if m.closed {
+		if gerr != nil {
+			_ = rt.takeGError(gerr)
+		}
+		unref(disp)
+		m.initErr = platform.ErrUnsupported
+		return platform.ErrUnsupported
+	}
 
 	webCtx := rt.webkitWebContextNew()
 	if webCtx == 0 {
-		rt.gObjectUnref(disp)
+		unref(disp)
 		m.initErr = fmt.Errorf("linuxwpe: webkit_web_context_new failed: %w", platform.ErrUnavailable)
 		return m.initErr
 	}
+	if m.closed {
+		unref(webCtx)
+		unref(disp)
+		m.initErr = platform.ErrUnsupported
+		return platform.ErrUnsupported
+	}
 
-	glibCtx := rt.gMainContextDefault()
 	callbacks.ensureInit()
 	rt.installCursorHook()
+	if m.closed {
+		unref(webCtx)
+		unref(disp)
+		m.initErr = platform.ErrUnsupported
+		return platform.ErrUnsupported
+	}
 
 	m.rt = rt
 	m.display = disp
 	m.webCtx = webCtx
 	m.glibCtx = glibCtx
-	m.bridge = NewGLibPpollBridge(rt, glibCtx)
+	m.bridge = newGLibPpollBridgeWithLease(rt, glibCtx, m.lease())
 	m.attachClipboard()
+	if m.closed {
+		// Ownership of display/webCtx/bridge transferred to Close()'s deferred cleanup.
+		m.detachClipboard()
+		m.available = false
+		m.initErr = platform.ErrUnsupported
+		return platform.ErrUnsupported
+	}
 	m.available = true
 	return nil
 }
@@ -175,7 +257,7 @@ func (m *Manager) ensureInit() error {
 // PrepareAndPoll runs phase 1 of the unified GLib + baseFDs unix.Ppoll wait.
 // Callers must invoke CheckAndDispatch after releasing any display read locks.
 func (m *Manager) PrepareAndPoll(baseFDs []unix.PollFd, maxWait time.Duration) (int, error) {
-	if m == nil || m.bridge == nil {
+	if m == nil || m.closed || m.bridge == nil {
 		return 0, platform.ErrUnsupported
 	}
 	return m.bridge.PrepareAndPoll(baseFDs, maxWait)
@@ -183,7 +265,7 @@ func (m *Manager) PrepareAndPoll(baseFDs []unix.PollFd, maxWait time.Duration) (
 
 // CheckAndDispatch runs phase 2 of the unified GLib poll cycle.
 func (m *Manager) CheckAndDispatch() {
-	if m != nil && m.bridge != nil {
+	if m != nil && !m.closed && m.bridge != nil {
 		m.bridge.CheckAndDispatch()
 	}
 }
@@ -210,10 +292,17 @@ func (m *Manager) persistentSession() (uintptr, error) {
 		if err != nil {
 			return 0, err
 		}
-		m.session = m.rt.webkitNetworkSessionNew(data, cache)
-		if m.session == 0 {
+		session := m.rt.webkitNetworkSessionNew(data, cache)
+		if session == 0 {
 			return 0, fmt.Errorf("linuxwpe: WebKitNetworkSession unavailable: %w", platform.ErrUnavailable)
 		}
+		if m.closed {
+			if m.rt.gObjectUnref != nil {
+				m.rt.gObjectUnref(session)
+			}
+			return 0, platform.ErrUnsupported
+		}
+		m.session = session
 	}
 	return m.session, nil
 }
@@ -238,6 +327,13 @@ func (m *Manager) ClearWebsiteData(done func(error)) {
 		postDone(err)
 		return
 	}
+	if m.closed {
+		postDone(platform.ErrUnsupported)
+		return
+	}
+	lease := m.lease()
+	lease.enter()
+	defer lease.leave()
 
 	rt := m.rt
 	if rt == nil || rt.webkitNetworkSessionGetDataManager == nil || rt.webkitWebsiteDataManagerClear == nil {
@@ -249,7 +345,15 @@ func (m *Manager) ClearWebsiteData(done func(error)) {
 		postDone(err)
 		return
 	}
+	if m.closed {
+		postDone(platform.ErrUnsupported)
+		return
+	}
 	dataMgr := rt.webkitNetworkSessionGetDataManager(session)
+	if m.closed {
+		postDone(platform.ErrUnsupported)
+		return
+	}
 	if dataMgr == 0 {
 		postDone(fmt.Errorf("linuxwpe: WebKitWebsiteDataManager unavailable: %w", platform.ErrUnavailable))
 		return
@@ -258,6 +362,13 @@ func (m *Manager) ClearWebsiteData(done func(error)) {
 	var cancel uintptr
 	if rt.gCancellableNew != nil {
 		cancel = rt.gCancellableNew()
+	}
+	if m.closed {
+		if cancel != 0 && rt.gObjectUnref != nil {
+			rt.gObjectUnref(cancel)
+		}
+		postDone(platform.ErrUnsupported)
+		return
 	}
 	callbacks.ensureInit()
 	m.pendingOps++
@@ -268,6 +379,9 @@ func (m *Manager) ClearWebsiteData(done func(error)) {
 	}
 	m.pendingClears[id] = pendingClearOp{cancel: cancel, done: done}
 	callbacks.clearAsyncHandlers[id] = func(mgr, res uintptr) {
+		cbLease := m.lease()
+		cbLease.enter()
+		defer cbLease.leave()
 		op, ok := m.pendingClears[id]
 		if !ok {
 			return
@@ -280,6 +394,10 @@ func (m *Manager) ClearWebsiteData(done func(error)) {
 			rt.gObjectUnref(op.cancel)
 		}
 		if m.closed {
+			if op.done != nil {
+				cancelErr := fmt.Errorf("linuxwpe: ClearWebsiteData canceled on close: %w", platform.ErrCanceled)
+				cbLease.runOrDefer(func() { op.done(cancelErr) })
+			}
 			return
 		}
 		var gerr *GError
@@ -296,89 +414,143 @@ func (m *Manager) ClearWebsiteData(done func(error)) {
 				err = rt.takeGError(gerr)
 			}
 		}
+		if m.closed {
+			if op.done != nil {
+				cancelErr := fmt.Errorf("linuxwpe: ClearWebsiteData canceled on close: %w", platform.ErrCanceled)
+				cbLease.runOrDefer(func() { op.done(cancelErr) })
+			}
+			return
+		}
 		postDone(err)
 	}
 	callbacks.mu.Unlock()
 
 	rt.webkitWebsiteDataManagerClear(dataMgr, webkitWebsiteDataAll, 0, cancel, callbacks.trampClearAsync, id)
 	// Kick the loop once in case the caller is not already inside a GLib poll.
-	if m.post != nil {
+	if !m.closed && m.post != nil {
 		m.post(func() {})
+	}
+}
+
+func (m *Manager) cancelPendingClearsLocked(rt *Runtime, hasPanic *bool, firstPanic *any) []pendingClearOp {
+	if len(m.pendingClears) == 0 {
+		m.pendingOps = 0
+		return nil
+	}
+	ids := make([]uintptr, 0, len(m.pendingClears))
+	for id := range m.pendingClears {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	callbacks.mu.Lock()
+	for _, id := range ids {
+		delete(callbacks.clearAsyncHandlers, id)
+	}
+	callbacks.mu.Unlock()
+
+	var canceledClears []pendingClearOp
+	for _, id := range ids {
+		op := m.pendingClears[id]
+		delete(m.pendingClears, id)
+		if op.cancel != 0 && rt != nil {
+			if rt.gCancellableCancel != nil {
+				runProtected(hasPanic, firstPanic, func() { rt.gCancellableCancel(op.cancel) })
+			}
+			if rt.gObjectUnref != nil {
+				runProtected(hasPanic, firstPanic, func() { rt.gObjectUnref(op.cancel) })
+			}
+		}
+		if op.done != nil {
+			canceledClears = append(canceledClears, op)
+		}
+	}
+	m.pendingClears = nil
+	m.pendingOps = 0
+	return canceledClears
+}
+
+func finishManagerClose(
+	rt *Runtime,
+	snapSession, snapWebCtx, snapDisplay uintptr,
+	snapBridge *GLibPpollBridge,
+	canceledClears []pendingClearOp,
+) {
+	var hasPanic bool
+	var firstPanic any
+	if rt != nil && rt.gObjectUnref != nil {
+		if snapSession != 0 {
+			runProtected(&hasPanic, &firstPanic, func() { rt.gObjectUnref(snapSession) })
+		}
+		if snapWebCtx != 0 {
+			runProtected(&hasPanic, &firstPanic, func() { rt.gObjectUnref(snapWebCtx) })
+		}
+		if snapDisplay != 0 {
+			runProtected(&hasPanic, &firstPanic, func() { rt.gObjectUnref(snapDisplay) })
+		}
+	}
+	// Pump one non-blocking GLib turn so pending unref cleanup runs promptly.
+	if rt != nil && snapBridge != nil {
+		runProtected(&hasPanic, &firstPanic, func() { _, _ = snapBridge.Iterate(nil, 0) })
+	}
+	if len(canceledClears) > 0 {
+		cancelErr := fmt.Errorf("linuxwpe: ClearWebsiteData canceled on close: %w", platform.ErrCanceled)
+		for _, op := range canceledClears {
+			runProtected(&hasPanic, &firstPanic, func() { op.done(cancelErr) })
+		}
+	}
+	if hasPanic {
+		panic(firstPanic)
 	}
 }
 
 // Close destroys all remaining window hosts, cancels and releases any in-flight
 // ClearWebsiteData async handles and callbacks, and unrefs the dedicated
 // WebKitWebContext and WPEDisplayHeadless so WPEWebProcess instances exit.
+// Native teardown is queued behind any active shared GMainContext dispatch lease.
 func (m *Manager) Close() {
 	if m == nil || m.closed {
 		return
 	}
+	lease := m.lease()
+	lease.enter()
+	var hasPanic bool
+	var firstPanic any
+	defer func() {
+		runProtected(&hasPanic, &firstPanic, lease.leave)
+		if hasPanic {
+			panic(firstPanic)
+		}
+	}()
+
 	m.closed = true
-	for wh := range m.windows {
-		wh.Close()
-	}
-	m.windows = nil
-
-	m.detachClipboard()
-
-	var canceledClears []pendingClearOp
-	if len(m.pendingClears) > 0 {
-		ids := make([]uintptr, 0, len(m.pendingClears))
-		for id := range m.pendingClears {
-			ids = append(ids, id)
-		}
-		slices.Sort(ids)
-		callbacks.mu.Lock()
-		for _, id := range ids {
-			delete(callbacks.clearAsyncHandlers, id)
-		}
-		callbacks.mu.Unlock()
-		for _, id := range ids {
-			op := m.pendingClears[id]
-			delete(m.pendingClears, id)
-			if op.cancel != 0 && m.rt != nil {
-				if m.rt.gCancellableCancel != nil {
-					m.rt.gCancellableCancel(op.cancel)
-				}
-				if m.rt.gObjectUnref != nil {
-					m.rt.gObjectUnref(op.cancel)
-				}
-			}
-			if op.done != nil {
-				canceledClears = append(canceledClears, op)
-			}
-		}
-		m.pendingClears = nil
-	}
-	m.pendingOps = 0
-	if m.rt != nil {
-		if m.rt.gObjectUnref != nil {
-			if m.session != 0 {
-				m.rt.gObjectUnref(m.session)
-			}
-			if m.webCtx != 0 {
-				m.rt.gObjectUnref(m.webCtx)
-			}
-			if m.display != 0 {
-				m.rt.gObjectUnref(m.display)
-			}
-		}
-		m.session = 0
-		m.webCtx = 0
-		m.display = 0
-		// Pump one non-blocking GLib turn so pending unref cleanup runs promptly.
-		if m.bridge != nil {
-			_, _ = m.bridge.Iterate(nil, 0)
-		}
-	}
-	m.available = false
+	snapBridge := m.bridge
 	m.bridge = nil
-
-	cancelErr := fmt.Errorf("linuxwpe: ClearWebsiteData canceled on close: %w", platform.ErrCanceled)
-	for _, op := range canceledClears {
-		op.done(cancelErr)
+	m.available = false
+	if snapBridge != nil {
+		lease.runOrDefer(snapBridge.Release)
 	}
+
+	windows := m.windows
+	m.windows = nil
+	for wh := range windows {
+		runProtected(&hasPanic, &firstPanic, wh.Close)
+	}
+
+	runProtected(&hasPanic, &firstPanic, m.detachClipboard)
+
+	rt := m.rt
+	canceledClears := m.cancelPendingClearsLocked(rt, &hasPanic, &firstPanic)
+
+	snapSession := m.session
+	snapWebCtx := m.webCtx
+	snapDisplay := m.display
+	m.session = 0
+	m.webCtx = 0
+	m.display = 0
+
+	lease.runOrDefer(func() {
+		finishManagerClose(rt, snapSession, snapWebCtx, snapDisplay, snapBridge, canceledClears)
+	})
 }
 
 // WindowCallbacks binds a WindowHosts controller to its owning Wayland or X11 window.
@@ -410,9 +582,11 @@ func (m *Manager) NewWindowHosts(cb WindowCallbacks) *WindowHosts {
 	return wh
 }
 
-// AddTestScaleHost installs a stub webViewHost with zero native handles so
-// platform scale-sync tests can observe SyncScale -> wpeToplevelScaleChanged
-// without loading libWPEWebKit.
+const testScaleToplevel uintptr = 1
+
+// AddTestScaleHost installs a stub webViewHost with a synthetic toplevel handle
+// and no-op unref so platform scale-sync tests can observe SyncScale ->
+// wpeToplevelScaleChanged without loading libWPEWebKit.
 func (wh *WindowHosts) AddTestScaleHost(id string, initialScale float64, onScale func(float64)) {
 	if wh == nil || wh.closed {
 		return
@@ -420,20 +594,39 @@ func (wh *WindowHosts) AddTestScaleHost(id string, initialScale float64, onScale
 	if wh.hosts == nil {
 		wh.hosts = make(map[string]*webViewHost)
 	}
+	if prev := wh.hosts[id]; prev != nil {
+		wh.detachAndDestroy(id)
+		if wh.closed {
+			return
+		}
+	}
 	if math.IsNaN(initialScale) || math.IsInf(initialScale, 0) || initialScale <= 0 {
 		initialScale = 1
 	}
 	wh.hosts[id] = &webViewHost{
-		wh:  wh,
-		mgr: wh.mgr,
+		wh:       wh,
+		mgr:      wh.mgr,
+		toplevel: testScaleToplevel,
 		rt: &Runtime{
 			wpeToplevelScaleChanged: func(_ uintptr, sc float64) {
 				if onScale != nil {
 					onScale(sc)
 				}
 			},
+			gObjectUnref: func(uintptr) {},
 		},
 		scale: initialScale,
+	}
+	if wh.mgr != nil {
+		wh.mgr.activeViews++
+	}
+}
+
+func (wh *WindowHosts) detachAndDestroy(id string) {
+	h := wh.hosts[id]
+	delete(wh.hosts, id)
+	if h != nil {
+		h.destroy()
 	}
 }
 
@@ -453,11 +646,14 @@ func (wh *WindowHosts) HostIsComposited(kind platform.HostKind) bool {
 // SyncScale updates the HiDPI scale factor of every live WebView host in this
 // window when display scale changes without changing logical HostSpec geometry.
 func (wh *WindowHosts) SyncScale(scale float32) {
-	if wh == nil || wh.closed || (wh.cb.Live != nil && !wh.cb.Live()) {
+	if !wh.isLive() {
 		return
 	}
-	for _, h := range wh.hosts {
-		if h != nil {
+	for id, h := range wh.hosts {
+		if !wh.isLive() {
+			return
+		}
+		if h != nil && wh.hosts[id] == h {
 			h.applyScale(scale)
 		}
 	}
@@ -465,23 +661,28 @@ func (wh *WindowHosts) SyncScale(scale float32) {
 
 // SyncHosts implements platform.Window.SyncHosts.
 func (wh *WindowHosts) SyncHosts(specs []platform.HostSpec) {
-	if wh == nil || wh.closed || (wh.cb.Live != nil && !wh.cb.Live()) {
+	if !wh.isLive() {
 		return
 	}
 
 	// Remove hosts absent from specs or whose creation-time WebViewConfig changed.
 	for id, h := range wh.hosts {
+		if wh.closed || !wh.live() {
+			return
+		}
 		if h == nil {
-			delete(wh.hosts, id)
+			wh.detachAndDestroy(id)
 			continue
 		}
 		i := slices.IndexFunc(specs, func(s platform.HostSpec) bool {
 			return s.ID == id && s.Kind == platform.HostWebView
 		})
 		if i < 0 || specs[i].Config != h.spec.Config {
-			h.destroy()
-			delete(wh.hosts, id)
+			wh.detachAndDestroy(id)
 		}
+	}
+	if wh.closed || !wh.live() {
+		return
 	}
 	for id := range wh.failed {
 		if !slices.ContainsFunc(specs, func(s platform.HostSpec) bool { return s.ID == id }) {
@@ -500,6 +701,9 @@ func (wh *WindowHosts) SyncHosts(specs []platform.HostSpec) {
 	}
 
 	for _, s := range specs {
+		if wh.closed || !wh.live() {
+			return
+		}
 		if s.Kind != platform.HostWebView || wh.failed[s.ID] != nil {
 			continue
 		}
@@ -507,6 +711,9 @@ func (wh *WindowHosts) SyncHosts(specs []platform.HostSpec) {
 		if h == nil {
 			var err error
 			h, err = wh.createHost(s, scale)
+			if wh.closed || !wh.live() {
+				return
+			}
 			if err != nil {
 				if wh.failed == nil {
 					wh.failed = make(map[string]*platform.WebViewEvent)
@@ -523,10 +730,9 @@ func (wh *WindowHosts) SyncHosts(specs []platform.HostSpec) {
 				})
 				continue
 			}
-			if wh.hosts == nil {
-				wh.hosts = make(map[string]*webViewHost)
-			}
-			wh.hosts[s.ID] = h
+		}
+		if h == nil || h.destroyed {
+			continue
 		}
 		h.sync(s, scale)
 	}
@@ -574,8 +780,7 @@ func (wh *WindowHosts) HostCommand(id string, cmd any) error {
 		h.activateContextMenu(command.ReqID, command.OK, command.Action)
 		return nil
 	case platform.WebViewCmdClose:
-		h.destroy()
-		delete(wh.hosts, id)
+		wh.detachAndDestroy(id)
 		return nil
 	default:
 		return platform.ErrUnsupported
@@ -653,16 +858,29 @@ func (wh *WindowHosts) Close() {
 		return
 	}
 	wh.closed = true
-	for id, h := range wh.hosts {
-		if h != nil {
-			h.destroy()
-		}
-		delete(wh.hosts, id)
-	}
+	hosts := wh.hosts
 	wh.hosts = nil
 	wh.failed = nil
 	if wh.mgr != nil && wh.mgr.windows != nil {
 		delete(wh.mgr.windows, wh)
+	}
+	if len(hosts) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(hosts))
+	for id := range hosts {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	var hasPanic bool
+	var firstPanic any
+	for _, id := range ids {
+		if h := hosts[id]; h != nil {
+			runProtected(&hasPanic, &firstPanic, h.destroy)
+		}
+	}
+	if hasPanic {
+		panic(firstPanic)
 	}
 }
 
@@ -679,6 +897,10 @@ func (wh *WindowHosts) post(fn func()) {
 		return
 	}
 	fn()
+}
+
+func (wh *WindowHosts) isLive() bool {
+	return wh != nil && !wh.closed && wh.live()
 }
 
 func (wh *WindowHosts) live() bool {

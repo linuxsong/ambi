@@ -53,6 +53,67 @@ var (
 	}
 )
 
+func withLiveIM(ctx uintptr, fn func(*imContext)) {
+	imMu.Lock()
+	st := imByObj[ctx]
+	imMu.Unlock()
+	if !st.liveNative() {
+		return
+	}
+	lease := st.host.enterNative()
+	defer lease.leave()
+	fn(st)
+}
+
+func rollbackPreedit(rt *Runtime, textPtr, listPtr, ulPtr, outTextPtr, outUnderlinesPtr, outCursorPtr uintptr) {
+	if textPtr != 0 && rt.gFree != nil {
+		rt.gFree(textPtr)
+	}
+	if listPtr != 0 && rt.gListFree != nil {
+		rt.gListFree(listPtr)
+	}
+	if ulPtr != 0 && rt.webkitIMUnderlineFree != nil {
+		rt.webkitIMUnderlineFree(ulPtr)
+	}
+	clearPreeditOutputs(outTextPtr, outUnderlinesPtr, outCursorPtr)
+}
+
+func fillPreeditOutputs(st *imContext, outTextPtr, outUnderlinesPtr, outCursorPtr uintptr) {
+	rt := st.rt
+	var textPtr, listPtr, ulPtr uintptr
+	if outTextPtr != 0 && rt.gStrdup != nil {
+		textPtr = rt.gStrdup(st.currentPreedit)
+		if !st.liveNative() {
+			rollbackPreedit(rt, textPtr, 0, 0, outTextPtr, outUnderlinesPtr, outCursorPtr)
+			return
+		}
+	}
+	if outUnderlinesPtr != 0 && st.underlineEnd > st.underlineStart &&
+		rt.webkitIMUnderlineNew != nil && rt.gListAppend != nil {
+		ulPtr = rt.webkitIMUnderlineNew(st.underlineStart, st.underlineEnd)
+		if !st.liveNative() {
+			rollbackPreedit(rt, textPtr, 0, ulPtr, outTextPtr, outUnderlinesPtr, outCursorPtr)
+			return
+		}
+		if ulPtr != 0 {
+			listPtr = rt.gListAppend(0, ulPtr)
+			if !st.liveNative() || listPtr == 0 {
+				rollbackPreedit(rt, textPtr, listPtr, ulPtr, outTextPtr, outUnderlinesPtr, outCursorPtr)
+				return
+			}
+		}
+	}
+	if outTextPtr != 0 {
+		*(*uintptr)(cPtr(outTextPtr)) = textPtr
+	}
+	if outUnderlinesPtr != 0 {
+		*(*uintptr)(cPtr(outUnderlinesPtr)) = listPtr
+	}
+	if outCursorPtr != 0 {
+		*(*uint32)(cPtr(outCursorPtr)) = st.currentCursorPos
+	}
+}
+
 func initIMVTable() {
 	imVTable.once.Do(func() {
 		imVTable.setEnable = purego.NewCallback(func(ctx uintptr, enabled int32) uintptr {
@@ -60,28 +121,9 @@ func initIMVTable() {
 		})
 		imVTable.getPreedit = purego.NewCallback(func(ctx, outTextPtr, outUnderlinesPtr, outCursorPtr uintptr) uintptr {
 			guardedGetPreedit(outTextPtr, outUnderlinesPtr, outCursorPtr, func() {
-				imMu.Lock()
-				st := imByObj[ctx]
-				imMu.Unlock()
-				if st == nil || st.rt == nil {
-					return
-				}
-				if outTextPtr != 0 && st.rt.gStrdup != nil {
-					*(*uintptr)(cPtr(outTextPtr)) = st.rt.gStrdup(st.currentPreedit)
-				}
-				if outUnderlinesPtr != 0 {
-					var list uintptr
-					if st.underlineEnd > st.underlineStart && st.rt.webkitIMUnderlineNew != nil && st.rt.gListAppend != nil {
-						ul := st.rt.webkitIMUnderlineNew(st.underlineStart, st.underlineEnd)
-						if ul != 0 {
-							list = st.rt.gListAppend(0, ul)
-						}
-					}
-					*(*uintptr)(cPtr(outUnderlinesPtr)) = list
-				}
-				if outCursorPtr != 0 {
-					*(*uint32)(cPtr(outCursorPtr)) = st.currentCursorPos
-				}
+				withLiveIM(ctx, func(st *imContext) {
+					fillPreeditOutputs(st, outTextPtr, outUnderlinesPtr, outCursorPtr)
+				})
 			})
 			return 0
 		})
@@ -94,34 +136,21 @@ func initIMVTable() {
 		})
 		imVTable.notifyFocusIn = purego.NewCallback(func(ctx uintptr) uintptr {
 			return guardedWPE(func() uintptr {
-				imMu.Lock()
-				st := imByObj[ctx]
-				imMu.Unlock()
-				if st != nil {
-					st.onFocusIn()
-				}
+				withLiveIM(ctx, (*imContext).onFocusIn)
 				return 0
 			})
 		})
 		imVTable.notifyFocusOut = purego.NewCallback(func(ctx uintptr) uintptr {
 			return guardedWPE(func() uintptr {
-				imMu.Lock()
-				st := imByObj[ctx]
-				imMu.Unlock()
-				if st != nil {
-					st.onFocusOut()
-				}
+				withLiveIM(ctx, (*imContext).onFocusOut)
 				return 0
 			})
 		})
 		imVTable.notifyCursor = purego.NewCallback(func(ctx uintptr, x, y, w, h int32) uintptr {
 			return guardedWPE(func() uintptr {
-				imMu.Lock()
-				st := imByObj[ctx]
-				imMu.Unlock()
-				if st != nil {
+				withLiveIM(ctx, func(st *imContext) {
 					st.onCursorArea(x, y, w, h)
-				}
+				})
 				return 0
 			})
 		})
@@ -130,12 +159,7 @@ func initIMVTable() {
 		})
 		imVTable.reset = purego.NewCallback(func(ctx uintptr) uintptr {
 			return guardedWPE(func() uintptr {
-				imMu.Lock()
-				st := imByObj[ctx]
-				imMu.Unlock()
-				if st != nil {
-					st.onReset()
-				}
+				withLiveIM(ctx, (*imContext).onReset)
 				return 0
 			})
 		})
@@ -223,19 +247,39 @@ func (r *Runtime) newIMContext(host *webViewHost) *imContext {
 	return st
 }
 
-func (st *imContext) close() {
+func (st *imContext) liveNative() bool {
+	return st != nil && st.obj != 0 && st.rt != nil && st.host != nil && !st.host.destroyed
+}
+
+func (st *imContext) detach() {
+	if st == nil {
+		return
+	}
+	st.host = nil
+	if st.obj != 0 {
+		imMu.Lock()
+		delete(imByObj, st.obj)
+		imMu.Unlock()
+	}
+}
+
+func (st *imContext) unref() {
 	if st == nil || st.obj == 0 {
 		return
 	}
 	obj := st.obj
 	st.obj = 0
-	st.host = nil
-	imMu.Lock()
-	delete(imByObj, obj)
-	imMu.Unlock()
 	if st.rt != nil && st.rt.gObjectUnref != nil {
 		st.rt.gObjectUnref(obj)
 	}
+}
+
+func (st *imContext) close() {
+	if st == nil || st.obj == 0 {
+		return
+	}
+	st.detach()
+	st.unref()
 }
 
 func (st *imContext) onFocusIn() {
@@ -286,15 +330,21 @@ func (st *imContext) onReset() {
 }
 
 func (st *imContext) emitTextInput() {
-	h := st.host
-	if h == nil || h.destroyed || st.obj == 0 || st.rt == nil {
+	if !st.liveNative() {
 		return
 	}
+	h := st.host
+	lease := h.enterNative()
+	defer lease.leave()
+
 	var ti platform.WebViewTextInput
 	if st.focused {
 		var purpose uint32
 		if st.rt.webkitIMContextGetInputPurpose != nil {
 			purpose = st.rt.webkitIMContextGetInputPurpose(st.obj)
+			if !st.liveNative() {
+				return
+			}
 		}
 		ti = platform.WebViewTextInput{
 			Active:    true,
@@ -315,13 +365,16 @@ func (st *imContext) emitTextInput() {
 }
 
 func (st *imContext) emitNoArg(sigName string) {
-	if st == nil || st.obj == 0 || st.rt == nil ||
+	if !st.liveNative() ||
 		st.rt.gSignalLookup == nil || st.rt.gValueInit == nil ||
 		st.rt.gValueSetObject == nil || st.rt.gSignalEmitv == nil || st.rt.gValueUnset == nil {
 		return
 	}
+	lease := st.host.enterNative()
+	defer lease.leave()
+
 	sigID := st.rt.gSignalLookup(sigName, st.rt.imGType)
-	if sigID == 0 {
+	if sigID == 0 || !st.liveNative() {
 		return
 	}
 	var params [1]GValue
@@ -332,14 +385,17 @@ func (st *imContext) emitNoArg(sigName string) {
 }
 
 func (st *imContext) emitCommit(text string) {
-	if st == nil || st.obj == 0 || text == "" || st.rt == nil ||
+	if text == "" || !st.liveNative() ||
 		st.rt.gSignalLookup == nil || st.rt.gValueInit == nil ||
 		st.rt.gValueSetObject == nil || st.rt.gValueSetString == nil ||
 		st.rt.gSignalEmitv == nil || st.rt.gValueUnset == nil {
 		return
 	}
+	lease := st.host.enterNative()
+	defer lease.leave()
+
 	sigID := st.rt.gSignalLookup("committed", st.rt.imGType)
-	if sigID == 0 {
+	if sigID == 0 || !st.liveNative() {
 		return
 	}
 	var params [2]GValue
@@ -354,9 +410,12 @@ func (st *imContext) emitCommit(text string) {
 
 // handleIME applies an IME preedit or commit event from ui into WebKit.
 func (st *imContext) handleIME(ev platform.HostIMEEvent) bool {
-	if st == nil || st.obj == 0 || st.host == nil || st.host.destroyed {
+	if !st.liveNative() {
 		return false
 	}
+	lease := st.host.enterNative()
+	defer lease.leave()
+
 	switch ev.Kind {
 	case platform.HostIMEPreedit:
 		if ev.Text == "" {
@@ -374,6 +433,9 @@ func (st *imContext) handleIME(ev platform.HostIMEEvent) bool {
 		if !st.inPreedit {
 			st.inPreedit = true
 			st.emitNoArg("preedit-started")
+			if !st.liveNative() {
+				return true
+			}
 		}
 		st.currentPreedit = ev.Text
 		st.currentCursorPos = UTF8ByteToRuneOffset(ev.Text, ev.Caret)
@@ -390,6 +452,9 @@ func (st *imContext) handleIME(ev platform.HostIMEEvent) bool {
 			st.underlineStart = 0
 			st.underlineEnd = 0
 			st.emitNoArg("preedit-finished")
+			if !st.liveNative() {
+				return true
+			}
 		}
 		if ev.Text != "" {
 			st.emitCommit(ev.Text)

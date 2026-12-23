@@ -1762,3 +1762,182 @@ func TestManagerCloseFrontAndCleanupPanicSafety(t *testing.T) {
 		}
 	})
 }
+
+func TestWindowHostsClosePanicSafety(t *testing.T) {
+	var unrefs []uintptr
+	var sawDetached bool
+	var wh *WindowHosts
+	rt := &Runtime{
+		gSignalDisconnect: func(obj, _ uintptr) {
+			sawDetached = wh.hosts == nil && wh.failed == nil && len(wh.mgr.windows) == 0
+			if obj == 0xE01 {
+				panic("host-a-boom")
+			}
+		},
+		gObjectUnref: func(obj uintptr) {
+			unrefs = append(unrefs, obj)
+		},
+	}
+	mgr := NewManager(nil)
+	wh = mgr.NewWindowHosts(WindowCallbacks{})
+	wh.failed = map[string]*platform.WebViewEvent{"err": {}}
+	wh.hosts = map[string]*webViewHost{
+		"a": {wh: wh, mgr: mgr, rt: rt, wv: 0xE01, sigIDs: []signalBinding{{obj: 0xE01, sigID: 1}}},
+		"b": {wh: wh, mgr: mgr, rt: rt, wv: 0xE02, sigIDs: []signalBinding{{obj: 0xE02, sigID: 2}}},
+	}
+
+	var gotPanic any
+	func() {
+		defer func() { gotPanic = recover() }()
+		wh.Close()
+	}()
+	if gotPanic != "host-a-boom" {
+		t.Fatalf("panic = %v, want host-a-boom", gotPanic)
+	}
+	if !sawDetached || wh.hosts != nil || wh.failed != nil || len(mgr.windows) != 0 {
+		t.Fatalf("window state not detached before destroy: sawDetached=%v hosts=%v failed=%v windows=%d",
+			sawDetached, wh.hosts, wh.failed, len(mgr.windows))
+	}
+	if !slices.Equal(unrefs, []uintptr{0xE01, 0xE02}) {
+		t.Fatalf("unrefs = %v, want [0xE01 0xE02]", unrefs)
+	}
+}
+
+func TestDetachClipboardPanicCleansLocalStateAndCallback(t *testing.T) {
+	const cbID uintptr = 0xE100
+	var gotPanic any
+	rt := &Runtime{
+		gSignalDisconnect: func(uintptr, uintptr) {
+			panic("clip-disc-boom")
+		},
+	}
+	mgr := NewManager(nil)
+	mgr.rt = rt
+	mgr.clip = 0xE10
+	mgr.clipSigID = 42
+	mgr.clipCBID = cbID
+	callbacks.mu.Lock()
+	callbacks.notifyHandlers[cbID] = func(uintptr, uintptr) {}
+	callbacks.mu.Unlock()
+
+	func() {
+		defer func() { gotPanic = recover() }()
+		mgr.detachClipboard()
+	}()
+	callbacks.mu.Lock()
+	_, stillRegistered := callbacks.notifyHandlers[cbID]
+	callbacks.mu.Unlock()
+	if gotPanic != "clip-disc-boom" || mgr.clip != 0 || mgr.clipSigID != 0 || mgr.clipCBID != 0 || stillRegistered {
+		t.Fatalf("detachClipboard state leaked: panic=%v clip=%#x sig=%d cb=%d reg=%v",
+			gotPanic, mgr.clip, mgr.clipSigID, mgr.clipCBID, stillRegistered)
+	}
+}
+
+func TestCancelRequestsAndPopupsPanicSafety(t *testing.T) {
+	// 1. pendingOptionMenu.close / pendingContextMenu.close / closePopups:
+	// panics in optionMenuClose, gVariantUnref, and gAction unref must not skip remaining unrefs.
+	t.Run("popups_and_cancel_requests", func(t *testing.T) {
+		var objUnrefs, varUnrefs []uintptr
+		var optClosed, dlgClosed, dlgUnreffed, confirmSet, promptSet, fcSelected, fcCanceled int
+		rt := &Runtime{
+			webkitOptionMenuClose: func(uintptr) {
+				optClosed++
+				panic("opt-close-boom")
+			},
+			gVariantUnref: func(v uintptr) {
+				varUnrefs = append(varUnrefs, v)
+				if v == 0xF10 {
+					panic("var-unref-boom")
+				}
+			},
+			gObjectUnref: func(obj uintptr) {
+				objUnrefs = append(objUnrefs, obj)
+				if obj == 0xF20 {
+					panic("gact-unref-boom")
+				}
+			},
+			webkitScriptDialogConfirmSet: func(uintptr, int32) {
+				confirmSet++
+				panic("confirm-set-boom")
+			},
+			webkitScriptDialogPromptSetText: func(uintptr, string) {
+				promptSet++
+				panic("prompt-set-boom")
+			},
+			webkitScriptDialogClose: func(uintptr) {
+				dlgClosed++
+				panic("dlg-close-boom")
+			},
+			webkitScriptDialogUnref: func(uintptr) {
+				dlgUnreffed++
+			},
+			webkitFileChooserSelectFiles: func(uintptr, **byte) {
+				fcSelected++
+				panic("fc-select-boom")
+			},
+			webkitFileChooserCancel: func(uintptr) {
+				fcCanceled++
+				panic("fc-cancel-boom")
+			},
+		}
+		h := &webViewHost{
+			rt:      rt,
+			optMenu: &pendingOptionMenu{obj: 0xF01},
+			ctxMenu: &pendingContextMenu{
+				obj: 0xF02,
+				actions: map[uint32]contextMenuActionEntry{
+					1: {target: 0xF10, gaction: 0xF20},
+				},
+			},
+		}
+		h.addRequest(webRequestConfirm, 0xF31)
+		h.addRequest(webRequestFiles, 0xF32)
+
+		var gotPanic any
+		func() {
+			defer func() { gotPanic = recover() }()
+			h.cancelRequests()
+		}()
+		if gotPanic != "opt-close-boom" {
+			t.Fatalf("cancelRequests panic = %v, want opt-close-boom", gotPanic)
+		}
+		if optClosed != 1 || h.optMenu != nil || h.ctxMenu != nil || len(h.requests) != 0 {
+			t.Fatalf("popup/request state leaked: optClosed=%d opt=%v ctx=%v reqs=%d",
+				optClosed, h.optMenu, h.ctxMenu, len(h.requests))
+		}
+		if confirmSet != 1 || dlgClosed != 1 || dlgUnreffed != 1 || fcCanceled != 1 {
+			t.Fatalf("request teardown incomplete: confirm=%d dlgClosed=%d dlgUnref=%d fcCanceled=%d",
+				confirmSet, dlgClosed, dlgUnreffed, fcCanceled)
+		}
+		if !slices.Equal(varUnrefs, []uintptr{0xF10}) {
+			t.Fatalf("varUnrefs = %v, want [0xF10]", varUnrefs)
+		}
+		for _, wantObj := range []uintptr{0xF01, 0xF20, 0xF02, 0xF32} {
+			if !slices.Contains(objUnrefs, wantObj) {
+				t.Fatalf("missing objUnref for %#x in %v", wantObj, objUnrefs)
+			}
+		}
+
+		// 2. finishRequest prompt (ok=true) and files (ok=true, len(paths)>0) still close/unref on panic.
+		objUnrefs, dlgClosed, dlgUnreffed = nil, 0, 0
+		gotPanic = nil
+		func() {
+			defer func() { gotPanic = recover() }()
+			h.finishRequest(webRequest{kind: webRequestPrompt, obj: 0xF41}, true, "hi", nil)
+		}()
+		if gotPanic != "prompt-set-boom" || promptSet != 1 || dlgClosed != 1 || dlgUnreffed != 1 {
+			t.Fatalf("prompt finishRequest panic mismatch: panic=%v prompt=%d close=%d unref=%d",
+				gotPanic, promptSet, dlgClosed, dlgUnreffed)
+		}
+
+		gotPanic = nil
+		func() {
+			defer func() { gotPanic = recover() }()
+			h.finishRequest(webRequest{kind: webRequestFiles, obj: 0xF42}, true, "", []string{"/tmp/a"})
+		}()
+		if gotPanic != "fc-select-boom" || fcSelected != 1 || !slices.Equal(objUnrefs, []uintptr{0xF42}) {
+			t.Fatalf("files finishRequest panic mismatch: panic=%v sel=%d unrefs=%v",
+				gotPanic, fcSelected, objUnrefs)
+		}
+	})
+}

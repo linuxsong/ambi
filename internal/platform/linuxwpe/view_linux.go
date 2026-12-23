@@ -1493,6 +1493,58 @@ func (h *webViewHost) reply(reqID uint64, ok bool, text string, paths []string) 
 	h.finishRequest(r, ok, text, paths)
 }
 
+func finishDialogRequest(rt *Runtime, r webRequest, ok bool, text string) {
+	var hasPanic bool
+	var firstPanic any
+	switch r.kind {
+	case webRequestConfirm:
+		if rt.webkitScriptDialogConfirmSet != nil {
+			runProtected(&hasPanic, &firstPanic, func() { rt.webkitScriptDialogConfirmSet(r.obj, boolToInt32(ok)) })
+		}
+	case webRequestPrompt:
+		if ok && rt.webkitScriptDialogPromptSetText != nil {
+			runProtected(&hasPanic, &firstPanic, func() { rt.webkitScriptDialogPromptSetText(r.obj, text) })
+		}
+	}
+	if rt.webkitScriptDialogClose != nil {
+		runProtected(&hasPanic, &firstPanic, func() { rt.webkitScriptDialogClose(r.obj) })
+	}
+	if rt.webkitScriptDialogUnref != nil {
+		runProtected(&hasPanic, &firstPanic, func() { rt.webkitScriptDialogUnref(r.obj) })
+	}
+	if hasPanic {
+		panic(firstPanic)
+	}
+}
+
+func finishFileRequest(rt *Runtime, obj uintptr, ok bool, paths []string) {
+	var hasPanic bool
+	var firstPanic any
+	if ok && len(paths) > 0 {
+		if rt.webkitFileChooserSelectFiles != nil {
+			runProtected(&hasPanic, &firstPanic, func() {
+				cBufs := make([][]byte, len(paths))
+				ptrs := make([]*byte, len(paths)+1)
+				for i, p := range paths {
+					cBufs[i] = cStringBytes(p)
+					ptrs[i] = &cBufs[i][0]
+				}
+				rt.webkitFileChooserSelectFiles(obj, &ptrs[0])
+				runtime.KeepAlive(cBufs)
+				runtime.KeepAlive(ptrs)
+			})
+		}
+	} else if rt.webkitFileChooserCancel != nil {
+		runProtected(&hasPanic, &firstPanic, func() { rt.webkitFileChooserCancel(obj) })
+	}
+	if rt.gObjectUnref != nil {
+		runProtected(&hasPanic, &firstPanic, func() { rt.gObjectUnref(obj) })
+	}
+	if hasPanic {
+		panic(firstPanic)
+	}
+}
+
 func (h *webViewHost) finishRequest(r webRequest, ok bool, text string, paths []string) {
 	rt := h.rt
 	if r.obj == 0 || rt == nil {
@@ -1500,68 +1552,38 @@ func (h *webViewHost) finishRequest(r webRequest, ok bool, text string, paths []
 	}
 	lease := h.enterNative()
 	defer lease.leave()
-	closeDialog := func() {
-		if rt.webkitScriptDialogClose != nil {
-			rt.webkitScriptDialogClose(r.obj)
-		}
-		if rt.webkitScriptDialogUnref != nil {
-			rt.webkitScriptDialogUnref(r.obj)
-		}
-	}
 	switch r.kind {
-	case webRequestAlert:
-		closeDialog()
-	case webRequestConfirm:
-		if rt.webkitScriptDialogConfirmSet != nil {
-			rt.webkitScriptDialogConfirmSet(r.obj, boolToInt32(ok))
-		}
-		closeDialog()
-	case webRequestPrompt:
-		if ok && rt.webkitScriptDialogPromptSetText != nil {
-			rt.webkitScriptDialogPromptSetText(r.obj, text)
-		}
-		closeDialog()
+	case webRequestAlert, webRequestConfirm, webRequestPrompt:
+		finishDialogRequest(rt, r, ok, text)
 	case webRequestFiles:
-		if ok && len(paths) > 0 {
-			if rt.webkitFileChooserSelectFiles != nil {
-				cBufs := make([][]byte, len(paths))
-				ptrs := make([]*byte, len(paths)+1)
-				for i, p := range paths {
-					cBufs[i] = cStringBytes(p)
-					ptrs[i] = &cBufs[i][0]
-				}
-				rt.webkitFileChooserSelectFiles(r.obj, &ptrs[0])
-				runtime.KeepAlive(cBufs)
-				runtime.KeepAlive(ptrs)
-			}
-		} else if rt.webkitFileChooserCancel != nil {
-			rt.webkitFileChooserCancel(r.obj)
-		}
-		if rt.gObjectUnref != nil {
-			rt.gObjectUnref(r.obj)
-		}
+		finishFileRequest(rt, r.obj, ok, paths)
 	}
 }
 
 func (h *webViewHost) cancelRequests() {
 	lease := h.enterNative()
-	defer lease.leave()
-	h.closePopups()
+	var hasPanic bool
+	var firstPanic any
+	defer func() {
+		runProtected(&hasPanic, &firstPanic, lease.leave)
+		if hasPanic {
+			panic(firstPanic)
+		}
+	}()
+	runProtected(&hasPanic, &firstPanic, h.closePopups)
 	if len(h.requests) == 0 {
 		return
 	}
-	ids := make([]uint64, 0, len(h.requests))
-	for id := range h.requests {
+	reqs := h.requests
+	h.requests = nil
+	ids := make([]uint64, 0, len(reqs))
+	for id := range reqs {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
 	for _, id := range ids {
-		r, found := h.requests[id]
-		if !found {
-			continue
-		}
-		delete(h.requests, id)
-		h.finishRequest(r, false, "", nil)
+		r := reqs[id]
+		runProtected(&hasPanic, &firstPanic, func() { h.finishRequest(r, false, "", nil) })
 	}
 }
 

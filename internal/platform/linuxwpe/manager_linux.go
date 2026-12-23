@@ -858,13 +858,29 @@ func (wh *WindowHosts) Close() {
 		return
 	}
 	wh.closed = true
-	for id := range wh.hosts {
-		wh.detachAndDestroy(id)
-	}
+	hosts := wh.hosts
 	wh.hosts = nil
 	wh.failed = nil
 	if wh.mgr != nil && wh.mgr.windows != nil {
 		delete(wh.mgr.windows, wh)
+	}
+	if len(hosts) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(hosts))
+	for id := range hosts {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	var hasPanic bool
+	var firstPanic any
+	for _, id := range ids {
+		if h := hosts[id]; h != nil {
+			runProtected(&hasPanic, &firstPanic, h.destroy)
+		}
+	}
+	if hasPanic {
+		panic(firstPanic)
 	}
 }
 

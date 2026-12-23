@@ -52,17 +52,20 @@ func (m *Manager) detachClipboard() {
 	if m == nil {
 		return
 	}
-	if m.clip != 0 && m.clipSigID != 0 && m.rt != nil && m.rt.gSignalDisconnect != nil {
-		m.rt.gSignalDisconnect(m.clip, m.clipSigID)
-	}
-	if m.clipCBID != 0 {
-		callbacks.mu.Lock()
-		delete(callbacks.notifyHandlers, m.clipCBID)
-		callbacks.mu.Unlock()
-	}
+	clip := m.clip
+	sigID := m.clipSigID
+	cbID := m.clipCBID
 	m.clip = 0
 	m.clipSigID = 0
 	m.clipCBID = 0
+	if cbID != 0 {
+		callbacks.mu.Lock()
+		delete(callbacks.notifyHandlers, cbID)
+		callbacks.mu.Unlock()
+	}
+	if clip != 0 && sigID != 0 && m.rt != nil && m.rt.gSignalDisconnect != nil {
+		m.rt.gSignalDisconnect(clip, sigID)
+	}
 }
 
 func (m *Manager) onWPEClipboardChanged(clip uintptr) {

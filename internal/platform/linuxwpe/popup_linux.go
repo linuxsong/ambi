@@ -38,13 +38,19 @@ func (pm *pendingOptionMenu) close(rt *Runtime) {
 	if pm == nil || pm.obj == 0 || rt == nil {
 		return
 	}
+	obj := pm.obj
+	pm.obj = 0
+	var hasPanic bool
+	var firstPanic any
 	if rt.webkitOptionMenuClose != nil {
-		rt.webkitOptionMenuClose(pm.obj)
+		runProtected(&hasPanic, &firstPanic, func() { rt.webkitOptionMenuClose(obj) })
 	}
 	if rt.gObjectUnref != nil {
-		rt.gObjectUnref(pm.obj)
+		runProtected(&hasPanic, &firstPanic, func() { rt.gObjectUnref(obj) })
 	}
-	pm.obj = 0
+	if hasPanic {
+		panic(firstPanic)
+	}
 }
 
 type contextMenuActionEntry struct {
@@ -67,20 +73,25 @@ func (p *pendingContextMenu) close(rt *Runtime) {
 	if p == nil || rt == nil {
 		return
 	}
-	for _, a := range p.actions {
+	actions := p.actions
+	p.actions = nil
+	obj := p.obj
+	p.obj = 0
+	var hasPanic bool
+	var firstPanic any
+	for _, a := range actions {
 		if a.target != 0 && rt.gVariantUnref != nil {
-			rt.gVariantUnref(a.target)
+			runProtected(&hasPanic, &firstPanic, func() { rt.gVariantUnref(a.target) })
 		}
 		if a.gaction != 0 && rt.gObjectUnref != nil {
-			rt.gObjectUnref(a.gaction)
+			runProtected(&hasPanic, &firstPanic, func() { rt.gObjectUnref(a.gaction) })
 		}
 	}
-	p.actions = nil
-	if p.obj != 0 {
-		if rt.gObjectUnref != nil {
-			rt.gObjectUnref(p.obj)
-		}
-		p.obj = 0
+	if obj != 0 && rt.gObjectUnref != nil {
+		runProtected(&hasPanic, &firstPanic, func() { rt.gObjectUnref(obj) })
+	}
+	if hasPanic {
+		panic(firstPanic)
 	}
 }
 
@@ -111,8 +122,13 @@ func (h *webViewHost) closeContextMenu() {
 }
 
 func (h *webViewHost) closePopups() {
-	h.closeOptionMenu()
-	h.closeContextMenu()
+	var hasPanic bool
+	var firstPanic any
+	runProtected(&hasPanic, &firstPanic, h.closeOptionMenu)
+	runProtected(&hasPanic, &firstPanic, h.closeContextMenu)
+	if hasPanic {
+		panic(firstPanic)
+	}
 }
 
 func (h *webViewHost) onOptionMenu(menu, rectPtr uintptr) bool {

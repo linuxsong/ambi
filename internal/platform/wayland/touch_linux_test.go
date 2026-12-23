@@ -761,3 +761,45 @@ func TestTouchFIFOQueueAndOverflow(t *testing.T) {
 		}
 	})
 }
+
+func TestTouchRegionAtOverflowAbortsChromeAndDown(t *testing.T) {
+	h1, h2 := &directTestHandler{}, &directTestHandler{}
+	w1 := &window{
+		handler: h1,
+		options: platform.WindowOptions{Resizable: true},
+		top:     77,
+		width:   200,
+		height:  150,
+		current: wlConfigureState{csd: true},
+	}
+	w2 := &window{handler: h2, width: 200, height: 150}
+	p, s := newDirectTestPlatform(map[uintptr]*window{5: w1, 6: w2})
+
+	resizeCalls := 0
+	origMarshal := p.client.marshal
+	p.client.marshal = func(proxy uintptr, op uint32, iface *wlInterface, ver, flags uint32, args *uintptr) uintptr {
+		if proxy == w1.top && op == 6 {
+			resizeCalls++
+		}
+		return origMarshal(proxy, op, iface, ver, flags, args)
+	}
+	overflowed := false
+	h1.onRegionAt = func(float32, float32) platform.WindowRegion {
+		if !overflowed {
+			overflowed = true
+			for i := range maxQueuedTouchFrames + 1 {
+				s.touchEvent(0, []uintptr{uintptr(100 + i), uintptr(100 + i), 6, uintptr(50 + i), fixed(1), fixed(1)})
+				s.touchEvent(3, nil)
+			}
+		}
+		return platform.WindowRegionClient
+	}
+	s.touchEvent(0, []uintptr{1, 10, 5, 1, fixed(198), fixed(50)})
+	s.touchEvent(3, nil)
+
+	if !overflowed || resizeCalls != 0 || w1.pressSeat != 0 || len(h1.pointers) != 0 || len(h2.pointers) != 0 ||
+		s.touch.flushing || s.touch.readyOverflowed || len(s.touch.readyFrames) != 0 {
+		t.Fatalf("WindowRegionAt overflow leaked chrome/down: overflowed=%v resize=%d pressSeat=%d h1=%+v h2=%+v flushing=%v ov=%v ready=%d",
+			overflowed, resizeCalls, w1.pressSeat, h1.pointers, h2.pointers, s.touch.flushing, s.touch.readyOverflowed, len(s.touch.readyFrames))
+	}
+}

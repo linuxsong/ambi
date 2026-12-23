@@ -158,7 +158,10 @@ func (a *UnixAdapter) leaveProtected() {
 		a.reset()
 	}
 	a.leaseLeave(false, a.freeFunc(), deleteUnixToken)
-	for a.pendingNotify != nil && a.depth == 0 {
+}
+
+func (a *UnixAdapter) drainPendingNotify() {
+	for a.pendingNotify != nil && !a.leaseBusy() {
 		fn := a.pendingNotify
 		a.pendingNotify = nil
 		fn()
@@ -189,10 +192,13 @@ func notifyUnixPublication(token uintptr, enabled bool) {
 			return
 		}
 		a.monitor.remove(r)
-		a.setPublication(0)
 		a.nativeEpoch = 0
 		if !enabled || a.activeEpoch != epoch {
 			a.activeEpoch = 0
+		}
+		a.setPublication(0)
+		if a.registration != r || epoch != r.epoch.Load() {
+			return
 		}
 		if enabled {
 			a.nativeEpoch = epoch
@@ -219,6 +225,9 @@ func (a *UnixAdapter) registryChanged(r *unixRegistration) {
 		return
 	}
 	a.setPublication(0)
+	if a.registration != r || a.nativeEpoch != r.epoch.Load() {
+		return
+	}
 	if ready && a.activeEpoch == a.nativeEpoch && a.nativeEpoch != 0 {
 		// Invalidate the old token before freeing it. The replacement starts
 		// a fresh watch only once Rust confirms activation on the bus.
@@ -358,7 +367,12 @@ func (a *UnixAdapter) flushAtSafepoint() {
 	if a.leaseBusy() {
 		return
 	}
+	a.drainPendingNotify()
+	if a.leaseBusy() || a.handle == 0 {
+		return
+	}
 	needMore := a.runSafepointProtected()
+	a.drainPendingNotify()
 	if needMore && a.handle != 0 && a.post != nil {
 		a.post(a.flushAtSafepoint)
 	}

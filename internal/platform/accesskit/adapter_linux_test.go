@@ -1451,7 +1451,8 @@ func TestUnixAdapterReentrancyEpochRebuildAndNotifyLockFree(t *testing.T) {
 			t.Fatalf("buildUnixUpdate without pending tx = %#x, want 0x4321", got)
 		}
 		// While leaseBusy(), registryChanged and notifyUnixPublication record pendingNotify
-		// instead of re-posting, and leaveProtected() drains it when depth returns to 0.
+		// instead of re-posting; leaveProtected() stays pure unwind cleanup, and the next
+		// flushAtSafepoint() drains pendingNotify outside any defer/panic stack.
 		func() {
 			a.leaseEnter()
 			defer a.leaveProtected()
@@ -1473,8 +1474,13 @@ func TestUnixAdapterReentrancyEpochRebuildAndNotifyLockFree(t *testing.T) {
 					len(posted), a.pendingNotify != nil, a.publishing, a.nativeEpoch)
 			}
 		}()
+		if a.pendingNotify == nil || a.publishing == 0 || a.nativeEpoch == 0 {
+			t.Fatalf("leaveProtected unexpectedly drained pendingNotify: pending=%v publishing=%d nativeEpoch=%d",
+				a.pendingNotify != nil, a.publishing, a.nativeEpoch)
+		}
+		a.flushAtSafepoint()
 		if a.pendingNotify != nil || a.publishing != 0 || a.nativeEpoch != 0 || a.Publishes() {
-			t.Fatalf("leaveProtected did not drain deactivation: pending=%v publishing=%d nativeEpoch=%d publishes=%v",
+			t.Fatalf("flushAtSafepoint did not drain deactivation: pending=%v publishing=%d nativeEpoch=%d publishes=%v",
 				a.pendingNotify != nil, a.publishing, a.nativeEpoch, a.Publishes())
 		}
 	})
@@ -1487,17 +1493,27 @@ func TestUnixAdapterReentrancyEpochRebuildAndNotifyLockFree(t *testing.T) {
 		lib.platform.updateWindowFocus = func(uintptr, bool) {}
 		syncPost := func(fn func()) { fn() }
 		a := newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, syncPost, nil)
+		// First pass: listener count drops to 0 while busy; deferred registryChanged
+		// stays pending through leaveProtected and closes publication on flushAtSafepoint.
 		func() {
 			a.leaseEnter()
 			defer a.leaveProtected()
-			a.nativeEpoch = a.registration.epoch.Load()
-			a.registryChanged(a.registration)
+			a.monitor.notify(0, true)
 			if a.pendingNotify == nil || !a.Publishes() {
 				t.Fatalf("sync registryChanged did not defer: pending=%v publishes=%v", a.pendingNotify != nil, a.Publishes())
 			}
 		}()
-		if a.pendingNotify != nil {
-			t.Fatal("sync leaveProtected did not drain registryChanged")
+		if a.pendingNotify == nil || !a.Publishes() {
+			t.Fatalf("leaveProtected drained registryChanged early: pending=%v publishes=%v", a.pendingNotify != nil, a.Publishes())
+		}
+		a.flushAtSafepoint()
+		if a.pendingNotify != nil || a.Publishes() {
+			t.Fatalf("flushAtSafepoint did not drain registryChanged: pending=%v publishes=%v", a.pendingNotify != nil, a.Publishes())
+		}
+		// Reactivate and verify busy registryChanged followed by deactivation defers cleanly.
+		a.monitor.notify(1, true)
+		if !a.Publishes() {
+			t.Fatal("failed to reactivate after listener returned")
 		}
 		func() {
 			a.leaseEnter()
@@ -1513,8 +1529,13 @@ func TestUnixAdapterReentrancyEpochRebuildAndNotifyLockFree(t *testing.T) {
 					a.pendingNotify != nil, a.publishing, a.nativeEpoch)
 			}
 		}()
+		if a.pendingNotify == nil || a.publishing == 0 || a.nativeEpoch == 0 {
+			t.Fatalf("leaveProtected unexpectedly drained deactivation: pending=%v publishing=%d nativeEpoch=%d",
+				a.pendingNotify != nil, a.publishing, a.nativeEpoch)
+		}
+		a.flushAtSafepoint()
 		if a.pendingNotify != nil || a.publishing != 0 || a.nativeEpoch != 0 || a.Publishes() {
-			t.Fatalf("sync leaveProtected did not drain deactivation: pending=%v publishing=%d nativeEpoch=%d publishes=%v",
+			t.Fatalf("sync flushAtSafepoint did not drain deactivation: pending=%v publishing=%d nativeEpoch=%d publishes=%v",
 				a.pendingNotify != nil, a.publishing, a.nativeEpoch, a.Publishes())
 		}
 	})
@@ -1578,4 +1599,192 @@ func unixAdapterForToken(token uintptr) *UnixAdapter {
 		return nil
 	}
 	return entry.(*unixRegistration).adapter
+}
+
+func TestUnixAdapterR2ReentrancyAndPanicDeferral(t *testing.T) {
+	t.Run("deliver-changed-reentrant-close-no-monitor-leak", func(t *testing.T) {
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+		lib.platform.freeAdapter = func(uintptr) {}
+		lib.platform.updateWindowFocus = func(uintptr, bool) {}
+		var a *UnixAdapter
+		var reenterClose bool
+		changed := func() {
+			if reenterClose {
+				reenterClose = false
+				a.Close()
+			}
+		}
+		a = lib.NewUnixAdapter(&unixActionRecorder{}, 1, func(fn func()) { fn() }, changed, nil)
+		monitor := &registryMonitor{stop: func() {}}
+		a.monitor = monitor
+		r := a.registration
+		notifyUnixPublication(r.token, true)
+		monitor.notify(1, true)
+		if !a.Publishes() {
+			t.Fatal("failed to activate adapter")
+		}
+		reenterClose = true
+		notifyUnixPublication(r.token, true)
+		monitor.mu.Lock()
+		_, leaked := monitor.members[r]
+		monitor.mu.Unlock()
+		if leaked || a.handle != 0 || a.registration != nil {
+			t.Fatalf("closed registration leaked into monitor: leaked=%v handle=%#x reg=%v", leaked, a.handle, a.registration)
+		}
+	})
+
+	t.Run("deliver-changed-reentrant-newer-deliver-no-monitor-leak", func(t *testing.T) {
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+		lib.platform.freeAdapter = func(uintptr) {}
+		lib.platform.updateWindowFocus = func(uintptr, bool) {}
+		var a *UnixAdapter
+		var r *unixRegistration
+		var reenterDeactivate bool
+		changed := func() {
+			if reenterDeactivate {
+				reenterDeactivate = false
+				notifyUnixPublication(r.token, false)
+			}
+		}
+		a = lib.NewUnixAdapter(&unixActionRecorder{}, 1, func(fn func()) { fn() }, changed, nil)
+		defer a.Close()
+		monitor := &registryMonitor{stop: func() {}}
+		a.monitor = monitor
+		r = a.registration
+		notifyUnixPublication(r.token, true)
+		monitor.notify(1, true)
+		if !a.Publishes() {
+			t.Fatal("failed to activate adapter")
+		}
+		reenterDeactivate = true
+		notifyUnixPublication(r.token, true)
+		monitor.mu.Lock()
+		_, leaked := monitor.members[r]
+		monitor.mu.Unlock()
+		if leaked || a.nativeEpoch != 0 || a.Publishes() {
+			t.Fatalf("stale registration leaked into monitor: leaked=%v nativeEpoch=%d publishes=%v",
+				leaked, a.nativeEpoch, a.Publishes())
+		}
+	})
+
+	t.Run("registryChanged-changed-epoch-advance-skips-rebuild", func(t *testing.T) {
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		var newCalls, freeCalls int
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr {
+			newCalls++
+			return token
+		}
+		lib.platform.freeAdapter = func(uintptr) { freeCalls++ }
+		lib.platform.updateWindowFocus = func(uintptr, bool) {}
+		var a *UnixAdapter
+		var r *unixRegistration
+		var bumpEpoch bool
+		changed := func() {
+			if bumpEpoch {
+				bumpEpoch = false
+				r.epoch.Add(1)
+			}
+		}
+		a = lib.NewUnixAdapter(&unixActionRecorder{}, 1, func(fn func()) { fn() }, changed, nil)
+		defer a.Close()
+		monitor := &registryMonitor{stop: func() {}}
+		a.monitor = monitor
+		r = a.registration
+		notifyUnixPublication(r.token, true)
+		monitor.notify(1, true)
+		a.activeEpoch = a.nativeEpoch
+		newBefore, freeBefore := newCalls, freeCalls
+		bumpEpoch = true
+		monitor.notify(0, true)
+		if a.registration != r || newCalls != newBefore || freeCalls != freeBefore {
+			t.Fatalf("stale registryChanged triggered rebuild: sameReg=%v new=%d->%d free=%d->%d",
+				a.registration == r, newBefore, newCalls, freeBefore, freeCalls)
+		}
+	})
+
+	t.Run("textLines-panic-keeps-pendingNotify-deferred-until-next-safepoint", func(t *testing.T) {
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+		lib.platform.freeAdapter = func(uintptr) {}
+		lib.platform.updateWindowFocus = func(uintptr, bool) {}
+		lib.platform.updateIfActive = func(_, _, token uintptr) { buildUnixUpdate(token) }
+		var a *UnixAdapter
+		var changedCalls int
+		var trackChanged bool
+		changed := func() {
+			if trackChanged {
+				changedCalls++
+			}
+		}
+		h := &textLinesTestHandler{
+			text: platform.AccessibleText{
+				ID:    "notes",
+				Text:  "abc",
+				Lines: []platform.TextLine{{ID: 1, Start: 0, End: 3, Width: 24, Height: 14, Clusters: []int{1, 1, 1}, WordStarts: []int{0}}},
+			},
+			onTextLines: func(string) {
+				notifyUnixPublication(a.registration.token, false)
+				panic("tl-boom")
+			},
+		}
+		a = lib.NewUnixAdapter(h, 1, func(fn func()) { fn() }, changed, nil)
+		defer a.Close()
+		monitor := &registryMonitor{stop: func() {}}
+		a.monitor = monitor
+		notifyUnixPublication(a.registration.token, true)
+		monitor.notify(1, true)
+		trackChanged = true
+		a.SetRoot(windowTree(&platform.AXNode{ID: "notes", Role: "textfield", Label: "Notes", Value: "abc", Focused: true, Checked: -1}))
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			a.Update()
+		}()
+		if recovered != "tl-boom" || changedCalls != 0 || a.pendingNotify == nil || a.publishing == 0 || a.nativeEpoch == 0 {
+			t.Fatalf("panic unwind ran pendingNotify early: rec=%v changed=%d pending=%v publishing=%d nativeEpoch=%d",
+				recovered, changedCalls, a.pendingNotify != nil, a.publishing, a.nativeEpoch)
+		}
+		a.Update()
+		if changedCalls != 1 || a.pendingNotify != nil || a.publishing != 0 || a.nativeEpoch != 0 {
+			t.Fatalf("next safepoint did not drain pendingNotify: changed=%d pending=%v publishing=%d nativeEpoch=%d",
+				changedCalls, a.pendingNotify != nil, a.publishing, a.nativeEpoch)
+		}
+	})
+
+	t.Run("close-clears-pendingNotify", func(t *testing.T) {
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+		lib.platform.freeAdapter = func(uintptr) {}
+		lib.platform.updateWindowFocus = func(uintptr, bool) {}
+		var changedCalls int
+		var trackChanged bool
+		a := lib.NewUnixAdapter(&unixActionRecorder{}, 1, func(fn func()) { fn() }, func() {
+			if trackChanged {
+				changedCalls++
+			}
+		}, nil)
+		monitor := &registryMonitor{stop: func() {}}
+		a.monitor = monitor
+		notifyUnixPublication(a.registration.token, true)
+		monitor.notify(1, true)
+		trackChanged = true
+		func() {
+			a.leaseEnter()
+			defer a.leaveProtected()
+			notifyUnixPublication(a.registration.token, false)
+			a.Close()
+		}()
+		a.flushAtSafepoint()
+		if changedCalls != 0 || a.pendingNotify != nil || a.handle != 0 {
+			t.Fatalf("Close did not clear pendingNotify: changed=%d pending=%v handle=%#x",
+				changedCalls, a.pendingNotify != nil, a.handle)
+		}
+	})
 }

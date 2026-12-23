@@ -250,6 +250,33 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 				},
 			},
 			{
+				name:    "tamper_interact_presence",
+				root:    Div().Style(plainStyle).OnClick(func(*Cx) {}).ID("ibox"),
+				wantSub: "interact presence mismatch",
+				mutate: func(_ *testing.T, hc *headlessCore) {
+					n := findNodeByID(hc.win.pipeline.tree.rootNode(), "ibox")
+					n.cold.interact = nil
+				},
+			},
+			{
+				name:    "tamper_interact_callback",
+				root:    Div().Style(plainStyle).OnClick(func(*Cx) {}).OnDrag(func(*Cx, DragEvent) {}).ID("icbox"),
+				wantSub: "interact callback presence mismatch",
+				mutate: func(_ *testing.T, hc *headlessCore) {
+					n := findNodeByID(hc.win.pipeline.tree.rootNode(), "icbox")
+					n.cold.interact.onDrag = nil
+				},
+			},
+			{
+				name:    "tamper_interact_wrapper_len",
+				root:    OnPointer(func(*Cx, PointerEvent) bool { return false }, Div().Style(plainStyle).OnClick(func(*Cx) {}).ID("iwbox")),
+				wantSub: "interact wrapper chain len mismatch",
+				mutate: func(_ *testing.T, hc *headlessCore) {
+					n := findNodeByID(hc.win.pipeline.tree.rootNode(), "iwbox")
+					n.cold.interact.wrapPointers = nil
+				},
+			},
+			{
 				name:    "tamper_global_keys_table",
 				root:    Div().GlobalKey(NewGlobalKey()).ID("gkbox"),
 				wantSub: "globalKeys",

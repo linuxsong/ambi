@@ -1,6 +1,7 @@
 package dev_test
 
 import (
+	"math"
 	"testing"
 
 	"github.com/linuxsong/ambi/core"
@@ -59,6 +60,16 @@ func TestHeadlessHitTest(t *testing.T) {
 	}
 	if id, ok := h.HitTest(core.Point{X: 250, Y: 50}); id != 0 || ok {
 		t.Fatalf("out-of-viewport HitTest = (%d, %v), want (0, false)", id, ok)
+	}
+	for _, pt := range []core.Point{
+		{X: float32(math.NaN()), Y: 50},
+		{X: 50, Y: float32(math.NaN())},
+		{X: float32(math.Inf(1)), Y: 50},
+		{X: 50, Y: float32(math.Inf(-1))},
+	} {
+		if id, ok := h.HitTest(pt); id != 0 || ok {
+			t.Fatalf("non-finite HitTest(%+v) = (%d, %v), want (0, false)", pt, id, ok)
+		}
 	}
 
 	h.Close()

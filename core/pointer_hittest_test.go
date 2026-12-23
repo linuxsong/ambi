@@ -392,27 +392,34 @@ func TestDisabledMasksHoverAndActiveWithPaintBindings(t *testing.T) {
 	baseColor := RGB(0x202020)
 	hoverColor := RGB(0xff0000)
 	activeColor := RGB(0x00ff00)
-	disabledColor := RGB(0x606060)
 	focusBorder := RGB(0x00aaff)
 
 	disabled := NewState(true)
 	num := NewState(1)
 	opacityComp := NewComputed(func(rc ReadContext) float32 {
 		if num.Get(rc)%2 == 0 {
-			return 0.5
+			return 0.4
 		}
-		return 1.0
+		return 0.8
 	})
+	paintEvalCount := 0
 	st := NewStyle().Width(80).Height(30).
 		Background(baseColor).
 		Hover(NewStyle().Background(hoverColor).Build()).
 		Active(NewStyle().Background(activeColor).Build()).
 		Focus(NewStyle().Border(2, focusBorder).Build()).
-		Disabled(NewStyle().Background(disabledColor).Build()).
+		Disabled(NewStyle().Radius(12).Build()).
 		Build()
 
 	root := Func(func(cx *Cx) Element {
-		return Div().Style(st).Disabled(disabled.Get(cx)).Paint(PaintBindings{Opacity: opacityComp}).ID("box")
+		return Div().Style(st).Disabled(disabled.Get(cx)).Paint(PaintBindings{
+			Style: func(fc FrameClock, ps *PaintStyleBuilder) {
+				if !IsVerifyReadOnly(fc) {
+					paintEvalCount++
+				}
+				ps.Opacity(opacityComp.Get(fc))
+			},
+		}).ID("box")
 	})
 
 	hc := newOracleHeadless(t, corebridge.HeadlessConfig{Root: root})
@@ -422,36 +429,70 @@ func TestDisabledMasksHoverAndActiveWithPaintBindings(t *testing.T) {
 	hc.win.pipeline.tree.markDirty(box, dirtyStyle)
 	mustOracleFrame(t, hc)
 
-	wantDisabled := toSceneColor(disabledColor.Resolve(hc.app.Theme()))
+	wantBase := toSceneColor(baseColor.Resolve(hc.app.Theme()))
 	wantFocus := toSceneColor(focusBorder.Resolve(hc.app.Theme()))
+	wantBaseAtOpacity := wantBase
+	wantBaseAtOpacity.A *= 0.8
+	wantFocusAtOpacity := wantFocus
+	wantFocusAtOpacity.A *= 0.8
 	q := hc.win.pipeline.render.presentedScene().Quads[0]
-	if q.Fill != wantDisabled {
-		t.Fatalf("disabled fill = %+v, want disabled %+v (hover/active must be masked)", q.Fill, wantDisabled)
+	if box.cold.dynStyle.resolved.bg != baseColor.Resolve(hc.app.Theme()) || q.Fill != wantBaseAtOpacity {
+		t.Fatalf("disabled fill = %+v (resolved=%+v), want base %+v at opacity 0.8 (hover/active must be masked)",
+			q.Fill, box.cold.dynStyle.resolved.bg, wantBaseAtOpacity)
 	}
-	if q.BorderColor != wantFocus {
-		t.Fatalf("disabled focus border = %+v, want %+v (focus must remain)", q.BorderColor, wantFocus)
+	if box.cold.dynStyle.resolved.borderC != focusBorder.Resolve(hc.app.Theme()) || q.BorderColor != wantFocusAtOpacity {
+		t.Fatalf("disabled focus border = %+v (resolved=%+v), want %+v at opacity 0.8 (focus must remain)",
+			q.BorderColor, box.cold.dynStyle.resolved.borderC, wantFocusAtOpacity)
+	}
+	if q.Radii != ([4]float32{12, 12, 12, 12}) {
+		t.Fatalf("disabled radii = %+v, want [12 12 12 12]", q.Radii)
+	}
+	if box.opacity != 0.8 {
+		t.Fatalf("disabled opacity = %v, want 0.8", box.opacity)
 	}
 	if box.cold.dynStyle.lastStateFlags != (flagHasFocus | flagDisabled) {
 		t.Fatalf("lastStateFlags = %#x, want %#x", box.cold.dynStyle.lastStateFlags, flagHasFocus|flagDisabled)
 	}
+	eval0 := paintEvalCount
+	if eval0 != 2 {
+		t.Fatalf("paintEvalCount after initial disabled+state frame = %d, want 2", eval0)
+	}
 
-	// Check-only Computed wake under disabled state must hit :393 zero-repaint short circuit.
+	// Check-only Computed wake under disabled state must hit :393 zero-repaint short circuit
+	// and skip evalNodePaintBindings entirely.
 	p0, l0, r0 := hc.win.pipeline.counters.Paints, hc.win.pipeline.counters.Layouts, hc.win.pipeline.counters.Renders
 	num.Set(3)
 	box.flags &^= flagHasHover
 	hc.win.pipeline.tree.markDirty(box, dirtyStyle)
 	mustOracleFrame(t, hc)
+	if paintEvalCount != eval0 {
+		t.Fatalf("expected :393 short circuit to skip evalNodePaintBindings, got paintEvalCount %d -> %d", eval0, paintEvalCount)
+	}
 	if hc.win.pipeline.counters.Paints != p0 || hc.win.pipeline.counters.Layouts != l0 || hc.win.pipeline.counters.Renders != r0 {
 		t.Fatalf("expected 0-repaint short circuit under disabled hover toggle, got Δ(R,L,P)=(%d,%d,%d)",
 			hc.win.pipeline.counters.Renders-r0, hc.win.pipeline.counters.Layouts-l0, hc.win.pipeline.counters.Paints-p0)
 	}
 
-	// Re-enabling restores active state (which overrides hover) and updates lastStateFlags.
+	// Re-enabling restores active state (which overrides hover), clears disabled radius, and updates lastStateFlags.
 	disabled.Set(false)
 	mustOracleFrame(t, hc)
+	if paintEvalCount != eval0+1 {
+		t.Fatalf("re-enabled paintEvalCount = %d, want %d", paintEvalCount, eval0+1)
+	}
 	wantActive := toSceneColor(activeColor.Resolve(hc.app.Theme()))
-	if got := hc.win.pipeline.render.presentedScene().Quads[0].Fill; got != wantActive {
-		t.Fatalf("re-enabled fill = %+v, want active %+v", got, wantActive)
+	wantActiveAtOpacity := wantActive
+	wantActiveAtOpacity.A *= 0.8
+	q = hc.win.pipeline.render.presentedScene().Quads[0]
+	if box.cold.dynStyle.resolved.bg != activeColor.Resolve(hc.app.Theme()) || q.Fill != wantActiveAtOpacity {
+		t.Fatalf("re-enabled fill = %+v (resolved=%+v), want active %+v at opacity 0.8",
+			q.Fill, box.cold.dynStyle.resolved.bg, wantActiveAtOpacity)
+	}
+	if q.Radii != ([4]float32{}) {
+		t.Fatalf("re-enabled radii = %+v, want zero", q.Radii)
+	}
+	if box.cold.dynStyle.resolved.borderC != focusBorder.Resolve(hc.app.Theme()) || q.BorderColor != wantFocusAtOpacity {
+		t.Fatalf("re-enabled focus border = %+v (resolved=%+v), want %+v at opacity 0.8",
+			q.BorderColor, box.cold.dynStyle.resolved.borderC, wantFocusAtOpacity)
 	}
 	if box.cold.dynStyle.lastStateFlags != (flagHasActive | flagHasFocus) {
 		t.Fatalf("re-enabled lastStateFlags = %#x, want %#x", box.cold.dynStyle.lastStateFlags, flagHasActive|flagHasFocus)
@@ -606,7 +647,7 @@ func TestHitTestGeometryMatrix(t *testing.T) {
 	t.Run("overflow_hidden_rounded_and_inset_border_clips", func(t *testing.T) {
 		t.Parallel()
 		hc := newHeadlessCore(corebridge.HeadlessConfig{
-			Width:  400,
+			Width:  440,
 			Height: 260,
 			Scale:  1,
 			Root: Div(
@@ -638,7 +679,20 @@ func TestHitTestGeometryMatrix(t *testing.T) {
 				Div(absBox("rect-child", -10, -10, 80, 80)).
 					Style(NewStyle().Absolute().Left(140).Top(120).Width(60).Height(60).OverflowHidden().Build()).
 					ID("rect-clip"),
-			).Style(NewStyle().Width(400).Height(260).Build()).ID("root"),
+				// Non-uniform border yielding true elliptical TL inner corner: rx=20, ry=36.
+				Div(absBox("asym-border-child", -20, -4, 100, 100)).
+					Style(NewStyle().Absolute().Left(220).Top(120).Width(100).Height(100).OverflowHidden().
+						BorderTopWidth(4).BorderRightWidth(4).BorderBottomWidth(4).BorderLeftWidth(20).
+						BorderColor(RGB(0x333333)).Radius(40).Build()).
+					ID("asym-border-clip"),
+				// RTL logical border and corner radius: Start maps to right (20), TopStart maps to TR (40).
+				Div(absBox("rtl-clip-child", -4, -4, 100, 100)).
+					Style(NewStyle().Absolute().Left(330).Top(0).Width(100).Height(100).OverflowHidden().
+						LayoutDirection(LayoutDirectionRightToLeft).
+						BorderTopWidth(4).BorderBottomWidth(4).BorderStartWidth(20).BorderEndWidth(4).
+						BorderColor(RGB(0x333333)).RadiusTopStart(40).Build()).
+					ID("rtl-clip"),
+			).Style(NewStyle().Width(440).Height(260).Build()).ID("root"),
 		})
 		defer hc.Close()
 
@@ -657,6 +711,8 @@ func TestHitTestGeometryMatrix(t *testing.T) {
 		degClip, degChild := byID("deg-clip"), byID("deg-child")
 		collapsedClip := byID("collapsed-clip")
 		rectChild := byID("rect-child")
+		asymBorderClip, asymBorderChild := byID("asym-border-clip"), byID("asym-border-child")
+		rtlClip, rtlClipChild := byID("rtl-clip"), byID("rtl-clip-child")
 
 		cases := []struct {
 			name string
@@ -692,6 +748,17 @@ func TestHitTestGeometryMatrix(t *testing.T) {
 			// Zero-radius rectangular clip passes interior and blocks exterior.
 			{"rect_clip_interior_hits_child", Point{X: 170, Y: 150}, rectChild},
 			{"rect_clip_exterior_hits_root", Point{X: 135, Y: 150}, rootID},
+			// True non-uniform elliptical inner corner (rx=20, ry=36):
+			// (246,130) => toward=(14,30) => (14/20)^2+(30/36)^2=1.184 > 1 (clips to parent).
+			// (252,130) => toward=(8,30)  => (8/20)^2+(30/36)^2=0.854 <= 1 (hits child).
+			{"asym_border_ellipse_outside_hits_parent", Point{X: 246, Y: 130}, asymBorderClip},
+			{"asym_border_ellipse_inside_hits_child", Point{X: 252, Y: 130}, asymBorderChild},
+			// RTL logical border (Start=right=20, End=left=4) and RadiusTopStart=TR=40 (inner rx=20, ry=36).
+			{"rtl_clip_square_TL_hits_child", Point{X: 336, Y: 6}, rtlClipChild},
+			{"rtl_clip_right_border_hits_parent", Point{X: 415, Y: 50}, rtlClip},
+			{"rtl_clip_TR_ellipse_outside_hits_parent", Point{X: 404, Y: 10}, rtlClip},
+			{"rtl_clip_TR_ellipse_inside_hits_child", Point{X: 398, Y: 10}, rtlClipChild},
+			{"rtl_clip_TR_outer_arc_misses_to_root", Point{X: 428, Y: 2}, rootID},
 		}
 		for _, tc := range cases {
 			got, ok := hc.win.hitTest(tc.pt)
@@ -822,16 +889,24 @@ func TestCxNodeBounds(t *testing.T) {
 		t.Fatalf("effect rerun NodeBounds failed: calls=%d ok=%v", effectCalls, effectOK)
 	}
 
-	// Forbidden phases must fail-fast panic with lifecyclePhaseError.
+	// Forbidden phases must fail-fast panic with exact op and phase.
 	for _, ph := range []framePhase{phaseBuild, phaseComputed, phaseStyle, phasePaint, phaseMeasure, phaseVerifyReadOnly} {
-		assertPanicsLifecycleError(t, ph.String(), func() {
+		assertPanicsLifecyclePhase(t, "NodeBounds", ph.String(), func() {
 			hc.app.withPhase(ph, func() {
 				_, _ = idleCx.NodeBounds(divRef.NodeID())
 			})
 		})
 	}
+	// VerifyReadOnly guard triggers even while phase == phaseIdle and computedDepth == 0.
+	assertPanicsLifecyclePhase(t, "NodeBounds", phaseVerifyReadOnly.String(), func() {
+		hc.app.verifyCtx = &verifyReadContext{app: hc.app}
+		defer func() {
+			hc.app.verifyCtx = nil
+		}()
+		_, _ = idleCx.NodeBounds(divRef.NodeID())
+	})
 	// VerifyReadOnly takes precedence even when computedDepth > 0.
-	assertPanicsLifecycleError(t, "VerifyReadOnly+computedDepth", func() {
+	assertPanicsLifecyclePhase(t, "NodeBounds", phaseVerifyReadOnly.String(), func() {
 		vrc := &verifyReadContext{app: hc.app}
 		hc.app.verifyCtx = vrc
 		hc.app.computedDepth = 1
@@ -848,4 +923,22 @@ func TestCxNodeBounds(t *testing.T) {
 	if got, ok := idleCx.NodeBounds(oldID); ok || got != (Rect{}) {
 		t.Fatalf("closed NodeBounds = (%+v, %v), want ({}, false)", got, ok)
 	}
+}
+
+func assertPanicsLifecyclePhase(t *testing.T, wantOp, wantPhase string, fn func()) {
+	t.Helper()
+	defer func() {
+		r := recover()
+		if r == nil {
+			t.Fatalf("%s/%s: expected lifecyclePhaseError panic", wantOp, wantPhase)
+		}
+		lpe, ok := r.(lifecyclePhaseError)
+		if !ok {
+			t.Fatalf("%s/%s: recovered %T (%v), want lifecyclePhaseError", wantOp, wantPhase, r, r)
+		}
+		if lpe.op != wantOp || lpe.phase != wantPhase {
+			t.Fatalf("%s/%s: got lifecyclePhaseError{op:%q, phase:%q}", wantOp, wantPhase, lpe.op, lpe.phase)
+		}
+	}()
+	fn()
 }

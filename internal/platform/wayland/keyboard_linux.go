@@ -213,19 +213,23 @@ func (s *inputSeat) otherKeyboardFocus(w *window) bool {
 	return false
 }
 
+func (s *inputSeat) canDeliverKey(w *window) bool {
+	return w.acceptsVisibleInput() && w.handler != nil && s.state != 0 && !s.inputStopped()
+}
+
 func (s *inputSeat) keyboardEvent(op uint32, a []uintptr) {
 	switch op {
 	case 0: // keymap
 		s.setKeymap(uint32(a[0]), int(int32(a[1])), int(uint32(a[2])))
 	case 1: // enter: the keys in the array are already held; do not replay them.
-		if len(a) < 2 {
+		if len(a) < 2 || s.inputStopped() {
 			return
 		}
 		w := s.p.windows[a[1]]
 		if w != nil && w.closed {
 			w = nil
 		}
-		if w != nil && w.retiringInput {
+		if w != nil && !w.acceptsVisibleInput() {
 			if w == s.focused {
 				return
 			}
@@ -246,7 +250,7 @@ func (s *inputSeat) keyboardEvent(op uint32, a []uintptr) {
 		if len(a) < 4 {
 			return
 		}
-		if s.focused != nil && !s.focused.closed && !s.focused.retiringInput && uint32(a[3]) < 2 {
+		if s.focused.acceptsVisibleInput() && !s.inputStopped() && uint32(a[3]) < 2 {
 			s.recordSerial(uint32(a[0]), s.focused)
 		}
 		code := uint32(a[2]) + 8
@@ -257,7 +261,7 @@ func (s *inputSeat) keyboardEvent(op uint32, a []uintptr) {
 			}
 			s.key(code, false, false, inputTime(uint32(a[1])))
 		case 1:
-			if s.state != 0 && s.focused != nil && !s.focused.closed && !s.focused.retiringInput && s.x.repeats(s.keymap, code) != 0 {
+			if s.canDeliverKey(s.focused) && s.x.repeats(s.keymap, code) != 0 {
 				s.stopRepeat()
 				if s.repeatRate > 0 {
 					s.repeatKey = code
@@ -316,23 +320,27 @@ func (s *inputSeat) repeatTick(epoch uint64, at time.Time) {
 	if s.repeatEpoch != epoch {
 		return
 	}
-	if s.focused == nil || s.focused.closed || s.focused.retiringInput || s.inputStopped() {
+	if !s.canDeliverKey(s.focused) {
 		s.stopRepeat()
 		return
 	}
 	s.key(s.repeatKey, true, true, at)
 	if s.repeatEpoch == epoch {
-		s.scheduleRepeat(s.repeatRate)
+		if s.canDeliverKey(s.focused) {
+			s.scheduleRepeat(s.repeatRate)
+		} else {
+			s.stopRepeat()
+		}
 	}
 }
 
 func (s *inputSeat) key(code uint32, down, repeat bool, at time.Time) {
 	w := s.focused
-	if w == nil || w.closed || w.retiringInput || w.handler == nil || s.state == 0 {
+	if !s.canDeliverKey(w) {
 		return
 	}
 	w.resumeInput()
-	if s.focused != w || w.closed || w.retiringInput || s.state == 0 {
+	if s.focused != w || !s.canDeliverKey(w) {
 		return
 	}
 	x := s.x
@@ -364,7 +372,7 @@ func (s *inputSeat) key(code uint32, down, repeat bool, at time.Time) {
 		TextInputCandidate: text != "" && mods&(platform.ModCtrl|platform.ModAlt|platform.ModCmd) == 0,
 	}
 	used := w.handler.Key(key)
-	if !used && s.focused == w && key.TextInputCandidate {
+	if !used && s.focused == w && s.canDeliverKey(w) && key.TextInputCandidate {
 		if platform.MeasureInputTime {
 			platform.NoteInputTime(w.handler, at)
 		}

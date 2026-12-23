@@ -250,7 +250,7 @@ func (s *inputSeat) touchFrameStale(frameCancelGen uint64) bool {
 
 func (s *inputSeat) touchDownStillValid(op *pendingTouchOp, frameCancelGen uint64) bool {
 	w := op.downWindow
-	return w != nil && s.touch.cancelGen == frameCancelGen && w.inputGen == op.downGen &&
+	return w != nil && !s.touchFrameStale(frameCancelGen) && w.inputGen == op.downGen &&
 		s.directCanStartOn(w) && s.touchIndexByID(op.id) < 0
 }
 
@@ -437,7 +437,7 @@ func (s *inputSeat) applyTouchDown(op *pendingTouchOp, frameCancelGen uint64) (p
 	}
 	if !chromeOnly {
 		w.resumeInput()
-		if s.touch.cancelGen == frameCancelGen && w.inputGen == op.downGen &&
+		if !s.touchFrameStale(frameCancelGen) && w.inputGen == op.downGen &&
 			s.acceptsVisiblePointer(w) && s.touchIndexByPointerID(pointerID) >= 0 {
 			w.handler.Pointer(downEv)
 		}

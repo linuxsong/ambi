@@ -84,7 +84,7 @@ func (s *inputSeat) textInputEvent(op uint32, a []uintptr) {
 		}
 		prev := s.textWindow
 		s.textWindow = nil
-		s.resetTextInputForWindow(prev, false, false)
+		s.resetTextInputForWindow(prev, false)
 		if s.textInputProxy == 0 || s.p == nil {
 			return
 		}
@@ -101,7 +101,7 @@ func (s *inputSeat) textInputEvent(op uint32, a []uintptr) {
 		if s.textWindow != nil && a[0] != 0 && s.textWindow.surface == a[0] {
 			prev := s.textWindow
 			s.textWindow = nil
-			s.resetTextInputForWindow(prev, false, false)
+			s.resetTextInputForWindow(prev, false)
 		}
 	case 2: // preedit_string
 		if len(a) < 2 {
@@ -156,17 +156,10 @@ func (s *inputSeat) currentTextField() bool {
 }
 
 func (s *inputSeat) resetTextInput(disable bool) {
-	s.resetTextInputForWindow(s.textWindow, disable, false)
+	s.resetTextInputForWindow(s.textWindow, disable)
 }
 
-// resetTextInputOnHide disables active text input when a window is hiding:
-// w.hidden is already true so reentrant SetTextInput cannot re-enable it, while
-// one final Preedit("", 0) is still dispatched to clear any active composition.
-func (s *inputSeat) resetTextInputOnHide() {
-	s.resetTextInputForWindow(s.textWindow, true, true)
-}
-
-func (s *inputSeat) resetTextInputForWindow(w *window, disable, allowHidden bool) {
+func (s *inputSeat) resetTextInputForWindow(w *window, disable bool) {
 	prevField := s.field
 	// Clear internal state before protocol disable and synchronous Preedit
 	// dispatch so reentrant SetTextInput/Close never observes stale state or
@@ -181,7 +174,7 @@ func (s *inputSeat) resetTextInputForWindow(w *window, disable, allowHidden bool
 		s.p.send(s.textInputProxy, 2)
 		s.commitTextInput("disable")
 	}
-	if s.matchesTextField(w, prevField, allowHidden) {
+	if s.matchesTextField(w, prevField, false) {
 		w.handler.Preedit("", 0)
 	}
 }

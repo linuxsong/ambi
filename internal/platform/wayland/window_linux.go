@@ -1204,8 +1204,11 @@ func (w *window) activateSurface() {
 			w.deferred = wlConfigureState{}
 			w.applyConfigure(snap)
 		}
-		if !w.closed {
+		if !w.closed && w.handler != nil {
 			w.handler.VisibilityChanged(true)
+		}
+		if w.acceptsVisibleInput() {
+			w.applyCursorForSeats()
 		}
 	}
 	w.requestActivation()

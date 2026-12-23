@@ -391,17 +391,9 @@ func (s *inputSeat) dragLeave() {
 }
 
 func (s *inputSeat) dropDrag() {
-	s.dropDragWithClosed(false)
-}
-
-func (s *inputSeat) dropDragForClose() {
-	s.dropDragWithClosed(true)
-}
-
-func (s *inputSeat) dropDragWithClosed(closing bool) {
 	d := s.drag
 	s.drag = seatDragState{}
-	if d.window != nil && (closing || !d.window.closed) {
+	if d.window != nil && !d.window.closed {
 		if eh, ok := d.window.handler.(platform.ExternalDragHandler); ok {
 			eh.ExternalDrag(d.window, platform.ExternalDragEvent{Kind: platform.ExternalDragLeave})
 		}

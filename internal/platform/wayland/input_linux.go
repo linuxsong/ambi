@@ -157,7 +157,7 @@ func (i *input) removeSeat(name uint32) {
 		s.closeDataDevice()
 		prevText := s.textWindow
 		s.textWindow = nil
-		s.resetTextInputForWindow(prevText, false, false)
+		s.resetTextInputForWindow(prevText, false)
 		s.p.release(s.textInputProxy, 0)
 		s.textInputProxy = 0
 		s.closeTablet()
@@ -276,6 +276,10 @@ func (i *input) retireWindow(w *window, mode windowRetireMode) {
 	for idx := range snaps {
 		retirePhase2(w, mode, &snaps[idx])
 	}
+	w.retiringInput = prev
+	if !prev && w.acceptsVisibleInput() {
+		w.applyCursorForSeats()
+	}
 }
 
 func (s *inputSeat) retirePhase1(w *window, mode windowRetireMode) seatRetireSnapshot {
@@ -292,7 +296,7 @@ func (s *inputSeat) retirePhase1(w *window, mode windowRetireMode) seatRetireSna
 	if s.pointed == w {
 		snap.mouseScroll = s.scroll.active != 0
 		s.scroll = pointerScroll{}
-		snap.mousePressed = s.retireMouseHeld(true)
+		snap.mousePressed = s.retireMouseHeld()
 		s.clicks = 0
 		s.downClicks = [platform.PointerButtonCount]int{}
 		if mode == retireClose {
@@ -463,12 +467,10 @@ func (s *inputSeat) releaseMouseButton(phase platform.PointerPhase, bit platform
 	s.pressedButtons &^= bit
 }
 
-func (s *inputSeat) retireMouseHeld(preserveDebt bool) platform.PointerButtons {
+func (s *inputSeat) retireMouseHeld() platform.PointerButtons {
 	pressed := s.pressedButtons
+	s.ignoredButtons |= pressed
 	s.pressedButtons = 0
-	if !preserveDebt {
-		s.ignoredButtons = 0
-	}
 	return pressed
 }
 
@@ -511,7 +513,7 @@ func (s *inputSeat) pointerLeave() {
 		s.input.flushPendingMotion(s.input.pendingMotion.seat != s)
 	}
 	w := s.pointed
-	pressed := s.retireMouseHeld(true)
+	pressed := s.retireMouseHeld()
 	if s.pinchWindow != nil && s.pinchWindow == w {
 		if s.inputStopped() {
 			s.pinchWindow, s.pinchScale = nil, 0

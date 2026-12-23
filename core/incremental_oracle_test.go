@@ -83,16 +83,54 @@ func newOracleHeadless(t *testing.T, cfg corebridge.HeadlessConfig) *headlessCor
 		cfg.VerifyIncrementalSet = true
 		cfg.VerifyIncremental = true
 	}
-	return newTestHeadless(t, cfg)
+	hc := newTestHeadless(t, cfg)
+	if err := hc.win.pipeline.lastVerifyErr; err != nil {
+		hc.Close()
+		t.Fatalf("initial frame incremental verify failed: %v", err)
+	}
+	return hc
 }
 
-func mustOracleMismatch(t *testing.T, label string, err error) {
+func mustOracleMismatch(t *testing.T, label string, err error, wantSub string) {
 	t.Helper()
 	if err == nil {
 		t.Fatalf("%s: expected oracleMismatchError, got nil", label)
 	}
 	if _, ok := errors.AsType[oracleMismatchError](err); !ok {
 		t.Fatalf("%s: got %T (%v), want oracleMismatchError", label, err, err)
+	}
+	if wantSub != "" && !strings.Contains(err.Error(), wantSub) {
+		t.Fatalf("%s: error %q missing substring %q", label, err.Error(), wantSub)
+	}
+}
+
+func mustOracleFrame(t *testing.T, hc *headlessCore) {
+	t.Helper()
+	hc.Frame()
+	if err := hc.win.pipeline.lastVerifyErr; err != nil {
+		t.Fatalf("frame incremental verify failed: %v", err)
+	}
+}
+
+func assertParagraphPublicFieldsEqual(t *testing.T, a, b *text.Paragraph) {
+	t.Helper()
+	if a == nil || b == nil {
+		t.Fatalf("expected non-nil paragraphs: a=%v b=%v", a, b)
+	}
+	if a.Width != b.Width || a.Height != b.Height || a.LineHeight != b.LineHeight ||
+		a.Truncated != b.Truncated || a.EmptyRightToLeft != b.EmptyRightToLeft ||
+		a.Baseline != b.Baseline || len(a.Lines) != len(b.Lines) {
+		t.Fatalf("paragraph header differs: a=%+v b=%+v", a, b)
+	}
+	for i := range a.Lines {
+		la, lb := &a.Lines[i], &b.Lines[i]
+		if la.Start != lb.Start || la.End != lb.End || la.RightToLeft != lb.RightToLeft ||
+			la.Width != lb.Width || la.InkLeft != lb.InkLeft || la.InkRight != lb.InkRight ||
+			la.GlyphLeft != lb.GlyphLeft || la.GlyphRight != lb.GlyphRight ||
+			la.Ascent != lb.Ascent || la.Descent != lb.Descent || la.Top() != lb.Top() ||
+			la.Height != lb.Height || la.Baseline != lb.Baseline || !slices.Equal(la.Glyphs, lb.Glyphs) {
+			t.Fatalf("line[%d] public fields differ: a=%+v b=%+v", i, la, lb)
+		}
 	}
 }
 
@@ -106,73 +144,125 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 		hoverStyle := NewStyle().Width(60).Height(30).Background(RGB(0x202020)).
 			Hover(NewStyle().Background(RGB(0x993300)).Build()).
 			Build()
+		hoverAltStyle := NewStyle().Width(60).Height(30).Background(RGB(0x202020)).
+			Hover(NewStyle().Background(RGB(0x0055aa)).Build()).
+			Build()
 		plainStyle := NewStyle().Width(60).Height(30).Background(RGB(0x101010)).Build()
 		altStyle := NewStyle().Width(60).Height(30).Background(RGB(0x444444)).Build()
 
 		cases := []struct {
-			name   string
-			root   Element
-			mutate func(hc *headlessCore)
+			name    string
+			root    Element
+			wantSub string
+			mutate  func(t *testing.T, hc *headlessCore)
 		}{
 			{
-				name: "tamper_bounds",
-				root: Div().Style(plainStyle).ID("box"),
-				mutate: func(hc *headlessCore) {
+				name:    "tamper_bounds",
+				root:    Div().Style(plainStyle).ID("box"),
+				wantSub: "geometry mismatch",
+				mutate: func(_ *testing.T, hc *headlessCore) {
 					n := findNodeByID(hc.win.pipeline.tree.rootNode(), "box")
 					n.bounds.Width += 5
 				},
 			},
 			{
-				name: "tamper_text_content",
-				root: Text("hello").ID("txt"),
-				mutate: func(hc *headlessCore) {
+				name:    "tamper_text_content",
+				root:    Text("hello").ID("txt"),
+				wantSub: "text semantics mismatch",
+				mutate: func(_ *testing.T, hc *headlessCore) {
 					n := findNodeByID(hc.win.pipeline.tree.rootNode(), "txt")
 					n.cold.text.content = "drifted"
 				},
 			},
 			{
-				name: "stale_declared_style",
-				root: Div().Style(plainStyle).ID("sbox"),
-				mutate: func(hc *headlessCore) {
+				name:    "tamper_paragraph_unexported_src",
+				root:    Text("hello\nworld").Style(NewStyle().MaxLines(1).Build()).ID("txt"),
+				wantSub: "text paragraph mismatch",
+				mutate: func(t *testing.T, hc *headlessCore) {
+					t.Helper()
+					n := findNodeByID(hc.win.pipeline.tree.rootNode(), "txt")
+					mt := n.cold.text
+					st := mt.buildTextStyle(mt.lastScale, mt.lastRTL)
+					opt := mt.layoutOptions(mt.lastMaxWidth, mt.lastWrap, mt.lastBreakWords, mt.lastScale)
+					altPara := hc.win.pipeline.fonts.Layout("hello\nother", st, opt)
+					assertParagraphPublicFieldsEqual(t, mt.para, altPara)
+					mt.para = altPara
+				},
+			},
+			{
+				name:    "stale_declared_style",
+				root:    Div().Style(plainStyle).ID("sbox"),
+				wantSub: "declaredStyle mismatch",
+				mutate: func(_ *testing.T, hc *headlessCore) {
 					n := findNodeByID(hc.win.pipeline.tree.rootNode(), "sbox")
 					n.declaredStyle = altStyle
 				},
 			},
 			{
-				name: "hover_flag_without_dirty_style",
-				root: Div().Style(hoverStyle).ID("hbox"),
-				mutate: func(hc *headlessCore) {
+				name:    "stale_declared_hover_state_only",
+				root:    Div().Style(hoverStyle).ID("shbox"),
+				wantSub: "declaredStyle mismatch",
+				mutate: func(_ *testing.T, hc *headlessCore) {
+					n := findNodeByID(hc.win.pipeline.tree.rootNode(), "shbox")
+					n.declaredStyle = hoverAltStyle
+				},
+			},
+			{
+				name:    "hover_flag_without_dirty_style",
+				root:    Div().Style(hoverStyle).ID("hbox"),
+				wantSub: "resolved dynamic style mismatch",
+				mutate: func(_ *testing.T, hc *headlessCore) {
 					n := findNodeByID(hc.win.pipeline.tree.rootNode(), "hbox")
 					n.flags |= flagHasHover
 				},
 			},
 			{
-				name: "transparent_host_opacity",
-				root: Func(func(*Cx) Element { return Div().Style(plainStyle) }),
-				mutate: func(hc *headlessCore) {
+				name:    "transparent_host_opacity",
+				root:    Func(func(*Cx) Element { return Div().Style(plainStyle) }),
+				wantSub: "opacity main=",
+				mutate: func(_ *testing.T, hc *headlessCore) {
 					hc.win.pipeline.tree.rootNode().opacity = 0.5
 				},
 			},
 			{
-				name: "transparent_host_content_size",
-				root: Func(func(*Cx) Element { return Div().Style(plainStyle) }),
-				mutate: func(hc *headlessCore) {
+				name:    "transparent_host_content_size",
+				root:    Func(func(*Cx) Element { return Div().Style(plainStyle) }),
+				wantSub: "geometry mismatch",
+				mutate: func(_ *testing.T, hc *headlessCore) {
 					hc.win.pipeline.tree.rootNode().contentSize.Width = 99
 				},
 			},
 			{
-				name: "transparent_host_arena_flags_dir",
-				root: Func(func(*Cx) Element { return Div().Style(plainStyle) }),
-				mutate: func(hc *headlessCore) {
+				name:    "transparent_host_arena_flags_dir",
+				root:    Func(func(*Cx) Element { return Div().Style(plainStyle) }),
+				wantSub: "layoutDir main=",
+				mutate: func(_ *testing.T, hc *headlessCore) {
 					hc.win.pipeline.tree.rootNode().setEffectiveLayoutDir(LayoutDirectionRightToLeft)
 				},
 			},
 			{
-				name: "swap_same_value_paint_state_source",
-				root: Div().Style(plainStyle).Paint(PaintBindings{Background: stA}).ID("pbox"),
-				mutate: func(hc *headlessCore) {
+				name:    "swap_same_value_paint_state_source",
+				root:    Div().Style(plainStyle).Paint(PaintBindings{Background: stA}).ID("pbox"),
+				wantSub: "PaintBindings mismatch",
+				mutate: func(_ *testing.T, hc *headlessCore) {
 					n := findNodeByID(hc.win.pipeline.tree.rootNode(), "pbox")
 					n.cold.paintBindings.Background = stB
+				},
+			},
+			{
+				name:    "tamper_global_keys_table",
+				root:    Div().GlobalKey(NewGlobalKey()).ID("gkbox"),
+				wantSub: "globalKeys",
+				mutate: func(_ *testing.T, hc *headlessCore) {
+					hc.win.pipeline.tree.globalKeys[NewGlobalKey()] = hc.win.pipeline.tree.rootNode().id
+				},
+			},
+			{
+				name:    "tamper_live_flag_dead",
+				root:    Column(Div().Style(plainStyle)),
+				wantSub: "dead flag set on live tree node",
+				mutate: func(_ *testing.T, hc *headlessCore) {
+					hc.win.pipeline.tree.rootNode().children[0].flags |= flagDead
 				},
 			},
 		}
@@ -185,10 +275,10 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 				if err := hc.VerifyIncremental(); err != nil {
 					t.Fatalf("clean VerifyIncremental() = %v, want nil", err)
 				}
-				tc.mutate(hc)
-				mustOracleMismatch(t, tc.name+" VerifyIncremental", hc.VerifyIncremental())
+				tc.mutate(t, hc)
+				mustOracleMismatch(t, tc.name+" VerifyIncremental", hc.VerifyIncremental(), tc.wantSub)
 				hc.Frame()
-				mustOracleMismatch(t, tc.name+" idle Frame", hc.win.pipeline.lastVerifyErr)
+				mustOracleMismatch(t, tc.name+" idle Frame", hc.win.pipeline.lastVerifyErr, tc.wantSub)
 				if errs := hc.Errors(); len(errs) == 0 {
 					t.Fatalf("%s: expected Errors() to include lastVerifyErr", tc.name)
 				}
@@ -211,7 +301,7 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 			App:         app,
 			ManualClock: true,
 			Root: Func(func(*Cx) Element {
-				return Text(extLabel).ID("ext")
+				return Text(extLabel).Style(NewStyle().Width(60).Height(20).Build()).ID("ext")
 			}),
 		})
 		defer hc.Close()
@@ -222,9 +312,9 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 		resolvesBefore := waiter.resolves
 
 		extLabel = "v2"
-		mustOracleMismatch(t, "external var VerifyIncremental", hc.VerifyIncremental())
+		mustOracleMismatch(t, "external var VerifyIncremental", hc.VerifyIncremental(), "geometry mismatch")
 		hc.Frame()
-		mustOracleMismatch(t, "external var idle Frame", hc.win.pipeline.lastVerifyErr)
+		mustOracleMismatch(t, "external var idle Frame", hc.win.pipeline.lastVerifyErr, "geometry mismatch")
 		if hc.Counters() != countersBefore {
 			t.Fatalf("idle Frame mutated counters: before=%+v after=%+v", countersBefore, hc.Counters())
 		}
@@ -248,7 +338,7 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 		hcFunc := newOracleHeadless(t, corebridge.HeadlessConfig{
 			Root: Func(func(*Cx) Element {
 				return MountWith(struct{ render func() Element }{
-					render: func() Element { return Text(extProp) },
+					render: func() Element { return Text(extProp).Style(NewStyle().Width(60).Height(20).Build()) },
 				}, func(_ *InitContext, props ReadSource[struct{ render func() Element }]) *oracleCompProbe {
 					return &oracleCompProbe{
 						buildFn: func(cx *Cx) Element {
@@ -263,9 +353,78 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 			t.Fatalf("clean func-props VerifyIncremental() = %v", err)
 		}
 		extProp = "p2"
-		mustOracleMismatch(t, "func-props VerifyIncremental", hcFunc.VerifyIncremental())
+		mustOracleMismatch(t, "func-props VerifyIncremental", hcFunc.VerifyIncremental(), "geometry mismatch")
 		hcFunc.Frame()
-		mustOracleMismatch(t, "func-props idle Frame", hcFunc.win.pipeline.lastVerifyErr)
+		mustOracleMismatch(t, "func-props idle Frame", hcFunc.win.pipeline.lastVerifyErr, "geometry mismatch")
+	})
+
+	t.Run("root_computed_check_no_flush", func(t *testing.T) {
+		t.Parallel()
+		base := NewState(1)
+		selRuns := 0
+		sel := NewSelector(func(rc ReadContext) int {
+			if !IsVerifyReadOnly(rc) {
+				selRuns++
+			}
+			return base.Get(rc)
+		})
+		compRuns := 0
+		derived := NewComputed(func(rc ReadContext) bool {
+			if !IsVerifyReadOnly(rc) {
+				compRuns++
+			}
+			if base.Get(rc) == 1 {
+				return false
+			}
+			return sel.Is(rc, 99)
+		})
+		hc := newOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Column(Each([]int{0}, func(int) string { return "k" }, func(cx *Cx, _, _ int) Element {
+				return Text(fmt.Sprintf("%v", derived.Get(cx)))
+			})),
+		})
+		defer hc.Close()
+		if compRuns != 1 || selRuns != 0 {
+			t.Fatalf("after frame 1: compRuns=%d selRuns=%d, want 1/0", compRuns, selRuns)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("settled VerifyIncremental() = %v, want nil", err)
+		}
+
+		base.Set(2)
+		if hc.app.isBusyOrPending() || hc.win.pipeline.hasPendingLifecycleWork() {
+			t.Fatal("expected app and lifecycle idle right after base.Set(2)")
+		}
+		if hc.win.pipeline.tree.rootSub.state != computedCheck {
+			t.Fatalf("rootSub.state = %v, want computedCheck", hc.win.pipeline.tree.rootSub.state)
+		}
+		if hc.win.pipeline.tree.rootNode().dirty&framePhaseDirtyMask != 0 {
+			t.Fatalf("expected clean root dirty bits, got 0x%x", hc.win.pipeline.tree.rootNode().dirty&framePhaseDirtyMask)
+		}
+		if derived.core.state != computedDirty {
+			t.Fatalf("derived.core.state = %v, want computedDirty", derived.core.state)
+		}
+		if compRuns != 1 || selRuns != 0 {
+			t.Fatalf("before VerifyIncremental: compRuns=%d selRuns=%d, want 1/0", compRuns, selRuns)
+		}
+
+		err := hc.VerifyIncremental()
+		if !errors.Is(err, errVerifyIncrementalPendingWork) {
+			t.Fatalf("root computedCheck VerifyIncremental() = %v, want errVerifyIncrementalPendingWork", err)
+		}
+		if compRuns != 1 || selRuns != 0 || hc.win.pipeline.tree.rootSub.state != computedCheck || derived.core.state != computedDirty {
+			t.Fatalf("VerifyIncremental flushed graph: compRuns=%d selRuns=%d rootSub=%v derived=%v",
+				compRuns, selRuns, hc.win.pipeline.tree.rootSub.state, derived.core.state)
+		}
+
+		mustOracleFrame(t, hc)
+		if compRuns != 2 || selRuns != 1 || hc.win.pipeline.tree.rootSub.state != computedClean {
+			t.Fatalf("after settle frame: compRuns=%d selRuns=%d rootSub=%v, want 2/1/clean",
+				compRuns, selRuns, hc.win.pipeline.tree.rootSub.state)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("after settle VerifyIncremental() = %v, want nil", err)
+		}
 	})
 
 	t.Run("pending_work_gates_and_no_selector_flush", func(t *testing.T) {
@@ -367,7 +526,7 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 		// Re-entrant call inside reference Build.
 		var reenterErr error
 		var hcRe *headlessCore
-		hcRe = newOracleHeadless(t, corebridge.HeadlessConfig{
+		hcRe = newTestHeadless(t, corebridge.HeadlessConfig{
 			VerifyIncrementalSet: true,
 			VerifyIncremental:    false,
 			Root: Func(func(cx *Cx) Element {
@@ -386,7 +545,7 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 		}
 
 		// Non-window visual root Phase 4a fallback stays unsettled until next Frame.
-		hcNW := newOracleHeadless(t, corebridge.HeadlessConfig{
+		hcNW := newTestHeadless(t, corebridge.HeadlessConfig{
 			VerifyIncrementalSet: true,
 			VerifyIncremental:    false,
 			Root: Div(
@@ -470,7 +629,7 @@ func TestIncrementalOracleMountWithAndIdentity(t *testing.T) {
 		t.Fatalf("expected 1 init, got peek=%d getNil=%d", initPeek, initGetNil)
 	}
 	bgProp.Set(RGB(0x884411))
-	hcInit.Frame()
+	mustOracleFrame(t, hcInit)
 	if err := hcInit.VerifyIncremental(); err != nil {
 		t.Fatalf("MountWith PaintBindings VerifyIncremental() = %v", err)
 	}
@@ -540,8 +699,8 @@ func TestIncrementalOracleMountWithAndIdentity(t *testing.T) {
 	})
 	defer hcProps.Close()
 	tick.Set(1)
-	hcProps.Frame()
-	hcProps.Frame()
+	mustOracleFrame(t, hcProps)
+	mustOracleFrame(t, hcProps)
 	if err := hcProps.VerifyIncremental(); err != nil {
 		t.Fatalf("ADR-129 props/value-comp VerifyIncremental() = %v", err)
 	}
@@ -627,16 +786,19 @@ func TestIncrementalOracleMountWithAndIdentity(t *testing.T) {
 	})
 	defer hcRK.Close()
 	ebTick.Set(1)
-	hcRK.Frame()
+	mustOracleFrame(t, hcRK)
 	if _, err := hcRK.Inspect("rk-fb"); err != nil {
 		t.Fatalf("expected boundary to stay failed for equal *int ResetKey: %v", err)
 	}
 	ebFail = false
 	resetVal = 2
 	ebTick.Set(2)
-	hcRK.Frame()
+	mustOracleFrame(t, hcRK)
 	if _, err := hcRK.Inspect("rk-ok"); err != nil {
 		t.Fatalf("expected boundary to recover for changed *int ResetKey: %v", err)
+	}
+	if err := hcRK.VerifyIncremental(); err != nil {
+		t.Fatalf("hcRK VerifyIncremental() = %v", err)
 	}
 }
 
@@ -669,9 +831,9 @@ func TestIncrementalOracleGlobalKeyAndBoundary(t *testing.T) {
 	migNode := findNodeByID(hcMig.win.pipeline.tree.rootNode(), "mig")
 	migNode.flags |= flagHasHover
 	hcMig.win.pipeline.tree.markDirty(migNode, dirtyStyle)
-	hcMig.Frame()
+	mustOracleFrame(t, hcMig)
 	moved.Set(true)
-	hcMig.Frame()
+	mustOracleFrame(t, hcMig)
 	if inits != 1 {
 		t.Fatalf("GlobalKey migration re-initialized child: inits=%d, want 1", inits)
 	}
@@ -709,9 +871,12 @@ func TestIncrementalOracleGlobalKeyAndBoundary(t *testing.T) {
 	})
 	defer hcSym.Close()
 	symFail.Set(true)
-	hcSym.Frame()
+	mustOracleFrame(t, hcSym)
 	if symInits != 1 {
 		t.Fatalf("symmetric_migration re-initialized GK: inits=%d want 1", symInits)
+	}
+	if err := hcSym.VerifyIncremental(); err != nil {
+		t.Fatalf("symmetric_migration VerifyIncremental() = %v", err)
 	}
 
 	// 3. New GK created inside build then Fail then reused in fallback hits tombstone errDuplicateGlobalKey.
@@ -737,27 +902,35 @@ func TestIncrementalOracleGlobalKeyAndBoundary(t *testing.T) {
 				)
 			},
 			func(err error, _ func()) Element {
-				outerErr = err
-				return Text("outer-caught")
+				return Func(func(bcx *Cx) Element {
+					if !IsVerifyReadOnly(bcx) {
+						outerErr = err
+					}
+					return Text("outer-caught")
+				})
 			},
 		),
 	})
 	defer hcDupGK.Close()
 	dupFail.Set(true)
-	hcDupGK.Frame()
+	mustOracleFrame(t, hcDupGK)
 	if !errors.Is(outerErr, errDuplicateGlobalKey) {
 		t.Fatalf("expected errDuplicateGlobalKey tombstone, got %v", outerErr)
 	}
+	if err := hcDupGK.VerifyIncremental(); err != nil {
+		t.Fatalf("dupGK tombstone VerifyIncremental() = %v", err)
+	}
 
-	// 4. Adding/removing ResetKey(nil), retry() reusing fallback component, and non-EB parent replacement.
+	// 4. Adding/removing ResetKey(nil) while failed, retry() reusing fallback component, and non-EB parent replacement.
 	hasRK := NewState(false)
-	failBody := true
+	failBody := NewState(true)
 	var retryFn func()
 	hcRKNil := newOracleHeadless(t, corebridge.HeadlessConfig{
 		Root: Func(func(cx *Cx) Element {
+			f := failBody.Get(cx)
 			eb := ErrorBoundary(
 				func(*Cx) Element {
-					if failBody {
+					if f {
 						return Fail(errors.New("rk-nil"))
 					}
 					return Text("recovered").ID("rec-nil")
@@ -768,7 +941,7 @@ func TestIncrementalOracleGlobalKeyAndBoundary(t *testing.T) {
 							retryFn = retry
 						}
 						return Mount(func(*InitContext) *oracleCompProbe {
-							return &oracleCompProbe{buildFn: func(*Cx) Element { return Text("fb-comp") }}
+							return &oracleCompProbe{buildFn: func(*Cx) Element { return Text("fb-comp").ID("fb-comp") }}
 						})
 					})
 				},
@@ -780,19 +953,36 @@ func TestIncrementalOracleGlobalKeyAndBoundary(t *testing.T) {
 		}),
 	})
 	defer hcRKNil.Close()
-	failBody = false
+	failBody.Set(false)
 	hasRK.Set(true)
-	hcRKNil.Frame()
+	mustOracleFrame(t, hcRKNil)
 	if _, err := hcRKNil.Inspect("rec-nil"); err != nil {
 		t.Fatalf("adding ResetKey(nil) did not reset boundary: %v", err)
 	}
-	failBody = true
+	// Re-enter failed state with ResetKey(nil), then remove ResetKey(nil) to verify symmetric reset.
+	failBody.Set(true)
+	mustOracleFrame(t, hcRKNil)
+	if _, err := hcRKNil.Inspect("fb-comp"); err != nil {
+		t.Fatalf("expected fb-comp while failed with ResetKey(nil): %v", err)
+	}
+	failBody.Set(false)
 	hasRK.Set(false)
-	hcRKNil.Frame()
-	failBody = false
+	mustOracleFrame(t, hcRKNil)
+	if _, err := hcRKNil.Inspect("rec-nil"); err != nil {
+		t.Fatalf("removing ResetKey(nil) did not reset boundary: %v", err)
+	}
+	failBody.Set(true)
+	mustOracleFrame(t, hcRKNil)
+	failBody.Set(false)
 	hcRKNil.Run(func(any) { retryFn() })
+	if err := hcRKNil.win.pipeline.lastVerifyErr; err != nil {
+		t.Fatalf("retry() frame verify failed: %v", err)
+	}
 	if _, err := hcRKNil.Inspect("rec-nil"); err != nil {
 		t.Fatalf("retry() did not recover boundary: %v", err)
+	}
+	if err := hcRKNil.VerifyIncremental(); err != nil {
+		t.Fatalf("hcRKNil VerifyIncremental() = %v", err)
 	}
 
 	// 5. Mount(init) panic recorded on tape with 0 duplicate init() calls; lifecyclePhaseError is not recorded.
@@ -813,6 +1003,9 @@ func TestIncrementalOracleGlobalKeyAndBoundary(t *testing.T) {
 	defer hcInitPanic.Close()
 	if initBoomCount != 1 {
 		t.Fatalf("Mount init panic called init %d times, want 1", initBoomCount)
+	}
+	if err := hcInitPanic.VerifyIncremental(); err != nil {
+		t.Fatalf("hcInitPanic VerifyIncremental() = %v", err)
 	}
 	lpeTape := newVerifyBuildTape()
 	lpeTree := newTreeStore(NewApp())
@@ -848,7 +1041,7 @@ func TestIncrementalOracleGlobalKeyAndBoundary(t *testing.T) {
 	swA.flags |= flagHasHover
 	swA.prevBounds = Rect{X: 5, Y: 5, Width: 30, Height: 20}
 	swapComp.Set(true)
-	hcSwap.Frame()
+	mustOracleFrame(t, hcSwap)
 	if err := hcSwap.VerifyIncremental(); err != nil {
 		t.Fatalf("component swap VerifyIncremental() = %v", err)
 	}
@@ -875,7 +1068,7 @@ func TestIncrementalOracleGlobalKeyAndBoundary(t *testing.T) {
 	ebKid.flags |= flagHasHover
 	ebKid.prevBounds = Rect{X: 2, Y: 2, Width: 20, Height: 20}
 	deepFail.Set(true)
-	hcDeepEB.Frame()
+	mustOracleFrame(t, hcDeepEB)
 	if err := hcDeepEB.VerifyIncremental(); err != nil {
 		t.Fatalf("deep EB failure VerifyIncremental() = %v", err)
 	}
@@ -930,40 +1123,92 @@ func TestIncrementalOracleUncomparableAndCycles(t *testing.T) {
 	})
 	defer hcSlice.Close()
 	sliceState.Set([]int{1, 2, 3})
-	hcSlice.Frame()
-	hcSlice.Frame()
+	mustOracleFrame(t, hcSlice)
+	mustOracleFrame(t, hcSlice)
 	sibState.Set(1)
-	hcSlice.Frame()
+	mustOracleFrame(t, hcSlice)
 	if err := hcSlice.VerifyIncremental(); err != nil {
 		t.Fatalf("uncomparable slice props VerifyIncremental() = %v", err)
 	}
-
-	// 2. Failed ErrorBoundary with uncomparable ResetKey (both normal path and GlobalKey path forcedResets).
-	rkTick := NewState(0)
-	rkVals := []int{1}
-	ebGK := NewGlobalKey()
-	hcEB := newOracleHeadless(t, corebridge.HeadlessConfig{
-		Root: Func(func(cx *Cx) Element {
-			_ = rkTick.Get(cx)
-			keyA := struct{ s []int }{s: slices.Clone(rkVals)}
-			keyB := struct{ s []int }{s: slices.Clone(rkVals)}
-			return Column(
-				ErrorBoundary(
-					func(*Cx) Element { return Fail(errors.New("uncomp-path")) },
-					func(error, func()) Element { return Text("fb-path") },
-				).ResetKey(keyA),
-				ErrorBoundary(
-					func(*Cx) Element { return Fail(errors.New("uncomp-gk")) },
-					func(error, func()) Element { return Text("fb-gk") },
-				).GlobalKey(ebGK).ResetKey(keyB),
-			)
+	// External uncomparable []int drift: nil vs []int{} and [1] vs [2] must fail oracle verification.
+	var extSlice []int
+	hcSliceDrift := newOracleHeadless(t, corebridge.HeadlessConfig{
+		Root: Func(func(*Cx) Element {
+			return MountWith(extSlice, func(_ *InitContext, props ReadSource[[]int]) *oracleCompProbe {
+				return &oracleCompProbe{buildFn: func(bcx *Cx) Element {
+					return Text(fmt.Sprintf("len=%d", len(props.Get(bcx))))
+				}}
+			})
 		}),
 	})
+	defer hcSliceDrift.Close()
+	extSlice = []int{}
+	mustOracleMismatch(t, "nil vs empty slice prop drift", hcSliceDrift.VerifyIncremental(), "props value mismatch")
+	extSlice = []int{1}
+	hcSliceDrift.win.pipeline.tree.rootSub.state = computedDirty
+	mustOracleFrame(t, hcSliceDrift)
+	extSlice = []int{2}
+	mustOracleMismatch(t, "slice [1] vs [2] prop drift", hcSliceDrift.VerifyIncremental(), "props value mismatch")
+
+	// 2. Failed ErrorBoundary with uncomparable ResetKey (normal/GK forcedResets, skip parent frame, and true value reset).
+	rkTick := NewState(0)
+	rkSibTick := NewState(0)
+	rkVals := []int{1}
+	rkFail := true
+	ebGK := NewGlobalKey()
+	hcEB := newOracleHeadless(t, corebridge.HeadlessConfig{
+		Root: Column(
+			Func(func(cx *Cx) Element {
+				_ = rkTick.Get(cx)
+				keyA := struct{ s []int }{s: slices.Clone(rkVals)}
+				keyB := struct{ s []int }{s: slices.Clone(rkVals)}
+				return Column(
+					ErrorBoundary(
+						func(*Cx) Element {
+							if rkFail {
+								return Fail(errors.New("uncomp-path"))
+							}
+							return Text("ok-path").ID("ok-path")
+						},
+						func(error, func()) Element { return Text("fb-path").ID("fb-path") },
+					).ResetKey(keyA),
+					ErrorBoundary(
+						func(*Cx) Element {
+							if rkFail {
+								return Fail(errors.New("uncomp-gk"))
+							}
+							return Text("ok-gk").ID("ok-gk")
+						},
+						func(error, func()) Element { return Text("fb-gk").ID("fb-gk") },
+					).GlobalKey(ebGK).ResetKey(keyB),
+				)
+			}),
+			Func(func(cx *Cx) Element { return Text(fmt.Sprintf("rk-sib=%d", rkSibTick.Get(cx))) }),
+		),
+	})
 	defer hcEB.Close()
+	// Rebuild parent with equal uncomparable ResetKey contents (exercises forcedResets).
 	rkTick.Set(1)
-	hcEB.Frame()
+	mustOracleFrame(t, hcEB)
 	if err := hcEB.VerifyIncremental(); err != nil {
 		t.Fatalf("forcedResets VerifyIncremental() = %v", err)
+	}
+	// Update unrelated sibling so ErrorBoundary parent is skipped (zero false reset).
+	rkSibTick.Set(1)
+	mustOracleFrame(t, hcEB)
+	if _, err := hcEB.Inspect("fb-path"); err != nil {
+		t.Fatalf("skipped parent frame unexpectedly reset fb-path: %v", err)
+	}
+	// Mutate slice content so uncomparable ResetKey truly changes and exits error state.
+	rkFail = false
+	rkVals = []int{2}
+	rkTick.Set(2)
+	mustOracleFrame(t, hcEB)
+	if _, err := hcEB.Inspect("ok-path"); err != nil {
+		t.Fatalf("changed uncomparable ResetKey did not reset ok-path: %v", err)
+	}
+	if _, err := hcEB.Inspect("ok-gk"); err != nil {
+		t.Fatalf("changed uncomparable ResetKey did not reset ok-gk: %v", err)
 	}
 
 	// 3. oracleValuesEqual cycles, nil vs empty slice/map, funcs, chans, unsafe pointers, NaNs, blank fields.
@@ -988,6 +1233,33 @@ func TestIncrementalOracleUncomparableAndCycles(t *testing.T) {
 	}
 	if !oracleValuesEqual(map[string][]int{"a": {1}}, map[string][]int{"a": {1}}) {
 		t.Fatal("equal maps with slice values must be equal")
+	}
+	// NaN map keys compare equal on matching value and unequal on differing value.
+	nanMapA := map[float64]int{math.NaN(): 7}
+	nanMapB := map[float64]int{math.NaN(): 7}
+	nanMapC := map[float64]int{math.NaN(): 8}
+	if !oracleValuesEqual(nanMapA, nanMapB) {
+		t.Fatal("NaN-key maps with identical values must compare equal")
+	}
+	if oracleValuesEqual(nanMapA, nanMapC) {
+		t.Fatal("NaN-key maps with distinct values must compare unequal")
+	}
+	// Pointer-key map ensures cold matching never double-consumes a key already matched on the fast path.
+	pk1, pk2, pk3 := 1, 1, 2
+	ptrMapA := map[*int]int{&pk1: 10, &pk2: 10}
+	ptrMapB := map[*int]int{&pk1: 10, &pk3: 10}
+	if oracleValuesEqual(ptrMapA, ptrMapB) {
+		t.Fatal("ptrMapA and ptrMapB must not double-match &pk1")
+	}
+	// Failed trial pairing must not poison visited for subsequent valid pointer-cycle pairings.
+	t1, t2, t3 := &oracleSelfNoFunc{Val: 1}, &oracleSelfNoFunc{Val: 2}, &oracleSelfNoFunc{Val: 1}
+	t1.Next, t2.Next, t3.Next = t1, t2, t3
+	uAlt := &oracleSelfNoFunc{Val: 2}
+	uAlt.Next = uAlt
+	trialMapA := map[*oracleSelfNoFunc]int{t1: 1, t2: 2}
+	trialMapB := map[*oracleSelfNoFunc]int{t3: 1, uAlt: 2}
+	if !oracleValuesEqual(trialMapA, trialMapB) {
+		t.Fatal("cyclic pointer-key maps with distinct equivalent keys must compare equal")
 	}
 	if oracleValuesEqual([]int{1}, []int{2}) {
 		t.Fatal("different slice contents must be unequal")
@@ -1097,9 +1369,9 @@ func TestIncrementalOracleUncomparableAndCycles(t *testing.T) {
 	})
 	defer hcIface.Close()
 	ifaceState.Set(42)
-	hcIface.Frame()
+	mustOracleFrame(t, hcIface)
 	ifaceState.Set(nil)
-	hcIface.Frame()
+	mustOracleFrame(t, hcIface)
 	if err := hcIface.VerifyIncremental(); err != nil {
 		t.Fatalf("interface nil props VerifyIncremental() = %v", err)
 	}
@@ -1156,10 +1428,10 @@ func TestIncrementalOracleCanonicalPaths(t *testing.T) {
 	defer hc.Close()
 	phase.Set(1)
 	list.Splice(0, 0, "head")
-	hc.Frame()
+	mustOracleFrame(t, hc)
 	phase.Set(2)
 	list.Replace([]string{"z", "head", "a"})
-	hc.Frame()
+	mustOracleFrame(t, hc)
 	if err := hc.VerifyIncremental(); err != nil {
 		t.Fatalf("canonical paths VerifyIncremental() = %v", err)
 	}
@@ -1173,22 +1445,38 @@ func TestIncrementalOracleCanonicalPaths(t *testing.T) {
 		t.Fatalf("canonical path collision: %q vs %q, %q vs %q", kColon, kFlow, kOccLit, kOccDup)
 	}
 
-	// Partial incremental entry anchors rootPath and canonicalPathOfNode handles deep and detached nodes.
+	// Partial incremental entry anchors rootPath and canonicalPathOfNode handles deep and detached ancestors.
 	tree := newTreeStore(NewApp())
 	pipe := newFramePipeline(tree, nil)
 	pipe.verifyIncremental = true
-	rootEl := Column(Keyed("dup", Text("one")), Keyed("dup", Text("two")))
+	syncInits := 0
+	syncLeaf := NewState("s0")
+	rootEl := Keyed("sync-root", Column(
+		Keyed("dup", Text("one")),
+		Keyed("dup", Text("two")),
+		Mount(func(*InitContext) *oracleCompProbe {
+			syncInits++
+			return &oracleCompProbe{buildFn: func(cx *Cx) Element { return Text(syncLeaf.Get(cx)) }}
+		}),
+	))
 	pipe.runSyncFrame(rootEl, 200, 100, 1)
-	if pipe.lastVerifyErr != nil {
-		t.Fatalf("runSyncFrame verify err: %v", pipe.lastVerifyErr)
+	if pipe.lastVerifyErr != nil || syncInits != 1 {
+		t.Fatalf("runSyncFrame frame 1 err=%v syncInits=%d", pipe.lastVerifyErr, syncInits)
+	}
+	syncLeaf.Set("s1")
+	pipe.runSyncFrame(rootEl, 200, 100, 1)
+	if pipe.lastVerifyErr != nil || syncInits != 1 {
+		t.Fatalf("runSyncFrame frame 2 err=%v syncInits=%d", pipe.lastVerifyErr, syncInits)
 	}
 	second := tree.rootNode().children[1]
-	if got := canonicalPathOfNode(second); got != "div@0/text@k#occ1=dup" {
-		t.Fatalf("canonicalPathOfNode(second) = %q, want div@0/text@k#occ1=dup", got)
+	if got := canonicalPathOfNode(second); got != "div@k=sync-root/text@k#occ1=dup" {
+		t.Fatalf("canonicalPathOfNode(second) = %q, want div@k=sync-root/text@k#occ1=dup", got)
 	}
-	detached := &RenderNode{kind: kindDiv, parentPtr: tree.rootNode()}
-	if got := canonicalPathOfNode(detached); got == "" {
-		t.Fatal("canonicalPathOfNode(detached) returned empty")
+	midDetached := &RenderNode{kind: kindDiv, parentPtr: tree.rootNode()}
+	leafUnderDetached := &RenderNode{kind: kindText, parentPtr: midDetached}
+	midDetached.children = []*RenderNode{leafUnderDetached}
+	if got := canonicalPathOfNode(leafUnderDetached); got != "div@k=sync-root/div@0/text@0" {
+		t.Fatalf("canonicalPathOfNode(leafUnderDetached) = %q, want div@k=sync-root/div@0/text@0", got)
 	}
 
 	// Prepending a duplicate-keyed sibling while a trailing reused component builds a deep new child.
@@ -1222,7 +1510,7 @@ func TestIncrementalOracleCanonicalPaths(t *testing.T) {
 	defer hcPrepend.Close()
 	prepend.Set(true)
 	deepOpen.Set(true)
-	hcPrepend.Frame()
+	mustOracleFrame(t, hcPrepend)
 	if deepInits != 1 {
 		t.Fatalf("deep child init count = %d, want 1", deepInits)
 	}
@@ -1243,7 +1531,7 @@ func TestIncrementalOracleCanonicalPaths(t *testing.T) {
 	})
 	defer hcKeyedRoot.Close()
 	keyedLeaf.Set("v1")
-	hcKeyedRoot.Frame()
+	mustOracleFrame(t, hcKeyedRoot)
 	if err := hcKeyedRoot.VerifyIncremental(); err != nil {
 		t.Fatalf("keyed root partial update VerifyIncremental() = %v", err)
 	}
@@ -1275,14 +1563,14 @@ func TestIncrementalOracleRefsTextEmptyAndErrors(t *testing.T) {
 	anon.flags |= flagHasHover | flagOwnDisabled
 	anon.prevBounds = Rect{X: 1, Y: 2, Width: 3, Height: 4}
 	hc.win.pipeline.tree.markDirty(anon, dirtyStyle)
-	hc.Frame()
+	mustOracleFrame(t, hc)
 	hide.Set(true)
-	hc.Frame()
+	mustOracleFrame(t, hc)
 	if err := hc.VerifyIncremental(); err != nil {
 		t.Fatalf("refs/hidden/anon VerifyIncremental() = %v", err)
 	}
 
-	// Empty root clears nodeErrors.
+	// Empty root clears nodeErrors both on first clear and when !needClear returns early.
 	app := NewApp()
 	tree := newTreeStore(app)
 	pipe := newFramePipeline(tree, nil)
@@ -1290,7 +1578,13 @@ func TestIncrementalOracleRefsTextEmptyAndErrors(t *testing.T) {
 	tree.nodeErrors = []error{errors.New("layout: node 1: old")}
 	pipe.runSyncFrame(nil, 200, 100, 1)
 	if len(tree.nodeErrors) != 0 || pipe.lastVerifyErr != nil {
-		t.Fatalf("empty root nodeErrors=%v lastVerifyErr=%v", tree.nodeErrors, pipe.lastVerifyErr)
+		t.Fatalf("empty root frame 1 nodeErrors=%v lastVerifyErr=%v", tree.nodeErrors, pipe.lastVerifyErr)
+	}
+	// Inject stale nodeErrors after empty root has already settled so clearEmptyFrame hits !needClear.
+	tree.nodeErrors = []error{errors.New("layout: node 1: stale-empty")}
+	pipe.runSyncFrame(nil, 200, 100, 1)
+	if len(tree.nodeErrors) != 0 || pipe.lastVerifyErr != nil {
+		t.Fatalf("empty root frame 2 (!needClear) nodeErrors=%v lastVerifyErr=%v", tree.nodeErrors, pipe.lastVerifyErr)
 	}
 
 	// normalizeLayoutNodeError translates mismatched layout.NodeIDs to CanonicalPaths.
@@ -1313,25 +1607,43 @@ func TestIncrementalOracleRefsTextEmptyAndErrors(t *testing.T) {
 		t.Fatal("expected mismatch for distinct layout errors")
 	}
 
-	// Retaining layout nodeErrors across a paint-only frame that skips Phase 3a.
+	// Real layout: node %d: error retained across paint-only frame with layout.NodeID shift normalization.
+	badLayoutStyle := NewStyle().GridAutoRows(TrackFixed(-1)).Build()
+	show := NewState(true)
 	bgPaint := NewState(RGB(0x112233))
 	hcRet := newOracleHeadless(t, corebridge.HeadlessConfig{
-		Root: Div(Text("err")).Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{Background: bgPaint}),
+		Root: Func(func(cx *Cx) Element {
+			return Column(
+				When(show.Get(cx), Div()),
+				Grid().Style(badLayoutStyle).Paint(PaintBindings{Background: bgPaint}).ID("bad-grid"),
+			)
+		}),
 	})
 	defer hcRet.Close()
-	// Force a synthetic layout error that both main (retained) and reference (recomputed) compare cleanly when normalized.
-	if err := compareNodeErrors(
-		[]error{errors.New("layout: node 1: test")},
-		[]error{errors.New("layout: node 99: test")},
-		map[layout.NodeID]string{1: "div@0"},
-		map[layout.NodeID]string{99: "div@0"},
-	); err != nil {
-		t.Fatalf("expected matching normalized error across IDs: %v", err)
+	retTree := hcRet.win.pipeline.tree
+	if len(retTree.nodeErrors) != 1 || !strings.Contains(retTree.nodeErrors[0].Error(), "layout: node ") {
+		t.Fatalf("frame 1 nodeErrors = %v, want 1 layout error", retTree.nodeErrors)
 	}
+	show.Set(false)
+	mustOracleFrame(t, hcRet)
+	badNode := findNodeByID(retTree.rootNode(), "bad-grid")
+	if badNode == nil || badNode.layoutID != 2 {
+		t.Fatalf("expected bad-grid layoutID == 2 after removing sibling, got %+v", badNode)
+	}
+	if len(retTree.nodeErrors) != 1 || !strings.HasPrefix(retTree.nodeErrors[0].Error(), "layout: node 2:") {
+		t.Fatalf("frame 2 nodeErrors = %v, want prefix 'layout: node 2:'", retTree.nodeErrors)
+	}
+	layoutsBefore := hcRet.Counters().Layouts
 	bgPaint.Set(RGB(0x334455))
-	hcRet.Frame()
+	mustOracleFrame(t, hcRet)
+	if hcRet.Counters().Layouts != layoutsBefore {
+		t.Fatalf("paint-only frame ran Phase 3a: layouts %d -> %d", layoutsBefore, hcRet.Counters().Layouts)
+	}
+	if len(retTree.nodeErrors) != 1 {
+		t.Fatalf("paint-only frame cleared retained nodeErrors: %v", retTree.nodeErrors)
+	}
 	if err := hcRet.VerifyIncremental(); err != nil {
-		t.Fatalf("paint-only frame VerifyIncremental() = %v", err)
+		t.Fatalf("paint-only frame with retained layout error VerifyIncremental() = %v", err)
 	}
 }
 
@@ -1511,10 +1823,12 @@ func TestIncrementalRandomChanges(t *testing.T) {
 	ebFail := NewState(false)
 	ebReset := NewState(0)
 	propVal := NewState(1)
+	deepState := NewState(0)
 	paintCol := NewState(RGB(0x2266aa))
 	items := NewList("k0", "k1", "k2")
 	gk := NewGlobalKey()
 	var savedRetry func()
+	var retryHits, resizeHits, migrateHits, eachListHits, deepLocalHits int
 
 	hoverStyle := NewStyle().Width(48).Height(20).
 		Background(ColorSurface).
@@ -1563,7 +1877,7 @@ func TestIncrementalRandomChanges(t *testing.T) {
 				MountWith(oracleCardProps{title: fmt.Sprintf("p%d", pv), onTap: func() {}}, func(_ *InitContext, props ReadSource[oracleCardProps]) *oracleCompProbe {
 					return &oracleCompProbe{
 						buildFn: func(bcx *Cx) Element {
-							return Text(props.Get(bcx).title)
+							return Text(fmt.Sprintf("%s:%d", props.Get(bcx).title, deepState.Get(bcx)))
 						},
 					}
 				}),
@@ -1592,12 +1906,13 @@ func TestIncrementalRandomChanges(t *testing.T) {
 				},
 			).ResetKey(rk),
 		)
+		var slot Element
 		if mv == 0 {
-			body = Column(body, mkMoved())
+			slot = WithEnvironment(envKey, ev+"-p0", Div(mkMoved()).Key("p0"))
 		} else {
-			body = Row(mkMoved(), body)
+			slot = WithEnvironment(envKey, ev+"-p1", Div(mkMoved()).Key("p1"))
 		}
-		el := WithEnvironment(envKey, ev, WithTheme(th, body))
+		el := WithEnvironment(envKey, ev, WithTheme(th, Column(body, slot)))
 		if priv.Get(cx) {
 			el = Div(el).Private()
 		}
@@ -1614,7 +1929,7 @@ func TestIncrementalRandomChanges(t *testing.T) {
 
 	nextID := 3
 	for step := range steps {
-		switch rng.IntN(14) {
+		switch rng.IntN(15) {
 		case 0:
 			showWhen.Set(rng.IntN(2) == 0)
 		case 1:
@@ -1624,7 +1939,9 @@ func TestIncrementalRandomChanges(t *testing.T) {
 		case 3:
 			envVal.Set(fmt.Sprintf("e%d", rng.IntN(4)))
 		case 4:
-			moveGK.Set(rng.IntN(2))
+			nextMV := 1 - moveGK.Peek()
+			moveGK.Set(nextMV)
+			migrateHits++
 		case 5:
 			priv.Set(rng.IntN(2) == 0)
 		case 6:
@@ -1633,6 +1950,13 @@ func TestIncrementalRandomChanges(t *testing.T) {
 			if savedRetry != nil && rng.IntN(2) == 0 {
 				ebFail.Set(false)
 				hc.Run(func(any) { savedRetry() })
+				if err := hc.win.pipeline.lastVerifyErr; err != nil {
+					t.Fatalf("step %d retry frame verify mismatch: %v", step, err)
+				}
+				if err := hc.VerifyIncremental(); err != nil {
+					t.Fatalf("step %d retry VerifyIncremental mismatch: %v", step, err)
+				}
+				retryHits++
 				continue
 			}
 			ebReset.Set(rng.IntN(5))
@@ -1667,6 +1991,7 @@ func TestIncrementalRandomChanges(t *testing.T) {
 				items.Replace([]string{"k0", fmt.Sprintf("k%d", nextID)})
 				nextID++
 			}
+			eachListHits++
 		case 11:
 			if node := findNodeByID(hc.win.pipeline.tree.rootNode(), "paint-box"); node != nil {
 				flags := []nodeFlags{flagHasHover, flagHasFocus, flagHasActive, flagOwnDisabled}
@@ -1681,16 +2006,21 @@ func TestIncrementalRandomChanges(t *testing.T) {
 			if err := hc.VerifyIncremental(); err != nil {
 				t.Fatalf("step %d resize VerifyIncremental mismatch: %v", step, err)
 			}
+			resizeHits++
 			continue
 		case 13:
-			hc.Frame()
+			mustOracleFrame(t, hc)
+		case 14:
+			deepState.Set(deepState.Peek() + 1)
+			deepLocalHits++
 		}
-		hc.Frame()
-		if err := hc.win.pipeline.lastVerifyErr; err != nil {
-			t.Fatalf("step %d frame verify mismatch: %v", step, err)
-		}
+		mustOracleFrame(t, hc)
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("step %d explicit VerifyIncremental mismatch: %v", step, err)
 		}
+	}
+	if retryHits == 0 || resizeHits == 0 || migrateHits == 0 || eachListHits == 0 || deepLocalHits == 0 {
+		t.Fatalf("fuzzy test missed branch coverage: retry=%d resize=%d migrate=%d eachList=%d deepLocal=%d",
+			retryHits, resizeHits, migrateHits, eachListHits, deepLocalHits)
 	}
 }

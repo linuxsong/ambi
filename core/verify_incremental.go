@@ -311,6 +311,10 @@ func oracleSliceEqual(a, b reflect.Value, visited map[visitPair]struct{}) bool {
 	return true
 }
 
+type kvPair struct {
+	k, v reflect.Value
+}
+
 func oracleMapEqual(a, b reflect.Value, visited map[visitPair]struct{}) bool {
 	if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
 		return false
@@ -321,10 +325,53 @@ func oracleMapEqual(a, b reflect.Value, visited map[visitPair]struct{}) bool {
 	if !markVisitPair(&visited, visitPair{pa: a.Pointer(), pb: b.Pointer(), typ: a.Type()}) {
 		return true
 	}
+	var unmatchedA []kvPair
 	iter := a.MapRange()
 	for iter.Next() {
 		bv := b.MapIndex(iter.Key())
-		if !bv.IsValid() || !oracleReflectEqual(iter.Value(), bv, visited) {
+		if !bv.IsValid() {
+			unmatchedA = append(unmatchedA, kvPair{k: iter.Key(), v: iter.Value()})
+			continue
+		}
+		if !oracleReflectEqual(iter.Value(), bv, visited) {
+			return false
+		}
+	}
+	if len(unmatchedA) == 0 {
+		return true
+	}
+	return matchUnmatchedMapEntries(a, b, unmatchedA, visited)
+}
+
+func matchUnmatchedMapEntries(a, b reflect.Value, unmatchedA []kvPair, visited map[visitPair]struct{}) bool {
+	unmatchedB := make([]kvPair, 0, len(unmatchedA))
+	iterB := b.MapRange()
+	for iterB.Next() {
+		// Skip keys already paired by the fast MapIndex path to avoid double matching.
+		if !a.MapIndex(iterB.Key()).IsValid() {
+			unmatchedB = append(unmatchedB, kvPair{k: iterB.Key(), v: iterB.Value()})
+		}
+	}
+	if len(unmatchedA) != len(unmatchedB) {
+		return false
+	}
+	usedB := make([]bool, len(unmatchedB))
+	for _, ea := range unmatchedA {
+		matched := false
+		for j, eb := range unmatchedB {
+			if usedB[j] {
+				continue
+			}
+			// Clone visited per trial so failed pairings cannot poison subsequent candidates.
+			trial := maps.Clone(visited)
+			if oracleReflectEqual(ea.k, eb.k, trial) && oracleReflectEqual(ea.v, eb.v, trial) {
+				visited = trial
+				usedB[j] = true
+				matched = true
+				break
+			}
+		}
+		if !matched {
 			return false
 		}
 	}
@@ -461,7 +508,8 @@ func canonicalPathOfNode(n *RenderNode) string {
 		parent := cur.parentPtr
 		ci := slices.Index(parent.children, cur)
 		if ci < 0 {
-			return joinCanonicalPath(path, formatNodeCanonicalSegment(cur, 0, 0))
+			path = joinCanonicalPath(path, formatNodeCanonicalSegment(cur, 0, 0))
+			continue
 		}
 		segKey := canonicalSegmentKeyOfNode(cur, ci)
 		occ := 0
@@ -793,6 +841,9 @@ func compareTreesAndScenes(mainPipe, refPipe *framePipeline, vrc *verifyReadCont
 			return mismatchf("Ref binding mismatch: ref.NodeID()=%d want=%d", ref.NodeID(), wantID)
 		}
 	}
+	if err := compareGlobalKeys(mainTree.globalKeys, refTree.globalKeys, mainToRef); err != nil {
+		return err
+	}
 	if err := compareNodeErrors(mainTree.nodeErrors, refTree.nodeErrors, mv.pathByLayoutID, rv.pathByLayoutID); err != nil {
 		return err
 	}
@@ -836,8 +887,8 @@ func compareNodeHot(path string, mn, rn *RenderNode, mci, rci int) error {
 	if mn.kind != rn.kind {
 		return mismatchf("%s kind main=%v ref=%v", path, mn.kind, rn.kind)
 	}
-	if (mn.flags&flagDead == 0) != (rn.flags&flagDead == 0) {
-		return mismatchf("%s dead flag mismatch", path)
+	if mn.flags&flagDead != 0 || rn.flags&flagDead != 0 {
+		return mismatchf("%s dead flag set on live tree node: main=0x%x ref=0x%x", path, mn.flags, rn.flags)
 	}
 	if (mn.flags &^ (flagMounted | flagDead)) != (rn.flags &^ (flagMounted | flagDead)) {
 		return mismatchf("%s flags main=0x%x ref=0x%x", path, mn.flags, rn.flags)
@@ -1201,38 +1252,10 @@ func compareNodeText(path string, mn, rn *RenderNode) error {
 }
 
 func paragraphsEqual(a, b *text.Paragraph) bool {
-	if a == nil || b == nil {
-		return a == b
+	if a == b {
+		return true
 	}
-	if !float32Equal(a.Width, b.Width) ||
-		!float32Equal(a.Height, b.Height) ||
-		!float32Equal(a.LineHeight, b.LineHeight) ||
-		a.Truncated != b.Truncated ||
-		a.EmptyRightToLeft != b.EmptyRightToLeft ||
-		!float32Equal(a.Baseline, b.Baseline) ||
-		len(a.Lines) != len(b.Lines) {
-		return false
-	}
-	for i := range a.Lines {
-		la, lb := &a.Lines[i], &b.Lines[i]
-		if la.Start != lb.Start ||
-			la.End != lb.End ||
-			la.RightToLeft != lb.RightToLeft ||
-			!float32Equal(la.Width, lb.Width) ||
-			!float32Equal(la.InkLeft, lb.InkLeft) ||
-			!float32Equal(la.InkRight, lb.InkRight) ||
-			!float32Equal(la.GlyphLeft, lb.GlyphLeft) ||
-			!float32Equal(la.GlyphRight, lb.GlyphRight) ||
-			!float32Equal(la.Ascent, lb.Ascent) ||
-			!float32Equal(la.Descent, lb.Descent) ||
-			!float32Equal(la.Top(), lb.Top()) ||
-			!float32Equal(la.Height, lb.Height) ||
-			!float32Equal(la.Baseline, lb.Baseline) ||
-			!slices.Equal(la.Glyphs, lb.Glyphs) {
-			return false
-		}
-	}
-	return true
+	return oracleValuesEqual(a, b)
 }
 
 func compareNodeBoundary(path string, mn, rn *RenderNode) error {
@@ -1336,6 +1359,20 @@ func compareIDSliceMap(name string, m, r map[string][]NodeID, mainToRef map[Node
 			if mainToRef[ms[i]] != rs[i] {
 				return mismatchf("%s[%q][%d] node mismatch", name, k, i)
 			}
+		}
+	}
+	return nil
+}
+
+func compareGlobalKeys(mainGKs, refGKs map[GlobalKey]NodeID, mainToRef map[NodeID]NodeID) error {
+	if len(mainGKs) != len(refGKs) {
+		return mismatchf("globalKeys len main=%d ref=%d", len(mainGKs), len(refGKs))
+	}
+	for gk, mid := range mainGKs {
+		mapped, okM := mainToRef[mid]
+		rid, okR := refGKs[gk]
+		if !okM || !okR || mapped != rid {
+			return mismatchf("globalKeys[%v] mismatch: main=%d mapped=%d okM=%v ref=%d okR=%v", gk, mid, mapped, okM, rid, okR)
 		}
 	}
 	return nil

@@ -594,7 +594,6 @@ func MountWith[P any, C Component](props P, init func(ic *InitContext, props Rea
 		panic("core: MountWith requires a non-nil init function")
 	}
 	p := props
-	mayHaveFunc := typeMayContainFunc(reflect.TypeFor[P](), nil)
 	return Mounted[C]{
 		propsType: reflect.TypeFor[P](),
 		create: func(ic *InitContext) Component {
@@ -619,7 +618,7 @@ func MountWith[P any, C Component](props P, init func(ic *InitContext, props Rea
 			if !ok || ps == nil || vrc == nil {
 				return
 			}
-			applyPropsOverride(ps, p, mayHaveFunc, vrc)
+			applyPropsOverride(ps, p, typeMayContainFunc(reflect.TypeFor[P](), nil), vrc)
 		},
 	}
 }

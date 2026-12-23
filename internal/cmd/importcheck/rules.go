@@ -169,6 +169,11 @@ func (c *ruleChecker) checkLowLevelInternalRules(p *pkgInfo) {
 	if isManagedLowLevelInternal(ip) {
 		c.forbidImports(p, isAnyPublicOrLegacyUI, "low-level internal packages must not import public packages")
 	}
+	if matchesTree(ip, modPrefix+"/internal/swrender") {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) || imp == modPrefix+"/internal/scene" || matchesTree(imp, modPrefix+"/internal/swrender")
+		}, "swrender uses stdlib and internal/scene only")
+	}
 	if matchesAnyTree(ip,
 		modPrefix+"/internal/layout",
 		modPrefix+"/internal/text",

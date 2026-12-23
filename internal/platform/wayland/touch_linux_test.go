@@ -802,4 +802,37 @@ func TestTouchRegionAtOverflowAbortsChromeAndDown(t *testing.T) {
 		t.Fatalf("WindowRegionAt overflow leaked chrome/down: overflowed=%v resize=%d pressSeat=%d h1=%+v h2=%+v flushing=%v ov=%v ready=%d",
 			overflowed, resizeCalls, w1.pressSeat, h1.pointers, h2.pointers, s.touch.flushing, s.touch.readyOverflowed, len(s.touch.readyFrames))
 	}
+
+	// Duplicate touch ID cancellation callback triggering overflow also aborts before WindowRegionAt/Down.
+	h1.onRegionAt = nil
+	h1.pointers, h2.pointers = nil, nil
+	s.touchEvent(0, []uintptr{2, 20, 5, 1, fixed(30), fixed(30)})
+	s.touchEvent(3, nil)
+	if len(h1.pointers) != 1 || h1.pointers[0].Phase != platform.PointerDown {
+		t.Fatalf("initial touch down failed: %+v", h1.pointers)
+	}
+	h1.pointers = nil
+	regionCalled := false
+	h1.onRegionAt = func(float32, float32) platform.WindowRegion {
+		regionCalled = true
+		return platform.WindowRegionClient
+	}
+	dupOverflowed := false
+	h1.onPointer = func(e platform.PointerEvent) {
+		if e.Phase == platform.PointerCancel && !dupOverflowed {
+			dupOverflowed = true
+			for i := range maxQueuedTouchFrames + 1 {
+				s.touchEvent(0, []uintptr{uintptr(200 + i), uintptr(200 + i), 6, uintptr(80 + i), fixed(2), fixed(2)})
+				s.touchEvent(3, nil)
+			}
+		}
+	}
+	s.touchEvent(0, []uintptr{3, 21, 5, 1, fixed(198), fixed(50)})
+	s.touchEvent(3, nil)
+	if !dupOverflowed || regionCalled || resizeCalls != 0 ||
+		len(h1.pointers) != 2 || h1.pointers[0].Phase != platform.PointerCancel || h1.pointers[1].Phase != platform.PointerLeave ||
+		len(h2.pointers) != 0 || len(s.touch.contacts) != 0 || s.touch.flushing || s.touch.readyOverflowed || len(s.touch.readyFrames) != 0 {
+		t.Fatalf("duplicate-contact cancel overflow leaked: dupOv=%v region=%v resize=%d h1=%+v h2=%+v contacts=%d flushing=%v ov=%v ready=%d",
+			dupOverflowed, regionCalled, resizeCalls, h1.pointers, h2.pointers, len(s.touch.contacts), s.touch.flushing, s.touch.readyOverflowed, len(s.touch.readyFrames))
+	}
 }

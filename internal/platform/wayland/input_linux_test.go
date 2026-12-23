@@ -2172,25 +2172,47 @@ func TestKeyboardVisibleInputFenceAndRepeatStop(t *testing.T) {
 	if s.focused != nil {
 		t.Fatalf("hidden different-window enter did not clear old focus: %v", s.focused)
 	}
-	// Stopped platform ignores keyboard enter entirely.
-	s.focused = w2
+	// Stopped platform ignores keyboard enter, key down, and repeat ticks without leaking timers.
+	s.focused = nil
+	prevOrder := s.serial.order
 	p.shuttingDown = true
 	s.keyboardEvent(1, []uintptr{3, 6, 0})
 	p.shuttingDown = false
-	if s.focused != w2 {
-		t.Fatalf("stopped enter modified focus: %v", s.focused)
+	if s.focused != nil || s.serial.order != prevOrder {
+		t.Fatalf("stopped enter mutated focus/serial: focused=%v order=%d/%d", s.focused, s.serial.order, prevOrder)
+	}
+	s.focused = w2
+	s.timer = nil
+	prevEpoch := s.repeatEpoch
+	prevOrder = s.serial.order
+	p.shuttingDown = true
+	s.keyboardEvent(3, []uintptr{31, 10, 30, 1})
+	if s.serial.order != prevOrder || s.timer != nil || s.repeatEpoch != prevEpoch || len(h2.keys) != 0 {
+		p.shuttingDown = false
+		t.Fatalf("stopped key down mutated state: order=%d/%d timer=%v epoch=%d/%d keys=%+v",
+			s.serial.order, prevOrder, s.timer, s.repeatEpoch, prevEpoch, h2.keys)
+	}
+	s.repeatKey = 38
+	s.repeatEpoch = 11
+	s.timer = time.AfterFunc(time.Hour, func() {})
+	s.repeatTick(11, time.Time{})
+	p.shuttingDown = false
+	if s.timer != nil || s.repeatEpoch == 11 || len(h2.keys) != 0 {
+		t.Fatalf("stopped repeatTick did not stop repeat: timer=%v epoch=%d keys=%+v", s.timer, s.repeatEpoch, h2.keys)
 	}
 
 	// Hidden window blocks key down serial/repeat/Key/Text, while release still stops repeat.
 	s.focused = w1
-	s.repeatKey = 38
+	s.timer = nil
 	s.repeatEpoch = 4
-	s.timer = time.AfterFunc(time.Hour, func() {})
-	prevOrder := s.serial.order
+	prevOrder = s.serial.order
 	s.keyboardEvent(3, []uintptr{4, 10, 30, 1})
-	if s.serial.order != prevOrder || len(h1.keys) != 0 || len(h1.texts) != 0 {
-		t.Fatalf("hidden key down leaked: order=%d/%d keys=%+v texts=%v", s.serial.order, prevOrder, h1.keys, h1.texts)
+	if s.serial.order != prevOrder || s.timer != nil || s.repeatEpoch != 4 || len(h1.keys) != 0 || len(h1.texts) != 0 {
+		t.Fatalf("hidden key down leaked: order=%d/%d timer=%v epoch=%d keys=%+v texts=%v",
+			s.serial.order, prevOrder, s.timer, s.repeatEpoch, h1.keys, h1.texts)
 	}
+	s.repeatKey = 38
+	s.timer = time.AfterFunc(time.Hour, func() {})
 	s.keyboardEvent(3, []uintptr{5, 11, 30, 0})
 	if s.timer != nil || s.repeatEpoch == 4 {
 		t.Fatalf("release on hidden window did not stop repeat: timer=%v epoch=%d", s.timer, s.repeatEpoch)
@@ -2287,21 +2309,45 @@ func TestCursorReplayOnActivateAndRegionAtGuards(t *testing.T) {
 		t.Fatalf("WindowRegionAt hide leaked cursor request: shape=%d reqs=%v", s.appliedShape, *cursorReqs)
 	}
 
-	// WindowRegionAt dropping wl_pointer capability drops stale cursor request.
+	// WindowRegionAt dropping wl_pointer capability drops stale cursor request without theme fallback.
 	w.hidden = false
+	p.reportedCursorFailure = false
 	spy.onRegionAt = func(float32, float32) platform.WindowRegion {
 		s.capabilities(0)
 		return platform.WindowRegionClient
 	}
 	s.applyCursor()
-	if len(*cursorReqs) != 0 {
-		t.Fatalf("WindowRegionAt capabilities(0) leaked cursor request: reqs=%v", *cursorReqs)
+	if len(*cursorReqs) != 0 || p.reportedCursorFailure {
+		t.Fatalf("WindowRegionAt capabilities(0) leaked cursor request or theme fallback: reqs=%v failure=%v", *cursorReqs, p.reportedCursorFailure)
 	}
 
-	// WindowRegionAt returning non-client/move clears edge and reads updated w.cursor.
+	// WindowRegionAt stopping platform or clearing s.pointed with active cursorDevice drops stale request.
 	s.pointer = 3
 	s.cursorDevice = 17
 	s.pointed = w
+	s.xPos, s.yPos = 99, 40
+	s.appliedShape = 0
+	*cursorReqs = nil
+	spy.onRegionAt = func(float32, float32) platform.WindowRegion {
+		p.shuttingDown = true
+		return platform.WindowRegionClient
+	}
+	s.applyCursor()
+	p.shuttingDown = false
+	if len(*cursorReqs) != 0 || s.appliedShape != 0 {
+		t.Fatalf("WindowRegionAt shutdown leaked cursor request: shape=%d reqs=%v", s.appliedShape, *cursorReqs)
+	}
+	spy.onRegionAt = func(float32, float32) platform.WindowRegion {
+		s.pointed = nil
+		return platform.WindowRegionClient
+	}
+	s.applyCursor()
+	s.pointed = w
+	if len(*cursorReqs) != 0 || s.appliedShape != 0 {
+		t.Fatalf("WindowRegionAt focus change leaked cursor request: shape=%d reqs=%v", s.appliedShape, *cursorReqs)
+	}
+
+	// WindowRegionAt returning non-client/move clears edge and reads updated w.cursor.
 	s.xPos, s.yPos = 99, 40
 	s.appliedShape = 0
 	spy.onRegionAt = func(float32, float32) platform.WindowRegion {
@@ -2313,7 +2359,7 @@ func TestCursorReplayOnActivateAndRegionAtGuards(t *testing.T) {
 		t.Fatalf("WindowRegionAt Close did not clear resize edge and apply updated cursor: shape=%d reqs=%v", s.appliedShape, *cursorReqs)
 	}
 
-	// WindowRegionAt returning client recomputes resize edge and applies edge cursor.
+	// WindowRegionAt returning client recomputes resize edge (both keeping east edge and dropping edge when maximized).
 	*cursorReqs = nil
 	s.appliedShape = 0
 	spy.onRegionAt = func(float32, float32) platform.WindowRegion {
@@ -2322,6 +2368,17 @@ func TestCursorReplayOnActivateAndRegionAtGuards(t *testing.T) {
 	s.applyCursor()
 	if s.appliedShape != shapeEast || len(*cursorReqs) != 1 || (*cursorReqs)[0][1] != uintptr(shapeEast) {
 		t.Fatalf("WindowRegionAt Client did not apply east resize cursor: shape=%d reqs=%v", s.appliedShape, *cursorReqs)
+	}
+	*cursorReqs = nil
+	s.appliedShape = 0
+	spy.onRegionAt = func(float32, float32) platform.WindowRegion {
+		w.current.maximized = true
+		return platform.WindowRegionClient
+	}
+	s.applyCursor()
+	w.current.maximized = false
+	if s.appliedShape != shapePointer || len(*cursorReqs) != 1 || (*cursorReqs)[0][1] != uintptr(shapePointer) {
+		t.Fatalf("WindowRegionAt maximize did not recompute resize edge: shape=%d reqs=%v", s.appliedShape, *cursorReqs)
 	}
 
 	// SetCursor on window with nil platform does not panic.

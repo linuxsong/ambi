@@ -26,9 +26,9 @@ type WindowsAdapterOptions struct {
 // thread. ActionHandler may be invoked on UIA worker threads, so it copies and
 // frees the native request before posting execution back to the UI thread.
 type WindowsAdapter struct {
+	nativeLease
 	library      *Library
 	registration *windowsRegistration
-	handle       uintptr
 	handler      platform.Handler
 	post         func(func())
 	onActivate   func()
@@ -43,11 +43,8 @@ type WindowsAdapter struct {
 	scale, publishedScale float64
 	focused, focusDirty   bool
 	raising               int
-	inNative              int
 	building              bool
 	stagedUpdate          *stagedTreeUpdate
-	pendingDeleteToken    uintptr
-	pendingFree           uintptr
 	refuseNonClient       bool
 }
 
@@ -136,21 +133,21 @@ func (l *Library) NewWindowsAdapter(
 	if opts.RefuseNonClientSupport {
 		switch {
 		case p.setRefuseNonClientSupport != nil:
-			a.handle = p.newAdapter(hwnd, focused, callbacks.action, r.token)
+			a.leaseOpen(p.newAdapter(hwnd, focused, callbacks.action, r.token))
 			if a.handle != 0 {
 				p.setRefuseNonClientSupport(a.handle, true)
 				a.refuseNonClient = true
 			}
 		case p.newAdapterWithOptions != nil:
-			a.handle = p.newAdapterWithOptions(hwnd, focused, windowsAdapterOptionRefuseNonClientSupport, callbacks.action, r.token)
+			a.leaseOpen(p.newAdapterWithOptions(hwnd, focused, windowsAdapterOptionRefuseNonClientSupport, callbacks.action, r.token))
 			if a.handle != 0 {
 				a.refuseNonClient = true
 			}
 		default:
-			a.handle = p.newAdapter(hwnd, focused, callbacks.action, r.token)
+			a.leaseOpen(p.newAdapter(hwnd, focused, callbacks.action, r.token))
 		}
 	} else {
-		a.handle = p.newAdapter(hwnd, focused, callbacks.action, r.token)
+		a.leaseOpen(p.newAdapter(hwnd, focused, callbacks.action, r.token))
 	}
 	if a.handle == 0 {
 		r.closed.Store(true)
@@ -158,6 +155,17 @@ func (l *Library) NewWindowsAdapter(
 		a.registration = nil
 	}
 	return a
+}
+
+func deleteWindowsToken(token uintptr) {
+	windowsAdapterTokens.Delete(token)
+}
+
+func (a *WindowsAdapter) freeFunc() func(uintptr) {
+	if a.library == nil {
+		return nil
+	}
+	return a.library.platform.freeAdapter
 }
 
 // Close frees the native adapter and invalidates its callback registration.
@@ -170,16 +178,11 @@ func (a *WindowsAdapter) Close() {
 	if a.handle == 0 {
 		return
 	}
-	r := a.registration
-	if r != nil {
+	var token uintptr
+	if r := a.registration; r != nil {
 		r.closed.Store(true)
-		if a.inNative > 0 {
-			a.pendingDeleteToken = r.token
-		}
+		token = r.token
 	}
-	handle := a.handle
-	freeFn := a.library.platform.freeAdapter
-	a.handle = 0
 	a.active = false
 	a.nativeReady = false
 	a.stagedUpdate = nil
@@ -190,37 +193,7 @@ func (a *WindowsAdapter) Close() {
 	if !a.building {
 		a.mapper = mapper{}
 	}
-	if freeFn != nil {
-		if a.inNative > 0 {
-			a.pendingFree = handle
-		} else {
-			freeFn(handle)
-		}
-	}
-	if r != nil && a.inNative == 0 {
-		windowsAdapterTokens.Delete(r.token)
-	}
-}
-
-func (a *WindowsAdapter) enterNative() {
-	a.inNative++
-}
-
-func (a *WindowsAdapter) leaveNative() {
-	a.inNative--
-	if a.inNative == 0 {
-		if a.pendingFree != 0 {
-			handle := a.pendingFree
-			a.pendingFree = 0
-			if a.library != nil && a.library.platform.freeAdapter != nil {
-				a.library.platform.freeAdapter(handle)
-			}
-		}
-		if a.pendingDeleteToken != 0 {
-			windowsAdapterTokens.Delete(a.pendingDeleteToken)
-			a.pendingDeleteToken = 0
-		}
-	}
+	a.leaseClose(token, false, a.freeFunc(), deleteWindowsToken)
 }
 
 // Publishes reports whether a UIA/MSAA client has activated this adapter.
@@ -239,7 +212,7 @@ func (a *WindowsAdapter) HasRoot() bool {
 // State::Inactive and is idle (not raising, in native, or building) so
 // Placeholder windows and reentrant flushes never spin wmAmbiAX.
 func (a *WindowsAdapter) Pending() bool {
-	return a.handle != 0 && a.active && a.raising == 0 && a.inNative == 0 && !a.building &&
+	return a.handle != 0 && a.active && a.raising == 0 && !a.leaseBusy() && !a.building &&
 		((a.nativeReady && (a.dirty || a.mapper.hasPendingAnnouncement()) && a.root != nil) || a.focusDirty)
 }
 
@@ -303,7 +276,7 @@ func (a *WindowsAdapter) SetFocused(focused bool) {
 // raising UIA events on the STA, or inside a native &mut Adapter borrow,
 // staged state is retained with zero native work.
 func (a *WindowsAdapter) Update() {
-	if a.handle == 0 || !a.active || a.raising > 0 || a.inNative > 0 || a.building {
+	if a.handle == 0 || !a.active || a.raising > 0 || a.leaseBusy() || a.building {
 		return
 	}
 	if a.focusDirty && !a.focused {
@@ -330,14 +303,14 @@ func (a *WindowsAdapter) Update() {
 		fn := a.library.platform.updateIfActive
 		factoryCB := a.library.platform.callbacks.factory
 		events := func() uintptr {
-			a.enterNative()
+			a.leaseEnter()
 			defer func() {
+				a.stagedUpdate = nil
 				a.announceOnly = false
-				a.leaveNative()
+				a.leaseLeave(false, a.freeFunc(), deleteWindowsToken)
 			}()
 			return fn(handle, factoryCB, token)
 		}()
-		a.stagedUpdate = nil
 		// Always consume queued events exactly once even if Close() cleared handle during native update.
 		a.raise(events)
 	}
@@ -350,11 +323,11 @@ func (a *WindowsAdapter) Update() {
 
 // HandleWMGetObject forwards WM_GETOBJECT to accesskit_windows on the UI thread.
 // Non-client MSAA object IDs are rejected without activating the adapter.
-// Reentrant calls while a native &mut Adapter borrow is active (inNative > 0)
+// Reentrant calls while a native &mut Adapter borrow is active (leaseBusy())
 // are rejected to avoid aliasing &mut Adapter in Rust; calls while raising > 0
-// (after leaveNative has returned) remain permitted.
+// (after leaseLeave has returned) remain permitted.
 func (a *WindowsAdapter) HandleWMGetObject(wParam, lParam uintptr) (uintptr, bool) {
-	if a.handle == 0 || a.inNative > 0 || a.building || !isHandledWMGetObjectID(lParam) {
+	if a.handle == 0 || a.leaseBusy() || a.building || !isHandledWMGetObjectID(lParam) {
 		return 0, false
 	}
 	if !a.active && a.focusDirty {
@@ -370,8 +343,8 @@ func (a *WindowsAdapter) HandleWMGetObject(wParam, lParam uintptr) (uintptr, boo
 	fn := a.library.platform.handleWMGetObj
 	activationCB := a.library.platform.callbacks.activation
 	res := func() optLResult {
-		a.enterNative()
-		defer a.leaveNative()
+		a.leaseEnter()
+		defer a.leaseLeave(false, a.freeFunc(), deleteWindowsToken)
 		return fn(handle, wParam, lParam, activationCB, token)
 	}()
 	if a.handle == 0 || !res.hasValue {
@@ -391,7 +364,7 @@ func (a *WindowsAdapter) ensureActive() {
 }
 
 func (a *WindowsAdapter) updateFocus() {
-	if a.handle == 0 || a.raising > 0 || a.inNative > 0 || a.building {
+	if a.handle == 0 || a.raising > 0 || a.leaseBusy() || a.building {
 		return
 	}
 	a.focusDirty = false
@@ -399,8 +372,8 @@ func (a *WindowsAdapter) updateFocus() {
 	focused := a.focused
 	fn := a.library.platform.updateFocus
 	events := func() uintptr {
-		a.enterNative()
-		defer a.leaveNative()
+		a.leaseEnter()
+		defer a.leaseLeave(false, a.freeFunc(), deleteWindowsToken)
 		return fn(handle, focused)
 	}()
 	// Always consume queued events exactly once even if Close() cleared handle during native update.
@@ -412,9 +385,11 @@ func (a *WindowsAdapter) raise(events uintptr) {
 		return
 	}
 	raiseFn := a.library.platform.raiseEvents
-	a.raising++
-	defer func() { a.raising-- }()
-	raiseFn(events)
+	func() {
+		a.raising++
+		defer func() { a.raising-- }()
+		raiseFn(events)
+	}()
 }
 
 func activateWindowsUpdate(token uintptr) uintptr {
@@ -474,18 +449,24 @@ func buildWindowsUpdate(token uintptr) uintptr {
 		}
 		return r.library.common.minimalUpdate()
 	}
-	if a == nil || a.handle == 0 || r.closed.Load() {
-		// accesskit_windows_adapter_update_if_active requires a non-null owned
-		// tree update whenever the factory is called.
-		return r.library.common.minimalUpdate()
-	}
-	return a.buildNativeUpdate()
+	// accesskit_windows_adapter_update_if_active requires a non-null owned
+	// tree update whenever the factory is called.
+	return r.library.common.minimalUpdate()
 }
 
 func (a *WindowsAdapter) prepareUpdate() (stagedTreeUpdate, bool) {
 	if a.handle == 0 || !a.active || a.root == nil {
 		return stagedTreeUpdate{}, false
 	}
+	defer func() {
+		a.announceOnly = false
+		if a.building {
+			a.building = false
+			if a.handle == 0 || !a.active {
+				a.mapper = mapper{}
+			}
+		}
+	}()
 	scale := a.scale
 	var update treeUpdate
 	if a.announceOnly && a.mapper.canUpdateAnnounceOnly() {
@@ -504,9 +485,7 @@ func (a *WindowsAdapter) prepareUpdate() (stagedTreeUpdate, bool) {
 		}
 		a.building = true
 		update = a.mapper.updateWindows(a.root, textLines)
-		a.building = false
 		if a.handle == 0 || !a.active {
-			a.mapper = mapper{}
 			return stagedTreeUpdate{}, false
 		}
 	}
@@ -518,20 +497,6 @@ func (a *WindowsAdapter) prepareUpdate() (stagedTreeUpdate, bool) {
 		}
 	}
 	return stagedTreeUpdate{update: update, scale: scale}, true
-}
-
-func (a *WindowsAdapter) buildNativeUpdate() uintptr {
-	if a.root == nil {
-		return a.library.common.minimalUpdate()
-	}
-	a.dirty = false
-	prepared, ok := a.prepareUpdate()
-	if !ok {
-		return a.library.common.minimalUpdate()
-	}
-	a.publishedScale = prepared.scale
-	a.mapper.publishActions(&a.registration.actions)
-	return a.library.common.makeUpdate(prepared.update, prepared.scale)
 }
 
 func dispatchWindowsAction(l *Library, request *nativeActionRequest, token uintptr) uintptr {
@@ -567,25 +532,8 @@ func (a *WindowsAdapter) perform(r *windowsRegistration, req actionRequest) {
 		return
 	}
 	op, ok := a.mapper.action(req)
-	if !ok || !a.mapper.liveAction(op, a.root, a.handler) {
+	if !ok {
 		return
 	}
-	switch op.name {
-	case "set_value":
-		if h, ok := a.handler.(platform.AXValueHandler); ok {
-			h.AXSetValue(op.id, op.value)
-		}
-	case "select_text", "replace_text":
-		state, ok := a.handler.TextState()
-		if !ok || state.MarkStart >= 0 {
-			return
-		}
-		if op.name == "replace_text" {
-			a.handler.ReplaceText(state.SelStart, state.SelEnd, op.value)
-		} else if state.Text == op.text {
-			a.handler.SelectText(op.anchor, op.caret)
-		}
-	default:
-		a.handler.AXAction(op.id, op.name)
-	}
+	performOperation(a.handler, &a.mapper, a.root, op)
 }

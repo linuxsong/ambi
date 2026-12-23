@@ -48,8 +48,8 @@ func (p *platformProcedures) optionalTable() []symbolBinding { return nil }
 // macOS C callbacks run on the AppKit main thread. C retains only a numeric
 // window token; the registered Go callbacks are shared by all windows.
 type Adapter struct {
+	nativeLease
 	library    *Library
-	handle     uintptr
 	token      uintptr
 	handler    platform.Handler
 	post       func(func())
@@ -64,11 +64,9 @@ type Adapter struct {
 	scale, publishedScale float64
 	focused, focusDirty   bool
 	raising               int
-	inNative              int
 	inQuery               bool
 	building              bool
 	stagedUpdate          *stagedTreeUpdate
-	pendingFree           uintptr
 }
 
 var adapters struct {
@@ -116,12 +114,23 @@ func (l *Library) NewAdapter(view uintptr, focused bool, scale float64, h platfo
 		scale: scale, focused: focused,
 	}
 	adapters.byToken[a.token] = a
-	a.handle = l.platform.newAdapter(view, focused, callbacks.action, a.token)
+	a.leaseOpen(l.platform.newAdapter(view, focused, callbacks.action, a.token))
 	if a.handle == 0 {
 		delete(adapters.byToken, a.token)
 		a.token = 0
 	}
 	return a
+}
+
+func deleteDarwinToken(token uintptr) {
+	delete(adapters.byToken, token)
+}
+
+func (a *Adapter) freeFunc() func(uintptr) {
+	if a.library == nil {
+		return nil
+	}
+	return a.library.platform.freeAdapter
 }
 
 // Close frees the native adapter and its window registration. If Close runs
@@ -132,9 +141,7 @@ func (a *Adapter) Close() {
 	if a.handle == 0 {
 		return
 	}
-	handle := a.handle
-	freeFn := a.library.platform.freeAdapter
-	a.handle = 0
+	token := a.token
 	a.active = false
 	a.nativeReady = false
 	a.stagedUpdate = nil
@@ -142,36 +149,7 @@ func (a *Adapter) Close() {
 	if !a.building {
 		a.mapper = mapper{}
 	}
-	if freeFn != nil {
-		if a.inNative > 0 {
-			a.pendingFree = handle
-		} else {
-			freeFn(handle)
-		}
-	}
-	if a.raising == 0 && a.inNative == 0 {
-		delete(adapters.byToken, a.token)
-	}
-}
-
-func (a *Adapter) enterNative() {
-	a.inNative++
-}
-
-func (a *Adapter) leaveNative() {
-	a.inNative--
-	if a.inNative == 0 {
-		if a.pendingFree != 0 {
-			handle := a.pendingFree
-			a.pendingFree = 0
-			if a.library != nil && a.library.platform.freeAdapter != nil {
-				a.library.platform.freeAdapter(handle)
-			}
-		}
-		if a.raising == 0 && a.handle == 0 {
-			delete(adapters.byToken, a.token)
-		}
-	}
+	a.leaseClose(token, a.raising > 0, a.freeFunc(), deleteDarwinToken)
 }
 
 // Publishes reports whether an accessibility client has activated this adapter.
@@ -183,7 +161,7 @@ func (a *Adapter) Publishes() bool {
 // once the native adapter has entered Placeholder or Active state and is idle
 // (not inside Update() or an accessibility query).
 func (a *Adapter) Pending() bool {
-	return a.handle != 0 && a.active && !a.inQuery && a.inNative == 0 && !a.building &&
+	return a.handle != 0 && a.active && !a.inQuery && !a.leaseBusy() && !a.building &&
 		((a.nativeReady && a.dirty) || a.focusDirty)
 }
 
@@ -228,7 +206,7 @@ func (a *Adapter) SetFocused(focused bool) {
 // after returning from its Handler. While inactive, staged state is retained for
 // the first client query so no tree update work is done upfront.
 func (a *Adapter) Update() {
-	if a.handle == 0 || !a.active || a.inQuery || a.inNative > 0 || a.building {
+	if a.handle == 0 || !a.active || a.inQuery || a.leaseBusy() || a.building {
 		return
 	}
 	if a.focusDirty && !a.focused {
@@ -247,14 +225,14 @@ func (a *Adapter) Update() {
 		factoryCB := a.library.ensureMacOSCallbacks().factory
 		// Keep token installed across native update -> raiseEvents handoff so a
 		// reentrant Close inside updateIfActive cannot drop byToken before raise.
-		a.raising++
-		events := func() uintptr {
-			a.enterNative()
-			defer a.leaveNative()
+		a.withRaise(func() uintptr {
+			a.leaseEnter()
+			defer func() {
+				a.stagedUpdate = nil
+				a.leaseLeave(a.raising > 0, a.freeFunc(), deleteDarwinToken)
+			}()
 			return fn(handle, factoryCB, token)
-		}()
-		a.stagedUpdate = nil
-		a.finishRaise(events)
+		})
 	}
 	if a.handle != 0 && a.active && a.focusDirty {
 		// On activation, notify focus after publishing the current node.
@@ -265,7 +243,7 @@ func (a *Adapter) Update() {
 // SyncFocus pushes any staged focus state to the native adapter without raising
 // an accessibility tree update.
 func (a *Adapter) SyncFocus() {
-	if a.handle != 0 && a.focusDirty && !a.inQuery && a.inNative == 0 && !a.building {
+	if a.handle != 0 && a.focusDirty && !a.inQuery && !a.leaseBusy() && !a.building {
 		a.updateFocus()
 	}
 }
@@ -281,7 +259,7 @@ func (a *Adapter) ensureActive() {
 }
 
 func (a *Adapter) prepareQuery() bool {
-	if a.handle == 0 || a.inQuery || a.inNative > 0 || a.building {
+	if a.handle == 0 || a.inQuery || a.leaseBusy() || a.building {
 		return false
 	}
 	a.inQuery = true
@@ -297,32 +275,32 @@ func (a *Adapter) prepareQuery() bool {
 }
 
 func (a *Adapter) updateFocus() {
-	if a.handle == 0 || a.inNative > 0 || a.building {
+	if a.handle == 0 || a.leaseBusy() || a.building {
 		return
 	}
 	a.focusDirty = false
 	handle := a.handle
 	focused := a.focused
 	fn := a.library.platform.updateFocus
-	a.raising++
-	events := func() uintptr {
-		a.enterNative()
-		defer a.leaveNative()
+	a.withRaise(func() uintptr {
+		a.leaseEnter()
+		defer a.leaseLeave(a.raising > 0, a.freeFunc(), deleteDarwinToken)
 		return fn(handle, focused)
-	}()
-	a.finishRaise(events)
+	})
 }
 
-func (a *Adapter) finishRaise(events uintptr) {
+func (a *Adapter) withRaise(call func() uintptr) {
+	a.raising++
+	defer func() {
+		a.raising--
+		a.leaseTryDeleteToken(a.raising > 0, deleteDarwinToken)
+	}()
+	events := call()
 	if events != 0 {
 		// The queue can hold the Rust context even after a reentrant close.
 		// Keep the token installed until it releases that context, so any
 		// synchronous action callback can still free its request.
 		a.library.platform.raiseEvents(events)
-	}
-	a.raising--
-	if a.raising == 0 && a.inNative == 0 && a.handle == 0 {
-		delete(adapters.byToken, a.token)
 	}
 }
 
@@ -336,8 +314,8 @@ func (a *Adapter) Children() uintptr {
 	fn := a.library.platform.viewChildren
 	activationCB := a.library.ensureMacOSCallbacks().activation
 	res := func() uintptr {
-		a.enterNative()
-		defer a.leaveNative()
+		a.leaseEnter()
+		defer a.leaseLeave(a.raising > 0, a.freeFunc(), deleteDarwinToken)
 		return fn(handle, activationCB, token)
 	}()
 	if a.handle == 0 {
@@ -356,8 +334,8 @@ func (a *Adapter) Focus() uintptr {
 	fn := a.library.platform.focus
 	activationCB := a.library.ensureMacOSCallbacks().activation
 	res := func() uintptr {
-		a.enterNative()
-		defer a.leaveNative()
+		a.leaseEnter()
+		defer a.leaseLeave(a.raising > 0, a.freeFunc(), deleteDarwinToken)
 		return fn(handle, activationCB, token)
 	}()
 	if a.handle == 0 {
@@ -377,8 +355,8 @@ func (a *Adapter) HitTest(x, y float64) uintptr {
 	fn := a.library.platform.hitTest
 	activationCB := a.library.ensureMacOSCallbacks().activation
 	res := func() uintptr {
-		a.enterNative()
-		defer a.leaveNative()
+		a.leaseEnter()
+		defer a.leaseLeave(a.raising > 0, a.freeFunc(), deleteDarwinToken)
 		return fn(handle, x, y, activationCB, token)
 	}()
 	if a.handle == 0 {
@@ -435,10 +413,14 @@ func (a *Adapter) prepareUpdate() (stagedTreeUpdate, bool) {
 		}
 	}
 	a.building = true
+	defer func() {
+		a.building = false
+		if a.handle == 0 || !a.active {
+			a.mapper = mapper{}
+		}
+	}()
 	update := a.mapper.update(a.root, textLines)
-	a.building = false
 	if a.handle == 0 || !a.active {
-		a.mapper = mapper{}
 		return stagedTreeUpdate{}, false
 	}
 	if scale != a.publishedScale {
@@ -472,16 +454,7 @@ func buildUpdate(l *Library, token uintptr) uintptr {
 		a.publishedScale = u.scale
 		return lib.common.makeUpdate(u.update, u.scale)
 	}
-	if a.handle == 0 || !a.active || a.root == nil {
-		return lib.common.minimalUpdate()
-	}
-	a.dirty = false
-	prepared, ok := a.prepareUpdate()
-	if !ok {
-		return lib.common.minimalUpdate()
-	}
-	a.publishedScale = prepared.scale
-	return lib.common.makeUpdate(prepared.update, prepared.scale)
+	return lib.common.minimalUpdate()
 }
 
 func handleAction(l *Library, request *nativeActionRequest, token uintptr) {
@@ -506,25 +479,8 @@ func handleAction(l *Library, request *nativeActionRequest, token uintptr) {
 }
 
 func (a *Adapter) perform(op operation) {
-	if a.handle == 0 || !a.mapper.liveAction(op, a.root, a.handler) {
+	if a.handle == 0 {
 		return
 	}
-	switch op.name {
-	case "set_value":
-		if h, ok := a.handler.(platform.AXValueHandler); ok {
-			h.AXSetValue(op.id, op.value)
-		}
-	case "select_text", "replace_text":
-		state, ok := a.handler.TextState()
-		if !ok || state.MarkStart >= 0 {
-			return
-		}
-		if op.name == "replace_text" {
-			a.handler.ReplaceText(state.SelStart, state.SelEnd, op.value)
-		} else if state.Text == op.text {
-			a.handler.SelectText(op.anchor, op.caret)
-		}
-	default:
-		a.handler.AXAction(op.id, op.name)
-	}
+	performOperation(a.handler, &a.mapper, a.root, op)
 }

@@ -67,7 +67,7 @@ func TestUnixRegistryRecoversExistingWindows(t *testing.T) {
 			a.handle = uintptr(i + 1)
 			a.changed = func() {}
 			a.post = func(fn func()) { posted <- fn }
-			r := &unixRegistration{adapter: a}
+			r := &unixRegistration{adapter: a, post: a.post}
 			r.epoch.Store(1)
 			a.registration = r
 			monitor.add(r)

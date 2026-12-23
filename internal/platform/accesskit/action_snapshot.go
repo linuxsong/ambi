@@ -16,12 +16,16 @@ type actionSnapshot struct {
 	runs                  []*textSegment
 }
 
-func (m *mapper) publishActions(dst *atomic.Pointer[actionSnapshot]) {
-	e, old := &m.editor, dst.Load()
-	s := actionSnapshot{root: m.byID[rootID].source, last: m.next, field: e.field, revision: e.revision, text: e.text}
+func (m *mapper) buildActionSnapshot(old *actionSnapshot) *actionSnapshot {
+	root := m.byID[rootID]
+	if root == nil {
+		return nil
+	}
+	e := &m.editor
+	s := actionSnapshot{root: root.source, last: m.next, field: e.field, revision: e.revision, text: e.text}
 	if old != nil && old.field == e.field && old.revision == e.revision && old.last == m.next {
 		if old.root == s.root {
-			return
+			return nil
 		}
 		s.runs = old.runs
 	} else if e.field != 0 {
@@ -32,7 +36,13 @@ func (m *mapper) publishActions(dst *atomic.Pointer[actionSnapshot]) {
 			}
 		}
 	}
-	dst.Store(&s)
+	return &s
+}
+
+func (m *mapper) publishActions(dst *atomic.Pointer[actionSnapshot]) {
+	if s := m.buildActionSnapshot(dst.Load()); s != nil {
+		dst.Store(s)
+	}
 }
 
 func (s *actionSnapshot) offset(p textPosition) (int, bool) {

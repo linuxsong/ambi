@@ -124,11 +124,6 @@ func (p *procedures) table() []symbolBinding {
 	}
 }
 
-type stagedTreeUpdate struct {
-	update treeUpdate
-	scale  float64
-}
-
 func (p *procedures) minimalUpdate() uintptr {
 	return p.makeUpdate(treeUpdate{
 		root:  rootID,
@@ -141,6 +136,9 @@ func (p *procedures) minimalUpdate() uintptr {
 // the update owns the tree info and each node pushed onto it.
 func (p *procedures) makeUpdate(update treeUpdate, scale float64) uintptr {
 	out := p.updateNew(uintptr(len(update.nodes)), update.focus)
+	if out == 0 {
+		return 0
+	}
 	if update.root != 0 {
 		p.updateSetTree(out, p.treeNew(update.root))
 	}

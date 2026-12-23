@@ -531,8 +531,8 @@ func TestUnixAdapterMultiFieldCloseDuringBuildAndDeferredBounds(t *testing.T) {
 		a.SetRoot(windowTree(&platform.AXNode{ID: "tf1", Role: "textfield", Label: "One", Value: "ab", Checked: -1, Focused: true}))
 		a.Update()
 
-		if len(boundsSent) != 2 || boundsSent[0].outer != (rect{10, 20, 500, 400}) || boundsSent[1].outer != (rect{1, 2, 300, 200}) {
-			t.Fatalf("deferred bounds flushes = %+v, want [10..500] then [1..300]", boundsSent)
+		if len(boundsSent) != 1 || boundsSent[0].outer != (rect{1, 2, 300, 200}) {
+			t.Fatalf("deferred bounds flushes = %+v, want latest [1..300]", boundsSent)
 		}
 	})
 }
@@ -745,10 +745,24 @@ func TestUnixAdapterAnnounceGatingAndDoubleStep(t *testing.T) {
 	}
 	defer func() { lib.platform.updateIfActive = origUpdateIfActive }()
 	a.Announce("Async deactivated", false)
-	if noopCalls != 1 || a.announceOnly || len(a.mapper.announce.queue) != 1 {
-		t.Fatalf("stale updateIfActive probe: calls=%d announceOnly=%v queue=%d, want 1/false/1",
-			noopCalls, a.announceOnly, len(a.mapper.announce.queue))
+	if noopCalls != 1 || a.tx.state != unixTxNone || len(a.mapper.announce.queue) != 1 {
+		t.Fatalf("stale updateIfActive probe: calls=%d tx=%v queue=%d, want 1/none/1",
+			noopCalls, a.tx.state, len(a.mapper.announce.queue))
 	}
+	// Verify makeUpdate returning 0 on a factory call leaves tx cleared and queue intact.
+	origUpdateNew := lib.common.updateNew
+	lib.common.updateNew = func(uintptr, uint64) uintptr { return 0 }
+	lib.platform.updateIfActive = func(_, _, token uintptr) {
+		if got := buildUnixUpdate(token); got != 0 {
+			t.Errorf("buildUnixUpdate returned %#x when updateNew returned 0", got)
+		}
+	}
+	a.Announce("Retry me", false)
+	if a.tx.state != unixTxNone || len(a.mapper.announce.queue) != 2 || a.mapper.announce.publishedMsg != "" {
+		t.Fatalf("makeUpdate==0 damaged slot state: tx=%v queue=%d publishedMsg=%q",
+			a.tx.state, len(a.mapper.announce.queue), a.mapper.announce.publishedMsg)
+	}
+	lib.common.updateNew = origUpdateNew
 }
 
 func TestUnixAdapterDirtyTreeAnnounceNoOpPreservesQueue(t *testing.T) {
@@ -944,5 +958,927 @@ func TestUnixQueuedActions(t *testing.T) {
 		a.Update()
 	}, func(request *nativeActionRequest) {
 		dispatchUnixAction(&lib, request, a.registration.token)
+	})
+}
+
+func newActiveUnixTestAdapter(t *testing.T, lib *Library, h platform.Handler, post func(func()), drain func()) *UnixAdapter {
+	t.Helper()
+	var posted []func()
+	if post == nil {
+		post = func(fn func()) { posted = append(posted, fn) }
+		drain = func() {
+			for len(posted) > 0 {
+				q := posted
+				posted = nil
+				for _, fn := range q {
+					fn()
+				}
+			}
+		}
+	}
+	a := lib.NewUnixAdapter(h, 1, post, func() {}, nil)
+	t.Cleanup(a.Close)
+	monitor := &registryMonitor{stop: func() {}}
+	a.monitor = monitor
+	notifyUnixPublication(a.registration.token, true)
+	if drain != nil {
+		drain()
+	}
+	monitor.notify(1, true)
+	if drain != nil {
+		drain()
+	}
+	if !a.Publishes() {
+		t.Fatal("failed to activate unix test adapter")
+	}
+	return a
+}
+
+func TestUnixAdapterTextLinesPanicRecovery(t *testing.T) {
+	var lib Library
+	stubCommonProcedures(&lib.common)
+	var updateCalls int
+	lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+	lib.platform.freeAdapter = func(uintptr) {}
+	lib.platform.updateWindowFocus = func(uintptr, bool) {}
+	lib.platform.updateIfActive = func(_, _, token uintptr) {
+		updateCalls++
+		buildUnixUpdate(token)
+	}
+	shouldPanic := true
+	h := &textLinesTestHandler{
+		text: platform.AccessibleText{
+			ID:    "notes",
+			Text:  "abc",
+			Lines: []platform.TextLine{{ID: 1, Start: 0, End: 3, Width: 24, Height: 14, Clusters: []int{1, 1, 1}, WordStarts: []int{0}}},
+		},
+		onTextLines: func(string) {
+			if shouldPanic {
+				panic("text-boom")
+			}
+		},
+	}
+	a := newActiveUnixTestAdapter(t, &lib, h, nil, nil)
+	a.Announce("Queued during panic", false)
+	a.SetRoot(windowTree(&platform.AXNode{ID: "notes", Role: "textfield", Label: "Notes", Value: "abc", Focused: true, Checked: -1}))
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		a.Update()
+	}()
+	if recovered != "text-boom" || updateCalls != 0 || a.leaseBusy() || !a.dirty || a.tx.state != unixTxNone ||
+		len(a.mapper.announce.queue) != 1 || a.mapper.byID != nil {
+		t.Fatalf("TextLines panic state mismatch: rec=%v calls=%d busy=%v dirty=%v tx=%v queue=%d byIDNil=%v",
+			recovered, updateCalls, a.leaseBusy(), a.dirty, a.tx.state, len(a.mapper.announce.queue), a.mapper.byID == nil)
+	}
+
+	shouldPanic = false
+	a.Update()
+	if updateCalls != 2 || len(a.mapper.announce.queue) != 0 || a.mapper.announce.publishedMsg != "Queued during panic" {
+		t.Fatalf("recovery after TextLines panic failed: calls=%d queue=%d publishedMsg=%q",
+			updateCalls, len(a.mapper.announce.queue), a.mapper.announce.publishedMsg)
+	}
+
+	// Non-panic abort via SetRoot(nil) inside TextLines must roll back unpublished tree and skip updateIfActive.
+	updateCalls = 0
+	h.onTextLines = func(string) {
+		a.SetRoot(nil)
+	}
+	a.SetRoot(windowTree(&platform.AXNode{ID: "notes", Role: "textfield", Label: "Notes", Value: "ab", Focused: true, Checked: -1}))
+	a.Update()
+	if updateCalls != 0 || !a.dirty || a.mapper.byID != nil {
+		t.Fatalf("SetRoot(nil) abort mismatch: calls=%d dirty=%v byIDNil=%v", updateCalls, a.dirty, a.mapper.byID == nil)
+	}
+
+	// Non-panic abort via background epoch advance inside TextLines must roll back and skip updateIfActive.
+	h.onTextLines = func(string) {
+		a.registration.epoch.Add(1)
+	}
+	a.SetRoot(windowTree(&platform.AXNode{ID: "notes", Role: "textfield", Label: "Notes", Value: "abcde", Focused: true, Checked: -1}))
+	a.Update()
+	if updateCalls != 0 || !a.dirty || a.mapper.byID != nil {
+		t.Fatalf("epoch abort mismatch: calls=%d dirty=%v byIDNil=%v", updateCalls, a.dirty, a.mapper.byID == nil)
+	}
+
+	// UnfocusedTextLines panic must roll back dirty and unpublished tree cleanly.
+	a.registration.epoch.Store(a.publishing)
+	h.onTextLines = nil
+	h.onUnfocusedTL = func(string) {
+		panic("unfocused-boom")
+	}
+	a.SetRoot(windowTree(&platform.AXNode{ID: "notes", Role: "textfield", Label: "Notes", Value: "xy", Focused: false, Checked: -1}))
+	recovered = nil
+	func() {
+		defer func() { recovered = recover() }()
+		a.Update()
+	}()
+	if recovered != "unfocused-boom" || updateCalls != 0 || a.leaseBusy() || !a.dirty || a.mapper.byID != nil {
+		t.Fatalf("UnfocusedTextLines panic mismatch: rec=%v calls=%d busy=%v dirty=%v byIDNil=%v",
+			recovered, updateCalls, a.leaseBusy(), a.dirty, a.mapper.byID == nil)
+	}
+
+	// Close + panic inside TextLines must trigger leaveProtected pendingReset cleanup.
+	h.onUnfocusedTL = nil
+	h.onTextLines = func(string) {
+		a.Close()
+		panic("close-boom")
+	}
+	a.SetRoot(windowTree(&platform.AXNode{ID: "notes", Role: "textfield", Label: "Notes", Value: "abcd", Focused: true, Checked: -1}))
+	recovered = nil
+	func() {
+		defer func() { recovered = recover() }()
+		a.Update()
+	}()
+	if recovered != "close-boom" || a.pendingReset || a.leaseBusy() || a.mapper.byID != nil || a.handle != 0 {
+		t.Fatalf("Close+panic cleanup mismatch: rec=%v pendingReset=%v busy=%v byIDNil=%v handle=%#x",
+			recovered, a.pendingReset, a.leaseBusy(), a.mapper.byID == nil, a.handle)
+	}
+}
+
+func TestUnixAdapterMakeUpdateFailureAndPanicCommitLast(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		slotOnly bool
+		doPanic  bool
+	}{
+		{name: "tree-returns-zero", slotOnly: false, doPanic: false},
+		{name: "tree-panics", slotOnly: false, doPanic: true},
+		{name: "slotOnly-repeat-returns-zero", slotOnly: true, doPanic: false},
+		{name: "slotOnly-repeat-panics", slotOnly: true, doPanic: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			type captured struct {
+				hasTree bool
+				labels  []string
+			}
+			var batches []captured
+			var cur captured
+			var nextNode uintptr = 0x900
+			nodeLabels := map[uintptr]string{}
+			var treeNewCalls, updateSetTreeCalls, nodeNewCalls, updatePushCalls int
+			var lib Library
+			lib.common.nodeNew = func(role) uintptr {
+				nodeNewCalls++
+				nextNode++
+				return nextNode
+			}
+			lib.common.setBounds = func(uintptr, rect) {}
+			lib.common.setTransform = func(uintptr, affine) {}
+			lib.common.setLabel = func(h uintptr, ptr *byte, n uintptr) {
+				nodeLabels[h] = string(unsafe.Slice(ptr, int(n)))
+			}
+			lib.common.setValue = func(uintptr, *byte, uintptr) {}
+			lib.common.setLive = func(uintptr, live) {}
+			lib.common.setChildren = func(uintptr, uintptr, *uint64) {}
+			lib.common.addAction = func(uintptr, action) {}
+			lib.common.treeNew = func(uint64) uintptr {
+				treeNewCalls++
+				return 1
+			}
+			fail := false
+			lib.common.updateNew = func(uintptr, uint64) uintptr {
+				cur = captured{}
+				if fail {
+					if tc.doPanic {
+						panic("make-boom")
+					}
+					return 0
+				}
+				return 0x6001
+			}
+			lib.common.updateSetTree = func(uintptr, uintptr) {
+				updateSetTreeCalls++
+				cur.hasTree = true
+			}
+			lib.common.updatePush = func(_ uintptr, _ uint64, native uintptr) {
+				updatePushCalls++
+				cur.labels = append(cur.labels, nodeLabels[native])
+			}
+			lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+			lib.platform.freeAdapter = func(uintptr) {}
+			lib.platform.updateWindowFocus = func(uintptr, bool) {}
+			var a *UnixAdapter
+			var publishedDuringFail string
+			var queueDuringFail int
+			lib.platform.updateIfActive = func(_, _, token uintptr) {
+				out := buildUnixUpdate(token)
+				if out != 0 {
+					batches = append(batches, cur)
+				} else if fail {
+					publishedDuringFail = a.mapper.announce.publishedMsg
+					queueDuringFail = len(a.mapper.announce.queue)
+				}
+			}
+
+			a = newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, nil, nil)
+			root1 := windowTree(&platform.AXNode{ID: "btn1", Role: "button", Label: "V1", Checked: -1})
+			a.SetRoot(root1)
+			a.Update()
+			a.Announce("X", false)
+			snapBefore := a.registration.actions.Load()
+			epochBefore := a.activeEpoch
+			if snapBefore == nil || snapBefore.last != a.mapper.next || a.mapper.announce.publishedMsg != "X" {
+				t.Fatalf("setup failed: snap=%+v next=%d publishedMsg=%q", snapBefore, a.mapper.next, a.mapper.announce.publishedMsg)
+			}
+
+			batches = nil
+			treeNewCalls, updateSetTreeCalls, nodeNewCalls, updatePushCalls = 0, 0, 0, 0
+			fail = true
+			var recovered any
+			run := func() {
+				defer func() { recovered = recover() }()
+				if tc.slotOnly {
+					a.Announce("X", true)
+				} else {
+					root2 := windowTree(&platform.AXNode{ID: "btn2", Role: "button", Label: "V2", Checked: -1})
+					a.SetRoot(root2)
+					a.mapper.enqueueAnnouncement("X", true)
+					a.Update()
+				}
+			}
+			run()
+
+			if !tc.doPanic && (treeNewCalls != 0 || updateSetTreeCalls != 0 || nodeNewCalls != 0 || updatePushCalls != 0) {
+				t.Fatalf("updateNew==0 still touched native update/nodes: treeNew=%d setTree=%d nodeNew=%d push=%d",
+					treeNewCalls, updateSetTreeCalls, nodeNewCalls, updatePushCalls)
+			}
+
+			if tc.doPanic && recovered != "make-boom" {
+				t.Fatalf("expected panic make-boom, got %v", recovered)
+			}
+			if !tc.doPanic && recovered != nil {
+				t.Fatalf("unexpected panic: %v", recovered)
+			}
+			if a.tx.state != unixTxNone || a.leaseBusy() {
+				t.Fatalf("tx or lease leaked: tx=%v busy=%v", a.tx.state, a.leaseBusy())
+			}
+			if !tc.doPanic && (publishedDuringFail != "X" || queueDuringFail != 2) {
+				t.Fatalf("buildUnixUpdate mutated slot before returning 0: published=%q queue=%d",
+					publishedDuringFail, queueDuringFail)
+			}
+			if len(a.mapper.announce.queue) != 2 {
+				t.Fatalf("queue mutated before commit: queue=%+v", a.mapper.announce.queue)
+			}
+			if tc.slotOnly && a.mapper.announce.publishedMsg != "X" {
+				t.Fatalf("slotOnly failure mutated publishedMsg: %q", a.mapper.announce.publishedMsg)
+			}
+			if !tc.slotOnly && a.mapper.announce.publishedMsg != "" {
+				t.Fatalf("tree failure reset did not clear publishedMsg: %q", a.mapper.announce.publishedMsg)
+			}
+			if a.registration.actions.Load() != snapBefore || a.activeEpoch != epochBefore {
+				t.Fatalf("snapshot or activeEpoch advanced on failed makeUpdate")
+			}
+			if !tc.slotOnly && (!a.dirty || a.mapper.byID != nil) {
+				t.Fatalf("tree failure did not reset unpublished tree: dirty=%v byIDNil=%v", a.dirty, a.mapper.byID == nil)
+			}
+
+			fail = false
+			if tc.slotOnly {
+				a.flushAtSafepoint()
+				if len(batches) != 2 || !slices.Equal(batches[0].labels, []string{""}) || !slices.Equal(batches[1].labels, []string{"X"}) {
+					t.Fatalf("slotOnly retry mismatch: batches=%+v", batches)
+				}
+			} else {
+				a.Update()
+				if len(batches) != 3 || !batches[0].hasTree || !slices.Contains(batches[0].labels, "V2") ||
+					batches[1].hasTree || !slices.Contains(batches[1].labels, "") ||
+					batches[2].hasTree || !slices.Contains(batches[2].labels, "X") {
+					t.Fatalf("tree retry mismatch: batches=%+v", batches)
+				}
+			}
+			if len(a.mapper.announce.queue) != 0 || a.mapper.announce.publishedMsg != "X" {
+				t.Fatalf("post-retry slot mismatch: queue=%+v publishedMsg=%q",
+					a.mapper.announce.queue, a.mapper.announce.publishedMsg)
+			}
+		})
+	}
+}
+
+func TestUnixAdapterBudgetYieldSynchronousPost(t *testing.T) {
+	var lib Library
+	stubCommonProcedures(&lib.common)
+	var a *UnixAdapter
+	var calls int
+	var boundsSent []rect
+	var focusEvents []bool
+	lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+	lib.platform.freeAdapter = func(uintptr) {}
+	lib.platform.setWindowBounds = func(_ uintptr, outer, _ rect) {
+		boundsSent = append(boundsSent, outer)
+	}
+	lib.platform.updateWindowFocus = func(_ uintptr, focused bool) {
+		focusEvents = append(focusEvents, focused)
+	}
+	lib.platform.updateIfActive = func(_, _, token uintptr) {
+		calls++
+		buildUnixUpdate(token)
+		// Enqueue 20 extra announcements inside the second native call so the initial
+		// budget (16) is exceeded while bounds and blur also become pending.
+		if calls == 2 {
+			for i := range 20 {
+				a.mapper.enqueueAnnouncement("extra-"+string(rune('A'+i)), false)
+			}
+			a.SetWindowBounds(image.Rect(1, 2, 3, 4), image.Rect(1, 2, 3, 4))
+			a.SetFocused(false)
+		}
+	}
+
+	syncPosts := 0
+	syncPost := func(fn func()) {
+		syncPosts++
+		fn()
+	}
+	a = newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, syncPost, nil)
+	postsBefore := syncPosts
+	a.SetFocused(true)
+	a.SetRoot(windowTree(&platform.AXNode{ID: "btn", Role: "button", Label: "OK", Checked: -1}))
+	a.Update()
+	a.Announce("trigger", false)
+
+	if syncPosts <= postsBefore {
+		t.Fatalf("expected budget yield to schedule follow-up via sync post: before=%d after=%d", postsBefore, syncPosts)
+	}
+	if len(a.mapper.announce.queue) != 0 || a.pendingBounds || a.publishedFocus ||
+		len(boundsSent) != 1 || boundsSent[0] != (rect{1, 2, 3, 4}) ||
+		len(focusEvents) < 2 || focusEvents[len(focusEvents)-1] {
+		t.Fatalf("yield resume missed pending work: queue=%d pendingBounds=%v pubFocus=%v bounds=%+v focus=%v",
+			len(a.mapper.announce.queue), a.pendingBounds, a.publishedFocus, boundsSent, focusEvents)
+	}
+}
+
+func TestUnixAdapterNoOpUpdateSkipsFFIAndPreservesFocus(t *testing.T) {
+	var lib Library
+	stubCommonProcedures(&lib.common)
+	var updateCalls int
+	var focusEvents []bool
+	lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+	lib.platform.freeAdapter = func(uintptr) {}
+	lib.platform.updateWindowFocus = func(_ uintptr, focused bool) { focusEvents = append(focusEvents, focused) }
+	lib.platform.updateIfActive = func(_, _, token uintptr) {
+		updateCalls++
+		buildUnixUpdate(token)
+	}
+
+	a := newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, nil, nil)
+	a.SetRoot(windowTree(&platform.AXNode{ID: "btn", Role: "button", Label: "OK", Checked: -1}))
+	a.Update()
+	if updateCalls != 1 {
+		t.Fatalf("initial updateCalls = %d, want 1", updateCalls)
+	}
+
+	// Clean tree with no editor or text fields: Update must skip updateIfActive and not set nativeRejected.
+	a.focused = true
+	a.publishedFocus = false
+	focusEvents = nil
+	a.Update()
+	if updateCalls != 1 || !slices.Equal(focusEvents, []bool{true}) {
+		t.Fatalf("clean Update mismatch: updateCalls=%d focusEvents=%v, want 1/[true]", updateCalls, focusEvents)
+	}
+
+	// Clean Update() with a queued announcement must still deliver the announcement.
+	a.mapper.enqueueAnnouncement("After clean update", false)
+	a.Update()
+	if updateCalls != 2 || len(a.mapper.announce.queue) != 0 {
+		t.Fatalf("clean Update blocked announcement: updateCalls=%d queue=%d", updateCalls, len(a.mapper.announce.queue))
+	}
+}
+
+func TestUnixAdapterReentrancyEpochRebuildAndNotifyLockFree(t *testing.T) {
+	t.Run("newAdapter-zero-cleans-registration-and-rebuild-pushes-focus-and-bounds", func(t *testing.T) {
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		failNew := true
+		var focusCalls []bool
+		var boundsCalls int
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr {
+			if failNew {
+				return 0
+			}
+			return token
+		}
+		lib.platform.freeAdapter = func(uintptr) {}
+		lib.platform.updateWindowFocus = func(_ uintptr, focused bool) { focusCalls = append(focusCalls, focused) }
+		lib.platform.setWindowBounds = func(uintptr, rect, rect) { boundsCalls++ }
+		lib.platform.updateIfActive = func(_, _, token uintptr) { buildUnixUpdate(token) }
+
+		beforeTokens := 0
+		unixAdapterTokens.Range(func(_, _ any) bool {
+			beforeTokens++
+			return true
+		})
+		a := lib.NewUnixAdapter(&unixActionRecorder{}, 1, func(fn func()) { fn() }, func() {}, nil)
+		if a.handle != 0 || a.registration != nil {
+			t.Fatalf("newAdapter==0 kept state: handle=%#x reg=%v", a.handle, a.registration)
+		}
+		afterTokens := 0
+		unixAdapterTokens.Range(func(_, _ any) bool {
+			afterTokens++
+			return true
+		})
+		if afterTokens != beforeTokens {
+			t.Fatalf("token leaked on newAdapter==0: %d -> %d", beforeTokens, afterTokens)
+		}
+
+		failNew = false
+		a.register()
+		defer a.Close()
+		monitor := &registryMonitor{stop: func() {}}
+		a.monitor = monitor
+		a.SetWindowBounds(image.Rect(0, 0, 50, 50), image.Rect(0, 0, 50, 50))
+		notifyUnixPublication(a.registration.token, true)
+		monitor.notify(1, true)
+		a.SetRoot(windowTree(&platform.AXNode{ID: "btn", Role: "button", Label: "OK", Checked: -1}))
+		a.Update()
+		focusCalls = nil
+		boundsCalls = 0
+		// focused == false && publishedFocus == false: rebuild must still force focus push and drain bounds.
+		monitor.notify(0, true)
+		if !slices.Equal(focusCalls, []bool{false}) || boundsCalls != 1 {
+			t.Fatalf("rebuild focus/bounds mismatch: focus=%v bounds=%d, want [false]/1", focusCalls, boundsCalls)
+		}
+		// Rebuild failing newAdapter==0 exits cleanly without calling updateWindowFocus(0, ...).
+		focusCalls = nil
+		failNew = true
+		notifyUnixPublication(a.registration.token, true)
+		monitor.notify(1, true)
+		a.activeEpoch = a.nativeEpoch
+		monitor.notify(0, true)
+		if len(focusCalls) != 0 || a.handle != 0 {
+			t.Fatalf("failed rebuild called focus or kept handle: focus=%v handle=%#x", focusCalls, a.handle)
+		}
+	})
+
+	t.Run("notifyUnixPublication-requeues-while-busy-and-buildUnixUpdate-rejects-stale-epoch", func(t *testing.T) {
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		var posted []func()
+		post := func(fn func()) { posted = append(posted, fn) }
+		drain := func() {
+			for len(posted) > 0 {
+				q := posted
+				posted = nil
+				for _, fn := range q {
+					fn()
+				}
+			}
+		}
+		var sawEpochMismatch uintptr
+		var updateNewCalls int
+		lib.common.updateNew = func(uintptr, uint64) uintptr {
+			updateNewCalls++
+			return 0x4321
+		}
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+		lib.platform.freeAdapter = func(uintptr) {}
+		lib.platform.updateWindowFocus = func(uintptr, bool) {}
+		lib.platform.updateIfActive = func(_, _, token uintptr) {
+			a := unixAdapterForToken(token)
+			// Simulate background epoch advance right before factory executes.
+			a.registration.epoch.Add(1)
+			sawEpochMismatch = buildUnixUpdate(token)
+		}
+
+		a := newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, post, drain)
+		a.SetRoot(windowTree(&platform.AXNode{ID: "btn", Role: "button", Label: "OK", Checked: -1}))
+		a.Update()
+		if sawEpochMismatch != 0x4321 || updateNewCalls != 1 || a.tx.state != unixTxNone || !a.dirty {
+			t.Fatalf("epoch mismatch handling failed: res=%#x updateNew=%d tx=%v dirty=%v",
+				sawEpochMismatch, updateNewCalls, a.tx.state, a.dirty)
+		}
+		// Calling buildUnixUpdate with no pending tx returns minimalUpdate.
+		if got := buildUnixUpdate(a.registration.token); got != 0x4321 {
+			t.Fatalf("buildUnixUpdate without pending tx = %#x, want 0x4321", got)
+		}
+		// While leaseBusy(), registryChanged and notifyUnixPublication record pendingNotify
+		// instead of re-posting; leaveProtected() stays pure unwind cleanup, and the next
+		// flushAtSafepoint() drains pendingNotify outside any defer/panic stack.
+		func() {
+			a.leaseEnter()
+			defer a.leaveProtected()
+			a.nativeEpoch = a.registration.epoch.Load()
+			a.registryChanged(a.registration)
+			if len(posted) != 0 || a.pendingNotify == nil {
+				t.Fatalf("busy registryChanged re-posted instead of deferring: posted=%d pending=%v",
+					len(posted), a.pendingNotify != nil)
+			}
+			notifyUnixPublication(a.registration.token, false)
+			if len(posted) != 1 {
+				t.Fatalf("expected 1 queued notification, got %d", len(posted))
+			}
+			fn := posted[0]
+			posted = nil
+			fn()
+			if len(posted) != 0 || a.pendingNotify == nil || a.publishing == 0 || a.nativeEpoch == 0 {
+				t.Fatalf("busy notification re-posted or ran early: posted=%d pending=%v publishing=%d nativeEpoch=%d",
+					len(posted), a.pendingNotify != nil, a.publishing, a.nativeEpoch)
+			}
+		}()
+		if a.pendingNotify == nil || a.publishing == 0 || a.nativeEpoch == 0 {
+			t.Fatalf("leaveProtected unexpectedly drained pendingNotify: pending=%v publishing=%d nativeEpoch=%d",
+				a.pendingNotify != nil, a.publishing, a.nativeEpoch)
+		}
+		a.flushAtSafepoint()
+		if a.pendingNotify != nil || a.publishing != 0 || a.nativeEpoch != 0 || a.Publishes() {
+			t.Fatalf("flushAtSafepoint did not drain deactivation: pending=%v publishing=%d nativeEpoch=%d publishes=%v",
+				a.pendingNotify != nil, a.publishing, a.nativeEpoch, a.Publishes())
+		}
+	})
+
+	t.Run("sync-post-busy-registryChanged-and-deactivation-defer-without-recursion", func(t *testing.T) {
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+		lib.platform.freeAdapter = func(uintptr) {}
+		lib.platform.updateWindowFocus = func(uintptr, bool) {}
+		syncPost := func(fn func()) { fn() }
+		a := newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, syncPost, nil)
+		// First pass: listener count drops to 0 while busy; deferred registryChanged
+		// stays pending through leaveProtected and closes publication on flushAtSafepoint.
+		func() {
+			a.leaseEnter()
+			defer a.leaveProtected()
+			a.monitor.notify(0, true)
+			if a.pendingNotify == nil || !a.Publishes() {
+				t.Fatalf("sync registryChanged did not defer: pending=%v publishes=%v", a.pendingNotify != nil, a.Publishes())
+			}
+		}()
+		if a.pendingNotify == nil || !a.Publishes() {
+			t.Fatalf("leaveProtected drained registryChanged early: pending=%v publishes=%v", a.pendingNotify != nil, a.Publishes())
+		}
+		a.flushAtSafepoint()
+		if a.pendingNotify != nil || a.Publishes() {
+			t.Fatalf("flushAtSafepoint did not drain registryChanged: pending=%v publishes=%v", a.pendingNotify != nil, a.Publishes())
+		}
+		// Reactivate and verify busy registryChanged followed by deactivation defers cleanly.
+		a.monitor.notify(1, true)
+		if !a.Publishes() {
+			t.Fatal("failed to reactivate after listener returned")
+		}
+		func() {
+			a.leaseEnter()
+			defer a.leaveProtected()
+			a.nativeEpoch = a.registration.epoch.Load()
+			a.registryChanged(a.registration)
+			if a.pendingNotify == nil || !a.Publishes() {
+				t.Fatalf("sync registryChanged did not defer: pending=%v publishes=%v", a.pendingNotify != nil, a.Publishes())
+			}
+			notifyUnixPublication(a.registration.token, false)
+			if a.pendingNotify == nil || a.publishing == 0 || a.nativeEpoch == 0 {
+				t.Fatalf("sync deactivation did not defer: pending=%v publishing=%d nativeEpoch=%d",
+					a.pendingNotify != nil, a.publishing, a.nativeEpoch)
+			}
+		}()
+		if a.pendingNotify == nil || a.publishing == 0 || a.nativeEpoch == 0 {
+			t.Fatalf("leaveProtected unexpectedly drained deactivation: pending=%v publishing=%d nativeEpoch=%d",
+				a.pendingNotify != nil, a.publishing, a.nativeEpoch)
+		}
+		a.flushAtSafepoint()
+		if a.pendingNotify != nil || a.publishing != 0 || a.nativeEpoch != 0 || a.Publishes() {
+			t.Fatalf("sync flushAtSafepoint did not drain deactivation: pending=%v publishing=%d nativeEpoch=%d publishes=%v",
+				a.pendingNotify != nil, a.publishing, a.nativeEpoch, a.Publishes())
+		}
+	})
+
+	t.Run("registryMonitor-notify-sync-post-no-deadlock-and-SetRoot-nil-clears-pendingUpdate", func(t *testing.T) {
+		var monitor registryMonitor
+		var sawCount int
+		var sawReady bool
+		var a UnixAdapter
+		var r *unixRegistration
+		a.monitor = &monitor
+		a.post = func(fn func()) {
+			sawCount, sawReady = monitor.count(r)
+			monitor.remove(r)
+			fn()
+		}
+		r = &unixRegistration{adapter: &a, post: a.post}
+		monitor.mu.Lock()
+		monitor.members = map[*unixRegistration]struct{}{r: {}}
+		monitor.mu.Unlock()
+		monitor.notify(2, true)
+		if sawCount != 2 || !sawReady {
+			t.Fatalf("sync post inside notify saw count=%d ready=%v, want 2/true", sawCount, sawReady)
+		}
+
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+		lib.platform.freeAdapter = func(uintptr) {}
+		lib.platform.updateWindowFocus = func(uintptr, bool) {}
+		lib.platform.updateIfActive = func(_, _, token uintptr) { buildUnixUpdate(token) }
+		active := newActiveUnixTestAdapter(t, &lib, &unixActionRecorder{}, nil, nil)
+		active.pendingUpdate = true
+		active.SetRoot(nil)
+		if active.pendingUpdate {
+			t.Fatal("SetRoot(nil) did not clear pendingUpdate")
+		}
+		// Reentrant SetRoot+Update inside setWindowBounds drains cleanly on the next safepoint iteration.
+		var boundsCalls, updateCalls int
+		lib.platform.setWindowBounds = func(uintptr, rect, rect) {
+			boundsCalls++
+			if boundsCalls == 1 {
+				active.SetRoot(windowTree(&platform.AXNode{ID: "b", Role: "button", Label: "B", Checked: -1}))
+				active.Update()
+			}
+		}
+		lib.platform.updateIfActive = func(_, _, token uintptr) {
+			updateCalls++
+			buildUnixUpdate(token)
+		}
+		active.SetWindowBounds(image.Rect(0, 0, 20, 20), image.Rect(0, 0, 20, 20))
+		if boundsCalls != 1 || updateCalls != 1 {
+			t.Fatalf("reentrant Update inside setWindowBounds mismatch: bounds=%d updates=%d", boundsCalls, updateCalls)
+		}
+	})
+}
+
+func unixAdapterForToken(token uintptr) *UnixAdapter {
+	entry, ok := unixAdapterTokens.Load(token)
+	if !ok {
+		return nil
+	}
+	return entry.(*unixRegistration).adapter
+}
+
+func TestUnixAdapterR2ReentrancyAndPanicDeferral(t *testing.T) {
+	t.Run("deliver-changed-reentrant-close-no-monitor-leak", func(t *testing.T) {
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+		lib.platform.freeAdapter = func(uintptr) {}
+		lib.platform.updateWindowFocus = func(uintptr, bool) {}
+		var a *UnixAdapter
+		var reenterClose bool
+		changed := func() {
+			if reenterClose {
+				reenterClose = false
+				a.Close()
+			}
+		}
+		a = lib.NewUnixAdapter(&unixActionRecorder{}, 1, func(fn func()) { fn() }, changed, nil)
+		monitor := &registryMonitor{stop: func() {}}
+		a.monitor = monitor
+		r := a.registration
+		notifyUnixPublication(r.token, true)
+		monitor.notify(1, true)
+		if !a.Publishes() {
+			t.Fatal("failed to activate adapter")
+		}
+		reenterClose = true
+		notifyUnixPublication(r.token, true)
+		monitor.mu.Lock()
+		_, leaked := monitor.members[r]
+		monitor.mu.Unlock()
+		if leaked || a.handle != 0 || a.registration != nil {
+			t.Fatalf("closed registration leaked into monitor: leaked=%v handle=%#x reg=%v", leaked, a.handle, a.registration)
+		}
+	})
+
+	t.Run("deliver-changed-reentrant-newer-deliver-no-monitor-leak", func(t *testing.T) {
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+		lib.platform.freeAdapter = func(uintptr) {}
+		lib.platform.updateWindowFocus = func(uintptr, bool) {}
+		var a *UnixAdapter
+		var r *unixRegistration
+		var reenterDeactivate bool
+		changed := func() {
+			if reenterDeactivate {
+				reenterDeactivate = false
+				notifyUnixPublication(r.token, false)
+			}
+		}
+		a = lib.NewUnixAdapter(&unixActionRecorder{}, 1, func(fn func()) { fn() }, changed, nil)
+		defer a.Close()
+		monitor := &registryMonitor{stop: func() {}}
+		a.monitor = monitor
+		r = a.registration
+		notifyUnixPublication(r.token, true)
+		monitor.notify(1, true)
+		if !a.Publishes() {
+			t.Fatal("failed to activate adapter")
+		}
+		reenterDeactivate = true
+		notifyUnixPublication(r.token, true)
+		monitor.mu.Lock()
+		_, leaked := monitor.members[r]
+		monitor.mu.Unlock()
+		if leaked || a.nativeEpoch != 0 || a.Publishes() {
+			t.Fatalf("stale registration leaked into monitor: leaked=%v nativeEpoch=%d publishes=%v",
+				leaked, a.nativeEpoch, a.Publishes())
+		}
+	})
+
+	t.Run("registryChanged-changed-epoch-advance-skips-rebuild", func(t *testing.T) {
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		var newCalls, freeCalls int
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr {
+			newCalls++
+			return token
+		}
+		lib.platform.freeAdapter = func(uintptr) { freeCalls++ }
+		lib.platform.updateWindowFocus = func(uintptr, bool) {}
+		var a *UnixAdapter
+		var r *unixRegistration
+		var bumpEpoch bool
+		changed := func() {
+			if bumpEpoch {
+				bumpEpoch = false
+				r.epoch.Add(1)
+			}
+		}
+		a = lib.NewUnixAdapter(&unixActionRecorder{}, 1, func(fn func()) { fn() }, changed, nil)
+		defer a.Close()
+		monitor := &registryMonitor{stop: func() {}}
+		a.monitor = monitor
+		r = a.registration
+		notifyUnixPublication(r.token, true)
+		monitor.notify(1, true)
+		a.activeEpoch = a.nativeEpoch
+		newBefore, freeBefore := newCalls, freeCalls
+		bumpEpoch = true
+		monitor.notify(0, true)
+		if a.registration != r || newCalls != newBefore || freeCalls != freeBefore {
+			t.Fatalf("stale registryChanged triggered rebuild: sameReg=%v new=%d->%d free=%d->%d",
+				a.registration == r, newBefore, newCalls, freeBefore, freeCalls)
+		}
+	})
+
+	t.Run("registryChanged-changed-reentry-skips-rebuild", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			syncPost bool
+			notify   func(*registryMonitor)
+			wantPub  bool
+		}{
+			{
+				name:     "sync-listener-restored-reopens-publishing",
+				syncPost: true,
+				notify:   func(m *registryMonitor) { m.notify(1, true) },
+				wantPub:  true,
+			},
+			{
+				name:     "async-listener-restored-rereads-count",
+				syncPost: false,
+				notify:   func(m *registryMonitor) { m.notify(1, true) },
+				wantPub:  false,
+			},
+			{
+				name:     "async-monitor-unready-rereads-ready",
+				syncPost: false,
+				notify:   func(m *registryMonitor) { m.notify(0, false) },
+				wantPub:  false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var lib Library
+				stubCommonProcedures(&lib.common)
+				var newCalls, freeCalls int
+				lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr {
+					newCalls++
+					return token
+				}
+				lib.platform.freeAdapter = func(uintptr) { freeCalls++ }
+				lib.platform.updateWindowFocus = func(uintptr, bool) {}
+				var posted []func()
+				post := func(fn func()) {
+					if tc.syncPost {
+						fn()
+						return
+					}
+					posted = append(posted, fn)
+				}
+				drain := func() {
+					for len(posted) > 0 {
+						q := posted
+						posted = nil
+						for _, fn := range q {
+							fn()
+						}
+					}
+				}
+				var a *UnixAdapter
+				var r *unixRegistration
+				var monitor *registryMonitor
+				var trigger bool
+				changed := func() {
+					if trigger {
+						trigger = false
+						tc.notify(monitor)
+					}
+				}
+				a = lib.NewUnixAdapter(&unixActionRecorder{}, 1, post, changed, nil)
+				defer a.Close()
+				monitor = &registryMonitor{stop: func() {}}
+				a.monitor = monitor
+				r = a.registration
+				notifyUnixPublication(r.token, true)
+				drain()
+				monitor.notify(1, true)
+				drain()
+				if !a.Publishes() {
+					t.Fatal("failed to activate adapter")
+				}
+				a.activeEpoch = a.nativeEpoch
+				newBefore, freeBefore := newCalls, freeCalls
+				trigger = true
+				monitor.notify(0, true)
+				if !tc.syncPost && len(posted) > 0 {
+					// Run only the outer registryChanged(0, true) before the nested notify task
+					// so the post-setPublication(0) monitor.count(r) check executes directly.
+					first := posted[0]
+					posted = posted[1:]
+					first()
+				}
+				if a.registration != r || newCalls != newBefore || freeCalls != freeBefore || a.Publishes() != tc.wantPub {
+					t.Fatalf("unexpected rebuild/state: sameReg=%v new=%d->%d free=%d->%d publishes=%v wantPub=%v",
+						a.registration == r, newBefore, newCalls, freeBefore, freeCalls, a.Publishes(), tc.wantPub)
+				}
+			})
+		}
+	})
+
+	t.Run("textLines-panic-keeps-pendingNotify-deferred-until-next-safepoint", func(t *testing.T) {
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+		lib.platform.freeAdapter = func(uintptr) {}
+		lib.platform.updateWindowFocus = func(uintptr, bool) {}
+		lib.platform.updateIfActive = func(_, _, token uintptr) { buildUnixUpdate(token) }
+		var a *UnixAdapter
+		var changedCalls int
+		var trackChanged bool
+		changed := func() {
+			if trackChanged {
+				changedCalls++
+			}
+		}
+		h := &textLinesTestHandler{
+			text: platform.AccessibleText{
+				ID:    "notes",
+				Text:  "abc",
+				Lines: []platform.TextLine{{ID: 1, Start: 0, End: 3, Width: 24, Height: 14, Clusters: []int{1, 1, 1}, WordStarts: []int{0}}},
+			},
+			onTextLines: func(string) {
+				notifyUnixPublication(a.registration.token, false)
+				panic("tl-boom")
+			},
+		}
+		a = lib.NewUnixAdapter(h, 1, func(fn func()) { fn() }, changed, nil)
+		defer a.Close()
+		monitor := &registryMonitor{stop: func() {}}
+		a.monitor = monitor
+		notifyUnixPublication(a.registration.token, true)
+		monitor.notify(1, true)
+		trackChanged = true
+		a.SetRoot(windowTree(&platform.AXNode{ID: "notes", Role: "textfield", Label: "Notes", Value: "abc", Focused: true, Checked: -1}))
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			a.Update()
+		}()
+		if recovered != "tl-boom" || changedCalls != 0 || a.pendingNotify == nil || a.publishing == 0 || a.nativeEpoch == 0 {
+			t.Fatalf("panic unwind ran pendingNotify early: rec=%v changed=%d pending=%v publishing=%d nativeEpoch=%d",
+				recovered, changedCalls, a.pendingNotify != nil, a.publishing, a.nativeEpoch)
+		}
+		a.Update()
+		if changedCalls != 1 || a.pendingNotify != nil || a.publishing != 0 || a.nativeEpoch != 0 {
+			t.Fatalf("next safepoint did not drain pendingNotify: changed=%d pending=%v publishing=%d nativeEpoch=%d",
+				changedCalls, a.pendingNotify != nil, a.publishing, a.nativeEpoch)
+		}
+	})
+
+	t.Run("close-clears-pendingNotify", func(t *testing.T) {
+		var lib Library
+		stubCommonProcedures(&lib.common)
+		lib.platform.newAdapter = func(_, token, _, _, _, _ uintptr) uintptr { return token }
+		lib.platform.freeAdapter = func(uintptr) {}
+		lib.platform.updateWindowFocus = func(uintptr, bool) {}
+		var changedCalls int
+		var trackChanged bool
+		a := lib.NewUnixAdapter(&unixActionRecorder{}, 1, func(fn func()) { fn() }, func() {
+			if trackChanged {
+				changedCalls++
+			}
+		}, nil)
+		monitor := &registryMonitor{stop: func() {}}
+		a.monitor = monitor
+		notifyUnixPublication(a.registration.token, true)
+		monitor.notify(1, true)
+		trackChanged = true
+		func() {
+			a.leaseEnter()
+			defer a.leaveProtected()
+			notifyUnixPublication(a.registration.token, false)
+			a.Close()
+		}()
+		a.flushAtSafepoint()
+		if changedCalls != 0 || a.pendingNotify != nil || a.handle != 0 {
+			t.Fatalf("Close did not clear pendingNotify: changed=%d pending=%v handle=%#x",
+				changedCalls, a.pendingNotify != nil, a.handle)
+		}
 	})
 }

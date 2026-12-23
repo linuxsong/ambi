@@ -771,6 +771,110 @@ Demo-2,1,0%,1,0%,~,p=1.000 n=10
 	}
 }
 
+func TestSummarizeBenchTiming(t *testing.T) {
+	tests := []struct {
+		name          string
+		timingFails   int
+		timingNoises  int
+		timingNotes   int
+		allocNotes    int
+		copyWarnings  int
+		timingBlocked []string
+		noisePct      float64
+		wantStatus    int
+		wantLines     []string
+	}{
+		{
+			name:       "pass",
+			wantStatus: 0,
+			wantLines:  []string{"bench: timing: pass"},
+		},
+		{
+			name:       "pass_with_alloc_note",
+			allocNotes: 1,
+			wantStatus: 2,
+			wantLines:  []string{"bench: timing: pass"},
+		},
+		{
+			name:         "pass_with_copy_warning",
+			copyWarnings: 1,
+			wantStatus:   2,
+			wantLines:    []string{"bench: timing: pass"},
+		},
+		{
+			name:        "notes_only",
+			timingNotes: 2,
+			wantStatus:  2,
+			wantLines:   []string{"bench: timing: explain (2 item(s))"},
+		},
+		{
+			name:         "noise_only",
+			timingNoises: 3,
+			noisePct:     8,
+			wantStatus:   2,
+			wantLines:    []string{"bench: timing: unjudged (noise > 8% on 3 item(s))"},
+		},
+		{
+			name:         "noise_and_notes",
+			timingNoises: 2,
+			timingNotes:  1,
+			wantStatus:   2,
+			wantLines:    []string{"bench: timing: unjudged (2 noisy item(s), 1 note(s))"},
+		},
+		{
+			name:          "blocked_only",
+			timingBlocked: []string{"other benchmarks ran"},
+			wantStatus:    2,
+			wantLines:     []string{"bench: timing: unjudged (other benchmarks ran)"},
+		},
+		{
+			name:        "regression_only",
+			timingFails: 2,
+			wantStatus:  1,
+			wantLines:   []string{"bench: timing: regression (2 item(s))"},
+		},
+		{
+			name:         "regression_and_noise",
+			timingFails:  1,
+			timingNoises: 2,
+			wantStatus:   1,
+			wantLines:    []string{"bench: timing: regression (1 item(s), 2 noisy item(s))"},
+		},
+		{
+			name:          "regression_and_blocked_preserves_fail",
+			timingFails:   1,
+			timingBlocked: []string{"on battery", "other bench 100%"},
+			wantStatus:    1,
+			wantLines: []string{
+				"bench: timing: regression (1 item(s))",
+				"bench: timing: unjudged (on battery; other bench 100%)",
+			},
+		},
+		{
+			name:          "regression_noise_and_blocked",
+			timingFails:   2,
+			timingNoises:  1,
+			timingBlocked: []string{"Low Power Mode"},
+			wantStatus:    1,
+			wantLines: []string{
+				"bench: timing: regression (2 item(s), 1 noisy item(s))",
+				"bench: timing: unjudged (Low Power Mode)",
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			status, lines := summarizeBenchTiming(
+				tc.timingFails, tc.timingNoises, tc.timingNotes,
+				tc.allocNotes, tc.copyWarnings, tc.timingBlocked, tc.noisePct,
+			)
+			if status != tc.wantStatus || !slices.Equal(lines, tc.wantLines) {
+				t.Fatalf("summarizeBenchTiming() = (%d, %q), want (%d, %q)", status, lines, tc.wantStatus, tc.wantLines)
+			}
+		})
+	}
+}
+
 func initBenchTestGitRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()

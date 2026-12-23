@@ -1696,36 +1696,44 @@ func (r *Runner) runBench(ctx context.Context, workDir, baseSpec string, groups 
 		recordLine("bench: allocation: explain (%d item(s))", allocNotes)
 	}
 
-	var status int
-	switch {
-	case len(timingBlocked) > 0:
-		recordLine("bench: timing: unjudged (%s)", strings.Join(timingBlocked, "; "))
-		status = 2
-	case timingFails > 0:
-		if timingNoises > 0 {
-			recordLine("bench: timing: regression (%d item(s), %d noisy item(s))", timingFails, timingNoises)
-		} else {
-			recordLine("bench: timing: regression (%d item(s))", timingFails)
-		}
-		status = 1
-	case timingNoises > 0 && timingNotes > 0:
-		recordLine("bench: timing: unjudged (%d noisy item(s), %d note(s))", timingNoises, timingNotes)
-		status = 2
-	case timingNoises > 0:
-		recordLine("bench: timing: unjudged (noise > %.4g%% on %d item(s))", settings.NoisePct, timingNoises)
-		status = 2
-	case timingNotes > 0:
-		recordLine("bench: timing: explain (%d item(s))", timingNotes)
-		status = 2
-	default:
-		recordLine("bench: timing: pass")
-		if allocNotes > 0 || copyWarnings > 0 {
-			status = 2
-		}
+	status, summaryLines := summarizeBenchTiming(timingFails, timingNoises, timingNotes, allocNotes, copyWarnings, timingBlocked, settings.NoisePct)
+	for _, line := range summaryLines {
+		recordLine("%s", line)
 	}
 
 	fmt.Fprintf(out, "bench: result %d, data in %s\n", status, outDir)
 	return status
+}
+
+// summarizeBenchTiming decides the overall bench exit status and summary lines.
+// Real timing regressions (status 1) always take precedence over blocked or
+// noisy unjudged items (status 2).
+func summarizeBenchTiming(timingFails, timingNoises, timingNotes, allocNotes, copyWarnings int, timingBlocked []string, noisePct float64) (status int, lines []string) {
+	switch {
+	case timingFails > 0:
+		if timingNoises > 0 {
+			lines = append(lines, fmt.Sprintf("bench: timing: regression (%d item(s), %d noisy item(s))", timingFails, timingNoises))
+		} else {
+			lines = append(lines, fmt.Sprintf("bench: timing: regression (%d item(s))", timingFails))
+		}
+		if len(timingBlocked) > 0 {
+			lines = append(lines, fmt.Sprintf("bench: timing: unjudged (%s)", strings.Join(timingBlocked, "; ")))
+		}
+		return 1, lines
+	case len(timingBlocked) > 0:
+		return 2, []string{fmt.Sprintf("bench: timing: unjudged (%s)", strings.Join(timingBlocked, "; "))}
+	case timingNoises > 0 && timingNotes > 0:
+		return 2, []string{fmt.Sprintf("bench: timing: unjudged (%d noisy item(s), %d note(s))", timingNoises, timingNotes)}
+	case timingNoises > 0:
+		return 2, []string{fmt.Sprintf("bench: timing: unjudged (noise > %.4g%% on %d item(s))", noisePct, timingNoises)}
+	case timingNotes > 0:
+		return 2, []string{fmt.Sprintf("bench: timing: explain (%d item(s))", timingNotes)}
+	default:
+		if allocNotes > 0 || copyWarnings > 0 {
+			return 2, []string{"bench: timing: pass"}
+		}
+		return 0, []string{"bench: timing: pass"}
+	}
 }
 
 // roundSideOrder flips the execution order of a two-sided A/B pair on even

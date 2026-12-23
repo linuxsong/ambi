@@ -313,10 +313,18 @@ func (lp listedPackage) testFiles() []string {
 	return append(append(files, lp.TestGoFiles...), lp.XTestGoFiles...)
 }
 
+func (g *goTester) forceShardPool() bool {
+	return g.slice.active() || g.replay != nil
+}
+
+func (g *goTester) passUsesShardPool(p *goTestPass) bool {
+	return p.shards > 1 || g.forceShardPool()
+}
+
 func (g *goTester) run(ctx context.Context) int {
-	if !g.slice.active() && !slices.ContainsFunc(g.passes, func(p *goTestPass) bool { return p.shards > 1 }) {
+	if !g.forceShardPool() && !slices.ContainsFunc(g.passes, g.passUsesShardPool) {
 		for _, p := range g.passes {
-			if rc := g.goTest(ctx, p.env, p.all(), g.out); rc != 0 {
+			if rc := g.runSequentialPass(ctx, p); rc != 0 {
 				return rc
 			}
 		}
@@ -395,6 +403,56 @@ type plainExclusive struct {
 	expected map[string][]string
 }
 
+// runSequentialPass runs one unsharded pass sequentially. When multiple
+// packages are selected and testexcl is enabled, it still separates shared and
+// exclusive tests so exclusive tests run alone after the shared phase.
+func (g *goTester) runSequentialPass(ctx context.Context, p *goTestPass) int {
+	p.out = g.out
+	if g.exclPkg == "" {
+		return g.goTest(ctx, p.env, p.all(), p.out)
+	}
+	pkgs, err := g.listPackages(ctx, p)
+	if err != nil || len(pkgs) <= 1 {
+		return g.goTest(ctx, p.env, p.all(), p.out)
+	}
+	pe, err := g.plainExclusives(p, pkgs)
+	if err != nil {
+		fmt.Fprintf(p.out, "gotest: %v\n", err)
+		return 1
+	}
+	if pe.re == "" {
+		return g.goTest(ctx, p.sharedEnv, p.all(), p.out)
+	}
+	args := append(slices.Clone(p.args.flags), "-skip", pe.re)
+	for _, lp := range pkgs {
+		args = append(args, lp.ImportPath)
+	}
+	if rc := g.goTest(ctx, p.sharedEnv, args, p.out); rc != 0 {
+		return rc
+	}
+	return g.runPlainExclusive(ctx, &passRun{p: p, plain: pe})
+}
+
+func (g *goTester) packageVariant(p *goTestPass, lp listedPackage) (rel, variant string) {
+	rel, err := filepath.Rel(g.repoDir, lp.Dir)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		rel = path.Base(lp.ImportPath)
+	}
+	rel = filepath.ToSlash(rel)
+	return rel, shardVariant(rel, p.args.race, p.args.tags, p.verify, p.args.run)
+}
+
+func (g *goTester) shouldShardPackage(p *goTestPass, lp listedPackage) bool {
+	if p.shards > 1 || g.slice.active() {
+		return true
+	}
+	if g.replay == nil {
+		return false
+	}
+	_, variant := g.packageVariant(p, lp)
+	return lp.ImportPath == g.replay.Package && variant == g.replay.Variant
+}
+
 // runShared runs the shared phase of one pass: its sharded packages through
 // the pool and the rest in a plain go test, which skips the exclusive tests.
 // It calls submitted once its shard jobs are in the pool and returns when
@@ -402,8 +460,8 @@ type plainExclusive struct {
 func (g *goTester) runShared(ctx context.Context, p *goTestPass, pool *shardPool, submitted func()) *passRun {
 	defer submitted()
 	pr := &passRun{p: p}
-	plainOnly := p.shards <= 1 && !g.slice.active()
-	if (p.shards > 1 || g.slice.active()) && strings.Contains(p.args.run, "/") {
+	plainOnly := !g.passUsesShardPool(p)
+	if !plainOnly && strings.Contains(p.args.run, "/") {
 		if g.slice.active() {
 			fmt.Fprintf(p.out, "gotest: AMBI_TEST_SHARD_SLICE=%s cannot be combined with subtest -run %q\n", g.slice, p.args.run)
 			submitted()
@@ -422,7 +480,7 @@ func (g *goTester) runShared(ctx context.Context, p *goTestPass, pool *shardPool
 	}
 	var sharded, plain []listedPackage
 	for _, lp := range pkgs {
-		if !plainOnly && slices.Contains(g.shardPkgs, lp.ImportPath) {
+		if !plainOnly && slices.Contains(g.shardPkgs, lp.ImportPath) && g.shouldShardPackage(p, lp) {
 			sharded = append(sharded, lp)
 		} else {
 			plain = append(plain, lp)
@@ -814,12 +872,7 @@ func (g *goTester) prepareSharded(ctx context.Context, p *goTestPass, lp listedP
 		return nil, false
 	}
 
-	rel, err := filepath.Rel(g.repoDir, lp.Dir)
-	if err != nil || strings.HasPrefix(rel, "..") {
-		rel = path.Base(lp.ImportPath)
-	}
-	rel = filepath.ToSlash(rel)
-	variant := shardVariant(rel, p.args.race, p.args.tags, p.verify, p.args.run)
+	rel, variant := g.packageVariant(p, lp)
 
 	// The binary's path must not contain "ambi-test": the benchmark's busy
 	// check skips such command lines as the runner's own (D3403).

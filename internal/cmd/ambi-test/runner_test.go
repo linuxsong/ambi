@@ -49,10 +49,10 @@ func TestLinuxWPEBridgeKeepsNativeGroups(t *testing.T) {
 		changed []string
 		want    []string
 	}{
-		{[]string{"internal/platform/x11/platform_linux.go"}, []string{"x11", "wpe"}},
+		{[]string{"internal/platform/x11/platform_linux.go"}, []string{"x11", "x11-wm", "ime", "wpe"}},
 		{[]string{"internal/platform/wayland/platform_linux.go"}, []string{"all", "wpe"}},
 		{[]string{"internal/platform/linuxdesktop/atspi_linux.go"}, []string{"all", "wpe"}},
-		{[]string{"internal/platform/x11/accessibility_linux.go", "internal/platform/linuxwpe/view_linux.go"}, []string{"x11", "wpe"}},
+		{[]string{"internal/platform/x11/accessibility_linux.go", "internal/platform/linuxwpe/view_linux.go"}, []string{"x11", "x11-wm", "ime", "wpe"}},
 		{[]string{"ui/runtime.go", "internal/platform/x11/platform_linux.go"}, []string{"all", "wpe"}},
 		{[]string{"internal/platform/wayland/webview_linux.go"}, []string{"wpe"}},
 		{[]string{"internal/platform/linuxdesktop/titlebar.go"}, []string{"all"}},

@@ -154,11 +154,15 @@ func summarize(w io.Writer, dir string, opts options) error {
 // means the probe's thread was preempted between its reads, which skews the
 // probe by up to half the gap. Those frames, and frames where either side
 // has no time (unknown), are excluded from the check; together they may be
-// at most probeMaxExcludedPercent of the frames both sides show.
+// at most probeMaxExcludedPercent of the frames both sides show. Frames shown
+// without presentation feedback may exceed probeMaxMissingTailFrames only if
+// they stay within probeMaxMissingFeedbackPercent of all shown frames.
 const (
-	probeAgreement          = time.Microsecond
-	probeMaxReadGap         = 500 * time.Nanosecond
-	probeMaxExcludedPercent = 1
+	probeAgreement                 = time.Microsecond
+	probeMaxReadGap                = 500 * time.Nanosecond
+	probeMaxExcludedPercent        = 1
+	probeMaxMissingFeedbackPercent = 1
+	probeMaxMissingTailFrames      = 1
 )
 
 // summarizeProbe reports the macOS presentation probe (ADR-080 section 10):
@@ -166,8 +170,8 @@ const (
 // and how the presentation feedback compares with it frame by frame. It
 // returns an error when a checked frame disagrees by more than
 // probeAgreement, when one side reports the frame discarded and the other
-// shown, when too many frames are excluded, or when no frame could be
-// checked.
+// shown, when too many frames are excluded, when too many shown frames lack
+// presentation feedback, or when no frame could be checked.
 func summarizeProbe(w io.Writer, path string) error {
 	t, err := readTable(path)
 	if err != nil {
@@ -259,6 +263,7 @@ func summarizeProbe(w io.Writer, path string) error {
 	fmt.Fprintf(w, "\nProbe agreement: %d frames shown on both sides; %d checked (probe read gap at most %s): max |feedback - probe| %.3f µs, %d over %s; %d excluded (%d wide read gap, %d unknown time; %.2f%%, limit %d%%); %d disagree on discard, %d shown without feedback.\n",
 		bothShown, checked, probeMaxReadGap, maxSkew, over, probeAgreement, excluded, wideGap, unknown,
 		100*float64(excluded)/math.Max(1, float64(bothShown)), probeMaxExcludedPercent, discardMismatch, missingFeedback)
+	totalShown := bothShown + missingFeedback
 	switch {
 	case checked == 0:
 		return fmt.Errorf("%s: no frame has both probe and feedback presentation times with a tight probe read", path)
@@ -266,6 +271,8 @@ func summarizeProbe(w io.Writer, path string) error {
 		return fmt.Errorf("%s: presentation feedback disagrees with the probe on %d frames", path, over+discardMismatch)
 	case excluded*100 > bothShown*probeMaxExcludedPercent:
 		return fmt.Errorf("%s: %d of %d frames shown on both sides are excluded (%d wide probe read gap, %d unknown time)", path, excluded, bothShown, wideGap, unknown)
+	case missingFeedback > probeMaxMissingTailFrames && missingFeedback*100 > totalShown*probeMaxMissingFeedbackPercent:
+		return fmt.Errorf("%s: %d of %d shown frames are missing presentation feedback (limit %d%% after %d tail frame)", path, missingFeedback, totalShown, probeMaxMissingFeedbackPercent, probeMaxMissingTailFrames)
 	}
 	return nil
 }

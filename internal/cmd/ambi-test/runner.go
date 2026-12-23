@@ -703,13 +703,13 @@ func (r *Runner) runStep(name string, ctx *stepContext, out io.Writer) int {
 			fmt.Fprintf(out, "race: invalid AMBI_TEST_RACE_PATTERN %q: %v\n", patStr, err)
 			return 1
 		}
-		needed, why := EvalConcurrency(
+		needed, why := EvalConcurrencyInRepo(
+			ctx.workDir,
+			ctx.mergeBase,
 			ctx.hasBase,
 			ctx.changed,
 			r.Config.Fields("AMBI_TEST_RACE_PATHS"),
 			re,
-			func(f string) ([]byte, error) { return readRepoFile(ctx.workDir, f) },
-			func(f string) ([]byte, error) { return readGitShowFile(ctx.workDir, ctx.mergeBase, f) },
 		)
 		if needed {
 			ctx.raceTriggered = true
@@ -1586,51 +1586,19 @@ func narrowLinuxGUICmd(cmd []string, plan GUIPlan, hasBase bool, changed []strin
 		return false
 	}
 
-	nonWPEGroup := ""
+	groupSet := map[string]bool{}
 	expandNonWPEAll := false
 	for _, f := range changed {
-		if !isLinuxFile(f) {
+		if !isLinuxFile(f) || isLinuxWPEOnlyFile(f) {
 			continue
 		}
-		if isLinuxWPEOnlyFile(f) {
-			continue
-		}
-		var mapped string
-		switch {
-		case f == "internal/platform/x11/titlebar_linux.go",
-			f == "internal/platform/x11/titlebar_linux_test.go",
-			f == "scripts/linux/x11-test.sh":
-			mapped = "x11-wm"
-		case f == "internal/platform/x11/im_linux.go",
-			f == "internal/platform/x11/preedit_linux.go",
-			f == "internal/platform/x11/xim_linux_test.go",
-			f == "scripts/linux/ime-test.sh",
-			f == "scripts/linux/ime.Dockerfile",
-			strings.HasPrefix(f, "e2e/ime/"):
-			mapped = "ime"
-		case strings.HasPrefix(f, "internal/platform/x11/"),
-			strings.HasPrefix(f, "scripts/linux/atspi-"):
-			mapped = "x11"
-		case f == "scripts/linux/wayland-ime-test.sh":
-			mapped = "wayland-ime"
-		case f == "scripts/linux/wayland-sway-test.sh":
-			mapped = "sway"
-		case f == "scripts/linux/wayland-test.sh",
-			f == "scripts/linux/wayland-atspi-test.sh":
-			mapped = "wayland"
-		default:
-			// Core wayland/linuxdesktop/sni/gui.Dockerfile/container-test changes
-			// exercise the entire container matrix (including x11-wm and ime).
-			expandNonWPEAll = true
-		}
-		if expandNonWPEAll {
-			break
-		}
-		if nonWPEGroup == "" {
-			nonWPEGroup = mapped
-		} else if nonWPEGroup != mapped {
+		mapped, all := mapLinuxChangedFileGroups(f)
+		if all {
 			expandNonWPEAll = true
 			break
+		}
+		for _, g := range mapped {
+			groupSet[g] = true
 		}
 	}
 
@@ -1638,8 +1606,15 @@ func narrowLinuxGUICmd(cmd []string, plan GUIPlan, hasBase bool, changed []strin
 	var groups []string
 	if expandNonWPEAll {
 		groups = append(groups, "all")
-	} else if nonWPEGroup != "" {
-		groups = append(groups, nonWPEGroup)
+	} else {
+		if groupSet["ime"] {
+			delete(groupSet, "wayland-ime")
+		}
+		for _, g := range []string{"x11", "x11-wm", "wayland", "sway", "ime", "wayland-ime"} {
+			if groupSet[g] {
+				groups = append(groups, g)
+			}
+		}
 	}
 	if hasWPE {
 		groups = append(groups, "wpe")
@@ -1648,6 +1623,40 @@ func narrowLinuxGUICmd(cmd []string, plan GUIPlan, hasBase bool, changed []strin
 		return out
 	}
 	return append(prefix, groups...)
+}
+
+func mapLinuxChangedFileGroups(f string) (groups []string, expandAll bool) {
+	switch {
+	case f == "internal/platform/x11/titlebar_linux_test.go",
+		f == "internal/platform/x11/geometry_linux_test.go":
+		return []string{"x11", "x11-wm"}, false
+	case strings.HasPrefix(f, "internal/platform/x11/") && strings.HasSuffix(f, "_test.go"):
+		return []string{"x11"}, false
+	case strings.HasPrefix(f, "internal/platform/x11/") && strings.HasSuffix(f, ".go"):
+		return []string{"x11", "x11-wm", "ime"}, false
+	case f == "scripts/linux/x11-test.sh",
+		f == "scripts/linux/ime.Dockerfile":
+		return []string{"x11-wm", "ime"}, false
+	case f == "scripts/linux/atspi-test.sh":
+		return []string{"x11"}, false
+	case f == "scripts/linux/atspi-tree-test.py":
+		return []string{"x11", "wayland"}, false
+	case f == "scripts/linux/ime-test.sh",
+		strings.HasPrefix(f, "e2e/ime/"):
+		return []string{"ime"}, false
+	case f == "scripts/linux/wayland-ime-test.sh":
+		return []string{"wayland-ime"}, false
+	case f == "scripts/linux/wayland-sway-test.sh":
+		return []string{"sway", "wayland-ime"}, false
+	case f == "scripts/linux/wayland-test.sh",
+		f == "scripts/linux/wayland-atspi-test.sh",
+		f == "scripts/linux/wayland-frame-bench.py":
+		return []string{"wayland"}, false
+	default:
+		// Core wayland/linuxdesktop/sni/gui.Dockerfile/container-test changes
+		// exercise the entire container matrix (including x11-wm and ime).
+		return nil, true
+	}
 }
 
 // defaultStopGrace is how long a stopped step's process group has between

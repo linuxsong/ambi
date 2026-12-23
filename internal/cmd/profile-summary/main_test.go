@@ -470,4 +470,43 @@ func TestSummarizeProbe(t *testing.T) {
 			t.Errorf("%s: no error\n%s", name, s)
 		}
 	}
+
+	missingFeedbackRow := func(id int) string {
+		start := float64(id) * 8333
+		return fmt.Sprintf("%d,%.3f,%.3f,%.3f,12.024000000,%.3f,125,,\n", id, start, start+1, start+9000, start+25000)
+	}
+	makeShown := func(both, missing int) string {
+		var b strings.Builder
+		for i := 1; i <= both; i++ {
+			b.WriteString(shownRow(i, 400, 0.1))
+		}
+		for i := 1; i <= missing; i++ {
+			b.WriteString(missingFeedbackRow(both + i))
+		}
+		return b.String()
+	}
+	for name, tc := range map[string]struct {
+		both, missing int
+		ok            bool
+		want          string
+	}{
+		"zero missing":        {100, 0, true, "0 shown without feedback."},
+		"one tail missing":    {1, 1, true, "1 shown without feedback."},
+		"two missing at 1pct": {198, 2, true, "2 shown without feedback."},
+		"two missing over 1p": {197, 2, false, "missing presentation feedback"},
+		"two missing of four": {2, 2, false, "missing presentation feedback"},
+		"only missing":        {0, 1, false, "no frame has both"},
+	} {
+		s, err := probe(t, makeShown(tc.both, tc.missing))
+		if (err == nil) != tc.ok {
+			t.Errorf("missing feedback %s: err=%v, want ok=%v\n%s", name, err, tc.ok, s)
+		}
+		gotText := s
+		if err != nil {
+			gotText += "\n" + err.Error()
+		}
+		if !strings.Contains(gotText, tc.want) {
+			t.Errorf("missing feedback %s: output lacks %q:\n%s", name, tc.want, gotText)
+		}
+	}
 }

@@ -218,7 +218,7 @@ func TestRemoteLinuxNativeLayerAndGUIOverride(t *testing.T) {
 
 	// Non-native change enables remote only (no local arm64); native change adds local arm64.
 	rRemote, _ := NewRunner(DefaultManifest(), loadCfg(), dir, io.Discard, io.Discard)
-	planNonNative := rRemote.resolveLinuxGUIPlan(dir, true, []string{"internal/platform/x11/window_linux.go"}, true, GUIPlan{})
+	planNonNative := rRemote.resolveLinuxGUIPlan(dir, true, []string{"internal/platform/x11/x11_linux_test.go"}, true, GUIPlan{})
 	if !planNonNative.useRemote || planNonNative.addLocalArm64 || !slices.Equal(planNonNative.groups, []string{"x11"}) {
 		t.Fatalf("non-native narrowed plan = %+v, want remote x11 only", planNonNative)
 	}
@@ -966,7 +966,7 @@ func TestRemoteLinuxFullPassPreSweepLeftoversAndLogFetch(t *testing.T) {
 		t.Skip("requires unix mock ssh")
 	}
 	env := newFakeRemoteEnv(t)
-	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	env.commitFile("internal/platform/x11/x11_linux_test.go", "package x11\n")
 	// Add untracked non-ignored file to confirm snapshot carries it to remote worktree.
 	if err := os.WriteFile(filepath.Join(env.repo, "untracked_remote_check.txt"), []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
@@ -1051,7 +1051,7 @@ func TestRemoteLinuxDisconnectReconnectAndGraceExpiry(t *testing.T) {
 		t.Skip("requires unix mock ssh")
 	}
 	env := newFakeRemoteEnv(t)
-	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	env.commitFile("internal/platform/x11/x11_linux_test.go", "package x11\n")
 
 	// A. Transient disconnect during polling recovers on reconnect without fallback.
 	if err := os.WriteFile(filepath.Join(env.controlDir, "poll_fail_count"), []byte("2\n"), 0o644); err != nil {
@@ -1123,7 +1123,7 @@ func TestRemoteLinuxConnectFailureFallbackLocalAndFail(t *testing.T) {
 		t.Skip("requires unix mock ssh")
 	}
 	env := newFakeRemoteEnv(t)
-	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	env.commitFile("internal/platform/x11/x11_linux_test.go", "package x11\n")
 	if err := os.WriteFile(filepath.Join(env.controlDir, "ssh_down"), []byte("1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1252,7 +1252,7 @@ func TestRemoteLinuxMissingImageTriggersPrepareNoFallback(t *testing.T) {
 		t.Skip("requires unix mock ssh")
 	}
 	env := newFakeRemoteEnv(t)
-	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	env.commitFile("internal/platform/x11/x11_linux_test.go", "package x11\n")
 
 	// Empty mock_images.txt so image check fails and triggers remote prepare.
 	if err := os.WriteFile(env.imagesFile, nil, 0o644); err != nil {
@@ -1624,7 +1624,7 @@ func TestRemoteLinuxProbeFailuresCollectRecoveryAndUnchangedSkip(t *testing.T) {
 
 	// 5. Multi-poll incremental summary + gzip fetch retry on direct runGUITargets call.
 	envInc := newFakeRemoteEnv(t)
-	envInc.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	envInc.commitFile("internal/platform/x11/x11_linux_test.go", "package x11\n")
 	if err := os.WriteFile(envInc.behavior, []byte("step_log"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1641,7 +1641,7 @@ func TestRemoteLinuxProbeFailuresCollectRecoveryAndUnchangedSkip(t *testing.T) {
 		workDir: envInc.repo,
 		logDir:  logDirInc,
 		hasBase: true,
-		changed: []string{"internal/platform/x11/win_linux.go"},
+		changed: []string{"internal/platform/x11/x11_linux_test.go"},
 	}
 	if rc := rInc.runGUITargets(ctxInc, "gui-if-touched", []string{"linux"}, true, GUIPlan{}, outInc); rc != 0 {
 		t.Fatalf("incremental multi-poll + gzip retry rc=%d, want 0\n%s", rc, outInc.String())
@@ -2493,7 +2493,7 @@ func TestRemoteR2SingleUnitPrepareRaceAndLogMissing(t *testing.T) {
 	// 1. Authoritative in-lock inspect triggers non-unattended prepare inside a single unit without
 	// separate pre-lock checkRemoteImages SSH calls, while budget reserves prepare time capped by stepTimeout.
 	env := newFakeRemoteEnv(t)
-	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	env.commitFile("internal/platform/x11/x11_linux_test.go", "package x11\n")
 	if err := os.WriteFile(env.imagesFile, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -2930,7 +2930,7 @@ func TestRemoteR3EdgeCasesAndFixes(t *testing.T) {
 
 	// 3. P1-2: Prestarted task still gets stopAndWait() + env.txt report when stepCtx is already expired.
 	expEnv := newFakeRemoteEnv(t)
-	expEnv.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	expEnv.commitFile("internal/platform/x11/x11_linux_test.go", "package x11\n")
 	if err := os.WriteFile(expEnv.behavior, []byte("hold_until_stopped"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -2963,7 +2963,7 @@ func TestRemoteR3EdgeCasesAndFixes(t *testing.T) {
 		workDir:  expEnv.repo,
 		logDir:   expLogDir,
 		hasBase:  true,
-		changed:  []string{"internal/platform/x11/win_linux.go"},
+		changed:  []string{"internal/platform/x11/x11_linux_test.go"},
 		cleanups: &expCleanups,
 		remote:   expTask,
 	}
@@ -3169,7 +3169,7 @@ func TestRemoteR4PrestartEarlyExitAndReplacementUniqueSession(t *testing.T) {
 
 	// Also verify expired context.WithDeadline before lock stops prestarted unit & writes env.txt.
 	envDl := newFakeRemoteEnv(t)
-	envDl.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	envDl.commitFile("internal/platform/x11/x11_linux_test.go", "package x11\n")
 	if err := os.WriteFile(envDl.behavior, []byte("hold_until_stopped"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -3202,7 +3202,7 @@ func TestRemoteR4PrestartEarlyExitAndReplacementUniqueSession(t *testing.T) {
 		workDir:  envDl.repo,
 		logDir:   dlLogDir,
 		hasBase:  true,
-		changed:  []string{"internal/platform/x11/win_linux.go"},
+		changed:  []string{"internal/platform/x11/x11_linux_test.go"},
 		cleanups: &dlCleanups,
 		remote:   dlTask,
 	}

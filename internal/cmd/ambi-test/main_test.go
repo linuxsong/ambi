@@ -2034,7 +2034,7 @@ func TestRunnerMultiHostGUIParallelNarrowAndSharedLock(t *testing.T) {
 		}
 	}
 
-	// 1. x11-only change narrows container-test.sh from "all" to "x11", while
+	// 1. Non-test x11 production change covers x11, x11-wm, and ime, while
 	// missing Windows host reports attention (exit 2) if windows is not probed.
 	commit("internal/platform/x11/window_linux.go", "package x11\n")
 	stateDir := t.TempDir()
@@ -2081,8 +2081,8 @@ func TestRunnerMultiHostGUIParallelNarrowAndSharedLock(t *testing.T) {
 	if rc := r1.RunTier("stage"); rc != 0 {
 		t.Fatalf("x11 narrow run rc = %d, want 0\n%s", rc, out1.String())
 	}
-	if len(calls1) != 1 || !slices.Equal(calls1[0], []string{"scripts/linux/container-test.sh", "x11"}) {
-		t.Fatalf("narrowed linux argv = %v, want [scripts/linux/container-test.sh x11]", calls1)
+	if len(calls1) != 1 || !slices.Equal(calls1[0], []string{"scripts/linux/container-test.sh", "x11", "x11-wm", "ime"}) {
+		t.Fatalf("narrowed linux argv = %v, want [scripts/linux/container-test.sh x11 x11-wm ime]", calls1)
 	}
 	if wantEnv := []string{"DOCKER_HOST=unix://" + filepath.ToSlash(filepath.Join(colimaDir, "docker.sock"))}; !slices.Equal(env1[0], wantEnv) {
 		t.Fatalf("linux container env = %q, want %q", env1[0], wantEnv)
@@ -2211,8 +2211,8 @@ func TestRunnerMultiHostGUIParallelNarrowAndSharedLock(t *testing.T) {
 	if rc := r6.RunTier("stage"); rc != 0 {
 		t.Fatalf("sway narrow rc=%d\n%s", rc, out6.String())
 	}
-	if len(calls6) != 1 || !slices.Equal(calls6[0], []string{"scripts/linux/container-test.sh", "sway"}) {
-		t.Fatalf("sway narrow argv = %v, want sway", calls6)
+	if len(calls6) != 1 || !slices.Equal(calls6[0], []string{"scripts/linux/container-test.sh", "sway", "wayland-ime"}) {
+		t.Fatalf("sway narrow argv = %v, want [sway wayland-ime]", calls6)
 	}
 
 	commit("scripts/linux/wayland-test.sh", "#!/bin/sh\n")
@@ -2245,28 +2245,51 @@ func TestRunnerMultiHostGUIParallelNarrowAndSharedLock(t *testing.T) {
 		t.Fatalf("wayland-ime narrow argv = %v, want wayland-ime", calls8)
 	}
 
-	// Mixing x11 and sway changes conservatively expands to "all".
+	// Mixing x11 and sway changes computes the union and drops wayland-ime when ime is present.
 	baseCmd := []string{"scripts/linux/container-test.sh", "all"}
 	mixed := narrowLinuxGUICmd(baseCmd, GUIPlan{}, true, []string{
 		"internal/platform/x11/window_linux.go",
 		"scripts/linux/wayland-sway-test.sh",
 	}, DefaultGUIPathsLinux)
-	if !slices.Equal(mixed, baseCmd) {
-		t.Fatalf("mixed linux narrow = %v, want all", mixed)
+	if !slices.Equal(mixed, []string{"scripts/linux/container-test.sh", "x11", "x11-wm", "sway", "ime"}) {
+		t.Fatalf("mixed linux narrow = %v, want [x11 x11-wm sway ime]", mixed)
 	}
 
-	// Specific Linux routes: x11-wm, ime, wpe, and all+wpe when WebView shared files change.
-	if got := narrowLinuxGUICmd(baseCmd, GUIPlan{}, true, []string{"internal/platform/x11/titlebar_linux.go"}, DefaultGUIPathsLinux); !slices.Equal(got, []string{"scripts/linux/container-test.sh", "x11-wm"}) {
-		t.Fatalf("titlebar narrow = %v, want x11-wm", got)
+	// Specific Linux routes: union mapping, ime/wayland-ime dedup, wpe, and fallback to all.
+	if got := narrowLinuxGUICmd(baseCmd, GUIPlan{}, true, []string{"internal/platform/x11/titlebar_linux.go"}, DefaultGUIPathsLinux); !slices.Equal(got, []string{"scripts/linux/container-test.sh", "x11", "x11-wm", "ime"}) {
+		t.Fatalf("titlebar narrow = %v, want [x11 x11-wm ime]", got)
 	}
-	if got := narrowLinuxGUICmd(baseCmd, GUIPlan{}, true, []string{"scripts/linux/x11-test.sh"}, DefaultGUIPathsLinux); !slices.Equal(got, []string{"scripts/linux/container-test.sh", "x11-wm"}) {
-		t.Fatalf("x11-test.sh narrow = %v, want x11-wm", got)
+	if got := narrowLinuxGUICmd(baseCmd, GUIPlan{}, true, []string{"scripts/linux/x11-test.sh"}, DefaultGUIPathsLinux); !slices.Equal(got, []string{"scripts/linux/container-test.sh", "x11-wm", "ime"}) {
+		t.Fatalf("x11-test.sh narrow = %v, want [x11-wm ime]", got)
 	}
-	if got := narrowLinuxGUICmd(baseCmd, GUIPlan{}, true, []string{"internal/platform/x11/im_linux.go"}, DefaultGUIPathsLinux); !slices.Equal(got, []string{"scripts/linux/container-test.sh", "ime"}) {
-		t.Fatalf("x11 im narrow = %v, want ime", got)
+	if got := narrowLinuxGUICmd(baseCmd, GUIPlan{}, true, []string{"internal/platform/x11/im_linux.go"}, DefaultGUIPathsLinux); !slices.Equal(got, []string{"scripts/linux/container-test.sh", "x11", "x11-wm", "ime"}) {
+		t.Fatalf("x11 im narrow = %v, want [x11 x11-wm ime]", got)
 	}
 	if got := narrowLinuxGUICmd(baseCmd, GUIPlan{}, true, []string{"scripts/linux/ime-test.sh"}, DefaultGUIPathsLinux); !slices.Equal(got, []string{"scripts/linux/container-test.sh", "ime"}) {
 		t.Fatalf("ime-test.sh narrow = %v, want ime", got)
+	}
+	for _, tc := range []struct {
+		changed []string
+		want    []string
+	}{
+		{[]string{"internal/platform/x11/titlebar_linux_test.go"}, []string{"x11", "x11-wm"}},
+		{[]string{"internal/platform/x11/geometry_linux_test.go"}, []string{"x11", "x11-wm"}},
+		{[]string{"internal/platform/x11/xim_linux_test.go"}, []string{"x11"}},
+		{[]string{"scripts/linux/atspi-test.sh"}, []string{"x11"}},
+		{[]string{"scripts/linux/atspi-tree-test.py"}, []string{"x11", "wayland"}},
+		{[]string{"scripts/linux/ime.Dockerfile"}, []string{"x11-wm", "ime"}},
+		{[]string{"scripts/linux/wayland-frame-bench.py"}, []string{"wayland"}},
+		{[]string{"scripts/linux/ime-test.sh", "scripts/linux/wayland-ime-test.sh"}, []string{"ime"}},
+		{[]string{"scripts/linux/wayland-ime-test.sh"}, []string{"wayland-ime"}},
+		{[]string{"scripts/linux/atspi-test.sh", "scripts/linux/wayland-test.sh"}, []string{"x11", "wayland"}},
+		{[]string{"internal/platform/x11/data.bin"}, []string{"all"}},
+	} {
+		if got := narrowLinuxGUICmd(baseCmd, GUIPlan{}, true, tc.changed, DefaultGUIPathsLinux); !slices.Equal(got[1:], tc.want) {
+			t.Errorf("narrowLinuxGUICmd(%v) = %v, want %v", tc.changed, got[1:], tc.want)
+		}
+	}
+	if groups, expandAll := mapLinuxChangedFileGroups("e2e/ime/basic_test.go"); expandAll || !slices.Equal(groups, []string{"ime"}) {
+		t.Errorf("mapLinuxChangedFileGroups(e2e/ime/basic_test.go) = (%v, %v), want ([ime], false)", groups, expandAll)
 	}
 	if got := narrowLinuxGUICmd(baseCmd, GUIPlan{}, true, []string{"internal/platform/linuxwpe/view_linux.go"}, DefaultGUIPathsLinux); !slices.Equal(got, []string{"scripts/linux/container-test.sh", "wpe"}) {
 		t.Fatalf("linuxwpe narrow = %v, want wpe", got)

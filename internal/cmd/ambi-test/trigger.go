@@ -52,9 +52,68 @@ var lockMethodNames = map[string]bool{
 	"RUnlock":  true,
 }
 
+var syncDotTypes = map[string]bool{
+	"Mutex":     true,
+	"RWMutex":   true,
+	"WaitGroup": true,
+	"Once":      true,
+	"Cond":      true,
+	"Map":       true,
+	"Pool":      true,
+	"Locker":    true,
+}
+
+var atomicDotTypes = map[string]bool{
+	"Bool":    true,
+	"Int32":   true,
+	"Int64":   true,
+	"Uint32":  true,
+	"Uint64":  true,
+	"Uintptr": true,
+	"Pointer": true,
+	"Value":   true,
+}
+
 type pkgSymKey struct {
 	dir          string
+	pkgName      string
 	includeTests bool
+}
+
+type pkgSyncInfo struct {
+	fieldNames         map[string]bool
+	varNames           map[string]bool
+	promotedTypes      map[string]bool
+	baseExportedFields map[string]bool
+	baseExportedVars   map[string]bool
+	baseExportedTypes  map[string]bool
+}
+
+type fileAliases struct {
+	sync    map[string]bool
+	atomic  map[string]bool
+	time    map[string]bool
+	runtime map[string]bool
+	base    map[string]bool
+}
+
+type parsedPkgFile struct {
+	file    *ast.File
+	aliases fileAliases
+}
+
+type concurrencyWalkState struct {
+	isTest         bool
+	timeAliases    map[string]bool
+	runtimeAliases map[string]bool
+	baseAliases    map[string]bool
+	info           pkgSyncInfo
+	hit            bool
+}
+
+type concurrencyVisitor struct {
+	state  *concurrencyWalkState
+	scopes []map[string]bool
 }
 
 // EvalConcurrency mirrors race-if-touched using single-file AST analysis (and
@@ -101,19 +160,17 @@ func evalConcurrencyWithFiles(
 	if !hasBase {
 		return true, "no base revision to compare with"
 	}
-	workSyms := map[pkgSymKey]map[string]bool{}
-	baseSyms := map[pkgSymKey]map[string]bool{}
-	symsFor := func(cache map[pkgSymKey]map[string]bool, f string, readFile func(string) ([]byte, error), listDir func(string) ([]string, error)) map[string]bool {
+	workCache := map[pkgSymKey]pkgSyncInfo{}
+	baseCache := map[pkgSymKey]pkgSyncInfo{}
+	loaderFor := func(cache map[pkgSymKey]pkgSyncInfo, f string, readFile func(string) ([]byte, error), listDir func(string) ([]string, error)) func(string) pkgSyncInfo {
 		if listDir == nil {
 			return nil
 		}
-		key := pkgSymKey{dir: path.Dir(filepath.ToSlash(f)), includeTests: strings.HasSuffix(f, "_test.go")}
-		if cached, ok := cache[key]; ok {
-			return cached
+		dir := path.Dir(filepath.ToSlash(f))
+		includeTests := strings.HasSuffix(f, "_test.go")
+		return func(pkgName string) pkgSyncInfo {
+			return collectPackageSyncInfo(dir, pkgName, includeTests, cache, listDir, readFile)
 		}
-		syms := collectPackageSyncSymbols(key.dir, key.includeTests, listDir, readFile)
-		cache[key] = syms
-		return syms
 	}
 	for _, f := range changed {
 		if f == "" {
@@ -127,17 +184,17 @@ func evalConcurrencyWithFiles(
 		if !strings.HasSuffix(f, ".go") {
 			continue
 		}
-		if data, err := readWorkFile(f); err == nil && fileUsesConcurrency(f, data, pattern, symsFor(workSyms, f, readWorkFile, listWorkDir)) {
+		if data, err := readWorkFile(f); err == nil && fileUsesConcurrency(f, data, pattern, loaderFor(workCache, f, readWorkFile, listWorkDir)) {
 			return true, fmt.Sprintf("%s uses concurrency", f)
 		}
-		if data, err := readBaseFile(f); err == nil && fileUsesConcurrency(f, data, pattern, symsFor(baseSyms, f, readBaseFile, listBaseDir)) {
+		if data, err := readBaseFile(f); err == nil && fileUsesConcurrency(f, data, pattern, loaderFor(baseCache, f, readBaseFile, listBaseDir)) {
 			return true, fmt.Sprintf("%s used concurrency", f)
 		}
 	}
 	return false, ""
 }
 
-func fileUsesConcurrency(filePath string, src []byte, pattern *regexp.Regexp, pkgSyncSymbols map[string]bool) bool {
+func fileUsesConcurrency(filePath string, src []byte, pattern *regexp.Regexp, loadPkg func(string) pkgSyncInfo) bool {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, filePath, src, 0)
 	if err != nil {
@@ -147,11 +204,27 @@ func fileUsesConcurrency(filePath string, src []byte, pattern *regexp.Regexp, pk
 		}
 		return matchLines(re, src)
 	}
-	astHit := hasConcurrencyAST(filePath, file, pkgSyncSymbols)
+	astHit := fileImportsSyncOrAtomic(file)
+	if !astHit {
+		var info pkgSyncInfo
+		if loadPkg != nil && file.Name != nil {
+			info = loadPkg(file.Name.Name)
+		}
+		astHit = hasConcurrencyAST(filePath, file, info)
+	}
 	if pattern == nil || pattern.String() == DefaultRacePattern {
 		return astHit
 	}
 	return astHit || matchLines(pattern, src)
+}
+
+func fileImportsSyncOrAtomic(file *ast.File) bool {
+	for _, imp := range file.Imports {
+		if impPath, err := strconv.Unquote(imp.Path.Value); err == nil && (impPath == "sync" || impPath == "sync/atomic") {
+			return true
+		}
+	}
+	return false
 }
 
 func collectConcurrencyAliases(file *ast.File) (syncAliases, atomicAliases, timeAliases, runtimeAliases map[string]bool) {
@@ -164,14 +237,11 @@ func collectConcurrencyAliases(file *ast.File) (syncAliases, atomicAliases, time
 		if err != nil {
 			continue
 		}
-		var alias string
-		switch {
-		case imp.Name != nil:
+		alias := path.Base(impPath)
+		if imp.Name != nil {
 			alias = imp.Name.Name
-		default:
-			alias = path.Base(impPath)
 		}
-		if alias == "_" || alias == "." {
+		if alias == "_" {
 			continue
 		}
 		switch impPath {
@@ -180,62 +250,381 @@ func collectConcurrencyAliases(file *ast.File) (syncAliases, atomicAliases, time
 		case "sync/atomic":
 			atomicAliases[alias] = true
 		case "time":
-			timeAliases[alias] = true
+			if alias != "." {
+				timeAliases[alias] = true
+			}
 		case "runtime":
-			runtimeAliases[alias] = true
+			if alias != "." {
+				runtimeAliases[alias] = true
+			}
 		}
 	}
 	return syncAliases, atomicAliases, timeAliases, runtimeAliases
 }
 
-func hasConcurrencyAST(filePath string, file *ast.File, pkgSyncSymbols map[string]bool) bool {
-	for _, imp := range file.Imports {
-		if impPath, err := strconv.Unquote(imp.Path.Value); err == nil && (impPath == "sync" || impPath == "sync/atomic") {
-			return true
-		}
+func collectBasePkgAliases(file *ast.File, dir, basePkg string) map[string]bool {
+	if basePkg == "" {
+		return nil
 	}
-	_, _, timeAliases, runtimeAliases := collectConcurrencyAliases(file)
-	isTest := strings.HasSuffix(filePath, "_test.go")
-	hit := false
-	ast.Inspect(file, func(n ast.Node) bool {
-		if hit || n == nil {
-			return false
+	dirBase := path.Base(filepath.ToSlash(dir))
+	var aliases map[string]bool
+	for _, imp := range file.Imports {
+		impPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
 		}
-		switch x := n.(type) {
-		case *ast.GoStmt, *ast.ChanType, *ast.SendStmt, *ast.SelectStmt:
-			hit = true
-			return false
-		case *ast.UnaryExpr:
-			if x.Op == token.ARROW {
-				hit = true
-				return false
-			}
-		case *ast.CallExpr:
-			if callUsesConcurrency(x, isTest, timeAliases, runtimeAliases, pkgSyncSymbols) {
-				hit = true
-				return false
-			}
+		if imp.Name != nil && imp.Name.Name == "_" {
+			continue
 		}
-		return true
-	})
-	return hit
+		dirMatch := dirBase != "" && dirBase != "." && strings.HasSuffix(impPath, "/"+dirBase)
+		if impPath != basePkg && !strings.HasSuffix(impPath, "/"+basePkg) && !dirMatch {
+			continue
+		}
+		alias := basePkg
+		if imp.Name != nil {
+			alias = imp.Name.Name
+		}
+		if aliases == nil {
+			aliases = map[string]bool{}
+		}
+		aliases[alias] = true
+	}
+	return aliases
 }
 
-func callUsesConcurrency(call *ast.CallExpr, isTest bool, timeAliases, runtimeAliases, pkgSyncSymbols map[string]bool) bool {
+func collectFileAliases(file *ast.File, dir, basePkg string) fileAliases {
+	syncA, atomicA, timeA, runtimeA := collectConcurrencyAliases(file)
+	return fileAliases{
+		sync:    syncA,
+		atomic:  atomicA,
+		time:    timeA,
+		runtime: runtimeA,
+		base:    collectBasePkgAliases(file, dir, basePkg),
+	}
+}
+
+func hasConcurrencyAST(filePath string, file *ast.File, info pkgSyncInfo) bool {
+	if fileImportsSyncOrAtomic(file) {
+		return true
+	}
+	var basePkg string
+	if strings.HasSuffix(filePath, "_test.go") && file.Name != nil && strings.HasSuffix(file.Name.Name, "_test") {
+		basePkg = strings.TrimSuffix(file.Name.Name, "_test")
+	}
+	fa := collectFileAliases(file, path.Dir(filepath.ToSlash(filePath)), basePkg)
+	state := &concurrencyWalkState{
+		isTest:         strings.HasSuffix(filePath, "_test.go"),
+		timeAliases:    fa.time,
+		runtimeAliases: fa.runtime,
+		baseAliases:    fa.base,
+		info:           info,
+	}
+	ast.Walk(concurrencyVisitor{state: state}, file)
+	return state.hit
+}
+
+func (v concurrencyVisitor) childScope() concurrencyVisitor {
+	next := make([]map[string]bool, len(v.scopes)+1)
+	copy(next, v.scopes)
+	next[len(v.scopes)] = map[string]bool{}
+	return concurrencyVisitor{state: v.state, scopes: next}
+}
+
+func (v concurrencyVisitor) bindLocal(name string, promoted, preserveTrue bool) {
+	if len(v.scopes) == 0 || name == "" || name == "_" {
+		return
+	}
+	top := v.scopes[len(v.scopes)-1]
+	if preserveTrue && top[name] {
+		return
+	}
+	top[name] = promoted
+}
+
+func (v concurrencyVisitor) lookupLocal(name string) (isPromoted, shadowed bool) {
+	for _, scope := range slices.Backward(v.scopes) {
+		if val, ok := scope[name]; ok {
+			return val, true
+		}
+	}
+	return false, false
+}
+
+func (v concurrencyVisitor) isShadowed(name string) bool {
+	_, shadowed := v.lookupLocal(name)
+	return shadowed
+}
+
+func (v concurrencyVisitor) isPromotedTypeExpr(expr ast.Expr) bool {
+	return isConcurrencyTypeExpr(expr, nil, nil, v.state.info.promotedTypes, v.state.baseAliases, v.state.info.baseExportedTypes)
+}
+
+func (v concurrencyVisitor) isInitExpr(expr ast.Expr) bool {
+	return isConcurrencyInitExpr(expr, nil, nil, v.state.info.promotedTypes, v.state.baseAliases, v.state.info.baseExportedTypes)
+}
+
+func (v concurrencyVisitor) isUnshadowedBaseIdent(expr ast.Expr) bool {
+	ident, ok := stripReceiverExpr(expr).(*ast.Ident)
+	return ok && v.state.baseAliases[ident.Name] && !v.isShadowed(ident.Name)
+}
+
+func (v concurrencyVisitor) selectorIsPromoted(sel *ast.SelectorExpr) bool {
+	if v.state.info.fieldNames[sel.Sel.Name] {
+		return true
+	}
+	if len(v.state.baseAliases) == 0 {
+		return false
+	}
+	if v.state.info.baseExportedFields[sel.Sel.Name] {
+		return true
+	}
+	return v.isUnshadowedBaseIdent(sel.X) && v.state.info.baseExportedVars[sel.Sel.Name]
+}
+
+func (v concurrencyVisitor) exprIsPromoted(expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if v.isInitExpr(expr) {
+		return true
+	}
+	switch recv := stripReceiverExpr(expr).(type) {
+	case *ast.SelectorExpr:
+		return v.selectorIsPromoted(recv)
+	case *ast.Ident:
+		if isPromoted, shadowed := v.lookupLocal(recv.Name); shadowed {
+			return isPromoted
+		}
+		return v.state.info.varNames[recv.Name] || (v.state.baseAliases["."] && v.state.info.baseExportedVars[recv.Name])
+	default:
+		return false
+	}
+}
+
+func (v concurrencyVisitor) isPkgConcurrencyFunc(pkgAlias, name string) bool {
+	if v.state.timeAliases[pkgAlias] && name == "AfterFunc" {
+		return true
+	}
+	return v.state.runtimeAliases[pkgAlias] && (name == "LockOSThread" || name == "UnlockOSThread")
+}
+
+func (v concurrencyVisitor) Visit(n ast.Node) ast.Visitor {
+	if n == nil || v.state.hit {
+		return nil
+	}
+	switch x := n.(type) {
+	case *ast.GoStmt, *ast.ChanType, *ast.SendStmt, *ast.SelectStmt:
+		v.state.hit = true
+		return nil
+	case *ast.UnaryExpr:
+		if x.Op == token.ARROW {
+			v.state.hit = true
+			return nil
+		}
+		return v
+	case *ast.SelectorExpr:
+		if id, ok := x.X.(*ast.Ident); ok && !v.isShadowed(id.Name) && v.isPkgConcurrencyFunc(id.Name, x.Sel.Name) {
+			v.state.hit = true
+			return nil
+		}
+		return v
+	case *ast.CallExpr:
+		if v.callUsesConcurrency(x) {
+			v.state.hit = true
+			return nil
+		}
+		return v
+	case *ast.FuncDecl:
+		v.walkFunc(x.Type, x.Recv, x.Body)
+		return nil
+	case *ast.FuncLit:
+		v.walkFunc(x.Type, nil, x.Body)
+		return nil
+	case *ast.BlockStmt, *ast.IfStmt, *ast.ForStmt, *ast.SwitchStmt, *ast.CaseClause, *ast.CommClause:
+		return v.childScope()
+	case *ast.RangeStmt:
+		v.walkRange(x)
+		return nil
+	case *ast.TypeSwitchStmt:
+		v.walkTypeSwitch(x)
+		return nil
+	case *ast.ValueSpec:
+		v.walkValueSpec(x)
+		return nil
+	case *ast.AssignStmt:
+		if v.walkAssign(x) {
+			return v
+		}
+		return nil
+	default:
+		return v
+	}
+}
+
+func (v concurrencyVisitor) walkFunc(ft *ast.FuncType, recv *ast.FieldList, body *ast.BlockStmt) {
+	if recv != nil {
+		ast.Walk(v, recv)
+	}
+	if ft != nil {
+		ast.Walk(v, ft)
+	}
+	if v.state.hit {
+		return
+	}
+	child := v.childScope()
+	child.bindFieldList(recv)
+	if ft != nil {
+		child.bindFieldList(ft.Params)
+		child.bindFieldList(ft.Results)
+	}
+	if body == nil {
+		return
+	}
+	for _, stmt := range body.List {
+		if stmt != nil {
+			ast.Walk(child, stmt)
+		}
+	}
+}
+
+func (v concurrencyVisitor) bindFieldList(fl *ast.FieldList) {
+	if fl == nil {
+		return
+	}
+	for _, field := range fl.List {
+		promoted := v.isPromotedTypeExpr(field.Type)
+		for _, name := range field.Names {
+			if name != nil {
+				v.bindLocal(name.Name, promoted, false)
+			}
+		}
+	}
+}
+
+func (v concurrencyVisitor) walkRange(x *ast.RangeStmt) {
+	if x.X != nil {
+		ast.Walk(v, x.X)
+	}
+	child := v.childScope()
+	if x.Tok == token.DEFINE {
+		child.bindRangeIdent(x.Key)
+		child.bindRangeIdent(x.Value)
+	} else {
+		if x.Key != nil {
+			ast.Walk(child, x.Key)
+		}
+		if x.Value != nil {
+			ast.Walk(child, x.Value)
+		}
+	}
+	if x.Body != nil {
+		ast.Walk(child, x.Body)
+	}
+}
+
+func (v concurrencyVisitor) bindRangeIdent(expr ast.Expr) {
+	if id, ok := expr.(*ast.Ident); ok {
+		v.bindLocal(id.Name, false, false)
+	}
+}
+
+func (v concurrencyVisitor) walkTypeSwitch(x *ast.TypeSwitchStmt) {
+	child := v.childScope()
+	if x.Init != nil {
+		ast.Walk(child, x.Init)
+	}
+	var switchVar string
+	if assign, ok := x.Assign.(*ast.AssignStmt); ok && assign.Tok == token.DEFINE && len(assign.Lhs) == 1 && len(assign.Rhs) == 1 {
+		if assign.Rhs[0] != nil {
+			ast.Walk(child, assign.Rhs[0])
+		}
+		if id, ok := assign.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
+			switchVar = id.Name
+			child.bindLocal(switchVar, false, false)
+		}
+	} else if x.Assign != nil {
+		ast.Walk(child, x.Assign)
+	}
+	if x.Body == nil {
+		return
+	}
+	for _, stmt := range x.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		for _, expr := range cc.List {
+			if expr != nil {
+				ast.Walk(child, expr)
+			}
+		}
+		caseChild := child.childScope()
+		if switchVar != "" && len(cc.List) == 1 && v.isPromotedTypeExpr(cc.List[0]) {
+			caseChild.bindLocal(switchVar, true, false)
+		}
+		for _, bodyStmt := range cc.Body {
+			if bodyStmt != nil {
+				ast.Walk(caseChild, bodyStmt)
+			}
+		}
+	}
+}
+
+func (v concurrencyVisitor) walkValueSpec(x *ast.ValueSpec) {
+	if x.Type != nil {
+		ast.Walk(v, x.Type)
+	}
+	for _, val := range x.Values {
+		if val != nil {
+			ast.Walk(v, val)
+		}
+	}
+	if len(v.scopes) == 0 {
+		return
+	}
+	typePromoted := x.Type != nil && v.isPromotedTypeExpr(x.Type)
+	for i, name := range x.Names {
+		if name == nil {
+			continue
+		}
+		promoted := typePromoted
+		if !promoted && i < len(x.Values) {
+			promoted = v.exprIsPromoted(x.Values[i])
+		}
+		v.bindLocal(name.Name, promoted, false)
+	}
+}
+
+func (v concurrencyVisitor) walkAssign(x *ast.AssignStmt) bool {
+	if x.Tok != token.DEFINE {
+		return true
+	}
+	for _, rhs := range x.Rhs {
+		if rhs != nil {
+			ast.Walk(v, rhs)
+		}
+	}
+	if len(v.scopes) == 0 {
+		return false
+	}
+	for i, lhs := range x.Lhs {
+		id, ok := lhs.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		promoted := i < len(x.Rhs) && v.exprIsPromoted(x.Rhs[i])
+		v.bindLocal(id.Name, promoted, true)
+	}
+	return false
+}
+
+func (v concurrencyVisitor) callUsesConcurrency(call *ast.CallExpr) bool {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
 		return false
 	}
 	name := sel.Sel.Name
-	if ident, ok := sel.X.(*ast.Ident); ok {
-		if timeAliases[ident.Name] && name == "AfterFunc" {
-			return true
-		}
-		if runtimeAliases[ident.Name] && (name == "LockOSThread" || name == "UnlockOSThread") {
-			return true
-		}
-	}
-	if isTest && ((name == "Parallel" && len(call.Args) == 0) || (name == "RunParallel" && len(call.Args) == 1)) {
+	if v.state.isTest && ((name == "Parallel" && len(call.Args) == 0) || (name == "RunParallel" && len(call.Args) == 1)) {
 		return true
 	}
 	if lockMethodNames[name] && len(call.Args) == 0 {
@@ -244,16 +633,22 @@ func callUsesConcurrency(call *ast.CallExpr, isTest bool, timeAliases, runtimeAl
 	if strings.HasPrefix(name, "CompareAndSwap") {
 		return true
 	}
-	if !syncMethodNames[name] || len(pkgSyncSymbols) == 0 {
+	if !syncMethodNames[name] {
 		return false
 	}
 	switch recv := stripReceiverExpr(sel.X).(type) {
 	case *ast.SelectorExpr:
-		return pkgSyncSymbols[recv.Sel.Name]
+		return v.selectorIsPromoted(recv)
 	case *ast.Ident:
-		return pkgSyncSymbols[recv.Name]
+		if isPromoted, shadowed := v.lookupLocal(recv.Name); shadowed {
+			return isPromoted
+		}
+		return v.state.info.varNames[recv.Name] || (v.state.baseAliases["."] && v.state.info.baseExportedVars[recv.Name])
+	case *ast.CompositeLit, *ast.CallExpr:
+		return v.isInitExpr(recv)
+	default:
+		return false
 	}
-	return false
 }
 
 func stripReceiverExpr(expr ast.Expr) ast.Expr {
@@ -267,6 +662,11 @@ func stripReceiverExpr(expr ast.Expr) ast.Expr {
 			expr = e.X
 		case *ast.IndexListExpr:
 			expr = e.X
+		case *ast.UnaryExpr:
+			if e.Op != token.AND {
+				return expr
+			}
+			expr = e.X
 		default:
 			return expr
 		}
@@ -274,12 +674,61 @@ func stripReceiverExpr(expr ast.Expr) ast.Expr {
 	return nil
 }
 
-func collectPackageSyncSymbols(dir string, includeTests bool, listDir func(string) ([]string, error), readFile func(string) ([]byte, error)) map[string]bool {
-	files, err := listDir(dir)
-	if err != nil {
-		return nil
+func newPkgSyncInfo() pkgSyncInfo {
+	return pkgSyncInfo{
+		fieldNames:         map[string]bool{},
+		varNames:           map[string]bool{},
+		promotedTypes:      map[string]bool{},
+		baseExportedFields: map[string]bool{},
+		baseExportedVars:   map[string]bool{},
+		baseExportedTypes:  map[string]bool{},
 	}
-	out := map[string]bool{}
+}
+
+func projectExported(dst, src map[string]bool) {
+	for name := range src {
+		if token.IsExported(name) {
+			dst[name] = true
+		}
+	}
+}
+
+func collectPackageSyncInfo(
+	dir string,
+	targetPkg string,
+	includeTests bool,
+	cache map[pkgSymKey]pkgSyncInfo,
+	listDir func(string) ([]string, error),
+	readFile func(string) ([]byte, error),
+) pkgSyncInfo {
+	key := pkgSymKey{dir: dir, pkgName: targetPkg, includeTests: includeTests}
+	if cached, ok := cache[key]; ok {
+		return cached
+	}
+	info := newPkgSyncInfo()
+	var basePkg string
+	if includeTests && strings.HasSuffix(targetPkg, "_test") {
+		basePkg = strings.TrimSuffix(targetPkg, "_test")
+		baseInfo := collectPackageSyncInfo(dir, basePkg, true, cache, listDir, readFile)
+		projectExported(info.baseExportedFields, baseInfo.fieldNames)
+		projectExported(info.baseExportedVars, baseInfo.varNames)
+		projectExported(info.baseExportedTypes, baseInfo.promotedTypes)
+	}
+	files, err := listDir(dir)
+	if err != nil || len(files) == 0 {
+		cache[key] = info
+		return info
+	}
+	parsed := parsePackageFiles(dir, targetPkg, basePkg, includeTests, files, readFile)
+	embeds := collectPass1Promotions(parsed, info)
+	propagatePromotions(embeds, info.promotedTypes)
+	collectPass3Symbols(parsed, info)
+	cache[key] = info
+	return info
+}
+
+func parsePackageFiles(dir, targetPkg, basePkg string, includeTests bool, files []string, readFile func(string) ([]byte, error)) []parsedPkgFile {
+	var parsedFiles []parsedPkgFile
 	fset := token.NewFileSet()
 	for _, f := range files {
 		if !includeTests && strings.HasSuffix(f, "_test.go") {
@@ -290,56 +739,126 @@ func collectPackageSyncSymbols(dir string, includeTests bool, listDir func(strin
 			continue
 		}
 		parsed, err := parser.ParseFile(fset, f, data, 0)
-		if err != nil {
+		if err != nil || parsed.Name == nil || parsed.Name.Name != targetPkg {
 			continue
 		}
-		collectFileSyncSymbols(parsed, out)
+		parsedFiles = append(parsedFiles, parsedPkgFile{
+			file:    parsed,
+			aliases: collectFileAliases(parsed, dir, basePkg),
+		})
 	}
-	return out
+	return parsedFiles
 }
 
-func collectFileSyncSymbols(file *ast.File, out map[string]bool) {
-	syncAliases, atomicAliases, _, _ := collectConcurrencyAliases(file)
-	if len(syncAliases) == 0 && len(atomicAliases) == 0 {
-		return
+func collectPass1Promotions(parsedFiles []parsedPkgFile, info pkgSyncInfo) map[string][]string {
+	embeds := map[string][]string{}
+	for _, pf := range parsedFiles {
+		for _, decl := range pf.file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.TYPE {
+				continue
+			}
+			collectTypeSpecsPromotions(gen, pf.aliases, info, embeds)
+		}
 	}
-	for _, decl := range file.Decls {
-		gen, ok := decl.(*ast.GenDecl)
-		if !ok {
+	return embeds
+}
+
+func collectTypeSpecsPromotions(gen *ast.GenDecl, aliases fileAliases, info pkgSyncInfo, embeds map[string][]string) {
+	for _, spec := range gen.Specs {
+		ts, ok := spec.(*ast.TypeSpec)
+		if !ok || ts.Name == nil || ts.Name.Name == "_" {
 			continue
 		}
-		switch gen.Tok {
-		case token.TYPE:
-			collectStructFieldsInDecl(gen, syncAliases, atomicAliases, out)
-		case token.VAR:
-			collectVarSyncSymbols(gen, syncAliases, atomicAliases, out)
-		default:
+		name := ts.Name.Name
+		if ts.Assign.IsValid() {
+			if isDirectSyncOrAtomicType(ts.Type, aliases.sync, aliases.atomic) || isDirectNamedType(ts.Type, nil, aliases.base, info.baseExportedTypes) {
+				info.promotedTypes[name] = true
+			} else if dep := unqualifiedEmbedName(ts.Type); dep != "" {
+				embeds[name] = append(embeds[name], dep)
+			}
+			continue
+		}
+		st, ok := ts.Type.(*ast.StructType)
+		if !ok || st.Fields == nil {
+			continue
+		}
+		collectStructEmbeds(name, st, aliases, info, embeds)
+	}
+}
+
+func collectStructEmbeds(typeName string, st *ast.StructType, aliases fileAliases, info pkgSyncInfo, embeds map[string][]string) {
+	for _, field := range st.Fields.List {
+		if len(field.Names) != 0 {
+			continue
+		}
+		if isDirectSyncOrAtomicType(field.Type, aliases.sync, aliases.atomic) || isDirectNamedType(field.Type, nil, aliases.base, info.baseExportedTypes) {
+			info.promotedTypes[typeName] = true
+		} else if dep := unqualifiedEmbedName(field.Type); dep != "" {
+			embeds[typeName] = append(embeds[typeName], dep)
 		}
 	}
 }
 
-func collectStructFieldsInDecl(gen *ast.GenDecl, syncAliases, atomicAliases, out map[string]bool) {
+func hasAnyPromoted(deps []string, promoted map[string]bool) bool {
+	for _, dep := range deps {
+		if promoted[dep] {
+			return true
+		}
+	}
+	return false
+}
+
+func propagatePromotions(embeds map[string][]string, promoted map[string]bool) {
+	changed := true
+	for changed {
+		changed = false
+		for name, deps := range embeds {
+			if !promoted[name] && hasAnyPromoted(deps, promoted) {
+				promoted[name] = true
+				changed = true
+			}
+		}
+	}
+}
+
+func collectPass3Symbols(parsedFiles []parsedPkgFile, info pkgSyncInfo) {
+	for _, pf := range parsedFiles {
+		for _, decl := range pf.file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok {
+				continue
+			}
+			switch gen.Tok {
+			case token.TYPE:
+				collectStructFieldsInDecl(gen, pf.aliases, info.promotedTypes, info.baseExportedTypes, info.fieldNames)
+			case token.VAR:
+				collectStructFieldsInDecl(gen, pf.aliases, info.promotedTypes, info.baseExportedTypes, info.fieldNames)
+				collectVarSyncSymbols(gen, pf.aliases, info.promotedTypes, info.baseExportedTypes, info.varNames)
+			default:
+			}
+		}
+	}
+}
+
+func collectStructFieldsInDecl(gen *ast.GenDecl, aliases fileAliases, localPromoted, baseExportedTypes, out map[string]bool) {
 	ast.Inspect(gen, func(n ast.Node) bool {
 		st, ok := n.(*ast.StructType)
 		if !ok || st.Fields == nil {
 			return true
 		}
-		collectStructSyncFields(st, syncAliases, atomicAliases, out)
+		collectStructSyncFields(st, aliases, localPromoted, baseExportedTypes, out)
 		return true
 	})
 }
 
-func collectStructSyncFields(st *ast.StructType, syncAliases, atomicAliases, out map[string]bool) {
+func collectStructSyncFields(st *ast.StructType, aliases fileAliases, localPromoted, baseExportedTypes, out map[string]bool) {
 	for _, field := range st.Fields.List {
-		if !isSyncOrAtomicTypeExpr(field.Type, syncAliases, atomicAliases) {
+		if !isConcurrencyTypeExpr(field.Type, aliases.sync, aliases.atomic, localPromoted, aliases.base, baseExportedTypes) {
 			continue
 		}
 		if len(field.Names) > 0 {
-			for _, name := range field.Names {
-				if name.Name != "_" {
-					out[name.Name] = true
-				}
-			}
+			addIdentNames(field.Names, out)
 			continue
 		}
 		if base := embeddedTypeBaseName(field.Type); base != "" {
@@ -348,38 +867,67 @@ func collectStructSyncFields(st *ast.StructType, syncAliases, atomicAliases, out
 	}
 }
 
-func collectVarSyncSymbols(gen *ast.GenDecl, syncAliases, atomicAliases, out map[string]bool) {
+func addIdentNames(names []*ast.Ident, out map[string]bool) {
+	for _, name := range names {
+		if name != nil && name.Name != "_" {
+			out[name.Name] = true
+		}
+	}
+}
+
+func collectVarSyncSymbols(gen *ast.GenDecl, aliases fileAliases, localPromoted, baseExportedTypes, out map[string]bool) {
 	for _, spec := range gen.Specs {
 		vs, ok := spec.(*ast.ValueSpec)
 		if !ok {
 			continue
 		}
 		if vs.Type != nil {
-			if st, ok := vs.Type.(*ast.StructType); ok && st.Fields != nil {
-				collectStructSyncFields(st, syncAliases, atomicAliases, out)
-			}
-			if !isSyncOrAtomicTypeExpr(vs.Type, syncAliases, atomicAliases) {
-				continue
-			}
-			for _, name := range vs.Names {
-				if name.Name != "_" {
-					out[name.Name] = true
-				}
+			if isConcurrencyTypeExpr(vs.Type, aliases.sync, aliases.atomic, localPromoted, aliases.base, baseExportedTypes) {
+				addIdentNames(vs.Names, out)
 			}
 			continue
 		}
 		for i, name := range vs.Names {
-			if name.Name == "_" || i >= len(vs.Values) {
+			if name == nil || name.Name == "_" || i >= len(vs.Values) {
 				continue
 			}
-			if isSyncOrAtomicInitExpr(vs.Values[i], syncAliases, atomicAliases) {
+			if isConcurrencyInitExpr(vs.Values[i], aliases.sync, aliases.atomic, localPromoted, aliases.base, baseExportedTypes) {
 				out[name.Name] = true
 			}
 		}
 	}
 }
 
+func isDirectSyncOrAtomicType(expr ast.Expr, syncAliases, atomicAliases map[string]bool) bool {
+	if len(syncAliases) == 0 && len(atomicAliases) == 0 {
+		return false
+	}
+	for expr != nil {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		case *ast.SelectorExpr:
+			ident, ok := e.X.(*ast.Ident)
+			return ok && (syncAliases[ident.Name] || atomicAliases[ident.Name])
+		case *ast.Ident:
+			return (syncAliases["."] && syncDotTypes[e.Name]) || (atomicAliases["."] && atomicDotTypes[e.Name])
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func isSyncOrAtomicTypeExpr(expr ast.Expr, syncAliases, atomicAliases map[string]bool) bool {
+	if len(syncAliases) == 0 && len(atomicAliases) == 0 {
+		return false
+	}
 	for expr != nil {
 		switch e := expr.(type) {
 		case *ast.ParenExpr:
@@ -394,9 +942,36 @@ func isSyncOrAtomicTypeExpr(expr ast.Expr, syncAliases, atomicAliases map[string
 			expr = e.Elt
 		case *ast.MapType:
 			expr = e.Value
+		default:
+			return isDirectSyncOrAtomicType(expr, syncAliases, atomicAliases)
+		}
+	}
+	return false
+}
+
+func hasNamedTypeCandidates(localSet, baseAliases, baseSet map[string]bool) bool {
+	return len(localSet) > 0 || (len(baseAliases) > 0 && len(baseSet) > 0)
+}
+
+func isDirectNamedType(expr ast.Expr, localSet, baseAliases, baseSet map[string]bool) bool {
+	if !hasNamedTypeCandidates(localSet, baseAliases, baseSet) {
+		return false
+	}
+	for expr != nil {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		case *ast.Ident:
+			return localSet[e.Name] || (baseAliases["."] && baseSet[e.Name])
 		case *ast.SelectorExpr:
 			ident, ok := e.X.(*ast.Ident)
-			return ok && (syncAliases[ident.Name] || atomicAliases[ident.Name])
+			return ok && baseAliases[ident.Name] && baseSet[e.Sel.Name]
 		default:
 			return false
 		}
@@ -404,7 +979,74 @@ func isSyncOrAtomicTypeExpr(expr ast.Expr, syncAliases, atomicAliases map[string
 	return false
 }
 
-func isSyncOrAtomicInitExpr(expr ast.Expr, syncAliases, atomicAliases map[string]bool) bool {
+func isNamedTypeExpr(expr ast.Expr, localSet, baseAliases, baseSet map[string]bool) bool {
+	if !hasNamedTypeCandidates(localSet, baseAliases, baseSet) {
+		return false
+	}
+	for expr != nil {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		case *ast.ArrayType:
+			expr = e.Elt
+		case *ast.MapType:
+			expr = e.Value
+		default:
+			return isDirectNamedType(expr, localSet, baseAliases, baseSet)
+		}
+	}
+	return false
+}
+
+func structHasPromotedEmbed(st *ast.StructType, syncAliases, atomicAliases, localSet, baseAliases, baseSet map[string]bool) bool {
+	if st == nil || st.Fields == nil {
+		return false
+	}
+	for _, field := range st.Fields.List {
+		if len(field.Names) != 0 {
+			continue
+		}
+		if isDirectSyncOrAtomicType(field.Type, syncAliases, atomicAliases) || isDirectNamedType(field.Type, localSet, baseAliases, baseSet) {
+			return true
+		}
+	}
+	return false
+}
+
+func isConcurrencyTypeExpr(expr ast.Expr, syncAliases, atomicAliases, localSet, baseAliases, baseSet map[string]bool) bool {
+	if isSyncOrAtomicTypeExpr(expr, syncAliases, atomicAliases) || isNamedTypeExpr(expr, localSet, baseAliases, baseSet) {
+		return true
+	}
+	for expr != nil {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		case *ast.ArrayType:
+			expr = e.Elt
+		case *ast.MapType:
+			expr = e.Value
+		case *ast.StructType:
+			return structHasPromotedEmbed(e, syncAliases, atomicAliases, localSet, baseAliases, baseSet)
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func isConcurrencyInitExpr(expr ast.Expr, syncAliases, atomicAliases, localSet, baseAliases, baseSet map[string]bool) bool {
 	for expr != nil {
 		switch e := expr.(type) {
 		case *ast.ParenExpr:
@@ -415,21 +1057,48 @@ func isSyncOrAtomicInitExpr(expr ast.Expr, syncAliases, atomicAliases map[string
 			}
 			expr = e.X
 		case *ast.CompositeLit:
-			return isSyncOrAtomicTypeExpr(e.Type, syncAliases, atomicAliases)
+			return isConcurrencyTypeExpr(e.Type, syncAliases, atomicAliases, localSet, baseAliases, baseSet)
 		case *ast.CallExpr:
-			if ident, ok := e.Fun.(*ast.Ident); ok && ident.Name == "new" && len(e.Args) == 1 {
-				return isSyncOrAtomicTypeExpr(e.Args[0], syncAliases, atomicAliases)
-			}
-			if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
-				ident, ok := sel.X.(*ast.Ident)
-				return ok && syncAliases[ident.Name] && sel.Sel.Name == "NewCond"
-			}
-			return false
+			return isConcurrencyConstructorCall(e, syncAliases, atomicAliases, localSet, baseAliases, baseSet)
 		default:
 			return false
 		}
 	}
 	return false
+}
+
+func isConcurrencyConstructorCall(call *ast.CallExpr, syncAliases, atomicAliases, localSet, baseAliases, baseSet map[string]bool) bool {
+	if ident, ok := call.Fun.(*ast.Ident); ok {
+		if (ident.Name == "new" && len(call.Args) == 1) || (ident.Name == "make" && len(call.Args) >= 1) {
+			return isConcurrencyTypeExpr(call.Args[0], syncAliases, atomicAliases, localSet, baseAliases, baseSet)
+		}
+		return ident.Name == "NewCond" && syncAliases["."]
+	}
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+		ident, ok := sel.X.(*ast.Ident)
+		return ok && syncAliases[ident.Name] && sel.Sel.Name == "NewCond"
+	}
+	return false
+}
+
+func unqualifiedEmbedName(expr ast.Expr) string {
+	for expr != nil {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		case *ast.Ident:
+			return e.Name
+		default:
+			return ""
+		}
+	}
+	return ""
 }
 
 func embeddedTypeBaseName(expr ast.Expr) string {

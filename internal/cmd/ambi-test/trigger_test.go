@@ -249,4 +249,144 @@ var globalFlag a.Bool
 			t.Fatalf("custom pattern should trigger via ast || matchLines, got (%v, %q)", got, why)
 		}
 	})
+
+	t.Run("promoted embedded types aliases and receiver propagation", func(t *testing.T) {
+		repo := newRepo(t, map[string]string{
+			"pkg/defs.go": `package pkg
+import (
+	. "sync"
+	. "sync/atomic"
+)
+type counter struct { Int64 }
+type outer struct { *counter }
+type alias = counter
+type bag struct { c counter }
+type sub counter
+var anonField = struct { c Int64 }{}
+var anonEmbed = struct { Int64 }{}
+var anonPtr = &struct { Int64 }{}
+var anonNew = new(struct { Int64 })
+var anonTyped struct { Int64 }
+var sliceMade = make([]counter, 2)
+var condDot = NewCond(new(Mutex))
+`,
+		})
+		for name, src := range map[string]string{
+			"direct_embed":     "package pkg\nfunc f(c *counter) { c.Store(1) }\n",
+			"nested_embed":     "package pkg\nfunc f(o *outer) { o.Add(1) }\n",
+			"type_alias":       "package pkg\nfunc f(a *alias) { _ = a.Load() }\n",
+			"bag_field":        "package pkg\nfunc f(b *bag) { b.c.Store(1) }\n",
+			"lit_addr":         "package pkg\nfunc f() { (&counter{}).Store(1) }\n",
+			"new_call":         "package pkg\nfunc f() { _ = new(counter).Load() }\n",
+			"addr_alias":       "package pkg\nfunc f(b *bag) { p := &b.c; p.Add(1) }\n",
+			"param_redefine":   "package pkg\nfunc wrap(c counter) counter { return c }\nfunc f(c counter) { c, err := wrap(c), error(nil); _ = err; c.Store(1) }\n",
+			"anon_field":       "package pkg\nfunc f() { anonField.c.Store(1) }\n",
+			"anon_embed":       "package pkg\nfunc f() { anonEmbed.Store(1) }\n",
+			"anon_ptr":         "package pkg\nfunc f() { anonPtr.Store(1) }\n",
+			"anon_new":         "package pkg\nfunc f() { anonNew.Store(1) }\n",
+			"anon_typed":       "package pkg\nfunc f() { anonTyped.Store(1) }\n",
+			"make_slice":       "package pkg\nfunc f() { sliceMade[0].Store(1) }\n",
+			"dot_newcond":      "package pkg\nfunc f() { condDot.Signal() }\n",
+			"typeswitch_match": "package pkg\nfunc f(x any) { switch v := x.(type) { case *counter: v.Store(1) } }\n",
+			"assign_short_rhs": "package pkg\nfunc f(m map[int]*counter) { v, ok := m[0]; _ = ok; v.Store(1) }\n",
+		} {
+			file := "pkg/pos_" + name + ".go"
+			writeFile(t, repo, file, src)
+			got, why := EvalConcurrencyInRepo(repo, "HEAD", true, []string{file}, nil, defaultRaceRegex)
+			if !got {
+				t.Errorf("%s: expected concurrency trigger, got (%v, %q)", name, got, why)
+			}
+		}
+
+		for name, src := range map[string]string{
+			"defined_sub_type": "package pkg\nfunc f(s sub) { _ = s }\n",
+			"param_shadow":     "package pkg\ntype Vec struct{}\nfunc (Vec) Add(int) {}\nfunc f(anonEmbed *Vec) { anonEmbed.Add(1) }\n",
+			"range_shadow":     "package pkg\ntype Vec struct{}\nfunc (Vec) Add(int) {}\nfunc f(xs []Vec) { for _, anonEmbed := range xs { anonEmbed.Add(1) } }\n",
+			"typeswitch_other": "package pkg\ntype Vec struct{}\nfunc (Vec) Store(int) {}\nfunc f(x any) { switch v := x.(type) { case *counter: _ = v; case *Vec: v.Store(1) } }\n",
+			"local_ctx_done":   "package pkg\nimport \"context\"\nfunc f(anonEmbed context.Context) { _ = anonEmbed.Done() }\n",
+			"plain_ctx_done":   "package pkg\nimport \"context\"\nfunc f(c context.Context) { _ = c.Done() }\n",
+		} {
+			file := "pkg/neg_" + name + ".go"
+			writeFile(t, repo, file, src)
+			got, why := EvalConcurrencyInRepo(repo, "HEAD", true, []string{file}, nil, defaultRaceRegex)
+			if got {
+				t.Errorf("%s: expected no concurrency trigger, got (%v, %q)", name, got, why)
+			}
+		}
+	})
+
+	t.Run("detects func values chan types and type switch expr", func(t *testing.T) {
+		repo := newRepo(t, map[string]string{"pkg/base.go": "package pkg\n"})
+		for name, src := range map[string]string{
+			"cleanup_lock_os":  "package pkg\nimport (\"runtime\"; \"testing\")\nfunc f(t *testing.T) { t.Cleanup(runtime.LockOSThread) }\n",
+			"assign_unlock_os": "package pkg\nimport \"runtime\"\nfunc f() { fn := runtime.UnlockOSThread; _ = fn }\n",
+			"assign_afterfunc": "package pkg\nimport \"time\"\nfunc f() { cb := time.AfterFunc; _ = cb }\n",
+			"recv_in_call":     "package pkg\nfunc get(int) struct{ M func() }\nfunc f(ch chan int) { get(<-ch).M() }\n",
+			"var_chan":         "package pkg\nvar ch chan int\n",
+			"stub_chan_param":  "package pkg\nfunc stub(ch chan int)\n",
+			"struct_chan":      "package pkg\ntype S struct { ch chan int }\n",
+			"typeswitch_recv":  "package pkg\nfunc f(x any) { switch (<-func() chan any { return nil }()).(type) {} }\n",
+			"typeswitch_case":  "package pkg\nfunc f(x any) { switch x.(type) { case chan int: } }\n",
+		} {
+			file := "pkg/fv_" + name + ".go"
+			writeFile(t, repo, file, src)
+			got, why := EvalConcurrencyInRepo(repo, "HEAD", true, []string{file}, nil, defaultRaceRegex)
+			if !got {
+				t.Errorf("%s: expected concurrency trigger, got (%v, %q)", name, got, why)
+			}
+		}
+		writeFile(t, repo, "pkg/fv_shadow_time.go", "package pkg\ntype fakeTime struct{}\nfunc (fakeTime) AfterFunc() {}\nfunc f() { time := fakeTime{}; time.AfterFunc() }\n")
+		if got, why := EvalConcurrencyInRepo(repo, "HEAD", true, []string{"pkg/fv_shadow_time.go"}, nil, defaultRaceRegex); got {
+			t.Errorf("shadowed time.AfterFunc triggered: (%v, %q)", got, why)
+		}
+	})
+
+	t.Run("isolates external test package and projects exported base symbols", func(t *testing.T) {
+		repo := newRepo(t, map[string]string{
+			"pkg/defs.go": `package pkg
+import "sync/atomic"
+type ExportedType struct { atomic.Int64 }
+type State struct {
+	Count atomic.Int64
+	n     atomic.Int64
+}
+var ExportedVar ExportedType
+`,
+			"pkg/export_test.go": `package pkg
+import "sync/atomic"
+var ExportedHook = new(atomic.Int64)
+`,
+		})
+		writeFile(t, repo, "pkg/ext_neg_test.go", `package pkg_test
+type local struct { n interface{ Load() int64 } }
+func f(x local) { _ = x.n.Load() }
+`)
+		if got, why := EvalConcurrencyInRepo(repo, "HEAD", true, []string{"pkg/ext_neg_test.go"}, nil, defaultRaceRegex); got {
+			t.Fatalf("unexported base field leaked into pkg_test: (%v, %q)", got, why)
+		}
+		for name, src := range map[string]string{
+			"exported_field": "package pkg_test\nimport \"mod/pkg\"\nfunc f(s *pkg.State) { s.Count.Add(1) }\n",
+			"exported_type":  "package pkg_test\nimport \"mod/pkg\"\nfunc f() { var g pkg.ExportedType; g.Store(1) }\n",
+			"exported_lit":   "package pkg_test\nimport \"mod/pkg\"\nfunc f() { (&pkg.ExportedType{}).Store(1) }\n",
+			"exported_var":   "package pkg_test\nimport \"mod/pkg\"\nfunc f() { pkg.ExportedVar.Store(1) }\n",
+			"dot_import":     "package pkg_test\nimport . \"mod/pkg\"\nfunc f() { ExportedVar.Store(1) }\n",
+			"export_test":    "package pkg_test\nimport \"mod/pkg\"\nfunc f() { _ = pkg.ExportedHook.Load() }\n",
+		} {
+			file := "pkg/ext_" + name + "_test.go"
+			writeFile(t, repo, file, src)
+			got, why := EvalConcurrencyInRepo(repo, "HEAD", true, []string{file}, nil, defaultRaceRegex)
+			if !got {
+				t.Errorf("%s: expected concurrency trigger in pkg_test, got (%v, %q)", name, got, why)
+			}
+		}
+		// Shadowing the base package import alias suppresses exported var trigger.
+		writeFile(t, repo, "pkg/ext_shadow_pkg_test.go", `package pkg_test
+import "mod/pkg"
+type fake struct{ ExportedVar interface{ Store(int64) } }
+func f(pkg fake) { pkg.ExportedVar.Store(1) }
+`)
+		if got, why := EvalConcurrencyInRepo(repo, "HEAD", true, []string{"pkg/ext_shadow_pkg_test.go"}, nil, defaultRaceRegex); got {
+			t.Errorf("shadowed base package alias triggered: (%v, %q)", got, why)
+		}
+	})
 }

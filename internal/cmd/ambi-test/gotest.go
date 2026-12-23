@@ -313,8 +313,16 @@ func (lp listedPackage) testFiles() []string {
 	return append(append(files, lp.TestGoFiles...), lp.XTestGoFiles...)
 }
 
+func (g *goTester) forceShardPool() bool {
+	return g.slice.active() || g.replay != nil
+}
+
+func (g *goTester) passUsesShardPool(p *goTestPass) bool {
+	return p.shards > 1 || g.forceShardPool()
+}
+
 func (g *goTester) run(ctx context.Context) int {
-	if !g.slice.active() && g.replay == nil && !slices.ContainsFunc(g.passes, func(p *goTestPass) bool { return p.shards > 1 }) {
+	if !g.forceShardPool() && !slices.ContainsFunc(g.passes, g.passUsesShardPool) {
 		for _, p := range g.passes {
 			if rc := g.runSequentialPass(ctx, p); rc != 0 {
 				return rc
@@ -452,8 +460,8 @@ func (g *goTester) shouldShardPackage(p *goTestPass, lp listedPackage) bool {
 func (g *goTester) runShared(ctx context.Context, p *goTestPass, pool *shardPool, submitted func()) *passRun {
 	defer submitted()
 	pr := &passRun{p: p}
-	plainOnly := p.shards <= 1 && !g.slice.active() && g.replay == nil
-	if (p.shards > 1 || g.slice.active() || g.replay != nil) && strings.Contains(p.args.run, "/") {
+	plainOnly := !g.passUsesShardPool(p)
+	if !plainOnly && strings.Contains(p.args.run, "/") {
 		if g.slice.active() {
 			fmt.Fprintf(p.out, "gotest: AMBI_TEST_SHARD_SLICE=%s cannot be combined with subtest -run %q\n", g.slice, p.args.run)
 			submitted()

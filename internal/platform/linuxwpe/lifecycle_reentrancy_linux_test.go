@@ -1599,3 +1599,166 @@ func TestClearWebsiteDataAsyncCallbackAndEvalPaths(t *testing.T) {
 		t.Fatal("expected whScale closed")
 	}
 }
+
+func TestDestroyFrontTeardownAndReleaseWPEViewPanicSafety(t *testing.T) {
+	// 1. Panic in gSignalDisconnect during destroy() still runs cbClean, im.detach,
+	// cancelRequests, activeViews--, and unrefs im/wv/toplevel/ucm once.
+	var cbCleaned, canceledDialog bool
+	var unrefs []uintptr
+	rt := &Runtime{
+		gSignalDisconnect: func(uintptr, uintptr) {
+			panic("disc-boom")
+		},
+		webkitScriptDialogClose: func(uintptr) { canceledDialog = true },
+		gObjectUnref:            func(obj uintptr) { unrefs = append(unrefs, obj) },
+	}
+	mgr := NewManager(nil)
+	mgr.activeViews = 1
+	im := &imContext{rt: rt, obj: 0xA01}
+	h := &webViewHost{
+		mgr:      mgr,
+		rt:       rt,
+		wv:       0xA02,
+		toplevel: 0xA03,
+		ucm:      0xA04,
+		im:       im,
+		sigIDs:   []signalBinding{{obj: 0xA02, sigID: 7}},
+		cbClean:  []func(){func() { cbCleaned = true }},
+	}
+	im.host = h
+	imMu.Lock()
+	imByObj[im.obj] = im
+	imMu.Unlock()
+	h.addRequest(webRequestAlert, 0xA05)
+
+	var gotPanic any
+	func() {
+		defer func() { gotPanic = recover() }()
+		h.destroy()
+	}()
+	imMu.Lock()
+	_, imStillRegistered := imByObj[0xA01]
+	imMu.Unlock()
+	if gotPanic != "disc-boom" || !h.destroyed || mgr.activeViews != 0 ||
+		!cbCleaned || imStillRegistered || !canceledDialog ||
+		!slices.Equal(unrefs, []uintptr{0xA01, 0xA02, 0xA03, 0xA04}) {
+		t.Fatalf("destroy panic mismatch: panic=%v destroyed=%v active=%d cb=%v imReg=%v dlg=%v unrefs=%v",
+			gotPanic, h.destroyed, mgr.activeViews, cbCleaned, imStillRegistered, canceledDialog, unrefs)
+	}
+
+	// 2. Panic in wpeViewFocusOut still runs SetVisible(0), Unmap, SetToplevel(0),
+	// and unrefs wv/toplevel/ucm once.
+	var viewSteps []string
+	unrefs = nil
+	rtView := &Runtime{
+		wpeViewFocusOut:    func(uintptr) { viewSteps = append(viewSteps, "focusOut"); panic("focusout-boom") },
+		wpeViewSetVisible:  func(_ uintptr, v int32) { viewSteps = append(viewSteps, "setVisible") },
+		wpeViewUnmap:       func(uintptr) { viewSteps = append(viewSteps, "unmap") },
+		wpeViewSetToplevel: func(uintptr, uintptr) { viewSteps = append(viewSteps, "setToplevel") },
+		gObjectUnref:       func(obj uintptr) { unrefs = append(unrefs, obj) },
+	}
+	hView := &webViewHost{
+		rt:       rtView,
+		wpeView:  0xB01,
+		focused:  true,
+		wv:       0xB02,
+		toplevel: 0xB03,
+		ucm:      0xB04,
+	}
+	gotPanic = nil
+	func() {
+		defer func() { gotPanic = recover() }()
+		hView.releaseNativeResources()
+	}()
+	if gotPanic != "focusout-boom" ||
+		!slices.Equal(viewSteps, []string{"focusOut", "setVisible", "unmap", "setToplevel"}) ||
+		!slices.Equal(unrefs, []uintptr{0xB02, 0xB03, 0xB04}) {
+		t.Fatalf("wpeView panic mismatch: panic=%v steps=%v unrefs=%v", gotPanic, viewSteps, unrefs)
+	}
+}
+
+func TestManagerCloseFrontAndCleanupPanicSafety(t *testing.T) {
+	// 1. Front panic in wh.Close() (and cancel panic) still closes remaining window,
+	// unrefs session/webCtx/display once, and delivers ErrCanceled to all clear callbacks.
+	t.Run("front_wh_and_cancel_panic", func(t *testing.T) {
+		var unrefs []uintptr
+		var cancelErrs []error
+		rt := &Runtime{
+			gSignalDisconnect: func(obj, _ uintptr) {
+				if obj == 0xC01 {
+					panic("wh-close-boom")
+				}
+			},
+			gCancellableCancel: func(uintptr) { panic("cancel-boom") },
+			gObjectUnref:       func(obj uintptr) { unrefs = append(unrefs, obj) },
+		}
+		mgr := NewManager(nil)
+		mgr.rt, mgr.available = rt, true
+		mgr.session, mgr.webCtx, mgr.display = 0xC10, 0xC11, 0xC12
+		wh1 := mgr.NewWindowHosts(WindowCallbacks{})
+		wh1.hosts = map[string]*webViewHost{
+			"h1": {wh: wh1, mgr: mgr, rt: rt, wv: 0xC01, sigIDs: []signalBinding{{obj: 0xC01, sigID: 1}}},
+		}
+		wh2 := mgr.NewWindowHosts(WindowCallbacks{})
+		wh2.hosts = map[string]*webViewHost{
+			"h2": {wh: wh2, mgr: mgr, rt: rt, wv: 0xC02},
+		}
+		mgr.pendingClears = map[uintptr]pendingClearOp{
+			1: {cancel: 0xC20, done: func(err error) { cancelErrs = append(cancelErrs, err) }},
+			2: {done: func(err error) { cancelErrs = append(cancelErrs, err) }},
+		}
+
+		var gotPanic any
+		func() {
+			defer func() { gotPanic = recover() }()
+			mgr.Close()
+		}()
+		if gotPanic != "wh-close-boom" {
+			t.Fatalf("panic = %v, want wh-close-boom", gotPanic)
+		}
+		for _, wantObj := range []uintptr{0xC01, 0xC02, 0xC10, 0xC11, 0xC12, 0xC20} {
+			if slices.Contains(unrefs, wantObj) {
+				continue
+			}
+			t.Fatalf("missing unref for %#x in %v", wantObj, unrefs)
+		}
+		if len(unrefs) != 6 || len(cancelErrs) != 2 ||
+			!errors.Is(cancelErrs[0], platform.ErrCanceled) || !errors.Is(cancelErrs[1], platform.ErrCanceled) {
+			t.Fatalf("front panic teardown mismatch: unrefs=%v cancelErrs=%v", unrefs, cancelErrs)
+		}
+	})
+
+	// 2. Cleanup panic in first gObjectUnref(session) and canceledClears[0].done
+	// still unrefs webCtx/display and delivers ErrCanceled to canceledClears[1].done.
+	t.Run("cleanup_unref_and_done_panic", func(t *testing.T) {
+		var unrefs []uintptr
+		var done1Err error
+		rt := &Runtime{
+			gObjectUnref: func(obj uintptr) {
+				unrefs = append(unrefs, obj)
+				if obj == 0xD10 {
+					panic("session-unref-boom")
+				}
+			},
+		}
+		mgr := NewManager(nil)
+		mgr.rt, mgr.available = rt, true
+		mgr.session, mgr.webCtx, mgr.display = 0xD10, 0xD11, 0xD12
+		mgr.pendingClears = map[uintptr]pendingClearOp{
+			1: {done: func(error) { panic("done0-boom") }},
+			2: {done: func(err error) { done1Err = err }},
+		}
+
+		var gotPanic any
+		func() {
+			defer func() { gotPanic = recover() }()
+			mgr.Close()
+		}()
+		if gotPanic != "session-unref-boom" {
+			t.Fatalf("panic = %v, want session-unref-boom", gotPanic)
+		}
+		if !slices.Equal(unrefs, []uintptr{0xD10, 0xD11, 0xD12}) || !errors.Is(done1Err, platform.ErrCanceled) {
+			t.Fatalf("cleanup panic mismatch: unrefs=%v done1Err=%v", unrefs, done1Err)
+		}
+	})
+}

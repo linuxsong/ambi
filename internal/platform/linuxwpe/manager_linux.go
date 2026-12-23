@@ -427,12 +427,12 @@ func (m *Manager) ClearWebsiteData(done func(error)) {
 
 	rt.webkitWebsiteDataManagerClear(dataMgr, webkitWebsiteDataAll, 0, cancel, callbacks.trampClearAsync, id)
 	// Kick the loop once in case the caller is not already inside a GLib poll.
-	if m.post != nil {
+	if !m.closed && m.post != nil {
 		m.post(func() {})
 	}
 }
 
-func (m *Manager) cancelPendingClearsLocked(rt *Runtime) []pendingClearOp {
+func (m *Manager) cancelPendingClearsLocked(rt *Runtime, hasPanic *bool, firstPanic *any) []pendingClearOp {
 	if len(m.pendingClears) == 0 {
 		m.pendingOps = 0
 		return nil
@@ -454,10 +454,10 @@ func (m *Manager) cancelPendingClearsLocked(rt *Runtime) []pendingClearOp {
 		delete(m.pendingClears, id)
 		if op.cancel != 0 && rt != nil {
 			if rt.gCancellableCancel != nil {
-				rt.gCancellableCancel(op.cancel)
+				runProtected(hasPanic, firstPanic, func() { rt.gCancellableCancel(op.cancel) })
 			}
 			if rt.gObjectUnref != nil {
-				rt.gObjectUnref(op.cancel)
+				runProtected(hasPanic, firstPanic, func() { rt.gObjectUnref(op.cancel) })
 			}
 		}
 		if op.done != nil {
@@ -467,6 +467,40 @@ func (m *Manager) cancelPendingClearsLocked(rt *Runtime) []pendingClearOp {
 	m.pendingClears = nil
 	m.pendingOps = 0
 	return canceledClears
+}
+
+func finishManagerClose(
+	rt *Runtime,
+	snapSession, snapWebCtx, snapDisplay uintptr,
+	snapBridge *GLibPpollBridge,
+	canceledClears []pendingClearOp,
+) {
+	var hasPanic bool
+	var firstPanic any
+	if rt != nil && rt.gObjectUnref != nil {
+		if snapSession != 0 {
+			runProtected(&hasPanic, &firstPanic, func() { rt.gObjectUnref(snapSession) })
+		}
+		if snapWebCtx != 0 {
+			runProtected(&hasPanic, &firstPanic, func() { rt.gObjectUnref(snapWebCtx) })
+		}
+		if snapDisplay != 0 {
+			runProtected(&hasPanic, &firstPanic, func() { rt.gObjectUnref(snapDisplay) })
+		}
+	}
+	// Pump one non-blocking GLib turn so pending unref cleanup runs promptly.
+	if rt != nil && snapBridge != nil {
+		runProtected(&hasPanic, &firstPanic, func() { _, _ = snapBridge.Iterate(nil, 0) })
+	}
+	if len(canceledClears) > 0 {
+		cancelErr := fmt.Errorf("linuxwpe: ClearWebsiteData canceled on close: %w", platform.ErrCanceled)
+		for _, op := range canceledClears {
+			runProtected(&hasPanic, &firstPanic, func() { op.done(cancelErr) })
+		}
+	}
+	if hasPanic {
+		panic(firstPanic)
+	}
 }
 
 // Close destroys all remaining window hosts, cancels and releases any in-flight
@@ -479,7 +513,14 @@ func (m *Manager) Close() {
 	}
 	lease := m.lease()
 	lease.enter()
-	defer lease.leave()
+	var hasPanic bool
+	var firstPanic any
+	defer func() {
+		runProtected(&hasPanic, &firstPanic, lease.leave)
+		if hasPanic {
+			panic(firstPanic)
+		}
+	}()
 
 	m.closed = true
 	snapBridge := m.bridge
@@ -489,15 +530,16 @@ func (m *Manager) Close() {
 		lease.runOrDefer(snapBridge.Release)
 	}
 
-	for wh := range m.windows {
-		wh.Close()
-	}
+	windows := m.windows
 	m.windows = nil
+	for wh := range windows {
+		runProtected(&hasPanic, &firstPanic, wh.Close)
+	}
 
-	m.detachClipboard()
+	runProtected(&hasPanic, &firstPanic, m.detachClipboard)
 
 	rt := m.rt
-	canceledClears := m.cancelPendingClearsLocked(rt)
+	canceledClears := m.cancelPendingClearsLocked(rt, &hasPanic, &firstPanic)
 
 	snapSession := m.session
 	snapWebCtx := m.webCtx
@@ -507,29 +549,7 @@ func (m *Manager) Close() {
 	m.display = 0
 
 	lease.runOrDefer(func() {
-		if rt != nil {
-			if rt.gObjectUnref != nil {
-				if snapSession != 0 {
-					rt.gObjectUnref(snapSession)
-				}
-				if snapWebCtx != 0 {
-					rt.gObjectUnref(snapWebCtx)
-				}
-				if snapDisplay != 0 {
-					rt.gObjectUnref(snapDisplay)
-				}
-			}
-			// Pump one non-blocking GLib turn so pending unref cleanup runs promptly.
-			if snapBridge != nil {
-				_, _ = snapBridge.Iterate(nil, 0)
-			}
-		}
-		if len(canceledClears) > 0 {
-			cancelErr := fmt.Errorf("linuxwpe: ClearWebsiteData canceled on close: %w", platform.ErrCanceled)
-			for _, op := range canceledClears {
-				op.done(cancelErr)
-			}
-		}
+		finishManagerClose(rt, snapSession, snapWebCtx, snapDisplay, snapBridge, canceledClears)
 	})
 }
 

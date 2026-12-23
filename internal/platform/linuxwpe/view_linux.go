@@ -571,35 +571,85 @@ func (h *webViewHost) destroy() {
 	}
 	h.destroyed = true
 	lease := h.enterNative()
-	defer lease.leave()
+	var hasPanic bool
+	var firstPanic any
+	defer func() {
+		runProtected(&hasPanic, &firstPanic, lease.leave)
+		if hasPanic {
+			panic(firstPanic)
+		}
+	}()
 
 	rt := h.rt
 	// Sever all inbound routes before canceling requests so any synchronous
 	// callbacks fired during cancellation observe a disconnected host.
-	for _, b := range h.sigIDs {
-		if b.obj != 0 && b.sigID != 0 && rt != nil && rt.gSignalDisconnect != nil {
-			rt.gSignalDisconnect(b.obj, b.sigID)
+	sigIDs := h.sigIDs
+	h.sigIDs = nil
+	if rt != nil && rt.gSignalDisconnect != nil {
+		for _, b := range sigIDs {
+			if b.obj != 0 && b.sigID != 0 {
+				runProtected(&hasPanic, &firstPanic, func() { rt.gSignalDisconnect(b.obj, b.sigID) })
+			}
 		}
 	}
-	h.sigIDs = nil
-	for _, fn := range h.cbClean {
-		fn()
-	}
+	cbClean := h.cbClean
 	h.cbClean = nil
+	for _, fn := range cbClean {
+		runProtected(&hasPanic, &firstPanic, fn)
+	}
 	// Host is already marked destroyed, so pending evals only detach callbacks
 	// without allocating an error or posting events.
-	h.failPendingEvals(nil)
+	runProtected(&hasPanic, &firstPanic, func() { h.failPendingEvals(nil) })
 	if h.im != nil {
-		h.im.detach()
+		im := h.im
+		runProtected(&hasPanic, &firstPanic, im.detach)
 	}
 
-	h.cancelRequests()
-	h.frames.Reset()
+	runProtected(&hasPanic, &firstPanic, h.cancelRequests)
+	runProtected(&hasPanic, &firstPanic, h.frames.Reset)
 	if h.mgr != nil && h.mgr.activeViews > 0 {
 		h.mgr.activeViews--
 	}
 
 	lease.runOrDefer(h.releaseNativeResources)
+}
+
+func (h *webViewHost) releaseHostUCM(rt *Runtime, ucm uintptr, hasPanic *bool, firstPanic *any) {
+	if ucm == 0 || rt == nil {
+		return
+	}
+	runProtected(hasPanic, firstPanic, func() {
+		rt.unregisterScriptMessageHandler(ucm, "ambi", 0)
+	})
+	if len(h.worldCName) > 0 {
+		runProtected(hasPanic, firstPanic, func() {
+			rt.unregisterScriptMessageHandler(ucm, "ambiFocus", uintptr(unsafe.Pointer(&h.worldCName[0])))
+			runtime.KeepAlive(h.worldCName)
+		})
+	}
+	if rt.webkitUserContentManagerRemoveScripts != nil {
+		runProtected(hasPanic, firstPanic, func() {
+			rt.webkitUserContentManagerRemoveScripts(ucm)
+		})
+	}
+}
+
+func releaseHostWPEView(rt *Runtime, wpeView uintptr, wasFocused bool, hasPanic *bool, firstPanic *any) {
+	if wpeView == 0 || rt == nil {
+		return
+	}
+	if wasFocused && rt.wpeViewFocusOut != nil {
+		runProtected(hasPanic, firstPanic, func() { rt.wpeViewFocusOut(wpeView) })
+	}
+	if rt.wpeViewSetVisible != nil {
+		runProtected(hasPanic, firstPanic, func() { rt.wpeViewSetVisible(wpeView, 0) })
+	}
+	if rt.wpeViewUnmap != nil {
+		runProtected(hasPanic, firstPanic, func() { rt.wpeViewUnmap(wpeView) })
+	}
+	if rt.wpeViewSetToplevel != nil {
+		runProtected(hasPanic, firstPanic, func() { rt.wpeViewSetToplevel(wpeView, 0) })
+	}
 }
 
 func (h *webViewHost) releaseNativeResources() {
@@ -622,18 +672,7 @@ func (h *webViewHost) releaseNativeResources() {
 	toplevel := h.toplevel
 	h.toplevel = 0
 
-	if ucm != 0 && rt != nil {
-		runProtected(&hasPanic, &firstPanic, func() {
-			rt.unregisterScriptMessageHandler(ucm, "ambi", 0)
-			if len(h.worldCName) > 0 {
-				rt.unregisterScriptMessageHandler(ucm, "ambiFocus", uintptr(unsafe.Pointer(&h.worldCName[0])))
-				runtime.KeepAlive(h.worldCName)
-			}
-			if rt.webkitUserContentManagerRemoveScripts != nil {
-				rt.webkitUserContentManagerRemoveScripts(ucm)
-			}
-		})
-	}
+	h.releaseHostUCM(rt, ucm, &hasPanic, &firstPanic)
 	if wv != 0 && rt != nil {
 		if rt.webkitWebViewStopLoading != nil {
 			runProtected(&hasPanic, &firstPanic, func() { rt.webkitWebViewStopLoading(wv) })
@@ -645,22 +684,7 @@ func (h *webViewHost) releaseNativeResources() {
 	if im != nil {
 		runProtected(&hasPanic, &firstPanic, im.unref)
 	}
-	if wpeView != 0 && rt != nil {
-		runProtected(&hasPanic, &firstPanic, func() {
-			if wasFocused && rt.wpeViewFocusOut != nil {
-				rt.wpeViewFocusOut(wpeView)
-			}
-			if rt.wpeViewSetVisible != nil {
-				rt.wpeViewSetVisible(wpeView, 0)
-			}
-			if rt.wpeViewUnmap != nil {
-				rt.wpeViewUnmap(wpeView)
-			}
-			if rt.wpeViewSetToplevel != nil {
-				rt.wpeViewSetToplevel(wpeView, 0)
-			}
-		})
-	}
+	releaseHostWPEView(rt, wpeView, wasFocused, &hasPanic, &firstPanic)
 	if rt != nil && rt.gObjectUnref != nil {
 		if wv != 0 {
 			runProtected(&hasPanic, &firstPanic, func() { rt.gObjectUnref(wv) })

@@ -149,6 +149,7 @@ func clampWholeOrigin(v float64) (int, bool) {
 // in non-sRGB space using fixed-point SrcOver.
 func blendPixelPM8(pix []byte, off int, sr, sg, sb, sa uint8) {
 	if sa == 0 {
+		// Assumes valid premultiplied RGBA where RGB channels are 0 when A == 0.
 		return
 	}
 	if sa == 255 {

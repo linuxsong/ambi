@@ -90,12 +90,40 @@ func localMaxDiff(a, b *image.RGBA, rect image.Rectangle) (int, image.Point) {
 	return maxDiff, maxAt
 }
 
+func countNonBackground(img *image.RGBA, bg color.RGBA) int {
+	b := img.Bounds()
+	n := 0
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			if img.RGBAAt(x, y) != bg {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+func clearToPM8(c scene.Color) color.RGBA {
+	clamp := func(v float32) float32 {
+		if !(v > 0) {
+			return 0
+		}
+		if v >= 1 {
+			return 1
+		}
+		return v
+	}
+	a := clamp(c.A)
+	toB := func(v float32) uint8 { return uint8(v*255 + 0.5) }
+	return color.RGBA{R: toB(clamp(c.R) * a), G: toB(clamp(c.G) * a), B: toB(clamp(c.B) * a), A: toB(a)}
+}
+
 type compareCase struct {
 	name      string
 	maxRMSE   float64
 	maxLocal  int
 	localRect image.Rectangle
-	build     func(raster *text.GlyphRasterizer) *scene.Scene
+	build     func() *scene.Scene
 }
 
 func TestSWRenderMatchesGPU(t *testing.T) {
@@ -117,8 +145,8 @@ func TestSWRenderMatchesGPU(t *testing.T) {
 			name:      "QuadsBordersCircleAndDiagonal",
 			maxRMSE:   2.0,
 			maxLocal:  2,
-			localRect: image.Rect(6, 6, 42, 42),
-			build: func(_ *text.GlyphRasterizer) *scene.Scene {
+			localRect: image.Rect(0, 0, 160, 120),
+			build: func() *scene.Scene {
 				var sc scene.Scene
 				sc.Reset(160, 120, scene.Color{R: 0.08, G: 0.1, B: 0.14, A: 1})
 				sc.AddBorderQuad(scene.Quad{
@@ -147,7 +175,7 @@ func TestSWRenderMatchesGPU(t *testing.T) {
 			maxRMSE:   2.0,
 			maxLocal:  2,
 			localRect: image.Rect(6, 6, 40, 40),
-			build: func(_ *text.GlyphRasterizer) *scene.Scene {
+			build: func() *scene.Scene {
 				var sc scene.Scene
 				sc.Reset(160, 120, scene.Color{R: 0.06, G: 0.08, B: 0.12, A: 1})
 				sc.PushRoundedClip(scene.Rect{X: 8, Y: 8, W: 144, H: 104}, scene.UniformRadii(18))
@@ -164,7 +192,7 @@ func TestSWRenderMatchesGPU(t *testing.T) {
 			name:     "GlyphsMasksAndGradMasks",
 			maxRMSE:  2.0,
 			maxLocal: 2,
-			build: func(_ *text.GlyphRasterizer) *scene.Scene {
+			build: func() *scene.Scene {
 				var sc scene.Scene
 				sc.Reset(180, 96, scene.Color{R: 0.95, G: 0.95, B: 0.92, A: 1})
 				para := fs.Layout("Hello ambi!", text.Style{Size: 20}, text.LayoutOptions{})
@@ -192,7 +220,7 @@ func TestSWRenderMatchesGPU(t *testing.T) {
 			name:     "ImagesLinearNearestAffine",
 			maxRMSE:  2.0,
 			maxLocal: 2,
-			build: func(_ *text.GlyphRasterizer) *scene.Scene {
+			build: func() *scene.Scene {
 				var sc scene.Scene
 				sc.Reset(160, 100, scene.Color{R: 0.12, G: 0.12, B: 0.12, A: 1})
 				sc.AddImage(scene.Image{
@@ -215,7 +243,7 @@ func TestSWRenderMatchesGPU(t *testing.T) {
 			name:     "LayersNestedAnd25DPerspective",
 			maxRMSE:  2.0,
 			maxLocal: 2,
-			build: func(_ *text.GlyphRasterizer) *scene.Scene {
+			build: func() *scene.Scene {
 				var sc scene.Scene
 				sc.Reset(160, 120, scene.Color{R: 0.05, G: 0.06, B: 0.09, A: 1})
 				sc.PushRoundedClip(scene.Rect{X: 8, Y: 8, W: 144, H: 104}, scene.UniformRadii(14))
@@ -244,9 +272,9 @@ func TestSWRenderMatchesGPU(t *testing.T) {
 		{
 			name:      "RoundedShadowsBlurSmallAndLarge",
 			maxRMSE:   8.0,
-			maxLocal:  8,
+			maxLocal:  7,
 			localRect: image.Rect(0, 0, 180, 120),
-			build: func(_ *text.GlyphRasterizer) *scene.Scene {
+			build: func() *scene.Scene {
 				var sc scene.Scene
 				sc.Reset(180, 120, scene.Color{R: 0.95, G: 0.95, B: 0.92, A: 1})
 				sc.AddShadow(scene.Shadow{
@@ -260,11 +288,39 @@ func TestSWRenderMatchesGPU(t *testing.T) {
 				return &sc
 			},
 		},
+		{
+			name:     "RoundedShadowDegenerateBlur601",
+			maxRMSE:  8.0,
+			maxLocal: 7,
+			build: func() *scene.Scene {
+				var sc scene.Scene
+				sc.Reset(340, 340, scene.Color{R: 1, G: 1, B: 1, A: 1})
+				sc.AddShadow(scene.Shadow{
+					Bounds: scene.Rect{X: 20, Y: 20, W: 300, H: 300}, Radii: scene.UniformRadii(150),
+					Blur: 6.01, Color: scene.Color{R: 0, G: 0, B: 0, A: 1},
+				})
+				return &sc
+			},
+		},
+		{
+			name:     "RoundedShadowNineGridBlur601",
+			maxRMSE:  8.0,
+			maxLocal: 7,
+			build: func() *scene.Scene {
+				var sc scene.Scene
+				sc.Reset(220, 220, scene.Color{R: 1, G: 1, B: 1, A: 1})
+				sc.AddShadow(scene.Shadow{
+					Bounds: scene.Rect{X: 20, Y: 20, W: 180, H: 180}, Radii: scene.UniformRadii(60),
+					Blur: 6.01, Color: scene.Color{R: 0, G: 0, B: 0, A: 1},
+				})
+				return &sc
+			},
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			sc := tc.build(raster)
+			sc := tc.build()
 			gImg, err := gpuCtx.RenderImage(sc, raster)
 			if err != nil {
 				t.Fatalf("gpu RenderImage: %v", err)
@@ -273,10 +329,19 @@ func TestSWRenderMatchesGPU(t *testing.T) {
 			if err != nil {
 				t.Fatalf("swrender RenderImage: %v", err)
 			}
+			bg := clearToPM8(sc.Clear)
+			gFG := countNonBackground(gImg, bg)
+			sFG := countNonBackground(sImg, bg)
+			if gFG == 0 || sFG == 0 {
+				t.Fatalf("%s: empty foreground pixels (gpu=%d sw=%d)", tc.name, gFG, sFG)
+			}
 			rmse, maxD, maxAt := imageDiffStats(gImg, sImg)
-			t.Logf("%s: RMSE=%.3f LSB maxDiff=%d at %v", tc.name, rmse, maxD, maxAt)
+			t.Logf("%s: fg=(gpu:%d sw:%d) RMSE=%.3f LSB maxDiff=%d at %v", tc.name, gFG, sFG, rmse, maxD, maxAt)
 			if rmse >= tc.maxRMSE {
 				t.Fatalf("%s: RMSE %.3f >= %.3f (maxDiff=%d at %v)", tc.name, rmse, tc.maxRMSE, maxD, maxAt)
+			}
+			if maxD > tc.maxLocal {
+				t.Fatalf("%s: full-image maxDiff %d > %d at %v", tc.name, maxD, tc.maxLocal, maxAt)
 			}
 			if !tc.localRect.Empty() {
 				ld, lat := localMaxDiff(gImg, sImg, tc.localRect)

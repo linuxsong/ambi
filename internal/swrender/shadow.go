@@ -34,7 +34,7 @@ type compiledShadow struct {
 }
 
 func evalErf(lut *[erfLUTSize]float32, x float64) float64 {
-	if x == 0 {
+	if math.IsNaN(x) || x == 0 {
 		return 0
 	}
 	neg := x < 0
@@ -120,12 +120,14 @@ func compileShadow(sh *scene.Shadow, dx, dy float32, scissor intRect, clipHead i
 		blur:          sh.Blur,
 		radii:         spreadR,
 		hasRadii:      hasRadii,
-		downsample:    hasRadii && sh.Blur > shadowDownBlurMin,
 		sr:            sr, sg: sg, sb: sb, sa: sa,
 		clipHead: reduced,
 		scissor:  intRect{x0: sx0, y0: sy0, x1: sx1, y1: sy1},
 	}
 	initShadowSafeGrid(&cs)
+	// Only downsample the four safe corners of a non-degenerate 9-grid shadow.
+	// Degenerate high-curvature shadows (circles/pills) always evaluate full-res.
+	cs.downsample = cs.useNineGrid && sh.Blur > shadowDownBlurMin
 	return cs, cs.scissor, true
 }
 
@@ -141,14 +143,15 @@ func initShadowSafeGrid(cs *compiledShadow) {
 	if !(inL < inR && inT < inB) {
 		return
 	}
-	ix0 := int(math.Ceil(inL - 0.5))
-	ix1 := int(math.Floor(inR-0.5)) + 1
-	iy0 := int(math.Ceil(inT - 0.5))
-	iy1 := int(math.Floor(inB-0.5)) + 1
-	ix0 = max(ix0, cs.scissor.x0)
-	ix1 = min(ix1, cs.scissor.x1)
-	iy0 = max(iy0, cs.scissor.y0)
-	iy1 = min(iy1, cs.scissor.y1)
+	fx0 := max(math.Ceil(inL-0.5), float64(cs.scissor.x0))
+	fx1 := min(math.Floor(inR-0.5)+1, float64(cs.scissor.x1))
+	fy0 := max(math.Ceil(inT-0.5), float64(cs.scissor.y0))
+	fy1 := min(math.Floor(inB-0.5)+1, float64(cs.scissor.y1))
+	if !finite64(fx0) || !finite64(fx1) || !finite64(fy0) || !finite64(fy1) || !(fx0 < fx1 && fy0 < fy1) {
+		return
+	}
+	ix0, ix1 := int(fx0), int(fx1)
+	iy0, iy1 := int(fy0), int(fy1)
 	if ix1 <= ix0 || iy1 <= iy0 {
 		return
 	}

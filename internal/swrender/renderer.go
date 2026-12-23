@@ -47,6 +47,7 @@ type Renderer struct {
 	maxFrameLayerPixels  int64
 	maxLayerDepth        int
 	maxFrameLoadBytes    int64
+	maxFrameClips        int
 }
 
 type itemKind uint8
@@ -79,8 +80,14 @@ type layerContext struct {
 	hasDrawn bool
 }
 
+type clipCacheKey struct {
+	maskIdx int32
+	dx, dy  float32
+}
+
 type framePlan struct {
 	clips             []compiledClipMask
+	clipCache         map[clipCacheKey]int32
 	quads             []compiledQuad
 	coverages         []compiledCoverage
 	gradMasks         []compiledGradMask
@@ -120,6 +127,7 @@ func New() *Renderer {
 		maxFrameLayerPixels:  defaultMaxFrameLayers,
 		maxLayerDepth:        defaultMaxLayerDepth,
 		maxFrameLoadBytes:    defaultMaxFrameLoad,
+		maxFrameClips:        defaultMaxFrameClips,
 	}
 	initErfLUT(&r.erfLUT)
 	return r
@@ -310,29 +318,43 @@ func validateDrawRange(sc *scene.Scene, raster scene.GlyphRasterizer, idx int, c
 	return nil
 }
 
-func (r *Renderer) compileClipChain(fp *framePlan, sc *scene.Scene, maskIdx int32, dx, dy float32) int32 {
+func (r *Renderer) compileClipChain(fp *framePlan, sc *scene.Scene, maskIdx int32, dx, dy float32) (int32, error) {
 	if maskIdx < 0 {
-		return -1
+		return -1, nil
 	}
+	if fp.clipCache == nil {
+		fp.clipCache = make(map[clipCacheKey]int32)
+	}
+	parent := int32(-1)
 	var raw [scene.MaxClipMaskDepth]int32
 	n := 0
 	for idx := maskIdx; idx >= 0 && n < len(raw); idx = sc.ClipMasks[idx].Parent {
+		if cached, ok := fp.clipCache[clipCacheKey{maskIdx: idx, dx: dx, dy: dy}]; ok {
+			parent = cached
+			break
+		}
 		raw[n] = idx
 		n++
 	}
-	parent := int32(-1)
 	for k := n - 1; k >= 0; k-- {
+		if len(fp.clips) >= r.maxFrameClips {
+			return -1, fmt.Errorf("swrender: frame clip masks exceed limit %d", r.maxFrameClips)
+		}
 		cm := newCompiledClipMask(sc.ClipMasks[raw[k]], dx, dy, parent)
 		parent = int32(len(fp.clips))
 		fp.clips = append(fp.clips, cm)
+		fp.clipCache[clipCacheKey{maskIdx: raw[k], dx: dx, dy: dy}] = parent
 	}
-	return parent
+	return parent, nil
 }
 
 func (r *Renderer) resetBandBuckets(bandCount int) {
 	if cap(r.bandBuckets) < bandCount {
 		r.bandBuckets = make([][]bandRef, bandCount)
 		return
+	}
+	if bandCount < len(r.bandBuckets) {
+		clear(r.bandBuckets[bandCount:])
 	}
 	r.bandBuckets = r.bandBuckets[:bandCount]
 	for i := range bandCount {
@@ -432,7 +454,11 @@ func (r *Renderer) prepareTargetCmd(fp *framePlan, top *layerContext, buckets []
 			bounds := intRect{x0: top.plan.pad, y0: top.plan.pad, x1: top.plan.pad + top.plan.w, y1: top.plan.pad + top.plan.h}
 			top.scissor = computeScissor(shifted, top.buf.Rect.Dx(), top.buf.Rect.Dy()).intersect(bounds)
 		}
-		top.maskHead = r.compileClipChain(fp, sc, cl.MaskIndex, top.dx, top.dy)
+		maskHead, err := r.compileClipChain(fp, sc, cl.MaskIndex, top.dx, top.dy)
+		if err != nil {
+			return err
+		}
+		top.maskHead = maskHead
 		return nil
 	case scene.CmdQuads:
 		return r.enqueueQuads(fp, top, buckets, sc, cmd)
@@ -497,10 +523,13 @@ func (r *Renderer) leaveLayer(fp *framePlan, sc *scene.Scene, buckets [][]bandRe
 	parent := fp.openStack[len(fp.openStack)-1]
 
 	// Rasterize child layer contents into child.buf before compositing.
-	r.flushLayerRefs(child, fp, true)
-
 	buf := child.buf
 	child.buf = nil
+	if err := r.flushLayerRefs(child, buf, fp, true); err != nil {
+		r.releaseLayer(buf)
+		fp.activeLayerPixels -= child.pixels
+		return err
+	}
 	cl, rect, shown := compileLayerComposite(
 		&sc.Layers[child.layerIdx],
 		sceneLayerTransform(sc, child.layerIdx),
@@ -517,7 +546,11 @@ func (r *Renderer) leaveLayer(fp *framePlan, sc *scene.Scene, buckets [][]bandRe
 	}
 	if !parent.isMain {
 		// Depth >= 2: flush pending parent draws, composite child, return buffer immediately.
-		r.flushLayerRefs(parent, fp, false)
+		if err := r.flushLayerRefs(parent, parent.buf, fp, false); err != nil {
+			r.releaseLayer(buf)
+			fp.activeLayerPixels -= child.pixels
+			return err
+		}
 		rasterLayerComposite(parent.buf, &cl, fp.clips, 0, parent.buf.Rect.Dy())
 		parent.hasDrawn = true
 		r.releaseLayer(buf)
@@ -531,36 +564,59 @@ func (r *Renderer) leaveLayer(fp *framePlan, sc *scene.Scene, buckets [][]bandRe
 	return r.addBandItem(fp, buckets, bandRef{kind: itemLayer, index: idx}, rect)
 }
 
-func (r *Renderer) flushLayerRefs(lc *layerContext, fp *framePlan, allowParallel bool) {
+func (r *Renderer) flushLayerRefs(lc *layerContext, dst *image.RGBA, fp *framePlan, allowParallel bool) error {
 	if len(lc.refs) == 0 {
-		return
+		return nil
 	}
 	lc.hasDrawn = true
-	w, h := lc.buf.Rect.Dx(), lc.buf.Rect.Dy()
+	w, h := dst.Rect.Dx(), dst.Rect.Dy()
 	bandCount := (h + bandHeight - 1) / bandHeight
 	procs := runtime.GOMAXPROCS(0)
 	if allowParallel && w*h >= parallelMinPixels && procs > 1 && runtime.GOOS != "js" && bandCount > 1 {
-		localBuckets := make([][]bandRef, bandCount)
-		for _, ref := range lc.refs {
-			rect := refRect(fp, ref)
-			if rect.empty() {
-				continue
-			}
-			b0 := max(rect.y0/bandHeight, 0)
-			b1 := min((rect.y1-1)/bandHeight, bandCount-1)
-			for b := b0; b <= b1; b++ {
-				localBuckets[b] = append(localBuckets[b], ref)
-			}
+		localBuckets, err := r.bucketLayerRefs(lc.refs, fp, bandCount)
+		if err != nil {
+			return err
 		}
 		lc.refs = lc.refs[:0]
-		r.renderBands(lc.buf, scene.Color{}, false, fp, localBuckets)
-		return
+		r.renderBands(dst, scene.Color{}, false, fp, localBuckets)
+		return nil
 	}
 	var ws bandScratch
-	for _, ref := range lc.refs {
-		r.rasterRef(lc.buf, fp, ref, 0, h, &ws)
+	for y0 := 0; y0 < h; y0 += bandHeight {
+		y1 := min(y0+bandHeight, h)
+		for _, ref := range lc.refs {
+			rect := refRect(fp, ref)
+			if rect.y1 <= y0 || rect.y0 >= y1 {
+				continue
+			}
+			r.rasterRef(dst, fp, ref, y0, y1, &ws)
+		}
 	}
 	lc.refs = lc.refs[:0]
+	return nil
+}
+
+func (r *Renderer) bucketLayerRefs(refs []bandRef, fp *framePlan, bandCount int) ([][]bandRef, error) {
+	localBuckets := make([][]bandRef, bandCount)
+	for _, ref := range refs {
+		rect := refRect(fp, ref)
+		if rect.empty() {
+			continue
+		}
+		b0 := max(rect.y0/bandHeight, 0)
+		b1 := min((rect.y1-1)/bandHeight, bandCount-1)
+		for b := b0; b <= b1; b++ {
+			// emitTargetRef already charged 1 slot for this ref.
+			if b > b0 {
+				if fp.bandItemCount >= r.maxFrameBandItems {
+					return nil, fmt.Errorf("swrender: frame band items exceed limit %d", r.maxFrameBandItems)
+				}
+				fp.bandItemCount++
+			}
+			localBuckets[b] = append(localBuckets[b], ref)
+		}
+	}
+	return localBuckets, nil
 }
 
 func refRect(fp *framePlan, ref bandRef) intRect {
@@ -698,11 +754,18 @@ func (r *Renderer) renderBands(dst *image.RGBA, clearColor scene.Color, doClear 
 	}
 	workers := min(procs, bandCount)
 	var next atomic.Int32
+	var panicOnce sync.Once
+	var firstPanic any
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for range workers {
 		go func() {
-			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					panicOnce.Do(func() { firstPanic = rec })
+				}
+				wg.Done()
+			}()
 			var ws bandScratch
 			for {
 				b := int(next.Add(1) - 1)
@@ -714,6 +777,9 @@ func (r *Renderer) renderBands(dst *image.RGBA, clearColor scene.Color, doClear 
 		}()
 	}
 	wg.Wait()
+	if firstPanic != nil {
+		panic(firstPanic)
+	}
 }
 
 func (r *Renderer) rasterBand(dst *image.RGBA, band, h int, cr, cg, cb, ca uint8, doClear bool, fp *framePlan, refs []bandRef, ws *bandScratch) {

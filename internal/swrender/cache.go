@@ -35,6 +35,7 @@ const (
 	defaultMaxFrameLayers   = 64_000_000
 	defaultMaxLayerDepth    = 64
 	defaultMaxFrameLoad     = 64 << 20
+	defaultMaxFrameClips    = 1 << 20
 
 	bandHeight        = 64
 	parallelMinPixels = 262_144
@@ -248,10 +249,20 @@ func (r *Renderer) resolveImage(fp *framePlan, img *scene.Image) (cachedImage, e
 	return e, nil
 }
 
+func validateCompactBuffer(pixLen, start, stride, rowBytes, h int) bool {
+	if start < 0 || start > pixLen || stride < rowBytes || h <= 0 || rowBytes <= 0 {
+		return false
+	}
+	avail := pixLen - start
+	if avail < rowBytes {
+		return false
+	}
+	return h == 1 || stride <= (avail-rowBytes)/(h-1)
+}
+
 func copyAlphaCompact(src *image.Alpha, w, h int) ([]byte, error) {
 	start := src.PixOffset(src.Rect.Min.X, src.Rect.Min.Y)
-	span := (h-1)*src.Stride + w
-	if start < 0 || src.Stride < w || start+span > len(src.Pix) {
+	if !validateCompactBuffer(len(src.Pix), start, src.Stride, w, h) {
 		return nil, errors.New("swrender: malformed image.Alpha pixel buffer")
 	}
 	out := make([]byte, w*h)
@@ -265,8 +276,7 @@ func copyAlphaCompact(src *image.Alpha, w, h int) ([]byte, error) {
 func copyRGBACompact(src *image.RGBA, w, h int) ([]byte, error) {
 	rowBytes := w * 4
 	start := src.PixOffset(src.Rect.Min.X, src.Rect.Min.Y)
-	span := (h-1)*src.Stride + rowBytes
-	if start < 0 || src.Stride < rowBytes || start+span > len(src.Pix) {
+	if !validateCompactBuffer(len(src.Pix), start, src.Stride, rowBytes, h) {
 		return nil, errors.New("swrender: malformed image.RGBA pixel buffer")
 	}
 	out := make([]byte, rowBytes*h)

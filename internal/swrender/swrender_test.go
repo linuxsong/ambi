@@ -247,6 +247,60 @@ func TestValidationAndFrameBudgets(t *testing.T) {
 				},
 			},
 			{
+				name: "malformed_image_stride_overflow",
+				build: func() *scene.Scene {
+					var sc scene.Scene
+					sc.Reset(16, 16, scene.Color{A: 1})
+					sc.AddImage(scene.Image{
+						Bounds:  scene.Rect{W: 4, H: 4},
+						Src:     &image.RGBA{Pix: make([]byte, 32), Stride: math.MaxInt, Rect: image.Rect(0, 0, 2, 2)},
+						Key:     101,
+						Opacity: 1,
+					})
+					return &sc
+				},
+			},
+			{
+				name: "malformed_image_stride_half_overflow",
+				build: func() *scene.Scene {
+					var sc scene.Scene
+					sc.Reset(16, 16, scene.Color{A: 1})
+					sc.AddImage(scene.Image{
+						Bounds:  scene.Rect{W: 4, H: 4},
+						Src:     &image.RGBA{Pix: make([]byte, 32), Stride: math.MaxInt/2 + 2, Rect: image.Rect(0, 0, 2, 3)},
+						Key:     102,
+						Opacity: 1,
+					})
+					return &sc
+				},
+			},
+			{
+				name: "malformed_mask_stride_overflow",
+				build: func() *scene.Scene {
+					var sc scene.Scene
+					sc.Reset(16, 16, scene.Color{A: 1})
+					sc.AddMask(scene.Mask{
+						Src:   &image.Alpha{Pix: make([]byte, 16), Stride: math.MaxInt, Rect: image.Rect(0, 0, 2, 2)},
+						Key:   103,
+						Color: scene.Color{R: 1, A: 1},
+					})
+					return &sc
+				},
+			},
+			{
+				name: "malformed_mask_stride_half_overflow",
+				build: func() *scene.Scene {
+					var sc scene.Scene
+					sc.Reset(16, 16, scene.Color{A: 1})
+					sc.AddMask(scene.Mask{
+						Src:   &image.Alpha{Pix: make([]byte, 16), Stride: math.MaxInt/2 + 2, Rect: image.Rect(0, 0, 2, 3)},
+						Key:   104,
+						Color: scene.Color{R: 1, A: 1},
+					})
+					return &sc
+				},
+			},
+			{
 				name: "image_zero_dim_src",
 				build: func() *scene.Scene {
 					var sc scene.Scene
@@ -338,6 +392,44 @@ func TestValidationAndFrameBudgets(t *testing.T) {
 		emptySc.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Glyph: 2, Size: 12}, X: 4, Y: 10, Color: scene.Color{R: 1, A: 1}})
 		if _, err := rb5.RenderImage(&emptySc, raster); err == nil {
 			t.Fatal("expected maxFrameLoadBytes error on second negative glyph cache entry")
+		}
+
+		// Parallel offscreen layer band expansion must enforce maxFrameBandItems.
+		if runtime.GOOS != "js" && runtime.GOMAXPROCS(0) > 1 {
+			rb6 := New()
+			rb6.maxFrameBandItems = 3
+			var layBandSc scene.Scene
+			layBandSc.Reset(640, 480, scene.Color{A: 1})
+			layBandSc.PushLayer(scene.Layer{Bounds: scene.Rect{W: 640, H: 480}, Opacity: 0.9, Scale: 1})
+			layBandSc.AddQuad(scene.Quad{Bounds: scene.Rect{W: 640, H: 480}, Fill: scene.Color{R: 1, A: 0.5}})
+			layBandSc.AddQuad(scene.Quad{Bounds: scene.Rect{W: 100, H: 100}, Fill: scene.Color{G: 1, A: 0.5}})
+			layBandSc.PopLayer()
+			if _, err := rb6.RenderImage(&layBandSc, nil); err == nil {
+				t.Fatal("expected maxFrameBandItems error on parallel offscreen layer expansion")
+			}
+			if len(rb6.layerPool) != 1 {
+				t.Fatalf("expected failed offscreen layer returned to pool, got %d", len(rb6.layerPool))
+			}
+		}
+
+		// Duplicate CmdClip commands reuse interned entries; distinct chains enforce maxFrameClips.
+		rb7 := New()
+		rb7.maxFrameClips = 1
+		var dupClipSc scene.Scene
+		dupClipSc.Reset(32, 32, scene.Color{A: 1})
+		dupClipSc.ClipMasks = []scene.ClipMask{{Rect: scene.Rect{W: 32, H: 32}, Radii: scene.UniformRadii(6), Parent: -1}}
+		dupClipSc.Clips = []scene.Clip{{Rect: scene.Rect{W: 32, H: 32}, MaskIndex: 0}}
+		for range 50 {
+			dupClipSc.Cmds = append(dupClipSc.Cmds, scene.Cmd{Kind: scene.CmdClip, Start: 0})
+		}
+		if _, err := rb7.RenderImage(&dupClipSc, nil); err != nil {
+			t.Fatalf("expected repeated CmdClip to deduplicate within maxFrameClips=1, got: %v", err)
+		}
+		dupClipSc.ClipMasks = append(dupClipSc.ClipMasks, scene.ClipMask{Rect: scene.Rect{W: 20, H: 20}, Radii: scene.UniformRadii(4), Parent: -1})
+		dupClipSc.Clips = append(dupClipSc.Clips, scene.Clip{Rect: scene.Rect{W: 20, H: 20}, MaskIndex: 1})
+		dupClipSc.Cmds = append(dupClipSc.Cmds, scene.Cmd{Kind: scene.CmdClip, Start: 1})
+		if _, err := rb7.RenderImage(&dupClipSc, nil); err == nil {
+			t.Fatal("expected maxFrameClips error for distinct clip chain")
 		}
 	})
 }
@@ -545,7 +637,29 @@ func TestShadowsSeparableAndRoundedSafeGrid(t *testing.T) {
 		Blur:   16,
 		Color:  scene.Color{R: 0, G: 0, B: 0, A: 0.5},
 	})
-	// Non-finite shadow must be skipped safely.
+	// Non-finite shadow must be skipped safely; NaN erf input returns 0.
+	var zeroLUT [erfLUTSize]float32
+	if got := evalErf(&zeroLUT, math.NaN()); got != 0 {
+		t.Fatalf("evalErf(NaN) = %v, want 0", got)
+	}
+	// Huge finite shadow bounds must clamp in float64 before int conversion.
+	var hugeShadow compiledShadow
+	hugeShadow.hasRadii = true
+	hugeShadow.x0, hugeShadow.y0 = -1e20, -1e20
+	hugeShadow.x1, hugeShadow.y1 = 1e20, 1e20
+	hugeShadow.sigma = 10
+	hugeShadow.scissor = intRect{x0: 0, y0: 0, x1: 64, y1: 64}
+	initShadowSafeGrid(&hugeShadow)
+	if !hugeShadow.useNineGrid || hugeShadow.ix0 != 0 || hugeShadow.ix1 != 64 || hugeShadow.iy0 != 0 || hugeShadow.iy1 != 64 {
+		t.Fatalf("huge shadow safe grid = %+v, want clamped [0,64)x[0,64)", hugeShadow)
+	}
+	// Degenerate rounded shadow with Blur > 6 must stay full-resolution (downsample == false).
+	degSh, _, ok := compileShadow(&scene.Shadow{
+		Bounds: scene.Rect{X: 10, Y: 10, W: 300, H: 300}, Radii: scene.UniformRadii(150), Blur: 6.01, Color: scene.Color{A: 1},
+	}, 0, 0, intRect{x0: 0, y0: 0, x1: 340, y1: 340}, -1, nil)
+	if !ok || degSh.useNineGrid || degSh.downsample {
+		t.Fatalf("degenerate shadow = (ok=%v useNineGrid=%v downsample=%v), want (true, false, false)", ok, degSh.useNineGrid, degSh.downsample)
+	}
 	sc.Shadows = append(sc.Shadows, scene.Shadow{
 		Bounds: scene.Rect{X: 10, Y: 10, W: 20, H: 20},
 		Blur:   float32(math.NaN()),
@@ -779,6 +893,24 @@ func TestImagesAndCacheSlowPaths(t *testing.T) {
 	if _, err := rc.RenderImage(&burst, glyphRaster); err != nil {
 		t.Fatalf("burst RenderImage failed: %v", err)
 	}
+	assertCacheBytes := func(label string) {
+		t.Helper()
+		var gSum, mSum, iSum int
+		for _, v := range rc.glyphs {
+			gSum += v.meta.bytes
+		}
+		for _, v := range rc.masks {
+			mSum += v.meta.bytes
+		}
+		for _, v := range rc.images {
+			iSum += v.meta.bytes
+		}
+		if rc.glyphBytes != gSum || rc.maskBytes != mSum || rc.imageBytes != iSum {
+			t.Fatalf("%s: byte accounting mismatch glyphs=%d/%d masks=%d/%d images=%d/%d",
+				label, rc.glyphBytes, gSum, rc.maskBytes, mSum, rc.imageBytes, iSum)
+		}
+	}
+	assertCacheBytes("after_burst")
 	if len(rc.glyphs) > rc.maxGlyphEntries || rc.glyphBytes > rc.maxGlyphBytes {
 		t.Fatalf("glyph cache exceeded hard cap: len=%d bytes=%d", len(rc.glyphs), rc.glyphBytes)
 	}
@@ -807,6 +939,7 @@ func TestImagesAndCacheSlowPaths(t *testing.T) {
 			len(rc.images) > rc.maxImageEntries || rc.imageBytes > rc.maxImageBytes {
 			t.Fatalf("frame %d exceeded hard cache bounds", f)
 		}
+		assertCacheBytes("working_set")
 	}
 
 	// layerPool cap and pixel-limit discard slow paths + bandBuckets cap truncation slow path.

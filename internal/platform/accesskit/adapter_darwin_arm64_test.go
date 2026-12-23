@@ -962,3 +962,63 @@ func TestMacOSQueuedActions(t *testing.T) {
 		handleAction(lib, request, a.token)
 	})
 }
+
+func TestMacOSBuildUpdateRejectsUnstagedAndPreparePanicCleansUp(t *testing.T) {
+	t.Run("unstaged-buildUpdate-returns-minimal-without-preparing", func(t *testing.T) {
+		var updateNewCalls, treeNewCalls, textCalls int
+		lib, _, _, _ := newStubMacOSLibrary(nil, nil, nil)
+		stubCommonProcedures(&lib.common)
+		lib.common.updateNew = func(uintptr, uint64) uintptr {
+			updateNewCalls++
+			return 0x5151
+		}
+		lib.common.treeNew = func(uint64) uintptr {
+			treeNewCalls++
+			return 0x5152
+		}
+		h := &textLinesTestHandler{onTextLines: func(string) { textCalls++ }}
+		a := lib.NewAdapter(0x91, true, 1, h, func(func()) {}, nil)
+		defer a.Close()
+		a.Children()
+		a.SetRoot(windowTree(&platform.AXNode{ID: "tf", Role: "textfield", Label: "Notes", Value: "hi", Focused: true, Checked: -1}))
+		a.stagedUpdate = nil
+
+		if got := buildUpdate(lib, a.token); got != 0x5151 || updateNewCalls != 1 || treeNewCalls != 1 || textCalls != 0 {
+			t.Fatalf("unstaged buildUpdate = %#x updateNew=%d treeNew=%d textCalls=%d, want 0x5151/1/1/0",
+				got, updateNewCalls, treeNewCalls, textCalls)
+		}
+	})
+
+	t.Run("prepareUpdate-panic-restores-building-and-clears-closed-mapper", func(t *testing.T) {
+		lib, _, _, _ := newStubMacOSLibrary(nil, nil, nil)
+		var a *Adapter
+		h := &textLinesTestHandler{onTextLines: func(string) {
+			a.Close()
+			panic("boom")
+		}}
+		a = lib.NewAdapter(0x92, true, 1, h, func(func()) {}, nil)
+		a.Children()
+		a.SetRoot(windowTree(&platform.AXNode{ID: "tf", Role: "textfield", Label: "Notes", Value: "hi", Focused: true, Checked: -1}))
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			a.Update()
+		}()
+		if recovered != "boom" || a.building || a.mapper.byID != nil || a.stagedUpdate != nil {
+			t.Fatalf("panic cleanup mismatch: recovered=%v building=%v byID=%v staged=%v",
+				recovered, a.building, a.mapper.byID != nil, a.stagedUpdate != nil)
+		}
+	})
+
+	t.Run("zero-value-and-nil-library-close", func(t *testing.T) {
+		var zero Adapter
+		zero.Close()
+		var noLib Adapter
+		noLib.leaseOpen(1)
+		noLib.Close()
+		if noLib.handle != 0 {
+			t.Fatalf("handle remained %#x after Close", noLib.handle)
+		}
+	})
+}

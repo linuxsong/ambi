@@ -385,9 +385,6 @@ func (v concurrencyVisitor) exprIsPromoted(expr ast.Expr) bool {
 	if expr == nil {
 		return false
 	}
-	if v.isInitExpr(expr) {
-		return true
-	}
 	switch recv := stripReceiverExpr(expr).(type) {
 	case *ast.SelectorExpr:
 		return v.selectorIsPromoted(recv)
@@ -396,6 +393,10 @@ func (v concurrencyVisitor) exprIsPromoted(expr ast.Expr) bool {
 			return isPromoted
 		}
 		return v.state.info.varNames[recv.Name] || (v.state.baseAliases["."] && v.state.info.baseExportedVars[recv.Name])
+	case *ast.CompositeLit, *ast.CallExpr:
+		return v.isInitExpr(recv)
+	case *ast.TypeAssertExpr:
+		return recv.Type != nil && v.isPromotedTypeExpr(recv.Type)
 	default:
 		return false
 	}
@@ -507,8 +508,9 @@ func (v concurrencyVisitor) walkRange(x *ast.RangeStmt) {
 	}
 	child := v.childScope()
 	if x.Tok == token.DEFINE {
-		child.bindRangeIdent(x.Key)
-		child.bindRangeIdent(x.Value)
+		valPromoted := v.exprIsPromoted(x.X)
+		child.bindRangeIdent(x.Key, false)
+		child.bindRangeIdent(x.Value, valPromoted)
 	} else {
 		if x.Key != nil {
 			ast.Walk(child, x.Key)
@@ -522,9 +524,9 @@ func (v concurrencyVisitor) walkRange(x *ast.RangeStmt) {
 	}
 }
 
-func (v concurrencyVisitor) bindRangeIdent(expr ast.Expr) {
+func (v concurrencyVisitor) bindRangeIdent(expr ast.Expr, promoted bool) {
 	if id, ok := expr.(*ast.Ident); ok {
-		v.bindLocal(id.Name, false, false)
+		v.bindLocal(id.Name, promoted, false)
 	}
 }
 
@@ -583,15 +585,21 @@ func (v concurrencyVisitor) walkValueSpec(x *ast.ValueSpec) {
 		return
 	}
 	typePromoted := x.Type != nil && v.isPromotedTypeExpr(x.Type)
+	promoted := make([]bool, len(x.Names))
 	for i, name := range x.Names {
 		if name == nil {
 			continue
 		}
-		promoted := typePromoted
-		if !promoted && i < len(x.Values) {
-			promoted = v.exprIsPromoted(x.Values[i])
+		p := typePromoted
+		if !p && i < len(x.Values) {
+			p = v.exprIsPromoted(x.Values[i])
 		}
-		v.bindLocal(name.Name, promoted, false)
+		promoted[i] = p
+	}
+	for i, name := range x.Names {
+		if name != nil {
+			v.bindLocal(name.Name, promoted[i], false)
+		}
 	}
 }
 
@@ -607,13 +615,19 @@ func (v concurrencyVisitor) walkAssign(x *ast.AssignStmt) bool {
 	if len(v.scopes) == 0 {
 		return false
 	}
+	promoted := make([]bool, len(x.Lhs))
 	for i, lhs := range x.Lhs {
-		id, ok := lhs.(*ast.Ident)
-		if !ok {
+		if _, ok := lhs.(*ast.Ident); !ok {
 			continue
 		}
-		promoted := i < len(x.Rhs) && v.exprIsPromoted(x.Rhs[i])
-		v.bindLocal(id.Name, promoted, true)
+		if i < len(x.Rhs) {
+			promoted[i] = v.exprIsPromoted(x.Rhs[i])
+		}
+	}
+	for i, lhs := range x.Lhs {
+		if id, ok := lhs.(*ast.Ident); ok {
+			v.bindLocal(id.Name, promoted[i], true)
+		}
 	}
 	return false
 }
@@ -636,19 +650,7 @@ func (v concurrencyVisitor) callUsesConcurrency(call *ast.CallExpr) bool {
 	if !syncMethodNames[name] {
 		return false
 	}
-	switch recv := stripReceiverExpr(sel.X).(type) {
-	case *ast.SelectorExpr:
-		return v.selectorIsPromoted(recv)
-	case *ast.Ident:
-		if isPromoted, shadowed := v.lookupLocal(recv.Name); shadowed {
-			return isPromoted
-		}
-		return v.state.info.varNames[recv.Name] || (v.state.baseAliases["."] && v.state.info.baseExportedVars[recv.Name])
-	case *ast.CompositeLit, *ast.CallExpr:
-		return v.isInitExpr(recv)
-	default:
-		return false
-	}
+	return v.exprIsPromoted(sel.X)
 }
 
 func stripReceiverExpr(expr ast.Expr) ast.Expr {
@@ -924,31 +926,6 @@ func isDirectSyncOrAtomicType(expr ast.Expr, syncAliases, atomicAliases map[stri
 	return false
 }
 
-func isSyncOrAtomicTypeExpr(expr ast.Expr, syncAliases, atomicAliases map[string]bool) bool {
-	if len(syncAliases) == 0 && len(atomicAliases) == 0 {
-		return false
-	}
-	for expr != nil {
-		switch e := expr.(type) {
-		case *ast.ParenExpr:
-			expr = e.X
-		case *ast.StarExpr:
-			expr = e.X
-		case *ast.IndexExpr:
-			expr = e.X
-		case *ast.IndexListExpr:
-			expr = e.X
-		case *ast.ArrayType:
-			expr = e.Elt
-		case *ast.MapType:
-			expr = e.Value
-		default:
-			return isDirectSyncOrAtomicType(expr, syncAliases, atomicAliases)
-		}
-	}
-	return false
-}
-
 func hasNamedTypeCandidates(localSet, baseAliases, baseSet map[string]bool) bool {
 	return len(localSet) > 0 || (len(baseAliases) > 0 && len(baseSet) > 0)
 }
@@ -979,31 +956,6 @@ func isDirectNamedType(expr ast.Expr, localSet, baseAliases, baseSet map[string]
 	return false
 }
 
-func isNamedTypeExpr(expr ast.Expr, localSet, baseAliases, baseSet map[string]bool) bool {
-	if !hasNamedTypeCandidates(localSet, baseAliases, baseSet) {
-		return false
-	}
-	for expr != nil {
-		switch e := expr.(type) {
-		case *ast.ParenExpr:
-			expr = e.X
-		case *ast.StarExpr:
-			expr = e.X
-		case *ast.IndexExpr:
-			expr = e.X
-		case *ast.IndexListExpr:
-			expr = e.X
-		case *ast.ArrayType:
-			expr = e.Elt
-		case *ast.MapType:
-			expr = e.Value
-		default:
-			return isDirectNamedType(expr, localSet, baseAliases, baseSet)
-		}
-	}
-	return false
-}
-
 func structHasPromotedEmbed(st *ast.StructType, syncAliases, atomicAliases, localSet, baseAliases, baseSet map[string]bool) bool {
 	if st == nil || st.Fields == nil {
 		return false
@@ -1020,9 +972,6 @@ func structHasPromotedEmbed(st *ast.StructType, syncAliases, atomicAliases, loca
 }
 
 func isConcurrencyTypeExpr(expr ast.Expr, syncAliases, atomicAliases, localSet, baseAliases, baseSet map[string]bool) bool {
-	if isSyncOrAtomicTypeExpr(expr, syncAliases, atomicAliases) || isNamedTypeExpr(expr, localSet, baseAliases, baseSet) {
-		return true
-	}
 	for expr != nil {
 		switch e := expr.(type) {
 		case *ast.ParenExpr:
@@ -1037,10 +986,12 @@ func isConcurrencyTypeExpr(expr ast.Expr, syncAliases, atomicAliases, localSet, 
 			expr = e.Elt
 		case *ast.MapType:
 			expr = e.Value
+		case *ast.Ellipsis:
+			expr = e.Elt
 		case *ast.StructType:
 			return structHasPromotedEmbed(e, syncAliases, atomicAliases, localSet, baseAliases, baseSet)
 		default:
-			return false
+			return isDirectSyncOrAtomicType(expr, syncAliases, atomicAliases) || isDirectNamedType(expr, localSet, baseAliases, baseSet)
 		}
 	}
 	return false

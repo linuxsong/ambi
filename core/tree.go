@@ -34,7 +34,13 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 	} else if s.state == computedClean {
 		s.state = computedCheck
 	}
-	if s.isRoot || s.tree == nil {
+	if s.tree == nil {
+		return
+	}
+	if s.isRoot {
+		if dirty {
+			s.tree.fullDirtySeq++
+		}
 		return
 	}
 	target := s.tree.arena.resolve(s.nodeID)
@@ -413,6 +419,7 @@ type treeStore struct {
 	layoutDirDep      *sourceCore
 	defaultEnvDeps    map[uint32]*sourceCore
 	nodeErrors        []error
+	fullDirtySeq      uint64
 	windowDir         LayoutDirection
 	allowDuplicateIDs bool
 	leafMeasureHook   func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
@@ -548,6 +555,10 @@ func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 		return
 	}
 	n.dirty |= flags
+	const logicalDirtyFlags = dirtyReconcile | dirtyLayout | dirtySummary | dirtySemantics
+	if flags&logicalDirtyFlags != 0 {
+		t.fullDirtySeq++
+	}
 	if flags&dirtySemantics != 0 {
 		t.ids.dirty = true
 	}
@@ -612,6 +623,7 @@ func (t *treeStore) invalidateSubtreeSubscriber(ancestor, root *RenderNode, sub 
 		if s.isRoot {
 			if ancestor == root {
 				s.state = computedDirty
+				t.fullDirtySeq++
 			}
 			return
 		}

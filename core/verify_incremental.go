@@ -683,6 +683,7 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 	width, height, scale float32,
 	refTree *treeStore,
 	tape *verifyBuildTape,
+	skipPaint bool,
 ) (err error) {
 	if p == nil || p.tree == nil || refTree == nil {
 		return nil
@@ -725,7 +726,15 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 			refPipe.runStylePhase(refRoot, refBaseCx.theme, refBaseCx.layoutDir, true)
 			refPipe.runLayoutPhase(refRoot, width, height, scale, true)
 			refPipe.runSummaryPhase(refRoot, refBaseCx.theme, Rect{Width: width, Height: height}, true)
-			refPipe.runPaintPhase(refRoot, refBaseCx.theme, width, height, scale)
+			if skipPaint {
+				refPipe.render.visualStale = true
+			} else {
+				refPipe.runPaintPhase(refRoot, refBaseCx.theme, width, height, scale)
+			}
+		} else if skipPaint {
+			refTree.nodeErrors = refTree.nodeErrors[:0]
+			refPipe.render.visualStale = true
+			refPipe.lastWidth, refPipe.lastHeight, refPipe.lastScale = width, height, scale
 		} else {
 			refPipe.clearEmptyFrame(app.Theme(), width, height, scale)
 		}
@@ -736,7 +745,7 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 			err = mismatchf("%s", rem)
 			return
 		}
-		err = compareTreesAndScenes(p, refPipe, vrc)
+		err = compareTreesAndScenesWithMode(p, refPipe, vrc, skipPaint)
 	})
 	return err
 }
@@ -798,6 +807,10 @@ func collectOracleTreeView(tree *treeStore) oracleTreeView {
 }
 
 func compareTreesAndScenes(mainPipe, refPipe *framePipeline, vrc *verifyReadContext) error {
+	return compareTreesAndScenesWithMode(mainPipe, refPipe, vrc, false)
+}
+
+func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verifyReadContext, skipPaint bool) error {
 	mainTree, refTree := mainPipe.tree, refPipe.tree
 	if mainTree.ids.dirty {
 		return mismatchf("main tree idIndex is dirty after frame")
@@ -832,7 +845,7 @@ func compareTreesAndScenes(mainPipe, refPipe *framePipeline, vrc *verifyReadCont
 	for _, path := range mv.order {
 		me := mv.entries[path]
 		re := rv.entries[path]
-		if err := compareNodePair(path, mainTree, refTree, me, re, mainToRef, lastMainIDByRef, vrc); err != nil {
+		if err := compareNodePairWithMode(path, mainTree, refTree, me, re, mainToRef, lastMainIDByRef, vrc, skipPaint); err != nil {
 			return err
 		}
 	}
@@ -850,19 +863,26 @@ func compareTreesAndScenes(mainPipe, refPipe *framePipeline, vrc *verifyReadCont
 	if err := compareIDIndex(mainTree, refTree, mv, rv, mainToRef); err != nil {
 		return err
 	}
+	if skipPaint {
+		if !mainPipe.render.visualStale {
+			return mismatchf("skipPaint frame did not mark main visualStale")
+		}
+		return nil
+	}
 	return compareRenderBridges(&mainPipe.render, &refPipe.render)
 }
 
-func compareNodePair(
+func compareNodePairWithMode(
 	path string,
 	mainTree, refTree *treeStore,
 	me, re oracleNodeEntry,
 	mainToRef map[NodeID]NodeID,
 	lastMainIDByRef map[*Ref]NodeID,
 	vrc *verifyReadContext,
+	skipPaint bool,
 ) error {
 	mn, rn := me.node, re.node
-	if err := compareNodeHot(path, mn, rn, me.childIndex, re.childIndex); err != nil {
+	if err := compareNodeHotWithMode(path, mn, rn, me.childIndex, re.childIndex, skipPaint); err != nil {
 		return err
 	}
 	if err := compareNodeIdentityAndScopes(path, mn, rn, mainTree, refTree, lastMainIDByRef); err != nil {
@@ -915,6 +935,10 @@ func compareNodeInteract(path string, mn, rn *RenderNode) error {
 }
 
 func compareNodeHot(path string, mn, rn *RenderNode, mci, rci int) error {
+	return compareNodeHotWithMode(path, mn, rn, mci, rci, false)
+}
+
+func compareNodeHotWithMode(path string, mn, rn *RenderNode, mci, rci int, skipPaint bool) error {
 	if mn.kind != rn.kind {
 		return mismatchf("%s kind main=%v ref=%v", path, mn.kind, rn.kind)
 	}
@@ -924,8 +948,12 @@ func compareNodeHot(path string, mn, rn *RenderNode, mci, rci int) error {
 	if (mn.flags &^ (flagMounted | flagDead)) != (rn.flags &^ (flagMounted | flagDead)) {
 		return mismatchf("%s flags main=0x%x ref=0x%x", path, mn.flags, rn.flags)
 	}
-	if (mn.dirty & framePhaseDirtyMask) != (rn.dirty & framePhaseDirtyMask) {
-		return mismatchf("%s dirty main=0x%x ref=0x%x", path, mn.dirty&framePhaseDirtyMask, rn.dirty&framePhaseDirtyMask)
+	mask := framePhaseDirtyMask
+	if skipPaint {
+		mask &^= dirtyPaint | subDirtyPaint
+	}
+	if (mn.dirty & mask) != (rn.dirty & mask) {
+		return mismatchf("%s dirty main=0x%x ref=0x%x", path, mn.dirty&mask, rn.dirty&mask)
 	}
 	if mn.inhDirtyMask() != rn.inhDirtyMask() {
 		return mismatchf("%s inhDirtyMask main=0x%x ref=0x%x", path, mn.inhDirtyMask(), rn.inhDirtyMask())

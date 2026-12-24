@@ -103,6 +103,20 @@ func (p *framePipeline) shouldTrackPhase() bool {
 }
 
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
+	completed := false
+	defer func() {
+		if !completed && p != nil && !p.verifyOnly {
+			p.win.wakeIfPendingDeferredWork()
+		}
+	}()
+	p.runSyncFrameBody(rootEl, width, height, scale)
+	completed = true
+	if p != nil && !p.verifyOnly && p.win != nil && !p.win.closed {
+		p.win.drainPendingInputsAtSafeExit()
+	}
+}
+
+func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale float32) {
 	if p == nil || p.tree == nil {
 		p.checkWritablePhase("runSyncFrame")
 		return
@@ -181,10 +195,11 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 		p.tree.ids.rebuild(root, p.tree.allowDuplicateIDs)
 	}
 	if verify {
-		p.lastVerifyErr = p.verifyFrameAgainstOracle(rootEl, width, height, scale, preTree, oracle.tape)
+		p.lastVerifyErr = p.verifyFrameAgainstOracle(rootEl, width, height, scale, preTree, oracle.tape, false)
 	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)
+		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
 	}
 	if root != nil && p.counters.Layouts != layoutsBefore {
 		commitPrevBounds(root)

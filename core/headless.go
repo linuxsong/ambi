@@ -60,8 +60,12 @@ func (w *Window) hide() {
 	}
 	w.hidden = true
 	w.hideGen++
+	if w.input.flush.phase == flushRunning {
+		w.input.retireForFlushAbort()
+		return
+	}
 	w.input.retireAll(deliveryNotify)
-	w.flushPostEventsIfSafe()
+	w.flushPostAndPendingAtSafeExit()
 }
 
 func (w *Window) show() {
@@ -73,6 +77,7 @@ func (w *Window) show() {
 		return
 	}
 	w.hidden = false
+	w.input.clearRetainedAndPendingOnShow()
 }
 
 func (w *Window) setActive(active bool) {
@@ -86,7 +91,7 @@ func (w *Window) setActive(active bool) {
 	w.active = active
 	if !active {
 		w.input.retireAll(deliveryNotify)
-		w.flushPostEventsIfSafe()
+		w.flushPostAndPendingAtSafeExit()
 	}
 }
 
@@ -604,7 +609,11 @@ func (hc *headlessCore) Errors() []error {
 	if !hc.isClosed() && tree.ids.dirty {
 		tree.ids.rebuild(tree.rootNode(), tree.allowDuplicateIDs)
 	}
-	n := len(tree.nodeErrors) + len(tree.ids.duplicateErrors)
+	var qDiag []error
+	if hc.win != nil {
+		qDiag = hc.win.input.queue.diagnostics
+	}
+	n := len(tree.nodeErrors) + len(tree.ids.duplicateErrors) + len(qDiag)
 	if pipe.lastVerifyErr != nil {
 		n++
 	}
@@ -614,6 +623,7 @@ func (hc *headlessCore) Errors() []error {
 	out := make([]error, 0, n)
 	out = append(out, tree.nodeErrors...)
 	out = append(out, tree.ids.duplicateErrors...)
+	out = append(out, qDiag...)
 	if pipe.lastVerifyErr != nil {
 		out = append(out, pipe.lastVerifyErr)
 	}
@@ -804,12 +814,15 @@ func (hc *headlessCore) VerifyIncremental() error {
 		p.hasPendingLifecycleWork() ||
 		p.hasUnsettledFrameWork() ||
 		hc.win.input.dispatchDepth > 0 ||
+		hc.win.input.hasPendingWork() ||
+		hc.win.input.flush.phase != flushIdle ||
+		hc.win.input.queue.draining ||
 		p.producingFrame ||
 		p.lifecycle.drainingPostEvents {
 		return errVerifyIncrementalPendingWork
 	}
 	preTree := clonePreFrameTree(p.tree)
-	return p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), preTree, nil)
+	return p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), preTree, nil, false)
 }
 
 var _ corebridge.HeadlessHandle = (*headlessCore)(nil)

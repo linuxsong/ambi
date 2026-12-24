@@ -333,6 +333,7 @@ func TestOldWound3HoverReentryAndPhaseGates(t *testing.T) {
 		bg := NewState(RGB(0x112233))
 		checkPhase := false
 		reentrantMoveCalls := 0
+		var reentrantMovePositions []Point
 		root := Func(func(cx *Cx) Element {
 			triggered := triggerPhaseChecks.Get(cx)
 			checkPhase = triggered
@@ -379,6 +380,7 @@ func TestOldWound3HoverReentryAndPhaseGates(t *testing.T) {
 						cx.ReleasePointer(h)
 					case PointerMove:
 						reentrantMoveCalls++
+						reentrantMovePositions = append(reentrantMovePositions, ev.Position)
 					default:
 					}
 					return true
@@ -394,10 +396,14 @@ func TestOldWound3HoverReentryAndPhaseGates(t *testing.T) {
 		}
 		hc.win.pipeline.producingFrame = false
 
-		// ReleasePointer runs while window stays active && !hidden, exercising phaseDraining guard cleanly.
+		// ReleasePointer runs while window stays active && !hidden, exercising phaseDraining queueing cleanly.
 		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
-		if !sendRejectedInDrain || reentrantMoveCalls != 0 {
-			t.Fatalf("expected Move during phaseDraining rejected: flag=%v calls=%d", sendRejectedInDrain, reentrantMoveCalls)
+		if !sendRejectedInDrain {
+			t.Fatal("expected Move during phaseDraining queued instead of delivered synchronously")
+		}
+		wantMoves := []Point{{X: 25, Y: 25}, {X: 30, Y: 30}}
+		if reentrantMoveCalls != 2 || !slices.Equal(reentrantMovePositions, wantMoves) {
+			t.Fatalf("reentrant Move replay = (%d, %v), want (2, %v)", reentrantMoveCalls, reentrantMovePositions, wantMoves)
 		}
 		triggerPhaseChecks.Set(true)
 		bg.Set(RGB(0x223344))

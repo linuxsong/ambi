@@ -58,17 +58,18 @@ type buttonPress struct {
 }
 
 type pointerSession struct {
-	id            PointerID
-	typ           PointerType
-	primary       bool
-	downButtons   PointerButtons
-	lastPos       Point
-	hasLastPos    bool
-	implicitChain []NodeID
-	presses       [5]buttonPress
-	capture       pointerCapture
-	drag          pointerDrag
-	secondary     secondaryPress
+	id              PointerID
+	typ             PointerType
+	primary         bool
+	downButtons     PointerButtons
+	retainedButtons PointerButtons
+	lastPos         Point
+	hasLastPos      bool
+	implicitChain   []NodeID
+	presses         [5]buttonPress
+	capture         pointerCapture
+	drag            pointerDrag
+	secondary       secondaryPress
 }
 
 type clickRecord struct {
@@ -158,6 +159,10 @@ type inputRouter struct {
 	// nil means not captured yet; emptyPreFrameSnapshots means captured with zero live targets.
 	preFrameSnapshots []frozenInteractNode
 
+	queue                   pendingInputQueue
+	lastFlushedFullDirtySeq uint64
+	flush                   discreteFlushState
+
 	eventCxStack  [eventCxStackCap]Cx
 	eventEnvStack [eventCxStackCap][eventEnvStackCap]envScope
 	eventCxDepth  int
@@ -176,19 +181,6 @@ func (r *inputRouter) wakeIfNeeded(needWake bool) {
 	if needWake && r.win != nil && r.win.onNeedsFrame != nil {
 		r.win.onNeedsFrame()
 	}
-}
-
-func (r *inputRouter) canAcceptSyncInput() bool {
-	if r == nil || r.win == nil || r.win.closed || r.win.hidden || !r.win.active {
-		return false
-	}
-	if r.win.app == nil || r.win.pipeline == nil {
-		return false
-	}
-	if r.win.app.isVerifyReadOnly() || r.win.app.effectivePhase() != phaseIdle {
-		return false
-	}
-	return !r.win.pipeline.producingFrame && !r.win.pipeline.lifecycle.drainingPostEvents && r.dispatchDepth == 0
 }
 
 func (r *inputRouter) enterInputDispatch(id PointerID, typ PointerType, phase PointerPhase, btn PointerButton) {
@@ -769,32 +761,7 @@ func distSq(a, b Point) float64 {
 	return dx*dx + dy*dy
 }
 
-func (r *inputRouter) normalizePointerInput(ev PointerEvent) (PointerEvent, bool) {
-	switch ev.Phase {
-	case PointerMove, PointerDown, PointerUp, PointerLeave, PointerCancel:
-	default:
-		return ev, false
-	}
-	switch ev.Type {
-	case PointerMouse:
-		if ev.PointerID != MousePointerID {
-			return ev, false
-		}
-		ev.Primary = true
-	case PointerTouch, PointerPen:
-		if ev.PointerID <= 0 {
-			return ev, false
-		}
-	default:
-		return ev, false
-	}
-	ev.Modifiers &= modifierKnownMask
-	if ev.Type == PointerTouch && (ev.Phase == PointerDown || ev.Phase == PointerUp) && ev.Button == PointerButtonNone {
-		ev.Button = PointerButtonPrimary
-	}
-	if !validButtonForPhase(ev.Phase, &ev.Button) {
-		return ev, false
-	}
+func (r *inputRouter) normalizeCanonicalPointerInput(ev PointerEvent) (PointerEvent, bool) {
 	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
 	var sess *pointerSession
 	if sessIdx >= 0 {
@@ -803,8 +770,12 @@ func (r *inputRouter) normalizePointerInput(ev PointerEvent) (PointerEvent, bool
 	if ev.Type == PointerTouch && ev.Phase != PointerDown && sess == nil {
 		return ev, false
 	}
-	if !normalizePositionForPhase(ev.Phase, sess, &ev.Position) {
-		return ev, false
+	if (ev.Phase == PointerLeave || ev.Phase == PointerCancel) && (!isFinite(ev.Position.X) || !isFinite(ev.Position.Y)) {
+		if sess != nil && sess.hasLastPos {
+			ev.Position = sess.lastPos
+		} else {
+			ev.Position = Point{}
+		}
 	}
 	if ev.Phase != PointerDown {
 		ev.Clicks = 0
@@ -856,30 +827,20 @@ func validButtonForPhase(phase PointerPhase, btn *PointerButton) bool {
 	}
 }
 
-func normalizePositionForPhase(phase PointerPhase, sess *pointerSession, pos *Point) bool {
-	finite := isFinite(pos.X) && isFinite(pos.Y)
-	if finite {
-		return true
-	}
-	if phase != PointerLeave && phase != PointerCancel {
-		return false
-	}
-	if sess != nil && sess.hasLastPos {
-		*pos = sess.lastPos
-		return true
-	}
-	*pos = Point{}
-	return true
-}
-
-func (w *Window) sendPointer(ev PointerEvent) {
-	if w == nil || !w.input.canAcceptSyncInput() {
-		return
-	}
+func (w *Window) dispatchPointerSync(ev PointerEvent) (deferred bool) {
 	r := &w.input
-	norm, ok := r.normalizePointerInput(ev)
+	if ev.Phase == PointerDown || ev.Phase == PointerUp {
+		if !w.prepareDiscreteInput(ev) {
+			return false
+		}
+		if w.pipeline.lifecycle.hasPostEvents() {
+			r.pushFrontPendingInput(ev)
+			return true
+		}
+	}
+	norm, ok := r.normalizeCanonicalPointerInput(ev)
 	if !ok {
-		return
+		return false
 	}
 	r.enterInputDispatch(norm.PointerID, norm.Type, norm.Phase, norm.Button)
 	completed := false
@@ -892,9 +853,7 @@ func (w *Window) sendPointer(ev PointerEvent) {
 			w.flushPostEventsIfSafe()
 			return
 		}
-		if !w.closed && w.pipeline != nil && w.pipeline.lifecycle.hasPostEvents() {
-			r.wakeIfNeeded(true)
-		}
+		w.wakeIfPendingDeferredWork()
 	}()
 	switch norm.Phase {
 	case PointerMove:
@@ -911,6 +870,7 @@ func (w *Window) sendPointer(ev PointerEvent) {
 	default:
 	}
 	completed = true
+	return false
 }
 
 func (w *Window) capturePointer(target NodeID, pointerID PointerID, onLost func(*Cx)) CaptureHandle {
@@ -1006,7 +966,7 @@ func (w *Window) releasePointer(h CaptureHandle) {
 				livePref: true,
 			})
 		}
-		w.flushPostEventsIfSafe()
+		w.flushPostAndPendingAtSafeExit()
 		return
 	}
 }
@@ -1332,11 +1292,14 @@ func (r *inputRouter) handleUp(ev PointerEvent) {
 	if sessIdx < 0 {
 		return
 	}
+	mask, _ := ev.Button.Mask()
 	sess := &r.pointers[sessIdx]
+	if sess.downButtons&mask == 0 {
+		return
+	}
 	sess.lastPos = ev.Position
 	sess.hasLastPos = true
 	ev.Primary = sess.primary
-	mask, _ := ev.Button.Mask()
 	btnIdx, _ := buttonIndex(ev.Button)
 	if sess.secondary.suppressedUpButtons.Has(ev.Button) {
 		sess.secondary.suppressedUpButtons &^= mask
@@ -1917,6 +1880,10 @@ func (r *inputRouter) retireAll(delivery retirementDelivery) {
 	if r.dispatchDepth > 0 {
 		r.activeAborted = true
 	}
+	if r.flush.phase != flushIdle {
+		r.flush.aborted = true
+	}
+	r.discardPendingInputsOnExit()
 	t := r.tree()
 	var cancels []cancelObligation
 	var dragCancels []dragCancelObligation

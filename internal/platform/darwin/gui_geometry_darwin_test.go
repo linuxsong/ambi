@@ -1192,7 +1192,7 @@ func TestWindowPlacementDarwinVisible(t *testing.T) {
 		})
 		t.Cleanup(func() { onMain(t, wResHide.Close) })
 		onMain(t, wResHide.Activate)
-		var resHidHidden, resHidHidden2 bool
+		var resHidHidden, resHidHidden2, resHidInit bool
 		var resHidPl, resHidPending, resHidPl2, resHidPending2 string
 		var resHidPhase darwinGeometryPhase
 		onMain(t, func() {
@@ -1200,10 +1200,11 @@ func TestWindowPlacementDarwinVisible(t *testing.T) {
 			resHidPl = wResHide.Placement()
 			resHidPending = wResHide.pendingPlacement
 			resHidPhase = wResHide.phase
+			resHidInit = wResHide.isInitializingGeometry()
 		})
-		if !resHidHidden || resHidPl != "" || resHidPending != resizePl || resHidPhase != phaseIdle {
-			t.Fatalf("reentrant Hide in Resized leaked state: hidden=%v pl=%q pending=%q phase=%v",
-				resHidHidden, resHidPl, resHidPending, resHidPhase)
+		if !resHidHidden || resHidPl != "" || resHidPending != resizePl || resHidPhase != phaseIdle || resHidInit {
+			t.Fatalf("reentrant Hide in Resized leaked state: hidden=%v pl=%q pending=%q phase=%v init=%v",
+				resHidHidden, resHidPl, resHidPending, resHidPhase, resHidInit)
 		}
 		onMain(t, func() {
 			blockResHide = false

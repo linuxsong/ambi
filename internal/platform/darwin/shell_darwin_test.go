@@ -1201,7 +1201,7 @@ func TestDarwinShareDeferredReleaseAndShutdown(t *testing.T) {
 		aCancelReent := &app{running: true}
 		winCObj := send(send(objc.ID(pickerCls), "alloc"), "init")
 		defer withPool(func() { send(winCObj, "release") })
-		winC := &window{app: aCancelReent, ready: true, view: 1, nsWindow: winCObj, phase: phaseInitializing, panel: &trayPanel{}, h: &darwinLifecycleStubHandler{}}
+		winC := &window{app: aCancelReent, ready: true, view: 1, nsWindow: winCObj, panel: &trayPanel{}, h: &darwinLifecycleStubHandler{}}
 		var reentDoneCalls int
 		cbImg := &reentrantCancelImage{
 			fakeImage: newFakeImage(),

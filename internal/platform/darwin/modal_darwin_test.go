@@ -608,7 +608,6 @@ func TestDarwinCloseDragLeaveSingleDuringReentrantExit(t *testing.T) {
 			nsWindow:      nsWin,
 			ready:         true,
 			hidden:        true,
-			phase:         phaseInitializing,
 			extDragActive: true,
 		}
 		testCloseHostHook = func(host objc.ID) {
@@ -669,7 +668,6 @@ func TestDetachedSheetVisibilityABAPermutations(t *testing.T) {
 				sheetHeld:   held,
 				ready:       true,
 				hidden:      false,
-				phase:       phaseInitializing,
 			}
 			w.occlusionArgs = [2]uintptr{uintptr(nsWin), uintptr(selOcclusionState)}
 			if nativeSheet {

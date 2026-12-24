@@ -54,8 +54,9 @@ type window struct {
 	normalWidth, normalHeight float64             // last normal user content size
 	restoreFrame              optionalRect        // valid iff Ambi-maximized; preserved across full screen/minimize/hide
 	beforeFullScreenFrame     optionalRect        // saved before entering native full screen; cleared on exit
-	phase                     darwinGeometryPhase // idle, applyingZoom, entering/in/exiting/restoringAfterExit full screen
-	applyingTarget            optionalRect        // expected target frame valid only during phaseApplyingZoom
+	phase                     darwinGeometryPhase  // persistent full-screen phase only
+	applyingTarget            optionalRect         // expected target frame valid while a programmatic zoom is in flight
+	firstShow                 darwinFirstShowScope // orthogonal scope for first-show Activate
 	liveResizeStart           optionalRect        // frame recorded on windowWillStartLiveResize while live-resizing
 	pendingAction             pendingWindowAction // initial show target, queued transition request, or pending Hide
 	reportedState             platform.WindowState
@@ -411,7 +412,7 @@ func (w *window) startLiveResize() {
 func (w *window) endLiveResize() {
 	start := w.liveResizeStart
 	w.liveResizeStart = optionalRect{}
-	if w.closed || w.panel != nil || w.phase != phaseIdle || !start.valid {
+	if w.closed || w.panel != nil || !w.isGeomIdle() || !start.valid {
 		return
 	}
 	curFrame := msgRect(w.nsWindow, sel("frame"))
@@ -439,11 +440,11 @@ func (w *window) handleResize() {
 	if !w.ready {
 		return
 	}
-	if w.phase == phaseApplyingZoom || w.phase == phaseRestoringAfterExit {
+	if w.isApplyingZoom() || w.phase == phaseRestoringAfterExit {
 		// Wait for the transition tail to finish before emitting Resize/State.
 		return
 	}
-	if w.panel == nil && w.phase == phaseIdle && !sendBool(w.nsWindow, "isMiniaturized") && width > 0 && height > 0 {
+	if w.panel == nil && w.isGeomIdle() && !sendBool(w.nsWindow, "isMiniaturized") && width > 0 && height > 0 {
 		curFrame := msgRect(w.nsWindow, sel("frame"))
 		switch {
 		case w.liveResizeStart.valid:
@@ -615,25 +616,23 @@ func (w *window) Activate() {
 	w.pendingHideNotify = false
 	wasHidden := w.hidden
 	firstShow := false
-	aborted := func() bool {
-		return w.closed || w.hidden || (firstShow && w.hasPlacement)
-	}
-	prevPhase := w.phase
+	var showToken uint64
 	if wasHidden {
 		firstShow = !w.hasPlacement
-		w.hidden = false
 		if firstShow {
-			if prevPhase == phaseIdle {
-				w.phase = phaseInitializing
-			}
-			keepPos := w.pendingPlacement == "" && w.parent == nil && !w.nativeSheet
-			w.applyRestorePlacementBeforeShow(w.pendingPlacement, keepPos)
-			if aborted() {
-				if firstShow && prevPhase == phaseIdle && w.phase == phaseInitializing {
-					w.phase = phaseIdle
-				}
-				return
-			}
+			showToken = w.firstShow.begin()
+			defer w.firstShow.end(showToken)
+		}
+		w.hidden = false
+	}
+	aborted := func() bool {
+		return w.closed || w.hidden || (firstShow && !w.firstShow.matches(showToken))
+	}
+	if firstShow {
+		keepPos := w.pendingPlacement == "" && w.parent == nil && !w.nativeSheet
+		w.applyRestorePlacementBeforeShow(w.pendingPlacement, keepPos)
+		if aborted() {
+			return
 		}
 	}
 	withPool(func() {
@@ -656,9 +655,6 @@ func (w *window) Activate() {
 			}
 		}
 	})
-	if firstShow && prevPhase == phaseIdle && w.phase == phaseInitializing {
-		w.phase = phaseIdle
-	}
 	if aborted() {
 		if w.hidden && !w.closed {
 			w.detachChildAttachmentsForHideOrTransition()
@@ -667,6 +663,9 @@ func (w *window) Activate() {
 			w.syncOcclusion()
 		}
 		return
+	}
+	if firstShow {
+		w.firstShow.end(showToken)
 	}
 	if wasHidden {
 		if firstShow {
@@ -767,9 +766,7 @@ func (w *window) finishHide() {
 	if w.pendingAction == pendingHide {
 		w.pendingAction = pendingNone
 	}
-	if w.phase == phaseInitializing {
-		w.phase = phaseIdle
-	}
+	w.firstShow.cancel()
 	w.hidden = true
 	w.pendingReveal = false
 	w.pendingHideNotify = false
@@ -900,7 +897,7 @@ func (w *window) postPendingFullScreenEnter() {
 		return
 	}
 	w.app.Post(func() {
-		if !w.live() || w.hidden || w.phase != phaseIdle || w.pendingAction != pendingEnterFullScreen {
+		if !w.live() || w.hidden || !w.isGeomIdle() || w.pendingAction != pendingEnterFullScreen {
 			if w.live() && !w.hidden && !w.isFullScreenTransition() {
 				w.reconcileNativeAttachment()
 				w.reconcileChildAttachments()
@@ -909,7 +906,7 @@ func (w *window) postPendingFullScreenEnter() {
 		}
 		w.pendingAction = pendingNone
 		w.SetFullScreen(true)
-		if w.live() && !w.hidden && w.phase == phaseIdle && !w.isFullScreenTransition() {
+		if w.live() && !w.hidden && w.isGeomIdle() {
 			w.reconcileNativeAttachment()
 			w.reconcileChildAttachments()
 		}

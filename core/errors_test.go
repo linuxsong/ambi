@@ -9,6 +9,7 @@ import (
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/scene"
 )
 
 func TestAppOnErrorDispatchTimingAndStderr(t *testing.T) {
@@ -768,6 +769,14 @@ func TestR2PostTicketAndDeferralScopeModelA(t *testing.T) {
 					seen = append(seen, err.Error())
 				})
 
+				if path == "drainPost" {
+					app.post(func() {
+						app.recordAppError(errors.New("e1"))
+						app.recordAppError(errors.New("e2"))
+					})
+					// Reset wake counter after initial enqueue wake so we assert the unwind wake directly.
+					wakes = 0
+				}
 				var gotPanic any
 				func() {
 					defer func() { gotPanic = recover() }()
@@ -779,10 +788,7 @@ func TestR2PostTicketAndDeferralScopeModelA(t *testing.T) {
 							app.recordAppError(errors.New("e2"))
 						})
 					case "drainPost":
-						app.Batch(func() {
-							app.recordAppError(errors.New("e1"))
-							app.recordAppError(errors.New("e2"))
-						})
+						app.drainPost()
 					case "dispatchError":
 						app.recordAppError(errors.New("e1"))
 					}
@@ -790,7 +796,7 @@ func TestR2PostTicketAndDeferralScopeModelA(t *testing.T) {
 				if gotPanic != "onerr-boom" {
 					t.Fatalf("panic = %v, want onerr-boom", gotPanic)
 				}
-				if wakes < 1 || !app.postScheduled || app.inOnError || app.panicUnwindDepth != 0 {
+				if wakes != 1 || !app.postScheduled || app.inOnError || app.panicUnwindDepth != 0 {
 					t.Fatalf("after panic: wakes=%d postScheduled=%v inOnError=%v depth=%d", wakes, app.postScheduled, app.inOnError, app.panicUnwindDepth)
 				}
 				app.drainPost()
@@ -918,7 +924,7 @@ func TestR2PostTicketAndDeferralScopeModelA(t *testing.T) {
 			t.Fatalf("trampoline tail: tailRan=%d postScheduled=%v", tailRan, app.postScheduled)
 		}
 
-		// 6b: unbounded tail re-enqueue caps at maxEffectFlushDepth and records terminal error.
+		// 6b: unbounded tail re-enqueue caps at maxEffectFlushDepth, clears all queues, and self-recovers.
 		appCap := NewApp()
 		defer appCap.closeApp()
 		var buf bytes.Buffer
@@ -932,6 +938,16 @@ func TestR2PostTicketAndDeferralScopeModelA(t *testing.T) {
 		appCap.post(func() { appCap.recordAppError(errors.New("seed")) })
 		if capCount != maxEffectFlushDepth || !strings.Contains(buf.String(), "effect flush depth exceeded") {
 			t.Fatalf("trampoline cap: capCount=%d stderr=%q", capCount, buf.String())
+		}
+		if len(appCap.postQueue) != 0 || len(appCap.pendingEffects) != 0 || len(appCap.pendingSel) != 0 || appCap.postScheduled {
+			t.Fatalf("trampoline cap left residual queues/ticket: post=%d eff=%d sel=%d sched=%v",
+				len(appCap.postQueue), len(appCap.pendingEffects), len(appCap.pendingSel), appCap.postScheduled)
+		}
+		appCap.OnError(nil)
+		recovered := false
+		appCap.post(func() { recovered = true })
+		if !recovered {
+			t.Fatal("appCap failed to self-recover after trampoline cap")
 		}
 
 		// 6c: clearing postHook to nil mid-trampoline marks postScheduled=true.
@@ -962,6 +978,9 @@ func TestR2PostTicketAndDeferralScopeModelA(t *testing.T) {
 		if p != "hook-boom" || app.inPostHook || app.postScheduled || app.panicUnwindDepth != 0 {
 			t.Fatalf("normal postHook panic: p=%v inPost=%v sched=%v depth=%d", p, app.inPostHook, app.postScheduled, app.panicUnwindDepth)
 		}
+		// Unwind path isolates ordinary postHook panics so the original panic propagates intact.
+		var unwindBuf bytes.Buffer
+		app.stderrOut = &unwindBuf
 		func() {
 			defer func() { p = recover() }()
 			app.Batch(func() {
@@ -969,9 +988,39 @@ func TestR2PostTicketAndDeferralScopeModelA(t *testing.T) {
 				panic("outer-orig")
 			})
 		}()
+		if p != "outer-orig" {
+			t.Fatalf("unwind postHook panic overwrote original: got=%v want=outer-orig", p)
+		}
 		if app.inPostHook || app.postScheduled || app.panicUnwindDepth != 0 {
 			t.Fatalf("unwind postHook panic: inPost=%v sched=%v depth=%d", app.inPostHook, app.postScheduled, app.panicUnwindDepth)
 		}
+		foundHookErr := false
+		for _, entry := range app.errLedger.entries {
+			if strings.Contains(entry.Error(), "postHook panic during unwind") {
+				foundHookErr = true
+			}
+		}
+		if !foundHookErr || !strings.Contains(unwindBuf.String(), "postHook panic during unwind") {
+			t.Fatalf("missing unwind postHook panic diagnostic: ledger=%v stderr=%q", app.errLedger.entries, unwindBuf.String())
+		}
+
+		// Unwind path still propagates uncatchable panics (e.g. lifecyclePhaseError) with zero leaked flags.
+		uncatchable := lifecyclePhaseError{op: "test", phase: "unwind"}
+		app.postHook = func() { panic(uncatchable) }
+		func() {
+			defer func() { p = recover() }()
+			app.Batch(func() {
+				app.post(func() {})
+				panic("outer-shadowed-by-uncatchable")
+			})
+		}()
+		if p != uncatchable {
+			t.Fatalf("uncatchable postHook panic = %T (%v), want %+v", p, p, uncatchable)
+		}
+		if app.inPostHook || app.postScheduled || app.panicUnwindDepth != 0 {
+			t.Fatalf("uncatchable unwind postHook panic leaked flags: inPost=%v sched=%v depth=%d", app.inPostHook, app.postScheduled, app.panicUnwindDepth)
+		}
+
 		ran := false
 		app.postHook = func() { app.drainPost() }
 		app.post(func() { ran = true })
@@ -1026,7 +1075,8 @@ func TestR2PostTicketAndDeferralScopeModelA(t *testing.T) {
 		app.drainPost()
 	})
 
-	// 10. Standalone runPaintPhase and textLeaf Measure/Baselines exit app.phase cleanly via exitDeferralScope.
+	// 10. Standalone runPaintPhase and textLeaf Measure/Baselines exit app.phase via exitDeferralScope
+	// at batchDepth==0 on both normal and panic exits.
 	t.Run("paint_and_text_leaf_exit_deferral_scope", func(t *testing.T) {
 		t.Parallel()
 		hc := newOracleHeadless(t, corebridge.HeadlessConfig{Root: Text("measure-me")})
@@ -1036,19 +1086,80 @@ func TestR2PostTicketAndDeferralScopeModelA(t *testing.T) {
 			t.Fatal("missing text leaf")
 		}
 		leaf := txt.cold.text.leaf
-		hc.app.OnError(func(error) {})
-		hc.app.Batch(func() {
-			hc.app.recordAppError(errors.New("paint-exit-err"))
+		var seen []string
+		hc.app.OnError(func(err error) { seen = append(seen, err.Error()) })
+		wakes := 0
+		hc.app.postHook = func() { wakes++ }
+
+		// 10a: runPaintPhase normal exit flushes OnError recorded inside beforePaintNode.
+		hc.win.pipeline.tree.beforePaintNode = func(*scene.Scene, *RenderNode) {
+			hc.app.recordAppError(errors.New("paint-normal-err"))
+			if len(seen) != 0 {
+				t.Errorf("OnError fired inside phasePaint: %v", seen)
+			}
+		}
+		hc.win.pipeline.render.visualStale = true
+		hc.win.pipeline.runPaintPhase(txt, hc.app.Theme(), 200, 100, 1)
+		if hc.app.phase != phaseIdle || len(seen) != 1 || seen[0] != "paint-normal-err" {
+			t.Fatalf("paint normal exit: phase=%v seen=%v", hc.app.phase, seen)
+		}
+
+		// 10b: runPaintPhase panic exit wakes async host without synchronous OnError flush.
+		wakes = 0
+		hc.win.pipeline.tree.beforePaintNode = func(*scene.Scene, *RenderNode) {
+			hc.app.recordAppError(errors.New("paint-panic-err"))
+			panic("paint-exit-boom")
+		}
+		hc.win.pipeline.render.visualStale = true
+		var p any
+		func() {
+			defer func() { p = recover() }()
 			hc.win.pipeline.runPaintPhase(txt, hc.app.Theme(), 200, 100, 1)
-		})
+		}()
+		if p != "paint-exit-boom" || hc.app.phase != phaseIdle || len(seen) != 1 || wakes != 1 || !hc.app.postScheduled {
+			t.Fatalf("paint panic exit: p=%v phase=%v seen=%v wakes=%d sched=%v", p, hc.app.phase, seen, wakes, hc.app.postScheduled)
+		}
+		hc.win.pipeline.tree.beforePaintNode = nil
 		hc.app.drainPost()
-		if hc.app.phase != phaseIdle {
-			t.Fatalf("phase after runPaintPhase = %v, want idle", hc.app.phase)
+		if len(seen) != 2 || seen[1] != "paint-panic-err" {
+			t.Fatalf("paint panic deferred error not drained: seen=%v", seen)
+		}
+
+		// 10c: textLeaf.Measure normal exit flushes OnError recorded inside leafMeasureHook.
+		hc.win.pipeline.tree.leafMeasureHook = func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+			hc.app.recordAppError(errors.New("measure-normal-err"))
+			if len(seen) != 2 {
+				t.Errorf("OnError fired inside phaseMeasure: %v", seen)
+			}
+			return layout.Size[float32]{Width: 10, Height: 10}, true
 		}
 		_ = leaf.Measure(txt.layoutSizeOrZero(), txt.availAnyOrZero())
+		if hc.app.phase != phaseIdle || len(seen) != 3 || seen[2] != "measure-normal-err" {
+			t.Fatalf("measure normal exit: phase=%v seen=%v", hc.app.phase, seen)
+		}
+
+		// 10d: textLeaf.Measure panic exit wakes async host without synchronous OnError flush.
+		wakes = 0
+		hc.win.pipeline.tree.leafMeasureHook = func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+			hc.app.recordAppError(errors.New("measure-panic-err"))
+			panic("measure-exit-boom")
+		}
+		func() {
+			defer func() { p = recover() }()
+			_ = leaf.Measure(txt.layoutSizeOrZero(), txt.availAnyOrZero())
+		}()
+		if hc.app.phase != phaseIdle || len(seen) != 3 || wakes != 1 || !hc.app.postScheduled {
+			t.Fatalf("measure panic exit: p=%v phase=%v seen=%v wakes=%d sched=%v", p, hc.app.phase, seen, wakes, hc.app.postScheduled)
+		}
+		hc.win.pipeline.tree.leafMeasureHook = nil
+		hc.app.drainPost()
+		if len(seen) != 4 || seen[3] != "measure-panic-err" {
+			t.Fatalf("measure panic deferred error not drained: seen=%v", seen)
+		}
+
 		_ = leaf.Baselines(txt.layoutSizeOrZero())
 		if hc.app.phase != phaseIdle {
-			t.Fatalf("phase after textLeaf Measure/Baselines = %v, want idle", hc.app.phase)
+			t.Fatalf("phase after textLeaf Baselines = %v, want idle", hc.app.phase)
 		}
 	})
 }

@@ -182,6 +182,9 @@ func NewRef() *Ref {
 }
 
 // NodeID returns the currently bound NodeID, or 0 if r is nil or unbound.
+// NodeID is a non-reactive external projection intended for event handlers,
+// effects, and imperative queries; do not branch Build or ErrorBoundary fallback
+// structure on it.
 func (r *Ref) NodeID() NodeID {
 	if r == nil {
 		return 0

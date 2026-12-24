@@ -571,7 +571,20 @@ func (a *App) schedulePost(unwinding bool) {
 	}
 	if unwinding {
 		a.panicUnwindDepth++
-		defer func() { a.panicUnwindDepth-- }()
+		defer func() {
+			r := recover()
+			a.panicUnwindDepth--
+			if r != nil {
+				if isUncatchablePanic(r) {
+					panic(r)
+				}
+				hookErr := fmt.Errorf("core: postHook panic during unwind: %v", r)
+				a.errLedger.record(hookErr)
+				if !a.hasHeadlessWindow() {
+					_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", hookErr)
+				}
+			}
+		}()
 		a.invokePostHook()
 		return
 	}
@@ -585,7 +598,10 @@ func (a *App) schedulePost(unwinding bool) {
 			return
 		}
 	}
-	// Guard against synchronous postHook tail (e.g. OnError) re-enqueuing post work unboundedly.
+	// Clear runaway microtask queues after trampoline cap so follow-up work can self-recover.
+	a.clearPendingEffectsAndSelectors()
+	clear(a.postQueue)
+	a.postQueue = a.postQueue[:0]
 	termErr := fmt.Errorf("core: effect flush depth exceeded %d", maxEffectFlushDepth)
 	a.errLedger.record(termErr)
 	if !a.hasHeadlessWindow() {
@@ -689,22 +705,26 @@ func (a *App) runEffectBatch(batch []*effectNode, cx *Cx) {
 	completed = true
 }
 
+func (a *App) clearPendingEffectsAndSelectors() {
+	for _, eff := range a.pendingEffects {
+		eff.queued = false
+	}
+	clear(a.pendingEffects)
+	a.pendingEffects = a.pendingEffects[:0]
+	markSeen := make(map[subscriber]struct{})
+	for _, sel := range a.pendingSel {
+		sel.queued = false
+		sel.markSubsCheckOnly(markSeen)
+	}
+	clear(a.pendingSel)
+	a.pendingSel = a.pendingSel[:0]
+}
+
 func (a *App) drainPendingEffects() {
 	depth := 0
 	for len(a.pendingEffects) > 0 || len(a.pendingSel) > 0 {
 		if depth >= maxEffectFlushDepth {
-			for _, eff := range a.pendingEffects {
-				eff.queued = false
-			}
-			clear(a.pendingEffects)
-			a.pendingEffects = a.pendingEffects[:0]
-			markSeen := make(map[subscriber]struct{})
-			for _, sel := range a.pendingSel {
-				sel.queued = false
-				sel.markSubsCheckOnly(markSeen)
-			}
-			clear(a.pendingSel)
-			a.pendingSel = a.pendingSel[:0]
+			a.clearPendingEffectsAndSelectors()
 			// Clear runaway queues before dispatching OnError so a panicking handler cannot wedge queued flags.
 			a.recordAppError(fmt.Errorf("core: effect flush depth exceeded %d", maxEffectFlushDepth))
 			break

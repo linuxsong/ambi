@@ -60,6 +60,11 @@ func TestGeneratedFilesInSyncAndDeterministic(t *testing.T) {
 	if staticImportRE.MatchString(jsText) {
 		t.Fatal("webgl2_shaders_gen.mjs must have zero static external imports")
 	}
+	for _, escaped := range []string{`\u003c`, `\u003e`, `\u0026`} {
+		if strings.Contains(jsText, escaped) {
+			t.Fatalf("webgl2_shaders_gen.mjs must not HTML-escape %s", escaped)
+		}
+	}
 
 	if len(first.programs) != 7 {
 		t.Fatalf("got %d programs, want 7", len(first.programs))

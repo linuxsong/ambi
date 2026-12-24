@@ -341,14 +341,16 @@ func recordLayoutEdge(lhs, rhs ast.Expr, bgls map[string]bglSpec, pls, fieldToPL
 
 func parseBGLComposite(varName string, cl *ast.CompositeLit) (bglSpec, error) {
 	spec := bglSpec{varName: varName}
+	hasCount := false
+	entryCount := 0
 	for _, elt := range cl.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
 		if !ok {
-			continue
+			return bglSpec{}, fmt.Errorf("bind group layout %s contains non-keyed field", varName)
 		}
 		key, ok := kv.Key.(*ast.Ident)
 		if !ok {
-			continue
+			return bglSpec{}, fmt.Errorf("bind group layout %s contains invalid field key", varName)
 		}
 		switch key.Name {
 		case "Label":
@@ -357,13 +359,27 @@ func parseBGLComposite(varName string, cl *ast.CompositeLit) (bglSpec, error) {
 				return bglSpec{}, err
 			}
 			spec.label = val
+		case "EntryCount":
+			v, err := parseIntLit(kv.Value)
+			if err != nil {
+				return bglSpec{}, err
+			}
+			hasCount, entryCount = true, v
 		case "Entries":
 			entries, err := parseBGLEntries(kv.Value)
 			if err != nil {
 				return bglSpec{}, err
 			}
 			spec.entries = entries
+		default:
+			return bglSpec{}, fmt.Errorf("unknown bind group layout field %s in %s", key.Name, varName)
 		}
+	}
+	if !hasCount {
+		return bglSpec{}, fmt.Errorf("bind group layout %s missing EntryCount", varName)
+	}
+	if entryCount != len(spec.entries) {
+		return bglSpec{}, fmt.Errorf("bind group layout %s EntryCount=%d != len(Entries)=%d", varName, entryCount, len(spec.entries))
 	}
 	return spec, nil
 }
@@ -377,7 +393,7 @@ func parseBGLEntries(e ast.Expr) ([]bglEntrySpec, error) {
 	for _, elt := range cl.Elts {
 		entryCL, ok := elt.(*ast.CompositeLit)
 		if !ok {
-			continue
+			return nil, errors.New("bind group layout entry is not a composite literal")
 		}
 		es, err := parseSingleBGLEntry(entryCL)
 		if err != nil {
@@ -393,51 +409,86 @@ func parseSingleBGLEntry(cl *ast.CompositeLit) (bglEntrySpec, error) {
 	for _, elt := range cl.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
 		if !ok {
-			continue
+			return bglEntrySpec{}, errors.New("bind group layout entry contains non-keyed field")
 		}
 		key, ok := kv.Key.(*ast.Ident)
 		if !ok {
-			continue
+			return bglEntrySpec{}, errors.New("bind group layout entry contains invalid field key")
 		}
-		switch key.Name {
-		case "Binding":
-			v, err := parseIntLit(kv.Value)
-			if err != nil {
-				return bglEntrySpec{}, err
-			}
-			es.binding = v
-		case "Visibility":
-			es.visibility = selectorName(kv.Value)
-		case "Buffer":
-			if selectorName(kv.Value) == "BufferBindingUniform" {
-				es.isUniformBuf = true
-			}
-		case "TextureSample":
-			switch selectorName(kv.Value) {
-			case "TextureSampleUnfilterableFloat":
-				es.textureSample = "unfilterable-float"
-			case "TextureSampleFloat":
-				es.textureSample = "float"
-			}
-		case "Sampler":
-			if selectorName(kv.Value) != "" {
-				es.isSampler = true
-			}
+		if err := applyBGLEntryField(&es, key.Name, kv.Value); err != nil {
+			return bglEntrySpec{}, err
 		}
+	}
+	kinds := 0
+	if es.isUniformBuf {
+		kinds++
+	}
+	if es.textureSample != "" {
+		kinds++
+	}
+	if es.isSampler {
+		kinds++
+	}
+	if kinds != 1 {
+		return bglEntrySpec{}, fmt.Errorf("bind group layout entry binding=%d must specify exactly 1 resource kind, got %d", es.binding, kinds)
 	}
 	return es, nil
 }
 
+func applyBGLEntryField(es *bglEntrySpec, name string, val ast.Expr) error {
+	switch name {
+	case "Binding":
+		v, err := parseIntLit(val)
+		if err != nil {
+			return err
+		}
+		es.binding = v
+	case "Visibility":
+		es.visibility = selectorName(val)
+	case "Buffer":
+		switch sel := selectorName(val); sel {
+		case "BufferBindingUniform":
+			es.isUniformBuf = true
+		case "BufferBindingUndefined":
+		default:
+			return fmt.Errorf("unsupported Buffer binding enum %q", sel)
+		}
+	case "TextureSample":
+		switch sel := selectorName(val); sel {
+		case "TextureSampleUnfilterableFloat":
+			es.textureSample = "unfilterable-float"
+		case "TextureSampleFloat":
+			es.textureSample = "float"
+		case "TextureSampleUndefined":
+		default:
+			return fmt.Errorf("unsupported TextureSample enum %q", sel)
+		}
+	case "Sampler":
+		switch sel := selectorName(val); sel {
+		case "SamplerBindingFiltering", "SamplerBindingNonFiltering", "SamplerBindingComparison":
+			es.isSampler = true
+		case "SamplerBindingUndefined":
+		default:
+			return fmt.Errorf("unsupported Sampler binding enum %q", sel)
+		}
+	default:
+		return fmt.Errorf("unknown bind group layout entry field %s", name)
+	}
+	return nil
+}
+
 func parsePLComposite(varName string, cl *ast.CompositeLit, bgls map[string]bglSpec) (pipelineLayoutSpec, error) {
 	spec := pipelineLayoutSpec{varName: varName}
+	hasCount := false
+	layoutCount := 0
 	for _, elt := range cl.Elts {
 		kv, ok := elt.(*ast.KeyValueExpr)
 		if !ok {
-			continue
+			return pipelineLayoutSpec{}, fmt.Errorf("pipeline layout %s contains non-keyed field", varName)
 		}
 		key, ok := kv.Key.(*ast.Ident)
 		if !ok {
-			continue
+			return pipelineLayoutSpec{}, fmt.Errorf("pipeline layout %s contains invalid field key", varName)
 		}
 		switch key.Name {
 		case "Label":
@@ -446,6 +497,12 @@ func parsePLComposite(varName string, cl *ast.CompositeLit, bgls map[string]bglS
 				return pipelineLayoutSpec{}, err
 			}
 			spec.label = val
+		case "BindGroupLayoutCount":
+			v, err := parseIntLit(kv.Value)
+			if err != nil {
+				return pipelineLayoutSpec{}, err
+			}
+			hasCount, layoutCount = true, v
 		case "BindGroupLayouts":
 			arr, ok := kv.Value.(*ast.CompositeLit)
 			if !ok {
@@ -462,7 +519,15 @@ func parsePLComposite(varName string, cl *ast.CompositeLit, bgls map[string]bglS
 				}
 				spec.groups = append(spec.groups, bgl)
 			}
+		default:
+			return pipelineLayoutSpec{}, fmt.Errorf("unknown pipeline layout field %s in %s", key.Name, varName)
 		}
+	}
+	if !hasCount {
+		return pipelineLayoutSpec{}, fmt.Errorf("pipeline layout %s missing BindGroupLayoutCount", varName)
+	}
+	if layoutCount != len(spec.groups) {
+		return pipelineLayoutSpec{}, fmt.Errorf("pipeline layout %s BindGroupLayoutCount=%d != len(BindGroupLayouts)=%d", varName, layoutCount, len(spec.groups))
 	}
 	return spec, nil
 }

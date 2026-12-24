@@ -236,33 +236,63 @@ func (tc *typeChecker) registerDecls() error {
 }
 
 func (tc *typeChecker) checkConsts() error {
+	visiting := make(map[string]bool, len(tc.cm.mod.consts))
 	for _, c := range tc.cm.mod.consts {
-		valType, err := tc.checkExpr(c.value, nil)
+		if err := tc.checkSingleConst(c, visiting); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (tc *typeChecker) checkSingleConst(c *constDecl, visiting map[string]bool) error {
+	if tc.cm.constTypes[c] != nil {
+		return nil
+	}
+	if visiting[c.name] {
+		return newWGSLError(c.pos, "cyclic const dependency involving %q", c.name)
+	}
+	visiting[c.name] = true
+	var depErr error
+	walkExpr(c.value, func(e expr) bool {
+		if depErr != nil {
+			return false
+		}
+		if id, ok := e.(*identExpr); ok {
+			if dep, exists := tc.cm.consts[id.name]; exists {
+				depErr = tc.checkSingleConst(dep, visiting)
+			}
+		}
+		return depErr == nil
+	})
+	delete(visiting, c.name)
+	if depErr != nil {
+		return depErr
+	}
+	valType, err := tc.checkExpr(c.value, nil)
+	if err != nil {
+		return err
+	}
+	var declType *wgslType
+	if c.typ != nil {
+		declType, err = tc.resolveType(c.typ)
 		if err != nil {
 			return err
 		}
-		var declType *wgslType
-		if c.typ != nil {
-			declType, err = tc.resolveType(c.typ)
-			if err != nil {
-				return err
-			}
-			if err := tc.coerceExpr(c.value, declType); err != nil {
-				return err
-			}
-		} else {
-			declType = concretizeDefault(valType)
-			tc.concretizeExprDefault(c.value, declType)
+		if err := tc.coerceExpr(c.value, declType); err != nil {
+			return err
 		}
-		if !declType.isConcreteScalar() {
-			return newWGSLError(c.pos, "const %q must have concrete scalar type, got %s", c.name, declType)
-		}
-		tc.cm.constTypes[c] = declType
-		if declType.kind == tyI32 || declType.kind == tyU32 {
-			v, ok := tc.evalConstInt(c.value)
-			if ok {
-				tc.cm.constInts[c.name] = v
-			}
+	} else {
+		declType = concretizeDefault(valType)
+		tc.concretizeExprDefault(c.value, declType)
+	}
+	if !declType.isConcreteScalar() {
+		return newWGSLError(c.pos, "const %q must have concrete scalar type, got %s", c.name, declType)
+	}
+	tc.cm.constTypes[c] = declType
+	if declType.kind == tyI32 || declType.kind == tyU32 {
+		if v, ok := tc.evalConstInt(c.value); ok {
+			tc.cm.constInts[c.name] = v
 		}
 	}
 	return nil
@@ -318,6 +348,9 @@ func (tc *typeChecker) registerFuncSigs() error {
 			if err != nil {
 				return err
 			}
+			if containsHandleType(t) {
+				return newWGSLError(p.pos, "handle type %s is not supported as a function parameter", t)
+			}
 			ptypes[i] = t
 			pmap[p.name] = t
 		}
@@ -331,9 +364,25 @@ func (tc *typeChecker) registerFuncSigs() error {
 		if err != nil {
 			return err
 		}
+		if containsHandleType(rt) {
+			return newWGSLError(fn.retType.pos, "handle type %s is not supported as a function return type", rt)
+		}
 		tc.cm.funcRet[fn] = rt
 	}
 	return nil
+}
+
+func containsHandleType(t *wgslType) bool {
+	if t == nil {
+		return false
+	}
+	if t.kind == tyTexture2D || t.kind == tySampler {
+		return true
+	}
+	if t.kind == tyArray {
+		return containsHandleType(t.elem)
+	}
+	return false
 }
 
 func (tc *typeChecker) checkFuncBody(fn *funcDecl) error {
@@ -445,8 +494,14 @@ func (tc *typeChecker) checkAssignStmt(st *assignStmt) error {
 		return tc.coerceExpr(st.rhs, lhsType)
 	}
 	rhsType := tc.cm.exprTypes[st.rhs]
-	_, err = tc.checkArithmeticBinary(st.pos, st.op[:1], st.lhs, st.rhs, lhsType, rhsType)
-	return err
+	res, err := tc.checkArithmeticBinary(st.pos, st.op[:1], st.lhs, st.rhs, lhsType, rhsType)
+	if err != nil {
+		return err
+	}
+	if !res.equals(lhsType) {
+		return newWGSLError(st.pos, "compound assignment %s cannot assign %s to %s", st.op, res, lhsType)
+	}
+	return nil
 }
 
 func (tc *typeChecker) checkIfStmt(st *ifStmt) error {
@@ -1053,8 +1108,10 @@ func (tc *typeChecker) checkBuiltinCall(e *callExpr) (*wgslType, error) {
 		return tc.checkSameTwoArgs(e)
 	case "clamp":
 		return tc.checkClamp(e)
-	case "abs", "exp", "sqrt", "floor", "sign":
-		return tc.checkUnaryMathBuiltin(e)
+	case "exp", "sqrt", "floor":
+		return tc.checkFloatUnaryBuiltin(e)
+	case "abs", "sign":
+		return tc.checkSignedUnaryBuiltin(e)
 	case "length":
 		return tc.checkLength(e)
 	case "dot":
@@ -1125,7 +1182,28 @@ func (tc *typeChecker) checkClamp(e *callExpr) (*wgslType, error) {
 	return target, nil
 }
 
-func (tc *typeChecker) checkUnaryMathBuiltin(e *callExpr) (*wgslType, error) {
+func (tc *typeChecker) checkFloatUnaryBuiltin(e *callExpr) (*wgslType, error) {
+	if len(e.args) != 1 {
+		return nil, newWGSLError(e.pos, "%s expects 1 argument", e.name)
+	}
+	a, err := tc.checkExpr(e.args[0], typeF32)
+	if err != nil {
+		return nil, err
+	}
+	scalarFloat := a.isScalarFloat() || a.kind == tyAbstractInt
+	vecFloat := a.kind == tyVec && (a.elem.isScalarFloat() || a.elem.kind == tyAbstractInt)
+	if !scalarFloat && !vecFloat {
+		return nil, newWGSLError(e.pos, "%s expects float scalar or vector, got %s", e.name, a)
+	}
+	target := typeF32
+	if vecFloat {
+		target = vecType(a.vecLen, typeF32)
+	}
+	tc.concretizeExprDefault(e.args[0], target)
+	return target, nil
+}
+
+func (tc *typeChecker) checkSignedUnaryBuiltin(e *callExpr) (*wgslType, error) {
 	if len(e.args) != 1 {
 		return nil, newWGSLError(e.pos, "%s expects 1 argument", e.name)
 	}
@@ -1133,12 +1211,14 @@ func (tc *typeChecker) checkUnaryMathBuiltin(e *callExpr) (*wgslType, error) {
 	if err != nil {
 		return nil, err
 	}
-	if a.isScalarNumeric() || (a.kind == tyVec && a.elem.isScalarNumeric()) {
-		target := concretizeDefault(a)
-		tc.concretizeExprDefault(e.args[0], target)
-		return target, nil
+	scalarOK := a.isScalarFloat() || a.kind == tyI32 || a.kind == tyAbstractInt
+	vecOK := a.kind == tyVec && (a.elem.isScalarFloat() || a.elem.kind == tyI32 || a.elem.kind == tyAbstractInt)
+	if !scalarOK && !vecOK {
+		return nil, newWGSLError(e.pos, "%s unsupported for %s in GLSL ES 3.00", e.name, a)
 	}
-	return nil, newWGSLError(e.pos, "%s unsupported for %s", e.name, a)
+	target := concretizeDefault(a)
+	tc.concretizeExprDefault(e.args[0], target)
+	return target, nil
 }
 
 func (tc *typeChecker) checkLength(e *callExpr) (*wgslType, error) {
@@ -1195,7 +1275,7 @@ func (tc *typeChecker) checkMix(e *callExpr) (*wgslType, error) {
 	if len(e.args) != 3 {
 		return nil, newWGSLError(e.pos, "mix expects 3 arguments")
 	}
-	a, err := tc.checkExpr(e.args[0], nil)
+	a, err := tc.checkExpr(e.args[0], typeF32)
 	if err != nil {
 		return nil, err
 	}
@@ -1211,10 +1291,28 @@ func (tc *typeChecker) checkMix(e *callExpr) (*wgslType, error) {
 	if res == nil {
 		return nil, newWGSLError(e.pos, "mix operands incompatible: %s and %s", a, b)
 	}
-	if !t.isScalarFloat() && !t.equals(res) {
-		return nil, newWGSLError(e.pos, "mix factor incompatible with %s: %s", res, t)
+	isFloatScalar := res.isScalarFloat() || res.kind == tyAbstractInt
+	isFloatVec := res.kind == tyVec && (res.elem.isScalarFloat() || res.elem.kind == tyAbstractInt)
+	if !isFloatScalar && !isFloatVec {
+		return nil, newWGSLError(e.pos, "mix expects float scalar or vector operands, got %s", res)
 	}
-	return concretizeDefault(res), nil
+	target := typeF32
+	if isFloatVec {
+		target = vecType(res.vecLen, typeF32)
+	}
+	factorScalar := t.isScalarFloat() || t.kind == tyAbstractInt
+	factorVec := t.equals(target) || (isFloatVec && t.kind == tyVec && t.vecLen == target.vecLen && t.elem.isAbstract())
+	if !factorScalar && !factorVec {
+		return nil, newWGSLError(e.pos, "mix factor incompatible with %s: %s", target, t)
+	}
+	tc.concretizeExprDefault(e.args[0], target)
+	tc.concretizeExprDefault(e.args[1], target)
+	if factorScalar {
+		tc.concretizeExprDefault(e.args[2], typeF32)
+	} else {
+		tc.concretizeExprDefault(e.args[2], target)
+	}
+	return target, nil
 }
 
 func (tc *typeChecker) checkBoolReduce(e *callExpr) (*wgslType, error) {

@@ -13,8 +13,8 @@ type stageReach struct {
 	structs []*structDecl
 	consts  []*constDecl
 	globals map[string]bool
-	// samplersUsed lists texture globals sampled with a sampler via textureSampleLevel.
-	samplersUsed map[string]bool
+	// texSamplers maps each textureSampleLevel texture global to its sampler global.
+	texSamplers map[string]string
 }
 
 type ioFieldAttr struct {
@@ -117,8 +117,10 @@ func (e *taintEnv) mergeFrom(other *taintEnv) {
 }
 
 type taintFlowResult struct {
-	mayReturn bool
-	mayBreak  bool
+	mayReturn     bool
+	mayBreak      bool
+	taintedReturn bool
+	taintedBreak  bool
 }
 
 type taintAnalyzer struct {
@@ -172,6 +174,11 @@ func (ta *taintAnalyzer) walkBlock(blk *blockStmt, env *taintEnv) taintFlowResul
 		sf := ta.walkStmt(s, env)
 		flow.mayReturn = flow.mayReturn || sf.mayReturn
 		flow.mayBreak = flow.mayBreak || sf.mayBreak
+		flow.taintedReturn = flow.taintedReturn || sf.taintedReturn
+		flow.taintedBreak = flow.taintedBreak || sf.taintedBreak
+		if sf.taintedReturn || sf.taintedBreak {
+			env.ctrlTaint = true
+		}
 	}
 	return flow
 }
@@ -188,9 +195,9 @@ func (ta *taintAnalyzer) walkStmt(s stmt, env *taintEnv) taintFlowResult {
 		return ta.walkForStmt(st, env)
 	case *returnStmt:
 		ta.walkReturnStmt(st, env)
-		return taintFlowResult{mayReturn: true}
+		return taintFlowResult{mayReturn: true, taintedReturn: env.ctrlTaint}
 	case *breakStmt:
-		return taintFlowResult{mayBreak: true}
+		return taintFlowResult{mayBreak: true, taintedBreak: env.ctrlTaint}
 	}
 	return taintFlowResult{}
 }
@@ -262,15 +269,16 @@ func (ta *taintAnalyzer) walkIfStmt(st *ifStmt, env *taintEnv) taintFlowResult {
 
 	env.mergeFrom(thenEnv)
 	env.mergeFrom(elsEnv)
-	// Restore prior control taint unless a tainted branch can early-return or break,
-	// in which case subsequent statements are control-dependent on cond.
-	env.ctrlTaint = savedCtrl
-	if condTainted && (thenFlow.mayReturn || thenFlow.mayBreak || elsFlow.mayReturn || elsFlow.mayBreak) {
-		env.ctrlTaint = true
-	}
+	taintedRet := thenFlow.taintedReturn || elsFlow.taintedReturn
+	taintedBrk := thenFlow.taintedBreak || elsFlow.taintedBreak
+	// Propagate tainted early exits monotonically so outer clean branches
+	// cannot clear control dependence established inside nested control flow.
+	env.ctrlTaint = savedCtrl || taintedRet || taintedBrk
 	return taintFlowResult{
-		mayReturn: thenFlow.mayReturn || elsFlow.mayReturn,
-		mayBreak:  thenFlow.mayBreak || elsFlow.mayBreak,
+		mayReturn:     thenFlow.mayReturn || elsFlow.mayReturn,
+		mayBreak:      thenFlow.mayBreak || elsFlow.mayBreak,
+		taintedReturn: taintedRet,
+		taintedBreak:  taintedBrk,
 	}
 }
 
@@ -278,35 +286,52 @@ func (ta *taintAnalyzer) walkForStmt(st *forStmt, env *taintEnv) taintFlowResult
 	if st.init != nil {
 		ta.walkStmt(st.init, env)
 	}
-	savedCtrl := env.ctrlTaint
+	iterCtrl := env.ctrlTaint
+	exitCtrl := env.ctrlTaint
 	var total taintFlowResult
-	for range 8 {
+	for {
 		before := env.clone()
+		prevIterCtrl := iterCtrl
+		env.ctrlTaint = iterCtrl
 		condTainted := st.cond != nil && ta.evalExprTaint(st.cond, env).any()
 		if condTainted {
+			iterCtrl = true
+			exitCtrl = true
 			env.ctrlTaint = true
 		}
 		bf := ta.walkBlock(st.body, env)
 		total.mayReturn = total.mayReturn || bf.mayReturn
+		if bf.taintedReturn {
+			iterCtrl = true
+			exitCtrl = true
+			total.taintedReturn = true
+		}
+		if bf.taintedBreak {
+			// Iteration count depends on taint, so loop-carried updates before
+			// break and post-loop statements are both control-dependent.
+			iterCtrl = true
+			exitCtrl = true
+		}
 		if st.post != nil {
+			env.ctrlTaint = iterCtrl
 			ta.walkStmt(st.post, env)
 		}
-		if condTainted && (bf.mayReturn || bf.mayBreak) {
-			savedCtrl = true
-		}
-		env.ctrlTaint = savedCtrl
-		if !envChanged(before, env) {
+		env.ctrlTaint = exitCtrl
+		if prevIterCtrl == iterCtrl && !envChanged(before, env) {
 			break
 		}
 	}
-	return taintFlowResult{mayReturn: total.mayReturn}
+	return taintFlowResult{
+		mayReturn:     total.mayReturn,
+		taintedReturn: total.taintedReturn,
+	}
 }
 
 func envChanged(before, after *taintEnv) bool {
 	if before.ctrlTaint != after.ctrlTaint || before.retTaint.whole != after.retTaint.whole {
 		return true
 	}
-	if len(before.retTaint.fields) != len(after.retTaint.fields) {
+	if !maps.Equal(before.retTaint.fields, after.retTaint.fields) {
 		return true
 	}
 	if len(before.vars) != len(after.vars) {
@@ -314,7 +339,7 @@ func envChanged(before, after *taintEnv) bool {
 	}
 	for k, av := range after.vars {
 		bv := before.vars[k]
-		if bv.whole != av.whole || len(bv.fields) != len(av.fields) {
+		if bv.whole != av.whole || !maps.Equal(bv.fields, av.fields) {
 			return true
 		}
 	}
@@ -406,8 +431,14 @@ func analyzePipeline(cm *checkedModule, ps pipelineSpec) (*stageAnalysis, error)
 	if !ok || fsFn.stage != stageFragment {
 		return nil, newWGSLError(sourcePos{}, "missing @fragment entry %q", ps.fragmentEntry)
 	}
-	vsReach := computeReachable(cm, vsFn)
-	fsReach := computeReachable(cm, fsFn)
+	vsReach, err := computeReachable(cm, vsFn)
+	if err != nil {
+		return nil, err
+	}
+	fsReach, err := computeReachable(cm, fsFn)
+	if err != nil {
+		return nil, err
+	}
 	viName, inParams, inLocs, err := parseVertexParams(cm, vsFn, ps)
 	if err != nil {
 		return nil, err
@@ -489,6 +520,24 @@ func parseVertexParams(cm *checkedModule, vsFn *funcDecl, ps pipelineSpec) (stri
 	if uint64(len(params))*16 != ps.strideBytes {
 		return "", nil, nil, newWGSLError(vsFn.pos, "pipeline %s:%s stride %d != %d vertex attributes * 16", ps.vertexEntry, ps.fragmentEntry, ps.strideBytes, len(params))
 	}
+	type indexedParam struct {
+		loc   int
+		param funcParam
+	}
+	ordered := make([]indexedParam, len(params))
+	for i := range params {
+		ordered[i] = indexedParam{loc: locs[i], param: params[i]}
+	}
+	slices.SortFunc(ordered, func(a, b indexedParam) int {
+		return a.loc - b.loc
+	})
+	for i, item := range ordered {
+		if item.loc != i {
+			return "", nil, nil, newWGSLError(item.param.pos, "vertex @location attributes must be contiguous 0..%d, got %d", len(ordered)-1, item.loc)
+		}
+		locs[i] = item.loc
+		params[i] = item.param
+	}
 	return viName, params, locs, nil
 }
 
@@ -504,39 +553,101 @@ func extractVaryings(cm *checkedModule, vsFn, fsFn *funcDecl) ([]ioFieldAttr, er
 	if !retType.equals(fsInType) {
 		return nil, newWGSLError(fsFn.pos, "fragment input %s does not match vertex output %s", fsInType, retType)
 	}
+	if err := validateFragmentReturn(cm, fsFn); err != nil {
+		return nil, err
+	}
 	var out []ioFieldAttr
+	posCount := 0
+	seenLoc := make(map[int]bool)
 	for _, f := range retType.structDecl.fields {
-		info := ioFieldAttr{name: f.name, field: f}
-		ft, err := resolveStructFieldType(cm, f)
+		info, err := parseVaryingField(cm, f)
 		if err != nil {
 			return nil, err
 		}
-		info.fieldType = ft
-		for _, a := range f.attrs {
-			switch a.name {
-			case "builtin":
-				if len(a.args) != 1 || identName(a.args[0]) != "position" {
-					return nil, newWGSLError(a.pos, "unsupported varying @builtin attribute")
-				}
-				info.isPos = true
-			case "location":
-				v, ok := evalAttrInt(a)
-				if !ok {
-					return nil, newWGSLError(a.pos, "invalid @location attribute on %s", f.name)
-				}
-				info.hasLoc, info.location = true, v
-			case "interpolate":
-				if len(a.args) != 1 || identName(a.args[0]) != "flat" {
-					return nil, newWGSLError(a.pos, "only @interpolate(flat) is supported on %s", f.name)
-				}
-				info.isFlat = true
-			default:
-				return nil, newWGSLError(a.pos, "unsupported varying attribute @%s", a.name)
-			}
+		if err := validateVaryingField(info, &posCount, seenLoc); err != nil {
+			return nil, err
 		}
 		out = append(out, info)
 	}
+	if posCount != 1 {
+		return nil, newWGSLError(retType.structDecl.pos, "vertex output struct %q must contain exactly 1 @builtin(position) field, got %d", retType.structDecl.name, posCount)
+	}
 	return out, nil
+}
+
+func validateFragmentReturn(cm *checkedModule, fsFn *funcDecl) error {
+	retType := cm.funcRet[fsFn]
+	if retType.kind != tyVec || retType.vecLen != 4 || retType.elem.kind != tyF32 {
+		return newWGSLError(fsFn.pos, "fragment entry %q must return vec4<f32>, got %s", fsFn.name, retType)
+	}
+	hasLoc0 := false
+	for _, a := range fsFn.retAttrs {
+		if a.name != "location" {
+			return newWGSLError(a.pos, "unsupported fragment return attribute @%s", a.name)
+		}
+		loc, ok := evalAttrInt(a)
+		if !ok || loc != 0 {
+			return newWGSLError(a.pos, "fragment entry %q must declare @location(0)", fsFn.name)
+		}
+		hasLoc0 = true
+	}
+	if !hasLoc0 {
+		return newWGSLError(fsFn.pos, "fragment entry %q missing @location(0) return attribute", fsFn.name)
+	}
+	return nil
+}
+
+func parseVaryingField(cm *checkedModule, f structField) (ioFieldAttr, error) {
+	info := ioFieldAttr{name: f.name, field: f}
+	ft, err := resolveStructFieldType(cm, f)
+	if err != nil {
+		return ioFieldAttr{}, err
+	}
+	info.fieldType = ft
+	for _, a := range f.attrs {
+		switch a.name {
+		case "builtin":
+			if len(a.args) != 1 || identName(a.args[0]) != "position" {
+				return ioFieldAttr{}, newWGSLError(a.pos, "unsupported varying @builtin attribute")
+			}
+			info.isPos = true
+		case "location":
+			v, ok := evalAttrInt(a)
+			if !ok {
+				return ioFieldAttr{}, newWGSLError(a.pos, "invalid @location attribute on %s", f.name)
+			}
+			info.hasLoc, info.location = true, v
+		case "interpolate":
+			if len(a.args) != 1 || identName(a.args[0]) != "flat" {
+				return ioFieldAttr{}, newWGSLError(a.pos, "only @interpolate(flat) is supported on %s", f.name)
+			}
+			info.isFlat = true
+		default:
+			return ioFieldAttr{}, newWGSLError(a.pos, "unsupported varying attribute @%s", a.name)
+		}
+	}
+	return info, nil
+}
+
+func validateVaryingField(info ioFieldAttr, posCount *int, seenLoc map[int]bool) error {
+	if info.isPos {
+		*posCount++
+		if info.hasLoc || info.isFlat {
+			return newWGSLError(info.field.pos, "@builtin(position) field %q cannot have @location or @interpolate", info.name)
+		}
+		if info.fieldType.kind != tyVec || info.fieldType.vecLen != 4 || info.fieldType.elem.kind != tyF32 {
+			return newWGSLError(info.field.pos, "@builtin(position) field %q must be vec4<f32>, got %s", info.name, info.fieldType)
+		}
+		return nil
+	}
+	if !info.hasLoc || info.location < 0 {
+		return newWGSLError(info.field.pos, "varying field %q requires a non-negative @location", info.name)
+	}
+	if seenLoc[info.location] {
+		return newWGSLError(info.field.pos, "duplicate varying @location(%d) on %q", info.location, info.name)
+	}
+	seenLoc[info.location] = true
+	return nil
 }
 
 func resolveStructFieldType(cm *checkedModule, f structField) (*wgslType, error) {
@@ -649,76 +760,223 @@ func deriveUsedInFragment(ta *taintAnalyzer, vsFn *funcDecl, inParams []funcPara
 	return used
 }
 
-func computeReachable(cm *checkedModule, entry *funcDecl) *stageReach {
-	r := &stageReach{
-		entry:        entry,
-		funcSet:      make(map[string]bool),
-		globals:      make(map[string]bool),
-		samplersUsed: make(map[string]bool),
+func computeReachable(cm *checkedModule, entry *funcDecl) (*stageReach, error) {
+	rc := &reachCollector{
+		cm: cm,
+		r: &stageReach{
+			entry:       entry,
+			funcSet:     make(map[string]bool),
+			globals:     make(map[string]bool),
+			texSamplers: make(map[string]string),
+		},
+		structSeen:    make(map[string]bool),
+		constVisiting: make(map[string]bool),
+		constVisited:  make(map[string]bool),
 	}
-	structSeen := make(map[string]bool)
-	constSeen := make(map[string]bool)
-	var visitType func(t *wgslType)
-	visitType = func(t *wgslType) {
-		if t == nil {
-			return
-		}
-		if t.kind == tyArray || t.kind == tyVec || t.kind == tyTexture2D {
-			visitType(t.elem)
-			return
-		}
-		if t.kind == tyStruct && !structSeen[t.structDecl.name] {
-			structSeen[t.structDecl.name] = true
-			for _, f := range t.structDecl.fields {
-				ft, err := resolveStructFieldType(cm, f)
-				if err == nil {
-					visitType(ft)
-				}
-			}
-			r.structs = append(r.structs, t.structDecl)
+	if err := rc.visitFunc(entry); err != nil {
+		return nil, err
+	}
+	return rc.r, nil
+}
+
+type reachCollector struct {
+	cm            *checkedModule
+	r             *stageReach
+	structSeen    map[string]bool
+	constVisiting map[string]bool
+	constVisited  map[string]bool
+}
+
+func (rc *reachCollector) visitType(t *wgslType) {
+	if t == nil {
+		return
+	}
+	if t.kind == tyArray || t.kind == tyVec || t.kind == tyTexture2D {
+		rc.visitType(t.elem)
+		return
+	}
+	if t.kind != tyStruct || rc.structSeen[t.structDecl.name] {
+		return
+	}
+	rc.structSeen[t.structDecl.name] = true
+	for _, f := range t.structDecl.fields {
+		if ft, err := resolveStructFieldType(rc.cm, f); err == nil {
+			rc.visitType(ft)
 		}
 	}
-	var visitFunc func(fn *funcDecl)
-	visitFunc = func(fn *funcDecl) {
-		if r.funcSet[fn.name] {
-			return
+	rc.r.structs = append(rc.r.structs, t.structDecl)
+}
+
+func (rc *reachCollector) visitConst(c *constDecl) error {
+	if rc.constVisited[c.name] {
+		return nil
+	}
+	if rc.constVisiting[c.name] {
+		return newWGSLError(c.pos, "cyclic const dependency involving %q", c.name)
+	}
+	rc.constVisiting[c.name] = true
+	var depErr error
+	walkExpr(c.value, func(e expr) bool {
+		if depErr != nil {
+			return false
 		}
-		r.funcSet[fn.name] = true
-		for _, pt := range cm.funcParams[fn] {
-			visitType(pt)
-		}
-		visitType(cm.funcRet[fn])
-		walkStmtVarsAndExprs(fn.body, func(vt *wgslType) {
-			visitType(vt)
-		}, cm, func(e expr) bool {
-			switch ex := e.(type) {
-			case *identExpr:
-				if c, ok := cm.consts[ex.name]; ok && !constSeen[c.name] {
-					constSeen[c.name] = true
-					r.consts = append(r.consts, c)
-				}
-				if g, ok := cm.globals[ex.name]; ok {
-					r.globals[g.name] = true
-				}
-			case *callExpr:
-				if cm.callKinds[ex] == callUser {
-					visitFunc(cm.funcs[ex.name])
-				}
-				if ex.name == "textureSampleLevel" && len(ex.args) >= 2 {
-					if texName := identName(ex.args[0]); texName != "" {
-						r.samplersUsed[texName] = true
-					}
-					if sampName := identName(ex.args[1]); sampName != "" {
-						r.globals[sampName] = true
-					}
-				}
+		if id, ok := e.(*identExpr); ok {
+			if dep, exists := rc.cm.consts[id.name]; exists {
+				depErr = rc.visitConst(dep)
 			}
+		}
+		return true
+	})
+	delete(rc.constVisiting, c.name)
+	if depErr != nil {
+		return depErr
+	}
+	rc.constVisited[c.name] = true
+	rc.r.consts = append(rc.r.consts, c)
+	return nil
+}
+
+func (rc *reachCollector) visitFunc(fn *funcDecl) error {
+	if rc.r.funcSet[fn.name] {
+		return nil
+	}
+	rc.r.funcSet[fn.name] = true
+	for _, pt := range rc.cm.funcParams[fn] {
+		rc.visitType(pt)
+	}
+	rc.visitType(rc.cm.funcRet[fn])
+	locals := make(map[string]bool, len(fn.params))
+	for _, p := range fn.params {
+		locals[p.name] = true
+	}
+	if err := rc.walkBlockScoped(fn.body, []map[string]bool{locals}); err != nil {
+		return err
+	}
+	rc.r.funcs = append(rc.r.funcs, fn)
+	return nil
+}
+
+func isShadowed(scopes []map[string]bool, name string) bool {
+	for _, sc := range slices.Backward(scopes) {
+		if sc[name] {
 			return true
-		})
-		r.funcs = append(r.funcs, fn)
+		}
 	}
-	visitFunc(entry)
-	return r
+	return false
+}
+
+func (rc *reachCollector) walkBlockScoped(blk *blockStmt, scopes []map[string]bool) error {
+	if blk == nil {
+		return nil
+	}
+	scopes = append(scopes, make(map[string]bool))
+	for _, s := range blk.stmts {
+		if err := rc.walkStmtScoped(s, scopes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (rc *reachCollector) walkStmtScoped(s stmt, scopes []map[string]bool) error {
+	switch st := s.(type) {
+	case *varStmt:
+		rc.visitType(rc.cm.varTypes[st])
+		if err := rc.walkExprScoped(st.init, scopes); err != nil {
+			return err
+		}
+		scopes[len(scopes)-1][st.name] = true
+	case *assignStmt:
+		if err := rc.walkExprScoped(st.lhs, scopes); err != nil {
+			return err
+		}
+		return rc.walkExprScoped(st.rhs, scopes)
+	case *ifStmt:
+		return rc.walkIfScoped(st, scopes)
+	case *forStmt:
+		return rc.walkForScoped(st, scopes)
+	case *returnStmt:
+		return rc.walkExprScoped(st.value, scopes)
+	}
+	return nil
+}
+
+func (rc *reachCollector) walkIfScoped(st *ifStmt, scopes []map[string]bool) error {
+	if err := rc.walkExprScoped(st.cond, scopes); err != nil {
+		return err
+	}
+	if err := rc.walkBlockScoped(st.then, scopes); err != nil {
+		return err
+	}
+	if elsIf, ok := st.els.(*ifStmt); ok {
+		return rc.walkIfScoped(elsIf, scopes)
+	}
+	if elsBlk, ok := st.els.(*blockStmt); ok {
+		return rc.walkBlockScoped(elsBlk, scopes)
+	}
+	return nil
+}
+
+func (rc *reachCollector) walkForScoped(st *forStmt, scopes []map[string]bool) error {
+	scopes = append(scopes, make(map[string]bool))
+	if st.init != nil {
+		if err := rc.walkStmtScoped(st.init, scopes); err != nil {
+			return err
+		}
+	}
+	if err := rc.walkExprScoped(st.cond, scopes); err != nil {
+		return err
+	}
+	if st.post != nil {
+		if err := rc.walkStmtScoped(st.post, scopes); err != nil {
+			return err
+		}
+	}
+	return rc.walkBlockScoped(st.body, scopes)
+}
+
+func (rc *reachCollector) walkExprScoped(e expr, scopes []map[string]bool) error {
+	var err error
+	walkExpr(e, func(node expr) bool {
+		if err != nil {
+			return false
+		}
+		switch ex := node.(type) {
+		case *identExpr:
+			if isShadowed(scopes, ex.name) {
+				return true
+			}
+			if c, ok := rc.cm.consts[ex.name]; ok {
+				err = rc.visitConst(c)
+			}
+			if g, ok := rc.cm.globals[ex.name]; ok {
+				rc.r.globals[g.name] = true
+			}
+		case *callExpr:
+			if rc.cm.callKinds[ex] == callUser {
+				err = rc.visitFunc(rc.cm.funcs[ex.name])
+			}
+			if ex.name == "textureSampleLevel" && len(ex.args) >= 2 {
+				err = rc.recordTextureSampler(ex, scopes)
+			}
+		}
+		return err == nil
+	})
+	return err
+}
+
+func (rc *reachCollector) recordTextureSampler(ex *callExpr, scopes []map[string]bool) error {
+	texName := identName(ex.args[0])
+	sampName := identName(ex.args[1])
+	if texName == "" || sampName == "" || isShadowed(scopes, texName) || isShadowed(scopes, sampName) {
+		return newWGSLError(ex.pos, "textureSampleLevel requires global texture and sampler identifiers")
+	}
+	if prev, exists := rc.r.texSamplers[texName]; exists && prev != sampName {
+		return newWGSLError(ex.pos, "texture %q sampled with conflicting samplers %q and %q", texName, prev, sampName)
+	}
+	rc.r.texSamplers[texName] = sampName
+	rc.r.globals[sampName] = true
+	return nil
 }
 
 func validatePipelineResources(cm *checkedModule, ps pipelineSpec, vsReach, fsReach *stageReach) error {
@@ -738,45 +996,6 @@ func validatePipelineResources(cm *checkedModule, ps pipelineSpec, vsReach, fsRe
 		}
 	}
 	return nil
-}
-
-func walkStmtVarsAndExprs(blk *blockStmt, onType func(*wgslType), cm *checkedModule, onExpr func(expr) bool) {
-	if blk == nil {
-		return
-	}
-	for _, s := range blk.stmts {
-		switch st := s.(type) {
-		case *varStmt:
-			onType(cm.varTypes[st])
-			walkExpr(st.init, onExpr)
-		case *assignStmt:
-			walkExpr(st.lhs, onExpr)
-			walkExpr(st.rhs, onExpr)
-		case *ifStmt:
-			walkIfExprs(st, onType, cm, onExpr)
-		case *forStmt:
-			if st.init != nil {
-				walkStmtVarsAndExprs(&blockStmt{stmts: []stmt{st.init}}, onType, cm, onExpr)
-			}
-			walkExpr(st.cond, onExpr)
-			if st.post != nil {
-				walkStmtVarsAndExprs(&blockStmt{stmts: []stmt{st.post}}, onType, cm, onExpr)
-			}
-			walkStmtVarsAndExprs(st.body, onType, cm, onExpr)
-		case *returnStmt:
-			walkExpr(st.value, onExpr)
-		}
-	}
-}
-
-func walkIfExprs(st *ifStmt, onType func(*wgslType), cm *checkedModule, onExpr func(expr) bool) {
-	walkExpr(st.cond, onExpr)
-	walkStmtVarsAndExprs(st.then, onType, cm, onExpr)
-	if elsIf, ok := st.els.(*ifStmt); ok {
-		walkIfExprs(elsIf, onType, cm, onExpr)
-	} else if elsBlk, ok := st.els.(*blockStmt); ok {
-		walkStmtVarsAndExprs(elsBlk, onType, cm, onExpr)
-	}
 }
 
 func walkExprsInBlock(blk *blockStmt, fn func(expr) bool) {

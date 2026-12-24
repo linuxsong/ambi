@@ -615,12 +615,14 @@ func binaryPrec(tok token) int {
 		return 2
 	case "&":
 		return 3
-	case "==", "!=", "<", "<=", ">", ">=":
+	case "==", "!=":
 		return 4
-	case "+", "-":
+	case "<", "<=", ">", ">=":
 		return 5
-	case "*", "/", "%":
+	case "+", "-":
 		return 6
+	case "*", "/", "%":
+		return 7
 	default:
 		return -1
 	}
@@ -765,8 +767,8 @@ func (p *parser) parseGenericCallType(head token) (*typeExpr, error) {
 }
 
 func (p *parser) parseArrayCount() (expr, error) {
-	// Parse above comparison precedence (4) so '>' closes array<T, N>.
-	return p.parseBinary(5)
+	// Parse above relational precedence (5) so '>' closes array<T, N>.
+	return p.parseBinary(6)
 }
 
 func (p *parser) parseArgList(closePunct string) ([]expr, error) {
@@ -808,7 +810,7 @@ func parseNumberLiteral(tok token) (*numberExpr, error) {
 			return nil, newWGSLError(tok.pos, "invalid int literal %q", raw)
 		}
 		return &numberExpr{pos: tok.pos, raw: raw, kind: numI32, isHex: isHex}, nil
-	case strings.HasSuffix(lower, "f"):
+	case (!isHex || isHexFloat) && strings.HasSuffix(lower, "f"):
 		return &numberExpr{pos: tok.pos, raw: raw, kind: numF32, isHex: isHex, isHexFloat: isHexFloat}, nil
 	case isHexFloat || strings.ContainsAny(lower, ".e"):
 		if !isHex || isHexFloat {

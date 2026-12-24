@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,8 +36,17 @@ var glslReserved = map[string]bool{
 	"fvec2": true, "fvec3": true, "fvec4": true, "sampler3DRect": true, "filter": true,
 	"image1D": true, "image2D": true, "image3D": true, "imageCube": true, "sizeof": true, "cast": true,
 	"namespace": true, "using": true, "sample": true,
-	// Easily shadowed built-in functions appearing in shaders.
+	"noperspective": true, "patch": true, "subroutine": true, "coherent": true,
+	"restrict": true, "readonly": true, "writeonly": true, "resource": true,
+	"atomic_uint": true, "buffer": true, "shared": true,
+	// Easily shadowed built-in functions.
 	"distance": true, "step": true,
+	"clamp": true, "max": true, "min": true, "mix": true, "dot": true, "cross": true,
+	"length": true, "abs": true, "sign": true, "floor": true, "sqrt": true, "exp": true,
+	"all": true, "any": true, "equal": true, "notEqual": true,
+	"lessThan": true, "lessThanEqual": true, "greaterThan": true, "greaterThanEqual": true,
+	"floatBitsToUint": true, "uintBitsToFloat": true, "floatBitsToInt": true, "intBitsToFloat": true,
+	"textureLod": true, "texelFetch": true, "textureSize": true,
 }
 
 func safeIdent(name string) (string, error) {
@@ -49,8 +59,8 @@ func safeIdent(name string) (string, error) {
 	return name, nil
 }
 
-func checkModuleNameCollisions(mod *module) error {
-	seen := make(map[string]string)
+func checkModuleNameCollisions(mod *module) (map[string]string, error) {
+	seen := seedCompilerReservedNames()
 	register := func(name string) error {
 		mapped, err := safeIdent(name)
 		if err != nil {
@@ -64,43 +74,118 @@ func checkModuleNameCollisions(mod *module) error {
 	}
 	for _, s := range mod.structs {
 		if err := register(s.name); err != nil {
-			return err
+			return nil, err
 		}
 		fseen := make(map[string]string)
 		for _, f := range s.fields {
 			mapped, err := safeIdent(f.name)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if prev, dup := fseen[mapped]; dup && prev != f.name {
-				return newWGSLError(f.pos, "GLSL struct field rename collision between %q and %q", prev, f.name)
+				return nil, newWGSLError(f.pos, "GLSL struct field rename collision between %q and %q", prev, f.name)
 			}
 			fseen[mapped] = f.name
 		}
 	}
 	for _, c := range mod.consts {
 		if err := register(c.name); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	for _, g := range mod.globals {
-		if err := register(g.name); err != nil {
-			return err
+		if err := registerGlobalSymbols(g, register); err != nil {
+			return nil, err
 		}
 	}
 	for _, fn := range mod.funcs {
-		if err := register(fn.name); err != nil {
+		if err := registerFuncSymbols(fn, register); err != nil {
+			return nil, err
+		}
+	}
+	for _, fn := range mod.funcs {
+		if err := checkFuncLocalCollisions(fn, seen); err != nil {
+			return nil, err
+		}
+	}
+	return seen, nil
+}
+
+func seedCompilerReservedNames() map[string]string {
+	return map[string]string{
+		"u_fb_flip":        "<synthetic:u_fb_flip>",
+		"_ambi_frag_color": "<synthetic:_ambi_frag_color>",
+		"_in":              "<synthetic:_in>",
+		"_out":             "<synthetic:_out>",
+	}
+}
+
+func registerGlobalSymbols(g *globalVarDecl, register func(string) error) error {
+	if err := register(g.name); err != nil {
+		return err
+	}
+	if g.addrSpace == "uniform" {
+		if err := register(g.typ.name + "Block"); err != nil {
 			return err
 		}
-		if err := checkFuncLocalCollisions(fn); err != nil {
+	}
+	if g.typ.name == "texture_2d" {
+		if err := register("u_" + g.name); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func checkFuncLocalCollisions(fn *funcDecl) error {
-	seen := make(map[string]string)
+func registerFuncSymbols(fn *funcDecl, register func(string) error) error {
+	if err := register(fn.name); err != nil {
+		return err
+	}
+	if fn.stage != stageNone {
+		if err := register("_ambi_entry_" + fn.name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkStageNameCollisions(sa *stageAnalysis, base map[string]string) error {
+	seen := make(map[string]string, len(base)+len(sa.vsInLocations)+len(sa.varyingFields))
+	maps.Copy(seen, base)
+	for _, loc := range sa.vsInLocations {
+		synth := fmt.Sprintf("a_loc%d", loc)
+		if prev, dup := seen[synth]; dup {
+			return newWGSLError(sourcePos{}, "GLSL synthetic attribute %q collides with %q", synth, prev)
+		}
+		seen[synth] = "<synthetic:" + synth + ">"
+	}
+	for i := range sa.varyingFields {
+		v := &sa.varyingFields[i]
+		if v.isPos {
+			continue
+		}
+		synth := fmt.Sprintf("_v_loc%d", v.location)
+		if prev, dup := seen[synth]; dup {
+			return newWGSLError(sourcePos{}, "GLSL synthetic varying %q collides with %q", synth, prev)
+		}
+		seen[synth] = "<synthetic:" + synth + ">"
+	}
+	for _, fn := range sa.vsReach.funcs {
+		if err := checkFuncLocalCollisions(fn, seen); err != nil {
+			return err
+		}
+	}
+	for _, fn := range sa.fsReach.funcs {
+		if err := checkFuncLocalCollisions(fn, seen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkFuncLocalCollisions(fn *funcDecl, moduleSeen map[string]string) error {
+	seen := make(map[string]string, len(moduleSeen)+len(fn.params))
+	maps.Copy(seen, moduleSeen)
 	add := func(name string, pos sourcePos) error {
 		mapped, err := safeIdent(name)
 		if err != nil {
@@ -117,41 +202,44 @@ func checkFuncLocalCollisions(fn *funcDecl) error {
 			return err
 		}
 	}
-	var walk func(*blockStmt) error
-	walk = func(blk *blockStmt) error {
-		for _, s := range blk.stmts {
-			switch st := s.(type) {
-			case *varStmt:
-				if err := add(st.name, st.pos); err != nil {
-					return err
-				}
-			case *ifStmt:
-				if err := walk(st.then); err != nil {
-					return err
-				}
-				if elsIf, ok := st.els.(*ifStmt); ok {
-					if err := walk(&blockStmt{stmts: []stmt{elsIf}}); err != nil {
-						return err
-					}
-				} else if elsBlk, ok := st.els.(*blockStmt); ok {
-					if err := walk(elsBlk); err != nil {
-						return err
-					}
-				}
-			case *forStmt:
-				if vs, ok := st.init.(*varStmt); ok {
-					if err := add(vs.name, vs.pos); err != nil {
-						return err
-					}
-				}
-				if err := walk(st.body); err != nil {
-					return err
-				}
-			}
-		}
+	return walkLocalCollisionBlock(fn.body, add)
+}
+
+func walkLocalCollisionBlock(blk *blockStmt, add func(string, sourcePos) error) error {
+	if blk == nil {
 		return nil
 	}
-	return walk(fn.body)
+	for _, s := range blk.stmts {
+		if err := walkLocalCollisionStmt(s, add); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func walkLocalCollisionStmt(s stmt, add func(string, sourcePos) error) error {
+	switch st := s.(type) {
+	case *varStmt:
+		return add(st.name, st.pos)
+	case *ifStmt:
+		if err := walkLocalCollisionBlock(st.then, add); err != nil {
+			return err
+		}
+		if elsIf, ok := st.els.(*ifStmt); ok {
+			return walkLocalCollisionStmt(elsIf, add)
+		}
+		if elsBlk, ok := st.els.(*blockStmt); ok {
+			return walkLocalCollisionBlock(elsBlk, add)
+		}
+	case *forStmt:
+		if vs, ok := st.init.(*varStmt); ok {
+			if err := add(vs.name, vs.pos); err != nil {
+				return err
+			}
+		}
+		return walkLocalCollisionBlock(st.body, add)
+	}
+	return nil
 }
 
 type emitter struct {
@@ -560,8 +648,8 @@ func (em *emitter) emitExpr(e expr, parentPrec int) string {
 		}
 		return "false"
 	case *unaryExpr:
-		s := ex.op + em.emitExpr(ex.x, 8)
-		if parentPrec > 8 {
+		s := ex.op + em.emitExpr(ex.x, 9)
+		if parentPrec >= 8 {
 			return "(" + s + ")"
 		}
 		return s
@@ -586,7 +674,7 @@ func (em *emitter) emitNumber(ne *numberExpr) string {
 	raw := ne.raw
 	switch k {
 	case numU32:
-		trimmed := strings.TrimRight(raw, "uU")
+		trimmed := trimSingleSuffix(raw, 'u', 'U')
 		v, err := strconv.ParseUint(trimmed, 0, 32)
 		if err != nil {
 			em.err = newWGSLError(ne.pos, "invalid uint literal %q: %v", raw, err)
@@ -597,7 +685,7 @@ func (em *emitter) emitNumber(ne *numberExpr) string {
 		}
 		return fmt.Sprintf("%du", v)
 	case numI32, numAbstractInt:
-		trimmed := strings.TrimRight(raw, "iI")
+		trimmed := trimSingleSuffix(raw, 'i', 'I')
 		v, err := strconv.ParseInt(trimmed, 0, 64)
 		if err != nil {
 			em.err = newWGSLError(ne.pos, "invalid int literal %q: %v", raw, err)
@@ -605,7 +693,7 @@ func (em *emitter) emitNumber(ne *numberExpr) string {
 		}
 		return strconv.FormatInt(v, 10)
 	case numF32, numAbstractFloat:
-		trimmed := strings.TrimRight(raw, "fF")
+		trimmed := trimSingleSuffix(raw, 'f', 'F')
 		if ne.isHexFloat {
 			v, err := strconv.ParseFloat(trimmed, 64)
 			if err != nil {
@@ -619,6 +707,13 @@ func (em *emitter) emitNumber(ne *numberExpr) string {
 	default:
 		return ensureFloatSyntax(raw)
 	}
+}
+
+func trimSingleSuffix(s string, lower, upper byte) string {
+	if len(s) > 0 && (s[len(s)-1] == lower || s[len(s)-1] == upper) {
+		return s[:len(s)-1]
+	}
+	return s
 }
 
 func ensureFloatSyntax(s string) string {
@@ -747,6 +842,9 @@ func (em *emitter) emitTypeCtor(ex *callExpr) string {
 		return fmt.Sprintf("vec2(textureSize(u_%s, 0))", identName(inner.args[0]))
 	}
 	t := em.cm.exprTypes[ex]
+	if len(ex.args) == 0 {
+		return em.zeroValueExpr(t)
+	}
 	return em.emitCallWithName(glslTypeName(t), ex.args)
 }
 
@@ -760,7 +858,11 @@ func (em *emitter) emitBuiltinCall(ex *callExpr) string {
 	case "textureLoad":
 		tex := "u_" + identName(ex.args[0])
 		coord := em.emitExpr(ex.args[1], 0)
-		return fmt.Sprintf("texelFetch(%s, clamp(ivec2(%s), ivec2(0), textureSize(%s, 0) - ivec2(1)), 0)", tex, coord, tex)
+		ct := em.cm.exprTypes[ex.args[1]]
+		if ct == nil || ct.kind != tyVec || ct.vecLen != 2 || ct.elem.kind != tyI32 {
+			coord = "ivec2(" + coord + ")"
+		}
+		return fmt.Sprintf("texelFetch(%s, clamp(%s, ivec2(0), textureSize(%s, 0) - ivec2(1)), 0)", tex, coord, tex)
 	case "textureDimensions":
 		tex := "u_" + identName(ex.args[0])
 		return fmt.Sprintf("uvec2(textureSize(%s, 0))", tex)

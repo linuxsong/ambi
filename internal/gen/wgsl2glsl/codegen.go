@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -90,7 +91,8 @@ func compileRepo(repo *extractedRepo) (*generatedAssets, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := checkModuleNameCollisions(mod); err != nil {
+	moduleSeen, err := checkModuleNameCollisions(mod)
+	if err != nil {
 		return nil, err
 	}
 	cm, err := checkModule(mod)
@@ -99,8 +101,14 @@ func compileRepo(repo *extractedRepo) (*generatedAssets, error) {
 	}
 	texUnits := assignGlobalTextureUnits(cm)
 	programs := make([]compiledProgram, 0, len(repo.pipelines))
+	seenKeys := make(map[string]bool, len(repo.pipelines))
 	for _, ps := range repo.pipelines {
-		prog, err := compilePipeline(cm, ps, texUnits)
+		key := ps.vertexEntry + ":" + ps.fragmentEntry
+		if seenKeys[key] {
+			return nil, fmt.Errorf("duplicate pipeline key %q", key)
+		}
+		seenKeys[key] = true
+		prog, err := compilePipeline(cm, ps, texUnits, moduleSeen)
 		if err != nil {
 			return nil, err
 		}
@@ -146,9 +154,12 @@ func assignGlobalTextureUnits(cm *checkedModule) map[[2]int]int {
 	return units
 }
 
-func compilePipeline(cm *checkedModule, ps pipelineSpec, texUnits map[[2]int]int) (compiledProgram, error) {
+func compilePipeline(cm *checkedModule, ps pipelineSpec, texUnits map[[2]int]int, moduleSeen map[string]string) (compiledProgram, error) {
 	sa, err := analyzePipeline(cm, ps)
 	if err != nil {
+		return compiledProgram{}, err
+	}
+	if err := checkStageNameCollisions(sa, moduleSeen); err != nil {
 		return compiledProgram{}, err
 	}
 	vertGLSL, err := emitVertexGLSL(cm, sa)
@@ -163,7 +174,10 @@ func compilePipeline(cm *checkedModule, ps pipelineSpec, texUnits map[[2]int]int
 	if err != nil {
 		return compiledProgram{}, err
 	}
-	samplers := buildSamplersMeta(cm, ps, sa, texUnits)
+	samplers, err := buildSamplersMeta(cm, ps, sa, texUnits)
+	if err != nil {
+		return compiledProgram{}, err
+	}
 	attribs := make([]vertexAttribMeta, len(sa.vsInParams))
 	for i, p := range sa.vsInParams {
 		loc := sa.vsInLocations[i]
@@ -264,8 +278,12 @@ func std140SizeAlign(t *wgslType) (size, align int, err error) {
 	}
 }
 
-func buildSamplersMeta(cm *checkedModule, ps pipelineSpec, sa *stageAnalysis, texUnits map[[2]int]int) []samplerMeta {
+func buildSamplersMeta(cm *checkedModule, ps pipelineSpec, sa *stageAnalysis, texUnits map[[2]int]int) ([]samplerMeta, error) {
 	used := mergeGlobalSets(sa.vsReach, sa.fsReach)
+	texSamplers, err := mergeTexSamplers(sa.vsReach, sa.fsReach)
+	if err != nil {
+		return nil, err
+	}
 	var out []samplerMeta
 	for _, gName := range used {
 		g := cm.globals[gName]
@@ -273,10 +291,18 @@ func buildSamplersMeta(cm *checkedModule, ps pipelineSpec, sa *stageAnalysis, te
 			continue
 		}
 		entry := findBGLEntry(ps.layout, g.group, g.binding)
-		needsSampler := sa.vsReach.samplersUsed[gName] || sa.fsReach.samplersUsed[gName]
+		sampName, needsSampler := texSamplers[gName]
 		sampGroup, sampBinding := -1, -1
 		if needsSampler {
-			sampGroup, sampBinding = findSamplerBinding(ps.layout, g.group)
+			sampGlobal, ok := cm.globals[sampName]
+			if !ok {
+				return nil, fmt.Errorf("sampler %q for texture %q not found", sampName, gName)
+			}
+			sampEntry := findBGLEntry(ps.layout, sampGlobal.group, sampGlobal.binding)
+			if sampEntry == nil || !sampEntry.isSampler {
+				return nil, fmt.Errorf("sampler %q (@group(%d) @binding(%d)) missing from layout %s", sampName, sampGlobal.group, sampGlobal.binding, ps.layout.label)
+			}
+			sampGroup, sampBinding = sampGlobal.group, sampGlobal.binding
 		}
 		out = append(out, samplerMeta{
 			Group:          g.group,
@@ -295,7 +321,20 @@ func buildSamplersMeta(cm *checkedModule, ps pipelineSpec, sa *stageAnalysis, te
 		}
 		return a.Binding - b.Binding
 	})
-	return out
+	return out, nil
+}
+
+func mergeTexSamplers(a, b *stageReach) (map[string]string, error) {
+	out := make(map[string]string, len(a.texSamplers)+len(b.texSamplers))
+	for _, src := range []map[string]string{a.texSamplers, b.texSamplers} {
+		for tex, samp := range src {
+			if prev, exists := out[tex]; exists && prev != samp {
+				return nil, fmt.Errorf("texture %q sampled with conflicting samplers %q and %q", tex, prev, samp)
+			}
+			out[tex] = samp
+		}
+	}
+	return out, nil
 }
 
 func mergeGlobalSets(a, b *stageReach) []string {
@@ -324,18 +363,6 @@ func findBGLEntry(pl pipelineLayoutSpec, group, binding int) *bglEntrySpec {
 		}
 	}
 	return nil
-}
-
-func findSamplerBinding(pl pipelineLayoutSpec, group int) (int, int) {
-	if group < 0 || group >= len(pl.groups) {
-		return -1, -1
-	}
-	for _, e := range pl.groups[group].entries {
-		if e.isSampler {
-			return group, e.binding
-		}
-	}
-	return -1, -1
 }
 
 const sha256JSImpl = `const SHA256_K = new Uint32Array([
@@ -413,11 +440,14 @@ func renderJSMModule(wgslSHA256 string, programs []compiledProgram) ([]byte, err
 	b.WriteString("\nexport const PROGRAMS = Object.freeze({\n")
 	for i := range programs {
 		p := &programs[i]
-		encoded, err := json.MarshalIndent(p, "  ", "  ")
-		if err != nil {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("  ", "  ")
+		if err := enc.Encode(p); err != nil {
 			return nil, fmt.Errorf("marshal program %s: %w", p.Key, err)
 		}
-		fmt.Fprintf(&b, "  %q: deepFreeze(%s),\n", p.Key, string(encoded))
+		fmt.Fprintf(&b, "  %q: deepFreeze(%s),\n", p.Key, strings.TrimSuffix(buf.String(), "\n"))
 	}
 	b.WriteString("});\n\n")
 	b.WriteString("function deepFreeze(value) {\n")

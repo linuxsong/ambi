@@ -1,4 +1,4 @@
-// Dedicated Worker ES module runtime for ADR-084 stage 1B-1.
+// Dedicated Worker ES module runtime for ADR-084 stage 1B-2.
 // Zero static external imports so Node can import this module directly.
 
 const MAX_MSG_BYTES = 64 * 1024;
@@ -7,10 +7,26 @@ const MAX_LOGICAL = 16384;
 const MAX_SCALE = 16;
 const MAX_PHYSICAL = 16384;
 
+const MAX_INPUT_COORD = 1e6;
+const MAX_INPUT_DELTA = 1e6;
+const MAX_CONTACT_SIZE = 16384;
+const MAX_TIMESTAMP_MS = 1e15;
+
 const MSG_RESIZE = 1;
+const MSG_POINTER = 2;
+const MSG_SCROLL = 3;
 const MSG_APPEARANCE = 7;
 const MSG_PAGE_LIFECYCLE = 8;
 const LIFECYCLE_UNLOAD = 3;
+
+const PTR_MOVE = 1;
+const PTR_CANCEL = 5;
+const PTR_FLAG_ERASER = 0x02;
+const SCROLL_FLAG_PRECISE = 0x01;
+const SCROLL_FLAG_PINCH = 0x02;
+const SCROLL_END = 3;
+const SCROLL_MOMENTUM_END = 5;
+const SYNC_POLICY_VALID_MASK = 0x05;
 
 function safeCall(fn) {
   try {
@@ -30,6 +46,10 @@ function isValidBoolByte(b) {
   return b === 0 || b === 1;
 }
 
+function isFiniteRange(v, lo, hi) {
+  return Number.isFinite(v) && v >= lo && v <= hi;
+}
+
 function isValidResizePacket(u8) {
   if (u8.byteLength !== 21 || u8[0] !== MSG_RESIZE) return false;
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -47,6 +67,85 @@ function isValidResizePacket(u8) {
   );
 }
 
+function isValidPointerPacket(u8) {
+  if (u8.byteLength !== 52 || u8[0] !== MSG_POINTER) return false;
+  const phase = u8[1];
+  const pType = u8[2];
+  const flags = u8[3];
+  const button = u8[4];
+  const buttons = u8[5];
+  const mods = u8[6];
+  const reserved = u8[7];
+  if (
+    phase < PTR_MOVE || phase > PTR_CANCEL ||
+    pType > 2 ||
+    (flags & ~PTR_FLAG_ERASER) !== 0 ||
+    button > 5 ||
+    (buttons & ~0x1f) !== 0 ||
+    (mods & ~0x0f) !== 0 ||
+    reserved !== 0
+  ) {
+    return false;
+  }
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const x = dv.getFloat32(12, true);
+  const y = dv.getFloat32(16, true);
+  const pressure = dv.getFloat32(20, true);
+  const tiltX = dv.getFloat32(24, true);
+  const tiltY = dv.getFloat32(28, true);
+  const twist = dv.getFloat32(32, true);
+  const contactW = dv.getFloat32(36, true);
+  const contactH = dv.getFloat32(40, true);
+  const tsMs = dv.getFloat64(44, true);
+  return (
+    isFiniteRange(x, -MAX_INPUT_COORD, MAX_INPUT_COORD) &&
+    isFiniteRange(y, -MAX_INPUT_COORD, MAX_INPUT_COORD) &&
+    isFiniteRange(pressure, 0, 1) &&
+    isFiniteRange(tiltX, -90, 90) &&
+    isFiniteRange(tiltY, -90, 90) &&
+    Number.isFinite(twist) && twist >= 0 && twist < 360 &&
+    isFiniteRange(contactW, 0, MAX_CONTACT_SIZE) &&
+    isFiniteRange(contactH, 0, MAX_CONTACT_SIZE) &&
+    isFiniteRange(tsMs, 0, MAX_TIMESTAMP_MS)
+  );
+}
+
+function isValidScrollPacket(u8) {
+  if (u8.byteLength !== 32 || u8[0] !== MSG_SCROLL) return false;
+  const phase = u8[1];
+  const flags = u8[2];
+  const mods = u8[3];
+  if (phase > SCROLL_MOMENTUM_END || (flags & ~0x03) !== 0 || (mods & ~0x0f) !== 0) {
+    return false;
+  }
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const x = dv.getFloat32(4, true);
+  const y = dv.getFloat32(8, true);
+  const dx = dv.getFloat32(12, true);
+  const dy = dv.getFloat32(16, true);
+  const magnify = dv.getFloat32(20, true);
+  const tsMs = dv.getFloat64(24, true);
+  if (
+    !isFiniteRange(x, -MAX_INPUT_COORD, MAX_INPUT_COORD) ||
+    !isFiniteRange(y, -MAX_INPUT_COORD, MAX_INPUT_COORD) ||
+    !isFiniteRange(dx, -MAX_INPUT_DELTA, MAX_INPUT_DELTA) ||
+    !isFiniteRange(dy, -MAX_INPUT_DELTA, MAX_INPUT_DELTA) ||
+    !Number.isFinite(magnify) ||
+    !isFiniteRange(tsMs, 0, MAX_TIMESTAMP_MS)
+  ) {
+    return false;
+  }
+  if ((flags & SCROLL_FLAG_PINCH) !== 0) {
+    return (
+      phase <= SCROLL_END &&
+      (flags & SCROLL_FLAG_PRECISE) !== 0 &&
+      dx === 0 && dy === 0 &&
+      magnify > -1 && magnify <= 10
+    );
+  }
+  return magnify === 0;
+}
+
 function isValidAppearancePacket(u8) {
   return (
     u8.byteLength === 3 &&
@@ -54,6 +153,23 @@ function isValidAppearancePacket(u8) {
     isValidBoolByte(u8[1]) &&
     isValidBoolByte(u8[2])
   );
+}
+
+function isDroppableContinuous(u8) {
+  if (u8.byteLength === 52 && u8[0] === MSG_POINTER) {
+    return u8[1] === PTR_MOVE && u8[4] === 0 && u8[5] === 0 && u8[3] === 0;
+  }
+  if (u8.byteLength === 32 && u8[0] === MSG_SCROLL) {
+    return u8[1] === 0 && (u8[2] & SCROLL_FLAG_PINCH) === 0;
+  }
+  return false;
+}
+
+function sameBytes(a, b, start, end) {
+  for (let i = start; i < end; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 function toUint8View(buf) {
@@ -86,8 +202,9 @@ export function createWorkerRuntime(deps = {}) {
   const canvases = new Map();
   const activeGPUExecutors = new Set();
 
-  // Four-slot inbox with single unified drain loop.
-  let pendingResize = null;
+  // Single-order edgeQueue carries MsgResize together with input events so
+  // Down -> Resize -> Up ordering is preserved. stickyUnload and
+  // pendingAppearance remain dedicated snapshot slots.
   let pendingAppearance = null;
   let stickyUnload = null;
   const edgeQueue = [];
@@ -96,7 +213,6 @@ export function createWorkerRuntime(deps = {}) {
   let drainScheduled = false;
 
   function clearInbox() {
-    pendingResize = null;
     pendingAppearance = null;
     stickyUnload = null;
     edgeQueue.length = 0;
@@ -157,9 +273,6 @@ export function createWorkerRuntime(deps = {}) {
         if (stickyUnload !== null) {
           next = stickyUnload;
           clearInbox();
-        } else if (pendingResize !== null) {
-          next = pendingResize;
-          pendingResize = null;
         } else if (pendingAppearance !== null) {
           next = pendingAppearance;
           pendingAppearance = null;
@@ -188,25 +301,106 @@ export function createWorkerRuntime(deps = {}) {
     });
   }
 
+  function tryCoalesceTail(u8) {
+    if (edgeQueue.length === 0) return false;
+    const tail = edgeQueue[edgeQueue.length - 1];
+    if (tail.byteLength === 21 && tail[0] === MSG_RESIZE && u8.byteLength === 21 && u8[0] === MSG_RESIZE) {
+      tail.set(u8);
+      return true;
+    }
+    if (tail.byteLength === 52 && tail[0] === MSG_POINTER && u8.byteLength === 52 && u8[0] === MSG_POINTER) {
+      return tryCoalescePointerMove(tail, u8);
+    }
+    if (tail.byteLength === 32 && tail[0] === MSG_SCROLL && u8.byteLength === 32 && u8[0] === MSG_SCROLL) {
+      return tryCoalescePhaselessPinch(tail, u8);
+    }
+    return false;
+  }
+
+  function tryCoalescePointerMove(tail, u8) {
+    if (u8[1] !== PTR_MOVE || tail[1] !== PTR_MOVE || u8[4] !== 0 || tail[4] !== 0) {
+      return false;
+    }
+    if (
+      tail[2] !== u8[2] ||
+      tail[3] !== u8[3] ||
+      tail[5] !== u8[5] ||
+      tail[6] !== u8[6] ||
+      !sameBytes(tail, u8, 8, 12)
+    ) {
+      return false;
+    }
+    const tdv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+    const earliestTs = tdv.getFloat64(44, true);
+    tail.set(u8);
+    if (earliestTs > 0) {
+      tdv.setFloat64(44, earliestTs, true);
+    }
+    return true;
+  }
+
+  function tryCoalescePhaselessPinch(tail, u8) {
+    // Ordinary ScrollNoPhase wheels are never coalesced so per-notch routing
+    // and opposite deltas remain intact.
+    if (
+      u8[1] !== 0 || tail[1] !== 0 ||
+      (u8[2] & SCROLL_FLAG_PINCH) === 0 || (tail[2] & SCROLL_FLAG_PINCH) === 0
+    ) {
+      return false;
+    }
+    if (tail[2] !== u8[2] || tail[3] !== u8[3] || !sameBytes(tail, u8, 4, 12)) {
+      return false;
+    }
+    const tdv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+    const udv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const combined = Math.fround((1 + tdv.getFloat32(20, true)) * (1 + udv.getFloat32(20, true)) - 1);
+    if (combined === 0) {
+      edgeQueue.pop();
+      edgeQueueBytes -= 32;
+      return true;
+    }
+    if (!(combined > -0.9 && combined <= 10)) {
+      return false;
+    }
+    const earliestTs = tdv.getFloat64(24, true);
+    tdv.setFloat32(20, combined, true);
+    if (earliestTs === 0) {
+      tdv.setFloat64(24, udv.getFloat64(24, true), true);
+    }
+    return true;
+  }
+
   function enqueueMessage(buf) {
     if (hostDisposed || terminalSent) return;
     const u8 = toUint8View(buf);
     if (!u8 || u8.byteLength < 1 || u8.byteLength > MAX_MSG_BYTES) return;
 
-    if (u8.byteLength === 3 && u8[0] === MSG_PAGE_LIFECYCLE && u8[1] === LIFECYCLE_UNLOAD) {
+    const op = u8[0];
+    if (u8.byteLength === 3 && op === MSG_PAGE_LIFECYCLE && u8[1] === LIFECYCLE_UNLOAD) {
       if (isValidBoolByte(u8[2])) stickyUnload = u8;
-    } else if (u8.byteLength === 21 && u8[0] === MSG_RESIZE) {
-      if (isValidResizePacket(u8)) pendingResize = u8;
-    } else if (u8.byteLength === 3 && u8[0] === MSG_APPEARANCE) {
-      if (isValidAppearancePacket(u8)) pendingAppearance = u8;
-    } else {
-      edgeQueue.push(u8);
-      edgeQueueBytes += u8.byteLength;
-      while (edgeQueueBytes > EDGE_QUEUE_MAX_BYTES && edgeQueue.length > 0) {
-        const dropped = edgeQueue.shift();
-        edgeQueueBytes -= dropped.byteLength;
-      }
+      scheduleDrain();
+      return;
     }
+    if (u8.byteLength === 3 && op === MSG_APPEARANCE) {
+      if (isValidAppearancePacket(u8)) pendingAppearance = u8;
+      scheduleDrain();
+      return;
+    }
+    if (op === MSG_RESIZE && !isValidResizePacket(u8)) return;
+    if (op === MSG_POINTER && !isValidPointerPacket(u8)) return;
+    if (op === MSG_SCROLL && !isValidScrollPacket(u8)) return;
+
+    if (tryCoalesceTail(u8)) {
+      scheduleDrain();
+      return;
+    }
+    if (edgeQueueBytes + u8.byteLength > EDGE_QUEUE_MAX_BYTES) {
+      if (isDroppableContinuous(u8)) return;
+      finishTerminal(1, "input queue overflow");
+      return;
+    }
+    edgeQueue.push(u8);
+    edgeQueueBytes += u8.byteLength;
     scheduleDrain();
   }
 
@@ -255,6 +449,11 @@ export function createWorkerRuntime(deps = {}) {
     focus() {
       if (hostDisposed) return;
       post({ type: "focus" });
+    },
+    setSyncPolicy(bits, gen) {
+      if (hostDisposed) return;
+      if (typeof gen !== "number" || !Number.isSafeInteger(gen) || gen <= 0) return;
+      post({ type: "setSyncPolicy", bits: Number(bits) & SYNC_POLICY_VALID_MASK, gen });
     },
     showFatal(title, message) {
       if (terminalSent) return;
@@ -341,7 +540,6 @@ export function createWorkerRuntime(deps = {}) {
         terminalSent,
         edgeQueueBytes,
         edgeQueueLen: edgeQueue.length,
-        hasPendingResize: pendingResize !== null,
         hasPendingAppearance: pendingAppearance !== null,
         hasStickyUnload: stickyUnload !== null,
         activeGPUExecutorsSize: activeGPUExecutors.size,

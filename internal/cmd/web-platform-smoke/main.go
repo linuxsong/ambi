@@ -1,14 +1,16 @@
 //go:build js && wasm
 
 // Command web-platform-smoke exercises internal/platform/web together with
-// internal/gpu/browser inside a real Chromium Module Worker and OffscreenCanvas.
+// internal/gpu/browser inside real browsers via Module Worker and OffscreenCanvas.
 //
 // It intentionally avoids importing syscall/js; Playwright drives transitions
-// via real browser viewport, DPR, focus, visibility, and media preference events.
+// via real browser viewport, DPR, focus, visibility, media preference, and
+// pointer/wheel/keyboard events.
 //
-// Dual session mode:
-//   - Default viewport (e.g. 640x480): Session A (full lifecycle + idle + Quit).
-//   - Logical width == 641: Session B (ShowFatalMessage + clean exit).
+// Three session modes selected by initial viewport width:
+//   - Default (e.g. 640x480): Session A (WebGPU + 1B-1 + stageInput1B2 + idle + Quit).
+//   - Width == 641: Session B (ShowFatalMessage + clean exit).
+//   - Width == 643: Session C (no-WebGPU pure input smoke for Firefox/WebKit).
 package main
 
 import (
@@ -33,7 +35,9 @@ const (
 	stageWaitDPR
 	stageWaitResume
 	stageWaitAppearance
+	stageInput1B2
 	stageIdleThenQuit
+	stageSessionC
 	stageDone
 )
 
@@ -118,10 +122,19 @@ func (a *smokeApp) renderColor(r, g, b float64) error {
 	return nil
 }
 
+func formatEventTime(t time.Time) string {
+	if t.IsZero() {
+		return "hasTime=false ageMs=0.00"
+	}
+	age := float64(time.Since(t)) / float64(time.Millisecond)
+	return fmt.Sprintf("hasTime=true ageMs=%.2f", age)
+}
+
 func (a *smokeApp) Frame(info platform.FrameInfo) {
 	a.frameCount++
-	fmt.Printf("SMOKE_FRAME count=%d stage=%d contentLost=%t resetPred=%t\n",
-		a.frameCount, a.stage, info.ContentLost, info.ResetPrediction)
+	fmt.Printf("SMOKE_FRAME count=%d stage=%d contentLost=%t resetPred=%t targetZero=%t targetAgeMs=%.2f\n",
+		a.frameCount, a.stage, info.ContentLost, info.ResetPrediction, info.Target.IsZero(),
+		float64(time.Since(info.Target))/float64(time.Millisecond))
 
 	switch a.stage {
 	case stageWaitDPR:
@@ -148,6 +161,12 @@ func (a *smokeApp) Frame(info platform.FrameInfo) {
 		pw, ph := a.bufSizer.BufferSize()
 		fmt.Printf("SMOKE_PHASE dpr_resized w=%.0f h=%.0f scale=%.2f physW=%d physH=%d\n", w, h, scale, pw, ph)
 		a.visAtResumeArm = len(a.visEvents)
+	case stageInput1B2:
+		if err := a.renderColor(0.3, 0.2, 0.7); err != nil {
+			a.fail(err.Error())
+			return
+		}
+		fmt.Printf("SMOKE_PHASE input_frame_target_ok targetZero=%t\n", info.Target.IsZero())
 	default:
 	}
 }
@@ -172,6 +191,11 @@ func (a *smokeApp) Resized(width, height, scale float32) {
 		if int(width) == 642 {
 			a.stage = stageDone
 			a.plat.Post(a.finishSessionA)
+		}
+	case stageSessionC:
+		if int(width) == 644 {
+			a.stage = stageDone
+			a.plat.Post(a.finishSessionC)
 		}
 	default:
 	}
@@ -205,19 +229,61 @@ func (a *smokeApp) finishSessionA() {
 	a.plat.Quit()
 }
 
+func (a *smokeApp) finishSessionC() {
+	a.win.Close()
+	fmt.Printf("SMOKE_C_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	a.plat.Quit()
+}
+
 func (a *smokeApp) StateChanged()    {}
 func (a *smokeApp) Moved()           {}
 func (a *smokeApp) TitleBarChanged() {}
 func (a *smokeApp) WindowRegionAt(float32, float32) platform.WindowRegion {
 	return platform.WindowRegionClient
 }
-func (a *smokeApp) Pointer(platform.PointerEvent) {}
-func (a *smokeApp) Scroll(platform.ScrollEvent)   {}
-func (a *smokeApp) Key(platform.KeyEvent) bool    { return false }
-func (a *smokeApp) Text(string)                   {}
-func (a *smokeApp) Preedit(string, int)           {}
-func (a *smokeApp) ReplaceText(int, int, string)  {}
-func (a *smokeApp) SelectText(int, int)           {}
+
+func (a *smokeApp) Pointer(ev platform.PointerEvent) {
+	fmt.Printf("SMOKE_PTR phase=%d type=%d primary=%t btn=%d btns=%d id=%d x=%.1f y=%.1f clicks=%d mods=%d %s\n",
+		ev.Phase, ev.Type, ev.Primary, ev.Button, ev.Buttons, ev.PointerID,
+		ev.X, ev.Y, ev.Clicks, ev.Mods, formatEventTime(ev.Time))
+}
+
+func (a *smokeApp) Scroll(ev platform.ScrollEvent) {
+	fmt.Printf("SMOKE_SCROLL phase=%d precise=%t pinch=%t mods=%d x=%.1f y=%.1f dx=%.2f dy=%.2f magnify=%.4f %s\n",
+		ev.Phase, ev.Precise, ev.Pinch, ev.Mods, ev.X, ev.Y, ev.DX, ev.DY, ev.Magnify, formatEventTime(ev.Time))
+}
+
+func (a *smokeApp) Key(ev platform.KeyEvent) bool {
+	fmt.Printf("SMOKE_KEY down=%t key=%q text=%q mods=%d repeat=%t cand=%t %s\n",
+		ev.Down, ev.Key, ev.Text, ev.Mods, ev.Repeat, ev.TextInputCandidate, formatEventTime(ev.Time))
+	if ev.Down && (a.stage == stageInput1B2 || a.stage == stageSessionC) {
+		switch ev.Key {
+		case "f8":
+			a.win.SetKeyCapture(true)
+			fmt.Println("SMOKE_POLICY capture=true")
+		case "f9":
+			a.win.SetKeyCapture(false)
+			fmt.Println("SMOKE_POLICY capture=false")
+			if a.stage == stageInput1B2 {
+				a.stage = stageIdleThenQuit
+				fmt.Println("SMOKE_PHASE input_1b2_done")
+			}
+		case "f10":
+			if a.stage == stageInput1B2 {
+				a.win.RequestFrame()
+			}
+		}
+	}
+	return false
+}
+
+func (a *smokeApp) Text(s string) {
+	fmt.Printf("SMOKE_TEXT text=%q\n", s)
+}
+
+func (a *smokeApp) Preedit(string, int)          {}
+func (a *smokeApp) ReplaceText(int, int, string) {}
+func (a *smokeApp) SelectText(int, int)          {}
 func (a *smokeApp) TextState() (platform.TextState, bool) {
 	return platform.TextState{}, false
 }
@@ -282,6 +348,14 @@ func main() {
 			p.ShowFatalMessage("Fatal Smoke Title", "Fatal body <escaped>")
 			return
 		}
+		if int(lw) == 643 {
+			app.stage = stageSessionC
+			w.Activate()
+			w.SetTitle("Ambi Smoke Session C")
+			fmt.Printf("SMOKE_SESSION_C_READY w=%.0f h=%.0f scale=%.2f measureInputTime=%t\n",
+				lw, lh, scale, platform.MeasureInputTime)
+			return
+		}
 
 		if err := checkSessionAContracts(p, w, app, lw, lh, scale); err != nil {
 			app.fail(err.Error())
@@ -292,7 +366,8 @@ func main() {
 			fmt.Printf("SMOKE_PHASE appearance dark=%t motion=%d\n",
 				p.DarkAppearance(), p.MotionMode(false))
 			if app.stage == stageWaitAppearance {
-				app.stage = stageIdleThenQuit
+				app.stage = stageInput1B2
+				fmt.Printf("SMOKE_PHASE input_1b2_ready measureInputTime=%t\n", platform.MeasureInputTime)
 			}
 		})
 
@@ -370,6 +445,10 @@ func main() {
 		fmt.Println("SMOKE_SESSION_B_DONE")
 		return
 	}
+	if app.dev == nil {
+		fmt.Printf("SMOKE_C_OK platform_live_js_funcs=%d\n", platLive)
+		return
+	}
 
 	fmt.Printf("SMOKE_OK platform_live_js_funcs=%d gpu_live_js_funcs=%d\n", platLive, gpuLive)
 	// Confirm Go timers keep resuming cleanly after host.dispose() until process exit.
@@ -386,10 +465,10 @@ func checkSessionAContracts(p *platweb.Platform, w platform.Window, app *smokeAp
 		return fmt.Errorf("ReadClipboard = (%q, %t), want (\"\", false)", txt, ok)
 	}
 	if w.CommitsCompositionOnBlur() {
-		return errors.New("CommitsCompositionOnBlur must be false in 1B-1")
+		return errors.New("CommitsCompositionOnBlur must be false in 1B-2")
 	}
 	if w.PublishesAccessibility() {
-		return errors.New("PublishesAccessibility must be false in 1B-1")
+		return errors.New("PublishesAccessibility must be false in 1B-2")
 	}
 	if err := w.HostCommand("x", nil); !errors.Is(err, platform.ErrUnsupported) {
 		return fmt.Errorf("HostCommand returned %w, want ErrUnsupported", err)

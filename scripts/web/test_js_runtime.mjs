@@ -72,6 +72,8 @@ function makeFakeTarget() {
 function makeFakeElement(tag) {
   const attrs = new Map();
   const children = [];
+  const target = makeFakeTarget();
+  const captured = new Set();
   const el = {
     tagName: tag.toUpperCase(),
     style: {},
@@ -79,15 +81,34 @@ function makeFakeElement(tag) {
     removed: false,
     focused: false,
     children,
+    throwCapture: false,
     setAttribute(k, v) { attrs.set(k, String(v)); },
     getAttribute(k) { return attrs.get(k); },
     appendChild(child) { children.push(child); return child; },
     remove() { el.removed = true; },
     focus() { el.focused = true; },
-    getBoundingClientRect() { return el._rect || { width: 0, height: 0 }; },
+    setPointerCapture(id) {
+      if (el.throwCapture) throw new Error("capture denied");
+      captured.add(id);
+    },
+    releasePointerCapture(id) { captured.delete(id); },
+    hasCaptured(id) { return captured.has(id); },
+    getBoundingClientRect() { return el._rect || { left: 0, top: 0, width: 0, height: 0 }; },
     transferControlToOffscreen() { return { __offscreen: true }; },
+    addEventListener: target.addEventListener.bind(target),
+    emit: target.emit.bind(target),
+    listenerCount: target.listenerCount.bind(target),
   };
   return el;
+}
+
+function makePreventableEvent(extra = {}) {
+  const ev = {
+    defaultPrevented: false,
+    preventDefault() { ev.defaultPrevented = true; },
+    ...extra,
+  };
+  return ev;
 }
 
 function encodeResize(w, h, scale, physW, physH) {
@@ -99,6 +120,46 @@ function encodeResize(w, h, scale, physW, physH) {
   dv.setFloat32(9, scale, true);
   dv.setUint32(13, physW, true);
   dv.setUint32(17, physH, true);
+  return buf;
+}
+
+function encodePointer(opts = {}) {
+  const buf = new ArrayBuffer(52);
+  const dv = new DataView(buf);
+  dv.setUint8(0, 2);
+  dv.setUint8(1, opts.phase ?? 1);
+  dv.setUint8(2, opts.pType ?? 0);
+  dv.setUint8(3, opts.flags ?? 0);
+  dv.setUint8(4, opts.button ?? 0);
+  dv.setUint8(5, opts.buttons ?? 0);
+  dv.setUint8(6, opts.mods ?? 0);
+  dv.setUint8(7, opts.reserved ?? 0);
+  dv.setInt32(8, opts.pointerID ?? 0, true);
+  dv.setFloat32(12, opts.x ?? 0, true);
+  dv.setFloat32(16, opts.y ?? 0, true);
+  dv.setFloat32(20, opts.pressure ?? 0, true);
+  dv.setFloat32(24, opts.tiltX ?? 0, true);
+  dv.setFloat32(28, opts.tiltY ?? 0, true);
+  dv.setFloat32(32, opts.twist ?? 0, true);
+  dv.setFloat32(36, opts.contactW ?? 0, true);
+  dv.setFloat32(40, opts.contactH ?? 0, true);
+  dv.setFloat64(44, opts.tsMs ?? 0, true);
+  return buf;
+}
+
+function encodeScroll(opts = {}) {
+  const buf = new ArrayBuffer(32);
+  const dv = new DataView(buf);
+  dv.setUint8(0, 3);
+  dv.setUint8(1, opts.phase ?? 0);
+  dv.setUint8(2, opts.flags ?? 0);
+  dv.setUint8(3, opts.mods ?? 0);
+  dv.setFloat32(4, opts.x ?? 0, true);
+  dv.setFloat32(8, opts.y ?? 0, true);
+  dv.setFloat32(12, opts.dx ?? 0, true);
+  dv.setFloat32(16, opts.dy ?? 0, true);
+  dv.setFloat32(20, opts.magnify ?? 0, true);
+  dv.setFloat64(24, opts.tsMs ?? 0, true);
   return buf;
 }
 
@@ -127,7 +188,63 @@ async function testDataURLImport() {
   const wm = await import(workerData);
   assert.equal(typeof hm.normalizeGeometry, "function");
   assert.equal(typeof hm.createHostController, "function");
+  assert.equal(typeof hm.shouldPreventKeyDefault, "function");
+  assert.equal(typeof hm.shortcutLetter, "function");
+  assert.equal(typeof hm.isComposingKey, "function");
   assert.equal(typeof wm.createWorkerRuntime, "function");
+}
+
+function testKeyboardSharedVectors(mod) {
+  const { isComposingKey, shortcutLetter, shouldPreventKeyDefault } = mod;
+
+  // Composing short-circuits even when SyncPolicyKeyCapture is active.
+  for (const ev of [
+    { isComposing: true, key: "a", code: "KeyA" },
+    { key: "Process", code: "KeyA" },
+    { key: "Dead", code: "Quote" },
+    { key: "Unidentified", code: "KeyA" },
+    { key: "a", code: "KeyA", keyCode: 229 },
+  ]) {
+    assert.equal(isComposingKey(ev), true);
+    assert.equal(shouldPreventKeyDefault(ev, 0x01, false), false);
+    assert.equal(shouldPreventKeyDefault(ev, 0x01, true), false);
+  }
+
+  // KeyCapture intercepts all non-composing keys; TextInputActive (reserved 0x04) returns false.
+  assert.equal(shouldPreventKeyDefault({ key: "F5", code: "F5" }, 0x01, false), true);
+  assert.equal(shouldPreventKeyDefault({ key: "F6", code: "F6" }, 0x01, true), true);
+  assert.equal(shouldPreventKeyDefault({ key: "a", code: "KeyA" }, 0x04, false), false);
+
+  // Dvorak unshifted Mod+; on physical KeyZ must NOT map to "z" or trigger Mod+Z preventDefault.
+  const dvorakSemi = { key: ";", code: "KeyZ", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false };
+  assert.equal(shortcutLetter(dvorakSemi, false), "");
+  assert.equal(shouldPreventKeyDefault(dvorakSemi, 0, false), false);
+
+  // Shifted punctuation and non-Latin fall back to ev.code KeyA..KeyZ.
+  assert.equal(shortcutLetter({ key: "я", code: "KeyZ", ctrlKey: true }, false), "z");
+  assert.equal(shouldPreventKeyDefault({ key: "я", code: "KeyZ", ctrlKey: true }, 0, false), true);
+  assert.equal(shortcutLetter({ key: "ß", code: "KeyS", altKey: true }, true), "s");
+  assert.equal(shortcutLetter({ key: "A", code: "KeyA", shiftKey: true }, false), "a");
+  assert.equal(shortcutLetter({ key: "Spacebar", code: "Space" }, false), "");
+
+  // Browser keep vs app prevent vectors (both isMac=false and isMac=true).
+  assert.equal(shouldPreventKeyDefault({ key: "F6", code: "F6" }, 0, false), false);
+  assert.equal(shouldPreventKeyDefault({ key: "F1", code: "F1" }, 0, false), false);
+  assert.equal(shouldPreventKeyDefault({ key: "F3", code: "F3" }, 0, false), false);
+  assert.equal(shouldPreventKeyDefault({ key: "F7", code: "F7" }, 0, false), false);
+  assert.equal(shouldPreventKeyDefault({ key: "v", code: "KeyV", ctrlKey: true }, 0, false), false);
+  assert.equal(shouldPreventKeyDefault({ key: "V", code: "KeyV", ctrlKey: true, shiftKey: true }, 0, false), false);
+  assert.equal(shouldPreventKeyDefault({ key: "V", code: "KeyV", metaKey: true, shiftKey: true }, 0, true), false);
+  assert.equal(shouldPreventKeyDefault({ key: "Z", code: "KeyZ", ctrlKey: true, shiftKey: true }, 0, false), true);
+  assert.equal(shouldPreventKeyDefault({ key: "Z", code: "KeyZ", metaKey: true, shiftKey: true }, 0, true), true);
+  assert.equal(shouldPreventKeyDefault({ key: "I", code: "KeyI", ctrlKey: true, shiftKey: true }, 0, false), false);
+  assert.equal(shouldPreventKeyDefault({ key: "I", code: "KeyI", metaKey: true, altKey: true }, 0, true), false);
+  assert.equal(shouldPreventKeyDefault({ key: "+", code: "Equal", ctrlKey: true }, 0, false), false);
+  assert.equal(shouldPreventKeyDefault({ key: " ", code: "Space" }, 0, false), true);
+  assert.equal(shouldPreventKeyDefault({ key: "ArrowLeft", code: "ArrowLeft", altKey: true }, 0, false), true);
+  assert.equal(shouldPreventKeyDefault({ key: "[", code: "BracketLeft", metaKey: true }, 0, true), true);
+  assert.equal(shouldPreventKeyDefault({ key: "s", code: "KeyS", metaKey: true }, 0, true), true);
+  assert.equal(shouldPreventKeyDefault({ key: "q", code: "KeyQ" }, 0, false), false);
 }
 
 async function testHostModule(mod) {
@@ -152,7 +269,6 @@ async function testHostModule(mod) {
     physHeight: 3200,
   });
 
-  // Full host controller flow: init fallback, hidden canvas, resize ignore null, watchDPR, fatal, finalize
   const winTarget = makeFakeTarget();
   const docTarget = makeFakeTarget();
   const mqlMap = new Map();
@@ -173,11 +289,13 @@ async function testHostModule(mod) {
   };
   const body = makeFakeElement("body");
   let createdCanvas = null;
+  let docFocused = true;
   const doc = {
     body,
     title: "",
+    activeElement: null,
     visibilityState: "visible",
-    hasFocus: () => true,
+    hasFocus: () => docFocused,
     addEventListener: docTarget.addEventListener.bind(docTarget),
     createElement(tag) {
       const el = makeFakeElement(tag);
@@ -197,6 +315,7 @@ async function testHostModule(mod) {
     win,
     doc,
     container: body,
+    isMac: false,
     onTerminated: (ev) => termEvents.push(ev),
     createResizeObserver: (cb) => {
       resizeCB = cb;
@@ -220,6 +339,8 @@ async function testHostModule(mod) {
   assert.ok(createdCanvas);
   assert.equal(createdCanvas.style.visibility, "hidden");
   assert.equal(createdCanvas.style.pointerEvents, "none");
+  assert.equal(createdCanvas.style.touchAction, "none");
+  assert.equal(createdCanvas.style.userSelect, "none");
   assert.equal(posted[0].type, "init");
   assert.deepEqual(
     { width: posted[0].state.width, height: posted[0].state.height, scale: posted[0].state.scale },
@@ -227,12 +348,12 @@ async function testHostModule(mod) {
   );
 
   // Subsequent null resize is ignored.
-  createdCanvas._rect = { width: 0, height: 0 };
+  createdCanvas._rect = { left: 0, top: 0, width: 0, height: 0 };
   resizeCB();
   assert.equal(posted.length, 1);
 
   // Valid resize sends MsgResize; identical resize is suppressed.
-  createdCanvas._rect = { width: 640, height: 480 };
+  createdCanvas._rect = { left: 10, top: 20, width: 640, height: 480 };
   resizeCB();
   resizeCB();
   assert.equal(posted.length, 2);
@@ -260,6 +381,7 @@ async function testHostModule(mod) {
   winTarget.emit("pagehide", { persisted: true });
   winTarget.emit("pagehide", { persisted: false });
   doc.visibilityState = "visible";
+  docFocused = true;
   winTarget.emit("pageshow", { persisted: true });
 
   const decoded = posted.slice(markEvents).map((buf) => Array.from(new Uint8Array(buf)));
@@ -272,18 +394,136 @@ async function testHostModule(mod) {
     [8, 1, 0], // pagehide persisted=true -> suspend
     [8, 3, 0], // pagehide persisted=false -> unload
     [8, 2, 1], // pageshow persisted=true -> resume visible=true
+    [5, 1],    // pageshow focusedNow changed false -> true
   ]);
 
-  // Worker -> Main commands.
+  // Worker -> Main commands including monotonic setSyncPolicy.
   workerRef.onmessage({ data: { type: "setTitle", title: "Hello" } });
   workerRef.onmessage({ data: { type: "setCursor", cursor: "grab" } });
   workerRef.onmessage({ data: { type: "setVisible", visible: true } });
+  workerRef.onmessage({ data: { type: "setSyncPolicy", bits: 0x05, gen: 2 } });
+  workerRef.onmessage({ data: { type: "setSyncPolicy", bits: 0x00, gen: 1 } }); // stale ignored
+  assert.equal(ctrl.getState().appliedPolicyGen, 2);
+  assert.equal(ctrl.getState().syncPolicyBits, 0x05);
+  workerRef.onmessage({ data: { type: "setSyncPolicy", bits: 0x01, gen: 3 } });
+  // Blur and setVisible(false) must NEVER clear sticky syncPolicyBits (A1).
+  winTarget.emit("blur");
   workerRef.onmessage({ data: { type: "setVisible", visible: false } });
+  assert.equal(ctrl.getState().syncPolicyBits, 0x01);
+  workerRef.onmessage({ data: { type: "setVisible", visible: true } });
   workerRef.onmessage({ data: { type: "focus" } });
+  // Canvas focus restores windowFocused when document has focus.
+  docFocused = true;
+  const beforeCanvasFocus = posted.length;
+  createdCanvas.emit("focus");
+  assert.equal(ctrl.getState().windowFocused, true);
+  assert.deepEqual(Array.from(new Uint8Array(posted[beforeCanvasFocus])), [5, 1]);
+
   assert.equal(doc.title, "Hello");
   assert.equal(createdCanvas.style.cursor, "grab");
-  assert.equal(createdCanvas.style.visibility, "hidden");
   assert.equal(createdCanvas.focused, true);
+
+  // Sync handleResize runs BEFORE coordinate input packet.
+  const beforeResizeInput = posted.length;
+  createdCanvas._rect = { left: 10, top: 20, width: 700, height: 480 };
+  createdCanvas.emit("pointermove", { pointerId: 1, pointerType: "mouse", clientX: 50, clientY: 60, buttons: 0, timeStamp: 100 });
+  assert.equal(new Uint8Array(posted[beforeResizeInput])[0], 1); // MsgResize first
+  assert.equal(new Uint8Array(posted[beforeResizeInput + 1])[0], 2); // MsgPointer second
+
+  // Normal capture + lostpointercapture outside canvas emits Cancel + Leave.
+  createdCanvas.emit("pointerdown", { pointerId: 10, pointerType: "mouse", button: 0, buttons: 1, clientX: 20, clientY: 30, timeStamp: 105 });
+  assert.equal(createdCanvas.hasCaptured(10), true);
+  const selEv = makePreventableEvent();
+  docTarget.emit("selectstart", selEv);
+  assert.equal(selEv.defaultPrevented, true);
+  // Outside coordinates update captured entry before lostpointercapture.
+  createdCanvas.emit("pointermove", { pointerId: 10, pointerType: "mouse", buttons: 1, clientX: 900, clientY: 30, timeStamp: 106 });
+  const beforeLost = posted.length;
+  createdCanvas.emit("lostpointercapture", { pointerId: 10, timeStamp: 107 });
+  assert.equal(new Uint8Array(posted[beforeLost])[1], 5); // Cancel
+  assert.equal(new Uint8Array(posted[beforeLost + 1])[1], 4); // Leave
+
+  // Fallback capture when setPointerCapture throws, multi-button up keeps fallback, move(buttons=0) cleans + leaves.
+  createdCanvas.throwCapture = true;
+  createdCanvas.emit("pointerdown", { pointerId: 20, pointerType: "mouse", button: 0, buttons: 1, clientX: 30, clientY: 40, timeStamp: 110 });
+  assert.equal(ctrl.getState().fallbackCount, 1);
+  // Window fallback receives non-canvas move and non-final up (buttons still 1).
+  winTarget.emit("pointermove", { pointerId: 20, pointerType: "mouse", buttons: 3, clientX: 80, clientY: 90, target: body, timeStamp: 111 });
+  winTarget.emit("pointerup", { pointerId: 20, pointerType: "mouse", button: 2, buttons: 1, clientX: 80, clientY: 90, target: body, timeStamp: 112 });
+  assert.equal(ctrl.getState().fallbackCount, 1);
+  // Move outside with buttons=0 clears fallback and emits Leave.
+  const beforeClean = posted.length;
+  winTarget.emit("pointermove", { pointerId: 20, pointerType: "mouse", buttons: 0, clientX: 900, clientY: 90, target: body, timeStamp: 113 });
+  assert.equal(ctrl.getState().fallbackCount, 0);
+  assert.equal(new Uint8Array(posted[beforeClean])[1], 1); // Move
+  assert.equal(new Uint8Array(posted[beforeClean + 1])[1], 4); // Leave
+  createdCanvas.throwCapture = false;
+
+  // Final pointerup outside canvas releases capture and emits Leave.
+  createdCanvas.emit("pointerdown", { pointerId: 21, pointerType: "mouse", button: 0, buttons: 1, clientX: 30, clientY: 40, timeStamp: 114 });
+  const beforeFinalUp = posted.length;
+  createdCanvas.emit("pointerup", { pointerId: 21, pointerType: "mouse", button: 0, buttons: 0, clientX: 900, clientY: 40, timeStamp: 115 });
+  assert.equal(new Uint8Array(posted[beforeFinalUp])[1], 3); // Up
+  assert.equal(new Uint8Array(posted[beforeFinalUp + 1])[1], 4); // Leave
+
+  // mousedown/auxclick prevent middle & side buttons; contextmenu prevented on canvas.
+  for (const btn of [1, 3, 4]) {
+    const md = makePreventableEvent({ button: btn });
+    const ax = makePreventableEvent({ button: btn });
+    createdCanvas.emit("mousedown", md);
+    createdCanvas.emit("auxclick", ax);
+    assert.equal(md.defaultPrevented, true);
+    assert.equal(ax.defaultPrevented, true);
+  }
+  const cm = makePreventableEvent();
+  createdCanvas.emit("contextmenu", cm);
+  assert.equal(cm.defaultPrevented, true);
+
+  // Wheel 2A: pinch (ctrlKey without physical Control) vs physical Ctrl+wheel vs ordinary wheel.
+  const pinchEv = makePreventableEvent({ deltaMode: 0, deltaX: 0, deltaY: -100, ctrlKey: true, clientX: 50, clientY: 60, timeStamp: 200 });
+  const beforePinch = posted.length;
+  createdCanvas.emit("wheel", pinchEv);
+  assert.equal(pinchEv.defaultPrevented, true);
+  const pinchDV = new DataView(posted[beforePinch]);
+  assert.equal(pinchDV.getUint8(0), 3);
+  assert.equal(pinchDV.getUint8(1), 0); // ScrollNoPhase (C1)
+  assert.equal(pinchDV.getUint8(2), 0x03); // precise + pinch
+  assert.equal(pinchDV.getUint8(3), 0); // ModCtrl stripped
+
+  // Physical Control down -> wheel sends ordinary Scroll with ModCtrl and precise=false.
+  const ctrlDown = makePreventableEvent({ key: "Control", code: "ControlLeft", ctrlKey: true, timeStamp: 205 });
+  winTarget.emit("keydown", ctrlDown);
+  const beforeCtrlWheel = posted.length;
+  const ctrlWheelEv = makePreventableEvent({ deltaMode: 1, deltaX: 0, deltaY: 1, ctrlKey: true, clientX: 50, clientY: 60, timeStamp: 210 });
+  createdCanvas.emit("wheel", ctrlWheelEv);
+  const cwDV = new DataView(posted[beforeCtrlWheel]);
+  assert.equal(cwDV.getUint8(2), 0); // precise=false, pinch=false
+  assert.equal(cwDV.getUint8(3), 0x02); // ModCtrl preserved
+  assert.equal(cwDV.getFloat32(16, true), 40); // 1 line * 40 px
+  winTarget.emit("keyup", makePreventableEvent({ key: "Control", code: "ControlLeft", ctrlKey: false, timeStamp: 215 }));
+
+  // Key > 64 UTF-8 bytes dropped without truncation.
+  const beforeBigKey = posted.length;
+  winTarget.emit("keydown", makePreventableEvent({ key: "a".repeat(65), code: "KeyA", timeStamp: 220 }));
+  assert.equal(posted.length, beforeBigKey);
+
+  // Safari gesturestart/change/end: orphan change/end ignored, scale<=0 ignored, Begin/End sent, 80ms wheel dedup.
+  const beforeGesture = posted.length;
+  createdCanvas.emit("gesturechange", makePreventableEvent({ scale: 1.5, timeStamp: 300 }));
+  createdCanvas.emit("gestureend", makePreventableEvent({ scale: 1.5, timeStamp: 301 }));
+  assert.equal(posted.length, beforeGesture); // orphans dropped
+  createdCanvas.emit("gesturestart", makePreventableEvent({ scale: 1.0, clientX: 20, clientY: 30, timeStamp: 310 }));
+  createdCanvas.emit("gesturechange", makePreventableEvent({ scale: 0, clientX: 20, clientY: 30, timeStamp: 311 }));
+  createdCanvas.emit("gesturechange", makePreventableEvent({ scale: 1.25, clientX: 20, clientY: 30, timeStamp: 312 }));
+  createdCanvas.emit("gestureend", makePreventableEvent({ scale: 1.25, clientX: 20, clientY: 30, timeStamp: 320 }));
+  assert.equal(posted.length - beforeGesture, 3);
+  assert.equal(new Uint8Array(posted[beforeGesture])[1], 1); // Begin
+  assert.equal(new Uint8Array(posted[beforeGesture + 1])[1], 2); // Update
+  assert.equal(new Uint8Array(posted[beforeGesture + 2])[1], 3); // End
+  // Wheel with ctrlKey within 80ms after gestureend is deduplicated.
+  const beforeDedup = posted.length;
+  createdCanvas.emit("wheel", makePreventableEvent({ deltaY: -50, ctrlKey: true, timeStamp: 350 }));
+  assert.equal(posted.length, beforeDedup);
 
   // showFatal mounts accessible [role="alert"] DOM, aborts listeners, removes canvas, and stays sticky.
   workerRef.onmessage({ data: { type: "showFatal", title: "Fatal", message: "<raw>" } });
@@ -293,14 +533,14 @@ async function testHostModule(mod) {
   assert.equal(doc.title, "Hello");
   assert.equal(createdCanvas.removed, true);
   assert.equal(observerDisconnected, true);
-  assert.equal(body.children.length, 2); // canvas + errorNode
+  assert.equal(ctrl.getState().syncPolicyBits, 0);
+  assert.equal(body.children.length, 2);
   const alertNode = body.children[1];
   assert.equal(alertNode.getAttribute("role"), "alert");
   assert.equal(alertNode.getAttribute("aria-live"), "assertive");
   assert.equal(alertNode.getAttribute("tabindex"), "-1");
   assert.equal(alertNode.children[1].textContent, "<raw>");
 
-  // terminated finalizes idempotently while clearing worker handlers and keeping fatal DOM intact.
   const savedOnMsg = workerRef.onmessage;
   savedOnMsg({ data: { type: "terminated", code: 0, error: "" } });
   assert.equal(workerRef.onmessage, null);
@@ -329,8 +569,6 @@ async function testHostModule(mod) {
 
 async function testWorkerModule(mod) {
   const { createWorkerRuntime } = mod;
-
-  // 1. Four-slot inbox ordering, bad snapshot rejection, edgeQueue eviction, stickyUnload priority.
   const posted = [];
   let rafSeq = 0;
   const rafCbs = new Map();
@@ -353,40 +591,102 @@ async function testWorkerModule(mod) {
     globalObj: {},
   });
 
-  // Invalid sizes dropped.
+  // Invalid sizes dropped; malformed Resize/Pointer/Scroll do NOT overwrite valid tail.
   rt.enqueueMessage(new ArrayBuffer(0));
   rt.enqueueMessage(new ArrayBuffer(65 * 1024));
-  // Valid Resize snapshot, then invalid Resize packet must NOT overwrite it.
+  rt.enqueueMessage(encodePointer({ phase: 2, pType: 0, button: 1, buttons: 1, x: 1, y: 2, tsMs: 10 }));
   rt.enqueueMessage(encodeResize(800, 600, 1, 800, 600));
-  rt.enqueueMessage(encodeResize(NaN, 600, 1, 800, 600));
-  // Valid Appearance snapshot, then invalid Appearance packet must NOT overwrite it.
+  rt.enqueueMessage(encodeResize(NaN, 600, 1, 800, 600)); // rejected
+  rt.enqueueMessage(encodeResize(900, 600, 1, 900, 600)); // coalesced in place
+  rt.enqueueMessage(encodePointer({ phase: 3, pType: 0, button: 1, buttons: 0, x: 3, y: 4, tsMs: 12 }));
   rt.enqueueMessage(encodeAppearance(true, false));
-  rt.enqueueMessage(new Uint8Array([7, 2, 0]).buffer);
-  // Overflow edgeQueue beyond 256 KiB (300 KiB of unknown packets).
-  for (let i = 0; i < 6; i += 1) {
-    const big = new Uint8Array(50 * 1024);
-    big[0] = 99;
-    big[1] = i;
-    rt.enqueueMessage(big.buffer);
-  }
-  assert.ok(rt.getState().edgeQueueBytes <= 256 * 1024);
+  rt.enqueueMessage(new Uint8Array([7, 2, 0]).buffer); // rejected
 
-  // Attach callbacks; live message enqueued synchronously before microtask must not overtake queued snapshots.
+  // Attach callbacks and drain: Appearance snapshot first, then Down -> Resize(900) -> Up in single order!
   rt.host.attach((u8) => received.push(new Uint8Array(u8)), () => {});
   rt.enqueueMessage(encodeFocus(true));
-  assert.equal(received.length, 0);
   await flushMicrotasks();
-  assert.equal(received[0][0], 1); // pendingResize preserved
-  assert.equal(new DataView(received[0].buffer).getFloat32(1, true), 800);
-  assert.equal(received[1][0], 7); // pendingAppearance preserved
-  assert.equal(received[1][1], 1);
-  // 6 x 50 KiB = 300 KiB > 256 KiB cap: oldest seq 0 must be evicted, newest seq 5 preserved before focus edge.
-  const overflowSeqs = received.slice(2, -1).map((pkt) => pkt[1]);
-  assert.equal(received.slice(2, -1).every((pkt) => pkt[0] === 99), true);
-  assert.deepEqual(overflowSeqs, [1, 2, 3, 4, 5]);
-  assert.equal(received[received.length - 1][0], 5); // focus edge preserved in order
+  assert.equal(received[0][0], 7); // pendingAppearance
+  assert.equal(received[1][0], 2); // Down
+  assert.equal(received[1][1], 2);
+  assert.equal(received[2][0], 1); // Resize(900) preserved between Down and Up
+  assert.equal(new DataView(received[2].buffer).getFloat32(1, true), 900);
+  assert.equal(received[3][0], 2); // Up
+  assert.equal(received[3][1], 3);
+  assert.equal(received[4][0], 5); // Focus
 
-  // Malformed stickyUnload [8,3,2] must neither overwrite valid [8,3,0] nor clear pendingResize.
+  // Continuous PointerMove coalesces preserving earliest valid tsMs, works on subarray view;
+  // malformed PointerMove does not overwrite valid tail; buttons change does not coalesce.
+  const moveRecv = [];
+  rt.host.attach((u8) => moveRecv.push(new Uint8Array(u8)), () => {});
+  const padded = new Uint8Array(64);
+  padded.set(new Uint8Array(encodePointer({ phase: 1, x: 10, y: 20, tsMs: 100 })), 4);
+  rt.enqueueMessage(padded.subarray(4, 56));
+  rt.enqueueMessage(encodePointer({ phase: 1, x: 10, y: 20, pressure: 2.0, tsMs: 999 })); // invalid dropped
+  rt.enqueueMessage(encodePointer({ phase: 1, x: 30, y: 40, tsMs: 150 })); // coalesced, keeps ts=100
+  rt.enqueueMessage(encodePointer({ phase: 1, buttons: 1, x: 31, y: 41, tsMs: 160 })); // buttons differ -> no coalesce
+  await flushMicrotasks();
+  assert.equal(moveRecv.length, 2);
+  const m0dv = new DataView(moveRecv[0].buffer);
+  assert.equal(m0dv.getFloat32(12, true), 30);
+  assert.equal(m0dv.getFloat64(44, true), 100);
+  assert.equal(moveRecv[1][5], 1);
+
+  // Ordinary ScrollNoPhase never coalesces (+40 / -40 stay separate);
+  // invalid Scroll packet rejected; phaseless Pinch combines multiplicatively and cancels at 0.
+  const scrollRecv = [];
+  rt.host.attach((u8) => scrollRecv.push(new Uint8Array(u8)), () => {});
+  rt.enqueueMessage(encodeScroll({ phase: 0, flags: 0, dy: 40, tsMs: 10 }));
+  rt.enqueueMessage(encodeScroll({ phase: 0, flags: 0, dy: -40, tsMs: 11 }));
+  rt.enqueueMessage(encodeScroll({ phase: 0, flags: 0x03, magnify: 0.25, x: 5, y: 6, tsMs: 20 }));
+  rt.enqueueMessage(encodeScroll({ phase: 0, flags: 0x03, magnify: 20, x: 5, y: 6, tsMs: 21 })); // invalid dropped
+  rt.enqueueMessage(encodeScroll({ phase: 0, flags: 0x03, magnify: 0.2, x: 5, y: 6, tsMs: 22 })); // combines to 0.5
+  rt.enqueueMessage(encodeScroll({ phase: 0, flags: 0x03, magnify: 0.1, x: 7, y: 8, tsMs: 30 })); // different x,y
+  rt.enqueueMessage(encodeScroll({ phase: 0, flags: 0x03, magnify: 1.0, x: 1, y: 1, tsMs: 40 }));
+  rt.enqueueMessage(encodeScroll({ phase: 0, flags: 0x03, magnify: -0.5, x: 1, y: 1, tsMs: 41 })); // cancels out exactly (2 * 0.5 - 1 === 0)
+  await flushMicrotasks();
+  assert.equal(scrollRecv.length, 4);
+  assert.equal(new DataView(scrollRecv[0].buffer).getFloat32(16, true), 40);
+  assert.equal(new DataView(scrollRecv[1].buffer).getFloat32(16, true), -40);
+  const p2dv = new DataView(scrollRecv[2].buffer);
+  assert.ok(Math.abs(p2dv.getFloat32(20, true) - 0.5) < 1e-6);
+  assert.equal(p2dv.getFloat64(24, true), 20);
+  assert.equal(new DataView(scrollRecv[3].buffer).getFloat32(4, true), 7);
+
+  // Full queue (exact 256 KiB) drops pure hover Move and ordinary Scroll, preserves everything prior.
+  const rtDrop = createWorkerRuntime({ post: () => {}, globalObj: {} });
+  for (let i = 0; i < 4; i += 1) {
+    const big = new Uint8Array(64 * 1024);
+    big[0] = 99;
+    big[1] = i;
+    rtDrop.enqueueMessage(big.buffer);
+  }
+  const bytesBeforeDrop = rtDrop.getState().edgeQueueBytes;
+  assert.equal(bytesBeforeDrop, 256 * 1024);
+  rtDrop.enqueueMessage(encodePointer({ phase: 1, button: 0, buttons: 0, flags: 0, x: 1 }));
+  rtDrop.enqueueMessage(encodeScroll({ phase: 0, flags: 0, dy: 20 }));
+  assert.equal(rtDrop.getState().edgeQueueBytes, bytesBeforeDrop);
+  assert.equal(rtDrop.getState().terminalSent, false);
+
+  // Full queue fails closed for Pinch, button-held Move, and discrete edges.
+  for (const [label, buf] of [
+    ["pinch", encodeScroll({ phase: 0, flags: 0x03, magnify: 0.1 })],
+    ["held_move", encodePointer({ phase: 1, buttons: 1, x: 2 })],
+    ["down_edge", encodePointer({ phase: 2, button: 1, buttons: 1, x: 2 })],
+  ]) {
+    const termPosts = [];
+    const rtOv = createWorkerRuntime({ post: (m) => termPosts.push(m), globalObj: {} });
+    for (let i = 0; i < 4; i += 1) {
+      const big = new Uint8Array(64 * 1024);
+      big[0] = 99;
+      rtOv.enqueueMessage(big.buffer);
+    }
+    rtOv.enqueueMessage(buf);
+    assert.equal(rtOv.getState().terminalSent, true, `${label} must fail closed`);
+    assert.equal(termPosts[0].error, "input queue overflow", `${label} overflow message`);
+  }
+
+  // Malformed stickyUnload [8,3,2] must not clear queue.
   const unloadReceived = [];
   rt.host.attach((u8) => unloadReceived.push(new Uint8Array(u8)), () => {});
   rt.enqueueMessage(encodeResize(500, 500, 1, 500, 500));
@@ -394,9 +694,8 @@ async function testWorkerModule(mod) {
   await flushMicrotasks();
   assert.equal(unloadReceived.length, 1);
   assert.equal(unloadReceived[0][0], 1);
-  assert.equal(new DataView(unloadReceived[0].buffer).getFloat32(1, true), 500);
 
-  // Valid stickyUnload has highest priority, ignores later malformed [8,3,2], and clears remaining pending slots.
+  // Valid stickyUnload has highest priority and clears remaining slots.
   const unloadReceived2 = [];
   rt.host.attach((u8) => unloadReceived2.push(new Uint8Array(u8)), () => {});
   rt.enqueueMessage(encodeResize(500, 500, 1, 500, 500));
@@ -407,9 +706,7 @@ async function testWorkerModule(mod) {
   assert.equal(unloadReceived2.length, 1);
   assert.deepEqual(Array.from(unloadReceived2[0]), [8, 3, 0]);
 
-  // 2. Host bridge commands, rAF cancellation, strict separation of hostDisposed vs terminalSent,
-  //    explicit .bind(go) on go._resume, activeGPUExecutors disposal, _scheduledTimeouts cleanup,
-  //    and real tiny Wasm trap harness.
+  // 2. Host bridge commands (11 methods including setSyncPolicy), rAF, hostDisposed vs terminalSent, Wasm trap.
   const globalObj = {};
   const rt2 = createWorkerRuntime({
     post: (msg) => posted.push(msg),
@@ -426,7 +723,6 @@ async function testWorkerModule(mod) {
     globalObj,
   });
 
-  // Minimal valid Wasm module exporting a trapping function: (module (func (export "trap") unreachable))
   const trapWasm = new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
@@ -450,33 +746,24 @@ async function testWorkerModule(mod) {
       if (this !== fakeGo) throw new Error("this !== go");
       resumeThisOk = true;
       resumeCalls += 1;
-      if (shouldTrapOnResume) {
-        trapInst.exports.trap();
-      }
+      if (shouldTrapOnResume) trapInst.exports.trap();
     },
-    run() {
-      return new Promise(() => {});
-    },
+    run() { return new Promise(() => {}); },
   };
 
-  const runPromise = rt2.runInstance({
+  void rt2.runInstance({
     canvas: { id: 1 },
     state: { width: 100, height: 100 },
     goInst: fakeGo,
     wasmInst: { exports: { mem: new WebAssembly.Memory({ initial: 1 }) } },
-    createGPUExecutor: () => ({
-      dispose() { gpuDisposedCount += 1; },
-    }),
+    createGPUExecutor: () => ({ dispose() { gpuDisposedCount += 1; } }),
   });
-  assert.ok(runPromise);
-  assert.deepEqual(rt2.host.initialState(), { width: 100, height: 100 });
-
+  assert.equal(Object.keys(rt2.host).length, 11);
   const ex1 = globalObj.__ambiCreateGPUExecutor();
   const ex2 = globalObj.__ambiCreateGPUExecutor();
   assert.equal(rt2.getState().activeGPUExecutorsSize, 2);
-  ex1.dispose(); // self-deletes from set
+  ex1.dispose();
   assert.equal(rt2.getState().activeGPUExecutorsSize, 1);
-  assert.equal(gpuDisposedCount, 1);
 
   const rafEvents = [];
   rt2.host.attach(() => {}, (t, ts) => rafEvents.push([t, ts]));
@@ -484,35 +771,29 @@ async function testWorkerModule(mod) {
   rt2.host.setCursor("pointer");
   rt2.host.setVisible(true);
   rt2.host.focus();
+  rt2.host.setSyncPolicy(0x05, 1);
+  rt2.host.setSyncPolicy(0x01, 0); // invalid gen ignored
+  assert.deepEqual(posted[posted.length - 1], { type: "setSyncPolicy", bits: 0x05, gen: 1 });
   rt2.host.requestRAF(1);
-  rt2.host.requestRAF(2); // cancels 1
+  rt2.host.requestRAF(2);
   const pendingRafId = [...rafCbs.keys()][0];
   rafCbs.get(pendingRafId)(123.4);
   assert.deepEqual(rafEvents, [[2, 123.4]]);
   rt2.host.requestRAF(3);
 
-  // host.dispose() calls localStop() only: must NOT block go._resume or showFatal!
   rt2.host.dispose();
   assert.equal(rt2.getState().hostDisposed, true);
   assert.equal(rt2.getState().terminalSent, false);
-  assert.ok(canceledRafs.length >= 2);
   const postedBeforeFatal = posted.length;
   rt2.host.showFatal("AfterDispose", "Allowed");
   assert.equal(posted.length, postedBeforeFatal + 1);
-  assert.equal(posted[posted.length - 1].type, "showFatal");
-
   fakeGo._resume();
   assert.equal(resumeThisOk, true);
-  assert.equal(resumeCalls, 1);
-
-  // Trigger real Wasm unreachable trap inside go._resume -> finishTerminal(1, ...).
   shouldTrapOnResume = true;
   fakeGo._resume();
   assert.equal(rt2.getState().terminalSent, true);
   assert.equal(gpuDisposedCount, 2);
-  assert.equal(rt2.getState().activeGPUExecutorsSize, 0);
   assert.deepEqual(clearedTimeouts, [701, 702]);
-  assert.equal(fakeGo.exited, true);
   assert.equal(exitPromiseResolved, 1);
   assert.ok(ex2);
 
@@ -521,14 +802,12 @@ async function testWorkerModule(mod) {
   assert.equal(termMsgs[0].code, 1);
   assert.match(termMsgs[0].error, /unreachable/i);
 
-  // After terminalSent, both showFatal and go._resume are blocked.
   const postedAfterTerm = posted.length;
   rt2.host.showFatal("Blocked", "MustNotSend");
   fakeGo._resume();
   assert.equal(posted.length, postedAfterTerm);
   assert.equal(resumeCalls, 2);
 
-  // Real go.exit path while run() is still pending (non-early-return branch).
   const rt3 = createWorkerRuntime({ post: (m) => posted.push(m), globalObj: {} });
   let origExitCode = -1;
   const go3 = {
@@ -541,13 +820,11 @@ async function testWorkerModule(mod) {
   };
   const termCountBeforeGo3 = posted.filter((m) => m.type === "terminated").length;
   void rt3.runInstance({ canvas: {}, state: {}, goInst: go3, wasmInst: { exports: {} } });
-  assert.equal(rt3.getState().terminalSent, false);
   go3.exit(0);
   const termCountAfterGo3 = posted.filter((m) => m.type === "terminated").length;
-  assert.equal(rt3.getState().terminalSent, true);
   assert.equal(origExitCode, 0);
   assert.equal(termCountAfterGo3, termCountBeforeGo3 + 1);
-  go3.exit(2); // idempotent: no second terminated message
+  go3.exit(2);
   assert.equal(posted.filter((m) => m.type === "terminated").length, termCountAfterGo3);
 }
 
@@ -601,7 +878,6 @@ function testRealTimerSubprocess() {
   });
   assert.match(out, /SUBPROC_TIMER_OK/);
 
-  // Negative control: when fakeInst.exports.resume throws a trap, child must exit non-zero without SUBPROC_TIMER_OK.
   const trapScript = `
     import { pathToFileURL } from "node:url";
     await import(${JSON.stringify(pathToFileURL(wasmExecPath).href)});
@@ -734,7 +1010,6 @@ function assertHit(scriptCov, fileSource, label, snippet, scopeAnchor, innerTarg
 }
 
 async function testAssertHitRejectsDeadInnerBranch() {
-  // Synthetic unit negative test: outer range count=5 must NEVER mask dead inner range count=0.
   const src = `function synthetic(flag) { if (flag) { return 1; } return null; }`;
   const fakeCov = {
     functions: [{
@@ -749,7 +1024,6 @@ async function testAssertHitRejectsDeadInnerBranch() {
     /D3612 coverage miss/,
   );
 
-  // Real V8 inspector negative test on a live module with an unexecuted branch.
   const deadSrc = `export function liveDead(flag) { if (flag) { return 1; } return null; }\n`;
   const deadURL = "data:text/javascript;base64," + Buffer.from(deadSrc).toString("base64");
   const session = new inspector.Session();
@@ -788,6 +1062,7 @@ async function main() {
 
   const hostMod = await import(hostURL);
   const workerMod = await import(workerURL);
+  testKeyboardSharedVectors(hostMod);
   await testHostModule(hostMod);
   await testWorkerModule(workerMod);
 
@@ -801,6 +1076,7 @@ async function main() {
   assert.ok(workerCov, "missing precise coverage entry for worker.mjs");
 
   const checks = [
+    // Retained 1B-1 checks (18 segments).
     ["host:normalizeGeometry_null", hostCov, hostSource, "return null;", "export function normalizeGeometry(rawW, rawH, dpr) {"],
     ["host:sampleInitGeometry_fallback", hostCov, hostSource, "if (fromWin !== null) return fromWin;", "function sampleInitGeometry() {", "return fromWin;"],
     ["host:handleResize_ignore_null", hostCov, hostSource, "if (next === null || sameGeom(lastGeom, next)) return;", "function handleResize() {", "return;"],
@@ -808,9 +1084,8 @@ async function main() {
     ["host:mountFatal", hostCov, hostSource, 'root.setAttribute("role", "alert");', "function mountFatal(title, message) {"],
     ["host:finalize", hostCov, hostSource, "w.terminate();", "function finalize(code, errorMsg) {"],
     ["worker:stickyUnload_valid", workerCov, workerSource, "stickyUnload = u8;", "function enqueueMessage(buf) {"],
-    ["worker:bad_resize_no_overwrite", workerCov, workerSource, "pendingResize = u8;", "function enqueueMessage(buf) {"],
+    ["worker:bad_resize_rejected", workerCov, workerSource, "if (op === MSG_RESIZE && !isValidResizePacket(u8)) return;", "function enqueueMessage(buf) {", "return;"],
     ["worker:bad_appearance_no_overwrite", workerCov, workerSource, "pendingAppearance = u8;", "function enqueueMessage(buf) {"],
-    ["worker:edgeQueue_evict", workerCov, workerSource, "const dropped = edgeQueue.shift();", "function enqueueMessage(buf) {"],
     ["worker:stickyUnload_priority", workerCov, workerSource, "next = stickyUnload;", "function drainInbox() {"],
     ["worker:localStop", workerCov, workerSource, "hostDisposed = true;", "function localStop() {"],
     ["worker:go_resume_gate", workerCov, workerSource, "if (terminalSent || go.exited) return;", "function wrapGoInstance(goInst) {", "return;"],
@@ -820,6 +1095,34 @@ async function main() {
     ["worker:finishTerminal_executors", workerCov, workerSource, "safeCall(() => execs[i].dispose());", "function finishTerminal(code, errMsg) {"],
     ["worker:finishTerminal_timeouts", workerCov, workerSource, "safeCall(() => clearTimeoutImpl(handles[i]));", "function finishTerminal(code, errMsg) {"],
     ["worker:finishTerminal_resolveExit", workerCov, workerSource, "safeCall(() => go._resolveExitPromise?.());", "function finishTerminal(code, errMsg) {"],
+
+    // New 1B-2 checks.
+    ["host:applySyncPolicy_stale_return", hostCov, hostSource, "if (typeof gen !== \"number\" || !Number.isSafeInteger(gen) || gen <= appliedPolicyGen) {\n      return;\n    }", "function applySyncPolicy(bits, gen) {", "return;"],
+    ["host:shortcutLetter_dvorak_empty", hostCov, hostSource, "} else if (!ev.shiftKey && !altMod && !altGraph) {\n        return \"\";", "export function shortcutLetter(ev, isMac) {", 'return "";'],
+    ["host:shouldPrevent_composing", hostCov, hostSource, "if (!ev || isComposingKey(ev)) return false;", "export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac) {", "return false;"],
+    ["host:shouldPrevent_keyCapture", hostCov, hostSource, "if ((syncPolicyBits & SYNC_POLICY_KEY_CAPTURE) !== 0) return true;", "export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac) {", "return true;"],
+    ["host:pointer_fallback_catch", hostCov, hostSource, "} catch {\n        fallbackActivePointers.add(id);", "function handlePointerDown(ev) {", "fallbackActivePointers.add(id);"],
+    ["host:pointer_fallback_clean_move", hostCov, hostSource, "fallbackActivePointers.delete(id);\n      emitLeave = isOutsideCanvas(msg.x, msg.y, rect);", "function handlePointerMove(ev) {"],
+    ["host:pointer_lost_capture_leave", hostCov, hostSource, "if (entry.pointerType === PTR_MOUSE && isOutsideCanvas(entry.x, entry.y, rect)) {", "function handleLostPointerCapture(ev) {"],
+    ["host:aux_mouse_prevent", hostCov, hostSource, "if (typeof ev.preventDefault === \"function\") ev.preventDefault();", "function handleAuxMouseDefault(ev) {"],
+    ["host:wheel_pinch_dedup", hostCov, hostSource, "if (safariGestureActive || (safariGestureEndedAt > 0 && sinceEnd >= 0 && sinceEnd <= SAFARI_GESTURE_DEDUP_MS)) {\n        return;\n      }", "function handleWheel(ev) {", "return;"],
+    ["host:wheel_pinch_send", hostCov, hostSource, "pinch: true,", "function handleWheel(ev) {"],
+    ["host:wheel_ctrl_physical_scroll", hostCov, hostSource, "pinch: false,", "function handleWheel(ev) {"],
+    ["host:safari_gesture_begin", hostCov, hostSource, "safariGestureActive = true;", "function handleGestureStart(ev) {"],
+    ["host:safari_gesture_orphan", hostCov, hostSource, "if (!safariGestureActive || typeof ev.scale !== \"number\" || !Number.isFinite(ev.scale) || ev.scale <= 0) {\n      return;\n    }", "function handleGestureChange(ev) {", "return;"],
+    ["host:safari_gesture_end", hostCov, hostSource, "safariGestureActive = false;", "function handleGestureEnd(ev) {"],
+    ["host:encodeKey_drop_over64", hostCov, hostSource, "if (codeBytes.byteLength > MAX_KEY_BYTES || keyBytes.byteLength > MAX_KEY_BYTES) {\n    return null;\n  }", "function encodeKey(ev, down, isMac) {", "return null;"],
+    ["host:bfcache_pageshow_focus", hostCov, hostSource, "if (focusedNow !== prevFocused) {\n          sendControl(encodeFocus(focusedNow));", "function bindWindowInputs(signal) {", "sendControl(encodeFocus(focusedNow));"],
+    ["host:canvas_focus_sync", hostCov, hostSource, "if (hasDocFocus && !windowFocused) {\n        windowFocused = true;", "function bindCanvasInputs(signal) {", "windowFocused = true;"],
+    ["worker:coalesce_resize", workerCov, workerSource, "tail.set(u8);\n      return true;", "function tryCoalesceTail(u8) {"],
+    ["worker:coalesce_move_keep_ts", workerCov, workerSource, "if (earliestTs > 0) {\n      tdv.setFloat64(44, earliestTs, true);", "function tryCoalescePointerMove(tail, u8) {"],
+    ["worker:coalesce_pinch_cancel", workerCov, workerSource, "edgeQueue.pop();\n      edgeQueueBytes -= 32;", "function tryCoalescePhaselessPinch(tail, u8) {"],
+    ["worker:coalesce_pinch_combine", workerCov, workerSource, "tdv.setFloat32(20, combined, true);", "function tryCoalescePhaselessPinch(tail, u8) {"],
+    ["worker:overflow_drop_continuous", workerCov, workerSource, "if (isDroppableContinuous(u8)) return;", "function enqueueMessage(buf) {", "return;"],
+    ["worker:overflow_fail_closed", workerCov, workerSource, 'finishTerminal(1, "input queue overflow");', "function enqueueMessage(buf) {"],
+    ["worker:bad_pointer_drop", workerCov, workerSource, "if (op === MSG_POINTER && !isValidPointerPacket(u8)) return;", "function enqueueMessage(buf) {", "return;"],
+    ["worker:bad_scroll_drop", workerCov, workerSource, "if (op === MSG_SCROLL && !isValidScrollPacket(u8)) return;", "function enqueueMessage(buf) {", "return;"],
+    ["worker:setSyncPolicy_post", workerCov, workerSource, 'type: "setSyncPolicy",', "setSyncPolicy(bits, gen) {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

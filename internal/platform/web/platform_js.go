@@ -47,7 +47,7 @@ type pendingRAFEvent struct {
 }
 
 // Platform implements platform.Platform and platform.FatalMessageBox on top
-// of the Worker-side frozen 10-method globalThis.__ambiPlatformHost bridge.
+// of the Worker-side frozen 11-method globalThis.__ambiPlatformHost bridge.
 type Platform struct {
 	// Lifecycle state (SSOT row 1).
 	state         atomic.Uint32
@@ -56,6 +56,7 @@ type Platform struct {
 
 	// Host bridge and resident JS callbacks (SSOT row 2).
 	host        js.Value
+	perf        js.Value
 	jsFuncs     []js.Func
 	liveFuncCnt atomic.Int32
 	u8Ctor      js.Value
@@ -93,6 +94,7 @@ func New() *Platform {
 func newWithHost(host js.Value) *Platform {
 	return &Platform{
 		host:   host,
+		perf:   js.Global().Get("performance"),
 		wakeup: make(chan struct{}, 1),
 		latestGeom: geomState{
 			width:      1,
@@ -103,6 +105,38 @@ func newWithHost(host js.Value) *Platform {
 			docVisible: true,
 		},
 	}
+}
+
+func (p *Platform) workerNowEpochMs() float64 {
+	if !isHostObject(p.perf) {
+		return 0
+	}
+	origin := jsNumProp(p.perf, "timeOrigin")
+	nowFn := p.perf.Get("now")
+	if origin <= 0 || math.IsNaN(origin) || math.IsInf(origin, 0) || nowFn.Type() != js.TypeFunction {
+		return 0
+	}
+	cur := p.perf.Call("now").Float()
+	epoch := origin + cur
+	if math.IsNaN(epoch) || math.IsInf(epoch, 0) || epoch <= 0 {
+		return 0
+	}
+	return epoch
+}
+
+func (p *Platform) inputEventTime(tsMs float64) time.Time {
+	if !platform.MeasureInputTime || tsMs <= 0 || math.IsNaN(tsMs) || math.IsInf(tsMs, 0) {
+		return time.Time{}
+	}
+	nowEpoch := p.workerNowEpochMs()
+	if nowEpoch <= 0 {
+		return time.Time{}
+	}
+	diffMs := nowEpoch - tsMs
+	if math.IsNaN(diffMs) || math.IsInf(diffMs, 0) || diffMs < -2 || diffMs > 60000 {
+		return time.Time{}
+	}
+	return platform.EventTimeFromAge(time.Now(), time.Duration(diffMs*float64(time.Millisecond)))
 }
 
 // LiveJSFuncs returns the number of active resident js.Func callbacks held by p.
@@ -418,11 +452,11 @@ func (p *Platform) handleInboundBatch(batch []byte) {
 	if err != nil {
 		return
 	}
-	for _, msg := range msgs {
+	for i := range msgs {
 		if p.quitRequested.Load() {
 			return
 		}
-		p.applyControlMessage(msg)
+		p.applyControlMessage(msgs[i])
 	}
 }
 
@@ -430,11 +464,31 @@ func (p *Platform) applyControlMessage(msg ControlMessage) {
 	switch msg.Type {
 	case MsgResize:
 		p.applyResize(msg)
+	case MsgPointer:
+		if w := p.win; w != nil && !w.closed {
+			w.handlePointer(msg)
+		}
+	case MsgScroll:
+		if w := p.win; w != nil && !w.closed {
+			w.handleScroll(msg)
+		}
+	case MsgKey:
+		if w := p.win; w != nil && !w.closed {
+			w.handleKey(msg)
+		}
 	case MsgFocus:
 		p.latestGeom.focused = msg.Focused
-		if w := p.win; w != nil && !w.closed {
-			w.syncFocus()
+		w := p.win
+		if w == nil || w.closed {
+			return
 		}
+		if !msg.Focused {
+			w.cancelActiveInput()
+			if w.closed || p.quitRequested.Load() {
+				return
+			}
+		}
+		w.syncFocus()
 	case MsgVisibility:
 		p.setDocVisible(msg.DocVisible)
 	case MsgAppearance:
@@ -511,6 +565,7 @@ func (p *Platform) setDocVisible(visible bool) {
 			w.frameState = frameDeferredHidden
 			p.callHostSafe("cancelRAF")
 		}
+		w.cancelActiveInput()
 		return
 	}
 	w.pendingResumeFrame = true

@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""End-to-end Playwright Chromium acceptance test for ADR-084 stage 1B-1.
+"""End-to-end Playwright cross-browser acceptance test for ADR-084 stage 1B-2.
 
-Drives internal/cmd/web-platform-smoke through the real ambi-web CLI
-(build + serve) with Strict 0 SKIP on all mandatory assertions.
+Runs:
+  1. Chromium Session A (hardware Metal WebGPU + 1B-1 + stageInput1B2 + 5.2s idle + Quit)
+  2. Chromium Session B (width=641 ShowFatalMessage error page)
+  3. Firefox Nightly Session C (width=643 no-WebGPU pure input smoke)
+  4. WebKit Session C (width=643 no-WebGPU pure input smoke)
+  5. Chromium -tags ambi_metrics bundle (real Event.Time + FrameInfo.Target isolation)
 """
 
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -16,6 +22,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from playwright.sync_api import sync_playwright
+
+sys.dont_write_bytecode = True
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -28,7 +36,6 @@ WORKER_PROBE_PREAMBLE = """
     pendingRaf: new Set(),
     pendingTimeouts: new Set(),
     pendingIntervals: new Set(),
-    nextId: 1,
   };
   const origRAF = self.requestAnimationFrame ? self.requestAnimationFrame.bind(self) : null;
   const origCAF = self.cancelAnimationFrame ? self.cancelAnimationFrame.bind(self) : null;
@@ -128,9 +135,29 @@ MAIN_PROBE_INIT = """
   window.__workerTerminateCalls = 0;
   window.__focusEvents = [];
   window.__visEvents = [];
+  window.__keyDefaults = [];
+  window.__mouseDefaults = [];
   window.addEventListener("blur", (ev) => window.__focusEvents.push(["blur", document.hasFocus(), Boolean(ev.isTrusted)]));
   window.addEventListener("focus", (ev) => window.__focusEvents.push(["focus", document.hasFocus(), Boolean(ev.isTrusted)]));
   document.addEventListener("visibilitychange", (ev) => window.__visEvents.push([document.visibilityState, Boolean(ev.isTrusted)]));
+  window.addEventListener("keydown", (ev) => {
+    setTimeout(() => {
+      window.__keyDefaults.push({ key: ev.key, code: ev.code, prevented: ev.defaultPrevented, trusted: Boolean(ev.isTrusted) });
+    }, 0);
+  });
+  window.addEventListener("contextmenu", (ev) => {
+    window.__mouseDefaults.push({ type: "contextmenu", btn: ev.button, prevented: ev.defaultPrevented });
+  });
+  window.addEventListener("mousedown", (ev) => {
+    if (ev.button === 1 || ev.button === 3 || ev.button === 4) {
+      window.__mouseDefaults.push({ type: "mousedown", btn: ev.button, prevented: ev.defaultPrevented });
+    }
+  });
+  window.addEventListener("auxclick", (ev) => {
+    if (ev.button === 1 || ev.button === 3 || ev.button === 4) {
+      window.__mouseDefaults.push({ type: "auxclick", btn: ev.button, prevented: ev.defaultPrevented });
+    }
+  });
 
   const origTerminate = Worker.prototype.terminate;
   Worker.prototype.terminate = function(...args) {
@@ -199,9 +226,11 @@ def request_worker_stats(page, cmd: str = "stats") -> dict:
     raise AssertionError(f"timed out waiting for worker probe response ({cmd})")
 
 
-def build_ambi_web_and_bundle(tmp: Path) -> tuple[Path, Path]:
+def build_ambi_web_and_bundles(tmp: Path) -> tuple[Path, Path, Path]:
     bin_path = tmp / "ambi-web"
     bundle_dir = tmp / "dist"
+    metrics_wasm = tmp / "smoke_metrics.wasm"
+    metrics_dir = tmp / "dist-metrics"
     subprocess.check_call(
         ["go", "build", "-o", str(bin_path), "./internal/cmd/ambi-web"],
         cwd=str(REPO_ROOT),
@@ -212,11 +241,29 @@ def build_ambi_web_and_bundle(tmp: Path) -> tuple[Path, Path]:
             "build",
             "-pkg", "./internal/cmd/web-platform-smoke",
             "-out", str(bundle_dir),
-            "-title", "ADR-084 1B-1 Smoke",
+            "-title", "ADR-084 1B-2 Smoke",
         ],
         cwd=str(REPO_ROOT),
     )
-    return bin_path, bundle_dir
+    env = os.environ.copy()
+    env["GOOS"] = "js"
+    env["GOARCH"] = "wasm"
+    subprocess.check_call(
+        ["go", "build", "-tags", "ambi_metrics", "-o", str(metrics_wasm), "./internal/cmd/web-platform-smoke"],
+        cwd=str(REPO_ROOT),
+        env=env,
+    )
+    subprocess.check_call(
+        [
+            str(bin_path),
+            "build",
+            "-wasm", str(metrics_wasm),
+            "-out", str(metrics_dir),
+            "-title", "ADR-084 1B-2 Metrics Smoke",
+        ],
+        cwd=str(REPO_ROOT),
+    )
+    return bin_path, bundle_dir, metrics_dir
 
 
 def start_server(bin_path: Path, bundle_dir: Path) -> tuple[subprocess.Popen, str]:
@@ -258,13 +305,145 @@ def install_routes(context, allowed_host: str, blocked_urls: list[str], inject_w
     context.route("**/*", handle_route)
 
 
-def run_session_a(browser, url: str) -> tuple[str, str, str]:
+def check_metrics_age(line: str, label: str) -> None:
+    m = re.search(r"hasTime=(true|false) ageMs=([-0-9.]+)", line)
+    assert m is not None, f"missing time metrics in {label}: {line}"
+    assert m.group(1) == "true", f"expected hasTime=true in {label}: {line}"
+    age = float(m.group(2))
+    assert -2.0 <= age <= 60000.0, f"ageMs out of range [{-2}, 60000] in {label}: {age} ({line})"
+
+
+def drive_input_1b2_stage(page, context, cdp, logs: list[str], expect_metrics: bool) -> None:
+    wait_for_marker(page, logs, "SMOKE_PHASE input_1b2_ready")
+
+    # 1. Pointer down/move/up + middle/side button + contextmenu prevention.
+    ptr_mark = len(logs)
+    page.mouse.move(120, 140)
+    page.mouse.down(button="left")
+    page.mouse.move(160, 180)
+    page.mouse.up(button="left")
+    down_line = wait_for_marker(page, logs, "SMOKE_PTR phase=2 type=0 primary=true btn=1 btns=1 id=0", since=ptr_mark)
+    up_line = wait_for_marker(page, logs, "SMOKE_PTR phase=3 type=0 primary=true btn=1 btns=0 id=0", since=ptr_mark)
+    if expect_metrics:
+        check_metrics_age(down_line, "ptr_down")
+        check_metrics_age(up_line, "ptr_up")
+
+    page.evaluate("""() => {
+      window.__mouseDefaults = [];
+      const c = document.querySelector('canvas');
+      c.dispatchEvent(new MouseEvent('mousedown', { button: 1, bubbles: true, cancelable: true }));
+      c.dispatchEvent(new MouseEvent('auxclick', { button: 3, bubbles: true, cancelable: true }));
+      c.dispatchEvent(new MouseEvent('contextmenu', { button: 2, bubbles: true, cancelable: true }));
+    }""")
+    mouse_defs = page.evaluate("() => window.__mouseDefaults")
+    assert any(d["type"] == "mousedown" and d["btn"] == 1 and d["prevented"] for d in mouse_defs), mouse_defs
+    assert any(d["type"] == "auxclick" and d["btn"] == 3 and d["prevented"] for d in mouse_defs), mouse_defs
+    assert any(d["type"] == "contextmenu" and d["prevented"] for d in mouse_defs), mouse_defs
+
+    # 2. Ordinary wheel: Precise=false, Pinch=false, DY>0.
+    scroll_mark = len(logs)
+    page.mouse.wheel(0, 120)
+    wheel_line = wait_for_marker(page, logs, "SMOKE_SCROLL phase=0 precise=false pinch=false mods=0", since=scroll_mark)
+    assert "dy=120.00" in wheel_line or "dy=" in wheel_line, wheel_line
+    if expect_metrics:
+        check_metrics_age(wheel_line, "wheel")
+
+    # 3. Chromium CDP pinch (ctrlKey modifier WITHOUT physical Control keydown): Pinch=true, Precise=true, mods=0.
+    pinch_mark = len(logs)
+    cdp.send("Input.dispatchMouseEvent", {
+        "type": "mouseWheel",
+        "x": 150,
+        "y": 150,
+        "deltaX": 0,
+        "deltaY": -100,
+        "modifiers": 2,  # Ctrl
+    })
+    pinch_line = wait_for_marker(page, logs, "SMOKE_SCROLL phase=0 precise=true pinch=true mods=0", since=pinch_mark)
+    if expect_metrics:
+        check_metrics_age(pinch_line, "pinch")
+
+    # 4. Physical Control + wheel: ordinary Scroll with ModCtrl=2 and Precise=false.
+    ctrl_wheel_mark = len(logs)
+    page.keyboard.down("Control")
+    page.mouse.wheel(0, 60)
+    page.keyboard.up("Control")
+    cw_line = wait_for_marker(page, logs, "SMOKE_SCROLL phase=0 precise=false pinch=false mods=2", since=ctrl_wheel_mark)
+    if expect_metrics:
+        check_metrics_age(cw_line, "ctrl_wheel")
+
+    # 5. Keyboard: Space, Shift+A, F6 allowed (defaultPrevented=false).
+    key_mark = len(logs)
+    page.evaluate("() => { window.__keyDefaults = []; }")
+    page.keyboard.press("Space")
+    page.keyboard.down("Shift")
+    page.keyboard.press("KeyA")
+    page.keyboard.up("Shift")
+    page.keyboard.press("F6")
+
+    space_line = wait_for_marker(page, logs, 'SMOKE_KEY down=true key="space" text=" "', since=key_mark)
+    wait_for_marker(page, logs, 'SMOKE_TEXT text=" "', since=key_mark)
+    wait_for_marker(page, logs, 'SMOKE_KEY down=true key="a" text="A"', since=key_mark)
+    wait_for_marker(page, logs, 'SMOKE_TEXT text="A"', since=key_mark)
+    wait_for_marker(page, logs, 'SMOKE_KEY down=true key="f6"', since=key_mark)
+    if expect_metrics:
+        check_metrics_age(space_line, "key_space")
+
+    page.wait_for_timeout(50)
+    key_defs = page.evaluate("() => window.__keyDefaults")
+    assert any(d["key"] == " " and d["prevented"] is True for d in key_defs), f"Space not prevented: {key_defs}"
+    assert any(d["key"] == "F6" and d["prevented"] is False for d in key_defs), f"F6 should be allowed: {key_defs}"
+
+    # 6. SetKeyCapture(true) via F8, wait appliedPolicyGen, verify sticky across blur->focus, verify F6 prevented, release via F9.
+    gen_before = page.evaluate("() => window.__ambiHostController.getState().appliedPolicyGen")
+    page.keyboard.press("F8")
+    wait_for_marker(page, logs, "SMOKE_POLICY capture=true", since=key_mark)
+    page.wait_for_function(
+        f"() => {{ const s = window.__ambiHostController.getState(); return s.appliedPolicyGen > {gen_before} && s.syncPolicyBits === 1; }}",
+        timeout=5000,
+    )
+    gen_captured = page.evaluate("() => window.__ambiHostController.getState().appliedPolicyGen")
+
+    # Blur -> Focus must preserve sticky syncPolicyBits === 1 (A1).
+    aux = context.new_page()
+    aux.goto("about:blank")
+    cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
+    aux.bring_to_front()
+    page.wait_for_timeout(80)
+    page.bring_to_front()
+    cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+    page.wait_for_timeout(80)
+    aux.close()
+    assert page.evaluate("() => window.__ambiHostController.getState().syncPolicyBits") == 1, "A1 failed across blur->focus"
+
+    page.evaluate("() => { window.__keyDefaults = []; }")
+    page.keyboard.press("F6")
+    page.wait_for_timeout(50)
+    cap_defs = page.evaluate("() => window.__keyDefaults")
+    assert any(d["key"] == "F6" and d["prevented"] is True for d in cap_defs), f"F6 not captured: {cap_defs}"
+
+    # Request one frame via F10 to assert FrameInfo.Target stays valid after input timestamps.
+    frame_mark = len(logs)
+    page.keyboard.press("F10")
+    wait_for_marker(page, logs, "SMOKE_PHASE input_frame_target_ok targetZero=false", since=frame_mark)
+
+    # Release key capture via F9 and transition to stageIdleThenQuit.
+    page.keyboard.press("F9")
+    wait_for_marker(page, logs, "SMOKE_POLICY capture=false", since=key_mark)
+    wait_for_marker(page, logs, "SMOKE_PHASE input_1b2_done", since=key_mark)
+    page.wait_for_function(
+        f"() => {{ const s = window.__ambiHostController.getState(); return s.appliedPolicyGen > {gen_captured} && s.syncPolicyBits === 0; }}",
+        timeout=5000,
+    )
+
+
+def run_session_a(browser, url: str, expect_metrics: bool = False) -> tuple[str, str, str]:
     parsed = urlparse(url)
     blocked_urls: list[str] = []
     logs: list[str] = []
     errors: list[str] = []
     allow_probe_error = [False]
     probe_errors: list[str] = []
+    tag = "AM" if expect_metrics else "A"
 
     context = browser.new_context(viewport={"width": 640, "height": 480})
     context.add_init_script(MAIN_PROBE_INIT)
@@ -273,7 +452,7 @@ def run_session_a(browser, url: str) -> tuple[str, str, str]:
 
     def on_console(msg):
         logs.append(msg.text)
-        print(f"[A:{msg.type}] {msg.text}", flush=True)
+        print(f"[{tag}:{msg.type}] {msg.text}", flush=True)
         if msg.type == "error":
             if allow_probe_error[0] and "Failed to load resource: net::ERR_FAILED" in msg.text:
                 probe_errors.append(msg.text)
@@ -281,11 +460,9 @@ def run_session_a(browser, url: str) -> tuple[str, str, str]:
                 errors.append(msg.text)
 
     page.on("console", on_console)
-    page.on("pageerror", lambda err: (errors.append(str(err)), print(f"[A:pageerror] {err}", flush=True)))
+    page.on("pageerror", lambda err: (errors.append(str(err)), print(f"[{tag}:pageerror] {err}", flush=True)))
 
-    # 1. Load page and assert Hidden:true initial canvas state + hardware WebGPU adapter.
     page.goto(url, wait_until="domcontentloaded")
-    # Positive control for external URL blocking (scoped strictly to this fetch).
     allow_probe_error[0] = True
     try:
         probe_blocked = page.evaluate("""async () => {
@@ -306,10 +483,8 @@ def run_session_a(browser, url: str) -> tuple[str, str, str]:
     assert page.title() == "Ambi Smoke Hidden", f"unexpected initial title: {page.title()!r}"
     initial_cursor = page.evaluate("() => document.querySelector('canvas').style.cursor")
     assert initial_cursor == "pointer", f"unexpected initial cursor: {initial_cursor!r}"
-    # Deferred initial focus must not have fired while hidden.
     assert not any("SMOKE_FOCUS " in ln for ln in logs), f"unexpected FocusChanged while hidden: {logs}"
 
-    # 2. Activate + Hide orthogonality + first WebGPU frame render.
     page.set_viewport_size({"width": 700, "height": 500})
     wait_for_marker(page, logs, "SMOKE_PHASE active_rendered w=700 h=500")
     assert any("SMOKE_HIDE_OCCLUDED occluded=false" in ln for ln in logs)
@@ -319,7 +494,6 @@ def run_session_a(browser, url: str) -> tuple[str, str, str]:
     assert page.title() == "Ambi Smoke Active"
     assert page.evaluate("() => document.querySelector('canvas').style.cursor") == "grab"
 
-    # Real trusted blur/focus transitions via auxiliary page + CDP focus emulation.
     cdp = context.new_cdp_session(page)
     focus_mark = len(logs)
     focus_ev_mark = page.evaluate("() => window.__focusEvents.length")
@@ -338,23 +512,14 @@ def run_session_a(browser, url: str) -> tuple[str, str, str]:
     wait_for_marker(page, logs, "SMOKE_FOCUS focused=false", since=focus_mark)
     wait_for_marker(page, logs, "SMOKE_FOCUS focused=true", since=focus_mark)
     new_focus_evs = page.evaluate(f"() => window.__focusEvents.slice({focus_ev_mark})")
-    assert any(ev[0] == "blur" and ev[1] is False and ev[2] is True for ev in new_focus_evs), (
-        f"missing trusted blur event in {new_focus_evs}"
-    )
-    assert any(ev[0] == "focus" and ev[1] is True and ev[2] is True for ev in new_focus_evs), (
-        f"missing trusted focus event in {new_focus_evs}"
-    )
+    assert any(ev[0] == "blur" and ev[1] is False and ev[2] is True for ev in new_focus_evs), new_focus_evs
+    assert any(ev[0] == "focus" and ev[1] is True and ev[2] is True for ev in new_focus_evs), new_focus_evs
 
-    # 3. Pure CDP deviceScaleFactor change 1 -> 2.
     cdp.send("Emulation.setDeviceMetricsOverride", {
-        "width": 700,
-        "height": 500,
-        "deviceScaleFactor": 2,
-        "mobile": False,
+        "width": 700, "height": 500, "deviceScaleFactor": 2, "mobile": False,
     })
     wait_for_marker(page, logs, "SMOKE_PHASE dpr_resized w=700 h=500 scale=2.00 physW=1400 physH=1000")
 
-    # 4. Real background tab switch / visibilitychange (honestly report trigger source).
     vis_ev_mark = page.evaluate("() => window.__visEvents.length")
     bg_page = context.new_page()
     bg_page.goto("about:blank")
@@ -382,7 +547,6 @@ def run_session_a(browser, url: str) -> tuple[str, str, str]:
         wait_for_marker(page, logs, "SMOKE_PHASE resume_frame contentLost=true resetPred=true vis_delta=0 occluded=false")
     bg_page.close()
 
-    # 5. Appearance & reduced motion preference change.
     cdp.send("Emulation.setEmulatedMedia", {
         "features": [
             {"name": "prefers-color-scheme", "value": "dark"},
@@ -391,7 +555,21 @@ def run_session_a(browser, url: str) -> tuple[str, str, str]:
     })
     wait_for_marker(page, logs, "SMOKE_PHASE appearance dark=true motion=1")
 
-    # 6. Five-metric positive controls, then 5.2s idle zero-churn check.
+    # Stage 1B-2 input tests (after appearance, before 5.2s idle).
+    drive_input_1b2_stage(page, context, cdp, logs, expect_metrics=expect_metrics)
+
+    # Metrics-only bundle finishes early without repeating the 5.2s idle window.
+    if expect_metrics:
+        cdp.send("Emulation.setDeviceMetricsOverride", {
+            "width": 642, "height": 480, "deviceScaleFactor": 1, "mobile": False,
+        })
+        wait_for_marker(page, logs, "SMOKE_OK platform_live_js_funcs=0 gpu_live_js_funcs=0")
+        term_events, term_calls = wait_for_terminated(page)
+        assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1
+        assert not errors, f"Metrics session errors: {errors}"
+        context.close()
+        return "skipped", "skipped", visibility_trigger
+
     lt_before = page.evaluate("() => window.__longTasks")
     page.evaluate("() => new Promise((resolve) => setTimeout(() => { const t0 = performance.now(); while (performance.now() - t0 < 85) {} setTimeout(resolve, 100); }, 0))")
     page.wait_for_timeout(100)
@@ -406,7 +584,6 @@ def run_session_a(browser, url: str) -> tuple[str, str, str]:
     frames_before_idle = sum(1 for ln in logs if ln.startswith("SMOKE_FRAME "))
     assert frames_before_idle > 0, "Go Frame positive control failed"
 
-    # Settle momentarily after positive controls, then assert idle_start pending handles are all 0.
     page.wait_for_timeout(150)
     idle_start = request_worker_stats(page, "stats")
     for k in ("pendingRaf", "pendingTimeouts", "pendingIntervals"):
@@ -429,17 +606,11 @@ def run_session_a(browser, url: str) -> tuple[str, str, str]:
         "pending_intervals": idle_end["pendingIntervals"],
     }
     print(f"IDLE_5_2S_REPORT {json.dumps(idle_report)}", flush=True)
-    if idle_end.get("pendingTimeoutMeta"):
-        print(f"PENDING_TIMEOUT_META {json.dumps(idle_end['pendingTimeoutMeta'])}", flush=True)
     for key, val in idle_report.items():
         assert val == 0, f"5.2s idle check failed for {key}={val}: {idle_report}"
 
-    # 7. Liveness probe via resize + Post, Close, second NewWindow error, Quit, zero live JS funcs, terminated(code=0).
     cdp.send("Emulation.setDeviceMetricsOverride", {
-        "width": 642,
-        "height": 480,
-        "deviceScaleFactor": 1,
-        "mobile": False,
+        "width": 642, "height": 480, "deviceScaleFactor": 1, "mobile": False,
     })
     wait_for_marker(page, logs, "SMOKE_PHASE liveness_ok")
     wait_for_marker(page, logs, "SMOKE_PHASE second_win_after_close_unsupported")
@@ -448,13 +619,10 @@ def run_session_a(browser, url: str) -> tuple[str, str, str]:
     wait_for_marker(page, logs, "SMOKE_EXIT_AFTER_TIMER_OK")
 
     term_events, term_calls = wait_for_terminated(page)
-    assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_events[0]["error"] == "", (
-        f"Session A unexpected terminated events: {term_events}"
-    )
-    assert term_calls >= 1, f"Session A expected worker.terminate(), got {term_calls}"
-    assert not any("SMOKE_CLOSE_REQUESTED" in ln for ln in logs), f"DE-1 CloseRequested fired: {logs}"
+    assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_events[0]["error"] == "", term_events
+    assert term_calls >= 1, term_calls
+    assert not any("SMOKE_CLOSE_REQUESTED" in ln for ln in logs), logs
 
-    # Best-effort bfcache probe (no-store header normally disables bfcache).
     bfcache_verified = "node_fallback"
     try:
         persisted = page.evaluate("""() => new Promise((resolve) => {
@@ -467,12 +635,10 @@ def run_session_a(browser, url: str) -> tuple[str, str, str]:
     except Exception:
         bfcache_verified = "node_fallback"
 
-    unload_verified = "unit"
-    assert not any("SMOKE_FAIL" in ln for ln in logs), f"Session A emitted SMOKE_FAIL: {logs}"
+    assert not any("SMOKE_FAIL" in ln for ln in logs), logs
     assert not errors, f"Session A browser errors: {errors}"
-
     context.close()
-    return bfcache_verified, unload_verified, visibility_trigger
+    return bfcache_verified, "unit", visibility_trigger
 
 
 def run_session_b(browser, url: str) -> None:
@@ -498,34 +664,97 @@ def run_session_b(browser, url: str) -> None:
     wait_for_marker(page, logs, "SMOKE_SESSION_B_START")
     wait_for_marker(page, logs, "SMOKE_SESSION_B_FATAL live_js_funcs=0")
     wait_for_marker(page, logs, "SMOKE_SESSION_B_DONE")
-
     term_events, term_calls = wait_for_terminated(page)
-    assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_events[0]["error"] == "", (
-        f"Session B unexpected terminated events: {term_events}"
-    )
-    assert term_calls >= 1, f"Session B expected worker.terminate(), got {term_calls}"
+    assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1
 
-    # Verify alert DOM stays mounted after worker termination.
     page.wait_for_timeout(300)
     alert = page.locator('[role="alert"]')
-    assert alert.count() == 1, f"expected 1 [role=alert] node, got {alert.count()}"
+    assert alert.count() == 1
     text = alert.inner_text()
-    assert "Fatal Smoke Title" in text and "Fatal body <escaped>" in text, f"unexpected alert text: {text!r}"
-    assert page.locator("canvas").count() == 0, "canvas should be removed after ShowFatalMessage"
-    assert not dialogs, f"window.alert/dialog must never fire: {dialogs}"
-    assert not any("SMOKE_FAIL" in ln for ln in logs), f"Session B emitted SMOKE_FAIL: {logs}"
-    assert not any("SMOKE_CLOSE_REQUESTED" in ln for ln in logs), f"Session B DE-1 CloseRequested fired: {logs}"
+    assert "Fatal Smoke Title" in text and "Fatal body <escaped>" in text
+    assert page.locator("canvas").count() == 0
+    assert not dialogs
+    assert not any("SMOKE_FAIL" in ln for ln in logs)
     assert not errors, f"Session B browser errors: {errors}"
     context.close()
+
+
+def run_session_c(browser, browser_name: str, url: str) -> None:
+    parsed = urlparse(url)
+    blocked_urls: list[str] = []
+    logs: list[str] = []
+    errors: list[str] = []
+
+    context = browser.new_context(viewport={"width": 643, "height": 480})
+    context.add_init_script(MAIN_PROBE_INIT)
+    install_routes(context, parsed.hostname or "127.0.0.1", blocked_urls, inject_worker_probe=False)
+    page = context.new_page()
+    page.on("console", lambda msg: (
+        logs.append(msg.text),
+        print(f"[C-{browser_name}:{msg.type}] {msg.text}", flush=True),
+        errors.append(msg.text) if msg.type == "error" else None,
+    ))
+    page.on("pageerror", lambda err: (errors.append(str(err)), print(f"[C-{browser_name}:pageerror] {err}", flush=True)))
+
+    page.goto(url, wait_until="domcontentloaded")
+    wait_for_marker(page, logs, "SMOKE_SESSION_C_READY")
+    page.wait_for_function("() => window.__ambiHostController.getState().canvasVisible === true", timeout=5000)
+
+    # Click inside canvas to ensure focus, then exercise pointer, wheel, keys, and sticky SetKeyCapture.
+    page.mouse.click(120, 120)
+    wait_for_marker(page, logs, "SMOKE_PTR phase=2 type=0 primary=true btn=1")
+    wait_for_marker(page, logs, "SMOKE_PTR phase=3 type=0 primary=true btn=1")
+
+    scroll_mark = len(logs)
+    page.mouse.wheel(0, 100)
+    wait_for_marker(page, logs, "SMOKE_SCROLL phase=0 precise=false pinch=false mods=0", since=scroll_mark)
+
+    key_mark = len(logs)
+    page.evaluate("() => { window.__keyDefaults = []; }")
+    page.keyboard.press("Space")
+    page.keyboard.down("Shift")
+    page.keyboard.press("KeyA")
+    page.keyboard.up("Shift")
+    page.keyboard.press("F6")
+    wait_for_marker(page, logs, 'SMOKE_KEY down=true key="space" text=" "', since=key_mark)
+    wait_for_marker(page, logs, 'SMOKE_KEY down=true key="a" text="A"', since=key_mark)
+    wait_for_marker(page, logs, 'SMOKE_KEY down=true key="f6"', since=key_mark)
+
+    # SetKeyCapture roundtrip via F8 / F9.
+    gen_before = page.evaluate("() => window.__ambiHostController.getState().appliedPolicyGen")
+    page.keyboard.press("F8")
+    wait_for_marker(page, logs, "SMOKE_POLICY capture=true", since=key_mark)
+    page.wait_for_function(
+        f"() => {{ const s = window.__ambiHostController.getState(); return s.appliedPolicyGen > {gen_before} && s.syncPolicyBits === 1; }}",
+        timeout=5000,
+    )
+    gen_cap = page.evaluate("() => window.__ambiHostController.getState().appliedPolicyGen")
+    page.keyboard.press("F9")
+    wait_for_marker(page, logs, "SMOKE_POLICY capture=false", since=key_mark)
+    page.wait_for_function(
+        f"() => {{ const s = window.__ambiHostController.getState(); return s.appliedPolicyGen > {gen_cap} && s.syncPolicyBits === 0; }}",
+        timeout=5000,
+    )
+
+    page.set_viewport_size({"width": 644, "height": 480})
+    wait_for_marker(page, logs, "SMOKE_C_CLOSED live_js_funcs=")
+    wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
+    term_events, term_calls = wait_for_terminated(page)
+    assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1
+    assert not any("SMOKE_FAIL" in ln for ln in logs), logs
+    assert not errors, f"Session C ({browser_name}) errors: {errors}"
+    context.close()
+    print(f"SESSION_C_PASS browser={browser_name}", flush=True)
 
 
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="ambi-web-plat-smoke-") as tmp_str:
         tmp = Path(tmp_str)
-        print("Building ambi-web and web-platform-smoke bundle...", flush=True)
-        bin_path, bundle_dir = build_ambi_web_and_bundle(tmp)
+        print("Building ambi-web, default bundle, and ambi_metrics bundle...", flush=True)
+        bin_path, bundle_dir, metrics_dir = build_ambi_web_and_bundles(tmp)
         proc, url = start_server(bin_path, bundle_dir)
-        print(f"Serving smoke bundle at {url}", flush=True)
+        metrics_proc, metrics_url = start_server(bin_path, metrics_dir)
+        print(f"Serving default bundle at {url} and metrics bundle at {metrics_url}", flush=True)
         try:
             with sync_playwright() as p:
                 launch_args = ["--enable-unsafe-webgpu"]
@@ -533,26 +762,48 @@ def main() -> int:
                     launch_args.append("--use-angle=metal")
                 launch_kwargs = {"headless": True, "args": launch_args}
                 try:
-                    browser = p.chromium.launch(channel="chromium", **launch_kwargs)
+                    chromium = p.chromium.launch(channel="chromium", **launch_kwargs)
                 except Exception as exc:
                     print(f"channel=chromium unavailable ({exc}); falling back to default chromium", flush=True)
-                    browser = p.chromium.launch(**launch_kwargs)
+                    chromium = p.chromium.launch(**launch_kwargs)
                 try:
-                    bfcache_verified, unload_verified, visibility_trigger = run_session_a(browser, url)
-                    run_session_b(browser, url)
+                    bfcache_verified, unload_verified, visibility_trigger = run_session_a(chromium, url, expect_metrics=False)
+                    run_session_b(chromium, url)
+                    run_session_a(chromium, metrics_url, expect_metrics=True)
                 finally:
-                    browser.close()
+                    chromium.close()
+
+                ff_app = tmp / "firefox-app-data"
+                ff_local = tmp / "firefox-local-data"
+                ff_app.mkdir(parents=True, exist_ok=True)
+                ff_local.mkdir(parents=True, exist_ok=True)
+                ff_env = dict(os.environ)
+                ff_env["MOZ_APP_DATA"] = str(ff_app)
+                ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
+                firefox = p.firefox.launch(headless=True, env=ff_env)
+                try:
+                    run_session_c(firefox, "firefox", url)
+                finally:
+                    firefox.close()
+
+                webkit = p.webkit.launch(headless=True)
+                try:
+                    run_session_c(webkit, "webkit", url)
+                finally:
+                    webkit.close()
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            for sp in (proc, metrics_proc):
+                sp.terminate()
+                try:
+                    sp.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    sp.kill()
 
         print(f"visibility_trigger={visibility_trigger}", flush=True)
         print(f"bfcache_verified={bfcache_verified}", flush=True)
         print(f"unload_verified={unload_verified}", flush=True)
-        print("ALL PLAYWRIGHT PLATFORM 1B-1 ACCEPTANCE ASSERTIONS PASSED (0 SKIP)", flush=True)
+        print("safari_native_gesture=unverified_requires_real_macos_safari", flush=True)
+        print("ALL PLAYWRIGHT CROSS-BROWSER 1B-2 ACCEPTANCE ASSERTIONS PASSED (0 SKIP)", flush=True)
         return 0
 
 

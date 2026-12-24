@@ -15,6 +15,19 @@ const (
 	frameDeferredHidden
 )
 
+const maxSafeJSInt uint64 = (1 << 53) - 1
+
+// webInputState groups per-window pointer, pinch, key-capture, and reentry
+// generation state (SSOT row 7, UI thread only).
+type webInputState struct {
+	pointers      webPointerState
+	pinch         webPinchState
+	keyCapture    bool
+	syncPolicyGen uint64
+	visGen        uint64
+	cancelGen     uint64
+}
+
 // Window implements platform.Window, platform.BufferSizer, and
 // platform.Occlusion for the single OffscreenCanvas in a Worker session.
 type Window struct {
@@ -36,6 +49,9 @@ type Window struct {
 	hasRAFAnchor       bool
 	rafAnchorTime      time.Time
 	rafAnchorTsMs      float64
+
+	// Input and SyncPolicy state (SSOT row 7, UI thread only).
+	input webInputState
 }
 
 var (
@@ -44,8 +60,118 @@ var (
 	_ platform.Occlusion   = (*Window)(nil)
 )
 
+func (w *Window) acceptsInput() bool {
+	return w != nil && !w.closed && w.shown && w.plat.latestGeom.docVisible
+}
+
 func (w *Window) canPresent() bool {
-	return !w.closed && w.shown && w.plat.latestGeom.docVisible
+	return w.acceptsInput()
+}
+
+func (w *Window) inputStepAborted(gen uint64) bool {
+	return w.closed || w.plat.quitRequested.Load() || !w.acceptsInput() || w.input.cancelGen != gen
+}
+
+func (w *Window) syncPolicyBits() uint8 {
+	var bits uint8
+	if w.input.keyCapture {
+		bits |= SyncPolicyKeyCapture
+	}
+	return bits & SyncPolicyValidMask
+}
+
+func (w *Window) pushSyncPolicy(bits uint8) {
+	if w.input.syncPolicyGen >= maxSafeJSInt {
+		return
+	}
+	w.input.syncPolicyGen++
+	w.plat.callHostSafe("setSyncPolicy", bits&SyncPolicyValidMask, w.input.syncPolicyGen)
+}
+
+func (w *Window) cancelActiveInput() {
+	w.input.cancelGen++
+	ptrs := w.input.pointers.cancelAll(time.Time{})
+	pinchEnd, hasPinch := w.input.pinch.cancel(time.Time{})
+	// Drain the already-detached cancellation batch unless the window closed or
+	// quit was requested; re-entrant Hide() bumps cancelGen for outer batches
+	// but must not truncate remaining Leave or ScrollEnd pairs.
+	for i := range ptrs {
+		if w.closed || w.plat.quitRequested.Load() {
+			return
+		}
+		w.handler.Pointer(ptrs[i])
+	}
+	if hasPinch && !w.closed && !w.plat.quitRequested.Load() {
+		w.handler.Scroll(pinchEnd)
+	}
+}
+
+func (w *Window) dispatchPointerBatch(batch pointerBatch, gen uint64) bool {
+	for i := range batch.n {
+		if w.inputStepAborted(gen) {
+			return false
+		}
+		w.handler.Pointer(batch.events[i])
+	}
+	return !w.inputStepAborted(gen)
+}
+
+func (w *Window) handlePointer(msg ControlMessage) {
+	if !w.acceptsInput() {
+		return
+	}
+	at := w.plat.inputEventTime(msg.TimestampMs)
+	gen := w.input.cancelGen
+	retired := w.input.pointers.retireConflictingPointer(msg, at)
+	if !w.dispatchPointerBatch(retired, gen) {
+		return
+	}
+	batch := w.input.pointers.step(msg, at, w.plat.DoubleClickInterval())
+	w.dispatchPointerBatch(batch, gen)
+}
+
+func (w *Window) handleScroll(msg ControlMessage) {
+	if !w.acceptsInput() {
+		return
+	}
+	at := w.plat.inputEventTime(msg.TimestampMs)
+	gen := w.input.cancelGen
+	if endEv, needEnd := w.input.pinch.retireIfNeeded(msg, at); needEnd {
+		w.handler.Scroll(endEv)
+		if w.inputStepAborted(gen) {
+			return
+		}
+	}
+	ev, ok := w.input.pinch.step(msg, at)
+	if !ok || w.inputStepAborted(gen) {
+		return
+	}
+	w.handler.Scroll(ev)
+}
+
+func deliverText(h platform.Handler, text string, at time.Time) {
+	if platform.MeasureInputTime {
+		platform.NoteInputTime(h, at)
+		defer platform.NoteInputTime(h, time.Time{})
+	}
+	h.Text(text)
+}
+
+func (w *Window) handleKey(msg ControlMessage) {
+	if !w.acceptsInput() {
+		return
+	}
+	at := w.plat.inputEventTime(msg.TimestampMs)
+	ev, ok := translateKey(msg, at)
+	if !ok {
+		return
+	}
+	gen := w.input.cancelGen
+	consumed := w.handler.Key(ev)
+	if consumed || w.inputStepAborted(gen) || !ev.TextInputCandidate {
+		return
+	}
+	deliverText(w.handler, ev.Text, at)
 }
 
 func (w *Window) scheduleRAF() {
@@ -159,28 +285,36 @@ func (w *Window) SetCursor(c platform.Cursor) {
 	w.plat.callHostSafe("setCursor", CursorCSS(c))
 }
 
-// SetTextInput is a no-op in stage 1B-1.
+// SetTextInput is a no-op in stage 1B-2.
 func (w *Window) SetTextInput(*platform.TextInput) {}
 
-// CommitsCompositionOnBlur reports false in stage 1B-1.
+// CommitsCompositionOnBlur reports false in stage 1B-2.
 func (w *Window) CommitsCompositionOnBlur() bool { return false }
 
-// SetKeyCapture is a no-op in stage 1B-1.
-func (w *Window) SetKeyCapture(bool) {}
+// SetKeyCapture persistently records the sticky key-capture intent and pushes
+// the unidirectional SyncPolicy bitmask to the main thread with a monotonic
+// generation. Blur, Hide, and document occlusion never clear this intent.
+func (w *Window) SetKeyCapture(on bool) {
+	if w.closed || w.input.keyCapture == on {
+		return
+	}
+	w.input.keyCapture = on
+	w.pushSyncPolicy(w.syncPolicyBits())
+}
 
-// PublishesAccessibility reports false in stage 1B-1.
+// PublishesAccessibility reports false in stage 1B-2.
 func (w *Window) PublishesAccessibility() bool { return false }
 
-// SetAccessibility is a no-op in stage 1B-1.
+// SetAccessibility is a no-op in stage 1B-2.
 func (w *Window) SetAccessibility(*platform.AXNode) {}
 
-// SyncHosts is a no-op in stage 1B-1.
+// SyncHosts is a no-op in stage 1B-2.
 func (w *Window) SyncHosts([]platform.HostSpec) {}
 
-// HostCommand returns platform.ErrUnsupported in stage 1B-1.
+// HostCommand returns platform.ErrUnsupported in stage 1B-2.
 func (w *Window) HostCommand(string, any) error { return platform.ErrUnsupported }
 
-// HostSnapshot returns a zero HostImage in stage 1B-1.
+// HostSnapshot returns a zero HostImage in stage 1B-2.
 func (w *Window) HostSnapshot(string) platform.HostImage { return platform.HostImage{} }
 
 // Activate shows a hidden window, focuses the canvas, schedules a frame only
@@ -190,6 +324,7 @@ func (w *Window) Activate() {
 	if w.closed {
 		return
 	}
+	w.input.visGen++
 	if w.shown {
 		w.plat.callHostSafe("focus")
 		return
@@ -207,10 +342,17 @@ func (w *Window) Activate() {
 	}
 }
 
-// Hide hides the canvas without changing Occluded(), cancels any scheduled rAF,
-// and reports VisibilityChanged(false) followed by focus synchronization.
+// Hide cancels active pointers and pinch gestures, then hides the canvas
+// without mutating Occluded() or sticky keyCapture intent, cancels any
+// scheduled rAF, and reports VisibilityChanged(false) followed by focus sync.
 func (w *Window) Hide() {
 	if w.closed || !w.shown {
+		return
+	}
+	w.input.visGen++
+	gen := w.input.visGen
+	w.cancelActiveInput()
+	if w.closed || !w.shown || w.input.visGen != gen {
 		return
 	}
 	w.shown = false
@@ -229,16 +371,23 @@ func (w *Window) Hide() {
 // Minimize is a no-op on Web.
 func (w *Window) Minimize() {}
 
-// ToggleMaximize is a no-op in stage 1B-1.
+// ToggleMaximize is a no-op in stage 1B-2.
 func (w *Window) ToggleMaximize() {}
 
-// Close marks the window closed, cancels pending rAF, hides the canvas, clears
-// the active window slot, and calls Handler.Closed exactly once.
+// Close marks the window closed, resets input state without emitting Cancel or
+// ScrollEnd, clears sticky keyCapture on the main thread, cancels pending rAF,
+// hides the canvas, clears the active window slot, and calls Handler.Closed once.
 func (w *Window) Close() {
 	if w.closed {
 		return
 	}
 	w.closed = true
+	w.input.visGen++
+	w.input.cancelGen++
+	w.input.pointers.reset()
+	w.input.pinch.reset()
+	w.input.keyCapture = false
+	w.pushSyncPolicy(0)
 	w.pendingResumeFrame = false
 	w.frameState = frameIdle
 	w.rafTicket++

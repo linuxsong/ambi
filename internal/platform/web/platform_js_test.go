@@ -23,6 +23,7 @@ type mockHost struct {
 	cursors    []string
 	visibles   []bool
 	focusCalls int
+	policies   [][2]uint64
 	fatals     [][2]string
 	disposed   int
 	funcs      []js.Func
@@ -70,6 +71,10 @@ func newMockHost(initObj map[string]any) *mockHost {
 		m.focusCalls++
 		return nil
 	})
+	add("setSyncPolicy", func(args []js.Value) any {
+		m.policies = append(m.policies, [2]uint64{uint64(args[0].Float()), uint64(args[1].Float())})
+		return nil
+	})
 	add("showFatal", func(args []js.Value) any {
 		m.fatals = append(m.fatals, [2]string{args[0].String(), args[1].String()})
 		return nil
@@ -98,12 +103,25 @@ func (m *mockHost) sendBytes(data []byte) {
 type recordingHandler struct {
 	frames        []platform.FrameInfo
 	resizes       [][3]float32
+	pointers      []platform.PointerEvent
+	scrolls       []platform.ScrollEvent
+	keys          []platform.KeyEvent
+	texts         []string
+	textTimes     []time.Time
+	notedTime     time.Time
+	order         []string
 	focuses       []bool
 	visibles      []bool
 	closedCnt     int
 	closeReqCnt   int
 	closePanicMsg string
+	keyConsume    bool
+	onPointer     func(platform.PointerEvent)
+	onScroll      func(platform.ScrollEvent)
+	onKey         func(platform.KeyEvent) bool
 }
+
+func (h *recordingHandler) NoteInputTime(t time.Time) { h.notedTime = t }
 
 func (h *recordingHandler) Frame(info platform.FrameInfo) { h.frames = append(h.frames, info) }
 func (h *recordingHandler) Resized(w, ht, s float32) {
@@ -115,13 +133,38 @@ func (h *recordingHandler) TitleBarChanged() {}
 func (h *recordingHandler) WindowRegionAt(float32, float32) platform.WindowRegion {
 	return platform.WindowRegionClient
 }
-func (h *recordingHandler) Pointer(platform.PointerEvent) {}
-func (h *recordingHandler) Scroll(platform.ScrollEvent)   {}
-func (h *recordingHandler) Key(platform.KeyEvent) bool    { return false }
-func (h *recordingHandler) Text(string)                   {}
-func (h *recordingHandler) Preedit(string, int)           {}
-func (h *recordingHandler) ReplaceText(int, int, string)  {}
-func (h *recordingHandler) SelectText(int, int)           {}
+func (h *recordingHandler) Pointer(ev platform.PointerEvent) {
+	h.pointers = append(h.pointers, ev)
+	if ev.Phase == platform.PointerCancel {
+		h.order = append(h.order, "ptrCancel")
+	}
+	if h.onPointer != nil {
+		h.onPointer(ev)
+	}
+}
+func (h *recordingHandler) Scroll(ev platform.ScrollEvent) {
+	h.scrolls = append(h.scrolls, ev)
+	if ev.Pinch && ev.Phase == platform.ScrollEnd {
+		h.order = append(h.order, "pinchEnd")
+	}
+	if h.onScroll != nil {
+		h.onScroll(ev)
+	}
+}
+func (h *recordingHandler) Key(ev platform.KeyEvent) bool {
+	h.keys = append(h.keys, ev)
+	if h.onKey != nil {
+		return h.onKey(ev)
+	}
+	return h.keyConsume
+}
+func (h *recordingHandler) Text(s string) {
+	h.texts = append(h.texts, s)
+	h.textTimes = append(h.textTimes, h.notedTime)
+}
+func (h *recordingHandler) Preedit(string, int)          {}
+func (h *recordingHandler) ReplaceText(int, int, string) {}
+func (h *recordingHandler) SelectText(int, int)          {}
 func (h *recordingHandler) TextState() (platform.TextState, bool) {
 	return platform.TextState{}, false
 }
@@ -129,8 +172,13 @@ func (h *recordingHandler) TextRect(int, int) (float32, float32, float32, float3
 	return 0, 0, 0, 0, false
 }
 func (h *recordingHandler) TextIndexAt(float32, float32) int { return -1 }
-func (h *recordingHandler) FocusChanged(f bool)              { h.focuses = append(h.focuses, f) }
-func (h *recordingHandler) VisibilityChanged(v bool)         { h.visibles = append(h.visibles, v) }
+func (h *recordingHandler) FocusChanged(f bool) {
+	h.focuses = append(h.focuses, f)
+	if !f {
+		h.order = append(h.order, "focusFalse")
+	}
+}
+func (h *recordingHandler) VisibilityChanged(v bool) { h.visibles = append(h.visibles, v) }
 func (h *recordingHandler) CloseRequested() bool {
 	h.closeReqCnt++
 	return true
@@ -351,7 +399,6 @@ func TestWindowFrameStateAndOrthogonalOcclusion(t *testing.T) {
 		// Drive live onRAF through the event loop so takePendingRAF executes.
 		w.RequestFrame()
 		mh.onRAF.Invoke(mh.rafCalls[2], math.NaN())
-		// Drain pending initial syncFocus post (if queued) and pendingRAF via dispatchOnce.
 		for p.dispatchOnce() {
 		}
 		w.RequestFrame()
@@ -415,6 +462,204 @@ func TestWindowFrameStateAndOrthogonalOcclusion(t *testing.T) {
 	}
 	if h.closeReqCnt != 0 {
 		t.Fatalf("CloseRequested called %d times, want 0 (DE-1)", h.closeReqCnt)
+	}
+}
+
+func TestWindowInputRoutingSyncPolicyAndReentry(t *testing.T) {
+	mh := newMockHost(map[string]any{
+		"width": 640, "height": 480, "scale": 1, "physWidth": 640, "physHeight": 480, "focused": true, "docVisible": true,
+	})
+	defer mh.release()
+
+	p := newWithHost(mh.obj)
+	h := &recordingHandler{}
+	err := p.Run(func() {
+		win, err := p.NewWindow(platform.WindowOptions{}, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := win.(*Window)
+
+		// Sticky SetKeyCapture survives Hide/Focus(false)/docVisible(false) (A1).
+		w.SetKeyCapture(true)
+		w.SetKeyCapture(true) // duplicate ignored
+		if len(mh.policies) != 1 || mh.policies[0] != [2]uint64{uint64(SyncPolicyKeyCapture), 1} {
+			t.Fatalf("unexpected policies after SetKeyCapture(true): %v", mh.policies)
+		}
+		w.Hide()
+		w.Activate()
+		p.setDocVisible(false)
+		p.setDocVisible(true)
+		p.applyControlMessage(ControlMessage{Type: MsgFocus, Focused: false})
+		p.applyControlMessage(ControlMessage{Type: MsgFocus, Focused: true})
+		if !w.input.keyCapture || len(mh.policies) != 1 {
+			t.Fatalf("A1 violated: keyCapture=%t policies=%v", w.input.keyCapture, mh.policies)
+		}
+
+		// Input dropped while occluded.
+		p.setDocVisible(false)
+		p.applyControlMessage(ControlMessage{Type: MsgKey, KeyDown: true, Key: "a", KeyCode: "KeyA"})
+		if len(h.keys) != 0 {
+			t.Fatalf("input delivered while occluded: %+v", h.keys)
+		}
+		p.setDocVisible(true)
+
+		// Activate inside Hide's cancelActiveInput aborts the pending Hide via visGen.
+		p.applyControlMessage(ControlMessage{
+			Type: MsgPointer, PointerPhase: platform.PointerDown, PointerType: platform.PointerMouse,
+			Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, X: 10, Y: 20,
+		})
+		h.onPointer = func(ev platform.PointerEvent) {
+			if ev.Phase == platform.PointerCancel {
+				w.Activate()
+			}
+		}
+		w.Hide()
+		h.onPointer = nil
+		if !w.shown {
+			t.Fatal("Activate during Hide cancelActiveInput must abort Hide via visGen")
+		}
+
+		// MsgFocus(false) cancels active pointer + pinch BEFORE FocusChanged(false),
+		// even when PointerCancel re-entrantly calls Hide().
+		h.order = nil
+		p.applyControlMessage(ControlMessage{
+			Type: MsgPointer, PointerPhase: platform.PointerDown, PointerType: platform.PointerTouch,
+			PointerID: 42, X: 10, Y: 20,
+		})
+		p.applyControlMessage(ControlMessage{
+			Type: MsgScroll, ScrollPhase: platform.ScrollBegin, Pinch: true, Precise: true, X: 10, Y: 20,
+		})
+		sawTouchLeave := false
+		h.onPointer = func(ev platform.PointerEvent) {
+			if ev.Phase == platform.PointerCancel && ev.Type == platform.PointerTouch {
+				w.Hide()
+			}
+			if ev.Phase == platform.PointerLeave && ev.Type == platform.PointerTouch {
+				sawTouchLeave = true
+				h.order = append(h.order, "touchLeave")
+			}
+		}
+		p.applyControlMessage(ControlMessage{Type: MsgFocus, Focused: false})
+		h.onPointer = nil
+		if !sawTouchLeave || w.shown {
+			t.Fatalf("reentrant Hide in cancelActiveInput truncated Leave or left shown: leave=%t shown=%t order=%v", sawTouchLeave, w.shown, h.order)
+		}
+		// Hide() inside cancelActiveInput fires focusFalse once synchronously; the
+		// detached Leave and ScrollEnd pairs must still drain completely, and the
+		// outer syncFocus() must remain idempotent.
+		if len(h.order) != 4 || h.order[0] != "ptrCancel" || h.order[1] != "focusFalse" || h.order[2] != "touchLeave" || h.order[3] != "pinchEnd" {
+			t.Fatalf("MsgFocus(false) reentrant order = %v, want [ptrCancel focusFalse touchLeave pinchEnd]", h.order)
+		}
+		w.Activate()
+
+		// setDocVisible(false) commits docVisible=false and still emits active Cancel + ScrollEnd.
+		p.applyControlMessage(ControlMessage{
+			Type: MsgPointer, PointerPhase: platform.PointerDown, PointerType: platform.PointerMouse,
+			Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, X: 10, Y: 20,
+		})
+		p.applyControlMessage(ControlMessage{
+			Type: MsgScroll, ScrollPhase: platform.ScrollBegin, Pinch: true, Precise: true, X: 10, Y: 20,
+		})
+		h.order = nil
+		p.setDocVisible(false)
+		if len(h.order) != 2 || h.order[0] != "ptrCancel" || h.order[1] != "pinchEnd" {
+			t.Fatalf("setDocVisible(false) cancel order = %v, want [ptrCancel pinchEnd]", h.order)
+		}
+		p.setDocVisible(true)
+
+		// Two-phase pointer conflict retirement aborts step() if retirement hides the window.
+		p.applyControlMessage(ControlMessage{
+			Type: MsgPointer, PointerPhase: platform.PointerDown, PointerType: platform.PointerTouch, PointerID: 5, X: 1, Y: 2,
+		})
+		ptrBefore := len(h.pointers)
+		h.onPointer = func(ev platform.PointerEvent) {
+			if ev.Phase == platform.PointerCancel {
+				w.Hide()
+			}
+		}
+		p.applyControlMessage(ControlMessage{
+			Type: MsgPointer, PointerPhase: platform.PointerDown, PointerType: platform.PointerPen, PointerID: 5, X: 3, Y: 4,
+		})
+		h.onPointer = nil
+		// Only Cancel from retirement ran; Leave and new Pen Down were aborted.
+		if len(h.pointers) != ptrBefore+1 {
+			t.Fatalf("expected retirement abort after Cancel, delta=%d", len(h.pointers)-ptrBefore)
+		}
+		w.Activate()
+
+		// Two-phase pinch retirement aborts incoming wheel if ScrollEnd hides the window.
+		p.applyControlMessage(ControlMessage{
+			Type: MsgScroll, ScrollPhase: platform.ScrollBegin, Pinch: true, Precise: true, X: 5, Y: 6,
+		})
+		scrollBefore := len(h.scrolls)
+		h.onScroll = func(ev platform.ScrollEvent) {
+			if ev.Pinch && ev.Phase == platform.ScrollEnd {
+				w.Hide()
+			}
+		}
+		p.applyControlMessage(ControlMessage{Type: MsgScroll, ScrollPhase: platform.ScrollNoPhase, DY: 40})
+		h.onScroll = nil
+		if len(h.scrolls) != scrollBefore+1 {
+			t.Fatalf("expected scroll abort after pinch retire, delta=%d", len(h.scrolls)-scrollBefore)
+		}
+		w.Activate()
+
+		// handleKey delivers Text via deliverText only when unconsumed and not aborted.
+		nowMs := p.workerNowEpochMs()
+		h.texts = nil
+		h.textTimes = nil
+		p.applyControlMessage(ControlMessage{
+			Type: MsgKey, KeyDown: true, Key: "A", KeyCode: "KeyA", Mods: platform.ModShift, TimestampMs: nowMs,
+		})
+		if len(h.texts) != 1 || h.texts[0] != "A" {
+			t.Fatalf("expected delivered Text \"A\", got %v", h.texts)
+		}
+		if platform.MeasureInputTime {
+			if h.keys[len(h.keys)-1].Time.IsZero() || h.textTimes[0].IsZero() {
+				t.Fatalf("expected non-zero input time under ambi_metrics: key=%v text=%v", h.keys[len(h.keys)-1].Time, h.textTimes[0])
+			}
+			if !h.notedTime.IsZero() {
+				t.Fatalf("NoteInputTime was not cleared after deliverText: %v", h.notedTime)
+			}
+			// Out-of-range timestamps must produce zero Event.Time.
+			if got := p.inputEventTime(nowMs - 70000); !got.IsZero() {
+				t.Fatalf("stale ts returned non-zero time: %v", got)
+			}
+			if got := p.inputEventTime(0); !got.IsZero() {
+				t.Fatalf("zero ts returned non-zero time: %v", got)
+			}
+		} else if !h.keys[len(h.keys)-1].Time.IsZero() {
+			t.Fatalf("expected zero Event.Time without ambi_metrics, got %v", h.keys[len(h.keys)-1].Time)
+		}
+
+		// Consumed key suppresses Text delivery.
+		h.keyConsume = true
+		p.applyControlMessage(ControlMessage{Type: MsgKey, KeyDown: true, Key: "b", KeyCode: "KeyB"})
+		h.keyConsume = false
+		if len(h.texts) != 1 {
+			t.Fatalf("consumed key must not deliver Text: %v", h.texts)
+		}
+
+		// SetKeyCapture(false), Close resets keyCapture and sends gen=3 policy 0.
+		w.SetKeyCapture(false)
+		if len(mh.policies) != 2 || mh.policies[1] != [2]uint64{0, 2} {
+			t.Fatalf("unexpected policy after SetKeyCapture(false): %v", mh.policies)
+		}
+		w.input.syncPolicyGen = maxSafeJSInt
+		w.pushSyncPolicy(SyncPolicyKeyCapture) // fail-closed guard
+		if len(mh.policies) != 2 {
+			t.Fatalf("syncPolicyGen overflow emitted policy: %v", mh.policies)
+		}
+		w.input.syncPolicyGen = 2
+		w.Close()
+		if len(mh.policies) != 3 || mh.policies[2] != [2]uint64{0, 3} {
+			t.Fatalf("Close did not reset SyncPolicy: %v", mh.policies)
+		}
+		p.Quit()
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

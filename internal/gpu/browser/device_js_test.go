@@ -72,6 +72,8 @@ func installNodeExecutorHarness(t *testing.T) {
       liveTextures: [],
       mappedAtCallback: [],
       asyncCallbacksAfterClose: 0,
+      cancelOpenCalls: 0,
+      disposeCalls: 0,
     };
     const makeBuf = (desc) => {
       const b = {
@@ -202,6 +204,14 @@ func installNodeExecutorHarness(t *testing.T) {
         pendingWork.shift()();
       }
     };
+    const flushLastWorkDone = () => {
+      if (pendingWork.length > 0) {
+        pendingWork.pop()();
+      }
+      while (pendingWork.length > 0) {
+        pendingWork.shift()();
+      }
+    };
 
     const listeners = new Map();
     let triggerLost;
@@ -264,9 +274,13 @@ func installNodeExecutorHarness(t *testing.T) {
     };
     const emitLost = (msg) => triggerLost({ message: msg });
 
+    let triggerAdapterInfo;
     const adapter = {
-      info: { device: 'MockGPU', architecture: 'MockArch', description: 'Node mock WebGPU' },
+      info: opts.asyncAdapterInfo ? undefined : { device: 'MockGPU', architecture: 'MockArch', description: 'Node mock WebGPU' },
       isFallbackAdapter: false,
+      requestAdapterInfo: opts.asyncAdapterInfo
+        ? () => new Promise((resolve) => { triggerAdapterInfo = resolve; })
+        : undefined,
       requestDevice() {
         if (opts.rejectDevice) return Promise.reject(new Error('device rejected'));
         if (opts.delayDevice) {
@@ -300,21 +314,30 @@ func installNodeExecutorHarness(t *testing.T) {
         canvases,
         getWasmMemory: memGetter,
       });
+      const origCancelOpen = lastExec.cancelOpen;
+      lastExec.cancelOpen = function() {
+        stats.cancelOpenCalls++;
+        return origCancelOpen();
+      };
+      const origDispose = lastExec.dispose;
+      lastExec.dispose = function() {
+        stats.disposeCalls++;
+        origDispose();
+        if (opts.throwOnDispose) {
+          throw new Error('dispose boom');
+        }
+      };
       if (opts.throwOnOpen) {
         lastExec.open = function() {
           throw new Error('open sync throw');
         };
       }
-      if (opts.throwOnDispose) {
-        const origDispose = lastExec.dispose;
-        lastExec.dispose = function() {
-          origDispose();
-          throw new Error('dispose boom');
-        };
-      }
       return lastExec;
     };
-    return { stats, canvases, device, flushWorkDone, emitUncaptured, emitLost, getLastExec: () => lastExec };
+    const resolveAdapterInfo = (info) => {
+      if (triggerAdapterInfo) triggerAdapterInfo(info);
+    };
+    return { stats, canvases, device, flushWorkDone, flushLastWorkDone, emitUncaptured, emitLost, resolveAdapterInfo, getLastExec: () => lastExec };
   };
 })(` + "'" + b64 + "'" + `);
 `
@@ -441,6 +464,30 @@ func TestOpenCloseErrorsAndEpoch(t *testing.T) {
 	waitMicrotasks(60 * time.Millisecond)
 	if envLate.Get("stats").Get("destroyedDevices").Int() != 1 {
 		t.Fatalf("late GPUDevice not destroyed on canceled Open: %d", envLate.Get("stats").Get("destroyedDevices").Int())
+	}
+
+	// [P1-1] device.lost during async adapter.requestAdapterInfo() must preserve
+	// StageDeviceLost and original message instead of parseOpenError(undefined).
+	envLostOpen := newMockEnv(t, map[string]any{"asyncAdapterInfo": true})
+	openErrCh := make(chan error, 1)
+	go func() {
+		_, err := Open(context.Background())
+		openErrCh <- err
+	}()
+	waitMicrotasks(15 * time.Millisecond)
+	envLostOpen.Call("emitLost", "open lost")
+	openLostErr := <-openErrCh
+	if st, ok := webgpu.StageOf(openLostErr); !ok || st != webgpu.StageDeviceLost {
+		t.Fatalf("Open during asyncAdapterInfo lost stage = (%v, %v), err=%v", st, ok, openLostErr)
+	}
+	if !strings.Contains(openLostErr.Error(), "open lost") || strings.Contains(openLostErr.Error(), "<undefined>") {
+		t.Fatalf("Open during asyncAdapterInfo lost err = %v", openLostErr)
+	}
+	if envLostOpen.Get("stats").Get("destroyedDevices").Int() != 1 || envLostOpen.Get("stats").Get("cancelOpenCalls").Int() != 1 || envLostOpen.Get("stats").Get("disposeCalls").Int() != 1 {
+		t.Fatalf("abortOpen cleanup stats unexpected: destroyed=%d cancel=%d dispose=%d",
+			envLostOpen.Get("stats").Get("destroyedDevices").Int(),
+			envLostOpen.Get("stats").Get("cancelOpenCalls").Int(),
+			envLostOpen.Get("stats").Get("disposeCalls").Int())
 	}
 }
 
@@ -790,7 +837,7 @@ func TestMapReadReentrancyErrorAndWaitIdleRace(t *testing.T) {
 		close(closeDone)
 	}()
 	waitMicrotasks(10 * time.Millisecond)
-	envRace.Call("flushWorkDone")
+	envRace.Call("flushLastWorkDone")
 	<-waitDone
 	<-closeDone
 	if dRace.LiveJSFuncs() != 0 {
@@ -820,6 +867,17 @@ func TestMapReadReentrancyErrorAndWaitIdleRace(t *testing.T) {
 		t.Fatal("registerAsyncIfOpen succeeded on faulted device")
 	} else if st, ok := webgpu.StageOf(regErr); !ok || st != webgpu.StageDevice {
 		t.Fatalf("registerAsyncIfOpen fault stage = (%v, %v), want StageDevice", st, ok)
+	}
+
+	// [P2-1] Regression: PushErrorScope rechecks openAndOK() after d.flush() returns nil.
+	newMockEnv(t, map[string]any{"syncThrowOnWorkDone": true})
+	dScopeFlush := openMockDevice(t)
+	defer dScopeFlush.Close()
+	bScopeBarrier := dScopeFlush.CreateBuffer(webgpu.BufferDescriptor{Label: "swb", Size: 16, Usage: webgpu.BufferUsageCopyDestination})
+	dScopeFlush.WriteBuffer(bScopeBarrier, 0, []byte{1, 2, 3, 4})
+	dScopeFlush.ReleaseBuffer(bScopeBarrier)
+	if err := dScopeFlush.PushErrorScope("validation"); err == nil || !strings.Contains(err.Error(), "sync workDone boom") {
+		t.Fatalf("PushErrorScope after sync fault in flush = %v, want sync workDone boom", err)
 	}
 }
 
@@ -903,12 +961,21 @@ func TestPanicsCloseDisposeErrorScopesAndWriteDirect(t *testing.T) {
 		t.Fatalf("suspended PopErrorScope after Close = %v, want ErrDeviceClosed", err)
 	}
 
-	// Open with synchronous throw inside exec.open must clean up callbacks via defer.
-	newMockEnv(t, map[string]any{"throwOnOpen": true})
+	// Open with synchronous throw inside exec.open must rethrow and clean up callbacks via defer.
+	envThrowOpen := newMockEnv(t, map[string]any{"throwOnOpen": true})
+	var openPanic any
 	func() {
-		defer func() { _ = recover() }()
+		defer func() { openPanic = recover() }()
 		_, _ = Open(context.Background())
 	}()
+	if openPanic == nil {
+		t.Fatal("expected Open to propagate synchronous panic from exec.open")
+	}
+	if envThrowOpen.Get("stats").Get("cancelOpenCalls").Int() != 1 || envThrowOpen.Get("stats").Get("disposeCalls").Int() != 1 {
+		t.Fatalf("throwOnOpen did not run abortOpen cleanup: cancel=%d dispose=%d",
+			envThrowOpen.Get("stats").Get("cancelOpenCalls").Int(),
+			envThrowOpen.Get("stats").Get("disposeCalls").Int())
+	}
 
 	big := make([]byte, MaxStagingBytes+1)
 	ensureLiveWasmMem()
@@ -998,17 +1065,19 @@ func TestPanicsCloseDisposeErrorScopesAndWriteDirect(t *testing.T) {
 	fakeMem.Set("buffer", buf1)
 	envSwap := newMockEnv(t, map[string]any{"useFakeMemory": true, "fakeMemoryObj": fakeMem})
 	swapExec := js.Global().Get("__ambiCreateGPUExecutor").Invoke()
-	dv1 := js.Global().Get("DataView").New(buf1)
-	dv1.Call("setUint32", 0, 1, true)
+	u8v1 := js.Global().Get("Uint8Array").New(buf1)
+	u8v1.SetIndex(0, opFlushWrites)
 	swapExec.Call("open", 1, js.Global().Call("eval", "({ onSubmitDone() {}, onMapDone() {}, onDeviceEvent() {}, onAsyncResult() {} })"))
 	waitMicrotasks(10 * time.Millisecond)
-	// First flush caches buf1; swapping fakeMem.buffer to buf2 must refresh viewU8/viewDV.
-	if msg := swapExec.Call("flush", 0, 0, 0, 0).String(); msg != "" {
+	// First non-empty flush executes refreshMemory() and caches buf1.
+	if msg := swapExec.Call("flush", 0, 1, 0, 0).String(); msg != "" {
 		t.Fatalf("first fake flush failed: %s", msg)
 	}
-	fakeMem.Set("buffer", buf2)
+	// Poison buf1 with invalid opcode 0xff so reading stale cachedBuf would fail.
+	u8v1.SetIndex(0, 0xff)
 	u8v2 := js.Global().Get("Uint8Array").New(buf2)
 	u8v2.SetIndex(0, opFlushWrites)
+	fakeMem.Set("buffer", buf2)
 	if msg := swapExec.Call("flush", 0, 1, 0, 0).String(); msg != "" {
 		t.Fatalf("flush after buffer swap failed: %s", msg)
 	}

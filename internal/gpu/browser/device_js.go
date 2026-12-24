@@ -138,6 +138,9 @@ func Open(ctx context.Context) (*Device, error) {
 	select {
 	case res := <-ch:
 		if !res.ok {
+			if res.err != nil {
+				return nil, res.err
+			}
 			return nil, parseOpenError(res.payload)
 		}
 		d.adapter = parseAdapterInfo(res.payload)
@@ -566,6 +569,9 @@ func (d *Device) PushErrorScope(filter string) error {
 		if err := d.flush(); err != nil {
 			return err
 		}
+		if !d.openAndOK() {
+			return d.closedOrFaultErr()
+		}
 	}
 	if errMsg := d.exec.Call("pushErrorScope", filter).String(); errMsg != "" {
 		return errors.New(errMsg)
@@ -581,6 +587,9 @@ func (d *Device) PopErrorScope(ctx context.Context) error {
 	if d.enc.hasPending() {
 		if err := d.flush(); err != nil {
 			return err
+		}
+		if !d.openAndOK() {
+			return d.closedOrFaultErr()
 		}
 	}
 	reqID, ch, err := d.registerAsyncIfOpen()
@@ -620,18 +629,20 @@ func (d *Device) flush() error {
 		return nil
 	}
 	var cmdPtr, stagingPtr uintptr
-	cmdLen := len(d.enc.cmdBuf)
-	stagingLen := len(d.enc.stagingBuf)
+	cmdBuf := d.enc.cmdBuf
+	stagingBuf := d.enc.stagingBuf
+	cmdLen := len(cmdBuf)
+	stagingLen := len(stagingBuf)
 	if cmdLen > 0 {
-		cmdPtr = uintptr(unsafe.Pointer(unsafe.SliceData(d.enc.cmdBuf)))
+		cmdPtr = uintptr(unsafe.Pointer(unsafe.SliceData(cmdBuf)))
 	}
 	if stagingLen > 0 {
-		stagingPtr = uintptr(unsafe.Pointer(unsafe.SliceData(d.enc.stagingBuf)))
+		stagingPtr = uintptr(unsafe.Pointer(unsafe.SliceData(stagingBuf)))
 	}
 	d.flushCount.Add(1)
 	errMsg := d.exec.Call("flush", cmdPtr, cmdLen, stagingPtr, stagingLen).String()
-	runtime.KeepAlive(d.enc.cmdBuf)
-	runtime.KeepAlive(d.enc.stagingBuf)
+	runtime.KeepAlive(cmdBuf)
+	runtime.KeepAlive(stagingBuf)
 	if errMsg != "" {
 		err := errors.New(errMsg)
 		d.recordFault(webgpu.StageDevice, false, err)

@@ -458,6 +458,7 @@ export function createGPUExecutor({ canvases, getWasmMemory }) {
   }
 
   function handleSyncCreateSurface(argDV) {
+    requireDevice();
     if (argDV.byteLength < 16) throw new RangeError("CreateSurface arg too short");
     const surfH = readSafeU64FromDV(argDV, 0);
     const canvasID = readSafeU64FromDV(argDV, 8);

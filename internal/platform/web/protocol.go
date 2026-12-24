@@ -4,13 +4,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
 const (
 	// DefaultCanvasID is the single OffscreenCanvas identifier registered by
-	// the Worker host in stage 1B-1.
+	// the Worker host.
 	DefaultCanvasID uint64 = 1
 
 	// MaxControlBatchBytes is the maximum allowed inbound binary control batch size.
@@ -22,25 +23,85 @@ const (
 	MaxScale float32 = 16
 	// MaxPhysicalSize is the upper bound for physical buffer width and height.
 	MaxPhysicalSize = 16384
+
+	// MaxInputCoord bounds pointer and scroll coordinates in logical pixels.
+	MaxInputCoord float32 = 1e6
+	// MaxInputDelta bounds scroll deltas in logical pixels.
+	MaxInputDelta float32 = 1e6
+	// MaxContactSize bounds touch and pen contact dimensions in logical pixels.
+	MaxContactSize float32 = 16384
+	// MaxTiltDeg bounds pen tilt angles in degrees.
+	MaxTiltDeg float32 = 90
+	// MaxTwistDeg is the exclusive upper bound for pen twist in degrees.
+	MaxTwistDeg float32 = 360
+	// MaxTimestampMs bounds epoch millisecond event timestamps.
+	MaxTimestampMs float64 = 1e15
+	// MaxKeyBytes bounds UTF-8 byte length for MsgKey code and key fields.
+	MaxKeyBytes = 64
+	// MinPinchMagnify is the exclusive lower bound for pinch magnify steps.
+	MinPinchMagnify float32 = -1
+	// MaxPinchMagnify is the inclusive upper bound for pinch magnify steps.
+	MaxPinchMagnify float32 = 10
+	// MaxKeyLocation is the highest standard DOM KeyboardEvent.location value.
+	MaxKeyLocation uint8 = 3
 )
 
-// Control message opcodes. Values 2..4 are reserved for stage 1B-2 input events
-// and rejected in stage 1B-1.
+// Control and input message opcodes.
 const (
 	MsgResize        uint8 = 1
+	MsgPointer       uint8 = 2
+	MsgScroll        uint8 = 3
+	MsgKey           uint8 = 4
 	MsgFocus         uint8 = 5
 	MsgVisibility    uint8 = 6
 	MsgAppearance    uint8 = 7
 	MsgPageLifecycle uint8 = 8
 )
 
-// Fixed wire sizes (including the leading opcode byte) for each control message.
+// Fixed wire sizes (including the leading opcode byte) for each message.
+// MsgKey has a 16-byte header followed by codeLen and keyLen UTF-8 bytes.
 const (
 	ResizePayloadSize     = 21
+	PointerPayloadSize    = 52
+	ScrollPayloadSize     = 32
+	KeyHeaderSize         = 16
 	FocusPayloadSize      = 2
 	VisibilityPayloadSize = 2
 	AppearancePayloadSize = 3
 	LifecyclePayloadSize  = 3
+)
+
+// Wire flag bits for MsgPointer, MsgScroll, and MsgKey.
+const (
+	// PointerFlagEraser marks an active pen eraser or inverted tip.
+	// Bit 0 is reserved (Primary is owned exclusively by Go).
+	PointerFlagEraser     uint8 = 1 << 1
+	pointerFlagsValidMask uint8 = PointerFlagEraser
+
+	ScrollFlagPrecise    uint8 = 1 << 0
+	ScrollFlagPinch      uint8 = 1 << 1
+	scrollFlagsValidMask uint8 = ScrollFlagPrecise | ScrollFlagPinch
+
+	KeyFlagDown       uint8 = 1 << 0
+	KeyFlagRepeat     uint8 = 1 << 1
+	KeyFlagAltGraph   uint8 = 1 << 2
+	KeyFlagIsMac      uint8 = 1 << 3
+	KeyFlagComposing  uint8 = 1 << 4
+	keyFlagsValidMask uint8 = KeyFlagDown | KeyFlagRepeat | KeyFlagAltGraph | KeyFlagIsMac | KeyFlagComposing
+
+	modifiersValidMask uint8 = uint8(platform.ModShift | platform.ModCtrl | platform.ModAlt | platform.ModCmd)
+	buttonsValidMask   uint8 = uint8(platform.PointerButtonsPrimary |
+		platform.PointerButtonsSecondary |
+		platform.PointerButtonsMiddle |
+		platform.PointerButtonsBack |
+		platform.PointerButtonsForward)
+)
+
+// SyncPolicy bitmask synchronized unidirectionally from Go to the main thread.
+const (
+	SyncPolicyKeyCapture      uint8 = 1 << 0
+	SyncPolicyTextInputActive uint8 = 1 << 2
+	SyncPolicyValidMask       uint8 = SyncPolicyKeyCapture | SyncPolicyTextInputActive
 )
 
 // LifecyclePhase identifies browser page lifecycle transitions carried by MsgPageLifecycle.
@@ -59,7 +120,7 @@ var (
 	ErrControlBatchTooLarge = errors.New("platform/web: control batch exceeds 64 KiB")
 	// ErrTruncatedControlMsg indicates insufficient bytes for a message payload.
 	ErrTruncatedControlMsg = errors.New("platform/web: truncated control message")
-	// ErrUnknownControlMsg indicates an unknown or reserved opcode (including 2..4).
+	// ErrUnknownControlMsg indicates an unknown message opcode.
 	ErrUnknownControlMsg = errors.New("platform/web: unknown control message opcode")
 	// ErrInvalidControlValue indicates a field value outside the protocol domain.
 	ErrInvalidControlValue = errors.New("platform/web: invalid control message value")
@@ -67,19 +128,61 @@ var (
 	ErrLifecycleMixedBatch = errors.New("platform/web: page lifecycle message cannot be mixed in a batch")
 )
 
-// ControlMessage is one decoded inbound browser control event.
+// ControlMessage is one decoded inbound browser control or input event.
 type ControlMessage struct {
-	Type          uint8
-	Width         float32
-	Height        float32
-	Scale         float32
-	PhysWidth     int
-	PhysHeight    int
+	Type uint8
+
+	// Resize geometry.
+	Width      float32
+	Height     float32
+	Scale      float32
+	PhysWidth  int
+	PhysHeight int
+
+	// Focus, visibility, appearance, and page lifecycle.
 	Focused       bool
 	DocVisible    bool
 	Dark          bool
 	ReducedMotion bool
 	Phase         LifecyclePhase
+
+	// Shared input metadata.
+	Mods        platform.Modifiers
+	TimestampMs float64
+	X           float32
+	Y           float32
+
+	// Pointer fields (MsgPointer).
+	PointerPhase  platform.PointerPhase
+	PointerType   platform.PointerType
+	Eraser        bool
+	Button        platform.PointerButton
+	Buttons       platform.PointerButtons
+	PointerID     int32
+	Pressure      float32
+	TiltX         float32
+	TiltY         float32
+	Twist         float32
+	ContactWidth  float32
+	ContactHeight float32
+
+	// Scroll fields (MsgScroll).
+	ScrollPhase platform.ScrollPhase
+	Precise     bool
+	Pinch       bool
+	DX          float32
+	DY          float32
+	Magnify     float32
+
+	// Key fields (MsgKey).
+	KeyDown      bool
+	KeyRepeat    bool
+	KeyAltGraph  bool
+	KeyIsMac     bool
+	KeyComposing bool
+	KeyLocation  uint8
+	KeyCode      string
+	Key          string
 }
 
 func validBoolByte(b uint8) (bool, bool) {
@@ -105,12 +208,69 @@ func validFinitePositiveAtMost(v, maxVal float32) bool {
 	return !math.IsNaN(f) && !math.IsInf(f, 0) && v > 0 && v <= maxVal
 }
 
+func validFiniteRange32(v, lo, hi float32) bool {
+	f := float64(v)
+	return !math.IsNaN(f) && !math.IsInf(f, 0) && v >= lo && v <= hi
+}
+
+func validFiniteHalfOpen32(v, lo, hi float32) bool {
+	f := float64(v)
+	return !math.IsNaN(f) && !math.IsInf(f, 0) && v >= lo && v < hi
+}
+
+func validFiniteRange64(v, lo, hi float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= lo && v <= hi
+}
+
 func validResizeValues(w, h, scale float32, physW, physH uint32) bool {
 	return validFinitePositiveAtMost(w, MaxLogicalSize) &&
 		validFinitePositiveAtMost(h, MaxLogicalSize) &&
 		validFinitePositiveAtMost(scale, MaxScale) &&
 		physW >= 1 && physW <= MaxPhysicalSize &&
 		physH >= 1 && physH <= MaxPhysicalSize
+}
+
+func validPointerHeader(phase, pType, flags, button, buttons, mods, reserved uint8) bool {
+	return phase >= uint8(platform.PointerMove) && phase <= uint8(platform.PointerCancel) &&
+		pType <= uint8(platform.PointerPen) &&
+		flags&^pointerFlagsValidMask == 0 &&
+		button <= uint8(platform.PointerButtonForward) &&
+		buttons&^buttonsValidMask == 0 &&
+		mods&^modifiersValidMask == 0 &&
+		reserved == 0
+}
+
+func validPointerScalars(x, y, pressure, tiltX, tiltY, twist, contactW, contactH float32, tsMs float64) bool {
+	return validFiniteRange32(x, -MaxInputCoord, MaxInputCoord) &&
+		validFiniteRange32(y, -MaxInputCoord, MaxInputCoord) &&
+		validFiniteRange32(pressure, 0, 1) &&
+		validFiniteRange32(tiltX, -MaxTiltDeg, MaxTiltDeg) &&
+		validFiniteRange32(tiltY, -MaxTiltDeg, MaxTiltDeg) &&
+		validFiniteHalfOpen32(twist, 0, MaxTwistDeg) &&
+		validFiniteRange32(contactW, 0, MaxContactSize) &&
+		validFiniteRange32(contactH, 0, MaxContactSize) &&
+		validFiniteRange64(tsMs, 0, MaxTimestampMs)
+}
+
+func validScrollValues(phase, flags, mods uint8, x, y, dx, dy, magnify float32, tsMs float64) bool {
+	if phase > uint8(platform.ScrollMomentumEnd) || flags&^scrollFlagsValidMask != 0 || mods&^modifiersValidMask != 0 {
+		return false
+	}
+	if !validFiniteRange32(x, -MaxInputCoord, MaxInputCoord) ||
+		!validFiniteRange32(y, -MaxInputCoord, MaxInputCoord) ||
+		!validFiniteRange32(dx, -MaxInputDelta, MaxInputDelta) ||
+		!validFiniteRange32(dy, -MaxInputDelta, MaxInputDelta) ||
+		math.IsNaN(float64(magnify)) || math.IsInf(float64(magnify), 0) ||
+		!validFiniteRange64(tsMs, 0, MaxTimestampMs) {
+		return false
+	}
+	if flags&ScrollFlagPinch != 0 {
+		return phase <= uint8(platform.ScrollEnd) &&
+			flags&ScrollFlagPrecise != 0 &&
+			dx == 0 && dy == 0 &&
+			magnify > MinPinchMagnify && magnify <= MaxPinchMagnify
+	}
+	return magnify == 0
 }
 
 func decodeResize(data []byte) (ControlMessage, error) {
@@ -133,6 +293,130 @@ func decodeResize(data []byte) (ControlMessage, error) {
 		PhysWidth:  int(physW),
 		PhysHeight: int(physH),
 	}, nil
+}
+
+func decodePointer(data []byte) (ControlMessage, error) {
+	if len(data) < PointerPayloadSize {
+		return ControlMessage{}, ErrTruncatedControlMsg
+	}
+	phase := data[1]
+	pType := data[2]
+	flags := data[3]
+	button := data[4]
+	buttons := data[5]
+	mods := data[6]
+	reserved := data[7]
+	if !validPointerHeader(phase, pType, flags, button, buttons, mods, reserved) {
+		return ControlMessage{}, ErrInvalidControlValue
+	}
+	pointerID := int32(binary.LittleEndian.Uint32(data[8:12]))
+	x := math.Float32frombits(binary.LittleEndian.Uint32(data[12:16]))
+	y := math.Float32frombits(binary.LittleEndian.Uint32(data[16:20]))
+	pressure := math.Float32frombits(binary.LittleEndian.Uint32(data[20:24]))
+	tiltX := math.Float32frombits(binary.LittleEndian.Uint32(data[24:28]))
+	tiltY := math.Float32frombits(binary.LittleEndian.Uint32(data[28:32]))
+	twist := math.Float32frombits(binary.LittleEndian.Uint32(data[32:36]))
+	contactW := math.Float32frombits(binary.LittleEndian.Uint32(data[36:40]))
+	contactH := math.Float32frombits(binary.LittleEndian.Uint32(data[40:44]))
+	tsMs := math.Float64frombits(binary.LittleEndian.Uint64(data[44:52]))
+	if !validPointerScalars(x, y, pressure, tiltX, tiltY, twist, contactW, contactH, tsMs) {
+		return ControlMessage{}, ErrInvalidControlValue
+	}
+	return ControlMessage{
+		Type:          MsgPointer,
+		PointerPhase:  platform.PointerPhase(phase),
+		PointerType:   platform.PointerType(pType),
+		Eraser:        flags&PointerFlagEraser != 0,
+		Button:        platform.PointerButton(button),
+		Buttons:       platform.PointerButtons(buttons),
+		Mods:          platform.Modifiers(mods),
+		PointerID:     pointerID,
+		X:             x,
+		Y:             y,
+		Pressure:      pressure,
+		TiltX:         tiltX,
+		TiltY:         tiltY,
+		Twist:         twist,
+		ContactWidth:  contactW,
+		ContactHeight: contactH,
+		TimestampMs:   tsMs,
+	}, nil
+}
+
+func decodeScroll(data []byte) (ControlMessage, error) {
+	if len(data) < ScrollPayloadSize {
+		return ControlMessage{}, ErrTruncatedControlMsg
+	}
+	phase := data[1]
+	flags := data[2]
+	mods := data[3]
+	x := math.Float32frombits(binary.LittleEndian.Uint32(data[4:8]))
+	y := math.Float32frombits(binary.LittleEndian.Uint32(data[8:12]))
+	dx := math.Float32frombits(binary.LittleEndian.Uint32(data[12:16]))
+	dy := math.Float32frombits(binary.LittleEndian.Uint32(data[16:20]))
+	magnify := math.Float32frombits(binary.LittleEndian.Uint32(data[20:24]))
+	tsMs := math.Float64frombits(binary.LittleEndian.Uint64(data[24:32]))
+	if !validScrollValues(phase, flags, mods, x, y, dx, dy, magnify, tsMs) {
+		return ControlMessage{}, ErrInvalidControlValue
+	}
+	return ControlMessage{
+		Type:        MsgScroll,
+		ScrollPhase: platform.ScrollPhase(phase),
+		Precise:     flags&ScrollFlagPrecise != 0,
+		Pinch:       flags&ScrollFlagPinch != 0,
+		Mods:        platform.Modifiers(mods),
+		X:           x,
+		Y:           y,
+		DX:          dx,
+		DY:          dy,
+		Magnify:     magnify,
+		TimestampMs: tsMs,
+	}, nil
+}
+
+func decodeKey(data []byte) (ControlMessage, int, error) {
+	if len(data) < KeyHeaderSize {
+		return ControlMessage{}, 0, ErrTruncatedControlMsg
+	}
+	flags := data[1]
+	mods := data[2]
+	location := data[3]
+	codeLen := data[4]
+	keyLen := data[5]
+	reserved := binary.LittleEndian.Uint16(data[6:8])
+	if codeLen > MaxKeyBytes || keyLen > MaxKeyBytes ||
+		flags&^keyFlagsValidMask != 0 ||
+		mods&^modifiersValidMask != 0 ||
+		location > MaxKeyLocation ||
+		reserved != 0 {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	tsMs := math.Float64frombits(binary.LittleEndian.Uint64(data[8:16]))
+	if !validFiniteRange64(tsMs, 0, MaxTimestampMs) {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	total := KeyHeaderSize + int(codeLen) + int(keyLen)
+	if len(data) < total {
+		return ControlMessage{}, 0, ErrTruncatedControlMsg
+	}
+	codeBytes := data[KeyHeaderSize : KeyHeaderSize+int(codeLen)]
+	keyBytes := data[KeyHeaderSize+int(codeLen) : total]
+	if !utf8.Valid(codeBytes) || !utf8.Valid(keyBytes) {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	return ControlMessage{
+		Type:         MsgKey,
+		KeyDown:      flags&KeyFlagDown != 0,
+		KeyRepeat:    flags&KeyFlagRepeat != 0,
+		KeyAltGraph:  flags&KeyFlagAltGraph != 0,
+		KeyIsMac:     flags&KeyFlagIsMac != 0,
+		KeyComposing: flags&KeyFlagComposing != 0,
+		Mods:         platform.Modifiers(mods),
+		KeyLocation:  location,
+		TimestampMs:  tsMs,
+		KeyCode:      string(codeBytes),
+		Key:          string(keyBytes),
+	}, total, nil
 }
 
 func decodeFocus(data []byte) (ControlMessage, error) {
@@ -185,7 +469,7 @@ func decodeLifecycle(data []byte) (ControlMessage, error) {
 }
 
 // DecodeControlBatch validates and decodes an entire binary control packet.
-// Empty packets, packets over MaxControlBatchBytes, unknown/reserved opcodes,
+// Empty packets, packets over MaxControlBatchBytes, unknown opcodes,
 // out-of-range field values, and batches mixing MsgPageLifecycle with any other
 // message fail atomically with nil slice and a sentinel error.
 func DecodeControlBatch(data []byte) ([]ControlMessage, error) {
@@ -221,6 +505,14 @@ func decodeOneControl(op uint8, rest []byte) (ControlMessage, int, error) {
 	case MsgResize:
 		msg, err := decodeResize(rest)
 		return msg, ResizePayloadSize, err
+	case MsgPointer:
+		msg, err := decodePointer(rest)
+		return msg, PointerPayloadSize, err
+	case MsgScroll:
+		msg, err := decodeScroll(rest)
+		return msg, ScrollPayloadSize, err
+	case MsgKey:
+		return decodeKey(rest)
 	case MsgFocus:
 		msg, err := decodeFocus(rest)
 		return msg, FocusPayloadSize, err
@@ -247,6 +539,94 @@ func EncodeResize(width, height, scale float32, physWidth, physHeight uint32) []
 	binary.LittleEndian.PutUint32(buf[9:13], math.Float32bits(scale))
 	binary.LittleEndian.PutUint32(buf[13:17], physWidth)
 	binary.LittleEndian.PutUint32(buf[17:21], physHeight)
+	return buf
+}
+
+// EncodePointer encodes a MsgPointer wire packet.
+func EncodePointer(msg ControlMessage) []byte {
+	var flags uint8
+	if msg.Eraser {
+		flags |= PointerFlagEraser
+	}
+	buf := make([]byte, PointerPayloadSize)
+	buf[0] = MsgPointer
+	buf[1] = uint8(msg.PointerPhase)
+	buf[2] = uint8(msg.PointerType)
+	buf[3] = flags
+	buf[4] = uint8(msg.Button)
+	buf[5] = uint8(msg.Buttons)
+	buf[6] = uint8(msg.Mods)
+	buf[7] = 0
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(msg.PointerID))
+	binary.LittleEndian.PutUint32(buf[12:16], math.Float32bits(msg.X))
+	binary.LittleEndian.PutUint32(buf[16:20], math.Float32bits(msg.Y))
+	binary.LittleEndian.PutUint32(buf[20:24], math.Float32bits(msg.Pressure))
+	binary.LittleEndian.PutUint32(buf[24:28], math.Float32bits(msg.TiltX))
+	binary.LittleEndian.PutUint32(buf[28:32], math.Float32bits(msg.TiltY))
+	binary.LittleEndian.PutUint32(buf[32:36], math.Float32bits(msg.Twist))
+	binary.LittleEndian.PutUint32(buf[36:40], math.Float32bits(msg.ContactWidth))
+	binary.LittleEndian.PutUint32(buf[40:44], math.Float32bits(msg.ContactHeight))
+	binary.LittleEndian.PutUint64(buf[44:52], math.Float64bits(msg.TimestampMs))
+	return buf
+}
+
+// EncodeScroll encodes a MsgScroll wire packet.
+func EncodeScroll(msg ControlMessage) []byte {
+	var flags uint8
+	if msg.Precise {
+		flags |= ScrollFlagPrecise
+	}
+	if msg.Pinch {
+		flags |= ScrollFlagPinch
+	}
+	buf := make([]byte, ScrollPayloadSize)
+	buf[0] = MsgScroll
+	buf[1] = uint8(msg.ScrollPhase)
+	buf[2] = flags
+	buf[3] = uint8(msg.Mods)
+	binary.LittleEndian.PutUint32(buf[4:8], math.Float32bits(msg.X))
+	binary.LittleEndian.PutUint32(buf[8:12], math.Float32bits(msg.Y))
+	binary.LittleEndian.PutUint32(buf[12:16], math.Float32bits(msg.DX))
+	binary.LittleEndian.PutUint32(buf[16:20], math.Float32bits(msg.DY))
+	binary.LittleEndian.PutUint32(buf[20:24], math.Float32bits(msg.Magnify))
+	binary.LittleEndian.PutUint64(buf[24:32], math.Float64bits(msg.TimestampMs))
+	return buf
+}
+
+// EncodeKey encodes a MsgKey wire packet. It returns nil if KeyCode or Key
+// exceeds MaxKeyBytes.
+func EncodeKey(msg ControlMessage) []byte {
+	if len(msg.KeyCode) > MaxKeyBytes || len(msg.Key) > MaxKeyBytes {
+		return nil
+	}
+	var flags uint8
+	if msg.KeyDown {
+		flags |= KeyFlagDown
+	}
+	if msg.KeyRepeat {
+		flags |= KeyFlagRepeat
+	}
+	if msg.KeyAltGraph {
+		flags |= KeyFlagAltGraph
+	}
+	if msg.KeyIsMac {
+		flags |= KeyFlagIsMac
+	}
+	if msg.KeyComposing {
+		flags |= KeyFlagComposing
+	}
+	total := KeyHeaderSize + len(msg.KeyCode) + len(msg.Key)
+	buf := make([]byte, total)
+	buf[0] = MsgKey
+	buf[1] = flags
+	buf[2] = uint8(msg.Mods)
+	buf[3] = msg.KeyLocation
+	buf[4] = uint8(len(msg.KeyCode))
+	buf[5] = uint8(len(msg.Key))
+	binary.LittleEndian.PutUint16(buf[6:8], 0)
+	binary.LittleEndian.PutUint64(buf[8:16], math.Float64bits(msg.TimestampMs))
+	copy(buf[KeyHeaderSize:], msg.KeyCode)
+	copy(buf[KeyHeaderSize+len(msg.KeyCode):], msg.Key)
 	return buf
 }
 

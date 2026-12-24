@@ -122,13 +122,16 @@ type RenderDevice interface {
 	EndRenderPass(RenderPassEncoder) // ends and releases the pass
 
 	// MapRead holds the buffer until done returns, even if the caller releases
-	// it earlier. It calls done synchronously and exactly once on the device's
-	// owning thread (the UI thread in inline mode, or the locked render thread in
-	// threaded mode), with borrowed bytes on success or an error on device loss
-	// or close. Callers must copy out of the borrowed slice inside done on that
+	// it earlier. It calls done exactly once on the device's owning thread
+	// (the UI thread in inline mode, or the locked render thread in threaded
+	// mode), with borrowed bytes on success or an error on device loss or
+	// close. Callers must copy out of the borrowed slice inside done on that
 	// owning thread; in threaded mode, higher layers deliver the copied result
-	// asynchronously to the UI thread and must not block the render thread waiting
-	// for UI callbacks. Desktop devices complete the callback before MapRead returns.
+	// asynchronously to the UI thread and must not block the render thread
+	// waiting for UI callbacks. Desktop devices complete the callback before
+	// MapRead returns; asynchronous backends implementing CallbackPumper may
+	// enqueue the completion and deliver it during PollCallbacks on the owning
+	// thread without blocking MapRead.
 	MapRead(buffer Buffer, offset, size uint64, done func([]byte, error))
 }
 
@@ -163,10 +166,11 @@ type SubmissionTracker interface {
 	LastSubmittedSeq() uint64
 	CompletedSeq() uint64
 	// Wakeup returns a single-consumer buffered(1) channel signaled when
-	// CompletedSeq advances, a fault/loss occurs, or the device closes. When
-	// multiple consumers share one device (for example multiple ReadbackQueues
-	// on one Context), a single owner must drain Wakeup and fan out rather than
-	// competing on reads from the same channel.
+	// CompletedSeq advances, a MapRead completion awaits pumping via
+	// CallbackPumper.PollCallbacks, a fault/loss occurs, or the device closes.
+	// When multiple consumers share one device (for example multiple
+	// ReadbackQueues on one Context), a single owner must drain Wakeup and fan
+	// out rather than competing on reads from the same channel.
 	Wakeup() <-chan struct{}
 }
 
@@ -175,4 +179,20 @@ type SubmissionTracker interface {
 // reject completions belonging to a retired device.
 type DeviceEpochProvider interface {
 	Epoch() uint64
+}
+
+// CallbackPumper is an optional extension implemented by asynchronous
+// RenderDevice backends whose completions (such as browser GPUBuffer.mapAsync
+// callbacks) are queued externally and delivered on the device's single owning
+// thread when pumped.
+type CallbackPumper interface {
+	PollCallbacks() int
+}
+
+// SyncMapReadSupport is an optional extension implemented by RenderDevice
+// backends that report whether MapRead can invoke its callback synchronously
+// before returning. Backends that do not implement this interface default to
+// supporting synchronous MapRead.
+type SyncMapReadSupport interface {
+	SupportsSyncMapRead() bool
 }

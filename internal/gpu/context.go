@@ -519,11 +519,24 @@ func (c *Context) ReadbackWakeup() <-chan struct{} {
 	return tracker.Wakeup()
 }
 
+func (c *Context) pumpCallbacks() {
+	if c == nil || c.closed || c.draw == nil {
+		return
+	}
+	if p, ok := c.draw.(webgpu.CallbackPumper); ok {
+		p.PollCallbacks()
+	}
+}
+
 // PollReadbacks polls every ReadbackQueue currently attached to c in a snapshot
 // order and returns the total number of delivered results. Snapshotting ensures
 // callbacks that close or register queues cannot cause skipped entries.
 func (c *Context) PollReadbacks() int {
-	if c == nil || c.closed || len(c.readbacks) == 0 {
+	if c == nil || c.closed {
+		return 0
+	}
+	c.pumpCallbacks()
+	if c.closed || len(c.readbacks) == 0 {
 		return 0
 	}
 	var stack [defaultReadbackInlineCap]*ReadbackQueue

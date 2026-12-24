@@ -545,6 +545,7 @@ const (
 	SurfaceXlib
 	SurfaceWin32
 	SurfaceWayland
+	SurfaceCanvas
 )
 
 // PresentationFrame registers per-commit presentation state immediately before
@@ -622,6 +623,10 @@ type SurfaceTarget struct {
 	Win32Instance                  uintptr // HINSTANCE of the module that registered the window class
 	Win32Window                    uintptr // HWND
 	WaylandDisplay, WaylandSurface uintptr // wl_display* and wl_surface*
+	// CanvasID identifies a browser OffscreenCanvas registered with the Web GPU
+	// executor when Kind is SurfaceCanvas. Valid values are 1..(1<<53)-1; 0 is
+	// invalid.
+	CanvasID uint64
 	// Presentation registers per-commit feedback immediately before the WSI present.
 	Presentation PresentationFrame
 	// Binder pre-binds the UI frame generation ID immediately before GPU surface
@@ -848,10 +853,13 @@ type ShutdownCoordinator interface {
 }
 
 // FatalMessageBox is optionally implemented by a Platform that can show a
-// blocking native error dialog without using the GPU (for example when GPU
-// initialization fails or the graphics device is unrecoverably lost).
+// native error dialog without using the GPU (for example when GPU
+// initialization fails or the graphics device is unrecoverably lost). Desktop
+// implementations block until dismissed; Web notifies the main thread to mount
+// a static accessible DOM error page, returns immediately, and lets the worker
+// exit cleanly.
 //
-// Tier-1 cross-platform contract (ADR-056 §4.3, §7):
+// Tier-1 cross-platform contract (ADR-056 §4.3, §7; ADR-084 / D4320):
 //   - macOS: NSAlert (critical style) via runModal on the main thread.
 //   - Windows: MessageBoxW with MB_OK|MB_ICONERROR|MB_SETFOREGROUND.
 //   - Linux (X11/Wayland): zenity --error or kdialog --error (KDE prefers
@@ -859,11 +867,16 @@ type ShutdownCoordinator interface {
 //     falling back to stderr when headless or unavailable.
 //   - Android: native AlertDialog (interface contract).
 //   - iOS: UIAlertController (interface contract).
-//   - Web: DOM error overlay replacing the canvas, never window.alert (interface contract).
+//   - Web: notify the main thread to mount a static accessible DOM error page
+//     replacing the canvas (never window.alert), return immediately, and let
+//     the worker exit cleanly.
 //
 // Platforms not implementing FatalMessageBox degrade to OnError / stderr.
 type FatalMessageBox interface {
-	// ShowFatalMessage blocks until the user dismisses the box. It must not use the GPU.
+	// ShowFatalMessage presents the fatal error without using the GPU. Desktop
+	// implementations block until the user dismisses the box; Web posts the
+	// static accessible DOM error page request to the main thread and returns
+	// immediately so the worker can exit cleanly.
 	ShowFatalMessage(title, message string)
 }
 

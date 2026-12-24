@@ -39,6 +39,9 @@ func (c *Context) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer, for
 	if w <= 0 || h <= 0 || w > maxImageSize || h > maxImageSize {
 		return nil, sceneContentErr(fmt.Errorf("gpu: invalid image size %dx%d", w, h))
 	}
+	if p, ok := c.draw.(webgpu.SyncMapReadSupport); ok && !p.SupportsSyncMapRead() {
+		return nil, errors.New("gpu: synchronous readback unavailable")
+	}
 	if err := c.prepare(sc, raster, w, h, format); err != nil {
 		if c.draw != nil && (c.draw.DeviceLost() || c.draw.Fault() != nil) {
 			return nil, c.stageDeviceErr(err)

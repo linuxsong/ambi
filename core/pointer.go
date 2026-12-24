@@ -227,14 +227,17 @@ type ContextMenuEvent struct {
 // ContextMenuHandler handles a ContextMenuEvent and returns true to stop propagation.
 type ContextMenuHandler func(cx *Cx, ev ContextMenuEvent) bool
 
-// divInteract stores the 5 optional interaction callbacks behind a single cold
-// pointer on DivElement so static layout containers pay zero extra per-callback slots.
+// divInteract stores optional interaction callbacks behind a single cold pointer
+// on DivElement so static layout containers pay zero extra per-callback slots.
 type divInteract struct {
-	onClick       func(cx *Cx)
-	onDoubleClick func(cx *Cx)
-	onPointer     PointerHandler
-	onDrag        DragHandler
-	onContextMenu ContextMenuHandler
+	onClick        func(cx *Cx)
+	onDoubleClick  func(cx *Cx)
+	onPointer      PointerHandler
+	onDrag         DragHandler
+	onContextMenu  ContextMenuHandler
+	onKeyDown      KeyHandler
+	actionHandlers []ActionHandler
+	actionCall     ActionCall
 }
 
 func (di *divInteract) isEmpty() bool {
@@ -243,19 +246,27 @@ func (di *divInteract) isEmpty() bool {
 			di.onDoubleClick == nil &&
 			di.onPointer == nil &&
 			di.onDrag == nil &&
-			di.onContextMenu == nil)
+			di.onContextMenu == nil &&
+			di.onKeyDown == nil &&
+			len(di.actionHandlers) == 0 &&
+			isEmptyActionCall(di.actionCall))
 }
 
 // interactCold holds reconciled node interaction callbacks and enclosing
 // transparent wrapper chains stored outer-to-inner for innermost-first dispatch.
 type interactCold struct {
-	onClick          func(cx *Cx)
-	onDoubleClick    func(cx *Cx)
-	onPointer        PointerHandler
-	onDrag           DragHandler
-	onContextMenu    ContextMenuHandler
-	wrapPointers     []PointerHandler
-	wrapContextMenus []ContextMenuHandler
+	onClick            func(cx *Cx)
+	onDoubleClick      func(cx *Cx)
+	onPointer          PointerHandler
+	onDrag             DragHandler
+	onContextMenu      ContextMenuHandler
+	onKeyDown          KeyHandler
+	actionHandlers     []ActionHandler
+	actionCall         ActionCall
+	wrapPointers       []PointerHandler
+	wrapContextMenus   []ContextMenuHandler
+	wrapKeyDowns       []KeyHandler
+	wrapActionHandlers []ActionHandler
 }
 
 type pointerWrapperElement struct {
@@ -284,6 +295,38 @@ func (*contextMenuWrapperElement) isElement() {}
 func (w *contextMenuWrapperElement) isNilElem() bool { return w == nil }
 
 func (w *contextMenuWrapperElement) wrappedChild() Element {
+	if w == nil {
+		return nil
+	}
+	return w.child
+}
+
+type keyDownWrapperElement struct {
+	handler KeyHandler
+	child   Element
+}
+
+func (*keyDownWrapperElement) isElement() {}
+
+func (w *keyDownWrapperElement) isNilElem() bool { return w == nil }
+
+func (w *keyDownWrapperElement) wrappedChild() Element {
+	if w == nil {
+		return nil
+	}
+	return w.child
+}
+
+type actionWrapperElement struct {
+	handler ActionHandler
+	child   Element
+}
+
+func (*actionWrapperElement) isElement() {}
+
+func (w *actionWrapperElement) isNilElem() bool { return w == nil }
+
+func (w *actionWrapperElement) wrappedChild() Element {
 	if w == nil {
 		return nil
 	}
@@ -326,6 +369,41 @@ func OnContextMenu(handler ContextMenuHandler, child Element) Element {
 	}
 }
 
+// OnKeyDown attaches a transparent key-down handler around a 0/1-root child without creating a RenderNode.
+// Multiple nested OnKeyDown wrappers on the same node chain innermost-first.
+// Valid empty single-slot subtrees return emptySlotSingleton with zero allocation;
+// multi-element control flow is rejected during reconciliation via reconcileSingleRoot.
+func OnKeyDown(handler KeyHandler, child Element) Element {
+	if isEmptyElement(child) {
+		return emptySlotSingleton
+	}
+	_, hasContent, err := unwrapSingleSlot(child)
+	if err == nil && !hasContent {
+		return emptySlotSingleton
+	}
+	return &keyDownWrapperElement{
+		handler: handler,
+		child:   child,
+	}
+}
+
+// OnAction attaches a transparent action handler around a 0/1-root child without creating a RenderNode.
+// Multiple nested OnAction wrappers on the same node chain innermost-first.
+// Invalid handlers still preserve single-slot validation and skip attaching during reconciliation.
+func OnAction(handler ActionHandler, child Element) Element {
+	if isEmptyElement(child) {
+		return emptySlotSingleton
+	}
+	_, hasContent, err := unwrapSingleSlot(child)
+	if err == nil && !hasContent {
+		return emptySlotSingleton
+	}
+	return &actionWrapperElement{
+		handler: handler,
+		child:   child,
+	}
+}
+
 var (
 	_ Element            = (*pointerWrapperElement)(nil)
 	_ nilCheckable       = (*pointerWrapperElement)(nil)
@@ -334,4 +412,12 @@ var (
 	_ Element            = (*contextMenuWrapperElement)(nil)
 	_ nilCheckable       = (*contextMenuWrapperElement)(nil)
 	_ transparentWrapper = (*contextMenuWrapperElement)(nil)
+
+	_ Element            = (*keyDownWrapperElement)(nil)
+	_ nilCheckable       = (*keyDownWrapperElement)(nil)
+	_ transparentWrapper = (*keyDownWrapperElement)(nil)
+
+	_ Element            = (*actionWrapperElement)(nil)
+	_ nilCheckable       = (*actionWrapperElement)(nil)
+	_ transparentWrapper = (*actionWrapperElement)(nil)
 )

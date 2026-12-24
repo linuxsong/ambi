@@ -214,6 +214,9 @@ type App struct {
 	pendingEffects   []*effectNode
 	pendingSel       []*selectorCore
 	diagnostics      []error
+	bindings         []KeyBinding
+	actions          *actionRegistry
+	actionHandlers   map[string]ActionHandler
 	theme            *Theme
 	layoutDir        LayoutDirection
 	windows          []*Window
@@ -224,6 +227,13 @@ type App struct {
 	extDraining      bool
 	agentHooks       []agentHookEntry
 	uiGID            atomic.Uint64
+}
+
+func (a *App) recordAppError(err error) {
+	if a == nil || err == nil {
+		return
+	}
+	a.diagnostics = append(a.diagnostics, err)
 }
 
 func (a *App) effectivePhase() framePhase {

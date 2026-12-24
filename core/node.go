@@ -100,6 +100,7 @@ const (
 	flagHasActive                             // node currently pressed/active
 	flagRedacted                              // effective PII redaction inside an error fallback
 	flagInErrorFallback                       // node is inside a failed ErrorBoundary fallback
+	flagFocusable                             // node explicitly opts into keyboard focus
 )
 
 const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips

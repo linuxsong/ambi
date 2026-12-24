@@ -1,0 +1,243 @@
+package core
+
+import (
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestAppBindKeysAndSetKeyBindings(t *testing.T) {
+	t.Parallel()
+	var nilApp *App
+	if err := nilApp.BindKeys(Key("mod-a", NewAction("a", Read))); err != nil {
+		t.Fatalf("nil App.BindKeys err = %v", err)
+	}
+	if err := nilApp.SetKeyBindings(Key("mod-a", NewAction("a", Read))); err != nil {
+		t.Fatalf("nil App.SetKeyBindings err = %v", err)
+	}
+	if got := nilApp.KeyBindings(); len(got) != 0 {
+		t.Fatalf("nil App.KeyBindings = %v", got)
+	}
+	if got := nilApp.KeyUses(Keystroke{Modifiers: modKey(), Key: "a"}); len(got) != 2 || got[0].Builtin != "text editing" || got[1].Builtin != "selectable text" {
+		t.Fatalf("nil App.KeyUses = %+v, want builtin text editing + selectable text", got)
+	}
+	if got := nilApp.KeyConflicts(); len(got) != 0 {
+		t.Fatalf("nil App.KeyConflicts = %v", got)
+	}
+
+	app := NewApp()
+	open1 := NewAction("file.open", Read)
+	open2 := NewAction("file.open", Mutate) // conflicting descriptor
+	save := NewAction("file.save", Mutate)
+	closeAct := NewAction("file.close", Interact)
+
+	// Partial commit: invalid & batch-conflicting entries fail without dropping valid ones.
+	err := app.BindKeys(
+		Key("mod-o", open1),
+		Key("bad--key", save),
+		Key("shift-o", open2),
+		Key("mod-s", save),
+	)
+	if err == nil || !strings.Contains(err.Error(), "bad modifier") || !strings.Contains(err.Error(), "conflicting definitions") {
+		t.Fatalf("expected joined parse + conflict errors, got %v", err)
+	}
+	if len(app.diagnostics) != 2 {
+		t.Fatalf("expected 2 diagnostics, got %v", app.diagnostics)
+	}
+	if uses := app.KeyBindings(); len(uses) != 2 || uses[0].Action != open1 || uses[1].Action != save {
+		t.Fatalf("BindKeys partial commit mismatch: %+v", uses)
+	}
+	if app.resolveAction("file.open", false) != open1.meta || app.resolveAction("file.save", false) != save.meta {
+		t.Fatal("bindings source did not register valid actions")
+	}
+
+	// BindKeys appends and rejects conflicts against existing bindings.
+	if err := app.BindKeys(Key("ctrl-o", open2)); err == nil {
+		t.Fatal("BindKeys should reject conflict against existing binding")
+	}
+
+	// SetKeyBindings replaces bindings and skips old bindings source during conflict check.
+	if err := app.SetKeyBindings(Key("mod-o", open2), Key("mod-w", closeAct)); err != nil {
+		t.Fatalf("SetKeyBindings replacing with open2 should succeed: %v", err)
+	}
+	if uses := app.KeyBindings(); len(uses) != 2 || uses[0].Action != open2 || uses[1].Action != closeAct {
+		t.Fatalf("SetKeyBindings result mismatch: %+v", uses)
+	}
+	if app.resolveAction("file.save", false) != nil {
+		t.Fatal("old binding action file.save should be removed from active registry")
+	}
+	if app.resolveAction("file.open", false) != open2.meta {
+		t.Fatal("replaced binding action file.open should resolve to open2")
+	}
+
+	// SetKeyBindings with empty slice clears both bindings and bindings action source.
+	if err := app.SetKeyBindings(); err != nil {
+		t.Fatalf("SetKeyBindings() err = %v", err)
+	}
+	if len(app.KeyBindings()) != 0 || app.resolveAction("file.open", false) != nil || app.resolveAction("file.close", false) != nil {
+		t.Fatal("empty SetKeyBindings must clear bindings and active binding actions")
+	}
+}
+
+func TestKeyUsesAndConflictsAcrossPlatforms(t *testing.T) {
+	t.Parallel()
+	a1 := NewAction("a1", Interact)
+	a2 := NewAction("a2", Interact)
+	a3 := NewAction("a3", Interact)
+
+	// Verify exact dispatch order on darwin: webViewExit -> early -> app -> late -> system.
+	tabCtrl := Keystroke{Modifiers: ModifierControl, Key: KeyTab}
+	appBindings := []KeyBinding{
+		tabCtrl.Bind(a1),
+		(Keystroke{Key: KeyEscape}).Bind(a2),
+		(Keystroke{Key: KeyEscape}).Bind(a3),
+		(Keystroke{Modifiers: ModifierAlt, Key: KeyF4}).Bind(a1),
+	}
+
+	uses := keyUsesForBindings(appBindings, Keystroke{Key: KeyEscape}, "darwin", true)
+	if len(uses) != 4 ||
+		uses[0].Builtin != "close popup" ||
+		uses[1].Action != a2 ||
+		uses[2].Action != a3 ||
+		uses[3].Builtin != "unfocus" {
+		t.Fatalf("Escape KeyUses order mismatch: %+v", uses)
+	}
+
+	ctrlTabUses := keyUsesForBindings(appBindings, tabCtrl, "linux", false)
+	if len(ctrlTabUses) != 2 || ctrlTabUses[0].Builtin != webViewExitUse || ctrlTabUses[1].Action != a1 {
+		t.Fatalf("Ctrl+Tab KeyUses order mismatch: %+v", ctrlTabUses)
+	}
+
+	// Windows includes Alt+F4 / Alt+Space system keys and Control+arrow grid keys.
+	winSysUses := keyUsesForBindings(appBindings, Keystroke{Modifiers: ModifierAlt, Key: KeyF4}, "windows", false)
+	if len(winSysUses) != 2 || winSysUses[0].Action != a1 || winSysUses[1].Builtin != "Windows: close window" {
+		t.Fatalf("Windows Alt+F4 KeyUses mismatch: %+v", winSysUses)
+	}
+	winConflicts := keyConflictsForBindings(appBindings, "windows", false)
+	wantWinConflicts := []Keystroke{
+		tabCtrl,
+		{Key: KeyEscape},
+		{Modifiers: ModifierAlt, Key: KeyF4},
+	}
+	if !slices.Equal(winConflicts, wantWinConflicts) {
+		t.Fatalf("Windows conflicts = %+v, want %+v", winConflicts, wantWinConflicts)
+	}
+
+	// Duplicate Escape bound 3 times is reported only once; early/late alone do not conflict.
+	dupBindings := []KeyBinding{
+		(Keystroke{Key: KeyEnter}).Bind(a1),
+		(Keystroke{Key: KeyEscape}).Bind(a1),
+		(Keystroke{Key: KeyEscape}).Bind(a2),
+		(Keystroke{Key: KeyEscape}).Bind(a3),
+	}
+	gotDup := keyConflictsForBindings(dupBindings, "darwin", true)
+	if !slices.Equal(gotDup, []Keystroke{{Key: KeyEscape}}) {
+		t.Fatalf("duplicate conflicts = %+v, want [escape]", gotDup)
+	}
+
+	// Ensure macTextKeys=false vs true and linux/windows grid keys are both exercised.
+	macEarly, _, macSys := builtinKeysForOS("darwin", true)
+	if len(macSys) != 0 {
+		t.Fatalf("darwin must have no Windows system keys, got %+v", macSys)
+	}
+	if !hasBuiltinKey(macEarly, "text editing", ModifierAlt, KeyPageUp) {
+		t.Fatal("darwin macText=true missing Alt+PageUp text editing")
+	}
+	if hasBuiltinKey(macEarly, "grid navigation and cell interaction", ModifierControl, KeyLeft) {
+		t.Fatal("darwin must not include Control+Left grid key")
+	}
+
+	linuxEarly, _, linuxSys := builtinKeysForOS("linux", false)
+	if len(linuxSys) != 0 {
+		t.Fatalf("linux must have no Windows system keys, got %+v", linuxSys)
+	}
+	if !hasBuiltinKey(linuxEarly, "text editing", ModifierControl, KeyHome) ||
+		!hasBuiltinKey(linuxEarly, "text editing", ModifierControl, "y") ||
+		!hasBuiltinKey(linuxEarly, "grid navigation and cell interaction", ModifierControl, KeyLeft) {
+		t.Fatal("linux macText=false missing expected Control text/grid keys")
+	}
+
+	_, _, winSys := builtinKeysForOS("windows", false)
+	if len(winSys) != 2 {
+		t.Fatalf("windows system keys len = %d, want 2", len(winSys))
+	}
+
+	// Cover App.KeyUses and App.KeyConflicts wrappers directly.
+	app := NewApp()
+	if err := app.BindKeys(tabCtrl.Bind(a1), (Keystroke{Key: KeyEscape}).Bind(a2)); err != nil {
+		t.Fatalf("BindKeys err = %v", err)
+	}
+	if len(app.KeyUses(tabCtrl)) != 2 {
+		t.Fatalf("App.KeyUses(Ctrl+Tab) mismatch: %+v", app.KeyUses(tabCtrl))
+	}
+	if !slices.Equal(app.KeyConflicts(), []Keystroke{tabCtrl}) {
+		t.Fatalf("App.KeyConflicts mismatch: %+v", app.KeyConflicts())
+	}
+}
+
+func hasBuiltinKey(list []KeyUse, builtin string, mods Modifiers, key KeyName) bool {
+	want := KeyUse{Keys: Keystroke{Modifiers: mods, Key: key}, Builtin: builtin}
+	return slices.Contains(list, want)
+}
+
+func TestPreviewKeyBindingsReplacementAndZeroSideEffects(t *testing.T) {
+	t.Parallel()
+	// Nil *App and nil *KeymapPreview are safe.
+	var nilPreview *KeymapPreview
+	if len(nilPreview.KeyBindings()) != 0 || len(nilPreview.KeyConflicts()) != 0 {
+		t.Fatal("nil *KeymapPreview must return empty slices")
+	}
+	if got := nilPreview.KeyUses(Keystroke{Key: KeyEnter}); len(got) == 0 {
+		t.Fatal("nil *KeymapPreview.KeyUses should still return builtin uses")
+	}
+
+	var nilApp *App
+	a1 := NewAction("doc.open", Read)
+	a2 := NewAction("doc.open", Mutate)
+	pNil := nilApp.PreviewKeyBindings(Key("mod-o", a1), Key("bad--k", a1), Key("shift-o", a2))
+	if uses := pNil.KeyBindings(); len(uses) != 1 || uses[0].Action != a1 {
+		t.Fatalf("nil App preview mismatch: %+v", uses)
+	}
+
+	app := NewApp()
+	reg := NewAction("doc.reg", Read)
+	regConflict := NewAction("doc.reg", Mutate)
+	app.RegisterActions(reg)
+	if err := app.BindKeys(Key("mod-o", a1)); err != nil {
+		t.Fatalf("BindKeys err = %v", err)
+	}
+	beforeDiags := len(app.diagnostics)
+
+	// Allowed in Build and VerifyReadOnly phases without mutating app state.
+	for _, phase := range []framePhase{phaseBuild, phaseVerifyReadOnly} {
+		app.phase = phase
+		preview := app.PreviewKeyBindings(
+			Key("mod-o", a2), // allowed: replaces old bindings source
+			Key("ctrl-tab", a2),
+			Key("mod-r", regConflict), // rejected: conflicts with RegisterActions
+			Key("bad--key", a2),       // rejected: malformed keystroke
+		)
+		if got := preview.KeyBindings(); len(got) != 2 || got[0].Action != a2 || got[1].Action != a2 {
+			t.Fatalf("phase %s preview bindings mismatch: %+v", phase, got)
+		}
+		if got := preview.KeyUses(Keystroke{Modifiers: ModifierControl, Key: KeyTab}); len(got) != 2 {
+			t.Fatalf("phase %s preview KeyUses mismatch: %+v", phase, got)
+		}
+		wantConflict := []Keystroke{{Modifiers: ModifierControl, Key: KeyTab}}
+		if got := preview.KeyConflicts(); !slices.Equal(got, wantConflict) {
+			t.Fatalf("phase %s preview KeyConflicts = %+v, want %+v", phase, got, wantConflict)
+		}
+	}
+	app.phase = phaseIdle
+
+	// Confirm zero side effects on app bindings, actions, and diagnostics.
+	if got := app.KeyBindings(); len(got) != 1 || got[0].Action != a1 {
+		t.Fatalf("PreviewKeyBindings mutated app.bindings: %+v", got)
+	}
+	if app.resolveAction("doc.open", false) != a1.meta {
+		t.Fatal("PreviewKeyBindings mutated app.actions")
+	}
+	if len(app.diagnostics) != beforeDiags {
+		t.Fatalf("PreviewKeyBindings mutated diagnostics: got %d want %d", len(app.diagnostics), beforeDiags)
+	}
+}

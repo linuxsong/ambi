@@ -309,6 +309,9 @@ func (a *App) closeApp() {
 	a.agentHooks = nil
 	clear(a.extPostQueue)
 	a.extPostQueue = nil
+	a.bindings = nil
+	a.actions = nil
+	a.actionHandlers = nil
 	a.postMu.Unlock()
 	for _, entry := range hooks {
 		entry.hook.OnAppClosing()

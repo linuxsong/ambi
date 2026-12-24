@@ -13,6 +13,7 @@ type DivElement struct {
 	globalKey GlobalKey
 	private   bool
 	disabled  bool
+	focusable bool
 	interact  *divInteract
 }
 
@@ -101,6 +102,15 @@ func (d *DivElement) Disabled(disabled bool) *DivElement {
 	return d
 }
 
+// Focusable sets whether this container opts into keyboard focus.
+func (d *DivElement) Focusable(v bool) *DivElement {
+	if d == nil {
+		return nil
+	}
+	d.focusable = v
+	return d
+}
+
 func (d *DivElement) ensureInteract() *divInteract {
 	if d.interact == nil {
 		d.interact = &divInteract{}
@@ -186,6 +196,49 @@ func (d *DivElement) OnContextMenu(fn ContextMenuHandler) *DivElement {
 	if fn == nil {
 		d.pruneInteract()
 	}
+	return d
+}
+
+// OnKeyDown sets the key-down callback for this container; passing nil clears it.
+func (d *DivElement) OnKeyDown(fn KeyHandler) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onKeyDown = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
+// On appends a valid action handler to this container in declaration order.
+// Invalid handlers are ignored without allocating interaction storage.
+func (d *DivElement) On(h ActionHandler) *DivElement {
+	if d == nil || !h.valid() {
+		return d
+	}
+	di := d.ensureInteract()
+	di.actionHandlers = append(di.actionHandlers, h)
+	return d
+}
+
+// Action attaches a single trigger ActionCall to this container; passing nil or
+// an unnamed ActionCall clears it.
+func (d *DivElement) Action(call ActionCall) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if isEmptyActionCall(call) {
+		if d.interact != nil {
+			d.interact.actionCall = nil
+			d.pruneInteract()
+		}
+		return d
+	}
+	d.ensureInteract().actionCall = call
 	return d
 }
 

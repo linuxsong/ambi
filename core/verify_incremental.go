@@ -924,14 +924,66 @@ func compareNodeInteract(path string, mn, rn *RenderNode) error {
 		(mi.onDoubleClick == nil) != (ri.onDoubleClick == nil) ||
 		(mi.onPointer == nil) != (ri.onPointer == nil) ||
 		(mi.onDrag == nil) != (ri.onDrag == nil) ||
-		(mi.onContextMenu == nil) != (ri.onContextMenu == nil) {
+		(mi.onContextMenu == nil) != (ri.onContextMenu == nil) ||
+		(mi.onKeyDown == nil) != (ri.onKeyDown == nil) {
 		return mismatchf("%s interact callback presence mismatch", path)
 	}
-	if len(mi.wrapPointers) != len(ri.wrapPointers) || len(mi.wrapContextMenus) != len(ri.wrapContextMenus) {
-		return mismatchf("%s interact wrapper chain len mismatch: main=(%d,%d) ref=(%d,%d)",
-			path, len(mi.wrapPointers), len(mi.wrapContextMenus), len(ri.wrapPointers), len(ri.wrapContextMenus))
+	if len(mi.wrapPointers) != len(ri.wrapPointers) ||
+		len(mi.wrapContextMenus) != len(ri.wrapContextMenus) ||
+		len(mi.wrapKeyDowns) != len(ri.wrapKeyDowns) {
+		return mismatchf("%s interact wrapper chain len mismatch: main=(%d,%d,%d) ref=(%d,%d,%d)",
+			path,
+			len(mi.wrapPointers), len(mi.wrapContextMenus), len(mi.wrapKeyDowns),
+			len(ri.wrapPointers), len(ri.wrapContextMenus), len(ri.wrapKeyDowns))
+	}
+	if err := compareActionHandlers(path, "actionHandlers", mi.actionHandlers, ri.actionHandlers); err != nil {
+		return err
+	}
+	if err := compareActionHandlers(path, "wrapActionHandlers", mi.wrapActionHandlers, ri.wrapActionHandlers); err != nil {
+		return err
+	}
+	return compareActionCall(path, mi.actionCall, ri.actionCall)
+}
+
+func compareActionHandlers(path, field string, mainHandlers, refHandlers []ActionHandler) error {
+	if len(mainHandlers) != len(refHandlers) {
+		return mismatchf("%s %s len mismatch: main=%d ref=%d", path, field, len(mainHandlers), len(refHandlers))
+	}
+	for i := range mainHandlers {
+		mh, rh := mainHandlers[i], refHandlers[i]
+		if mh.name != rh.name || mh.meta != rh.meta || (mh.run != nil) != (rh.run != nil) {
+			return mismatchf("%s %s[%d] mismatch: main=(%q,%p,%v) ref=(%q,%p,%v)",
+				path, field, i, mh.name, mh.meta, mh.run != nil, rh.name, rh.meta, rh.run != nil)
+		}
 	}
 	return nil
+}
+
+func compareActionCall(path string, mc, rc ActionCall) error {
+	mEmpty := isEmptyActionCall(mc)
+	rEmpty := isEmptyActionCall(rc)
+	if mEmpty != rEmpty {
+		return mismatchf("%s actionCall presence mismatch: main=%v ref=%v", path, !mEmpty, !rEmpty)
+	}
+	if mEmpty {
+		return nil
+	}
+	if mc.actionMeta() != rc.actionMeta() || mc.actionName() != rc.actionName() || mc.actionCap() != rc.actionCap() {
+		return mismatchf("%s actionCall mismatch: main=(%q,%v,%p) ref=(%q,%v,%p)",
+			path, mc.actionName(), mc.actionCap(), mc.actionMeta(),
+			rc.actionName(), rc.actionCap(), rc.actionMeta())
+	}
+	if !actionArgEqual(mc.actionArg(), rc.actionArg()) {
+		return mismatchf("%s actionCall arg mismatch: main=%#v ref=%#v", path, mc.actionArg(), rc.actionArg())
+	}
+	return nil
+}
+
+func actionArgEqual(a, b any) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 func compareNodeHot(path string, mn, rn *RenderNode, mci, rci int) error {

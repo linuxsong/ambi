@@ -38,6 +38,12 @@ const (
 	MaxTimestampMs float64 = 1e15
 	// MaxKeyBytes bounds UTF-8 byte length for MsgKey code and key fields.
 	MaxKeyBytes = 64
+	// MaxTextPayloadBytes is the hard single-packet UTF-8 payload cap (60 KiB,
+	// fitting inside MaxControlBatchBytes) for MsgTextPreedit and MsgTextCommit
+	// per D2924. Longer non-human input is truncated at a valid UTF-8 boundary.
+	MaxTextPayloadBytes = 61440
+	// maxSafeJSInt is the largest integer represented exactly by JS Number.
+	maxSafeJSInt uint64 = (1 << 53) - 1
 	// MinPinchMagnify is the exclusive lower bound for pinch magnify steps.
 	MinPinchMagnify float32 = -1
 	// MaxPinchMagnify is the inclusive upper bound for pinch magnify steps.
@@ -56,19 +62,24 @@ const (
 	MsgVisibility    uint8 = 6
 	MsgAppearance    uint8 = 7
 	MsgPageLifecycle uint8 = 8
+	MsgTextPreedit   uint8 = 9
+	MsgTextCommit    uint8 = 10
 )
 
 // Fixed wire sizes (including the leading opcode byte) for each message.
-// MsgKey has a 16-byte header followed by codeLen and keyLen UTF-8 bytes.
+// MsgKey has a 24-byte header followed by codeLen and keyLen UTF-8 bytes.
+// MsgTextPreedit and MsgTextCommit have 24-byte headers followed by textLen UTF-8 bytes.
 const (
 	ResizePayloadSize     = 21
 	PointerPayloadSize    = 52
 	ScrollPayloadSize     = 32
-	KeyHeaderSize         = 16
+	KeyHeaderSize         = 24
 	FocusPayloadSize      = 2
 	VisibilityPayloadSize = 2
 	AppearancePayloadSize = 3
 	LifecyclePayloadSize  = 3
+	TextPreeditHeaderSize = 24
+	TextCommitHeaderSize  = 24
 )
 
 // Wire flag bits for MsgPointer, MsgScroll, and MsgKey.
@@ -82,12 +93,13 @@ const (
 	ScrollFlagPinch      uint8 = 1 << 1
 	scrollFlagsValidMask uint8 = ScrollFlagPrecise | ScrollFlagPinch
 
-	KeyFlagDown       uint8 = 1 << 0
-	KeyFlagRepeat     uint8 = 1 << 1
-	KeyFlagAltGraph   uint8 = 1 << 2
-	KeyFlagIsMac      uint8 = 1 << 3
-	KeyFlagComposing  uint8 = 1 << 4
-	keyFlagsValidMask uint8 = KeyFlagDown | KeyFlagRepeat | KeyFlagAltGraph | KeyFlagIsMac | KeyFlagComposing
+	KeyFlagDown             uint8 = 1 << 0
+	KeyFlagRepeat           uint8 = 1 << 1
+	KeyFlagAltGraph         uint8 = 1 << 2
+	KeyFlagIsMac            uint8 = 1 << 3
+	KeyFlagComposing        uint8 = 1 << 4
+	KeyFlagTextBridgeActive uint8 = 1 << 5
+	keyFlagsValidMask       uint8 = KeyFlagDown | KeyFlagRepeat | KeyFlagAltGraph | KeyFlagIsMac | KeyFlagComposing | KeyFlagTextBridgeActive
 
 	modifiersValidMask uint8 = uint8(platform.ModShift | platform.ModCtrl | platform.ModAlt | platform.ModCmd)
 	buttonsValidMask   uint8 = uint8(platform.PointerButtonsPrimary |
@@ -98,10 +110,10 @@ const (
 )
 
 // SyncPolicy bitmask synchronized unidirectionally from Go to the main thread.
+// Text input activation is owned solely by setTextInput (TextBridge.isActive()).
 const (
-	SyncPolicyKeyCapture      uint8 = 1 << 0
-	SyncPolicyTextInputActive uint8 = 1 << 2
-	SyncPolicyValidMask       uint8 = SyncPolicyKeyCapture | SyncPolicyTextInputActive
+	SyncPolicyKeyCapture uint8 = 1 << 0
+	SyncPolicyValidMask  uint8 = SyncPolicyKeyCapture
 )
 
 // LifecyclePhase identifies browser page lifecycle transitions carried by MsgPageLifecycle.
@@ -175,14 +187,23 @@ type ControlMessage struct {
 	Magnify     float32
 
 	// Key fields (MsgKey).
-	KeyDown      bool
-	KeyRepeat    bool
-	KeyAltGraph  bool
-	KeyIsMac     bool
-	KeyComposing bool
-	KeyLocation  uint8
-	KeyCode      string
-	Key          string
+	KeyDown             bool
+	KeyRepeat           bool
+	KeyAltGraph         bool
+	KeyIsMac            bool
+	KeyComposing        bool
+	KeyTextBridgeActive bool
+	KeyLocation         uint8
+	KeySeq              uint16
+	KeySessionGen       uint64
+	KeyCode             string
+	Key                 string
+
+	// Text fields (MsgTextPreedit, MsgTextCommit).
+	TextSessionGen uint64
+	TextCaretU16   uint32
+	OriginKeySeq   uint16
+	TextData       string
 }
 
 func validBoolByte(b uint8) (bool, bool) {
@@ -218,8 +239,8 @@ func validFiniteHalfOpen32(v, lo, hi float32) bool {
 	return !math.IsNaN(f) && !math.IsInf(f, 0) && v >= lo && v < hi
 }
 
-func validFiniteRange64(v, lo, hi float64) bool {
-	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= lo && v <= hi
+func validTimestampMs(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= MaxTimestampMs
 }
 
 func validResizeValues(w, h, scale float32, physW, physH uint32) bool {
@@ -249,7 +270,7 @@ func validPointerScalars(x, y, pressure, tiltX, tiltY, twist, contactW, contactH
 		validFiniteHalfOpen32(twist, 0, MaxTwistDeg) &&
 		validFiniteRange32(contactW, 0, MaxContactSize) &&
 		validFiniteRange32(contactH, 0, MaxContactSize) &&
-		validFiniteRange64(tsMs, 0, MaxTimestampMs)
+		validTimestampMs(tsMs)
 }
 
 func validScrollValues(phase, flags, mods uint8, x, y, dx, dy, magnify float32, tsMs float64) bool {
@@ -261,7 +282,7 @@ func validScrollValues(phase, flags, mods uint8, x, y, dx, dy, magnify float32, 
 		!validFiniteRange32(dx, -MaxInputDelta, MaxInputDelta) ||
 		!validFiniteRange32(dy, -MaxInputDelta, MaxInputDelta) ||
 		math.IsNaN(float64(magnify)) || math.IsInf(float64(magnify), 0) ||
-		!validFiniteRange64(tsMs, 0, MaxTimestampMs) {
+		!validTimestampMs(tsMs) {
 		return false
 	}
 	if flags&ScrollFlagPinch != 0 {
@@ -374,6 +395,29 @@ func decodeScroll(data []byte) (ControlMessage, error) {
 	}, nil
 }
 
+func validKeyBridgeFields(flags uint8, keySeq uint16, sessionGen uint64) bool {
+	if flags&KeyFlagTextBridgeActive != 0 {
+		return flags&KeyFlagDown != 0 &&
+			flags&KeyFlagComposing == 0 &&
+			keySeq >= 1 &&
+			sessionGen >= 1 &&
+			sessionGen <= maxSafeJSInt
+	}
+	return keySeq == 0 && sessionGen == 0
+}
+
+func utf16LenExact(s string) uint32 {
+	var units uint32
+	for _, r := range s {
+		if r >= 0x10000 {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	return units
+}
+
 func decodeKey(data []byte) (ControlMessage, int, error) {
 	if len(data) < KeyHeaderSize {
 		return ControlMessage{}, 0, ErrTruncatedControlMsg
@@ -383,16 +427,15 @@ func decodeKey(data []byte) (ControlMessage, int, error) {
 	location := data[3]
 	codeLen := data[4]
 	keyLen := data[5]
-	reserved := binary.LittleEndian.Uint16(data[6:8])
+	keySeq := binary.LittleEndian.Uint16(data[6:8])
+	tsMs := math.Float64frombits(binary.LittleEndian.Uint64(data[8:16]))
+	sessionGen := binary.LittleEndian.Uint64(data[16:24])
 	if codeLen > MaxKeyBytes || keyLen > MaxKeyBytes ||
 		flags&^keyFlagsValidMask != 0 ||
 		mods&^modifiersValidMask != 0 ||
 		location > MaxKeyLocation ||
-		reserved != 0 {
-		return ControlMessage{}, 0, ErrInvalidControlValue
-	}
-	tsMs := math.Float64frombits(binary.LittleEndian.Uint64(data[8:16]))
-	if !validFiniteRange64(tsMs, 0, MaxTimestampMs) {
+		!validKeyBridgeFields(flags, keySeq, sessionGen) ||
+		!validTimestampMs(tsMs) {
 		return ControlMessage{}, 0, ErrInvalidControlValue
 	}
 	total := KeyHeaderSize + int(codeLen) + int(keyLen)
@@ -405,17 +448,90 @@ func decodeKey(data []byte) (ControlMessage, int, error) {
 		return ControlMessage{}, 0, ErrInvalidControlValue
 	}
 	return ControlMessage{
-		Type:         MsgKey,
-		KeyDown:      flags&KeyFlagDown != 0,
-		KeyRepeat:    flags&KeyFlagRepeat != 0,
-		KeyAltGraph:  flags&KeyFlagAltGraph != 0,
-		KeyIsMac:     flags&KeyFlagIsMac != 0,
-		KeyComposing: flags&KeyFlagComposing != 0,
-		Mods:         platform.Modifiers(mods),
-		KeyLocation:  location,
-		TimestampMs:  tsMs,
-		KeyCode:      string(codeBytes),
-		Key:          string(keyBytes),
+		Type:                MsgKey,
+		KeyDown:             flags&KeyFlagDown != 0,
+		KeyRepeat:           flags&KeyFlagRepeat != 0,
+		KeyAltGraph:         flags&KeyFlagAltGraph != 0,
+		KeyIsMac:            flags&KeyFlagIsMac != 0,
+		KeyComposing:        flags&KeyFlagComposing != 0,
+		KeyTextBridgeActive: flags&KeyFlagTextBridgeActive != 0,
+		Mods:                platform.Modifiers(mods),
+		KeyLocation:         location,
+		KeySeq:              keySeq,
+		KeySessionGen:       sessionGen,
+		TimestampMs:         tsMs,
+		KeyCode:             string(codeBytes),
+		Key:                 string(keyBytes),
+	}, total, nil
+}
+
+func decodeTextPreedit(data []byte) (ControlMessage, int, error) {
+	if len(data) < TextPreeditHeaderSize {
+		return ControlMessage{}, 0, ErrTruncatedControlMsg
+	}
+	reserved := data[1]
+	textLen := binary.LittleEndian.Uint16(data[2:4])
+	caretU16 := binary.LittleEndian.Uint32(data[4:8])
+	sessionGen := binary.LittleEndian.Uint64(data[8:16])
+	tsMs := math.Float64frombits(binary.LittleEndian.Uint64(data[16:24]))
+	if reserved != 0 ||
+		int(textLen) > MaxTextPayloadBytes ||
+		sessionGen < 1 || sessionGen > maxSafeJSInt ||
+		!validTimestampMs(tsMs) ||
+		(textLen == 0 && caretU16 != 0) {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	total := TextPreeditHeaderSize + int(textLen)
+	if len(data) < total {
+		return ControlMessage{}, 0, ErrTruncatedControlMsg
+	}
+	textBytes := data[TextPreeditHeaderSize:total]
+	if !utf8.Valid(textBytes) {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	text := string(textBytes)
+	if caretU16 > utf16LenExact(text) {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	return ControlMessage{
+		Type:           MsgTextPreedit,
+		TextSessionGen: sessionGen,
+		TextCaretU16:   caretU16,
+		TimestampMs:    tsMs,
+		TextData:       text,
+	}, total, nil
+}
+
+func decodeTextCommit(data []byte) (ControlMessage, int, error) {
+	if len(data) < TextCommitHeaderSize {
+		return ControlMessage{}, 0, ErrTruncatedControlMsg
+	}
+	reserved := data[1]
+	textLen := binary.LittleEndian.Uint16(data[2:4])
+	originKeySeq := binary.LittleEndian.Uint16(data[4:6])
+	reserved2 := binary.LittleEndian.Uint16(data[6:8])
+	sessionGen := binary.LittleEndian.Uint64(data[8:16])
+	tsMs := math.Float64frombits(binary.LittleEndian.Uint64(data[16:24]))
+	if reserved != 0 || reserved2 != 0 ||
+		textLen < 1 || int(textLen) > MaxTextPayloadBytes ||
+		sessionGen < 1 || sessionGen > maxSafeJSInt ||
+		!validTimestampMs(tsMs) {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	total := TextCommitHeaderSize + int(textLen)
+	if len(data) < total {
+		return ControlMessage{}, 0, ErrTruncatedControlMsg
+	}
+	textBytes := data[TextCommitHeaderSize:total]
+	if !utf8.Valid(textBytes) {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	return ControlMessage{
+		Type:           MsgTextCommit,
+		TextSessionGen: sessionGen,
+		OriginKeySeq:   originKeySeq,
+		TimestampMs:    tsMs,
+		TextData:       string(textBytes),
 	}, total, nil
 }
 
@@ -525,6 +641,10 @@ func decodeOneControl(op uint8, rest []byte) (ControlMessage, int, error) {
 	case MsgPageLifecycle:
 		msg, err := decodeLifecycle(rest)
 		return msg, LifecyclePayloadSize, err
+	case MsgTextPreedit:
+		return decodeTextPreedit(rest)
+	case MsgTextCommit:
+		return decodeTextCommit(rest)
 	default:
 		return ControlMessage{}, 0, ErrUnknownControlMsg
 	}
@@ -615,6 +735,9 @@ func EncodeKey(msg ControlMessage) []byte {
 	if msg.KeyComposing {
 		flags |= KeyFlagComposing
 	}
+	if msg.KeyTextBridgeActive {
+		flags |= KeyFlagTextBridgeActive
+	}
 	total := KeyHeaderSize + len(msg.KeyCode) + len(msg.Key)
 	buf := make([]byte, total)
 	buf[0] = MsgKey
@@ -623,10 +746,48 @@ func EncodeKey(msg ControlMessage) []byte {
 	buf[3] = msg.KeyLocation
 	buf[4] = uint8(len(msg.KeyCode))
 	buf[5] = uint8(len(msg.Key))
-	binary.LittleEndian.PutUint16(buf[6:8], 0)
+	binary.LittleEndian.PutUint16(buf[6:8], msg.KeySeq)
 	binary.LittleEndian.PutUint64(buf[8:16], math.Float64bits(msg.TimestampMs))
+	binary.LittleEndian.PutUint64(buf[16:24], msg.KeySessionGen)
 	copy(buf[KeyHeaderSize:], msg.KeyCode)
 	copy(buf[KeyHeaderSize+len(msg.KeyCode):], msg.Key)
+	return buf
+}
+
+// EncodeTextPreedit encodes a MsgTextPreedit wire packet. It returns nil if
+// TextData exceeds MaxTextPayloadBytes.
+func EncodeTextPreedit(msg ControlMessage) []byte {
+	if len(msg.TextData) > MaxTextPayloadBytes {
+		return nil
+	}
+	total := TextPreeditHeaderSize + len(msg.TextData)
+	buf := make([]byte, total)
+	buf[0] = MsgTextPreedit
+	buf[1] = 0
+	binary.LittleEndian.PutUint16(buf[2:4], uint16(len(msg.TextData)))
+	binary.LittleEndian.PutUint32(buf[4:8], msg.TextCaretU16)
+	binary.LittleEndian.PutUint64(buf[8:16], msg.TextSessionGen)
+	binary.LittleEndian.PutUint64(buf[16:24], math.Float64bits(msg.TimestampMs))
+	copy(buf[TextPreeditHeaderSize:], msg.TextData)
+	return buf
+}
+
+// EncodeTextCommit encodes a MsgTextCommit wire packet. It returns nil if
+// TextData exceeds MaxTextPayloadBytes.
+func EncodeTextCommit(msg ControlMessage) []byte {
+	if len(msg.TextData) > MaxTextPayloadBytes {
+		return nil
+	}
+	total := TextCommitHeaderSize + len(msg.TextData)
+	buf := make([]byte, total)
+	buf[0] = MsgTextCommit
+	buf[1] = 0
+	binary.LittleEndian.PutUint16(buf[2:4], uint16(len(msg.TextData)))
+	binary.LittleEndian.PutUint16(buf[4:6], msg.OriginKeySeq)
+	binary.LittleEndian.PutUint16(buf[6:8], 0)
+	binary.LittleEndian.PutUint64(buf[8:16], msg.TextSessionGen)
+	binary.LittleEndian.PutUint64(buf[16:24], math.Float64bits(msg.TimestampMs))
+	copy(buf[TextCommitHeaderSize:], msg.TextData)
 	return buf
 }
 

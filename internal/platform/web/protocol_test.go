@@ -67,6 +67,30 @@ func TestDecodeControlBatchValidAndMulti(t *testing.T) {
 		KeyCode:      "KeyA",
 		Key:          "你",
 	}
+	bridgeKeyIn := ControlMessage{
+		Type:                MsgKey,
+		KeyDown:             true,
+		KeyTextBridgeActive: true,
+		KeySeq:              42,
+		KeySessionGen:       7,
+		TimestampMs:         1700000000410,
+		KeyCode:             "KeyA",
+		Key:                 "a",
+	}
+	preeditIn := ControlMessage{
+		Type:           MsgTextPreedit,
+		TextSessionGen: 7,
+		TextCaretU16:   3,
+		TimestampMs:    1700000000420,
+		TextData:       "你😀",
+	}
+	commitIn := ControlMessage{
+		Type:           MsgTextCommit,
+		TextSessionGen: 7,
+		OriginKeySeq:   42,
+		TimestampMs:    1700000000430,
+		TextData:       "你好😀",
+	}
 
 	batch := bytes.Join([][]byte{
 		EncodeResize(1280, 720, 2, 2560, 1440),
@@ -74,6 +98,9 @@ func TestDecodeControlBatchValidAndMulti(t *testing.T) {
 		EncodeScroll(scrollIn),
 		EncodeScroll(pinchIn),
 		EncodeKey(keyIn),
+		EncodeKey(bridgeKeyIn),
+		EncodeTextPreedit(preeditIn),
+		EncodeTextCommit(commitIn),
 		EncodeFocus(true),
 		EncodeVisibility(false),
 		EncodeAppearance(true, true),
@@ -83,8 +110,8 @@ func TestDecodeControlBatchValidAndMulti(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DecodeControlBatch failed: %v", err)
 	}
-	if len(msgs) != 8 {
-		t.Fatalf("len(msgs) = %d, want 8", len(msgs))
+	if len(msgs) != 11 {
+		t.Fatalf("len(msgs) = %d, want 11", len(msgs))
 	}
 	if msgs[0].Type != MsgResize || msgs[0].Width != 1280 || msgs[0].Height != 720 || msgs[0].Scale != 2 || msgs[0].PhysWidth != 2560 || msgs[0].PhysHeight != 1440 {
 		t.Fatalf("unexpected resize msg: %+v", msgs[0])
@@ -101,18 +128,47 @@ func TestDecodeControlBatchValidAndMulti(t *testing.T) {
 	if msgs[4] != keyIn {
 		t.Fatalf("key roundtrip mismatch:\ngot:  %+v\nwant: %+v", msgs[4], keyIn)
 	}
-	if msgs[5].Type != MsgFocus || !msgs[5].Focused {
-		t.Fatalf("unexpected focus msg: %+v", msgs[5])
+	if msgs[5] != bridgeKeyIn {
+		t.Fatalf("bridge key roundtrip mismatch:\ngot:  %+v\nwant: %+v", msgs[5], bridgeKeyIn)
 	}
-	if msgs[6].Type != MsgVisibility || msgs[6].DocVisible {
-		t.Fatalf("unexpected visibility msg: %+v", msgs[6])
+	if msgs[6] != preeditIn {
+		t.Fatalf("preedit roundtrip mismatch:\ngot:  %+v\nwant: %+v", msgs[6], preeditIn)
 	}
-	if msgs[7].Type != MsgAppearance || !msgs[7].Dark || !msgs[7].ReducedMotion {
-		t.Fatalf("unexpected appearance msg: %+v", msgs[7])
+	if msgs[7] != commitIn {
+		t.Fatalf("commit roundtrip mismatch:\ngot:  %+v\nwant: %+v", msgs[7], commitIn)
+	}
+	if msgs[8].Type != MsgFocus || !msgs[8].Focused {
+		t.Fatalf("unexpected focus msg: %+v", msgs[8])
+	}
+	if msgs[9].Type != MsgVisibility || msgs[9].DocVisible {
+		t.Fatalf("unexpected visibility msg: %+v", msgs[9])
+	}
+	if msgs[10].Type != MsgAppearance || !msgs[10].Dark || !msgs[10].ReducedMotion {
+		t.Fatalf("unexpected appearance msg: %+v", msgs[10])
 	}
 
 	if got := EncodeKey(ControlMessage{KeyCode: strings.Repeat("a", MaxKeyBytes+1)}); got != nil {
 		t.Fatalf("EncodeKey with oversized code must return nil, got len=%d", len(got))
+	}
+	if got := EncodeTextPreedit(ControlMessage{TextData: strings.Repeat("a", MaxTextPayloadBytes+1)}); got != nil {
+		t.Fatalf("EncodeTextPreedit over 60 KiB must return nil, got len=%d", len(got))
+	}
+	if got := EncodeTextCommit(ControlMessage{TextData: strings.Repeat("a", MaxTextPayloadBytes+1)}); got != nil {
+		t.Fatalf("EncodeTextCommit over 60 KiB must return nil, got len=%d", len(got))
+	}
+
+	// Exact 60 KiB (20,480 3-byte Han runes) roundtrips atomically inside 64 KiB batch limit.
+	exact60k := strings.Repeat("你", MaxTextPayloadBytes/3)
+	if len(exact60k) != MaxTextPayloadBytes {
+		t.Fatalf("exact60k len = %d, want %d", len(exact60k), MaxTextPayloadBytes)
+	}
+	bigMsgs, err := DecodeControlBatch(EncodeTextCommit(ControlMessage{TextSessionGen: maxSafeJSInt, TextData: exact60k}))
+	if err != nil || len(bigMsgs) != 1 || len(bigMsgs[0].TextData) != MaxTextPayloadBytes || bigMsgs[0].TextSessionGen != maxSafeJSInt {
+		t.Fatalf("exact 60 KiB commit roundtrip failed: len=%d err=%v", len(bigMsgs), err)
+	}
+	bigPre, err := DecodeControlBatch(EncodeTextPreedit(ControlMessage{TextSessionGen: maxSafeJSInt, TextCaretU16: uint32(MaxTextPayloadBytes / 3), TextData: exact60k}))
+	if err != nil || len(bigPre) != 1 || len(bigPre[0].TextData) != MaxTextPayloadBytes {
+		t.Fatalf("exact 60 KiB preedit roundtrip failed: len=%d err=%v", len(bigPre), err)
 	}
 
 	// Physical sizes above 8192 up to 16384 must be preserved faithfully.
@@ -129,13 +185,13 @@ func TestDecodeControlBatchValidAndMulti(t *testing.T) {
 		}
 	}
 
-	// Verify exact platform enum wire alignment (Leave=4, Cancel=5).
+	// Verify exact platform enum wire alignment (Leave=4, Cancel=5) and single-bit SyncPolicy.
 	if platform.PointerLeave != 4 || platform.PointerCancel != 5 {
 		t.Fatalf("unexpected platform PointerLeave/Cancel values: %d/%d", platform.PointerLeave, platform.PointerCancel)
 	}
-	if SyncPolicyKeyCapture != 0x01 || SyncPolicyTextInputActive != 0x04 || SyncPolicyValidMask != 0x05 {
-		t.Fatalf("unexpected SyncPolicy bits: key=%x text=%x mask=%x",
-			SyncPolicyKeyCapture, SyncPolicyTextInputActive, SyncPolicyValidMask)
+	if SyncPolicyKeyCapture != 0x01 || SyncPolicyValidMask != 0x01 || KeyHeaderSize != 24 || MaxTextPayloadBytes != 61440 {
+		t.Fatalf("unexpected protocol constants: key=%x mask=%x keyHdr=%d maxText=%d",
+			SyncPolicyKeyCapture, SyncPolicyValidMask, KeyHeaderSize, MaxTextPayloadBytes)
 	}
 }
 
@@ -169,6 +225,20 @@ func TestDecodeControlBatchRejections(t *testing.T) {
 	badKeyLen := make([]byte, KeyHeaderSize)
 	badKeyLen[0] = MsgKey
 	badKeyLen[4] = MaxKeyBytes + 1
+
+	validPreedit := EncodeTextPreedit(ControlMessage{TextSessionGen: 2, TextCaretU16: 1, TextData: "a"})
+	badUTF8Preedit := EncodeTextPreedit(ControlMessage{TextSessionGen: 2, TextData: "a"})
+	badUTF8Preedit[TextPreeditHeaderSize] = 0xff
+	overLenPreedit := EncodeTextPreedit(ControlMessage{TextSessionGen: 2, TextData: "a"})
+	overLenPreedit[2] = 0x01
+	overLenPreedit[3] = 0xf0 // 61441 > MaxTextPayloadBytes (61440)
+
+	validCommit := EncodeTextCommit(ControlMessage{TextSessionGen: 2, OriginKeySeq: 1, TextData: "你"})
+	badUTF8Commit := EncodeTextCommit(ControlMessage{TextSessionGen: 2, TextData: "a"})
+	badUTF8Commit[TextCommitHeaderSize] = 0xff
+	overLenCommit := EncodeTextCommit(ControlMessage{TextSessionGen: 2, TextData: "a"})
+	overLenCommit[2] = 0x01
+	overLenCommit[3] = 0xf0 // 61441 > MaxTextPayloadBytes (61440)
 
 	cases := []struct {
 		name string
@@ -221,13 +291,39 @@ func TestDecodeControlBatchRejections(t *testing.T) {
 		{name: "bad_scroll_ts_oob", data: EncodeScroll(ControlMessage{TimestampMs: MaxTimestampMs + 1}), want: ErrInvalidControlValue},
 		{name: "valid_pinch_boundary_neg", data: EncodeScroll(ControlMessage{ScrollPhase: platform.ScrollNoPhase, Precise: true, Pinch: true, Magnify: -0.999}), want: nil},
 		{name: "valid_pinch_boundary_pos", data: EncodeScroll(ControlMessage{ScrollPhase: platform.ScrollEnd, Precise: true, Pinch: true, Magnify: 10}), want: nil},
-		{name: "bad_key_flags", data: mutateByte(validKey, 1, 0x20), want: ErrInvalidControlValue},
+		{name: "bad_key_flags", data: mutateByte(validKey, 1, 0x40), want: ErrInvalidControlValue},
 		{name: "bad_key_mods", data: mutateByte(validKey, 2, 0x10), want: ErrInvalidControlValue},
 		{name: "bad_key_location", data: mutateByte(validKey, 3, 4), want: ErrInvalidControlValue},
 		{name: "bad_key_codelen", data: badKeyLen, want: ErrInvalidControlValue},
-		{name: "bad_key_reserved", data: mutateByte(validKey, 6, 1), want: ErrInvalidControlValue},
+		{name: "bad_key_seq_without_bridge", data: mutateByte(validKey, 6, 1), want: ErrInvalidControlValue},
+		{name: "bad_key_gen_without_bridge", data: mutateByte(validKey, 16, 1), want: ErrInvalidControlValue},
+		{name: "bad_key_bridge_not_down", data: EncodeKey(ControlMessage{KeyDown: false, KeyTextBridgeActive: true, KeySeq: 1, KeySessionGen: 1, KeyCode: "KeyA", Key: "a"}), want: ErrInvalidControlValue},
+		{name: "bad_key_bridge_composing", data: EncodeKey(ControlMessage{KeyDown: true, KeyComposing: true, KeyTextBridgeActive: true, KeySeq: 1, KeySessionGen: 1, KeyCode: "KeyA", Key: "a"}), want: ErrInvalidControlValue},
+		{name: "bad_key_bridge_zero_seq", data: EncodeKey(ControlMessage{KeyDown: true, KeyTextBridgeActive: true, KeySeq: 0, KeySessionGen: 1, KeyCode: "KeyA", Key: "a"}), want: ErrInvalidControlValue},
+		{name: "bad_key_bridge_zero_gen", data: EncodeKey(ControlMessage{KeyDown: true, KeyTextBridgeActive: true, KeySeq: 1, KeySessionGen: 0, KeyCode: "KeyA", Key: "a"}), want: ErrInvalidControlValue},
+		{name: "bad_key_bridge_unsafe_gen", data: EncodeKey(ControlMessage{KeyDown: true, KeyTextBridgeActive: true, KeySeq: 1, KeySessionGen: maxSafeJSInt + 1, KeyCode: "KeyA", Key: "a"}), want: ErrInvalidControlValue},
 		{name: "bad_key_ts", data: EncodeKey(ControlMessage{TimestampMs: -1, KeyCode: "KeyA", Key: "a"}), want: ErrInvalidControlValue},
 		{name: "bad_key_utf8", data: badUTF8Key, want: ErrInvalidControlValue},
+		{name: "trunc_preedit_header", data: validPreedit[:TextPreeditHeaderSize-1], want: ErrTruncatedControlMsg},
+		{name: "trunc_preedit_body", data: validPreedit[:len(validPreedit)-1], want: ErrTruncatedControlMsg},
+		{name: "bad_preedit_reserved", data: mutateByte(validPreedit, 1, 1), want: ErrInvalidControlValue},
+		{name: "bad_preedit_len_over_60k", data: overLenPreedit, want: ErrInvalidControlValue},
+		{name: "bad_preedit_zero_gen", data: EncodeTextPreedit(ControlMessage{TextSessionGen: 0, TextData: "a"}), want: ErrInvalidControlValue},
+		{name: "bad_preedit_unsafe_gen", data: EncodeTextPreedit(ControlMessage{TextSessionGen: maxSafeJSInt + 1, TextData: "a"}), want: ErrInvalidControlValue},
+		{name: "bad_preedit_empty_nonzero_caret", data: EncodeTextPreedit(ControlMessage{TextSessionGen: 1, TextCaretU16: 1, TextData: ""}), want: ErrInvalidControlValue},
+		{name: "bad_preedit_caret_oob_surrogate", data: EncodeTextPreedit(ControlMessage{TextSessionGen: 1, TextCaretU16: 3, TextData: "😀"}), want: ErrInvalidControlValue},
+		{name: "bad_preedit_ts_neg", data: EncodeTextPreedit(ControlMessage{TextSessionGen: 1, TimestampMs: -1, TextData: "a"}), want: ErrInvalidControlValue},
+		{name: "bad_preedit_utf8", data: badUTF8Preedit, want: ErrInvalidControlValue},
+		{name: "trunc_commit_header", data: validCommit[:TextCommitHeaderSize-1], want: ErrTruncatedControlMsg},
+		{name: "trunc_commit_body", data: validCommit[:len(validCommit)-1], want: ErrTruncatedControlMsg},
+		{name: "bad_commit_reserved1", data: mutateByte(validCommit, 1, 1), want: ErrInvalidControlValue},
+		{name: "bad_commit_reserved2", data: mutateByte(validCommit, 6, 1), want: ErrInvalidControlValue},
+		{name: "bad_commit_empty", data: EncodeTextCommit(ControlMessage{TextSessionGen: 1, TextData: ""}), want: ErrInvalidControlValue},
+		{name: "bad_commit_len_over_60k", data: overLenCommit, want: ErrInvalidControlValue},
+		{name: "bad_commit_zero_gen", data: EncodeTextCommit(ControlMessage{TextSessionGen: 0, TextData: "a"}), want: ErrInvalidControlValue},
+		{name: "bad_commit_unsafe_gen", data: EncodeTextCommit(ControlMessage{TextSessionGen: maxSafeJSInt + 1, TextData: "a"}), want: ErrInvalidControlValue},
+		{name: "bad_commit_ts_oob", data: EncodeTextCommit(ControlMessage{TextSessionGen: 1, TimestampMs: MaxTimestampMs + 1, TextData: "a"}), want: ErrInvalidControlValue},
+		{name: "bad_commit_utf8", data: badUTF8Commit, want: ErrInvalidControlValue},
 		{name: "bad_focus_bool", data: []byte{MsgFocus, 2}, want: ErrInvalidControlValue},
 		{name: "bad_visibility_bool", data: []byte{MsgVisibility, 9}, want: ErrInvalidControlValue},
 		{name: "bad_appearance_dark", data: []byte{MsgAppearance, 2, 0}, want: ErrInvalidControlValue},

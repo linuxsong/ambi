@@ -24,6 +24,7 @@ type mockHost struct {
 	visibles   []bool
 	focusCalls int
 	policies   [][2]uint64
+	textInputs []map[string]any
 	fatals     [][2]string
 	disposed   int
 	funcs      []js.Func
@@ -75,6 +76,22 @@ func newMockHost(initObj map[string]any) *mockHost {
 		m.policies = append(m.policies, [2]uint64{uint64(args[0].Float()), uint64(args[1].Float())})
 		return nil
 	})
+	add("setTextInput", func(args []js.Value) any {
+		v := args[0]
+		m.textInputs = append(m.textInputs, map[string]any{
+			"active":     v.Get("active").Bool(),
+			"multiline":  v.Get("multiline").Bool(),
+			"sessionGen": uint64(v.Get("sessionGen").Float()),
+			"x":          float32(v.Get("x").Float()),
+			"y":          float32(v.Get("y").Float()),
+			"w":          float32(v.Get("w").Float()),
+			"h":          float32(v.Get("h").Float()),
+			"caretX":     float32(v.Get("caretX").Float()),
+			"caretY":     float32(v.Get("caretY").Float()),
+			"caretH":     float32(v.Get("caretH").Float()),
+		})
+		return nil
+	})
 	add("showFatal", func(args []js.Value) any {
 		m.fatals = append(m.fatals, [2]string{args[0].String(), args[1].String()})
 		return nil
@@ -108,6 +125,8 @@ type recordingHandler struct {
 	keys          []platform.KeyEvent
 	texts         []string
 	textTimes     []time.Time
+	preedits      []string
+	preeditCarets []int
 	notedTime     time.Time
 	order         []string
 	focuses       []bool
@@ -119,6 +138,15 @@ type recordingHandler struct {
 	onPointer     func(platform.PointerEvent)
 	onScroll      func(platform.ScrollEvent)
 	onKey         func(platform.KeyEvent) bool
+	onPreedit     func(string, int)
+	onTextFocused func(string) bool
+}
+
+func (h *recordingHandler) TextInputFocused(id string) bool {
+	if h.onTextFocused != nil {
+		return h.onTextFocused(id)
+	}
+	return true
 }
 
 func (h *recordingHandler) NoteInputTime(t time.Time) { h.notedTime = t }
@@ -162,7 +190,13 @@ func (h *recordingHandler) Text(s string) {
 	h.texts = append(h.texts, s)
 	h.textTimes = append(h.textTimes, h.notedTime)
 }
-func (h *recordingHandler) Preedit(string, int)          {}
+func (h *recordingHandler) Preedit(s string, caret int) {
+	h.preedits = append(h.preedits, s)
+	h.preeditCarets = append(h.preeditCarets, caret)
+	if h.onPreedit != nil {
+		h.onPreedit(s, caret)
+	}
+}
 func (h *recordingHandler) ReplaceText(int, int, string) {}
 func (h *recordingHandler) SelectText(int, int)          {}
 func (h *recordingHandler) TextState() (platform.TextState, bool) {
@@ -822,5 +856,203 @@ func TestResolveFrameTargetResetAndOverflowGuard(t *testing.T) {
 	got = w.resolveFrameTarget(2e12, t3, false)
 	if !got.Equal(t3) || w.rafAnchorTsMs != 2e12 {
 		t.Fatalf("overflow guard target = %v anchorTs=%v, want %v 2e12", got, w.rafAnchorTsMs, t3)
+	}
+}
+
+func TestWindowTextBridgeLifecycleAndReentry(t *testing.T) {
+	mh := newMockHost(map[string]any{
+		"width": 640, "height": 480, "scale": 1, "physWidth": 640, "physHeight": 480, "focused": true, "docVisible": true,
+	})
+	defer mh.release()
+
+	p := newWithHost(mh.obj)
+	h := &recordingHandler{}
+	err := p.Run(func() {
+		win, err := p.NewWindow(platform.WindowOptions{}, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := win.(*Window)
+
+		// 1. Activate fieldA and confirm Secure never emits packets.
+		w.SetTextInput(&platform.TextInput{ID: "pw", X: 1, Y: 2, W: 3, H: 4, Secure: true, Text: "secret"})
+		if len(mh.textInputs) != 0 {
+			t.Fatalf("Secure emitted setTextInput: %+v", mh.textInputs)
+		}
+		w.SetTextInput(&platform.TextInput{ID: "fieldA", X: 10, Y: 20, W: 120, H: 30, CaretX: 14, CaretY: 24, CaretH: 18})
+		if len(mh.textInputs) != 1 || !mh.textInputs[0]["active"].(bool) || mh.textInputs[0]["sessionGen"].(uint64) != 2 {
+			t.Fatalf("fieldA snap unexpected: %+v", mh.textInputs)
+		}
+		genA := mh.textInputs[0]["sessionGen"].(uint64)
+
+		// 2. Same-session coordinate update must NOT emit Preedit("") while composing.
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: genA, TextCaretU16: 2, TextData: "ni"})
+		if len(h.preedits) != 1 || h.preedits[0] != "ni" || !w.text.composing {
+			t.Fatalf("preedit failed: %v composing=%t", h.preedits, w.text.composing)
+		}
+		w.SetTextInput(&platform.TextInput{ID: "fieldA", X: 25, Y: 20, W: 120, H: 30, CaretX: 29, CaretY: 24, CaretH: 18})
+		if len(h.preedits) != 1 || !w.text.composing || mh.textInputs[len(mh.textInputs)-1]["sessionGen"].(uint64) != genA {
+			t.Fatalf("coord update broke composition: preedits=%v composing=%t snaps=%+v", h.preedits, w.text.composing, mh.textInputs)
+		}
+
+		// 3. Idempotent Preedit("") after already cleared.
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: genA, TextData: ""})
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: genA, TextData: ""})
+		if len(h.preedits) != 2 || h.preedits[1] != "" {
+			t.Fatalf("Preedit(\"\") not idempotent: %v", h.preedits)
+		}
+
+		// 4. Stale sessionGen and unfocused field rejected via TextInputFocusHandler.
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: genA + 99, TextData: "bad"})
+		h.onTextFocused = func(id string) bool { return false }
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: genA, TextData: "blocked"})
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: genA, TextData: "blocked"})
+		h.onTextFocused = nil
+		if len(h.preedits) != 2 || len(h.texts) != 0 {
+			t.Fatalf("stale/unfocused text leaked: preedits=%v texts=%v", h.preedits, h.texts)
+		}
+
+		// 5. Commit while composing clears preedit first, strips controls, and delivers text.
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: genA, TextCaretU16: 1, TextData: "你"})
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: genA, TextData: "你\x7f好\r\n"})
+		if len(h.preedits) != 4 || h.preedits[3] != "" || len(h.texts) != 1 || h.texts[0] != "你好" {
+			t.Fatalf("commit while composing unexpected: preedits=%v texts=%v", h.preedits, h.texts)
+		}
+
+		// 6. Commit re-entry: Preedit("") hiding window aborts subsequent Text delivery.
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: genA, TextData: "x"})
+		h.onPreedit = func(s string, _ int) {
+			if s == "" {
+				w.Hide()
+			}
+		}
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: genA, TextData: "should-abort"})
+		h.onPreedit = nil
+		if len(h.texts) != 1 {
+			t.Fatalf("commit text delivered after reentrant Hide: %v", h.texts)
+		}
+		w.Activate()
+		genA = w.text.sessionGen
+
+		// 7. Re-entrant SetTextInput inside reconcileTextInput's Preedit("") clear keeps new fieldC intact.
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: genA, TextData: "z"})
+		h.onPreedit = func(s string, _ int) {
+			if s == "" {
+				w.SetTextInput(&platform.TextInput{ID: "fieldC", X: 5, Y: 5, W: 50, H: 20, Multiline: true})
+			}
+		}
+		w.SetTextInput(&platform.TextInput{ID: "fieldB", X: 1, Y: 1, W: 50, H: 20})
+		h.onPreedit = nil
+		if w.text.fieldID != "fieldC" || w.text.mode != textModeIME {
+			t.Fatalf("reentrant SetTextInput overwritten: field=%q mode=%d", w.text.fieldID, w.text.mode)
+		}
+		genC := w.text.sessionGen
+
+		// 8. Field switch skips Preedit("") when previous field is already unfocused.
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: genC, TextData: "q"})
+		preBeforeSwitch := len(h.preedits)
+		h.onTextFocused = func(id string) bool { return id != "fieldC" }
+		w.SetTextInput(&platform.TextInput{ID: "fieldD", X: 1, Y: 1, W: 50, H: 20})
+		h.onTextFocused = nil
+		if len(h.preedits) != preBeforeSwitch {
+			t.Fatalf("unfocused prev field emitted redundant Preedit(\"\"): %v", h.preedits[preBeforeSwitch:])
+		}
+		genD := w.text.sessionGen
+
+		// 9. handleKey 3-step ordering:
+		//    a) bridgeMatchedBefore && consumed && stillSameSession -> records ring, suppresses commit.
+		//    b) bridgeMatchedBefore && !consumed && stillSameSession -> clears stale seq, skips deliverText.
+		//    c) bridgeMatchedBefore && consumed && !stillSameSession -> never pollutes new session ring.
+		//    d) bridgeMatchedBefore && !consumed && !stillSameSession -> never falls back to deliverText.
+		//    e) !bridgeMatchedBefore (in-flight Tab to fieldE) -> falls back to 1B-2 deliverText.
+		h.texts = nil
+		h.keyConsume = true
+		p.applyControlMessage(ControlMessage{Type: MsgKey, KeyDown: true, KeyTextBridgeActive: true, KeySeq: 11, KeySessionGen: genD, Key: "a", KeyCode: "KeyA"})
+		h.keyConsume = false
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: genD, OriginKeySeq: 11, TextData: "a"})
+		if len(h.texts) != 0 {
+			t.Fatalf("consumed bridge key commit was not suppressed: %v", h.texts)
+		}
+		w.text.recordSuppressedKey(12)
+		p.applyControlMessage(ControlMessage{Type: MsgKey, KeyDown: true, KeyTextBridgeActive: true, KeySeq: 12, KeySessionGen: genD, Key: "b", KeyCode: "KeyB"})
+		if len(h.texts) != 0 || w.text.consumeSuppressedKey(12) {
+			t.Fatalf("unconsumed bridge key did not clear stale seq or delivered text: texts=%v", h.texts)
+		}
+		h.onKey = func(platform.KeyEvent) bool {
+			w.SetTextInput(&platform.TextInput{ID: "fieldE", X: 1, Y: 1, W: 50, H: 20})
+			return true
+		}
+		p.applyControlMessage(ControlMessage{Type: MsgKey, KeyDown: true, KeyTextBridgeActive: true, KeySeq: 13, KeySessionGen: genD, Key: "c", KeyCode: "KeyC"})
+		genE := w.text.sessionGen
+		if w.text.consumeSuppressedKey(13) {
+			t.Fatal("consumed reentrant key polluted new session ring")
+		}
+		h.onKey = func(platform.KeyEvent) bool {
+			w.SetTextInput(&platform.TextInput{ID: "fieldF", X: 1, Y: 1, W: 50, H: 20})
+			return false
+		}
+		p.applyControlMessage(ControlMessage{Type: MsgKey, KeyDown: true, KeyTextBridgeActive: true, KeySeq: 14, KeySessionGen: genE, Key: "d", KeyCode: "KeyD"})
+		h.onKey = nil
+		if len(h.texts) != 0 {
+			t.Fatalf("unconsumed reentrant bridge key wrongly fell back to deliverText: %v", h.texts)
+		}
+		// In-flight Tab key carrying stale genD arrives on active fieldF -> falls back to 1B-2 deliverText!
+		p.applyControlMessage(ControlMessage{Type: MsgKey, KeyDown: true, KeyTextBridgeActive: true, KeySeq: 15, KeySessionGen: genD, Key: "e", KeyCode: "KeyE"})
+		if len(h.texts) != 1 || h.texts[0] != "e" {
+			t.Fatalf("in-flight cross-field Tab key lost first char: %v", h.texts)
+		}
+		// KeyCapture + IME delivers commit cleanly when unconsumed.
+		w.SetKeyCapture(true)
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: w.text.sessionGen, OriginKeySeq: 0, TextData: "中"})
+		w.SetKeyCapture(false)
+		if len(h.texts) != 2 || h.texts[1] != "中" {
+			t.Fatalf("KeyCapture + IME commit failed: %v", h.texts)
+		}
+
+		// 10. Focus(false)->Focus(true), Hide()->Activate(), Visibility(false)->Visibility(true) auto-revive.
+		p.applyControlMessage(ControlMessage{Type: MsgFocus, Focused: false})
+		if w.text.mode != textModeOff || !w.text.declared {
+			t.Fatalf("Focus(false) lost declared state: mode=%d decl=%t", w.text.mode, w.text.declared)
+		}
+		p.applyControlMessage(ControlMessage{Type: MsgFocus, Focused: true})
+		if w.text.mode != textModeIME {
+			t.Fatalf("Focus(true) did not revive IME: mode=%d", w.text.mode)
+		}
+		p.setDocVisible(false)
+		if w.text.mode != textModeOff {
+			t.Fatalf("docVisible(false) did not deactivate IME: mode=%d", w.text.mode)
+		}
+		p.setDocVisible(true)
+		if w.text.mode != textModeIME {
+			t.Fatalf("docVisible(true) did not revive IME: mode=%d", w.text.mode)
+		}
+
+		// 11. Control-only commit sanitizes to empty and skips Handler.Text.
+		textCountBeforeCtrl := len(h.texts)
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: w.text.sessionGen, TextData: "\x00\x7f"})
+		if len(h.texts) != textCountBeforeCtrl {
+			t.Fatalf("control-only commit delivered text: %v", h.texts)
+		}
+
+		// 12. Close clears declared state and deactivates without emitting Preedit.
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: w.text.sessionGen, TextData: "bye"})
+		preBeforeClose := len(h.preedits)
+		snapsBeforeClose := len(mh.textInputs)
+		w.Close()
+		if w.text.declared || w.text.mode != textModeOff || len(h.preedits) != preBeforeClose {
+			t.Fatalf("Close left text state or emitted Preedit: decl=%t mode=%d pre=%v",
+				w.text.declared, w.text.mode, h.preedits[preBeforeClose:])
+		}
+		if len(mh.textInputs) != snapsBeforeClose+1 || mh.textInputs[len(mh.textInputs)-1]["active"].(bool) {
+			t.Fatalf("Close did not send deactivate snapshot: %+v", mh.textInputs[snapsBeforeClose:])
+		}
+		w.SetTextInput(&platform.TextInput{ID: "after-close", X: 1, Y: 1, W: 10, H: 10})
+		p.Quit()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.LiveJSFuncs() != 0 {
+		t.Fatalf("LiveJSFuncs = %d, want 0", p.LiveJSFuncs())
 	}
 }

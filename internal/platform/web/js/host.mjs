@@ -1,4 +1,4 @@
-// Main-thread ES module host shell for ADR-084 stage 1B-2.
+// Main-thread ES module host shell for ADR-084 stage 2A-1.
 // Zero static external imports so Node can import this module directly.
 
 const MIN_LOGICAL = 1;
@@ -13,6 +13,7 @@ const MAX_INPUT_DELTA = 1e6;
 const MAX_CONTACT_SIZE = 16384;
 const MAX_TIMESTAMP_MS = 1e15;
 const MAX_KEY_BYTES = 64;
+const MAX_TEXT_PAYLOAD_BYTES = 61440;
 const SCROLL_LINE_PX = 40;
 const SAFARI_GESTURE_DEDUP_MS = 80;
 
@@ -24,6 +25,12 @@ const MSG_FOCUS = 5;
 const MSG_VISIBILITY = 6;
 const MSG_APPEARANCE = 7;
 const MSG_PAGE_LIFECYCLE = 8;
+const MSG_TEXT_PREEDIT = 9;
+const MSG_TEXT_COMMIT = 10;
+
+const KEY_HEADER_SIZE = 24;
+const TEXT_PREEDIT_HEADER_SIZE = 24;
+const TEXT_COMMIT_HEADER_SIZE = 24;
 
 const LIFECYCLE_SUSPEND = 1;
 const LIFECYCLE_RESUME = 2;
@@ -52,6 +59,7 @@ const KEY_FLAG_REPEAT = 0x02;
 const KEY_FLAG_ALTGRAPH = 0x04;
 const KEY_FLAG_ISMAC = 0x08;
 const KEY_FLAG_COMPOSING = 0x10;
+const KEY_FLAG_TEXT_BRIDGE_ACTIVE = 0x20;
 
 const MOD_SHIFT = 1;
 const MOD_CTRL = 2;
@@ -59,8 +67,10 @@ const MOD_ALT = 4;
 const MOD_CMD = 8;
 
 const SYNC_POLICY_KEY_CAPTURE = 0x01;
-const SYNC_POLICY_TEXT_INPUT_ACTIVE = 0x04;
-const SYNC_POLICY_VALID_MASK = 0x05;
+const SYNC_POLICY_VALID_MASK = 0x01;
+
+const BRIDGE_OFF = 0;
+const BRIDGE_ACTIVE = 1;
 
 const FIXED_ALLOW_KEYS = new Set(["F5", "F6", "F11", "F12", "Escape", "Esc"]);
 const BROWSER_KEEP_LETTERS = new Set(["r", "t", "w", "n", "l"]);
@@ -79,6 +89,34 @@ const NAV_PREVENT_KEYS = new Set([
   "Home",
   "End",
   "Backspace",
+]);
+const BRIDGE_CONTROL_KEYS = new Set([
+  "Tab",
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "Left",
+  "Right",
+  "Up",
+  "Down",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "Backspace",
+  "Delete",
+  "Del",
+  "Insert",
+  "Enter",
+]);
+const TEXTAREA_ALLOWED_INPUT_TYPES = new Set([
+  "insertText",
+  "insertCompositionText",
+  "insertReplacementText",
+  "insertFromComposition",
+  "deleteCompositionText",
+  "insertFromDictation",
 ]);
 const APP_PREVENT_LETTERS = new Set(["s", "f", "p", "o", "a", "z", "y", "g", "k"]);
 const textEncoder = new TextEncoder();
@@ -159,7 +197,8 @@ function isEditableElement(target) {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
-function isCanvasKeyboardTarget(target, canvas, win, doc) {
+function isCanvasKeyboardTarget(target, canvas, win, doc, isOwnTextNode = null) {
+  if (isOwnTextNode && isOwnTextNode(target)) return true;
   if (target == null) return true;
   if (isEditableElement(target)) return false;
   return (
@@ -211,12 +250,45 @@ export function shortcutLetter(ev, isMac) {
   return "";
 }
 
-function isBrowserKeepShortcut(ev, key, code, letter, mod, altMod, isMac) {
+export function isPlainPrintableKey(ev, isMac) {
+  let k = typeof ev?.key === "string" ? ev.key : "";
+  if (k === "Spacebar") k = " ";
+  if (k.length === 0) return false;
+  const cp = k.codePointAt(0);
+  if (cp === undefined || k.length !== (cp > 0xffff ? 2 : 1)) return false;
+  if ((cp >= 0xd800 && cp <= 0xdfff) || cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) {
+    return false;
+  }
+  const mods = modsFromEvent(ev);
+  const mask = isMac ? (MOD_CTRL | MOD_CMD) : (MOD_CTRL | MOD_ALT | MOD_CMD);
+  return (mods & mask) === 0;
+}
+
+export function truncateUTF8Bytes(raw, maxBytes) {
+  const s = typeof raw === "string" ? raw : String(raw ?? "");
+  if (maxBytes <= 0 || s.length === 0) return "";
+  if (s.length * 3 <= maxBytes) return s;
+  let used = 0;
+  let out = "";
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    const bytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (used + bytes > maxBytes) break;
+    used += bytes;
+    out += ch;
+  }
+  return out;
+}
+
+function isClipboardShortcut(ev, letter) {
+  return ((letter === "c" || letter === "v" || letter === "x") && !ev.shiftKey) ||
+    (letter === "v" && Boolean(ev.shiftKey));
+}
+
+function isBrowserKeepShortcut(ev, key, code, letter, mod, altMod, isMac, allowClipboard = true) {
   if (FIXED_ALLOW_KEYS.has(key)) return true;
   if (mod && !ev.altKey && !altMod) {
-    const isClipboard = ((letter === "c" || letter === "v" || letter === "x") && !ev.shiftKey) ||
-      (letter === "v" && Boolean(ev.shiftKey));
-    if (isClipboard) return true;
+    if (allowClipboard && isClipboardShortcut(ev, letter)) return true;
     if (BROWSER_KEEP_LETTERS.has(letter) || ZOOM_KEYS.has(key) || ZOOM_CODES.has(code)) {
       return true;
     }
@@ -240,10 +312,9 @@ function isHistoryShortcut(ev, key, isMac) {
   );
 }
 
-export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac) {
-  if (!ev || isComposingKey(ev)) return false;
+export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac, bridgeActive = false, bridgeComposing = false) {
+  if (!ev || isComposingKey(ev) || bridgeComposing) return false;
   if ((syncPolicyBits & SYNC_POLICY_KEY_CAPTURE) !== 0) return true;
-  if ((syncPolicyBits & SYNC_POLICY_TEXT_INPUT_ACTIVE) !== 0) return false;
 
   const key = typeof ev.key === "string" ? ev.key : "";
   const code = typeof ev.code === "string" ? ev.code : "";
@@ -252,11 +323,26 @@ export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac) {
   const altMod = (mods & MOD_ALT) !== 0;
   const letter = shortcutLetter(ev, isMac);
 
-  if (isBrowserKeepShortcut(ev, key, code, letter, mod, altMod, isMac)) return false;
-  if (!mod && !altMod && !ev.altKey && NAV_PREVENT_KEYS.has(key)) return true;
-  if (isHistoryShortcut(ev, key, isMac)) return true;
-  if (mod && !ev.altKey && !altMod && APP_PREVENT_LETTERS.has(letter)) return true;
-  return false;
+  if (!bridgeActive) {
+    if (isBrowserKeepShortcut(ev, key, code, letter, mod, altMod, isMac, true)) return false;
+    if (!mod && !altMod && !ev.altKey && NAV_PREVENT_KEYS.has(key)) return true;
+    if (isHistoryShortcut(ev, key, isMac)) return true;
+    if (mod && !ev.altKey && !altMod && APP_PREVENT_LETTERS.has(letter)) return true;
+    return false;
+  }
+
+  if (isBrowserKeepShortcut(ev, key, code, letter, mod, altMod, isMac, false)) return false;
+  if (BRIDGE_CONTROL_KEYS.has(key) || code === "NumpadEnter") return true;
+  if (mod && !ev.altKey && !altMod && isClipboardShortcut(ev, letter)) return true;
+  const cmdMask = isMac ? (MOD_CTRL | MOD_CMD) : (MOD_CTRL | MOD_ALT | MOD_CMD);
+  return (mods & cmdMask) !== 0;
+}
+
+function isBridgeOwnedKeyDown(ev, syncPolicyBits, isMac, bridgeActive, bridgeComposing) {
+  if (!bridgeActive || bridgeComposing || isComposingKey(ev)) return false;
+  if ((syncPolicyBits & SYNC_POLICY_KEY_CAPTURE) !== 0) return false;
+  if (shouldPreventKeyDefault(ev, syncPolicyBits, isMac, true, false)) return false;
+  return isPlainPrintableKey(ev, isMac);
 }
 
 export function normalizeGeometry(rawW, rawH, dpr) {
@@ -327,7 +413,14 @@ function encodeScroll(msg) {
   return buf;
 }
 
-function encodeKey(ev, down, isMac) {
+function writeSafeU64(dv, offset, value) {
+  const lo = value >>> 0;
+  const hi = Math.floor(value / 0x100000000);
+  dv.setUint32(offset, lo, true);
+  dv.setUint32(offset + 4, hi, true);
+}
+
+function encodeKey(ev, down, isMac, bridgeMeta = null) {
   const codeBytes = textEncoder.encode(typeof ev.code === "string" ? ev.code : "");
   const keyBytes = textEncoder.encode(typeof ev.key === "string" ? ev.key : "");
   if (codeBytes.byteLength > MAX_KEY_BYTES || keyBytes.byteLength > MAX_KEY_BYTES) {
@@ -340,8 +433,16 @@ function encodeKey(ev, down, isMac) {
   if (isMac) flags |= KEY_FLAG_ISMAC;
   if (isComposingKey(ev)) flags |= KEY_FLAG_COMPOSING;
 
+  let keySeq = 0;
+  let sessionGen = 0;
+  if (bridgeMeta && down && (flags & KEY_FLAG_COMPOSING) === 0 && bridgeMeta.keySeq >= 1 && bridgeMeta.sessionGen >= 1) {
+    flags |= KEY_FLAG_TEXT_BRIDGE_ACTIVE;
+    keySeq = bridgeMeta.keySeq & 0xffff;
+    sessionGen = bridgeMeta.sessionGen;
+  }
+
   const location = clampFinite(ev.location, 0, 3, 0) | 0;
-  const total = 16 + codeBytes.byteLength + keyBytes.byteLength;
+  const total = KEY_HEADER_SIZE + codeBytes.byteLength + keyBytes.byteLength;
   const buf = new ArrayBuffer(total);
   const dv = new DataView(buf);
   dv.setUint8(0, MSG_KEY);
@@ -350,11 +451,51 @@ function encodeKey(ev, down, isMac) {
   dv.setUint8(3, location);
   dv.setUint8(4, codeBytes.byteLength);
   dv.setUint8(5, keyBytes.byteLength);
-  dv.setUint16(6, 0, true);
+  dv.setUint16(6, keySeq, true);
   dv.setFloat64(8, eventTimestampMs(ev), true);
+  writeSafeU64(dv, 16, sessionGen);
   const out = new Uint8Array(buf);
-  out.set(codeBytes, 16);
-  out.set(keyBytes, 16 + codeBytes.byteLength);
+  out.set(codeBytes, KEY_HEADER_SIZE);
+  out.set(keyBytes, KEY_HEADER_SIZE + codeBytes.byteLength);
+  return buf;
+}
+
+function encodeTextPreedit(sessionGen, rawCaretU16, rawText, tsMs) {
+  const truncated = truncateUTF8Bytes(rawText, MAX_TEXT_PAYLOAD_BYTES);
+  let caretU16 = truncated.length === 0
+    ? 0
+    : (clampFinite(rawCaretU16, 0, truncated.length, truncated.length) | 0);
+  if (truncated.length > 0 && caretU16 > 0 && caretU16 < truncated.length) {
+    const ch = truncated.charCodeAt(caretU16);
+    if (ch >= 0xdc00 && ch <= 0xdfff) caretU16 -= 1;
+  }
+  const textBytes = textEncoder.encode(truncated);
+  const buf = new ArrayBuffer(TEXT_PREEDIT_HEADER_SIZE + textBytes.byteLength);
+  const dv = new DataView(buf);
+  dv.setUint8(0, MSG_TEXT_PREEDIT);
+  dv.setUint8(1, 0);
+  dv.setUint16(2, textBytes.byteLength, true);
+  dv.setUint32(4, caretU16, true);
+  writeSafeU64(dv, 8, sessionGen);
+  dv.setFloat64(16, tsMs, true);
+  new Uint8Array(buf).set(textBytes, TEXT_PREEDIT_HEADER_SIZE);
+  return buf;
+}
+
+function encodeTextCommit(sessionGen, originKeySeq, rawText, tsMs) {
+  const truncated = truncateUTF8Bytes(rawText, MAX_TEXT_PAYLOAD_BYTES);
+  if (truncated.length === 0) return null;
+  const textBytes = textEncoder.encode(truncated);
+  const buf = new ArrayBuffer(TEXT_COMMIT_HEADER_SIZE + textBytes.byteLength);
+  const dv = new DataView(buf);
+  dv.setUint8(0, MSG_TEXT_COMMIT);
+  dv.setUint8(1, 0);
+  dv.setUint16(2, textBytes.byteLength, true);
+  dv.setUint16(4, originKeySeq & 0xffff, true);
+  dv.setUint16(6, 0, true);
+  writeSafeU64(dv, 8, sessionGen);
+  dv.setFloat64(16, tsMs, true);
+  new Uint8Array(buf).set(textBytes, TEXT_COMMIT_HEADER_SIZE);
   return buf;
 }
 
@@ -404,6 +545,385 @@ function sameGeom(a, b) {
   );
 }
 
+function makeDOMRect(win, x, y, w, h) {
+  if (win && typeof win.DOMRect === "function") {
+    return new win.DOMRect(x, y, w, h);
+  }
+  return { x, y, width: w, height: h };
+}
+
+function applyTextareaStyles(el) {
+  el.setAttribute("aria-hidden", "true");
+  el.setAttribute("tabindex", "-1");
+  el.setAttribute("autocapitalize", "off");
+  el.setAttribute("autocomplete", "off");
+  el.setAttribute("autocorrect", "off");
+  el.setAttribute("spellcheck", "false");
+  el.style.position = "fixed";
+  el.style.opacity = "0";
+  el.style.pointerEvents = "none";
+  el.style.margin = "0";
+  el.style.padding = "0";
+  el.style.border = "0";
+  el.style.outline = "none";
+  el.style.resize = "none";
+  el.style.overflow = "hidden";
+  el.style.background = "transparent";
+  el.style.color = "transparent";
+  el.style.caretColor = "transparent";
+  el.style.fontSize = "16px";
+  el.style.zIndex = "0";
+}
+
+function createTextBridge(deps) {
+  const {
+    win,
+    doc,
+    getCanvas,
+    getContainer,
+    readCanvasRect,
+    forceTextarea,
+    sendControl,
+    clearPendingKey,
+    consumePendingKey,
+    withInternalFocusTransfer,
+    shouldAutoFocus,
+    canRestoreCanvasFocus,
+  } = deps;
+
+  const canvas0 = getCanvas();
+  const backend = (!forceTextarea && win && typeof win.EditContext === "function" && canvas0 && "editContext" in canvas0)
+    ? "editcontext"
+    : "textarea";
+
+  // SSOT row 5: rebuilt per sessionGen with a dedicated AbortController.
+  let state = BRIDGE_OFF;
+  let sessionGen = 0;
+  let composing = false;
+  let lastSnap = null;
+  const suppressedComposingCodes = new Set();
+  let editContext = null;
+  let textarea = null;
+  let bridgeAbortCtrl = null;
+
+  function abortSession() {
+    if (bridgeAbortCtrl) {
+      bridgeAbortCtrl.abort();
+      bridgeAbortCtrl = null;
+    }
+    composing = false;
+    suppressedComposingCodes.clear();
+  }
+
+  function clearEditContextValue(ec) {
+    const raw = String(ec.text ?? "");
+    if (raw.length > 0 && typeof ec.updateText === "function") {
+      ec.updateText(0, raw.length, "");
+    }
+    if (typeof ec.updateSelection === "function") {
+      ec.updateSelection(0, 0);
+    }
+  }
+
+  function destroyEditContext() {
+    if (!editContext) return;
+    const old = editContext;
+    editContext = null;
+    const c = getCanvas();
+    if (c && c.editContext === old) {
+      try {
+        c.editContext = null;
+      } catch {
+        // Ignore teardown errors on detached canvases.
+      }
+    }
+  }
+
+  function destroyTextarea(restoreCanvasFocus) {
+    if (!textarea) return;
+    const old = textarea;
+    textarea = null;
+    const c = getCanvas();
+    const hadFocus = Boolean(doc && doc.activeElement === old);
+    withInternalFocusTransfer(() => {
+      if (restoreCanvasFocus && hadFocus && canRestoreCanvasFocus() && c && typeof c.focus === "function") {
+        c.focus({ preventScroll: true });
+      }
+      old.value = "";
+      old.disabled = true;
+      if (typeof old.remove === "function") {
+        old.remove();
+      }
+    });
+  }
+
+  function resolveBounds(snap) {
+    const rect = readCanvasRect();
+    const useCaret = snap.caretH > 0;
+    const x = rect.left + (useCaret ? snap.caretX : snap.x);
+    const y = rect.top + (useCaret ? snap.caretY : snap.y);
+    const w = useCaret ? 1 : Math.max(1, snap.w);
+    const h = Math.max(1, useCaret ? snap.caretH : snap.h);
+    return {
+      control: { x: rect.left + snap.x, y: rect.top + snap.y, w: Math.max(1, snap.w), h: Math.max(1, snap.h) },
+      caret: { x, y, w, h },
+    };
+  }
+
+  function positionTextarea(el, snap) {
+    const { caret } = resolveBounds(snap);
+    const vw = Number.isFinite(win?.innerWidth) && win.innerWidth > 0 ? win.innerWidth : Math.max(1, caret.x + caret.w);
+    const vh = Number.isFinite(win?.innerHeight) && win.innerHeight > 0 ? win.innerHeight : Math.max(1, caret.y + caret.h);
+    const left = clamp(caret.x, 0, Math.max(0, vw - 1));
+    const top = clamp(caret.y, 0, Math.max(0, vh - 1));
+    const width = Math.max(1, Math.min(caret.w, Math.max(1, vw - left)));
+    const height = Math.max(1, Math.min(caret.h, Math.max(1, vh - top)));
+    el.style.left = `${left}px`;
+    el.style.top = `${top}px`;
+    el.style.width = `${width}px`;
+    el.style.height = `${height}px`;
+  }
+
+  function updateBounds(snap) {
+    if (state !== BRIDGE_ACTIVE || !snap) return;
+    if (backend === "editcontext" && editContext) {
+      const { control, caret } = resolveBounds(snap);
+      if (typeof editContext.updateControlBounds === "function") {
+        editContext.updateControlBounds(makeDOMRect(win, control.x, control.y, control.w, control.h));
+      }
+      if (typeof editContext.updateSelectionBounds === "function") {
+        editContext.updateSelectionBounds(makeDOMRect(win, caret.x, caret.y, caret.w, caret.h));
+      }
+      return;
+    }
+    if (backend === "textarea" && textarea) {
+      positionTextarea(textarea, snap);
+    }
+  }
+
+  function deactivate(restoreCanvasFocus) {
+    abortSession();
+    clearPendingKey();
+    state = BRIDGE_OFF;
+    lastSnap = null;
+    if (backend === "editcontext") {
+      destroyEditContext();
+      return;
+    }
+    destroyTextarea(restoreCanvasFocus);
+  }
+
+  function activateEditContext(snap) {
+    abortSession();
+    clearPendingKey();
+    destroyEditContext();
+
+    const c = getCanvas();
+    if (!c) return;
+    const ec = new win.EditContext({ text: "", selectionStart: 0, selectionEnd: 0 });
+    const ctrl = new AbortController();
+    const { signal } = ctrl;
+    const activeGen = snap.sessionGen;
+
+    ec.addEventListener("compositionstart", () => {
+      if (signal.aborted || state !== BRIDGE_ACTIVE) return;
+      composing = true;
+      clearPendingKey();
+    }, { signal });
+
+    ec.addEventListener("textupdate", (ev) => {
+      if (signal.aborted || state !== BRIDGE_ACTIVE) return;
+      const raw = String(ec.text ?? "");
+      if (composing) {
+        const truncated = truncateUTF8Bytes(raw, MAX_TEXT_PAYLOAD_BYTES);
+        const selEnd = typeof ev?.selectionEnd === "number" ? ev.selectionEnd : truncated.length;
+        const caret = clampFinite(selEnd, 0, truncated.length, truncated.length) | 0;
+        sendControl(encodeTextPreedit(activeGen, caret, truncated, eventTimestampMs(ev)));
+        return;
+      }
+      const origin = consumePendingKey();
+      clearEditContextValue(ec);
+      const buf = encodeTextCommit(activeGen, origin, raw, eventTimestampMs(ev));
+      if (buf) sendControl(buf);
+    }, { signal });
+
+    ec.addEventListener("compositionend", (ev) => {
+      if (signal.aborted || state !== BRIDGE_ACTIVE) return;
+      composing = false;
+      const finalText = String(ec.text ?? "");
+      clearEditContextValue(ec);
+      if (finalText.length > 0) {
+        const buf = encodeTextCommit(activeGen, 0, finalText, eventTimestampMs(ev));
+        if (buf) sendControl(buf);
+        return;
+      }
+      sendControl(encodeTextPreedit(activeGen, 0, "", eventTimestampMs(ev)));
+    }, { signal });
+
+    // Sample focus ownership before replacing textarea so cross-sessionGen
+    // transitions from oldTa still count as app-owned focus.
+    const shouldFocus = shouldAutoFocus();
+    bridgeAbortCtrl = ctrl;
+    editContext = ec;
+    sessionGen = activeGen;
+    state = BRIDGE_ACTIVE;
+    lastSnap = { ...snap };
+    c.editContext = ec;
+    updateBounds(snap);
+
+    if (shouldFocus && doc?.activeElement !== c && typeof c.focus === "function") {
+      withInternalFocusTransfer(() => c.focus({ preventScroll: true }));
+    }
+  }
+
+  function activateTextarea(snap) {
+    abortSession();
+    clearPendingKey();
+
+    if (!doc || typeof doc.createElement !== "function") return;
+    const oldTa = textarea;
+    const nextTa = doc.createElement("textarea");
+    applyTextareaStyles(nextTa);
+    positionTextarea(nextTa, snap);
+    const parent = getContainer() || doc.body;
+    if (parent && typeof parent.appendChild === "function") {
+      parent.appendChild(nextTa);
+    }
+
+    const ctrl = new AbortController();
+    const { signal } = ctrl;
+    const activeGen = snap.sessionGen;
+
+    nextTa.addEventListener("beforeinput", (ev) => {
+      if (signal.aborted || state !== BRIDGE_ACTIVE) return;
+      const inputType = typeof ev?.inputType === "string" ? ev.inputType : "";
+      if (!composing && !ev?.isComposing && inputType !== "" && !TEXTAREA_ALLOWED_INPUT_TYPES.has(inputType)) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+      }
+    }, { signal });
+
+    nextTa.addEventListener("compositionstart", () => {
+      if (signal.aborted || state !== BRIDGE_ACTIVE) return;
+      composing = true;
+      clearPendingKey();
+    }, { signal });
+
+    nextTa.addEventListener("compositionupdate", (ev) => {
+      if (signal.aborted || state !== BRIDGE_ACTIVE) return;
+      const raw = typeof ev?.data === "string" ? ev.data : String(nextTa.value ?? "");
+      const truncated = truncateUTF8Bytes(raw, MAX_TEXT_PAYLOAD_BYTES);
+      sendControl(encodeTextPreedit(activeGen, truncated.length, truncated, eventTimestampMs(ev)));
+    }, { signal });
+
+    nextTa.addEventListener("compositionend", (ev) => {
+      if (signal.aborted || state !== BRIDGE_ACTIVE) return;
+      composing = false;
+      const committed = String(nextTa.value ?? "");
+      nextTa.value = "";
+      if (committed.length > 0) {
+        const buf = encodeTextCommit(activeGen, 0, committed, eventTimestampMs(ev));
+        if (buf) sendControl(buf);
+        return;
+      }
+      sendControl(encodeTextPreedit(activeGen, 0, "", eventTimestampMs(ev)));
+    }, { signal });
+
+    nextTa.addEventListener("input", (ev) => {
+      if (signal.aborted || state !== BRIDGE_ACTIVE || composing || ev?.isComposing) return;
+      const raw = String(nextTa.value ?? "");
+      if (raw.length === 0) return;
+      const origin = consumePendingKey();
+      nextTa.value = "";
+      const buf = encodeTextCommit(activeGen, origin, raw, eventTimestampMs(ev));
+      if (buf) sendControl(buf);
+    }, { signal });
+
+    // Sample focus ownership while textarea still points to oldTa so switching
+    // sessionGen preserves focus instead of mistaking oldTa for an external node.
+    const shouldFocus = shouldAutoFocus();
+    bridgeAbortCtrl = ctrl;
+    textarea = nextTa;
+    sessionGen = activeGen;
+    state = BRIDGE_ACTIVE;
+    lastSnap = { ...snap };
+
+    // Focus the new slot before disabling/removing the old slot to avoid a
+    // transient focusout bounce onto document.body.
+    withInternalFocusTransfer(() => {
+      if (shouldFocus && typeof nextTa.focus === "function") {
+        nextTa.focus({ preventScroll: true });
+      }
+      if (oldTa) {
+        oldTa.value = "";
+        oldTa.disabled = true;
+        if (typeof oldTa.remove === "function") {
+          oldTa.remove();
+        }
+      }
+    });
+  }
+
+  function applySnapshot(snap) {
+    if (!snap || typeof snap.sessionGen !== "number" || !Number.isSafeInteger(snap.sessionGen) || snap.sessionGen <= 0) {
+      return;
+    }
+    if (snap.sessionGen < sessionGen) return;
+    if (snap.sessionGen === sessionGen) {
+      if (!snap.active) {
+        if (state !== BRIDGE_OFF) deactivate(true);
+        return;
+      }
+      if (state === BRIDGE_ACTIVE) {
+        lastSnap = { ...snap };
+        updateBounds(snap);
+      }
+      return;
+    }
+    if (!snap.active) {
+      sessionGen = snap.sessionGen;
+      deactivate(true);
+      return;
+    }
+    if (backend === "editcontext") {
+      activateEditContext(snap);
+      return;
+    }
+    activateTextarea(snap);
+  }
+
+  return {
+    backend,
+    applySnapshot,
+    deactivate,
+    dispose() {
+      deactivate(false);
+    },
+    refreshBounds() {
+      if (state === BRIDGE_ACTIVE && lastSnap !== null) {
+        updateBounds(lastSnap);
+      }
+    },
+    isActive: () => state === BRIDGE_ACTIVE,
+    isComposing: () => composing,
+    getSessionGen: () => sessionGen,
+    hasTextarea: () => textarea !== null,
+    isOwnNode: (el) => textarea !== null && el === textarea,
+    preferredFocusNode: (fallbackCanvas) => (state === BRIDGE_ACTIVE && backend === "textarea" && textarea ? textarea : fallbackCanvas),
+    recordSuppressedCode(code) {
+      if (typeof code === "string" && code !== "") {
+        suppressedComposingCodes.add(code);
+      }
+    },
+    consumeSuppressedCode(code) {
+      if (typeof code !== "string" || code === "") return false;
+      return suppressedComposingCodes.delete(code);
+    },
+    clearComposingSuppression() {
+      suppressedComposingCodes.clear();
+    },
+  };
+}
+
 export function createHostController(env = {}) {
   const win = env.win ?? (typeof window !== "undefined" ? window : null);
   const doc = env.doc ?? (typeof document !== "undefined" ? document : null);
@@ -430,18 +950,25 @@ export function createHostController(env = {}) {
   let activeDprMql = null;
   let errorNode = null;
 
-  // Main-thread input gating, unidirectional SyncPolicy copy, and capture state (SSOT row 8).
+  // Main-thread input gating, unidirectional SyncPolicy(bit0), and FocusArbiter (SSOT rows 2, 3, 4).
   let canvasVisible = false;
+  let osWindowFocused = false;
   let windowFocused = false;
+  let internalFocusTransfer = 0;
   let pageSuspended = false;
   let syncPolicyBits = 0;
   let appliedPolicyGen = 0;
+  let nextKeySeq = 0;
+  let pendingKeySeq = 0;
+  let pendingKeyCode = "";
   const activeCapturedPointers = new Map();
   const fallbackActivePointers = new Set();
   const physicalCtrlKeys = new Set();
   let safariGestureActive = false;
   let safariLastScale = 1;
   let safariGestureEndedAt = 0;
+
+  let textBridge = null;
 
   function queryMedia(query) {
     if (!win || typeof win.matchMedia !== "function") return null;
@@ -485,6 +1012,53 @@ export function createHostController(env = {}) {
     worker.postMessage(buf, [buf]);
   }
 
+  function clearPendingKey() {
+    pendingKeySeq = 0;
+    pendingKeyCode = "";
+  }
+
+  function allocateKeySeq() {
+    nextKeySeq = nextKeySeq >= 65535 ? 1 : nextKeySeq + 1;
+    return nextKeySeq;
+  }
+
+  function consumePendingKey() {
+    const seq = pendingKeySeq;
+    clearPendingKey();
+    return seq;
+  }
+
+  function withInternalFocusTransfer(fn) {
+    internalFocusTransfer += 1;
+    try {
+      fn();
+    } finally {
+      internalFocusTransfer -= 1;
+    }
+  }
+
+  function isAppOwnedFocusTarget(el) {
+    if (el == null || el === canvas) return true;
+    if (textBridge && textBridge.isOwnNode(el)) return true;
+    return doc != null && (el === doc.body || el === doc.documentElement);
+  }
+
+  function syncFocusState(overrideTarget = undefined, forceEmit = false) {
+    if (finalized || fatalShown) return;
+    const activeEl = overrideTarget !== undefined ? overrideTarget : (doc ? doc.activeElement : null);
+    const nextFocused = osWindowFocused && isAppOwnedFocusTarget(activeEl);
+    const changed = nextFocused !== windowFocused;
+    windowFocused = nextFocused;
+    if (!nextFocused && changed) {
+      releaseAllPointersAndGestures();
+      clearPendingKey();
+      textBridge?.clearComposingSuppression();
+    }
+    if (changed || forceEmit) {
+      sendControl(encodeFocus(nextFocused));
+    }
+  }
+
   function canAcceptPointerOrWheel() {
     return !finalized && !fatalShown && canvasVisible && !pageSuspended;
   }
@@ -495,7 +1069,9 @@ export function createHostController(env = {}) {
     }
     if (doc && doc.visibilityState !== "visible") return false;
     if (doc && typeof doc.hasFocus === "function" && !doc.hasFocus()) return false;
-    if (ev && !isCanvasKeyboardTarget(ev.target, canvas, win, doc)) return false;
+    if (ev && !isCanvasKeyboardTarget(ev.target, canvas, win, doc, (el) => Boolean(textBridge?.isOwnNode(el)))) {
+      return false;
+    }
     return true;
   }
 
@@ -529,7 +1105,10 @@ export function createHostController(env = {}) {
   function detachInputs() {
     activeDprMql = null;
     releaseAllPointersAndGestures();
+    clearPendingKey();
+    textBridge?.dispose();
     canvasVisible = false;
+    osWindowFocused = false;
     windowFocused = false;
     pageSuspended = false;
     syncPolicyBits = 0;
@@ -611,6 +1190,7 @@ export function createHostController(env = {}) {
     const next = sampleCanvasGeometry();
     if (next === null || sameGeom(lastGeom, next)) return;
     lastGeom = next;
+    textBridge?.refreshBounds();
     sendControl(encodeResize(next));
   }
 
@@ -664,8 +1244,14 @@ export function createHostController(env = {}) {
 
   function handlePointerDown(ev) {
     if (!canAcceptPointerOrWheel()) return;
-    if (doc && doc.activeElement !== canvas && canvas && typeof canvas.focus === "function") {
-      canvas.focus({ preventScroll: true });
+    clearPendingKey();
+    const target = textBridge ? textBridge.preferredFocusNode(canvas) : canvas;
+    if (doc && doc.activeElement !== target && target && typeof target.focus === "function") {
+      target.focus({ preventScroll: true });
+      if (typeof doc.hasFocus === "function") {
+        osWindowFocused = doc.hasFocus();
+      }
+      syncFocusState();
     }
     handleResize();
     const rect = readCanvasRect();
@@ -916,16 +1502,49 @@ export function createHostController(env = {}) {
   function handleKeyDown(ev) {
     trackPhysicalCtrl(ev, true);
     if (!canHandleKeyboard(ev)) return;
-    if (shouldPreventKeyDefault(ev, syncPolicyBits, isMac) && typeof ev.preventDefault === "function") {
+    const bridgeActive = Boolean(textBridge?.isActive());
+    const bridgeComposing = Boolean(textBridge?.isComposing());
+    const composingNow = isComposingKey(ev) || bridgeComposing;
+    if (bridgeActive && composingNow) {
+      textBridge.recordSuppressedCode(ev?.code);
+      return;
+    }
+    const prevent = shouldPreventKeyDefault(ev, syncPolicyBits, isMac, bridgeActive, bridgeComposing);
+    if (prevent && typeof ev.preventDefault === "function") {
       ev.preventDefault();
     }
-    sendControl(encodeKey(ev, true, isMac));
+    const bridgeOwned = isBridgeOwnedKeyDown(ev, syncPolicyBits, isMac, bridgeActive, bridgeComposing);
+    const bridgeMeta = bridgeOwned
+      ? { keySeq: allocateKeySeq(), sessionGen: textBridge.getSessionGen() }
+      : null;
+    const buf = encodeKey(ev, true, isMac, bridgeMeta);
+    if (!buf) return;
+    if (bridgeMeta) {
+      pendingKeySeq = bridgeMeta.keySeq;
+      pendingKeyCode = typeof ev?.code === "string" ? ev.code : "";
+    }
+    sendControl(buf);
   }
 
   function handleKeyUp(ev) {
     trackPhysicalCtrl(ev, false);
     if (!canHandleKeyboard(ev)) return;
-    sendControl(encodeKey(ev, false, isMac));
+    const code = typeof ev?.code === "string" ? ev.code : "";
+    if (code !== "" && code === pendingKeyCode) {
+      clearPendingKey();
+    }
+    if (textBridge?.consumeSuppressedCode(code)) {
+      return;
+    }
+    sendControl(encodeKey(ev, false, isMac, null));
+  }
+
+  function handleCanvasMouseDown(ev) {
+    if (!finalized && !fatalShown && canvasVisible && textBridge?.isOwnNode(doc?.activeElement)) {
+      if (typeof ev?.preventDefault === "function") ev.preventDefault();
+      return;
+    }
+    handleAuxMouseDefault(ev);
   }
 
   function handleAuxMouseDefault(ev) {
@@ -961,21 +1580,13 @@ export function createHostController(env = {}) {
 
   function bindCanvasInputs(signal) {
     if (!canvas || typeof canvas.addEventListener !== "function") return;
-    canvas.addEventListener("focus", () => {
-      if (finalized || fatalShown) return;
-      const hasDocFocus = typeof doc?.hasFocus === "function" ? doc.hasFocus() : true;
-      if (hasDocFocus && !windowFocused) {
-        windowFocused = true;
-        sendControl(encodeFocus(true));
-      }
-    }, { signal });
     canvas.addEventListener("pointerdown", handlePointerDown, { signal });
     canvas.addEventListener("pointermove", handlePointerMove, { signal });
     canvas.addEventListener("pointerup", handlePointerUp, { signal });
     canvas.addEventListener("pointercancel", handlePointerCancel, { signal });
     canvas.addEventListener("pointerleave", handlePointerLeave, { signal });
     canvas.addEventListener("lostpointercapture", handleLostPointerCapture, { signal });
-    canvas.addEventListener("mousedown", handleAuxMouseDefault, { signal });
+    canvas.addEventListener("mousedown", handleCanvasMouseDown, { signal });
     canvas.addEventListener("auxclick", handleAuxMouseDefault, { signal });
     canvas.addEventListener("wheel", handleWheel, { passive: false, signal });
     canvas.addEventListener("gesturestart", handleGestureStart, { passive: false, signal });
@@ -991,21 +1602,23 @@ export function createHostController(env = {}) {
   function bindWindowInputs(signal) {
     if (!win || typeof win.addEventListener !== "function") return;
     win.addEventListener("focus", () => {
-      windowFocused = true;
-      sendControl(encodeFocus(true));
+      osWindowFocused = true;
+      syncFocusState();
     }, { signal });
     win.addEventListener("blur", () => {
-      windowFocused = false;
-      releaseAllPointersAndGestures();
-      sendControl(encodeFocus(false));
+      osWindowFocused = false;
+      syncFocusState();
     }, { signal });
     win.addEventListener(
       "pagehide",
       (ev) => {
         const persisted = Boolean(ev && ev.persisted);
         if (persisted) pageSuspended = true;
+        osWindowFocused = false;
         windowFocused = false;
         releaseAllPointersAndGestures();
+        clearPendingKey();
+        textBridge?.deactivate(false);
         const phase = persisted ? LIFECYCLE_SUSPEND : LIFECYCLE_UNLOAD;
         sendControl(encodePageLifecycle(phase, false));
       },
@@ -1016,11 +1629,10 @@ export function createHostController(env = {}) {
       (ev) => {
         if (!ev || !ev.persisted) return;
         pageSuspended = false;
-        const focusedNow = Boolean(doc && (typeof doc.hasFocus === "function" ? doc.hasFocus() : true));
-        windowFocused = focusedNow;
+        osWindowFocused = Boolean(doc && (typeof doc.hasFocus === "function" ? doc.hasFocus() : true));
         const visible = Boolean(doc && doc.visibilityState === "visible");
         sendControl(encodePageLifecycle(LIFECYCLE_RESUME, visible));
-        sendControl(encodeFocus(focusedNow));
+        syncFocusState(undefined, true);
       },
       { signal },
     );
@@ -1057,10 +1669,35 @@ export function createHostController(env = {}) {
 
     if (doc && typeof doc.addEventListener === "function") {
       doc.addEventListener(
+        "focusin",
+        (ev) => {
+          if (internalFocusTransfer > 0) return;
+          if (typeof doc.hasFocus === "function") osWindowFocused = doc.hasFocus();
+          syncFocusState(ev?.target !== undefined ? ev.target : undefined);
+        },
+        { signal },
+      );
+      doc.addEventListener(
+        "focusout",
+        (ev) => {
+          if (internalFocusTransfer > 0) return;
+          if (ev && ev.relatedTarget != null) {
+            syncFocusState(ev.relatedTarget);
+            return;
+          }
+          syncFocusState();
+        },
+        { signal },
+      );
+      doc.addEventListener(
         "visibilitychange",
         () => {
           const visible = doc.visibilityState === "visible";
-          if (!visible) releaseAllPointersAndGestures();
+          if (!visible) {
+            releaseAllPointersAndGestures();
+            clearPendingKey();
+            textBridge?.clearComposingSuppression();
+          }
           sendControl(encodeVisibility(visible));
         },
         { signal },
@@ -1092,9 +1729,19 @@ export function createHostController(env = {}) {
   function applyVisible(visible) {
     if (fatalShown || !canvas) return;
     canvasVisible = visible;
-    if (!visible) releaseAllPointersAndGestures();
+    if (!visible) {
+      releaseAllPointersAndGestures();
+      clearPendingKey();
+      textBridge?.deactivate(false);
+    }
     canvas.style.visibility = visible ? "visible" : "hidden";
     canvas.style.pointerEvents = visible ? "auto" : "none";
+    if (visible) {
+      if (doc && typeof doc.hasFocus === "function") {
+        osWindowFocused = doc.hasFocus();
+      }
+      syncFocusState();
+    }
   }
 
   function handleWorkerMessage(ev) {
@@ -1109,13 +1756,22 @@ export function createHostController(env = {}) {
       case "setVisible":
         applyVisible(Boolean(msg.visible));
         break;
-      case "focus":
-        if (!fatalShown && canvas && typeof canvas.focus === "function") {
-          canvas.focus({ preventScroll: true });
+      case "focus": {
+        const target = textBridge ? textBridge.preferredFocusNode(canvas) : canvas;
+        if (!fatalShown && target && typeof target.focus === "function") {
+          target.focus({ preventScroll: true });
+          if (doc && typeof doc.hasFocus === "function") {
+            osWindowFocused = doc.hasFocus();
+          }
+          syncFocusState();
         }
         break;
+      }
       case "setSyncPolicy":
         if (!fatalShown) applySyncPolicy(msg.bits, msg.gen);
+        break;
+      case "setTextInput":
+        if (!fatalShown) textBridge?.applySnapshot(msg);
         break;
       case "showFatal":
         mountFatal(msg.title, msg.message);
@@ -1160,12 +1816,27 @@ export function createHostController(env = {}) {
 
   function start() {
     ensureCanvas();
+    textBridge = createTextBridge({
+      win,
+      doc,
+      getCanvas: () => canvas,
+      getContainer: () => container,
+      readCanvasRect,
+      forceTextarea: Boolean(env.forceTextarea),
+      sendControl,
+      clearPendingKey,
+      consumePendingKey,
+      withInternalFocusTransfer,
+      shouldAutoFocus: () => !finalized && !fatalShown && canvasVisible && osWindowFocused && isAppOwnedFocusTarget(doc ? doc.activeElement : null),
+      canRestoreCanvasFocus: () => !finalized && !fatalShown && canvasVisible && osWindowFocused,
+    });
     darkMql = queryMedia("(prefers-color-scheme: dark)");
     motionMql = queryMedia("(prefers-reduced-motion: reduce)");
 
     const initGeom = sampleInitGeometry();
     lastGeom = initGeom;
-    const focused = Boolean(doc && typeof doc.hasFocus === "function" && doc.hasFocus());
+    osWindowFocused = Boolean(doc && typeof doc.hasFocus === "function" && doc.hasFocus());
+    const focused = osWindowFocused && isAppOwnedFocusTarget(doc ? doc.activeElement : null);
     windowFocused = focused;
     const initState = {
       width: initGeom.width,
@@ -1203,10 +1874,17 @@ export function createHostController(env = {}) {
         appliedPolicyGen,
         syncPolicyBits,
         canvasVisible,
+        osWindowFocused,
         windowFocused,
         pageSuspended,
         capturedCount: activeCapturedPointers.size,
         fallbackCount: fallbackActivePointers.size,
+        textBridgeBackend: textBridge ? textBridge.backend : "",
+        textBridgeActive: Boolean(textBridge?.isActive()),
+        textBridgeSessionGen: textBridge ? textBridge.getSessionGen() : 0,
+        textBridgeComposing: Boolean(textBridge?.isComposing()),
+        hasTextarea: Boolean(textBridge?.hasTextarea()),
+        pendingKeySeq,
       };
     },
   };

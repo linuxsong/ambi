@@ -1,0 +1,212 @@
+package web
+
+import (
+	"math"
+	"testing"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+func TestSanitizeTextRect(t *testing.T) {
+	nan := float32(math.NaN())
+	pinf := float32(math.Inf(1))
+	ninf := float32(math.Inf(-1))
+
+	// Negative logical coordinates are preserved; non-finite values and negative
+	// dimensions are clamped to zero.
+	rect, caret := sanitizeTextRect(-12.5, -3, -20, pinf, ninf, -7.25, -4)
+	if rect != [4]float32{-12.5, -3, 0, 0} {
+		t.Fatalf("rect = %v, want [-12.5 -3 0 0]", rect)
+	}
+	if caret != [3]float32{0, -7.25, 0} {
+		t.Fatalf("caret = %v, want [0 -7.25 0]", caret)
+	}
+	rect, caret = sanitizeTextRect(nan, 5, 100, 32, 12, 8, 18)
+	if rect != [4]float32{0, 5, 100, 32} || caret != [3]float32{12, 8, 18} {
+		t.Fatalf("unexpected finite rect=%v caret=%v", rect, caret)
+	}
+}
+
+func TestUTF16OffsetToUTF8(t *testing.T) {
+	s := "a你😀b" // UTF-8: a(1) + 你(3) + 😀(4) + b(1) = 9; UTF-16: 1+1+2+1 = 5
+	cases := []struct {
+		u16  uint32
+		want int
+	}{
+		{0, 0},
+		{1, 1},
+		{2, 4},
+		{3, 4}, // mid surrogate pair clamps downward to emoji start
+		{4, 8},
+		{5, 9},
+		{99, 9},
+	}
+	for _, tc := range cases {
+		if got := utf16OffsetToUTF8(s, tc.u16); got != tc.want {
+			t.Fatalf("utf16OffsetToUTF8(%q, %d) = %d, want %d", s, tc.u16, got, tc.want)
+		}
+	}
+	if got := utf16OffsetToUTF8("", 5); got != 0 {
+		t.Fatalf("empty string offset = %d, want 0", got)
+	}
+}
+
+func TestSanitizeCommitText(t *testing.T) {
+	cases := []struct {
+		name      string
+		in        string
+		multiline bool
+		want      string
+	}{
+		{name: "clean_single_line", in: "hello 你好", multiline: false, want: "hello 你好"},
+		{name: "clean_multiline", in: "a\nb", multiline: true, want: "a\nb"},
+		{name: "crlf_cr_lf_multiline", in: "a\r\nb\rc\nd", multiline: true, want: "a\nb\nc\nd"},
+		{name: "crlf_cr_lf_single", in: "a\r\nb\rc\nd", multiline: false, want: "abcd"},
+		{name: "strips_c0_del_c1", in: "A\x00\x07\x08\x1b\x7f\u0080\u009fB", multiline: false, want: "AB"},
+		{name: "strips_tab_keeps_lf_multiline", in: "A\t\n\x7fB", multiline: true, want: "A\nB"},
+		{name: "only_controls_becomes_empty", in: "\x00\r\n\x7f", multiline: false, want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sanitizeCommitText(tc.in, tc.multiline); got != tc.want {
+				t.Fatalf("sanitizeCommitText(%q, %t) = %q, want %q", tc.in, tc.multiline, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSuppressedKeyRingBoundaries(t *testing.T) {
+	var st webTextState
+	st.recordSuppressedKey(0)
+	if st.consumeSuppressedKey(0) {
+		t.Fatal("seq 0 must never be recorded or consumed")
+	}
+	// Fill all 8 slots.
+	for i := uint16(1); i <= 8; i++ {
+		st.recordSuppressedKey(i)
+	}
+	// Duplicate record must not consume an extra slot or advance writeIdx.
+	st.recordSuppressedKey(3)
+	if st.suppressedWriteIdx != 0 {
+		t.Fatalf("duplicate changed writeIdx to %d", st.suppressedWriteIdx)
+	}
+	// 9th distinct key overwrites slot 0 (seq 1).
+	st.recordSuppressedKey(9)
+	if st.consumeSuppressedKey(1) {
+		t.Fatal("slot 0 (seq 1) should have been overwritten by seq 9")
+	}
+	if !st.consumeSuppressedKey(9) {
+		t.Fatal("seq 9 should be present and consumed")
+	}
+	if st.consumeSuppressedKey(9) {
+		t.Fatal("seq 9 must only be consumed once")
+	}
+	// Freed slot is reused before overwriting remaining slots.
+	st.recordSuppressedKey(10)
+	if st.suppressedKeySeqs[0] != 10 {
+		t.Fatalf("expected reused slot 0 = 10, got %v", st.suppressedKeySeqs)
+	}
+	st.clearSuppressedKeys()
+	if st.consumeSuppressedKey(2) || st.consumeSuppressedKey(10) {
+		t.Fatal("clearSuppressedKeys left stale entries")
+	}
+}
+
+func TestWebTextStateTransitions(t *testing.T) {
+	var st webTextState
+
+	// Clearing undeclared state is a no-op with zero wire emission.
+	metaChanged, fieldSwitch, prevID := st.setDeclared(nil)
+	if metaChanged || fieldSwitch || prevID != "" {
+		t.Fatalf("undeclared nil setDeclared changed=%t switch=%t prev=%q", metaChanged, fieldSwitch, prevID)
+	}
+	if _, _, _, shouldSend := st.applyTransition(true, false); shouldSend {
+		t.Fatal("undeclared applyTransition must not send")
+	}
+
+	// CaretH <= 0 falls back to field rect (X, Y, W, H) with caretH=0.
+	metaChanged, fieldSwitch, prevID = st.setDeclared(&platform.TextInput{
+		ID:     "f1",
+		X:      -10,
+		Y:      20,
+		W:      120,
+		H:      30,
+		CaretX: 99,
+		CaretY: 88,
+		CaretH: 0,
+		Text:   "secret-not-retained",
+	})
+	if metaChanged || fieldSwitch || prevID != "" {
+		t.Fatalf("initial declare unexpected flags: meta=%t switch=%t prev=%q", metaChanged, fieldSwitch, prevID)
+	}
+	changed, _, snap, shouldSend := st.applyTransition(true, metaChanged)
+	if !changed || !shouldSend || !snap.active || snap.sessionGen != 1 ||
+		snap.caretX != -10 || snap.caretY != 20 || snap.caretH != 0 || snap.w != 120 || snap.h != 30 {
+		t.Fatalf("unexpected initial snap: changed=%t send=%t snap=%+v", changed, shouldSend, snap)
+	}
+
+	// Losing focus/visibility (active=false) keeps declared state, deactivates, and auto-revives on active=true.
+	st.composing = true
+	changed, prevComp, snap, shouldSend := st.applyTransition(false, false)
+	if !changed || !prevComp || !shouldSend || snap.active || st.mode != textModeOff || !st.declared || st.composing {
+		t.Fatalf("deactivate transition failed: changed=%t prevComp=%t send=%t mode=%d decl=%t snap=%+v",
+			changed, prevComp, shouldSend, st.mode, st.declared, snap)
+	}
+	changed, _, snap, shouldSend = st.applyTransition(true, false)
+	if !changed || !shouldSend || !snap.active || st.mode != textModeIME || snap.sessionGen != 3 {
+		t.Fatalf("revive transition failed: changed=%t send=%t mode=%d snap=%+v", changed, shouldSend, st.mode, snap)
+	}
+
+	// Identical update suppresses duplicate send and does not change sessionGen.
+	metaChanged, _, _ = st.setDeclared(&platform.TextInput{ID: "f1", X: -10, Y: 20, W: 120, H: 30})
+	changed, _, _, shouldSend = st.applyTransition(true, metaChanged)
+	if changed || shouldSend {
+		t.Fatalf("identical update should not change or send: changed=%t send=%t", changed, shouldSend)
+	}
+
+	// Multiline change bumps sessionGen and clears composing + ring.
+	st.composing = true
+	st.recordSuppressedKey(5)
+	metaChanged, _, _ = st.setDeclared(&platform.TextInput{ID: "f1", X: -10, Y: 20, W: 120, H: 30, Multiline: true})
+	changed, prevComp, snap, shouldSend = st.applyTransition(true, metaChanged)
+	if !changed || !prevComp || !shouldSend || snap.sessionGen != 4 || !snap.multiline || st.composing || st.consumeSuppressedKey(5) {
+		t.Fatalf("multiline switch failed: changed=%t prevComp=%t send=%t snap=%+v", changed, prevComp, shouldSend, snap)
+	}
+
+	// Switching to Secure returns prevFieldID, sends a single deactivate packet, and never emits coordinates.
+	metaChanged, fieldSwitch, prevID = st.setDeclared(&platform.TextInput{ID: "pw", X: 1, Y: 2, W: 3, H: 4, Secure: true})
+	if !fieldSwitch || prevID != "f1" {
+		t.Fatalf("fieldSwitch=%t prevID=%q, want true \"f1\"", fieldSwitch, prevID)
+	}
+	changed, _, snap, shouldSend = st.applyTransition(true, metaChanged)
+	if !changed || !shouldSend || snap.active || st.mode != textModeSecure || snap.sessionGen != 5 || snap.w != 0 {
+		t.Fatalf("secure transition failed: changed=%t send=%t mode=%d snap=%+v", changed, shouldSend, st.mode, snap)
+	}
+	// Updating coordinates on Secure emits zero wire packets.
+	metaChanged, _, _ = st.setDeclared(&platform.TextInput{ID: "pw", X: 50, Y: 60, W: 70, H: 80, Secure: true})
+	_, _, _, shouldSend = st.applyTransition(true, metaChanged)
+	if shouldSend {
+		t.Fatal("Secure coordinate update must emit zero wire packets")
+	}
+
+	// Direct Secure declaration from Off emits zero wire packets; clearing it resets declared state cleanly.
+	var sec webTextState
+	metaChanged, _, _ = sec.setDeclared(&platform.TextInput{ID: "pw0", X: 1, Y: 2, W: 3, H: 4, Secure: true})
+	_, _, _, shouldSend = sec.applyTransition(true, metaChanged)
+	if shouldSend || sec.mode != textModeSecure {
+		t.Fatalf("fresh Secure field must emit zero packets: send=%t mode=%d", shouldSend, sec.mode)
+	}
+	metaChanged, _, prevID = sec.setDeclared(nil)
+	if metaChanged || prevID != "pw0" || sec.declared || sec.fieldID != "" || sec.secure {
+		t.Fatalf("clearing declared Secure field failed: meta=%t prev=%q decl=%t sec=%t", metaChanged, prevID, sec.declared, sec.secure)
+	}
+
+	// Overflow guard at maxSafeJSInt fails closed to textModeOff.
+	var ov webTextState
+	ov.sessionGen = maxSafeJSInt
+	ov.setDeclared(&platform.TextInput{ID: "ov", X: 0, Y: 0, W: 10, H: 10})
+	changed, _, snap, shouldSend = ov.applyTransition(true, false)
+	if !changed || ov.mode != textModeOff || snap.active || shouldSend {
+		t.Fatalf("maxSafeJSInt overflow did not fail closed: changed=%t mode=%d send=%t snap=%+v", changed, ov.mode, shouldSend, snap)
+	}
+}

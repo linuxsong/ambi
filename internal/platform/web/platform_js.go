@@ -47,7 +47,7 @@ type pendingRAFEvent struct {
 }
 
 // Platform implements platform.Platform and platform.FatalMessageBox on top
-// of the Worker-side frozen 11-method globalThis.__ambiPlatformHost bridge.
+// of the Worker-side frozen 12-method globalThis.__ambiPlatformHost bridge.
 type Platform struct {
 	// Lifecycle state (SSOT row 1).
 	state         atomic.Uint32
@@ -476,6 +476,14 @@ func (p *Platform) applyControlMessage(msg ControlMessage) {
 		if w := p.win; w != nil && !w.closed {
 			w.handleKey(msg)
 		}
+	case MsgTextPreedit:
+		if w := p.win; w != nil && !w.closed {
+			w.handleTextPreedit(msg)
+		}
+	case MsgTextCommit:
+		if w := p.win; w != nil && !w.closed {
+			w.handleTextCommit(msg)
+		}
 	case MsgFocus:
 		p.latestGeom.focused = msg.Focused
 		w := p.win
@@ -487,8 +495,18 @@ func (p *Platform) applyControlMessage(msg ControlMessage) {
 			if w.closed || p.quitRequested.Load() {
 				return
 			}
+			w.reconcileTextInput(true, false, false, w.text.fieldID)
+			if w.closed || p.quitRequested.Load() {
+				return
+			}
+			w.syncFocus()
+			return
 		}
 		w.syncFocus()
+		if w.closed || p.quitRequested.Load() {
+			return
+		}
+		w.reconcileTextInput(false, false, false, w.text.fieldID)
 	case MsgVisibility:
 		p.setDocVisible(msg.DocVisible)
 	case MsgAppearance:
@@ -566,12 +584,16 @@ func (p *Platform) setDocVisible(visible bool) {
 			p.callHostSafe("cancelRAF")
 		}
 		w.cancelActiveInput()
+		if !w.closed && !p.quitRequested.Load() {
+			w.reconcileTextInput(true, false, false, w.text.fieldID)
+		}
 		return
 	}
 	w.pendingResumeFrame = true
 	if w.shown && w.frameState != frameScheduled {
 		w.scheduleRAF()
 	}
+	w.reconcileTextInput(false, false, false, w.text.fieldID)
 }
 
 func (p *Platform) handleRAF(ticket uint64, tsMs float64) {

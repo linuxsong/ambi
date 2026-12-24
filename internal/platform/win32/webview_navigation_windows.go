@@ -4,6 +4,8 @@ package win32
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -86,62 +88,161 @@ type webNavigationRequest struct {
 	silent  bool // The policy rejected the initial request before LoadStart.
 }
 
+type webEventSub struct {
+	object       comObject
+	removeMethod int
+	token        int64
+	handler      comObject
+}
+
+type webEventGroup struct {
+	retired bool
+	subs    []webEventSub
+}
+
 type webEventBinding struct {
-	method int
-	iid    windows.GUID
-	name   string
-	handle func(comObject)
+	addMethod    int
+	removeMethod int
+	iid          windows.GUID
+	name         string
+	policy       webEventPolicy
+	handle       func(*webEventGroup, comObject)
+	fallback     func(comObject)
 }
 
-func (h *webHost) installWebEvents() error {
+func (h *webHost) installWebEvents(startEpoch uint64) error {
+	env := h.environment
 	events := []webEventBinding{
-		{webAddNavigationStarting, iidWebNavigationStarting, "NavigationStarting", func(args comObject) {
-			h.navigationStarting(args, true)
-		}},
-		{webAddFrameNavigationStarting, iidWebNavigationStarting, "FrameNavigationStarting", func(args comObject) {
-			h.navigationStarting(args, false)
-		}},
-		{webAddNavigationCompleted, iidWebNavigationCompleted, "NavigationCompleted", h.navigationCompleted},
-		{webAddContentLoading, iidWebContentLoading, "ContentLoading", h.contentLoading},
-		{webAddSourceChanged, iidWebSourceChanged, "SourceChanged", func(comObject) {
-			if source, ok := webString(h.core, webGetSource); ok && !h.terminated {
-				h.navigation.source = source
-				h.postEvent(platform.WebViewEvent{Kind: platform.WebViewEventNavigate, URL: source})
-			}
-		}},
-		{webAddDocumentTitleChanged, iidWebTitleChanged, "DocumentTitleChanged", func(comObject) {
-			if title, ok := webString(h.core, webGetDocumentTitle); ok && !h.terminated {
-				h.postEvent(platform.WebViewEvent{Kind: platform.WebViewEventTitle, Title: title})
-			}
-		}},
-		{webAddMessageReceived, iidWebMessageReceived, "WebMessageReceived", h.messageReceived},
-		{webAddNewWindowRequested, iidWebNewWindowRequested, "NewWindowRequested", h.newWebWindow},
-		{webAddScriptDialog, iidWebScriptDialog, "ScriptDialogOpening", h.scriptDialog},
-		{webAddProcessFailed, iidWebProcessFailed, "ProcessFailed", h.processFailed},
+		{webAddNavigationStarting, webAddNavigationStarting + 1, iidWebNavigationStarting, "NavigationStarting", webEventNavigation,
+			func(group *webEventGroup, args comObject) { h.navigationStarting(group, args, true) },
+			func(args comObject) { args.call(webCancelNavigation, 1) }},
+		{webAddFrameNavigationStarting, webAddFrameNavigationStarting + 1, iidWebNavigationStarting, "FrameNavigationStarting", webEventNavigation,
+			func(group *webEventGroup, args comObject) { h.navigationStarting(group, args, false) },
+			func(args comObject) { args.call(webCancelNavigation, 1) }},
+		{webAddNavigationCompleted, webAddNavigationCompleted + 1, iidWebNavigationCompleted, "NavigationCompleted", webEventActiveOnly,
+			h.navigationCompleted, nil},
+		{webAddContentLoading, webAddContentLoading + 1, iidWebContentLoading, "ContentLoading", webEventActiveOnly,
+			func(_ *webEventGroup, args comObject) { h.contentLoading(args) }, nil},
+		{webAddSourceChanged, webAddSourceChanged + 1, iidWebSourceChanged, "SourceChanged", webEventActiveOnly,
+			func(group *webEventGroup, _ comObject) {
+				if source, ok := webString(h.core, webGetSource); ok && h.isGroupDelivering(group, webEventActiveOnly) {
+					h.navigation.source = source
+					h.postEvent(platform.WebViewEvent{Kind: platform.WebViewEventNavigate, URL: source})
+				}
+			}, nil},
+		{webAddDocumentTitleChanged, webAddDocumentTitleChanged + 1, iidWebTitleChanged, "DocumentTitleChanged", webEventActiveOnly,
+			func(group *webEventGroup, _ comObject) {
+				if title, ok := webString(h.core, webGetDocumentTitle); ok && h.isGroupDelivering(group, webEventActiveOnly) {
+					h.postEvent(platform.WebViewEvent{Kind: platform.WebViewEventTitle, Title: title})
+				}
+			}, nil},
+		{webAddMessageReceived, webAddMessageReceived + 1, iidWebMessageReceived, "WebMessageReceived", webEventActiveOnly,
+			h.messageReceived, nil},
+		{webAddNewWindowRequested, webAddNewWindowRequested + 1, iidWebNewWindowRequested, "NewWindowRequested", webEventFallbackOnInactive,
+			h.newWebWindow,
+			func(args comObject) { args.call(webHandleNewWindow, 1) }},
+		{webAddScriptDialog, webAddScriptDialog + 1, iidWebScriptDialog, "ScriptDialogOpening", webEventFallbackOnInactive,
+			h.scriptDialog,
+			func(args comObject) {
+				if nativeKind, ok := webUint(args, webDialogKind); ok && nativeKind == 3 {
+					args.call(webDialogAccept)
+				}
+			}},
+		{webAddProcessFailed, webAddProcessFailed + 1, iidWebProcessFailed, "ProcessFailed", webEventLifecycle,
+			func(_ *webEventGroup, args comObject) { h.processFailed(env, args) }, nil},
 	}
-	return h.bindWebEvents(h.core, events)
+	return h.bindWebEvents(startEpoch, h.core, events)
 }
 
-func (h *webHost) bindWebEvents(object comObject, events []webEventBinding) error {
-	generation := h.generation
+func (h *webHost) bindWebEvents(startEpoch uint64, object comObject, events []webEventBinding) error {
+	if object == 0 || !h.live() || !h.session.matchesStarting(startEpoch) {
+		return errWebHostClosed
+	}
+	object.call(unknownAddRef)
+	defer object.release()
+	group := h.events
+	if group == nil {
+		group = &webEventGroup{}
+		h.events = group
+	}
 	for _, event := range events {
-		handler, err := newCOMHandler(event.iid, func(_, args uintptr) uint32 {
-			if h.live() && h.core != 0 && h.generation == generation {
-				event.handle(comObject(args))
-			}
-			return 0
-		})
-		if err != nil {
-			return err
+		if !h.isGroupActive(group) {
+			return errWebHostClosed
 		}
-		var token int64 // EventRegistrationToken; Controller.Close removes these subscriptions.
-		hr := object.call(event.method, uintptr(handler), uintptr(unsafe.Pointer(&token)))
-		handler.release()
-		if failed(hr) {
-			return hresultError("add_"+event.name, hr)
+		if err := h.bindOneWebEvent(group, object, event); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (h *webHost) bindOneWebEvent(group *webEventGroup, object comObject, event webEventBinding) error {
+	handler, err := newCOMHandler(event.iid, func(_, args uintptr) uint32 {
+		if !h.isGroupActive(group) {
+			return 0
+		}
+		obj := comObject(args)
+		switch h.session.eventAction(event.policy) {
+		case webEventDeliver:
+			event.handle(group, obj)
+		case webEventFallback:
+			if event.fallback != nil {
+				event.fallback(obj)
+			}
+		case webEventDrop:
+		}
+		return 0
+	})
+	if err != nil {
+		return err
+	}
+	var token int64
+	hr := object.call(event.addMethod, uintptr(handler), uintptr(unsafe.Pointer(&token)))
+	if failed(hr) {
+		handler.release()
+		return hresultError("add_"+event.name, hr)
+	}
+	if !h.isGroupActive(group) {
+		disconnectCOMHandler(handler)
+		object.call(event.removeMethod, uintptr(token))
+		handler.release()
+		return errWebHostClosed
+	}
+	group.subs = append(group.subs, webEventSub{
+		object:       object,
+		removeMethod: event.removeMethod,
+		token:        token,
+		handler:      handler,
+	})
+	return nil
+}
+
+// unbindWebEvents silences every handler in the group before calling remove_*
+// and releasing our references, preventing cross-handler reentrancy during teardown.
+func unbindWebEvents(group *webEventGroup) {
+	if group == nil {
+		return
+	}
+	group.retired = true
+	for i := range group.subs {
+		disconnectCOMHandler(group.subs[i].handler)
+	}
+	for i := range group.subs {
+		unbindWebEventSub(&group.subs[i])
+	}
+	group.subs = nil
+}
+
+func unbindWebEventSub(sub *webEventSub) {
+	if sub == nil || sub.handler == 0 {
+		return
+	}
+	disconnectCOMHandler(sub.handler)
+	if sub.object != 0 {
+		sub.object.call(sub.removeMethod, uintptr(sub.token))
+	}
+	sub.handler.release()
+	*sub = webEventSub{}
 }
 
 func webString(object comObject, method int) (string, bool) {
@@ -150,13 +251,21 @@ func webString(object comObject, method int) (string, bool) {
 	return taskString(value), !failed(hr)
 }
 
-func (h *webHost) navigationStarting(args comObject, mainFrame bool) {
+func (h *webHost) navigationStarting(group *webEventGroup, args comObject, mainFrame bool) {
 	address, ok := webString(args, webGetNavigationURI)
-	allowed := ok && !h.terminated && h.allowNavigation(address)
-	if !allowed || !h.live() || h.core == 0 {
+	if !h.isGroupActive(group) {
+		args.call(webCancelNavigation, 1)
+		return
+	}
+	allowed := ok && h.session.eventAction(webEventNavigation) == webEventDeliver && h.allowNavigation(address)
+	if !h.isGroupDelivering(group, webEventNavigation) {
+		args.call(webCancelNavigation, 1)
+		return
+	}
+	if !allowed || h.core == 0 {
 		args.call(webCancelNavigation, 1)
 	}
-	if !mainFrame || !h.live() || h.core == 0 || h.terminated {
+	if !mainFrame || h.core == 0 {
 		return
 	}
 
@@ -193,19 +302,13 @@ func (h *webHost) allowNavigation(address string) bool {
 }
 
 func (h *webHost) contentLoading(args comObject) {
-	if h.terminated {
-		return
-	}
 	var id uint64
 	if hr := args.call(webGetContentNavigationID, uintptr(unsafe.Pointer(&id))); !failed(hr) {
 		h.navigation.settled(id)
 	}
 }
 
-func (h *webHost) navigationCompleted(args comObject) {
-	if h.terminated {
-		return
-	}
+func (h *webHost) navigationCompleted(group *webEventGroup, args comObject) {
 	var id uint64
 	args.call(webGetCompletedNavigationID, uintptr(unsafe.Pointer(&id)))
 	request := h.navigations[id]
@@ -226,44 +329,53 @@ func (h *webHost) navigationCompleted(args comObject) {
 		event.Err = fmt.Errorf("win32: WebView2 navigation failed (WebErrorStatus %d)", status)
 	case request.address == "":
 		event.URL, _ = webString(h.core, webGetSource)
+		if !h.isGroupDelivering(group, webEventActiveOnly) {
+			return
+		}
 	}
 	h.postEvent(event)
-	if event.Err == nil && h.snapshot != nil && h.snapshot.ready && h.snapshot.image.Pixels == nil {
+	if event.Err == nil && h.session.isReady() && h.snapshot != nil && h.snapshot.ready && h.snapshot.image.Pixels == nil {
 		h.snapshot = nil
 		h.w.layoutWebHosts(h.w.webSpecs)
 	}
 }
 
-func (h *webHost) messageReceived(args comObject) {
-	if h.terminated {
-		return
-	}
+func (h *webHost) messageReceived(group *webEventGroup, args comObject) {
 	data, ok := webString(args, webGetMessageString)
-	if !ok {
+	if !ok || !h.isGroupDelivering(group, webEventActiveOnly) {
 		return
 	}
 	source, _ := webString(args, webGetMessageSource)
+	if !h.isGroupDelivering(group, webEventActiveOnly) {
+		return
+	}
 	h.postEvent(platform.WebViewEvent{Kind: platform.WebViewEventMessage, Data: data, Origin: webViewOrigin(source)})
 }
 
 // postEvent lets the native callback return before user code can start a
-// modal loop or close the view, and uses runPosted's uiBusy guard. Stale
-// non-eval page events queued before a logical or native generation boundary
-// are dropped once generation or logicalGen advances.
+// modal loop or close the view, and uses runPosted's uiBusy guard. Events
+// emitted during Recovering are staged until commitRecovery succeeds.
 func (h *webHost) postEvent(event platform.WebViewEvent) {
-	gen, logicalGen := h.generation, h.logicalGen
+	if h.session.isRecovering() {
+		h.recoverEvents = append(h.recoverEvents, event)
+		return
+	}
+	h.postEventAt(event, h.session.epoch)
+}
+
+func (h *webHost) postEventAt(event platform.WebViewEvent, epoch uint64) {
 	h.w.p.Post(func() {
 		if _, pending := h.dialogs[event.ReqID]; event.Kind == platform.WebViewEventDialog && !pending {
 			return
 		}
-		if h.live() && h.generation == gen && h.logicalGen == logicalGen {
+		if h.live() && h.session.matches(epoch) {
 			h.w.h.HostEvent(h.spec.ID, event)
 		}
 	})
 }
 
 // postEvalEvent settles an already-detached or COM-completed Eval once on the
-// owning host regardless of subsequent Reload/logicalGen transitions.
+// owning host regardless of subsequent Reload/epoch transitions.
 func (h *webHost) postEvalEvent(event platform.WebViewEvent) {
 	h.w.p.Post(func() {
 		if h.live() {
@@ -272,13 +384,12 @@ func (h *webHost) postEvalEvent(event platform.WebViewEvent) {
 	})
 }
 
-func (h *webHost) addDocumentScript(script string, next func()) error {
-	generation, logicalGen := h.generation, h.logicalGen
+func (h *webHost) addDocumentScript(startEpoch uint64, script string, next func()) error {
 	return asyncWebScript(h.core, webAddDocumentScript, "AddScriptToExecuteOnDocumentCreated", script,
 		iidWebAddDocumentScriptCompleted, func(hr, _ uintptr) uint32 {
-			if h.live() && h.generation == generation && h.logicalGen == logicalGen && !h.terminated {
+			if h.live() && h.session.matchesStarting(startEpoch) {
 				if failed(uint32(hr)) {
-					h.fail(hresultError("AddScriptToExecuteOnDocumentCreated completion", uint32(hr)))
+					h.fail(startEpoch, hresultError("AddScriptToExecuteOnDocumentCreated completion", uint32(hr)))
 				} else {
 					next()
 				}
@@ -322,53 +433,89 @@ func (h *webHost) command(command platform.WebViewCommand) error {
 }
 
 func (h *webHost) navigate(url string) error {
-	previous, recovering := h.navigation, h.terminated
-	h.navigation.start(url)
-	h.terminated = false
-	if h.core == 0 {
-		h.navigation, h.terminated = previous, recovering
-		return errWebHostClosed
-	}
-	if err := h.stringCommand(webNavigate, "Navigate", url); err != nil {
-		h.navigation, h.terminated = previous, recovering
-		return err
-	}
-	if recovering {
-		h.logicalGen++
-		req := h.detachWebRequests()
-		cmds := h.detachQueuedCommands()
-		h.navigations = nil
-		h.snapshot = nil
-		h.w.layoutWebHosts(h.w.webSpecs)
-		h.settleDetachedRequests(req, cmds, errWebTerminated, true, false)
-	}
-	return nil
+	return h.recoverOrCall(url, func() error {
+		return h.stringCommand(webNavigate, "Navigate", url)
+	})
 }
 
 func (h *webHost) reload() error {
-	recovering := h.terminated
-	if recovering && h.navigation.pending != "" {
+	if h.session.isTerminated() && h.navigation.pending != "" {
 		return h.navigate(h.navigation.pending)
 	}
-	h.terminated = false
+	return h.recoverOrCall("", func() error {
+		if hr := h.core.call(webReload); failed(hr) {
+			return hresultError("Reload", hr)
+		}
+		return nil
+	})
+}
+
+func (h *webHost) recoverOrCall(navURL string, call func() error) error {
 	if h.core == 0 {
-		h.terminated = recovering
 		return errWebHostClosed
 	}
-	if hr := h.core.call(webReload); failed(hr) {
-		h.terminated = recovering
-		return hresultError("Reload", hr)
-	}
-	if recovering {
-		h.logicalGen++
-		req := h.detachWebRequests()
-		cmds := h.detachQueuedCommands()
+	switch h.session.phase {
+	case webPhaseReady:
+		startEpoch := h.session.epoch
+		prevNav := h.navigation
+		prevNav.awaiting = slices.Clone(h.navigation.awaiting)
+		if navURL != "" {
+			h.navigation.start(navURL)
+		}
+		if err := call(); err != nil {
+			if h.live() && h.session.matches(startEpoch) {
+				h.navigation = prevNav
+			}
+			return err
+		}
+		return nil
+	case webPhaseTerminated:
+		prevNav := h.navigation
+		prevNav.awaiting = slices.Clone(h.navigation.awaiting)
+		prevNavs := maps.Clone(h.navigations)
+		recoverEpoch, ok := h.session.beginRecovery()
+		if !ok {
+			return errWebTerminated
+		}
 		h.navigations = nil
-		h.snapshot = nil
-		h.w.layoutWebHosts(h.w.webSpecs)
-		h.settleDetachedRequests(req, cmds, errWebTerminated, true, false)
+		h.recoverEvents = nil
+		if navURL != "" {
+			h.navigation.start(navURL)
+		}
+		if err := call(); err != nil {
+			if repostID, rolledBack := h.session.rollbackRecovery(recoverEpoch); rolledBack {
+				h.recoverEvents = nil
+				h.navigation = prevNav
+				h.navigations = prevNavs
+				if repostID != 0 && h.live() {
+					h.postTerminationWork(repostID)
+				}
+			} else if h.live() && h.session.isTerminated() {
+				h.navigation = prevNav
+				h.navigation.awaiting = nil
+				h.recoverEvents = nil
+			}
+			return err
+		}
+		if h.live() && h.session.commitRecovery(recoverEpoch) {
+			staged := h.recoverEvents
+			h.recoverEvents = nil
+			for i := range staged {
+				h.postEventAt(staged[i], recoverEpoch)
+			}
+			h.snapshot = nil
+			h.w.clearWebMenuRequest(h)
+			req := h.detachWebRequests()
+			cmds := h.detachQueuedCommands()
+			h.w.layoutWebHosts(h.w.webSpecs)
+			h.settleDetachedRequests(req, cmds, errWebTerminated, true, false)
+		}
+		return nil
+	case webPhaseDisposed:
+		return errWebHostClosed
+	default:
+		return errWebTerminated
 	}
-	return nil
 }
 
 func (h *webHost) stringCommand(method int, name, value string) error {

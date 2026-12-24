@@ -59,11 +59,10 @@ const (
 )
 
 type webMenuRequest struct {
-	seq        uintptr
-	host       *webHost
-	generation uint64
-	logicalGen uint64
-	mnemonic   uintptr
+	seq      uintptr
+	host     *webHost
+	epoch    uint64
+	mnemonic uintptr
 }
 
 func (w *window) clearWebMenuRequest(host *webHost) {
@@ -72,14 +71,19 @@ func (w *window) clearWebMenuRequest(host *webHost) {
 	}
 }
 
-func (h *webHost) installWebInputEvents() error {
+func (h *webHost) installWebInputEvents(startEpoch uint64) error {
 	events := []webEventBinding{
-		{webAddMoveFocus, iidWebMoveFocus, "MoveFocusRequested", h.moveFocusRequested},
-		{webAddGotFocus, iidWebFocusChanged, "GotFocus", func(comObject) { h.gotWebFocus() }},
-		{webAddLostFocus, iidWebFocusChanged, "LostFocus", func(comObject) { h.lostWebFocus() }},
-		{webAddAcceleratorKey, iidWebAccelerator, "AcceleratorKeyPressed", h.webAccelerator},
+		{webAddMoveFocus, webAddMoveFocus + 1, iidWebMoveFocus, "MoveFocusRequested", webEventActiveOnly,
+			func(_ *webEventGroup, args comObject) { h.moveFocusRequested(args) }, nil},
+		{webAddGotFocus, webAddGotFocus + 1, iidWebFocusChanged, "GotFocus", webEventFallbackOnInactive,
+			func(*webEventGroup, comObject) { h.gotWebFocus() },
+			func(comObject) { h.returnMenuFocusToOwner() }},
+		{webAddLostFocus, webAddLostFocus + 1, iidWebFocusChanged, "LostFocus", webEventLifecycle,
+			func(*webEventGroup, comObject) { h.lostWebFocus() }, nil},
+		{webAddAcceleratorKey, webAddAcceleratorKey + 1, iidWebAccelerator, "AcceleratorKeyPressed", webEventActiveOnly,
+			h.webAccelerator, nil},
 	}
-	return h.bindWebEvents(h.controller, events)
+	return h.bindWebEvents(startEpoch, h.controller, events)
 }
 
 func (w *window) webOwnsFocus(hwnd uintptr) bool {
@@ -91,9 +95,20 @@ func (w *window) webOwnsFocus(hwnd uintptr) bool {
 	return false
 }
 
+func ownsContainerFocus(container, hwnd uintptr) bool {
+	return container != 0 && hwnd != 0 &&
+		(hwnd == container || call(procWebIsChild, container, hwnd) != 0)
+}
+
 func (h *webHost) ownsFocus(hwnd uintptr) bool {
-	return h.container != 0 && hwnd != 0 &&
-		(hwnd == h.container || call(procWebIsChild, h.container, hwnd) != 0)
+	return ownsContainerFocus(h.container, hwnd)
+}
+
+func (h *webHost) returnMenuFocusToOwner() {
+	if h.w.webMenuActive() && h.ownsFocus(call(procWebGetFocus)) && !h.w.closed &&
+		call(procWebGetForeground) == h.w.hwnd {
+		call(procWebSetFocus, h.w.hwnd)
+	}
 }
 
 func (w *window) webMenuActive() bool {
@@ -122,7 +137,7 @@ func (w *window) webActivation(active bool) {
 		if w.closed || w.webMenuActive() || call(procWebGetForeground) != w.hwnd {
 			return
 		}
-		if h := w.webFocused; h != nil && h.live() && h.placement.interactive {
+		if h := w.webFocused; h != nil && h.live() && h.session.isReady() && h.placement.interactive {
 			if !h.ownsFocus(call(procWebGetFocus)) {
 				h.controller.call(webMoveFocus, 0) // PROGRAMMATIC
 			}
@@ -136,7 +151,7 @@ func (w *window) webActivation(active bool) {
 }
 
 func (h *webHost) syncWebFocus() {
-	wants := h.applied.Focus && h.placement.interactive
+	wants := h.session.isReady() && h.applied.Focus && h.placement.interactive
 	if !wants {
 		if h.focusRequested {
 			h.returnWebFocus(0)
@@ -223,12 +238,12 @@ func (w *window) finishWebMenuFocus() {
 	h := w.webFocused
 	var pending *webHost
 	for _, host := range w.webHosts {
-		if !host.focusRequested && host.applied.Focus && host.placement.interactive {
+		if host.session.isReady() && !host.focusRequested && host.applied.Focus && host.placement.interactive {
 			pending = host
 			break
 		}
 	}
-	if h != nil && h.live() && h.placement.interactive && (pending == nil || pending == h) {
+	if h != nil && h.live() && h.session.isReady() && h.placement.interactive && (pending == nil || pending == h) {
 		w.webMenuFocus = menuWebFocusRestoring
 		if hr := h.controller.call(webMoveFocus, 0); !failed(hr) {
 			if h.applied.Focus {
@@ -262,9 +277,7 @@ func (w *window) restoreFrameworkFocus() {
 
 func (h *webHost) gotWebFocus() {
 	if h.w.webMenuActive() {
-		if h.ownsFocus(call(procWebGetFocus)) && !h.w.closed && call(procWebGetForeground) == h.w.hwnd {
-			call(procWebSetFocus, h.w.hwnd)
-		}
+		h.returnMenuFocusToOwner()
 		if h.applied.Focus && h.placement.interactive {
 			h.focusRequested = false
 		}
@@ -285,7 +298,7 @@ func (h *webHost) gotWebFocus() {
 	}
 	h.w.webFocused = h
 	h.w.p.Post(func() {
-		if h.live() && h.w.webFocused == h {
+		if h.live() && h.session.eventAction(webEventFallbackOnInactive) == webEventDeliver && h.w.webFocused == h {
 			h.w.focusChanged(true)
 			h.w.h.HostEvent(h.spec.ID, platform.WebViewEvent{Kind: platform.WebViewEventFocusIn})
 		}
@@ -399,7 +412,7 @@ func (w *window) consumeWebTab(vk uint32, down, repeat bool) bool {
 	return true
 }
 
-func (h *webHost) webAccelerator(args comObject) {
+func (h *webHost) webAccelerator(group *webEventGroup, args comObject) {
 	vk, ok := webUint(args, webGetVirtualKey)
 	kind, kindOK := webUint(args, webGetKeyKind)
 	lparam, paramOK := webUint(args, webGetKeyLParam)
@@ -488,6 +501,9 @@ func (h *webHost) webAccelerator(args comObject) {
 		return
 	}
 	handled := h.w.reportWebKey(platform.KeyEvent{Key: name, Mods: mods, Down: true, Repeat: repeat})
+	if !h.isGroupDelivering(group, webEventActiveOnly) {
+		return
+	}
 	if !handled && h.w.menu != 0 && mods == platform.ModAlt && vk >= 'A' && vk <= 'Z' {
 		if !repeat {
 			h.webMenuAccelerator(args, uintptr(vk))
@@ -525,8 +541,8 @@ func (w *window) reportWebKey(event platform.KeyEvent) bool {
 	return w.h.Key(event)
 }
 
-func (h *webHost) canOpenWebMenu(gen, logicalGen uint64) bool {
-	if h == nil || !h.live() || h.terminated || h.generation != gen || h.logicalGen != logicalGen ||
+func (h *webHost) canOpenWebMenu(epoch uint64) bool {
+	if h == nil || !h.live() || !h.session.canOpenMenu(epoch) ||
 		!h.placement.interactive || h.w.webFocused != h || !h.ownsFocus(call(procWebGetFocus)) {
 		return false
 	}
@@ -541,7 +557,7 @@ func (w *window) handleWebMenuRequest(seq uintptr) uintptr {
 		return 0
 	}
 	w.webMenuReq = webMenuRequest{}
-	if !req.host.canOpenWebMenu(req.generation, req.logicalGen) {
+	if !req.host.canOpenWebMenu(req.epoch) {
 		return 0
 	}
 	return w.trackMenu(scKeyMenu, req.mnemonic)
@@ -549,13 +565,13 @@ func (w *window) handleWebMenuRequest(seq uintptr) uintptr {
 
 func (h *webHost) webMenuAccelerator(args comObject, mnemonic uintptr) {
 	args.call(webHandleKey, 1)
-	if !h.live() || h.terminated {
+	if !h.live() || !h.session.isReady() {
 		return
 	}
-	gen, logicalGen := h.generation, h.logicalGen
+	epoch := h.session.epoch
 	// Menus run a modal loop and must start after the synchronous COM event.
 	h.w.p.Post(func() {
-		if !h.canOpenWebMenu(gen, logicalGen) {
+		if !h.canOpenWebMenu(epoch) {
 			return
 		}
 		w := h.w
@@ -565,11 +581,10 @@ func (h *webHost) webMenuAccelerator(args comObject, mnemonic uintptr) {
 		}
 		seq := w.webMenuReqSeq
 		w.webMenuReq = webMenuRequest{
-			seq:        seq,
-			host:       h,
-			generation: gen,
-			logicalGen: logicalGen,
-			mnemonic:   mnemonic,
+			seq:      seq,
+			host:     h,
+			epoch:    epoch,
+			mnemonic: mnemonic,
 		}
 		if !postMessage(w.hwnd, wmAmbiWebMenu, seq, 0) {
 			w.webMenuReq = webMenuRequest{}

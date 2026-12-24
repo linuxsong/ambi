@@ -5,7 +5,10 @@ package win32
 import (
 	"errors"
 	"runtime"
+	"slices"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestWebDataClearEnvironmentLost(t *testing.T) {
@@ -68,5 +71,49 @@ func TestWebDataClearCompletesOnce(t *testing.T) {
 	r.finish(nil)
 	if calls != 1 || p.uiBusy != 0 {
 		t.Fatalf("calls=%d uiBusy=%d", calls, p.uiBusy)
+	}
+}
+
+func TestWebDataClearUnsubscribesAndGuardsReusedEnv(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var trace []string
+	core := newFakeWebEventSource("dataCore", &trace)
+	defer core.close()
+	ctrl := newFakeWebEventSource("dataCtrl", &trace)
+	defer ctrl.close()
+
+	// Make controller.get_CoreWebView2 return our fake core.
+	ctrl.vt[webGetCore] = windows.NewCallback(func(_, out uintptr) uintptr {
+		core.obj().call(unknownAddRef)
+		*(*comObject)(addrPointer(out)) = core.obj()
+		return 0
+	})
+
+	p := &plat{}
+	p.webView.environment = 0x100
+	p.webView.clearing = make(map[*webDataClear]struct{})
+	r := &webDataClear{p: p, environment: 0x100, controller: ctrl.obj()}
+	p.webView.clearing[r] = struct{}{}
+
+	// Retiring the clear request during add_ProcessFailed must immediately unbind
+	// the new subscription and return errWebTerminated.
+	core.onAdd = func(int, comObject) uint32 {
+		delete(p.webView.clearing, r)
+		return 0
+	}
+	if err := r.clearData(); !errors.Is(err, errWebTerminated) || len(core.removed) != 1 || r.failedSub.handler != 0 {
+		t.Fatalf("clearData reentrant retire: err=%v removed=%v failedSub=%+v", err, core.removed, r.failedSub)
+	}
+	// Finish releases retained core and controller in order.
+	p.webView.clearing[r] = struct{}{}
+	trace = nil
+	r.finish(errWebTerminated)
+	closeIdx := slices.Index(trace, "dataCtrl:close")
+	coreRelIdx := slices.Index(trace, "dataCore:release")
+	ctrlRelIdx := slices.Index(trace, "dataCtrl:release")
+	if closeIdx < 0 || coreRelIdx <= closeIdx || ctrlRelIdx <= coreRelIdx {
+		t.Fatalf("webDataClear finish order invalid: trace=%v", trace)
 	}
 }

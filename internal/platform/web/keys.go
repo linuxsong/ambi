@@ -62,7 +62,7 @@ var ansiCodePunctuation = map[string]string{
 	"BracketRight":  "]",
 	"Backslash":     "\\",
 	"IntlBackslash": "\\",
-	"IntlRo":        "/",
+	"IntlRo":        "\\",
 	"IntlYen":       "\\",
 	"Semicolon":     ";",
 	"Quote":         "'",

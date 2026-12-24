@@ -328,15 +328,19 @@ def drive_input_1b2_stage(page, context, cdp, logs: list[str], expect_metrics: b
         check_metrics_age(down_line, "ptr_down")
         check_metrics_age(up_line, "ptr_up")
 
-    # 1b. Drag inside canvas to outside canvas and release: assert Move(btns=1), Up(btns=0), and Leave.
+    # 1b. Drag inside canvas to outside canvas and release: strictly assert Move(btns=1) < Up(btns=0) < Leave.
     drag_mark = len(logs)
     page.mouse.move(100, 100)
     page.mouse.down(button="left")
     page.mouse.move(900, 100)
     page.mouse.up(button="left")
-    wait_for_marker(page, logs, "SMOKE_PTR phase=1 type=0 primary=true btn=0 btns=1 id=0", since=drag_mark)
-    wait_for_marker(page, logs, "SMOKE_PTR phase=3 type=0 primary=true btn=1 btns=0 id=0", since=drag_mark)
-    wait_for_marker(page, logs, "SMOKE_PTR phase=4 type=0 primary=true btn=0 btns=0 id=0", since=drag_mark)
+    move_line = wait_for_marker(page, logs, "SMOKE_PTR phase=1 type=0 primary=true btn=0 btns=1 id=0", since=drag_mark)
+    move_idx = logs.index(move_line, drag_mark)
+    up_line = wait_for_marker(page, logs, "SMOKE_PTR phase=3 type=0 primary=true btn=1 btns=0 id=0", since=move_idx + 1)
+    up_idx = logs.index(up_line, move_idx + 1)
+    leave_line = wait_for_marker(page, logs, "SMOKE_PTR phase=4 type=0 primary=true btn=0 btns=0 id=0", since=up_idx + 1)
+    leave_idx = logs.index(leave_line, up_idx + 1)
+    assert move_idx < up_idx < leave_idx, (move_idx, up_idx, leave_idx)
     page.mouse.move(160, 180)
 
     page.evaluate("""() => {

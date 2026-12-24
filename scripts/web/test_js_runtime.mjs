@@ -769,14 +769,51 @@ async function testWorkerModule(mod) {
   badUtf8Key[16] = 0xff;
   rtBad.enqueueMessage(badUtf8Key.buffer);
   rtBad.enqueueMessage(new Uint8Array([5, 1, 8, 1, 0]).buffer); // mixed MsgPageLifecycle batch
+  rtBad.enqueueMessage(new Uint8Array([5, 1, 99]).buffer); // valid Focus(true) + invalid op 99 -> atomic reject
+  // Valid flags/mods/location/UTF-8 MsgKey with non-zero reserved byte must be rejected independently.
+  const badReservedKey = new Uint8Array(16 + 4 + 1);
+  badReservedKey[0] = 4;
+  badReservedKey[1] = 1;
+  badReservedKey[4] = 4;
+  badReservedKey[5] = 1;
+  badReservedKey[6] = 1; // non-zero reserved low byte
+  badReservedKey.set(new TextEncoder().encode("KeyA"), 16);
+  badReservedKey.set(new TextEncoder().encode("a"), 20);
+  rtBad.enqueueMessage(badReservedKey.buffer);
   assert.equal(rtBad.getState().edgeQueueBytes, 0);
   assert.equal(rtBad.getState().terminalSent, false);
   const badOkRecv = [];
   rtBad.host.attach((u8) => badOkRecv.push(new Uint8Array(u8)), () => {});
-  rtBad.enqueueMessage(encodeFocus(true));
+  // Heterogeneous valid batch: Resize + Pointer + Scroll + multibyte UTF-8 Key + Focus + Visibility + Appearance.
+  const utf8KeyCode = new TextEncoder().encode("KeyA");
+  const utf8KeyText = new TextEncoder().encode("你");
+  const validKey = new Uint8Array(16 + utf8KeyCode.byteLength + utf8KeyText.byteLength);
+  validKey[0] = 4;
+  validKey[1] = 1;
+  validKey[4] = utf8KeyCode.byteLength;
+  validKey[5] = utf8KeyText.byteLength;
+  validKey.set(utf8KeyCode, 16);
+  validKey.set(utf8KeyText, 16 + utf8KeyCode.byteLength);
+  const heteroParts = [
+    new Uint8Array(encodeResize(400, 300, 1, 400, 300)),
+    new Uint8Array(encodePointer({ phase: 1, x: 2, y: 3, tsMs: 5 })),
+    new Uint8Array(encodeScroll({ phase: 0, dy: 10, tsMs: 6 })),
+    validKey,
+    new Uint8Array(encodeFocus(true)),
+    new Uint8Array([6, 1]),
+    new Uint8Array(encodeAppearance(false, true)),
+  ];
+  const heteroTotal = heteroParts.reduce((n, p) => n + p.byteLength, 0);
+  const heteroBuf = new Uint8Array(heteroTotal);
+  let heteroOff = 0;
+  for (const part of heteroParts) {
+    heteroBuf.set(part, heteroOff);
+    heteroOff += part.byteLength;
+  }
+  rtBad.enqueueMessage(heteroBuf.buffer);
   await flushMicrotasks();
   assert.equal(badOkRecv.length, 1);
-  assert.deepEqual(Array.from(badOkRecv[0]), [5, 1]);
+  assert.equal(badOkRecv[0].byteLength, heteroTotal);
 
   // Full queue (exact 256 KiB of VALID MsgKey batches) drops pure hover Move and ordinary Scroll.
   const rtDrop = createWorkerRuntime({ post: () => {}, globalObj: {} });

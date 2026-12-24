@@ -130,9 +130,7 @@ func TestGUIAXOnDemandActivation(t *testing.T) {
 				t.Errorf("new window reported PublishesAccessibility() == true before any query")
 				return
 			}
-			w.frameRequested = true
 			w.runFrame()
-			w.frameRequested = true
 			w.runFrame()
 			if w.PublishesAccessibility() || h.pubChanged != 0 || h.treesBuilt != 0 || w.ax.installed || len(w.ax.nodes) != 0 {
 				t.Errorf("ordinary frames activated or built AX tree: publishes=%v pubChanged=%d treesBuilt=%d installed=%v nodes=%d",
@@ -235,7 +233,6 @@ func TestGUIAXOnDemandActivation(t *testing.T) {
 					btnInFrame = axElementWithRole(w.view, "AXButton")
 				}
 			}
-			w.frameRequested = true
 			w.runFrame()
 			h.onFrame = nil
 			if h.pubChanged != 1 || !w.PublishesAccessibility() {

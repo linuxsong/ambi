@@ -373,7 +373,7 @@ func (w *window) SetFullScreen(fullScreen bool) {
 	w.beforeFullScreenFrame = optionalRect{rect: msgRect(w.nsWindow, sel("frame")), valid: true}
 	w.temporarilyRelaxMaxSize()
 	withPool(func() { send(w.nsWindow, "toggleFullScreen:", objc.ID(0)) })
-	if !w.closed && w.phase == phaseIdle && !w.isApplyingZoom() && !w.inFullScreen() {
+	if !w.closed && w.isGeomIdle() && !w.inFullScreen() {
 		w.applySizeLimits()
 		w.beforeFullScreenFrame = optionalRect{}
 	}

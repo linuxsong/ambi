@@ -297,23 +297,24 @@ func TestResolveFilePanelCompletionState(t *testing.T) {
 }
 
 var (
-	testSheetHostOnce          sync.Once
-	testSheetHostClass         objc.Class
-	testMiniSheetHostOnce      sync.Once
-	testMiniSheetHostClass     objc.Class
-	testMiniaturizedQueryCalls int
-	testEndSheetCalls          []objc.ID
-	testSheetEvents            []string
-	testRemoveChildCalls       []objc.ID
-	testOrderOutCalls          []objc.ID
-	testCloseHostCalls         []objc.ID
-	testEndSheetHook           func(parent, sheet objc.ID)
-	testCloseHostHook          func(host objc.ID)
-	testFilePanelOnce          sync.Once
-	testFilePanelClass         objc.Class
-	testPanelBeginSheet        int
-	testPanelBeginWindow       int
-	testPanelCancelCalls       int
+	testSheetHostOnce           sync.Once
+	testSheetHostClass          objc.Class
+	testMiniSheetHostOnce       sync.Once
+	testMiniSheetHostClass      objc.Class
+	testMiniaturizedQueryCalls  int
+	testAttachedSheetQueryCalls int
+	testEndSheetCalls           []objc.ID
+	testSheetEvents             []string
+	testRemoveChildCalls        []objc.ID
+	testOrderOutCalls           []objc.ID
+	testCloseHostCalls          []objc.ID
+	testEndSheetHook            func(parent, sheet objc.ID)
+	testCloseHostHook           func(host objc.ID)
+	testFilePanelOnce           sync.Once
+	testFilePanelClass          objc.Class
+	testPanelBeginSheet         int
+	testPanelBeginWindow        int
+	testPanelCancelCalls        int
 )
 
 func registerTestSheetHostSpy() objc.Class {
@@ -341,7 +342,11 @@ func registerTestSheetHostSpy() objc.Class {
 			{Cmd: sel("setContentMaxSize:"), Fn: func(objc.ID, objc.SEL, nsSize) {}},
 			{Cmd: sel("makeKeyAndOrderFront:"), Fn: func(objc.ID, objc.SEL, objc.ID) {}},
 			{Cmd: sel("deminiaturize:"), Fn: func(objc.ID, objc.SEL, objc.ID) {}},
-			{Cmd: sel("attachedSheet"), Fn: func(objc.ID, objc.SEL) objc.ID { return 0 }},
+			{Cmd: sel("attachedSheet"), Fn: func(objc.ID, objc.SEL) objc.ID {
+				testAttachedSheetQueryCalls++
+				return 0
+			}},
+			{Cmd: sel("toggleFullScreen:"), Fn: func(objc.ID, objc.SEL, objc.ID) {}},
 			{Cmd: sel("styleMask"), Fn: func(objc.ID, objc.SEL) uint64 { return 0 }},
 			{Cmd: sel("screen"), Fn: func(objc.ID, objc.SEL) objc.ID { return 0 }},
 			{Cmd: sel("isMiniaturized"), Fn: func(objc.ID, objc.SEL) bool {
@@ -674,44 +679,68 @@ func TestSheetDetachAndAttachmentQualificationBoundaries(t *testing.T) {
 				t.Errorf("%s queried ObjC isMiniaturized %d times, want 0", tc.name, testMiniaturizedQueryCalls)
 			}
 		}
+		// Positive/negative contrasts with ready=false prove canHostNativeAttachments
+		// avoids w.live() and queries isMiniaturized only after pure-Go checks pass.
+		testMiniaturizedQueryCalls = 0
+		if !(&window{nsWindow: makeObj(hostCls)}).canHostNativeAttachments() || testMiniaturizedQueryCalls != 1 {
+			t.Errorf("ready=false live host check failed: queryCalls=%d, want 1", testMiniaturizedQueryCalls)
+		}
+		testMiniaturizedQueryCalls = 0
+		if (&window{nsWindow: makeObj(miniCls)}).canHostNativeAttachments() || testMiniaturizedQueryCalls != 1 {
+			t.Errorf("ready=false miniaturized host check failed: queryCalls=%d, want 1", testMiniaturizedQueryCalls)
+		}
 
-		// 2. Dead-peer / missing-peer planOwnSheetDetach resets active sheets directly,
-		// clears queued sheets, and leaves attachSheetEnding untouched.
-		for _, tc := range []struct {
+		// 2. Dead-peer / missing-peer reconcileNativeAttachment and endSheet each reset
+		// active sheets directly without issuing endSheet:, while leaving attachSheetEnding untouched.
+		newDeadPeerCases := func() []struct {
 			name   string
 			parent *window
 			sheet  *window
-		}{
-			{
-				name:   "nil-parent",
-				parent: nil,
-				sheet:  &window{app: a, nsWindow: makeObj(hostCls), nativeSheet: true, attach: attachSheetActive, sheetHeld: true},
-			},
-			{
-				name:   "dead-parent",
-				parent: &window{app: a, nsWindow: makeObj(hostCls), destroyed: true},
-				sheet:  &window{app: a, nsWindow: makeObj(hostCls), nativeSheet: true, attach: attachSheetActive, sheetHeld: true},
-			},
-			{
-				name:   "handleless-parent",
-				parent: &window{app: a},
-				sheet:  &window{app: a, nsWindow: makeObj(hostCls), nativeSheet: true, attach: attachSheetActive, sheetHeld: true},
-			},
-			{
-				name:   "dead-sheet",
-				parent: &window{app: a, nsWindow: makeObj(hostCls)},
-				sheet:  &window{app: a, nsWindow: makeObj(hostCls), destroyed: true, nativeSheet: true, attach: attachSheetActive, sheetHeld: true},
-			},
 		} {
+			return []struct {
+				name   string
+				parent *window
+				sheet  *window
+			}{
+				{
+					name:   "nil-parent",
+					parent: nil,
+					sheet:  &window{app: a, nsWindow: makeObj(hostCls), nativeSheet: true, attach: attachSheetActive, sheetHeld: true},
+				},
+				{
+					name:   "dead-parent",
+					parent: &window{app: a, nsWindow: makeObj(hostCls), destroyed: true},
+					sheet:  &window{app: a, nsWindow: makeObj(hostCls), nativeSheet: true, attach: attachSheetActive, sheetHeld: true},
+				},
+				{
+					name:   "handleless-parent",
+					parent: &window{app: a},
+					sheet:  &window{app: a, nsWindow: makeObj(hostCls), nativeSheet: true, attach: attachSheetActive, sheetHeld: true},
+				},
+				{
+					name:   "dead-sheet",
+					parent: &window{app: a, nsWindow: makeObj(hostCls)},
+					sheet:  &window{app: a, nsWindow: makeObj(hostCls), destroyed: true, nativeSheet: true, attach: attachSheetActive, sheetHeld: true},
+				},
+			}
+		}
+		for _, tc := range newDeadPeerCases() {
 			tc.sheet.parent = tc.parent
 			tc.sheet.destroyHolds.Add(1)
 			testEndSheetCalls = nil
 			tc.sheet.reconcileNativeAttachment()
-			if tc.parent != nil {
-				tc.sheet.endSheet()
-			}
 			if tc.sheet.attach != attachNone || tc.sheet.sheetHeld || tc.sheet.destroyHolds.Load() != 0 || len(testEndSheetCalls) != 0 {
-				t.Errorf("%s did not reset without endSheet: attach=%v held=%v holds=%d calls=%v",
+				t.Errorf("reconcileNativeAttachment(%s) did not reset without endSheet: attach=%v held=%v holds=%d calls=%v",
+					tc.name, tc.sheet.attach, tc.sheet.sheetHeld, tc.sheet.destroyHolds.Load(), testEndSheetCalls)
+			}
+		}
+		for _, tc := range newDeadPeerCases() {
+			tc.sheet.parent = tc.parent
+			tc.sheet.destroyHolds.Add(1)
+			testEndSheetCalls = nil
+			tc.sheet.endSheet()
+			if tc.sheet.attach != attachNone || tc.sheet.sheetHeld || tc.sheet.destroyHolds.Load() != 0 || len(testEndSheetCalls) != 0 {
+				t.Errorf("endSheet(%s) did not reset without endSheet: attach=%v held=%v holds=%d calls=%v",
 					tc.name, tc.sheet.attach, tc.sheet.sheetHeld, tc.sheet.destroyHolds.Load(), testEndSheetCalls)
 			}
 		}
@@ -801,47 +830,73 @@ func TestSheetDetachAndAttachmentQualificationBoundaries(t *testing.T) {
 			}
 		}
 
-		// 5. finishHide orderOut: semantics across all 5 window states + synchronous onSheetEnded.
-		testFinishHide := func(name string, w *window, hook func(objc.ID, objc.ID), wantOrderOut bool, wantAttach windowAttachState, wantHeld bool) {
+		// 5. finishHide orderOut: and endSheet: exact receiver/count/order across all 5 states + synchronous onSheetEnded.
+		testFinishHide := func(name string, w *window, hook func(objc.ID, objc.ID), wantEndSheet, wantOrderOut []objc.ID, wantAttach windowAttachState, wantHeld bool) {
 			testOrderOutCalls = nil
 			testEndSheetCalls = nil
 			testEndSheetHook = hook
 			w.finishHide()
 			testEndSheetHook = nil
-			gotOrderOut := len(testOrderOutCalls) > 0
-			if gotOrderOut != wantOrderOut || w.attach != wantAttach || w.sheetHeld != wantHeld {
-				t.Errorf("finishHide(%s): orderOut=%v(want %v) attach=%v(want %v) held=%v(want %v)",
-					name, gotOrderOut, wantOrderOut, w.attach, wantAttach, w.sheetHeld, wantHeld)
+			if !slices.Equal(testEndSheetCalls, wantEndSheet) || !slices.Equal(testOrderOutCalls, wantOrderOut) ||
+				w.attach != wantAttach || w.sheetHeld != wantHeld {
+				t.Errorf("finishHide(%s): endSheet=%v(want %v) orderOut=%v(want %v) attach=%v(want %v) held=%v(want %v)",
+					name, testEndSheetCalls, wantEndSheet, testOrderOutCalls, wantOrderOut, w.attach, wantAttach, w.sheetHeld, wantHeld)
 			}
 		}
 		regular := &window{app: a, h: &sheetVisRecorder{}, nsWindow: makeObj(hostCls), ready: true}
-		testFinishHide("regular", regular, nil, true, attachNone, false)
+		testFinishHide("regular", regular, nil, nil, []objc.ID{regular.nsWindow}, attachNone, false)
 
 		peer := &window{app: a, nsWindow: makeObj(hostCls)}
 		activeLive := &window{app: a, h: &sheetVisRecorder{}, parent: peer, nsWindow: makeObj(hostCls), nativeSheet: true, attach: attachSheetActive, sheetHeld: true, ready: true}
 		activeLive.destroyHolds.Add(1)
-		testFinishHide("active-live-peer", activeLive, nil, false, attachSheetEnding, true)
+		testFinishHide("active-live-peer", activeLive, nil, []objc.ID{activeLive.nsWindow}, nil, attachSheetEnding, true)
 
 		activeNoPeer := &window{app: a, h: &sheetVisRecorder{}, parent: &window{app: a}, nsWindow: makeObj(hostCls), nativeSheet: true, attach: attachSheetActive, sheetHeld: true, ready: true}
 		activeNoPeer.destroyHolds.Add(1)
-		testFinishHide("active-no-peer", activeNoPeer, nil, true, attachNone, false)
+		testFinishHide("active-no-peer", activeNoPeer, nil, nil, []objc.ID{activeNoPeer.nsWindow}, attachNone, false)
 
 		endingHide := &window{app: a, h: &sheetVisRecorder{}, parent: peer, nsWindow: makeObj(hostCls), nativeSheet: true, attach: attachSheetEnding, sheetHeld: true, ready: true}
 		endingHide.destroyHolds.Add(1)
-		testFinishHide("ending-sheet", endingHide, nil, false, attachSheetEnding, true)
+		testFinishHide("ending-sheet", endingHide, nil, nil, nil, attachSheetEnding, true)
 
 		queuedHide := &window{app: a, h: &sheetVisRecorder{}, parent: peer, nsWindow: makeObj(hostCls), nativeSheet: true, attach: attachSheetQueued, ready: true}
-		testFinishHide("queued-sheet", queuedHide, nil, false, attachNone, false)
+		testFinishHide("queued-sheet", queuedHide, nil, nil, nil, attachNone, false)
 
 		activeSyncEnd := &window{app: a, h: &sheetVisRecorder{}, parent: peer, nsWindow: makeObj(hostCls), nativeSheet: true, attach: attachSheetActive, sheetHeld: true, ready: true}
 		activeSyncEnd.destroyHolds.Add(1)
 		testFinishHide("active-sync-onSheetEnded", activeSyncEnd, func(_, _ objc.ID) {
 			activeSyncEnd.onSheetEnded(peer)
-		}, false, attachNone, false)
+		}, []objc.ID{activeSyncEnd.nsWindow}, nil, attachNone, false)
 
-		// 6. focusDeepestAttachedSheet skips destroyed windows safely.
+		// 6. focusDeepestAttachedSheet skips destroyed windows without querying attachedSheet.
 		deadWin := &window{app: a, nsWindow: makeObj(hostCls), destroyed: true}
+		testAttachedSheetQueryCalls = 0
 		deadWin.focusDeepestAttachedSheet()
+		if testAttachedSheetQueryCalls != 0 {
+			t.Errorf("destroyed window queried attachedSheet %d times, want 0", testAttachedSheetQueryCalls)
+		}
+
+		// 7. SetFullScreen rollback uses isGeomIdle() so firstShow preserves beforeFullScreenFrame
+		// while an idle window clears it when toggleFullScreen: does not enter full screen.
+		fsWin := &window{
+			app: a, h: &sheetVisRecorder{}, nsWindow: makeObj(hostCls),
+			ready: true, resizable: true, kind: platform.WindowKindRegular,
+		}
+		tok := fsWin.firstShow.begin()
+		if fsWin.isGeomIdle() {
+			t.Error("window reported isGeomIdle()==true during active firstShow")
+		}
+		fsWin.SetFullScreen(true)
+		if !fsWin.beforeFullScreenFrame.valid {
+			t.Error("SetFullScreen cleared beforeFullScreenFrame while firstShow was active")
+		}
+		fsWin.firstShow.end(tok)
+		fsWin.restoreFrame = optionalRect{rect: nsRect{Size: nsSize{W: 400, H: 300}}, valid: true}
+		fsWin.beforeFullScreenFrame = optionalRect{}
+		fsWin.SetFullScreen(true)
+		if fsWin.beforeFullScreenFrame.valid {
+			t.Error("idle SetFullScreen did not roll back beforeFullScreenFrame after no-op toggleFullScreen:")
+		}
 	})
 }
 

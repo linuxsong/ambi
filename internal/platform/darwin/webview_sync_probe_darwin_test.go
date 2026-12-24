@@ -550,12 +550,7 @@ func TestWebViewSyncProbe(t *testing.T) {
 							}
 							done <- err
 						} else if run.manual {
-							time.AfterFunc(25*time.Millisecond, func() {
-								gui.Post(func() {
-									p.w.frameRequested = true
-									p.w.runFrame()
-								})
-							})
+							time.AfterFunc(25*time.Millisecond, func() { gui.Post(p.w.runFrame) })
 						} else if run.paced {
 							time.AfterFunc(25*time.Millisecond, func() { gui.Post(p.w.RequestFrame) })
 						} else {
@@ -563,10 +558,7 @@ func TestWebViewSyncProbe(t *testing.T) {
 						}
 					}
 					if run.manual {
-						gui.Post(func() {
-							p.w.frameRequested = true
-							p.w.runFrame()
-						})
+						gui.Post(p.w.runFrame)
 					} else {
 						p.w.RequestFrame()
 					}

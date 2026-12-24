@@ -51,14 +51,14 @@ type window struct {
 	modalBlocked              bool
 	parent                    *window
 	children                  []*window
-	normalWidth, normalHeight float64             // last normal user content size
-	restoreFrame              optionalRect        // valid iff Ambi-maximized; preserved across full screen/minimize/hide
-	beforeFullScreenFrame     optionalRect        // saved before entering native full screen; cleared on exit
+	normalWidth, normalHeight float64              // last normal user content size
+	restoreFrame              optionalRect         // valid iff Ambi-maximized; preserved across full screen/minimize/hide
+	beforeFullScreenFrame     optionalRect         // saved before entering native full screen; cleared on exit
 	phase                     darwinGeometryPhase  // persistent full-screen phase only
 	applyingTarget            optionalRect         // expected target frame valid while a programmatic zoom is in flight
 	firstShow                 darwinFirstShowScope // orthogonal scope for first-show Activate
-	liveResizeStart           optionalRect        // frame recorded on windowWillStartLiveResize while live-resizing
-	pendingAction             pendingWindowAction // initial show target, queued transition request, or pending Hide
+	liveResizeStart           optionalRect         // frame recorded on windowWillStartLiveResize while live-resizing
+	pendingAction             pendingWindowAction  // initial show target, queued transition request, or pending Hide
 	reportedState             platform.WindowState
 	pendingPlacement          string            // validated opaque placement awaiting first show when created Hidden
 	placement                 macSavedPlacement // latest validated normal-state placement
@@ -1312,7 +1312,7 @@ func (w *window) tick(info platform.FrameInfo) {
 	if w.closed || w.inFrame {
 		return
 	}
-	if w.ready {
+	if w.frameRequested && w.ready {
 		w.deliverFrame(info)
 	}
 	if !w.closed && !w.frameRequested {
@@ -1359,7 +1359,7 @@ func (w *window) runFrame() { w.deliverFrame(platform.FrameInfo{}) }
 
 func (w *window) canDeliverSyncFrame() bool {
 	return w.live() && !w.inFrame && w.frameRequested && !(w.panel != nil && w.hidden) &&
-		w.app != nil && w.app.pasteboardReads == 0 && isMainThread()
+		w.app != nil && isMainThread()
 }
 
 func (w *window) tryDeliverSyncFrame(info platform.FrameInfo, pauseWhenIdle bool) bool {
@@ -1376,7 +1376,7 @@ func (w *window) tryDeliverSyncFrame(info platform.FrameInfo, pauseWhenIdle bool
 }
 
 func (w *window) deliverFrame(info platform.FrameInfo) bool {
-	if w.closed || w.inFrame || !w.frameRequested || (w.panel != nil && w.hidden) {
+	if w.closed || w.inFrame || (w.panel != nil && w.hidden) {
 		return false
 	}
 	if w.app != nil && w.app.pasteboardReads > 0 {

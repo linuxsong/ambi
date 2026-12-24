@@ -67,14 +67,52 @@ func TestHeadlessFocusZeroFrameAndSettle(t *testing.T) {
 		t.Fatalf("after Settle post-Blur focus=(%d,%v), want (0,false)", h.FocusedNode(), h.FocusVisible())
 	}
 
-	// Inactive window with pending input does not spin Settle().
-	h.SetWindowActive(false)
-	cInactive := h.Counters()
-	h.Settle()
-	if h.Counters() != cInactive {
-		t.Fatalf("inactive Settle() spun: before=%+v after=%+v", cInactive, h.Counters())
+	// Inactive window does not spin Settle(), and reentrant SendPointer during active dispatch drains cleanly.
+	var hPend *dev.Headless
+	var downCalls, upCalls int
+	reenterSent := false
+	hPend = dev.NewHeadless(
+		core.Div().Style(core.NewStyle().Width(80).Height(40).Build()).
+			OnPointer(func(_ *core.Cx, ev core.PointerEvent) bool {
+				switch ev.Phase {
+				case core.PointerDown:
+					downCalls++
+					if !reenterSent {
+						reenterSent = true
+						hPend.SendPointer(core.PointerEvent{
+							Phase:    core.PointerUp,
+							Type:     core.PointerMouse,
+							Primary:  true,
+							Button:   core.PointerButtonPrimary,
+							Position: core.Point{X: 10, Y: 10},
+						})
+					}
+				case core.PointerUp:
+					upCalls++
+				}
+				return true
+			}),
+		dev.WithSize(100, 100),
+	)
+	defer hPend.Close()
+	hPend.SendPointer(core.PointerEvent{
+		Phase:    core.PointerDown,
+		Type:     core.PointerMouse,
+		Primary:  true,
+		Button:   core.PointerButtonPrimary,
+		Buttons:  core.PointerButtonsPrimary,
+		Position: core.Point{X: 10, Y: 10},
+	})
+	if !reenterSent || downCalls != 1 || upCalls != 1 {
+		t.Fatalf("expected reentrant queued input drained cleanly: reenterSent=%v down=%d up=%d", reenterSent, downCalls, upCalls)
 	}
-	h.SetWindowActive(true)
+	hPend.SetWindowActive(false)
+	cInactive := hPend.Counters()
+	hPend.Settle()
+	if hPend.Counters() != cInactive {
+		t.Fatalf("inactive Settle() spun: before=%+v after=%+v", cInactive, hPend.Counters())
+	}
+	hPend.SetWindowActive(true)
 }
 
 func TestInspectFocusableAndFocusedDoNotPenetrateHost(t *testing.T) {
@@ -142,19 +180,26 @@ func TestHeadlessSettleRejectsNonSettleableContextsAndBoundsSelfExciting(t *test
 	})
 
 	// 2. Inside OnError.
+	onErrRan := 0
 	h.App().OnError(func(error) {
+		onErrRan++
 		assertPanicsSettle("OnError", func() { h.Settle() })
 	})
 	h.Focus(0) // triggers OnError synchronously while idle.
 	h.App().OnError(nil)
+	if onErrRan == 0 {
+		t.Fatal("OnError callback did not run")
+	}
 
 	// 3. Inside Effect / drainPost callback.
 	effTrigger := core.NewState(false)
+	effRan := 0
 	var hEff *dev.Headless
 	hEff = dev.NewHeadless(
 		core.Mount(func(ic *core.InitContext) *effectSettleComp {
 			core.Effect(ic, func(cx *core.Cx) func() {
 				if effTrigger.Get(cx) {
+					effRan++
 					assertPanicsSettle("Effect/drainPost", func() { hEff.Settle() })
 				}
 				return nil
@@ -166,6 +211,9 @@ func TestHeadlessSettleRejectsNonSettleableContextsAndBoundsSelfExciting(t *test
 	defer hEff.Close()
 	effTrigger.Set(true)
 	hEff.Frame()
+	if effRan == 0 {
+		t.Fatal("Effect/drainPost callback did not run")
+	}
 
 	// 4. Inside OnPointer (also verify VerifyIncremental still rejects with pending work).
 	var hPtr *dev.Headless
@@ -252,9 +300,8 @@ func TestHeadlessCloseSnapshotDuplicateIDsAndUnmountReentry(t *testing.T) {
 						return &unmountCloseComp{
 							onUnmount: func() {
 								unmountOrder = append(unmountOrder, "first")
-								// Re-enter Close during drainingUnmounts; snapshot must defer until batch finishes.
-								h.Close()
-								// Record an error on the still-alive shared app during unmount (not yet frozen).
+								// App must still be alive because Close() deferred finalizeClose until batch ends.
+								h.App().RegisterActions(core.NewAction("", core.Read))
 								errsDuringUnmount = h.Errors()
 							},
 						}
@@ -263,6 +310,8 @@ func TestHeadlessCloseSnapshotDuplicateIDsAndUnmountReentry(t *testing.T) {
 						return &unmountCloseComp{
 							onUnmount: func() {
 								unmountOrder = append(unmountOrder, "second")
+								// Re-enter Close in the FIRST executed unmount (LIFO).
+								h.Close()
 							},
 						}
 					}),
@@ -278,23 +327,23 @@ func TestHeadlessCloseSnapshotDuplicateIDsAndUnmountReentry(t *testing.T) {
 	if len(unmountOrder) != 2 || unmountOrder[0] != "second" || unmountOrder[1] != "first" {
 		t.Fatalf("unmountOrder = %v, want [second first]", unmountOrder)
 	}
-	hasDup := func(list []error) bool {
+	hasErrSub := func(list []error, sub string) bool {
 		for _, err := range list {
-			if strings.Contains(err.Error(), `duplicate id "dup"`) {
+			if strings.Contains(err.Error(), sub) {
 				return true
 			}
 		}
 		return false
 	}
-	if !hasDup(errsDuringUnmount) {
-		t.Fatalf("Errors() during unmount missing duplicate id: %v", errsDuringUnmount)
+	if !hasErrSub(errsDuringUnmount, `duplicate id "dup"`) || !hasErrSub(errsDuringUnmount, "action has no name") {
+		t.Fatalf("Errors() during unmount missing live dup/unmount error: %v", errsDuringUnmount)
 	}
-	if !hasDup(h.Errors()) {
-		t.Fatalf("frozen Errors() snapshot after reentrant Close missing duplicate id: %v", h.Errors())
+	if !hasErrSub(h.Errors(), `duplicate id "dup"`) || !hasErrSub(h.Errors(), "action has no name") {
+		t.Fatalf("frozen Errors() snapshot after reentrant Close missing dup/unmount error: %v", h.Errors())
 	}
 	// Closing twice is idempotent.
 	h.Close()
-	if !hasDup(h.Errors()) {
+	if !hasErrSub(h.Errors(), `duplicate id "dup"`) || !hasErrSub(h.Errors(), "action has no name") {
 		t.Fatalf("second Close lost snapshot: %v", h.Errors())
 	}
 }

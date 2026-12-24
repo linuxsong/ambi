@@ -209,6 +209,7 @@ type App struct {
 	flushingSelDepth      int
 	postScheduled         bool
 	draining              bool
+	panicUnwindDepth      int
 	inPostHook            bool
 	postHook              func()
 	postQueue             []func()
@@ -255,6 +256,15 @@ func (a *App) schedulePostIfReady() {
 	}
 }
 
+func (a *App) schedulePostOnUnwind() {
+	if a == nil || !a.hasSchedulablePostWork() {
+		return
+	}
+	a.panicUnwindDepth++
+	defer func() { a.panicUnwindDepth-- }()
+	a.schedulePostIfReady()
+}
+
 func hasPendingSelectors(app *App, sink *notifyPass) bool {
 	if app != nil && (len(app.pendingSel) > 0 || app.flushingSelDepth > 0) {
 		return true
@@ -262,16 +272,12 @@ func hasPendingSelectors(app *App, sink *notifyPass) bool {
 	return sink != nil && (sink.selCount > 0 || len(sink.selectors) > 0)
 }
 
-func (a *App) hasNonErrorPostWork() bool {
-	return a != nil && (len(a.pendingSel) > 0 || len(a.pendingEffects) > 0 || len(a.postQueue) > 0)
-}
-
 func (a *App) hasPendingPostWork() bool {
-	return a != nil && (a.hasNonErrorPostWork() || a.hasPendingOnErrors())
+	return a != nil && (len(a.pendingSel) > 0 || len(a.pendingEffects) > 0 || len(a.postQueue) > 0 || a.hasPendingOnErrors())
 }
 
 func (a *App) hasSchedulablePostWork() bool {
-	return a != nil && (a.hasNonErrorPostWork() || (!a.inOnError && a.hasPendingOnErrors()))
+	return a != nil && (len(a.pendingSel) > 0 || len(a.pendingEffects) > 0 || len(a.postQueue) > 0 || (a.canDispatchOnErrorNow() && a.hasPendingOnErrors()))
 }
 
 func (a *App) hasPendingExternalPostOrDraining() bool {
@@ -417,10 +423,8 @@ func (a *App) withPhase(p framePhase, fn func()) {
 			a.flushAfterBatch()
 			return
 		}
-		// During panic unwinding, skip user Selector and OnError callbacks so the original panic propagates cleanly.
-		if a.hasNonErrorPostWork() {
-			a.schedulePostIfReady()
-		}
+		// Guard against synchronous postHook re-entry overwriting the original panic during stack unwinding.
+		a.schedulePostOnUnwind()
 	}()
 	fn()
 	completed = true
@@ -479,10 +483,8 @@ func (a *App) endBatch(completed bool) {
 		a.flushAfterBatch()
 		return
 	}
-	// During panic unwinding, skip user Selector and OnError callbacks so the original panic propagates cleanly.
-	if a.hasNonErrorPostWork() {
-		a.schedulePostIfReady()
-	}
+	// Guard against synchronous postHook re-entry overwriting the original panic during stack unwinding.
+	a.schedulePostOnUnwind()
 }
 
 // Batch defers reactive selector reconciliations and Effect microtask scheduling
@@ -518,9 +520,7 @@ func (a *App) flushAfterBatch() {
 			a.schedulePostIfReady()
 			return
 		}
-		if a.hasNonErrorPostWork() {
-			a.schedulePostIfReady()
-		}
+		a.schedulePostOnUnwind()
 	}()
 	pass.flushSelectors()
 	completed = true
@@ -556,7 +556,7 @@ func (a *App) post(fn func()) bool {
 }
 
 func (a *App) drainPost() {
-	if a == nil || a.draining {
+	if a == nil || a.draining || a.panicUnwindDepth > 0 {
 		return
 	}
 	a.checkUIThread("drainPost")
@@ -569,8 +569,8 @@ func (a *App) drainPost() {
 		defer func() {
 			a.phase = prevPhase
 			a.draining = false
-			if !completed && a.hasNonErrorPostWork() {
-				a.schedulePostIfReady()
+			if !completed {
+				a.schedulePostOnUnwind()
 			}
 		}()
 		a.drainPostQueue()

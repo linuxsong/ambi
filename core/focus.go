@@ -174,8 +174,8 @@ func (w *Window) settleFocusOnCommit(root *RenderNode) {
 	intent := f.pending
 	f.pending = pendingFocusIntent{}
 
-	newID, newVisible, explicitBlur := w.resolveFocusIntent(tree, intent, startFocus, startVisible)
-	if !explicitBlur && newID == startFocus && startFocus != 0 && !canReceiveFocus(tree, tree.arena.resolve(startFocus)) {
+	newID, newVisible, handled := w.resolveFocusIntent(tree, intent, startFocus, startVisible)
+	if !handled && newID == startFocus && startFocus != 0 && !canReceiveFocus(tree, tree.arena.resolve(startFocus)) {
 		var curBuf [32]NodeID
 		curOrder := collectTabStops(tree, root, curBuf[:0])
 		newID = recoverSequentialNeighbor(f.prevTabOrder, curOrder, startFocus)

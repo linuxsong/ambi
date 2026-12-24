@@ -390,7 +390,10 @@ func (p *notifyPass) finishOnExit(completed bool) {
 		p.flush()
 		return
 	}
-	p.finalize()
+	p.finalizeWithoutSchedule()
+	if p.app != nil {
+		p.app.schedulePostOnUnwind()
+	}
 }
 
 func (p *notifyPass) flush() {

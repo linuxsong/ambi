@@ -63,13 +63,11 @@ func TestCxFocusAPIAndGuards(t *testing.T) {
 	// Verify protected phases reject FocusedNode and FocusVisible.
 	var phaseErrs []string
 	checkedBuild := false
-	var queryCx *Cx
 	refA := NewRef()
 	refB := NewRef()
 	showB := NewState(false)
 	hc := newOracleHeadless(t, corebridge.HeadlessConfig{
 		Root: Func(func(cx *Cx) Element {
-			queryCx = cx
 			if !checkedBuild {
 				checkedBuild = true
 				for _, op := range []struct {
@@ -189,7 +187,6 @@ func TestCxFocusAPIAndGuards(t *testing.T) {
 	if baseCx.FocusedNode() != 0 || baseCx.FocusVisible() {
 		t.Fatalf("after Blur focus=(%d,%v), want (0,false)", baseCx.FocusedNode(), baseCx.FocusVisible())
 	}
-	_ = queryCx
 }
 
 type focusEffectComp struct {
@@ -407,6 +404,9 @@ func TestCrossWindowNodeIDAndRefOwnership(t *testing.T) {
 		t.Fatalf("cross-window NodeID generation collided: w1=%d w2=%d", id1, fbNode.id)
 	}
 	w2.Close()
+	if shared.NodeID() != id1 || shared.ownerTree != w1.win.pipeline.tree {
+		t.Fatalf("w2.Close disturbed w1 Ref: got (%d,%p) want (%d,%p)", shared.NodeID(), shared.ownerTree, id1, w1.win.pipeline.tree)
+	}
 
 	// Closing w1 releases shared Ref so w3 can legally take ownership.
 	w1.Close()
@@ -491,6 +491,40 @@ func TestSameTreeDuplicateRefRollbackAndTakeover(t *testing.T) {
 		hc.Settle()
 		if ref.NodeID() == 0 || ref.NodeID() == firstID {
 			t.Fatalf("takeover failed: first=%d second=%d", firstID, ref.NodeID())
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental = %v", err)
+		}
+	})
+
+	t.Run("rollback_boundary_releases_ref_for_fallback", func(t *testing.T) {
+		t.Parallel()
+		sharedInEB := NewRef()
+		triggerFail := NewState(false)
+		hc := newOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(cx *Cx) Element {
+					if !triggerFail.Get(cx) {
+						return Text("idle")
+					}
+					return Column(
+						Div().Ref(sharedInEB).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).ID("pre-panic"),
+						Fail(errors.New("sibling-boom")),
+					)
+				},
+				func(error, func()) Element {
+					return Div().Ref(sharedInEB).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).ID("fb-takeover")
+				},
+			),
+		})
+		defer hc.Close()
+		triggerFail.Set(true)
+		hc.Settle()
+		if sharedInEB.NodeID() == 0 {
+			t.Fatal("fallback failed to reclaim rolled-back Ref")
+		}
+		if got := findNodeByID(hc.win.pipeline.tree.rootNode(), "fb-takeover"); got == nil || got.id != sharedInEB.NodeID() {
+			t.Fatalf("sharedInEB bound to wrong node: got=%v want fb-takeover", sharedInEB.NodeID())
 		}
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("VerifyIncremental = %v", err)
@@ -702,30 +736,36 @@ func TestADR100FocusRecoveryAndSnapshotRetention(t *testing.T) {
 			t.Fatalf("dead inner Ref stayed bound: (%d,%p)", rInner.NodeID(), rInner.ownerTree)
 		}
 
-		// Test panic snapshot retention: frame panics after snapshot is captured, retry still recovers neighbor.
-		rRetry1, rRetry2 := NewRef(), NewRef()
-		throwOnce := NewState(false)
+		// Test panic snapshot retention with 3 stops [A, B, C]: focus C, hide C reactively in
+		// the panicking frame so retry recovers predecessor B (not curOrder[0] == A).
+		rA, rB, rC := NewRef(), NewRef(), NewRef()
+		hideC := NewState(false)
 		shouldThrow := true
 		hc2 := newOracleHeadless(t, corebridge.HeadlessConfig{
-			Root: Column(
-				Div().Ref(rRetry1).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).ID("rt1"),
-				Div().Ref(rRetry2).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
-					Background: NewComputed(func(rc ReadContext) Color {
-						if throwOnce.Get(rc) && shouldThrow {
-							shouldThrow = false
-							panic("transient-boom")
-						}
-						return RGB(0x222222)
-					}),
-				}).ID("rt2"),
-			),
+			Root: Func(func(cx *Cx) Element {
+				sC := NewStyle().Width(20).Height(20)
+				if hideC.Get(cx) {
+					sC = sC.Hidden(true)
+				}
+				return Column(
+					Div().Ref(rA).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).ID("rtA"),
+					Div().Ref(rB).Focusable(true).Style(NewStyle().Width(20).Height(20).Build()).ID("rtB"),
+					Div().Ref(rC).Focusable(true).Style(sC.Build()).Paint(PaintBindings{
+						Background: NewComputed(func(rc ReadContext) Color {
+							if hideC.Get(rc) && shouldThrow {
+								shouldThrow = false
+								panic("transient-boom")
+							}
+							return RGB(0x222222)
+						}),
+					}).ID("rtC"),
+				)
+			}),
 		})
 		defer hc2.Close()
-		hc2.Focus(uint64(rRetry1.NodeID()))
+		hc2.Focus(uint64(rC.NodeID()))
 		hc2.Settle()
-		rt1 := hc2.win.pipeline.tree.arena.resolve(rRetry1.NodeID())
-		rt1.flags |= flagHidden
-		throwOnce.Set(true)
+		hideC.Set(true)
 		func() {
 			defer func() { _ = recover() }()
 			hc2.Frame()
@@ -734,8 +774,8 @@ func TestADR100FocusRecoveryAndSnapshotRetention(t *testing.T) {
 			t.Fatal("frame panic must retain prevTabOrder snapshot for retry")
 		}
 		hc2.Settle()
-		if hc2.FocusedNode() != uint64(rRetry2.NodeID()) {
-			t.Fatalf("retry after panic failed to recover neighbor: got %d want %d", hc2.FocusedNode(), rRetry2.NodeID())
+		if hc2.FocusedNode() != uint64(rB.NodeID()) {
+			t.Fatalf("retry after panic recovered %d, want predecessor B (%d) instead of A (%d)", hc2.FocusedNode(), rB.NodeID(), rA.NodeID())
 		}
 	})
 
@@ -753,6 +793,14 @@ func TestADR100FocusRecoveryAndSnapshotRetention(t *testing.T) {
 		})
 		defer hc.Close()
 		hc.Focus(uint64(refs[0].NodeID()))
+		// Frame 1 runs Phase 1/2 snapshot? Trigger a Phase 2 style dirty with focus set so snapshot grows > 256 before settle releases it.
+		hc.Frame()
+		target := hc.win.pipeline.tree.arena.resolve(refs[0].NodeID())
+		hc.win.pipeline.tree.markDirty(target, dirtyStyle)
+		hc.win.ensurePreFrameFocusSnapshot(hc.win.pipeline.tree)
+		if cap(hc.win.focus.prevTabOrder) <= maxPrevTabOrderRetain {
+			t.Fatalf("expected prevTabOrder cap > %d before settle, got %d", maxPrevTabOrderRetain, cap(hc.win.focus.prevTabOrder))
+		}
 		hc.Settle()
 		if hc.win.focus.prevTabOrder != nil {
 			t.Fatal("expected prevTabOrder released when cap > 256")
@@ -775,7 +823,9 @@ func TestFocusRingGeometryAndThemeLinkage(t *testing.T) {
 		Width:  200,
 		Height: 100,
 		Root: Div().Style(NewStyle().Width(100).Height(60).Build()).Children(
-			Div().Ref(ref).Focusable(true).Style(NewStyle().Width(50).Height(30).Radius(6).RadiusTopRight(0).Opacity(0.8).OverflowHidden().Build()).ID("ring-target"),
+			Div().Ref(ref).Focusable(true).Style(NewStyle().Width(50).Height(30).Radius(6).RadiusTopRight(0).Opacity(0.8).OverflowHidden().Build()).ID("ring-target").Children(
+				Div().Style(NewStyle().Width(10).Height(10).Background(RGB(0x00AA44)).Build()),
+			),
 		),
 	})
 	defer hc.Close()
@@ -787,8 +837,8 @@ func TestFocusRingGeometryAndThemeLinkage(t *testing.T) {
 	}
 
 	sc := hc.win.pipeline.render.presentedScene()
-	if len(sc.Quads) == 0 {
-		t.Fatal("expected focus ring quad in presented scene")
+	if len(sc.Quads) < 2 {
+		t.Fatalf("expected child quad + focus ring quad in presented scene, got %d", len(sc.Quads))
 	}
 	ring := sc.Quads[len(sc.Quads)-1]
 	wantRadii := [4]float32{8, 0, 8, 8}
@@ -798,6 +848,10 @@ func TestFocusRingGeometryAndThemeLinkage(t *testing.T) {
 	if ring.BorderWidth != focusRingWidth {
 		t.Fatalf("focus ring border width = %v, want %v", ring.BorderWidth, focusRingWidth)
 	}
+	wantBorder := toSceneColor(th.Focus.Resolve(th))
+	if ring.BorderColor != wantBorder {
+		t.Fatalf("focus ring border color = %+v, want %+v", ring.BorderColor, wantBorder)
+	}
 	target := hc.win.pipeline.tree.arena.resolve(ref.NodeID())
 	wantInk := target.inkBounds
 	if wantInk.Width < target.bounds.Width+2*focusRingWidth {
@@ -806,18 +860,23 @@ func TestFocusRingGeometryAndThemeLinkage(t *testing.T) {
 	if target.sub&subHasFocus == 0 || hc.win.pipeline.tree.rootNode().below&subHasFocus == 0 {
 		t.Fatalf("subHasFocus missing: target.sub=%#x root.below=%#x", target.sub, hc.win.pipeline.tree.rootNode().below)
 	}
-	// Focus ring must be emitted after PopClip (restoring outer clip) and before CmdLayerEnd.
-	lastQuadIdx, lastLayerEndIdx := -1, -1
+	// Focus ring must be emitted after PopClip (restoring the outer clip) and before CmdLayerEnd.
+	clipCmdCount, popClipIdx, lastQuadIdx, lastLayerEndIdx := 0, -1, -1, -1
 	for i, cmd := range sc.Cmds {
-		if cmd.Kind == scene.CmdQuads {
+		switch cmd.Kind {
+		case scene.CmdClip:
+			clipCmdCount++
+			if clipCmdCount == 2 {
+				popClipIdx = i
+			}
+		case scene.CmdQuads:
 			lastQuadIdx = i
-		}
-		if cmd.Kind == scene.CmdLayerEnd {
+		case scene.CmdLayerEnd:
 			lastLayerEndIdx = i
 		}
 	}
-	if lastQuadIdx < 0 || lastLayerEndIdx < 0 || lastQuadIdx > lastLayerEndIdx {
-		t.Fatalf("expected focus ring CmdQuads before CmdLayerEnd, cmds=%+v", sc.Cmds)
+	if popClipIdx < 0 || lastQuadIdx <= popClipIdx || lastLayerEndIdx <= lastQuadIdx {
+		t.Fatalf("expected focus ring CmdQuads after PopClip (idx=%d) and before CmdLayerEnd (idx=%d), got quad=%d cmds=%+v", popClipIdx, lastLayerEndIdx, lastQuadIdx, sc.Cmds)
 	}
 
 	// Setting Theme.Focus alpha to 0 propagates via inhTheme (dirtyPaint|dirtySummary) and hides ring.
@@ -829,7 +888,7 @@ func TestFocusRingGeometryAndThemeLinkage(t *testing.T) {
 		t.Fatalf("VerifyIncremental after transparent Focus theme = %v", err)
 	}
 	sc2 := hc.win.pipeline.render.presentedScene()
-	if len(sc2.Quads) != 0 {
-		t.Fatalf("expected no focus ring quad when Theme.Focus alpha=0, got %d", len(sc2.Quads))
+	if len(sc2.Quads) != 1 {
+		t.Fatalf("expected only child quad when Theme.Focus alpha=0, got %d", len(sc2.Quads))
 	}
 }

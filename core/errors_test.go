@@ -91,52 +91,59 @@ func TestAppOnErrorDispatchTimingAndStderr(t *testing.T) {
 		}
 	})
 
-	// Panic unwinding in withPhase, endBatch, and drainPost must not schedule pendingOnErrors.
-	t.Run("panic_unwind_does_not_schedule_pending_on_errors", func(t *testing.T) {
+	// Panic unwinding in withPhase, endBatch, and drainPost may wake the async host via postHook,
+	// but R0-DE-1 panicUnwindDepth must block synchronous drainPost re-entry from consuming pendingOnErrors
+	// or overwriting the original panic.
+	t.Run("panic_unwind_blocks_drain_for_pending_on_errors", func(t *testing.T) {
 		t.Parallel()
 		app := NewApp()
 		defer app.closeApp()
-		hookCalls := 0
-		app.postHook = func() { hookCalls++ }
-		app.OnError(func(error) {})
+		handlerCalls := 0
+		app.postHook = func() { app.drainPost() }
+		app.OnError(func(error) {
+			handlerCalls++
+			panic("override")
+		})
 
+		var p any
 		func() {
-			defer func() { _ = recover() }()
+			defer func() { p = recover() }()
 			app.Batch(func() {
 				app.recordAppError(errors.New("pending-batch"))
 				panic("batch-panic")
 			})
 		}()
-		if hookCalls != 0 {
-			t.Fatalf("endBatch panic unwind invoked postHook %d times for pendingOnErrors", hookCalls)
+		if p != "batch-panic" || handlerCalls != 0 || app.panicUnwindDepth != 0 {
+			t.Fatalf("endBatch unwind: panic=%v handlerCalls=%d depth=%d", p, handlerCalls, app.panicUnwindDepth)
 		}
 
-		hookCalls = 0
 		app.pendingOnErrors = nil
+		app.postScheduled = false
 		func() {
-			defer func() { _ = recover() }()
+			defer func() { p = recover() }()
 			app.withPhase(phaseBuild, func() {
 				app.recordAppError(errors.New("pending-phase"))
 				panic("phase-panic")
 			})
 		}()
-		if hookCalls != 0 {
-			t.Fatalf("withPhase panic unwind invoked postHook %d times for pendingOnErrors", hookCalls)
+		if p != "phase-panic" || handlerCalls != 0 || app.panicUnwindDepth != 0 {
+			t.Fatalf("withPhase unwind: panic=%v handlerCalls=%d depth=%d", p, handlerCalls, app.panicUnwindDepth)
 		}
 
 		app.pendingOnErrors = nil
+		app.postScheduled = false
+		app.postHook = nil
 		app.post(func() {
 			app.recordAppError(errors.New("pending-drain"))
 			panic("drain-panic")
 		})
-		// Reset after app.post because posting while idle schedules the drain itself.
-		hookCalls = 0
+		app.postHook = func() { app.drainPost() }
 		func() {
-			defer func() { _ = recover() }()
+			defer func() { p = recover() }()
 			app.drainPost()
 		}()
-		if hookCalls != 0 {
-			t.Fatalf("drainPost panic unwind invoked postHook %d times for pendingOnErrors", hookCalls)
+		if p != "drain-panic" || handlerCalls != 0 || app.panicUnwindDepth != 0 {
+			t.Fatalf("drainPost unwind: panic=%v handlerCalls=%d depth=%d", p, handlerCalls, app.panicUnwindDepth)
 		}
 	})
 
@@ -315,5 +322,311 @@ func TestHeadlessLedgerIsolationAndWindowClose(t *testing.T) {
 	// Snapshot survives after close.
 	if !strings.Contains(w1.Errors()[len(w1.Errors())-1].Error(), "1 diagnostic error(s) dropped") {
 		t.Fatal("w1 closed snapshot lost dropped summary error")
+	}
+
+	// Headless OnError(nil) suppresses stderr flush; reportWindowError guards VerifyReadOnly & ErrInvalidInput.
+	buf.Reset()
+	w2.app.OnError(func(error) {})
+	w2.app.Batch(func() {
+		w2.app.recordAppError(errors.New("headless-nil-suppressed"))
+		w2.app.OnError(nil)
+	})
+	if buf.Len() != 0 {
+		t.Fatalf("headless OnError(nil) leaked to stderr: %q", buf.String())
+	}
+
+	winCalls := 0
+	w2.app.OnError(func(error) { winCalls++ })
+	w2.app.withPhase(phaseVerifyReadOnly, func() {
+		w2.win.reportWindowError(errors.New("win-vo-err"))
+	})
+	w2.win.reportWindowError(fmt.Errorf("bad win arg: %w", ErrInvalidInput))
+	if winCalls != 0 {
+		t.Fatalf("reportWindowError leaked VerifyReadOnly/ErrInvalidInput to OnError: %d", winCalls)
+	}
+
+	// Overflow App ledger beyond 256 and verify closeApp clears all error state.
+	for i := range maxErrorLedgerCap + 1 {
+		app.recordAppError(fmt.Errorf("app-flood-%d", i))
+	}
+	if app.errLedger.dropped == 0 {
+		t.Fatalf("expected app.errLedger.dropped > 0, got %d", app.errLedger.dropped)
+	}
+	app.closeApp()
+	if len(app.errLedger.entries) != 0 || app.errLedger.dropped != 0 || app.onError != nil || len(app.pendingOnErrors) != 0 || app.pendingOnErrorDropped != 0 {
+		t.Fatal("closeApp did not clear app error state")
+	}
+}
+
+func TestOnErrorReentrantPopAndPhaseDrainingAndUnwindGuard(t *testing.T) {
+	t.Parallel()
+
+	// R0-P0-1: calling App.OnError(nil) inside OnError never panics or prints "ambi: <nil>".
+	t.Run("reentrant_set_nil_no_nil_stderr_or_panic", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		var buf bytes.Buffer
+		app.stderrOut = &buf
+		calls := 0
+		app.OnError(func(err error) {
+			calls++
+			if calls == 1 {
+				app.OnError(nil)
+			}
+		})
+		app.Batch(func() {
+			app.recordAppError(errors.New("first-err"))
+			app.recordAppError(errors.New("second-err"))
+		})
+		if calls != 1 {
+			t.Fatalf("calls = %d, want 1", calls)
+		}
+		if strings.Contains(buf.String(), "<nil>") {
+			t.Fatalf("OnError(nil) printed <nil> to stderr: %q", buf.String())
+		}
+		if !strings.Contains(buf.String(), "second-err") {
+			t.Fatalf("OnError(nil) dropped unconsumed second-err: %q", buf.String())
+		}
+		if app.hasPendingOnErrors() {
+			t.Fatal("pendingOnErrors not cleared after OnError(nil)")
+		}
+	})
+
+	// R0-P0-1: calling Close() inside OnError stops draining remaining queue cleanly without panic.
+	t.Run("reentrant_close_breaks_drain_loop", func(t *testing.T) {
+		t.Parallel()
+		hc := newOracleHeadless(t, corebridge.HeadlessConfig{Root: Text("x")})
+		calls := 0
+		hc.app.OnError(func(error) {
+			calls++
+			hc.Close()
+		})
+		hc.app.Batch(func() {
+			hc.app.recordAppError(errors.New("e1"))
+			hc.app.recordAppError(errors.New("e2"))
+		})
+		if calls != 1 {
+			t.Fatalf("calls = %d, want 1 (break after closeApp)", calls)
+		}
+	})
+
+	// Entering a non-idle state mid-drain hits the !canContinueOnErrorDrain() break without dropping remaining items.
+	t.Run("reentrant_non_idle_breaks_drain_loop", func(t *testing.T) {
+		t.Parallel()
+		hc := newOracleHeadless(t, corebridge.HeadlessConfig{Root: Text("ni")})
+		defer hc.Close()
+		var seen []string
+		hc.app.OnError(func(err error) {
+			seen = append(seen, err.Error())
+			if len(seen) == 1 {
+				hc.win.pipeline.producingFrame = true
+			}
+		})
+		hc.app.Batch(func() {
+			hc.app.recordAppError(errors.New("e1"))
+			hc.app.recordAppError(errors.New("e2"))
+		})
+		if len(seen) != 1 || len(hc.app.pendingOnErrors) != 1 || hc.app.pendingOnErrors[0].Error() != "e2" {
+			t.Fatalf("mid-drain break mismatch: seen=%v pending=%v", seen, hc.app.pendingOnErrors)
+		}
+		hc.win.pipeline.producingFrame = false
+		hc.app.flushPendingOnErrors()
+		if len(seen) != 2 || seen[1] != "e2" {
+			t.Fatalf("remaining error after break not drained: seen=%v", seen)
+		}
+	})
+
+	// R0-P1-1: reporting inside withPhase(phaseDraining) never wedges postScheduled=true.
+	t.Run("phase_draining_does_not_wedge_post_scheduled", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		app.postHook = func() { app.drainPost() }
+		var seen []string
+		app.OnError(func(err error) { seen = append(seen, err.Error()) })
+		app.withPhase(phaseDraining, func() {
+			app.recordAppError(errors.New("during-draining"))
+			if app.postScheduled {
+				t.Error("postScheduled became true during phaseDraining for OnError-only queue")
+			}
+		})
+		if len(seen) != 1 || seen[0] != "during-draining" || app.postScheduled {
+			t.Fatalf("after phaseDraining seen=%v postScheduled=%v", seen, app.postScheduled)
+		}
+		ran := false
+		app.post(func() { ran = true })
+		if !ran {
+			t.Fatal("subsequent app.post failed to run after phaseDraining error")
+		}
+	})
+
+	// R0-DE-1: synchronous postHook calling drainPost during panic unwind never overwrites the original panic.
+	t.Run("panic_unwind_guard_blocks_sync_posthook_reentry", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		app.postHook = func() { app.drainPost() }
+		postRan := 0
+		errRan := 0
+		app.OnError(func(error) {
+			errRan++
+			panic("handler-override")
+		})
+		var gotPanic any
+		func() {
+			defer func() { gotPanic = recover() }()
+			app.Batch(func() {
+				app.post(func() { postRan++ })
+				app.recordAppError(errors.New("deferred-err"))
+				panic("original")
+			})
+		}()
+		if gotPanic != "original" {
+			t.Fatalf("panic = %v, want original", gotPanic)
+		}
+		if postRan != 0 || errRan != 0 {
+			t.Fatalf("drainPost reentered during unwind: postRan=%d errRan=%d", postRan, errRan)
+		}
+		if app.panicUnwindDepth != 0 {
+			t.Fatalf("panicUnwindDepth leaked: %d", app.panicUnwindDepth)
+		}
+
+		// Clear panicking OnError handler and verify queued work drains normally afterwards.
+		app.OnError(func(error) { errRan++ })
+		app.drainPost()
+		if postRan != 1 || errRan != 1 {
+			t.Fatalf("explicit drainPost after unwind got postRan=%d errRan=%d, want 1,1", postRan, errRan)
+		}
+
+		// notifyPass.finishOnExit(false) panic unwind also preserves the original panic.
+		var pass notifyPass
+		pass.app = app
+		effRan := 0
+		eff := &effectNode{
+			scope:     &componentSlot{},
+			state:     computedDirty,
+			activated: true,
+			queued:    true,
+			fn: func(*Cx) func() {
+				effRan++
+				return nil
+			},
+		}
+		pass.effects = []*effectNode{eff}
+		var selPanic any
+		func() {
+			defer func() { selPanic = recover() }()
+			completed := false
+			defer func() { pass.finishOnExit(completed) }()
+			panic("sel-original")
+		}()
+		if selPanic != "sel-original" {
+			t.Fatalf("finishOnExit panic = %v, want sel-original", selPanic)
+		}
+		if effRan != 0 || app.panicUnwindDepth != 0 {
+			t.Fatalf("finishOnExit unwind ran effect early or leaked depth: effRan=%d depth=%d", effRan, app.panicUnwindDepth)
+		}
+		app.drainPost()
+		if effRan != 1 {
+			t.Fatalf("effect after finishOnExit unwind did not drain: effRan=%d", effRan)
+		}
+	})
+
+	// producingFrame=true with batchDepth=0 defers OnError until frame finishes.
+	t.Run("producing_frame_defers_on_error", func(t *testing.T) {
+		t.Parallel()
+		hc := newOracleHeadless(t, corebridge.HeadlessConfig{Root: Text("pf")})
+		defer hc.Close()
+		var got []string
+		hc.app.OnError(func(err error) { got = append(got, err.Error()) })
+		hc.win.pipeline.producingFrame = true
+		hc.app.recordAppError(errors.New("during-producing"))
+		if len(got) != 0 {
+			t.Fatalf("OnError fired while producingFrame=true: %v", got)
+		}
+		hc.win.pipeline.producingFrame = false
+		hc.app.flushPendingOnErrors()
+		if len(got) != 1 || got[0] != "during-producing" {
+			t.Fatalf("after producingFrame=false got = %v", got)
+		}
+	})
+
+	// Inactive window with REAL queued pending input must not spin Settle(), and drains when reactivated.
+	t.Run("inactive_window_with_real_pending_input_does_not_spin_settle", func(t *testing.T) {
+		t.Parallel()
+		moveCalls := 0
+		hc := newOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Div().Style(NewStyle().Width(80).Height(40).Build()).
+				OnPointer(func(_ *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerMove {
+						moveCalls++
+					}
+					return true
+				}),
+		})
+		defer hc.Close()
+		hc.win.input.queue.events = append(hc.win.input.queue.events, PointerEvent{
+			Phase:    PointerMove,
+			Type:     PointerMouse,
+			Primary:  true,
+			Position: Point{X: 10, Y: 10},
+		})
+		hc.win.active = false
+		if hc.hasPendingSettleWork() {
+			t.Fatal("hasPendingSettleWork must ignore undrainable pending input while inactive")
+		}
+		before := hc.Counters()
+		hc.Settle()
+		if hc.Counters() != before || moveCalls != 0 {
+			t.Fatalf("inactive Settle spun or drained: before=%+v after=%+v moveCalls=%d", before, hc.Counters(), moveCalls)
+		}
+		hc.win.active = true
+		hc.Settle()
+		if moveCalls != 1 {
+			t.Fatalf("reactivated Settle did not drain queued pending input: moveCalls=%d", moveCalls)
+		}
+	})
+}
+
+func TestHeadlessCloseRebuildsDirtyIDsAndSettleRejectsExtDraining(t *testing.T) {
+	t.Parallel()
+
+	// Dirty idIndex with duplicate IDs must rebuild during Close and remain in frozen Errors().
+	hcDup := newOracleHeadless(t, corebridge.HeadlessConfig{
+		Root: Column(
+			Div().ID("dup-close").Style(NewStyle().Width(10).Height(10).Build()),
+			Div().ID("dup-close").Style(NewStyle().Width(10).Height(10).Build()),
+		),
+	})
+	hcDup.win.pipeline.tree.ids.dirty = true
+	hcDup.win.pipeline.tree.ids.duplicateErrors = nil
+	hcDup.Close()
+	foundDup := false
+	for _, err := range hcDup.Errors() {
+		if strings.Contains(err.Error(), `duplicate id "dup-close"`) {
+			foundDup = true
+		}
+	}
+	if !foundDup {
+		t.Fatalf("Close did not rebuild dirty idIndex duplicateErrors: %v", hcDup.Errors())
+	}
+
+	// Settle() called inside AppBridge.Post (drainExternalPosts) fails fast with lifecyclePhaseError.
+	hcExt := newOracleHeadless(t, corebridge.HeadlessConfig{Root: Text("ext")})
+	defer hcExt.Close()
+	ran := false
+	var gotPanic any
+	corebridge.AppBridge(hcExt.app).Post(func() {
+		ran = true
+		defer func() { gotPanic = recover() }()
+		hcExt.Settle()
+	})
+	hcExt.app.drainExternalPosts()
+	if !ran {
+		t.Fatal("external post callback did not execute")
+	}
+	if _, ok := gotPanic.(lifecyclePhaseError); !ok {
+		t.Fatalf("Settle during extDraining panic = %T (%v), want lifecyclePhaseError", gotPanic, gotPanic)
 	}
 }

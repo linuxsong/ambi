@@ -177,39 +177,29 @@ func (a *App) flushPendingOnErrors() {
 	if !a.canDispatchOnErrorNow() || !a.hasPendingOnErrors() {
 		return
 	}
-	head := 0
-	completed := false
 	a.inOnError = true
 	defer func() {
 		a.inOnError = false
-		if head > 0 {
-			rem := copy(a.pendingOnErrors, a.pendingOnErrors[head:])
-			clear(a.pendingOnErrors[rem:])
-			a.pendingOnErrors = a.pendingOnErrors[:rem]
-		}
-		if !completed {
-			return
-		}
 	}()
 	drained := 0
-	for drained < maxOnErrorDrainPerTurn && head < len(a.pendingOnErrors) {
+	for drained < maxOnErrorDrainPerTurn && len(a.pendingOnErrors) > 0 {
 		if !a.canContinueOnErrorDrain() {
 			break
 		}
-		err := a.pendingOnErrors[head]
-		a.pendingOnErrors[head] = nil
-		head++
+		err := a.pendingOnErrors[0]
+		copy(a.pendingOnErrors, a.pendingOnErrors[1:])
+		a.pendingOnErrors[len(a.pendingOnErrors)-1] = nil
+		a.pendingOnErrors = a.pendingOnErrors[:len(a.pendingOnErrors)-1]
 		drained++
 		fn := a.onError
 		fn(err)
 	}
-	rem := len(a.pendingOnErrors) - head
+	rem := len(a.pendingOnErrors)
 	budgetHit := drained >= maxOnErrorDrainPerTurn || a.pendingOnErrorDropped > 0
 	if budgetHit && (rem > 0 || a.pendingOnErrorDropped > 0) && a.canContinueOnErrorDrain() {
 		totalDropped := rem + a.pendingOnErrorDropped
 		clear(a.pendingOnErrors)
 		a.pendingOnErrors = a.pendingOnErrors[:0]
-		head = 0
 		a.pendingOnErrorDropped = 0
 		termErr := fmt.Errorf("core: OnError queue/budget (%d) exceeded; %d error(s) dropped", maxOnErrorDrainPerTurn, totalDropped)
 		a.errLedger.record(termErr)
@@ -217,5 +207,4 @@ func (a *App) flushPendingOnErrors() {
 			_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", termErr)
 		}
 	}
-	completed = true
 }

@@ -153,22 +153,27 @@ func TestNodeArenaGenerationLimitAndVerifyIsolation(t *testing.T) {
 		nextProdGenFrom(&counter)
 	}()
 
-	// Verification arena must never advance globalNodeGen and must tag gens with nodeGenVerifyBit.
-	before := globalNodeGen.Load()
+	// Verification arena must never advance the production counter and must tag gens with nodeGenVerifyBit.
+	var prodCounter atomic.Uint64
 	verifyArena := nodeArena{isVerifyArena: true}
+	if gen := verifyArena.nextGenFrom(&prodCounter); gen != (1 | nodeGenVerifyBit) {
+		t.Fatalf("nextGenFrom verify gen = %#x, want %#x", gen, 1|nodeGenVerifyBit)
+	}
+	verifyArena.localGen = nodeGenMaxProd
+	if gen := verifyArena.nextGenFrom(&prodCounter); gen != (1 | nodeGenVerifyBit) {
+		t.Fatalf("wrapped verify gen = %#x, want %#x", gen, 1|nodeGenVerifyBit)
+	}
+	if prodCounter.Load() != 0 {
+		t.Fatalf("verify arena incremented prodCounter to %d", prodCounter.Load())
+	}
 	n := verifyArena.alloc()
 	if nodeGeneration(n.id)&nodeGenVerifyBit == 0 {
 		t.Fatalf("verify node generation %#x missing nodeGenVerifyBit", nodeGeneration(n.id))
 	}
-	verifyArena.localGen = nodeGenMaxProd
 	verifyArena.markDead(n)
 	verifyArena.drainPendingFree(nil)
-	if verifyArena.gens[nodeSlotIndex(n.id)] != (1 | nodeGenVerifyBit) {
-		t.Fatalf("wrapped verify generation = %#x, want %#x", verifyArena.gens[nodeSlotIndex(n.id)], 1|nodeGenVerifyBit)
-	}
-	if after := globalNodeGen.Load(); after != before {
-		// In parallel tests globalNodeGen may advance from other tests, so assert verify node itself carries verify bit.
-		_ = after
+	if verifyArena.gens[nodeSlotIndex(n.id)]&nodeGenVerifyBit == 0 {
+		t.Fatalf("recycled verify generation %#x missing nodeGenVerifyBit", verifyArena.gens[nodeSlotIndex(n.id)])
 	}
 	// Verify zero-skip on initial localGen=0.
 	verifyArena2 := nodeArena{isVerifyArena: true}

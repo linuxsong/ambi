@@ -41,7 +41,7 @@ type nodeArena struct {
 	isVerifyArena bool
 }
 
-func (a *nodeArena) nextGen() uint64 {
+func (a *nodeArena) nextGenFrom(prodCounter *atomic.Uint64) uint64 {
 	if a.isVerifyArena {
 		a.localGen++
 		if a.localGen == 0 || a.localGen >= nodeGenVerifyBit {
@@ -49,7 +49,11 @@ func (a *nodeArena) nextGen() uint64 {
 		}
 		return a.localGen | nodeGenVerifyBit
 	}
-	return nextProdGenFrom(&globalNodeGen)
+	return nextProdGenFrom(prodCounter)
+}
+
+func (a *nodeArena) nextGen() uint64 {
+	return a.nextGenFrom(&globalNodeGen)
 }
 
 func (a *nodeArena) alloc() *RenderNode {

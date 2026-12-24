@@ -547,8 +547,8 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 		if app != nil && app.canFlushNow() && app.hasPendingPostWork() {
 			if committed && r == nil {
 				app.flushAfterBatch()
-			} else if app.hasNonErrorPostWork() {
-				app.schedulePostIfReady()
+			} else {
+				app.schedulePostOnUnwind()
 			}
 		}
 		if r != nil {

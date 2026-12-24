@@ -379,6 +379,8 @@ func TestWebMenuTrackingGatesAndSettlement(t *testing.T) {
 	defer ctrl2.close()
 	host1.controller, host1.applied.Focus = ctrl1.obj(), false
 	host2.controller, host2.applied.Focus = ctrl2.obj(), false
+	host1.placement = webPlacement{visible: true, interactive: true}
+	host2.placement = webPlacement{visible: true, interactive: true}
 	wA.hwnd = fg
 	wA.focused = false
 	wA.webActivation(true) // queued while wA.webFocused == host1
@@ -614,7 +616,7 @@ func TestWebFocusOutSurvivesTerminatedReloadAndDropsIfRefocused(t *testing.T) {
 	host.session.bumpEpoch() // simulates same-turn Terminated -> Reload
 	p.runPosted()
 	if !rec.saw(platform.WebViewEventFocusOut, func(ev platform.WebViewEvent) bool { return ev.Delta == 0 }) {
-		t.Fatalf("FocusOut was dropped after logicalGen bump: %s", rec.dump())
+		t.Fatalf("FocusOut was dropped after epoch bump: %s", rec.dump())
 	}
 
 	// 2. If the same host regains focus before the queued FocusOut runs, drop the stale FocusOut.

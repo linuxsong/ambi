@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -459,7 +460,7 @@ func TestWin32WebViewMarkTerminatedGenerationAndReloadGuard(t *testing.T) {
 		}
 	})
 
-	t.Run("failed-reload-or-navigate-preserves-logicalGen-for-pending-termination", func(t *testing.T) {
+	t.Run("failed-reload-or-navigate-preserves-pendingTerm-across-rollback", func(t *testing.T) {
 		const hrFail = uintptr(0x80004005)
 		var vtable [64]uintptr
 		failCB := windows.NewCallback(func(uintptr) uintptr { return hrFail })
@@ -848,25 +849,44 @@ type fakeWebEventSource struct {
 	onClose     func()
 	onNavigate  func() uint32
 	onRelease   func()
+	onGetCore   func() comObject
 	trace       *[]string
 	label       string
 	nextToken   int64
 	activeToken map[int64]comObject
 }
 
-func newFakeWebEventSource(label string, trace *[]string) *fakeWebEventSource {
-	s := &fakeWebEventSource{
-		label:       label,
-		trace:       trace,
-		nextToken:   1,
-		activeToken: make(map[int64]comObject),
-	}
-	s.vt[unknownAddRef] = windows.NewCallback(func(this uintptr) uintptr {
+var fakeWebEventAddMethods = []int{
+	webAddNavigationStarting,
+	webAddFrameNavigationStarting,
+	webAddNavigationCompleted,
+	webAddContentLoading,
+	webAddSourceChanged,
+	webAddDocumentTitleChanged,
+	webAddMessageReceived,
+	webAddNewWindowRequested,
+	webAddScriptDialog,
+	webAddProcessFailed,
+	webAddMoveFocus,
+	webAddGotFocus,
+	webAddLostFocus,
+	webAddAcceleratorKey,
+}
+
+var sharedFakeWebEventVtable = sync.OnceValue(func() [56]uintptr {
+	var vt [56]uintptr
+	vt[unknownQueryInterface] = windows.NewCallback(func(_, _, out uintptr) uintptr {
+		if out != 0 {
+			*(*uintptr)(addrPointer(out)) = 0
+		}
+		return hrNoInterface
+	})
+	vt[unknownAddRef] = windows.NewCallback(func(this uintptr) uintptr {
 		f := (*fakeWebEventSource)(addrPointer(this))
 		f.addRefs++
 		return uintptr(f.addRefs)
 	})
-	s.vt[unknownRelease] = windows.NewCallback(func(this uintptr) uintptr {
+	vt[unknownRelease] = windows.NewCallback(func(this uintptr) uintptr {
 		f := (*fakeWebEventSource)(addrPointer(this))
 		f.releases++
 		if f.trace != nil {
@@ -877,7 +897,7 @@ func newFakeWebEventSource(label string, trace *[]string) *fakeWebEventSource {
 		}
 		return 0
 	})
-	s.vt[webCloseController] = windows.NewCallback(func(this uintptr) uintptr {
+	vt[webCloseController] = windows.NewCallback(func(this uintptr) uintptr {
 		f := (*fakeWebEventSource)(addrPointer(this))
 		f.closes++
 		if f.trace != nil {
@@ -888,32 +908,25 @@ func newFakeWebEventSource(label string, trace *[]string) *fakeWebEventSource {
 		}
 		return 0
 	})
-	s.vt[webNavigate] = windows.NewCallback(func(this, _ uintptr) uintptr {
+	vt[webGetCore] = windows.NewCallback(func(this, out uintptr) uintptr {
+		f := (*fakeWebEventSource)(addrPointer(this))
+		if f.onGetCore != nil {
+			*(*comObject)(addrPointer(out)) = f.onGetCore()
+			return 0
+		}
+		*(*comObject)(addrPointer(out)) = 0
+		return 0x80004002
+	})
+	vt[webNavigate] = windows.NewCallback(func(this, _ uintptr) uintptr {
 		f := (*fakeWebEventSource)(addrPointer(this))
 		if f.onNavigate != nil {
 			return uintptr(f.onNavigate())
 		}
 		return 0
 	})
-	addMethods := []int{
-		webAddNavigationStarting,
-		webAddFrameNavigationStarting,
-		webAddNavigationCompleted,
-		webAddContentLoading,
-		webAddSourceChanged,
-		webAddDocumentTitleChanged,
-		webAddMessageReceived,
-		webAddNewWindowRequested,
-		webAddScriptDialog,
-		webAddProcessFailed,
-		webAddMoveFocus,
-		webAddGotFocus,
-		webAddLostFocus,
-		webAddAcceleratorKey,
-	}
-	for _, m := range addMethods {
+	for _, m := range fakeWebEventAddMethods {
 		addM := m
-		s.vt[addM] = windows.NewCallback(func(this, handlerPtr, tokenOut uintptr) uintptr {
+		vt[addM] = windows.NewCallback(func(this, handlerPtr, tokenOut uintptr) uintptr {
 			f := (*fakeWebEventSource)(addrPointer(this))
 			handler := comObject(handlerPtr)
 			handler.call(unknownAddRef)
@@ -933,7 +946,7 @@ func newFakeWebEventSource(label string, trace *[]string) *fakeWebEventSource {
 			return 0
 		})
 		remM := addM + 1
-		s.vt[remM] = windows.NewCallback(func(this, token uintptr) uintptr {
+		vt[remM] = windows.NewCallback(func(this, token uintptr) uintptr {
 			f := (*fakeWebEventSource)(addrPointer(this))
 			f.removed = append(f.removed, remM)
 			if f.trace != nil {
@@ -949,6 +962,17 @@ func newFakeWebEventSource(label string, trace *[]string) *fakeWebEventSource {
 			return 0
 		})
 	}
+	return vt
+})
+
+func newFakeWebEventSource(label string, trace *[]string) *fakeWebEventSource {
+	s := &fakeWebEventSource{
+		vt:          sharedFakeWebEventVtable(),
+		label:       label,
+		trace:       trace,
+		nextToken:   1,
+		activeToken: make(map[int64]comObject),
+	}
 	s.pinner.Pin(&s.vt[0])
 	s.pinner.Pin(s)
 	s.vtable = uintptr(unsafe.Pointer(&s.vt[0]))
@@ -957,6 +981,62 @@ func newFakeWebEventSource(label string, trace *[]string) *fakeWebEventSource {
 
 func (s *fakeWebEventSource) obj() comObject { return comObject(uintptr(unsafe.Pointer(s))) }
 func (s *fakeWebEventSource) close()         { s.pinner.Unpin() }
+
+type fakeWebArgs struct {
+	vtable   uintptr
+	vt       [12]uintptr
+	pinner   runtime.Pinner
+	u32      [12]uint32
+	u64      [12]uint64
+	isU64    [12]bool
+	isPtr    [12]bool
+	isAction [12]bool
+	calls    []int
+	onCall   func(method int)
+	handles  int
+}
+
+var sharedFakeWebArgsVtable = sync.OnceValue(func() [12]uintptr {
+	var vt [12]uintptr
+	for i := range vt {
+		method := i
+		vt[method] = windows.NewCallback(func(this, out uintptr) uintptr {
+			f := (*fakeWebArgs)(addrPointer(this))
+			f.calls = append(f.calls, method)
+			if f.onCall != nil {
+				f.onCall(method)
+			}
+			if f.isAction[method] {
+				f.handles++
+				return 0
+			}
+			if out == 0 {
+				return 0
+			}
+			switch {
+			case f.isU64[method]:
+				*(*uint64)(addrPointer(out)) = f.u64[method]
+			case f.isPtr[method]:
+				*(*uintptr)(addrPointer(out)) = 0
+			default:
+				*(*uint32)(addrPointer(out)) = f.u32[method]
+			}
+			return 0
+		})
+	}
+	return vt
+})
+
+func newFakeWebArgs() *fakeWebArgs {
+	a := &fakeWebArgs{vt: sharedFakeWebArgsVtable()}
+	a.pinner.Pin(&a.vt[0])
+	a.pinner.Pin(a)
+	a.vtable = uintptr(unsafe.Pointer(&a.vt[0]))
+	return a
+}
+
+func (a *fakeWebArgs) obj() comObject { return comObject(uintptr(unsafe.Pointer(a))) }
+func (a *fakeWebArgs) close()         { a.pinner.Unpin() }
 
 func TestWin32WebViewDeferredTerminationNoSpin(t *testing.T) {
 	p := &plat{windows: make(map[uintptr]*window)}
@@ -1037,12 +1117,23 @@ func TestWin32WebViewBindAndTwoPhaseUnbind(t *testing.T) {
 		}
 	}
 
+	// Keep independent observing references so sibling remove_* callbacks can
+	// safely inspect slots and invoke disconnected handlers without native UAF.
+	observed := append(slices.Clone(core.handlers), ctrl.handlers...)
+	for _, handler := range observed {
+		handler.call(unknownAddRef)
+	}
+	defer func() {
+		for _, handler := range observed {
+			handler.release()
+		}
+	}()
+
 	// During two-phase unbind, every sibling handler slot must already be cleared
 	// before any remove_* runs, and invoking them must have zero effect.
 	var invokedDuringRemove bool
 	checkSilenced := func() {
-		all := append(slices.Clone(core.handlers), ctrl.handlers...)
-		for _, handler := range all {
+		for _, handler := range observed {
 			slot := (*comHandler)(addrPointer(uintptr(handler))).slot
 			if comHandlerPool.get(slot) != nil {
 				invokedDuringRemove = true
@@ -1068,8 +1159,8 @@ func TestWin32WebViewBindAndTwoPhaseUnbind(t *testing.T) {
 	trace = nil
 	host.disposeNativeResources()
 	if invokedDuringRemove || host.fullSnapshot || host.events != nil || host.core != 0 || host.controller != 0 {
-		t.Fatalf("disposeNativeResources invariant failed: fullSnap=%v events=%v core=%#x ctrl=%#x",
-			host.fullSnapshot, host.events, host.core, host.controller)
+		t.Fatalf("disposeNativeResources invariant failed: invoked=%v fullSnap=%v events=%v core=%#x ctrl=%#x",
+			invokedDuringRemove, host.fullSnapshot, host.events, host.core, host.controller)
 	}
 	if len(core.removed) != 10 || len(ctrl.removed) != 4 {
 		t.Fatalf("removed counts mismatch: core=%d ctrl=%d", len(core.removed), len(ctrl.removed))
@@ -1168,4 +1259,196 @@ func TestWin32WebViewRecoveryCommitOrderAndRollbackGuard(t *testing.T) {
 		t.Fatalf("rollbackRecovery(false) overwrote newer generation: session=%+v nav=%+v",
 			host.session, host.navigation)
 	}
+
+	// 3. End-to-end host.navigate() failure hits rollbackRecovery repostID != 0
+	// and reposts the deferred termination work exactly once.
+	h.hostEvents = nil
+	p.queue = nil
+	host.session = webSession{phase: webPhaseReady, epoch: 30}
+	host.navigation = webNavigation{source: "https://example.com/live"}
+	host.markTerminated(false)
+	core.onNavigate = func() uint32 {
+		// Run queued termination work while Recovering to arm termDeferred without spinning.
+		drainWin32Posted(p)
+		if !host.session.termDeferred || len(p.queue) != 0 {
+			t.Errorf("expected termDeferred armed with empty queue, session=%+v queue=%d", host.session, len(p.queue))
+		}
+		return 0x80004005
+	}
+	if err := host.navigate("https://example.com/retry"); err == nil {
+		t.Fatal("expected deferred navigate failure")
+	}
+	if len(p.queue) != 1 || host.session.termDeferred {
+		t.Fatalf("rollbackRecovery did not repost once: queue=%d session=%+v", len(p.queue), host.session)
+	}
+	drainWin32Posted(p)
+	if len(h.hostEvents) != 1 || h.hostEvents[0].ev.Kind != platform.WebViewEventTerminated || host.session.pendingTerm != 0 {
+		t.Fatalf("reposted termination unexpected: events=%+v session=%+v", h.hostEvents, host.session)
+	}
+
+	// 4. Terminated(pendingTerm==0) -> BrowserLost schedules cleanup-only post without double Terminated.
+	h.hostEvents = nil
+	host.core = core.obj()
+	host.markTerminated(true)
+	drainWin32Posted(p)
+	if len(h.hostEvents) != 0 || host.core != 0 || !host.session.isBrowserLost() {
+		t.Fatalf("BrowserLost cleanup-only post failed: events=%+v core=%#x session=%+v",
+			h.hostEvents, host.core, host.session)
+	}
+
+	// 5. Stale postTerminationWork(termID) must not dispose a newer BrowserLost generation.
+	newCore := newFakeWebEventSource("newCore", nil)
+	defer newCore.close()
+	host.core = core.obj()
+	host.session = webSession{phase: webPhaseReady, epoch: 50}
+	host.captures = map[*webCapture]struct{}{{done: func(platform.HostImage) {
+		host.session = webSession{phase: webPhaseBrowserLost, epoch: 60, pendingTerm: 60}
+		host.core = newCore.obj()
+	}}: {}}
+	host.markTerminated(false)
+	drainWin32Posted(p)
+	if host.core != newCore.obj() || len(h.hostEvents) != 0 {
+		t.Fatalf("stale postTerminationWork touched newer generation: core=%#x events=%+v", host.core, h.hostEvents)
+	}
+	host.core = 0
+}
+
+func TestWin32WebViewEventReentrancyGuards(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	core := newFakeWebEventSource("rgCore", nil)
+	defer core.close()
+	ctrl := newFakeWebEventSource("rgCtrl", nil)
+	defer ctrl.close()
+
+	newHost := func() (*plat, *webHost, *webEventGroup, *win32LifecycleSpyHandler) {
+		p := &plat{windows: make(map[uintptr]*window)}
+		spy := &win32LifecycleSpyHandler{}
+		w := &window{p: p, h: spy, webHosts: make(map[string]*webHost)}
+		group := &webEventGroup{}
+		host := &webHost{
+			w:          w,
+			spec:       platform.HostSpec{Kind: platform.HostWebView, ID: "wv"},
+			core:       core.obj(),
+			controller: ctrl.obj(),
+			events:     group,
+			placement:  webPlacement{visible: true, interactive: true},
+			session:    webSession{phase: webPhaseReady, epoch: 1},
+		}
+		w.webHosts["wv"] = host
+		return p, host, group, spy
+	}
+
+	// processFailed drops when group retires during webProcessFailedKind.
+	t.Run("processFailed", func(t *testing.T) {
+		p, host, group, spy := newHost()
+		args := newFakeWebArgs()
+		defer args.close()
+		args.u32[webProcessFailedKind] = 1
+		args.onCall = func(m int) {
+			if m == webProcessFailedKind {
+				host.dispose()
+			}
+		}
+		host.processFailed(group, 0, args.obj())
+		if !host.session.isDisposed() || len(p.queue) != 0 || len(spy.hostEvents) != 0 {
+			t.Fatalf("processFailed bypassed reentrancy guard: session=%+v queue=%d", host.session, len(p.queue))
+		}
+	})
+
+	// navigationStarting cancels and skips map writes when terminated during webGetNavigationRedirected.
+	t.Run("navigationStarting", func(t *testing.T) {
+		_, host, group, _ := newHost()
+		args := newFakeWebArgs()
+		defer args.close()
+		args.isPtr[webGetNavigationURI] = true
+		args.isU64[webGetStartingNavigationID] = true
+		args.isAction[webCancelNavigation] = true
+		args.onCall = func(m int) {
+			if m == webGetNavigationRedirected {
+				host.markTerminated(false)
+			}
+		}
+		host.navigationStarting(group, args.obj(), true)
+		if len(host.navigations) != 0 || slices.Contains(args.calls, webGetStartingNavigationID) {
+			t.Fatalf("navigationStarting bypassed guard: navs=%v calls=%v", host.navigations, args.calls)
+		}
+	})
+
+	// contentLoading skips settle when retired during webGetContentNavigationID.
+	t.Run("contentLoading", func(t *testing.T) {
+		_, host, group, _ := newHost()
+		host.navigation = webNavigation{id: 9, pending: "https://example.com/keep"}
+		args := newFakeWebArgs()
+		defer args.close()
+		args.isU64[webGetContentNavigationID] = true
+		args.u64[webGetContentNavigationID] = 9
+		args.onCall = func(m int) {
+			if m == webGetContentNavigationID {
+				host.dispose()
+			}
+		}
+		host.contentLoading(group, args.obj())
+		if host.navigation.pending != "https://example.com/keep" {
+			t.Fatalf("contentLoading bypassed guard: nav=%+v", host.navigation)
+		}
+	})
+
+	// navigationCompleted skips delete/postEvent when retired during webGetCompletedNavigationID.
+	t.Run("navigationCompleted", func(t *testing.T) {
+		_, host, group, _ := newHost()
+		host.navigations = map[uint64]webNavigationRequest{7: {address: "https://example.com/a"}}
+		args := newFakeWebArgs()
+		defer args.close()
+		args.isU64[webGetCompletedNavigationID] = true
+		args.u64[webGetCompletedNavigationID] = 7
+		args.onCall = func(m int) {
+			if m == webGetCompletedNavigationID {
+				host.markTerminated(false)
+			}
+		}
+		host.navigationCompleted(group, args.obj())
+		if _, kept := host.navigations[7]; !kept {
+			t.Fatalf("navigationCompleted bypassed guard: navs=%v", host.navigations)
+		}
+	})
+
+	// moveFocusRequested skips webHandleMoveFocus when retired during webGetMoveFocusReason.
+	t.Run("moveFocusRequested", func(t *testing.T) {
+		p, host, group, _ := newHost()
+		args := newFakeWebArgs()
+		defer args.close()
+		args.u32[webGetMoveFocusReason] = 1
+		args.isAction[webHandleMoveFocus] = true
+		args.onCall = func(m int) {
+			if m == webGetMoveFocusReason {
+				host.dispose()
+			}
+		}
+		host.moveFocusRequested(group, args.obj())
+		if args.handles != 0 || len(p.queue) != 0 {
+			t.Fatalf("moveFocusRequested bypassed guard: handles=%d queue=%d", args.handles, len(p.queue))
+		}
+	})
+
+	// webAccelerator returns before handling when retired during webGetKeyLParam.
+	t.Run("webAccelerator", func(t *testing.T) {
+		p, host, group, _ := newHost()
+		args := newFakeWebArgs()
+		defer args.close()
+		args.u32[webGetKeyKind] = 0
+		args.u32[webGetVirtualKey] = vkTab
+		args.u32[webGetKeyLParam] = 0
+		args.isAction[webHandleKey] = true
+		args.onCall = func(m int) {
+			if m == webGetKeyLParam {
+				host.dispose()
+			}
+		}
+		host.webAccelerator(group, args.obj())
+		if args.handles != 0 || len(p.queue) != 0 {
+			t.Fatalf("webAccelerator bypassed guard: handles=%d queue=%d", args.handles, len(p.queue))
+		}
+	})
 }

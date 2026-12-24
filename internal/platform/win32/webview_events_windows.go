@@ -136,9 +136,9 @@ func (h *webHost) emitNewWindow(uri string) {
 	h.postEvent(platform.WebViewEvent{Kind: platform.WebViewEventNewWindow, URL: uri})
 }
 
-func (h *webHost) processFailed(env, args comObject) {
+func (h *webHost) processFailed(group *webEventGroup, env, args comObject) {
 	kind, ok := webUint(args, webProcessFailedKind)
-	if !ok {
+	if !ok || !h.isGroupDelivering(group, webEventLifecycle) {
 		return
 	}
 	switch kind {
@@ -254,7 +254,8 @@ func (h *webHost) postTerminationWork(termID uint64) {
 			h.w.layoutWebHosts(h.w.webSpecs)
 		}
 		h.settleDetachedRequests(req, cmds, errWebTerminated, true, true)
-		if h.live() && h.session.isBrowserLost() && h.hasNativeResources() {
+		if h.live() && h.session.inspectPendingTerm(termID) == termReady &&
+			h.session.isBrowserLost() && h.hasNativeResources() {
 			disposed, _ := h.disposeNativeResources()
 			h.settleDetachedRequests(disposed, nil, errWebTerminated, true, true)
 		}
@@ -346,10 +347,10 @@ func (h *webHost) restart(command platform.WebViewCommand) error {
 		}
 		command.Kind, command.URL = platform.WebViewCmdNavigate, url
 	}
-	cmds := h.detachQueuedCommands()
 	if !h.session.beginRestart() {
 		return errWebTerminated
 	}
+	cmds := h.detachQueuedCommands()
 	h.commands = []platform.WebViewCommand{command}
 	req, startEpoch := h.disposeNativeResources()
 	h.settleDetachedRequests(req, cmds, errWebTerminated, true, false)

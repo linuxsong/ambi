@@ -376,8 +376,8 @@ func (h *webHost) fail(startEpoch uint64, err error) {
 	}
 	h.createErr = err
 	commands := h.detachQueuedCommands()
-	req, failEpoch := h.disposeNativeResources()
 	h.createLoadPending = !slices.ContainsFunc(commands, webCommandLoadsPage)
+	req, failEpoch := h.disposeNativeResources()
 	h.settleDetachedRequests(req, commands, err, true, false)
 	if !h.live() || !h.session.matches(failEpoch) {
 		return
@@ -446,7 +446,9 @@ func (h *webHost) disposeNativeResources() (detachedWebRequests, uint64) {
 	h.placement = webPlacement{}
 	h.applied = platform.HostSpec{}
 
-	h.w.clearWebMenuRequest(h)
+	if h.w != nil {
+		h.w.clearWebMenuRequest(h)
+	}
 	unbindWebEvents(group)
 	req := h.detachWebRequests()
 	if h.w != nil {

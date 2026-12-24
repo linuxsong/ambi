@@ -74,7 +74,7 @@ func (w *window) clearWebMenuRequest(host *webHost) {
 func (h *webHost) installWebInputEvents(startEpoch uint64) error {
 	events := []webEventBinding{
 		{webAddMoveFocus, webAddMoveFocus + 1, iidWebMoveFocus, "MoveFocusRequested", webEventActiveOnly,
-			func(_ *webEventGroup, args comObject) { h.moveFocusRequested(args) }, nil},
+			h.moveFocusRequested, nil},
 		{webAddGotFocus, webAddGotFocus + 1, iidWebFocusChanged, "GotFocus", webEventFallbackOnInactive,
 			func(*webEventGroup, comObject) { h.gotWebFocus() },
 			func(comObject) { h.returnMenuFocusToOwner() }},
@@ -338,7 +338,7 @@ func (h *webHost) clearWebFocus(delta int) {
 }
 
 // postFocusOut settles a completed WebView focus loss on the owning host even
-// if a same-turn Terminated -> Reload advances logicalGen before delivery.
+// if a same-turn Terminated -> Reload advances epoch before delivery.
 func (h *webHost) postFocusOut(delta int) {
 	h.w.p.Post(func() {
 		if h.live() && h.w.webFocused != h {
@@ -356,12 +356,15 @@ func (h *webHost) returnWebFocus(delta int) {
 	}
 }
 
-func (h *webHost) moveFocusRequested(args comObject) {
+func (h *webHost) moveFocusRequested(group *webEventGroup, args comObject) {
 	reason, ok := webUint(args, webGetMoveFocusReason)
-	if !ok || reason != 1 && reason != 2 {
+	if !ok || !h.isGroupDelivering(group, webEventActiveOnly) || reason != 1 && reason != 2 {
 		return
 	}
 	args.call(webHandleMoveFocus, 1)
+	if !h.isGroupDelivering(group, webEventActiveOnly) {
+		return
+	}
 	delta := 1
 	if reason == 2 {
 		delta = -1
@@ -416,7 +419,7 @@ func (h *webHost) webAccelerator(group *webEventGroup, args comObject) {
 	vk, ok := webUint(args, webGetVirtualKey)
 	kind, kindOK := webUint(args, webGetKeyKind)
 	lparam, paramOK := webUint(args, webGetKeyLParam)
-	if !ok || !kindOK || !paramOK || !h.placement.interactive {
+	if !ok || !kindOK || !paramOK || !h.isGroupDelivering(group, webEventActiveOnly) || !h.placement.interactive {
 		return
 	}
 	down := kind == 0 || kind == 2

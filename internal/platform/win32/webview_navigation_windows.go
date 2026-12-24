@@ -122,7 +122,7 @@ func (h *webHost) installWebEvents(startEpoch uint64) error {
 		{webAddNavigationCompleted, webAddNavigationCompleted + 1, iidWebNavigationCompleted, "NavigationCompleted", webEventActiveOnly,
 			h.navigationCompleted, nil},
 		{webAddContentLoading, webAddContentLoading + 1, iidWebContentLoading, "ContentLoading", webEventActiveOnly,
-			func(_ *webEventGroup, args comObject) { h.contentLoading(args) }, nil},
+			h.contentLoading, nil},
 		{webAddSourceChanged, webAddSourceChanged + 1, iidWebSourceChanged, "SourceChanged", webEventActiveOnly,
 			func(group *webEventGroup, _ comObject) {
 				if source, ok := webString(h.core, webGetSource); ok && h.isGroupDelivering(group, webEventActiveOnly) {
@@ -149,7 +149,7 @@ func (h *webHost) installWebEvents(startEpoch uint64) error {
 				}
 			}},
 		{webAddProcessFailed, webAddProcessFailed + 1, iidWebProcessFailed, "ProcessFailed", webEventLifecycle,
-			func(_ *webEventGroup, args comObject) { h.processFailed(env, args) }, nil},
+			func(group *webEventGroup, args comObject) { h.processFailed(group, env, args) }, nil},
 	}
 	return h.bindWebEvents(startEpoch, h.core, events)
 }
@@ -271,8 +271,17 @@ func (h *webHost) navigationStarting(group *webEventGroup, args comObject, mainF
 
 	var redirected int32
 	args.call(webGetNavigationRedirected, uintptr(unsafe.Pointer(&redirected)))
+	if !h.isGroupDelivering(group, webEventNavigation) {
+		args.call(webCancelNavigation, 1)
+		return
+	}
 	var id uint64
-	if hr := args.call(webGetStartingNavigationID, uintptr(unsafe.Pointer(&id))); !failed(hr) {
+	hr := args.call(webGetStartingNavigationID, uintptr(unsafe.Pointer(&id)))
+	if !h.isGroupDelivering(group, webEventNavigation) {
+		args.call(webCancelNavigation, 1)
+		return
+	}
+	if !failed(hr) {
 		if h.navigations == nil {
 			h.navigations = make(map[uint64]webNavigationRequest)
 		}
@@ -301,9 +310,10 @@ func (h *webHost) allowNavigation(address string) bool {
 	return platform.DefaultWebNavigation(address)
 }
 
-func (h *webHost) contentLoading(args comObject) {
+func (h *webHost) contentLoading(group *webEventGroup, args comObject) {
 	var id uint64
-	if hr := args.call(webGetContentNavigationID, uintptr(unsafe.Pointer(&id))); !failed(hr) {
+	hr := args.call(webGetContentNavigationID, uintptr(unsafe.Pointer(&id)))
+	if !failed(hr) && h.isGroupDelivering(group, webEventActiveOnly) {
 		h.navigation.settled(id)
 	}
 }
@@ -311,6 +321,9 @@ func (h *webHost) contentLoading(args comObject) {
 func (h *webHost) navigationCompleted(group *webEventGroup, args comObject) {
 	var id uint64
 	args.call(webGetCompletedNavigationID, uintptr(unsafe.Pointer(&id)))
+	if !h.isGroupDelivering(group, webEventActiveOnly) {
+		return
+	}
 	request := h.navigations[id]
 	delete(h.navigations, id)
 	h.navigation.settled(id)
@@ -321,11 +334,17 @@ func (h *webHost) navigationCompleted(group *webEventGroup, args comObject) {
 	event := platform.WebViewEvent{Kind: platform.WebViewEventLoad, URL: request.address}
 	var success, status int32
 	hr := args.call(webGetNavigationSuccess, uintptr(unsafe.Pointer(&success)))
+	if !h.isGroupDelivering(group, webEventActiveOnly) {
+		return
+	}
 	switch {
 	case failed(hr):
 		event.Err = hresultError("NavigationCompleted::get_IsSuccess", hr)
 	case success == 0:
 		args.call(webGetNavigationErrorStatus, uintptr(unsafe.Pointer(&status)))
+		if !h.isGroupDelivering(group, webEventActiveOnly) {
+			return
+		}
 		event.Err = fmt.Errorf("win32: WebView2 navigation failed (WebErrorStatus %d)", status)
 	case request.address == "":
 		event.URL, _ = webString(h.core, webGetSource)
@@ -490,7 +509,7 @@ func (h *webHost) recoverOrCall(navURL string, call func() error) error {
 				if repostID != 0 && h.live() {
 					h.postTerminationWork(repostID)
 				}
-			} else if h.live() && h.session.isTerminated() {
+			} else if h.live() && h.session.isTerminated() && h.session.matches(recoverEpoch+1) {
 				h.navigation = prevNav
 				h.navigation.awaiting = nil
 				h.recoverEvents = nil

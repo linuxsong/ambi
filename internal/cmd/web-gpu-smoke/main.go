@@ -1,0 +1,335 @@
+//go:build js && wasm
+
+// Command web-gpu-smoke exercises internal/gpu/browser end to end inside a
+// browser Module Worker with OffscreenCanvas across all 6 main pipelines plus
+// atlasCopy, ReadbackQueue wakeup/polling, steady-state 1 flush/frame surface
+// rendering, validation error scope checking, and clean teardown.
+//
+// It intentionally does not import syscall/js; coordination with the host
+// Worker uses fixed CanvasID=1 and stdout markers.
+package main
+
+import (
+	"context"
+	"fmt"
+	"image"
+	"image/color"
+	"os"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/gpu"
+	"github.com/linuxsong/ambi/internal/gpu/browser"
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/scene"
+)
+
+const (
+	smokeCanvasID = 1
+	smokeWidth    = 256
+	smokeHeight   = 256
+)
+
+type smokeRaster struct {
+	small *image.Alpha
+	big   *image.Alpha
+}
+
+func newSmokeRaster() *smokeRaster {
+	small := image.NewAlpha(image.Rect(0, 0, 48, 48))
+	for i := range small.Pix {
+		small.Pix[i] = 255
+	}
+	big := image.NewAlpha(image.Rect(0, 0, 1024, 1024))
+	for i := range big.Pix {
+		big.Pix[i] = 255
+	}
+	return &smokeRaster{small: small, big: big}
+}
+
+func (r *smokeRaster) RasterizeGlyph(k scene.GlyphKey) (*image.Alpha, int, int, bool) {
+	if k.Face == 2 {
+		return r.big, 0, -1024, true
+	}
+	return r.small, 0, -48, true
+}
+
+func solidRGBAImage(w, h int, c color.RGBA) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	return img
+}
+
+func buildSixPipelineScene(raster *smokeRaster, greenImg *image.RGBA) *scene.Scene {
+	var sc scene.Scene
+	sc.Reset(smokeWidth, smokeHeight, scene.Color{R: 0, G: 0, B: 0, A: 1})
+
+	// 1. Quad (solid red)
+	sc.AddQuad(scene.Quad{
+		Bounds: scene.Rect{X: 10, Y: 10, W: 48, H: 48},
+		Fill:   scene.Color{R: 1, G: 0, B: 0, A: 1},
+	})
+	// 2. Shadow (blurred white box)
+	sc.AddShadow(scene.Shadow{
+		Bounds: scene.Rect{X: 80, Y: 20, W: 40, H: 40},
+		Blur:   12,
+		Color:  scene.Color{R: 1, G: 1, B: 1, A: 1},
+	})
+	// 3. Image (solid green)
+	sc.AddImage(scene.Image{
+		Bounds:  scene.Rect{X: 140, Y: 10, W: 48, H: 48},
+		Src:     greenImg,
+		Key:     101,
+		Opacity: 1,
+	})
+	// 4. GradMask (solid blue)
+	sc.AddGradMask(scene.GradMask{
+		X:       10,
+		Y:       80,
+		Src:     raster.small,
+		Key:     202,
+		Opacity: 1,
+		C0:      scene.Color{R: 0, G: 0, B: 1, A: 1},
+		C1:      scene.Color{R: 0, G: 0, B: 1, A: 1},
+	})
+	// 5. Glyph (solid yellow)
+	sc.AddGlyph(scene.Glyph{
+		Key:   scene.GlyphKey{Face: 1, Glyph: 1, Size: 48},
+		X:     80,
+		Y:     128,
+		Color: scene.Color{R: 1, G: 1, B: 0, A: 1},
+	})
+	// 6. Layer (solid magenta quad inside compositing layer)
+	sc.PushLayer(scene.Layer{
+		Bounds:  scene.Rect{X: 140, Y: 80, W: 48, H: 48},
+		Opacity: 1,
+		Scale:   1,
+	})
+	sc.AddQuad(scene.Quad{
+		Bounds: scene.Rect{X: 140, Y: 80, W: 48, H: 48},
+		Fill:   scene.Color{R: 1, G: 0, B: 1, A: 1},
+	})
+	sc.PopLayer()
+	return &sc
+}
+
+func buildBigGlyphScene(glyphIDs ...uint32) *scene.Scene {
+	var sc scene.Scene
+	sc.Reset(smokeWidth, smokeHeight, scene.Color{R: 0, G: 0, B: 0, A: 1})
+	for _, id := range glyphIDs {
+		sc.AddGlyph(scene.Glyph{
+			Key:   scene.GlyphKey{Face: 2, Glyph: id, Size: 1024},
+			X:     0,
+			Y:     1024,
+			Color: scene.Color{R: 1, G: 1, B: 1, A: 1},
+		})
+	}
+	return &sc
+}
+
+func nearColor(got, want color.RGBA, tol int) bool {
+	diff := func(a, b uint8) int {
+		d := int(a) - int(b)
+		if d < 0 {
+			return -d
+		}
+		return d
+	}
+	return diff(got.R, want.R) <= tol &&
+		diff(got.G, want.G) <= tol &&
+		diff(got.B, want.B) <= tol &&
+		diff(got.A, want.A) <= tol
+}
+
+func waitReadback(ctx context.Context, gpuCtx *gpu.Context, done *bool) error {
+	wakeup := gpuCtx.ReadbackWakeup()
+	if wakeup == nil {
+		return fmt.Errorf("ReadbackWakeup returned nil")
+	}
+	for !*done {
+		if gpuCtx.PollReadbacks() > 0 && *done {
+			return nil
+		}
+		select {
+		case <-wakeup:
+		case <-ctx.Done():
+			return fmt.Errorf("timed out waiting for readback: %w", ctx.Err())
+		}
+	}
+	return nil
+}
+
+func run() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	dev, err := browser.Open(ctx)
+	if err != nil {
+		return fmt.Errorf("browser.Open: %w", err)
+	}
+	fmt.Printf("SMOKE_STEP open epoch=%d inflight=%d sync=%v\n", dev.Epoch(), dev.MaxInFlight(), dev.SupportsSyncMapRead())
+
+	if err := dev.PushErrorScope("validation"); err != nil {
+		dev.Close()
+		return fmt.Errorf("PushErrorScope: %w", err)
+	}
+
+	gpuCtx, err := gpu.NewContext(dev)
+	if err != nil {
+		dev.Close()
+		return fmt.Errorf("gpu.NewContext: %w", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			gpuCtx.Close()
+		}
+	}()
+
+	raster := newSmokeRaster()
+	greenImg := solidRGBAImage(8, 8, color.RGBA{R: 0, G: 255, B: 0, A: 255})
+	sixScene := buildSixPipelineScene(raster, greenImg)
+
+	// Confirm synchronous RenderImage fast-fails cleanly without touching encoder.
+	flushesBefore := dev.FlushCount()
+	if _, err := gpuCtx.RenderImage(sixScene, raster); err == nil {
+		return fmt.Errorf("expected RenderImage fast failure on browser backend")
+	}
+	if dev.FlushCount() != flushesBefore {
+		return fmt.Errorf("RenderImage flushed %d -> %d despite !SupportsSyncMapRead", flushesBefore, dev.FlushCount())
+	}
+
+	// Read back the 6-pipeline scene via ReadbackQueue + Context.ReadbackWakeup.
+	q, err := gpuCtx.NewReadbackQueue(gpu.ReadbackOptions{Capacity: 2})
+	if err != nil {
+		return fmt.Errorf("NewReadbackQueue: %w", err)
+	}
+	var rb1 gpu.ReadbackResult
+	rb1Done := false
+	if _, err := q.Enqueue(sixScene, raster, 1, func(res gpu.ReadbackResult) {
+		rb1 = res
+		rb1Done = true
+	}); err != nil {
+		return fmt.Errorf("Enqueue sixScene: %w", err)
+	}
+	if err := waitReadback(ctx, gpuCtx, &rb1Done); err != nil {
+		return fmt.Errorf("waitReadback sixScene: %w", err)
+	}
+	if rb1.Outcome != gpu.ReadbackCompleted || rb1.Image == nil {
+		return fmt.Errorf("sixScene readback failed: outcome=%s err=%v", rb1.Outcome, rb1.Err)
+	}
+
+	checks := []struct {
+		name string
+		x, y int
+		want color.RGBA
+	}{
+		{"quad", 34, 34, color.RGBA{R: 255, G: 0, B: 0, A: 255}},
+		{"image", 164, 34, color.RGBA{R: 0, G: 255, B: 0, A: 255}},
+		{"gradMask", 34, 104, color.RGBA{R: 0, G: 0, B: 255, A: 255}},
+		{"glyph", 104, 104, color.RGBA{R: 255, G: 255, B: 0, A: 255}},
+		{"layer", 164, 104, color.RGBA{R: 255, G: 0, B: 255, A: 255}},
+		{"bg", 230, 230, color.RGBA{R: 0, G: 0, B: 0, A: 255}},
+	}
+	for _, tc := range checks {
+		got := rb1.Image.RGBAAt(tc.x, tc.y)
+		if !nearColor(got, tc.want, 2) {
+			return fmt.Errorf("pixel %s (%d,%d) = %+v, want %+v (+/-2)", tc.name, tc.x, tc.y, got, tc.want)
+		}
+	}
+	shadowPx := rb1.Image.RGBAAt(100, 40)
+	if shadowPx.R < 100 || shadowPx.G < 100 || shadowPx.B < 100 || shadowPx.A < 253 {
+		return fmt.Errorf("pixel shadow (100,40) = %+v, want bright grey/white", shadowPx)
+	}
+	fmt.Println("SMOKE_STEP readback_6_pipelines PASS")
+
+	// Fill 4096x4096 atlas with 9 x 1024x1024 glyphs (3x3 of 1025 cells), then
+	// draw 1 old + 1 new glyph to force AtlasEvictions >= 1 via atlasCopy.
+	fillScene := buildBigGlyphScene(1, 2, 3, 4, 5, 6, 7, 8, 9)
+	evictScene := buildBigGlyphScene(1, 10)
+	var rb2, rb3 gpu.ReadbackResult
+	rb2Done, rb3Done := false, false
+	if _, err := q.Enqueue(fillScene, raster, 2, func(res gpu.ReadbackResult) {
+		rb2 = res
+		rb2Done = true
+	}); err != nil {
+		return fmt.Errorf("Enqueue fillScene: %w", err)
+	}
+	if err := waitReadback(ctx, gpuCtx, &rb2Done); err != nil {
+		return fmt.Errorf("waitReadback fillScene: %w", err)
+	}
+	if rb2.Outcome != gpu.ReadbackCompleted {
+		return fmt.Errorf("fillScene outcome=%s err=%v", rb2.Outcome, rb2.Err)
+	}
+	if _, err := q.Enqueue(evictScene, raster, 3, func(res gpu.ReadbackResult) {
+		rb3 = res
+		rb3Done = true
+	}); err != nil {
+		return fmt.Errorf("Enqueue evictScene: %w", err)
+	}
+	if err := waitReadback(ctx, gpuCtx, &rb3Done); err != nil {
+		return fmt.Errorf("waitReadback evictScene: %w", err)
+	}
+	if rb3.Outcome != gpu.ReadbackCompleted {
+		return fmt.Errorf("evictScene outcome=%s err=%v", rb3.Outcome, rb3.Err)
+	}
+	evictions := gpuCtx.Stats().AtlasEvictions
+	if evictions < 1 {
+		return fmt.Errorf("AtlasEvictions = %d, want >= 1", evictions)
+	}
+	fmt.Printf("SMOKE_STEP atlas_copy evictions=%d PASS\n", evictions)
+	q.Close()
+
+	// Steady-state Surface.Render loop must issue strictly 1 flush/frame.
+	surf, err := gpuCtx.NewSurface(platform.SurfaceTarget{Kind: platform.SurfaceCanvas, CanvasID: smokeCanvasID})
+	if err != nil {
+		return fmt.Errorf("NewSurface: %w", err)
+	}
+	if err := surf.Configure(smokeWidth, smokeHeight); err != nil {
+		return fmt.Errorf("surf.Configure: %w", err)
+	}
+	for range 3 {
+		if err := surf.Render(sixScene, raster); err != nil {
+			return fmt.Errorf("warmup surf.Render: %w", err)
+		}
+	}
+	const steadyFrames = 6
+	startFlushes := dev.FlushCount()
+	for range steadyFrames {
+		if err := surf.Render(sixScene, raster); err != nil {
+			return fmt.Errorf("steady surf.Render: %w", err)
+		}
+	}
+	deltaFlushes := dev.FlushCount() - startFlushes
+	if deltaFlushes != steadyFrames {
+		return fmt.Errorf("steady-state flushes = %d for %d frames, want 1/frame", deltaFlushes, steadyFrames)
+	}
+	fmt.Printf("SMOKE_STEP steady_surface frames=%d flushes=%d PASS\n", steadyFrames, deltaFlushes)
+
+	if err := dev.PopErrorScope(ctx); err != nil {
+		return fmt.Errorf("PopErrorScope validation error: %w", err)
+	}
+	if err := dev.Fault(); err != nil {
+		return fmt.Errorf("device fault: %w", err)
+	}
+	fmt.Println("SMOKE_STEP validation_scope errors=0 PASS")
+
+	surf.Close()
+	gpuCtx.Close()
+	closed = true
+	if live := dev.LiveJSFuncs(); live != 0 {
+		return fmt.Errorf("LiveJSFuncs after Close = %d, want 0", live)
+	}
+	fmt.Println("SMOKE_OK live_js_funcs=0")
+	return nil
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Printf("SMOKE_FAIL %v\n", err)
+		os.Exit(1)
+	}
+}

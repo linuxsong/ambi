@@ -18,9 +18,25 @@ const workerURL = pathToFileURL(workerPath).href;
 const hostSource = fs.readFileSync(hostPath, "utf8");
 const workerSource = fs.readFileSync(workerPath, "utf8");
 
+const STATIC_IMPORT_RE = /^\s*import(?:\s+[\s\S]*?\s+from\s*|\s*)["']/m;
+const STATIC_EXPORT_FROM_RE = /^\s*export(?:\s+[\s\S]*?\s+from\s*|\s*\*\s*from\s*)["']/m;
+
 function verifyNoStaticImports(name, src) {
-  assert.equal(/^\s*import\s+[^"']*from\s+/m.test(src), false, `${name} must not have static imports`);
-  assert.equal(/^\s*import\s+["']/m.test(src), false, `${name} must not have bare static imports`);
+  assert.equal(STATIC_IMPORT_RE.test(src), false, `${name} must not have static imports`);
+  assert.equal(STATIC_EXPORT_FROM_RE.test(src), false, `${name} must not have static re-exports`);
+}
+
+function testVerifyNoStaticImportsSelfCheck() {
+  for (const bad of [
+    `import x from "./a.mjs";`,
+    `import"./a.mjs";`,
+    `import'./a.mjs';`,
+    `export { x } from"./a.mjs";`,
+    `export*from"./a.mjs";`,
+  ]) {
+    assert.throws(() => verifyNoStaticImports("bad.mjs", bad), `${bad} should be rejected`);
+  }
+  verifyNoStaticImports("ok.mjs", `const x = await import("./a.mjs");\nexport function f() { return x; }\n`);
 }
 
 function makeFakeTarget() {
@@ -232,6 +248,7 @@ async function testHostModule(mod) {
   assert.ok(getMql("(resolution: 2dppx)").listenerCount("change") === 1);
 
   // Focus, blur, visibility, appearance, pagehide(persisted/unload), pageshow(persisted).
+  const markEvents = posted.length;
   winTarget.emit("focus");
   winTarget.emit("blur");
   doc.visibilityState = "hidden";
@@ -244,7 +261,18 @@ async function testHostModule(mod) {
   winTarget.emit("pagehide", { persisted: false });
   doc.visibilityState = "visible";
   winTarget.emit("pageshow", { persisted: true });
-  assert.ok(posted.length >= 10);
+
+  const decoded = posted.slice(markEvents).map((buf) => Array.from(new Uint8Array(buf)));
+  assert.deepEqual(decoded, [
+    [5, 1],    // focus true
+    [5, 0],    // focus false
+    [6, 0],    // visibility false
+    [7, 0, 0], // appearance dark=false reduced=false
+    [7, 0, 1], // appearance dark=false reduced=true
+    [8, 1, 0], // pagehide persisted=true -> suspend
+    [8, 3, 0], // pagehide persisted=false -> unload
+    [8, 2, 1], // pageshow persisted=true -> resume visible=true
+  ]);
 
   // Worker -> Main commands.
   workerRef.onmessage({ data: { type: "setTitle", title: "Hello" } });
@@ -352,18 +380,32 @@ async function testWorkerModule(mod) {
   assert.equal(new DataView(received[0].buffer).getFloat32(1, true), 800);
   assert.equal(received[1][0], 7); // pendingAppearance preserved
   assert.equal(received[1][1], 1);
+  // 6 x 50 KiB = 300 KiB > 256 KiB cap: oldest seq 0 must be evicted, newest seq 5 preserved before focus edge.
+  const overflowSeqs = received.slice(2, -1).map((pkt) => pkt[1]);
+  assert.equal(received.slice(2, -1).every((pkt) => pkt[0] === 99), true);
+  assert.deepEqual(overflowSeqs, [1, 2, 3, 4, 5]);
   assert.equal(received[received.length - 1][0], 5); // focus edge preserved in order
 
-  // stickyUnload has highest priority and clears remaining pending slots.
+  // Malformed stickyUnload [8,3,2] must neither overwrite valid [8,3,0] nor clear pendingResize.
   const unloadReceived = [];
   rt.host.attach((u8) => unloadReceived.push(new Uint8Array(u8)), () => {});
   rt.enqueueMessage(encodeResize(500, 500, 1, 500, 500));
-  rt.enqueueMessage(encodeFocus(false));
-  rt.enqueueMessage(encodeLifecycle(3, false));
+  rt.enqueueMessage(new Uint8Array([8, 3, 2]).buffer);
   await flushMicrotasks();
   assert.equal(unloadReceived.length, 1);
-  assert.equal(unloadReceived[0][0], 8);
-  assert.equal(unloadReceived[0][1], 3);
+  assert.equal(unloadReceived[0][0], 1);
+  assert.equal(new DataView(unloadReceived[0].buffer).getFloat32(1, true), 500);
+
+  // Valid stickyUnload has highest priority, ignores later malformed [8,3,2], and clears remaining pending slots.
+  const unloadReceived2 = [];
+  rt.host.attach((u8) => unloadReceived2.push(new Uint8Array(u8)), () => {});
+  rt.enqueueMessage(encodeResize(500, 500, 1, 500, 500));
+  rt.enqueueMessage(encodeFocus(false));
+  rt.enqueueMessage(encodeLifecycle(3, false));
+  rt.enqueueMessage(new Uint8Array([8, 3, 2]).buffer);
+  await flushMicrotasks();
+  assert.equal(unloadReceived2.length, 1);
+  assert.deepEqual(Array.from(unloadReceived2[0]), [8, 3, 0]);
 
   // 2. Host bridge commands, rAF cancellation, strict separation of hostDisposed vs terminalSent,
   //    explicit .bind(go) on go._resume, activeGPUExecutors disposal, _scheduledTimeouts cleanup,
@@ -486,7 +528,7 @@ async function testWorkerModule(mod) {
   assert.equal(posted.length, postedAfterTerm);
   assert.equal(resumeCalls, 2);
 
-  // Real go.exit path on a fresh instance.
+  // Real go.exit path while run() is still pending (non-early-return branch).
   const rt3 = createWorkerRuntime({ post: (m) => posted.push(m), globalObj: {} });
   let origExitCode = -1;
   const go3 = {
@@ -495,15 +537,18 @@ async function testWorkerModule(mod) {
     _resolveExitPromise() {},
     exit(code) { origExitCode = code; },
     _resume() {},
-    async run() {},
+    run() { return new Promise(() => {}); },
   };
-  await rt3.runInstance({ canvas: {}, state: {}, goInst: go3, wasmInst: { exports: {} } });
-  const termCountBeforeManualExit = posted.filter((m) => m.type === "terminated").length;
+  const termCountBeforeGo3 = posted.filter((m) => m.type === "terminated").length;
+  void rt3.runInstance({ canvas: {}, state: {}, goInst: go3, wasmInst: { exports: {} } });
+  assert.equal(rt3.getState().terminalSent, false);
   go3.exit(0);
-  const termCountAfterManualExit = posted.filter((m) => m.type === "terminated").length;
+  const termCountAfterGo3 = posted.filter((m) => m.type === "terminated").length;
   assert.equal(rt3.getState().terminalSent, true);
   assert.equal(origExitCode, 0);
-  assert.equal(termCountAfterManualExit, termCountBeforeManualExit);
+  assert.equal(termCountAfterGo3, termCountBeforeGo3 + 1);
+  go3.exit(2); // idempotent: no second terminated message
+  assert.equal(posted.filter((m) => m.type === "terminated").length, termCountAfterGo3);
 }
 
 function testRealTimerSubprocess() {
@@ -516,24 +561,38 @@ function testRealTimerSubprocess() {
     const go = new globalThis.Go();
     const posted = [];
     const rt = createWorkerRuntime({ post: (m) => posted.push(m), globalObj: {} });
-    // Bind go._resume via wrap path with a fake wasm run that stays open until timer clears.
-    const fakeInst = { exports: { mem: new WebAssembly.Memory({ initial: 1 }), run() {}, resume() { go._scheduledTimeouts.clear(); } } };
+    let resumeCalled = 0;
+    const fakeInst = {
+      exports: {
+        mem: new WebAssembly.Memory({ initial: 1 }),
+        run() {},
+        resume() {
+          resumeCalled += 1;
+          go._scheduledTimeouts.clear();
+        },
+      },
+    };
+    go._inst = fakeInst;
     go.run = () => new Promise(() => {});
     rt.runInstance({ canvas: {}, state: {}, goInst: go, wasmInst: fakeInst });
-    let fired = 0;
     const id = 1;
     go._scheduledTimeouts.set(id, setTimeout(() => {
-      fired += 1;
       go._resume();
-      if (go._scheduledTimeouts.has(id)) {
+      const st = rt.getState();
+      if (
+        resumeCalled !== 1 ||
+        !st.hostDisposed ||
+        st.terminalSent ||
+        go.exited ||
+        posted.length !== 0 ||
+        go._scheduledTimeouts.has(id)
+      ) {
+        console.error("BAD_STATE", { resumeCalled, st, exited: go.exited, postedLen: posted.length });
         process.exit(9);
       }
-      if (fired === 1) {
-        console.log("SUBPROC_TIMER_OK");
-        process.exit(0);
-      }
+      console.log("SUBPROC_TIMER_OK");
+      process.exit(0);
     }, 10));
-    // Simulate Platform.Run returning early and calling host.dispose().
     rt.host.dispose();
   `;
   const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
@@ -541,30 +600,182 @@ function testRealTimerSubprocess() {
     timeout: 5000,
   });
   assert.match(out, /SUBPROC_TIMER_OK/);
+
+  // Negative control: when fakeInst.exports.resume throws a trap, child must exit non-zero without SUBPROC_TIMER_OK.
+  const trapScript = `
+    import { pathToFileURL } from "node:url";
+    await import(${JSON.stringify(pathToFileURL(wasmExecPath).href)});
+    const { createWorkerRuntime } = await import(${JSON.stringify(workerURL)});
+    const go = new globalThis.Go();
+    const posted = [];
+    const rt = createWorkerRuntime({ post: (m) => posted.push(m), globalObj: {} });
+    const fakeInst = {
+      exports: {
+        mem: new WebAssembly.Memory({ initial: 1 }),
+        run() {},
+        resume() { throw new Error("synthetic resume trap"); },
+      },
+    };
+    go._inst = fakeInst;
+    go.run = () => new Promise(() => {});
+    rt.runInstance({ canvas: {}, state: {}, goInst: go, wasmInst: fakeInst });
+    go._scheduledTimeouts.set(1, setTimeout(() => {
+      go._resume();
+      const st = rt.getState();
+      if (st.terminalSent && posted.length === 1 && posted[0].code === 1) {
+        process.exit(42);
+      }
+      console.log("SUBPROC_TIMER_OK");
+      process.exit(0);
+    }, 10));
+    rt.host.dispose();
+  `;
+  let failedAsExpected = false;
+  try {
+    execFileSync(process.execPath, ["--input-type=module", "-e", trapScript], {
+      encoding: "utf8",
+      timeout: 5000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (err) {
+    failedAsExpected = err.status === 42 && !String(err.stdout || "").includes("SUBPROC_TIMER_OK");
+  }
+  assert.equal(failedAsExpected, true, "negative control subprocess must exit 42 without SUBPROC_TIMER_OK");
 }
 
-function assertHit(scriptCov, fileSource, label, snippet) {
-  const idx = fileSource.indexOf(snippet);
-  assert.ok(idx >= 0, `coverage snippet not found for ${label}: ${snippet}`);
-  const end = idx + snippet.length;
-  let maxCount = 0;
+function findBalancedBlock(src, anchorIdx, anchorLen) {
+  const openIdx = src.indexOf("{", anchorIdx);
+  assert.ok(openIdx >= 0 && openIdx <= anchorIdx + anchorLen + 4, `no opening brace for scope at ${anchorIdx}`);
+  let depth = 0;
+  for (let i = openIdx; i < src.length; i += 1) {
+    const ch = src[i];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return [openIdx, i + 1];
+    }
+  }
+  assert.fail(`unbalanced block starting at ${openIdx}`);
+}
+
+function flattenRanges(scriptCov) {
+  const all = [];
   for (const fn of scriptCov.functions) {
     for (const r of fn.ranges) {
-      if (r.startOffset <= idx && r.endOffset >= end) {
-        if (r.count > maxCount) maxCount = r.count;
-      } else if (r.startOffset >= idx && r.startOffset < end && r.count > 0) {
-        if (r.count > maxCount) maxCount = r.count;
+      if (r.endOffset > r.startOffset) all.push(r);
+    }
+  }
+  return all;
+}
+
+function innermostCountAt(ranges, pos) {
+  let best = null;
+  let bestSpan = Infinity;
+  for (const r of ranges) {
+    if (r.startOffset <= pos && pos < r.endOffset) {
+      const span = r.endOffset - r.startOffset;
+      if (span <= bestSpan) {
+        bestSpan = span;
+        best = r;
       }
     }
   }
-  assert.ok(maxCount > 0, `D3612 coverage miss for ${label} (count=0): ${snippet}`);
-  return maxCount;
+  return best ? best.count : 0;
+}
+
+function assertHit(scriptCov, fileSource, label, snippet, scopeAnchor, innerTarget = null) {
+  const firstScope = fileSource.indexOf(scopeAnchor);
+  assert.ok(firstScope >= 0, `scopeAnchor not found for ${label}: ${scopeAnchor}`);
+  assert.equal(
+    fileSource.indexOf(scopeAnchor, firstScope + 1),
+    -1,
+    `scopeAnchor is not globally unique for ${label}: ${scopeAnchor}`,
+  );
+  const [blockStart, blockEnd] = findBalancedBlock(fileSource, firstScope, scopeAnchor.length);
+  const scopeText = fileSource.slice(blockStart, blockEnd);
+  const relIdx = scopeText.indexOf(snippet);
+  assert.ok(relIdx >= 0, `snippet not found in scope for ${label}: ${snippet}`);
+  assert.equal(
+    scopeText.indexOf(snippet, relIdx + 1),
+    -1,
+    `snippet is not unique in scope for ${label}: ${snippet}`,
+  );
+
+  let idx = blockStart + relIdx;
+  let end = idx + snippet.length;
+  if (innerTarget !== null) {
+    const innerRel = snippet.indexOf(innerTarget);
+    assert.ok(innerRel >= 0, `innerTarget not found in snippet for ${label}: ${innerTarget}`);
+    idx += innerRel;
+    end = idx + innerTarget.length;
+  }
+
+  const ranges = flattenRanges(scriptCov);
+  const pts = new Set([idx, end]);
+  for (const r of ranges) {
+    if (r.startOffset > idx && r.startOffset < end) pts.add(r.startOffset);
+    if (r.endOffset > idx && r.endOffset < end) pts.add(r.endOffset);
+  }
+  const sorted = [...pts].sort((a, b) => a - b);
+  assert.ok(sorted.length >= 2, `empty coverage interval for ${label}`);
+
+  let minCount = Infinity;
+  for (let i = 0; i < sorted.length - 1; i += 1) {
+    const segStart = sorted[i];
+    const segEnd = sorted[i + 1];
+    if (segEnd <= segStart) continue;
+    const mid = Math.floor((segStart + segEnd) / 2);
+    const c = innermostCountAt(ranges, mid);
+    assert.ok(c > 0, `D3612 coverage miss for ${label} at [${segStart}, ${segEnd}) (innermost count=${c}): ${snippet}`);
+    if (c < minCount) minCount = c;
+  }
+  assert.ok(Number.isFinite(minCount) && minCount > 0, `D3612 coverage miss for ${label}`);
+  return minCount;
+}
+
+async function testAssertHitRejectsDeadInnerBranch() {
+  // Synthetic unit negative test: outer range count=5 must NEVER mask dead inner range count=0.
+  const src = `function synthetic(flag) { if (flag) { return 1; } return null; }`;
+  const fakeCov = {
+    functions: [{
+      ranges: [
+        { startOffset: 0, endOffset: src.length, count: 5 },
+        { startOffset: src.indexOf("return null;"), endOffset: src.indexOf("return null;") + 12, count: 0 },
+      ],
+    }],
+  };
+  assert.throws(
+    () => assertHit(fakeCov, src, "synthetic:dead_branch", "return null;", "function synthetic(flag) {"),
+    /D3612 coverage miss/,
+  );
+
+  // Real V8 inspector negative test on a live module with an unexecuted branch.
+  const deadSrc = `export function liveDead(flag) { if (flag) { return 1; } return null; }\n`;
+  const deadURL = "data:text/javascript;base64," + Buffer.from(deadSrc).toString("base64");
+  const session = new inspector.Session();
+  session.connect();
+  const postIns = (m, p) => new Promise((res, rej) => session.post(m, p, (e, r) => (e ? rej(e) : res(r))));
+  await postIns("Profiler.enable");
+  await postIns("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+  const deadMod = await import(deadURL);
+  assert.equal(deadMod.liveDead(true), 1);
+  const { result } = await postIns("Profiler.takePreciseCoverage");
+  await postIns("Profiler.stopPreciseCoverage");
+  session.disconnect();
+  const deadCov = result.find((s) => s.url === deadURL);
+  assert.ok(deadCov, "missing coverage entry for synthetic V8 negative test");
+  assert.throws(
+    () => assertHit(deadCov, deadSrc, "v8:dead_branch", "return null;", "export function liveDead(flag) {"),
+    /D3612 coverage miss/,
+  );
 }
 
 async function main() {
+  testVerifyNoStaticImportsSelfCheck();
   verifyNoStaticImports("host.mjs", hostSource);
   verifyNoStaticImports("worker.mjs", workerSource);
   await testDataURLImport();
+  await testAssertHitRejectsDeadInnerBranch();
 
   const session = new inspector.Session();
   session.connect();
@@ -590,27 +801,29 @@ async function main() {
   assert.ok(workerCov, "missing precise coverage entry for worker.mjs");
 
   const checks = [
-    ["host:normalizeGeometry_null", hostCov, hostSource, "if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW <= 0 || rawH <= 0) {"],
-    ["host:sampleInitGeometry_fallback", hostCov, hostSource, "const fromWin = win ? normalizeGeometry(win.innerWidth, win.innerHeight, dpr) : null;"],
-    ["host:handleResize_ignore_null", hostCov, hostSource, "if (next === null || sameGeom(lastGeom, next)) return;"],
-    ["host:watchDPR_rebind", hostCov, hostSource, "if (nextDpr !== activeDpr) {"],
-    ["host:mountFatal", hostCov, hostSource, 'root.setAttribute("role", "alert");'],
-    ["host:finalize", hostCov, hostSource, "w.terminate();"],
-    ["worker:bad_resize_no_overwrite", workerCov, workerSource, "if (isValidResizePacket(u8)) pendingResize = u8;"],
-    ["worker:bad_appearance_no_overwrite", workerCov, workerSource, "if (isValidAppearancePacket(u8)) pendingAppearance = u8;"],
-    ["worker:edgeQueue_evict", workerCov, workerSource, "while (edgeQueueBytes > EDGE_QUEUE_MAX_BYTES && edgeQueue.length > 0) {"],
-    ["worker:stickyUnload_priority", workerCov, workerSource, "if (stickyUnload !== null) {"],
-    ["worker:localStop", workerCov, workerSource, "hostDisposed = true;"],
-    ["worker:go_resume_gate", workerCov, workerSource, "if (terminalSent || go.exited) return;"],
-    ["worker:go_resume_catch", workerCov, workerSource, "finishTerminal(1, errMessage(err));"],
-    ["worker:showFatal_gate", workerCov, workerSource, "if (terminalSent) return;"],
-    ["worker:finishTerminal_executors", workerCov, workerSource, "safeCall(() => execs[i].dispose());"],
-    ["worker:finishTerminal_timeouts", workerCov, workerSource, "safeCall(() => clearTimeoutImpl(handles[i]));"],
-    ["worker:finishTerminal_resolveExit", workerCov, workerSource, "safeCall(() => go._resolveExitPromise?.());"],
+    ["host:normalizeGeometry_null", hostCov, hostSource, "return null;", "export function normalizeGeometry(rawW, rawH, dpr) {"],
+    ["host:sampleInitGeometry_fallback", hostCov, hostSource, "if (fromWin !== null) return fromWin;", "function sampleInitGeometry() {", "return fromWin;"],
+    ["host:handleResize_ignore_null", hostCov, hostSource, "if (next === null || sameGeom(lastGeom, next)) return;", "function handleResize() {", "return;"],
+    ["host:watchDPR_rebind", hostCov, hostSource, "handleResize();", "function watchDPR(signal) {"],
+    ["host:mountFatal", hostCov, hostSource, 'root.setAttribute("role", "alert");', "function mountFatal(title, message) {"],
+    ["host:finalize", hostCov, hostSource, "w.terminate();", "function finalize(code, errorMsg) {"],
+    ["worker:stickyUnload_valid", workerCov, workerSource, "stickyUnload = u8;", "function enqueueMessage(buf) {"],
+    ["worker:bad_resize_no_overwrite", workerCov, workerSource, "pendingResize = u8;", "function enqueueMessage(buf) {"],
+    ["worker:bad_appearance_no_overwrite", workerCov, workerSource, "pendingAppearance = u8;", "function enqueueMessage(buf) {"],
+    ["worker:edgeQueue_evict", workerCov, workerSource, "const dropped = edgeQueue.shift();", "function enqueueMessage(buf) {"],
+    ["worker:stickyUnload_priority", workerCov, workerSource, "next = stickyUnload;", "function drainInbox() {"],
+    ["worker:localStop", workerCov, workerSource, "hostDisposed = true;", "function localStop() {"],
+    ["worker:go_resume_gate", workerCov, workerSource, "if (terminalSent || go.exited) return;", "function wrapGoInstance(goInst) {", "return;"],
+    ["worker:go_resume_catch", workerCov, workerSource, "finishTerminal(1, errMessage(err));", "function wrapGoInstance(goInst) {"],
+    ["worker:showFatal_early_return", workerCov, workerSource, "if (terminalSent) return;", "showFatal(title, message) {", "return;"],
+    ["worker:showFatal_post", workerCov, workerSource, 'type: "showFatal",', "showFatal(title, message) {"],
+    ["worker:finishTerminal_executors", workerCov, workerSource, "safeCall(() => execs[i].dispose());", "function finishTerminal(code, errMsg) {"],
+    ["worker:finishTerminal_timeouts", workerCov, workerSource, "safeCall(() => clearTimeoutImpl(handles[i]));", "function finishTerminal(code, errMsg) {"],
+    ["worker:finishTerminal_resolveExit", workerCov, workerSource, "safeCall(() => go._resolveExitPromise?.());", "function finishTerminal(code, errMsg) {"],
   ];
 
-  for (const [label, cov, src, snippet] of checks) {
-    const count = assertHit(cov, src, label, snippet);
+  for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {
+    const count = assertHit(cov, src, label, snippet, scopeAnchor, innerTarget ?? null);
     console.log(`COVER_HIT ${label} count=${count}`);
   }
 

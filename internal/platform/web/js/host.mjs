@@ -117,6 +117,7 @@ export function createHostController(env = {}) {
   let darkMql = null;
   let motionMql = null;
   let activeDpr = 0;
+  let activeDprMql = null;
   let errorNode = null;
 
   function queryMedia(query) {
@@ -153,6 +154,7 @@ export function createHostController(env = {}) {
   }
 
   function detachInputs() {
+    activeDprMql = null;
     if (inputAbortCtrl) {
       inputAbortCtrl.abort();
       inputAbortCtrl = null;
@@ -241,6 +243,7 @@ export function createHostController(env = {}) {
       : 1;
     activeDpr = curDpr;
     const mql = queryMedia(`(resolution: ${curDpr}dppx)`);
+    activeDprMql = mql;
     if (!mql || typeof mql.addEventListener !== "function") return;
     mql.addEventListener(
       "change",

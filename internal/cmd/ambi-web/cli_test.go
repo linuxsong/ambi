@@ -74,4 +74,19 @@ func TestCLIBuildAndServeEndToEnd(t *testing.T) {
 	if err := <-errCh; err != nil {
 		t.Fatalf("serveBundle returned error: %v", err)
 	}
+
+	// Unexpected positional arguments must fail with exit code 2.
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "build_extra_arg", args: []string{"build", "-wasm", fakeWasm, "-out", outDir, "extra"}},
+		{name: "serve_extra_arg", args: []string{"serve", "-dir", outDir, "extra"}},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if got := runCLI(tc.args, &stdout, &stderr); got != 2 || !strings.Contains(stderr.String(), "unexpected arguments") {
+			t.Fatalf("%s: code=%d stderr=%q, want code=2 with unexpected arguments", tc.name, got, stderr.String())
+		}
+	}
 }

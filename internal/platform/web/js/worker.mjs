@@ -194,7 +194,7 @@ export function createWorkerRuntime(deps = {}) {
     if (!u8 || u8.byteLength < 1 || u8.byteLength > MAX_MSG_BYTES) return;
 
     if (u8.byteLength === 3 && u8[0] === MSG_PAGE_LIFECYCLE && u8[1] === LIFECYCLE_UNLOAD) {
-      stickyUnload = u8;
+      if (isValidBoolByte(u8[2])) stickyUnload = u8;
     } else if (u8.byteLength === 21 && u8[0] === MSG_RESIZE) {
       if (isValidResizePacket(u8)) pendingResize = u8;
     } else if (u8.byteLength === 3 && u8[0] === MSG_APPEARANCE) {

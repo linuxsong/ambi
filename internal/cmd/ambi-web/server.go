@@ -119,6 +119,9 @@ func LoadBundle(dir string) (BundleFiles, error) {
 		if err != nil {
 			return nil, fmt.Errorf("ambi-web: read %s: %w", name, err)
 		}
+		if len(data) == 0 {
+			return nil, fmt.Errorf("ambi-web: empty bundle asset %s", name)
+		}
 		return data, nil
 	}
 	indexHTML, err := read("index.html")

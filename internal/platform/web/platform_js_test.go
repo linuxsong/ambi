@@ -96,11 +96,13 @@ func (m *mockHost) sendBytes(data []byte) {
 }
 
 type recordingHandler struct {
-	frames    []platform.FrameInfo
-	resizes   [][3]float32
-	focuses   []bool
-	visibles  []bool
-	closedCnt int
+	frames        []platform.FrameInfo
+	resizes       [][3]float32
+	focuses       []bool
+	visibles      []bool
+	closedCnt     int
+	closeReqCnt   int
+	closePanicMsg string
 }
 
 func (h *recordingHandler) Frame(info platform.FrameInfo) { h.frames = append(h.frames, info) }
@@ -129,10 +131,18 @@ func (h *recordingHandler) TextRect(int, int) (float32, float32, float32, float3
 func (h *recordingHandler) TextIndexAt(float32, float32) int { return -1 }
 func (h *recordingHandler) FocusChanged(f bool)              { h.focuses = append(h.focuses, f) }
 func (h *recordingHandler) VisibilityChanged(v bool)         { h.visibles = append(h.visibles, v) }
-func (h *recordingHandler) CloseRequested() bool             { return true }
-func (h *recordingHandler) Closed()                          { h.closedCnt++ }
-func (h *recordingHandler) AXAction(string, string)          {}
-func (h *recordingHandler) HostEvent(string, any)            {}
+func (h *recordingHandler) CloseRequested() bool {
+	h.closeReqCnt++
+	return true
+}
+func (h *recordingHandler) Closed() {
+	h.closedCnt++
+	if h.closePanicMsg != "" {
+		panic(h.closePanicMsg)
+	}
+}
+func (h *recordingHandler) AXAction(string, string) {}
+func (h *recordingHandler) HostEvent(string, any)   {}
 
 type recordingAppHandler struct {
 	terminated int
@@ -205,8 +215,8 @@ func TestPlatformNewWindowAndRunLifecycle(t *testing.T) {
 			}
 			w.Close()
 			w.Close() // idempotent
-			if h.closedCnt != 1 {
-				t.Fatalf("Closed called %d times, want 1", h.closedCnt)
+			if h.closedCnt != 1 || h.closeReqCnt != 0 {
+				t.Fatalf("Closed=%d CloseRequested=%d, want 1 and 0", h.closedCnt, h.closeReqCnt)
 			}
 			if _, err := p.NewWindow(platform.WindowOptions{}, h); !errors.Is(err, platform.ErrUnsupported) {
 				t.Fatalf("second NewWindow after Close = %v, want ErrUnsupported", err)
@@ -391,11 +401,20 @@ func TestWindowFrameStateAndOrthogonalOcclusion(t *testing.T) {
 			if w.frameState != frameDeferredHidden {
 				t.Fatalf("expected frameDeferredHidden, got %d", w.frameState)
 			}
+			for i, fr := range h.frames {
+				if fr.Signal.IsZero() == platform.MeasureFrameSignal {
+					t.Fatalf("frame[%d].Signal.IsZero() = %t, want %t (MeasureFrameSignal=%t)",
+						i, fr.Signal.IsZero(), !platform.MeasureFrameSignal, platform.MeasureFrameSignal)
+				}
+			}
 			p.Quit()
 		})
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if h.closeReqCnt != 0 {
+		t.Fatalf("CloseRequested called %d times, want 0 (DE-1)", h.closeReqCnt)
 	}
 }
 
@@ -489,5 +508,74 @@ func TestTimerSleepAfterQuitDoesNotHang(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Go timer stalled after Platform.Run teardown")
+	}
+}
+
+func TestRunTeardownPreservesFirstPanicWhenCloseAlsoPanics(t *testing.T) {
+	mh := newMockHost(map[string]any{
+		"width": 100, "height": 100, "scale": 1, "physWidth": 100, "physHeight": 100, "docVisible": true,
+	})
+	defer mh.release()
+
+	p := newWithHost(mh.obj)
+	h := &recordingHandler{closePanicMsg: "secondary-close-panic"}
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_ = p.Run(func() {
+			if _, err := p.NewWindow(platform.WindowOptions{}, h); err != nil {
+				t.Fatal(err)
+			}
+			panic("primary-run-panic")
+		})
+	}()
+
+	if recovered != "primary-run-panic" {
+		t.Fatalf("recovered = %v, want primary-run-panic", recovered)
+	}
+	if mh.disposed != 1 || p.LiveJSFuncs() != 0 || p.state.Load() != platClosed {
+		t.Fatalf("teardown state invalid: disposed=%d live=%d state=%d", mh.disposed, p.LiveJSFuncs(), p.state.Load())
+	}
+	if h.closedCnt != 1 || h.closeReqCnt != 0 {
+		t.Fatalf("Closed=%d CloseRequested=%d, want 1 and 0", h.closedCnt, h.closeReqCnt)
+	}
+}
+
+func TestResolveFrameTargetResetAndOverflowGuard(t *testing.T) {
+	w := &Window{}
+	t0 := time.Unix(1000, 0)
+	t1 := t0.Add(250 * time.Millisecond)
+	t2 := t1.Add(50 * time.Millisecond)
+	t3 := t2.Add(16 * time.Millisecond)
+
+	// Establish initial anchor.
+	got := w.resolveFrameTarget(100.0, t0, false)
+	if !got.Equal(t0) || !w.hasRAFAnchor {
+		t.Fatalf("initial target = %v hasAnchor=%t, want %v true", got, w.hasRAFAnchor, t0)
+	}
+	w.lastFrameTarget = got
+
+	// reset=true with NaN clears anchor.
+	got = w.resolveFrameTarget(math.NaN(), t1, true)
+	if !got.Equal(t1) || w.hasRAFAnchor {
+		t.Fatalf("reset+NaN target = %v hasAnchor=%t, want %v false", got, w.hasRAFAnchor, t1)
+	}
+	// reset=true with 0 also clears anchor.
+	got = w.resolveFrameTarget(0, t1, true)
+	if !got.Equal(t1) || w.hasRAFAnchor {
+		t.Fatalf("reset+0 target = %v hasAnchor=%t, want %v false", got, w.hasRAFAnchor, t1)
+	}
+
+	// Next valid frame must re-anchor at t2 instead of using old t0 + 400ms.
+	got = w.resolveFrameTarget(500.0, t2, false)
+	if !got.Equal(t2) || !w.hasRAFAnchor {
+		t.Fatalf("post-reset valid target = %v hasAnchor=%t, want %v true", got, w.hasRAFAnchor, t2)
+	}
+	w.lastFrameTarget = got
+
+	// Overflow guard: |deltaMs| > 1e12 falls back to now and re-anchors.
+	got = w.resolveFrameTarget(2e12, t3, false)
+	if !got.Equal(t3) || w.rafAnchorTsMs != 2e12 {
+		t.Fatalf("overflow guard target = %v anchorTs=%v, want %v 2e12", got, w.rafAnchorTsMs, t3)
 	}
 }

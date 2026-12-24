@@ -111,4 +111,12 @@ func TestWriteLoadBundleAndHandler(t *testing.T) {
 	if postRec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST / status = %d, want 405", postRec.Code)
 	}
+
+	// LoadBundle rejects truncated empty bundle assets symmetrically with WriteBundle.
+	if err := os.WriteFile(filepath.Join(dir, "app.wasm"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadBundle(dir); err == nil || !strings.Contains(err.Error(), "empty bundle asset") {
+		t.Fatalf("LoadBundle(empty app.wasm) = %v, want empty bundle asset error", err)
+	}
 }

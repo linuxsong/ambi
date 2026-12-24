@@ -68,18 +68,30 @@ func (w *Window) syncFocus() {
 
 func (w *Window) resolveFrameTarget(tsMs float64, now time.Time, reset bool) time.Time {
 	if math.IsNaN(tsMs) || math.IsInf(tsMs, 0) || tsMs <= 0 {
-		if !reset && !w.lastFrameTarget.IsZero() && now.Before(w.lastFrameTarget) {
-			return w.lastFrameTarget
+		if reset {
+			w.hasRAFAnchor = false
 		}
-		return now
+		return w.clampFrameTarget(now, reset)
 	}
 	if !w.hasRAFAnchor || reset {
-		w.hasRAFAnchor = true
-		w.rafAnchorTime = now
-		w.rafAnchorTsMs = tsMs
+		w.reanchorRAF(now, tsMs)
 	}
-	delta := time.Duration((tsMs - w.rafAnchorTsMs) * float64(time.Millisecond))
-	target := w.rafAnchorTime.Add(delta)
+	deltaMs := tsMs - w.rafAnchorTsMs
+	if math.IsNaN(deltaMs) || math.IsInf(deltaMs, 0) || math.Abs(deltaMs) > 1e12 {
+		w.reanchorRAF(now, tsMs)
+		return w.clampFrameTarget(now, reset)
+	}
+	target := w.rafAnchorTime.Add(time.Duration(deltaMs * float64(time.Millisecond)))
+	return w.clampFrameTarget(target, reset)
+}
+
+func (w *Window) reanchorRAF(now time.Time, tsMs float64) {
+	w.hasRAFAnchor = true
+	w.rafAnchorTime = now
+	w.rafAnchorTsMs = tsMs
+}
+
+func (w *Window) clampFrameTarget(target time.Time, reset bool) time.Time {
 	if !reset && !w.lastFrameTarget.IsZero() && target.Before(w.lastFrameTarget) {
 		return w.lastFrameTarget
 	}

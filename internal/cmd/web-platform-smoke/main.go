@@ -50,6 +50,7 @@ type smokeApp struct {
 	visEvents      []bool
 	focusEvents    []bool
 	frameCount     int
+	closeReqCnt    int
 	visAtResumeArm int
 	lastError      string
 }
@@ -235,7 +236,11 @@ func (a *smokeApp) VisibilityChanged(visible bool) {
 	fmt.Printf("SMOKE_VIS visible=%t count=%d\n", visible, len(a.visEvents))
 }
 
-func (a *smokeApp) CloseRequested() bool    { return true }
+func (a *smokeApp) CloseRequested() bool {
+	a.closeReqCnt++
+	fmt.Printf("SMOKE_CLOSE_REQUESTED count=%d\n", a.closeReqCnt)
+	return true
+}
 func (a *smokeApp) Closed()                 { fmt.Println("SMOKE_WIN_CLOSED") }
 func (a *smokeApp) AXAction(string, string) {}
 func (a *smokeApp) HostEvent(string, any)   {}
@@ -355,6 +360,10 @@ func main() {
 		os.Exit(1)
 	}
 
+	if app.closeReqCnt != 0 {
+		fmt.Printf("SMOKE_FAIL CloseRequested invoked %d times, want 0\n", app.closeReqCnt)
+		os.Exit(1)
+	}
 	if app.stage == stageWaitOpen {
 		fmt.Printf("SMOKE_SESSION_B_FATAL live_js_funcs=%d\n", platLive)
 		time.Sleep(25 * time.Millisecond)

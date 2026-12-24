@@ -127,6 +127,10 @@ func (p *Platform) Run(ready func()) error {
 	var firstPanic any
 	hasPanic := false
 	defer func() {
+		if r := recover(); r != nil {
+			firstPanic = r
+			hasPanic = true
+		}
 		p.teardown(&firstPanic, &hasPanic)
 		if hasPanic {
 			panic(firstPanic)
@@ -526,11 +530,15 @@ func (p *Platform) handleRAF(ticket uint64, tsMs float64) {
 	now := time.Now()
 	target := w.resolveFrameTarget(tsMs, now, resume)
 	w.lastFrameTarget = target
-	w.handler.Frame(platform.FrameInfo{
+	info := platform.FrameInfo{
 		Target:          target,
 		ResetPrediction: resume,
 		ContentLost:     resume,
-	})
+	}
+	if platform.MeasureFrameSignal {
+		info.Signal = now
+	}
+	w.handler.Frame(info)
 }
 
 // Quit requests the event loop to stop. Safe to call from any goroutine.

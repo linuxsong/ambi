@@ -45,6 +45,10 @@ func runBuild(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() != 0 {
+		_, _ = fmt.Fprintf(stderr, "ambi-web build: unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
 
 	files, err := prepareBundle(*pkg, *title, *wasmPath)
 	if err != nil {
@@ -67,6 +71,10 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	pkg := fs.String("pkg", "", "Go package to compile and serve directly")
 	title := fs.String("title", "ambi", "HTML document title when building from -pkg")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		_, _ = fmt.Fprintf(stderr, "ambi-web serve: unexpected arguments: %v\n", fs.Args())
 		return 2
 	}
 	if (*dir == "" && *pkg == "") || (*dir != "" && *pkg != "") {

@@ -1,0 +1,221 @@
+package core
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+)
+
+const (
+	maxErrorLedgerCap      = 256
+	maxOnErrorDrainPerTurn = 256
+)
+
+type errorLedger struct {
+	entries []error
+	dropped int
+}
+
+func (l *errorLedger) record(err error) {
+	if l == nil || err == nil {
+		return
+	}
+	if len(l.entries) < maxErrorLedgerCap {
+		l.entries = append(l.entries, err)
+		return
+	}
+	l.dropped++
+}
+
+func (l *errorLedger) reset() {
+	if l == nil {
+		return
+	}
+	clear(l.entries)
+	l.entries = nil
+	l.dropped = 0
+}
+
+func (a *App) stderrWriter() io.Writer {
+	if a != nil && a.stderrOut != nil {
+		return a.stderrOut
+	}
+	return os.Stderr
+}
+
+func (a *App) hasHeadlessWindow() bool {
+	if a == nil {
+		return false
+	}
+	for _, w := range a.windows {
+		if w != nil && w.headless {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) hasAnyWindowProducingFrame() bool {
+	if a == nil {
+		return false
+	}
+	for _, w := range a.windows {
+		if w != nil && w.pipeline != nil && w.pipeline.producingFrame {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) hasPendingOnErrors() bool {
+	return a != nil && (len(a.pendingOnErrors) > 0 || a.pendingOnErrorDropped > 0)
+}
+
+func (a *App) isErrorDispatchContextIdle() bool {
+	return a != nil &&
+		a.alive &&
+		!a.isVerifyReadOnly() &&
+		a.effectivePhase() == phaseIdle &&
+		a.batchDepth == 0 &&
+		a.flushingSelDepth == 0 &&
+		!a.draining &&
+		!a.hasAnyWindowProducingFrame()
+}
+
+func (a *App) canDispatchOnErrorNow() bool {
+	return a.isErrorDispatchContextIdle() && !a.inOnError
+}
+
+func (a *App) canContinueOnErrorDrain() bool {
+	return a.isErrorDispatchContextIdle() && a.onError != nil
+}
+
+// OnError sets or replaces the application-level diagnostic error handler.
+// Passing nil restores default logging to stderr (suppressed when a headless
+// window is attached) and synchronously flushes any queued pending errors to
+// stderr on non-headless apps. Pass func(error){} to silence diagnostics.
+func (a *App) OnError(fn func(error)) {
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.OnError")
+	if !a.isAlive() {
+		return
+	}
+	if fn == nil {
+		rem := a.pendingOnErrors
+		dropped := a.pendingOnErrorDropped
+		a.pendingOnErrors = nil
+		a.pendingOnErrorDropped = 0
+		a.onError = nil
+		if !a.hasHeadlessWindow() {
+			w := a.stderrWriter()
+			for _, err := range rem {
+				_, _ = fmt.Fprintln(w, "ambi:", err)
+			}
+			if dropped > 0 {
+				_, _ = fmt.Fprintf(w, "ambi: core: %d OnError error(s) dropped\n", dropped)
+			}
+		}
+		return
+	}
+	a.onError = fn
+}
+
+func (a *App) recordAppError(err error) {
+	if a == nil || err == nil || !a.isAlive() || a.isVerifyReadOnly() {
+		return
+	}
+	a.errLedger.record(err)
+	if errors.Is(err, ErrInvalidInput) {
+		return
+	}
+	a.dispatchError(err)
+}
+
+func (w *Window) reportWindowError(err error) {
+	if w == nil || err == nil || w.closed {
+		return
+	}
+	app := w.app
+	if app != nil && (!app.isAlive() || app.isVerifyReadOnly()) {
+		return
+	}
+	w.errLedger.record(err)
+	if errors.Is(err, ErrInvalidInput) {
+		return
+	}
+	if app != nil {
+		app.dispatchError(err)
+	}
+}
+
+func (a *App) dispatchError(err error) {
+	if a.onError == nil {
+		if !a.hasHeadlessWindow() {
+			_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", err)
+		}
+		return
+	}
+	if len(a.pendingOnErrors) < maxErrorLedgerCap {
+		a.pendingOnErrors = append(a.pendingOnErrors, err)
+	} else {
+		a.pendingOnErrorDropped++
+	}
+	if a.inOnError {
+		return
+	}
+	if a.canDispatchOnErrorNow() {
+		a.flushPendingOnErrors()
+		return
+	}
+	a.schedulePostIfReady()
+}
+
+func (a *App) flushPendingOnErrors() {
+	if !a.canDispatchOnErrorNow() || !a.hasPendingOnErrors() {
+		return
+	}
+	head := 0
+	completed := false
+	a.inOnError = true
+	defer func() {
+		a.inOnError = false
+		if head > 0 {
+			rem := copy(a.pendingOnErrors, a.pendingOnErrors[head:])
+			clear(a.pendingOnErrors[rem:])
+			a.pendingOnErrors = a.pendingOnErrors[:rem]
+		}
+		if !completed {
+			return
+		}
+	}()
+	drained := 0
+	for drained < maxOnErrorDrainPerTurn && head < len(a.pendingOnErrors) {
+		if !a.canContinueOnErrorDrain() {
+			break
+		}
+		err := a.pendingOnErrors[head]
+		a.pendingOnErrors[head] = nil
+		head++
+		drained++
+		fn := a.onError
+		fn(err)
+	}
+	rem := len(a.pendingOnErrors) - head
+	budgetHit := drained >= maxOnErrorDrainPerTurn || a.pendingOnErrorDropped > 0
+	if budgetHit && (rem > 0 || a.pendingOnErrorDropped > 0) && a.canContinueOnErrorDrain() {
+		totalDropped := rem + a.pendingOnErrorDropped
+		clear(a.pendingOnErrors)
+		a.pendingOnErrors = a.pendingOnErrors[:0]
+		head = 0
+		a.pendingOnErrorDropped = 0
+		termErr := fmt.Errorf("core: OnError queue/budget (%d) exceeded; %d error(s) dropped", maxOnErrorDrainPerTurn, totalDropped)
+		a.errLedger.record(termErr)
+		if !a.hasHeadlessWindow() {
+			_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", termErr)
+		}
+	}
+	completed = true
+}

@@ -163,6 +163,8 @@ type InspectInfo struct {
 	Hidden      bool
 	Disabled    bool
 	Private     bool
+	Focusable   bool
+	Focused     bool
 	Bounds      Rect
 	ClipRect    Rect
 	VisibleRect Rect

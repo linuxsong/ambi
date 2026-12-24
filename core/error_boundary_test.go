@@ -638,7 +638,7 @@ func TestErrorBoundaryOnErrorVerifyOnlyAndSyncArena(t *testing.T) {
 
 	// 2. verifyOnly pipeline under phaseVerifyReadOnly never mutates app.phase and never invokes OnError.
 	refApp := NewApp()
-	refTree := newTreeStore(refApp)
+	refTree := newVerifyTreeStore(refApp)
 	refPipe := newVerifyFramePipeline(refTree, nil)
 	verifyOnErrCalls := 0
 	verifyMounts := 0
@@ -671,7 +671,7 @@ func TestErrorBoundaryOnErrorVerifyOnlyAndSyncArena(t *testing.T) {
 	}
 
 	// Verify verifyOnly reclaims private refTree.arena nodes when Phase 1 unmounts via st.pendingUnmount.
-	refTreeU := newTreeStore(refApp)
+	refTreeU := newVerifyTreeStore(refApp)
 	refPipeU := newVerifyFramePipeline(refTreeU, nil)
 	refApp.withPhase(phaseVerifyReadOnly, func() {
 		refPipeU.runSyncFrame(Div(Text("a"), Text("b")).Key("k1"), 200, 100, 1)
@@ -696,7 +696,7 @@ func TestErrorBoundaryOnErrorVerifyOnlyAndSyncArena(t *testing.T) {
 		t.Run("verify_only_"+vp, func(t *testing.T) {
 			t.Parallel()
 			va := NewApp()
-			vt := newTreeStore(va)
+			vt := newVerifyTreeStore(va)
 			vpipe := newVerifyFramePipeline(vt, nil)
 			onErrs := 0
 			failNow := false
@@ -756,7 +756,7 @@ func TestErrorBoundaryOnErrorVerifyOnlyAndSyncArena(t *testing.T) {
 	}
 
 	// Verify verifyOnly skip path in reconcileComponent avoids updateSlotProps and scheduleMigratedScopeEffects.
-	refTree2 := newTreeStore(refApp)
+	refTree2 := newVerifyTreeStore(refApp)
 	refPipe2 := newVerifyFramePipeline(refTree2, nil)
 	compGK := NewGlobalKey()
 	var effCount int

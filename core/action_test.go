@@ -187,16 +187,16 @@ func TestAppActionRegistryAndIsolation(t *testing.T) {
 
 	// RegisterActions skips nil/typed-nil, records conflict/unnamed errors, keeps valid entries.
 	app1.RegisterActions(nil, typedNil, unnamed, a1, a2)
-	if len(app1.diagnostics) != 2 {
-		t.Fatalf("expected 2 diagnostics (unnamed + conflict), got %v", app1.diagnostics)
+	if len(app1.errLedger.entries) != 2 {
+		t.Fatalf("expected 2 diagnostics (unnamed + conflict), got %v", app1.errLedger.entries)
 	}
 	if app1.resolveAction("doc.save", false) != a1.meta {
 		t.Fatal("app1 should keep first registered descriptor")
 	}
 	// app2 is completely isolated from app1.
 	app2.RegisterActions(a2)
-	if len(app2.diagnostics) != 0 || app2.resolveAction("doc.save", false) != a2.meta {
-		t.Fatalf("app2 should register distinct descriptor independently: diags=%v", app2.diagnostics)
+	if len(app2.errLedger.entries) != 0 || app2.resolveAction("doc.save", false) != a2.meta {
+		t.Fatalf("app2 should register distinct descriptor independently: diags=%v", app2.errLedger.entries)
 	}
 	countAct := NewActionOf[int]("count.inc", Mutate)
 	app2.On(countAct.Handle(func(*Cx, int) error { return nil }))
@@ -215,8 +215,8 @@ func TestAppActionRegistryAndIsolation(t *testing.T) {
 	if len(app1.actionHandlers) != 0 {
 		t.Fatalf("invalid handlers must not populate actionHandlers: %v", app1.actionHandlers)
 	}
-	if len(app1.diagnostics) != 5 {
-		t.Fatalf("expected 5 diagnostics after invalid handlers, got %v", app1.diagnostics)
+	if len(app1.errLedger.entries) != 5 {
+		t.Fatalf("expected 5 diagnostics after invalid handlers, got %v", app1.errLedger.entries)
 	}
 
 	// App.On: conflicting descriptor instance rejected without overwriting existing handler.
@@ -225,8 +225,8 @@ func TestAppActionRegistryAndIsolation(t *testing.T) {
 	hReplace := a1.Handle(func(*Cx) error { calls = 2; return nil })
 	app1.On(hFirst)
 	app1.On(a2.Handle(func(*Cx) error { calls = 99; return nil }))
-	if len(app1.diagnostics) != 6 {
-		t.Fatalf("expected conflict diagnostic for App.On, got %v", app1.diagnostics)
+	if len(app1.errLedger.entries) != 6 {
+		t.Fatalf("expected conflict diagnostic for App.On, got %v", app1.errLedger.entries)
 	}
 	if err := app1.actionHandlers["doc.save"].run(nil, nil); err != nil || calls != 1 {
 		t.Fatalf("conflict must not overwrite handler: err=%v calls=%d", err, calls)
@@ -302,8 +302,8 @@ func TestAppActionConflictsWithoutRegisteredShadowing(t *testing.T) {
 		calls := 0
 		app.On(a1.Handle(func(*Cx) error { calls = 1; return nil }))
 		app.On(a2.Handle(func(*Cx) error { calls = 2; return nil }))
-		if len(app.diagnostics) != 1 || !strings.Contains(app.diagnostics[0].Error(), "conflicting definitions") {
-			t.Fatalf("expected 1 conflict diagnostic, got %v", app.diagnostics)
+		if len(app.errLedger.entries) != 1 || !strings.Contains(app.errLedger.entries[0].Error(), "conflicting definitions") {
+			t.Fatalf("expected 1 conflict diagnostic, got %v", app.errLedger.entries)
 		}
 		if err := app.actionHandlers["item.open"].run(nil, nil); err != nil || calls != 1 {
 			t.Fatalf("conflict overwrote original handler: err=%v calls=%d", err, calls)
@@ -323,8 +323,8 @@ func TestAppActionConflictsWithoutRegisteredShadowing(t *testing.T) {
 		}
 		app.On(a2.Handle(func(*Cx) error { return nil }))
 		app.RegisterActions(a2)
-		if len(app.diagnostics) != 2 {
-			t.Fatalf("expected 2 conflict diagnostics (On + RegisterActions), got %v", app.diagnostics)
+		if len(app.errLedger.entries) != 2 {
+			t.Fatalf("expected 2 conflict diagnostics (On + RegisterActions), got %v", app.errLedger.entries)
 		}
 		if _, exists := app.actionHandlers["item.delete"]; exists {
 			t.Fatal("conflicting App.On must not insert handler")
@@ -348,8 +348,8 @@ func TestAppActionConflictsWithoutRegisteredShadowing(t *testing.T) {
 		if len(preview.KeyBindings()) != 0 {
 			t.Fatalf("PreviewKeyBindings must reject conflict against handler, got %+v", preview.KeyBindings())
 		}
-		if len(app.diagnostics) != 2 {
-			t.Fatalf("expected 2 diagnostics (RegisterActions + SetKeyBindings; Preview zero side effect), got %v", app.diagnostics)
+		if len(app.errLedger.entries) != 2 {
+			t.Fatalf("expected 2 diagnostics (RegisterActions + SetKeyBindings; Preview zero side effect), got %v", app.errLedger.entries)
 		}
 		if app.resolveAction("item.rename", false) != a1.meta {
 			t.Fatal("active descriptor changed after rejected register/bind conflicts")

@@ -323,8 +323,8 @@ func TestBatchEffectsSelfDisposeAndMaxDepth(t *testing.T) {
 			slot.commitMount(cx)
 			s.Set(0)
 			app.drainPost()
-			if (len(app.diagnostics) > 0) != wantDiag {
-				t.Fatalf("maxCascades=%d diagnostics=%v wantDiag=%v", maxCascades, app.diagnostics, wantDiag)
+			if (len(app.errLedger.entries) > 0) != wantDiag {
+				t.Fatalf("maxCascades=%d diagnostics=%v wantDiag=%v", maxCascades, app.errLedger.entries, wantDiag)
 			}
 		}
 		// 31 cascades => 32 total flush rounds (depth 0..31) => OK.

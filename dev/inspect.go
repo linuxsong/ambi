@@ -73,6 +73,8 @@ type InspectInfo struct {
 	Hidden      bool
 	Disabled    bool
 	Private     bool
+	Focusable   bool
+	Focused     bool
 	Bounds      core.Rect
 	ClipRect    core.Rect
 	VisibleRect core.Rect
@@ -117,6 +119,8 @@ func fromBridgeInspectInfo(info corebridge.InspectInfo) InspectInfo {
 		Hidden:      info.Hidden,
 		Disabled:    info.Disabled,
 		Private:     info.Private,
+		Focusable:   info.Focusable,
+		Focused:     info.Focused,
 		Bounds:      fromBridgeRect(info.Bounds),
 		ClipRect:    fromBridgeRect(info.ClipRect),
 		VisibleRect: fromBridgeRect(info.VisibleRect),

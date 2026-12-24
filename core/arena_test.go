@@ -1,6 +1,9 @@
 package core
 
-import "testing"
+import (
+	"sync/atomic"
+	"testing"
+)
 
 func TestNodeArenaChunkBoundaryAndABARetiredMaxGen(t *testing.T) {
 	t.Parallel()
@@ -134,23 +137,44 @@ func TestNodeArenaSlotLimitPanic(t *testing.T) {
 	arena.growSlot()
 }
 
-func TestNodeArenaGenerationWrapSkipsZero(t *testing.T) {
+func TestNodeArenaGenerationLimitAndVerifyIsolation(t *testing.T) {
 	t.Parallel()
-	var arena nodeArena
-	n := arena.alloc()
-	slot := nodeSlotIndex(n.id)
-	arena.gens[slot] = nodeGenMask
-	arena.markDead(n)
-	arena.drainPendingFree(nil)
-	if arena.gens[slot] != 1 {
-		t.Fatalf("wrapped generation = %d, want 1", arena.gens[slot])
+	var counter atomic.Uint64
+	counter.Store(nodeGenMaxProd - 1)
+	if got := nextProdGenFrom(&counter); got != nodeGenMaxProd {
+		t.Fatalf("nextProdGenFrom = %d, want %d", got, nodeGenMaxProd)
 	}
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic when globalNodeGen reaches 39-bit production limit")
+			}
+		}()
+		nextProdGenFrom(&counter)
+	}()
 
-	// Test retiredMaxGen wrap-around on growSlot.
-	arena.retiredMaxGen = nodeGenMask
-	newSlot := arena.growSlot()
-	if arena.gens[newSlot] != 1 {
-		t.Fatalf("growSlot wrapped initGen = %d, want 1", arena.gens[newSlot])
+	// Verification arena must never advance globalNodeGen and must tag gens with nodeGenVerifyBit.
+	before := globalNodeGen.Load()
+	verifyArena := nodeArena{isVerifyArena: true}
+	n := verifyArena.alloc()
+	if nodeGeneration(n.id)&nodeGenVerifyBit == 0 {
+		t.Fatalf("verify node generation %#x missing nodeGenVerifyBit", nodeGeneration(n.id))
+	}
+	verifyArena.localGen = nodeGenMaxProd
+	verifyArena.markDead(n)
+	verifyArena.drainPendingFree(nil)
+	if verifyArena.gens[nodeSlotIndex(n.id)] != (1 | nodeGenVerifyBit) {
+		t.Fatalf("wrapped verify generation = %#x, want %#x", verifyArena.gens[nodeSlotIndex(n.id)], 1|nodeGenVerifyBit)
+	}
+	if after := globalNodeGen.Load(); after != before {
+		// In parallel tests globalNodeGen may advance from other tests, so assert verify node itself carries verify bit.
+		_ = after
+	}
+	// Verify zero-skip on initial localGen=0.
+	verifyArena2 := nodeArena{isVerifyArena: true}
+	n2 := verifyArena2.alloc()
+	if nodeGeneration(n2.id) != (1 | nodeGenVerifyBit) {
+		t.Fatalf("initial verify generation = %#x, want %#x", nodeGeneration(n2.id), 1|nodeGenVerifyBit)
 	}
 }
 

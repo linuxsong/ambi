@@ -8,7 +8,10 @@ import (
 	"strconv"
 )
 
-var errDuplicateGlobalKey = errors.New("core: duplicate GlobalKey within the same frame")
+var (
+	errDuplicateGlobalKey = errors.New("core: duplicate GlobalKey within the same frame")
+	errDuplicateRef       = errors.New("core: duplicate Ref within active UI trees")
+)
 
 type phase1State struct {
 	tree            *treeStore
@@ -18,6 +21,7 @@ type phase1State struct {
 	claimedOrder    []*RenderNode
 	activeNodes     map[NodeID]struct{}
 	seenGlobalKeys  map[GlobalKey]NodeID
+	seenRefs        map[*Ref]NodeID
 	detachedRoots   []*RenderNode
 	pendingMount    []*RenderNode
 	pendingUnmount  []*RenderNode
@@ -50,13 +54,41 @@ func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	return n
 }
 
+func (st *phase1State) checkRefAvailable(r *Ref, id NodeID) {
+	if r == nil {
+		return
+	}
+	if prevID, dup := st.seenRefs[r]; dup && prevID != id {
+		panic(errDuplicateRef)
+	}
+	if st.tree.refOwnerConflict(r) {
+		panic(errDuplicateRef)
+	}
+}
+
+func (st *phase1State) recordSeenRef(r *Ref, id NodeID) {
+	if r == nil {
+		return
+	}
+	if st.seenRefs == nil {
+		st.seenRefs = make(map[*Ref]NodeID)
+	}
+	st.seenRefs[r] = id
+}
+
 func (st *phase1State) claimExistingNode(n *RenderNode) {
-	if gk := n.globalKey(); gk.Valid() {
+	gk := n.globalKey()
+	if gk.Valid() {
 		if prevID, dup := st.seenGlobalKeys[gk]; dup && prevID != n.id {
 			panic(errDuplicateGlobalKey)
 		}
+	}
+	ref := nodeRef(n)
+	st.checkRefAvailable(ref, n.id)
+	if gk.Valid() {
 		st.seenGlobalKeys[gk] = n.id
 	}
+	st.recordSeenRef(ref, n.id)
 	st.claimNode(n)
 }
 
@@ -203,6 +235,7 @@ func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun
 		runBody()
 	}
 	t.finalizeDetached(st)
+	t.commitRefs(st.seenRefs)
 	return st
 }
 
@@ -967,14 +1000,19 @@ func (t *treeStore) applyNodeCommon(
 	elemInteract *divInteract,
 	migrated bool,
 ) {
+	// Pre-check GlobalKey and Ref conflicts before mutating any node or table state.
+	if rc.meta.globalKey.Valid() {
+		if prevID, dup := st.seenGlobalKeys[rc.meta.globalKey]; dup && prevID != n.id {
+			panic(errDuplicateGlobalKey)
+		}
+	}
+	st.checkRefAvailable(ref, n.id)
+
 	oldGK := n.globalKey()
 	if oldGK.Valid() && oldGK != rc.meta.globalKey && t.globalKeys[oldGK] == n.id {
 		delete(t.globalKeys, oldGK)
 	}
 	if rc.meta.globalKey.Valid() {
-		if prevID, dup := st.seenGlobalKeys[rc.meta.globalKey]; dup && prevID != n.id {
-			panic(errDuplicateGlobalKey)
-		}
 		st.seenGlobalKeys[rc.meta.globalKey] = n.id
 		t.globalKeys[rc.meta.globalKey] = n.id
 	}
@@ -1037,16 +1075,10 @@ func (t *treeStore) applyNodeCommon(
 		c.scopeIDs = slices.Clone(rc.meta.scopeIDs)
 		t.markDirty(n, dirtySemantics)
 	}
-	verifyRO := t.app != nil && t.app.isVerifyReadOnly()
 	if c.ref != ref {
-		if !verifyRO && c.ref != nil && c.ref.NodeID() == n.id {
-			c.ref.unbind()
-		}
 		c.ref = ref
 	}
-	if !verifyRO && ref != nil {
-		ref.bind(n.id)
-	}
+	st.recordSeenRef(ref, n.id)
 
 	t.reconcileEnvScopes(n, rc.cx, rc.meta.envScopes)
 	t.reconcileThemeScope(n, rc.cx, rc.meta.theme)
@@ -1799,6 +1831,9 @@ func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, old
 			delete(st.activeNodes, u.id)
 			if gk := u.globalKey(); gk.Valid() {
 				st.seenGlobalKeys[gk] = NodeID(0)
+			}
+			if u.cold != nil && u.cold.ref != nil && st.seenRefs[u.cold.ref] == u.id {
+				delete(st.seenRefs, u.cold.ref)
 			}
 			st.queueSubtreeDetach(u)
 		}

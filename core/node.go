@@ -53,6 +53,7 @@ type subtreeFlags uint8
 const (
 	subHasPrivate subtreeFlags = 1 << iota
 	subHasOpaque
+	subHasFocus
 )
 
 type nodeKind uint8

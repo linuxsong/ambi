@@ -247,6 +247,16 @@ func (a *App) drainExternalPosts() {
 	completed = true
 }
 
+func (a *App) isExtDraining() bool {
+	if a == nil {
+		return false
+	}
+	a.postMu.Lock()
+	draining := a.extDraining
+	a.postMu.Unlock()
+	return draining
+}
+
 func (a *App) removeWindow(win *Window) {
 	if a == nil {
 		return
@@ -312,6 +322,11 @@ func (a *App) closeApp() {
 	a.bindings = nil
 	a.actions = nil
 	a.actionHandlers = nil
+	a.errLedger.reset()
+	a.onError = nil
+	clear(a.pendingOnErrors)
+	a.pendingOnErrors = nil
+	a.pendingOnErrorDropped = 0
 	a.postMu.Unlock()
 	for _, entry := range hooks {
 		entry.hook.OnAppClosing()

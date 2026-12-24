@@ -368,6 +368,9 @@ func (p *framePipeline) markStaticStyleDirty(
 	if effMask&inhTheme != 0 && styleUsesThemeShadow(rs) {
 		p.tree.markDirty(n, dirtySummary)
 	}
+	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
+		p.tree.markDirty(n, dirtyPaint|dirtySummary)
+	}
 }
 
 func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
@@ -544,7 +547,7 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 		if app != nil && app.canFlushNow() && app.hasPendingPostWork() {
 			if committed && r == nil {
 				app.flushAfterBatch()
-			} else {
+			} else if app.hasNonErrorPostWork() {
 				app.schedulePostIfReady()
 			}
 		}
@@ -653,6 +656,9 @@ func (p *framePipeline) applyDynamicDiffDirty(
 	}
 	if n.flags&flagDisabled != prevFlags&flagDisabled || n.flags&flagPrivate != prevFlags&flagPrivate {
 		p.tree.markDirty(n, dirtySemantics)
+	}
+	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
+		p.tree.markDirty(n, dirtyPaint|dirtySummary)
 	}
 	if isPaintOnlyStyleChange(old, next, th) {
 		if *old != *next || effMask&inhTheme != 0 || prevOpacity != n.opacity {

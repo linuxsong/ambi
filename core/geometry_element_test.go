@@ -157,8 +157,18 @@ func TestNodeIDBitPackingAndRef(t *testing.T) {
 		t.Fatalf("Ref.NodeID = %d, want %d", ref.NodeID(), id)
 	}
 	ref.unbind()
-	if ref.NodeID() != 0 {
-		t.Fatalf("unbound Ref.NodeID = %d, want 0", ref.NodeID())
+	if ref.NodeID() != 0 || ref.ownerTree != nil {
+		t.Fatalf("unbound Ref = (%d, %p), want (0, nil)", ref.NodeID(), ref.ownerTree)
+	}
+
+	tree := newTreeStore(NewApp())
+	ref.bindToTree(tree, id)
+	if ref.NodeID() != id || ref.ownerTree != tree {
+		t.Fatalf("bindToTree Ref = (%d, %p), want (%d, %p)", ref.NodeID(), ref.ownerTree, id, tree)
+	}
+	ref.unbind()
+	if ref.NodeID() != 0 || ref.ownerTree != nil {
+		t.Fatalf("unbind after bindToTree Ref = (%d, %p), want (0, nil)", ref.NodeID(), ref.ownerTree)
 	}
 }
 

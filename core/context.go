@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"io"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -199,41 +200,39 @@ func phaseAllowsImmediateFlush(p framePhase) bool {
 
 // App holds isolated per-application reactive scheduling and lifecycle phase state.
 type App struct {
-	thread           threadGuard //nolint:unused // read under ambi_dev or race build tags.
-	phase            framePhase
-	computedDepth    int
-	verifyCtx        *verifyReadContext
-	notifySeq        uint64
-	batchDepth       int
-	flushingSelDepth int
-	postScheduled    bool
-	draining         bool
-	inPostHook       bool
-	postHook         func()
-	postQueue        []func()
-	pendingEffects   []*effectNode
-	pendingSel       []*selectorCore
-	diagnostics      []error
-	bindings         []KeyBinding
-	actions          *actionRegistry
-	actionHandlers   map[string]ActionHandler
-	theme            *Theme
-	layoutDir        LayoutDirection
-	windows          []*Window
-	postMu           sync.Mutex
-	alive            bool
-	closedCh         chan struct{}
-	extPostQueue     []func()
-	extDraining      bool
-	agentHooks       []agentHookEntry
-	uiGID            atomic.Uint64
-}
-
-func (a *App) recordAppError(err error) {
-	if a == nil || err == nil {
-		return
-	}
-	a.diagnostics = append(a.diagnostics, err)
+	thread                threadGuard //nolint:unused // read under ambi_dev or race build tags.
+	phase                 framePhase
+	computedDepth         int
+	verifyCtx             *verifyReadContext
+	notifySeq             uint64
+	batchDepth            int
+	flushingSelDepth      int
+	postScheduled         bool
+	draining              bool
+	inPostHook            bool
+	postHook              func()
+	postQueue             []func()
+	pendingEffects        []*effectNode
+	pendingSel            []*selectorCore
+	errLedger             errorLedger
+	onError               func(error)
+	pendingOnErrors       []error
+	pendingOnErrorDropped int
+	inOnError             bool
+	stderrOut             io.Writer
+	bindings              []KeyBinding
+	actions               *actionRegistry
+	actionHandlers        map[string]ActionHandler
+	theme                 *Theme
+	layoutDir             LayoutDirection
+	windows               []*Window
+	postMu                sync.Mutex
+	alive                 bool
+	closedCh              chan struct{}
+	extPostQueue          []func()
+	extDraining           bool
+	agentHooks            []agentHookEntry
+	uiGID                 atomic.Uint64
 }
 
 func (a *App) effectivePhase() framePhase {
@@ -251,7 +250,7 @@ func (a *App) canFlushNow() bool {
 }
 
 func (a *App) schedulePostIfReady() {
-	if a != nil && !a.postScheduled && a.flushingSelDepth == 0 && a.canFlushNow() && a.hasPendingPostWork() {
+	if a != nil && !a.postScheduled && a.flushingSelDepth == 0 && a.canFlushNow() && a.hasSchedulablePostWork() {
 		a.schedulePost()
 	}
 }
@@ -263,8 +262,16 @@ func hasPendingSelectors(app *App, sink *notifyPass) bool {
 	return sink != nil && (sink.selCount > 0 || len(sink.selectors) > 0)
 }
 
-func (a *App) hasPendingPostWork() bool {
+func (a *App) hasNonErrorPostWork() bool {
 	return a != nil && (len(a.pendingSel) > 0 || len(a.pendingEffects) > 0 || len(a.postQueue) > 0)
+}
+
+func (a *App) hasPendingPostWork() bool {
+	return a != nil && (a.hasNonErrorPostWork() || a.hasPendingOnErrors())
+}
+
+func (a *App) hasSchedulablePostWork() bool {
+	return a != nil && (a.hasNonErrorPostWork() || (!a.inOnError && a.hasPendingOnErrors()))
 }
 
 func (a *App) hasPendingExternalPostOrDraining() bool {
@@ -410,8 +417,10 @@ func (a *App) withPhase(p framePhase, fn func()) {
 			a.flushAfterBatch()
 			return
 		}
-		// During panic unwinding, skip user Selector callbacks but keep queued work scheduled.
-		a.schedulePostIfReady()
+		// During panic unwinding, skip user Selector and OnError callbacks so the original panic propagates cleanly.
+		if a.hasNonErrorPostWork() {
+			a.schedulePostIfReady()
+		}
 	}()
 	fn()
 	completed = true
@@ -470,8 +479,10 @@ func (a *App) endBatch(completed bool) {
 		a.flushAfterBatch()
 		return
 	}
-	// During panic unwinding, skip user Selector callbacks but keep queued work scheduled.
-	a.schedulePostIfReady()
+	// During panic unwinding, skip user Selector and OnError callbacks so the original panic propagates cleanly.
+	if a.hasNonErrorPostWork() {
+		a.schedulePostIfReady()
+	}
 }
 
 // Batch defers reactive selector reconciliations and Effect microtask scheduling
@@ -501,7 +512,15 @@ func (a *App) flushAfterBatch() {
 	}
 	completed := false
 	defer func() {
-		pass.finishOnExit(completed)
+		pass.finalizeWithoutSchedule()
+		if completed {
+			a.flushPendingOnErrors()
+			a.schedulePostIfReady()
+			return
+		}
+		if a.hasNonErrorPostWork() {
+			a.schedulePostIfReady()
+		}
 	}()
 	pass.flushSelectors()
 	completed = true
@@ -541,17 +560,26 @@ func (a *App) drainPost() {
 		return
 	}
 	a.checkUIThread("drainPost")
-	prevPhase := a.phase
-	a.phase = phaseDraining
-	a.draining = true
 	a.postScheduled = false
-	defer func() {
-		a.phase = prevPhase
-		a.draining = false
-		a.schedulePostIfReady()
-	}()
-	a.drainPostQueue()
-	a.drainPendingEffects()
+	runDrain := func() {
+		prevPhase := a.phase
+		a.phase = phaseDraining
+		a.draining = true
+		completed := false
+		defer func() {
+			a.phase = prevPhase
+			a.draining = false
+			if !completed && a.hasNonErrorPostWork() {
+				a.schedulePostIfReady()
+			}
+		}()
+		a.drainPostQueue()
+		a.drainPendingEffects()
+		completed = true
+	}
+	runDrain()
+	a.flushPendingOnErrors()
+	a.schedulePostIfReady()
 }
 
 func (a *App) runPostBatch(batch []func()) {
@@ -616,7 +644,6 @@ func (a *App) drainPendingEffects() {
 	depth := 0
 	for len(a.pendingEffects) > 0 || len(a.pendingSel) > 0 {
 		if depth >= maxEffectFlushDepth {
-			a.diagnostics = append(a.diagnostics, fmt.Errorf("core: effect flush depth exceeded %d", maxEffectFlushDepth))
 			for _, eff := range a.pendingEffects {
 				eff.queued = false
 			}
@@ -629,6 +656,8 @@ func (a *App) drainPendingEffects() {
 			}
 			clear(a.pendingSel)
 			a.pendingSel = a.pendingSel[:0]
+			// Clear runaway queues before dispatching OnError so a panicking handler cannot wedge queued flags.
+			a.recordAppError(fmt.Errorf("core: effect flush depth exceeded %d", maxEffectFlushDepth))
 			break
 		}
 		if len(a.pendingSel) > 0 {

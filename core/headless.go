@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -12,8 +13,9 @@ import (
 )
 
 const (
-	defaultHeadlessWidth  float32 = 640
-	defaultHeadlessHeight float32 = 480
+	defaultHeadlessWidth    float32 = 640
+	defaultHeadlessHeight   float32 = 480
+	maxHeadlessSettleFrames         = 64
 )
 
 var (
@@ -31,9 +33,12 @@ type Window struct {
 	active       bool
 	hidden       bool
 	closed       bool
+	headless     bool
 	hideGen      uint64
 	onNeedsFrame func()
 	input        inputRouter
+	focus        focusState
+	errLedger    errorLedger
 }
 
 func (w *Window) flushPostEventsIfSafe() {
@@ -151,6 +156,8 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 		Hidden:      n.flags&flagHidden != 0,
 		Disabled:    n.flags&flagDisabled != 0,
 		Private:     n.flags&flagPrivate != 0,
+		Focusable:   n.flags&flagFocusable != 0,
+		Focused:     n.flags&flagHasFocus != 0,
 		Bounds:      toBridgeRect(n.bounds),
 		ClipRect:    toBridgeRect(n.clipRect),
 		VisibleRect: toBridgeRect(n.bounds.Intersect(n.clipRect)),
@@ -361,10 +368,13 @@ func updatePositiveDim(dst *float32, next float32) bool {
 }
 
 type headlessCore struct {
-	app     *App
-	ownsApp bool
-	win     *Window
-	closed  bool
+	app                 *App
+	ownsApp             bool
+	win                 *Window
+	closed              bool
+	closedSnapshotReady bool
+	closedErrors        []error
+	closingDupErrors    []error
 }
 
 func (hc *headlessCore) isClosed() bool {
@@ -443,6 +453,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		pipeline: pipe,
 		fonts:    fonts,
 		active:   true,
+		headless: true,
 	}
 	win.input.win = win
 	tree.win = win
@@ -485,7 +496,18 @@ func (hc *headlessCore) Close() {
 	}
 	win.closed = true
 	win.input.retireAll(deliverySilent)
-	defer func() {
+	pipe := win.pipeline
+	finalized := false
+	finalizeClose := func() {
+		if finalized {
+			return
+		}
+		finalized = true
+		hc.closedErrors = hc.collectLiveErrors(hc.closingDupErrors)
+		hc.closedSnapshotReady = true
+		hc.closingDupErrors = nil
+		win.errLedger.reset()
+		win.focus = focusState{}
 		if win.fonts != nil {
 			win.fonts.Close()
 			win.fonts = nil
@@ -500,13 +522,23 @@ func (hc *headlessCore) Close() {
 				app.closeApp()
 			}
 		}
+	}
+	defer func() {
+		if pipe != nil && pipe.lifecycle.drainingUnmounts {
+			pipe.lifecycle.onUnmountBatchDone = finalizeClose
+			return
+		}
+		finalizeClose()
 	}()
 
-	pipe := win.pipeline
 	if pipe == nil || pipe.tree == nil {
 		return
 	}
 	tree := pipe.tree
+	if tree.ids.dirty && tree.rootNode() != nil {
+		tree.ids.rebuild(tree.rootNode(), tree.allowDuplicateIDs)
+	}
+	hc.closingDupErrors = slices.Clone(tree.ids.duplicateErrors)
 	unmountSlots := pipe.lifecycle.unmountSlots
 	discardSlots := pipe.lifecycle.discardSlots
 	collectNode := func(n *RenderNode) {
@@ -530,11 +562,15 @@ func (hc *headlessCore) Close() {
 		})
 	}
 
+	tree.commitRefs(nil)
 	tree.arena.drainPendingFree(nil)
 	tree.rootSub.clearDeps()
 	tree.root = 0
 	tree.ids.reset()
-	pipe.lifecycle = lifecycleHub{}
+	pipe.lifecycle = lifecycleHub{
+		drainingUnmounts:   pipe.lifecycle.drainingUnmounts,
+		onUnmountBatchDone: pipe.lifecycle.onUnmountBatchDone,
+	}
 	pipe.frameRecoveryRounds = 0
 	pipe.oracle = nil
 
@@ -600,21 +636,30 @@ func (hc *headlessCore) Resize(width, height, scale float32) {
 	hc.Frame()
 }
 
-func (hc *headlessCore) Errors() []error {
+func (hc *headlessCore) collectLiveErrors(dupErrors []error) []error {
 	pipe := hc.pipeline()
 	if pipe == nil {
 		return nil
 	}
 	tree := pipe.tree
-	if !hc.isClosed() && tree.ids.dirty {
-		tree.ids.rebuild(tree.rootNode(), tree.allowDuplicateIDs)
-	}
 	var qDiag []error
+	var winEntries []error
+	var dropped int
 	if hc.win != nil {
 		qDiag = hc.win.input.queue.diagnostics
+		winEntries = hc.win.errLedger.entries
+		dropped += hc.win.errLedger.dropped
 	}
-	n := len(tree.nodeErrors) + len(tree.ids.duplicateErrors) + len(qDiag)
+	var appEntries []error
+	if hc.app != nil {
+		appEntries = hc.app.errLedger.entries
+		dropped += hc.app.errLedger.dropped
+	}
+	n := len(tree.nodeErrors) + len(dupErrors) + len(qDiag) + len(appEntries) + len(winEntries)
 	if pipe.lastVerifyErr != nil {
+		n++
+	}
+	if dropped > 0 {
 		n++
 	}
 	if n == 0 {
@@ -622,12 +667,38 @@ func (hc *headlessCore) Errors() []error {
 	}
 	out := make([]error, 0, n)
 	out = append(out, tree.nodeErrors...)
-	out = append(out, tree.ids.duplicateErrors...)
+	out = append(out, dupErrors...)
 	out = append(out, qDiag...)
 	if pipe.lastVerifyErr != nil {
 		out = append(out, pipe.lastVerifyErr)
 	}
+	out = append(out, appEntries...)
+	out = append(out, winEntries...)
+	if dropped > 0 {
+		out = append(out, fmt.Errorf("core: %d diagnostic error(s) dropped", dropped))
+	}
 	return out
+}
+
+func (hc *headlessCore) Errors() []error {
+	if hc == nil {
+		return nil
+	}
+	if hc.closedSnapshotReady {
+		return slices.Clone(hc.closedErrors)
+	}
+	pipe := hc.pipeline()
+	if pipe == nil {
+		return nil
+	}
+	if hc.closed {
+		return hc.collectLiveErrors(hc.closingDupErrors)
+	}
+	tree := pipe.tree
+	if tree.ids.dirty {
+		tree.ids.rebuild(tree.rootNode(), tree.allowDuplicateIDs)
+	}
+	return hc.collectLiveErrors(tree.ids.duplicateErrors)
 }
 
 func (hc *headlessCore) EnableManualClock() {
@@ -794,6 +865,88 @@ func (hc *headlessCore) SetWindowActive(active bool) {
 	hc.win.setActive(active)
 }
 
+func (hc *headlessCore) FocusedNode() uint64 {
+	if hc.isClosed() {
+		return 0
+	}
+	return uint64(hc.win.focus.nodeID)
+}
+
+func (hc *headlessCore) FocusVisible() bool {
+	if hc.isClosed() {
+		return false
+	}
+	return hc.win.focus.focusVisible
+}
+
+func (hc *headlessCore) Focus(id uint64) {
+	if hc.isClosed() {
+		return
+	}
+	checkWindowStateWriteAllowed(hc.app, hc.win.pipeline, "Window.Focus")
+	hc.win.requestFocusNode(NodeID(id))
+}
+
+func (hc *headlessCore) Blur() {
+	if hc.isClosed() {
+		return
+	}
+	checkWindowStateWriteAllowed(hc.app, hc.win.pipeline, "Window.Blur")
+	hc.win.requestBlur()
+}
+
+func (hc *headlessCore) isInNonSettleableContext() bool {
+	if hc == nil || hc.app == nil || hc.win == nil || hc.win.pipeline == nil {
+		return false
+	}
+	a := hc.app
+	w := hc.win
+	p := w.pipeline
+	return a.batchDepth > 0 ||
+		a.flushingSelDepth > 0 ||
+		a.draining ||
+		a.isExtDraining() ||
+		a.inOnError ||
+		w.input.dispatchDepth > 0 ||
+		w.input.flush.phase != flushIdle ||
+		w.input.queue.draining ||
+		p.producingFrame ||
+		p.lifecycle.drainingPostEvents ||
+		p.lifecycle.drainingUnmounts
+}
+
+func (hc *headlessCore) hasPendingSettleWork() bool {
+	if hc.isClosed() {
+		return false
+	}
+	p := hc.win.pipeline
+	return hc.app.hasPendingPostWork() ||
+		hc.app.hasPendingExternalPostOrDraining() ||
+		p.hasPendingLifecycleWork() ||
+		p.hasUnsettledFrameWork() ||
+		hc.win.input.canDrainPendingInputs()
+}
+
+func (hc *headlessCore) Settle() {
+	if hc.isClosed() {
+		return
+	}
+	p := hc.win.pipeline
+	checkFrameStartAllowed(hc.app, p, "Window.Settle")
+	if hc.isInNonSettleableContext() {
+		panic(lifecyclePhaseError{op: "Window.Settle", phase: "non-settleable context"})
+	}
+	for range maxHeadlessSettleFrames {
+		if hc.isClosed() || !hc.hasPendingSettleWork() {
+			return
+		}
+		hc.Frame()
+	}
+	if !hc.isClosed() && hc.hasPendingSettleWork() {
+		hc.win.reportWindowError(fmt.Errorf("core: Settle exceeded maximum of %d frames", maxHeadlessSettleFrames))
+	}
+}
+
 func (hc *headlessCore) Counters() corebridge.FrameCounters {
 	pipe := hc.pipeline()
 	if pipe == nil {
@@ -811,14 +964,10 @@ func (hc *headlessCore) VerifyIncremental() error {
 		return p.lastVerifyErr
 	}
 	if hc.app.isBusyOrPending() ||
+		hc.isInNonSettleableContext() ||
 		p.hasPendingLifecycleWork() ||
 		p.hasUnsettledFrameWork() ||
-		hc.win.input.dispatchDepth > 0 ||
-		hc.win.input.hasPendingWork() ||
-		hc.win.input.flush.phase != flushIdle ||
-		hc.win.input.queue.draining ||
-		p.producingFrame ||
-		p.lifecycle.drainingPostEvents {
+		hc.win.input.hasPendingWork() {
 		return errVerifyIncrementalPendingWork
 	}
 	preTree := clonePreFrameTree(p.tree)

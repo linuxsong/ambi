@@ -200,6 +200,52 @@ func (h *Headless) Frame() {
 	h.handle.Frame()
 }
 
+// Settle repeatedly executes Frame until the window has no pending post work,
+// lifecycle work, frame work, or drainable input, up to a bounded frame limit.
+// Unlike Frame, Settle panics with a lifecycle error when called inside a
+// non-settleable context (such as Batch, pointer dispatch, post callback, or OnError).
+func (h *Headless) Settle() {
+	if h.isNil() {
+		return
+	}
+	h.handle.Settle()
+}
+
+// FocusedNode returns the currently committed focused NodeID for this window,
+// or 0 for nil, zero-value, closed, or unfocused windows.
+func (h *Headless) FocusedNode() core.NodeID {
+	if h.isNil() {
+		return 0
+	}
+	return core.NodeID(h.handle.FocusedNode())
+}
+
+// FocusVisible reports whether the committed focus ring is currently visible.
+func (h *Headless) FocusVisible() bool {
+	if h.isNil() {
+		return false
+	}
+	return h.handle.FocusVisible()
+}
+
+// Focus queues a programmatic focus request (with focusVisible=true) without
+// automatically running a frame. Call Frame or Settle to commit the transition.
+func (h *Headless) Focus(id core.NodeID) {
+	if h.isNil() {
+		return
+	}
+	h.handle.Focus(uint64(id))
+}
+
+// Blur queues an explicit focus clear request without automatically running a
+// frame. Call Frame or Settle to commit the transition.
+func (h *Headless) Blur() {
+	if h.isNil() {
+		return
+	}
+	h.handle.Blur()
+}
+
 // Resize updates the logical viewport dimensions and scale factor and renders a
 // frame when any positive finite value changes.
 func (h *Headless) Resize(width, height, scale float32) {

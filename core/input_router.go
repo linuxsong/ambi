@@ -1096,6 +1096,7 @@ func (r *inputRouter) handleDown(ev PointerEvent) {
 	sess.hasLastPos = true
 	ev.Primary = sess.primary
 	prevButtons := sess.downButtons
+	seqBefore := r.win.focus.pendingSeq
 	mask, _ := ev.Button.Mask()
 	btnIdx, _ := buttonIndex(ev.Button)
 
@@ -1136,6 +1137,7 @@ func (r *inputRouter) handleDown(ev PointerEvent) {
 	if sessIdx < 0 || r.pointers[sessIdx].capture.targetID.Valid() {
 		return
 	}
+	r.applyDefaultPointerFocus(ev, prevButtons, seqBefore, chain)
 	if r.isContextMenuTrigger(ev) && len(chain) > 0 {
 		if r.contextMenuPolicy == contextMenuOnDown {
 			if r.handleContextMenuOnDown(chain, ev, btnIdx, mask) {
@@ -1161,6 +1163,50 @@ func (r *inputRouter) handleDown(ev PointerEvent) {
 	if ev.Button == PointerButtonPrimary {
 		r.initPendingDrag(sess, chain, ev.Position)
 	}
+}
+
+func (r *inputRouter) canApplyDefaultPointerFocus(ev PointerEvent, prevButtons PointerButtons, seqBefore uint64) bool {
+	if r == nil || r.win == nil || r.win.focus.pendingSeq != seqBefore {
+		return false
+	}
+	return ev.Primary && ev.Button == PointerButtonPrimary && prevButtons == 0 && !r.isContextMenuTrigger(ev)
+}
+
+func (r *inputRouter) findFocusableTarget(chain []NodeID) NodeID {
+	t := r.tree()
+	if t == nil {
+		return 0
+	}
+	// chain is ordered root-to-leaf; scan from innermost hit node outward.
+	for _, id := range slices.Backward(chain) {
+		if canReceiveFocus(t, t.arena.resolve(id)) {
+			return id
+		}
+	}
+	return 0
+}
+
+func (r *inputRouter) applyDefaultPointerFocus(ev PointerEvent, prevButtons PointerButtons, seqBefore uint64, chain []NodeID) {
+	if !r.canApplyDefaultPointerFocus(ev, prevButtons, seqBefore) {
+		return
+	}
+	f := &r.win.focus
+	target := r.findFocusableTarget(chain)
+	if target.Valid() {
+		if f.nodeID == target && !f.focusVisible && f.pending.kind == focusIntentNone {
+			return
+		}
+		f.pending = pendingFocusIntent{kind: focusIntentNode, nodeID: target, visible: false}
+		f.pendingSeq++
+		r.win.wakeIfNeedsNextFrame()
+		return
+	}
+	if f.nodeID == 0 && !f.focusVisible && f.pending.kind == focusIntentNone {
+		return
+	}
+	f.pending = pendingFocusIntent{kind: focusIntentBlur}
+	f.pendingSeq++
+	r.win.wakeIfNeedsNextFrame()
 }
 
 func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask PointerButtons, ev PointerEvent) {

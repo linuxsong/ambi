@@ -44,7 +44,7 @@ func (w *Window) wakeIfPendingDeferredWork() {
 	if !w.canWakeHost() {
 		return
 	}
-	if w.pipeline.lifecycle.hasPostEvents() || w.input.hasPendingWork() {
+	if w.pipeline.lifecycle.hasPostEvents() || w.input.hasPendingWork() || w.hasPendingFocusSettlement() || w.app.hasPendingOnErrors() {
 		w.input.wakeIfNeeded(true)
 	}
 }
@@ -53,7 +53,7 @@ func (w *Window) wakeIfNeedsNextFrame() {
 	if !w.canWakeHost() {
 		return
 	}
-	if w.pipeline.hasUnsettledFrameWork() || w.pipeline.lifecycle.hasPostEvents() || w.input.hasPendingWork() {
+	if w.pipeline.hasUnsettledFrameWork() || w.pipeline.lifecycle.hasPostEvents() || w.input.hasPendingWork() || w.app.hasPendingOnErrors() {
 		w.input.wakeIfNeeded(true)
 	}
 }
@@ -338,6 +338,7 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 	if r.lastFlushedFullDirtySeq != t.fullDirtySeq ||
 		t.ids.dirty ||
 		p.viewportChanged() ||
+		w.hasPendingFocusSettlement() ||
 		t.rootSub.state == computedDirty ||
 		(root != nil && root.dirty&fastLogicalDirty != 0) {
 		return true

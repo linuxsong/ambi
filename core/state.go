@@ -374,10 +374,14 @@ func (p *notifyPass) flushSelectors() {
 	}
 }
 
-func (p *notifyPass) finalize() {
+func (p *notifyPass) finalizeWithoutSchedule() {
 	p.drainEffectsToApp()
 	p.parkSelectorsOnApp()
 	p.clearQueued()
+}
+
+func (p *notifyPass) finalize() {
+	p.finalizeWithoutSchedule()
 	p.app.schedulePostIfReady()
 }
 

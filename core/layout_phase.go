@@ -389,6 +389,9 @@ func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, ch
 			ink = ink.Union(shadowExtentRect(n.bounds, sh))
 		}
 	}
+	if focusRingVisibleFor(n, nodeTheme, p.focusVisible()) {
+		ink = ink.Union(expandRect(n.bounds, focusRingWidth))
+	}
 	if n.layoutID != invalidLayoutID && p.tree != nil && p.tree.layout != nil {
 		cs := p.tree.layout.Layout(n.layoutID).ContentSize
 		n.contentSize = Size{Width: cs.Width, Height: cs.Height}
@@ -414,6 +417,9 @@ func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, ch
 	}
 	if n.flags&flagOpaque != 0 {
 		sub |= subHasOpaque
+	}
+	if n.flags&flagHasFocus != 0 {
+		sub |= subHasFocus
 	}
 	n.inkBounds = ink
 	n.hitExtent = hit

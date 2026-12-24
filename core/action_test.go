@@ -290,3 +290,69 @@ func TestAppActionAndKeyWritePhaseGuards(t *testing.T) {
 		t.Fatal("checkScopedAction(unnamed) expected error")
 	}
 }
+
+func TestAppActionConflictsWithoutRegisteredShadowing(t *testing.T) {
+	t.Parallel()
+
+	t.Run("handler-only conflict", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		a1 := NewAction("item.open", Read)
+		a2 := NewAction("item.open", Mutate)
+		calls := 0
+		app.On(a1.Handle(func(*Cx) error { calls = 1; return nil }))
+		app.On(a2.Handle(func(*Cx) error { calls = 2; return nil }))
+		if len(app.diagnostics) != 1 || !strings.Contains(app.diagnostics[0].Error(), "conflicting definitions") {
+			t.Fatalf("expected 1 conflict diagnostic, got %v", app.diagnostics)
+		}
+		if err := app.actionHandlers["item.open"].run(nil, nil); err != nil || calls != 1 {
+			t.Fatalf("conflict overwrote original handler: err=%v calls=%d", err, calls)
+		}
+		if app.resolveAction("item.open", false) != a1.meta {
+			t.Fatal("active descriptor changed after rejected handler conflict")
+		}
+	})
+
+	t.Run("binding-only conflict", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		a1 := NewAction("item.delete", Sensitive)
+		a2 := NewAction("item.delete", Read)
+		if err := app.BindKeys(Key("mod-d", a1)); err != nil {
+			t.Fatalf("BindKeys err = %v", err)
+		}
+		app.On(a2.Handle(func(*Cx) error { return nil }))
+		app.RegisterActions(a2)
+		if len(app.diagnostics) != 2 {
+			t.Fatalf("expected 2 conflict diagnostics (On + RegisterActions), got %v", app.diagnostics)
+		}
+		if _, exists := app.actionHandlers["item.delete"]; exists {
+			t.Fatal("conflicting App.On must not insert handler")
+		}
+		if app.resolveAction("item.delete", false) != a1.meta {
+			t.Fatal("active descriptor changed after rejected conflicts")
+		}
+	})
+
+	t.Run("register-after-handler conflict", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		a1 := NewAction("item.rename", Mutate)
+		a2 := NewAction("item.rename", Interact)
+		app.On(a1.Handle(func(*Cx) error { return nil }))
+		app.RegisterActions(a2)
+		if err := app.SetKeyBindings(Key("mod-r", a2)); err == nil || !strings.Contains(err.Error(), "conflicting definitions") {
+			t.Fatalf("SetKeyBindings expected conflict against handler, got %v", err)
+		}
+		preview := app.PreviewKeyBindings(Key("mod-r", a2))
+		if len(preview.KeyBindings()) != 0 {
+			t.Fatalf("PreviewKeyBindings must reject conflict against handler, got %+v", preview.KeyBindings())
+		}
+		if len(app.diagnostics) != 2 {
+			t.Fatalf("expected 2 diagnostics (RegisterActions + SetKeyBindings; Preview zero side effect), got %v", app.diagnostics)
+		}
+		if app.resolveAction("item.rename", false) != a1.meta {
+			t.Fatal("active descriptor changed after rejected register/bind conflicts")
+		}
+	})
+}

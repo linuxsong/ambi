@@ -2,7 +2,6 @@ package core
 
 import (
 	"errors"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -82,6 +81,7 @@ func TestParseKeystrokeErrors(t *testing.T) {
 		{in: "ab", wantSub: "unknown key"},
 		{in: "\t", wantSub: "has no key"},
 		{in: "\x07", wantSub: "unknown key"},
+		{in: "\x80", wantSub: "unknown key"},
 		{in: "ctrl-\x00", wantSub: "unknown key"},
 	}
 	for _, tc := range cases {
@@ -161,8 +161,8 @@ func TestKeystrokeStringCheckAndTextMarshaling(t *testing.T) {
 	if err := (Keystroke{Key: "A"}).check(); err == nil || !strings.Contains(err.Error(), "unknown key") {
 		t.Fatalf("upper key check err = %v", err)
 	}
-	if runtime.GOOS == "darwin" && orig.String() != "mod-shift-z" {
-		t.Fatalf("darwin orig.String() = %q", orig.String())
+	if err := (Keystroke{Key: "\x80"}).check(); err == nil || !strings.Contains(err.Error(), "unknown key") {
+		t.Fatalf("invalid utf8 key check err = %v", err)
 	}
 }
 
@@ -181,8 +181,8 @@ func TestKeyBindingValidation(t *testing.T) {
 		t.Fatalf("valid Key() validate err = %v", err)
 	}
 
-	badBind := (Keystroke{Modifiers: modKey(), Key: "s"}).Bind(save)
-	if err := badBind.validate(); err != nil {
+	validBind := (Keystroke{Modifiers: modKey(), Key: "s"}).Bind(save)
+	if err := validBind.validate(); err != nil {
 		t.Fatalf("Bind() validate err = %v", err)
 	}
 

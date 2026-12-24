@@ -167,6 +167,12 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(ContextMenuEvent{}); got != 48 {
 		t.Fatalf("sizeof(ContextMenuEvent) = %d, want 48", got)
 	}
+	if got := unsafe.Sizeof(KeyEvent{}); got > 48 {
+		t.Fatalf("sizeof(KeyEvent) = %d, want <= 48", got)
+	}
+	if got := unsafe.Sizeof(Keystroke{}); got > 24 {
+		t.Fatalf("sizeof(Keystroke) = %d, want <= 24", got)
+	}
 	if got := unsafe.Sizeof(CaptureHandle{}); got != 32 {
 		t.Fatalf("sizeof(CaptureHandle) = %d, want 32", got)
 	}

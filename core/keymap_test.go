@@ -1,6 +1,7 @@
 package core
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -108,6 +109,19 @@ func TestKeyUsesAndConflictsAcrossPlatforms(t *testing.T) {
 		t.Fatalf("Ctrl+Tab KeyUses order mismatch: %+v", ctrlTabUses)
 	}
 
+	ctrlShiftTab := Keystroke{Modifiers: ModifierControl | ModifierShift, Key: KeyTab}
+	if !webViewExitKey(ctrlShiftTab) {
+		t.Fatal("webViewExitKey must recognize Ctrl+Shift+Tab")
+	}
+	ctrlShiftTabBindings := []KeyBinding{ctrlShiftTab.Bind(a2)}
+	ctrlShiftTabUses := keyUsesForBindings(ctrlShiftTabBindings, ctrlShiftTab, "darwin", true)
+	if len(ctrlShiftTabUses) != 2 || ctrlShiftTabUses[0].Builtin != webViewExitUse || ctrlShiftTabUses[1].Action != a2 {
+		t.Fatalf("Ctrl+Shift+Tab KeyUses order mismatch: %+v", ctrlShiftTabUses)
+	}
+	if got := keyConflictsForBindings(ctrlShiftTabBindings, "darwin", true); !slices.Equal(got, []Keystroke{ctrlShiftTab}) {
+		t.Fatalf("Ctrl+Shift+Tab KeyConflicts = %+v, want [%+v]", got, ctrlShiftTab)
+	}
+
 	// Windows includes Alt+F4 / Alt+Space system keys and Control+arrow grid keys.
 	winSysUses := keyUsesForBindings(appBindings, Keystroke{Modifiers: ModifierAlt, Key: KeyF4}, "windows", false)
 	if len(winSysUses) != 2 || winSysUses[0].Action != a1 || winSysUses[1].Builtin != "Windows: close window" {
@@ -199,6 +213,17 @@ func TestPreviewKeyBindingsReplacementAndZeroSideEffects(t *testing.T) {
 		t.Fatalf("nil App preview mismatch: %+v", uses)
 	}
 
+	// Fresh App with nil registries must stay completely unallocated after PreviewKeyBindings.
+	fresh := NewApp()
+	freshPreview := fresh.PreviewKeyBindings(Key("mod-o", a1), Key("bad--key", a1))
+	if len(freshPreview.KeyBindings()) != 1 {
+		t.Fatalf("fresh preview bindings mismatch: %+v", freshPreview.KeyBindings())
+	}
+	if fresh.actions != nil || fresh.bindings != nil || fresh.actionHandlers != nil || len(fresh.diagnostics) != 0 {
+		t.Fatalf("PreviewKeyBindings mutated fresh App: actions=%v bindings=%v handlers=%v diags=%v",
+			fresh.actions, fresh.bindings, fresh.actionHandlers, fresh.diagnostics)
+	}
+
 	app := NewApp()
 	reg := NewAction("doc.reg", Read)
 	regConflict := NewAction("doc.reg", Mutate)
@@ -206,7 +231,12 @@ func TestPreviewKeyBindingsReplacementAndZeroSideEffects(t *testing.T) {
 	if err := app.BindKeys(Key("mod-o", a1)); err != nil {
 		t.Fatalf("BindKeys err = %v", err)
 	}
-	beforeDiags := len(app.diagnostics)
+	beforeBindings := slices.Clone(app.bindings)
+	beforeRegistered := maps.Clone(app.actions.registered)
+	beforeActionBindings := maps.Clone(app.actions.bindings)
+	beforeActive := maps.Clone(app.actions.active)
+	beforeHandlers := maps.Clone(app.actionHandlers)
+	beforeDiags := slices.Clone(app.diagnostics)
 
 	// Allowed in Build and VerifyReadOnly phases without mutating app state.
 	for _, phase := range []framePhase{phaseBuild, phaseVerifyReadOnly} {
@@ -230,14 +260,25 @@ func TestPreviewKeyBindingsReplacementAndZeroSideEffects(t *testing.T) {
 	}
 	app.phase = phaseIdle
 
-	// Confirm zero side effects on app bindings, actions, and diagnostics.
-	if got := app.KeyBindings(); len(got) != 1 || got[0].Action != a1 {
-		t.Fatalf("PreviewKeyBindings mutated app.bindings: %+v", got)
+	// Confirm zero side effects across the full app snapshot.
+	if !slices.Equal(app.bindings, beforeBindings) {
+		t.Fatalf("PreviewKeyBindings mutated app.bindings: got %+v want %+v", app.bindings, beforeBindings)
+	}
+	if !maps.Equal(app.actions.registered, beforeRegistered) ||
+		!maps.Equal(app.actions.bindings, beforeActionBindings) ||
+		!maps.Equal(app.actions.active, beforeActive) {
+		t.Fatal("PreviewKeyBindings mutated app.actions maps")
+	}
+	if len(app.actionHandlers) != len(beforeHandlers) {
+		t.Fatalf("PreviewKeyBindings mutated app.actionHandlers: got %v want %v", app.actionHandlers, beforeHandlers)
+	}
+	if !slices.Equal(app.diagnostics, beforeDiags) {
+		t.Fatalf("PreviewKeyBindings mutated diagnostics: got %v want %v", app.diagnostics, beforeDiags)
+	}
+	if app.resolveAction("doc.reg", false) != reg.meta {
+		t.Fatal("PreviewKeyBindings altered doc.reg resolution")
 	}
 	if app.resolveAction("doc.open", false) != a1.meta {
-		t.Fatal("PreviewKeyBindings mutated app.actions")
-	}
-	if len(app.diagnostics) != beforeDiags {
-		t.Fatalf("PreviewKeyBindings mutated diagnostics: got %d want %d", len(app.diagnostics), beforeDiags)
+		t.Fatal("PreviewKeyBindings altered doc.open resolution")
 	}
 }

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -115,9 +116,9 @@ func parseKeystrokeForOS(s, goos string) (Keystroke, error) {
 		mods = strings.TrimSuffix(trimmed, "--")
 		hasMods = true
 	default:
-		if i := strings.LastIndex(trimmed, "-"); i >= 0 {
-			mods = trimmed[:i]
-			key = trimmed[i+1:]
+		if before, after, ok := strings.CutLast(trimmed, "-"); ok {
+			mods = before
+			key = after
 			hasMods = true
 		} else {
 			key = trimmed
@@ -126,8 +127,8 @@ func parseKeystrokeForOS(s, goos string) (Keystroke, error) {
 
 	var k Keystroke
 	if hasMods {
-		// Split without skipping empty mods so "--", "-a", and "ctrl--a" fail.
-		for _, part := range strings.Split(mods, "-") {
+		// SplitSeq preserves empty segments so "--", "-a", and "ctrl--a" fail.
+		for part := range strings.SplitSeq(mods, "-") {
 			m, ok := parseModifierForOS(strings.ToLower(part), goos)
 			if !ok {
 				return Keystroke{}, fmt.Errorf("bad modifier %q in keystroke %q", part, s)
@@ -177,7 +178,7 @@ func (k Keystroke) check() error {
 	}
 	switch {
 	case k.Key == "":
-		return fmt.Errorf("keystroke has no key")
+		return errors.New("keystroke has no key")
 	case !validKey(k.Key):
 		return fmt.Errorf("unknown key %q", string(k.Key))
 	default:

@@ -556,7 +556,7 @@ func (w *window) detachTreeOnClose() {
 	for _, c := range detachedSheets {
 		if c.hidden {
 			c.syncOcclusion()
-			if c.live() && c.hidden && c.frameRequested && !c.inFrame {
+			if c.live() {
 				c.scheduleFrame()
 			}
 		}

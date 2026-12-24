@@ -472,10 +472,11 @@ func (w *window) handleResize() {
 	if !w.notifyTitleBarAndResize(width, height, scale, true) {
 		return
 	}
-	if w.frameRequested && !w.inFrame && !(w.panel != nil && w.hidden) {
-		inLive := w.liveResizeStart.valid || sendBool(w.view, "inLiveResize")
-		w.deliverFrame(platform.FrameInfo{SyncResize: inLive})
+	if !w.canDeliverSyncFrame() {
+		return
 	}
+	inLive := w.liveResizeStart.valid || sendBool(w.view, "inLiveResize")
+	w.tryDeliverSyncFrame(platform.FrameInfo{SyncResize: inLive}, false)
 }
 
 func (w *window) Target() platform.SurfaceTarget {
@@ -776,9 +777,7 @@ func (w *window) finishHide() {
 	if !w.live() {
 		return
 	}
-	if w.frameRequested && !w.inFrame {
-		w.scheduleFrame() // a request made before Hide waits for the display link
-	}
+	w.scheduleFrame() // a request made before Hide waits for the display link
 	w.h.VisibilityChanged(false)
 }
 
@@ -1115,7 +1114,7 @@ func (w *window) occlusionChanged() {
 	}
 	if !w.occluded() {
 		w.RequestFrame()
-	} else if w.frameRequested && !w.inFrame {
+	} else {
 		// A request made while visible may still be waiting for a display
 		// link that just stopped. Keep that request alive on the timer.
 		w.scheduleFrame()
@@ -1151,9 +1150,7 @@ func (w *window) RequestFrame() {
 		return
 	}
 	w.frameRequested = true
-	if !w.inFrame {
-		w.scheduleFrame()
-	}
+	w.scheduleFrame()
 }
 
 type frameTimerOps struct {
@@ -1260,7 +1257,8 @@ func (w *window) syncFrameTimer(intent frameTimerIntent, now time.Time) {
 }
 
 func (w *window) scheduleFrame() {
-	if w.panel != nil && w.hidden {
+	if w.closed || !w.frameRequested || w.inFrame || (w.panel != nil && w.hidden) ||
+		(w.app != nil && w.app.pasteboardReads > 0) {
 		return
 	}
 	if w.link != 0 {
@@ -1314,7 +1312,7 @@ func (w *window) tick(info platform.FrameInfo) {
 	if w.closed || w.inFrame {
 		return
 	}
-	if w.frameRequested && w.ready {
+	if w.ready {
 		w.deliverFrame(info)
 	}
 	if !w.closed && !w.frameRequested {
@@ -1359,10 +1357,31 @@ func (w *window) timerFired() {
 // there is no prediction.
 func (w *window) runFrame() { w.deliverFrame(platform.FrameInfo{}) }
 
-func (w *window) deliverFrame(info platform.FrameInfo) {
-	if w.app.pasteboardReads > 0 {
+func (w *window) canDeliverSyncFrame() bool {
+	return w.live() && !w.inFrame && w.frameRequested && !(w.panel != nil && w.hidden) &&
+		w.app != nil && w.app.pasteboardReads == 0 && isMainThread()
+}
+
+func (w *window) tryDeliverSyncFrame(info platform.FrameInfo, pauseWhenIdle bool) bool {
+	if !w.canDeliverSyncFrame() {
+		return false
+	}
+	if !w.deliverFrame(info) {
+		return false
+	}
+	if pauseWhenIdle && !w.closed && !w.frameRequested {
+		w.pauseFrames()
+	}
+	return true
+}
+
+func (w *window) deliverFrame(info platform.FrameInfo) bool {
+	if w.closed || w.inFrame || !w.frameRequested || (w.panel != nil && w.hidden) {
+		return false
+	}
+	if w.app != nil && w.app.pasteboardReads > 0 {
 		w.pauseFrames() // the request stays; readPasteboard schedules it
-		return
+		return false
 	}
 	if w.pendingResetPrediction {
 		info.ResetPrediction = true
@@ -1381,9 +1400,8 @@ func (w *window) deliverFrame(info platform.FrameInfo) {
 	} else if w.ax.active && w.ax.updateNeeded && !w.ax.activating && !w.ax.inQuery {
 		w.scheduleAXFlush()
 	}
-	if !w.closed && w.frameRequested {
-		w.scheduleFrame()
-	}
+	w.scheduleFrame()
+	return true
 }
 
 // --- cursor ---

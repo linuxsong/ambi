@@ -118,9 +118,7 @@ func (a *app) readPasteboard(read func()) {
 			a.wakeReclaim()
 		}
 		for _, w := range delegateWindows {
-			if !w.closed && w.frameRequested && !w.inFrame {
-				w.scheduleFrame()
-			}
+			w.scheduleFrame()
 		}
 	}()
 	withPool(read)

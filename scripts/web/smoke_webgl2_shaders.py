@@ -3,7 +3,7 @@
 gate for ADR-084 stage 5A-1.
 
 Verifies all 7 generated shader programs across 4 engines with 0 SKIP:
-1. Chromium (Metal)
+1. Chromium (hardware ANGLE backend: Metal on macOS, Vulkan on Linux)
 2. Chromium (SwiftShader)
 3. Firefox Nightly (isolated profile env)
 4. WebKit
@@ -41,6 +41,16 @@ function compileShader(gl, type, source) {
   const ok = Boolean(gl.getShaderParameter(sh, gl.COMPILE_STATUS));
   const log = gl.getShaderInfoLog(sh) || "";
   return { shader: sh, ok, log };
+}
+
+function drainErrors(gl) {
+  const errs = [];
+  for (;;) {
+    const err = gl.getError();
+    if (err === gl.NO_ERROR) break;
+    errs.push(err);
+  }
+  return errs;
 }
 
 function runAll() {
@@ -102,32 +112,59 @@ function runAll() {
       continue;
     }
 
-    // Enumerate default-block active uniforms.
-    const wantUniforms = new Set([meta.fbFlipUniform]);
+    // Validate sampler textureUnit uniqueness and sampler binding consistency.
+    const seenUnits = new Set();
+    const wantUniformTypes = new Map([[meta.fbFlipUniform, gl.FLOAT_VEC2]]);
     for (const s of meta.samplers) {
-      wantUniforms.add(s.uniformName);
+      if (seenUnits.has(s.textureUnit)) {
+        entry.errors.push(`duplicate textureUnit ${s.textureUnit} for ${s.uniformName}`);
+      }
+      seenUnits.add(s.textureUnit);
+      if (s.needsSampler) {
+        if (s.samplerGroup < 0 || s.samplerBinding < 0) {
+          entry.errors.push(`sampler ${s.uniformName} missing samplerGroup/samplerBinding`);
+        }
+      } else if (s.samplerGroup !== -1 || s.samplerBinding !== -1) {
+        entry.errors.push(`sampler ${s.uniformName} unexpected sampler binding (${s.samplerGroup},${s.samplerBinding})`);
+      }
+      wantUniformTypes.set(s.uniformName, gl.SAMPLER_2D);
     }
+
+    // Enumerate default-block active uniforms and verify types and sizes.
     const activeUniforms = new Set();
+    const blockUniformOffsets = new Map();
     const uCount = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORMS);
     for (let i = 0; i < uCount; i++) {
       const info = gl.getActiveUniform(prog, i);
       const blockIdx = gl.getActiveUniforms(prog, [i], gl.UNIFORM_BLOCK_INDEX)[0];
       if (blockIdx === -1) {
         activeUniforms.add(info.name);
+        const wantType = wantUniformTypes.get(info.name);
+        if (wantType !== undefined && info.type !== wantType) {
+          entry.errors.push(`uniform ${info.name} type=${info.type} != ${wantType}`);
+        }
+        if (info.size !== 1) {
+          entry.errors.push(`uniform ${info.name} size=${info.size} != 1`);
+        }
+      } else {
+        const blockName = gl.getActiveUniformBlockName(prog, blockIdx);
+        const offset = gl.getActiveUniforms(prog, [i], gl.UNIFORM_OFFSET)[0];
+        const fieldName = info.name.includes(".") ? info.name.split(".").pop() : info.name;
+        blockUniformOffsets.set(`${blockName}.${fieldName}`, offset);
       }
     }
-    for (const name of wantUniforms) {
+    for (const name of wantUniformTypes.keys()) {
       if (!activeUniforms.has(name)) {
         entry.errors.push("missing active uniform: " + name);
       }
     }
     for (const name of activeUniforms) {
-      if (!wantUniforms.has(name)) {
+      if (!wantUniformTypes.has(name)) {
         entry.errors.push("unexpected active uniform: " + name);
       }
     }
 
-    // Enumerate active uniform blocks.
+    // Enumerate active uniform blocks and verify dataSize and member offsets.
     const wantBlocks = new Map(meta.uniformBlocks.map((b) => [b.blockName, b]));
     const activeBlocks = new Set();
     const bCount = gl.getProgramParameter(prog, gl.ACTIVE_UNIFORM_BLOCKS);
@@ -143,6 +180,12 @@ function runAll() {
       if (dataSize < spec.minByteSize) {
         entry.errors.push(`uniform block ${name} dataSize=${dataSize} < ${spec.minByteSize}`);
       }
+      for (const f of spec.fields) {
+        const fKey = `${name}.${f.name}`;
+        if (blockUniformOffsets.has(fKey) && blockUniformOffsets.get(fKey) !== f.offset) {
+          entry.errors.push(`uniform field ${fKey} offset=${blockUniformOffsets.get(fKey)} != ${f.offset}`);
+        }
+      }
       const idx = gl.getUniformBlockIndex(prog, name);
       if (idx === gl.INVALID_INDEX) {
         entry.errors.push("INVALID_INDEX for uniform block: " + name);
@@ -156,7 +199,7 @@ function runAll() {
       }
     }
 
-    // Enumerate active vertex attributes.
+    // Enumerate active vertex attributes and verify FLOAT_VEC4 type and locations.
     const wantAttribs = new Map(meta.vertexAttribs.map((a) => [a.name, a]));
     const activeAttribs = new Set();
     const aCount = gl.getProgramParameter(prog, gl.ACTIVE_ATTRIBUTES);
@@ -170,6 +213,9 @@ function runAll() {
       if (!spec) {
         entry.errors.push("unexpected active attribute: " + info.name);
         continue;
+      }
+      if (info.type !== gl.FLOAT_VEC4 || info.size !== 1) {
+        entry.errors.push(`attribute ${info.name} type=${info.type} size=${info.size}, want FLOAT_VEC4[1]`);
       }
       const loc = gl.getAttribLocation(prog, info.name);
       if (loc !== spec.location) {
@@ -187,9 +233,9 @@ function runAll() {
       }
     }
 
-    const glErr = gl.getError();
-    if (glErr !== gl.NO_ERROR) {
-      entry.errors.push("gl.getError()=" + glErr);
+    const glErrs = drainErrors(gl);
+    if (glErrs.length > 0) {
+      entry.errors.push("gl.getError()=" + JSON.stringify(glErrs));
     }
     gl.deleteProgram(prog);
     results.push(entry);
@@ -235,7 +281,7 @@ class QuietHandler(http.server.BaseHTTPRequestHandler):
         return
 
 
-def verify_engine(name: str, browser, url: str, expect_renderer_substr: str | None) -> None:
+def verify_engine(name: str, browser, url: str, expect_renderer_substr: str | None) -> str | None:
     page = browser.new_page()
     errors: list[str] = []
     page.on("pageerror", lambda err: errors.append(f"pageerror: {err}"))
@@ -248,18 +294,18 @@ def verify_engine(name: str, browser, url: str, expect_renderer_substr: str | No
         page.close()
 
     if errors:
-        raise AssertionError(f"[{name}] console/page errors: {errors}")
+        return f"[{name}] console/page errors: {errors}"
     if "fatal" in res:
-        raise AssertionError(f"[{name}] fatal: {res['fatal']}")
+        return f"[{name}] fatal: {res['fatal']}"
 
     renderer_combined = f"{res.get('renderer', '')} | {res.get('glRenderer', '')}"
     print(f"[{name}] renderer={renderer_combined} version={res.get('version')} glsl={res.get('glslVersion')}", flush=True)
     if expect_renderer_substr and expect_renderer_substr not in renderer_combined:
-        raise AssertionError(f"[{name}] expected renderer containing {expect_renderer_substr!r}, got {renderer_combined!r}")
+        return f"[{name}] expected renderer containing {expect_renderer_substr!r}, got {renderer_combined!r}"
 
     results = res.get("results", [])
     if len(results) != 7:
-        raise AssertionError(f"[{name}] expected 7 program results, got {len(results)}")
+        return f"[{name}] expected 7 program results, got {len(results)}"
 
     failures: list[str] = []
     for entry in results:
@@ -274,8 +320,9 @@ def verify_engine(name: str, browser, url: str, expect_renderer_substr: str | No
             failures.append(f"{key} reflection: {err}")
 
     if failures:
-        raise AssertionError(f"[{name}] failures:\n  " + "\n  ".join(failures))
+        return f"[{name}] failures:\n  " + "\n  ".join(failures)
     print(f"[{name}] PASS 7/7 WebGL2 programs compiled, linked, empty infoLog, reflection matched", flush=True)
+    return None
 
 
 def main() -> int:
@@ -283,11 +330,16 @@ def main() -> int:
         print(f"FAIL: missing {SHADERS_MJS}; run go generate ./internal/gpu/browser", file=sys.stderr)
         return 1
 
+    hw_name = "chromium-metal" if sys.platform == "darwin" else "chromium-hw"
+    hw_angle = "metal" if sys.platform == "darwin" else ("d3d11" if sys.platform == "win32" else "vulkan")
+    hw_substr = "Metal" if sys.platform == "darwin" else None
+
     routes = {
         "/": ("text/html; charset=utf-8", INDEX_HTML.encode("utf-8")),
         "/webgl2_shaders_gen.mjs": ("text/javascript; charset=utf-8", SHADERS_MJS.read_bytes()),
     }
     handler = functools.partial(QuietHandler, routes=routes)
+    engine_failures: list[str] = []
     with tempfile.TemporaryDirectory(prefix="ambi-webgl2-smoke-") as tmp_str:
         tmp = Path(tmp_str)
         with socketserver.TCPServer(("127.0.0.1", 0), handler) as httpd:
@@ -297,53 +349,56 @@ def main() -> int:
             thread.start()
             try:
                 with sync_playwright() as p:
-                    # 1. Chromium (Metal)
-                    metal = p.chromium.launch(
-                        headless=True,
-                        channel="chromium",
-                        args=["--use-gl=angle", "--use-angle=metal"],
-                    )
-                    try:
-                        verify_engine("chromium-metal", metal, url, "Metal")
-                    finally:
-                        metal.close()
-
-                    # 2. Chromium (SwiftShader)
-                    swift = p.chromium.launch(
-                        headless=True,
-                        channel="chromium",
-                        args=["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
-                    )
-                    try:
-                        verify_engine("chromium-swiftshader", swift, url, "SwiftShader")
-                    finally:
-                        swift.close()
-
-                    # 3. Firefox Nightly (isolated profile data dirs)
-                    ff_app = tmp / "firefox-app-data"
-                    ff_local = tmp / "firefox-local-data"
-                    ff_app.mkdir(parents=True, exist_ok=True)
-                    ff_local.mkdir(parents=True, exist_ok=True)
-                    ff_env = dict(os.environ)
-                    ff_env["MOZ_APP_DATA"] = str(ff_app)
-                    ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
-                    firefox = p.firefox.launch(headless=True, env=ff_env)
-                    try:
-                        verify_engine("firefox-nightly", firefox, url, None)
-                    finally:
-                        firefox.close()
-
-                    # 4. WebKit
-                    webkit = p.webkit.launch(headless=True)
-                    try:
-                        verify_engine("webkit", webkit, url, None)
-                    finally:
-                        webkit.close()
+                    engines = [
+                        (hw_name, lambda: p.chromium.launch(
+                            headless=True,
+                            channel="chromium",
+                            args=["--use-gl=angle", f"--use-angle={hw_angle}"],
+                        ), hw_substr),
+                        ("chromium-swiftshader", lambda: p.chromium.launch(
+                            headless=True,
+                            channel="chromium",
+                            args=["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+                        ), "SwiftShader"),
+                        ("firefox-nightly", lambda: p.firefox.launch(
+                            headless=True,
+                            env=_firefox_env(tmp),
+                        ), None),
+                        ("webkit", lambda: p.webkit.launch(headless=True), None),
+                    ]
+                    for name, launcher, expect_substr in engines:
+                        try:
+                            browser = launcher()
+                        except Exception as exc:
+                            engine_failures.append(f"[{name}] launch failed: {exc}")
+                            continue
+                        try:
+                            err = verify_engine(name, browser, url, expect_substr)
+                            if err:
+                                engine_failures.append(err)
+                        finally:
+                            browser.close()
             finally:
                 httpd.shutdown()
+                thread.join(timeout=5)
 
+    if engine_failures:
+        for msg in engine_failures:
+            print(f"FAIL: {msg}", file=sys.stderr)
+        return 1
     print(json.dumps({"status": "PASS", "engines": 4, "programsPerEngine": 7, "skipped": 0}))
     return 0
+
+
+def _firefox_env(tmp: Path) -> dict[str, str]:
+    ff_app = tmp / "firefox-app-data"
+    ff_local = tmp / "firefox-local-data"
+    ff_app.mkdir(parents=True, exist_ok=True)
+    ff_local.mkdir(parents=True, exist_ok=True)
+    ff_env = dict(os.environ)
+    ff_env["MOZ_APP_DATA"] = str(ff_app)
+    ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
+    return ff_env
 
 
 if __name__ == "__main__":

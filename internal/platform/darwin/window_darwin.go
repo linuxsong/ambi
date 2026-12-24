@@ -647,18 +647,12 @@ func (w *window) Activate() {
 			return
 		}
 		activateApp(w.app.nsApp)
-		w.reconcileNativeAttachment()
-		w.reconcileChildAttachments()
-		if !w.closed && !w.hidden && w.nsWindow != 0 {
-			if target := deepestAttachedSheet(send(w.nsWindow, "attachedSheet")); target != 0 {
-				send(target, "makeKeyAndOrderFront:", objc.ID(0))
-			}
-		}
+		w.reconcileAttachmentTree()
+		w.focusDeepestAttachedSheet()
 	})
 	if aborted() {
 		if w.hidden && !w.closed {
-			w.detachChildAttachmentsForHideOrTransition()
-			w.detachChildWindowFromParent()
+			w.detachNativeAttachmentsForTransition()
 			withPool(func() { send(w.nsWindow, "orderOut:", objc.ID(0)) })
 			w.syncOcclusion()
 		}
@@ -773,15 +767,9 @@ func (w *window) finishHide() {
 	w.linkFiring = false
 	w.cancelFrameTimer()
 	w.resetPointerState()
-	w.detachChildAttachmentsForHideOrTransition()
-	w.detachChildWindowFromParent()
-	if w.actsAsNativeSheet() {
-		if w.attach == attachSheetActive {
-			w.endSheet()
-		} else if w.attach == attachSheetQueued {
-			w.attach = attachNone
-		}
-	} else {
+	wasQueuedOnly := w.attach == attachSheetQueued
+	nativeEnding := w.detachNativeAttachmentsForTransition()
+	if !nativeEnding && w.attach != attachSheetEnding && !wasQueuedOnly && !w.destroyed && w.nsWindow != 0 {
 		send(w.nsWindow, "orderOut:", objc.ID(0))
 	}
 	w.syncOcclusion()
@@ -808,8 +796,7 @@ func (w *window) fullScreenEntered() {
 	exitNow, nextPending := macShouldExitAfterDidEnter(w.pendingAction)
 	if !exitNow {
 		w.pendingAction = nextPending
-		w.reconcileNativeAttachment()
-		w.reconcileChildAttachments()
+		w.reconcileAttachmentTree()
 		return
 	}
 	w.app.Post(func() {
@@ -822,8 +809,7 @@ func (w *window) fullScreenEntered() {
 		} else {
 			w.pendingAction = kept
 			if !w.hidden {
-				w.reconcileNativeAttachment()
-				w.reconcileChildAttachments()
+				w.reconcileAttachmentTree()
 			}
 		}
 	})
@@ -867,8 +853,7 @@ func (w *window) finishFullScreenExit() {
 		if act == pendingEnterFullScreen {
 			w.postPendingFullScreenEnter()
 		} else {
-			w.reconcileNativeAttachment()
-			w.reconcileChildAttachments()
+			w.reconcileAttachmentTree()
 		}
 		return
 	}
@@ -887,8 +872,7 @@ func (w *window) finishFullScreenExit() {
 	case pendingEnterFullScreen:
 		w.postPendingFullScreenEnter()
 	default:
-		w.reconcileNativeAttachment()
-		w.reconcileChildAttachments()
+		w.reconcileAttachmentTree()
 	}
 }
 
@@ -899,16 +883,14 @@ func (w *window) postPendingFullScreenEnter() {
 	w.app.Post(func() {
 		if !w.live() || w.hidden || !w.isGeomIdle() || w.pendingAction != pendingEnterFullScreen {
 			if w.live() && !w.hidden && !w.isFullScreenTransition() {
-				w.reconcileNativeAttachment()
-				w.reconcileChildAttachments()
+				w.reconcileAttachmentTree()
 			}
 			return
 		}
 		w.pendingAction = pendingNone
 		w.SetFullScreen(true)
 		if w.live() && !w.hidden && w.isGeomIdle() {
-			w.reconcileNativeAttachment()
-			w.reconcileChildAttachments()
+			w.reconcileAttachmentTree()
 		}
 	})
 }
@@ -939,8 +921,7 @@ func (w *window) fullScreenEnterFailed() {
 	if act == pendingMaximize || act == pendingUnmaximize {
 		w.applyDirectionalMaximized(act == pendingMaximize, optionalRect{})
 	}
-	w.reconcileNativeAttachment()
-	w.reconcileChildAttachments()
+	w.reconcileAttachmentTree()
 }
 
 // fullScreenExitFailed runs when the window stays in full screen; a pending
@@ -951,8 +932,7 @@ func (w *window) fullScreenExitFailed() {
 	w.updateTitleBar()
 	w.queueDisplayOwnershipSync()
 	w.reportStateIfChanged()
-	w.reconcileNativeAttachment()
-	w.reconcileChildAttachments()
+	w.reconcileAttachmentTree()
 }
 
 // teardown ends the window's lifetime exactly once (windowWillClose).

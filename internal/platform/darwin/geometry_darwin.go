@@ -335,8 +335,7 @@ func (w *window) SetFullScreen(fullScreen bool) {
 			if w.isGeomIdle() && w.pendingAction == pendingEnterFullScreen {
 				w.pendingAction = pendingNone
 			}
-			w.reconcileNativeAttachment()
-			w.reconcileChildAttachments()
+			w.reconcileAttachmentTree()
 		}
 		return
 	}
@@ -951,20 +950,15 @@ func (w *window) shouldZoom(newFrame nsRect) bool {
 
 func (w *window) didMiniaturize() {
 	w.resetPointerState()
-	w.detachChildAttachmentsForHideOrTransition()
+	w.detachNativeAttachmentsForTransition()
 	w.syncOcclusion()
 	w.updateTitleBar()
 	w.reportStateIfChanged()
 }
 
 func (w *window) didDeminiaturize() {
-	w.reconcileNativeAttachment()
-	w.reconcileChildAttachments()
-	if !w.closed && !w.hidden && w.nsWindow != 0 {
-		if target := deepestAttachedSheet(send(w.nsWindow, "attachedSheet")); target != 0 {
-			send(target, "makeKeyAndOrderFront:", objc.ID(0))
-		}
-	}
+	w.reconcileAttachmentTree()
+	w.focusDeepestAttachedSheet()
 	w.wakeForOcclusion()
 	w.updateTitleBar()
 	w.queueDisplayOwnershipSync()
@@ -979,8 +973,6 @@ func (w *window) willUseFullScreenContentSize(proposed nsSize) nsSize {
 }
 
 func (w *window) willEnterFullScreen() {
-	w.detachChildAttachmentsForHideOrTransition()
-	w.detachChildWindowFromParent()
 	if !w.closed && w.panel == nil {
 		if !w.beforeFullScreenFrame.valid {
 			w.captureNormalSize()
@@ -990,14 +982,14 @@ func (w *window) willEnterFullScreen() {
 		w.temporarilyRelaxMaxSize()
 	}
 	w.phase = phaseEnteringFullScreen
+	w.detachNativeAttachmentsForTransition()
 	w.saveTitleBarMouseDown(0)
 	w.updateTitleBar()
 }
 
 func (w *window) willExitFullScreen() {
-	w.detachChildAttachmentsForHideOrTransition()
-	w.detachChildWindowFromParent()
 	w.phase = phaseExitingFullScreen
+	w.detachNativeAttachmentsForTransition()
 	w.saveTitleBarMouseDown(0)
 	w.updateTitleBar()
 }
@@ -1021,6 +1013,5 @@ func (w *window) finishFullScreenExitTail(attempts int) {
 	w.phase = phaseFullScreen
 	w.pendingAction = pendingNone
 	w.syncAfterControlledGeometry(true)
-	w.reconcileNativeAttachment()
-	w.reconcileChildAttachments()
+	w.reconcileAttachmentTree()
 }

@@ -250,19 +250,21 @@ func (a *App) canFlushNow() bool {
 	return a != nil && a.batchDepth == 0 && phaseAllowsImmediateFlush(a.effectivePhase())
 }
 
+func (a *App) canSchedulePostNow() bool {
+	return a != nil && !a.postScheduled && !a.draining && a.flushingSelDepth == 0 && a.canFlushNow()
+}
+
 func (a *App) schedulePostIfReady() {
-	if a != nil && !a.postScheduled && a.flushingSelDepth == 0 && a.canFlushNow() && a.hasSchedulablePostWork() {
-		a.schedulePost()
+	if a.canSchedulePostNow() && a.hasPendingMicrotasks() {
+		a.schedulePost(false)
 	}
 }
 
 func (a *App) schedulePostOnUnwind() {
-	if a == nil || !a.hasSchedulablePostWork() {
+	if !a.canSchedulePostNow() || !a.hasUnwindPostWork() {
 		return
 	}
-	a.panicUnwindDepth++
-	defer func() { a.panicUnwindDepth-- }()
-	a.schedulePostIfReady()
+	a.schedulePost(true)
 }
 
 func hasPendingSelectors(app *App, sink *notifyPass) bool {
@@ -272,12 +274,39 @@ func hasPendingSelectors(app *App, sink *notifyPass) bool {
 	return sink != nil && (sink.selCount > 0 || len(sink.selectors) > 0)
 }
 
-func (a *App) hasPendingPostWork() bool {
-	return a != nil && (len(a.pendingSel) > 0 || len(a.pendingEffects) > 0 || len(a.postQueue) > 0 || a.hasPendingOnErrors())
+func (a *App) hasPendingMicrotasks() bool {
+	return a != nil && (len(a.pendingSel) > 0 || len(a.pendingEffects) > 0 || len(a.postQueue) > 0)
 }
 
-func (a *App) hasSchedulablePostWork() bool {
-	return a != nil && (len(a.pendingSel) > 0 || len(a.pendingEffects) > 0 || len(a.postQueue) > 0 || (a.canDispatchOnErrorNow() && a.hasPendingOnErrors()))
+func (a *App) hasPendingPostWork() bool {
+	return a.hasPendingMicrotasks() || a.hasPendingOnErrors()
+}
+
+func (a *App) hasUnwindPostWork() bool {
+	return a.hasPendingMicrotasks() || (a.isErrorDispatchContextIdle() && !a.inOnError && a.hasPendingOnErrors())
+}
+
+func (a *App) finishPostWork(completed bool) {
+	if a == nil {
+		return
+	}
+	if !completed {
+		a.schedulePostOnUnwind()
+		return
+	}
+	a.flushPendingOnErrors()
+	a.schedulePostIfReady()
+}
+
+func (a *App) exitDeferralScope(completed bool) {
+	if a == nil || a.flushingSelDepth > 0 || !a.canFlushNow() || !a.hasPendingPostWork() {
+		return
+	}
+	if completed {
+		a.flushAfterBatch()
+		return
+	}
+	a.schedulePostOnUnwind()
 }
 
 func (a *App) hasPendingExternalPostOrDraining() bool {
@@ -416,15 +445,7 @@ func (a *App) withPhase(p framePhase, fn func()) {
 	defer func() {
 		a.phase = prevPhase
 		a.verifyCtx = prevVRC
-		if !a.canFlushNow() || !a.hasPendingPostWork() {
-			return
-		}
-		if completed {
-			a.flushAfterBatch()
-			return
-		}
-		// Guard against synchronous postHook re-entry overwriting the original panic during stack unwinding.
-		a.schedulePostOnUnwind()
+		a.exitDeferralScope(completed)
 	}()
 	fn()
 	completed = true
@@ -476,15 +497,7 @@ func (a *App) endBatch(completed bool) {
 		return
 	}
 	a.batchDepth--
-	if !a.canFlushNow() || !a.hasPendingPostWork() {
-		return
-	}
-	if completed {
-		a.flushAfterBatch()
-		return
-	}
-	// Guard against synchronous postHook re-entry overwriting the original panic during stack unwinding.
-	a.schedulePostOnUnwind()
+	a.exitDeferralScope(completed)
 }
 
 // Batch defers reactive selector reconciliations and Effect microtask scheduling
@@ -507,20 +520,17 @@ func (a *App) Batch(fn func()) {
 }
 
 func (a *App) flushAfterBatch() {
-	pass := newNotifyPass(a)
-	if len(a.pendingSel) > 0 {
-		pass.selectors = a.pendingSel
-		a.pendingSel = nil
+	if len(a.pendingSel) == 0 {
+		a.finishPostWork(true)
+		return
 	}
+	pass := newNotifyPass(a)
+	pass.selectors = a.pendingSel
+	a.pendingSel = nil
 	completed := false
 	defer func() {
 		pass.finalizeWithoutSchedule()
-		if completed {
-			a.flushPendingOnErrors()
-			a.schedulePostIfReady()
-			return
-		}
-		a.schedulePostOnUnwind()
+		a.finishPostWork(completed)
 	}()
 	pass.flushSelectors()
 	completed = true
@@ -534,15 +544,52 @@ func (a *App) enqueueEffect(eff *effectNode) {
 	a.pendingEffects = append(a.pendingEffects, eff)
 }
 
-func (a *App) schedulePost() {
+func (a *App) invokePostHook() {
+	a.postScheduled = true
+	a.inPostHook = true
+	completed := false
+	defer func() {
+		a.inPostHook = false
+		if !completed {
+			a.postScheduled = false
+		}
+	}()
+	a.postHook()
+	completed = true
+}
+
+func (a *App) schedulePost(unwinding bool) {
 	if a == nil || a.draining || !a.canFlushNow() {
 		return
 	}
-	a.postScheduled = true
-	if a.postHook != nil && !a.inPostHook {
-		a.inPostHook = true
-		defer func() { a.inPostHook = false }()
-		a.postHook()
+	if a.inPostHook {
+		return
+	}
+	if a.postHook == nil {
+		a.postScheduled = true
+		return
+	}
+	if unwinding {
+		a.panicUnwindDepth++
+		defer func() { a.panicUnwindDepth-- }()
+		a.invokePostHook()
+		return
+	}
+	for range maxEffectFlushDepth {
+		if a.postHook == nil {
+			a.postScheduled = true
+			return
+		}
+		a.invokePostHook()
+		if !a.canSchedulePostNow() || !a.hasPendingMicrotasks() {
+			return
+		}
+	}
+	// Guard against synchronous postHook tail (e.g. OnError) re-enqueuing post work unboundedly.
+	termErr := fmt.Errorf("core: effect flush depth exceeded %d", maxEffectFlushDepth)
+	a.errLedger.record(termErr)
+	if !a.hasHeadlessWindow() {
+		_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", termErr)
 	}
 }
 
@@ -556,11 +603,14 @@ func (a *App) post(fn func()) bool {
 }
 
 func (a *App) drainPost() {
-	if a == nil || a.draining || a.panicUnwindDepth > 0 {
+	if a == nil || a.draining {
 		return
 	}
 	a.checkUIThread("drainPost")
 	a.postScheduled = false
+	if a.panicUnwindDepth > 0 {
+		return
+	}
 	runDrain := func() {
 		prevPhase := a.phase
 		a.phase = phaseDraining
@@ -578,8 +628,7 @@ func (a *App) drainPost() {
 		completed = true
 	}
 	runDrain()
-	a.flushPendingOnErrors()
-	a.schedulePostIfReady()
+	a.finishPostWork(true)
 }
 
 func (a *App) runPostBatch(batch []func()) {
@@ -1141,8 +1190,11 @@ func (c *computedContext) releaseGuard() *App {
 	return target
 }
 
-func (c *computedContext) end() {
-	c.releaseGuard().schedulePostIfReady()
+func (c *computedContext) finish(completed bool) {
+	target := c.releaseGuard()
+	if !c.isReadOnly() {
+		target.exitDeferralScope(completed)
+	}
 }
 
 func (c *computedContext) recordRead(dep depNode) {

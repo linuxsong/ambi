@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/layout"
 )
 
 func TestAppOnErrorDispatchTimingAndStderr(t *testing.T) {
@@ -113,12 +114,12 @@ func TestAppOnErrorDispatchTimingAndStderr(t *testing.T) {
 				panic("batch-panic")
 			})
 		}()
-		if p != "batch-panic" || handlerCalls != 0 || app.panicUnwindDepth != 0 {
-			t.Fatalf("endBatch unwind: panic=%v handlerCalls=%d depth=%d", p, handlerCalls, app.panicUnwindDepth)
+		if p != "batch-panic" || handlerCalls != 0 || app.panicUnwindDepth != 0 || app.postScheduled {
+			t.Fatalf("endBatch unwind: panic=%v handlerCalls=%d depth=%d postScheduled=%v", p, handlerCalls, app.panicUnwindDepth, app.postScheduled)
 		}
 
+		// Without manually resetting postScheduled, subsequent work must still schedule normally.
 		app.pendingOnErrors = nil
-		app.postScheduled = false
 		func() {
 			defer func() { p = recover() }()
 			app.withPhase(phaseBuild, func() {
@@ -126,12 +127,11 @@ func TestAppOnErrorDispatchTimingAndStderr(t *testing.T) {
 				panic("phase-panic")
 			})
 		}()
-		if p != "phase-panic" || handlerCalls != 0 || app.panicUnwindDepth != 0 {
-			t.Fatalf("withPhase unwind: panic=%v handlerCalls=%d depth=%d", p, handlerCalls, app.panicUnwindDepth)
+		if p != "phase-panic" || handlerCalls != 0 || app.panicUnwindDepth != 0 || app.postScheduled {
+			t.Fatalf("withPhase unwind: panic=%v handlerCalls=%d depth=%d postScheduled=%v", p, handlerCalls, app.panicUnwindDepth, app.postScheduled)
 		}
 
 		app.pendingOnErrors = nil
-		app.postScheduled = false
 		app.postHook = nil
 		app.post(func() {
 			app.recordAppError(errors.New("pending-drain"))
@@ -142,8 +142,16 @@ func TestAppOnErrorDispatchTimingAndStderr(t *testing.T) {
 			defer func() { p = recover() }()
 			app.drainPost()
 		}()
-		if p != "drain-panic" || handlerCalls != 0 || app.panicUnwindDepth != 0 {
-			t.Fatalf("drainPost unwind: panic=%v handlerCalls=%d depth=%d", p, handlerCalls, app.panicUnwindDepth)
+		if p != "drain-panic" || handlerCalls != 0 || app.panicUnwindDepth != 0 || app.postScheduled {
+			t.Fatalf("drainPost unwind: panic=%v handlerCalls=%d depth=%d postScheduled=%v", p, handlerCalls, app.panicUnwindDepth, app.postScheduled)
+		}
+		// Replace the panicking handler before posting follow-up work; both follow-up and deferred error drain without manual reset.
+		followupErrs := 0
+		app.OnError(func(error) { followupErrs++ })
+		followupRan := false
+		app.post(func() { followupRan = true })
+		if !followupRan || followupErrs != 1 {
+			t.Fatalf("subsequent app.post after unwind: followupRan=%v followupErrs=%d, want true,1", followupRan, followupErrs)
 		}
 	})
 
@@ -488,15 +496,16 @@ func TestOnErrorReentrantPopAndPhaseDrainingAndUnwindGuard(t *testing.T) {
 		if postRan != 0 || errRan != 0 {
 			t.Fatalf("drainPost reentered during unwind: postRan=%d errRan=%d", postRan, errRan)
 		}
-		if app.panicUnwindDepth != 0 {
-			t.Fatalf("panicUnwindDepth leaked: %d", app.panicUnwindDepth)
+		if app.panicUnwindDepth != 0 || app.postScheduled {
+			t.Fatalf("unwind leaked depth/ticket: depth=%d postScheduled=%v", app.panicUnwindDepth, app.postScheduled)
 		}
 
-		// Clear panicking OnError handler and verify queued work drains normally afterwards.
+		// Clear panicking OnError handler and verify subsequent post triggers sync postHook automatically.
 		app.OnError(func(error) { errRan++ })
-		app.drainPost()
-		if postRan != 1 || errRan != 1 {
-			t.Fatalf("explicit drainPost after unwind got postRan=%d errRan=%d, want 1,1", postRan, errRan)
+		autoRan := false
+		app.post(func() { autoRan = true })
+		if !autoRan || postRan != 1 || errRan != 1 {
+			t.Fatalf("auto postHook drain after unwind got autoRan=%v postRan=%d errRan=%d, want true,1,1", autoRan, postRan, errRan)
 		}
 
 		// notifyPass.finishOnExit(false) panic unwind also preserves the original panic.
@@ -628,5 +637,429 @@ func TestHeadlessCloseRebuildsDirtyIDsAndSettleRejectsExtDraining(t *testing.T) 
 	}
 	if _, ok := gotPanic.(lifecyclePhaseError); !ok {
 		t.Fatalf("Settle during extDraining panic = %T (%v), want lifecyclePhaseError", gotPanic, gotPanic)
+	}
+}
+
+func TestR2PostTicketAndDeferralScopeModelA(t *testing.T) {
+	t.Parallel()
+
+	// 1. notifyPass.flushSelectors panic: sync postHook does not override original panic and clears ticket;
+	// async postHook wakes once and retains postScheduled=true.
+	t.Run("notify_pass_flush_selectors_panic", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []string{"sync", "async"} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+				app := NewApp()
+				defer app.closeApp()
+				wakes := 0
+				if mode == "sync" {
+					app.postHook = func() { wakes++; app.drainPost() }
+				} else {
+					app.postHook = func() { wakes++ }
+				}
+				src := NewState(0)
+				sel := NewSelector(func(rc ReadContext) int {
+					v := src.Get(rc)
+					if v == 1 {
+						panic("sel-flush-boom")
+					}
+					return v
+				})
+				slot := &componentSlot{}
+				effRan := 0
+				Effect(newCx(app).withScope(slot), func(cx *Cx) func() {
+					if sel.Is(cx, 0) {
+						effRan++
+					}
+					return nil
+				})
+				slot.commitMount(newCx(app))
+				effRan = 0
+
+				// Enqueue a peer Effect that must stay deferred when sel panics.
+				peerEff := &effectNode{
+					scope:     slot,
+					state:     computedDirty,
+					activated: true,
+					queued:    true,
+					fn:        func(*Cx) func() { effRan++; return nil },
+				}
+				pass := newNotifyPass(app)
+				pass.effects = []*effectNode{peerEff}
+				pass.selectors = []*selectorCore{&sel.sel}
+				sel.sel.queued = true
+
+				src.Set(1)
+				var gotPanic any
+				func() {
+					defer func() { gotPanic = recover() }()
+					pass.finishOnExit(true)
+				}()
+				if gotPanic != "sel-flush-boom" {
+					t.Fatalf("panic = %v, want sel-flush-boom", gotPanic)
+				}
+				if effRan != 0 || wakes != 1 || app.panicUnwindDepth != 0 {
+					t.Fatalf("effRan=%d wakes=%d depth=%d", effRan, wakes, app.panicUnwindDepth)
+				}
+				if mode == "sync" && app.postScheduled {
+					t.Fatal("sync postHook must clear postScheduled on unwind")
+				}
+				if mode == "async" && !app.postScheduled {
+					t.Fatal("async postHook must retain postScheduled=true on unwind")
+				}
+			})
+		}
+	})
+
+	// 2. notifyPass normal exit with postHook==nil delivers OnError synchronously without setting postScheduled.
+	t.Run("notify_pass_normal_exit_nil_posthook_delivers_onerror", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		var got []string
+		app.OnError(func(err error) { got = append(got, err.Error()) })
+		src := NewState(0)
+		sel := NewSelector(func(rc ReadContext) int {
+			if src.Get(rc) == 1 {
+				app.recordAppError(errors.New("sel-normal-err"))
+			}
+			// Return stable key 0 so the subscribed Effect does not get enqueued.
+			return 0
+		})
+		slot := &componentSlot{}
+		Effect(newCx(app).withScope(slot), func(cx *Cx) func() {
+			_ = sel.Is(cx, 0)
+			return nil
+		})
+		slot.commitMount(newCx(app))
+
+		pass := newNotifyPass(app)
+		pass.selectors = []*selectorCore{&sel.sel}
+		sel.sel.queued = true
+		src.Set(1)
+		pass.finishOnExit(true)
+		if len(got) != 1 || got[0] != "sel-normal-err" || app.postScheduled {
+			t.Fatalf("got=%v postScheduled=%v", got, app.postScheduled)
+		}
+	})
+
+	// 3. flushPendingOnErrors callback panic across flushAfterBatch, drainPost, and idle dispatchError
+	// must wake an async host with postScheduled=true and drain remaining work cleanly.
+	t.Run("flush_pending_on_errors_panic_wakes_async_host", func(t *testing.T) {
+		t.Parallel()
+		for _, path := range []string{"flushAfterBatch", "drainPost", "dispatchError"} {
+			t.Run(path, func(t *testing.T) {
+				t.Parallel()
+				app := NewApp()
+				defer app.closeApp()
+				wakes := 0
+				app.postHook = func() { wakes++ }
+				var seen []string
+				throwOnce := true
+				app.OnError(func(err error) {
+					if throwOnce {
+						throwOnce = false
+						if path == "dispatchError" {
+							app.recordAppError(errors.New("e2"))
+						}
+						panic("onerr-boom")
+					}
+					seen = append(seen, err.Error())
+				})
+
+				var gotPanic any
+				func() {
+					defer func() { gotPanic = recover() }()
+					switch path {
+					case "flushAfterBatch":
+						app.Batch(func() {
+							app.post(func() { seen = append(seen, "peer-post") })
+							app.recordAppError(errors.New("e1"))
+							app.recordAppError(errors.New("e2"))
+						})
+					case "drainPost":
+						app.Batch(func() {
+							app.recordAppError(errors.New("e1"))
+							app.recordAppError(errors.New("e2"))
+						})
+					case "dispatchError":
+						app.recordAppError(errors.New("e1"))
+					}
+				}()
+				if gotPanic != "onerr-boom" {
+					t.Fatalf("panic = %v, want onerr-boom", gotPanic)
+				}
+				if wakes < 1 || !app.postScheduled || app.inOnError || app.panicUnwindDepth != 0 {
+					t.Fatalf("after panic: wakes=%d postScheduled=%v inOnError=%v depth=%d", wakes, app.postScheduled, app.inOnError, app.panicUnwindDepth)
+				}
+				app.drainPost()
+				if len(seen) == 0 || seen[len(seen)-1] != "e2" {
+					t.Fatalf("remaining work not drained: seen=%v", seen)
+				}
+			})
+		}
+	})
+
+	// 4. Inside postHook during panicUnwindDepth>0, reporting errors or posting tasks never recurses or overrides panic.
+	t.Run("posthook_during_unwind_defers_errors_and_posts", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		hookCalls := 0
+		errCalls := 0
+		postCalls := 0
+		app.OnError(func(error) {
+			errCalls++
+			panic("never-override")
+		})
+		app.postHook = func() {
+			hookCalls++
+			app.RegisterActions(NewAction("", Read))
+			app.post(func() { postCalls++ })
+		}
+		var gotPanic any
+		func() {
+			defer func() { gotPanic = recover() }()
+			app.Batch(func() {
+				app.post(func() { postCalls++ })
+				panic("orig-batch")
+			})
+		}()
+		if gotPanic != "orig-batch" || hookCalls != 1 || errCalls != 0 || postCalls != 0 {
+			t.Fatalf("panic=%v hookCalls=%d errCalls=%d postCalls=%d", gotPanic, hookCalls, errCalls, postCalls)
+		}
+		app.OnError(func(error) { errCalls++ })
+		app.drainPost()
+		if errCalls != 1 || postCalls != 2 {
+			t.Fatalf("after drainPost: errCalls=%d postCalls=%d, want 1,2", errCalls, postCalls)
+		}
+	})
+
+	// 5. Computed and ReadTracker.{Track,Replace} exitDeferralScope parity on panic and normal exit.
+	t.Run("computed_and_tracker_exit_deferral_scope", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		app.postHook = func() { app.drainPost() }
+		errCalls := 0
+		app.OnError(func(error) {
+			errCalls++
+			panic("err-override")
+		})
+		src := NewState(0)
+		// Bind src to app.
+		_ = src.Get(newCx(app))
+		comp := NewComputed(func(rc ReadContext) int {
+			if src.Get(rc) == 1 {
+				app.recordAppError(errors.New("comp-err"))
+				panic("comp-orig")
+			}
+			return 0
+		})
+		src.Set(1)
+		var p any
+		func() {
+			defer func() { p = recover() }()
+			_ = comp.Peek()
+		}()
+		if p != "comp-orig" || errCalls != 0 || app.postScheduled {
+			t.Fatalf("Computed unwind: panic=%v errCalls=%d postScheduled=%v", p, errCalls, app.postScheduled)
+		}
+
+		app.OnError(func(error) { errCalls++ })
+		tr := NewReadTracker()
+		tr.Track(nil, func(rc ReadContext) { _ = src.Get(rc) })
+		app.drainPost()
+		errBefore := errCalls
+		func() {
+			defer func() { p = recover() }()
+			tr.Track(nil, func(rc ReadContext) {
+				_ = src.Get(rc)
+				app.recordAppError(errors.New("track-err"))
+				panic("track-orig")
+			})
+		}()
+		if p != "track-orig" || errCalls != errBefore || app.postScheduled {
+			t.Fatalf("Track unwind: panic=%v errDelta=%d postScheduled=%v", p, errCalls-errBefore, app.postScheduled)
+		}
+		func() {
+			defer func() { p = recover() }()
+			tr.Replace(nil, func(rc ReadContext) {
+				_ = src.Get(rc)
+				app.recordAppError(errors.New("replace-err"))
+				panic("replace-orig")
+			})
+		}()
+		if p != "replace-orig" || errCalls != errBefore || app.postScheduled {
+			t.Fatalf("Replace unwind: panic=%v errDelta=%d postScheduled=%v", p, errCalls-errBefore, app.postScheduled)
+		}
+		// Normal exit flushes accumulated pendingOnErrors.
+		tr.Replace(nil, func(rc ReadContext) { _ = src.Get(rc) })
+		if errCalls <= errBefore {
+			t.Fatalf("normal Replace exit did not flush pendingOnErrors: errBefore=%d errCalls=%d", errBefore, errCalls)
+		}
+	})
+
+	// 6. Sync postHook trampoline drains post enqueued from OnError tail, caps at maxEffectFlushDepth,
+	// and preserves postScheduled=true when postHook is cleared to nil mid-loop.
+	t.Run("sync_posthook_trampoline_cap_and_nil_clear", func(t *testing.T) {
+		t.Parallel()
+		// 6a: single tail post enqueued from OnError runs immediately.
+		app := NewApp()
+		defer app.closeApp()
+		app.postHook = func() { app.drainPost() }
+		tailRan := 0
+		app.OnError(func(error) {
+			app.post(func() { tailRan++ })
+		})
+		app.post(func() { app.recordAppError(errors.New("trigger-tail")) })
+		if tailRan != 1 || app.postScheduled {
+			t.Fatalf("trampoline tail: tailRan=%d postScheduled=%v", tailRan, app.postScheduled)
+		}
+
+		// 6b: unbounded tail re-enqueue caps at maxEffectFlushDepth and records terminal error.
+		appCap := NewApp()
+		defer appCap.closeApp()
+		var buf bytes.Buffer
+		appCap.stderrOut = &buf
+		appCap.postHook = func() { appCap.drainPost() }
+		capCount := 0
+		appCap.OnError(func(error) {
+			capCount++
+			appCap.post(func() { appCap.recordAppError(fmt.Errorf("loop-%d", capCount)) })
+		})
+		appCap.post(func() { appCap.recordAppError(errors.New("seed")) })
+		if capCount != maxEffectFlushDepth || !strings.Contains(buf.String(), "effect flush depth exceeded") {
+			t.Fatalf("trampoline cap: capCount=%d stderr=%q", capCount, buf.String())
+		}
+
+		// 6c: clearing postHook to nil mid-trampoline marks postScheduled=true.
+		appNil := NewApp()
+		defer appNil.closeApp()
+		appNil.postHook = func() { appNil.drainPost() }
+		appNil.OnError(func(error) {
+			appNil.postHook = nil
+			appNil.post(func() {})
+		})
+		appNil.post(func() { appNil.recordAppError(errors.New("clear-hook")) })
+		if !appNil.postScheduled {
+			t.Fatal("expected postScheduled=true after postHook cleared to nil mid-trampoline")
+		}
+	})
+
+	// 7. postHook panicking in normal and unwind paths resets inPostHook, panicUnwindDepth, and postScheduled.
+	t.Run("posthook_panic_resets_flags", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		app.postHook = func() { panic("hook-boom") }
+		var p any
+		func() {
+			defer func() { p = recover() }()
+			app.post(func() {})
+		}()
+		if p != "hook-boom" || app.inPostHook || app.postScheduled || app.panicUnwindDepth != 0 {
+			t.Fatalf("normal postHook panic: p=%v inPost=%v sched=%v depth=%d", p, app.inPostHook, app.postScheduled, app.panicUnwindDepth)
+		}
+		func() {
+			defer func() { p = recover() }()
+			app.Batch(func() {
+				app.post(func() {})
+				panic("outer-orig")
+			})
+		}()
+		if app.inPostHook || app.postScheduled || app.panicUnwindDepth != 0 {
+			t.Fatalf("unwind postHook panic: inPost=%v sched=%v depth=%d", app.inPostHook, app.postScheduled, app.panicUnwindDepth)
+		}
+		ran := false
+		app.postHook = func() { app.drainPost() }
+		app.post(func() { ran = true })
+		if !ran {
+			t.Fatal("app remained wedged after postHook panics")
+		}
+	})
+
+	// 8. VerifyReadOnly with independent verifyReadContext performs zero scheduling on Computed and ReadTracker.
+	t.Run("verify_readonly_zero_schedule", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		wakes := 0
+		app.postHook = func() { wakes++ }
+		src := NewState(10)
+		comp := NewComputed(func(rc ReadContext) int { return src.Get(rc) * 2 })
+		_ = comp.Peek()
+		vrc := &verifyReadContext{app: app}
+		app.Batch(func() {
+			app.post(func() {})
+		})
+		wakesBefore := wakes
+		if got := comp.Get(vrc); got != 20 {
+			t.Fatalf("comp.Get(vrc) = %d, want 20", got)
+		}
+		tr := NewReadTracker()
+		tr.Track(vrc, func(rc ReadContext) { _ = src.Get(rc) })
+		func() {
+			defer func() { _ = recover() }()
+			tr.Replace(vrc, func(ReadContext) { panic("ro-boom") })
+		}()
+		if wakes != wakesBefore {
+			t.Fatalf("VerifyReadOnly triggered schedule: before=%d after=%d", wakesBefore, wakes)
+		}
+	})
+
+	// 9. Registering two Effects back-to-back on an async host coalesces to a single postHook wake.
+	t.Run("two_effects_coalesce_single_wake", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		wakes := 0
+		app.postHook = func() { wakes++ }
+		slot := &componentSlot{mounted: true}
+		cx := newCx(app).withScope(slot)
+		Effect(cx, func(*Cx) func() { return nil })
+		Effect(cx, func(*Cx) func() { return nil })
+		if wakes != 1 || len(app.pendingEffects) != 2 {
+			t.Fatalf("wakes=%d pendingEffects=%d, want 1,2", wakes, len(app.pendingEffects))
+		}
+		app.drainPost()
+	})
+
+	// 10. Standalone runPaintPhase and textLeaf Measure/Baselines exit app.phase cleanly via exitDeferralScope.
+	t.Run("paint_and_text_leaf_exit_deferral_scope", func(t *testing.T) {
+		t.Parallel()
+		hc := newOracleHeadless(t, corebridge.HeadlessConfig{Root: Text("measure-me")})
+		defer hc.Close()
+		txt := hc.win.pipeline.tree.rootNode()
+		if txt == nil || txt.cold == nil || txt.cold.text == nil || txt.cold.text.leaf == nil {
+			t.Fatal("missing text leaf")
+		}
+		leaf := txt.cold.text.leaf
+		hc.app.OnError(func(error) {})
+		hc.app.Batch(func() {
+			hc.app.recordAppError(errors.New("paint-exit-err"))
+			hc.win.pipeline.runPaintPhase(txt, hc.app.Theme(), 200, 100, 1)
+		})
+		hc.app.drainPost()
+		if hc.app.phase != phaseIdle {
+			t.Fatalf("phase after runPaintPhase = %v, want idle", hc.app.phase)
+		}
+		_ = leaf.Measure(txt.layoutSizeOrZero(), txt.availAnyOrZero())
+		_ = leaf.Baselines(txt.layoutSizeOrZero())
+		if hc.app.phase != phaseIdle {
+			t.Fatalf("phase after textLeaf Measure/Baselines = %v, want idle", hc.app.phase)
+		}
+	})
+}
+
+func (n *RenderNode) layoutSizeOrZero() layout.Size[float32] {
+	return layout.Size[float32]{Width: n.bounds.Width, Height: n.bounds.Height}
+}
+
+func (n *RenderNode) availAnyOrZero() layout.Size[layout.AvailableSpace] {
+	return layout.Size[layout.AvailableSpace]{
+		Width:  layout.AvailableSpace{Kind: layout.AvailableMaxContent},
+		Height: layout.AvailableSpace{Kind: layout.AvailableMaxContent},
 	}
 }

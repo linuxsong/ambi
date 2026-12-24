@@ -512,10 +512,17 @@ func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 	defer func() {
 		t.evaluating = false
 		flushed := ctx.releaseGuard()
+		if plan.readOnly {
+			return
+		}
 		if useLocalSink && localSink.hasPending() {
 			localSink.finishOnExit(completed)
+			if flushed != nil && localSink.app != flushed {
+				flushed.exitDeferralScope(completed)
+			}
+			return
 		}
-		flushed.schedulePostIfReady()
+		flushed.exitDeferralScope(completed)
 	}()
 	fn(&ctx)
 	if plan.readOnly {
@@ -573,10 +580,17 @@ func (t *ReadTracker) Replace(parent ReadContext, fn func(rc ReadContext)) {
 	defer func() {
 		t.evaluating = false
 		flushed := ctx.releaseGuard()
+		if plan.readOnly {
+			return
+		}
 		if useLocalSink && localSink.hasPending() {
 			localSink.finishOnExit(completed)
+			if flushed != nil && localSink.app != flushed {
+				flushed.exitDeferralScope(completed)
+			}
+			return
 		}
-		flushed.schedulePostIfReady()
+		flushed.exitDeferralScope(completed)
 	}()
 	if fn != nil {
 		fn(&ctx)

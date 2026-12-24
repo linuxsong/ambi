@@ -544,12 +544,8 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 		if !committed {
 			dyn.paintSub.abortRecord()
 		}
-		if app != nil && app.canFlushNow() && app.hasPendingPostWork() {
-			if committed && r == nil {
-				app.flushAfterBatch()
-			} else {
-				app.schedulePostOnUnwind()
-			}
+		if app != nil {
+			app.exitDeferralScope(committed && r == nil)
 		}
 		if r != nil {
 			if isUncatchablePanic(r) {

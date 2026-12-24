@@ -907,6 +907,8 @@ func (hc *headlessCore) isInNonSettleableContext() bool {
 		a.draining ||
 		a.isExtDraining() ||
 		a.inOnError ||
+		a.inPostHook ||
+		a.panicUnwindDepth > 0 ||
 		w.input.dispatchDepth > 0 ||
 		w.input.flush.phase != flushIdle ||
 		w.input.queue.draining ||

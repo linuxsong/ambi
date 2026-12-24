@@ -280,11 +280,12 @@ func (p *framePipeline) runPaintPhase(root *RenderNode, th *Theme, width, height
 		app.phase = phasePaint
 	}
 	defer func() {
-		if trackPhase {
-			app.phase = prevPhase
-		}
 		if !swapped {
 			p.render.visualStale = true
+		}
+		if trackPhase {
+			app.phase = prevPhase
+			app.exitDeferralScope(swapped)
 		}
 	}()
 	// Clear paint dirty flags before walking so Phase 4a recovery re-marks survive.

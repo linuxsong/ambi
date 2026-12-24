@@ -84,11 +84,11 @@ func (a *App) isErrorDispatchContextIdle() bool {
 }
 
 func (a *App) canDispatchOnErrorNow() bool {
-	return a.isErrorDispatchContextIdle() && !a.inOnError
+	return a.isErrorDispatchContextIdle() && !a.inOnError && a.panicUnwindDepth == 0
 }
 
 func (a *App) canContinueOnErrorDrain() bool {
-	return a.isErrorDispatchContextIdle() && a.onError != nil
+	return a.isErrorDispatchContextIdle() && a.panicUnwindDepth == 0 && a.onError != nil
 }
 
 // OnError sets or replaces the application-level diagnostic error handler.
@@ -168,18 +168,20 @@ func (a *App) dispatchError(err error) {
 	}
 	if a.canDispatchOnErrorNow() {
 		a.flushPendingOnErrors()
-		return
 	}
-	a.schedulePostIfReady()
 }
 
 func (a *App) flushPendingOnErrors() {
 	if !a.canDispatchOnErrorNow() || !a.hasPendingOnErrors() {
 		return
 	}
+	completed := false
 	a.inOnError = true
 	defer func() {
 		a.inOnError = false
+		if !completed {
+			a.schedulePostOnUnwind()
+		}
 	}()
 	drained := 0
 	for drained < maxOnErrorDrainPerTurn && len(a.pendingOnErrors) > 0 {
@@ -207,4 +209,5 @@ func (a *App) flushPendingOnErrors() {
 			_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", termErr)
 		}
 	}
+	completed = true
 }

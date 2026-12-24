@@ -106,6 +106,9 @@ func TestHeadlessFocusZeroFrameAndSettle(t *testing.T) {
 	if !reenterSent || downCalls != 1 || upCalls != 1 {
 		t.Fatalf("expected reentrant queued input drained cleanly: reenterSent=%v down=%d up=%d", reenterSent, downCalls, upCalls)
 	}
+	// SetWindowActive(false) retires and discards pending inputs via retireAll;
+	// this verifies active-mode reentrant drain plus zero-frame Settle() on an inactive empty queue.
+	// Real undrainable pending input while inactive is white-box covered in core/errors_test.go.
 	hPend.SetWindowActive(false)
 	cInactive := hPend.Counters()
 	hPend.Settle()

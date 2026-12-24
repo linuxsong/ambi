@@ -68,7 +68,6 @@ type webPointerEntry struct {
 	typ        platform.PointerType
 	primary    bool
 	inContact  bool
-	eraser     bool
 	buttons    platform.PointerButtons
 	lastX      float32
 	lastY      float32
@@ -83,9 +82,8 @@ func (e *webPointerEntry) isContact() bool {
 // chorded button expansion, leave/cancel pairing, and per-device click counts.
 // Every method mutates state purely without invoking external callbacks.
 type webPointerState struct {
-	entries            []webPointerEntry
-	nextID             int
-	touchPrimaryActive bool
+	entries []webPointerEntry
+	nextID  int
 
 	mouseInside     bool
 	mouseButtons    platform.PointerButtons
@@ -132,9 +130,6 @@ func (s *webPointerState) hasActiveType(typ platform.PointerType) bool {
 func (s *webPointerState) removeAt(idx int) webPointerEntry {
 	entry := s.entries[idx]
 	s.entries = slices.Delete(s.entries, idx, idx+1)
-	if entry.typ == platform.PointerTouch && entry.primary {
-		s.touchPrimaryActive = false
-	}
 	return entry
 }
 
@@ -149,26 +144,17 @@ func (s *webPointerState) resetClicksFor(typ platform.PointerType) {
 	}
 }
 
-func (s *webPointerState) allocEntry(osID int32, typ platform.PointerType, x, y float32, eraser bool) int {
+func (s *webPointerState) allocEntry(osID int32, typ platform.PointerType, x, y float32) int {
 	if len(s.entries) >= maxActivePointers {
 		return -1
 	}
 	s.nextID++
-	var primary bool
-	if typ == platform.PointerTouch {
-		primary = !s.touchPrimaryActive
-		if primary {
-			s.touchPrimaryActive = true
-		}
-	} else {
-		primary = !s.hasActiveType(platform.PointerPen)
-	}
+	primary := !s.hasActiveType(typ)
 	s.entries = append(s.entries, webPointerEntry{
 		osID:      osID,
 		pointerID: s.nextID,
 		typ:       typ,
 		primary:   primary,
-		eraser:    eraser,
 		lastX:     x,
 		lastY:     y,
 	})
@@ -436,7 +422,7 @@ func (s *webPointerState) stepTouch(msg ControlMessage, at time.Time, dblClick t
 	var batch pointerBatch
 	switch msg.PointerPhase {
 	case platform.PointerDown:
-		idx := s.allocEntry(msg.PointerID, platform.PointerTouch, msg.X, msg.Y, false)
+		idx := s.allocEntry(msg.PointerID, platform.PointerTouch, msg.X, msg.Y)
 		if idx < 0 {
 			return batch
 		}
@@ -508,14 +494,13 @@ func (s *webPointerState) stepPen(msg ControlMessage, at time.Time, dblClick tim
 	case platform.PointerDown:
 		idx := s.indexByOSIDAndType(msg.PointerID, platform.PointerPen)
 		if idx < 0 {
-			idx = s.allocEntry(msg.PointerID, platform.PointerPen, msg.X, msg.Y, msg.Eraser)
+			idx = s.allocEntry(msg.PointerID, platform.PointerPen, msg.X, msg.Y)
 			if idx < 0 {
 				return batch
 			}
 		}
 		entry := &s.entries[idx]
 		entry.lastX, entry.lastY = msg.X, msg.Y
-		entry.eraser = msg.Eraser
 		btn := msg.Button
 		if btn == platform.PointerButtonNone {
 			btn = pickButtonFromMask(platform.PointerButtonNone, msg.Buttons)
@@ -547,7 +532,6 @@ func (s *webPointerState) stepPen(msg ControlMessage, at time.Time, dblClick tim
 		}
 		entry := &s.entries[idx]
 		entry.lastX, entry.lastY = msg.X, msg.Y
-		entry.eraser = msg.Eraser
 		s.releaseButtons(&batch, &entry.buttons, &entry.downClicks, entry.primary, entry.pointerID, msg, at)
 		entry.inContact = entry.buttons != 0
 	case platform.PointerCancel, platform.PointerLeave:
@@ -569,20 +553,18 @@ func (s *webPointerState) stepPenMove(batch *pointerBatch, msg ControlMessage, a
 			return
 		}
 		if idx < 0 {
-			idx = s.allocEntry(msg.PointerID, platform.PointerPen, msg.X, msg.Y, msg.Eraser)
+			idx = s.allocEntry(msg.PointerID, platform.PointerPen, msg.X, msg.Y)
 			if idx < 0 {
 				return
 			}
 		}
 		entry := &s.entries[idx]
 		entry.lastX, entry.lastY = msg.X, msg.Y
-		entry.eraser = msg.Eraser
 		batch.add(pointerEventFromMsg(platform.PointerMove, entry.pointerID, entry.primary, platform.PointerButtonNone, 0, 0, 0, msg, at))
 		return
 	}
 	entry := &s.entries[idx]
 	entry.lastX, entry.lastY = msg.X, msg.Y
-	entry.eraser = msg.Eraser
 	if entry.buttons == msg.Buttons {
 		batch.add(pointerEventFromMsg(platform.PointerMove, entry.pointerID, entry.primary, platform.PointerButtonNone, entry.buttons, 0, msg.Pressure, msg, at))
 		return
@@ -615,7 +597,6 @@ func (s *webPointerState) cancelAll(at time.Time) []platform.PointerEvent {
 	}
 	entries := s.entries
 	s.entries = nil
-	s.touchPrimaryActive = false
 	for _, entry := range entries {
 		if entry.isContact() {
 			out = append(out, entryCancelEvent(entry, 0, at))

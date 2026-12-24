@@ -11,12 +11,17 @@ const MAX_INPUT_COORD = 1e6;
 const MAX_INPUT_DELTA = 1e6;
 const MAX_CONTACT_SIZE = 16384;
 const MAX_TIMESTAMP_MS = 1e15;
+const MAX_KEY_BYTES = 64;
 
 const MSG_RESIZE = 1;
 const MSG_POINTER = 2;
 const MSG_SCROLL = 3;
+const MSG_KEY = 4;
+const MSG_FOCUS = 5;
+const MSG_VISIBILITY = 6;
 const MSG_APPEARANCE = 7;
 const MSG_PAGE_LIFECYCLE = 8;
+const LIFECYCLE_SUSPEND = 1;
 const LIFECYCLE_UNLOAD = 3;
 
 const PTR_MOVE = 1;
@@ -26,7 +31,10 @@ const SCROLL_FLAG_PRECISE = 0x01;
 const SCROLL_FLAG_PINCH = 0x02;
 const SCROLL_END = 3;
 const SCROLL_MOMENTUM_END = 5;
+const KEY_FLAGS_VALID_MASK = 0x1f;
 const SYNC_POLICY_VALID_MASK = 0x05;
+
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
 function safeCall(fn) {
   try {
@@ -153,6 +161,79 @@ function isValidAppearancePacket(u8) {
     isValidBoolByte(u8[1]) &&
     isValidBoolByte(u8[2])
   );
+}
+
+function isValidKeyPacket(u8, pos) {
+  if (u8.byteLength - pos < 16) return 0;
+  const flags = u8[pos + 1];
+  const mods = u8[pos + 2];
+  const location = u8[pos + 3];
+  const codeLen = u8[pos + 4];
+  const keyLen = u8[pos + 5];
+  const dv = new DataView(u8.buffer, u8.byteOffset + pos, 16);
+  const reserved = dv.getUint16(6, true);
+  if (
+    codeLen > MAX_KEY_BYTES || keyLen > MAX_KEY_BYTES ||
+    (flags & ~KEY_FLAGS_VALID_MASK) !== 0 ||
+    (mods & ~0x0f) !== 0 ||
+    location > 3 ||
+    reserved !== 0
+  ) {
+    return 0;
+  }
+  if (!isFiniteRange(dv.getFloat64(8, true), 0, MAX_TIMESTAMP_MS)) return 0;
+  const total = 16 + codeLen + keyLen;
+  if (u8.byteLength - pos < total) return 0;
+  try {
+    utf8Decoder.decode(u8.subarray(pos + 16, pos + 16 + codeLen));
+    utf8Decoder.decode(u8.subarray(pos + 16 + codeLen, pos + total));
+  } catch {
+    return 0;
+  }
+  return total;
+}
+
+function isValidLifecyclePacket(u8, pos) {
+  if (u8.byteLength - pos < 3) return false;
+  const phase = u8[pos + 1];
+  return phase >= LIFECYCLE_SUSPEND && phase <= LIFECYCLE_UNLOAD && isValidBoolByte(u8[pos + 2]);
+}
+
+function validateOneMessageSize(u8, pos) {
+  const op = u8[pos];
+  switch (op) {
+    case MSG_RESIZE:
+      return u8.byteLength - pos >= 21 && isValidResizePacket(u8.subarray(pos, pos + 21)) ? 21 : 0;
+    case MSG_POINTER:
+      return u8.byteLength - pos >= 52 && isValidPointerPacket(u8.subarray(pos, pos + 52)) ? 52 : 0;
+    case MSG_SCROLL:
+      return u8.byteLength - pos >= 32 && isValidScrollPacket(u8.subarray(pos, pos + 32)) ? 32 : 0;
+    case MSG_KEY:
+      return isValidKeyPacket(u8, pos);
+    case MSG_FOCUS:
+    case MSG_VISIBILITY:
+      return u8.byteLength - pos >= 2 && isValidBoolByte(u8[pos + 1]) ? 2 : 0;
+    case MSG_APPEARANCE:
+      return u8.byteLength - pos >= 3 && isValidAppearancePacket(u8.subarray(pos, pos + 3)) ? 3 : 0;
+    case MSG_PAGE_LIFECYCLE:
+      return isValidLifecyclePacket(u8, pos) ? 3 : 0;
+    default:
+      return 0;
+  }
+}
+
+function isValidControlBatch(u8) {
+  let count = 0;
+  let hasLifecycle = false;
+  for (let pos = 0; pos < u8.byteLength;) {
+    const op = u8[pos];
+    const size = validateOneMessageSize(u8, pos);
+    if (size === 0) return false;
+    if (op === MSG_PAGE_LIFECYCLE) hasLifecycle = true;
+    count += 1;
+    pos += size;
+  }
+  return !(hasLifecycle && count > 1);
 }
 
 function isDroppableContinuous(u8) {
@@ -386,9 +467,7 @@ export function createWorkerRuntime(deps = {}) {
       scheduleDrain();
       return;
     }
-    if (op === MSG_RESIZE && !isValidResizePacket(u8)) return;
-    if (op === MSG_POINTER && !isValidPointerPacket(u8)) return;
-    if (op === MSG_SCROLL && !isValidScrollPacket(u8)) return;
+    if (!isValidControlBatch(u8)) return;
 
     if (tryCoalesceTail(u8)) {
       scheduleDrain();

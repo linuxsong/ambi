@@ -520,19 +520,38 @@ func TestWindowInputRoutingSyncPolicyAndReentry(t *testing.T) {
 			t.Fatal("Activate during Hide cancelActiveInput must abort Hide via visGen")
 		}
 
-		// MsgFocus(false) cancels active pointer + pinch BEFORE FocusChanged(false).
+		// MsgFocus(false) cancels active pointer + pinch BEFORE FocusChanged(false),
+		// even when PointerCancel re-entrantly calls Hide().
 		h.order = nil
 		p.applyControlMessage(ControlMessage{
-			Type: MsgPointer, PointerPhase: platform.PointerDown, PointerType: platform.PointerMouse,
-			Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, X: 10, Y: 20,
+			Type: MsgPointer, PointerPhase: platform.PointerDown, PointerType: platform.PointerTouch,
+			PointerID: 42, X: 10, Y: 20,
 		})
 		p.applyControlMessage(ControlMessage{
 			Type: MsgScroll, ScrollPhase: platform.ScrollBegin, Pinch: true, Precise: true, X: 10, Y: 20,
 		})
-		p.applyControlMessage(ControlMessage{Type: MsgFocus, Focused: false})
-		if len(h.order) != 3 || h.order[0] != "ptrCancel" || h.order[1] != "pinchEnd" || h.order[2] != "focusFalse" {
-			t.Fatalf("MsgFocus(false) order = %v, want [ptrCancel pinchEnd focusFalse]", h.order)
+		sawTouchLeave := false
+		h.onPointer = func(ev platform.PointerEvent) {
+			if ev.Phase == platform.PointerCancel && ev.Type == platform.PointerTouch {
+				w.Hide()
+			}
+			if ev.Phase == platform.PointerLeave && ev.Type == platform.PointerTouch {
+				sawTouchLeave = true
+				h.order = append(h.order, "touchLeave")
+			}
 		}
+		p.applyControlMessage(ControlMessage{Type: MsgFocus, Focused: false})
+		h.onPointer = nil
+		if !sawTouchLeave || w.shown {
+			t.Fatalf("reentrant Hide in cancelActiveInput truncated Leave or left shown: leave=%t shown=%t order=%v", sawTouchLeave, w.shown, h.order)
+		}
+		// Hide() inside cancelActiveInput fires focusFalse once synchronously; the
+		// detached Leave and ScrollEnd pairs must still drain completely, and the
+		// outer syncFocus() must remain idempotent.
+		if len(h.order) != 4 || h.order[0] != "ptrCancel" || h.order[1] != "focusFalse" || h.order[2] != "touchLeave" || h.order[3] != "pinchEnd" {
+			t.Fatalf("MsgFocus(false) reentrant order = %v, want [ptrCancel focusFalse touchLeave pinchEnd]", h.order)
+		}
+		w.Activate()
 
 		// setDocVisible(false) commits docVisible=false and still emits active Cancel + ScrollEnd.
 		p.applyControlMessage(ControlMessage{

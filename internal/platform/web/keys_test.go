@@ -1,11 +1,34 @@
 package web
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
+
+// shortcutLetter mirrors host.mjs shortcutLetter so shared test vectors verify
+// Dvorak unshifted punctuation and layout fallbacks stay aligned.
+func shortcutLetter(rawKey, code string, mods platform.Modifiers, isMac, altGraph bool) string {
+	if rawKey == "Spacebar" {
+		rawKey = " "
+	}
+	if len(rawKey) == 1 && rawKey[0] >= 0x21 && rawKey[0] <= 0x7e {
+		b := rawKey[0]
+		if isASCIILetter(b) {
+			if !(isMac && mods&platform.ModAlt != 0) {
+				return lowerASCIIByte(b)
+			}
+		} else if mods&(platform.ModShift|platform.ModAlt) == 0 && !altGraph {
+			return ""
+		}
+	}
+	if len(code) == 4 && strings.HasPrefix(code, "Key") && code[3] >= 'A' && code[3] <= 'Z' {
+		return lowerASCIIByte(code[3])
+	}
+	return ""
+}
 
 func TestTranslateKeySharedVectors(t *testing.T) {
 	at := time.Unix(100, 0)
@@ -223,6 +246,46 @@ func TestTranslateKeySharedVectors(t *testing.T) {
 			wantText: "|",
 			wantMods: platform.ModShift,
 			wantCand: true,
+			wantDown: true,
+		},
+		{
+			name:     "numpad_equal_operator_with_shift",
+			msg:      ControlMessage{KeyDown: true, Key: "≈", KeyCode: "NumpadEqual", Mods: platform.ModShift},
+			wantOK:   true,
+			wantKey:  "=",
+			wantText: "≈",
+			wantMods: platform.ModShift,
+			wantCand: true,
+			wantDown: true,
+		},
+		{
+			name:     "numpad_comma_operator_with_alt_mac",
+			msg:      ControlMessage{KeyDown: true, Key: "¸", KeyCode: "NumpadComma", Mods: platform.ModAlt, KeyIsMac: true},
+			wantOK:   true,
+			wantKey:  ",",
+			wantText: "¸",
+			wantMods: platform.ModAlt,
+			wantCand: true,
+			wantDown: true,
+		},
+		{
+			name:     "intl_ro_fallback_with_shift",
+			msg:      ControlMessage{KeyDown: true, Key: "_", KeyCode: "IntlRo", Mods: platform.ModShift},
+			wantOK:   true,
+			wantKey:  "/",
+			wantText: "_",
+			wantMods: platform.ModShift,
+			wantCand: true,
+			wantDown: true,
+		},
+		{
+			name:     "intl_yen_fallback_with_alt",
+			msg:      ControlMessage{KeyDown: true, Key: "¥", KeyCode: "IntlYen", Mods: platform.ModAlt},
+			wantOK:   true,
+			wantKey:  "\\",
+			wantText: "¥",
+			wantMods: platform.ModAlt,
+			wantCand: false,
 			wantDown: true,
 		},
 		{

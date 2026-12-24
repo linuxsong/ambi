@@ -236,6 +236,51 @@ func TestWebPointerTouchPenMaxCapAndCollision(t *testing.T) {
 		t.Fatalf("touch up = %+v", b.slice())
 	}
 
+	// Touch primary remains false for new fingers while any touch contact is still active.
+	s.reset()
+	t1 := s.step(ControlMessage{PointerPhase: platform.PointerDown, PointerType: platform.PointerTouch, PointerID: 1, X: 1, Y: 1, TimestampMs: 10}, at, dbl)
+	t2 := s.step(ControlMessage{PointerPhase: platform.PointerDown, PointerType: platform.PointerTouch, PointerID: 2, X: 2, Y: 2, TimestampMs: 20}, at, dbl)
+	if !t1.events[0].Primary || t2.events[0].Primary {
+		t.Fatalf("touch1/touch2 primary = %t/%t, want true/false", t1.events[0].Primary, t2.events[0].Primary)
+	}
+	_ = s.step(ControlMessage{PointerPhase: platform.PointerUp, PointerType: platform.PointerTouch, PointerID: 1, X: 1, Y: 1}, at, dbl)
+	t3 := s.step(ControlMessage{PointerPhase: platform.PointerDown, PointerType: platform.PointerTouch, PointerID: 3, X: 3, Y: 3, TimestampMs: 30}, at, dbl)
+	if t3.n != 1 || t3.events[0].Primary {
+		t.Fatalf("touch3 while touch2 active must not be primary: %+v", t3.slice())
+	}
+	_ = s.step(ControlMessage{PointerPhase: platform.PointerUp, PointerType: platform.PointerTouch, PointerID: 2, X: 2, Y: 2}, at, dbl)
+	_ = s.step(ControlMessage{PointerPhase: platform.PointerUp, PointerType: platform.PointerTouch, PointerID: 3, X: 3, Y: 3}, at, dbl)
+	t4 := s.step(ControlMessage{PointerPhase: platform.PointerDown, PointerType: platform.PointerTouch, PointerID: 4, X: 4, Y: 4, TimestampMs: 40}, at, dbl)
+	if t4.n != 1 || !t4.events[0].Primary {
+		t.Fatalf("touch4 after all touches left must be primary: %+v", t4.slice())
+	}
+
+	// Pen eraser contact flow (Down -> Move -> Up) and ignored eraser drag-in.
+	s.reset()
+	if e := s.step(ControlMessage{
+		PointerPhase: platform.PointerMove, PointerType: platform.PointerPen, PointerID: 88,
+		Buttons: platform.PointerButtonsPrimary, Eraser: true,
+	}, at, dbl); e.n != 0 {
+		t.Fatalf("eraser drag-in move must be ignored: %+v", e.slice())
+	}
+	eDown := s.step(ControlMessage{
+		PointerPhase: platform.PointerDown, PointerType: platform.PointerPen, PointerID: 50,
+		Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, Eraser: true, Pressure: 0.5, TimestampMs: 50,
+	}, at, dbl)
+	eMove := s.step(ControlMessage{
+		PointerPhase: platform.PointerMove, PointerType: platform.PointerPen, PointerID: 50,
+		Buttons: platform.PointerButtonsPrimary, Eraser: true, Pressure: 0.6, TimestampMs: 60,
+	}, at, dbl)
+	eUp := s.step(ControlMessage{
+		PointerPhase: platform.PointerUp, PointerType: platform.PointerPen, PointerID: 50,
+		Button: platform.PointerButtonPrimary, Buttons: 0, Eraser: true, Pressure: 0, TimestampMs: 70,
+	}, at, dbl)
+	if eDown.n != 1 || !eDown.events[0].Eraser || eDown.events[0].Button != platform.PointerButtonPrimary ||
+		eMove.n != 1 || !eMove.events[0].Eraser || eMove.events[0].Buttons != platform.PointerButtonsPrimary ||
+		eUp.n != 1 || !eUp.events[0].Eraser || eUp.events[0].Buttons != 0 {
+		t.Fatalf("eraser sequence invalid: down=%+v move=%+v up=%+v", eDown.slice(), eMove.slice(), eUp.slice())
+	}
+
 	// D3612 maxActivePointers=64 boundary: 64 accepted, 65th rejected, recycle frees slot.
 	s.reset()
 	for i := range maxActivePointers {

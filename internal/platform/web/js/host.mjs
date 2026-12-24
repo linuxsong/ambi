@@ -159,6 +159,16 @@ function isEditableElement(target) {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
+function isCanvasKeyboardTarget(target, canvas, win, doc) {
+  if (target == null) return true;
+  if (isEditableElement(target)) return false;
+  return (
+    target === canvas ||
+    target === win ||
+    (doc != null && (target === doc.body || target === doc.documentElement))
+  );
+}
+
 function detectIsMac(env, win) {
   if (typeof env.isMac === "boolean") return env.isMac;
   const nav = (win && win.navigator) || (typeof navigator !== "undefined" ? navigator : null);
@@ -483,7 +493,9 @@ export function createHostController(env = {}) {
     if (finalized || fatalShown || !canvasVisible || !windowFocused || pageSuspended) {
       return false;
     }
-    if (ev && isEditableElement(ev.target)) return false;
+    if (doc && doc.visibilityState !== "visible") return false;
+    if (doc && typeof doc.hasFocus === "function" && !doc.hasFocus()) return false;
+    if (ev && !isCanvasKeyboardTarget(ev.target, canvas, win, doc)) return false;
     return true;
   }
 
@@ -617,12 +629,19 @@ export function createHostController(env = {}) {
     const y = override
       ? override.y
       : clampFinite((Number(ev.clientY) || 0) - rect.top, -MAX_INPUT_COORD, MAX_INPUT_COORD, 0);
-    const buttons = override ? 0 : pointerButtonsMask(ev.buttons);
+    const rawButtons = override ? 0 : (typeof ev.buttons === "number" && Number.isFinite(ev.buttons) ? Math.trunc(ev.buttons) : 0);
     const rawButton = override ? -1 : ev.button;
-    const button = (phase === PTR_DOWN || phase === PTR_UP || (phase === PTR_MOVE && buttons !== 0))
-      ? pointerButtonCode(rawButton)
-      : 0;
-    const isEraser = !override && pType === PTR_PEN && (ev.button === 5 || (Number(ev.buttons) & 32) !== 0);
+    const isEraser = !override && pType === PTR_PEN && (rawButton === 5 || (rawButtons & 32) !== 0);
+    let buttons = pointerButtonsMask(rawButtons);
+    if (!override && pType === PTR_PEN && (rawButtons & 32) !== 0) {
+      buttons |= 1;
+    }
+    const wantsButton = phase === PTR_DOWN || phase === PTR_UP || (phase === PTR_MOVE && buttons !== 0);
+    let button = 0;
+    if (wantsButton) {
+      button = (!override && pType === PTR_PEN && rawButton === 5) ? 1 : pointerButtonCode(rawButton);
+    }
+    const isMouse = pType === PTR_MOUSE;
     return {
       phase,
       pType,
@@ -633,12 +652,12 @@ export function createHostController(env = {}) {
       pointerID: override ? override.pointerID : (Number(ev.pointerId) || 0) | 0,
       x,
       y,
-      pressure: override ? 0 : clampFinite(ev.pressure, 0, 1, 0),
+      pressure: (override || isMouse) ? 0 : clampFinite(ev.pressure, 0, 1, 0),
       tiltX: override ? 0 : clampFinite(ev.tiltX, -90, 90, 0),
       tiltY: override ? 0 : clampFinite(ev.tiltY, -90, 90, 0),
       twist: override ? 0 : normalizeTwist(ev.twist),
-      contactW: override ? 0 : clampFinite(ev.width, 0, MAX_CONTACT_SIZE, 0),
-      contactH: override ? 0 : clampFinite(ev.height, 0, MAX_CONTACT_SIZE, 0),
+      contactW: (override || isMouse) ? 0 : clampFinite(ev.width, 0, MAX_CONTACT_SIZE, 0),
+      contactH: (override || isMouse) ? 0 : clampFinite(ev.height, 0, MAX_CONTACT_SIZE, 0),
       tsMs: eventTimestampMs(ev),
     };
   }
@@ -729,6 +748,7 @@ export function createHostController(env = {}) {
     const entry = activeCapturedPointers.get(id);
     if (!entry) return;
     activeCapturedPointers.delete(id);
+    handleResize();
     const rect = readCanvasRect();
     const override = { pointerID: id, pType: entry.pointerType, x: entry.x, y: entry.y };
     sendControl(encodePointer(buildPointerMessage(ev, PTR_CANCEL, rect, override)));
@@ -753,14 +773,23 @@ export function createHostController(env = {}) {
     const rect = readCanvasRect();
     const x = clampFinite((Number(ev.clientX) || 0) - rect.left, -MAX_INPUT_COORD, MAX_INPUT_COORD, 0);
     const y = clampFinite((Number(ev.clientY) || 0) - rect.top, -MAX_INPUT_COORD, MAX_INPUT_COORD, 0);
-    let unit = 1;
-    if (ev.deltaMode === 1) unit = SCROLL_LINE_PX;
-    else if (ev.deltaMode === 2) unit = Math.max(1, (lastGeom ? lastGeom.height : rect.height) || 400);
-    const dx = clampFinite((Number(ev.deltaX) || 0) * unit, -MAX_INPUT_DELTA, MAX_INPUT_DELTA, 0);
-    const dy = clampFinite((Number(ev.deltaY) || 0) * unit, -MAX_INPUT_DELTA, MAX_INPUT_DELTA, 0);
+    let unitX = 1;
+    let unitY = 1;
+    if (ev.deltaMode === 1) {
+      unitX = SCROLL_LINE_PX;
+      unitY = SCROLL_LINE_PX;
+    } else if (ev.deltaMode === 2) {
+      unitX = Math.max(1, (lastGeom ? lastGeom.width : rect.width) || 400);
+      unitY = Math.max(1, (lastGeom ? lastGeom.height : rect.height) || 400);
+    }
+    const dx = clampFinite((Number(ev.deltaX) || 0) * unitX, -MAX_INPUT_DELTA, MAX_INPUT_DELTA, 0);
+    const dy = clampFinite((Number(ev.deltaY) || 0) * unitY, -MAX_INPUT_DELTA, MAX_INPUT_DELTA, 0);
     const tsMs = eventTimestampMs(ev);
 
-    if (ev.ctrlKey && physicalCtrlKeys.size === 0) {
+    if (!ev.ctrlKey && physicalCtrlKeys.size > 0) {
+      physicalCtrlKeys.clear();
+    }
+    if (ev.ctrlKey && !hasAltGraph(ev) && physicalCtrlKeys.size === 0) {
       const sinceEnd = Number(ev.timeStamp) - safariGestureEndedAt;
       if (safariGestureActive || (safariGestureEndedAt > 0 && sinceEnd >= 0 && sinceEnd <= SAFARI_GESTURE_DEDUP_MS)) {
         return;
@@ -988,13 +1017,10 @@ export function createHostController(env = {}) {
         if (!ev || !ev.persisted) return;
         pageSuspended = false;
         const focusedNow = Boolean(doc && (typeof doc.hasFocus === "function" ? doc.hasFocus() : true));
-        const prevFocused = windowFocused;
         windowFocused = focusedNow;
         const visible = Boolean(doc && doc.visibilityState === "visible");
         sendControl(encodePageLifecycle(LIFECYCLE_RESUME, visible));
-        if (focusedNow !== prevFocused) {
-          sendControl(encodeFocus(focusedNow));
-        }
+        sendControl(encodeFocus(focusedNow));
       },
       { signal },
     );

@@ -167,6 +167,20 @@ function encodeFocus(focused) {
   return new Uint8Array([5, focused ? 1 : 0]).buffer;
 }
 
+function encodeValidKeyBatch64KB() {
+  // 1024 x 64-byte valid MsgKey records (16 header + 48 code bytes + 0 key bytes) = 65536 B exact.
+  const buf = new Uint8Array(64 * 1024);
+  for (let i = 0; i < 1024; i += 1) {
+    const off = i * 64;
+    buf[off] = 4; // MsgKey
+    buf[off + 1] = 1; // down
+    buf[off + 4] = 48; // codeLen
+    buf[off + 5] = 0; // keyLen
+    buf.fill(0x41, off + 16, off + 64); // 'A'
+  }
+  return buf.buffer;
+}
+
 function encodeAppearance(dark, reduced) {
   return new Uint8Array([7, dark ? 1 : 0, reduced ? 1 : 0]).buffer;
 }
@@ -245,6 +259,20 @@ function testKeyboardSharedVectors(mod) {
   assert.equal(shouldPreventKeyDefault({ key: "[", code: "BracketLeft", metaKey: true }, 0, true), true);
   assert.equal(shouldPreventKeyDefault({ key: "s", code: "KeyS", metaKey: true }, 0, true), true);
   assert.equal(shouldPreventKeyDefault({ key: "q", code: "KeyQ" }, 0, false), false);
+
+  // AltGraph strips Ctrl+Alt so AltGr+Q ("@") never misfires as Ctrl+Q or Alt+Q.
+  const altGrEv = {
+    key: "@",
+    code: "KeyQ",
+    ctrlKey: true,
+    altKey: true,
+    shiftKey: false,
+    metaKey: false,
+    getModifierState: (k) => k === "AltGraph",
+  };
+  assert.equal(shortcutLetter(altGrEv, false), "q");
+  assert.equal(shouldPreventKeyDefault(altGrEv, 0, false), false);
+  assert.equal(shouldPreventKeyDefault({ ...altGrEv, key: "s", code: "KeyS" }, 0, false), false);
 }
 
 async function testHostModule(mod) {
@@ -430,18 +458,41 @@ async function testHostModule(mod) {
   assert.equal(new Uint8Array(posted[beforeResizeInput])[0], 1); // MsgResize first
   assert.equal(new Uint8Array(posted[beforeResizeInput + 1])[0], 2); // MsgPointer second
 
-  // Normal capture + lostpointercapture outside canvas emits Cancel + Leave.
+  // Normal capture + geometry change before lostpointercapture: Resize -> Cancel -> Leave.
   createdCanvas.emit("pointerdown", { pointerId: 10, pointerType: "mouse", button: 0, buttons: 1, clientX: 20, clientY: 30, timeStamp: 105 });
   assert.equal(createdCanvas.hasCaptured(10), true);
   const selEv = makePreventableEvent();
   docTarget.emit("selectstart", selEv);
   assert.equal(selEv.defaultPrevented, true);
-  // Outside coordinates update captured entry before lostpointercapture.
   createdCanvas.emit("pointermove", { pointerId: 10, pointerType: "mouse", buttons: 1, clientX: 900, clientY: 30, timeStamp: 106 });
+  createdCanvas._rect = { left: 10, top: 20, width: 720, height: 480 };
   const beforeLost = posted.length;
   createdCanvas.emit("lostpointercapture", { pointerId: 10, timeStamp: 107 });
-  assert.equal(new Uint8Array(posted[beforeLost])[1], 5); // Cancel
-  assert.equal(new Uint8Array(posted[beforeLost + 1])[1], 4); // Leave
+  assert.equal(new Uint8Array(posted[beforeLost])[0], 1); // MsgResize first
+  assert.equal(new Uint8Array(posted[beforeLost + 1])[0], 2);
+  assert.equal(new Uint8Array(posted[beforeLost + 1])[1], 5); // Cancel
+  assert.equal(new Uint8Array(posted[beforeLost + 2])[1], 4); // Leave
+  createdCanvas._rect = { left: 10, top: 20, width: 700, height: 480 };
+
+  // Pen eraser DOM folding (button=5, buttons=32 -> Primary + PTR_FLAG_ERASER) and mouse pressure/contact zeroing.
+  const beforeMouse = posted.length;
+  createdCanvas.emit("pointermove", { pointerId: 1, pointerType: "mouse", button: -1, buttons: 0, clientX: 20, clientY: 30, pressure: 0.5, width: 12, height: 14, timeStamp: 108 });
+  assert.equal(new Uint8Array(posted[beforeMouse])[0], 1); // MsgResize after restoring rect width=700
+  const mDV = new DataView(posted[beforeMouse + 1]);
+  assert.equal(mDV.getFloat32(20, true), 0); // mouse pressure zeroed
+  assert.equal(mDV.getFloat32(36, true), 0); // mouse contactW zeroed
+  assert.equal(mDV.getFloat32(40, true), 0); // mouse contactH zeroed
+
+  const beforeEraser = posted.length;
+  createdCanvas.emit("pointerdown", { pointerId: 30, pointerType: "pen", button: 5, buttons: 32, clientX: 30, clientY: 40, pressure: 0.6, timeStamp: 108.1 });
+  createdCanvas.emit("pointermove", { pointerId: 30, pointerType: "pen", button: -1, buttons: 32, clientX: 35, clientY: 45, pressure: 0.7, timeStamp: 108.2 });
+  createdCanvas.emit("pointerup", { pointerId: 30, pointerType: "pen", button: 5, buttons: 0, clientX: 35, clientY: 45, pressure: 0, timeStamp: 108.3 });
+  const eDownDV = new DataView(posted[beforeEraser]);
+  const eMoveDV = new DataView(posted[beforeEraser + 1]);
+  const eUpDV = new DataView(posted[beforeEraser + 2]);
+  assert.deepEqual([eDownDV.getUint8(3), eDownDV.getUint8(4), eDownDV.getUint8(5)], [0x02, 1, 1]);
+  assert.deepEqual([eMoveDV.getUint8(3), eMoveDV.getUint8(4), eMoveDV.getUint8(5)], [0x02, 0, 1]);
+  assert.deepEqual([eUpDV.getUint8(3), eUpDV.getUint8(4), eUpDV.getUint8(5)], [0x02, 1, 0]);
 
   // Fallback capture when setPointerCapture throws, multi-button up keeps fallback, move(buttons=0) cleans + leaves.
   createdCanvas.throwCapture = true;
@@ -500,7 +551,57 @@ async function testHostModule(mod) {
   assert.equal(cwDV.getUint8(2), 0); // precise=false, pinch=false
   assert.equal(cwDV.getUint8(3), 0x02); // ModCtrl preserved
   assert.equal(cwDV.getFloat32(16, true), 40); // 1 line * 40 px
+
+  // Page-mode wheel uses axis-specific width/height and heals stale physicalCtrlKeys on !ctrlKey.
+  const beforePageWheel = posted.length;
+  createdCanvas.emit("wheel", makePreventableEvent({ deltaMode: 2, deltaX: 1, deltaY: 1, ctrlKey: false, clientX: 50, clientY: 60, timeStamp: 211 }));
+  const pwDV = new DataView(posted[beforePageWheel]);
+  assert.equal(pwDV.getFloat32(12, true), 700);
+  assert.equal(pwDV.getFloat32(16, true), 480);
+
+  // AltGr+wheel must NOT be misclassified as trackpad pinch.
+  const beforeAltGrWheel = posted.length;
+  createdCanvas.emit("wheel", makePreventableEvent({
+    deltaMode: 0, deltaX: 0, deltaY: -100, ctrlKey: true, altKey: true,
+    getModifierState: (k) => k === "AltGraph", clientX: 50, clientY: 60, timeStamp: 212,
+  }));
+  const agwDV = new DataView(posted[beforeAltGrWheel]);
+  assert.equal(agwDV.getUint8(2), 0); // ordinary Scroll, NOT pinch
+  assert.equal(agwDV.getUint8(3), 0); // AltGr stripped
+
   winTarget.emit("keyup", makePreventableEvent({ key: "Control", code: "ControlLeft", ctrlKey: false, timeStamp: 215 }));
+
+  // Keyboard gating: hidden doc, unfocused doc, and external <button> must not be intercepted.
+  const externalBtn = makeFakeElement("button");
+  const btnEv = makePreventableEvent({ key: " ", code: "Space", target: externalBtn, timeStamp: 216 });
+  winTarget.emit("keydown", btnEv);
+  assert.equal(btnEv.defaultPrevented, false);
+
+  doc.visibilityState = "hidden";
+  const hiddenEv = makePreventableEvent({ key: " ", code: "Space", timeStamp: 217 });
+  winTarget.emit("keydown", hiddenEv);
+  assert.equal(hiddenEv.defaultPrevented, false);
+  doc.visibilityState = "visible";
+
+  docFocused = false;
+  const unfocusEv = makePreventableEvent({ key: " ", code: "Space", timeStamp: 218 });
+  winTarget.emit("keydown", unfocusEv);
+  assert.equal(unfocusEv.defaultPrevented, false);
+  docFocused = true;
+
+  // pageshow(persisted=true) without prior blur must unconditionally emit MsgFocus(false) when unfocused.
+  winTarget.emit("pagehide", { persisted: true });
+  winTarget.emit("focus"); // windowFocused=true before second suspend without blur
+  docFocused = false;
+  const beforeBfUnfocused = posted.length;
+  winTarget.emit("pagehide", { persisted: true });
+  winTarget.emit("pageshow", { persisted: true });
+  assert.deepEqual(
+    posted.slice(beforeBfUnfocused).map((b) => Array.from(new Uint8Array(b))),
+    [[8, 1, 0], [8, 2, 1], [5, 0]],
+  );
+  docFocused = true;
+  winTarget.emit("focus");
 
   // Key > 64 UTF-8 bytes dropped without truncation.
   const beforeBigKey = posted.length;
@@ -653,13 +754,34 @@ async function testWorkerModule(mod) {
   assert.equal(p2dv.getFloat64(24, true), 20);
   assert.equal(new DataView(scrollRecv[3].buffer).getFloat32(4, true), 7);
 
-  // Full queue (exact 256 KiB) drops pure hover Move and ordinary Scroll, preserves everything prior.
+  // Malformed 4 x 64 KiB packets (invalid MsgKey UTF-8, bad flags, unknown op 99, mixed lifecycle)
+  // must NEVER occupy edgeQueueBytes or trigger overflow termination.
+  const rtBad = createWorkerRuntime({ post: () => {}, globalObj: {} });
+  for (let i = 0; i < 4; i += 1) {
+    const bad = new Uint8Array(64 * 1024);
+    bad[0] = i === 0 ? 99 : 4; // unknown op 99 and malformed MsgKey
+    bad[1] = 0xff; // invalid flags on MsgKey
+    rtBad.enqueueMessage(bad.buffer);
+  }
+  const badUtf8Key = new Uint8Array(17);
+  badUtf8Key[0] = 4;
+  badUtf8Key[4] = 1;
+  badUtf8Key[16] = 0xff;
+  rtBad.enqueueMessage(badUtf8Key.buffer);
+  rtBad.enqueueMessage(new Uint8Array([5, 1, 8, 1, 0]).buffer); // mixed MsgPageLifecycle batch
+  assert.equal(rtBad.getState().edgeQueueBytes, 0);
+  assert.equal(rtBad.getState().terminalSent, false);
+  const badOkRecv = [];
+  rtBad.host.attach((u8) => badOkRecv.push(new Uint8Array(u8)), () => {});
+  rtBad.enqueueMessage(encodeFocus(true));
+  await flushMicrotasks();
+  assert.equal(badOkRecv.length, 1);
+  assert.deepEqual(Array.from(badOkRecv[0]), [5, 1]);
+
+  // Full queue (exact 256 KiB of VALID MsgKey batches) drops pure hover Move and ordinary Scroll.
   const rtDrop = createWorkerRuntime({ post: () => {}, globalObj: {} });
   for (let i = 0; i < 4; i += 1) {
-    const big = new Uint8Array(64 * 1024);
-    big[0] = 99;
-    big[1] = i;
-    rtDrop.enqueueMessage(big.buffer);
+    rtDrop.enqueueMessage(encodeValidKeyBatch64KB());
   }
   const bytesBeforeDrop = rtDrop.getState().edgeQueueBytes;
   assert.equal(bytesBeforeDrop, 256 * 1024);
@@ -677,9 +799,7 @@ async function testWorkerModule(mod) {
     const termPosts = [];
     const rtOv = createWorkerRuntime({ post: (m) => termPosts.push(m), globalObj: {} });
     for (let i = 0; i < 4; i += 1) {
-      const big = new Uint8Array(64 * 1024);
-      big[0] = 99;
-      rtOv.enqueueMessage(big.buffer);
+      rtOv.enqueueMessage(encodeValidKeyBatch64KB());
     }
     rtOv.enqueueMessage(buf);
     assert.equal(rtOv.getState().terminalSent, true, `${label} must fail closed`);
@@ -1084,7 +1204,7 @@ async function main() {
     ["host:mountFatal", hostCov, hostSource, 'root.setAttribute("role", "alert");', "function mountFatal(title, message) {"],
     ["host:finalize", hostCov, hostSource, "w.terminate();", "function finalize(code, errorMsg) {"],
     ["worker:stickyUnload_valid", workerCov, workerSource, "stickyUnload = u8;", "function enqueueMessage(buf) {"],
-    ["worker:bad_resize_rejected", workerCov, workerSource, "if (op === MSG_RESIZE && !isValidResizePacket(u8)) return;", "function enqueueMessage(buf) {", "return;"],
+    ["worker:bad_resize_rejected", workerCov, workerSource, "return u8.byteLength - pos >= 21 && isValidResizePacket(u8.subarray(pos, pos + 21)) ? 21 : 0;", "function validateOneMessageSize(u8, pos) {", "0;"],
     ["worker:bad_appearance_no_overwrite", workerCov, workerSource, "pendingAppearance = u8;", "function enqueueMessage(buf) {"],
     ["worker:stickyUnload_priority", workerCov, workerSource, "next = stickyUnload;", "function drainInbox() {"],
     ["worker:localStop", workerCov, workerSource, "hostDisposed = true;", "function localStop() {"],
@@ -1103,7 +1223,15 @@ async function main() {
     ["host:shouldPrevent_keyCapture", hostCov, hostSource, "if ((syncPolicyBits & SYNC_POLICY_KEY_CAPTURE) !== 0) return true;", "export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac) {", "return true;"],
     ["host:pointer_fallback_catch", hostCov, hostSource, "} catch {\n        fallbackActivePointers.add(id);", "function handlePointerDown(ev) {", "fallbackActivePointers.add(id);"],
     ["host:pointer_fallback_clean_move", hostCov, hostSource, "fallbackActivePointers.delete(id);\n      emitLeave = isOutsideCanvas(msg.x, msg.y, rect);", "function handlePointerMove(ev) {"],
-    ["host:pointer_lost_capture_leave", hostCov, hostSource, "if (entry.pointerType === PTR_MOUSE && isOutsideCanvas(entry.x, entry.y, rect)) {", "function handleLostPointerCapture(ev) {"],
+    ["host:pointer_lost_capture_leave", hostCov, hostSource, "sendControl(encodePointer(buildPointerMessage(ev, PTR_LEAVE, rect, override)));", "function handleLostPointerCapture(ev) {"],
+    ["host:pointer_lost_capture_resize", hostCov, hostSource, "handleResize();", "function handleLostPointerCapture(ev) {"],
+    ["host:pointer_pen_eraser_buttons", hostCov, hostSource, "buttons |= 1;", "function buildPointerMessage(ev, phase, rect, override = null) {"],
+    ["host:pointer_mouse_zero_pressure", hostCov, hostSource, "const isMouse = pType === PTR_MOUSE;", "function buildPointerMessage(ev, phase, rect, override = null) {"],
+    ["host:canHandleKeyboard_hidden", hostCov, hostSource, 'if (doc && doc.visibilityState !== "visible") return false;', "function canHandleKeyboard(ev) {", "return false;"],
+    ["host:canHandleKeyboard_unfocused", hostCov, hostSource, 'if (doc && typeof doc.hasFocus === "function" && !doc.hasFocus()) return false;', "function canHandleKeyboard(ev) {", "return false;"],
+    ["host:canHandleKeyboard_external", hostCov, hostSource, "if (ev && !isCanvasKeyboardTarget(ev.target, canvas, win, doc)) return false;", "function canHandleKeyboard(ev) {", "return false;"],
+    ["host:wheel_page_split_axes", hostCov, hostSource, "unitX = Math.max(1, (lastGeom ? lastGeom.width : rect.width) || 400);", "function handleWheel(ev) {", "unitX = Math.max(1,"],
+    ["host:wheel_heal_ctrl_keys", hostCov, hostSource, "physicalCtrlKeys.clear();", "function handleWheel(ev) {"],
     ["host:aux_mouse_prevent", hostCov, hostSource, "if (typeof ev.preventDefault === \"function\") ev.preventDefault();", "function handleAuxMouseDefault(ev) {"],
     ["host:wheel_pinch_dedup", hostCov, hostSource, "if (safariGestureActive || (safariGestureEndedAt > 0 && sinceEnd >= 0 && sinceEnd <= SAFARI_GESTURE_DEDUP_MS)) {\n        return;\n      }", "function handleWheel(ev) {", "return;"],
     ["host:wheel_pinch_send", hostCov, hostSource, "pinch: true,", "function handleWheel(ev) {"],
@@ -1112,7 +1240,7 @@ async function main() {
     ["host:safari_gesture_orphan", hostCov, hostSource, "if (!safariGestureActive || typeof ev.scale !== \"number\" || !Number.isFinite(ev.scale) || ev.scale <= 0) {\n      return;\n    }", "function handleGestureChange(ev) {", "return;"],
     ["host:safari_gesture_end", hostCov, hostSource, "safariGestureActive = false;", "function handleGestureEnd(ev) {"],
     ["host:encodeKey_drop_over64", hostCov, hostSource, "if (codeBytes.byteLength > MAX_KEY_BYTES || keyBytes.byteLength > MAX_KEY_BYTES) {\n    return null;\n  }", "function encodeKey(ev, down, isMac) {", "return null;"],
-    ["host:bfcache_pageshow_focus", hostCov, hostSource, "if (focusedNow !== prevFocused) {\n          sendControl(encodeFocus(focusedNow));", "function bindWindowInputs(signal) {", "sendControl(encodeFocus(focusedNow));"],
+    ["host:bfcache_pageshow_focus", hostCov, hostSource, "sendControl(encodeFocus(focusedNow));", "function bindWindowInputs(signal) {"],
     ["host:canvas_focus_sync", hostCov, hostSource, "if (hasDocFocus && !windowFocused) {\n        windowFocused = true;", "function bindCanvasInputs(signal) {", "windowFocused = true;"],
     ["worker:coalesce_resize", workerCov, workerSource, "tail.set(u8);\n      return true;", "function tryCoalesceTail(u8) {"],
     ["worker:coalesce_move_keep_ts", workerCov, workerSource, "if (earliestTs > 0) {\n      tdv.setFloat64(44, earliestTs, true);", "function tryCoalescePointerMove(tail, u8) {"],
@@ -1120,8 +1248,12 @@ async function main() {
     ["worker:coalesce_pinch_combine", workerCov, workerSource, "tdv.setFloat32(20, combined, true);", "function tryCoalescePhaselessPinch(tail, u8) {"],
     ["worker:overflow_drop_continuous", workerCov, workerSource, "if (isDroppableContinuous(u8)) return;", "function enqueueMessage(buf) {", "return;"],
     ["worker:overflow_fail_closed", workerCov, workerSource, 'finishTerminal(1, "input queue overflow");', "function enqueueMessage(buf) {"],
-    ["worker:bad_pointer_drop", workerCov, workerSource, "if (op === MSG_POINTER && !isValidPointerPacket(u8)) return;", "function enqueueMessage(buf) {", "return;"],
-    ["worker:bad_scroll_drop", workerCov, workerSource, "if (op === MSG_SCROLL && !isValidScrollPacket(u8)) return;", "function enqueueMessage(buf) {", "return;"],
+    ["worker:bad_pointer_drop", workerCov, workerSource, "return u8.byteLength - pos >= 52 && isValidPointerPacket(u8.subarray(pos, pos + 52)) ? 52 : 0;", "function validateOneMessageSize(u8, pos) {", "0;"],
+    ["worker:bad_scroll_drop", workerCov, workerSource, "return u8.byteLength - pos >= 32 && isValidScrollPacket(u8.subarray(pos, pos + 32)) ? 32 : 0;", "function validateOneMessageSize(u8, pos) {", "0;"],
+    ["worker:bad_key_utf8_drop", workerCov, workerSource, "} catch {\n    return 0;", "function isValidKeyPacket(u8, pos) {", "return 0;"],
+    ["worker:bad_batch_rejected", workerCov, workerSource, "if (!isValidControlBatch(u8)) return;", "function enqueueMessage(buf) {", "return;"],
+    ["worker:bad_lifecycle_mixed", workerCov, workerSource, "return !(hasLifecycle && count > 1);", "function isValidControlBatch(u8) {"],
+    ["worker:unknown_op_drop", workerCov, workerSource, "default:\n      return 0;", "function validateOneMessageSize(u8, pos) {", "return 0;"],
     ["worker:setSyncPolicy_post", workerCov, workerSource, 'type: "setSyncPolicy",', "setSyncPolicy(bits, gen) {"],
   ];
 

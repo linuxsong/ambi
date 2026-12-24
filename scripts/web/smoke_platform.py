@@ -328,6 +328,17 @@ def drive_input_1b2_stage(page, context, cdp, logs: list[str], expect_metrics: b
         check_metrics_age(down_line, "ptr_down")
         check_metrics_age(up_line, "ptr_up")
 
+    # 1b. Drag inside canvas to outside canvas and release: assert Move(btns=1), Up(btns=0), and Leave.
+    drag_mark = len(logs)
+    page.mouse.move(100, 100)
+    page.mouse.down(button="left")
+    page.mouse.move(900, 100)
+    page.mouse.up(button="left")
+    wait_for_marker(page, logs, "SMOKE_PTR phase=1 type=0 primary=true btn=0 btns=1 id=0", since=drag_mark)
+    wait_for_marker(page, logs, "SMOKE_PTR phase=3 type=0 primary=true btn=1 btns=0 id=0", since=drag_mark)
+    wait_for_marker(page, logs, "SMOKE_PTR phase=4 type=0 primary=true btn=0 btns=0 id=0", since=drag_mark)
+    page.mouse.move(160, 180)
+
     page.evaluate("""() => {
       window.__mouseDefaults = [];
       const c = document.querySelector('canvas');
@@ -340,15 +351,16 @@ def drive_input_1b2_stage(page, context, cdp, logs: list[str], expect_metrics: b
     assert any(d["type"] == "auxclick" and d["btn"] == 3 and d["prevented"] for d in mouse_defs), mouse_defs
     assert any(d["type"] == "contextmenu" and d["prevented"] for d in mouse_defs), mouse_defs
 
-    # 2. Ordinary wheel: Precise=false, Pinch=false, DY>0.
+    # 2. Ordinary wheel: Precise=false, Pinch=false, parsed DY>0.
     scroll_mark = len(logs)
     page.mouse.wheel(0, 120)
     wheel_line = wait_for_marker(page, logs, "SMOKE_SCROLL phase=0 precise=false pinch=false mods=0", since=scroll_mark)
-    assert "dy=120.00" in wheel_line or "dy=" in wheel_line, wheel_line
+    m_dy = re.search(r"dy=([-0-9.]+)", wheel_line)
+    assert m_dy is not None and float(m_dy.group(1)) > 0, f"expected dy > 0 in {wheel_line}"
     if expect_metrics:
         check_metrics_age(wheel_line, "wheel")
 
-    # 3. Chromium CDP pinch (ctrlKey modifier WITHOUT physical Control keydown): Pinch=true, Precise=true, mods=0.
+    # 3. Chromium CDP pinch (ctrlKey modifier WITHOUT physical Control keydown): Pinch=true, Precise=true, mods=0, magnify>0.
     pinch_mark = len(logs)
     cdp.send("Input.dispatchMouseEvent", {
         "type": "mouseWheel",
@@ -359,6 +371,8 @@ def drive_input_1b2_stage(page, context, cdp, logs: list[str], expect_metrics: b
         "modifiers": 2,  # Ctrl
     })
     pinch_line = wait_for_marker(page, logs, "SMOKE_SCROLL phase=0 precise=true pinch=true mods=0", since=pinch_mark)
+    m_mag = re.search(r"magnify=([-0-9.]+)", pinch_line)
+    assert m_mag is not None and float(m_mag.group(1)) > 0, f"expected magnify > 0 in {pinch_line}"
     if expect_metrics:
         check_metrics_age(pinch_line, "pinch")
 
@@ -371,7 +385,8 @@ def drive_input_1b2_stage(page, context, cdp, logs: list[str], expect_metrics: b
     if expect_metrics:
         check_metrics_age(cw_line, "ctrl_wheel")
 
-    # 5. Keyboard: Space, Shift+A, F6 allowed (defaultPrevented=false).
+    # 5. Keyboard: Space, Shift+A, F6 allowed, Mod+S prevented, Mod+V allowed.
+    mod_key = "Meta" if sys.platform == "darwin" else "Control"
     key_mark = len(logs)
     page.evaluate("() => { window.__keyDefaults = []; }")
     page.keyboard.press("Space")
@@ -379,6 +394,10 @@ def drive_input_1b2_stage(page, context, cdp, logs: list[str], expect_metrics: b
     page.keyboard.press("KeyA")
     page.keyboard.up("Shift")
     page.keyboard.press("F6")
+    page.keyboard.down(mod_key)
+    page.keyboard.press("KeyS")
+    page.keyboard.press("KeyV")
+    page.keyboard.up(mod_key)
 
     space_line = wait_for_marker(page, logs, 'SMOKE_KEY down=true key="space" text=" "', since=key_mark)
     wait_for_marker(page, logs, 'SMOKE_TEXT text=" "', since=key_mark)
@@ -392,8 +411,10 @@ def drive_input_1b2_stage(page, context, cdp, logs: list[str], expect_metrics: b
     key_defs = page.evaluate("() => window.__keyDefaults")
     assert any(d["key"] == " " and d["prevented"] is True for d in key_defs), f"Space not prevented: {key_defs}"
     assert any(d["key"] == "F6" and d["prevented"] is False for d in key_defs), f"F6 should be allowed: {key_defs}"
+    assert any(d["code"] == "KeyS" and d["prevented"] is True for d in key_defs), f"Mod+S not prevented: {key_defs}"
+    assert any(d["code"] == "KeyV" and d["prevented"] is False for d in key_defs), f"Mod+V should be allowed: {key_defs}"
 
-    # 6. SetKeyCapture(true) via F8, wait appliedPolicyGen, verify sticky across blur->focus, verify F6 prevented, release via F9.
+    # 6. SetKeyCapture(true) via F8, wait appliedPolicyGen, verify sticky across real blur->focus, verify F6 prevented, release via F9.
     gen_before = page.evaluate("() => window.__ambiHostController.getState().appliedPolicyGen")
     page.keyboard.press("F8")
     wait_for_marker(page, logs, "SMOKE_POLICY capture=true", since=key_mark)
@@ -403,7 +424,8 @@ def drive_input_1b2_stage(page, context, cdp, logs: list[str], expect_metrics: b
     )
     gen_captured = page.evaluate("() => window.__ambiHostController.getState().appliedPolicyGen")
 
-    # Blur -> Focus must preserve sticky syncPolicyBits === 1 (A1).
+    # Blur -> Focus must actually occur before asserting sticky syncPolicyBits === 1 (A1).
+    a1_focus_mark = len(logs)
     aux = context.new_page()
     aux.goto("about:blank")
     cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
@@ -413,6 +435,8 @@ def drive_input_1b2_stage(page, context, cdp, logs: list[str], expect_metrics: b
     cdp.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
     page.wait_for_timeout(80)
     aux.close()
+    wait_for_marker(page, logs, "SMOKE_FOCUS focused=false", since=a1_focus_mark)
+    wait_for_marker(page, logs, "SMOKE_FOCUS focused=true", since=a1_focus_mark)
     assert page.evaluate("() => window.__ambiHostController.getState().syncPolicyBits") == 1, "A1 failed across blur->focus"
 
     page.evaluate("() => { window.__keyDefaults = []; }")
@@ -702,8 +726,8 @@ def run_session_c(browser, browser_name: str, url: str) -> None:
 
     # Click inside canvas to ensure focus, then exercise pointer, wheel, keys, and sticky SetKeyCapture.
     page.mouse.click(120, 120)
-    wait_for_marker(page, logs, "SMOKE_PTR phase=2 type=0 primary=true btn=1")
-    wait_for_marker(page, logs, "SMOKE_PTR phase=3 type=0 primary=true btn=1")
+    wait_for_marker(page, logs, "SMOKE_PTR phase=2 type=0 primary=true btn=1 btns=1")
+    wait_for_marker(page, logs, "SMOKE_PTR phase=3 type=0 primary=true btn=1 btns=0")
 
     scroll_mark = len(logs)
     page.mouse.wheel(0, 100)
@@ -719,8 +743,12 @@ def run_session_c(browser, browser_name: str, url: str) -> None:
     wait_for_marker(page, logs, 'SMOKE_KEY down=true key="space" text=" "', since=key_mark)
     wait_for_marker(page, logs, 'SMOKE_KEY down=true key="a" text="A"', since=key_mark)
     wait_for_marker(page, logs, 'SMOKE_KEY down=true key="f6"', since=key_mark)
+    page.wait_for_timeout(50)
+    c_defs = page.evaluate("() => window.__keyDefaults")
+    assert any(d["key"] == " " and d["prevented"] is True for d in c_defs), f"({browser_name}) Space not prevented: {c_defs}"
+    assert any(d["key"] == "F6" and d["prevented"] is False for d in c_defs), f"({browser_name}) F6 should be allowed: {c_defs}"
 
-    # SetKeyCapture roundtrip via F8 / F9.
+    # SetKeyCapture roundtrip via F8 / F9 and verify F6 is captured while active.
     gen_before = page.evaluate("() => window.__ambiHostController.getState().appliedPolicyGen")
     page.keyboard.press("F8")
     wait_for_marker(page, logs, "SMOKE_POLICY capture=true", since=key_mark)
@@ -729,6 +757,11 @@ def run_session_c(browser, browser_name: str, url: str) -> None:
         timeout=5000,
     )
     gen_cap = page.evaluate("() => window.__ambiHostController.getState().appliedPolicyGen")
+    page.evaluate("() => { window.__keyDefaults = []; }")
+    page.keyboard.press("F6")
+    page.wait_for_timeout(50)
+    c_cap_defs = page.evaluate("() => window.__keyDefaults")
+    assert any(d["key"] == "F6" and d["prevented"] is True for d in c_cap_defs), f"({browser_name}) F6 not captured: {c_cap_defs}"
     page.keyboard.press("F9")
     wait_for_marker(page, logs, "SMOKE_POLICY capture=false", since=key_mark)
     page.wait_for_function(

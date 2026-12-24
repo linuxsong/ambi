@@ -51,6 +51,8 @@ var numpadOperators = map[string]string{
 	"NumpadSubtract": "-",
 	"NumpadMultiply": "*",
 	"NumpadDivide":   "/",
+	"NumpadEqual":    "=",
+	"NumpadComma":    ",",
 }
 
 var ansiCodePunctuation = map[string]string{
@@ -60,6 +62,8 @@ var ansiCodePunctuation = map[string]string{
 	"BracketRight":  "]",
 	"Backslash":     "\\",
 	"IntlBackslash": "\\",
+	"IntlRo":        "/",
+	"IntlYen":       "\\",
 	"Semicolon":     ";",
 	"Quote":         "'",
 	"Backquote":     "`",
@@ -154,29 +158,6 @@ func normalizeKeyName(rawKey, code string, mods platform.Modifiers, isMac, altGr
 		}
 	}
 	return keyFromCode(code)
-}
-
-// shortcutLetter mirrors host.mjs shortcutLetter so Dvorak unshifted
-// punctuation (such as Mod+;) never diverges between browser preventDefault
-// and Go KeyEvent.Key routing.
-func shortcutLetter(rawKey, code string, mods platform.Modifiers, isMac, altGraph bool) string {
-	if rawKey == "Spacebar" {
-		rawKey = " "
-	}
-	if len(rawKey) == 1 && rawKey[0] >= 0x21 && rawKey[0] <= 0x7e {
-		b := rawKey[0]
-		if isASCIILetter(b) {
-			if !(isMac && mods&platform.ModAlt != 0) {
-				return lowerASCIIByte(b)
-			}
-		} else if mods&(platform.ModShift|platform.ModAlt) == 0 && !altGraph {
-			return ""
-		}
-	}
-	if len(code) == 4 && strings.HasPrefix(code, "Key") && code[3] >= 'A' && code[3] <= 'Z' {
-		return lowerASCIIByte(code[3])
-	}
-	return ""
 }
 
 func textInputCandidate(text string, mods platform.Modifiers, isMac bool) bool {

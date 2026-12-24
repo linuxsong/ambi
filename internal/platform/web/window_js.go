@@ -72,10 +72,6 @@ func (w *Window) inputStepAborted(gen uint64) bool {
 	return w.closed || w.plat.quitRequested.Load() || !w.acceptsInput() || w.input.cancelGen != gen
 }
 
-func (w *Window) cancelAborted(gen uint64) bool {
-	return w.closed || w.plat.quitRequested.Load() || w.input.cancelGen != gen
-}
-
 func (w *Window) syncPolicyBits() uint8 {
 	var bits uint8
 	if w.input.keyCapture {
@@ -94,16 +90,18 @@ func (w *Window) pushSyncPolicy(bits uint8) {
 
 func (w *Window) cancelActiveInput() {
 	w.input.cancelGen++
-	gen := w.input.cancelGen
 	ptrs := w.input.pointers.cancelAll(time.Time{})
 	pinchEnd, hasPinch := w.input.pinch.cancel(time.Time{})
+	// Drain the already-detached cancellation batch unless the window closed or
+	// quit was requested; re-entrant Hide() bumps cancelGen for outer batches
+	// but must not truncate remaining Leave or ScrollEnd pairs.
 	for i := range ptrs {
-		if w.cancelAborted(gen) {
+		if w.closed || w.plat.quitRequested.Load() {
 			return
 		}
 		w.handler.Pointer(ptrs[i])
 	}
-	if hasPinch && !w.cancelAborted(gen) {
+	if hasPinch && !w.closed && !w.plat.quitRequested.Load() {
 		w.handler.Scroll(pinchEnd)
 	}
 }

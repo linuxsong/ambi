@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -30,8 +31,10 @@ const (
 )
 
 type smokeRaster struct {
-	small *image.Alpha
-	big   *image.Alpha
+	small         *image.Alpha
+	bigOld        *image.Alpha
+	bigNew        *image.Alpha
+	bigGlyphCalls map[uint32]int
 }
 
 func newSmokeRaster() *smokeRaster {
@@ -39,16 +42,24 @@ func newSmokeRaster() *smokeRaster {
 	for i := range small.Pix {
 		small.Pix[i] = 255
 	}
-	big := image.NewAlpha(image.Rect(0, 0, 1024, 1024))
-	for i := range big.Pix {
-		big.Pix[i] = 255
+	bigOld := image.NewAlpha(image.Rect(0, 0, 1024, 1024))
+	for i := range bigOld.Pix {
+		bigOld.Pix[i] = 200
 	}
-	return &smokeRaster{small: small, big: big}
+	bigNew := image.NewAlpha(image.Rect(0, 0, 1024, 1024))
+	for i := range bigNew.Pix {
+		bigNew.Pix[i] = 80
+	}
+	return &smokeRaster{small: small, bigOld: bigOld, bigNew: bigNew, bigGlyphCalls: make(map[uint32]int)}
 }
 
 func (r *smokeRaster) RasterizeGlyph(k scene.GlyphKey) (*image.Alpha, int, int, bool) {
 	if k.Face == 2 {
-		return r.big, 0, -1024, true
+		r.bigGlyphCalls[k.Glyph]++
+		if k.Glyph == 10 {
+			return r.bigNew, 0, -1024, true
+		}
+		return r.bigOld, 0, -1024, true
 	}
 	return r.small, 0, -48, true
 }
@@ -119,10 +130,16 @@ func buildSixPipelineScene(raster *smokeRaster, greenImg *image.RGBA) *scene.Sce
 func buildBigGlyphScene(glyphIDs ...uint32) *scene.Scene {
 	var sc scene.Scene
 	sc.Reset(smokeWidth, smokeHeight, scene.Color{R: 0, G: 0, B: 0, A: 1})
-	for _, id := range glyphIDs {
+	for i, id := range glyphIDs {
+		x := float32(0)
+		if i > 0 {
+			// Place subsequent glyphs offscreen so the readback pixel check
+			// observes only glyphIDs[0] copied through atlasCopy.
+			x = smokeWidth + 64
+		}
 		sc.AddGlyph(scene.Glyph{
 			Key:   scene.GlyphKey{Face: 2, Glyph: id, Size: 1024},
-			X:     0,
+			X:     x,
 			Y:     1024,
 			Color: scene.Color{R: 1, G: 1, B: 1, A: 1},
 		})
@@ -147,7 +164,7 @@ func nearColor(got, want color.RGBA, tol int) bool {
 func waitReadback(ctx context.Context, gpuCtx *gpu.Context, done *bool) error {
 	wakeup := gpuCtx.ReadbackWakeup()
 	if wakeup == nil {
-		return fmt.Errorf("ReadbackWakeup returned nil")
+		return errors.New("readback wakeup returned nil")
 	}
 	for !*done {
 		if gpuCtx.PollReadbacks() > 0 && *done {
@@ -196,7 +213,7 @@ func run() error {
 	// Confirm synchronous RenderImage fast-fails cleanly without touching encoder.
 	flushesBefore := dev.FlushCount()
 	if _, err := gpuCtx.RenderImage(sixScene, raster); err == nil {
-		return fmt.Errorf("expected RenderImage fast failure on browser backend")
+		return errors.New("expected RenderImage fast failure on browser backend")
 	}
 	if dev.FlushCount() != flushesBefore {
 		return fmt.Errorf("RenderImage flushed %d -> %d despite !SupportsSyncMapRead", flushesBefore, dev.FlushCount())
@@ -205,7 +222,7 @@ func run() error {
 	// Read back the 6-pipeline scene via ReadbackQueue + Context.ReadbackWakeup.
 	q, err := gpuCtx.NewReadbackQueue(gpu.ReadbackOptions{Capacity: 2})
 	if err != nil {
-		return fmt.Errorf("NewReadbackQueue: %w", err)
+		return fmt.Errorf("new readback queue: %w", err)
 	}
 	var rb1 gpu.ReadbackResult
 	rb1Done := false
@@ -213,13 +230,13 @@ func run() error {
 		rb1 = res
 		rb1Done = true
 	}); err != nil {
-		return fmt.Errorf("Enqueue sixScene: %w", err)
+		return fmt.Errorf("enqueue sixScene: %w", err)
 	}
 	if err := waitReadback(ctx, gpuCtx, &rb1Done); err != nil {
 		return fmt.Errorf("waitReadback sixScene: %w", err)
 	}
 	if rb1.Outcome != gpu.ReadbackCompleted || rb1.Image == nil {
-		return fmt.Errorf("sixScene readback failed: outcome=%s err=%v", rb1.Outcome, rb1.Err)
+		return fmt.Errorf("sixScene readback failed: outcome=%s err=%w", rb1.Outcome, rb1.Err)
 	}
 
 	checks := []struct {
@@ -247,7 +264,8 @@ func run() error {
 	fmt.Println("SMOKE_STEP readback_6_pipelines PASS")
 
 	// Fill 4096x4096 atlas with 9 x 1024x1024 glyphs (3x3 of 1025 cells), then
-	// draw 1 old + 1 new glyph to force AtlasEvictions >= 1 via atlasCopy.
+	// draw 1 old + 1 new glyph to force AtlasEvictions >= 1 via atlasCopy and
+	// verify the copied old glyph coverage (200) without re-rasterizing it.
 	fillScene := buildBigGlyphScene(1, 2, 3, 4, 5, 6, 7, 8, 9)
 	evictScene := buildBigGlyphScene(1, 10)
 	var rb2, rb3 gpu.ReadbackResult
@@ -256,31 +274,40 @@ func run() error {
 		rb2 = res
 		rb2Done = true
 	}); err != nil {
-		return fmt.Errorf("Enqueue fillScene: %w", err)
+		return fmt.Errorf("enqueue fillScene: %w", err)
 	}
 	if err := waitReadback(ctx, gpuCtx, &rb2Done); err != nil {
 		return fmt.Errorf("waitReadback fillScene: %w", err)
 	}
 	if rb2.Outcome != gpu.ReadbackCompleted {
-		return fmt.Errorf("fillScene outcome=%s err=%v", rb2.Outcome, rb2.Err)
+		return fmt.Errorf("fillScene outcome=%s err=%w", rb2.Outcome, rb2.Err)
 	}
 	if _, err := q.Enqueue(evictScene, raster, 3, func(res gpu.ReadbackResult) {
 		rb3 = res
 		rb3Done = true
 	}); err != nil {
-		return fmt.Errorf("Enqueue evictScene: %w", err)
+		return fmt.Errorf("enqueue evictScene: %w", err)
 	}
 	if err := waitReadback(ctx, gpuCtx, &rb3Done); err != nil {
 		return fmt.Errorf("waitReadback evictScene: %w", err)
 	}
-	if rb3.Outcome != gpu.ReadbackCompleted {
-		return fmt.Errorf("evictScene outcome=%s err=%v", rb3.Outcome, rb3.Err)
+	if rb3.Outcome != gpu.ReadbackCompleted || rb3.Image == nil {
+		return fmt.Errorf("evictScene outcome=%s err=%w", rb3.Outcome, rb3.Err)
 	}
 	evictions := gpuCtx.Stats().AtlasEvictions
 	if evictions < 1 {
-		return fmt.Errorf("AtlasEvictions = %d, want >= 1", evictions)
+		return fmt.Errorf("atlas evictions = %d, want >= 1", evictions)
 	}
-	fmt.Printf("SMOKE_STEP atlas_copy evictions=%d PASS\n", evictions)
+	if raster.bigGlyphCalls[1] != 1 {
+		return fmt.Errorf("old glyph 1 re-rasterized across eviction: calls=%d, want 1", raster.bigGlyphCalls[1])
+	}
+	copiedPx := rb3.Image.RGBAAt(128, 128)
+	wantCopied := color.RGBA{R: 200, G: 200, B: 200, A: 255}
+	if !nearColor(copiedPx, wantCopied, 2) {
+		return fmt.Errorf("copied old glyph pixel (128,128) = %+v, want %+v (+/-2)", copiedPx, wantCopied)
+	}
+	fmt.Printf("SMOKE_STEP atlas_copy evictions=%d copied_px=%d old_glyph_calls=%d new_glyph_calls=%d PASS\n",
+		evictions, copiedPx.R, raster.bigGlyphCalls[1], raster.bigGlyphCalls[10])
 	q.Close()
 
 	// Steady-state Surface.Render loop must issue strictly 1 flush/frame.

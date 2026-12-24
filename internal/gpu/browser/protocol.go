@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 )
@@ -118,6 +119,11 @@ func (e *cmdEncoder) allocHandle() uint64 {
 func (e *cmdEncoder) reset() {
 	e.cmdBuf = e.cmdBuf[:0]
 	e.stagingBuf = e.stagingBuf[:0]
+}
+
+func (e *cmdEncoder) releaseBuffers() {
+	e.cmdBuf = nil
+	e.stagingBuf = nil
 }
 
 func (e *cmdEncoder) hasPending() bool {
@@ -479,9 +485,10 @@ func decodeSurfaceCapabilities(raw []byte) (webgpu.SurfaceCapabilities, error) {
 	if len(raw) < 4 {
 		return webgpu.SurfaceCapabilities{}, errShortSyncResponse
 	}
-	fmtCount := int(binary.LittleEndian.Uint32(raw[0:4]))
-	pos := 4
-	if fmtCount < 0 || pos+fmtCount*4+4 > len(raw) {
+	fmtCount := binary.LittleEndian.Uint32(raw[0:4])
+	pos := uint64(4)
+	rem := uint64(len(raw)) - pos
+	if rem < 4 || uint64(fmtCount) > (rem-4)/4 {
 		return webgpu.SurfaceCapabilities{}, errShortSyncResponse
 	}
 	fmts := make([]webgpu.TextureFormat, fmtCount)
@@ -489,9 +496,10 @@ func decodeSurfaceCapabilities(raw []byte) (webgpu.SurfaceCapabilities, error) {
 		fmts[i] = webgpu.TextureFormat(binary.LittleEndian.Uint32(raw[pos : pos+4]))
 		pos += 4
 	}
-	alphaCount := int(binary.LittleEndian.Uint32(raw[pos : pos+4]))
+	alphaCount := binary.LittleEndian.Uint32(raw[pos : pos+4])
 	pos += 4
-	if alphaCount < 0 || pos+alphaCount*4 > len(raw) {
+	rem = uint64(len(raw)) - pos
+	if uint64(alphaCount) > rem/4 {
 		return webgpu.SurfaceCapabilities{}, errShortSyncResponse
 	}
 	alphas := make([]webgpu.AlphaMode, alphaCount)
@@ -532,5 +540,5 @@ func mapReadSizeParam(size uint64) (float64, error) {
 }
 
 func mathFloat64bits(f float64) uint64 {
-	return float64ToBits(f)
+	return math.Float64bits(f)
 }

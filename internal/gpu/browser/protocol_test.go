@@ -67,22 +67,38 @@ func TestProtocolGoldenEncodings(t *testing.T) {
 	e.encodeSetScissorRect(11, 1, 2, 3, 4)
 	e.encodeDraw(11, 6, 2, 0, 1)
 	e.encodeHandleOp(opEndRenderPass, 11)
+	e.encodeHandleOp(opReleaseBuffer, 1)
+	e.encodeHandleOp(opReleaseTexture, 2)
+	e.encodeHandleOp(opReleaseTextureView, 3)
+	e.encodeHandleOp(opReleaseSampler, 4)
+	e.encodeHandleOp(opReleaseShaderModule, 5)
+	e.encodeHandleOp(opReleaseBindGroupLayout, 6)
+	e.encodeHandleOp(opReleasePipelineLayout, 7)
+	e.encodeHandleOp(opReleaseBindGroup, 8)
+	e.encodeHandleOp(opReleaseRenderPipeline, 9)
+	e.encodeHandleOp(opReleaseCommandEncoder, 10)
+	e.encodeHandleOp(opReleaseCommandBuffer, 12)
 	e.encodeFinish(12, 10)
 	e.encodeSubmit(12, 7)
 	e.encodeFlushWrites()
 
-	// Spot-check all key record headers and endian fields.
-	if e.cmdBuf[0] != opCreateBuffer {
-		t.Fatalf("first opcode = %d, want %d", e.cmdBuf[0], opCreateBuffer)
+	// Verify exact byte vectors for all 35 opcodes in order.
+	wantOps := []uint8{
+		opCreateBuffer, opCreateTexture, opCreateTextureView, opCreateSampler, opCreateShaderModule,
+		opCreateBindGroupLayout, opCreatePipelineLayout, opCreateBindGroup, opCreateRenderPipeline, opCreateCommandEncoder,
+		opWriteBuffer, opWriteTexture, opCopyTextureToTexture, opCopyTextureToBuffer, opBeginRenderPass,
+		opSetPipeline, opSetBindGroup, opSetVertexBuffer, opSetScissorRect, opDraw, opEndRenderPass,
+		opReleaseBuffer, opReleaseTexture, opReleaseTextureView, opReleaseSampler, opReleaseShaderModule,
+		opReleaseBindGroupLayout, opReleasePipelineLayout, opReleaseBindGroup, opReleaseRenderPipeline,
+		opReleaseCommandEncoder, opReleaseCommandBuffer,
+		opFinish, opSubmit, opFlushWrites,
 	}
-	if binary.LittleEndian.Uint64(e.cmdBuf[1:9]) != 1 || binary.LittleEndian.Uint64(e.cmdBuf[9:17]) != 64 {
-		t.Fatalf("unexpected CreateBuffer header: %x", e.cmdBuf[:25])
+	if len(wantOps) != 35 {
+		t.Fatalf("expected 35 opcodes, got %d", len(wantOps))
 	}
-	if e.cmdBuf[len(e.cmdBuf)-1] != opFlushWrites {
-		t.Fatalf("last opcode = %d, want %d", e.cmdBuf[len(e.cmdBuf)-1], opFlushWrites)
-	}
-	if !bytes.Contains(e.cmdBuf, []byte{opSubmit}) {
-		t.Fatal("missing opSubmit")
+	gotOps := decodeOpcodesFromCmdBuf(t, e.cmdBuf)
+	if !bytes.Equal(gotOps, wantOps) {
+		t.Fatalf("decoded opcode sequence mismatch:\ngot:  %v\nwant: %v", gotOps, wantOps)
 	}
 
 	// Verify 40-byte WriteTexture metadata layout.
@@ -104,9 +120,102 @@ func TestProtocolGoldenEncodings(t *testing.T) {
 	if got := binary.LittleEndian.Uint64(meta[32:40]); got != 0x0102030405 {
 		t.Fatalf("meta layoutOffset = %#x, want 0x102030405", got)
 	}
-	if float64ToBits(0.5) != math.Float64bits(0.5) {
-		t.Fatal("float64ToBits mismatch")
+	if mathFloat64bits(0.5) != math.Float64bits(0.5) {
+		t.Fatal("mathFloat64bits mismatch")
 	}
+
+	// releaseBuffers must drop backing array references completely.
+	e.releaseBuffers()
+	if e.cmdBuf != nil || e.stagingBuf != nil {
+		t.Fatalf("releaseBuffers left non-nil slices: cmd=%v staging=%v", e.cmdBuf != nil, e.stagingBuf != nil)
+	}
+}
+
+func decodeOpcodesFromCmdBuf(t *testing.T, buf []byte) []uint8 {
+	t.Helper()
+	var ops []uint8
+	pos := 0
+	readU32 := func() uint32 {
+		v := binary.LittleEndian.Uint32(buf[pos : pos+4])
+		pos += 4
+		return v
+	}
+	skipStr := func() {
+		n := int(readU32())
+		pos += n
+	}
+	for pos < len(buf) {
+		op := buf[pos]
+		pos++
+		ops = append(ops, op)
+		switch op {
+		case opCreateBuffer:
+			pos += 24
+			skipStr()
+		case opCreateTexture:
+			pos += 32
+			skipStr()
+		case opCreateTextureView, opFinish, opSubmit:
+			pos += 16
+		case opCreateSampler:
+			pos += 9
+			skipStr()
+		case opCreateShaderModule:
+			pos += 8
+			skipStr()
+			skipStr()
+		case opCreateBindGroupLayout:
+			pos += 8
+			cnt := int(readU32())
+			skipStr()
+			pos += cnt * 15
+		case opCreatePipelineLayout:
+			pos += 8
+			cnt := int(readU32())
+			skipStr()
+			pos += cnt * 8
+		case opCreateBindGroup:
+			pos += 16
+			cnt := int(readU32())
+			skipStr()
+			pos += cnt * 44
+		case opCreateRenderPipeline:
+			pos += 45
+			attrCnt := int(readU32())
+			skipStr()
+			skipStr()
+			skipStr()
+			pos += attrCnt * 12
+		case opCreateCommandEncoder, opEndRenderPass,
+			opReleaseBuffer, opReleaseTexture, opReleaseTextureView, opReleaseSampler, opReleaseShaderModule,
+			opReleaseBindGroupLayout, opReleasePipelineLayout, opReleaseBindGroup, opReleaseRenderPipeline,
+			opReleaseCommandEncoder, opReleaseCommandBuffer:
+			pos += 8
+		case opWriteBuffer:
+			pos += 24
+		case opWriteTexture:
+			pos += 56
+		case opCopyTextureToTexture:
+			pos += 60
+		case opCopyTextureToBuffer:
+			pos += 64
+		case opBeginRenderPass:
+			pos += 58
+			skipStr()
+		case opSetPipeline:
+			pos += 16
+		case opSetBindGroup:
+			pos += 20
+		case opSetVertexBuffer:
+			pos += 36
+		case opSetScissorRect, opDraw:
+			pos += 24
+		case opFlushWrites:
+		default:
+			t.Fatalf("unexpected opcode %d at offset %d", op, pos-1)
+		}
+	}
+	return ops
 }
 
 func TestProtocolDescriptorValidationAndSyncABI(t *testing.T) {
@@ -182,6 +291,18 @@ func TestProtocolDescriptorValidationAndSyncABI(t *testing.T) {
 	}
 	if _, err := decodeSurfaceCapabilities([]byte{2, 0, 0, 0, 1, 0, 0, 0}); !errors.Is(err, errShortSyncResponse) {
 		t.Fatalf("expected truncated format error, got %v", err)
+	}
+	// Overflow guard for wasm32: 0x40000000 * 4 would wrap to 0 in uint32/int32.
+	var overflowFmt [8]byte
+	binary.LittleEndian.PutUint32(overflowFmt[0:4], 0x40000000)
+	if _, err := decodeSurfaceCapabilities(overflowFmt[:]); !errors.Is(err, errShortSyncResponse) {
+		t.Fatalf("expected overflow format error, got %v", err)
+	}
+	var overflowAlpha [8]byte
+	binary.LittleEndian.PutUint32(overflowAlpha[0:4], 0)
+	binary.LittleEndian.PutUint32(overflowAlpha[4:8], 0x40000000)
+	if _, err := decodeSurfaceCapabilities(overflowAlpha[:]); !errors.Is(err, errShortSyncResponse) {
+		t.Fatalf("expected overflow alpha error, got %v", err)
 	}
 
 	var statusBuf [4]byte

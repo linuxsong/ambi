@@ -622,9 +622,21 @@ export function createGPUExecutor({ canvases, getWasmMemory }) {
       const texType = r.u8Val();
       const sampType = r.u8Val();
       const desc = { binding, visibility };
-      if (bufType !== 0) desc.buffer = { type: BUFFER_BINDING_TYPE[bufType] };
-      if (texType !== 0) desc.texture = { sampleType: TEXTURE_SAMPLE_TYPE[texType] };
-      if (sampType !== 0) desc.sampler = { type: SAMPLER_BINDING_TYPE[sampType] };
+      if (bufType !== 0) {
+        const type = BUFFER_BINDING_TYPE[bufType];
+        if (!type) throw new Error(`unsupported buffer binding type: ${bufType}`);
+        desc.buffer = { type };
+      }
+      if (texType !== 0) {
+        const sampleType = TEXTURE_SAMPLE_TYPE[texType];
+        if (!sampleType) throw new Error(`unsupported texture sample type: ${texType}`);
+        desc.texture = { sampleType };
+      }
+      if (sampType !== 0) {
+        const type = SAMPLER_BINDING_TYPE[sampType];
+        if (!type) throw new Error(`unsupported sampler binding type: ${sampType}`);
+        desc.sampler = { type };
+      }
       entries.push(desc);
     }
     const obj = dev.createBindGroupLayout({ label, entries });
@@ -965,12 +977,16 @@ export function createGPUExecutor({ canvases, getWasmMemory }) {
         const enc = requireEntry(encH, "commandEncoder");
         const view = requireEntry(viewH, "textureView");
         retainRoots(enc.rootDeps, [viewH]);
+        const loadOpName = LOAD_OP[loadOp];
+        if (!loadOpName) throw new Error(`unsupported loadOp code: ${loadOp}`);
+        const storeOpName = STORE_OP[storeOp];
+        if (!storeOpName) throw new Error(`unsupported storeOp code: ${storeOp}`);
         const pass = enc.obj.beginRenderPass({
           label,
           colorAttachments: [{
             view: view.obj,
-            loadOp: LOAD_OP[loadOp] || "clear",
-            storeOp: STORE_OP[storeOp] || "store",
+            loadOp: loadOpName,
+            storeOp: storeOpName,
             clearValue: { r: cr, g: cg, b: cb, a: ca },
           }],
         });
@@ -1159,7 +1175,7 @@ export function createGPUExecutor({ canvases, getWasmMemory }) {
         }
         if (!isLive(gen)) return;
       }
-      const isFallback = Boolean(adapter.isFallbackAdapter);
+      const isFallback = Boolean(adapter.isFallbackAdapter || (info && info.isFallbackAdapter));
       const maxDim = dev.limits && dev.limits.maxTextureDimension2D ? dev.limits.maxTextureDimension2D : 8192;
       settle(true, {
         name: info && info.device ? String(info.device) : "",
@@ -1315,7 +1331,9 @@ export function createGPUExecutor({ canvases, getWasmMemory }) {
           let copy = null;
           let mapErr = null;
           try {
-            copy = new Uint8Array(entry.obj.getMappedRange(offset, effSize)).slice();
+            if (isLive(gen)) {
+              copy = new Uint8Array(entry.obj.getMappedRange(offset, effSize)).slice();
+            }
           } catch (err) {
             mapErr = err;
           } finally {

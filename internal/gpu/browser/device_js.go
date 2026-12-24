@@ -51,6 +51,7 @@ type mapCompletion struct {
 type asyncResult struct {
 	ok      bool
 	payload js.Value
+	err     error
 }
 
 // Device implements webgpu.Device and the optional SubmissionTracker,
@@ -121,7 +122,13 @@ func Open(ctx context.Context) (*Device, error) {
 	}
 	d.installCallbacks()
 
-	reqID, ch := d.registerAsync()
+	reqID, ch := d.registerOpenAsync()
+	opened := false
+	defer func() {
+		if !opened {
+			d.abortOpen(reqID)
+		}
+	}()
 	exec.Call("open", reqID, d.callbackObject())
 
 	var doneCh <-chan struct{}
@@ -131,14 +138,13 @@ func Open(ctx context.Context) (*Device, error) {
 	select {
 	case res := <-ch:
 		if !res.ok {
-			d.abortOpen(reqID)
 			return nil, parseOpenError(res.payload)
 		}
 		d.adapter = parseAdapterInfo(res.payload)
+		opened = true
 		return d, nil
 	case <-doneCh:
 		d.removeAsync(reqID)
-		d.abortOpen(reqID)
 		return nil, ctx.Err()
 	}
 }
@@ -213,9 +219,9 @@ func parseOpenError(payload js.Value) error {
 	if payload.Type() != js.TypeObject || payload.IsNull() {
 		return webgpu.WrapStage(webgpu.StageDevice, errors.New(payload.String()))
 	}
-	stageStr := payload.Get("stage").String()
-	noAdapter := payload.Get("noAdapter").Bool()
-	msg := payload.Get("message").String()
+	stageStr := jsStringProp(payload, "stage")
+	noAdapter := jsBoolProp(payload, "noAdapter")
+	msg := jsStringProp(payload, "message")
 	if noAdapter {
 		if msg == "" {
 			return webgpu.WrapStage(webgpu.StageAdapter, webgpu.ErrNoAdapter)
@@ -361,7 +367,7 @@ func (d *Device) handleJSAsyncResult(args []js.Value) {
 	}
 }
 
-func (d *Device) registerAsync() (uint64, chan asyncResult) {
+func (d *Device) registerOpenAsync() (uint64, chan asyncResult) {
 	ch := make(chan asyncResult, 1)
 	d.mu.Lock()
 	reqID := d.nextReqID
@@ -369,6 +375,21 @@ func (d *Device) registerAsync() (uint64, chan asyncResult) {
 	d.pendingAsync[reqID] = ch
 	d.mu.Unlock()
 	return reqID, ch
+}
+
+func (d *Device) registerAsyncIfOpen() (uint64, chan asyncResult, error) {
+	ch := make(chan asyncResult, 1)
+	d.mu.Lock()
+	if !d.openAndOK() {
+		err := d.closedOrFaultErrLocked()
+		d.mu.Unlock()
+		return 0, nil, err
+	}
+	reqID := d.nextReqID
+	d.nextReqID++
+	d.pendingAsync[reqID] = ch
+	d.mu.Unlock()
+	return reqID, ch, nil
 }
 
 func (d *Device) removeAsync(reqID uint64) {
@@ -388,14 +409,24 @@ func (d *Device) openAndOK() bool {
 	return d != nil && d.closeState.Load() == closeOpen && d.health.Load() == healthOK
 }
 
-func (d *Device) closedOrFaultErr() error {
+func (d *Device) closedOrFaultErrLocked() error {
 	if d == nil || d.closeState.Load() != closeOpen {
 		return ErrDeviceClosed
 	}
-	if err := d.Fault(); err != nil {
-		return err
+	if d.fault != nil {
+		return d.fault
 	}
 	return ErrDeviceClosed
+}
+
+func (d *Device) closedOrFaultErr() error {
+	if d == nil {
+		return ErrDeviceClosed
+	}
+	d.mu.Lock()
+	err := d.closedOrFaultErrLocked()
+	d.mu.Unlock()
+	return err
 }
 
 func (d *Device) recordFault(stage webgpu.Stage, lost bool, err error) {
@@ -413,6 +444,7 @@ func (d *Device) recordFault(stage webgpu.Stage, lost bool, err error) {
 	if d.fault == nil {
 		d.fault = wrapped
 	}
+	faultErr := d.fault
 	targetHealth := healthFaulted
 	if lost {
 		targetHealth = healthLost
@@ -426,7 +458,7 @@ func (d *Device) recordFault(stage webgpu.Stage, lost bool, err error) {
 	if len(d.pendingMaps) > 0 {
 		for reqID, done := range d.pendingMaps {
 			delete(d.pendingMaps, reqID)
-			d.completedMaps = append(d.completedMaps, mapCompletion{done: done, err: d.fault})
+			d.completedMaps = append(d.completedMaps, mapCompletion{done: done, err: faultErr})
 		}
 	}
 	if len(d.pendingAsync) > 0 {
@@ -439,7 +471,7 @@ func (d *Device) recordFault(stage webgpu.Stage, lost bool, err error) {
 	d.mu.Unlock()
 	for _, ch := range waiters {
 		select {
-		case ch <- asyncResult{ok: false, payload: js.ValueOf(wrapped.Error())}:
+		case ch <- asyncResult{ok: false, err: faultErr}:
 		default:
 		}
 	}
@@ -530,6 +562,11 @@ func (d *Device) PushErrorScope(filter string) error {
 	if !d.openAndOK() {
 		return d.closedOrFaultErr()
 	}
+	if d.enc.hasPending() {
+		if err := d.flush(); err != nil {
+			return err
+		}
+	}
 	if errMsg := d.exec.Call("pushErrorScope", filter).String(); errMsg != "" {
 		return errors.New(errMsg)
 	}
@@ -541,7 +578,15 @@ func (d *Device) PopErrorScope(ctx context.Context) error {
 	if !d.openAndOK() {
 		return d.closedOrFaultErr()
 	}
-	reqID, ch := d.registerAsync()
+	if d.enc.hasPending() {
+		if err := d.flush(); err != nil {
+			return err
+		}
+	}
+	reqID, ch, err := d.registerAsyncIfOpen()
+	if err != nil {
+		return err
+	}
 	d.exec.Call("popErrorScope", reqID)
 	var doneCh <-chan struct{}
 	if ctx != nil {
@@ -550,6 +595,9 @@ func (d *Device) PopErrorScope(ctx context.Context) error {
 	select {
 	case res := <-ch:
 		if !res.ok {
+			if res.err != nil {
+				return res.err
+			}
 			msg := res.payload.String()
 			if msg == "" {
 				msg = "gpu/browser: error scope reported error"
@@ -635,10 +683,17 @@ func (d *Device) WaitIdle() {
 	if err := d.flush(); err != nil {
 		return
 	}
-	reqID, ch := d.registerAsync()
+	reqID, ch, err := d.registerAsyncIfOpen()
+	if err != nil {
+		return
+	}
 	d.exec.Call("waitIdle", reqID)
 	res := <-ch
 	if !res.ok && d.openAndOK() {
+		if res.err != nil {
+			d.recordFault(webgpu.StageDevice, false, res.err)
+			return
+		}
 		msg := res.payload.String()
 		if msg == "" {
 			msg = "gpu/browser: waitIdle failed"
@@ -684,7 +739,7 @@ func (d *Device) popCompletedMap() (mapCompletion, bool) {
 	d.completedMaps[0] = mapCompletion{}
 	d.completedMaps = d.completedMaps[1:]
 	if len(d.completedMaps) == 0 {
-		d.completedMaps = d.completedMaps[:0]
+		d.completedMaps = nil
 	}
 	return item, true
 }
@@ -712,10 +767,10 @@ func (d *Device) Close() {
 
 	d.invokeDisposeSafe(&firstPanic, &hasPanic)
 	deliveries, waiters := d.drainStateForClose()
-	d.enc.reset()
+	d.enc.releaseBuffers()
 	for _, ch := range waiters {
 		select {
-		case ch <- asyncResult{ok: false, payload: js.ValueOf(ErrDeviceClosed.Error())}:
+		case ch <- asyncResult{ok: false, err: ErrDeviceClosed}:
 		default:
 		}
 	}
@@ -1075,7 +1130,7 @@ func (d *Device) MapRead(buffer webgpu.Buffer, offset, size uint64, done func([]
 	}
 	d.mu.Lock()
 	if !d.openAndOK() {
-		retErr := d.closedOrFaultErr()
+		retErr := d.closedOrFaultErrLocked()
 		d.mu.Unlock()
 		done(nil, retErr)
 		return
@@ -1099,9 +1154,8 @@ func (d *Device) CreateSurface(target platform.SurfaceTarget) (webgpu.Surface, e
 		return 0, webgpu.WrapStage(webgpu.StageSurface, err)
 	}
 	h := d.enc.allocHandle()
-	var arg [16]byte
-	n := encodeSyncTwoU64(&arg, h, target.CanvasID)
-	if _, err := d.syncCall(syncOpCreateSurface, arg[:n], nil); err != nil {
+	n := encodeSyncTwoU64((*[16]byte)(d.syncArgBuf[:16]), h, target.CanvasID)
+	if _, err := d.syncCall(syncOpCreateSurface, d.syncArgBuf[:n], d.syncOutBuf[:]); err != nil {
 		return 0, webgpu.WrapStage(webgpu.StageSurface, err)
 	}
 	return webgpu.Surface(h), nil
@@ -1111,9 +1165,8 @@ func (d *Device) SurfaceCapabilities(s webgpu.Surface) webgpu.SurfaceCapabilitie
 	if !d.openAndOK() || s == 0 {
 		return webgpu.SurfaceCapabilities{}
 	}
-	var arg [8]byte
-	n := encodeSyncHandle(&arg, uint64(s))
-	outLen, err := d.syncCall(syncOpSurfaceCapabilities, arg[:n], d.syncOutBuf[:])
+	n := encodeSyncHandle((*[8]byte)(d.syncArgBuf[:8]), uint64(s))
+	outLen, err := d.syncCall(syncOpSurfaceCapabilities, d.syncArgBuf[:n], d.syncOutBuf[:])
 	if err != nil {
 		return webgpu.SurfaceCapabilities{}
 	}
@@ -1128,9 +1181,8 @@ func (d *Device) ConfigureSurface(s webgpu.Surface, cfg webgpu.SurfaceConfigurat
 	if !d.openAndOK() || s == 0 {
 		return
 	}
-	var arg [32]byte
-	n := encodeSyncConfigureSurface(&arg, s, cfg)
-	if _, err := d.syncCall(syncOpConfigureSurface, arg[:n], nil); err != nil {
+	n := encodeSyncConfigureSurface((*[32]byte)(d.syncArgBuf[:32]), s, cfg)
+	if _, err := d.syncCall(syncOpConfigureSurface, d.syncArgBuf[:n], d.syncOutBuf[:]); err != nil {
 		d.recordFault(webgpu.StageSurface, false, err)
 	}
 }
@@ -1139,9 +1191,8 @@ func (d *Device) UnconfigureSurface(s webgpu.Surface) {
 	if d == nil || d.closeState.Load() != closeOpen || s == 0 {
 		return
 	}
-	var arg [8]byte
-	n := encodeSyncHandle(&arg, uint64(s))
-	_, _ = d.syncCall(syncOpUnconfigureSurface, arg[:n], nil)
+	n := encodeSyncHandle((*[8]byte)(d.syncArgBuf[:8]), uint64(s))
+	_, _ = d.syncCall(syncOpUnconfigureSurface, d.syncArgBuf[:n], d.syncOutBuf[:])
 }
 
 func (d *Device) CurrentTexture(s webgpu.Surface) (webgpu.Texture, webgpu.SurfaceStatus) {
@@ -1149,9 +1200,8 @@ func (d *Device) CurrentTexture(s webgpu.Surface) (webgpu.Texture, webgpu.Surfac
 		return 0, webgpu.SurfaceStatusError
 	}
 	texHandle := d.enc.allocHandle()
-	var arg [16]byte
-	n := encodeSyncTwoU64(&arg, uint64(s), texHandle)
-	outLen, err := d.syncCall(syncOpCurrentTexture, arg[:n], d.syncOutBuf[:4])
+	n := encodeSyncTwoU64((*[16]byte)(d.syncArgBuf[:16]), uint64(s), texHandle)
+	outLen, err := d.syncCall(syncOpCurrentTexture, d.syncArgBuf[:n], d.syncOutBuf[:])
 	if err != nil {
 		return 0, webgpu.SurfaceStatusError
 	}
@@ -1166,9 +1216,8 @@ func (d *Device) Present(s webgpu.Surface) webgpu.SurfaceStatus {
 	if !d.openAndOK() || s == 0 {
 		return webgpu.SurfaceStatusError
 	}
-	var arg [8]byte
-	n := encodeSyncHandle(&arg, uint64(s))
-	outLen, err := d.syncCall(syncOpPresent, arg[:n], d.syncOutBuf[:4])
+	n := encodeSyncHandle((*[8]byte)(d.syncArgBuf[:8]), uint64(s))
+	outLen, err := d.syncCall(syncOpPresent, d.syncArgBuf[:n], d.syncOutBuf[:])
 	if err != nil {
 		return webgpu.SurfaceStatusError
 	}
@@ -1183,7 +1232,6 @@ func (d *Device) ReleaseSurface(s webgpu.Surface) {
 	if d == nil || d.closeState.Load() != closeOpen || s == 0 {
 		return
 	}
-	var arg [8]byte
-	n := encodeSyncHandle(&arg, uint64(s))
-	_, _ = d.syncCall(syncOpReleaseSurface, arg[:n], nil)
+	n := encodeSyncHandle((*[8]byte)(d.syncArgBuf[:8]), uint64(s))
+	_, _ = d.syncCall(syncOpReleaseSurface, d.syncArgBuf[:n], d.syncOutBuf[:])
 }

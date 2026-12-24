@@ -63,12 +63,15 @@ func installNodeExecutorHarness(t *testing.T) {
       writeTextureCalls: 0,
       unmapCalls: 0,
       mapCalls: 0,
+      opTrace: [],
       errorScopePushes: [],
       unconfigureCalls: 0,
       configureCalls: 0,
       lastWriteTextureMeta: null,
       liveBuffers: [],
       liveTextures: [],
+      mappedAtCallback: [],
+      asyncCallbacksAfterClose: 0,
     };
     const makeBuf = (desc) => {
       const b = {
@@ -182,6 +185,9 @@ func installNodeExecutorHarness(t *testing.T) {
         }
       },
       onSubmittedWorkDone() {
+        if (opts.syncThrowOnWorkDone) {
+          throw new Error('sync workDone boom');
+        }
         if (opts.failOnSubmittedWorkDone) {
           return Promise.reject(new Error('workDone failed'));
         }
@@ -205,7 +211,7 @@ func installNodeExecutorHarness(t *testing.T) {
       limits: { maxTextureDimension2D: 8192 },
       lost: lostPromise,
       destroyed: false,
-      createBuffer: (d) => makeBuf(d),
+      createBuffer: (d) => { stats.opTrace.push('createBuffer:' + (d.label || '')); return makeBuf(d); },
       createTexture: (d) => makeTex(d, false),
       createSampler: (d) => ({ kind: 'sampler', d }),
       createShaderModule: (d) => ({ kind: 'shader', d }),
@@ -230,8 +236,10 @@ func installNodeExecutorHarness(t *testing.T) {
           finish() { return { kind: 'cmdBuf' }; },
         };
       },
-      pushErrorScope(f) { stats.errorScopePushes.push(f); },
+      pushErrorScope(f) { stats.opTrace.push('pushErrorScope:' + f); stats.errorScopePushes.push(f); },
       popErrorScope() {
+        stats.opTrace.push('popErrorScope');
+        if (opts.deferPopScope) return new Promise(() => {});
         if (opts.popScopeErr) return Promise.resolve({ message: opts.popScopeErr });
         return Promise.resolve(null);
       },
@@ -285,10 +293,18 @@ func installNodeExecutorHarness(t *testing.T) {
     }
     let lastExec = null;
     g.__ambiCreateGPUExecutor = function() {
+      const memGetter = opts.useFakeMemory
+        ? () => opts.fakeMemoryObj
+        : () => ({ buffer: g.__ambiCapturedBuf });
       lastExec = g.__ambiRealCreateGPUExecutor({
         canvases,
-        getWasmMemory: () => ({ buffer: g.__ambiCapturedBuf }),
+        getWasmMemory: memGetter,
       });
+      if (opts.throwOnOpen) {
+        lastExec.open = function() {
+          throw new Error('open sync throw');
+        };
+      }
       if (opts.throwOnDispose) {
         const origDispose = lastExec.dispose;
         lastExec.dispose = function() {
@@ -341,6 +357,16 @@ func newMockEnv(t *testing.T, opts map[string]any) js.Value {
 	return js.Global().Call("__ambiMakeMockWebGPU", obj)
 }
 
+func openMockDevice(t *testing.T) *Device {
+	t.Helper()
+	d, err := Open(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ensureLiveWasmMem()
+	return d
+}
+
 func TestOpenCloseErrorsAndEpoch(t *testing.T) {
 	// Missing navigator.gpu.
 	newMockEnv(t, map[string]any{"noNavigatorGPU": true})
@@ -374,10 +400,7 @@ func TestOpenCloseErrorsAndEpoch(t *testing.T) {
 
 	// Open -> Close -> Open increments Epoch and releases all js.Func.
 	env := newMockEnv(t, nil)
-	d1, err := Open(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	d1 := openMockDevice(t)
 	if d1.MaxInFlight() != 2 || d1.SupportsSyncMapRead() || d1.LiveJSFuncs() != 4 {
 		t.Fatalf("unexpected device properties: inflight=%d sync=%v funcs=%d", d1.MaxInFlight(), d1.SupportsSyncMapRead(), d1.LiveJSFuncs())
 	}
@@ -391,10 +414,7 @@ func TestOpenCloseErrorsAndEpoch(t *testing.T) {
 	}
 	d1.Close() // idempotent
 
-	d2, err := Open(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	d2 := openMockDevice(t)
 	defer d2.Close()
 	if d2.Epoch() <= ep1 {
 		t.Fatalf("Epoch did not increase: %d -> %d", ep1, d2.Epoch())
@@ -426,10 +446,7 @@ func TestOpenCloseErrorsAndEpoch(t *testing.T) {
 
 func TestSurfaceSyncCallIsolationAndRebuild(t *testing.T) {
 	env := newMockEnv(t, map[string]any{"preferredFormat": "rgba8unorm"})
-	d, err := Open(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := openMockDevice(t)
 	defer d.Close()
 
 	// Invalid kind and CanvasID fail without poisoning healthy device.
@@ -444,9 +461,14 @@ func TestSurfaceSyncCallIsolationAndRebuild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Duplicate active CanvasID fails cleanly without poisoning device.
-	if _, err := d.CreateSurface(platform.SurfaceTarget{Kind: platform.SurfaceCanvas, CanvasID: 1}); err == nil || d.Fault() != nil {
+	// Duplicate active CanvasID fails cleanly without poisoning device or truncating error text.
+	if _, err := d.CreateSurface(platform.SurfaceTarget{Kind: platform.SurfaceCanvas, CanvasID: 1}); err == nil || d.Fault() != nil ||
+		!strings.Contains(err.Error(), "already has an active surface") || strings.Contains(err.Error(), "(truncated)") {
 		t.Fatalf("dup CanvasID err=%v fault=%v", err, d.Fault())
+	}
+	if _, err := d.CreateSurface(platform.SurfaceTarget{Kind: platform.SurfaceCanvas, CanvasID: 999}); err == nil || d.Fault() != nil ||
+		!strings.Contains(err.Error(), "999 not found") || strings.Contains(err.Error(), "(truncated)") {
+		t.Fatalf("unknown CanvasID err=%v fault=%v", err, d.Fault())
 	}
 	// Preferred rgba8unorm returns single-element slice matching surface zero-copy path.
 	caps := d.SurfaceCapabilities(s)
@@ -495,10 +517,7 @@ func TestSurfaceSyncCallIsolationAndRebuild(t *testing.T) {
 	// ConfigureSurface failure records StageSurface fault.
 	envFail := newMockEnv(t, map[string]any{"failConfigure": true})
 	_ = envFail
-	dFail, err := Open(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dFail := openMockDevice(t)
 	defer dFail.Close()
 	sf, err := dFail.CreateSurface(platform.SurfaceTarget{Kind: platform.SurfaceCanvas, CanvasID: 1})
 	if err != nil {
@@ -511,15 +530,15 @@ func TestSurfaceSyncCallIsolationAndRebuild(t *testing.T) {
 	if st, ok := webgpu.StageOf(dFail.Fault()); !ok || st != webgpu.StageSurface {
 		t.Fatalf("ConfigureSurface failure stage = (%v, %v), want StageSurface", st, ok)
 	}
+	if !strings.Contains(dFail.Fault().Error(), "configure failed") || strings.Contains(dFail.Fault().Error(), "(truncated)") {
+		t.Fatalf("ConfigureSurface error truncated or missing detail: %v", dFail.Fault())
+	}
 }
 
 func TestWriteBarriersSubmitFailureAndRootLifecycle(t *testing.T) {
 	// Write -> Release (unsubmitted) triggers automatic empty barrier submit & destroy.
 	env := newMockEnv(t, map[string]any{"deferWorkDone": true})
-	d, err := Open(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := openMockDevice(t)
 	defer d.Close()
 
 	buf := d.CreateBuffer(webgpu.BufferDescriptor{Label: "wonly", Size: 32, Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead})
@@ -594,6 +613,11 @@ func TestWriteBarriersSubmitFailureAndRootLifecycle(t *testing.T) {
 	if d.LastSubmittedSeq() != 1 {
 		t.Fatalf("LastSubmittedSeq = %d, want 1", d.LastSubmittedSeq())
 	}
+	// Before workDone completes, submitted textures must still be alive.
+	if stats.Get("destroyedTextures").Int() != 0 || stats.Get("destroyedBuffers").Int() != 1 {
+		t.Fatalf("resources destroyed before submit completion: textures=%d buffers=%d",
+			stats.Get("destroyedTextures").Int(), stats.Get("destroyedBuffers").Int())
+	}
 	env.Call("flushWorkDone")
 	waitMicrotasks(10 * time.Millisecond)
 	if d.CompletedSeq() != 1 {
@@ -601,6 +625,29 @@ func TestWriteBarriersSubmitFailureAndRootLifecycle(t *testing.T) {
 	}
 	if stats.Get("destroyedTextures").Int() != 2 {
 		t.Fatalf("expected both textures reclaimed after submit completion, got %d", stats.Get("destroyedTextures").Int())
+	}
+
+	// Derived root retention chain: Texture -> TextureView -> BindGroup keeps
+	// Texture alive until BindGroup is released (even after Texture/View release).
+	texChain := d.CreateTexture(webgpu.TextureDescriptor{Label: "chain", Format: webgpu.TextureFormatRGBA8Unorm, Usage: webgpu.TextureUsageTextureBinding, Size: webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}})
+	viewChain := d.CreateTextureView(texChain)
+	bglChain := d.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{EntryCount: 1, Entries: [4]webgpu.BindGroupLayoutEntry{
+		{Binding: 0, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleFloat},
+	}})
+	bgChain := d.CreateBindGroup(webgpu.BindGroupDescriptor{Layout: bglChain, EntryCount: 1, Entries: [4]webgpu.BindGroupEntry{
+		{Binding: 0, TextureView: viewChain},
+	}})
+	d.ReleaseTexture(texChain)
+	d.ReleaseTextureView(viewChain)
+	d.Submit(0)
+	if stats.Get("destroyedTextures").Int() != 2 {
+		t.Fatalf("Texture destroyed while BindGroup still holds derived ref: %d", stats.Get("destroyedTextures").Int())
+	}
+	d.ReleaseBindGroup(bgChain)
+	d.ReleaseBindGroupLayout(bglChain)
+	d.Submit(0)
+	if stats.Get("destroyedTextures").Int() != 3 {
+		t.Fatalf("Texture not reclaimed after BindGroup release: %d", stats.Get("destroyedTextures").Int())
 	}
 
 	// Unended render pass is closed by ReleaseCommandEncoder.
@@ -620,10 +667,7 @@ func TestWriteBarriersSubmitFailureAndRootLifecycle(t *testing.T) {
 	// Submit failure does not advance LastSubmittedSeq and resets encoder buffers.
 	envFail := newMockEnv(t, map[string]any{"failSubmit": true})
 	_ = envFail
-	dFail, err := Open(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dFail := openMockDevice(t)
 	defer dFail.Close()
 	encF := dFail.CreateCommandEncoder()
 	cmdF := dFail.Finish(encF)
@@ -640,10 +684,7 @@ func TestWriteBarriersSubmitFailureAndRootLifecycle(t *testing.T) {
 func TestMapReadReentrancyErrorAndWaitIdleRace(t *testing.T) {
 	// Write -> MapRead -> Release + reentrant reuse of same buffer in done callback.
 	env := newMockEnv(t, nil)
-	d, err := Open(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := openMockDevice(t)
 	defer d.Close()
 
 	payload := []byte("0123456789abcdef")
@@ -652,25 +693,43 @@ func TestMapReadReentrancyErrorAndWaitIdleRace(t *testing.T) {
 
 	var first, second []byte
 	var err1, err2 error
+	mapDone := make(chan struct{}, 2)
 	d.MapRead(buf, 0, webgpu.WholeSize, func(data []byte, err error) {
 		err1 = err
+		if err != nil {
+			mapDone <- struct{}{}
+			return
+		}
 		first = append([]byte(nil), data...)
+		// Confirm JS unmapped the buffer before invoking onMapDone.
+		mapped := env.Get("stats").Get("liveBuffers").Index(0).Get("mapped").Bool()
+		if mapped {
+			t.Errorf("buffer still mapped inside MapRead callback")
+		}
 		// Reentrantly start a second MapRead on the same buffer; must succeed
 		// because JS already called slice() + unmap() + state="Live".
 		d.MapRead(buf, 0, 8, func(d2 []byte, e2 error) {
 			err2 = e2
 			second = append([]byte(nil), d2...)
+			mapDone <- struct{}{}
 		})
+		mapDone <- struct{}{}
 	})
-	waitMicrotasks(15 * time.Millisecond)
+	<-d.Wakeup()
 	d.PollCallbacks()
-	waitMicrotasks(15 * time.Millisecond)
+	<-mapDone
+	<-d.Wakeup()
 	d.PollCallbacks()
+	<-mapDone
 	if err1 != nil || !bytes.Equal(first, payload) {
 		t.Fatalf("first MapRead = (%q, %v)", first, err1)
 	}
 	if err2 != nil || !bytes.Equal(second, payload[:8]) {
 		t.Fatalf("reentrant MapRead = (%q, %v)", second, err2)
+	}
+	// Empty queue must drop backing array reference.
+	if d.completedMaps != nil {
+		t.Fatalf("completedMaps retained backing slice after drain: len=%d cap=%d", len(d.completedMaps), cap(d.completedMaps))
 	}
 	d.ReleaseBuffer(buf)
 	d.PollCallbacks()
@@ -681,10 +740,7 @@ func TestMapReadReentrancyErrorAndWaitIdleRace(t *testing.T) {
 
 	// getMappedRange throwing does not hang and allows reclamation.
 	envThrow := newMockEnv(t, map[string]any{"throwOnGetMappedRange": true})
-	dThrow, err := Open(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dThrow := openMockDevice(t)
 	defer dThrow.Close()
 	bThrow := dThrow.CreateBuffer(webgpu.BufferDescriptor{Label: "mt", Size: 16, Usage: webgpu.BufferUsageMapRead})
 	var throwErr error
@@ -704,19 +760,26 @@ func TestMapReadReentrancyErrorAndWaitIdleRace(t *testing.T) {
 		t.Fatal("buffer leaked after getMappedRange throw")
 	}
 
-	// WaitIdle race: closing device inside wakeup handler after onSubmitDone
-	// must not panic or deliver a second async callback.
+	// WaitIdle race: waitIdle's own onSubmittedWorkDone resolves, emits
+	// onSubmitDone which wakes Close(), and waitIdle rechecks the fence before
+	// invoking onAsyncResult.
 	envRace := newMockEnv(t, map[string]any{"deferWorkDone": true})
-	dRace, err := Open(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dRace := openMockDevice(t)
 	encR := dRace.CreateCommandEncoder()
 	cmdR := dRace.Finish(encR)
 	dRace.ReleaseCommandEncoder(encR)
 	dRace.Submit(cmdR)
+	if err := dRace.Fault(); err != nil {
+		t.Fatalf("dRace.Submit faulted unexpectedly: %v", err)
+	}
 	dRace.ReleaseCommandBuffer(cmdR)
+	// Drain any earlier wakeup before starting WaitIdle.
+	select {
+	case <-dRace.Wakeup():
+	default:
+	}
 	waitDone := make(chan struct{})
+	closeDone := make(chan struct{})
 	go func() {
 		dRace.WaitIdle()
 		close(waitDone)
@@ -724,22 +787,46 @@ func TestMapReadReentrancyErrorAndWaitIdleRace(t *testing.T) {
 	go func() {
 		<-dRace.Wakeup()
 		dRace.Close()
+		close(closeDone)
 	}()
 	waitMicrotasks(10 * time.Millisecond)
 	envRace.Call("flushWorkDone")
 	<-waitDone
+	<-closeDone
 	if dRace.LiveJSFuncs() != 0 {
 		t.Fatalf("LiveJSFuncs after WaitIdle close race = %d", dRace.LiveJSFuncs())
+	}
+
+	// [P0] Regression: MapRead must not self-deadlock when d.flush() returns ""
+	// while reclaim -> flushWriteBarrier -> onSubmittedWorkDone() synchronously
+	// throws and latches a fault via onDeviceEvent.
+	newMockEnv(t, map[string]any{"syncThrowOnWorkDone": true})
+	dDeadlock := openMockDevice(t)
+	defer dDeadlock.Close()
+	bBarrier := dDeadlock.CreateBuffer(webgpu.BufferDescriptor{Label: "wb", Size: 16, Usage: webgpu.BufferUsageCopyDestination})
+	bTarget := dDeadlock.CreateBuffer(webgpu.BufferDescriptor{Label: "tgt", Size: 16, Usage: webgpu.BufferUsageMapRead})
+	dDeadlock.WriteBuffer(bBarrier, 0, []byte{1, 2, 3, 4})
+	dDeadlock.ReleaseBuffer(bBarrier)
+	var dlErr error
+	dlCalled := false
+	dDeadlock.MapRead(bTarget, 0, 16, func(_ []byte, err error) {
+		dlCalled = true
+		dlErr = err
+	})
+	if !dlCalled || dlErr == nil || !strings.Contains(dlErr.Error(), "sync workDone boom") {
+		t.Fatalf("MapRead syncThrowOnWorkDone = (called=%v, err=%v)", dlCalled, dlErr)
+	}
+	if _, _, regErr := dDeadlock.registerAsyncIfOpen(); regErr == nil {
+		t.Fatal("registerAsyncIfOpen succeeded on faulted device")
+	} else if st, ok := webgpu.StageOf(regErr); !ok || st != webgpu.StageDevice {
+		t.Fatalf("registerAsyncIfOpen fault stage = (%v, %v), want StageDevice", st, ok)
 	}
 }
 
 func TestPanicsCloseDisposeErrorScopesAndWriteDirect(t *testing.T) {
 	// PollCallbacks panic preserves remaining queued completions.
 	newMockEnv(t, nil)
-	d, err := Open(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := openMockDevice(t)
 	defer d.Close()
 	var seen []int
 	d.completedMaps = append(d.completedMaps,
@@ -757,10 +844,7 @@ func TestPanicsCloseDisposeErrorScopesAndWriteDirect(t *testing.T) {
 
 	// Close delivers every remaining pending MapRead even when dispose() throws and one callback panics.
 	newMockEnv(t, map[string]any{"throwOnDispose": true})
-	dClose, err := Open(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dClose := openMockDevice(t)
 	delivered := 0
 	dClose.pendingMaps[10] = func(_ []byte, err error) {
 		delivered++
@@ -784,19 +868,47 @@ func TestPanicsCloseDisposeErrorScopesAndWriteDirect(t *testing.T) {
 		t.Fatalf("Close panic recovery failed: panic=%v delivered=%d live=%d", gotPanic, delivered, dClose.LiveJSFuncs())
 	}
 
-	// Error scopes + writeDirect (>4 MiB) + 40-byte WriteTexture meta + detached memory refresh.
+	// Error scopes flush pending encoder commands before Push/PopErrorScope.
 	envDirect := newMockEnv(t, map[string]any{"popScopeErr": "validation oops"})
-	dDirect, err := Open(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dDirect := openMockDevice(t)
 	defer dDirect.Close()
+	_ = dDirect.CreateBuffer(webgpu.BufferDescriptor{Label: "pre", Size: 16, Usage: webgpu.BufferUsageUniform})
 	if err := dDirect.PushErrorScope("validation"); err != nil {
 		t.Fatal(err)
 	}
+	_ = dDirect.CreateBuffer(webgpu.BufferDescriptor{Label: "scoped", Size: 16, Usage: webgpu.BufferUsageUniform})
 	if err := dDirect.PopErrorScope(context.Background()); err == nil || !strings.Contains(err.Error(), "validation oops") {
 		t.Fatalf("PopErrorScope err = %v", err)
 	}
+	trace := envDirect.Get("stats").Get("opTrace")
+	traceStr := make([]string, trace.Length())
+	for i := range trace.Length() {
+		traceStr[i] = trace.Index(i).String()
+	}
+	joinedTrace := strings.Join(traceStr, ",")
+	if joinedTrace != "createBuffer:pre,pushErrorScope:validation,createBuffer:scoped,popErrorScope" {
+		t.Fatalf("error scope flush order = %s, want createBuffer:pre,pushErrorScope:validation,createBuffer:scoped,popErrorScope", joinedTrace)
+	}
+
+	// Closing while PopErrorScope is suspended returns ErrDeviceClosed.
+	newMockEnv(t, map[string]any{"deferPopScope": true})
+	dScopeClose := openMockDevice(t)
+	scopeErrCh := make(chan error, 1)
+	go func() {
+		scopeErrCh <- dScopeClose.PopErrorScope(context.Background())
+	}()
+	waitMicrotasks(10 * time.Millisecond)
+	dScopeClose.Close()
+	if err := <-scopeErrCh; !errors.Is(err, ErrDeviceClosed) {
+		t.Fatalf("suspended PopErrorScope after Close = %v, want ErrDeviceClosed", err)
+	}
+
+	// Open with synchronous throw inside exec.open must clean up callbacks via defer.
+	newMockEnv(t, map[string]any{"throwOnOpen": true})
+	func() {
+		defer func() { _ = recover() }()
+		_, _ = Open(context.Background())
+	}()
 
 	big := make([]byte, MaxStagingBytes+1)
 	ensureLiveWasmMem()
@@ -812,10 +924,7 @@ func TestPanicsCloseDisposeErrorScopesAndWriteDirect(t *testing.T) {
 
 	// Verify onSubmittedWorkDone rejection and device.lost route to Fault / DeviceLost.
 	envErr := newMockEnv(t, map[string]any{"failOnSubmittedWorkDone": true})
-	dErr, err := Open(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dErr := openMockDevice(t)
 	defer dErr.Close()
 	bErr := dErr.CreateBuffer(webgpu.BufferDescriptor{Label: "errbuf", Size: 16, Usage: webgpu.BufferUsageCopyDestination})
 	dErr.WriteBuffer(bErr, 0, []byte{1, 2, 3, 4})
@@ -840,10 +949,7 @@ func TestPanicsCloseDisposeErrorScopesAndWriteDirect(t *testing.T) {
 	// Verify FlushCount, WriteBuffer > 4 MiB direct path, invalid offset fault,
 	// detached linear-memory refresh, and closedOrFaultErr paths.
 	envBuf := newMockEnv(t, nil)
-	dBuf, err := Open(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dBuf := openMockDevice(t)
 	if dBuf.FlushCount() != 0 {
 		t.Fatalf("initial FlushCount = %d, want 0", dBuf.FlushCount())
 	}
@@ -885,7 +991,39 @@ func TestPanicsCloseDisposeErrorScopesAndWriteDirect(t *testing.T) {
 	if err := dBuf.PushErrorScope("validation"); err == nil {
 		t.Fatal("expected PushErrorScope error on faulted device")
 	}
+	// Verify deterministic refreshMemory() on executor when wasmMemory.buffer swaps.
+	fakeMem := js.Global().Get("Object").New()
+	buf1 := js.Global().Get("ArrayBuffer").New(128)
+	buf2 := js.Global().Get("ArrayBuffer").New(128)
+	fakeMem.Set("buffer", buf1)
+	envSwap := newMockEnv(t, map[string]any{"useFakeMemory": true, "fakeMemoryObj": fakeMem})
+	swapExec := js.Global().Get("__ambiCreateGPUExecutor").Invoke()
+	dv1 := js.Global().Get("DataView").New(buf1)
+	dv1.Call("setUint32", 0, 1, true)
+	swapExec.Call("open", 1, js.Global().Call("eval", "({ onSubmitDone() {}, onMapDone() {}, onDeviceEvent() {}, onAsyncResult() {} })"))
+	waitMicrotasks(10 * time.Millisecond)
+	// First flush caches buf1; swapping fakeMem.buffer to buf2 must refresh viewU8/viewDV.
+	if msg := swapExec.Call("flush", 0, 0, 0, 0).String(); msg != "" {
+		t.Fatalf("first fake flush failed: %s", msg)
+	}
+	fakeMem.Set("buffer", buf2)
+	u8v2 := js.Global().Get("Uint8Array").New(buf2)
+	u8v2.SetIndex(0, opFlushWrites)
+	if msg := swapExec.Call("flush", 0, 1, 0, 0).String(); msg != "" {
+		t.Fatalf("flush after buffer swap failed: %s", msg)
+	}
+	swapExec.Call("dispose")
+	_ = envSwap
+
+	// Verify Close releases cmdEncoder backing buffers and parseOpenError handles missing props.
 	dBuf.Close()
+	if dBuf.enc.cmdBuf != nil || dBuf.enc.stagingBuf != nil {
+		t.Fatal("Close did not release encoder backing buffers")
+	}
+	emptyObj := js.Global().Get("Object").New()
+	if err := parseOpenError(emptyObj); err == nil {
+		t.Fatal("parseOpenError({}) returned nil")
+	}
 	if err := dBuf.PopErrorScope(context.Background()); !errors.Is(err, ErrDeviceClosed) {
 		t.Fatalf("PopErrorScope after Close = %v, want ErrDeviceClosed", err)
 	}

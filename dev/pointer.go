@@ -187,6 +187,83 @@ func (h *Headless) ClickPath(path string) error {
 	return nil
 }
 
+// RightClickAt moves the primary mouse pointer to pt, clicks the secondary
+// button, and runs a frame.
+func (h *Headless) RightClickAt(pt core.Point) {
+	if h.isNil() {
+		return
+	}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonSecondary, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonSecondary, Position: pt})
+	h.Frame()
+}
+
+// RightClick right-clicks the center of the visible rectangle of the node
+// identified by id and runs a frame. It returns an error without running a
+// frame if the target is missing or not visible.
+func (h *Headless) RightClick(id string) error {
+	if h.isNil() {
+		return errNilHeadless
+	}
+	info, err := Inspect(h, id)
+	if err != nil {
+		return err
+	}
+	pt, err := visibleTargetCenter(info)
+	if err != nil {
+		return err
+	}
+	h.RightClickAt(pt)
+	return nil
+}
+
+// RightClickPath right-clicks the center of the visible rectangle of the node
+// at canonical path and runs a frame. It returns an error without running a
+// frame if the target is missing or not visible.
+func (h *Headless) RightClickPath(path string) error {
+	if h.isNil() {
+		return errNilHeadless
+	}
+	info, err := InspectPath(h, path)
+	if err != nil {
+		return err
+	}
+	pt, err := visibleTargetCenter(info)
+	if err != nil {
+		return err
+	}
+	h.RightClickAt(pt)
+	return nil
+}
+
+// Drag moves the primary mouse pointer from from to to while holding the
+// primary button across steps interpolated moves (values <= 0 clamp to 1),
+// releases at to, and runs a frame.
+func (h *Headless) Drag(from, to core.Point, steps int) {
+	if h.isNil() {
+		return
+	}
+	if steps <= 0 {
+		steps = 1
+	}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: from})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: from})
+	for i := 1; i <= steps; i++ {
+		pt := to
+		if i < steps {
+			t := float32(i) / float32(steps)
+			pt = core.Point{
+				X: from.X + (to.X-from.X)*t,
+				Y: from.Y + (to.Y-from.Y)*t,
+			}
+		}
+		h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+	}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: to})
+	h.Frame()
+}
+
 // DoubleClick double-clicks the center of the visible rectangle of the node
 // identified by id and runs a frame. It returns an error without running a
 // frame if the target is missing or not visible.

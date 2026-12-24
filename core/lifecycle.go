@@ -180,6 +180,41 @@ func (p *framePipeline) enqueuePostEvent(fn func()) {
 	p.lifecycle.postEvents = append(p.lifecycle.postEvents, fn)
 }
 
+func (p *framePipeline) insertPostEventsAt(mark int, fns ...func()) {
+	if p == nil || len(fns) == 0 {
+		return
+	}
+	validCount := 0
+	for _, fn := range fns {
+		if fn != nil {
+			validCount++
+		}
+	}
+	if validCount == 0 {
+		return
+	}
+	l := &p.lifecycle
+	idx := min(max(mark, l.postHead), len(l.postEvents))
+	if idx == len(l.postEvents) {
+		for _, fn := range fns {
+			if fn != nil {
+				l.postEvents = append(l.postEvents, fn)
+			}
+		}
+		return
+	}
+	oldLen := len(l.postEvents)
+	l.postEvents = slices.Grow(l.postEvents, validCount)[:oldLen+validCount]
+	copy(l.postEvents[idx+validCount:], l.postEvents[idx:oldLen])
+	write := idx
+	for _, fn := range fns {
+		if fn != nil {
+			l.postEvents[write] = fn
+			write++
+		}
+	}
+}
+
 func (p *framePipeline) viewportChanged() bool {
 	return p.viewWidth != p.lastWidth || p.viewHeight != p.lastHeight || normalizeScale(p.viewScale) != p.lastScale
 }

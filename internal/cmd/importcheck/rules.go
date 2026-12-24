@@ -103,6 +103,7 @@ func (c *ruleChecker) checkPackage(p *pkgInfo) {
 	c.checkCoreRules(p)
 	c.checkPublicLayerRules(p)
 	c.checkGPURules(p)
+	c.checkBrowserRules(p)
 	c.checkMobileAndInputRules(p)
 	c.checkChartRules(p)
 }
@@ -489,6 +490,47 @@ func (c *ruleChecker) checkGPURules(p *pkgInfo) {
 	}
 
 	c.checkMetalAndWgpuUsers(p)
+}
+
+func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
+	ip := p.ImportPath
+	inBrowser := matchesTree(ip, gpuPkg+"/browser")
+	isSmoke := ip == modPrefix+"/internal/cmd/web-gpu-smoke"
+
+	if inBrowser {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) ||
+				imp == gpuPkg+"/webgpu" ||
+				imp == modPrefix+"/internal/platform" ||
+				matchesTree(imp, gpuPkg+"/browser")
+		}, "browser backend uses stdlib, webgpu, platform and browser packages only")
+	}
+	if isSmoke {
+		c.onlyAllowed(p, func(imp string) bool {
+			return (isStdlib(imp) && imp != "syscall/js") ||
+				imp == gpuPkg ||
+				imp == gpuPkg+"/webgpu" ||
+				imp == gpuPkg+"/browser" ||
+				imp == modPrefix+"/internal/platform" ||
+				imp == modPrefix+"/internal/scene"
+		}, "web-gpu-smoke uses stdlib (without syscall/js), gpu, webgpu, gpu/browser, platform and scene only")
+	}
+	if !inBrowser && !isSmoke {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, gpuPkg+"/browser")
+		}, "only gpu/browser and internal/cmd/web-gpu-smoke may import gpu/browser")
+		c.forbidTestImports(p, func(imp string) bool {
+			return matchesTree(imp, gpuPkg+"/browser")
+		}, "only gpu/browser and internal/cmd/web-gpu-smoke tests may import gpu/browser")
+	}
+	if !(c.spec.target.goos == "js" && inBrowser) {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, "syscall/js")
+		}, "only gpu/browser on js/wasm may import syscall/js")
+		c.forbidTestImports(p, func(imp string) bool {
+			return matchesTree(imp, "syscall/js")
+		}, "only gpu/browser tests on js/wasm may import syscall/js")
+	}
 }
 
 func (c *ruleChecker) checkMetalAndWgpuUsers(p *pkgInfo) {

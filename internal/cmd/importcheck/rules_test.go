@@ -656,6 +656,92 @@ func TestRulesMatrixTable(t *testing.T) {
 			wantFail: true,
 			wantSub:  "only tests inject system input",
 		},
+		// ADR-084 stage 1A: gpu/browser, web-gpu-smoke, and syscall/js rules.
+		{
+			name: "browser_js_allows_stdlib_syscall_js_webgpu_platform_self",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:  gpuPkg + "/browser",
+				Imports:     []string{"syscall/js", "encoding/binary", gpuPkg + "/webgpu", modPrefix + "/internal/platform", gpuPkg + "/browser/sub"},
+				TestImports: []string{"syscall/js", "testing"},
+			},
+		},
+		{
+			name:     "browser_rejects_gpu_root",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg + "/browser", Imports: []string{gpuPkg}},
+			wantFail: true,
+			wantSub:  "browser backend uses stdlib, webgpu, platform and browser packages only",
+		},
+		{
+			name:     "browser_non_js_rejects_syscall_js_import",
+			spec:     loadSpec{target: darwin, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg + "/browser", Imports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "only gpu/browser on js/wasm may import syscall/js",
+		},
+		{
+			name:     "browser_non_js_rejects_syscall_js_test_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: gpuPkg + "/browser", XTestImports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "only gpu/browser tests on js/wasm may import syscall/js",
+		},
+		{
+			name: "web_gpu_smoke_allows_expected_without_syscall_js",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke",
+				Imports:    []string{"fmt", gpuPkg, gpuPkg + "/webgpu", gpuPkg + "/browser", modPrefix + "/internal/platform", modPrefix + "/internal/scene"},
+			},
+		},
+		{
+			name:     "web_gpu_smoke_rejects_syscall_js_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", Imports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "web-gpu-smoke uses stdlib (without syscall/js)",
+		},
+		{
+			name:     "web_gpu_smoke_rejects_syscall_js_test_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", TestImports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "only gpu/browser tests on js/wasm may import syscall/js",
+		},
+		{
+			name:     "non_allowlisted_rejects_browser_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{gpuPkg + "/browser"}},
+			wantFail: true,
+			wantSub:  "only gpu/browser and internal/cmd/web-gpu-smoke may import gpu/browser",
+		},
+		{
+			name:     "non_allowlisted_rejects_browser_test_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/gpu", TestImports: []string{gpuPkg + "/browser"}},
+			wantFail: true,
+			wantSub:  "only gpu/browser and internal/cmd/web-gpu-smoke tests may import gpu/browser",
+		},
+		{
+			name:     "non_browser_rejects_syscall_js_on_js",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform", Imports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "only gpu/browser on js/wasm may import syscall/js",
+		},
+		{
+			name:     "non_browser_rejects_syscall_js_test_import_on_js",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/examples/hello", XTestImports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "only gpu/browser tests on js/wasm may import syscall/js",
+		},
+		{
+			name: "transitive_syscall_js_dep_allowed_for_stdlib_on_js",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/internal/platform", Imports: []string{"net/http"}, Deps: []string{"syscall/js"}},
+		},
 	}
 
 	for _, tc := range cases {

@@ -642,6 +642,9 @@ func (q *ReadbackQueue) Poll() int {
 	if q == nil || q.delivering {
 		return 0
 	}
+	if !q.closed {
+		q.ctx.pumpCallbacks()
+	}
 	q.advance()
 	return q.dispatchReady()
 }
@@ -658,6 +661,9 @@ func (q *ReadbackQueue) Drain() int {
 	}
 	delivered := 0
 	for {
+		if !q.closed {
+			q.ctx.pumpCallbacks()
+		}
 		q.advance()
 		delivered += q.dispatchReady()
 		if q.count == 0 || q.closed {
@@ -670,6 +676,9 @@ func (q *ReadbackQueue) Drain() int {
 		}
 		prevHead, prevCount, prevState := q.head, q.count, head.state
 		q.ctx.draw.WaitIdle()
+		if !q.closed {
+			q.ctx.pumpCallbacks()
+		}
 		q.advance()
 		n := q.dispatchReady()
 		delivered += n

@@ -145,6 +145,7 @@ func TestValidateLoadedPackagesIOSPrecise(t *testing.T) {
 func TestRulesMatrixTable(t *testing.T) {
 	darwin := target{goos: "darwin", goarch: "arm64"}
 	linux := target{goos: "linux", goarch: "amd64"}
+	windows := target{goos: "windows", goarch: "amd64"}
 	js := target{goos: "js", goarch: "wasm"}
 	android := target{goos: "android", goarch: "arm64"}
 	ios := target{goos: "ios", goarch: "arm64"}
@@ -678,14 +679,14 @@ func TestRulesMatrixTable(t *testing.T) {
 			spec:     loadSpec{target: darwin, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: gpuPkg + "/browser", Imports: []string{"syscall/js"}},
 			wantFail: true,
-			wantSub:  "only gpu/browser on js/wasm may import syscall/js",
+			wantSub:  "only gpu/browser and internal/platform/web on js/wasm may import syscall/js",
 		},
 		{
 			name:     "browser_non_js_rejects_syscall_js_test_import",
 			spec:     loadSpec{target: linux, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: gpuPkg + "/browser", XTestImports: []string{"syscall/js"}},
 			wantFail: true,
-			wantSub:  "only gpu/browser tests on js/wasm may import syscall/js",
+			wantSub:  "only gpu/browser and internal/platform/web tests on js/wasm may import syscall/js",
 		},
 		{
 			name: "web_gpu_smoke_allows_expected_without_syscall_js",
@@ -707,40 +708,195 @@ func TestRulesMatrixTable(t *testing.T) {
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", TestImports: []string{"syscall/js"}},
 			wantFail: true,
-			wantSub:  "only gpu/browser tests on js/wasm may import syscall/js",
+			wantSub:  "only gpu/browser and internal/platform/web tests on js/wasm may import syscall/js",
 		},
 		{
 			name:     "non_allowlisted_rejects_browser_import",
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{gpuPkg + "/browser"}},
 			wantFail: true,
-			wantSub:  "only gpu/browser and internal/cmd/web-gpu-smoke may import gpu/browser",
+			wantSub:  "only gpu/browser, web-gpu-smoke, ambi-web and web-platform-smoke may import gpu/browser",
 		},
 		{
 			name:     "non_allowlisted_rejects_browser_test_import",
 			spec:     loadSpec{target: linux, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/gpu", TestImports: []string{gpuPkg + "/browser"}},
 			wantFail: true,
-			wantSub:  "only gpu/browser and internal/cmd/web-gpu-smoke tests may import gpu/browser",
+			wantSub:  "only gpu/browser, web-gpu-smoke, ambi-web and web-platform-smoke tests may import gpu/browser",
 		},
 		{
 			name:     "non_browser_rejects_syscall_js_on_js",
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform", Imports: []string{"syscall/js"}},
 			wantFail: true,
-			wantSub:  "only gpu/browser on js/wasm may import syscall/js",
+			wantSub:  "only gpu/browser and internal/platform/web on js/wasm may import syscall/js",
 		},
 		{
 			name:     "non_browser_rejects_syscall_js_test_import_on_js",
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/examples/hello", XTestImports: []string{"syscall/js"}},
 			wantFail: true,
-			wantSub:  "only gpu/browser tests on js/wasm may import syscall/js",
+			wantSub:  "only gpu/browser and internal/platform/web tests on js/wasm may import syscall/js",
 		},
 		{
 			name: "transitive_syscall_js_dep_allowed_for_stdlib_on_js",
 			spec: loadSpec{target: js, cgoEnabled: "0"},
 			pkg:  pkgInfo{ImportPath: modPrefix + "/internal/platform", Imports: []string{"net/http"}, Deps: []string{"syscall/js"}},
+		},
+		// ADR-084 stage 1B-1: internal/platform/web, ambi-web, and web-platform-smoke rules across all 6 targets.
+		{
+			name: "platform_web_js_allows_stdlib_syscall_js_platform_and_self",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/platform/web",
+				Imports:      []string{"encoding/binary", "syscall/js", modPrefix + "/internal/platform", modPrefix + "/internal/platform/web/sub"},
+				TestImports:  []string{"syscall/js", "testing"},
+				XTestImports: []string{"testing", modPrefix + "/internal/platform/web"},
+			},
+		},
+		{
+			name: "platform_web_host_allows_stdlib_platform_without_syscall_js",
+			spec: loadSpec{target: darwin, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/internal/platform/web",
+				Imports:     []string{"embed", "encoding/binary", modPrefix + "/internal/platform"},
+				TestImports: []string{"testing", modPrefix + "/internal/platform/web/sub"},
+			},
+		},
+		{
+			name:     "platform_web_rejects_browser_import_on_js",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/web", Imports: []string{gpuPkg + "/browser"}},
+			wantFail: true,
+			wantSub:  "web platform uses stdlib",
+		},
+		{
+			name:     "platform_web_rejects_browser_test_import_on_windows",
+			spec:     loadSpec{target: windows, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/web", TestImports: []string{gpuPkg + "/browser"}},
+			wantFail: true,
+			wantSub:  "web platform uses stdlib",
+		},
+		{
+			name:     "platform_web_rejects_ui_xtest_import_on_android",
+			spec:     loadSpec{target: android, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/web/sub", XTestImports: []string{modPrefix + "/core"}},
+			wantFail: true,
+			wantSub:  "web platform uses stdlib",
+		},
+		{
+			name:     "platform_web_non_js_rejects_syscall_js_import_on_ios",
+			spec:     loadSpec{target: ios, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/web", Imports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "web platform uses stdlib (syscall/js on js/wasm only)",
+		},
+		{
+			name:     "platform_web_non_js_rejects_syscall_js_xtest_import_on_linux",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/web", XTestImports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "only gpu/browser and internal/platform/web tests on js/wasm may import syscall/js",
+		},
+		{
+			name: "ambi_web_allows_stdlib_platform_web_and_browser",
+			spec: loadSpec{target: darwin, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/cmd/ambi-web",
+				Imports:      []string{"net/http", modPrefix + "/internal/platform/web", gpuPkg + "/browser"},
+				TestImports:  []string{"net/http/httptest", "testing"},
+				XTestImports: []string{"os/exec", "testing"},
+			},
+		},
+		{
+			name:     "ambi_web_rejects_syscall_js_on_js",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/ambi-web", Imports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "ambi-web uses stdlib (without syscall/js)",
+		},
+		{
+			name:     "ambi_web_rejects_core_test_import_on_windows",
+			spec:     loadSpec{target: windows, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/ambi-web", TestImports: []string{modPrefix + "/core"}},
+			wantFail: true,
+			wantSub:  "ambi-web uses stdlib (without syscall/js)",
+		},
+		{
+			name:     "ambi_web_rejects_platform_root_xtest_import_on_linux",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/ambi-web", XTestImports: []string{modPrefix + "/internal/platform"}},
+			wantFail: true,
+			wantSub:  "ambi-web uses stdlib (without syscall/js)",
+		},
+		{
+			name: "web_platform_smoke_allows_expected_without_syscall_js",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/cmd/web-platform-smoke",
+				Imports:      []string{"fmt", modPrefix + "/internal/platform", modPrefix + "/internal/platform/web", gpuPkg + "/webgpu", gpuPkg + "/browser"},
+				TestImports:  []string{"testing"},
+				XTestImports: []string{"testing"},
+			},
+		},
+		{
+			name:     "web_platform_smoke_rejects_syscall_js_test_import_on_js",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-platform-smoke", TestImports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "web-platform-smoke uses stdlib (without syscall/js)",
+		},
+		{
+			name:     "web_platform_smoke_rejects_gpu_root_on_android",
+			spec:     loadSpec{target: android, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-platform-smoke", Imports: []string{gpuPkg}},
+			wantFail: true,
+			wantSub:  "web-platform-smoke uses stdlib (without syscall/js)",
+		},
+		{
+			name:     "web_platform_smoke_rejects_scene_xtest_import_on_ios",
+			spec:     loadSpec{target: ios, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-platform-smoke", XTestImports: []string{modPrefix + "/internal/scene"}},
+			wantFail: true,
+			wantSub:  "web-platform-smoke uses stdlib (without syscall/js)",
+		},
+		{
+			name:     "non_allowlisted_rejects_platform_web_import_on_js",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{modPrefix + "/internal/platform/web"}},
+			wantFail: true,
+			wantSub:  "only internal/platform/web, ambi-web and web-platform-smoke may import internal/platform/web",
+		},
+		{
+			name:     "non_allowlisted_rejects_platform_web_test_import_on_windows",
+			spec:     loadSpec{target: windows, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform", TestImports: []string{modPrefix + "/internal/platform/web"}},
+			wantFail: true,
+			wantSub:  "only internal/platform/web, ambi-web and web-platform-smoke tests may import internal/platform/web",
+		},
+		{
+			name:     "non_allowlisted_rejects_platform_web_xtest_import_on_android",
+			spec:     loadSpec{target: android, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/darwin", XTestImports: []string{modPrefix + "/internal/platform/web"}},
+			wantFail: true,
+			wantSub:  "only internal/platform/web, ambi-web and web-platform-smoke tests may import internal/platform/web",
+		},
+		{
+			name:     "web_gpu_smoke_rejects_platform_web_import_on_js",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", Imports: []string{modPrefix + "/internal/platform/web"}},
+			wantFail: true,
+			wantSub:  "only internal/platform/web, ambi-web and web-platform-smoke may import internal/platform/web",
+		},
+		{
+			name: "web_platform_smoke_allowlisted_browser_on_ios",
+			spec: loadSpec{target: ios, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-platform-smoke", Imports: []string{gpuPkg + "/browser"}},
+		},
+		{
+			name: "ambi_web_allowlisted_platform_web_on_windows",
+			spec: loadSpec{target: windows, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/internal/cmd/ambi-web", Imports: []string{modPrefix + "/internal/platform/web"}},
 		},
 	}
 

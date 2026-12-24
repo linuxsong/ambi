@@ -496,6 +496,9 @@ func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 	ip := p.ImportPath
 	inBrowser := matchesTree(ip, gpuPkg+"/browser")
 	isSmoke := ip == modPrefix+"/internal/cmd/web-gpu-smoke"
+	inWebPlat := matchesTree(ip, modPrefix+"/internal/platform/web")
+	isAmbiWeb := ip == modPrefix+"/internal/cmd/ambi-web"
+	isWebPlatSmoke := ip == modPrefix+"/internal/cmd/web-platform-smoke"
 
 	if inBrowser {
 		c.onlyAllowed(p, func(imp string) bool {
@@ -515,21 +518,52 @@ func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 				imp == modPrefix+"/internal/scene"
 		}, "web-gpu-smoke uses stdlib (without syscall/js), gpu, webgpu, gpu/browser, platform and scene only")
 	}
-	if !inBrowser && !isSmoke {
-		c.forbidImports(p, func(imp string) bool {
-			return matchesTree(imp, gpuPkg+"/browser")
-		}, "only gpu/browser and internal/cmd/web-gpu-smoke may import gpu/browser")
-		c.forbidTestImports(p, func(imp string) bool {
-			return matchesTree(imp, gpuPkg+"/browser")
-		}, "only gpu/browser and internal/cmd/web-gpu-smoke tests may import gpu/browser")
+	if inWebPlat {
+		c.onlyAllowedAll(p, func(imp string) bool {
+			return (isStdlib(imp) && (c.spec.target.goos == "js" || imp != "syscall/js")) ||
+				imp == modPrefix+"/internal/platform" ||
+				matchesTree(imp, modPrefix+"/internal/platform/web")
+		}, "web platform uses stdlib (syscall/js on js/wasm only), internal/platform and internal/platform/web packages only")
 	}
-	if !(c.spec.target.goos == "js" && inBrowser) {
+	if isAmbiWeb {
+		c.onlyAllowedAll(p, func(imp string) bool {
+			return (isStdlib(imp) && imp != "syscall/js") ||
+				imp == modPrefix+"/internal/platform/web" ||
+				imp == gpuPkg+"/browser"
+		}, "ambi-web uses stdlib (without syscall/js), internal/platform/web and gpu/browser only")
+	}
+	if isWebPlatSmoke {
+		c.onlyAllowedAll(p, func(imp string) bool {
+			return (isStdlib(imp) && imp != "syscall/js") ||
+				imp == modPrefix+"/internal/platform" ||
+				imp == modPrefix+"/internal/platform/web" ||
+				imp == gpuPkg+"/webgpu" ||
+				imp == gpuPkg+"/browser"
+		}, "web-platform-smoke uses stdlib (without syscall/js), platform, platform/web, webgpu and gpu/browser only")
+	}
+	if !inBrowser && !isSmoke && !isAmbiWeb && !isWebPlatSmoke {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, gpuPkg+"/browser")
+		}, "only gpu/browser, web-gpu-smoke, ambi-web and web-platform-smoke may import gpu/browser")
+		c.forbidTestImports(p, func(imp string) bool {
+			return matchesTree(imp, gpuPkg+"/browser")
+		}, "only gpu/browser, web-gpu-smoke, ambi-web and web-platform-smoke tests may import gpu/browser")
+	}
+	if !inWebPlat && !isAmbiWeb && !isWebPlatSmoke {
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal/platform/web")
+		}, "only internal/platform/web, ambi-web and web-platform-smoke may import internal/platform/web")
+		c.forbidTestImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal/platform/web")
+		}, "only internal/platform/web, ambi-web and web-platform-smoke tests may import internal/platform/web")
+	}
+	if !(c.spec.target.goos == "js" && (inBrowser || inWebPlat)) {
 		c.forbidImports(p, func(imp string) bool {
 			return matchesTree(imp, "syscall/js")
-		}, "only gpu/browser on js/wasm may import syscall/js")
+		}, "only gpu/browser and internal/platform/web on js/wasm may import syscall/js")
 		c.forbidTestImports(p, func(imp string) bool {
 			return matchesTree(imp, "syscall/js")
-		}, "only gpu/browser tests on js/wasm may import syscall/js")
+		}, "only gpu/browser and internal/platform/web tests on js/wasm may import syscall/js")
 	}
 }
 
@@ -637,6 +671,20 @@ func (c *ruleChecker) checkChartRules(p *pkgInfo) {
 
 func (c *ruleChecker) onlyAllowed(p *pkgInfo, allow func(string) bool, rule string) {
 	for _, imp := range p.Imports {
+		if !allow(imp) {
+			c.add(rule, p.ImportPath, imp)
+		}
+	}
+}
+
+func (c *ruleChecker) onlyAllowedAll(p *pkgInfo, allow func(string) bool, rule string) {
+	c.onlyAllowed(p, allow, rule)
+	for _, imp := range p.TestImports {
+		if !allow(imp) {
+			c.add(rule, p.ImportPath, imp)
+		}
+	}
+	for _, imp := range p.XTestImports {
 		if !allow(imp) {
 			c.add(rule, p.ImportPath, imp)
 		}

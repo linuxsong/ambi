@@ -16,5 +16,5 @@ const (
 	ExpectedWGSLSHA256 = "c54eb004121702d114e527e40edc627eaa281dca7abb83914e46b00a89c644ff"
 
 	// ExpectedWebGL2ShadersJSSHA256 is the exact SHA-256 digest of WebGL2ShadersJS.
-	ExpectedWebGL2ShadersJSSHA256 = "6d76f35bbea7cf6552a08cbcd14173369a9a493c27cb0e46de37ab418ce6b948"
+	ExpectedWebGL2ShadersJSSHA256 = "fcde28fbc87f3ebc8c878ee00fd07d862f6f829642a61f759d6f41dcc3b9aa4f"
 )

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"slices"
 	"strings"
 	"syscall/js"
 	"testing"
@@ -22,14 +23,25 @@ func loadWebGL2ShadersModule(t *testing.T) js.Value {
 })(` + "'" + b64 + "'" + `);
 `
 	js.Global().Call("eval", script)
-	done := make(chan struct{})
+	done := make(chan string, 1)
 	thenFn := js.FuncOf(func(_ js.Value, _ []js.Value) any {
-		close(done)
+		done <- ""
+		return nil
+	})
+	catchFn := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		if len(args) > 0 {
+			done <- args[0].String()
+		} else {
+			done <- "module import rejected"
+		}
 		return nil
 	})
 	defer thenFn.Release()
-	js.Global().Call("__ambiLoadWebGL2Shaders").Call("then", thenFn)
-	<-done
+	defer catchFn.Release()
+	js.Global().Call("__ambiLoadWebGL2Shaders").Call("then", thenFn, catchFn)
+	if errMsg := <-done; errMsg != "" {
+		t.Fatalf("dynamic import of WebGL2ShadersJS failed: %s", errMsg)
+	}
 	mod := js.Global().Get("__ambiWebGL2ShadersMod")
 	if mod.IsUndefined() || mod.IsNull() {
 		t.Fatal("failed to dynamically import WebGL2ShadersJS")
@@ -39,14 +51,21 @@ func loadWebGL2ShadersModule(t *testing.T) js.Value {
 
 func TestWebGL2ShadersJSModuleAndSHA256Vectors(t *testing.T) {
 	mod := loadWebGL2ShadersModule(t)
+	keysVal := js.Global().Get("Object").Call("keys", mod)
+	gotExports := make([]string, keysVal.Length())
+	for i := range keysVal.Length() {
+		gotExports[i] = keysVal.Index(i).String()
+	}
+	slices.Sort(gotExports)
+	wantExports := []string{"EXPECTED_WGSL_SHA256", "PROGRAMS", "sha256Hex"}
+	if !slices.Equal(gotExports, wantExports) {
+		t.Fatalf("module exports = %v, want %v", gotExports, wantExports)
+	}
 	if got := mod.Get("EXPECTED_WGSL_SHA256").String(); got != ExpectedWGSLSHA256 {
 		t.Fatalf("EXPECTED_WGSL_SHA256 = %q, want %q", got, ExpectedWGSLSHA256)
 	}
-	if !mod.Get("EXPECTED_GLSL_SHA256").IsUndefined() {
-		t.Fatal("module must not export EXPECTED_GLSL_SHA256")
-	}
 
-	// FIPS 180-4 NIST vectors plus UTF-8 multibyte and block-boundary lengths.
+	// FIPS 180-4 NIST vectors plus UTF-8 multibyte, block boundaries, self-hash, and 1 MiB.
 	cases := []struct {
 		input string
 		want  string
@@ -63,6 +82,8 @@ func TestWebGL2ShadersJSModuleAndSHA256Vectors(t *testing.T) {
 		{strings.Repeat("a", 119), ""},
 		{strings.Repeat("a", 120), ""},
 		{strings.Repeat("a", 128), ""},
+		{strings.Repeat("a", 1<<20), ""},
+		{WebGL2ShadersJS, ExpectedWebGL2ShadersJSSHA256},
 	}
 	for _, tc := range cases {
 		want := tc.want

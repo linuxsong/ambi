@@ -1,0 +1,411 @@
+//go:build js && wasm
+
+// Command web-platform-smoke exercises internal/platform/web together with
+// internal/gpu/browser inside a real Chromium Module Worker and OffscreenCanvas.
+//
+// It intentionally avoids importing syscall/js; Playwright drives transitions
+// via real browser viewport, DPR, focus, visibility, and media preference events.
+//
+// Dual session mode:
+//   - Default viewport (e.g. 640x480): Session A (full lifecycle + idle + Quit).
+//   - Logical width == 641: Session B (ShowFatalMessage + clean exit).
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/gpu/browser"
+	"github.com/linuxsong/ambi/internal/gpu/webgpu"
+	"github.com/linuxsong/ambi/internal/platform"
+	platweb "github.com/linuxsong/ambi/internal/platform/web"
+)
+
+type smokeStage uint8
+
+const (
+	stageWaitOpen smokeStage = iota
+	stageWaitActivate
+	stageWaitDPR
+	stageWaitResume
+	stageWaitAppearance
+	stageIdleThenQuit
+	stageDone
+)
+
+type smokeApp struct {
+	plat     *platweb.Platform
+	win      platform.Window
+	bufSizer platform.BufferSizer
+	occ      platform.Occlusion
+	dev      *browser.Device
+	surf     webgpu.Surface
+	sFmt     webgpu.TextureFormat
+	stage    smokeStage
+
+	visEvents      []bool
+	focusEvents    []bool
+	frameCount     int
+	visAtResumeArm int
+	lastError      string
+}
+
+func (a *smokeApp) fail(msg string) {
+	a.lastError = msg
+	fmt.Printf("SMOKE_FAIL %s\n", msg)
+	a.cleanupGPU()
+	a.plat.Quit()
+}
+
+func (a *smokeApp) cleanupGPU() {
+	if a.dev == nil {
+		return
+	}
+	if a.surf != 0 {
+		a.dev.ReleaseSurface(a.surf)
+		a.surf = 0
+	}
+	a.dev.Close()
+}
+
+func (a *smokeApp) renderColor(r, g, b float64) error {
+	if a.dev == nil || a.surf == 0 {
+		return errors.New("gpu device or surface not ready")
+	}
+	physW, physH := a.bufSizer.BufferSize()
+	if physW <= 0 || physH <= 0 {
+		return fmt.Errorf("invalid buffer size %dx%d", physW, physH)
+	}
+	cfg := webgpu.SurfaceConfiguration{
+		Format:    a.sFmt,
+		Usage:     webgpu.TextureUsageRenderAttachment,
+		Width:     uint32(physW),
+		Height:    uint32(physH),
+		AlphaMode: webgpu.AlphaModeOpaque,
+	}
+	a.dev.ConfigureSurface(a.surf, cfg)
+	if err := a.dev.Fault(); err != nil {
+		return fmt.Errorf("ConfigureSurface(%dx%d): %w", physW, physH, err)
+	}
+	tex, status := a.dev.CurrentTexture(a.surf)
+	if status != webgpu.SurfaceStatusOptimal && status != webgpu.SurfaceStatusSuboptimal {
+		return fmt.Errorf("CurrentTexture status=%d", status)
+	}
+	view := a.dev.CreateTextureView(tex)
+	enc := a.dev.CreateCommandEncoder()
+	pass := a.dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+		Label: "smoke-clear",
+		ColorAttachment: webgpu.RenderPassColorAttachment{
+			View:           view,
+			LoadOperation:  webgpu.LoadOperationClear,
+			StoreOperation: webgpu.StoreOperationStore,
+			ClearValue:     webgpu.Color{Red: r, Green: g, Blue: b, Alpha: 1},
+		},
+	})
+	a.dev.EndRenderPass(pass)
+	cmd := a.dev.Finish(enc)
+	a.dev.Submit(cmd)
+	a.dev.Present(a.surf)
+	a.dev.ReleaseCommandBuffer(cmd)
+	a.dev.ReleaseCommandEncoder(enc)
+	a.dev.ReleaseTextureView(view)
+	a.dev.ReleaseTexture(tex)
+	return nil
+}
+
+func (a *smokeApp) Frame(info platform.FrameInfo) {
+	a.frameCount++
+	fmt.Printf("SMOKE_FRAME count=%d stage=%d contentLost=%t resetPred=%t\n",
+		a.frameCount, a.stage, info.ContentLost, info.ResetPrediction)
+
+	switch a.stage {
+	case stageWaitDPR:
+		if err := a.renderColor(0.1, 0.45, 0.9); err != nil {
+			a.fail(err.Error())
+			return
+		}
+		w, h, scale := a.win.Size()
+		pw, ph := a.bufSizer.BufferSize()
+		fmt.Printf("SMOKE_PHASE active_rendered w=%.0f h=%.0f scale=%.2f physW=%d physH=%d\n", w, h, scale, pw, ph)
+	case stageWaitResume:
+		if err := a.renderColor(0.15, 0.75, 0.35); err != nil {
+			a.fail(err.Error())
+			return
+		}
+		if info.ContentLost && info.ResetPrediction {
+			occluded := a.occ.Occluded()
+			fmt.Printf("SMOKE_PHASE resume_frame contentLost=true resetPred=true vis_delta=%d occluded=%t\n",
+				len(a.visEvents)-a.visAtResumeArm, occluded)
+			a.stage = stageWaitAppearance
+			return
+		}
+		w, h, scale := a.win.Size()
+		pw, ph := a.bufSizer.BufferSize()
+		fmt.Printf("SMOKE_PHASE dpr_resized w=%.0f h=%.0f scale=%.2f physW=%d physH=%d\n", w, h, scale, pw, ph)
+		a.visAtResumeArm = len(a.visEvents)
+	default:
+	}
+}
+
+func (a *smokeApp) Resized(width, height, scale float32) {
+	pw, ph := a.bufSizer.BufferSize()
+	fmt.Printf("SMOKE_RESIZED w=%.0f h=%.0f scale=%.2f physW=%d physH=%d stage=%d\n",
+		width, height, scale, pw, ph, a.stage)
+
+	switch a.stage {
+	case stageWaitActivate:
+		if int(width) == 700 && int(height) == 500 {
+			a.stage = stageWaitDPR
+			a.runActivateHideChecks()
+		}
+	case stageWaitDPR:
+		if scale >= 1.9 {
+			a.stage = stageWaitResume
+			a.win.RequestFrame()
+		}
+	case stageIdleThenQuit:
+		if int(width) == 642 {
+			a.stage = stageDone
+			a.plat.Post(a.finishSessionA)
+		}
+	default:
+	}
+}
+
+func (a *smokeApp) runActivateHideChecks() {
+	a.win.Activate()
+	a.win.Hide()
+	occludedWhileHidden := a.occ.Occluded()
+	fmt.Printf("SMOKE_HIDE_OCCLUDED occluded=%t\n", occludedWhileHidden)
+	if occludedWhileHidden {
+		a.fail("Hide() mutated Occluded() while document remained visible")
+		return
+	}
+	a.win.Activate()
+	a.win.SetTitle("Ambi Smoke Active")
+	a.win.SetCursor(platform.CursorGrab)
+	a.win.RequestFrame()
+}
+
+func (a *smokeApp) finishSessionA() {
+	fmt.Println("SMOKE_PHASE liveness_ok")
+	a.win.Close()
+	if _, err := a.plat.NewWindow(platform.WindowOptions{}, a); !errors.Is(err, platform.ErrUnsupported) {
+		a.fail(fmt.Sprintf("second NewWindow after Close returned %v, want ErrUnsupported", err))
+		return
+	}
+	fmt.Println("SMOKE_PHASE second_win_after_close_unsupported")
+	a.cleanupGPU()
+	fmt.Printf("SMOKE_PHASE gpu_closed live_js_funcs=%d\n", a.dev.LiveJSFuncs())
+	a.plat.Quit()
+}
+
+func (a *smokeApp) StateChanged()    {}
+func (a *smokeApp) Moved()           {}
+func (a *smokeApp) TitleBarChanged() {}
+func (a *smokeApp) WindowRegionAt(float32, float32) platform.WindowRegion {
+	return platform.WindowRegionClient
+}
+func (a *smokeApp) Pointer(platform.PointerEvent) {}
+func (a *smokeApp) Scroll(platform.ScrollEvent)   {}
+func (a *smokeApp) Key(platform.KeyEvent) bool    { return false }
+func (a *smokeApp) Text(string)                   {}
+func (a *smokeApp) Preedit(string, int)           {}
+func (a *smokeApp) ReplaceText(int, int, string)  {}
+func (a *smokeApp) SelectText(int, int)           {}
+func (a *smokeApp) TextState() (platform.TextState, bool) {
+	return platform.TextState{}, false
+}
+func (a *smokeApp) TextRect(int, int) (float32, float32, float32, float32, bool) {
+	return 0, 0, 0, 0, false
+}
+func (a *smokeApp) TextIndexAt(float32, float32) int { return -1 }
+
+func (a *smokeApp) FocusChanged(focused bool) {
+	a.focusEvents = append(a.focusEvents, focused)
+	fmt.Printf("SMOKE_FOCUS focused=%t count=%d\n", focused, len(a.focusEvents))
+}
+
+func (a *smokeApp) VisibilityChanged(visible bool) {
+	a.visEvents = append(a.visEvents, visible)
+	fmt.Printf("SMOKE_VIS visible=%t count=%d\n", visible, len(a.visEvents))
+}
+
+func (a *smokeApp) CloseRequested() bool    { return true }
+func (a *smokeApp) Closed()                 { fmt.Println("SMOKE_WIN_CLOSED") }
+func (a *smokeApp) AXAction(string, string) {}
+func (a *smokeApp) HostEvent(string, any)   {}
+
+func main() {
+	p := platweb.New()
+	app := &smokeApp{plat: p}
+
+	err := p.Run(func() {
+		w, err := p.NewWindow(platform.WindowOptions{
+			Title:  "Ambi Smoke Hidden",
+			Hidden: true,
+		}, app)
+		if err != nil {
+			app.fail(fmt.Sprintf("NewWindow failed: %v", err))
+			return
+		}
+		app.win = w
+		bs, ok := w.(platform.BufferSizer)
+		if !ok {
+			app.fail("window does not implement platform.BufferSizer")
+			return
+		}
+		occ, ok := w.(platform.Occlusion)
+		if !ok {
+			app.fail("window does not implement platform.Occlusion")
+			return
+		}
+		app.bufSizer = bs
+		app.occ = occ
+		if len(app.focusEvents) != 0 {
+			app.fail("FocusChanged fired synchronously before NewWindow returned")
+			return
+		}
+
+		lw, lh, scale := w.Size()
+		if int(lw) == 641 {
+			fmt.Println("SMOKE_SESSION_B_START")
+			p.ShowFatalMessage("Fatal Smoke Title", "Fatal body <escaped>")
+			return
+		}
+
+		if err := checkSessionAContracts(p, w, app, lw, lh, scale); err != nil {
+			app.fail(err.Error())
+			return
+		}
+
+		app.plat.WatchAppearance(func() {
+			fmt.Printf("SMOKE_PHASE appearance dark=%t motion=%d\n",
+				p.DarkAppearance(), p.MotionMode(false))
+			if app.stage == stageWaitAppearance {
+				app.stage = stageIdleThenQuit
+			}
+		})
+
+		go func() {
+			// Avoid context.WithTimeout here: Go 1.27 runtime/lock_js.go:beforeIdle
+			// does not call clearIdleTimeout() when pollUntil drops back to 0 after
+			// Cancel(), leaving a stale host setTimeout until the original deadline.
+			// Outer Playwright wait_for_marker enforces the open timeout.
+			dev, openErr := browser.Open(context.Background())
+			p.Post(func() {
+				if openErr != nil {
+					app.fail(fmt.Sprintf("browser.Open failed: %v", openErr))
+					return
+				}
+				app.dev = dev
+				info := dev.AdapterInfo()
+				fmt.Printf("SMOKE_ADAPTER name=%q desc=%q driver=%q software=%t maxTex=%d\n",
+					info.Name, info.Description, info.Driver, info.Software, info.MaxTextureDimension2D)
+				if info.Software {
+					app.fail("adapter reports Software=true")
+					return
+				}
+				lower := strings.ToLower(info.Name + " " + info.Description)
+				for _, tok := range []string{"swiftshader", "llvmpipe", "basic render"} {
+					if strings.Contains(lower, tok) {
+						app.fail(fmt.Sprintf("software adapter token %q detected", tok))
+						return
+					}
+				}
+				surf, surfErr := dev.CreateSurface(w.Target())
+				if surfErr != nil || surf == 0 {
+					app.fail(fmt.Sprintf("CreateSurface failed: surf=%d err=%v", surf, surfErr))
+					return
+				}
+				app.surf = surf
+				caps := dev.SurfaceCapabilities(app.surf)
+				if len(caps.Formats) == 0 {
+					app.fail("SurfaceCapabilities returned no formats")
+					return
+				}
+				app.sFmt = caps.Formats[0]
+				pw, ph := app.bufSizer.BufferSize()
+				app.stage = stageWaitActivate
+				fmt.Printf("SMOKE_PHASE hidden_created w=%.0f h=%.0f scale=%.2f physW=%d physH=%d\n",
+					lw, lh, scale, pw, ph)
+			})
+		}()
+	})
+	if err != nil {
+		fmt.Printf("SMOKE_FAIL Run returned error: %v\n", err)
+		os.Exit(1)
+	}
+
+	if app.lastError != "" {
+		os.Exit(1)
+	}
+
+	platLive := p.LiveJSFuncs()
+	gpuLive := 0
+	if app.dev != nil {
+		gpuLive = app.dev.LiveJSFuncs()
+	}
+	if platLive != 0 || gpuLive != 0 {
+		fmt.Printf("SMOKE_FAIL live_js_funcs platform=%d gpu=%d\n", platLive, gpuLive)
+		os.Exit(1)
+	}
+
+	if app.stage == stageWaitOpen {
+		fmt.Printf("SMOKE_SESSION_B_FATAL live_js_funcs=%d\n", platLive)
+		time.Sleep(25 * time.Millisecond)
+		fmt.Println("SMOKE_SESSION_B_DONE")
+		return
+	}
+
+	fmt.Printf("SMOKE_OK platform_live_js_funcs=%d gpu_live_js_funcs=%d\n", platLive, gpuLive)
+	// Confirm Go timers keep resuming cleanly after host.dispose() until process exit.
+	time.Sleep(15 * time.Millisecond)
+	fmt.Println("SMOKE_EXIT_AFTER_TIMER_OK")
+}
+
+func checkSessionAContracts(p *platweb.Platform, w platform.Window, app *smokeApp, lw, lh, scale float32) error {
+	if _, err := p.NewWindow(platform.WindowOptions{}, app); !errors.Is(err, platform.ErrUnsupported) {
+		return fmt.Errorf("second active NewWindow returned %w, want ErrUnsupported", err)
+	}
+	w.SetCursor(platform.CursorPointer)
+	if txt, ok := p.ReadClipboard(); txt != "" || ok {
+		return fmt.Errorf("ReadClipboard = (%q, %t), want (\"\", false)", txt, ok)
+	}
+	if w.CommitsCompositionOnBlur() {
+		return errors.New("CommitsCompositionOnBlur must be false in 1B-1")
+	}
+	if w.PublishesAccessibility() {
+		return errors.New("PublishesAccessibility must be false in 1B-1")
+	}
+	if err := w.HostCommand("x", nil); !errors.Is(err, platform.ErrUnsupported) {
+		return fmt.Errorf("HostCommand returned %w, want ErrUnsupported", err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var order []int
+	p.Post(func() { order = append(order, 1) })
+	p.Post(func() {
+		order = append(order, 2)
+		if len(order) != 2 || order[0] != 1 || order[1] != 2 {
+			app.fail(fmt.Sprintf("Post FIFO order violated: %v", order))
+		}
+	})
+	p.OpenFiles(context.Background(), platform.OpenOptions{}, func(paths []string, err error) {
+		if paths != nil || !errors.Is(err, platform.ErrUnsupported) {
+			app.fail(fmt.Sprintf("OpenFiles unexpected: %v, %v", paths, err))
+		}
+	})
+	p.SaveFile(canceledCtx, platform.SaveOptions{}, func(path string, err error) {
+		if path != "" || !errors.Is(err, platform.ErrCanceled) {
+			app.fail(fmt.Sprintf("SaveFile canceled unexpected: %q, %v", path, err))
+		}
+	})
+	fmt.Printf("SMOKE_CONTRACTS_OK init=%.0fx%.0f@%.2f motion_forced=%d\n",
+		lw, lh, scale, p.MotionMode(true))
+	return nil
+}

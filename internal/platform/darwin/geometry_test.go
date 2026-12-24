@@ -267,6 +267,26 @@ func TestWindowStateDarwinHelpers(t *testing.T) {
 			t.Fatalf("matching end left scope active: tok2=%d scope=%+v", tok2, s)
 		}
 	})
+
+	t.Run("canEmitMovedCallback respects persistent phase and orthogonal flags", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			win  window
+			want bool
+		}{
+			{"idle", window{phase: phaseIdle}, true},
+			{"fullscreen", window{phase: phaseFullScreen}, true},
+			{"entering", window{phase: phaseEnteringFullScreen}, false},
+			{"exiting", window{phase: phaseExitingFullScreen}, false},
+			{"restoring", window{phase: phaseRestoringAfterExit}, false},
+			{"applying-zoom", window{phase: phaseIdle, applyingTarget: optionalRect{valid: true}}, false},
+			{"first-show", window{phase: phaseIdle, firstShow: darwinFirstShowScope{seq: 1, active: 1}}, false},
+		} {
+			if got := tc.win.canEmitMovedCallback(); got != tc.want {
+				t.Errorf("%s: canEmitMovedCallback() = %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	})
 }
 
 func TestMacPlacementCodecAndClamp(t *testing.T) {

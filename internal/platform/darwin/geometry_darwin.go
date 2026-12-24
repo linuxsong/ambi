@@ -241,6 +241,8 @@ func (w *window) applyDirectionalMaximized(wantMax bool, overrideRestore optiona
 			msgSetFrame(w.nsWindow, sel("setFrame:display:"), targetFrame, !w.hidden)
 		case zoomModeInPlace:
 			// Establish or clear maximized semantics without altering the frame.
+		case zoomModeNone:
+			// Filtered before entering this closure.
 		}
 	}()
 	if !w.closed {

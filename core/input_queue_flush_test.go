@@ -227,14 +227,14 @@ func TestPendingInputQueueReenterAndBudget(t *testing.T) {
 					return
 				}
 				spawnOnMount = false
-				for i := range maxPostCommitEventsPerBatch + 1 {
+				for i := range 257 {
 					idx := i
 					hc.win.pipeline.lifecycle.postEvents = append(hc.win.pipeline.lifecycle.postEvents, func() {
 						switch idx {
 						case 0:
 							order = append(order, "post0")
 							hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 40, 40))
-						case maxPostCommitEventsPerBatch:
+						case 256:
 							order = append(order, "post256")
 						}
 					})
@@ -357,14 +357,39 @@ func TestPendingInputQueueReenterAndBudget(t *testing.T) {
 		}
 		hc.Frame()
 
-		// releasePointer safe exit flushes pending inputs.
-		replayed = nil
-		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 15, 15))
-		if len(replayed) != 0 {
-			t.Fatalf("unexpected moves on releasePointer test: %v", replayed)
+		// releasePointer safe exit (idle dispatchDepth==0) flushes inputs queued inside onLost.
+		var hcRel *headlessCore
+		var savedHandle CaptureHandle
+		var relReplayed []Point
+		relRef := NewRef()
+		relRoot := Div().Ref(relRef).Style(NewStyle().Width(120).Height(80).Build()).OnPointer(func(cx *Cx, ev PointerEvent) bool {
+			if ev.Phase == PointerDown {
+				savedHandle = cx.CapturePointer(relRef.NodeID(), ev.PointerID, func(*Cx) {
+					if len(relReplayed) != 0 {
+						t.Fatalf("onLost reentrant Move delivered synchronously: %v", relReplayed)
+					}
+					hcRel.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 75, 45))
+				})
+			}
+			if ev.Phase == PointerMove {
+				relReplayed = append(relReplayed, ev.Position)
+			}
+			return true
+		})
+		hcRel = newQueueFlushTestHeadless(t, relRoot, 200, 120, nil)
+		hcRel.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 15, 15))
+		if !savedHandle.Valid() {
+			t.Fatal("expected valid capture handle for releasePointer safe-exit test")
 		}
+		hcRel.win.releasePointer(savedHandle)
+		if !slices.Equal(relReplayed, []Point{{75, 45}}) || hcRel.win.input.hasPendingWork() {
+			t.Fatalf("releasePointer safe exit: replayed=%v pending=%v", relReplayed, hcRel.win.input.hasPendingWork())
+		}
+		hcRel.Frame()
+		assertOracleClean(t, hcRel)
 
 		// hide() postEvents callback legally re-shows and queues input -> flushPostAndPendingAtSafeExit drains it.
+		replayed = nil
 		reopen = true
 		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 20, 20))
 		hc.win.hide()
@@ -449,90 +474,134 @@ func TestPendingInputQueueReenterAndBudget(t *testing.T) {
 
 func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 	t.Run("overflow_build_phase_and_recovery", func(t *testing.T) {
-		var hc *headlessCore
-		trigger := NewState(false)
-		overflowCount := 1025
-		moves := 0
-		root := Func(func(cx *Cx) Element {
-			if trigger.Get(cx) {
-				for i := range overflowCount {
-					hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, float32(i%100), 10))
+		newOverflowWindow := func(count int, moves *int) *headlessCore {
+			var hc *headlessCore
+			trigger := NewState(false)
+			root := Func(func(cx *Cx) Element {
+				if trigger.Get(cx) {
+					for i := range count {
+						hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, float32(i%100), 10))
+					}
 				}
-			}
-			return Div().Style(NewStyle().Width(120).Height(80).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
-				if ev.Phase == PointerMove {
-					moves++
-				}
-				return true
+				return Div().Style(NewStyle().Width(120).Height(80).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerMove {
+						*moves++
+					}
+					return true
+				})
 			})
-		})
-		hc = newQueueFlushTestHeadless(t, root, 200, 120, nil)
-
-		// Exactly 1024 does not overflow.
-		overflowCount = maxPendingInputsCap
-		trigger.Set(true)
-		hc.Frame()
-		if len(hc.Errors()) != 0 {
-			t.Fatalf("1024 inputs unexpectedly overflowed: %v", hc.Errors())
-		}
-		// Drain remaining 960 inputs across frames.
-		for hc.win.input.hasPendingWork() {
+			hc = newQueueFlushTestHeadless(t, root, 200, 120, nil)
+			trigger.Set(true)
 			hc.Frame()
+			return hc
 		}
 
-		// 1500 inputs overflows once and records 1 diagnostic outside nodeErrors.
-		overflowCount = 1500
-		trigger.Set(false)
-		hc.Frame()
-		trigger.Set(true)
-		hc.Frame()
-		assertPendingOverflowSingle(t, hc.Errors())
-		if len(hc.win.pipeline.tree.nodeErrors) != 0 {
-			t.Fatalf("overflow leaked into nodeErrors: %v", hc.win.pipeline.tree.nodeErrors)
+		// 1024 exact boundary: first frame drains 64, leaves 960, full drain yields exactly 1024 with 0 errors.
+		moves1024 := 0
+		hc1024 := newOverflowWindow(1024, &moves1024)
+		if len(hc1024.Errors()) != 0 {
+			t.Fatalf("1024 inputs unexpectedly overflowed: %v", hc1024.Errors())
 		}
-		// New stream works cleanly after recovery.
-		moves = 0
-		hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 5, 5))
-		if moves != 1 {
-			t.Fatalf("post-overflow moves=%d, want 1", moves)
+		rem1024 := len(hc1024.win.input.queue.events) - hc1024.win.input.queue.head
+		if moves1024 != 64 || rem1024 != 960 {
+			t.Fatalf("1024 first frame: moves=%d rem=%d, want 64/960", moves1024, rem1024)
 		}
-		assertOracleClean(t, hc)
+		for hc1024.win.input.hasPendingWork() {
+			hc1024.Frame()
+		}
+		if moves1024 != 1024 || len(hc1024.Errors()) != 0 {
+			t.Fatalf("1024 total drained: moves=%d errs=%v, want 1024/empty", moves1024, hc1024.Errors())
+		}
+		assertOracleClean(t, hc1024)
+
+		// 1025 exact overflow boundary records a single diagnostic.
+		moves1025 := 0
+		hc1025 := newOverflowWindow(1025, &moves1025)
+		assertPendingOverflowSingle(t, hc1025.Errors())
+		if len(hc1025.win.pipeline.tree.nodeErrors) != 0 {
+			t.Fatalf("1025 overflow leaked into nodeErrors: %v", hc1025.win.pipeline.tree.nodeErrors)
+		}
+		assertOracleClean(t, hc1025)
+
+		// 1500 overflow records a single diagnostic and new stream recovers cleanly.
+		moves1500 := 0
+		hc1500 := newOverflowWindow(1500, &moves1500)
+		assertPendingOverflowSingle(t, hc1500.Errors())
+		if len(hc1500.win.pipeline.tree.nodeErrors) != 0 {
+			t.Fatalf("1500 overflow leaked into nodeErrors: %v", hc1500.win.pipeline.tree.nodeErrors)
+		}
+		moves1500 = 0
+		hc1500.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 5, 5))
+		if moves1500 != 1 {
+			t.Fatalf("post-overflow moves=%d, want 1", moves1500)
+		}
+		assertOracleClean(t, hc1500)
 	})
 
 	t.Run("overflow_during_active_drag_capture", func(t *testing.T) {
-		var hc *headlessCore
+		// Active capture overflow sets activeAborted and fires onLost.
+		var hcCap *headlessCore
 		ref := NewRef()
 		lost := 0
-		dragCanceled := false
-		root := Div().Ref(ref).Style(NewStyle().Width(120).Height(80).Build()).
-			OnDrag(func(_ *Cx, ev DragEvent) {
-				if ev.Phase == DragCancel {
-					dragCanceled = true
-				}
-			}).
+		capRoot := Div().Ref(ref).Style(NewStyle().Width(120).Height(80).Build()).
 			OnPointer(func(cx *Cx, ev PointerEvent) bool {
 				if ev.Phase == PointerDown {
 					cx.CapturePointer(ref.NodeID(), ev.PointerID, func(*Cx) { lost++ })
 				}
 				if ev.Phase == PointerMove && ev.Position.X == 50 {
-					for i := range maxPendingInputsCap + 1 {
-						hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, float32(i%50), 10))
+					for i := range 1025 {
+						hcCap.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, float32(i%50), 10))
 					}
-					if !hc.win.input.activeAborted {
-						t.Fatal("expected activeAborted set on overflow during dispatchDepth>0")
+					if !hcCap.win.input.activeAborted {
+						t.Fatal("expected activeAborted set on overflow during active capture")
 					}
 				}
 				return true
 			})
-		hc = newQueueFlushTestHeadless(t, root, 200, 120, nil)
-		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 10, 10))
-		hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 50, 10))
+		hcCap = newQueueFlushTestHeadless(t, capRoot, 200, 120, nil)
+		hcCap.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 10, 10))
+		hcCap.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 50, 10))
 		if lost != 1 {
-			t.Fatalf("expected capture lost on overflow, got %d (dragCanceled=%v)", lost, dragCanceled)
+			t.Fatalf("expected capture lost on overflow, got %d", lost)
 		}
-		assertPendingOverflowSingle(t, hc.Errors())
-		hc.Frame()
-		assertOracleClean(t, hc)
+		assertPendingOverflowSingle(t, hcCap.Errors())
+		hcCap.Frame()
+		assertOracleClean(t, hcCap)
+
+		// Active drag overflow (no capture) verifies DragStart, activeAborted inside DragMove, and DragCancel.
+		var hcDrag *headlessCore
+		dragStarted := false
+		dragCanceled := false
+		sawAborted := false
+		dragRoot := Div().Style(NewStyle().Width(120).Height(80).Build()).
+			OnDrag(func(_ *Cx, ev DragEvent) {
+				switch ev.Phase {
+				case DragStart:
+					dragStarted = true
+				case DragMove:
+					if ev.Position.X == 30 {
+						for i := range 1025 {
+							hcDrag.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, float32(i%50), 10))
+						}
+						sawAborted = hcDrag.win.input.activeAborted
+					}
+				case DragCancel:
+					dragCanceled = true
+				}
+			})
+		hcDrag = newQueueFlushTestHeadless(t, dragRoot, 200, 120, nil)
+		hcDrag.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 10, 10))
+		hcDrag.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 20, 10))
+		if !dragStarted {
+			t.Fatal("expected dragStarted before overflow move")
+		}
+		hcDrag.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 30, 10))
+		if !sawAborted || !dragCanceled {
+			t.Fatalf("active drag overflow: sawAborted=%v dragCanceled=%v, want true/true", sawAborted, dragCanceled)
+		}
+		assertPendingOverflowSingle(t, hcDrag.Errors())
+		hcDrag.Frame()
+		assertOracleClean(t, hcDrag)
 	})
 
 	t.Run("overflow_during_flush_mount_and_push_front_full", func(t *testing.T) {
@@ -637,6 +706,7 @@ func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 			if ev.Phase == PointerMove && ev.Position.X == 10 && shouldPanic {
 				shouldPanic = false
 				hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 20, 20))
+				wakes = 0
 				panic("boom-idle")
 			}
 			if ev.Phase == PointerMove && ev.Position.X == 20 {
@@ -657,9 +727,6 @@ func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 		}
 
 		// 2. drainPendingInputsAtSafeExit replay panic wakes without running subsequent queued items.
-		hc.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 30, 30))
-		hc.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 40, 40))
-		wakes = 0
 		seen30 := 0
 		seen40 := 0
 		hc2 := newQueueFlushTestHeadless(t, Div().Style(NewStyle().Width(100).Height(80).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
@@ -674,6 +741,7 @@ func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 		}), 120, 100, &wakes)
 		hc2.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 30, 30))
 		hc2.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 40, 40))
+		wakes = 0
 		if !recoverPanic(hc2.win.drainPendingInputsAtSafeExit) {
 			t.Fatal("expected replay panic")
 		}
@@ -685,14 +753,14 @@ func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 			t.Fatalf("expected Frame to drain item 40, got %d", seen40)
 		}
 
-		// 3. drainPostEvents tail panic with lingering postEvents and pendingInputs wakes.
-		wakes = 0
+		// 3a. runFrame Stage 1 postEvents panic with lingering postEvents and pendingInputs wakes.
 		hc.win.input.clearPendingInputsSlice()
 		hc.win.pipeline.lifecycle.postEvents = []func(){
 			func() { panic("boom-post") },
 			func() {},
 		}
 		hc.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 50, 50))
+		wakes = 0
 		if !recoverPanic(hc.win.pipeline.runFrame) {
 			t.Fatal("expected runFrame Stage 1 postEvents panic")
 		}
@@ -701,9 +769,23 @@ func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 		}
 		hc.Frame()
 
+		// 3b. Tail postEvent panic isolated via flushPostEventsIfSafe wakes with only pendingInputs remaining.
+		hc.win.input.clearPendingInputsSlice()
+		hc.win.pipeline.lifecycle.postEvents = []func(){
+			func() { panic("boom-post-tail") },
+		}
+		hc.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 55, 55))
+		wakes = 0
+		if !recoverPanic(hc.win.flushPostEventsIfSafe) {
+			t.Fatal("expected tail postEvent panic")
+		}
+		if hc.win.pipeline.lifecycle.hasPostEvents() || !hc.win.input.hasPendingInputs() || wakes == 0 {
+			t.Fatalf("tail postEvent panic: hasPost=%v hasPending=%v wakes=%d", hc.win.pipeline.lifecycle.hasPostEvents(), hc.win.input.hasPendingInputs(), wakes)
+		}
+		hc.Frame()
+
 		// 4. prepareDiscreteInput flush panic clears flush state and wakes.
 		st := NewState(false)
-		wakes = 0
 		var hc3 *headlessCore
 		boomComp := Mount(func(*InitContext) *mountHookComp {
 			return &mountHookComp{onMount: func(*Cx) { panic("boom-flush") }}
@@ -716,12 +798,74 @@ func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 		})
 		hc3 = newQueueFlushTestHeadless(t, root3, 100, 100, &wakes)
 		st.Set(true)
+		wakes = 0
 		if !recoverPanic(func() { hc3.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 10, 10)) }) {
 			t.Fatal("expected flush panic")
 		}
 		if hc3.win.input.flush.phase != flushIdle || wakes == 0 {
 			t.Fatalf("flush panic: phase=%v wakes=%d", hc3.win.input.flush.phase, wakes)
 		}
+
+		// 5. runSyncFrame panic wakes when pending inputs remain.
+		syncPanic := NewState(false)
+		syncRoot := Func(func(cx *Cx) Element {
+			if syncPanic.Get(cx) {
+				panic("boom-sync-frame")
+			}
+			return Div().Style(NewStyle().Width(80).Height(80).Build())
+		})
+		hcSync := newQueueFlushTestHeadless(t, syncRoot, 120, 100, &wakes)
+		syncPanic.Set(true)
+		hcSync.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 12, 12))
+		wakes = 0
+		if !recoverPanic(func() { hcSync.win.pipeline.runSyncFrame(syncRoot, 120, 100, 1) }) {
+			t.Fatal("expected runSyncFrame panic")
+		}
+		if wakes == 0 || !hcSync.win.input.hasPendingInputs() {
+			t.Fatalf("runSyncFrame panic: wakes=%d pending=%v", wakes, hcSync.win.input.hasPendingInputs())
+		}
+
+		// 6. Stage 3 replay extPost Close() exits runFrame cleanly without waking closed window.
+		var hcStage3 *headlessCore
+		hcStage3 = newQueueFlushTestHeadless(t, Div().Style(NewStyle().Width(100).Height(80).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
+			if ev.Phase == PointerMove && ev.Position.X == 14 {
+				hcStage3.win.app.postMu.Lock()
+				hcStage3.win.app.extPostQueue = append(hcStage3.win.app.extPostQueue, hcStage3.Close)
+				hcStage3.win.app.postMu.Unlock()
+			}
+			return true
+		}), 120, 100, &wakes)
+		hcStage3.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 14, 14))
+		wakes = 0
+		hcStage3.win.pipeline.runFrame()
+		if !hcStage3.isClosed() || wakes != 0 {
+			t.Fatalf("stage3 extPost close: closed=%v wakes=%d, want true/0", hcStage3.isClosed(), wakes)
+		}
+
+		// 7. End-to-end Leave(NaN) falls back to lastPos and Cancel(NaN) falls back to (0,0).
+		var gotLeave, gotCancel Point
+		sawLeave, sawCancel := false, false
+		hcFallback := newQueueFlushTestHeadless(t, Div().Style(NewStyle().Width(100).Height(80).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
+			switch ev.Phase {
+			case PointerLeave:
+				sawLeave = true
+				gotLeave = ev.Position
+			case PointerCancel:
+				sawCancel = true
+				gotCancel = ev.Position
+			}
+			return true
+		}), 120, 100, nil)
+		nan := float32(math.NaN())
+		hcFallback.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 33, 44))
+		hcFallback.win.sendPointer(mouseEv(PointerLeave, PointerButtonNone, nan, nan))
+		hcFallback.win.sendPointer(mouseEv(PointerCancel, PointerButtonNone, nan, nan))
+		hcFallback.win.sendPointer(PointerEvent{Phase: PointerCancel, Type: PointerPen, PointerID: 9, Button: PointerButtonNone, Position: Point{X: nan, Y: nan}})
+		if !sawLeave || gotLeave != (Point{33, 44}) || !sawCancel || gotCancel != (Point{0, 0}) {
+			t.Fatalf("NaN fallback: leave=(%v,%+v) cancel=(%v,%+v), want (true,{33 44}) (true,{0 0})", sawLeave, gotLeave, sawCancel, gotCancel)
+		}
+		hcFallback.Frame()
+		assertOracleClean(t, hcFallback)
 	})
 }
 
@@ -744,8 +888,8 @@ func TestDiscreteInputFlushAndOracleSkipPaint(t *testing.T) {
 		if c1.Renders != c0.Renders+1 || c1.Paints != c0.Paints {
 			t.Fatalf("skipPaint counters: %+v -> %+v, want Renders+1 Paints+0", c0, c1)
 		}
-		if !hc.win.pipeline.render.visualStale || wakes == 0 {
-			t.Fatalf("expected visualStale=true and wake>0, got stale=%v wakes=%d", hc.win.pipeline.render.visualStale, wakes)
+		if !hc.win.pipeline.render.visualStale || wakes != 1 {
+			t.Fatalf("expected visualStale=true and exactly 1 wake, got stale=%v wakes=%d", hc.win.pipeline.render.visualStale, wakes)
 		}
 		hc.Frame()
 		c2 := hc.Counters()
@@ -782,15 +926,41 @@ func TestDiscreteInputFlushAndOracleSkipPaint(t *testing.T) {
 			t.Fatalf("double click counters: %+v -> %+v, want Renders+2 Paints+0", c0, c1)
 		}
 		// Commit-time OnMount marking state dirty triggers flush on next Down.
-		hc.Frame()
-		c2 := hc.Counters()
-		step.Set(9)
-		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 10, 10))
-		if hits[len(hits)-1] != 9 || hc.Counters().Renders != c2.Renders+1 {
-			t.Fatalf("commit-dirty followup hits=%v counters=%+v", hits, hc.Counters())
+		stage := NewState(0)
+		var stageHits []int
+		dirtyOnMount := Mount(func(*InitContext) *mountHookComp {
+			return &mountHookComp{onMount: func(*Cx) {
+				stage.Set(2)
+			}}
+		})
+		hcCommit := newQueueFlushTestHeadless(t, Func(func(cx *Cx) Element {
+			s := stage.Get(cx)
+			var extra Element
+			if s == 1 {
+				extra = dirtyOnMount
+			}
+			return Column(
+				Div().Style(NewStyle().Width(120).Height(80).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerDown {
+						stageHits = append(stageHits, s)
+					}
+					return true
+				}),
+				extra,
+			)
+		}), 200, 120, nil)
+		stage.Set(1)
+		hcCommit.Frame()
+		if hcCommit.win.input.lastFlushedFullDirtySeq == hcCommit.win.pipeline.tree.fullDirtySeq {
+			t.Fatal("expected commit-time OnMount dirtied fullDirtySeq after Frame")
 		}
-		hc.Frame()
-		assertOracleClean(t, hc)
+		rBefore := hcCommit.Counters().Renders
+		hcCommit.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 10, 10))
+		if hcCommit.Counters().Renders != rBefore+1 || !slices.Equal(stageHits, []int{2}) {
+			t.Fatalf("commit-dirty followup: renders=%d->%d stageHits=%v, want +1/[2]", rBefore, hcCommit.Counters().Renders, stageHits)
+		}
+		hcCommit.Frame()
+		assertOracleClean(t, hcCommit)
 	})
 
 	t.Run("paint_only_and_false_dirty_zero_flush", func(t *testing.T) {
@@ -983,17 +1153,51 @@ func TestDiscreteInputFlushAndOracleSkipPaint(t *testing.T) {
 		hc2.Frame()
 		assertOracleClean(t, hc2)
 
-		// Case 3: 3 consecutive discrete flushes recovering layout errors do not trip maxErrorRecoveryRounds=2.
+		// Case 3: 3 consecutive discrete flushes recovering ErrorBoundary layout errors stay within maxErrorRecoveryRounds=2.
 		recoverStep := NewState(0)
-		hc3 := newQueueFlushTestHeadless(t, Func(func(cx *Cx) Element {
-			v := recoverStep.Get(cx)
-			return Div().Style(NewStyle().Width(80).Height(40).Build()).ID(string(rune('a' + v)))
-		}), 120, 100, nil)
+		recoveries := 0
+		hc3 := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				v := recoverStep.Get(cx)
+				return ErrorBoundary(
+					func(*Cx) Element {
+						if v > 0 {
+							return Text("boom")
+						}
+						return Div().Style(NewStyle().Width(80).Height(40).Build())
+					},
+					func(error, func()) Element {
+						return Div().Style(NewStyle().Width(80).Height(40).Build())
+					},
+				).ResetKey(v).OnError(func(error) { recoveries++ })
+			}),
+			Width:                120,
+			Height:               100,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		t.Cleanup(hc3.Close)
+		hc3.win.pipeline.tree.leafMeasureHook = func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+			panic("layout-boom")
+		}
+		c3 := hc3.Counters()
 		for i := 1; i <= 3; i++ {
 			recoverStep.Set(i)
 			hc3.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 10, 10))
+			if hc3.win.pipeline.frameRecoveryRounds != 1 {
+				t.Fatalf("recovery round %d: frameRecoveryRounds=%d, want 1", i, hc3.win.pipeline.frameRecoveryRounds)
+			}
+		}
+		c3After := hc3.Counters()
+		if recoveries != 3 || c3After.Renders != c3.Renders+3 || c3After.Paints != c3.Paints {
+			t.Fatalf("3 recoveries: count=%d counters %+v -> %+v", recoveries, c3, c3After)
 		}
 		hc3.Frame()
+		if hc3.win.pipeline.frameRecoveryRounds != 0 || hc3.Counters().Paints != c3.Paints+1 || recoveries != 3 {
+			t.Fatalf("post-Frame recovery: rounds=%d paints=%d->%d count=%d", hc3.win.pipeline.frameRecoveryRounds, c3.Paints, hc3.Counters().Paints, recoveries)
+		}
 		assertOracleClean(t, hc3)
 	})
 
@@ -1067,6 +1271,17 @@ func TestDiscreteInputFlushAndOracleSkipPaint(t *testing.T) {
 		if resolveCheckOnlyDirtySubtree(mt, nil) {
 			t.Fatal("resolveCheckOnlyDirtySubtree(nil) must return false")
 		}
+		// White-box nil-tree subscriber guard and compareNodeHotWithMode dirty mask behavior.
+		(&nodeSubscriber{}).onInvalidate(nil, true)
+		mn := &RenderNode{kind: kindDiv, dirty: dirtyPaint | subDirtyPaint}
+		rn := &RenderNode{kind: kindDiv}
+		if err := compareNodeHotWithMode("root", mn, rn, 0, 0, true); err != nil {
+			t.Fatalf("skipPaint must ignore dirtyPaint/subDirtyPaint, got %v", err)
+		}
+		mn.dirty = dirtyLayout
+		if err := compareNodeHotWithMode("root", mn, rn, 0, 0, true); err == nil {
+			t.Fatal("skipPaint must still detect dirtyLayout mismatch")
+		}
 	})
 
 	t.Run("flush_exit_boundaries_and_sync_post_hook", func(t *testing.T) {
@@ -1082,31 +1297,39 @@ func TestDiscreteInputFlushAndOracleSkipPaint(t *testing.T) {
 
 		// Sync postHook Effect calling hide() during Batch exit sees flushDraining (no retained buttons).
 		var hcHook *headlessCore
-		trigger := NewState(false)
-		shouldHideInEffect := false
-		effectComp := Mount(func(ic *InitContext) *mountHookComp {
-			Effect(ic, func(cx *Cx) func() {
-				if trigger.Get(cx) && shouldHideInEffect {
+		mountEff := NewState(false)
+		effectRan := false
+		observedInPostHook := false
+		observedPhase := flushIdle
+		effectComp := Mount(func(*InitContext) *mountHookComp {
+			return &mountHookComp{onMount: func(cx *Cx) {
+				Effect(cx, func(*Cx) func() {
+					effectRan = true
+					observedInPostHook = hcHook.win.app.inPostHook
+					observedPhase = hcHook.win.input.flush.phase
 					hcHook.win.hide()
-				}
-				return nil
-			})
-			return &mountHookComp{}
+					return nil
+				})
+			}}
 		})
 		hcHook = newQueueFlushTestHeadless(t, Func(func(cx *Cx) Element {
-			_ = trigger.Get(cx)
+			var extra Element
+			if mountEff.Get(cx) {
+				extra = effectComp
+			}
 			return Column(
 				Div().Style(NewStyle().Width(80).Height(80).Build()),
-				effectComp,
+				extra,
 			)
 		}), 100, 100, nil)
-		hcHook.win.app.postHook = func() { hcHook.win.app.drainPost() }
 		hcHook.win.sendPointer(mouseEv(PointerDown, PointerButtonSecondary, 10, 10))
-		shouldHideInEffect = true
-		trigger.Set(true)
+		mountEff.Set(true)
+		hcHook.win.app.postHook = func() { hcHook.win.app.drainPost() }
+		rHook0 := hcHook.Counters().Renders
 		hcHook.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 10, 10))
-		if !hcHook.win.hidden || hcHook.win.input.hasRetainedButtons() {
-			t.Fatalf("sync postHook Effect hide must not retain buttons: hidden=%v retained=%v", hcHook.win.hidden, hcHook.win.input.hasRetainedButtons())
+		if hcHook.Counters().Renders != rHook0+1 || !effectRan || !observedInPostHook || observedPhase != flushDraining || !hcHook.win.hidden || hcHook.win.input.hasRetainedButtons() {
+			t.Fatalf("sync postHook Effect hide: renders=%d->%d ran=%v inPostHook=%v phase=%v hidden=%v retained=%v",
+				rHook0, hcHook.Counters().Renders, effectRan, observedInPostHook, observedPhase, hcHook.win.hidden, hcHook.win.input.hasRetainedButtons())
 		}
 
 		// Post-flush extPost calling hide() sees flushDraining (no retained buttons).

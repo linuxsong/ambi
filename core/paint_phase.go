@@ -103,7 +103,14 @@ func (p *framePipeline) shouldTrackPhase() bool {
 }
 
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
+	completed := false
+	defer func() {
+		if !completed && p != nil && !p.verifyOnly {
+			p.win.wakeIfPendingDeferredWork()
+		}
+	}()
 	p.runSyncFrameBody(rootEl, width, height, scale)
+	completed = true
 	if p != nil && !p.verifyOnly && p.win != nil && !p.win.closed {
 		p.win.drainPendingInputsAtSafeExit()
 	}

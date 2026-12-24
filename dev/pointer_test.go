@@ -506,6 +506,9 @@ func TestHeadlessQueueFlushAndOverflow(t *testing.T) {
 	if c2 := h.Counters(); c2.Paints != c1.Paints+1 {
 		t.Fatalf("expected Frame repaint: %+v -> %+v", c1, c2)
 	}
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("same-tick clicks VerifyIncremental: %v", err)
+	}
 
 	// 2. Same-tick right-click popup swallows ghost Secondary Up, then Primary hits popup.
 	open := core.NewState(false)
@@ -540,6 +543,10 @@ func TestHeadlessQueueFlushAndOverflow(t *testing.T) {
 	hp.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: core.Point{X: 20, Y: 20}})
 	if ghostUps != 0 || popupClicks != 1 {
 		t.Fatalf("popup right-click: ghostUps=%d popupClicks=%d, want 0/1", ghostUps, popupClicks)
+	}
+	hp.Frame()
+	if err := hp.VerifyIncremental(); err != nil {
+		t.Fatalf("popup right-click VerifyIncremental: %v", err)
 	}
 
 	// 3. Callback flooding 1025 SendPointer events records overflow diagnostic preserved across Close().

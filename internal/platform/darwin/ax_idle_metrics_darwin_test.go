@@ -179,6 +179,7 @@ func TestGUIAXExternalEventNotification(t *testing.T) {
 
 	onMain(t, func() {
 		before := axEvents.Load()
+		w.frameRequested = true
 		w.runFrame()
 		if got := axEvents.Load() - before; got != 0 || w.PublishesAccessibility() || h.pubChanged != 0 {
 			t.Errorf("unprobed GUI window: axEvents=%d publishes=%v pubChanged=%d, want 0/false/0",

@@ -241,6 +241,7 @@ func runGUIAXSuite(t *testing.T, native bool) {
 				t.Errorf("frame handler observed its pending accessibility update")
 			}
 		}
+		w.frameRequested = true
 		w.runFrame()
 		r.onFrame = nil
 	})
@@ -1117,7 +1118,9 @@ func TestGUIAccessKitOnDemandActivation(t *testing.T) {
 				return
 			}
 			// Simulate ordinary frames before any accessibility client connects.
+			w.frameRequested = true
 			w.runFrame()
+			w.frameRequested = true
 			w.runFrame()
 			if w.PublishesAccessibility() || h.pubChanged != 0 || h.treesBuilt != 0 {
 				t.Errorf("ordinary frames activated or built AX tree: publishes=%v pubChanged=%d treesBuilt=%d",
@@ -1214,6 +1217,7 @@ func TestGUIAccessKitOnDemandActivation(t *testing.T) {
 					btnInFrame = axElementWithRole(w.view, "AXButton")
 				}
 			}
+			w.frameRequested = true
 			w.runFrame()
 			h.onFrame = nil
 			if h.pubChanged != 1 || !w.PublishesAccessibility() {

@@ -20,6 +20,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/gpu/browser"
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
@@ -38,6 +39,7 @@ const (
 	stageInput1B2
 	stageIdleThenQuit
 	stageSessionC
+	stageSessionD
 	stageDone
 )
 
@@ -56,6 +58,7 @@ type smokeApp struct {
 	frameCount     int
 	closeReqCnt    int
 	visAtResumeArm int
+	consumeNextKey bool
 	lastError      string
 }
 
@@ -197,6 +200,18 @@ func (a *smokeApp) Resized(width, height, scale float32) {
 			a.stage = stageDone
 			a.plat.Post(a.finishSessionC)
 		}
+	case stageSessionD:
+		switch int(width) {
+		case 646:
+			a.win.Hide()
+			fmt.Println("SMOKE_D_HIDDEN")
+		case 647:
+			a.win.Activate()
+			fmt.Println("SMOKE_D_ACTIVATED")
+		case 648:
+			a.stage = stageDone
+			a.plat.Post(a.finishSessionD)
+		}
 	default:
 	}
 }
@@ -232,6 +247,12 @@ func (a *smokeApp) finishSessionA() {
 func (a *smokeApp) finishSessionC() {
 	a.win.Close()
 	fmt.Printf("SMOKE_C_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	a.plat.Quit()
+}
+
+func (a *smokeApp) finishSessionD() {
+	a.win.Close()
+	fmt.Printf("SMOKE_D_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
 	a.plat.Quit()
 }
 
@@ -274,14 +295,49 @@ func (a *smokeApp) Key(ev platform.KeyEvent) bool {
 			}
 		}
 	}
+	if ev.Down && a.stage == stageSessionD {
+		switch ev.Key {
+		case "f1":
+			a.win.SetTextInput(&platform.TextInput{ID: "fieldA", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20})
+			fmt.Println("SMOKE_D_FIELD id=fieldA")
+			return true
+		case "f2":
+			a.win.SetTextInput(&platform.TextInput{ID: "fieldB", X: 20, Y: 70, W: 240, H: 72, CaretX: 40, CaretY: 80, CaretH: 20, Multiline: true})
+			fmt.Println("SMOKE_D_FIELD id=fieldB")
+			return true
+		case "f3":
+			a.win.SetTextInput(&platform.TextInput{ID: "secure", X: 20, Y: 160, W: 240, H: 36, CaretX: 40, CaretY: 166, CaretH: 20, Secure: true, Text: "pw-secret"})
+			fmt.Println("SMOKE_D_FIELD id=secure")
+			return true
+		case "f4":
+			a.win.SetTextInput(nil)
+			fmt.Println("SMOKE_D_FIELD id=none")
+			return true
+		case "f7":
+			a.consumeNextKey = true
+			fmt.Println("SMOKE_D_CONSUME_ARMED")
+			return true
+		}
+		if a.consumeNextKey {
+			a.consumeNextKey = false
+			fmt.Printf("SMOKE_D_CONSUMED key=%q\n", ev.Key)
+			return true
+		}
+	}
 	return false
 }
 
 func (a *smokeApp) Text(s string) {
-	fmt.Printf("SMOKE_TEXT text=%q\n", s)
+	if len(s) > 200 {
+		fmt.Printf("SMOKE_TEXT_LONG bytes=%d validUTF8=%t\n", len(s), utf8.ValidString(s))
+		return
+	}
+	fmt.Printf("SMOKE_TEXT text=%q bytes=%d\n", s, len(s))
 }
 
-func (a *smokeApp) Preedit(string, int)          {}
+func (a *smokeApp) Preedit(s string, caret int) {
+	fmt.Printf("SMOKE_PREEDIT text=%q caret=%d\n", s, caret)
+}
 func (a *smokeApp) ReplaceText(int, int, string) {}
 func (a *smokeApp) SelectText(int, int)          {}
 func (a *smokeApp) TextState() (platform.TextState, bool) {
@@ -354,6 +410,16 @@ func main() {
 			w.SetTitle("Ambi Smoke Session C")
 			fmt.Printf("SMOKE_SESSION_C_READY w=%.0f h=%.0f scale=%.2f measureInputTime=%t\n",
 				lw, lh, scale, platform.MeasureInputTime)
+			return
+		}
+		if int(lw) == 645 {
+			app.stage = stageSessionD
+			w.Activate()
+			w.SetTitle("Ambi Smoke Session D IME")
+			w.SetTextInput(&platform.TextInput{
+				ID: "fieldA", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20,
+			})
+			fmt.Printf("SMOKE_SESSION_D_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
 			return
 		}
 

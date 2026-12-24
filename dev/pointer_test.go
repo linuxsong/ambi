@@ -476,3 +476,87 @@ func TestHeadlessDragAndRightClick(t *testing.T) {
 		t.Fatalf("VerifyIncremental: %v", err)
 	}
 }
+
+func TestHeadlessQueueFlushAndOverflow(t *testing.T) {
+	t.Parallel()
+
+	// 1. Same-tick SendPointer clicks flush logically without painting until Frame().
+	clicks := core.NewState(0)
+	var seen []int
+	root := core.Func(func(cx *core.Cx) core.Element {
+		v := clicks.Get(cx)
+		return core.Div().ID("btn").Style(core.NewStyle().Width(100).Height(60).Build()).
+			OnClick(func(*core.Cx) {
+				seen = append(seen, v)
+				clicks.Set(v + 1)
+			})
+	})
+	h := dev.NewHeadless(root, dev.WithSize(160, 100), dev.WithManualClock(), dev.WithVerifyIncremental(true))
+	defer h.Close()
+	c0 := h.Counters()
+	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: core.Point{X: 20, Y: 20}})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: core.Point{X: 20, Y: 20}})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: core.Point{X: 20, Y: 20}})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: core.Point{X: 20, Y: 20}})
+	c1 := h.Counters()
+	if !slices.Equal(seen, []int{0, 1}) || c1.Renders != c0.Renders+1 || c1.Paints != c0.Paints {
+		t.Fatalf("same-tick clicks: seen=%v counters %+v -> %+v", seen, c0, c1)
+	}
+	h.Frame()
+	if c2 := h.Counters(); c2.Paints != c1.Paints+1 {
+		t.Fatalf("expected Frame repaint: %+v -> %+v", c1, c2)
+	}
+
+	// 2. Same-tick right-click popup swallows ghost Secondary Up, then Primary hits popup.
+	open := core.NewState(false)
+	popupClicks := 0
+	ghostUps := 0
+	popupRoot := core.Func(func(cx *core.Cx) core.Element {
+		var popup core.Element
+		if open.Get(cx) {
+			popup = core.Div().ID("popup").Style(core.NewStyle().Absolute().Left(0).Top(0).Width(100).Height(100).Build()).
+				OnPointer(func(_ *core.Cx, ev core.PointerEvent) bool {
+					if ev.Phase == core.PointerUp && ev.Button == core.PointerButtonSecondary {
+						ghostUps++
+					}
+					return false
+				}).
+				OnClick(func(*core.Cx) { popupClicks++ })
+		}
+		return core.Div(
+			core.Div().ID("bg").Style(core.NewStyle().Width(100).Height(100).Build()).
+				OnContextMenu(func(*core.Cx, core.ContextMenuEvent) bool {
+					open.Set(true)
+					return true
+				}),
+			popup,
+		).Style(core.NewStyle().Width(100).Height(100).Build())
+	})
+	hp := dev.NewHeadless(popupRoot, dev.WithSize(100, 100), dev.WithManualClock(), dev.WithVerifyIncremental(true))
+	defer hp.Close()
+	hp.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonSecondary, Position: core.Point{X: 20, Y: 20}})
+	hp.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonSecondary, Position: core.Point{X: 20, Y: 20}})
+	hp.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: core.Point{X: 20, Y: 20}})
+	hp.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: core.Point{X: 20, Y: 20}})
+	if ghostUps != 0 || popupClicks != 1 {
+		t.Fatalf("popup right-click: ghostUps=%d popupClicks=%d, want 0/1", ghostUps, popupClicks)
+	}
+
+	// 3. Callback flooding 1025 SendPointer events records overflow diagnostic preserved across Close().
+	var ho *dev.Headless
+	ho = dev.NewHeadless(core.Div().Style(core.NewStyle().Width(100).Height(100).Build()).
+		OnPointer(func(_ *core.Cx, ev core.PointerEvent) bool {
+			if ev.Phase == core.PointerDown {
+				for i := range 1025 {
+					ho.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: core.Point{X: float32(i % 50), Y: 10}})
+				}
+			}
+			return true
+		}), dev.WithSize(100, 100), dev.WithManualClock(), dev.WithVerifyIncremental(true))
+	ho.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: core.Point{X: 10, Y: 10}})
+	ho.Close()
+	errs := ho.Errors()
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "overflow") {
+		t.Fatalf("closed overflow Errors() = %v, want single overflow error", errs)
+	}
+}

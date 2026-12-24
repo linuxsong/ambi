@@ -1,0 +1,466 @@
+package core
+
+import (
+	"errors"
+	"slices"
+)
+
+const (
+	maxPendingInputsCap     = 1024
+	maxPendingInputsPerTurn = 64
+)
+
+type discreteFlushPhase uint8
+
+const (
+	flushIdle discreteFlushPhase = iota
+	flushDraining
+	flushRunning
+)
+
+type discreteFlushState struct {
+	phase       discreteFlushPhase
+	aborted     bool
+	triggerID   PointerID
+	triggerType PointerType
+	triggerBtn  PointerButton
+}
+
+type pendingInputQueue struct {
+	events      []PointerEvent
+	head        int
+	draining    bool
+	overflow    bool
+	diagnostics []error
+}
+
+var errPendingInputQueueOverflow = errors.New("core: pending input queue overflow; active pointer streams canceled")
+
+func (w *Window) canWakeHost() bool {
+	return w != nil && !w.closed && w.pipeline != nil
+}
+
+func (w *Window) wakeIfPendingDeferredWork() {
+	if !w.canWakeHost() {
+		return
+	}
+	if w.pipeline.lifecycle.hasPostEvents() || w.input.hasPendingWork() {
+		w.input.wakeIfNeeded(true)
+	}
+}
+
+func (w *Window) wakeIfNeedsNextFrame() {
+	if !w.canWakeHost() {
+		return
+	}
+	if w.pipeline.hasUnsettledFrameWork() || w.pipeline.lifecycle.hasPostEvents() || w.input.hasPendingWork() {
+		w.input.wakeIfNeeded(true)
+	}
+}
+
+func (w *Window) flushPostAndPendingAtSafeExit() {
+	w.flushPostEventsIfSafe()
+	w.drainPendingInputsAtSafeExit()
+}
+
+func (r *inputRouter) hasPendingInputs() bool {
+	return r.queue.head < len(r.queue.events)
+}
+
+func (r *inputRouter) hasPendingWork() bool {
+	return r.hasPendingInputs() || r.queue.overflow
+}
+
+func (r *inputRouter) hasRetainedButtons() bool {
+	for i := range r.pointers {
+		if r.pointers[i].retainedButtons != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *inputRouter) markCommittedLogicalState(seq uint64) {
+	r.lastFlushedFullDirtySeq = seq
+}
+
+func (w *Window) isLiveActive() bool {
+	return w != nil && !w.closed && w.active && w.app != nil && w.pipeline != nil && !w.app.isVerifyReadOnly()
+}
+
+func (w *Window) isVisibleActive() bool {
+	return w.isLiveActive() && !w.hidden
+}
+
+func (r *inputRouter) isEngineIdleForInput() bool {
+	return !r.win.pipeline.producingFrame &&
+		r.win.app.effectivePhase() == phaseIdle &&
+		!r.win.pipeline.lifecycle.drainingPostEvents &&
+		r.dispatchDepth == 0 &&
+		r.flush.phase == flushIdle &&
+		!r.queue.draining
+}
+
+func (r *inputRouter) canAcceptSyncInput() bool {
+	return r.win.isVisibleActive() &&
+		r.isEngineIdleForInput() &&
+		!r.hasPendingWork() &&
+		!r.win.pipeline.lifecycle.hasPostEvents()
+}
+
+func (r *inputRouter) canAcceptSyncInputIgnoringHidden() bool {
+	return r.win.isLiveActive() &&
+		r.isEngineIdleForInput() &&
+		!r.hasPendingWork() &&
+		!r.win.pipeline.lifecycle.hasPostEvents()
+}
+
+func (r *inputRouter) canDrainPendingInputs() bool {
+	return r.win.isLiveActive() &&
+		r.isEngineIdleForInput() &&
+		r.hasPendingWork()
+}
+
+func canonicalizePointerInput(ev PointerEvent) (PointerEvent, bool) {
+	switch ev.Phase {
+	case PointerMove, PointerDown, PointerUp, PointerLeave, PointerCancel:
+	default:
+		return ev, false
+	}
+	switch ev.Type {
+	case PointerMouse:
+		if ev.PointerID != MousePointerID {
+			return ev, false
+		}
+		ev.Primary = true
+	case PointerTouch, PointerPen:
+		if ev.PointerID <= 0 {
+			return ev, false
+		}
+	default:
+		return ev, false
+	}
+	ev.Modifiers &= modifierKnownMask
+	if ev.Type == PointerTouch && (ev.Phase == PointerDown || ev.Phase == PointerUp) && ev.Button == PointerButtonNone {
+		ev.Button = PointerButtonPrimary
+	}
+	if !validButtonForPhase(ev.Phase, &ev.Button) {
+		return ev, false
+	}
+	if ev.Phase != PointerLeave && ev.Phase != PointerCancel && (!isFinite(ev.Position.X) || !isFinite(ev.Position.Y)) {
+		return ev, false
+	}
+	return ev, true
+}
+
+func (w *Window) sendPointer(ev PointerEvent) {
+	if !w.isLiveActive() {
+		return
+	}
+	canon, ok := canonicalizePointerInput(ev)
+	if !ok {
+		return
+	}
+	r := &w.input
+	if w.hidden {
+		if !r.hasRetainedButtons() || (canon.Phase != PointerUp && canon.Phase != PointerCancel) {
+			return
+		}
+		if !r.canAcceptSyncInputIgnoringHidden() {
+			r.enqueuePendingInput(canon)
+			return
+		}
+		r.consumeRetainedRelease(canon)
+		return
+	}
+	if !r.canAcceptSyncInput() {
+		r.enqueuePendingInput(canon)
+		return
+	}
+	if deferred := w.dispatchPointerSync(canon); deferred {
+		return
+	}
+	w.drainPendingInputsAtSafeExit()
+}
+
+func (r *inputRouter) clearPendingInputsSlice() {
+	if len(r.queue.events) > 0 {
+		clear(r.queue.events)
+		r.queue.events = r.queue.events[:0]
+	}
+	r.queue.head = 0
+}
+
+func (r *inputRouter) triggerPendingOverflow() {
+	r.clearPendingInputsSlice()
+	r.queue.overflow = true
+	if r.dispatchDepth > 0 {
+		r.activeAborted = true
+	}
+	r.wakeIfNeeded(true)
+}
+
+func (r *inputRouter) enqueuePendingInput(ev PointerEvent) {
+	if r.queue.overflow {
+		return
+	}
+	if len(r.queue.events)-r.queue.head >= maxPendingInputsCap {
+		r.triggerPendingOverflow()
+		return
+	}
+	r.queue.events = append(r.queue.events, ev)
+	r.wakeIfNeeded(true)
+}
+
+func (r *inputRouter) pushFrontPendingInput(ev PointerEvent) {
+	if len(r.queue.events)-r.queue.head >= maxPendingInputsCap {
+		r.triggerPendingOverflow()
+		return
+	}
+	if r.queue.head > 0 {
+		r.queue.head--
+		r.queue.events[r.queue.head] = ev
+	} else {
+		r.queue.events = slices.Insert(r.queue.events, 0, ev)
+	}
+	r.wakeIfNeeded(true)
+}
+
+func (r *inputRouter) discardPendingInputsOnExit() {
+	if r.queue.overflow {
+		r.queue.overflow = false
+		r.queue.diagnostics = append(r.queue.diagnostics, errPendingInputQueueOverflow)
+	}
+	r.clearPendingInputsSlice()
+}
+
+func (w *Window) drainPendingInputsAtSafeExit() {
+	if w == nil || !w.input.canDrainPendingInputs() {
+		return
+	}
+	if w.pipeline.lifecycle.hasPostEvents() {
+		w.input.wakeIfNeeded(true)
+		return
+	}
+	r := &w.input
+	r.queue.draining = true
+	defer func() {
+		r.queue.draining = false
+		if w.closed {
+			r.discardPendingInputsOnExit()
+			return
+		}
+		if r.queue.head > 0 {
+			rem := copy(r.queue.events, r.queue.events[r.queue.head:])
+			clear(r.queue.events[rem:])
+			r.queue.events = r.queue.events[:rem]
+			r.queue.head = 0
+		}
+		w.wakeIfNeedsNextFrame()
+	}()
+	for drained := 0; drained < maxPendingInputsPerTurn; {
+		if r.queue.overflow {
+			r.queue.overflow = false
+			r.queue.diagnostics = append(r.queue.diagnostics, errPendingInputQueueOverflow)
+			r.clearPendingInputsSlice()
+			r.retireAll(deliveryNotify)
+			w.flushPostEventsIfSafe()
+			return
+		}
+		if r.queue.head >= len(r.queue.events) {
+			break
+		}
+		ev := r.queue.events[r.queue.head]
+		r.queue.events[r.queue.head] = PointerEvent{}
+		r.queue.head++
+		if w.hidden {
+			if r.hasRetainedButtons() {
+				r.consumeRetainedRelease(ev)
+				drained++
+			}
+			continue
+		}
+		deferred := w.dispatchPointerSync(ev)
+		if deferred {
+			break
+		}
+		drained++
+		if w.pipeline.lifecycle.hasPostEvents() || !w.isLiveActive() {
+			break
+		}
+	}
+}
+
+func (w *Window) prepareDiscreteInput(ev PointerEvent) bool {
+	r := &w.input
+	r.flush = discreteFlushState{
+		phase:       flushDraining,
+		triggerID:   ev.PointerID,
+		triggerType: ev.Type,
+		triggerBtn:  ev.Button,
+	}
+	flushed := false
+	completed := false
+	defer func() {
+		r.flush = discreteFlushState{}
+		if flushed || !completed {
+			w.wakeIfNeedsNextFrame()
+		}
+	}()
+	if !w.drainAppWork() || r.flush.aborted || r.queue.overflow || !w.isVisibleActive() {
+		completed = true
+		return false
+	}
+	if !w.hasLogicalWorkForDiscreteFlush() {
+		completed = true
+		return true
+	}
+	flushed = true
+	w.app.Batch(func() {
+		r.flush.phase = flushRunning
+		defer func() {
+			r.flush.phase = flushDraining
+		}()
+		w.pipeline.executeFramePipeline(w.app, true)
+	})
+	_ = w.drainAppWork()
+	aborted := r.flush.aborted || r.queue.overflow || !w.isVisibleActive()
+	completed = true
+	return !aborted
+}
+
+func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
+	p := w.pipeline
+	t := p.tree
+	r := &w.input
+	root := t.rootNode()
+	const fastLogicalDirty = dirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary
+	if r.lastFlushedFullDirtySeq != t.fullDirtySeq ||
+		t.ids.dirty ||
+		p.viewportChanged() ||
+		t.rootSub.state == computedDirty ||
+		(root != nil && root.dirty&fastLogicalDirty != 0) {
+		return true
+	}
+	if t.rootSub.state == computedCheck && t.rootSub.needsRun(t.app) {
+		return true
+	}
+	if root != nil && root.dirty&subDirtyReconcile != 0 {
+		return resolveCheckOnlyDirtySubtree(t, root)
+	}
+	return false
+}
+
+func resolveCheckOnlyDirtySubtree(t *treeStore, n *RenderNode) bool {
+	if n == nil {
+		return false
+	}
+	if n.kind == kindErrorBoundary {
+		return true
+	}
+	if n.cold != nil && n.cold.buildSub != nil && n.cold.buildSub.needsRun(t.app) {
+		t.markDirty(n, dirtyReconcile)
+		return true
+	}
+	for _, ch := range n.children {
+		if ch == nil || ch.dirty&subDirtyReconcile == 0 {
+			continue
+		}
+		if resolveCheckOnlyDirtySubtree(t, ch) {
+			return true
+		}
+	}
+	n.dirty &^= subDirtyReconcile
+	return false
+}
+
+func (r *inputRouter) retireForFlushAbort() {
+	r.flush.aborted = true
+	r.discardPendingInputsOnExit()
+	r.clearPreFrameSnapshots()
+
+	var hBuf [nodeChainStackCap]NodeID
+	oldHover := r.copyNodeChain(r.hoverChain, &hBuf)
+	var flagTargets [nodeChainStackCap]NodeID
+	flags := flagTargets[:0]
+	for i := range r.pointers {
+		s := &r.pointers[i]
+		flags = appendUniqueID(flags, s.capture.targetID)
+		if s.drag.state == dragActive {
+			flags = appendUniqueID(flags, s.drag.targetID)
+		}
+		for b := range s.presses {
+			flags = appendUniqueID(flags, s.presses[b].targetID)
+		}
+	}
+
+	r.hoverChain = r.hoverChain[:0]
+	r.resetHoverOwner()
+	clear(r.hoverScratch)
+	r.hoverScratch = r.hoverScratch[:0]
+	r.lastClick = clickRecord{}
+
+	kept := 0
+	for i := range r.pointers {
+		s := &r.pointers[i]
+		keep := s.downButtons
+		if s.id == r.flush.triggerID && s.typ == r.flush.triggerType {
+			trigMask, _ := r.flush.triggerBtn.Mask()
+			keep &^= trigMask
+		}
+		if keep == 0 {
+			continue
+		}
+		r.pointers[kept] = pointerSession{
+			id:              s.id,
+			typ:             s.typ,
+			primary:         s.primary,
+			retainedButtons: keep,
+		}
+		kept++
+	}
+	clear(r.pointers[kept:])
+	r.pointers = r.pointers[:kept]
+	r.recomputePrimaryTouchActive()
+
+	needWake := false
+	if r.tree() != nil {
+		for _, id := range oldHover {
+			if r.clearHoverFlag(id) {
+				needWake = true
+			}
+		}
+		for _, id := range flags {
+			if r.syncActiveFlag(id) {
+				needWake = true
+			}
+		}
+	}
+	r.wakeIfNeeded(needWake)
+}
+
+func (r *inputRouter) consumeRetainedRelease(ev PointerEvent) {
+	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
+	if sessIdx < 0 {
+		return
+	}
+	if ev.Phase == PointerCancel && ev.Button == PointerButtonNone {
+		r.pointers[sessIdx].retainedButtons = 0
+	} else {
+		mask, _ := ev.Button.Mask()
+		r.pointers[sessIdx].retainedButtons &^= mask
+	}
+	if r.pointers[sessIdx].retainedButtons == 0 {
+		r.removeSessionAt(sessIdx)
+	}
+}
+
+func (r *inputRouter) clearRetainedAndPendingOnShow() {
+	r.discardPendingInputsOnExit()
+	if !r.hasRetainedButtons() {
+		return
+	}
+	clear(r.pointers)
+	r.pointers = r.pointers[:0]
+	r.primaryTouchActive = false
+}

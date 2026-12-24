@@ -249,7 +249,7 @@ func (p *framePipeline) shouldVerifyIncremental() bool {
 
 func (p *framePipeline) runIdleOracleCheck() {
 	preTree := clonePreFrameTree(p.tree)
-	p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), preTree, nil)
+	p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), preTree, nil, false)
 }
 
 func (p *framePipeline) runFrame() {
@@ -262,31 +262,53 @@ func (p *framePipeline) runFrame() {
 	needFrame := p.hasFrameWork()
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	hasDrainablePostEvents := canDrainPost && p.lifecycle.hasPostEvents()
-	if needFrame && !p.manualClock {
-		p.now = time.Now()
-	}
-	if !needFrame && !hasDrainablePostEvents {
+	hasPendingInputs := p.win != nil && p.win.input.canDrainPendingInputs()
+	completed := false
+	defer func() {
+		if !completed {
+			p.win.wakeIfPendingDeferredWork()
+		}
+	}()
+	if !needFrame && !hasDrainablePostEvents && !hasPendingInputs {
 		if p.shouldVerifyIncremental() {
 			p.runIdleOracleCheck()
 		}
+		completed = true
 		return
 	}
 	if !needFrame && p.shouldVerifyIncremental() {
 		p.runIdleOracleCheck()
 	}
-	app.Batch(func() {
-		if !needFrame {
-			app.withPhase(phaseDraining, p.drainPostEvents)
+	if needFrame || hasDrainablePostEvents {
+		app.Batch(func() {
+			if !needFrame {
+				app.withPhase(phaseDraining, p.drainPostEvents)
+				return
+			}
+			p.executeFramePipeline(app, false)
+		})
+	}
+	if p.win == nil || !p.win.drainAppWork() {
+		completed = true
+		return
+	}
+	if p.win.input.canDrainPendingInputs() {
+		p.win.drainPendingInputsAtSafeExit()
+		if !p.win.drainAppWork() {
+			completed = true
 			return
 		}
-		p.executeFramePipeline(app)
-	})
-	if p.win != nil && p.win.drainAppWork() {
-		app.notifyResolveWaiters(p.win)
 	}
+	app.notifyResolveWaiters(p.win)
+	completed = true
+	p.win.wakeIfNeedsNextFrame()
 }
 
-func (p *framePipeline) executeFramePipeline(app *App) {
+func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
+	p.prepareFrameRecoveryState()
+	if !p.manualClock {
+		p.now = time.Now()
+	}
 	p.producingFrame = true
 	defer func() {
 		p.producingFrame = false
@@ -331,7 +353,15 @@ func (p *framePipeline) executeFramePipeline(app *App) {
 		p.runLayoutPhase(root, p.viewWidth, p.viewHeight, scale, false)
 		viewport := Rect{Width: p.viewWidth, Height: p.viewHeight}
 		p.runSummaryPhase(root, th, viewport, false)
-		p.runPaintPhase(root, th, p.viewWidth, p.viewHeight, scale)
+		if skipPaint {
+			p.render.visualStale = true
+		} else {
+			p.runPaintPhase(root, th, p.viewWidth, p.viewHeight, scale)
+		}
+	} else if skipPaint {
+		p.tree.nodeErrors = p.tree.nodeErrors[:0]
+		p.render.visualStale = true
+		p.lastWidth, p.lastHeight, p.lastScale = p.viewWidth, p.viewHeight, scale
 	} else {
 		p.clearEmptyFrame(th, p.viewWidth, p.viewHeight, scale)
 	}
@@ -339,10 +369,11 @@ func (p *framePipeline) executeFramePipeline(app *App) {
 		p.tree.ids.rebuild(root, p.tree.allowDuplicateIDs)
 	}
 	if verify {
-		p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, scale, preTree, oracle.tape)
+		p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, scale, preTree, oracle.tape, skipPaint)
 	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)
+		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
 	}
 	p.commitAndDrain(root, baseCx, p.counters.Layouts != layoutsBefore)
 }
@@ -425,7 +456,6 @@ func (p *framePipeline) drainPostEvents() {
 	}
 	l := &p.lifecycle
 	l.drainingPostEvents = true
-	completed := false
 	defer func() {
 		l.drainingPostEvents = false
 		if p.win != nil && p.win.closed {
@@ -439,13 +469,10 @@ func (p *framePipeline) drainPostEvents() {
 			l.postEvents = l.postEvents[:rem]
 			l.postHead = 0
 		}
-		if completed && l.hasPostEvents() && p.win != nil && p.win.onNeedsFrame != nil {
-			p.win.onNeedsFrame()
-		}
+		p.win.wakeIfPendingDeferredWork()
 	}()
 	for drained := 0; drained < maxPostCommitEventsPerBatch && l.postHead < len(l.postEvents); drained++ {
 		if p.win != nil && p.win.closed {
-			completed = true
 			return
 		}
 		fn := l.postEvents[l.postHead]
@@ -455,7 +482,6 @@ func (p *framePipeline) drainPostEvents() {
 			fn()
 		}
 	}
-	completed = true
 }
 
 func callSlotUnmount(slot *componentSlot) (panicVal any) {

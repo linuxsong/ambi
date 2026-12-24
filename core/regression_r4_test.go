@@ -484,8 +484,8 @@ func TestR4EffectCleanupWriteAndPanicSurvival(t *testing.T) {
 	if runs != 2 {
 		t.Fatalf("cleanup writing tracked State must not loop: runs=%d, want 2", runs)
 	}
-	if len(app.diagnostics) != 0 {
-		t.Fatalf("unexpected diagnostics: %v", app.diagnostics)
+	if len(app.errLedger.entries) != 0 {
+		t.Fatalf("unexpected diagnostics: %v", app.errLedger.entries)
 	}
 
 	// Cleanup panic must preserve all previous dependencies so subsequent state changes still rerun the effect.

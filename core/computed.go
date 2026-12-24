@@ -398,7 +398,7 @@ func evalComputed[T any](
 		if !succeeded {
 			c.state = computedDirty
 		}
-		ctx.end()
+		ctx.finish(succeeded)
 	}()
 	next := fn(&ctx)
 	if ctx.capturedApp != nil {
@@ -445,7 +445,7 @@ func evalReadOnlyWithCache[T any](
 		if vrc.checks[c] == verifyInProgressSentinel {
 			delete(vrc.checks, c)
 		}
-		ctx.end()
+		ctx.releaseGuard()
 	}()
 	val := fn(&ctx)
 	vrc.checks[c] = &val

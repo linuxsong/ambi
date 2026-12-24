@@ -39,6 +39,11 @@ type HeadlessHandle interface {
 	HitTest(x, y float32) (uint64, bool)
 	SendPointer(ev PointerInput)
 	SetWindowActive(active bool)
+	FocusedNode() uint64
+	FocusVisible() bool
+	Focus(id uint64)
+	Blur()
+	Settle()
 	Counters() FrameCounters
 	VerifyIncremental() error
 }

@@ -24,6 +24,8 @@ type lifecycleHub struct {
 	postEvents         []func()
 	postHead           int
 	drainingPostEvents bool
+	drainingUnmounts   bool
+	onUnmountBatchDone func()
 }
 
 func (l *lifecycleHub) hasPostEvents() bool {
@@ -100,6 +102,7 @@ func (p *framePipeline) recoverBoundarySingle(bn *RenderNode, err error, baseThe
 	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
+		p.win.ensurePreFrameFocusSnapshot(p.tree)
 	}
 	p.stageSubtreeUnmount(bn.children)
 	bn.children = nil
@@ -130,10 +133,21 @@ func (p *framePipeline) recoverBoundarySingle(bn *RenderNode, err error, baseThe
 		nodePath = canonicalPathOfNode(bn)
 	}
 	maps.Copy(st.seenGlobalKeys, p.tree.globalKeys)
+	for r, id := range p.tree.refs {
+		if p.tree.arena.resolve(id) != nil {
+			st.recordSeenRef(r, id)
+		}
+	}
 	defer func() {
 		p.tree.finalizeDetached(st)
 		p.stageUnmountNodes(st.pendingUnmount)
 		st.pendingUnmount = st.pendingUnmount[:0]
+		for r, id := range st.seenRefs {
+			if p.tree.arena.resolve(id) == nil {
+				delete(st.seenRefs, r)
+			}
+		}
+		p.tree.commitRefs(st.seenRefs)
 	}()
 	if fbErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); fbErr != nil {
 		return fbErr
@@ -223,7 +237,7 @@ func (p *framePipeline) hasFrameWork() bool {
 	if p == nil || p.tree == nil {
 		return false
 	}
-	if p.tree.rootSub.needsRun(p.tree.app) || p.tree.ids.dirty || p.render.visualStale || p.viewportChanged() {
+	if p.tree.rootSub.needsRun(p.tree.app) || p.tree.ids.dirty || p.render.visualStale || p.viewportChanged() || (p.win != nil && p.win.hasPendingFocusSettlement()) {
 		return true
 	}
 	root := p.tree.rootNode()
@@ -236,7 +250,7 @@ func (p *framePipeline) hasUnsettledFrameWork() bool {
 	if p == nil || p.tree == nil {
 		return false
 	}
-	if p.tree.rootSub == nil || p.tree.rootSub.state != computedClean || p.tree.ids.dirty || p.render.visualStale || p.viewportChanged() {
+	if p.tree.rootSub == nil || p.tree.rootSub.state != computedClean || p.tree.ids.dirty || p.render.visualStale || p.viewportChanged() || (p.win != nil && p.win.hasPendingFocusSettlement()) {
 		return true
 	}
 	root := p.tree.rootNode()
@@ -337,6 +351,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	if p.tree.rootSub.needsRun(app) || (root != nil && root.dirty&(dirtyReconcile|subDirtyReconcile) != 0) {
 		if !p.verifyOnly && p.win != nil {
 			p.win.input.ensurePreFrameSnapshots(p.tree, p.now, false)
+			p.win.ensurePreFrameFocusSnapshot(p.tree)
 		}
 		baseCx = p.tree.baseCx()
 		baseCx.now = p.now
@@ -348,6 +363,9 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	if root != nil {
 		if vpChanged {
 			p.render.visualStale = true
+		}
+		if !p.verifyOnly && p.win != nil && (root.dirty&(dirtyStyle|subDirtyStyle) != 0 || root.inhDirtyMask() != 0) {
+			p.win.ensurePreFrameFocusSnapshot(p.tree)
 		}
 		p.runStylePhase(root, th, dir, false)
 		p.runLayoutPhase(root, p.viewWidth, p.viewHeight, scale, false)
@@ -374,6 +392,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)
 		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
+		p.win.settleFocusOnCommit(root)
 	}
 	p.commitAndDrain(root, baseCx, p.counters.Layouts != layoutsBefore)
 }
@@ -423,7 +442,18 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 		for _, slot := range discardSlots {
 			slot.discard()
 		}
-		runComponentUnmounts(unmountSlots)
+		func() {
+			p.lifecycle.drainingUnmounts = true
+			defer func() {
+				p.lifecycle.drainingUnmounts = false
+				done := p.lifecycle.onUnmountBatchDone
+				p.lifecycle.onUnmountBatchDone = nil
+				if done != nil {
+					done()
+				}
+			}()
+			runComponentUnmounts(unmountSlots)
+		}()
 		for _, id := range mount {
 			if p.win != nil && p.win.closed {
 				return

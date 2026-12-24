@@ -426,7 +426,7 @@ func TestDisabledMasksHoverAndActiveWithPaintBindings(t *testing.T) {
 	defer hc.Close()
 	box := hc.win.pipeline.tree.rootNode().children[0]
 	box.flags |= flagHasHover | flagHasActive | flagHasFocus
-	hc.win.pipeline.tree.markDirty(box, dirtyStyle)
+	hc.win.pipeline.tree.markDirty(box, dirtyStyle|dirtySummary)
 	mustOracleFrame(t, hc)
 
 	wantBase := toSceneColor(baseColor.Resolve(hc.app.Theme()))

@@ -260,6 +260,7 @@ func (l *textLeaf) Measure(known layout.Size[float32], available layout.Size[lay
 		r := recover()
 		if trackPhase {
 			app.phase = prevPhase
+			app.exitDeferralScope(r == nil)
 		}
 		if r != nil {
 			if isUncatchablePanic(r) {
@@ -322,6 +323,7 @@ func (l *textLeaf) Baselines(content layout.Size[float32]) layout.LeafBaselines 
 		r := recover()
 		if trackPhase {
 			app.phase = prevPhase
+			app.exitDeferralScope(r == nil)
 		}
 		if r != nil {
 			if isUncatchablePanic(r) {

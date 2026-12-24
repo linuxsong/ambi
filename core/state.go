@@ -374,29 +374,27 @@ func (p *notifyPass) flushSelectors() {
 	}
 }
 
-func (p *notifyPass) finalize() {
+func (p *notifyPass) finalizeWithoutSchedule() {
 	p.drainEffectsToApp()
 	p.parkSelectorsOnApp()
 	p.clearQueued()
-	p.app.schedulePostIfReady()
 }
 
 func (p *notifyPass) finishOnExit(completed bool) {
-	if completed {
-		p.flush()
+	if !completed || (p.app != nil && !p.app.canFlushNow()) {
+		p.finalizeWithoutSchedule()
+		if !completed {
+			p.app.schedulePostOnUnwind()
+		}
 		return
 	}
-	p.finalize()
-}
-
-func (p *notifyPass) flush() {
-	defer p.finalize()
-	if p.app != nil && !p.app.canFlushNow() {
-		p.parkSelectorsOnApp()
-		p.drainEffectsToApp()
-		return
-	}
+	flushed := false
+	defer func() {
+		p.finalizeWithoutSchedule()
+		p.app.finishPostWork(flushed)
+	}()
 	p.flushSelectors()
+	flushed = true
 }
 
 type stableSourceIdentity interface {

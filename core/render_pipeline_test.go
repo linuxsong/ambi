@@ -159,7 +159,7 @@ func TestPaintReadCtxGuards(t *testing.T) {
 		evalsAfterFrame := evals
 
 		// Prepare an independent reference tree sharing the same App and FontSystem.
-		refTree := newTreeStore(app)
+		refTree := newVerifyTreeStore(app)
 		refPipe := newVerifyFramePipeline(refTree, pipe.fonts)
 		refTree.runRoot(buildEl(), true)
 		refRoot := refTree.rootNode()

@@ -1567,7 +1567,26 @@ func TestIncrementalOracleCanonicalPaths(t *testing.T) {
 func TestIncrementalOracleRefsTextEmptyAndErrors(t *testing.T) {
 	t.Parallel()
 
-	// Duplicate *Ref binding in same frame, static anonymous Div with flags/prevBounds, and hidden Text.
+	// Duplicate *Ref within the same active frame must panic with errDuplicateRef.
+	dupRef := NewRef()
+	func() {
+		defer func() {
+			r := recover()
+			err, ok := r.(error)
+			if !ok || !errors.Is(err, errDuplicateRef) {
+				t.Fatalf("duplicate *Ref panic = %v, want errDuplicateRef", r)
+			}
+		}()
+		dupHC := newOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Column(
+				Div().Ref(dupRef).Style(NewStyle().Width(10).Height(10).Build()),
+				Div().Ref(dupRef).Style(NewStyle().Width(10).Height(10).Build()),
+			),
+		})
+		dupHC.Close()
+	}()
+
+	// Static anonymous Div with flags/prevBounds, single *Ref, and hidden Text.
 	ref := NewRef()
 	hide := NewState(false)
 	anonDisabled := NewState(false)
@@ -1580,7 +1599,7 @@ func TestIncrementalOracleRefsTextEmptyAndErrors(t *testing.T) {
 			}
 			return Column(
 				Div().Ref(ref).Style(NewStyle().Width(10).Height(10).Build()),
-				Div().Ref(ref).Style(NewStyle().Width(10).Height(10).Build()),
+				Div().Style(NewStyle().Width(10).Height(10).Build()),
 				Div().Disabled(anonDisabled.Get(cx)),
 				Text("secret-hidden").Style(s.Build()).ID("ht"),
 			)
@@ -2029,7 +2048,7 @@ func TestIncrementalRandomChanges(t *testing.T) {
 			} else if node := findNodeByID(hc.win.pipeline.tree.rootNode(), "paint-box"); node != nil {
 				flags := []nodeFlags{flagHasHover, flagHasFocus, flagHasActive}
 				node.flags ^= flags[pick]
-				hc.win.pipeline.tree.markDirty(node, dirtyStyle)
+				hc.win.pipeline.tree.markDirty(node, dirtyStyle|dirtySummary)
 			}
 		case 12:
 			w := float32(240 + rng.IntN(240))

@@ -1,6 +1,9 @@
 package core
 
-import "testing"
+import (
+	"sync/atomic"
+	"testing"
+)
 
 func TestNodeArenaChunkBoundaryAndABARetiredMaxGen(t *testing.T) {
 	t.Parallel()
@@ -134,23 +137,49 @@ func TestNodeArenaSlotLimitPanic(t *testing.T) {
 	arena.growSlot()
 }
 
-func TestNodeArenaGenerationWrapSkipsZero(t *testing.T) {
+func TestNodeArenaGenerationLimitAndVerifyIsolation(t *testing.T) {
 	t.Parallel()
-	var arena nodeArena
-	n := arena.alloc()
-	slot := nodeSlotIndex(n.id)
-	arena.gens[slot] = nodeGenMask
-	arena.markDead(n)
-	arena.drainPendingFree(nil)
-	if arena.gens[slot] != 1 {
-		t.Fatalf("wrapped generation = %d, want 1", arena.gens[slot])
+	var counter atomic.Uint64
+	counter.Store(nodeGenMaxProd - 1)
+	if got := nextProdGenFrom(&counter); got != nodeGenMaxProd {
+		t.Fatalf("nextProdGenFrom = %d, want %d", got, nodeGenMaxProd)
 	}
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic when globalNodeGen reaches 39-bit production limit")
+			}
+		}()
+		nextProdGenFrom(&counter)
+	}()
 
-	// Test retiredMaxGen wrap-around on growSlot.
-	arena.retiredMaxGen = nodeGenMask
-	newSlot := arena.growSlot()
-	if arena.gens[newSlot] != 1 {
-		t.Fatalf("growSlot wrapped initGen = %d, want 1", arena.gens[newSlot])
+	// Verification arena must never advance the production counter and must tag gens with nodeGenVerifyBit.
+	var prodCounter atomic.Uint64
+	verifyArena := nodeArena{isVerifyArena: true}
+	if gen := verifyArena.nextGenFrom(&prodCounter); gen != (1 | nodeGenVerifyBit) {
+		t.Fatalf("nextGenFrom verify gen = %#x, want %#x", gen, 1|nodeGenVerifyBit)
+	}
+	verifyArena.localGen = nodeGenMaxProd
+	if gen := verifyArena.nextGenFrom(&prodCounter); gen != (1 | nodeGenVerifyBit) {
+		t.Fatalf("wrapped verify gen = %#x, want %#x", gen, 1|nodeGenVerifyBit)
+	}
+	if prodCounter.Load() != 0 {
+		t.Fatalf("verify arena incremented prodCounter to %d", prodCounter.Load())
+	}
+	n := verifyArena.alloc()
+	if nodeGeneration(n.id)&nodeGenVerifyBit == 0 {
+		t.Fatalf("verify node generation %#x missing nodeGenVerifyBit", nodeGeneration(n.id))
+	}
+	verifyArena.markDead(n)
+	verifyArena.drainPendingFree(nil)
+	if verifyArena.gens[nodeSlotIndex(n.id)]&nodeGenVerifyBit == 0 {
+		t.Fatalf("recycled verify generation %#x missing nodeGenVerifyBit", verifyArena.gens[nodeSlotIndex(n.id)])
+	}
+	// Verify zero-skip on initial localGen=0.
+	verifyArena2 := nodeArena{isVerifyArena: true}
+	n2 := verifyArena2.alloc()
+	if nodeGeneration(n2.id) != (1 | nodeGenVerifyBit) {
+		t.Fatalf("initial verify generation = %#x, want %#x", nodeGeneration(n2.id), 1|nodeGenVerifyBit)
 	}
 }
 

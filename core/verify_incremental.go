@@ -527,6 +527,12 @@ func canonicalPathOfNode(n *RenderNode) string {
 	return path
 }
 
+func newVerifyTreeStore(app *App) *treeStore {
+	t := newTreeStore(app)
+	t.arena.isVerifyArena = true
+	return t
+}
+
 func needsPreFrameCold(src *RenderNode) bool {
 	c := src.cold
 	if c == nil {
@@ -539,6 +545,7 @@ func needsPreFrameCold(src *RenderNode) bool {
 		c.inEachRow ||
 		c.eachRowKey != "" ||
 		c.eachRowScopePos != 0 ||
+		c.ref != nil ||
 		c.comp != nil ||
 		src.kind == kindFunc ||
 		c.boundary != nil ||
@@ -547,12 +554,14 @@ func needsPreFrameCold(src *RenderNode) bool {
 
 // clonePreFrameTree builds an isolated skeleton of mainTree carrying only
 // non-derived pre-frame state (matching identity, interactive flags, prevBounds,
-// and shared component/propsSlot handles behind isolated componentSlot shells).
+// Ref bindings, and shared component/propsSlot handles behind isolated componentSlot shells).
 func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	if mainTree == nil {
 		return nil
 	}
-	refTree := newTreeStore(mainTree.app)
+	refTree := newVerifyTreeStore(mainTree.app)
+	refTree.verifySourceTree = mainTree
+	refTree.verifyFocusVisible = mainTree.win != nil && mainTree.win.focus.focusVisible
 	refTree.windowDir = mainTree.windowDir
 	refTree.allowDuplicateIDs = mainTree.allowDuplicateIDs
 	mainRoot := mainTree.rootNode()
@@ -599,6 +608,14 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		return refTree
 	}
 	refTree.root = refRoot.id
+	if len(mainTree.refs) > 0 {
+		refTree.refs = make(map[*Ref]NodeID, len(mainTree.refs))
+		for r, mid := range mainTree.refs {
+			if rid, ok := idMap[mid]; ok {
+				refTree.refs[r] = rid
+			}
+		}
+	}
 	for _, pair := range eachPairs {
 		cloneEachMap(pair.src.cold.eachMap, pair.dst.cold, idMap)
 	}
@@ -621,6 +638,7 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 		dc.inEachRow = sc.inEachRow
 		dc.eachRowKey = sc.eachRowKey
 		dc.eachRowScopePos = sc.eachRowScopePos
+		dc.ref = sc.ref
 		if sc.comp != nil {
 			dc.comp = &componentSlot{
 				comp:        sc.comp.comp,
@@ -850,9 +868,12 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 		}
 	}
 	for ref, wantID := range lastMainIDByRef {
-		if ref.NodeID() != wantID {
-			return mismatchf("Ref binding mismatch: ref.NodeID()=%d want=%d", ref.NodeID(), wantID)
+		if ref.NodeID() != wantID || ref.ownerTree != mainTree {
+			return mismatchf("Ref binding mismatch: ref=(node=%d owner=%p) want=(node=%d owner=%p)", ref.NodeID(), ref.ownerTree, wantID, mainTree)
 		}
+	}
+	if err := compareTreeRefs(mainTree, refTree, mainToRef); err != nil {
+		return err
 	}
 	if err := compareGlobalKeys(mainTree.globalKeys, refTree.globalKeys, mainToRef); err != nil {
 		return err
@@ -1470,6 +1491,23 @@ func compareIDSliceMap(name string, m, r map[string][]NodeID, mainToRef map[Node
 			if mainToRef[ms[i]] != rs[i] {
 				return mismatchf("%s[%q][%d] node mismatch", name, k, i)
 			}
+		}
+	}
+	return nil
+}
+
+func compareTreeRefs(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) error {
+	if len(mainTree.refs) != len(refTree.refs) {
+		return mismatchf("refs len main=%d ref=%d", len(mainTree.refs), len(refTree.refs))
+	}
+	for r, mid := range mainTree.refs {
+		mapped, okM := mainToRef[mid]
+		rid, okR := refTree.refs[r]
+		if !okM || !okR || mapped != rid {
+			return mismatchf("refs[%p] mismatch: main=%d mapped=%d okM=%v ref=%d okR=%v", r, mid, mapped, okM, rid, okR)
+		}
+		if r.NodeID() != mid || r.ownerTree != mainTree {
+			return mismatchf("refs[%p] external projection mismatch: ref=(node=%d owner=%p) want=(node=%d owner=%p)", r, r.NodeID(), r.ownerTree, mid, mainTree)
 		}
 	}
 	return nil

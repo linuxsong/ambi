@@ -42,8 +42,8 @@ func TestAppBindKeysAndSetKeyBindings(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "bad modifier") || !strings.Contains(err.Error(), "conflicting definitions") {
 		t.Fatalf("expected joined parse + conflict errors, got %v", err)
 	}
-	if len(app.diagnostics) != 2 {
-		t.Fatalf("expected 2 diagnostics, got %v", app.diagnostics)
+	if len(app.errLedger.entries) != 2 {
+		t.Fatalf("expected 2 diagnostics, got %v", app.errLedger.entries)
 	}
 	if uses := app.KeyBindings(); len(uses) != 2 || uses[0].Action != open1 || uses[1].Action != save {
 		t.Fatalf("BindKeys partial commit mismatch: %+v", uses)
@@ -219,9 +219,9 @@ func TestPreviewKeyBindingsReplacementAndZeroSideEffects(t *testing.T) {
 	if len(freshPreview.KeyBindings()) != 1 {
 		t.Fatalf("fresh preview bindings mismatch: %+v", freshPreview.KeyBindings())
 	}
-	if fresh.actions != nil || fresh.bindings != nil || fresh.actionHandlers != nil || len(fresh.diagnostics) != 0 {
+	if fresh.actions != nil || fresh.bindings != nil || fresh.actionHandlers != nil || len(fresh.errLedger.entries) != 0 {
 		t.Fatalf("PreviewKeyBindings mutated fresh App: actions=%v bindings=%v handlers=%v diags=%v",
-			fresh.actions, fresh.bindings, fresh.actionHandlers, fresh.diagnostics)
+			fresh.actions, fresh.bindings, fresh.actionHandlers, fresh.errLedger.entries)
 	}
 
 	app := NewApp()
@@ -236,7 +236,7 @@ func TestPreviewKeyBindingsReplacementAndZeroSideEffects(t *testing.T) {
 	beforeActionBindings := maps.Clone(app.actions.bindings)
 	beforeActive := maps.Clone(app.actions.active)
 	beforeHandlers := maps.Clone(app.actionHandlers)
-	beforeDiags := slices.Clone(app.diagnostics)
+	beforeDiags := slices.Clone(app.errLedger.entries)
 
 	// Allowed in Build and VerifyReadOnly phases without mutating app state.
 	for _, phase := range []framePhase{phaseBuild, phaseVerifyReadOnly} {
@@ -272,8 +272,8 @@ func TestPreviewKeyBindingsReplacementAndZeroSideEffects(t *testing.T) {
 	if len(app.actionHandlers) != len(beforeHandlers) {
 		t.Fatalf("PreviewKeyBindings mutated app.actionHandlers: got %v want %v", app.actionHandlers, beforeHandlers)
 	}
-	if !slices.Equal(app.diagnostics, beforeDiags) {
-		t.Fatalf("PreviewKeyBindings mutated diagnostics: got %v want %v", app.diagnostics, beforeDiags)
+	if !slices.Equal(app.errLedger.entries, beforeDiags) {
+		t.Fatalf("PreviewKeyBindings mutated diagnostics: got %v want %v", app.errLedger.entries, beforeDiags)
 	}
 	if app.resolveAction("doc.reg", false) != reg.meta {
 		t.Fatal("PreviewKeyBindings altered doc.reg resolution")

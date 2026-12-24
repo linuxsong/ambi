@@ -87,6 +87,11 @@ func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 }
 
 func newVerifyFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
+	if tree == nil {
+		tree = newVerifyTreeStore(NewApp())
+	} else {
+		tree.arena.isVerifyArena = true
+	}
 	p := newFramePipeline(tree, fonts)
 	p.verifyOnly = true
 	return p
@@ -160,6 +165,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	if root == nil || p.tree.rootSub.needsRun(app) || root.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
 		if !p.verifyOnly && p.win != nil {
 			p.win.input.ensurePreFrameSnapshots(p.tree, p.now, false)
+			p.win.ensurePreFrameFocusSnapshot(p.tree)
 		}
 		baseCx := p.tree.baseCx()
 		baseCx.now = p.now
@@ -185,6 +191,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.render.visualStale = true
 		}
 		dir := p.tree.effectiveLayoutDir()
+		if !p.verifyOnly && p.win != nil && (root.dirty&(dirtyStyle|subDirtyStyle) != 0 || root.inhDirtyMask() != 0) {
+			p.win.ensurePreFrameFocusSnapshot(p.tree)
+		}
 		p.runStylePhase(root, th, dir, false)
 		p.runLayoutPhase(root, width, height, scale, false)
 		viewport := Rect{Width: width, Height: height}
@@ -200,6 +209,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)
 		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
+		p.win.settleFocusOnCommit(root)
 	}
 	if root != nil && p.counters.Layouts != layoutsBefore {
 		commitPrevBounds(root)
@@ -270,11 +280,12 @@ func (p *framePipeline) runPaintPhase(root *RenderNode, th *Theme, width, height
 		app.phase = phasePaint
 	}
 	defer func() {
-		if trackPhase {
-			app.phase = prevPhase
-		}
 		if !swapped {
 			p.render.visualStale = true
+		}
+		if trackPhase {
+			app.phase = prevPhase
+			app.exitDeferralScope(swapped)
 		}
 	}()
 	// Clear paint dirty flags before walking so Phase 4a recovery re-marks survive.
@@ -350,6 +361,14 @@ func (p *framePipeline) paintNode(sc *scene.Scene, n *RenderNode, th *Theme, par
 	}
 	if pushedClip {
 		sc.PopClip()
+	}
+	if focusRingVisibleFor(n, nodeTheme, p.focusVisible()) {
+		sc.AddQuad(scene.Quad{
+			Bounds:      toSceneRect(expandRect(n.bounds, focusRingWidth)),
+			BorderColor: toSceneColor(nodeTheme.Focus.Resolve(nodeTheme)),
+			BorderWidth: focusRingWidth,
+			Radii:       expandRadii(radii, focusRingWidth),
+		})
 	}
 	if pushedLayer {
 		sc.PopLayer()
@@ -468,6 +487,7 @@ func (p *framePipeline) runFallbackInPaint(
 		}
 		p.stageSubtreeUnmount(n.children)
 		n.children = nil
+		p.tree.pruneDeadRefs()
 		if vp := visualParent(n); vp != nil {
 			p.syncVisualParentChildren(vp)
 		}

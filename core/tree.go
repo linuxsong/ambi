@@ -407,23 +407,26 @@ func (idx *idIndex) pathOf(id NodeID) string {
 // treeStore owns the live RenderNode arena, root subscription, GlobalKey table,
 // external ID index, and scope dependency roots for a single tree instance.
 type treeStore struct {
-	app               *App
-	win               *Window
-	arena             nodeArena
-	layout            *layout.Tree
-	root              NodeID
-	rootSub           *nodeSubscriber
-	globalKeys        map[GlobalKey]NodeID
-	ids               idIndex
-	themeDep          *sourceCore
-	layoutDirDep      *sourceCore
-	defaultEnvDeps    map[uint32]*sourceCore
-	nodeErrors        []error
-	fullDirtySeq      uint64
-	windowDir         LayoutDirection
-	allowDuplicateIDs bool
-	leafMeasureHook   func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
-	beforePaintNode   func(*scene.Scene, *RenderNode)
+	app                *App
+	win                *Window
+	arena              nodeArena
+	layout             *layout.Tree
+	root               NodeID
+	rootSub            *nodeSubscriber
+	globalKeys         map[GlobalKey]NodeID
+	refs               map[*Ref]NodeID
+	verifySourceTree   *treeStore
+	verifyFocusVisible bool
+	ids                idIndex
+	themeDep           *sourceCore
+	layoutDirDep       *sourceCore
+	defaultEnvDeps     map[uint32]*sourceCore
+	nodeErrors         []error
+	fullDirtySeq       uint64
+	windowDir          LayoutDirection
+	allowDuplicateIDs  bool
+	leafMeasureHook    func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
+	beforePaintNode    func(*scene.Scene, *RenderNode)
 }
 
 func newTreeStore(app *App) *treeStore {
@@ -671,6 +674,57 @@ func collectSubtreeSlotsPostOrder(n *RenderNode, out *[]*RenderNode) {
 	}
 }
 
+func (t *treeStore) refOwnerConflict(r *Ref) bool {
+	if r == nil || r.ownerTree == nil || r.ownerTree == t {
+		return false
+	}
+	return t.verifySourceTree == nil || r.ownerTree != t.verifySourceTree
+}
+
+// commitRefs is the sole authoritative mutator of treeStore.refs and Ref bindings.
+// Verification arenas and VerifyReadOnly passes never write external Ref state.
+func (t *treeStore) commitRefs(nextRefs map[*Ref]NodeID) {
+	if t == nil || (len(t.refs) == 0 && len(nextRefs) == 0) {
+		return
+	}
+	writeExternal := !t.arena.isVerifyArena && (t.app == nil || !t.app.isVerifyReadOnly())
+	for r, oldID := range t.refs {
+		if _, stillHere := nextRefs[r]; !stillHere && writeExternal && r.ownerTree == t && r.boundNode == oldID {
+			r.unbind()
+		}
+	}
+	if writeExternal {
+		for r, newID := range nextRefs {
+			r.bindToTree(t, newID)
+		}
+	}
+	if len(nextRefs) == 0 {
+		t.refs = nil
+		return
+	}
+	t.refs = nextRefs
+}
+
+func (t *treeStore) pruneDeadRefs() {
+	if t == nil || len(t.refs) == 0 {
+		return
+	}
+	var next map[*Ref]NodeID
+	for r, id := range t.refs {
+		if t.arena.resolve(id) == nil {
+			continue
+		}
+		if next == nil {
+			next = make(map[*Ref]NodeID, len(t.refs))
+		}
+		next[r] = id
+	}
+	if len(next) == len(t.refs) {
+		return
+	}
+	t.commitRefs(next)
+}
+
 func markNodeDead(t *treeStore, n *RenderNode) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
@@ -685,12 +739,8 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		if c.globalKey.Valid() && t.globalKeys[c.globalKey] == n.id {
 			delete(t.globalKeys, c.globalKey)
 		}
-		if c.ref != nil {
-			if (t.app == nil || !t.app.isVerifyReadOnly()) && c.ref.NodeID() == n.id {
-				c.ref.unbind()
-			}
-			c.ref = nil
-		}
+		// Never mutate t.refs or external *Ref here; commitRefs owns all Ref unbinds.
+		c.ref = nil
 		if c.buildSub != nil {
 			c.buildSub.clearDeps()
 			c.buildSub = nil

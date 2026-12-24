@@ -173,6 +173,7 @@ func WithScopeID(scope string, child Element) Element {
 // Ref lazily resolves to the NodeID bound to an element during reconciliation.
 type Ref struct {
 	boundNode NodeID
+	ownerTree *treeStore
 }
 
 // NewRef allocates an unbound Ref.
@@ -181,6 +182,9 @@ func NewRef() *Ref {
 }
 
 // NodeID returns the currently bound NodeID, or 0 if r is nil or unbound.
+// NodeID is a non-reactive external projection intended for event handlers,
+// effects, and imperative queries; do not branch Build or ErrorBoundary fallback
+// structure on it.
 func (r *Ref) NodeID() NodeID {
 	if r == nil {
 		return 0
@@ -194,9 +198,17 @@ func (r *Ref) bind(id NodeID) {
 	}
 }
 
+func (r *Ref) bindToTree(t *treeStore, id NodeID) {
+	if r != nil {
+		r.boundNode = id
+		r.ownerTree = t
+	}
+}
+
 func (r *Ref) unbind() {
 	if r != nil {
 		r.boundNode = 0
+		r.ownerTree = nil
 	}
 }
 

@@ -845,7 +845,7 @@ func TestReadTrackerReplaceOwnerIsolationAndCrossApp(t *testing.T) {
 	parentBadSink := &computedContext{sink: &sink2}
 	vSinkBefore := trSinkConflict.version
 	assertLifecyclePanic(t, "Replace sink cross-app", func() {
-		defer parentBadSink.end()
+		defer parentBadSink.finish(false)
 		trSinkConflict.Replace(parentBadSink, func(rc ReadContext) { _ = sBound1.Get(rc) })
 	})
 	if trSinkConflict.version != vSinkBefore || trSinkConflict.ownerApp != nil || len(trSinkConflict.deps) != 1 || app1.computedDepth != 0 {

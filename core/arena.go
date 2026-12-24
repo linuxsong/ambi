@@ -1,14 +1,34 @@
 package core
 
+import "sync/atomic"
+
 const (
-	arenaChunkSize  = 256
-	arenaWarmChunks = 4
+	arenaChunkSize   = 256
+	arenaWarmChunks  = 4
+	nodeGenVerifyBit = uint64(1) << 39
+	nodeGenMaxProd   = nodeGenVerifyBit - 1
 )
+
+var globalNodeGen atomic.Uint64
+
+func nextProdGenFrom(counter *atomic.Uint64) uint64 {
+	for {
+		cur := counter.Load()
+		if cur >= nodeGenMaxProd {
+			panic("core: globalNodeGen exceeded 39-bit production NodeID limit")
+		}
+		next := cur + 1
+		if counter.CompareAndSwap(cur, next) {
+			return next
+		}
+	}
+}
 
 // nodeArena stores RenderNode chunks behind stable pointers so growing the arena
 // never relocates live nodes or invalidates parentPtr links.
-// Generations strictly start at 1, skip 0 on 40-bit wrap-around, and track
-// retiredMaxGen so shrinking trailing chunks never permits generation ABA reuse.
+// Production arenas allocate strictly increasing 39-bit generations from globalNodeGen
+// (panicking on exhaustion rather than wrapping). Verification arenas use isolated
+// localGen values tagged with nodeGenVerifyBit so oracle runs never perturb globalNodeGen.
 type nodeArena struct {
 	chunks        []*[arenaChunkSize]RenderNode
 	gens          []uint64
@@ -17,6 +37,23 @@ type nodeArena struct {
 	pendingFree   []NodeID
 	retiredMaxGen uint64
 	liveCount     int
+	localGen      uint64
+	isVerifyArena bool
+}
+
+func (a *nodeArena) nextGenFrom(prodCounter *atomic.Uint64) uint64 {
+	if a.isVerifyArena {
+		a.localGen++
+		if a.localGen == 0 || a.localGen >= nodeGenVerifyBit {
+			a.localGen = 1
+		}
+		return a.localGen | nodeGenVerifyBit
+	}
+	return nextProdGenFrom(prodCounter)
+}
+
+func (a *nodeArena) nextGen() uint64 {
+	return a.nextGenFrom(&globalNodeGen)
 }
 
 func (a *nodeArena) alloc() *RenderNode {
@@ -30,7 +67,7 @@ func (a *nodeArena) alloc() *RenderNode {
 	ci := int(slot / arenaChunkSize)
 	oi := int(slot % arenaChunkSize)
 	if a.gens[slot] == 0 {
-		a.gens[slot] = 1
+		a.gens[slot] = a.nextGen()
 	}
 	id := packNodeID(a.gens[slot], slot)
 	node := &a.chunks[ci][oi]
@@ -62,10 +99,7 @@ func (a *nodeArena) growSlot() uint32 {
 	} else {
 		a.gens = a.gens[:need]
 	}
-	initGen := (a.retiredMaxGen + 1) & nodeGenMask
-	if initGen == 0 {
-		initGen = 1
-	}
+	initGen := a.nextGen()
 	for i := arenaChunkSize - 1; i >= 1; i-- {
 		slot := base + uint32(i)
 		a.gens[slot] = initGen
@@ -111,6 +145,7 @@ func (a *nodeArena) drainPendingFree(onRecycle func(n *RenderNode)) {
 	if len(a.pendingFree) == 0 {
 		return
 	}
+	var batchGen uint64
 	for _, id := range a.pendingFree {
 		n := a.resolveRaw(id)
 		if n == nil || n.flags&flagDead == 0 {
@@ -119,14 +154,13 @@ func (a *nodeArena) drainPendingFree(onRecycle func(n *RenderNode)) {
 		if onRecycle != nil {
 			onRecycle(n)
 		}
+		if batchGen == 0 {
+			batchGen = a.nextGen()
+		}
 		slot := nodeSlotIndex(id)
 		ci := int(slot / arenaChunkSize)
 		*n = RenderNode{}
-		nextGen := (a.gens[slot] + 1) & nodeGenMask
-		if nextGen == 0 {
-			nextGen = 1
-		}
-		a.gens[slot] = nextGen
+		a.gens[slot] = batchGen
 		a.free = append(a.free, slot)
 		if a.liveInChunk[ci] > 0 {
 			a.liveInChunk[ci]--

@@ -274,9 +274,7 @@ func (n *effectNode) runIfDirty(cx *Cx) {
 		}
 		if n.app != nil {
 			n.app.enqueueEffect(n)
-			if !n.app.draining && n.app.canFlushNow() {
-				n.app.schedulePost()
-			}
+			n.app.schedulePostIfReady()
 		}
 	}
 }
@@ -347,9 +345,7 @@ func Effect(scope Scope, fn func(cx *Cx) (cleanup func())) EffectHandle {
 		node.state = computedDirty
 		if cx.app != nil {
 			cx.app.enqueueEffect(node)
-			if !cx.app.draining && cx.app.canFlushNow() {
-				cx.app.schedulePost()
-			}
+			cx.app.schedulePostIfReady()
 		}
 		return EffectHandle{node: node}
 	}

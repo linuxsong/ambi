@@ -271,16 +271,16 @@ func TestWindowStateDarwinHelpers(t *testing.T) {
 	t.Run("canEmitMovedCallback respects persistent phase and orthogonal flags", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
-			win  window
+			win  *window
 			want bool
 		}{
-			{"idle", window{phase: phaseIdle}, true},
-			{"fullscreen", window{phase: phaseFullScreen}, true},
-			{"entering", window{phase: phaseEnteringFullScreen}, false},
-			{"exiting", window{phase: phaseExitingFullScreen}, false},
-			{"restoring", window{phase: phaseRestoringAfterExit}, false},
-			{"applying-zoom", window{phase: phaseIdle, applyingTarget: optionalRect{valid: true}}, false},
-			{"first-show", window{phase: phaseIdle, firstShow: darwinFirstShowScope{seq: 1, active: 1}}, false},
+			{"idle", &window{phase: phaseIdle}, true},
+			{"fullscreen", &window{phase: phaseFullScreen}, true},
+			{"entering", &window{phase: phaseEnteringFullScreen}, false},
+			{"exiting", &window{phase: phaseExitingFullScreen}, false},
+			{"restoring", &window{phase: phaseRestoringAfterExit}, false},
+			{"applying-zoom", &window{phase: phaseIdle, applyingTarget: optionalRect{valid: true}}, false},
+			{"first-show", &window{phase: phaseIdle, firstShow: darwinFirstShowScope{seq: 1, active: 1}}, false},
 		} {
 			if got := tc.win.canEmitMovedCallback(); got != tc.want {
 				t.Errorf("%s: canEmitMovedCallback() = %v, want %v", tc.name, got, tc.want)

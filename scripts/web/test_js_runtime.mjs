@@ -1511,18 +1511,35 @@ async function testTextBridgeDualPaths(mod) {
   ec1.emit("compositionend", { timeStamp: 24.6 });
 
   // Non-composing bridge key pairs keySeq with textupdate commit and clears empty slot.
+  // Empty non-composing textupdate must not consume pendingKeySeq.
   const beforePlain = posted.length;
   winTarget.emit("keydown", makePreventableEvent({ key: "a", code: "KeyA", target: canvas, timeStamp: 25 }));
   const keyDV = new DataView(posted[beforePlain]);
   const seq = keyDV.getUint16(6, true);
   assert.equal(keyDV.getUint8(1) & 0x20, 0x20);
   assert.ok(seq >= 1);
+  ec1.text = "";
+  ec1.emit("textupdate", { timeStamp: 25.5 });
+  assert.equal(ctrl.getState().pendingKeySeq, seq);
   ec1.text = "a";
   ec1.emit("textupdate", { timeStamp: 26 });
   const comDV = new DataView(posted[beforePlain + 1]);
   assert.equal(comDV.getUint8(0), 10);
   assert.equal(comDV.getUint16(4, true), seq);
   assert.equal(ec1.text, "");
+
+  // When activeElement drifts to doc.body while EditContext stays active, keydown must
+  // NOT emit KEY_FLAG_TEXT_BRIDGE_ACTIVE and Space must still preventDefault().
+  doc.activeElement = doc.body;
+  const beforeBodyKey = posted.length;
+  winTarget.emit("keydown", makePreventableEvent({ key: "a", code: "KeyA", target: doc.body, timeStamp: 26.2 }));
+  const bodyADv = new DataView(posted[beforeBodyKey]);
+  assert.equal(bodyADv.getUint8(1) & 0x20, 0);
+  assert.equal(bodyADv.getUint16(6, true), 0);
+  const bodySpace = makePreventableEvent({ key: " ", code: "Space", target: doc.body, timeStamp: 26.3 });
+  winTarget.emit("keydown", bodySpace);
+  assert.equal(bodySpace.defaultPrevented, true);
+  doc.activeElement = canvas;
 
   // pendingKeySeq cleanup boundaries:
   // - unrelated named keyup does not clear pendingKeySeq
@@ -1651,6 +1668,21 @@ async function testTextBridgeDualPaths(mod) {
   canvas2.emit("pointerdown", { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 20, clientY: 20, timeStamp: 5 });
   assert.equal(doc2.activeElement, ta1);
   canvas2.emit("pointerup", { pointerId: 1, pointerType: "mouse", button: 0, buttons: 0, clientX: 20, clientY: 20, timeStamp: 6 });
+
+  // When activeElement drifts to body2 while textarea stays active, keydown must
+  // NOT emit KEY_FLAG_TEXT_BRIDGE_ACTIVE and Space must preventDefault().
+  doc2.activeElement = body2;
+  const beforeBodyTA = posted2.length;
+  win2Target.emit("keydown", makePreventableEvent({ key: "a", code: "KeyA", target: body2, timeStamp: 6.2 }));
+  assert.equal(new DataView(posted2[beforeBodyTA]).getUint8(1) & 0x20, 0);
+  const bodySpaceTA = makePreventableEvent({ key: " ", code: "Space", target: body2, timeStamp: 6.3 });
+  win2Target.emit("keydown", bodySpaceTA);
+  assert.equal(bodySpaceTA.defaultPrevented, true);
+
+  // focusin(target: canvas2) while textarea bridge is active redirects focus back to ta1.
+  doc2.activeElement = canvas2;
+  doc2Target.emit("focusin", { target: canvas2 });
+  assert.equal(doc2.activeElement, ta1);
 
   // beforeinput allowlist: all 6 allowed types + empty inputType pass; deleteContentBackward prevented when !composing.
   for (const okType of [
@@ -1801,9 +1833,13 @@ async function main() {
     ["host:isPlainPrintableKey_emoji_guard", hostCov, hostSource, "if (cp === undefined || k.length !== (cp > 0xffff ? 2 : 1)) return false;", "export function isPlainPrintableKey(ev, isMac) {", "return false;"],
     ["host:truncateUTF8Bytes_loop", hostCov, hostSource, "if (used + bytes > maxBytes) break;", "export function truncateUTF8Bytes(raw, maxBytes) {", "break;"],
     ["host:editcontext_textupdate_preedit", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));", "function activateEditContext(snap) {"],
+    ["host:editcontext_textupdate_empty_return", hostCov, hostSource, "if (raw.length === 0) return;", "function activateEditContext(snap) {", "return;"],
     ["host:editcontext_textupdate_commit", hostCov, hostSource, "const origin = consumePendingKey();", "function activateEditContext(snap) {"],
     ["host:editcontext_compend_cancel", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, 0, \"\", eventTimestampMs(ev)));", "function activateEditContext(snap) {"],
     ["host:destroyEditContext_clear", hostCov, hostSource, "clearEditContextValue(old);", "function destroyEditContext() {"],
+    ["host:destroyEditContext_unbind", hostCov, hostSource, "c.editContext = null;", "function destroyEditContext() {"],
+    ["host:handleKeyDown_bridgeTarget_check", hostCov, hostSource, "const bridgeTarget = textBridge?.isActive() ? textBridge.preferredFocusNode(canvas) : null;", "function handleKeyDown(ev) {"],
+    ["host:focusin_redirect_textarea", hostCov, hostSource, "withInternalFocusTransfer(() => preferred.focus({ preventScroll: true }));", "function bindInputs() {"],
     ["host:handleKeyDown_clear_suppressed", hostCov, hostSource, "textBridge?.consumeSuppressedCode(ev?.code);", "function handleKeyDown(ev) {"],
     ["host:handleKeyDown_clear_pending", hostCov, hostSource, "clearPendingKey();", "function handleKeyDown(ev) {"],
     ["host:textarea_beforeinput_block", hostCov, hostSource, "if (typeof ev.preventDefault === \"function\") ev.preventDefault();", "function activateTextarea(snap) {"],

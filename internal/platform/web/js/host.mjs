@@ -633,11 +633,15 @@ function createTextBridge(deps) {
     const c = getCanvas();
     try {
       clearEditContextValue(old);
-      if (c && c.editContext === old) {
-        c.editContext = null;
-      }
     } catch {
-      // Ignore teardown errors on detached canvases.
+      // Ignore value-clear errors on detached EditContext instances.
+    }
+    if (c && c.editContext === old) {
+      try {
+        c.editContext = null;
+      } catch {
+        // Ignore teardown errors on detached canvases.
+      }
     }
   }
 
@@ -746,6 +750,7 @@ function createTextBridge(deps) {
         sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));
         return;
       }
+      if (raw.length === 0) return;
       const origin = consumePendingKey();
       clearEditContextValue(ec);
       const buf = encodeTextCommit(activeGen, origin, raw, eventTimestampMs(ev));
@@ -1518,8 +1523,13 @@ export function createHostController(env = {}) {
   function handleKeyDown(ev) {
     trackPhysicalCtrl(ev, true);
     if (!canHandleKeyboard(ev)) return;
-    const bridgeActive = Boolean(textBridge?.isActive());
-    const bridgeComposing = Boolean(textBridge?.isComposing());
+    const bridgeTarget = textBridge?.isActive() ? textBridge.preferredFocusNode(canvas) : null;
+    const bridgeActive = Boolean(
+      bridgeTarget &&
+      (!doc || doc.activeElement === bridgeTarget) &&
+      (ev?.target == null || ev.target === bridgeTarget),
+    );
+    const bridgeComposing = bridgeActive && Boolean(textBridge?.isComposing());
     const composingNow = isComposingKey(ev) || bridgeComposing;
     if (bridgeActive && composingNow) {
       textBridge.recordSuppressedCode(ev?.code);
@@ -1692,6 +1702,14 @@ export function createHostController(env = {}) {
         (ev) => {
           if (internalFocusTransfer > 0) return;
           if (typeof doc.hasFocus === "function") osWindowFocused = doc.hasFocus();
+          if (!finalized && !fatalShown && canvasVisible && osWindowFocused && ev?.target === canvas && textBridge?.isActive()) {
+            const preferred = textBridge.preferredFocusNode(canvas);
+            if (preferred && preferred !== canvas && typeof preferred.focus === "function") {
+              withInternalFocusTransfer(() => preferred.focus({ preventScroll: true }));
+              syncFocusState(preferred);
+              return;
+            }
+          }
           syncFocusState(ev?.target !== undefined ? ev.target : undefined);
         },
         { signal },

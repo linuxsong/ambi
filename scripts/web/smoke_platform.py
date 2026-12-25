@@ -818,6 +818,11 @@ def run_session_d_ime(browser, label: str, url: str, expect_backend: str, use_cd
 
     state0 = page.evaluate("() => window.__ambiHostController.getState()")
     assert state0["textBridgeBackend"] == expect_backend, f"({label}) backend={state0['textBridgeBackend']} want={expect_backend}"
+    if hide_edit_context:
+        before_hide = page.evaluate("() => window.__editContextBeforeHide")
+        after_hide = page.evaluate("() => typeof window.EditContext")
+        assert before_hide in ("function", "undefined") and after_hide == "undefined", (before_hide, after_hide)
+        print(f"[D-{label}] editContext_before_hide={before_hide} after_hide={after_hide}", flush=True)
     if expect_backend == "editcontext":
         assert page.evaluate("() => Boolean(document.querySelector('canvas').editContext)") is True
         assert page.evaluate("() => document.querySelectorAll('textarea').length") == 0

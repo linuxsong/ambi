@@ -532,10 +532,10 @@ func checkSessionAContracts(p *platweb.Platform, w platform.Window, app *smokeAp
 		return fmt.Errorf("ReadClipboard = (%q, %t), want (\"\", false)", txt, ok)
 	}
 	if w.CommitsCompositionOnBlur() {
-		return errors.New("CommitsCompositionOnBlur must be false in 1B-2")
+		return errors.New("CommitsCompositionOnBlur must be false in web-platform-smoke")
 	}
 	if w.PublishesAccessibility() {
-		return errors.New("PublishesAccessibility must be false in 1B-2")
+		return errors.New("PublishesAccessibility must be false in web-platform-smoke")
 	}
 	if err := w.HostCommand("x", nil); !errors.Is(err, platform.ErrUnsupported) {
 		return fmt.Errorf("HostCommand returned %w, want ErrUnsupported", err)

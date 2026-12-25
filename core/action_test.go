@@ -171,7 +171,7 @@ func TestAppActionRegistryAndIsolation(t *testing.T) {
 	nilApp.RegisterActions(NewAction("a", Read))
 	nilApp.On(NewAction("a", Read).Handle(func(*Cx) error { return nil }))
 	nilApp.recordAppError(errors.New("ignored"))
-	if nilApp.resolveAction("a", false) != nil {
+	if nilApp.resolveAction("a", actionSkip{}) != nil {
 		t.Fatal("nil App resolveAction must return nil")
 	}
 
@@ -190,21 +190,21 @@ func TestAppActionRegistryAndIsolation(t *testing.T) {
 	if len(app1.errLedger.entries) != 2 {
 		t.Fatalf("expected 2 diagnostics (unnamed + conflict), got %v", app1.errLedger.entries)
 	}
-	if app1.resolveAction("doc.save", false) != a1.meta {
+	if app1.resolveAction("doc.save", actionSkip{}) != a1.meta {
 		t.Fatal("app1 should keep first registered descriptor")
 	}
 	// app2 is completely isolated from app1.
 	app2.RegisterActions(a2)
-	if len(app2.errLedger.entries) != 0 || app2.resolveAction("doc.save", false) != a2.meta {
+	if len(app2.errLedger.entries) != 0 || app2.resolveAction("doc.save", actionSkip{}) != a2.meta {
 		t.Fatalf("app2 should register distinct descriptor independently: diags=%v", app2.errLedger.entries)
 	}
 	countAct := NewActionOf[int]("count.inc", Mutate)
 	app2.On(countAct.Handle(func(*Cx, int) error { return nil }))
-	if app2.resolveAction("count.inc", false) != countAct.meta {
+	if app2.resolveAction("count.inc", actionSkip{}) != countAct.meta {
 		t.Fatal("resolveAction should resolve handler-only ActionOf descriptor")
 	}
 	app2.RegisterActions(NewActionOf[int]("count.reg", Read))
-	if app2.resolveAction("count.reg", false) == nil {
+	if app2.resolveAction("count.reg", actionSkip{}) == nil {
 		t.Fatal("RegisterActions should accept *ActionOf[T] descriptor")
 	}
 
@@ -283,10 +283,10 @@ func TestAppActionAndKeyWritePhaseGuards(t *testing.T) {
 
 	// checkScopedAction nil meta is a no-op; empty meta name errors.
 	app := NewApp()
-	if err := app.checkScopedAction(nil, false, nil); err != nil {
+	if err := app.checkScopedAction(nil, actionSkip{}, nil); err != nil {
 		t.Fatalf("checkScopedAction(nil) = %v", err)
 	}
-	if err := app.checkScopedAction(unnamedActionMeta, false, nil); err == nil {
+	if err := app.checkScopedAction(unnamedActionMeta, actionSkip{}, nil); err == nil {
 		t.Fatal("checkScopedAction(unnamed) expected error")
 	}
 }
@@ -308,7 +308,7 @@ func TestAppActionConflictsWithoutRegisteredShadowing(t *testing.T) {
 		if err := app.actionHandlers["item.open"].run(nil, nil); err != nil || calls != 1 {
 			t.Fatalf("conflict overwrote original handler: err=%v calls=%d", err, calls)
 		}
-		if app.resolveAction("item.open", false) != a1.meta {
+		if app.resolveAction("item.open", actionSkip{}) != a1.meta {
 			t.Fatal("active descriptor changed after rejected handler conflict")
 		}
 	})
@@ -329,7 +329,7 @@ func TestAppActionConflictsWithoutRegisteredShadowing(t *testing.T) {
 		if _, exists := app.actionHandlers["item.delete"]; exists {
 			t.Fatal("conflicting App.On must not insert handler")
 		}
-		if app.resolveAction("item.delete", false) != a1.meta {
+		if app.resolveAction("item.delete", actionSkip{}) != a1.meta {
 			t.Fatal("active descriptor changed after rejected conflicts")
 		}
 	})
@@ -351,7 +351,7 @@ func TestAppActionConflictsWithoutRegisteredShadowing(t *testing.T) {
 		if len(app.errLedger.entries) != 2 {
 			t.Fatalf("expected 2 diagnostics (RegisterActions + SetKeyBindings; Preview zero side effect), got %v", app.errLedger.entries)
 		}
-		if app.resolveAction("item.rename", false) != a1.meta {
+		if app.resolveAction("item.rename", actionSkip{}) != a1.meta {
 			t.Fatal("active descriptor changed after rejected register/bind conflicts")
 		}
 	})

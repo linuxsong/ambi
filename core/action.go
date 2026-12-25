@@ -76,16 +76,57 @@ type actionMeta struct {
 	decode func(raw []byte, decodeArg func(raw []byte, dst any) error) (any, error)
 }
 
-var unnamedActionMeta = &actionMeta{}
+type actionSkip struct {
+	bindings bool
+	win      *Window
+}
+
+type windowAction struct {
+	meta *actionMeta
+	seq  uint64
+}
+
+var (
+	unnamedActionMeta    = &actionMeta{}
+	conflictedActionMeta = &actionMeta{}
+)
 
 func isEmptyActionCall(c ActionCall) bool {
 	return c == nil || c.actionMeta() == nil || c.actionMeta().name == ""
+}
+
+func isValidMountedAction(name string, meta *actionMeta) bool {
+	return name != "" && meta != nil && meta != conflictedActionMeta
+}
+
+func actionCallMeta(c ActionCall) *actionMeta {
+	if isEmptyActionCall(c) {
+		return nil
+	}
+	return c.actionMeta()
+}
+
+func interactHasActions(ic *interactCold) bool {
+	return ic != nil && (!isEmptyActionCall(ic.actionCall) || len(ic.actionHandlers) > 0 || len(ic.wrapActionHandlers) > 0)
+}
+
+func actionHandlersMetaEqual(a, b []ActionHandler) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].meta != b[i].meta || a[i].valid() != b[i].valid() {
+			return false
+		}
+	}
+	return true
 }
 
 type actionRegistry struct {
 	active     map[string]*actionMeta
 	registered map[string]*actionMeta
 	bindings   map[string]*actionMeta
+	nextSeq    uint64
 }
 
 func (a *App) ensureActions() *actionRegistry {
@@ -95,7 +136,7 @@ func (a *App) ensureActions() *actionRegistry {
 	return a.actions
 }
 
-func (a *App) resolveAction(name string, skipBindings bool) *actionMeta {
+func (a *App) resolveAction(name string, skip actionSkip) *actionMeta {
 	if a == nil {
 		return nil
 	}
@@ -107,16 +148,43 @@ func (a *App) resolveAction(name string, skipBindings bool) *actionMeta {
 	if h, ok := a.actionHandlers[name]; ok && h.meta != nil {
 		return h.meta
 	}
-	if !skipBindings && a.actions != nil {
+	if !skip.bindings && a.actions != nil {
 		if m := a.actions.bindings[name]; m != nil {
 			return m
 		}
 	}
-	return nil
+	var best windowAction
+	for _, w := range a.windows {
+		if w == nil || w == skip.win || w.closed || len(w.mountedActions) == 0 {
+			continue
+		}
+		wa, ok := w.mountedActions[name]
+		if !ok || !isValidMountedAction(name, wa.meta) {
+			continue
+		}
+		if best.meta == nil || wa.seq < best.seq {
+			best = wa
+		}
+	}
+	return best.meta
+}
+
+func (a *App) lookupAction(name string) *actionMeta {
+	if a == nil {
+		return nil
+	}
+	return a.resolveAction(name, actionSkip{})
+}
+
+func (a *App) unchangedSourceAction(skip actionSkip, meta *actionMeta) bool {
+	if a == nil || meta == nil || !skip.bindings || a.actions == nil {
+		return false
+	}
+	return a.actions.bindings[meta.name] == meta && a.lookupAction(meta.name) == meta
 }
 
 func (a *App) recomputeAction(name string) {
-	m := a.resolveAction(name, false)
+	m := a.resolveAction(name, actionSkip{})
 	if m == nil {
 		if a.actions != nil {
 			delete(a.actions.active, name)
@@ -169,7 +237,7 @@ func (a *App) syncBindingsActions(metas map[string]*actionMeta, replace bool) {
 	}
 }
 
-func (a *App) checkScopedAction(meta *actionMeta, skipBindings bool, seen map[string]*actionMeta) error {
+func (a *App) checkScopedAction(meta *actionMeta, skip actionSkip, seen map[string]*actionMeta) error {
 	if meta == nil {
 		return nil
 	}
@@ -181,13 +249,160 @@ func (a *App) checkScopedAction(meta *actionMeta, skipBindings bool, seen map[st
 			return fmt.Errorf("core: conflicting definitions for action %q", meta.name)
 		}
 	}
-	if existing := a.resolveAction(meta.name, skipBindings); existing != nil && existing != meta {
+	if existing := a.resolveAction(meta.name, skip); existing != nil && existing != meta && !a.unchangedSourceAction(skip, meta) {
 		return fmt.Errorf("core: conflicting definitions for action %q", meta.name)
 	}
 	if seen != nil {
 		seen[meta.name] = meta
 	}
 	return nil
+}
+
+func recordMountedActionMeta(meta *actionMeta, mounted *map[string]*actionMeta, errs *[]error) {
+	if meta == nil || meta.name == "" {
+		return
+	}
+	if *mounted == nil {
+		*mounted = make(map[string]*actionMeta)
+	}
+	prev, ok := (*mounted)[meta.name]
+	if !ok {
+		(*mounted)[meta.name] = meta
+		return
+	}
+	if prev == meta || prev == conflictedActionMeta {
+		return
+	}
+	(*mounted)[meta.name] = conflictedActionMeta
+	*errs = append(*errs, fmt.Errorf("core: conflicting definitions for action %q", meta.name))
+}
+
+func walkMountedActions(n *RenderNode, mounted *map[string]*actionMeta, errs *[]error) {
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 {
+		return
+	}
+	if n.cold != nil && n.cold.interact != nil {
+		ic := n.cold.interact
+		if !isEmptyActionCall(ic.actionCall) {
+			recordMountedActionMeta(ic.actionCall.actionMeta(), mounted, errs)
+		}
+		for _, h := range ic.actionHandlers {
+			if h.valid() {
+				recordMountedActionMeta(h.meta, mounted, errs)
+			}
+		}
+		for _, h := range ic.wrapActionHandlers {
+			if h.valid() {
+				recordMountedActionMeta(h.meta, mounted, errs)
+			}
+		}
+	}
+	for _, ch := range n.children {
+		walkMountedActions(ch, mounted, errs)
+	}
+}
+
+func collectWindowMountedActions(root *RenderNode) (map[string]*actionMeta, []error) {
+	var mounted map[string]*actionMeta
+	var errs []error
+	walkMountedActions(root, &mounted, &errs)
+	return mounted, errs
+}
+
+func sameWindowActions(old map[string]windowAction, mounted map[string]*actionMeta) bool {
+	validCount := 0
+	for name, meta := range mounted {
+		if !isValidMountedAction(name, meta) {
+			continue
+		}
+		validCount++
+		wa, ok := old[name]
+		if !ok || wa.meta != meta {
+			return false
+		}
+	}
+	return validCount == len(old)
+}
+
+func (a *App) syncWindowActions(win *Window, mounted map[string]*actionMeta) []error {
+	if a == nil || !a.isAlive() || win == nil || win.closed {
+		return nil
+	}
+	old := win.mountedActions
+	if sameWindowActions(old, mounted) {
+		return nil
+	}
+	var next map[string]windowAction
+	var errs []error
+	for name, meta := range mounted {
+		if !isValidMountedAction(name, meta) {
+			continue
+		}
+		if prev, ok := old[name]; ok && prev.meta == meta {
+			if next == nil {
+				next = make(map[string]windowAction)
+			}
+			next[name] = prev
+			continue
+		}
+		if err := a.checkScopedAction(meta, actionSkip{win: win}, nil); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		r := a.ensureActions()
+		r.nextSeq++
+		if next == nil {
+			next = make(map[string]windowAction)
+		}
+		next[name] = windowAction{meta: meta, seq: r.nextSeq}
+	}
+	win.mountedActions = next
+	for name := range old {
+		if _, ok := next[name]; !ok {
+			a.recomputeAction(name)
+		}
+	}
+	for name, wa := range next {
+		if prev, ok := old[name]; !ok || prev.meta != wa.meta {
+			a.recomputeAction(name)
+		}
+	}
+	return errs
+}
+
+func (a *App) removeWindowActions(win *Window) {
+	if win == nil {
+		return
+	}
+	old := win.mountedActions
+	win.mountedActions = nil
+	if a == nil || !a.isAlive() || len(old) == 0 {
+		return
+	}
+	for name := range old {
+		a.recomputeAction(name)
+	}
+}
+
+func (w *Window) syncMountedActions(root *RenderNode) {
+	if w == nil || w.closed || w.app == nil || !w.app.isAlive() || w.pipeline == nil || w.pipeline.tree == nil || !w.pipeline.tree.actionsDirty {
+		return
+	}
+	w.pipeline.tree.actionsDirty = false
+	mounted, sameWinErrs := collectWindowMountedActions(root)
+	crossErrs := w.app.syncWindowActions(w, mounted)
+	for _, err := range sameWinErrs {
+		if w.closed || !w.app.isAlive() {
+			return
+		}
+		w.reportWindowError(err)
+	}
+	for _, err := range crossErrs {
+		if w.closed || !w.app.isAlive() {
+			return
+		}
+		w.reportWindowError(err)
+	}
 }
 
 // RegisterActions registers application-scoped action descriptors so they are
@@ -197,6 +412,10 @@ func (a *App) RegisterActions(actions ...ActionDescriptor) {
 		return
 	}
 	checkWriteAllowed(a, "App.RegisterActions")
+	if !a.isAlive() {
+		return
+	}
+	var errs []error
 	for _, act := range actions {
 		if act == nil {
 			continue
@@ -205,8 +424,8 @@ func (a *App) RegisterActions(actions ...ActionDescriptor) {
 		if meta == nil {
 			continue
 		}
-		if err := a.checkScopedAction(meta, false, nil); err != nil {
-			a.recordAppError(err)
+		if err := a.checkScopedAction(meta, actionSkip{}, nil); err != nil {
+			errs = append(errs, err)
 			continue
 		}
 		r := a.ensureActions()
@@ -215,6 +434,12 @@ func (a *App) RegisterActions(actions ...ActionDescriptor) {
 		}
 		r.registered[meta.name] = meta
 		a.recomputeAction(meta.name)
+	}
+	for _, err := range errs {
+		if !a.isAlive() {
+			break
+		}
+		a.recordAppError(err)
 	}
 }
 
@@ -230,7 +455,7 @@ func (a *App) On(h ActionHandler) {
 		a.recordAppError(h.validateError())
 		return
 	}
-	if err := a.checkScopedAction(h.meta, false, nil); err != nil {
+	if err := a.checkScopedAction(h.meta, actionSkip{}, nil); err != nil {
 		a.recordAppError(err)
 		return
 	}

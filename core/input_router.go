@@ -679,7 +679,7 @@ func hasClickOrActiveTarget(n *RenderNode) bool {
 	}
 	if n.cold != nil && n.cold.interact != nil {
 		ic := n.cold.interact
-		if ic.onClick != nil || ic.onDoubleClick != nil || ic.onDrag != nil {
+		if ic.onClick != nil || ic.onDoubleClick != nil || ic.onDrag != nil || !isEmptyActionCall(ic.actionCall) {
 			return true
 		}
 	}
@@ -830,11 +830,12 @@ func validButtonForPhase(phase PointerPhase, btn *PointerButton) bool {
 func (w *Window) dispatchPointerSync(ev PointerEvent) (deferred bool) {
 	r := &w.input
 	if ev.Phase == PointerDown || ev.Phase == PointerUp {
-		if !w.prepareDiscreteInput(ev) {
+		in := pendingInput{kind: inputKindPointer, pointer: ev}
+		if !w.prepareDiscreteInput(in) {
 			return false
 		}
 		if w.pipeline.lifecycle.hasPostEvents() {
-			r.pushFrontPendingInput(ev)
+			r.pushFrontPendingInput(in)
 			return true
 		}
 	}
@@ -1417,7 +1418,7 @@ func (r *inputRouter) dispatchPendingContextMenuOnUp(sec contextMenuPending, ev 
 	}
 	var upBuf [nodeChainStackCap]NodeID
 	upChain := r.fillNodeChain(upBuf[:0], upHit)
-	return r.dispatchContextMenu(upChain, sec.anchorID, anchorNode, ev.Modifiers, ev.Position)
+	return r.dispatchContextMenu(upChain, sec.anchorID, anchorNode, ContextMenuPointer, ev.Modifiers, ev.Position)
 }
 
 func (r *inputRouter) handleCapturedUp(sessIdx, btnIdx int, mask PointerButtons, ev PointerEvent) {
@@ -1503,14 +1504,7 @@ func (r *inputRouter) dispatchClickAndDoubleClick(press buttonPress, ev PointerE
 		at:          r.eventNow(),
 		count:       press.clicks,
 	}
-	if targetNode.cold != nil && targetNode.cold.interact != nil && targetNode.cold.interact.onClick != nil {
-		fn := targetNode.cold.interact.onClick
-		cx, depth := r.pushEventCx(t, targetNode, r.eventNow())
-		func() {
-			defer r.popEventCx(depth)
-			fn(cx)
-		}()
-	}
+	r.activateNode(t, targetNode)
 	if press.clicks != 2 || r.dispatchRevoked() {
 		return
 	}

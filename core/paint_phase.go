@@ -210,6 +210,10 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.win.input.retireOnCommit(root)
 		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
 		p.win.settleFocusOnCommit(root)
+		if root == nil && len(p.win.mountedActions) > 0 {
+			p.tree.actionsDirty = true
+		}
+		p.win.syncMountedActions(root)
 	}
 	if root != nil && p.counters.Layouts != layoutsBefore {
 		commitPrevBounds(root)

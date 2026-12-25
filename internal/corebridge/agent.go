@@ -176,6 +176,12 @@ type AgentExecResult struct {
 	Err      *AgentError
 }
 
+// AgentActionCatalog exposes read-only active action catalog queries on the UI thread.
+type AgentActionCatalog interface {
+	AgentActionsUpTo(maxCap uint8) []AgentActionInfo
+	AgentLookupAction(name string) (AgentActionInfo, bool)
+}
+
 // AgentRuntime is the optional AppHandle interface implemented by ambi/core to
 // serve internal/agentserver without introducing import cycles.
 type AgentRuntime interface {
@@ -183,8 +189,7 @@ type AgentRuntime interface {
 	AgentCapabilities() (maxCap, hiddenMaxCap uint8)
 	AgentWindows() []AgentWindowInfo
 	AgentWindow(id string) AgentWindow
-	AgentActionsUpTo(maxCap uint8) []AgentActionInfo
-	AgentLookupAction(name string) (AgentActionInfo, bool)
+	AgentActionCatalog
 	AgentAppModalBlocker() (blockerID string, blocked bool)
 	AgentInvokeApp(action string, rawArg []byte, decodeArg func([]byte, any) error) AgentExecResult
 }

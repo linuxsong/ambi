@@ -425,6 +425,7 @@ type treeStore struct {
 	fullDirtySeq       uint64
 	windowDir          LayoutDirection
 	allowDuplicateIDs  bool
+	actionsDirty       bool
 	leafMeasureHook    func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
 	beforePaintNode    func(*scene.Scene, *RenderNode)
 }
@@ -440,6 +441,7 @@ func newTreeStore(app *App) *treeStore {
 		themeDep:       &sourceCore{ownerApp: app},
 		layoutDirDep:   &sourceCore{ownerApp: app},
 		defaultEnvDeps: make(map[uint32]*sourceCore),
+		actionsDirty:   true,
 	}
 	t.rootSub = &nodeSubscriber{
 		tree:   t,
@@ -762,6 +764,9 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		clear(c.eachMap)
 		c.eachMap = nil
 		c.boundary = nil
+		if interactHasActions(c.interact) {
+			t.actionsDirty = true
+		}
 		c.interact = nil
 	}
 	n.children = nil

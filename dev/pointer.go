@@ -138,7 +138,8 @@ func (h *Headless) SendPointer(ev core.PointerEvent) {
 }
 
 // ClickAt moves the primary mouse pointer to pt, clicks the primary button, and
-// runs a frame.
+// calls Settle without advancing the manual clock. Calling ClickAt from a
+// non-settleable context panics; use SendPointer there instead.
 func (h *Headless) ClickAt(pt core.Point) {
 	if h.isNil() {
 		return
@@ -146,12 +147,13 @@ func (h *Headless) ClickAt(pt core.Point) {
 	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
 	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: pt})
 	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: pt})
-	h.Frame()
+	h.Settle()
 }
 
 // Click clicks the center of the visible rectangle of the node identified by id
-// and runs a frame. It returns an error without running a frame if the target
-// is missing or not visible.
+// and calls Settle without advancing the manual clock. It returns an error
+// without settling if the target is missing or not visible. Calling Click from
+// a non-settleable context panics; use SendPointer there instead.
 func (h *Headless) Click(id string) error {
 	if h.isNil() {
 		return errNilHeadless
@@ -169,8 +171,9 @@ func (h *Headless) Click(id string) error {
 }
 
 // ClickPath clicks the center of the visible rectangle of the node at canonical
-// path and runs a frame. It returns an error without running a frame if the
-// target is missing or not visible.
+// path and calls Settle without advancing the manual clock. It returns an error
+// without settling if the target is missing or not visible. Calling ClickPath
+// from a non-settleable context panics; use SendPointer there instead.
 func (h *Headless) ClickPath(path string) error {
 	if h.isNil() {
 		return errNilHeadless
@@ -188,7 +191,9 @@ func (h *Headless) ClickPath(path string) error {
 }
 
 // RightClickAt moves the primary mouse pointer to pt, clicks the secondary
-// button, and runs a frame.
+// button, and calls Settle without advancing the manual clock. Calling
+// RightClickAt from a non-settleable context panics; use SendPointer there
+// instead.
 func (h *Headless) RightClickAt(pt core.Point) {
 	if h.isNil() {
 		return
@@ -196,12 +201,14 @@ func (h *Headless) RightClickAt(pt core.Point) {
 	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
 	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonSecondary, Position: pt})
 	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonSecondary, Position: pt})
-	h.Frame()
+	h.Settle()
 }
 
 // RightClick right-clicks the center of the visible rectangle of the node
-// identified by id and runs a frame. It returns an error without running a
-// frame if the target is missing or not visible.
+// identified by id and calls Settle without advancing the manual clock. It
+// returns an error without settling if the target is missing or not visible.
+// Calling RightClick from a non-settleable context panics; use SendPointer
+// there instead.
 func (h *Headless) RightClick(id string) error {
 	if h.isNil() {
 		return errNilHeadless
@@ -219,8 +226,10 @@ func (h *Headless) RightClick(id string) error {
 }
 
 // RightClickPath right-clicks the center of the visible rectangle of the node
-// at canonical path and runs a frame. It returns an error without running a
-// frame if the target is missing or not visible.
+// at canonical path and calls Settle without advancing the manual clock. It
+// returns an error without settling if the target is missing or not visible.
+// Calling RightClickPath from a non-settleable context panics; use SendPointer
+// there instead.
 func (h *Headless) RightClickPath(path string) error {
 	if h.isNil() {
 		return errNilHeadless
@@ -239,7 +248,8 @@ func (h *Headless) RightClickPath(path string) error {
 
 // Drag moves the primary mouse pointer from from to to while holding the
 // primary button across steps interpolated moves (values <= 0 clamp to 1),
-// releases at to, and runs a frame.
+// releases at to, and calls Settle without advancing the manual clock. Calling
+// Drag from a non-settleable context panics; use SendPointer there instead.
 func (h *Headless) Drag(from, to core.Point, steps int) {
 	if h.isNil() {
 		return
@@ -261,12 +271,14 @@ func (h *Headless) Drag(from, to core.Point, steps int) {
 		h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
 	}
 	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: to})
-	h.Frame()
+	h.Settle()
 }
 
 // DoubleClick double-clicks the center of the visible rectangle of the node
-// identified by id and runs a frame. It returns an error without running a
-// frame if the target is missing or not visible.
+// identified by id and calls Settle without advancing the manual clock. It
+// returns an error without settling if the target is missing or not visible.
+// Calling DoubleClick from a non-settleable context panics; use SendPointer
+// there instead.
 func (h *Headless) DoubleClick(id string) error {
 	if h.isNil() {
 		return errNilHeadless
@@ -284,13 +296,15 @@ func (h *Headless) DoubleClick(id string) error {
 	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: pt})
 	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: pt})
 	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: pt})
-	h.Frame()
+	h.Settle()
 	return nil
 }
 
 // Hover moves the primary mouse pointer to the center of the visible rectangle
-// of the node identified by id and runs a frame. It returns an error without
-// running a frame if the target is missing or not visible.
+// of the node identified by id and calls Settle without advancing the manual
+// clock. It returns an error without settling if the target is missing or not
+// visible. Calling Hover from a non-settleable context panics; use SendPointer
+// there instead.
 func (h *Headless) Hover(id string) error {
 	if h.isNil() {
 		return errNilHeadless
@@ -304,13 +318,15 @@ func (h *Headless) Hover(id string) error {
 		return err
 	}
 	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
-	h.Frame()
+	h.Settle()
 	return nil
 }
 
 // HoverPath moves the primary mouse pointer to the center of the visible
-// rectangle of the node at canonical path and runs a frame. It returns an error
-// without running a frame if the target is missing or not visible.
+// rectangle of the node at canonical path and calls Settle without advancing
+// the manual clock. It returns an error without settling if the target is
+// missing or not visible. Calling HoverPath from a non-settleable context
+// panics; use SendPointer there instead.
 func (h *Headless) HoverPath(path string) error {
 	if h.isNil() {
 		return errNilHeadless
@@ -324,17 +340,19 @@ func (h *Headless) HoverPath(path string) error {
 		return err
 	}
 	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
-	h.Frame()
+	h.Settle()
 	return nil
 }
 
-// LeaveWindow sends a mouse PointerLeave event for the window and runs a frame.
+// LeaveWindow sends a mouse PointerLeave event for the window and calls Settle
+// without advancing the manual clock. Calling LeaveWindow from a non-settleable
+// context panics; use SendPointer there instead.
 func (h *Headless) LeaveWindow() {
 	if h.isNil() {
 		return
 	}
 	h.SendPointer(core.PointerEvent{Phase: core.PointerLeave, Type: core.PointerMouse, PointerID: core.MousePointerID})
-	h.Frame()
+	h.Settle()
 }
 
 // SetWindowActive updates the window active state without running a frame.

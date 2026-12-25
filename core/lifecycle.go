@@ -393,6 +393,10 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.win.input.retireOnCommit(root)
 		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
 		p.win.settleFocusOnCommit(root)
+		if root == nil && len(p.win.mountedActions) > 0 {
+			p.tree.actionsDirty = true
+		}
+		p.win.syncMountedActions(root)
 	}
 	p.commitAndDrain(root, baseCx, p.counters.Layouts != layoutsBefore)
 }

@@ -150,22 +150,23 @@ func TestResTrackerAcquireBlockingAndCancel(t *testing.T) {
 	// Live ctx cancelled while blocked inside cond.Wait() exercises context.AfterFunc wakeup.
 	waitCtx, waitCancel := context.WithCancel(context.Background())
 	entered := make(chan struct{})
+	var enteredOnce sync.Once
+	tr.onWaitEntered = func() { enteredOnce.Do(func() { close(entered) }) }
 	cancelErrCh := make(chan error, 1)
 	go func() {
-		close(entered)
 		l, err := tr.acquireBlocking(waitCtx, ResLocalWindowsVM, true)
 		if l != nil {
 			l.release()
 		}
 		cancelErrCh <- err
 	}()
-	<-entered
 	select {
-	case err := <-cancelErrCh:
-		t.Fatalf("blocked acquireBlocking returned early before cancel: %v", err)
-	case <-time.After(30 * time.Millisecond):
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting to enter cond.Wait")
 	}
 	waitCancel()
+	tr.onWaitEntered = nil
 	select {
 	case err := <-cancelErrCh:
 		if !errors.Is(err, context.Canceled) {
@@ -180,6 +181,9 @@ func TestResTrackerAcquireBlockingAndCancel(t *testing.T) {
 	if heldRem == nil {
 		t.Fatal("expected initial remote lease")
 	}
+	remEntered := make(chan struct{})
+	var remEnteredOnce sync.Once
+	tr.onWaitEntered = func() { remEnteredOnce.Do(func() { close(remEntered) }) }
 	remCh := make(chan *resLease, 1)
 	go func() {
 		l, err := tr.acquireBlocking(context.Background(), ResRemoteLinux, false)
@@ -189,10 +193,11 @@ func TestResTrackerAcquireBlockingAndCancel(t *testing.T) {
 		remCh <- l
 	}()
 	select {
-	case <-remCh:
-		t.Fatal("second remote lease acquired while first remote lease held")
-	case <-time.After(20 * time.Millisecond):
+	case <-remEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for remote acquireBlocking to enter cond.Wait")
 	}
+	tr.onWaitEntered = nil
 	heldRem.release()
 	select {
 	case l := <-remCh:
@@ -420,11 +425,10 @@ func TestDAGRemoteFallbackLeaseSwapAndZeroCounts(t *testing.T) {
 
 func gitRev(t *testing.T, dir, ref string) string {
 	t.Helper()
-	var buf bytes.Buffer
 	r := &Runner{}
 	s, err := r.gitOutput(dir, "rev-parse", ref)
 	if err != nil {
-		t.Fatalf("git rev-parse %s: %v (%s)", ref, err, buf.String())
+		t.Fatalf("git rev-parse %s: %v", ref, err)
 	}
 	return s
 }
@@ -589,9 +593,42 @@ func TestDAGDuplicateStepsAndMultiGUISerialized(t *testing.T) {
 	r.hostMemBytes = func() uint64 { return 32 << 30 }
 	r.ProbeHost = func(Host) (bool, string) { return true, "" }
 
+	// Verify rule 4 DAG edges explicitly before executing.
+	envGraph := stepRunEnv{
+		tier:      TierStage,
+		workDir:   repo,
+		hasBase:   true,
+		mergeBase: gitRev(t, repo, "base"),
+		changed:   []string{"internal/platform/x11/win_linux.go"},
+		hostMem:   32 << 30,
+	}
+	graph, err := r.buildDAGGraph([]string{"fuzz", "fuzz", "gui-if-touched", "gui"}, envGraph, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fuzz0ID, fuzz1ID = -1, -1
+	for i := range graph.nodes {
+		if graph.nodes[i].kind == nodeStep && graph.nodes[i].stepIdx == 0 {
+			fuzz0ID = graph.nodes[i].id
+		}
+		if graph.nodes[i].kind == nodeStep && graph.nodes[i].stepIdx == 1 {
+			fuzz1ID = graph.nodes[i].id
+		}
+	}
+	if !slices.Contains(graph.nodes[fuzz0ID].succ, fuzz1ID) {
+		t.Fatalf("missing rule 4 edge fuzz[0]->fuzz[1]")
+	}
+	join2 := graph.guiStates[2].joinNodeID
+	gate3 := graph.guiStates[3].gateNodeID
+	if !slices.Contains(graph.nodes[join2].succ, gate3) {
+		t.Fatalf("missing rule 4 edge gui-if-touched.join->gui.gate")
+	}
+
 	var fuzzActive, maxFuzz, linuxCount atomic.Int32
 	var firstLinuxDone, windowsRan, windowsSawOverlap atomic.Bool
-	var linuxActive atomic.Bool
+	var firstLinuxActive atomic.Bool
+	var mu sync.Mutex
+	var events []string
 	r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
 		switch {
 		case slices.Contains(argv, "./ui") && slices.Contains(argv, "-v"):
@@ -599,17 +636,30 @@ func TestDAGDuplicateStepsAndMultiGUISerialized(t *testing.T) {
 			updateAtomicMax(&maxFuzz, cur)
 			fuzzActive.Add(-1)
 		case filepath.Base(argv[0]) == "container-test.sh":
-			linuxActive.Store(true)
 			n := linuxCount.Add(1)
-			linuxActive.Store(false)
 			if n == 1 {
+				firstLinuxActive.Store(true)
+				mu.Lock()
+				events = append(events, "+gui-if-touched:linux")
+				mu.Unlock()
+				firstLinuxActive.Store(false)
 				firstLinuxDone.Store(true)
+				mu.Lock()
+				events = append(events, "-gui-if-touched:linux")
+				mu.Unlock()
+			} else {
+				mu.Lock()
+				events = append(events, "gui:linux")
+				mu.Unlock()
 			}
 		case filepath.Base(argv[0]) == "vm-test.sh":
 			windowsRan.Store(true)
-			if linuxActive.Load() || !firstLinuxDone.Load() {
+			if firstLinuxActive.Load() || !firstLinuxDone.Load() {
 				windowsSawOverlap.Store(true)
 			}
+			mu.Lock()
+			events = append(events, "gui:windows")
+			mu.Unlock()
 		}
 		return 0
 	}
@@ -620,8 +670,8 @@ func TestDAGDuplicateStepsAndMultiGUISerialized(t *testing.T) {
 		t.Fatalf("expected duplicate fuzz serialized: maxFuzz=%d", maxFuzz.Load())
 	}
 	if !windowsRan.Load() || linuxCount.Load() != 2 || windowsSawOverlap.Load() {
-		t.Fatalf("rule 4 multi-gui serialization failed: linuxCount=%d windowsRan=%v overlap=%v",
-			linuxCount.Load(), windowsRan.Load(), windowsSawOverlap.Load())
+		t.Fatalf("rule 4 multi-gui serialization failed: linuxCount=%d windowsRan=%v overlap=%v events=%v",
+			linuxCount.Load(), windowsRan.Load(), windowsSawOverlap.Load(), events)
 	}
 }
 
@@ -704,11 +754,27 @@ func TestDAGPrestartInfraFailWaitsUntilGUIGate(t *testing.T) {
 	r, out := env.newRunner("AMBI_TEST_STEPS=notify gui-if-touched", "AMBI_TEST_MAX_PARALLEL=3")
 	r.ProbeHost = func(Host) (bool, string) { return true, "" }
 
+	sshFailed := filepath.Join(t.TempDir(), "ssh.failed")
+	origSSH := r.remoteHooks.sshBin
+	wrap := filepath.Join(t.TempDir(), "ssh-fail-marker.sh")
+	script := fmt.Sprintf("#!/usr/bin/env bash\n%s \"$@\"\nrc=$?\nif [ \"$rc\" -ne 0 ]; then : > %s; fi\nexit \"$rc\"\n", shellQuote(origSSH), shellQuote(sshFailed))
+	if err := os.WriteFile(wrap, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.remoteHooks.sshBin = wrap
+
 	var notifyDone atomic.Bool
 	var fallbackBeforeNotify atomic.Bool
 	r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
 		if filepath.Base(argv[0]) == "verify-notify.sh" {
-			time.Sleep(80 * time.Millisecond)
+			// Wait deterministically for the prestarted remote ssh probe to fail under ssh_down.
+			deadline := time.Now().Add(10 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(sshFailed); err == nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
 			notifyDone.Store(true)
 			return 0
 		}
@@ -879,14 +945,18 @@ func TestDAGGUITargetFailureKeepGoing0WaitsSiblings(t *testing.T) {
 	r, out, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=gui notify", "AMBI_TEST_KEEP_GOING=0", "AMBI_TEST_MAX_PARALLEL=3")
 	r.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
 
+	windowsFailed := make(chan struct{})
+	releaseDarwin := make(chan struct{})
 	var darwinCompleted, notifyCalled atomic.Bool
 	r.ExecStep = func(_ string, _ []string, w io.Writer, argv []string) int {
 		if filepath.Base(argv[0]) == "vm-test.sh" {
 			fmt.Fprintln(w, "windows boom")
+			close(windowsFailed)
 			return 1
 		}
 		if argv[0] == "echo" {
-			time.Sleep(40 * time.Millisecond)
+			<-windowsFailed
+			<-releaseDarwin
 			darwinCompleted.Store(true)
 			fmt.Fprintln(w, "darwin finished")
 			return 0
@@ -897,7 +967,20 @@ func TestDAGGUITargetFailureKeepGoing0WaitsSiblings(t *testing.T) {
 		}
 		return 0
 	}
-	if rc := r.RunTier("stage"); rc != 1 {
+	done := make(chan int, 1)
+	go func() { done <- r.RunTier("stage") }()
+	select {
+	case <-windowsFailed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("windows target did not fail")
+	}
+	if notifyCalled.Load() {
+		close(releaseDarwin)
+		<-done
+		t.Fatal("notify started before guiJoin completed")
+	}
+	close(releaseDarwin)
+	if rc := <-done; rc != 1 {
 		t.Fatalf("rc=%d, want 1\n%s", rc, out.String())
 	}
 	if !darwinCompleted.Load() {
@@ -935,8 +1018,8 @@ func TestDAGPrestartAbortNilSafe(t *testing.T) {
 		t.Fatalf("rc=%d, want 1", rc)
 	}
 	envData, err := os.ReadFile(filepath.Join(latestLogDir(t, env.stateDir), "env.txt"))
-	if err != nil || !strings.Contains(string(envData), "remote_linux_class=cancelled") {
-		t.Fatalf("expected env.txt remote abort report: err=%v\n%s", err, envData)
+	if err != nil || !strings.Contains(string(envData), "# remote-linux (gui-if-touched)") || !strings.Contains(string(envData), "remote_linux_class=cancelled") {
+		t.Fatalf("expected env.txt remote abort report with step label: err=%v\n%s", err, envData)
 	}
 }
 
@@ -1102,6 +1185,17 @@ func TestDAGDailySparseNotRunAndBenchFailure(t *testing.T) {
 	scOK := &stepContext{ctx: sCtxOK, session: "ok-snap", tier: TierDaily, workDir: rKeepOK.RepoDir, logDir: t.TempDir(), cleanups: &cleanupStack{}}
 	if rcOK, _, abOK := rKeepOK.runStepWithLogMode(context.Background(), sCtxOK, time.Minute, "fuzz-explore", scOK, scOK.logDir, scOK.cleanups, outputBuffered, &lockedWriter{w: outKeepOK}); rcOK != 0 || abOK {
 		t.Fatalf("rc=0 concurrent abort = (rc=%d, aborted=%v), want (0, false)", rcOK, abOK)
+	}
+	var outAtt bytes.Buffer
+	sCtxAtt, cancelAtt := context.WithCancel(context.Background())
+	rKeepOK.ExecStep = func(_ string, _ []string, w io.Writer, _ []string) int {
+		fmt.Fprintln(w, "ATTENTION_REPLAY")
+		cancelAtt()
+		return 2
+	}
+	scAtt := &stepContext{ctx: sCtxAtt, session: "att-snap", tier: TierDaily, workDir: rKeepOK.RepoDir, logDir: t.TempDir(), cleanups: &cleanupStack{}}
+	if rcAtt, _, abAtt := rKeepOK.runStepWithLogMode(context.Background(), sCtxAtt, time.Minute, "fuzz-explore", scAtt, scAtt.logDir, scAtt.cleanups, outputBuffered, &lockedWriter{w: &outAtt}); rcAtt != 2 || abAtt || !strings.Contains(outAtt.String(), "ATTENTION_REPLAY") {
+		t.Fatalf("rc=2 concurrent abort = (rc=%d, aborted=%v, out=%q), want (2, false, with replay)", rcAtt, abAtt, outAtt.String())
 	}
 	sCtxTO, cancelTO := context.WithCancel(context.Background())
 	rKeepOK.ExecStep = func(_ string, _ []string, _ io.Writer, _ []string) int {
@@ -1460,13 +1554,20 @@ func TestDAGSignalHoldsSharedLockUntilRemoteStops(t *testing.T) {
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh and flock")
 	}
+	// Run "notify gui-if-touched" so prestarted remote registers its cleanup BELOW LOCK_SH.
 	env := newFakeRemoteEnv(t)
 	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
 	if err := os.WriteFile(env.behavior, []byte("hold_until_stopped"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	lockPath := filepath.Join(env.stateDir, "sig.lock")
-	r, _ := env.newRunner("AMBI_TEST_STEPS=gui-if-touched", "AMBI_TEST_LOCK_FILE="+lockPath, "AMBI_TEST_LOCK_WAIT=0")
+	r, _ := env.newRunner(
+		"AMBI_TEST_STEPS=notify gui-if-touched",
+		"AMBI_TEST_LOCK_FILE="+lockPath,
+		"AMBI_TEST_LOCK_WAIT=0",
+		"AMBI_TEST_GUI_DARWIN=echo darwin",
+		"AMBI_TEST_GUI_WINDOWS=",
+	)
 	r.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
 
 	stopEntered := filepath.Join(t.TempDir(), "stop.entered")
@@ -1490,6 +1591,23 @@ exec %s "$@"
 	}
 	r.remoteHooks.sshBin = wrap
 
+	localTargetEntered := make(chan struct{})
+	releaseLocalTarget := make(chan struct{})
+	r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+		if filepath.Base(argv[0]) == "verify-notify.sh" {
+			if !waitForStartedUnit(t, env.startedLog, 15*time.Second) {
+				t.Error("prestart remote unit did not launch during notify")
+			}
+			return 0
+		}
+		if argv[0] == "echo" {
+			close(localTargetEntered)
+			<-releaseLocalTarget
+			return 0
+		}
+		return 0
+	}
+
 	var cleanups cleanupStack
 	rootCtx, cancelRoot := context.WithCancel(context.Background())
 	runEnv := stepRunEnv{
@@ -1497,11 +1615,11 @@ exec %s "$@"
 		workDir:  env.repo,
 		logDir:   t.TempDir(),
 		hasBase:  true,
-		changed:  []string{"internal/platform/x11/win_linux.go"},
+		changed:  []string{"internal/platform/x11/win_linux.go", "internal/platform/darwin/win_darwin.go"},
 		cleanups: &cleanups,
 		hostMem:  32 << 30,
 	}
-	sched, err := r.newDAGScheduler(rootCtx, time.Minute, []string{"gui-if-touched"}, runEnv, true, 3)
+	sched, err := r.newDAGScheduler(rootCtx, time.Minute, []string{"notify", "gui-if-touched"}, runEnv, true, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1510,10 +1628,14 @@ exec %s "$@"
 		defer close(dagDone)
 		sched.run()
 	}()
-	if !waitForStartedUnit(t, env.startedLog, 15*time.Second) {
+	// Local target running proves guiGate already acquired LOCK_SH above prestart remote cleanup.
+	select {
+	case <-localTargetEntered:
+	case <-time.After(15 * time.Second):
 		cancelRoot()
+		close(releaseLocalTarget)
 		<-dagDone
-		t.Fatal("remote unit did not launch")
+		t.Fatal("local gui target never entered after prestart")
 	}
 
 	drainDone := make(chan struct{})
@@ -1523,6 +1645,7 @@ exec %s "$@"
 		cleanups.runAll()
 		close(drainDone)
 	}()
+	close(releaseLocalTarget)
 
 	deadline := time.Now().Add(10 * time.Second)
 	entered := false
@@ -1540,23 +1663,194 @@ exec %s "$@"
 		t.Fatal("remote stop never entered during signal drain")
 	}
 
-	// LOCK_EX must remain blocked while remote stopAndWait is still running.
+	// LOCK_EX must remain blocked while prestarted remote stopAndWait is still running.
 	if ex, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "probe"}, 0, io.Discard); err == nil {
 		ex.Release()
 		_ = os.WriteFile(allowStop, []byte("1"), 0o644)
 		<-drainDone
 		<-dagDone
-		t.Fatal("LOCK_SH was released before remote stopAndWait completed")
+		t.Fatal("LOCK_SH was released before prestarted remote stopAndWait completed")
 	}
 
 	_ = os.WriteFile(allowStop, []byte("1"), 0o644)
 	<-drainDone
 	<-dagDone
 
-	// Once drain finishes, LOCK_EX must succeed immediately.
 	ex, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "after"}, 0, io.Discard)
 	if err != nil {
 		t.Fatalf("LOCK_EX after signal drain failed: %v", err)
+	}
+	ex.Release()
+}
+
+func TestDAGSignalHoldsSharedLockDuringContainerCleanup(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "ctr.lock")
+	r, _, _, _ := newDAGTestRunner(
+		t,
+		"AMBI_TEST_STEPS=gui",
+		"AMBI_TEST_LOCK_FILE="+lockPath,
+		"AMBI_TEST_LOCK_WAIT=0",
+		"AMBI_TEST_GUI_DARWIN=",
+		"AMBI_TEST_GUI_WINDOWS=",
+	)
+	r.ProbeHost = func(h Host) (bool, string) { return h == HostLinux, "" }
+	targetEntered := make(chan struct{})
+	releaseTarget := make(chan struct{})
+	rmEntered := make(chan struct{})
+	allowRM := make(chan struct{})
+	r.ExecStep = func(_ string, _ []string, _ io.Writer, _ []string) int {
+		close(targetEntered)
+		<-releaseTarget
+		return 0
+	}
+	r.docker = func(_ context.Context, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "ps" {
+			return []byte("ctr-1\n"), nil
+		}
+		if len(args) > 0 && args[0] == "rm" {
+			close(rmEntered)
+			<-allowRM
+		}
+		return nil, nil
+	}
+
+	var cleanups cleanupStack
+	rootCtx, cancelRoot := context.WithCancel(context.Background())
+	env := stepRunEnv{tier: TierStage, workDir: r.RepoDir, logDir: t.TempDir(), cleanups: &cleanups, hostMem: 32 << 30}
+	sched, err := r.newDAGScheduler(rootCtx, time.Minute, []string{"gui"}, env, true, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dagDone := make(chan struct{})
+	go func() {
+		defer close(dagDone)
+		sched.run()
+	}()
+	<-targetEntered
+
+	drainDone := make(chan struct{})
+	go func() {
+		cleanups.beginDrain()
+		cancelRoot()
+		cleanups.runAll()
+		close(drainDone)
+	}()
+	close(releaseTarget)
+	<-rmEntered
+
+	if ex, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "probe"}, 0, io.Discard); err == nil {
+		ex.Release()
+		close(allowRM)
+		<-drainDone
+		<-dagDone
+		t.Fatal("LOCK_SH released before container cleanup finished")
+	}
+	close(allowRM)
+	<-drainDone
+	<-dagDone
+
+	ex, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "after"}, 0, io.Discard)
+	if err != nil {
+		t.Fatalf("LOCK_EX after container cleanup drain failed: %v", err)
+	}
+	ex.Release()
+}
+
+func TestDAGGUIJoinYieldsLockWhenDraining(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "drain-join.lock")
+	r, _, _, _ := newDAGTestRunner(t, "AMBI_TEST_LOCK_FILE="+lockPath, "AMBI_TEST_LOCK_WAIT=0")
+	var cleanups cleanupStack
+	releaseLock, ok := r.acquireGUISharedLockRaw(context.Background(), &bytes.Buffer{})
+	if !ok {
+		t.Fatal("expected shared lock")
+	}
+	st := &guiRunState{stepName: "gui", startTime: time.Now(), releaseGateLock: releaseLock}
+	for i := range st.targetSlots {
+		st.targetSlots[i].nodeID = -1
+	}
+	var out bytes.Buffer
+	sched := &dagScheduler{
+		runner:       r,
+		env:          stepRunEnv{logDir: t.TempDir(), cleanups: &cleanups},
+		steps:        []string{"gui"},
+		rootCtx:      context.Background(),
+		schedCtx:     context.Background(),
+		lockedStdout: &lockedWriter{w: &out},
+		graph: &dagGraph{
+			nodes:     []dagNode{{id: 0, kind: nodeGUIJoin, stepIdx: 0, stepName: "gui", isTopLevel: true}},
+			guiStates: map[int]*guiRunState{0: st},
+		},
+	}
+
+	// Simulate beginDrain() before cancel(): execGUIJoinNode must yield lock release.
+	cleanups.beginDrain()
+	sched.execGUIJoinNode(&sched.graph.nodes[0])
+	if ex, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "probe"}, 0, io.Discard); err == nil {
+		ex.Release()
+		t.Fatal("execGUIJoinNode released LOCK_SH while cleanupStack was draining")
+	}
+	if st.releaseGateLock == nil {
+		t.Fatal("expected st.releaseGateLock to stay assigned for releaseAllGUIGateLocks")
+	}
+	sched.releaseAllGUIGateLocks()
+	ex, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "after"}, 0, io.Discard)
+	if err != nil {
+		t.Fatalf("LOCK_EX after releaseAllGUIGateLocks failed: %v", err)
+	}
+	ex.Release()
+}
+
+func TestSerialRunGUITargetsSignalWaitsForActiveTargets(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "serial-gui.lock")
+	r, _, _, _ := newDAGTestRunner(t, "AMBI_TEST_LOCK_FILE="+lockPath, "AMBI_TEST_LOCK_WAIT=0")
+	r.ProbeHost = func(h Host) (bool, string) { return h == HostLocal, "" }
+
+	targetEntered := make(chan struct{})
+	releaseTarget := make(chan struct{})
+	r.ExecStep = func(_ string, _ []string, _ io.Writer, _ []string) int {
+		close(targetEntered)
+		<-releaseTarget
+		return 0
+	}
+	var cleanups cleanupStack
+	ctx := &stepContext{
+		ctx:      context.Background(),
+		session:  "serial-sig",
+		tier:     TierStage,
+		workDir:  r.RepoDir,
+		logDir:   t.TempDir(),
+		cleanups: &cleanups,
+	}
+	guiDone := make(chan int, 1)
+	go func() {
+		guiDone <- r.runGUITargets(ctx, "gui", []string{"darwin"}, false, GUIPlan{}, &bytes.Buffer{})
+	}()
+	<-targetEntered
+
+	drainEntered := make(chan struct{})
+	cleanups.push(func() { close(drainEntered) })
+	drainDone := make(chan struct{})
+	go func() {
+		cleanups.beginDrain()
+		cleanups.runAll()
+		close(drainDone)
+	}()
+	<-drainEntered
+
+	if ex, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "probe"}, 0, io.Discard); err == nil {
+		ex.Release()
+		close(releaseTarget)
+		<-drainDone
+		<-guiDone
+		t.Fatal("serial runGUITargets released LOCK_SH before active target exited")
+	}
+	close(releaseTarget)
+	<-drainDone
+	<-guiDone
+
+	ex, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "after"}, 0, io.Discard)
+	if err != nil {
+		t.Fatalf("LOCK_EX after serial runGUITargets drain failed: %v", err)
 	}
 	ex.Release()
 }

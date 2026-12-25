@@ -69,6 +69,7 @@ type resTracker struct {
 	totalActive      int
 	maxLocalParallel int
 	hostMem          uint64
+	onWaitEntered    func()
 }
 
 func newResTracker(maxLocalParallel int, hostMem uint64) *resTracker {
@@ -175,6 +176,9 @@ func (t *resTracker) acquireBlocking(ctx context.Context, mask ResourceMask, cou
 	for !t.canAcquire(mask, countsLocal) {
 		if ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if t.onWaitEntered != nil {
+			t.onWaitEntered()
 		}
 		t.cond.Wait()
 	}
@@ -350,7 +354,6 @@ type guiRunState struct {
 	gateNotes           []string
 	gateFailed          bool
 	gateRC              int
-	gateEntered         bool
 	manualOSes          []string
 	arm64Skipped        bool
 	arm64SkipReason     string
@@ -811,6 +814,9 @@ func (r *Runner) runTierDAG(
 }
 
 func (s *dagScheduler) run() {
+	// Register GUI lock fallback below <-runDone so LIFO signal teardown runs
+	// remotes/containers -> <-runDone (workers & abort finalize) -> releaseAllGUIGateLocks -> worktree.
+	runOrYieldLocks := s.env.cleanups.pushScoped(s.releaseAllGUIGateLocks, s.releaseAllGUIGateLocks)
 	runDone := make(chan struct{})
 	unregRun := s.env.cleanups.push(func() { <-runDone })
 	defer func() {
@@ -819,6 +825,7 @@ func (s *dagScheduler) run() {
 		s.finalizeAllGUIStatesOnAbort()
 		close(runDone)
 		unregRun()
+		runOrYieldLocks()
 	}()
 
 	for {
@@ -1054,9 +1061,7 @@ func (s *dagScheduler) runGUIRemotePrestart(n *dagNode) {
 
 func (s *dagScheduler) execGUIGateNode(n *dagNode) nodeDone {
 	st := s.graph.guiStates[n.stepIdx]
-	st.gateEntered = true
 	st.startTime = s.runner.Now()
-	st.stepCtx, st.cancelStep = withStepTimeout(s.schedCtx, s.stepTimeout)
 
 	if st.evalErr != nil {
 		fmt.Fprintf(&st.gateLog, "gui: %v\n", st.evalErr)
@@ -1082,6 +1087,8 @@ func (s *dagScheduler) execGUIGateNode(n *dagNode) nodeDone {
 			return nodeDone{nodeID: n.id, stepIdx: n.stepIdx, stepName: n.stepName}
 		}
 	}
+
+	st.stepCtx, st.cancelStep = withStepTimeout(s.schedCtx, s.stepTimeout)
 
 	activeCount := 0
 	for i := range st.targetSlots {
@@ -1249,10 +1256,12 @@ func (s *dagScheduler) execGUIJoinNode(n *dagNode) nodeDone {
 		replayStepLog(s.lockedStdout, s.rootCtx, st.stepName, logPath)
 	}
 
-	if st.releaseGateLock != nil {
-		st.releaseGateLock()
-		st.releaseGateLock = nil
-	}
+	s.env.cleanups.runIfNotDraining(func() {
+		if st.releaseGateLock != nil {
+			st.releaseGateLock()
+			st.releaseGateLock = nil
+		}
+	})
 	if st.cancelStep != nil {
 		st.cancelStep()
 		st.cancelStep = nil
@@ -1374,6 +1383,17 @@ func (s *dagScheduler) finalizeAllGUIStatesOnAbort() {
 	}
 }
 
+func (s *dagScheduler) releaseAllGUIGateLocks() {
+	for i := range s.steps {
+		st, ok := s.graph.guiStates[i]
+		if !ok || st == nil || st.releaseGateLock == nil {
+			continue
+		}
+		st.releaseGateLock()
+		st.releaseGateLock = nil
+	}
+}
+
 func (s *dagScheduler) finalizeGUIStateOnAbort(st *guiRunState) {
 	if st == nil {
 		return
@@ -1382,16 +1402,8 @@ func (s *dagScheduler) finalizeGUIStateOnAbort(st *guiRunState) {
 		rem := st.remote
 		rem.stopAndWait()
 		if s.rootCtx.Err() == nil && !st.remoteReportWritten {
-			label := ""
-			if st.gateEntered {
-				label = st.stepName
-			}
-			s.finalizeRemoteEnvReport(st, label, rem, rem.wait())
+			s.finalizeRemoteEnvReport(st, st.stepName, rem, rem.wait())
 		}
-	}
-	if st.releaseGateLock != nil {
-		st.releaseGateLock()
-		st.releaseGateLock = nil
 	}
 	if st.cancelStep != nil {
 		st.cancelStep()

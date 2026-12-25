@@ -650,6 +650,37 @@ func (s *cleanupStack) beginDrain() {
 	s.mu.Unlock()
 }
 
+// runIfNotDraining executes fn once under the stack's in-flight tracking when
+// signal draining has not begun, returning false without running fn otherwise.
+func (s *cleanupStack) runIfNotDraining(fn func()) bool {
+	if s == nil {
+		if fn != nil {
+			fn()
+		}
+		return true
+	}
+	s.mu.Lock()
+	if s.draining {
+		s.mu.Unlock()
+		return false
+	}
+	s.inFlight++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.inFlight--
+		if s.inFlight == 0 && s.inFlightCh != nil {
+			close(s.inFlightCh)
+			s.inFlightCh = nil
+		}
+		s.mu.Unlock()
+	}()
+	if fn != nil {
+		fn()
+	}
+	return true
+}
+
 // pushScoped registers a resource cleanup owned jointly by normal scope exit
 // (onNormal) and signal teardown (onSignal). The returned closure either runs
 // onNormal once (blocking runAll until it completes) or yields when draining or
@@ -1538,6 +1569,14 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 		}
 		defer releaseLock()
 
+		// Mirror DAG cleanup ordering: worktree < LOCK_SH < <-targetsDone < targets.
+		targetsDone := make(chan struct{})
+		unregTargets := ctx.cleanups.push(func() { <-targetsDone })
+		defer func() {
+			close(targetsDone)
+			unregTargets()
+		}()
+
 		for i := range targets {
 			if !targets[i].isRemoteLinux {
 				continue
@@ -2080,7 +2119,7 @@ func (r *Runner) runStepWithLogMode(
 	rc := r.runStep(name, ctx, out)
 	// Snapshot timeout and abort flags before cancel() marks stepCtx done.
 	timedOut := root.Err() == nil && errors.Is(stepCtx.Err(), context.DeadlineExceeded)
-	canceledByAbort := !timedOut && schedCtx.Err() != nil && root.Err() == nil && rc != 0
+	canceledByAbort := !timedOut && schedCtx.Err() != nil && root.Err() == nil && rc != 0 && rc != 2
 	cancel()
 	ctx.ctx = schedCtx
 

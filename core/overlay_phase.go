@@ -219,6 +219,12 @@ func (st *presentRestartState) markNeedLiveRefCommit() {
 	st.phase1Refs = nil
 }
 
+func (st *presentRestartState) clearFastPathPanicForOverlay(ovID NodeID) {
+	if st != nil && st.fastPathPanic != nil && st.fastPathPanic.ovID == ovID {
+		st.fastPathPanic = nil
+	}
+}
+
 type overlayRunCtx struct {
 	baseTheme       *Theme
 	baseDir         LayoutDirection
@@ -308,6 +314,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		if needOverlay {
 			if p.tree.overlayHostCount == 0 && len(p.tree.overlays) == 0 {
 				clearOverlaySubDirty(root)
+				st.fastPathPanic = nil
 				st.phase1Ran = false
 				st.mainRecovered = false
 			} else {
@@ -551,10 +558,12 @@ func (p *framePipeline) runOverlaySlowPath(root *RenderNode, ctx *overlayRunCtx,
 		// Single atomic publication of tree.overlays in declaration preorder DFS.
 		p.publishOverlayOrder(root, s, tx)
 		clearOverlaySubDirty(root)
-		// Anti-swallow invariant: clear only if the target overlay was legitimately detached; otherwise fail loud.
+		// Anti-swallow invariant: fail loud only if the target overlay stayed live and active.
 		if tx.fastPathPanic != nil {
 			if ovNode := p.tree.arena.resolve(tx.fastPathPanic.ovID); ovNode != nil && ovNode.flags&flagDead == 0 {
-				panic(tx.fastPathPanic.pep.err)
+				if ov := ovNode.overlayCold(); ov != nil && ov.state == overlayActive {
+					panic(tx.fastPathPanic.pep.err)
+				}
 			}
 			tx.fastPathPanic = nil
 		}
@@ -902,6 +911,7 @@ func (p *framePipeline) ovHostSubNeedsRun(ovNode *RenderNode) bool {
 }
 
 func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayCold, s *overlayScratch, ctx *overlayRunCtx, tx *presentRestartState) (builtOK, needRestart bool) {
+	tx.clearFastPathPanicForOverlay(ovNode.id)
 	t := p.tree
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.ensurePreFrameSnapshots(t, p.now, true)
@@ -989,6 +999,7 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 
 func (p *framePipeline) rollbackOverlayBuild(localSt *phase1State, ovNode *RenderNode, oldChildren []*RenderNode, s *overlayScratch, tx *presentRestartState) {
 	tx.purgeBuiltOverlay(ovNode.id)
+	tx.clearFastPathPanicForOverlay(ovNode.id)
 	tx.purgeBuiltOverlaysInSubtree(oldChildren)
 	for _, u := range localSt.claimedOrder {
 		if u != nil && u != ovNode {
@@ -1351,6 +1362,7 @@ func (p *framePipeline) deactivateOverlay(ovNode *RenderNode, state overlayState
 		return
 	}
 	tx.purgeBuiltOverlay(ovNode.id)
+	tx.clearFastPathPanicForOverlay(ovNode.id)
 	wasActive := ov.state == overlayActive
 	wasReady := false
 	if s != nil {
@@ -1632,6 +1644,23 @@ func (p *framePipeline) runOverlayStylePhaseScoped(ovNode, stopAt *RenderNode, c
 	return err
 }
 
+func (p *framePipeline) consumeFastPathPanic(tx *presentRestartState, ovNode *RenderNode, isLayout bool) (*RenderNode, phaseErrorPanic, bool) {
+	if tx == nil || tx.fastPathPanic == nil || tx.fastPathPanic.isLayout != isLayout || tx.fastPathPanic.ovID != ovNode.id {
+		return nil, phaseErrorPanic{}, false
+	}
+	fp := tx.fastPathPanic
+	tx.fastPathPanic = nil
+	target := p.tree.arena.resolve(fp.pep.nodeID)
+	if target == nil || target.flags&flagDead != 0 || enclosingOverlay(target) != ovNode {
+		return nil, phaseErrorPanic{}, false
+	}
+	// Only skip layout handoff for hidden targets; resolveStyleNode still evaluates paint bindings on hidden nodes.
+	if isLayout && target.flags&flagHidden != 0 {
+		return nil, phaseErrorPanic{}, false
+	}
+	return target, fp.pep, true
+}
+
 func (p *framePipeline) runOverlayStylePhaseInternal(ovNode, stopAt *RenderNode, ctx inheritedStyleCtx, seedMode boundarySeedMode, s *overlayScratch, tx *presentRestartState, forceAll bool) (recovered, needMainRestart bool, err error) {
 	if ovNode == nil {
 		return false, false, nil
@@ -1647,11 +1676,12 @@ func (p *framePipeline) runOverlayStylePhaseInternal(ovNode, stopAt *RenderNode,
 	ov.pendingInhMask = 0
 	for {
 		var pep *phaseErrorPanic
-		if tx != nil && tx.fastPathPanic != nil && !tx.fastPathPanic.isLayout && tx.fastPathPanic.ovID == ovNode.id {
-			pVal := tx.fastPathPanic.pep
-			tx.fastPathPanic = nil
-			pep = &pVal
-		} else {
+		if stopAt == nil {
+			if _, fpPep, ok := p.consumeFastPathPanic(tx, ovNode, false); ok {
+				pep = &fpPep
+			}
+		}
+		if pep == nil {
 			pep = p.resolveOverlayStyleChildrenSafe(ovNode, ctx, inhMask, forceAll)
 		}
 		if pep == nil {
@@ -1706,11 +1736,9 @@ type overlayLayoutResult struct {
 
 func (p *framePipeline) layoutAndPlaceOverlay(ovNode *RenderNode, ov *overlayCold, anchor anchorGeometry, s *overlayScratch, ctx *overlayRunCtx, tx *presentRestartState) overlayLayoutResult {
 	// Consume any layout panic handed off from fast path before re-running one-shot Measure hooks.
-	if tx != nil && tx.fastPathPanic != nil && tx.fastPathPanic.isLayout && tx.fastPathPanic.ovID == ovNode.id {
-		pep := tx.fastPathPanic.pep
-		tx.fastPathPanic = nil
+	if target, fpPep, ok := p.consumeFastPathPanic(tx, ovNode, true); ok {
 		p.resetLayoutTreeForRecovery()
-		p.recoverBoundaryCascadeTx(p.tree.arena.resolve(pep.nodeID), pep.err, ctx.baseTheme, ctx.baseDir, s, tx)
+		p.recoverBoundaryCascadeTx(target, fpPep.err, ctx.baseTheme, ctx.baseDir, s, tx)
 		return overlayLayoutResult{needMainRestart: true}
 	}
 	res, pep := p.layoutAndPlaceOverlayCore(ovNode, ov, anchor, ctx)

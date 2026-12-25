@@ -3026,10 +3026,12 @@ func TestOverlayR2Regressions(t *testing.T) {
 			t.Fatalf("expected sibling Ref collision after fast-path handoff, got %v", caughtRefDup)
 		}
 
-		// 3c. Fast-path style panic handoff creates a new Ref in fallback; sibling overlay must not see it committed before convergence.
+		// 3c. Slow-path deferred commit: sibling O2.Content reads newRefBoom so ovHostSubNeedsRun stays true
+		// and runs in slow path; O2 must not observe the new fallback Ref before terminal frame convergence.
 		newFbRef := NewRef()
 		newRefBoom := NewState(false)
 		var seenBeforeConverge NodeID
+		o2Checked := 0
 		hcNoEarlyRef := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
 			Root: Column(
 				Overlay(OverlaySpec{
@@ -3056,6 +3058,7 @@ func TestOverlayR2Regressions(t *testing.T) {
 					Position: &Point{X: 80, Y: 10},
 					Content: func(cx *Cx) Element {
 						if newRefBoom.Get(cx) && !IsVerifyReadOnly(cx) {
+							o2Checked++
 							seenBeforeConverge = newFbRef.NodeID()
 						}
 						return Div().Style(NewStyle().Width(20).Height(20).Build())
@@ -3067,6 +3070,9 @@ func TestOverlayR2Regressions(t *testing.T) {
 		newRefBoom.Set(true)
 		hcNoEarlyRef.Frame()
 		assertNoVerifyErr(t, hcNoEarlyRef)
+		if o2Checked != 1 {
+			t.Fatalf("expected sibling O2 read branch executed once, got %d", o2Checked)
+		}
 		if seenBeforeConverge.Valid() {
 			t.Fatalf("sibling overlay saw uncommitted fallback Ref before terminal commit: %d", seenBeforeConverge)
 		}
@@ -4094,6 +4100,440 @@ func TestOverlayR3Regressions(t *testing.T) {
 		}
 		if !errors.Is(caughtErr, errDuplicateGlobalKey) {
 			t.Fatalf("expected paintOverlayLayerTx seedAllActiveOverlays to detect active overlay GlobalKey, got %v", caughtErr)
+		}
+	})
+}
+
+func TestOverlayR4FastPathPanicLifecycle(t *testing.T) {
+	t.Parallel()
+
+	t.Run("p3_anchor_removed_deactivates_target_clearing_fast_path_panic", func(t *testing.T) {
+		t.Parallel()
+		eAncRef := NewRef()
+		tBoom := NewState(false)
+		tTripped := false
+		eTripped := false
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                400,
+			Height:               300,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+			Root: Column(
+				Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 10},
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element {
+								return Div().Ref(eAncRef).Style(NewStyle().Width(60).Height(24).Build()).Child(
+									Text("r4-p3-leaf").ID("r4-p3-leaf"),
+								)
+							},
+							func(error, func()) Element { return Text("r4-p3-e-fb").ID("r4-p3-e-fb") },
+						)
+					},
+				}),
+				Overlay(OverlaySpec{
+					AnchorRef: eAncRef,
+					Placement: OverlayBelow,
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element {
+								return Div().Style(NewStyle().Width(40).Height(20).Build()).Paint(PaintBindings{
+									Background: NewComputed(func(rc ReadContext) Color {
+										if tBoom.Get(rc) && !tTripped {
+											tTripped = true
+											panic("r4-p3-t-style-boom")
+										}
+										return RGB(0x223344)
+									}),
+								})
+							},
+							func(error, func()) Element { return Text("r4-p3-t-fb").ID("r4-p3-t-fb") },
+						)
+					},
+				}),
+			),
+		})
+		t.Cleanup(hc.Close)
+		root := hc.win.pipeline.tree.rootNode()
+		eID := hc.win.pipeline.tree.overlays[0]
+		tID := hc.win.pipeline.tree.overlays[1]
+		tNode := hc.win.pipeline.tree.arena.resolve(tID)
+		eLeafID := hc.win.pipeline.tree.ids.explicitByBareID["r4-p3-leaf"][0]
+		eLeafNode := hc.win.pipeline.tree.arena.resolve(eLeafID)
+		_ = root
+		hc.win.pipeline.tree.leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+			n := hc.win.pipeline.tree.arena.resolve(id)
+			if !eTripped && n != nil && n.cold != nil && n.cold.explicitID == "r4-p3-leaf" {
+				eTripped = true
+				panic("r4-p3-e-measure-boom")
+			}
+			return layout.Size[float32]{}, false
+		}
+		hc.win.pipeline.tree.layout.MarkDirty(eLeafNode.layoutID)
+		tBoom.Set(true)
+		hc.Frame()
+		if !tTripped || !eTripped {
+			t.Fatalf("expected both panics fired, got tTripped=%v eTripped=%v", tTripped, eTripped)
+		}
+		if _, err := hc.Inspect("r4-p3-e-fb"); err != nil {
+			t.Fatalf("expected E fallback mounted: %v", err)
+		}
+		if tNode.overlayCold().state != overlayInactive {
+			t.Fatalf("expected T overlayInactive, got %v", tNode.overlayCold().state)
+		}
+		if !slices.Equal(hc.win.pipeline.tree.overlays, []NodeID{eID}) {
+			t.Fatalf("overlays = %v, want [%d]", hc.win.pipeline.tree.overlays, eID)
+		}
+	})
+
+	t.Run("p4_parent_deactivation_cascades_nested_fast_path_panic_clear", func(t *testing.T) {
+		t.Parallel()
+		eAncRef := NewRef()
+		tBoom := NewState(false)
+		tTripped := false
+		eTripped := false
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                400,
+			Height:               300,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+			Root: Column(
+				Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 10},
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element {
+								return Div().Ref(eAncRef).Style(NewStyle().Width(60).Height(24).Build()).Child(
+									Text("r4-p4-leaf").ID("r4-p4-leaf"),
+								)
+							},
+							func(error, func()) Element { return Text("r4-p4-e-fb").ID("r4-p4-e-fb") },
+						)
+					},
+				}),
+				Overlay(OverlaySpec{
+					AnchorRef: eAncRef,
+					Placement: OverlayBelow,
+					Content: func(*Cx) Element {
+						return Div().Style(NewStyle().Width(50).Height(24).Build()).Child(
+							Overlay(OverlaySpec{
+								Position: &Point{X: 120, Y: 120},
+								Content: func(*Cx) Element {
+									return ErrorBoundary(
+										func(*Cx) Element {
+											return Div().Style(NewStyle().Width(40).Height(20).Build()).Paint(PaintBindings{
+												Background: NewComputed(func(rc ReadContext) Color {
+													if tBoom.Get(rc) && !tTripped {
+														tTripped = true
+														panic("r4-p4-t-style-boom")
+													}
+													return RGB(0x223344)
+												}),
+											})
+										},
+										func(error, func()) Element { return Text("r4-p4-t-fb").ID("r4-p4-t-fb") },
+									)
+								},
+							}),
+						)
+					},
+				}),
+			),
+		})
+		t.Cleanup(hc.Close)
+		eID := hc.win.pipeline.tree.overlays[0]
+		pID := hc.win.pipeline.tree.overlays[1]
+		tID := hc.win.pipeline.tree.overlays[2]
+		pNode := hc.win.pipeline.tree.arena.resolve(pID)
+		tNode := hc.win.pipeline.tree.arena.resolve(tID)
+		tOv := tNode.overlayCold()
+		eLeafID := hc.win.pipeline.tree.ids.explicitByBareID["r4-p4-leaf"][0]
+		eLeafNode := hc.win.pipeline.tree.arena.resolve(eLeafID)
+		hc.win.pipeline.tree.leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+			n := hc.win.pipeline.tree.arena.resolve(id)
+			if !eTripped && n != nil && n.cold != nil && n.cold.explicitID == "r4-p4-leaf" {
+				eTripped = true
+				panic("r4-p4-e-measure-boom")
+			}
+			return layout.Size[float32]{}, false
+		}
+		hc.win.pipeline.tree.layout.MarkDirty(eLeafNode.layoutID)
+		tBoom.Set(true)
+		hc.Frame()
+		if !tTripped || !eTripped {
+			t.Fatalf("expected both panics fired, got tTripped=%v eTripped=%v", tTripped, eTripped)
+		}
+		if pNode.overlayCold().state != overlayInactive {
+			t.Fatalf("expected P overlayInactive, got %v", pNode.overlayCold().state)
+		}
+		if hc.win.pipeline.tree.arena.resolve(tID) != nil || tOv.state != overlayInactive {
+			t.Fatalf("expected nested T detached and inactive, resolved=%v state=%v", hc.win.pipeline.tree.arena.resolve(tID), tOv.state)
+		}
+		if !slices.Equal(hc.win.pipeline.tree.overlays, []NodeID{eID}) {
+			t.Fatalf("overlays = %v, want [%d]", hc.win.pipeline.tree.overlays, eID)
+		}
+	})
+
+	t.Run("p5_outer_unmount_and_same_gk_rebuild_clears_stale_fast_path_panic", func(t *testing.T) {
+		t.Parallel()
+		gkT := NewGlobalKey()
+		tBoom := NewState(false)
+		tTripped := false
+		eTripped := false
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                400,
+			Height:               300,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return Column(
+						Overlay(OverlaySpec{
+							Position: &Point{X: 10, Y: 10},
+							Content: func(*Cx) Element {
+								return Text("r4-p5-leaf").ID("r4-p5-leaf")
+							},
+						}),
+						GlobalKeyed(gkT, Overlay(OverlaySpec{
+							Position: &Point{X: 100, Y: 10},
+							Content: func(*Cx) Element {
+								return ErrorBoundary(
+									func(*Cx) Element {
+										return Div().Style(NewStyle().Width(40).Height(20).Build()).Paint(PaintBindings{
+											Background: NewComputed(func(rc ReadContext) Color {
+												if tBoom.Get(rc) && !tTripped {
+													tTripped = true
+													panic("r4-p5-t-style-boom")
+												}
+												return RGB(0x223344)
+											}),
+										})
+									},
+									func(error, func()) Element { return Text("r4-p5-t-fb").ID("r4-p5-t-fb") },
+								)
+							},
+						})),
+					)
+				},
+				func(error, func()) Element {
+					return GlobalKeyed(gkT, Overlay(OverlaySpec{
+						Position: &Point{X: 40, Y: 40},
+						Content: func(*Cx) Element {
+							return Div().Style(NewStyle().Width(70).Height(30).Build()).ID("r4-p5-new-ov")
+						},
+					}))
+				},
+			),
+		})
+		t.Cleanup(hc.Close)
+		eLeafID := hc.win.pipeline.tree.ids.explicitByBareID["r4-p5-leaf"][0]
+		eLeafNode := hc.win.pipeline.tree.arena.resolve(eLeafID)
+		hc.win.pipeline.tree.leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+			n := hc.win.pipeline.tree.arena.resolve(id)
+			if !eTripped && n != nil && n.cold != nil && n.cold.explicitID == "r4-p5-leaf" {
+				eTripped = true
+				panic("r4-p5-e-measure-boom")
+			}
+			return layout.Size[float32]{}, false
+		}
+		hc.win.pipeline.tree.layout.MarkDirty(eLeafNode.layoutID)
+		tBoom.Set(true)
+		hc.Frame()
+		if !tTripped || !eTripped {
+			t.Fatalf("expected both panics fired, got tTripped=%v eTripped=%v", tTripped, eTripped)
+		}
+		if _, err := hc.Inspect("r4-p5-new-ov"); err != nil {
+			t.Fatalf("expected rebuilt overlay mounted: %v", err)
+		}
+		if len(hc.win.pipeline.tree.overlays) != 1 {
+			t.Fatalf("expected 1 active rebuilt overlay, got %d", len(hc.win.pipeline.tree.overlays))
+		}
+	})
+
+	t.Run("3a_source_clears_zero_overlay_shortcut_and_convergence_assert", func(t *testing.T) {
+		t.Parallel()
+		// 1. reconcileOverlayContent clears matching ovID and preserves unrelated ovID.
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                400,
+			Height:               300,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+			Root: Column(
+				Div().Style(NewStyle().Width(40).Height(20).Build()).ID("r4-plain"),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 10},
+					Content:  func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+				}),
+			),
+		})
+		t.Cleanup(hc.Close)
+		p := hc.win.pipeline
+		ovNode := findOverlayHost(p.tree.rootNode())
+		otherID := packNodeID(888, 7)
+		s := &p.ovScratch
+		s.ensureMaps()
+		defer s.clearAll()
+		ctx := &overlayRunCtx{baseTheme: p.tree.app.Theme(), baseDir: p.tree.effectiveLayoutDir(), width: 400, height: 300, scale: 1, viewport: Rect{Width: 400, Height: 300}}
+		txMatch := &presentRestartState{fastPathPanic: &fastPathPanic{ovID: ovNode.id, pep: phaseErrorPanic{err: errors.New("match")}}}
+		_, _ = p.reconcileOverlayContent(ovNode, ovNode.overlayCold(), s, ctx, txMatch)
+		if txMatch.fastPathPanic != nil {
+			t.Fatal("reconcileOverlayContent must clear matching fastPathPanic")
+		}
+		txOther := &presentRestartState{fastPathPanic: &fastPathPanic{ovID: otherID, pep: phaseErrorPanic{err: errors.New("other")}}}
+		_, _ = p.reconcileOverlayContent(ovNode, ovNode.overlayCold(), s, ctx, txOther)
+		if txOther.fastPathPanic == nil || txOther.fastPathPanic.ovID != otherID {
+			t.Fatal("reconcileOverlayContent must not clear unrelated fastPathPanic")
+		}
+
+		// 2. rollbackOverlayBuild clears matching ovID and preserves unrelated ovID.
+		localSt := newPhase1State(p.tree)
+		txRB := &presentRestartState{fastPathPanic: &fastPathPanic{ovID: ovNode.id, pep: phaseErrorPanic{err: errors.New("rb")}}}
+		p.rollbackOverlayBuild(localSt, ovNode, nil, s, txRB)
+		if txRB.fastPathPanic != nil {
+			t.Fatal("rollbackOverlayBuild must clear matching fastPathPanic")
+		}
+		txRBOther := &presentRestartState{fastPathPanic: &fastPathPanic{ovID: otherID, pep: phaseErrorPanic{err: errors.New("rb-other")}}}
+		p.rollbackOverlayBuild(localSt, ovNode, nil, s, txRBOther)
+		if txRBOther.fastPathPanic == nil || txRBOther.fastPathPanic.ovID != otherID {
+			t.Fatal("rollbackOverlayBuild must not clear unrelated fastPathPanic")
+		}
+
+		// 3. Zero-overlay shortcut in runPresentStagesWithRestart clears st.fastPathPanic.
+		hcZero := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                200,
+			Height:               120,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+			Root:                 Div().Style(NewStyle().Width(20).Height(20).Build()),
+		})
+		t.Cleanup(hcZero.Close)
+		stZero := presentRestartState{
+			phase1Ran:     true,
+			width:         200,
+			height:        120,
+			scale:         1,
+			baseTheme:     hcZero.app.Theme(),
+			baseDir:       hcZero.win.pipeline.tree.effectiveLayoutDir(),
+			fastPathPanic: &fastPathPanic{ovID: otherID, pep: phaseErrorPanic{err: errors.New("zero-shortcut")}},
+		}
+		hcZero.win.pipeline.runPresentStagesWithRestart(&stZero)
+		if stZero.fastPathPanic != nil {
+			t.Fatal("zero-overlay shortcut must clear st.fastPathPanic")
+		}
+
+		// 4. runOverlaySlowPath convergence assert: inactive clears silently; active panics fail-loud.
+		plainID := p.tree.ids.explicitByBareID["r4-plain"][0]
+		plainNode := p.tree.arena.resolve(plainID)
+		p.tree.overlays = nil
+		sentinel := errors.New("r4-unconsumed-active")
+		ovNode.overlayCold().state = overlayInactive
+		txInactive := &presentRestartState{fastPathPanic: &fastPathPanic{ovID: ovNode.id, pep: phaseErrorPanic{err: sentinel}}}
+		_ = p.runOverlaySlowPath(plainNode, &overlayRunCtx{baseTheme: p.tree.app.Theme(), baseDir: p.tree.effectiveLayoutDir(), width: 400, height: 300, scale: 1}, txInactive)
+		if txInactive.fastPathPanic != nil {
+			t.Fatal("runOverlaySlowPath must silently clear fastPathPanic for inactive overlay")
+		}
+		ovNode.overlayCold().state = overlayActive
+		txActive := &presentRestartState{fastPathPanic: &fastPathPanic{ovID: ovNode.id, pep: phaseErrorPanic{err: sentinel}}}
+		var gotPanic any
+		func() {
+			defer func() { gotPanic = recover() }()
+			_ = p.runOverlaySlowPath(plainNode, &overlayRunCtx{baseTheme: p.tree.app.Theme(), baseDir: p.tree.effectiveLayoutDir(), width: 400, height: 300, scale: 1}, txActive)
+		}()
+		gotErr, ok := gotPanic.(error)
+		if !ok || !errors.Is(gotErr, sentinel) {
+			t.Fatalf("expected fail-loud sentinel panic %v, got %v", sentinel, gotPanic)
+		}
+	})
+
+	t.Run("3b_consume_fast_path_panic_table_and_scoped_style_isolation", func(t *testing.T) {
+		t.Parallel()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                400,
+			Height:               300,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+			Root: Column(
+				Div().Style(NewStyle().Width(20).Height(20).Build()).ID("r4-main-node"),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 10},
+					Content: func(*Cx) Element {
+						return Div().Style(NewStyle().Width(40).Height(20).Build()).ID("r4-ov-child")
+					},
+				}),
+			),
+		})
+		t.Cleanup(hc.Close)
+		p := hc.win.pipeline
+		ovNode := findOverlayHost(p.tree.rootNode())
+		ovChild := p.tree.arena.resolve(p.tree.ids.explicitByBareID["r4-ov-child"][0])
+		mainNode := p.tree.arena.resolve(p.tree.ids.explicitByBareID["r4-main-node"][0])
+		deadNode := p.tree.arena.alloc()
+		deadNode.flags |= flagDead
+		hiddenChild := p.tree.arena.alloc()
+		hiddenChild.parentPtr = ovNode
+		hiddenChild.flags |= flagHidden
+
+		sentinel := errors.New("r4-consume")
+		cases := []struct {
+			name     string
+			targetID NodeID
+			isLayout bool
+			wantOK   bool
+		}{
+			{"live_owned_layout", ovChild.id, true, true},
+			{"dead_target", deadNode.id, false, false},
+			{"wrong_owner_main_node", mainNode.id, false, false},
+			{"hidden_target_layout_skipped", hiddenChild.id, true, false},
+			{"hidden_target_style_allowed", hiddenChild.id, false, true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tx := &presentRestartState{
+					fastPathPanic: &fastPathPanic{
+						ovID:     ovNode.id,
+						isLayout: tc.isLayout,
+						pep:      phaseErrorPanic{nodeID: tc.targetID, err: sentinel},
+					},
+				}
+				gotTarget, gotPep, gotOK := p.consumeFastPathPanic(tx, ovNode, tc.isLayout)
+				if gotOK != tc.wantOK {
+					t.Fatalf("ok = %v, want %v", gotOK, tc.wantOK)
+				}
+				if tx.fastPathPanic != nil {
+					t.Fatal("consumeFastPathPanic must always clear tx.fastPathPanic on match attempt")
+				}
+				if tc.wantOK && (gotTarget == nil || !errors.Is(gotPep.err, sentinel)) {
+					t.Fatalf("unexpected match payload: target=%v err=%v", gotTarget, gotPep.err)
+				}
+			})
+		}
+
+		// runOverlayStylePhaseScoped (stopAt != nil) must never consume top-level tx.fastPathPanic.
+		txScoped := &presentRestartState{
+			fastPathPanic: &fastPathPanic{
+				ovID:     ovNode.id,
+				isLayout: false,
+				pep:      phaseErrorPanic{nodeID: ovChild.id, err: sentinel},
+			},
+		}
+		if err := p.runOverlayStylePhaseScoped(ovNode, ovChild, overlayInheritedCtx(ovNode.overlayCold(), p.tree), seedAllActiveOverlays, txScoped, false); err != nil {
+			t.Fatalf("unexpected scoped style error: %v", err)
+		}
+		if txScoped.fastPathPanic == nil {
+			t.Fatal("runOverlayStylePhaseScoped with stopAt != nil must not consume top-level tx.fastPathPanic")
 		}
 	})
 }

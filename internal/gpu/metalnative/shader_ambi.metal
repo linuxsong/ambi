@@ -91,87 +91,31 @@ float sd_round_rect4_(
     metal::float4 radii_in
 ) {
     float d = {};
-    bool local_7 = {};
-    bool local_8 = {};
-    bool local_9 = {};
-    bool local_10 = {};
-    bool local_11 = {};
-    bool local_12 = {};
-    bool local_13 = {};
-    bool local_14 = {};
     metal::float4 r = metal::clamp(radii_in, metal::float4(0.0), metal::float4(metal::max(metal::min(size_1.x, size_1.y), 0.0)));
     metal::float2 s_1 = metal::max(-(pt), pt - size_1);
     d = metal::length(metal::max(s_1, metal::float2(0.0))) + metal::min(metal::max(s_1.x, s_1.y), 0.0);
     metal::float2 q_tl = metal::float2(r.x) - pt;
-    if (r.x > 0.0) {
-        local_7 = q_tl.x > 0.0;
-    } else {
-        local_7 = false;
-    }
-    bool _e38 = local_7;
-    if (_e38) {
-        local_8 = q_tl.y > 0.0;
-    } else {
-        local_8 = false;
-    }
-    bool _e45 = local_8;
-    if (_e45) {
-        float _e46 = d;
-        d = metal::max(_e46, metal::length(q_tl) - r.x);
-    }
+    bool hit_tl = metal::all(metal::float3(r.x, q_tl.x, q_tl.y) > metal::float3(0.0));
+    float _e37 = d;
+    float _e38 = d;
+    d = hit_tl ? metal::max(_e38, metal::length(q_tl) - r.x) : _e37;
     metal::float2 q_tr = metal::float2(pt.x - (size_1.x - r.y), r.y - pt.y);
-    if (r.y > 0.0) {
-        local_9 = q_tr.x > 0.0;
-    } else {
-        local_9 = false;
-    }
-    bool _e69 = local_9;
-    if (_e69) {
-        local_10 = q_tr.y > 0.0;
-    } else {
-        local_10 = false;
-    }
-    bool _e76 = local_10;
-    if (_e76) {
-        float _e77 = d;
-        d = metal::max(_e77, metal::length(q_tr) - r.y);
-    }
+    bool hit_tr = metal::all(metal::float3(r.y, q_tr.x, q_tr.y) > metal::float3(0.0));
+    float _e61 = d;
+    float _e62 = d;
+    d = hit_tr ? metal::max(_e62, metal::length(q_tr) - r.y) : _e61;
     metal::float2 q_br = pt - (size_1 - metal::float2(r.z));
-    if (r.z > 0.0) {
-        local_11 = q_br.x > 0.0;
-    } else {
-        local_11 = false;
-    }
-    bool _e95 = local_11;
-    if (_e95) {
-        local_12 = q_br.y > 0.0;
-    } else {
-        local_12 = false;
-    }
-    bool _e102 = local_12;
-    if (_e102) {
-        float _e103 = d;
-        d = metal::max(_e103, metal::length(q_br) - r.z);
-    }
+    bool hit_br = metal::all(metal::float3(r.z, q_br.x, q_br.y) > metal::float3(0.0));
+    float _e80 = d;
+    float _e81 = d;
+    d = hit_br ? metal::max(_e81, metal::length(q_br) - r.z) : _e80;
     metal::float2 q_bl = metal::float2(r.w - pt.x, pt.y - (size_1.y - r.w));
-    if (r.w > 0.0) {
-        local_13 = q_bl.x > 0.0;
-    } else {
-        local_13 = false;
-    }
-    bool _e126 = local_13;
-    if (_e126) {
-        local_14 = q_bl.y > 0.0;
-    } else {
-        local_14 = false;
-    }
-    bool _e133 = local_14;
-    if (_e133) {
-        float _e134 = d;
-        d = metal::max(_e134, metal::length(q_bl) - r.w);
-    }
-    float _e139 = d;
-    return _e139;
+    bool hit_bl = metal::all(metal::float3(r.w, q_bl.x, q_bl.y) > metal::float3(0.0));
+    float _e104 = d;
+    float _e105 = d;
+    d = hit_bl ? metal::max(_e105, metal::length(q_bl) - r.w) : _e104;
+    float _e111 = d;
+    return _e111;
 }
 
 float ellipse_corner_dist(
@@ -179,22 +123,16 @@ float ellipse_corner_dist(
     metal::float2 er,
     float dist
 ) {
-    bool local_15 = {};
-    if (metal::all(er > metal::float2(0.00001))) {
-        local_15 = metal::all(toward > metal::float2(0.0));
-    } else {
-        local_15 = false;
-    }
-    bool _e14 = local_15;
-    if (_e14) {
-        metal::float2 q = toward / er;
-        float d_1 = metal::length(q);
-        float grad_1 = metal::length(q / er);
-        if (grad_1 > 0.0) {
-            return metal::max(dist, ((d_1 - 1.0) * d_1) / grad_1);
-        }
-    }
-    return dist;
+    bool valid = metal::all(metal::float4(er.x, er.y, toward.x, toward.y) > metal::float4(0.00001, 0.00001, 0.0, 0.0));
+    metal::float2 safe_er = valid ? er : metal::float2(1.0);
+    metal::float2 safe_toward = valid ? toward : metal::float2(1.0);
+    metal::float2 q = safe_toward / safe_er;
+    float d_1 = metal::length(q);
+    float grad_1 = metal::length(q / safe_er);
+    bool take = valid ? (grad_1 > 0.0) : false;
+    float safe_grad = take ? grad_1 : 1.0;
+    float candidate = metal::max(dist, ((d_1 - 1.0) * d_1) / safe_grad);
+    return take ? candidate : dist;
 }
 
 float inner_sdf_local(
@@ -206,30 +144,28 @@ float inner_sdf_local(
     float distance = {};
     metal::float2 start = edges_1.wx;
     metal::float2 end = size_2 - edges_1.yz;
-    if (metal::any(end <= start)) {
-        return 1000000000.0;
-    }
+    bool empty = metal::any(end <= start);
     metal::float4 r_1 = metal::clamp(radii_in_1, metal::float4(0.0), metal::float4(metal::max(metal::min(size_2.x, size_2.y), 0.0)));
     metal::float2 straight = metal::max(start - pt_1, pt_1 - end);
     distance = metal::max(straight.x, straight.y);
     metal::float2 er_tl = metal::float2(r_1.x) - edges_1.wx;
-    float _e32 = distance;
-    float _e33 = ellipse_corner_dist((start - pt_1) + er_tl, er_tl, _e32);
-    distance = _e33;
+    float _e31 = distance;
+    float _e32 = ellipse_corner_dist((start - pt_1) + er_tl, er_tl, _e31);
+    distance = _e32;
     metal::float2 er_tr = metal::float2(r_1.y) - edges_1.yx;
-    float _e46 = distance;
-    float _e47 = ellipse_corner_dist(metal::float2(pt_1.x - end.x, start.y - pt_1.y) + er_tr, er_tr, _e46);
-    distance = _e47;
+    float _e45 = distance;
+    float _e46 = ellipse_corner_dist(metal::float2(pt_1.x - end.x, start.y - pt_1.y) + er_tr, er_tr, _e45);
+    distance = _e46;
     metal::float2 er_br = metal::float2(r_1.z) - edges_1.yz;
-    float _e54 = distance;
-    float _e55 = ellipse_corner_dist((pt_1 - end) + er_br, er_br, _e54);
-    distance = _e55;
+    float _e53 = distance;
+    float _e54 = ellipse_corner_dist((pt_1 - end) + er_br, er_br, _e53);
+    distance = _e54;
     metal::float2 er_bl = metal::float2(r_1.w) - edges_1.wz;
-    float _e68 = distance;
-    float _e69 = ellipse_corner_dist(metal::float2(start.x - pt_1.x, pt_1.y - end.y) + er_bl, er_bl, _e68);
-    distance = _e69;
-    float _e70 = distance;
-    return _e70;
+    float _e67 = distance;
+    float _e68 = ellipse_corner_dist(metal::float2(start.x - pt_1.x, pt_1.y - end.y) + er_bl, er_bl, _e67);
+    distance = _e68;
+    float _e69 = distance;
+    return empty ? 1000000000.0 : _e69;
 }
 
 float inner_sdf(

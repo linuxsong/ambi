@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -75,15 +76,18 @@ func TestWriteLoadBundleAndHandler(t *testing.T) {
 		path   string
 		status int
 		ctype  string
+		want   []byte
 	}{
-		{"/", http.StatusOK, "text/html; charset=utf-8"},
-		{"/index.html", http.StatusOK, "text/html; charset=utf-8"},
-		{"/host.mjs", http.StatusOK, "text/javascript; charset=utf-8"},
-		{"/worker.mjs", http.StatusOK, "text/javascript; charset=utf-8"},
-		{"/gpu_executor.mjs", http.StatusOK, "text/javascript; charset=utf-8"},
-		{"/wasm_exec.js", http.StatusOK, "text/javascript; charset=utf-8"},
-		{"/app.wasm", http.StatusOK, "application/wasm"},
-		{"/missing.js", http.StatusNotFound, ""},
+		{"/", http.StatusOK, "text/html; charset=utf-8", files.IndexHTML},
+		{"/index.html", http.StatusOK, "text/html; charset=utf-8", files.IndexHTML},
+		{"/host.mjs", http.StatusOK, "text/javascript; charset=utf-8", files.HostJS},
+		{"/worker.mjs", http.StatusOK, "text/javascript; charset=utf-8", files.WorkerJS},
+		{"/gpu_executor.mjs", http.StatusOK, "text/javascript; charset=utf-8", files.GPUExecutorJS},
+		{"/webgl2_executor.mjs", http.StatusOK, "text/javascript; charset=utf-8", files.WebGL2ExecutorJS},
+		{"/webgl2_shaders_gen.mjs", http.StatusOK, "text/javascript; charset=utf-8", files.WebGL2ShadersJS},
+		{"/wasm_exec.js", http.StatusOK, "text/javascript; charset=utf-8", files.WasmExecJS},
+		{"/app.wasm", http.StatusOK, "application/wasm", files.AppWasm},
+		{"/missing.js", http.StatusNotFound, "", nil},
 	}
 	for _, tc := range cases {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
@@ -99,8 +103,8 @@ func TestWriteLoadBundleAndHandler(t *testing.T) {
 			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
 				t.Fatalf("GET %s Cache-Control = %q, want no-store", tc.path, got)
 			}
-			if rec.Body.Len() == 0 {
-				t.Fatalf("GET %s returned empty body", tc.path)
+			if !bytes.Equal(rec.Body.Bytes(), tc.want) {
+				t.Fatalf("GET %s body len=%d mismatch expected asset len=%d", tc.path, rec.Body.Len(), len(tc.want))
 			}
 		}
 	}

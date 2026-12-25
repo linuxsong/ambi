@@ -284,6 +284,7 @@ function compileAndLinkProgram(gl, meta) {
     prog = null;
     return { out, uFBFlipLoc };
   } finally {
+    safeCall(() => gl.useProgram(null));
     safeCall(() => { if (vs) gl.deleteShader(vs); });
     safeCall(() => { if (fs) gl.deleteShader(fs); });
     safeCall(() => { if (prog) gl.deleteProgram(prog); });
@@ -384,6 +385,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
   let readbackScratch = new Uint8Array(0);
   const scratchUBOs = new Map();
   const errorScopeStack = [];
+  const pendingDeviceEvents = [];
 
   const resources = new Map();
   const programCache = new Map();
@@ -408,15 +410,41 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     return !closed && lostState === "ok" && gl !== null && !gl.isContextLost();
   }
 
+  function ensureGLAliveOrMarkLost() {
+    if (isGLAlive()) return true;
+    if (!closed && gl !== null) markContextLost("WebGL2 context lost");
+    return false;
+  }
+
+  function flushPendingEvents(gen = generation) {
+    if (pendingDeviceEvents.length === 0) return;
+    const batch = pendingDeviceEvents.splice(0, pendingDeviceEvents.length);
+    for (let i = 0; i < batch.length; i += 1) {
+      if (!isLive(gen)) return;
+      const ev = batch[i];
+      safeCall(() => callbacks.onDeviceEvent(ev.kind, ev.msg));
+    }
+  }
+
   function requireGL() {
     if (closed || gl === null) {
       throw new Error("webgl2 executor is closed or not open");
     }
-    if (!isGLAlive()) {
-      markContextLost("WebGL2 context lost");
+    if (!ensureGLAliveOrMarkLost()) {
       throw new Error("WebGL2 context lost");
     }
     return gl;
+  }
+
+  function requireTextureRef(handle, role) {
+    const entry = resources.get(handle);
+    if (!entry || (entry.kind !== "texture" && entry.kind !== "defaultTexture")) {
+      throw new Error(`invalid ${role} texture handle: ${handle}`);
+    }
+    if (entry.kind === "defaultTexture") {
+      return { kind: "defaultTexture", surfaceID: entry.surfaceID, configureEpoch: entry.configureEpoch };
+    }
+    return entry.host;
   }
 
   function lookupCanvas(canvasID) {
@@ -447,7 +475,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     if (lostState === "lost") return;
     lostState = "lost";
     if (isLive(generation)) {
-      callbacks.onDeviceEvent(2, reason);
+      pendingDeviceEvents.push({ kind: 2, msg: reason });
     }
   }
 
@@ -459,8 +487,12 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       return;
     }
     if (isLive(generation)) {
-      callbacks.onDeviceEvent(1, msg);
+      pendingDeviceEvents.push({ kind: 1, msg });
     }
+  }
+
+  function drainGLErrorsIfScoped() {
+    if (errorScopeStack.length > 0) drainGLErrors();
   }
 
   function drainGLErrors() {
@@ -631,6 +663,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
 
   function resetGLPassState() {
     if (!gl || lostState === "lost") return;
+    safeCall(() => gl.useProgram(null));
     gl.disable(gl.SCISSOR_TEST);
     gl.colorMask(true, true, true, true);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
@@ -657,8 +690,13 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     glCanvas = null;
     callbacks = null;
     errorScopeStack.length = 0;
+    pendingDeviceEvents.length = 0;
     surfaces.clear();
     activeCanvasIDs.clear();
+
+    if (ctx) {
+      safeCall(() => ctx.useProgram(null));
+    }
 
     const seen = new Set();
     for (const entry of resources.values()) {
@@ -735,7 +773,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     if (activeCanvasIDs.has(canvasID)) {
       throw new Error(`canvasID ${canvasID} already has an active surface`);
     }
-    const canvas = lookupCanvas(canvasID) || glCanvas;
+    const canvas = lookupCanvas(canvasID);
     if (!canvas || canvas !== glCanvas) {
       throw new Error(`webgl2 canvasID ${canvasID} does not match bound GL canvas`);
     }
@@ -804,8 +842,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     if (!surf || !surf.configured) {
       throw new Error("surface is not configured");
     }
-    if (!isGLAlive()) {
-      markContextLost("WebGL2 context lost");
+    if (!ensureGLAliveOrMarkLost()) {
       return writeSyncStatus(outPtr, outCap, SURFACE_STATUS_LOST);
     }
     resources.set(texH, { kind: "defaultTexture", surfaceID: surfH, configureEpoch: surf.configureEpoch });
@@ -820,13 +857,12 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     if (!surf || !surf.configured) {
       throw new Error("surface is not configured");
     }
-    if (!isGLAlive()) {
-      markContextLost("WebGL2 context lost");
+    if (!ensureGLAliveOrMarkLost()) {
       return writeSyncStatus(outPtr, outCap, SURFACE_STATUS_LOST);
     }
     gl.flush();
-    drainGLErrors();
-    if (!isGLAlive()) {
+    drainGLErrorsIfScoped();
+    if (!ensureGLAliveOrMarkLost()) {
       return writeSyncStatus(outPtr, outCap, SURFACE_STATUS_LOST);
     }
     surf.configureEpoch += 1;
@@ -895,7 +931,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     } finally {
       gl.bindTexture(gl.TEXTURE_2D, null);
     }
-    drainGLErrors();
+    drainGLErrorsIfScoped();
   }
 
   function writeBufferHost(host, offset, data) {
@@ -911,7 +947,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       gl.bindBuffer(host.glTarget, host.glBuf);
       gl.bufferSubData(host.glTarget, offset, data);
       gl.bindBuffer(host.glTarget, null);
-      drainGLErrors();
+      drainGLErrorsIfScoped();
     }
   }
 
@@ -1042,7 +1078,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       arrayStride,
       attributes,
     });
-    drainGLErrors();
+    drainGLErrorsIfScoped();
   }
 
   function execCreateOp(op, r) {
@@ -1053,13 +1089,19 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         const usage = r.u64();
         const label = r.str();
         const glTarget = checkBufferUsageAndTarget(gl, usage);
+        const cpuData = new Uint8Array(size);
         let glBuf = null;
         if (glTarget !== 0) {
           glBuf = gl.createBuffer();
           gl.bindBuffer(glTarget, glBuf);
-          gl.bufferData(glTarget, size, gl.DYNAMIC_DRAW);
-          gl.bindBuffer(glTarget, null);
-          drainGLErrors();
+          try {
+            gl.bufferData(glTarget, size, gl.DYNAMIC_DRAW);
+          } catch (err) {
+            if (glBuf) safeCall(() => gl.deleteBuffer(glBuf));
+            throw err;
+          } finally {
+            gl.bindBuffer(glTarget, null);
+          }
         }
         const host = {
           hostKind: "buffer",
@@ -1068,11 +1110,12 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
           usage,
           glTarget,
           glBuf,
-          cpuData: new Uint8Array(size),
+          cpuData,
           refCount: 1,
           state: "Live",
         };
         resources.set(h, { kind: "buffer", host });
+        drainGLErrorsIfScoped();
         return true;
       }
       case OP_CREATE_TEXTURE: {
@@ -1101,7 +1144,6 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         } finally {
           gl.bindTexture(gl.TEXTURE_2D, null);
         }
-        drainGLErrors();
         const host = {
           hostKind: "texture",
           label,
@@ -1115,24 +1157,19 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
           state: "Live",
         };
         resources.set(h, { kind: "texture", host });
+        drainGLErrorsIfScoped();
         return true;
       }
       case OP_CREATE_TEXTURE_VIEW: {
         const h = r.u64();
         const texH = r.u64();
-        const texEntry = resources.get(texH);
-        if (!texEntry || (texEntry.kind !== "texture" && texEntry.kind !== "defaultTexture")) {
-          throw new Error(`handle ${texH} is not a texture or defaultTexture`);
-        }
-        if (texEntry.kind === "defaultTexture") {
-          resources.set(h, {
-            kind: "textureView",
-            target: { kind: "defaultTexture", surfaceID: texEntry.surfaceID, configureEpoch: texEntry.configureEpoch },
-          });
+        const target = requireTextureRef(texH, "view");
+        if (target.kind === "defaultTexture") {
+          resources.set(h, { kind: "textureView", target });
         } else {
-          if (texEntry.host.state === "Destroyed") throw new Error(`texture ${texH} is destroyed`);
-          retainHost(texEntry.host);
-          resources.set(h, { kind: "textureView", target: texEntry.host });
+          if (target.state === "Destroyed") throw new Error(`texture ${texH} is destroyed`);
+          retainHost(target);
+          resources.set(h, { kind: "textureView", target });
         }
         return true;
       }
@@ -1146,9 +1183,9 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         gl.samplerParameteri(glSampler, gl.TEXTURE_MIN_FILTER, filter);
         gl.samplerParameteri(glSampler, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
         gl.samplerParameteri(glSampler, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        drainGLErrors();
         const host = { hostKind: "sampler", label, glSampler, refCount: 1, state: "Live" };
         resources.set(h, { kind: "sampler", host });
+        drainGLErrorsIfScoped();
         return true;
       }
       case OP_CREATE_SHADER_MODULE: {
@@ -1300,7 +1337,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
     }
-    drainGLErrors();
+    drainGLErrorsIfScoped();
   }
 
   function execCopyTexToBufReplay(op) {
@@ -1329,6 +1366,10 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     } finally {
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
     }
+    drainGLErrors();
+    if (!ensureGLAliveOrMarkLost()) {
+      throw new Error("WebGL2 context lost");
+    }
     const isDefault = srcTarget.kind === "default";
     for (let row = 0; row < op.h; row += 1) {
       const srcRow = isDefault ? (op.h - 1 - row) : row;
@@ -1349,7 +1390,6 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       gl.bufferSubData(dst.glTarget, op.lOff, dst.cpuData.subarray(op.lOff, op.lOff + totalBytes));
       gl.bindBuffer(dst.glTarget, null);
     }
-    drainGLErrors();
   }
 
   function applyPipelineState(pipe, target) {
@@ -1443,8 +1483,6 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     cmd.consumed = true;
     const ops = cmd.ops;
     const held = cmd.heldObjects;
-    cmd.ops = null;
-    cmd.heldObjects = null;
 
     let target = null;
     let curPipe = null;
@@ -1453,6 +1491,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
 
     try {
       for (let i = 0; i < ops.length; i += 1) {
+        requireGL();
         const op = ops[i];
         switch (op.kind) {
           case "copyTexToTex":
@@ -1516,18 +1555,26 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         }
       }
       gl.flush();
-      drainGLErrors();
+      drainGLErrorsIfScoped();
+      if (!ensureGLAliveOrMarkLost()) {
+        throw new Error("WebGL2 context lost");
+      }
     } finally {
       resetGLPassState();
       if (held) releaseHostSet(held);
+      cmd.ops = null;
+      cmd.heldObjects = null;
     }
 
-    if (!isGLAlive()) return;
     if (seq > jsSubmittedSeq) jsSubmittedSeq = seq;
     const gen = generation;
     const targetSeq = seq;
     Promise.resolve().then(() => {
-      if (!isLive(gen) || !isGLAlive()) return;
+      if (!isLive(gen)) return;
+      if (!ensureGLAliveOrMarkLost()) {
+        flushPendingEvents(gen);
+        return;
+      }
       if (targetSeq > completedSeq) completedSeq = targetSeq;
       if (completedSeq > lastNotifiedSeq) {
         lastNotifiedSeq = completedSeq;
@@ -1586,20 +1633,8 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         if (enc.ops === null || enc.activePassHandle !== 0) {
           throw new Error("commandEncoder is finished or has an active render pass");
         }
-        const srcEntry = resources.get(srcH);
-        const dstEntry = resources.get(dstH);
-        if (!srcEntry || (srcEntry.kind !== "texture" && srcEntry.kind !== "defaultTexture")) {
-          throw new Error(`invalid copy source texture handle: ${srcH}`);
-        }
-        if (!dstEntry || (dstEntry.kind !== "texture" && dstEntry.kind !== "defaultTexture")) {
-          throw new Error(`invalid copy destination texture handle: ${dstH}`);
-        }
-        const srcRef = srcEntry.kind === "defaultTexture"
-          ? { kind: "defaultTexture", surfaceID: srcEntry.surfaceID, configureEpoch: srcEntry.configureEpoch }
-          : srcEntry.host;
-        const dstRef = dstEntry.kind === "defaultTexture"
-          ? { kind: "defaultTexture", surfaceID: dstEntry.surfaceID, configureEpoch: dstEntry.configureEpoch }
-          : dstEntry.host;
+        const srcRef = requireTextureRef(srcH, "copy source");
+        const dstRef = requireTextureRef(dstH, "copy destination");
         const srcTarget = resolveTextureTarget(srcRef);
         const dstTarget = resolveTextureTarget(dstRef);
         if (srcTarget.format !== dstTarget.format) {
@@ -1639,17 +1674,11 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         if (enc.ops === null || enc.activePassHandle !== 0) {
           throw new Error("commandEncoder is finished or has an active render pass");
         }
-        const srcEntry = resources.get(srcH);
-        if (!srcEntry || (srcEntry.kind !== "texture" && srcEntry.kind !== "defaultTexture")) {
-          throw new Error(`invalid readback source texture handle: ${srcH}`);
-        }
+        const srcRef = requireTextureRef(srcH, "readback source");
         const dstEntry = requireEntry(dstH, "buffer");
         if (dstEntry.host.state !== "Live") {
           throw new Error(`readback destination buffer is in state ${dstEntry.host.state}`);
         }
-        const srcRef = srcEntry.kind === "defaultTexture"
-          ? { kind: "defaultTexture", surfaceID: srcEntry.surfaceID, configureEpoch: srcEntry.configureEpoch }
-          : srcEntry.host;
         const srcTarget = resolveTextureTarget(srcRef);
         if (srcTarget.format === FORMAT_RGBA32FLOAT) {
           throw new Error("webgl2: CopyTextureToBuffer does not support rgba32float");
@@ -1680,7 +1709,12 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         const cb = r.f64();
         const ca = r.f64();
         r.str();
-        void storeOp;
+        if (loadOp !== 0) {
+          throw new Error(`unsupported loadOp code: ${loadOp}`);
+        }
+        if (storeOp !== 0) {
+          throw new Error(`unsupported storeOp code: ${storeOp}`);
+        }
         const enc = requireEntry(encH, "commandEncoder");
         if (enc.ops === null || enc.activePassHandle !== 0) {
           throw new Error("commandEncoder is finished or already has an active render pass");
@@ -1831,6 +1865,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       if (!isLive(gen)) return;
       if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
       markContextLost("WebGL2 context lost");
+      flushPendingEvents(gen);
     };
     const onRestored = () => {
       // Device-lost events are terminal for this Go Device instance; listener
@@ -1852,6 +1887,11 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     maxTexDim = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
     uboAlign = gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT) || 256;
     drainGLErrors();
+    if (!ensureGLAliveOrMarkLost()) {
+      flushPendingEvents(gen);
+      settle(false, { stage: "device", noAdapter: false, message: "WebGL2 context lost during open" });
+      return;
+    }
 
     const dbg = gl.getExtension("WEBGL_debug_renderer_info");
     const renderer = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "") : String(gl.getParameter(gl.RENDERER) || "");
@@ -1860,10 +1900,12 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
 
     Promise.resolve().then(() => {
       if (!isLive(gen)) return;
-      if (!isGLAlive()) {
+      if (!ensureGLAliveOrMarkLost()) {
+        flushPendingEvents(gen);
         settle(false, { stage: "device", noAdapter: false, message: "WebGL2 context lost during open" });
         return;
       }
+      flushPendingEvents(gen);
       settle(true, {
         name: renderer,
         driver: vendor,
@@ -1881,10 +1923,17 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
 
   return {
     open(reqID, cb) {
+      const gen = generation;
       try {
         execOpen(reqID, cb);
       } catch (err) {
-        safeCall(() => cb.onAsyncResult(reqID, false, { stage: "device", noAdapter: false, message: errMessage(err) }));
+        const stillOpen = !closed;
+        flushPendingEvents(gen);
+        const shouldReply = stillOpen && isLive(gen);
+        closeFence();
+        if (shouldReply) {
+          safeCall(() => cb.onAsyncResult(reqID, false, { stage: "device", noAdapter: false, message: errMessage(err) }));
+        }
       }
     },
 
@@ -1893,6 +1942,8 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     },
 
     flush(cmdPtr, cmdLen, stagingPtr, stagingLen) {
+      const gen = generation;
+      let errMsg = "";
       try {
         requireGL();
         if (cmdLen === 0) return "";
@@ -1900,19 +1951,28 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         if (!viewDV || !viewU8) return "wasm memory unavailable";
         const reader = new CmdReader(viewDV, viewU8, cmdPtr, cmdPtr + cmdLen);
         while (reader.pos < reader.end) {
+          requireGL();
           const op = reader.u8Val();
           if (execCreateOp(op, reader)) continue;
           if (execReleaseOp(op, reader)) continue;
           if (execQueueOrPassOp(op, reader, stagingPtr, stagingLen)) continue;
           throw new Error(`unknown command opcode: ${op}`);
         }
-        return "";
+        if (!ensureGLAliveOrMarkLost()) {
+          throw new Error("WebGL2 context lost");
+        }
       } catch (err) {
-        return errMessage(err);
+        ensureGLAliveOrMarkLost();
+        errMsg = errMessage(err);
+      } finally {
+        flushPendingEvents(gen);
       }
+      return errMsg;
     },
 
     writeDirect(kind, handle, offsetOrMip, dataPtr, dataLen, metaPtr, metaLen) {
+      const gen = generation;
+      let errMsg = "";
       try {
         requireGL();
         refreshMemory();
@@ -1924,9 +1984,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
           }
           const buf = requireEntry(handle, "buffer");
           writeBufferHost(buf.host, offsetOrMip, data);
-          return "";
-        }
-        if (kind === 1) {
+        } else if (kind === 1) {
           if (metaLen !== WRITE_TEXTURE_META_SIZE) {
             return `invalid writeDirect texture metadata length: ${metaLen}`;
           }
@@ -1940,40 +1998,57 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
           const d = viewDV.getUint32(metaPtr + 28, true);
           const lOff = readSafeU64FromDV(viewDV, metaPtr + 32);
           uploadTexture2D(tex.host, data, ox, oy, oz, lOff, bpr, w, h, d);
-          return "";
+        } else {
+          errMsg = `unknown writeDirect kind: ${kind}`;
         }
-        return `unknown writeDirect kind: ${kind}`;
       } catch (err) {
-        return errMessage(err);
+        ensureGLAliveOrMarkLost();
+        errMsg = errMessage(err);
+      } finally {
+        flushPendingEvents(gen);
       }
+      return errMsg;
     },
 
     syncCall(op, argPtr, argLen, outPtr, outCap) {
+      const gen = generation;
+      let code = -1;
       try {
         refreshMemory();
         if (!viewDV || !viewU8) return -1;
         const argDV = argLen === 0 ? new DataView(cachedBuf, 0, 0) : new DataView(cachedBuf, argPtr, argLen);
         switch (op) {
           case SYNC_CREATE_SURFACE:
-            return handleSyncCreateSurface(argDV);
+            code = handleSyncCreateSurface(argDV);
+            break;
           case SYNC_SURFACE_CAPABILITIES:
-            return handleSyncSurfaceCaps(argDV, outPtr, outCap);
+            code = handleSyncSurfaceCaps(argDV, outPtr, outCap);
+            break;
           case SYNC_CONFIGURE_SURFACE:
-            return handleSyncConfigureSurface(argDV);
+            code = handleSyncConfigureSurface(argDV);
+            break;
           case SYNC_UNCONFIGURE_SURFACE:
-            return handleSyncUnconfigureSurface(argDV);
+            code = handleSyncUnconfigureSurface(argDV);
+            break;
           case SYNC_CURRENT_TEXTURE:
-            return handleSyncCurrentTexture(argDV, outPtr, outCap);
+            code = handleSyncCurrentTexture(argDV, outPtr, outCap);
+            break;
           case SYNC_PRESENT:
-            return handleSyncPresent(argDV, outPtr, outCap);
+            code = handleSyncPresent(argDV, outPtr, outCap);
+            break;
           case SYNC_RELEASE_SURFACE:
-            return handleSyncReleaseSurface(argDV);
+            code = handleSyncReleaseSurface(argDV);
+            break;
           default:
-            return writeSyncError(outPtr, outCap, `unknown syncCall op: ${op}`);
+            code = writeSyncError(outPtr, outCap, `unknown syncCall op: ${op}`);
+            break;
         }
       } catch (err) {
-        return writeSyncError(outPtr, outCap, errMessage(err));
+        code = writeSyncError(outPtr, outCap, errMessage(err));
+      } finally {
+        flushPendingEvents(gen);
       }
+      return code;
     },
 
     mapRead(reqID, bufHandle, offset, size) {
@@ -1988,7 +2063,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         requireGL();
         const entry = requireEntry(bufHandle, "buffer");
         const host = entry.host;
-        if (host.state !== "Live") {
+        if (host.state !== "Live" || (host.usage & BUFFER_USAGE_MAP_READ) === 0) {
           settle(null, `buffer ${bufHandle} is not readable`);
           return;
         }
@@ -2007,7 +2082,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
           let errMsg = "";
           try {
             if (!isLive(gen)) return;
-            if (!isGLAlive()) {
+            if (!ensureGLAliveOrMarkLost()) {
               errMsg = "WebGL2 context lost";
             } else {
               copy = host.cpuData.slice(offset, offset + effSize);
@@ -2017,9 +2092,12 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
             reclaimHost(host);
           }
           if (!isLive(gen)) return;
+          flushPendingEvents(gen);
           settle(copy, errMsg);
         });
       } catch (err) {
+        ensureGLAliveOrMarkLost();
+        flushPendingEvents(gen);
         settle(null, errMessage(err));
       }
     },
@@ -2030,21 +2108,29 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         if (!isLive(gen)) return;
         callbacks.onAsyncResult(reqID, ok, msg || "");
       };
-      if (!isGLAlive()) {
-        Promise.resolve().then(() => settle(false, "WebGL2 context lost or closed"));
+      if (!ensureGLAliveOrMarkLost()) {
+        Promise.resolve().then(() => {
+          flushPendingEvents(gen);
+          settle(false, "WebGL2 context lost or closed");
+        });
         return;
       }
       try {
         gl.finish();
         drainGLErrors();
       } catch (err) {
-        Promise.resolve().then(() => settle(false, errMessage(err)));
+        ensureGLAliveOrMarkLost();
+        Promise.resolve().then(() => {
+          flushPendingEvents(gen);
+          settle(false, errMessage(err));
+        });
         return;
       }
       const targetSeq = jsSubmittedSeq;
       Promise.resolve().then(() => {
         if (!isLive(gen)) return;
-        if (!isGLAlive()) {
+        if (!ensureGLAliveOrMarkLost()) {
+          flushPendingEvents(gen);
           settle(false, "WebGL2 context lost");
           return;
         }
@@ -2054,11 +2140,14 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
           callbacks.onSubmitDone(completedSeq);
         }
         if (!isLive(gen)) return;
+        flushPendingEvents(gen);
         settle(true, "");
       });
     },
 
     pushErrorScope(filter) {
+      const gen = generation;
+      let errMsg = "";
       try {
         requireGL();
         if (filter !== "validation" && filter !== "out-of-memory" && filter !== "internal") {
@@ -2066,10 +2155,13 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         }
         drainGLErrors();
         errorScopeStack.push({ filter, firstError: "" });
-        return "";
       } catch (err) {
-        return errMessage(err);
+        ensureGLAliveOrMarkLost();
+        errMsg = errMessage(err);
+      } finally {
+        flushPendingEvents(gen);
       }
+      return errMsg;
     },
 
     popErrorScope(reqID) {
@@ -2078,21 +2170,37 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         if (!isLive(gen)) return;
         callbacks.onAsyncResult(reqID, ok, msg || "");
       };
-      if (!isGLAlive()) {
-        Promise.resolve().then(() => settle(false, "WebGL2 context lost or closed"));
+      if (!ensureGLAliveOrMarkLost()) {
+        Promise.resolve().then(() => {
+          flushPendingEvents(gen);
+          settle(false, "WebGL2 context lost or closed");
+        });
         return;
       }
       drainGLErrors();
+      if (!ensureGLAliveOrMarkLost()) {
+        Promise.resolve().then(() => {
+          flushPendingEvents(gen);
+          settle(false, "WebGL2 context lost");
+        });
+        return;
+      }
       if (errorScopeStack.length === 0) {
-        Promise.resolve().then(() => settle(false, "error scope stack is empty"));
+        Promise.resolve().then(() => {
+          flushPendingEvents(gen);
+          settle(false, "error scope stack is empty");
+        });
         return;
       }
       const scope = errorScopeStack.pop();
       Promise.resolve().then(() => {
-        if (!isGLAlive()) {
+        if (!isLive(gen)) return;
+        if (!ensureGLAliveOrMarkLost()) {
+          flushPendingEvents(gen);
           settle(false, "WebGL2 context lost");
           return;
         }
+        flushPendingEvents(gen);
         settle(scope.firstError === "", scope.firstError);
       });
     },

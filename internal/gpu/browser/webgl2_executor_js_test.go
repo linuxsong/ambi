@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"errors"
 	"strings"
 	"syscall/js"
 	"testing"
@@ -65,6 +64,7 @@ func installMockWebGL2Harness(t *testing.T) {
     };
     const errQueue = Array.isArray(opts.errorQueue) ? opts.errorQueue.slice() : [];
     let lost = Boolean(opts.initiallyLost);
+    let loseOnClear = Boolean(opts.loseOnClear);
     let nextID = 1;
     const listeners = new Map();
     const textures = new Map();
@@ -262,7 +262,12 @@ func installMockWebGL2Harness(t *testing.T) {
       blendEquationSeparate() {},
       blendFuncSeparate(a, b, c, d) { stats.lastBlendFunc = [a, b, c, d]; },
       clearColor(r, g, b, a) { stats.lastClearColor = [r, g, b, a]; },
-      clear() {},
+      clear() {
+        if (loseOnClear) {
+          loseOnClear = false;
+          lost = true;
+        }
+      },
       createShader: () => ({ id: nextID++ }),
       shaderSource() {},
       compileShader() {},
@@ -333,6 +338,7 @@ func installMockWebGL2Harness(t *testing.T) {
       buffers,
       textures,
       setLost(v) { lost = Boolean(v); },
+      setLoseOnClear(v) { loseOnClear = Boolean(v); },
       pushError(code) { errQueue.push(code); },
       emitLost() {
         lost = true;
@@ -492,8 +498,8 @@ func TestWebGL2ExecutorFailClosedSubsetsReadbackAndMapRead(t *testing.T) {
 		d.Close()
 	}
 
-	// 2. BGRA8 & R8 readback, CopyTextureToBuffer syncing glTarget!=0, MapRead WholeSize + deferred delete.
-	env := js.Global().Call("__ambiMakeMockWebGL2Env", map[string]any{"forceWebGL2": true})
+	// 2. BGRA8 readback, MapRead WholeSize + deferred delete.
+	js.Global().Call("__ambiMakeMockWebGL2Env", map[string]any{"forceWebGL2": true})
 	d, err := Open(context.Background())
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
@@ -567,7 +573,6 @@ func TestWebGL2ExecutorFailClosedSubsetsReadbackAndMapRead(t *testing.T) {
 	if d.Fault() == nil || !strings.Contains(d.Fault().Error(), "rgba32float") {
 		t.Fatalf("expected rgba32float readback rejection, got fault=%v", d.Fault())
 	}
-	_ = env
 }
 
 func TestWebGL2ExecutorContextLostAndErrorScopes(t *testing.T) {
@@ -618,7 +623,78 @@ func TestWebGL2ExecutorContextLostAndErrorScopes(t *testing.T) {
 		t.Fatalf("CompletedSeq advanced across context loss: %d -> %d", completedBefore, d.CompletedSeq())
 	}
 	d.WaitIdle()
-	if !errors.Is(d.Fault(), d.Fault()) {
-		t.Fatal("unexpected Fault inequality")
+	if d.Fault() == nil {
+		t.Fatal("expected non-nil Fault after runtime context loss")
+	}
+	if st, ok := webgpu.StageOf(d.Fault()); !ok || st != webgpu.StageDeviceLost {
+		t.Fatalf("Fault stage after context loss = (%v, %v), want StageDeviceLost", st, ok)
+	}
+
+	// Regression 1: silent context loss without webglcontextlost event is detected by WaitIdle.
+	silentEnv := js.Global().Call("__ambiMakeMockWebGL2Env", map[string]any{"forceWebGL2": true})
+	dSilent, err := Open(context.Background())
+	if err != nil {
+		t.Fatalf("Open(silent) failed: %v", err)
+	}
+	defer dSilent.Close()
+	silentEnv.Call("setLost", true)
+	dSilent.WaitIdle()
+	if !dSilent.DeviceLost() {
+		t.Fatal("expected DeviceLost() == true after silent loss + WaitIdle")
+	}
+	if st, ok := webgpu.StageOf(dSilent.Fault()); !ok || st != webgpu.StageDeviceLost {
+		t.Fatalf("silent loss Fault stage = (%v, %v), want StageDeviceLost", st, ok)
+	}
+
+	// Regression 2: mid-batch context loss during Submit does not advance LastSubmittedSeq.
+	midEnv := js.Global().Call("__ambiMakeMockWebGL2Env", map[string]any{"forceWebGL2": true})
+	dMid, err := Open(context.Background())
+	if err != nil {
+		t.Fatalf("Open(mid-batch) failed: %v", err)
+	}
+	defer dMid.Close()
+	surf, err := dMid.CreateSurface(platform.SurfaceTarget{Kind: platform.SurfaceCanvas, CanvasID: 1})
+	if err != nil {
+		t.Fatalf("CreateSurface(mid-batch) failed: %v", err)
+	}
+	dMid.ConfigureSurface(surf, webgpu.SurfaceConfiguration{
+		Format:    webgpu.TextureFormatRGBA8Unorm,
+		AlphaMode: webgpu.AlphaModeOpaque,
+		Width:     16,
+		Height:    16,
+	})
+	tex, status := dMid.CurrentTexture(surf)
+	if tex == 0 || status != webgpu.SurfaceStatusOptimal {
+		t.Fatalf("CurrentTexture(mid-batch) = (%d, %v), want non-zero Optimal", tex, status)
+	}
+	view := dMid.CreateTextureView(tex)
+	seqBefore := dMid.LastSubmittedSeq()
+	midEnv.Call("setLoseOnClear", true)
+	enc := dMid.CreateCommandEncoder()
+	pass := dMid.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+		ColorAttachment: webgpu.RenderPassColorAttachment{
+			View:           view,
+			LoadOperation:  webgpu.LoadOperationClear,
+			StoreOperation: webgpu.StoreOperationStore,
+			ClearValue:     webgpu.Color{Red: 0, Green: 0, Blue: 0, Alpha: 1},
+		},
+	})
+	dMid.SetScissorRect(pass, 0, 0, 8, 8)
+	dMid.EndRenderPass(pass)
+	cmd := dMid.Finish(enc)
+	dMid.ReleaseCommandEncoder(enc)
+	dMid.Submit(cmd)
+	dMid.ReleaseCommandBuffer(cmd)
+	dMid.ReleaseTextureView(view)
+	dMid.ReleaseTexture(tex)
+	dMid.ReleaseSurface(surf)
+	if dMid.LastSubmittedSeq() != seqBefore {
+		t.Fatalf("LastSubmittedSeq advanced across mid-batch loss: %d -> %d", seqBefore, dMid.LastSubmittedSeq())
+	}
+	if !dMid.DeviceLost() {
+		t.Fatal("expected DeviceLost() == true after mid-batch loss")
+	}
+	if st, ok := webgpu.StageOf(dMid.Fault()); !ok || st != webgpu.StageDeviceLost {
+		t.Fatalf("mid-batch loss Fault stage = (%v, %v), want StageDeviceLost", st, ok)
 	}
 }

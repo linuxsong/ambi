@@ -1482,6 +1482,10 @@ export function createGPUExecutor(opts = {}) {
     return phase !== "closed" && gen === facadeGen;
   }
 
+  function activeDelegate() {
+    return phase === "open" ? delegate : null;
+  }
+
   function closeFacade() {
     phase = "closed";
     facadeGen += 1;
@@ -1516,62 +1520,16 @@ export function createGPUExecutor(opts = {}) {
       safeCall(() => cb.onAsyncResult(reqID, false, payload));
       return;
     }
-    const gl2 = execMod.createWebGL2Executor({
-      canvases,
-      getWasmMemory,
-      preserveDrawingBuffer: Boolean(preserveDrawingBuffer),
-      shaders: shadersMod,
-    });
-    delegate = gl2;
-    gl2.open(reqID, {
-      onSubmitDone(seq) {
-        if (!isFacadeLive(gen)) return;
-        cb.onSubmitDone(seq);
-      },
-      onMapDone(rID, data, err) {
-        if (!isFacadeLive(gen)) return;
-        cb.onMapDone(rID, data, err);
-      },
-      onDeviceEvent(kind, msg) {
-        if (!isFacadeLive(gen)) return;
-        safeCall(() => cb.onDeviceEvent(kind, msg));
-        if (kind === 2 && phase === "opening") {
-          closeFacade();
-        }
-      },
-      onAsyncResult(rID, ok, payload) {
-        if (!isFacadeLive(gen)) return;
-        if (phase !== "opening") {
-          safeCall(() => cb.onAsyncResult(rID, ok, payload));
-          return;
-        }
-        if (ok) {
-          phase = "open";
-          safeCall(() => cb.onAsyncResult(rID, true, payload));
-          return;
-        }
-        closeFacade();
-        safeCall(() => cb.onAsyncResult(rID, false, reportGL2Err ? payload : primaryErr));
-      },
-    });
-  }
-
-  return {
-    open(reqID, cb) {
-      if (phase !== "idle") {
-        closeFacade();
-        safeCall(() => cb.onAsyncResult(reqID, false, { stage: "device", noAdapter: false, message: "executor already opened or closed" }));
-        return;
-      }
-      phase = "opening";
-      const gen = facadeGen;
-      if (forceWebGL2) {
-        openWebGL2(gen, reqID, cb, null, true);
-        return;
-      }
-      const gpuExec = createWebGPU({ canvases, getWasmMemory });
-      delegate = gpuExec;
-      gpuExec.open(reqID, {
+    let gl2;
+    try {
+      gl2 = execMod.createWebGL2Executor({
+        canvases,
+        getWasmMemory,
+        preserveDrawingBuffer: Boolean(preserveDrawingBuffer),
+        shaders: shadersMod,
+      });
+      delegate = gl2;
+      gl2.open(reqID, {
         onSubmitDone(seq) {
           if (!isFacadeLive(gen)) return;
           cb.onSubmitDone(seq);
@@ -1598,15 +1556,78 @@ export function createGPUExecutor(opts = {}) {
             safeCall(() => cb.onAsyncResult(rID, true, payload));
             return;
           }
-          const old = delegate;
-          delegate = null;
-          if (old) {
-            safeCall(() => old.cancelOpen());
-            safeCall(() => old.dispose());
-          }
-          openWebGL2(gen, rID, cb, payload, false);
+          closeFacade();
+          safeCall(() => cb.onAsyncResult(rID, false, reportGL2Err ? payload : primaryErr));
         },
       });
+    } catch (err) {
+      if (!isFacadeLive(gen)) return;
+      closeFacade();
+      const payload = reportGL2Err
+        ? { stage: "device", noAdapter: false, message: errMessage(err) }
+        : primaryErr;
+      safeCall(() => cb.onAsyncResult(reqID, false, payload));
+    }
+  }
+
+  return {
+    open(reqID, cb) {
+      if (phase !== "idle") {
+        closeFacade();
+        safeCall(() => cb.onAsyncResult(reqID, false, { stage: "device", noAdapter: false, message: "executor already opened or closed" }));
+        return;
+      }
+      phase = "opening";
+      const gen = facadeGen;
+      if (forceWebGL2) {
+        openWebGL2(gen, reqID, cb, null, true);
+        return;
+      }
+      let gpuExec;
+      try {
+        gpuExec = createWebGPU({ canvases, getWasmMemory });
+        delegate = gpuExec;
+        gpuExec.open(reqID, {
+          onSubmitDone(seq) {
+            if (!isFacadeLive(gen)) return;
+            cb.onSubmitDone(seq);
+          },
+          onMapDone(rID, data, err) {
+            if (!isFacadeLive(gen)) return;
+            cb.onMapDone(rID, data, err);
+          },
+          onDeviceEvent(kind, msg) {
+            if (!isFacadeLive(gen)) return;
+            safeCall(() => cb.onDeviceEvent(kind, msg));
+            if (kind === 2 && phase === "opening") {
+              closeFacade();
+            }
+          },
+          onAsyncResult(rID, ok, payload) {
+            if (!isFacadeLive(gen)) return;
+            if (phase !== "opening") {
+              safeCall(() => cb.onAsyncResult(rID, ok, payload));
+              return;
+            }
+            if (ok) {
+              phase = "open";
+              safeCall(() => cb.onAsyncResult(rID, true, payload));
+              return;
+            }
+            const old = delegate;
+            delegate = null;
+            if (old) {
+              safeCall(() => old.cancelOpen());
+              safeCall(() => old.dispose());
+            }
+            openWebGL2(gen, rID, cb, payload, false);
+          },
+        });
+      } catch (err) {
+        if (!isFacadeLive(gen)) return;
+        closeFacade();
+        safeCall(() => cb.onAsyncResult(reqID, false, { stage: "device", noAdapter: false, message: errMessage(err) }));
+      }
     },
 
     cancelOpen() {
@@ -1614,38 +1635,45 @@ export function createGPUExecutor(opts = {}) {
     },
 
     flush(cmdPtr, cmdLen, stagingPtr, stagingLen) {
-      if (phase !== "open" || !delegate) return NOT_OPEN_ERR;
-      return delegate.flush(cmdPtr, cmdLen, stagingPtr, stagingLen);
+      const target = activeDelegate();
+      if (!target) return NOT_OPEN_ERR;
+      return target.flush(cmdPtr, cmdLen, stagingPtr, stagingLen);
     },
 
     writeDirect(kind, handle, offsetOrMip, dataPtr, dataLen, metaPtr, metaLen) {
-      if (phase !== "open" || !delegate) return NOT_OPEN_ERR;
-      return delegate.writeDirect(kind, handle, offsetOrMip, dataPtr, dataLen, metaPtr, metaLen);
+      const target = activeDelegate();
+      if (!target) return NOT_OPEN_ERR;
+      return target.writeDirect(kind, handle, offsetOrMip, dataPtr, dataLen, metaPtr, metaLen);
     },
 
     syncCall(op, argPtr, argLen, outPtr, outCap) {
-      if (phase !== "open" || !delegate) return -1;
-      return delegate.syncCall(op, argPtr, argLen, outPtr, outCap);
+      const target = activeDelegate();
+      if (!target) return -1;
+      return target.syncCall(op, argPtr, argLen, outPtr, outCap);
     },
 
     mapRead(reqID, bufHandle, offset, size) {
-      if (phase !== "open" || !delegate) return;
-      delegate.mapRead(reqID, bufHandle, offset, size);
+      const target = activeDelegate();
+      if (!target) return;
+      target.mapRead(reqID, bufHandle, offset, size);
     },
 
     waitIdle(reqID) {
-      if (phase !== "open" || !delegate) return;
-      delegate.waitIdle(reqID);
+      const target = activeDelegate();
+      if (!target) return;
+      target.waitIdle(reqID);
     },
 
     pushErrorScope(filter) {
-      if (phase !== "open" || !delegate) return NOT_OPEN_ERR;
-      return delegate.pushErrorScope(filter);
+      const target = activeDelegate();
+      if (!target) return NOT_OPEN_ERR;
+      return target.pushErrorScope(filter);
     },
 
     popErrorScope(reqID) {
-      if (phase !== "open" || !delegate) return;
-      delegate.popErrorScope(reqID);
+      const target = activeDelegate();
+      if (!target) return;
+      target.popErrorScope(reqID);
     },
 
     dispose() {

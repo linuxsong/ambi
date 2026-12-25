@@ -26,20 +26,21 @@ var (
 
 // Window owns a retained node tree, four-stage frame pipeline, and exported scene.
 type Window struct {
-	id             uint64
-	app            *App
-	pipeline       *framePipeline
-	fonts          *text.FontSystem
-	active         bool
-	hidden         bool
-	closed         bool
-	headless       bool
-	hideGen        uint64
-	onNeedsFrame   func()
-	input          inputRouter
-	focus          focusState
-	errLedger      errorLedger
-	mountedActions map[string]windowAction
+	id                 uint64
+	app                *App
+	pipeline           *framePipeline
+	fonts              *text.FontSystem
+	active             bool
+	hidden             bool
+	closed             bool
+	headless           bool
+	hideGen            uint64
+	nextOverlayOpenSeq uint64
+	onNeedsFrame       func()
+	input              inputRouter
+	focus              focusState
+	errLedger          errorLedger
+	mountedActions     map[string]windowAction
 }
 
 func (w *Window) flushPostEventsIfSafe() {
@@ -66,11 +67,15 @@ func (w *Window) hide() {
 	}
 	w.hidden = true
 	w.hideGen++
+	epoch := w.input.deactivateActionEpoch()
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
+		w.enqueueDeactivateDismissOverlays(epoch)
+		w.wakeIfPendingDeferredWork()
 		return
 	}
 	w.input.retireAll(deliveryNotify)
+	w.enqueueDeactivateDismissOverlays(epoch)
 	w.flushPostAndPendingAtSafeExit()
 }
 
@@ -96,7 +101,9 @@ func (w *Window) setActive(active bool) {
 	}
 	w.active = active
 	if !active {
+		epoch := w.input.deactivateActionEpoch()
 		w.input.retireAll(deliveryNotify)
+		w.enqueueDeactivateDismissOverlays(epoch)
 		w.flushPostAndPendingAtSafeExit()
 	}
 }
@@ -469,6 +476,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		headless: true,
 	}
 	win.input.win = win
+	win.input.actionEpoch = 1
 	tree.win = win
 	pipe.win = win
 

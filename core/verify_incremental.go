@@ -586,6 +586,10 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		src *RenderNode
 		dst *RenderNode
 	}
+	var overlayPairs []struct {
+		src *RenderNode
+		dst *RenderNode
+	}
 	var cloneNode func(src, parent *RenderNode) *RenderNode
 	cloneNode = func(src, parent *RenderNode) *RenderNode {
 		if src == nil || src.flags&flagDead != 0 {
@@ -617,6 +621,12 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 			}
 			if src.cold != nil && src.cold.roving != nil {
 				rovingPairs = append(rovingPairs, struct {
+					src *RenderNode
+					dst *RenderNode
+				}{src: src, dst: dst})
+			}
+			if src.cold != nil && src.cold.overlay != nil {
+				overlayPairs = append(overlayPairs, struct {
 					src *RenderNode
 					dst *RenderNode
 				}{src: src, dst: dst})
@@ -667,6 +677,11 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	for _, pair := range rovingPairs {
 		if oldID := pair.src.cold.roving.lastFocused; oldID != 0 {
 			pair.dst.cold.roving.lastFocused = idMap[oldID]
+		}
+	}
+	for _, pair := range overlayPairs {
+		if oldHost := pair.src.cold.overlay.anchorHostOverlay; oldHost != 0 {
+			pair.dst.cold.overlay.anchorHostOverlay = idMap[oldHost]
 		}
 	}
 	return refTree
@@ -1106,6 +1121,13 @@ func compareNodeOverlay(
 	}
 	if mappedVis != ro.lastMatchSig.visualRootID {
 		return mismatchf("%s overlayCold lastMatchSig.visualRootID main=%d mapped=%d ref=%d", path, mo.lastMatchSig.visualRootID, mappedVis, ro.lastMatchSig.visualRootID)
+	}
+	var mappedAnchorHost NodeID
+	if mo.anchorHostOverlay != 0 {
+		mappedAnchorHost = mainToRef[mo.anchorHostOverlay]
+	}
+	if mappedAnchorHost != ro.anchorHostOverlay {
+		return mismatchf("%s overlayCold anchorHostOverlay main=%d mapped=%d ref=%d", path, mo.anchorHostOverlay, mappedAnchorHost, ro.anchorHostOverlay)
 	}
 	if (mo.layoutErr == nil) != (ro.layoutErr == nil) {
 		return mismatchf("%s overlayCold layoutErr presence main=%v ref=%v", path, mo.layoutErr, ro.layoutErr)

@@ -73,3 +73,100 @@ func TestOverlayActiveHoverZeroAllocs(t *testing.T) {
 		t.Fatalf("Layouts advanced during overlay hover switch: %d -> %d", layoutsBefore, pipe.counters.Layouts)
 	}
 }
+
+func TestOverlayInteractZeroAllocs(t *testing.T) {
+	itemStyle := NewStyle().Width(100).Height(36).Background(RGB(0x222222)).Build()
+	trigRef, itemRef := NewRef(), NewRef()
+	dismissHits := 0
+	rootEl := Column(
+		RovingGroup(RovingOptions{}, Column(
+			Div().Ref(trigRef).Focusable(true).Style(itemStyle),
+			Div().Focusable(true).Style(itemStyle),
+		)),
+		Div().Focusable(true).Style(itemStyle),
+		Overlay(OverlaySpec{
+			AnchorRef:             trigRef,
+			TriggerRef:            trigRef,
+			Placement:             OverlayBelow,
+			Gap:                   4,
+			DismissOnOutsideClick: true,
+			ConsumeOutsideClick:   true,
+			DismissOnEscape:       true,
+			FocusOnOpen:           true,
+			RestoreFocus:          true,
+			OnDismiss: func(*Cx) {
+				dismissHits++
+			},
+			Content: func(*Cx) Element {
+				return Div().Ref(itemRef).Focusable(true).Style(itemStyle)
+			},
+		}),
+	)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 rootEl,
+		Width:                400,
+		Height:               300,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+	w := hc.win
+	tree := w.pipeline.tree
+
+	// Warm all steady-state scratch slices and hover/focus buffers.
+	var tabBuf [32]NodeID
+	_ = collectAllTabStops(tree, tree.rootNode(), tabBuf[:0])
+	ptInside := Point{X: 40, Y: 55}
+	ptOutside := Point{X: 300, Y: 250}
+	w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: ptInside})
+	w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptInside})
+	w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptInside})
+	w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptOutside})
+	w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 310, Y: 250}})
+	w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 310, Y: 250}})
+	w.sendKey(KeyEvent{Key: KeyEscape})
+	w.sendKey(KeyEvent{Key: KeyEscape, Repeat: true})
+	hc.Frame()
+
+	// 1. Steady-state semantic Tab order collection with active overlay + RovingGroup.
+	tabAllocs := testing.AllocsPerRun(100, func() {
+		stops := collectAllTabStops(tree, tree.rootNode(), tabBuf[:0])
+		if len(stops) != 3 {
+			t.Fatalf("tab stops len = %d, want 3", len(stops))
+		}
+	})
+	if tabAllocs != 0 {
+		t.Fatalf("collectAllTabStops with active overlay allocated %v allocs/op, want 0", tabAllocs)
+	}
+
+	// 2. Steady-state inside overlay click + outside consumed click + move + release.
+	dismissHits = 0
+	ptrAllocs := testing.AllocsPerRun(100, func() {
+		w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptInside})
+		w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptInside})
+		w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptOutside})
+		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 310, Y: 250}})
+		w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 310, Y: 250}})
+	})
+	if ptrAllocs != 0 {
+		t.Fatalf("overlay outside/inside pointer interaction allocated %v allocs/op, want 0", ptrAllocs)
+	}
+	if dismissHits == 0 {
+		t.Fatal("expected outside clicks to invoke OnDismiss")
+	}
+
+	// 3. Steady-state L3.5 Escape + Repeat interception.
+	dismissHits = 0
+	keyAllocs := testing.AllocsPerRun(100, func() {
+		w.sendKey(KeyEvent{Key: KeyEscape})
+		w.sendKey(KeyEvent{Key: KeyEscape, Repeat: true})
+	})
+	if keyAllocs != 0 {
+		t.Fatalf("overlay Escape + Repeat dispatch allocated %v allocs/op, want 0", keyAllocs)
+	}
+	if dismissHits == 0 {
+		t.Fatal("expected Escape to invoke OnDismiss")
+	}
+}

@@ -373,27 +373,33 @@ func TestOverlayGeometryFlipRTLBesideAndMatchWidth(t *testing.T) {
 func TestOverlayFailClosedLimitsAndVerifyGuard(t *testing.T) {
 	t.Parallel()
 
-	t.Run("nine_deferred_fields_and_invalid_enums_and_nonfinite_dedup", func(t *testing.T) {
+	t.Run("deferred_fields_combination_rules_and_nonfinite_dedup", func(t *testing.T) {
 		t.Parallel()
 		nanPt := Point{X: float32(math.NaN()), Y: 0}
 		infRect := Rect{X: 0, Y: float32(math.Inf(1)), Width: 10, Height: 10}
+		trigRef := NewRef()
+		noopDismiss := func(*Cx) {}
 		cases := []struct {
-			name string
-			spec OverlaySpec
+			name    string
+			spec    OverlaySpec
+			wantErr error
 		}{
-			{"modal", OverlaySpec{Modal: true}},
-			{"scrim_without_modal", OverlaySpec{Scrim: true}},
-			{"dismiss_outside", OverlaySpec{DismissOnOutsideClick: true}},
-			{"dismiss_escape", OverlaySpec{DismissOnEscape: true}},
-			{"trap_focus", OverlaySpec{TrapFocus: true}},
-			{"focus_on_open", OverlaySpec{FocusOnOpen: true}},
-			{"restore_focus", OverlaySpec{RestoreFocus: true}},
-			{"surface_policy", OverlaySpec{SurfacePolicy: OverlayNativeIfAvailable}},
-			{"on_dismiss", OverlaySpec{OnDismiss: func(*Cx) {}}},
-			{"invalid_placement", OverlaySpec{Placement: OverlayPlacement(99)}},
-			{"invalid_surface_policy", OverlaySpec{SurfacePolicy: OverlaySurfacePolicy(99)}},
-			{"nan_position", OverlaySpec{Position: &nanPt}},
-			{"inf_anchor_rect", OverlaySpec{AnchorRect: &infRect}},
+			{"modal", OverlaySpec{Modal: true}, errOverlayDeferredField},
+			{"scrim_without_modal", OverlaySpec{Scrim: true}, errOverlayDeferredField},
+			{"trap_focus", OverlaySpec{TrapFocus: true}, errOverlayDeferredField},
+			{"surface_policy", OverlaySpec{SurfacePolicy: OverlayNativeIfAvailable}, errOverlayDeferredField},
+			{"invalid_placement", OverlaySpec{Placement: OverlayPlacement(99)}, errOverlayInvalidPlacement},
+			{"invalid_surface_policy", OverlaySpec{SurfacePolicy: OverlaySurfacePolicy(99)}, errOverlayInvalidSurfacePolicy},
+			{"nan_position", OverlaySpec{Position: &nanPt}, errOverlayInvalidPosition},
+			{"inf_anchor_rect", OverlaySpec{AnchorRect: &infRect}, errOverlayInvalidAnchorRect},
+			{"conflicting_trigger", OverlaySpec{TriggerRef: trigRef, TriggerNode: 1}, errOverlayConflictingTrigger},
+			{"missing_on_dismiss_outside", OverlaySpec{DismissOnOutsideClick: true}, errOverlayMissingOnDismiss},
+			{"missing_on_dismiss_escape", OverlaySpec{DismissOnEscape: true}, errOverlayMissingOnDismiss},
+			{"missing_on_dismiss_consume", OverlaySpec{ConsumeOutsideClick: true}, errOverlayMissingOnDismiss},
+			{"passthrough_focus_on_open", OverlaySpec{PassThrough: true, FocusOnOpen: true}, errOverlayPassThroughConflict},
+			{"passthrough_restore_focus", OverlaySpec{PassThrough: true, RestoreFocus: true}, errOverlayPassThroughConflict},
+			{"passthrough_consume_outside", OverlaySpec{PassThrough: true, DismissOnOutsideClick: true, ConsumeOutsideClick: true, OnDismiss: noopDismiss}, errOverlayPassThroughConflict},
+			{"consume_without_dismiss_or_modal", OverlaySpec{ConsumeOutsideClick: true, OnDismiss: noopDismiss}, errOverlayInvalidConsumeOutsideClick},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -417,6 +423,9 @@ func TestOverlayFailClosedLimitsAndVerifyGuard(t *testing.T) {
 				}
 				if got := len(hc.Errors()); got != 1 {
 					t.Fatalf("Errors len = %d (%v), want 1", got, hc.Errors())
+				}
+				if !errors.Is(hc.Errors()[0], tc.wantErr) {
+					t.Fatalf("Errors[0] = %v, want %v", hc.Errors()[0], tc.wantErr)
 				}
 				if len(hc.win.pipeline.tree.overlays) != 0 {
 					t.Fatalf("rejected overlay published to tree.overlays")

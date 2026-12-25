@@ -320,9 +320,14 @@
       "target_package": "ambi/core",
       "target_stage": "M1.3",
       "disposition": "REPLACED",
-      "status": "PLANNED",
-      "verification_tests": [],
-      "notes": "Replaced by unified core.Overlay(OverlaySpec) with lazy *Ref anchors"
+      "status": "VERIFIED",
+      "verification_tests": [
+        "dev/overlay_test.go:TestOverlayBlackBoxGeometryCutoffAndReject",
+        "dev/overlay_test.go:TestOverlayBlackBoxInteractWorkflowAndLifecycle",
+        "core/overlay_interact_test.go:TestOverlayInteractOutsideClickAndConsume",
+        "core/overlay_interact_test.go:TestOverlayInteractTabOrderAndOracle"
+      ],
+      "notes": "Replaced by unified core.Overlay(OverlaySpec) with lazy *Ref anchors, outside-click/Escape/deactivate dismissal, semantic Tab order, and FocusOnOpen/RestoreFocus lifecycle (M1.3b-2a + M1.3b-2b)"
     },
     {
       "legacy_type": "*NavigationStackElement[T]",
@@ -1036,8 +1041,14 @@
       "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/core",
       "target_stage": "M1.3",
-      "status": "PLANNED",
-      "verification_tests": []
+      "status": "VERIFIED",
+      "verification_tests": [
+        "dev/overlay_test.go:TestOverlayBlackBoxInteractWorkflowAndLifecycle",
+        "core/overlay_interact_test.go:TestOverlayInteractActionEpochReentrancyAndWake",
+        "core/overlay_interact_test.go:TestOverlayInteractKeyboardActivationAndEscape",
+        "core/overlay_interact_test.go:TestOverlayInteractOutsideClickAndConsume"
+      ],
+      "notes": "Core pointerLeft, key bubble, L2 activation, context menu, and overlay dismiss sync callback liveness checks, dispatchRevoked guards, and panic-safe wake defers verified in M1.3b-2b"
     },
     {
       "id": "WO1-A2-key-isolation",
@@ -1234,8 +1245,12 @@
       "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/core",
       "target_stage": "M1.3",
-      "status": "PLANNED",
-      "verification_tests": []
+      "status": "PARTIAL",
+      "verification_tests": [
+        "dev/overlay_test.go:TestOverlayBlackBoxInteractWorkflowAndLifecycle/cross_layer_restore_focus_inheritance_and_pointer_leave_liveness",
+        "core/overlay_interact_test.go:TestOverlayInteractFocusLifecycle/restore_focus_roving_fallback_and_wo10_p1_cross_layer_inheritance"
+      ],
+      "notes": "M1.3b-2b landed non-modal cross-layer focus restoration inheritance (inheritedFallback) and the source-level nodeBlockedByModalOverlay gate seam; full modal blocking and modal dismissal isolation complete in M1.3b-2c"
     },
     {
       "id": "WO12-R10-P0-07-agentSession-once-replayable",

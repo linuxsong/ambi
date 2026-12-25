@@ -37,9 +37,8 @@ type PlacedOverlay struct {
 }
 
 // OverlaySpec declares an overlay layer positioned relative to an anchor.
-// In M1.3b-2a only pure geometry, placement, flipping, layered reconciliation,
-// top-layer rendering, and passive/PassThrough semantics are active; the nine
-// deferred modal/dismiss/focus/native-surface fields are fail-closed rejected.
+// Modal, Scrim, TrapFocus, and non-default SurfacePolicy remain rejected
+// fail-closed until M1.3b-2c / ADR-087.
 type OverlaySpec struct {
 	Content     func(*Cx) Element
 	AnchorNode  NodeID
@@ -52,16 +51,21 @@ type OverlaySpec struct {
 	PassThrough bool
 	OnPlaced    func(*Cx, PlacedOverlay)
 
-	// Deferred fields rejected fail-closed in M1.3b-2a.
-	Modal                 bool
-	Scrim                 bool
+	// Interactive dismiss and focus lifecycle fields.
 	DismissOnOutsideClick bool
+	ConsumeOutsideClick   bool
 	DismissOnEscape       bool
-	TrapFocus             bool
 	FocusOnOpen           bool
 	RestoreFocus          bool
-	SurfacePolicy         OverlaySurfacePolicy
+	TriggerRef            *Ref
+	TriggerNode           NodeID
 	OnDismiss             func(*Cx)
+
+	// Deferred modal and native surface fields rejected fail-closed in M1.3b-2b.
+	Modal         bool
+	Scrim         bool
+	TrapFocus     bool
+	SurfacePolicy OverlaySurfacePolicy
 }
 
 type overlayElement struct {
@@ -112,6 +116,10 @@ const (
 	ovRejectMaxRounds
 	ovRejectAnchorCycle
 	ovRejectMaxLayers
+	ovRejectConflictingTrigger
+	ovRejectMissingOnDismiss
+	ovRejectPassThroughConflict
+	ovRejectInvalidConsumeOutsideClick
 )
 
 type overlayDiagSig struct {
@@ -122,13 +130,8 @@ type overlayDiagSig struct {
 const (
 	ovFieldModal uint64 = 1 << iota
 	ovFieldScrim
-	ovFieldDismissOutside
-	ovFieldDismissEscape
 	ovFieldTrapFocus
-	ovFieldFocusOnOpen
-	ovFieldRestoreFocus
 	ovFieldSurfacePolicy
-	ovFieldOnDismiss
 )
 
 type overlaySnapshot struct {
@@ -144,15 +147,18 @@ type overlaySnapshot struct {
 	matchWidth            bool
 	passThrough           bool
 	onPlaced              func(*Cx, PlacedOverlay)
-	modal                 bool
-	scrim                 bool
 	dismissOnOutsideClick bool
+	consumeOutsideClick   bool
 	dismissOnEscape       bool
-	trapFocus             bool
 	focusOnOpen           bool
 	restoreFocus          bool
+	triggerRef            *Ref
+	triggerNode           NodeID
+	onDismiss             func(*Cx)
+	modal                 bool
+	scrim                 bool
+	trapFocus             bool
 	surfacePolicy         OverlaySurfacePolicy
-	hasOnDismiss          bool
 }
 
 func snapshotOverlaySpec(spec OverlaySpec) overlaySnapshot {
@@ -165,15 +171,18 @@ func snapshotOverlaySpec(spec OverlaySpec) overlaySnapshot {
 		matchWidth:            spec.MatchWidth,
 		passThrough:           spec.PassThrough,
 		onPlaced:              spec.OnPlaced,
-		modal:                 spec.Modal,
-		scrim:                 spec.Scrim,
 		dismissOnOutsideClick: spec.DismissOnOutsideClick,
+		consumeOutsideClick:   spec.ConsumeOutsideClick,
 		dismissOnEscape:       spec.DismissOnEscape,
-		trapFocus:             spec.TrapFocus,
 		focusOnOpen:           spec.FocusOnOpen,
 		restoreFocus:          spec.RestoreFocus,
+		triggerRef:            spec.TriggerRef,
+		triggerNode:           spec.TriggerNode,
+		onDismiss:             spec.OnDismiss,
+		modal:                 spec.Modal,
+		scrim:                 spec.Scrim,
+		trapFocus:             spec.TrapFocus,
 		surfacePolicy:         spec.SurfacePolicy,
-		hasOnDismiss:          spec.OnDismiss != nil,
 	}
 	if spec.AnchorRect != nil {
 		snap.anchorRect = *spec.AnchorRect
@@ -194,26 +203,11 @@ func (s overlaySnapshot) deferredFieldMask() uint64 {
 	if s.scrim {
 		mask |= ovFieldScrim
 	}
-	if s.dismissOnOutsideClick {
-		mask |= ovFieldDismissOutside
-	}
-	if s.dismissOnEscape {
-		mask |= ovFieldDismissEscape
-	}
 	if s.trapFocus {
 		mask |= ovFieldTrapFocus
 	}
-	if s.focusOnOpen {
-		mask |= ovFieldFocusOnOpen
-	}
-	if s.restoreFocus {
-		mask |= ovFieldRestoreFocus
-	}
 	if s.surfacePolicy != OverlayInWindow {
 		mask |= ovFieldSurfacePolicy
-	}
-	if s.hasOnDismiss {
-		mask |= ovFieldOnDismiss
 	}
 	return mask
 }
@@ -231,15 +225,18 @@ func overlaySpecEqual(a, b overlaySnapshot) bool {
 		a.matchWidth == b.matchWidth &&
 		a.passThrough == b.passThrough &&
 		(a.onPlaced != nil) == (b.onPlaced != nil) &&
-		a.modal == b.modal &&
-		a.scrim == b.scrim &&
 		a.dismissOnOutsideClick == b.dismissOnOutsideClick &&
+		a.consumeOutsideClick == b.consumeOutsideClick &&
 		a.dismissOnEscape == b.dismissOnEscape &&
-		a.trapFocus == b.trapFocus &&
 		a.focusOnOpen == b.focusOnOpen &&
 		a.restoreFocus == b.restoreFocus &&
-		a.surfacePolicy == b.surfacePolicy &&
-		a.hasOnDismiss == b.hasOnDismiss
+		a.triggerRef == b.triggerRef &&
+		a.triggerNode == b.triggerNode &&
+		(a.onDismiss != nil) == (b.onDismiss != nil) &&
+		a.modal == b.modal &&
+		a.scrim == b.scrim &&
+		a.trapFocus == b.trapFocus &&
+		a.surfacePolicy == b.surfacePolicy
 }
 
 func pointBitsEqual(a, b Point) bool {
@@ -254,16 +251,20 @@ func rectBitsEqual(a, b Rect) bool {
 }
 
 var (
-	errOverlayDeferredField        = errors.New("core: overlay field is not supported in this phase")
-	errOverlayInvalidPlacement     = errors.New("core: overlay placement is out of range")
-	errOverlayInvalidSurfacePolicy = errors.New("core: overlay surface policy is out of range")
-	errOverlayInvalidPosition      = errors.New("core: overlay position must be finite")
-	errOverlayInvalidAnchorRect    = errors.New("core: overlay anchor rect must be finite")
-	errOverlaySelfAnchor           = errors.New("core: overlay cannot anchor to itself or a descendant")
-	errOverlayMaxRoundsExceeded    = errors.New("core: overlay anchor resolution exceeded maximum rounds")
-	errOverlayAnchorCycle          = errors.New("core: overlay anchor dependency cycle detected")
-	errOverlayMaxLayersExceeded    = errors.New("core: active overlay count exceeded maximum limit")
-	errOverlayTopologyRestart      = errors.New("core: overlay topology restart")
+	errOverlayDeferredField              = errors.New("core: overlay field is not supported in this phase")
+	errOverlayInvalidPlacement           = errors.New("core: overlay placement is out of range")
+	errOverlayInvalidSurfacePolicy       = errors.New("core: overlay surface policy is out of range")
+	errOverlayInvalidPosition            = errors.New("core: overlay position must be finite")
+	errOverlayInvalidAnchorRect          = errors.New("core: overlay anchor rect must be finite")
+	errOverlaySelfAnchor                 = errors.New("core: overlay cannot anchor to itself or a descendant")
+	errOverlayMaxRoundsExceeded          = errors.New("core: overlay anchor resolution exceeded maximum rounds")
+	errOverlayAnchorCycle                = errors.New("core: overlay anchor dependency cycle detected")
+	errOverlayMaxLayersExceeded          = errors.New("core: active overlay count exceeded maximum limit")
+	errOverlayConflictingTrigger         = errors.New("core: overlay cannot set both TriggerRef and TriggerNode")
+	errOverlayMissingOnDismiss           = errors.New("core: overlay dismiss options require OnDismiss")
+	errOverlayPassThroughConflict        = errors.New("core: pass-through overlay cannot enable FocusOnOpen, RestoreFocus, or ConsumeOutsideClick")
+	errOverlayInvalidConsumeOutsideClick = errors.New("core: ConsumeOutsideClick requires DismissOnOutsideClick or Modal")
+	errOverlayTopologyRestart            = errors.New("core: overlay topology restart")
 )
 
 func isOverlayTopologyRestart(v any) bool {
@@ -272,6 +273,34 @@ func isOverlayTopologyRestart(v any) bool {
 	}
 	err, ok := v.(error)
 	return ok && errors.Is(err, errOverlayTopologyRestart)
+}
+
+func (s overlaySnapshot) missingOnDismissMask() uint64 {
+	var mask uint64
+	if s.dismissOnOutsideClick {
+		mask |= 1 << 0
+	}
+	if s.dismissOnEscape {
+		mask |= 1 << 1
+	}
+	if s.consumeOutsideClick {
+		mask |= 1 << 2
+	}
+	return mask
+}
+
+func (s overlaySnapshot) passThroughConflictMask() uint64 {
+	var mask uint64
+	if s.focusOnOpen {
+		mask |= 1 << 0
+	}
+	if s.restoreFocus {
+		mask |= 1 << 1
+	}
+	if s.consumeOutsideClick {
+		mask |= 1 << 2
+	}
+	return mask
 }
 
 func validateOverlaySpec(s overlaySnapshot) (overlayDiagSig, error) {
@@ -292,6 +321,24 @@ func validateOverlaySpec(s overlaySnapshot) (overlayDiagSig, error) {
 	}
 	if s.hasAnchorRect && (!isFinite(s.anchorRect.X) || !isFinite(s.anchorRect.Y) || !isFinite(s.anchorRect.Width) || !isFinite(s.anchorRect.Height)) {
 		return overlayDiagSig{code: ovRejectInvalidAnchorRect}, errOverlayInvalidAnchorRect
+	}
+	if s.triggerRef != nil && s.triggerNode != 0 {
+		return overlayDiagSig{code: ovRejectConflictingTrigger}, errOverlayConflictingTrigger
+	}
+	if s.onDismiss == nil {
+		if mask := s.missingOnDismissMask(); mask != 0 {
+			return overlayDiagSig{code: ovRejectMissingOnDismiss, detail: mask},
+				fmt.Errorf("%w: mask=0x%x", errOverlayMissingOnDismiss, mask)
+		}
+	}
+	if s.passThrough {
+		if mask := s.passThroughConflictMask(); mask != 0 {
+			return overlayDiagSig{code: ovRejectPassThroughConflict, detail: mask},
+				fmt.Errorf("%w: mask=0x%x", errOverlayPassThroughConflict, mask)
+		}
+	}
+	if s.consumeOutsideClick && !s.dismissOnOutsideClick && !s.modal {
+		return overlayDiagSig{code: ovRejectInvalidConsumeOutsideClick}, errOverlayInvalidConsumeOutsideClick
 	}
 	return overlayDiagSig{}, nil
 }

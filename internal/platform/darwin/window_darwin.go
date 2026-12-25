@@ -51,13 +51,14 @@ type window struct {
 	modalBlocked              bool
 	parent                    *window
 	children                  []*window
-	normalWidth, normalHeight float64             // last normal user content size
-	restoreFrame              optionalRect        // valid iff Ambi-maximized; preserved across full screen/minimize/hide
-	beforeFullScreenFrame     optionalRect        // saved before entering native full screen; cleared on exit
-	phase                     darwinGeometryPhase // idle, applyingZoom, entering/in/exiting/restoringAfterExit full screen
-	applyingTarget            optionalRect        // expected target frame valid only during phaseApplyingZoom
-	liveResizeStart           optionalRect        // frame recorded on windowWillStartLiveResize while live-resizing
-	pendingAction             pendingWindowAction // initial show target, queued transition request, or pending Hide
+	normalWidth, normalHeight float64              // last normal user content size
+	restoreFrame              optionalRect         // valid iff Ambi-maximized; preserved across full screen/minimize/hide
+	beforeFullScreenFrame     optionalRect         // saved before entering native full screen; cleared on exit
+	phase                     darwinGeometryPhase  // persistent full-screen phase only
+	applyingTarget            optionalRect         // expected target frame valid while a programmatic zoom is in flight
+	firstShow                 darwinFirstShowScope // orthogonal scope for first-show Activate
+	liveResizeStart           optionalRect         // frame recorded on windowWillStartLiveResize while live-resizing
+	pendingAction             pendingWindowAction  // initial show target, queued transition request, or pending Hide
 	reportedState             platform.WindowState
 	pendingPlacement          string            // validated opaque placement awaiting first show when created Hidden
 	placement                 macSavedPlacement // latest validated normal-state placement
@@ -411,7 +412,7 @@ func (w *window) startLiveResize() {
 func (w *window) endLiveResize() {
 	start := w.liveResizeStart
 	w.liveResizeStart = optionalRect{}
-	if w.closed || w.panel != nil || w.phase != phaseIdle || !start.valid {
+	if w.closed || w.panel != nil || !w.isGeomIdle() || !start.valid {
 		return
 	}
 	curFrame := msgRect(w.nsWindow, sel("frame"))
@@ -439,11 +440,11 @@ func (w *window) handleResize() {
 	if !w.ready {
 		return
 	}
-	if w.phase == phaseApplyingZoom || w.phase == phaseRestoringAfterExit {
+	if w.isApplyingZoom() || w.phase == phaseRestoringAfterExit {
 		// Wait for the transition tail to finish before emitting Resize/State.
 		return
 	}
-	if w.panel == nil && w.phase == phaseIdle && !sendBool(w.nsWindow, "isMiniaturized") && width > 0 && height > 0 {
+	if w.panel == nil && w.isGeomIdle() && !sendBool(w.nsWindow, "isMiniaturized") && width > 0 && height > 0 {
 		curFrame := msgRect(w.nsWindow, sel("frame"))
 		switch {
 		case w.liveResizeStart.valid:
@@ -471,10 +472,11 @@ func (w *window) handleResize() {
 	if !w.notifyTitleBarAndResize(width, height, scale, true) {
 		return
 	}
-	if w.frameRequested && !w.inFrame && !(w.panel != nil && w.hidden) {
-		inLive := w.liveResizeStart.valid || sendBool(w.view, "inLiveResize")
-		w.deliverFrame(platform.FrameInfo{SyncResize: inLive})
+	if !w.canDeliverSyncFrame() {
+		return
 	}
+	inLive := w.liveResizeStart.valid || sendBool(w.view, "inLiveResize")
+	w.tryDeliverSyncFrame(platform.FrameInfo{SyncResize: inLive}, false)
 }
 
 func (w *window) Target() platform.SurfaceTarget {
@@ -615,25 +617,23 @@ func (w *window) Activate() {
 	w.pendingHideNotify = false
 	wasHidden := w.hidden
 	firstShow := false
-	aborted := func() bool {
-		return w.closed || w.hidden || (firstShow && w.hasPlacement)
-	}
-	prevPhase := w.phase
+	var showToken uint64
 	if wasHidden {
 		firstShow = !w.hasPlacement
-		w.hidden = false
 		if firstShow {
-			if prevPhase == phaseIdle {
-				w.phase = phaseInitializing
-			}
-			keepPos := w.pendingPlacement == "" && w.parent == nil && !w.nativeSheet
-			w.applyRestorePlacementBeforeShow(w.pendingPlacement, keepPos)
-			if aborted() {
-				if firstShow && prevPhase == phaseIdle && w.phase == phaseInitializing {
-					w.phase = phaseIdle
-				}
-				return
-			}
+			showToken = w.firstShow.begin()
+			defer w.firstShow.end(showToken)
+		}
+		w.hidden = false
+	}
+	aborted := func() bool {
+		return w.closed || w.hidden || (firstShow && !w.firstShow.matches(showToken))
+	}
+	if firstShow {
+		keepPos := w.pendingPlacement == "" && w.parent == nil && !w.nativeSheet
+		w.applyRestorePlacementBeforeShow(w.pendingPlacement, keepPos)
+		if aborted() {
+			return
 		}
 	}
 	withPool(func() {
@@ -648,25 +648,19 @@ func (w *window) Activate() {
 			return
 		}
 		activateApp(w.app.nsApp)
-		w.reconcileNativeAttachment()
-		w.reconcileChildAttachments()
-		if !w.closed && !w.hidden && w.nsWindow != 0 {
-			if target := deepestAttachedSheet(send(w.nsWindow, "attachedSheet")); target != 0 {
-				send(target, "makeKeyAndOrderFront:", objc.ID(0))
-			}
-		}
+		w.reconcileAttachmentTree()
+		w.focusDeepestAttachedSheet()
 	})
-	if firstShow && prevPhase == phaseIdle && w.phase == phaseInitializing {
-		w.phase = phaseIdle
-	}
 	if aborted() {
 		if w.hidden && !w.closed {
-			w.detachChildAttachmentsForHideOrTransition()
-			w.detachChildWindowFromParent()
+			w.detachNativeAttachmentsForTransition()
 			withPool(func() { send(w.nsWindow, "orderOut:", objc.ID(0)) })
 			w.syncOcclusion()
 		}
 		return
+	}
+	if firstShow {
+		w.firstShow.end(showToken)
 	}
 	if wasHidden {
 		if firstShow {
@@ -767,33 +761,23 @@ func (w *window) finishHide() {
 	if w.pendingAction == pendingHide {
 		w.pendingAction = pendingNone
 	}
-	if w.phase == phaseInitializing {
-		w.phase = phaseIdle
-	}
+	w.firstShow.cancel()
 	w.hidden = true
 	w.pendingReveal = false
 	w.pendingHideNotify = false
 	w.linkFiring = false
 	w.cancelFrameTimer()
 	w.resetPointerState()
-	w.detachChildAttachmentsForHideOrTransition()
-	w.detachChildWindowFromParent()
-	if w.actsAsNativeSheet() {
-		if w.attach == attachSheetActive {
-			w.endSheet()
-		} else if w.attach == attachSheetQueued {
-			w.attach = attachNone
-		}
-	} else {
+	wasQueuedOnly := w.attach == attachSheetQueued
+	nativeEnding := w.detachNativeAttachmentsForTransition()
+	if !nativeEnding && w.attach != attachSheetEnding && !wasQueuedOnly && !w.destroyed && w.nsWindow != 0 {
 		send(w.nsWindow, "orderOut:", objc.ID(0))
 	}
 	w.syncOcclusion()
 	if !w.live() {
 		return
 	}
-	if w.frameRequested && !w.inFrame {
-		w.scheduleFrame() // a request made before Hide waits for the display link
-	}
+	w.scheduleFrame() // a request made before Hide waits for the display link
 	w.h.VisibilityChanged(false)
 }
 
@@ -811,8 +795,7 @@ func (w *window) fullScreenEntered() {
 	exitNow, nextPending := macShouldExitAfterDidEnter(w.pendingAction)
 	if !exitNow {
 		w.pendingAction = nextPending
-		w.reconcileNativeAttachment()
-		w.reconcileChildAttachments()
+		w.reconcileAttachmentTree()
 		return
 	}
 	w.app.Post(func() {
@@ -825,8 +808,7 @@ func (w *window) fullScreenEntered() {
 		} else {
 			w.pendingAction = kept
 			if !w.hidden {
-				w.reconcileNativeAttachment()
-				w.reconcileChildAttachments()
+				w.reconcileAttachmentTree()
 			}
 		}
 	})
@@ -870,8 +852,7 @@ func (w *window) finishFullScreenExit() {
 		if act == pendingEnterFullScreen {
 			w.postPendingFullScreenEnter()
 		} else {
-			w.reconcileNativeAttachment()
-			w.reconcileChildAttachments()
+			w.reconcileAttachmentTree()
 		}
 		return
 	}
@@ -890,8 +871,7 @@ func (w *window) finishFullScreenExit() {
 	case pendingEnterFullScreen:
 		w.postPendingFullScreenEnter()
 	default:
-		w.reconcileNativeAttachment()
-		w.reconcileChildAttachments()
+		w.reconcileAttachmentTree()
 	}
 }
 
@@ -900,18 +880,16 @@ func (w *window) postPendingFullScreenEnter() {
 		return
 	}
 	w.app.Post(func() {
-		if !w.live() || w.hidden || w.phase != phaseIdle || w.pendingAction != pendingEnterFullScreen {
+		if !w.live() || w.hidden || !w.isGeomIdle() || w.pendingAction != pendingEnterFullScreen {
 			if w.live() && !w.hidden && !w.isFullScreenTransition() {
-				w.reconcileNativeAttachment()
-				w.reconcileChildAttachments()
+				w.reconcileAttachmentTree()
 			}
 			return
 		}
 		w.pendingAction = pendingNone
 		w.SetFullScreen(true)
-		if w.live() && !w.hidden && w.phase == phaseIdle && !w.isFullScreenTransition() {
-			w.reconcileNativeAttachment()
-			w.reconcileChildAttachments()
+		if w.live() && !w.hidden && w.isGeomIdle() {
+			w.reconcileAttachmentTree()
 		}
 	})
 }
@@ -942,8 +920,7 @@ func (w *window) fullScreenEnterFailed() {
 	if act == pendingMaximize || act == pendingUnmaximize {
 		w.applyDirectionalMaximized(act == pendingMaximize, optionalRect{})
 	}
-	w.reconcileNativeAttachment()
-	w.reconcileChildAttachments()
+	w.reconcileAttachmentTree()
 }
 
 // fullScreenExitFailed runs when the window stays in full screen; a pending
@@ -954,8 +931,7 @@ func (w *window) fullScreenExitFailed() {
 	w.updateTitleBar()
 	w.queueDisplayOwnershipSync()
 	w.reportStateIfChanged()
-	w.reconcileNativeAttachment()
-	w.reconcileChildAttachments()
+	w.reconcileAttachmentTree()
 }
 
 // teardown ends the window's lifetime exactly once (windowWillClose).
@@ -1138,7 +1114,7 @@ func (w *window) occlusionChanged() {
 	}
 	if !w.occluded() {
 		w.RequestFrame()
-	} else if w.frameRequested && !w.inFrame {
+	} else {
 		// A request made while visible may still be waiting for a display
 		// link that just stopped. Keep that request alive on the timer.
 		w.scheduleFrame()
@@ -1174,9 +1150,7 @@ func (w *window) RequestFrame() {
 		return
 	}
 	w.frameRequested = true
-	if !w.inFrame {
-		w.scheduleFrame()
-	}
+	w.scheduleFrame()
 }
 
 type frameTimerOps struct {
@@ -1283,7 +1257,8 @@ func (w *window) syncFrameTimer(intent frameTimerIntent, now time.Time) {
 }
 
 func (w *window) scheduleFrame() {
-	if w.panel != nil && w.hidden {
+	if w.closed || !w.frameRequested || w.inFrame || (w.panel != nil && w.hidden) ||
+		(w.app != nil && w.app.pasteboardReads > 0) {
 		return
 	}
 	if w.link != 0 {
@@ -1382,10 +1357,31 @@ func (w *window) timerFired() {
 // there is no prediction.
 func (w *window) runFrame() { w.deliverFrame(platform.FrameInfo{}) }
 
-func (w *window) deliverFrame(info platform.FrameInfo) {
-	if w.app.pasteboardReads > 0 {
+func (w *window) canDeliverSyncFrame() bool {
+	return w.live() && !w.inFrame && w.frameRequested && !(w.panel != nil && w.hidden) &&
+		w.app != nil && isMainThread()
+}
+
+func (w *window) tryDeliverSyncFrame(info platform.FrameInfo, pauseWhenIdle bool) bool {
+	if !w.canDeliverSyncFrame() {
+		return false
+	}
+	if !w.deliverFrame(info) {
+		return false
+	}
+	if pauseWhenIdle && !w.closed && !w.frameRequested {
+		w.pauseFrames()
+	}
+	return true
+}
+
+func (w *window) deliverFrame(info platform.FrameInfo) bool {
+	if w.closed || w.inFrame || (w.panel != nil && w.hidden) {
+		return false
+	}
+	if w.app != nil && w.app.pasteboardReads > 0 {
 		w.pauseFrames() // the request stays; readPasteboard schedules it
-		return
+		return false
 	}
 	if w.pendingResetPrediction {
 		info.ResetPrediction = true
@@ -1404,9 +1400,8 @@ func (w *window) deliverFrame(info platform.FrameInfo) {
 	} else if w.ax.active && w.ax.updateNeeded && !w.ax.activating && !w.ax.inQuery {
 		w.scheduleAXFlush()
 	}
-	if !w.closed && w.frameRequested {
-		w.scheduleFrame()
-	}
+	w.scheduleFrame()
+	return true
 }
 
 // --- cursor ---

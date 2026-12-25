@@ -125,18 +125,44 @@ func (w *window) detachChildWindowFromParent() {
 	w.attach = attachNone
 }
 
-func (w *window) canAttachChildNow() bool {
-	if w == nil || w.panel != nil || w.actsAsNativeSheet() || w.closed || w.destroyed || w.hidden || w.nsWindow == 0 || w.isFullScreenTransition() {
+func (w *window) canAttachEndpointState(hasNSWindow, isMiniaturized, requireHost bool) bool {
+	if w == nil || w.panel != nil || w.closed || w.destroyed || w.hidden || !hasNSWindow || w.isFullScreenTransition() || isMiniaturized {
 		return false
 	}
-	p := w.parent
-	if p == nil || p.closed || p.destroyed || p.hidden || p.nsWindow == 0 || p.isFullScreenTransition() || sendBool(p.nsWindow, "isMiniaturized") {
-		return false
-	}
-	if p.isUnattachedOrEndingSheet() {
+	if requireHost && w.isUnattachedOrEndingSheet() {
 		return false
 	}
 	return true
+}
+
+// canHostNativeAttachmentsState evaluates pure-Go host eligibility without
+// issuing ObjC queries or requiring w.ready (so NewWindow can attach early).
+func (w *window) canHostNativeAttachmentsState(hasNSWindow, isMiniaturized bool) bool {
+	return w.canAttachEndpointState(hasNSWindow, isMiniaturized, true)
+}
+
+// canHostNativeAttachments short-circuits pure-Go state before checking
+// AppKit's isMiniaturized. It avoids w.live() so NewWindow can reconcile
+// attachments before enabling handler callbacks.
+func (w *window) canHostNativeAttachments() bool {
+	if !w.canHostNativeAttachmentsState(w != nil && w.nsWindow != 0, false) {
+		return false
+	}
+	return !sendBool(w.nsWindow, "isMiniaturized")
+}
+
+func (w *window) canAttachSelfNow() bool {
+	if !w.canAttachEndpointState(w != nil && w.nsWindow != 0, false, false) {
+		return false
+	}
+	return !sendBool(w.nsWindow, "isMiniaturized")
+}
+
+func (w *window) canAttachChildNow() bool {
+	if w == nil || w.actsAsNativeSheet() || !w.canAttachSelfNow() {
+		return false
+	}
+	return w.parent.canHostNativeAttachments()
 }
 
 // hasHiddenModalAncestor mirrors ui.windowRuntime.hasHiddenModalAncestor: walks
@@ -186,32 +212,23 @@ func (p *window) hasBusyNativeSheet(except *window) bool {
 // native sheet, separated from ObjC queries so unit tests can exercise both
 // blocking and unblocked branches without synthetic NSWindow pointers.
 func (w *window) canAttachSheetState(parentMiniaturized, parentAttached bool) bool {
-	if w == nil || w.panel != nil || !w.usesNativeSheet() || w.closed || w.destroyed || w.hidden ||
-		(w.attach != attachNone && w.attach != attachSheetQueued) || w.isFullScreenTransition() || w.hasHiddenModalAncestor() {
+	if w == nil || !w.usesNativeSheet() || !w.canAttachEndpointState(true, false, false) ||
+		(w.attach != attachNone && w.attach != attachSheetQueued) || w.hasHiddenModalAncestor() {
 		return false
 	}
 	p := w.parent
-	if p == nil || p.closed || p.destroyed || p.hidden || p.isFullScreenTransition() || parentMiniaturized {
+	if !p.canHostNativeAttachmentsState(true, parentMiniaturized) {
 		return false
 	}
-	if p.isUnattachedOrEndingSheet() {
-		return false
-	}
-	if parentAttached || p.hasBusyChildSheet(w) {
-		return false
-	}
-	return true
+	return !parentAttached && !p.hasBusyChildSheet(w)
 }
 
 func (w *window) canAttachSheetNow() bool {
-	if w == nil || w.nsWindow == 0 || w.parent == nil || w.parent.nsWindow == 0 {
-		return false
-	}
-	if sendBool(w.parent.nsWindow, "isMiniaturized") {
+	if w == nil || !w.canAttachSheetState(false, false) || !w.canAttachSelfNow() || !w.parent.canHostNativeAttachments() {
 		return false
 	}
 	attached := send(w.parent.nsWindow, "attachedSheet")
-	return w.canAttachSheetState(false, attached != 0 && attached != w.nsWindow)
+	return attached == 0 || attached == w.nsWindow
 }
 
 // findModalChainAncestor walks upward along w.parent (bounded against cycles)
@@ -275,6 +292,20 @@ func (w *window) activeSheetFocusTarget() objc.ID {
 	return deepestAttachedSheet(root)
 }
 
+func (w *window) focusDeepestAttachedSheet() {
+	if w.closed || w.destroyed || w.hidden || w.nsWindow == 0 {
+		return
+	}
+	if target := deepestAttachedSheet(send(w.nsWindow, "attachedSheet")); target != 0 {
+		send(target, "makeKeyAndOrderFront:", objc.ID(0))
+	}
+}
+
+func (w *window) reconcileAttachmentTree() {
+	w.reconcileNativeAttachment()
+	w.reconcileChildAttachments()
+}
+
 func (w *window) reconcileNativeAttachment() {
 	if w == nil || w.panel != nil {
 		return
@@ -282,15 +313,17 @@ func (w *window) reconcileNativeAttachment() {
 	if w.parent == nil {
 		if w.attach == attachChildWindow {
 			w.attach = attachNone
+		} else {
+			w.planOwnSheetDetach(nil)
 		}
 		return
 	}
 	if w.usesNativeSheet() {
-		if w.closed || w.hidden || w.hasHiddenModalAncestor() || w.parent.closed || w.parent.hidden || w.parent.isFullScreenTransition() || sendBool(w.parent.nsWindow, "isMiniaturized") {
+		if !w.canAttachSelfNow() || w.hasHiddenModalAncestor() || !w.parent.canHostNativeAttachments() {
 			if w.attach == attachSheetActive {
 				w.endSheet()
-			} else if w.attach == attachSheetQueued && (w.closed || w.hidden) {
-				w.attach = attachNone
+			} else if w.attach == attachSheetQueued && (w.closed || w.hidden || w.destroyed || w.nsWindow == 0) {
+				w.planOwnSheetDetach(w.parent)
 			}
 			return
 		}
@@ -328,6 +361,19 @@ func (w *window) reconcileChildAttachments() {
 	}
 }
 
+func (w *window) detachNativeAttachmentsForTransition() (nativeEnding bool) {
+	w.detachChildAttachmentsForHideOrTransition()
+	w.detachChildWindowFromParent()
+	if !w.actsAsNativeSheet() {
+		return false
+	}
+	if op, ending := w.planOwnSheetDetach(w.parent); ending {
+		send(op.parentNS, "endSheet:", op.childNS)
+		return true
+	}
+	return false
+}
+
 func (w *window) detachChildAttachmentsForHideOrTransition() {
 	w.detachChildAttachmentsVisited(nil)
 }
@@ -361,6 +407,38 @@ type detachOp struct {
 	isSheet           bool
 }
 
+func canSendNativeEndSheet(parent, sheet *window) bool {
+	return parent != nil && !parent.destroyed && parent.nsWindow != 0 &&
+		sheet != nil && !sheet.destroyed && sheet.nsWindow != 0
+}
+
+// planOwnSheetDetach is the sole transition primitive for unwinding w's own
+// sheet attachment. attachSheetEnding is entered only when a live native peer
+// exists to receive endSheet:, and an already-ending sheet stays untouched so
+// only onSheetEnded or app.shutdown can finish it.
+func (w *window) planOwnSheetDetach(parent *window) (op detachOp, nativeEnding bool) {
+	if w == nil {
+		return detachOp{}, false
+	}
+	switch w.attach {
+	case attachSheetActive:
+		if canSendNativeEndSheet(parent, w) {
+			w.attach = attachSheetEnding
+			return detachOp{parentNS: parent.nsWindow, childNS: w.nsWindow, isSheet: true}, true
+		}
+		// Without a live native peer, endSheet: cannot run and no completion
+		// callback will fire; reset straight to attachNone and release hold.
+		w.attach = attachNone
+		w.releaseSheetHold()
+		return detachOp{}, false
+	case attachSheetQueued:
+		w.attach = attachNone
+		return detachOp{}, false
+	default:
+		return detachOp{}, false
+	}
+}
+
 // collectDescendantSheetDetachesVisited updates descendant attachment state and
 // collects bottom-up native detach operations along contiguous sheet links. It
 // detaches direct modeless children on an active sheet without recursing past
@@ -385,28 +463,24 @@ func (w *window) collectDescendantSheetDetachesVisited(visited map[*window]struc
 			continue
 		}
 		c.collectDescendantSheetDetachesVisited(visited, ops)
-		switch c.attach {
-		case attachSheetActive:
-			*ops = append(*ops, detachOp{parentNS: w.nsWindow, childNS: c.nsWindow, isSheet: true})
-			c.attach = attachSheetEnding
-		case attachSheetQueued:
-			c.attach = attachNone
-		case attachNone, attachChildWindow, attachSheetEnding:
+		if op, nativeEnding := c.planOwnSheetDetach(w); nativeEnding {
+			*ops = append(*ops, op)
 		}
 	}
 }
 
-func (w *window) recordDirectDetach(parentNS objc.ID, child *window, ops *[]detachOp) {
-	switch child.attach {
-	case attachChildWindow:
+func (w *window) recordDirectDetach(parent, child *window, ops *[]detachOp) {
+	if child.attach == attachChildWindow {
+		var parentNS objc.ID
+		if parent != nil {
+			parentNS = parent.nsWindow
+		}
 		*ops = append(*ops, detachOp{parentNS: parentNS, childNS: child.nsWindow, isSheet: false})
 		child.attach = attachNone
-	case attachSheetActive:
-		*ops = append(*ops, detachOp{parentNS: parentNS, childNS: child.nsWindow, isSheet: true})
-		child.attach = attachSheetEnding
-	case attachSheetQueued:
-		child.attach = attachNone
-	case attachNone, attachSheetEnding:
+		return
+	}
+	if op, nativeEnding := child.planOwnSheetDetach(parent); nativeEnding {
+		*ops = append(*ops, op)
 	}
 }
 
@@ -453,7 +527,7 @@ func (w *window) detachTreeOnClose() {
 		if wasSheet {
 			c.collectDescendantSheetDetachesVisited(visited, &ops)
 		}
-		w.recordDirectDetach(w.nsWindow, c, &ops)
+		w.recordDirectDetach(w, c, &ops)
 	}
 	clear(children)
 	if p := w.parent; p != nil {
@@ -463,9 +537,8 @@ func (w *window) detachTreeOnClose() {
 				break
 			}
 		}
-		parentNS := p.nsWindow
 		w.parent = nil
-		w.recordDirectDetach(parentNS, w, &ops)
+		w.recordDirectDetach(p, w, &ops)
 	}
 
 	// Phase 2: execute bottom-up AppKit detaches, then finalize post-state
@@ -483,7 +556,7 @@ func (w *window) detachTreeOnClose() {
 	for _, c := range detachedSheets {
 		if c.hidden {
 			c.syncOcclusion()
-			if c.live() && c.hidden && c.frameRequested && !c.inFrame {
+			if c.live() {
 				c.scheduleFrame()
 			}
 		}
@@ -539,12 +612,11 @@ func (w *window) attachSheet() {
 }
 
 func (w *window) endSheet() {
-	if w == nil || w.attach != attachSheetActive {
+	if w == nil {
 		return
 	}
-	w.attach = attachSheetEnding
-	if w.parent != nil && w.parent.nsWindow != 0 && w.nsWindow != 0 {
-		send(w.parent.nsWindow, "endSheet:", w.nsWindow)
+	if op, nativeEnding := w.planOwnSheetDetach(w.parent); nativeEnding {
+		send(op.parentNS, "endSheet:", op.childNS)
 	}
 }
 

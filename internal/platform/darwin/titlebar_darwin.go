@@ -126,7 +126,7 @@ func (w *window) updateTitleBar() {
 	bar.updating = true
 	bar.area, bar.bounds = platform.TitleBarArea{}, [2]platform.Rect{}
 	bar.zoomed = false
-	if w.phase == phaseIdle && !w.inFullScreen() {
+	if w.isGeomIdle() && !w.inFullScreen() {
 		w.layoutTitleBar(bar)
 		bar.zoomed = w.currentState() == platform.WindowStateMaximized
 	}
@@ -365,7 +365,7 @@ func (w *window) TitleBarGesture(gesture platform.TitleBarGesture, _, _ float32)
 }
 
 func (w *window) canChangeWindowState() bool {
-	return w.live() && !w.hidden && w.phase == phaseIdle && !w.inFullScreen() &&
+	return w.live() && !w.hidden && w.isGeomIdle() && !w.inFullScreen() &&
 		!sendBool(w.nsWindow, "isMiniaturized")
 }
 

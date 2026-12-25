@@ -100,8 +100,8 @@ func TestDarwinShutdownClosesTrackedWindowsTraysAndFlushesDestroys(t *testing.T)
 			fakeView2 = send(send(class("NSObject"), "alloc"), "init")
 			fakeDel2 = send(send(class("NSObject"), "alloc"), "init")
 		})
-		w1 = &window{app: a, h: h1, hidden: true, phase: phaseInitializing, view: fakeView1, delegate: fakeDel1}
-		w2 = &window{app: a, h: h2, hidden: true, phase: phaseInitializing, view: fakeView2, delegate: fakeDel2}
+		w1 = &window{app: a, h: h1, hidden: true, view: fakeView1, delegate: fakeDel1}
+		w2 = &window{app: a, h: h2, hidden: true, view: fakeView2, delegate: fakeDel2}
 		viewWindows[fakeView1] = w1
 		delegateWindows[fakeDel1] = w1
 		viewWindows[fakeView2] = w2
@@ -193,7 +193,6 @@ func TestDarwinCloseDragLeaveReentrancySingleTeardown(t *testing.T) {
 		app:           a,
 		h:             h,
 		hidden:        true,
-		phase:         phaseInitializing,
 		extDragActive: true,
 	}
 
@@ -371,8 +370,8 @@ func TestDarwinReclaimSafepointCallbackDepthAndShutdownOrder(t *testing.T) {
 			trayObj1 = send(send(class("NSObject"), "alloc"), "init")
 			trayObj2 = send(send(class("NSObject"), "alloc"), "init")
 		})
-		w1 := &window{app: a, h: &darwinCloseOrderSpy{onClosed: func() { closeOrder = append(closeOrder, "w1") }, inner: h1}, hidden: true, phase: phaseInitializing, view: fakeView1, delegate: fakeDel1}
-		w2 := &window{app: a, h: &darwinCloseOrderSpy{onClosed: func() { closeOrder = append(closeOrder, "w2") }, inner: h2}, hidden: true, phase: phaseInitializing, view: fakeView2, delegate: fakeDel2}
+		w1 := &window{app: a, h: &darwinCloseOrderSpy{onClosed: func() { closeOrder = append(closeOrder, "w1") }, inner: h1}, hidden: true, view: fakeView1, delegate: fakeDel1}
+		w2 := &window{app: a, h: &darwinCloseOrderSpy{onClosed: func() { closeOrder = append(closeOrder, "w2") }, inner: h2}, hidden: true, view: fakeView2, delegate: fakeDel2}
 		viewWindows[fakeView1] = w1
 		delegateWindows[fakeDel1] = w1
 		viewWindows[fakeView2] = w2
@@ -537,7 +536,6 @@ func TestDarwinDefaultModeReclaimIsolatesMenuTrackingReadPasteboardAndCrossThrea
 				app:      a,
 				h:        &darwinLifecycleStubHandler{},
 				hidden:   true,
-				phase:    phaseInitializing,
 				view:     fakeView,
 				delegate: fakeDel,
 			}

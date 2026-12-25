@@ -43,9 +43,9 @@ func (h *webHost) eval(command platform.WebViewCommand) error {
 	} else {
 		core, method, name, iid = h.core, webExecuteScript, "ExecuteScript", iidWebExecuteScriptCompleted
 	}
-	gen, logicalGen := h.generation, h.logicalGen
+	evalEpoch := h.session.epoch
 	err := asyncWebScript(core, method, name, command.JS, iid, func(hr, result uintptr) uint32 {
-		if _, ok := h.evals[job]; !ok || !h.live() || h.terminated || h.generation != gen || h.logicalGen != logicalGen {
+		if _, ok := h.evals[job]; !ok || !h.live() || !h.session.matchesReady(evalEpoch) {
 			return 0
 		}
 		delete(h.evals, job)

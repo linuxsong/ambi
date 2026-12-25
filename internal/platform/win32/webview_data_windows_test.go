@@ -5,7 +5,9 @@ package win32
 import (
 	"errors"
 	"runtime"
+	"slices"
 	"testing"
+	"unsafe"
 )
 
 func TestWebDataClearEnvironmentLost(t *testing.T) {
@@ -69,4 +71,96 @@ func TestWebDataClearCompletesOnce(t *testing.T) {
 	if calls != 1 || p.uiBusy != 0 {
 		t.Fatalf("calls=%d uiBusy=%d", calls, p.uiBusy)
 	}
+}
+
+func TestWebDataClearUnsubscribesAndGuardsReusedEnv(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var trace []string
+	core := newFakeWebCoreSource("dataCore", &trace)
+	defer core.close()
+	ctrl := newFakeWebControllerSource("dataCtrl", &trace)
+	defer ctrl.close()
+
+	ctrl.onGetCore = func() comObject {
+		core.obj().call(unknownAddRef)
+		return core.obj()
+	}
+
+	p := &plat{}
+	p.webView.environment = 0x100
+	p.webView.clearing = make(map[*webDataClear]struct{})
+	r := &webDataClear{p: p, environment: 0x100, controller: ctrl.obj()}
+	p.webView.clearing[r] = struct{}{}
+
+	// Retiring the clear request during add_ProcessFailed must immediately unbind
+	// the new subscription and return errWebTerminated.
+	core.onAdd = func(int, comObject) uint32 {
+		delete(p.webView.clearing, r)
+		return 0
+	}
+	if err := r.clearData(); !errors.Is(err, errWebTerminated) || len(core.removed) != 1 || r.failedSub.handler != 0 {
+		t.Fatalf("clearData reentrant retire: err=%v removed=%v failedSub=%+v", err, core.removed, r.failedSub)
+	}
+	// Finish releases retained core and controller in order.
+	p.webView.clearing[r] = struct{}{}
+	trace = nil
+	r.finish(errWebTerminated)
+	closeIdx := slices.Index(trace, "dataCtrl:close")
+	coreRelIdx := slices.Index(trace, "dataCore:release")
+	ctrlRelIdx := slices.Index(trace, "dataCtrl:release")
+	if closeIdx < 0 || coreRelIdx <= closeIdx || ctrlRelIdx <= coreRelIdx {
+		t.Fatalf("webDataClear finish order invalid: trace=%v", trace)
+	}
+
+	// Late ProcessFailed(kind=0) after invalidation resets r.environment must not
+	// call webBrowserExited on a reused environment address belonging to a newer clear.
+	core2 := newFakeWebCoreSource("dataCore2", nil)
+	defer core2.close()
+	ctrl2 := newFakeWebControllerSource("dataCtrl2", nil)
+	defer ctrl2.close()
+	ctrl2.onGetCore = func() comObject {
+		core2.obj().call(unknownAddRef)
+		return core2.obj()
+	}
+	var captured comObject
+	core2.onAdd = func(method int, handler comObject) uint32 {
+		if method == webAddProcessFailed {
+			handler.call(unknownAddRef)
+			captured = handler
+		}
+		return 0
+	}
+	const reusedEnv = comObject(0x200)
+	p.webView.environment = reusedEnv
+	stale := &webDataClear{p: p, environment: reusedEnv, controller: ctrl2.obj()}
+	p.webView.clearing[stale] = struct{}{}
+	_ = stale.clearData() // returns ErrUnsupported on fake core without ICoreWebView2_13
+	if captured == 0 {
+		t.Fatal("failedHandler was not captured from add_ProcessFailed")
+	}
+	defer captured.release()
+
+	p.invalidateWebDataClears(reusedEnv)
+	if stale.environment != 0 {
+		t.Fatalf("invalidateWebDataClears did not reset stale.environment: %#x", stale.environment)
+	}
+	// Simulate a brand-new environment reusing the same COM address and a live clear request.
+	p.webView.environment = reusedEnv
+	newer := &webDataClear{p: p, environment: reusedEnv}
+	p.webView.clearing[newer] = struct{}{}
+
+	args := newFakeWebArgs()
+	defer args.close()
+	args.u32[webProcessFailedKind] = 0 // BROWSER_PROCESS_EXITED
+	captured.call(3, 0, uintptr(unsafe.Pointer(args)))
+
+	if _, live := p.webView.clearing[newer]; !live || p.webView.environment != reusedEnv {
+		t.Fatalf("stale failedHandler killed reused environment: env=%#x newerLive=%v", p.webView.environment, live)
+	}
+	// Reset captured handler before drainWin32Posted runs stale.finish, which releases core2/ctrl2.
+	drainWin32Posted(p)
+	delete(p.webView.clearing, newer)
+	p.webView.environment = 0
 }

@@ -20,21 +20,28 @@ func TestDeliverFrameConsumesPendingResetPrediction(t *testing.T) {
 	w := &window{
 		app:                    a,
 		h:                      rec,
+		frameRequested:         true,
 		pendingResetPrediction: true,
 	}
 
 	// While pasteboardReads > 0, deliverFrame returns early and retains pendingResetPrediction.
-	w.deliverFrame(platform.FrameInfo{Interval: 16 * time.Millisecond})
-	if !w.pendingResetPrediction {
-		t.Fatal("pendingResetPrediction cleared while pasteboardReads > 0")
+	if w.deliverFrame(platform.FrameInfo{Interval: 16 * time.Millisecond}) {
+		t.Fatal("deliverFrame returned true while pasteboardReads > 0")
+	}
+	if !w.pendingResetPrediction || !w.frameRequested {
+		t.Fatalf("state cleared while pasteboardReads > 0: reset=%v requested=%v", w.pendingResetPrediction, w.frameRequested)
 	}
 	if rec.frames != 0 {
 		t.Fatalf("Frame delivered while pasteboardReads > 0: frames=%d", rec.frames)
 	}
 
-	// Once pasteboardReads returns to 0, deliverFrame sets ResetPrediction and clears the flag.
+	// Once pasteboardReads returns to 0, direct deliverFrame succeeds even
+	// without frameRequested, forwarding ResetPrediction and clearing the flag.
 	a.pasteboardReads = 0
-	w.deliverFrame(platform.FrameInfo{Interval: 16 * time.Millisecond})
+	w.frameRequested = false
+	if !w.deliverFrame(platform.FrameInfo{Interval: 16 * time.Millisecond}) {
+		t.Fatal("deliverFrame returned false when ready")
+	}
 	if w.pendingResetPrediction {
 		t.Fatal("pendingResetPrediction not cleared after Frame delivery")
 	}
@@ -42,8 +49,11 @@ func TestDeliverFrameConsumesPendingResetPrediction(t *testing.T) {
 		t.Fatalf("deliverFrame did not forward ResetPrediction: frames=%d info=%+v", rec.frames, rec.info)
 	}
 
-	// Subsequent frame delivery leaves ResetPrediction false.
-	w.deliverFrame(platform.FrameInfo{Interval: 16 * time.Millisecond})
+	// Subsequent direct deliverFrame without frameRequested still delivers and
+	// leaves ResetPrediction false.
+	if !w.deliverFrame(platform.FrameInfo{Interval: 16 * time.Millisecond}) {
+		t.Fatal("subsequent deliverFrame returned false")
+	}
 	if rec.frames != 2 || rec.info.ResetPrediction {
 		t.Fatalf("subsequent deliverFrame kept ResetPrediction=true: frames=%d info=%+v", rec.frames, rec.info)
 	}
@@ -339,6 +349,7 @@ func TestFrameTimerOffscreenDisplayLinkLifecycle(t *testing.T) {
 
 			// pauseFrames clears linkFiring and timer.
 			w.hidden = false
+			w.frameRequested = true
 			w.linkFiring = true
 			w.scheduleFrame()
 			w.pauseFrames()
@@ -349,6 +360,7 @@ func TestFrameTimerOffscreenDisplayLinkLifecycle(t *testing.T) {
 			}
 
 			// Closed window linkTick cancels timer and exits cleanly.
+			w.frameRequested = true
 			w.linkPaused = false
 			w.scheduleFrame()
 			w.closed = true
@@ -388,6 +400,203 @@ func TestHandleResizeDeliversRequestedFrame(t *testing.T) {
 			if rec.frames != 1 || w.frameRequested || w.inFrame || w.timer != 0 {
 				err = fmt.Errorf("handleResize frame delivery mismatch: frames=%d requested=%v inFrame=%v timer=%#x",
 					rec.frames, w.frameRequested, w.inFrame, w.timer)
+			}
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFrameScheduleAndSyncDeliveryGuards(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Off-main thread check short-circuits canDeliverSyncFrame/tryDeliverSyncFrame.
+	offMainDone := make(chan bool, 1)
+	go func() {
+		w := &window{app: &app{}, h: &recorder{}, ready: true, frameRequested: true}
+		offMainDone <- w.tryDeliverSyncFrame(platform.FrameInfo{}, true)
+	}()
+	if <-offMainDone {
+		t.Fatal("tryDeliverSyncFrame delivered on non-main goroutine")
+	}
+
+	var err error
+	onAnyMain(t, func() {
+		withPool(func() {
+			rec := &recorder{}
+			w, cleanup, cerr := newOffscreenTimerWindow(rec)
+			if cerr != nil {
+				err = cerr
+				return
+			}
+			defer cleanup()
+
+			// scheduleFrame entry guards block unrequested, in-frame, hidden-panel,
+			// pasteboard-blocked, and closed windows without arming a timer.
+			for _, tc := range []struct {
+				name  string
+				setup func(*window)
+			}{
+				{"unrequested", func(win *window) { win.frameRequested = false }},
+				{"in-frame", func(win *window) { win.frameRequested, win.inFrame = true, true }},
+				{"hidden-panel", func(win *window) { win.frameRequested, win.panel, win.hidden = true, &trayPanel{}, true }},
+				{"pasteboard", func(win *window) { win.frameRequested, win.app.pasteboardReads = true, 1 }},
+				{"closed", func(win *window) { win.frameRequested, win.closed = true, true }},
+			} {
+				w.closed, w.inFrame, w.panel, w.hidden = false, false, nil, false
+				w.app.pasteboardReads = 0
+				tc.setup(w)
+				w.scheduleFrame()
+				if w.timer != 0 {
+					err = fmt.Errorf("scheduleFrame(%s) armed timer %#x", tc.name, w.timer)
+					return
+				}
+			}
+			w.closed, w.inFrame, w.panel, w.hidden = false, false, nil, false
+			w.app.pasteboardReads = 0
+
+			// Without frameRequested, sync delivery and tick() stay idle while
+			// direct runFrame()/deliverFrame() still deliver without arming a timer.
+			w.frameRequested = false
+			if w.canDeliverSyncFrame() || w.tryDeliverSyncFrame(platform.FrameInfo{}, true) || rec.frames != 0 {
+				err = fmt.Errorf("unrequested sync delivery fired: frames=%d", rec.frames)
+				return
+			}
+			w.tick(platform.FrameInfo{})
+			if rec.frames != 0 {
+				err = fmt.Errorf("unrequested tick delivered: frames=%d", rec.frames)
+				return
+			}
+			w.runFrame()
+			if rec.frames != 1 || w.timer != 0 {
+				err = fmt.Errorf("direct runFrame mismatch: frames=%d timer=%#x", rec.frames, w.timer)
+				return
+			}
+			if !w.deliverFrame(platform.FrameInfo{}) || rec.frames != 2 || w.timer != 0 {
+				err = fmt.Errorf("direct deliverFrame mismatch: frames=%d timer=%#x", rec.frames, w.timer)
+				return
+			}
+			framesBefore := rec.frames
+
+			// deliverFrame entry guards block hidden panels, reentrancy, and closed windows.
+			w.frameRequested = true
+			w.panel, w.hidden = &trayPanel{}, true
+			if w.deliverFrame(platform.FrameInfo{}) || rec.frames != framesBefore {
+				err = fmt.Errorf("hidden-panel deliverFrame delivered: frames=%d->%d", framesBefore, rec.frames)
+				return
+			}
+			w.panel, w.hidden = nil, false
+			w.inFrame = true
+			if w.deliverFrame(platform.FrameInfo{}) || rec.frames != framesBefore {
+				err = fmt.Errorf("reentrant deliverFrame delivered: frames=%d->%d", framesBefore, rec.frames)
+				return
+			}
+			w.inFrame = false
+			w.closed = true
+			if w.deliverFrame(platform.FrameInfo{}) || rec.frames != framesBefore {
+				err = fmt.Errorf("closed deliverFrame delivered: frames=%d->%d", framesBefore, rec.frames)
+				return
+			}
+			w.closed = false
+			w.app = nil
+			w.frameRequested = true
+			if w.canDeliverSyncFrame() || w.tryDeliverSyncFrame(platform.FrameInfo{}, false) {
+				err = errors.New("canDeliverSyncFrame succeeded with nil app")
+				return
+			}
+			w.app = &app{}
+
+			// During pasteboard reads, sync delivery and handleResize still enter
+			// deliverFrame so it remains the sole pauseFrames() point.
+			for _, tc := range []struct {
+				name string
+				run  func()
+			}{
+				{
+					name: "tryDeliverSyncFrame(false)",
+					run: func() {
+						if w.tryDeliverSyncFrame(platform.FrameInfo{}, false) {
+							err = errors.New("tryDeliverSyncFrame(false) returned true during pasteboard read")
+						}
+					},
+				},
+				{
+					name: "tryDeliverSyncFrame(true)",
+					run: func() {
+						if w.tryDeliverSyncFrame(platform.FrameInfo{}, true) {
+							err = errors.New("tryDeliverSyncFrame(true) returned true during pasteboard read")
+						}
+					},
+				},
+				{
+					name: "handleResize",
+					run: func() {
+						w.width++
+						w.handleResize()
+					},
+				},
+			} {
+				w.app.pasteboardReads = 0
+				w.frameRequested = true
+				w.linkFiring = true
+				w.scheduleFrame()
+				if w.timer == 0 {
+					err = fmt.Errorf("%s setup failed to arm timer", tc.name)
+					return
+				}
+				w.app.pasteboardReads = 1
+				before := rec.frames
+				tc.run()
+				if err != nil {
+					return
+				}
+				if rec.frames != before || w.linkFiring || w.timer != 0 || !w.frameRequested {
+					err = fmt.Errorf("%s during pasteboard read: frames=%d->%d linkFiring=%v timer=%#x requested=%v",
+						tc.name, before, rec.frames, w.linkFiring, w.timer, w.frameRequested)
+					return
+				}
+			}
+			w.app.pasteboardReads = 0
+
+			// pauseWhenIdle=true pauses frames after delivery when no new frame is requested.
+			w.linkFiring = true
+			w.frameRequested = true
+			if !w.tryDeliverSyncFrame(platform.FrameInfo{}, true) {
+				err = errors.New("tryDeliverSyncFrame(pauseWhenIdle=true) returned false")
+				return
+			}
+			if w.linkFiring || w.timer != 0 || (w.link != 0 && !w.linkPaused) {
+				err = fmt.Errorf("pauseWhenIdle=true did not pause frames: linkFiring=%v timer=%#x linkPaused=%v",
+					w.linkFiring, w.timer, w.linkPaused)
+				return
+			}
+
+			// pauseWhenIdle=false leaves linkFiring intact after delivery.
+			w.linkFiring = true
+			w.frameRequested = true
+			if !w.tryDeliverSyncFrame(platform.FrameInfo{}, false) {
+				err = errors.New("tryDeliverSyncFrame(pauseWhenIdle=false) returned false")
+				return
+			}
+			if !w.linkFiring {
+				err = errors.New("pauseWhenIdle=false unexpectedly paused linkFiring")
+				return
+			}
+
+			// Re-requesting inside Frame schedules follow-up after w.inFrame clears.
+			w.frameRequested = true
+			rec.onFrame = func() { w.RequestFrame() }
+			if !w.deliverFrame(platform.FrameInfo{}) {
+				err = errors.New("deliverFrame with re-request returned false")
+				return
+			}
+			rec.onFrame = nil
+			if !w.frameRequested || w.inFrame || w.timer == 0 {
+				err = fmt.Errorf("tail scheduleFrame did not arm after inFrame cleared: requested=%v inFrame=%v timer=%#x",
+					w.frameRequested, w.inFrame, w.timer)
 			}
 		})
 	})

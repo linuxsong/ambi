@@ -46,7 +46,7 @@ type webDialog struct {
 	kind     platform.WebViewDialogKind
 }
 
-func (h *webHost) scriptDialog(args comObject) {
+func (h *webHost) scriptDialog(group *webEventGroup, args comObject) {
 	nativeKind, ok := webUint(args, webDialogKind)
 	if !ok {
 		return
@@ -55,11 +55,16 @@ func (h *webHost) scriptDialog(args comObject) {
 		args.call(webDialogAccept)
 		return
 	}
-	if nativeKind > 2 || h.terminated {
+	if nativeKind > 2 || !h.isGroupDelivering(group, webEventFallbackOnInactive) {
 		return
 	}
 	deferral, hr := args.interfaceAt(webDialogDeferral)
 	if failed(hr) || deferral == 0 {
+		return
+	}
+	if !h.isGroupDelivering(group, webEventFallbackOnInactive) {
+		deferral.call(webCompleteDeferral)
+		deferral.release()
 		return
 	}
 	kind := platform.WebViewDialogAlert + platform.WebViewDialogKind(nativeKind)
@@ -73,6 +78,9 @@ func (h *webHost) scriptDialog(args comObject) {
 	uri, _ := webString(args, webDialogURI)
 	message, _ := webString(args, webDialogMessage)
 	initial, _ := webString(args, webDialogDefaultText)
+	if _, still := h.dialogs[id]; !still || !h.isGroupDelivering(group, webEventFallbackOnInactive) {
+		return
+	}
 	h.postEvent(platform.WebViewEvent{Kind: platform.WebViewEventDialog, ReqID: id, Dialog: kind,
 		Data: message, Default: initial, Origin: webViewOrigin(uri), MainFrame: uri != "" && uri == h.navigation.source})
 }
@@ -84,7 +92,7 @@ func (h *webHost) reply(command platform.WebViewCommand) {
 	}
 	delete(h.dialogs, command.ReqID)
 	dialog.complete(command.OK, command.Text)
-	if len(h.dialogs) == 0 && h.snapshot != nil && h.snapshot.ready && h.snapshot.image.Pixels == nil {
+	if len(h.dialogs) == 0 && h.session.isReady() && h.snapshot != nil && h.snapshot.ready && h.snapshot.image.Pixels == nil {
 		h.snapshot = nil
 		h.w.layoutWebHosts(h.w.webSpecs)
 	}
@@ -104,14 +112,20 @@ func (d webDialog) complete(accept bool, text string) {
 	d.args.release()
 }
 
-func (h *webHost) newWebWindow(args comObject) {
+func (h *webHost) newWebWindow(group *webEventGroup, args comObject) {
 	args.call(webHandleNewWindow, 1)
-	initiated, ok := webUint(args, webNewWindowUserInitiated)
-	if ok && initiated != 0 && !h.terminated {
-		if uri, ok := webString(args, webNewWindowURI); ok {
-			h.emitNewWindow(uri)
-		}
+	if !h.isGroupDelivering(group, webEventFallbackOnInactive) {
+		return
 	}
+	initiated, ok := webUint(args, webNewWindowUserInitiated)
+	if !ok || initiated == 0 || !h.isGroupDelivering(group, webEventFallbackOnInactive) {
+		return
+	}
+	uri, ok := webString(args, webNewWindowURI)
+	if !ok || !h.isGroupDelivering(group, webEventFallbackOnInactive) {
+		return
+	}
+	h.emitNewWindow(uri)
 }
 
 func (h *webHost) emitNewWindow(uri string) {
@@ -122,15 +136,15 @@ func (h *webHost) emitNewWindow(uri string) {
 	h.postEvent(platform.WebViewEvent{Kind: platform.WebViewEventNewWindow, URL: uri})
 }
 
-func (h *webHost) processFailed(args comObject) {
+func (h *webHost) processFailed(group *webEventGroup, env, args comObject) {
 	kind, ok := webUint(args, webProcessFailedKind)
-	if !ok {
+	if !ok || !h.isGroupDelivering(group, webEventLifecycle) {
 		return
 	}
 	switch kind {
 	case 0: // BROWSER_PROCESS_EXITED
-		if !h.browserLost {
-			h.w.p.webBrowserExited(h.environment)
+		if !h.session.isBrowserLost() {
+			h.w.p.webBrowserExited(env)
 		}
 	case 1, 2: // RENDER_PROCESS_EXITED, RENDER_PROCESS_UNRESPONSIVE
 		h.markTerminated(false)
@@ -196,13 +210,10 @@ func (r *detachedWebRequests) merge(other detachedWebRequests) {
 }
 
 func (h *webHost) markTerminated(browserLost bool) {
-	// Termination invalidates the asynchronous script installation too.
-	// An unfinished controller must be recreated even for renderer loss.
-	h.browserLost = h.browserLost || browserLost || !h.ready
-	if h.terminated {
+	termID, notifyPost, cleanupPost, changed := h.session.enterTerminated(browserLost)
+	if !changed {
 		return
 	}
-	h.terminated = true
 	h.navigation.awaiting = nil
 	for i := len(h.commands) - 1; i >= 0; i-- {
 		if cmd := h.commands[i]; cmd.Kind == platform.WebViewCmdNavigate {
@@ -210,32 +221,64 @@ func (h *webHost) markTerminated(browserLost bool) {
 			break
 		}
 	}
-	h.termGen++
-	h.logicalGen++
+	h.recoverEvents = nil
 	h.w.clearWebMenuRequest(h)
-	gen, logicalGen, termGen := h.generation, h.logicalGen, h.termGen
+	if notifyPost {
+		h.postTerminationWork(termID)
+	} else if cleanupPost {
+		h.postBrowserLostCleanup(h.session.epoch)
+	}
+}
+
+func (h *webHost) postTerminationWork(termID uint64) {
 	h.w.p.Post(func() {
-		if !h.stillTerminated(gen, logicalGen, termGen) {
+		if !h.live() {
 			return
+		}
+		switch h.session.inspectPendingTerm(termID) {
+		case termDefer:
+			h.session.deferPendingTerm(termID)
+			return
+		case termStale:
+			return
+		case termReady:
 		}
 		req := h.detachWebRequests()
 		cmds := h.detachQueuedCommands()
-		if h.browserLost {
-			// Dispose native COM/container handles and advance generation BEFORE
+		if h.session.isBrowserLost() {
+			// Dispose native COM/container handles and advance epoch BEFORE
 			// running application callbacks that may inspect or Reload() the host.
-			req.merge(h.disposeNativeResources())
+			disposed, _ := h.disposeNativeResources()
+			req.merge(disposed)
 		} else {
 			h.w.layoutWebHosts(h.w.webSpecs)
 		}
-		expectedGen, expectedLogical := h.generation, h.logicalGen
 		h.settleDetachedRequests(req, cmds, errWebTerminated, true, true)
-		if !h.stillTerminated(expectedGen, expectedLogical, termGen) {
+		if h.live() && h.session.inspectPendingTerm(termID) == termReady &&
+			h.session.isBrowserLost() && h.hasNativeResources() {
+			disposed, _ := h.disposeNativeResources()
+			h.settleDetachedRequests(disposed, nil, errWebTerminated, true, true)
+		}
+		if !h.live() || !h.session.completePendingTerm(termID) {
 			return
 		}
 		p := h.w.p
 		p.enterUI()
 		h.w.h.HostEvent(h.spec.ID, platform.WebViewEvent{Kind: platform.WebViewEventTerminated})
 		p.leaveUI()
+	})
+}
+
+func (h *webHost) postBrowserLostCleanup(lostEpoch uint64) {
+	h.w.p.Post(func() {
+		if !h.live() || !h.session.isBrowserLost() || !h.session.matches(lostEpoch) {
+			return
+		}
+		req := h.detachWebRequests()
+		cmds := h.detachQueuedCommands()
+		disposed, _ := h.disposeNativeResources()
+		req.merge(disposed)
+		h.settleDetachedRequests(req, cmds, errWebTerminated, true, true)
 	})
 }
 
@@ -304,16 +347,17 @@ func (h *webHost) restart(command platform.WebViewCommand) error {
 		}
 		command.Kind, command.URL = platform.WebViewCmdNavigate, url
 	}
+	if !h.session.beginRestart() {
+		return errWebTerminated
+	}
 	cmds := h.detachQueuedCommands()
-	req := h.disposeNativeResources()
-	h.terminated, h.browserLost = false, false
 	h.commands = []platform.WebViewCommand{command}
-	gen, logicalGen := h.generation, h.logicalGen
+	req, startEpoch := h.disposeNativeResources()
 	h.settleDetachedRequests(req, cmds, errWebTerminated, true, false)
 	if !h.live() {
 		return errWebHostClosed
 	}
-	if h.generation != gen || h.logicalGen != logicalGen {
+	if !h.session.matchesStarting(startEpoch) {
 		return nil
 	}
 	h.w.p.startWebHost(h)

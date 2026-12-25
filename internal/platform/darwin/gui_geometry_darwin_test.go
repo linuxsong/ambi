@@ -1192,7 +1192,7 @@ func TestWindowPlacementDarwinVisible(t *testing.T) {
 		})
 		t.Cleanup(func() { onMain(t, wResHide.Close) })
 		onMain(t, wResHide.Activate)
-		var resHidHidden, resHidHidden2 bool
+		var resHidHidden, resHidHidden2, resHidInit bool
 		var resHidPl, resHidPending, resHidPl2, resHidPending2 string
 		var resHidPhase darwinGeometryPhase
 		onMain(t, func() {
@@ -1200,10 +1200,11 @@ func TestWindowPlacementDarwinVisible(t *testing.T) {
 			resHidPl = wResHide.Placement()
 			resHidPending = wResHide.pendingPlacement
 			resHidPhase = wResHide.phase
+			resHidInit = wResHide.isInitializingGeometry()
 		})
-		if !resHidHidden || resHidPl != "" || resHidPending != resizePl || resHidPhase != phaseIdle {
-			t.Fatalf("reentrant Hide in Resized leaked state: hidden=%v pl=%q pending=%q phase=%v",
-				resHidHidden, resHidPl, resHidPending, resHidPhase)
+		if !resHidHidden || resHidPl != "" || resHidPending != resizePl || resHidPhase != phaseIdle || resHidInit {
+			t.Fatalf("reentrant Hide in Resized leaked state: hidden=%v pl=%q pending=%q phase=%v init=%v",
+				resHidHidden, resHidPl, resHidPending, resHidPhase, resHidInit)
 		}
 		onMain(t, func() {
 			blockResHide = false
@@ -1286,5 +1287,25 @@ func (r *macVisReentryRecorder) VisibilityChanged(v bool) {
 	r.recorder.VisibilityChanged(v)
 	if r.onVis != nil {
 		r.onVis(v)
+	}
+}
+
+func TestDarwinCanEmitMovedCallback(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		win  *window
+		want bool
+	}{
+		{"idle", &window{phase: phaseIdle}, true},
+		{"fullscreen", &window{phase: phaseFullScreen}, true},
+		{"entering", &window{phase: phaseEnteringFullScreen}, false},
+		{"exiting", &window{phase: phaseExitingFullScreen}, false},
+		{"restoring", &window{phase: phaseRestoringAfterExit}, false},
+		{"applying-zoom", &window{phase: phaseIdle, applyingTarget: optionalRect{valid: true}}, false},
+		{"first-show", &window{phase: phaseIdle, firstShow: darwinFirstShowScope{seq: 1, active: 1}}, false},
+	} {
+		if got := tc.win.canEmitMovedCallback(); got != tc.want {
+			t.Errorf("%s: canEmitMovedCallback() = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

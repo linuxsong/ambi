@@ -1,4 +1,4 @@
-// Dedicated Worker ES module runtime for ADR-084 stage 1B-2.
+// Dedicated Worker ES module runtime for ADR-084 stage 2A-1.
 // Zero static external imports so Node can import this module directly.
 
 const MAX_MSG_BYTES = 64 * 1024;
@@ -12,6 +12,8 @@ const MAX_INPUT_DELTA = 1e6;
 const MAX_CONTACT_SIZE = 16384;
 const MAX_TIMESTAMP_MS = 1e15;
 const MAX_KEY_BYTES = 64;
+const MAX_TEXT_PAYLOAD_BYTES = 61440;
+const MAX_SAFE_JS_INT_HI = 0x001fffff;
 
 const MSG_RESIZE = 1;
 const MSG_POINTER = 2;
@@ -21,8 +23,14 @@ const MSG_FOCUS = 5;
 const MSG_VISIBILITY = 6;
 const MSG_APPEARANCE = 7;
 const MSG_PAGE_LIFECYCLE = 8;
+const MSG_TEXT_PREEDIT = 9;
+const MSG_TEXT_COMMIT = 10;
 const LIFECYCLE_SUSPEND = 1;
 const LIFECYCLE_UNLOAD = 3;
+
+const KEY_HEADER_SIZE = 24;
+const TEXT_PREEDIT_HEADER_SIZE = 24;
+const TEXT_COMMIT_HEADER_SIZE = 24;
 
 const PTR_MOVE = 1;
 const PTR_CANCEL = 5;
@@ -31,8 +39,11 @@ const SCROLL_FLAG_PRECISE = 0x01;
 const SCROLL_FLAG_PINCH = 0x02;
 const SCROLL_END = 3;
 const SCROLL_MOMENTUM_END = 5;
-const KEY_FLAGS_VALID_MASK = 0x1f;
-const SYNC_POLICY_VALID_MASK = 0x05;
+const KEY_FLAG_DOWN = 0x01;
+const KEY_FLAG_COMPOSING = 0x10;
+const KEY_FLAG_TEXT_BRIDGE_ACTIVE = 0x20;
+const KEY_FLAGS_VALID_MASK = 0x3f;
+const SYNC_POLICY_VALID_MASK = 0x01;
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -56,6 +67,27 @@ function isValidBoolByte(b) {
 
 function isFiniteRange(v, lo, hi) {
   return Number.isFinite(v) && v >= lo && v <= hi;
+}
+
+// readSafeU64 decodes a little-endian uint64 using two uint32 reads so values
+// above Number.MAX_SAFE_INTEGER (2^53 - 1) are rejected without rounding.
+function readSafeU64(dv, offset) {
+  const lo = dv.getUint32(offset, true);
+  const hi = dv.getUint32(offset + 4, true);
+  if (hi > MAX_SAFE_JS_INT_HI) return -1;
+  return hi * 0x100000000 + lo;
+}
+
+function validKeyBridgeFields(flags, keySeq, sessionGen) {
+  if ((flags & KEY_FLAG_TEXT_BRIDGE_ACTIVE) !== 0) {
+    return (
+      (flags & KEY_FLAG_DOWN) !== 0 &&
+      (flags & KEY_FLAG_COMPOSING) === 0 &&
+      keySeq >= 1 &&
+      sessionGen >= 1
+    );
+  }
+  return keySeq === 0 && sessionGen === 0;
 }
 
 function isValidResizePacket(u8) {
@@ -164,29 +196,86 @@ function isValidAppearancePacket(u8) {
 }
 
 function isValidKeyPacket(u8, pos) {
-  if (u8.byteLength - pos < 16) return 0;
+  if (u8.byteLength - pos < KEY_HEADER_SIZE) return 0;
   const flags = u8[pos + 1];
   const mods = u8[pos + 2];
   const location = u8[pos + 3];
   const codeLen = u8[pos + 4];
   const keyLen = u8[pos + 5];
-  const dv = new DataView(u8.buffer, u8.byteOffset + pos, 16);
-  const reserved = dv.getUint16(6, true);
+  const dv = new DataView(u8.buffer, u8.byteOffset + pos, KEY_HEADER_SIZE);
+  const keySeq = dv.getUint16(6, true);
+  const tsMs = dv.getFloat64(8, true);
+  const sessionGen = readSafeU64(dv, 16);
   if (
     codeLen > MAX_KEY_BYTES || keyLen > MAX_KEY_BYTES ||
     (flags & ~KEY_FLAGS_VALID_MASK) !== 0 ||
     (mods & ~0x0f) !== 0 ||
     location > 3 ||
-    reserved !== 0
+    !validKeyBridgeFields(flags, keySeq, sessionGen) ||
+    !isFiniteRange(tsMs, 0, MAX_TIMESTAMP_MS)
   ) {
     return 0;
   }
-  if (!isFiniteRange(dv.getFloat64(8, true), 0, MAX_TIMESTAMP_MS)) return 0;
-  const total = 16 + codeLen + keyLen;
+  const total = KEY_HEADER_SIZE + codeLen + keyLen;
   if (u8.byteLength - pos < total) return 0;
   try {
-    utf8Decoder.decode(u8.subarray(pos + 16, pos + 16 + codeLen));
-    utf8Decoder.decode(u8.subarray(pos + 16 + codeLen, pos + total));
+    utf8Decoder.decode(u8.subarray(pos + KEY_HEADER_SIZE, pos + KEY_HEADER_SIZE + codeLen));
+    utf8Decoder.decode(u8.subarray(pos + KEY_HEADER_SIZE + codeLen, pos + total));
+  } catch {
+    return 0;
+  }
+  return total;
+}
+
+function isValidTextPreeditPacket(u8, pos) {
+  if (u8.byteLength - pos < TEXT_PREEDIT_HEADER_SIZE) return 0;
+  const reserved = u8[pos + 1];
+  const dv = new DataView(u8.buffer, u8.byteOffset + pos, TEXT_PREEDIT_HEADER_SIZE);
+  const textLen = dv.getUint16(2, true);
+  const caretU16 = dv.getUint32(4, true);
+  const sessionGen = readSafeU64(dv, 8);
+  const tsMs = dv.getFloat64(16, true);
+  if (
+    reserved !== 0 ||
+    textLen > MAX_TEXT_PAYLOAD_BYTES ||
+    sessionGen < 1 ||
+    !isFiniteRange(tsMs, 0, MAX_TIMESTAMP_MS) ||
+    (textLen === 0 && caretU16 !== 0)
+  ) {
+    return 0;
+  }
+  const total = TEXT_PREEDIT_HEADER_SIZE + textLen;
+  if (u8.byteLength - pos < total) return 0;
+  let text = "";
+  try {
+    text = utf8Decoder.decode(u8.subarray(pos + TEXT_PREEDIT_HEADER_SIZE, pos + total));
+  } catch {
+    return 0;
+  }
+  if (caretU16 > text.length) return 0;
+  return total;
+}
+
+function isValidTextCommitPacket(u8, pos) {
+  if (u8.byteLength - pos < TEXT_COMMIT_HEADER_SIZE) return 0;
+  const reserved = u8[pos + 1];
+  const dv = new DataView(u8.buffer, u8.byteOffset + pos, TEXT_COMMIT_HEADER_SIZE);
+  const textLen = dv.getUint16(2, true);
+  const reserved2 = dv.getUint16(6, true);
+  const sessionGen = readSafeU64(dv, 8);
+  const tsMs = dv.getFloat64(16, true);
+  if (
+    reserved !== 0 || reserved2 !== 0 ||
+    textLen < 1 || textLen > MAX_TEXT_PAYLOAD_BYTES ||
+    sessionGen < 1 ||
+    !isFiniteRange(tsMs, 0, MAX_TIMESTAMP_MS)
+  ) {
+    return 0;
+  }
+  const total = TEXT_COMMIT_HEADER_SIZE + textLen;
+  if (u8.byteLength - pos < total) return 0;
+  try {
+    utf8Decoder.decode(u8.subarray(pos + TEXT_COMMIT_HEADER_SIZE, pos + total));
   } catch {
     return 0;
   }
@@ -217,6 +306,10 @@ function validateOneMessageSize(u8, pos) {
       return u8.byteLength - pos >= 3 && isValidAppearancePacket(u8.subarray(pos, pos + 3)) ? 3 : 0;
     case MSG_PAGE_LIFECYCLE:
       return isValidLifecyclePacket(u8, pos) ? 3 : 0;
+    case MSG_TEXT_PREEDIT:
+      return isValidTextPreeditPacket(u8, pos);
+    case MSG_TEXT_COMMIT:
+      return isValidTextCommitPacket(u8, pos);
     default:
       return 0;
   }
@@ -395,7 +488,37 @@ export function createWorkerRuntime(deps = {}) {
     if (tail.byteLength === 32 && tail[0] === MSG_SCROLL && u8.byteLength === 32 && u8[0] === MSG_SCROLL) {
       return tryCoalescePhaselessPinch(tail, u8);
     }
+    if (tail[0] === MSG_TEXT_PREEDIT && u8[0] === MSG_TEXT_PREEDIT) {
+      return tryCoalesceTextPreedit(tail, u8);
+    }
     return false;
+  }
+
+  function tryCoalesceTextPreedit(tail, u8) {
+    if (tail.byteLength < TEXT_PREEDIT_HEADER_SIZE || u8.byteLength < TEXT_PREEDIT_HEADER_SIZE) {
+      return false;
+    }
+    const tdv = new DataView(tail.buffer, tail.byteOffset, TEXT_PREEDIT_HEADER_SIZE);
+    const udv = new DataView(u8.buffer, u8.byteOffset, TEXT_PREEDIT_HEADER_SIZE);
+    const tailLen = tdv.getUint16(2, true);
+    const newLen = udv.getUint16(2, true);
+    // Only coalesce standalone non-empty preedit updates of the same sessionGen
+    // so Preedit("") end edges are never swallowed.
+    if (
+      tail.byteLength !== TEXT_PREEDIT_HEADER_SIZE + tailLen ||
+      u8.byteLength !== TEXT_PREEDIT_HEADER_SIZE + newLen ||
+      tailLen === 0 || newLen === 0 ||
+      !sameBytes(tail, u8, 8, 16)
+    ) {
+      return false;
+    }
+    const nextBytes = edgeQueueBytes - tail.byteLength + u8.byteLength;
+    if (nextBytes > EDGE_QUEUE_MAX_BYTES) {
+      return false;
+    }
+    edgeQueue[edgeQueue.length - 1] = u8;
+    edgeQueueBytes = nextBytes;
+    return true;
   }
 
   function tryCoalescePointerMove(tail, u8) {
@@ -533,6 +656,27 @@ export function createWorkerRuntime(deps = {}) {
       if (hostDisposed) return;
       if (typeof gen !== "number" || !Number.isSafeInteger(gen) || gen <= 0) return;
       post({ type: "setSyncPolicy", bits: Number(bits) & SYNC_POLICY_VALID_MASK, gen });
+    },
+    setTextInput(snap) {
+      if (hostDisposed || !snap || typeof snap !== "object") return;
+      const sessionGen = snap.sessionGen;
+      if (typeof sessionGen !== "number" || !Number.isSafeInteger(sessionGen) || sessionGen <= 0) return;
+      const coords = [snap.x, snap.y, snap.w, snap.h, snap.caretX, snap.caretY, snap.caretH];
+      if (!coords.every((v) => typeof v === "number" && Number.isFinite(v))) return;
+      if (snap.w < 0 || snap.h < 0 || snap.caretH < 0) return;
+      post({
+        type: "setTextInput",
+        active: Boolean(snap.active),
+        multiline: Boolean(snap.multiline),
+        sessionGen,
+        x: snap.x,
+        y: snap.y,
+        w: snap.w,
+        h: snap.h,
+        caretX: snap.caretX,
+        caretY: snap.caretY,
+        caretH: snap.caretH,
+      });
     },
     showFatal(title, message) {
       if (terminalSent) return;

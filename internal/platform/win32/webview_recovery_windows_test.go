@@ -20,7 +20,7 @@ func TestWebViewTerminationDuringInitialization(t *testing.T) {
 			t.Fatal(err)
 		}
 		host.markTerminated(browserLost)
-		if !host.browserLost || host.navigation.resumeURL() != target {
+		if !host.session.isBrowserLost() || host.navigation.resumeURL() != target {
 			t.Fatalf("early recovery unavailable: %+v", host.navigation)
 		}
 		drainWin32Posted(p)

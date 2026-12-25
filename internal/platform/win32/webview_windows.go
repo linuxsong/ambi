@@ -58,13 +58,13 @@ type webHost struct {
 	spec platform.HostSpec
 	cfg  platform.WebViewConfig
 
-	container         uintptr
-	environment       comObject // identity only; owned by plat
-	controller        comObject
-	core              comObject
-	ready             bool
-	generation        uint64
-	logicalGen        uint64
+	container   uintptr
+	environment comObject // identity only; owned by plat
+	controller  comObject
+	core        comObject
+	session     webSession
+	events      *webEventGroup
+
 	createErr         error
 	createLoadPending bool
 	commands          []platform.WebViewCommand
@@ -79,14 +79,12 @@ type webHost struct {
 	focusRequested bool
 	webAltTap      bool
 
-	navigations map[uint64]webNavigationRequest
-	navigation  webNavigation
-	terminated  bool
-	browserLost bool
-	termGen     uint64
-	evals       map[*webEval]struct{}
-	dialogs     map[uint64]webDialog
-	nextDialog  uint64
+	navigations   map[uint64]webNavigationRequest
+	navigation    webNavigation
+	recoverEvents []platform.WebViewEvent
+	evals         map[*webEval]struct{}
+	dialogs       map[uint64]webDialog
+	nextDialog    uint64
 }
 
 var _ platform.HostSupport = (*window)(nil)
@@ -138,21 +136,21 @@ func (w *window) SyncHosts(specs []platform.HostSpec) {
 }
 
 func (p *plat) startWebHost(h *webHost) {
+	startEpoch := h.session.epoch
 	container, err := newWebContainer(p, h.w.hwnd)
 	if err != nil {
-		h.fail(err)
+		h.fail(startEpoch, err)
 		return
 	}
 	h.container, h.webEnabled = container, true
-	gen, logicalGen := h.generation, h.logicalGen
 	p.withWebEnvironment(func(environment comObject, err error) {
-		if !h.live() || h.generation != gen || h.logicalGen != logicalGen {
+		if !h.live() || !h.session.matchesStarting(startEpoch) {
 			return
 		}
 		if err != nil {
-			h.fail(err)
+			h.fail(startEpoch, err)
 		} else {
-			h.createController(environment)
+			h.createController(startEpoch, environment)
 		}
 	})
 }
@@ -252,52 +250,55 @@ func (p *plat) webEnvironmentCompleted(err error, environment comObject) {
 	}
 }
 
-func (h *webHost) createController(environment comObject) {
-	generation, logicalGen := h.generation, h.logicalGen
+func (h *webHost) createController(startEpoch uint64, environment comObject) {
 	handler, err := newCOMHandler(iidWebControllerCompleted, func(hr, value uintptr) uint32 {
-		if h.generation != generation || h.logicalGen != logicalGen {
+		if !h.live() || !h.session.matchesStarting(startEpoch) {
 			if value != 0 {
 				comObject(value).call(webCloseController)
 			}
 			return 0
 		}
-		return h.controllerCompleted(hr, value)
+		return h.controllerCompleted(startEpoch, hr, value)
 	})
 	if err != nil {
-		h.fail(err)
+		h.fail(startEpoch, err)
 		return
 	}
 	defer handler.release() // the asynchronous call owns its own reference
 	h.environment = environment
 	if err := webCreateHostController(environment, h.container, h.cfg.Ephemeral, handler); err != nil {
-		h.fail(err)
+		h.fail(startEpoch, err)
 	}
 }
 
-func (h *webHost) controllerCompleted(hr, value uintptr) uint32 {
+func (h *webHost) controllerCompleted(startEpoch uint64, hr, value uintptr) uint32 {
 	controller := comObject(value)
 	err := webCreationError("create WebView2 controller", uint32(hr), value)
-	if err != nil || !h.live() || h.browserLost {
+	if err != nil || !h.live() || !h.session.matchesStarting(startEpoch) {
 		if controller != 0 {
 			controller.call(webCloseController)
 		}
-		if err != nil && h.live() && !h.browserLost {
-			h.fail(err)
+		if err != nil && h.live() && h.session.matchesStarting(startEpoch) {
+			h.fail(startEpoch, err)
 		}
 		return 0
 	}
 	controller.call(unknownAddRef)
 	h.controller = controller
-	if err := h.configure(); err != nil {
-		h.fail(err)
+	if err := h.configure(startEpoch); err != nil {
+		h.fail(startEpoch, err)
 	}
 	return 0
 }
 
-func (h *webHost) configure() error {
+func (h *webHost) configure(startEpoch uint64) error {
 	core, hr := h.controller.interfaceAt(webGetCore)
 	if err := webCreationError("get_CoreWebView2", hr, uintptr(core)); err != nil {
 		return err
+	}
+	if !h.live() || !h.session.matchesStarting(startEpoch) {
+		core.release()
+		return errWebHostClosed
 	}
 	h.core = core
 	settings, hr := core.interfaceAt(webGetSettings)
@@ -323,34 +324,43 @@ func (h *webHost) configure() error {
 			return hresultError("put_ShouldDetectMonitorScaleChanges", hr)
 		}
 	}
-	if err := h.installWebEvents(); err != nil {
+	if err := h.installWebEvents(startEpoch); err != nil {
 		return err
 	}
-	if err := h.installWebInputEvents(); err != nil {
+	if err := h.installWebInputEvents(startEpoch); err != nil {
 		return err
 	}
-	return h.addDocumentScript(webPageBridge, func() {
+	return h.addDocumentScript(startEpoch, webPageBridge, func() {
 		if h.cfg.Script == "" {
-			h.finishCreation()
+			h.finishCreation(startEpoch)
 			return
 		}
-		if err := h.addDocumentScript("if (window.top === window) {\n"+h.cfg.Script+"\n}", h.finishCreation); err != nil {
-			h.fail(err)
+		script := "if (window.top === window) {\n" + h.cfg.Script + "\n}"
+		if err := h.addDocumentScript(startEpoch, script, func() { h.finishCreation(startEpoch) }); err != nil {
+			h.fail(startEpoch, err)
 		}
 	})
 }
 
-func (h *webHost) finishCreation() {
-	h.ready = true
+func (h *webHost) finishCreation(startEpoch uint64) {
+	if !h.session.transitionReady(startEpoch) {
+		return
+	}
 	h.w.layoutWebHosts(h.w.webSpecs)
+	if !h.live() || !h.session.matchesReady(startEpoch) {
+		return
+	}
 	h.runQueuedCommands()
 }
 
 func (h *webHost) runQueuedCommands() {
+	if !h.live() || !h.session.isReady() {
+		return
+	}
 	commands := h.detachQueuedCommands()
-	gen, logicalGen := h.generation, h.logicalGen
+	startEpoch := h.session.epoch
 	for i, command := range commands {
-		if !h.live() || !h.ready || h.generation != gen || h.logicalGen != logicalGen || h.terminated {
+		if !h.live() || !h.session.matchesReady(startEpoch) {
 			h.settleDetachedCommands(commands[i:], errWebTerminated)
 			return
 		}
@@ -360,14 +370,16 @@ func (h *webHost) runQueuedCommands() {
 	}
 }
 
-func (h *webHost) fail(err error) {
+func (h *webHost) fail(startEpoch uint64, err error) {
+	if !h.session.enterFailed(startEpoch) {
+		return
+	}
 	h.createErr = err
 	commands := h.detachQueuedCommands()
-	req := h.disposeNativeResources()
-	gen, logicalGen := h.generation, h.logicalGen
 	h.createLoadPending = !slices.ContainsFunc(commands, webCommandLoadsPage)
+	req, failEpoch := h.disposeNativeResources()
 	h.settleDetachedRequests(req, commands, err, true, false)
-	if !h.live() || h.generation != gen || h.logicalGen != logicalGen {
+	if !h.live() || !h.session.matches(failEpoch) {
 		return
 	}
 	for _, cmd := range commands {
@@ -379,7 +391,7 @@ func (h *webHost) fail(err error) {
 	// picks up the same error synchronously before the UI thread drains it.
 	if h.createLoadPending {
 		h.w.p.Post(func() {
-			if h.live() && h.generation == gen && h.logicalGen == logicalGen && h.createLoadPending {
+			if h.live() && h.session.matches(failEpoch) && h.createLoadPending {
 				h.createLoadPending = false
 				h.w.h.HostEvent(h.spec.ID, platform.WebViewEvent{Kind: platform.WebViewEventLoad, Err: err})
 			}
@@ -392,8 +404,16 @@ func (h *webHost) live() bool {
 	return !w.closed && !w.p.webView.stopping && !w.p.quit.Load() && w.webHosts[h.spec.ID] == h
 }
 
-func (h *webHost) stillTerminated(gen, logicalGen, termGen uint64) bool {
-	return h.live() && h.terminated && h.generation == gen && h.logicalGen == logicalGen && h.termGen == termGen
+func (h *webHost) isGroupActive(group *webEventGroup) bool {
+	return group != nil && h.live() && h.events == group && !group.retired
+}
+
+func (h *webHost) isGroupDelivering(group *webEventGroup, policy webEventPolicy) bool {
+	return h.isGroupActive(group) && h.session.eventAction(policy) == webEventDeliver
+}
+
+func (h *webHost) hasNativeResources() bool {
+	return h.events != nil || h.controller != 0 || h.core != 0 || h.container != 0
 }
 
 func (h *webHost) detachQueuedCommands() []platform.WebViewCommand {
@@ -403,46 +423,57 @@ func (h *webHost) detachQueuedCommands() []platform.WebViewCommand {
 }
 
 func (h *webHost) dispose() {
+	h.session.enterDisposed()
 	commands := h.detachQueuedCommands()
-	req := h.disposeNativeResources()
+	req, _ := h.disposeNativeResources()
 	h.settleDetachedRequests(req, commands, errWebTerminated, false, false)
 }
 
-func (h *webHost) disposeNative() {
-	req := h.disposeNativeResources()
-	h.settleDetachedRequests(req, nil, errWebTerminated, false, false)
-}
-
-func (h *webHost) disposeNativeResources() detachedWebRequests {
-	h.generation++
-	h.logicalGen++
-	h.ready = false
+func (h *webHost) disposeNativeResources() (detachedWebRequests, uint64) {
+	nextEpoch := h.session.bumpEpoch()
+	group, controller, core, container := h.events, h.controller, h.core, h.container
+	h.events = nil
+	h.controller = 0
+	h.core = 0
+	h.container = 0
+	h.environment = 0
 	h.navigations = nil
 	h.snapshot = nil
-	h.w.clearWebMenuRequest(h)
-	req := h.detachWebRequests()
-	h.returnWebFocus(0)
+	h.fullSnapshot = false
+	h.recoverEvents = nil
 	h.focusRequested = false
 	h.webAltTap = false
 	h.placement = webPlacement{}
 	h.applied = platform.HostSpec{}
-	if h.controller != 0 {
-		controller, core := h.controller, h.core
-		h.controller, h.core = 0, 0
-		// Close unhooks the event handlers and stops native event delivery.
-		controller.call(webCloseController)
-		if core != 0 {
-			core.release()
+
+	if h.w != nil {
+		h.w.clearWebMenuRequest(h)
+	}
+	unbindWebEvents(group)
+	req := h.detachWebRequests()
+	if h.w != nil {
+		w := h.w
+		if w.webFocused == h {
+			h.clearWebFocus(0)
 		}
+		if ownsContainerFocus(container, call(procWebGetFocus)) && !w.closed &&
+			call(procWebGetForeground) == w.hwnd {
+			call(procWebSetFocus, w.hwnd)
+		}
+	}
+	if controller != 0 {
+		controller.call(webCloseController)
+	}
+	if core != 0 {
+		core.release()
+	}
+	if controller != 0 {
 		controller.release()
 	}
-	if h.container != 0 {
-		container := h.container
-		h.container = 0
+	if container != 0 {
 		call(procDestroyWindow, container)
 	}
-	h.environment = 0
-	return req
+	return req, nextEpoch
 }
 
 func (w *window) closeWebHosts() {
@@ -513,6 +544,13 @@ func (w *window) webViewParentMoved() {
 
 var errWebHostClosed = errors.New("win32: WebView2 host is closed")
 
+func (h *webHost) failedCommandError(command platform.WebViewCommand) error {
+	if webCommandLoadsPage(command) {
+		h.createLoadPending = false
+	}
+	return h.createErr
+}
+
 func (w *window) HostCommand(id string, raw any) error {
 	h := w.webHosts[id]
 	command, ok := raw.(platform.WebViewCommand)
@@ -531,13 +569,13 @@ func (w *window) HostCommand(id string, raw any) error {
 		h.reply(command)
 		return nil
 	}
-	if h.createErr != nil {
-		if webCommandLoadsPage(command) {
-			h.createLoadPending = false
-		}
-		return h.createErr
+	if h.session.isFailed() {
+		return h.failedCommandError(command)
 	}
-	if h.terminated && command.Kind != platform.WebViewCmdNavigate && command.Kind != platform.WebViewCmdReload {
+	if h.session.isDisposed() {
+		return errWebHostClosed
+	}
+	if !h.session.acceptsCommand(command.Kind) {
 		return errWebTerminated
 	}
 	switch command.Kind {
@@ -545,16 +583,26 @@ func (w *window) HostCommand(id string, raw any) error {
 		if !h.allowNavigation(command.URL) {
 			return fmt.Errorf("win32: WebView navigation denied")
 		}
+		if !h.live() {
+			return errWebHostClosed
+		}
 	case platform.WebViewCmdBack, platform.WebViewCmdReload, platform.WebViewCmdEval, platform.WebViewCmdPostMessage:
 	default:
 		return platform.ErrUnsupported
 	}
-	if h.browserLost {
-		return h.restart(command)
-	}
-	if !h.ready {
+	switch h.session.phase {
+	case webPhaseFailed:
+		return h.failedCommandError(command)
+	case webPhaseDisposed:
+		return errWebHostClosed
+	case webPhaseStarting:
 		h.commands = append(h.commands, command)
 		return nil
+	case webPhaseReady, webPhaseTerminated:
+		return h.command(command)
+	case webPhaseBrowserLost:
+		return h.restart(command)
+	default:
+		return errWebTerminated
 	}
-	return h.command(command)
 }

@@ -180,11 +180,25 @@ function runAll() {
       if (dataSize < spec.minByteSize) {
         entry.errors.push(`uniform block ${name} dataSize=${dataSize} < ${spec.minByteSize}`);
       }
-      for (const f of spec.fields) {
-        const fKey = `${name}.${f.name}`;
-        if (blockUniformOffsets.has(fKey) && blockUniformOffsets.get(fKey) !== f.offset) {
-          entry.errors.push(`uniform field ${fKey} offset=${blockUniformOffsets.get(fKey)} != ${f.offset}`);
+      const expectedFields = new Map(spec.fields.map((f) => [f.name, f.offset]));
+      let matchedFields = 0;
+      for (const [fKey, actualOffset] of blockUniformOffsets.entries()) {
+        if (!fKey.startsWith(name + ".")) {
+          continue;
         }
+        const shortName = fKey.slice(name.length + 1);
+        if (!expectedFields.has(shortName)) {
+          entry.errors.push(`unexpected active uniform block field ${fKey}`);
+          continue;
+        }
+        const wantOffset = expectedFields.get(shortName);
+        if (actualOffset !== wantOffset) {
+          entry.errors.push(`uniform field ${fKey} offset=${actualOffset} != ${wantOffset}`);
+        }
+        matchedFields++;
+      }
+      if (matchedFields === 0) {
+        entry.errors.push(`uniform block ${name} matched 0 expected field offsets`);
       }
       const idx = gl.getUniformBlockIndex(prog, name);
       if (idx === gl.INVALID_INDEX) {

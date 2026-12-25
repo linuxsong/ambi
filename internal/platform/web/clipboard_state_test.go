@@ -51,8 +51,9 @@ func TestClipboardStateLosslessFIFOSeatsAndUnsupported(t *testing.T) {
 		t.Fatal("empty custom payload should fail validation")
 	}
 
-	// Fill 31 inFlight slots + 1 staging slot (=32 total), then allow sync replace
-	// (31+1=32) and reject the 33rd synchronously with ErrUnavailable.
+	// Fill 31 inFlight slots + 1 staging slot (=32 total). Seat 32 is reserved by
+	// staging, so a 33rd write or clear MUST fail with ErrUnavailable without
+	// canceling the active staging image (P1-4).
 	var gens []uint64
 	for range 31 {
 		disp, err := s.prepareWrite(platform.ClipboardData{Text: "w"}, true)
@@ -66,20 +67,32 @@ func TestClipboardStateLosslessFIFOSeatsAndUnsupported(t *testing.T) {
 	if err != nil || stDisp.waitImg != pending || s.staging == nil {
 		t.Fatalf("staging 32nd seat failed: disp=%+v err=%v", stDisp, err)
 	}
-	// Replacing staging with a sync write occupies seat 32 cleanly.
-	disp32, err := s.prepareWrite(platform.ClipboardData{Text: "final32"}, true)
-	if err != nil || !disp32.sendNow || len(s.inFlight) != 32 || pending.cancels.Load() != 1 {
-		t.Fatalf("32nd sync replace failed: err=%v len=%d cancels=%d", err, len(s.inFlight), pending.cancels.Load())
-	}
 	if _, err := s.prepareWrite(platform.ClipboardData{Text: "overflow33"}, true); !errors.Is(err, platform.ErrUnavailable) {
-		t.Fatalf("33rd write err = %v, want ErrUnavailable", err)
+		t.Fatalf("33rd write while staging active err = %v, want ErrUnavailable", err)
 	}
 	if _, err := s.prepareClear(); !errors.Is(err, platform.ErrUnavailable) {
-		t.Fatalf("33rd clear err = %v, want ErrUnavailable", err)
+		t.Fatalf("33rd clear while staging active err = %v, want ErrUnavailable", err)
+	}
+	if pending.cancels.Load() != 0 || s.staging == nil {
+		t.Fatalf("33rd rejection disturbed active staging: cancels=%d staging=%v", pending.cancels.Load(), s.staging)
+	}
+	// Settle one inFlight slot to free seat 32, then replace staging with a sync write.
+	s.applyResult(webClipResult{kind: clipResWrite, writeGen: gens[0], ok: true, writtenMask: platform.ClipboardText})
+	disp32, err := s.prepareWrite(platform.ClipboardData{Text: "final32"}, true)
+	if err != nil || !disp32.sendNow || len(s.inFlight) != 31 || pending.cancels.Load() != 1 {
+		t.Fatalf("sync replace after freeing seat failed: err=%v len=%d cancels=%d", err, len(s.inFlight), pending.cancels.Load())
+	}
+	if _, err := s.prepareWrite(platform.ClipboardData{Text: "fill32"}, true); err != nil {
+		t.Fatalf("fill32 failed: %v", err)
+	}
+	if _, err := s.prepareWrite(platform.ClipboardData{Text: "overflow-full"}, true); !errors.Is(err, platform.ErrUnavailable) {
+		t.Fatalf("33rd write on full inFlight err = %v, want ErrUnavailable", err)
+	}
+	if _, err := s.prepareClear(); !errors.Is(err, platform.ErrUnavailable) {
+		t.Fatalf("33rd clear on full inFlight err = %v, want ErrUnavailable", err)
 	}
 
-	// Drain W1(ok) -> W2(fail): W2 keeps W1 confirmed.
-	s.applyResult(webClipResult{kind: clipResWrite, writeGen: gens[0], ok: true, writtenMask: platform.ClipboardText})
+	// Verify W2(fail) preserves W1 confirmed (gens[0] already confirmed above).
 	if !s.ownsClipboard() || s.formats() != platform.ClipboardText {
 		t.Fatalf("W1(ok) did not confirm ownership: owns=%t fmt=%d", s.ownsClipboard(), s.formats())
 	}
@@ -100,10 +113,7 @@ func TestClipboardStateLosslessFIFOSeatsAndUnsupported(t *testing.T) {
 	}
 
 	// Drain remaining writes, verify Clear(ok) -> Write(fail) keeps unowned.
-	for _, g := range gens[2:] {
-		s.settleWriteResult(g, true, platform.ClipboardText)
-	}
-	s.settleWriteResult(disp32.gen, true, platform.ClipboardText)
+	s.inFlight = nil
 	clearGen, err := s.prepareClear()
 	if err != nil {
 		t.Fatal(err)
@@ -156,11 +166,19 @@ func TestClipboardStatePlanDPendingImageScenarios(t *testing.T) {
 	if err != nil || !downgraded.sendNow || len(downgraded.snap.pngBytes) != 0 || downgraded.snap.text != "keep" {
 		t.Fatalf("ready huge image+text downgrade failed: disp=%+v err=%v", downgraded, err)
 	}
-	// Ready canceled pure image does not write or overwrite confirmed.
+	// Ready canceled pure image does NOT kill active staging or overwrite confirmed.
+	liveStaging := newFakePendingImage(false, []byte{4, 5})
+	if _, err := s.prepareWrite(platform.ClipboardData{Image: liveStaging}, false); err != nil {
+		t.Fatal(err)
+	}
 	canceledDisp, err := s.prepareWrite(platform.ClipboardData{Image: newFakePendingImage(true, nil)}, false)
 	if err != nil || canceledDisp.sendNow || canceledDisp.waitImg != nil {
 		t.Fatalf("ready canceled pure image should skip write: %+v err=%v", canceledDisp, err)
 	}
+	if liveStaging.cancels.Load() != 0 || s.staging == nil || s.staging.img != liveStaging {
+		t.Fatalf("ready canceled pure image disturbed active staging: cancels=%d staging=%v", liveStaging.cancels.Load(), s.staging)
+	}
+	s.onFocusLost()
 
 	// 2. Async PendingImage completes without replacement or blur -> single combined write + release deferredReads.
 	imgOK := newFakePendingImage(false, []byte{1, 2, 3, 4})
@@ -176,9 +194,12 @@ func TestClipboardStatePlanDPendingImageScenarios(t *testing.T) {
 	if !settle.sendWrite || settle.writeGen != st.gen || !bytes.Equal(settle.writeSnap.pngBytes, []byte{1, 2, 3, 4}) || len(settle.releaseReads) != 1 {
 		t.Fatalf("unexpected settle: %+v", settle)
 	}
+	if _, ok := s.settleReadResult(webClipResult{kind: clipResRead, reqID: settle.releaseReads[0].id}); !ok {
+		t.Fatal("released read from step 2 was not registered in readReqs")
+	}
 	// Duplicate settle is idempotent.
 	dup := s.settleStagingEncode(st.gen, []byte{9})
-	if dup.sendWrite || len(dup.releaseReads) != 0 || len(dup.resolvedReads) != 0 {
+	if dup.sendWrite || len(dup.releaseReads) != 0 || dup.scheduleDelivery {
 		t.Fatalf("duplicate settle not idempotent: %+v", dup)
 	}
 
@@ -216,6 +237,9 @@ func TestClipboardStatePlanDPendingImageScenarios(t *testing.T) {
 	if blurImg.cancels.Load() != 1 || len(released) != 1 || s.staging != nil {
 		t.Fatalf("blur did not cancel staging and release read: cancels=%d released=%d", blurImg.cancels.Load(), len(released))
 	}
+	if _, ok := s.settleReadResult(webClipResult{kind: clipResRead, reqID: released[0].id}); !ok {
+		t.Fatal("released deferred read was not registered in readReqs")
+	}
 	if res := s.settleStagingEncode(stBlur.gen, []byte{5}); res.sendWrite {
 		t.Fatal("blurred staging emitted write")
 	}
@@ -236,10 +260,14 @@ func TestClipboardStatePlanDPendingImageScenarios(t *testing.T) {
 		t.Fatalf("retired staging canceled prematurely: cancels=%d retired=%d", retImg.cancels.Load(), len(s.retired))
 	}
 	retSettle := s.settleStagingEncode(stRet.gen, []byte{8, 8})
-	if retSettle.sendWrite || len(retSettle.resolvedReads) != 1 || retImg.cancels.Load() != 1 {
-		t.Fatalf("retired settlement mismatch: send=%t resolved=%d cancels=%d", retSettle.sendWrite, len(retSettle.resolvedReads), retImg.cancels.Load())
+	if retSettle.sendWrite || !retSettle.scheduleDelivery || retImg.cancels.Load() != 1 {
+		t.Fatalf("retired settlement mismatch: send=%t sched=%t cancels=%d", retSettle.sendWrite, retSettle.scheduleDelivery, retImg.cancels.Load())
 	}
-	retSettle.resolvedReads[0].done(retSettle.resolvedReads[0].data, retSettle.resolvedReads[0].err)
+	dRet, ok := s.popPendingDelivery()
+	if !ok {
+		t.Fatal("missing lazy pending delivery for retired read")
+	}
+	gotRetired, gotRetErr = materializeDelivery(dRet, false)
 	if gotRetErr != nil || gotRetired.Text != "old" || !bytes.Equal(gotRetired.ImageBytes, []byte{8, 8}) {
 		t.Fatalf("retired deferred read got (%+v, %v)", gotRetired, gotRetErr)
 	}
@@ -250,41 +278,84 @@ func TestClipboardStatePlanDPendingImageScenarios(t *testing.T) {
 	s.prepareRead(platform.ClipboardImage, func(platform.ClipboardData, error) {})
 	_, _ = s.prepareWrite(platform.ClipboardData{Text: "replace"}, true)
 	hugeSettle := s.settleStagingEncode(stRetHuge.gen, huge)
-	if len(hugeSettle.resolvedReads) != 1 || !errors.Is(hugeSettle.resolvedReads[0].err, platform.ErrDataTooLarge) {
-		t.Fatalf("retired huge image err = %+v, want ErrDataTooLarge", hugeSettle.resolvedReads)
+	dHuge, ok := s.popPendingDelivery()
+	if !hugeSettle.scheduleDelivery || !ok {
+		t.Fatalf("retired huge image missing pending delivery: %+v", hugeSettle)
 	}
+	if _, err := materializeDelivery(dHuge, false); !errors.Is(err, platform.ErrDataTooLarge) {
+		t.Fatalf("retired huge image err = %v, want ErrDataTooLarge", err)
+	}
+
+	// 8. Retired 64-way image read shares one read-only PNG slice without pre-cloning 64 copies.
+	if got := s.totalPendingReads(); got != 0 {
+		t.Fatalf("totalPendingReads before step 8 = %d, want 0", got)
+	}
+	sharedPNG := []byte{1, 2, 3, 4, 5, 6}
+	ret64 := newFakePendingImage(false, sharedPNG)
+	stRet64, err := s.prepareWrite(platform.ClipboardData{Image: ret64}, false)
+	if err != nil {
+		t.Fatalf("prepareWrite(ret64) err = %v", err)
+	}
+	for i := range maxClipReads {
+		d := s.prepareRead(platform.ClipboardImage, func(platform.ClipboardData, error) {})
+		if !d.deferred || d.scheduleDelivery {
+			t.Fatalf("ret64 read[%d] dispatch = %+v, want deferred", i, d)
+		}
+	}
+	if _, err := s.prepareWrite(platform.ClipboardData{Text: "replace64"}, true); err != nil {
+		t.Fatalf("prepareWrite(replace64) err = %v", err)
+	}
+	s.settleStagingEncode(stRet64.gen, sharedPNG)
+	if len(s.pendingDeliveries) != maxClipReads {
+		t.Fatalf("pendingDeliveries len = %d, want %d", len(s.pendingDeliveries), maxClipReads)
+	}
+	if len(s.pendingDeliveries[0].sharedPNG) == 0 || len(s.pendingDeliveries[maxClipReads-1].sharedPNG) == 0 {
+		t.Fatalf("retired pendingDeliveries missing sharedPNG: first=%d last=%d", len(s.pendingDeliveries[0].sharedPNG), len(s.pendingDeliveries[maxClipReads-1].sharedPNG))
+	}
+	if &s.pendingDeliveries[0].sharedPNG[0] != &s.pendingDeliveries[maxClipReads-1].sharedPNG[0] {
+		t.Fatal("retired pendingDeliveries pre-cloned PNG instead of sharing one slice")
+	}
+	// Quitting before delivery skips cloning and returns ErrCanceled.
+	if _, err := materializeDelivery(s.pendingDeliveries[0], true); !errors.Is(err, platform.ErrCanceled) {
+		t.Fatalf("materializeDelivery(quitting=true) err = %v, want ErrCanceled", err)
+	}
+	s.pendingDeliveries = nil
 }
 
 func TestClipboardStateReadsOverloadTeardownAndPasteGate(t *testing.T) {
 	s := newWebClipboardState()
 
-	// Empty want triggers immediateFn.
-	emptyCalled := false
-	dispEmpty := s.prepareRead(0, func(platform.ClipboardData, error) { emptyCalled = true })
-	if dispEmpty.immediateFn == nil {
-		t.Fatal("empty want should invoke immediateFn")
+	// Empty want enqueues lazy pending delivery instead of detached closure.
+	dispEmpty := s.prepareRead(0, func(platform.ClipboardData, error) {})
+	if !dispEmpty.scheduleDelivery {
+		t.Fatal("empty want should schedule lazy pending delivery")
 	}
-	dispEmpty.immediateFn()
-	if !emptyCalled {
-		t.Fatal("immediateFn did not run callback")
+	dEmpty, ok := s.popPendingDelivery()
+	if !ok {
+		t.Fatal("missing empty want pending delivery")
+	}
+	if _, err := materializeDelivery(dEmpty, false); err != nil {
+		t.Fatalf("empty want materialize err = %v, want nil", err)
 	}
 
-	// Fill 64 read slots; 65th fails synchronously with ErrUnavailable via immediateFn.
+	// Fill 64 read slots; 65th enqueues ErrUnavailable into pendingDeliveries.
 	ids := make([]uint64, 0, maxClipReads)
 	for range maxClipReads {
 		d := s.prepareRead(platform.ClipboardText, func(platform.ClipboardData, error) {})
-		if d.immediateFn != nil || d.deferred {
+		if d.scheduleDelivery || d.deferred {
 			t.Fatalf("unexpected read dispatch: %+v", d)
 		}
 		ids = append(ids, d.id)
 	}
-	var err65 error
-	d65 := s.prepareRead(platform.ClipboardText, func(_ platform.ClipboardData, err error) { err65 = err })
-	if d65.immediateFn == nil {
-		t.Fatal("65th read should fail via immediateFn")
+	d65 := s.prepareRead(platform.ClipboardText, func(platform.ClipboardData, error) {})
+	if !d65.scheduleDelivery {
+		t.Fatal("65th read should fail via pendingDeliveries")
 	}
-	d65.immediateFn()
-	if !errors.Is(err65, platform.ErrUnavailable) {
+	d65Item, ok := s.popPendingDelivery()
+	if !ok {
+		t.Fatal("missing 65th pending delivery")
+	}
+	if _, err65 := materializeDelivery(d65Item, false); !errors.Is(err65, platform.ErrUnavailable) {
 		t.Fatalf("65th read err = %v, want ErrUnavailable", err65)
 	}
 
@@ -424,6 +495,15 @@ func TestClipboardStateReadsOverloadTeardownAndPasteGate(t *testing.T) {
 	}
 	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: true}, textModeSecure, 3, false, "pw", 0, nil, nil) {
 		t.Fatal("Secure mode must reject async late paste")
+	}
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false, imageBytes: []byte{1}}, textModeSecure, 3, false, "pw", 0, nil, nil) {
+		t.Fatal("Secure mode must reject sync paste carrying imageBytes")
+	}
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false}, textModeSecure, 3, false, "pw", 0, func(string) bool { return false }, nil) {
+		t.Fatal("Secure mode must reject unfocused field")
+	}
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false}, textModeSecure, 3, false, "pw", 0, nil, func() bool { return false }) {
+		t.Fatal("Secure mode must reject when stillValid is false")
 	}
 	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: true}, textModeOff, 1, false, "", 0, nil, nil) {
 		t.Fatal("textModeOff must accept sessionGen=0 paste")

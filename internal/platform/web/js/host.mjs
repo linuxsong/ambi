@@ -732,6 +732,29 @@ function sampleNumberPrefs(intlObj, tag) {
   }
 }
 
+function isValidGroupingWire(kind, count, repeatLast, sizes) {
+  if (!Array.isArray(sizes) || sizes.length < 8) return false;
+  if (kind === 0 || kind === 1) {
+    if (count !== 0 || repeatLast) return false;
+    for (let i = 0; i < 8; i += 1) {
+      if ((sizes[i] || 0) !== 0) return false;
+    }
+    return true;
+  }
+  if (kind === 2) {
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > 8) return false;
+    for (let i = 0; i < count; i += 1) {
+      const sz = sizes[i];
+      if (typeof sz !== "number" || !Number.isInteger(sz) || sz < 1 || sz > 9) return false;
+    }
+    for (let i = count; i < 8; i += 1) {
+      if ((sizes[i] || 0) !== 0) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 export function encodeLocale(sample) {
   const opts = sample ?? {};
   const intlObj = opts.intl ?? (typeof Intl !== "undefined" ? Intl : null);
@@ -766,10 +789,15 @@ export function encodeLocale(sample) {
   const firstWeekday = opts.firstWeekday ?? sampleFirstWeekday(intlObj, regional);
   const safeHourCycle = (hourCycle === 12 || hourCycle === 24) ? hourCycle : 0;
   const safeWeekday = (typeof firstWeekday === "number" && firstWeekday >= 1 && firstWeekday <= 7) ? firstWeekday : 0;
-  const kind = (num.kind === 1 || num.kind === 2) ? num.kind : 0;
-  const count = kind === 2 ? num.count : 0;
-  const repeatLast = kind === 2 && num.repeatLast ? 1 : 0;
-  const sizes = kind === 2 ? num.sizes : [0, 0, 0, 0, 0, 0, 0, 0];
+  const rawKind = num?.kind;
+  const rawCount = num?.count ?? 0;
+  const rawRepeat = Boolean(num?.repeatLast);
+  const rawSizes = num?.sizes;
+  const validNum = isValidGroupingWire(rawKind, rawCount, rawRepeat, rawSizes);
+  const kind = validNum ? rawKind : 0;
+  const count = kind === 2 ? rawCount : 0;
+  const repeatLast = kind === 2 && rawRepeat ? 1 : 0;
+  const sizes = kind === 2 ? rawSizes : [0, 0, 0, 0, 0, 0, 0, 0];
 
   const regBytes = textEncoder.encode(regional);
   const decBytes = textEncoder.encode(decStr);
@@ -957,6 +985,7 @@ function createTextBridge(deps) {
     shouldAutoFocus,
     canRestoreCanvasFocus,
     onSessionChange,
+    onPasteInvalidate,
   } = deps;
 
   const canvas0 = getCanvas();
@@ -1107,6 +1136,7 @@ function createTextBridge(deps) {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       composing = true;
       clearPendingKey();
+      onPasteInvalidate?.();
     }, { signal });
 
     ec.addEventListener("textupdate", (ev) => {
@@ -1127,6 +1157,7 @@ function createTextBridge(deps) {
     ec.addEventListener("compositionend", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       composing = false;
+      onPasteInvalidate?.();
       const finalText = String(ec.text ?? "");
       clearEditContextValue(ec);
       if (finalText.length > 0) {
@@ -1190,6 +1221,7 @@ function createTextBridge(deps) {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       composing = true;
       clearPendingKey();
+      onPasteInvalidate?.();
     }, { signal });
 
     nextTa.addEventListener("compositionupdate", (ev) => {
@@ -1201,6 +1233,7 @@ function createTextBridge(deps) {
     nextTa.addEventListener("compositionend", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       composing = false;
+      onPasteInvalidate?.();
       const committed = String(nextTa.value ?? "");
       nextTa.value = "";
       if (committed.length > 0) {
@@ -1276,12 +1309,12 @@ function createTextBridge(deps) {
       onSessionChange?.();
       return;
     }
-    onSessionChange?.();
     if (backend === "editcontext") {
       activateEditContext(snap);
-      return;
+    } else {
+      activateTextarea(snap);
     }
-    activateTextarea(snap);
+    onSessionChange?.();
   }
 
   return {
@@ -1371,6 +1404,8 @@ export function createHostController(env = {}) {
   let pasteReading = false;
   const clipOps = [];
   let clipOpsBytes = 0;
+  let clipActiveCount = 0;
+  let clipActiveBytes = 0;
   let clipRunning = false;
   let foregroundEpoch = 0;
 
@@ -1482,7 +1517,7 @@ export function createHostController(env = {}) {
   }
 
   function isForegroundFocused() {
-    if (finalized || fatalShown || pageSuspended || !windowFocused) return false;
+    if (finalized || fatalShown || !canvasVisible || pageSuspended || !windowFocused) return false;
     if (doc && doc.visibilityState !== "visible") return false;
     if (doc && typeof doc.hasFocus === "function" && !doc.hasFocus()) return false;
     return true;
@@ -1604,6 +1639,7 @@ export function createHostController(env = {}) {
     }
     appliedPolicyGen = gen;
     syncPolicyBits = Number(bits) & SYNC_POLICY_VALID_MASK;
+    bumpPasteTargetEpoch();
   }
 
   function detachInputs() {
@@ -1642,6 +1678,8 @@ export function createHostController(env = {}) {
     bumpForegroundEpoch();
     clipOps.length = 0;
     clipOpsBytes = 0;
+    clipActiveCount = 0;
+    clipActiveBytes = 0;
     detachInputs();
     if (worker) {
       const w = worker;
@@ -2076,42 +2114,62 @@ export function createHostController(env = {}) {
     sendControl(encodeKey(ev, false, isMac, null));
   }
 
+  function toOwnUint8(rawBuf) {
+    if (rawBuf instanceof ArrayBuffer) {
+      return new Uint8Array(rawBuf);
+    }
+    if (ArrayBuffer.isView(rawBuf)) {
+      const view = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
+      return view.byteOffset === 0 && view.byteLength === view.buffer.byteLength ? view : view.slice();
+    }
+    return null;
+  }
+
+  function isPasteItemValid(item) {
+    return (
+      !finalized &&
+      !fatalShown &&
+      item.targetEpoch === pasteTargetEpoch &&
+      item.policyGen === appliedPolicyGen &&
+      hasStrictAppPasteFocus() &&
+      !textBridge?.isComposing()
+    );
+  }
+
+  async function readBoundedPasteImage(item) {
+    try {
+      if (typeof item.file.size === "number" && item.file.size > MAX_CLIP_IMAGE_BYTES) {
+        return null;
+      }
+      const rawBuf = await item.file.arrayBuffer();
+      if (!rawBuf || rawBuf.byteLength === 0 || rawBuf.byteLength > MAX_CLIP_IMAGE_BYTES) {
+        return null;
+      }
+      const u8 = toOwnUint8(rawBuf);
+      if (!u8) return null;
+      return { imageType: item.imageType, imageBytes: u8, transfer: [u8.buffer] };
+    } catch {
+      // Ignore file read errors without wedging pasteQueue.
+      return null;
+    }
+  }
+
   async function pumpPasteQueue() {
     if (pasteReading || pasteQueue.length === 0) return;
     pasteReading = true;
     try {
       while (pasteQueue.length > 0 && !finalized && !fatalShown) {
         const item = pasteQueue.shift();
-        if (item.targetEpoch !== pasteTargetEpoch || !hasStrictAppPasteFocus()) {
+        if (!isPasteItemValid(item)) {
           pasteQueue.length = 0;
           break;
         }
-        let imgType = "";
-        let imgBytes = null;
-        let transfer = [];
-        try {
-          const tooBig = typeof item.file.size === "number" && item.file.size > MAX_CLIP_IMAGE_BYTES;
-          if (!tooBig) {
-            const rawBuf = await item.file.arrayBuffer();
-            if (item.targetEpoch !== pasteTargetEpoch || finalized || fatalShown || !hasStrictAppPasteFocus()) {
-              pasteQueue.length = 0;
-              break;
-            }
-            if (rawBuf && rawBuf.byteLength > 0 && rawBuf.byteLength <= MAX_CLIP_IMAGE_BYTES) {
-              const u8 = new Uint8Array(rawBuf).slice();
-              imgType = item.imageType;
-              imgBytes = u8;
-              transfer = [u8.buffer];
-            }
-          }
-        } catch {
-          // Ignore file read errors without wedging pasteQueue.
-        }
-        if (item.targetEpoch !== pasteTargetEpoch || finalized || fatalShown || !hasStrictAppPasteFocus()) {
+        const img = await readBoundedPasteImage(item);
+        if (!isPasteItemValid(item)) {
           pasteQueue.length = 0;
           break;
         }
-        if (imgBytes === null && item.text === "" && item.html === "" && item.urls.length === 0) {
+        if (!img && item.text === "" && item.html === "" && item.urls.length === 0) {
           continue;
         }
         postWorkerStructured({
@@ -2123,9 +2181,9 @@ export function createHostController(env = {}) {
           text: item.text,
           html: item.html,
           urls: item.urls,
-          imageType: imgType,
-          imageBytes: imgBytes,
-        }, transfer);
+          imageType: img ? img.imageType : "",
+          imageBytes: img ? img.imageBytes : null,
+        }, img ? img.transfer : []);
       }
     } finally {
       pasteReading = false;
@@ -2182,7 +2240,7 @@ export function createHostController(env = {}) {
       });
       return;
     }
-    if (pasteQueue.length >= MAX_PASTE_QUEUE) {
+    if (pasteQueue.length + (pasteReading ? 1 : 0) >= MAX_PASTE_QUEUE) {
       return;
     }
     pasteQueue.push({
@@ -2245,7 +2303,7 @@ export function createHostController(env = {}) {
         return;
       }
     }
-    if (clipOps.length >= CLIP_OPS_MAX || clipOpsBytes + op.estBytes > CLIP_OPS_MAX_BYTES) {
+    if (clipOps.length + clipActiveCount >= CLIP_OPS_MAX || clipOpsBytes + clipActiveBytes + op.estBytes > CLIP_OPS_MAX_BYTES) {
       if (op.kind === "read") {
         replyReadResult(op.id, CLIP_ERR_DATA_TOO_LARGE);
       } else {
@@ -2258,10 +2316,10 @@ export function createHostController(env = {}) {
     pumpClipOps();
   }
 
-  async function execClipWrite(op) {
+  async function execClipWrite(op, replyOnce) {
     const clipboard = win?.navigator?.clipboard ?? (typeof navigator !== "undefined" ? navigator.clipboard : null);
     if (!clipboard || op.fgEpoch !== foregroundEpoch || !isForegroundFocused()) {
-      replyWriteResult(op.id, false, 0, CLIP_ERR_UNAVAILABLE);
+      replyOnce(false, 0, CLIP_ERR_UNAVAILABLE);
       return;
     }
     const msg = op.payload;
@@ -2273,22 +2331,18 @@ export function createHostController(env = {}) {
 
     if (hasText && !html && !pngBytes && customEntries.length === 0) {
       if (typeof clipboard.writeText !== "function") {
-        replyWriteResult(op.id, false, 0, CLIP_ERR_UNAVAILABLE);
+        replyOnce(false, 0, CLIP_ERR_UNAVAILABLE);
         return;
       }
-      try {
-        await clipboard.writeText(text);
-        replyWriteResult(op.id, true, CLIP_FMT_TEXT, CLIP_ERR_NONE);
-      } catch {
-        replyWriteResult(op.id, false, 0, CLIP_ERR_UNAVAILABLE);
-      }
+      await clipboard.writeText(text);
+      replyOnce(true, CLIP_FMT_TEXT, CLIP_ERR_NONE);
       return;
     }
 
     const ItemCtor = win?.ClipboardItem ?? (typeof ClipboardItem !== "undefined" ? ClipboardItem : null);
     const BlobCtor = win?.Blob ?? (typeof Blob !== "undefined" ? Blob : null);
     if (typeof clipboard.write !== "function" || !ItemCtor || !BlobCtor) {
-      replyWriteResult(op.id, false, 0, CLIP_ERR_UNAVAILABLE);
+      replyOnce(false, 0, CLIP_ERR_UNAVAILABLE);
       return;
     }
 
@@ -2321,33 +2375,25 @@ export function createHostController(env = {}) {
       }
     }
     if (writtenMask === 0) {
-      replyWriteResult(op.id, false, 0, CLIP_ERR_UNSUPPORTED);
+      replyOnce(false, 0, CLIP_ERR_UNSUPPORTED);
       return;
     }
     if (op.fgEpoch !== foregroundEpoch || !isForegroundFocused()) {
-      replyWriteResult(op.id, false, 0, CLIP_ERR_UNAVAILABLE);
+      replyOnce(false, 0, CLIP_ERR_UNAVAILABLE);
       return;
     }
-    try {
-      await clipboard.write([new ItemCtor(itemMap)]);
-      replyWriteResult(op.id, true, writtenMask, CLIP_ERR_NONE);
-    } catch {
-      replyWriteResult(op.id, false, 0, CLIP_ERR_UNAVAILABLE);
-    }
+    await clipboard.write([new ItemCtor(itemMap)]);
+    replyOnce(true, writtenMask, CLIP_ERR_NONE);
   }
 
-  async function execClipClear(op) {
+  async function execClipClear(op, replyOnce) {
     const clipboard = win?.navigator?.clipboard ?? (typeof navigator !== "undefined" ? navigator.clipboard : null);
     if (!clipboard || typeof clipboard.writeText !== "function" || op.fgEpoch !== foregroundEpoch || !isForegroundFocused()) {
-      replyWriteResult(op.id, false, 0, CLIP_ERR_UNAVAILABLE);
+      replyOnce(false, 0, CLIP_ERR_UNAVAILABLE);
       return;
     }
-    try {
-      await clipboard.writeText("");
-      replyWriteResult(op.id, true, 0, CLIP_ERR_NONE);
-    } catch {
-      replyWriteResult(op.id, false, 0, CLIP_ERR_UNAVAILABLE);
-    }
+    await clipboard.writeText("");
+    replyOnce(true, 0, CLIP_ERR_NONE);
   }
 
   async function readTextBlobBounded(blob) {
@@ -2361,10 +2407,10 @@ export function createHostController(env = {}) {
     return { errCode: CLIP_ERR_NONE, text };
   }
 
-  async function execClipRead(op) {
+  async function execClipRead(op, replyOnce) {
     const clipboard = win?.navigator?.clipboard ?? (typeof navigator !== "undefined" ? navigator.clipboard : null);
     if (!clipboard || typeof clipboard.read !== "function") {
-      replyReadResult(op.id, CLIP_ERR_UNAVAILABLE);
+      replyOnce(CLIP_ERR_UNAVAILABLE);
       return;
     }
     let items;
@@ -2372,11 +2418,11 @@ export function createHostController(env = {}) {
       items = await clipboard.read();
     } catch (err) {
       if (err && (err.name === "DataError" || err.name === "NotFoundError")) {
-        replyReadResult(op.id, CLIP_ERR_NONE);
+        replyOnce(CLIP_ERR_NONE);
         return;
       }
       // Never fall back to readText() after NotAllowedError to avoid double prompts.
-      replyReadResult(op.id, CLIP_ERR_UNAVAILABLE);
+      replyOnce(CLIP_ERR_UNAVAILABLE);
       return;
     }
     if (finalized) return;
@@ -2398,7 +2444,7 @@ export function createHostController(env = {}) {
         const blob = await item.getType("text/plain");
         const res = await readTextBlobBounded(blob);
         if (res.errCode !== CLIP_ERR_NONE) {
-          replyReadResult(op.id, res.errCode);
+          replyOnce(res.errCode);
           return;
         }
         text = res.text;
@@ -2407,7 +2453,7 @@ export function createHostController(env = {}) {
         const blob = await item.getType("text/html");
         const res = await readTextBlobBounded(blob);
         if (res.errCode !== CLIP_ERR_NONE) {
-          replyReadResult(op.id, res.errCode);
+          replyOnce(res.errCode);
           return;
         }
         html = res.text;
@@ -2418,18 +2464,21 @@ export function createHostController(env = {}) {
           if (!types.includes(mime)) continue;
           const blob = await item.getType(mime);
           if (typeof blob.size === "number" && blob.size > MAX_CLIP_IMAGE_BYTES) {
-            replyReadResult(op.id, CLIP_ERR_DATA_TOO_LARGE);
+            replyOnce(CLIP_ERR_DATA_TOO_LARGE);
             return;
           }
           const buf = await blob.arrayBuffer();
           if (!buf || buf.byteLength > MAX_CLIP_IMAGE_BYTES) {
-            replyReadResult(op.id, CLIP_ERR_DATA_TOO_LARGE);
+            replyOnce(CLIP_ERR_DATA_TOO_LARGE);
             return;
           }
           if (buf.byteLength > 0) {
-            bestImgRank = r;
-            imageType = mime;
-            imageBytes = new Uint8Array(buf).slice();
+            const u8 = toOwnUint8(buf);
+            if (u8) {
+              bestImgRank = r;
+              imageType = mime;
+              imageBytes = u8;
+            }
           }
           break;
         }
@@ -2442,15 +2491,16 @@ export function createHostController(env = {}) {
           if (!validateCustomKeyJS(mime)) continue;
           const blob = await item.getType(t);
           if (typeof blob.size === "number" && blob.size > MAX_CLIP_DATA_BYTES) {
-            replyReadResult(op.id, CLIP_ERR_DATA_TOO_LARGE);
+            replyOnce(CLIP_ERR_DATA_TOO_LARGE);
             return;
           }
           const buf = await blob.arrayBuffer();
           if (!buf || buf.byteLength > MAX_CLIP_DATA_BYTES || customTotal + buf.byteLength > MAX_CLIP_DATA_BYTES) {
-            replyReadResult(op.id, CLIP_ERR_DATA_TOO_LARGE);
+            replyOnce(CLIP_ERR_DATA_TOO_LARGE);
             return;
           }
-          const u8 = new Uint8Array(buf).slice();
+          const u8 = toOwnUint8(buf);
+          if (!u8) continue;
           customTotal += u8.byteLength;
           customEntries.push({ mime, bytes: u8 });
           transfer.push(u8.buffer);
@@ -2458,7 +2508,36 @@ export function createHostController(env = {}) {
       }
     }
     if (imageBytes) transfer.push(imageBytes.buffer);
-    replyReadResult(op.id, CLIP_ERR_NONE, { text, html, imageType, imageBytes, customEntries }, transfer);
+    replyOnce(CLIP_ERR_NONE, { text, html, imageType, imageBytes, customEntries }, transfer);
+  }
+
+  async function runOneClipOp(op) {
+    let replied = false;
+    const replyWriteOnce = (ok, writtenMask, errCode) => {
+      if (replied) return;
+      replied = true;
+      replyWriteResult(op.id, ok, writtenMask, errCode);
+    };
+    const replyReadOnce = (errCode, extra = {}, transfer = []) => {
+      if (replied) return;
+      replied = true;
+      replyReadResult(op.id, errCode, extra, transfer);
+    };
+    try {
+      if (op.kind === "write") {
+        await execClipWrite(op, replyWriteOnce);
+      } else if (op.kind === "clear") {
+        await execClipClear(op, replyWriteOnce);
+      } else if (op.kind === "read") {
+        await execClipRead(op, replyReadOnce);
+      }
+    } catch {
+      if (op.kind === "read") {
+        replyReadOnce(CLIP_ERR_UNAVAILABLE);
+      } else {
+        replyWriteOnce(false, 0, CLIP_ERR_UNAVAILABLE);
+      }
+    }
   }
 
   async function pumpClipOps() {
@@ -2469,16 +2548,13 @@ export function createHostController(env = {}) {
         const op = clipOps.shift();
         clipOpsBytes -= op.estBytes;
         if (clipOpsBytes < 0) clipOpsBytes = 0;
-        if (op.kind === "write") {
-          await execClipWrite(op);
-        } else if (op.kind === "clear") {
-          await execClipClear(op);
-        } else if (op.kind === "read") {
-          try {
-            await execClipRead(op);
-          } catch {
-            replyReadResult(op.id, CLIP_ERR_UNAVAILABLE);
-          }
+        clipActiveCount = 1;
+        clipActiveBytes = op.estBytes;
+        try {
+          await runOneClipOp(op);
+        } finally {
+          clipActiveCount = 0;
+          clipActiveBytes = 0;
         }
       }
     } finally {
@@ -2834,7 +2910,11 @@ export function createHostController(env = {}) {
       withInternalFocusTransfer,
       shouldAutoFocus: () => !finalized && !fatalShown && canvasVisible && osWindowFocused && isAppOwnedFocusTarget(doc ? doc.activeElement : null),
       canRestoreCanvasFocus: () => !finalized && !fatalShown && canvasVisible && osWindowFocused,
-      onSessionChange: () => bumpPasteTargetEpoch(),
+      onSessionChange: () => {
+        lastStrictPasteTarget = isStrictAppPasteTarget(doc ? doc.activeElement : null) ? doc.activeElement : null;
+        bumpPasteTargetEpoch();
+      },
+      onPasteInvalidate: () => bumpPasteTargetEpoch(),
     });
     mediaQueries = MEDIA_PREFS_QUERIES.map((q) => queryMedia(q));
     const prefsBuf = encodeSystemPrefs(samplePrefsFlags(), 1.0);
@@ -2904,6 +2984,8 @@ export function createHostController(env = {}) {
         foregroundEpoch,
         clipOpsLen: clipOps.length,
         clipOpsBytes,
+        clipActiveCount,
+        clipActiveBytes,
       };
     },
   };

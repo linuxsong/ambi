@@ -610,4 +610,50 @@ func TestSystemPrefsAndLocaleProtocol(t *testing.T) {
 	if _, err := DecodeLocalePacket(badRepeat); !errors.Is(err, ErrInvalidControlValue) {
 		t.Fatalf("bad repeatLast byte err=%v, want ErrInvalidControlValue", err)
 	}
+
+	// Valid large control batch combining MsgLocale + 5000B MsgTextCommit (P1-1 symmetry with worker.mjs).
+	bigCommit := EncodeTextCommit(ControlMessage{TextSessionGen: 1, TextData: strings.Repeat("a", 5000)})
+	comboBatch := append(append([]byte(nil), locWire...), bigCommit...)
+	if len(comboBatch) <= MaxLocalePayloadBytes {
+		t.Fatalf("comboBatch too small: %d", len(comboBatch))
+	}
+	comboMsgs, err := DecodeControlBatch(comboBatch)
+	if err != nil || len(comboMsgs) != 2 || comboMsgs[0].Type != MsgLocale || comboMsgs[1].Type != MsgTextCommit || len(comboMsgs[1].TextData) != 5000 {
+		t.Fatalf("DecodeControlBatch([MsgLocale][5000B Commit]) failed: len=%d err=%v", len(comboMsgs), err)
+	}
+
+	// Shared Go<->JS golden byte vectors (mirrored in scripts/web/test_js_runtime.mjs).
+	goldenPrefs := []byte{11, 13, 0, 0, 192, 63}
+	gotPrefs := EncodeSystemPrefs(ControlMessage{
+		Dark:         true,
+		HighContrast: true,
+		ForcedColors: true,
+		TextScale:    1.5,
+	})
+	if !bytes.Equal(gotPrefs, goldenPrefs) {
+		t.Fatalf("golden MsgSystemPrefs mismatch: got %v want %v", gotPrefs, goldenPrefs)
+	}
+	goldenLocale := []byte{
+		12, 24, 1, 2, 2, 1, 3, 2, 0, 0, 0, 0, 0, 0, 2, 0,
+		5, 0, 'e', 'n', '-', 'I', 'N',
+		1, 0, '.',
+		1, 0, ',',
+		5, 0, 'e', 'n', '-', 'I', 'N',
+		5, 0, 'h', 'i', '-', 'I', 'N',
+	}
+	gotLocale := EncodeLocale(webLocaleWire{
+		HourCycle:          24,
+		FirstWeekday:       1,
+		GroupingKind:       platform.NumberGroupingPattern,
+		GroupingCount:      2,
+		GroupingRepeatLast: true,
+		GroupingSizes:      [8]uint8{3, 2},
+		RegionalFormat:     "en-IN",
+		DecimalSep:         ".",
+		GroupingSep:        ",",
+		Languages:          []string{"en-IN", "hi-IN"},
+	})
+	if !bytes.Equal(gotLocale, goldenLocale) {
+		t.Fatalf("golden MsgLocale mismatch:\ngot:  %v\nwant: %v", gotLocale, goldenLocale)
+	}
 }

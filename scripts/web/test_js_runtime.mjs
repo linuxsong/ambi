@@ -1168,6 +1168,36 @@ async function testPrefsLocalePasteClipboard2A2a(hostMod, workerMod) {
   const { createHostController, encodeSystemPrefs, encodeLocale } = hostMod;
   const { createWorkerRuntime } = workerMod;
 
+  // Shared Go<->JS golden byte vectors (mirrored in internal/platform/web/protocol_test.go).
+  assert.deepEqual(
+    Array.from(new Uint8Array(encodeSystemPrefs(0x0d, 1.5))),
+    [11, 13, 0, 0, 192, 63],
+  );
+  const goldenLocBuf = encodeLocale({
+    intl: { getCanonicalLocales: (t) => [t] },
+    regionalFormat: "en-IN",
+    hourCycle: 24,
+    firstWeekday: 1,
+    numberPrefs: { decimalSep: ".", groupingSep: ",", kind: 2, count: 2, repeatLast: true, sizes: [3, 2, 0, 0, 0, 0, 0, 0] },
+    languages: ["en-IN", "hi-IN"],
+  });
+  assert.deepEqual(Array.from(new Uint8Array(goldenLocBuf)), [
+    12, 24, 1, 2, 2, 1, 3, 2, 0, 0, 0, 0, 0, 0, 2, 0,
+    5, 0, 101, 110, 45, 73, 78,
+    1, 0, 46,
+    1, 0, 44,
+    5, 0, 101, 110, 45, 73, 78,
+    5, 0, 104, 105, 45, 73, 78,
+  ]);
+  // Invalid explicit numberPrefs degrades to NumberGroupingUnset (kind=0).
+  const badNumLoc = encodeLocale({
+    intl: { getCanonicalLocales: (t) => [t] },
+    regionalFormat: "en-US",
+    numberPrefs: { decimalSep: ".", groupingSep: ",", kind: 2, count: 1, repeatLast: false, sizes: [3, 9, 0, 0, 0, 0, 0, 0] },
+    languages: ["en-US"],
+  });
+  assert.equal(new DataView(badNumLoc).getUint8(3), 0);
+
   // 1. encodeLocale: { hour: "numeric" }, getWeekInfo ?? weekInfo, ISO weekday,
   //    en-IN 123456789.12 grouping, scalar hard caps, langCount 32/33, 4096 B trim.
   const fakeIntl = {
@@ -1415,7 +1445,7 @@ async function testPrefsLocalePasteClipboard2A2a(hostMod, workerMod) {
   releaseImg1();
   await new Promise((r) => setTimeout(r, 20));
   const asyncPastes = posted.filter((m) => m.type === "paste" && m.async === true);
-  assert.equal(asyncPastes.length, 3); // items 1, 4, 5 succeeded (item 1 active while 2..5 queued); huge skipped, boom caught, 6th dropped.
+  assert.equal(asyncPastes.length, 2); // item 1 active + items 2/3/4 queued (=4 total); items 5/6 dropped.
 
   // Focus change during async image paste aborts queue via pasteTargetEpoch.
   let releaseAborted = null;
@@ -1424,11 +1454,88 @@ async function testPrefsLocalePasteClipboard2A2a(hostMod, workerMod) {
   winTarget.emit("blur");
   releaseAborted();
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(posted.filter((m) => m.type === "paste" && m.async === true).length, 3);
+  assert.equal(posted.filter((m) => m.type === "paste" && m.async === true).length, 2);
   docFocused = true;
   winTarget.emit("focus");
   doc.activeElement = canvas;
   docTarget.emit("focusin", { target: canvas });
+
+  // Pending async image paste aborted by compositionstart, compositionstart->compositionend, and setSyncPolicy (P1-6).
+  class FakeEditContext {
+    constructor() { this._t = makeFakeTarget(); this.text = ""; }
+    addEventListener(type, fn, opts) { this._t.addEventListener(type, fn, opts); }
+    emit(type, ev) { this._t.emit(type, ev); }
+    updateText() {}
+    updateSelection() {}
+    updateControlBounds() {}
+    updateSelectionBounds() {}
+  }
+  win.EditContext = FakeEditContext;
+  canvas.editContext = null;
+  const imePosted = [];
+  let imeWorkerRef = null;
+  const imeWinTarget = makeFakeTarget();
+  const imeDocTarget = makeFakeTarget();
+  let imeCanvas = null;
+  const imeWin = {
+    ...win,
+    addEventListener: imeWinTarget.addEventListener.bind(imeWinTarget),
+  };
+  const imeDoc = {
+    ...doc,
+    activeElement: null,
+    addEventListener: imeDocTarget.addEventListener.bind(imeDocTarget),
+    createElement(tag) {
+      const el = makeFakeElement(tag);
+      if (tag === "canvas") {
+        el.editContext = null;
+        imeCanvas = el;
+      }
+      return el;
+    },
+  };
+  const imeHost = createHostController({
+    win: imeWin,
+    doc: imeDoc,
+    container: makeFakeElement("body"),
+    isMac: true,
+    createResizeObserver: null,
+    createWorker: () => {
+      imeWorkerRef = { onmessage: null, onerror: null, postMessage(d) { imePosted.push(d); }, terminate() {} };
+      return imeWorkerRef;
+    },
+  });
+  imeHost.start();
+  imeWorkerRef.onmessage({ data: { type: "setVisible", visible: true } });
+  imeDoc.activeElement = imeCanvas;
+  imeDocTarget.emit("focusin", { target: imeCanvas });
+  imeWorkerRef.onmessage({ data: { type: "setTextInput", active: true, multiline: false, sessionGen: 1, x: 0, y: 0, w: 100, h: 20, caretX: 0, caretY: 0, caretH: 16 } });
+  const ecInst = imeCanvas.editContext;
+  for (const mode of ["compstart", "compstart-end", "policy"]) {
+    let rel = null;
+    imeDocTarget.emit("paste", makePreventableEvent({
+      isTrusted: false,
+      target: imeCanvas,
+      clipboardData: {
+        getData: () => "",
+        items: [{ kind: "file", type: "image/png", getAsFile: () => ({ size: 2, type: "image/png", arrayBuffer: () => new Promise((r) => { rel = () => r(new Uint8Array([3, 3]).buffer); }) }) }],
+        files: [],
+      },
+    }));
+    if (mode === "compstart") {
+      ecInst.emit("compositionstart", {});
+    } else if (mode === "compstart-end") {
+      ecInst.emit("compositionend", {});
+    } else {
+      imeWorkerRef.onmessage({ data: { type: "setSyncPolicy", bits: 0, gen: 1 } });
+    }
+    rel();
+    await new Promise((r) => setTimeout(r, 10));
+    if (mode === "compstart") ecInst.emit("compositionend", {});
+  }
+  assert.equal(imePosted.filter((m) => m.type === "paste").length, 0);
+  imeHost.finalize(0, "");
+  delete win.EditContext;
 
   // Lossless clipOps FIFO: slow write followed by blur cancels second write via foregroundEpoch TOCTOU.
   const beforeClip = posted.length;
@@ -1489,6 +1596,44 @@ async function testPrefsLocalePasteClipboard2A2a(hostMod, workerMod) {
   resolveSlowWrite();
   await new Promise((r) => setTimeout(r, 20));
 
+  // clipOps active+queued 128 MiB accounting: 80 MiB active blocks second 80 MiB until settled (P1-7).
+  const big80 = new Uint8Array(80 * 1024 * 1024);
+  let resolveBigWrite = null;
+  const origWrite = fakeClipboard.write;
+  fakeClipboard.write = () => new Promise((resolve) => { resolveBigWrite = resolve; });
+  workerRef.onmessage({ data: { type: "writeClipboard", writeGen: 20, hasText: false, text: "", html: "", pngBytes: big80, customEntries: [] } });
+  assert.equal(ctrl.getState().clipActiveBytes > 80 * 1024 * 1024, true);
+  workerRef.onmessage({ data: { type: "writeClipboard", writeGen: 21, hasText: false, text: "", html: "", pngBytes: big80, customEntries: [] } });
+  const wr21 = posted.find((m) => m.type === "clipboardWriteResult" && m.writeGen === 21);
+  assert.equal(wr21.ok, false);
+  assert.equal(wr21.errCode, 2);
+  resolveBigWrite();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(ctrl.getState().clipActiveCount, 0);
+  assert.equal(ctrl.getState().clipActiveBytes, 0);
+  workerRef.onmessage({ data: { type: "writeClipboard", writeGen: 22, hasText: false, text: "", html: "", pngBytes: big80, customEntries: [] } });
+  resolveBigWrite();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(posted.find((m) => m.type === "clipboardWriteResult" && m.writeGen === 22).ok, true);
+  fakeClipboard.write = origWrite;
+
+  // Blob constructor / ClipboardItem.supports throw must reply CLIP_ERR_UNAVAILABLE once and keep pumping.
+  win.Blob = class { constructor() { throw new Error("blob boom"); } };
+  workerRef.onmessage({ data: { type: "writeClipboard", writeGen: 23, hasText: true, text: "a", html: "<b>a</b>", pngBytes: null, customEntries: [] } });
+  await new Promise((r) => setTimeout(r, 10));
+  const wr23 = posted.find((m) => m.type === "clipboardWriteResult" && m.writeGen === 23);
+  assert.equal(wr23.ok, false);
+  assert.equal(wr23.errCode, 1);
+  win.Blob = FakeBlob;
+
+  // setVisible(false) immediately rejects new clipboard writes.
+  workerRef.onmessage({ data: { type: "setVisible", visible: false } });
+  workerRef.onmessage({ data: { type: "writeClipboard", writeGen: 24, hasText: true, text: "hidden", html: "", pngBytes: null, customEntries: [] } });
+  const wr24 = posted.find((m) => m.type === "clipboardWriteResult" && m.writeGen === 24);
+  assert.equal(wr24.ok, false);
+  assert.equal(wr24.errCode, 1);
+  workerRef.onmessage({ data: { type: "setVisible", visible: true } });
+
   // LocaleWatcher triggers on languagechange / focus / visibilitychange(visible) only when bytes change.
   const beforeLang = posted.length;
   currentLocale = "fr-FR";
@@ -1496,11 +1641,15 @@ async function testPrefsLocalePasteClipboard2A2a(hostMod, workerMod) {
   winTarget.emit("languagechange");
   winTarget.emit("languagechange"); // duplicate suppressed
   assert.equal(posted.slice(beforeLang).filter((m) => m instanceof ArrayBuffer && new Uint8Array(m)[0] === 12).length, 1);
+  currentLocale = "es-ES";
+  win.navigator.languages = ["es-ES"];
+  winTarget.emit("focus");
+  assert.equal(posted.slice(beforeLang).filter((m) => m instanceof ArrayBuffer && new Uint8Array(m)[0] === 12).length, 2);
   currentLocale = "de-DE";
   win.navigator.languages = ["de-DE"];
   doc.visibilityState = "visible";
   docTarget.emit("visibilitychange");
-  assert.equal(posted.slice(beforeLang).filter((m) => m instanceof ArrayBuffer && new Uint8Array(m)[0] === 12).length, 2);
+  assert.equal(posted.slice(beforeLang).filter((m) => m instanceof ArrayBuffer && new Uint8Array(m)[0] === 12).length, 3);
 
   ctrl.finalize(0, "");
   assert.equal(docTarget.listenerCount("paste"), 0);
@@ -1544,16 +1693,45 @@ async function testPrefsLocalePasteClipboard2A2a(hostMod, workerMod) {
   assert.equal(r999.errCode, 2);
   assert.equal(r1000.errCode, 1);
 
-  // Transferable: subarray view copied to independent ArrayBuffer before transfer.
+  // Transferable: real WebAssembly.Memory backing buffer and subarray view MUST be copied before transfer.
+  const wMemPosts = [];
+  const wasmMem = new WebAssembly.Memory({ initial: 1 });
+  const rtMem = createWorkerRuntime({
+    post: (msg, transfer) => wMemPosts.push({ msg, transfer }),
+    globalObj: {},
+  });
+  void rtMem.runInstance({
+    canvas: {},
+    state: {},
+    goInst: { exited: false, _scheduledTimeouts: new Map(), _resolveExitPromise() {}, exit() {}, _resume() {}, run() { return new Promise(() => {}); } },
+    wasmInst: { exports: { mem: wasmMem } },
+  });
+  const memView = new Uint8Array(wasmMem.buffer, 0, 8);
+  memView.set([1, 2, 3, 4, 5, 6, 7, 8]);
   const backing = new Uint8Array([10, 20, 30, 40]);
   const sub = backing.subarray(1, 3);
-  rt.host.writeClipboard(1, { hasText: true, text: "t", html: "", pngBytes: sub, customEntries: [{ mime: "application/x-t", bytes: sub }] });
-  rt.host.clearClipboard(2);
-  rt.host.readClipboard(3, 1);
-  const wWrite = wPosted.find((x) => x.msg.type === "writeClipboard");
-  assert.ok(wWrite.transfer.length === 2);
-  assert.notEqual(wWrite.transfer[0], backing.buffer);
-  assert.equal(wWrite.transfer[0].byteLength, 2);
+  rtMem.host.writeClipboard(1, { hasText: true, text: "t", html: "", pngBytes: memView, customEntries: [{ mime: "application/x-t", bytes: sub }] });
+  rtMem.host.clearClipboard(2);
+  rtMem.host.readClipboard(3, 1);
+  const wWrite = wMemPosts.find((x) => x.msg.type === "writeClipboard");
+  assert.equal(wWrite.transfer.length, 2);
+  assert.notEqual(wWrite.transfer[0], wasmMem.buffer);
+  assert.notEqual(wWrite.transfer[1], backing.buffer);
+  assert.equal(wWrite.transfer[0].byteLength, 8);
+  assert.equal(wWrite.transfer[1].byteLength, 2);
+
+  // Worker K=4 fairness: 6 clipResults + 1 pendingPrefs must yield to pendingPrefs after 4 clipResults.
+  const fairOrder = [];
+  const rtFair = createWorkerRuntime({ post: () => {}, globalObj: {} });
+  rtFair.enqueueMessage(encodeSystemPrefs(0x01, 1.0));
+  for (let i = 0; i < 6; i += 1) {
+    rtFair.enqueueStructuredMessage({ type: "clipboardReadResult", reqID: i + 1, errCode: 0, text: "f" });
+  }
+  rtFair.host.setClipboardHandler((m) => fairOrder.push(`clip:${m.reqID}`));
+  rtFair.host.attach((u8) => fairOrder.push(`ctrl:${new Uint8Array(u8)[0]}`), () => {});
+  await flushMicrotasks();
+  assert.equal(fairOrder[4], "ctrl:11");
+  assert.equal(fairOrder.length, 7);
 }
 
 function testRealTimerSubprocess() {
@@ -2270,20 +2448,24 @@ async function main() {
     ["host:keydown_clear_stale_paste_code", hostCov, hostSource, "suppressedPasteCodes.delete(code);", "function handleKeyDown(ev) {"],
     ["host:keyup_consume_paste_code", hostCov, hostSource, "if (code !== \"\" && suppressedPasteCodes.delete(code)) {\n      return;\n    }", "function handleKeyUp(ev) {", "return;"],
     ["host:paste_sync_non_image", hostCov, hostSource, "async: false,", "function handlePaste(ev) {"],
-    ["host:paste_async_queue_full", hostCov, hostSource, "if (pasteQueue.length >= MAX_PASTE_QUEUE) {\n      return;\n    }", "function handlePaste(ev) {", "return;"],
-    ["host:paste_oversized_file_skip", hostCov, hostSource, "const tooBig = typeof item.file.size === \"number\" && item.file.size > MAX_CLIP_IMAGE_BYTES;", "async function pumpPasteQueue() {"],
-    ["host:paste_file_error_catch", hostCov, hostSource, "// Ignore file read errors without wedging pasteQueue.", "async function pumpPasteQueue() {"],
-    ["host:paste_epoch_abort", hostCov, hostSource, "pasteQueue.length = 0;\n              break;", "async function pumpPasteQueue() {"],
-    ["host:clip_ops_cap_reject", hostCov, hostSource, "if (clipOps.length >= CLIP_OPS_MAX || clipOpsBytes + op.estBytes > CLIP_OPS_MAX_BYTES) {", "function enqueueClipOp(op) {"],
-    ["host:clip_write_toctou_abort", hostCov, hostSource, "if (op.fgEpoch !== foregroundEpoch || !isForegroundFocused()) {\n      replyWriteResult(op.id, false, 0, CLIP_ERR_UNAVAILABLE);\n      return;\n    }", "async function execClipWrite(op) {"],
-    ["host:clip_read_empty_clipboard", hostCov, hostSource, "if (err && (err.name === \"DataError\" || err.name === \"NotFoundError\")) {\n        replyReadResult(op.id, CLIP_ERR_NONE);\n        return;\n      }", "async function execClipRead(op) {"],
-    ["host:clip_read_not_allowed_no_fallback", hostCov, hostSource, "// Never fall back to readText() after NotAllowedError to avoid double prompts.\n      replyReadResult(op.id, CLIP_ERR_UNAVAILABLE);\n      return;", "async function execClipRead(op) {"],
+    ["host:paste_async_queue_full", hostCov, hostSource, "if (pasteQueue.length + (pasteReading ? 1 : 0) >= MAX_PASTE_QUEUE) {\n      return;\n    }", "function handlePaste(ev) {", "return;"],
+    ["host:paste_oversized_file_skip", hostCov, hostSource, "if (typeof item.file.size === \"number\" && item.file.size > MAX_CLIP_IMAGE_BYTES) {\n        return null;\n      }", "async function readBoundedPasteImage(item) {", "return null;"],
+    ["host:paste_file_error_catch", hostCov, hostSource, "// Ignore file read errors without wedging pasteQueue.\n      return null;", "async function readBoundedPasteImage(item) {", "return null;"],
+    ["host:paste_epoch_abort_post", hostCov, hostSource, "const img = await readBoundedPasteImage(item);\n        if (!isPasteItemValid(item)) {\n          pasteQueue.length = 0;\n          break;\n        }", "async function pumpPasteQueue() {", "pasteQueue.length = 0;"],
+    ["host:clip_ops_cap_reject", hostCov, hostSource, "replyReadResult(op.id, CLIP_ERR_DATA_TOO_LARGE);", "function enqueueClipOp(op) {"],
+    ["host:clip_write_cap_reject", hostCov, hostSource, "replyWriteResult(op.id, false, 0, CLIP_ERR_DATA_TOO_LARGE);", "function enqueueClipOp(op) {"],
+    ["host:clip_write_toctou_abort", hostCov, hostSource, "if (op.fgEpoch !== foregroundEpoch || !isForegroundFocused()) {\n      replyOnce(false, 0, CLIP_ERR_UNAVAILABLE);\n      return;\n    }", "async function execClipWrite(op, replyOnce) {"],
+    ["host:clip_run_one_catch", hostCov, hostSource, "replyWriteOnce(false, 0, CLIP_ERR_UNAVAILABLE);", "async function runOneClipOp(op) {"],
+    ["host:clip_read_empty_clipboard", hostCov, hostSource, "if (err && (err.name === \"DataError\" || err.name === \"NotFoundError\")) {\n        replyOnce(CLIP_ERR_NONE);\n        return;\n      }", "async function execClipRead(op, replyOnce) {"],
+    ["host:clip_read_not_allowed_no_fallback", hostCov, hostSource, "// Never fall back to readText() after NotAllowedError to avoid double prompts.\n      replyOnce(CLIP_ERR_UNAVAILABLE);\n      return;", "async function execClipRead(op, replyOnce) {"],
     ["host:clip_read_utf8_cap", hostCov, hostSource, "if (typeof text !== \"string\" || textEncoder.encode(text).byteLength > MAX_CLIP_DATA_BYTES) {\n      return { errCode: CLIP_ERR_DATA_TOO_LARGE };\n    }", "async function readTextBlobBounded(blob) {", "return { errCode: CLIP_ERR_DATA_TOO_LARGE };"],
     ["host:locale_weekinfo_fallback", hostCov, hostSource, "const info = typeof loc.getWeekInfo === \"function\" ? loc.getWeekInfo() : loc.weekInfo;", "function sampleFirstWeekday(intlObj, tag) {"],
     ["host:locale_grouping_en_in", hostCov, hostSource, "while (full.length > 1 && full[full.length - 1] === last && full[full.length - 2] === last) {", "function deriveGroupingFromParts(parts) {"],
+    ["host:locale_invalid_grouping_fallback", hostCov, hostSource, "const kind = validNum ? rawKind : 0;", "export function encodeLocale(sample) {", "0"],
     ["host:locale_trim_4096", hostCov, hostSource, "if (total + 2 + lb.byteLength > MAX_LOCALE_PAYLOAD_BYTES) break;", "export function encodeLocale(sample) {", "break;"],
     ["worker:prefs_merge_appearance", workerCov, workerSource, "pendingPrefs[1] = (pendingPrefs[1] & ~0x03) | (u8[1] ? 1 : 0) | (u8[2] ? 2 : 0);", "function enqueueMessage(buf) {"],
     ["worker:paste_waits_clip_handler", workerCov, workerSource, "if (edgeQueue[0].kind === \"paste\" && clipboardHandler === null) {\n          break;\n        }", "function drainInbox() {", "break;"],
+    ["worker:fairness_k4_yield", workerCov, workerSource, "clipResultBurst = otherReady ? clipResultBurst + 1 : 0;", "function drainInbox() {"],
     ["worker:clip_result_overload_placeholder", workerCov, workerSource, "enqueueClipResultPlaceholder(true, data.reqID, validErr ? CLIP_ERR_DATA_TOO_LARGE : CLIP_ERR_UNAVAILABLE);", "function enqueueStructuredMessage(data) {"],
     ["worker:transfer_independent_copy", workerCov, workerSource, "if (!isValidStandaloneUint8(view, wasmMemory)) {\n    out = view.slice();\n  }", "function toIndependentUint8(raw, wasmMemory, transferSet) {"],
     ["worker:writeClipboard_post", workerCov, workerSource, 'type: "writeClipboard",', "writeClipboard(writeGen, payload) {"],

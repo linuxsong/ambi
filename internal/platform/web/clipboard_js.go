@@ -109,14 +109,17 @@ func (p *Platform) ReadClipboardData(want platform.ClipboardFormat, done func(pl
 		return
 	}
 	if !p.isRunning() {
-		if p != nil {
+		if p != nil && p.state.Load() == platIdle {
+			p.clip.enqueuePendingDelivery(clipPendingDelivery{done: done, err: platform.ErrUnavailable})
+			p.Post(p.drainPendingClipDeliveries)
+		} else if p != nil {
 			p.Post(func() { done(platform.ClipboardData{}, platform.ErrUnavailable) })
 		}
 		return
 	}
 	disp := p.clip.prepareRead(want, done)
-	if disp.immediateFn != nil {
-		p.Post(disp.immediateFn)
+	if disp.scheduleDelivery {
+		p.Post(p.drainPendingClipDeliveries)
 		return
 	}
 	if disp.deferred {
@@ -132,7 +135,7 @@ func (p *Platform) startPendingImageWait(gen uint64, img platform.PendingImage) 
 		case <-img.Done():
 			png := img.PNG()
 			p.Post(func() {
-				if p.state.Load() != platRunning || p.quitRequested.Load() {
+				if !p.isRunning() {
 					return
 				}
 				p.applyEncodeSettlement(p.clip.settleStagingEncode(gen, png))
@@ -142,19 +145,30 @@ func (p *Platform) startPendingImageWait(gen uint64, img platform.PendingImage) 
 	}()
 }
 
+func (p *Platform) drainPendingClipDeliveries() {
+	var firstPanic any
+	hasPanic := false
+	for {
+		d, ok := p.clip.popPendingDelivery()
+		if !ok {
+			break
+		}
+		data, err := materializeDelivery(d, p.quitRequested.Load())
+		cb := d.done
+		runRecover(func() { cb(data, err) }, &firstPanic, &hasPanic)
+	}
+	if hasPanic {
+		panic(firstPanic)
+	}
+}
+
 func (p *Platform) applyEncodeSettlement(s clipEncodeSettlement) {
 	if s.sendWrite {
 		p.sendClipboardWrite(s.writeGen, s.writeSnap)
 	}
 	p.sendReadDispatches(s.releaseReads)
-	for i := range s.resolvedReads {
-		if p.quitRequested.Load() {
-			return
-		}
-		r := &s.resolvedReads[i]
-		if r.done != nil {
-			r.done(r.data, r.err)
-		}
+	if s.scheduleDelivery {
+		p.drainPendingClipDeliveries()
 	}
 }
 
@@ -274,8 +288,13 @@ func (p *Platform) parseJSCustomEntries(v js.Value) (map[string][]byte, int, boo
 			return nil, 0, false
 		}
 		mime, ok := parseJSStringOpt(entry.Get("mime"), platform.MaxCustomFormatKeyBytes)
-		if !ok || platform.ValidateCustomKey(mime) != nil {
+		if !ok {
 			return nil, 0, false
+		}
+		// Skip reserved keys written by external web pages without dropping
+		// valid sibling formats (matching desktop clipboard backends).
+		if platform.ValidateCustomKey(mime) != nil {
+			continue
 		}
 		data, ok := p.parseJSBytesOpt(entry.Get("bytes"), platform.MaxDataPackageBytes)
 		if !ok || total > platform.MaxDataPackageBytes-len(data) {
@@ -283,6 +302,9 @@ func (p *Platform) parseJSCustomEntries(v js.Value) (map[string][]byte, int, boo
 		}
 		total += len(data)
 		out[mime] = data
+	}
+	if len(out) == 0 {
+		return nil, 0, true
 	}
 	return out, total, true
 }

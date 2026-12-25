@@ -1313,3 +1313,114 @@ func TestPlatformPrefsLocaleClipboardPasteAndFairness(t *testing.T) {
 		t.Fatalf("LiveJSFuncs after Run = %d, want 0", p.LiveJSFuncs())
 	}
 }
+
+func TestPlatformR1LazyDeliveriesCustomSkipAndSecurePaste(t *testing.T) {
+	mh := newMockHost(map[string]any{
+		"width": 640, "height": 480, "scale": 1, "physWidth": 640, "physHeight": 480, "focused": true, "docVisible": true,
+	})
+	defer mh.release()
+
+	p := newWithHost(mh.obj)
+	h := &recordingHandler{}
+	var sameFrameErr error
+	var retErr1, retErr2 error
+	var customGot platform.ClipboardData
+	var customErr error
+
+	err := p.Run(func() {
+		win, err := p.NewWindow(platform.WindowOptions{}, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := win.(*Window)
+
+		// 1. parseJSCustomEntries skips external reserved key ("png") without
+		//    dropping valid Text or sibling custom entries (P1-5).
+		p.ReadClipboardData(platform.ClipboardText|platform.ClipboardCustom, func(d platform.ClipboardData, err error) {
+			customGot = d
+			customErr = err
+		})
+		validBytes := js.Global().Get("Uint8Array").New(2)
+		js.CopyBytesToJS(validBytes, []byte{9, 8})
+		reservedBytes := js.Global().Get("Uint8Array").New(1)
+		js.CopyBytesToJS(reservedBytes, []byte{1})
+		mh.onClip.Invoke(map[string]any{
+			"type":       "clipboardReadResult",
+			"reqID":      1,
+			"errCode":    0,
+			"text":       "keep-text",
+			"html":       "",
+			"imageType":  "",
+			"imageBytes": nil,
+			"customEntries": []any{
+				map[string]any{"mime": "png", "bytes": reservedBytes},
+				map[string]any{"mime": "application/x-kept", "bytes": validBytes},
+			},
+		})
+		for p.dispatchOnce() {
+		}
+
+		// 2. Secure field rejects sync paste carrying imageBytes and rejects when unfocused.
+		w.SetTextInput(&platform.TextInput{ID: "pw", X: 1, Y: 1, W: 50, H: 20, Secure: true})
+		w.handlePaste(webPasteMsg{sessionGen: 0, policyGen: 0, async: false, text: "x", imageType: "image/png", imageBytes: []byte{1}})
+		p.latestGeom.focused = false
+		w.handlePaste(webPasteMsg{sessionGen: 0, policyGen: 0, async: false, text: "y"})
+		p.latestGeom.focused = true
+		if len(h.pastes) != 0 {
+			t.Fatalf("Secure accepted forbidden paste: %+v", h.pastes)
+		}
+		w.handlePaste(webPasteMsg{sessionGen: 0, policyGen: 0, async: false, text: "ok-sec"})
+		if len(h.pastes) != 1 || h.pastes[0].Text != "ok-sec" {
+			t.Fatalf("Secure rejected valid sync text paste: %+v", h.pastes)
+		}
+
+		// 3. Retired 2-way read where first callback calls Quit() must still settle
+		//    the second callback with ErrCanceled (P1-2).
+		retImg := newFakePendingImage(false, []byte{1, 2, 3})
+		st, err := p.clip.prepareWrite(platform.ClipboardData{Text: "r", Image: retImg}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.ReadClipboardData(platform.ClipboardText, func(_ platform.ClipboardData, err error) {
+			retErr1 = err
+			p.Quit()
+		})
+		p.ReadClipboardData(platform.ClipboardImage, func(_ platform.ClipboardData, err error) {
+			retErr2 = err
+		})
+		if err := p.WriteClipboardText("replace"); err != nil {
+			t.Fatal(err)
+		}
+		p.applyEncodeSettlement(p.clip.settleStagingEncode(st.gen, []byte{1, 2, 3}))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if customErr != nil || customGot.Text != "keep-text" || len(customGot.Custom) != 1 || len(customGot.Custom["application/x-kept"]) != 2 {
+		t.Fatalf("reserved custom skip failed: (%+v, %v)", customGot, customErr)
+	}
+	if retErr1 != nil || !errors.Is(retErr2, platform.ErrCanceled) {
+		t.Fatalf("retired Quit propagation failed: err1=%v err2=%v", retErr1, retErr2)
+	}
+
+	// 4. Same-frame ReadClipboardData(ClipboardURLs) followed immediately by Quit()
+	//    must settle exactly once with ErrCanceled.
+	mh2 := newMockHost(map[string]any{
+		"width": 640, "height": 480, "scale": 1, "physWidth": 640, "physHeight": 480, "focused": true, "docVisible": true,
+	})
+	defer mh2.release()
+	p2 := newWithHost(mh2.obj)
+	sameFrameCalls := 0
+	if err := p2.Run(func() {
+		p2.ReadClipboardData(platform.ClipboardURLs, func(_ platform.ClipboardData, err error) {
+			sameFrameCalls++
+			sameFrameErr = err
+		})
+		p2.Quit()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sameFrameCalls != 1 || !errors.Is(sameFrameErr, platform.ErrCanceled) {
+		t.Fatalf("same-frame ReadClipboardData(URLs)+Quit got calls=%d err=%v, want calls=1 ErrCanceled", sameFrameCalls, sameFrameErr)
+	}
+}

@@ -319,14 +319,15 @@ func (w *Window) handleKey(msg ControlMessage) {
 }
 
 func (w *Window) handlePaste(msg webPasteMsg) {
-	if !w.acceptsInput() {
+	if !w.acceptsInput() || !w.plat.latestGeom.focused {
 		return
 	}
 	gen := w.input.cancelGen
+	mode := w.text.mode
 	fieldID := w.text.fieldID
 	ok := w.plat.clip.acceptPasteTarget(
 		msg,
-		w.text.mode,
+		mode,
 		w.text.sessionGen,
 		w.text.composing,
 		fieldID,
@@ -334,9 +335,9 @@ func (w *Window) handlePaste(msg webPasteMsg) {
 		w.fieldStillFocused,
 		func() bool {
 			return !w.inputStepAborted(gen) &&
-				w.text.mode == textModeIME &&
-				w.text.sessionGen == msg.sessionGen &&
-				!w.text.composing &&
+				w.plat.latestGeom.focused &&
+				w.text.mode == mode &&
+				(mode != textModeIME || (w.text.sessionGen == msg.sessionGen && !w.text.composing)) &&
 				w.text.fieldID == fieldID &&
 				msg.policyGen == w.input.syncPolicyGen
 		},

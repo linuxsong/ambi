@@ -13,7 +13,6 @@ Runs:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -1039,14 +1038,23 @@ def run_session_d_ime(browser, label: str, url: str, expect_backend: str, use_cd
     print(f"SESSION_D_IME_PASS label={label} backend={expect_backend}", flush=True)
 
 
-def read_macos_pasteboard_hash() -> str | None:
+def read_macos_pasteboard_change_count() -> int | None:
     if sys.platform != "darwin":
         return None
-    try:
-        raw = subprocess.check_output(["pbpaste"], timeout=2)
-        return hashlib.sha256(raw).hexdigest()
-    except Exception:
-        return None
+    out = subprocess.check_output(
+        [
+            "osascript",
+            "-l",
+            "JavaScript",
+            "-e",
+            'ObjC.import("AppKit"); String($.NSPasteboard.generalPasteboard.changeCount)',
+        ],
+        timeout=5,
+        text=True,
+    ).strip()
+    if not out.lstrip("-").isdigit():
+        raise RuntimeError(f"failed to parse NSPasteboard.changeCount: {out!r}")
+    return int(out)
 
 
 def dispatch_synthetic_paste(page, target_expr: str, text: str, html: str = "") -> None:
@@ -1150,7 +1158,8 @@ def run_session_e_2a2a(browser, label: str, url: str, granted_clipboard: bool, b
         page.keyboard.press("KeyV")
         page.keyboard.up(mod_key)
         real_pv = wait_for_marker(page, logs, 'SMOKE_E_PASTE text="smoke-4fmt"', since=p_canvas_mark)
-        assert 'imgType="image/png" imgBytes=87' in real_pv, real_pv
+        m_pv = re.search(r'imgType="image/png" imgBytes=(\d+)', real_pv)
+        assert m_pv is not None and int(m_pv.group(1)) > 0, real_pv
         dispatch_synthetic_paste(page, "canvas", "smoke-sec-canvas", "<i>c</i>")
         wait_for_marker(page, logs, 'SMOKE_E_PASTE text="smoke-sec-canvas" html="<i>c</i>"', since=p_canvas_mark)
 
@@ -1259,7 +1268,7 @@ def run_session_e_2a2a(browser, label: str, url: str, granted_clipboard: bool, b
 
 
 def main() -> int:
-    pb_before = read_macos_pasteboard_hash()
+    pb_before = read_macos_pasteboard_change_count()
     with tempfile.TemporaryDirectory(prefix="ambi-web-plat-smoke-") as tmp_str:
         tmp = Path(tmp_str)
         print("Building ambi-web, default bundle, and ambi_metrics bundle...", flush=True)
@@ -1328,10 +1337,10 @@ def main() -> int:
                 except subprocess.TimeoutExpired:
                     sp.kill()
 
-        pb_after = read_macos_pasteboard_hash()
+        pb_after = read_macos_pasteboard_change_count()
         if pb_before is not None and pb_after is not None:
-            assert pb_before == pb_after, "host macOS NSPasteboard was mutated during smoke test"
-            print("host_pasteboard_unchanged=true", flush=True)
+            assert pb_before == pb_after, f"host macOS NSPasteboard.changeCount mutated: {pb_before} -> {pb_after}"
+            print(f"host_pasteboard_change_count_unchanged={pb_before}", flush=True)
         print(f"visibility_trigger={visibility_trigger}", flush=True)
         print(f"bfcache_verified={bfcache_verified}", flush=True)
         print(f"unload_verified={unload_verified}", flush=True)

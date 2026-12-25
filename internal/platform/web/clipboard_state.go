@@ -129,7 +129,6 @@ type webStagingWrite struct {
 	gen           uint64
 	img           platform.PendingImage
 	snap          webClipSnapshot
-	focusEpoch    uint64
 	deferredReads []clipReadReq
 	settled       bool
 }
@@ -177,18 +176,18 @@ type clipWriteDispatch struct {
 }
 
 type clipReadDispatch struct {
-	deferred    bool
-	id          uint64
-	want        platform.ClipboardFormat
-	immediateFn func()
+	deferred         bool
+	scheduleDelivery bool
+	id               uint64
+	want             platform.ClipboardFormat
 }
 
 type clipEncodeSettlement struct {
-	sendWrite     bool
-	writeGen      uint64
-	writeSnap     webClipSnapshot
-	releaseReads  []clipReadDispatch
-	resolvedReads []resolvedClipRead
+	sendWrite        bool
+	writeGen         uint64
+	writeSnap        webClipSnapshot
+	releaseReads     []clipReadDispatch
+	scheduleDelivery bool
 }
 
 type resolvedClipRead struct {
@@ -197,9 +196,21 @@ type resolvedClipRead struct {
 	err  error
 }
 
+// clipPendingDelivery holds one settled read awaiting lazy UI-thread delivery.
+// sharedSnap and sharedPNG are read-only shared references cloned one callback
+// at a time inside materializeDelivery to avoid O(N * 64 MiB) spikes.
+type clipPendingDelivery struct {
+	done       func(platform.ClipboardData, error)
+	want       platform.ClipboardFormat
+	err        error
+	sharedSnap *webClipSnapshot
+	sharedPNG  []byte
+}
+
 // webClipboardState owns the Web clipboard authority, lossless in-flight FIFO,
-// Plan D PendingImage staging/retired slots, async read registry, and bounded
-// result/paste queue accounting (SSOT rows 3, 4, 5, 6).
+// Plan D PendingImage staging/retired slots, async read registry, lazy
+// pendingDeliveries ledger, and bounded result/paste queue accounting
+// (SSOT rows 3, 4, 5, 6).
 //
 // Fields under "mu-protected" require the owning Platform.mu; all other fields
 // are UI-thread only.
@@ -216,8 +227,9 @@ type webClipboardState struct {
 	quitCh   chan struct{}
 	quitOnce sync.Once
 
-	readReqs   map[uint64]clipReadReq
-	nextReadID uint64
+	readReqs          map[uint64]clipReadReq
+	pendingDeliveries []clipPendingDelivery
+	nextReadID        uint64
 
 	// Protected by Platform.mu.
 	clipResults           []webClipResult
@@ -331,7 +343,11 @@ func (s *webClipboardState) checkWriteCapacity() error {
 	if s.nextWriteGen >= maxSafeJSInt {
 		return platform.ErrUnavailable
 	}
-	if len(s.inFlight) >= maxClipInFlight {
+	used := len(s.inFlight)
+	if s.staging != nil {
+		used++
+	}
+	if used >= maxClipInFlight {
 		return platform.ErrUnavailable
 	}
 	return nil
@@ -364,14 +380,15 @@ func (s *webClipboardState) prepareWrite(d platform.ClipboardData, hasText bool)
 			}
 			png = nil
 		}
+		if len(png) == 0 && !snap.hasNonImageContent() {
+			// Pure canceled image: leave active staging and confirmed clipboard untouched.
+			return clipWriteDispatch{}, nil
+		}
 		oldImg := s.retireOrDropStaging()
 		s.cancelImageIfUnreferenced(oldImg)
 		if len(png) > 0 {
 			snap.pngBytes = slices.Clone(png)
 			snap.formats = computeSnapshotFormats(&snap)
-		} else if !snap.hasNonImageContent() {
-			// Pure canceled image: leave confirmed clipboard untouched without writing.
-			return clipWriteDispatch{}, nil
 		}
 		return s.commitSyncWrite(snap), nil
 	default:
@@ -385,10 +402,9 @@ func (s *webClipboardState) prepareWrite(d platform.ClipboardData, hasText bool)
 	}
 	oldImg := s.retireOrDropStaging()
 	s.staging = &webStagingWrite{
-		gen:        gen,
-		img:        d.Image,
-		snap:       snap,
-		focusEpoch: s.focusEpoch,
+		gen:  gen,
+		img:  d.Image,
+		snap: snap,
 	}
 	// Cancel oldImg only after installing the new staging slot so reusing the
 	// same PendingImage instance never self-cancels.
@@ -521,11 +537,6 @@ func (s *webClipboardState) settleActiveStaging(st *webStagingWrite, png []byte)
 	deferred := st.deferredReads
 	st.deferredReads = nil
 
-	if st.focusEpoch != s.focusEpoch {
-		s.cancelImageIfUnreferenced(st.img)
-		return clipEncodeSettlement{releaseReads: s.promoteDeferredReads(deferred)}
-	}
-
 	var out clipEncodeSettlement
 	hasImg := len(png) > 0 && len(png) <= platform.MaxClipboardImageBytes
 	if hasImg {
@@ -547,6 +558,39 @@ func (s *webClipboardState) settleActiveStaging(st *webStagingWrite, png []byte)
 	return out
 }
 
+func (s *webClipboardState) enqueuePendingDelivery(d clipPendingDelivery) {
+	if d.done == nil {
+		return
+	}
+	s.pendingDeliveries = append(s.pendingDeliveries, d)
+}
+
+func (s *webClipboardState) popPendingDelivery() (clipPendingDelivery, bool) {
+	if len(s.pendingDeliveries) == 0 {
+		return clipPendingDelivery{}, false
+	}
+	d := s.pendingDeliveries[0]
+	s.pendingDeliveries[0] = clipPendingDelivery{}
+	s.pendingDeliveries = s.pendingDeliveries[1:]
+	if len(s.pendingDeliveries) == 0 {
+		s.pendingDeliveries = nil
+	}
+	return d, true
+}
+
+func materializeDelivery(d clipPendingDelivery, quitting bool) (platform.ClipboardData, error) {
+	if quitting {
+		return platform.ClipboardData{}, platform.ErrCanceled
+	}
+	if d.err != nil {
+		return platform.ClipboardData{}, d.err
+	}
+	if d.sharedSnap != nil {
+		return d.sharedSnap.toClipboardData(d.want, d.sharedPNG), nil
+	}
+	return platform.ClipboardData{}, nil
+}
+
 func (s *webClipboardState) settleRetiredEncode(r *webRetiredEncode, png []byte) clipEncodeSettlement {
 	if r.settled {
 		return clipEncodeSettlement{}
@@ -561,37 +605,36 @@ func (s *webClipboardState) settleRetiredEncode(r *webRetiredEncode, png []byte)
 	if tooLarge {
 		validPNG = nil
 	}
-	resolved := make([]resolvedClipRead, 0, len(deferred))
+	snapCopy := r.snap
 	for _, req := range deferred {
-		if tooLarge && req.want&platform.ClipboardImage != 0 && !r.snap.hasNonImageContent() {
-			resolved = append(resolved, resolvedClipRead{done: req.done, err: platform.ErrDataTooLarge})
+		if tooLarge && req.want&platform.ClipboardImage != 0 && !snapCopy.hasNonImageContent() {
+			s.enqueuePendingDelivery(clipPendingDelivery{done: req.done, err: platform.ErrDataTooLarge})
 			continue
 		}
-		resolved = append(resolved, resolvedClipRead{
-			done: req.done,
-			data: r.snap.toClipboardData(req.want, validPNG),
+		s.enqueuePendingDelivery(clipPendingDelivery{
+			done:       req.done,
+			want:       req.want,
+			sharedSnap: &snapCopy,
+			sharedPNG:  validPNG,
 		})
 	}
-	return clipEncodeSettlement{resolvedReads: resolved}
+	return clipEncodeSettlement{scheduleDelivery: len(deferred) > 0}
 }
 
 func (s *webClipboardState) prepareRead(want platform.ClipboardFormat, done func(platform.ClipboardData, error)) clipReadDispatch {
 	want &= webReadFormatsMask
 	if want == 0 {
-		return clipReadDispatch{
-			immediateFn: func() { done(platform.ClipboardData{}, nil) },
-		}
+		s.enqueuePendingDelivery(clipPendingDelivery{done: done})
+		return clipReadDispatch{scheduleDelivery: true}
 	}
 	if s.totalPendingReads() >= maxClipReads {
-		return clipReadDispatch{
-			immediateFn: func() { done(platform.ClipboardData{}, platform.ErrUnavailable) },
-		}
+		s.enqueuePendingDelivery(clipPendingDelivery{done: done, err: platform.ErrUnavailable})
+		return clipReadDispatch{scheduleDelivery: true}
 	}
 	id, ok := s.allocReadID()
 	if !ok {
-		return clipReadDispatch{
-			immediateFn: func() { done(platform.ClipboardData{}, platform.ErrUnavailable) },
-		}
+		s.enqueuePendingDelivery(clipPendingDelivery{done: done, err: platform.ErrUnavailable})
+		return clipReadDispatch{scheduleDelivery: true}
 	}
 	req := clipReadReq{id: id, want: want, done: done}
 	if s.staging != nil {
@@ -817,6 +860,12 @@ func (s *webClipboardState) beginTeardown() []func(platform.ClipboardData, error
 		}
 	}
 	s.readReqs = nil
+	for _, d := range s.pendingDeliveries {
+		if d.done != nil {
+			canceledReads = append(canceledReads, d.done)
+		}
+	}
+	s.pendingDeliveries = nil
 	s.inFlight = nil
 	s.confirmed = nil
 	s.ownership = clipUnowned
@@ -876,6 +925,12 @@ func (s *webClipboardState) acceptPasteTarget(
 		return true
 	}
 	// Preserve 2A-1 zero-packet Secure invariant: accept only 0ms synchronous
-	// non-image pastes and drop any delayed async packet.
-	return mode == textModeSecure && !msg.async
+	// non-image pastes while the Secure field remains focused.
+	if mode != textModeSecure || msg.async || len(msg.imageBytes) > 0 {
+		return false
+	}
+	if fieldFocused != nil && !fieldFocused(fieldID) {
+		return false
+	}
+	return stillValid == nil || stillValid()
 }

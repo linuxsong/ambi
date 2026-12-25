@@ -739,12 +739,16 @@ func readLenPrefixedUTF8(data []byte, pos int, maxLen int) (string, int, error) 
 	return string(raw), end, nil
 }
 
+func checkLocalePos(pos int) error {
+	if pos > MaxLocalePayloadBytes {
+		return ErrInvalidControlValue
+	}
+	return nil
+}
+
 func decodeLocale(data []byte) (ControlMessage, int, error) {
 	if len(data) < LocaleHeaderSize {
 		return ControlMessage{}, 0, ErrTruncatedControlMsg
-	}
-	if len(data) > MaxLocalePayloadBytes {
-		return ControlMessage{}, 0, ErrInvalidControlValue
 	}
 	hourCycle := data[1]
 	firstWeekday := data[2]
@@ -768,6 +772,9 @@ func decodeLocale(data []byte) (ControlMessage, int, error) {
 	if err != nil {
 		return ControlMessage{}, 0, err
 	}
+	if err := checkLocalePos(pos); err != nil {
+		return ControlMessage{}, 0, err
+	}
 	if regional != "" && !isValidBCP47Basic(regional) {
 		return ControlMessage{}, 0, ErrInvalidControlValue
 	}
@@ -775,11 +782,17 @@ func decodeLocale(data []byte) (ControlMessage, int, error) {
 	if err != nil {
 		return ControlMessage{}, 0, err
 	}
+	if err := checkLocalePos(pos); err != nil {
+		return ControlMessage{}, 0, err
+	}
 	if !isValidLocaleSep(decimalSep) {
 		return ControlMessage{}, 0, ErrInvalidControlValue
 	}
 	groupingSep, pos, err := readLenPrefixedUTF8(data, pos, MaxLocaleSepBytes)
 	if err != nil {
+		return ControlMessage{}, 0, err
+	}
+	if err := checkLocalePos(pos); err != nil {
 		return ControlMessage{}, 0, err
 	}
 	if !isValidLocaleSep(groupingSep) {
@@ -793,15 +806,15 @@ func decodeLocale(data []byte) (ControlMessage, int, error) {
 			if readErr != nil {
 				return ControlMessage{}, 0, readErr
 			}
+			if err := checkLocalePos(nextPos); err != nil {
+				return ControlMessage{}, 0, err
+			}
 			if !isValidBCP47Basic(tag) {
 				return ControlMessage{}, 0, ErrInvalidControlValue
 			}
 			langs = append(langs, tag)
 			pos = nextPos
 		}
-	}
-	if pos > MaxLocalePayloadBytes {
-		return ControlMessage{}, 0, ErrInvalidControlValue
 	}
 	return ControlMessage{
 		Type: MsgLocale,

@@ -38,9 +38,14 @@ func (t target) isDarwinArm64() bool {
 	return t.goos == "darwin" && t.goarch == "arm64"
 }
 
+func (t target) isLinuxDesktop() bool {
+	return t.goos == "linux" && (t.goarch == "amd64" || t.goarch == "arm64")
+}
+
 var matrixTargets = []target{
 	{goos: "darwin", goarch: "arm64"},
 	{goos: "linux", goarch: "amd64"},
+	{goos: "linux", goarch: "arm64"},
 	{goos: "windows", goarch: "amd64"},
 	{goos: "js", goarch: "wasm"},
 	{goos: "android", goarch: "arm64"},

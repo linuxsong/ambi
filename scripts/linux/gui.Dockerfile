@@ -10,6 +10,7 @@ RUN apt-get update \
       wayland-utils=1.3.0-1 wayland-protocols=1.49-1 libwayland-bin=1.26.0-1 \
       libwayland-dev=1.26.0-1 libwayland-client0=1.26.0-1 libwayland-cursor0=1.26.0-1 libxkbcommon0=1.13.1-1 \
       mesa-vulkan-drivers=26.2.4-1ubuntu1 libvulkan1=1.4.357.0-1 vulkan-tools=1.4.341.0+dfsg1-1 \
+      libvulkan-dev=1.4.357.0-1 vulkan-validationlayers=1.4.357.0-1 spirv-tools=2026.3~rc1-1ubuntu1 \
       xkb-data libx11-data fonts-dejavu-core fonts-noto-cjk dbus-daemon dbus-session-bus-common \
       at-spi2-core python3-gi gir1.2-atspi-2.0 zenity adwaita-icon-theme xvfb xauth x11-utils x11-xserver-utils libxtst6 libxi6 libxrandr2 \
  && rm -rf /var/lib/apt/lists/*

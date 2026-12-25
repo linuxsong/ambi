@@ -92,7 +92,6 @@ func TestRegisterActionsPhaseBeforeAliveAndDeferredErrors(t *testing.T) {
 	// Closed App in phaseBuild must still panic with lifecyclePhaseError (checkWriteAllowed precedes !isAlive).
 	closedBuild := NewApp()
 	closedBuild.closeApp()
-	closedBuild.phase = phaseBuild
 	func() {
 		defer func() {
 			r := recover()
@@ -101,7 +100,9 @@ func TestRegisterActionsPhaseBeforeAliveAndDeferredErrors(t *testing.T) {
 				t.Fatalf("closed RegisterActions in Build panic = %#v, want %#v", r, want)
 			}
 		}()
-		closedBuild.RegisterActions(NewAction("x", Read))
+		closedBuild.withPhase(phaseBuild, func() {
+			closedBuild.RegisterActions(NewAction("x", Read))
+		})
 	}()
 
 	// Closed App in phaseIdle is a silent no-op and never revives app.actions.
@@ -151,20 +152,37 @@ func TestUnchangedSourceActionOnSetKeyBindings(t *testing.T) {
 	if err := app.SetKeyBindings(Key("mod-s", a1)); err != nil {
 		t.Fatalf("initial SetKeyBindings: %v", err)
 	}
-	// Simulate a stale conflicting mounted entry on another window to exercise unchangedSourceAction.
-	win := &Window{
-		id:             nextWindowID.Add(1),
-		app:            app,
-		mountedActions: map[string]windowAction{"doc.sync": {meta: a2.meta, seq: 1}},
+	// Real window mounting a2 conflicts with bindings[a1], records an error,
+	// yet stays queued in mountedActions for promotion once bindings are cleared.
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App:  app,
+		Root: Div().Action(a2).Style(NewStyle().Width(40).Height(40).Build()),
+	})
+	defer hc.Close()
+	if len(hc.win.errLedger.entries) != 1 || !strings.Contains(hc.win.errLedger.entries[0].Error(), "conflicting definitions") {
+		t.Fatalf("expected 1 cross-source conflict on window mount, got %v", hc.win.errLedger.entries)
 	}
-	app.windows = append(app.windows, win)
-	defer app.removeWindow(win)
+	if app.lookupAction("doc.sync") != a1.meta {
+		t.Fatalf("bindings a1 should remain active over queued a2, got %v", app.lookupAction("doc.sync"))
+	}
 
 	if err := app.SetKeyBindings(Key("mod-s", a1)); err != nil {
 		t.Fatalf("A->A SetKeyBindings should be allowed by unchangedSourceAction: %v", err)
 	}
 	if err := app.SetKeyBindings(Key("mod-s", a3)); err == nil || !strings.Contains(err.Error(), "conflicting definitions") {
-		t.Fatalf("A->A3 SetKeyBindings should fail when another meta (a2) exists: %v", err)
+		t.Fatalf("A->A3 SetKeyBindings should fail when queued window meta (a2) exists: %v", err)
+	}
+	// Clearing bindings promotes queued window action a2 without rebuilding the window.
+	if err := app.SetKeyBindings(); err != nil {
+		t.Fatalf("clear SetKeyBindings: %v", err)
+	}
+	if app.lookupAction("doc.sync") != a2.meta {
+		t.Fatalf("clearing bindings must promote queued a2, got %v", app.lookupAction("doc.sync"))
+	}
+	// Nil *App PreviewKeyBindings remains safe.
+	var nilApp *App
+	if got := nilApp.PreviewKeyBindings(Key("mod-s", a1)).KeyBindings(); len(got) != 1 {
+		t.Fatalf("nil App PreviewKeyBindings = %+v", got)
 	}
 }
 
@@ -344,51 +362,75 @@ func TestWindowMountedActionsSyncConflictsAndPromotion(t *testing.T) {
 	}
 }
 
-func TestWindowActionMultiWindowPromotionHideAndCrossConflict(t *testing.T) {
+func TestWindowActionMultiWindowSeqAndHideShow(t *testing.T) {
 	t.Parallel()
 	app := NewApp()
 	defer app.closeApp()
 
-	shared := NewAction("doc.shared", Mutate)
-	conflicting := NewAction("doc.shared", Read)
+	a1 := NewAction("doc.shared", Mutate)
+	a2 := NewAction("doc.shared", Read)
+	a3 := NewAction("doc.shared", Sensitive)
+	hideExtra := NewState(false)
 
-	hc1 := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div().Action(shared).Style(NewStyle().Width(40).Height(40).Build())})
-	hc2 := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div().Action(shared).Style(NewStyle().Width(40).Height(40).Build())})
-	hc3 := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div().Action(conflicting).Style(NewStyle().Width(40).Height(40).Build())})
-	defer hc3.Close()
+	hc1 := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div().Action(a1).Style(NewStyle().Width(40).Height(40).Build())})
+	hc2 := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app,
+		Root: Func(func(cx *Cx) Element {
+			extraStyle := NewStyle().Width(10).Height(10)
+			if hideExtra.Get(cx) {
+				extraStyle = extraStyle.Hidden(true)
+			}
+			return Div(Div().Action(a2), Div().Style(extraStyle.Build())).Style(NewStyle().Width(40).Height(40).Build())
+		}),
+	})
+	hc3 := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div().Action(a3).Style(NewStyle().Width(40).Height(40).Build())})
 
 	seq1 := hc1.win.mountedActions["doc.shared"].seq
 	seq2 := hc2.win.mountedActions["doc.shared"].seq
-	if !(seq1 > 0 && seq2 > seq1) {
-		t.Fatalf("expected strictly increasing seqs: seq1=%d seq2=%d", seq1, seq2)
+	seq3 := hc3.win.mountedActions["doc.shared"].seq
+	if !(seq1 > 0 && seq2 > seq1 && seq3 > seq2) {
+		t.Fatalf("expected strictly increasing seqs: seq1=%d seq2=%d seq3=%d", seq1, seq2, seq3)
 	}
-	if len(hc3.win.mountedActions) != 0 || len(hc3.win.errLedger.entries) != 1 {
-		t.Fatalf("hc3 cross-window conflict expected 0 mounted & 1 error, got %v / %v", hc3.win.mountedActions, hc3.win.errLedger.entries)
+	if app.lookupAction("doc.shared") != a1.meta {
+		t.Fatalf("expected earliest seq window a1 active, got %v", app.lookupAction("doc.shared"))
+	}
+	if len(hc2.win.errLedger.entries) != 1 || len(hc3.win.errLedger.entries) != 1 {
+		t.Fatalf("expected 1 conflict error on queued windows, got w2=%v w3=%v", hc2.win.errLedger.entries, hc3.win.errLedger.entries)
+	}
+
+	// Unrelated hidden flip triggers actionsDirty on hc2; sameWindowActions stays idempotent without re-emitting conflict errors.
+	hideExtra.Set(true)
+	hc2.Frame()
+	if len(hc2.win.errLedger.entries) != 1 {
+		t.Fatalf("unrelated hidden flip must not repeat conflict error on hc2, got %v", hc2.win.errLedger.entries)
 	}
 
 	// Hiding window 1 must NOT disturb active resolution or seq ordering.
 	hc1.win.hide()
-	if hc1.win.mountedActions["doc.shared"].seq != seq1 || app.lookupAction("doc.shared") != shared.meta {
+	if hc1.win.mountedActions["doc.shared"].seq != seq1 || app.lookupAction("doc.shared") != a1.meta {
 		t.Fatal("hide() must not alter mountedActions seq or active entry")
 	}
 	hc1.win.show()
 
-	// Closing window 1 removes its action and promotes window 2.
+	// Closing windows in order promotes queued candidates strictly by ascending seq: A1 -> A2 -> A3 -> nil.
 	hc1.Close()
-	if app.lookupAction("doc.shared") != shared.meta {
-		t.Fatal("window 2 should keep doc.shared active after window 1 closes")
+	if app.lookupAction("doc.shared") != a2.meta {
+		t.Fatalf("after closing w1 expected promotion to a2, got %v", app.lookupAction("doc.shared"))
 	}
-	// Closing window 2 removes doc.shared from active completely.
 	hc2.Close()
+	if app.lookupAction("doc.shared") != a3.meta {
+		t.Fatalf("after closing w2 expected promotion to a3, got %v", app.lookupAction("doc.shared"))
+	}
+	hc3.Close()
 	if app.lookupAction("doc.shared") != nil {
-		t.Fatal("doc.shared should be cleared after both windows close")
+		t.Fatal("doc.shared should be cleared after all three windows close")
 	}
 
 	// removeWindowActions on already-dead App must not revive app.actions.
-	hc4 := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div().Action(shared).Style(NewStyle().Width(40).Height(40).Build())})
+	hc4 := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div().Action(a1).Style(NewStyle().Width(40).Height(40).Build())})
 	app.closeApp()
-	if app.actions != nil {
-		t.Fatal("closeApp must clear app.actions")
+	if app.actions != nil || app.lookupAction("doc.shared") != nil {
+		t.Fatal("closeApp must clear app.actions and lookupAction must return nil")
 	}
 	hc4.Close()
 	if app.actions != nil {
@@ -426,9 +468,49 @@ func TestErrorBoundaryReplacesActionsAndOnErrorCloseReentry(t *testing.T) {
 		t.Fatalf("after panic: old=%v fb=%v", app.lookupAction("eb.old"), app.lookupAction("eb.fallback"))
 	}
 
-	// Reentrant Close/closeApp inside OnError during syncMountedActions publishes cleanly and stops further reports.
-	app2 := NewApp()
+	// Case A: closing only the window (keeping App alive) inside OnError during a real Frame()
+	// cleans safeAct from both mountedActions and active while leaving App alive.
+	safeAct := NewAction("safe.act", Read)
 	x1, x2 := NewAction("re.x", Read), NewAction("re.x", Mutate)
+	z1, z2 := NewAction("re.z", Read), NewAction("re.z", Mutate)
+	appWinOnly := NewApp()
+	defer appWinOnly.closeApp()
+	appWinOnly.RegisterActions(z1)
+	showWinOnlyConflict := NewState(false)
+	var hcWinOnly *headlessCore
+	winOnlyCalls := 0
+	appWinOnly.OnError(func(error) {
+		winOnlyCalls++
+		if hcWinOnly != nil {
+			hcWinOnly.Close()
+		}
+	})
+	hcWinOnly = newHeadlessCore(corebridge.HeadlessConfig{
+		App: appWinOnly,
+		Root: Func(func(cx *Cx) Element {
+			if !showWinOnlyConflict.Get(cx) {
+				return Div().Style(NewStyle().Width(60).Height(40).Build())
+			}
+			return Div(
+				Div().Action(safeAct),
+				Div().Action(x1), Div().Action(x2),
+				Div().Action(z2),
+			).Style(NewStyle().Width(60).Height(40).Build())
+		}),
+	})
+	showWinOnlyConflict.Set(true)
+	hcWinOnly.Frame()
+	if !hcWinOnly.isClosed() || !appWinOnly.isAlive() || winOnlyCalls == 0 {
+		t.Fatalf("win-only Close reentry: closed=%v alive=%v calls=%d", hcWinOnly.isClosed(), appWinOnly.isAlive(), winOnlyCalls)
+	}
+	if hcWinOnly.win.mountedActions != nil || appWinOnly.lookupAction("safe.act") != nil {
+		t.Fatalf("win-only Close must remove safe.act: mounted=%v active=%v", hcWinOnly.win.mountedActions, appWinOnly.lookupAction("safe.act"))
+	}
+
+	// Case B: closing both window and App inside OnError during a real Frame()
+	// stops remaining reports and leaves app.actions nil.
+	app2 := NewApp()
+	app2.RegisterActions(z1)
 	y1, y2 := NewAction("re.y", Read), NewAction("re.y", Mutate)
 	showConflict := NewState(false)
 	var hcClose *headlessCore
@@ -445,31 +527,18 @@ func TestErrorBoundaryReplacesActionsAndOnErrorCloseReentry(t *testing.T) {
 			return Div().Style(NewStyle().Width(60).Height(40).Build())
 		}
 		return Div(
+			Div().Action(safeAct),
 			Div().Action(x1), Div().Action(x2),
 			Div().Action(y1), Div().Action(y2),
+			Div().Action(z2),
 		).Style(NewStyle().Width(60).Height(40).Build())
 	})
 	hcClose = newHeadlessCore(corebridge.HeadlessConfig{App: app2, Root: conflictRoot})
 	showConflict.Set(true)
 	hcClose.Frame()
-	if !hcClose.isClosed() || onErrCalls != 1 {
-		t.Fatalf("reentrant Close in syncMountedActions OnError: closed=%v calls=%d, want true/1", hcClose.isClosed(), onErrCalls)
+	if !hcClose.isClosed() || onErrCalls != 1 || app2.actions != nil || app2.lookupAction("safe.act") != nil {
+		t.Fatalf("reentrant closeApp in Frame OnError: closed=%v calls=%d actions=%v", hcClose.isClosed(), onErrCalls, app2.actions)
 	}
-	// Direct idle syncMountedActions call with sameWinErrs + crossErrs closes on first error and skips remaining.
-	app3 := NewApp()
-	hcIdle := newHeadlessCore(corebridge.HeadlessConfig{App: app3, Root: Div(Div().Action(x1), Div().Action(x2), Div().Action(y1), Div().Action(y2))})
-	idleCalls := 0
-	app3.OnError(func(error) {
-		idleCalls++
-		hcIdle.Close()
-	})
-	app3.RegisterActions(x1)
-	hcIdle.win.pipeline.tree.actionsDirty = true
-	hcIdle.win.syncMountedActions(hcIdle.win.pipeline.tree.rootNode())
-	if !hcIdle.isClosed() || idleCalls != 1 {
-		t.Fatalf("direct syncMountedActions close reentry: closed=%v calls=%d, want true/1", hcIdle.isClosed(), idleCalls)
-	}
-	app3.closeApp()
 }
 
 func TestSyncNodeInteractClearsLastAction(t *testing.T) {

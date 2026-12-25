@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 )
@@ -237,10 +238,10 @@ func TestKeyDispatchLayersL1ToL5AndActivate(t *testing.T) {
 	hc = newHeadlessCore(corebridge.HeadlessConfig{Root: root, Width: 120, Height: 80})
 	defer hc.Close()
 
-	// Unfocused L3 strips transparent hosts and bubbles root.
+	// Verify unfocused L3 exact bubble order after stripping transparent root host.
 	log = nil
 	hc.win.sendKey(KeyEvent{Key: "u"})
-	if !slices.Contains(log, "parent-key:u") || !slices.Contains(log, "parent-wrap:u") {
+	if !slices.Equal(log, []string{"parent-key:u", "parent-wrap:u"}) {
 		t.Fatalf("unfocused L3 bubble mismatch: %v", log)
 	}
 
@@ -278,7 +279,7 @@ func TestKeyDispatchLayersL1ToL5AndActivate(t *testing.T) {
 		t.Fatalf("L1 outer wrap log = %v", log)
 	}
 
-	// L2 Enter/Space invokes shared activateNode (onClick + actionCall); Repeat stops without activating.
+	// L2 Enter/Space invokes shared activateNode (onClick + actionCall); Repeat stops before L3 without activating.
 	log = nil
 	hc.win.sendKey(KeyEvent{Key: KeyEnter})
 	if !slices.Equal(log, []string{"btn-key:enter", "btn-wrap-inner:enter", "btn-wrap-outer:enter", "btn-click", "parent-save"}) {
@@ -286,8 +287,19 @@ func TestKeyDispatchLayersL1ToL5AndActivate(t *testing.T) {
 	}
 	log = nil
 	hc.win.sendKey(KeyEvent{Key: KeySpace, Repeat: true})
-	if slices.Contains(log, "btn-click") || slices.Contains(log, "parent-save") {
-		t.Fatalf("L2 Repeat must swallow without activating: %v", log)
+	if !slices.Equal(log, []string{"btn-key:space", "btn-wrap-inner:space", "btn-wrap-outer:space"}) {
+		t.Fatalf("L2 Repeat must swallow before L3 without activating: %v", log)
+	}
+	// Non-zero modifier Shift+Enter and Shift+Space must NOT activate and must bubble to L3.
+	log = nil
+	hc.win.sendKey(KeyEvent{Key: KeyEnter, Modifiers: ModifierShift})
+	if !slices.Equal(log, []string{"btn-key:enter", "btn-wrap-inner:enter", "btn-wrap-outer:enter", "parent-key:enter", "parent-wrap:enter"}) {
+		t.Fatalf("Shift+Enter must not activate and must bubble L3: %v", log)
+	}
+	log = nil
+	hc.win.sendKey(KeyEvent{Key: KeySpace, Modifiers: ModifierShift})
+	if !slices.Equal(log, []string{"btn-key:space", "btn-wrap-inner:space", "btn-wrap-outer:space", "parent-key:space", "parent-wrap:space"}) {
+		t.Fatalf("Shift+Space must not activate and must bubble L3: %v", log)
 	}
 
 	// Pointer click on action-only node runs dispatchDirect via activateNode.
@@ -347,12 +359,45 @@ func TestKeyDispatchLayersL1ToL5AndActivate(t *testing.T) {
 		t.Fatal("revoked dispatch inside onClick must not invoke actionCall")
 	}
 
-	// L1 focus change suppresses L5 Escape blur.
-	hc.win.sendKey(KeyEvent{Key: "f"})
-	hc.Frame()
-	if hc.win.focus.nodeID != bRef.NodeID() {
-		t.Fatalf("focus after L1 cx.Focus = %d, want b=%d", hc.win.focus.nodeID, bRef.NodeID())
+	// L1 pendingSeq guard: cx.Focus inside KeyEnter L1 returning false skips L2 activation;
+	// cx.Focus inside KeyEscape L1 returning false skips L5 blur.
+	var seqClicks int
+	seqARef, seqBRef := NewRef(), NewRef()
+	hcSeq := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: Div(
+			Div().Ref(seqARef).Focusable(true).Style(NewStyle().Width(40).Height(30).Build()).
+				OnClick(func(*Cx) { seqClicks++ }).
+				OnKeyDown(func(cx *Cx, ev KeyEvent) bool {
+					if ev.Key == KeyEnter || ev.Key == KeyEscape {
+						cx.Focus(seqBRef.NodeID())
+						return false
+					}
+					return false
+				}),
+			Div().Ref(seqBRef).Focusable(true).Style(NewStyle().Width(40).Height(30).Build()),
+		).Style(NewStyle().Width(100).Height(80).Build()),
+		Width:  100,
+		Height: 80,
+	})
+	defer hcSeq.Close()
+	hcSeq.win.requestFocusNode(seqARef.NodeID())
+	hcSeq.Frame()
+	hcSeq.win.sendKey(KeyEvent{Key: KeyEnter})
+	hcSeq.Frame()
+	if seqClicks != 0 || hcSeq.win.focus.nodeID != seqBRef.NodeID() {
+		t.Fatalf("KeyEnter L1 focus change must skip L2 activation: clicks=%d focus=%d want b=%d", seqClicks, hcSeq.win.focus.nodeID, seqBRef.NodeID())
 	}
+	hcSeq.win.requestFocusNode(seqARef.NodeID())
+	hcSeq.Frame()
+	hcSeq.win.sendKey(KeyEvent{Key: KeyEscape})
+	hcSeq.Frame()
+	if hcSeq.win.focus.nodeID != seqBRef.NodeID() {
+		t.Fatalf("KeyEscape L1 focus change must skip L5 blur: focus=%d want b=%d", hcSeq.win.focus.nodeID, seqBRef.NodeID())
+	}
+
+	// Switch focus to bRef for Escape tests below.
+	hc.win.requestFocusNode(bRef.NodeID())
+	hc.Frame()
 
 	// L5 Escape blurs on non-repeat, consumes repeat without extra blur.
 	hc.win.sendKey(KeyEvent{Key: KeyEscape, Repeat: true})
@@ -384,27 +429,42 @@ func TestKeyDispatchLayersL1ToL5AndActivate(t *testing.T) {
 func TestKeyDispatchL5ContextMenuRepeatSymmetry(t *testing.T) {
 	t.Parallel()
 
-	var sources []ContextMenuSource
+	var events []ContextMenuEvent
 	menuRef := NewRef()
 	noMenuRef := NewRef()
 	root := Div(
-		Div().Ref(menuRef).Focusable(true).Style(NewStyle().Width(50).Height(30).Build()).
+		Div().Ref(menuRef).Focusable(true).Style(NewStyle().Absolute().Left(10).Top(20).Width(50).Height(30).Build()).
 			OnContextMenu(func(_ *Cx, ev ContextMenuEvent) bool {
-				sources = append(sources, ev.Source)
+				events = append(events, ev)
 				return true
 			}),
-		Div().Ref(noMenuRef).Focusable(true).Style(NewStyle().Width(50).Height(30).Build()),
-	).Style(NewStyle().Width(100).Height(80).Build())
-	hc := newHeadlessCore(corebridge.HeadlessConfig{Root: root, Width: 100, Height: 80})
+		Div().Ref(noMenuRef).Focusable(true).Style(NewStyle().Absolute().Left(70).Top(20).Width(50).Height(30).Build()),
+	).Style(NewStyle().Width(140).Height(80).Build())
+	hc := newHeadlessCore(corebridge.HeadlessConfig{Root: root, Width: 140, Height: 80})
 	defer hc.Close()
 
-	// Focused node WITH handler: non-repeat sends ContextMenuKeyboard; repeat consumes silently.
+	// Focused node WITH handler: non-repeat sends ContextMenuKeyboard with complete geometry; repeat consumes silently.
 	hc.win.requestFocusNode(menuRef.NodeID())
 	hc.Frame()
 	hc.win.sendKey(KeyEvent{Key: KeyMenu})
 	hc.win.sendKey(KeyEvent{Key: KeyF10, Modifiers: ModifierShift})
-	if !slices.Equal(sources, []ContextMenuSource{ContextMenuKeyboard, ContextMenuKeyboard}) {
-		t.Fatalf("keyboard context menu sources = %v", sources)
+	wantRect := Rect{X: 10, Y: 20, Width: 50, Height: 30}
+	wantCenter := wantRect.Center()
+	wantLocal := Point{X: 25, Y: 15}
+	if len(events) != 2 {
+		t.Fatalf("expected 2 keyboard context menu events, got %+v", events)
+	}
+	for i, wantMod := range []Modifiers{ModifierNone, ModifierShift} {
+		ev := events[i]
+		if ev.Source != ContextMenuKeyboard || ev.Modifiers != wantMod || ev.AnchorNode != menuRef.NodeID() || ev.AnchorRect != wantRect || ev.Position != wantCenter || ev.LocalPosition != wantLocal {
+			t.Fatalf("events[%d] mismatch: got %+v want src=kbd mod=%v anchor=%d rect=%+v pos=%+v local=%+v",
+				i, ev, wantMod, menuRef.NodeID(), wantRect, wantCenter, wantLocal)
+		}
+	}
+	// End-to-end sendKey with Repeat=true must not fire handler again.
+	hc.win.sendKey(KeyEvent{Key: KeyMenu, Repeat: true})
+	if len(events) != 2 {
+		t.Fatalf("end-to-end repeat sendKey(KeyMenu) fired handler: %+v", events)
 	}
 	hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	gotWithHandlerRepeat := hc.win.dispatchKeyL5ContextMenu(hc.win.pipeline.tree, menuRef.NodeID(), KeyEvent{Key: KeyMenu, Repeat: true})
@@ -412,13 +472,11 @@ func TestKeyDispatchL5ContextMenuRepeatSymmetry(t *testing.T) {
 	if !gotWithHandlerRepeat {
 		t.Fatal("repeat context menu with handler must return true")
 	}
-	if len(sources) != 2 {
-		t.Fatal("repeat context menu must not fire handler again")
-	}
 
 	// Focused node WITHOUT handler: both non-repeat and repeat return false (symmetric, no swallowing).
 	hc.win.requestFocusNode(noMenuRef.NodeID())
 	hc.Frame()
+	hc.win.sendKey(KeyEvent{Key: KeyMenu, Repeat: true})
 	hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	gotNoHandler := hc.win.dispatchKeyL5ContextMenu(hc.win.pipeline.tree, noMenuRef.NodeID(), KeyEvent{Key: KeyMenu})
 	gotNoHandlerRepeat := hc.win.dispatchKeyL5ContextMenu(hc.win.pipeline.tree, noMenuRef.NodeID(), KeyEvent{Key: KeyMenu, Repeat: true})
@@ -469,7 +527,12 @@ func TestKeyDispatchL4ZeroAllocAndSlowPathOverflow(t *testing.T) {
 	})
 	defer hc.Close()
 
-	// Unmatched ordinary key typing must allocate 0 bytes/op on L4.
+	// Unmatched ordinary key typing must scan all 5 bindings and still allocate 0 bytes/op on L4.
+	hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+	defer hc.win.input.leaveInputDispatch()
+	if hc.win.input.dispatchRevoked() {
+		t.Fatal("expected active non-revoked dispatch state before L4 alloc check")
+	}
 	allocs := testing.AllocsPerRun(50, func() {
 		if hc.win.dispatchKeyL4Bindings(KeyEvent{Key: "x"}) {
 			t.Fatal("unmatched key must not be handled")
@@ -478,12 +541,16 @@ func TestKeyDispatchL4ZeroAllocAndSlowPathOverflow(t *testing.T) {
 	if allocs != 0 {
 		t.Fatalf("L4 unmatched key allocs = %v, want 0", allocs)
 	}
+	hc.win.input.leaveInputDispatch()
 
-	// Hit 5 bindings (> stack cap 4) exercises heap growth slow path; first handled error stops and reports.
+	// Hit 5 bindings (> stack cap 4) exercises heap growth slow path; first handled error stops,
+	// reports ErrNoHandler, and clearing app.bindings inside a1 leaves KeyBindings empty without affecting snapshot.
 	hc.win.sendKey(KeyEvent{Key: "k", Modifiers: ModifierControl})
-	if !slices.Equal(log, []string{"a1-err"}) || len(hits) != 0 {
-		t.Fatalf("L4 handled error should stop dispatch: log=%v hits=%v", log, hits)
+	if !slices.Equal(log, []string{"a1-err"}) || len(hits) != 0 || len(app.KeyBindings()) != 0 {
+		t.Fatalf("L4 handled error should stop dispatch and clear bindings: log=%v hits=%v bindings=%d", log, hits, len(app.KeyBindings()))
 	}
+	// Re-enter dispatch scope only to satisfy the outer defer cleanly.
+	hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	var sawCustom bool
 	for _, err := range hc.win.errLedger.entries {
 		var nh ErrNoHandler
@@ -651,5 +718,147 @@ func TestActionDispatchPrecedenceAppMetaGuardAndModalScope(t *testing.T) {
 	}
 	if handled, err := hc.win.dispatchIndirectInScope(insideNode.id, same, nil); handled || !errors.As(err, new(ErrNoHandler)) {
 		t.Fatalf("closed dispatchIndirectInScope = (%v, %v), want ErrNoHandler", handled, err)
+	}
+}
+
+func TestD033ModalEdgeCasesAndKeyDispatchExtra(t *testing.T) {
+	t.Parallel()
+
+	// 1. D033 modal boundary cases:
+	//    - sibling .On inside modal must NOT authorize penetrating to outer/App.On;
+	//    - disabled/hidden .Action inside modal is pruned and blocked;
+	//    - same-name distinct *actionMeta .Action inside modal is blocked;
+	//    - live .Action inside modal penetrates to App.On when no outer handler exists;
+	//    - live .Action inside modal with NO handler anywhere returns (false, ErrNoHandler).
+	app := NewApp()
+	defer app.closeApp()
+	sibOnAct := NewAction("m.sibOn", Read)
+	disabledAct := NewAction("m.disabled", Read)
+	hiddenAct := NewAction("m.hidden", Read)
+	mismatchAct1 := NewAction("m.mismatch", Read)
+	mismatchAct2 := NewAction("m.mismatch", Mutate)
+	appPenAct := NewAction("m.appPen", Interact)
+	unhandledAct := NewAction("m.unhandled", Read)
+
+	var trace []string
+	app.On(sibOnAct.Handle(func(*Cx) error { trace = append(trace, "app-sib"); return nil }))
+	app.On(appPenAct.Handle(func(*Cx) error { trace = append(trace, "app-pen"); return nil }))
+
+	modalRef, fromRef := NewRef(), NewRef()
+	root := Div(
+		Div(
+			Div(
+				Div().Ref(fromRef).Style(NewStyle().Width(20).Height(20).Build()),
+				Div().On(sibOnAct.Handle(func(*Cx) error { trace = append(trace, "sib-on"); return nil })),
+				Div().Disabled(true).Action(disabledAct),
+				Div().Style(NewStyle().Hidden(true).Build()).Action(hiddenAct),
+				Div().Action(mismatchAct1),
+				Div().Action(appPenAct),
+				Div().Action(unhandledAct),
+			).Ref(modalRef).Style(NewStyle().Width(80).Height(80).Build()),
+		).On(disabledAct.Handle(func(*Cx) error { trace = append(trace, "outer-disabled"); return nil })).
+			On(hiddenAct.Handle(func(*Cx) error { trace = append(trace, "outer-hidden"); return nil })).
+			On(mismatchAct2.Handle(func(*Cx) error { trace = append(trace, "outer-mismatch"); return nil })),
+	).Style(NewStyle().Width(100).Height(100).Build())
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: root, Width: 100, Height: 100})
+	defer hc.Close()
+	modal := hc.win.pipeline.tree.arena.resolve(modalRef.NodeID())
+	fromID := fromRef.NodeID()
+
+	for _, tc := range []struct {
+		name string
+		call ActionCall
+	}{
+		{"sibling_On_blocked", sibOnAct},
+		{"disabled_Action_pruned", disabledAct},
+		{"hidden_Action_pruned", hiddenAct},
+		{"distinct_meta_Action_blocked", mismatchAct2},
+	} {
+		trace = nil
+		if handled, err := hc.win.dispatchIndirectInScope(fromID, tc.call, modal); handled || !errors.Is(err, errModalBlockedAction) || len(trace) != 0 {
+			t.Fatalf("%s: got (%v, %v, trace=%v), want (false, errModalBlockedAction, [])", tc.name, handled, err, trace)
+		}
+	}
+	trace = nil
+	if handled, err := hc.win.dispatchIndirectInScope(fromID, appPenAct, modal); !handled || err != nil || !slices.Equal(trace, []string{"app-pen"}) {
+		t.Fatalf("modal penetrate to App.On: got (%v, %v, %v)", handled, err, trace)
+	}
+	if handled, err := hc.win.dispatchIndirectInScope(fromID, unhandledAct, modal); handled || !errors.As(err, new(ErrNoHandler)) {
+		t.Fatalf("modal live Action with no handler: got (%v, %v), want (false, ErrNoHandler)", handled, err)
+	}
+
+	// 2. L4 hits focused node .On, unfocused transparent-root .On, and node .On beats transparent OnAction.
+	appL4 := NewApp()
+	defer appL4.closeApp()
+	focAct := NewAction("l4.focus", Interact)
+	rootAct := NewAction("l4.root", Interact)
+	_ = appL4.BindKeys(Key("ctrl-f", focAct), Key("ctrl-r", rootAct))
+	var l4Trace []string
+	fRef := NewRef()
+	hcL4 := newHeadlessCore(corebridge.HeadlessConfig{
+		App: appL4,
+		Root: Func(func(*Cx) Element {
+			return OnAction(rootAct.Handle(func(*Cx) error { l4Trace = append(l4Trace, "root-wrap"); return nil }),
+				Div(
+					OnAction(focAct.Handle(func(*Cx) error { l4Trace = append(l4Trace, "focus-wrap"); return nil }),
+						Div().Ref(fRef).Focusable(true).
+							On(focAct.Handle(func(*Cx) error { l4Trace = append(l4Trace, "focus-node"); return nil })).
+							Style(NewStyle().Width(40).Height(30).Build()),
+					),
+				).On(rootAct.Handle(func(*Cx) error { l4Trace = append(l4Trace, "root-node"); return nil })).
+					Style(NewStyle().Width(80).Height(60).Build()),
+			)
+		}),
+		Width:  80,
+		Height: 60,
+	})
+	defer hcL4.Close()
+	hcL4.win.sendKey(KeyEvent{Key: "r", Modifiers: ModifierControl})
+	if !slices.Equal(l4Trace, []string{"root-node"}) {
+		t.Fatalf("unfocused L4 transparent root .On beats OnAction: %v", l4Trace)
+	}
+	l4Trace = nil
+	hcL4.win.requestFocusNode(fRef.NodeID())
+	hcL4.Frame()
+	hcL4.win.sendKey(KeyEvent{Key: "f", Modifiers: ModifierControl})
+	if !slices.Equal(l4Trace, []string{"focus-node"}) {
+		t.Fatalf("focused L4 node .On beats OnAction: %v", l4Trace)
+	}
+
+	// 3. Reentrant sendKey inside OnKeyDown followed by panic wakes pending work and preserves eventCxDepth == 0.
+	wakes := 0
+	var hcP *headlessCore
+	hcP = newHeadlessCore(corebridge.HeadlessConfig{
+		Root: Div().Style(NewStyle().Width(60).Height(40).Build()).
+			OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+				if ev.Key == "p" {
+					hcP.win.sendKey(KeyEvent{Key: "q"})
+					panic("key-boom")
+				}
+				return true
+			}),
+		ManualClock: true,
+	})
+	defer hcP.Close()
+	hcP.win.onNeedsFrame = func() { wakes++ }
+	wakes = 0
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		hcP.win.sendKey(KeyEvent{Key: "p"})
+	}()
+	if !panicked || wakes == 0 || !hcP.win.input.hasPendingInputs() || hcP.win.input.eventCxDepth != 0 {
+		t.Fatalf("panic after reentrant sendKey: panicked=%v wakes=%d pending=%v depth=%d",
+			panicked, wakes, hcP.win.input.hasPendingInputs(), hcP.win.input.eventCxDepth)
+	}
+	// Manual clock must remain at Unix epoch across SendKey + Settle.
+	hcP.Settle()
+	if got := hcP.win.pipeline.now; !got.Equal(time.Unix(0, 0).UTC()) {
+		t.Fatalf("SendKey+Settle advanced manual clock to %v", got)
 	}
 }

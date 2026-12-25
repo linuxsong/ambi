@@ -105,4 +105,28 @@ func TestHeadlessKeyAndFocusOrder(t *testing.T) {
 	if got := h.Counters(); got.Renders != cClean.Renders+1 || got.Paints != cClean.Paints+1 {
 		t.Fatalf("clean Press counters: %+v -> %+v, want Renders+1/Paints+1", cClean, got)
 	}
+
+	// Calling Press inside a non-settleable context (OnKeyDown callback) panics.
+	var hPanic *dev.Headless
+	hPanic = dev.NewHeadless(
+		core.Div().Focusable(true).Style(core.NewStyle().Width(40).Height(30).Build()).
+			OnKeyDown(func(_ *core.Cx, ev core.KeyEvent) bool {
+				if ev.Key == "a" {
+					hPanic.Press("b")
+				}
+				return ev.Key == "a"
+			}),
+		dev.WithSize(80, 60),
+	)
+	t.Cleanup(hPanic.Close)
+	hPanic.Press(core.KeyTab)
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil || toErrString(r) != "core: Window.Settle is forbidden during non-settleable context" {
+				t.Fatalf("Press from non-settleable OnKeyDown context panic = %#v", r)
+			}
+		}()
+		hPanic.SendKey(core.KeyEvent{Key: "a"})
+	}()
 }

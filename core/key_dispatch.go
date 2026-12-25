@@ -362,9 +362,6 @@ func modalHasActionBinding(modal *RenderNode, meta *actionMeta) bool {
 	if !nodeEligibleForKeyOrAction(modal) || meta == nil {
 		return false
 	}
-	if _, ok := matchNodeActionHandler(modal, meta); ok {
-		return true
-	}
 	if modal.cold != nil && modal.cold.interact != nil && actionCallMeta(modal.cold.interact.actionCall) == meta {
 		return true
 	}

@@ -170,10 +170,10 @@ func (a *App) resolveAction(name string, skip actionSkip) *actionMeta {
 }
 
 func (a *App) lookupAction(name string) *actionMeta {
-	if a == nil {
+	if a == nil || a.actions == nil {
 		return nil
 	}
-	return a.resolveAction(name, actionSkip{})
+	return a.actions.active[name]
 }
 
 func (a *App) unchangedSourceAction(skip actionSkip, meta *actionMeta) bool {
@@ -345,9 +345,8 @@ func (a *App) syncWindowActions(win *Window, mounted map[string]*actionMeta) []e
 			next[name] = prev
 			continue
 		}
-		if err := a.checkScopedAction(meta, actionSkip{win: win}, nil); err != nil {
-			errs = append(errs, err)
-			continue
+		if other := a.resolveAction(name, actionSkip{win: win}); other != nil && other != meta {
+			errs = append(errs, fmt.Errorf("core: conflicting definitions for action %q", name))
 		}
 		r := a.ensureActions()
 		r.nextSeq++

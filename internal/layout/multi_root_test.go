@@ -172,22 +172,41 @@ func TestNodeErrIsolationSelfHealAndOverwrite(t *testing.T) {
 
 	t.Run("NewNode bad then same SetStyle keeps error", func(t *testing.T) {
 		tree := NewTree()
+		avail, opts := definiteAvailable(100, 100), Options{RoundingScale: 1}
 		bad := DefaultStyle()
 		bad.Padding.Left = Length(-3)
 		id := tree.NewNode(bad)
 		tree.SetStyle(id, bad)
-		err := tree.Compute(id, definiteAvailable(100, 100), Options{RoundingScale: 1})
+		err := tree.Compute(id, avail, opts)
 		if err == nil || !strings.Contains(err.Error(), "Padding.Left") {
 			t.Fatalf("repeated SetStyle(bad) cleared error: %v", err)
 		}
 		// Same-value SetToolbarItem must also keep an invalid .style error.
 		tree.SetToolbarItem(id, ToolbarItemFixed, 0)
-		err = tree.Compute(id, definiteAvailable(100, 100), Options{RoundingScale: 1})
+		err = tree.Compute(id, avail, opts)
 		if err == nil || !strings.Contains(err.Error(), "Padding.Left") {
 			t.Fatalf("same-value SetToolbarItem cleared invalid style error: %v", err)
 		}
 		tree.SetStyle(id, DefaultStyle())
-		mustCompute(t, tree, id, definiteAvailable(100, 100), Options{RoundingScale: 1})
+		mustCompute(t, tree, id, avail, opts)
+
+		// NewNode(bad1) -> SetStyle(bad2) -> SetStyle(bad1) must report bad1 again.
+		bad2 := DefaultStyle()
+		bad2.Size.Width = Length(-5)
+		idSeq := tree.NewNode(bad)
+		tree.SetStyle(idSeq, bad2)
+		tree.SetStyle(idSeq, bad)
+		err = tree.Compute(idSeq, avail, opts)
+		if err == nil || !strings.Contains(err.Error(), "Padding.Left") {
+			t.Fatalf("NewNode(bad1)->SetStyle(bad2)->SetStyle(bad1) got %v, want Padding.Left", err)
+		}
+		// SetToolbarItemStyle follows the same early-return overwrite semantics.
+		tree.SetStyle(idSeq, bad2)
+		tree.SetToolbarItemStyle(idSeq, bad)
+		err = tree.Compute(idSeq, avail, opts)
+		if err == nil || !strings.Contains(err.Error(), "Padding.Left") {
+			t.Fatalf("NewNode(bad1)->SetStyle(bad2)->SetToolbarItemStyle(bad1) got %v, want Padding.Left", err)
+		}
 	})
 
 	t.Run("cross-slot linkage and priority", func(t *testing.T) {
@@ -215,6 +234,66 @@ func TestNodeErrIsolationSelfHealAndOverwrite(t *testing.T) {
 		tree.SetToolbarItem(id2, ToolbarItemFixed, 0)
 		mustCompute(t, tree, id2, avail, opts)
 
+		// NewNode(badToolbarKind + badPadding) repaired by SetToolbarItem must update
+		// .style to the remaining badPadding error (matching a fresh oracle).
+		badTBPad := DefaultStyle()
+		badTBPad.ToolbarItemKind = ToolbarItemKind(88)
+		badTBPad.Padding.Top = Length(-4)
+		id2b := tree.NewNode(badTBPad)
+		tree.SetToolbarItem(id2b, ToolbarItemFixed, 0)
+		oracleStyle := badTBPad
+		oracleStyle.ToolbarItemKind = ToolbarItemFixed
+		oracle := NewTree()
+		oracleID := oracle.NewNode(oracleStyle)
+		err = tree.Compute(id2b, avail, opts)
+		oracleErr := oracle.Compute(oracleID, avail, opts)
+		if err == nil || oracleErr == nil || !strings.Contains(err.Error(), "Padding.Top") ||
+			!strings.Contains(oracleErr.Error(), "Padding.Top") {
+			t.Fatalf("expected Padding.Top after fixing ToolbarItemKind, got %v (oracle %v)", err, oracleErr)
+		}
+		// Returning to badTBPad via early-return SetStyle clears styleFromSet so
+		// SetToolbarItem refreshes .style back to Padding.Top again.
+		id2c := tree.NewNode(badTBPad)
+		badOther := DefaultStyle()
+		badOther.Size.Height = Length(-7)
+		tree.SetStyle(id2c, badOther)
+		tree.SetStyle(id2c, badTBPad)
+		err = tree.Compute(id2c, avail, opts)
+		if err == nil || !strings.Contains(err.Error(), "invalid ToolbarItemKind 88") {
+			t.Fatalf("expected badTBPad error restored on early return, got %v", err)
+		}
+		tree.SetToolbarItem(id2c, ToolbarItemFixed, 0)
+		err = tree.Compute(id2c, avail, opts)
+		if err == nil || !strings.Contains(err.Error(), "Padding.Top") {
+			t.Fatalf("expected style refreshed to Padding.Top after restore+toolbar fix, got %v", err)
+		}
+
+		// SetStyle(bad) on a valid node must NOT be swallowed by SetToolbarItem
+		// (neither same-value early return nor mutating write branch).
+		id4 := tree.NewNode(DefaultStyle())
+		badSet := DefaultStyle()
+		badSet.Gap.Height = Length(-2)
+		tree.SetStyle(id4, badSet)
+		tree.SetToolbarItem(id4, ToolbarItemFixed, 0)
+		if err := tree.Compute(id4, avail, opts); err == nil || !strings.Contains(err.Error(), "Gap.Height") {
+			t.Fatalf("same-value SetToolbarItem swallowed SetStyle error: %v", err)
+		}
+		tree.SetToolbarItem(id4, ToolbarItemCollapsible, 1)
+		if err := tree.Compute(id4, avail, opts); err == nil || !strings.Contains(err.Error(), "Gap.Height") {
+			t.Fatalf("mutating SetToolbarItem swallowed SetStyle error: %v", err)
+		}
+		tree.SetStyle(id4, DefaultStyle())
+		mustCompute(t, tree, id4, avail, opts)
+
+		// SetStyle(bad) after NewNode(badToolbarKind) sets styleFromSet=true, so
+		// fixing ToolbarItemKind keeps the newer SetStyle error.
+		id5 := tree.NewNode(badTB)
+		tree.SetStyle(id5, badSet)
+		tree.SetToolbarItem(id5, ToolbarItemFixed, 0)
+		if err := tree.Compute(id5, avail, opts); err == nil || !strings.Contains(err.Error(), "Gap.Height") {
+			t.Fatalf("SetToolbarItem overwrote newer SetStyle error: %v", err)
+		}
+
 		// Multiple slots on same node report style > toolbar > children.
 		badBoth := DefaultStyle()
 		badBoth.Padding.Right = Length(-1)
@@ -235,12 +314,6 @@ func TestNodeErrIsolationSelfHealAndOverwrite(t *testing.T) {
 		}
 		tree.SetChildren(id3)
 		mustCompute(t, tree, id3, avail, opts)
-
-		// Same-value SetToolbarItem clears a stale .style error when n.style is now valid.
-		id4 := tree.NewNode(DefaultStyle())
-		tree.setNodeErr(id4, nodeErrStyle, errDummy{})
-		tree.SetToolbarItem(id4, ToolbarItemFixed, 0)
-		mustCompute(t, tree, id4, avail, opts)
 	})
 
 	t.Run("same-slot overwrite matches fresh oracle", func(t *testing.T) {
@@ -321,12 +394,8 @@ func TestNodeErrIsolationSelfHealAndOverwrite(t *testing.T) {
 	})
 }
 
-type errDummy struct{}
-
-func (errDummy) Error() string { return "dummy style error" }
-
 func TestComputePanicCrossRootIsolation(t *testing.T) {
-	t.Run("reuse revalidate panic drops root state and preserves other root", func(t *testing.T) {
+	t.Run("reuse revalidate panic drops root state, clears subtree cache, and preserves other root", func(t *testing.T) {
 		panicR1 := false
 		var m1, m2 int
 		w2 := float32(50)
@@ -348,9 +417,16 @@ func TestComputePanicCrossRootIsolation(t *testing.T) {
 		for range 4 {
 			cur = tree.NewNode(DefaultStyle(), cur)
 		}
+		// Sibling branch c -> x sits shallower than deep so revalidate hits deep first
+		// and panics before c's stale 20x20 cache is processed.
+		xStyle := DefaultStyle()
+		xStyle.Size = lengthSize(20, 20)
+		x := tree.NewLeaf(xStyle, nil)
+		c := tree.NewNode(DefaultStyle(), x)
+
 		r1Style := DefaultStyle()
 		r1Style.AlignItems = AlignItemsStart
-		r1 := tree.NewNode(r1Style, cur)
+		r1 := tree.NewNode(r1Style, c, cur)
 
 		leaf2 := tree.NewLeaf(DefaultStyle(), l2)
 		r2 := tree.NewNode(r1Style, leaf2)
@@ -359,7 +435,9 @@ func TestComputePanicCrossRootIsolation(t *testing.T) {
 		mustCompute(t, tree, r1, avail, opts)
 		mustCompute(t, tree, r2, avail, opts)
 
-		// Both r1 and r2 have pending work; r1 panics mid-revalidate.
+		// Mutate x to 80x20 and mark both deep and leaf2 dirty; r1 panics mid-revalidate.
+		xStyle.Size = lengthSize(80, 20)
+		tree.SetStyle(x, xStyle)
 		w2 = 75
 		tree.MarkDirty(leaf2)
 		tree.MarkDirty(deep)
@@ -382,10 +460,16 @@ func TestComputePanicCrossRootIsolation(t *testing.T) {
 				t.Fatalf("byDepth[%d] leaked after panic: %v", d, b)
 			}
 		}
+		if tree.nodes[c].cache.nonEmpty {
+			t.Fatal("panicked r1 must invalidate stale cache on sibling branch c")
+		}
 
-		// r2 must compute cleanly with its preserved pending mutation.
+		// Move c into r2: r2 must recompute c to 80x20 (not reuse stale 20x20 cache)
+		// and also preserve leaf2's pending mutation.
+		tree.SetChildren(r2, leaf2, c)
 		mustCompute(t, tree, r2, avail, opts)
 		expectSize(t, tree, leaf2, 75, 20)
+		expectSize(t, tree, c, 80, 20)
 
 		// Subsequent Compute(r1) must recompute cleanly (not reuse broken state).
 		m1Before := m1
@@ -413,10 +497,13 @@ func TestComputePanicCrossRootIsolation(t *testing.T) {
 		r1 := tree.NewNode(s, l)
 		avail, opts := definiteAvailable(200, 100), Options{RoundingScale: 1}
 		mustCompute(t, tree, r1, avail, opts)
-		// Clear r1's cached layout without marking pending, so canReuse is true
-		// and panic happens inside computeRootLayout (not revalidate).
-		tree.clearCache(r1)
-		tree.clearCache(l)
+
+		// Mutate only r1's padding via public API: canReuse stays true, revalidate
+		// clears r1 without calling Measure, and computeRootLayout misses l's cache
+		// due to the narrower available width, triggering the panic there.
+		padded := s
+		padded.Padding = edges(Length(10))
+		tree.SetStyle(r1, padded)
 		panicNow = true
 		var recovered any
 		func() {
@@ -522,13 +609,18 @@ func TestChangedSinceMultiRootAndTransitions(t *testing.T) {
 		r2 := tree.NewNode(DefaultStyle())
 		avail := definiteAvailable(100, 100)
 
+		// Warm r1 at scale=1 so child.final is already 12x8, then compute r1 at
+		// scale=0 and warm r2 at scale=1 so the reparent Compute hits all=false
+		// with bit-identical final geometry and oldScale <= 0.
+		mustCompute(t, tree, r1, avail, Options{RoundingScale: 1})
 		mustCompute(t, tree, r1, avail, Options{RoundingScale: 0})
 		genR1 := tree.Generation()
 		if _, ok := tree.UnroundedOrigin(child); ok {
 			t.Fatal("unrounded child must not report UnroundedOrigin")
 		}
+		mustCompute(t, tree, r2, avail, Options{RoundingScale: 1})
 
-		// Move child from unrounded r1 to rounded r2.
+		// Move child from unrounded r1 to already-cached rounded r2.
 		tree.SetChildren(r2, child)
 		mustCompute(t, tree, r2, avail, Options{RoundingScale: 1})
 		genR2 := tree.Generation()
@@ -656,6 +748,12 @@ func TestComputeChildSubtreeBackwardCompat(t *testing.T) {
 	}
 	if tree.ChangedSince(sub, tree.Generation()) {
 		t.Fatal("ChangedSince(sub, current gen) should be false for rounded partial Compute")
+	}
+	if !tree.ChangedSince(p, genBefore) {
+		t.Fatal("ChangedSince(p, genBefore) should be true after partial Compute(sub)")
+	}
+	if got, ok := tree.UnroundedOrigin(sub); !ok || got.X != 10 || got.Y != 20 {
+		t.Fatalf("UnroundedOrigin(sub) = (%+v, %v), want ((10, 20), true)", got, ok)
 	}
 	if tree.rootStateIndex(p) >= 0 {
 		t.Fatal("parent root p must be evicted after partial Compute(sub)")

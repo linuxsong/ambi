@@ -309,18 +309,11 @@ type rootCacheState struct {
 	scale     float32
 }
 
-type nodeErrSlot uint8
-
-const (
-	nodeErrStyle nodeErrSlot = iota
-	nodeErrToolbar
-	nodeErrChildren
-)
-
 type nodeErrSet struct {
-	style    error
-	toolbar  error
-	children error
+	style        error
+	styleFromSet bool
+	toolbar      error
+	children     error
 }
 
 func (e nodeErrSet) first() error {
@@ -466,7 +459,7 @@ func (t *Tree) NewNode(style Style, children ...NodeID) NodeID {
 	}
 	t.live++
 	if err := style.validate(); err != nil {
-		t.setNodeErr(id, nodeErrStyle, fmt.Errorf("layout: node %d: %w", id, err))
+		t.setNodeErrStyle(id, fmt.Errorf("layout: node %d: %w", id, err), false)
 	}
 	t.setChildren(id, children, false)
 	return id
@@ -488,7 +481,7 @@ func (t *Tree) setStyle(id NodeID, style Style, clearToolbar bool) {
 		return
 	}
 	if err := style.validate(); err != nil {
-		t.setNodeErr(id, nodeErrStyle, fmt.Errorf("layout: node %d: %w", id, err))
+		t.setNodeErrStyle(id, fmt.Errorf("layout: node %d: %w", id, err), true)
 		return
 	}
 	t.clearNodeErr(id, true, clearToolbar, false)
@@ -518,16 +511,17 @@ func (t *Tree) SetToolbarItem(id NodeID, kind ToolbarItemKind, priority int32) {
 		return
 	}
 	if !kind.valid() {
-		t.setNodeErr(id, nodeErrToolbar, fmt.Errorf("layout: node %d: invalid ToolbarItemKind %d", id, kind))
+		t.setNodeErrToolbar(id, fmt.Errorf("layout: node %d: invalid ToolbarItemKind %d", id, kind))
 		return
 	}
 	if n.style.ToolbarItemKind == kind && n.style.ToolbarPriority == priority {
-		t.clearToolbarAndValidStyle(id, n)
+		t.clearNodeErr(id, false, true, false)
 		return
 	}
+	wasInvalidKind := !n.style.ToolbarItemKind.valid()
 	n.style.ToolbarItemKind = kind
 	n.style.ToolbarPriority = priority
-	t.clearToolbarAndValidStyle(id, n)
+	t.refreshStyleErrAfterToolbarFix(id, n, wasInvalidKind)
 	t.clearCache(id)
 	if n.hasParent {
 		t.markPending(n.parent)
@@ -556,22 +550,22 @@ func (t *Tree) setChildren(id NodeID, children []NodeID, reparent bool) {
 	t.childSeq++
 	for _, c := range children {
 		if !t.valid(c) {
-			t.setNodeErr(id, nodeErrChildren, fmt.Errorf("layout: node %d: child %d does not exist", id, c))
+			t.setNodeErrChildren(id, fmt.Errorf("layout: node %d: child %d does not exist", id, c))
 			return
 		}
 		cn := &t.nodes[c]
 		if cn.childMark == t.childSeq {
-			t.setNodeErr(id, nodeErrChildren, fmt.Errorf("layout: node %d: duplicate child %d", id, c))
+			t.setNodeErrChildren(id, fmt.Errorf("layout: node %d: duplicate child %d", id, c))
 			return
 		}
 		cn.childMark = t.childSeq
 		if !reparent && cn.hasParent {
-			t.setNodeErr(id, nodeErrChildren, fmt.Errorf("layout: node %d: child %d already has a parent", id, c))
+			t.setNodeErrChildren(id, fmt.Errorf("layout: node %d: child %d already has a parent", id, c))
 			return
 		}
 		for p := id; ; p = t.nodes[p].parent {
 			if p == c {
-				t.setNodeErr(id, nodeErrChildren, fmt.Errorf("layout: node %d: child %d would create a cycle", id, c))
+				t.setNodeErrChildren(id, fmt.Errorf("layout: node %d: child %d would create a cycle", id, c))
 				return
 			}
 			if !t.nodes[p].hasParent {
@@ -743,19 +737,31 @@ func (t *Tree) setErr(err error) {
 	}
 }
 
-func (t *Tree) setNodeErr(id NodeID, slot nodeErrSlot, err error) {
+func (t *Tree) setNodeErrStyle(id NodeID, err error, fromSet bool) {
 	if t.nodeErrs == nil {
 		t.nodeErrs = make(map[NodeID]nodeErrSet)
 	}
 	e := t.nodeErrs[id]
-	switch slot {
-	case nodeErrStyle:
-		e.style = err
-	case nodeErrToolbar:
-		e.toolbar = err
-	case nodeErrChildren:
-		e.children = err
+	e.style = err
+	e.styleFromSet = fromSet
+	t.nodeErrs[id] = e
+}
+
+func (t *Tree) setNodeErrToolbar(id NodeID, err error) {
+	if t.nodeErrs == nil {
+		t.nodeErrs = make(map[NodeID]nodeErrSet)
 	}
+	e := t.nodeErrs[id]
+	e.toolbar = err
+	t.nodeErrs[id] = e
+}
+
+func (t *Tree) setNodeErrChildren(id NodeID, err error) {
+	if t.nodeErrs == nil {
+		t.nodeErrs = make(map[NodeID]nodeErrSet)
+	}
+	e := t.nodeErrs[id]
+	e.children = err
 	t.nodeErrs[id] = e
 }
 
@@ -769,6 +775,7 @@ func (t *Tree) clearNodeErr(id NodeID, clearStyle, clearToolbar, clearChildren b
 	}
 	if clearStyle {
 		e.style = nil
+		e.styleFromSet = false
 	}
 	if clearToolbar {
 		e.toolbar = nil
@@ -791,13 +798,14 @@ func (t *Tree) clearStyleErrIfValid(id NodeID, style Style, clearToolbar bool) {
 	if !ok || (e.style == nil && (!clearToolbar || e.toolbar == nil)) {
 		return
 	}
-	if style.validate() != nil {
+	if err := style.validate(); err != nil {
+		t.setNodeErrStyle(id, fmt.Errorf("layout: node %d: %w", id, err), false)
 		return
 	}
 	t.clearNodeErr(id, true, clearToolbar, false)
 }
 
-func (t *Tree) clearToolbarAndValidStyle(id NodeID, n *node) {
+func (t *Tree) refreshStyleErrAfterToolbarFix(id NodeID, n *node, wasInvalidKind bool) {
 	if len(t.nodeErrs) == 0 {
 		return
 	}
@@ -805,8 +813,20 @@ func (t *Tree) clearToolbarAndValidStyle(id NodeID, n *node) {
 	if !ok {
 		return
 	}
-	clearStyle := e.style != nil && n.style.validate() == nil
-	t.clearNodeErr(id, clearStyle, true, false)
+	if wasInvalidKind && e.style != nil && !e.styleFromSet {
+		if err := n.style.validate(); err != nil {
+			e.style = fmt.Errorf("layout: node %d: %w", id, err)
+		} else {
+			e.style = nil
+			e.styleFromSet = false
+		}
+	}
+	e.toolbar = nil
+	if e.empty() {
+		delete(t.nodeErrs, id)
+		return
+	}
+	t.nodeErrs[id] = e
 }
 
 func (t *Tree) topRoot(id NodeID) NodeID {
@@ -1047,8 +1067,11 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 			}
 			t.byDepth[d] = t.byDepth[d][:0]
 		}
-		if wasRoundAll && t.valid(root) {
-			t.markSubtreeLayoutChanged(root)
+		if t.valid(root) {
+			t.invalidateSubtree(root)
+			if wasRoundAll {
+				t.markSubtreeLayoutChanged(root)
+			}
 		}
 	}()
 

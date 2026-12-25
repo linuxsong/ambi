@@ -275,15 +275,7 @@ func (w *window) notifyAXPublicationChanged() {
 		return
 	}
 	notifier.AccessibilityPublicationChanged()
-	if !w.live() || w.inFrame || w.app == nil || w.app.pasteboardReads != 0 ||
-		!isMainThread() || !w.frameRequested || (w.panel != nil && w.hidden) {
-		return
-	}
-	w.deliverFrame(platform.FrameInfo{})
-	if !w.closed && !w.frameRequested {
-		w.pauseFrames()
-		w.cancelFrameTimer()
-	}
+	w.tryDeliverSyncFrame(platform.FrameInfo{}, true)
 }
 
 func (w *window) beginAXQuery() bool {

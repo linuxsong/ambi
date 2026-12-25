@@ -32,6 +32,22 @@ func (w *window) isFullScreenTransition() bool {
 	return w.phase.isFullScreenTransition()
 }
 
+func (w *window) isInitializingGeometry() bool {
+	return w.firstShow.isActive()
+}
+
+func (w *window) isApplyingZoom() bool {
+	return w.applyingTarget.valid
+}
+
+func (w *window) isGeomIdle() bool {
+	return w.phase == phaseIdle && !w.isInitializingGeometry() && !w.isApplyingZoom()
+}
+
+func (w *window) canEmitMovedCallback() bool {
+	return !w.isFullScreenTransition() && !w.isApplyingZoom() && !w.isInitializingGeometry()
+}
+
 func (w *window) isHidePending() bool {
 	return w.pendingAction == pendingHide
 }
@@ -101,7 +117,7 @@ func (w *window) currentState() platform.WindowState {
 }
 
 func (w *window) captureNormalSize() {
-	if w.closed || w.panel != nil || w.phase != phaseIdle || w.restoreFrame.valid || sendBool(w.nsWindow, "isMiniaturized") {
+	if w.closed || w.panel != nil || !w.isGeomIdle() || w.restoreFrame.valid || sendBool(w.nsWindow, "isMiniaturized") {
 		return
 	}
 	width, height, _ := w.measure()
@@ -151,7 +167,7 @@ func (w *window) syncAfterControlledGeometry(reportResize bool) {
 	if !w.ready {
 		return
 	}
-	if w.panel == nil && w.phase == phaseIdle && !w.restoreFrame.valid && !sendBool(w.nsWindow, "isMiniaturized") && width > 0 && height > 0 {
+	if w.panel == nil && w.isGeomIdle() && !w.restoreFrame.valid && !sendBool(w.nsWindow, "isMiniaturized") && width > 0 && height > 0 {
 		w.normalWidth, w.normalHeight = width, height
 	}
 	w.refreshPlacement()
@@ -185,7 +201,7 @@ func (w *window) notifyTitleBarAndResize(width, height, scale float64, reportRes
 // maximize/unmaximize transitions (SetMaximized, ToggleMaximize, initial
 // maximize before ready, overlay double-click, and delegated windowShouldZoom).
 func (w *window) applyDirectionalMaximized(wantMax bool, overrideRestore optionalRect) {
-	if w.closed || w.panel != nil || !w.canMaximize() {
+	if w.closed || w.panel != nil || !w.canMaximize() || w.isApplyingZoom() {
 		return
 	}
 	curFrame := msgRect(w.nsWindow, sel("frame"))
@@ -205,31 +221,30 @@ func (w *window) applyDirectionalMaximized(wantMax bool, overrideRestore optiona
 		w.refreshPlacement()
 	}
 
-	prevPhase := w.phase
-	w.phase = phaseApplyingZoom
-	w.applyingTarget = optionalRect{rect: targetFrame, valid: true}
+	// Clear applyingTarget before updating restoreFrame or notifying observers so
+	// syncAfterControlledGeometry observes the post-zoom idle state.
+	func() {
+		w.applyingTarget = optionalRect{rect: targetFrame, valid: true}
+		defer func() { w.applyingTarget = optionalRect{} }()
 
-	switch mode {
-	case zoomModeNative:
-		withPool(func() { send(w.nsWindow, "zoom:", objc.ID(0)) })
-		if !w.closed {
-			after := msgRect(w.nsWindow, sel("frame"))
-			if (wantMax && !macSizesApproxEqual(after.Size, targetFrame.Size)) ||
-				(!wantMax && !macRectsApproxEqual(after, targetFrame)) {
-				msgSetFrame(w.nsWindow, sel("setFrame:display:"), targetFrame, !w.hidden)
+		switch mode {
+		case zoomModeNative:
+			withPool(func() { send(w.nsWindow, "zoom:", objc.ID(0)) })
+			if !w.closed {
+				after := msgRect(w.nsWindow, sel("frame"))
+				if (wantMax && !macSizesApproxEqual(after.Size, targetFrame.Size)) ||
+					(!wantMax && !macRectsApproxEqual(after, targetFrame)) {
+					msgSetFrame(w.nsWindow, sel("setFrame:display:"), targetFrame, !w.hidden)
+				}
 			}
+		case zoomModeDirectFrame:
+			msgSetFrame(w.nsWindow, sel("setFrame:display:"), targetFrame, !w.hidden)
+		case zoomModeInPlace:
+			// Establish or clear maximized semantics without altering the frame.
+		case zoomModeNone:
+			// Filtered before entering this closure.
 		}
-	case zoomModeDirectFrame:
-		msgSetFrame(w.nsWindow, sel("setFrame:display:"), targetFrame, !w.hidden)
-	case zoomModeInPlace:
-		// Establish or clear maximized semantics without altering the frame.
-	}
-
-	w.applyingTarget = optionalRect{}
-	if prevPhase == phaseApplyingZoom {
-		prevPhase = phaseIdle
-	}
-	w.phase = prevPhase
+	}()
 	if !w.closed {
 		w.restoreFrame = nextRestore
 		w.syncAfterControlledGeometry(true)
@@ -240,7 +255,7 @@ func (w *window) applyDirectionalMaximized(wantMax bool, overrideRestore optiona
 // content pixels, clamped to [Min, Max], keeping its visual top-left corner fixed.
 func (w *window) SetSize(width, height float32) {
 	assertMain("Window.SetSize")
-	if w.closed || w.panel != nil || w.phase != phaseIdle || w.currentState() != platform.WindowStateNormal {
+	if w.closed || w.panel != nil || !w.isGeomIdle() || w.currentState() != platform.WindowStateNormal {
 		return
 	}
 	if !isFinitePos32(width) || !isFinitePos32(height) {
@@ -289,6 +304,9 @@ func (w *window) SetMaximized(maximized bool) {
 	if !w.live() || w.panel != nil || w.hidden || w.modalBlocked || w.actsAsNativeSheet() || sendBool(w.nsWindow, "isMiniaturized") {
 		return
 	}
+	if w.isApplyingZoom() {
+		return
+	}
 	switch w.phase {
 	case phaseEnteringFullScreen, phaseExitingFullScreen, phaseRestoringAfterExit:
 		if maximized {
@@ -306,8 +324,6 @@ func (w *window) SetMaximized(maximized bool) {
 		w.pendingAction = pendingMaximize
 		withPool(func() { send(w.nsWindow, "toggleFullScreen:", objc.ID(0)) })
 		return
-	case phaseApplyingZoom:
-		return
 	}
 	w.pendingAction = pendingNone
 	w.applyDirectionalMaximized(maximized, optionalRect{})
@@ -318,12 +334,14 @@ func (w *window) SetFullScreen(fullScreen bool) {
 	assertMain("Window.SetFullScreen")
 	if !w.live() || w.panel != nil || w.hidden || (fullScreen && w.modalBlocked) || w.actsAsNativeSheet() || sendBool(w.nsWindow, "isMiniaturized") {
 		if w.live() && w.panel == nil && !w.hidden && !w.isFullScreenTransition() {
-			if w.phase == phaseIdle && w.pendingAction == pendingEnterFullScreen {
+			if w.isGeomIdle() && w.pendingAction == pendingEnterFullScreen {
 				w.pendingAction = pendingNone
 			}
-			w.reconcileNativeAttachment()
-			w.reconcileChildAttachments()
+			w.reconcileAttachmentTree()
 		}
+		return
+	}
+	if w.isApplyingZoom() {
 		return
 	}
 	switch w.phase {
@@ -344,8 +362,6 @@ func (w *window) SetFullScreen(fullScreen bool) {
 		w.pendingAction = pendingNone
 		withPool(func() { send(w.nsWindow, "toggleFullScreen:", objc.ID(0)) })
 		return
-	case phaseApplyingZoom:
-		return
 	}
 	if !fullScreen || !w.canFullScreen() {
 		w.pendingAction = pendingNone
@@ -357,7 +373,7 @@ func (w *window) SetFullScreen(fullScreen bool) {
 	w.beforeFullScreenFrame = optionalRect{rect: msgRect(w.nsWindow, sel("frame")), valid: true}
 	w.temporarilyRelaxMaxSize()
 	withPool(func() { send(w.nsWindow, "toggleFullScreen:", objc.ID(0)) })
-	if !w.closed && w.phase == phaseIdle && !w.inFullScreen() {
+	if !w.closed && w.isGeomIdle() && !w.inFullScreen() {
 		w.applySizeLimits()
 		w.beforeFullScreenFrame = optionalRect{}
 	}
@@ -762,7 +778,7 @@ func (w *window) handleScreenChanged() {
 		return
 	}
 	w.pendingResetPrediction = true
-	if w.isFullScreenTransition() || w.phase == phaseInitializing {
+	if w.isFullScreenTransition() || w.isInitializingGeometry() {
 		return
 	}
 	if w.phase != phaseFullScreen {
@@ -775,7 +791,7 @@ func (w *window) handleScreenChanged() {
 func (w *window) handleWindowMoved() {
 	w.refreshAXFrames()
 	w.invalidateWebIME()
-	if !w.live() || w.panel != nil || w.isFullScreenTransition() || w.phase == phaseApplyingZoom || w.phase == phaseInitializing {
+	if !w.live() || w.panel != nil || !w.canEmitMovedCallback() {
 		return
 	}
 	if sendBool(w.nsWindow, "isMiniaturized") {
@@ -862,21 +878,21 @@ func (w *window) normalFrameForPlacement() (nsRect, bool) {
 	if w.beforeFullScreenFrame.valid {
 		return w.beforeFullScreenFrame.rect, true
 	}
-	if w.phase == phaseIdle && !w.hidden && !sendBool(w.nsWindow, "isMiniaturized") {
+	if w.isGeomIdle() && !w.hidden && !sendBool(w.nsWindow, "isMiniaturized") {
 		return msgRect(w.nsWindow, sel("frame")), true
 	}
 	return nsRect{}, false
 }
 
 func (w *window) refreshPlacement() {
-	if w.hidden || w.phase == phaseInitializing || w.actsAsNativeSheet() {
+	if w.hidden || w.isInitializingGeometry() || w.actsAsNativeSheet() {
 		return
 	}
 	normFrame, ok := w.normalFrameForPlacement()
 	if !ok {
 		return
 	}
-	fromLiveNormal := w.phase == phaseIdle && !w.restoreFrame.valid && !w.beforeFullScreenFrame.valid &&
+	fromLiveNormal := w.isGeomIdle() && !w.restoreFrame.valid && !w.beforeFullScreenFrame.valid &&
 		!w.hidden && !sendBool(w.nsWindow, "isMiniaturized")
 	var winScreen objc.ID
 	if fromLiveNormal {
@@ -894,7 +910,7 @@ func (w *window) refreshPlacement() {
 }
 
 func (w *window) applyPendingAction() {
-	if !w.live() || w.panel != nil || w.hidden || w.phase != phaseIdle {
+	if !w.live() || w.panel != nil || w.hidden || !w.isGeomIdle() {
 		return
 	}
 	act := w.pendingAction
@@ -914,46 +930,37 @@ func (w *window) shouldZoom(newFrame nsRect) bool {
 	if w.modalBlocked || w.actsAsNativeSheet() {
 		return false
 	}
-	switch w.phase {
-	case phaseApplyingZoom:
-		if !w.applyingTarget.valid {
-			return false
-		}
+	if w.isApplyingZoom() {
 		curFrame := msgRect(w.nsWindow, sel("frame"))
 		wantMax := !w.restoreFrame.valid
 		return macCheckNativeZoomDirection(wantMax, curFrame, newFrame, w.applyingTarget.rect)
-	case phaseIdle:
-		if !w.live() || w.hidden || !w.canMaximize() || sendBool(w.nsWindow, "isMiniaturized") || w.inFullScreen() {
-			return false
-		}
-		wantMax := !w.restoreFrame.valid
-		w.app.Post(func() {
-			if w.live() && !w.hidden && w.phase == phaseIdle && (!w.restoreFrame.valid) == wantMax {
-				w.SetMaximized(wantMax)
-			}
-		})
-		return false
-	default:
+	}
+	if !w.isGeomIdle() {
 		return false
 	}
+	if !w.live() || w.hidden || !w.canMaximize() || sendBool(w.nsWindow, "isMiniaturized") || w.inFullScreen() {
+		return false
+	}
+	wantMax := !w.restoreFrame.valid
+	w.app.Post(func() {
+		if w.live() && !w.hidden && w.isGeomIdle() && (!w.restoreFrame.valid) == wantMax {
+			w.SetMaximized(wantMax)
+		}
+	})
+	return false
 }
 
 func (w *window) didMiniaturize() {
 	w.resetPointerState()
-	w.detachChildAttachmentsForHideOrTransition()
+	w.detachNativeAttachmentsForTransition()
 	w.syncOcclusion()
 	w.updateTitleBar()
 	w.reportStateIfChanged()
 }
 
 func (w *window) didDeminiaturize() {
-	w.reconcileNativeAttachment()
-	w.reconcileChildAttachments()
-	if !w.closed && !w.hidden && w.nsWindow != 0 {
-		if target := deepestAttachedSheet(send(w.nsWindow, "attachedSheet")); target != 0 {
-			send(target, "makeKeyAndOrderFront:", objc.ID(0))
-		}
-	}
+	w.reconcileAttachmentTree()
+	w.focusDeepestAttachedSheet()
 	w.wakeForOcclusion()
 	w.updateTitleBar()
 	w.queueDisplayOwnershipSync()
@@ -968,8 +975,6 @@ func (w *window) willUseFullScreenContentSize(proposed nsSize) nsSize {
 }
 
 func (w *window) willEnterFullScreen() {
-	w.detachChildAttachmentsForHideOrTransition()
-	w.detachChildWindowFromParent()
 	if !w.closed && w.panel == nil {
 		if !w.beforeFullScreenFrame.valid {
 			w.captureNormalSize()
@@ -979,14 +984,14 @@ func (w *window) willEnterFullScreen() {
 		w.temporarilyRelaxMaxSize()
 	}
 	w.phase = phaseEnteringFullScreen
+	w.detachNativeAttachmentsForTransition()
 	w.saveTitleBarMouseDown(0)
 	w.updateTitleBar()
 }
 
 func (w *window) willExitFullScreen() {
-	w.detachChildAttachmentsForHideOrTransition()
-	w.detachChildWindowFromParent()
 	w.phase = phaseExitingFullScreen
+	w.detachNativeAttachmentsForTransition()
 	w.saveTitleBarMouseDown(0)
 	w.updateTitleBar()
 }
@@ -1010,6 +1015,5 @@ func (w *window) finishFullScreenExitTail(attempts int) {
 	w.phase = phaseFullScreen
 	w.pendingAction = pendingNone
 	w.syncAfterControlledGeometry(true)
-	w.reconcileNativeAttachment()
-	w.reconcileChildAttachments()
+	w.reconcileAttachmentTree()
 }

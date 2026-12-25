@@ -17,13 +17,43 @@ type darwinGeometryPhase uint8
 
 const (
 	phaseIdle darwinGeometryPhase = iota
-	phaseInitializing
-	phaseApplyingZoom
 	phaseEnteringFullScreen
 	phaseFullScreen
 	phaseExitingFullScreen
 	phaseRestoringAfterExit
 )
+
+// darwinFirstShowScope tracks an in-flight first-show Activate sequence so
+// Hide or reentrant teardown can invalidate it independently of the
+// persistent full-screen geometry phase.
+type darwinFirstShowScope struct {
+	seq    uint64
+	active uint64
+}
+
+func (s *darwinFirstShowScope) begin() uint64 {
+	s.seq++
+	s.active = s.seq
+	return s.active
+}
+
+func (s *darwinFirstShowScope) end(token uint64) {
+	if token != 0 && s.active == token {
+		s.active = 0
+	}
+}
+
+func (s *darwinFirstShowScope) cancel() {
+	s.active = 0
+}
+
+func (s *darwinFirstShowScope) isActive() bool {
+	return s.active != 0
+}
+
+func (s *darwinFirstShowScope) matches(token uint64) bool {
+	return token != 0 && s.active == token
+}
 
 type pendingWindowAction uint8
 
@@ -199,7 +229,7 @@ func macPlanDirectionalMaximize(wantMax, nativeZoomed, hidden bool, curFrame, st
 }
 
 // macCheckNativeZoomDirection validates AppKit's proposed windowShouldZoom:toFrame:
-// rectangle against the directional target during applyingZoom.
+// rectangle against the directional target while a programmatic zoom is in flight.
 func macCheckNativeZoomDirection(wantMax bool, curFrame, proposedFrame, expectedTarget nsRect) bool {
 	if wantMax {
 		return macSizesApproxEqual(proposedFrame.Size, expectedTarget.Size) &&

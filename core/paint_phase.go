@@ -562,7 +562,6 @@ func (p *framePipeline) runFallbackInPaintTx(
 	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx); fbErr != nil {
 		return fbErr
 	}
-	hasOverlay := subtreeContainsOverlay(n)
 	ov := enclosingOverlay(n)
 	if ov != nil {
 		if styleErr := p.runOverlayStylePhaseScoped(ov, n, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, tx, false); styleErr != nil {
@@ -571,7 +570,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), n, appTheme, dir, false, seedMode, tx); styleErr != nil {
 		return styleErr
 	}
-	if hadOverlay || hasOverlay {
+	if hadOverlay || subtreeContainsOverlay(n) {
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
 		p.render.visualStale = true
 		committed = true

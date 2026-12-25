@@ -2885,10 +2885,10 @@ func TestOverlayR2Regressions(t *testing.T) {
 		}
 
 		// 2. Multi-overlay reverse dependency [O0(AnchorRef->O1), O1] both style-dirty:
-		// preflight sees dirtyStyleCount >= 2 && hasCrossLayerDep -> routes to slow path.
+		// O1 hides its anchor via :hover style while O0's style panics; preflight sees
+		// dirtyStyleCount >= 2 && hasCrossLayerDep -> routes to slow path where O0 deactivates cleanly without o0-fb.
 		o1Ref := NewRef()
 		b0 := NewState(false)
-		c1 := NewState(RGB(0x223344))
 		hcMulti := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
 			Root: Column(
 				Overlay(OverlaySpec{
@@ -2915,25 +2915,29 @@ func TestOverlayR2Regressions(t *testing.T) {
 				Overlay(OverlaySpec{
 					Position: &Point{X: 10, Y: 10},
 					Content: func(*Cx) Element {
-						return Div().Ref(o1Ref).Style(NewStyle().Width(60).Height(20).Build()).Paint(PaintBindings{
-							Background: NewComputed(func(rc ReadContext) Color { return c1.Get(rc) }),
-						})
+						return Div().Ref(o1Ref).Style(
+							NewStyle().Width(60).Height(20).Hover(NewStyle().Hidden(true).Build()).Build(),
+						)
 					},
 				}),
 			),
 		})
 		assertNoVerifyErr(t, hcMulti)
+		hcMulti.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 20, Y: 15}})
 		b0.Set(true)
-		c1.Set(RGB(0x778899))
 		hcMulti.Frame()
-		assertNoVerifyErr(t, hcMulti)
-		if _, err := hcMulti.Inspect("o0-fb"); err != nil {
-			t.Fatalf("expected O0 fallback after multi-overlay preflight slow path: %v", err)
+		if hcMulti.win.pipeline.lastVerifyErr != nil {
+			t.Fatalf("VerifyIncremental failed on multi-overlay preflight frame: %v", hcMulti.win.pipeline.lastVerifyErr)
+		}
+		if _, err := hcMulti.Inspect("o0-fb"); err == nil {
+			t.Fatal("O0 must deactivate silently instead of running fallback when O1 hides its anchor")
+		}
+		if len(hcMulti.win.pipeline.tree.overlays) != 1 {
+			t.Fatalf("expected only O1 active after hiding anchor for O0, got %d", len(hcMulti.win.pipeline.tree.overlays))
 		}
 
-		// 3. Fast-path style panic handoff with failing boundary B and sibling S holding GlobalKey/Ref.
+		// 3a. Fast-path style panic handoff with failing boundary B and sibling S holding GlobalKey.
 		sibGK := NewGlobalKey()
-		sibRef := NewRef()
 		oBoom := NewState(false)
 		var caughtDup error
 		hcHandoff := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
@@ -2943,7 +2947,7 @@ func TestOverlayR2Regressions(t *testing.T) {
 						Position: &Point{X: 10, Y: 10},
 						Content: func(*Cx) Element {
 							return Column(
-								Div().GlobalKey(sibGK).Ref(sibRef).Style(NewStyle().Width(20).Height(20).Build()),
+								Div().GlobalKey(sibGK).Style(NewStyle().Width(20).Height(20).Build()),
 								ErrorBoundary(
 									func(*Cx) Element {
 										return Div().Style(NewStyle().Width(30).Height(20).Build()).Paint(PaintBindings{
@@ -2975,6 +2979,99 @@ func TestOverlayR2Regressions(t *testing.T) {
 		assertNoVerifyErr(t, hcHandoff)
 		if !errors.Is(caughtDup, errDuplicateGlobalKey) {
 			t.Fatalf("expected sibling GlobalKey collision after fast-path handoff, got %v", caughtDup)
+		}
+
+		// 3b. Fast-path style panic handoff with failing boundary B and sibling S holding Ref.
+		sibRef := NewRef()
+		refBoom := NewState(false)
+		var caughtRefDup error
+		hcRefHandoff := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return Overlay(OverlaySpec{
+						Position: &Point{X: 10, Y: 10},
+						Content: func(*Cx) Element {
+							return Column(
+								Div().Ref(sibRef).Style(NewStyle().Width(20).Height(20).Build()),
+								ErrorBoundary(
+									func(*Cx) Element {
+										return Div().Style(NewStyle().Width(30).Height(20).Build()).Paint(PaintBindings{
+											Background: NewComputed(func(rc ReadContext) Color {
+												if refBoom.Get(rc) {
+													panic("fp-ref-handoff")
+												}
+												return RGB(0x112233)
+											}),
+										})
+									},
+									func(error, func()) Element {
+										return Div().Ref(sibRef).Style(NewStyle().Width(30).Height(20).Build())
+									},
+								),
+							)
+						},
+					})
+				},
+				func(err error, _ func()) Element {
+					caughtRefDup = err
+					return Text("ref-dup-after-handoff")
+				},
+			),
+		})
+		assertNoVerifyErr(t, hcRefHandoff)
+		refBoom.Set(true)
+		hcRefHandoff.Frame()
+		assertNoVerifyErr(t, hcRefHandoff)
+		if !errors.Is(caughtRefDup, errDuplicateRef) {
+			t.Fatalf("expected sibling Ref collision after fast-path handoff, got %v", caughtRefDup)
+		}
+
+		// 3c. Fast-path style panic handoff creates a new Ref in fallback; sibling overlay must not see it committed before convergence.
+		newFbRef := NewRef()
+		newRefBoom := NewState(false)
+		var seenBeforeConverge NodeID
+		hcNoEarlyRef := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Column(
+				Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 10},
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element {
+								return Div().Style(NewStyle().Width(30).Height(20).Build()).Paint(PaintBindings{
+									Background: NewComputed(func(rc ReadContext) Color {
+										if newRefBoom.Get(rc) {
+											panic("fp-new-ref-boom")
+										}
+										return RGB(0x112233)
+									}),
+								})
+							},
+							func(error, func()) Element {
+								return Div().Ref(newFbRef).Style(NewStyle().Width(30).Height(20).Build()).ID("fp-new-ref-fb")
+							},
+						)
+					},
+				}),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 80, Y: 10},
+					Content: func(cx *Cx) Element {
+						if newRefBoom.Get(cx) && !IsVerifyReadOnly(cx) {
+							seenBeforeConverge = newFbRef.NodeID()
+						}
+						return Div().Style(NewStyle().Width(20).Height(20).Build())
+					},
+				}),
+			),
+		})
+		assertNoVerifyErr(t, hcNoEarlyRef)
+		newRefBoom.Set(true)
+		hcNoEarlyRef.Frame()
+		assertNoVerifyErr(t, hcNoEarlyRef)
+		if seenBeforeConverge.Valid() {
+			t.Fatalf("sibling overlay saw uncommitted fallback Ref before terminal commit: %d", seenBeforeConverge)
+		}
+		if !newFbRef.NodeID().Valid() {
+			t.Fatal("expected fallback Ref committed after frame convergence")
 		}
 
 		// 4a. One-shot (!tripped) style panic in fast path (non-Oracle) must never be swallowed.
@@ -3178,6 +3275,7 @@ func TestOverlayR2Regressions(t *testing.T) {
 		assertNoVerifyErr(t, hcHostGK)
 		hostBoom.Set(true)
 		hcHostGK.Frame()
+		assertNoVerifyErr(t, hcHostGK)
 		if !errors.Is(hostDupErr, errDuplicateGlobalKey) {
 			t.Fatalf("expected GlobalKeyed(Overlay) host key visible to main fallback, got %v", hostDupErr)
 		}
@@ -3394,7 +3492,16 @@ func TestOverlayR2Regressions(t *testing.T) {
 			t.Fatalf("round-8 nil-content nested overlay must be silent, got %v", hcNilLeaf.Errors())
 		}
 
-		// 3. Mixed 9-layer chain + independent true cycle C <-> D + overlay anchored to deep unexpanded nested overlay.
+		// Round-8 newly discovered hidden nested overlay must deactivate silently without max-rounds error.
+		hcHiddenLeaf := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: makeDeepNested(8, OverlaySpec{Content: func(*Cx) Element { return Div().Style(NewStyle().Width(10).Height(10).Build()) }}),
+		})
+		assertNoVerifyErr(t, hcHiddenLeaf)
+		if len(hcHiddenLeaf.Errors()) != 0 {
+			t.Fatalf("round-8 hidden nested overlay must be silent, got %v", hcHiddenLeaf.Errors())
+		}
+
+		// 3. Mixed 9-layer chain + independent true cycle C <-> D: exact error counts and active layer count.
 		chainRefs := make([]*Ref, 9)
 		for i := range 9 {
 			chainRefs[i] = NewRef()
@@ -3437,17 +3544,26 @@ func TestOverlayR2Regressions(t *testing.T) {
 		linked.Set(true)
 		hcMix.Frame()
 		assertNoVerifyErr(t, hcMix)
-		if !slices.ContainsFunc(hcMix.Errors(), func(e error) bool { return errors.Is(e, errOverlayMaxRoundsExceeded) }) {
-			t.Fatalf("expected errOverlayMaxRoundsExceeded in mixed scene, got %v", hcMix.Errors())
+		if got := len(hcMix.win.pipeline.tree.overlays); got != 8 {
+			t.Fatalf("mixed scene active overlays = %d, want 8", got)
 		}
-		if !slices.ContainsFunc(hcMix.Errors(), func(e error) bool { return errors.Is(e, errOverlayAnchorCycle) }) {
-			t.Fatalf("expected errOverlayAnchorCycle in mixed scene, got %v", hcMix.Errors())
+		maxRoundsErrs, cycleErrs := 0, 0
+		for _, e := range hcMix.Errors() {
+			switch {
+			case errors.Is(e, errOverlayMaxRoundsExceeded):
+				maxRoundsErrs++
+			case errors.Is(e, errOverlayAnchorCycle):
+				cycleErrs++
+			}
+		}
+		if maxRoundsErrs != 1 || cycleErrs != 2 || len(hcMix.Errors()) != 3 {
+			t.Fatalf("mixed scene errors=%v, want 1 max-rounds + 2 cycle (total 3)", hcMix.Errors())
 		}
 
-		// 4. Overlay anchored to an unexpanded deep nested overlay inside a round-8 chain node
-		// must classify as max-rounds via enclosingOverlay closure, not cycle.
-		dRefs := make([]*Ref, 8)
-		for i := range 8 {
+		// 4a. Overlay anchored via AnchorRef to an unexpanded deep nested overlay inside round-9 chain node
+		// forces cur = enclosingOverlay(cur.parentPtr) step and classifies as max-rounds, not cycle.
+		dRefs := make([]*Ref, 9)
+		for i := range 9 {
 			dRefs[i] = NewRef()
 		}
 		nestedLeafRef := NewRef()
@@ -3455,13 +3571,13 @@ func TestOverlayR2Regressions(t *testing.T) {
 		hcDeepNested := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
 			Root: Func(func(cx *Cx) Element {
 				chained := chainMode.Get(cx)
-				els := make([]Element, 0, 9)
-				for i := range 8 {
-					idx := 7 - i
+				els := make([]Element, 0, 10)
+				for i := range 9 {
+					idx := 8 - i
 					spec := OverlaySpec{
 						Content: func(*Cx) Element {
 							el := Div().Ref(dRefs[idx]).Style(NewStyle().Width(20).Height(10).Build())
-							if idx == 7 {
+							if idx == 8 {
 								el = el.Child(Overlay(OverlaySpec{
 									Position: &Point{X: 120, Y: 120},
 									Content: func(*Cx) Element {
@@ -3497,10 +3613,68 @@ func TestOverlayR2Regressions(t *testing.T) {
 		hcDeepNested.Frame()
 		assertNoVerifyErr(t, hcDeepNested)
 		if !slices.ContainsFunc(hcDeepNested.Errors(), func(e error) bool { return errors.Is(e, errOverlayMaxRoundsExceeded) }) {
-			t.Fatalf("expected errOverlayMaxRoundsExceeded for overlay targeting unexpanded nested host, got %v", hcDeepNested.Errors())
+			t.Fatalf("expected errOverlayMaxRoundsExceeded for AnchorRef targeting unexpanded nested host, got %v", hcDeepNested.Errors())
 		}
 		if slices.ContainsFunc(hcDeepNested.Errors(), func(e error) bool { return errors.Is(e, errOverlayAnchorCycle) }) {
-			t.Fatalf("misclassified unexpanded nested host dependency as cycle: %v", hcDeepNested.Errors())
+			t.Fatalf("misclassified unexpanded nested host AnchorRef dependency as cycle: %v", hcDeepNested.Errors())
+		}
+
+		// 4b. AnchorNode variant hitting resolveOverlayDepHost spec.anchorNode != 0 + verifyMainToRef mapping.
+		anRefs := make([]*Ref, 9)
+		for i := range 9 {
+			anRefs[i] = NewRef()
+		}
+		anNestedRef := NewRef()
+		anTargetID := NewState(NodeID(0))
+		hcDeepNode := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				target := anTargetID.Get(cx)
+				els := make([]Element, 0, 10)
+				for i := range 9 {
+					idx := 8 - i
+					spec := OverlaySpec{
+						Content: func(*Cx) Element {
+							el := Div().Ref(anRefs[idx]).Style(NewStyle().Width(20).Height(10).Build())
+							if idx == 8 {
+								el = el.Child(Overlay(OverlaySpec{
+									Position: &Point{X: 120, Y: 120},
+									Content: func(*Cx) Element {
+										return Div().Ref(anNestedRef).Style(NewStyle().Width(16).Height(10).Build())
+									},
+								}))
+							}
+							return el
+						},
+					}
+					if !target.Valid() || idx == 0 {
+						pt := Point{X: float32(idx * 10), Y: 0}
+						spec.Position = &pt
+					} else {
+						spec.AnchorRef = anRefs[idx-1]
+					}
+					els = append(els, Overlay(spec))
+				}
+				tailSpec := OverlaySpec{
+					Content: func(*Cx) Element { return Div().Style(NewStyle().Width(16).Height(10).Build()) },
+				}
+				if target.Valid() {
+					tailSpec.AnchorNode = target
+				} else {
+					tailSpec.Position = &Point{X: 200, Y: 120}
+				}
+				els = append(els, Overlay(tailSpec))
+				return Column(els...)
+			}),
+		})
+		assertNoVerifyErr(t, hcDeepNode)
+		anTargetID.Set(anNestedRef.NodeID())
+		hcDeepNode.Frame()
+		assertNoVerifyErr(t, hcDeepNode)
+		if !slices.ContainsFunc(hcDeepNode.Errors(), func(e error) bool { return errors.Is(e, errOverlayMaxRoundsExceeded) }) {
+			t.Fatalf("expected errOverlayMaxRoundsExceeded for AnchorNode targeting unexpanded nested host, got %v", hcDeepNode.Errors())
+		}
+		if slices.ContainsFunc(hcDeepNode.Errors(), func(e error) bool { return errors.Is(e, errOverlayAnchorCycle) }) {
+			t.Fatalf("misclassified unexpanded nested host AnchorNode dependency as cycle: %v", hcDeepNode.Errors())
 		}
 	})
 
@@ -3544,7 +3718,7 @@ func TestOverlayR2Regressions(t *testing.T) {
 			})
 		}
 
-		// 2. Overlay Phase 4a with OverflowHidden parent and empty fallback reaggregates cleanly.
+		// 2. Overlay Phase 4a with OverflowHidden parent, overflowing sibling, and empty fallback reaggregates cleanly.
 		trippedClip := false
 		hcClip := newHeadlessCore(corebridge.HeadlessConfig{
 			Width:                400,
@@ -3556,7 +3730,8 @@ func TestOverlayR2Regressions(t *testing.T) {
 			Root: Overlay(OverlaySpec{
 				Position: &Point{X: 10, Y: 20},
 				Content: func(*Cx) Element {
-					return Div().Style(NewStyle().Width(80).Height(40).OverflowHidden().Build()).Child(
+					return Div().Style(NewStyle().Width(80).Height(40).OverflowHidden().Build()).Children(
+						Div().Style(NewStyle().Width(140).Height(70).Build()).ID("clip-overflow-sib"),
 						ErrorBoundary(
 							func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()).ID("clip-p4-src") },
 							func(error, func()) Element { return nil },
@@ -3566,6 +3741,7 @@ func TestOverlayR2Regressions(t *testing.T) {
 			}),
 		})
 		t.Cleanup(hcClip.Close)
+		ovClipHost := findOverlayHost(hcClip.win.pipeline.tree.rootNode())
 		hcClip.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
 			if !trippedClip && n.cold != nil && n.cold.explicitID == "clip-p4-src" {
 				trippedClip = true
@@ -3574,6 +3750,12 @@ func TestOverlayR2Regressions(t *testing.T) {
 		}
 		hcClip.win.pipeline.render.visualStale = true
 		hcClip.Frame()
+		if !trippedClip {
+			t.Fatal("expected clip-p4-src paint panic to fire")
+		}
+		if ovClipHost.inkBounds != (Rect{X: 10, Y: 20, Width: 80, Height: 40}) || ovClipHost.hitExtent != (Rect{X: 10, Y: 20, Width: 80, Height: 40}) {
+			t.Fatalf("OverflowHidden overlay clip mismatch after empty fallback: ink=%+v hit=%+v", ovClipHost.inkBounds, ovClipHost.hitExtent)
+		}
 		hcClip.Frame()
 		assertNoVerifyErr(t, hcClip)
 
@@ -3623,6 +3805,295 @@ func TestOverlayR2Regressions(t *testing.T) {
 		}
 		if gotScope != nil || compScope == nil {
 			t.Fatalf("expected OnPlaced cx.scope == nil while live component scope stays intact: gotScope=%v compScope=%v", gotScope, compScope)
+		}
+	})
+}
+
+func TestOverlayR3Regressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("migrated_container_preserves_sub_dirty_overlay", func(t *testing.T) {
+		t.Parallel()
+		gkDiv := NewGlobalKey()
+		moveToNewParent := NewState(false)
+		ovColor := NewState(RGB(0x112233))
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				box := GlobalKeyed(gkDiv, Div().Style(NewStyle().Width(60).Height(40).Build()).Child(
+					Overlay(OverlaySpec{
+						Position: &Point{X: 20, Y: 20},
+						Content: func(*Cx) Element {
+							return Div().Style(NewStyle().Width(40).Height(24).Hover(NewStyle().Width(72).Build()).Build()).
+								ID("migrated-ov-panel").
+								Paint(PaintBindings{
+									Background: NewComputed(func(rc ReadContext) Color { return ovColor.Get(rc) }),
+								})
+						},
+					}),
+				))
+				if moveToNewParent.Get(cx) {
+					return Column(Div().Style(NewStyle().Width(80).Height(60).Build()).Child(box))
+				}
+				return Column(box)
+			}),
+		})
+		assertNoVerifyErr(t, hc)
+		// Frame 2: dirty subDirtyOverlay via hover BEFORE Phase 1 migrates gkDiv in the same frame.
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 30, Y: 30}})
+		moveToNewParent.Set(true)
+		ovColor.Set(RGB(0xaa5522))
+		hc.Frame()
+		assertNoVerifyErr(t, hc)
+		// Frame 3: verify hover style inside migrated overlay resolved and resized cleanly.
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		info, err := hc.Inspect("migrated-ov-panel")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Bounds.Width != 72 {
+			t.Fatalf("migrated overlay hover width = %v, want 72", info.Bounds.Width)
+		}
+	})
+
+	t.Run("phase4a_nested_style_recovery_spawns_overlay_restart", func(t *testing.T) {
+		t.Parallel()
+		tripped := false
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                400,
+			Height:               300,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return Div().Style(NewStyle().Width(80).Height(40).Build()).ID("p4-nest-src")
+				},
+				func(error, func()) Element {
+					return ErrorBoundary(
+						func(*Cx) Element {
+							return Div().Style(NewStyle().Width(40).Height(20).Build()).Paint(PaintBindings{
+								Background: NewComputed(func(ReadContext) Color { panic("eb2-style-boom") }),
+							})
+						},
+						func(error, func()) Element {
+							return Overlay(OverlaySpec{
+								Position: &Point{X: 25, Y: 35},
+								Content: func(*Cx) Element {
+									return Div().Style(NewStyle().Width(60).Height(30).Build()).ID("eb2-style-ov")
+								},
+							})
+						},
+					)
+				},
+			),
+		})
+		t.Cleanup(hc.Close)
+		hc.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+			if !tripped && n.cold != nil && n.cold.explicitID == "p4-nest-src" {
+				tripped = true
+				panic("eb1-paint-boom")
+			}
+		}
+		hc.win.pipeline.render.visualStale = true
+		hc.Frame()
+		if !tripped {
+			t.Fatal("expected EB1 paint panic to fire")
+		}
+		if len(hc.win.pipeline.tree.overlays) != 1 {
+			t.Fatalf("expected EB2 style-recovery overlay active after restart, got %d", len(hc.win.pipeline.tree.overlays))
+		}
+		info, err := hc.Inspect("eb2-style-ov")
+		if err != nil {
+			t.Fatalf("expected eb2-style-ov mounted: %v", err)
+		}
+		if info.Bounds.X != 25 || info.Bounds.Y != 35 {
+			t.Fatalf("eb2-style-ov bounds = %+v, want (25,35)", info.Bounds)
+		}
+		assertNoVerifyErr(t, hc)
+	})
+
+	t.Run("fast_path_panic_survives_need_main_restart", func(t *testing.T) {
+		t.Parallel()
+		tBoom := NewState(false)
+		tTripped := false
+		eTripped := false
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                400,
+			Height:               300,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+			Root: Column(
+				// E sits ahead of P(T) in slow-path queue so E's one-shot measure panic restarts before T is visited.
+				Overlay(OverlaySpec{
+					Position: &Point{X: 120, Y: 10},
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element { return Text("e-leaf").ID("e-leaf") },
+							func(error, func()) Element { return Text("e-fb").ID("e-fb") },
+						)
+					},
+				}),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 10},
+					Content: func(*Cx) Element {
+						return Div().Style(NewStyle().Width(60).Height(30).Build()).Child(
+							Overlay(OverlaySpec{
+								Position: &Point{X: 20, Y: 50},
+								Content: func(*Cx) Element {
+									return ErrorBoundary(
+										func(*Cx) Element {
+											return Div().Style(NewStyle().Width(40).Height(20).Build()).Paint(PaintBindings{
+												Background: NewComputed(func(rc ReadContext) Color {
+													if tBoom.Get(rc) && !tTripped {
+														tTripped = true
+														panic("t-oneshot-style-boom")
+													}
+													return RGB(0x223344)
+												}),
+											})
+										},
+										func(error, func()) Element {
+											return Div().Style(NewStyle().Width(40).Height(20).Build()).ID("t-fb")
+										},
+									)
+								},
+							}),
+						)
+					},
+				}),
+			),
+		})
+		t.Cleanup(hc.Close)
+		eLeafID := hc.win.pipeline.tree.ids.explicitByBareID["e-leaf"][0]
+		eLeafNode := hc.win.pipeline.tree.arena.resolve(eLeafID)
+		hc.win.pipeline.tree.leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+			n := hc.win.pipeline.tree.arena.resolve(id)
+			if !eTripped && n != nil && n.cold != nil && n.cold.explicitID == "e-leaf" {
+				eTripped = true
+				panic("e-measure-restart-boom")
+			}
+			return layout.Size[float32]{}, false
+		}
+		// Mark only e-leaf dirty in the layout tree so E stays eligible for fast path (skipping straight to T),
+		// then slow path re-measures E first and triggers needMainRestart while T's tx.fastPathPanic is pending.
+		hc.win.pipeline.tree.layout.MarkDirty(eLeafNode.layoutID)
+		tBoom.Set(true)
+		hc.Frame()
+		if !tTripped || !eTripped {
+			t.Fatalf("expected both panics fired, got tTripped=%v eTripped=%v", tTripped, eTripped)
+		}
+		if _, err := hc.Inspect("e-fb"); err != nil {
+			t.Fatalf("expected E fallback mounted: %v", err)
+		}
+		if _, err := hc.Inspect("t-fb"); err != nil {
+			t.Fatalf("tx.fastPathPanic for T was lost across E's needMainRestart: %v", err)
+		}
+	})
+
+	t.Run("prune_dead_refs_unbinds_stripped_ref_on_escape", func(t *testing.T) {
+		t.Parallel()
+		stripped := NewRef()
+		kept := NewRef()
+		strip := NewState(false)
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                400,
+			Height:               300,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				d := Div().Style(NewStyle().Width(40).Height(20).Build())
+				if !strip.Get(cx) {
+					d = d.Ref(stripped)
+				}
+				return Column(
+					d,
+					Div().Ref(kept).Style(NewStyle().Width(40).Height(20).Build()),
+				)
+			}),
+		})
+		t.Cleanup(hc.Close)
+		if !stripped.NodeID().Valid() || !kept.NodeID().Valid() {
+			t.Fatal("expected both Refs bound on frame 1")
+		}
+		// Strip Ref from reused node while forcing an escaping panic before terminal commit so defer pruneDeadRefs runs.
+		strip.Set(true)
+		hc.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, _ *RenderNode) {
+			panic("escape-before-commit")
+		}
+		func() {
+			defer func() { _ = recover() }()
+			hc.Frame()
+		}()
+		if stripped.NodeID().Valid() || stripped.ownerTree != nil {
+			t.Fatalf("expected stripped Ref unbound by pruneDeadRefs nodeRef(n)!=r guard, got (%d, %p)", stripped.NodeID(), stripped.ownerTree)
+		}
+		if !kept.NodeID().Valid() || kept.ownerTree != hc.win.pipeline.tree {
+			t.Fatalf("expected live sibling Ref preserved, got (%d, %p)", kept.NodeID(), kept.ownerTree)
+		}
+	})
+
+	t.Run("paint_overlay_layer_tx_passes_seed_all_active_overlays", func(t *testing.T) {
+		t.Parallel()
+		ov2GK := NewGlobalKey()
+		tripped := false
+		var caughtErr error
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                400,
+			Height:               300,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return Column(
+						Overlay(OverlaySpec{
+							Position: &Point{X: 10, Y: 10},
+							Content: func(*Cx) Element {
+								return Div().GlobalKey(ov2GK).Style(NewStyle().Width(30).Height(20).Build())
+							},
+						}),
+						ErrorBoundary(
+							func(*Cx) Element {
+								return Overlay(OverlaySpec{
+									Position: &Point{X: 80, Y: 10},
+									Content: func(*Cx) Element {
+										return Div().Style(NewStyle().Width(30).Height(20).Build()).ID("ov-paint-src")
+									},
+								})
+							},
+							func(error, func()) Element {
+								return Div().GlobalKey(ov2GK).Style(NewStyle().Width(30).Height(20).Build())
+							},
+						),
+					)
+				},
+				func(err error, _ func()) Element {
+					caughtErr = err
+					return Text("ov-paint-dup-caught")
+				},
+			),
+		})
+		t.Cleanup(hc.Close)
+		hc.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+			if !tripped && n.cold != nil && n.cold.explicitID == "ov-paint-src" {
+				tripped = true
+				panic("ov-paint-layer-boom")
+			}
+		}
+		hc.win.pipeline.render.visualStale = true
+		hc.Frame()
+		if !tripped {
+			t.Fatal("expected ov-paint-src panic to fire")
+		}
+		if !errors.Is(caughtErr, errDuplicateGlobalKey) {
+			t.Fatalf("expected paintOverlayLayerTx seedAllActiveOverlays to detect active overlay GlobalKey, got %v", caughtErr)
 		}
 	})
 }

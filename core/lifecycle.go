@@ -169,20 +169,7 @@ func (p *framePipeline) recoverBoundaryTx(
 			}
 		}
 		if s != nil {
-			inOverlay := enclosingOverlay(bn) != nil
-			for r, id := range st.seenRefs {
-				if p.tree.arena.resolve(id) != nil {
-					s.frameRefs[r] = id
-					if inOverlay {
-						s.ovPendingRefs[r] = id
-					}
-				} else {
-					delete(s.frameRefs, r)
-					if inOverlay {
-						delete(s.ovPendingRefs, r)
-					}
-				}
-			}
+			syncOverlayScratchRefsAfterRecovery(p.tree, bn, st, s)
 		}
 		if tx != nil {
 			tx.markNeedLiveRefCommit()
@@ -206,6 +193,23 @@ func (p *framePipeline) recoverBoundaryTx(
 	p.tree.ids.dirty = true
 	p.tree.actionsDirty = true
 	return nil
+}
+
+func syncOverlayScratchRefsAfterRecovery(t *treeStore, bn *RenderNode, st *phase1State, s *overlayScratch) {
+	inOverlay := enclosingOverlay(bn) != nil
+	for r, id := range st.seenRefs {
+		if t.arena.resolve(id) == nil {
+			delete(s.frameRefs, r)
+			if inOverlay {
+				delete(s.ovPendingRefs, r)
+			}
+			continue
+		}
+		s.frameRefs[r] = id
+		if _, active := st.activeNodes[id]; inOverlay && active {
+			s.ovPendingRefs[r] = id
+		}
+	}
 }
 
 func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedMode, s *overlayScratch, tx *presentRestartState) {

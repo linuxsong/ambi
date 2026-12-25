@@ -1084,7 +1084,11 @@ func (t *treeStore) applyNodeCommon(
 
 	if migrated {
 		n.addInhDirtyMask(inhAll)
-		t.markDirty(n, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		flags := dirtyStyle | dirtyLayout | dirtyPaint | dirtySemantics | dirtySummary
+		if n.dirty&subDirtyOverlay != 0 {
+			flags |= subDirtyOverlay
+		}
+		t.markDirty(n, flags)
 	}
 	wasPrivate := n.flags&flagOwnPrivate != 0
 	if wasPrivate != ownPrivate {

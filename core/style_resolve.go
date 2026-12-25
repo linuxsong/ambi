@@ -146,6 +146,10 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
+	if n.isOverlayHost() {
+		p.resolveOverlayHostStyle(n, parentCtx, inhMask, forceAll)
+		return
+	}
 	effMask := inhMask | n.inhDirtyMask()
 	hadSelfDirty := n.dirty&dirtyStyle != 0
 	hadSubDirty := n.dirty&subDirtyStyle != 0

@@ -254,18 +254,18 @@ func TestGlobalKeyClearReplaceAndLegalMigrations(t *testing.T) {
 	gk1, gk2 := NewGlobalKey(), NewGlobalKey()
 	tree := newTreeStore(NewApp())
 	tree.runRoot(Div(Div().GlobalKey(gk1)), true)
-	if !tree.globalKeys[gk1].Valid() {
+	if !tree.globalKeys[scopedGlobalKey{key: gk1}].Valid() {
 		t.Fatal("gk1 should be registered")
 	}
 	tree.runRoot(Div(Div().GlobalKey(gk2)), true)
-	if _, ok := tree.globalKeys[gk1]; ok {
+	if _, ok := tree.globalKeys[scopedGlobalKey{key: gk1}]; ok {
 		t.Fatal("old gk1 must be cleared on overwrite")
 	}
-	if !tree.globalKeys[gk2].Valid() {
+	if !tree.globalKeys[scopedGlobalKey{key: gk2}].Valid() {
 		t.Fatal("new gk2 should be registered")
 	}
 	tree.runRoot(Div(Div()), true)
-	if _, ok := tree.globalKeys[gk2]; ok {
+	if _, ok := tree.globalKeys[scopedGlobalKey{key: gk2}]; ok {
 		t.Fatal("gk2 must be cleared on removal")
 	}
 
@@ -275,9 +275,9 @@ func TestGlobalKeyClearReplaceAndLegalMigrations(t *testing.T) {
 	tree.runRoot(Div(Mount(func(*InitContext) *probeComp {
 		return &probeComp{name: "old", rec: rec}
 	}).GlobalKey(gkSwap)), true)
-	oldID := tree.globalKeys[gkSwap]
+	oldID := tree.globalKeys[scopedGlobalKey{key: gkSwap}]
 	tree.runRoot(Div(Text("new").GlobalKey(gkSwap)), true)
-	if tree.globalKeys[gkSwap] == oldID {
+	if tree.globalKeys[scopedGlobalKey{key: gkSwap}] == oldID {
 		t.Fatal("type change must allocate new NodeID")
 	}
 	if !slices.Equal(rec.events, []string{"mount:old", "unmount:old"}) {
@@ -301,15 +301,15 @@ func TestGlobalKeyClearReplaceAndLegalMigrations(t *testing.T) {
 		return Row(Div(), Div(makeMover()))
 	})
 	mTree.runRoot(rootEl, false)
-	origID := mTree.globalKeys[gkMove]
+	origID := mTree.globalKeys[scopedGlobalKey{key: gkMove}]
 	onLeft.Set(false)
 	mTree.runRoot(rootEl, false)
-	if mTree.globalKeys[gkMove] != origID {
+	if mTree.globalKeys[scopedGlobalKey{key: gkMove}] != origID {
 		t.Fatal("Left->Right migration changed NodeID")
 	}
 	onLeft.Set(true)
 	mTree.runRoot(rootEl, false)
-	if mTree.globalKeys[gkMove] != origID {
+	if mTree.globalKeys[scopedGlobalKey{key: gkMove}] != origID {
 		t.Fatal("Right->Left migration changed NodeID")
 	}
 	if !slices.Equal(moveRec.events, []string{"mount:mover"}) {
@@ -465,15 +465,15 @@ func TestGlobalKeyDuplicateMatrixAndDeepNestedRescue(t *testing.T) {
 			)
 		})
 		tree.runRoot(root, false)
-		zID := tree.globalKeys[gk2]
+		zID := tree.globalKeys[scopedGlobalKey{key: gk2}]
 		rec.events = nil
 
 		rescued.Set(true)
 		tree.runRoot(root, false)
-		if tree.globalKeys[gk2] != zID {
+		if tree.globalKeys[scopedGlobalKey{key: gk2}] != zID {
 			t.Fatal("rescued deep node Z lost its NodeID")
 		}
-		if _, ok := tree.globalKeys[gk1]; ok {
+		if _, ok := tree.globalKeys[scopedGlobalKey{key: gk1}]; ok {
 			t.Fatal("unmounted X(gk1) must be deleted from globalKeys")
 		}
 		want := []string{"unmount:ChildY", "unmount:X", "unmount:ContainerA"}
@@ -1091,15 +1091,15 @@ func TestR2FuncClosureRefreshGlobalKeyNoHijackAndPropsType(t *testing.T) {
 		return Row(placeholder, mover)
 	})
 	gkTree.runRoot(gkRoot, false)
-	origID := gkTree.globalKeys[gk]
+	origID := gkTree.globalKeys[scopedGlobalKey{key: gk}]
 	swapped.Set(true)
 	gkTree.runRoot(gkRoot, false)
-	if gkTree.globalKeys[gk] != origID {
+	if gkTree.globalKeys[scopedGlobalKey{key: gk}] != origID {
 		t.Fatal("local same-kind slot hijacked GlobalKey node on L->R move")
 	}
 	swapped.Set(false)
 	gkTree.runRoot(gkRoot, false)
-	if gkTree.globalKeys[gk] != origID {
+	if gkTree.globalKeys[scopedGlobalKey{key: gk}] != origID {
 		t.Fatal("local same-kind slot hijacked GlobalKey node on R->L move")
 	}
 	if !slices.Equal(moveRec.events, []string{"mount:mover"}) {
@@ -1118,15 +1118,15 @@ func TestR2FuncClosureRefreshGlobalKeyNoHijackAndPropsType(t *testing.T) {
 		return Div(Div(inner))
 	})
 	wTree.runRoot(wRoot, false)
-	wrapID := wTree.globalKeys[wrapGK]
+	wrapID := wTree.globalKeys[scopedGlobalKey{key: wrapGK}]
 	wrapped.Set(true)
 	wTree.runRoot(wRoot, false)
-	if wTree.globalKeys[wrapGK] != wrapID {
+	if wTree.globalKeys[scopedGlobalKey{key: wrapGK}] != wrapID {
 		t.Fatal("wrapping kindDiv GlobalKey node lost its NodeID")
 	}
 	wrapped.Set(false)
 	wTree.runRoot(wRoot, false)
-	if wTree.globalKeys[wrapGK] != wrapID {
+	if wTree.globalKeys[scopedGlobalKey{key: wrapGK}] != wrapID {
 		t.Fatal("unwrapping kindDiv GlobalKey node lost its NodeID")
 	}
 

@@ -1,7 +1,6 @@
 package core
 
 import (
-	"maps"
 	"slices"
 	"time"
 )
@@ -14,7 +13,8 @@ const framePhaseDirtyMask = dirtyReconcile | subDirtyReconcile |
 	dirtyStyle | subDirtyStyle |
 	dirtyLayout | subDirtyLayout |
 	dirtyPaint | subDirtyPaint |
-	dirtySummary | subDirtySummary
+	dirtySummary | subDirtySummary |
+	subDirtyOverlay
 
 type lifecycleHub struct {
 	unmountSlots       []*componentSlot
@@ -132,7 +132,11 @@ func (p *framePipeline) recoverBoundarySingle(bn *RenderNode, err error, baseThe
 	if st.oracle != nil {
 		nodePath = canonicalPathOfNode(bn)
 	}
-	maps.Copy(st.seenGlobalKeys, p.tree.globalKeys)
+	for sgk, id := range p.tree.globalKeys {
+		if p.tree.arena.resolve(id) != nil {
+			st.seenGlobalKeys[sgk.key] = id
+		}
+	}
 	for r, id := range p.tree.refs {
 		if p.tree.arena.resolve(id) != nil {
 			st.recordSeenRef(r, id)
@@ -333,7 +337,6 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	var baseCx *Cx
 	th := app.Theme()
 	dir := p.tree.effectiveLayoutDir()
-	layoutsBefore := p.counters.Layouts
 	vpChanged := p.viewportChanged()
 	scale := normalizeScale(p.viewScale)
 
@@ -348,6 +351,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}
 
 	root := p.tree.rootNode()
+	phase1Ran := false
 	if p.tree.rootSub.needsRun(app) || (root != nil && root.dirty&(dirtyReconcile|subDirtyReconcile) != 0) {
 		if !p.verifyOnly && p.win != nil {
 			p.win.input.ensurePreFrameSnapshots(p.tree, p.now, false)
@@ -358,31 +362,20 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle)
 		p.appendLifecycleFromPhase1(st)
 		p.counters.Renders++
+		phase1Ran = true
 		root = p.tree.rootNode()
 	}
-	if root != nil {
-		if vpChanged {
-			p.render.visualStale = true
-		}
-		if !p.verifyOnly && p.win != nil && (root.dirty&(dirtyStyle|subDirtyStyle) != 0 || root.inhDirtyMask() != 0) {
-			p.win.ensurePreFrameFocusSnapshot(p.tree)
-		}
-		p.runStylePhase(root, th, dir, false)
-		p.runLayoutPhase(root, p.viewWidth, p.viewHeight, scale, false)
-		viewport := Rect{Width: p.viewWidth, Height: p.viewHeight}
-		p.runSummaryPhase(root, th, viewport, false)
-		if skipPaint {
-			p.render.visualStale = true
-		} else {
-			p.runPaintPhase(root, th, p.viewWidth, p.viewHeight, scale)
-		}
-	} else if skipPaint {
-		p.tree.nodeErrors = p.tree.nodeErrors[:0]
-		p.render.visualStale = true
-		p.lastWidth, p.lastHeight, p.lastScale = p.viewWidth, p.viewHeight, scale
-	} else {
-		p.clearEmptyFrame(th, p.viewWidth, p.viewHeight, scale)
+	presentSt := presentRestartState{
+		phase1Ran: phase1Ran,
+		vpChanged: vpChanged,
+		skipPaint: skipPaint,
+		width:     p.viewWidth,
+		height:    p.viewHeight,
+		scale:     scale,
+		baseTheme: th,
+		baseDir:   dir,
 	}
+	root = p.runPresentStagesWithRestart(&presentSt)
 	if p.tree.ids.dirty {
 		p.tree.ids.rebuild(root, p.tree.allowDuplicateIDs)
 	}
@@ -398,7 +391,11 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		}
 		p.win.syncMountedActions(root)
 	}
-	p.commitAndDrain(root, baseCx, p.counters.Layouts != layoutsBefore)
+	if !p.verifyOnly {
+		p.enqueueOverlayPlacedEvents()
+	}
+	p.commitOverlayBoundsAfterOracle(root, presentSt.overlayLayoutsChanged, presentSt.deactivatedOverlays)
+	p.commitAndDrain(root, baseCx, presentSt.mainLayoutsChanged)
 }
 
 func (p *framePipeline) appendLifecycleFromPhase1(st *phase1State) {

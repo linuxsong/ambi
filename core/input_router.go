@@ -645,7 +645,7 @@ func nodeHasPointerHandler(n *RenderNode) bool {
 }
 
 func nodeEligibleForPointer(n *RenderNode) bool {
-	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 {
+	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(n) {
 		return false
 	}
 	geom := eventGeometryNode(n)
@@ -977,7 +977,7 @@ func (r *inputRouter) hitTestEnabled(pt Point) *RenderNode {
 	if t == nil {
 		return nil
 	}
-	hit := hitTestNode(t.rootNode(), pt)
+	hit := hitTestTree(t, pt)
 	if hit == nil || hit.flags&flagDisabled != 0 {
 		return nil
 	}
@@ -987,6 +987,9 @@ func (r *inputRouter) hitTestEnabled(pt Point) *RenderNode {
 func (r *inputRouter) fillNodeChain(dst []NodeID, leaf *RenderNode) []NodeID {
 	dst = dst[:0]
 	for cur := leaf; cur != nil; cur = cur.parentPtr {
+		if cur.isOverlayHost() {
+			break
+		}
 		dst = append(dst, cur.id)
 	}
 	slices.Reverse(dst)
@@ -1493,7 +1496,7 @@ func (r *inputRouter) dispatchClickAndDoubleClick(press buttonPress, ev PointerE
 	}
 	upHit := r.hitTestEnabled(ev.Position)
 	targetNode := t.arena.resolve(press.targetID)
-	if upHit == nil || !nodeEligibleForPointer(targetNode) || !isDescendantOrSelf(upHit, targetNode) {
+	if upHit == nil || !nodeEligibleForPointer(targetNode) || !isSameLayerDescendantOrSelf(upHit, targetNode) {
 		return
 	}
 	r.lastClick = clickRecord{

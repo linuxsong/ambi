@@ -281,6 +281,11 @@ func walkMountedActions(n *RenderNode, mounted *map[string]*actionMeta, errs *[]
 	if n == nil || n.flags&(flagDead|flagHidden) != 0 {
 		return
 	}
+	if n.isOverlayHost() {
+		if ov := n.overlayCold(); ov == nil || ov.state != overlayActive {
+			return
+		}
+	}
 	if n.cold != nil && n.cold.interact != nil {
 		ic := n.cold.interact
 		if !isEmptyActionCall(ic.actionCall) {

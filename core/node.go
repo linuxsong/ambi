@@ -23,6 +23,7 @@ const (
 	dirtySemantics                           // Phase 4b: rebuild semantics export
 	dirtySummary                             // Phase 3d: recompute subtree summary
 	subDirtySummary                          // Phase 3d: descendant needs summary
+	subDirtyOverlay                          // Phase 3c: descendant overlay has pending work
 )
 
 type inheritedDirtyMask uint16
@@ -64,6 +65,7 @@ const (
 	kindComponent
 	kindFunc
 	kindErrorBoundary
+	kindOverlay
 )
 
 func kindTagName(k nodeKind) string {
@@ -78,6 +80,8 @@ func kindTagName(k nodeKind) string {
 		return "func"
 	case kindErrorBoundary:
 		return "error-boundary"
+	case kindOverlay:
+		return "overlay"
 	default:
 		return "node"
 	}
@@ -234,6 +238,9 @@ type nodeCold struct {
 	// ErrorBoundary runtime state.
 	boundary *errorBoundaryCold
 
+	// Overlay host runtime state (nil for non-overlay nodes).
+	overlay *overlayCold
+
 	// Reconciled interaction callbacks and transparent wrapper chains.
 	interact *interactCold
 }
@@ -319,6 +326,25 @@ func (n *RenderNode) setInhDirtyMask(m inheritedDirtyMask) {
 
 func (n *RenderNode) isTransparentHost() bool {
 	return n.kind == kindComponent || n.kind == kindFunc || n.kind == kindErrorBoundary
+}
+
+func (n *RenderNode) isOverlayHost() bool {
+	return n != nil && n.kind == kindOverlay
+}
+
+func (n *RenderNode) skipMainLayer() bool {
+	return n == nil || n.flags&flagDead != 0 || n.isOverlayHost()
+}
+
+func nodeBuildSubNeedsRun(n *RenderNode, app *App) bool {
+	return n != nil && n.cold != nil && n.cold.buildSub != nil && n.cold.buildSub.needsRun(app)
+}
+
+func (n *RenderNode) overlayCold() *overlayCold {
+	if n == nil || n.kind != kindOverlay || n.cold == nil {
+		return nil
+	}
+	return n.cold.overlay
 }
 
 func (n *RenderNode) boundaryCold() *errorBoundaryCold {

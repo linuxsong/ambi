@@ -401,24 +401,74 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 		return true
 	}
 	if root != nil && root.dirty&subDirtyReconcile != 0 {
-		return resolveCheckOnlyDirtySubtree(t, root)
+		if resolveCheckOnlyDirtySubtree(t, root) {
+			return true
+		}
+	}
+	if root != nil && root.dirty&subDirtyOverlay != 0 {
+		return resolveOverlayLogicalWork(t, root)
 	}
 	return false
 }
 
+func resolveOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
+	if n == nil || n.flags&flagDead != 0 {
+		return false
+	}
+	if n.isOverlayHost() {
+		ov := n.overlayCold()
+		if ov == nil {
+			n.dirty &^= subDirtyOverlay
+			return false
+		}
+		if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtyLayout|ovDirtySummary) != 0 {
+			return true
+		}
+		if nodeBuildSubNeedsRun(n, t.app) {
+			return true
+		}
+		if len(n.children) == 1 && n.children[0] != nil {
+			contentRoot := n.children[0]
+			if contentRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0 && resolveCheckOnlyDirtySubtree(t, contentRoot) {
+				return true
+			}
+			ov.ovDirty &^= ovDirtySubReconcile
+			if contentRoot.dirty&subDirtyOverlay != 0 && resolveOverlayLogicalWork(t, contentRoot) {
+				return true
+			}
+		} else {
+			ov.ovDirty &^= ovDirtySubReconcile
+		}
+		if ov.ovDirty == 0 {
+			n.dirty &^= subDirtyOverlay
+		}
+		return false
+	}
+	for _, ch := range n.children {
+		if ch == nil || ch.dirty&subDirtyOverlay == 0 {
+			continue
+		}
+		if resolveOverlayLogicalWork(t, ch) {
+			return true
+		}
+	}
+	n.dirty &^= subDirtyOverlay
+	return false
+}
+
 func resolveCheckOnlyDirtySubtree(t *treeStore, n *RenderNode) bool {
-	if n == nil {
+	if n == nil || n.isOverlayHost() {
 		return false
 	}
 	if n.kind == kindErrorBoundary {
 		return true
 	}
-	if n.cold != nil && n.cold.buildSub != nil && n.cold.buildSub.needsRun(t.app) {
+	if nodeBuildSubNeedsRun(n, t.app) {
 		t.markDirty(n, dirtyReconcile)
 		return true
 	}
 	for _, ch := range n.children {
-		if ch == nil || ch.dirty&subDirtyReconcile == 0 {
+		if ch == nil || ch.isOverlayHost() || ch.dirty&subDirtyReconcile == 0 {
 			continue
 		}
 		if resolveCheckOnlyDirtySubtree(t, ch) {

@@ -465,7 +465,7 @@ func TestSameTreeDuplicateRefRollbackAndTakeover(t *testing.T) {
 		if ref.NodeID() != origID {
 			t.Fatalf("ref mutated by rejected conflict: got %d want %d", ref.NodeID(), origID)
 		}
-		if _, leaked := hc.win.pipeline.tree.globalKeys[gk]; leaked {
+		if _, leaked := hc.win.pipeline.tree.globalKeys[scopedGlobalKey{key: gk}]; leaked {
 			t.Fatal("applyNodeCommon wrote GlobalKey before Ref conflict pre-check")
 		}
 		if err := hc.VerifyIncremental(); err != nil {

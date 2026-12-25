@@ -281,7 +281,7 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 				root:    Div().GlobalKey(NewGlobalKey()).ID("gkbox"),
 				wantSub: "globalKeys",
 				mutate: func(_ *testing.T, hc *headlessCore) {
-					hc.win.pipeline.tree.globalKeys[NewGlobalKey()] = hc.win.pipeline.tree.rootNode().id
+					hc.win.pipeline.tree.globalKeys[scopedGlobalKey{key: NewGlobalKey()}] = hc.win.pipeline.tree.rootNode().id
 				},
 			},
 			{

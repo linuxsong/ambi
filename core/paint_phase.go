@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"math"
 	"time"
 
@@ -43,6 +44,7 @@ type framePipeline struct {
 	rootEl              Element
 	lifecycle           lifecycleHub
 	layoutScratch       []layout.NodeID
+	ovScratch           overlayScratch
 	fonts               *text.FontSystem
 	render              renderBridge
 	counters            corebridge.FrameCounters
@@ -160,8 +162,8 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.oracle = oracle
 		defer func() { p.oracle = nil }()
 	}
-	layoutsBefore := p.counters.Layouts
 	root := p.tree.rootNode()
+	phase1Ran := false
 	if root == nil || p.tree.rootSub.needsRun(app) || root.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
 		if !p.verifyOnly && p.win != nil {
 			p.win.input.ensurePreFrameSnapshots(p.tree, p.now, false)
@@ -181,25 +183,22 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			st.pendingUnmount = st.pendingUnmount[:0]
 		}
 		p.counters.Renders++
+		phase1Ran = true
 		root = p.tree.rootNode()
 	}
 	th := app.Theme()
-	if root == nil {
-		p.clearEmptyFrame(th, width, height, scale)
-	} else {
-		if width != p.lastWidth || height != p.lastHeight || scale != p.lastScale {
-			p.render.visualStale = true
-		}
-		dir := p.tree.effectiveLayoutDir()
-		if !p.verifyOnly && p.win != nil && (root.dirty&(dirtyStyle|subDirtyStyle) != 0 || root.inhDirtyMask() != 0) {
-			p.win.ensurePreFrameFocusSnapshot(p.tree)
-		}
-		p.runStylePhase(root, th, dir, false)
-		p.runLayoutPhase(root, width, height, scale, false)
-		viewport := Rect{Width: width, Height: height}
-		p.runSummaryPhase(root, th, viewport, false)
-		p.runPaintPhase(root, th, width, height, scale)
+	dir := p.tree.effectiveLayoutDir()
+	vpChanged := width != p.lastWidth || height != p.lastHeight || scale != p.lastScale
+	presentSt := presentRestartState{
+		phase1Ran: phase1Ran,
+		vpChanged: vpChanged,
+		width:     width,
+		height:    height,
+		scale:     scale,
+		baseTheme: th,
+		baseDir:   dir,
 	}
+	root = p.runPresentStagesWithRestart(&presentSt)
 	if p.tree.ids.dirty {
 		p.tree.ids.rebuild(root, p.tree.allowDuplicateIDs)
 	}
@@ -215,9 +214,13 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		}
 		p.win.syncMountedActions(root)
 	}
-	if root != nil && p.counters.Layouts != layoutsBefore {
+	if !p.verifyOnly {
+		p.enqueueOverlayPlacedEvents()
+	}
+	if root != nil && presentSt.mainLayoutsChanged {
 		commitPrevBounds(root)
 	}
+	p.commitOverlayBoundsAfterOracle(root, presentSt.overlayLayoutsChanged, presentSt.deactivatedOverlays)
 	if len(p.tree.arena.pendingFree) > 0 {
 		p.tree.arena.drainPendingFree(nil)
 	}
@@ -238,6 +241,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 
 func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32) {
 	p.tree.nodeErrors = p.tree.nodeErrors[:0]
+	p.tree.clearOverlays()
 	clearColor := toSceneColor(th.Background.Resolve(th))
 	needClear := p.render.hasPresented ||
 		p.render.visualStale ||
@@ -259,13 +263,13 @@ func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32)
 	p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
 }
 
-func (p *framePipeline) runPaintPhase(root *RenderNode, th *Theme, width, height, scale float32) {
+func (p *framePipeline) runPaintPhase(root *RenderNode, th *Theme, width, height, scale float32) (restarted bool) {
 	p.checkWritablePhase("runPaintPhase")
 	if root == nil {
-		return
+		return false
 	}
 	if root.dirty&(dirtyPaint|subDirtyPaint) == 0 && !p.render.visualStale {
-		return
+		return false
 	}
 	scale = normalizeScale(scale)
 	physW := int(math.Round(float64(width) * float64(scale)))
@@ -284,6 +288,7 @@ func (p *framePipeline) runPaintPhase(root *RenderNode, th *Theme, width, height
 		app.phase = phasePaint
 	}
 	defer func() {
+		r := recover()
 		if !swapped {
 			p.render.visualStale = true
 		}
@@ -291,18 +296,34 @@ func (p *framePipeline) runPaintPhase(root *RenderNode, th *Theme, width, height
 			app.phase = prevPhase
 			app.exitDeferralScope(swapped)
 		}
+		if r != nil {
+			if isOverlayTopologyRestart(r) {
+				restarted = true
+				return
+			}
+			panic(r)
+		}
 	}()
 	// Clear paint dirty flags before walking so Phase 4a recovery re-marks survive.
 	clearPaintDirty(root)
+	for _, ovID := range p.tree.overlays {
+		clearOverlayPaintDirty(p.tree.arena.resolve(ovID))
+	}
 	p.paintNode(sc, root, th, 1, viewport, scale)
+	for _, ovID := range p.tree.overlays {
+		if p.paintOverlayLayer(sc, p.tree.arena.resolve(ovID), th, viewport, scale) {
+			return true
+		}
+	}
 	p.render.swap()
 	p.render.hasPresented = true
 	p.counters.Paints++
 	swapped = true
+	return false
 }
 
 func (p *framePipeline) paintNode(sc *scene.Scene, n *RenderNode, th *Theme, parentOpacity float32, viewport Rect, scale float32) {
-	if n == nil || n.flags&flagDead != 0 || n.flags&flagHidden != 0 {
+	if n == nil || n.flags&flagDead != 0 || n.flags&flagHidden != 0 || n.isOverlayHost() {
 		return
 	}
 	// Resolve nodeTheme before transparent-host recursion so WithTheme(dark, Mount(...))
@@ -396,7 +417,7 @@ func (p *framePipeline) paintErrorBoundary(
 		return
 	}
 	sc.Rewind(m)
-	if isUncatchablePanic(panicVal) {
+	if isOverlayTopologyRestart(panicVal) || isUncatchablePanic(panicVal) {
 		panic(panicVal)
 	}
 	err := recoveredToError(panicVal)
@@ -456,7 +477,7 @@ func (p *framePipeline) paintFallbackSubtree(
 	defer func() {
 		if r := recover(); r != nil {
 			sc.Rewind(m2)
-			if isUncatchablePanic(r) {
+			if isOverlayTopologyRestart(r) || isUncatchablePanic(r) {
 				panic(r)
 			}
 			fbErr = wrapBoundaryDoubleError(n.boundaryCold().err, recoveredToError(r))
@@ -498,21 +519,49 @@ func (p *framePipeline) runFallbackInPaint(
 	}()
 	appTheme := p.tree.app.Theme()
 	dir := p.tree.effectiveLayoutDir()
+	hadOverlay := subtreeContainsOverlay(n)
 	if fbErr := p.recoverBoundarySingle(n, err, appTheme, dir); fbErr != nil {
 		return fbErr
 	}
-	if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), n, appTheme, dir, false); styleErr != nil {
+	hasOverlay := subtreeContainsOverlay(n)
+	ov := enclosingOverlay(n)
+	if ov != nil {
+		if styleErr := p.runOverlayStylePhaseScoped(ov, n, ov.overlayCold().inheritedCtx, false); styleErr != nil {
+			return styleErr
+		}
+	} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), n, appTheme, dir, false); styleErr != nil {
 		return styleErr
 	}
+	if hadOverlay || hasOverlay {
+		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
+		p.render.visualStale = true
+		committed = true
+		return errOverlayTopologyRestart
+	}
 	vp := visualParent(n)
+	if vp == nil && ov != nil {
+		if ovCold := ov.overlayCold(); ovCold != nil {
+			ovCold.ovDirty |= ovDirtyLayout | ovDirtySummary | ovDirtyPaint
+		}
+		p.tree.markOverlaySubDirty(ov)
+		p.render.visualStale = true
+		committed = true
+		return errOverlayTopologyRestart
+	}
 	isWindowVisualRoot := vp == nil
 	targetRect := origBounds
 	if isWindowVisualRoot {
 		targetRect = viewport
 	}
-	fbLID, layoutErr := p.computeFallbackLayoutScoped(n, targetRect, scale)
+	fbLID, didReset, layoutErr := p.computeFallbackLayoutScoped(n, targetRect, scale)
 	if layoutErr != nil {
 		return layoutErr
+	}
+	if didReset {
+		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
+		p.render.visualStale = true
+		committed = true
+		return errOverlayTopologyRestart
 	}
 	if isWindowVisualRoot {
 		if fbLID == invalidLayoutID || viewport.Empty() {
@@ -529,6 +578,10 @@ func (p *framePipeline) runFallbackInPaint(
 		p.counters.Layouts++
 		if fbLID != invalidLayoutID && !viewport.Empty() {
 			if fbErr := p.paintFallbackSubtree(sc, n, th, parentOpacity, viewport, scale, false, Rect{}); fbErr != nil {
+				if errors.Is(fbErr, errOverlayTopologyRestart) {
+					p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
+					committed = true
+				}
 				return fbErr
 			}
 		}
@@ -540,8 +593,18 @@ func (p *framePipeline) runFallbackInPaint(
 		p.syncVisualParentChildren(vp)
 		fbClip := origClip.Intersect(targetRect)
 		p.summarizeNode(n, th, fbClip, true)
+		if ov != nil {
+			for cur := n.parentPtr; cur != nil && cur != ov; cur = cur.parentPtr {
+				p.aggregateNodeSummary(cur, th, cur.clipRect)
+			}
+			p.aggregateNodeSummary(ov, th, ov.clipRect)
+		}
 		if !fbClip.Empty() {
 			if fbErr := p.paintFallbackSubtree(sc, n, th, parentOpacity, fbClip, scale, true, targetRect); fbErr != nil {
+				if errors.Is(fbErr, errOverlayTopologyRestart) {
+					p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
+					committed = true
+				}
 				return fbErr
 			}
 		}
@@ -740,7 +803,7 @@ func paintTextUnderline(sc *scene.Scene, x, baseY, width, fontSize float32, styl
 }
 
 func clearPaintDirty(n *RenderNode) {
-	if n == nil || n.flags&flagDead != 0 {
+	if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
 		return
 	}
 	n.dirty &^= dirtyPaint | subDirtyPaint

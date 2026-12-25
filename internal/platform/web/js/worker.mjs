@@ -13,7 +13,27 @@ const MAX_CONTACT_SIZE = 16384;
 const MAX_TIMESTAMP_MS = 1e15;
 const MAX_KEY_BYTES = 64;
 const MAX_TEXT_PAYLOAD_BYTES = 61440;
+const MAX_LOCALE_PAYLOAD_BYTES = 4096;
+const MAX_LOCALE_LANGUAGES = 32;
+const MAX_LOCALE_TAG_BYTES = 128;
+const MAX_LOCALE_SEP_BYTES = 16;
+const MIN_TEXT_SCALE = 0.5;
+const MAX_TEXT_SCALE = 4.0;
 const MAX_SAFE_JS_INT_HI = 0x001fffff;
+
+const CLIP_RESULT_QUEUE_MAX = 64;
+const CLIP_RESULT_QUEUE_MAX_BYTES = 112 * 1024 * 1024;
+const CLIP_RESULT_PLACEHOLDER_EXTRA = 96;
+const CLIP_RESULT_BURST_MAX = 4;
+const PASTE_QUEUE_MAX = 4;
+const PASTE_QUEUE_MAX_BYTES = 112 * 1024 * 1024;
+const MAX_CLIP_IMAGE_BYTES = 64 * 1024 * 1024;
+const MAX_CLIP_DATA_BYTES = 16 * 1024 * 1024;
+const CLIP_PLACEHOLDER_BYTES = 64;
+
+const CLIP_ERR_NONE = 0;
+const CLIP_ERR_UNAVAILABLE = 1;
+const CLIP_ERR_DATA_TOO_LARGE = 2;
 
 const MSG_RESIZE = 1;
 const MSG_POINTER = 2;
@@ -25,12 +45,17 @@ const MSG_APPEARANCE = 7;
 const MSG_PAGE_LIFECYCLE = 8;
 const MSG_TEXT_PREEDIT = 9;
 const MSG_TEXT_COMMIT = 10;
+const MSG_SYSTEM_PREFS = 11;
+const MSG_LOCALE = 12;
 const LIFECYCLE_SUSPEND = 1;
 const LIFECYCLE_UNLOAD = 3;
 
 const KEY_HEADER_SIZE = 24;
 const TEXT_PREEDIT_HEADER_SIZE = 24;
 const TEXT_COMMIT_HEADER_SIZE = 24;
+const SYSTEM_PREFS_PAYLOAD_SIZE = 6;
+const LOCALE_HEADER_SIZE = 16;
+const SYSTEM_PREFS_VALID_MASK = 0x1f;
 
 const PTR_MOVE = 1;
 const PTR_CANCEL = 5;
@@ -46,6 +71,7 @@ const KEY_FLAGS_VALID_MASK = 0x3f;
 const SYNC_POLICY_VALID_MASK = 0x01;
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+const utf8Encoder = new TextEncoder();
 
 function safeCall(fn) {
   try {
@@ -195,6 +221,126 @@ function isValidAppearancePacket(u8) {
   );
 }
 
+function isValidSystemPrefsPacket(u8) {
+  if (u8.byteLength !== SYSTEM_PREFS_PAYLOAD_SIZE || u8[0] !== MSG_SYSTEM_PREFS) {
+    return false;
+  }
+  if ((u8[1] & ~SYSTEM_PREFS_VALID_MASK) !== 0) {
+    return false;
+  }
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const scale = dv.getFloat32(2, true);
+  return isFiniteRange(scale, MIN_TEXT_SCALE, MAX_TEXT_SCALE);
+}
+
+function isValidBCP47Basic(s) {
+  if (typeof s !== "string" || s.length === 0 || s.length > MAX_LOCALE_TAG_BYTES) {
+    return false;
+  }
+  let segLen = 0;
+  let segIdx = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s.charCodeAt(i);
+    if (ch === 45) {
+      if (segLen === 0) return false;
+      segLen = 0;
+      segIdx += 1;
+      continue;
+    }
+    const isAlpha = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+    const isDigit = ch >= 48 && ch <= 57;
+    if (segIdx === 0 && !isAlpha) return false;
+    if (!isAlpha && !isDigit) return false;
+    segLen += 1;
+    if (segLen > 8) return false;
+  }
+  return segLen > 0;
+}
+
+function isValidLocaleSep(s) {
+  if (typeof s !== "string") return false;
+  if (utf8Encoder.encode(s).byteLength > MAX_LOCALE_SEP_BYTES) return false;
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return false;
+  }
+  return true;
+}
+
+function isValidGroupingWire(kind, count, repeatLast, u8, sizesOffset) {
+  if (kind === 0 || kind === 1) {
+    if (count !== 0 || repeatLast !== 0) return false;
+    for (let i = 0; i < 8; i += 1) {
+      if (u8[sizesOffset + i] !== 0) return false;
+    }
+    return true;
+  }
+  if (kind === 2) {
+    if (count < 1 || count > 8) return false;
+    for (let i = 0; i < count; i += 1) {
+      const sz = u8[sizesOffset + i];
+      if (sz < 1 || sz > 9) return false;
+    }
+    for (let i = count; i < 8; i += 1) {
+      if (u8[sizesOffset + i] !== 0) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function readLocaleLenStr(u8, pos, maxBytes) {
+  if (u8.byteLength - pos < 2) return null;
+  const dv = new DataView(u8.buffer, u8.byteOffset + pos, 2);
+  const len = dv.getUint16(0, true);
+  if (len > maxBytes || u8.byteLength - pos - 2 < len) return null;
+  try {
+    const str = utf8Decoder.decode(u8.subarray(pos + 2, pos + 2 + len));
+    return { str, nextPos: pos + 2 + len };
+  } catch {
+    return null;
+  }
+}
+
+function isValidLocalePacket(u8, pos) {
+  const rem = u8.byteLength - pos;
+  if (rem < LOCALE_HEADER_SIZE) return 0;
+  const kind = u8[pos + 3];
+  const count = u8[pos + 4];
+  const repeatLast = u8[pos + 5];
+  const hourCycle = u8[pos + 1];
+  const firstWeekday = u8[pos + 2];
+  const dv = new DataView(u8.buffer, u8.byteOffset + pos, LOCALE_HEADER_SIZE);
+  const langCount = dv.getUint16(14, true);
+  if (
+    (hourCycle !== 0 && hourCycle !== 12 && hourCycle !== 24) ||
+    firstWeekday > 7 ||
+    !isValidBoolByte(repeatLast) ||
+    !isValidGroupingWire(kind, count, repeatLast, u8, pos + 6) ||
+    langCount > MAX_LOCALE_LANGUAGES
+  ) {
+    return 0;
+  }
+  let cur = pos + LOCALE_HEADER_SIZE;
+  const reg = readLocaleLenStr(u8, cur, MAX_LOCALE_TAG_BYTES);
+  if (!reg || (reg.str !== "" && !isValidBCP47Basic(reg.str))) return 0;
+  cur = reg.nextPos;
+  const dec = readLocaleLenStr(u8, cur, MAX_LOCALE_SEP_BYTES);
+  if (!dec || !isValidLocaleSep(dec.str)) return 0;
+  cur = dec.nextPos;
+  const grp = readLocaleLenStr(u8, cur, MAX_LOCALE_SEP_BYTES);
+  if (!grp || !isValidLocaleSep(grp.str)) return 0;
+  cur = grp.nextPos;
+  for (let i = 0; i < langCount; i += 1) {
+    const lang = readLocaleLenStr(u8, cur, MAX_LOCALE_TAG_BYTES);
+    if (!lang || !isValidBCP47Basic(lang.str)) return 0;
+    cur = lang.nextPos;
+  }
+  const total = cur - pos;
+  if (total > MAX_LOCALE_PAYLOAD_BYTES) return 0;
+  return total;
+}
+
 function isValidKeyPacket(u8, pos) {
   if (u8.byteLength - pos < KEY_HEADER_SIZE) return 0;
   const flags = u8[pos + 1];
@@ -310,6 +456,13 @@ function validateOneMessageSize(u8, pos) {
       return isValidTextPreeditPacket(u8, pos);
     case MSG_TEXT_COMMIT:
       return isValidTextCommitPacket(u8, pos);
+    case MSG_SYSTEM_PREFS:
+      return u8.byteLength - pos >= SYSTEM_PREFS_PAYLOAD_SIZE &&
+        isValidSystemPrefsPacket(u8.subarray(pos, pos + SYSTEM_PREFS_PAYLOAD_SIZE))
+        ? SYSTEM_PREFS_PAYLOAD_SIZE
+        : 0;
+    case MSG_LOCALE:
+      return isValidLocalePacket(u8, pos);
     default:
       return 0;
   }
@@ -354,8 +507,71 @@ function toUint8View(buf) {
   return null;
 }
 
+function isPositiveSafeInt(v) {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
+}
+
+function isNonNegSafeInt(v) {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+
+function estimateStringBytes(s) {
+  return typeof s === "string" ? utf8Encoder.encode(s).byteLength : 0;
+}
+
+function estimatePasteBytes(msg) {
+  let total = estimateStringBytes(msg.text) + estimateStringBytes(msg.html);
+  if (Array.isArray(msg.urls)) {
+    for (let i = 0; i < msg.urls.length; i += 1) {
+      total += estimateStringBytes(msg.urls[i]);
+    }
+  }
+  const img = msg.imageBytes;
+  if (img && typeof img.byteLength === "number" && img.byteLength > 0) {
+    total += img.byteLength;
+  }
+  return total;
+}
+
+function estimateReadResultBytes(msg) {
+  let total = estimateStringBytes(msg.text) + estimateStringBytes(msg.html);
+  if (msg.imageBytes && typeof msg.imageBytes.byteLength === "number") {
+    total += msg.imageBytes.byteLength;
+  }
+  if (Array.isArray(msg.customEntries)) {
+    for (let i = 0; i < msg.customEntries.length; i += 1) {
+      const b = msg.customEntries[i]?.bytes;
+      if (b && typeof b.byteLength === "number") total += b.byteLength;
+    }
+  }
+  return Math.max(CLIP_PLACEHOLDER_BYTES, total);
+}
+
+function isValidStandaloneUint8(view, wasmMemory) {
+  const ab = view.buffer;
+  return (
+    ab instanceof ArrayBuffer &&
+    ab !== wasmMemory?.buffer &&
+    view.byteOffset === 0 &&
+    view.byteLength === ab.byteLength
+  );
+}
+
+function toIndependentUint8(raw, wasmMemory, transferSet) {
+  const view = toUint8View(raw);
+  if (!view || view.byteLength === 0) return null;
+  let out = view;
+  if (!isValidStandaloneUint8(view, wasmMemory)) {
+    out = view.slice();
+  }
+  if (out.buffer instanceof ArrayBuffer && out.buffer !== wasmMemory?.buffer) {
+    transferSet.add(out.buffer);
+  }
+  return out;
+}
+
 export function createWorkerRuntime(deps = {}) {
-  const post = deps.post ?? ((msg) => postMessage(msg));
+  const post = deps.post ?? ((msg, transfer) => (transfer && transfer.length > 0 ? postMessage(msg, transfer) : postMessage(msg)));
   const requestRAFImpl = deps.requestRAF ?? ((cb) => requestAnimationFrame(cb));
   const cancelRAFImpl = deps.cancelRAF ?? ((id) => cancelAnimationFrame(id));
   const clearTimeoutImpl = deps.clearTimeout ?? ((id) => clearTimeout(id));
@@ -368,6 +584,7 @@ export function createWorkerRuntime(deps = {}) {
   let terminalSent = false;
 
   let callbacks = null;
+  let clipboardHandler = null;
   let activeRafID = null;
   let initState = {};
   let wasmMemory = null;
@@ -376,27 +593,51 @@ export function createWorkerRuntime(deps = {}) {
   const canvases = new Map();
   const activeGPUExecutors = new Set();
 
-  // Single-order edgeQueue carries MsgResize together with input events so
-  // Down -> Resize -> Up ordering is preserved. stickyUnload and
-  // pendingAppearance remain dedicated snapshot slots.
+  // Single-order edgeQueue carries { kind: "ctrl", u8 } and { kind: "paste", msg, bytes }
+  // so TextCommit -> Paste -> Key ordering is preserved under independent quotas.
+  let pendingPrefs = null;
   let pendingAppearance = null;
+  let pendingLocale = null;
   let stickyUnload = null;
+  const clipResultQueue = [];
+  let normalClipResultCount = 0;
+  let clipResultBytes = 0;
+  let clipResultBurst = 0;
   const edgeQueue = [];
   let edgeQueueBytes = 0;
+  let pasteQueueCount = 0;
+  let pasteQueueBytes = 0;
   let draining = false;
   let drainScheduled = false;
 
+  function postWithTransfer(msg, transfer) {
+    if (transfer && transfer.length > 0) {
+      post(msg, transfer);
+      return;
+    }
+    post(msg);
+  }
+
   function clearInbox() {
+    pendingPrefs = null;
     pendingAppearance = null;
+    pendingLocale = null;
     stickyUnload = null;
+    clipResultQueue.length = 0;
+    normalClipResultCount = 0;
+    clipResultBytes = 0;
+    clipResultBurst = 0;
     edgeQueue.length = 0;
     edgeQueueBytes = 0;
+    pasteQueueCount = 0;
+    pasteQueueBytes = 0;
   }
 
   function localStop() {
     if (hostDisposed) return;
     hostDisposed = true;
     callbacks = null;
+    clipboardHandler = null;
     clearInbox();
     if (activeRafID !== null) {
       const id = activeRafID;
@@ -438,27 +679,84 @@ export function createWorkerRuntime(deps = {}) {
     }));
   }
 
+  function hasOtherReadyWork() {
+    return (
+      pendingPrefs !== null ||
+      pendingAppearance !== null ||
+      pendingLocale !== null ||
+      (edgeQueue.length > 0 && (edgeQueue[0].kind === "ctrl" || clipboardHandler !== null))
+    );
+  }
+
+  function shiftClipResult() {
+    const entry = clipResultQueue.shift();
+    if (!entry.placeholder) {
+      normalClipResultCount -= 1;
+      clipResultBytes -= entry.bytes;
+      if (clipResultBytes < 0) clipResultBytes = 0;
+    }
+    return entry.msg;
+  }
+
   function drainInbox() {
     if (draining || hostDisposed || terminalSent || !callbacks) return;
     draining = true;
     try {
       while (!hostDisposed && !terminalSent && callbacks) {
-        let next = null;
         if (stickyUnload !== null) {
-          next = stickyUnload;
+          const next = stickyUnload;
           clearInbox();
-        } else if (pendingAppearance !== null) {
-          next = pendingAppearance;
+          if (typeof callbacks.onMessage === "function") callbacks.onMessage(next);
+          continue;
+        }
+        const otherReady = hasOtherReadyWork();
+        if (
+          clipResultQueue.length > 0 &&
+          clipboardHandler !== null &&
+          (clipResultBurst < CLIP_RESULT_BURST_MAX || !otherReady)
+        ) {
+          clipResultBurst = otherReady ? clipResultBurst + 1 : 0;
+          const res = shiftClipResult();
+          clipboardHandler(res);
+          continue;
+        }
+        if (pendingPrefs !== null) {
+          const next = pendingPrefs;
+          pendingPrefs = null;
+          clipResultBurst = 0;
+          if (typeof callbacks.onMessage === "function") callbacks.onMessage(next);
+          continue;
+        }
+        if (pendingAppearance !== null) {
+          const next = pendingAppearance;
           pendingAppearance = null;
-        } else if (edgeQueue.length > 0) {
-          next = edgeQueue.shift();
-          edgeQueueBytes -= next.byteLength;
-        } else {
+          clipResultBurst = 0;
+          if (typeof callbacks.onMessage === "function") callbacks.onMessage(next);
+          continue;
+        }
+        if (pendingLocale !== null) {
+          const next = pendingLocale;
+          pendingLocale = null;
+          clipResultBurst = 0;
+          if (typeof callbacks.onMessage === "function") callbacks.onMessage(next);
+          continue;
+        }
+        if (edgeQueue.length === 0) {
           break;
         }
-        const cb = callbacks.onMessage;
-        if (typeof cb === "function") {
-          cb(next);
+        if (edgeQueue[0].kind === "paste" && clipboardHandler === null) {
+          break;
+        }
+        const item = edgeQueue.shift();
+        clipResultBurst = 0;
+        if (item.kind === "paste") {
+          pasteQueueCount -= 1;
+          pasteQueueBytes -= item.bytes;
+          if (pasteQueueBytes < 0) pasteQueueBytes = 0;
+          clipboardHandler(item.msg);
+        } else {
+          edgeQueueBytes -= item.u8.byteLength;
+          if (typeof callbacks.onMessage === "function") callbacks.onMessage(item.u8);
         }
       }
     } finally {
@@ -477,7 +775,9 @@ export function createWorkerRuntime(deps = {}) {
 
   function tryCoalesceTail(u8) {
     if (edgeQueue.length === 0) return false;
-    const tail = edgeQueue[edgeQueue.length - 1];
+    const entry = edgeQueue[edgeQueue.length - 1];
+    if (entry.kind !== "ctrl") return false;
+    const tail = entry.u8;
     if (tail.byteLength === 21 && tail[0] === MSG_RESIZE && u8.byteLength === 21 && u8[0] === MSG_RESIZE) {
       tail.set(u8);
       return true;
@@ -516,7 +816,7 @@ export function createWorkerRuntime(deps = {}) {
     if (nextBytes > EDGE_QUEUE_MAX_BYTES) {
       return false;
     }
-    edgeQueue[edgeQueue.length - 1] = u8;
+    edgeQueue[edgeQueue.length - 1] = { kind: "ctrl", u8 };
     edgeQueueBytes = nextBytes;
     return true;
   }
@@ -585,8 +885,27 @@ export function createWorkerRuntime(deps = {}) {
       scheduleDrain();
       return;
     }
+    if (u8.byteLength === SYSTEM_PREFS_PAYLOAD_SIZE && op === MSG_SYSTEM_PREFS) {
+      if (isValidSystemPrefsPacket(u8)) {
+        pendingPrefs = u8.slice();
+        pendingAppearance = null;
+      }
+      scheduleDrain();
+      return;
+    }
     if (u8.byteLength === 3 && op === MSG_APPEARANCE) {
-      if (isValidAppearancePacket(u8)) pendingAppearance = u8;
+      if (isValidAppearancePacket(u8)) {
+        if (pendingPrefs !== null) {
+          pendingPrefs[1] = (pendingPrefs[1] & ~0x03) | (u8[1] ? 1 : 0) | (u8[2] ? 2 : 0);
+        } else {
+          pendingAppearance = u8;
+        }
+      }
+      scheduleDrain();
+      return;
+    }
+    if (op === MSG_LOCALE && u8.byteLength <= MAX_LOCALE_PAYLOAD_BYTES && isValidLocalePacket(u8, 0) === u8.byteLength) {
+      pendingLocale = u8;
       scheduleDrain();
       return;
     }
@@ -601,9 +920,90 @@ export function createWorkerRuntime(deps = {}) {
       finishTerminal(1, "input queue overflow");
       return;
     }
-    edgeQueue.push(u8);
+    edgeQueue.push({ kind: "ctrl", u8 });
     edgeQueueBytes += u8.byteLength;
     scheduleDrain();
+  }
+
+  function pushClipResult(msg, bytes, placeholder) {
+    if (clipResultQueue.length >= CLIP_RESULT_QUEUE_MAX + CLIP_RESULT_PLACEHOLDER_EXTRA) {
+      return;
+    }
+    clipResultQueue.push({ msg, bytes, placeholder });
+    if (!placeholder) {
+      normalClipResultCount += 1;
+      clipResultBytes += bytes;
+    }
+  }
+
+  function enqueueClipResultPlaceholder(isRead, id, errCode) {
+    if (isRead) {
+      pushClipResult({
+        type: "clipboardReadResult",
+        reqID: id,
+        errCode,
+        text: "",
+        html: "",
+        imageType: "",
+        imageBytes: null,
+        customEntries: [],
+      }, CLIP_PLACEHOLDER_BYTES, true);
+      return;
+    }
+    pushClipResult({
+      type: "clipboardWriteResult",
+      writeGen: id,
+      ok: false,
+      writtenMask: 0,
+      errCode,
+    }, CLIP_PLACEHOLDER_BYTES, true);
+  }
+
+  function enqueueStructuredMessage(data) {
+    if (hostDisposed || terminalSent || !data || typeof data !== "object") return;
+    if (data.type === "paste") {
+      if (
+        !isPositiveSafeInt(data.seq) ||
+        !isNonNegSafeInt(data.sessionGen) ||
+        !isNonNegSafeInt(data.policyGen) ||
+        typeof data.async !== "boolean"
+      ) {
+        return;
+      }
+      const bytes = estimatePasteBytes(data);
+      if (bytes <= 0 || bytes > PASTE_QUEUE_MAX_BYTES || pasteQueueCount >= PASTE_QUEUE_MAX || pasteQueueBytes + bytes > PASTE_QUEUE_MAX_BYTES) {
+        return;
+      }
+      edgeQueue.push({ kind: "paste", msg: data, bytes });
+      pasteQueueCount += 1;
+      pasteQueueBytes += bytes;
+      scheduleDrain();
+      return;
+    }
+    if (data.type === "clipboardWriteResult") {
+      if (!isPositiveSafeInt(data.writeGen)) return;
+      const valid = typeof data.ok === "boolean" && isNonNegSafeInt(data.writtenMask);
+      if (!valid || normalClipResultCount >= CLIP_RESULT_QUEUE_MAX || clipResultBytes + CLIP_PLACEHOLDER_BYTES > CLIP_RESULT_QUEUE_MAX_BYTES) {
+        enqueueClipResultPlaceholder(false, data.writeGen, valid ? CLIP_ERR_DATA_TOO_LARGE : CLIP_ERR_UNAVAILABLE);
+      } else {
+        pushClipResult(data, CLIP_PLACEHOLDER_BYTES, false);
+      }
+      scheduleDrain();
+      return;
+    }
+    if (data.type === "clipboardReadResult") {
+      if (!isPositiveSafeInt(data.reqID)) return;
+      const estBytes = estimateReadResultBytes(data);
+      const validErr = isNonNegSafeInt(data.errCode);
+      const imgLen = data.imageBytes && typeof data.imageBytes.byteLength === "number" ? data.imageBytes.byteLength : 0;
+      const valid = validErr && estBytes <= CLIP_RESULT_QUEUE_MAX_BYTES && imgLen <= MAX_CLIP_IMAGE_BYTES;
+      if (!valid || normalClipResultCount >= CLIP_RESULT_QUEUE_MAX || clipResultBytes + estBytes > CLIP_RESULT_QUEUE_MAX_BYTES) {
+        enqueueClipResultPlaceholder(true, data.reqID, validErr ? CLIP_ERR_DATA_TOO_LARGE : CLIP_ERR_UNAVAILABLE);
+      } else {
+        pushClipResult(data, estBytes, false);
+      }
+      scheduleDrain();
+    }
   }
 
   const host = Object.freeze({
@@ -677,6 +1077,44 @@ export function createWorkerRuntime(deps = {}) {
         caretY: snap.caretY,
         caretH: snap.caretH,
       });
+    },
+    setClipboardHandler(fn) {
+      if (hostDisposed || terminalSent) return;
+      clipboardHandler = typeof fn === "function" ? fn : null;
+      scheduleDrain();
+    },
+    writeClipboard(writeGen, payload) {
+      if (hostDisposed || !isPositiveSafeInt(writeGen) || !payload || typeof payload !== "object") return;
+      const transferSet = new Set();
+      const pngBytes = toIndependentUint8(payload.pngBytes, wasmMemory, transferSet);
+      const customEntries = [];
+      if (Array.isArray(payload.customEntries)) {
+        for (let i = 0; i < payload.customEntries.length; i += 1) {
+          const entry = payload.customEntries[i];
+          if (!entry || typeof entry.mime !== "string") continue;
+          const bytes = toIndependentUint8(entry.bytes, wasmMemory, transferSet);
+          if (bytes) {
+            customEntries.push({ mime: entry.mime, bytes });
+          }
+        }
+      }
+      postWithTransfer({
+        type: "writeClipboard",
+        writeGen,
+        hasText: Boolean(payload.hasText),
+        text: typeof payload.text === "string" ? payload.text : "",
+        html: typeof payload.html === "string" ? payload.html : "",
+        pngBytes,
+        customEntries,
+      }, Array.from(transferSet));
+    },
+    clearClipboard(writeGen) {
+      if (hostDisposed || !isPositiveSafeInt(writeGen)) return;
+      post({ type: "clearClipboard", writeGen });
+    },
+    readClipboard(reqID, wantMask) {
+      if (hostDisposed || !isPositiveSafeInt(reqID)) return;
+      post({ type: "readClipboard", reqID, wantMask: Number(wantMask) & 0xff });
     },
     showFatal(title, message) {
       if (terminalSent) return;
@@ -754,6 +1192,7 @@ export function createWorkerRuntime(deps = {}) {
   return {
     host,
     enqueueMessage,
+    enqueueStructuredMessage,
     localStop,
     finishTerminal,
     runInstance,
@@ -763,7 +1202,14 @@ export function createWorkerRuntime(deps = {}) {
         terminalSent,
         edgeQueueBytes,
         edgeQueueLen: edgeQueue.length,
+        pasteQueueCount,
+        pasteQueueBytes,
+        clipResultLen: clipResultQueue.length,
+        normalClipResultCount,
+        clipResultBytes,
+        hasPendingPrefs: pendingPrefs !== null,
         hasPendingAppearance: pendingAppearance !== null,
+        hasPendingLocale: pendingLocale !== null,
         hasStickyUnload: stickyUnload !== null,
         activeGPUExecutorsSize: activeGPUExecutors.size,
       };
@@ -809,6 +1255,14 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
       return;
     }
     if (runtime) {
+      if (
+        data &&
+        typeof data === "object" &&
+        (data.type === "paste" || data.type === "clipboardWriteResult" || data.type === "clipboardReadResult")
+      ) {
+        runtime.enqueueStructuredMessage(data);
+        return;
+      }
       runtime.enqueueMessage(data);
     }
   };

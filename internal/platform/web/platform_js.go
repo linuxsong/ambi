@@ -46,15 +46,32 @@ type pendingRAFEvent struct {
 	tsMs   float64
 }
 
-// Platform implements platform.Platform and platform.FatalMessageBox on top
-// of the Worker-side frozen 12-method globalThis.__ambiPlatformHost bridge.
+type inboundKind uint8
+
+const (
+	inboundControl inboundKind = iota + 1
+	inboundPaste
+)
+
+type inboundItem struct {
+	kind     inboundKind
+	batch    []byte
+	paste    webPasteMsg
+	estBytes int
+}
+
+// Platform implements platform.Platform, platform.FatalMessageBox,
+// platform.SystemPreferencesSource, platform.LocaleSource,
+// platform.LocaleWatcher, platform.LocaleDatePreferences,
+// platform.LocaleNumberPreferences, and platform.Clipboard on top of the
+// Worker-side frozen globalThis.__ambiPlatformHost bridge.
 type Platform struct {
 	// Lifecycle state (SSOT row 1).
 	state         atomic.Uint32
 	quitRequested atomic.Bool
 	fatalShown    atomic.Bool
 
-	// Host bridge and resident JS callbacks (SSOT row 2).
+	// Host bridge and resident JS callbacks (SSOT row 10).
 	host        js.Value
 	perf        js.Value
 	jsFuncs     []js.Func
@@ -62,28 +79,34 @@ type Platform struct {
 	u8Ctor      js.Value
 	u8Clamped   js.Value
 
-	// Queues and wakeup channel (SSOT row 3).
+	// Queues and wakeup channel (SSOT rows 5 & 6).
 	mu         sync.Mutex
 	postQueue  []func()
-	inQueue    [][]byte
+	inQueue    []inboundItem
 	pendingRAF pendingRAFEvent
 	wakeup     chan struct{}
 
-	// Single-window state and latest host geometry (SSOT row 4, UI thread only).
+	// Single-window state and latest host geometry (UI thread only).
 	win        *Window
 	winCreated bool
 	latestGeom geomState
 
-	// Preferences and application handler (SSOT row 6, UI thread only).
-	dark            bool
-	reducedMotion   bool
-	appearanceWatch func()
-	appHandler      platform.AppHandler
+	// Preferences, locale, clipboard, and application handler (SSOT rows 1..6).
+	prefs      webPrefsState
+	locale     webLocaleState
+	clip       webClipboardState
+	appHandler platform.AppHandler
 }
 
 var (
-	_ platform.Platform        = (*Platform)(nil)
-	_ platform.FatalMessageBox = (*Platform)(nil)
+	_ platform.Platform                = (*Platform)(nil)
+	_ platform.FatalMessageBox         = (*Platform)(nil)
+	_ platform.SystemPreferencesSource = (*Platform)(nil)
+	_ platform.LocaleSource            = (*Platform)(nil)
+	_ platform.LocaleWatcher           = (*Platform)(nil)
+	_ platform.LocaleDatePreferences   = (*Platform)(nil)
+	_ platform.LocaleNumberPreferences = (*Platform)(nil)
+	_ platform.Clipboard               = (*Platform)(nil)
 )
 
 // New constructs a Web Platform bound to globalThis.__ambiPlatformHost.
@@ -93,9 +116,11 @@ func New() *Platform {
 
 func newWithHost(host js.Value) *Platform {
 	return &Platform{
-		host:   host,
-		perf:   js.Global().Get("performance"),
-		wakeup: make(chan struct{}, 1),
+		host:      host,
+		perf:      js.Global().Get("performance"),
+		u8Ctor:    js.Global().Get("Uint8Array"),
+		u8Clamped: js.Global().Get("Uint8ClampedArray"),
+		wakeup:    make(chan struct{}, 1),
 		latestGeom: geomState{
 			width:      1,
 			height:     1,
@@ -104,6 +129,8 @@ func newWithHost(host js.Value) *Platform {
 			physH:      1,
 			docVisible: true,
 		},
+		prefs: newWebPrefsState(),
+		clip:  newWebClipboardState(),
 	}
 }
 
@@ -177,6 +204,7 @@ func (p *Platform) Run(ready func()) error {
 
 	p.applyInitialState()
 	p.installJSFuncs()
+	p.callHostSafe("setClipboardHandler", p.jsFuncs[2])
 	p.host.Call("attach", p.jsFuncs[0], p.jsFuncs[1])
 
 	if !p.fatalShown.Load() && !p.quitRequested.Load() && ready != nil {
@@ -197,6 +225,13 @@ func (p *Platform) teardown(firstPanic *any, hasPanic *bool) {
 
 	if w := p.win; w != nil && !w.closed {
 		runRecover(w.Close, firstPanic, hasPanic)
+	}
+	p.prefs.clearWatchers()
+	p.locale.clearWatchers()
+	canceledReads := p.clip.beginTeardown()
+	for _, done := range canceledReads {
+		cb := done
+		runRecover(func() { cb(platform.ClipboardData{}, platform.ErrCanceled) }, firstPanic, hasPanic)
 	}
 	p.clearQueues()
 	runRecover(func() { p.callHostSafe("dispose") }, firstPanic, hasPanic)
@@ -224,19 +259,21 @@ func (p *Platform) clearQueues() {
 	p.postQueue = nil
 	p.inQueue = nil
 	p.pendingRAF = pendingRAFEvent{}
+	p.clip.clearQueuesLocked()
 	p.mu.Unlock()
 }
 
 func (p *Platform) installJSFuncs() {
-	p.u8Ctor = js.Global().Get("Uint8Array")
-	p.u8Clamped = js.Global().Get("Uint8ClampedArray")
 	onMessage := js.FuncOf(func(_ js.Value, args []js.Value) any {
 		return p.handleJSMessage(args)
 	})
 	onRAF := js.FuncOf(func(_ js.Value, args []js.Value) any {
 		return p.handleJSRAF(args)
 	})
-	p.jsFuncs = []js.Func{onMessage, onRAF}
+	onClipboard := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		return p.handleJSClipboard(args)
+	})
+	p.jsFuncs = []js.Func{onMessage, onRAF, onClipboard}
 	p.liveFuncCnt.Store(int32(len(p.jsFuncs)))
 }
 
@@ -288,8 +325,15 @@ func (p *Platform) applyInitialState() {
 	}
 	p.latestGeom.focused = jsBoolProp(st, "focused", false)
 	p.latestGeom.docVisible = jsBoolProp(st, "docVisible", true)
-	p.dark = jsBoolProp(st, "dark", false)
-	p.reducedMotion = jsBoolProp(st, "reducedMotion", false)
+	prefsPacket, _ := p.parseJSBytesOpt(st.Get("prefsPacket"), SystemPrefsPayloadSize)
+	p.prefs.applyInitial(
+		jsBoolProp(st, "dark", false),
+		jsBoolProp(st, "reducedMotion", false),
+		prefsPacket,
+	)
+	if localePacket, ok := p.parseJSBytesOpt(st.Get("localePacket"), MaxLocalePayloadBytes); ok {
+		p.locale.applyInitial(localePacket)
+	}
 }
 
 func jsNumProp(v js.Value, key string) float64 {
@@ -350,7 +394,7 @@ func (p *Platform) handleJSMessage(args []js.Value) any {
 
 	p.mu.Lock()
 	if p.state.Load() == platRunning && !p.quitRequested.Load() {
-		p.inQueue = append(p.inQueue, buf)
+		p.inQueue = append(p.inQueue, inboundItem{kind: inboundControl, batch: buf})
 	}
 	p.mu.Unlock()
 	p.signalWakeup()
@@ -391,34 +435,81 @@ func (p *Platform) signalWakeup() {
 }
 
 func (p *Platform) dispatchOnce() bool {
-	if batch, ok := p.popInbound(); ok {
-		p.handleInboundBatch(batch)
+	if res, ok := p.popClipResultWithinBudget(); ok {
+		p.applyClipResult(res)
+		return true
+	}
+	if item, ok := p.popInbound(); ok {
+		p.resetClipResultBurst()
+		if item.kind == inboundPaste {
+			if w := p.win; w != nil && !w.closed {
+				w.handlePaste(item.paste)
+			}
+		} else {
+			p.handleInboundBatch(item.batch)
+		}
 		return true
 	}
 	if fn, ok := p.popPosted(); ok {
+		p.resetClipResultBurst()
 		fn()
 		return true
 	}
 	if ev, ok := p.takePendingRAF(); ok {
+		p.resetClipResultBurst()
 		p.handleRAF(ev.ticket, ev.tsMs)
+		return true
+	}
+	if res, ok := p.popClipResultFallback(); ok {
+		p.applyClipResult(res)
 		return true
 	}
 	return false
 }
 
-func (p *Platform) popInbound() ([]byte, bool) {
+func (p *Platform) resetClipResultBurst() {
+	p.mu.Lock()
+	p.clip.clipResultBurst = 0
+	p.mu.Unlock()
+}
+
+func (p *Platform) popClipResultWithinBudget() (webClipResult, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.clip.clipResults) == 0 || p.clip.clipResultBurst >= maxClipResultBurst {
+		return webClipResult{}, false
+	}
+	res, ok := p.clip.popClipResultLocked()
+	if ok {
+		p.clip.clipResultBurst++
+	}
+	return res, ok
+}
+
+func (p *Platform) popClipResultFallback() (webClipResult, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	res, ok := p.clip.popClipResultLocked()
+	p.clip.clipResultBurst = 0
+	return res, ok
+}
+
+func (p *Platform) popInbound() (inboundItem, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.inQueue) == 0 {
-		return nil, false
+		return inboundItem{}, false
 	}
-	batch := p.inQueue[0]
-	p.inQueue[0] = nil
+	item := p.inQueue[0]
+	p.inQueue[0] = inboundItem{}
 	p.inQueue = p.inQueue[1:]
 	if len(p.inQueue) == 0 {
 		p.inQueue = nil
 	}
-	return batch, true
+	if item.kind == inboundPaste {
+		p.clip.notePasteDequeuedLocked(item.estBytes)
+	}
+	return item, true
 }
 
 func (p *Platform) popPosted() (func(), bool) {
@@ -486,6 +577,9 @@ func (p *Platform) applyControlMessage(msg ControlMessage) {
 		}
 	case MsgFocus:
 		p.latestGeom.focused = msg.Focused
+		if !msg.Focused {
+			p.sendReadDispatches(p.clip.onFocusLost())
+		}
 		w := p.win
 		if w == nil || w.closed {
 			return
@@ -510,13 +604,15 @@ func (p *Platform) applyControlMessage(msg ControlMessage) {
 	case MsgVisibility:
 		p.setDocVisible(msg.DocVisible)
 	case MsgAppearance:
-		if msg.Dark == p.dark && msg.ReducedMotion == p.reducedMotion {
-			return
-		}
-		p.dark = msg.Dark
-		p.reducedMotion = msg.ReducedMotion
-		if p.appearanceWatch != nil {
-			p.appearanceWatch()
+		appearChanged, prefsChanged := p.prefs.applyAppearance(msg.Dark, msg.ReducedMotion)
+		p.prefs.notify(appearChanged, prefsChanged, p.quitRequested.Load)
+	case MsgSystemPrefs:
+		appearChanged, prefsChanged := p.prefs.applySystemPrefs(msg)
+		p.prefs.notify(appearChanged, prefsChanged, p.quitRequested.Load)
+	case MsgLocale:
+		if msg.Locale != nil {
+			changed := p.locale.applyLocale(*msg.Locale)
+			p.locale.notify(changed, p.quitRequested.Load)
 		}
 	case MsgPageLifecycle:
 		p.applyPageLifecycle(msg)
@@ -572,6 +668,9 @@ func (p *Platform) handleUnload() {
 func (p *Platform) setDocVisible(visible bool) {
 	prev := p.latestGeom.docVisible
 	p.latestGeom.docVisible = visible
+	if !visible {
+		p.sendReadDispatches(p.clip.onFocusLost())
+	}
 	w := p.win
 	if w == nil || w.closed || prev == visible {
 		return
@@ -701,14 +800,6 @@ func (p *Platform) DoubleClickInterval() time.Duration {
 	return platform.DefaultDoubleClickInterval
 }
 
-// ReadClipboard returns ("", false) in stage 1B-1.
-func (p *Platform) ReadClipboard() (string, bool) {
-	return "", false
-}
-
-// WriteClipboard is a no-op in stage 1B-1.
-func (p *Platform) WriteClipboard(string) {}
-
 // OpenFiles reports ErrCanceled when ctx is already canceled or ErrUnsupported
 // otherwise, dispatched asynchronously on the UI thread via Post.
 func (p *Platform) OpenFiles(ctx context.Context, _ platform.OpenOptions, done func(paths []string, err error)) {
@@ -741,15 +832,18 @@ func (p *Platform) SetMenus([]platform.Menu, func(string)) {}
 // MotionMode reports MotionWithoutMovement when forceReduction or the browser's
 // prefers-reduced-motion preference is active, and MotionFull otherwise.
 func (p *Platform) MotionMode(forceReduction bool) platform.MotionMode {
-	if forceReduction || (p != nil && p.reducedMotion) {
-		return platform.MotionWithoutMovement
+	if p == nil {
+		if forceReduction {
+			return platform.MotionWithoutMovement
+		}
+		return platform.MotionFull
 	}
-	return platform.MotionFull
+	return p.prefs.motionMode(forceReduction)
 }
 
 // DarkAppearance reports the browser's prefers-color-scheme: dark value.
 func (p *Platform) DarkAppearance() bool {
-	return p != nil && p.dark
+	return p != nil && p.prefs.dark
 }
 
 // WatchAppearance replaces the appearance and motion change callback.
@@ -757,7 +851,57 @@ func (p *Platform) WatchAppearance(changed func()) {
 	if p == nil {
 		return
 	}
-	p.appearanceWatch = changed
+	p.prefs.appearanceWatch = changed
+}
+
+// SystemPreferences returns the latest normalized browser system preferences.
+func (p *Platform) SystemPreferences() platform.SystemPreferencesSnapshot {
+	if p == nil {
+		base := newWebPrefsState()
+		return base.snapshot()
+	}
+	return p.prefs.snapshot()
+}
+
+// WatchSystemPreferences replaces the system preferences change callback.
+func (p *Platform) WatchSystemPreferences(changed func()) {
+	if p == nil {
+		return
+	}
+	p.prefs.prefsWatch = changed
+}
+
+// SystemLocale returns a deep copy of the user's browser languages and
+// regional formatting locale.
+func (p *Platform) SystemLocale() platform.LocaleSnapshot {
+	if p == nil {
+		return platform.LocaleSnapshot{}
+	}
+	return p.locale.systemLocale()
+}
+
+// WatchLocale replaces the locale change callback.
+func (p *Platform) WatchLocale(changed func()) {
+	if p == nil {
+		return
+	}
+	p.locale.localeWatch = changed
+}
+
+// DatePreferences returns browser date/time formatting preferences.
+func (p *Platform) DatePreferences() platform.DatePreferences {
+	if p == nil {
+		return platform.DatePreferences{}
+	}
+	return p.locale.datePreferences()
+}
+
+// NumberPreferences returns browser decimal and digit grouping preferences.
+func (p *Platform) NumberPreferences() platform.NumberPreferences {
+	if p == nil {
+		return platform.NumberPreferences{}
+	}
+	return p.locale.numberPreferences()
 }
 
 // SetAppHandler installs the receiver of application lifecycle events.

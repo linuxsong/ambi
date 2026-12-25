@@ -1,0 +1,456 @@
+package web
+
+import (
+	"bytes"
+	"errors"
+	"image"
+	"sync/atomic"
+	"testing"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+type fakePendingImage struct {
+	done    chan struct{}
+	png     []byte
+	cancels atomic.Int32
+}
+
+func newFakePendingImage(ready bool, png []byte) *fakePendingImage {
+	ch := make(chan struct{})
+	if ready {
+		close(ch)
+	}
+	return &fakePendingImage{done: ch, png: png}
+}
+
+func (f *fakePendingImage) Done() <-chan struct{} { return f.done }
+func (f *fakePendingImage) PNG() []byte           { <-f.done; return f.png }
+func (f *fakePendingImage) Image() image.Image    { return nil }
+func (f *fakePendingImage) Cancel() {
+	f.cancels.Add(1)
+	select {
+	case <-f.done:
+	default:
+		close(f.done)
+	}
+}
+
+func TestClipboardStateLosslessFIFOSeatsAndUnsupported(t *testing.T) {
+	s := newWebClipboardState()
+
+	// Reject URLs and Files synchronously with ErrUnsupported.
+	if _, err := s.prepareWrite(platform.ClipboardData{URLs: []string{"https://example.com"}}, false); !errors.Is(err, platform.ErrUnsupported) {
+		t.Fatalf("URLs write err = %v, want ErrUnsupported", err)
+	}
+	if _, err := s.prepareWrite(platform.ClipboardData{Files: []string{"/tmp/a"}}, false); !errors.Is(err, platform.ErrUnsupported) {
+		t.Fatalf("Files write err = %v, want ErrUnsupported", err)
+	}
+	// Reject oversized custom/text via ValidateClipboardData.
+	if _, err := s.prepareWrite(platform.ClipboardData{Custom: map[string][]byte{"application/x-empty": {}}}, false); err == nil {
+		t.Fatal("empty custom payload should fail validation")
+	}
+
+	// Fill 31 inFlight slots + 1 staging slot (=32 total), then allow sync replace
+	// (31+1=32) and reject the 33rd synchronously with ErrUnavailable.
+	var gens []uint64
+	for range 31 {
+		disp, err := s.prepareWrite(platform.ClipboardData{Text: "w"}, true)
+		if err != nil || !disp.sendNow {
+			t.Fatalf("prepareWrite failed: disp=%+v err=%v", disp, err)
+		}
+		gens = append(gens, disp.gen)
+	}
+	pending := newFakePendingImage(false, []byte{1, 2, 3})
+	stDisp, err := s.prepareWrite(platform.ClipboardData{Image: pending}, false)
+	if err != nil || stDisp.waitImg != pending || s.staging == nil {
+		t.Fatalf("staging 32nd seat failed: disp=%+v err=%v", stDisp, err)
+	}
+	// Replacing staging with a sync write occupies seat 32 cleanly.
+	disp32, err := s.prepareWrite(platform.ClipboardData{Text: "final32"}, true)
+	if err != nil || !disp32.sendNow || len(s.inFlight) != 32 || pending.cancels.Load() != 1 {
+		t.Fatalf("32nd sync replace failed: err=%v len=%d cancels=%d", err, len(s.inFlight), pending.cancels.Load())
+	}
+	if _, err := s.prepareWrite(platform.ClipboardData{Text: "overflow33"}, true); !errors.Is(err, platform.ErrUnavailable) {
+		t.Fatalf("33rd write err = %v, want ErrUnavailable", err)
+	}
+	if _, err := s.prepareClear(); !errors.Is(err, platform.ErrUnavailable) {
+		t.Fatalf("33rd clear err = %v, want ErrUnavailable", err)
+	}
+
+	// Drain W1(ok) -> W2(fail): W2 keeps W1 confirmed.
+	s.applyResult(webClipResult{kind: clipResWrite, writeGen: gens[0], ok: true, writtenMask: platform.ClipboardText})
+	if !s.ownsClipboard() || s.formats() != platform.ClipboardText {
+		t.Fatalf("W1(ok) did not confirm ownership: owns=%t fmt=%d", s.ownsClipboard(), s.formats())
+	}
+	s.applyResult(webClipResult{kind: clipResWrite, writeGen: gens[1], ok: false})
+	s.applyResult(webClipResult{}) // unknown result kind ignored
+	if txt, ok := s.readConfirmedText(); !ok || txt != "w" {
+		t.Fatalf("W2(fail) clobbered W1 confirmed: (%q, %t)", txt, ok)
+	}
+	// Unknown gen ignored.
+	s.settleWriteResult(999999, true, platform.ClipboardText)
+
+	// Focus loss never clears confirmed ownership.
+	if reads := s.onFocusLost(); len(reads) != 0 {
+		t.Fatalf("unexpected released reads: %+v", reads)
+	}
+	if !s.ownsClipboard() {
+		t.Fatal("onFocusLost cleared confirmed ownership")
+	}
+
+	// Drain remaining writes, verify Clear(ok) -> Write(fail) keeps unowned.
+	for _, g := range gens[2:] {
+		s.settleWriteResult(g, true, platform.ClipboardText)
+	}
+	s.settleWriteResult(disp32.gen, true, platform.ClipboardText)
+	clearGen, err := s.prepareClear()
+	if err != nil {
+		t.Fatal(err)
+	}
+	failGen, err := s.prepareWrite(platform.ClipboardData{Text: "after-clear", HTML: "<b>x</b>"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.settleWriteResult(clearGen, true, 0)
+	if s.ownsClipboard() || s.formats() != 0 {
+		t.Fatalf("Clear(ok) left owned: owns=%t fmt=%d", s.ownsClipboard(), s.formats())
+	}
+	s.settleWriteResult(failGen.gen, false, 0)
+	if s.ownsClipboard() {
+		t.Fatal("Write(fail) after Clear(ok) restored ownership")
+	}
+
+	// Partial writtenMask strips unconfirmed fields cleanly.
+	part, err := s.prepareWrite(platform.ClipboardData{
+		Text:   "hi",
+		HTML:   "<b>hi</b>",
+		Image:  newFakePendingImage(true, []byte{9, 8}),
+		Custom: map[string][]byte{"application/x-ok": {1}},
+	}, true)
+	if err != nil || !part.sendNow {
+		t.Fatalf("partial write prepare failed: %v", err)
+	}
+	s.settleWriteResult(part.gen, true, platform.ClipboardText)
+	if s.formats() != platform.ClipboardText || s.confirmed.html != "" || s.confirmed.pngBytes != nil || s.confirmed.custom != nil {
+		t.Fatalf("partial writtenMask kept unconfirmed formats: %+v", s.confirmed)
+	}
+	// Zero writtenMask does not promote ownership.
+	zeroMask, _ := s.prepareWrite(platform.ClipboardData{Text: "no"}, true)
+	s.settleWriteResult(clearGen, true, 0) // already popped
+	s.settleWriteResult(zeroMask.gen, true, 0)
+	if s.confirmed.text != "hi" {
+		t.Fatalf("zero writtenMask altered confirmed: %+v", s.confirmed)
+	}
+}
+
+func TestClipboardStatePlanDPendingImageScenarios(t *testing.T) {
+	s := newWebClipboardState()
+
+	// 1. Ready oversized pure image returns ErrDataTooLarge; with Text downgrades to Text-only.
+	huge := make([]byte, platform.MaxClipboardImageBytes+1)
+	if _, err := s.prepareWrite(platform.ClipboardData{Image: newFakePendingImage(true, huge)}, false); !errors.Is(err, platform.ErrDataTooLarge) {
+		t.Fatalf("ready huge pure image err = %v, want ErrDataTooLarge", err)
+	}
+	downgraded, err := s.prepareWrite(platform.ClipboardData{Text: "keep", Image: newFakePendingImage(true, huge)}, true)
+	if err != nil || !downgraded.sendNow || len(downgraded.snap.pngBytes) != 0 || downgraded.snap.text != "keep" {
+		t.Fatalf("ready huge image+text downgrade failed: disp=%+v err=%v", downgraded, err)
+	}
+	// Ready canceled pure image does not write or overwrite confirmed.
+	canceledDisp, err := s.prepareWrite(platform.ClipboardData{Image: newFakePendingImage(true, nil)}, false)
+	if err != nil || canceledDisp.sendNow || canceledDisp.waitImg != nil {
+		t.Fatalf("ready canceled pure image should skip write: %+v err=%v", canceledDisp, err)
+	}
+
+	// 2. Async PendingImage completes without replacement or blur -> single combined write + release deferredReads.
+	imgOK := newFakePendingImage(false, []byte{1, 2, 3, 4})
+	st, err := s.prepareWrite(platform.ClipboardData{Text: "combo", Image: imgOK}, true)
+	if err != nil || st.waitImg != imgOK {
+		t.Fatalf("async staging failed: %+v err=%v", st, err)
+	}
+	rd := s.prepareRead(platform.ClipboardText|platform.ClipboardImage, func(platform.ClipboardData, error) {})
+	if !rd.deferred {
+		t.Fatalf("read during active staging must defer: %+v", rd)
+	}
+	settle := s.settleStagingEncode(st.gen, []byte{1, 2, 3, 4})
+	if !settle.sendWrite || settle.writeGen != st.gen || !bytes.Equal(settle.writeSnap.pngBytes, []byte{1, 2, 3, 4}) || len(settle.releaseReads) != 1 {
+		t.Fatalf("unexpected settle: %+v", settle)
+	}
+	// Duplicate settle is idempotent.
+	dup := s.settleStagingEncode(st.gen, []byte{9})
+	if dup.sendWrite || len(dup.releaseReads) != 0 || len(dup.resolvedReads) != 0 {
+		t.Fatalf("duplicate settle not idempotent: %+v", dup)
+	}
+
+	// 3. Same PendingImage instance reused across replacement must NOT self-cancel via hasImageRef.
+	shared := newFakePendingImage(false, []byte{7})
+	stA, _ := s.prepareWrite(platform.ClipboardData{Image: shared}, false)
+	stB, _ := s.prepareWrite(platform.ClipboardData{Text: "b", Image: shared}, true)
+	if shared.cancels.Load() != 0 {
+		t.Fatalf("reused PendingImage was self-canceled: %d", shared.cancels.Load())
+	}
+	// Encoding finishes for stB with canceled PNG -> sends Text-only.
+	sText := s.settleStagingEncode(stB.gen, nil)
+	if !sText.sendWrite || sText.writeSnap.text != "b" || len(sText.writeSnap.pngBytes) != 0 {
+		t.Fatalf("canceled image+text did not send Text-only: %+v", sText)
+	}
+	if s.settleStagingEncode(stA.gen, []byte{7}).sendWrite {
+		t.Fatal("stale replaced stA emitted write")
+	}
+
+	// 4. Pure async image canceled/oversized sends NO write.
+	pureCancel := newFakePendingImage(false, nil)
+	stC, _ := s.prepareWrite(platform.ClipboardData{Image: pureCancel}, false)
+	if res := s.settleStagingEncode(stC.gen, nil); res.sendWrite {
+		t.Fatalf("pure canceled async image emitted write: %+v", res)
+	}
+
+	// 5. Focus loss cancels staging via hasImageRef and releases deferredReads to main thread.
+	blurImg := newFakePendingImage(false, []byte{5})
+	stBlur, _ := s.prepareWrite(platform.ClipboardData{Image: blurImg}, false)
+	rdBlur := s.prepareRead(platform.ClipboardText, func(platform.ClipboardData, error) {})
+	if !rdBlur.deferred {
+		t.Fatal("expected deferred read before blur")
+	}
+	released := s.onFocusLost()
+	if blurImg.cancels.Load() != 1 || len(released) != 1 || s.staging != nil {
+		t.Fatalf("blur did not cancel staging and release read: cancels=%d released=%d", blurImg.cancels.Load(), len(released))
+	}
+	if res := s.settleStagingEncode(stBlur.gen, []byte{5}); res.sendWrite {
+		t.Fatal("blurred staging emitted write")
+	}
+
+	// 6. Replacement with deferredReads moves old staging to retired (does not cancel until retired finishes).
+	retImg := newFakePendingImage(false, []byte{8, 8})
+	stRet, _ := s.prepareWrite(platform.ClipboardData{Text: "old", Image: retImg}, true)
+	var gotRetired platform.ClipboardData
+	var gotRetErr error
+	s.prepareRead(platform.ClipboardText|platform.ClipboardImage, func(d platform.ClipboardData, err error) {
+		gotRetired = d
+		gotRetErr = err
+	})
+	if _, err := s.prepareWrite(platform.ClipboardData{Text: "new"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if retImg.cancels.Load() != 0 || len(s.retired) != 1 {
+		t.Fatalf("retired staging canceled prematurely: cancels=%d retired=%d", retImg.cancels.Load(), len(s.retired))
+	}
+	retSettle := s.settleStagingEncode(stRet.gen, []byte{8, 8})
+	if retSettle.sendWrite || len(retSettle.resolvedReads) != 1 || retImg.cancels.Load() != 1 {
+		t.Fatalf("retired settlement mismatch: send=%t resolved=%d cancels=%d", retSettle.sendWrite, len(retSettle.resolvedReads), retImg.cancels.Load())
+	}
+	retSettle.resolvedReads[0].done(retSettle.resolvedReads[0].data, retSettle.resolvedReads[0].err)
+	if gotRetErr != nil || gotRetired.Text != "old" || !bytes.Equal(gotRetired.ImageBytes, []byte{8, 8}) {
+		t.Fatalf("retired deferred read got (%+v, %v)", gotRetired, gotRetErr)
+	}
+
+	// 7. Retired pure image exceeding 64 MiB reports ErrDataTooLarge to image reader.
+	retHuge := newFakePendingImage(false, huge)
+	stRetHuge, _ := s.prepareWrite(platform.ClipboardData{Image: retHuge}, false)
+	s.prepareRead(platform.ClipboardImage, func(platform.ClipboardData, error) {})
+	_, _ = s.prepareWrite(platform.ClipboardData{Text: "replace"}, true)
+	hugeSettle := s.settleStagingEncode(stRetHuge.gen, huge)
+	if len(hugeSettle.resolvedReads) != 1 || !errors.Is(hugeSettle.resolvedReads[0].err, platform.ErrDataTooLarge) {
+		t.Fatalf("retired huge image err = %+v, want ErrDataTooLarge", hugeSettle.resolvedReads)
+	}
+}
+
+func TestClipboardStateReadsOverloadTeardownAndPasteGate(t *testing.T) {
+	s := newWebClipboardState()
+
+	// Empty want triggers immediateFn.
+	emptyCalled := false
+	dispEmpty := s.prepareRead(0, func(platform.ClipboardData, error) { emptyCalled = true })
+	if dispEmpty.immediateFn == nil {
+		t.Fatal("empty want should invoke immediateFn")
+	}
+	dispEmpty.immediateFn()
+	if !emptyCalled {
+		t.Fatal("immediateFn did not run callback")
+	}
+
+	// Fill 64 read slots; 65th fails synchronously with ErrUnavailable via immediateFn.
+	ids := make([]uint64, 0, maxClipReads)
+	for range maxClipReads {
+		d := s.prepareRead(platform.ClipboardText, func(platform.ClipboardData, error) {})
+		if d.immediateFn != nil || d.deferred {
+			t.Fatalf("unexpected read dispatch: %+v", d)
+		}
+		ids = append(ids, d.id)
+	}
+	var err65 error
+	d65 := s.prepareRead(platform.ClipboardText, func(_ platform.ClipboardData, err error) { err65 = err })
+	if d65.immediateFn == nil {
+		t.Fatal("65th read should fail via immediateFn")
+	}
+	d65.immediateFn()
+	if !errors.Is(err65, platform.ErrUnavailable) {
+		t.Fatalf("65th read err = %v, want ErrUnavailable", err65)
+	}
+
+	// Valid read settlement with HTML + Custom + valid image + unsupported MIME/error code handling + unknown ID ignored.
+	resOK, found := s.applyResult(webClipResult{
+		kind:       clipResRead,
+		reqID:      ids[0],
+		errCode:    ClipErrNone,
+		text:       "hello",
+		html:       "<b>hi</b>",
+		imageType:  "image/png",
+		imageBytes: []byte{1},
+		custom:     map[string][]byte{"application/x-ok": {2}},
+	})
+	if !found || resOK.err != nil || resOK.data.Text != "hello" {
+		t.Fatalf("settleReadResult ok failed: found=%t res=%+v", found, resOK)
+	}
+	dAll := s.prepareRead(platform.ClipboardHTML|platform.ClipboardCustom|platform.ClipboardImage, func(platform.ClipboardData, error) {})
+	resAll, _ := s.settleReadResult(webClipResult{
+		kind:       clipResRead,
+		reqID:      dAll.id,
+		errCode:    ClipErrNone,
+		html:       "<i>ok</i>",
+		imageType:  "image/png",
+		imageBytes: []byte{3},
+		custom:     map[string][]byte{"application/x-a": {4}},
+	})
+	if resAll.err != nil || resAll.data.HTML != "<i>ok</i>" || len(resAll.data.Custom["application/x-a"]) != 1 || len(resAll.data.ImageBytes) != 1 {
+		t.Fatalf("settleReadResult HTML/Custom/Image failed: %+v", resAll)
+	}
+	dBadCustom := s.prepareRead(platform.ClipboardCustom, func(platform.ClipboardData, error) {})
+	resBadCustom, _ := s.settleReadResult(webClipResult{
+		kind:    clipResRead,
+		reqID:   dBadCustom.id,
+		errCode: ClipErrNone,
+		custom:  map[string][]byte{"text/plain": {1}},
+	})
+	if resBadCustom.err == nil {
+		t.Fatal("reserved custom key should fail ValidateReadableClipboardData")
+	}
+	resErr, _ := s.settleReadResult(webClipResult{kind: clipResRead, reqID: ids[1], errCode: ClipErrDataTooLarge})
+	if !errors.Is(resErr.err, platform.ErrDataTooLarge) {
+		t.Fatalf("ClipErrDataTooLarge mapped to %v", resErr.err)
+	}
+	// Request wanting image receives ErrDataTooLarge when MIME is not allowed.
+	dImg := s.prepareRead(platform.ClipboardImage, func(platform.ClipboardData, error) {})
+	resBadMIME, _ := s.settleReadResult(webClipResult{kind: clipResRead, reqID: dImg.id, errCode: ClipErrNone, imageType: "image/webp", imageBytes: []byte{1}})
+	if !errors.Is(resBadMIME.err, platform.ErrDataTooLarge) {
+		t.Fatalf("bad MIME err = %v, want ErrDataTooLarge", resBadMIME.err)
+	}
+	if _, ok := s.settleReadResult(webClipResult{kind: clipResRead, reqID: 99999}); ok {
+		t.Fatal("unknown reqID should return ok=false")
+	}
+
+	// Clip result queue overload (count cap AND byte cap) degrades to placeholder instead of dropping reqID/writeGen.
+	s.pushClipResultLocked(webClipResult{kind: clipResRead, reqID: 555, estBytes: maxClipResultQueueBytes + 1})
+	byteOver, _ := s.popClipResultLocked()
+	if !byteOver.placeholder || byteOver.errCode != ClipErrDataTooLarge {
+		t.Fatalf("byte-cap overload did not downgrade to placeholder: %+v", byteOver)
+	}
+	for i := range maxClipResultQueue {
+		s.pushClipResultLocked(webClipResult{kind: clipResRead, reqID: uint64(i + 1), estBytes: 1024})
+	}
+	s.pushClipResultLocked(webClipResult{kind: clipResRead, reqID: 777, estBytes: 1024})
+	s.pushClipResultLocked(webClipResult{kind: clipResWrite, writeGen: 888, ok: true, estBytes: 1024})
+	if s.normalClipResultCount != maxClipResultQueue || len(s.clipResults) != maxClipResultQueue+2 {
+		t.Fatalf("overload accounting mismatch: normal=%d total=%d", s.normalClipResultCount, len(s.clipResults))
+	}
+	var lastRead, lastWrite webClipResult
+	for {
+		r, ok := s.popClipResultLocked()
+		if !ok {
+			break
+		}
+		if r.reqID == 777 {
+			lastRead = r
+		}
+		if r.writeGen == 888 {
+			lastWrite = r
+		}
+	}
+	if !lastRead.placeholder || lastRead.errCode != ClipErrDataTooLarge || !lastWrite.placeholder || lastWrite.ok {
+		t.Fatalf("overload placeholders invalid: read=%+v write=%+v", lastRead, lastWrite)
+	}
+
+	// Paste dual-quota accounting.
+	if !s.canEnqueuePasteLocked(100) {
+		t.Fatal("empty paste queue rejected 100B")
+	}
+	for range maxPasteQueueCount {
+		s.notePasteEnqueuedLocked(1024)
+	}
+	if s.canEnqueuePasteLocked(1) {
+		t.Fatal("5th paste should be rejected")
+	}
+	s.notePasteDequeuedLocked(1024)
+	if !s.canEnqueuePasteLocked(maxPasteQueueBytes - 3*1024) {
+		t.Fatal("exact remaining byte budget rejected")
+	}
+	if s.canEnqueuePasteLocked(maxPasteQueueBytes - 3*1024 + 1) {
+		t.Fatal("over byte budget paste accepted")
+	}
+	s.clearQueuesLocked()
+
+	// Teardown cancels staging + retired PendingImage and returns all unresolved reads.
+	tImg := newFakePendingImage(false, []byte{1})
+	_, _ = s.prepareWrite(platform.ClipboardData{Image: tImg}, false)
+	s.prepareRead(platform.ClipboardText, func(platform.ClipboardData, error) {})
+	rImg := newFakePendingImage(false, []byte{2})
+	_, _ = s.prepareWrite(platform.ClipboardData{Image: rImg}, false)
+	s.prepareRead(platform.ClipboardImage, func(platform.ClipboardData, error) {})
+	canceled := s.beginTeardown()
+	if tImg.cancels.Load() != 1 || rImg.cancels.Load() != 1 {
+		t.Fatalf("teardown did not cancel pending images: t=%d r=%d", tImg.cancels.Load(), rImg.cancels.Load())
+	}
+	if len(canceled) != maxClipReads {
+		t.Fatalf("teardown canceled %d reads, want %d", len(canceled), maxClipReads)
+	}
+	select {
+	case <-s.quitCh:
+	default:
+		t.Fatal("teardown did not close quitCh")
+	}
+
+	// Paste validation & target authorization matrix (including Secure sync-only).
+	if _, ok := validatePasteMsg(webPasteMsg{}); ok {
+		t.Fatal("empty paste should fail validation")
+	}
+	if _, ok := validatePasteMsg(webPasteMsg{imageType: "image/webp", imageBytes: []byte{1}}); ok {
+		t.Fatal("unsupported image MIME should fail validation")
+	}
+	if pd, ok := validatePasteMsg(webPasteMsg{text: "hi", imageType: "image/png", imageBytes: []byte{1, 2}}); !ok || pd.Text != "hi" || pd.ImageType != "image/png" {
+		t.Fatalf("valid paste rejected: %+v ok=%t", pd, ok)
+	}
+	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false}, textModeSecure, 3, false, "pw", 0, nil, nil) {
+		t.Fatal("Secure mode must accept synchronous non-image paste")
+	}
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: true}, textModeSecure, 3, false, "pw", 0, nil, nil) {
+		t.Fatal("Secure mode must reject async late paste")
+	}
+	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: true}, textModeOff, 1, false, "", 0, nil, nil) {
+		t.Fatal("textModeOff must accept sessionGen=0 paste")
+	}
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0}, textModeIME, 2, false, "a", 0, nil, nil) {
+		t.Fatal("textModeIME must reject sessionGen=0 paste")
+	}
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, true, "a", 0, nil, nil) {
+		t.Fatal("textModeIME must reject paste while composing")
+	}
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, false, "a", 1, nil, nil) {
+		t.Fatal("stale policyGen must be rejected")
+	}
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, false, "a", 0, func(string) bool { return false }, nil) {
+		t.Fatal("unfocused IME field must reject paste")
+	}
+	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, false, "a", 0, func(id string) bool { return id == "a" }, func() bool { return true }) {
+		t.Fatal("valid IME paste rejected")
+	}
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, false, "a", 0, nil, func() bool { return false }) {
+		t.Fatal("stillValid=false must reject paste")
+	}
+
+	// Verify dispatch error code mapping completeness.
+	if !errors.Is(clipErrorFromCode(ClipErrUnsupported), platform.ErrUnsupported) ||
+		!errors.Is(clipErrorFromCode(ClipErrUnavailable), platform.ErrUnavailable) ||
+		clipErrorFromCode(ClipErrNone) != nil {
+		t.Fatal("clipErrorFromCode mismatch")
+	}
+}

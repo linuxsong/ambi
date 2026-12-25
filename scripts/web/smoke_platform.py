@@ -13,6 +13,7 @@ Runs:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1038,7 +1039,227 @@ def run_session_d_ime(browser, label: str, url: str, expect_backend: str, use_cd
     print(f"SESSION_D_IME_PASS label={label} backend={expect_backend}", flush=True)
 
 
+def read_macos_pasteboard_hash() -> str | None:
+    if sys.platform != "darwin":
+        return None
+    try:
+        raw = subprocess.check_output(["pbpaste"], timeout=2)
+        return hashlib.sha256(raw).hexdigest()
+    except Exception:
+        return None
+
+
+def dispatch_synthetic_paste(page, target_expr: str, text: str, html: str = "") -> None:
+    page.evaluate(
+        """({ targetExpr, text, html }) => {
+          const dt = new DataTransfer();
+          dt.setData('text/plain', text);
+          if (html) dt.setData('text/html', html);
+          const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+          // Firefox ignores ClipboardEventInit.clipboardData and synthesizes an empty one.
+          if (ev.clipboardData !== dt) {
+            Object.defineProperty(ev, 'clipboardData', { value: dt });
+          }
+          const target = targetExpr === 'body' ? document.body : document.querySelector(targetExpr);
+          target.dispatchEvent(ev);
+        }""",
+        {"targetExpr": target_expr, "text": text, "html": html},
+    )
+
+
+def run_session_e_2a2a(browser, label: str, url: str, granted_clipboard: bool, block_native_clipboard: bool = False, use_cdp_media: bool = False) -> None:
+    parsed = urlparse(url)
+    blocked_urls: list[str] = []
+    logs: list[str] = []
+    errors: list[str] = []
+    mod_key = "Meta" if sys.platform == "darwin" else "Control"
+
+    ctx_kwargs: dict = {"viewport": {"width": 649, "height": 480}}
+    if granted_clipboard:
+        ctx_kwargs["permissions"] = ["clipboard-read", "clipboard-write"]
+    context = browser.new_context(**ctx_kwargs)
+    context.add_init_script(MAIN_PROBE_INIT)
+    if block_native_clipboard:
+        # Block native clipboard writes/reads inside this context:
+        #   - WebKit headless otherwise mutates the host macOS NSPasteboard.
+        #   - Playwright's Firefox enables asyncClipboard testing bypass, so
+        #     explicitly injecting NotAllowedError verifies denied rollback.
+        context.add_init_script("""(() => {
+          const deny = () => Promise.reject(new DOMException('Denied in isolated smoke', 'NotAllowedError'));
+          const mockClip = { write: deny, writeText: deny, read: deny, readText: deny };
+          try {
+            Object.defineProperty(navigator, 'clipboard', { value: mockClip, configurable: true });
+          } catch {}
+        })();""")
+    install_routes(context, parsed.hostname or "127.0.0.1", blocked_urls, inject_worker_probe=False)
+    page = context.new_page()
+    cdp = context.new_cdp_session(page) if use_cdp_media else None
+    page.on("console", lambda msg: (
+        logs.append(msg.text),
+        print(f"[E-{label}:{msg.type}] {msg.text}", flush=True),
+        errors.append(msg.text) if msg.type == "error" else None,
+    ))
+    page.on("pageerror", lambda err: (errors.append(str(err)), print(f"[E-{label}:pageerror] {err}", flush=True)))
+
+    page.goto(url, wait_until="domcontentloaded")
+    ready_line = wait_for_marker(page, logs, "SMOKE_SESSION_E_READY")
+    assert "scale=1.00 blink=-1ns dbl=500ms drag=4.0 fka=true hasFka=false" in ready_line, ready_line
+    page.wait_for_function("() => window.__ambiHostController.getState().canvasVisible === true", timeout=5000)
+    page.mouse.click(120, 120)
+    wait_for_marker(page, logs, "SMOKE_FOCUS focused=true")
+
+    if use_cdp_media and cdp is not None:
+        # HighContrast + ForcedColors must fire WatchSystemPreferences ONLY (0 WatchAppearance).
+        appear_before = sum(1 for ln in logs if "SMOKE_E_APPEAR " in ln)
+        prefs_mark = len(logs)
+        cdp.send("Emulation.setEmulatedMedia", {
+            "features": [
+                {"name": "prefers-contrast", "value": "more"},
+                {"name": "forced-colors", "value": "active"},
+            ]
+        })
+        wait_for_marker(page, logs, "SMOKE_E_PREFS ", since=prefs_mark)
+        hc_line = wait_for_marker(page, logs, "hc=true fc=true", since=prefs_mark)
+        assert hc_line, logs[prefs_mark:]
+        assert sum(1 for ln in logs if "SMOKE_E_APPEAR " in ln) == appear_before, f"({label}) HC/FC fired WatchAppearance: {logs[prefs_mark:]}"
+    else:
+        dark_mark = len(logs)
+        page.emulate_media(color_scheme="dark", reduced_motion="reduce")
+        wait_for_marker(page, logs, "SMOKE_E_APPEAR dark=true motion=1", since=dark_mark)
+        wait_for_marker(page, logs, "SMOKE_E_PREFS dark=true motion=1", since=dark_mark)
+
+    if granted_clipboard:
+        # Full real 4-format ClipboardItem write -> owns -> read -> clear -> Plan D PendingImage.
+        w4_mark = len(logs)
+        page.keyboard.press("F4")
+        wait_for_marker(page, logs, "SMOKE_E_WRITE_4FMT err=<nil>", since=w4_mark)
+        page.wait_for_timeout(150)
+        st_mark = len(logs)
+        page.keyboard.press("F8")
+        st_line = wait_for_marker(page, logs, "SMOKE_E_STATUS ", since=st_mark)
+        assert "owns=true" in st_line and 'text="smoke-4fmt" ok=true' in st_line, st_line
+
+        r4_mark = len(logs)
+        page.keyboard.press("F6")
+        r4_line = wait_for_marker(page, logs, "SMOKE_E_READ ", since=r4_mark)
+        assert 'text="smoke-4fmt"' in r4_line and 'html="<b>smoke</b>"' in r4_line and 'imgType="image/png"' in r4_line and "customLen=3" in r4_line and "err=<nil>" in r4_line, r4_line
+
+        # Real Mod+V on non-editing canvas (with real 4-format PNG), EditContext/textarea field, and Secure password field.
+        p_canvas_mark = len(logs)
+        page.keyboard.down(mod_key)
+        page.keyboard.press("KeyV")
+        page.keyboard.up(mod_key)
+        real_pv = wait_for_marker(page, logs, 'SMOKE_E_PASTE text="smoke-4fmt"', since=p_canvas_mark)
+        assert 'imgType="image/png" imgBytes=87' in real_pv, real_pv
+        dispatch_synthetic_paste(page, "canvas", "smoke-sec-canvas", "<i>c</i>")
+        wait_for_marker(page, logs, 'SMOKE_E_PASTE text="smoke-sec-canvas" html="<i>c</i>"', since=p_canvas_mark)
+
+        f1_mark = len(logs)
+        page.keyboard.press("F1")
+        wait_for_marker(page, logs, "SMOKE_E_FIELD id=eField", since=f1_mark)
+        page.wait_for_function("() => window.__ambiHostController.getState().textBridgeActive === true", timeout=5000)
+        active_sel = "textarea" if page.evaluate("() => document.querySelectorAll('textarea').length > 0") else "canvas"
+        dispatch_synthetic_paste(page, active_sel, "smoke-ime-paste")
+        wait_for_marker(page, logs, 'SMOKE_E_PASTE text="smoke-ime-paste"', since=f1_mark)
+
+        f2_mark = len(logs)
+        page.keyboard.press("F2")
+        wait_for_marker(page, logs, "SMOKE_E_FIELD id=eSecure", since=f2_mark)
+        page.wait_for_function("() => window.__ambiHostController.getState().textBridgeActive === false", timeout=5000)
+        dispatch_synthetic_paste(page, "canvas", "smoke-secure-sync")
+        wait_for_marker(page, logs, 'SMOKE_E_PASTE text="smoke-secure-sync"', since=f2_mark)
+
+        f3_mark = len(logs)
+        page.keyboard.press("F3")
+        wait_for_marker(page, logs, "SMOKE_E_FIELD id=none", since=f3_mark)
+
+        # Plan D unready PendingImage -> combined single write after 40ms.
+        pd_mark = len(logs)
+        page.keyboard.press("F5")
+        wait_for_marker(page, logs, "SMOKE_E_WRITE_PLAND err=<nil>", since=pd_mark)
+        page.wait_for_timeout(200)
+        rp_mark = len(logs)
+        page.keyboard.press("F6")
+        rp_line = wait_for_marker(page, logs, "SMOKE_E_READ ", since=rp_mark)
+        assert 'text="smoke-pland"' in rp_line and 'imgType="image/png"' in rp_line and "err=<nil>" in rp_line, rp_line
+        m_img = re.search(r"imgLen=(\d+)", rp_line)
+        assert m_img is not None and int(m_img.group(1)) > 0, rp_line
+
+        # ClearClipboard revokes confirmed ownership.
+        cl_mark = len(logs)
+        page.keyboard.press("F7")
+        wait_for_marker(page, logs, "SMOKE_E_CLEAR err=<nil>", since=cl_mark)
+        page.wait_for_timeout(120)
+        sc_mark = len(logs)
+        page.keyboard.press("F8")
+        sc_line = wait_for_marker(page, logs, "SMOKE_E_STATUS ", since=sc_mark)
+        assert "owns=false fmt=0" in sc_line and "ok=false" in sc_line, sc_line
+    else:
+        # Denied/ungranted path (Firefox isolated virtual clipboard & WebKit blocked mock):
+        # verify rejected write rolls back ownership and ReadClipboardData -> ErrUnavailable.
+        w_mark = len(logs)
+        page.keyboard.press("F9")
+        wait_for_marker(page, logs, "SMOKE_E_WRITE_TEXT err=<nil>", since=w_mark)
+        page.wait_for_timeout(150)
+        st_mark = len(logs)
+        page.keyboard.press("F8")
+        st_line = wait_for_marker(page, logs, "SMOKE_E_STATUS ", since=st_mark)
+        assert "owns=false" in st_line, f"({label}) ungranted write claimed ownership: {st_line}"
+
+        rd_mark = len(logs)
+        page.keyboard.press("F6")
+        rd_line = wait_for_marker(page, logs, "SMOKE_E_READ ", since=rd_mark)
+        assert "err=platform: unavailable" in rd_line, f"({label}) expected ErrUnavailable: {rd_line}"
+
+        # Isolated synthetic paste on non-editing canvas (Firefox target=BODY) and textarea.
+        pc_mark = len(logs)
+        dispatch_synthetic_paste(page, "body", f"syn-{label}-body")
+        wait_for_marker(page, logs, f'SMOKE_E_PASTE text="syn-{label}-body"', since=pc_mark)
+        f1_mark = len(logs)
+        page.keyboard.press("F1")
+        wait_for_marker(page, logs, "SMOKE_E_FIELD id=eField", since=f1_mark)
+        page.wait_for_function("() => window.__ambiHostController.getState().textBridgeActive === true", timeout=5000)
+        pt_mark = len(logs)
+        dispatch_synthetic_paste(page, "textarea", f"syn-{label}-ta")
+        wait_for_marker(page, logs, f'SMOKE_E_PASTE text="syn-{label}-ta"', since=pt_mark)
+        f3_mark = len(logs)
+        page.keyboard.press("F3")
+        wait_for_marker(page, logs, "SMOKE_E_FIELD id=none", since=f3_mark)
+
+    # Real Mod+V emits zero duplicate MsgKey(v); Mod+Shift+V routes through MsgKey with 0 PasteData.
+    mv_mark = len(logs)
+    page.keyboard.down(mod_key)
+    page.keyboard.press("KeyV")
+    page.keyboard.up(mod_key)
+    page.wait_for_timeout(80)
+    assert not any('SMOKE_KEY down=true key="v"' in ln for ln in logs[mv_mark:]), f"({label}) Mod+V leaked duplicate MsgKey: {logs[mv_mark:]}"
+
+    msv_mark = len(logs)
+    page.evaluate("() => { window.__keyDefaults = []; }")
+    page.keyboard.down(mod_key)
+    page.keyboard.down("Shift")
+    page.keyboard.press("KeyV")
+    page.keyboard.up("Shift")
+    page.keyboard.up(mod_key)
+    wait_for_marker(page, logs, 'SMOKE_KEY down=true key="v"', since=msv_mark)
+    page.wait_for_timeout(80)
+    assert not any("SMOKE_E_PASTE " in ln for ln in logs[msv_mark:]), f"({label}) Mod+Shift+V leaked PasteData: {logs[msv_mark:]}"
+    msv_defs = page.evaluate("() => window.__keyDefaults")
+    assert any(d["code"] == "KeyV" and d["prevented"] is True for d in msv_defs), f"({label}) Mod+Shift+V not prevented at source: {msv_defs}"
+
+    page.set_viewport_size({"width": 650, "height": 480})
+    wait_for_marker(page, logs, "SMOKE_E_CLOSED live_js_funcs=")
+    wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
+    term_events, term_calls = wait_for_terminated(page)
+    assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1
+    assert not any("SMOKE_FAIL" in ln for ln in logs), logs
+    assert not errors, f"Session E ({label}) errors: {errors}"
+    context.close()
+    print(f"SESSION_E_2A2A_PASS label={label} granted={granted_clipboard}", flush=True)
+
+
 def main() -> int:
+    pb_before = read_macos_pasteboard_hash()
     with tempfile.TemporaryDirectory(prefix="ambi-web-plat-smoke-") as tmp_str:
         tmp = Path(tmp_str)
         print("Building ambi-web, default bundle, and ambi_metrics bundle...", flush=True)
@@ -1062,6 +1283,7 @@ def main() -> int:
                     run_session_b(chromium, url)
                     run_session_a(chromium, metrics_url, expect_metrics=True)
                     run_session_d_ime(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
+                    run_session_e_2a2a(chromium, "chromium-2a2a", url, granted_clipboard=True, use_cdp_media=True)
                 finally:
                     chromium.close()
 
@@ -1087,6 +1309,7 @@ def main() -> int:
                 try:
                     run_session_c(firefox, "firefox", url)
                     run_session_d_ime(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
+                    run_session_e_2a2a(firefox, "firefox-2a2a", url, granted_clipboard=False, block_native_clipboard=True)
                 finally:
                     firefox.close()
 
@@ -1094,6 +1317,7 @@ def main() -> int:
                 try:
                     run_session_c(webkit, "webkit", url)
                     run_session_d_ime(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
+                    run_session_e_2a2a(webkit, "webkit-2a2a", url, granted_clipboard=False, block_native_clipboard=True)
                 finally:
                     webkit.close()
         finally:
@@ -1104,11 +1328,15 @@ def main() -> int:
                 except subprocess.TimeoutExpired:
                     sp.kill()
 
+        pb_after = read_macos_pasteboard_hash()
+        if pb_before is not None and pb_after is not None:
+            assert pb_before == pb_after, "host macOS NSPasteboard was mutated during smoke test"
+            print("host_pasteboard_unchanged=true", flush=True)
         print(f"visibility_trigger={visibility_trigger}", flush=True)
         print(f"bfcache_verified={bfcache_verified}", flush=True)
         print(f"unload_verified={unload_verified}", flush=True)
         print("safari_native_gesture=unverified_requires_real_macos_safari", flush=True)
-        print("ALL PLAYWRIGHT CROSS-BROWSER 2A-1 ACCEPTANCE ASSERTIONS PASSED (0 SKIP)", flush=True)
+        print("ALL PLAYWRIGHT CROSS-BROWSER 2A-2a ACCEPTANCE ASSERTIONS PASSED (0 SKIP)", flush=True)
         return 0
 
 

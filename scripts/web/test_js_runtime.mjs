@@ -325,8 +325,11 @@ function testKeyboardSharedVectors(mod) {
   assert.equal(shouldPreventKeyDefault({ key: "F3", code: "F3" }, 0, false), false);
   assert.equal(shouldPreventKeyDefault({ key: "F7", code: "F7" }, 0, false), false);
   assert.equal(shouldPreventKeyDefault({ key: "v", code: "KeyV", ctrlKey: true }, 0, false), false);
-  assert.equal(shouldPreventKeyDefault({ key: "V", code: "KeyV", ctrlKey: true, shiftKey: true }, 0, false), false);
-  assert.equal(shouldPreventKeyDefault({ key: "V", code: "KeyV", metaKey: true, shiftKey: true }, 0, true), false);
+  assert.equal(shouldPreventKeyDefault({ key: "V", code: "KeyV", ctrlKey: true, shiftKey: true }, 0, false), true);
+  assert.equal(shouldPreventKeyDefault({ key: "V", code: "KeyV", metaKey: true, shiftKey: true }, 0, true), true);
+  assert.equal(shouldPreventKeyDefault({ key: "V", code: "KeyV", metaKey: true, altKey: true, shiftKey: true }, 0, true), true);
+  assert.equal(shouldPreventKeyDefault({ key: "v", code: "KeyV", metaKey: true }, 0, true, true, false, true), false);
+  assert.equal(shouldPreventKeyDefault({ key: "v", code: "KeyV", metaKey: true }, 0, true, true, false, false), true);
   assert.equal(shouldPreventKeyDefault({ key: "Z", code: "KeyZ", ctrlKey: true, shiftKey: true }, 0, false), true);
   assert.equal(shouldPreventKeyDefault({ key: "Z", code: "KeyZ", metaKey: true, shiftKey: true }, 0, true), true);
   assert.equal(shouldPreventKeyDefault({ key: "I", code: "KeyI", ctrlKey: true, shiftKey: true }, 0, false), false);
@@ -492,14 +495,14 @@ async function testHostModule(mod) {
 
   const decoded = posted.slice(markEvents).map((buf) => Array.from(new Uint8Array(buf)));
   assert.deepEqual(decoded, [
-    [5, 0],    // focus false (initial focus=true deduplicated)
-    [6, 0],    // visibility false
-    [7, 0, 0], // appearance dark=false reduced=false
-    [7, 0, 1], // appearance dark=false reduced=true
-    [8, 1, 0], // pagehide persisted=true -> suspend
-    [8, 3, 0], // pagehide persisted=false -> unload
-    [8, 2, 1], // pageshow persisted=true -> resume visible=true
-    [5, 1],    // pageshow focusedNow changed false -> true
+    [5, 0],                // focus false (initial focus=true deduplicated)
+    [6, 0],                // visibility false
+    [11, 0, 0, 0, 128, 63], // system prefs dark=false reduced=false scale=1.0
+    [11, 2, 0, 0, 128, 63], // system prefs dark=false reduced=true scale=1.0
+    [8, 1, 0],             // pagehide persisted=true -> suspend
+    [8, 3, 0],             // pagehide persisted=false -> unload
+    [8, 2, 1],             // pageshow persisted=true -> resume visible=true
+    [5, 1],                // pageshow focusedNow changed false -> true
   ]);
 
   // Worker -> Main commands including monotonic setSyncPolicy (0x01 mask only).
@@ -1084,7 +1087,7 @@ async function testWorkerModule(mod) {
     wasmInst: { exports: { mem: new WebAssembly.Memory({ initial: 1 }) } },
     createGPUExecutor: () => ({ dispose() { gpuDisposedCount += 1; } }),
   });
-  assert.equal(Object.keys(rt2.host).length, 12);
+  assert.equal(Object.keys(rt2.host).length, 16);
   const ex1 = globalObj.__ambiCreateGPUExecutor();
   const ex2 = globalObj.__ambiCreateGPUExecutor();
   assert.equal(rt2.getState().activeGPUExecutorsSize, 2);
@@ -1159,6 +1162,398 @@ async function testWorkerModule(mod) {
   assert.equal(termCountAfterGo3, termCountBeforeGo3 + 1);
   go3.exit(2);
   assert.equal(posted.filter((m) => m.type === "terminated").length, termCountAfterGo3);
+}
+
+async function testPrefsLocalePasteClipboard2A2a(hostMod, workerMod) {
+  const { createHostController, encodeSystemPrefs, encodeLocale } = hostMod;
+  const { createWorkerRuntime } = workerMod;
+
+  // 1. encodeLocale: { hour: "numeric" }, getWeekInfo ?? weekInfo, ISO weekday,
+  //    en-IN 123456789.12 grouping, scalar hard caps, langCount 32/33, 4096 B trim.
+  const fakeIntl = {
+    getCanonicalLocales: (tag) => {
+      if (tag === "bad_tag") throw new RangeError("bad tag");
+      return [tag];
+    },
+    DateTimeFormat: class {
+      constructor(_tag, opts) { this.opts = opts; }
+      resolvedOptions() {
+        return { locale: "en-IN", hourCycle: this.opts?.hour === "numeric" ? "h23" : undefined };
+      }
+    },
+    Locale: class {
+      constructor() { this.weekInfo = { firstDay: 7 }; } // ISO Sunday -> wire 1
+    },
+    NumberFormat: class {
+      formatToParts() {
+        return [
+          { type: "integer", value: "12" },
+          { type: "group", value: "," },
+          { type: "integer", value: "34" },
+          { type: "group", value: "," },
+          { type: "integer", value: "56" },
+          { type: "group", value: "," },
+          { type: "integer", value: "789" },
+          { type: "decimal", value: "." },
+          { type: "fraction", value: "12" },
+        ];
+      }
+    },
+  };
+  const locBuf = encodeLocale({
+    intl: fakeIntl,
+    languages: ["en-IN", "bad_tag", "hi-IN", ...Array.from({ length: 35 }, (_, i) => `en-x-t${i}`)],
+  });
+  const locDV = new DataView(locBuf);
+  assert.equal(locDV.getUint8(0), 12);
+  assert.equal(locDV.getUint8(1), 24);
+  assert.equal(locDV.getUint8(2), 1); // Sunday
+  assert.equal(locDV.getUint8(3), 2); // Pattern
+  assert.equal(locDV.getUint8(4), 2); // count=2
+  assert.equal(locDV.getUint8(5), 1); // repeatLast=1
+  assert.equal(locDV.getUint8(6), 3);
+  assert.equal(locDV.getUint8(7), 2);
+  assert.equal(locDV.getUint16(14, true), 32); // capped at 32
+
+  // 4096 B trim + scalar hard caps (129B tag, 17B sep).
+  const longTag = "en-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcd";
+  const trimmedBuf = encodeLocale({
+    intl: { getCanonicalLocales: (t) => [t] },
+    regionalFormat: "a".repeat(129),
+    numberPrefs: { decimalSep: ".".repeat(17), groupingSep: ",", kind: 1, count: 0, repeatLast: 0, sizes: [0, 0, 0, 0, 0, 0, 0, 0] },
+    languages: Array.from({ length: 32 }, (_, i) => `${longTag}-${String(i).padStart(2, "0")}`),
+  });
+  assert.ok(trimmedBuf.byteLength <= 4096);
+  const trDV = new DataView(trimmedBuf);
+  assert.equal(trDV.getUint16(16, true), 0); // 129B regional cleared
+  assert.equal(trDV.getUint16(18, true), 0); // 17B decimalSep cleared
+  assert.equal(trDV.getUint16(14, true), 31); // 32 * 129 + 23 > 4096 -> trimmed to 31
+
+  // 2. Host controller: strict paste focus, Mod+V vs Mod+Shift+V, macOS missing keyup cleanup,
+  //    sync non-image paste (async:false), async image pasteQueue (<=4, >64MiB skip, error catch, epoch abort),
+  //    lossless clipOps FIFO (cap 96, foregroundEpoch TOCTOU, empty DataError, NotAllowedError no readText, UTF-8 16MiB cap).
+  const winTarget = makeFakeTarget();
+  const docTarget = makeFakeTarget();
+  const posted = [];
+  const clipCalls = [];
+  let readMode = "ok";
+  let readTextCalls = 0;
+  let resolveSlowWrite = null;
+  let docFocused = true;
+  let currentLocale = "en-US";
+  const mqlMap = new Map();
+  const getMql = (q) => {
+    if (!mqlMap.has(q)) {
+      const t = makeFakeTarget();
+      t.matches = false;
+      mqlMap.set(q, t);
+    }
+    return mqlMap.get(q);
+  };
+  const fakeClipboard = {
+    writeText(s) {
+      clipCalls.push(["writeText", s]);
+      if (s === "slow") {
+        return new Promise((resolve) => { resolveSlowWrite = resolve; });
+      }
+      if (s === "deny") return Promise.reject(new DOMException("denied", "NotAllowedError"));
+      return Promise.resolve();
+    },
+    write(items) {
+      clipCalls.push(["write", items.length]);
+      return Promise.resolve();
+    },
+    read() {
+      clipCalls.push(["read"]);
+      if (readMode === "empty") return Promise.reject({ name: "DataError" });
+      if (readMode === "deny") return Promise.reject({ name: "NotAllowedError" });
+      if (readMode === "huge-utf8") {
+        return Promise.resolve([{
+          types: ["text/plain"],
+          getType: async () => ({ size: 100, text: async () => "你".repeat(6000000) }),
+        }]);
+      }
+      return Promise.resolve([{
+        types: ["text/plain", "text/html", "image/png", "web application/x-demo"],
+        getType: async (t) => {
+          if (t === "text/plain") return { size: 2, text: async () => "ok" };
+          if (t === "text/html") return { size: 8, text: async () => "<b>o</b>" };
+          if (t === "image/png") return { size: 3, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer };
+          return { size: 2, arrayBuffer: async () => new Uint8Array([4, 5]).buffer };
+        },
+      }]);
+    },
+    readText() {
+      readTextCalls += 1;
+      return Promise.resolve("should-not-call");
+    },
+  };
+  class FakeBlob {
+    constructor(parts, opts) { this.parts = parts; this.type = opts?.type || ""; }
+  }
+  class FakeClipboardItem {
+    constructor(data) { this.data = data; }
+    static supports() { return true; }
+  }
+  const win = {
+    innerWidth: 400,
+    innerHeight: 300,
+    devicePixelRatio: 1,
+    navigator: { clipboard: fakeClipboard, languages: [currentLocale] },
+    Intl: {
+      DateTimeFormat: class { resolvedOptions() { return { locale: currentLocale }; } },
+      getCanonicalLocales: (t) => [t],
+    },
+    Blob: FakeBlob,
+    ClipboardItem: FakeClipboardItem,
+    matchMedia: getMql,
+    addEventListener: winTarget.addEventListener.bind(winTarget),
+  };
+  const body = makeFakeElement("body");
+  let canvas = null;
+  const doc = {
+    body,
+    title: "",
+    activeElement: null,
+    visibilityState: "visible",
+    hasFocus: () => docFocused,
+    addEventListener: docTarget.addEventListener.bind(docTarget),
+    createElement(tag) {
+      const el = makeFakeElement(tag);
+      if (tag === "canvas") canvas = el;
+      return el;
+    },
+  };
+  let workerRef = null;
+  const ctrl = createHostController({
+    win,
+    doc,
+    container: body,
+    isMac: true,
+    createResizeObserver: null,
+    createWorker: () => {
+      workerRef = {
+        onmessage: null,
+        onerror: null,
+        postMessage(data) { posted.push(data); },
+        terminate() {},
+      };
+      return workerRef;
+    },
+  });
+  ctrl.start();
+  assert.ok(posted[0].state.prefsPacket instanceof Uint8Array);
+  assert.ok(posted[0].state.localePacket instanceof Uint8Array);
+  workerRef.onmessage({ data: { type: "setVisible", visible: true } });
+
+  // Strict paste focus: doc.body must NOT suppress Mod+V (no black-hole swallow).
+  doc.activeElement = body;
+  const beforeBodyModV = posted.length;
+  winTarget.emit("keydown", makePreventableEvent({ key: "v", code: "KeyV", metaKey: true, target: body, timeStamp: 1 }));
+  assert.equal(posted.length, beforeBodyModV + 1); // MsgKey sent!
+
+  // Focused canvas: Mod+V passes through (no MsgKey), suppresses paired keyup,
+  // and non-paste keydown clears stale code if macOS skipped keyup.
+  doc.activeElement = canvas;
+  docTarget.emit("focusin", { target: canvas });
+  const beforeCanvasModV = posted.length;
+  const modV = makePreventableEvent({ key: "v", code: "KeyV", metaKey: true, target: canvas, timeStamp: 2 });
+  winTarget.emit("keydown", modV);
+  assert.equal(modV.defaultPrevented, false);
+  assert.equal(posted.length, beforeCanvasModV);
+  assert.equal(ctrl.getState().suppressedPasteCodesSize, 1);
+  // Paired keyup consumed.
+  winTarget.emit("keyup", makePreventableEvent({ key: "v", code: "KeyV", metaKey: true, target: canvas, timeStamp: 3 }));
+  assert.equal(ctrl.getState().suppressedPasteCodesSize, 0);
+  assert.equal(posted.length, beforeCanvasModV);
+  // Missing keyup cleaned by next non-paste keydown on same code.
+  winTarget.emit("keydown", makePreventableEvent({ key: "v", code: "KeyV", metaKey: true, target: canvas, timeStamp: 4 }));
+  assert.equal(ctrl.getState().suppressedPasteCodesSize, 1);
+  winTarget.emit("keydown", makePreventableEvent({ key: "v", code: "KeyV", target: canvas, timeStamp: 5 }));
+  assert.equal(ctrl.getState().suppressedPasteCodesSize, 0);
+  assert.equal(posted.length, beforeCanvasModV + 1);
+
+  // Mod+Shift+V prevented at source and routed as MsgKey.
+  const modShiftV = makePreventableEvent({ key: "V", code: "KeyV", metaKey: true, shiftKey: true, target: canvas, timeStamp: 6 });
+  winTarget.emit("keydown", modShiftV);
+  assert.equal(modShiftV.defaultPrevented, true);
+
+  // Non-image synthetic ClipboardEvent (isTrusted=false, target=BODY) -> 0ms sync async:false.
+  const beforeSyncPaste = posted.length;
+  const syncPasteEv = makePreventableEvent({
+    isTrusted: false,
+    target: body,
+    clipboardData: {
+      getData: (t) => (t === "text/plain" ? "hello" : t === "text/html" ? "<b>h</b>" : t === "text/uri-list" ? "https://example.com\nfile:///etc/passwd\n#comment" : ""),
+      items: [],
+      files: [],
+    },
+  });
+  docTarget.emit("paste", syncPasteEv);
+  assert.equal(syncPasteEv.defaultPrevented, true);
+  assert.equal(posted[beforeSyncPaste].type, "paste");
+  assert.equal(posted[beforeSyncPaste].async, false);
+  assert.deepEqual(posted[beforeSyncPaste].urls, ["https://example.com"]);
+
+  // Async image pasteQueue: cap 4 (5th dropped), oversized >64MiB skipped, arrayBuffer error caught without wedging.
+  let releaseImg1 = null;
+  const imgPasteEv = (file) => makePreventableEvent({
+    isTrusted: false,
+    target: canvas,
+    clipboardData: {
+      getData: () => "",
+      items: [{ kind: "file", type: "image/png", getAsFile: () => file }],
+      files: [file],
+    },
+  });
+  docTarget.emit("paste", imgPasteEv({ size: 2, type: "image/png", arrayBuffer: () => new Promise((r) => { releaseImg1 = () => r(new Uint8Array([9, 9]).buffer); }) }));
+  docTarget.emit("paste", imgPasteEv({ size: 65 * 1024 * 1024, type: "image/png", arrayBuffer: () => { throw new Error("must not allocate"); } }));
+  docTarget.emit("paste", imgPasteEv({ size: 1, type: "image/png", arrayBuffer: () => Promise.reject(new Error("boom")) }));
+  docTarget.emit("paste", imgPasteEv({ size: 2, type: "image/png", arrayBuffer: async () => new Uint8Array([7, 8]).buffer }));
+  docTarget.emit("paste", imgPasteEv({ size: 2, type: "image/png", arrayBuffer: async () => new Uint8Array([6, 6]).buffer }));
+  docTarget.emit("paste", imgPasteEv({ size: 2, type: "image/png", arrayBuffer: async () => new Uint8Array([5, 5]).buffer })); // exceeds cap 4
+  releaseImg1();
+  await new Promise((r) => setTimeout(r, 20));
+  const asyncPastes = posted.filter((m) => m.type === "paste" && m.async === true);
+  assert.equal(asyncPastes.length, 3); // items 1, 4, 5 succeeded (item 1 active while 2..5 queued); huge skipped, boom caught, 6th dropped.
+
+  // Focus change during async image paste aborts queue via pasteTargetEpoch.
+  let releaseAborted = null;
+  docTarget.emit("paste", imgPasteEv({ size: 2, type: "image/png", arrayBuffer: () => new Promise((r) => { releaseAborted = () => r(new Uint8Array([1, 1]).buffer); }) }));
+  docFocused = false;
+  winTarget.emit("blur");
+  releaseAborted();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(posted.filter((m) => m.type === "paste" && m.async === true).length, 3);
+  docFocused = true;
+  winTarget.emit("focus");
+  doc.activeElement = canvas;
+  docTarget.emit("focusin", { target: canvas });
+
+  // Lossless clipOps FIFO: slow write followed by blur cancels second write via foregroundEpoch TOCTOU.
+  const beforeClip = posted.length;
+  workerRef.onmessage({ data: { type: "writeClipboard", writeGen: 1, hasText: true, text: "slow", html: "", pngBytes: null, customEntries: [] } });
+  workerRef.onmessage({ data: { type: "writeClipboard", writeGen: 2, hasText: true, text: "stale-after-blur", html: "<b>x</b>", pngBytes: null, customEntries: [] } });
+  winTarget.emit("blur");
+  resolveSlowWrite();
+  await new Promise((r) => setTimeout(r, 10));
+  const wr1 = posted.slice(beforeClip).find((m) => m.type === "clipboardWriteResult" && m.writeGen === 1);
+  const wr2 = posted.slice(beforeClip).find((m) => m.type === "clipboardWriteResult" && m.writeGen === 2);
+  assert.equal(wr1.ok, true);
+  assert.equal(wr2.ok, false); // TOCTOU blocked!
+  winTarget.emit("focus");
+
+  // Also trigger blur inside ClipboardItem.supports to hit the secondary pre-write TOCTOU check.
+  const origSupports = FakeClipboardItem.supports;
+  FakeClipboardItem.supports = () => {
+    winTarget.emit("blur");
+    return true;
+  };
+  workerRef.onmessage({ data: { type: "writeClipboard", writeGen: 9, hasText: true, text: "toctou2", html: "<b>x</b>", pngBytes: null, customEntries: [{ mime: "application/x-demo", bytes: new Uint8Array([1]) }] } });
+  await new Promise((r) => setTimeout(r, 10));
+  FakeClipboardItem.supports = origSupports;
+  const wr9 = posted.find((m) => m.type === "clipboardWriteResult" && m.writeGen === 9);
+  assert.equal(wr9.ok, false);
+  winTarget.emit("focus");
+
+  // Full ClipboardItem write + clear + read modes (ok / empty DataError / deny NotAllowedError / huge-utf8).
+  workerRef.onmessage({ data: { type: "writeClipboard", writeGen: 3, hasText: true, text: "hi", html: "<b>hi</b>", pngBytes: new Uint8Array([1, 2]), customEntries: [{ mime: "application/x-demo", bytes: new Uint8Array([3]) }] } });
+  workerRef.onmessage({ data: { type: "clearClipboard", writeGen: 4 } });
+  workerRef.onmessage({ data: { type: "readClipboard", reqID: 1, wantMask: 0x3f } });
+  await new Promise((r) => setTimeout(r, 15));
+  readMode = "empty";
+  workerRef.onmessage({ data: { type: "readClipboard", reqID: 2, wantMask: 1 } });
+  await new Promise((r) => setTimeout(r, 10));
+  readMode = "deny";
+  workerRef.onmessage({ data: { type: "readClipboard", reqID: 3, wantMask: 1 } });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(readTextCalls, 0); // never fell back to readText!
+  readMode = "huge-utf8";
+  workerRef.onmessage({ data: { type: "readClipboard", reqID: 4, wantMask: 1 } });
+  await new Promise((r) => setTimeout(r, 15));
+  const r2 = posted.find((m) => m.type === "clipboardReadResult" && m.reqID === 2);
+  const r3 = posted.find((m) => m.type === "clipboardReadResult" && m.reqID === 3);
+  const r4 = posted.find((m) => m.type === "clipboardReadResult" && m.reqID === 4);
+  assert.equal(r2.errCode, 0);
+  assert.equal(r3.errCode, 1);
+  assert.equal(r4.errCode, 2);
+
+  // clipOps cap 96 rejects overflow with ClipErrDataTooLarge.
+  readMode = "ok";
+  workerRef.onmessage({ data: { type: "writeClipboard", writeGen: 10, hasText: true, text: "slow", html: "", pngBytes: null, customEntries: [] } });
+  for (let i = 0; i < 98; i += 1) {
+    workerRef.onmessage({ data: { type: "readClipboard", reqID: 100 + i, wantMask: 1 } });
+  }
+  const overRead = posted.find((m) => m.type === "clipboardReadResult" && m.reqID === 197);
+  assert.equal(overRead.errCode, 2);
+  resolveSlowWrite();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // LocaleWatcher triggers on languagechange / focus / visibilitychange(visible) only when bytes change.
+  const beforeLang = posted.length;
+  currentLocale = "fr-FR";
+  win.navigator.languages = ["fr-FR"];
+  winTarget.emit("languagechange");
+  winTarget.emit("languagechange"); // duplicate suppressed
+  assert.equal(posted.slice(beforeLang).filter((m) => m instanceof ArrayBuffer && new Uint8Array(m)[0] === 12).length, 1);
+  currentLocale = "de-DE";
+  win.navigator.languages = ["de-DE"];
+  doc.visibilityState = "visible";
+  docTarget.emit("visibilitychange");
+  assert.equal(posted.slice(beforeLang).filter((m) => m instanceof ArrayBuffer && new Uint8Array(m)[0] === 12).length, 2);
+
+  ctrl.finalize(0, "");
+  assert.equal(docTarget.listenerCount("paste"), 0);
+
+  // 3. Worker: pendingPrefs merges MsgAppearance(7), edgeQueue[0]=paste blocks until setClipboardHandler,
+  //    K=4 clipResult fairness, clipResultQueue overload placeholder, Transferable validation.
+  const wPosted = [];
+  const rt = createWorkerRuntime({
+    post: (msg, transfer) => wPosted.push({ msg, transfer }),
+    globalObj: {},
+  });
+  const prefsRecv = [];
+  const clipRecv = [];
+  rt.enqueueMessage(encodeSystemPrefs(0x1f, 1.0)); // dark+motion+hc+fc+rt
+  rt.enqueueMessage(encodeAppearance(true, true));   // covers true ternary branches
+  rt.enqueueMessage(encodeAppearance(false, false)); // merges bit0..1, keeps bit2..4 (0x1c)
+  rt.enqueueMessage(encodeLocale({ regionalFormat: "en-US", languages: ["en-US"] }));
+  rt.enqueueStructuredMessage({ type: "paste", seq: 1, sessionGen: 0, policyGen: 0, async: false, text: "p", html: "", urls: [], imageType: "", imageBytes: null });
+  rt.enqueueMessage(encodeFocus(true));
+  rt.host.attach((u8) => prefsRecv.push(new Uint8Array(u8)), () => {});
+  await flushMicrotasks();
+  assert.equal(prefsRecv[0][0], 11);
+  assert.equal(prefsRecv[0][1], 0x1c); // bit2..4 preserved!
+  assert.equal(prefsRecv[1][0], 12);
+  // edgeQueue[0] is paste -> Focus(true) MUST wait behind paste until setClipboardHandler!
+  assert.equal(prefsRecv.length, 2);
+  rt.host.setClipboardHandler((m) => clipRecv.push(m));
+  await flushMicrotasks();
+  assert.equal(clipRecv[0].type, "paste");
+  assert.equal(prefsRecv[2][0], 5); // Focus delivered strictly after paste!
+
+  // Overload placeholder on clipResultQueue (64 normal + 1 overflow).
+  for (let i = 0; i < 64; i += 1) {
+    rt.enqueueStructuredMessage({ type: "clipboardReadResult", reqID: i + 1, errCode: 0, text: "x" });
+  }
+  rt.enqueueStructuredMessage({ type: "clipboardReadResult", reqID: 999, errCode: 0, text: "overflow" });
+  rt.enqueueStructuredMessage({ type: "clipboardReadResult", reqID: 1000, errCode: "bad" });
+  await flushMicrotasks();
+  const r999 = clipRecv.find((m) => m.reqID === 999);
+  const r1000 = clipRecv.find((m) => m.reqID === 1000);
+  assert.equal(r999.errCode, 2);
+  assert.equal(r1000.errCode, 1);
+
+  // Transferable: subarray view copied to independent ArrayBuffer before transfer.
+  const backing = new Uint8Array([10, 20, 30, 40]);
+  const sub = backing.subarray(1, 3);
+  rt.host.writeClipboard(1, { hasText: true, text: "t", html: "", pngBytes: sub, customEntries: [{ mime: "application/x-t", bytes: sub }] });
+  rt.host.clearClipboard(2);
+  rt.host.readClipboard(3, 1);
+  const wWrite = wPosted.find((x) => x.msg.type === "writeClipboard");
+  assert.ok(wWrite.transfer.length === 2);
+  assert.notEqual(wWrite.transfer[0], backing.buffer);
+  assert.equal(wWrite.transfer[0].byteLength, 2);
 }
 
 function testRealTimerSubprocess() {
@@ -1772,6 +2167,7 @@ async function main() {
   await testHostModule(hostMod);
   await testTextBridgeDualPaths(hostMod);
   await testWorkerModule(workerMod);
+  await testPrefsLocalePasteClipboard2A2a(hostMod, workerMod);
 
   const { result } = await postIns("Profiler.takePreciseCoverage");
   await postIns("Profiler.stopPreciseCoverage");
@@ -1806,8 +2202,8 @@ async function main() {
     // New 1B-2 checks.
     ["host:applySyncPolicy_stale_return", hostCov, hostSource, "if (typeof gen !== \"number\" || !Number.isSafeInteger(gen) || gen <= appliedPolicyGen) {\n      return;\n    }", "function applySyncPolicy(bits, gen) {", "return;"],
     ["host:shortcutLetter_dvorak_empty", hostCov, hostSource, "} else if (!ev.shiftKey && !altMod && !altGraph) {\n        return \"\";", "export function shortcutLetter(ev, isMac) {", 'return "";'],
-    ["host:shouldPrevent_composing", hostCov, hostSource, "if (!ev || isComposingKey(ev) || bridgeComposing) return false;", "export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac, bridgeActive = false, bridgeComposing = false) {", "return false;"],
-    ["host:shouldPrevent_keyCapture", hostCov, hostSource, "if ((syncPolicyBits & SYNC_POLICY_KEY_CAPTURE) !== 0) return true;", "export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac, bridgeActive = false, bridgeComposing = false) {", "return true;"],
+    ["host:shouldPrevent_composing", hostCov, hostSource, "if (!ev || isComposingKey(ev) || bridgeComposing) return false;", "export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac, bridgeActive = false, bridgeComposing = false, allowNativePaste = false) {", "return false;"],
+    ["host:shouldPrevent_keyCapture", hostCov, hostSource, "if ((syncPolicyBits & SYNC_POLICY_KEY_CAPTURE) !== 0) return true;", "export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac, bridgeActive = false, bridgeComposing = false, allowNativePaste = false) {", "return true;"],
     ["host:pointer_fallback_catch", hostCov, hostSource, "} catch {\n        fallbackActivePointers.add(id);", "function handlePointerDown(ev) {", "fallbackActivePointers.add(id);"],
     ["host:pointer_fallback_clean_move", hostCov, hostSource, "fallbackActivePointers.delete(id);\n      emitLeave = isOutsideCanvas(msg.x, msg.y, rect);", "function handlePointerMove(ev) {"],
     ["host:pointer_lost_capture_leave", hostCov, hostSource, "sendControl(encodePointer(buildPointerMessage(ev, PTR_LEAVE, rect, override)));", "function handleLostPointerCapture(ev) {"],
@@ -1840,8 +2236,8 @@ async function main() {
     ["host:destroyEditContext_unbind", hostCov, hostSource, "c.editContext = null;", "function destroyEditContext() {"],
     ["host:handleKeyDown_bridgeTarget_check", hostCov, hostSource, "const bridgeTarget = textBridge?.isActive() ? textBridge.preferredFocusNode(canvas) : null;", "function handleKeyDown(ev) {"],
     ["host:focusin_redirect_textarea", hostCov, hostSource, "withInternalFocusTransfer(() => preferred.focus({ preventScroll: true }));", "function bindInputs() {"],
-    ["host:handleKeyDown_clear_suppressed", hostCov, hostSource, "textBridge?.consumeSuppressedCode(ev?.code);", "function handleKeyDown(ev) {"],
-    ["host:handleKeyDown_clear_pending", hostCov, hostSource, "clearPendingKey();", "function handleKeyDown(ev) {"],
+    ["host:handleKeyDown_clear_suppressed", hostCov, hostSource, "textBridge?.consumeSuppressedCode(code);", "function handleKeyDown(ev) {"],
+    ["host:handleKeyDown_clear_pending", hostCov, hostSource, '} else if (!ISOLATED_MODIFIER_KEYS.has(typeof ev?.key === "string" ? ev.key : "")) {\n      clearPendingKey();\n    }', "function handleKeyDown(ev) {", "clearPendingKey();"],
     ["host:textarea_beforeinput_block", hostCov, hostSource, "if (typeof ev.preventDefault === \"function\") ev.preventDefault();", "function activateTextarea(snap) {"],
     ["host:textarea_compupdate_preedit", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, null, raw, eventTimestampMs(ev)));", "function activateTextarea(snap) {"],
     ["host:textarea_compend_cancel", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, 0, \"\", eventTimestampMs(ev)));", "function activateTextarea(snap) {"],
@@ -1851,7 +2247,7 @@ async function main() {
     ["host:composing_suppressed_keyup", hostCov, hostSource, "if (textBridge?.consumeSuppressedCode(code)) {\n      return;\n    }", "function handleKeyUp(ev) {", "return;"],
     ["worker:readSafeU64_reject_unsafe", workerCov, workerSource, "if (hi > MAX_SAFE_JS_INT_HI) return -1;", "function readSafeU64(dv, offset) {", "return -1;"],
     ["worker:preedit_coalesce_overflow", workerCov, workerSource, "if (nextBytes > EDGE_QUEUE_MAX_BYTES) {\n      return false;\n    }", "function tryCoalesceTextPreedit(tail, u8) {", "return false;"],
-    ["worker:preedit_coalesce_ok", workerCov, workerSource, "edgeQueue[edgeQueue.length - 1] = u8;", "function tryCoalesceTextPreedit(tail, u8) {"],
+    ["worker:preedit_coalesce_ok", workerCov, workerSource, 'edgeQueue[edgeQueue.length - 1] = { kind: "ctrl", u8 };', "function tryCoalesceTextPreedit(tail, u8) {"],
     ["worker:setTextInput_post", workerCov, workerSource, 'type: "setTextInput",', "setTextInput(snap) {"],
     ["worker:coalesce_resize", workerCov, workerSource, "tail.set(u8);\n      return true;", "function tryCoalesceTail(u8) {"],
     ["worker:coalesce_move_keep_ts", workerCov, workerSource, "if (earliestTs > 0) {\n      tdv.setFloat64(44, earliestTs, true);", "function tryCoalescePointerMove(tail, u8) {"],
@@ -1866,6 +2262,33 @@ async function main() {
     ["worker:bad_lifecycle_mixed", workerCov, workerSource, "return !(hasLifecycle && count > 1);", "function isValidControlBatch(u8) {"],
     ["worker:unknown_op_drop", workerCov, workerSource, "default:\n      return 0;", "function validateOneMessageSize(u8, pos) {", "return 0;"],
     ["worker:setSyncPolicy_post", workerCov, workerSource, 'type: "setSyncPolicy",', "setSyncPolicy(bits, gen) {"],
+
+    // New 2A-2a checks (D3612 precise coverage).
+    ["host:shouldPrevent_mod_shift_v", hostCov, hostSource, "if (mod && ev.shiftKey && !hasAltGraph(ev) && letter === \"v\") {\n    return true;\n  }", "export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac, bridgeActive = false, bridgeComposing = false, allowNativePaste = false) {", "return true;"],
+    ["host:shouldPrevent_native_paste", hostCov, hostSource, "if (allowNativePaste && isNativePasteKey(ev, isMac)) {\n    return false;\n  }", "export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac, bridgeActive = false, bridgeComposing = false, allowNativePaste = false) {", "return false;"],
+    ["host:keydown_native_paste_suppress", hostCov, hostSource, "suppressedPasteCodes.add(code);", "function handleKeyDown(ev) {"],
+    ["host:keydown_clear_stale_paste_code", hostCov, hostSource, "suppressedPasteCodes.delete(code);", "function handleKeyDown(ev) {"],
+    ["host:keyup_consume_paste_code", hostCov, hostSource, "if (code !== \"\" && suppressedPasteCodes.delete(code)) {\n      return;\n    }", "function handleKeyUp(ev) {", "return;"],
+    ["host:paste_sync_non_image", hostCov, hostSource, "async: false,", "function handlePaste(ev) {"],
+    ["host:paste_async_queue_full", hostCov, hostSource, "if (pasteQueue.length >= MAX_PASTE_QUEUE) {\n      return;\n    }", "function handlePaste(ev) {", "return;"],
+    ["host:paste_oversized_file_skip", hostCov, hostSource, "const tooBig = typeof item.file.size === \"number\" && item.file.size > MAX_CLIP_IMAGE_BYTES;", "async function pumpPasteQueue() {"],
+    ["host:paste_file_error_catch", hostCov, hostSource, "// Ignore file read errors without wedging pasteQueue.", "async function pumpPasteQueue() {"],
+    ["host:paste_epoch_abort", hostCov, hostSource, "pasteQueue.length = 0;\n              break;", "async function pumpPasteQueue() {"],
+    ["host:clip_ops_cap_reject", hostCov, hostSource, "if (clipOps.length >= CLIP_OPS_MAX || clipOpsBytes + op.estBytes > CLIP_OPS_MAX_BYTES) {", "function enqueueClipOp(op) {"],
+    ["host:clip_write_toctou_abort", hostCov, hostSource, "if (op.fgEpoch !== foregroundEpoch || !isForegroundFocused()) {\n      replyWriteResult(op.id, false, 0, CLIP_ERR_UNAVAILABLE);\n      return;\n    }", "async function execClipWrite(op) {"],
+    ["host:clip_read_empty_clipboard", hostCov, hostSource, "if (err && (err.name === \"DataError\" || err.name === \"NotFoundError\")) {\n        replyReadResult(op.id, CLIP_ERR_NONE);\n        return;\n      }", "async function execClipRead(op) {"],
+    ["host:clip_read_not_allowed_no_fallback", hostCov, hostSource, "// Never fall back to readText() after NotAllowedError to avoid double prompts.\n      replyReadResult(op.id, CLIP_ERR_UNAVAILABLE);\n      return;", "async function execClipRead(op) {"],
+    ["host:clip_read_utf8_cap", hostCov, hostSource, "if (typeof text !== \"string\" || textEncoder.encode(text).byteLength > MAX_CLIP_DATA_BYTES) {\n      return { errCode: CLIP_ERR_DATA_TOO_LARGE };\n    }", "async function readTextBlobBounded(blob) {", "return { errCode: CLIP_ERR_DATA_TOO_LARGE };"],
+    ["host:locale_weekinfo_fallback", hostCov, hostSource, "const info = typeof loc.getWeekInfo === \"function\" ? loc.getWeekInfo() : loc.weekInfo;", "function sampleFirstWeekday(intlObj, tag) {"],
+    ["host:locale_grouping_en_in", hostCov, hostSource, "while (full.length > 1 && full[full.length - 1] === last && full[full.length - 2] === last) {", "function deriveGroupingFromParts(parts) {"],
+    ["host:locale_trim_4096", hostCov, hostSource, "if (total + 2 + lb.byteLength > MAX_LOCALE_PAYLOAD_BYTES) break;", "export function encodeLocale(sample) {", "break;"],
+    ["worker:prefs_merge_appearance", workerCov, workerSource, "pendingPrefs[1] = (pendingPrefs[1] & ~0x03) | (u8[1] ? 1 : 0) | (u8[2] ? 2 : 0);", "function enqueueMessage(buf) {"],
+    ["worker:paste_waits_clip_handler", workerCov, workerSource, "if (edgeQueue[0].kind === \"paste\" && clipboardHandler === null) {\n          break;\n        }", "function drainInbox() {", "break;"],
+    ["worker:clip_result_overload_placeholder", workerCov, workerSource, "enqueueClipResultPlaceholder(true, data.reqID, validErr ? CLIP_ERR_DATA_TOO_LARGE : CLIP_ERR_UNAVAILABLE);", "function enqueueStructuredMessage(data) {"],
+    ["worker:transfer_independent_copy", workerCov, workerSource, "if (!isValidStandaloneUint8(view, wasmMemory)) {\n    out = view.slice();\n  }", "function toIndependentUint8(raw, wasmMemory, transferSet) {"],
+    ["worker:writeClipboard_post", workerCov, workerSource, 'type: "writeClipboard",', "writeClipboard(writeGen, payload) {"],
+    ["worker:clearClipboard_post", workerCov, workerSource, 'type: "clearClipboard",', "clearClipboard(writeGen) {"],
+    ["worker:readClipboard_post", workerCov, workerSource, 'type: "readClipboard",', "readClipboard(reqID, wantMask) {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

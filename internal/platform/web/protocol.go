@@ -42,6 +42,17 @@ const (
 	// fitting inside MaxControlBatchBytes) for MsgTextPreedit and MsgTextCommit
 	// per D2924. Longer non-human input is truncated at a valid UTF-8 boundary.
 	MaxTextPayloadBytes = 61440
+	// MaxLocalePayloadBytes bounds a single MsgLocale wire packet.
+	MaxLocalePayloadBytes = 4096
+	// MaxLocaleLanguages bounds the preferred language list in MsgLocale.
+	MaxLocaleLanguages = 32
+	// MaxLocaleTagBytes bounds a single BCP 47 language or regional tag in MsgLocale.
+	MaxLocaleTagBytes = 128
+	// MaxLocaleSepBytes bounds decimal and grouping separator strings in MsgLocale.
+	MaxLocaleSepBytes = 16
+	// MinTextScale and MaxTextScale bound MsgSystemPrefs textScale.
+	MinTextScale float32 = 0.5
+	MaxTextScale float32 = 4.0
 	// maxSafeJSInt is the largest integer represented exactly by JS Number.
 	maxSafeJSInt uint64 = (1 << 53) - 1
 	// MinPinchMagnify is the exclusive lower bound for pinch magnify steps.
@@ -64,22 +75,27 @@ const (
 	MsgPageLifecycle uint8 = 8
 	MsgTextPreedit   uint8 = 9
 	MsgTextCommit    uint8 = 10
+	MsgSystemPrefs   uint8 = 11
+	MsgLocale        uint8 = 12
 )
 
 // Fixed wire sizes (including the leading opcode byte) for each message.
 // MsgKey has a 24-byte header followed by codeLen and keyLen UTF-8 bytes.
 // MsgTextPreedit and MsgTextCommit have 24-byte headers followed by textLen UTF-8 bytes.
+// MsgLocale has a 16-byte header followed by length-prefixed UTF-8 strings.
 const (
-	ResizePayloadSize     = 21
-	PointerPayloadSize    = 52
-	ScrollPayloadSize     = 32
-	KeyHeaderSize         = 24
-	FocusPayloadSize      = 2
-	VisibilityPayloadSize = 2
-	AppearancePayloadSize = 3
-	LifecyclePayloadSize  = 3
-	TextPreeditHeaderSize = 24
-	TextCommitHeaderSize  = 24
+	ResizePayloadSize      = 21
+	PointerPayloadSize     = 52
+	ScrollPayloadSize      = 32
+	KeyHeaderSize          = 24
+	FocusPayloadSize       = 2
+	VisibilityPayloadSize  = 2
+	AppearancePayloadSize  = 3
+	LifecyclePayloadSize   = 3
+	TextPreeditHeaderSize  = 24
+	TextCommitHeaderSize   = 24
+	SystemPrefsPayloadSize = 6
+	LocaleHeaderSize       = 16
 )
 
 // Wire flag bits for MsgPointer, MsgScroll, and MsgKey.
@@ -100,6 +116,17 @@ const (
 	KeyFlagComposing        uint8 = 1 << 4
 	KeyFlagTextBridgeActive uint8 = 1 << 5
 	keyFlagsValidMask       uint8 = KeyFlagDown | KeyFlagRepeat | KeyFlagAltGraph | KeyFlagIsMac | KeyFlagComposing | KeyFlagTextBridgeActive
+
+	SystemPrefsFlagDark                uint8 = 1 << 0
+	SystemPrefsFlagReducedMotion       uint8 = 1 << 1
+	SystemPrefsFlagHighContrast        uint8 = 1 << 2
+	SystemPrefsFlagForcedColors        uint8 = 1 << 3
+	SystemPrefsFlagReducedTransparency uint8 = 1 << 4
+	systemPrefsFlagsValidMask          uint8 = SystemPrefsFlagDark |
+		SystemPrefsFlagReducedMotion |
+		SystemPrefsFlagHighContrast |
+		SystemPrefsFlagForcedColors |
+		SystemPrefsFlagReducedTransparency
 
 	modifiersValidMask uint8 = uint8(platform.ModShift | platform.ModCtrl | platform.ModAlt | platform.ModCmd)
 	buttonsValidMask   uint8 = uint8(platform.PointerButtonsPrimary |
@@ -140,6 +167,21 @@ var (
 	ErrLifecycleMixedBatch = errors.New("platform/web: page lifecycle message cannot be mixed in a batch")
 )
 
+// webLocaleWire carries decoded MsgLocale fields without allocating platform
+// wrapper structs during batch parsing.
+type webLocaleWire struct {
+	HourCycle          uint8
+	FirstWeekday       uint8 // 0=unset, 1=Sun .. 7=Sat
+	GroupingKind       platform.NumberGroupingKind
+	GroupingCount      uint8
+	GroupingRepeatLast bool
+	GroupingSizes      [8]uint8
+	RegionalFormat     string
+	DecimalSep         string
+	GroupingSep        string
+	Languages          []string
+}
+
 // ControlMessage is one decoded inbound browser control or input event.
 type ControlMessage struct {
 	Type uint8
@@ -151,12 +193,17 @@ type ControlMessage struct {
 	PhysWidth  int
 	PhysHeight int
 
-	// Focus, visibility, appearance, and page lifecycle.
-	Focused       bool
-	DocVisible    bool
-	Dark          bool
-	ReducedMotion bool
-	Phase         LifecyclePhase
+	// Focus, visibility, appearance, system preferences, locale, and lifecycle.
+	Focused             bool
+	DocVisible          bool
+	Dark                bool
+	ReducedMotion       bool
+	HighContrast        bool
+	ForcedColors        bool
+	ReducedTransparency bool
+	TextScale           float32
+	Locale              *webLocaleWire
+	Phase               LifecyclePhase
 
 	// Shared input metadata.
 	Mods        platform.Modifiers
@@ -569,6 +616,229 @@ func decodeAppearance(data []byte) (ControlMessage, error) {
 	return ControlMessage{Type: MsgAppearance, Dark: dark, ReducedMotion: reduced}, nil
 }
 
+func decodeSystemPrefs(data []byte) (ControlMessage, error) {
+	if len(data) < SystemPrefsPayloadSize {
+		return ControlMessage{}, ErrTruncatedControlMsg
+	}
+	flags := data[1]
+	if flags&^systemPrefsFlagsValidMask != 0 {
+		return ControlMessage{}, ErrInvalidControlValue
+	}
+	scale := math.Float32frombits(binary.LittleEndian.Uint32(data[2:6]))
+	if !validFiniteRange32(scale, MinTextScale, MaxTextScale) {
+		return ControlMessage{}, ErrInvalidControlValue
+	}
+	return ControlMessage{
+		Type:                MsgSystemPrefs,
+		Dark:                flags&SystemPrefsFlagDark != 0,
+		ReducedMotion:       flags&SystemPrefsFlagReducedMotion != 0,
+		HighContrast:        flags&SystemPrefsFlagHighContrast != 0,
+		ForcedColors:        flags&SystemPrefsFlagForcedColors != 0,
+		ReducedTransparency: flags&SystemPrefsFlagReducedTransparency != 0,
+		TextScale:           scale,
+	}, nil
+}
+
+// DecodeSystemPrefsPacket validates and decodes a standalone MsgSystemPrefs packet,
+// requiring exact byte length with zero trailing bytes.
+func DecodeSystemPrefsPacket(data []byte) (ControlMessage, error) {
+	if len(data) < SystemPrefsPayloadSize {
+		return ControlMessage{}, ErrTruncatedControlMsg
+	}
+	if len(data) != SystemPrefsPayloadSize || data[0] != MsgSystemPrefs {
+		return ControlMessage{}, ErrInvalidControlValue
+	}
+	return decodeSystemPrefs(data)
+}
+
+func isValidBCP47Basic(s string) bool {
+	if len(s) == 0 || len(s) > MaxLocaleTagBytes {
+		return false
+	}
+	segLen := 0
+	segIdx := 0
+	for i := range len(s) {
+		b := s[i]
+		if b == '-' {
+			if segLen == 0 {
+				return false
+			}
+			segLen = 0
+			segIdx++
+			continue
+		}
+		isAlpha := isASCIILetter(b)
+		isDigit := b >= '0' && b <= '9'
+		if segIdx == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+		segLen++
+		if segLen > 8 {
+			return false
+		}
+	}
+	return segLen > 0
+}
+
+func isValidLocaleSep(s string) bool {
+	if len(s) > MaxLocaleSepBytes || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if isControlRune(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validGroupingWire(kind platform.NumberGroupingKind, count uint8, repeat bool, sizes [8]uint8) bool {
+	switch kind {
+	case platform.NumberGroupingUnset, platform.NumberGroupingDisabled:
+		return count == 0 && !repeat && sizes == [8]uint8{}
+	case platform.NumberGroupingPattern:
+		if count < 1 || count > 8 {
+			return false
+		}
+		for i := range int(count) {
+			if sizes[i] < 1 || sizes[i] > 9 {
+				return false
+			}
+		}
+		for i := int(count); i < len(sizes); i++ {
+			if sizes[i] != 0 {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func readLenPrefixedUTF8(data []byte, pos int, maxLen int) (string, int, error) {
+	if len(data)-pos < 2 {
+		return "", 0, ErrTruncatedControlMsg
+	}
+	n := int(binary.LittleEndian.Uint16(data[pos : pos+2]))
+	if n > maxLen {
+		return "", 0, ErrInvalidControlValue
+	}
+	start := pos + 2
+	end := start + n
+	if len(data) < end {
+		return "", 0, ErrTruncatedControlMsg
+	}
+	raw := data[start:end]
+	if !utf8.Valid(raw) {
+		return "", 0, ErrInvalidControlValue
+	}
+	return string(raw), end, nil
+}
+
+func decodeLocale(data []byte) (ControlMessage, int, error) {
+	if len(data) < LocaleHeaderSize {
+		return ControlMessage{}, 0, ErrTruncatedControlMsg
+	}
+	if len(data) > MaxLocalePayloadBytes {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	hourCycle := data[1]
+	firstWeekday := data[2]
+	groupKind := platform.NumberGroupingKind(data[3])
+	groupCount := data[4]
+	repeatLast, okRepeat := validBoolByte(data[5])
+	var sizes [8]uint8
+	copy(sizes[:], data[6:14])
+	langCount := int(binary.LittleEndian.Uint16(data[14:16]))
+
+	if (hourCycle != 0 && hourCycle != 12 && hourCycle != 24) ||
+		firstWeekday > 7 ||
+		!okRepeat ||
+		!validGroupingWire(groupKind, groupCount, repeatLast, sizes) ||
+		langCount > MaxLocaleLanguages {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+
+	pos := LocaleHeaderSize
+	regional, pos, err := readLenPrefixedUTF8(data, pos, MaxLocaleTagBytes)
+	if err != nil {
+		return ControlMessage{}, 0, err
+	}
+	if regional != "" && !isValidBCP47Basic(regional) {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	decimalSep, pos, err := readLenPrefixedUTF8(data, pos, MaxLocaleSepBytes)
+	if err != nil {
+		return ControlMessage{}, 0, err
+	}
+	if !isValidLocaleSep(decimalSep) {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	groupingSep, pos, err := readLenPrefixedUTF8(data, pos, MaxLocaleSepBytes)
+	if err != nil {
+		return ControlMessage{}, 0, err
+	}
+	if !isValidLocaleSep(groupingSep) {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	var langs []string
+	if langCount > 0 {
+		langs = make([]string, 0, langCount)
+		for range langCount {
+			tag, nextPos, readErr := readLenPrefixedUTF8(data, pos, MaxLocaleTagBytes)
+			if readErr != nil {
+				return ControlMessage{}, 0, readErr
+			}
+			if !isValidBCP47Basic(tag) {
+				return ControlMessage{}, 0, ErrInvalidControlValue
+			}
+			langs = append(langs, tag)
+			pos = nextPos
+		}
+	}
+	if pos > MaxLocalePayloadBytes {
+		return ControlMessage{}, 0, ErrInvalidControlValue
+	}
+	return ControlMessage{
+		Type: MsgLocale,
+		Locale: &webLocaleWire{
+			HourCycle:          hourCycle,
+			FirstWeekday:       firstWeekday,
+			GroupingKind:       groupKind,
+			GroupingCount:      groupCount,
+			GroupingRepeatLast: repeatLast,
+			GroupingSizes:      sizes,
+			RegionalFormat:     regional,
+			DecimalSep:         decimalSep,
+			GroupingSep:        groupingSep,
+			Languages:          langs,
+		},
+	}, pos, nil
+}
+
+// DecodeLocalePacket validates and decodes a standalone MsgLocale packet,
+// requiring exact byte consumption with zero trailing bytes.
+func DecodeLocalePacket(data []byte) (ControlMessage, error) {
+	if len(data) < LocaleHeaderSize {
+		return ControlMessage{}, ErrTruncatedControlMsg
+	}
+	if len(data) > MaxLocalePayloadBytes || data[0] != MsgLocale {
+		return ControlMessage{}, ErrInvalidControlValue
+	}
+	msg, size, err := decodeLocale(data)
+	if err != nil {
+		return ControlMessage{}, err
+	}
+	if size != len(data) {
+		return ControlMessage{}, ErrInvalidControlValue
+	}
+	return msg, nil
+}
+
 func decodeLifecycle(data []byte) (ControlMessage, error) {
 	if len(data) < LifecyclePayloadSize {
 		return ControlMessage{}, ErrTruncatedControlMsg
@@ -645,6 +915,11 @@ func decodeOneControl(op uint8, rest []byte) (ControlMessage, int, error) {
 		return decodeTextPreedit(rest)
 	case MsgTextCommit:
 		return decodeTextCommit(rest)
+	case MsgSystemPrefs:
+		msg, err := decodeSystemPrefs(rest)
+		return msg, SystemPrefsPayloadSize, err
+	case MsgLocale:
+		return decodeLocale(rest)
 	default:
 		return ControlMessage{}, 0, ErrUnknownControlMsg
 	}
@@ -804,6 +1079,94 @@ func EncodeVisibility(docVisible bool) []byte {
 // EncodeAppearance encodes a MsgAppearance wire packet.
 func EncodeAppearance(dark, reducedMotion bool) []byte {
 	return []byte{MsgAppearance, boolByte(dark), boolByte(reducedMotion)}
+}
+
+// EncodeSystemPrefs encodes a MsgSystemPrefs wire packet. It returns nil if
+// textScale is outside [MinTextScale, MaxTextScale].
+func EncodeSystemPrefs(msg ControlMessage) []byte {
+	scale := msg.TextScale
+	if !validFiniteRange32(scale, MinTextScale, MaxTextScale) {
+		return nil
+	}
+	var flags uint8
+	if msg.Dark {
+		flags |= SystemPrefsFlagDark
+	}
+	if msg.ReducedMotion {
+		flags |= SystemPrefsFlagReducedMotion
+	}
+	if msg.HighContrast {
+		flags |= SystemPrefsFlagHighContrast
+	}
+	if msg.ForcedColors {
+		flags |= SystemPrefsFlagForcedColors
+	}
+	if msg.ReducedTransparency {
+		flags |= SystemPrefsFlagReducedTransparency
+	}
+	buf := make([]byte, SystemPrefsPayloadSize)
+	buf[0] = MsgSystemPrefs
+	buf[1] = flags
+	binary.LittleEndian.PutUint32(buf[2:6], math.Float32bits(scale))
+	return buf
+}
+
+func appendLenPrefixed(buf []byte, s string) []byte {
+	buf = binary.LittleEndian.AppendUint16(buf, uint16(len(s)))
+	return append(buf, s...)
+}
+
+// EncodeLocale encodes a MsgLocale wire packet, trimming trailing language tags
+// if the serialized payload would exceed MaxLocalePayloadBytes. It returns nil
+// when scalar fields violate hard caps or grouping invariants.
+func EncodeLocale(l webLocaleWire) []byte {
+	if (l.HourCycle != 0 && l.HourCycle != 12 && l.HourCycle != 24) ||
+		l.FirstWeekday > 7 ||
+		!validGroupingWire(l.GroupingKind, l.GroupingCount, l.GroupingRepeatLast, l.GroupingSizes) ||
+		(l.RegionalFormat != "" && !isValidBCP47Basic(l.RegionalFormat)) ||
+		!isValidLocaleSep(l.DecimalSep) ||
+		!isValidLocaleSep(l.GroupingSep) {
+		return nil
+	}
+	langs := l.Languages
+	if len(langs) > MaxLocaleLanguages {
+		langs = langs[:MaxLocaleLanguages]
+	}
+	baseLen := LocaleHeaderSize +
+		2 + len(l.RegionalFormat) +
+		2 + len(l.DecimalSep) +
+		2 + len(l.GroupingSep)
+	if baseLen > MaxLocalePayloadBytes {
+		return nil
+	}
+	var fit []string
+	total := baseLen
+	for _, tag := range langs {
+		if !isValidBCP47Basic(tag) {
+			return nil
+		}
+		if total+2+len(tag) > MaxLocalePayloadBytes {
+			break
+		}
+		total += 2 + len(tag)
+		fit = append(fit, tag)
+	}
+	buf := make([]byte, LocaleHeaderSize, total)
+	buf[0] = MsgLocale
+	buf[1] = l.HourCycle
+	buf[2] = l.FirstWeekday
+	buf[3] = uint8(l.GroupingKind)
+	buf[4] = l.GroupingCount
+	buf[5] = boolByte(l.GroupingRepeatLast)
+	copy(buf[6:14], l.GroupingSizes[:])
+	binary.LittleEndian.PutUint16(buf[14:16], uint16(len(fit)))
+	buf = appendLenPrefixed(buf, l.RegionalFormat)
+	buf = appendLenPrefixed(buf, l.DecimalSep)
+	buf = appendLenPrefixed(buf, l.GroupingSep)
+	for _, tag := range fit {
+		buf = appendLenPrefixed(buf, tag)
+	}
+	return buf
 }
 
 // EncodePageLifecycle encodes a MsgPageLifecycle wire packet.

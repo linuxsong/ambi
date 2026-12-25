@@ -318,6 +318,41 @@ func (w *Window) handleKey(msg ControlMessage) {
 	deliverText(w.handler, ev.Text, at)
 }
 
+func (w *Window) handlePaste(msg webPasteMsg) {
+	if !w.acceptsInput() {
+		return
+	}
+	gen := w.input.cancelGen
+	fieldID := w.text.fieldID
+	ok := w.plat.clip.acceptPasteTarget(
+		msg,
+		w.text.mode,
+		w.text.sessionGen,
+		w.text.composing,
+		fieldID,
+		w.input.syncPolicyGen,
+		w.fieldStillFocused,
+		func() bool {
+			return !w.inputStepAborted(gen) &&
+				w.text.mode == textModeIME &&
+				w.text.sessionGen == msg.sessionGen &&
+				!w.text.composing &&
+				w.text.fieldID == fieldID &&
+				msg.policyGen == w.input.syncPolicyGen
+		},
+	)
+	if !ok {
+		return
+	}
+	pd, valid := validatePasteMsg(msg)
+	if !valid {
+		return
+	}
+	if ph, hasPaste := w.handler.(platform.PasteHandler); hasPaste {
+		ph.Paste(pd)
+	}
+}
+
 func (w *Window) scheduleRAF() {
 	w.frameState = frameScheduled
 	w.rafTicket++

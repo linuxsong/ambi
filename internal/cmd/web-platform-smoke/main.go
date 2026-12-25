@@ -12,14 +12,20 @@
 //   - Width == 641: Session B (ShowFatalMessage + clean exit).
 //   - Width == 643: Session C (no-WebGPU pure input smoke for Firefox/WebKit).
 //   - Width == 645: Session D (stateless TextBridge IME, FocusArbiter, Secure, and 60 KiB cap).
+//   - Width == 649: Session E (ADR-084 stage 2A-2a prefs, locale, clipboard, and paste).
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -41,8 +47,49 @@ const (
 	stageIdleThenQuit
 	stageSessionC
 	stageSessionD
+	stageSessionE
 	stageDone
 )
+
+// smokePNG is a valid 1x1 PNG encoded with image/png for real browser clipboard decoding.
+var smokePNG = func() []byte {
+	img := image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	img.SetNRGBA(0, 0, color.NRGBA{R: 0x20, G: 0x80, B: 0xe0, A: 0xff})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		panic(err)
+	}
+	return buf.Bytes()
+}()
+
+type smokePendingImage struct {
+	done chan struct{}
+	once sync.Once
+	png  []byte
+}
+
+func newSmokePendingImage(ready bool, png []byte) *smokePendingImage {
+	ch := make(chan struct{})
+	if ready {
+		close(ch)
+	}
+	return &smokePendingImage{done: ch, png: png}
+}
+
+func (s *smokePendingImage) Done() <-chan struct{} { return s.done }
+func (s *smokePendingImage) PNG() []byte           { <-s.done; return s.png }
+func (s *smokePendingImage) Image() image.Image    { return nil }
+func (s *smokePendingImage) Cancel() {
+	s.once.Do(func() {
+		s.png = nil
+		close(s.done)
+	})
+}
+func (s *smokePendingImage) Finish() {
+	s.once.Do(func() {
+		close(s.done)
+	})
+}
 
 type smokeApp struct {
 	plat     *platweb.Platform
@@ -213,6 +260,11 @@ func (a *smokeApp) Resized(width, height, scale float32) {
 			a.stage = stageDone
 			a.plat.Post(a.finishSessionD)
 		}
+	case stageSessionE:
+		if int(width) == 650 {
+			a.stage = stageDone
+			a.plat.Post(a.finishSessionE)
+		}
 	default:
 	}
 }
@@ -255,6 +307,17 @@ func (a *smokeApp) finishSessionD() {
 	a.win.Close()
 	fmt.Printf("SMOKE_D_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
 	a.plat.Quit()
+}
+
+func (a *smokeApp) finishSessionE() {
+	a.win.Close()
+	fmt.Printf("SMOKE_E_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	a.plat.Quit()
+}
+
+func (a *smokeApp) Paste(d platform.PasteData) {
+	fmt.Printf("SMOKE_E_PASTE text=%q html=%q urls=%d imgType=%q imgBytes=%d\n",
+		d.Text, d.HTML, len(d.URLs), d.ImageType, len(d.ImageBytes))
 }
 
 func (a *smokeApp) StateChanged()    {}
@@ -325,7 +388,59 @@ func (a *smokeApp) Key(ev platform.KeyEvent) bool {
 			return true
 		}
 	}
+	if ev.Down && a.stage == stageSessionE {
+		a.handleSessionEKey(ev.Key)
+	}
 	return false
+}
+
+func (a *smokeApp) handleSessionEKey(key string) {
+	switch key {
+	case "f1":
+		a.win.SetTextInput(&platform.TextInput{ID: "eField", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20})
+		fmt.Println("SMOKE_E_FIELD id=eField")
+	case "f2":
+		a.win.SetTextInput(&platform.TextInput{ID: "eSecure", X: 20, Y: 80, W: 240, H: 36, CaretX: 40, CaretY: 86, CaretH: 20, Secure: true, Text: "pw"})
+		fmt.Println("SMOKE_E_FIELD id=eSecure")
+	case "f3":
+		a.win.SetTextInput(nil)
+		fmt.Println("SMOKE_E_FIELD id=none")
+	case "f4":
+		err := a.plat.WriteClipboardData(platform.ClipboardData{
+			Text:   "smoke-4fmt",
+			HTML:   "<b>smoke</b>",
+			Image:  newSmokePendingImage(true, smokePNG),
+			Custom: map[string][]byte{"application/x-ambi-smoke": {1, 2, 3}},
+		})
+		fmt.Printf("SMOKE_E_WRITE_4FMT err=%v\n", err)
+	case "f5":
+		pending := newSmokePendingImage(false, smokePNG)
+		err := a.plat.WriteClipboardData(platform.ClipboardData{
+			Text:  "smoke-pland",
+			Image: pending,
+		})
+		fmt.Printf("SMOKE_E_WRITE_PLAND err=%v\n", err)
+		go func() {
+			time.Sleep(40 * time.Millisecond)
+			pending.Finish()
+		}()
+	case "f6":
+		want := platform.ClipboardText | platform.ClipboardHTML | platform.ClipboardImage | platform.ClipboardCustom
+		a.plat.ReadClipboardData(want, func(d platform.ClipboardData, err error) {
+			fmt.Printf("SMOKE_E_READ text=%q html=%q imgType=%q imgLen=%d customLen=%d err=%v\n",
+				d.Text, d.HTML, d.ImageType, len(d.ImageBytes), len(d.Custom["application/x-ambi-smoke"]), err)
+		})
+	case "f7":
+		err := a.plat.ClearClipboard()
+		fmt.Printf("SMOKE_E_CLEAR err=%v\n", err)
+	case "f8":
+		txt, ok := a.plat.ReadClipboard()
+		fmt.Printf("SMOKE_E_STATUS owns=%t fmt=%d text=%q ok=%t\n",
+			a.plat.OwnsClipboard(), a.plat.ClipboardFormats(), txt, ok)
+	case "f9":
+		err := a.plat.WriteClipboardText("smoke-text-only")
+		fmt.Printf("SMOKE_E_WRITE_TEXT err=%v\n", err)
+	}
 }
 
 func (a *smokeApp) Text(s string) {
@@ -421,6 +536,32 @@ func main() {
 				ID: "fieldA", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20,
 			})
 			fmt.Printf("SMOKE_SESSION_D_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
+			return
+		}
+		if int(lw) == 649 {
+			app.stage = stageSessionE
+			w.Activate()
+			w.SetTitle("Ambi Smoke Session E 2A-2a")
+			sp := p.SystemPreferences()
+			loc := p.SystemLocale()
+			dp := p.DatePreferences()
+			np := p.NumberPreferences()
+			p.WatchAppearance(func() {
+				fmt.Printf("SMOKE_E_APPEAR dark=%t motion=%d\n", p.DarkAppearance(), p.MotionMode(false))
+			})
+			p.WatchSystemPreferences(func() {
+				cur := p.SystemPreferences()
+				fmt.Printf("SMOKE_E_PREFS dark=%t motion=%d hc=%t fc=%t rt=%t scale=%.2f\n",
+					cur.Dark, cur.MotionMode, cur.HighContrast, cur.ForcedColors, cur.ReducedTransparency, cur.TextScale)
+			})
+			p.WatchLocale(func() {
+				cur := p.SystemLocale()
+				fmt.Printf("SMOKE_E_LOCALE reg=%q langs=%d\n", cur.RegionalFormat, len(cur.Languages))
+			})
+			fmt.Printf("SMOKE_SESSION_E_READY scale=%.2f blink=%v dbl=%v drag=%.1f fka=%t hasFka=%t reg=%q langs=%d hc=%d dec=%q\n",
+				sp.TextScale, sp.CaretBlinkInterval, sp.DoubleClickInterval, sp.DragThreshold,
+				sp.FullKeyboardAccess, sp.HasFullKeyboard, loc.RegionalFormat, len(loc.Languages),
+				dp.HourCycle, np.DecimalSeparator)
 			return
 		}
 

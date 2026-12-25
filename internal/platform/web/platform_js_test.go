@@ -17,6 +17,7 @@ type mockHost struct {
 	obj        js.Value
 	onMessage  js.Value
 	onRAF      js.Value
+	onClip     js.Value
 	rafCalls   []uint64
 	cancels    int
 	titles     []string
@@ -25,6 +26,9 @@ type mockHost struct {
 	focusCalls int
 	policies   [][2]uint64
 	textInputs []map[string]any
+	clipWrites []js.Value
+	clipClears []uint64
+	clipReads  [][2]uint64
 	fatals     [][2]string
 	disposed   int
 	funcs      []js.Func
@@ -92,6 +96,22 @@ func newMockHost(initObj map[string]any) *mockHost {
 		})
 		return nil
 	})
+	add("setClipboardHandler", func(args []js.Value) any {
+		m.onClip = args[0]
+		return nil
+	})
+	add("writeClipboard", func(args []js.Value) any {
+		m.clipWrites = append(m.clipWrites, args[1])
+		return nil
+	})
+	add("clearClipboard", func(args []js.Value) any {
+		m.clipClears = append(m.clipClears, uint64(args[0].Float()))
+		return nil
+	})
+	add("readClipboard", func(args []js.Value) any {
+		m.clipReads = append(m.clipReads, [2]uint64{uint64(args[0].Float()), uint64(args[1].Float())})
+		return nil
+	})
 	add("showFatal", func(args []js.Value) any {
 		m.fatals = append(m.fatals, [2]string{args[0].String(), args[1].String()})
 		return nil
@@ -128,6 +148,7 @@ type recordingHandler struct {
 	preedits      []string
 	preeditCarets []int
 	preeditTimes  []time.Time
+	pastes        []platform.PasteData
 	notedTime     time.Time
 	order         []string
 	focuses       []bool
@@ -141,6 +162,10 @@ type recordingHandler struct {
 	onKey         func(platform.KeyEvent) bool
 	onPreedit     func(string, int)
 	onTextFocused func(string) bool
+}
+
+func (h *recordingHandler) Paste(d platform.PasteData) {
+	h.pastes = append(h.pastes, d.Clone())
 }
 
 func (h *recordingHandler) TextInputFocused(id string) bool {
@@ -1118,5 +1143,173 @@ func TestWindowTextBridgeLifecycleAndReentry(t *testing.T) {
 	}
 	if p.LiveJSFuncs() != 0 {
 		t.Fatalf("LiveJSFuncs = %d, want 0", p.LiveJSFuncs())
+	}
+}
+
+func TestPlatformPrefsLocaleClipboardPasteAndFairness(t *testing.T) {
+	prefsBytes := EncodeSystemPrefs(ControlMessage{
+		Dark:         true,
+		HighContrast: true,
+		TextScale:    1.25,
+	})
+	localeBytes := EncodeLocale(webLocaleWire{
+		HourCycle:      24,
+		FirstWeekday:   2,
+		GroupingKind:   platform.NumberGroupingPattern,
+		GroupingCount:  1,
+		GroupingSizes:  [8]uint8{3},
+		RegionalFormat: "zh-CN",
+		DecimalSep:     ".",
+		GroupingSep:    ",",
+		Languages:      []string{"zh-CN", "en-US"},
+	})
+	prefsU8 := js.Global().Get("Uint8Array").New(len(prefsBytes))
+	js.CopyBytesToJS(prefsU8, prefsBytes)
+	localeU8 := js.Global().Get("Uint8Array").New(len(localeBytes))
+	js.CopyBytesToJS(localeU8, localeBytes)
+
+	mh := newMockHost(map[string]any{
+		"width":        640,
+		"height":       480,
+		"scale":        1,
+		"physWidth":    640,
+		"physHeight":   480,
+		"focused":      true,
+		"docVisible":   true,
+		"prefsPacket":  prefsU8,
+		"localePacket": localeU8,
+	})
+	defer mh.release()
+
+	p := newWithHost(mh.obj)
+	h := &recordingHandler{}
+	var readGot platform.ClipboardData
+	var readErr error
+	var canceledErr error
+	var order []string
+
+	err := p.Run(func() {
+		if p.LiveJSFuncs() != 3 {
+			t.Fatalf("LiveJSFuncs during Run = %d, want 3", p.LiveJSFuncs())
+		}
+		if _, err := p.NewWindow(platform.WindowOptions{}, h); err != nil {
+			t.Fatal(err)
+		}
+		sp := p.SystemPreferences()
+		if !sp.Dark || !sp.HighContrast || sp.TextScale != 1.25 {
+			t.Fatalf("unexpected initial SystemPreferences: %+v", sp)
+		}
+		loc := p.SystemLocale()
+		if loc.RegionalFormat != "zh-CN" || len(loc.Languages) != 2 {
+			t.Fatalf("unexpected initial SystemLocale: %+v", loc)
+		}
+		if dp := p.DatePreferences(); dp.HourCycle != 24 || dp.FirstWeekday == nil || *dp.FirstWeekday != time.Monday {
+			t.Fatalf("unexpected initial DatePreferences: %+v", dp)
+		}
+
+		// WriteClipboardText + ReadClipboardData + ClearClipboard.
+		if err := p.WriteClipboardText("alpha"); err != nil {
+			t.Fatal(err)
+		}
+		if len(mh.clipWrites) != 1 {
+			t.Fatalf("expected 1 writeClipboard call, got %d", len(mh.clipWrites))
+		}
+		mh.onClip.Invoke(map[string]any{
+			"type":        "clipboardWriteResult",
+			"writeGen":    1,
+			"ok":          true,
+			"writtenMask": float64(platform.ClipboardText),
+			"errCode":     0,
+		})
+		p.ReadClipboardData(platform.ClipboardText|platform.ClipboardImage, func(d platform.ClipboardData, err error) {
+			readGot = d
+			readErr = err
+		})
+		if len(mh.clipReads) != 1 {
+			t.Fatalf("expected 1 readClipboard call, got %d", len(mh.clipReads))
+		}
+		mh.onClip.Invoke(map[string]any{
+			"type":          "clipboardReadResult",
+			"reqID":         1,
+			"errCode":       0,
+			"text":          "beta",
+			"html":          "",
+			"imageType":     "",
+			"imageBytes":    nil,
+			"customEntries": []any{},
+		})
+		for p.dispatchOnce() {
+		}
+		if !p.OwnsClipboard() || p.ClipboardFormats() != platform.ClipboardText {
+			t.Fatalf("expected owned text clipboard after write receipt: owns=%t fmt=%d", p.OwnsClipboard(), p.ClipboardFormats())
+		}
+
+		// Fairness: enqueue 6 clipResults + 1 inbound ControlBatch; dispatchOnce
+		// must yield to inbound after K=4 clipResults.
+		if p.clip.readReqs == nil {
+			p.clip.readReqs = make(map[uint64]clipReadReq)
+		}
+		for i := range 6 {
+			id := uint64(i + 10)
+			p.clip.readReqs[id] = clipReadReq{
+				id:   id,
+				want: platform.ClipboardText,
+				done: func(platform.ClipboardData, error) { order = append(order, "clip") },
+			}
+			p.enqueueClipResult(webClipResult{kind: clipResRead, reqID: id, errCode: ClipErrNone, text: "x", estBytes: 64})
+		}
+		p.mu.Lock()
+		p.inQueue = append(p.inQueue, inboundItem{
+			kind: inboundControl,
+			batch: EncodeSystemPrefs(ControlMessage{
+				Dark:         true,
+				HighContrast: true,
+				ForcedColors: true,
+				TextScale:    1.25,
+			}),
+		})
+		p.mu.Unlock()
+		p.WatchSystemPreferences(func() { order = append(order, "prefs") })
+		for range 7 {
+			p.dispatchOnce()
+		}
+		if len(order) != 7 || order[4] != "prefs" {
+			t.Fatalf("dispatchOnce fairness violated: %v", order)
+		}
+
+		// Paste in textModeOff delivers PasteData.
+		mh.onClip.Invoke(map[string]any{
+			"type":       "paste",
+			"seq":        1,
+			"sessionGen": 0,
+			"policyGen":  0,
+			"async":      false,
+			"text":       "pasted-text",
+			"html":       "<b>p</b>",
+			"urls":       []any{"https://example.com"},
+			"imageType":  "",
+			"imageBytes": nil,
+		})
+
+		// Unresolved read at teardown must settle with ErrCanceled.
+		p.ReadClipboardData(platform.ClipboardText, func(_ platform.ClipboardData, err error) {
+			canceledErr = err
+		})
+		p.Post(p.Quit)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readErr != nil || readGot.Text != "beta" {
+		t.Fatalf("ReadClipboardData = (%+v, %v), want beta nil", readGot, readErr)
+	}
+	if !errors.Is(canceledErr, platform.ErrCanceled) {
+		t.Fatalf("teardown read err = %v, want ErrCanceled", canceledErr)
+	}
+	if len(h.pastes) != 1 || h.pastes[0].Text != "pasted-text" || h.pastes[0].HTML != "<b>p</b>" {
+		t.Fatalf("unexpected delivered pastes: %+v", h.pastes)
+	}
+	if p.LiveJSFuncs() != 0 {
+		t.Fatalf("LiveJSFuncs after Run = %d, want 0", p.LiveJSFuncs())
 	}
 }

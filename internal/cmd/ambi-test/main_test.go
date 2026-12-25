@@ -548,14 +548,19 @@ func TestRunnerKeepGoingAndDailyStateInGitRepo(t *testing.T) {
 		}
 		r.OS = "darwin"
 		r.Now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
+		var callsMu sync.Mutex
 		var calls [][]string
 		r.ExecStep = func(workDir string, stepEnv []string, _ io.Writer, argv []string) int {
+			callsMu.Lock()
 			calls = append(calls, append([]string(nil), argv...))
+			callsMu.Unlock()
 			return handler(workDir, stepEnv, argv)
 		}
 		r.RunBenchFunc = func(workDir, base string, groups []string, outDir string, _ io.Writer) int {
 			argv := []string{"bench", base}
+			callsMu.Lock()
 			calls = append(calls, argv)
+			callsMu.Unlock()
 			return handler(workDir, []string{"AMBI_TEST_BENCH_OUT=" + outDir}, argv)
 		}
 		rc := r.RunTier(tier)
@@ -2122,6 +2127,7 @@ func TestRunnerMultiHostGUIParallelNarrowAndSharedLock(t *testing.T) {
 	// 4. Full multi-host parallel `gui`: runs darwin + linux + windows concurrently
 	// while holding shared LOCK_SH (excluding LOCK_EX, allowing concurrent LOCK_SH).
 	r4, out4 := newRunner("AMBI_TEST_STEPS=gui")
+	r4.hostMemBytes = func() uint64 { return 32 << 30 }
 	r4.ProbeHost = func(Host) (bool, string) { return true, "" }
 	var active atomic.Int32
 	var maxActive atomic.Int32

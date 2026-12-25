@@ -111,6 +111,16 @@ type Runner struct {
 
 	// remoteHooks optionally overrides remote Linux runner settings in tests.
 	remoteHooks *remoteLinuxHooks
+
+	// hostMemBytes optionally overrides physical memory probing in tests.
+	hostMemBytes func() uint64
+}
+
+func (r *Runner) hostMem() uint64 {
+	if r != nil && r.hostMemBytes != nil {
+		return r.hostMemBytes()
+	}
+	return hostMemoryBytes()
 }
 
 func NewRunner(manifest Manifest, cfg *Config, repoDir string, stdout, stderr io.Writer) (*Runner, error) {
@@ -367,71 +377,45 @@ func (r *Runner) RunTier(explicitTier string) int {
 	}
 
 	keepGoing := r.Config.Get("AMBI_TEST_KEEP_GOING") == "1"
-	ctx := &stepContext{
-		session:   newSessionID(),
-		tier:      tier,
-		workDir:   workDir,
-		logDir:    logDir,
-		hasBase:   hasBase,
-		mergeBase: mergeBase,
-		changed:   changed,
-		headRev:   headRev,
-		cleanups:  &cleanups,
+	maxParallel, err := resolveMaxParallel(r.Config.Get("AMBI_TEST_MAX_PARALLEL"), runtime.NumCPU())
+	if err != nil {
+		fmt.Fprintf(r.Stderr, "test.sh: %v\n", err)
+		return 1
 	}
-	prestart := planRemotePrestart(r.Manifest, steps)
-	if prestart.mode == remotePrestartBeforeLoop {
-		r.maybeStartRemoteLinuxPrestart(rootCtx, stepTimeout, steps, ctx)
-	}
-	defer func() {
-		if rem := ctx.consumeRemote(); rem != nil {
-			rem.stopAndWait()
-		}
-	}()
 
-	var results []StepResult
-	var summaryBuf bytes.Buffer
-	for i, stepName := range steps {
-		fmt.Fprintf(r.Stdout, "=== %s\n", stepName)
-		start := r.Now()
-		rawRC, note := r.runStepWithLog(rootCtx, stepTimeout, stepName, ctx, logDir, &cleanups)
-		elapsed := r.Now().Sub(start)
-		code, label := NormalizeExitCode(rawRC)
-		results = append(results, StepResult{
-			Name:    stepName,
-			Code:    code,
-			Label:   label,
-			Elapsed: elapsed,
-		})
-		if note != "" {
-			note = "  (" + note + ")"
+	var (
+		ran        []bool
+		results    []StepResult
+		summaryBuf bytes.Buffer
+	)
+	if maxParallel == 1 {
+		ran, results, summaryBuf = r.runTierSerial(rootCtx, stepTimeout, tier, steps, workDir, logDir, hasBase, mergeBase, changed, headRev, keepGoing, &cleanups)
+	} else {
+		env := stepRunEnv{
+			tier:      tier,
+			workDir:   workDir,
+			logDir:    logDir,
+			hasBase:   hasBase,
+			mergeBase: mergeBase,
+			changed:   changed,
+			headRev:   headRev,
+			cleanups:  &cleanups,
+			hostMem:   r.hostMem(),
 		}
-		fmt.Fprintf(&summaryBuf, "%-17s %-9s %6ds%s\n", stepName, label, int64(elapsed.Seconds()), note)
-		_ = os.WriteFile(filepath.Join(logDir, "summary"), summaryBuf.Bytes(), 0o644)
-
-		if rootCtx.Err() != nil {
-			break
-		}
-		if code == 1 && !keepGoing {
-			break
-		}
-		if prestart.mode == remotePrestartAfterIndex && i == prestart.afterIndex {
-			// Pass rootCtx so the pre-started task outlives the finished step.
-			r.maybeStartRemoteLinuxPrestart(rootCtx, stepTimeout, steps, ctx)
+		var dagErr error
+		ran, results, summaryBuf, dagErr = r.runTierDAG(rootCtx, stepTimeout, steps, env, keepGoing, maxParallel)
+		if dagErr != nil {
+			fmt.Fprintf(r.Stderr, "test.sh: %v\n", dagErr)
+			return 1
 		}
 	}
 
-	if rootCtx.Err() == nil {
-		if rem := ctx.consumeRemote(); rem != nil {
-			rem.stopAndWait()
-			appendRemoteEnvReport(logDir, "", rem, rem.wait())
-		}
-	}
-
-	overall := SummarizeExitCodes(results)
+	ranResults := compactRanResults(ran, results)
+	overall := SummarizeExitCodes(ranResults)
 	// An interrupted run records nothing: its stopped steps did not fail.
 	recorded := signals.claimAndFinish(func() {
 		if fullDaily {
-			r.recordDaily(overall, steps, results, headRev, logDir)
+			r.recordDaily(overall, steps, ran, results, headRev, logDir)
 		}
 	})
 	if !recorded {
@@ -453,9 +437,74 @@ func (r *Runner) RunTier(explicitTier string) int {
 	return overall
 }
 
+func (r *Runner) runTierSerial(
+	rootCtx context.Context,
+	stepTimeout time.Duration,
+	tier Tier,
+	steps []string,
+	workDir, logDir string,
+	hasBase bool,
+	mergeBase string,
+	changed []string,
+	headRev string,
+	keepGoing bool,
+	cleanups *cleanupStack,
+) (ran []bool, results []StepResult, summaryBuf bytes.Buffer) {
+	ctx := &stepContext{
+		session:   newSessionID(),
+		tier:      tier,
+		workDir:   workDir,
+		logDir:    logDir,
+		hasBase:   hasBase,
+		mergeBase: mergeBase,
+		changed:   changed,
+		headRev:   headRev,
+		cleanups:  cleanups,
+	}
+	ran = make([]bool, len(steps))
+	results = make([]StepResult, len(steps))
+	for i, stepName := range steps {
+		fmt.Fprintf(r.Stdout, "=== %s\n", stepName)
+		start := r.Now()
+		rawRC, note := r.runStepWithLog(rootCtx, stepTimeout, stepName, ctx, logDir, cleanups)
+		elapsed := r.Now().Sub(start)
+		code, label := NormalizeExitCode(rawRC)
+		ran[i] = true
+		results[i] = StepResult{
+			Name:    stepName,
+			Code:    code,
+			Label:   label,
+			Elapsed: elapsed,
+		}
+		if note != "" {
+			note = "  (" + note + ")"
+		}
+		fmt.Fprintf(&summaryBuf, "%-17s %-9s %6ds%s\n", stepName, label, int64(elapsed.Seconds()), note)
+		_ = os.WriteFile(filepath.Join(logDir, "summary"), summaryBuf.Bytes(), 0o644)
+
+		if rootCtx.Err() != nil {
+			break
+		}
+		if code == 1 && !keepGoing {
+			break
+		}
+	}
+	return ran, results, summaryBuf
+}
+
+func compactRanResults(ran []bool, results []StepResult) []StepResult {
+	out := make([]StepResult, 0, len(results))
+	for i := range results {
+		if i < len(ran) && ran[i] {
+			out = append(out, results[i])
+		}
+	}
+	return out
+}
+
 // recordDaily writes a full daily run's last-result, bench-base and
 // last-pass state.
-func (r *Runner) recordDaily(overall int, steps []string, results []StepResult, headRev, logDir string) {
+func (r *Runner) recordDaily(overall int, steps []string, ran []bool, results []StepResult, headRev, logDir string) {
 	var resultLabel string
 	switch overall {
 	case 0:
@@ -467,12 +516,14 @@ func (r *Runner) recordDaily(overall int, steps []string, results []StepResult, 
 	}
 	parts := make([]string, len(steps))
 	benchPassed := false
+	ranResults := make([]StepResult, 0, len(steps))
 	for i, name := range steps {
-		if i >= len(results) {
+		if i >= len(ran) || !ran[i] {
 			parts[i] = name + "=not-run"
 			continue
 		}
 		res := results[i]
+		ranResults = append(ranResults, res)
 		parts[i] = fmt.Sprintf("%s=%d", res.Name, res.Code)
 		if res.Name == "bench" && res.Code == 0 {
 			benchPassed = true
@@ -489,7 +540,7 @@ func (r *Runner) recordDaily(overall int, steps []string, results []StepResult, 
 	if benchPassed {
 		_ = WriteStateLine(r.StateDir, "bench-base", headRev)
 	}
-	if ShouldAdvanceLastPass(steps, results) {
+	if ShouldAdvanceLastPass(steps, ranResults) {
 		_ = WriteStateLine(r.StateDir, "last-pass", headRev)
 	}
 }
@@ -521,6 +572,24 @@ type stepContext struct {
 	// the running step and propagated to its child processes so read-only lock
 	// probes inside that step's process tree do not self-block.
 	exclusiveOwnerPID int
+	// shared holds cross-step atomic state when running under the DAG scheduler;
+	// nil preserves direct single-step calls using raceTriggered.
+	shared *runSharedState
+}
+
+func (c *stepContext) setRaceTriggered() {
+	if c.shared != nil {
+		c.shared.raceTriggered.Store(true)
+		return
+	}
+	c.raceTriggered = true
+}
+
+func (c *stepContext) isRaceTriggered() bool {
+	if c.shared != nil {
+		return c.shared.raceTriggered.Load()
+	}
+	return c.raceTriggered
 }
 
 func (c *stepContext) consumeRemote() *remoteTask {
@@ -579,6 +648,37 @@ func (s *cleanupStack) beginDrain() {
 	s.mu.Lock()
 	s.draining = true
 	s.mu.Unlock()
+}
+
+// runIfNotDraining executes fn once under the stack's in-flight tracking when
+// signal draining has not begun, returning false without running fn otherwise.
+func (s *cleanupStack) runIfNotDraining(fn func()) bool {
+	if s == nil {
+		if fn != nil {
+			fn()
+		}
+		return true
+	}
+	s.mu.Lock()
+	if s.draining {
+		s.mu.Unlock()
+		return false
+	}
+	s.inFlight++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.inFlight--
+		if s.inFlight == 0 && s.inFlightCh != nil {
+			close(s.inFlightCh)
+			s.inFlightCh = nil
+		}
+		s.mu.Unlock()
+	}()
+	if fn != nil {
+		fn()
+	}
+	return true
 }
 
 // pushScoped registers a resource cleanup owned jointly by normal scope exit
@@ -857,7 +957,7 @@ func (r *Runner) runStep(name string, ctx *stepContext, out io.Writer) int {
 		return r.execStepCmd(ctx, []string{"AMBI_REQUIRE_SOCKETS=1"}, out, []string{"scripts/check.sh"})
 
 	case "race":
-		ctx.raceTriggered = true
+		ctx.setRaceTriggered()
 		return r.execStepCmd(ctx, []string{"RACE=1", "RACE_SCOPE=" + raceScopeForTier(ctx.tier), "AMBI_REQUIRE_SOCKETS=1"}, out, []string{"scripts/check.sh"})
 
 	case "race-if-touched":
@@ -876,7 +976,7 @@ func (r *Runner) runStep(name string, ctx *stepContext, out io.Writer) int {
 			re,
 		)
 		if needed {
-			ctx.raceTriggered = true
+			ctx.setRaceTriggered()
 			fmt.Fprintf(out, "race: %s\n", why)
 			return r.execStepCmd(ctx, []string{"RACE=1", "RACE_SCOPE=" + raceScopeForTier(ctx.tier), "AMBI_REQUIRE_SOCKETS=1"}, out, []string{"scripts/check.sh"})
 		}
@@ -1026,8 +1126,9 @@ type metricsPass struct {
 }
 
 func (r *Runner) runMetrics(ctx *stepContext, out io.Writer) int {
+	raceTriggered := ctx.isRaceTriggered()
 	baseArgs := []string{}
-	if ctx.raceTriggered {
+	if raceTriggered {
 		baseArgs = append(baseArgs, "-race")
 	}
 	baseArgs = append(baseArgs, "-count=1", "-tags", "ambi_metrics")
@@ -1067,7 +1168,7 @@ func (r *Runner) runMetrics(ctx *stepContext, out io.Writer) int {
 	for _, pp := range platform {
 		passes = append(passes, withArgs(nil, pp...))
 	}
-	if ctx.raceTriggered {
+	if raceTriggered {
 		// Cover the cross-cutting concurrency intersection under -race +
 		// -tags ambi_metrics + AMBI_VERIFY_INCREMENTAL=1 without re-running the
 		// entire non-concurrent ui suite under -race.
@@ -1219,10 +1320,10 @@ func (r *Runner) runGUI(ctx *stepContext, out io.Writer) int {
 	return r.runGUITargets(ctx, "gui", guiTargetOSes, false, GUIPlan{}, out)
 }
 
-func (r *Runner) runGUIIfTouched(ctx *stepContext, out io.Writer) int {
-	plan, err := EvalGUI(
-		ctx.hasBase,
-		ctx.changed,
+func (r *Runner) evalGUIStep(hasBase bool, changed []string) (GUIPlan, error) {
+	return EvalGUI(
+		hasBase,
+		changed,
 		r.localOS(),
 		r.Config.Fields("AMBI_TEST_GUI_PATHS"),
 		map[string][]string{
@@ -1231,6 +1332,27 @@ func (r *Runner) runGUIIfTouched(ctx *stepContext, out io.Writer) int {
 			"windows": r.Config.Fields("AMBI_TEST_GUI_PATHS_WINDOWS"),
 		},
 	)
+}
+
+func neededGUIOses(plan GUIPlan, localOS string) []string {
+	need := make(map[string]bool, len(guiTargetOSes))
+	if plan.RunLocal {
+		need[localOS] = true
+	}
+	for _, m := range plan.ManualOSes {
+		need[m] = true
+	}
+	var ordered []string
+	for _, osName := range guiTargetOSes {
+		if need[osName] {
+			ordered = append(ordered, osName)
+		}
+	}
+	return ordered
+}
+
+func (r *Runner) runGUIIfTouched(ctx *stepContext, out io.Writer) int {
+	plan, err := r.evalGUIStep(ctx.hasBase, ctx.changed)
 	if err != nil {
 		fmt.Fprintf(out, "gui: %v\n", err)
 		return 1
@@ -1246,73 +1368,35 @@ func (r *Runner) runGUIIfTouched(ctx *stepContext, out io.Writer) int {
 		fmt.Fprintln(out, "gui: no platform or window code changed; the Headless tests cover the rest")
 		return 0
 	}
-
-	need := make(map[string]bool, len(guiTargetOSes))
-	if plan.RunLocal {
-		need[r.localOS()] = true
-	}
-	for _, m := range plan.ManualOSes {
-		need[m] = true
-	}
-	var ordered []string
-	for _, osName := range guiTargetOSes {
-		if need[osName] {
-			ordered = append(ordered, osName)
-		}
-	}
-	return r.runGUITargets(ctx, "gui-if-touched", ordered, true, plan, out)
+	return r.runGUITargets(ctx, "gui-if-touched", neededGUIOses(plan, r.localOS()), true, plan, out)
 }
 
-func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string, narrowLinux bool, plan GUIPlan, out io.Writer) int {
+func (r *Runner) resolveGUITargetPlan(workDir string, hasBase bool, changed []string, oses []string, narrowLinux bool, plan GUIPlan) (candidates []guiTarget, manualOSes []string) {
 	localOS := r.localOS()
-
-	var targets []guiTarget
-	var manualOSes []string
-	arm64Skipped := false
-	arm64SkipReason := ""
-	addLocalTarget := func(targetOS string, targetHost Host, cmdFields, extraEnv []string) bool {
-		if targetHost != HostLocal {
-			if ok, reason := r.probeHost(targetHost); !ok {
-				fmt.Fprintf(out, "gui: skipping %s (%s)\n", targetOS, reason)
-				ctx.notes = append(ctx.notes, fmt.Sprintf("%s skipped: %s", targetOS, reason))
-				manualOSes = append(manualOSes, targetOS)
-				if targetOS == "linux-arm64" {
-					arm64Skipped = true
-					arm64SkipReason = reason
-				}
-				return false
-			}
-		}
-		targets = append(targets, guiTarget{
-			osName: targetOS,
-			host:   targetHost,
-			cmd:    cmdFields,
-			env:    extraEnv,
-		})
-		return true
-	}
-
 	for _, osName := range oses {
 		if osName == "linux" {
-			linuxPlan := r.resolveLinuxGUIPlan(ctx.workDir, ctx.hasBase, ctx.changed, narrowLinux, plan)
+			linuxPlan := r.resolveLinuxGUIPlan(workDir, hasBase, changed, narrowLinux, plan)
 			if !linuxPlan.enabled {
 				manualOSes = append(manualOSes, osName)
 				continue
 			}
 			if linuxPlan.useRemote {
-				targets = append(targets, guiTarget{
+				candidates = append(candidates, guiTarget{
 					osName:        "linux",
 					host:          HostLinux,
 					isRemoteLinux: true,
 					remotePlan:    linuxPlan,
 				})
 				if linuxPlan.addLocalArm64 {
-					fmt.Fprintf(out, "gui: linux native layer touched (%s); running local arm64 alongside remote amd64\n", linuxPlan.nativeHitReason)
-					addLocalTarget("linux-arm64", HostLinux, linuxPlan.localArm64Cmd, r.linuxDockerEnv())
+					candidates = append(candidates, guiTarget{
+						osName: "linux-arm64",
+						host:   HostLinux,
+						cmd:    linuxPlan.localArm64Cmd,
+						env:    r.linuxDockerEnv(),
+					})
 				}
 				continue
 			}
-
 			cmdFields := linuxPlan.localDirectCmd
 			targetHost := HostLinux
 			if localOS == "linux" && filepath.Base(cmdFields[0]) != "container-test.sh" {
@@ -1322,7 +1406,12 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 			if targetHost == HostLinux {
 				env = r.linuxDockerEnv()
 			}
-			addLocalTarget(osName, targetHost, cmdFields, env)
+			candidates = append(candidates, guiTarget{
+				osName: osName,
+				host:   targetHost,
+				cmd:    cmdFields,
+				env:    env,
+			})
 			continue
 		}
 
@@ -1332,34 +1421,133 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 			manualOSes = append(manualOSes, osName)
 			continue
 		}
-
-		var targetHost Host
-		canRun := true
-		switch osName {
-		case "darwin":
-			if localOS != "darwin" {
-				canRun = false
-			} else {
-				targetHost = HostLocal
-			}
-		case "windows":
-			if localOS == "windows" && filepath.Base(cmdFields[0]) != "vm-test.sh" {
-				targetHost = HostLocal
-			} else {
-				targetHost = HostWindows
-			}
-		default:
-			if localOS != osName {
-				canRun = false
-			} else {
-				targetHost = HostLocal
-			}
-		}
+		targetHost, canRun := guiTargetHostForOS(localOS, osName, cmdFields)
 		if !canRun {
 			manualOSes = append(manualOSes, osName)
 			continue
 		}
-		addLocalTarget(osName, targetHost, cmdFields, nil)
+		candidates = append(candidates, guiTarget{
+			osName: osName,
+			host:   targetHost,
+			cmd:    cmdFields,
+		})
+	}
+	return candidates, manualOSes
+}
+
+func guiTargetHostForOS(localOS, osName string, cmdFields []string) (Host, bool) {
+	switch osName {
+	case "darwin":
+		if localOS != "darwin" {
+			return "", false
+		}
+		return HostLocal, true
+	case "windows":
+		if localOS == "windows" && filepath.Base(cmdFields[0]) != "vm-test.sh" {
+			return HostLocal, true
+		}
+		return HostWindows, true
+	default:
+		if localOS != osName {
+			return "", false
+		}
+		return HostLocal, true
+	}
+}
+
+func (r *Runner) acquireGUISharedLockRaw(stepCtx context.Context, out io.Writer) (release func(), ok bool) {
+	lockWait, waitErr := resolveRunnerLockWait(r.Config)
+	if waitErr != nil {
+		fmt.Fprintf(out, "gui: %v\n", waitErr)
+		return nil, false
+	}
+	if stepCtx != nil {
+		if dl, hasDL := stepCtx.Deadline(); hasDL {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				fmt.Fprintln(out, "gui: step deadline expired before acquiring shared lock")
+				return nil, false
+			}
+			lockWait = min(lockWait, rem)
+		}
+	}
+	lockPath := ResolveExclusiveLockPath(r.Config)
+	lock, lockErr := acquireLockContextWith(stepCtx, lockPath, false, LockMeta{}, lockWait, r.lockPollInterval, out, r.Now, sleepContext)
+	if lockErr != nil {
+		fmt.Fprintf(out, "gui: %v\n", lockErr)
+		return nil, false
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() { _ = lock.release() })
+	}, true
+}
+
+func (r *Runner) acquireGUISharedLock(stepCtx context.Context, cleanups *cleanupStack, out io.Writer) (release func(), ok bool) {
+	rawRelease, ok := r.acquireGUISharedLockRaw(stepCtx, out)
+	if !ok {
+		return nil, false
+	}
+	return cleanups.pushScoped(rawRelease, rawRelease), true
+}
+
+func (r *Runner) prepareRemoteTaskForTarget(ctx *stepContext, _ string, target *guiTarget, rem *remoteTask) (task *remoteTask, replaced *remoteTask, replacedOut remoteOutcome, err error) {
+	prevSess := ""
+	if rem != nil {
+		_, _, _, _, _, remClass, _ := rem.snapshotInfo()
+		if remClass == remoteOutcomePrepLockSkipped {
+			prevSess = rem.session
+			_ = rem.wait()
+			rem = nil
+		} else if !slices.Equal(rem.groups, target.remotePlan.groups) {
+			prevSess = rem.session
+			rem.stopAndWait()
+			replaced = rem
+			replacedOut = rem.wait()
+			rem = nil
+		}
+	}
+	if rem == nil {
+		sess := newSessionID()
+		for sess == prevSess {
+			sess = newSessionID()
+		}
+		workDir := ctx.workDir
+		if workDir == "" {
+			workDir = r.RepoDir
+		}
+		rem, err = r.newRemoteTask(sess, workDir, r.RepoDir, r.Config.Get("AMBI_TEST_REV"), ctx.logDir, r.remoteStepTimeout(), target.remotePlan.groups, false)
+		if err != nil {
+			return nil, replaced, replacedOut, err
+		}
+		rem.start(ctx.ctx, ctx.cleanups)
+	}
+	return rem, replaced, replacedOut, nil
+}
+
+func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string, narrowLinux bool, plan GUIPlan, out io.Writer) int {
+	candidates, manualOSes := r.resolveGUITargetPlan(ctx.workDir, ctx.hasBase, ctx.changed, oses, narrowLinux, plan)
+	var targets []guiTarget
+	arm64Skipped := false
+	arm64SkipReason := ""
+	for i := range candidates {
+		cand := &candidates[i]
+		if cand.isRemoteLinux && cand.remotePlan.addLocalArm64 {
+			fmt.Fprintf(out, "gui: linux native layer touched (%s); running local arm64 alongside remote amd64\n", cand.remotePlan.nativeHitReason)
+		}
+		if !cand.isRemoteLinux && cand.host != HostLocal {
+			if ok, reason := r.probeHost(cand.host); !ok {
+				fmt.Fprintf(out, "gui: skipping %s (%s)\n", cand.osName, reason)
+				ctx.notes = append(ctx.notes, fmt.Sprintf("%s skipped: %s", cand.osName, reason))
+				manualOSes = append(manualOSes, cand.osName)
+				if cand.osName == "linux-arm64" {
+					arm64Skipped = true
+					arm64SkipReason = reason
+				}
+				continue
+			}
+		}
+		targets = append(targets, *cand)
 	}
 
 	overall := 0
@@ -1375,67 +1563,31 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 				}
 			}()
 		}
-		lockWait, waitErr := resolveRunnerLockWait(r.Config)
-		if waitErr != nil {
-			fmt.Fprintf(out, "gui: %v\n", waitErr)
+		releaseLock, ok := r.acquireGUISharedLock(ctx.ctx, ctx.cleanups, out)
+		if !ok {
 			return 1
 		}
-		if ctx.ctx != nil {
-			if dl, ok := ctx.ctx.Deadline(); ok {
-				rem := time.Until(dl)
-				if rem <= 0 {
-					return 1
-				}
-				lockWait = min(lockWait, rem)
-			}
-		}
-		lockPath := ResolveExclusiveLockPath(r.Config)
-		lock, lockErr := acquireLockContextWith(ctx.ctx, lockPath, false, LockMeta{}, lockWait, r.lockPollInterval, out, r.Now, sleepContext)
-		if lockErr != nil {
-			fmt.Fprintf(out, "gui: %v\n", lockErr)
-			return 1
-		}
-		runOrYieldLock := ctx.cleanups.pushScoped(
-			func() { _ = lock.release() },
-			func() { _ = lock.release() },
-		)
-		defer runOrYieldLock()
+		defer releaseLock()
+
+		// Mirror DAG cleanup ordering: worktree < LOCK_SH < <-targetsDone < targets.
+		targetsDone := make(chan struct{})
+		unregTargets := ctx.cleanups.push(func() { <-targetsDone })
+		defer func() {
+			close(targetsDone)
+			unregTargets()
+		}()
 
 		for i := range targets {
 			if !targets[i].isRemoteLinux {
 				continue
 			}
-			rem := ctx.consumeRemote()
-			prevSess := ""
-			if rem != nil {
-				_, _, _, _, _, remClass, _ := rem.snapshotInfo()
-				if remClass == remoteOutcomePrepLockSkipped {
-					prevSess = rem.session
-					_ = rem.wait()
-					rem = nil
-				} else if !slices.Equal(rem.groups, targets[i].remotePlan.groups) {
-					prevSess = rem.session
-					rem.stopAndWait()
-					appendRemoteEnvReport(ctx.logDir, stepName+"-prestarted", rem, rem.wait())
-					rem = nil
-				}
+			rem, replaced, replacedOut, taskErr := r.prepareRemoteTaskForTarget(ctx, stepName, &targets[i], ctx.consumeRemote())
+			if replaced != nil {
+				appendRemoteEnvReport(ctx.logDir, stepName+"-prestarted", replaced, replacedOut)
 			}
-			if rem == nil {
-				sess := newSessionID()
-				for sess == prevSess {
-					sess = newSessionID()
-				}
-				workDir := ctx.workDir
-				if workDir == "" {
-					workDir = r.RepoDir
-				}
-				var taskErr error
-				rem, taskErr = r.newRemoteTask(sess, workDir, r.RepoDir, r.Config.Get("AMBI_TEST_REV"), ctx.logDir, r.remoteStepTimeout(), targets[i].remotePlan.groups, false)
-				if taskErr != nil {
-					fmt.Fprintf(out, "gui: remote linux setup error: %v\n", taskErr)
-					return 1
-				}
-				rem.start(ctx.ctx, ctx.cleanups)
+			if taskErr != nil {
+				fmt.Fprintf(out, "gui: remote linux setup error: %v\n", taskErr)
+				return 1
 			}
 			targets[i].remoteTask = rem
 			remoteAttached = true
@@ -1480,16 +1632,15 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 			}
 		}
 
+		copyBuf := make([]byte, streamCopyBufSize)
 		for i := range outcomes {
 			o := &outcomes[i]
 			fmt.Fprintf(out, "=== gui (%s)\n", o.osName)
 			_, _ = out.Write(o.log.Bytes())
 			if o.logPath != "" {
-				if data, err := os.ReadFile(o.logPath); err != nil {
+				if err := copyFileToWriter(out, o.logPath, copyBuf); err != nil {
 					fmt.Fprintf(out, "gui: read %s: %v\n", o.logPath, err)
 					o.code = 1
-				} else {
-					_, _ = out.Write(data)
 				}
 			}
 			if o.code == 1 {
@@ -1501,7 +1652,7 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 	}
 
 	if len(manualOSes) > 0 {
-		fmt.Fprintf(out, "gui: also run the real-window tests on: %s\n", strings.Join(manualOSes, " "))
+		fmt.Fprintf(out, "gui: also run the real-window tests on: %s\n", strings.Join(sortManualOSes(manualOSes), " "))
 		if overall != 1 {
 			overall = 2
 		}
@@ -1522,6 +1673,17 @@ type guiOutcome struct {
 }
 
 func (r *Runner) runRemoteGUITarget(ctx *stepContext, stepName string, t guiTarget, o *guiOutcome) int {
+	return r.runRemoteGUITargetWithHooks(ctx, stepName, t, o, nil, nil)
+}
+
+func (r *Runner) runRemoteGUITargetWithHooks(
+	ctx *stepContext,
+	stepName string,
+	t guiTarget,
+	o *guiOutcome,
+	onRemoteTask func(*remoteTask),
+	beforeFallback func(context.Context) error,
+) int {
 	remOut := t.remoteTask.waitContext(ctx.ctx)
 	if remOut.class == remoteOutcomePrepLockSkipped {
 		if ctx.ctx != nil && ctx.ctx.Err() != nil {
@@ -1547,6 +1709,9 @@ func (r *Runner) runRemoteGUITarget(ctx *stepContext, stepName string, t guiTarg
 		}
 		retryTask.start(ctx.ctx, ctx.cleanups)
 		t.remoteTask = retryTask
+		if onRemoteTask != nil {
+			onRemoteTask(retryTask)
+		}
 		remOut = retryTask.waitContext(ctx.ctx)
 	}
 	o.remoteTask = t.remoteTask
@@ -1635,6 +1800,13 @@ func (r *Runner) runRemoteGUITarget(ctx *stepContext, stepName string, t guiTarg
 			return 2
 		}
 
+		if beforeFallback != nil {
+			if err := beforeFallback(ctx.ctx); err != nil {
+				fmt.Fprintf(&o.log, "gui: local linux fallback wait aborted: %v\n", err)
+				return 1
+			}
+		}
+
 		reason := fmt.Sprintf("已回退 (%s)", safeNote)
 		t.remoteTask.markFallbackUsed(safeNote)
 		o.remoteOut.fallbackUsed = true
@@ -1642,13 +1814,19 @@ func (r *Runner) runRemoteGUITarget(ctx *stepContext, stepName string, t guiTarg
 		fmt.Fprintf(&o.log, "gui: linux %s -> running on local colima\n", reason)
 		o.notes = append(o.notes, "linux "+reason)
 
+		fbCtx := ctx
+		if beforeFallback != nil {
+			copied := *ctx
+			copied.session = newSessionID()
+			fbCtx = &copied
+		}
 		fbTarget := guiTarget{
 			osName: "linux",
 			host:   HostLinux,
 			cmd:    t.remotePlan.localFallbackCmd,
 			env:    r.linuxDockerEnv(),
 		}
-		return r.runGUITarget(ctx, stepName, fbTarget, o)
+		return r.runGUITarget(fbCtx, stepName, fbTarget, o)
 	default:
 		return 1
 	}
@@ -1901,25 +2079,50 @@ func withStepTimeout(root context.Context, timeout time.Duration) (context.Conte
 // <logDir>/<step>.log and on stdout. The returned note explains a failure the
 // step's own output does not show.
 func (r *Runner) runStepWithLog(root context.Context, timeout time.Duration, name string, ctx *stepContext, logDir string, cleanups *cleanupStack) (int, string) {
+	rc, note, _ := r.runStepWithLogMode(root, root, timeout, name, ctx, logDir, cleanups, outputDirect, nil)
+	return rc, note
+}
+
+func (r *Runner) runStepWithLogMode(
+	root, schedCtx context.Context,
+	timeout time.Duration,
+	name string,
+	ctx *stepContext,
+	logDir string,
+	cleanups *cleanupStack,
+	mode stepOutputMode,
+	lockedOut *lockedWriter,
+) (int, string, bool) {
+	termOut := r.Stdout
+	if lockedOut != nil {
+		termOut = lockedOut
+	}
 	logPath := filepath.Join(logDir, name+".log")
 	f, err := os.Create(logPath)
 	if err != nil {
-		fmt.Fprintf(r.Stdout, "test.sh: create %s: %v\n", logPath, err)
-		return 1, fmt.Sprintf("create log failed: %v", err)
+		fmt.Fprintf(termOut, "test.sh: create %s: %v\n", logPath, err)
+		canceledByAbort := schedCtx.Err() != nil && root.Err() == nil
+		return 1, fmt.Sprintf("create log failed: %v", err), canceledByAbort
 	}
 	stepLog := &syncSafeFile{f: f}
 	unregLog := cleanups.push(func() { _ = stepLog.closeSync() })
 	defer unregLog()
-	out := &teeWriter{primary: stepLog, mirror: r.Stdout}
+	var mirror io.Writer
+	if mode == outputDirect {
+		mirror = termOut
+	}
+	out := &teeWriter{primary: stepLog, mirror: mirror}
 
-	stepCtx, cancel := withStepTimeout(root, timeout)
+	stepCtx, cancel := withStepTimeout(schedCtx, timeout)
 	ctx.ctx = stepCtx
 	ctx.step = name
 	ctx.notes = nil
 	rc := r.runStep(name, ctx, out)
-	cancel()
+	// Snapshot timeout and abort flags before cancel() marks stepCtx done.
 	timedOut := root.Err() == nil && errors.Is(stepCtx.Err(), context.DeadlineExceeded)
-	ctx.ctx = root
+	canceledByAbort := !timedOut && schedCtx.Err() != nil && root.Err() == nil && rc != 0 && rc != 2
+	cancel()
+	ctx.ctx = schedCtx
 
 	notes := ctx.notes
 	ctx.notes = nil
@@ -1930,13 +2133,17 @@ func (r *Runner) runStepWithLog(root context.Context, timeout time.Duration, nam
 	}
 	note := strings.Join(notes, "; ")
 	if err := stepLog.closeSync(); err != nil {
-		fmt.Fprintf(r.Stdout, "test.sh: write %s: %v\n", logPath, err)
+		fmt.Fprintf(termOut, "test.sh: write %s: %v\n", logPath, err)
 		if rc == 0 || rc == 2 {
 			rc = 1
 		}
 		note = fmt.Sprintf("log write failed: %v", err)
+		return rc, note, canceledByAbort
 	}
-	return rc, note
+	if mode == outputBuffered && root.Err() == nil && !canceledByAbort {
+		replayStepLog(lockedOut, root, name, logPath)
+	}
+	return rc, note, canceledByAbort
 }
 
 // teeWriter writes to the step log, whose errors fail the step, and mirrors

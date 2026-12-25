@@ -16,13 +16,15 @@ const maxIncompleteRetries = 8
 var errValidationLayerUnavailable = errors.New("vulkannative: VK_LAYER_KHRONOS_validation is not installed")
 
 type formatProbeResult struct {
-	format            uint32
-	linearFeatures    uint32
-	optimalFeatures   uint32
-	bufferFeatures    uint32
-	imageSupported    bool
-	drmModifierLinked bool
-	drmModifierCount  uint32
+	format              uint32
+	linearFeatures      uint32
+	optimalFeatures     uint32
+	bufferFeatures      uint32
+	imageSupported      bool
+	drmModifierLinked   bool
+	drmModifierCount    uint32
+	drmModifierFeatures uint32
+	drmModifierSampled  bool
 }
 
 type probeSnapshot struct {
@@ -48,7 +50,6 @@ type probeSnapshot struct {
 	channelBFormats          []formatProbeResult
 	validationErrors         int
 	validationWarnings       int
-	generalMessages          int
 }
 
 func probeRuntime(enableValidation bool) (*probeSnapshot, error) {
@@ -91,7 +92,6 @@ func probeRuntimeCore(api vkProbeAPI, s *vkABIScratch, enableValidation, injectB
 				if snap != nil {
 					snap.validationErrors = errs
 					snap.validationWarnings = warns
-					snap.generalMessages = collector.generalCount()
 				}
 				if errs > 0 || warns > 0 {
 					vErr := fmt.Errorf("vulkannative: validation reported %d error(s), %d warning(s): %s", errs, warns, text)
@@ -176,7 +176,8 @@ func enumerateWithRetry[T any](s *vkABIScratch, opName string, query func(countA
 		}
 		res := query(countAddr, itemsAddr)
 		if res == vkSuccess {
-			return items[:*countPtr], nil
+			n := min(int(*countPtr), len(items))
+			return items[:n], nil
 		}
 		if res != vkIncomplete {
 			return nil, fmt.Errorf("vulkannative: %s: VkResult %d", opName, res)
@@ -237,6 +238,9 @@ func createProbeInstance(api vkProbeAPI, s *vkABIScratch, enableValidation bool,
 		return 0, nil, 0, err
 	}
 	if res := api.createInstance(infoAddr, 0, instAddr); res != vkSuccess {
+		if res == vkErrorIncompatibleDriver {
+			return 0, nil, 0, webgpu.WrapStage(webgpu.StageAdapter, fmt.Errorf("%w: vkCreateInstance: VK_ERROR_INCOMPATIBLE_DRIVER (-9)", webgpu.ErrNoAdapter))
+		}
 		return 0, nil, 0, fmt.Errorf("vulkannative: vkCreateInstance: VkResult %d", res)
 	}
 	instance := *instPtr
@@ -286,7 +290,7 @@ func attachValidationCreateInfo(info *vkInstanceCreateInfo, s *vkABIScratch, col
 	*dbgInfo = vkDebugUtilsMessengerCreateInfoEXT{
 		sType:           vkStructureTypeDebugUtilsMessengerCreateInfoEXT,
 		messageSeverity: vkDebugUtilsMessageSeverityWarningBitEXT | vkDebugUtilsMessageSeverityErrorBitEXT,
-		messageType:     vkDebugUtilsMessageTypeGeneralBitEXT | vkDebugUtilsMessageTypeValidationBitEXT | vkDebugUtilsMessageTypePerformanceBitEXT,
+		messageType:     vkDebugUtilsMessageTypeValidationBitEXT | vkDebugUtilsMessageTypePerformanceBitEXT,
 		pfnUserCallback: ensureDebugCallback(),
 		pUserData:       collectorToken,
 	}
@@ -446,7 +450,8 @@ func findGraphicsQueueFamily(instAPI vkInstanceAPI, phys uintptr, s *vkABIScratc
 		return 0, false, err
 	}
 	instAPI.getPhysicalDeviceQueueFamilyProperties(phys, countAddr, familiesAddr)
-	for i := range families {
+	n := min(int(*countPtr), len(families))
+	for i := range n {
 		if families[i].queueCount > 0 && families[i].queueFlags&vkQueueGraphicsBit != 0 {
 			return uint32(i), true, nil
 		}
@@ -538,8 +543,19 @@ func probeSingleFormat(instAPI vkInstanceAPI, phys uintptr, format uint32, hasDR
 		imageSupported:    imgRes == vkSuccess,
 		drmModifierLinked: hasDRMModifier,
 	}
-	if modList != nil {
-		out.drmModifierCount = modList.drmFormatModifierCount
+	if modList != nil && modList.drmFormatModifierCount > 0 {
+		modProps, modPropsAddr, err := allocSlice[vkDrmFormatModifierPropertiesEXT](s, int(modList.drmFormatModifierCount))
+		if err != nil {
+			return formatProbeResult{}, err
+		}
+		modList.pDrmFormatModifierProperties = modPropsAddr
+		instAPI.getPhysicalDeviceFormatProperties2(phys, format, fmtProps2Addr)
+		n := min(int(modList.drmFormatModifierCount), len(modProps))
+		for i := range n {
+			out.drmModifierFeatures |= modProps[i].drmFormatModifierTilingFeatures
+		}
+		out.drmModifierCount = uint32(n)
+		out.drmModifierSampled = out.drmModifierFeatures&vkFormatFeatureSampledImageBit != 0
 	}
 	return out, nil
 }

@@ -79,6 +79,12 @@ func loadVulkan(libPath string) (*vkLoader, error) {
 	if err != nil {
 		return nil, fmt.Errorf("vulkannative: dlopen %s: %w", libPath, err)
 	}
+	keepLib := false
+	defer func() {
+		if !keepLib {
+			_ = purego.Dlclose(lib)
+		}
+	}()
 	getInstProc, err := purego.Dlsym(lib, "vkGetInstanceProcAddr")
 	if err != nil {
 		return nil, fmt.Errorf("vulkannative: dlsym vkGetInstanceProcAddr in %s: %w", libPath, err)
@@ -98,6 +104,7 @@ func loadVulkan(libPath string) (*vkLoader, error) {
 	if err := resolveProcTable(getInstProc, 0, entries, s); err != nil {
 		return nil, err
 	}
+	keepLib = true
 	return &vkLoader{
 		libHandle:           lib,
 		getInstanceProcAddr: getInstProc,
@@ -138,7 +145,7 @@ func loadInstanceProcsWith(getter, instance uintptr, enableValidation bool, s *v
 		{"vkGetDeviceProcAddr", &p.getDeviceProcAddr},
 	}
 	if err := resolveProcTable(getter, instance, required, s); err != nil {
-		return vkInstanceProcs{}, err
+		return p, err
 	}
 	// Per the Vulkan Loader contract, extension functions return NULL when the
 	// extension is not enabled on the instance.
@@ -148,7 +155,7 @@ func loadInstanceProcsWith(getter, instance uintptr, enableValidation bool, s *v
 			{"vkDestroyDebugUtilsMessengerEXT", &p.destroyDebugUtilsMessengerEXT},
 		}
 		if err := resolveProcTable(getter, instance, debugEntries, s); err != nil {
-			return vkInstanceProcs{}, err
+			return p, err
 		}
 	}
 	return p, nil
@@ -168,7 +175,7 @@ func loadDeviceProcsWith(getter, device uintptr, s *vkABIScratch) (vkDeviceProcs
 		{"vkDeviceWaitIdle", &p.deviceWaitIdle},
 	}
 	if err := resolveProcTable(getter, device, entries, s); err != nil {
-		return vkDeviceProcs{}, err
+		return p, err
 	}
 	return p, nil
 }
@@ -177,6 +184,8 @@ type vkProbeAPI interface {
 	enumerateInstanceVersion(outAddr uintptr) int32
 	enumerateInstanceLayerProperties(countAddr, propsAddr uintptr) int32
 	createInstance(infoAddr, allocAddr, outInstanceAddr uintptr) int32
+	// loadInstance must destroy instance and return a nil API on failure so
+	// callers never invoke zero proc pointers or leak the handle.
 	loadInstance(instance uintptr, enableValidation bool, s *vkABIScratch) (vkInstanceAPI, error)
 }
 
@@ -195,6 +204,8 @@ type vkInstanceAPI interface {
 	getPhysicalDeviceFormatProperties2(phys uintptr, format uint32, props2Addr uintptr)
 	getPhysicalDeviceImageFormatProperties2(phys, infoAddr, propsAddr uintptr) int32
 	createDevice(phys, infoAddr, outDevAddr uintptr) int32
+	// loadDevice must destroy device and return a nil API on failure so callers
+	// never invoke zero proc pointers or leak the handle.
 	loadDevice(device uintptr, s *vkABIScratch) (vkDeviceAPI, error)
 }
 
@@ -235,6 +246,9 @@ func (a realVKProbeAPI) loadInstance(instance uintptr, enableValidation bool, s 
 	}
 	procs, err := loadInstanceProcsWith(a.loader.getInstanceProcAddr, instance, enableValidation, s)
 	if err != nil {
+		if procs.destroyInstance != 0 {
+			_, _, _ = purego.SyscallN(procs.destroyInstance, instance, 0)
+		}
 		return nil, err
 	}
 	return realVKInstanceAPI{procs: procs}, nil
@@ -311,6 +325,9 @@ func (a realVKInstanceAPI) loadDevice(device uintptr, s *vkABIScratch) (vkDevice
 	}
 	procs, err := loadDeviceProcsWith(a.procs.getDeviceProcAddr, device, s)
 	if err != nil {
+		if procs.destroyDevice != 0 {
+			_, _, _ = purego.SyscallN(procs.destroyDevice, device, 0)
+		}
 		return nil, err
 	}
 	return realVKDeviceAPI{procs: procs}, nil

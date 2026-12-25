@@ -128,74 +128,225 @@ func TestVKABIScratch(t *testing.T) {
 			t.Fatalf("freed count = %d, want 1", len(freed))
 		}
 	})
+	t.Run("free_without_reset_releases_overflow_blocks", func(t *testing.T) {
+		var blocks [3][64]byte
+		var allocated []uintptr
+		var freed []uintptr
+		ops := cHeapOps{
+			calloc: func(_, _ uintptr) uintptr {
+				idx := len(allocated)
+				if idx >= len(blocks) {
+					return 0
+				}
+				p := uintptr(unsafe.Pointer(&blocks[idx][0]))
+				allocated = append(allocated, p)
+				return p
+			},
+			free: func(p uintptr) {
+				freed = append(freed, p)
+			},
+		}
+		s, err := newVKABIScratchWith(32, ops)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.alloc(32); err != nil {
+			t.Fatal(err)
+		}
+		// Trigger two overflow blocks and skip reset() so free() must release them directly.
+		if _, _, err := s.alloc(16); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.alloc(16); err != nil {
+			t.Fatal(err)
+		}
+		if len(allocated) != 3 || len(s.overflow) != 2 {
+			t.Fatalf("allocated=%d overflow=%d, want 3 and 2", len(allocated), len(s.overflow))
+		}
+		s.free()
+		s.free()
+		if len(freed) != len(allocated) {
+			t.Fatalf("freed %d blocks (%v), want %d (%v)", len(freed), freed, len(allocated), allocated)
+		}
+		for _, want := range allocated {
+			if !slices.Contains(freed, want) {
+				t.Fatalf("block %#x was not freed (freed=%v)", want, freed)
+			}
+		}
+	})
 }
 
 func TestLoadVulkanErrors(t *testing.T) {
-	if _, err := loadVulkan("/nonexistent/libvulkan_missing_stage0a.so"); err == nil {
-		t.Fatal("loadVulkan(missing) succeeded, want error")
-	}
+	t.Run("missing_library", func(t *testing.T) {
+		if _, err := loadVulkan("/nonexistent/libvulkan_missing_stage0a.so"); err == nil {
+			t.Fatal("loadVulkan(missing) succeeded, want error")
+		}
+	})
 
-	cc, err := exec.LookPath("cc")
-	if err != nil {
-		t.Skip("cc unavailable for synthetic symbol test")
-	}
-	dir := t.TempDir()
+	t.Run("proc_table_resolution", func(t *testing.T) {
+		s, err := newVKABIScratch(2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.free()
+		var missingSym string
+		getter := purego.NewCallback(func(_ uintptr, namePtr uintptr) uintptr {
+			name := readCStringBounded(namePtr, 128)
+			if name == missingSym {
+				return 0
+			}
+			return 0x1000
+		})
+		missingSym = "vkCreateDebugUtilsMessengerEXT"
+		if _, err := loadInstanceProcsWith(getter, 1, false, s); err != nil {
+			t.Fatalf("loadInstanceProcsWith(validation=false) rejected missing debug sym: %v", err)
+		}
+		if _, err := loadInstanceProcsWith(getter, 1, true, s); err == nil || !strings.Contains(err.Error(), missingSym) {
+			t.Fatalf("loadInstanceProcsWith(validation=true) err = %v, want missing %s", err, missingSym)
+		}
+		missingSym = "vkCreateDevice"
+		if _, err := loadInstanceProcsWith(getter, 1, false, s); err == nil || !strings.Contains(err.Error(), missingSym) {
+			t.Fatalf("loadInstanceProcsWith(required missing) err = %v, want missing %s", err, missingSym)
+		}
+		missingSym = "vkCmdPipelineBarrier"
+		if _, err := loadDeviceProcsWith(getter, 1, s); err == nil || !strings.Contains(err.Error(), missingSym) {
+			t.Fatalf("loadDeviceProcsWith err = %v, want missing %s", err, missingSym)
+		}
+	})
 
-	// Empty library: missing vkGetInstanceProcAddr.
-	emptyC := filepath.Join(dir, "empty.c")
-	emptySO := filepath.Join(dir, "empty.so")
-	if err := os.WriteFile(emptyC, []byte("int unrelated_sym(void) { return 1; }\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := exec.CommandContext(t.Context(), cc, "-shared", "-fPIC", "-o", emptySO, emptyC).CombinedOutput(); err != nil {
-		t.Fatalf("compile empty.so: %v: %s", err, out)
-	}
-	if _, err := loadVulkan(emptySO); err == nil || !strings.Contains(err.Error(), "vkGetInstanceProcAddr") {
-		t.Fatalf("loadVulkan(empty.so) err = %v, want missing vkGetInstanceProcAddr", err)
-	}
+	t.Run("synthetic_shared_libraries", func(t *testing.T) {
+		cc := requireCC(t)
+		dir := t.TempDir()
 
-	// Stub library: vkGetInstanceProcAddr always returns NULL -> missing global entry point.
-	stubC := filepath.Join(dir, "stub.c")
-	stubSO := filepath.Join(dir, "stub.so")
-	if err := os.WriteFile(stubC, []byte("void *vkGetInstanceProcAddr(void *inst, const char *name) { (void)inst; (void)name; return 0; }\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := exec.CommandContext(t.Context(), cc, "-shared", "-fPIC", "-o", stubSO, stubC).CombinedOutput(); err != nil {
-		t.Fatalf("compile stub.so: %v: %s", err, out)
-	}
-	if _, err := loadVulkan(stubSO); err == nil || !strings.Contains(err.Error(), "vkEnumerateInstanceVersion") {
-		t.Fatalf("loadVulkan(stub.so) err = %v, want missing vkEnumerateInstanceVersion", err)
-	}
+		// Empty library: missing vkGetInstanceProcAddr.
+		emptyC := filepath.Join(dir, "empty.c")
+		emptySO := filepath.Join(dir, "empty.so")
+		if err := os.WriteFile(emptyC, []byte("int unrelated_sym(void) { return 1; }\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.CommandContext(t.Context(), cc, "-shared", "-fPIC", "-o", emptySO, emptyC).CombinedOutput(); err != nil {
+			t.Fatalf("compile empty.so: %v: %s", err, out)
+		}
+		if _, err := loadVulkan(emptySO); err == nil || !strings.Contains(err.Error(), "vkGetInstanceProcAddr") {
+			t.Fatalf("loadVulkan(empty.so) err = %v, want missing vkGetInstanceProcAddr", err)
+		}
 
-	// Verify conditional resolution of debug utils symbols.
+		// Stub library: vkGetInstanceProcAddr always returns NULL -> missing global entry point.
+		stubC := filepath.Join(dir, "stub.c")
+		stubSO := filepath.Join(dir, "stub.so")
+		if err := os.WriteFile(stubC, []byte("void *vkGetInstanceProcAddr(void *inst, const char *name) { (void)inst; (void)name; return 0; }\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.CommandContext(t.Context(), cc, "-shared", "-fPIC", "-o", stubSO, stubC).CombinedOutput(); err != nil {
+			t.Fatalf("compile stub.so: %v: %s", err, out)
+		}
+		if _, err := loadVulkan(stubSO); err == nil || !strings.Contains(err.Error(), "vkEnumerateInstanceVersion") {
+			t.Fatalf("loadVulkan(stub.so) err = %v, want missing vkEnumerateInstanceVersion", err)
+		}
+	})
+}
+
+func TestRealLoadCleanupOnPartialFailure(t *testing.T) {
 	s, err := newVKABIScratch(2048)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.free()
-	var missingSym string
-	getter := purego.NewCallback(func(_ uintptr, namePtr uintptr) uintptr {
+
+	var (
+		destroyInstCalls int
+		destroyedInst    uintptr
+		destroyedInstAlc uintptr
+		missingInstSym   string
+	)
+	destroyInstCB := purego.NewCallback(func(inst, alloc uintptr) uintptr {
+		destroyInstCalls++
+		destroyedInst = inst
+		destroyedInstAlc = alloc
+		return 0
+	})
+	instGetter := purego.NewCallback(func(_ uintptr, namePtr uintptr) uintptr {
 		name := readCStringBounded(namePtr, 128)
-		if name == missingSym {
+		if name == missingInstSym {
 			return 0
+		}
+		if name == "vkDestroyInstance" {
+			return destroyInstCB
 		}
 		return 0x1000
 	})
-	missingSym = "vkCreateDebugUtilsMessengerEXT"
-	if _, err := loadInstanceProcsWith(getter, 1, false, s); err != nil {
-		t.Fatalf("loadInstanceProcsWith(validation=false) rejected missing debug sym: %v", err)
+	probeAPI := realVKProbeAPI{loader: &vkLoader{getInstanceProcAddr: instGetter}}
+
+	missingInstSym = "vkCreateDevice"
+	if api, err := probeAPI.loadInstance(0xabc1, false, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
+		t.Fatalf("loadInstance(missing required) = (%v, %v), want nil and %s", api, err, missingInstSym)
 	}
-	if _, err := loadInstanceProcsWith(getter, 1, true, s); err == nil || !strings.Contains(err.Error(), missingSym) {
-		t.Fatalf("loadInstanceProcsWith(validation=true) err = %v, want missing %s", err, missingSym)
+	if destroyInstCalls != 1 || destroyedInst != 0xabc1 || destroyedInstAlc != 0 {
+		t.Fatalf("destroyInstance calls=%d inst=%#x alloc=%#x, want 1/0xabc1/0", destroyInstCalls, destroyedInst, destroyedInstAlc)
 	}
-	missingSym = "vkCreateDevice"
-	if _, err := loadInstanceProcsWith(getter, 1, false, s); err == nil || !strings.Contains(err.Error(), missingSym) {
-		t.Fatalf("loadInstanceProcsWith(required missing) err = %v, want missing %s", err, missingSym)
+
+	missingInstSym = "vkCreateDebugUtilsMessengerEXT"
+	if api, err := probeAPI.loadInstance(0xabc2, true, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
+		t.Fatalf("loadInstance(missing debug) = (%v, %v), want nil and %s", api, err, missingInstSym)
 	}
-	missingSym = "vkCmdPipelineBarrier"
-	if _, err := loadDeviceProcsWith(getter, 1, s); err == nil || !strings.Contains(err.Error(), missingSym) {
-		t.Fatalf("loadDeviceProcsWith err = %v, want missing %s", err, missingSym)
+	if destroyInstCalls != 2 || destroyedInst != 0xabc2 || destroyedInstAlc != 0 {
+		t.Fatalf("destroyInstance calls=%d inst=%#x alloc=%#x, want 2/0xabc2/0", destroyInstCalls, destroyedInst, destroyedInstAlc)
 	}
+
+	missingInstSym = "vkDestroyInstance"
+	if api, err := probeAPI.loadInstance(0xabc3, false, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
+		t.Fatalf("loadInstance(missing destroy) = (%v, %v), want nil and %s", api, err, missingInstSym)
+	}
+	if destroyInstCalls != 2 {
+		t.Fatalf("destroyInstance called %d times, want 2 when destroy symbol is missing", destroyInstCalls)
+	}
+
+	var (
+		destroyDevCalls int
+		destroyedDev    uintptr
+		destroyedDevAlc uintptr
+		missingDevSym   string
+	)
+	destroyDevCB := purego.NewCallback(func(dev, alloc uintptr) uintptr {
+		destroyDevCalls++
+		destroyedDev = dev
+		destroyedDevAlc = alloc
+		return 0
+	})
+	devGetter := purego.NewCallback(func(_ uintptr, namePtr uintptr) uintptr {
+		name := readCStringBounded(namePtr, 128)
+		if name == missingDevSym {
+			return 0
+		}
+		if name == "vkDestroyDevice" {
+			return destroyDevCB
+		}
+		return 0x2000
+	})
+	instAPI := realVKInstanceAPI{procs: vkInstanceProcs{getDeviceProcAddr: devGetter}}
+
+	missingDevSym = "vkCmdPipelineBarrier"
+	if api, err := instAPI.loadDevice(0xdef1, s); api != nil || err == nil || !strings.Contains(err.Error(), missingDevSym) {
+		t.Fatalf("loadDevice(missing required) = (%v, %v), want nil and %s", api, err, missingDevSym)
+	}
+	if destroyDevCalls != 1 || destroyedDev != 0xdef1 || destroyedDevAlc != 0 {
+		t.Fatalf("destroyDevice calls=%d dev=%#x alloc=%#x, want 1/0xdef1/0", destroyDevCalls, destroyedDev, destroyedDevAlc)
+	}
+
+	missingDevSym = "vkDestroyDevice"
+	if api, err := instAPI.loadDevice(0xdef2, s); api != nil || err == nil || !strings.Contains(err.Error(), missingDevSym) {
+		t.Fatalf("loadDevice(missing destroy) = (%v, %v), want nil and %s", api, err, missingDevSym)
+	}
+	if destroyDevCalls != 1 {
+		t.Fatalf("destroyDevice called %d times, want 1 when destroy symbol is missing", destroyDevCalls)
+	}
+}
+
+type fakeDebugMsg struct {
+	severity uint32
+	msgTypes uint32
+	idName   string
+	message  string
 }
 
 type fakeVulkanState struct {
@@ -220,14 +371,13 @@ type fakeVulkanState struct {
 	failEndCB                int32
 	failWaitIdle             int32
 	imgFormatResult          int32
+	drmModifiers             []vkDrmFormatModifierPropertiesEXT
 	observedFormat2PNext     []uintptr
-	injectCallbackMsg        *struct {
-		severity uint32
-		msgTypes uint32
-		idName   string
-		message  string
-	}
-	lastCollectorToken uintptr
+	observedFormat2ModPtrs   []uintptr
+	observedMessageTypes     []uint32
+	injectCallbackMsg        *fakeDebugMsg
+	injectOnDestroyInstance  *fakeDebugMsg
+	lastCollectorToken       uintptr
 }
 
 type fakePhysDevice struct {
@@ -245,6 +395,10 @@ func newDefaultFakeVulkan() *fakeVulkanState {
 	return &fakeVulkanState{
 		instanceVersion: vkAPIVersion12,
 		layers:          []string{vkValidationLayerName},
+		drmModifiers: []vkDrmFormatModifierPropertiesEXT{
+			{drmFormatModifier: 0, drmFormatModifierPlaneCount: 1, drmFormatModifierTilingFeatures: vkFormatFeatureSampledImageBit},
+			{drmFormatModifier: 1, drmFormatModifierPlaneCount: 2, drmFormatModifierTilingFeatures: 0x00000004},
+		},
 		physDevices: []fakePhysDevice{
 			{
 				handle:            0x11,
@@ -294,12 +448,25 @@ func (f *fakeVulkanState) enumerateInstanceLayerProperties(countAddr, propsAddr 
 	return vkSuccess
 }
 
+func (f *fakeVulkanState) injectMsg(msg *fakeDebugMsg) {
+	if msg == nil || f.lastCollectorToken == 0 {
+		return
+	}
+	debugRegistry.mu.Lock()
+	c := debugRegistry.active[f.lastCollectorToken]
+	debugRegistry.mu.Unlock()
+	if c != nil {
+		c.record(msg.severity, msg.msgTypes, msg.idName, msg.message)
+	}
+}
+
 func (f *fakeVulkanState) createInstance(infoAddr, _ uintptr, outInstanceAddr uintptr) int32 {
 	f.events = append(f.events, "createInstance")
 	info := (*vkInstanceCreateInfo)(addrToUnsafePtr(infoAddr))
 	if info.pNext != 0 {
 		dbg := (*vkDebugUtilsMessengerCreateInfoEXT)(addrToUnsafePtr(info.pNext))
 		f.lastCollectorToken = dbg.pUserData
+		f.observedMessageTypes = append(f.observedMessageTypes, dbg.messageType)
 	}
 	if f.failCreateInstance != 0 {
 		return f.failCreateInstance
@@ -308,8 +475,9 @@ func (f *fakeVulkanState) createInstance(infoAddr, _ uintptr, outInstanceAddr ui
 	return vkSuccess
 }
 
-func (f *fakeVulkanState) loadInstance(_ uintptr, _ bool, _ *vkABIScratch) (vkInstanceAPI, error) {
+func (f *fakeVulkanState) loadInstance(instance uintptr, _ bool, _ *vkABIScratch) (vkInstanceAPI, error) {
 	if f.failLoadInstance != nil {
+		f.destroyInstance(instance)
 		return nil, f.failLoadInstance
 	}
 	return f, nil
@@ -317,12 +485,14 @@ func (f *fakeVulkanState) loadInstance(_ uintptr, _ bool, _ *vkABIScratch) (vkIn
 
 func (f *fakeVulkanState) destroyInstance(_ uintptr) {
 	f.events = append(f.events, "destroyInstance")
+	f.injectMsg(f.injectOnDestroyInstance)
 }
 
 func (f *fakeVulkanState) createDebugUtilsMessengerEXT(_, infoAddr, outAddr uintptr) int32 {
 	f.events = append(f.events, "createDebugMessenger")
 	dbg := (*vkDebugUtilsMessengerCreateInfoEXT)(addrToUnsafePtr(infoAddr))
 	f.lastCollectorToken = dbg.pUserData
+	f.observedMessageTypes = append(f.observedMessageTypes, dbg.messageType)
 	if f.failCreateDebugMessenger != 0 {
 		return f.failCreateDebugMessenger
 	}
@@ -446,10 +616,19 @@ func (f *fakeVulkanState) getPhysicalDeviceFormatProperties(_ uintptr, _ uint32,
 func (f *fakeVulkanState) getPhysicalDeviceFormatProperties2(_ uintptr, _ uint32, props2Addr uintptr) {
 	p2 := (*vkFormatProperties2)(addrToUnsafePtr(props2Addr))
 	f.observedFormat2PNext = append(f.observedFormat2PNext, p2.pNext)
-	if p2.pNext != 0 {
-		mod := (*vkDrmFormatModifierPropertiesListEXT)(addrToUnsafePtr(p2.pNext))
-		mod.drmFormatModifierCount = 2
+	if p2.pNext == 0 {
+		return
 	}
+	mod := (*vkDrmFormatModifierPropertiesListEXT)(addrToUnsafePtr(p2.pNext))
+	f.observedFormat2ModPtrs = append(f.observedFormat2ModPtrs, mod.pDrmFormatModifierProperties)
+	if mod.pDrmFormatModifierProperties == 0 {
+		mod.drmFormatModifierCount = uint32(len(f.drmModifiers))
+		return
+	}
+	n := min(int(mod.drmFormatModifierCount), len(f.drmModifiers))
+	dst := unsafe.Slice((*vkDrmFormatModifierPropertiesEXT)(addrToUnsafePtr(mod.pDrmFormatModifierProperties)), n)
+	copy(dst, f.drmModifiers[:n])
+	mod.drmFormatModifierCount = uint32(n)
 }
 
 func (f *fakeVulkanState) getPhysicalDeviceImageFormatProperties2(_, _, _ uintptr) int32 {
@@ -465,8 +644,9 @@ func (f *fakeVulkanState) createDevice(_, _, outDevAddr uintptr) int32 {
 	return vkSuccess
 }
 
-func (f *fakeVulkanState) loadDevice(_ uintptr, _ *vkABIScratch) (vkDeviceAPI, error) {
+func (f *fakeVulkanState) loadDevice(device uintptr, _ *vkABIScratch) (vkDeviceAPI, error) {
 	if f.failLoadDevice != nil {
+		f.destroyDevice(device)
 		return nil, f.failLoadDevice
 	}
 	return f, nil
@@ -506,14 +686,7 @@ func (f *fakeVulkanState) beginCommandBuffer(_, _ uintptr) int32 {
 }
 
 func (f *fakeVulkanState) endCommandBuffer(_ uintptr) int32 {
-	if f.injectCallbackMsg != nil && f.lastCollectorToken != 0 {
-		debugRegistry.mu.Lock()
-		c := debugRegistry.active[f.lastCollectorToken]
-		debugRegistry.mu.Unlock()
-		if c != nil {
-			c.record(f.injectCallbackMsg.severity, f.injectCallbackMsg.msgTypes, f.injectCallbackMsg.idName, f.injectCallbackMsg.message)
-		}
-	}
+	f.injectMsg(f.injectCallbackMsg)
 	return f.failEndCB
 }
 
@@ -540,11 +713,19 @@ func TestProbeRuntimeWithFakeAPI(t *testing.T) {
 		if snap.deviceName != "valid-1.2" || !snap.timelineSemaphore || !snap.hasDrmFormatModifier {
 			t.Fatalf("unexpected snapshot: %+v", snap)
 		}
-		if len(fake.observedFormat2PNext) != 2 || fake.observedFormat2PNext[0] == 0 || fake.observedFormat2PNext[1] == 0 {
-			t.Fatalf("expected non-nil VkDrmFormatModifierPropertiesListEXT pNext, got %v", fake.observedFormat2PNext)
+		wantMsgType := vkDebugUtilsMessageTypeValidationBitEXT | vkDebugUtilsMessageTypePerformanceBitEXT
+		if len(fake.observedMessageTypes) != 2 || fake.observedMessageTypes[0] != wantMsgType || fake.observedMessageTypes[1] != wantMsgType {
+			t.Fatalf("observedMessageTypes = %v, want [%#x %#x]", fake.observedMessageTypes, wantMsgType, wantMsgType)
 		}
+		if len(fake.observedFormat2PNext) != 4 || slices.Contains(fake.observedFormat2PNext, 0) {
+			t.Fatalf("expected 4 non-nil VkDrmFormatModifierPropertiesListEXT pNext calls, got %v", fake.observedFormat2PNext)
+		}
+		if len(fake.observedFormat2ModPtrs) != 4 || fake.observedFormat2ModPtrs[0] != 0 || fake.observedFormat2ModPtrs[1] == 0 || fake.observedFormat2ModPtrs[2] != 0 || fake.observedFormat2ModPtrs[3] == 0 {
+			t.Fatalf("expected two-phase modifier queries [0, ptr, 0, ptr], got %v", fake.observedFormat2ModPtrs)
+		}
+		wantFeatures := vkFormatFeatureSampledImageBit | uint32(0x00000004)
 		for _, f := range snap.channelBFormats {
-			if f.imageSupported || !f.drmModifierLinked || f.drmModifierCount != 2 {
+			if f.imageSupported || !f.drmModifierLinked || f.drmModifierCount != 2 || f.drmModifierFeatures != wantFeatures || !f.drmModifierSampled {
 				t.Fatalf("unexpected format probe %+v", f)
 			}
 		}
@@ -557,6 +738,55 @@ func TestProbeRuntimeWithFakeAPI(t *testing.T) {
 		}
 		if activeDebugCollectorCount() != before {
 			t.Fatalf("leaked debug collector: before=%d after=%d", before, activeDebugCollectorCount())
+		}
+	})
+
+	t.Run("channel_b_drm_modifier_features_aggregation", func(t *testing.T) {
+		t.Run("without_sampled_image_bit", func(t *testing.T) {
+			fake := newDefaultFakeVulkan()
+			fake.drmModifiers = []vkDrmFormatModifierPropertiesEXT{
+				{drmFormatModifier: 0, drmFormatModifierPlaneCount: 1, drmFormatModifierTilingFeatures: 0x00000002},
+				{drmFormatModifier: 1, drmFormatModifierPlaneCount: 2, drmFormatModifierTilingFeatures: 0x00000008},
+			}
+			snap, err := probeRuntimeWith(fake, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range snap.channelBFormats {
+				if f.drmModifierCount != 2 || f.drmModifierFeatures != 0x0000000a || f.drmModifierSampled {
+					t.Fatalf("unexpected format probe without SAMPLED_IMAGE_BIT: %+v", f)
+				}
+			}
+		})
+
+		t.Run("with_sampled_image_bit", func(t *testing.T) {
+			fake := newDefaultFakeVulkan()
+			fake.drmModifiers = []vkDrmFormatModifierPropertiesEXT{
+				{drmFormatModifier: 0, drmFormatModifierPlaneCount: 1, drmFormatModifierTilingFeatures: 0x00000002},
+				{drmFormatModifier: 1, drmFormatModifierPlaneCount: 2, drmFormatModifierTilingFeatures: vkFormatFeatureSampledImageBit | 0x00000010},
+			}
+			snap, err := probeRuntimeWith(fake, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantFeatures := vkFormatFeatureSampledImageBit | uint32(0x00000012)
+			for _, f := range snap.channelBFormats {
+				if f.drmModifierCount != 2 || f.drmModifierFeatures != wantFeatures || !f.drmModifierSampled {
+					t.Fatalf("unexpected format probe with SAMPLED_IMAGE_BIT: %+v", f)
+				}
+			}
+		})
+	})
+
+	t.Run("incompatible_driver_maps_to_no_adapter", func(t *testing.T) {
+		fake := newDefaultFakeVulkan()
+		fake.failCreateInstance = vkErrorIncompatibleDriver
+		_, err := probeRuntimeWith(fake, false)
+		if !errors.Is(err, webgpu.ErrNoAdapter) {
+			t.Fatalf("err = %v, want ErrNoAdapter", err)
+		}
+		if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageAdapter {
+			t.Fatalf("stage = (%v, %v), want StageAdapter", st, ok)
 		}
 	})
 
@@ -602,42 +832,68 @@ func TestProbeRuntimeWithFakeAPI(t *testing.T) {
 		}
 	})
 
-	t.Run("validation_message_fails_probe_and_general_is_diagnostic_only", func(t *testing.T) {
+	t.Run("validation_message_severity_and_subscription", func(t *testing.T) {
+		// Any callback message delivered under the narrowed subscription must
+		// be counted strictly by severity with zero GENERAL_BIT bypass.
 		fake := newDefaultFakeVulkan()
-		fake.injectCallbackMsg = &struct {
-			severity uint32
-			msgTypes uint32
-			idName   string
-			message  string
-		}{
+		fake.injectCallbackMsg = &fakeDebugMsg{
 			severity: vkDebugUtilsMessageSeverityErrorBitEXT,
 			msgTypes: vkDebugUtilsMessageTypeGeneralBitEXT,
-			idName:   "Loader Message",
-			message:  "unusable ICD skipped",
+			idName:   "GeneralError",
+			message:  "must not be bypassed",
 		}
 		snap, err := probeRuntimeWith(fake, true)
-		if err != nil {
-			t.Fatalf("GENERAL_BIT message should not fail probe, got %v", err)
-		}
-		if snap.generalMessages != 1 || snap.validationErrors != 0 || snap.validationWarnings != 0 {
-			t.Fatalf("unexpected counts: %+v", snap)
+		if err == nil || snap == nil || snap.validationErrors != 1 || !strings.Contains(err.Error(), "GeneralError") {
+			t.Fatalf("expected GENERAL_BIT ERROR to fail probe, got snap=%+v err=%v", snap, err)
 		}
 
 		fake = newDefaultFakeVulkan()
-		fake.injectCallbackMsg = &struct {
-			severity uint32
-			msgTypes uint32
-			idName   string
-			message  string
-		}{
+		fake.injectCallbackMsg = &fakeDebugMsg{
 			severity: vkDebugUtilsMessageSeverityErrorBitEXT,
 			msgTypes: vkDebugUtilsMessageTypeValidationBitEXT,
 			idName:   "VUID-test",
 			message:  "injected validation error",
 		}
+		snap, err = probeRuntimeWith(fake, true)
+		if err == nil || snap == nil || snap.validationErrors != 1 || !strings.Contains(err.Error(), "VUID-test") {
+			t.Fatalf("expected validation error summary, got snap=%+v err=%v", snap, err)
+		}
+
+		fake = newDefaultFakeVulkan()
+		fake.injectCallbackMsg = &fakeDebugMsg{
+			severity: vkDebugUtilsMessageSeverityWarningBitEXT,
+			msgTypes: vkDebugUtilsMessageTypePerformanceBitEXT,
+			idName:   "PERF-warn",
+			message:  "injected warning",
+		}
+		snap, err = probeRuntimeWith(fake, true)
+		if err == nil || snap == nil || snap.validationWarnings != 1 || snap.validationErrors != 0 || !strings.Contains(err.Error(), "1 warning(s)") || !strings.Contains(err.Error(), "PERF-warn") {
+			t.Fatalf("expected validation warning failure, got snap=%+v err=%v", snap, err)
+		}
+
+		fake = newDefaultFakeVulkan()
+		fake.failEndCB = -1
+		fake.injectCallbackMsg = &fakeDebugMsg{
+			severity: vkDebugUtilsMessageSeverityErrorBitEXT,
+			msgTypes: vkDebugUtilsMessageTypeValidationBitEXT,
+			idName:   "VUID-combined",
+			message:  "error alongside endCommandBuffer failure",
+		}
 		_, err = probeRuntimeWith(fake, true)
-		if err == nil || !strings.Contains(err.Error(), "VUID-test") {
-			t.Fatalf("expected validation error summary, got %v", err)
+		if err == nil || !strings.Contains(err.Error(), "vkEndCommandBuffer") || !strings.Contains(err.Error(), "VUID-combined") {
+			t.Fatalf("expected combined retErr + vErr, got %v", err)
+		}
+
+		fake = newDefaultFakeVulkan()
+		fake.injectOnDestroyInstance = &fakeDebugMsg{
+			severity: vkDebugUtilsMessageSeverityErrorBitEXT,
+			msgTypes: vkDebugUtilsMessageTypeValidationBitEXT,
+			idName:   "VUID-destroy-time",
+			message:  "captured during vkDestroyInstance",
+		}
+		snap, err = probeRuntimeWith(fake, true)
+		if err == nil || snap == nil || snap.validationErrors != 1 || !strings.Contains(err.Error(), "VUID-destroy-time") {
+			t.Fatalf("expected destroy-time validation error to be captured, got snap=%+v err=%v", snap, err)
 		}
 	})
 
@@ -648,14 +904,29 @@ func TestProbeRuntimeWithFakeAPI(t *testing.T) {
 			want   []string
 		}{
 			{
+				name:   "load_instance",
+				mutate: func(f *fakeVulkanState) { f.failLoadInstance = errors.New("injected loadInstance failure") },
+				want:   []string{"createInstance", "destroyInstance"},
+			},
+			{
 				name:   "create_debug_messenger",
 				mutate: func(f *fakeVulkanState) { f.failCreateDebugMessenger = -1 },
 				want:   []string{"createInstance", "createDebugMessenger", "destroyInstance"},
 			},
 			{
+				name:   "enum_physical_devices",
+				mutate: func(f *fakeVulkanState) { f.failEnumPhys = -1 },
+				want:   []string{"createInstance", "createDebugMessenger", "destroyDebugMessenger", "destroyInstance"},
+			},
+			{
 				name:   "create_device",
 				mutate: func(f *fakeVulkanState) { f.failCreateDevice = -1 },
 				want:   []string{"createInstance", "createDebugMessenger", "createDevice", "destroyDebugMessenger", "destroyInstance"},
+			},
+			{
+				name:   "load_device",
+				mutate: func(f *fakeVulkanState) { f.failLoadDevice = errors.New("injected loadDevice failure") },
+				want:   []string{"createInstance", "createDebugMessenger", "createDevice", "destroyDevice", "destroyDebugMessenger", "destroyInstance"},
 			},
 			{
 				name:   "create_command_pool",
@@ -670,6 +941,11 @@ func TestProbeRuntimeWithFakeAPI(t *testing.T) {
 			{
 				name:   "begin_command_buffer",
 				mutate: func(f *fakeVulkanState) { f.failBeginCB = -1 },
+				want:   []string{"createInstance", "createDebugMessenger", "createDevice", "createCommandPool", "destroyCommandPool", "destroyDevice", "destroyDebugMessenger", "destroyInstance"},
+			},
+			{
+				name:   "wait_idle",
+				mutate: func(f *fakeVulkanState) { f.failWaitIdle = -1 },
 				want:   []string{"createInstance", "createDebugMessenger", "createDevice", "createCommandPool", "destroyCommandPool", "destroyDevice", "destroyDebugMessenger", "destroyInstance"},
 			},
 		}
@@ -707,12 +983,25 @@ func requireVulkanLoaderForTest(t *testing.T, requireValidation bool) *vkLoader 
 	return nil
 }
 
+func skipOrFailNoVulkanAdapter(t *testing.T, err error, requireValidation bool) {
+	t.Helper()
+	mustFail := os.Getenv("AMBI_REQUIRE_GPU") == "1" || os.Getenv("AMBI_REQUIRE_VULKAN") == "1" ||
+		(requireValidation && os.Getenv("AMBI_VK_VALIDATION") == "1")
+	if mustFail {
+		t.Fatalf("Vulkan 1.2 ICD/device required but unavailable: %v", err)
+	}
+	t.Skipf("Vulkan 1.2 ICD/device unavailable; set AMBI_REQUIRE_VULKAN=1 to require")
+}
+
 func TestProbeRuntimeLavapipe(t *testing.T) {
 	requireVulkanLoaderForTest(t, false)
 	if !Available() {
 		t.Fatal("Available() = false after loader succeeded")
 	}
 	snap, err := probeRuntime(false)
+	if errors.Is(err, webgpu.ErrNoAdapter) {
+		skipOrFailNoVulkanAdapter(t, err, false)
+	}
 	if err != nil {
 		t.Fatalf("probeRuntime(false): %v", err)
 	}
@@ -726,13 +1015,16 @@ func TestProbeRuntimeLavapipe(t *testing.T) {
 	if len(snap.channelBFormats) != 2 {
 		t.Fatalf("channelBFormats count = %d, want 2", len(snap.channelBFormats))
 	}
-	t.Logf("Lavapipe probe OK: device=%q driver=%q(%d) api=%#x uuid=%x drmModExt=%v",
-		snap.deviceName, snap.driverName, snap.driverID, snap.apiVersion, snap.deviceUUID, snap.hasDrmFormatModifier)
+	t.Logf("Lavapipe probe OK: device=%q driver=%q(%d) api=%#x uuid=%x drmModExt=%v formats=%+v",
+		snap.deviceName, snap.driverName, snap.driverID, snap.apiVersion, snap.deviceUUID, snap.hasDrmFormatModifier, snap.channelBFormats)
 }
 
 func TestProbeRuntimeValidationLayer(t *testing.T) {
 	loader := requireVulkanLoaderForTest(t, true)
 	snap, err := probeRuntime(true)
+	if errors.Is(err, webgpu.ErrNoAdapter) {
+		skipOrFailNoVulkanAdapter(t, err, true)
+	}
 	if errors.Is(err, errValidationLayerUnavailable) {
 		if os.Getenv("AMBI_REQUIRE_VULKAN") == "1" || os.Getenv("AMBI_VK_VALIDATION") == "1" {
 			t.Fatalf("VK_LAYER_KHRONOS_validation required but missing: %v", err)
@@ -745,9 +1037,6 @@ func TestProbeRuntimeValidationLayer(t *testing.T) {
 	if snap.validationErrors != 0 || snap.validationWarnings != 0 {
 		t.Fatalf("expected 0 validation errors/warnings, got %+v", snap)
 	}
-	if snap.generalMessages > 0 {
-		t.Logf("ignored %d non-validation GENERAL_BIT diagnostic message(s)", snap.generalMessages)
-	}
 
 	// Negative self-test: deliberately record an invalid vkCmdPipelineBarrier
 	// (srcStageMask == 0) and verify the debug utils collector captures a real error.
@@ -756,11 +1045,11 @@ func TestProbeRuntimeValidationLayer(t *testing.T) {
 		t.Fatal(err)
 	}
 	negSnap, negErr := probeRuntimeCore(realVKProbeAPI{loader: loader}, s, true, true)
-	if negErr == nil {
-		t.Fatalf("negative validation probe unexpectedly passed (snap=%+v)", negSnap)
+	if negSnap == nil || negSnap.validationErrors <= 0 {
+		t.Fatalf("negative validation probe did not record validationErrors > 0 (snap=%+v, err=%v)", negSnap, negErr)
 	}
-	if !strings.Contains(negErr.Error(), "error(s)") {
-		t.Fatalf("negative validation probe error did not come from debug collector: %v", negErr)
+	if negErr == nil || !strings.Contains(negErr.Error(), "VUID-vkCmdPipelineBarrier") {
+		t.Fatalf("negative validation probe error missing VUID-vkCmdPipelineBarrier: %v", negErr)
 	}
 	t.Logf("negative validation self-test captured expected error: %v", negErr)
 }

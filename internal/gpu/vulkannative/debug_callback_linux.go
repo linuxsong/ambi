@@ -25,7 +25,6 @@ type debugCollector struct {
 	errors   int
 	warnings int
 	messages []debugMessage
-	general  []debugMessage
 }
 
 func (c *debugCollector) record(severity, msgTypes uint32, idName, message string) {
@@ -37,14 +36,6 @@ func (c *debugCollector) record(severity, msgTypes uint32, idName, message strin
 		idName:   idName,
 		message:  message,
 	}
-	// Loader/ICD probe failures without hardware (for example powervr_mesa on
-	// headless containers with no VK_DRIVER_FILES) emit GENERAL_BIT messages.
-	// Keep them for diagnostics, but only count VALIDATION|PERFORMANCE as
-	// validation failures so unrelated ICD probing never causes false reds.
-	if msgTypes&(vkDebugUtilsMessageTypeValidationBitEXT|vkDebugUtilsMessageTypePerformanceBitEXT) == 0 {
-		c.general = append(c.general, msg)
-		return
-	}
 	if severity&vkDebugUtilsMessageSeverityErrorBitEXT != 0 {
 		c.errors++
 	}
@@ -52,12 +43,6 @@ func (c *debugCollector) record(severity, msgTypes uint32, idName, message strin
 		c.warnings++
 	}
 	c.messages = append(c.messages, msg)
-}
-
-func (c *debugCollector) generalCount() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.general)
 }
 
 func (c *debugCollector) summary() (errs, warns int, text string) {

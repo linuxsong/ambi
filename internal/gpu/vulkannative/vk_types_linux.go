@@ -12,6 +12,7 @@ const (
 
 	vkSuccess                 int32 = 0
 	vkIncomplete              int32 = 5
+	vkErrorIncompatibleDriver int32 = -9
 	vkErrorFormatNotSupported int32 = -11
 
 	vkStructureTypeApplicationInfo                          uint32 = 0
@@ -46,13 +47,14 @@ const (
 
 	vkQueueGraphicsBit uint32 = 0x00000001
 
-	vkFormatR8G8Unorm           uint32 = 16
-	vkFormatR16G16B16A16Sfloat  uint32 = 97
-	vkImageType2D               uint32 = 1
-	vkImageTilingOptimal        uint32 = 0
-	vkImageUsageSampledBit      uint32 = 0x00000004
-	vkCommandBufferLevelPrimary uint32 = 0
-	vkCommandBufferUsageOneTime uint32 = 0x00000001
+	vkFormatR8G8Unorm              uint32 = 16
+	vkFormatR16G16B16A16Sfloat     uint32 = 97
+	vkFormatFeatureSampledImageBit uint32 = 0x00000001
+	vkImageType2D                  uint32 = 1
+	vkImageTilingOptimal           uint32 = 0
+	vkImageUsageSampledBit         uint32 = 0x00000004
+	vkCommandBufferLevelPrimary    uint32 = 0
+	vkCommandBufferUsageOneTime    uint32 = 0x00000001
 
 	vkPipelineStageFragmentShaderBit uint32 = 0x00000080
 	vkPipelineStageTransferBit       uint32 = 0x00001000

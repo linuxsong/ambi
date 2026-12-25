@@ -2,14 +2,26 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/format"
 	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
+)
+
+const (
+	nagaManifestRel = "internal/gen/wgsl2glsl/naga_driver/Cargo.toml"
+	nagaTargetDir   = "ambi-wgsl2glsl-naga-target"
+	fbFlipFragExpr  = "vec4(gl_FragCoord.x, u_fb_flip.y + gl_FragCoord.y * u_fb_flip.x, gl_FragCoord.z, gl_FragCoord.w)"
+	fbFlipVertTail  = "    gl_Position.y *= -u_fb_flip.x;\n    gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;\n    return;\n}"
 )
 
 type generatedAssets struct {
@@ -78,37 +90,171 @@ type compiledProgram struct {
 	FragmentOutputs []fragmentOutputMeta `json:"fragmentOutputs"`
 }
 
-func generate(fsys fs.FS) (*generatedAssets, error) {
+type nagaSampler struct {
+	Group          int    `json:"group"`
+	Binding        int    `json:"binding"`
+	SamplerGroup   int    `json:"samplerGroup"`
+	SamplerBinding int    `json:"samplerBinding"`
+	UniformName    string `json:"uniformName"`
+	NeedsSampler   bool   `json:"needsSampler"`
+}
+
+type nagaVertexAttrib struct {
+	Location       int    `json:"location"`
+	Name           string `json:"name"`
+	WGSLName       string `json:"wgslName"`
+	Components     int    `json:"components"`
+	ScalarType     string `json:"scalarType"`
+	UsedInFragment bool   `json:"usedInFragment"`
+}
+
+type nagaProgram struct {
+	Key             string               `json:"key"`
+	VertexEntry     string               `json:"vertexEntry"`
+	FragmentEntry   string               `json:"fragmentEntry"`
+	VertexGLSL      string               `json:"vertexGLSL"`
+	FragmentGLSL    string               `json:"fragmentGLSL"`
+	UsesFragCoord   bool                 `json:"usesFragCoord"`
+	UniformBlocks   []uniformBlockMeta   `json:"uniformBlocks"`
+	Samplers        []nagaSampler        `json:"samplers"`
+	VertexAttribs   []nagaVertexAttrib   `json:"vertexAttribs"`
+	FragmentOutputs []fragmentOutputMeta `json:"fragmentOutputs"`
+}
+
+type driverSpec struct {
+	exe  string
+	args []string
+}
+
+func findNagaDriver(manifestPath string) (driverSpec, error) {
+	if prebuilt := os.Getenv("AMBI_NAGA_DRIVER_BIN"); prebuilt != "" {
+		return driverSpec{exe: prebuilt}, nil
+	}
+	cargoBin, err := findCargoBin()
+	if err != nil {
+		return driverSpec{}, err
+	}
+	targetDir := filepath.Join(os.TempDir(), nagaTargetDir)
+	return driverSpec{
+		exe: cargoBin,
+		args: []string{
+			"run", "--quiet", "--offline",
+			"--manifest-path", manifestPath,
+			"--target-dir", targetDir,
+			"--",
+		},
+	}, nil
+}
+
+func findCargoBin() (string, error) {
+	if envCargo := os.Getenv("AMBI_CARGO"); envCargo != "" {
+		found, err := exec.LookPath(envCargo)
+		if err != nil {
+			return "", fmt.Errorf("AMBI_CARGO %q unavailable: %w", envCargo, err)
+		}
+		return found, nil
+	}
+	if found, err := exec.LookPath("cargo"); err == nil {
+		return found, nil
+	}
+	candidates := []string{"/opt/homebrew/opt/rustup/bin/cargo"}
+	if home, err := os.UserHomeDir(); err == nil {
+		candidates = append(candidates, filepath.Join(home, ".cargo", "bin", "cargo"))
+	}
+	for _, cand := range candidates {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand, nil
+		}
+	}
+	return "", errors.New("cargo not found (set AMBI_CARGO or AMBI_NAGA_DRIVER_BIN)")
+}
+
+func prependPathEnv(env []string, dir string) []string {
+	out := make([]string, 0, len(env)+1)
+	found := false
+	for _, entry := range env {
+		if after, ok := strings.CutPrefix(entry, "PATH="); ok {
+			out = append(out, "PATH="+dir+string(os.PathListSeparator)+after)
+			found = true
+			continue
+		}
+		out = append(out, entry)
+	}
+	if !found {
+		out = append(out, "PATH="+dir)
+	}
+	return out
+}
+
+func generate(rootDir string, fsys fs.FS) (*generatedAssets, error) {
 	repo, err := extractFromFS(fsys)
 	if err != nil {
 		return nil, err
 	}
-	return compileRepo(repo)
+	return compileRepo(filepath.Join(rootDir, nagaManifestRel), repo)
 }
 
-func compileRepo(repo *extractedRepo) (*generatedAssets, error) {
-	mod, err := parseModule(repo.shaderSource)
-	if err != nil {
-		return nil, err
-	}
-	rm, err := resolveModule(mod)
-	if err != nil {
-		return nil, err
-	}
-	cm, err := checkModule(rm)
-	if err != nil {
-		return nil, err
-	}
-	texUnits := assignGlobalTextureUnits(cm)
-	programs := make([]compiledProgram, 0, len(repo.pipelines))
-	seenKeys := make(map[string]bool, len(repo.pipelines))
+func compileRepo(manifestPath string, repo *extractedRepo) (*generatedAssets, error) {
+	specByKey := make(map[string]pipelineSpec, len(repo.pipelines))
+	reqArgs := make([]string, 0, len(repo.pipelines))
 	for _, ps := range repo.pipelines {
 		key := ps.vertexEntry + ":" + ps.fragmentEntry
-		if seenKeys[key] {
+		if _, dup := specByKey[key]; dup {
 			return nil, fmt.Errorf("duplicate pipeline key %q", key)
 		}
-		seenKeys[key] = true
-		prog, err := compilePipeline(cm, ps, texUnits)
+		specByKey[key] = ps
+		reqArgs = append(reqArgs, key+"="+key)
+	}
+	slices.Sort(reqArgs)
+
+	nagaProgs, err := runNagaDriver(manifestPath, repo.shaderSource, reqArgs)
+	if err != nil {
+		return nil, err
+	}
+	return assembleAssets(repo.wgslSHA256, specByKey, nagaProgs)
+}
+
+func runNagaDriver(manifestPath, wgsl string, reqArgs []string) ([]nagaProgram, error) {
+	driver, err := findNagaDriver(manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	args := make([]string, 0, len(driver.args)+1+len(reqArgs))
+	args = append(args, driver.args...)
+	args = append(args, "-")
+	args = append(args, reqArgs...)
+
+	cmd := exec.CommandContext(context.Background(), driver.exe, args...) //nolint:gosec // G204: offline build tool runs local cargo or AMBI_NAGA_DRIVER_BIN.
+	if os.Getenv("AMBI_NAGA_DRIVER_BIN") == "" {
+		cmd.Env = prependPathEnv(os.Environ(), filepath.Dir(driver.exe))
+	}
+	cmd.Stdin = strings.NewReader(wgsl)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("naga_driver failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	var out []nagaProgram
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		return nil, fmt.Errorf("decode naga_driver JSON: %w", err)
+	}
+	return out, nil
+}
+
+func assembleAssets(wgslSHA256 string, specByKey map[string]pipelineSpec, nagaProgs []nagaProgram) (*generatedAssets, error) {
+	if len(nagaProgs) != len(specByKey) {
+		return nil, fmt.Errorf("naga_driver returned %d programs, want %d", len(nagaProgs), len(specByKey))
+	}
+	texUnits := assignGlobalTextureUnits(nagaProgs)
+	programs := make([]compiledProgram, 0, len(nagaProgs))
+	for i := range nagaProgs {
+		np := &nagaProgs[i]
+		ps, ok := specByKey[np.Key]
+		if !ok {
+			return nil, fmt.Errorf("unexpected pipeline key %q from naga_driver", np.Key)
+		}
+		prog, err := validateAndEnrichProgram(np, ps, texUnits)
 		if err != nil {
 			return nil, err
 		}
@@ -117,28 +263,33 @@ func compileRepo(repo *extractedRepo) (*generatedAssets, error) {
 	slices.SortFunc(programs, func(a, b compiledProgram) int {
 		return strings.Compare(a.Key, b.Key)
 	})
-	jsBytes, err := renderJSMModule(repo.wgslSHA256, programs)
+	jsBytes, err := renderJSMModule(wgslSHA256, programs)
 	if err != nil {
 		return nil, err
 	}
 	jsSum := sha256.Sum256(jsBytes)
-	goBytes, err := renderGoFile(repo.wgslSHA256, hex.EncodeToString(jsSum[:]))
+	goBytes, err := renderGoFile(wgslSHA256, hex.EncodeToString(jsSum[:]))
 	if err != nil {
 		return nil, err
 	}
 	return &generatedAssets{
-		wgslSHA256: repo.wgslSHA256,
+		wgslSHA256: wgslSHA256,
 		jsBytes:    jsBytes,
 		goBytes:    goBytes,
 		programs:   programs,
 	}, nil
 }
 
-func assignGlobalTextureUnits(cm *checkedModule) map[[2]int]int {
+func assignGlobalTextureUnits(progs []nagaProgram) map[[2]int]int {
+	seen := make(map[[2]int]bool)
 	var keys [][2]int
-	for _, g := range cm.mod.globals {
-		if cm.globalTypes[g].kind == tyTexture2D {
-			keys = append(keys, [2]int{g.group, g.binding})
+	for i := range progs {
+		for _, s := range progs[i].Samplers {
+			k := [2]int{s.Group, s.Binding}
+			if !seen[k] {
+				seen[k] = true
+				keys = append(keys, k)
+			}
 		}
 	}
 	slices.SortFunc(keys, func(a, b [2]int) int {
@@ -154,199 +305,187 @@ func assignGlobalTextureUnits(cm *checkedModule) map[[2]int]int {
 	return units
 }
 
-func compilePipeline(cm *checkedModule, ps pipelineSpec, texUnits map[[2]int]int) (compiledProgram, error) {
-	sa, err := analyzePipeline(cm, ps)
+func validateAndEnrichProgram(np *nagaProgram, ps pipelineSpec, texUnits map[[2]int]int) (compiledProgram, error) {
+	vertGLSL, err := injectVertexFBFlip(np.VertexGLSL)
+	if err != nil {
+		return compiledProgram{}, fmt.Errorf("%s vertex: %w", np.Key, err)
+	}
+	fragGLSL, err := injectFragmentFBFlip(np.FragmentGLSL, np.UsesFragCoord)
+	if err != nil {
+		return compiledProgram{}, fmt.Errorf("%s fragment: %w", np.Key, err)
+	}
+	if err := validateUniformBlocks(np, ps); err != nil {
+		return compiledProgram{}, err
+	}
+	samplers, err := enrichSamplers(np, ps, texUnits)
 	if err != nil {
 		return compiledProgram{}, err
 	}
-	vertGLSL, err := emitVertexGLSL(cm, sa)
+	attribs, err := enrichVertexAttribs(np, ps)
 	if err != nil {
 		return compiledProgram{}, err
 	}
-	fragGLSL, err := emitFragmentGLSL(cm, sa)
-	if err != nil {
-		return compiledProgram{}, err
-	}
-	blocks, err := buildUniformBlocksMeta(cm, ps, sa)
-	if err != nil {
-		return compiledProgram{}, err
-	}
-	samplers, err := buildSamplersMeta(cm, ps, sa, texUnits)
-	if err != nil {
-		return compiledProgram{}, err
-	}
-	attribs := make([]vertexAttribMeta, len(sa.vsInParams))
-	for i, p := range sa.vsInParams {
-		loc := sa.vsInLocations[i]
-		attribs[i] = vertexAttribMeta{
-			Location:       loc,
-			Name:           sa.attrGLSL[loc],
-			WGSLName:       p.name,
-			Components:     4,
-			ScalarType:     "f32",
-			Normalized:     false,
-			Offset:         loc * 16,
-			Stride:         int(ps.strideBytes),
-			Divisor:        1,
-			UsedInFragment: sa.usedInFragment[loc],
-		}
+	if len(np.FragmentOutputs) != 1 || np.FragmentOutputs[0].Location != 0 || np.FragmentOutputs[0].Name == "" {
+		return compiledProgram{}, fmt.Errorf("pipeline %s unexpected fragment outputs: %+v", np.Key, np.FragmentOutputs)
 	}
 	return compiledProgram{
-		Key:             ps.vertexEntry + ":" + ps.fragmentEntry,
-		VertexEntry:     ps.vertexEntry,
-		FragmentEntry:   ps.fragmentEntry,
+		Key:             np.Key,
+		VertexEntry:     np.VertexEntry,
+		FragmentEntry:   np.FragmentEntry,
 		VertexGLSL:      vertGLSL,
 		FragmentGLSL:    fragGLSL,
 		FBFlipUniform:   "u_fb_flip",
-		UsesFragCoord:   sa.usesFragCoord,
+		UsesFragCoord:   np.UsesFragCoord,
 		Premultiplied:   ps.premultiplied,
-		UniformBlocks:   blocks,
+		UniformBlocks:   np.UniformBlocks,
 		Samplers:        samplers,
 		VertexAttribs:   attribs,
-		FragmentOutputs: []fragmentOutputMeta{{Location: 0, Name: "_ambi_frag_color"}},
+		FragmentOutputs: np.FragmentOutputs,
 	}, nil
 }
 
-func buildUniformBlocksMeta(cm *checkedModule, ps pipelineSpec, sa *stageAnalysis) ([]uniformBlockMeta, error) {
-	used := mergeGlobalSets(sa.vsReach, sa.fsReach)
-	var out []uniformBlockMeta
-	point := 0
-	for _, g := range used {
-		gt := cm.globalTypes[g]
-		if g.addrSpace != "uniform" || gt.kind != tyStruct {
-			continue
+func injectVertexFBFlip(glsl string) (string, error) {
+	if !strings.HasPrefix(glsl, "#version 300 es\n") {
+		return "", errors.New("missing #version 300 es header")
+	}
+	if !strings.Contains(glsl, "gl_Position = ") {
+		return "", errors.New("vertex shader missing gl_Position assignment")
+	}
+	withUniform, err := insertFBFlipUniform(glsl)
+	if err != nil {
+		return "", err
+	}
+	const marker = "    return;\n}"
+	if strings.Count(withUniform, marker) != 1 {
+		return "", fmt.Errorf("expected exactly 1 terminal %q in vertex main, got %d", marker, strings.Count(withUniform, marker))
+	}
+	return strings.Replace(withUniform, marker, fbFlipVertTail, 1), nil
+}
+
+func injectFragmentFBFlip(glsl string, usesFragCoord bool) (string, error) {
+	if !strings.HasPrefix(glsl, "#version 300 es\n") {
+		return "", errors.New("missing #version 300 es header")
+	}
+	if !usesFragCoord {
+		if strings.Contains(glsl, "u_fb_flip") {
+			return "", errors.New("fragment shader without gl_FragCoord use must not declare u_fb_flip")
 		}
-		fields, byteSize, err := computeStd140Layout(cm, gt.structDecl)
-		if err != nil {
+		return glsl, nil
+	}
+	withUniform, err := insertFBFlipUniform(glsl)
+	if err != nil {
+		return "", err
+	}
+	count := strings.Count(withUniform, "gl_FragCoord")
+	if count != 1 {
+		return "", fmt.Errorf("expected exactly 1 gl_FragCoord occurrence, got %d", count)
+	}
+	return strings.Replace(withUniform, "gl_FragCoord", fbFlipFragExpr, 1), nil
+}
+
+func insertFBFlipUniform(glsl string) (string, error) {
+	if strings.Contains(glsl, "u_fb_flip") {
+		return "", errors.New("shader already contains u_fb_flip")
+	}
+	const anchor = "precision highp int;\n"
+	if strings.Count(glsl, anchor) != 1 {
+		return "", fmt.Errorf("expected exactly 1 %q anchor", anchor)
+	}
+	return strings.Replace(glsl, anchor, anchor+"uniform vec2 u_fb_flip;\n", 1), nil
+}
+
+func validateUniformBlocks(np *nagaProgram, ps pipelineSpec) error {
+	for i := range np.UniformBlocks {
+		b := &np.UniformBlocks[i]
+		entry := findBGLEntry(ps.layout, b.Group, b.Binding)
+		if entry == nil || !entry.isUniformBuf {
+			return fmt.Errorf("pipeline %s uniform block %s (@group(%d) @binding(%d)) missing from layout %s",
+				np.Key, b.BlockName, b.Group, b.Binding, ps.layout.label)
+		}
+		if err := checkStageVisibility(np.Key, b.BlockName, b.Group, b.Binding, entry.visMask,
+			strings.Contains(np.VertexGLSL, b.BlockName), strings.Contains(np.FragmentGLSL, b.BlockName)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func enrichSamplers(np *nagaProgram, ps pipelineSpec, texUnits map[[2]int]int) ([]samplerMeta, error) {
+	if len(np.Samplers) == 0 {
+		return nil, nil
+	}
+	out := make([]samplerMeta, 0, len(np.Samplers))
+	for _, s := range np.Samplers {
+		entry := findBGLEntry(ps.layout, s.Group, s.Binding)
+		if entry == nil || entry.textureSample == "" {
+			return nil, fmt.Errorf("pipeline %s texture %s (@group(%d) @binding(%d)) missing texture binding in layout %s",
+				np.Key, s.UniformName, s.Group, s.Binding, ps.layout.label)
+		}
+		inVS := strings.Contains(np.VertexGLSL, s.UniformName)
+		inFS := strings.Contains(np.FragmentGLSL, s.UniformName)
+		if err := checkStageVisibility(np.Key, s.UniformName, s.Group, s.Binding, entry.visMask, inVS, inFS); err != nil {
 			return nil, err
 		}
-		if entry := findBGLEntry(ps.layout, g.group, g.binding); entry == nil || !entry.isUniformBuf {
-			return nil, fmt.Errorf("uniform %s missing from layout %s", g.name, ps.layout.label)
-		}
-		out = append(out, uniformBlockMeta{
-			Group:        g.group,
-			Binding:      g.binding,
-			BlockName:    cm.res.uniformBlockNames[g],
-			BindingPoint: point,
-			MinByteSize:  byteSize,
-			Fields:       fields,
-		})
-		point++
-	}
-	return out, nil
-}
-
-func computeStd140Layout(cm *checkedModule, sd *structDecl) ([]uniformFieldMeta, int, error) {
-	fields := make([]uniformFieldMeta, 0, len(sd.fields))
-	offset := 0
-	for _, f := range sd.fields {
-		ft := cm.fieldTypes[sd][f.name]
-		size, align, err := std140SizeAlign(ft)
-		if err != nil {
-			return nil, 0, err
-		}
-		if rem := offset % align; rem != 0 {
-			offset += align - rem
-		}
-		fields = append(fields, uniformFieldMeta{Name: cm.res.fieldGLSL[sd][f.name], Offset: offset, Size: size})
-		offset += size
-	}
-	if rem := offset % 16; rem != 0 {
-		offset += 16 - rem
-	}
-	return fields, offset, nil
-}
-
-func std140SizeAlign(t *wgslType) (size, align int, err error) {
-	switch t.kind {
-	case tyF32, tyI32, tyU32:
-		return 4, 4, nil
-	case tyVec:
-		if t.elem.kind == tyBool {
-			return 0, 0, fmt.Errorf("unsupported std140 uniform field type %s", t)
-		}
-		if t.vecLen == 2 {
-			return 8, 8, nil
-		}
-		return t.vecLen * 4, 16, nil
-	default:
-		return 0, 0, fmt.Errorf("unsupported std140 uniform field type %s", t)
-	}
-}
-
-func buildSamplersMeta(cm *checkedModule, ps pipelineSpec, sa *stageAnalysis, texUnits map[[2]int]int) ([]samplerMeta, error) {
-	used := mergeGlobalSets(sa.vsReach, sa.fsReach)
-	texSamplers, err := mergeTexSamplers(sa.vsReach, sa.fsReach)
-	if err != nil {
-		return nil, err
-	}
-	var out []samplerMeta
-	for _, g := range used {
-		if cm.globalTypes[g].kind != tyTexture2D {
-			continue
-		}
-		entry := findBGLEntry(ps.layout, g.group, g.binding)
-		if entry == nil || entry.textureSample == "" {
-			return nil, fmt.Errorf("texture %s (@group(%d) @binding(%d)) missing texture binding in layout %s", g.name, g.group, g.binding, ps.layout.label)
-		}
-		sampGlobal, needsSampler := texSamplers[g]
-		sampGroup, sampBinding := -1, -1
-		if needsSampler {
-			sampEntry := findBGLEntry(ps.layout, sampGlobal.group, sampGlobal.binding)
+		if s.NeedsSampler {
+			sampEntry := findBGLEntry(ps.layout, s.SamplerGroup, s.SamplerBinding)
 			if sampEntry == nil || !sampEntry.isSampler {
-				return nil, fmt.Errorf("sampler %q (@group(%d) @binding(%d)) missing from layout %s", sampGlobal.name, sampGlobal.group, sampGlobal.binding, ps.layout.label)
+				return nil, fmt.Errorf("pipeline %s sampler (@group(%d) @binding(%d)) missing from layout %s",
+					np.Key, s.SamplerGroup, s.SamplerBinding, ps.layout.label)
 			}
-			sampGroup, sampBinding = sampGlobal.group, sampGlobal.binding
+			if err := checkStageVisibility(np.Key, s.UniformName+" sampler", s.SamplerGroup, s.SamplerBinding, sampEntry.visMask, inVS, inFS); err != nil {
+				return nil, err
+			}
 		}
 		out = append(out, samplerMeta{
-			Group:          g.group,
-			Binding:        g.binding,
-			SamplerGroup:   sampGroup,
-			SamplerBinding: sampBinding,
-			UniformName:    cm.res.texUniformNames[g],
-			TextureUnit:    texUnits[[2]int{g.group, g.binding}],
-			NeedsSampler:   needsSampler,
+			Group:          s.Group,
+			Binding:        s.Binding,
+			SamplerGroup:   s.SamplerGroup,
+			SamplerBinding: s.SamplerBinding,
+			UniformName:    s.UniformName,
+			TextureUnit:    texUnits[[2]int{s.Group, s.Binding}],
+			NeedsSampler:   s.NeedsSampler,
 			Unfilterable:   entry.textureSample == "unfilterable-float",
 		})
 	}
-	slices.SortFunc(out, func(a, b samplerMeta) int {
-		if a.Group != b.Group {
-			return a.Group - b.Group
-		}
-		return a.Binding - b.Binding
-	})
 	return out, nil
 }
 
-func mergeTexSamplers(a, b *stageReach) (map[*globalVarDecl]*globalVarDecl, error) {
-	out := make(map[*globalVarDecl]*globalVarDecl, len(a.texSamplers)+len(b.texSamplers))
-	for _, src := range []map[*globalVarDecl]*globalVarDecl{a.texSamplers, b.texSamplers} {
-		for tex, samp := range src {
-			if prev, exists := out[tex]; exists && prev != samp {
-				return nil, fmt.Errorf("texture %q sampled with conflicting samplers %q and %q", tex.name, prev.name, samp.name)
-			}
-			out[tex] = samp
+func checkStageVisibility(key, name string, group, binding int, mask uint8, inVS, inFS bool) error {
+	if inVS && mask&visVertex == 0 {
+		return fmt.Errorf("pipeline %s uses %s (@group(%d) @binding(%d)) without vertex visibility", key, name, group, binding)
+	}
+	if inFS && mask&visFragment == 0 {
+		return fmt.Errorf("pipeline %s uses %s (@group(%d) @binding(%d)) without fragment visibility", key, name, group, binding)
+	}
+	return nil
+}
+
+func enrichVertexAttribs(np *nagaProgram, ps pipelineSpec) ([]vertexAttribMeta, error) {
+	if uint64(len(np.VertexAttribs))*16 != ps.strideBytes {
+		return nil, fmt.Errorf("pipeline %s stride %d != %d vertex attributes * 16", np.Key, ps.strideBytes, len(np.VertexAttribs))
+	}
+	out := make([]vertexAttribMeta, len(np.VertexAttribs))
+	for i, a := range np.VertexAttribs {
+		if a.Location != i {
+			return nil, fmt.Errorf("pipeline %s vertex @location must be contiguous 0..%d, got %d", np.Key, len(np.VertexAttribs)-1, a.Location)
+		}
+		if a.Components != 4 || a.ScalarType != "f32" {
+			return nil, fmt.Errorf("pipeline %s vertex @location(%d) must be vec4<f32>, got %s x%d", np.Key, a.Location, a.ScalarType, a.Components)
+		}
+		out[i] = vertexAttribMeta{
+			Location:       a.Location,
+			Name:           a.Name,
+			WGSLName:       a.WGSLName,
+			Components:     a.Components,
+			ScalarType:     a.ScalarType,
+			Normalized:     false,
+			Offset:         a.Location * 16,
+			Stride:         int(ps.strideBytes),
+			Divisor:        1,
+			UsedInFragment: a.UsedInFragment,
 		}
 	}
 	return out, nil
-}
-
-func mergeGlobalSets(a, b *stageReach) []*globalVarDecl {
-	set := make(map[*globalVarDecl]bool, len(a.globals)+len(b.globals))
-	for k := range a.globals {
-		set[k] = true
-	}
-	for k := range b.globals {
-		set[k] = true
-	}
-	out := make([]*globalVarDecl, 0, len(set))
-	for k := range set {
-		out = append(out, k)
-	}
-	slices.SortFunc(out, func(a, b *globalVarDecl) int {
-		return strings.Compare(a.name, b.name)
-	})
-	return out
 }
 
 func findBGLEntry(pl pipelineLayoutSpec, group, binding int) *bglEntrySpec {
@@ -425,7 +564,7 @@ export function sha256Hex(utf8String) {
 
 func renderJSMModule(wgslSHA256 string, programs []compiledProgram) ([]byte, error) {
 	var b strings.Builder
-	b.WriteString("// Code generated by internal/gen/wgsl2glsl; DO NOT EDIT.\n")
+	b.WriteString("// Code generated by internal/gen/wgsl2glsl (naga 29.0.3); DO NOT EDIT.\n")
 	b.WriteString("// Zero static external imports.\n")
 	b.WriteString("// 5A-2 contract:\n")
 	b.WriteString("// 1. Default Framebuffer (Canvas): u_fb_flip = (-1.0, fbHeight); Offscreen FBO: u_fb_flip = (1.0, 0.0).\n")
@@ -459,7 +598,7 @@ func renderJSMModule(wgslSHA256 string, programs []compiledProgram) ([]byte, err
 }
 
 func renderGoFile(wgslSHA256, jsSHA256 string) ([]byte, error) {
-	raw := fmt.Sprintf(`// Code generated by internal/gen/wgsl2glsl; DO NOT EDIT.
+	raw := fmt.Sprintf(`// Code generated by internal/gen/wgsl2glsl (naga 29.0.3); DO NOT EDIT.
 
 package browser
 

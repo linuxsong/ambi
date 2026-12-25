@@ -1,46 +1,17 @@
-// Command wgsl2glsl is an offline, deterministic Go-AST-driven transpiler
-// targeting the controlled WGSL subset used by internal/gpu/pipeline.go and
-// generating WebGL2 GLSL ES 3.00 assets for internal/gpu/browser.
-//
-// Controlled WGSL subset contract (fail-closed outside these rules):
-//   - Symbols: first-class single-binding resolution forbids nested lexical
-//     shadowing, duplicate same-block declarations, duplicate parameters,
-//     calling stage entry points, direct/indirect recursion, shadowing the
-//     18 supported WGSL built-ins or keywords, and user identifiers starting
-//     with '_', "gl_", "w_", "u_", "a_loc", "_v_loc", or "_ambi_", ending
-//     with '_', or containing "__". Sibling/non-overlapping local blocks may
-//     reuse names. GLSL-only reserved identifiers (in, half, step, distance)
-//     are mapped safely to w_*.
-//   - Types & literals: pure bottom-up inference without hint propagation.
-//     Only single-leaf literals (or unary -literal) may be concretized by an
-//     immediate typed context; implicit integer-to-f32 concretization and
-//     binary operations on two abstract integers are rejected. Module consts
-//     require an explicit concrete scalar type and a single literal initializer.
-//     Integer literals and consts are checked to 32-bit bounds; float literals
-//     must fit in finite IEEE-754 float32 range. Unary '-' rejects u32. Arrays
-//     must be non-nested with length 1..256. Signed i32 '/' and '%' require a
-//     positive compile-time constant divisor and reject negative constant
-//     dividends; callers must ensure runtime dividends are non-negative so
-//     semantics match GLSL ES 3.00 identically. Unsigned u32 '/' and '%'
-//     reject compile-time zero divisors. Non-void functions require definite
-//     returns on all paths, and break statements are restricted to for loops.
-//   - Assignments: lvalues must root at a mutable var and may only assign the
-//     var itself, a top-level struct field, a local array element, or a
-//     vector swizzle without duplicate components.
-//   - Structs & interfaces: each struct has exactly one mutually exclusive
-//     role (uniform, stageIO, or value), must form a DAG, and uniform structs
-//     forbid attributes and whole-value usage. Stage IO structs require one
-//     vec4<f32> @builtin(position) field and unique non-negative @location
-//     varyings (integers require @interpolate(flat); bool/array/struct are
-//     rejected). Fragment entries must return @location(0) vec4<f32> and may
-//     read only x/y components of @builtin(position).
+// Command wgsl2glsl extracts WGSL shader source and pipeline layouts from
+// internal/gpu/pipeline.go (via Go AST) and invokes the locked offline
+// naga 29.0.3 driver to emit deterministic WebGL2 GLSL ES 3.00 assets for
+// internal/gpu/browser.
 package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 )
 
 const (
@@ -66,7 +37,16 @@ func run(rootDir string, checkOnly bool) error {
 	}
 	defer func() { _ = root.Close() }()
 
-	assets, err := generate(root.FS())
+	if checkOnly {
+		if err := verifyDigestsOnly(root); err != nil {
+			return err
+		}
+		if _, err := findNagaDriver(filepath.Join(rootDir, nagaManifestRel)); err != nil {
+			return nil
+		}
+	}
+
+	assets, err := generate(rootDir, root.FS())
 	if err != nil {
 		return err
 	}
@@ -77,6 +57,34 @@ func run(rootDir string, checkOnly bool) error {
 		return err
 	}
 	return writeRootFile(root, outGoRel, assets.goBytes)
+}
+
+func verifyDigestsOnly(root *os.Root) error {
+	repo, err := extractFromFS(root.FS())
+	if err != nil {
+		return err
+	}
+	gotJS, err := root.ReadFile(outJSRel)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", outJSRel, err)
+	}
+	wantExport := fmt.Sprintf("export const EXPECTED_WGSL_SHA256 = %q;", repo.wgslSHA256)
+	if !bytes.Contains(gotJS, []byte(wantExport)) {
+		return fmt.Errorf("%s is out of date (EXPECTED_WGSL_SHA256 mismatch); run go generate ./internal/gpu/browser", outJSRel)
+	}
+	jsSum := sha256.Sum256(gotJS)
+	wantGo, err := renderGoFile(repo.wgslSHA256, hex.EncodeToString(jsSum[:]))
+	if err != nil {
+		return err
+	}
+	gotGo, err := root.ReadFile(outGoRel)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", outGoRel, err)
+	}
+	if !bytes.Equal(gotGo, wantGo) {
+		return fmt.Errorf("%s is out of date; run go generate ./internal/gpu/browser", outGoRel)
+	}
+	return nil
 }
 
 func verifyAssets(root *os.Root, assets *generatedAssets) error {

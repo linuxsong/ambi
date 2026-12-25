@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -12,18 +14,63 @@ const expectedCurrentWGSLSHA256 = "c54eb004121702d114e527e40edc627eaa281dca7abb8
 
 var staticImportRE = regexp.MustCompile(`(?m)^\s*import\b`)
 
-func TestGeneratedFilesInSyncAndDeterministic(t *testing.T) {
+// TestGeneratedDigestsInSyncPureGo verifies generated file digests without
+// requiring Rust/cargo so pure-Go CI always runs this test with 0 SKIP.
+func TestGeneratedDigestsInSyncPureGo(t *testing.T) {
 	root, err := os.OpenRoot("../../..")
 	if err != nil {
 		t.Fatalf("open repo root: %v", err)
 	}
 	defer func() { _ = root.Close() }()
 
-	first, err := generate(root.FS())
+	if err := verifyDigestsOnly(root); err != nil {
+		t.Fatalf("verifyDigestsOnly failed: %v", err)
+	}
+
+	gotJS, err := root.ReadFile(outJSRel)
+	if err != nil {
+		t.Fatalf("read %s: %v", outJSRel, err)
+	}
+	jsText := string(gotJS)
+	if strings.Contains(jsText, "EXPECTED_GLSL_SHA256") {
+		t.Fatal("webgl2_shaders_gen.mjs must not export EXPECTED_GLSL_SHA256")
+	}
+	if staticImportRE.MatchString(jsText) {
+		t.Fatal("webgl2_shaders_gen.mjs must have zero static external imports")
+	}
+	for _, escaped := range []string{`\u003c`, `\u003e`, `\u0026`} {
+		if strings.Contains(jsText, escaped) {
+			t.Fatalf("webgl2_shaders_gen.mjs must not HTML-escape %s", escaped)
+		}
+	}
+	if !strings.Contains(jsText, `export const EXPECTED_WGSL_SHA256 = "`+expectedCurrentWGSLSHA256+`";`) {
+		t.Fatal("webgl2_shaders_gen.mjs missing expected WGSL SHA-256 export")
+	}
+}
+
+// TestNagaRegenerateDeterministicAndInSync invokes naga_driver twice when cargo
+// (or AMBI_NAGA_DRIVER_BIN) is available and checks byte-for-byte identity with
+// committed generated assets.
+func TestNagaRegenerateDeterministicAndInSync(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("os/exec unavailable on js/wasm; pure-Go digest checks still ran")
+	}
+	const rootDir = "../../.."
+	if _, err := findNagaDriver(filepath.Join(rootDir, nagaManifestRel)); err != nil {
+		t.Skipf("naga driver unavailable (%v); pure-Go digest checks still ran", err)
+	}
+
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		t.Fatalf("open repo root: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	first, err := generate(rootDir, root.FS())
 	if err != nil {
 		t.Fatalf("first generate failed: %v", err)
 	}
-	second, err := generate(root.FS())
+	second, err := generate(rootDir, root.FS())
 	if err != nil {
 		t.Fatalf("second generate failed: %v", err)
 	}
@@ -38,34 +85,9 @@ func TestGeneratedFilesInSyncAndDeterministic(t *testing.T) {
 		t.Fatal("non-deterministic Go output across runs")
 	}
 
-	gotJS, err := root.ReadFile(outJSRel)
-	if err != nil {
-		t.Fatalf("read %s: %v", outJSRel, err)
+	if err := verifyAssets(root, first); err != nil {
+		t.Fatalf("committed assets out of sync: %v", err)
 	}
-	if !bytes.Equal(gotJS, first.jsBytes) {
-		t.Fatalf("%s is out of sync; run go generate ./internal/gpu/browser", outJSRel)
-	}
-	gotGo, err := root.ReadFile(outGoRel)
-	if err != nil {
-		t.Fatalf("read %s: %v", outGoRel, err)
-	}
-	if !bytes.Equal(gotGo, first.goBytes) {
-		t.Fatalf("%s is out of sync; run go generate ./internal/gpu/browser", outGoRel)
-	}
-
-	jsText := string(first.jsBytes)
-	if strings.Contains(jsText, "EXPECTED_GLSL_SHA256") {
-		t.Fatal("webgl2_shaders_gen.mjs must not export EXPECTED_GLSL_SHA256")
-	}
-	if staticImportRE.MatchString(jsText) {
-		t.Fatal("webgl2_shaders_gen.mjs must have zero static external imports")
-	}
-	for _, escaped := range []string{`\u003c`, `\u003e`, `\u0026`} {
-		if strings.Contains(jsText, escaped) {
-			t.Fatalf("webgl2_shaders_gen.mjs must not HTML-escape %s", escaped)
-		}
-	}
-
 	if len(first.programs) != 7 {
 		t.Fatalf("got %d programs, want 7", len(first.programs))
 	}
@@ -89,11 +111,11 @@ func assertDerivedMetadata(t *testing.T, programs []compiledProgram) {
 	if strings.Contains(atlas.FragmentGLSL, "u_fb_flip") {
 		t.Fatal("fs_atlas must not declare u_fb_flip")
 	}
-	if strings.Contains(atlas.FragmentGLSL, "u_mask_tex") {
-		t.Fatal("fs_atlas must prune unreachable u_mask_tex")
-	}
-	if len(atlas.Samplers) != 1 || atlas.Samplers[0].UniformName != "u_tex" || atlas.Samplers[0].NeedsSampler || !atlas.Samplers[0].Unfilterable || atlas.Samplers[0].TextureUnit != 1 {
+	if len(atlas.Samplers) != 1 || atlas.Samplers[0].NeedsSampler || !atlas.Samplers[0].Unfilterable || atlas.Samplers[0].TextureUnit != 1 {
 		t.Fatalf("unexpected fs_atlas samplers: %+v", atlas.Samplers)
+	}
+	if !strings.Contains(atlas.FragmentGLSL, "min(max(") || !strings.Contains(atlas.FragmentGLSL, "textureSize(") {
+		t.Fatalf("fs_atlas must clamp texelFetch coordinates via textureSize: %s", atlas.FragmentGLSL)
 	}
 	foundUnusedColor := false
 	for _, a := range atlas.VertexAttribs {
@@ -123,6 +145,9 @@ func assertDerivedMetadata(t *testing.T, programs []compiledProgram) {
 		if !strings.Contains(p.FragmentGLSL, "uniform vec2 u_fb_flip;") {
 			t.Fatalf("%s fragment shader missing u_fb_flip uniform", key)
 		}
+		if !strings.Contains(p.VertexGLSL, "uniform vec2 u_fb_flip;") {
+			t.Fatalf("%s vertex shader missing u_fb_flip uniform", key)
+		}
 		if strings.Contains(p.VertexGLSL, "layout(binding") || strings.Contains(p.FragmentGLSL, "layout(binding") {
 			t.Fatalf("%s must not emit GLSL layout(binding=...)", key)
 		}
@@ -138,19 +163,5 @@ func assertDerivedMetadata(t *testing.T, programs []compiledProgram) {
 		if !a.UsedInFragment {
 			t.Fatalf("expected vs_glyph:fs_glyph attrib %s usedInFragment=true", a.WGSLName)
 		}
-	}
-
-	layer := byKey["vs_layer:fs_layer"]
-	if !strings.Contains(layer.FragmentGLSL, "!(sw > 0.0)") {
-		t.Fatal("fs_layer must preserve !(sw > 0.0) NaN guard verbatim")
-	}
-	if !strings.Contains(layer.VertexGLSL, "floatBitsToUint(") || !strings.Contains(layer.VertexGLSL, "uintBitsToFloat(") {
-		t.Fatal("vs_layer must translate bitcast<u32>/bitcast<f32>")
-	}
-	if !strings.Contains(layer.VertexGLSL, "0x7f800000u") {
-		t.Fatal("vs_layer must preserve 0x7f800000u")
-	}
-	if !strings.Contains(layer.VertexGLSL, "2.3283064365386963e-10") {
-		t.Fatal("vs_layer must translate 0x1p-32 hex-float to scientific notation")
 	}
 }

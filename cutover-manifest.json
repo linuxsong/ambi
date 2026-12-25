@@ -1041,14 +1041,14 @@
       "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/core",
       "target_stage": "M1.3",
-      "status": "VERIFIED",
+      "status": "PARTIAL",
       "verification_tests": [
         "dev/overlay_test.go:TestOverlayBlackBoxInteractWorkflowAndLifecycle",
         "core/overlay_interact_test.go:TestOverlayInteractActionEpochReentrancyAndWake",
         "core/overlay_interact_test.go:TestOverlayInteractKeyboardActivationAndEscape",
         "core/overlay_interact_test.go:TestOverlayInteractOutsideClickAndConsume"
       ],
-      "notes": "Core pointerLeft, key bubble, L2 activation, context menu, and overlay dismiss sync callback liveness checks, dispatchRevoked guards, and panic-safe wake defers verified in M1.3b-2b"
+      "notes": "M1.3b-2b verified pointerLeft, key bubble/body, L2 activate, context menu, and overlay dismiss sync callback liveness checks and panic-safe wake defers; remaining notifyScroll (M1.4), submitField (M1.5), applyResetColumns (M2.3), and dispatchCompletion (M2.5) sites complete in their respective rebuild stages"
     },
     {
       "id": "WO1-A2-key-isolation",

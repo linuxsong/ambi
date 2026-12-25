@@ -350,6 +350,26 @@ func collectTabStops(t *treeStore, n *RenderNode, dst []NodeID) []NodeID {
 	return dst
 }
 
+func sortOverlayIDsByPriority(tree *treeStore, ids []NodeID) {
+	for i := 1; i < len(ids); i++ {
+		curID := ids[i]
+		curNode := tree.arena.resolve(curID)
+		curIdx := indexOfNodeID(tree.overlays, curID)
+		pos := i
+		for pos > 0 {
+			prevID := ids[pos-1]
+			prevNode := tree.arena.resolve(prevID)
+			prevIdx := indexOfNodeID(tree.overlays, prevID)
+			if !overlayHigherPriority(curNode, prevNode, curIdx, prevIdx) {
+				break
+			}
+			ids[pos] = prevID
+			pos--
+		}
+		ids[pos] = curID
+	}
+}
+
 func (w *Window) ensurePreFrameFocusSnapshot(tree *treeStore) {
 	if w == nil || tree == nil || w.focus.nodeID == 0 || w.focus.snap.hasSnapshot {
 		return
@@ -360,6 +380,9 @@ func (w *Window) ensurePreFrameFocusSnapshot(tree *treeStore) {
 	s.rovingScopes = capturePreFrameRovingScopes(tree, focused, s.rovingScopes[:0])
 	var ovBuf [maxActiveOverlays]NodeID
 	s.prevFocusOverlays = append(s.prevFocusOverlays[:0], walkOverlayAncestors(tree, focused, &ovBuf)...)
+	if len(s.prevFocusOverlays) > 2 {
+		sortOverlayIDsByPriority(tree, s.prevFocusOverlays[1:])
+	}
 	s.tabAnchor = w.focus.nodeID
 	if owner := rovingTabOwner(focused); owner != nil {
 		if stop := rovingStop(tree, owner); stop != nil {
@@ -456,9 +479,6 @@ func (w *Window) recoverLostFocusInOverlay(tree *treeStore, ovID NodeID) NodeID 
 	layerStops := collectOverlayOwnTabStops(tree, ovNode, curBuf[:0])
 	if len(layerStops) > 0 {
 		return recoverSequentialNeighbor(w.focus.snap.tabOrder, layerStops, w.focus.snap.tabAnchor)
-	}
-	if visRoot := firstVisibleVisualChildNode(ovNode); canReceiveFocus(tree, visRoot) {
-		return visRoot.id
 	}
 	if entry, ok := w.findOverlayFocusEntry(ovID); ok {
 		if cand, _ := resolveOverlayRestoreCandidate(tree, entry); cand != 0 {
@@ -763,6 +783,8 @@ func (w *Window) syncAndPruneOverlayStack(tree *treeStore) overlayStackPruneResu
 		}
 		if cause == overlayDismissPointerPassthrough {
 			res.clearedByPassthrough = true
+			res.restoreTarget = 0
+			res.restoreVisible = false
 		}
 		if !res.clearedByPassthrough && e.restoreFocus {
 			anyRestoreWanted = true

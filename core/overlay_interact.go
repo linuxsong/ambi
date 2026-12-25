@@ -311,30 +311,36 @@ func (r *inputRouter) dismissOverlaysOnPointerDown(ev PointerEvent, capTargetID 
 	if plan.count == 0 {
 		return false, false
 	}
-	commitGenBefore := r.commitGen
-	var notified [maxActiveOverlays]NodeID
-	notifiedLen := 0
+	// Pre-stamp every planned target with the unified cause before running the
+	// first callback so a synchronous Frame() closing a sibling overlay inside
+	// an earlier OnDismiss still observes the accurate outside-click cause.
 	for _, ovID := range plan.targets[:plan.count] {
-		if r.dispatchRevoked() {
+		r.win.markOverlayDismissCause(ovID, plan.cause, epoch)
+	}
+	for i, ovID := range plan.targets[:plan.count] {
+		if r.dismissDispatchAborted() {
+			r.win.resetOverlayDismissCauses(plan.targets[i:plan.count], epoch)
 			break
 		}
 		curTree := r.tree()
 		if curTree == nil {
+			r.win.resetOverlayDismissCauses(plan.targets[i:plan.count], epoch)
 			break
 		}
 		ovNode := curTree.arena.resolve(ovID)
 		if !overlayEligibleForOutsideDismiss(curTree, ovNode, epoch) {
+			ids := [1]NodeID{ovID}
+			r.win.resetOverlayDismissCauses(ids[:], epoch)
 			continue
 		}
+		iterCommitGen := r.commitGen
 		ov := ovNode.overlayCold()
 		ov.dismissedEpoch = epoch
-		r.win.markOverlayDismissCause(ovID, plan.cause, epoch)
-		notified[notifiedLen] = ovID
-		notifiedLen++
 		r.invokeOverlayDismiss(curTree, ovNode, ov.spec.onDismiss)
-	}
-	if notifiedLen > 0 && r.overlayDismissLeftTreeClean(commitGenBefore) {
-		r.win.resetOverlayDismissCauses(notified[:notifiedLen], epoch)
+		if r.overlayDismissLeftTreeClean(iterCommitGen) {
+			ids := [1]NodeID{ovID}
+			r.win.resetOverlayDismissCauses(ids[:], epoch)
+		}
 	}
 	return plan.consumedOutside, plan.suppressTriggerClick
 }
@@ -366,11 +372,8 @@ func (r *inputRouter) dismissOverlaysForActivation(t *treeStore, target *RenderN
 	if planLen == 0 {
 		return false
 	}
-	commitGenBefore := r.commitGen
-	var notified [maxActiveOverlays]NodeID
-	notifiedLen := 0
 	for _, ovID := range plan[:planLen] {
-		if r.dispatchRevoked() {
+		if r.dismissDispatchAborted() {
 			break
 		}
 		curTree := r.tree()
@@ -381,15 +384,15 @@ func (r *inputRouter) dismissOverlaysForActivation(t *treeStore, target *RenderN
 		if !overlayEligibleForOutsideDismiss(curTree, ovNode, epoch) {
 			continue
 		}
+		iterCommitGen := r.commitGen
 		ov := ovNode.overlayCold()
 		ov.dismissedEpoch = epoch
 		r.win.markOverlayDismissCause(ovID, overlayDismissActivation, epoch)
-		notified[notifiedLen] = ovID
-		notifiedLen++
 		r.invokeOverlayDismiss(curTree, ovNode, ov.spec.onDismiss)
-	}
-	if notifiedLen > 0 && r.overlayDismissLeftTreeClean(commitGenBefore) {
-		r.win.resetOverlayDismissCauses(notified[:notifiedLen], epoch)
+		if r.overlayDismissLeftTreeClean(iterCommitGen) {
+			ids := [1]NodeID{ovID}
+			r.win.resetOverlayDismissCauses(ids[:], epoch)
+		}
 	}
 	return suppress
 }

@@ -65,17 +65,21 @@ func (w *Window) hide() {
 	if w.hidden {
 		return
 	}
+	wasVisibleActive := w.active
 	w.hidden = true
 	w.hideGen++
-	epoch := w.input.deactivateActionEpoch()
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
-		w.enqueueDeactivateDismissOverlays(epoch)
+		if wasVisibleActive {
+			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
+		}
 		w.wakeIfPendingDeferredWork()
 		return
 	}
 	w.input.retireAll(deliveryNotify)
-	w.enqueueDeactivateDismissOverlays(epoch)
+	if wasVisibleActive {
+		w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
+	}
 	w.flushPostAndPendingAtSafeExit()
 }
 
@@ -99,11 +103,13 @@ func (w *Window) setActive(active bool) {
 	if w.active == active {
 		return
 	}
+	wasVisibleActive := !active && !w.hidden
 	w.active = active
 	if !active {
-		epoch := w.input.deactivateActionEpoch()
 		w.input.retireAll(deliveryNotify)
-		w.enqueueDeactivateDismissOverlays(epoch)
+		if wasVisibleActive {
+			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
+		}
 		w.flushPostAndPendingAtSafeExit()
 	}
 }

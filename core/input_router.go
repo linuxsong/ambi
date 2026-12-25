@@ -216,15 +216,18 @@ func (r *inputRouter) leaveInputDispatch() {
 	}
 }
 
-func (r *inputRouter) dispatchRevoked() bool {
+func (r *inputRouter) dismissDispatchAborted() bool {
 	return r == nil ||
 		r.win == nil ||
 		r.win.closed ||
 		r.win.hidden ||
 		!r.win.active ||
-		r.commitGen != r.activeStartCommitGen ||
 		r.win.hideGen != r.activeStartHideGen ||
 		r.activeAborted
+}
+
+func (r *inputRouter) dispatchRevoked() bool {
+	return r.dismissDispatchAborted() || r.commitGen != r.activeStartCommitGen
 }
 
 func (r *inputRouter) tree() *treeStore {
@@ -921,7 +924,7 @@ func (w *Window) capturePointer(target NodeID, pointerID PointerID, onLost func(
 		return CaptureHandle{}
 	}
 	owningBtn, ok := resolveCaptureOwningButton(r.activePhase, r.activeButton, visButtons)
-	if !ok || sess.secondary.suppressedUpButtons.Has(owningBtn) || sess.secondary.consumedOutsideButtons.Has(owningBtn) {
+	if !ok || sess.secondary.suppressedUpButtons.Has(owningBtn) {
 		return CaptureHandle{}
 	}
 	t := r.tree()
@@ -1166,6 +1169,14 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	// Focus/Blur inside OnDismiss suppresses default pointer focus below.
 	seqBefore := r.win.focus.pendingSeq
 	consumedOutside, suppressTriggerClick := r.dismissOverlaysOnPointerDown(ev, capTargetID, epoch)
+	if consumedOutside {
+		if r.dismissDispatchAborted() {
+			return
+		}
+		sessIdx := r.ensureSessionIdx(ev.PointerID, ev.Type)
+		r.recordConsumedOutsideDown(&r.pointers[sessIdx], btnIdx, mask, ev, true)
+		return
+	}
 	if r.dispatchRevoked() {
 		return
 	}
@@ -1175,12 +1186,6 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	sess := &r.pointers[sessIdx]
 	ev.Primary = sess.primary
 	prevVisibleButtons = visibleButtons(sess)
-
-	// Step 5: consume the entire outside gesture when ConsumeOutsideClick matched.
-	if consumedOutside {
-		r.recordConsumedOutsideDown(sess, btnIdx, mask, ev, true)
-		return
-	}
 
 	sess.lastPos = ev.Position
 	sess.hasLastPos = true
@@ -1447,7 +1452,10 @@ func (r *inputRouter) handleConsumedOutsideUp(sessIdx, btnIdx int, mask PointerB
 		}
 	}
 	if ev.Type == PointerTouch && sess.downButtons == 0 {
-		r.removeSessionAt(sessIdx)
+		removed := r.removeSessionAt(sessIdx)
+		if len(removed.implicitChain) > 0 {
+			r.enqueueTouchLeaves(removed, ev.Position, 0)
+		}
 		return
 	}
 	if !sess.capture.targetID.Valid() {

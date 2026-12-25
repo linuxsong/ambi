@@ -139,6 +139,91 @@ func TestOverlayInteractSpecValidationAndHotReload(t *testing.T) {
 			t.Fatalf("expected 4 distinct diagnostic errors across detail mask transitions, got %d (%v)", got, hc.Errors())
 		}
 	})
+
+	t.Run("multi_violation_precedence_and_exact_diag_detail_masks", func(t *testing.T) {
+		t.Parallel()
+		trigRef := NewRef()
+		noopDismiss := func(*Cx) {}
+		cases := []struct {
+			name       string
+			spec       OverlaySpec
+			wantCode   overlayRejectCode
+			wantDetail uint64
+			wantErr    error
+		}{
+			{
+				name: "invalid_placement_beats_deferred_modal",
+				spec: OverlaySpec{
+					Placement: OverlayPlacement(9),
+					Modal:     true,
+				},
+				wantCode:   ovRejectInvalidPlacement,
+				wantDetail: 9,
+				wantErr:    errOverlayInvalidPlacement,
+			},
+			{
+				name: "deferred_modal_beats_conflicting_trigger",
+				spec: OverlaySpec{
+					Modal:       true,
+					TriggerRef:  trigRef,
+					TriggerNode: 42,
+				},
+				wantCode:   ovRejectDeferredField,
+				wantDetail: ovFieldModal,
+				wantErr:    errOverlayDeferredField,
+			},
+			{
+				name: "conflicting_trigger_beats_missing_on_dismiss",
+				spec: OverlaySpec{
+					TriggerRef:            trigRef,
+					TriggerNode:           42,
+					DismissOnOutsideClick: true,
+					ConsumeOutsideClick:   true,
+				},
+				wantCode:   ovRejectConflictingTrigger,
+				wantDetail: 0,
+				wantErr:    errOverlayConflictingTrigger,
+			},
+			{
+				name: "missing_on_dismiss_beats_passthrough_conflict_with_all_three_bits",
+				spec: OverlaySpec{
+					PassThrough:           true,
+					DismissOnOutsideClick: true,
+					DismissOnEscape:       true,
+					ConsumeOutsideClick:   true,
+					FocusOnOpen:           true,
+				},
+				wantCode:   ovRejectMissingOnDismiss,
+				wantDetail: (1 << 0) | (1 << 1) | (1 << 2),
+				wantErr:    errOverlayMissingOnDismiss,
+			},
+			{
+				name: "passthrough_conflict_beats_invalid_consume_with_all_three_bits",
+				spec: OverlaySpec{
+					PassThrough:         true,
+					FocusOnOpen:         true,
+					RestoreFocus:        true,
+					ConsumeOutsideClick: true,
+					OnDismiss:           noopDismiss,
+				},
+				wantCode:   ovRejectPassThroughConflict,
+				wantDetail: (1 << 0) | (1 << 1) | (1 << 2),
+				wantErr:    errOverlayPassThroughConflict,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				sig, err := validateOverlaySpec(snapshotOverlaySpec(tc.spec))
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				if sig.code != tc.wantCode || sig.detail != tc.wantDetail {
+					t.Fatalf("diagSig = %+v, want {code:%d detail:0x%x}", sig, tc.wantCode, tc.wantDetail)
+				}
+			})
+		}
+	})
 }
 
 func TestOverlayInteractOutsideClickAndConsume(t *testing.T) {
@@ -461,7 +546,9 @@ func TestOverlayInteractOutsideClickAndConsume(t *testing.T) {
 		bgRef := NewRef()
 		var moveButtons []PointerButtons
 		lostCount := 0
-		var capConsumedBtnOK bool
+		attemptCaptureOnMove := false
+		capAttempted := false
+		capConsumedBtnOK := true
 		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
 			Width:  400,
 			Height: 300,
@@ -486,6 +573,10 @@ func TestOverlayInteractOutsideClickAndConsume(t *testing.T) {
 							}
 							if ev.Phase == PointerMove {
 								moveButtons = append(moveButtons, ev.Buttons)
+								if attemptCaptureOnMove {
+									capAttempted = true
+									capConsumedBtnOK = cx.CapturePointer(bgRef.NodeID(), ev.PointerID, nil).Valid()
+								}
 							}
 							return false
 						}),
@@ -511,12 +602,21 @@ func TestOverlayInteractOutsideClickAndConsume(t *testing.T) {
 		if lostCount != 0 {
 			t.Fatalf("lostCount = %d after releasing non-owning consumed button, want 0", lostCount)
 		}
-		// Reopen overlay and re-press Primary (owningBtn) outside so owningBtn itself enters consumedOutsideButtons.
+		// Reopen overlay and re-press Primary (owningBtn) outside so owningBtn itself enters consumedOutsideButtons
+		// (downButtons == Primary, visibleButtons == 0 while capture is still held).
 		open.Set(true)
 		hc.Frame()
 		sendMouseDown(hc.win, PointerButtonPrimary, Point{X: 200, Y: 85})
+		// While capture is still live and visButtons == 0, an active PointerMove callback calling
+		// cx.CapturePointer must hit capturePointer's visButtons == 0 guard and return invalid handle.
+		attemptCaptureOnMove = true
+		sendMouseMove(hc.win, Point{X: 205, Y: 85})
+		attemptCaptureOnMove = false
+		if !capAttempted || capConsumedBtnOK {
+			t.Fatalf("CapturePointer inside live Move with visButtons==0: attempted=%v valid=%v, want true/false", capAttempted, capConsumedBtnOK)
+		}
 		// Releasing owningBtn through consumedOutsideButtons must release capture and deliver onLost.
-		sendMouseUp(hc.win, PointerButtonPrimary, Point{X: 200, Y: 85})
+		sendMouseUp(hc.win, PointerButtonPrimary, Point{X: 205, Y: 85})
 		hc.Settle()
 		if lostCount != 1 {
 			t.Fatalf("owningBtn release via consumedOutsideButtons must fire onLost once, got %d", lostCount)
@@ -527,16 +627,6 @@ func TestOverlayInteractOutsideClickAndConsume(t *testing.T) {
 		sendMouseUp(hc.win, PointerButtonSecondary, Point{X: 180, Y: 70})
 		sendMouseUp(hc.win, PointerButtonPrimary, Point{X: 180, Y: 70})
 		hc.Settle()
-
-		// Also verify CapturePointer rejects a session whose only pressed button is consumed.
-		open.Set(true)
-		hc.Frame()
-		sendMouseDown(hc.win, PointerButtonPrimary, Point{X: 180, Y: 70})
-		capConsumedBtnOK = hc.win.capturePointer(bgRef.NodeID(), MousePointerID, nil).Valid()
-		if capConsumedBtnOK {
-			t.Fatal("CapturePointer must reject consumedOutsideButtons")
-		}
-		sendMouseUp(hc.win, PointerButtonPrimary, Point{X: 180, Y: 70})
 	})
 
 	t.Run("mixed_consume_multi_overlay_sync_frame_in_top_dismiss_keeps_consume_cause", func(t *testing.T) {
@@ -544,6 +634,8 @@ func TestOverlayInteractOutsideClickAndConsume(t *testing.T) {
 		openBottom := NewState(true)
 		openTop := NewState(true)
 		trigRef, topItemRef := NewRef(), NewRef()
+		var bgEvents []PointerPhase
+		bgClicks := 0
 		var hc *headlessCore
 		hc = newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
 			Width:  400,
@@ -581,6 +673,12 @@ func TestOverlayInteractOutsideClickAndConsume(t *testing.T) {
 				}
 				return Div().Style(NewStyle().Width(400).Height(300).Build()).Children(
 					Div().Ref(trigRef).Style(NewStyle().Absolute().Left(10).Top(10).Width(80).Height(30).Build()).Focusable(true),
+					Div().Style(NewStyle().Absolute().Left(250).Top(200).Width(100).Height(80).Build()).
+						OnPointer(func(_ *Cx, ev PointerEvent) bool {
+							bgEvents = append(bgEvents, ev.Phase)
+							return false
+						}).
+						OnClick(func(*Cx) { bgClicks++ }),
 					ovBottom,
 					ovTop,
 				)
@@ -592,13 +690,100 @@ func TestOverlayInteractOutsideClickAndConsume(t *testing.T) {
 			t.Fatalf("expected top overlay item focused, got %d", hc.win.focus.nodeID)
 		}
 		// Outside click: pure planning sees bottom ConsumeOutsideClick=true so unified cause is PointerConsume.
-		// Even though top OnDismiss synchronously runs Frame(), top restores focus to trigRef instead of clearing!
+		// Even though top OnDismiss synchronously runs Frame():
+		// 1. bottom overlay MUST still receive OnDismiss (dismissDispatchAborted ignores commitGen),
+		// 2. top overlay restores focus to trigRef under unified PointerConsume,
+		// 3. handleDown still records consumedOutsideButtons so subsequent Move/chord/Up never leak to bg!
+		bgEvents = nil
 		sendMouseDown(hc.win, PointerButtonPrimary, Point{X: 300, Y: 250})
-		sendMouseUp(hc.win, PointerButtonPrimary, Point{X: 300, Y: 250})
+		if openBottom.Peek() {
+			t.Fatal("bottom overlay must still be dismissed even after top OnDismiss ran synchronous Frame()")
+		}
+		sendMouseMove(hc.win, Point{X: 310, Y: 255})
+		sendMouseDown(hc.win, PointerButtonMiddle, Point{X: 310, Y: 255})
+		sendMouseUp(hc.win, PointerButtonMiddle, Point{X: 310, Y: 255})
+		if len(bgEvents) != 0 || bgClicks != 0 {
+			t.Fatalf("consumed outside gesture after sync Frame() leaked to background: events=%v clicks=%d", bgEvents, bgClicks)
+		}
+		sendMouseUp(hc.win, PointerButtonPrimary, Point{X: 310, Y: 255})
 		hc.Settle()
 		assertNoVerifyErr(t, hc)
+		if bgClicks != 0 {
+			t.Fatalf("bgClicks = %d after consumed outside release, want 0", bgClicks)
+		}
 		if hc.win.focus.nodeID != trigRef.NodeID() {
 			t.Fatalf("expected top overlay to restore focus to trigger under unified PointerConsume, got %d want %d", hc.win.focus.nodeID, trigRef.NodeID())
+		}
+	})
+
+	t.Run("pre_stamped_passthrough_cause_survives_sibling_sync_frame", func(t *testing.T) {
+		t.Parallel()
+		openO1, openO2 := NewState(true), NewState(true)
+		o1TrigRef, o1ItemRef := NewRef(), NewRef()
+		o1Calls := 0
+		var hc *headlessCore
+		hc = newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			Root: Func(func(cx *Cx) Element {
+				var e1, e2 Element
+				if openO1.Get(cx) {
+					e1 = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 60},
+						TriggerRef:            o1TrigRef,
+						DismissOnOutsideClick: true,
+						FocusOnOpen:           true,
+						RestoreFocus:          true,
+						OnDismiss:             func(*Cx) { o1Calls++ },
+						Content: func(*Cx) Element {
+							return Div().Ref(o1ItemRef).Focusable(true).Style(NewStyle().Width(80).Height(30).Build())
+						},
+					})
+				}
+				if openO2.Get(cx) {
+					e2 = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 110},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							openO2.Set(false)
+							openO1.Set(false)
+							// Synchronously commit O1's unmount before O1's own callback turn arrives!
+							hc.Frame()
+						},
+						Content: func(*Cx) Element {
+							return Div().Style(NewStyle().Width(80).Height(30).Build())
+						},
+					})
+				}
+				return Div().Style(NewStyle().Width(400).Height(300).Build()).Children(
+					Div().Ref(o1TrigRef).Focusable(true).Style(NewStyle().Absolute().Left(10).Top(10).Width(80).Height(30).Build()),
+					Div().Style(NewStyle().Absolute().Left(250).Top(200).Width(100).Height(80).Build()).
+						OnPointer(func(_ *Cx, ev PointerEvent) bool {
+							return ev.Phase == PointerDown
+						}),
+					e1,
+					e2,
+				)
+			}),
+		})
+		hc.Focus(uint64(o1ItemRef.NodeID()))
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		if hc.win.focus.nodeID != o1ItemRef.NodeID() {
+			t.Fatalf("expected O1 item focused, got %d", hc.win.focus.nodeID)
+		}
+		// Passthrough outside click on Down-consuming non-focusable background (pointerHandled=false):
+		// O2 closes O1 and calls Frame() synchronously; O1 must observe its pre-stamped PointerPassthrough
+		// cause and clear focus rather than restoring to o1TrigRef!
+		sendMouseDown(hc.win, PointerButtonPrimary, Point{X: 280, Y: 230})
+		sendMouseUp(hc.win, PointerButtonPrimary, Point{X: 280, Y: 230})
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		if o1Calls != 0 {
+			t.Fatalf("already-closed O1 should be skipped on recheck, got o1Calls=%d", o1Calls)
+		}
+		if hc.win.focus.nodeID != 0 {
+			t.Fatalf("O1 closed inside O2 sync Frame() must clear focus via pre-stamped PointerPassthrough, got %d", hc.win.focus.nodeID)
 		}
 	})
 
@@ -773,6 +958,54 @@ func TestOverlayInteractActionEpochReentrancyAndWake(t *testing.T) {
 		if dismissCount != 1 {
 			t.Fatalf("OnDismiss -> Frame -> hide fired %d times, want 1", dismissCount)
 		}
+
+		// Two ConsumeOutsideClick overlays: top OnDismiss calls hide() -> dismissDispatchAborted()
+		// aborts the synchronous outside-click loop before bottom runs, resets bottom's pre-stamped
+		// PointerConsume cause, and skips session materialization; bottom then receives exactly one
+		// post-event Deactivate dismiss at dispatchDepth == 0 (never double-fired).
+		syncBottomCalls := 0
+		postBottomCalls := 0
+		var bottomSeenCause overlayDismissCause
+		var hcAbort *headlessCore
+		hcAbort = newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Width:  300,
+			Height: 200,
+			Root: Column(
+				Overlay(OverlaySpec{
+					Position:              &Point{X: 10, Y: 10},
+					DismissOnOutsideClick: true,
+					ConsumeOutsideClick:   true,
+					OnDismiss: func(*Cx) {
+						if hcAbort.win.input.dispatchDepth > 0 {
+							syncBottomCalls++
+						} else {
+							postBottomCalls++
+							bottomSeenCause = hcAbort.win.focus.overlayStack[0].dismissCause
+						}
+					},
+					Content: func(*Cx) Element { return Div().Style(NewStyle().Width(50).Height(20).Build()) },
+				}),
+				Overlay(OverlaySpec{
+					Position:              &Point{X: 10, Y: 50},
+					DismissOnOutsideClick: true,
+					ConsumeOutsideClick:   true,
+					OnDismiss:             func(*Cx) { hcAbort.win.hide() },
+					Content:               func(*Cx) Element { return Div().Style(NewStyle().Width(50).Height(20).Build()) },
+				}),
+			),
+		})
+		defer hcAbort.Close()
+		sendMouseDown(hcAbort.win, PointerButtonPrimary, Point{X: 250, Y: 150})
+		if syncBottomCalls != 0 || postBottomCalls != 1 || bottomSeenCause != overlayDismissDeactivate {
+			t.Fatalf("hide() inside top OnDismiss: sync=%d post=%d cause=%v, want 0/1/deactivate",
+				syncBottomCalls, postBottomCalls, bottomSeenCause)
+		}
+		if len(hcAbort.win.input.pointers) != 0 {
+			t.Fatalf("aborted consumed outside down must not materialize pointer session; pointers=%+v", hcAbort.win.input.pointers)
+		}
+		if got := hcAbort.win.focus.overlayStack[0].dismissCause; got != overlayDismissNone {
+			t.Fatalf("remaining overlay dismissCause must be reset after refusal, got %v", got)
+		}
 	})
 
 	t.Run("post_event_deactivate_callback_reentering_hide_no_double_fire", func(t *testing.T) {
@@ -913,20 +1146,30 @@ func TestOverlayInteractActionEpochReentrancyAndWake(t *testing.T) {
 			t.Fatalf("expected second independent Escape to fire and close: calls=%d before=%d open=%v", dismissCalls, before, open.Peek())
 		}
 
-		// 4. Multi-overlay outside click & L2 activation: top OnDismiss closes bottom synchronously -> bottom recheck skips;
-		// plus L2 activation zero-frame refusal resets dismissCause.
-		o1Open, o2Open := NewState(true), NewState(true)
-		o1Calls, o2Calls := 0, 0
+		// 4. 3-overlay [o2, o1, o0] outside click & L2 activation:
+		// o2 closes o1 and runs synchronous Frame() -> o1 is skipped by live recheck (L326/L381),
+		// AND o0 MUST STILL receive OnDismiss (dismissDispatchAborted ignores commitGen),
+		// AND o0's pure refusal resets o0's dismissCause via per-iteration iterCommitGen!
+		o0Open, o1Open, o2Open := NewState(true), NewState(true), NewState(true)
+		o0Calls, o1Calls, o2Calls := 0, 0, 0
 		extRef := NewRef()
 		var hcMulti *headlessCore
 		hcMulti = newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
 			Width:  300,
 			Height: 200,
 			Root: Func(func(cx *Cx) Element {
-				var e1, e2 Element
+				var e0, e1, e2 Element
+				if o0Open.Get(cx) {
+					e0 = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 40},
+						DismissOnOutsideClick: true,
+						OnDismiss:             func(*Cx) { o0Calls++ }, // pure refusal
+						Content:               func(*Cx) Element { return Div().Style(NewStyle().Width(50).Height(20).Build()) },
+					})
+				}
 				if o1Open.Get(cx) {
 					e1 = Overlay(OverlaySpec{
-						Position:              &Point{X: 10, Y: 60},
+						Position:              &Point{X: 10, Y: 70},
 						DismissOnOutsideClick: true,
 						OnDismiss:             func(*Cx) { o1Calls++ },
 						Content:               func(*Cx) Element { return Div().Style(NewStyle().Width(50).Height(20).Build()) },
@@ -946,19 +1189,24 @@ func TestOverlayInteractActionEpochReentrancyAndWake(t *testing.T) {
 				}
 				return Column(
 					Div().Ref(extRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()).OnClick(func(*Cx) {}),
+					e0,
 					e1,
 					e2,
 				)
 			}),
 		})
 		defer hcMulti.Close()
-		// Outside click: o2 closes o1 synchronously -> o1 recheck skips o1's OnDismiss!
+		// Outside click: o2 closes o1 synchronously -> o1 skipped on live recheck, o0 still called, o0 pure refusal resets cause!
 		sendMouseDown(hcMulti.win, PointerButtonPrimary, Point{X: 250, Y: 150})
 		sendMouseUp(hcMulti.win, PointerButtonPrimary, Point{X: 250, Y: 150})
-		if o2Calls != 1 || o1Calls != 0 {
-			t.Fatalf("sync close recheck failed: o2Calls=%d o1Calls=%d, want 1/0", o2Calls, o1Calls)
+		if o2Calls != 1 || o1Calls != 0 || o0Calls != 1 {
+			t.Fatalf("outside sync close recheck failed: o2=%d o1=%d o0=%d, want 1/0/1", o2Calls, o1Calls, o0Calls)
 		}
-		// Reopen o1 then o2 so o2 sits on top of LIFO again; L2 Enter on extRef closes o1 synchronously -> o1 skipped!
+		if got := hcMulti.win.focus.overlayStack[0].dismissCause; got != overlayDismissNone {
+			t.Fatalf("o0 pure refusal after o2 sync Frame() must reset dismissCause, got %v", got)
+		}
+		// Rebuild [o0, o1, o2] in ascending openSeq order so LIFO is [o2, o1, o0] again;
+		// L2 Enter on extRef: o2 closes o1 synchronously -> o1 skipped on recheck, o0 still called and cause reset!
 		o2Open.Set(false)
 		hcMulti.Settle()
 		o1Open.Set(true)
@@ -966,39 +1214,80 @@ func TestOverlayInteractActionEpochReentrancyAndWake(t *testing.T) {
 		o2Open.Set(true)
 		hcMulti.Focus(uint64(extRef.NodeID()))
 		hcMulti.Settle()
-		o1Calls, o2Calls = 0, 0
+		o0Calls, o1Calls, o2Calls = 0, 0, 0
 		sendKey(hcMulti.win, KeyEnter, ModifierNone, false)
-		if o2Calls != 1 || o1Calls != 0 {
-			t.Fatalf("activation sync close recheck failed: o2Calls=%d o1Calls=%d, want 1/0", o2Calls, o1Calls)
+		if o2Calls != 1 || o1Calls != 0 || o0Calls != 1 {
+			t.Fatalf("activation sync close recheck failed: o2=%d o1=%d o0=%d, want 1/0/1", o2Calls, o1Calls, o0Calls)
 		}
-		// Pure refusal during L2 activation resets dismissCause.
-		refuseOv := NewState(true)
-		refuseExtRef := NewRef()
-		hcRefAct := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+		if got := hcMulti.win.focus.overlayStack[0].dismissCause; got != overlayDismissNone {
+			t.Fatalf("o0 activation pure refusal after o2 sync Frame() must reset dismissCause, got %v", got)
+		}
+	})
+
+	t.Run("hide_and_set_active_edge_trigger_no_double_fire", func(t *testing.T) {
+		t.Parallel()
+		dismissCount := 0
+		mode := 0
+		var hc *headlessCore
+		hc = newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
 			Width:  300,
 			Height: 200,
-			Root: Func(func(cx *Cx) Element {
-				var ov Element
-				if refuseOv.Get(cx) {
-					ov = Overlay(OverlaySpec{
-						Position:              &Point{X: 10, Y: 60},
+			Root: Div().Style(NewStyle().Width(300).Height(200).Build()).
+				OnPointer(func(_ *Cx, ev PointerEvent) bool {
+					if mode == 1 && ev.Phase == PointerUp {
+						hc.win.hide()
+						hc.win.setActive(false)
+					}
+					if mode == 2 && ev.Phase == PointerMove {
+						hc.win.setActive(false)
+						hc.win.hide()
+					}
+					return false
+				}).
+				Children(
+					Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
 						DismissOnOutsideClick: true,
-						OnDismiss:             func(*Cx) {},
-						Content:               func(*Cx) Element { return Div().Style(NewStyle().Width(50).Height(20).Build()) },
-					})
-				}
-				return Column(
-					Div().Ref(refuseExtRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()).OnClick(func(*Cx) {}),
-					ov,
-				)
-			}),
+						OnDismiss:             func(*Cx) { dismissCount++ },
+						Content: func(*Cx) Element {
+							return Div().Style(NewStyle().Width(60).Height(30).Build())
+						},
+					}),
+				),
 		})
-		defer hcRefAct.Close()
-		hcRefAct.Focus(uint64(refuseExtRef.NodeID()))
-		hcRefAct.Settle()
-		sendKey(hcRefAct.win, KeyEnter, ModifierNone, false)
-		if got := hcRefAct.win.focus.overlayStack[0].dismissCause; got != overlayDismissNone {
-			t.Fatalf("L2 activation refusal must reset dismissCause, got %v", got)
+		assertNoVerifyErr(t, hc)
+
+		// 1. PointerUp handler calls hide() then setActive(false) -> single edge transition -> 1 dismiss.
+		sendMouseDown(hc.win, PointerButtonPrimary, Point{X: 200, Y: 150})
+		dismissCount = 0
+		mode = 1
+		sendMouseUp(hc.win, PointerButtonPrimary, Point{X: 200, Y: 150})
+		hc.Settle()
+		if dismissCount != 1 {
+			t.Fatalf("PointerUp hide()+setActive(false) fired %d times, want 1", dismissCount)
+		}
+
+		// Restore visible && active -> PointerMove handler calls setActive(false) then hide() -> 1 dismiss.
+		mode = 0
+		hc.win.show()
+		hc.win.setActive(true)
+		dismissCount = 0
+		mode = 2
+		sendMouseMove(hc.win, Point{X: 210, Y: 150})
+		hc.Settle()
+		if dismissCount != 1 {
+			t.Fatalf("PointerMove setActive(false)+hide() fired %d times, want 1", dismissCount)
+		}
+
+		// Restore visible && active again -> next hide() fires 1 more time.
+		mode = 0
+		hc.win.show()
+		hc.win.setActive(true)
+		dismissCount = 0
+		hc.win.hide()
+		hc.Settle()
+		if dismissCount != 1 {
+			t.Fatalf("subsequent hide() after restore fired %d times, want 1", dismissCount)
 		}
 	})
 
@@ -1014,35 +1303,41 @@ func TestOverlayInteractActionEpochReentrancyAndWake(t *testing.T) {
 			Height: 200,
 			Root: Func(func(cx *Cx) Element {
 				if !open.Get(cx) {
-					return Div().Style(NewStyle().Width(100).Height(50).Build())
+					return Div().Style(NewStyle().Width(300).Height(200).Build())
 				}
-				return Overlay(OverlaySpec{
-					Position:              &Point{X: 10, Y: 10},
-					DismissOnOutsideClick: true,
-					OnDismiss: func(cx *Cx) {
-						captureValid = cx.CapturePointer(panelRef.NodeID(), MousePointerID, nil).Valid()
-						open.Set(false)
-						if shouldPanic {
-							panic("boom-in-dismiss")
-						}
-					},
-					Content: func(*Cx) Element {
-						return Div().Ref(panelRef).Style(NewStyle().Width(60).Height(30).Build())
-					},
-				})
+				return Div().Style(NewStyle().Width(300).Height(200).Build()).Children(
+					Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(cx *Cx) {
+							captureValid = cx.CapturePointer(panelRef.NodeID(), MousePointerID, nil).Valid()
+							open.Set(false)
+							if shouldPanic {
+								panic("boom-in-dismiss")
+							}
+						},
+						Content: func(*Cx) Element {
+							return Div().Ref(panelRef).Style(NewStyle().Width(60).Height(30).Build())
+						},
+					}),
+				)
 			}),
 		})
 		hc.win.onNeedsFrame = func() { wakes++ }
 
-		// Normal return wakes host and rejects CapturePointer inside OnDismiss.
+		// Hold an already-visible button (Middle pressed inside panel) so sess.downButtons != 0 and
+		// visibleButtons != 0 when Primary clicks outside; proves invokeOverlayDismiss clearing
+		// r.activePhase/r.activeButton is strictly required to reject CapturePointer!
+		sendMouseDown(hc.win, PointerButtonMiddle, Point{X: 25, Y: 20})
 		sendMouseDown(hc.win, PointerButtonPrimary, Point{X: 250, Y: 150})
 		if captureValid {
-			t.Fatal("CapturePointer inside OnDismiss must return invalid handle")
+			t.Fatal("CapturePointer inside OnDismiss with held visible button must return invalid handle")
 		}
 		if wakes == 0 {
 			t.Fatal("OnDismiss mutating State must wake host via onNeedsFrame")
 		}
 		sendMouseUp(hc.win, PointerButtonPrimary, Point{X: 250, Y: 150})
+		sendMouseUp(hc.win, PointerButtonMiddle, Point{X: 250, Y: 150})
 		hc.Settle()
 
 		// Panic after mutating State still restores eventCxDepth/activePhase and wakes host.
@@ -1720,9 +2015,12 @@ func TestOverlayInteractFocusLifecycle(t *testing.T) {
 		}
 
 		// 4. Inner passthrough (even with RestoreFocus=false) blocks outer RestoreFocus=true latch!
+		// Click a Down-consuming non-focusable background node so pointerHandled==false and Step 3
+		// clearedByPassthrough (rather than applyDefaultPointerFocus blur) genuinely blocks RestoreFocus.
 		outerOpen := NewState(true)
 		innerOpen := NewState(true)
 		outerTrigRef, innerBtnRef := NewRef(), NewRef()
+		bgDownConsumed := 0
 		hc3 := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
 			Width:  400,
 			Height: 300,
@@ -1759,22 +2057,208 @@ func TestOverlayInteractFocusLifecycle(t *testing.T) {
 				}
 				return Div().Style(NewStyle().Width(400).Height(300).Build()).Children(
 					Div().Ref(outerTrigRef).Focusable(true).Style(NewStyle().Absolute().Left(10).Top(10).Width(80).Height(24).Build()),
+					Div().Style(NewStyle().Absolute().Left(250).Top(200).Width(100).Height(80).Build()).
+						OnPointer(func(_ *Cx, ev PointerEvent) bool {
+							if ev.Phase == PointerDown {
+								bgDownConsumed++
+								return true
+							}
+							return false
+						}),
 					ovOut,
 				)
 			}),
 		})
 		defer hc3.Close()
+		hc3.Settle()
 		if hc3.win.focus.nodeID != innerBtnRef.NodeID() {
 			t.Fatalf("expected innerBtnRef focused, got %d", hc3.win.focus.nodeID)
 		}
-		// Click empty background -> inner dismissed by PointerPassthrough and closes outer too;
-		// outer's RestoreFocus must be blocked by inner's clearedByPassthrough.
+		// Click Down-consuming background -> pointerHandled==false; inner's clearedByPassthrough
+		// blocks outer's RestoreFocus latch and clears focus via Step 3.
 		sendMouseDown(hc3.win, PointerButtonPrimary, Point{X: 300, Y: 250})
 		sendMouseUp(hc3.win, PointerButtonPrimary, Point{X: 300, Y: 250})
 		hc3.Settle()
 		assertNoVerifyErr(t, hc3)
+		if bgDownConsumed != 1 {
+			t.Fatalf("expected background Down handler to consume event (pointerHandled=false), got %d", bgDownConsumed)
+		}
 		if hc3.win.focus.nodeID != 0 {
 			t.Fatalf("inner passthrough must block outer RestoreFocus latch, got focus %d", hc3.win.focus.nodeID)
+		}
+	})
+
+	t.Run("prev_focus_overlays_priority_order_for_restore_and_lost_focus", func(t *testing.T) {
+		t.Parallel()
+		// 3 overlays opened in sequence A (openSeq 1) -> nested B (openSeq 2) -> C (openSeq 3),
+		// where C anchors to A and triggers from B. BFS discovers A via anchorHostOverlay before B
+		// via Trigger, so sorting prevFocusOverlays[1:] by overlayHigherPriority keeps B ahead of A.
+		openA, openB, openC := NewState(false), NewState(false), NewState(false)
+		raRef, rbRef, aAnchorRef, aItemRef, bTrigRef, cItemRef := NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Width:  500,
+			Height: 400,
+			Root: Func(func(cx *Cx) Element {
+				var ovA, ovC Element
+				if openA.Get(cx) {
+					var ovB Element
+					if openB.Get(cx) {
+						ovB = Overlay(OverlaySpec{
+							Position:     &Point{X: 120, Y: 60},
+							TriggerRef:   rbRef,
+							RestoreFocus: true,
+							Content: func(*Cx) Element {
+								return Div().Ref(bTrigRef).Focusable(true).Style(NewStyle().Width(70).Height(24).Build())
+							},
+						})
+					}
+					ovA = Overlay(OverlaySpec{
+						Position:     &Point{X: 10, Y: 60},
+						TriggerRef:   raRef,
+						RestoreFocus: true,
+						Content: func(*Cx) Element {
+							return Column(
+								Div().Ref(aAnchorRef).Style(NewStyle().Width(70).Height(20).Build()),
+								Div().Ref(aItemRef).Focusable(true).Style(NewStyle().Width(70).Height(20).Build()),
+								ovB,
+							)
+						},
+					})
+				}
+				if openC.Get(cx) {
+					ovC = Overlay(OverlaySpec{
+						AnchorRef:    aAnchorRef,
+						TriggerRef:   bTrigRef,
+						Placement:    OverlayBelow,
+						FocusOnOpen:  true,
+						RestoreFocus: false,
+						Content: func(*Cx) Element {
+							return Div().Ref(cItemRef).Focusable(true).Style(NewStyle().Width(70).Height(24).Build())
+						},
+					})
+				}
+				return Column(
+					Div().Ref(raRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()),
+					Div().Ref(rbRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()),
+					ovA,
+					ovC,
+				)
+			}),
+		})
+		openA.Set(true)
+		hc.Settle()
+		openB.Set(true)
+		hc.Settle()
+		openC.Set(true)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		if hc.win.focus.nodeID != cItemRef.NodeID() {
+			t.Fatalf("expected cItemRef focused, got %d", hc.win.focus.nodeID)
+		}
+
+		// 1. Unmount C alone (RestoreFocus=false) -> recoverLostFocus must pick B's stop (bTrigRef) before A!
+		openC.Set(false)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		if hc.win.focus.nodeID != bTrigRef.NodeID() {
+			t.Fatalf("recoverLostFocus after C unmount = %d, want B's item %d (not A's %d)", hc.win.focus.nodeID, bTrigRef.NodeID(), aItemRef.NodeID())
+		}
+
+		// 2. Reopen C, then close A, B, C simultaneously -> must restore to B's target R_B (not A's R_A)!
+		openC.Set(true)
+		hc.Settle()
+		if hc.win.focus.nodeID != cItemRef.NodeID() {
+			t.Fatalf("reopened C focus = %d, want %d", hc.win.focus.nodeID, cItemRef.NodeID())
+		}
+		openA.Set(false)
+		openB.Set(false)
+		openC.Set(false)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		if hc.win.focus.nodeID != rbRef.NodeID() {
+			t.Fatalf("simultaneous close restore = %d, want R_B %d (not R_A %d)", hc.win.focus.nodeID, rbRef.NodeID(), raRef.NodeID())
+		}
+	})
+
+	t.Run("outer_passthrough_clears_inner_latched_restore_target_for_new_overlay", func(t *testing.T) {
+		t.Parallel()
+		openOuter, openNew := NewState(false), NewState(false)
+		mainBtnRef, extTrigRef, innerBtnRef, newBtnRef := NewRef(), NewRef(), NewRef(), NewRef()
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			Root: Func(func(cx *Cx) Element {
+				var ovOuter, ovNew Element
+				if openOuter.Get(cx) {
+					ovOuter = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 60},
+						DismissOnOutsideClick: true,
+						RestoreFocus:          false,
+						OnDismiss: func(*Cx) {
+							openOuter.Set(false)
+							openNew.Set(true)
+						},
+						Content: func(*Cx) Element {
+							return Column(
+								Div().Style(NewStyle().Width(60).Height(20).Build()),
+								Overlay(OverlaySpec{
+									Position:              &Point{X: 10, Y: 110},
+									TriggerRef:            extTrigRef,
+									DismissOnOutsideClick: false,
+									FocusOnOpen:           true,
+									RestoreFocus:          true,
+									Content: func(*Cx) Element {
+										return Div().Ref(innerBtnRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build())
+									},
+								}),
+							)
+						},
+					})
+				}
+				if openNew.Get(cx) {
+					ovNew = Overlay(OverlaySpec{
+						Position:     &Point{X: 120, Y: 60},
+						FocusOnOpen:  true,
+						RestoreFocus: true,
+						Content: func(*Cx) Element {
+							return Div().Ref(newBtnRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build())
+						},
+					})
+				}
+				return Div().Style(NewStyle().Width(400).Height(300).Build()).Children(
+					Div().Ref(mainBtnRef).Focusable(true).Style(NewStyle().Absolute().Left(10).Top(10).Width(80).Height(24).Build()),
+					Div().Ref(extTrigRef).Focusable(true).Style(NewStyle().Absolute().Left(110).Top(10).Width(80).Height(24).Build()),
+					Div().Style(NewStyle().Absolute().Left(250).Top(200).Width(100).Height(80).Build()).
+						OnPointer(func(_ *Cx, ev PointerEvent) bool {
+							return ev.Phase == PointerDown
+						}),
+					ovOuter,
+					ovNew,
+				)
+			}),
+		})
+		hc.Focus(uint64(mainBtnRef.NodeID()))
+		hc.Settle()
+		openOuter.Set(true)
+		hc.Settle()
+		if hc.win.focus.nodeID != innerBtnRef.NodeID() {
+			t.Fatalf("expected innerBtnRef focused, got %d", hc.win.focus.nodeID)
+		}
+		// Passthrough click on Down-consuming non-focusable background:
+		// OvOuter closes (with PointerPassthrough), unloading OvInner and opening OvNew in the same frame.
+		// Outer's passthrough MUST zero out OvInner's latched restoreTarget (extTrigRef) so OvNew inherits
+		// mainBtnRef via inheritedFallback rather than suppressed extTrigRef!
+		sendMouseDown(hc.win, PointerButtonPrimary, Point{X: 280, Y: 230})
+		sendMouseUp(hc.win, PointerButtonPrimary, Point{X: 280, Y: 230})
+		hc.Settle()
+		if hc.win.focus.nodeID != newBtnRef.NodeID() {
+			t.Fatalf("expected OvNew focused, got %d", hc.win.focus.nodeID)
+		}
+		openNew.Set(false)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		if hc.win.focus.nodeID != mainBtnRef.NodeID() {
+			t.Fatalf("OvNew restore = %d, want mainBtnRef %d (not suppressed extTrigRef %d)", hc.win.focus.nodeID, mainBtnRef.NodeID(), extTrigRef.NodeID())
 		}
 	})
 
@@ -1800,7 +2284,7 @@ func TestOverlayInteractFocusLifecycle(t *testing.T) {
 						Div().Ref(btn2Ref).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()),
 					}
 				case 2:
-					// Delete btn2 too, container itself is focusable -> recovers focusable content root container.
+					// Delete btn2 too; focusable root container remains the sole tab stop in the layer.
 					items = nil
 				case 3:
 					// Container no longer focusable either -> recovers overlayStack entry Trigger!

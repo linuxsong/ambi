@@ -19,9 +19,9 @@ import "math/bits"
 // layout run that reuses caches.
 func (t *Tree) revalidate(root NodeID) {
 	maxDepth := -1
+	keep := t.pending[:0]
 	for _, id := range t.pending {
-		n := &t.nodes[id]
-		if !n.alive || !n.pending {
+		if !t.valid(id) || !t.nodes[id].pending {
 			continue
 		}
 		depth, top := 0, id
@@ -30,9 +30,9 @@ func (t *Tree) revalidate(root NodeID) {
 			depth++
 		}
 		if top != root {
-			// Outside this run nobody asks again: invalidate eagerly.
-			t.clearCachePath(id)
-			n.pending = false
+			// Belongs to another root: preserve it (deduplicated) for its next Compute.
+			t.nodes[id].pending = false
+			keep = append(keep, id)
 			continue
 		}
 		for len(t.byDepth) <= depth {
@@ -41,7 +41,10 @@ func (t *Tree) revalidate(root NodeID) {
 		t.byDepth[depth] = append(t.byDepth[depth], id)
 		maxDepth = max(maxDepth, depth)
 	}
-	t.pending = t.pending[:0]
+	for _, id := range keep {
+		t.nodes[id].pending = true
+	}
+	t.pending = keep
 
 	for depth := maxDepth; depth >= 0; depth-- {
 		// Only depth-1 grows while depth is processed.

@@ -151,7 +151,7 @@ func (t *Tree) roundLayout(root NodeID, scale float32, origin Point[float32]) {
 func (t *Tree) roundLayoutInner(id NodeID, cumulativeX, cumulativeY, scale float32, all bool) bool {
 	n := &t.nodes[id]
 	origin := Point[float32]{X: cumulativeX, Y: cumulativeY}
-	self := all || n.layoutChanged || !pointBitEq(n.roundOrigin, origin)
+	self := all || n.layoutChanged || !f32BitEq(n.roundScale, scale) || !pointBitEq(n.roundOrigin, origin)
 	if !self && !n.subtreeChanged {
 		return false
 	}
@@ -159,12 +159,14 @@ func (t *Tree) roundLayoutInner(id NodeID, cumulativeX, cumulativeY, scale float
 	n.layoutChanged, n.subtreeChanged = false, false
 	changed := false
 	if self {
+		oldScale := n.roundScale
 		n.roundOrigin = origin
+		n.roundScale = scale
 		old := n.final
 		oldCollapsed := n.collapsed
 		roundInto(&n.final, &n.unrounded, cumulativeX, cumulativeY, scale)
 		n.collapsed = n.unroundedCollapsed
-		changed = !nodeLayoutBitEq(n.final, old) || n.collapsed != oldCollapsed || (unroundedChanged && n.leaf != nil)
+		changed = oldScale <= 0 || !nodeLayoutBitEq(n.final, old) || n.collapsed != oldCollapsed || (unroundedChanged && n.leaf != nil)
 	}
 	cumulativeX += n.unrounded.location.X
 	cumulativeY += n.unrounded.location.Y

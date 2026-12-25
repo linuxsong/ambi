@@ -292,11 +292,49 @@ type node struct {
 	changed uint64
 	// Incremental rounding: layoutChanged marks a changed unrounded layout,
 	// subtreeChanged a changed descendant, unroundedCollapsed / collapsed hold
-	// toolbar overflow hiding before and after rounding, and roundOrigin is
-	// the parent's cumulative position used when final was last computed.
+	// toolbar overflow hiding before and after rounding, roundOrigin is the
+	// parent's cumulative position used when final was last computed, and
+	// roundScale is the RoundingScale used for final (> 0 when rounded; 0 means
+	// unrounded). Placing roundScale here fills the 4-byte tail padding after
+	// roundOrigin on 64-bit platforms, keeping unsafe.Sizeof(node{}) at 1024.
 	layoutChanged, subtreeChanged bool
 	unroundedCollapsed, collapsed bool
 	roundOrigin                   Point[float32]
+	roundScale                    float32
+}
+
+type rootCacheState struct {
+	root      NodeID
+	available Size[AvailableSpace]
+	scale     float32
+}
+
+type nodeErrSlot uint8
+
+const (
+	nodeErrStyle nodeErrSlot = iota
+	nodeErrToolbar
+	nodeErrChildren
+)
+
+type nodeErrSet struct {
+	style    error
+	toolbar  error
+	children error
+}
+
+func (e nodeErrSet) first() error {
+	if e.style != nil {
+		return e.style
+	}
+	if e.toolbar != nil {
+		return e.toolbar
+	}
+	return e.children
+}
+
+func (e nodeErrSet) empty() bool {
+	return e.style == nil && e.toolbar == nil && e.children == nil
 }
 
 // Tree is a flexbox layout tree with stable node handles and persistent
@@ -312,8 +350,9 @@ type Tree struct {
 	childSeq  uint64
 	cacheSeq  uint32
 	err       error
-	rounded   bool
-	// roundAll makes the next rounding pass visit every node.
+	nodeErrs  map[NodeID]nodeErrSet
+	// roundAll is transient for a single Compute (cleared on exit): it forces
+	// the rounding pass of that Compute to visit every node under root.
 	roundAll bool
 
 	// Changed nodes awaiting revalidation, and per-depth work lists.
@@ -337,15 +376,13 @@ type Tree struct {
 	// (check_on.go) and is empty otherwise (ADR-097).
 	check treeCheck
 
-	computed      bool
-	lastRoot      NodeID
-	lastAvailable Size[AvailableSpace]
-	lastScale     float32
+	// Cached layout state per top-level root (!hasParent). Linear scan keeps
+	// steady-state frames allocation-free for typical root counts.
+	roots []rootCacheState
 
 	// generation counts completed Computes; it survives Reset, so reused
-	// handles are always newer than the layouts they replace. lastUnrounded
-	// is the generation of the last Compute without rounding (0 if none).
-	generation, lastUnrounded uint64
+	// handles are always newer than the layouts they replace.
+	generation uint64
 
 	// Scratch buffers reused across containers and frames.
 	tbOrderPool       [][]int
@@ -386,7 +423,11 @@ func (t *Tree) Reset() {
 	}
 	t.live, t.leafCount, t.childSeq = 0, 0, 0
 	t.err = nil
-	t.rounded, t.computed = false, false
+	if len(t.nodeErrs) > 0 {
+		clear(t.nodeErrs)
+	}
+	t.roots = t.roots[:0]
+	t.roundAll = false
 }
 
 // Len returns the number of live nodes in the tree. IDs need not be dense
@@ -396,7 +437,9 @@ func (t *Tree) Len() int { return t.live }
 // NewNode adds a node with the given style and children and returns its ID.
 // The children must already exist and must not have a parent yet. To move
 // existing children, create an empty node and call SetChildren. Invalid input
-// is reported by the next Compute and remains an error until Reset.
+// is reported by the next Compute of the affected root and remains an error on
+// that node until corrected (by SetStyle, SetToolbarItem, or SetChildren),
+// removed by Remove, or cleared by Reset.
 func (t *Tree) NewNode(style Style, children ...NodeID) NodeID {
 	var id NodeID
 	if len(t.free) > 0 {
@@ -423,7 +466,7 @@ func (t *Tree) NewNode(style Style, children ...NodeID) NodeID {
 	}
 	t.live++
 	if err := style.validate(); err != nil {
-		t.setErr(fmt.Errorf("layout: node %d: %w", id, err))
+		t.setNodeErr(id, nodeErrStyle, fmt.Errorf("layout: node %d: %w", id, err))
 	}
 	t.setChildren(id, children, false)
 	return id
@@ -432,14 +475,23 @@ func (t *Tree) NewNode(style Style, children ...NodeID) NodeID {
 // SetStyle replaces a node's style, invalidating it only if the value changed.
 // The parent reads its children's styles directly, so it is recomputed too.
 func (t *Tree) SetStyle(id NodeID, style Style) {
+	t.setStyle(id, style, true)
+}
+
+func (t *Tree) setStyle(id NodeID, style Style, clearToolbar bool) {
 	n := t.mutableNode(id)
-	if n == nil || n.style == style {
+	if n == nil {
+		return
+	}
+	if n.style == style {
+		t.clearStyleErrIfValid(id, style, clearToolbar)
 		return
 	}
 	if err := style.validate(); err != nil {
-		t.setErr(fmt.Errorf("layout: node %d: %w", id, err))
+		t.setNodeErr(id, nodeErrStyle, fmt.Errorf("layout: node %d: %w", id, err))
 		return
 	}
+	t.clearNodeErr(id, true, clearToolbar, false)
 	n.style = style
 	n.parentSizeDeps = computeParentSizeDeps(&style)
 	t.clearCache(id)
@@ -454,7 +506,7 @@ func (t *Tree) SetStyle(id NodeID, style Style) {
 func (t *Tree) SetToolbarItemStyle(id NodeID, style Style) {
 	if n := t.mutableNode(id); n != nil {
 		style.ToolbarItemKind, style.ToolbarPriority = n.style.ToolbarItemKind, n.style.ToolbarPriority
-		t.SetStyle(id, style)
+		t.setStyle(id, style, false)
 	}
 }
 
@@ -466,14 +518,16 @@ func (t *Tree) SetToolbarItem(id NodeID, kind ToolbarItemKind, priority int32) {
 		return
 	}
 	if !kind.valid() {
-		t.setErr(fmt.Errorf("layout: node %d: invalid ToolbarItemKind %d", id, kind))
+		t.setNodeErr(id, nodeErrToolbar, fmt.Errorf("layout: node %d: invalid ToolbarItemKind %d", id, kind))
 		return
 	}
 	if n.style.ToolbarItemKind == kind && n.style.ToolbarPriority == priority {
+		t.clearToolbarAndValidStyle(id, n)
 		return
 	}
 	n.style.ToolbarItemKind = kind
 	n.style.ToolbarPriority = priority
+	t.clearToolbarAndValidStyle(id, n)
 	t.clearCache(id)
 	if n.hasParent {
 		t.markPending(n.parent)
@@ -492,28 +546,32 @@ func (t *Tree) SetChildren(id NodeID, children ...NodeID) {
 
 func (t *Tree) setChildren(id NodeID, children []NodeID, reparent bool) {
 	n := t.mutableNode(id)
-	if n == nil || slices.Equal(n.children, children) {
+	if n == nil {
+		return
+	}
+	if slices.Equal(n.children, children) {
+		t.clearNodeErr(id, false, false, true)
 		return
 	}
 	t.childSeq++
 	for _, c := range children {
 		if !t.valid(c) {
-			t.setErr(fmt.Errorf("layout: node %d: child %d does not exist", id, c))
+			t.setNodeErr(id, nodeErrChildren, fmt.Errorf("layout: node %d: child %d does not exist", id, c))
 			return
 		}
 		cn := &t.nodes[c]
 		if cn.childMark == t.childSeq {
-			t.setErr(fmt.Errorf("layout: node %d: duplicate child %d", id, c))
+			t.setNodeErr(id, nodeErrChildren, fmt.Errorf("layout: node %d: duplicate child %d", id, c))
 			return
 		}
 		cn.childMark = t.childSeq
 		if !reparent && cn.hasParent {
-			t.setErr(fmt.Errorf("layout: node %d: child %d already has a parent", id, c))
+			t.setNodeErr(id, nodeErrChildren, fmt.Errorf("layout: node %d: child %d already has a parent", id, c))
 			return
 		}
 		for p := id; ; p = t.nodes[p].parent {
 			if p == c {
-				t.setErr(fmt.Errorf("layout: node %d: child %d would create a cycle", id, c))
+				t.setNodeErr(id, nodeErrChildren, fmt.Errorf("layout: node %d: child %d would create a cycle", id, c))
 				return
 			}
 			if !t.nodes[p].hasParent {
@@ -521,6 +579,7 @@ func (t *Tree) setChildren(id NodeID, children []NodeID, reparent bool) {
 			}
 		}
 	}
+	t.clearNodeErr(id, false, false, true)
 	t.markPending(id)
 	t.markChanged(id)
 	for _, c := range n.children {
@@ -528,6 +587,7 @@ func (t *Tree) setChildren(id NodeID, children []NodeID, reparent bool) {
 	}
 	for _, c := range children {
 		t.detach(c)
+		t.dropRootState(c)
 		t.nodes[c].parent, t.nodes[c].hasParent = id, true
 		t.markLayoutChanged(c)
 	}
@@ -606,7 +666,7 @@ func (t *Tree) InvalidateAll() {
 		t.nodes[i].pending = false
 	}
 	t.pending = t.pending[:0]
-	t.roundAll = true
+	t.roots = t.roots[:0]
 }
 
 // Remove detaches a node and releases its handle for reuse. Its children remain
@@ -620,6 +680,8 @@ func (t *Tree) Remove(id NodeID) {
 		t.leafCount--
 	}
 	t.detach(id)
+	t.dropRootState(id)
+	delete(t.nodeErrs, id)
 	if t.baselines != nil {
 		t.baselines.memo.release(t.baselines.memo.take(id))
 	}
@@ -681,8 +743,211 @@ func (t *Tree) setErr(err error) {
 	}
 }
 
+func (t *Tree) setNodeErr(id NodeID, slot nodeErrSlot, err error) {
+	if t.nodeErrs == nil {
+		t.nodeErrs = make(map[NodeID]nodeErrSet)
+	}
+	e := t.nodeErrs[id]
+	switch slot {
+	case nodeErrStyle:
+		e.style = err
+	case nodeErrToolbar:
+		e.toolbar = err
+	case nodeErrChildren:
+		e.children = err
+	}
+	t.nodeErrs[id] = e
+}
+
+func (t *Tree) clearNodeErr(id NodeID, clearStyle, clearToolbar, clearChildren bool) {
+	if len(t.nodeErrs) == 0 {
+		return
+	}
+	e, ok := t.nodeErrs[id]
+	if !ok {
+		return
+	}
+	if clearStyle {
+		e.style = nil
+	}
+	if clearToolbar {
+		e.toolbar = nil
+	}
+	if clearChildren {
+		e.children = nil
+	}
+	if e.empty() {
+		delete(t.nodeErrs, id)
+		return
+	}
+	t.nodeErrs[id] = e
+}
+
+func (t *Tree) clearStyleErrIfValid(id NodeID, style Style, clearToolbar bool) {
+	if len(t.nodeErrs) == 0 {
+		return
+	}
+	e, ok := t.nodeErrs[id]
+	if !ok || (e.style == nil && (!clearToolbar || e.toolbar == nil)) {
+		return
+	}
+	if style.validate() != nil {
+		return
+	}
+	t.clearNodeErr(id, true, clearToolbar, false)
+}
+
+func (t *Tree) clearToolbarAndValidStyle(id NodeID, n *node) {
+	if len(t.nodeErrs) == 0 {
+		return
+	}
+	e, ok := t.nodeErrs[id]
+	if !ok {
+		return
+	}
+	clearStyle := e.style != nil && n.style.validate() == nil
+	t.clearNodeErr(id, clearStyle, true, false)
+}
+
+func (t *Tree) topRoot(id NodeID) NodeID {
+	for t.nodes[id].hasParent {
+		id = t.nodes[id].parent
+	}
+	return id
+}
+
+func (t *Tree) hasNodeErrUnderRoot(root NodeID) bool {
+	if len(t.nodeErrs) == 0 {
+		return false
+	}
+	for id := range t.nodeErrs {
+		if !t.valid(id) {
+			continue
+		}
+		for p := id; ; p = t.nodes[p].parent {
+			if p == root {
+				return true
+			}
+			if !t.nodes[p].hasParent {
+				break
+			}
+		}
+	}
+	return false
+}
+
+func (t *Tree) subtreeErr(id NodeID) error {
+	if e, ok := t.nodeErrs[id]; ok {
+		if err := e.first(); err != nil {
+			return err
+		}
+	}
+	for _, c := range t.nodes[id].children {
+		if err := t.subtreeErr(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *Tree) rootStateIndex(root NodeID) int {
+	for i := range t.roots {
+		if t.roots[i].root == root {
+			return i
+		}
+	}
+	return -1
+}
+
+func (t *Tree) dropRootState(root NodeID) {
+	i := t.rootStateIndex(root)
+	if i < 0 {
+		return
+	}
+	last := len(t.roots) - 1
+	t.roots[i] = t.roots[last]
+	t.roots = t.roots[:last]
+}
+
+func (t *Tree) upsertRootState(root NodeID, available Size[AvailableSpace], scale float32) {
+	st := rootCacheState{root: root, available: available, scale: scale}
+	if i := t.rootStateIndex(root); i >= 0 {
+		t.roots[i] = st
+		return
+	}
+	t.roots = append(t.roots, st)
+}
+
 func (t *Tree) canReuse(root NodeID, available Size[AvailableSpace], opts Options) bool {
-	return t.computed && root == t.lastRoot && availSizeBitEq(available, t.lastAvailable) && f32BitEq(opts.RoundingScale, t.lastScale)
+	if !t.valid(root) || t.nodes[root].hasParent {
+		return false
+	}
+	i := t.rootStateIndex(root)
+	if i < 0 {
+		return false
+	}
+	st := t.roots[i]
+	return availSizeBitEq(available, st.available) && f32BitEq(opts.RoundingScale, st.scale)
+}
+
+func (t *Tree) hasPendingUnderRoot(root NodeID) bool {
+	for _, id := range t.pending {
+		if t.valid(id) && t.nodes[id].pending && t.topRoot(id) == root {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *Tree) invalidateSubtree(root NodeID) {
+	t.clearSubtreeCaches(root)
+	if t.baselines != nil && len(t.baselines.deps.entries) != 0 {
+		t.dropBaselineEdge(root, false)
+	}
+	t.compactPending()
+}
+
+func (t *Tree) clearSubtreeCaches(id NodeID) {
+	t.clearCache(id)
+	t.nodes[id].pending = false
+	for _, c := range t.nodes[id].children {
+		t.clearSubtreeCaches(c)
+	}
+}
+
+func (t *Tree) compactPending() {
+	keep := t.pending[:0]
+	for _, id := range t.pending {
+		if t.valid(id) && t.nodes[id].pending {
+			t.nodes[id].pending = false
+			keep = append(keep, id)
+		}
+	}
+	for _, id := range keep {
+		t.nodes[id].pending = true
+	}
+	t.pending = keep
+}
+
+func (t *Tree) markSubtreeLayoutChanged(id NodeID) {
+	n := &t.nodes[id]
+	n.layoutChanged = true
+	for _, c := range n.children {
+		t.markSubtreeLayoutChanged(c)
+	}
+}
+
+func (t *Tree) markSubtreeUnrounded(id NodeID, all bool) {
+	n := &t.nodes[id]
+	if !all && n.roundScale == 0 && !n.layoutChanged && !n.subtreeChanged {
+		return
+	}
+	n.roundScale = 0
+	n.layoutChanged = false
+	n.subtreeChanged = false
+	for _, c := range n.children {
+		t.markSubtreeUnrounded(c, all)
+	}
 }
 
 // A parent may still depend on a baseline-only answer or on an answer
@@ -705,14 +970,18 @@ func (t *Tree) hasCachedAnswer(id NodeID) bool {
 // means that no other external input can change the partition.
 func (t *Tree) PrepareLeafReuse(id, root NodeID, available Size[AvailableSpace], opts Options, soleInput bool) bool {
 	n := t.mutableNode(id)
-	if n == nil || t.err != nil || n.style.Display == DisplayNone || !t.canReuse(root, available, opts) {
+	if n == nil || t.err != nil || n.style.Display == DisplayNone || !t.canReuse(root, available, opts) || t.hasNodeErrUnderRoot(root) {
+		return false
+	}
+	if t.topRoot(id) != root {
 		return false
 	}
 	cached := t.hasCachedAnswer(id)
-	if len(t.pending) == 0 && !cached {
+	hasPending := t.hasPendingUnderRoot(root)
+	if !hasPending && !cached {
 		return false
 	}
-	if soleInput && len(t.pending) == 0 && n.cache.finalLayoutEntry.ok {
+	if soleInput && !hasPending && n.cache.finalLayoutEntry.ok {
 		return true
 	}
 	for p := n; p.hasParent; p = &t.nodes[p.parent] {
@@ -731,8 +1000,9 @@ func (t *Tree) PrepareLeafReuse(id, root NodeID, available Size[AvailableSpace],
 // Compute lays out the subtree rooted at root within the available space.
 // It returns an error only for invalid input (invalid style values or tree
 // structure); layout itself never fails. Caches survive calls with the same
-// root, available space and rounding scale. Call MarkDirty when a measurement
-// callback's external inputs change.
+// root, available space and rounding scale, independently per top-level root.
+// Input errors on nodes outside root's subtree do not affect Compute. Call
+// MarkDirty when a measurement callback's external inputs change.
 func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options) error {
 	if t.err != nil {
 		return t.err
@@ -750,6 +1020,9 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 	if math.IsNaN(scale) || math.IsInf(scale, 0) || scale < 0 {
 		return errors.New("layout: RoundingScale must be finite and non-negative")
 	}
+	if t.hasNodeErrUnderRoot(root) {
+		return t.subtreeErr(root)
+	}
 	// Before revalidate: it asks changed nodes their cached questions again,
 	// and an answer recalled from the previous Compute would hide the change.
 	// The records revalidate makes are then reused by the layout below.
@@ -757,21 +1030,63 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 	if t.baselines != nil {
 		t.baselines.memo.reset()
 	}
-	if !t.canReuse(root, available, opts) {
-		t.InvalidateAll()
-	} else {
+
+	completed := false
+	defer func() {
+		wasRoundAll := t.roundAll
+		t.roundAll = false
+		if completed {
+			return
+		}
+		t.dropRootState(root)
+		for d := range t.byDepth {
+			for _, id := range t.byDepth[d] {
+				if t.valid(id) {
+					t.nodes[id].pending = false
+				}
+			}
+			t.byDepth[d] = t.byDepth[d][:0]
+		}
+		if wasRoundAll && t.valid(root) {
+			t.markSubtreeLayoutChanged(root)
+		}
+	}()
+
+	hasParent := t.nodes[root].hasParent
+	var all bool
+	if hasParent {
+		// Backward-compatible partial subtree Compute (e.g. ErrorBoundary):
+		// detach cached state from the enclosing root and run a full pass for root.
+		top := t.topRoot(root)
+		t.clearCachePath(t.nodes[root].parent)
+		t.dropRootState(top)
+		t.markLayoutChanged(root)
+		t.markChanged(t.nodes[root].parent)
+		t.invalidateSubtree(root)
+		all = true
+		t.roundAll = true
+	} else if t.canReuse(root, available, opts) {
 		t.revalidate(root)
+		all = false
+		t.roundAll = false
+	} else {
+		t.dropRootState(root)
+		t.invalidateSubtree(root)
+		all = true
+		t.roundAll = true
 	}
-	t.computed, t.lastRoot, t.lastAvailable, t.lastScale = true, root, available, opts.RoundingScale
+
 	t.computeRootLayout(root, available)
-	t.rounded = opts.RoundingScale > 0
-	if t.rounded {
+	if opts.RoundingScale > 0 {
 		t.roundLayout(root, opts.RoundingScale, opts.RoundingOrigin)
+	} else {
+		t.markSubtreeUnrounded(root, all)
+	}
+	if !hasParent {
+		t.upsertRootState(root, available, opts.RoundingScale)
 	}
 	t.generation++
-	if !t.rounded {
-		t.lastUnrounded = t.generation
-	}
+	completed = true
 	return nil
 }
 
@@ -785,9 +1100,14 @@ func (t *Tree) Generation() uint64 { return t.generation }
 //
 // Rounding compares each layout it recomputes with the previous one, so the
 // report is exact for rounded Computes. Unrounded layouts are not tracked:
-// any span that includes an unrounded Compute reports true.
+// any node whose latest layout is unrounded reports true until a rounded
+// Compute completes for it.
 func (t *Tree) ChangedSince(id NodeID, gen uint64) bool {
-	return !t.valid(id) || gen <= t.lastUnrounded || gen > t.generation || t.nodes[id].changed > gen
+	if !t.valid(id) || gen > t.generation {
+		return true
+	}
+	n := &t.nodes[id]
+	return n.roundScale <= 0 || n.changed > gen
 }
 
 // markChanged records that id's Layout or children changed in the Compute in
@@ -819,12 +1139,15 @@ func (t *Tree) UnroundedSize(id NodeID) Size[float32] {
 }
 
 // UnroundedOrigin returns the viewport-relative origin used to round id's
-// edges. It is available only after a rounded Compute.
+// edges. It is available only when id's latest layout was rounded.
 func (t *Tree) UnroundedOrigin(id NodeID) (Point[float32], bool) {
-	if !t.rounded || !t.valid(id) {
+	if !t.valid(id) {
 		return Point[float32]{}, false
 	}
 	n := &t.nodes[id]
+	if n.roundScale <= 0 {
+		return Point[float32]{}, false
+	}
 	return Point[float32]{
 		X: n.roundOrigin.X + n.unrounded.location.X,
 		Y: n.roundOrigin.Y + n.unrounded.location.Y,
@@ -838,7 +1161,7 @@ func (t *Tree) Layout(id NodeID) Layout {
 		return Layout{}
 	}
 	l := &t.nodes[id].unrounded
-	if t.rounded {
+	if t.nodes[id].roundScale > 0 {
 		l = &t.nodes[id].final
 	}
 	return Layout{
@@ -855,12 +1178,12 @@ func (t *Tree) Layout(id NodeID) Layout {
 }
 
 // Collapsed reports whether id was collapsed by an enclosing ToolbarOverflow
-// flex container in the most recent Compute. Unknown nodes report false.
+// flex container in its most recent Compute. Unknown nodes report false.
 func (t *Tree) Collapsed(id NodeID) bool {
 	if !t.valid(id) {
 		return false
 	}
-	if t.rounded {
+	if t.nodes[id].roundScale > 0 {
 		return t.nodes[id].collapsed
 	}
 	return t.nodes[id].unroundedCollapsed

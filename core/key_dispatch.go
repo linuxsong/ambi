@@ -289,7 +289,7 @@ func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqB
 
 func (w *Window) dispatchKeyL5Tab(t *treeStore, focusedID NodeID, reverse bool) bool {
 	var buf [32]NodeID
-	stops := collectTabStops(t, t.rootNode(), buf[:0])
+	stops := collectAllTabStops(t, t.rootNode(), buf[:0])
 	if len(stops) == 0 {
 		return false
 	}

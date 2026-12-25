@@ -935,11 +935,11 @@ func (cx *Cx) NodeBounds(id NodeID) (Rect, bool) {
 		return Rect{}, false
 	}
 	n := cx.tree.arena.resolve(id)
-	if n == nil || n.flags&flagHidden != 0 {
+	if n == nil || n.flags&flagHidden != 0 || nodeInInactiveOverlay(n) {
 		return Rect{}, false
 	}
 	geom := eventGeometryNode(n)
-	if geom == nil || geom.flags&flagHidden != 0 {
+	if geom == nil || geom.flags&flagHidden != 0 || nodeInInactiveOverlay(geom) {
 		return Rect{}, false
 	}
 	return geom.bounds, true

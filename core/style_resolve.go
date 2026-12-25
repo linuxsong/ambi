@@ -40,12 +40,16 @@ func baseInheritedStyleCtx(th *Theme, dir LayoutDirection) inheritedStyleCtx {
 }
 
 func (p *framePipeline) runStylePhase(root *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool) {
-	if err := p.runStylePhaseScoped(root, nil, baseTheme, baseDir, forceAll); err != nil {
+	p.runStylePhaseTx(root, baseTheme, baseDir, forceAll, nil)
+}
+
+func (p *framePipeline) runStylePhaseTx(root *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, tx *presentRestartState) {
+	if err := p.runStylePhaseScoped(root, nil, baseTheme, baseDir, forceAll, seedMainOnly, tx); err != nil {
 		panic(err)
 	}
 }
 
-func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool) error {
+func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, seedMode boundarySeedMode, tx *presentRestartState) error {
 	p.checkWritablePhase("runStylePhase")
 	if root == nil || (!forceAll && root.dirty&(dirtyStyle|subDirtyStyle) == 0 && root.inhDirtyMask() == 0) {
 		return nil
@@ -66,7 +70,7 @@ func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme 
 				return p.collectFailedAncestors(bn.parentPtr, stopAt, routedErr)
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundarySingle(bn, routedErr, baseTheme, baseDir); fbErr != nil {
+			if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, seedMode, nil, tx); fbErr != nil {
 				curNode = bn.parentPtr
 				curErr = fbErr
 				continue
@@ -144,6 +148,10 @@ func callPaintSubNeedsRun(nodeID NodeID, sub *nodeSubscriber, app *App) bool {
 func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyleCtx, inhMask inheritedDirtyMask, forceAll bool) {
 	p.checkWritablePhase("resolveStyleNode")
 	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	if n.isOverlayHost() {
+		p.resolveOverlayHostStyle(n, parentCtx, inhMask, forceAll)
 		return
 	}
 	effMask := inhMask | n.inhDirtyMask()

@@ -549,6 +549,8 @@ func needsPreFrameCold(src *RenderNode) bool {
 		c.comp != nil ||
 		src.kind == kindFunc ||
 		c.boundary != nil ||
+		c.overlay != nil ||
+		src.kind == kindOverlay ||
 		c.eachMap != nil
 }
 
@@ -569,6 +571,12 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		return refTree
 	}
 	idMap := make(map[NodeID]NodeID)
+	type gkPair struct {
+		overlayID NodeID
+		key       GlobalKey
+		dstID     NodeID
+	}
+	var gkPairs []gkPair
 	var eachPairs []struct {
 		src *RenderNode
 		dst *RenderNode
@@ -581,11 +589,21 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		dst := refTree.arena.alloc()
 		dst.parentPtr = parent
 		dst.kind = src.kind
+		if src.kind == kindOverlay {
+			refTree.overlayHostCount++
+		}
 		dst.prevBounds = src.prevBounds
 		dst.flags = src.flags & (flagMounted | oraclePreservedFlags)
 		idMap[src.id] = dst.id
 		if needsPreFrameCold(src) {
 			clonePreFrameCold(refTree, src, dst)
+			if src.cold != nil && src.cold.globalKey.Valid() {
+				gkPairs = append(gkPairs, gkPair{
+					overlayID: nodeDomainOverlayID(src),
+					key:       src.cold.globalKey,
+					dstID:     dst.id,
+				})
+			}
 			if src.cold != nil && src.cold.eachMap != nil {
 				eachPairs = append(eachPairs, struct {
 					src *RenderNode
@@ -608,6 +626,22 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		return refTree
 	}
 	refTree.root = refRoot.id
+	refTree.verifyMainToRef = idMap
+	for _, gp := range gkPairs {
+		var dstOvID NodeID
+		if gp.overlayID != 0 {
+			dstOvID = idMap[gp.overlayID]
+		}
+		refTree.globalKeys[scopedGlobalKey{overlayID: dstOvID, key: gp.key}] = gp.dstID
+	}
+	if len(mainTree.overlays) > 0 {
+		refTree.overlays = make([]NodeID, 0, len(mainTree.overlays))
+		for _, mid := range mainTree.overlays {
+			if rid, ok := idMap[mid]; ok {
+				refTree.overlays = append(refTree.overlays, rid)
+			}
+		}
+	}
 	if len(mainTree.refs) > 0 {
 		refTree.refs = make(map[*Ref]NodeID, len(mainTree.refs))
 		for r, mid := range mainTree.refs {
@@ -632,9 +666,6 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 		dc.key = sc.key
 		dc.hasKey = sc.hasKey
 		dc.globalKey = sc.globalKey
-		if sc.globalKey.Valid() {
-			refTree.globalKeys[sc.globalKey] = dst.id
-		}
 		dc.inEachRow = sc.inEachRow
 		dc.eachRowKey = sc.eachRowKey
 		dc.eachRowScopePos = sc.eachRowScopePos
@@ -669,8 +700,24 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				state:  computedDirty,
 			}
 		}
+		if sc.overlay != nil {
+			dc.overlay = &overlayCold{
+				state:                 sc.overlay.state,
+				ovDirty:               sc.overlay.ovDirty,
+				spec:                  sc.overlay.spec,
+				placed:                sc.overlay.placed,
+				flippedHorizontal:     sc.overlay.flippedHorizontal,
+				flippedVertical:       sc.overlay.flippedVertical,
+				pendingParentMigrated: sc.overlay.pendingParentMigrated,
+			}
+			dc.buildSub = &nodeSubscriber{
+				tree:   refTree,
+				nodeID: dst.id,
+				state:  computedDirty,
+			}
+		}
 	}
-	if src.kind == kindFunc && dc.buildSub == nil {
+	if (src.kind == kindFunc || src.kind == kindOverlay) && dc.buildSub == nil {
 		dc.buildSub = &nodeSubscriber{
 			tree:   refTree,
 			nodeID: dst.id,
@@ -732,30 +779,37 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 				panic(r)
 			}
 		}()
+		normalReturn := false
+		defer func() {
+			if !normalReturn {
+				refTree.pruneDeadRefs()
+			}
+		}()
 		refBaseCx := refTree.baseCx()
 		refBaseCx.now = p.now
-		st := refTree.runRootPhase1WithOracle(rootEl, refBaseCx, true, refPipe.enqueueBoundaryError, refPipe.oracle)
+		st := refTree.runRootPhase1WithOracle(rootEl, refBaseCx, true, refPipe.enqueueBoundaryError, refPipe.oracle, false)
 		if len(st.pendingUnmount) > 0 {
 			refPipe.stageUnmountNodes(st.pendingUnmount)
 			st.pendingUnmount = st.pendingUnmount[:0]
 		}
-		refRoot := refTree.rootNode()
-		if refRoot != nil {
-			refPipe.runStylePhase(refRoot, refBaseCx.theme, refBaseCx.layoutDir, true)
-			refPipe.runLayoutPhase(refRoot, width, height, scale, true)
-			refPipe.runSummaryPhase(refRoot, refBaseCx.theme, Rect{Width: width, Height: height}, true)
-			if skipPaint {
-				refPipe.render.visualStale = true
-			} else {
-				refPipe.runPaintPhase(refRoot, refBaseCx.theme, width, height, scale)
-			}
-		} else if skipPaint {
-			refTree.nodeErrors = refTree.nodeErrors[:0]
-			refPipe.render.visualStale = true
-			refPipe.lastWidth, refPipe.lastHeight, refPipe.lastScale = width, height, scale
-		} else {
-			refPipe.clearEmptyFrame(app.Theme(), width, height, scale)
+		presentSt := presentRestartState{
+			forceStyleAndLayout: true,
+			forceSummary:        true,
+			forceOverlays:       true,
+			phase1Ran:           true,
+			phase1Refs:          st.seenRefs,
+			phase1RefsPending:   true,
+			skipPaint:           skipPaint,
+			width:               width,
+			height:              height,
+			scale:               scale,
+			baseTheme:           refBaseCx.theme,
+			baseDir:             refBaseCx.layoutDir,
+			trackOracle:         true,
 		}
+		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
+		refRoot := refPipe.runPresentStagesWithRestart(&presentSt)
+		normalReturn = true
 		if refTree.ids.dirty {
 			refTree.ids.rebuild(refRoot, refTree.allowDuplicateIDs)
 		}
@@ -863,9 +917,15 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	for _, path := range mv.order {
 		me := mv.entries[path]
 		re := rv.entries[path]
-		if err := compareNodePairWithMode(path, mainTree, refTree, me, re, mainToRef, lastMainIDByRef, vrc, skipPaint); err != nil {
+		if err := compareNodePairWithMode(path, mainTree, refTree, me, re, mainToRef, lastMainIDByRef, mv.pathByLayoutID, rv.pathByLayoutID, vrc, skipPaint); err != nil {
 			return err
 		}
+	}
+	if mainTree.overlayHostCount != refTree.overlayHostCount {
+		return mismatchf("overlayHostCount mismatch: main=%d ref=%d", mainTree.overlayHostCount, refTree.overlayHostCount)
+	}
+	if err := compareOverlayLists(mainTree.overlays, refTree.overlays, mainToRef); err != nil {
+		return err
 	}
 	for ref, wantID := range lastMainIDByRef {
 		if ref.NodeID() != wantID || ref.ownerTree != mainTree {
@@ -879,6 +939,9 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 		return err
 	}
 	if err := compareNodeErrors(mainTree.nodeErrors, refTree.nodeErrors, mv.pathByLayoutID, rv.pathByLayoutID); err != nil {
+		return err
+	}
+	if err := compareTabAndHitProjections(mainTree, refTree, mainToRef); err != nil {
 		return err
 	}
 	if err := compareIDIndex(mainTree, refTree, mv, rv, mainToRef); err != nil {
@@ -899,6 +962,7 @@ func compareNodePairWithMode(
 	me, re oracleNodeEntry,
 	mainToRef map[NodeID]NodeID,
 	lastMainIDByRef map[*Ref]NodeID,
+	mainLayoutPaths, refLayoutPaths map[layout.NodeID]string,
 	vrc *verifyReadContext,
 	skipPaint bool,
 ) error {
@@ -924,7 +988,111 @@ func compareNodePairWithMode(
 	if err := compareNodeInteract(path, mn, rn); err != nil {
 		return err
 	}
+	if err := compareNodeOverlay(path, mn, rn, mainToRef, mainLayoutPaths, refLayoutPaths, skipPaint); err != nil {
+		return err
+	}
 	return compareNodeBoundary(path, mn, rn)
+}
+
+func compareOverlayLists(mainOvs, refOvs []NodeID, mainToRef map[NodeID]NodeID) error {
+	if len(mainOvs) != len(refOvs) {
+		return mismatchf("overlays len main=%d ref=%d", len(mainOvs), len(refOvs))
+	}
+	for i := range mainOvs {
+		mapped, ok := mainToRef[mainOvs[i]]
+		if !ok || mapped != refOvs[i] {
+			return mismatchf("overlays[%d] mismatch: main=%d mapped=%d ok=%v ref=%d", i, mainOvs[i], mapped, ok, refOvs[i])
+		}
+	}
+	return nil
+}
+
+func compareNodeOverlay(
+	path string,
+	mn, rn *RenderNode,
+	mainToRef map[NodeID]NodeID,
+	mainLayoutPaths, refLayoutPaths map[layout.NodeID]string,
+	skipPaint bool,
+) error {
+	mo, ro := mn.overlayCold(), rn.overlayCold()
+	if (mo == nil) != (ro == nil) {
+		return mismatchf("%s overlayCold presence main=%v ref=%v", path, mo != nil, ro != nil)
+	}
+	if mo == nil {
+		return nil
+	}
+	mDirty, rDirty := mo.ovDirty, ro.ovDirty
+	if skipPaint {
+		mDirty &^= ovDirtyPaint
+		rDirty &^= ovDirtyPaint
+	}
+	if mo.state != ro.state || mDirty != rDirty || mo.pendingInhMask != ro.pendingInhMask ||
+		mo.placed != ro.placed || mo.flippedHorizontal != ro.flippedHorizontal ||
+		mo.flippedVertical != ro.flippedVertical || mo.pendingParentMigrated != ro.pendingParentMigrated {
+		return mismatchf("%s overlayCold state mismatch: main=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v) ref=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v)",
+			path, mo.state, mDirty, mo.pendingInhMask, mo.placed, mo.flippedHorizontal, mo.flippedVertical, mo.pendingParentMigrated,
+			ro.state, rDirty, ro.pendingInhMask, ro.placed, ro.flippedHorizontal, ro.flippedVertical, ro.pendingParentMigrated)
+	}
+	if !overlaySpecEqual(mo.spec, ro.spec) {
+		return mismatchf("%s overlayCold spec mismatch", path)
+	}
+	if mo.hasInheritedCtx != ro.hasInheritedCtx {
+		return mismatchf("%s overlayCold hasInheritedCtx main=%v ref=%v", path, mo.hasInheritedCtx, ro.hasInheritedCtx)
+	}
+	if mo.hasInheritedCtx && diffInheritedStyleCtx(mo.inheritedCtx, ro.inheritedCtx, true) != 0 {
+		return mismatchf("%s overlayCold inheritedCtx mismatch", path)
+	}
+	if mo.lastMatchSig.enabled != ro.lastMatchSig.enabled ||
+		!float32Equal(mo.lastMatchSig.triggerWidth, ro.lastMatchSig.triggerWidth) ||
+		!float32Equal(mo.lastMatchSig.viewWidth, ro.lastMatchSig.viewWidth) ||
+		mo.lastMatchSig.rawMinWidth != ro.lastMatchSig.rawMinWidth {
+		return mismatchf("%s overlayCold lastMatchSig mismatch: main=%+v ref=%+v", path, mo.lastMatchSig, ro.lastMatchSig)
+	}
+	var mappedVis NodeID
+	if mo.lastMatchSig.visualRootID != 0 {
+		mappedVis = mainToRef[mo.lastMatchSig.visualRootID]
+	}
+	if mappedVis != ro.lastMatchSig.visualRootID {
+		return mismatchf("%s overlayCold lastMatchSig.visualRootID main=%d mapped=%d ref=%d", path, mo.lastMatchSig.visualRootID, mappedVis, ro.lastMatchSig.visualRootID)
+	}
+	if (mo.layoutErr == nil) != (ro.layoutErr == nil) {
+		return mismatchf("%s overlayCold layoutErr presence main=%v ref=%v", path, mo.layoutErr, ro.layoutErr)
+	}
+	if mo.layoutErr != nil {
+		ms := normalizeLayoutNodeError(mo.layoutErr.Error(), mainLayoutPaths)
+		rs := normalizeLayoutNodeError(ro.layoutErr.Error(), refLayoutPaths)
+		if ms != rs {
+			return mismatchf("%s overlayCold layoutErr main=%q ref=%q", path, ms, rs)
+		}
+	}
+	return nil
+}
+
+func compareTabAndHitProjections(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) error {
+	mainStops := collectAllTabStops(mainTree, mainTree.rootNode(), nil)
+	refStops := collectAllTabStops(refTree, refTree.rootNode(), nil)
+	if len(mainStops) != len(refStops) {
+		return mismatchf("tabStops len main=%d ref=%d", len(mainStops), len(refStops))
+	}
+	for i := range mainStops {
+		if mainToRef[mainStops[i]] != refStops[i] {
+			return mismatchf("tabStops[%d] main=%d mapped=%d ref=%d", i, mainStops[i], mainToRef[mainStops[i]], refStops[i])
+		}
+	}
+	for _, ovID := range mainTree.overlays {
+		ov := mainTree.arena.resolve(ovID).overlayCold()
+		if ov == nil || ov.state != overlayActive {
+			continue
+		}
+		for _, pt := range []Point{ov.placed.PanelRect.Center(), ov.placed.TriggerRect.Center()} {
+			mh := hitTestTree(mainTree, pt)
+			rh := hitTestTree(refTree, pt)
+			if (mh == nil) != (rh == nil) || (mh != nil && mainToRef[mh.id] != rh.id) {
+				return mismatchf("hitTestTree(%+v) mismatch", pt)
+			}
+		}
+	}
+	return nil
 }
 
 func compareNodeInteract(path string, mn, rn *RenderNode) error {
@@ -1513,15 +1681,24 @@ func compareTreeRefs(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) 
 	return nil
 }
 
-func compareGlobalKeys(mainGKs, refGKs map[GlobalKey]NodeID, mainToRef map[NodeID]NodeID) error {
+func compareGlobalKeys(mainGKs, refGKs map[scopedGlobalKey]NodeID, mainToRef map[NodeID]NodeID) error {
 	if len(mainGKs) != len(refGKs) {
 		return mismatchf("globalKeys len main=%d ref=%d", len(mainGKs), len(refGKs))
 	}
-	for gk, mid := range mainGKs {
+	for sgk, mid := range mainGKs {
+		var refOvID NodeID
+		if sgk.overlayID != 0 {
+			var ok bool
+			refOvID, ok = mainToRef[sgk.overlayID]
+			if !ok {
+				return mismatchf("globalKeys overlay %d missing in mainToRef", sgk.overlayID)
+			}
+		}
+		refSGK := scopedGlobalKey{overlayID: refOvID, key: sgk.key}
 		mapped, okM := mainToRef[mid]
-		rid, okR := refGKs[gk]
+		rid, okR := refGKs[refSGK]
 		if !okM || !okR || mapped != rid {
-			return mismatchf("globalKeys[%v] mismatch: main=%d mapped=%d okM=%v ref=%d okR=%v", gk, mid, mapped, okM, rid, okR)
+			return mismatchf("globalKeys[%+v] mismatch: main=%d mapped=%d okM=%v ref=%d okR=%v", sgk, mid, mapped, okM, rid, okR)
 		}
 	}
 	return nil

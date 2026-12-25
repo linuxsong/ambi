@@ -173,6 +173,9 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 
 func firstVisualChild(n *RenderNode) *RenderNode {
 	for cur := n; cur != nil; {
+		if cur.isOverlayHost() {
+			return nil
+		}
 		if !cur.isTransparentHost() {
 			return cur
 		}
@@ -184,16 +187,21 @@ func firstVisualChild(n *RenderNode) *RenderNode {
 	return nil
 }
 
-func (w *Window) effectiveThemeForNode(n *RenderNode) *Theme {
+func nodeEffectiveTheme(n *RenderNode, fallback *Theme) *Theme {
 	for cur := n; cur != nil; cur = cur.parentPtr {
 		if ov := cur.themeOverride(); ov != nil {
 			return ov
 		}
 	}
+	return fallback
+}
+
+func (w *Window) effectiveThemeForNode(n *RenderNode) *Theme {
+	fallback := LightTheme()
 	if w != nil && w.app != nil {
-		return w.app.Theme()
+		fallback = w.app.Theme()
 	}
-	return LightTheme()
+	return nodeEffectiveTheme(n, fallback)
 }
 
 func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Theme) corebridge.InspectStyle {
@@ -258,6 +266,9 @@ func buildInspectText(tc *textCold) *corebridge.InspectText {
 func effectiveNodeOpacity(n *RenderNode) float32 {
 	op := float32(1)
 	for cur := n; cur != nil; cur = cur.parentPtr {
+		if cur.isOverlayHost() {
+			break
+		}
 		if cur.isTransparentHost() {
 			continue
 		}
@@ -369,13 +380,14 @@ func updatePositiveDim(dst *float32, next float32) bool {
 }
 
 type headlessCore struct {
-	app                 *App
-	ownsApp             bool
-	win                 *Window
-	closed              bool
-	closedSnapshotReady bool
-	closedErrors        []error
-	closingDupErrors    []error
+	app                  *App
+	ownsApp              bool
+	win                  *Window
+	closed               bool
+	closedSnapshotReady  bool
+	closedErrors         []error
+	closingDupErrors     []error
+	closingOverlayErrors []error
 }
 
 func (hc *headlessCore) isClosed() bool {
@@ -510,6 +522,7 @@ func (hc *headlessCore) Close() {
 		hc.closedErrors = hc.collectLiveErrors(hc.closingDupErrors)
 		hc.closedSnapshotReady = true
 		hc.closingDupErrors = nil
+		hc.closingOverlayErrors = nil
 		win.errLedger.reset()
 		win.focus = focusState{}
 		if win.fonts != nil {
@@ -543,6 +556,7 @@ func (hc *headlessCore) Close() {
 		tree.ids.rebuild(tree.rootNode(), tree.allowDuplicateIDs)
 	}
 	hc.closingDupErrors = slices.Clone(tree.ids.duplicateErrors)
+	hc.closingOverlayErrors = collectOverlayLayoutErrors(tree)
 	unmountSlots := pipe.lifecycle.unmountSlots
 	discardSlots := pipe.lifecycle.discardSlots
 	collectNode := func(n *RenderNode) {
@@ -567,6 +581,7 @@ func (hc *headlessCore) Close() {
 	}
 
 	tree.commitRefs(nil)
+	tree.clearOverlays()
 	tree.arena.drainPendingFree(nil)
 	tree.rootSub.clearDeps()
 	tree.root = 0
@@ -640,12 +655,30 @@ func (hc *headlessCore) Resize(width, height, scale float32) {
 	hc.Frame()
 }
 
+func collectOverlayLayoutErrors(tree *treeStore) []error {
+	if tree == nil || len(tree.overlays) == 0 {
+		return nil
+	}
+	var out []error
+	for _, id := range tree.overlays {
+		ov := tree.arena.resolve(id).overlayCold()
+		if ov != nil && ov.layoutErr != nil {
+			out = append(out, ov.layoutErr)
+		}
+	}
+	return out
+}
+
 func (hc *headlessCore) collectLiveErrors(dupErrors []error) []error {
 	pipe := hc.pipeline()
 	if pipe == nil {
 		return nil
 	}
 	tree := pipe.tree
+	ovErrs := hc.closingOverlayErrors
+	if !hc.closed {
+		ovErrs = collectOverlayLayoutErrors(tree)
+	}
 	var qDiag []error
 	var winEntries []error
 	var dropped int
@@ -659,7 +692,7 @@ func (hc *headlessCore) collectLiveErrors(dupErrors []error) []error {
 		appEntries = hc.app.errLedger.entries
 		dropped += hc.app.errLedger.dropped
 	}
-	n := len(tree.nodeErrors) + len(dupErrors) + len(qDiag) + len(appEntries) + len(winEntries)
+	n := len(tree.nodeErrors) + len(ovErrs) + len(dupErrors) + len(qDiag) + len(appEntries) + len(winEntries)
 	if pipe.lastVerifyErr != nil {
 		n++
 	}
@@ -671,6 +704,7 @@ func (hc *headlessCore) collectLiveErrors(dupErrors []error) []error {
 	}
 	out := make([]error, 0, n)
 	out = append(out, tree.nodeErrors...)
+	out = append(out, ovErrs...)
 	out = append(out, dupErrors...)
 	out = append(out, qDiag...)
 	if pipe.lastVerifyErr != nil {
@@ -880,7 +914,7 @@ func (hc *headlessCore) FocusOrder() []uint64 {
 	}
 	t := hc.win.pipeline.tree
 	var buf [32]NodeID
-	stops := collectTabStops(t, t.rootNode(), buf[:0])
+	stops := collectAllTabStops(t, t.rootNode(), buf[:0])
 	if len(stops) == 0 {
 		return nil
 	}

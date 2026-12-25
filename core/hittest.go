@@ -22,15 +22,33 @@ func (w *Window) hitTest(pt Point) (NodeID, bool) {
 	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil || !isFinite(pt.X) || !isFinite(pt.Y) {
 		return 0, false
 	}
-	n := hitTestNode(w.pipeline.tree.rootNode(), pt)
+	n := hitTestTree(w.pipeline.tree, pt)
 	if n == nil {
 		return 0, false
 	}
 	return n.id, true
 }
 
+func hitTestTree(t *treeStore, pt Point) *RenderNode {
+	if t == nil {
+		return nil
+	}
+	for _, id := range slices.Backward(t.overlays) {
+		ovNode := t.arena.resolve(id)
+		if ovNode == nil || ovNode.flags&(flagDead|flagHidden) != 0 || nodeBlockedByOverlay(ovNode) {
+			continue
+		}
+		for _, ch := range slices.Backward(ovNode.children) {
+			if hit := hitTestNode(ch, pt); hit != nil {
+				return hit
+			}
+		}
+	}
+	return hitTestNode(t.rootNode(), pt)
+}
+
 func hitTestNode(n *RenderNode, pt Point) *RenderNode {
-	if n == nil || n.flags&(flagDead|flagHidden) != 0 {
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() {
 		return nil
 	}
 	// Prune using both subtree hitExtent and inherited parent clipRect so

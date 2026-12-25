@@ -174,6 +174,9 @@ func visualParent(n *RenderNode) *RenderNode {
 		return nil
 	}
 	for p := n.parentPtr; p != nil; p = p.parentPtr {
+		if p.isOverlayHost() {
+			return nil
+		}
 		if !p.isTransparentHost() {
 			return p
 		}

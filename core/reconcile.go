@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -50,6 +51,9 @@ func (st *phase1State) claimNode(n *RenderNode) {
 func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	n := st.tree.arena.alloc()
 	n.kind = kind
+	if kind == kindOverlay {
+		st.tree.overlayHostCount++
+	}
 	st.claimNode(n)
 	return n
 }
@@ -195,10 +199,10 @@ func childCxForNode(parentCx *Cx, n *RenderNode) *Cx {
 //  3. oldRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0: walk dirty subtrees.
 //  4. Otherwise: mark oldRoot active without re-running Build.
 func (t *treeStore) runRootPhase1(rootEl Element, baseCx *Cx, forceRun bool, onBoundaryError func(func(error), error)) *phase1State {
-	return t.runRootPhase1WithOracle(rootEl, baseCx, forceRun, onBoundaryError, nil)
+	return t.runRootPhase1WithOracle(rootEl, baseCx, forceRun, onBoundaryError, nil, true)
 }
 
-func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun bool, onBoundaryError func(func(error), error), oracle *frameOracleRun) *phase1State {
+func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun bool, onBoundaryError func(func(error), error), oracle *frameOracleRun, commitRefsNow bool) *phase1State {
 	if t == nil {
 		return nil
 	}
@@ -235,8 +239,35 @@ func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun
 		runBody()
 	}
 	t.finalizeDetached(st)
-	t.commitRefs(st.seenRefs)
+	if commitRefsNow {
+		t.commitPhase1Refs(st)
+	}
 	return st
+}
+
+func (t *treeStore) commitPhase1Refs(st *phase1State) {
+	if len(t.overlays) == 0 {
+		t.commitRefs(st.seenRefs)
+		return
+	}
+	merged := make(map[*Ref]NodeID, len(st.seenRefs)+len(t.refs))
+	maps.Copy(merged, st.seenRefs)
+	for r, id := range t.refs {
+		if _, already := merged[r]; already {
+			continue
+		}
+		n := t.arena.resolve(id)
+		if n == nil {
+			continue
+		}
+		// Use outermost overlay host membership in st.activeNodes (flagDead is not set yet).
+		if outer := outermostOverlay(n); outer != nil {
+			if _, active := st.activeNodes[outer.id]; active {
+				merged[r] = id
+			}
+		}
+	}
+	t.commitRefs(merged)
 }
 
 // runRoot executes Phase 1 reconciliation, lifecycle commits, and ID indexing
@@ -284,6 +315,7 @@ func (t *treeStore) runRootRebuild(st *phase1State, baseCx *Cx, oldRoot *RenderN
 		t.root = newRoot.id
 	} else {
 		t.root = 0
+		t.clearOverlays()
 	}
 	t.rootSub.commitRecord()
 	committed = true
@@ -323,8 +355,11 @@ func (t *treeStore) finalizeDetached(st *phase1State) {
 			clear(u.children)
 			u.children = u.children[:0]
 		}
-		if u.cold != nil && u.cold.globalKey.Valid() && t.globalKeys[u.cold.globalKey] == u.id {
-			delete(t.globalKeys, u.cold.globalKey)
+		if u.cold != nil && u.cold.globalKey.Valid() {
+			sgk := scopedGlobalKey{overlayID: nodeDomainOverlayID(u), key: u.cold.globalKey}
+			if t.globalKeys[sgk] == u.id {
+				delete(t.globalKeys, sgk)
+			}
 		}
 		st.pendingUnmount = append(st.pendingUnmount, u)
 	}
@@ -339,6 +374,9 @@ func (t *treeStore) markExistingActive(st *phase1State, n *RenderNode, nodePath 
 		return
 	}
 	st.claimExistingNode(n)
+	if n.isOverlayHost() {
+		return
+	}
 	if n.kind == kindErrorBoundary {
 		t.callInBoundary(st, n, nil, nodePath, func() {
 			t.markExistingChildrenActive(st, n, nodePath)
@@ -373,6 +411,9 @@ func (t *treeStore) reconcileExistingNode(st *phase1State, n *RenderNode, parent
 		return
 	}
 	st.claimExistingNode(n)
+	if n.isOverlayHost() {
+		return
+	}
 	childCx := childCxForNode(parentCx, n)
 	if b := n.boundaryCold(); b != nil {
 		t.reconcileExistingBoundary(st, n, b, childCx, nodePath)
@@ -804,6 +845,11 @@ func (t *treeStore) reconcileConcreteNode(st *phase1State, el Element, rc reconc
 			rc.nodePath = computeChildCanonicalPath(rc, kindErrorBoundary)
 		}
 		return t.reconcileErrorBoundary(st, v, rc)
+	case *overlayElement:
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindOverlay)
+		}
+		return t.reconcileOverlay(st, v, rc)
 	case mountedElement:
 		k, hasKey, gk, id, scopeID := v.mountedMeta()
 		rc.meta = mergeElemMeta(rc.meta, k, hasKey, gk, id, scopeID)
@@ -840,7 +886,8 @@ func (t *treeStore) matchCandidate(
 		if _, dup := st.seenGlobalKeys[rc.meta.globalKey]; dup {
 			panic(errDuplicateGlobalKey)
 		}
-		if id, ok := t.globalKeys[rc.meta.globalKey]; ok {
+		sgk := scopedGlobalKey{overlayID: enclosingOverlayID(rc.parent), key: rc.meta.globalKey}
+		if id, ok := t.globalKeys[sgk]; ok {
 			if cand := t.arena.resolve(id); cand != nil && nodeMatchesSpec(cand, kind, compType, propsType) {
 				markCandidateUsed(rc, cand)
 				return cand, cand.parentPtr != rc.parent
@@ -1021,19 +1068,27 @@ func (t *treeStore) applyNodeCommon(
 	st.checkRefAvailable(ref, n.id)
 
 	oldGK := n.globalKey()
-	if oldGK.Valid() && oldGK != rc.meta.globalKey && t.globalKeys[oldGK] == n.id {
-		delete(t.globalKeys, oldGK)
+	domID := enclosingOverlayID(rc.parent)
+	if oldGK.Valid() && oldGK != rc.meta.globalKey {
+		oldSGK := scopedGlobalKey{overlayID: domID, key: oldGK}
+		if t.globalKeys[oldSGK] == n.id {
+			delete(t.globalKeys, oldSGK)
+		}
 	}
 	if rc.meta.globalKey.Valid() {
 		st.seenGlobalKeys[rc.meta.globalKey] = n.id
-		t.globalKeys[rc.meta.globalKey] = n.id
+		t.globalKeys[scopedGlobalKey{overlayID: domID, key: rc.meta.globalKey}] = n.id
 	}
 	st.claimNode(n)
 	n.parentPtr = rc.parent
 
 	if migrated {
 		n.addInhDirtyMask(inhAll)
-		t.markDirty(n, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		flags := dirtyStyle | dirtyLayout | dirtyPaint | dirtySemantics | dirtySummary
+		if n.dirty&subDirtyOverlay != 0 {
+			flags |= subDirtyOverlay
+		}
+		t.markDirty(n, flags)
 	}
 	wasPrivate := n.flags&flagOwnPrivate != 0
 	if wasPrivate != ownPrivate {

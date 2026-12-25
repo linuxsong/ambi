@@ -3,6 +3,10 @@ package core
 import "github.com/linuxsong/ambi/internal/layout"
 
 func (p *framePipeline) runLayoutPhase(root *RenderNode, width, height, scale float32, forceAll bool) {
+	p.runLayoutPhaseTx(root, width, height, scale, forceAll, nil)
+}
+
+func (p *framePipeline) runLayoutPhaseTx(root *RenderNode, width, height, scale float32, forceAll bool, tx *presentRestartState) {
 	p.checkWritablePhase("runLayoutPhase")
 	if root == nil || p.tree == nil || p.tree.layout == nil {
 		return
@@ -37,12 +41,12 @@ func (p *framePipeline) runLayoutPhase(root *RenderNode, width, height, scale fl
 				panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundarySingle(bn, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir()); fbErr != nil {
+			if fbErr := p.recoverBoundaryTx(bn, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMainOnly, nil, tx); fbErr != nil {
 				curNode = bn.parentPtr
 				curErr = fbErr
 				continue
 			}
-			if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), nil, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false); styleErr != nil {
+			if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), nil, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, seedMainOnly, tx); styleErr != nil {
 				panic(styleErr)
 			}
 			root = p.tree.rootNode()
@@ -102,7 +106,7 @@ func (p *framePipeline) computeSubtreeLayoutSafe(fbLID layout.NodeID, targetRect
 	return nil, nil
 }
 
-func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect Rect, scale float32) (fbLID layout.NodeID, err error) {
+func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect Rect, scale float32, seedMode boundarySeedMode, tx *presentRestartState) (fbLID layout.NodeID, didReset bool, err error) {
 	prevScale := p.layoutScale
 	p.layoutScale = normalizeScale(scale)
 	defer func() {
@@ -111,34 +115,40 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 	for {
 		fbLID = p.syncLayoutTree(bn)
 		if fbLID == invalidLayoutID || targetRect.Width <= 0 || targetRect.Height <= 0 {
-			return fbLID, nil
+			return fbLID, didReset, nil
 		}
 		pep, compErr := p.computeSubtreeLayoutSafe(fbLID, targetRect, scale)
 		if pep == nil && compErr == nil {
-			return fbLID, nil
+			return fbLID, didReset, nil
+		}
+		if pep == nil {
+			return invalidLayoutID, didReset, wrapBoundaryDoubleError(bn.boundaryCold().err, compErr)
 		}
 		p.resetLayoutTreeForRecovery()
-		if pep == nil {
-			return invalidLayoutID, wrapBoundaryDoubleError(bn.boundaryCold().err, compErr)
-		}
+		p.layoutResetInPaint = true
+		didReset = true
 		curNode := p.tree.arena.resolve(pep.nodeID)
 		curErr := pep.err
 		for {
 			innerBN, routedErr := p.findEnclosingBoundary(curNode, bn, curErr)
 			if innerBN == nil {
-				return invalidLayoutID, routedErr
+				return invalidLayoutID, didReset, routedErr
 			}
 			if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
-				return invalidLayoutID, p.collectFailedAncestors(innerBN.parentPtr, bn, routedErr)
+				return invalidLayoutID, didReset, p.collectFailedAncestors(innerBN.parentPtr, bn, routedErr)
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundarySingle(innerBN, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir()); fbErr != nil {
+			if fbErr := p.recoverBoundaryTx(innerBN, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMode, nil, tx); fbErr != nil {
 				curNode = innerBN.parentPtr
 				curErr = fbErr
 				continue
 			}
-			if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), bn, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false); styleErr != nil {
-				return invalidLayoutID, styleErr
+			if ov := enclosingOverlay(bn); ov != nil {
+				if styleErr := p.runOverlayStylePhaseScoped(ov, bn, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, tx, false); styleErr != nil {
+					return invalidLayoutID, didReset, styleErr
+				}
+			} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), bn, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, seedMode, tx); styleErr != nil {
+				return invalidLayoutID, didReset, styleErr
 			}
 			break
 		}
@@ -162,6 +172,10 @@ func resetLayoutIDs(n *RenderNode) {
 		return
 	}
 	n.layoutID = invalidLayoutID
+	if ov := n.overlayCold(); ov != nil {
+		ov.ovDirty |= ovDirtyLayout
+		ov.lastMatchSig = overlayMatchSig{}
+	}
 	for _, ch := range n.children {
 		resetLayoutIDs(ch)
 	}
@@ -180,7 +194,7 @@ func (p *framePipeline) syncVisualParentChildren(vp *RenderNode) {
 }
 
 func (p *framePipeline) appendExistingVisualChildIDs(n *RenderNode) {
-	if n == nil || n.flags&flagDead != 0 {
+	if n.skipMainLayer() {
 		return
 	}
 	if n.isTransparentHost() {
@@ -195,12 +209,16 @@ func (p *framePipeline) appendExistingVisualChildIDs(n *RenderNode) {
 }
 
 func (p *framePipeline) syncLayoutTree(n *RenderNode) layout.NodeID {
-	if n == nil || n.flags&flagDead != 0 {
+	return p.syncLayoutTreeWithMatchMin(n, -1)
+}
+
+func (p *framePipeline) syncLayoutTreeWithMatchMin(n *RenderNode, matchMinWidth float32) layout.NodeID {
+	if n.skipMainLayer() {
 		return invalidLayoutID
 	}
 	if n.isTransparentHost() {
 		for _, ch := range n.children {
-			if lid := p.syncLayoutTree(ch); lid != invalidLayoutID {
+			if lid := p.syncLayoutTreeWithMatchMin(ch, matchMinWidth); lid != invalidLayoutID {
 				return lid
 			}
 		}
@@ -208,6 +226,9 @@ func (p *framePipeline) syncLayoutTree(n *RenderNode) layout.NodeID {
 	}
 	rs, _ := n.effectiveResolvedStyle()
 	ls := toLayoutStyle(rs, n.effectiveLayoutDir(), n.flags&flagHidden != 0)
+	if matchMinWidth >= 0 && n.flags&flagHidden == 0 {
+		ls.MinSize.Width = layout.Length(matchMinWidth)
+	}
 	if n.layoutID == invalidLayoutID {
 		if n.kind == kindText {
 			n.layoutID = p.tree.layout.NewLeaf(ls, p.ensureTextLeaf(n))
@@ -230,7 +251,7 @@ func (p *framePipeline) syncLayoutTree(n *RenderNode) layout.NodeID {
 }
 
 func (p *framePipeline) appendSyncedChildIDs(n *RenderNode) {
-	if n == nil || n.flags&flagDead != 0 {
+	if n.skipMainLayer() {
 		return
 	}
 	if n.isTransparentHost() {
@@ -257,7 +278,7 @@ func (p *framePipeline) ensureTextLeaf(n *RenderNode) layout.SizingLeaf {
 }
 
 func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32) {
-	if n == nil || n.flags&flagDead != 0 {
+	if n.skipMainLayer() {
 		return
 	}
 	prevBounds := n.bounds
@@ -266,7 +287,7 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 		for _, ch := range n.children {
 			p.placeNode(ch, parentX, parentY, scale)
 		}
-		if len(n.children) == 1 && n.children[0] != nil {
+		if len(n.children) == 1 && n.children[0] != nil && !n.children[0].isOverlayHost() {
 			n.bounds = n.children[0].bounds
 		} else {
 			n.bounds = Rect{}
@@ -319,7 +340,7 @@ func (p *framePipeline) ensureTextParagraphForBounds(n *RenderNode, scale float3
 }
 
 func clearLayoutDirty(n *RenderNode) {
-	if n == nil || n.flags&flagDead != 0 {
+	if n.skipMainLayer() {
 		return
 	}
 	n.dirty &^= dirtyLayout | subDirtyLayout
@@ -340,7 +361,7 @@ func (p *framePipeline) runSummaryPhase(root *RenderNode, baseTheme *Theme, view
 }
 
 func (p *framePipeline) summarizeNode(n *RenderNode, th *Theme, parentClip Rect, forceAll bool) {
-	if n == nil || n.flags&flagDead != 0 {
+	if n.skipMainLayer() {
 		return
 	}
 	nodeTheme := th
@@ -358,12 +379,7 @@ func (p *framePipeline) summarizeNode(n *RenderNode, th *Theme, parentClip Rect,
 		return
 	}
 	n.clipRect = parentClip
-	childClip := parentClip
-	if n.flags&flagClips != 0 {
-		rs, _ := n.effectiveResolvedStyle()
-		borderW := resolvedBorderWidths(rs, n.effectiveLayoutDir())
-		childClip = parentClip.Intersect(paddingBoxRect(n.bounds, borderW))
-	}
+	childClip := nodeChildClip(n, parentClip)
 
 	for _, ch := range n.children {
 		if ch == nil {
@@ -378,6 +394,15 @@ func (p *framePipeline) summarizeNode(n *RenderNode, th *Theme, parentClip Rect,
 
 	p.aggregateNodeSummary(n, nodeTheme, childClip)
 	n.dirty &^= dirtySummary | subDirtySummary
+}
+
+func nodeChildClip(n *RenderNode, parentClip Rect) Rect {
+	if n != nil && n.flags&flagClips != 0 {
+		rs, _ := n.effectiveResolvedStyle()
+		borderW := resolvedBorderWidths(rs, n.effectiveLayoutDir())
+		return parentClip.Intersect(paddingBoxRect(n.bounds, borderW))
+	}
+	return parentClip
 }
 
 func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, childClip Rect) {
@@ -399,7 +424,7 @@ func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, ch
 	clips := n.flags&flagClips != 0
 	var below subtreeFlags
 	for _, ch := range n.children {
-		if ch == nil || ch.flags&flagDead != 0 || ch.flags&flagHidden != 0 {
+		if ch == nil || ch.flags&flagDead != 0 || ch.flags&flagHidden != 0 || ch.isOverlayHost() {
 			continue
 		}
 		below |= ch.sub
@@ -453,7 +478,7 @@ func paddingBoxRect(bounds Rect, border [4]float32) Rect {
 }
 
 func commitPrevBounds(n *RenderNode) {
-	if n == nil || n.flags&flagDead != 0 {
+	if n.skipMainLayer() {
 		return
 	}
 	n.prevBounds = n.bounds

@@ -47,15 +47,33 @@ func canReceiveFocus(_ *treeStore, n *RenderNode) bool {
 		n.flags&flagDead == 0 &&
 		n.flags&flagFocusable != 0 &&
 		n.flags&flagHidden == 0 &&
-		n.flags&flagDisabled == 0
+		n.flags&flagDisabled == 0 &&
+		!nodeBlockedByOverlay(n)
 }
 
 func isTabStop(t *treeStore, n *RenderNode) bool {
 	return canReceiveFocus(t, n)
 }
 
+func collectAllTabStops(t *treeStore, root *RenderNode, dst []NodeID) []NodeID {
+	dst = collectTabStops(t, root, dst)
+	if t == nil {
+		return dst
+	}
+	for _, id := range t.overlays {
+		ovNode := t.arena.resolve(id)
+		if ovNode == nil || ovNode.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(ovNode) {
+			continue
+		}
+		for _, ch := range ovNode.children {
+			dst = collectTabStops(t, ch, dst)
+		}
+	}
+	return dst
+}
+
 func collectTabStops(t *treeStore, n *RenderNode, dst []NodeID) []NodeID {
-	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 {
+	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || n.isOverlayHost() {
 		return dst
 	}
 	if isTabStop(t, n) {
@@ -71,7 +89,7 @@ func (w *Window) ensurePreFrameFocusSnapshot(tree *treeStore) {
 	if w == nil || tree == nil || w.focus.nodeID == 0 || w.focus.hasPreFrameSnapshot {
 		return
 	}
-	w.focus.prevTabOrder = collectTabStops(tree, tree.rootNode(), w.focus.prevTabOrder[:0])
+	w.focus.prevTabOrder = collectAllTabStops(tree, tree.rootNode(), w.focus.prevTabOrder[:0])
 	w.focus.hasPreFrameSnapshot = true
 }
 
@@ -177,7 +195,7 @@ func (w *Window) settleFocusOnCommit(root *RenderNode) {
 	newID, newVisible, handled := w.resolveFocusIntent(tree, intent, startFocus, startVisible)
 	if !handled && newID == startFocus && startFocus != 0 && !canReceiveFocus(tree, tree.arena.resolve(startFocus)) {
 		var curBuf [32]NodeID
-		curOrder := collectTabStops(tree, root, curBuf[:0])
+		curOrder := collectAllTabStops(tree, root, curBuf[:0])
 		newID = recoverSequentialNeighbor(f.prevTabOrder, curOrder, startFocus)
 		if newID == 0 {
 			newVisible = false

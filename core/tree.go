@@ -323,6 +323,11 @@ func collectIDEntries(n *RenderNode, scope idScope, scopeCounts map[string]map[n
 	if n == nil || n.flags&flagDead != 0 || n.flags&flagHidden != 0 {
 		return
 	}
+	if n.isOverlayHost() {
+		if ov := n.overlayCold(); ov == nil || ov.state != overlayActive {
+			return
+		}
+	}
 	nodeScope := scope
 	if n.cold != nil {
 		nodeScope = advanceNodeIDScope(scope, n.cold)
@@ -404,6 +409,11 @@ func (idx *idIndex) pathOf(id NodeID) string {
 	return idx.pathByID[id]
 }
 
+type scopedGlobalKey struct {
+	overlayID NodeID
+	key       GlobalKey
+}
+
 // treeStore owns the live RenderNode arena, root subscription, GlobalKey table,
 // external ID index, and scope dependency roots for a single tree instance.
 type treeStore struct {
@@ -413,9 +423,12 @@ type treeStore struct {
 	layout             *layout.Tree
 	root               NodeID
 	rootSub            *nodeSubscriber
-	globalKeys         map[GlobalKey]NodeID
+	globalKeys         map[scopedGlobalKey]NodeID
+	overlays           []NodeID
+	overlayHostCount   int
 	refs               map[*Ref]NodeID
 	verifySourceTree   *treeStore
+	verifyMainToRef    map[NodeID]NodeID
 	verifyFocusVisible bool
 	ids                idIndex
 	themeDep           *sourceCore
@@ -436,7 +449,7 @@ func newTreeStore(app *App) *treeStore {
 	}
 	t := &treeStore{
 		app:            app,
-		globalKeys:     make(map[GlobalKey]NodeID),
+		globalKeys:     make(map[scopedGlobalKey]NodeID),
 		ids:            idIndex{dirty: true},
 		themeDep:       &sourceCore{ownerApp: app},
 		layoutDirDep:   &sourceCore{ownerApp: app},
@@ -555,11 +568,137 @@ func (t *treeStore) onLayoutDirectionChanged() {
 	}
 }
 
+func (t *treeStore) clearOverlays() {
+	if t == nil {
+		return
+	}
+	t.overlays = nil
+}
+
+func (t *treeStore) removeOverlayID(id NodeID) {
+	if t == nil || len(t.overlays) == 0 {
+		return
+	}
+	idx := slices.Index(t.overlays, id)
+	if idx < 0 {
+		return
+	}
+	copy(t.overlays[idx:], t.overlays[idx+1:])
+	t.overlays = t.overlays[:len(t.overlays)-1]
+}
+
+func enclosingOverlay(n *RenderNode) *RenderNode {
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if cur.isOverlayHost() {
+			return cur
+		}
+	}
+	return nil
+}
+
+func enclosingOverlayID(n *RenderNode) NodeID {
+	if ov := enclosingOverlay(n); ov != nil {
+		return ov.id
+	}
+	return 0
+}
+
+func outermostOverlay(n *RenderNode) *RenderNode {
+	var top *RenderNode
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if cur.isOverlayHost() {
+			top = cur
+		}
+	}
+	return top
+}
+
+func nodeDomainOverlayID(n *RenderNode) NodeID {
+	if n == nil {
+		return 0
+	}
+	return enclosingOverlayID(n.parentPtr)
+}
+
+func nodeInInactiveOverlay(n *RenderNode) bool {
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if cur.isOverlayHost() {
+			if ov := cur.overlayCold(); ov == nil || ov.state != overlayActive {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func nodeBlockedByOverlay(n *RenderNode) bool {
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if !cur.isOverlayHost() {
+			continue
+		}
+		ov := cur.overlayCold()
+		if ov == nil || ov.state != overlayActive || ov.spec.passThrough {
+			return true
+		}
+	}
+	return false
+}
+
+func isSameLayerDescendantOrSelf(n, ancestor *RenderNode) bool {
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if cur == ancestor {
+			return true
+		}
+		if cur.isOverlayHost() {
+			return false
+		}
+	}
+	return false
+}
+
+func toOverlayDirtyFlags(flags dirtyFlags) overlayDirtyFlags {
+	var out overlayDirtyFlags
+	if flags&dirtyReconcile != 0 {
+		out |= ovDirtyContent
+	}
+	if flags&subDirtyReconcile != 0 {
+		out |= ovDirtySubReconcile
+	}
+	if flags&(dirtyStyle|subDirtyStyle) != 0 {
+		out |= ovDirtyStyle
+	}
+	if flags&(dirtyLayout|subDirtyLayout) != 0 {
+		out |= ovDirtyLayout
+	}
+	if flags&(dirtySummary|subDirtySummary) != 0 {
+		out |= ovDirtySummary
+	}
+	if flags&(dirtyPaint|subDirtyPaint) != 0 {
+		out |= ovDirtyPaint
+	}
+	return out
+}
+
+func toOverlayNonStyleDirtyFlags(flags dirtyFlags) overlayDirtyFlags {
+	return toOverlayDirtyFlags(flags &^ (dirtyStyle | subDirtyStyle))
+}
+
+func (t *treeStore) markOverlaySubDirty(n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	for p := n; p != nil; p = p.parentPtr {
+		if p.dirty&subDirtyOverlay != 0 {
+			return
+		}
+		p.dirty |= subDirtyOverlay
+	}
+}
+
 func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 	if n == nil || flags == 0 || n.flags&flagDead != 0 {
 		return
 	}
-	n.dirty |= flags
 	const logicalDirtyFlags = dirtyReconcile | dirtyLayout | dirtySummary | dirtySemantics
 	if flags&logicalDirtyFlags != 0 {
 		t.fullDirtySeq++
@@ -567,11 +706,39 @@ func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 	if flags&dirtySemantics != 0 {
 		t.ids.dirty = true
 	}
-	bubble := subDirtyBubbleMask(flags)
+	var bubble dirtyFlags
+	if n.isOverlayHost() {
+		stylePart := flags & (dirtyStyle | subDirtyStyle)
+		if stylePart != 0 {
+			n.dirty |= stylePart
+			bubble |= subDirtyStyle
+		}
+		if ovFlags := toOverlayNonStyleDirtyFlags(flags); ovFlags != 0 {
+			if ov := n.overlayCold(); ov != nil {
+				ov.ovDirty |= ovFlags
+			}
+			n.dirty |= subDirtyOverlay
+			bubble |= subDirtyOverlay
+		} else if flags&subDirtyOverlay != 0 {
+			n.dirty |= subDirtyOverlay
+			bubble |= subDirtyOverlay
+		}
+	} else {
+		n.dirty |= flags
+		bubble = subDirtyBubbleMask(flags)
+	}
 	if bubble == 0 {
 		return
 	}
 	for p := n.parentPtr; p != nil; p = p.parentPtr {
+		if p.isOverlayHost() {
+			if ovFlags := toOverlayDirtyFlags(bubble); ovFlags != 0 {
+				if ov := p.overlayCold(); ov != nil {
+					ov.ovDirty |= ovFlags
+				}
+			}
+			bubble = subDirtyOverlay
+		}
 		missing := bubble &^ p.dirty
 		if missing == 0 {
 			return
@@ -596,6 +763,9 @@ func subDirtyBubbleMask(flags dirtyFlags) dirtyFlags {
 	}
 	if flags&(dirtySummary|subDirtySummary) != 0 {
 		bubble |= subDirtySummary
+	}
+	if flags&subDirtyOverlay != 0 {
+		bubble |= subDirtyOverlay
 	}
 	return bubble
 }
@@ -707,13 +877,47 @@ func (t *treeStore) commitRefs(nextRefs map[*Ref]NodeID) {
 	t.refs = nextRefs
 }
 
+func (t *treeStore) commitLiveRefs(root *RenderNode) {
+	if t == nil {
+		return
+	}
+	if root == nil {
+		t.commitRefs(nil)
+		return
+	}
+	var live map[*Ref]NodeID
+	var walk func(n *RenderNode)
+	walk = func(n *RenderNode) {
+		if n == nil || n.flags&flagDead != 0 {
+			return
+		}
+		if r := nodeRef(n); r != nil {
+			if live == nil {
+				live = make(map[*Ref]NodeID)
+			}
+			live[r] = n.id
+		}
+		if n.isOverlayHost() {
+			ov := n.overlayCold()
+			if ov == nil || ov.state != overlayActive {
+				return
+			}
+		}
+		for _, ch := range n.children {
+			walk(ch)
+		}
+	}
+	walk(root)
+	t.commitRefs(live)
+}
+
 func (t *treeStore) pruneDeadRefs() {
 	if t == nil || len(t.refs) == 0 {
 		return
 	}
 	var next map[*Ref]NodeID
 	for r, id := range t.refs {
-		if t.arena.resolve(id) == nil {
+		if n := t.arena.resolve(id); n == nil || nodeRef(n) != r {
 			continue
 		}
 		if next == nil {
@@ -737,9 +941,16 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		}
 		n.layoutID = invalidLayoutID
 	}
+	if n.kind == kindOverlay {
+		t.overlayHostCount--
+		t.removeOverlayID(n.id)
+	}
 	if c := n.cold; c != nil {
-		if c.globalKey.Valid() && t.globalKeys[c.globalKey] == n.id {
-			delete(t.globalKeys, c.globalKey)
+		if c.globalKey.Valid() {
+			sgk := scopedGlobalKey{overlayID: nodeDomainOverlayID(n), key: c.globalKey}
+			if t.globalKeys[sgk] == n.id {
+				delete(t.globalKeys, sgk)
+			}
 		}
 		// Never mutate t.refs or external *Ref here; commitRefs owns all Ref unbinds.
 		c.ref = nil
@@ -764,6 +975,10 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		clear(c.eachMap)
 		c.eachMap = nil
 		c.boundary = nil
+		if c.overlay != nil {
+			c.overlay.layoutErr = nil
+			c.overlay = nil
+		}
 		if interactHasActions(c.interact) {
 			t.actionsDirty = true
 		}

@@ -644,7 +644,7 @@ func (r *inputRouter) dispatchContextMenu(chain []NodeID, anchorID NodeID, filte
 		if !eligible || !nodeHasContextMenuHandler(n) {
 			continue
 		}
-		if filterAnchor != nil && !isDescendantOrSelf(filterAnchor, n) {
+		if filterAnchor != nil && !isSameLayerDescendantOrSelf(filterAnchor, n) {
 			continue
 		}
 		ic := n.cold.interact

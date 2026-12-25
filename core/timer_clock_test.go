@@ -1020,7 +1020,7 @@ func TestWallTimerConcurrencyAndMultiWindow(t *testing.T) {
 		var wakes atomic.Int64
 		hc.win.setOnNeedsFrame(func() { wakes.Add(1) })
 		fired := false
-		hc.win.pipeline.tree.baseCx().After(15*time.Millisecond, func(*Cx) { fired = true })
+		hc.win.pipeline.tree.baseCx().After(40*time.Millisecond, func(*Cx) { fired = true })
 		hc.EnableManualClock()
 		hc.win.timers.mu.Lock()
 		isClosed := hc.win.timers.closed
@@ -1029,14 +1029,22 @@ func TestWallTimerConcurrencyAndMultiWindow(t *testing.T) {
 		if isClosed || !wallNil {
 			t.Fatalf("after EnableManualClock: closed=%v wallNil=%v, want false/true", isClosed, wallNil)
 		}
-		time.Sleep(35 * time.Millisecond)
+		rem := hc.win.timers.entries[0].at.Sub(hc.win.pipeline.now)
+		if rem <= time.Millisecond {
+			t.Fatalf("expected remaining manual-clock delay > 1ms, got %v", rem)
+		}
+		time.Sleep(rem + 15*time.Millisecond)
 		hc.Frame()
 		if fired {
 			t.Fatal("realtime wall timer spuriously fired after EnableManualClock")
 		}
-		hc.Advance(20 * time.Millisecond)
+		hc.Advance(rem - time.Millisecond)
+		if fired {
+			t.Fatal("timer fired before its exact deadline in manual clock mode")
+		}
+		hc.Advance(time.Millisecond)
 		if !fired {
-			t.Fatal("timer did not fire after Advance in manual clock mode")
+			t.Fatal("timer did not fire at its exact deadline in manual clock mode")
 		}
 		assertClockOracleClean(t, hc)
 	})
@@ -1567,8 +1575,28 @@ func TestWallTimerCallbackEpochAndPanicSafety(t *testing.T) {
 	if rec == nil || wakes.Load() == 0 {
 		t.Fatalf("wall cb panic: rec=%v wakes=%d", rec, wakes.Load())
 	}
-	// Clean up remaining timer, then verify runWallTimerCallback on empty heap and under manualClock are no-ops.
+	if hc.win.timers.draining || !hc.win.timers.drainNow.IsZero() {
+		t.Fatalf("after panic unwind: draining=%v drainNow=%v, want false/zero", hc.win.timers.draining, hc.win.timers.drainNow)
+	}
+	// Verify realtime drainDueTimers anchors Cx.After(d > 0) to limitNow.Add(d) despite callback sleep.
 	hc.Frame()
+	var anchoredLimitNow, scheduledAt time.Time
+	hc.win.pipeline.tree.baseCx().After(0, func(cbCx *Cx) {
+		anchoredLimitNow = hc.win.timers.drainNow
+		time.Sleep(15 * time.Millisecond)
+		cbCx.After(50*time.Millisecond, func(*Cx) {})
+		scheduledAt = hc.win.timers.entries[0].at
+	})
+	hc.Frame()
+	if !scheduledAt.Equal(anchoredLimitNow.Add(50 * time.Millisecond)) {
+		t.Fatalf("realtime drainDueTimers After(50ms) at=%v, want limitNow+50ms=%v", scheduledAt, anchoredLimitNow.Add(50*time.Millisecond))
+	}
+	if !hc.win.timers.drainNow.IsZero() {
+		t.Fatalf("drainNow not cleared after normal drain: %v", hc.win.timers.drainNow)
+	}
+
+	// Clean up remaining timer, then verify runWallTimerCallback on empty heap and under manualClock are no-ops.
+	hc.win.timers.discardDue(time.Now().Add(time.Hour))
 	hc.win.timers.mu.Lock()
 	curEpoch := hc.win.timers.wallEpoch
 	hc.win.timers.mu.Unlock()
@@ -1576,10 +1604,323 @@ func TestWallTimerCallbackEpochAndPanicSafety(t *testing.T) {
 	hc.EnableManualClock()
 	hc.win.runWallTimerCallback(curEpoch)
 
-	// Concurrent syncWallTimer & closeAll safety with empty WaitGroup verification.
+	// Verify stale-epoch onWallTimerFired from a worker goroutine is ignored cleanly.
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		hc.win.timers.onWallTimerFired(hc.win, epoch+999)
 	})
 	wg.Wait()
+}
+
+func TestR1HitLimitOnErrorAndNoFrameEffectCleanup(t *testing.T) {
+	// 1. OnError scheduling After(0, retry) + After(50ms, future) under hitLimit across all 4 entries.
+	entries := []struct {
+		name   string
+		manual bool
+		drive  func(t *testing.T, hc *headlessCore, woke <-chan struct{})
+	}{
+		{
+			name:   "realtime_frame",
+			manual: false,
+			drive:  func(_ *testing.T, hc *headlessCore, _ <-chan struct{}) { hc.Frame() },
+		},
+		{
+			name:   "realtime_settle",
+			manual: false,
+			drive:  func(_ *testing.T, hc *headlessCore, _ <-chan struct{}) { hc.Settle() },
+		},
+		{
+			name:   "manual_advance",
+			manual: true,
+			drive:  func(_ *testing.T, hc *headlessCore, _ <-chan struct{}) { hc.Advance(0) },
+		},
+		{
+			name:   "realtime_wall_cb",
+			manual: false,
+			drive: func(t *testing.T, hc *headlessCore, woke <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-woke:
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for wall timer wakeup")
+				}
+				hc.win.drainAppWork()
+			},
+		},
+	}
+	for _, tc := range entries {
+		t.Run("onError_after0_discarded_"+tc.name, func(t *testing.T) {
+			app := NewApp()
+			var hc *headlessCore
+			retryFired := false
+			futureFired := false
+			onErrCalled := false
+			app.OnError(func(err error) {
+				if !errors.Is(err, errTimerLimitExceeded) {
+					return
+				}
+				onErrCalled = true
+				baseCx := hc.win.pipeline.tree.baseCx()
+				baseCx.After(0, func(*Cx) { retryFired = true })
+				baseCx.After(50*time.Millisecond, func(*Cx) { futureFired = true })
+			})
+			hc = newClockTestHeadless(t, corebridge.HeadlessConfig{
+				App:         app,
+				ManualClock: tc.manual,
+				Root:        Div(),
+			})
+			woke := make(chan struct{}, 8)
+			hc.win.setOnNeedsFrame(func() {
+				select {
+				case woke <- struct{}{}:
+				default:
+				}
+			})
+			var storm func(*Cx)
+			storm = func(cx *Cx) {
+				cx.After(0, storm)
+			}
+			delay := time.Duration(0)
+			if tc.name == "realtime_wall_cb" {
+				delay = 5 * time.Millisecond
+			}
+			hc.win.pipeline.tree.baseCx().After(delay, storm)
+
+			tc.drive(t, hc, woke)
+			if !onErrCalled {
+				t.Fatal("expected OnError to receive errTimerLimitExceeded")
+			}
+			if retryFired {
+				t.Fatal("OnError After(0) retry must be discarded by drainDueTimers defer")
+			}
+			if len(hc.win.timers.entries) != 1 {
+				t.Fatalf("remaining entries = %d, want 1 preserved future timer", len(hc.win.timers.entries))
+			}
+			futureAt := hc.win.timers.entries[0].at
+			if !tc.manual {
+				hc.win.timers.mu.Lock()
+				wallAt := hc.win.timers.wallAt
+				wallArmed := hc.win.timers.wallTimer != nil
+				hc.win.timers.mu.Unlock()
+				if !wallArmed || !wallAt.Equal(futureAt) {
+					t.Fatalf("wall timer after hitLimit: armed=%v wallAt=%v, want futureAt=%v", wallArmed, wallAt, futureAt)
+				}
+				time.Sleep(60 * time.Millisecond)
+				hc.Frame()
+			} else {
+				hc.Advance(50 * time.Millisecond)
+			}
+			if retryFired {
+				t.Fatal("discarded OnError After(0) retry fired later")
+			}
+			if !futureFired {
+				t.Fatal("preserved OnError After(50ms) future timer did not fire")
+			}
+			assertClockOracleClean(t, hc)
+		})
+	}
+
+	// 2. Background Effect (no UI dirty work -> no-frame early exit) under hitLimit vs non-hitLimit.
+	t.Run("background_effect_no_frame_early_exit", func(t *testing.T) {
+		effTick := NewState(0)
+		effRetryFired := false
+		effFutureFired := false
+		effNormalFired := false
+		hc := newClockTestHeadless(t, corebridge.HeadlessConfig{
+			ManualClock: true,
+			Root: Mount(func(ic *InitContext) *hookTimerComp {
+				Effect(ic, func(ecx *Cx) func() {
+					switch effTick.Get(ecx) {
+					case 1:
+						ecx.After(0, func(*Cx) { effRetryFired = true })
+						ecx.After(50*time.Millisecond, func(*Cx) { effFutureFired = true })
+					case 2:
+						ecx.After(0, func(*Cx) { effNormalFired = true })
+					}
+					return nil
+				})
+				return &hookTimerComp{}
+			}),
+		})
+
+		// 2a. hitLimit path: storm triggers effTick=1 without dirtying UI; no-frame early exit discards After(0) and keeps 50ms.
+		wakes := 0
+		hc.win.setOnNeedsFrame(func() { wakes++ })
+		first := true
+		var storm func(*Cx)
+		storm = func(cx *Cx) {
+			if first {
+				first = false
+				effTick.Set(1)
+			}
+			cx.After(0, storm)
+		}
+		hc.win.pipeline.tree.baseCx().After(0, storm)
+		hc.Frame()
+		if wakes != 0 {
+			t.Fatalf("hitLimit no-frame early exit spuriously woke host %d times", wakes)
+		}
+		if len(hc.win.timers.entries) != 1 {
+			t.Fatalf("expected only 50ms future timer after hitLimit effect cleanup, got %d", len(hc.win.timers.entries))
+		}
+		hc.Advance(50 * time.Millisecond)
+		if effRetryFired || !effFutureFired {
+			t.Fatalf("hitLimit effect timers: retry=%v future=%v, want false/true", effRetryFired, effFutureFired)
+		}
+
+		// 2b. Non-hitLimit path: single timer triggers effTick=2 without dirtying UI; no-frame early exit wakes host.
+		wakes = 0
+		hc.win.pipeline.tree.baseCx().After(0, func(*Cx) { effTick.Set(2) })
+		hc.Frame()
+		if wakes == 0 {
+			t.Fatal("non-hitLimit no-frame early exit with pending Effect After(0) must call wakeIfNeedsNextFrame")
+		}
+		hc.Frame()
+		if !effNormalFired {
+			t.Fatal("Effect After(0) timer did not run on follow-up Frame")
+		}
+		assertClockOracleClean(t, hc)
+	})
+}
+
+func TestR1AdvanceSettlesInitialPendingWorkBeforeStepping(t *testing.T) {
+	// Counterexample A: pending unmount at t=0 cancels component's 20ms timer before clock steps.
+	showB := NewState(true)
+	bTimerFired := false
+	hcA := newClockTestHeadless(t, corebridge.HeadlessConfig{
+		ManualClock: true,
+		Root: Func(func(cx *Cx) Element {
+			if !showB.Get(cx) {
+				return Div()
+			}
+			return Mount(func(*InitContext) *hookTimerComp {
+				return &hookTimerComp{
+					onMount: func(mcx *Cx) {
+						mcx.After(20*time.Millisecond, func(*Cx) { bTimerFired = true })
+					},
+				}
+			}).Key("B")
+		}),
+	})
+	showB.Set(false) // intentionally do not call Frame() before Advance
+	hcA.Advance(50 * time.Millisecond)
+	if bTimerFired {
+		t.Fatal("unmounted component B's 20ms timer must be canceled at t=0 before stepping clock")
+	}
+	assertClockOracleClean(t, hcA)
+
+	// Counterexample B: pending mount at t=0 mounts C at t=0 so its OnMount 10ms timer fires at t=10ms.
+	showC := NewState(false)
+	var cFiredAt time.Time
+	hcB := newClockTestHeadless(t, corebridge.HeadlessConfig{
+		ManualClock: true,
+		Root: Func(func(cx *Cx) Element {
+			if !showC.Get(cx) {
+				return Div()
+			}
+			return Mount(func(*InitContext) *hookTimerComp {
+				return &hookTimerComp{
+					onMount: func(mcx *Cx) {
+						mcx.After(10*time.Millisecond, func(cbCx *Cx) { cFiredAt = cbCx.frameTime() })
+					},
+				}
+			}).Key("C")
+		}),
+	})
+	showC.Set(true) // intentionally do not call Frame() before Advance
+	hcB.Advance(50 * time.Millisecond)
+	wantAt := time.Unix(0, 0).UTC().Add(10 * time.Millisecond)
+	if !cFiredAt.Equal(wantAt) {
+		t.Fatalf("mounted component C's OnMount 10ms timer fired at %v, want %v", cFiredAt, wantAt)
+	}
+	assertClockOracleClean(t, hcB)
+}
+
+func TestR1RealtimeSettleHitLimitPreservesFutureTimerAcrossSlowFrame(t *testing.T) {
+	dirty := NewState(0)
+	futureFired := false
+	var hc *headlessCore
+	hc = newClockTestHeadless(t, corebridge.HeadlessConfig{
+		ManualClock: false,
+		Root: Func(func(cx *Cx) Element {
+			v := dirty.Get(cx)
+			if v > 0 && !IsVerifyReadOnly(cx) {
+				// Simulate OS wall-timer scheduling jitter so real wall time passes futureAt
+				// before settleAfterTimerLimit runs, without the wall goroutine pre-draining future.
+				hc.win.timers.stopWallDriver()
+				time.Sleep(15 * time.Millisecond)
+			}
+			return Text(strconv.Itoa(v)).Style(NewStyle().Width(60).Height(20).Build())
+		}),
+	})
+	var futureAt time.Time
+	first := true
+	var storm func(*Cx)
+	storm = func(cx *Cx) {
+		if first {
+			first = false
+			dirty.Set(1)
+			cx.After(5*time.Millisecond, func(*Cx) { futureFired = true })
+			for _, e := range hc.win.timers.entries {
+				if e.at.After(hc.win.timers.drainNow) {
+					futureAt = e.at
+				}
+			}
+		}
+		cx.After(0, storm)
+	}
+	hc.win.pipeline.tree.baseCx().After(0, storm)
+
+	hc.Settle()
+	if futureFired {
+		t.Fatal("future timer should not have run during suppressed settleAfterTimerLimit")
+	}
+	if len(hc.win.timers.entries) != 1 || !hc.win.timers.entries[0].at.Equal(futureAt) {
+		t.Fatalf("future timer across slow hitLimit frame lost: entries=%d want futureAt=%v", len(hc.win.timers.entries), futureAt)
+	}
+	if !time.Now().After(futureAt) {
+		t.Fatalf("expected wall clock (%v) to have passed futureAt (%v) during slow frame", time.Now(), futureAt)
+	}
+	// Because real time already passed futureAt during the slow frame, the next Frame runs the preserved timer.
+	hc.Frame()
+	if !futureFired {
+		t.Fatal("preserved future timer did not fire after Settle")
+	}
+	assertClockOracleClean(t, hc)
+}
+
+func TestR1MultiWindowDrainingTimersBlocksSiblingReentry(t *testing.T) {
+	app := NewApp()
+	var hc1, hc2 *headlessCore
+	checked := false
+	app.OnError(func(error) {
+		checked = true
+		if !app.hasAnyWindowDrainingTimers() {
+			t.Error("expected app.hasAnyWindowDrainingTimers() == true")
+		}
+		mustPanicLifecyclePhase(t, "W2/Frame", func() { hc2.Frame() })
+		mustPanicLifecyclePhase(t, "W2/Run", func() { hc2.Run(func(any) {}) })
+		mustPanicLifecyclePhase(t, "W2/Resize", func() { hc2.Resize(320, 240, 1) })
+		mustPanicLifecyclePhase(t, "W2/Settle", func() { hc2.Settle() })
+		mustPanicLifecyclePhase(t, "W2/Advance", func() { hc2.Advance(time.Millisecond) })
+	})
+	hc1 = newClockTestHeadless(t, corebridge.HeadlessConfig{
+		App:         app,
+		ManualClock: true,
+		Root:        Div().Style(NewStyle().Width(80).Height(40).Build()),
+	})
+	hc2 = newClockTestHeadless(t, corebridge.HeadlessConfig{
+		App:         app,
+		ManualClock: true,
+		Root:        Div().Style(NewStyle().Width(80).Height(40).Build()),
+	})
+	hc1.win.pipeline.tree.baseCx().After(10*time.Millisecond, func(*Cx) {
+		hc1.win.reportWindowError(errors.New("w1-timer-diag"))
+	})
+	hc1.Advance(10 * time.Millisecond)
+	if !checked {
+		t.Fatal("OnError did not run for W1 timer diagnostic")
+	}
+	assertClockOracleClean(t, hc1)
+	assertClockOracleClean(t, hc2)
 }

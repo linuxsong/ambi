@@ -271,9 +271,9 @@ func (q *timerQueue) syncWallTimer() {
 		if q.wallTimer != nil {
 			q.wallTimer.Stop()
 			q.wallTimer = nil
-			q.wallAt = time.Time{}
-			q.wallEpoch++
 		}
+		q.wallAt = time.Time{}
+		q.wallEpoch++
 		q.mu.Unlock()
 		return
 	}
@@ -430,6 +430,9 @@ func (w *Window) drainDueTimers(limitNow time.Time, budget *int) (hitLimit bool)
 	w.timers.draining = true
 	w.timers.drainNow = limitNow
 	defer func() {
+		if hitLimit && !w.closed {
+			w.timers.discardDue(limitNow)
+		}
 		w.timers.draining = false
 		w.timers.drainNow = time.Time{}
 		w.timers.syncWallTimer()

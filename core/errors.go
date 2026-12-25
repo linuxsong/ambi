@@ -68,6 +68,18 @@ func (a *App) hasAnyWindowProducingFrame() bool {
 	return false
 }
 
+func (a *App) hasAnyWindowDrainingTimers() bool {
+	if a == nil {
+		return false
+	}
+	for _, w := range a.windows {
+		if w != nil && w.timers.draining {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) hasPendingOnErrors() bool {
 	return a != nil && (len(a.pendingOnErrors) > 0 || a.pendingOnErrorDropped > 0)
 }

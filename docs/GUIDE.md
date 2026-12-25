@@ -943,7 +943,7 @@ func (u *upload) Render(cx *ui.Cx) ui.Element {
 	}).Width(200).Height(8)
 	return ui.Div().Column().Gap(8).Child(bar,
 		ui.Button("start", "Upload").OnClick(func(cx *ui.Cx) {
-			u.progress.AnimateTo(cx, 1, ui.Timing{}.Duration(time.Second).Ease(ui.EaseInOut}).
+			u.progress.AnimateTo(cx, 1, ui.Timing{}.Duration(time.Second).Ease(ui.EaseInOut)).
 				OnSettled(func(cx *ui.Cx) { u.done = true })
 		}),
 		ui.Text("Wrong code").MarginLeft(u.shake.Value(cx))) // Read in Render: re-renders each frame while moving

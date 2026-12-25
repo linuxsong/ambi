@@ -1047,7 +1047,7 @@ func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time) (aborted bool)
 			return false
 		}
 		zero := 0
-		pipe.runFrameWithTimerBudget(&zero, true)
+		_, _ = pipe.runFrameWithTimerBudget(&zero, true)
 		if !hc.isClosed() {
 			win.timers.discardDue(limitNow)
 		}
@@ -1073,11 +1073,11 @@ func (hc *headlessCore) settleAtCurrentNow(remaining *int) (hitLimit, aborted bo
 		if hc.isClosed() || !hc.hasPendingSettleWork() {
 			return false, false
 		}
-		if pipe.runFrameWithTimerBudget(remaining, false) {
+		if hit, limitNow := pipe.runFrameWithTimerBudget(remaining, false); hit {
 			if hc.isClosed() {
 				return true, false
 			}
-			return true, hc.settleAfterTimerLimit(win.currentNow())
+			return true, hc.settleAfterTimerLimit(limitNow)
 		}
 	}
 	if !hc.isClosed() && hc.hasPendingSettleWork() {
@@ -1122,6 +1122,12 @@ func (hc *headlessCore) Advance(d time.Duration) {
 	}
 	target := pipe.now.Add(d)
 	remaining := maxTimersPerAdvance
+	if hc.hasPendingWorkIgnoringTimers() {
+		hit, aborted := hc.settleAtCurrentNow(&remaining)
+		if hit || aborted || hc.isClosed() || !win.app.isAlive() {
+			return
+		}
+	}
 	for {
 		next, ok := win.timers.peek()
 		if !ok || next.at.After(target) {

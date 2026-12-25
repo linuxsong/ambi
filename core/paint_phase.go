@@ -64,6 +64,7 @@ type framePipeline struct {
 	lastScale           float32
 	verifyOnly          bool
 	producingFrame      bool
+	layoutResetInPaint  bool
 	frameRecoveryRounds uint8
 }
 
@@ -268,6 +269,7 @@ func (p *framePipeline) runPaintPhase(root *RenderNode, th *Theme, width, height
 	if root == nil {
 		return false
 	}
+	p.layoutResetInPaint = false
 	if root.dirty&(dirtyPaint|subDirtyPaint) == 0 && !p.render.visualStale {
 		return false
 	}
@@ -477,8 +479,12 @@ func (p *framePipeline) paintFallbackSubtree(
 	defer func() {
 		if r := recover(); r != nil {
 			sc.Rewind(m2)
-			if isOverlayTopologyRestart(r) || isUncatchablePanic(r) {
+			if isUncatchablePanic(r) {
 				panic(r)
+			}
+			if isOverlayTopologyRestart(r) {
+				fbErr = errOverlayTopologyRestart
+				return
 			}
 			fbErr = wrapBoundaryDoubleError(n.boundaryCold().err, recoveredToError(r))
 		}
@@ -526,7 +532,7 @@ func (p *framePipeline) runFallbackInPaint(
 	hasOverlay := subtreeContainsOverlay(n)
 	ov := enclosingOverlay(n)
 	if ov != nil {
-		if styleErr := p.runOverlayStylePhaseScoped(ov, n, ov.overlayCold().inheritedCtx, false); styleErr != nil {
+		if styleErr := p.runOverlayStylePhaseScoped(ov, n, overlayInheritedCtx(ov.overlayCold(), p.tree), false); styleErr != nil {
 			return styleErr
 		}
 	} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), n, appTheme, dir, false); styleErr != nil {
@@ -557,7 +563,7 @@ func (p *framePipeline) runFallbackInPaint(
 	if layoutErr != nil {
 		return layoutErr
 	}
-	if didReset {
+	if didReset || p.layoutResetInPaint {
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
 		p.render.visualStale = true
 		committed = true
@@ -580,6 +586,7 @@ func (p *framePipeline) runFallbackInPaint(
 			if fbErr := p.paintFallbackSubtree(sc, n, th, parentOpacity, viewport, scale, false, Rect{}); fbErr != nil {
 				if errors.Is(fbErr, errOverlayTopologyRestart) {
 					p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
+					p.render.visualStale = true
 					committed = true
 				}
 				return fbErr
@@ -595,14 +602,15 @@ func (p *framePipeline) runFallbackInPaint(
 		p.summarizeNode(n, th, fbClip, true)
 		if ov != nil {
 			for cur := n.parentPtr; cur != nil && cur != ov; cur = cur.parentPtr {
-				p.aggregateNodeSummary(cur, th, cur.clipRect)
+				p.aggregateNodeSummary(cur, nodeEffectiveTheme(cur, appTheme), cur.clipRect)
 			}
-			p.aggregateNodeSummary(ov, th, ov.clipRect)
+			p.aggregateNodeSummary(ov, nodeEffectiveTheme(ov, appTheme), ov.clipRect)
 		}
 		if !fbClip.Empty() {
 			if fbErr := p.paintFallbackSubtree(sc, n, th, parentOpacity, fbClip, scale, true, targetRect); fbErr != nil {
 				if errors.Is(fbErr, errOverlayTopologyRestart) {
 					p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
+					p.render.visualStale = true
 					committed = true
 				}
 				return fbErr

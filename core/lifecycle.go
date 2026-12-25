@@ -1,6 +1,7 @@
 package core
 
 import (
+	"maps"
 	"slices"
 	"time"
 )
@@ -96,6 +97,19 @@ func (p *framePipeline) stageSubtreeUnmount(roots []*RenderNode) {
 }
 
 func (p *framePipeline) recoverBoundarySingle(bn *RenderNode, err error, baseTheme *Theme, baseDir LayoutDirection) error {
+	return p.recoverBoundaryDeferred(bn, err, baseTheme, baseDir, nil, nil, true, nil)
+}
+
+func (p *framePipeline) recoverBoundaryDeferred(
+	bn *RenderNode,
+	err error,
+	baseTheme *Theme,
+	baseDir LayoutDirection,
+	seedGKs map[GlobalKey]NodeID,
+	seedRefs map[*Ref]NodeID,
+	commitRefsNow bool,
+	onTombstone func(GlobalKey),
+) error {
 	b := bn.boundaryCold()
 	if b == nil {
 		return err
@@ -132,26 +146,68 @@ func (p *framePipeline) recoverBoundarySingle(bn *RenderNode, err error, baseThe
 	if st.oracle != nil {
 		nodePath = canonicalPathOfNode(bn)
 	}
-	for sgk, id := range p.tree.globalKeys {
-		if p.tree.arena.resolve(id) != nil {
-			st.seenGlobalKeys[sgk.key] = id
+	if seedGKs != nil {
+		// Copy seedGKs verbatim so NodeID(0) tombstones are never overwritten by tree.globalKeys.
+		maps.Copy(st.seenGlobalKeys, seedGKs)
+	} else {
+		for sgk, id := range p.tree.globalKeys {
+			if p.tree.arena.resolve(id) != nil {
+				st.seenGlobalKeys[sgk.key] = id
+			}
 		}
 	}
-	for r, id := range p.tree.refs {
-		if p.tree.arena.resolve(id) != nil {
-			st.recordSeenRef(r, id)
+	if seedRefs != nil {
+		for r, id := range seedRefs {
+			if p.tree.arena.resolve(id) != nil {
+				st.recordSeenRef(r, id)
+			}
+		}
+	} else {
+		for r, id := range p.tree.refs {
+			if p.tree.arena.resolve(id) != nil {
+				st.recordSeenRef(r, id)
+			}
 		}
 	}
 	defer func() {
 		p.tree.finalizeDetached(st)
 		p.stageUnmountNodes(st.pendingUnmount)
 		st.pendingUnmount = st.pendingUnmount[:0]
-		for r, id := range st.seenRefs {
-			if p.tree.arena.resolve(id) == nil {
-				delete(st.seenRefs, r)
+		if onTombstone != nil {
+			for gk, id := range st.seenGlobalKeys {
+				if id == 0 {
+					onTombstone(gk)
+				}
 			}
 		}
-		p.tree.commitRefs(st.seenRefs)
+		if seedGKs != nil {
+			for gk, id := range st.seenGlobalKeys {
+				if id == 0 {
+					seedGKs[gk] = 0
+					continue
+				}
+				if _, active := st.activeNodes[id]; active {
+					seedGKs[gk] = id
+				}
+			}
+		}
+		if seedRefs != nil {
+			for r, id := range st.seenRefs {
+				if p.tree.arena.resolve(id) != nil {
+					seedRefs[r] = id
+				} else {
+					delete(seedRefs, r)
+				}
+			}
+		}
+		if commitRefsNow {
+			for r, id := range st.seenRefs {
+				if p.tree.arena.resolve(id) == nil {
+					delete(st.seenRefs, r)
+				}
+			}
+			p.tree.commitRefs(st.seenRefs)
+		}
 	}()
 	if fbErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); fbErr != nil {
 		return fbErr

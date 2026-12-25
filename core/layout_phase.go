@@ -117,11 +117,12 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 		if pep == nil && compErr == nil {
 			return fbLID, didReset, nil
 		}
-		p.resetLayoutTreeForRecovery()
-		didReset = true
 		if pep == nil {
 			return invalidLayoutID, didReset, wrapBoundaryDoubleError(bn.boundaryCold().err, compErr)
 		}
+		p.resetLayoutTreeForRecovery()
+		p.layoutResetInPaint = true
+		didReset = true
 		curNode := p.tree.arena.resolve(pep.nodeID)
 		curErr := pep.err
 		for {
@@ -139,7 +140,7 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 				continue
 			}
 			if ov := enclosingOverlay(bn); ov != nil {
-				if styleErr := p.runOverlayStylePhaseScoped(ov, bn, ov.overlayCold().inheritedCtx, false); styleErr != nil {
+				if styleErr := p.runOverlayStylePhaseScoped(ov, bn, overlayInheritedCtx(ov.overlayCold(), p.tree), false); styleErr != nil {
 					return invalidLayoutID, didReset, styleErr
 				}
 			} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), bn, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false); styleErr != nil {

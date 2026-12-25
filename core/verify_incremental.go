@@ -795,7 +795,7 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 			baseTheme:              refBaseCx.theme,
 			baseDir:                refBaseCx.layoutDir,
 			trackOracle:            true,
-			oracleOverlayBuildDone: make(map[string]struct{}),
+			oracleOverlayBuildDone: make(map[NodeID]struct{}),
 		}
 		refRoot := refPipe.runPresentStagesWithRestart(&presentSt)
 		if refTree.ids.dirty {

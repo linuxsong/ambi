@@ -35,11 +35,7 @@ func hitTestTree(t *treeStore, pt Point) *RenderNode {
 	}
 	for _, id := range slices.Backward(t.overlays) {
 		ovNode := t.arena.resolve(id)
-		if ovNode == nil || ovNode.flags&(flagDead|flagHidden) != 0 {
-			continue
-		}
-		ov := ovNode.overlayCold()
-		if ov == nil || ov.state != overlayActive || ov.spec.passThrough {
+		if ovNode == nil || ovNode.flags&(flagDead|flagHidden) != 0 || nodeBlockedByOverlay(ovNode) {
 			continue
 		}
 		for _, ch := range slices.Backward(ovNode.children) {

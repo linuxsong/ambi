@@ -319,7 +319,8 @@ const (
 	anchorInvalid anchorKind = iota
 	anchorResolved
 	anchorRootFallback
-	anchorDefer
+	anchorDeferKnown
+	anchorDeferUnbound
 	anchorSelfRejected
 )
 

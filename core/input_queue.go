@@ -427,23 +427,28 @@ func resolveOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 		if nodeBuildSubNeedsRun(n, t.app) {
 			return true
 		}
+		childHasOverlayDirty := false
 		if len(n.children) == 1 && n.children[0] != nil {
 			contentRoot := n.children[0]
 			if contentRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0 && resolveCheckOnlyDirtySubtree(t, contentRoot) {
 				return true
 			}
 			ov.ovDirty &^= ovDirtySubReconcile
-			if contentRoot.dirty&subDirtyOverlay != 0 && resolveOverlayLogicalWork(t, contentRoot) {
-				return true
+			if contentRoot.dirty&subDirtyOverlay != 0 {
+				if resolveOverlayLogicalWork(t, contentRoot) {
+					return true
+				}
+				childHasOverlayDirty = contentRoot.dirty&subDirtyOverlay != 0
 			}
 		} else {
 			ov.ovDirty &^= ovDirtySubReconcile
 		}
-		if ov.ovDirty == 0 {
+		if ov.ovDirty == 0 && ov.pendingInhMask == 0 && !childHasOverlayDirty {
 			n.dirty &^= subDirtyOverlay
 		}
 		return false
 	}
+	anyChildHasOverlayDirty := false
 	for _, ch := range n.children {
 		if ch == nil || ch.dirty&subDirtyOverlay == 0 {
 			continue
@@ -451,8 +456,13 @@ func resolveOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 		if resolveOverlayLogicalWork(t, ch) {
 			return true
 		}
+		if ch.dirty&subDirtyOverlay != 0 {
+			anyChildHasOverlayDirty = true
+		}
 	}
-	n.dirty &^= subDirtyOverlay
+	if !anyChildHasOverlayDirty {
+		n.dirty &^= subDirtyOverlay
+	}
 	return false
 }
 

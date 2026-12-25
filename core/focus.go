@@ -62,11 +62,7 @@ func collectAllTabStops(t *treeStore, root *RenderNode, dst []NodeID) []NodeID {
 	}
 	for _, id := range t.overlays {
 		ovNode := t.arena.resolve(id)
-		if ovNode == nil || ovNode.flags&(flagDead|flagHidden|flagDisabled) != 0 {
-			continue
-		}
-		ov := ovNode.overlayCold()
-		if ov == nil || ov.state != overlayActive || ov.spec.passThrough {
+		if ovNode == nil || ovNode.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(ovNode) {
 			continue
 		}
 		for _, ch := range ovNode.children {

@@ -173,6 +173,9 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 
 func firstVisualChild(n *RenderNode) *RenderNode {
 	for cur := n; cur != nil; {
+		if cur.isOverlayHost() {
+			return nil
+		}
 		if !cur.isTransparentHost() {
 			return cur
 		}
@@ -184,16 +187,21 @@ func firstVisualChild(n *RenderNode) *RenderNode {
 	return nil
 }
 
-func (w *Window) effectiveThemeForNode(n *RenderNode) *Theme {
+func nodeEffectiveTheme(n *RenderNode, fallback *Theme) *Theme {
 	for cur := n; cur != nil; cur = cur.parentPtr {
 		if ov := cur.themeOverride(); ov != nil {
 			return ov
 		}
 	}
+	return fallback
+}
+
+func (w *Window) effectiveThemeForNode(n *RenderNode) *Theme {
+	fallback := LightTheme()
 	if w != nil && w.app != nil {
-		return w.app.Theme()
+		fallback = w.app.Theme()
 	}
-	return LightTheme()
+	return nodeEffectiveTheme(n, fallback)
 }
 
 func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Theme) corebridge.InspectStyle {

@@ -425,6 +425,7 @@ type treeStore struct {
 	rootSub            *nodeSubscriber
 	globalKeys         map[scopedGlobalKey]NodeID
 	overlays           []NodeID
+	overlayHostCount   int
 	refs               map[*Ref]NodeID
 	verifySourceTree   *treeStore
 	verifyMainToRef    map[NodeID]NodeID
@@ -876,13 +877,47 @@ func (t *treeStore) commitRefs(nextRefs map[*Ref]NodeID) {
 	t.refs = nextRefs
 }
 
+func (t *treeStore) commitLiveRefs(root *RenderNode) {
+	if t == nil {
+		return
+	}
+	if root == nil {
+		t.commitRefs(nil)
+		return
+	}
+	var live map[*Ref]NodeID
+	var walk func(n *RenderNode)
+	walk = func(n *RenderNode) {
+		if n == nil || n.flags&flagDead != 0 {
+			return
+		}
+		if r := nodeRef(n); r != nil {
+			if live == nil {
+				live = make(map[*Ref]NodeID)
+			}
+			live[r] = n.id
+		}
+		if n.isOverlayHost() {
+			ov := n.overlayCold()
+			if ov == nil || ov.state != overlayActive {
+				return
+			}
+		}
+		for _, ch := range n.children {
+			walk(ch)
+		}
+	}
+	walk(root)
+	t.commitRefs(live)
+}
+
 func (t *treeStore) pruneDeadRefs() {
 	if t == nil || len(t.refs) == 0 {
 		return
 	}
 	var next map[*Ref]NodeID
 	for r, id := range t.refs {
-		if t.arena.resolve(id) == nil {
+		if n := t.arena.resolve(id); n == nil || nodeRef(n) != r {
 			continue
 		}
 		if next == nil {
@@ -907,6 +942,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		n.layoutID = invalidLayoutID
 	}
 	if n.kind == kindOverlay {
+		t.overlayHostCount--
 		t.removeOverlayID(n.id)
 	}
 	if c := n.cold; c != nil {

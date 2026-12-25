@@ -589,6 +589,9 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		dst := refTree.arena.alloc()
 		dst.parentPtr = parent
 		dst.kind = src.kind
+		if src.kind == kindOverlay {
+			refTree.overlayHostCount++
+		}
 		dst.prevBounds = src.prevBounds
 		dst.flags = src.flags & (flagMounted | oraclePreservedFlags)
 		idMap[src.id] = dst.id
@@ -776,28 +779,37 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 				panic(r)
 			}
 		}()
+		normalReturn := false
+		defer func() {
+			if !normalReturn {
+				refTree.pruneDeadRefs()
+			}
+		}()
 		refBaseCx := refTree.baseCx()
 		refBaseCx.now = p.now
-		st := refTree.runRootPhase1WithOracle(rootEl, refBaseCx, true, refPipe.enqueueBoundaryError, refPipe.oracle)
+		st := refTree.runRootPhase1WithOracle(rootEl, refBaseCx, true, refPipe.enqueueBoundaryError, refPipe.oracle, false)
 		if len(st.pendingUnmount) > 0 {
 			refPipe.stageUnmountNodes(st.pendingUnmount)
 			st.pendingUnmount = st.pendingUnmount[:0]
 		}
 		presentSt := presentRestartState{
-			forceStyleAndLayout:    true,
-			forceSummary:           true,
-			forceOverlays:          true,
-			phase1Ran:              true,
-			skipPaint:              skipPaint,
-			width:                  width,
-			height:                 height,
-			scale:                  scale,
-			baseTheme:              refBaseCx.theme,
-			baseDir:                refBaseCx.layoutDir,
-			trackOracle:            true,
-			oracleOverlayBuildDone: make(map[NodeID]struct{}),
+			forceStyleAndLayout: true,
+			forceSummary:        true,
+			forceOverlays:       true,
+			phase1Ran:           true,
+			phase1Refs:          st.seenRefs,
+			phase1RefsPending:   true,
+			skipPaint:           skipPaint,
+			width:               width,
+			height:              height,
+			scale:               scale,
+			baseTheme:           refBaseCx.theme,
+			baseDir:             refBaseCx.layoutDir,
+			trackOracle:         true,
 		}
+		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		refRoot := refPipe.runPresentStagesWithRestart(&presentSt)
+		normalReturn = true
 		if refTree.ids.dirty {
 			refTree.ids.rebuild(refRoot, refTree.allowDuplicateIDs)
 		}
@@ -908,6 +920,9 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 		if err := compareNodePairWithMode(path, mainTree, refTree, me, re, mainToRef, lastMainIDByRef, mv.pathByLayoutID, rv.pathByLayoutID, vrc, skipPaint); err != nil {
 			return err
 		}
+	}
+	if mainTree.overlayHostCount != refTree.overlayHostCount {
+		return mismatchf("overlayHostCount mismatch: main=%d ref=%d", mainTree.overlayHostCount, refTree.overlayHostCount)
 	}
 	if err := compareOverlayLists(mainTree.overlays, refTree.overlays, mainToRef); err != nil {
 		return err

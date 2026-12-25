@@ -51,6 +51,9 @@ func (st *phase1State) claimNode(n *RenderNode) {
 func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	n := st.tree.arena.alloc()
 	n.kind = kind
+	if kind == kindOverlay {
+		st.tree.overlayHostCount++
+	}
 	st.claimNode(n)
 	return n
 }
@@ -196,10 +199,10 @@ func childCxForNode(parentCx *Cx, n *RenderNode) *Cx {
 //  3. oldRoot.dirty&(dirtyReconcile|subDirtyReconcile) != 0: walk dirty subtrees.
 //  4. Otherwise: mark oldRoot active without re-running Build.
 func (t *treeStore) runRootPhase1(rootEl Element, baseCx *Cx, forceRun bool, onBoundaryError func(func(error), error)) *phase1State {
-	return t.runRootPhase1WithOracle(rootEl, baseCx, forceRun, onBoundaryError, nil)
+	return t.runRootPhase1WithOracle(rootEl, baseCx, forceRun, onBoundaryError, nil, true)
 }
 
-func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun bool, onBoundaryError func(func(error), error), oracle *frameOracleRun) *phase1State {
+func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun bool, onBoundaryError func(func(error), error), oracle *frameOracleRun, commitRefsNow bool) *phase1State {
 	if t == nil {
 		return nil
 	}
@@ -236,7 +239,9 @@ func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun
 		runBody()
 	}
 	t.finalizeDetached(st)
-	t.commitPhase1Refs(st)
+	if commitRefsNow {
+		t.commitPhase1Refs(st)
+	}
 	return st
 }
 

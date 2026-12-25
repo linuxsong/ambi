@@ -50,7 +50,7 @@ type OverlaySpec struct {
 	Gap         float32
 	MatchWidth  bool
 	PassThrough bool
-	OnPlaced    func(PlacedOverlay)
+	OnPlaced    func(*Cx, PlacedOverlay)
 
 	// Deferred fields rejected fail-closed in M1.3b-2a.
 	Modal                 bool
@@ -143,7 +143,7 @@ type overlaySnapshot struct {
 	gap                   float32
 	matchWidth            bool
 	passThrough           bool
-	onPlaced              func(PlacedOverlay)
+	onPlaced              func(*Cx, PlacedOverlay)
 	modal                 bool
 	scrim                 bool
 	dismissOnOutsideClick bool
@@ -392,9 +392,9 @@ func alignHorizontalForDir(trigger Rect, panelW, viewW float32, rtl bool) float3
 	return clampAxis(x, panelW, viewW)
 }
 
-func placeVerticalWithFlip(primaryY, flipY, panelH, viewH float32, preferBelow bool) (y float32, flipped bool) {
-	primaryFits := fitsAxis(primaryY, panelH, viewH, preferBelow)
-	flipFits := fitsAxis(flipY, panelH, viewH, !preferBelow)
+func placeVerticalWithFlip(primaryY, flipY, panelH, viewH float32, _ bool) (y float32, flipped bool) {
+	primaryFits := fitsAxis(primaryY, panelH, viewH)
+	flipFits := fitsAxis(flipY, panelH, viewH)
 	if !primaryFits && flipFits {
 		return flipY, true
 	}
@@ -405,13 +405,11 @@ func placeBesideWithFlip(trigger Rect, panelW, gap, viewW float32, rtl, inheritF
 	rightX := trigger.X + trigger.Width + gap
 	leftX := trigger.X - gap - panelW
 	normalX, flipX := rightX, leftX
-	normalIsEnd, flipIsEnd := true, false
 	if rtl {
 		normalX, flipX = leftX, rightX
-		normalIsEnd, flipIsEnd = false, true
 	}
-	normalFits := fitsAxis(normalX, panelW, viewW, normalIsEnd)
-	flipFits := fitsAxis(flipX, panelW, viewW, flipIsEnd)
+	normalFits := fitsAxis(normalX, panelW, viewW)
+	flipFits := fitsAxis(flipX, panelW, viewW)
 	if inheritFlip {
 		if flipFits {
 			return flipX, true
@@ -424,11 +422,8 @@ func placeBesideWithFlip(trigger Rect, panelW, gap, viewW float32, rtl, inheritF
 	return clampAxis(normalX, panelW, viewW), false
 }
 
-func fitsAxis(pos, size, limit float32, checkMax bool) bool {
-	if checkMax {
-		return pos+size <= limit
-	}
-	return pos >= 0
+func fitsAxis(pos, size, limit float32) bool {
+	return pos >= 0 && pos+size <= limit
 }
 
 func clampAxis(pos, size, limit float32) float32 {

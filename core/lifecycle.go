@@ -96,19 +96,21 @@ func (p *framePipeline) stageSubtreeUnmount(roots []*RenderNode) {
 	}
 }
 
-func (p *framePipeline) recoverBoundarySingle(bn *RenderNode, err error, baseTheme *Theme, baseDir LayoutDirection) error {
-	return p.recoverBoundaryDeferred(bn, err, baseTheme, baseDir, nil, nil, true, nil)
-}
+type boundarySeedMode uint8
 
-func (p *framePipeline) recoverBoundaryDeferred(
+const (
+	seedMainOnly boundarySeedMode = iota
+	seedAllActiveOverlays
+)
+
+func (p *framePipeline) recoverBoundaryTx(
 	bn *RenderNode,
 	err error,
 	baseTheme *Theme,
 	baseDir LayoutDirection,
-	seedGKs map[GlobalKey]NodeID,
-	seedRefs map[*Ref]NodeID,
-	commitRefsNow bool,
-	onTombstone func(GlobalKey),
+	seedMode boundarySeedMode,
+	s *overlayScratch,
+	tx *presentRestartState,
 ) error {
 	b := bn.boundaryCold()
 	if b == nil {
@@ -117,6 +119,10 @@ func (p *framePipeline) recoverBoundaryDeferred(
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
 		p.win.ensurePreFrameFocusSnapshot(p.tree)
+	}
+	tx.purgeBuiltOverlaysInSubtree(bn.children)
+	if s != nil {
+		p.purgeSubtreeFromOverlayMaps(bn.children, s)
 	}
 	p.stageSubtreeUnmount(bn.children)
 	bn.children = nil
@@ -146,67 +152,42 @@ func (p *framePipeline) recoverBoundaryDeferred(
 	if st.oracle != nil {
 		nodePath = canonicalPathOfNode(bn)
 	}
-	if seedGKs != nil {
-		// Copy seedGKs verbatim so NodeID(0) tombstones are never overwritten by tree.globalKeys.
-		maps.Copy(st.seenGlobalKeys, seedGKs)
-	} else {
-		for sgk, id := range p.tree.globalKeys {
-			if p.tree.arena.resolve(id) != nil {
-				st.seenGlobalKeys[sgk.key] = id
-			}
-		}
-	}
-	if seedRefs != nil {
-		for r, id := range seedRefs {
-			if p.tree.arena.resolve(id) != nil {
-				st.recordSeenRef(r, id)
-			}
-		}
-	} else {
-		for r, id := range p.tree.refs {
-			if p.tree.arena.resolve(id) != nil {
-				st.recordSeenRef(r, id)
-			}
-		}
-	}
+	p.seedBoundaryMaps(st, seedMode, s, tx)
 	defer func() {
 		p.tree.finalizeDetached(st)
 		p.stageUnmountNodes(st.pendingUnmount)
 		st.pendingUnmount = st.pendingUnmount[:0]
-		if onTombstone != nil {
-			for gk, id := range st.seenGlobalKeys {
-				if id == 0 {
-					onTombstone(gk)
-				}
+		for gk, id := range st.seenGlobalKeys {
+			if id == 0 {
+				p.recordOverlayTombstone(gk, s, tx)
+				continue
 			}
-		}
-		if seedGKs != nil {
-			for gk, id := range st.seenGlobalKeys {
-				if id == 0 {
-					seedGKs[gk] = 0
-					continue
-				}
+			if s != nil {
 				if _, active := st.activeNodes[id]; active {
-					seedGKs[gk] = id
+					s.frameGKs[gk] = id
 				}
 			}
 		}
-		if seedRefs != nil {
+		if s != nil {
+			inOverlay := enclosingOverlay(bn) != nil
 			for r, id := range st.seenRefs {
 				if p.tree.arena.resolve(id) != nil {
-					seedRefs[r] = id
+					s.frameRefs[r] = id
+					if inOverlay {
+						s.ovPendingRefs[r] = id
+					}
 				} else {
-					delete(seedRefs, r)
+					delete(s.frameRefs, r)
+					if inOverlay {
+						delete(s.ovPendingRefs, r)
+					}
 				}
 			}
 		}
-		if commitRefsNow {
-			for r, id := range st.seenRefs {
-				if p.tree.arena.resolve(id) == nil {
-					delete(st.seenRefs, r)
-				}
-			}
-			p.tree.commitRefs(st.seenRefs)
+		if tx != nil {
+			tx.markNeedLiveRefCommit()
+		} else {
+			p.tree.commitLiveRefs(p.tree.rootNode())
 		}
 	}()
 	if fbErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); fbErr != nil {
@@ -223,7 +204,51 @@ func (p *framePipeline) recoverBoundaryDeferred(
 	p.tree.markDirty(bn, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	bn.addInhDirtyMask(inhAll)
 	p.tree.ids.dirty = true
+	p.tree.actionsDirty = true
 	return nil
+}
+
+func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedMode, s *overlayScratch, tx *presentRestartState) {
+	if s != nil {
+		maps.Copy(st.seenGlobalKeys, s.frameGKs)
+		for r, id := range s.frameRefs {
+			if p.tree.arena.resolve(id) != nil {
+				st.recordSeenRef(r, id)
+			}
+		}
+		return
+	}
+	includeActiveOverlays := seedMode == seedAllActiveOverlays
+	var walk func(n *RenderNode)
+	walk = func(n *RenderNode) {
+		if n == nil || n.flags&flagDead != 0 {
+			return
+		}
+		// Record the overlay host's own GlobalKey/Ref before deciding whether to descend into its content.
+		if gk := n.globalKey(); gk.Valid() {
+			st.seenGlobalKeys[gk] = n.id
+		}
+		if r := nodeRef(n); r != nil {
+			st.recordSeenRef(r, n.id)
+		}
+		if n.isOverlayHost() {
+			if !includeActiveOverlays {
+				return
+			}
+			if ov := n.overlayCold(); ov == nil || ov.state != overlayActive {
+				return
+			}
+		}
+		for _, ch := range n.children {
+			walk(ch)
+		}
+	}
+	walk(p.tree.rootNode())
+	if tx != nil {
+		for gk := range tx.tombstoneGKs {
+			st.seenGlobalKeys[gk] = 0
+		}
+	}
 }
 
 func (p *framePipeline) runFallbackReconcile(st *phase1State, bn *RenderNode, err error, baseCx *Cx, nodePath string) (fbErr error) {
@@ -406,23 +431,13 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		defer func() { p.oracle = nil }()
 	}
 
-	root := p.tree.rootNode()
-	phase1Ran := false
-	if p.tree.rootSub.needsRun(app) || (root != nil && root.dirty&(dirtyReconcile|subDirtyReconcile) != 0) {
-		if !p.verifyOnly && p.win != nil {
-			p.win.input.ensurePreFrameSnapshots(p.tree, p.now, false)
-			p.win.ensurePreFrameFocusSnapshot(p.tree)
+	normalReturn := false
+	defer func() {
+		if !normalReturn {
+			p.tree.pruneDeadRefs()
 		}
-		baseCx = p.tree.baseCx()
-		baseCx.now = p.now
-		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle)
-		p.appendLifecycleFromPhase1(st)
-		p.counters.Renders++
-		phase1Ran = true
-		root = p.tree.rootNode()
-	}
+	}()
 	presentSt := presentRestartState{
-		phase1Ran: phase1Ran,
 		vpChanged: vpChanged,
 		skipPaint: skipPaint,
 		width:     p.viewWidth,
@@ -431,7 +446,25 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		baseTheme: th,
 		baseDir:   dir,
 	}
+	root := p.tree.rootNode()
+	if p.tree.rootSub.needsRun(app) || (root != nil && root.dirty&(dirtyReconcile|subDirtyReconcile) != 0) {
+		if !p.verifyOnly && p.win != nil {
+			p.win.input.ensurePreFrameSnapshots(p.tree, p.now, false)
+			p.win.ensurePreFrameFocusSnapshot(p.tree)
+		}
+		baseCx = p.tree.baseCx()
+		baseCx.now = p.now
+		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle, false)
+		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
+		presentSt.phase1Refs = st.seenRefs
+		presentSt.phase1RefsPending = true
+		p.appendLifecycleFromPhase1(st)
+		p.counters.Renders++
+		presentSt.phase1Ran = true
+		root = p.tree.rootNode()
+	}
 	root = p.runPresentStagesWithRestart(&presentSt)
+	normalReturn = true
 	if p.tree.ids.dirty {
 		p.tree.ids.rebuild(root, p.tree.allowDuplicateIDs)
 	}

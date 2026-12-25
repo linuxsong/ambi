@@ -263,6 +263,7 @@ func (t *Tree) cloneSubtreeForCheck(s *Tree, orig NodeID) NodeID {
 	cn.unroundedCollapsed = false
 	cn.collapsed = false
 	cn.roundOrigin = Point[float32]{}
+	cn.roundScale = 0
 
 	t.check.pairs = append(t.check.pairs, checkNodePair{orig: orig, copy: copyID})
 

@@ -78,9 +78,9 @@ func TestWebDataClearUnsubscribesAndGuardsReusedEnv(t *testing.T) {
 	defer runtime.UnlockOSThread()
 
 	var trace []string
-	core := newFakeWebEventSource("dataCore", &trace)
+	core := newFakeWebCoreSource("dataCore", &trace)
 	defer core.close()
-	ctrl := newFakeWebEventSource("dataCtrl", &trace)
+	ctrl := newFakeWebControllerSource("dataCtrl", &trace)
 	defer ctrl.close()
 
 	ctrl.onGetCore = func() comObject {
@@ -116,9 +116,9 @@ func TestWebDataClearUnsubscribesAndGuardsReusedEnv(t *testing.T) {
 
 	// Late ProcessFailed(kind=0) after invalidation resets r.environment must not
 	// call webBrowserExited on a reused environment address belonging to a newer clear.
-	core2 := newFakeWebEventSource("dataCore2", nil)
+	core2 := newFakeWebCoreSource("dataCore2", nil)
 	defer core2.close()
-	ctrl2 := newFakeWebEventSource("dataCtrl2", nil)
+	ctrl2 := newFakeWebControllerSource("dataCtrl2", nil)
 	defer ctrl2.close()
 	ctrl2.onGetCore = func() comObject {
 		core2.obj().call(unknownAddRef)

@@ -4,6 +4,7 @@ package win32
 
 import (
 	"errors"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -856,7 +857,7 @@ type fakeWebEventSource struct {
 	activeToken map[int64]comObject
 }
 
-var fakeWebEventAddMethods = []int{
+var fakeWebCoreAddMethods = []int{
 	webAddNavigationStarting,
 	webAddFrameNavigationStarting,
 	webAddNavigationCompleted,
@@ -867,26 +868,35 @@ var fakeWebEventAddMethods = []int{
 	webAddNewWindowRequested,
 	webAddScriptDialog,
 	webAddProcessFailed,
+}
+
+var fakeWebControllerAddMethods = []int{
 	webAddMoveFocus,
 	webAddGotFocus,
 	webAddLostFocus,
 	webAddAcceleratorKey,
 }
 
-var sharedFakeWebEventVtable = sync.OnceValue(func() [56]uintptr {
-	var vt [56]uintptr
-	vt[unknownQueryInterface] = windows.NewCallback(func(_, _, out uintptr) uintptr {
+func setFakeCOMSlot(vt *[56]uintptr, slot int, fn uintptr) {
+	if vt[slot] != 0 {
+		panic(fmt.Sprintf("duplicate fake COM vtable slot %d", slot))
+	}
+	vt[slot] = fn
+}
+
+func initFakeWebIUnknown(vt *[56]uintptr) {
+	setFakeCOMSlot(vt, unknownQueryInterface, windows.NewCallback(func(_, _, out uintptr) uintptr {
 		if out != 0 {
 			*(*uintptr)(addrPointer(out)) = 0
 		}
 		return hrNoInterface
-	})
-	vt[unknownAddRef] = windows.NewCallback(func(this uintptr) uintptr {
+	}))
+	setFakeCOMSlot(vt, unknownAddRef, windows.NewCallback(func(this uintptr) uintptr {
 		f := (*fakeWebEventSource)(addrPointer(this))
 		f.addRefs++
 		return uintptr(f.addRefs)
-	})
-	vt[unknownRelease] = windows.NewCallback(func(this uintptr) uintptr {
+	}))
+	setFakeCOMSlot(vt, unknownRelease, windows.NewCallback(func(this uintptr) uintptr {
 		f := (*fakeWebEventSource)(addrPointer(this))
 		f.releases++
 		if f.trace != nil {
@@ -896,37 +906,13 @@ var sharedFakeWebEventVtable = sync.OnceValue(func() [56]uintptr {
 			f.onRelease()
 		}
 		return 0
-	})
-	vt[webCloseController] = windows.NewCallback(func(this uintptr) uintptr {
-		f := (*fakeWebEventSource)(addrPointer(this))
-		f.closes++
-		if f.trace != nil {
-			*f.trace = append(*f.trace, f.label+":close")
-		}
-		if f.onClose != nil {
-			f.onClose()
-		}
-		return 0
-	})
-	vt[webGetCore] = windows.NewCallback(func(this, out uintptr) uintptr {
-		f := (*fakeWebEventSource)(addrPointer(this))
-		if f.onGetCore != nil {
-			*(*comObject)(addrPointer(out)) = f.onGetCore()
-			return 0
-		}
-		*(*comObject)(addrPointer(out)) = 0
-		return 0x80004002
-	})
-	vt[webNavigate] = windows.NewCallback(func(this, _ uintptr) uintptr {
-		f := (*fakeWebEventSource)(addrPointer(this))
-		if f.onNavigate != nil {
-			return uintptr(f.onNavigate())
-		}
-		return 0
-	})
-	for _, m := range fakeWebEventAddMethods {
+	}))
+}
+
+func registerFakeWebEventPairs(vt *[56]uintptr, addMethods []int) {
+	for _, m := range addMethods {
 		addM := m
-		vt[addM] = windows.NewCallback(func(this, handlerPtr, tokenOut uintptr) uintptr {
+		setFakeCOMSlot(vt, addM, windows.NewCallback(func(this, handlerPtr, tokenOut uintptr) uintptr {
 			f := (*fakeWebEventSource)(addrPointer(this))
 			handler := comObject(handlerPtr)
 			handler.call(unknownAddRef)
@@ -944,9 +930,9 @@ var sharedFakeWebEventVtable = sync.OnceValue(func() [56]uintptr {
 				}
 			}
 			return 0
-		})
+		}))
 		remM := addM + 1
-		vt[remM] = windows.NewCallback(func(this, token uintptr) uintptr {
+		setFakeCOMSlot(vt, remM, windows.NewCallback(func(this, token uintptr) uintptr {
 			f := (*fakeWebEventSource)(addrPointer(this))
 			f.removed = append(f.removed, remM)
 			if f.trace != nil {
@@ -960,14 +946,54 @@ var sharedFakeWebEventVtable = sync.OnceValue(func() [56]uintptr {
 				h.release()
 			}
 			return 0
-		})
+		}))
 	}
+}
+
+var sharedFakeWebCoreVtable = sync.OnceValue(func() [56]uintptr {
+	var vt [56]uintptr
+	initFakeWebIUnknown(&vt)
+	setFakeCOMSlot(&vt, webNavigate, windows.NewCallback(func(this, _ uintptr) uintptr {
+		f := (*fakeWebEventSource)(addrPointer(this))
+		if f.onNavigate != nil {
+			return uintptr(f.onNavigate())
+		}
+		return 0
+	}))
+	registerFakeWebEventPairs(&vt, fakeWebCoreAddMethods)
 	return vt
 })
 
-func newFakeWebEventSource(label string, trace *[]string) *fakeWebEventSource {
+var sharedFakeWebControllerVtable = sync.OnceValue(func() [56]uintptr {
+	var vt [56]uintptr
+	initFakeWebIUnknown(&vt)
+	setFakeCOMSlot(&vt, webCloseController, windows.NewCallback(func(this uintptr) uintptr {
+		f := (*fakeWebEventSource)(addrPointer(this))
+		f.closes++
+		if f.trace != nil {
+			*f.trace = append(*f.trace, f.label+":close")
+		}
+		if f.onClose != nil {
+			f.onClose()
+		}
+		return 0
+	}))
+	setFakeCOMSlot(&vt, webGetCore, windows.NewCallback(func(this, out uintptr) uintptr {
+		f := (*fakeWebEventSource)(addrPointer(this))
+		if f.onGetCore != nil {
+			*(*comObject)(addrPointer(out)) = f.onGetCore()
+			return 0
+		}
+		*(*comObject)(addrPointer(out)) = 0
+		return 0x80004002
+	}))
+	registerFakeWebEventPairs(&vt, fakeWebControllerAddMethods)
+	return vt
+})
+
+func newFakeWebEventSource(vt [56]uintptr, label string, trace *[]string) *fakeWebEventSource {
 	s := &fakeWebEventSource{
-		vt:          sharedFakeWebEventVtable(),
+		vt:          vt,
 		label:       label,
 		trace:       trace,
 		nextToken:   1,
@@ -977,6 +1003,14 @@ func newFakeWebEventSource(label string, trace *[]string) *fakeWebEventSource {
 	s.pinner.Pin(s)
 	s.vtable = uintptr(unsafe.Pointer(&s.vt[0]))
 	return s
+}
+
+func newFakeWebCoreSource(label string, trace *[]string) *fakeWebEventSource {
+	return newFakeWebEventSource(sharedFakeWebCoreVtable(), label, trace)
+}
+
+func newFakeWebControllerSource(label string, trace *[]string) *fakeWebEventSource {
+	return newFakeWebEventSource(sharedFakeWebControllerVtable(), label, trace)
 }
 
 func (s *fakeWebEventSource) obj() comObject { return comObject(uintptr(unsafe.Pointer(s))) }
@@ -1083,9 +1117,9 @@ func TestWin32WebViewBindAndTwoPhaseUnbind(t *testing.T) {
 	defer runtime.UnlockOSThread()
 
 	var trace []string
-	core := newFakeWebEventSource("core", &trace)
+	core := newFakeWebCoreSource("core", &trace)
 	defer core.close()
-	ctrl := newFakeWebEventSource("ctrl", &trace)
+	ctrl := newFakeWebControllerSource("ctrl", &trace)
 	defer ctrl.close()
 
 	p := &plat{windows: make(map[uintptr]*window)}
@@ -1176,7 +1210,7 @@ func TestWin32WebViewBindAndTwoPhaseUnbind(t *testing.T) {
 
 	// Reentrant teardown during bindWebEvents must disconnect/remove/release the new
 	// subscription and return errWebHostClosed.
-	reCore := newFakeWebEventSource("reCore", nil)
+	reCore := newFakeWebCoreSource("reCore", nil)
 	defer reCore.close()
 	reHost := &webHost{
 		w:       w,
@@ -1203,7 +1237,7 @@ func TestWin32WebViewBindAndTwoPhaseUnbind(t *testing.T) {
 }
 
 func TestWin32WebViewRecoveryCommitOrderAndRollbackGuard(t *testing.T) {
-	core := newFakeWebEventSource("rec", nil)
+	core := newFakeWebCoreSource("rec", nil)
 	defer core.close()
 
 	p := &plat{windows: make(map[uintptr]*window)}
@@ -1297,7 +1331,7 @@ func TestWin32WebViewRecoveryCommitOrderAndRollbackGuard(t *testing.T) {
 	}
 
 	// 5. Stale postTerminationWork(termID) must not dispose a newer BrowserLost generation.
-	newCore := newFakeWebEventSource("newCore", nil)
+	newCore := newFakeWebCoreSource("newCore", nil)
 	defer newCore.close()
 	host.core = core.obj()
 	host.session = webSession{phase: webPhaseReady, epoch: 50}
@@ -1317,9 +1351,9 @@ func TestWin32WebViewEventReentrancyGuards(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	core := newFakeWebEventSource("rgCore", nil)
+	core := newFakeWebCoreSource("rgCore", nil)
 	defer core.close()
-	ctrl := newFakeWebEventSource("rgCtrl", nil)
+	ctrl := newFakeWebControllerSource("rgCtrl", nil)
 	defer ctrl.close()
 
 	newHost := func() (*plat, *webHost, *webEventGroup, *win32LifecycleSpyHandler) {

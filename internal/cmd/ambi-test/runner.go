@@ -2101,7 +2101,8 @@ func (r *Runner) runStepWithLogMode(
 	f, err := os.Create(logPath)
 	if err != nil {
 		fmt.Fprintf(termOut, "test.sh: create %s: %v\n", logPath, err)
-		return 1, fmt.Sprintf("create log failed: %v", err), false
+		canceledByAbort := schedCtx.Err() != nil && root.Err() == nil
+		return 1, fmt.Sprintf("create log failed: %v", err), canceledByAbort
 	}
 	stepLog := &syncSafeFile{f: f}
 	unregLog := cleanups.push(func() { _ = stepLog.closeSync() })

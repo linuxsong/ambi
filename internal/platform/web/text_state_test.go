@@ -3,9 +3,57 @@ package web
 import (
 	"math"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
+
+// TestPlainPrintableKeySharedVectors mirrors host.mjs isPlainPrintableKey
+// vectors (test_js_runtime.mjs) so Go translateKey().TextInputCandidate and
+// JS bridge-ownership classification stay mathematically identical.
+func TestPlainPrintableKeySharedVectors(t *testing.T) {
+	at := time.Unix(100, 0)
+	cases := []struct {
+		name     string
+		key      string
+		mods     platform.Modifiers
+		isMac    bool
+		altGraph bool
+		wantCand bool
+	}{
+		{name: "ascii_a", key: "a", wantCand: true},
+		{name: "spacebar_alias", key: "Spacebar", wantCand: true},
+		{name: "cjk_single_rune", key: "你", wantCand: true},
+		{name: "emoji_non_bmp", key: "😀", wantCand: true},
+		{name: "mac_option_printable", key: "ß", mods: platform.ModAlt, isMac: true, wantCand: true},
+		{name: "non_mac_alt_not_candidate", key: "ß", mods: platform.ModAlt, isMac: false, wantCand: false},
+		{name: "altgraph_strips_ctrl_alt", key: "@", mods: platform.ModCtrl | platform.ModAlt, altGraph: true, wantCand: true},
+		{name: "ctrl_a_not_candidate", key: "a", mods: platform.ModCtrl, wantCand: false},
+		{name: "mac_cmd_a_not_candidate", key: "a", mods: platform.ModCmd, isMac: true, wantCand: false},
+		{name: "empty_key", key: "", wantCand: false},
+		{name: "named_enter", key: "Enter", wantCand: false},
+		{name: "del_control", key: "\x7f", wantCand: false},
+		{name: "c1_control", key: "\u0080", wantCand: false},
+		{name: "invalid_surrogate_bytes", key: "\xed\xa0\x80", wantCand: false},
+		{name: "multi_codepoint_ab", key: "ab", wantCand: false},
+		{name: "isolated_modifier", key: "Shift", wantCand: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev, ok := translateKey(ControlMessage{
+				KeyDown:     true,
+				Key:         tc.key,
+				Mods:        tc.mods,
+				KeyIsMac:    tc.isMac,
+				KeyAltGraph: tc.altGraph,
+			}, at)
+			got := ok && ev.TextInputCandidate
+			if got != tc.wantCand {
+				t.Fatalf("cand=%t (ok=%t ev=%+v), want %t", got, ok, ev, tc.wantCand)
+			}
+		})
+	}
+}
 
 func TestSanitizeTextRect(t *testing.T) {
 	nan := float32(math.NaN())

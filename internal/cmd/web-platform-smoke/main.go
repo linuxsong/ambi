@@ -7,10 +7,11 @@
 // via real browser viewport, DPR, focus, visibility, media preference, and
 // pointer/wheel/keyboard events.
 //
-// Three session modes selected by initial viewport width:
+// Four session modes selected by initial viewport width (ADR-084 stage 2A-1):
 //   - Default (e.g. 640x480): Session A (WebGPU + 1B-1 + stageInput1B2 + idle + Quit).
 //   - Width == 641: Session B (ShowFatalMessage + clean exit).
 //   - Width == 643: Session C (no-WebGPU pure input smoke for Firefox/WebKit).
+//   - Width == 645: Session D (stateless TextBridge IME, FocusArbiter, Secure, and 60 KiB cap).
 package main
 
 import (

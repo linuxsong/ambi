@@ -127,6 +127,7 @@ type recordingHandler struct {
 	textTimes     []time.Time
 	preedits      []string
 	preeditCarets []int
+	preeditTimes  []time.Time
 	notedTime     time.Time
 	order         []string
 	focuses       []bool
@@ -193,6 +194,7 @@ func (h *recordingHandler) Text(s string) {
 func (h *recordingHandler) Preedit(s string, caret int) {
 	h.preedits = append(h.preedits, s)
 	h.preeditCarets = append(h.preeditCarets, caret)
+	h.preeditTimes = append(h.preeditTimes, h.notedTime)
 	if h.onPreedit != nil {
 		h.onPreedit(s, caret)
 	}
@@ -1032,6 +1034,68 @@ func TestWindowTextBridgeLifecycleAndReentry(t *testing.T) {
 		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: w.text.sessionGen, TextData: "\x00\x7f"})
 		if len(h.texts) != textCountBeforeCtrl {
 			t.Fatalf("control-only commit delivered text: %v", h.texts)
+		}
+
+		// 8b. Re-entrant SetTextInput or Hide inside TextInputFocused aborts stale Preedit("") clear.
+		curID := w.text.fieldID
+		curGen := w.text.sessionGen
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: curGen, TextData: "r"})
+		preBeforeReFocus := len(h.preedits)
+		h.onTextFocused = func(id string) bool {
+			if id == curID {
+				w.Hide()
+			}
+			return true
+		}
+		w.SetTextInput(&platform.TextInput{ID: "fieldReHide", X: 1, Y: 1, W: 50, H: 20})
+		h.onTextFocused = nil
+		if w.shown || len(h.preedits) != preBeforeReFocus {
+			t.Fatalf("TextInputFocused reentrant Hide leaked Preedit: shown=%t pre=%v", w.shown, h.preedits[preBeforeReFocus:])
+		}
+		w.Activate()
+		curID = w.text.fieldID
+		curGen = w.text.sessionGen
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: curGen, TextData: "s"})
+		preBeforeReSwap := len(h.preedits)
+		h.onTextFocused = func(id string) bool {
+			if id == curID {
+				w.SetTextInput(&platform.TextInput{ID: "fieldReSwap2", X: 2, Y: 2, W: 50, H: 20})
+			}
+			return true
+		}
+		w.SetTextInput(&platform.TextInput{ID: "fieldReSwap1", X: 1, Y: 1, W: 50, H: 20})
+		h.onTextFocused = nil
+		if w.text.fieldID != "fieldReSwap2" || len(h.preedits) != preBeforeReSwap {
+			t.Fatalf("TextInputFocused reentrant SetTextInput failed: field=%q pre=%v", w.text.fieldID, h.preedits[preBeforeReSwap:])
+		}
+
+		// 8c. Hide() with re-entrant Activate() inside cancelActiveInput aborts Hide and keeps IME active.
+		p.applyControlMessage(ControlMessage{
+			Type: MsgPointer, PointerPhase: platform.PointerDown, PointerType: platform.PointerMouse,
+			Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, X: 10, Y: 10,
+		})
+		h.onPointer = func(ev platform.PointerEvent) {
+			if ev.Phase == platform.PointerCancel {
+				w.Activate()
+			}
+		}
+		w.Hide()
+		h.onPointer = nil
+		if !w.shown || w.text.mode != textModeIME {
+			t.Fatalf("reentrant Activate inside Hide broke IME: shown=%t mode=%d", w.shown, w.text.mode)
+		}
+
+		// 8d. Under -tags ambi_metrics, deliverPreedit propagates NoteInputTime and clears it afterward.
+		nowMs := p.workerNowEpochMs()
+		preTimesBefore := len(h.preeditTimes)
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: w.text.sessionGen, TextCaretU16: 1, TextData: "m", TimestampMs: nowMs})
+		if platform.MeasureInputTime {
+			if len(h.preeditTimes) != preTimesBefore+1 || h.preeditTimes[preTimesBefore].IsZero() {
+				t.Fatalf("deliverPreedit lost NoteInputTime under ambi_metrics: %v", h.preeditTimes[preTimesBefore:])
+			}
+			if !h.notedTime.IsZero() {
+				t.Fatalf("NoteInputTime was not cleared after deliverPreedit: %v", h.notedTime)
+			}
 		}
 
 		// 12. Close clears declared state and deactivates without emitting Preedit.

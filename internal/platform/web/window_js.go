@@ -212,6 +212,7 @@ func (w *Window) checkTextTarget(sessionGen uint64, fieldID string, cancelGen ui
 func (w *Window) reconcileTextInput(emitPreeditClear, isFieldSwitch, metaChanged bool, prevFieldID string) {
 	cancelGen := w.input.cancelGen
 	sessionChanged, prevComposing, snap, shouldSend := w.text.applyTransition(w.textActive(), metaChanged)
+	nextGen, nextMode, nextFieldID := w.text.sessionGen, w.text.mode, w.text.fieldID
 	if shouldSend {
 		w.plat.callHostSafe("setTextInput", snap.toJSMap())
 	}
@@ -221,7 +222,8 @@ func (w *Window) reconcileTextInput(emitPreeditClear, isFieldSwitch, metaChanged
 	if isFieldSwitch && !w.fieldStillFocused(prevFieldID) {
 		return
 	}
-	if w.closed || w.plat.quitRequested.Load() || w.input.cancelGen != cancelGen {
+	if w.closed || w.plat.quitRequested.Load() || w.input.cancelGen != cancelGen ||
+		w.text.sessionGen != nextGen || w.text.mode != nextMode || w.text.fieldID != nextFieldID {
 		return
 	}
 	w.handler.Preedit("", 0)

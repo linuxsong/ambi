@@ -118,6 +118,7 @@ const TEXTAREA_ALLOWED_INPUT_TYPES = new Set([
   "deleteCompositionText",
   "insertFromDictation",
 ]);
+const ISOLATED_MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph"]);
 const APP_PREVENT_LETTERS = new Set(["s", "f", "p", "o", "a", "z", "y", "g", "k"]);
 const textEncoder = new TextEncoder();
 
@@ -630,12 +631,13 @@ function createTextBridge(deps) {
     const old = editContext;
     editContext = null;
     const c = getCanvas();
-    if (c && c.editContext === old) {
-      try {
+    try {
+      clearEditContextValue(old);
+      if (c && c.editContext === old) {
         c.editContext = null;
-      } catch {
-        // Ignore teardown errors on detached canvases.
       }
+    } catch {
+      // Ignore teardown errors on detached canvases.
     }
   }
 
@@ -697,6 +699,7 @@ function createTextBridge(deps) {
       return;
     }
     if (backend === "textarea" && textarea) {
+      textarea.enterKeyHint = snap.multiline ? "enter" : "done";
       positionTextarea(textarea, snap);
     }
   }
@@ -719,7 +722,11 @@ function createTextBridge(deps) {
     destroyEditContext();
 
     const c = getCanvas();
-    if (!c) return;
+    if (!c) {
+      state = BRIDGE_OFF;
+      lastSnap = null;
+      return;
+    }
     const ec = new win.EditContext({ text: "", selectionStart: 0, selectionEnd: 0 });
     const ctrl = new AbortController();
     const { signal } = ctrl;
@@ -735,10 +742,8 @@ function createTextBridge(deps) {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       const raw = String(ec.text ?? "");
       if (composing) {
-        const truncated = truncateUTF8Bytes(raw, MAX_TEXT_PAYLOAD_BYTES);
-        const selEnd = typeof ev?.selectionEnd === "number" ? ev.selectionEnd : truncated.length;
-        const caret = clampFinite(selEnd, 0, truncated.length, truncated.length) | 0;
-        sendControl(encodeTextPreedit(activeGen, caret, truncated, eventTimestampMs(ev)));
+        const selEnd = typeof ev?.selectionEnd === "number" ? ev.selectionEnd : null;
+        sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));
         return;
       }
       const origin = consumePendingKey();
@@ -760,8 +765,8 @@ function createTextBridge(deps) {
       sendControl(encodeTextPreedit(activeGen, 0, "", eventTimestampMs(ev)));
     }, { signal });
 
-    // Sample focus ownership before replacing textarea so cross-sessionGen
-    // transitions from oldTa still count as app-owned focus.
+    // Sample focus ownership before replacing EditContext so transitions stay
+    // aligned with the active app-owned node.
     const shouldFocus = shouldAutoFocus();
     bridgeAbortCtrl = ctrl;
     editContext = ec;
@@ -780,10 +785,17 @@ function createTextBridge(deps) {
     abortSession();
     clearPendingKey();
 
-    if (!doc || typeof doc.createElement !== "function") return;
+    if (!doc || typeof doc.createElement !== "function") {
+      destroyTextarea(false);
+      state = BRIDGE_OFF;
+      lastSnap = null;
+      return;
+    }
     const oldTa = textarea;
     const nextTa = doc.createElement("textarea");
     applyTextareaStyles(nextTa);
+    // Soft-keyboard hint only; physical Enter always routes through Handler.Key.
+    nextTa.enterKeyHint = snap.multiline ? "enter" : "done";
     positionTextarea(nextTa, snap);
     const parent = getContainer() || doc.body;
     if (parent && typeof parent.appendChild === "function") {
@@ -811,8 +823,7 @@ function createTextBridge(deps) {
     nextTa.addEventListener("compositionupdate", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       const raw = typeof ev?.data === "string" ? ev.data : String(nextTa.value ?? "");
-      const truncated = truncateUTF8Bytes(raw, MAX_TEXT_PAYLOAD_BYTES);
-      sendControl(encodeTextPreedit(activeGen, truncated.length, truncated, eventTimestampMs(ev)));
+      sendControl(encodeTextPreedit(activeGen, null, raw, eventTimestampMs(ev)));
     }, { signal });
 
     nextTa.addEventListener("compositionend", (ev) => {
@@ -829,8 +840,13 @@ function createTextBridge(deps) {
     }, { signal });
 
     nextTa.addEventListener("input", (ev) => {
-      if (signal.aborted || state !== BRIDGE_ACTIVE || composing || ev?.isComposing) return;
+      if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       const raw = String(nextTa.value ?? "");
+      if (composing || ev?.isComposing) {
+        const selEnd = typeof nextTa.selectionEnd === "number" ? nextTa.selectionEnd : null;
+        sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));
+        return;
+      }
       if (raw.length === 0) return;
       const origin = consumePendingKey();
       nextTa.value = "";
@@ -1509,6 +1525,7 @@ export function createHostController(env = {}) {
       textBridge.recordSuppressedCode(ev?.code);
       return;
     }
+    textBridge?.consumeSuppressedCode(ev?.code);
     const prevent = shouldPreventKeyDefault(ev, syncPolicyBits, isMac, bridgeActive, bridgeComposing);
     if (prevent && typeof ev.preventDefault === "function") {
       ev.preventDefault();
@@ -1522,6 +1539,8 @@ export function createHostController(env = {}) {
     if (bridgeMeta) {
       pendingKeySeq = bridgeMeta.keySeq;
       pendingKeyCode = typeof ev?.code === "string" ? ev.code : "";
+    } else if (!ISOLATED_MODIFIER_KEYS.has(typeof ev?.key === "string" ? ev.key : "")) {
+      clearPendingKey();
     }
     sendControl(buf);
   }
@@ -1530,7 +1549,7 @@ export function createHostController(env = {}) {
     trackPhysicalCtrl(ev, false);
     if (!canHandleKeyboard(ev)) return;
     const code = typeof ev?.code === "string" ? ev.code : "";
-    if (code !== "" && code === pendingKeyCode) {
+    if (pendingKeySeq !== 0 && code === pendingKeyCode) {
       clearPendingKey();
     }
     if (textBridge?.consumeSuppressedCode(code)) {
@@ -1771,7 +1790,7 @@ export function createHostController(env = {}) {
         if (!fatalShown) applySyncPolicy(msg.bits, msg.gen);
         break;
       case "setTextInput":
-        if (!fatalShown) textBridge?.applySnapshot(msg);
+        if (!fatalShown && !(pageSuspended && msg.active)) textBridge?.applySnapshot(msg);
         break;
       case "showFatal":
         mountFatal(msg.title, msg.message);

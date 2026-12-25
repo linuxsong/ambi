@@ -906,6 +906,16 @@ async function testWorkerModule(mod) {
   const badResCom = new Uint8Array(encodeTextCommitPacket(1, 0, "a"));
   badResCom[6] = 1; // reserved2
   rtBad.enqueueMessage(badResCom.buffer);
+  // Commit > 61440 bytes and unsafe sessionGen > 2^53 - 1 must be rejected.
+  const overCom = new Uint8Array(24 + 61441);
+  const ocdv = new DataView(overCom.buffer);
+  ocdv.setUint8(0, 10);
+  ocdv.setUint16(2, 61441, true);
+  writeSafeU64LE(ocdv, 8, 1);
+  rtBad.enqueueMessage(overCom.buffer);
+  const unsafeCom = new Uint8Array(encodeTextCommitPacket(1, 0, "a"));
+  new DataView(unsafeCom.buffer).setUint32(12, 0x00200000, true);
+  rtBad.enqueueMessage(unsafeCom.buffer);
   assert.equal(rtBad.getState().edgeQueueBytes, 0);
   assert.equal(rtBad.getState().terminalSent, false);
   const badOkRecv = [];
@@ -1482,6 +1492,24 @@ async function testTextBridgeDualPaths(mod) {
   winTarget.emit("keyup", makePreventableEvent({ key: "Enter", code: "Enter", keyCode: 13, target: canvas, timeStamp: 21 }));
   assert.equal(posted.length, beforeCompKey);
 
+  // If a composing keyup was dropped, a subsequent non-composing keydown on the
+  // same physical code invalidates the stale suppression entry so keyup passes.
+  winTarget.emit("keydown", makePreventableEvent({ key: "Enter", code: "Enter", keyCode: 229, target: canvas, timeStamp: 22 }));
+  const beforeFreshEnter = posted.length;
+  winTarget.emit("keydown", makePreventableEvent({ key: "Enter", code: "Enter", keyCode: 13, target: canvas, timeStamp: 23 }));
+  winTarget.emit("keyup", makePreventableEvent({ key: "Enter", code: "Enter", keyCode: 13, target: canvas, timeStamp: 24 }));
+  assert.equal(posted.length - beforeFreshEnter, 2);
+
+  // 60 KiB preedit truncation clamps selectionEnd onto a valid UTF-16 codepoint boundary.
+  const beforeBigPre = posted.length;
+  ec1.emit("compositionstart", {});
+  ec1.text = "😀".repeat(20000);
+  ec1.emit("textupdate", { selectionEnd: 50000, timeStamp: 24.5 });
+  const bigPreDV = new DataView(posted[beforeBigPre]);
+  assert.equal(bigPreDV.getUint16(2, true), 61440);
+  assert.equal(bigPreDV.getUint32(4, true), 30720);
+  ec1.emit("compositionend", { timeStamp: 24.6 });
+
   // Non-composing bridge key pairs keySeq with textupdate commit and clears empty slot.
   const beforePlain = posted.length;
   winTarget.emit("keydown", makePreventableEvent({ key: "a", code: "KeyA", target: canvas, timeStamp: 25 }));
@@ -1496,25 +1524,74 @@ async function testTextBridgeDualPaths(mod) {
   assert.equal(comDV.getUint16(4, true), seq);
   assert.equal(ec1.text, "");
 
-  // Keyup clears pendingKey when textupdate never arrived.
+  // pendingKeySeq cleanup boundaries:
+  // - unrelated named keyup does not clear pendingKeySeq
+  // - isolated modifier keydown does not clear pendingKeySeq
+  // - non-modifier non-bridge keydown clears pendingKeySeq
+  // - empty-code keyup clears empty-code pendingKeySeq
   winTarget.emit("keydown", makePreventableEvent({ key: "b", code: "KeyB", target: canvas, timeStamp: 27 }));
+  const pendingB = ctrl.getState().pendingKeySeq;
+  assert.ok(pendingB >= 1);
+  winTarget.emit("keyup", makePreventableEvent({ key: "z", code: "KeyZ", target: canvas, timeStamp: 27.1 }));
+  assert.equal(ctrl.getState().pendingKeySeq, pendingB);
+  winTarget.emit("keydown", makePreventableEvent({ key: "Shift", code: "ShiftLeft", shiftKey: true, target: canvas, timeStamp: 27.2 }));
+  assert.equal(ctrl.getState().pendingKeySeq, pendingB);
+  winTarget.emit("keydown", makePreventableEvent({ key: "ArrowLeft", code: "ArrowLeft", target: canvas, timeStamp: 27.3 }));
+  assert.equal(ctrl.getState().pendingKeySeq, 0);
+  winTarget.emit("keydown", makePreventableEvent({ key: "c", code: "", target: canvas, timeStamp: 27.4 }));
   assert.ok(ctrl.getState().pendingKeySeq >= 1);
-  winTarget.emit("keyup", makePreventableEvent({ key: "b", code: "KeyB", target: canvas, timeStamp: 28 }));
+  winTarget.emit("keyup", makePreventableEvent({ key: "c", code: "", target: canvas, timeStamp: 27.5 }));
   assert.equal(ctrl.getState().pendingKeySeq, 0);
 
-  // Cross-sessionGen rebuild aborts old EditContext listeners and creates a new instance.
+  // nextKeySeq wraps cleanly from 65535 -> 1 (never 0).
+  let prevSeq = ctrl.getState().pendingKeySeq;
+  for (let i = 0; i < 65536; i += 1) {
+    winTarget.emit("keydown", makePreventableEvent({ key: "a", code: "KeyA", target: canvas, timeStamp: 28 }));
+    const curSeq = ctrl.getState().pendingKeySeq;
+    assert.ok(curSeq >= 1 && curSeq <= 65535);
+    if (prevSeq === 65535) {
+      assert.equal(curSeq, 1);
+      break;
+    }
+    prevSeq = curSeq;
+  }
+  assert.equal(prevSeq, 65535);
+
+  // Cross-sessionGen rebuild clears old EditContext plaintext/selection, aborts listeners, and creates a new instance.
+  ec1.text = "secret-ec1";
+  ec1.selectionStart = 3;
+  ec1.selectionEnd = 6;
   workerRef.onmessage({ data: { type: "setTextInput", active: true, multiline: true, sessionGen: 2, x: 1, y: 2, w: 50, h: 40, caretX: 1, caretY: 2, caretH: 20 } });
   assert.equal(createdECs.length, 2);
+  assert.equal(ec1.text, "");
+  assert.equal(ec1.selectionStart, 0);
+  assert.equal(ec1.selectionEnd, 0);
   const beforeOldEv = posted.length;
   ec1.text = "stale";
   ec1.emit("compositionend", { timeStamp: 30 });
   assert.equal(posted.length, beforeOldEv);
 
-  // Deactivate on higher sessionGen clears canvas.editContext; stale gen < 2 ignored.
-  workerRef.onmessage({ data: { type: "setTextInput", active: true, multiline: true, sessionGen: 1, x: 0, y: 0, w: 10, h: 10, caretX: 0, caretY: 0, caretH: 0 } });
-  assert.equal(ctrl.getState().textBridgeSessionGen, 2);
-  workerRef.onmessage({ data: { type: "setTextInput", active: false, multiline: false, sessionGen: 3, x: 0, y: 0, w: 0, h: 0, caretX: 0, caretY: 0, caretH: 0 } });
+  // pageSuspended ignores active setTextInput snapshots.
+  winTarget.emit("pagehide", { persisted: true });
   assert.equal(canvas.editContext, null);
+  assert.equal(createdECs[1].text, "");
+  workerRef.onmessage({ data: { type: "setTextInput", active: true, multiline: false, sessionGen: 4, x: 0, y: 0, w: 10, h: 10, caretX: 0, caretY: 0, caretH: 0 } });
+  assert.equal(canvas.editContext, null);
+  winTarget.emit("pageshow", { persisted: true });
+
+  // Reactivate on gen=3, put text, then deactivate clears text/selection and canvas.editContext; stale gen < 3 ignored.
+  workerRef.onmessage({ data: { type: "setTextInput", active: true, multiline: true, sessionGen: 3, x: 1, y: 2, w: 50, h: 40, caretX: 1, caretY: 2, caretH: 20 } });
+  const ec3 = createdECs[2];
+  ec3.text = "bye-secret";
+  ec3.selectionStart = 2;
+  ec3.selectionEnd = 5;
+  workerRef.onmessage({ data: { type: "setTextInput", active: true, multiline: true, sessionGen: 1, x: 0, y: 0, w: 10, h: 10, caretX: 0, caretY: 0, caretH: 0 } });
+  assert.equal(ctrl.getState().textBridgeSessionGen, 3);
+  workerRef.onmessage({ data: { type: "setTextInput", active: false, multiline: false, sessionGen: 4, x: 0, y: 0, w: 0, h: 0, caretX: 0, caretY: 0, caretH: 0 } });
+  assert.equal(canvas.editContext, null);
+  assert.equal(ec3.text, "");
+  assert.equal(ec3.selectionStart, 0);
+  assert.equal(ec3.selectionEnd, 0);
   assert.equal(ctrl.getState().textBridgeActive, false);
   ctrl.finalize(0, "");
 
@@ -1565,33 +1642,53 @@ async function testTextBridgeDualPaths(mod) {
   const ta1 = createdTAs[0];
   assert.equal(doc2.activeElement, ta1);
   assert.equal(ctrl2.getState().hasTextarea, true);
+  assert.equal(ta1.enterKeyHint, "done");
 
-  // canvas mousedown while textarea focused prevents focus stealing.
+  // canvas mousedown and pointerdown while textarea focused do not steal focus.
   const md = makePreventableEvent({ button: 0 });
   canvas2.emit("mousedown", md);
   assert.equal(md.defaultPrevented, true);
+  canvas2.emit("pointerdown", { pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: 20, clientY: 20, timeStamp: 5 });
+  assert.equal(doc2.activeElement, ta1);
+  canvas2.emit("pointerup", { pointerId: 1, pointerType: "mouse", button: 0, buttons: 0, clientX: 20, clientY: 20, timeStamp: 6 });
 
-  // beforeinput allowlist: insertText allowed, deleteContentBackward prevented when !composing.
-  const allowBI = makePreventableEvent({ inputType: "insertText", isComposing: false });
-  ta1.emit("beforeinput", allowBI);
-  assert.equal(allowBI.defaultPrevented, false);
+  // beforeinput allowlist: all 6 allowed types + empty inputType pass; deleteContentBackward prevented when !composing.
+  for (const okType of [
+    "",
+    "insertText",
+    "insertCompositionText",
+    "insertReplacementText",
+    "insertFromComposition",
+    "deleteCompositionText",
+    "insertFromDictation",
+  ]) {
+    const allowBI = makePreventableEvent({ inputType: okType, isComposing: false });
+    ta1.emit("beforeinput", allowBI);
+    assert.equal(allowBI.defaultPrevented, false, `inputType=${okType}`);
+  }
   const blockBI = makePreventableEvent({ inputType: "deleteContentBackward", isComposing: false });
   ta1.emit("beforeinput", blockBI);
   assert.equal(blockBI.defaultPrevented, true);
 
-  // Composition on textarea never writes ta.value during compositionupdate; compositionend reads & clears.
+  // Composition on textarea never writes ta.value during compositionupdate; composing input syncs mid-caret.
   const beforeTA = posted2.length;
   ta1.emit("compositionstart", {});
   ta1.emit("compositionupdate", { data: "zhong", timeStamp: 10 });
   assert.equal(new Uint8Array(posted2[beforeTA])[0], 9);
+  ta1.value = "nihao";
+  ta1.selectionEnd = 2;
+  ta1.emit("input", { isComposing: true, inputType: "insertCompositionText", timeStamp: 10.5 });
+  const midPreDV = new DataView(posted2[beforeTA + 1]);
+  assert.equal(midPreDV.getUint8(0), 9);
+  assert.equal(midPreDV.getUint32(4, true), 2);
   ta1.value = "中";
   ta1.emit("compositionend", { timeStamp: 11 });
   assert.equal(ta1.value, "");
-  assert.equal(new Uint8Array(posted2[beforeTA + 1])[0], 10);
+  assert.equal(new Uint8Array(posted2[beforeTA + 2])[0], 10);
   ta1.emit("compositionstart", {});
   ta1.value = "";
   ta1.emit("compositionend", { timeStamp: 12 });
-  assert.equal(new Uint8Array(posted2[beforeTA + 2])[0], 9);
+  assert.equal(new Uint8Array(posted2[beforeTA + 3])[0], 9);
 
   // Non-composing input pairs pendingKeySeq and clears ta.value.
   const beforeTAInput = posted2.length;
@@ -1601,10 +1698,11 @@ async function testTextBridgeDualPaths(mod) {
   assert.equal(ta1.value, "");
   assert.equal(new Uint8Array(posted2[beforeTAInput + 1])[0], 10);
 
-  // Cross-sessionGen rebuild focuses ta2 before disabling/removing ta1; ta1 late events ignored.
+  // Cross-sessionGen rebuild focuses ta2 (multiline enterKeyHint="enter") before disabling/removing ta1; ta1 late events ignored.
   worker2.onmessage({ data: { type: "setTextInput", active: true, multiline: true, sessionGen: 2, x: 5, y: 5, w: 80, h: 40, caretX: 5, caretY: 5, caretH: 20 } });
   const ta2 = createdTAs[1];
   assert.equal(doc2.activeElement, ta2);
+  assert.equal(ta2.enterKeyHint, "enter");
   assert.equal(ta1.disabled, true);
   assert.equal(ta1.removed, true);
   const beforeLate = posted2.length;
@@ -1702,12 +1800,16 @@ async function main() {
     ["host:focus_arbiter_focusout_related", hostCov, hostSource, "syncFocusState(ev.relatedTarget);", "function bindInputs() {"],
     ["host:isPlainPrintableKey_emoji_guard", hostCov, hostSource, "if (cp === undefined || k.length !== (cp > 0xffff ? 2 : 1)) return false;", "export function isPlainPrintableKey(ev, isMac) {", "return false;"],
     ["host:truncateUTF8Bytes_loop", hostCov, hostSource, "if (used + bytes > maxBytes) break;", "export function truncateUTF8Bytes(raw, maxBytes) {", "break;"],
-    ["host:editcontext_textupdate_preedit", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, caret, truncated, eventTimestampMs(ev)));", "function activateEditContext(snap) {"],
+    ["host:editcontext_textupdate_preedit", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));", "function activateEditContext(snap) {"],
     ["host:editcontext_textupdate_commit", hostCov, hostSource, "const origin = consumePendingKey();", "function activateEditContext(snap) {"],
     ["host:editcontext_compend_cancel", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, 0, \"\", eventTimestampMs(ev)));", "function activateEditContext(snap) {"],
+    ["host:destroyEditContext_clear", hostCov, hostSource, "clearEditContextValue(old);", "function destroyEditContext() {"],
+    ["host:handleKeyDown_clear_suppressed", hostCov, hostSource, "textBridge?.consumeSuppressedCode(ev?.code);", "function handleKeyDown(ev) {"],
+    ["host:handleKeyDown_clear_pending", hostCov, hostSource, "clearPendingKey();", "function handleKeyDown(ev) {"],
     ["host:textarea_beforeinput_block", hostCov, hostSource, "if (typeof ev.preventDefault === \"function\") ev.preventDefault();", "function activateTextarea(snap) {"],
-    ["host:textarea_compupdate_preedit", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, truncated.length, truncated, eventTimestampMs(ev)));", "function activateTextarea(snap) {"],
+    ["host:textarea_compupdate_preedit", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, null, raw, eventTimestampMs(ev)));", "function activateTextarea(snap) {"],
     ["host:textarea_compend_cancel", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, 0, \"\", eventTimestampMs(ev)));", "function activateTextarea(snap) {"],
+    ["host:textarea_input_composing_preedit", hostCov, hostSource, "sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));", "function activateTextarea(snap) {"],
     ["host:textarea_input_commit", hostCov, hostSource, "const origin = consumePendingKey();", "function activateTextarea(snap) {"],
     ["host:textarea_mousedown_no_steal", hostCov, hostSource, "if (typeof ev?.preventDefault === \"function\") ev.preventDefault();", "function handleCanvasMouseDown(ev) {"],
     ["host:composing_suppressed_keyup", hostCov, hostSource, "if (textBridge?.consumeSuppressedCode(code)) {\n      return;\n    }", "function handleKeyUp(ev) {", "return;"],

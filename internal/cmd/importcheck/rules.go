@@ -515,8 +515,9 @@ func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 				imp == gpuPkg+"/webgpu" ||
 				imp == gpuPkg+"/browser" ||
 				imp == modPrefix+"/internal/platform" ||
-				imp == modPrefix+"/internal/scene"
-		}, "web-gpu-smoke uses stdlib (without syscall/js), gpu, webgpu, gpu/browser, platform and scene only")
+				imp == modPrefix+"/internal/scene" ||
+				imp == modPrefix+"/internal/swrender"
+		}, "web-gpu-smoke uses stdlib (without syscall/js), gpu, webgpu, gpu/browser, platform, scene and swrender only")
 	}
 	if inWebPlat {
 		c.onlyAllowedAll(p, func(imp string) bool {

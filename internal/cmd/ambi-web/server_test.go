@@ -81,6 +81,8 @@ func TestWriteLoadBundleAndHandler(t *testing.T) {
 		{"/host.mjs", http.StatusOK, "text/javascript; charset=utf-8"},
 		{"/worker.mjs", http.StatusOK, "text/javascript; charset=utf-8"},
 		{"/gpu_executor.mjs", http.StatusOK, "text/javascript; charset=utf-8"},
+		{"/webgl2_executor.mjs", http.StatusOK, "text/javascript; charset=utf-8"},
+		{"/webgl2_shaders_gen.mjs", http.StatusOK, "text/javascript; charset=utf-8"},
 		{"/wasm_exec.js", http.StatusOK, "text/javascript; charset=utf-8"},
 		{"/app.wasm", http.StatusOK, "application/wasm"},
 		{"/missing.js", http.StatusNotFound, ""},

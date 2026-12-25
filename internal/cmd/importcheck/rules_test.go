@@ -693,13 +693,20 @@ func TestRulesMatrixTable(t *testing.T) {
 			spec: loadSpec{target: js, cgoEnabled: "0"},
 			pkg: pkgInfo{
 				ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke",
-				Imports:    []string{"fmt", gpuPkg, gpuPkg + "/webgpu", gpuPkg + "/browser", modPrefix + "/internal/platform", modPrefix + "/internal/scene"},
+				Imports:    []string{"fmt", gpuPkg, gpuPkg + "/webgpu", gpuPkg + "/browser", modPrefix + "/internal/platform", modPrefix + "/internal/scene", modPrefix + "/internal/swrender"},
 			},
 		},
 		{
 			name:     "web_gpu_smoke_rejects_syscall_js_import",
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", Imports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "web-gpu-smoke uses stdlib (without syscall/js)",
+		},
+		{
+			name:     "web_gpu_smoke_rejects_layout_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", Imports: []string{modPrefix + "/internal/layout"}},
 			wantFail: true,
 			wantSub:  "web-gpu-smoke uses stdlib (without syscall/js)",
 		},

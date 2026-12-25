@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Zero-node_modules Playwright Chromium Module Worker + OffscreenCanvas WebGPU
-smoke test for ADR-084 stage 1A.
+smoke test for ADR-084 stages 1A and 5A-2.
+
+Also verifies via server-side atomic request counters that WebGPU success
+never requests /webgl2_executor.mjs or /webgl2_shaders_gen.mjs (with positive
+controls confirming /gpu_executor.mjs, /worker.mjs, and /smoke.wasm are served).
 """
 
 from __future__ import annotations
@@ -19,10 +23,12 @@ from playwright.sync_api import sync_playwright
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXECUTOR_JS = REPO_ROOT / "internal" / "gpu" / "browser" / "js" / "gpu_executor.mjs"
+WEBGL2_EXECUTOR_JS = REPO_ROOT / "internal" / "gpu" / "browser" / "js" / "webgl2_executor.mjs"
+WEBGL2_SHADERS_JS = REPO_ROOT / "internal" / "gpu" / "browser" / "js" / "webgl2_shaders_gen.mjs"
 
 INDEX_HTML = """<!doctype html>
 <html>
-<head><meta charset="utf-8"><title>ADR-084 Stage 1A WebGPU Smoke</title></head>
+<head><meta charset="utf-8"><link rel="icon" href="data:,"><title>ADR-084 WebGPU Smoke</title></head>
 <body>
 <canvas id="c" width="256" height="256"></canvas>
 <script type="module">
@@ -119,13 +125,19 @@ def build_smoke_wasm(out_path: Path) -> None:
     )
 
 
-class QuietHandler(http.server.BaseHTTPRequestHandler):
-    def __init__(self, *args, routes=None, **kwargs):
+class CountingHandler(http.server.BaseHTTPRequestHandler):
+    def __init__(self, *args, routes=None, counts=None, counts_lock=None, **kwargs):
         self.routes = routes or {}
+        self.counts = counts
+        self.counts_lock = counts_lock
         super().__init__(*args, **kwargs)
 
     def do_GET(self):
-        entry = self.routes.get(self.path)
+        path = self.path.split("?", 1)[0]
+        if self.counts is not None and self.counts_lock is not None:
+            with self.counts_lock:
+                self.counts[path] = self.counts.get(path, 0) + 1
+        entry = self.routes.get(path)
         if entry is None:
             self.send_response(404)
             self.end_headers()
@@ -152,10 +164,14 @@ def main() -> int:
             "/": ("text/html; charset=utf-8", INDEX_HTML.encode("utf-8")),
             "/worker.mjs": ("text/javascript; charset=utf-8", WORKER_MJS.encode("utf-8")),
             "/gpu_executor.mjs": ("text/javascript; charset=utf-8", EXECUTOR_JS.read_bytes()),
+            "/webgl2_executor.mjs": ("text/javascript; charset=utf-8", WEBGL2_EXECUTOR_JS.read_bytes()),
+            "/webgl2_shaders_gen.mjs": ("text/javascript; charset=utf-8", WEBGL2_SHADERS_JS.read_bytes()),
             "/wasm_exec.js": ("text/javascript; charset=utf-8", wasm_exec_path.read_bytes()),
             "/smoke.wasm": ("application/wasm", wasm_path.read_bytes()),
         }
-        handler = functools.partial(QuietHandler, routes=routes)
+        counts: dict[str, int] = {}
+        counts_lock = threading.Lock()
+        handler = functools.partial(CountingHandler, routes=routes, counts=counts, counts_lock=counts_lock)
         with socketserver.TCPServer(("127.0.0.1", 0), handler) as httpd:
             port = httpd.server_address[1]
             thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -200,8 +216,10 @@ def main() -> int:
 
             required = [
                 "SMOKE_STEP readback_6_pipelines PASS",
+                "SMOKE_STEP readback_quad_clip PASS",
                 "SMOKE_STEP atlas_copy evictions=",
                 "SMOKE_STEP steady_surface frames=6 flushes=6 PASS",
+                "SMOKE_STEP default_surface_quad_clip PASS",
                 "SMOKE_STEP validation_scope errors=0 PASS",
                 "SMOKE_OK live_js_funcs=0",
             ]
@@ -222,7 +240,19 @@ def main() -> int:
             if missing:
                 print(f"FAIL: missing required smoke markers: {missing}", file=sys.stderr)
                 return 1
-            print("ALL PLAYWRIGHT 7-PIPELINE WEBGPU SMOKE ASSERTIONS PASSED (0 SKIP)", flush=True)
+
+            with counts_lock:
+                snap = dict(counts)
+            print(f"HTTP_COUNTS {snap}", flush=True)
+            for pos in ("/gpu_executor.mjs", "/worker.mjs", "/smoke.wasm"):
+                if snap.get(pos, 0) < 1:
+                    print(f"FAIL: positive control {pos} count={snap.get(pos, 0)}, want >= 1", file=sys.stderr)
+                    return 1
+            for neg in ("/webgl2_executor.mjs", "/webgl2_shaders_gen.mjs"):
+                if snap.get(neg, 0) != 0:
+                    print(f"FAIL: lazy WebGL2 asset {neg} requested on WebGPU path: count={snap.get(neg, 0)}", file=sys.stderr)
+                    return 1
+            print("ALL PLAYWRIGHT 7-PIPELINE WEBGPU SMOKE ASSERTIONS PASSED (0 SKIP, 0 WEBGL2 REQUESTS)", flush=True)
             return 0
 
 

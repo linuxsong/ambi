@@ -11,6 +11,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
@@ -22,6 +25,7 @@ import (
 	"github.com/linuxsong/ambi/internal/gpu/browser"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
+	"github.com/linuxsong/ambi/internal/swrender"
 )
 
 const (
@@ -147,6 +151,56 @@ func buildBigGlyphScene(glyphIDs ...uint32) *scene.Scene {
 	return &sc
 }
 
+func buildQuadClipScene() *scene.Scene {
+	var sc scene.Scene
+	sc.Reset(smokeWidth, smokeHeight, scene.Color{R: 0, G: 0, B: 0, A: 1})
+
+	// Top-left quadrant: red quad clipped to a smaller 48x48 box (verifies top-left origin + scissor).
+	sc.PushClip(scene.Rect{X: 16, Y: 16, W: 48, H: 48})
+	sc.AddQuad(scene.Quad{
+		Bounds: scene.Rect{X: 8, Y: 8, W: 100, H: 100},
+		Fill:   scene.Color{R: 1, G: 0, B: 0, A: 1},
+	})
+	sc.PopClip()
+
+	// Top-right quadrant: green quad under inset clip (insets > 0 elliptical inner contour).
+	sc.PushInsetClip(scene.Rect{X: 144, Y: 16, W: 96, H: 96}, scene.UniformRadii(24), [4]float32{6, 6, 6, 6})
+	sc.AddQuad(scene.Quad{
+		Bounds: scene.Rect{X: 144, Y: 16, W: 96, H: 96},
+		Fill:   scene.Color{R: 0, G: 1, B: 0, A: 1},
+	})
+	sc.PopClip()
+
+	// Bottom-left quadrant: blue quad (verifies R/B channel order and Y orientation).
+	sc.AddQuad(scene.Quad{
+		Bounds: scene.Rect{X: 16, Y: 144, W: 96, H: 96},
+		Fill:   scene.Color{R: 0, G: 0, B: 1, A: 1},
+	})
+
+	// Bottom-right quadrant: yellow quad under rounded clip (verifies RGBA32F mask_tex + gl_FragCoord Y-flip).
+	sc.PushRoundedClip(scene.Rect{X: 144, Y: 144, W: 96, H: 96}, scene.UniformRadii(24))
+	sc.AddQuad(scene.Quad{
+		Bounds: scene.Rect{X: 144, Y: 144, W: 96, H: 96},
+		Fill:   scene.Color{R: 1, G: 1, B: 0, A: 1},
+	})
+	sc.PopClip()
+	return &sc
+}
+
+func dumpFrameRGBA(name string, img *image.RGBA) {
+	if os.Getenv("AMBI_SMOKE_DUMP_PIXELS") != "1" || img == nil {
+		return
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	tight := make([]byte, w*h*4)
+	for y := range h {
+		copy(tight[y*w*4:(y+1)*w*4], img.Pix[y*img.Stride:y*img.Stride+w*4])
+	}
+	sum := sha256.Sum256(tight)
+	fmt.Printf("AMBI_FRAME_DUMP %s %d %d %s %s\n", name, w, h, hex.EncodeToString(sum[:]), base64.StdEncoding.EncodeToString(tight))
+}
+
 func nearColor(got, want color.RGBA, tol int) bool {
 	diff := func(a, b uint8) int {
 		d := int(a) - int(b)
@@ -262,6 +316,61 @@ func run() error {
 		return fmt.Errorf("pixel shadow (100,40) = %+v, want bright grey/white", shadowPx)
 	}
 	fmt.Println("SMOKE_STEP readback_6_pipelines PASS")
+	dumpFrameRGBA("six_gpu", rb1.Image)
+	if os.Getenv("AMBI_SMOKE_DUMP_PIXELS") == "1" {
+		sw := swrender.New()
+		swImg, err := sw.RenderImage(sixScene, raster)
+		if err != nil {
+			return fmt.Errorf("swrender sixScene: %w", err)
+		}
+		dumpFrameRGBA("six_sw", swImg)
+	}
+
+	// Read back quadrant + PushClip + PushRoundedClip scene for Y-flip, scissor, and mask_tex verification.
+	quadClipScene := buildQuadClipScene()
+	var rbClip gpu.ReadbackResult
+	rbClipDone := false
+	if _, err := q.Enqueue(quadClipScene, raster, 10, func(res gpu.ReadbackResult) {
+		rbClip = res
+		rbClipDone = true
+	}); err != nil {
+		return fmt.Errorf("enqueue quadClipScene: %w", err)
+	}
+	if err := waitReadback(ctx, gpuCtx, &rbClipDone); err != nil {
+		return fmt.Errorf("waitReadback quadClipScene: %w", err)
+	}
+	if rbClip.Outcome != gpu.ReadbackCompleted || rbClip.Image == nil {
+		return fmt.Errorf("quadClipScene readback failed: outcome=%s err=%w", rbClip.Outcome, rbClip.Err)
+	}
+	clipChecks := []struct {
+		name string
+		x, y int
+		want color.RGBA
+	}{
+		{"tl_red_inside_clip", 40, 40, color.RGBA{R: 255, G: 0, B: 0, A: 255}},
+		{"tl_red_outside_clip", 80, 80, color.RGBA{R: 0, G: 0, B: 0, A: 255}},
+		{"tr_green", 192, 64, color.RGBA{R: 0, G: 255, B: 0, A: 255}},
+		{"tr_inset_corner_cut", 146, 18, color.RGBA{R: 0, G: 0, B: 0, A: 255}},
+		{"bl_blue", 64, 192, color.RGBA{R: 0, G: 0, B: 255, A: 255}},
+		{"br_yellow_center", 192, 192, color.RGBA{R: 255, G: 255, B: 0, A: 255}},
+		{"br_rounded_corner_cut", 146, 146, color.RGBA{R: 0, G: 0, B: 0, A: 255}},
+	}
+	for _, tc := range clipChecks {
+		got := rbClip.Image.RGBAAt(tc.x, tc.y)
+		if !nearColor(got, tc.want, 2) {
+			return fmt.Errorf("quadClip pixel %s (%d,%d) = %+v, want %+v (+/-2)", tc.name, tc.x, tc.y, got, tc.want)
+		}
+	}
+	fmt.Println("SMOKE_STEP readback_quad_clip PASS")
+	dumpFrameRGBA("quad_clip_gpu", rbClip.Image)
+	if os.Getenv("AMBI_SMOKE_DUMP_PIXELS") == "1" {
+		sw := swrender.New()
+		swImg, err := sw.RenderImage(quadClipScene, raster)
+		if err != nil {
+			return fmt.Errorf("swrender quadClipScene: %w", err)
+		}
+		dumpFrameRGBA("quad_clip_sw", swImg)
+	}
 
 	// Fill 4096x4096 atlas with 9 x 1024x1024 glyphs (3x3 of 1025 cells), then
 	// draw 1 old + 1 new glyph to force AtlasEvictions >= 1 via atlasCopy and
@@ -308,6 +417,15 @@ func run() error {
 	}
 	fmt.Printf("SMOKE_STEP atlas_copy evictions=%d copied_px=%d old_glyph_calls=%d new_glyph_calls=%d PASS\n",
 		evictions, copiedPx.R, raster.bigGlyphCalls[1], raster.bigGlyphCalls[10])
+	dumpFrameRGBA("atlas_gpu", rb3.Image)
+	if os.Getenv("AMBI_SMOKE_DUMP_PIXELS") == "1" {
+		sw := swrender.New()
+		swImg, err := sw.RenderImage(evictScene, raster)
+		if err != nil {
+			return fmt.Errorf("swrender evictScene: %w", err)
+		}
+		dumpFrameRGBA("atlas_sw", swImg)
+	}
 	q.Close()
 
 	// Steady-state Surface.Render loop must issue strictly 1 flush/frame.
@@ -335,6 +453,13 @@ func run() error {
 		return fmt.Errorf("steady-state flushes = %d for %d frames, want 1/frame", deltaFlushes, steadyFrames)
 	}
 	fmt.Printf("SMOKE_STEP steady_surface frames=%d flushes=%d PASS\n", steadyFrames, deltaFlushes)
+
+	// Render final asymmetric 4-quadrant + PushClip frame to default canvas for screenshot verification.
+	if err := surf.Render(quadClipScene, raster); err != nil {
+		return fmt.Errorf("final quadClip surf.Render: %w", err)
+	}
+	dev.WaitIdle()
+	fmt.Println("SMOKE_STEP default_surface_quad_clip PASS")
 
 	if err := dev.PopErrorScope(ctx); err != nil {
 		return fmt.Errorf("PopErrorScope validation error: %w", err)

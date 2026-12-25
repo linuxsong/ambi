@@ -227,9 +227,10 @@ type webClipboardState struct {
 	quitCh   chan struct{}
 	quitOnce sync.Once
 
-	readReqs          map[uint64]clipReadReq
-	pendingDeliveries []clipPendingDelivery
-	nextReadID        uint64
+	readReqs              map[uint64]clipReadReq
+	pendingDeliveries     []clipPendingDelivery
+	pendingDrainScheduled bool
+	nextReadID            uint64
 
 	// Protected by Platform.mu.
 	clipResults           []webClipResult
@@ -866,6 +867,7 @@ func (s *webClipboardState) beginTeardown() []func(platform.ClipboardData, error
 		}
 	}
 	s.pendingDeliveries = nil
+	s.pendingDrainScheduled = false
 	s.inFlight = nil
 	s.confirmed = nil
 	s.ownership = clipUnowned

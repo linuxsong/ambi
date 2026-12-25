@@ -772,9 +772,6 @@ func decodeLocale(data []byte) (ControlMessage, int, error) {
 	if err != nil {
 		return ControlMessage{}, 0, err
 	}
-	if err := checkLocalePos(pos); err != nil {
-		return ControlMessage{}, 0, err
-	}
 	if regional != "" && !isValidBCP47Basic(regional) {
 		return ControlMessage{}, 0, ErrInvalidControlValue
 	}
@@ -782,17 +779,11 @@ func decodeLocale(data []byte) (ControlMessage, int, error) {
 	if err != nil {
 		return ControlMessage{}, 0, err
 	}
-	if err := checkLocalePos(pos); err != nil {
-		return ControlMessage{}, 0, err
-	}
 	if !isValidLocaleSep(decimalSep) {
 		return ControlMessage{}, 0, ErrInvalidControlValue
 	}
 	groupingSep, pos, err := readLenPrefixedUTF8(data, pos, MaxLocaleSepBytes)
 	if err != nil {
-		return ControlMessage{}, 0, err
-	}
-	if err := checkLocalePos(pos); err != nil {
 		return ControlMessage{}, 0, err
 	}
 	if !isValidLocaleSep(groupingSep) {

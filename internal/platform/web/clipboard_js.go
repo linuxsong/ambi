@@ -105,21 +105,27 @@ func (p *Platform) ClearClipboard() error {
 // ReadClipboardData reads the requested formats from the browser clipboard via
 // the main thread (deferring behind an active Plan D staging write).
 func (p *Platform) ReadClipboardData(want platform.ClipboardFormat, done func(platform.ClipboardData, error)) {
-	if done == nil {
+	if done == nil || p == nil {
 		return
 	}
 	if !p.isRunning() {
-		if p != nil && p.state.Load() == platIdle {
+		switch p.state.Load() {
+		case platIdle:
 			p.clip.enqueuePendingDelivery(clipPendingDelivery{done: done, err: platform.ErrUnavailable})
-			p.Post(p.drainPendingClipDeliveries)
-		} else if p != nil {
-			p.Post(func() { done(platform.ClipboardData{}, platform.ErrUnavailable) })
+			p.schedulePendingClipDrain()
+		case platRunning:
+			// quitRequested is already true; beginTeardown will settle this
+			// entry exactly once with ErrCanceled without posting a closure
+			// that clearQueues would drop.
+			p.clip.enqueuePendingDelivery(clipPendingDelivery{done: done, err: platform.ErrCanceled})
+		default:
+			// platClosing or platClosed: ignore silently without enqueuing or posting.
 		}
 		return
 	}
 	disp := p.clip.prepareRead(want, done)
 	if disp.scheduleDelivery {
-		p.Post(p.drainPendingClipDeliveries)
+		p.schedulePendingClipDrain()
 		return
 	}
 	if disp.deferred {
@@ -145,20 +151,31 @@ func (p *Platform) startPendingImageWait(gen uint64, img platform.PendingImage) 
 	}()
 }
 
-func (p *Platform) drainPendingClipDeliveries() {
-	var firstPanic any
-	hasPanic := false
-	for {
+func (p *Platform) schedulePendingClipDrain() {
+	if p.clip.pendingDrainScheduled {
+		return
+	}
+	p.clip.pendingDrainScheduled = true
+	p.Post(p.runScheduledClipDrain)
+}
+
+func (p *Platform) runScheduledClipDrain() {
+	p.clip.pendingDrainScheduled = false
+	p.drainPendingClipDeliveriesBatch()
+}
+
+func (p *Platform) drainPendingClipDeliveriesBatch() {
+	n := len(p.clip.pendingDeliveries)
+	for range n {
 		d, ok := p.clip.popPendingDelivery()
 		if !ok {
 			break
 		}
 		data, err := materializeDelivery(d, p.quitRequested.Load())
-		cb := d.done
-		runRecover(func() { cb(data, err) }, &firstPanic, &hasPanic)
+		d.done(data, err)
 	}
-	if hasPanic {
-		panic(firstPanic)
+	if len(p.clip.pendingDeliveries) > 0 && p.isRunning() {
+		p.schedulePendingClipDrain()
 	}
 }
 
@@ -168,7 +185,7 @@ func (p *Platform) applyEncodeSettlement(s clipEncodeSettlement) {
 	}
 	p.sendReadDispatches(s.releaseReads)
 	if s.scheduleDelivery {
-		p.drainPendingClipDeliveries()
+		p.drainPendingClipDeliveriesBatch()
 	}
 }
 

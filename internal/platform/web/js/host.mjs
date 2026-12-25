@@ -2160,15 +2160,9 @@ export function createHostController(env = {}) {
     try {
       while (pasteQueue.length > 0 && !finalized && !fatalShown) {
         const item = pasteQueue.shift();
-        if (!isPasteItemValid(item)) {
-          pasteQueue.length = 0;
-          break;
-        }
+        if (!isPasteItemValid(item)) continue;
         const img = await readBoundedPasteImage(item);
-        if (!isPasteItemValid(item)) {
-          pasteQueue.length = 0;
-          break;
-        }
+        if (!isPasteItemValid(item)) continue;
         if (!img && item.text === "" && item.html === "" && item.urls.length === 0) {
           continue;
         }
@@ -2472,13 +2466,11 @@ export function createHostController(env = {}) {
             replyOnce(CLIP_ERR_DATA_TOO_LARGE);
             return;
           }
-          if (buf.byteLength > 0) {
-            const u8 = toOwnUint8(buf);
-            if (u8) {
-              bestImgRank = r;
-              imageType = mime;
-              imageBytes = u8;
-            }
+          const u8 = buf.byteLength > 0 ? toOwnUint8(buf) : null;
+          if (u8) {
+            bestImgRank = r;
+            imageType = mime;
+            imageBytes = u8;
           }
           break;
         }

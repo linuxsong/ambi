@@ -656,4 +656,50 @@ func TestSystemPrefsAndLocaleProtocol(t *testing.T) {
 	if !bytes.Equal(gotLocale, goldenLocale) {
 		t.Fatalf("golden MsgLocale mismatch:\ngot:  %v\nwant: %v", gotLocale, goldenLocale)
 	}
+
+	// Exact 4096B / 4097B mixed batch boundaries via DecodeControlBatch (bypasses
+	// DecodeLocalePacket top-level length check to exercise checkLocalePos).
+	makeBCP47Len := func(n int) string {
+		var b strings.Builder
+		b.Grow(n)
+		for b.Len() < n {
+			rem := n - b.Len()
+			if b.Len() == 0 {
+				b.WriteString(strings.Repeat("a", min(rem, 8)))
+				continue
+			}
+			chunk := min(rem-1, 8)
+			if rem-1-chunk == 1 {
+				chunk-- // leave 2 bytes ("-a") so no trailing '-' is ever emitted
+			}
+			b.WriteByte('-')
+			b.WriteString(strings.Repeat("a", chunk))
+		}
+		return b.String()
+	}
+	tag126 := makeBCP47Len(126)
+	langs31 := make([]string, MaxLocaleLanguages-1)
+	for i := range langs31 {
+		langs31[i] = tag126
+	}
+	langs32 := append(append([]string(nil), langs31...), makeBCP47Len(104))
+	loc4096 := EncodeLocale(webLocaleWire{Languages: langs32})
+	loc4097 := EncodeLocale(webLocaleWire{Languages: langs31})
+	loc4097[14] = MaxLocaleLanguages
+	loc4097[15] = 0
+	loc4097 = appendLenPrefixed(loc4097, makeBCP47Len(105))
+	if len(loc4096) != MaxLocalePayloadBytes || len(loc4097) != MaxLocalePayloadBytes+1 {
+		t.Fatalf("boundary locale lengths = %d/%d, want %d/%d",
+			len(loc4096), len(loc4097), MaxLocalePayloadBytes, MaxLocalePayloadBytes+1)
+	}
+	tailKey := EncodeKey(ControlMessage{KeyDown: true, KeyCode: "KeyA", Key: "a"})
+	okBatch := append(append([]byte(nil), loc4096...), tailKey...)
+	msgs4096, err := DecodeControlBatch(okBatch)
+	if err != nil || len(msgs4096) != 2 || msgs4096[0].Type != MsgLocale || msgs4096[1].Type != MsgKey {
+		t.Fatalf("DecodeControlBatch(4096B MsgLocale + MsgKey) = (len=%d, %v), want 2 msgs nil err", len(msgs4096), err)
+	}
+	overBatch := append(append([]byte(nil), loc4097...), tailKey...)
+	if msgs4097, err := DecodeControlBatch(overBatch); msgs4097 != nil || !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("DecodeControlBatch(4097B MsgLocale + MsgKey) = (%v, %v), want (nil, ErrInvalidControlValue)", msgs4097, err)
+	}
 }

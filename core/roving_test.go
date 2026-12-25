@@ -209,14 +209,21 @@ func TestRovingOrientationsRTLBoundaryAndHomeEnd(t *testing.T) {
 				name: "both axes with RTL horizontal",
 				opts: RovingOptions{Orientation: RovingBoth, Boundary: RovingWrap},
 				dir:  LayoutDirectionRightToLeft,
-				keys: []KeyEvent{{Key: KeyLeft}, {Key: KeyDown}, {Key: KeyUp}, {Key: KeyRight}},
-				want: 0,
+				keys: []KeyEvent{{Key: KeyLeft}, {Key: KeyDown}},
+				want: 2,
 			},
 			{
-				name: "home end enabled not mirrored in RTL",
+				name: "end enabled not mirrored in RTL",
 				opts: RovingOptions{Orientation: RovingHorizontal, HomeEnd: RovingHomeEndEnabled},
 				dir:  LayoutDirectionRightToLeft,
-				keys: []KeyEvent{{Key: KeyEnd}, {Key: KeyHome}},
+				keys: []KeyEvent{{Key: KeyEnd}},
+				want: 2,
+			},
+			{
+				name: "home enabled not mirrored in RTL",
+				opts: RovingOptions{Orientation: RovingHorizontal, HomeEnd: RovingHomeEndEnabled},
+				dir:  LayoutDirectionRightToLeft,
+				keys: []KeyEvent{{Key: KeyLeft}, {Key: KeyLeft}, {Key: KeyHome}},
 				want: 0,
 			},
 			{
@@ -1094,10 +1101,24 @@ func TestRovingOracleHelpersAndUnitBranches(t *testing.T) {
 				ov := st.arena.alloc()
 				ov.kind = kindOverlay
 				ov.parentPtr = outer
-				ov.ensureCold().overlay = &overlayCold{state: overlayInactive}
+				ovCold := &overlayCold{state: overlayActive}
+				ov.ensureCold().overlay = ovCold
 				sub.parentPtr = ov
 				ov.children = []*RenderNode{sub}
 				outer.children = []*RenderNode{ov, sib}
+
+				if !isActiveRovingGroup(sub) || rovingStop(st, sub) != leaf || rovingTabOwner(leaf) != sub {
+					t.Fatalf("active non-passThrough overlay must keep sub active with leaf=%d stop/owner", leaf.id)
+				}
+				ovCold.state = overlayInactive
+				if isActiveRovingGroup(sub) || rovingStop(st, sub) != nil || rovingTabOwner(leaf) != nil {
+					t.Fatal("inactive overlay must block sub from active/stop/owner")
+				}
+				ovCold.state = overlayActive
+				ovCold.spec.passThrough = true
+				if isActiveRovingGroup(sub) || rovingStop(st, sub) != nil || rovingTabOwner(leaf) != nil {
+					t.Fatal("passThrough overlay must block sub from active/stop/owner")
+				}
 			}
 			if got := firstRovingSlot(st, outer, outer); got != sib {
 				t.Fatalf("%s subgroup must fall back to sibling %d, got %v", kind, sib.id, got)
@@ -1137,6 +1158,16 @@ func TestRovingCrossSubsystemOracleRegressions(t *testing.T) {
 		expectFocusNode(t, hc, moved, "GlobalKey migration retains focus")
 		sendKeyAndSettle(hc, KeyEvent{Key: KeyLeft})
 		expectFocusNode(t, hc, g2a, "migrated node roves inside destination group")
+		assertNoVerifyErr(t, hc)
+
+		hc.Focus(uint64(moved.NodeID()))
+		hc.Settle()
+		inSecond.Set(false)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		expectFocusNode(t, hc, moved, "GlobalKey migration back retains focus")
+		sendKeyAndSettle(hc, KeyEvent{Key: KeyLeft})
+		expectFocusNode(t, hc, g1a, "migrated-back node roves inside original group")
 		assertNoVerifyErr(t, hc)
 	})
 

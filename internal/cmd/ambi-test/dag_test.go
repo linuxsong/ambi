@@ -1,0 +1,1165 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func newDAGTestRunner(t *testing.T, extraEnv ...string) (*Runner, *bytes.Buffer, string, string) {
+	t.Helper()
+	repo := initTestGitRepo(t)
+	stateDir := t.TempDir()
+	env := append([]string{
+		"HOME=" + stateDir,
+		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(stateDir, "none"),
+		"AMBI_TEST_STATE_DIR=" + stateDir,
+		"AMBI_TEST_LOCK_FILE=" + filepath.Join(stateDir, "exclusive.lock"),
+		"AMBI_TEST_LOCK_WAIT=0",
+		"AMBI_TEST_DAILY_FETCH=0",
+		"AMBI_TEST_DAILY_REV=HEAD",
+		"AMBI_TEST_GUI_DARWIN=echo darwin",
+		"AMBI_TEST_GUI_LINUX=scripts/linux/container-test.sh all",
+		"AMBI_TEST_GUI_WINDOWS=scripts/windows/vm-test.sh ./e2e",
+	}, extraEnv...)
+	cfg, err := LoadConfig(DefaultManifest(), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	r, err := NewRunner(DefaultManifest(), cfg, repo, &out, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.OS = "darwin"
+	r.Now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
+	r.hostMemBytes = func() uint64 { return 32 << 30 }
+	return r, &out, repo, stateDir
+}
+
+func TestResTrackerSymmetricMatrix(t *testing.T) {
+	allRes := []struct {
+		name  string
+		mask  ResourceMask
+		local bool
+	}{
+		{"none", ResNone, false},
+		{"exclusive", ResExclusive, false},
+		{"timing", ResTimingSensitive, false},
+		{"heavy", ResLocalHeavy, true},
+		{"linuxVM", ResLocalLinuxVM, true},
+		{"windowsVM", ResLocalWindowsVM, true},
+		{"window", ResLocalWindow, true},
+		{"remote", ResRemoteLinux, false},
+	}
+
+	for _, mem := range []uint64{0, 16 << 30, 24 << 30, 32 << 30} {
+		for _, a := range allRes {
+			for _, b := range allRes {
+				ab := resourcesCoexist(a.mask, a.local, b.mask, b.local, 4, mem)
+				ba := resourcesCoexist(b.mask, b.local, a.mask, a.local, 4, mem)
+				if ab != ba {
+					t.Fatalf("mem=%d asymmetric matrix: %s->%s=%v, %s->%s=%v", mem, a.name, b.name, ab, b.name, a.name, ba)
+				}
+				if a.mask == ResExclusive && ab {
+					t.Fatalf("mem=%d exclusive must conflict with %s", mem, b.name)
+				}
+				if a.mask == ResLocalLinuxVM && b.mask == ResLocalWindowsVM {
+					want := mem >= minDualVMMemBytes
+					if ab != want {
+						t.Fatalf("mem=%d dual-VM coexist=%v, want %v", mem, ab, want)
+					}
+				}
+			}
+		}
+	}
+
+	// Capacity limit and idempotent/nil lease release.
+	var nilLease *resLease
+	nilLease.release()
+	tr := newResTracker(2, 32<<30)
+	l1 := tr.tryAcquire(ResLocalHeavy, true)
+	l2 := tr.tryAcquire(ResLocalHeavy, true)
+	if l1 == nil || l2 == nil {
+		t.Fatal("expected 2 local heavy leases under maxLocalParallel=2")
+	}
+	if tr.tryAcquire(ResLocalLinuxVM, true) != nil {
+		t.Fatal("expected local slot cap to reject 3rd local lease")
+	}
+	if lRem := tr.tryAcquire(ResRemoteLinux, false); lRem == nil {
+		t.Fatal("remote lease must not consume local slot")
+	} else {
+		lRem.release()
+		lRem.release()
+	}
+	l1.release()
+	l1.release()
+	l2.release()
+	counts, activeLocal, total := tr.snapshotCounts()
+	if activeLocal != 0 || total != 0 || counts != [numResBits]int{} {
+		t.Fatalf("counts not zero after releases: counts=%v local=%d total=%d", counts, activeLocal, total)
+	}
+	// None lease still blocks Exclusive until released.
+	lNone := tr.tryAcquire(ResNone, false)
+	if lNone == nil || tr.tryAcquire(ResExclusive, false) != nil {
+		t.Fatal("active ResNone must block ResExclusive")
+	}
+	lNone.release()
+	if lEx := tr.tryAcquire(ResExclusive, false); lEx == nil {
+		t.Fatal("expected ResExclusive after ResNone release")
+	} else {
+		lEx.release()
+	}
+}
+
+func TestResTrackerAcquireBlockingAndCancel(t *testing.T) {
+	tr := newResTracker(2, 16<<30)
+	held := tr.tryAcquire(ResLocalLinuxVM, true)
+	if held == nil {
+		t.Fatal("expected initial linux VM lease")
+	}
+
+	// Cancelled wait exits promptly without deadlock.
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if l, err := tr.acquireBlocking(cCtx, ResLocalLinuxVM, true); l != nil || err == nil {
+		t.Fatalf("cancelled acquireBlocking = (%v, %v), want (nil, err)", l, err)
+	}
+
+	gotCh := make(chan *resLease, 1)
+	go func() {
+		l, err := tr.acquireBlocking(context.Background(), ResLocalWindowsVM, true)
+		if err != nil {
+			t.Errorf("unexpected acquireBlocking err: %v", err)
+		}
+		gotCh <- l
+	}()
+	select {
+	case <-gotCh:
+		t.Fatal("dual VM acquired under 16 GiB while linux VM held")
+	case <-time.After(40 * time.Millisecond):
+	}
+	held.release()
+	select {
+	case l := <-gotCh:
+		if l == nil {
+			t.Fatal("expected woken lease")
+		}
+		l.release()
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for woken lease")
+	}
+}
+
+func TestDAGLocalHeavyAndDarwinOrdering(t *testing.T) {
+	r, out, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=layoutcheck fuzz gui", "AMBI_TEST_MAX_PARALLEL=3")
+	r.ProbeHost = func(h Host) (bool, string) { return h != HostLinux && h != HostWindows, "skip vm" }
+
+	heavyStarted := make(chan string, 2)
+	releaseLayout := make(chan struct{})
+	releaseFuzz := make(chan struct{})
+	var layoutDone, fuzzDone atomic.Bool
+	var darwinAfterBoth atomic.Bool
+
+	r.ExecStep = func(_ string, _ []string, w io.Writer, argv []string) int {
+		switch {
+		case slices.Contains(argv, "./internal/layout"):
+			heavyStarted <- "layoutcheck"
+			<-releaseLayout
+			layoutDone.Store(true)
+		case slices.Contains(argv, "./ui") && slices.Contains(argv, "-v"):
+			heavyStarted <- "fuzz"
+			<-releaseFuzz
+			fuzzDone.Store(true)
+		case argv[0] == "echo" && len(argv) > 1 && argv[1] == "darwin":
+			darwinAfterBoth.Store(layoutDone.Load() && fuzzDone.Load())
+			fmt.Fprintln(w, "darwin ran")
+		}
+		return 0
+	}
+
+	done := make(chan int, 1)
+	go func() { done <- r.RunTier("stage") }()
+
+	seen := map[string]bool{}
+	for len(seen) < 2 {
+		select {
+		case name := <-heavyStarted:
+			seen[name] = true
+		case <-time.After(5 * time.Second):
+			t.Fatalf("expected layoutcheck and fuzz concurrently, saw %v", seen)
+		}
+	}
+	close(releaseLayout)
+	// Give scheduler a moment: fuzz is still active, darwin must not start yet.
+	time.Sleep(50 * time.Millisecond)
+	close(releaseFuzz)
+
+	if rc := <-done; rc != 2 { // linux/windows skipped -> attention
+		t.Fatalf("rc=%d, want 2\n%s", rc, out.String())
+	}
+	if !darwinAfterBoth.Load() {
+		t.Fatalf("gui:darwin started before both layoutcheck and fuzz finished\n%s", out.String())
+	}
+}
+
+func TestDAGRemoteFallbackLeaseSwapAndZeroCounts(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+		t.Skip("requires unix mock ssh")
+	}
+	env := newFakeRemoteEnv(t)
+	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	if err := os.WriteFile(filepath.Join(env.controlDir, "ssh_down"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, out := env.newRunner("AMBI_TEST_STEPS=gui bench", "AMBI_TEST_MAX_PARALLEL=3", "AMBI_TEST_GUI_DARWIN=echo darwin", "AMBI_TEST_GUI_WINDOWS=")
+	r.hostMemBytes = func() uint64 { return 32 << 30 }
+	r.ProbeHost = func(h Host) (bool, string) { return h == HostLinux, "" }
+	var colimaRan, darwinRan, benchRan, colimaActive, darwinOverlappedColima atomic.Bool
+	r.ExecStep = func(_ string, _ []string, w io.Writer, argv []string) int {
+		switch {
+		case filepath.Base(argv[0]) == "container-test.sh":
+			colimaRan.Store(true)
+			colimaActive.Store(true)
+			time.Sleep(40 * time.Millisecond)
+			fmt.Fprintln(w, "colima fallback ok")
+			colimaActive.Store(false)
+		case argv[0] == "echo" && len(argv) > 1 && argv[1] == "darwin":
+			if colimaActive.Load() {
+				darwinOverlappedColima.Store(true)
+			}
+			darwinRan.Store(true)
+			fmt.Fprintln(w, "darwin ok")
+		}
+		return 0
+	}
+	r.RunBenchFunc = func(_, _ string, _ []string, _ string, _ io.Writer) int {
+		benchRan.Store(true)
+		return 0
+	}
+
+	if rc := r.RunTier("stage"); rc != 2 { // windows manual -> 2
+		t.Fatalf("fallback lease swap rc=%d, want 2\n%s", rc, out.String())
+	}
+	if darwinOverlappedColima.Load() {
+		t.Fatal("darwin overlapped with local colima fallback (ResLocalLinuxVM lease not held)")
+	}
+	if !colimaRan.Load() || !darwinRan.Load() || !benchRan.Load() {
+		t.Fatalf("missing execution after lease swap: colima=%v darwin=%v bench=%v\n%s", colimaRan.Load(), darwinRan.Load(), benchRan.Load(), out.String())
+	}
+	if !strings.Contains(out.String(), "已回退") {
+		t.Fatalf("expected 已回退 in output:\n%s", out.String())
+	}
+}
+
+func TestDAGStageTopologyAndPriority(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+		t.Skip("requires unix mock ssh")
+	}
+
+	// With remote linux + 32 GiB: metrics -> notify -> (layoutcheck || fuzz || gui:windows || gui:linux-remote),
+	// gui:darwin after heavy & windows VM (may overlap gui:linux-remote), maxConcurrent >= 3.
+	env := newFakeRemoteEnv(t)
+	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	env.commitFile("ui/m_test.go", "//go:build ambi_metrics\npackage ui\nimport \"testing\"\nfunc TestM(t *testing.T){}\n")
+	env.commitFile("internal/gpu/m_test.go", "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n")
+	if err := os.WriteFile(env.behavior, []byte("hold_until_stopped"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, out := env.newRunner(
+		"AMBI_TEST_STEPS=metrics notify layoutcheck fuzz gui",
+		"AMBI_TEST_MAX_PARALLEL=4",
+		"AMBI_TEST_GUI_DARWIN=echo darwin",
+		"AMBI_TEST_GUI_WINDOWS=scripts/windows/vm-test.sh ./e2e",
+	)
+	r.hostMemBytes = func() uint64 { return 32 << 30 }
+	r.ProbeHost = func(Host) (bool, string) { return true, "" }
+
+	var (
+		mu              sync.Mutex
+		events          []string
+		active          int
+		maxActive       int
+		threeReady      = make(chan struct{})
+		threeOnce       sync.Once
+		darwinSawActive []string
+		activeSet       = map[string]bool{}
+	)
+	enter := func(name string) {
+		mu.Lock()
+		active++
+		activeSet[name] = true
+		if active > maxActive {
+			maxActive = active
+		}
+		if active >= 3 {
+			threeOnce.Do(func() { close(threeReady) })
+		}
+		events = append(events, "+"+name)
+		if name == "darwin" {
+			for k := range activeSet {
+				if k != "darwin" {
+					darwinSawActive = append(darwinSawActive, k)
+				}
+			}
+		}
+		mu.Unlock()
+	}
+	leave := func(name string) {
+		mu.Lock()
+		delete(activeSet, name)
+		active--
+		events = append(events, "-"+name)
+		mu.Unlock()
+	}
+
+	r.ExecStep = func(_ string, _ []string, w io.Writer, argv []string) int {
+		switch {
+		case filepath.Base(argv[0]) == "verify-notify.sh":
+			enter("notify")
+			// Wait for prestarted remote unit to start before completing notify.
+			if !waitForStartedUnit(t, env.startedLog, 15*time.Second) {
+				t.Error("remote prestart unit did not launch during notify")
+			}
+			leave("notify")
+		case slices.Contains(argv, "ambi_metrics"):
+			enter("metrics")
+			leave("metrics")
+		case slices.Contains(argv, "./internal/layout"):
+			enter("layoutcheck")
+			select {
+			case <-threeReady:
+			case <-time.After(3 * time.Second):
+			}
+			leave("layoutcheck")
+		case slices.Contains(argv, "./ui") && slices.Contains(argv, "-v"):
+			enter("fuzz")
+			select {
+			case <-threeReady:
+			case <-time.After(3 * time.Second):
+			}
+			leave("fuzz")
+		case filepath.Base(argv[0]) == "vm-test.sh":
+			enter("windows")
+			select {
+			case <-threeReady:
+			case <-time.After(3 * time.Second):
+			}
+			leave("windows")
+		case argv[0] == "echo" && len(argv) > 1 && argv[1] == "darwin":
+			enter("darwin")
+			leave("darwin")
+		}
+		fmt.Fprintln(w, "ok")
+		return 0
+	}
+
+	// Let remote finish cleanly rather than holding forever.
+	if err := os.WriteFile(env.behavior, []byte("pass"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rc := r.RunTier("stage"); rc != 0 {
+		t.Fatalf("stage topology rc=%d, want 0\n%s", rc, out.String())
+	}
+	if maxActive < 3 {
+		t.Fatalf("expected maxConcurrent >= 3 across layoutcheck/fuzz/windows, got %d; events=%v", maxActive, events)
+	}
+	for _, peer := range darwinSawActive {
+		if peer == "layoutcheck" || peer == "fuzz" || peer == "windows" {
+			t.Fatalf("gui:darwin overlapped with %s; events=%v", peer, events)
+		}
+	}
+	iMetrics := slices.Index(events, "+metrics")
+	iNotify := slices.Index(events, "+notify")
+	iEndNotify := slices.Index(events, "-notify")
+	iLayout := slices.Index(events, "+layoutcheck")
+	if !(iMetrics >= 0 && iMetrics < iNotify && iEndNotify < iLayout) {
+		t.Fatalf("expected metrics -> notify -> layoutcheck ordering; events=%v", events)
+	}
+}
+
+func TestDAGDuplicateStepsAndMultiGUISerialized(t *testing.T) {
+	r, out, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=fuzz fuzz gui-if-touched gui", "AMBI_TEST_MAX_PARALLEL=4")
+	r.ProbeHost = func(h Host) (bool, string) { return h == HostLocal, "" }
+
+	var fuzzActive, maxFuzz atomic.Int32
+	var guiActive, maxGUI atomic.Int32
+	r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+		switch {
+		case slices.Contains(argv, "./ui") && slices.Contains(argv, "-v"):
+			cur := fuzzActive.Add(1)
+			updateAtomicMax(&maxFuzz, cur)
+			time.Sleep(30 * time.Millisecond)
+			fuzzActive.Add(-1)
+		case argv[0] == "echo":
+			cur := guiActive.Add(1)
+			updateAtomicMax(&maxGUI, cur)
+			time.Sleep(30 * time.Millisecond)
+			guiActive.Add(-1)
+		}
+		return 0
+	}
+	if rc := r.RunTier("stage"); rc != 2 { // linux/windows skipped
+		t.Fatalf("rc=%d, want 2\n%s", rc, out.String())
+	}
+	if maxFuzz.Load() != 1 || maxGUI.Load() != 1 {
+		t.Fatalf("expected duplicate fuzz and gui* serialized: maxFuzz=%d maxGUI=%d", maxFuzz.Load(), maxGUI.Load())
+	}
+}
+
+func updateAtomicMax(dst *atomic.Int32, cur int32) {
+	for {
+		prev := dst.Load()
+		if cur <= prev || dst.CompareAndSwap(prev, cur) {
+			return
+		}
+	}
+}
+
+func TestDAGCycleDetectionAndCrossPlatformMapping(t *testing.T) {
+	cyclic := []dagNode{
+		{id: 0, succ: []int{1}, inDeg: 1},
+		{id: 1, succ: []int{0}, inDeg: 1},
+	}
+	if err := validateDAG(cyclic); err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Fatalf("expected cycle error, got %v", err)
+	}
+
+	cases := []struct {
+		target    guiTarget
+		wantMask  ResourceMask
+		wantLocal bool
+	}{
+		{guiTarget{host: HostLocal}, ResLocalWindow, true},
+		{guiTarget{host: HostLinux}, ResLocalLinuxVM, true},
+		{guiTarget{host: HostWindows}, ResLocalWindowsVM, true},
+		{guiTarget{host: HostLinux, isRemoteLinux: true}, ResRemoteLinux, false},
+	}
+	for _, tc := range cases {
+		gotMask, gotLocal := guiTargetResource(tc.target)
+		if gotMask != tc.wantMask || gotLocal != tc.wantLocal {
+			t.Fatalf("guiTargetResource(%+v) = (%d, %v), want (%d, %v)", tc.target, gotMask, gotLocal, tc.wantMask, tc.wantLocal)
+		}
+	}
+}
+
+func TestDAGEvalGUIErrorInGate(t *testing.T) {
+	r, out, repo, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=gui-if-touched", "AMBI_TEST_BASE=HEAD", "AMBI_TEST_GUI_PATHS=[invalid")
+	// Trigger a non-empty diff against base so EvalGUI compiles AMBI_TEST_GUI_PATHS.
+	writeFile := func(rel, content string) {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.gitRun(repo, "branch", "base"); err != nil {
+		t.Fatal(err)
+	}
+	r.Config.Settings["AMBI_TEST_BASE"] = "base"
+	writeFile("ui/app.go", "package ui\n// touch\n")
+	if err := r.gitRun(repo, "add", "ui/app.go"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.gitRun(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "touch"); err != nil {
+		t.Fatal(err)
+	}
+	if rc := r.RunTier("stage"); rc != 1 {
+		t.Fatalf("invalid gui regex rc=%d, want 1\n%s", rc, out.String())
+	}
+	if !strings.Contains(out.String(), "gui:") {
+		t.Fatalf("expected gui error message in output:\n%s", out.String())
+	}
+}
+
+func TestDAGPrestartInfraFailWaitsUntilGUIGate(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+		t.Skip("requires unix mock ssh")
+	}
+	env := newFakeRemoteEnv(t)
+	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	if err := os.WriteFile(filepath.Join(env.controlDir, "ssh_down"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, out := env.newRunner("AMBI_TEST_STEPS=notify gui-if-touched", "AMBI_TEST_MAX_PARALLEL=3")
+	r.ProbeHost = func(Host) (bool, string) { return true, "" }
+
+	var notifyDone atomic.Bool
+	var fallbackBeforeNotify atomic.Bool
+	r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+		if filepath.Base(argv[0]) == "verify-notify.sh" {
+			time.Sleep(80 * time.Millisecond)
+			notifyDone.Store(true)
+			return 0
+		}
+		if filepath.Base(argv[0]) == "container-test.sh" {
+			if !notifyDone.Load() {
+				fallbackBeforeNotify.Store(true)
+			}
+			return 0
+		}
+		return 0
+	}
+	if rc := r.RunTier("stage"); rc != 0 {
+		t.Fatalf("rc=%d, want 0\n%s", rc, out.String())
+	}
+	if fallbackBeforeNotify.Load() {
+		t.Fatal("local colima fallback triggered before notify finished")
+	}
+}
+
+func TestDAGAllProbesFalseWithLockedExReturnsAttention(t *testing.T) {
+	r, out, _, stateDir := newDAGTestRunner(t, "AMBI_TEST_STEPS=gui-if-touched", "AMBI_TEST_GUI_DARWIN=", "AMBI_TEST_MAX_PARALLEL=3")
+	lockPath := filepath.Join(stateDir, "exclusive.lock")
+	ex, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "other"}, 0, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ex.Release()
+	r.ProbeHost = func(Host) (bool, string) { return false, "unavailable" }
+	if rc := r.RunTier("stage"); rc != 2 {
+		t.Fatalf("all probes false under LOCK_EX rc=%d, want 2\n%s", rc, out.String())
+	}
+}
+
+func TestDAGGUIGateEarlyExitsStopRemoteAndReport(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+		t.Skip("requires unix mock ssh")
+	}
+
+	// 1. End-to-end lock_busy after prestart launches during notify: guiGate must
+	// stop the running remote unit immediately and write env.txt.
+	t.Run("lock_busy", func(t *testing.T) {
+		env := newFakeRemoteEnv(t)
+		env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+		if err := os.WriteFile(env.behavior, []byte("hold_until_stopped"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(env.stateDir, "gate.lock")
+		var ex *ExclusiveLock
+		defer func() {
+			if ex != nil {
+				ex.Release()
+			}
+		}()
+		r, out := env.newRunner(
+			"AMBI_TEST_STEPS=notify gui-if-touched",
+			"AMBI_TEST_LOCK_FILE="+lockPath,
+			"AMBI_TEST_LOCK_WAIT=0",
+			"AMBI_TEST_MAX_PARALLEL=3",
+		)
+		r.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
+		r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+			if filepath.Base(argv[0]) == "verify-notify.sh" {
+				if !waitForStartedUnit(t, env.startedLog, 15*time.Second) {
+					t.Error("prestart unit did not launch during notify")
+				}
+				var err error
+				ex, err = AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "holder"}, 0, io.Discard)
+				if err != nil {
+					t.Errorf("acquire lock after prestart launch: %v", err)
+				}
+			}
+			return 0
+		}
+		if rc := r.RunTier("stage"); rc != 1 {
+			t.Fatalf("lock_busy rc=%d, want 1\n%s", rc, out.String())
+		}
+		stopped, _ := os.ReadFile(env.stoppedLog)
+		if !strings.Contains(string(stopped), "-linux-gui-amd64.service") {
+			t.Fatalf("lock_busy did not stop remote unit; stopped=%q", stopped)
+		}
+		envData, err := os.ReadFile(filepath.Join(latestLogDir(t, env.stateDir), "env.txt"))
+		if err != nil || !strings.Contains(string(envData), "remote_linux_class=cancelled") {
+			t.Fatalf("lock_busy missing env.txt remote report: err=%v\n%s", err, envData)
+		}
+	})
+
+	// 2. Direct guiGate early exits for invalid AMBI_TEST_LOCK_WAIT and expired
+	// stepCtx.Deadline both stop an active remote unit and write env.txt once.
+	for _, tc := range []struct {
+		name            string
+		lockWait        string
+		expiredDeadline bool
+		wantLog         string
+	}{
+		{"invalid_lock_wait", "not-a-dur", false, "AMBI_TEST_LOCK_WAIT"},
+		{"expired_deadline", "10m", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newFakeRemoteEnv(t)
+			if err := os.WriteFile(env.behavior, []byte("hold_until_stopped"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			r, _ := env.newRunner("AMBI_TEST_LOCK_WAIT=" + tc.lockWait)
+			r.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
+			logDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(logDir, "env.txt"), []byte("# env\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var cs cleanupStack
+			task, err := r.newRemoteTask("gate-"+tc.name, env.repo, env.repo, "", logDir, time.Minute, []string{"x11"}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task.start(context.Background(), &cs)
+			if !waitForStartedUnit(t, env.startedLog, 15*time.Second) {
+				t.Fatal("remote unit did not launch before guiGate")
+			}
+
+			rootCtx := context.Background()
+			schedCtx := rootCtx
+			var cancelSched context.CancelFunc
+			if tc.expiredDeadline {
+				schedCtx, cancelSched = context.WithDeadline(rootCtx, time.Now().Add(-time.Second))
+				defer cancelSched()
+			}
+			st := &guiRunState{
+				stepIdx:  0,
+				stepName: "gui-if-touched",
+				remote:   task,
+			}
+			for i := range st.targetSlots {
+				st.targetSlots[i].nodeID = -1
+			}
+			st.targetSlots[0] = guiTargetSlot{nodeID: 1, osName: "darwin", spec: guiTarget{osName: "darwin", host: HostLocal, cmd: []string{"echo", "ok"}}}
+			sched := &dagScheduler{
+				runner:      r,
+				env:         stepRunEnv{logDir: logDir, cleanups: &cs},
+				rootCtx:     rootCtx,
+				schedCtx:    schedCtx,
+				stepTimeout: time.Minute,
+				graph: &dagGraph{
+					nodes:     []dagNode{{id: 0, kind: nodeGUIGate, stepIdx: 0, stepName: "gui-if-touched"}},
+					guiStates: map[int]*guiRunState{0: st},
+				},
+			}
+			sched.execGUIGateNode(&sched.graph.nodes[0])
+			if !st.gateFailed || st.gateRC != 1 || !st.remoteReportWritten {
+				t.Fatalf("%s unexpected gate state: failed=%v rc=%d reported=%v log=%q", tc.name, st.gateFailed, st.gateRC, st.remoteReportWritten, st.gateLog.String())
+			}
+			if tc.wantLog != "" && !strings.Contains(st.gateLog.String(), tc.wantLog) {
+				t.Fatalf("%s gate log missing %q: %q", tc.name, tc.wantLog, st.gateLog.String())
+			}
+			if st.cancelStep != nil {
+				st.cancelStep()
+			}
+			stopped, _ := os.ReadFile(env.stoppedLog)
+			if !strings.Contains(string(stopped), "-linux-gui-amd64.service") {
+				t.Fatalf("%s did not stop remote unit; stopped=%q", tc.name, stopped)
+			}
+			envData, err := os.ReadFile(filepath.Join(logDir, "env.txt"))
+			if err != nil || !strings.Contains(string(envData), "remote_linux_class=cancelled") {
+				t.Fatalf("%s missing env.txt remote report: err=%v\n%s", tc.name, err, envData)
+			}
+		})
+	}
+}
+
+func TestDAGGUITargetFailureKeepGoing0WaitsSiblings(t *testing.T) {
+	r, out, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=gui notify", "AMBI_TEST_KEEP_GOING=0", "AMBI_TEST_MAX_PARALLEL=3")
+	r.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
+
+	var darwinCompleted, notifyCalled atomic.Bool
+	r.ExecStep = func(_ string, _ []string, w io.Writer, argv []string) int {
+		if filepath.Base(argv[0]) == "vm-test.sh" {
+			fmt.Fprintln(w, "windows boom")
+			return 1
+		}
+		if argv[0] == "echo" {
+			time.Sleep(40 * time.Millisecond)
+			darwinCompleted.Store(true)
+			fmt.Fprintln(w, "darwin finished")
+			return 0
+		}
+		if filepath.Base(argv[0]) == "verify-notify.sh" {
+			notifyCalled.Store(true)
+			return 0
+		}
+		return 0
+	}
+	if rc := r.RunTier("stage"); rc != 1 {
+		t.Fatalf("rc=%d, want 1\n%s", rc, out.String())
+	}
+	if !darwinCompleted.Load() {
+		t.Fatal("expected darwin sibling to complete before guiJoin aborted tier")
+	}
+	if notifyCalled.Load() {
+		t.Fatal("expected notify to be blocked after gui failed with KEEP_GOING=0")
+	}
+	if !strings.Contains(out.String(), "darwin finished") || !strings.Contains(out.String(), "windows boom") {
+		t.Fatalf("expected joined gui log output:\n%s", out.String())
+	}
+}
+
+func TestDAGPrestartAbortNilSafe(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+		t.Skip("requires unix mock ssh")
+	}
+	env := newFakeRemoteEnv(t)
+	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	env.commitFile("ui/m_test.go", "//go:build ambi_metrics\npackage ui\nimport \"testing\"\nfunc TestM(t *testing.T){}\n")
+	env.commitFile("internal/gpu/m_test.go", "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n")
+	if err := os.WriteFile(env.behavior, []byte("hold_until_stopped"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := env.newRunner("AMBI_TEST_STEPS=notify gui-if-touched", "AMBI_TEST_KEEP_GOING=0", "AMBI_TEST_MAX_PARALLEL=3")
+	r.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
+	r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+		if filepath.Base(argv[0]) == "verify-notify.sh" {
+			waitForStartedUnit(t, env.startedLog, 15*time.Second)
+			return 1
+		}
+		return 0
+	}
+	if rc := r.RunTier("stage"); rc != 1 {
+		t.Fatalf("rc=%d, want 1", rc)
+	}
+	envData, err := os.ReadFile(filepath.Join(latestLogDir(t, env.stateDir), "env.txt"))
+	if err != nil || !strings.Contains(string(envData), "remote_linux_class=cancelled") {
+		t.Fatalf("expected env.txt remote abort report: err=%v\n%s", err, envData)
+	}
+}
+
+func TestDAGGUIStepTimeoutAndJoinOrder(t *testing.T) {
+	// 1. Step timeout diagnostic written by guiJoin before cancelStep().
+	r, out, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=gui", "AMBI_TEST_STEP_TIMEOUT=80ms", "AMBI_TEST_MAX_PARALLEL=3")
+	r.ProbeHost = func(h Host) (bool, string) { return h == HostLocal, "" }
+	r.ExecStep = func(_ string, _ []string, _ io.Writer, _ []string) int {
+		time.Sleep(180 * time.Millisecond)
+		return 0
+	}
+	if rc := r.RunTier("stage"); rc != 1 {
+		t.Fatalf("gui timeout rc=%d, want 1\n%s", rc, out.String())
+	}
+	if !strings.Contains(out.String(), "timed out after 80ms") {
+		t.Fatalf("missing timeout diagnostic in gui output:\n%s", out.String())
+	}
+
+	// 2. Dual-arch + darwin + windows join strictly in darwin/linux/linux-arm64/windows order.
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+		return
+	}
+	env := newFakeRemoteEnv(t)
+	env.commitFile("internal/nativedeps/manifest.go", "package nativedeps\n")
+	r2, out2 := env.newRunner(
+		"AMBI_TEST_STEPS=gui-if-touched",
+		"AMBI_TEST_MAX_PARALLEL=4",
+		"AMBI_TEST_GUI_DARWIN=echo darwin",
+		"AMBI_TEST_GUI_WINDOWS=scripts/windows/vm-test.sh ./e2e",
+	)
+	r2.hostMemBytes = func() uint64 { return 32 << 30 }
+	r2.ProbeHost = func(Host) (bool, string) { return true, "" }
+	r2.ExecStep = func(_ string, _ []string, w io.Writer, argv []string) int {
+		fmt.Fprintf(w, "ran %s\n", filepath.Base(argv[0]))
+		return 0
+	}
+	if rc := r2.RunTier("stage"); rc != 0 {
+		t.Fatalf("4-way gui join rc=%d, want 0\n%s", rc, out2.String())
+	}
+	s := out2.String()
+	iD := strings.Index(s, "=== gui (darwin)")
+	iL := strings.Index(s, "=== gui (linux)")
+	iA := strings.Index(s, "=== gui (linux-arm64)")
+	iW := strings.Index(s, "=== gui (windows)")
+	if !(iD >= 0 && iD < iL && iL < iA && iA < iW) {
+		t.Fatalf("unexpected 4-segment join order:\n%s", s)
+	}
+}
+
+func TestDAGBufferedReplayNoInterleaveAndCancel(t *testing.T) {
+	// 1. >128 KiB concurrent output from layoutcheck and fuzz replays without interleaving.
+	r, out, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=layoutcheck fuzz", "AMBI_TEST_MAX_PARALLEL=2")
+	const linesPerStep = 2400 // > 128 KiB each
+	payload := func(tag string) string {
+		var b strings.Builder
+		for i := range linesPerStep {
+			fmt.Fprintf(&b, "%s-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", tag, i)
+		}
+		return b.String()
+	}
+	layoutPayload := payload("LAYOUT")
+	fuzzPayload := payload("FUZZ")
+	started := make(chan struct{}, 2)
+	r.ExecStep = func(_ string, _ []string, w io.Writer, argv []string) int {
+		if slices.Contains(argv, "./internal/layout") {
+			started <- struct{}{}
+			_, _ = io.WriteString(w, layoutPayload)
+			return 0
+		}
+		if slices.Contains(argv, "./ui") && slices.Contains(argv, "-v") {
+			started <- struct{}{}
+			_, _ = io.WriteString(w, fuzzPayload)
+			return 0
+		}
+		return 0
+	}
+	if rc := r.RunTier("stage"); rc != 0 {
+		t.Fatalf("buffered replay rc=%d, want 0", rc)
+	}
+	s := out.String()
+	iLayout := strings.Index(s, "=== layoutcheck\n")
+	iFuzz := strings.Index(s, "=== fuzz\n")
+	if iLayout < 0 || iFuzz < 0 {
+		t.Fatalf("missing step replay headers in output")
+	}
+	if !strings.Contains(s[iLayout:], layoutPayload) || !strings.Contains(s[iFuzz:], fuzzPayload) {
+		t.Fatalf("buffered >128KiB payloads interleaved or truncated")
+	}
+
+	// 2. replayStepLog aborts between 32 KiB chunks when rootCtx is cancelled.
+	tmp := filepath.Join(t.TempDir(), "big.log")
+	if err := os.WriteFile(tmp, bytes.Repeat([]byte("A"), 160*1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cw := &cancelAfterFirstChunkWriter{cancel: cancel}
+	lw := &lockedWriter{w: cw}
+	replayStepLog(lw, ctx, "big", tmp)
+	if cw.n >= 160*1024 {
+		t.Fatalf("expected replayStepLog to stop on cancel, wrote %d bytes", cw.n)
+	}
+}
+
+type cancelAfterFirstChunkWriter struct {
+	cancel context.CancelFunc
+	n      int
+	chunks int
+}
+
+func (w *cancelAfterFirstChunkWriter) Write(p []byte) (int, error) {
+	w.n += len(p)
+	if len(p) >= streamCopyBufSize {
+		w.chunks++
+		if w.chunks == 1 {
+			w.cancel()
+		}
+	}
+	return len(p), nil
+}
+
+func TestDAGDailySparseNotRunAndBenchFailure(t *testing.T) {
+	// 1. Direct verification of canceledByAbort snapshot: when schedCtx is cancelled
+	// while rootCtx is still live, runStepWithLogMode reports canceledByAbort=true
+	// and suppresses buffered terminal replay.
+	rCancel, outCancel, _, _ := newDAGTestRunner(t)
+	rootCtx := context.Background()
+	schedCtx, cancelSched := context.WithCancel(rootCtx)
+	rCancel.ExecStep = func(_ string, _ []string, w io.Writer, _ []string) int {
+		fmt.Fprintln(w, "SHOULD_NOT_REPLAY")
+		cancelSched()
+		return 1
+	}
+	stepCtx := &stepContext{
+		ctx:      schedCtx,
+		session:  "abort-snap",
+		tier:     TierDaily,
+		workDir:  rCancel.RepoDir,
+		logDir:   t.TempDir(),
+		cleanups: &cleanupStack{},
+	}
+	lw := &lockedWriter{w: outCancel}
+	_, _, aborted := rCancel.runStepWithLogMode(rootCtx, schedCtx, time.Minute, "fuzz-explore", stepCtx, stepCtx.logDir, stepCtx.cleanups, outputBuffered, lw)
+	if !aborted {
+		t.Fatal("expected canceledByAbort=true when schedCtx canceled while rootCtx live")
+	}
+	if strings.Contains(outCancel.String(), "SHOULD_NOT_REPLAY") {
+		t.Fatalf("aborted buffered step must not replay to stdout:\n%s", outCancel.String())
+	}
+
+	// 2. Concurrent sibling that finished normally (code=0) before layoutcheck failed
+	// under KEEP_GOING=0 is preserved as fuzz-explore=0 while bench is bench=not-run.
+	r, out, repo, stateDir := newDAGTestRunner(t, "AMBI_TEST_KEEP_GOING=0", "AMBI_TEST_MAX_PARALLEL=3")
+	for rel, content := range map[string]string{
+		"ui/m_test.go":           "//go:build ambi_metrics\npackage ui\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
+		"internal/gpu/m_test.go": "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
+	} {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.gitRun(repo, "add", "."); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.gitRun(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "add metrics stubs"); err != nil {
+		t.Fatal(err)
+	}
+	fuzzFinished := make(chan struct{})
+	r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+		switch {
+		case slices.Contains(argv, "./internal/layout"):
+			<-fuzzFinished
+			return 1
+		case slices.Contains(argv, "./ui") && slices.Contains(argv, "-v"):
+			defer close(fuzzFinished)
+			return 0
+		}
+		return 0
+	}
+	if rc := r.RunTier("daily"); rc != 1 {
+		t.Fatalf("daily abort rc=%d, want 1\n%s", rc, out.String())
+	}
+	last, ok, err := ReadLastResult(stateDir)
+	if err != nil || !ok {
+		t.Fatalf("read last-result failed: ok=%v err=%v", ok, err)
+	}
+	if !strings.Contains(last.Steps, "fuzz-explore=0") || !strings.Contains(last.Steps, "bench=not-run") {
+		t.Fatalf("expected fuzz-explore=0 and bench=not-run in %q", last.Steps)
+	}
+
+	// 3. Direct sparse recordDaily check: middle hole marked not-run, ShouldAdvanceLastPass false.
+	stateDir2 := t.TempDir()
+	r2, _, repo2, _ := newDAGTestRunner(t)
+	r2.StateDir = stateDir2
+	steps := []string{"race", "metrics", "layoutcheck", "notify", "fuzz-explore", "bench"}
+	ran := []bool{true, true, true, true, false, true}
+	results := []StepResult{
+		{Name: "race", Code: 0, Label: "pass"},
+		{Name: "metrics", Code: 0, Label: "pass"},
+		{Name: "layoutcheck", Code: 1, Label: "fail"},
+		{Name: "notify", Code: 0, Label: "pass"},
+		{},
+		{Name: "bench", Code: 0, Label: "pass"},
+	}
+	r2.recordDaily(1, steps, ran, results, "rev-sparse", t.TempDir())
+	last2, ok, _ := ReadLastResult(stateDir2)
+	if !ok || !strings.Contains(last2.Steps, "fuzz-explore=not-run") || !strings.Contains(last2.Steps, "bench=0") {
+		t.Fatalf("sparse last-result unexpected: %+v", last2)
+	}
+	if _, hasLP, _ := ReadStateLine(stateDir2, "last-pass"); hasLP {
+		t.Fatalf("sparse daily must not advance last-pass")
+	}
+
+	// 4. Bench-only failure across full daily run still advances last-pass.
+	r2.recordDaily(1, steps, []bool{true, true, true, true, true, true}, []StepResult{
+		{Name: "race", Code: 0, Label: "pass"},
+		{Name: "metrics", Code: 0, Label: "pass"},
+		{Name: "layoutcheck", Code: 0, Label: "pass"},
+		{Name: "notify", Code: 0, Label: "pass"},
+		{Name: "fuzz-explore", Code: 0, Label: "pass"},
+		{Name: "bench", Code: 1, Label: "fail"},
+	}, "rev-bench-fail", repo2)
+	if lp, ok, _ := ReadStateLine(stateDir2, "last-pass"); !ok || lp != "rev-bench-fail" {
+		t.Fatalf("bench-only failure should advance last-pass, got (%q, %v)", lp, ok)
+	}
+}
+
+func TestDAGRunDoneBlocksWorktreeTeardownOnSignal(t *testing.T) {
+	r, _, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=layoutcheck fuzz", "AMBI_TEST_MAX_PARALLEL=2")
+	var cleanups cleanupStack
+	var mu sync.Mutex
+	var order []string
+	workerStarted := make(chan struct{})
+	releaseWorker := make(chan struct{})
+	cleanups.push(func() {
+		mu.Lock()
+		order = append(order, "worktree-removed")
+		mu.Unlock()
+	})
+
+	r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+		if slices.Contains(argv, "./internal/layout") {
+			close(workerStarted)
+			<-releaseWorker
+			mu.Lock()
+			order = append(order, "worker-exited")
+			mu.Unlock()
+		}
+		return 0
+	}
+
+	rootCtx, cancelRoot := context.WithCancel(context.Background())
+	env := stepRunEnv{
+		tier:     TierStage,
+		workDir:  r.RepoDir,
+		logDir:   t.TempDir(),
+		cleanups: &cleanups,
+		hostMem:  32 << 30,
+	}
+	dagDone := make(chan struct{})
+	go func() {
+		defer close(dagDone)
+		_, _, _, err := r.runTierDAG(rootCtx, time.Minute, []string{"layoutcheck", "fuzz"}, env, true, 2)
+		if err != nil {
+			t.Errorf("runTierDAG err: %v", err)
+		}
+	}()
+
+	<-workerStarted
+	drainDone := make(chan struct{})
+	go func() {
+		cleanups.beginDrain()
+		cancelRoot()
+		cleanups.runAll()
+		close(drainDone)
+	}()
+	time.Sleep(40 * time.Millisecond)
+	close(releaseWorker)
+	<-drainDone
+	<-dagDone
+
+	if !slices.Equal(order, []string{"worker-exited", "worktree-removed"}) {
+		t.Fatalf("expected worker exit before worktree removal, got %v", order)
+	}
+}
+
+func TestConfigMaxParallelAndDailyPlan(t *testing.T) {
+	if got := autoMaxParallel(4); got != 2 {
+		t.Fatalf("autoMaxParallel(4)=%d, want 2", got)
+	}
+	if got := autoMaxParallel(8); got != 3 {
+		t.Fatalf("autoMaxParallel(8)=%d, want 3", got)
+	}
+	if got := autoMaxParallel(12); got != 4 {
+		t.Fatalf("autoMaxParallel(12)=%d, want 4", got)
+	}
+	if got, err := resolveMaxParallel("   ", 8); err != nil || got != 3 {
+		t.Fatalf("whitespace max parallel = (%d, %v), want (3, nil)", got, err)
+	}
+	for _, bad := range []string{"0", "-1", "abc", "2.5", "+2"} {
+		if _, err := resolveMaxParallel(bad, 8); err == nil {
+			t.Fatalf("expected resolveMaxParallel(%q) error", bad)
+		}
+	}
+
+	// dailyPlan ignores AMBI_TEST_MAX_PARALLEL.
+	r1, _, _, _ := newDAGTestRunner(t, "AMBI_TEST_MAX_PARALLEL=1")
+	r2, _, _, _ := newDAGTestRunner(t, "AMBI_TEST_MAX_PARALLEL=4")
+	if r1.dailyPlan() != r2.dailyPlan() {
+		t.Fatalf("dailyPlan changed with AMBI_TEST_MAX_PARALLEL: %+v vs %+v", r1.dailyPlan(), r2.dailyPlan())
+	}
+
+	// AMBI_TEST_MAX_PARALLEL=1 disables remote prestart and runs strictly sequentially.
+	if runtime.GOOS != "windows" && runtime.GOOS != "js" {
+		env := newFakeRemoteEnv(t)
+		env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+		rSerial, outSerial := env.newRunner("AMBI_TEST_STEPS=notify gui-if-touched", "AMBI_TEST_MAX_PARALLEL=1")
+		rSerial.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
+		rSerial.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+			if filepath.Base(argv[0]) == "verify-notify.sh" {
+				time.Sleep(80 * time.Millisecond)
+				if data, err := os.ReadFile(env.startedLog); err == nil && strings.Contains(string(data), "-linux-gui-amd64.service") {
+					t.Error("AMBI_TEST_MAX_PARALLEL=1 must disable remote prestart")
+				}
+			}
+			return 0
+		}
+		if rc := rSerial.RunTier("stage"); rc != 0 {
+			t.Fatalf("serial rc=%d, want 0\n%s", rc, outSerial.String())
+		}
+	}
+
+	// list -json must not expose StepSpec.Resources.
+	var listBuf bytes.Buffer
+	if rc := runCLI([]string{"list", "-json"}, []string{"HOME=" + t.TempDir()}, t.TempDir(), &listBuf, &listBuf); rc != 0 {
+		t.Fatalf("list -json rc=%d: %s", rc, listBuf.String())
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(listBuf.Bytes(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	stepsJSON, _ := parsed["steps"].([]any)
+	for _, raw := range stepsJSON {
+		if m, ok := raw.(map[string]any); ok {
+			if _, leaked := m["resources"]; leaked {
+				t.Fatalf("StepSpec.Resources leaked into list -json: %v", m)
+			}
+		}
+	}
+}
+
+func TestConfigGPUTestTimeoutAndRemoteForwarding(t *testing.T) {
+	if !strings.Contains(DefaultKeepEnv, "AMBI_GPU_TEST_TIMEOUT") {
+		t.Fatalf("DefaultKeepEnv missing AMBI_GPU_TEST_TIMEOUT: %q", DefaultKeepEnv)
+	}
+	dir := t.TempDir()
+	baseEnv := []string{
+		"HOME=" + dir,
+		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(dir, "none"),
+		"AMBI_TEST_STATE_DIR=" + dir,
+	}
+
+	// Invalid values rejected when retained in AMBI_TEST_KEEP_ENV.
+	for _, bad := range []string{"   ", " 10m ", "0s", "-1s", "1201s", "21m", "bad"} {
+		env := append(slices.Clone(baseEnv), "AMBI_GPU_TEST_TIMEOUT="+bad)
+		if _, err := LoadConfig(DefaultManifest(), env); err == nil {
+			t.Fatalf("expected LoadConfig to reject AMBI_GPU_TEST_TIMEOUT=%q", bad)
+		}
+	}
+	// Unset, empty, or removed from KEEP_ENV allowed.
+	if _, err := LoadConfig(DefaultManifest(), baseEnv); err != nil {
+		t.Fatalf("unset AMBI_GPU_TEST_TIMEOUT rejected: %v", err)
+	}
+	if _, err := LoadConfig(DefaultManifest(), append(slices.Clone(baseEnv), "AMBI_GPU_TEST_TIMEOUT=")); err != nil {
+		t.Fatalf("empty AMBI_GPU_TEST_TIMEOUT rejected: %v", err)
+	}
+	noKeep := append(slices.Clone(baseEnv), "AMBI_TEST_KEEP_ENV=AMBI_CHECK_JOBS", "AMBI_GPU_TEST_TIMEOUT=bad")
+	if _, err := LoadConfig(DefaultManifest(), noKeep); err != nil {
+		t.Fatalf("removed-from-KEEP_ENV AMBI_GPU_TEST_TIMEOUT rejected: %v", err)
+	}
+
+	// Direct call to formatRemoteReproduceLines omits invalid timeout.
+	badCfg := &Config{CleanEnv: []string{"AMBI_GPU_TEST_TIMEOUT=bad"}}
+	badTask := &remoteTask{
+		runner: &Runner{Config: badCfg},
+		cfg:    remoteLinuxConfig{Host: "ci-box", Root: "/var/lib/ambi-ci"},
+		groups: []string{"gpu"},
+	}
+	if repro := formatRemoteReproduceLines(badTask); strings.Contains(repro, "AMBI_GPU_TEST_TIMEOUT") {
+		t.Fatalf("invalid timeout leaked into reproduce lines:\n%s", repro)
+	}
+
+	// Valid timeout forwarded to both remote & local reproduce lines and startRemoteUnit script.
+	goodCfg, err := LoadConfig(DefaultManifest(), append(slices.Clone(baseEnv), "AMBI_GPU_TEST_TIMEOUT=10m"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodTask := &remoteTask{
+		runner: &Runner{Config: goodCfg},
+		cfg:    remoteLinuxConfig{Host: "ci-box", Root: "/var/lib/ambi-ci"},
+		groups: []string{"gpu"},
+	}
+	repro := formatRemoteReproduceLines(goodTask)
+	if strings.Count(repro, "AMBI_GPU_TEST_TIMEOUT=") != 2 ||
+		!strings.Contains(repro, "10m0s") ||
+		!strings.Contains(repro, "env AMBI_GPU_TEST_TIMEOUT='10m0s' scripts/linux/container-test.sh gpu") {
+		t.Fatalf("expected AMBI_GPU_TEST_TIMEOUT in both remote and local reproduce lines:\n%s", repro)
+	}
+	if runtime.GOOS != "windows" && runtime.GOOS != "js" {
+		env := newFakeRemoteEnv(t)
+		env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+		capture := filepath.Join(t.TempDir(), "ssh-stdin.log")
+		rCap, outCap := env.newRunner("AMBI_TEST_STEPS=gui-if-touched", "AMBI_GPU_TEST_TIMEOUT=10m")
+		rCap.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
+		wrap := filepath.Join(t.TempDir(), "ssh-wrap.sh")
+		script := fmt.Sprintf("#!/usr/bin/env bash\ntee -a %s | %s \"$@\"\n", shellQuote(capture), shellQuote(rCap.remoteHooks.sshBin))
+		if err := os.WriteFile(wrap, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rCap.remoteHooks.sshBin = wrap
+		if rc := rCap.RunTier("stage"); rc != 0 {
+			t.Fatalf("gpu timeout remote run rc=%d, want 0\n%s", rc, outCap.String())
+		}
+		data, _ := os.ReadFile(capture)
+		if !strings.Contains(string(data), `AMBI_GPU_TEST_TIMEOUT='\''10m0s'\''`) {
+			t.Fatalf("startRemoteUnit did not forward AMBI_GPU_TEST_TIMEOUT='10m0s'; captured len=%d", len(data))
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -77,6 +78,7 @@ var knownEnvKeys = map[string]bool{
 	"AMBI_TEST_LOADS":                 true,
 	"AMBI_TEST_LOAD_DURATION":         true,
 	"AMBI_TEST_GO_SHARDS":             true,
+	"AMBI_TEST_MAX_PARALLEL":          true,
 	"AMBI_TEST_SHARD_PLAN":            true,
 	"AMBI_TEST_SHARD_SLICE":           true,
 	"AMBI_TEST_REMOTE_LINUX":          true,
@@ -286,9 +288,15 @@ func LoadConfig(manifest Manifest, rawEnv []string) (*Config, error) {
 	if err := validateRemoteLinuxSettings(settings); err != nil {
 		return nil, err
 	}
+	if _, err := resolveMaxParallel(settings["AMBI_TEST_MAX_PARALLEL"], runtime.NumCPU()); err != nil {
+		return nil, err
+	}
 
 	cleanEnv, cleared, err := sanitizeEnv(rawEnv, settings, localKeepVars, keepSet)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateGPUTestTimeoutEnv(cleanEnv, keepSet); err != nil {
 		return nil, err
 	}
 
@@ -357,6 +365,7 @@ func buildDefaults(manifest Manifest, policy PolicySpec, stateDir string) map[st
 		"AMBI_TEST_LOADS":                 DefaultLoads,
 		"AMBI_TEST_LOAD_DURATION":         DefaultLoadDuration,
 		"AMBI_TEST_GO_SHARDS":             DefaultGoShards,
+		"AMBI_TEST_MAX_PARALLEL":          DefaultMaxParallel,
 		"AMBI_TEST_REMOTE_LINUX":          DefaultRemoteLinux,
 		"AMBI_TEST_REMOTE_LINUX_ROOT":     DefaultRemoteLinuxRoot,
 		"AMBI_TEST_REMOTE_LINUX_FALLBACK": DefaultRemoteLinuxFallback,
@@ -601,4 +610,39 @@ func (c *Config) FormatShellEnv() string {
 
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func autoMaxParallel(numCPU int) int {
+	switch {
+	case numCPU < 8:
+		return 2
+	case numCPU < 12:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func resolveMaxParallel(raw string, numCPU int) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "auto" {
+		return autoMaxParallel(numCPU), nil
+	}
+	k, err := strconv.Atoi(raw)
+	if err != nil || k < 1 || strconv.Itoa(k) != raw {
+		return 0, fmt.Errorf("AMBI_TEST_MAX_PARALLEL=%q: want auto or a positive integer", raw)
+	}
+	return k, nil
+}
+
+func validateGPUTestTimeoutEnv(cleanEnv []string, keepSet map[string]bool) error {
+	if !keepSet["AMBI_GPU_TEST_TIMEOUT"] {
+		return nil
+	}
+	raw := parseEnvSlice(cleanEnv)["AMBI_GPU_TEST_TIMEOUT"]
+	if raw == "" {
+		return nil
+	}
+	_, err := parseGPUTestTimeout(raw)
+	return err
 }

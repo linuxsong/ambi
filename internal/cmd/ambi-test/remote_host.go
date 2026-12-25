@@ -39,6 +39,7 @@ const (
 	remoteMinMemPlusSwapMiB          = 5632
 	maxSSHControlPathBytes           = 86
 	remoteLockTimeoutExitCode        = 75
+	maxGPUTestTimeout                = 1200 * time.Second
 )
 
 var systemTopLevelDirs = map[string]bool{
@@ -249,6 +250,31 @@ func validateLinuxContainerImage(raw string) error {
 		}
 	}
 	return nil
+}
+
+// parseGPUTestTimeout validates AMBI_GPU_TEST_TIMEOUT without trimming so
+// surrounding or whitespace-only values are rejected.
+func parseGPUTestTimeout(raw string) (time.Duration, error) {
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 || d > maxGPUTestTimeout {
+		return 0, fmt.Errorf("AMBI_GPU_TEST_TIMEOUT=%q: want a duration with 0 < d <= %s (without surrounding spaces)", raw, maxGPUTestTimeout)
+	}
+	return d, nil
+}
+
+func gpuTestTimeoutFromConfig(cfg *Config) (time.Duration, bool) {
+	if cfg == nil {
+		return 0, false
+	}
+	raw := configGetenv(cfg)("AMBI_GPU_TEST_TIMEOUT")
+	if raw == "" {
+		return 0, false
+	}
+	d, err := parseGPUTestTimeout(raw)
+	if err != nil {
+		return 0, false
+	}
+	return d, true
 }
 
 var (
@@ -1918,6 +1944,12 @@ func (t *remoteTask) startRemoteUnit(unitName, runsDir, remoteLogFile, snapshotC
 	if wpeImage != "" {
 		wpeEnv = " AMBI_LINUX_WPE_IMAGE=" + shellQuote(wpeImage)
 	}
+	gpuTimeoutEnv := ""
+	if t.runner != nil {
+		if d, ok := gpuTestTimeoutFromConfig(t.runner.Config); ok {
+			gpuTimeoutEnv = " AMBI_GPU_TEST_TIMEOUT=" + shellQuote(d.String())
+		}
+	}
 	depsCache := shellQuote(t.cfg.Root + "/deps-cache")
 	qSession := shellQuote(t.session)
 	qRuns := shellQuote(runsDir)
@@ -1955,12 +1987,12 @@ cd "$wt" || exit 1
   : > "$runs/prepared"
 fi
 rc=0
-env AMBI_TEST_UNATTENDED=1 AMBI_AUTO_FETCH=0 AMBI_TEST_SESSION=%s AMBI_DEPENDENCIES_CACHE=%s AMBI_TEST_OOM_MARKER="$runs/oom.detected"%s scripts/linux/container-test.sh %s || rc=$?
+env AMBI_TEST_UNATTENDED=1 AMBI_AUTO_FETCH=0 AMBI_TEST_SESSION=%s AMBI_DEPENDENCIES_CACHE=%s AMBI_TEST_OOM_MARKER="$runs/oom.detected"%s%s scripts/linux/container-test.sh %s || rc=$?
 printf '%%s\n' "$rc" > "$runs/rc.tmp" && mv -f "$runs/rc.tmp" "$runs/rc"
 exit "$rc"
 `, qRuns, shellQuote(t.cfg.Root+"/run.lock"), flockCmd,
 		shellQuote(t.cfg.Root), shellQuote(fmt.Sprintf("%s/work/%s", t.cfg.Root, t.worktreeKey)), shellQuote(snapshotCommit),
-		imgInspectBlock, qSession, depsCache, wpeEnv, qSession, depsCache, wpeEnv, strings.Join(groupArgs, " "))
+		imgInspectBlock, qSession, depsCache, wpeEnv, qSession, depsCache, wpeEnv, gpuTimeoutEnv, strings.Join(groupArgs, " "))
 
 	execStopPost := fmt.Sprintf(
 		`mkdir -p %s && { echo "SERVICE_RESULT=${SERVICE_RESULT:-}"; echo "EXIT_CODE=${EXIT_CODE:-}"; echo "EXIT_STATUS=${EXIT_STATUS:-}"; } > "$1/systemd.result.tmp" && mv -f "$1/systemd.result.tmp" "$1/systemd.result"; ids=$(docker ps -aq --filter label=%s=%s 2>/dev/null || true); [ -z "$ids" ] || docker rm -f $ids >/dev/null 2>&1 || true`,
@@ -2478,23 +2510,28 @@ func formatRemoteReproduceLines(task *remoteTask) string {
 		groups = "all"
 	}
 	wpeEnv := ""
+	gpuTimeoutEnv := ""
 	if task.runner != nil {
 		if wpe := strings.TrimSpace(configGetenv(task.runner.Config)("AMBI_LINUX_WPE_IMAGE")); wpe != "" && validateLinuxContainerImage(wpe) == nil {
 			wpeEnv = " AMBI_LINUX_WPE_IMAGE=" + shellQuote(redactSensitiveValue(wpe))
 		}
+		if d, ok := gpuTestTimeoutFromConfig(task.runner.Config); ok {
+			gpuTimeoutEnv = " AMBI_GPU_TEST_TIMEOUT=" + shellQuote(d.String())
+		}
 	}
+	reproEnv := wpeEnv + gpuTimeoutEnv
 	safeRoot := redactSensitiveValue(task.cfg.Root)
 	workTree := fmt.Sprintf("%s/work/%s", safeRoot, task.worktreeKey)
 	lockFile := fmt.Sprintf("%s/run.lock", safeRoot)
 	inner := fmt.Sprintf("git -C %s checkout -f --detach %s && git -C %s clean -fdx -e /third_party && cd %s && env AMBI_TEST_UNATTENDED=1 AMBI_AUTO_FETCH=0 AMBI_DEPENDENCIES_CACHE=%s%s scripts/linux/container-test.sh --arch amd64 %s",
-		shellQuote(workTree), shellQuote(snap), shellQuote(workTree), shellQuote(workTree), shellQuote(safeRoot+"/deps-cache"), wpeEnv, groups)
+		shellQuote(workTree), shellQuote(snap), shellQuote(workTree), shellQuote(workTree), shellQuote(safeRoot+"/deps-cache"), reproEnv, groups)
 	remoteCmd := fmt.Sprintf("flock %s /bin/sh -c %s", shellQuote(lockFile), shellQuote(inner))
 	fmt.Fprintf(&b, "reproduce on remote (%s):\n", task.cfg.Host)
 	fmt.Fprintf(&b, "  # snapshot ref: %s\n", ref)
 	fmt.Fprintf(&b, "  ssh %s %s\n", task.cfg.Host, shellQuote(remoteCmd))
 	localPrefix := ""
-	if wpeEnv != "" {
-		localPrefix = "env" + wpeEnv + " "
+	if reproEnv != "" {
+		localPrefix = "env" + reproEnv + " "
 	}
 	fmt.Fprintf(&b, "reproduce locally (colima):\n")
 	fmt.Fprintf(&b, "  %sscripts/linux/container-test.sh %s\n", localPrefix, groups)

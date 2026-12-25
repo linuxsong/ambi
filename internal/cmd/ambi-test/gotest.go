@@ -1518,3 +1518,14 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	defer l.mu.Unlock()
 	return l.w.Write(p)
 }
+
+// withLock holds l.mu across fn, passing the underlying writer to avoid
+// re-entrant locking.
+func (l *lockedWriter) withLock(fn func(w io.Writer)) {
+	if fn == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	fn(l.w)
+}

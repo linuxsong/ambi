@@ -62,14 +62,31 @@ func Concurrency(paths []string, pattern string) Trigger {
 	return Trigger{Kind: TriggerConcurrency, Paths: paths, Pattern: pattern}
 }
 
+// ResourceMask classifies a step's execution resource constraints for the
+// post-stage DAG scheduler.
+type ResourceMask uint8
+
+const (
+	ResNone            ResourceMask = 0
+	ResExclusive       ResourceMask = 1 << 0
+	ResTimingSensitive ResourceMask = 1 << 1
+	ResLocalHeavy      ResourceMask = 1 << 2
+	ResLocalLinuxVM    ResourceMask = 1 << 3
+	ResLocalWindowsVM  ResourceMask = 1 << 4
+	ResLocalWindow     ResourceMask = 1 << 5
+	ResRemoteLinux     ResourceMask = 1 << 6
+	numResBits                      = 7
+)
+
 // StepSpec is the declarative specification of one named runner step.
 type StepSpec struct {
-	Name        string  `json:"name"`
-	Description string  `json:"description"`
-	Host        Host    `json:"host"`
-	Hosts       []Host  `json:"hosts,omitempty"`
-	Exclusive   bool    `json:"exclusive,omitempty"`
-	Trigger     Trigger `json:"trigger"`
+	Name        string       `json:"name"`
+	Description string       `json:"description"`
+	Host        Host         `json:"host"`
+	Hosts       []Host       `json:"hosts,omitempty"`
+	Exclusive   bool         `json:"exclusive,omitempty"`
+	Trigger     Trigger      `json:"trigger"`
+	Resources   ResourceMask `json:"-"`
 }
 
 // PolicySpec defines the step lists and benchmark judging hosts for a policy
@@ -126,7 +143,7 @@ const (
 	DefaultPolicy             = "dev"
 	DefaultBase               = "origin/main"
 	DefaultKeepGoing          = "1"
-	DefaultKeepEnv            = "AMBI_WGPU_LIB AMBI_ACCESSKIT_LIB AMBI_LINUX_WPE_IMAGE AMBI_E2E_SHOTS AMBI_CHECK_JOBS"
+	DefaultKeepEnv            = "AMBI_WGPU_LIB AMBI_ACCESSKIT_LIB AMBI_LINUX_WPE_IMAGE AMBI_E2E_SHOTS AMBI_CHECK_JOBS AMBI_GPU_TEST_TIMEOUT"
 	DefaultLockWait           = ""
 	DefaultLockFile           = ""
 	DefaultMetricsAll         = "0"
@@ -167,6 +184,10 @@ const (
 	// DefaultGoShards is the shard count of gotest (D3403): auto is
 	// min(4, CPUs/4, memory limit); 1 runs go test unsharded.
 	DefaultGoShards = "auto"
+
+	// DefaultMaxParallel is the local DAG concurrency limit: auto derives 2..4
+	// from logical CPU count; 1 disables DAG concurrency and remote prestart.
+	DefaultMaxParallel = "auto"
 
 	// Remote Linux host defaults (ADR-098 §5.2, Q12 A).
 	DefaultRemoteLinux         = ""
@@ -487,54 +508,63 @@ func DefaultManifest() Manifest {
 			Description: "scripts/check.sh",
 			Host:        HostLocal,
 			Trigger:     Always(),
+			Resources:   ResTimingSensitive,
 		},
 		{
 			Name:        "race",
 			Description: "RACE=1 scripts/check.sh",
 			Host:        HostLocal,
 			Trigger:     Always(),
+			Resources:   ResTimingSensitive,
 		},
 		{
 			Name:        "race-if-touched",
 			Description: "race when the changes touch AMBI_TEST_RACE_PATHS or a Go file using concurrency (AMBI_TEST_RACE_PATTERN), else check",
 			Host:        HostLocal,
 			Trigger:     Concurrency(DefaultRacePaths, DefaultRacePattern),
+			Resources:   ResTimingSensitive,
 		},
 		{
 			Name:        "metrics",
 			Description: "AST-discovered ambi_metrics tests in ./ui and ./internal/gpu (AMBI_TEST_METRICS_ALL=1 for full ./ui), platform frame-signal and ambi_metrics presentation-feedback tests, ./internal/cmd/profile-summary, and stage minimal concurrency -race intersection when race ran; all in one scripts/test.sh gotest call (D3411)",
 			Host:        HostLocal,
 			Trigger:     Always(),
+			Resources:   ResTimingSensitive,
 		},
 		{
 			Name:        "layoutcheck",
 			Description: "go test -tags ambi_layoutcheck ./internal/layout (with AMBI_LAYOUT_SEEDS=AMBI_TEST_LAYOUTCHECK_SEEDS) and ./ui (ADR-097)",
 			Host:        HostLocal,
 			Trigger:     Always(),
+			Resources:   ResLocalHeavy,
 		},
 		{
 			Name:        "layoutcheck-if-touched",
 			Description: "layoutcheck when changes touch AMBI_TEST_LAYOUTCHECK_PATHS (ADR-097)",
 			Host:        HostLocal,
 			Trigger:     Paths(DefaultLayoutCheckPaths...),
+			Resources:   ResLocalHeavy,
 		},
 		{
 			Name:        "notify",
 			Description: "scripts/verify-notify.sh: AMBI_VERIFY_NOTIFY against the known-failure list",
 			Host:        HostLocal,
 			Trigger:     Always(),
+			Resources:   ResTimingSensitive,
 		},
 		{
 			Name:        "fuzz",
 			Description: "the long random tests (AMBI_TEST_FUZZ_*) with fixed seeds",
 			Host:        HostLocal,
 			Trigger:     Always(),
+			Resources:   ResLocalHeavy,
 		},
 		{
 			Name:        "fuzz-explore",
 			Description: "fuzz plus AMBI_TEST_FUZZ_RANDOM_SEEDS fresh seeds",
 			Host:        HostLocal,
 			Trigger:     Always(),
+			Resources:   ResLocalHeavy,
 		},
 		{
 			Name:        "bench",
@@ -542,6 +572,7 @@ func DefaultManifest() Manifest {
 			Host:        HostLocal,
 			Exclusive:   true,
 			Trigger:     DepsOf(benchPkgs...),
+			Resources:   ResExclusive,
 		},
 		{
 			Name:        "gui",
@@ -549,6 +580,7 @@ func DefaultManifest() Manifest {
 			Host:        HostMulti,
 			Hosts:       []Host{HostLocal, HostLinux, HostWindows},
 			Trigger:     Always(),
+			Resources:   ResNone,
 		},
 		{
 			Name:        "gui-if-touched",
@@ -560,12 +592,14 @@ func DefaultManifest() Manifest {
 				"linux":   DefaultGUIPathsLinux,
 				"windows": DefaultGUIPathsWindows,
 			}),
+			Resources: ResNone,
 		},
 		{
 			Name:        "daily-status",
 			Description: "the last daily run on this machine passed",
 			Host:        HostLocal,
 			Trigger:     Always(),
+			Resources:   ResNone,
 		},
 		{
 			Name:        "profile-overhead",
@@ -573,6 +607,7 @@ func DefaultManifest() Manifest {
 			Host:        HostLocal,
 			Exclusive:   true,
 			Trigger:     Always(),
+			Resources:   ResExclusive,
 		},
 		{
 			Name:        "loads",
@@ -580,6 +615,7 @@ func DefaultManifest() Manifest {
 			Host:        HostLocal,
 			Exclusive:   true,
 			Trigger:     Always(),
+			Resources:   ResExclusive,
 		},
 	}
 

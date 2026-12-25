@@ -4157,13 +4157,11 @@ func TestOverlayR4FastPathPanicLifecycle(t *testing.T) {
 			),
 		})
 		t.Cleanup(hc.Close)
-		root := hc.win.pipeline.tree.rootNode()
 		eID := hc.win.pipeline.tree.overlays[0]
 		tID := hc.win.pipeline.tree.overlays[1]
 		tNode := hc.win.pipeline.tree.arena.resolve(tID)
 		eLeafID := hc.win.pipeline.tree.ids.explicitByBareID["r4-p3-leaf"][0]
 		eLeafNode := hc.win.pipeline.tree.arena.resolve(eLeafID)
-		_ = root
 		hc.win.pipeline.tree.leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
 			n := hc.win.pipeline.tree.arena.resolve(id)
 			if !eTripped && n != nil && n.cold != nil && n.cold.explicitID == "r4-p3-leaf" {

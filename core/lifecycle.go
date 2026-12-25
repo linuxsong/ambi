@@ -465,7 +465,6 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.appendLifecycleFromPhase1(st)
 		p.counters.Renders++
 		presentSt.phase1Ran = true
-		root = p.tree.rootNode()
 	}
 	root = p.runPresentStagesWithRestart(&presentSt)
 	normalReturn = true

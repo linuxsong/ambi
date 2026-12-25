@@ -204,7 +204,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		}
 		p.counters.Renders++
 		presentSt.phase1Ran = true
-		root = p.tree.rootNode()
 	}
 	root = p.runPresentStagesWithRestart(&presentSt)
 	normalReturn = true
@@ -443,7 +442,7 @@ func (p *framePipeline) paintErrorBoundaryTx(
 		panic(err)
 	}
 	p.frameRecoveryRounds++
-	if fbErr := p.runFallbackInPaintTx(sc, n, err, th, parentOpacity, viewport, scale, origBounds, origClip, seedAllActiveOverlays, tx); fbErr != nil {
+	if fbErr := p.runFallbackInPaintTx(sc, n, err, th, parentOpacity, viewport, scale, origBounds, origClip, tx); fbErr != nil {
 		panic(fbErr)
 	}
 }
@@ -516,20 +515,6 @@ func (p *framePipeline) paintFallbackSubtreeTx(
 	return nil
 }
 
-func (p *framePipeline) runFallbackInPaint(
-	sc *scene.Scene,
-	n *RenderNode,
-	err error,
-	th *Theme,
-	parentOpacity float32,
-	viewport Rect,
-	scale float32,
-	origBounds Rect,
-	origClip Rect,
-) error {
-	return p.runFallbackInPaintTx(sc, n, err, th, parentOpacity, viewport, scale, origBounds, origClip, seedAllActiveOverlays, nil)
-}
-
 func (p *framePipeline) runFallbackInPaintTx(
 	sc *scene.Scene,
 	n *RenderNode,
@@ -540,9 +525,9 @@ func (p *framePipeline) runFallbackInPaintTx(
 	scale float32,
 	origBounds Rect,
 	origClip Rect,
-	seedMode boundarySeedMode,
 	tx *presentRestartState,
 ) error {
+	const seedMode = seedAllActiveOverlays
 	committed := false
 	defer func() {
 		if committed {

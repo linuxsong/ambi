@@ -2125,7 +2125,7 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 	dzEB := findFirstKind(hcDegen.win.pipeline.tree.rootNode(), kindErrorBoundary)
 	dzEB.bounds = Rect{}
 	dzEB.clipRect = Rect{}
-	_ = hcDegen.win.pipeline.runFallbackInPaint(
+	_ = hcDegen.win.pipeline.runFallbackInPaintTx(
 		hcDegen.win.pipeline.render.workBuffer(),
 		dzEB,
 		errors.New("dz"),
@@ -2135,6 +2135,7 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 		1,
 		Rect{},
 		Rect{},
+		nil,
 	)
 	if !hcDegen.win.pipeline.hasFrameWork() {
 		t.Fatal("0x0 non-window fallback must remain dirty for next frame")
@@ -2345,7 +2346,7 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 	})
 	t.Cleanup(hcOff.Close)
 	offEB := findFirstKind(hcOff.win.pipeline.tree.rootNode(), kindErrorBoundary)
-	offErr := hcOff.win.pipeline.runFallbackInPaint(
+	offErr := hcOff.win.pipeline.runFallbackInPaintTx(
 		hcOff.win.pipeline.render.workBuffer(),
 		offEB,
 		errors.New("offscreen"),
@@ -2355,6 +2356,7 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 		1,
 		Rect{X: 200, Y: 200, Width: 40, Height: 20},
 		Rect{X: 0, Y: 0, Width: 100, Height: 100},
+		nil,
 	)
 	if offErr != nil {
 		t.Fatalf("offscreen runFallbackInPaint error: %v", offErr)
@@ -2388,7 +2390,7 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 		}
 		return layout.Size[float32]{}, false
 	}
-	capErr := hcScopedCap.win.pipeline.runFallbackInPaint(
+	capErr := hcScopedCap.win.pipeline.runFallbackInPaintTx(
 		hcScopedCap.win.pipeline.render.workBuffer(),
 		capEB,
 		errors.New("cap-outer-orig"),
@@ -2398,6 +2400,7 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 		1,
 		Rect{Width: 200, Height: 120},
 		Rect{Width: 200, Height: 120},
+		nil,
 	)
 	if capErr == nil || !strings.Contains(capErr.Error(), "cap-outer-orig") || !strings.Contains(capErr.Error(), "cap-meas-boom") {
 		t.Fatalf("computeFallbackLayoutScoped cap+1 err = %v, want full chain", capErr)
@@ -2414,7 +2417,7 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 	t.Cleanup(hcCompErr.Close)
 	compEB := findFirstKind(hcCompErr.win.pipeline.tree.rootNode(), kindErrorBoundary)
 	hcCompErr.win.pipeline.tree.layout.MarkDirty(invalidLayoutID)
-	compErr := hcCompErr.win.pipeline.runFallbackInPaint(
+	compErr := hcCompErr.win.pipeline.runFallbackInPaintTx(
 		hcCompErr.win.pipeline.render.workBuffer(),
 		compEB,
 		errors.New("comp-outer-orig"),
@@ -2424,6 +2427,7 @@ func TestErrorBoundaryPhase3aPhase4aAndRoots(t *testing.T) {
 		1,
 		Rect{Width: 200, Height: 120},
 		Rect{Width: 200, Height: 120},
+		nil,
 	)
 	var compDBE boundaryDoubleError
 	if !errors.As(compErr, &compDBE) || !strings.Contains(compErr.Error(), "comp-outer-orig") || !strings.Contains(compErr.Error(), "does not exist") {

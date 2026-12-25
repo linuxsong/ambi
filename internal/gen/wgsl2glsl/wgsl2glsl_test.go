@@ -3,6 +3,8 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -79,24 +81,27 @@ func (c *Context) ensureLayouts() error {
 }
 
 func TestInjectFBFlipAndAssertions(t *testing.T) {
-	baseVS := "#version 300 es\nprecision highp float;\nprecision highp int;\nvoid main() {\n    gl_Position = vec4(0.0);\n    return;\n}\n"
-	gotVS, err := injectVertexFBFlip(baseVS)
+	// Multi-return vertex shader (like vs_layer) must wrap main() so early return still flips Y and remaps Z.
+	multiRetVS := "#version 300 es\nprecision highp float;\nprecision highp int;\nvoid main() {\n    if (true) {\n        gl_Position = vec4(1.0);\n        return;\n    }\n    gl_Position = vec4(2.0);\n    return;\n}\n"
+	gotVS, err := injectVertexFBFlip(multiRetVS)
 	if err != nil {
 		t.Fatalf("injectVertexFBFlip failed: %v", err)
 	}
-	if !strings.Contains(gotVS, "uniform vec2 u_fb_flip;\n") || !strings.Contains(gotVS, "gl_Position.y *= -u_fb_flip.x;") || !strings.Contains(gotVS, "gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;") {
-		t.Fatalf("unexpected injected vertex GLSL:\n%s", gotVS)
+	if !strings.Contains(gotVS, "uniform vec2 u_fb_flip;\n") ||
+		!strings.Contains(gotVS, "void _ambi_vs_main() {") ||
+		!strings.Contains(gotVS, "_ambi_vs_main();\n    gl_Position.y *= -u_fb_flip.x;\n    gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;") {
+		t.Fatalf("unexpected wrapped vertex GLSL:\n%s", gotVS)
 	}
-	if _, err := injectVertexFBFlip("precision highp int;\nvoid main() {\n    gl_Position = vec4(0.0);\n    return;\n}\n"); err == nil {
+	if _, err := injectVertexFBFlip("precision highp int;\nvoid main() {\n    gl_Position = vec4(0.0);\n}\n"); err == nil {
 		t.Fatal("expected missing header error")
 	}
 	if _, err := injectVertexFBFlip("#version 300 es\nprecision highp int;\nvoid main() {\n    return;\n}\n"); err == nil {
 		t.Fatal("expected missing gl_Position error")
 	}
-	if _, err := injectVertexFBFlip("#version 300 es\nprecision highp int;\nvoid main() {\n    gl_Position = vec4(0.0);\n}\n"); err == nil {
-		t.Fatal("expected missing terminal return error")
+	if _, err := injectVertexFBFlip("#version 300 es\nprecision highp int;\nvoid _ambi_vs_main() {}\nvoid main() {\n    gl_Position = vec4(0.0);\n}\n"); err == nil {
+		t.Fatal("expected _ambi_vs_main collision error")
 	}
-	if _, err := injectVertexFBFlip("#version 300 es\nprecision highp int;\nuniform vec2 u_fb_flip;\nvoid main() {\n    gl_Position = vec4(0.0);\n    return;\n}\n"); err == nil {
+	if _, err := injectVertexFBFlip("#version 300 es\nprecision highp int;\nuniform vec2 u_fb_flip;\nvoid main() {\n    gl_Position = vec4(0.0);\n}\n"); err == nil {
 		t.Fatal("expected duplicate u_fb_flip error")
 	}
 
@@ -113,6 +118,19 @@ func TestInjectFBFlipAndAssertions(t *testing.T) {
 	if err != nil || gotNoPos != noPosFS {
 		t.Fatalf("injectFragmentFBFlip(false) = %q, %v", gotNoPos, err)
 	}
+	// Dead gl_FragCoord inside entry input struct constructor must be replaced with vec4(0.0).
+	deadCtorFS := "#version 300 es\nprecision highp int;\nvoid main() {\n    GlyphOut in_ = GlyphOut(gl_FragCoord, _vs2fs_location0);\n    return;\n}\n"
+	cleanedFS, err := injectFragmentFBFlip(deadCtorFS, false)
+	if err != nil {
+		t.Fatalf("injectFragmentFBFlip(deadCtorFS, false) failed: %v", err)
+	}
+	if strings.Contains(cleanedFS, "gl_FragCoord") || !strings.Contains(cleanedFS, "GlyphOut(vec4(0.0), _vs2fs_location0)") {
+		t.Fatalf("unexpected cleaned dead constructor GLSL:\n%s", cleanedFS)
+	}
+	// Bare gl_FragCoord when usesFragCoord=false must fail closed.
+	if _, err := injectFragmentFBFlip("#version 300 es\nprecision highp int;\nvoid main() {\n    vec4 p = gl_FragCoord;\n}\n", false); err == nil {
+		t.Fatal("expected error for bare gl_FragCoord when usesFragCoord=false")
+	}
 	if _, err := injectFragmentFBFlip("#version 300 es\nprecision highp int;\nuniform vec2 u_fb_flip;\n", false); err == nil {
 		t.Fatal("expected error when non-fragCoord shader declares u_fb_flip")
 	}
@@ -121,6 +139,31 @@ func TestInjectFBFlipAndAssertions(t *testing.T) {
 	}
 	if _, err := injectFragmentFBFlip("#version 300 es\nvoid main() { vec4 a = gl_FragCoord; }", true); err == nil {
 		t.Fatal("expected error on missing precision anchor")
+	}
+	if _, err := injectFragmentFBFlip("precision highp int;\n", false); err == nil {
+		t.Fatal("expected missing #version 300 es error for fragment shader")
+	}
+}
+
+func TestFindNagaDriverFlagsAndPath(t *testing.T) {
+	t.Setenv("AMBI_NAGA_DRIVER_BIN", "")
+	t.Setenv("AMBI_CARGO", "/usr/bin/false")
+	spec, err := findNagaDriver("../../../" + nagaManifestRel)
+	if runtime.GOOS == "js" {
+		if err == nil || !strings.Contains(err.Error(), "unavailable on js/wasm") {
+			t.Fatalf("expected js/wasm unavailable error, got %v", err)
+		}
+	} else {
+		if err != nil {
+			t.Fatalf("findNagaDriver failed: %v", err)
+		}
+		if !slices.Contains(spec.args, "--offline") || !slices.Contains(spec.args, "--locked") {
+			t.Fatalf("expected --offline and --locked in args, got %v", spec.args)
+		}
+	}
+	env := prependPathEnv([]string{"Path=C:\\bin"}, "C:\\rust\\bin")
+	if !strings.HasPrefix(env[0], "Path=C:\\rust\\bin"+string(os.PathListSeparator)+"C:\\bin") {
+		t.Fatalf("expected case-insensitive Path merge, got %v", env)
 	}
 }
 
@@ -141,16 +184,18 @@ func TestAssembleAssetsValidationAndPureGoCheck(t *testing.T) {
 		Key:           "vs_t:fs_t",
 		VertexEntry:   "vs_t",
 		FragmentEntry: "fs_t",
-		VertexGLSL:    strings.Replace(baseVS, "void main()", "VP_block_0Vertex vp;\nvoid main()", 1),
-		FragmentGLSL:  strings.Replace(baseFS, "void main()", "uniform highp sampler2D _group_0_binding_1_fs;\nvoid main()", 1),
+		VertexGLSL:    baseVS,
+		FragmentGLSL:  baseFS,
 		UsesFragCoord: true,
-		UniformBlocks: []uniformBlockMeta{{
+		UniformBlocks: []nagaUniformBlock{{
 			Group: 0, Binding: 0, BlockName: "VP_block_0Vertex", BindingPoint: 0, MinByteSize: 16,
+			InVertex: true, InFragment: false,
 			Fields: []uniformFieldMeta{{Name: "size", Offset: 0, Size: 8}},
 		}},
 		Samplers: []nagaSampler{{
 			Group: 0, Binding: 1, SamplerGroup: -1, SamplerBinding: -1,
 			UniformName: "_group_0_binding_1_fs", NeedsSampler: false,
+			InVertex: false, InFragment: true,
 		}},
 		VertexAttribs:   []nagaVertexAttrib{{Location: 0, Name: "_p2vs_location0", WGSLName: "r", Components: 4, ScalarType: "f32", UsedInFragment: true}},
 		FragmentOutputs: []fragmentOutputMeta{{Location: 0, Name: "_fs2p_location0"}},
@@ -163,16 +208,26 @@ func TestAssembleAssetsValidationAndPureGoCheck(t *testing.T) {
 		t.Fatalf("unexpected assembled program: %+v", assets.programs)
 	}
 
-	// Visibility mismatch: fragment reads vertex-only uniform block.
-	badVis := validNP
-	badVis.FragmentGLSL = strings.Replace(baseFS, "void main()", "VP_block_0Vertex vp;\nvoid main()", 1)
-	if _, err := assembleAssets("abc", map[string]pipelineSpec{"vs_t:fs_t": ps}, []nagaProgram{badVis}); err == nil || !strings.Contains(err.Error(), "without fragment visibility") {
+	// Duplicate program key from naga_driver must fail closed.
+	if _, err := assembleAssets("abc", map[string]pipelineSpec{"vs_t:fs_t": ps, "a:b": ps}, []nagaProgram{validNP, validNP}); err == nil || !strings.Contains(err.Error(), "duplicate pipeline key") {
+		t.Fatalf("expected duplicate naga key error, got %v", err)
+	}
+
+	// Explicit stage visibility checks (no strings.Contains heuristic).
+	badFSVis := validNP
+	badFSVis.UniformBlocks = []nagaUniformBlock{{Group: 0, Binding: 0, BlockName: "VP", InFragment: true}}
+	if _, err := assembleAssets("abc", map[string]pipelineSpec{"vs_t:fs_t": ps}, []nagaProgram{badFSVis}); err == nil || !strings.Contains(err.Error(), "without fragment visibility") {
 		t.Fatalf("expected fragment visibility error, got %v", err)
+	}
+	badVSVis := validNP
+	badVSVis.Samplers = []nagaSampler{{Group: 0, Binding: 1, UniformName: "tex", InVertex: true}}
+	if _, err := assembleAssets("abc", map[string]pipelineSpec{"vs_t:fs_t": ps}, []nagaProgram{badVSVis}); err == nil || !strings.Contains(err.Error(), "without vertex visibility") {
+		t.Fatalf("expected vertex visibility error, got %v", err)
 	}
 
 	// Missing texture slot in layout.
 	badTex := validNP
-	badTex.Samplers = []nagaSampler{{Group: 0, Binding: 2, SamplerGroup: -1, SamplerBinding: -1, UniformName: "missing_tex"}}
+	badTex.Samplers = []nagaSampler{{Group: 0, Binding: 2, SamplerGroup: -1, SamplerBinding: -1, UniformName: "missing_tex", InFragment: true}}
 	if _, err := assembleAssets("abc", map[string]pipelineSpec{"vs_t:fs_t": ps}, []nagaProgram{badTex}); err == nil || !strings.Contains(err.Error(), "missing texture binding") {
 		t.Fatalf("expected missing texture binding error, got %v", err)
 	}
@@ -190,14 +245,14 @@ func TestAssembleAssetsValidationAndPureGoCheck(t *testing.T) {
 		t.Fatalf("expected duplicate pipeline key error, got %v", err)
 	}
 
-	// Verify run(-check) works without cargo by clearing PATH/HOME and pointing AMBI_CARGO to a missing file.
+	// Pure-Go -check must never invoke cargo even when AMBI_CARGO points to a failing executable.
 	t.Setenv("AMBI_NAGA_DRIVER_BIN", "")
-	t.Setenv("AMBI_CARGO", filepath.Join(t.TempDir(), "no-cargo"))
+	t.Setenv("AMBI_CARGO", "/usr/bin/false")
 	if err := run("../../..", true); err != nil {
-		t.Fatalf("run(-check) pure-Go fallback failed: %v", err)
+		t.Fatalf("run(-check) must not invoke cargo: %v", err)
 	}
 
-	// Verify drift detection works in pure-Go mode.
+	// Metadata drift check catches pipeline/BGL changes even when JS/Go hashes match each other.
 	tmp := t.TempDir()
 	root, err := os.OpenRoot("../../..")
 	if err != nil {
@@ -217,10 +272,20 @@ func TestAssembleAssetsValidationAndPureGoCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(tmp, outJSRel), []byte("drifted"), 0o644); err != nil {
+	// Flip premultiplied flag inside generated JS metadata without changing WGSL digest.
+	pipePath := filepath.Join(tmp, "internal", "gpu", "pipeline.go")
+	pipeData, err := os.ReadFile(pipePath)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := run(tmp, true); err == nil || !strings.Contains(err.Error(), "out of date") {
-		t.Fatalf("expected out of date error on drift, got %v", err)
+	mutatedPipe := strings.Replace(string(pipeData), `createPipeline(format, "vs_layer", "fs_layer", layerStride, true,`, `createPipeline(format, "vs_layer", "fs_layer", layerStride, false,`, 1)
+	if mutatedPipe == string(pipeData) {
+		t.Fatal("failed to mutate pipeline.go premultiplied flag for drift test")
+	}
+	if err := os.WriteFile(pipePath, []byte(mutatedPipe), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(tmp, true); err == nil || !strings.Contains(err.Error(), "premultiplied") {
+		t.Fatalf("expected premultiplied metadata drift error, got %v", err)
 	}
 }

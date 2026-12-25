@@ -90,6 +90,18 @@ function runAll() {
       linkLog: "",
       errors: [],
     };
+    if (meta.usesFragCoord) {
+      if (!meta.fragmentGLSL.includes("u_fb_flip")) {
+        entry.errors.push("usesFragCoord=true but fragmentGLSL missing u_fb_flip");
+      }
+    } else {
+      if (meta.fragmentGLSL.includes("u_fb_flip")) {
+        entry.errors.push("usesFragCoord=false but fragmentGLSL declares u_fb_flip");
+      }
+      if (meta.fragmentGLSL.includes("gl_FragCoord")) {
+        entry.errors.push("usesFragCoord=false but fragmentGLSL still references gl_FragCoord");
+      }
+    }
     if (!vs.ok || !fs.ok || vs.log !== "" || fs.log !== "") {
       if (vs.shader) gl.deleteShader(vs.shader);
       if (fs.shader) gl.deleteShader(fs.shader);
@@ -247,6 +259,16 @@ function runAll() {
       }
     }
 
+    if (meta.fragmentOutputs.length !== 1 || meta.fragmentOutputs[0].location !== 0) {
+      entry.errors.push("expected exactly 1 fragmentOutput at location 0");
+    } else {
+      const out = meta.fragmentOutputs[0];
+      const fragLoc = gl.getFragDataLocation(prog, out.name);
+      if (fragLoc !== out.location) {
+        entry.errors.push(`fragment output ${out.name} location=${fragLoc} != ${out.location}`);
+      }
+    }
+
     const glErrs = drainErrors(gl);
     if (glErrs.length > 0) {
       entry.errors.push("gl.getError()=" + JSON.stringify(glErrs));
@@ -295,7 +317,28 @@ class QuietHandler(http.server.BaseHTTPRequestHandler):
         return
 
 
-def verify_engine(name: str, browser, url: str, expect_renderer_substr: str | None) -> str | None:
+def check_renderer(
+    name: str,
+    renderer_combined: str,
+    expect_renderer_substr: str | None,
+    reject_substrs: tuple[str, ...] = (),
+) -> str | None:
+    if expect_renderer_substr and expect_renderer_substr not in renderer_combined:
+        return f"[{name}] expected renderer containing {expect_renderer_substr!r}, got {renderer_combined!r}"
+    lower = renderer_combined.lower()
+    for bad in reject_substrs:
+        if bad.lower() in lower:
+            return f"[{name}] hardware engine fell back to software renderer matching {bad!r}: {renderer_combined!r}"
+    return None
+
+
+def verify_engine(
+    name: str,
+    browser,
+    url: str,
+    expect_renderer_substr: str | None,
+    reject_substrs: tuple[str, ...] = (),
+) -> str | None:
     page = browser.new_page()
     errors: list[str] = []
     page.on("pageerror", lambda err: errors.append(f"pageerror: {err}"))
@@ -314,8 +357,8 @@ def verify_engine(name: str, browser, url: str, expect_renderer_substr: str | No
 
     renderer_combined = f"{res.get('renderer', '')} | {res.get('glRenderer', '')}"
     print(f"[{name}] renderer={renderer_combined} version={res.get('version')} glsl={res.get('glslVersion')}", flush=True)
-    if expect_renderer_substr and expect_renderer_substr not in renderer_combined:
-        return f"[{name}] expected renderer containing {expect_renderer_substr!r}, got {renderer_combined!r}"
+    if renderer_err := check_renderer(name, renderer_combined, expect_renderer_substr, reject_substrs):
+        return renderer_err
 
     results = res.get("results", [])
     if len(results) != 7:
@@ -347,6 +390,7 @@ def main() -> int:
     hw_name = "chromium-metal" if sys.platform == "darwin" else "chromium-hw"
     hw_angle = "metal" if sys.platform == "darwin" else ("d3d11" if sys.platform == "win32" else "vulkan")
     hw_substr = "Metal" if sys.platform == "darwin" else None
+    hw_reject = () if sys.platform == "darwin" else ("SwiftShader", "llvmpipe", "Software")
 
     routes = {
         "/": ("text/html; charset=utf-8", INDEX_HTML.encode("utf-8")),
@@ -368,26 +412,26 @@ def main() -> int:
                             headless=True,
                             channel="chromium",
                             args=["--use-gl=angle", f"--use-angle={hw_angle}"],
-                        ), hw_substr),
+                        ), hw_substr, hw_reject),
                         ("chromium-swiftshader", lambda: p.chromium.launch(
                             headless=True,
                             channel="chromium",
                             args=["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
-                        ), "SwiftShader"),
+                        ), "SwiftShader", ()),
                         ("firefox-nightly", lambda: p.firefox.launch(
                             headless=True,
                             env=_firefox_env(tmp),
-                        ), None),
-                        ("webkit", lambda: p.webkit.launch(headless=True), None),
+                        ), None, ()),
+                        ("webkit", lambda: p.webkit.launch(headless=True), None, ()),
                     ]
-                    for name, launcher, expect_substr in engines:
+                    for name, launcher, expect_substr, reject_substrs in engines:
                         try:
                             browser = launcher()
                         except Exception as exc:
                             engine_failures.append(f"[{name}] launch failed: {exc}")
                             continue
                         try:
-                            err = verify_engine(name, browser, url, expect_substr)
+                            err = verify_engine(name, browser, url, expect_substr, reject_substrs)
                             if err:
                                 engine_failures.append(err)
                         finally:

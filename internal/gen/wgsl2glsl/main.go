@@ -22,15 +22,20 @@ const (
 func main() {
 	rootDir := flag.String("root", ".", "repository root directory")
 	checkOnly := flag.Bool("check", false, "verify generated files match disk without writing")
+	withNaga := flag.Bool("naga", false, "with -check, also invoke offline naga_driver for byte-for-byte regeneration")
 	flag.Parse()
 
-	if err := run(*rootDir, *checkOnly); err != nil {
+	if err := runWithOptions(*rootDir, *checkOnly, *withNaga); err != nil {
 		fmt.Fprintf(os.Stderr, "wgsl2glsl: %v\n", err)
 		os.Exit(1)
 	}
 }
 
 func run(rootDir string, checkOnly bool) error {
+	return runWithOptions(rootDir, checkOnly, false)
+}
+
+func runWithOptions(rootDir string, checkOnly, withNaga bool) error {
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {
 		return fmt.Errorf("open root %s: %w", rootDir, err)
@@ -38,10 +43,10 @@ func run(rootDir string, checkOnly bool) error {
 	defer func() { _ = root.Close() }()
 
 	if checkOnly {
-		if err := verifyDigestsOnly(root); err != nil {
+		if err := verifyDigestsAndMetadata(root); err != nil {
 			return err
 		}
-		if _, err := findNagaDriver(filepath.Join(rootDir, nagaManifestRel)); err != nil {
+		if !withNaga {
 			return nil
 		}
 	}
@@ -59,7 +64,7 @@ func run(rootDir string, checkOnly bool) error {
 	return writeRootFile(root, outGoRel, assets.goBytes)
 }
 
-func verifyDigestsOnly(root *os.Root) error {
+func verifyDigestsAndMetadata(root *os.Root) error {
 	repo, err := extractFromFS(root.FS())
 	if err != nil {
 		return err
@@ -84,7 +89,7 @@ func verifyDigestsOnly(root *os.Root) error {
 	if !bytes.Equal(gotGo, wantGo) {
 		return fmt.Errorf("%s is out of date; run go generate ./internal/gpu/browser", outGoRel)
 	}
-	return nil
+	return verifyGeneratedProgramsMetadata(repo, gotJS)
 }
 
 func verifyAssets(root *os.Root, assets *generatedAssets) error {
@@ -120,4 +125,8 @@ func writeRootFile(root *os.Root, rel string, data []byte) error {
 		return fmt.Errorf("close %s: %w", rel, err)
 	}
 	return nil
+}
+
+func manifestAbsPath(rootDir string) string {
+	return filepath.Join(rootDir, nagaManifestRel)
 }

@@ -13,6 +13,9 @@ var (
 	staticImportRE = regexp.MustCompile(`(?m)^\s*import\b`)
 )
 
+// TestWebGL2ShadersAssetsAndDigests checks the embedded ES module digests
+// against ExpectedWGSLSHA256 and ExpectedWebGL2ShadersJSSHA256 so pure-Go CI
+// catches accidental drift without invoking Rust/naga.
 func TestWebGL2ShadersAssetsAndDigests(t *testing.T) {
 	const wantWGSL = "c54eb004121702d114e527e40edc627eaa281dca7abb83914e46b00a89c644ff"
 	if ExpectedWGSLSHA256 != wantWGSL {

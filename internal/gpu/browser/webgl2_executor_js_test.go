@@ -697,4 +697,24 @@ func TestWebGL2ExecutorContextLostAndErrorScopes(t *testing.T) {
 	if st, ok := webgpu.StageOf(dMid.Fault()); !ok || st != webgpu.StageDeviceLost {
 		t.Fatalf("mid-batch loss Fault stage = (%v, %v), want StageDeviceLost", st, ok)
 	}
+
+	// Regression 3 (R2): when [INVALID_OPERATION, CONTEXT_LOST_WEBGL] drain together,
+	// kind=2 (StageDeviceLost) must be delivered ahead of kind=1 so Fault() locks StageDeviceLost.
+	orderEnv := js.Global().Call("__ambiMakeMockWebGL2Env", map[string]any{"forceWebGL2": true})
+	dOrder, err := Open(context.Background())
+	if err != nil {
+		t.Fatalf("Open(order) failed: %v", err)
+	}
+	defer dOrder.Close()
+	orderEnv.Call("pushError", orderEnv.Get("gl").Get("INVALID_OPERATION").Int())
+	orderEnv.Call("pushError", orderEnv.Get("gl").Get("CONTEXT_LOST_WEBGL").Int())
+	if err := dOrder.PushErrorScope("validation"); err == nil {
+		t.Fatal("expected PushErrorScope to fail on CONTEXT_LOST_WEBGL during pre-drain")
+	}
+	if !dOrder.DeviceLost() {
+		t.Fatal("expected DeviceLost() == true when CONTEXT_LOST_WEBGL drained with INVALID_OPERATION")
+	}
+	if st, ok := webgpu.StageOf(dOrder.Fault()); !ok || st != webgpu.StageDeviceLost {
+		t.Fatalf("co-drained loss Fault stage = (%v, %v), want StageDeviceLost", st, ok)
+	}
 }

@@ -218,6 +218,8 @@ function makeMockGL2(opts = {}) {
     pixelStoreCalls: [],
     getErrorCalls: 0,
     currentProgram: null,
+    useProgramCalls: [],
+    createShaderCalls: 0,
     texSubImageCalls: 0,
     drawCalls: 0,
     bindSamplerCalls: [],
@@ -239,6 +241,7 @@ function makeMockGL2(opts = {}) {
   let nextID = 1;
   let lost = Boolean(opts.initiallyLost);
   let loseOnBufferSubData = Boolean(opts.loseOnBufferSubData);
+  let loseOnTexSubImage = Boolean(opts.loseOnTexSubImage);
   let loseAfterReadPixels = Boolean(opts.loseAfterReadPixels);
   let loseOnFlush = Boolean(opts.loseOnFlush);
   const errQueue = (opts.errorQueue || []).slice();
@@ -371,6 +374,7 @@ function makeMockGL2(opts = {}) {
       curTex = tx;
     },
     texStorage2D(t, levels, ifmt, w, h) {
+      if (opts.texStorageThrows) throw new Error("texStorage boom");
       curTex.w = w; curTex.h = h; curTex.fmt = ifmt;
       curTex.pixels = new Uint8Array(w * h * 4);
     },
@@ -390,6 +394,10 @@ function makeMockGL2(opts = {}) {
           curTex.pixels[d + 3] = bpp >= 4 ? u8[s + 3] : 255;
         }
       }
+      if (loseOnTexSubImage) {
+        loseOnTexSubImage = false;
+        lost = true;
+      }
     },
     deleteTexture(o) { stats.deletedTextures += 1; live.textures.delete(o); },
     createSampler() {
@@ -397,7 +405,9 @@ function makeMockGL2(opts = {}) {
       live.samplers.add(o);
       return o;
     },
-    samplerParameteri() {},
+    samplerParameteri() {
+      if (opts.samplerParamThrows) throw new Error("samplerParam boom");
+    },
     bindSampler(unit, s) { stats.bindSamplerCalls.push({ unit, s }); },
     deleteSampler(o) { stats.deletedSamplers += 1; live.samplers.delete(o); },
     activeTexture() {},
@@ -453,6 +463,10 @@ function makeMockGL2(opts = {}) {
     clearColor() {},
     clear() {},
     createShader() {
+      stats.createShaderCalls += 1;
+      if (opts.throwOnSecondCreateShader && stats.createShaderCalls === 2) {
+        throw new Error("createShader2 boom");
+      }
       const o = { id: nextID++, kind: 0 };
       live.shaders.add(o);
       return o;
@@ -474,9 +488,14 @@ function makeMockGL2(opts = {}) {
     deleteProgram(o) { stats.deletedPrograms += 1; live.programs.delete(o); },
     getUniformBlockIndex: () => 0,
     uniformBlockBinding() {},
-    useProgram(p) { stats.currentProgram = p; },
+    useProgram(p) {
+      stats.currentProgram = p;
+      stats.useProgramCalls.push(p ? p.id : null);
+    },
     getUniformLocation: () => ({ id: nextID++ }),
-    uniform1i() {},
+    uniform1i() {
+      if (opts.throwOnUniform1i) throw new Error("uniform1i boom");
+    },
     uniform2f() {},
     vertexAttribPointer() {},
     vertexAttribDivisor() {},
@@ -516,6 +535,7 @@ function makeMockGL2(opts = {}) {
     stats,
     setLost(v) { lost = Boolean(v); },
     setLoseOnBufferSubData(v) { loseOnBufferSubData = Boolean(v); },
+    setLoseOnTexSubImage(v) { loseOnTexSubImage = Boolean(v); },
     setLoseAfterReadPixels(v) { loseAfterReadPixels = Boolean(v); },
     setLoseOnFlush(v) { loseOnFlush = Boolean(v); },
     liveCounts: () => ({
@@ -1070,7 +1090,72 @@ async function testWebGL2FullBranches(gpuExecMod, gl2ExecMod, shadersMod) {
   lkExec.dispose();
   assertAllGLObjectsFreed(linkBoom, "failLink");
 
-  // D. R1 Regression 1: steady-state unscoped operations perform zero gl.getError() calls (with positive control).
+  // R2 P2: compileAndLinkProgram finally clears currentProgram when uniform1i throws after useProgram(prog),
+  // and releases vs when the second createShader throws (verified before dispose()).
+  const uniThrow = makeMockGL2({ throwOnUniform1i: true });
+  const uExec = gl2ExecMod.createWebGL2Executor({
+    canvases: new Map([[1, uniThrow.canvas]]),
+    getWasmMemory: () => mem,
+    shaders: shadersMod,
+  });
+  uExec.open(1, makeFakeCB().cb);
+  await flushMicrotasks();
+  assert.match(uExec.flush(0, cmd.len, stagingOff, 0), /uniform1i boom/);
+  assert.ok(uniThrow.stats.useProgramCalls.some((id) => id !== null));
+  assert.equal(uniThrow.stats.currentProgram, null);
+  assert.equal(uniThrow.liveCounts().programs, 0);
+  assert.equal(uniThrow.liveCounts().shaders, 0);
+  uExec.dispose();
+  assertAllGLObjectsFreed(uniThrow, "uniform1iThrow");
+
+  const sh2Throw = makeMockGL2({ throwOnSecondCreateShader: true });
+  const sh2Exec = gl2ExecMod.createWebGL2Executor({
+    canvases: new Map([[1, sh2Throw.canvas]]),
+    getWasmMemory: () => mem,
+    shaders: shadersMod,
+  });
+  sh2Exec.open(1, makeFakeCB().cb);
+  await flushMicrotasks();
+  assert.match(sh2Exec.flush(0, cmd.len, stagingOff, 0), /createShader2 boom/);
+  assert.equal(sh2Throw.stats.deletedShaders, 1);
+  assert.equal(sh2Throw.liveCounts().shaders, 0);
+  sh2Exec.dispose();
+  assertAllGLObjectsFreed(sh2Throw, "secondCreateShaderThrow");
+
+  // R2 P2: OP_CREATE_TEXTURE and OP_CREATE_SAMPLER rollback without leaking (verified before dispose()).
+  const texThrow = makeMockGL2({ texStorageThrows: true });
+  const ttExec = gl2ExecMod.createWebGL2Executor({
+    canvases: new Map([[1, texThrow.canvas]]),
+    getWasmMemory: () => mem,
+    shaders: shadersMod,
+  });
+  ttExec.open(1, makeFakeCB().cb);
+  await flushMicrotasks();
+  cmd.reset();
+  cmd.u8(2); cmd.u64(1); cmd.u32(2); cmd.u64(0x17); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("texboom");
+  assert.match(ttExec.flush(0, cmd.len, stagingOff, 0), /texStorage boom/);
+  assert.equal(texThrow.stats.deletedTextures, 1);
+  assert.equal(texThrow.liveCounts().textures, 0);
+  ttExec.dispose();
+  assertAllGLObjectsFreed(texThrow, "texThrow");
+
+  const sampThrow = makeMockGL2({ samplerParamThrows: true });
+  const stExec = gl2ExecMod.createWebGL2Executor({
+    canvases: new Map([[1, sampThrow.canvas]]),
+    getWasmMemory: () => mem,
+    shaders: shadersMod,
+  });
+  stExec.open(1, makeFakeCB().cb);
+  await flushMicrotasks();
+  cmd.reset();
+  cmd.u8(4); cmd.u64(1); cmd.u8(0); cmd.str("sampboom");
+  assert.match(stExec.flush(0, cmd.len, stagingOff, 0), /samplerParam boom/);
+  assert.equal(sampThrow.stats.deletedSamplers, 1);
+  assert.equal(sampThrow.liveCounts().samplers, 0);
+  stExec.dispose();
+  assertAllGLObjectsFreed(sampThrow, "sampThrow");
+
+  // D. R1/R2 Regression 1: steady-state unscoped draw pass performs zero gl.getError() calls (with positive control).
   const steadyMock = makeMockGL2();
   const sExec = gl2ExecMod.createWebGL2Executor({
     canvases: new Map([[1, steadyMock.canvas]]),
@@ -1090,21 +1175,38 @@ async function testWebGL2FullBranches(gpuExecMod, gl2ExecMod, shadersMod) {
   steadyMock.stats.getErrorCalls = 0;
 
   cmd.reset();
-  cmd.u8(1); cmd.u64(1); cmd.u64(64); cmd.u64(0x28); cmd.str("vbo");
+  cmd.u8(1); cmd.u64(1); cmd.u64(96); cmd.u64(0x28); cmd.str("vbo");
+  cmd.u8(1); cmd.u64(11); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo");
   cmd.u8(2); cmd.u64(2); cmd.u32(2); cmd.u64(0x17); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("t0");
   cmd.u8(2); cmd.u64(3); cmd.u32(2); cmd.u64(0x17); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("t1");
+  cmd.u8(2); cmd.u64(12); cmd.u32(4); cmd.u64(0x06); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("mask");
   cmd.u8(4); cmd.u64(4); cmd.u8(0); cmd.str("s");
   cmd.u8(5); cmd.u64(5); cmd.str("wgsl"); cmd.str(shaderCode);
-  cmd.u8(9); cmd.u64(6); cmd.u64(0); cmd.u64(5); cmd.u32(2); cmd.u8(1); cmd.u64(15); cmd.u64(96); cmd.u32(6); cmd.str("p"); cmd.str("vs_quad"); cmd.str("fs_quad");
+  cmd.u8(3); cmd.u64(13); cmd.u64(12);
+  cmd.u8(6); cmd.u64(14); cmd.u32(2); cmd.str("g0");
+  cmd.u32(0); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+  cmd.u32(1); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+  cmd.u8(7); cmd.u64(15); cmd.u32(1); cmd.str("l0"); cmd.u64(14);
+  cmd.u8(9); cmd.u64(6); cmd.u64(15); cmd.u64(5); cmd.u32(2); cmd.u8(1); cmd.u64(15); cmd.u64(96); cmd.u32(6);
+  cmd.str("p"); cmd.str("vs_quad"); cmd.str("fs_quad");
   for (let i = 0; i < 6; i += 1) { cmd.u64(i * 16); cmd.u32(i); }
+  cmd.u8(8); cmd.u64(16); cmd.u64(14); cmd.u32(2); cmd.str("bg0");
+  cmd.u32(0); cmd.u64(11); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0);
+  cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(13); cmd.u64(0);
   cmd.u8(3); cmd.u64(7); cmd.u64(200);
   cmd.u8(10); cmd.u64(8);
   cmd.u8(24); cmd.u64(8); cmd.u64(2); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(3); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u32(2); cmd.u32(2); cmd.u32(1);
   cmd.u8(26); cmd.u64(9); cmd.u64(8); cmd.u64(7); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("pass");
+  cmd.u8(27); cmd.u64(9); cmd.u64(6);
+  cmd.u8(28); cmd.u64(9); cmd.u32(0); cmd.u64(16);
+  cmd.u8(29); cmd.u64(9); cmd.u32(0); cmd.u64(1); cmd.u64(0); cmd.u64(-1);
+  cmd.u8(30); cmd.u64(9); cmd.u32(0); cmd.u32(0); cmd.u32(8); cmd.u32(8);
+  cmd.u8(31); cmd.u64(9); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
   cmd.u8(32); cmd.u64(9);
   cmd.u8(33); cmd.u64(10); cmd.u64(8);
   cmd.u8(34); cmd.u64(10); cmd.u64(1);
   assert.equal(sExec.flush(0, cmd.len, stagingOff, 0), "");
+  assert.equal(steadyMock.stats.drawCalls, 1);
   // writeDirect buffer & texture.
   stagingU8.set([1, 2, 3, 4], 0);
   assert.equal(sExec.writeDirect(0, 1, 0, stagingOff, 4, 0, 0), "");
@@ -1188,7 +1290,8 @@ async function testWebGL2FullBranches(gpuExecMod, gl2ExecMod, shadersMod) {
   mbExec.dispose();
   assertAllGLObjectsFreed(midBatchMock, "midBatch");
 
-  // G. R1 Regression 4: readPixels context loss aborts before overwriting cpuData or calling bufferSubData.
+  // G. R1/R2 Regression 4: readPixels loss aborts before overwriting cpuData/bufferSubData,
+  // and heldObjects are released by execSubmit finally BEFORE dispose().
   const rpLostMock = makeMockGL2();
   const frp = makeFakeCB();
   const rpExec = gl2ExecMod.createWebGL2Executor({
@@ -1204,12 +1307,23 @@ async function testWebGL2FullBranches(gpuExecMod, gl2ExecMod, shadersMod) {
   cmd.u8(10); cmd.u64(30);
   cmd.u8(25); cmd.u64(30); cmd.u64(10); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(20); cmd.u64(0); cmd.u32(8); cmd.u32(1); cmd.u32(2); cmd.u32(1); cmd.u32(1);
   cmd.u8(33); cmd.u64(31); cmd.u64(30);
-  cmd.u8(34); cmd.u64(31); cmd.u64(1);
+  // Release root handles before submit so only cmd.heldObjects retains tex 10 & buf 20.
+  cmd.u8(12); cmd.u64(10);
+  cmd.u8(11); cmd.u64(20);
+  cmd.u8(20); cmd.u64(30);
+  assert.equal(rpExec.flush(0, cmd.len, stagingOff, 0), "");
+  assert.equal(rpLostMock.liveCounts().textures, 1);
+  assert.equal(rpLostMock.liveCounts().buffers, 1);
   const subDataBeforeRP = rpLostMock.stats.bufferSubData;
   rpLostMock.setLoseAfterReadPixels(true);
+  cmd.reset();
+  cmd.u8(34); cmd.u64(31); cmd.u64(1);
   assert.match(rpExec.flush(0, cmd.len, stagingOff, 0), /WebGL2 context lost/);
   assert.equal(rpLostMock.stats.bufferSubData, subDataBeforeRP);
   assert.equal(frp.events.device.filter((e) => e.kind === 2).length, 1);
+  assert.equal(rpLostMock.liveCounts().textures, 0);
+  assert.equal(rpLostMock.liveCounts().buffers, 0);
+  assert.equal(rpLostMock.liveCounts().fbos, 0);
   rpExec.dispose();
   assertAllGLObjectsFreed(rpLostMock, "readPixelsLost");
 
@@ -1317,6 +1431,97 @@ async function testWebGL2FullBranches(gpuExecMod, gl2ExecMod, shadersMod) {
   assert.equal(fg.events.device.filter((e) => e.kind === 2).length, 1);
   gExec.dispose();
   assertAllGLObjectsFreed(guardMock, "guards");
+
+  // K. R2 P1 Regression 1: [INVALID_OPERATION, CONTEXT_LOST_WEBGL] co-drain emits kind=2 before kind=1.
+  {
+    const order = [];
+    const m = makeMockGL2();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, {
+      onSubmitDone() {},
+      onMapDone() {},
+      onDeviceEvent: (kind) => order.push(`device:${kind}`),
+      onAsyncResult() {},
+    });
+    await flushMicrotasks();
+    m.pushError(m.gl.INVALID_OPERATION);
+    m.pushError(m.gl.CONTEXT_LOST_WEBGL);
+    assert.match(e.pushErrorScope("validation"), /WebGL2 context lost/);
+    assert.deepEqual(order, ["device:2", "device:1"]);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "r2_codrain");
+  }
+
+  // L. R2 P1 Regression 2: writeDirect buffer and texture paths detect loss after write and emit device:2.
+  for (const kind of ["buffer", "texture"]) {
+    const order = [];
+    const m = makeMockGL2();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, {
+      onSubmitDone() {},
+      onMapDone() {},
+      onDeviceEvent: (evKind) => order.push(`device:${evKind}`),
+      onAsyncResult() {},
+    });
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(1); cmd.u64(1); cmd.u64(64); cmd.u64(0x28); cmd.str("wd_buf");
+    cmd.u8(2); cmd.u64(2); cmd.u32(2); cmd.u64(0x17); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("wd_tex");
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    stagingU8.set([1, 2, 3, 4], 0);
+    if (kind === "buffer") {
+      m.setLoseOnBufferSubData(true);
+      assert.match(e.writeDirect(0, 1, 0, stagingOff, 4, 0, 0), /WebGL2 context lost/);
+    } else {
+      m.setLoseOnTexSubImage(true);
+      const wdMetaOff = 48000;
+      const wdMetaDV = new DataView(mem.buffer, wdMetaOff, 40);
+      wdMetaDV.setUint32(0, 0, true); wdMetaDV.setUint32(4, 0, true); wdMetaDV.setUint32(8, 0, true);
+      wdMetaDV.setUint32(12, 0, true); wdMetaDV.setUint32(16, 0, true);
+      wdMetaDV.setUint32(20, 1, true); wdMetaDV.setUint32(24, 1, true); wdMetaDV.setUint32(28, 1, true);
+      writeU64(wdMetaDV, 32, 0);
+      assert.match(e.writeDirect(1, 2, 0, stagingOff, 4, wdMetaOff, 40), /WebGL2 context lost/);
+    }
+    assert.deepEqual(order, ["device:2"], `writeDirect(${kind}) must emit device:2`);
+    e.dispose();
+    assertAllGLObjectsFreed(m, `r2_writeDirect_${kind}`);
+  }
+
+  // M. R2 P1 Regression 4: execOpen initial drain emits kind=1 whose callback reentrantly calls dispose();
+  // microtask must bail cleanly with zero TypeError and zero second onAsyncResult.
+  {
+    const m = makeMockGL2({ errorQueue: [0x0502] });
+    const events = { device: [], async: [] };
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, {
+      onSubmitDone() {},
+      onMapDone() {},
+      onDeviceEvent(kind, msg) {
+        events.device.push({ kind, msg });
+        if (kind === 1) e.dispose();
+      },
+      onAsyncResult(id, ok, payload) {
+        events.async.push({ id, ok, payload });
+      },
+    });
+    await flushMicrotasks();
+    assert.equal(events.device.length, 1);
+    assert.equal(events.device[0].kind, 1);
+    assert.equal(events.async.length, 0);
+    assertAllGLObjectsFreed(m, "r2_open_reentrant_dispose");
+  }
 }
 
 async function main() {
@@ -1364,13 +1569,18 @@ async function main() {
     facade_opening_lost: assertHit(gpuCov, gpuSrc, "facade:opening_lost", "if (kind === 2 && phase === \"opening\") {\n              closeFacade();\n            }", "export function createGPUExecutor(opts = {}) {", "closeFacade();"),
     gl2_ensure_alive_mark_lost: assertHit(gl2Cov, gl2Src, "gl2:ensure_alive_mark_lost", 'if (!closed && gl !== null) markContextLost("WebGL2 context lost");', "function ensureGLAliveOrMarkLost() {"),
     gl2_flush_pending_events: assertHit(gl2Cov, gl2Src, "gl2:flush_pending_events", "safeCall(() => callbacks.onDeviceEvent(ev.kind, ev.msg));", "function flushPendingEvents(gen = generation) {"),
-    gl2_mark_lost: assertHit(gl2Cov, gl2Src, "gl2:mark_lost", "pendingDeviceEvents.push({ kind: 2, msg: reason });", "function markContextLost(reason = \"WebGL2 context lost\") {"),
+    gl2_mark_lost: assertHit(gl2Cov, gl2Src, "gl2:mark_lost", "pendingDeviceEvents.unshift({ kind: 2, msg: reason });", "function markContextLost(reason = \"WebGL2 context lost\") {"),
     gl2_drain_if_scoped: assertHit(gl2Cov, gl2Src, "gl2:drain_if_scoped", "if (errorScopeStack.length > 0) drainGLErrors();", "function drainGLErrorsIfScoped() {"),
     gl2_require_tex_ref_err: assertHit(gl2Cov, gl2Src, "gl2:require_tex_ref_err", "throw new Error(`invalid ${role} texture handle: ${handle}`);", "function requireTextureRef(handle, role) {"),
     gl2_create_buf_cleanup: assertHit(gl2Cov, gl2Src, "gl2:create_buf_cleanup", "if (glBuf) safeCall(() => gl.deleteBuffer(glBuf));", "function execCreateOp(op, r) {"),
+    gl2_create_tex_cleanup: assertHit(gl2Cov, gl2Src, "gl2:create_tex_cleanup", "if (glTex) safeCall(() => gl.deleteTexture(glTex));", "function execCreateOp(op, r) {"),
+    gl2_create_sampler_cleanup: assertHit(gl2Cov, gl2Src, "gl2:create_sampler_cleanup", "if (glSampler) safeCall(() => gl.deleteSampler(glSampler));", "function execCreateOp(op, r) {"),
     gl2_copy_buf_lost_abort: assertHit(gl2Cov, gl2Src, "gl2:copy_buf_lost_abort", 'throw new Error("WebGL2 context lost");', "function execCopyTexToBufReplay(op) {"),
     gl2_submit_post_flush_lost: assertHit(gl2Cov, gl2Src, "gl2:submit_post_flush_lost", 'throw new Error("WebGL2 context lost");', "function execSubmit(cmd, seq) {"),
+    gl2_write_direct_post_lost: assertHit(gl2Cov, gl2Src, "gl2:write_direct_post_lost", 'if (errMsg === "" && !ensureGLAliveOrMarkLost()) {\n          throw new Error("WebGL2 context lost");', "writeDirect(kind, handle, offsetOrMip, dataPtr, dataLen, metaPtr, metaLen) {", 'throw new Error("WebGL2 context lost");'),
+    gl2_push_scope_post_drain_lost: assertHit(gl2Cov, gl2Src, "gl2:push_scope_post_drain_lost", 'if (!ensureGLAliveOrMarkLost()) throw new Error("WebGL2 context lost");', "pushErrorScope(filter) {", 'throw new Error("WebGL2 context lost");'),
     gl2_open_post_drain_lost: assertHit(gl2Cov, gl2Src, "gl2:open_post_drain_lost", 'settle(false, { stage: "device", noAdapter: false, message: "WebGL2 context lost during open" });\n      return;', "function execOpen(reqID, cb) {"),
+    gl2_open_post_flush_live_guard: assertHit(gl2Cov, gl2Src, "gl2:open_post_flush_live_guard", "flushPendingEvents(gen);\n      if (!isLive(gen)) return;", "function execOpen(reqID, cb) {", "if (!isLive(gen)) return;"),
     gl2_map_read_usage_guard: assertHit(gl2Cov, gl2Src, "gl2:map_read_usage_guard", "if (host.state !== \"Live\" || (host.usage & BUFFER_USAGE_MAP_READ) === 0) {\n          settle(null, `buffer ${bufHandle} is not readable`);", "mapRead(reqID, bufHandle, offset, size) {", "settle(null, `buffer ${bufHandle} is not readable`);"),
     gl2_load_op_guard: assertHit(gl2Cov, gl2Src, "gl2:load_op_guard", "throw new Error(`unsupported loadOp code: ${loadOp}`);", "function execQueueOrPassOp(op, r, stagingPtr, stagingLen) {"),
     gl2_store_op_guard: assertHit(gl2Cov, gl2Src, "gl2:store_op_guard", "throw new Error(`unsupported storeOp code: ${storeOp}`);", "function execQueueOrPassOp(op, r, stagingPtr, stagingLen) {"),

@@ -242,10 +242,12 @@ function validatePipelineMetadata(meta, layoutEntry, format, srcFactor, arrayStr
 }
 
 function compileAndLinkProgram(gl, meta) {
-  const vs = gl.createShader(gl.VERTEX_SHADER);
-  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  let vs = null;
+  let fs = null;
   let prog = null;
   try {
+    vs = gl.createShader(gl.VERTEX_SHADER);
+    fs = gl.createShader(gl.FRAGMENT_SHADER);
     gl.shaderSource(vs, meta.vertexGLSL);
     gl.compileShader(vs);
     if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
@@ -475,7 +477,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     if (lostState === "lost") return;
     lostState = "lost";
     if (isLive(generation)) {
-      pendingDeviceEvents.push({ kind: 2, msg: reason });
+      pendingDeviceEvents.unshift({ kind: 2, msg: reason });
     }
   }
 
@@ -1092,15 +1094,15 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         const cpuData = new Uint8Array(size);
         let glBuf = null;
         if (glTarget !== 0) {
-          glBuf = gl.createBuffer();
-          gl.bindBuffer(glTarget, glBuf);
           try {
+            glBuf = gl.createBuffer();
+            gl.bindBuffer(glTarget, glBuf);
             gl.bufferData(glTarget, size, gl.DYNAMIC_DRAW);
           } catch (err) {
             if (glBuf) safeCall(() => gl.deleteBuffer(glBuf));
             throw err;
           } finally {
-            gl.bindBuffer(glTarget, null);
+            safeCall(() => gl.bindBuffer(glTarget, null));
           }
         }
         const host = {
@@ -1130,19 +1132,20 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
           throw new RangeError(`invalid texture extent ${width}x${height}x${depth}`);
         }
         const spec = glTextureFormatSpec(gl, format);
-        const glTex = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, glTex);
+        let glTex = null;
         try {
+          glTex = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, glTex);
           gl.texStorage2D(gl.TEXTURE_2D, 1, spec.internalFormat, width, height);
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
         } catch (err) {
-          safeCall(() => gl.deleteTexture(glTex));
+          if (glTex) safeCall(() => gl.deleteTexture(glTex));
           throw err;
         } finally {
-          gl.bindTexture(gl.TEXTURE_2D, null);
+          safeCall(() => gl.bindTexture(gl.TEXTURE_2D, null));
         }
         const host = {
           hostKind: "texture",
@@ -1177,12 +1180,18 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         const h = r.u64();
         const nearest = r.u8Val() !== 0;
         const label = r.str();
-        const glSampler = gl.createSampler();
-        const filter = nearest ? gl.NEAREST : gl.LINEAR;
-        gl.samplerParameteri(glSampler, gl.TEXTURE_MAG_FILTER, filter);
-        gl.samplerParameteri(glSampler, gl.TEXTURE_MIN_FILTER, filter);
-        gl.samplerParameteri(glSampler, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.samplerParameteri(glSampler, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        let glSampler = null;
+        try {
+          glSampler = gl.createSampler();
+          const filter = nearest ? gl.NEAREST : gl.LINEAR;
+          gl.samplerParameteri(glSampler, gl.TEXTURE_MAG_FILTER, filter);
+          gl.samplerParameteri(glSampler, gl.TEXTURE_MIN_FILTER, filter);
+          gl.samplerParameteri(glSampler, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.samplerParameteri(glSampler, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        } catch (err) {
+          if (glSampler) safeCall(() => gl.deleteSampler(glSampler));
+          throw err;
+        }
         const host = { hostKind: "sampler", label, glSampler, refCount: 1, state: "Live" };
         resources.set(h, { kind: "sampler", host });
         drainGLErrorsIfScoped();
@@ -1896,6 +1905,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     const dbg = gl.getExtension("WEBGL_debug_renderer_info");
     const renderer = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || "") : String(gl.getParameter(gl.RENDERER) || "");
     const vendor = dbg ? String(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) || "") : "";
+    const version = String(gl.getParameter(gl.VERSION) || "WebGL 2.0");
     const software = /swiftshader|llvmpipe|software/i.test(renderer);
 
     Promise.resolve().then(() => {
@@ -1906,10 +1916,11 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         return;
       }
       flushPendingEvents(gen);
+      if (!isLive(gen)) return;
       settle(true, {
         name: renderer,
         driver: vendor,
-        description: String(gl.getParameter(gl.VERSION) || "WebGL 2.0"),
+        description: version,
         vendorID: 0,
         deviceID: 0,
         maxTextureDimension2D: maxTexDim,
@@ -2000,6 +2011,9 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
           uploadTexture2D(tex.host, data, ox, oy, oz, lOff, bpr, w, h, d);
         } else {
           errMsg = `unknown writeDirect kind: ${kind}`;
+        }
+        if (errMsg === "" && !ensureGLAliveOrMarkLost()) {
+          throw new Error("WebGL2 context lost");
         }
       } catch (err) {
         ensureGLAliveOrMarkLost();
@@ -2154,6 +2168,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
           return `unsupported error scope filter: ${filter}`;
         }
         drainGLErrors();
+        if (!ensureGLAliveOrMarkLost()) throw new Error("WebGL2 context lost");
         errorScopeStack.push({ filter, firstError: "" });
       } catch (err) {
         ensureGLAliveOrMarkLost();

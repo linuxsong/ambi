@@ -250,12 +250,26 @@ fn fs_t(in: Out) -> @location(0) vec4<f32> {
 func TestShadowedConstNotPulledAndTexelFetchUnwrap(t *testing.T) {
 	wgsl := `
 const shadow_me: f32 = 9.0;
+const K: u32 = 1 + 2;
+fn sin(x: f32) -> f32 { return x; }
 @group(0) @binding(0) var t: texture_2d<f32>;
 struct Out { @builtin(position) pos: vec4<f32> };
-@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out {
+@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
 	let shadow_me = 1.0;
+	let hf: f32 = 0xff;
+	let hf2 = f32(0x10);
+	var a = 0.0;
+	var b = 0.0;
+	for (var i = 0; i < 4; i += 1) {
+		let na = b;
+		let nb = a;
+		a = na;
+		b = nb;
+		let vi = 7u;
+		if (i == 0) { a = f32(vi); }
+	}
 	var o: Out;
-	o.pos = r + vec4<f32>(shadow_me);
+	o.pos = r + vec4<f32>(sin(shadow_me) + hf + hf2 + f32(K) + a + b + f32(vi));
 	return o;
 }
 @fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
@@ -269,6 +283,17 @@ struct Out { @builtin(position) pos: vec4<f32> };
 	p := assets.programs[0]
 	if strings.Contains(p.VertexGLSL, "const float shadow_me") {
 		t.Fatalf("shadowed const should not be emitted:\n%s", p.VertexGLSL)
+	}
+	for _, want := range []string{
+		"const uint K = 1u + 2u;",
+		"float w_sin(float x)",
+		"float hf = 255.0;",
+		"float hf2 = float(16.0);",
+		"w_sin(shadow_me)",
+	} {
+		if !strings.Contains(p.VertexGLSL, want) {
+			t.Fatalf("missing %q in VertexGLSL:\n%s", want, p.VertexGLSL)
+		}
 	}
 	if strings.Contains(p.FragmentGLSL, "ivec2(coord)") {
 		t.Fatalf("ivec2 coord must not be redundantly wrapped:\n%s", p.FragmentGLSL)
@@ -538,7 +563,151 @@ struct Out { @builtin(position) pos: vec4<f32> };
 struct Out { @builtin(position) pos: vec4<f32> };
 @vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
 @fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return textureLoad(fb_flip, vec2<i32>(0, 0), 0); }`,
+			wantErr: "collides with",
+		},
+		{
+			name:    "user_const_collides_with_u_tex",
+			withTex: true,
+			wgsl: `
+const u_t: f32 = 1.0;
+@group(0) @binding(0) var t: texture_2d<f32>;
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r + vec4<f32>(u_t); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return textureLoad(t, vec2<i32>(0, 0), 0); }`,
+			wantErr: "collides with",
+		},
+		{
+			name:    "local_collides_with_u_tex",
+			withTex: true,
+			wgsl: `
+@group(0) @binding(0) var t: texture_2d<f32>;
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { let u_t = 1.0; var o: Out; o.pos = r + vec4<f32>(u_t); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return textureLoad(t, vec2<i32>(0, 0), 0); }`,
 			wantErr: "rename collision",
+		},
+		{
+			name: "user_struct_collides_with_uniform_block",
+			wgsl: `
+struct Viewport { size: vec2<f32>, pad: vec2<f32> };
+struct ViewportBlock { x: f32 };
+@group(0) @binding(0) var<uniform> viewport: Viewport;
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r + vec4<f32>(viewport.size, 0.0, 0.0); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "collides with",
+		},
+		{
+			name: "user_fn_collides_with_entry_wrapper",
+			wgsl: `
+fn _ambi_entry_vs_t() -> f32 { return 1.0; }
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r + vec4<f32>(_ambi_entry_vs_t()); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "collides with",
+		},
+		{
+			name: "top_level_cross_kind_collision",
+			wgsl: `
+struct foo { x: f32 };
+const foo: f32 = 1.0;
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "rename collision",
+		},
+		{
+			name: "flat_shadow_does_not_hide_outer_vi",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) x: f32 };
+@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
+	var o: Out;
+	o.pos = r;
+	for (var i = 0; i < 2; i += 1) {
+		let vi = 7u;
+		o.x = f32(vi);
+	}
+	o.x = f32(vi);
+	return o;
+}
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(in.x); }`,
+			wantErr: "depends on vertex_index",
+		},
+		{
+			name: "flat_tainted_array_index_write",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) x: f32 };
+@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
+	var o: Out;
+	var arr = array<f32, 2>(1.0, 2.0);
+	arr[vi] = 1.0;
+	o.pos = r;
+	o.x = arr[0];
+	return o;
+}
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(in.x); }`,
+			wantErr: "depends on vertex_index",
+		},
+		{
+			name: "flat_tainted_array_member_index_write",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) x: f32 };
+@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
+	var o: Out;
+	var arr = array<vec2<f32>, 2>(vec2<f32>(1.0), vec2<f32>(2.0));
+	arr[vi].x = 1.0;
+	o.pos = r;
+	o.x = arr[0].x;
+	return o;
+}
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(in.x); }`,
+			wantErr: "depends on vertex_index",
+		},
+		{
+			name: "const_references_global_forbidden",
+			wgsl: `
+struct Viewport { size: vec2<f32>, pad: vec2<f32> };
+@group(0) @binding(0) var<uniform> viewport: Viewport;
+const BAD: f32 = viewport.size.x;
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "cannot reference global",
+		},
+		{
+			name: "const_calls_user_func_forbidden",
+			wgsl: `
+fn helper() -> f32 { return 1.0; }
+const BAD: f32 = helper();
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "cannot call user function",
+		},
+		{
+			name: "array_of_arrays_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var m: array<array<f32, 2>, 2>; var o: Out; o.pos = r + vec4<f32>(m[0][0]); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "arrays of arrays are not supported",
+		},
+		{
+			name: "handle_in_struct_forbidden",
+			wgsl: `
+struct Bad { t: texture_2d<f32> };
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "not supported in struct field",
+		},
+		{
+			name: "vertex_index_must_be_u32",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@builtin(vertex_index) vi: i32, @location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r + vec4<f32>(f32(vi)); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "must be u32",
 		},
 		{
 			name: "synthetic_attr_collision",

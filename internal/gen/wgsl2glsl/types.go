@@ -3,8 +3,6 @@ package main
 import (
 	"fmt"
 	"slices"
-	"strconv"
-	"strings"
 )
 
 type typeKind uint8
@@ -185,6 +183,9 @@ func checkModule(mod *module) (*checkedModule, error) {
 	if err := tc.checkConsts(); err != nil {
 		return nil, err
 	}
+	if err := tc.checkStructFieldTypes(); err != nil {
+		return nil, err
+	}
 	if err := tc.checkGlobals(); err != nil {
 		return nil, err
 	}
@@ -245,6 +246,21 @@ func (tc *typeChecker) checkConsts() error {
 	return nil
 }
 
+func (tc *typeChecker) checkStructFieldTypes() error {
+	for _, s := range tc.cm.mod.structs {
+		for _, f := range s.fields {
+			ft, err := tc.resolveType(f.typ)
+			if err != nil {
+				return err
+			}
+			if containsHandleType(ft) {
+				return newWGSLError(f.pos, "handle type %s is not supported in struct field %s.%s", ft, s.name, f.name)
+			}
+		}
+	}
+	return nil
+}
+
 func (tc *typeChecker) checkSingleConst(c *constDecl, visiting map[string]bool) error {
 	if tc.cm.constTypes[c] != nil {
 		return nil
@@ -258,9 +274,19 @@ func (tc *typeChecker) checkSingleConst(c *constDecl, visiting map[string]bool) 
 		if depErr != nil {
 			return false
 		}
-		if id, ok := e.(*identExpr); ok {
-			if dep, exists := tc.cm.consts[id.name]; exists {
+		switch ex := e.(type) {
+		case *identExpr:
+			if _, isGlobal := tc.cm.globals[ex.name]; isGlobal {
+				depErr = newWGSLError(ex.pos, "const %q cannot reference global %q", c.name, ex.name)
+				return false
+			}
+			if dep, exists := tc.cm.consts[ex.name]; exists {
 				depErr = tc.checkSingleConst(dep, visiting)
+			}
+		case *callExpr:
+			if _, isUserFn := tc.cm.funcs[ex.name]; isUserFn {
+				depErr = newWGSLError(ex.pos, "const %q cannot call user function %q", c.name, ex.name)
+				return false
 			}
 		}
 		return depErr == nil
@@ -269,16 +295,19 @@ func (tc *typeChecker) checkSingleConst(c *constDecl, visiting map[string]bool) 
 	if depErr != nil {
 		return depErr
 	}
-	valType, err := tc.checkExpr(c.value, nil)
-	if err != nil {
-		return err
-	}
 	var declType *wgslType
+	var err error
 	if c.typ != nil {
 		declType, err = tc.resolveType(c.typ)
 		if err != nil {
 			return err
 		}
+	}
+	valType, err := tc.checkExpr(c.value, declType)
+	if err != nil {
+		return err
+	}
+	if declType != nil {
 		if err := tc.coerceExpr(c.value, declType); err != nil {
 			return err
 		}
@@ -477,6 +506,9 @@ func (tc *typeChecker) checkVarStmt(st *varStmt) error {
 	if declType == nil || declType.kind == tyVoid {
 		return newWGSLError(st.pos, "cannot determine type of %q", st.name)
 	}
+	if containsHandleType(declType) {
+		return newWGSLError(st.pos, "handle type %s is not supported in local declaration %q", declType, st.name)
+	}
 	tc.cm.varTypes[st] = declType
 	tc.scopes[len(tc.scopes)-1][st.name] = declType
 	return nil
@@ -625,6 +657,9 @@ func (tc *typeChecker) resolveArrayType(te *typeExpr) (*wgslType, error) {
 	if err != nil {
 		return nil, err
 	}
+	if elem.kind == tyArray {
+		return nil, newWGSLError(te.pos, "arrays of arrays are not supported in GLSL ES 3.00")
+	}
 	n, ok := tc.evalConstInt(te.count)
 	if !ok || n <= 0 {
 		return nil, newWGSLError(te.count.exprPos(), "array length must be a positive integer constant")
@@ -645,7 +680,7 @@ func (tc *typeChecker) checkExpr(e expr, hint *wgslType) (*wgslType, error) {
 	case *unaryExpr:
 		t, err = tc.checkUnary(ex, hint)
 	case *binaryExpr:
-		t, err = tc.checkBinary(ex)
+		t, err = tc.checkBinary(ex, hint)
 	case *memberExpr:
 		t, err = tc.checkMember(ex)
 	case *indexExpr:
@@ -725,12 +760,17 @@ func (tc *typeChecker) checkUnary(e *unaryExpr, hint *wgslType) (*wgslType, erro
 	}
 }
 
-func (tc *typeChecker) checkBinary(e *binaryExpr) (*wgslType, error) {
-	lt, err := tc.checkExpr(e.left, nil)
+func (tc *typeChecker) checkBinary(e *binaryExpr, hint *wgslType) (*wgslType, error) {
+	var operandHint *wgslType
+	switch e.op {
+	case "&", "+", "-", "*", "/", "%":
+		operandHint = hint
+	}
+	lt, err := tc.checkExpr(e.left, operandHint)
 	if err != nil {
 		return nil, err
 	}
-	rt, err := tc.checkExpr(e.right, nil)
+	rt, err := tc.checkExpr(e.right, operandHint)
 	if err != nil {
 		return nil, err
 	}
@@ -1416,7 +1456,10 @@ func (tc *typeChecker) scalarCompatible(src, dst *wgslType) bool {
 
 func (tc *typeChecker) coerceExpr(e expr, dst *wgslType) error {
 	src := tc.cm.exprTypes[e]
-	if src == nil || src.equals(dst) {
+	if src == nil {
+		return newWGSLError(e.exprPos(), "unresolved expression type")
+	}
+	if src.equals(dst) {
 		return nil
 	}
 	if tc.scalarCompatible(src, dst) {
@@ -1509,8 +1552,8 @@ func (tc *typeChecker) evalConstInt(e expr) (int64, bool) {
 		if ex.kind != numAbstractInt && ex.kind != numI32 && ex.kind != numU32 {
 			return 0, false
 		}
-		s := strings.TrimRight(ex.raw, "iuIU")
-		v, err := strconv.ParseInt(s, 0, 64)
+		s := trimSingleSuffix(trimSingleSuffix(ex.raw, 'u', 'U'), 'i', 'I')
+		v, err := parseIntExplicitBase(s, ex.isHex)
 		return v, err == nil
 	case *identExpr:
 		v, ok := tc.cm.constInts[ex.name]

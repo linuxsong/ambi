@@ -39,14 +39,29 @@ var glslReserved = map[string]bool{
 	"noperspective": true, "patch": true, "subroutine": true, "coherent": true,
 	"restrict": true, "readonly": true, "writeonly": true, "resource": true,
 	"atomic_uint": true, "buffer": true, "shared": true,
-	// Easily shadowed built-in functions.
-	"distance": true, "step": true,
-	"clamp": true, "max": true, "min": true, "mix": true, "dot": true, "cross": true,
-	"length": true, "abs": true, "sign": true, "floor": true, "sqrt": true, "exp": true,
-	"all": true, "any": true, "equal": true, "notEqual": true,
+	// GLSL ES 3.00 section 8 built-in functions that must not be shadowed or redeclared.
+	"radians": true, "degrees": true, "sin": true, "cos": true, "tan": true,
+	"asin": true, "acos": true, "atan": true, "sinh": true, "cosh": true, "tanh": true,
+	"asinh": true, "acosh": true, "atanh": true, "pow": true, "exp": true, "log": true,
+	"exp2": true, "log2": true, "sqrt": true, "inversesqrt": true,
+	"abs": true, "sign": true, "floor": true, "trunc": true, "round": true, "roundEven": true,
+	"ceil": true, "fract": true, "mod": true, "modf": true,
+	"min": true, "max": true, "clamp": true, "mix": true, "step": true, "smoothstep": true,
+	"isnan": true, "isinf": true,
+	"length": true, "distance": true, "dot": true, "cross": true,
+	"normalize": true, "faceforward": true, "reflect": true, "refract": true,
+	"matrixCompMult": true, "outerProduct": true, "transpose": true, "determinant": true, "inverse": true,
 	"lessThan": true, "lessThanEqual": true, "greaterThan": true, "greaterThanEqual": true,
-	"floatBitsToUint": true, "uintBitsToFloat": true, "floatBitsToInt": true, "intBitsToFloat": true,
-	"textureLod": true, "texelFetch": true, "textureSize": true,
+	"equal": true, "notEqual": true, "any": true, "all": true, "not": true,
+	"floatBitsToInt": true, "floatBitsToUint": true, "intBitsToFloat": true, "uintBitsToFloat": true,
+	"packSnorm2x16": true, "unpackSnorm2x16": true, "packUnorm2x16": true, "unpackUnorm2x16": true,
+	"packHalf2x16": true, "unpackHalf2x16": true,
+	"textureSize": true, "texture": true, "textureProj": true, "textureLod": true,
+	"textureOffset": true, "texelFetch": true, "texelFetchOffset": true,
+	"textureProjOffset": true, "textureLodOffset": true, "textureProjLod": true,
+	"textureProjLodOffset": true, "textureGrad": true, "textureGradOffset": true,
+	"textureProjGrad": true, "textureProjGradOffset": true,
+	"dFdx": true, "dFdy": true, "fwidth": true,
 }
 
 func safeIdent(name string) (string, error) {
@@ -61,19 +76,26 @@ func safeIdent(name string) (string, error) {
 
 func checkModuleNameCollisions(mod *module) (map[string]string, error) {
 	seen := seedCompilerReservedNames()
-	register := func(name string) error {
+	registerUser := func(name string, pos sourcePos) error {
 		mapped, err := safeIdent(name)
 		if err != nil {
 			return err
 		}
-		if prev, dup := seen[mapped]; dup && prev != name {
-			return newWGSLError(sourcePos{}, "GLSL rename collision between %q and %q (-> %q)", prev, name, mapped)
+		if prev, dup := seen[mapped]; dup {
+			return newWGSLError(pos, "GLSL rename collision between %q and %q (-> %q)", prev, name, mapped)
 		}
 		seen[mapped] = name
 		return nil
 	}
+	registerSynthetic := func(name string) error {
+		if prev, dup := seen[name]; dup {
+			return newWGSLError(sourcePos{}, "GLSL synthetic symbol %q collides with %q", name, prev)
+		}
+		seen[name] = "<synthetic:" + name + ">"
+		return nil
+	}
 	for _, s := range mod.structs {
-		if err := register(s.name); err != nil {
+		if err := registerUser(s.name, s.pos); err != nil {
 			return nil, err
 		}
 		fseen := make(map[string]string)
@@ -82,24 +104,24 @@ func checkModuleNameCollisions(mod *module) (map[string]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			if prev, dup := fseen[mapped]; dup && prev != f.name {
+			if prev, dup := fseen[mapped]; dup {
 				return nil, newWGSLError(f.pos, "GLSL struct field rename collision between %q and %q", prev, f.name)
 			}
 			fseen[mapped] = f.name
 		}
 	}
 	for _, c := range mod.consts {
-		if err := register(c.name); err != nil {
+		if err := registerUser(c.name, c.pos); err != nil {
 			return nil, err
 		}
 	}
 	for _, g := range mod.globals {
-		if err := registerGlobalSymbols(g, register); err != nil {
+		if err := registerGlobalSymbols(g, registerUser, registerSynthetic); err != nil {
 			return nil, err
 		}
 	}
 	for _, fn := range mod.funcs {
-		if err := registerFuncSymbols(fn, register); err != nil {
+		if err := registerFuncSymbols(fn, registerUser, registerSynthetic); err != nil {
 			return nil, err
 		}
 	}
@@ -120,29 +142,29 @@ func seedCompilerReservedNames() map[string]string {
 	}
 }
 
-func registerGlobalSymbols(g *globalVarDecl, register func(string) error) error {
-	if err := register(g.name); err != nil {
+func registerGlobalSymbols(g *globalVarDecl, registerUser func(string, sourcePos) error, registerSynthetic func(string) error) error {
+	if err := registerUser(g.name, g.pos); err != nil {
 		return err
 	}
 	if g.addrSpace == "uniform" {
-		if err := register(g.typ.name + "Block"); err != nil {
+		if err := registerSynthetic(g.typ.name + "Block"); err != nil {
 			return err
 		}
 	}
 	if g.typ.name == "texture_2d" {
-		if err := register("u_" + g.name); err != nil {
+		if err := registerSynthetic("u_" + g.name); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func registerFuncSymbols(fn *funcDecl, register func(string) error) error {
-	if err := register(fn.name); err != nil {
+func registerFuncSymbols(fn *funcDecl, registerUser func(string, sourcePos) error, registerSynthetic func(string) error) error {
+	if err := registerUser(fn.name, fn.pos); err != nil {
 		return err
 	}
 	if fn.stage != stageNone {
-		if err := register("_ambi_entry_" + fn.name); err != nil {
+		if err := registerSynthetic("_ambi_entry_" + fn.name); err != nil {
 			return err
 		}
 	}
@@ -191,7 +213,7 @@ func checkFuncLocalCollisions(fn *funcDecl, moduleSeen map[string]string) error 
 		if err != nil {
 			return err
 		}
-		if prev, dup := seen[mapped]; dup && prev != name {
+		if prev, dup := seen[mapped]; dup && (strings.HasPrefix(prev, "<synthetic:") || prev != name) {
 			return newWGSLError(pos, "GLSL local rename collision between %q and %q in %s", prev, name, fn.name)
 		}
 		seen[mapped] = name
@@ -675,7 +697,7 @@ func (em *emitter) emitNumber(ne *numberExpr) string {
 	switch k {
 	case numU32:
 		trimmed := trimSingleSuffix(raw, 'u', 'U')
-		v, err := strconv.ParseUint(trimmed, 0, 32)
+		v, err := parseUintExplicitBase(trimmed, ne.isHex, 32)
 		if err != nil {
 			em.err = newWGSLError(ne.pos, "invalid uint literal %q: %v", raw, err)
 			return "0u"
@@ -686,13 +708,21 @@ func (em *emitter) emitNumber(ne *numberExpr) string {
 		return fmt.Sprintf("%du", v)
 	case numI32, numAbstractInt:
 		trimmed := trimSingleSuffix(raw, 'i', 'I')
-		v, err := strconv.ParseInt(trimmed, 0, 64)
+		v, err := parseIntExplicitBase(trimmed, ne.isHex)
 		if err != nil {
 			em.err = newWGSLError(ne.pos, "invalid int literal %q: %v", raw, err)
 			return "0"
 		}
 		return strconv.FormatInt(v, 10)
 	case numF32, numAbstractFloat:
+		if ne.isHex && !ne.isHexFloat {
+			v, err := parseUintExplicitBase(raw, true, 64)
+			if err != nil {
+				em.err = newWGSLError(ne.pos, "invalid hex integer float literal %q: %v", raw, err)
+				return "0.0"
+			}
+			return ensureFloatSyntax(strconv.FormatFloat(float64(v), 'g', -1, 64))
+		}
 		trimmed := trimSingleSuffix(raw, 'f', 'F')
 		if ne.isHexFloat {
 			v, err := strconv.ParseFloat(trimmed, 64)
@@ -707,6 +737,20 @@ func (em *emitter) emitNumber(ne *numberExpr) string {
 	default:
 		return ensureFloatSyntax(raw)
 	}
+}
+
+func parseUintExplicitBase(s string, isHex bool, bitSize int) (uint64, error) {
+	if isHex {
+		return strconv.ParseUint(s[2:], 16, bitSize)
+	}
+	return strconv.ParseUint(s, 10, bitSize)
+}
+
+func parseIntExplicitBase(s string, isHex bool) (int64, error) {
+	if isHex {
+		return strconv.ParseInt(s[2:], 16, 64)
+	}
+	return strconv.ParseInt(s, 10, 64)
 }
 
 func trimSingleSuffix(s string, lower, upper byte) string {

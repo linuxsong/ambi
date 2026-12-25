@@ -83,36 +83,99 @@ func (vt varTaint) clone() varTaint {
 }
 
 type taintEnv struct {
-	vars      map[string]varTaint
+	scopes    []map[string]varTaint
 	ctrlTaint bool
 	retTaint  varTaint
 }
 
 func newTaintEnv() *taintEnv {
-	return &taintEnv{vars: make(map[string]varTaint)}
+	return &taintEnv{scopes: []map[string]varTaint{make(map[string]varTaint)}}
+}
+
+func (e *taintEnv) pushScope() {
+	e.scopes = append(e.scopes, make(map[string]varTaint))
+}
+
+func (e *taintEnv) popScope() {
+	e.scopes = e.scopes[:len(e.scopes)-1]
+}
+
+func (e *taintEnv) declare(name string, vt varTaint) {
+	e.scopes[len(e.scopes)-1][name] = vt.clone()
+}
+
+func (e *taintEnv) lookup(name string) varTaint {
+	for _, sc := range slices.Backward(e.scopes) {
+		if vt, ok := sc[name]; ok {
+			return vt.clone()
+		}
+	}
+	return varTaint{}
+}
+
+func (e *taintEnv) assignMerge(name string, rhs varTaint) {
+	for _, sc := range slices.Backward(e.scopes) {
+		if cur, ok := sc[name]; ok {
+			mergeVarTaint(&cur, rhs)
+			sc[name] = cur
+			return
+		}
+	}
+	top := e.scopes[len(e.scopes)-1]
+	cur := top[name]
+	mergeVarTaint(&cur, rhs)
+	top[name] = cur
+}
+
+func (e *taintEnv) assignField(name, field string, rhs varTaint) {
+	for _, sc := range slices.Backward(e.scopes) {
+		if cur, ok := sc[name]; ok {
+			if rhs.any() {
+				addTaintField(&cur, field)
+			}
+			sc[name] = cur
+			return
+		}
+	}
+	top := e.scopes[len(e.scopes)-1]
+	cur := top[name]
+	if rhs.any() {
+		addTaintField(&cur, field)
+	}
+	top[name] = cur
 }
 
 func (e *taintEnv) clone() *taintEnv {
-	c := &taintEnv{
-		vars:      make(map[string]varTaint, len(e.vars)),
+	scopes := make([]map[string]varTaint, len(e.scopes))
+	for i, sc := range e.scopes {
+		dst := make(map[string]varTaint, len(sc))
+		for k, v := range sc {
+			dst[k] = v.clone()
+		}
+		scopes[i] = dst
+	}
+	return &taintEnv{
+		scopes:    scopes,
 		ctrlTaint: e.ctrlTaint,
 		retTaint:  e.retTaint.clone(),
 	}
-	for k, v := range e.vars {
-		c.vars[k] = v.clone()
-	}
-	return c
 }
 
-func (e *taintEnv) mergeFrom(other *taintEnv) {
+// mergeExistingFrom joins control/return taint and only slots that already
+// exist in e's lexical scopes, preventing inner declarations from escaping.
+func (e *taintEnv) mergeExistingFrom(other *taintEnv) {
 	if other.ctrlTaint {
 		e.ctrlTaint = true
 	}
 	mergeVarTaint(&e.retTaint, other.retTaint)
-	for k, ov := range other.vars {
-		cur := e.vars[k]
-		mergeVarTaint(&cur, ov)
-		e.vars[k] = cur
+	n := min(len(e.scopes), len(other.scopes))
+	for i := range n {
+		for k, cur := range e.scopes[i] {
+			if ov, ok := other.scopes[i][k]; ok {
+				mergeVarTaint(&cur, ov)
+				e.scopes[i][k] = cur
+			}
+		}
 	}
 }
 
@@ -159,7 +222,7 @@ func newTaintAnalyzer(cm *checkedModule) *taintAnalyzer {
 func (ta *taintAnalyzer) runFunc(fn *funcDecl, seeds map[string]varTaint) varTaint {
 	env := newTaintEnv()
 	for k, v := range seeds {
-		env.vars[k] = v.clone()
+		env.declare(k, v)
 	}
 	ta.walkBlock(fn.body, env)
 	return env.retTaint
@@ -170,6 +233,8 @@ func (ta *taintAnalyzer) walkBlock(blk *blockStmt, env *taintEnv) taintFlowResul
 	if blk == nil {
 		return flow
 	}
+	env.pushScope()
+	defer env.popScope()
 	for _, s := range blk.stmts {
 		sf := ta.walkStmt(s, env)
 		flow.mayReturn = flow.mayReturn || sf.mayReturn
@@ -210,40 +275,47 @@ func (ta *taintAnalyzer) walkVarStmt(st *varStmt, env *taintEnv) {
 	if env.ctrlTaint {
 		vt.whole = true
 	}
-	env.vars[st.name] = vt
+	env.declare(st.name, vt)
 }
 
 func (ta *taintAnalyzer) walkAssignStmt(st *assignStmt, env *taintEnv) {
 	rhs := ta.evalExprTaint(st.rhs, env)
-	if env.ctrlTaint {
+	if env.ctrlTaint || ta.exprHasTaintedIndex(st.lhs, env) {
 		rhs.whole = true
 	}
 	switch lhs := st.lhs.(type) {
 	case *identExpr:
-		cur := env.vars[lhs.name]
-		mergeVarTaint(&cur, rhs)
-		env.vars[lhs.name] = cur
+		env.assignMerge(lhs.name, rhs)
 	case *memberExpr:
 		if id, ok := lhs.base.(*identExpr); ok {
-			cur := env.vars[id.name]
-			if rhs.any() {
-				addTaintField(&cur, lhs.member)
-			}
-			env.vars[id.name] = cur
+			env.assignField(id.name, lhs.member, rhs)
 			return
 		}
 		if root := rootIdentName(lhs.base); root != "" && rhs.any() {
-			cur := env.vars[root]
-			cur.whole = true
-			env.vars[root] = cur
+			env.assignMerge(root, varTaint{whole: true})
 		}
 	case *indexExpr:
 		if root := rootIdentName(lhs.base); root != "" && rhs.any() {
-			cur := env.vars[root]
-			cur.whole = true
-			env.vars[root] = cur
+			env.assignMerge(root, varTaint{whole: true})
 		}
 	}
+}
+
+func (ta *taintAnalyzer) exprHasTaintedIndex(e expr, env *taintEnv) bool {
+	for e != nil {
+		switch ex := e.(type) {
+		case *indexExpr:
+			if ta.evalExprTaint(ex.index, env).any() {
+				return true
+			}
+			e = ex.base
+		case *memberExpr:
+			e = ex.base
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 func (ta *taintAnalyzer) walkIfStmt(st *ifStmt, env *taintEnv) taintFlowResult {
@@ -267,8 +339,8 @@ func (ta *taintAnalyzer) walkIfStmt(st *ifStmt, env *taintEnv) taintFlowResult {
 		elsFlow = ta.walkBlock(elsBlk, elsEnv)
 	}
 
-	env.mergeFrom(thenEnv)
-	env.mergeFrom(elsEnv)
+	env.mergeExistingFrom(thenEnv)
+	env.mergeExistingFrom(elsEnv)
 	taintedRet := thenFlow.taintedReturn || elsFlow.taintedReturn
 	taintedBrk := thenFlow.taintedBreak || elsFlow.taintedBreak
 	// Propagate tainted early exits monotonically so outer clean branches
@@ -283,6 +355,8 @@ func (ta *taintAnalyzer) walkIfStmt(st *ifStmt, env *taintEnv) taintFlowResult {
 }
 
 func (ta *taintAnalyzer) walkForStmt(st *forStmt, env *taintEnv) taintFlowResult {
+	env.pushScope()
+	defer env.popScope()
 	if st.init != nil {
 		ta.walkStmt(st.init, env)
 	}
@@ -292,14 +366,15 @@ func (ta *taintAnalyzer) walkForStmt(st *forStmt, env *taintEnv) taintFlowResult
 	for {
 		before := env.clone()
 		prevIterCtrl := iterCtrl
-		env.ctrlTaint = iterCtrl
-		condTainted := st.cond != nil && ta.evalExprTaint(st.cond, env).any()
+		iterEnv := env.clone()
+		iterEnv.ctrlTaint = iterCtrl
+		condTainted := st.cond != nil && ta.evalExprTaint(st.cond, iterEnv).any()
 		if condTainted {
 			iterCtrl = true
 			exitCtrl = true
-			env.ctrlTaint = true
+			iterEnv.ctrlTaint = true
 		}
-		bf := ta.walkBlock(st.body, env)
+		bf := ta.walkBlock(st.body, iterEnv)
 		total.mayReturn = total.mayReturn || bf.mayReturn
 		if bf.taintedReturn {
 			iterCtrl = true
@@ -313,9 +388,10 @@ func (ta *taintAnalyzer) walkForStmt(st *forStmt, env *taintEnv) taintFlowResult
 			exitCtrl = true
 		}
 		if st.post != nil {
-			env.ctrlTaint = iterCtrl
-			ta.walkStmt(st.post, env)
+			iterEnv.ctrlTaint = iterCtrl
+			ta.walkStmt(st.post, iterEnv)
 		}
+		env.mergeExistingFrom(iterEnv)
 		env.ctrlTaint = exitCtrl
 		if prevIterCtrl == iterCtrl && !envChanged(before, env) {
 			break
@@ -334,13 +410,18 @@ func envChanged(before, after *taintEnv) bool {
 	if !maps.Equal(before.retTaint.fields, after.retTaint.fields) {
 		return true
 	}
-	if len(before.vars) != len(after.vars) {
+	if len(before.scopes) != len(after.scopes) {
 		return true
 	}
-	for k, av := range after.vars {
-		bv := before.vars[k]
-		if bv.whole != av.whole || !maps.Equal(bv.fields, av.fields) {
+	for i := range after.scopes {
+		if len(before.scopes[i]) != len(after.scopes[i]) {
 			return true
+		}
+		for k, av := range after.scopes[i] {
+			bv := before.scopes[i][k]
+			if bv.whole != av.whole || !maps.Equal(bv.fields, av.fields) {
+				return true
+			}
 		}
 	}
 	return false
@@ -360,7 +441,7 @@ func (ta *taintAnalyzer) walkReturnStmt(st *returnStmt, env *taintEnv) {
 func (ta *taintAnalyzer) evalExprTaint(e expr, env *taintEnv) varTaint {
 	switch ex := e.(type) {
 	case *identExpr:
-		return env.vars[ex.name].clone()
+		return env.lookup(ex.name)
 	case *numberExpr, *boolExpr:
 		return varTaint{}
 	case *unaryExpr:
@@ -500,6 +581,10 @@ func parseVertexParams(cm *checkedModule, vsFn *funcDecl, ps pipelineSpec) (stri
 			}
 		}
 		if isVI {
+			pt := cm.paramTypes[vsFn][p.name]
+			if pt.kind != tyU32 {
+				return "", nil, nil, newWGSLError(p.pos, "@builtin(vertex_index) param %q must be u32, got %s", p.name, pt)
+			}
 			viName = p.name
 			continue
 		}

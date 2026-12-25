@@ -255,7 +255,11 @@ func computeStd140Layout(cm *checkedModule, sd *structDecl) ([]uniformFieldMeta,
 		if rem := offset % align; rem != 0 {
 			offset += align - rem
 		}
-		fields = append(fields, uniformFieldMeta{Name: f.name, Offset: offset, Size: size})
+		safeName, err := safeIdent(f.name)
+		if err != nil {
+			return nil, 0, err
+		}
+		fields = append(fields, uniformFieldMeta{Name: safeName, Offset: offset, Size: size})
 		offset += size
 	}
 	if rem := offset % 16; rem != 0 {

@@ -458,6 +458,7 @@ func (c *ruleChecker) checkGPURules(p *pkgInfo) {
 				gpuPkg+"/browser",
 				gpuPkg+"/webgputest",
 				gpuPkg+"/metalnative",
+				gpuPkg+"/vulkannative",
 			)
 		}, "renderer and interface are backend-independent")
 	}
@@ -490,6 +491,7 @@ func (c *ruleChecker) checkGPURules(p *pkgInfo) {
 	}
 
 	c.checkMetalAndWgpuUsers(p)
+	c.checkVulkanRules(p)
 }
 
 func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
@@ -611,6 +613,26 @@ func (c *ruleChecker) checkMetalAndWgpuUsers(p *pkgInfo) {
 			return matchesTree(imp, gpuPkg+"/wgpunative")
 		}, "only desktop core, the device cost tool and tests assemble the native backend")
 	}
+}
+
+func (c *ruleChecker) checkVulkanRules(p *pkgInfo) {
+	ip := p.ImportPath
+	if ip == gpuPkg+"/vulkannative" {
+		if c.spec.target.isLinuxDesktop() {
+			c.onlyAllowed(p, func(imp string) bool {
+				return isStdlib(imp) || imp == gpuPkg+"/webgpu" ||
+					imp == modPrefix+"/internal/platform" || matchesTree(imp, puregoPkg)
+			}, "native Vulkan backend depends on the device contract, surface target and purego only")
+		} else {
+			c.onlyAllowed(p, func(imp string) bool {
+				return isStdlib(imp) || imp == gpuPkg+"/webgpu"
+			}, "non-linux desktop Vulkan stub depends on webgpu only")
+		}
+		return
+	}
+	c.forbidDeps(p, func(dep string) bool {
+		return matchesTree(dep, gpuPkg+"/vulkannative")
+	}, "default build must not depend on vulkannative")
 }
 
 func (c *ruleChecker) checkMobileAndInputRules(p *pkgInfo) {
@@ -829,6 +851,7 @@ func isDesktopBackendOrPurego(dep string) bool {
 	return matchesAnyTree(dep,
 		gpuPkg+"/wgpunative",
 		gpuPkg+"/metalnative",
+		gpuPkg+"/vulkannative",
 		modPrefix+"/internal/platform/darwin",
 		modPrefix+"/internal/platform/x11",
 		modPrefix+"/internal/platform/wayland",

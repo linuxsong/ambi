@@ -1,3 +1,33 @@
+// Command wgsl2glsl is an offline, deterministic Go-AST-driven transpiler
+// targeting the controlled WGSL subset used by internal/gpu/pipeline.go and
+// generating WebGL2 GLSL ES 3.00 assets for internal/gpu/browser.
+//
+// Controlled WGSL subset contract (fail-closed outside these rules):
+//   - Symbols: first-class single-binding resolution forbids nested lexical
+//     shadowing, duplicate same-block declarations, duplicate parameters,
+//     calling stage entry points, direct/indirect recursion, shadowing the
+//     18 supported WGSL built-ins or keywords, and user identifiers starting
+//     with '_', "gl_", "w_", "u_", "a_loc", "_v_loc", or "_ambi_", ending
+//     with '_', or containing "__". Sibling/non-overlapping local blocks may
+//     reuse names. GLSL-only reserved identifiers (in, half, step, distance)
+//     are mapped safely to w_*.
+//   - Types & literals: pure bottom-up inference without hint propagation.
+//     Only single-leaf literals (or unary -literal) may be concretized by an
+//     immediate typed context; implicit integer-to-f32 concretization and
+//     binary operations on two abstract integers are rejected. Module consts
+//     require an explicit concrete scalar type and a single literal initializer.
+//     Integer literals and consts are checked to 32-bit bounds. Unary '-'
+//     rejects u32. Arrays must be non-nested with length 1..256.
+//   - Assignments: lvalues must root at a mutable var and may only assign the
+//     var itself, a top-level struct field, a local array element, or a
+//     vector swizzle without duplicate components.
+//   - Structs & interfaces: each struct has exactly one mutually exclusive
+//     role (uniform, stageIO, or value), must form a DAG, and uniform structs
+//     forbid attributes and whole-value usage. Stage IO structs require one
+//     vec4<f32> @builtin(position) field and unique non-negative @location
+//     varyings (integers require @interpolate(flat); bool/array/struct are
+//     rejected). Fragment entries must return @location(0) vec4<f32> and may
+//     read only x/y components of @builtin(position).
 package main
 
 import (

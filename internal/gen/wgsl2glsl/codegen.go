@@ -91,11 +91,11 @@ func compileRepo(repo *extractedRepo) (*generatedAssets, error) {
 	if err != nil {
 		return nil, err
 	}
-	moduleSeen, err := checkModuleNameCollisions(mod)
+	rm, err := resolveModule(mod)
 	if err != nil {
 		return nil, err
 	}
-	cm, err := checkModule(mod)
+	cm, err := checkModule(rm)
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +108,7 @@ func compileRepo(repo *extractedRepo) (*generatedAssets, error) {
 			return nil, fmt.Errorf("duplicate pipeline key %q", key)
 		}
 		seenKeys[key] = true
-		prog, err := compilePipeline(cm, ps, texUnits, moduleSeen)
+		prog, err := compilePipeline(cm, ps, texUnits)
 		if err != nil {
 			return nil, err
 		}
@@ -154,12 +154,9 @@ func assignGlobalTextureUnits(cm *checkedModule) map[[2]int]int {
 	return units
 }
 
-func compilePipeline(cm *checkedModule, ps pipelineSpec, texUnits map[[2]int]int, moduleSeen map[string]string) (compiledProgram, error) {
+func compilePipeline(cm *checkedModule, ps pipelineSpec, texUnits map[[2]int]int) (compiledProgram, error) {
 	sa, err := analyzePipeline(cm, ps)
 	if err != nil {
-		return compiledProgram{}, err
-	}
-	if err := checkStageNameCollisions(sa, moduleSeen); err != nil {
 		return compiledProgram{}, err
 	}
 	vertGLSL, err := emitVertexGLSL(cm, sa)
@@ -183,7 +180,7 @@ func compilePipeline(cm *checkedModule, ps pipelineSpec, texUnits map[[2]int]int
 		loc := sa.vsInLocations[i]
 		attribs[i] = vertexAttribMeta{
 			Location:       loc,
-			Name:           fmt.Sprintf("a_loc%d", loc),
+			Name:           sa.attrGLSL[loc],
 			WGSLName:       p.name,
 			Components:     4,
 			ScalarType:     "f32",
@@ -214,8 +211,7 @@ func buildUniformBlocksMeta(cm *checkedModule, ps pipelineSpec, sa *stageAnalysi
 	used := mergeGlobalSets(sa.vsReach, sa.fsReach)
 	var out []uniformBlockMeta
 	point := 0
-	for _, gName := range used {
-		g := cm.globals[gName]
+	for _, g := range used {
 		gt := cm.globalTypes[g]
 		if g.addrSpace != "uniform" || gt.kind != tyStruct {
 			continue
@@ -230,7 +226,7 @@ func buildUniformBlocksMeta(cm *checkedModule, ps pipelineSpec, sa *stageAnalysi
 		out = append(out, uniformBlockMeta{
 			Group:        g.group,
 			Binding:      g.binding,
-			BlockName:    gt.structDecl.name + "Block",
+			BlockName:    cm.res.uniformBlockNames[g],
 			BindingPoint: point,
 			MinByteSize:  byteSize,
 			Fields:       fields,
@@ -244,10 +240,7 @@ func computeStd140Layout(cm *checkedModule, sd *structDecl) ([]uniformFieldMeta,
 	fields := make([]uniformFieldMeta, 0, len(sd.fields))
 	offset := 0
 	for _, f := range sd.fields {
-		ft, err := resolveStructFieldType(cm, f)
-		if err != nil {
-			return nil, 0, err
-		}
+		ft := cm.fieldTypes[sd][f.name]
 		size, align, err := std140SizeAlign(ft)
 		if err != nil {
 			return nil, 0, err
@@ -255,11 +248,7 @@ func computeStd140Layout(cm *checkedModule, sd *structDecl) ([]uniformFieldMeta,
 		if rem := offset % align; rem != 0 {
 			offset += align - rem
 		}
-		safeName, err := safeIdent(f.name)
-		if err != nil {
-			return nil, 0, err
-		}
-		fields = append(fields, uniformFieldMeta{Name: safeName, Offset: offset, Size: size})
+		fields = append(fields, uniformFieldMeta{Name: cm.res.fieldGLSL[sd][f.name], Offset: offset, Size: size})
 		offset += size
 	}
 	if rem := offset % 16; rem != 0 {
@@ -273,6 +262,9 @@ func std140SizeAlign(t *wgslType) (size, align int, err error) {
 	case tyF32, tyI32, tyU32:
 		return 4, 4, nil
 	case tyVec:
+		if t.elem.kind == tyBool {
+			return 0, 0, fmt.Errorf("unsupported std140 uniform field type %s", t)
+		}
 		if t.vecLen == 2 {
 			return 8, 8, nil
 		}
@@ -289,22 +281,20 @@ func buildSamplersMeta(cm *checkedModule, ps pipelineSpec, sa *stageAnalysis, te
 		return nil, err
 	}
 	var out []samplerMeta
-	for _, gName := range used {
-		g := cm.globals[gName]
+	for _, g := range used {
 		if cm.globalTypes[g].kind != tyTexture2D {
 			continue
 		}
 		entry := findBGLEntry(ps.layout, g.group, g.binding)
-		sampName, needsSampler := texSamplers[gName]
+		if entry == nil || entry.textureSample == "" {
+			return nil, fmt.Errorf("texture %s (@group(%d) @binding(%d)) missing texture binding in layout %s", g.name, g.group, g.binding, ps.layout.label)
+		}
+		sampGlobal, needsSampler := texSamplers[g]
 		sampGroup, sampBinding := -1, -1
 		if needsSampler {
-			sampGlobal, ok := cm.globals[sampName]
-			if !ok {
-				return nil, fmt.Errorf("sampler %q for texture %q not found", sampName, gName)
-			}
 			sampEntry := findBGLEntry(ps.layout, sampGlobal.group, sampGlobal.binding)
 			if sampEntry == nil || !sampEntry.isSampler {
-				return nil, fmt.Errorf("sampler %q (@group(%d) @binding(%d)) missing from layout %s", sampName, sampGlobal.group, sampGlobal.binding, ps.layout.label)
+				return nil, fmt.Errorf("sampler %q (@group(%d) @binding(%d)) missing from layout %s", sampGlobal.name, sampGlobal.group, sampGlobal.binding, ps.layout.label)
 			}
 			sampGroup, sampBinding = sampGlobal.group, sampGlobal.binding
 		}
@@ -313,10 +303,10 @@ func buildSamplersMeta(cm *checkedModule, ps pipelineSpec, sa *stageAnalysis, te
 			Binding:        g.binding,
 			SamplerGroup:   sampGroup,
 			SamplerBinding: sampBinding,
-			UniformName:    "u_" + g.name,
+			UniformName:    cm.res.texUniformNames[g],
 			TextureUnit:    texUnits[[2]int{g.group, g.binding}],
 			NeedsSampler:   needsSampler,
-			Unfilterable:   entry != nil && entry.textureSample == "unfilterable-float",
+			Unfilterable:   entry.textureSample == "unfilterable-float",
 		})
 	}
 	slices.SortFunc(out, func(a, b samplerMeta) int {
@@ -328,12 +318,12 @@ func buildSamplersMeta(cm *checkedModule, ps pipelineSpec, sa *stageAnalysis, te
 	return out, nil
 }
 
-func mergeTexSamplers(a, b *stageReach) (map[string]string, error) {
-	out := make(map[string]string, len(a.texSamplers)+len(b.texSamplers))
-	for _, src := range []map[string]string{a.texSamplers, b.texSamplers} {
+func mergeTexSamplers(a, b *stageReach) (map[*globalVarDecl]*globalVarDecl, error) {
+	out := make(map[*globalVarDecl]*globalVarDecl, len(a.texSamplers)+len(b.texSamplers))
+	for _, src := range []map[*globalVarDecl]*globalVarDecl{a.texSamplers, b.texSamplers} {
 		for tex, samp := range src {
 			if prev, exists := out[tex]; exists && prev != samp {
-				return nil, fmt.Errorf("texture %q sampled with conflicting samplers %q and %q", tex, prev, samp)
+				return nil, fmt.Errorf("texture %q sampled with conflicting samplers %q and %q", tex.name, prev.name, samp.name)
 			}
 			out[tex] = samp
 		}
@@ -341,19 +331,21 @@ func mergeTexSamplers(a, b *stageReach) (map[string]string, error) {
 	return out, nil
 }
 
-func mergeGlobalSets(a, b *stageReach) []string {
-	set := make(map[string]bool)
+func mergeGlobalSets(a, b *stageReach) []*globalVarDecl {
+	set := make(map[*globalVarDecl]bool, len(a.globals)+len(b.globals))
 	for k := range a.globals {
 		set[k] = true
 	}
 	for k := range b.globals {
 		set[k] = true
 	}
-	out := make([]string, 0, len(set))
+	out := make([]*globalVarDecl, 0, len(set))
 	for k := range set {
 		out = append(out, k)
 	}
-	slices.Sort(out)
+	slices.SortFunc(out, func(a, b *globalVarDecl) int {
+		return strings.Compare(a.name, b.name)
+	})
 	return out
 }
 

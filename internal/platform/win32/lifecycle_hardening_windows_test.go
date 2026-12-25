@@ -1374,7 +1374,8 @@ func TestWin32WebViewEventReentrancyGuards(t *testing.T) {
 		return p, host, group, spy
 	}
 
-	// processFailed drops when group retires during webProcessFailedKind.
+	// processFailed drops when old group retires and is replaced during webProcessFailedKind,
+	// keeping the active replacement generation in Ready.
 	t.Run("processFailed", func(t *testing.T) {
 		p, host, group, spy := newHost()
 		args := newFakeWebArgs()
@@ -1382,12 +1383,14 @@ func TestWin32WebViewEventReentrancyGuards(t *testing.T) {
 		args.u32[webProcessFailedKind] = 1
 		args.onCall = func(m int) {
 			if m == webProcessFailedKind {
-				host.dispose()
+				group.retired = true
+				host.events = &webEventGroup{}
 			}
 		}
 		host.processFailed(group, 0, args.obj())
-		if !host.session.isDisposed() || len(p.queue) != 0 || len(spy.hostEvents) != 0 {
-			t.Fatalf("processFailed bypassed reentrancy guard: session=%+v queue=%d", host.session, len(p.queue))
+		if !host.session.isReady() || len(p.queue) != 0 || len(spy.hostEvents) != 0 {
+			t.Fatalf("processFailed bypassed reentrancy guard: session=%+v queue=%d events=%+v",
+				host.session, len(p.queue), spy.hostEvents)
 		}
 	})
 
@@ -1466,23 +1469,37 @@ func TestWin32WebViewEventReentrancyGuards(t *testing.T) {
 		}
 	})
 
-	// webAccelerator returns before handling when retired during webGetKeyLParam.
+	// webAccelerator returns before consuming vkTab UP when terminated during webGetKeyLParam
+	// while placement.interactive remains true.
 	t.Run("webAccelerator", func(t *testing.T) {
-		p, host, group, _ := newHost()
+		_, host, group, _ := newHost()
 		args := newFakeWebArgs()
 		defer args.close()
-		args.u32[webGetKeyKind] = 0
+		args.u32[webGetKeyKind] = 1 // KEY_UP
 		args.u32[webGetVirtualKey] = vkTab
 		args.u32[webGetKeyLParam] = 0
 		args.isAction[webHandleKey] = true
+
+		// Positive control: active group consumes pending webTabUp and calls webHandleKey.
+		host.w.webTabUp = true
+		host.webAccelerator(group, args.obj())
+		if args.handles != 1 || host.w.webTabUp {
+			t.Fatalf("webAccelerator positive control failed: handles=%d webTabUp=%v", args.handles, host.w.webTabUp)
+		}
+
+		// Reentrant termination during webGetKeyLParam keeps placement.interactive=true
+		// yet must block consumeWebTab and webHandleKey via isGroupDelivering.
+		host.w.webTabUp = true
+		args.handles = 0
 		args.onCall = func(m int) {
 			if m == webGetKeyLParam {
-				host.dispose()
+				host.markTerminated(false)
 			}
 		}
 		host.webAccelerator(group, args.obj())
-		if args.handles != 0 || len(p.queue) != 0 {
-			t.Fatalf("webAccelerator bypassed guard: handles=%d queue=%d", args.handles, len(p.queue))
+		if !host.placement.interactive || args.handles != 0 || !host.w.webTabUp {
+			t.Fatalf("webAccelerator bypassed guard: interactive=%v handles=%d webTabUp=%v",
+				host.placement.interactive, args.handles, host.w.webTabUp)
 		}
 	})
 }

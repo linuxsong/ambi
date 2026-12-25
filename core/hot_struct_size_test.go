@@ -148,6 +148,32 @@ func TestStyleHotStructSizes(t *testing.T) {
 	if got := unsafe.Sizeof(paintRareStyle{}); got > 64 {
 		t.Fatalf("sizeof(paintRareStyle) = %d, want <= 64", got)
 	}
+	if got := unsafe.Sizeof(Easing{}); got != 8 {
+		t.Fatalf("sizeof(Easing) = %d, want 8", got)
+	}
+	if got := typePtrData(reflect.TypeFor[Easing]()); got != 8 {
+		t.Fatalf("ptrdata(Easing) = %d, want 8", got)
+	}
+	assertComparable[Easing]()
+	if got := unsafe.Sizeof(Timing{}); got != 24 {
+		t.Fatalf("sizeof(Timing) = %d, want 24", got)
+	}
+	if got := typePtrData(reflect.TypeFor[Timing]()); got != 8 {
+		t.Fatalf("ptrdata(Timing) = %d, want 8", got)
+	}
+	assertComparable[Timing]()
+	if got := unsafe.Sizeof(TimerHandle{}); got != 16 {
+		t.Fatalf("sizeof(TimerHandle) = %d, want 16", got)
+	}
+	if got := typePtrData(reflect.TypeFor[TimerHandle]()); got != 8 {
+		t.Fatalf("ptrdata(TimerHandle) = %d, want 8", got)
+	}
+	assertComparable[TimerHandle]()
+}
+
+func assertComparable[T comparable]() {
+	var a, b T
+	_ = a == b
 }
 
 func TestInputEventAndDivElementSizes(t *testing.T) {

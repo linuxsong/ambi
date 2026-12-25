@@ -54,6 +54,8 @@ type framePipeline struct {
 	viewHeight          float32
 	viewScale           float32
 	now                 time.Time
+	lastFrameNow        time.Time
+	hasCommittedFrame   bool
 	manualClock         bool
 	verifyIncremental   bool
 	oracle              *frameOracleRun
@@ -110,6 +112,32 @@ func (p *framePipeline) shouldTrackPhase() bool {
 	return p != nil && p.tree != nil && p.tree.app != nil && !p.verifyOnly && !p.tree.app.isVerifyReadOnly()
 }
 
+func (p *framePipeline) oracleNow() time.Time {
+	if p == nil {
+		return time.Time{}
+	}
+	if p.hasCommittedFrame {
+		return p.lastFrameNow
+	}
+	return p.now
+}
+
+func (p *framePipeline) needsAnimationFrame() bool {
+	if p == nil || p.win == nil || !p.win.animating() {
+		return false
+	}
+	return !p.manualClock || !p.hasCommittedFrame || !p.now.Equal(p.lastFrameNow)
+}
+
+func (p *framePipeline) prepareAnimationConsumersForFrame() {
+	if p.verifyOnly || !p.tree.canTrackAnim() || !p.tree.anim.hasAnyConsumers() {
+		return
+	}
+	if !p.hasCommittedFrame || !p.now.Equal(p.lastFrameNow) {
+		p.tree.markAnimationConsumersDirty()
+	}
+}
+
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
 	completed := false
 	defer func() {
@@ -135,6 +163,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.checkWritablePhase("runSyncFrame")
 	}
 	p.prepareFrameRecoveryState()
+	if !p.verifyOnly && !p.manualClock {
+		p.now = time.Now()
+	}
 	scale = normalizeScale(scale)
 	app := p.tree.app
 	batched := p.shouldTrackPhase()
@@ -163,6 +194,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.oracle = oracle
 		defer func() { p.oracle = nil }()
 	}
+	p.prepareAnimationConsumersForFrame()
 	normalReturn := false
 	defer func() {
 		if !normalReturn {
@@ -211,7 +243,14 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.tree.ids.rebuild(root, p.tree.allowDuplicateIDs)
 	}
 	if verify {
-		p.lastVerifyErr = p.verifyFrameAgainstOracle(rootEl, width, height, scale, preTree, oracle.tape, false)
+		p.lastVerifyErr = p.verifyFrameAgainstOracle(rootEl, width, height, scale, p.now, preTree, oracle.tape, false)
+	}
+	if !p.verifyOnly {
+		if p.tree.canTrackAnim() {
+			p.tree.reconcileAnimatingState(root)
+		}
+		p.lastFrameNow = p.now
+		p.hasCommittedFrame = true
 	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)
@@ -248,6 +287,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 }
 
 func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32) {
+	if p.tree.canTrackAnim() {
+		p.tree.anim.reset()
+	}
 	p.tree.nodeErrors = p.tree.nodeErrors[:0]
 	p.tree.clearOverlays()
 	clearColor := toSceneColor(th.Background.Resolve(th))

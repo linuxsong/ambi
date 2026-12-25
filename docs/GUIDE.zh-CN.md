@@ -877,14 +877,14 @@ ui.Overlay("confirm").Enter(ui.Fade).Exit(ui.Fade) // 对话框淡入淡出
 - `Transition(d)`（传入 `time.Duration`，如 `200 * time.Millisecond`）控制颜色、透明度、缩放和旋转的过渡时长，也控制 `AnimateLayout`、`Enter`、`Exit` 的时长。
   后三种动画默认使用主题的 `DurationMedium`（200 ms）。布局动画未声明 `Ease` 时使用 `EasingStandard`。
   应用元素的颜色、透明度、缩放和旋转过渡须显式设置正数 `Transition`。
-  注意三态正交语义与 `Timing{}` 的区别（亦见 `ui.Style.Transition` 与 `ui.Timing` 的 godoc）：省略 `Transition` 表示不启用普通过渡、布局与进退场沿用 200 ms 默认值；显式传入 `Transition(0)`（或负数，统一归一为 `0`）表示主动禁用元素自身与未另设时序的布局/进退场动画（零计时器、立即到位）；而 `ui.Timing{}` 零值在 `EnterTiming`/`ExitTiming` 中代表“回退默认 `DurationMedium`（200 ms）+ `EaseOut` + 零延迟”。
+  注意三态正交语义与 `Timing{}` 的区别（亦见 `ui.Style.Transition` 与 `ui.Timing` 的 godoc）：省略 `Transition` 表示不启用普通过渡、布局与进退场沿用 200 ms 默认值；显式传入 `Transition(0)`（或负数，统一归一为 `0`）表示主动禁用元素自身与未另设时序的布局/进退场动画（零计时器、立即到位）；而 `ui.Timing{}` 零值在 `EnterTiming`/`ExitTiming` 中代表“回退默认 `DurationMedium`（200 ms）+ `EaseOut` + 零延迟”，`ui.Timing{}.Duration(0)` 则显式请求 0 ms 立即到位。
 - 延迟：`.Delay(d)`（`time.Duration`，负值归一为 `0`）推迟元素所有动画的开始（颜色、透明度、缩放、旋转、`AnimateLayout`、`Enter`、`Exit`），
   延迟期间停在当前值，中途改目标时从当时的值重新延迟。错峰进场：第 i 行写 `.Delay(time.Duration(i) * 20 * time.Millisecond)`。
   没有 `Transition` 的样式变化和被减少动态效果抑制的变化立即到位。拖放松手后立刻开始回位。写在 `HoverStyle` 等状态样式里时，
   延迟只影响进入该状态的过渡。延迟期间窗口也按刷新率出帧。
-- 进场、退场分开设：`.EnterTiming(ui.Timing{Duration: 300 * time.Millisecond, Easing: ui.SpringBounce(0.3)})`、
-  `.ExitTiming(ui.Timing{Duration: 120 * time.Millisecond, Easing: ui.EaseIn})`。设了就整体替代该方向的
-  `Transition`、`Delay`、`Ease`；未填的字段分别使用 `DurationMedium`、`EaseOut` 和零延迟。
+- 进场、退场分开设：`.EnterTiming(ui.Timing{}.Duration(300 * time.Millisecond).Ease(ui.SpringBounce(0.3)))`、
+  `.ExitTiming(ui.Timing{}.Duration(120 * time.Millisecond).Ease(ui.EaseIn))`。设了就整体替代该方向的
+  `Transition`、`Delay`、`Ease`；未指定的选项分别使用 `DurationMedium`、`EaseOut` 和零延迟（调用 `.Duration(0)` 显式设为 0 ms 立即到位）。
 - `Motion{Opacity, X, Y, Scale}` 是进入的起点/退出的终点：零值 `ui.Fade` 为完全透明、原地；`Motion{Y: 8}` 淡入并从下方
   8px 滑入；`Motion{Opacity: 1, X: -24}` 只滑动不淡化；`Motion{Scale: 0.96}` 淡入并从 96% 放大（0 与 1 都是不缩放）。
 - 缩放、旋转：`.ScaleEffect(0.97)`、`.RotationEffect(math.Pi / 4)`（弧度，顺时针），原点 `.EffectOrigin(x, y)`
@@ -923,7 +923,7 @@ ui.Overlay("confirm").Enter(ui.Fade).Exit(ui.Fade) // 对话框淡入淡出
 
 `LightTheme()` 和 `DarkTheme()` 的 `DurationFast`、`DurationMedium`、`DurationSlow` 分别为 120、200、300 ms，
 `EasingStandard`、`EasingEnter`、`EasingExit` 分别为 `EaseOut`、`EaseOut`、`EaseIn`。
-从内置主题复制并覆盖所需字段，再通过 `App.SetTheme` 应用。时长为零或负数时按字段使用默认时长。
+从内置主题复制并覆盖所需字段，再通过 `App.SetTheme` 应用。时长为零或负数时统一归一为 `0`（立即到位，可在主题级关闭内置动效）；仅传入 `nil` 主题时回退 `LightTheme()` 默认时长。
 曲线的零值即 `EaseOut`，所以主题字面量省略 `EasingExit` 时使用 `EaseOut`。
 应用元素仍可通过 `Transition(0)` 立即到位。
 
@@ -951,21 +951,21 @@ func (u *upload) Render(cx *ui.Cx) ui.Element {
 	}).Width(200).Height(8)
 	return ui.Div().Column().Gap(8).Child(bar,
 		ui.Button("start", "Upload").OnClick(func(cx *ui.Cx) {
-			u.progress.AnimateTo(cx, 1, ui.Timing{Duration: time.Second, Easing: ui.EaseInOut}).
+			u.progress.AnimateTo(cx, 1, ui.Timing{}.Duration(time.Second).Ease(ui.EaseInOut)).
 				OnSettled(func(cx *ui.Cx) { u.done = true })
 		}),
 		ui.Text("Wrong code").MarginLeft(u.shake.Value(cx))) // 在 Render 里读：动的期间每帧重渲
 }
 
-// 抖动：u.shake.Keyframes(cx, ui.Timing{Duration: 450 * time.Millisecond}, 0, -8, 8, -6, 6, 0)
+// 抖动：u.shake.Keyframes(cx, ui.Timing{}.Duration(450 * time.Millisecond), 0, -8, 8, -6, 6, 0)
 ```
 
 - 动画值由应用持有（视图结构体的字段，或 `KeyedState`），只在 UI 线程使用。
 - `AnimateTo(cx, target, timing)` 从当前值出发，弹簧保留速度；目标与当前目标相同时什么都不做，所以也可以在 `Render` 里声明式地调用。
   `Keyframes(cx, timing, values...)` 依次经过各值，`Duration` 是总时长、各段等分；`Loop` 像 `Keyframes` 一样走完后从头重复，永不结束。
-  `Timing.Duration` 为零或负数时取当前主题的 `DurationMedium`，进行中的动画保持开始时解析的时序。
+  未指定时长（`ui.Timing{}`）时取当前主题的 `DurationMedium`，调用 `Timing{}.Duration(0)`（或负数）则显式请求 0 ms 立即到位；进行中的动画保持开始时解析的时序。
   开启减少动态效果后，`AnimateTo` 到目标，`Keyframes` 到最后一个值，macOS、iOS 的 `Animated[Color]` 仍可过渡；`Loop` 停在首值。
-  `Set(v)` 立即跳到 v 并停止动画（包括 `Loop`）；`Target()` 是最近的目标。`Timing.Delay` 推迟开始，`Loop` 只推迟第一遍。
+  `Set(v)` 立即跳到 v 并停止动画（包括 `Loop`）；`Target()` 是最近的目标。`.Delay(d)` 推迟开始，`Loop` 只推迟第一遍。
 - 在哪里读决定开销：`Render` 里 `Value(cx)` 在动的期间每帧重渲所在视图（与 `RequestAnimationFrame` 相同）；
   `Canvas` 绘制回调里 `Value(p)` 只重画，不调用 `Render`、不布局（与 Spinner 相同）；事件处理里读只取值，不请求帧。
   视图不渲染、`Canvas` 不绘制（隐藏、滚出视口）时不请求帧。只改绘制的动画尽量放在 `Canvas` 里读，

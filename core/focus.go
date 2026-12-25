@@ -33,13 +33,25 @@ type pendingFocusIntent struct {
 	visible bool
 }
 
+type prevRovingScope struct {
+	groupID  NodeID
+	items    []NodeID
+	lostSlot NodeID
+}
+
+type preFrameFocusSnapshot struct {
+	hasSnapshot  bool
+	tabOrder     []NodeID
+	rovingScopes []prevRovingScope
+	tabAnchor    NodeID
+}
+
 type focusState struct {
-	nodeID              NodeID
-	focusVisible        bool
-	pending             pendingFocusIntent
-	pendingSeq          uint64
-	prevTabOrder        []NodeID
-	hasPreFrameSnapshot bool
+	nodeID       NodeID
+	focusVisible bool
+	pending      pendingFocusIntent
+	pendingSeq   uint64
+	snap         preFrameFocusSnapshot
 }
 
 func canReceiveFocus(_ *treeStore, n *RenderNode) bool {
@@ -76,6 +88,12 @@ func collectTabStops(t *treeStore, n *RenderNode, dst []NodeID) []NodeID {
 	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || n.isOverlayHost() {
 		return dst
 	}
+	if isActiveRovingGroup(n) {
+		if stop := rovingStop(t, n); stop != nil {
+			dst = append(dst, stop.id)
+		}
+		return dst
+	}
 	if isTabStop(t, n) {
 		dst = append(dst, n.id)
 	}
@@ -86,11 +104,56 @@ func collectTabStops(t *treeStore, n *RenderNode, dst []NodeID) []NodeID {
 }
 
 func (w *Window) ensurePreFrameFocusSnapshot(tree *treeStore) {
-	if w == nil || tree == nil || w.focus.nodeID == 0 || w.focus.hasPreFrameSnapshot {
+	if w == nil || tree == nil || w.focus.nodeID == 0 || w.focus.snap.hasSnapshot {
 		return
 	}
-	w.focus.prevTabOrder = collectAllTabStops(tree, tree.rootNode(), w.focus.prevTabOrder[:0])
-	w.focus.hasPreFrameSnapshot = true
+	s := &w.focus.snap
+	s.tabOrder = collectAllTabStops(tree, tree.rootNode(), s.tabOrder[:0])
+	focused := tree.arena.resolve(w.focus.nodeID)
+	s.rovingScopes = capturePreFrameRovingScopes(tree, focused, s.rovingScopes[:0])
+	s.tabAnchor = w.focus.nodeID
+	if owner := rovingTabOwner(focused); owner != nil {
+		if stop := rovingStop(tree, owner); stop != nil {
+			s.tabAnchor = stop.id
+		}
+	}
+	s.hasSnapshot = true
+}
+
+func (w *Window) releasePreFrameFocusSnapshot() {
+	s := &w.focus.snap
+	s.hasSnapshot = false
+	s.tabAnchor = 0
+	if cap(s.tabOrder) > maxPrevTabOrderRetain {
+		s.tabOrder = nil
+	} else {
+		s.tabOrder = s.tabOrder[:0]
+	}
+	clear(s.rovingScopes)
+	if cap(s.rovingScopes) > maxPrevTabOrderRetain {
+		s.rovingScopes = nil
+	} else {
+		s.rovingScopes = s.rovingScopes[:0]
+	}
+}
+
+func (w *Window) recoverLostFocus(tree *treeStore, root *RenderNode) NodeID {
+	s := &w.focus.snap
+	for _, sc := range s.rovingScopes {
+		g := tree.arena.resolve(sc.groupID)
+		if !isActiveRovingGroup(g) {
+			continue
+		}
+		var curBuf [32]NodeID
+		curItems := collectRovingSlotIDs(tree, g, g, curBuf[:0])
+		if len(curItems) == 0 {
+			continue
+		}
+		return recoverSequentialNeighbor(sc.items, curItems, sc.lostSlot)
+	}
+	var curBuf [32]NodeID
+	curOrder := collectAllTabStops(tree, root, curBuf[:0])
+	return recoverSequentialNeighbor(s.tabOrder, curOrder, s.tabAnchor)
 }
 
 func (w *Window) hasPendingFocusSettlement() bool {
@@ -194,9 +257,7 @@ func (w *Window) settleFocusOnCommit(root *RenderNode) {
 
 	newID, newVisible, handled := w.resolveFocusIntent(tree, intent, startFocus, startVisible)
 	if !handled && newID == startFocus && startFocus != 0 && !canReceiveFocus(tree, tree.arena.resolve(startFocus)) {
-		var curBuf [32]NodeID
-		curOrder := collectAllTabStops(tree, root, curBuf[:0])
-		newID = recoverSequentialNeighbor(f.prevTabOrder, curOrder, startFocus)
+		newID = w.recoverLostFocus(tree, root)
 		if newID == 0 {
 			newVisible = false
 		} else {
@@ -204,12 +265,8 @@ func (w *Window) settleFocusOnCommit(root *RenderNode) {
 		}
 	}
 
-	f.hasPreFrameSnapshot = false
-	if cap(f.prevTabOrder) > maxPrevTabOrderRetain {
-		f.prevTabOrder = nil
-	} else {
-		f.prevTabOrder = f.prevTabOrder[:0]
-	}
+	w.releasePreFrameFocusSnapshot()
+	recordRovingFocus(tree, newID)
 
 	if newID == startFocus && newVisible == startVisible {
 		return

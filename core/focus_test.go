@@ -770,8 +770,8 @@ func TestADR100FocusRecoveryAndSnapshotRetention(t *testing.T) {
 			defer func() { _ = recover() }()
 			hc2.Frame()
 		}()
-		if !hc2.win.focus.hasPreFrameSnapshot {
-			t.Fatal("frame panic must retain prevTabOrder snapshot for retry")
+		if !hc2.win.focus.snap.hasSnapshot {
+			t.Fatal("frame panic must retain tabOrder snapshot for retry")
 		}
 		hc2.Settle()
 		if hc2.FocusedNode() != uint64(rB.NodeID()) {
@@ -798,12 +798,12 @@ func TestADR100FocusRecoveryAndSnapshotRetention(t *testing.T) {
 		target := hc.win.pipeline.tree.arena.resolve(refs[0].NodeID())
 		hc.win.pipeline.tree.markDirty(target, dirtyStyle)
 		hc.win.ensurePreFrameFocusSnapshot(hc.win.pipeline.tree)
-		if cap(hc.win.focus.prevTabOrder) <= maxPrevTabOrderRetain {
-			t.Fatalf("expected prevTabOrder cap > %d before settle, got %d", maxPrevTabOrderRetain, cap(hc.win.focus.prevTabOrder))
+		if cap(hc.win.focus.snap.tabOrder) <= maxPrevTabOrderRetain {
+			t.Fatalf("expected tabOrder cap > %d before settle, got %d", maxPrevTabOrderRetain, cap(hc.win.focus.snap.tabOrder))
 		}
 		hc.Settle()
-		if hc.win.focus.prevTabOrder != nil {
-			t.Fatal("expected prevTabOrder released when cap > 256")
+		if hc.win.focus.snap.tabOrder != nil {
+			t.Fatal("expected tabOrder released when cap > 256")
 		}
 	})
 }

@@ -160,7 +160,7 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 	if w.dispatchKeyL2Activate(t, focusedID, focusSeqBefore, ev) || r.dispatchRevoked() {
 		return
 	}
-	if w.dispatchKeyL3Bubble(t, focusedID, chain, ev) || r.dispatchRevoked() {
+	if w.dispatchKeyL3Bubble(t, focusedID, focusSeqBefore, chain, ev) || r.dispatchRevoked() {
 		return
 	}
 	if w.dispatchKeyL4Bindings(ev) || r.dispatchRevoked() {
@@ -187,8 +187,17 @@ func (w *Window) dispatchKeyL2Activate(t *treeStore, focusedID NodeID, focusSeqB
 	return true
 }
 
-func (w *Window) dispatchKeyL3Bubble(t *treeStore, focusedID NodeID, focusedChain []NodeID, ev KeyEvent) bool {
+func (w *Window) dispatchKeyL3Bubble(t *treeStore, focusedID NodeID, focusSeqBefore uint64, focusedChain []NodeID, ev KeyEvent) bool {
 	r := &w.input
+	var from *RenderNode
+	if focusedID.Valid() {
+		from = r.resolveLiveKeyTarget(focusedID)
+		if from != nil && ev.Modifiers == ModifierNone && w.focus.pendingSeq == focusSeqBefore && !r.dispatchRevoked() && isActiveRovingGroup(from) {
+			if w.handleRovingGroupKey(t, from, from, ev) {
+				return true
+			}
+		}
+	}
 	var bubble []NodeID
 	var buf [nodeChainStackCap]NodeID
 	if len(focusedChain) > 0 {
@@ -215,6 +224,11 @@ func (w *Window) dispatchKeyL3Bubble(t *treeStore, focusedID NodeID, focusedChai
 		}
 		if r.dispatchRevoked() {
 			return false
+		}
+		if from != nil && ev.Modifiers == ModifierNone && w.focus.pendingSeq == focusSeqBefore && isActiveRovingGroup(n) {
+			if w.handleRovingGroupKey(t, n, from, ev) {
+				return true
+			}
 		}
 	}
 	return false
@@ -294,6 +308,16 @@ func (w *Window) dispatchKeyL5Tab(t *treeStore, focusedID NodeID, reverse bool) 
 		return false
 	}
 	idx := indexOfNodeID(stops, focusedID)
+	if idx < 0 {
+		if owner := rovingTabOwner(t.arena.resolve(focusedID)); owner != nil {
+			for i, id := range stops {
+				if isSameLayerDescendantOrSelf(t.arena.resolve(id), owner) {
+					idx = i
+					break
+				}
+			}
+		}
+	}
 	nextIdx := 0
 	if idx < 0 {
 		if reverse {

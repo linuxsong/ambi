@@ -443,6 +443,8 @@ func (t *treeStore) reconcileOverlay(st *phase1State, elem *overlayElement, rc r
 	rc.meta.contextMenuHandlers = nil
 	rc.meta.keyDownHandlers = nil
 	rc.meta.actionHandlers = nil
+	rc.meta.hasRoving = false
+	rc.meta.roving = RovingOptions{}
 
 	node, migrated := t.matchCandidate(st, &rc, kindOverlay, nil, nil)
 	created := node == nil

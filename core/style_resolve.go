@@ -249,6 +249,7 @@ func (p *framePipeline) resolveSingleNodeStyle(n *RenderNode, ctx inheritedStyle
 
 func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) (inheritedStyleCtx, inheritedDirtyMask) {
 	prevFlags := n.flags
+	prevDir := n.effectiveLayoutDir()
 	var childInh inheritedDirtyMask
 	ownPrivate := n.flags&flagOwnPrivate != 0
 	ownDisabled := n.flags&flagOwnDisabled != 0
@@ -259,11 +260,15 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 	updateFlag(&n.flags, flagPrivate, effPrivate)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagHidden, effHidden)
+	n.setEffectiveLayoutDir(ctx.layoutDir)
 	ctx.private = effPrivate
 	ctx.disabled = effDisabled
 	ctx.hidden = effHidden
 	ctx, fbInh := p.applyFallbackAndRedaction(n, ctx)
 	childInh |= fbInh
+	if prevDir != ctx.layoutDir {
+		childInh |= inhLayoutDir
+	}
 	if n.flags&flagPrivate != prevFlags&flagPrivate {
 		childInh |= inhPrivate
 	}

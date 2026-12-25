@@ -551,7 +551,8 @@ func needsPreFrameCold(src *RenderNode) bool {
 		c.boundary != nil ||
 		c.overlay != nil ||
 		src.kind == kindOverlay ||
-		c.eachMap != nil
+		c.eachMap != nil ||
+		c.roving != nil
 }
 
 // clonePreFrameTree builds an isolated skeleton of mainTree carrying only
@@ -581,6 +582,10 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		src *RenderNode
 		dst *RenderNode
 	}
+	var rovingPairs []struct {
+		src *RenderNode
+		dst *RenderNode
+	}
 	var cloneNode func(src, parent *RenderNode) *RenderNode
 	cloneNode = func(src, parent *RenderNode) *RenderNode {
 		if src == nil || src.flags&flagDead != 0 {
@@ -606,6 +611,12 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 			}
 			if src.cold != nil && src.cold.eachMap != nil {
 				eachPairs = append(eachPairs, struct {
+					src *RenderNode
+					dst *RenderNode
+				}{src: src, dst: dst})
+			}
+			if src.cold != nil && src.cold.roving != nil {
+				rovingPairs = append(rovingPairs, struct {
 					src *RenderNode
 					dst *RenderNode
 				}{src: src, dst: dst})
@@ -653,6 +664,11 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	for _, pair := range eachPairs {
 		cloneEachMap(pair.src.cold.eachMap, pair.dst.cold, idMap)
 	}
+	for _, pair := range rovingPairs {
+		if oldID := pair.src.cold.roving.lastFocused; oldID != 0 {
+			pair.dst.cold.roving.lastFocused = idMap[oldID]
+		}
+	}
 	return refTree
 }
 
@@ -670,6 +686,9 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 		dc.eachRowKey = sc.eachRowKey
 		dc.eachRowScopePos = sc.eachRowScopePos
 		dc.ref = sc.ref
+		if sc.roving != nil {
+			dc.roving = &rovingCold{opts: sc.roving.opts}
+		}
 		if sc.comp != nil {
 			dc.comp = &componentSlot{
 				comp:        sc.comp.comp,
@@ -988,10 +1007,43 @@ func compareNodePairWithMode(
 	if err := compareNodeInteract(path, mn, rn); err != nil {
 		return err
 	}
+	if err := compareNodeRoving(path, mainTree, refTree, mn, rn, mainToRef); err != nil {
+		return err
+	}
 	if err := compareNodeOverlay(path, mn, rn, mainToRef, mainLayoutPaths, refLayoutPaths, skipPaint); err != nil {
 		return err
 	}
 	return compareNodeBoundary(path, mn, rn)
+}
+
+func compareNodeRoving(path string, mainTree, refTree *treeStore, mn, rn *RenderNode, mainToRef map[NodeID]NodeID) error {
+	var mr, rr *rovingCold
+	if mn.cold != nil {
+		mr = mn.cold.roving
+	}
+	if rn.cold != nil {
+		rr = rn.cold.roving
+	}
+	if (mr == nil) != (rr == nil) {
+		return mismatchf("%s roving presence mismatch: main=%v ref=%v", path, mr != nil, rr != nil)
+	}
+	if mr == nil {
+		return nil
+	}
+	if mr.opts != rr.opts {
+		return mismatchf("%s roving opts mismatch: main=%+v ref=%+v", path, mr.opts, rr.opts)
+	}
+	mTarget := mainTree.arena.resolve(mr.lastFocused)
+	rTarget := refTree.arena.resolve(rr.lastFocused)
+	if (mTarget == nil) != (rTarget == nil) {
+		return mismatchf("%s roving lastFocused liveness mismatch: main=%d(live=%v) ref=%d(live=%v)",
+			path, mr.lastFocused, mTarget != nil, rr.lastFocused, rTarget != nil)
+	}
+	if mTarget != nil && mainToRef[mTarget.id] != rTarget.id {
+		return mismatchf("%s roving lastFocused mismatch: main=%d mapped=%d ref=%d",
+			path, mTarget.id, mainToRef[mTarget.id], rTarget.id)
+	}
+	return nil
 }
 
 func compareOverlayLists(mainOvs, refOvs []NodeID, mainToRef map[NodeID]NodeID) error {

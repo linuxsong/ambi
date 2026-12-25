@@ -121,6 +121,8 @@ type elemMeta struct {
 	contextMenuHandlers []ContextMenuHandler
 	keyDownHandlers     []KeyHandler
 	actionHandlers      []ActionHandler
+	hasRoving           bool
+	roving              RovingOptions
 }
 
 type reconcileContext struct {
@@ -538,6 +540,11 @@ func (t *treeStore) reconcileSingleRoot(st *phase1State, el Element, rc reconcil
 				rc.meta.theme = v.theme
 			}
 			el = v.child
+		case *rovingGroupElement:
+			rc = rc.withFlowDepth()
+			rc.meta.hasRoving = true
+			rc.meta.roving = v.opts
+			el = v.child
 		case *envElement:
 			rc = rc.withFlowDepth()
 			rc.meta.envScopes = append(slices.Clone(rc.meta.envScopes), envScopeSpec{
@@ -680,7 +687,7 @@ func (t *treeStore) reconcileContainerChild(st *phase1State, el Element, rc reco
 		return
 	}
 	switch v := el.(type) {
-	case *singleSlotGuard, *themeScopeElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement, *keyDownWrapperElement, *actionWrapperElement:
+	case *singleSlotGuard, *themeScopeElement, *rovingGroupElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement, *keyDownWrapperElement, *actionWrapperElement:
 		rc.childIndex = len(*out)
 		if node := t.reconcileSingleRoot(st, el, rc); node != nil {
 			*out = append(*out, node)
@@ -966,7 +973,8 @@ func needMetaCold(rc reconcileContext) bool {
 		len(rc.meta.pointerHandlers) > 0 ||
 		len(rc.meta.contextMenuHandlers) > 0 ||
 		len(rc.meta.keyDownHandlers) > 0 ||
-		len(rc.meta.actionHandlers) > 0
+		len(rc.meta.actionHandlers) > 0 ||
+		rc.meta.hasRoving
 }
 
 func syncNodeInteract(
@@ -1149,6 +1157,7 @@ func (t *treeStore) applyNodeCommon(
 
 	t.reconcileEnvScopes(n, rc.cx, rc.meta.envScopes)
 	t.reconcileThemeScope(n, rc.cx, rc.meta.theme)
+	syncNodeRoving(c, rc.meta)
 	if syncNodeInteract(
 		c,
 		elemInteract,

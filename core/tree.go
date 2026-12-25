@@ -983,6 +983,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 			t.actionsDirty = true
 		}
 		c.interact = nil
+		c.roving = nil
 	}
 	n.children = nil
 	t.arena.markDead(n)

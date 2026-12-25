@@ -243,6 +243,9 @@ type nodeCold struct {
 
 	// Reconciled interaction callbacks and transparent wrapper chains.
 	interact *interactCold
+
+	// Roving tabindex focus group state (nil for non-roving nodes).
+	roving *rovingCold
 }
 
 func (n *RenderNode) ensureCold() *nodeCold {

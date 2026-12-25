@@ -308,7 +308,6 @@ type dagNode struct {
 	countsLocal bool
 	prio        int
 	guiSlot     int
-	targetSpec  guiTarget
 	succ        []int
 	inDeg       int
 	outMode     stepOutputMode
@@ -336,7 +335,6 @@ type guiTargetSlot struct {
 }
 
 type guiRunState struct {
-	stepIdx             int
 	stepName            string
 	narrowLinux         bool
 	prestartNodeID      int
@@ -464,7 +462,6 @@ func (r *Runner) buildGUIGraphNodes(
 	addEdge func(int, int),
 ) *guiRunState {
 	st := &guiRunState{
-		stepIdx:        stepIdx,
 		stepName:       name,
 		narrowLinux:    name == "gui-if-touched",
 		prestartNodeID: -1,
@@ -550,7 +547,6 @@ func (r *Runner) buildGUIGraphNodes(
 			countsLocal: countsLocal,
 			prio:        nodePriority(nodeGUITarget, name, res),
 			guiSlot:     slot,
-			targetSpec:  *cand,
 		})
 		st.targetSlots[slot].nodeID = tid
 		st.targetSlots[slot].osName = cand.osName
@@ -736,41 +732,40 @@ func dfsReach(nodes []dagNode, start int, seen []bool) {
 }
 
 type dagScheduler struct {
-	runner        *Runner
-	env           stepRunEnv
-	steps         []string
-	stepTimeout   time.Duration
-	keepGoing     bool
-	rootCtx       context.Context
-	schedCtx      context.Context
-	cancelSched   context.CancelFunc
-	lockedStdout  *lockedWriter
-	shared        *runSharedState
-	res           *resTracker
-	graph         *dagGraph
-	states        []nodeState
-	inDeg         []int
-	doneCh        chan nodeDone
-	workersWG     sync.WaitGroup
-	activeAsync   int
-	abortedByFail bool
-	ran           []bool
-	results       []StepResult
-	notes         []string
-	summaryBuf    bytes.Buffer
+	runner       *Runner
+	env          stepRunEnv
+	steps        []string
+	stepTimeout  time.Duration
+	keepGoing    bool
+	rootCtx      context.Context
+	schedCtx     context.Context
+	cancelSched  context.CancelFunc
+	lockedStdout *lockedWriter
+	shared       *runSharedState
+	res          *resTracker
+	graph        *dagGraph
+	states       []nodeState
+	inDeg        []int
+	doneCh       chan nodeDone
+	workersWG    sync.WaitGroup
+	activeAsync  int
+	ran          []bool
+	results      []StepResult
+	notes        []string
+	summaryBuf   bytes.Buffer
 }
 
-func (r *Runner) runTierDAG(
+func (r *Runner) newDAGScheduler(
 	rootCtx context.Context,
 	stepTimeout time.Duration,
 	steps []string,
 	env stepRunEnv,
 	keepGoing bool,
 	maxLocal int,
-) (ran []bool, results []StepResult, summaryBuf bytes.Buffer, err error) {
+) (*dagScheduler, error) {
 	graph, err := r.buildDAGGraph(steps, env, maxLocal)
 	if err != nil {
-		return nil, nil, bytes.Buffer{}, err
+		return nil, err
 	}
 	schedCtx, cancelSched := context.WithCancel(rootCtx)
 	sched := &dagScheduler{
@@ -795,6 +790,21 @@ func (r *Runner) runTierDAG(
 	}
 	for i := range graph.nodes {
 		sched.inDeg[i] = graph.nodes[i].inDeg
+	}
+	return sched, nil
+}
+
+func (r *Runner) runTierDAG(
+	rootCtx context.Context,
+	stepTimeout time.Duration,
+	steps []string,
+	env stepRunEnv,
+	keepGoing bool,
+	maxLocal int,
+) (ran []bool, results []StepResult, summaryBuf bytes.Buffer, err error) {
+	sched, err := r.newDAGScheduler(rootCtx, stepTimeout, steps, env, keepGoing, maxLocal)
+	if err != nil {
+		return nil, nil, bytes.Buffer{}, err
 	}
 	sched.run()
 	return sched.ran, sched.results, sched.summaryBuf, nil
@@ -860,9 +870,6 @@ func (s *dagScheduler) dispatchReady() (progressed bool) {
 			continue
 		}
 		outMode := node.outMode
-		if outMode == outputDirect && s.activeAsync > 0 && (node.kind == nodeStep || node.kind == nodeGUIGate) {
-			outMode = outputBuffered
-		}
 		s.announceDispatch(node, outMode)
 		s.states[id] = stateRunning
 		s.activeAsync++
@@ -932,7 +939,6 @@ func (s *dagScheduler) handleNodeDone(done nodeDone) {
 	s.rebuildSummary()
 
 	if done.code == 1 && !s.keepGoing {
-		s.abortedByFail = true
 		s.cancelSched()
 	}
 }
@@ -998,7 +1004,6 @@ func (s *dagScheduler) newStepContext(ctx context.Context) *stepContext {
 		headRev:   s.env.headRev,
 		cleanups:  s.env.cleanups,
 		shared:    s.shared,
-		stdout:    s.lockedStdout,
 	}
 }
 
@@ -1108,7 +1113,9 @@ func (s *dagScheduler) execGUIGateNode(n *dagNode) nodeDone {
 		return nodeDone{nodeID: n.id, stepIdx: n.stepIdx, stepName: n.stepName}
 	}
 
-	releaseLock, ok := s.runner.acquireGUISharedLock(st.stepCtx, s.env.cleanups, &st.gateLog)
+	// Keep LOCK_SH outside cleanupStack so SIGINT drains workers and stops
+	// remote tasks inside finalizeAllGUIStatesOnAbort before releasing LOCK_SH.
+	releaseLock, ok := s.runner.acquireGUISharedLockRaw(st.stepCtx, &st.gateLog)
 	if !ok {
 		st.gateFailed = true
 		st.gateRC = 1
@@ -1123,6 +1130,7 @@ func (s *dagScheduler) execGUITargetNode(n *dagNode, leasePtr **resLease) nodeDo
 	st := s.graph.guiStates[n.stepIdx]
 	slot := &st.targetSlots[n.guiSlot]
 	ctx := s.newStepContext(st.stepCtx)
+	ctx.step = st.stepName
 	o := &slot.outcome
 	o.osName = slot.spec.osName
 	slot.hasResult = true
@@ -1187,9 +1195,10 @@ func (s *dagScheduler) execGUIJoinNode(n *dagNode) nodeDone {
 		s.abortGUIRemote(st, st.stepName)
 	}
 
-	// Snapshot deadline/abort states before st.cancelStep() cancels stepCtx.
-	timedOut := st.stepCtx != nil && s.schedCtx.Err() == nil && errors.Is(st.stepCtx.Err(), context.DeadlineExceeded)
-	canceledByAbort := s.schedCtx.Err() != nil && s.rootCtx.Err() == nil
+	// Snapshot deadline state before st.cancelStep() cancels stepCtx.
+	// Once guiJoin runs, all targets have finished and written their reports,
+	// so it is never retroactively discarded as canceledByAbort.
+	timedOut := st.stepCtx != nil && s.rootCtx.Err() == nil && errors.Is(st.stepCtx.Err(), context.DeadlineExceeded)
 
 	logPath := filepath.Join(s.env.logDir, st.stepName+".log")
 	f, err := os.Create(logPath)
@@ -1236,7 +1245,7 @@ func (s *dagScheduler) execGUIJoinNode(n *dagNode) nodeDone {
 			overall = 1
 		}
 		notes = []string{fmt.Sprintf("log write failed: %v", cErr)}
-	} else if s.rootCtx.Err() == nil && !canceledByAbort {
+	} else if s.rootCtx.Err() == nil {
 		replayStepLog(s.lockedStdout, s.rootCtx, st.stepName, logPath)
 	}
 
@@ -1263,7 +1272,7 @@ func (s *dagScheduler) execGUIJoinNode(n *dagNode) nodeDone {
 		label:           label,
 		note:            strings.Join(notes, "; "),
 		elapsed:         elapsed,
-		canceledByAbort: canceledByAbort,
+		canceledByAbort: false,
 	}
 }
 
@@ -1288,13 +1297,35 @@ func appendGUITargetLogs(st *guiRunState, stepLog *syncSafeFile, manualOSes []st
 	}
 	if len(manualOSes) > 0 {
 		if stepLog != nil {
-			fmt.Fprintf(stepLog, "gui: also run the real-window tests on: %s\n", strings.Join(manualOSes, " "))
+			fmt.Fprintf(stepLog, "gui: also run the real-window tests on: %s\n", strings.Join(sortManualOSes(manualOSes), " "))
 		}
 		if overall != 1 {
 			overall = 2
 		}
 	}
 	return overall, notes
+}
+
+func sortManualOSes(manual []string) []string {
+	if len(manual) <= 1 {
+		return manual
+	}
+	ordered := make([]string, 0, len(manual))
+	seen := make([]bool, len(manual))
+	for _, target := range guiJoinOrder {
+		for i, m := range manual {
+			if !seen[i] && m == target {
+				ordered = append(ordered, m)
+				seen[i] = true
+			}
+		}
+	}
+	for i, m := range manual {
+		if !seen[i] {
+			ordered = append(ordered, m)
+		}
+	}
+	return ordered
 }
 
 func writeOneGUITargetLog(stepLog *syncSafeFile, o *guiOutcome, copyBuf []byte) {
@@ -1320,7 +1351,9 @@ func (s *dagScheduler) abortGUIRemote(st *guiRunState, label string) {
 	}
 	rem := st.remote
 	rem.stopAndWait()
-	s.finalizeRemoteEnvReport(st, label, rem, rem.wait())
+	if s.rootCtx.Err() == nil {
+		s.finalizeRemoteEnvReport(st, label, rem, rem.wait())
+	}
 }
 
 func (s *dagScheduler) finalizeRemoteEnvReport(st *guiRunState, label string, task *remoteTask, out remoteOutcome) {

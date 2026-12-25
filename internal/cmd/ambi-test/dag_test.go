@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -64,22 +65,31 @@ func TestResTrackerSymmetricMatrix(t *testing.T) {
 		{"remote", ResRemoteLinux, false},
 	}
 
+	// Expected 8x8 symmetric coexistence matrix (for >=24 GiB; linuxVM<->windowsVM flips false below 24 GiB).
+	// Order: none, exclusive, timing, heavy, linuxVM, windowsVM, window, remote.
+	baseWant := [8][8]bool{
+		/* none      */ {true, false, true, true, true, true, true, true},
+		/* exclusive */ {false, false, false, false, false, false, false, false},
+		/* timing    */ {true, false, false, false, false, false, false, true},
+		/* heavy     */ {true, false, false, true, true, true, false, true},
+		/* linuxVM   */ {true, false, false, true, false, true, false, true},
+		/* windowsVM */ {true, false, false, true, true, false, false, true},
+		/* window    */ {true, false, false, false, false, false, false, true},
+		/* remote    */ {true, false, true, true, true, true, true, false},
+	}
+
 	for _, mem := range []uint64{0, 16 << 30, 24 << 30, 32 << 30} {
-		for _, a := range allRes {
-			for _, b := range allRes {
+		for i, a := range allRes {
+			for j, b := range allRes {
+				want := baseWant[i][j]
+				if (a.mask == ResLocalLinuxVM && b.mask == ResLocalWindowsVM) ||
+					(a.mask == ResLocalWindowsVM && b.mask == ResLocalLinuxVM) {
+					want = mem >= minDualVMMemBytes
+				}
 				ab := resourcesCoexist(a.mask, a.local, b.mask, b.local, 4, mem)
 				ba := resourcesCoexist(b.mask, b.local, a.mask, a.local, 4, mem)
-				if ab != ba {
-					t.Fatalf("mem=%d asymmetric matrix: %s->%s=%v, %s->%s=%v", mem, a.name, b.name, ab, b.name, a.name, ba)
-				}
-				if a.mask == ResExclusive && ab {
-					t.Fatalf("mem=%d exclusive must conflict with %s", mem, b.name)
-				}
-				if a.mask == ResLocalLinuxVM && b.mask == ResLocalWindowsVM {
-					want := mem >= minDualVMMemBytes
-					if ab != want {
-						t.Fatalf("mem=%d dual-VM coexist=%v, want %v", mem, ab, want)
-					}
+				if ab != want || ba != want {
+					t.Fatalf("mem=%d matrix[%s][%s]: ab=%v ba=%v, want %v", mem, a.name, b.name, ab, ba, want)
 				}
 			}
 		}
@@ -130,13 +140,71 @@ func TestResTrackerAcquireBlockingAndCancel(t *testing.T) {
 		t.Fatal("expected initial linux VM lease")
 	}
 
-	// Cancelled wait exits promptly without deadlock.
-	cCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if l, err := tr.acquireBlocking(cCtx, ResLocalLinuxVM, true); l != nil || err == nil {
-		t.Fatalf("cancelled acquireBlocking = (%v, %v), want (nil, err)", l, err)
+	// Pre-cancelled ctx exits promptly without deadlock.
+	preCtx, preCancel := context.WithCancel(context.Background())
+	preCancel()
+	if l, err := tr.acquireBlocking(preCtx, ResLocalLinuxVM, true); l != nil || err == nil {
+		t.Fatalf("pre-cancelled acquireBlocking = (%v, %v), want (nil, err)", l, err)
 	}
 
+	// Live ctx cancelled while blocked inside cond.Wait() exercises context.AfterFunc wakeup.
+	waitCtx, waitCancel := context.WithCancel(context.Background())
+	entered := make(chan struct{})
+	cancelErrCh := make(chan error, 1)
+	go func() {
+		close(entered)
+		l, err := tr.acquireBlocking(waitCtx, ResLocalWindowsVM, true)
+		if l != nil {
+			l.release()
+		}
+		cancelErrCh <- err
+	}()
+	<-entered
+	select {
+	case err := <-cancelErrCh:
+		t.Fatalf("blocked acquireBlocking returned early before cancel: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	waitCancel()
+	select {
+	case err := <-cancelErrCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("AfterFunc cancel err = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for AfterFunc cancel wakeup")
+	}
+
+	// Non-local resource (countsLocal=false) also blocks until conflicting remote lease releases.
+	heldRem := tr.tryAcquire(ResRemoteLinux, false)
+	if heldRem == nil {
+		t.Fatal("expected initial remote lease")
+	}
+	remCh := make(chan *resLease, 1)
+	go func() {
+		l, err := tr.acquireBlocking(context.Background(), ResRemoteLinux, false)
+		if err != nil {
+			t.Errorf("unexpected remote acquireBlocking err: %v", err)
+		}
+		remCh <- l
+	}()
+	select {
+	case <-remCh:
+		t.Fatal("second remote lease acquired while first remote lease held")
+	case <-time.After(20 * time.Millisecond):
+	}
+	heldRem.release()
+	select {
+	case l := <-remCh:
+		if l == nil {
+			t.Fatal("expected woken remote lease")
+		}
+		l.release()
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for woken remote lease")
+	}
+
+	// Normal wakeup when conflicting lease releases.
 	gotCh := make(chan *resLease, 1)
 	go func() {
 		l, err := tr.acquireBlocking(context.Background(), ResLocalWindowsVM, true)
@@ -148,7 +216,7 @@ func TestResTrackerAcquireBlockingAndCancel(t *testing.T) {
 	select {
 	case <-gotCh:
 		t.Fatal("dual VM acquired under 16 GiB while linux VM held")
-	case <-time.After(40 * time.Millisecond):
+	case <-time.After(30 * time.Millisecond):
 	}
 	held.release()
 	select {
@@ -168,8 +236,9 @@ func TestDAGLocalHeavyAndDarwinOrdering(t *testing.T) {
 
 	heavyStarted := make(chan string, 2)
 	releaseLayout := make(chan struct{})
+	layoutExited := make(chan struct{})
 	releaseFuzz := make(chan struct{})
-	var layoutDone, fuzzDone atomic.Bool
+	var layoutDone, fuzzDone, darwinStarted atomic.Bool
 	var darwinAfterBoth atomic.Bool
 
 	r.ExecStep = func(_ string, _ []string, w io.Writer, argv []string) int {
@@ -178,11 +247,13 @@ func TestDAGLocalHeavyAndDarwinOrdering(t *testing.T) {
 			heavyStarted <- "layoutcheck"
 			<-releaseLayout
 			layoutDone.Store(true)
+			close(layoutExited)
 		case slices.Contains(argv, "./ui") && slices.Contains(argv, "-v"):
 			heavyStarted <- "fuzz"
 			<-releaseFuzz
 			fuzzDone.Store(true)
 		case argv[0] == "echo" && len(argv) > 1 && argv[1] == "darwin":
+			darwinStarted.Store(true)
 			darwinAfterBoth.Store(layoutDone.Load() && fuzzDone.Load())
 			fmt.Fprintln(w, "darwin ran")
 		}
@@ -202,8 +273,10 @@ func TestDAGLocalHeavyAndDarwinOrdering(t *testing.T) {
 		}
 	}
 	close(releaseLayout)
-	// Give scheduler a moment: fuzz is still active, darwin must not start yet.
-	time.Sleep(50 * time.Millisecond)
+	<-layoutExited
+	if darwinStarted.Load() {
+		t.Fatal("gui:darwin started while fuzz was still active")
+	}
 	close(releaseFuzz)
 
 	if rc := <-done; rc != 2 { // linux/windows skipped -> attention
@@ -218,6 +291,11 @@ func TestDAGRemoteFallbackLeaseSwapAndZeroCounts(t *testing.T) {
 	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
 		t.Skip("requires unix mock ssh")
 	}
+
+	// 1. Real non-native change with base ref (hasBase=true, addLocalArm64=false):
+	// remote infra_fail enters beforeFallback, releases ResRemoteLinux, blocks on
+	// ResLocalLinuxVM while gui:darwin holds ResLocalWindow, resumes once darwin
+	// exits, runs bench, and leaves all resTracker counts at zero.
 	env := newFakeRemoteEnv(t)
 	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
 	if err := os.WriteFile(filepath.Join(env.controlDir, "ssh_down"), []byte("1"), 0o644); err != nil {
@@ -226,19 +304,22 @@ func TestDAGRemoteFallbackLeaseSwapAndZeroCounts(t *testing.T) {
 	r, out := env.newRunner("AMBI_TEST_STEPS=gui bench", "AMBI_TEST_MAX_PARALLEL=3", "AMBI_TEST_GUI_DARWIN=echo darwin", "AMBI_TEST_GUI_WINDOWS=")
 	r.hostMemBytes = func() uint64 { return 32 << 30 }
 	r.ProbeHost = func(h Host) (bool, string) { return h == HostLinux, "" }
-	var colimaRan, darwinRan, benchRan, colimaActive, darwinOverlappedColima atomic.Bool
+
+	darwinHeld := make(chan struct{})
+	releaseDarwin := make(chan struct{})
+	var darwinReleased, colimaRan, darwinRan, benchRan, colimaBeforeRelease atomic.Bool
 	r.ExecStep = func(_ string, _ []string, w io.Writer, argv []string) int {
 		switch {
 		case filepath.Base(argv[0]) == "container-test.sh":
-			colimaRan.Store(true)
-			colimaActive.Store(true)
-			time.Sleep(40 * time.Millisecond)
-			fmt.Fprintln(w, "colima fallback ok")
-			colimaActive.Store(false)
-		case argv[0] == "echo" && len(argv) > 1 && argv[1] == "darwin":
-			if colimaActive.Load() {
-				darwinOverlappedColima.Store(true)
+			if !darwinReleased.Load() {
+				colimaBeforeRelease.Store(true)
 			}
+			colimaRan.Store(true)
+			fmt.Fprintln(w, "colima fallback ok")
+		case argv[0] == "echo" && len(argv) > 1 && argv[1] == "darwin":
+			close(darwinHeld)
+			<-releaseDarwin
+			darwinReleased.Store(true)
 			darwinRan.Store(true)
 			fmt.Fprintln(w, "darwin ok")
 		}
@@ -249,18 +330,108 @@ func TestDAGRemoteFallbackLeaseSwapAndZeroCounts(t *testing.T) {
 		return 0
 	}
 
-	if rc := r.RunTier("stage"); rc != 2 { // windows manual -> 2
-		t.Fatalf("fallback lease swap rc=%d, want 2\n%s", rc, out.String())
+	var cleanups cleanupStack
+	runEnv := stepRunEnv{
+		tier:      TierStage,
+		workDir:   env.repo,
+		logDir:    t.TempDir(),
+		hasBase:   true,
+		mergeBase: gitRev(t, env.repo, "base"),
+		changed:   []string{"internal/platform/x11/win_linux.go"},
+		headRev:   gitRev(t, env.repo, "HEAD"),
+		cleanups:  &cleanups,
+		hostMem:   32 << 30,
 	}
-	if darwinOverlappedColima.Load() {
-		t.Fatal("darwin overlapped with local colima fallback (ResLocalLinuxVM lease not held)")
+	// ResolveSteps keeps exclusive bench before gui; run gui then bench explicitly on DAG.
+	sched, err := r.newDAGScheduler(context.Background(), time.Minute, []string{"gui", "bench"}, runEnv, true, 3)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !colimaRan.Load() || !darwinRan.Load() || !benchRan.Load() {
-		t.Fatalf("missing execution after lease swap: colima=%v darwin=%v bench=%v\n%s", colimaRan.Load(), darwinRan.Load(), benchRan.Load(), out.String())
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		sched.run()
+	}()
+	<-darwinHeld
+	// Wait until remote infra failure reaches beforeFallback and releases ResRemoteLinux.
+	deadline := time.Now().Add(10 * time.Second)
+	sawRemoteReleased := false
+	for time.Now().Before(deadline) {
+		counts, _, _ := sched.res.snapshotCounts()
+		if counts[6] == 0 { // ResRemoteLinux = 1 << 6
+			sawRemoteReleased = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if !strings.Contains(out.String(), "已回退") {
-		t.Fatalf("expected 已回退 in output:\n%s", out.String())
+	if !sawRemoteReleased {
+		close(releaseDarwin)
+		<-doneCh
+		t.Fatal("expected remote task to release ResRemoteLinux while waiting for ResLocalLinuxVM")
 	}
+	if colimaRan.Load() {
+		close(releaseDarwin)
+		<-doneCh
+		t.Fatal("colima fallback started while gui:darwin still held ResLocalWindow")
+	}
+	close(releaseDarwin)
+	<-doneCh
+	cleanups.runAll()
+
+	counts, activeLocal, total := sched.res.snapshotCounts()
+	if activeLocal != 0 || total != 0 || counts != [numResBits]int{} {
+		t.Fatalf("resTracker not zero after lease swap: counts=%v local=%d total=%d", counts, activeLocal, total)
+	}
+	if colimaBeforeRelease.Load() || !colimaRan.Load() || !darwinRan.Load() || !benchRan.Load() {
+		t.Fatalf("unexpected execution after lease swap: beforeRel=%v colima=%v darwin=%v bench=%v\n%s",
+			colimaBeforeRelease.Load(), colimaRan.Load(), darwinRan.Load(), benchRan.Load(), out.String())
+	}
+
+	// 2. Direct beforeFallback cancellation branch hits runner.go error path cleanly.
+	t.Run("before_fallback_ctx_cancel", func(t *testing.T) {
+		rFB, _ := env.newRunner()
+		rFB.ProbeHost = func(h Host) (bool, string) { return h == HostLinux, "" }
+		doneTask := &remoteTask{
+			session: "fb-cancel-sess",
+			cfg:     resolveRemoteLinuxConfig(rFB.Config),
+			groups:  []string{"x11"},
+			phase:   remotePhaseDone,
+			outcome: remoteOutcome{class: remoteOutcomeInfraFail, rc: 2, note: "ssh down"},
+			doneCh:  make(chan struct{}),
+		}
+		close(doneTask.doneCh)
+		var o guiOutcome
+		fbCtx := &stepContext{ctx: context.Background(), workDir: env.repo, logDir: t.TempDir(), cleanups: &cleanupStack{}}
+		tgt := guiTarget{
+			osName:        "linux",
+			host:          HostLinux,
+			isRemoteLinux: true,
+			remoteTask:    doneTask,
+			remotePlan:    linuxGUIPlan{useRemote: true, addLocalArm64: false, groups: []string{"x11"}, localFallbackCmd: []string{"scripts/linux/container-test.sh", "x11"}},
+		}
+		rc := rFB.runRemoteGUITargetWithHooks(fbCtx, "gui", tgt, &o, nil, func(context.Context) error {
+			return context.Canceled
+		})
+		if rc != 1 || !strings.Contains(o.log.String(), "local linux fallback wait aborted") {
+			t.Fatalf("beforeFallback cancel = (rc=%d, log=%q), want rc=1 with abort diagnostic", rc, o.log.String())
+		}
+	})
+}
+
+func gitRev(t *testing.T, dir, ref string) string {
+	t.Helper()
+	var buf bytes.Buffer
+	r := &Runner{}
+	s, err := r.gitOutput(dir, "rev-parse", ref)
+	if err != nil {
+		t.Fatalf("git rev-parse %s: %v (%s)", ref, err, buf.String())
+	}
+	return s
+}
+
+func execGitCmd(dir string, args ...string) error {
+	r := &Runner{}
+	return r.gitRun(dir, args...)
 }
 
 func TestDAGStageTopologyAndPriority(t *testing.T) {
@@ -274,9 +445,6 @@ func TestDAGStageTopologyAndPriority(t *testing.T) {
 	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
 	env.commitFile("ui/m_test.go", "//go:build ambi_metrics\npackage ui\nimport \"testing\"\nfunc TestM(t *testing.T){}\n")
 	env.commitFile("internal/gpu/m_test.go", "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n")
-	if err := os.WriteFile(env.behavior, []byte("hold_until_stopped"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	r, out := env.newRunner(
 		"AMBI_TEST_STEPS=metrics notify layoutcheck fuzz gui",
 		"AMBI_TEST_MAX_PARALLEL=4",
@@ -293,6 +461,7 @@ func TestDAGStageTopologyAndPriority(t *testing.T) {
 		maxActive       int
 		threeReady      = make(chan struct{})
 		threeOnce       sync.Once
+		darwinStarted   atomic.Bool
 		darwinSawActive []string
 		activeSet       = map[string]bool{}
 	)
@@ -308,6 +477,7 @@ func TestDAGStageTopologyAndPriority(t *testing.T) {
 		}
 		events = append(events, "+"+name)
 		if name == "darwin" {
+			darwinStarted.Store(true)
 			for k := range activeSet {
 				if k != "darwin" {
 					darwinSawActive = append(darwinSawActive, k)
@@ -338,25 +508,28 @@ func TestDAGStageTopologyAndPriority(t *testing.T) {
 			leave("metrics")
 		case slices.Contains(argv, "./internal/layout"):
 			enter("layoutcheck")
-			select {
-			case <-threeReady:
-			case <-time.After(3 * time.Second):
+			<-threeReady
+			if darwinStarted.Load() {
+				t.Error("darwin started while layoutcheck held gate")
 			}
 			leave("layoutcheck")
 		case slices.Contains(argv, "./ui") && slices.Contains(argv, "-v"):
 			enter("fuzz")
-			select {
-			case <-threeReady:
-			case <-time.After(3 * time.Second):
+			<-threeReady
+			if darwinStarted.Load() {
+				t.Error("darwin started while fuzz held gate")
 			}
 			leave("fuzz")
 		case filepath.Base(argv[0]) == "vm-test.sh":
 			enter("windows")
-			select {
-			case <-threeReady:
-			case <-time.After(3 * time.Second):
+			<-threeReady
+			if darwinStarted.Load() {
+				t.Error("darwin started while windows VM held gate")
 			}
 			leave("windows")
+		case filepath.Base(argv[0]) == "container-test.sh":
+			enter("linux-local")
+			leave("linux-local")
 		case argv[0] == "echo" && len(argv) > 1 && argv[1] == "darwin":
 			enter("darwin")
 			leave("darwin")
@@ -365,10 +538,6 @@ func TestDAGStageTopologyAndPriority(t *testing.T) {
 		return 0
 	}
 
-	// Let remote finish cleanly rather than holding forever.
-	if err := os.WriteFile(env.behavior, []byte("pass"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	if rc := r.RunTier("stage"); rc != 0 {
 		t.Fatalf("stage topology rc=%d, want 0\n%s", rc, out.String())
 	}
@@ -390,31 +559,69 @@ func TestDAGStageTopologyAndPriority(t *testing.T) {
 }
 
 func TestDAGDuplicateStepsAndMultiGUISerialized(t *testing.T) {
-	r, out, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=fuzz fuzz gui-if-touched gui", "AMBI_TEST_MAX_PARALLEL=4")
-	r.ProbeHost = func(h Host) (bool, string) { return h == HostLocal, "" }
+	// Under 32 GiB, ResLocalLinuxVM and ResLocalWindowsVM can coexist, so rule 4
+	// alone must serialize gui-if-touched (linux VM) before gui (windows VM).
+	r, out, repo, _ := newDAGTestRunner(
+		t,
+		"AMBI_TEST_STEPS=fuzz fuzz gui-if-touched gui",
+		"AMBI_TEST_MAX_PARALLEL=4",
+		"AMBI_TEST_BASE=base",
+		"AMBI_TEST_GUI_DARWIN=",
+		"AMBI_TEST_GUI_LINUX=scripts/linux/container-test.sh all",
+		"AMBI_TEST_GUI_WINDOWS=scripts/windows/vm-test.sh ./e2e",
+	)
+	if err := execGitCmd(repo, "branch", "base"); err != nil {
+		t.Fatal(err)
+	}
+	linuxFile := filepath.Join(repo, "internal", "platform", "x11", "win_linux.go")
+	if err := os.MkdirAll(filepath.Dir(linuxFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(linuxFile, []byte("package x11\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := execGitCmd(repo, "add", "."); err != nil {
+		t.Fatal(err)
+	}
+	if err := execGitCmd(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "touch linux"); err != nil {
+		t.Fatal(err)
+	}
+	r.hostMemBytes = func() uint64 { return 32 << 30 }
+	r.ProbeHost = func(Host) (bool, string) { return true, "" }
 
-	var fuzzActive, maxFuzz atomic.Int32
-	var guiActive, maxGUI atomic.Int32
+	var fuzzActive, maxFuzz, linuxCount atomic.Int32
+	var firstLinuxDone, windowsRan, windowsSawOverlap atomic.Bool
+	var linuxActive atomic.Bool
 	r.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
 		switch {
 		case slices.Contains(argv, "./ui") && slices.Contains(argv, "-v"):
 			cur := fuzzActive.Add(1)
 			updateAtomicMax(&maxFuzz, cur)
-			time.Sleep(30 * time.Millisecond)
 			fuzzActive.Add(-1)
-		case argv[0] == "echo":
-			cur := guiActive.Add(1)
-			updateAtomicMax(&maxGUI, cur)
-			time.Sleep(30 * time.Millisecond)
-			guiActive.Add(-1)
+		case filepath.Base(argv[0]) == "container-test.sh":
+			linuxActive.Store(true)
+			n := linuxCount.Add(1)
+			linuxActive.Store(false)
+			if n == 1 {
+				firstLinuxDone.Store(true)
+			}
+		case filepath.Base(argv[0]) == "vm-test.sh":
+			windowsRan.Store(true)
+			if linuxActive.Load() || !firstLinuxDone.Load() {
+				windowsSawOverlap.Store(true)
+			}
 		}
 		return 0
 	}
-	if rc := r.RunTier("stage"); rc != 2 { // linux/windows skipped
+	if rc := r.RunTier("stage"); rc != 2 { // darwin manual
 		t.Fatalf("rc=%d, want 2\n%s", rc, out.String())
 	}
-	if maxFuzz.Load() != 1 || maxGUI.Load() != 1 {
-		t.Fatalf("expected duplicate fuzz and gui* serialized: maxFuzz=%d maxGUI=%d", maxFuzz.Load(), maxGUI.Load())
+	if maxFuzz.Load() != 1 {
+		t.Fatalf("expected duplicate fuzz serialized: maxFuzz=%d", maxFuzz.Load())
+	}
+	if !windowsRan.Load() || linuxCount.Load() != 2 || windowsSawOverlap.Load() {
+		t.Fatalf("rule 4 multi-gui serialization failed: linuxCount=%d windowsRan=%v overlap=%v",
+			linuxCount.Load(), windowsRan.Load(), windowsSawOverlap.Load())
 	}
 }
 
@@ -597,7 +804,7 @@ func TestDAGGUIGateEarlyExitsStopRemoteAndReport(t *testing.T) {
 		wantLog         string
 	}{
 		{"invalid_lock_wait", "not-a-dur", false, "AMBI_TEST_LOCK_WAIT"},
-		{"expired_deadline", "10m", true, ""},
+		{"expired_deadline", "10m", true, "deadline expired"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newFakeRemoteEnv(t)
@@ -628,7 +835,6 @@ func TestDAGGUIGateEarlyExitsStopRemoteAndReport(t *testing.T) {
 				defer cancelSched()
 			}
 			st := &guiRunState{
-				stepIdx:  0,
 				stepName: "gui-if-touched",
 				remote:   task,
 			}
@@ -793,17 +999,22 @@ func TestDAGBufferedReplayNoInterleaveAndCancel(t *testing.T) {
 	}
 	layoutPayload := payload("LAYOUT")
 	fuzzPayload := payload("FUZZ")
-	started := make(chan struct{}, 2)
+	bothEntered := make(chan struct{})
+	var enteredCount atomic.Int32
 	r.ExecStep = func(_ string, _ []string, w io.Writer, argv []string) int {
-		if slices.Contains(argv, "./internal/layout") {
-			started <- struct{}{}
-			_, _ = io.WriteString(w, layoutPayload)
+		isLayout := slices.Contains(argv, "./internal/layout")
+		isFuzz := slices.Contains(argv, "./ui") && slices.Contains(argv, "-v")
+		if !isLayout && !isFuzz {
 			return 0
 		}
-		if slices.Contains(argv, "./ui") && slices.Contains(argv, "-v") {
-			started <- struct{}{}
+		if enteredCount.Add(1) == 2 {
+			close(bothEntered)
+		}
+		<-bothEntered
+		if isLayout {
+			_, _ = io.WriteString(w, layoutPayload)
+		} else {
 			_, _ = io.WriteString(w, fuzzPayload)
-			return 0
 		}
 		return 0
 	}
@@ -878,6 +1089,53 @@ func TestDAGDailySparseNotRunAndBenchFailure(t *testing.T) {
 	}
 	if strings.Contains(outCancel.String(), "SHOULD_NOT_REPLAY") {
 		t.Fatalf("aborted buffered step must not replay to stdout:\n%s", outCancel.String())
+	}
+
+	// 1b. Concurrent success (rc=0) with schedCtx cancelled is NOT masked as canceledByAbort,
+	// and real step timeout takes precedence over concurrent schedCtx cancellation.
+	rKeepOK, outKeepOK, _, _ := newDAGTestRunner(t)
+	sCtxOK, cancelOK := context.WithCancel(context.Background())
+	rKeepOK.ExecStep = func(_ string, _ []string, _ io.Writer, _ []string) int {
+		cancelOK()
+		return 0
+	}
+	scOK := &stepContext{ctx: sCtxOK, session: "ok-snap", tier: TierDaily, workDir: rKeepOK.RepoDir, logDir: t.TempDir(), cleanups: &cleanupStack{}}
+	if rcOK, _, abOK := rKeepOK.runStepWithLogMode(context.Background(), sCtxOK, time.Minute, "fuzz-explore", scOK, scOK.logDir, scOK.cleanups, outputBuffered, &lockedWriter{w: outKeepOK}); rcOK != 0 || abOK {
+		t.Fatalf("rc=0 concurrent abort = (rc=%d, aborted=%v), want (0, false)", rcOK, abOK)
+	}
+	sCtxTO, cancelTO := context.WithCancel(context.Background())
+	rKeepOK.ExecStep = func(_ string, _ []string, _ io.Writer, _ []string) int {
+		// Step times out first, then a concurrent sibling triggers schedCtx cancel.
+		time.Sleep(60 * time.Millisecond)
+		cancelTO()
+		return 1
+	}
+	scTO := &stepContext{ctx: sCtxTO, session: "to-snap", tier: TierDaily, workDir: rKeepOK.RepoDir, logDir: t.TempDir(), cleanups: &cleanupStack{}}
+	if rcTO, noteTO, abTO := rKeepOK.runStepWithLogMode(context.Background(), sCtxTO, 20*time.Millisecond, "fuzz-explore", scTO, scTO.logDir, scTO.cleanups, outputBuffered, &lockedWriter{w: outKeepOK}); rcTO != 1 || abTO || !strings.Contains(noteTO, "timed out") {
+		t.Fatalf("timeout+abort = (rc=%d, note=%q, aborted=%v), want (1, timed out, false)", rcTO, noteTO, abTO)
+	}
+
+	// 1c. guiJoin never retroactively marks a finished GUI step as canceledByAbort.
+	schedCancelCtx, cancelSchedJoin := context.WithCancel(context.Background())
+	cancelSchedJoin()
+	stJoin := &guiRunState{stepName: "gui", gateRC: 0, startTime: time.Now()}
+	for i := range stJoin.targetSlots {
+		stJoin.targetSlots[i].nodeID = -1
+	}
+	var joinBuf bytes.Buffer
+	joinSched := &dagScheduler{
+		runner:       rKeepOK,
+		env:          stepRunEnv{logDir: t.TempDir(), cleanups: &cleanupStack{}},
+		rootCtx:      context.Background(),
+		schedCtx:     schedCancelCtx,
+		lockedStdout: &lockedWriter{w: &joinBuf},
+		graph: &dagGraph{
+			nodes:     []dagNode{{id: 0, kind: nodeGUIJoin, stepIdx: 0, stepName: "gui", isTopLevel: true}},
+			guiStates: map[int]*guiRunState{0: stJoin},
+		},
+	}
+	if jd := joinSched.execGUIJoinNode(&joinSched.graph.nodes[0]); jd.canceledByAbort {
+		t.Fatal("execGUIJoinNode must not set canceledByAbort=true")
 	}
 
 	// 2. Concurrent sibling that finished normally (code=0) before layoutcheck failed
@@ -1003,6 +1261,10 @@ func TestDAGRunDoneBlocksWorktreeTeardownOnSignal(t *testing.T) {
 	}()
 
 	<-workerStarted
+	drainEntered := make(chan struct{})
+	cleanups.push(func() {
+		close(drainEntered)
+	})
 	drainDone := make(chan struct{})
 	go func() {
 		cleanups.beginDrain()
@@ -1010,7 +1272,12 @@ func TestDAGRunDoneBlocksWorktreeTeardownOnSignal(t *testing.T) {
 		cleanups.runAll()
 		close(drainDone)
 	}()
-	time.Sleep(40 * time.Millisecond)
+	<-drainEntered
+	select {
+	case <-drainDone:
+		t.Fatal("worktree teardown ran before worker exited")
+	default:
+	}
 	close(releaseWorker)
 	<-drainDone
 	<-dagDone
@@ -1039,6 +1306,25 @@ func TestConfigMaxParallelAndDailyPlan(t *testing.T) {
 		}
 	}
 
+	// LoadConfig end-to-end: reject invalid AMBI_TEST_MAX_PARALLEL and fall back
+	// whitespace-only env value to local config (normalized without spaces).
+	cfgDir := t.TempDir()
+	confPath := filepath.Join(cfgDir, "test.conf")
+	if err := os.WriteFile(confPath, []byte("AMBI_TEST_MAX_PARALLEL= 3 \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseCfgEnv := []string{
+		"HOME=" + cfgDir,
+		"AMBI_TEST_LOCAL_CONFIG=" + confPath,
+		"AMBI_TEST_STATE_DIR=" + cfgDir,
+	}
+	if cfg, err := LoadConfig(DefaultManifest(), append(slices.Clone(baseCfgEnv), "AMBI_TEST_MAX_PARALLEL=   ")); err != nil || cfg.Get("AMBI_TEST_MAX_PARALLEL") != "3" {
+		t.Fatalf("whitespace env max parallel = (%q, %v), want (\"3\", nil)", cfg.Get("AMBI_TEST_MAX_PARALLEL"), err)
+	}
+	if _, err := LoadConfig(DefaultManifest(), append(slices.Clone(baseCfgEnv), "AMBI_TEST_MAX_PARALLEL=0")); err == nil {
+		t.Fatal("expected LoadConfig to reject AMBI_TEST_MAX_PARALLEL=0")
+	}
+
 	// dailyPlan ignores AMBI_TEST_MAX_PARALLEL.
 	r1, _, _, _ := newDAGTestRunner(t, "AMBI_TEST_MAX_PARALLEL=1")
 	r2, _, _, _ := newDAGTestRunner(t, "AMBI_TEST_MAX_PARALLEL=4")
@@ -1046,17 +1332,23 @@ func TestConfigMaxParallelAndDailyPlan(t *testing.T) {
 		t.Fatalf("dailyPlan changed with AMBI_TEST_MAX_PARALLEL: %+v vs %+v", r1.dailyPlan(), r2.dailyPlan())
 	}
 
-	// AMBI_TEST_MAX_PARALLEL=1 disables remote prestart and runs strictly sequentially.
+	// AMBI_TEST_MAX_PARALLEL=1 disables remote prestart (zero SSH calls during notify).
 	if runtime.GOOS != "windows" && runtime.GOOS != "js" {
 		env := newFakeRemoteEnv(t)
 		env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+		sshCalls := filepath.Join(t.TempDir(), "ssh-calls.log")
 		rSerial, outSerial := env.newRunner("AMBI_TEST_STEPS=notify gui-if-touched", "AMBI_TEST_MAX_PARALLEL=1")
 		rSerial.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
+		wrap := filepath.Join(t.TempDir(), "ssh-count.sh")
+		script := fmt.Sprintf("#!/usr/bin/env bash\necho call >> %s\nexec %s \"$@\"\n", shellQuote(sshCalls), shellQuote(rSerial.remoteHooks.sshBin))
+		if err := os.WriteFile(wrap, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rSerial.remoteHooks.sshBin = wrap
 		rSerial.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
 			if filepath.Base(argv[0]) == "verify-notify.sh" {
-				time.Sleep(80 * time.Millisecond)
-				if data, err := os.ReadFile(env.startedLog); err == nil && strings.Contains(string(data), "-linux-gui-amd64.service") {
-					t.Error("AMBI_TEST_MAX_PARALLEL=1 must disable remote prestart")
+				if data, err := os.ReadFile(sshCalls); err == nil && len(bytes.TrimSpace(data)) > 0 {
+					t.Errorf("AMBI_TEST_MAX_PARALLEL=1 invoked SSH during notify: %s", data)
 				}
 			}
 			return 0
@@ -1161,5 +1453,118 @@ func TestConfigGPUTestTimeoutAndRemoteForwarding(t *testing.T) {
 		if !strings.Contains(string(data), `AMBI_GPU_TEST_TIMEOUT='\''10m0s'\''`) {
 			t.Fatalf("startRemoteUnit did not forward AMBI_GPU_TEST_TIMEOUT='10m0s'; captured len=%d", len(data))
 		}
+	}
+}
+
+func TestDAGSignalHoldsSharedLockUntilRemoteStops(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+		t.Skip("requires unix mock ssh and flock")
+	}
+	env := newFakeRemoteEnv(t)
+	env.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
+	if err := os.WriteFile(env.behavior, []byte("hold_until_stopped"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(env.stateDir, "sig.lock")
+	r, _ := env.newRunner("AMBI_TEST_STEPS=gui-if-touched", "AMBI_TEST_LOCK_FILE="+lockPath, "AMBI_TEST_LOCK_WAIT=0")
+	r.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
+
+	stopEntered := filepath.Join(t.TempDir(), "stop.entered")
+	allowStop := filepath.Join(t.TempDir(), "stop.allow")
+	origSSH := r.remoteHooks.sshBin
+	wrap := filepath.Join(t.TempDir(), "ssh-block-stop.sh")
+	script := fmt.Sprintf(`#!/usr/bin/env bash
+if [[ "$*" == *"bash -s"* ]]; then
+  body=$(cat)
+  if [[ "$body" == *"systemctl"* && "$body" == *" stop "* ]]; then
+    : > %s
+    while [ ! -f %s ]; do sleep 0.02; done
+  fi
+  printf '%%s' "$body" | %s "$@"
+  exit $?
+fi
+exec %s "$@"
+`, shellQuote(stopEntered), shellQuote(allowStop), shellQuote(origSSH), shellQuote(origSSH))
+	if err := os.WriteFile(wrap, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.remoteHooks.sshBin = wrap
+
+	var cleanups cleanupStack
+	rootCtx, cancelRoot := context.WithCancel(context.Background())
+	runEnv := stepRunEnv{
+		tier:     TierStage,
+		workDir:  env.repo,
+		logDir:   t.TempDir(),
+		hasBase:  true,
+		changed:  []string{"internal/platform/x11/win_linux.go"},
+		cleanups: &cleanups,
+		hostMem:  32 << 30,
+	}
+	sched, err := r.newDAGScheduler(rootCtx, time.Minute, []string{"gui-if-touched"}, runEnv, true, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dagDone := make(chan struct{})
+	go func() {
+		defer close(dagDone)
+		sched.run()
+	}()
+	if !waitForStartedUnit(t, env.startedLog, 15*time.Second) {
+		cancelRoot()
+		<-dagDone
+		t.Fatal("remote unit did not launch")
+	}
+
+	drainDone := make(chan struct{})
+	go func() {
+		cleanups.beginDrain()
+		cancelRoot()
+		cleanups.runAll()
+		close(drainDone)
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	entered := false
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(stopEntered); err == nil {
+			entered = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !entered {
+		_ = os.WriteFile(allowStop, []byte("1"), 0o644)
+		<-drainDone
+		<-dagDone
+		t.Fatal("remote stop never entered during signal drain")
+	}
+
+	// LOCK_EX must remain blocked while remote stopAndWait is still running.
+	if ex, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "probe"}, 0, io.Discard); err == nil {
+		ex.Release()
+		_ = os.WriteFile(allowStop, []byte("1"), 0o644)
+		<-drainDone
+		<-dagDone
+		t.Fatal("LOCK_SH was released before remote stopAndWait completed")
+	}
+
+	_ = os.WriteFile(allowStop, []byte("1"), 0o644)
+	<-drainDone
+	<-dagDone
+
+	// Once drain finishes, LOCK_EX must succeed immediately.
+	ex, err := AcquireLock(lockPath, true, LockMeta{PID: os.Getpid(), Step: "after"}, 0, io.Discard)
+	if err != nil {
+		t.Fatalf("LOCK_EX after signal drain failed: %v", err)
+	}
+	ex.Release()
+}
+
+func TestDAGManualOSesSorted(t *testing.T) {
+	got := sortManualOSes([]string{"windows", "linux-arm64", "custom", "darwin", "linux"})
+	want := []string{"darwin", "linux", "linux-arm64", "windows", "custom"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("sortManualOSes = %v, want %v", got, want)
 	}
 }

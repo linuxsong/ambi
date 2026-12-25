@@ -575,9 +575,6 @@ type stepContext struct {
 	// shared holds cross-step atomic state when running under the DAG scheduler;
 	// nil preserves direct single-step calls using raceTriggered.
 	shared *runSharedState
-	// stdout routes concurrent step diagnostics through the scheduler's lock;
-	// nil falls back to r.Stdout.
-	stdout io.Writer
 }
 
 func (c *stepContext) setRaceTriggered() {
@@ -1427,7 +1424,7 @@ func guiTargetHostForOS(localOS, osName string, cmdFields []string) (Host, bool)
 	}
 }
 
-func (r *Runner) acquireGUISharedLock(stepCtx context.Context, cleanups *cleanupStack, out io.Writer) (release func(), ok bool) {
+func (r *Runner) acquireGUISharedLockRaw(stepCtx context.Context, out io.Writer) (release func(), ok bool) {
 	lockWait, waitErr := resolveRunnerLockWait(r.Config)
 	if waitErr != nil {
 		fmt.Fprintf(out, "gui: %v\n", waitErr)
@@ -1437,6 +1434,7 @@ func (r *Runner) acquireGUISharedLock(stepCtx context.Context, cleanups *cleanup
 		if dl, hasDL := stepCtx.Deadline(); hasDL {
 			rem := time.Until(dl)
 			if rem <= 0 {
+				fmt.Fprintln(out, "gui: step deadline expired before acquiring shared lock")
 				return nil, false
 			}
 			lockWait = min(lockWait, rem)
@@ -1448,11 +1446,18 @@ func (r *Runner) acquireGUISharedLock(stepCtx context.Context, cleanups *cleanup
 		fmt.Fprintf(out, "gui: %v\n", lockErr)
 		return nil, false
 	}
-	runOrYieldLock := cleanups.pushScoped(
-		func() { _ = lock.release() },
-		func() { _ = lock.release() },
-	)
-	return runOrYieldLock, true
+	var once sync.Once
+	return func() {
+		once.Do(func() { _ = lock.release() })
+	}, true
+}
+
+func (r *Runner) acquireGUISharedLock(stepCtx context.Context, cleanups *cleanupStack, out io.Writer) (release func(), ok bool) {
+	rawRelease, ok := r.acquireGUISharedLockRaw(stepCtx, out)
+	if !ok {
+		return nil, false
+	}
+	return cleanups.pushScoped(rawRelease, rawRelease), true
 }
 
 func (r *Runner) prepareRemoteTaskForTarget(ctx *stepContext, _ string, target *guiTarget, rem *remoteTask) (task *remoteTask, replaced *remoteTask, replacedOut remoteOutcome, err error) {
@@ -1608,7 +1613,7 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 	}
 
 	if len(manualOSes) > 0 {
-		fmt.Fprintf(out, "gui: also run the real-window tests on: %s\n", strings.Join(manualOSes, " "))
+		fmt.Fprintf(out, "gui: also run the real-window tests on: %s\n", strings.Join(sortManualOSes(manualOSes), " "))
 		if overall != 1 {
 			overall = 2
 		}
@@ -2074,8 +2079,8 @@ func (r *Runner) runStepWithLogMode(
 	ctx.notes = nil
 	rc := r.runStep(name, ctx, out)
 	// Snapshot timeout and abort flags before cancel() marks stepCtx done.
-	timedOut := schedCtx.Err() == nil && errors.Is(stepCtx.Err(), context.DeadlineExceeded)
-	canceledByAbort := schedCtx.Err() != nil && root.Err() == nil
+	timedOut := root.Err() == nil && errors.Is(stepCtx.Err(), context.DeadlineExceeded)
+	canceledByAbort := !timedOut && schedCtx.Err() != nil && root.Err() == nil && rc != 0
 	cancel()
 	ctx.ctx = schedCtx
 

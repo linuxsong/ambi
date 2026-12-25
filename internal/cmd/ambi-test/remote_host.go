@@ -681,63 +681,6 @@ type remoteTask struct {
 	unregCleanup func()
 }
 
-func (r *Runner) maybeStartRemoteLinuxPrestart(rootCtx context.Context, stepTimeout time.Duration, steps []string, ctx *stepContext) {
-	remoteCfg := resolveRemoteLinuxConfig(r.Config)
-	if remoteCfg.Host == "" {
-		return
-	}
-	guiStep := ""
-	for _, s := range steps {
-		if s == "gui" || s == "gui-if-touched" {
-			guiStep = s
-			break
-		}
-	}
-	if guiStep == "" {
-		return
-	}
-
-	var narrow bool
-	var guiPlan GUIPlan
-	if guiStep == "gui-if-touched" {
-		var err error
-		guiPlan, err = EvalGUI(
-			ctx.hasBase,
-			ctx.changed,
-			r.localOS(),
-			r.Config.Fields("AMBI_TEST_GUI_PATHS"),
-			map[string][]string{
-				"darwin":  r.Config.Fields("AMBI_TEST_GUI_PATHS_DARWIN"),
-				"linux":   r.Config.Fields("AMBI_TEST_GUI_PATHS_LINUX"),
-				"windows": r.Config.Fields("AMBI_TEST_GUI_PATHS_WINDOWS"),
-			},
-		)
-		if err != nil {
-			return
-		}
-		if !guiPlan.RunLocal && len(guiPlan.ManualOSes) == 0 {
-			return
-		}
-		needLinux := (guiPlan.RunLocal && r.localOS() == "linux") || slices.Contains(guiPlan.ManualOSes, "linux")
-		if !needLinux {
-			return
-		}
-		narrow = true
-	}
-
-	plan := r.resolveLinuxGUIPlan(ctx.workDir, ctx.hasBase, ctx.changed, narrow, guiPlan)
-	if !plan.enabled || !plan.useRemote {
-		return
-	}
-
-	task, err := r.newRemoteTask(newSessionID(), ctx.workDir, r.RepoDir, r.Config.Get("AMBI_TEST_REV"), ctx.logDir, stepTimeout, plan.groups, true)
-	if err != nil {
-		return
-	}
-	task.start(rootCtx, ctx.cleanups)
-	ctx.remote = task
-}
-
 func (r *Runner) newRemoteTask(session, workDir, repoDir, revSpec, logDir string, stepTimeout time.Duration, groups []string, needsPrepLock bool) (*remoteTask, error) {
 	cfg := resolveRemoteLinuxConfig(r.Config)
 	hooks := r.remoteHooksOrDefault()

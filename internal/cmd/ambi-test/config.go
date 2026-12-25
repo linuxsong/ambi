@@ -203,11 +203,22 @@ func LoadConfig(manifest Manifest, rawEnv []string) (*Config, error) {
 	}
 
 	resolve := func(key, def string) string {
-		if v, ok := envMap[key]; ok && (v != "" || emptyAllowedKeys[key]) {
-			return v
+		trim := key == "AMBI_TEST_MAX_PARALLEL"
+		if v, ok := envMap[key]; ok {
+			if trim {
+				v = strings.TrimSpace(v)
+			}
+			if v != "" || emptyAllowedKeys[key] {
+				return v
+			}
 		}
-		if v, ok := localVals[key]; ok && (v != "" || emptyAllowedKeys[key]) {
-			return v
+		if v, ok := localVals[key]; ok {
+			if trim {
+				v = strings.TrimSpace(v)
+			}
+			if v != "" || emptyAllowedKeys[key] {
+				return v
+			}
 		}
 		return def
 	}

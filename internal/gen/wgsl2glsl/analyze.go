@@ -511,11 +511,14 @@ func parseVertexParams(cm *checkedModule, vsFn *funcDecl, ps pipelineSpec) (*sym
 	psyms := cm.res.paramSyms[vsFn]
 	for i, p := range vsFn.params {
 		sym := psyms[i]
-		isVI, loc, hasLoc, err := parseVertexParamAttrs(p)
+		isVI, loc, hasLoc, err := parseVertexParamAttrs(cm, p)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
 		if isVI {
+			if viSym != nil {
+				return nil, nil, nil, nil, newWGSLError(p.pos, "duplicate @builtin(vertex_index) parameter %q", p.name)
+			}
 			if sym.typ.kind != tyU32 {
 				return nil, nil, nil, nil, newWGSLError(p.pos, "@builtin(vertex_index) param %q must be u32, got %s", p.name, sym.typ)
 			}
@@ -551,16 +554,22 @@ func parseVertexParams(cm *checkedModule, vsFn *funcDecl, ps pipelineSpec) (*sym
 	return viSym, params, paramSyms, locs, nil
 }
 
-func parseVertexParamAttrs(p funcParam) (isVI bool, loc int, hasLoc bool, err error) {
+func parseVertexParamAttrs(cm *checkedModule, p funcParam) (isVI bool, loc int, hasLoc bool, err error) {
 	for _, a := range p.attrs {
 		switch a.name {
 		case "builtin":
+			if isVI {
+				return false, 0, false, newWGSLError(a.pos, "duplicate @builtin attribute on vertex param %q", p.name)
+			}
 			if len(a.args) != 1 || identName(a.args[0]) != "vertex_index" {
 				return false, 0, false, newWGSLError(a.pos, "unsupported vertex @builtin attribute")
 			}
 			isVI = true
 		case "location":
-			v, ok := evalAttrNonNegInt(a)
+			if hasLoc {
+				return false, 0, false, newWGSLError(a.pos, "duplicate @location attribute on vertex param %q", p.name)
+			}
+			v, ok := evalAttrNonNegInt(cm, a)
 			if !ok {
 				return false, 0, false, newWGSLError(a.pos, "invalid @location attribute")
 			}
@@ -568,6 +577,9 @@ func parseVertexParamAttrs(p funcParam) (isVI bool, loc int, hasLoc bool, err er
 		default:
 			return false, 0, false, newWGSLError(a.pos, "unsupported vertex param attribute @%s", a.name)
 		}
+	}
+	if isVI && hasLoc {
+		return false, 0, false, newWGSLError(p.pos, "vertex param %q cannot combine @builtin and @location", p.name)
 	}
 	return isVI, loc, hasLoc, nil
 }
@@ -597,7 +609,7 @@ func extractVaryings(cm *checkedModule, vsFn, fsFn *funcDecl) ([]ioFieldAttr, er
 			case "builtin":
 				info.isPos = true
 			case "location":
-				v, ok := evalAttrNonNegInt(a)
+				v, ok := evalAttrNonNegInt(cm, a)
 				if !ok {
 					return nil, newWGSLError(a.pos, "invalid @location attribute on %s", f.name)
 				}
@@ -631,7 +643,7 @@ func validateFragmentReturn(cm *checkedModule, fsFn *funcDecl) error {
 		if a.name != "location" {
 			return newWGSLError(a.pos, "unsupported fragment return attribute @%s", a.name)
 		}
-		loc, ok := evalAttrNonNegInt(a)
+		loc, ok := evalAttrNonNegInt(cm, a)
 		if !ok || loc != 0 {
 			return newWGSLError(a.pos, "fragment entry %q must declare @location(0)", fsFn.name)
 		}
@@ -649,7 +661,7 @@ func checkFragmentInputs(cm *checkedModule, fsFn *funcDecl) (bool, map[string]bo
 	posField := ""
 	for _, f := range fsStruct.fields {
 		for _, a := range f.attrs {
-			if a.name == "builtin" && identName(a.args[0]) == "position" {
+			if a.name == "builtin" && len(a.args) == 1 && identName(a.args[0]) == "position" {
 				posField = f.name
 			}
 		}
@@ -779,8 +791,8 @@ func (rc *reachCollector) visitType(t *wgslType) {
 		return
 	}
 	rc.structSeen[t.structDecl] = true
-	for _, ft := range rc.cm.fieldTypes[t.structDecl] {
-		rc.visitType(ft)
+	for _, f := range t.structDecl.fields {
+		rc.visitType(rc.cm.fieldTypes[t.structDecl][f.name])
 	}
 	rc.r.structs = append(rc.r.structs, t.structDecl)
 }
@@ -887,17 +899,30 @@ func collectBlockVarTypes(cm *checkedModule, blk *blockStmt) []*wgslType {
 }
 
 func validatePipelineResources(ps pipelineSpec, vsReach, fsReach *stageReach) error {
-	allowed := make(map[[2]int]bool)
+	allowed := make(map[[2]int]uint8)
 	for gIdx, g := range ps.layout.groups {
 		for _, e := range g.entries {
-			allowed[[2]int{gIdx, e.binding}] = true
+			allowed[[2]int{gIdx, e.binding}] = e.visMask
 		}
 	}
-	for _, reach := range []*stageReach{vsReach, fsReach} {
-		for g := range reach.globals {
-			if !allowed[[2]int{g.group, g.binding}] {
+	stages := []struct {
+		name  string
+		flag  uint8
+		reach *stageReach
+	}{
+		{name: "vertex", flag: visVertex, reach: vsReach},
+		{name: "fragment", flag: visFragment, reach: fsReach},
+	}
+	for _, st := range stages {
+		for g := range st.reach.globals {
+			mask, ok := allowed[[2]int{g.group, g.binding}]
+			if !ok {
 				return newWGSLError(g.pos, "pipeline %s:%s uses %s (@group(%d) @binding(%d)) absent from layout %s",
 					ps.vertexEntry, ps.fragmentEntry, g.name, g.group, g.binding, ps.layout.label)
+			}
+			if mask&st.flag == 0 {
+				return newWGSLError(g.pos, "pipeline %s:%s uses %s (@group(%d) @binding(%d)) without %s visibility in layout %s",
+					ps.vertexEntry, ps.fragmentEntry, g.name, g.group, g.binding, st.name, ps.layout.label)
 			}
 		}
 	}
@@ -973,16 +998,11 @@ func identName(e expr) string {
 	return ""
 }
 
-func evalAttrNonNegInt(a attr) (int, bool) {
+func evalAttrNonNegInt(cm *checkedModule, a attr) (int, bool) {
 	if len(a.args) != 1 {
 		return 0, false
 	}
-	ne, ok := a.args[0].(*numberExpr)
-	if !ok || (ne.kind != numAbstractInt && ne.kind != numI32 && ne.kind != numU32) {
-		return 0, false
-	}
-	s := trimSingleSuffix(trimSingleSuffix(ne.raw, 'u', 'U'), 'i', 'I')
-	v, err := parseUintExplicitBase(s, ne.isHex, 31)
+	v, err := evalConstNonNegInt(cm, a.args[0])
 	if err != nil {
 		return 0, false
 	}

@@ -99,8 +99,13 @@ func (em *emitter) writeUniforms(reach *stageReach, needFBFlip bool) {
 }
 
 func (em *emitter) writeUniformBlock(g *globalVarDecl, sd *structDecl) {
+	blockName := em.cm.res.uniformBlockNames[g]
+	if blockName == "" {
+		em.err = newWGSLError(g.pos, "missing uniform block name for %q", g.name)
+		return
+	}
 	em.buf.WriteString("layout(std140) uniform ")
-	em.buf.WriteString(em.cm.res.uniformBlockNames[g])
+	em.buf.WriteString(blockName)
 	em.buf.WriteString(" {\n")
 	for _, f := range sd.fields {
 		ft := em.cm.fieldTypes[sd][f.name]
@@ -224,7 +229,12 @@ func (em *emitter) writeVertexMain(sa *stageAnalysis) {
 		if sym == sa.vsVertexIndex {
 			em.buf.WriteString("uint(gl_VertexID)")
 		} else {
-			em.buf.WriteString(sa.attrGLSL[locByParam[sym]])
+			loc, ok := locByParam[sym]
+			if !ok {
+				em.err = newWGSLError(sa.vsEntry.pos, "missing @location mapping for vertex parameter %q", sym.name)
+				return
+			}
+			em.buf.WriteString(sa.attrGLSL[loc])
 		}
 	}
 	em.buf.WriteString(");\n")
@@ -596,7 +606,7 @@ func (em *emitter) emitBitcast(ex *callExpr) string {
 	case [2]typeKind{tyU32, tyI32}:
 		return "int(" + arg + ")"
 	default:
-		return arg
+		return "(" + arg + ")"
 	}
 }
 

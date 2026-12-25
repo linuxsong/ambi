@@ -69,6 +69,8 @@ var wgslReservedDecls = map[string]bool{
 	"fn": true, "let": true, "var": true, "const": true, "struct": true,
 	"if": true, "else": true, "for": true, "return": true, "break": true,
 	"switch": true, "loop": true, "while": true, "continue": true, "discard": true,
+	"alias": true, "case": true, "const_assert": true, "continuing": true,
+	"default": true, "diagnostic": true, "enable": true, "override": true, "requires": true,
 }
 
 var forbiddenUserPrefixes = []string{
@@ -91,6 +93,9 @@ var glslReserved = map[string]bool{
 	"float": true, "int": true, "uint": true, "bool": true, "void": true, "true": true, "false": true,
 	"lowp": true, "mediump": true, "highp": true, "precision": true, "invariant": true, "discard": true, "return": true,
 	"mat2": true, "mat3": true, "mat4": true, "dmat2": true, "dmat3": true, "dmat4": true,
+	"dmat2x2": true, "dmat2x3": true, "dmat2x4": true,
+	"dmat3x2": true, "dmat3x3": true, "dmat3x4": true,
+	"dmat4x2": true, "dmat4x3": true, "dmat4x4": true,
 	"vec2": true, "vec3": true, "vec4": true, "ivec2": true, "ivec3": true, "ivec4": true,
 	"bvec2": true, "bvec3": true, "bvec4": true, "uvec2": true, "uvec3": true, "uvec4": true,
 	"mat2x2": true, "mat2x3": true, "mat2x4": true, "mat3x2": true, "mat3x3": true, "mat3x4": true, "mat4x2": true, "mat4x3": true, "mat4x4": true,
@@ -291,7 +296,10 @@ func resolveModule(mod *module) (*resolvedModule, error) {
 	if err := res.registerTopLevel(); err != nil {
 		return nil, err
 	}
-	if err := res.resolveStructCounts(); err != nil {
+	if err := res.resolveStructTypesAndAttrs(); err != nil {
+		return nil, err
+	}
+	if err := res.resolveGlobalAttrs(); err != nil {
 		return nil, err
 	}
 	if err := res.resolveConsts(); err != nil {
@@ -354,7 +362,7 @@ func (r *resolver) registerStruct(s *structDecl) error {
 	fTable := newGLSLNameTable()
 	fMap := make(map[string]string, len(s.fields))
 	for _, f := range s.fields {
-		if err := validateUserIdent(f.pos, f.name); err != nil {
+		if err := checkDeclNameAllowed(f.pos, f.name); err != nil {
 			return err
 		}
 		if _, dup := fMap[f.name]; dup {
@@ -439,11 +447,40 @@ func (r *resolver) registerFunc(fn *funcDecl) error {
 	return nil
 }
 
-func (r *resolver) resolveStructCounts() error {
+func (r *resolver) resolveStructTypesAndAttrs() error {
 	for _, s := range r.rm.mod.structs {
 		for _, f := range s.fields {
 			if err := r.resolveTypeExprCounts(f.typ); err != nil {
 				return err
+			}
+			if err := r.resolveNumericAttrs(f.attrs); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *resolver) resolveGlobalAttrs() error {
+	for _, g := range r.rm.mod.globals {
+		if err := r.resolveTypeExprCounts(g.typ); err != nil {
+			return err
+		}
+		if err := r.resolveNumericAttrs(g.attrs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *resolver) resolveNumericAttrs(attrs []attr) error {
+	for _, a := range attrs {
+		switch a.name {
+		case "location", "group", "binding", "align", "size":
+			for _, arg := range a.args {
+				if err := r.resolveExpr(arg); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -461,11 +498,26 @@ func (r *resolver) resolveConsts() error {
 
 func (r *resolver) resolveFuncs() error {
 	for _, fn := range r.rm.mod.funcs {
+		if err := r.resolveNumericAttrs(fn.attrs); err != nil {
+			return err
+		}
+		if err := r.resolveTypeExprCounts(fn.retType); err != nil {
+			return err
+		}
+		if err := r.resolveNumericAttrs(fn.retAttrs); err != nil {
+			return err
+		}
 		r.curFunc = fn
 		r.pushLocalScope()
 		psyms := make([]*symbol, len(fn.params))
 		for i := range fn.params {
 			p := &fn.params[i]
+			if err := r.resolveTypeExprCounts(p.typ); err != nil {
+				return err
+			}
+			if err := r.resolveNumericAttrs(p.attrs); err != nil {
+				return err
+			}
 			sym, err := r.declareLocal(p.pos, p.name, symParam, false)
 			if err != nil {
 				return err

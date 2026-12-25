@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -324,6 +325,17 @@ struct Out { @builtin(position) pos: vec4<f32> };
 		},
 		{
 			name: "for_body_shadows_init_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
+	for (var i = 0; i < 2; i += 1) { let i = 7; }
+	var o: Out; o.pos = r + vec4<f32>(f32(vi)); return o;
+}
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "shadows or redeclares",
+		},
+		{
+			name: "for_body_shadows_param_forbidden",
 			wgsl: `
 struct Out { @builtin(position) pos: vec4<f32> };
 @vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
@@ -882,6 +894,366 @@ struct Out { @builtin(position) pos: vec4<f32> };
 @fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
 			wantErr: "missing exponent",
 		},
+		// --- R4 targeted fail-closed validations (P0/P1/P2) ---
+		{
+			name: "location_attr_no_args_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32>, @location uv: vec2<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "invalid @location attribute",
+		},
+		{
+			name: "location_attr_empty_parens_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32>, @location() uv: vec2<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "invalid @location attribute",
+		},
+		{
+			name: "builtin_attr_no_args_forbidden",
+			wgsl: `
+struct Out { @builtin pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "unsupported varying @builtin attribute",
+		},
+		{
+			name: "duplicate_vertex_index_param_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@builtin(vertex_index) a: u32, @builtin(vertex_index) b: u32, @location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r + vec4<f32>(f32(a + b)); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "duplicate @builtin(vertex_index)",
+		},
+		{
+			name: "vertex_param_duplicate_builtin_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@builtin(vertex_index) @builtin(vertex_index) a: u32, @location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r + vec4<f32>(f32(a)); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "duplicate @builtin attribute",
+		},
+		{
+			name: "vertex_param_duplicate_location_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) @location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "duplicate @location attribute",
+		},
+		{
+			name: "vertex_param_builtin_and_location_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@builtin(vertex_index) @location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "cannot combine @builtin and @location",
+		},
+		{
+			name: "global_struct_without_uniform_forbidden",
+			wgsl: `
+struct VP { size: vec2<f32>, pad: vec2<f32> };
+@group(0) @binding(0) var vp: VP;
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r + vec4<f32>(vp.size, 0.0, 0.0); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "requires var<uniform>",
+		},
+		{
+			name: "duplicate_global_group_attr_forbidden",
+			wgsl: `
+struct VP { size: vec2<f32>, pad: vec2<f32> };
+@group(0) @group(0) @binding(0) var<uniform> vp: VP;
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "duplicate @group attribute",
+		},
+		{
+			name: "duplicate_global_binding_attr_forbidden",
+			wgsl: `
+struct VP { size: vec2<f32>, pad: vec2<f32> };
+@group(0) @binding(0) @binding(0) var<uniform> vp: VP;
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "duplicate @binding attribute",
+		},
+		{
+			name: "duplicate_global_resource_slot_forbidden",
+			wgsl: `
+struct VPA { size: vec2<f32>, pad: vec2<f32> };
+struct VPB { size: vec2<f32>, pad: vec2<f32> };
+@group(0) @binding(0) var<uniform> vpA: VPA;
+@group(0) @binding(0) var<uniform> vpB: VPB;
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "duplicate resource binding @group(0) @binding(0)",
+		},
+		{
+			name: "scalar_all_bool_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; if (all(r.x > 0.0)) { o.pos = r; } else { o.pos = r; } return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "all expects bool vector",
+		},
+		{
+			name: "scalar_any_bool_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; if (any(r.x > 0.0)) { o.pos = r; } else { o.pos = r; } return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "any expects bool vector",
+		},
+		{
+			name: "break_outside_loop_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { break; var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "break statement must appear inside a for loop",
+		},
+		{
+			name: "empty_struct_forbidden",
+			wgsl: `
+struct Empty {};
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "empty struct \"Empty\" is not supported",
+		},
+		{
+			name: "nonvoid_missing_return_forbidden",
+			wgsl: `
+fn helper(x: f32) -> f32 { let y = x + 1.0; }
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r + vec4<f32>(helper(r.x)); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "may exit without returning a value",
+		},
+		{
+			name: "nonvoid_if_without_else_return_forbidden",
+			wgsl: `
+fn helper(x: f32) -> f32 { if (x > 0.0) { return x; } }
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r + vec4<f32>(helper(r.x)); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "may exit without returning a value",
+		},
+		{
+			name: "i32_div_dynamic_divisor_forbidden",
+			wgsl: `
+fn helper(a: i32, b: i32) -> i32 { return a / b; }
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r + vec4<f32>(f32(helper(1, 2))); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "positive compile-time constant divisor",
+		},
+		{
+			name: "i32_mod_zero_divisor_forbidden",
+			wgsl: `
+fn helper(a: i32) -> i32 { return a % 0; }
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r + vec4<f32>(f32(helper(1))); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "positive compile-time constant divisor",
+		},
+		{
+			name: "i32_div_negative_dividend_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { let x: i32 = -5 / 3i; var o: Out; o.pos = r + vec4<f32>(f32(x)); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "does not allow negative dividend -5",
+		},
+		{
+			name: "i32_mod_negative_divisor_forbidden",
+			wgsl: `
+fn helper(a: i32) -> i32 { return a % -3; }
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r + vec4<f32>(f32(helper(4))); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "positive compile-time constant divisor",
+		},
+		{
+			name: "u32_div_zero_forbidden",
+			wgsl: `
+fn helper(a: u32) -> u32 { return a / 0u; }
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r + vec4<f32>(f32(helper(1u))); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "u32 / by zero is forbidden",
+		},
+		{
+			name: "u32_mod_zero_forbidden",
+			wgsl: `
+fn helper(a: u32) -> u32 { return a % 0; }
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r + vec4<f32>(f32(helper(1u))); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "u32 % by zero is forbidden",
+		},
+		{
+			name: "float32_literal_overflow_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { let x: f32 = 1e40; var o: Out; o.pos = r + vec4<f32>(x); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "overflows finite float32 range",
+		},
+		{
+			name: "hex_float32_literal_overflow_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { let x: f32 = 0x1p200; var o: Out; o.pos = r + vec4<f32>(x); return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "overflows finite float32 range",
+		},
+		{
+			name: "visibility_stage_mismatch_forbidden",
+			wgsl: `
+struct VP { size: vec2<f32>, pad: vec2<f32> };
+@group(0) @binding(0) var<uniform> vp: VP;
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(vp.size, 0.0, 1.0); }`,
+			wantErr: "without fragment visibility",
+		},
+		{
+			name: "wgsl_keyword_alias_forbidden",
+			wgsl: `
+fn alias(x: f32) -> f32 { return x; }
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "uses reserved WGSL keyword or type",
+		},
+		{
+			name: "struct_field_keyword_forbidden",
+			wgsl: `
+struct Val { override: f32 };
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "uses reserved WGSL keyword or type",
+		},
+		{
+			name: "struct_field_builtin_forbidden",
+			wgsl: `
+struct Val { clamp: f32 };
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "cannot shadow supported WGSL builtin",
+		},
+		{
+			name: "unreachable_uniform_bool_vec_forbidden",
+			wgsl: `
+struct Unused { flags: vec2<bool>, pad: vec2<f32> };
+@group(0) @binding(0) var<uniform> unused_u: Unused;
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "invalid uniform field Unused.flags",
+		},
+		{
+			name: "struct_scalar_leaf_budget_exceeded",
+			wgsl: `
+struct A { v: array<vec4<f32>, 128> };
+struct B { a0: A, a1: A, a2: A };
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "exceeds scalar leaf budget",
+		},
+		{
+			name: "array_scalar_leaf_budget_exceeded",
+			wgsl: `
+struct A { v: array<vec4<f32>, 128> };
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var arr: array<A, 4>; var o: Out; o.pos = r + arr[0].v[0]; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "exceeds scalar leaf budget",
+		},
+		{
+			name: "scalar_type_rejects_type_args",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var x: f32<i32>; var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "does not accept type arguments",
+		},
+		{
+			name: "struct_type_rejects_type_args",
+			wgsl: `
+struct Val { x: f32 };
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var x: Val<f32>; var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "does not accept type arguments",
+		},
+		{
+			name: "duplicate_stageio_location_attr_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32>, @location(0) @location(1) uv: vec2<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "duplicate @location attribute",
+		},
+		{
+			name: "duplicate_stageio_builtin_attr_forbidden",
+			wgsl: `
+struct Out { @builtin(position) @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "duplicate @builtin attribute",
+		},
+		{
+			name: "duplicate_stageio_interpolate_attr_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) @interpolate(flat) idx: i32 };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; o.idx = 0; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "duplicate @interpolate attribute",
+		},
+		{
+			name: "helper_param_attr_forbidden",
+			wgsl: `
+fn helper(@location(0) x: f32) -> f32 { return x; }
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "unexpected parameter attribute @location",
+		},
+		{
+			name: "helper_ret_attr_forbidden",
+			wgsl: `
+fn helper(x: f32) -> @location(0) f32 { return x; }
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "unexpected return attribute @location",
+		},
+		{
+			name: "vertex_ret_attr_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> @location(0) Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "unexpected return attribute @location",
+		},
+		{
+			name: "fragment_param_attr_forbidden",
+			wgsl: `
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
+@fragment fn fs_t(@location(0) in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`,
+			wantErr: "unexpected parameter attribute @location",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -918,14 +1290,80 @@ func TestExtractErrorsAndDuplicatePipelineKey(t *testing.T) {
 		t.Fatalf("expected duplicate pipeline key error, got %v", err)
 	}
 
-	// Texture binding mismatched against a uniform buffer BGL slot must fail closed.
+	// Texture binding mismatched against a fragment-visible uniform buffer BGL slot must fail closed in codegen.
 	wrongSlot := `
 @group(0) @binding(0) var t: texture_2d<f32>;
 struct Out { @builtin(position) pos: vec4<f32> };
 @vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { var o: Out; o.pos = r; return o; }
 @fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return textureLoad(t, vec2<i32>(0, 0), 0); }`
-	if _, err := compileTestWGSL(t, wrongSlot); err == nil || !strings.Contains(err.Error(), "missing texture binding in layout") {
+	fragUniform := `{Binding: 0, Visibility: webgpu.ShaderStageFragment, Buffer: webgpu.BufferBindingUniform},`
+	if _, err := compileTestWGSLWithSamplerLayout(t, wrongSlot, fragUniform, 1); err == nil || !strings.Contains(err.Error(), "missing texture binding in layout") {
 		t.Fatalf("expected missing texture binding error, got %v", err)
+	}
+
+	dupBindingBGL := `package gpu
+const shaderSource = ` + "``" + `
+func (c *Context) ensureLayouts() error {
+	g0, err = createBGL(webgpu.BindGroupLayoutDescriptor{
+		Label: "group0",
+		EntryCount: 2,
+		Entries: [4]webgpu.BindGroupLayoutEntry{
+			{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+			{Binding: 0, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleUnfilterableFloat},
+		},
+	})
+	return nil
+}`
+	if _, err := extractFromSources([]byte(dupBindingBGL), []byte("package gpu\n")); err == nil || !strings.Contains(err.Error(), "duplicate bind group layout entry binding=0") {
+		t.Fatalf("expected duplicate BGL binding error, got %v", err)
+	}
+
+	missingBindingBGL := `package gpu
+const shaderSource = ` + "``" + `
+func (c *Context) ensureLayouts() error {
+	g0, err = createBGL(webgpu.BindGroupLayoutDescriptor{
+		Label: "group0",
+		EntryCount: 1,
+		Entries: [4]webgpu.BindGroupLayoutEntry{
+			{Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+		},
+	})
+	return nil
+}`
+	if _, err := extractFromSources([]byte(missingBindingBGL), []byte("package gpu\n")); err == nil || !strings.Contains(err.Error(), "missing Binding") {
+		t.Fatalf("expected missing Binding error, got %v", err)
+	}
+
+	missingVisBGL := `package gpu
+const shaderSource = ` + "``" + `
+func (c *Context) ensureLayouts() error {
+	g0, err = createBGL(webgpu.BindGroupLayoutDescriptor{
+		Label: "group0",
+		EntryCount: 1,
+		Entries: [4]webgpu.BindGroupLayoutEntry{
+			{Binding: 0, Buffer: webgpu.BufferBindingUniform},
+		},
+	})
+	return nil
+}`
+	if _, err := extractFromSources([]byte(missingVisBGL), []byte("package gpu\n")); err == nil || !strings.Contains(err.Error(), "missing non-zero Visibility") {
+		t.Fatalf("expected missing Visibility error, got %v", err)
+	}
+
+	badVisBGL := `package gpu
+const shaderSource = ` + "``" + `
+func (c *Context) ensureLayouts() error {
+	g0, err = createBGL(webgpu.BindGroupLayoutDescriptor{
+		Label: "group0",
+		EntryCount: 1,
+		Entries: [4]webgpu.BindGroupLayoutEntry{
+			{Binding: 0, Visibility: webgpu.ShaderStageCompute, Buffer: webgpu.BufferBindingUniform},
+		},
+	})
+	return nil
+}`
+	if _, err := extractFromSources([]byte(badVisBGL), []byte("package gpu\n")); err == nil || !strings.Contains(err.Error(), "unsupported Visibility stage") {
+		t.Fatalf("expected unsupported Visibility stage error, got %v", err)
 	}
 
 	badBGL := `package gpu
@@ -958,6 +1396,114 @@ func (c *Context) ensureLayouts() error {
 }`
 	if _, err := extractFromSources([]byte(badEnum), []byte("package gpu\n")); err == nil || !strings.Contains(err.Error(), "unsupported TextureSample enum") {
 		t.Fatalf("expected unknown TextureSample enum error, got %v", err)
+	}
+}
+
+func TestR4PositiveAndFailClosedGuards(t *testing.T) {
+	// Same-type bitcast must keep parentheses; const array length, const @location,
+	// hex float 0x1p-32, dmat3x4 renaming, combined visibility, positive const
+	// i32 divisor, and all-path else-if return must all compile cleanly.
+	wgsl := `
+const LOC: i32 = 0;
+const LEN: i32 = 2;
+const DIV: i32 = 4;
+struct VP { size: vec2<f32>, pad: vec2<f32> };
+@group(0) @binding(0) var<uniform> vp: VP;
+fn branch_ret(x: f32) -> f32 {
+	if (x > 0.0) { return 1.0; } else if (x < 0.0) { return -1.0; } else { return 0.0; }
+}
+fn sum_arr(a: array<f32, LEN>) -> f32 {
+	return a[0] + a[1];
+}
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(LOC) r: vec4<f32>) -> Out {
+	let dmat3x4 = 0x1p-32;
+	let grouped = bitcast<f32>(r.x + r.y) * 2.0;
+	let arr = array<f32, LEN>(dmat3x4, grouped);
+	var idx: i32 = 8;
+	let q = idx / DIV;
+	var o: Out;
+	o.pos = r + vec4<f32>(sum_arr(arr) + branch_ret(f32(q)));
+	return o;
+}
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
+	return vec4<f32>(vp.size, 0.0, 1.0);
+}`
+	bothVis := `{Binding: 0, Visibility: webgpu.ShaderStageVertex | webgpu.ShaderStageFragment, Buffer: webgpu.BufferBindingUniform},`
+	assets, err := compileTestWGSLWithSamplerLayout(t, wgsl, bothVis, 1)
+	if err != nil {
+		t.Fatalf("compile R4 positive shader failed: %v", err)
+	}
+	js := string(assets.jsBytes)
+	if !strings.Contains(js, "float grouped = (r.x + r.y) * 2.0;") {
+		t.Fatalf("expected parenthesized same-type bitcast in GLSL, got: %s", js)
+	}
+	if !strings.Contains(js, "w_dmat3x4") {
+		t.Fatalf("expected GLSL ES 3.00 reserved dmat3x4 to be renamed to w_dmat3x4")
+	}
+
+	// Deterministic struct ordering for nested dependencies.
+	nestedWGSL := `
+struct LeafA { x: f32 };
+struct LeafB { y: f32 };
+struct Outer { b: LeafB, a: LeafA };
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out {
+	var la: LeafA;
+	la.x = r.x;
+	var lb: LeafB;
+	lb.y = r.y;
+	var u: Outer;
+	u.a = la;
+	u.b = lb;
+	var o: Out;
+	o.pos = vec4<f32>(u.a.x, u.b.y, 0.0, 1.0);
+	return o;
+}
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }`
+	first, err := compileTestWGSL(t, nestedWGSL)
+	if err != nil {
+		t.Fatalf("compile nested structs failed: %v", err)
+	}
+	for i := range 20 {
+		next, err := compileTestWGSL(t, nestedWGSL)
+		if err != nil {
+			t.Fatalf("iteration %d compile failed: %v", i, err)
+		}
+		if !bytes.Equal(next.jsBytes, first.jsBytes) {
+			t.Fatalf("non-deterministic output on iteration %d", i)
+		}
+	}
+
+	// Direct fail-closed emitter guards for missing block name / vertex location mapping.
+	rm, err := resolveModule(&module{
+		structs: []*structDecl{{name: "S", fields: []structField{{name: "v", typ: &typeExpr{name: "vec4", elem: &typeExpr{name: "f32"}}}}}},
+		globals: []*globalVarDecl{{name: "g", addrSpace: "uniform", typ: &typeExpr{name: "S"}}},
+	})
+	if err != nil {
+		t.Fatalf("resolve minimal module: %v", err)
+	}
+	delete(rm.uniformBlockNames, rm.mod.globals[0])
+	em := &emitter{cm: &checkedModule{res: rm}}
+	em.writeUniformBlock(rm.mod.globals[0], rm.mod.structs[0])
+	if em.err == nil || !strings.Contains(em.err.Error(), "missing uniform block name") {
+		t.Fatalf("expected missing uniform block name error, got %v", em.err)
+	}
+
+	vsFn := &funcDecl{name: "vs_m", retType: &typeExpr{name: "Out"}}
+	outSD := &structDecl{name: "Out"}
+	pSym := &symbol{name: "p", typ: vecType(4, typeF32)}
+	emV := &emitter{cm: &checkedModule{
+		res: &resolvedModule{
+			paramSyms:         map[*funcDecl][]*symbol{vsFn: {pSym}},
+			entryWrapperNames: map[*funcDecl]string{vsFn: "_ambi_entry_vs_m"},
+			structs:           map[string]*symbol{"Out": {glslName: "Out"}},
+		},
+		funcRet: map[*funcDecl]*wgslType{vsFn: {kind: tyStruct, structDecl: outSD}},
+	}}
+	emV.writeVertexMain(&stageAnalysis{vsEntry: vsFn})
+	if emV.err == nil || !strings.Contains(emV.err.Error(), "missing @location mapping") {
+		t.Fatalf("expected missing @location mapping error, got %v", emV.err)
 	}
 }
 

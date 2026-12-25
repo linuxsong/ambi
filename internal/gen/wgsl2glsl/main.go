@@ -16,8 +16,14 @@
 //     immediate typed context; implicit integer-to-f32 concretization and
 //     binary operations on two abstract integers are rejected. Module consts
 //     require an explicit concrete scalar type and a single literal initializer.
-//     Integer literals and consts are checked to 32-bit bounds. Unary '-'
-//     rejects u32. Arrays must be non-nested with length 1..256.
+//     Integer literals and consts are checked to 32-bit bounds; float literals
+//     must fit in finite IEEE-754 float32 range. Unary '-' rejects u32. Arrays
+//     must be non-nested with length 1..256. Signed i32 '/' and '%' require a
+//     positive compile-time constant divisor and reject negative constant
+//     dividends; callers must ensure runtime dividends are non-negative so
+//     semantics match GLSL ES 3.00 identically. Unsigned u32 '/' and '%'
+//     reject compile-time zero divisors. Non-void functions require definite
+//     returns on all paths, and break statements are restricted to for loops.
 //   - Assignments: lvalues must root at a mutable var and may only assign the
 //     var itself, a top-level struct field, a local array element, or a
 //     vector swizzle without duplicate components.

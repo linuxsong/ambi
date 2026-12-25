@@ -12,9 +12,15 @@ import (
 	"strconv"
 )
 
+const (
+	visVertex uint8 = 1 << iota
+	visFragment
+)
+
 type bglEntrySpec struct {
 	binding       int
-	visibility    string
+	hasBinding    bool
+	visMask       uint8
 	isUniformBuf  bool
 	textureSample string // "", "unfilterable-float", "float"
 	isSampler     bool
@@ -390,6 +396,7 @@ func parseBGLEntries(e ast.Expr) ([]bglEntrySpec, error) {
 		return nil, errors.New("entries field is not a composite literal")
 	}
 	out := make([]bglEntrySpec, 0, len(cl.Elts))
+	seenBinding := make(map[int]bool, len(cl.Elts))
 	for _, elt := range cl.Elts {
 		entryCL, ok := elt.(*ast.CompositeLit)
 		if !ok {
@@ -399,6 +406,10 @@ func parseBGLEntries(e ast.Expr) ([]bglEntrySpec, error) {
 		if err != nil {
 			return nil, err
 		}
+		if seenBinding[es.binding] {
+			return nil, fmt.Errorf("duplicate bind group layout entry binding=%d", es.binding)
+		}
+		seenBinding[es.binding] = true
 		out = append(out, es)
 	}
 	return out, nil
@@ -418,6 +429,12 @@ func parseSingleBGLEntry(cl *ast.CompositeLit) (bglEntrySpec, error) {
 		if err := applyBGLEntryField(&es, key.Name, kv.Value); err != nil {
 			return bglEntrySpec{}, err
 		}
+	}
+	if !es.hasBinding {
+		return bglEntrySpec{}, errors.New("bind group layout entry missing Binding")
+	}
+	if es.visMask == 0 {
+		return bglEntrySpec{}, fmt.Errorf("bind group layout entry binding=%d missing non-zero Visibility", es.binding)
 	}
 	kinds := 0
 	if es.isUniformBuf {
@@ -442,9 +459,17 @@ func applyBGLEntryField(es *bglEntrySpec, name string, val ast.Expr) error {
 		if err != nil {
 			return err
 		}
+		if v < 0 {
+			return fmt.Errorf("bind group layout entry Binding must be non-negative, got %d", v)
+		}
 		es.binding = v
+		es.hasBinding = true
 	case "Visibility":
-		es.visibility = selectorName(val)
+		mask, err := parseVisibilityMask(val)
+		if err != nil {
+			return err
+		}
+		es.visMask = mask
 	case "Buffer":
 		switch sel := selectorName(val); sel {
 		case "BufferBindingUniform":
@@ -644,6 +669,35 @@ func parseBoolIdent(e ast.Expr) (bool, error) {
 		return false, errors.New("expected boolean literal")
 	}
 	return id.Name == "true", nil
+}
+
+func parseVisibilityMask(e ast.Expr) (uint8, error) {
+	switch ex := e.(type) {
+	case *ast.SelectorExpr:
+		switch ex.Sel.Name {
+		case "ShaderStageVertex":
+			return visVertex, nil
+		case "ShaderStageFragment":
+			return visFragment, nil
+		default:
+			return 0, fmt.Errorf("unsupported Visibility stage %q", ex.Sel.Name)
+		}
+	case *ast.BinaryExpr:
+		if ex.Op != gotoken.OR {
+			return 0, fmt.Errorf("unsupported Visibility operator %s", ex.Op)
+		}
+		left, err := parseVisibilityMask(ex.X)
+		if err != nil {
+			return 0, err
+		}
+		right, err := parseVisibilityMask(ex.Y)
+		if err != nil {
+			return 0, err
+		}
+		return left | right, nil
+	default:
+		return 0, errors.New("unsupported Visibility expression")
+	}
 }
 
 func selectorName(e ast.Expr) string {

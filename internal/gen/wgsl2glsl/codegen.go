@@ -30,7 +30,7 @@ const (
 var (
 	deadFragCoordCtorRE = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*\()gl_FragCoord(\s*[,)])`)
 	programsBlockRE     = regexp.MustCompile(`(?s)export const PROGRAMS = Object\.freeze\(\{\n(.*?)\n\}\);`)
-	deepFreezeRE        = regexp.MustCompile(`(?s)"[^"]+": deepFreeze\((\{.*?\})\),`)
+	deepFreezeRE        = regexp.MustCompile(`(?ms)^  "[^"]+": deepFreeze\((\{.*?\n  \})\),$`)
 )
 
 type generatedAssets struct {
@@ -201,7 +201,11 @@ func findCargoBin() (string, error) {
 	}
 	candidates := []string{"/opt/homebrew/opt/rustup/bin/cargo"}
 	if home, err := os.UserHomeDir(); err == nil {
-		candidates = append(candidates, filepath.Join(home, ".cargo", "bin", "cargo"))
+		cargoName := "cargo"
+		if runtime.GOOS == "windows" {
+			cargoName = "cargo.exe"
+		}
+		candidates = append(candidates, filepath.Join(home, ".cargo", "bin", cargoName))
 	}
 	for _, cand := range candidates {
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() {

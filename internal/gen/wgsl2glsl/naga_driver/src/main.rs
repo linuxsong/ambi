@@ -323,7 +323,7 @@ fn clamp_module_image_loads(module: &mut Module) -> Result<(), String> {
 
     for (fh, targets) in func_targets {
         let mut fun = module.functions[fh].clone();
-        rewrite_function_image_loads(&mut fun, &targets, vec2_i32_ty, vec2_u32_ty);
+        rewrite_function_image_loads(&mut fun, &targets, vec2_i32_ty, vec2_u32_ty)?;
         module.functions[fh] = fun;
     }
     for (idx, targets) in ep_targets {
@@ -332,7 +332,7 @@ fn clamp_module_image_loads(module: &mut Module) -> Result<(), String> {
             &targets,
             vec2_i32_ty,
             vec2_u32_ty,
-        );
+        )?;
     }
     Ok(())
 }
@@ -419,7 +419,7 @@ fn rewrite_function_image_loads(
     targets: &BTreeMap<Handle<Expression>, ClampTarget>,
     vec2_i32_ty: Option<Handle<Type>>,
     vec2_u32_ty: Option<Handle<Type>>,
-) {
+) -> Result<(), String> {
     let old_exprs = std::mem::take(&mut fun.expressions);
     let mut new_exprs: Arena<Expression> = Arena::new();
 
@@ -475,7 +475,7 @@ fn rewrite_function_image_loads(
             emit_first.insert(old_h, first_new);
             map.insert(old_h, new_load);
         } else {
-            let mapped = remap_expr(old_expr, &map);
+            let mapped = remap_expr(old_expr, &map)?;
             let new_h = new_exprs.append(mapped, span);
             emit_first.insert(old_h, new_h);
             map.insert(old_h, new_h);
@@ -493,7 +493,7 @@ fn rewrite_function_image_loads(
             *init = map[init];
         }
     }
-    remap_block(&mut fun.body, &map, &emit_first);
+    remap_block(&mut fun.body, &map, &emit_first)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -601,9 +601,12 @@ fn append_uint_clamp(
     (one_v, clamped)
 }
 
-fn remap_expr(expr: &Expression, map: &BTreeMap<Handle<Expression>, Handle<Expression>>) -> Expression {
+fn remap_expr(
+    expr: &Expression,
+    map: &BTreeMap<Handle<Expression>, Handle<Expression>>,
+) -> Result<Expression, String> {
     let m = |h: Handle<Expression>| map[&h];
-    match expr.clone() {
+    let mapped = match expr.clone() {
         Expression::Compose { ty, components } => Expression::Compose {
             ty,
             components: components.into_iter().map(m).collect(),
@@ -727,15 +730,31 @@ fn remap_expr(expr: &Expression, map: &BTreeMap<Handle<Expression>, Handle<Expre
             convert,
         },
         Expression::ArrayLength(e) => Expression::ArrayLength(m(e)),
-        other => other,
-    }
+        // Explicit allowlist of expression variants holding no Expression handles.
+        other @ (Expression::Literal(_)
+        | Expression::Constant(_)
+        | Expression::Override(_)
+        | Expression::ZeroValue(_)
+        | Expression::FunctionArgument(_)
+        | Expression::GlobalVariable(_)
+        | Expression::LocalVariable(_)
+        | Expression::CallResult(_)
+        | Expression::SubgroupBallotResult
+        | Expression::WorkGroupUniformLoadResult { .. }) => other,
+        other => {
+            return Err(format!(
+                "unsupported expression variant during ImageLoad rewrite: {other:?}"
+            ));
+        }
+    };
+    Ok(mapped)
 }
 
 fn remap_block(
     block: &mut Block,
     map: &BTreeMap<Handle<Expression>, Handle<Expression>>,
     emit_first: &BTreeMap<Handle<Expression>, Handle<Expression>>,
-) {
+) -> Result<(), String> {
     let m = |h: Handle<Expression>| map[&h];
     let old = std::mem::take(block);
     let mut out = Block::with_capacity(old.len());
@@ -748,7 +767,7 @@ fn remap_block(
                 None => continue,
             },
             Statement::Block(mut inner) => {
-                remap_block(&mut inner, map, emit_first);
+                remap_block(&mut inner, map, emit_first)?;
                 Statement::Block(inner)
             }
             Statement::If {
@@ -756,8 +775,8 @@ fn remap_block(
                 mut accept,
                 mut reject,
             } => {
-                remap_block(&mut accept, map, emit_first);
-                remap_block(&mut reject, map, emit_first);
+                remap_block(&mut accept, map, emit_first)?;
+                remap_block(&mut reject, map, emit_first)?;
                 Statement::If {
                     condition: m(condition),
                     accept,
@@ -769,7 +788,7 @@ fn remap_block(
                 mut cases,
             } => {
                 for case in &mut cases {
-                    remap_block(&mut case.body, map, emit_first);
+                    remap_block(&mut case.body, map, emit_first)?;
                 }
                 Statement::Switch {
                     selector: m(selector),
@@ -781,8 +800,8 @@ fn remap_block(
                 mut continuing,
                 break_if,
             } => {
-                remap_block(&mut body, map, emit_first);
-                remap_block(&mut continuing, map, emit_first);
+                remap_block(&mut body, map, emit_first)?;
+                remap_block(&mut continuing, map, emit_first)?;
                 Statement::Loop {
                     body,
                     continuing,
@@ -816,11 +835,21 @@ fn remap_block(
             Statement::Return { value } => Statement::Return {
                 value: value.map(m),
             },
-            other => other,
+            other @ (Statement::Break
+            | Statement::Continue
+            | Statement::Kill
+            | Statement::ControlBarrier(_)
+            | Statement::MemoryBarrier(_)) => other,
+            other => {
+                return Err(format!(
+                    "unsupported statement variant during ImageLoad rewrite: {other:?}"
+                ));
+            }
         };
         out.push(mapped, span);
     }
     *block = out;
+    Ok(())
 }
 
 // --- Static IR analysis: usesFragCoord, usedInFragment, flat vertex_index ---
@@ -1176,36 +1205,63 @@ fn record_fs_binding(
     }
 }
 
-fn block_may_exit(block: &Block) -> bool {
-    for stmt in block.iter() {
-        match stmt {
-            Statement::Break | Statement::Continue | Statement::Return { .. } => return true,
-            Statement::Block(inner) => {
-                if block_may_exit(inner) {
-                    return true;
-                }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ExitFlow {
+    tainted_loop_exit: bool,
+    tainted_return: bool,
+}
+
+impl ExitFlow {
+    fn merge(&mut self, other: ExitFlow) {
+        self.tainted_loop_exit |= other.tainted_loop_exit;
+        self.tainted_return |= other.tainted_return;
+    }
+
+    fn any(self) -> bool {
+        self.tainted_loop_exit || self.tainted_return
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct LiveExit {
+    loop_exit_conds: Vec<Handle<Expression>>,
+    return_conds: Vec<Handle<Expression>>,
+}
+
+impl LiveExit {
+    fn merge(&mut self, other: LiveExit) {
+        for c in other.loop_exit_conds {
+            if !self.loop_exit_conds.contains(&c) {
+                self.loop_exit_conds.push(c);
             }
-            Statement::If { accept, reject, .. } => {
-                if block_may_exit(accept) || block_may_exit(reject) {
-                    return true;
-                }
+        }
+        for c in other.return_conds {
+            if !self.return_conds.contains(&c) {
+                self.return_conds.push(c);
             }
-            Statement::Switch { cases, .. } => {
-                if cases.iter().any(|c| block_may_exit(&c.body)) {
-                    return true;
-                }
-            }
-            Statement::Loop {
-                body, continuing, ..
-            } => {
-                if block_may_exit(body) || block_may_exit(continuing) {
-                    return true;
-                }
-            }
-            _ => {}
         }
     }
-    false
+}
+
+fn push_unique_conds(dst: &mut Vec<Handle<Expression>>, src: &[Handle<Expression>]) -> bool {
+    let mut changed = false;
+    for &c in src {
+        if !dst.contains(&c) {
+            dst.push(c);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn resolve_ptr_arg(fun: &Function, ptr: Handle<Expression>) -> Option<usize> {
+    match fun.expressions[ptr] {
+        Expression::FunctionArgument(idx) => Some(idx as usize),
+        Expression::AccessIndex { base, .. } | Expression::Access { base, .. } => {
+            resolve_ptr_arg(fun, base)
+        }
+        _ => None,
+    }
 }
 
 fn analyze_vertex_live_inputs(
@@ -1378,9 +1434,9 @@ fn collect_live_stmt_deps(
     live_all: &BTreeSet<StorageRoot>,
     live_exprs: &BTreeSet<Handle<Expression>>,
     work: &mut VecDeque<Handle<Expression>>,
-) -> bool {
+) -> LiveExit {
     let mut seq_conds: Vec<Handle<Expression>> = ctrl_conds.to_vec();
-    let mut exited = false;
+    let mut exit = LiveExit::default();
     for stmt in block.iter() {
         match stmt {
             Statement::Store { pointer, value } => {
@@ -1410,10 +1466,10 @@ fn collect_live_stmt_deps(
                 for &c in &seq_conds {
                     enqueue_if_new(c, live_exprs, work);
                 }
-                exited = true;
+                push_unique_conds(&mut exit.return_conds, &seq_conds);
             }
             Statement::Break | Statement::Continue => {
-                exited = true;
+                push_unique_conds(&mut exit.loop_exit_conds, &seq_conds);
             }
             Statement::If {
                 condition,
@@ -1421,62 +1477,80 @@ fn collect_live_stmt_deps(
                 reject,
             } => {
                 let mut branch_conds = seq_conds.clone();
-                branch_conds.push(*condition);
+                push_unique_conds(&mut branch_conds, &[*condition]);
                 let e1 = collect_live_stmt_deps(
                     module, fun, accept, &branch_conds, live_fields, live_all, live_exprs, work,
                 );
                 let e2 = collect_live_stmt_deps(
                     module, fun, reject, &branch_conds, live_fields, live_all, live_exprs, work,
                 );
-                if e1 || e2 {
-                    seq_conds.push(*condition);
-                    exited = true;
+                let mut combined = e1;
+                combined.merge(e2);
+                if !combined.loop_exit_conds.is_empty() || !combined.return_conds.is_empty() {
+                    push_unique_conds(&mut seq_conds, &[*condition]);
+                    push_unique_conds(&mut seq_conds, &combined.loop_exit_conds);
+                    push_unique_conds(&mut seq_conds, &combined.return_conds);
                 }
+                exit.merge(combined);
             }
             Statement::Switch { selector, cases } => {
                 let mut branch_conds = seq_conds.clone();
-                branch_conds.push(*selector);
-                let mut any_exit = false;
+                push_unique_conds(&mut branch_conds, &[*selector]);
+                let mut combined = LiveExit::default();
                 for c in cases {
-                    if collect_live_stmt_deps(
+                    combined.merge(collect_live_stmt_deps(
                         module, fun, &c.body, &branch_conds, live_fields, live_all, live_exprs, work,
-                    ) {
-                        any_exit = true;
-                    }
+                    ));
                 }
-                if any_exit {
-                    seq_conds.push(*selector);
-                    exited = true;
+                if !combined.loop_exit_conds.is_empty() || !combined.return_conds.is_empty() {
+                    push_unique_conds(&mut seq_conds, &[*selector]);
+                    push_unique_conds(&mut seq_conds, &combined.loop_exit_conds);
+                    push_unique_conds(&mut seq_conds, &combined.return_conds);
                 }
+                exit.merge(combined);
             }
             Statement::Loop {
                 body,
                 continuing,
                 break_if,
             } => {
-                let mut branch_conds = seq_conds.clone();
+                let mut loop_conds = seq_conds.clone();
                 if let Some(cond) = break_if {
-                    branch_conds.push(*cond);
+                    push_unique_conds(&mut loop_conds, &[*cond]);
                 }
-                let e1 = collect_live_stmt_deps(
-                    module, fun, body, &branch_conds, live_fields, live_all, live_exprs, work,
-                );
-                let e2 = collect_live_stmt_deps(
-                    module, fun, continuing, &branch_conds, live_fields, live_all, live_exprs, work,
-                );
-                if e1 || e2 || break_if.is_some() {
-                    if let Some(cond) = break_if {
-                        seq_conds.push(*cond);
+                let mut loop_exit = LiveExit::default();
+                for _ in 0..8 {
+                    let prev_len = loop_conds.len();
+                    let eb = collect_live_stmt_deps(
+                        module, fun, body, &loop_conds, live_fields, live_all, live_exprs, work,
+                    );
+                    let mut cont_conds = loop_conds.clone();
+                    push_unique_conds(&mut cont_conds, &eb.loop_exit_conds);
+                    let ec = collect_live_stmt_deps(
+                        module, fun, continuing, &cont_conds, live_fields, live_all, live_exprs, work,
+                    );
+                    let changed = push_unique_conds(&mut loop_conds, &eb.loop_exit_conds)
+                        | push_unique_conds(&mut loop_conds, &ec.loop_exit_conds);
+                    loop_exit.merge(eb);
+                    loop_exit.merge(ec);
+                    if !changed && loop_conds.len() == prev_len {
+                        break;
                     }
-                    exited = true;
                 }
+                // Consume loop_exit_conds into outer sequential context; only return_conds propagate up.
+                push_unique_conds(&mut seq_conds, &loop_exit.loop_exit_conds);
+                push_unique_conds(&mut seq_conds, &loop_exit.return_conds);
+                push_unique_conds(&mut exit.return_conds, &loop_exit.return_conds);
             }
             Statement::Block(inner) => {
-                if collect_live_stmt_deps(
+                let sub = collect_live_stmt_deps(
                     module, fun, inner, &seq_conds, live_fields, live_all, live_exprs, work,
-                ) {
-                    exited = true;
+                );
+                if !sub.loop_exit_conds.is_empty() || !sub.return_conds.is_empty() {
+                    push_unique_conds(&mut seq_conds, &sub.loop_exit_conds);
+                    push_unique_conds(&mut seq_conds, &sub.return_conds);
                 }
+                exit.merge(sub);
             }
             Statement::Call {
                 arguments,
@@ -1495,7 +1569,7 @@ fn collect_live_stmt_deps(
             _ => {}
         }
     }
-    exited
+    exit
 }
 
 // Forward taint propagation from BuiltIn::VertexIndex to reject any
@@ -1518,6 +1592,7 @@ fn check_no_flat_vertex_index(module: &Module, vs_fn: &Function) -> Result<(), S
     let mut tainted_storage: BTreeSet<(StorageRoot, Option<u32>)> = BTreeSet::new();
     let mut tainted_return = false;
     let mut tainted_ret_fields: BTreeSet<u32> = BTreeSet::new();
+    let mut tainted_ptr_args: BTreeSet<usize> = BTreeSet::new();
 
     loop {
         let prev = (
@@ -1527,15 +1602,17 @@ fn check_no_flat_vertex_index(module: &Module, vs_fn: &Function) -> Result<(), S
             tainted_ret_fields.len(),
         );
         propagate_expr_taint(module, vs_fn, &tainted_storage, &mut tainted_exprs);
-        propagate_stmt_taint(
+        let _ = propagate_stmt_taint(
             module,
             vs_fn,
             &vs_fn.body,
             false,
+            0,
             &mut tainted_exprs,
             &mut tainted_storage,
             &mut tainted_return,
             &mut tainted_ret_fields,
+            &mut tainted_ptr_args,
         );
         let cur = (
             tainted_exprs.len(),
@@ -1580,6 +1657,82 @@ fn check_no_flat_vertex_index(module: &Module, vs_fn: &Function) -> Result<(), S
     Ok(())
 }
 
+fn summarize_call_taint(
+    module: &Module,
+    callee_h: Handle<Function>,
+    arg_taints: &[bool],
+    call_ctrl: bool,
+    caller_storage: &BTreeSet<(StorageRoot, Option<u32>)>,
+    depth: u8,
+) -> (bool, BTreeSet<Handle<GlobalVariable>>, BTreeSet<usize>) {
+    let mut written_privates = BTreeSet::new();
+    let mut written_ptr_args = BTreeSet::new();
+    if depth >= 8 {
+        return (
+            call_ctrl || arg_taints.iter().any(|&t| t),
+            written_privates,
+            written_ptr_args,
+        );
+    }
+    let callee = &module.functions[callee_h];
+    let mut c_exprs = BTreeSet::new();
+    for (h, expr) in callee.expressions.iter() {
+        if let Expression::FunctionArgument(idx) = *expr {
+            if arg_taints.get(idx as usize).copied().unwrap_or(false) {
+                c_exprs.insert(h);
+            }
+        }
+    }
+    let mut c_storage: BTreeSet<(StorageRoot, Option<u32>)> = caller_storage
+        .iter()
+        .copied()
+        .filter(|(root, _)| matches!(root, StorageRoot::Private(_)))
+        .collect();
+    let mut c_ret = false;
+    let mut c_ret_fields = BTreeSet::new();
+
+    loop {
+        let prev = (
+            c_exprs.len(),
+            c_storage.len(),
+            c_ret,
+            c_ret_fields.len(),
+            written_ptr_args.len(),
+        );
+        propagate_expr_taint(module, callee, &c_storage, &mut c_exprs);
+        let _ = propagate_stmt_taint(
+            module,
+            callee,
+            &callee.body,
+            call_ctrl,
+            depth + 1,
+            &mut c_exprs,
+            &mut c_storage,
+            &mut c_ret,
+            &mut c_ret_fields,
+            &mut written_ptr_args,
+        );
+        let cur = (
+            c_exprs.len(),
+            c_storage.len(),
+            c_ret,
+            c_ret_fields.len(),
+            written_ptr_args.len(),
+        );
+        if cur == prev {
+            break;
+        }
+    }
+
+    for (root, _) in c_storage {
+        if let StorageRoot::Private(gv) = root {
+            written_privates.insert(gv);
+        }
+    }
+    let ret_tainted = c_ret || !c_ret_fields.is_empty();
+    (ret_tainted, written_privates, written_ptr_args)
+}
+
 fn propagate_expr_taint(
     module: &Module,
     fun: &Function,
@@ -1622,22 +1775,46 @@ fn propagate_stmt_taint(
     fun: &Function,
     block: &Block,
     ctrl_tainted: bool,
+    depth: u8,
     tainted_exprs: &mut BTreeSet<Handle<Expression>>,
     tainted_storage: &mut BTreeSet<(StorageRoot, Option<u32>)>,
     tainted_return: &mut bool,
     tainted_ret_fields: &mut BTreeSet<u32>,
-) -> bool {
+    tainted_ptr_args: &mut BTreeSet<usize>,
+) -> ExitFlow {
     let mut eff_ctrl = ctrl_tainted;
-    let mut exited = false;
+    let mut flow = ExitFlow::default();
     for stmt in block.iter() {
         match stmt {
             Statement::Call {
+                function,
                 arguments,
-                result: Some(res),
-                ..
+                result,
             } => {
-                if eff_ctrl || arguments.iter().any(|a| tainted_exprs.contains(a)) {
-                    tainted_exprs.insert(*res);
+                let arg_taints: Vec<bool> = arguments
+                    .iter()
+                    .map(|a| tainted_exprs.contains(a))
+                    .collect();
+                let (ret_tainted, privates, ptr_args) =
+                    summarize_call_taint(module, *function, &arg_taints, eff_ctrl, tainted_storage, depth);
+                if let Some(res) = result {
+                    if ret_tainted {
+                        tainted_exprs.insert(*res);
+                    }
+                }
+                for gv in privates {
+                    tainted_storage.insert((StorageRoot::Private(gv), None));
+                }
+                for idx in ptr_args {
+                    if let Some(&arg_h) = arguments.get(idx) {
+                        if let Some((root, field, dyn_access)) =
+                            resolve_storage_target(module, fun, arg_h)
+                        {
+                            tainted_storage.insert((root, if dyn_access { None } else { field }));
+                        } else if let Some(pidx) = resolve_ptr_arg(fun, arg_h) {
+                            tainted_ptr_args.insert(pidx);
+                        }
+                    }
                 }
             }
             Statement::Store { pointer, value } => {
@@ -1648,12 +1825,14 @@ fn propagate_stmt_taint(
                         resolve_storage_target(module, fun, *pointer)
                     {
                         tainted_storage.insert((root, if dyn_access { None } else { field }));
+                    } else if let Some(pidx) = resolve_ptr_arg(fun, *pointer) {
+                        tainted_ptr_args.insert(pidx);
                     }
                 }
             }
             Statement::Return { value: Some(v) } => {
-                exited = true;
                 if eff_ctrl {
+                    flow.tainted_return = true;
                     *tainted_return = true;
                 } else if let Expression::Load { pointer } = fun.expressions[*v] {
                     if let Some((root, None, _)) = resolve_storage_target(module, fun, pointer) {
@@ -1680,10 +1859,15 @@ fn propagate_stmt_taint(
                     *tainted_return = true;
                 }
             }
-            Statement::Return { value: None }
-            | Statement::Break
-            | Statement::Continue => {
-                exited = true;
+            Statement::Return { value: None } => {
+                if eff_ctrl {
+                    flow.tainted_return = true;
+                }
+            }
+            Statement::Break | Statement::Continue => {
+                if eff_ctrl {
+                    flow.tainted_loop_exit = true;
+                }
             }
             Statement::If {
                 condition,
@@ -1691,55 +1875,56 @@ fn propagate_stmt_taint(
                 reject,
             } => {
                 let branch_ctrl = eff_ctrl || tainted_exprs.contains(condition);
-                let e1 = propagate_stmt_taint(
+                let f1 = propagate_stmt_taint(
                     module,
                     fun,
                     accept,
                     branch_ctrl,
+                    depth,
                     tainted_exprs,
                     tainted_storage,
                     tainted_return,
                     tainted_ret_fields,
+                    tainted_ptr_args,
                 );
-                let e2 = propagate_stmt_taint(
+                let f2 = propagate_stmt_taint(
                     module,
                     fun,
                     reject,
                     branch_ctrl,
+                    depth,
                     tainted_exprs,
                     tainted_storage,
                     tainted_return,
                     tainted_ret_fields,
+                    tainted_ptr_args,
                 );
-                if e1 || e2 {
-                    exited = true;
-                    if branch_ctrl {
-                        eff_ctrl = true;
-                    }
+                flow.merge(f1);
+                flow.merge(f2);
+                if f1.any() || f2.any() {
+                    eff_ctrl = true;
                 }
             }
             Statement::Switch { selector, cases } => {
                 let branch_ctrl = eff_ctrl || tainted_exprs.contains(selector);
-                let mut any_exit = false;
+                let mut combined = ExitFlow::default();
                 for c in cases {
-                    if propagate_stmt_taint(
+                    combined.merge(propagate_stmt_taint(
                         module,
                         fun,
                         &c.body,
                         branch_ctrl,
+                        depth,
                         tainted_exprs,
                         tainted_storage,
                         tainted_return,
                         tainted_ret_fields,
-                    ) {
-                        any_exit = true;
-                    }
+                        tainted_ptr_args,
+                    ));
                 }
-                if any_exit {
-                    exited = true;
-                    if branch_ctrl {
-                        eff_ctrl = true;
-                    }
+                flow.merge(combined);
+                if combined.any() {
+                    eff_ctrl = true;
                 }
             }
             Statement::Loop {
@@ -1747,54 +1932,91 @@ fn propagate_stmt_taint(
                 continuing,
                 break_if,
             } => {
-                let branch_ctrl =
+                let mut loop_ctrl =
                     eff_ctrl || break_if.is_some_and(|cond| tainted_exprs.contains(&cond));
-                let e1 = propagate_stmt_taint(
-                    module,
-                    fun,
-                    body,
-                    branch_ctrl,
-                    tainted_exprs,
-                    tainted_storage,
-                    tainted_return,
-                    tainted_ret_fields,
-                );
-                let e2 = propagate_stmt_taint(
-                    module,
-                    fun,
-                    continuing,
-                    branch_ctrl,
-                    tainted_exprs,
-                    tainted_storage,
-                    tainted_return,
-                    tainted_ret_fields,
-                );
-                let may_exit = e1 || e2 || block_may_exit(body) || break_if.is_some();
-                if may_exit {
-                    exited = true;
-                    if branch_ctrl {
-                        eff_ctrl = true;
+                let mut loop_ret = false;
+                let mut loop_exit = false;
+                for _ in 0..8 {
+                    let prev = (
+                        loop_ctrl,
+                        tainted_exprs.len(),
+                        tainted_storage.len(),
+                        *tainted_return,
+                        tainted_ret_fields.len(),
+                    );
+                    propagate_expr_taint(module, fun, tainted_storage, tainted_exprs);
+                    let mut cond_tainted =
+                        break_if.is_some_and(|cond| tainted_exprs.contains(&cond));
+                    let fb = propagate_stmt_taint(
+                        module,
+                        fun,
+                        body,
+                        loop_ctrl,
+                        depth,
+                        tainted_exprs,
+                        tainted_storage,
+                        tainted_return,
+                        tainted_ret_fields,
+                        tainted_ptr_args,
+                    );
+                    propagate_expr_taint(module, fun, tainted_storage, tainted_exprs);
+                    cond_tainted |= break_if.is_some_and(|cond| tainted_exprs.contains(&cond));
+                    let fc = propagate_stmt_taint(
+                        module,
+                        fun,
+                        continuing,
+                        loop_ctrl || fb.tainted_loop_exit || cond_tainted,
+                        depth,
+                        tainted_exprs,
+                        tainted_storage,
+                        tainted_return,
+                        tainted_ret_fields,
+                        tainted_ptr_args,
+                    );
+                    loop_ret |= fb.tainted_return || fc.tainted_return;
+                    if fb.tainted_loop_exit || fc.tainted_loop_exit || cond_tainted {
+                        loop_exit = true;
+                        loop_ctrl = true;
                     }
+                    let cur = (
+                        loop_ctrl,
+                        tainted_exprs.len(),
+                        tainted_storage.len(),
+                        *tainted_return,
+                        tainted_ret_fields.len(),
+                    );
+                    if cur == prev {
+                        break;
+                    }
+                }
+                // Consume loop exit locally; only tainted return propagates past the loop.
+                flow.tainted_return |= loop_ret;
+                if loop_exit || loop_ret {
+                    eff_ctrl = true;
                 }
             }
             Statement::Block(inner) => {
-                if propagate_stmt_taint(
+                let sub = propagate_stmt_taint(
                     module,
                     fun,
                     inner,
                     eff_ctrl,
+                    depth,
                     tainted_exprs,
                     tainted_storage,
                     tainted_return,
                     tainted_ret_fields,
-                ) {
-                    exited = true;
+                    tainted_ptr_args,
+                );
+                flow.merge(sub);
+                if sub.any() {
+                    eff_ctrl = true;
                 }
             }
             _ => {}
         }
     }
-    exited
+    flow
 }
 
 // --- Reflection extraction ---
@@ -1912,7 +2134,13 @@ fn collect_samplers(vs: &StageOutput, fs: &StageOutput) -> Result<Vec<SamplerOut
                 (-1, -1, false)
             };
             let key = (trb.group, trb.binding);
-            if out_map.contains_key(&key) {
+            if let Some(prev) = out_map.get(&key) {
+                if prev.in_vertex == is_vs && prev.in_fragment == !is_vs {
+                    return Err(format!(
+                        "texture @group({}) @binding({}) sampled with multiple samplers in the same stage is not supported",
+                        trb.group, trb.binding
+                    ));
+                }
                 return Err(format!(
                     "texture @group({}) @binding({}) sampled across both vertex and fragment stages is not supported",
                     trb.group, trb.binding
@@ -2474,6 +2702,138 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         assert!(a[0].uniform_blocks[0].in_vertex || a[0].uniform_blocks[1].in_vertex);
         assert!(a[0].uniform_blocks[0].in_fragment || a[0].uniform_blocks[1].in_fragment);
         assert_eq!(a[0].uniform_blocks[0].binding_point, a[0].uniform_blocks[1].binding_point);
+    }
+
+    #[test]
+    fn reject_flat_varying_via_nested_block_and_loop_iter() {
+        let nested = r#"
+struct Out {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) idx: u32,
+};
+@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
+    var o: Out;
+    o.pos = r;
+    o.idx = 0u;
+    loop {
+        if (r.x > 0.0) {
+            if (vi == 0u) {
+                break;
+            }
+        }
+        o.idx = 1u;
+        break;
+    }
+    return o;
+}
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
+    return vec4<f32>(f32(in.idx));
+}
+"#;
+        assert!(transpile_all(nested, &req_one("vs_t", "fs_t")).err().unwrap().contains("vertex_index"));
+
+        let cross_iter = r#"
+struct Out {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) idx: u32,
+};
+@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
+    var o: Out;
+    o.pos = r;
+    o.idx = 0u;
+    for (var i = 0u; i < 2u; i += 1u) {
+        if (i == 1u) {
+            o.idx = 1u;
+        }
+        if (vi == 0u) {
+            break;
+        }
+    }
+    return o;
+}
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
+    return vec4<f32>(f32(in.idx));
+}
+"#;
+        assert!(transpile_all(cross_iter, &req_one("vs_t", "fs_t")).err().unwrap().contains("vertex_index"));
+    }
+
+    #[test]
+    fn reject_flat_varying_via_interprocedural_private_and_ptr() {
+        let priv_helper = r#"
+var<private> g_vi: u32;
+fn set_g(x: u32) {
+    g_vi = x;
+}
+fn read_g() -> u32 {
+    return g_vi;
+}
+struct Out {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) idx: u32,
+};
+@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
+    set_g(vi);
+    var o: Out;
+    o.pos = r;
+    o.idx = read_g();
+    return o;
+}
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
+    return vec4<f32>(f32(in.idx));
+}
+"#;
+        assert!(transpile_all(priv_helper, &req_one("vs_t", "fs_t")).err().unwrap().contains("vertex_index"));
+
+        let ptr_helper = r#"
+fn write_ptr(p: ptr<function, u32>, x: u32) {
+    *p = x;
+}
+struct Out {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) @interpolate(flat) idx: u32,
+};
+@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
+    var local_v: u32 = 0u;
+    write_ptr(&local_v, vi);
+    var o: Out;
+    o.pos = r;
+    o.idx = local_v;
+    return o;
+}
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
+    return vec4<f32>(f32(in.idx));
+}
+"#;
+        assert!(transpile_all(ptr_helper, &req_one("vs_t", "fs_t")).err().unwrap().contains("vertex_index"));
+    }
+
+    #[test]
+    fn live_inputs_nested_block_and_loop_cross_iter() {
+        let wgsl = r#"
+struct Out {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) v: vec4<f32>,
+};
+@vertex fn vs_t(@location(0) r: vec4<f32>, @location(1) gate: vec4<f32>) -> Out {
+    var out_v = vec4<f32>(0.0);
+    for (var i = 0u; i < 2u; i += 1u) {
+        if (i == 1u) {
+            out_v = r;
+        }
+        if (gate.x > 0.0) {
+            break;
+        }
+    }
+    return Out(r, out_v);
+}
+@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
+    return in.v;
+}
+"#;
+        let progs = transpile_all(wgsl, &req_one("vs_t", "fs_t")).expect("transpile should succeed");
+        assert!(progs[0].vertex_attribs[0].used_in_fragment);
+        assert!(progs[0].vertex_attribs[1].used_in_fragment);
     }
 
     #[test]

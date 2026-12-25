@@ -147,13 +147,19 @@ func TestInjectFBFlipAndAssertions(t *testing.T) {
 
 func TestFindNagaDriverFlagsAndPath(t *testing.T) {
 	t.Setenv("AMBI_NAGA_DRIVER_BIN", "")
-	t.Setenv("AMBI_CARGO", "/usr/bin/false")
-	spec, err := findNagaDriver("../../../" + nagaManifestRel)
+	manifestPath := filepath.Join("..", "..", "..", filepath.FromSlash(nagaManifestRel))
 	if runtime.GOOS == "js" {
+		_, err := findNagaDriver(manifestPath)
 		if err == nil || !strings.Contains(err.Error(), "unavailable on js/wasm") {
 			t.Fatalf("expected js/wasm unavailable error, got %v", err)
 		}
 	} else {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable failed: %v", err)
+		}
+		t.Setenv("AMBI_CARGO", exe)
+		spec, err := findNagaDriver(manifestPath)
 		if err != nil {
 			t.Fatalf("findNagaDriver failed: %v", err)
 		}
@@ -245,9 +251,9 @@ func TestAssembleAssetsValidationAndPureGoCheck(t *testing.T) {
 		t.Fatalf("expected duplicate pipeline key error, got %v", err)
 	}
 
-	// Pure-Go -check must never invoke cargo even when AMBI_CARGO points to a failing executable.
+	// Pure-Go -check must never invoke cargo even when AMBI_CARGO points to a nonexistent path.
 	t.Setenv("AMBI_NAGA_DRIVER_BIN", "")
-	t.Setenv("AMBI_CARGO", "/usr/bin/false")
+	t.Setenv("AMBI_CARGO", filepath.Join(t.TempDir(), "nonexistent-cargo"))
 	if err := run("../../..", true); err != nil {
 		t.Fatalf("run(-check) must not invoke cargo: %v", err)
 	}

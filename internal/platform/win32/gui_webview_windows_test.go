@@ -130,15 +130,15 @@ func TestGUIWebViewRuntimeAMD64(t *testing.T) {
 			if err := w.HostCommand(spec.ID, platform.WebViewCommand{Kind: platform.WebViewCmdNavigate, URL: address}); err != nil {
 				t.Errorf("queue initial Navigate: %v", err)
 			}
-			if host := w.webHosts[spec.ID]; host == nil || host.ready || len(host.commands) != 1 {
+			if host := w.webHosts[spec.ID]; host == nil || host.session.isReady() || len(host.commands) != 1 {
 				t.Error("initial Navigate did not queue before controller creation")
 			}
 		})
 		h.waitFor("x64 WebView2 controller", func() bool {
-			return w.webHosts[spec.ID].ready || rec.saw(platform.WebViewEventLoad, nil)
+			return w.webHosts[spec.ID].session.isReady() || rec.saw(platform.WebViewEventLoad, nil)
 		}, rec.dump)
 		h.do(func() {
-			if !w.webHosts[spec.ID].ready {
+			if !w.webHosts[spec.ID].session.isReady() {
 				t.Errorf("x64 WebView2 controller creation failed: %s", rec.dump())
 				return
 			}
@@ -263,7 +263,7 @@ func TestGUIWebViewDiscardsStaleCreation(t *testing.T) {
 			live.Config = platform.WebViewConfig{Script: "window.injected = true;"}
 			w.SyncHosts([]platform.HostSpec{live})
 		})
-		h.waitFor("replacement controller", func() bool { return w.webHosts[live.ID].ready }, rec.dump)
+		h.waitFor("replacement controller", func() bool { return w.webHosts[live.ID].session.isReady() }, rec.dump)
 		var beforeClose int
 		h.do(func() {
 			for _, ev := range rec.events {
@@ -310,7 +310,7 @@ func TestGUIWebViewQuitDuringCreation(t *testing.T) {
 				t.Error("Quit fixture did not create the host")
 			case host.createErr != nil:
 				t.Errorf("Quit fixture could not start WebView2: %v", host.createErr)
-			case host.ready:
+			case host.session.isReady():
 				t.Error("Quit fixture finished creation before Quit")
 			case state.creating != 0:
 				t.Log("quitting with environment creation pending")

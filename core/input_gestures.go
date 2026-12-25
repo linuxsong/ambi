@@ -578,7 +578,7 @@ func (r *inputRouter) handleContextMenuOnDown(chain []NodeID, ev PointerEvent, b
 			r.finalizeContextMenuTakeover(ev.PointerID, ev.Type, ev.Button, btnIdx, mask, ev.Position)
 		}
 	}()
-	consumed := r.dispatchContextMenu(chain, chain[len(chain)-1], nil, ev.Modifiers, ev.Position)
+	consumed := r.dispatchContextMenu(chain, chain[len(chain)-1], nil, ContextMenuPointer, ev.Modifiers, ev.Position)
 	if !consumed && !r.dispatchRevoked() {
 		keepNormal = true
 		return false
@@ -618,7 +618,7 @@ func (r *inputRouter) finalizeContextMenuTakeover(id PointerID, typ PointerType,
 	}
 }
 
-func (r *inputRouter) dispatchContextMenu(chain []NodeID, anchorID NodeID, filterAnchor *RenderNode, mods Modifiers, pos Point) bool {
+func (r *inputRouter) dispatchContextMenu(chain []NodeID, anchorID NodeID, filterAnchor *RenderNode, source ContextMenuSource, mods Modifiers, pos Point) bool {
 	t := r.tree()
 	if t == nil {
 		return false
@@ -637,7 +637,11 @@ func (r *inputRouter) dispatchContextMenu(chain []NodeID, anchorID NodeID, filte
 			return false
 		}
 		n := t.arena.resolve(id)
-		if !nodeEligibleForPointer(n) || !nodeHasContextMenuHandler(n) {
+		eligible := nodeEligibleForPointer(n)
+		if source == ContextMenuKeyboard {
+			eligible = nodeEligibleForKeyOrAction(n)
+		}
+		if !eligible || !nodeHasContextMenuHandler(n) {
 			continue
 		}
 		if filterAnchor != nil && !isDescendantOrSelf(filterAnchor, n) {
@@ -647,7 +651,7 @@ func (r *inputRouter) dispatchContextMenu(chain []NodeID, anchorID NodeID, filte
 		onMenu := ic.onContextMenu
 		wraps := ic.wrapContextMenus
 		ev := ContextMenuEvent{
-			Source:     ContextMenuPointer,
+			Source:     source,
 			Modifiers:  mods,
 			AnchorNode: anchorID,
 			AnchorRect: anchorRect,

@@ -26,19 +26,20 @@ var (
 
 // Window owns a retained node tree, four-stage frame pipeline, and exported scene.
 type Window struct {
-	id           uint64
-	app          *App
-	pipeline     *framePipeline
-	fonts        *text.FontSystem
-	active       bool
-	hidden       bool
-	closed       bool
-	headless     bool
-	hideGen      uint64
-	onNeedsFrame func()
-	input        inputRouter
-	focus        focusState
-	errLedger    errorLedger
+	id             uint64
+	app            *App
+	pipeline       *framePipeline
+	fonts          *text.FontSystem
+	active         bool
+	hidden         bool
+	closed         bool
+	headless       bool
+	hideGen        uint64
+	onNeedsFrame   func()
+	input          inputRouter
+	focus          focusState
+	errLedger      errorLedger
+	mountedActions map[string]windowAction
 }
 
 func (w *Window) flushPostEventsIfSafe() {
@@ -495,6 +496,9 @@ func (hc *headlessCore) Close() {
 		return
 	}
 	win.closed = true
+	if app != nil {
+		app.removeWindowActions(win)
+	}
 	win.input.retireAll(deliverySilent)
 	pipe := win.pipeline
 	finalized := false
@@ -856,6 +860,35 @@ func (hc *headlessCore) SendPointer(ev corebridge.PointerInput) {
 		return
 	}
 	hc.win.sendPointer(mapBridgePointerToCore(ev))
+}
+
+func (hc *headlessCore) SendKey(ev corebridge.KeyInput) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendKey(KeyEvent{
+		Key:       KeyName(ev.Key),
+		Text:      ev.Text,
+		Modifiers: mapBridgeModifiers(ev.Modifiers),
+		Repeat:    ev.Repeat,
+	})
+}
+
+func (hc *headlessCore) FocusOrder() []uint64 {
+	if hc.isClosed() || hc.win.pipeline == nil || hc.win.pipeline.tree == nil {
+		return nil
+	}
+	t := hc.win.pipeline.tree
+	var buf [32]NodeID
+	stops := collectTabStops(t, t.rootNode(), buf[:0])
+	if len(stops) == 0 {
+		return nil
+	}
+	out := make([]uint64, len(stops))
+	for i, id := range stops {
+		out[i] = uint64(id)
+	}
+	return out
 }
 
 func (hc *headlessCore) SetWindowActive(active bool) {

@@ -18,23 +18,37 @@ const (
 	flushRunning
 )
 
+type pendingInputKind uint8
+
+const (
+	inputKindPointer pendingInputKind = iota + 1
+	inputKindKey
+)
+
+type pendingInput struct {
+	kind    pendingInputKind
+	pointer PointerEvent
+	key     KeyEvent
+}
+
 type discreteFlushState struct {
 	phase       discreteFlushPhase
 	aborted     bool
+	triggerKind pendingInputKind
 	triggerID   PointerID
 	triggerType PointerType
 	triggerBtn  PointerButton
 }
 
 type pendingInputQueue struct {
-	events      []PointerEvent
+	events      []pendingInput
 	head        int
 	draining    bool
 	overflow    bool
 	diagnostics []error
 }
 
-var errPendingInputQueueOverflow = errors.New("core: pending input queue overflow; active pointer streams canceled")
+var errPendingInputQueueOverflow = errors.New("core: pending input queue overflow; pending inputs canceled")
 
 func (w *Window) canWakeHost() bool {
 	return w != nil && !w.closed && w.pipeline != nil
@@ -153,6 +167,15 @@ func canonicalizePointerInput(ev PointerEvent) (PointerEvent, bool) {
 	return ev, true
 }
 
+func canonicalizeKeyInput(ev KeyEvent) (KeyEvent, bool) {
+	ev.Target = 0
+	ev.Modifiers &= modifierKnownMask
+	if !validKey(ev.Key) {
+		return ev, false
+	}
+	return ev, true
+}
+
 func (w *Window) sendPointer(ev PointerEvent) {
 	if !w.isLiveActive() {
 		return
@@ -162,22 +185,42 @@ func (w *Window) sendPointer(ev PointerEvent) {
 		return
 	}
 	r := &w.input
+	in := pendingInput{kind: inputKindPointer, pointer: canon}
 	if w.hidden {
 		if !r.hasRetainedButtons() || (canon.Phase != PointerUp && canon.Phase != PointerCancel) {
 			return
 		}
 		if !r.canAcceptSyncInputIgnoringHidden() {
-			r.enqueuePendingInput(canon)
+			r.enqueuePendingInput(in)
 			return
 		}
 		r.consumeRetainedRelease(canon)
 		return
 	}
 	if !r.canAcceptSyncInput() {
-		r.enqueuePendingInput(canon)
+		r.enqueuePendingInput(in)
 		return
 	}
 	if deferred := w.dispatchPointerSync(canon); deferred {
+		return
+	}
+	w.drainPendingInputsAtSafeExit()
+}
+
+func (w *Window) sendKey(ev KeyEvent) {
+	if !w.isVisibleActive() {
+		return
+	}
+	canon, ok := canonicalizeKeyInput(ev)
+	if !ok {
+		return
+	}
+	r := &w.input
+	if !r.canAcceptSyncInput() {
+		r.enqueuePendingInput(pendingInput{kind: inputKindKey, key: canon})
+		return
+	}
+	if deferred := w.dispatchKeySync(canon); deferred {
 		return
 	}
 	w.drainPendingInputsAtSafeExit()
@@ -200,7 +243,7 @@ func (r *inputRouter) triggerPendingOverflow() {
 	r.wakeIfNeeded(true)
 }
 
-func (r *inputRouter) enqueuePendingInput(ev PointerEvent) {
+func (r *inputRouter) enqueuePendingInput(ev pendingInput) {
 	if r.queue.overflow {
 		return
 	}
@@ -212,7 +255,7 @@ func (r *inputRouter) enqueuePendingInput(ev PointerEvent) {
 	r.wakeIfNeeded(true)
 }
 
-func (r *inputRouter) pushFrontPendingInput(ev PointerEvent) {
+func (r *inputRouter) pushFrontPendingInput(ev pendingInput) {
 	if len(r.queue.events)-r.queue.head >= maxPendingInputsCap {
 		r.triggerPendingOverflow()
 		return
@@ -271,16 +314,24 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			break
 		}
 		ev := r.queue.events[r.queue.head]
-		r.queue.events[r.queue.head] = PointerEvent{}
+		r.queue.events[r.queue.head] = pendingInput{}
 		r.queue.head++
 		if w.hidden {
-			if r.hasRetainedButtons() {
-				r.consumeRetainedRelease(ev)
+			if ev.kind == inputKindPointer && r.hasRetainedButtons() {
+				r.consumeRetainedRelease(ev.pointer)
 				drained++
 			}
 			continue
 		}
-		deferred := w.dispatchPointerSync(ev)
+		var deferred bool
+		switch ev.kind {
+		case inputKindPointer:
+			deferred = w.dispatchPointerSync(ev.pointer)
+		case inputKindKey:
+			deferred = w.dispatchKeySync(ev.key)
+		default:
+			continue
+		}
 		if deferred {
 			break
 		}
@@ -291,13 +342,16 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 	}
 }
 
-func (w *Window) prepareDiscreteInput(ev PointerEvent) bool {
+func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	r := &w.input
 	r.flush = discreteFlushState{
 		phase:       flushDraining,
-		triggerID:   ev.PointerID,
-		triggerType: ev.Type,
-		triggerBtn:  ev.Button,
+		triggerKind: in.kind,
+	}
+	if in.kind == inputKindPointer {
+		r.flush.triggerID = in.pointer.PointerID
+		r.flush.triggerType = in.pointer.Type
+		r.flush.triggerBtn = in.pointer.Button
 	}
 	flushed := false
 	completed := false
@@ -405,7 +459,7 @@ func (r *inputRouter) retireForFlushAbort() {
 	for i := range r.pointers {
 		s := &r.pointers[i]
 		keep := s.downButtons
-		if s.id == r.flush.triggerID && s.typ == r.flush.triggerType {
+		if r.flush.triggerKind == inputKindPointer && s.id == r.flush.triggerID && s.typ == r.flush.triggerType {
 			trigMask, _ := r.flush.triggerBtn.Mask()
 			keep &^= trigMask
 		}

@@ -84,6 +84,10 @@ func (w *window) BeginHostFrame(specs []platform.HostSpec) func(bool) {
 	}
 }
 
+func (h *webHost) isMountedForLayout() bool {
+	return h.container != 0 && (h.session.hasMountedView() || h.session.isBrowserLost())
+}
+
 func (w *window) layoutWebHosts(specs []platform.HostSpec) {
 	if len(w.webHosts) == 0 {
 		w.webOrder = nil
@@ -98,7 +102,7 @@ func (w *window) layoutWebHosts(specs []platform.HostSpec) {
 	for _, s := range specs {
 		h := w.webHosts[s.ID]
 		cfg, _ := s.Config.(platform.WebViewConfig)
-		if h == nil || !h.ready || s.Kind != platform.HostWebView || cfg != h.cfg {
+		if h == nil || !h.isMountedForLayout() || s.Kind != platform.HostWebView || cfg != h.cfg {
 			continue
 		}
 		ordered = append(ordered, placement{h, s, h.preparePlacement(s)})
@@ -114,7 +118,7 @@ func (w *window) layoutWebHosts(specs []platform.HostSpec) {
 		}
 	})
 	for _, h := range w.webHosts {
-		if h.ready && !slices.ContainsFunc(ordered, func(item placement) bool { return item.host == h }) {
+		if h.isMountedForLayout() && !slices.ContainsFunc(ordered, func(item placement) bool { return item.host == h }) {
 			call(procShowWindow, h.container, swHide)
 			h.applyPlacement(platform.HostSpec{}, webPlacement{})
 		}
@@ -167,7 +171,7 @@ func (h *webHost) preparePlacement(s platform.HostSpec) webPlacement {
 	scale := h.w.scale()
 	container, bounds := webViewPlacement(s.Rect, s.Clip, scale)
 	next := webPlacement{container: container, bounds: bounds}
-	next.visible = !h.terminated && !container.empty() && !bounds.empty() &&
+	next.visible = h.session.isReady() && !container.empty() && !bounds.empty() &&
 		(s.Mode == platform.HostLive || s.Mode == platform.HostSnapshot)
 	next.interactive = next.visible && s.Mode == platform.HostLive && !s.Disabled && s.Cutout.Empty()
 	if !next.visible {

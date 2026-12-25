@@ -54,13 +54,13 @@ func (a *fakeWebAccel) close() { a.pinner.Unpin() }
 
 func (a *fakeWebAccel) send(h *webHost, kind, vk, lparam uint32) bool {
 	a.kind, a.vk, a.lparam, a.handled = kind, vk, lparam, false
-	h.webAccelerator(comObject(uintptr(unsafe.Pointer(a))))
+	h.webAccelerator(h.events, comObject(uintptr(unsafe.Pointer(a))))
 	return a.handled
 }
 
 type fakeWebController struct {
 	vtable uintptr
-	vt     [16]uintptr
+	vt     [28]uintptr
 	moves  int
 	pinner runtime.Pinner
 }
@@ -254,6 +254,7 @@ func TestWebMenuTrackingGatesAndSettlement(t *testing.T) {
 		spec:      platform.HostSpec{ID: "h1", Kind: platform.HostWebView},
 		applied:   platform.HostSpec{ID: "h1", Kind: platform.HostWebView, Focus: true},
 		placement: webPlacement{visible: true, interactive: true},
+		session:   webSession{phase: webPhaseReady, epoch: 1},
 		container: 0x1001,
 	}
 	host2 := &webHost{
@@ -261,6 +262,7 @@ func TestWebMenuTrackingGatesAndSettlement(t *testing.T) {
 		spec:           platform.HostSpec{ID: "h2", Kind: platform.HostWebView},
 		applied:        platform.HostSpec{ID: "h2", Kind: platform.HostWebView, Focus: true},
 		placement:      webPlacement{visible: true, interactive: true},
+		session:        webSession{phase: webPhaseReady, epoch: 1},
 		focusRequested: true,
 		container:      0x1002,
 	}
@@ -377,6 +379,8 @@ func TestWebMenuTrackingGatesAndSettlement(t *testing.T) {
 	defer ctrl2.close()
 	host1.controller, host1.applied.Focus = ctrl1.obj(), false
 	host2.controller, host2.applied.Focus = ctrl2.obj(), false
+	host1.placement = webPlacement{visible: true, interactive: true}
+	host2.placement = webPlacement{visible: true, interactive: true}
 	wA.hwnd = fg
 	wA.focused = false
 	wA.webActivation(true) // queued while wA.webFocused == host1
@@ -422,6 +426,8 @@ func TestWebMenuLateKeyReleasePairing(t *testing.T) {
 		w:         w,
 		spec:      platform.HostSpec{ID: "web"},
 		placement: webPlacement{visible: true, interactive: true},
+		session:   webSession{phase: webPhaseReady, epoch: 1},
+		events:    &webEventGroup{},
 	}
 	w.webHosts = map[string]*webHost{"web": host}
 	w.webFocused = host
@@ -593,25 +599,24 @@ func TestWebFocusOutSurvivesTerminatedReloadAndDropsIfRefocused(t *testing.T) {
 		ready: true,
 	}
 	host := &webHost{
-		w:          w,
-		spec:       platform.HostSpec{ID: "web"},
-		generation: 1,
-		logicalGen: 1,
+		w:       w,
+		spec:    platform.HostSpec{ID: "web"},
+		session: webSession{phase: webPhaseReady, epoch: 1},
 	}
 	w.webHosts = map[string]*webHost{"web": host}
 	w.webFocused = host
 	w.webMenuFocus = menuWebFocusBorrowed
 
 	// 1. Focus loss queued during termination/menu borrow must survive a same-turn
-	// Reload advancing logicalGen so UI focus does not stay stuck on the WebView.
+	// Reload advancing epoch so UI focus does not stay stuck on the WebView.
 	host.clearWebFocus(0)
 	if w.webFocused != nil {
 		t.Fatalf("clearWebFocus left w.webFocused=%v", w.webFocused)
 	}
-	host.logicalGen++ // simulates same-turn Terminated -> Reload
+	host.session.bumpEpoch() // simulates same-turn Terminated -> Reload
 	p.runPosted()
 	if !rec.saw(platform.WebViewEventFocusOut, func(ev platform.WebViewEvent) bool { return ev.Delta == 0 }) {
-		t.Fatalf("FocusOut was dropped after logicalGen bump: %s", rec.dump())
+		t.Fatalf("FocusOut was dropped after epoch bump: %s", rec.dump())
 	}
 
 	// 2. If the same host regains focus before the queued FocusOut runs, drop the stale FocusOut.
@@ -646,11 +651,10 @@ func TestWebMenuAcceleratorBlockedAcrossTerminationAndStaleDispatch(t *testing.T
 		menu:  1,
 	}
 	host := &webHost{
-		w:          w,
-		spec:       platform.HostSpec{ID: "web"},
-		placement:  webPlacement{visible: true, interactive: true},
-		generation: 2,
-		logicalGen: 3,
+		w:         w,
+		spec:      platform.HostSpec{ID: "web"},
+		placement: webPlacement{visible: true, interactive: true},
+		session:   webSession{phase: webPhaseReady, epoch: 2},
 	}
 	w.webHosts = map[string]*webHost{"web": host}
 	w.webFocused = host
@@ -659,7 +663,7 @@ func TestWebMenuAcceleratorBlockedAcrossTerminationAndStaleDispatch(t *testing.T
 	defer accel.close()
 
 	// 1. Terminated host must not enqueue a menu accelerator callback at all.
-	host.terminated = true
+	host.session.phase = webPhaseTerminated
 	p.queue = nil
 	host.webMenuAccelerator(comObject(uintptr(unsafe.Pointer(accel))), 'F')
 	if len(p.queue) != 0 || w.webMenuReq.seq != 0 {
@@ -667,8 +671,8 @@ func TestWebMenuAcceleratorBlockedAcrossTerminationAndStaleDispatch(t *testing.T
 	}
 
 	// 2. Queued accelerator callback before markTerminated cleanup must be rejected
-	// once markTerminated advances logicalGen and sets terminated=true.
-	host.terminated = false
+	// once markTerminated advances epoch and enters Terminated.
+	host.session.phase = webPhaseReady
 	p.queue = nil
 	host.webMenuAccelerator(comObject(uintptr(unsafe.Pointer(accel))), 'F')
 	if len(p.queue) != 1 {
@@ -684,16 +688,14 @@ func TestWebMenuAcceleratorBlockedAcrossTerminationAndStaleDispatch(t *testing.T
 			w.webMenuReq, w.menuHolds, p.menuWindow)
 	}
 
-	// 3. Posted wmAmbiWebMenu request is invalidated by markTerminated, generation bump,
+	// 3. Posted wmAmbiWebMenu request is invalidated by markTerminated, epoch bump,
 	// focus loss, or mismatched sequence before trackMenu runs.
-	host.terminated = false
-	host.logicalGen = 10
+	host.session = webSession{phase: webPhaseReady, epoch: 10}
 	w.webMenuReq = webMenuRequest{
-		seq:        7,
-		host:       host,
-		generation: host.generation,
-		logicalGen: host.logicalGen,
-		mnemonic:   'F',
+		seq:      7,
+		host:     host,
+		epoch:    host.session.epoch,
+		mnemonic: 'F',
 	}
 	// Mismatched sequence does not consume or open.
 	w.handle(wmAmbiWebMenu, 6, 0)
@@ -709,14 +711,13 @@ func TestWebMenuAcceleratorBlockedAcrossTerminationAndStaleDispatch(t *testing.T
 	if w.menuHolds != 0 || p.menuWindow != nil {
 		t.Fatalf("terminated wmAmbiWebMenu opened menu: holds=%d menuWindow=%v", w.menuHolds, p.menuWindow)
 	}
-	// Stale generation on matching seq consumes the slot without opening menu.
-	host.terminated = false
+	// Stale epoch on matching seq consumes the slot without opening menu.
+	host.session.phase = webPhaseReady
 	w.webMenuReq = webMenuRequest{
-		seq:        8,
-		host:       host,
-		generation: host.generation,
-		logicalGen: host.logicalGen - 1,
-		mnemonic:   'F',
+		seq:      8,
+		host:     host,
+		epoch:    host.session.epoch - 1,
+		mnemonic: 'F',
 	}
 	w.handle(wmAmbiWebMenu, 8, 0)
 	if w.webMenuReq.seq != 0 || w.menuHolds != 0 || p.menuWindow != nil {

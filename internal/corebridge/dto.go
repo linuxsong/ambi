@@ -93,6 +93,14 @@ type PointerInput struct {
 	ContactH  float32
 }
 
+// KeyInput carries pure-value keyboard input from dev drivers to core.
+type KeyInput struct {
+	Key       string
+	Text      string
+	Modifiers uint8
+	Repeat    bool
+}
+
 // Rect is a pure-value rectangle in logical coordinates.
 type Rect struct {
 	X, Y, Width, Height float32

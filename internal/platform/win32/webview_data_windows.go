@@ -73,6 +73,8 @@ type webDataClear struct {
 	environment comObject // borrowed identity, reset before the environment can be reused
 	parent      uintptr
 	controller  comObject
+	core        comObject
+	failedSub   webEventSub
 	done        func(error)
 }
 
@@ -129,7 +131,7 @@ func (r *webDataClear) createController() error {
 	handler, err := newCOMHandler(iidWebControllerCompleted, func(hr, value uintptr) uint32 {
 		err := webCreationError("create WebView2 data controller", uint32(hr), value)
 		controller := comObject(value)
-		if r.environment == 0 {
+		if _, live := r.p.webView.clearing[r]; !live || r.environment == 0 {
 			if controller != 0 {
 				controller.call(webCloseController)
 			}
@@ -158,21 +160,42 @@ func (r *webDataClear) clearData() error {
 		return err
 	}
 	defer core.release()
+	if _, live := r.p.webView.clearing[r]; !live || r.environment == 0 {
+		return errWebTerminated
+	}
+	// Hold our own Core reference until finish() unsubscribes failedSub.
+	core.call(unknownAddRef)
+	r.core = core
 	// The clearing controller may be the only WebView in the application.
+	// Read r.environment dynamically so a retired request invalidated before
+	// finish() unsubscribes cannot pass a reused COM address to webBrowserExited.
 	failedHandler, err := newCOMHandler(iidWebProcessFailed, func(_, args uintptr) uint32 {
 		if kind, ok := webUint(comObject(args), webProcessFailedKind); ok && kind == 0 {
-			r.p.webBrowserExited(r.environment)
+			if env := r.environment; env != 0 {
+				r.p.webBrowserExited(env)
+			}
 		}
 		return 0
 	})
 	if err != nil {
 		return err
 	}
-	defer failedHandler.release()
-	var token int64 // Controller.Close removes the subscription.
+	var token int64
 	if hr := core.call(webAddProcessFailed, uintptr(failedHandler), uintptr(unsafe.Pointer(&token))); failed(hr) {
+		failedHandler.release()
 		return hresultError("add_ProcessFailed", hr)
 	}
+	sub := webEventSub{
+		object:       core,
+		removeMethod: webAddProcessFailed + 1,
+		token:        token,
+		handler:      failedHandler,
+	}
+	if _, live := r.p.webView.clearing[r]; !live || r.environment == 0 {
+		unbindWebEventSub(&sub)
+		return errWebTerminated
+	}
+	r.failedSub = sub
 	core13 := core.query(&iidWebCore13)
 	if core13 == 0 {
 		return platform.ErrUnsupported
@@ -214,13 +237,22 @@ func (r *webDataClear) finish(err error) {
 	if err == nil && r.environment == 0 {
 		err = errWebTerminated
 	}
-	r.environment = 0
-	if r.controller != 0 {
-		r.controller.call(webCloseController)
-		r.controller.release()
+	failedSub := r.failedSub
+	controller, core, parent := r.controller, r.core, r.parent
+	r.failedSub = webEventSub{}
+	r.controller, r.core, r.parent, r.environment = 0, 0, 0, 0
+	unbindWebEventSub(&failedSub)
+	if controller != 0 {
+		controller.call(webCloseController)
 	}
-	if r.parent != 0 {
-		call(procDestroyWindow, r.parent)
+	if core != 0 {
+		core.release()
+	}
+	if controller != 0 {
+		controller.release()
+	}
+	if parent != 0 {
+		call(procDestroyWindow, parent)
 	}
 	if r.done != nil {
 		r.p.enterUI()

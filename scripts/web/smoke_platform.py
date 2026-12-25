@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""End-to-end Playwright cross-browser acceptance test for ADR-084 stage 1B-2.
+"""End-to-end Playwright cross-browser acceptance test for ADR-084 stage 2A-1.
 
 Runs:
   1. Chromium Session A (hardware Metal WebGPU + 1B-1 + stageInput1B2 + 5.2s idle + Quit)
   2. Chromium Session B (width=641 ShowFatalMessage error page)
-  3. Firefox Nightly Session C (width=643 no-WebGPU pure input smoke)
-  4. WebKit Session C (width=643 no-WebGPU pure input smoke)
-  5. Chromium -tags ambi_metrics bundle (real Event.Time + FrameInfo.Target isolation)
+  3. Chromium -tags ambi_metrics bundle (real Event.Time + FrameInfo.Target isolation)
+  4. Chromium Session D (width=645 EditContext IME, FocusArbiter, Secure, multiline, 60 KiB cap)
+  5. Chromium Session D (separate instance with --disable-blink-features=EditContext for real CDP textarea IME)
+  6. Firefox Nightly Session C + Session D (synthetic DOM IME boundary; no CDP)
+  7. WebKit Session C + Session D (synthetic DOM IME boundary; no CDP)
 """
 
 from __future__ import annotations
@@ -784,6 +786,258 @@ def run_session_c(browser, browser_name: str, url: str) -> None:
     print(f"SESSION_C_PASS browser={browser_name}", flush=True)
 
 
+def run_session_d_ime(browser, label: str, url: str, expect_backend: str, use_cdp: bool = False, hide_edit_context: bool = False) -> None:
+    parsed = urlparse(url)
+    blocked_urls: list[str] = []
+    logs: list[str] = []
+    errors: list[str] = []
+
+    context = browser.new_context(viewport={"width": 645, "height": 480})
+    context.add_init_script(MAIN_PROBE_INIT)
+    if hide_edit_context:
+        context.add_init_script("""(() => {
+          window.__editContextBeforeHide = typeof window.EditContext;
+          Object.defineProperty(window, 'EditContext', { value: undefined, configurable: true, writable: true });
+        })();""")
+    install_routes(context, parsed.hostname or "127.0.0.1", blocked_urls, inject_worker_probe=False)
+    page = context.new_page()
+    cdp = context.new_cdp_session(page) if use_cdp else None
+    page.on("console", lambda msg: (
+        logs.append(msg.text),
+        print(f"[D-{label}:{msg.type}] {msg.text}", flush=True),
+        errors.append(msg.text) if msg.type == "error" else None,
+    ))
+    page.on("pageerror", lambda err: (errors.append(str(err)), print(f"[D-{label}:pageerror] {err}", flush=True)))
+
+    page.goto(url, wait_until="domcontentloaded")
+    wait_for_marker(page, logs, "SMOKE_SESSION_D_READY")
+    page.wait_for_function(
+        "() => { const s = window.__ambiHostController.getState(); return s.canvasVisible && s.textBridgeActive && s.textBridgeSessionGen >= 1; }",
+        timeout=5000,
+    )
+
+    state0 = page.evaluate("() => window.__ambiHostController.getState()")
+    assert state0["textBridgeBackend"] == expect_backend, f"({label}) backend={state0['textBridgeBackend']} want={expect_backend}"
+    if hide_edit_context:
+        before_hide = page.evaluate("() => window.__editContextBeforeHide")
+        after_hide = page.evaluate("() => typeof window.EditContext")
+        assert before_hide in ("function", "undefined") and after_hide == "undefined", (before_hide, after_hide)
+        print(f"[D-{label}] editContext_before_hide={before_hide} after_hide={after_hide}", flush=True)
+    if expect_backend == "editcontext":
+        assert page.evaluate("() => Boolean(document.querySelector('canvas').editContext)") is True
+        assert page.evaluate("() => document.querySelectorAll('textarea').length") == 0
+    else:
+        assert page.evaluate("() => document.querySelectorAll('textarea').length") == 1
+        assert page.evaluate("() => document.activeElement?.tagName") == "TEXTAREA"
+        # Clicking canvas must not steal focus from the hidden textarea; wait for
+        # PointerUp FIFO roundtrip before reading activeElement.
+        click_mark = len(logs)
+        page.mouse.click(100, 100)
+        wait_for_marker(page, logs, "SMOKE_PTR phase=3", since=click_mark)
+        assert page.evaluate("() => document.activeElement?.tagName") == "TEXTAREA", f"({label}) canvas click stole focus"
+
+    # 1. Chinese composition (including mid-composition caret) -> commit and cancel.
+    mark = len(logs)
+    if use_cdp:
+        assert cdp is not None
+        cdp.send("Input.imeSetComposition", {"text": "nihao", "selectionStart": 2, "selectionEnd": 2})
+        wait_for_marker(page, logs, 'SMOKE_PREEDIT text="nihao" caret=2', since=mark)
+        cdp.send("Input.insertText", {"text": "你好"})
+        wait_for_marker(page, logs, 'SMOKE_TEXT text="你好" bytes=6', since=mark)
+
+        cancel_mark = len(logs)
+        cdp.send("Input.imeSetComposition", {"text": "zhong", "selectionStart": 5, "selectionEnd": 5})
+        wait_for_marker(page, logs, 'SMOKE_PREEDIT text="zhong" caret=5', since=cancel_mark)
+        cdp.send("Input.imeSetComposition", {"text": "", "selectionStart": 0, "selectionEnd": 0})
+        wait_for_marker(page, logs, 'SMOKE_PREEDIT text="" caret=0', since=cancel_mark)
+    else:
+        # Firefox/WebKit lack CDP Input.imeSetComposition; dispatch standard DOM
+        # CompositionEvent + InputEvent(isComposing=true) in browser event order.
+        page.evaluate("""() => {
+          const ta = document.querySelector('textarea');
+          ta.focus();
+          ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+          ta.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: 'ni' }));
+          ta.value = 'nihao';
+          ta.setSelectionRange(2, 2);
+          ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertCompositionText', isComposing: true }));
+          ta.value = '你好';
+          ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '你好' }));
+        }""")
+        wait_for_marker(page, logs, 'SMOKE_PREEDIT text="nihao" caret=2', since=mark)
+        wait_for_marker(page, logs, 'SMOKE_TEXT text="你好" bytes=6', since=mark)
+
+        cancel_mark = len(logs)
+        page.evaluate("""() => {
+          const ta = document.querySelector('textarea');
+          ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
+          ta.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: 'zhong' }));
+          ta.value = '';
+          ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '' }));
+        }""")
+        wait_for_marker(page, logs, 'SMOKE_PREEDIT text="zhong" caret=5', since=cancel_mark)
+        wait_for_marker(page, logs, 'SMOKE_PREEDIT text="" caret=0', since=cancel_mark)
+
+    # Composing keydown (keyCode=229) suppresses trailing non-composing keyup on textarea backends.
+    sup_mark = None
+    if expect_backend == "textarea":
+        sup_mark = len(logs)
+        page.evaluate("""() => {
+          const ta = document.querySelector('textarea');
+          const kd = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 229, bubbles: true });
+          if (kd.keyCode !== 229) {
+            Object.defineProperty(kd, 'keyCode', { value: 229 });
+          }
+          if (kd.keyCode !== 229) {
+            throw new Error('failed to construct keyCode=229 KeyboardEvent: ' + kd.keyCode);
+          }
+          ta.dispatchEvent(kd);
+          ta.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+        }""")
+
+    # 2. Plain single key typing produces exactly one SMOKE_TEXT (and drains any prior FIFO events).
+    plain_mark = len(logs)
+    page.keyboard.type("a")
+    wait_for_marker(page, logs, 'SMOKE_TEXT text="a" bytes=1', since=plain_mark)
+    if sup_mark is not None:
+        assert not any('SMOKE_KEY down=false key="enter"' in ln for ln in logs[sup_mark:]), f"({label}) orphan keyup leaked: {logs[sup_mark:]}"
+
+    # 3. Handler.Key() returning true suppresses Text delivery via [8]uint16 ring;
+    #    F7 / F2 serve as strict FIFO drain barriers for steps 2 and 3.
+    con_mark = len(logs)
+    page.keyboard.press("F7")
+    wait_for_marker(page, logs, "SMOKE_D_CONSUME_ARMED", since=con_mark)
+    a_texts = [ln for ln in logs[plain_mark:] if 'SMOKE_TEXT text="a"' in ln]
+    assert len(a_texts) == 1, f"({label}) double-typed 'a': {a_texts}"
+
+    page.keyboard.type("x")
+    wait_for_marker(page, logs, 'SMOKE_D_CONSUMED key="x"', since=con_mark)
+
+    # 4. Field switch (F2) rebuilds sessionGen (and clears old EditContext plaintext/selection).
+    # Populate old EditContext without starting an active composition (composing keys are
+    # intentionally swallowed in handleKeyDown), verify it is non-empty, then switch via F2.
+    if expect_backend == "editcontext":
+        pre_ec1 = page.evaluate("""() => {
+          const ec = document.querySelector('canvas').editContext;
+          ec.updateText(0, ec.text.length, 'oldpre');
+          ec.updateSelection(3, 6);
+          window.__oldEC1 = ec;
+          return { text: ec.text, start: ec.selectionStart, end: ec.selectionEnd };
+        }""")
+        assert pre_ec1 == {"text": "oldpre", "start": 3, "end": 6}, pre_ec1
+    gen_before = page.evaluate("() => window.__ambiHostController.getState().textBridgeSessionGen")
+    sw_mark = len(logs)
+    page.keyboard.press("F2")
+    wait_for_marker(page, logs, "SMOKE_D_FIELD id=fieldB", since=sw_mark)
+    assert not any('SMOKE_TEXT text="x"' in ln for ln in logs[con_mark:]), f"({label}) consumed key leaked Text: {logs[con_mark:]}"
+    page.wait_for_function(f"() => window.__ambiHostController.getState().textBridgeSessionGen > {gen_before}", timeout=5000)
+    if expect_backend == "editcontext":
+        old_ec1 = page.evaluate("() => ({ text: window.__oldEC1.text, start: window.__oldEC1.selectionStart, end: window.__oldEC1.selectionEnd })")
+        assert old_ec1 == {"text": "", "start": 0, "end": 0}, f"({label}) old EditContext not cleared on rebuild: {old_ec1}"
+    else:
+        assert page.evaluate("() => document.querySelector('textarea').enterKeyHint") == "enter"
+
+    # 4b. Multiline fieldB preserves '\n' from TextBridge commit, while physical Enter
+    #     still routes solely through Handler.Key("enter") without emitting Text("\n").
+    ml_mark = len(logs)
+    if use_cdp:
+        assert cdp is not None
+        cdp.send("Input.insertText", {"text": "行1\n行2"})
+    else:
+        page.evaluate("""() => {
+          const ta = document.querySelector('textarea');
+          ta.focus();
+          ta.value = '行1\\n行2';
+          ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+        }""")
+    wait_for_marker(page, logs, 'SMOKE_TEXT text="行1\\n行2" bytes=9', since=ml_mark)
+    enter_mark = len(logs)
+    page.keyboard.press("Enter")
+    wait_for_marker(page, logs, 'SMOKE_KEY down=true key="enter"', since=enter_mark)
+
+    # Switch to Secure (F3): drains Enter FIFO barrier and clears old EditContext plaintext/selection.
+    if expect_backend == "editcontext":
+        pre_ec2 = page.evaluate("""() => {
+          const ec = document.querySelector('canvas').editContext;
+          ec.updateText(0, ec.text.length, 'secpre');
+          ec.updateSelection(2, 4);
+          window.__oldEC2 = ec;
+          return { text: ec.text, start: ec.selectionStart, end: ec.selectionEnd };
+        }""")
+        assert pre_ec2 == {"text": "secpre", "start": 2, "end": 4}, pre_ec2
+    sec_mark = len(logs)
+    page.keyboard.press("F3")
+    wait_for_marker(page, logs, "SMOKE_D_FIELD id=secure", since=sec_mark)
+    assert not any('SMOKE_TEXT text="\\n"' in ln for ln in logs[enter_mark:]), f"({label}) physical Enter leaked Text newline: {logs[enter_mark:]}"
+    page.wait_for_function("() => !window.__ambiHostController.getState().textBridgeActive", timeout=5000)
+    if expect_backend == "editcontext":
+        assert page.evaluate("() => document.querySelector('canvas').editContext == null") is True
+        old_ec2 = page.evaluate("() => ({ text: window.__oldEC2.text, start: window.__oldEC2.selectionStart, end: window.__oldEC2.selectionEnd })")
+        assert old_ec2 == {"text": "", "start": 0, "end": 0}, f"({label}) old EditContext not cleared on Secure: {old_ec2}"
+    else:
+        assert page.evaluate("() => document.querySelectorAll('textarea').length") == 0
+    page.keyboard.type("p")
+    wait_for_marker(page, logs, 'SMOKE_TEXT text="p" bytes=1', since=sec_mark)
+
+    # 5. Switch back to fieldA (F1), verify external focus loss & click-canvas auto-revive.
+    f1_mark = len(logs)
+    page.keyboard.press("F1")
+    wait_for_marker(page, logs, "SMOKE_D_FIELD id=fieldA", since=f1_mark)
+    page.wait_for_function("() => window.__ambiHostController.getState().textBridgeActive", timeout=5000)
+
+    foc_mark = len(logs)
+    page.evaluate("""() => {
+      const btn = document.createElement('button');
+      btn.id = 'ext-focus-btn';
+      btn.textContent = 'External';
+      document.body.appendChild(btn);
+      btn.focus();
+    }""")
+    wait_for_marker(page, logs, "SMOKE_FOCUS focused=false", since=foc_mark)
+    page.wait_for_function("() => !window.__ambiHostController.getState().textBridgeActive", timeout=5000)
+    page.evaluate("() => document.getElementById('ext-focus-btn').remove()")
+    page.mouse.click(120, 120)
+    wait_for_marker(page, logs, "SMOKE_FOCUS focused=true", since=foc_mark)
+    page.wait_for_function("() => window.__ambiHostController.getState().textBridgeActive", timeout=5000)
+
+    # 6. >60 KiB non-human UTF-8 commit truncates cleanly at codepoint boundary <= 61440 bytes.
+    big_mark = len(logs)
+    if use_cdp:
+        assert cdp is not None
+        cdp.send("Input.insertText", {"text": "你" * 21000})
+    else:
+        page.evaluate("""() => {
+          const ta = document.querySelector('textarea');
+          ta.focus();
+          ta.value = '你'.repeat(21000);
+          ta.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+        }""")
+    big_line = wait_for_marker(page, logs, "SMOKE_TEXT_LONG ", since=big_mark)
+    assert "bytes=61440 validUTF8=true" in big_line, f"({label}) unexpected 60 KiB truncation: {big_line}"
+
+    # 7. Hide() (646) -> Activate() (647) auto-revives; Close() (648) destroys DOM & leaks 0 js.Func.
+    hid_mark = len(logs)
+    page.set_viewport_size({"width": 646, "height": 480})
+    wait_for_marker(page, logs, "SMOKE_D_HIDDEN", since=hid_mark)
+    page.wait_for_function("() => !window.__ambiHostController.getState().textBridgeActive", timeout=5000)
+    act_mark = len(logs)
+    page.set_viewport_size({"width": 647, "height": 480})
+    wait_for_marker(page, logs, "SMOKE_D_ACTIVATED", since=act_mark)
+    page.wait_for_function("() => window.__ambiHostController.getState().textBridgeActive", timeout=5000)
+
+    page.set_viewport_size({"width": 648, "height": 480})
+    wait_for_marker(page, logs, "SMOKE_D_CLOSED live_js_funcs=")
+    wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
+    term_events, term_calls = wait_for_terminated(page)
+    assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1
+    assert page.evaluate("() => document.querySelectorAll('textarea').length") == 0
+    assert page.evaluate("() => !document.querySelector('canvas')?.editContext") is True
+    assert not any("SMOKE_FAIL" in ln for ln in logs), logs
+    assert not errors, f"Session D ({label}) errors: {errors}"
+    context.close()
+    print(f"SESSION_D_IME_PASS label={label} backend={expect_backend}", flush=True)
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="ambi-web-plat-smoke-") as tmp_str:
         tmp = Path(tmp_str)
@@ -807,8 +1061,20 @@ def main() -> int:
                     bfcache_verified, unload_verified, visibility_trigger = run_session_a(chromium, url, expect_metrics=False)
                     run_session_b(chromium, url)
                     run_session_a(chromium, metrics_url, expect_metrics=True)
+                    run_session_d_ime(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
                 finally:
                     chromium.close()
+
+                ta_launch_kwargs = {"headless": True, "args": launch_args + ["--disable-blink-features=EditContext"]}
+                try:
+                    chromium_ta = p.chromium.launch(channel="chromium", **ta_launch_kwargs)
+                except Exception as exc:
+                    print(f"channel=chromium unavailable ({exc}); falling back to default chromium", flush=True)
+                    chromium_ta = p.chromium.launch(**ta_launch_kwargs)
+                try:
+                    run_session_d_ime(chromium_ta, "chromium-textarea", url, expect_backend="textarea", use_cdp=True, hide_edit_context=True)
+                finally:
+                    chromium_ta.close()
 
                 ff_app = tmp / "firefox-app-data"
                 ff_local = tmp / "firefox-local-data"
@@ -820,12 +1086,14 @@ def main() -> int:
                 firefox = p.firefox.launch(headless=True, env=ff_env)
                 try:
                     run_session_c(firefox, "firefox", url)
+                    run_session_d_ime(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
                 finally:
                     firefox.close()
 
                 webkit = p.webkit.launch(headless=True)
                 try:
                     run_session_c(webkit, "webkit", url)
+                    run_session_d_ime(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
                 finally:
                     webkit.close()
         finally:
@@ -840,7 +1108,7 @@ def main() -> int:
         print(f"bfcache_verified={bfcache_verified}", flush=True)
         print(f"unload_verified={unload_verified}", flush=True)
         print("safari_native_gesture=unverified_requires_real_macos_safari", flush=True)
-        print("ALL PLAYWRIGHT CROSS-BROWSER 1B-2 ACCEPTANCE ASSERTIONS PASSED (0 SKIP)", flush=True)
+        print("ALL PLAYWRIGHT CROSS-BROWSER 2A-1 ACCEPTANCE ASSERTIONS PASSED (0 SKIP)", flush=True)
         return 0
 
 

@@ -215,6 +215,8 @@ func (d *DivElement) OnKeyDown(fn KeyHandler) *DivElement {
 }
 
 // On appends a valid action handler to this container in declaration order.
+// When multiple handlers are attached for the same Action on one container,
+// the later declaration wins (matching OnClick, OnKeyDown, Style, and App.On).
 // Invalid handlers are ignored without allocating interaction storage.
 func (d *DivElement) On(h ActionHandler) *DivElement {
 	if d == nil || !h.valid() {

@@ -567,3 +567,104 @@ func TestHeadlessQueueFlushAndOverflow(t *testing.T) {
 		t.Fatalf("closed overflow Errors() = %v, want single overflow error", errs)
 	}
 }
+
+type chainStepComp struct {
+	state *core.State[int]
+	next  int
+}
+
+func (*chainStepComp) Build(*core.Cx) core.Element {
+	return core.Div().Style(core.NewStyle().Width(10).Height(10).Build())
+}
+
+func (c *chainStepComp) OnMount(*core.Cx) {
+	c.state.Set(c.next)
+}
+
+func TestHeadlessPointerHighLevelGesturesSettleMultiRound(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		trigger func(h *dev.Headless, path string) error
+	}{
+		{name: "ClickAt", trigger: func(h *dev.Headless, _ string) error { h.ClickAt(core.Point{X: 30, Y: 30}); return nil }},
+		{name: "RightClickAt", trigger: func(h *dev.Headless, _ string) error { h.RightClickAt(core.Point{X: 30, Y: 30}); return nil }},
+		{name: "Drag", trigger: func(h *dev.Headless, _ string) error {
+			h.Drag(core.Point{X: 20, Y: 20}, core.Point{X: 60, Y: 20}, 2)
+			return nil
+		}},
+		{name: "DoubleClick", trigger: func(h *dev.Headless, _ string) error { return h.DoubleClick("tgt") }},
+		{name: "Hover", trigger: func(h *dev.Headless, _ string) error { return h.Hover("tgt") }},
+		{name: "HoverPath", trigger: func(h *dev.Headless, path string) error { return h.HoverPath(path) }},
+		{name: "LeaveWindow", trigger: func(h *dev.Headless, _ string) error { h.LeaveWindow(); return nil }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stage := core.NewState(0)
+			armed := tc.name != "LeaveWindow"
+			startChain := func() {
+				if armed && stage.Peek() == 0 {
+					stage.Set(1)
+				}
+			}
+			root := core.Func(func(cx *core.Cx) core.Element {
+				s := stage.Get(cx)
+				var step core.Element
+				switch s {
+				case 1:
+					step = core.Keyed("s1", core.Mount(func(*core.InitContext) *chainStepComp { return &chainStepComp{state: stage, next: 2} }))
+				case 2:
+					step = core.Keyed("s2", core.Mount(func(*core.InitContext) *chainStepComp { return &chainStepComp{state: stage, next: 3} }))
+				}
+				return core.Div(
+					core.Div().ID("tgt").
+						Style(core.NewStyle().Absolute().Left(10).Top(10).Width(80).Height(50).Build()).
+						OnClick(func(*core.Cx) { startChain() }).
+						OnDoubleClick(func(*core.Cx) { startChain() }).
+						OnContextMenu(func(*core.Cx, core.ContextMenuEvent) bool { startChain(); return true }).
+						OnDrag(func(_ *core.Cx, ev core.DragEvent) {
+							if ev.Phase == core.DragEnd {
+								startChain()
+							}
+						}).
+						OnPointer(func(_ *core.Cx, ev core.PointerEvent) bool {
+							if ev.Phase == core.PointerMove && (tc.name == "Hover" || tc.name == "HoverPath") {
+								startChain()
+							}
+							if ev.Phase == core.PointerLeave && tc.name == "LeaveWindow" {
+								startChain()
+							}
+							return false
+						}),
+					step,
+				).Style(core.NewStyle().Width(120).Height(80).Build())
+			})
+			h := dev.NewHeadless(root, dev.WithSize(120, 80), dev.WithManualClock())
+			defer h.Close()
+			info, err := dev.Inspect(h, "tgt")
+			if err != nil {
+				t.Fatalf("Inspect(tgt): %v", err)
+			}
+			if tc.name == "LeaveWindow" {
+				if err := h.Hover("tgt"); err != nil {
+					t.Fatalf("prep Hover: %v", err)
+				}
+				armed = true
+				h.LeaveWindow()
+			} else if err := tc.trigger(h, info.Path); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if got := stage.Peek(); got != 3 {
+				t.Fatalf("%s did not fully settle multi-round chain: stage=%d, want 3", tc.name, got)
+			}
+			cAfter := h.Counters()
+			h.Settle()
+			if h.Counters() != cAfter {
+				t.Fatalf("%s left unsettled work: %+v -> %+v", tc.name, cAfter, h.Counters())
+			}
+		})
+	}
+}

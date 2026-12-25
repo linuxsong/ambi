@@ -55,7 +55,7 @@ func (w *window) CaptureHost(id string, done func(platform.HostImage)) {
 	if done == nil {
 		return
 	}
-	if h := w.webHosts[id]; h != nil && h.ready && h.placement.visible {
+	if h := w.webHosts[id]; h != nil && h.session.isReady() && h.placement.visible {
 		h.takeWebCapture(webCaptureRegion(h.applied, h.w.scale(), h.applied.Clip), done)
 		return
 	}
@@ -94,6 +94,9 @@ func (snap *webSnapshot) windowRegion(s platform.HostSpec) platform.Rect {
 }
 
 func (h *webHost) refreshSnapshot(s platform.HostSpec) {
+	if !h.session.isReady() {
+		return
+	}
 	if s.Mode != platform.HostSnapshot {
 		h.snapshot = nil
 		return
@@ -105,7 +108,7 @@ func (h *webHost) refreshSnapshot(s platform.HostSpec) {
 	snap := &webSnapshot{key: key}
 	h.snapshot = snap
 	h.takeWebCapture(key, func(img platform.HostImage) {
-		if h.live() && h.snapshot == snap {
+		if h.live() && h.session.isReady() && h.snapshot == snap {
 			snap.image, snap.ready = img, true
 			h.postEvent(platform.WebViewEvent{Kind: platform.WebViewEventSnapshot})
 		}
@@ -113,7 +116,7 @@ func (h *webHost) refreshSnapshot(s platform.HostSpec) {
 }
 
 func (h *webHost) takeWebCapture(key webCaptureKey, done func(platform.HostImage)) {
-	if !h.ready || h.terminated || key.crop.empty() || len(h.dialogs) != 0 {
+	if !h.session.isReady() || key.crop.empty() || len(h.dialogs) != 0 {
 		done(platform.HostImage{})
 		return
 	}
@@ -126,9 +129,9 @@ func (h *webHost) takeWebCapture(key webCaptureKey, done func(platform.HostImage
 		h.captures = make(map[*webCapture]struct{})
 	}
 	h.captures[job] = struct{}{}
-	gen, logicalGen := h.generation, h.logicalGen
+	captureEpoch := h.session.epoch
 	handler, err := newCOMHandler(iidWebCaptureCompleted, func(hr, _ uintptr) uint32 {
-		if job.stream == 0 || !h.live() || h.generation != gen || h.logicalGen != logicalGen { // disposed
+		if job.stream == 0 || !h.live() || !h.session.matchesReady(captureEpoch) { // disposed
 			return 0
 		}
 		var data []byte

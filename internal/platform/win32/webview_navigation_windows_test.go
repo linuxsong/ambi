@@ -30,26 +30,26 @@ func TestWebViewNavigationFailureDelivery(t *testing.T) {
 			var url string
 			switch mode {
 			case "ready":
-				host.ready = true
+				host.session.phase = webPhaseReady
 				send(errWebHostClosed) // A null core rejects the command synchronously.
 			case "queued":
 				send(nil)
-				host.ready = true
+				host.session.phase = webPhaseReady
 				host.runQueuedCommands()
 				want, url = errWebHostClosed, cmd.URL
 			case "creation":
-				host.fail(createErr)
+				host.fail(0, createErr)
 				want = createErr
 			case "creation and command":
-				host.fail(createErr)
+				host.fail(0, createErr)
 				send(createErr)
 			case "queued before creation failure":
 				send(nil)
-				host.fail(createErr)
+				host.fail(0, createErr)
 				send(createErr) // Do not cancel the first command's error.
 				want, url = createErr, cmd.URL
 			case "replaced":
-				host.fail(createErr)
+				host.fail(0, createErr)
 				w.webHosts["wv"] = &webHost{w: w, spec: host.spec}
 			}
 			w.p.runPosted()

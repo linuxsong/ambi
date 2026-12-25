@@ -126,9 +126,6 @@ func TestWindowStateDarwinHelpers(t *testing.T) {
 		}{
 			{false, phaseIdle, false, platform.WindowStateNormal},
 			{false, phaseIdle, true, platform.WindowStateMaximized},
-			{false, phaseInitializing, false, platform.WindowStateNormal},
-			{false, phaseInitializing, true, platform.WindowStateMaximized},
-			{false, phaseApplyingZoom, false, platform.WindowStateNormal},
 			{false, phaseEnteringFullScreen, false, platform.WindowStateNormal},
 			{false, phaseEnteringFullScreen, true, platform.WindowStateMaximized},
 			{false, phaseFullScreen, false, platform.WindowStateFullScreen},
@@ -241,6 +238,33 @@ func TestWindowStateDarwinHelpers(t *testing.T) {
 		}
 		if !macLiveResizeChangedSize(nsSize{W: 400, H: 300}, nsSize{W: 420, H: 300}) {
 			t.Fatalf("real width drag not detected")
+		}
+	})
+
+	t.Run("first-show scope isolates tokens and cancellation", func(t *testing.T) {
+		var s darwinFirstShowScope
+		if s.isActive() || s.matches(0) || s.matches(1) {
+			t.Fatalf("zero scope reported active: %+v", s)
+		}
+		tok1 := s.begin()
+		if !s.isActive() || !s.matches(tok1) || s.matches(0) {
+			t.Fatalf("first begin mismatch: tok1=%d scope=%+v", tok1, s)
+		}
+		s.cancel()
+		if s.isActive() || s.matches(tok1) {
+			t.Fatalf("cancel left scope active: tok1=%d scope=%+v", tok1, s)
+		}
+		tok2 := s.begin()
+		if tok2 == tok1 || !s.matches(tok2) || s.matches(tok1) {
+			t.Fatalf("re-entered scope reused or matched stale token: tok1=%d tok2=%d scope=%+v", tok1, tok2, s)
+		}
+		s.end(tok1)
+		if !s.isActive() || !s.matches(tok2) {
+			t.Fatalf("stale end cleared active token: tok1=%d tok2=%d scope=%+v", tok1, tok2, s)
+		}
+		s.end(tok2)
+		if s.isActive() || s.matches(tok2) {
+			t.Fatalf("matching end left scope active: tok2=%d scope=%+v", tok2, s)
 		}
 	})
 }

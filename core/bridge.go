@@ -5,6 +5,8 @@ import (
 	"errors"
 	"reflect"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -365,4 +367,75 @@ func currentGoroutineID() uint64 {
 	return id
 }
 
-var _ corebridge.AppHandle = (*appBridgeHandle)(nil)
+func mapCoreCapabilityToBridge(c Capability) uint8 {
+	switch c {
+	case Read:
+		return corebridge.AgentCapRead
+	case Interact:
+		return corebridge.AgentCapInteract
+	case Mutate:
+		return corebridge.AgentCapMutate
+	default:
+		return corebridge.AgentCapSensitive
+	}
+}
+
+func (h *appBridgeHandle) AgentActionsUpTo(maxCap uint8) []corebridge.AgentActionInfo {
+	if h == nil || h.app == nil {
+		return nil
+	}
+	h.app.checkUIThread("AgentActionCatalog.AgentActionsUpTo")
+	if !h.app.isAlive() {
+		return nil
+	}
+	r := h.app.actions
+	if r == nil || len(r.active) == 0 {
+		return nil
+	}
+	var out []corebridge.AgentActionInfo
+	for _, m := range r.active {
+		if m == nil {
+			continue
+		}
+		mappedCap := mapCoreCapabilityToBridge(m.cap)
+		if mappedCap <= maxCap {
+			out = append(out, corebridge.AgentActionInfo{
+				Name:       m.name,
+				Capability: mappedCap,
+				HasArg:     m.argTyp != nil,
+			})
+		}
+	}
+	slices.SortFunc(out, func(a, b corebridge.AgentActionInfo) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	return out
+}
+
+func (h *appBridgeHandle) AgentLookupAction(name string) (corebridge.AgentActionInfo, bool) {
+	if h == nil || h.app == nil {
+		return corebridge.AgentActionInfo{}, false
+	}
+	h.app.checkUIThread("AgentActionCatalog.AgentLookupAction")
+	if !h.app.isAlive() {
+		return corebridge.AgentActionInfo{}, false
+	}
+	r := h.app.actions
+	if r == nil || len(r.active) == 0 {
+		return corebridge.AgentActionInfo{}, false
+	}
+	m := r.active[name]
+	if m == nil {
+		return corebridge.AgentActionInfo{}, false
+	}
+	return corebridge.AgentActionInfo{
+		Name:       m.name,
+		Capability: mapCoreCapabilityToBridge(m.cap),
+		HasArg:     m.argTyp != nil,
+	}, true
+}
+
+var (
+	_ corebridge.AppHandle          = (*appBridgeHandle)(nil)
+	_ corebridge.AgentActionCatalog = (*appBridgeHandle)(nil)
+)

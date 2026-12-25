@@ -379,3 +379,327 @@ func TestCursorCSS(t *testing.T) {
 		}
 	}
 }
+
+func TestSystemPrefsAndLocaleProtocol(t *testing.T) {
+	prefsIn := ControlMessage{
+		Type:                MsgSystemPrefs,
+		Dark:                true,
+		ReducedMotion:       true,
+		HighContrast:        true,
+		ForcedColors:        true,
+		ReducedTransparency: true,
+		TextScale:           1.5,
+	}
+	prefsWire := EncodeSystemPrefs(prefsIn)
+	if len(prefsWire) != SystemPrefsPayloadSize {
+		t.Fatalf("len(prefsWire) = %d, want %d", len(prefsWire), SystemPrefsPayloadSize)
+	}
+	prefsOut, err := DecodeSystemPrefsPacket(prefsWire)
+	if err != nil {
+		t.Fatalf("DecodeSystemPrefsPacket failed: %v", err)
+	}
+	if prefsOut != prefsIn {
+		t.Fatalf("prefs roundtrip mismatch:\ngot:  %+v\nwant: %+v", prefsOut, prefsIn)
+	}
+
+	// Reject out-of-range textScale, unknown flag bits, truncation, and trailing bytes.
+	if EncodeSystemPrefs(ControlMessage{TextScale: 0.49}) != nil || EncodeSystemPrefs(ControlMessage{TextScale: 4.01}) != nil {
+		t.Fatal("EncodeSystemPrefs accepted out-of-range textScale")
+	}
+	badFlags := append([]byte(nil), prefsWire...)
+	badFlags[1] = 0x20
+	if _, err := DecodeSystemPrefsPacket(badFlags); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("bad flags err = %v, want ErrInvalidControlValue", err)
+	}
+	if _, err := DecodeSystemPrefsPacket(prefsWire[:5]); !errors.Is(err, ErrTruncatedControlMsg) {
+		t.Fatalf("truncated prefs err = %v, want ErrTruncatedControlMsg", err)
+	}
+	if _, err := DecodeSystemPrefsPacket(append(append([]byte(nil), prefsWire...), 0)); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("trailing byte prefs err = %v, want ErrInvalidControlValue", err)
+	}
+	if _, err := DecodeSystemPrefsPacket([]byte{MsgAppearance, 0, 0, 0, 0, 0}); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("wrong opcode prefs err = %v, want ErrInvalidControlValue", err)
+	}
+
+	// Locale roundtrip with en-IN grouping (3,2 repeatLast) and ISO-mapped weekday.
+	locIn := webLocaleWire{
+		HourCycle:          24,
+		FirstWeekday:       2, // Monday
+		GroupingKind:       platform.NumberGroupingPattern,
+		GroupingCount:      2,
+		GroupingRepeatLast: true,
+		GroupingSizes:      [8]uint8{3, 2},
+		RegionalFormat:     "en-IN",
+		DecimalSep:         ".",
+		GroupingSep:        ",",
+		Languages:          []string{"en-IN", "hi-IN", "zh-Hans-CN"},
+	}
+	locWire := EncodeLocale(locIn)
+	if len(locWire) == 0 || len(locWire) > MaxLocalePayloadBytes {
+		t.Fatalf("unexpected locWire len=%d", len(locWire))
+	}
+	locOut, err := DecodeLocalePacket(locWire)
+	if err != nil {
+		t.Fatalf("DecodeLocalePacket failed: %v", err)
+	}
+	if locOut.Locale.HourCycle != 24 || locOut.Locale.FirstWeekday != 2 ||
+		locOut.Locale.GroupingKind != platform.NumberGroupingPattern ||
+		locOut.Locale.GroupingCount != 2 || !locOut.Locale.GroupingRepeatLast ||
+		locOut.Locale.GroupingSizes != [8]uint8{3, 2} ||
+		locOut.Locale.RegionalFormat != "en-IN" ||
+		locOut.Locale.DecimalSep != "." || locOut.Locale.GroupingSep != "," ||
+		len(locOut.Locale.Languages) != 3 || locOut.Locale.Languages[2] != "zh-Hans-CN" {
+		t.Fatalf("locale roundtrip mismatch: %+v", locOut.Locale)
+	}
+
+	// DecodeControlBatch accepts MsgSystemPrefs + MsgLocale together while
+	// DecodeLocalePacket strictly rejects trailing bytes.
+	batch := bytes.Join([][]byte{prefsWire, locWire}, nil)
+	msgs, err := DecodeControlBatch(batch)
+	if err != nil || len(msgs) != 2 || msgs[0].Type != MsgSystemPrefs || msgs[1].Type != MsgLocale {
+		t.Fatalf("batch decode prefs+locale failed: msgs=%+v err=%v", msgs, err)
+	}
+	if _, err := DecodeLocalePacket(batch); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("DecodeLocalePacket accepted trailing bytes: err=%v", err)
+	}
+	if _, err := DecodeLocalePacket(locWire[:LocaleHeaderSize-1]); !errors.Is(err, ErrTruncatedControlMsg) {
+		t.Fatalf("DecodeLocalePacket truncated err=%v", err)
+	}
+	if _, err := DecodeLocalePacket(append(append([]byte(nil), locWire...), 0)); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("DecodeLocalePacket 1 trailing byte err=%v", err)
+	}
+
+	// Scalar hard caps: 129 B tag, 17 B sep, langCount 32 ok / 33 rejected, total > 4096 B trimmed/rejected.
+	tag128 := strings.Repeat("a", 8)
+	for len(tag128)+9 <= MaxLocaleTagBytes {
+		tag128 += "-abcdefg1"
+	}
+	if len(tag128) > MaxLocaleTagBytes || !isValidBCP47Basic(tag128) {
+		t.Fatalf("bad synthetic tag128 len=%d", len(tag128))
+	}
+	if isValidBCP47Basic("") || isValidBCP47Basic("-en") || isValidBCP47Basic("en-") ||
+		isValidBCP47Basic("en--US") || isValidBCP47Basic("123-US") || isValidBCP47Basic("en_US") ||
+		isValidBCP47Basic("abcdefghi") || isValidBCP47Basic(strings.Repeat("a", 129)) {
+		t.Fatal("isValidBCP47Basic accepted invalid tag")
+	}
+	if isValidLocaleSep(strings.Repeat(".", MaxLocaleSepBytes+1)) || isValidLocaleSep("\x00") || isValidLocaleSep("\xff") {
+		t.Fatal("isValidLocaleSep accepted invalid separator")
+	}
+	if EncodeLocale(webLocaleWire{DecimalSep: strings.Repeat(".", 17)}) != nil {
+		t.Fatal("EncodeLocale accepted 17B decimalSep")
+	}
+	if EncodeLocale(webLocaleWire{RegionalFormat: strings.Repeat("a", 129)}) != nil {
+		t.Fatal("EncodeLocale accepted 129B regionalFormat")
+	}
+	if EncodeLocale(webLocaleWire{Languages: []string{"bad_tag"}}) != nil {
+		t.Fatal("EncodeLocale accepted invalid language tag")
+	}
+
+	// langCount 32 accepted; 33 trimmed on encode and rejected on decode.
+	langs33 := make([]string, 33)
+	for i := range langs33 {
+		langs33[i] = "en-US"
+	}
+	trimmed32 := EncodeLocale(webLocaleWire{Languages: langs33})
+	dec32, err := DecodeLocalePacket(trimmed32)
+	if err != nil || len(dec32.Locale.Languages) != 32 {
+		t.Fatalf("33 langs encode/decode = len=%d err=%v, want 32 nil", len(dec32.Locale.Languages), err)
+	}
+	badCount := append([]byte(nil), locWire...)
+	badCount[14] = 33
+	badCount[15] = 0
+	if _, err := DecodeLocalePacket(badCount); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("langCount=33 err=%v, want ErrInvalidControlValue", err)
+	}
+
+	// Payload > 4096 bytes rejected by DecodeLocalePacket; EncodeLocale trims trailing tags.
+	longTag := "en-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcdefg1-abcd"
+	many := make([]string, 32)
+	for i := range many {
+		many[i] = longTag
+	}
+	big := EncodeLocale(webLocaleWire{Languages: many})
+	if len(big) == 0 || len(big) > MaxLocalePayloadBytes {
+		t.Fatalf("EncodeLocale did not trim to 4096B: len=%d", len(big))
+	}
+	if _, err := DecodeLocalePacket(big); err != nil {
+		t.Fatalf("DecodeLocalePacket rejected trimmed locale: %v", err)
+	}
+	over4096 := make([]byte, MaxLocalePayloadBytes+1)
+	over4096[0] = MsgLocale
+	if _, err := DecodeLocalePacket(over4096); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("4097B locale err=%v, want ErrInvalidControlValue", err)
+	}
+
+	// Invalid grouping wire combinations.
+	for _, g := range []webLocaleWire{
+		{HourCycle: 10},
+		{FirstWeekday: 8},
+		{GroupingKind: 9},
+		{GroupingKind: platform.NumberGroupingUnset, GroupingCount: 1},
+		{GroupingKind: platform.NumberGroupingDisabled, GroupingRepeatLast: true},
+		{GroupingKind: platform.NumberGroupingDisabled, GroupingSizes: [8]uint8{3}},
+		{GroupingKind: platform.NumberGroupingPattern, GroupingCount: 0},
+		{GroupingKind: platform.NumberGroupingPattern, GroupingCount: 9},
+		{GroupingKind: platform.NumberGroupingPattern, GroupingCount: 1, GroupingSizes: [8]uint8{0}},
+		{GroupingKind: platform.NumberGroupingPattern, GroupingCount: 1, GroupingSizes: [8]uint8{10}},
+		{GroupingKind: platform.NumberGroupingPattern, GroupingCount: 1, GroupingSizes: [8]uint8{3, 2}},
+	} {
+		if EncodeLocale(g) != nil {
+			t.Fatalf("EncodeLocale accepted invalid wire %+v", g)
+		}
+	}
+
+	// Reject malformed lengths/UTF-8 inside locale payload.
+	badTagLen := make([]byte, LocaleHeaderSize+2)
+	badTagLen[0] = MsgLocale
+	badTagLen[LocaleHeaderSize] = 129
+	if _, err := DecodeLocalePacket(badTagLen); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("129B header len err=%v, want ErrInvalidControlValue", err)
+	}
+	truncStr := make([]byte, LocaleHeaderSize+3)
+	truncStr[0] = MsgLocale
+	truncStr[LocaleHeaderSize] = 5
+	if _, err := DecodeLocalePacket(truncStr); !errors.Is(err, ErrTruncatedControlMsg) {
+		t.Fatalf("truncated string err=%v, want ErrTruncatedControlMsg", err)
+	}
+	badUTF8 := make([]byte, LocaleHeaderSize+4)
+	badUTF8[0] = MsgLocale
+	badUTF8[LocaleHeaderSize] = 2
+	badUTF8[LocaleHeaderSize+2] = 0xff
+	badUTF8[LocaleHeaderSize+3] = 0xfe
+	if _, err := DecodeLocalePacket(badUTF8); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("bad UTF-8 regional err=%v, want ErrInvalidControlValue", err)
+	}
+	badReg := EncodeLocale(webLocaleWire{})
+	badReg = append(badReg[:LocaleHeaderSize], 1, 0, '!')
+	badReg = append(badReg, 0, 0, 0, 0)
+	if _, err := DecodeLocalePacket(badReg); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("invalid regional BCP47 err=%v, want ErrInvalidControlValue", err)
+	}
+	badDec := []byte{
+		MsgLocale, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0,
+		1, 0, 0x07,
+		0, 0,
+	}
+	if _, err := DecodeLocalePacket(badDec); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("control decimalSep err=%v, want ErrInvalidControlValue", err)
+	}
+	badGrp := []byte{
+		MsgLocale, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0,
+		0, 0,
+		1, 0, 0x07,
+	}
+	if _, err := DecodeLocalePacket(badGrp); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("control groupingSep err=%v, want ErrInvalidControlValue", err)
+	}
+	badLang := []byte{
+		MsgLocale, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0,
+		0, 0,
+		0, 0,
+		0, 0,
+		2, 0, 'a', '_',
+	}
+	if _, err := DecodeLocalePacket(badLang); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("invalid lang entry err=%v, want ErrInvalidControlValue", err)
+	}
+	badRepeat := append([]byte(nil), locWire...)
+	badRepeat[5] = 2
+	if _, err := DecodeLocalePacket(badRepeat); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("bad repeatLast byte err=%v, want ErrInvalidControlValue", err)
+	}
+
+	// Valid large control batch combining MsgLocale + 5000B MsgTextCommit (P1-1 symmetry with worker.mjs).
+	bigCommit := EncodeTextCommit(ControlMessage{TextSessionGen: 1, TextData: strings.Repeat("a", 5000)})
+	comboBatch := append(append([]byte(nil), locWire...), bigCommit...)
+	if len(comboBatch) <= MaxLocalePayloadBytes {
+		t.Fatalf("comboBatch too small: %d", len(comboBatch))
+	}
+	comboMsgs, err := DecodeControlBatch(comboBatch)
+	if err != nil || len(comboMsgs) != 2 || comboMsgs[0].Type != MsgLocale || comboMsgs[1].Type != MsgTextCommit || len(comboMsgs[1].TextData) != 5000 {
+		t.Fatalf("DecodeControlBatch([MsgLocale][5000B Commit]) failed: len=%d err=%v", len(comboMsgs), err)
+	}
+
+	// Shared Go<->JS golden byte vectors (mirrored in scripts/web/test_js_runtime.mjs).
+	goldenPrefs := []byte{11, 13, 0, 0, 192, 63}
+	gotPrefs := EncodeSystemPrefs(ControlMessage{
+		Dark:         true,
+		HighContrast: true,
+		ForcedColors: true,
+		TextScale:    1.5,
+	})
+	if !bytes.Equal(gotPrefs, goldenPrefs) {
+		t.Fatalf("golden MsgSystemPrefs mismatch: got %v want %v", gotPrefs, goldenPrefs)
+	}
+	goldenLocale := []byte{
+		12, 24, 1, 2, 2, 1, 3, 2, 0, 0, 0, 0, 0, 0, 2, 0,
+		5, 0, 'e', 'n', '-', 'I', 'N',
+		1, 0, '.',
+		1, 0, ',',
+		5, 0, 'e', 'n', '-', 'I', 'N',
+		5, 0, 'h', 'i', '-', 'I', 'N',
+	}
+	gotLocale := EncodeLocale(webLocaleWire{
+		HourCycle:          24,
+		FirstWeekday:       1,
+		GroupingKind:       platform.NumberGroupingPattern,
+		GroupingCount:      2,
+		GroupingRepeatLast: true,
+		GroupingSizes:      [8]uint8{3, 2},
+		RegionalFormat:     "en-IN",
+		DecimalSep:         ".",
+		GroupingSep:        ",",
+		Languages:          []string{"en-IN", "hi-IN"},
+	})
+	if !bytes.Equal(gotLocale, goldenLocale) {
+		t.Fatalf("golden MsgLocale mismatch:\ngot:  %v\nwant: %v", gotLocale, goldenLocale)
+	}
+
+	// Exact 4096B / 4097B mixed batch boundaries via DecodeControlBatch (bypasses
+	// DecodeLocalePacket top-level length check to exercise checkLocalePos).
+	makeBCP47Len := func(n int) string {
+		var b strings.Builder
+		b.Grow(n)
+		for b.Len() < n {
+			rem := n - b.Len()
+			if b.Len() == 0 {
+				b.WriteString(strings.Repeat("a", min(rem, 8)))
+				continue
+			}
+			chunk := min(rem-1, 8)
+			if rem-1-chunk == 1 {
+				chunk-- // leave 2 bytes ("-a") so no trailing '-' is ever emitted
+			}
+			b.WriteByte('-')
+			b.WriteString(strings.Repeat("a", chunk))
+		}
+		return b.String()
+	}
+	tag126 := makeBCP47Len(126)
+	langs31 := make([]string, MaxLocaleLanguages-1)
+	for i := range langs31 {
+		langs31[i] = tag126
+	}
+	langs32 := append(append([]string(nil), langs31...), makeBCP47Len(104))
+	loc4096 := EncodeLocale(webLocaleWire{Languages: langs32})
+	loc4097 := EncodeLocale(webLocaleWire{Languages: langs31})
+	loc4097[14] = MaxLocaleLanguages
+	loc4097[15] = 0
+	loc4097 = appendLenPrefixed(loc4097, makeBCP47Len(105))
+	if len(loc4096) != MaxLocalePayloadBytes || len(loc4097) != MaxLocalePayloadBytes+1 {
+		t.Fatalf("boundary locale lengths = %d/%d, want %d/%d",
+			len(loc4096), len(loc4097), MaxLocalePayloadBytes, MaxLocalePayloadBytes+1)
+	}
+	tailKey := EncodeKey(ControlMessage{KeyDown: true, KeyCode: "KeyA", Key: "a"})
+	okBatch := append(append([]byte(nil), loc4096...), tailKey...)
+	msgs4096, err := DecodeControlBatch(okBatch)
+	if err != nil || len(msgs4096) != 2 || msgs4096[0].Type != MsgLocale || msgs4096[1].Type != MsgKey {
+		t.Fatalf("DecodeControlBatch(4096B MsgLocale + MsgKey) = (len=%d, %v), want 2 msgs nil err", len(msgs4096), err)
+	}
+	overBatch := append(append([]byte(nil), loc4097...), tailKey...)
+	if msgs4097, err := DecodeControlBatch(overBatch); msgs4097 != nil || !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("DecodeControlBatch(4097B MsgLocale + MsgKey) = (%v, %v), want (nil, ErrInvalidControlValue)", msgs4097, err)
+	}
+}

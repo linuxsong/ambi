@@ -423,7 +423,7 @@ func TestPendingInputQueueReenterAndBudget(t *testing.T) {
 		hc = newQueueFlushTestHeadless(t, root, 200, 120, &wakes)
 
 		// VerifyIncremental rejects pending queue work, non-idle flush, and draining flag.
-		hc.win.input.queue.events = append(hc.win.input.queue.events, mouseEv(PointerMove, PointerButtonNone, 1, 1))
+		hc.win.input.queue.events = append(hc.win.input.queue.events, pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 1, 1)})
 		if err := hc.VerifyIncremental(); !errors.Is(err, errVerifyIncrementalPendingWork) {
 			t.Fatalf("VerifyIncremental with pending queue = %v", err)
 		}
@@ -451,8 +451,8 @@ func TestPendingInputQueueReenterAndBudget(t *testing.T) {
 		hc.win.hidden = false
 
 		// Replay callback calling Close must discard remaining inputs without waking closed window.
-		hc.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 11, 11))
-		hc.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 12, 12))
+		hc.win.input.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 11, 11)})
+		hc.win.input.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 12, 12)})
 		// drainPendingInputsAtSafeExit yields and wakes when postEvents remain.
 		hc.win.pipeline.lifecycle.postEvents = append(hc.win.pipeline.lifecycle.postEvents, func() {})
 		wakes = 0
@@ -641,9 +641,9 @@ func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 		// pushFrontPendingInput on full 1024 queue triggers overflow.
 		hc.win.input.queue.diagnostics = nil
 		for i := range maxPendingInputsCap {
-			hc.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, float32(i%50), 10))
+			hc.win.input.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, float32(i%50), 10)})
 		}
-		hc.win.input.pushFrontPendingInput(mouseEv(PointerDown, PointerButtonPrimary, 10, 10))
+		hc.win.input.pushFrontPendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerDown, PointerButtonPrimary, 10, 10)})
 		if !hc.win.input.queue.overflow {
 			t.Fatal("pushFrontPendingInput on full queue must trigger overflow")
 		}
@@ -654,7 +654,7 @@ func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 	t.Run("overflow_then_close_preserves_diagnostic", func(t *testing.T) {
 		hc := newQueueFlushTestHeadless(t, Div().Style(NewStyle().Width(80).Height(80).Build()), 100, 100, nil)
 		for i := range maxPendingInputsCap + 1 {
-			hc.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, float32(i%50), 10))
+			hc.win.input.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, float32(i%50), 10)})
 		}
 		hc.Close()
 		assertPendingOverflowSingle(t, hc.Errors())
@@ -739,8 +739,8 @@ func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 			}
 			return true
 		}), 120, 100, &wakes)
-		hc2.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 30, 30))
-		hc2.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 40, 40))
+		hc2.win.input.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 30, 30)})
+		hc2.win.input.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 40, 40)})
 		wakes = 0
 		if !recoverPanic(hc2.win.drainPendingInputsAtSafeExit) {
 			t.Fatal("expected replay panic")
@@ -759,7 +759,7 @@ func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 			func() { panic("boom-post") },
 			func() {},
 		}
-		hc.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 50, 50))
+		hc.win.input.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 50, 50)})
 		wakes = 0
 		if !recoverPanic(hc.win.pipeline.runFrame) {
 			t.Fatal("expected runFrame Stage 1 postEvents panic")
@@ -774,7 +774,7 @@ func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 		hc.win.pipeline.lifecycle.postEvents = []func(){
 			func() { panic("boom-post-tail") },
 		}
-		hc.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 55, 55))
+		hc.win.input.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 55, 55)})
 		wakes = 0
 		if !recoverPanic(hc.win.flushPostEventsIfSafe) {
 			t.Fatal("expected tail postEvent panic")
@@ -816,7 +816,7 @@ func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 		})
 		hcSync := newQueueFlushTestHeadless(t, syncRoot, 120, 100, &wakes)
 		syncPanic.Set(true)
-		hcSync.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 12, 12))
+		hcSync.win.input.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 12, 12)})
 		wakes = 0
 		if !recoverPanic(func() { hcSync.win.pipeline.runSyncFrame(syncRoot, 120, 100, 1) }) {
 			t.Fatal("expected runSyncFrame panic")
@@ -835,7 +835,7 @@ func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 			}
 			return true
 		}), 120, 100, &wakes)
-		hcStage3.win.input.enqueuePendingInput(mouseEv(PointerMove, PointerButtonNone, 14, 14))
+		hcStage3.win.input.enqueuePendingInput(pendingInput{kind: inputKindPointer, pointer: mouseEv(PointerMove, PointerButtonNone, 14, 14)})
 		wakes = 0
 		hcStage3.win.pipeline.runFrame()
 		if !hcStage3.isClosed() || wakes != 0 {

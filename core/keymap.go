@@ -84,14 +84,13 @@ func (a *App) applyBindings(bindings []KeyBinding, replace bool) error {
 func (a *App) validBindings(bindings []KeyBinding, replace bool) ([]KeyBinding, map[string]*actionMeta, []error) {
 	valid := make([]KeyBinding, 0, len(bindings))
 	seen := make(map[string]*actionMeta, len(bindings))
-	skipBindings := replace
 	var errs []error
 	for _, b := range bindings {
 		if err := b.validate(); err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if err := a.checkScopedAction(b.call.actionMeta(), skipBindings, seen); err != nil {
+		if err := a.checkScopedAction(b.call.actionMeta(), actionSkip{bindings: replace}, seen); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -255,10 +254,10 @@ func builtinKeysForOS(goos string, macText bool) (early, late, system []KeyUse) 
 		appendBuiltinKeys(&early, grid, ModifierControl, KeyLeft, KeyRight, KeyUp, KeyDown, KeyPageUp, KeyPageDown)
 		appendBuiltinKeys(&early, grid, ModifierControl|ModifierShift, KeyLeft, KeyRight, KeyUp, KeyDown, KeyPageUp, KeyPageDown)
 	}
+	appendBuiltinKeys(&early, "activate", ModifierNone, KeyEnter, KeySpace)
 
 	appendBuiltinKeys(&late, "focus navigation", ModifierNone, KeyTab)
 	appendBuiltinKeys(&late, "focus navigation", ModifierShift, KeyTab)
-	appendBuiltinKeys(&late, "activate", ModifierNone, KeyEnter, KeySpace)
 	appendBuiltinKeys(&late, "unfocus", ModifierNone, KeyEscape)
 	appendBuiltinKeys(&late, "application menu bar", ModifierNone, KeyF10)
 	appendBuiltinKeys(&late, "context menu", ModifierShift, KeyF10)

@@ -264,6 +264,7 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 	}
 	if n.flags&flagHidden != prevFlags&flagHidden {
 		childInh |= inhHidden
+		p.tree.actionsDirty = true
 	}
 	if n.flags&summaryAffectingFlags != prevFlags&summaryAffectingFlags {
 		p.tree.markDirty(n, dirtySummary)
@@ -325,6 +326,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	childInh := fbInh
 	if n.flags&flagHidden != prevFlags&flagHidden {
 		childInh |= inhHidden
+		p.tree.actionsDirty = true
 	}
 	if n.flags&flagDisabled != prevFlags&flagDisabled {
 		childInh |= inhDisabled
@@ -484,6 +486,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	childInh := diffInheritedMask(&p.styleScratch, oldHasRaw, oldRaw, dst, hasRawText, rawText) | fbInh
 	if n.flags&flagHidden != prevFlags&flagHidden {
 		childInh |= inhHidden
+		p.tree.actionsDirty = true
 	}
 	if n.flags&flagDisabled != prevFlags&flagDisabled {
 		childInh |= inhDisabled

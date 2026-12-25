@@ -38,9 +38,11 @@ type HeadlessHandle interface {
 	InspectPath(path string) (InspectInfo, error)
 	HitTest(x, y float32) (uint64, bool)
 	SendPointer(ev PointerInput)
+	SendKey(ev KeyInput)
 	SetWindowActive(active bool)
 	FocusedNode() uint64
 	FocusVisible() bool
+	FocusOrder() []uint64
 	Focus(id uint64)
 	Blur()
 	Settle()

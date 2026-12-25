@@ -48,7 +48,7 @@ func TestAppBindKeysAndSetKeyBindings(t *testing.T) {
 	if uses := app.KeyBindings(); len(uses) != 2 || uses[0].Action != open1 || uses[1].Action != save {
 		t.Fatalf("BindKeys partial commit mismatch: %+v", uses)
 	}
-	if app.resolveAction("file.open", false) != open1.meta || app.resolveAction("file.save", false) != save.meta {
+	if app.resolveAction("file.open", actionSkip{}) != open1.meta || app.resolveAction("file.save", actionSkip{}) != save.meta {
 		t.Fatal("bindings source did not register valid actions")
 	}
 
@@ -64,10 +64,10 @@ func TestAppBindKeysAndSetKeyBindings(t *testing.T) {
 	if uses := app.KeyBindings(); len(uses) != 2 || uses[0].Action != open2 || uses[1].Action != closeAct {
 		t.Fatalf("SetKeyBindings result mismatch: %+v", uses)
 	}
-	if app.resolveAction("file.save", false) != nil {
+	if app.resolveAction("file.save", actionSkip{}) != nil {
 		t.Fatal("old binding action file.save should be removed from active registry")
 	}
-	if app.resolveAction("file.open", false) != open2.meta {
+	if app.resolveAction("file.open", actionSkip{}) != open2.meta {
 		t.Fatal("replaced binding action file.open should resolve to open2")
 	}
 
@@ -75,7 +75,7 @@ func TestAppBindKeysAndSetKeyBindings(t *testing.T) {
 	if err := app.SetKeyBindings(); err != nil {
 		t.Fatalf("SetKeyBindings() err = %v", err)
 	}
-	if len(app.KeyBindings()) != 0 || app.resolveAction("file.open", false) != nil || app.resolveAction("file.close", false) != nil {
+	if len(app.KeyBindings()) != 0 || app.resolveAction("file.open", actionSkip{}) != nil || app.resolveAction("file.close", actionSkip{}) != nil {
 		t.Fatal("empty SetKeyBindings must clear bindings and active binding actions")
 	}
 }
@@ -275,10 +275,10 @@ func TestPreviewKeyBindingsReplacementAndZeroSideEffects(t *testing.T) {
 	if !slices.Equal(app.errLedger.entries, beforeDiags) {
 		t.Fatalf("PreviewKeyBindings mutated diagnostics: got %v want %v", app.errLedger.entries, beforeDiags)
 	}
-	if app.resolveAction("doc.reg", false) != reg.meta {
+	if app.resolveAction("doc.reg", actionSkip{}) != reg.meta {
 		t.Fatal("PreviewKeyBindings altered doc.reg resolution")
 	}
-	if app.resolveAction("doc.open", false) != a1.meta {
+	if app.resolveAction("doc.open", actionSkip{}) != a1.meta {
 		t.Fatal("PreviewKeyBindings altered doc.open resolution")
 	}
 }

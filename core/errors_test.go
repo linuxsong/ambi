@@ -576,11 +576,14 @@ func TestOnErrorReentrantPopAndPhaseDrainingAndUnwindGuard(t *testing.T) {
 				}),
 		})
 		defer hc.Close()
-		hc.win.input.queue.events = append(hc.win.input.queue.events, PointerEvent{
-			Phase:    PointerMove,
-			Type:     PointerMouse,
-			Primary:  true,
-			Position: Point{X: 10, Y: 10},
+		hc.win.input.queue.events = append(hc.win.input.queue.events, pendingInput{
+			kind: inputKindPointer,
+			pointer: PointerEvent{
+				Phase:    PointerMove,
+				Type:     PointerMouse,
+				Primary:  true,
+				Position: Point{X: 10, Y: 10},
+			},
 		})
 		hc.win.active = false
 		if hc.hasPendingSettleWork() {

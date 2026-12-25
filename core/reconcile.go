@@ -929,21 +929,32 @@ func syncNodeInteract(
 	wrapContextMenus []ContextMenuHandler,
 	wrapKeyDowns []KeyHandler,
 	wrapActionHandlers []ActionHandler,
-) {
+) bool {
 	hasElem := elemInteract != nil && !elemInteract.isEmpty()
 	if !hasElem &&
 		len(wrapPointers) == 0 &&
 		len(wrapContextMenus) == 0 &&
 		len(wrapKeyDowns) == 0 &&
 		len(wrapActionHandlers) == 0 {
+		changed := interactHasActions(c.interact)
 		c.interact = nil
-		return
+		return changed
 	}
 	ic := c.interact
 	if ic == nil {
 		ic = &interactCold{}
 		c.interact = ic
 	}
+	prevCall := actionCallMeta(ic.actionCall)
+	var nextCall *actionMeta
+	var nextHandlers []ActionHandler
+	if hasElem {
+		nextCall = actionCallMeta(elemInteract.actionCall)
+		nextHandlers = elemInteract.actionHandlers
+	}
+	actionsChanged := prevCall != nextCall ||
+		!actionHandlersMetaEqual(ic.actionHandlers, nextHandlers) ||
+		!actionHandlersMetaEqual(ic.wrapActionHandlers, wrapActionHandlers)
 	if hasElem {
 		ic.onClick = elemInteract.onClick
 		ic.onDoubleClick = elemInteract.onDoubleClick
@@ -987,6 +998,7 @@ func syncNodeInteract(
 	} else {
 		ic.wrapActionHandlers = slices.Clone(wrapActionHandlers)
 	}
+	return actionsChanged
 }
 
 func (t *treeStore) applyNodeCommon(
@@ -1082,14 +1094,16 @@ func (t *treeStore) applyNodeCommon(
 
 	t.reconcileEnvScopes(n, rc.cx, rc.meta.envScopes)
 	t.reconcileThemeScope(n, rc.cx, rc.meta.theme)
-	syncNodeInteract(
+	if syncNodeInteract(
 		c,
 		elemInteract,
 		rc.meta.pointerHandlers,
 		rc.meta.contextMenuHandlers,
 		rc.meta.keyDownHandlers,
 		rc.meta.actionHandlers,
-	)
+	) {
+		t.actionsDirty = true
+	}
 }
 
 func (t *treeStore) reconcileEnvScopes(n *RenderNode, parentCx *Cx, next []envScopeSpec) {

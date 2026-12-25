@@ -1,0 +1,306 @@
+package web
+
+import (
+	"math"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+type webTextMode uint8
+
+const (
+	textModeOff webTextMode = iota
+	textModeSecure
+	textModeIME
+)
+
+type webTextWireSnap struct {
+	active     bool
+	multiline  bool
+	sessionGen uint64
+	x, y, w, h float32
+	caretX     float32
+	caretY     float32
+	caretH     float32
+}
+
+// webTextState tracks the single authoritative declared and effective text-input
+// state for a Web window (SSOT row 1) plus the zero-allocation [8]uint16 ring
+// pairing MsgKey(keySeq) with MsgTextCommit(originKeySeq) (SSOT row 2).
+type webTextState struct {
+	// Declared field state persists across focus/visibility/hide loss.
+	declared  bool
+	fieldID   string
+	secure    bool
+	multiline bool
+	rect      [4]float32 // x, y, w, h
+	caret     [3]float32 // caretX, caretY, caretH
+
+	// Effective runtime state.
+	mode         webTextMode
+	sessionGen   uint64
+	composing    bool
+	preedit      string
+	preeditCaret int
+	lastSentSnap webTextWireSnap
+
+	// Zero-alloc fixed ring pairing MsgKey(keySeq) with MsgTextCommit(originKeySeq).
+	suppressedKeySeqs  [8]uint16
+	suppressedWriteIdx uint8
+}
+
+func cleanFinite32(v float32) float32 {
+	f := float64(v)
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0
+	}
+	return v
+}
+
+func cleanNonNegFinite32(v float32) float32 {
+	v = cleanFinite32(v)
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+// sanitizeTextRect preserves negative logical coordinates and clamps only
+// non-finite values and negative dimensions to zero.
+func sanitizeTextRect(x, y, w, h, cx, cy, ch float32) ([4]float32, [3]float32) {
+	rect := [4]float32{
+		cleanFinite32(x),
+		cleanFinite32(y),
+		cleanNonNegFinite32(w),
+		cleanNonNegFinite32(h),
+	}
+	caret := [3]float32{
+		cleanFinite32(cx),
+		cleanFinite32(cy),
+		cleanNonNegFinite32(ch),
+	}
+	return rect, caret
+}
+
+func (s *webTextState) desiredMode(active bool) webTextMode {
+	if !active || !s.declared {
+		return textModeOff
+	}
+	if s.secure {
+		return textModeSecure
+	}
+	return textModeIME
+}
+
+func (s *webTextState) clearSuppressedKeys() {
+	s.suppressedKeySeqs = [8]uint16{}
+	s.suppressedWriteIdx = 0
+}
+
+func (s *webTextState) recordSuppressedKey(seq uint16) {
+	if seq == 0 {
+		return
+	}
+	for _, existing := range s.suppressedKeySeqs {
+		if existing == seq {
+			return
+		}
+	}
+	for i := range s.suppressedKeySeqs {
+		if s.suppressedKeySeqs[i] == 0 {
+			s.suppressedKeySeqs[i] = seq
+			return
+		}
+	}
+	slot := s.suppressedWriteIdx & 7
+	s.suppressedKeySeqs[slot] = seq
+	s.suppressedWriteIdx = (slot + 1) & 7
+}
+
+func (s *webTextState) consumeSuppressedKey(seq uint16) bool {
+	if seq == 0 {
+		return false
+	}
+	for i := range s.suppressedKeySeqs {
+		if s.suppressedKeySeqs[i] == seq {
+			s.suppressedKeySeqs[i] = 0
+			return true
+		}
+	}
+	return false
+}
+
+func (s *webTextState) resetComposition() {
+	s.composing = false
+	s.preedit = ""
+	s.preeditCaret = 0
+}
+
+// setDeclared updates only the declared metadata from in without copying
+// document text or selection offsets (guaranteeing zero plaintext retention
+// for Secure fields).
+func (s *webTextState) setDeclared(in *platform.TextInput) (metaChanged bool, fieldSwitch bool, prevFieldID string) {
+	prevFieldID = s.fieldID
+	if in == nil {
+		if !s.declared {
+			return false, false, prevFieldID
+		}
+		metaChanged = s.mode == textModeIME
+		s.declared = false
+		s.fieldID = ""
+		s.secure = false
+		s.multiline = false
+		s.rect = [4]float32{}
+		s.caret = [3]float32{}
+		return metaChanged, false, prevFieldID
+	}
+	rect, caret := sanitizeTextRect(in.X, in.Y, in.W, in.H, in.CaretX, in.CaretY, in.CaretH)
+	fieldSwitch = s.declared && s.fieldID != in.ID
+	metaChanged = s.mode == textModeIME && (s.fieldID != in.ID || s.multiline != in.Multiline || s.secure != in.Secure)
+	s.declared = true
+	s.fieldID = in.ID
+	s.secure = in.Secure
+	s.multiline = in.Multiline
+	s.rect = rect
+	s.caret = caret
+	return metaChanged, fieldSwitch, prevFieldID
+}
+
+// applyTransition mutates the effective text-input state and produces the
+// unidirectional wire snapshot if the main-thread bridge must be updated.
+// Callers must deliver any Preedit("", 0) clear only after this returns and
+// only when sessionChanged is true.
+func (s *webTextState) applyTransition(active, metaChanged bool) (sessionChanged bool, prevComposing bool, snap webTextWireSnap, shouldSend bool) {
+	prevComposing = s.composing
+	wantMode := s.desiredMode(active)
+	sessionChanged = wantMode != s.mode || (wantMode == textModeIME && metaChanged)
+
+	if sessionChanged {
+		if s.sessionGen < maxSafeJSInt {
+			s.sessionGen++
+		} else {
+			// Fail closed before overflowing JS Number.MAX_SAFE_INTEGER.
+			wantMode = textModeOff
+		}
+		s.clearSuppressedKeys()
+		s.resetComposition()
+	}
+	s.mode = wantMode
+
+	if wantMode == textModeIME {
+		cx, cy, ch := s.caret[0], s.caret[1], s.caret[2]
+		if ch <= 0 {
+			// CaretH <= 0 falls back to the field bounding rect (X, Y, W, H).
+			cx = s.rect[0]
+			cy = s.rect[1]
+			ch = 0
+		}
+		snap = webTextWireSnap{
+			active:     true,
+			multiline:  s.multiline,
+			sessionGen: s.sessionGen,
+			x:          s.rect[0],
+			y:          s.rect[1],
+			w:          s.rect[2],
+			h:          s.rect[3],
+			caretX:     cx,
+			caretY:     cy,
+			caretH:     ch,
+		}
+	} else {
+		snap = webTextWireSnap{
+			active:     false,
+			sessionGen: s.sessionGen,
+		}
+	}
+
+	if wantMode != textModeIME && !s.lastSentSnap.active {
+		return sessionChanged, prevComposing, snap, false
+	}
+	if snap == s.lastSentSnap {
+		return sessionChanged, prevComposing, snap, false
+	}
+	s.lastSentSnap = snap
+	return sessionChanged, prevComposing, snap, true
+}
+
+// utf16OffsetToUTF8 maps a UTF-16 code unit offset in a valid UTF-8 string
+// to a UTF-8 byte offset, clamping downward if u16 splits a surrogate pair.
+func utf16OffsetToUTF8(s string, u16 uint32) int {
+	if u16 == 0 || s == "" {
+		return 0
+	}
+	var curU16 uint32
+	for byteOff := 0; byteOff < len(s); {
+		if curU16 >= u16 {
+			return byteOff
+		}
+		r, size := utf8.DecodeRuneInString(s[byteOff:])
+		units := uint32(1)
+		if r >= 0x10000 {
+			units = 2
+		}
+		if curU16+units > u16 {
+			return byteOff
+		}
+		curU16 += units
+		byteOff += size
+	}
+	return len(s)
+}
+
+func isDroppedCommitRune(r rune, multiline bool) bool {
+	if r == '\r' {
+		return true
+	}
+	if r == '\n' {
+		return !multiline
+	}
+	return isControlRune(r)
+}
+
+// sanitizeCommitText normalizes CRLF/CR to LF, strips non-newline C0/C1 control
+// runes (including U+007F DEL), and strips newlines for single-line fields.
+func sanitizeCommitText(s string, multiline bool) string {
+	clean := true
+	for _, r := range s {
+		if isDroppedCommitRune(r, multiline) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '\r' {
+			if i+1 < len(s) && s[i+1] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
+			if multiline {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if r == '\n' {
+			if multiline {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if isControlRune(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}

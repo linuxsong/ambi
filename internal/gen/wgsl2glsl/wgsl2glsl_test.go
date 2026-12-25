@@ -105,42 +105,28 @@ func TestInjectFBFlipAndAssertions(t *testing.T) {
 		t.Fatal("expected duplicate u_fb_flip error")
 	}
 
-	baseFS := "#version 300 es\nprecision highp float;\nprecision highp int;\nvoid main() {\n    vec4 p = gl_FragCoord;\n    return;\n}\n"
-	gotFS, err := injectFragmentFBFlip(baseFS, true)
+	baseFS := "#version 300 es\nprecision highp float;\nprecision highp int;\nvoid main() {\n    float my_gl_FragCoord_val = 1.0;\n    vec4 p = gl_FragCoord;\n    vec4 q = gl_FragCoord;\n    return;\n}\n"
+	gotFS, err := injectFragmentFBFlip(baseFS)
 	if err != nil {
-		t.Fatalf("injectFragmentFBFlip(true) failed: %v", err)
+		t.Fatalf("injectFragmentFBFlip failed: %v", err)
 	}
-	if !strings.Contains(gotFS, "uniform vec2 u_fb_flip;\n") || !strings.Contains(gotFS, fbFlipFragExpr) {
+	if !strings.Contains(gotFS, "uniform vec2 u_fb_flip;\n") ||
+		strings.Count(gotFS, fbFlipFragExpr) != 2 ||
+		!strings.Contains(gotFS, "float my_gl_FragCoord_val = 1.0;") {
 		t.Fatalf("unexpected injected fragment GLSL:\n%s", gotFS)
 	}
-	noPosFS := "#version 300 es\nprecision highp float;\nprecision highp int;\nvoid main() {\n    return;\n}\n"
-	gotNoPos, err := injectFragmentFBFlip(noPosFS, false)
+	noPosFS := "#version 300 es\nprecision highp float;\nprecision highp int;\nvoid main() {\n    float my_gl_FragCoord_val = 1.0;\n    return;\n}\n"
+	gotNoPos, err := injectFragmentFBFlip(noPosFS)
 	if err != nil || gotNoPos != noPosFS {
-		t.Fatalf("injectFragmentFBFlip(false) = %q, %v", gotNoPos, err)
+		t.Fatalf("injectFragmentFBFlip(noPosFS) = %q, %v", gotNoPos, err)
 	}
-	// Dead gl_FragCoord inside entry input struct constructor must be replaced with vec4(0.0).
-	deadCtorFS := "#version 300 es\nprecision highp int;\nvoid main() {\n    GlyphOut in_ = GlyphOut(gl_FragCoord, _vs2fs_location0);\n    return;\n}\n"
-	cleanedFS, err := injectFragmentFBFlip(deadCtorFS, false)
-	if err != nil {
-		t.Fatalf("injectFragmentFBFlip(deadCtorFS, false) failed: %v", err)
+	if _, err := injectFragmentFBFlip("#version 300 es\nprecision highp int;\nuniform vec2 u_fb_flip;\n"); err == nil {
+		t.Fatal("expected error when fragment shader already declares u_fb_flip")
 	}
-	if strings.Contains(cleanedFS, "gl_FragCoord") || !strings.Contains(cleanedFS, "GlyphOut(vec4(0.0), _vs2fs_location0)") {
-		t.Fatalf("unexpected cleaned dead constructor GLSL:\n%s", cleanedFS)
-	}
-	// Bare gl_FragCoord when usesFragCoord=false must fail closed.
-	if _, err := injectFragmentFBFlip("#version 300 es\nprecision highp int;\nvoid main() {\n    vec4 p = gl_FragCoord;\n}\n", false); err == nil {
-		t.Fatal("expected error for bare gl_FragCoord when usesFragCoord=false")
-	}
-	if _, err := injectFragmentFBFlip("#version 300 es\nprecision highp int;\nuniform vec2 u_fb_flip;\n", false); err == nil {
-		t.Fatal("expected error when non-fragCoord shader declares u_fb_flip")
-	}
-	if _, err := injectFragmentFBFlip("#version 300 es\nprecision highp int;\nvoid main() { vec4 a = gl_FragCoord + gl_FragCoord; }", true); err == nil {
-		t.Fatal("expected error on multiple gl_FragCoord occurrences")
-	}
-	if _, err := injectFragmentFBFlip("#version 300 es\nvoid main() { vec4 a = gl_FragCoord; }", true); err == nil {
+	if _, err := injectFragmentFBFlip("#version 300 es\nvoid main() { vec4 a = gl_FragCoord; }"); err == nil {
 		t.Fatal("expected error on missing precision anchor")
 	}
-	if _, err := injectFragmentFBFlip("precision highp int;\n", false); err == nil {
+	if _, err := injectFragmentFBFlip("precision highp int;\n"); err == nil {
 		t.Fatal("expected missing #version 300 es error for fragment shader")
 	}
 }
@@ -192,7 +178,6 @@ func TestAssembleAssetsValidationAndPureGoCheck(t *testing.T) {
 		FragmentEntry: "fs_t",
 		VertexGLSL:    baseVS,
 		FragmentGLSL:  baseFS,
-		UsesFragCoord: true,
 		UniformBlocks: []nagaUniformBlock{{
 			Group: 0, Binding: 0, BlockName: "VP_block_0Vertex", BindingPoint: 0, MinByteSize: 16,
 			InVertex: true, InFragment: false,
@@ -203,7 +188,7 @@ func TestAssembleAssetsValidationAndPureGoCheck(t *testing.T) {
 			UniformName: "_group_0_binding_1_fs", NeedsSampler: false,
 			InVertex: false, InFragment: true,
 		}},
-		VertexAttribs:   []nagaVertexAttrib{{Location: 0, Name: "_p2vs_location0", WGSLName: "r", Components: 4, ScalarType: "f32", UsedInFragment: true}},
+		VertexAttribs:   []nagaVertexAttrib{{Location: 0, Name: "_p2vs_location0", WGSLName: "r", Components: 4, ScalarType: "f32"}},
 		FragmentOutputs: []fragmentOutputMeta{{Location: 0, Name: "_fs2p_location0"}},
 	}
 	assets, err := assembleAssets("abc", map[string]pipelineSpec{"vs_t:fs_t": ps}, []nagaProgram{validNP})

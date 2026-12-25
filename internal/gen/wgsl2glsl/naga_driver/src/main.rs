@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -10,10 +10,9 @@ use naga::compact::{compact, KeepUnused};
 use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy, Layouter, ResolveContext, TypeResolution};
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use naga::{
-    AddressSpace, Arena, BinaryOperator, Binding, Block, BuiltIn, Expression, Function,
-    GlobalVariable, Handle, ImageClass, ImageDimension, ImageQuery, Interpolation, Literal,
-    MathFunction, Module, Range, SampleLevel, Scalar, ScalarKind, ShaderStage, Span, Statement,
-    Type, TypeInner, VectorSize,
+    Arena, BinaryOperator, Binding, Block, Expression, Function, GlobalVariable, Handle,
+    ImageClass, ImageDimension, ImageQuery, Literal, MathFunction, Module, Range, SampleLevel,
+    Scalar, ScalarKind, ShaderStage, Span, Statement, Type, TypeInner, VectorSize,
 };
 
 struct PipelineReq {
@@ -56,7 +55,6 @@ struct VertexAttribOut {
     wgsl_name: String,
     components: u32,
     scalar_type: String,
-    used_in_fragment: bool,
 }
 
 struct FragmentOutputOut {
@@ -70,7 +68,6 @@ struct ProgramOut {
     fragment_entry: String,
     vertex_glsl: String,
     fragment_glsl: String,
-    uses_frag_coord: bool,
     uniform_blocks: Vec<UniformBlockOut>,
     samplers: Vec<SamplerOut>,
     vertex_attribs: Vec<VertexAttribOut>,
@@ -81,12 +78,6 @@ struct StageOutput {
     module: Module,
     glsl: String,
     info: glsl::ReflectionInfo,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-enum StorageRoot {
-    Local(Handle<naga::LocalVariable>),
-    Private(Handle<GlobalVariable>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -171,14 +162,9 @@ fn transpile_pipeline(base: &Module, req: &PipelineReq) -> Result<ProgramOut, St
     let vs_ep = &vs.module.entry_points[0];
     let fs_ep = &fs.module.entry_points[0];
 
-    check_no_flat_vertex_index(&vs.module, &vs_ep.function)?;
-
-    let (uses_frag_coord, fs_live_locs) = analyze_fragment_inputs(&fs.module, &fs_ep.function)?;
-    let vs_live_inputs = analyze_vertex_live_inputs(&vs.module, &vs_ep.function, &fs_live_locs)?;
-
     let uniform_blocks = collect_uniform_blocks(&vs, &fs)?;
     let samplers = collect_samplers(&vs, &fs)?;
-    let vertex_attribs = collect_vertex_attribs(&vs, &vs_ep.function, &vs_live_inputs)?;
+    let vertex_attribs = collect_vertex_attribs(&vs, &vs_ep.function)?;
     let fragment_outputs = collect_fragment_outputs(&fs, &fs_ep.function)?;
 
     Ok(ProgramOut {
@@ -187,7 +173,6 @@ fn transpile_pipeline(base: &Module, req: &PipelineReq) -> Result<ProgramOut, St
         fragment_entry: req.fs_entry.clone(),
         vertex_glsl: vs.glsl,
         fragment_glsl: fs.glsl,
-        uses_frag_coord,
         uniform_blocks,
         samplers,
         vertex_attribs,
@@ -852,1174 +837,9 @@ fn remap_block(
     Ok(())
 }
 
-// --- Static IR analysis: usesFragCoord, usedInFragment, flat vertex_index ---
-
-fn collect_live_exprs(fun: &Function) -> BTreeSet<Handle<Expression>> {
-    let mut work = VecDeque::new();
-    collect_stmt_roots(&fun.body, &mut work);
-    let mut live = BTreeSet::new();
-    while let Some(h) = work.pop_front() {
-        if !live.insert(h) {
-            continue;
-        }
-        push_expr_deps(&fun.expressions[h], &mut work);
-    }
-    live
-}
-
-fn collect_stmt_roots(block: &Block, work: &mut VecDeque<Handle<Expression>>) {
-    for stmt in block.iter() {
-        match stmt {
-            Statement::If {
-                condition,
-                accept,
-                reject,
-            } => {
-                work.push_back(*condition);
-                collect_stmt_roots(accept, work);
-                collect_stmt_roots(reject, work);
-            }
-            Statement::Switch { selector, cases } => {
-                work.push_back(*selector);
-                for case in cases {
-                    collect_stmt_roots(&case.body, work);
-                }
-            }
-            Statement::Loop {
-                body,
-                continuing,
-                break_if,
-            } => {
-                collect_stmt_roots(body, work);
-                collect_stmt_roots(continuing, work);
-                if let Some(cond) = break_if {
-                    work.push_back(*cond);
-                }
-            }
-            Statement::Block(inner) => collect_stmt_roots(inner, work),
-            Statement::Store { pointer, value } => {
-                work.push_back(*pointer);
-                work.push_back(*value);
-            }
-            Statement::ImageStore {
-                image,
-                coordinate,
-                array_index,
-                value,
-            } => {
-                work.push_back(*image);
-                work.push_back(*coordinate);
-                if let Some(ai) = array_index {
-                    work.push_back(*ai);
-                }
-                work.push_back(*value);
-            }
-            Statement::Call { arguments, .. } => {
-                for arg in arguments {
-                    work.push_back(*arg);
-                }
-            }
-            Statement::Return { value: Some(v) } => work.push_back(*v),
-            _ => {}
-        }
-    }
-}
-
-fn push_expr_deps(expr: &Expression, work: &mut VecDeque<Handle<Expression>>) {
-    match expr {
-        Expression::Compose { components, .. } => {
-            for c in components {
-                work.push_back(*c);
-            }
-        }
-        Expression::Access { base, index } => {
-            work.push_back(*base);
-            work.push_back(*index);
-        }
-        Expression::AccessIndex { base, .. } => work.push_back(*base),
-        Expression::Splat { value, .. } => work.push_back(*value),
-        Expression::Swizzle { vector, .. } => work.push_back(*vector),
-        Expression::Load { pointer } => work.push_back(*pointer),
-        Expression::ImageSample {
-            image,
-            sampler,
-            coordinate,
-            array_index,
-            level,
-            depth_ref,
-            offset,
-            clamp_to_edge: _,
-            gather: _,
-        } => {
-            work.push_back(*image);
-            work.push_back(*sampler);
-            work.push_back(*coordinate);
-            if let Some(ai) = array_index {
-                work.push_back(*ai);
-            }
-            match level {
-                SampleLevel::Exact(e) | SampleLevel::Bias(e) => work.push_back(*e),
-                SampleLevel::Gradient { x, y } => {
-                    work.push_back(*x);
-                    work.push_back(*y);
-                }
-                _ => {}
-            }
-            if let Some(dr) = depth_ref {
-                work.push_back(*dr);
-            }
-            if let Some(off) = offset {
-                work.push_back(*off);
-            }
-        }
-        Expression::ImageLoad {
-            image,
-            coordinate,
-            array_index,
-            sample,
-            level,
-        } => {
-            work.push_back(*image);
-            work.push_back(*coordinate);
-            if let Some(ai) = array_index {
-                work.push_back(*ai);
-            }
-            if let Some(s) = sample {
-                work.push_back(*s);
-            }
-            if let Some(l) = level {
-                work.push_back(*l);
-            }
-        }
-        Expression::ImageQuery { image, query } => {
-            work.push_back(*image);
-            if let ImageQuery::Size { level: Some(l) } = query {
-                work.push_back(*l);
-            }
-        }
-        Expression::Unary { expr, .. } => work.push_back(*expr),
-        Expression::Binary { left, right, .. } => {
-            work.push_back(*left);
-            work.push_back(*right);
-        }
-        Expression::Select {
-            condition,
-            accept,
-            reject,
-        } => {
-            work.push_back(*condition);
-            work.push_back(*accept);
-            work.push_back(*reject);
-        }
-        Expression::Derivative { expr, .. } => work.push_back(*expr),
-        Expression::Relational { argument, .. } => work.push_back(*argument),
-        Expression::Math {
-            arg,
-            arg1,
-            arg2,
-            arg3,
-            ..
-        } => {
-            work.push_back(*arg);
-            if let Some(a) = arg1 {
-                work.push_back(*a);
-            }
-            if let Some(a) = arg2 {
-                work.push_back(*a);
-            }
-            if let Some(a) = arg3 {
-                work.push_back(*a);
-            }
-        }
-        Expression::As { expr, .. } => work.push_back(*expr),
-        Expression::ArrayLength(e) => work.push_back(*e),
-        _ => {}
-    }
-}
-
-fn collect_pointer_access_indices(
-    fun: &Function,
-    ptr: Handle<Expression>,
-    out: &mut Vec<Handle<Expression>>,
-) {
-    match fun.expressions[ptr] {
-        Expression::Access { base, index } => {
-            out.push(index);
-            collect_pointer_access_indices(fun, base, out);
-        }
-        Expression::AccessIndex { base, .. } => {
-            collect_pointer_access_indices(fun, base, out);
-        }
-        _ => {}
-    }
-}
-
-fn resolve_storage_target(
-    module: &Module,
-    fun: &Function,
-    ptr: Handle<Expression>,
-) -> Option<(StorageRoot, Option<u32>, bool)> {
-    match fun.expressions[ptr] {
-        Expression::LocalVariable(lv) => Some((StorageRoot::Local(lv), None, false)),
-        Expression::GlobalVariable(gv) => {
-            if module.global_variables[gv].space == AddressSpace::Private {
-                Some((StorageRoot::Private(gv), None, false))
-            } else {
-                None
-            }
-        }
-        Expression::AccessIndex { base, index } => match fun.expressions[base] {
-            Expression::LocalVariable(lv) => Some((StorageRoot::Local(lv), Some(index), false)),
-            Expression::GlobalVariable(gv)
-                if module.global_variables[gv].space == AddressSpace::Private =>
-            {
-                Some((StorageRoot::Private(gv), Some(index), false))
-            }
-            _ => resolve_storage_target(module, fun, base),
-        },
-        Expression::Access { base, .. } => {
-            resolve_storage_target(module, fun, base).map(|(root, field, _)| (root, field, true))
-        }
-        _ => None,
-    }
-}
-
-fn analyze_fragment_inputs(module: &Module, fs_fn: &Function) -> Result<(bool, BTreeSet<u32>), String> {
-    let live = collect_live_exprs(fs_fn);
-    let mut uses_frag_coord = false;
-    let mut live_locs = BTreeSet::new();
-    let mut whole_arg_used = BTreeSet::new();
-
-    for (h, expr) in fs_fn.expressions.iter() {
-        if !live.contains(&h) {
-            continue;
-        }
-        match *expr {
-            Expression::AccessIndex { base, index } => {
-                if let Expression::FunctionArgument(arg_idx) = fs_fn.expressions[base] {
-                    if let Some(arg) = fs_fn.arguments.get(arg_idx as usize) {
-                        if let TypeInner::Struct { ref members, .. } = module.types[arg.ty].inner {
-                            if let Some(m) = members.get(index as usize) {
-                                record_fs_binding(&m.binding, &mut uses_frag_coord, &mut live_locs);
-                            }
-                        }
-                    }
-                }
-            }
-            Expression::FunctionArgument(arg_idx) => {
-                if let Some(arg) = fs_fn.arguments.get(arg_idx as usize) {
-                    if let TypeInner::Struct { .. } = module.types[arg.ty].inner {
-                        whole_arg_used.insert((h, arg_idx));
-                    } else {
-                        record_fs_binding(&arg.binding, &mut uses_frag_coord, &mut live_locs);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut arg_consumed_whole = BTreeSet::new();
-    for (h, expr) in fs_fn.expressions.iter() {
-        if !live.contains(&h) || matches!(expr, Expression::AccessIndex { .. }) {
-            continue;
-        }
-        let mut deps = VecDeque::new();
-        push_expr_deps(expr, &mut deps);
-        for d in deps {
-            if let Some((_, arg_idx)) = whole_arg_used.iter().find(|(wh, _)| *wh == d) {
-                arg_consumed_whole.insert(*arg_idx);
-            }
-        }
-    }
-    mark_whole_args_from_stmts(&fs_fn.body, &whole_arg_used, &mut arg_consumed_whole);
-    for arg_idx in arg_consumed_whole {
-        if let Some(arg) = fs_fn.arguments.get(arg_idx as usize) {
-            if let TypeInner::Struct { ref members, .. } = module.types[arg.ty].inner {
-                for m in members {
-                    record_fs_binding(&m.binding, &mut uses_frag_coord, &mut live_locs);
-                }
-            }
-        }
-    }
-
-    Ok((uses_frag_coord, live_locs))
-}
-
-fn mark_whole_arg(
-    h: Handle<Expression>,
-    whole_arg_used: &BTreeSet<(Handle<Expression>, u32)>,
-    out: &mut BTreeSet<u32>,
-) {
-    if let Some((_, arg_idx)) = whole_arg_used.iter().find(|(wh, _)| *wh == h) {
-        out.insert(*arg_idx);
-    }
-}
-
-fn mark_whole_args_from_stmts(
-    block: &Block,
-    whole_arg_used: &BTreeSet<(Handle<Expression>, u32)>,
-    out: &mut BTreeSet<u32>,
-) {
-    for stmt in block.iter() {
-        match stmt {
-            Statement::If { accept, reject, .. } => {
-                mark_whole_args_from_stmts(accept, whole_arg_used, out);
-                mark_whole_args_from_stmts(reject, whole_arg_used, out);
-            }
-            Statement::Switch { cases, .. } => {
-                for c in cases {
-                    mark_whole_args_from_stmts(&c.body, whole_arg_used, out);
-                }
-            }
-            Statement::Loop {
-                body, continuing, ..
-            } => {
-                mark_whole_args_from_stmts(body, whole_arg_used, out);
-                mark_whole_args_from_stmts(continuing, whole_arg_used, out);
-            }
-            Statement::Block(inner) => mark_whole_args_from_stmts(inner, whole_arg_used, out),
-            Statement::Call { arguments, .. } => {
-                for a in arguments {
-                    mark_whole_arg(*a, whole_arg_used, out);
-                }
-            }
-            Statement::Store { value, .. } => mark_whole_arg(*value, whole_arg_used, out),
-            Statement::Return { value: Some(v) } => mark_whole_arg(*v, whole_arg_used, out),
-            _ => {}
-        }
-    }
-}
-
-fn record_fs_binding(
-    binding: &Option<Binding>,
-    uses_frag_coord: &mut bool,
-    live_locs: &mut BTreeSet<u32>,
-) {
-    match binding {
-        Some(Binding::BuiltIn(BuiltIn::Position { .. })) => *uses_frag_coord = true,
-        Some(Binding::Location { location, .. }) => {
-            live_locs.insert(*location);
-        }
-        _ => {}
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct ExitFlow {
-    tainted_loop_exit: bool,
-    tainted_return: bool,
-}
-
-impl ExitFlow {
-    fn merge(&mut self, other: ExitFlow) {
-        self.tainted_loop_exit |= other.tainted_loop_exit;
-        self.tainted_return |= other.tainted_return;
-    }
-
-    fn any(self) -> bool {
-        self.tainted_loop_exit || self.tainted_return
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-struct LiveExit {
-    loop_exit_conds: Vec<Handle<Expression>>,
-    return_conds: Vec<Handle<Expression>>,
-}
-
-impl LiveExit {
-    fn merge(&mut self, other: LiveExit) {
-        for c in other.loop_exit_conds {
-            if !self.loop_exit_conds.contains(&c) {
-                self.loop_exit_conds.push(c);
-            }
-        }
-        for c in other.return_conds {
-            if !self.return_conds.contains(&c) {
-                self.return_conds.push(c);
-            }
-        }
-    }
-}
-
-fn push_unique_conds(dst: &mut Vec<Handle<Expression>>, src: &[Handle<Expression>]) -> bool {
-    let mut changed = false;
-    for &c in src {
-        if !dst.contains(&c) {
-            dst.push(c);
-            changed = true;
-        }
-    }
-    changed
-}
-
-fn resolve_ptr_arg(fun: &Function, ptr: Handle<Expression>) -> Option<usize> {
-    match fun.expressions[ptr] {
-        Expression::FunctionArgument(idx) => Some(idx as usize),
-        Expression::AccessIndex { base, .. } | Expression::Access { base, .. } => {
-            resolve_ptr_arg(fun, base)
-        }
-        _ => None,
-    }
-}
-
-fn analyze_vertex_live_inputs(
-    module: &Module,
-    vs_fn: &Function,
-    fs_live_locs: &BTreeSet<u32>,
-) -> Result<BTreeSet<u32>, String> {
-    let mut live_fields: BTreeSet<(StorageRoot, Option<u32>)> = BTreeSet::new();
-    let mut live_exprs = BTreeSet::new();
-    let mut work_exprs = VecDeque::new();
-
-    let ret_binding = vs_fn.result.as_ref().and_then(|r| r.binding.clone());
-    let ret_ty = vs_fn.result.as_ref().map(|r| r.ty);
-    let mut ret_members_live = BTreeSet::new();
-    if let Some(ty_h) = ret_ty {
-        if let TypeInner::Struct { ref members, .. } = module.types[ty_h].inner {
-            for (idx, m) in members.iter().enumerate() {
-                if is_live_vs_output(&m.binding, fs_live_locs) {
-                    ret_members_live.insert(idx as u32);
-                }
-            }
-        }
-    }
-
-    let mut ret_vals = Vec::new();
-    collect_return_values(&vs_fn.body, &mut ret_vals);
-    for rv in ret_vals {
-        if is_live_vs_output(&ret_binding, fs_live_locs) {
-            work_exprs.push_back(rv);
-            continue;
-        }
-        match vs_fn.expressions[rv] {
-            Expression::Load { pointer } => {
-                if let Some((root, None, _)) = resolve_storage_target(module, vs_fn, pointer) {
-                    for &m in &ret_members_live {
-                        live_fields.insert((root, Some(m)));
-                    }
-                } else {
-                    work_exprs.push_back(rv);
-                }
-            }
-            Expression::Compose { ref components, .. } => {
-                for &m in &ret_members_live {
-                    if let Some(&c) = components.get(m as usize) {
-                        work_exprs.push_back(c);
-                    }
-                }
-            }
-            _ => work_exprs.push_back(rv),
-        }
-    }
-
-    let mut live_all = BTreeSet::new();
-    loop {
-        let prev_exprs = live_exprs.len();
-        let prev_fields = live_fields.len();
-        let prev_all = live_all.len();
-
-        while let Some(h) = work_exprs.pop_front() {
-            if !live_exprs.insert(h) {
-                continue;
-            }
-            match vs_fn.expressions[h] {
-                Expression::Load { pointer } => {
-                    let mut indices = Vec::new();
-                    collect_pointer_access_indices(vs_fn, pointer, &mut indices);
-                    for idx_h in indices {
-                        enqueue_if_new(idx_h, &live_exprs, &mut work_exprs);
-                    }
-                    if let Some((root, field, dyn_access)) =
-                        resolve_storage_target(module, vs_fn, pointer)
-                    {
-                        if dyn_access || field.is_none() {
-                            live_all.insert(root);
-                            live_fields.insert((root, None));
-                        } else if let Some(m) = field {
-                            live_fields.insert((root, Some(m)));
-                        }
-                    } else {
-                        enqueue_if_new(pointer, &live_exprs, &mut work_exprs);
-                    }
-                }
-                _ => push_expr_deps(&vs_fn.expressions[h], &mut work_exprs),
-            }
-        }
-
-        collect_live_stmt_deps(
-            module,
-            vs_fn,
-            &vs_fn.body,
-            &[],
-            &live_fields,
-            &live_all,
-            &live_exprs,
-            &mut work_exprs,
-        );
-
-        if work_exprs.is_empty()
-            && live_exprs.len() == prev_exprs
-            && live_fields.len() == prev_fields
-            && live_all.len() == prev_all
-        {
-            break;
-        }
-    }
-
-    let mut live_locs = BTreeSet::new();
-    for h in live_exprs {
-        if let Expression::FunctionArgument(arg_idx) = vs_fn.expressions[h] {
-            if let Some(arg) = vs_fn.arguments.get(arg_idx as usize) {
-                if let Some(Binding::Location { location, .. }) = arg.binding {
-                    live_locs.insert(location);
-                }
-            }
-        }
-    }
-    Ok(live_locs)
-}
-
-fn is_live_vs_output(binding: &Option<Binding>, fs_live_locs: &BTreeSet<u32>) -> bool {
-    match binding {
-        Some(Binding::BuiltIn(BuiltIn::Position { .. })) => true,
-        Some(Binding::Location { location, .. }) => fs_live_locs.contains(location),
-        _ => false,
-    }
-}
-
-fn collect_return_values(block: &Block, out: &mut Vec<Handle<Expression>>) {
-    for stmt in block.iter() {
-        match stmt {
-            Statement::Return { value: Some(v) } => out.push(*v),
-            Statement::If { accept, reject, .. } => {
-                collect_return_values(accept, out);
-                collect_return_values(reject, out);
-            }
-            Statement::Switch { cases, .. } => {
-                for c in cases {
-                    collect_return_values(&c.body, out);
-                }
-            }
-            Statement::Loop {
-                body, continuing, ..
-            } => {
-                collect_return_values(body, out);
-                collect_return_values(continuing, out);
-            }
-            Statement::Block(inner) => collect_return_values(inner, out),
-            _ => {}
-        }
-    }
-}
-
-fn enqueue_if_new(
-    h: Handle<Expression>,
-    live_exprs: &BTreeSet<Handle<Expression>>,
-    work: &mut VecDeque<Handle<Expression>>,
-) {
-    if !live_exprs.contains(&h) {
-        work.push_back(h);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_live_stmt_deps(
-    module: &Module,
-    fun: &Function,
-    block: &Block,
-    ctrl_conds: &[Handle<Expression>],
-    live_fields: &BTreeSet<(StorageRoot, Option<u32>)>,
-    live_all: &BTreeSet<StorageRoot>,
-    live_exprs: &BTreeSet<Handle<Expression>>,
-    work: &mut VecDeque<Handle<Expression>>,
-) -> LiveExit {
-    let mut seq_conds: Vec<Handle<Expression>> = ctrl_conds.to_vec();
-    let mut exit = LiveExit::default();
-    for stmt in block.iter() {
-        match stmt {
-            Statement::Store { pointer, value } => {
-                if let Some((root, field, dyn_access)) =
-                    resolve_storage_target(module, fun, *pointer)
-                {
-                    let is_live = live_all.contains(&root)
-                        || live_fields.contains(&(root, None))
-                        || dyn_access
-                            && live_fields.iter().any(|(r, _)| *r == root)
-                        || field.is_some_and(|m| live_fields.contains(&(root, Some(m))))
-                        || field.is_none() && live_fields.iter().any(|(r, _)| *r == root);
-                    if is_live {
-                        enqueue_if_new(*value, live_exprs, work);
-                        let mut indices = Vec::new();
-                        collect_pointer_access_indices(fun, *pointer, &mut indices);
-                        for idx_h in indices {
-                            enqueue_if_new(idx_h, live_exprs, work);
-                        }
-                        for &c in &seq_conds {
-                            enqueue_if_new(c, live_exprs, work);
-                        }
-                    }
-                }
-            }
-            Statement::Return { .. } => {
-                for &c in &seq_conds {
-                    enqueue_if_new(c, live_exprs, work);
-                }
-                push_unique_conds(&mut exit.return_conds, &seq_conds);
-            }
-            Statement::Break | Statement::Continue => {
-                push_unique_conds(&mut exit.loop_exit_conds, &seq_conds);
-            }
-            Statement::If {
-                condition,
-                accept,
-                reject,
-            } => {
-                let mut branch_conds = seq_conds.clone();
-                push_unique_conds(&mut branch_conds, &[*condition]);
-                let e1 = collect_live_stmt_deps(
-                    module, fun, accept, &branch_conds, live_fields, live_all, live_exprs, work,
-                );
-                let e2 = collect_live_stmt_deps(
-                    module, fun, reject, &branch_conds, live_fields, live_all, live_exprs, work,
-                );
-                let mut combined = e1;
-                combined.merge(e2);
-                if !combined.loop_exit_conds.is_empty() || !combined.return_conds.is_empty() {
-                    push_unique_conds(&mut seq_conds, &[*condition]);
-                    push_unique_conds(&mut seq_conds, &combined.loop_exit_conds);
-                    push_unique_conds(&mut seq_conds, &combined.return_conds);
-                }
-                exit.merge(combined);
-            }
-            Statement::Switch { selector, cases } => {
-                let mut branch_conds = seq_conds.clone();
-                push_unique_conds(&mut branch_conds, &[*selector]);
-                let mut combined = LiveExit::default();
-                for c in cases {
-                    combined.merge(collect_live_stmt_deps(
-                        module, fun, &c.body, &branch_conds, live_fields, live_all, live_exprs, work,
-                    ));
-                }
-                if !combined.loop_exit_conds.is_empty() || !combined.return_conds.is_empty() {
-                    push_unique_conds(&mut seq_conds, &[*selector]);
-                    push_unique_conds(&mut seq_conds, &combined.loop_exit_conds);
-                    push_unique_conds(&mut seq_conds, &combined.return_conds);
-                }
-                exit.merge(combined);
-            }
-            Statement::Loop {
-                body,
-                continuing,
-                break_if,
-            } => {
-                let mut loop_conds = seq_conds.clone();
-                if let Some(cond) = break_if {
-                    push_unique_conds(&mut loop_conds, &[*cond]);
-                }
-                let mut loop_exit = LiveExit::default();
-                for _ in 0..8 {
-                    let prev_len = loop_conds.len();
-                    let eb = collect_live_stmt_deps(
-                        module, fun, body, &loop_conds, live_fields, live_all, live_exprs, work,
-                    );
-                    let mut cont_conds = loop_conds.clone();
-                    push_unique_conds(&mut cont_conds, &eb.loop_exit_conds);
-                    let ec = collect_live_stmt_deps(
-                        module, fun, continuing, &cont_conds, live_fields, live_all, live_exprs, work,
-                    );
-                    let changed = push_unique_conds(&mut loop_conds, &eb.loop_exit_conds)
-                        | push_unique_conds(&mut loop_conds, &ec.loop_exit_conds);
-                    loop_exit.merge(eb);
-                    loop_exit.merge(ec);
-                    if !changed && loop_conds.len() == prev_len {
-                        break;
-                    }
-                }
-                // Consume loop_exit_conds into outer sequential context; only return_conds propagate up.
-                push_unique_conds(&mut seq_conds, &loop_exit.loop_exit_conds);
-                push_unique_conds(&mut seq_conds, &loop_exit.return_conds);
-                push_unique_conds(&mut exit.return_conds, &loop_exit.return_conds);
-            }
-            Statement::Block(inner) => {
-                let sub = collect_live_stmt_deps(
-                    module, fun, inner, &seq_conds, live_fields, live_all, live_exprs, work,
-                );
-                if !sub.loop_exit_conds.is_empty() || !sub.return_conds.is_empty() {
-                    push_unique_conds(&mut seq_conds, &sub.loop_exit_conds);
-                    push_unique_conds(&mut seq_conds, &sub.return_conds);
-                }
-                exit.merge(sub);
-            }
-            Statement::Call {
-                arguments,
-                result: Some(res),
-                ..
-            } => {
-                if live_exprs.contains(res) {
-                    for &arg in arguments {
-                        enqueue_if_new(arg, live_exprs, work);
-                    }
-                    for &c in &seq_conds {
-                        enqueue_if_new(c, live_exprs, work);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    exit
-}
-
-// Forward taint propagation from BuiltIn::VertexIndex to reject any
-// Interpolation::Flat vertex output that depends on vertex_index.
-fn check_no_flat_vertex_index(module: &Module, vs_fn: &Function) -> Result<(), String> {
-    let mut tainted_exprs = BTreeSet::new();
-    for (h, expr) in vs_fn.expressions.iter() {
-        if let Expression::FunctionArgument(arg_idx) = *expr {
-            if let Some(arg) = vs_fn.arguments.get(arg_idx as usize) {
-                if matches!(arg.binding, Some(Binding::BuiltIn(BuiltIn::VertexIndex))) {
-                    tainted_exprs.insert(h);
-                }
-            }
-        }
-    }
-    if tainted_exprs.is_empty() {
-        return Ok(());
-    }
-
-    let mut tainted_storage: BTreeSet<(StorageRoot, Option<u32>)> = BTreeSet::new();
-    let mut tainted_return = false;
-    let mut tainted_ret_fields: BTreeSet<u32> = BTreeSet::new();
-    let mut tainted_ptr_args: BTreeSet<usize> = BTreeSet::new();
-
-    loop {
-        let prev = (
-            tainted_exprs.len(),
-            tainted_storage.len(),
-            tainted_return,
-            tainted_ret_fields.len(),
-        );
-        propagate_expr_taint(module, vs_fn, &tainted_storage, &mut tainted_exprs);
-        let _ = propagate_stmt_taint(
-            module,
-            vs_fn,
-            &vs_fn.body,
-            false,
-            0,
-            &mut tainted_exprs,
-            &mut tainted_storage,
-            &mut tainted_return,
-            &mut tainted_ret_fields,
-            &mut tainted_ptr_args,
-        );
-        let cur = (
-            tainted_exprs.len(),
-            tainted_storage.len(),
-            tainted_return,
-            tainted_ret_fields.len(),
-        );
-        if cur == prev {
-            break;
-        }
-    }
-
-    if let Some(res) = &vs_fn.result {
-        if matches!(
-            res.binding,
-            Some(Binding::Location {
-                interpolation: Some(Interpolation::Flat),
-                ..
-            })
-        ) && tainted_return
-        {
-            return Err("@interpolate(flat) vertex output depends on vertex_index".to_string());
-        }
-        if let TypeInner::Struct { ref members, .. } = module.types[res.ty].inner {
-            for (idx, m) in members.iter().enumerate() {
-                let is_flat = matches!(
-                    m.binding,
-                    Some(Binding::Location {
-                        interpolation: Some(Interpolation::Flat),
-                        ..
-                    })
-                );
-                if is_flat && (tainted_return || tainted_ret_fields.contains(&(idx as u32))) {
-                    let name = m.name.as_deref().unwrap_or("unnamed");
-                    return Err(format!(
-                        "@interpolate(flat) varying {name:?} depends on vertex_index"
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn summarize_call_taint(
-    module: &Module,
-    callee_h: Handle<Function>,
-    arg_taints: &[bool],
-    call_ctrl: bool,
-    caller_storage: &BTreeSet<(StorageRoot, Option<u32>)>,
-    depth: u8,
-) -> (bool, BTreeSet<Handle<GlobalVariable>>, BTreeSet<usize>) {
-    let mut written_privates = BTreeSet::new();
-    let mut written_ptr_args = BTreeSet::new();
-    if depth >= 8 {
-        return (
-            call_ctrl || arg_taints.iter().any(|&t| t),
-            written_privates,
-            written_ptr_args,
-        );
-    }
-    let callee = &module.functions[callee_h];
-    let mut c_exprs = BTreeSet::new();
-    for (h, expr) in callee.expressions.iter() {
-        if let Expression::FunctionArgument(idx) = *expr {
-            if arg_taints.get(idx as usize).copied().unwrap_or(false) {
-                c_exprs.insert(h);
-            }
-        }
-    }
-    let mut c_storage: BTreeSet<(StorageRoot, Option<u32>)> = caller_storage
-        .iter()
-        .copied()
-        .filter(|(root, _)| matches!(root, StorageRoot::Private(_)))
-        .collect();
-    let mut c_ret = false;
-    let mut c_ret_fields = BTreeSet::new();
-
-    loop {
-        let prev = (
-            c_exprs.len(),
-            c_storage.len(),
-            c_ret,
-            c_ret_fields.len(),
-            written_ptr_args.len(),
-        );
-        propagate_expr_taint(module, callee, &c_storage, &mut c_exprs);
-        let _ = propagate_stmt_taint(
-            module,
-            callee,
-            &callee.body,
-            call_ctrl,
-            depth + 1,
-            &mut c_exprs,
-            &mut c_storage,
-            &mut c_ret,
-            &mut c_ret_fields,
-            &mut written_ptr_args,
-        );
-        let cur = (
-            c_exprs.len(),
-            c_storage.len(),
-            c_ret,
-            c_ret_fields.len(),
-            written_ptr_args.len(),
-        );
-        if cur == prev {
-            break;
-        }
-    }
-
-    for (root, _) in c_storage {
-        if let StorageRoot::Private(gv) = root {
-            written_privates.insert(gv);
-        }
-    }
-    let ret_tainted = c_ret || !c_ret_fields.is_empty();
-    (ret_tainted, written_privates, written_ptr_args)
-}
-
-fn propagate_expr_taint(
-    module: &Module,
-    fun: &Function,
-    tainted_storage: &BTreeSet<(StorageRoot, Option<u32>)>,
-    tainted_exprs: &mut BTreeSet<Handle<Expression>>,
-) {
-    for (h, expr) in fun.expressions.iter() {
-        if tainted_exprs.contains(&h) {
-            continue;
-        }
-        let is_tainted = match expr {
-            Expression::Load { pointer } => {
-                let mut ptr_tainted = tainted_exprs.contains(pointer);
-                if let Some((root, field, dyn_access)) =
-                    resolve_storage_target(module, fun, *pointer)
-                {
-                    ptr_tainted = ptr_tainted
-                        || tainted_storage.contains(&(root, None))
-                        || dyn_access && tainted_storage.iter().any(|(r, _)| *r == root)
-                        || field.is_some_and(|m| tainted_storage.contains(&(root, Some(m))))
-                        || field.is_none() && tainted_storage.iter().any(|(r, _)| *r == root);
-                }
-                ptr_tainted
-            }
-            other => {
-                let mut deps = VecDeque::new();
-                push_expr_deps(other, &mut deps);
-                deps.iter().any(|d| tainted_exprs.contains(d))
-            }
-        };
-        if is_tainted {
-            tainted_exprs.insert(h);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn propagate_stmt_taint(
-    module: &Module,
-    fun: &Function,
-    block: &Block,
-    ctrl_tainted: bool,
-    depth: u8,
-    tainted_exprs: &mut BTreeSet<Handle<Expression>>,
-    tainted_storage: &mut BTreeSet<(StorageRoot, Option<u32>)>,
-    tainted_return: &mut bool,
-    tainted_ret_fields: &mut BTreeSet<u32>,
-    tainted_ptr_args: &mut BTreeSet<usize>,
-) -> ExitFlow {
-    let mut eff_ctrl = ctrl_tainted;
-    let mut flow = ExitFlow::default();
-    for stmt in block.iter() {
-        match stmt {
-            Statement::Call {
-                function,
-                arguments,
-                result,
-            } => {
-                let arg_taints: Vec<bool> = arguments
-                    .iter()
-                    .map(|a| tainted_exprs.contains(a))
-                    .collect();
-                let (ret_tainted, privates, ptr_args) =
-                    summarize_call_taint(module, *function, &arg_taints, eff_ctrl, tainted_storage, depth);
-                if let Some(res) = result {
-                    if ret_tainted {
-                        tainted_exprs.insert(*res);
-                    }
-                }
-                for gv in privates {
-                    tainted_storage.insert((StorageRoot::Private(gv), None));
-                }
-                for idx in ptr_args {
-                    if let Some(&arg_h) = arguments.get(idx) {
-                        if let Some((root, field, dyn_access)) =
-                            resolve_storage_target(module, fun, arg_h)
-                        {
-                            tainted_storage.insert((root, if dyn_access { None } else { field }));
-                        } else if let Some(pidx) = resolve_ptr_arg(fun, arg_h) {
-                            tainted_ptr_args.insert(pidx);
-                        }
-                    }
-                }
-            }
-            Statement::Store { pointer, value } => {
-                let val_tainted =
-                    eff_ctrl || tainted_exprs.contains(value) || tainted_exprs.contains(pointer);
-                if val_tainted {
-                    if let Some((root, field, dyn_access)) =
-                        resolve_storage_target(module, fun, *pointer)
-                    {
-                        tainted_storage.insert((root, if dyn_access { None } else { field }));
-                    } else if let Some(pidx) = resolve_ptr_arg(fun, *pointer) {
-                        tainted_ptr_args.insert(pidx);
-                    }
-                }
-            }
-            Statement::Return { value: Some(v) } => {
-                if eff_ctrl {
-                    flow.tainted_return = true;
-                    *tainted_return = true;
-                } else if let Expression::Load { pointer } = fun.expressions[*v] {
-                    if let Some((root, None, _)) = resolve_storage_target(module, fun, pointer) {
-                        if tainted_storage.contains(&(root, None)) {
-                            *tainted_return = true;
-                        }
-                        for (tr, f) in tainted_storage.iter() {
-                            if *tr == root {
-                                if let Some(m) = f {
-                                    tainted_ret_fields.insert(*m);
-                                }
-                            }
-                        }
-                    } else if tainted_exprs.contains(v) {
-                        *tainted_return = true;
-                    }
-                } else if let Expression::Compose { ref components, .. } = fun.expressions[*v] {
-                    for (idx, c) in components.iter().enumerate() {
-                        if tainted_exprs.contains(c) {
-                            tainted_ret_fields.insert(idx as u32);
-                        }
-                    }
-                } else if tainted_exprs.contains(v) {
-                    *tainted_return = true;
-                }
-            }
-            Statement::Return { value: None } => {
-                if eff_ctrl {
-                    flow.tainted_return = true;
-                }
-            }
-            Statement::Break | Statement::Continue => {
-                if eff_ctrl {
-                    flow.tainted_loop_exit = true;
-                }
-            }
-            Statement::If {
-                condition,
-                accept,
-                reject,
-            } => {
-                let branch_ctrl = eff_ctrl || tainted_exprs.contains(condition);
-                let f1 = propagate_stmt_taint(
-                    module,
-                    fun,
-                    accept,
-                    branch_ctrl,
-                    depth,
-                    tainted_exprs,
-                    tainted_storage,
-                    tainted_return,
-                    tainted_ret_fields,
-                    tainted_ptr_args,
-                );
-                let f2 = propagate_stmt_taint(
-                    module,
-                    fun,
-                    reject,
-                    branch_ctrl,
-                    depth,
-                    tainted_exprs,
-                    tainted_storage,
-                    tainted_return,
-                    tainted_ret_fields,
-                    tainted_ptr_args,
-                );
-                flow.merge(f1);
-                flow.merge(f2);
-                if f1.any() || f2.any() {
-                    eff_ctrl = true;
-                }
-            }
-            Statement::Switch { selector, cases } => {
-                let branch_ctrl = eff_ctrl || tainted_exprs.contains(selector);
-                let mut combined = ExitFlow::default();
-                for c in cases {
-                    combined.merge(propagate_stmt_taint(
-                        module,
-                        fun,
-                        &c.body,
-                        branch_ctrl,
-                        depth,
-                        tainted_exprs,
-                        tainted_storage,
-                        tainted_return,
-                        tainted_ret_fields,
-                        tainted_ptr_args,
-                    ));
-                }
-                flow.merge(combined);
-                if combined.any() {
-                    eff_ctrl = true;
-                }
-            }
-            Statement::Loop {
-                body,
-                continuing,
-                break_if,
-            } => {
-                let mut loop_ctrl =
-                    eff_ctrl || break_if.is_some_and(|cond| tainted_exprs.contains(&cond));
-                let mut loop_ret = false;
-                let mut loop_exit = false;
-                for _ in 0..8 {
-                    let prev = (
-                        loop_ctrl,
-                        tainted_exprs.len(),
-                        tainted_storage.len(),
-                        *tainted_return,
-                        tainted_ret_fields.len(),
-                    );
-                    propagate_expr_taint(module, fun, tainted_storage, tainted_exprs);
-                    let mut cond_tainted =
-                        break_if.is_some_and(|cond| tainted_exprs.contains(&cond));
-                    let fb = propagate_stmt_taint(
-                        module,
-                        fun,
-                        body,
-                        loop_ctrl,
-                        depth,
-                        tainted_exprs,
-                        tainted_storage,
-                        tainted_return,
-                        tainted_ret_fields,
-                        tainted_ptr_args,
-                    );
-                    propagate_expr_taint(module, fun, tainted_storage, tainted_exprs);
-                    cond_tainted |= break_if.is_some_and(|cond| tainted_exprs.contains(&cond));
-                    let fc = propagate_stmt_taint(
-                        module,
-                        fun,
-                        continuing,
-                        loop_ctrl || fb.tainted_loop_exit || cond_tainted,
-                        depth,
-                        tainted_exprs,
-                        tainted_storage,
-                        tainted_return,
-                        tainted_ret_fields,
-                        tainted_ptr_args,
-                    );
-                    loop_ret |= fb.tainted_return || fc.tainted_return;
-                    if fb.tainted_loop_exit || fc.tainted_loop_exit || cond_tainted {
-                        loop_exit = true;
-                        loop_ctrl = true;
-                    }
-                    let cur = (
-                        loop_ctrl,
-                        tainted_exprs.len(),
-                        tainted_storage.len(),
-                        *tainted_return,
-                        tainted_ret_fields.len(),
-                    );
-                    if cur == prev {
-                        break;
-                    }
-                }
-                // Consume loop exit locally; only tainted return propagates past the loop.
-                flow.tainted_return |= loop_ret;
-                if loop_exit || loop_ret {
-                    eff_ctrl = true;
-                }
-            }
-            Statement::Block(inner) => {
-                let sub = propagate_stmt_taint(
-                    module,
-                    fun,
-                    inner,
-                    eff_ctrl,
-                    depth,
-                    tainted_exprs,
-                    tainted_storage,
-                    tainted_return,
-                    tainted_ret_fields,
-                    tainted_ptr_args,
-                );
-                flow.merge(sub);
-                if sub.any() {
-                    eff_ctrl = true;
-                }
-            }
-            _ => {}
-        }
-    }
-    flow
-}
-
 // --- Reflection extraction ---
+// Note: naga 29.0.3 natively rejects @interpolate(flat, first) in back/glsl/conv.rs
+// (FirstSamplingNotSupported), so no custom vertex_index taint analyzer is needed.
 
 fn collect_uniform_blocks(
     vs: &StageOutput,
@@ -2111,7 +931,8 @@ fn round_up_16(n: u32) -> u32 {
     n.div_ceil(16) * 16
 }
 
-// A single texture sampled in both VS and FS within one pipeline is not supported (fail-closed).
+// A single texture sampled in both VS and FS (or with multiple samplers in the
+// same stage) within one pipeline is not supported (fail-closed).
 fn collect_samplers(vs: &StageOutput, fs: &StageOutput) -> Result<Vec<SamplerOut>, String> {
     let mut out_map: BTreeMap<(u32, u32), SamplerOut> = BTreeMap::new();
     for (is_vs, stage) in [(true, vs), (false, fs)] {
@@ -2167,7 +988,6 @@ fn collect_samplers(vs: &StageOutput, fs: &StageOutput) -> Result<Vec<SamplerOut
 fn collect_vertex_attribs(
     vs: &StageOutput,
     vs_fn: &Function,
-    live_locs: &BTreeSet<u32>,
 ) -> Result<Vec<VertexAttribOut>, String> {
     let mut out = Vec::new();
     for (arg_idx, arg) in vs_fn.arguments.iter().enumerate() {
@@ -2201,7 +1021,6 @@ fn collect_vertex_attribs(
             wgsl_name: arg.name.clone().unwrap_or_default(),
             components,
             scalar_type: scalar_type.to_string(),
-            used_in_fragment: live_locs.contains(&location),
         });
     }
     out.sort_by_key(|a| a.location);
@@ -2225,7 +1044,10 @@ fn collect_fragment_outputs(
         return Err("fragment entry must return @location(0) vec4<f32>".to_string());
     };
     if !matches!(res.binding, Some(Binding::Location { location: 0, .. })) {
-        return Err("fragment entry must return a single @location(0) vec4<f32> (MRT not supported)".to_string());
+        return Err(
+            "fragment entry must return a single @location(0) vec4<f32> (MRT not supported)"
+                .to_string(),
+        );
     }
     if !matches!(
         fs.module.types[res.ty].inner,
@@ -2296,7 +1118,6 @@ fn encode_programs_json(programs: &[ProgramOut]) -> String {
         push_json_str(&mut out, &p.vertex_glsl);
         out.push_str(",\"fragmentGLSL\":");
         push_json_str(&mut out, &p.fragment_glsl);
-        let _ = write!(out, ",\"usesFragCoord\":{}", p.uses_frag_coord);
 
         out.push_str(",\"uniformBlocks\":[");
         for (bi, b) in p.uniform_blocks.iter().enumerate() {
@@ -2356,7 +1177,7 @@ fn encode_programs_json(programs: &[ProgramOut]) -> String {
             push_json_str(&mut out, &a.wgsl_name);
             let _ = write!(out, ",\"components\":{},\"scalarType\":", a.components);
             push_json_str(&mut out, &a.scalar_type);
-            let _ = write!(out, ",\"usedInFragment\":{}}}", a.used_in_fragment);
+            out.push('}');
         }
         out.push(']');
 
@@ -2403,7 +1224,6 @@ struct Out { @builtin(position) pos: vec4<f32> };
 "#;
         let progs = transpile_all(wgsl, &req_one("vs_t", "fs_t")).expect("transpile should succeed");
         let p = &progs[0];
-        assert!(!p.uses_frag_coord);
         assert!(p.fragment_glsl.contains("min(max("), "{}", p.fragment_glsl);
         assert!(p.fragment_glsl.contains("textureSize("), "{}", p.fragment_glsl);
         assert!(p.fragment_glsl.contains("texelFetch("), "{}", p.fragment_glsl);
@@ -2430,7 +1250,8 @@ struct Out { @builtin(position) pos: vec4<f32> };
     return sample_u(tex, vec2<u32>(3u, 4u));
 }
 "#;
-        let progs = transpile_all(wgsl, &req_one("vs_t", "fs_t")).expect("uvec2 param textureLoad should succeed");
+        let progs = transpile_all(wgsl, &req_one("vs_t", "fs_t"))
+            .expect("uvec2 param textureLoad should succeed");
         let glsl = &progs[0].fragment_glsl;
         assert!(glsl.contains("textureSize("), "{glsl}");
         assert!(glsl.contains("min("), "{glsl}");
@@ -2438,216 +1259,77 @@ struct Out { @builtin(position) pos: vec4<f32> };
     }
 
     #[test]
-    fn uses_frag_coord_and_used_in_fragment_detection() {
-        let wgsl = r#"
+    fn reject_flat_first_sampling_and_allow_either() {
+        let flat_first = r#"
 struct Out {
     @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) color: vec4<f32>,
+    @location(0) @interpolate(flat, first) idx: u32,
 };
-@vertex fn vs_t(@location(0) uv: vec4<f32>, @location(1) color: vec4<f32>) -> Out {
-    var o: Out;
-    o.pos = uv;
-    o.uv = uv.xy;
-    o.color = color;
-    return o;
-}
-@fragment fn fs_no_pos(in: Out) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.uv, 0.0, 1.0);
-}
-@fragment fn fs_with_pos(in: Out) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.pos.xy, 0.0, 1.0) + in.color;
-}
-"#;
-        let reqs = vec![
-            PipelineReq {
-                key: "vs_t:fs_no_pos".to_string(),
-                vs_entry: "vs_t".to_string(),
-                fs_entry: "fs_no_pos".to_string(),
-            },
-            PipelineReq {
-                key: "vs_t:fs_with_pos".to_string(),
-                vs_entry: "vs_t".to_string(),
-                fs_entry: "fs_with_pos".to_string(),
-            },
-        ];
-        let progs = transpile_all(wgsl, &reqs).expect("transpile should succeed");
-        let no_pos = progs.iter().find(|p| p.key == "vs_t:fs_no_pos").unwrap();
-        assert!(!no_pos.uses_frag_coord);
-        assert!(no_pos.vertex_attribs[0].used_in_fragment);
-        assert!(!no_pos.vertex_attribs[1].used_in_fragment);
-
-        let with_pos = progs.iter().find(|p| p.key == "vs_t:fs_with_pos").unwrap();
-        assert!(with_pos.uses_frag_coord);
-        assert!(with_pos.vertex_attribs[0].used_in_fragment);
-        assert!(with_pos.vertex_attribs[1].used_in_fragment);
-    }
-
-    #[test]
-    fn reject_flat_varying_depending_on_vertex_index() {
-        let wgsl = r#"
-fn helper_vi(x: u32) -> u32 {
-    return x + 1u;
-}
-struct Out {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) @interpolate(flat) idx: u32,
-};
-@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
-    var o: Out;
-    o.pos = r;
-    o.idx = helper_vi(vi);
-    return o;
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out {
+    return Out(r, 1u);
 }
 @fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
     return vec4<f32>(f32(in.idx));
 }
 "#;
-        let err = transpile_all(wgsl, &req_one("vs_t", "fs_t")).err().expect("should reject flat vertex_index");
-        assert!(err.contains("vertex_index"), "err={err}");
+        let err = transpile_all(flat_first, &req_one("vs_t", "fs_t"))
+            .err()
+            .expect("naga must reject @interpolate(flat, first) on GLSL ES 3.00");
+        assert!(
+            err.to_lowercase().contains("first"),
+            "unexpected error for @interpolate(flat, first): {err}"
+        );
+
+        let flat_either = flat_first.replace("flat, first", "flat, either");
+        transpile_all(&flat_either, &req_one("vs_t", "fs_t"))
+            .expect("@interpolate(flat, either) must succeed");
+
+        let flat_default = flat_first.replace("flat, first", "flat");
+        transpile_all(&flat_default, &req_one("vs_t", "fs_t"))
+            .expect("@interpolate(flat) must succeed");
     }
 
     #[test]
-    fn reject_flat_varying_via_private_global() {
-        let wgsl = r#"
-var<private> g_vi: u32;
-struct Out {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) @interpolate(flat) idx: u32,
-};
-@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
-    g_vi = vi;
-    var o: Out;
-    o.pos = r;
-    o.idx = g_vi;
-    return o;
-}
-@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
-    return vec4<f32>(f32(in.idx));
-}
-"#;
-        let err = transpile_all(wgsl, &req_one("vs_t", "fs_t")).err().expect("should reject private global taint");
-        assert!(err.contains("vertex_index"), "err={err}");
-    }
-
-    #[test]
-    fn reject_flat_varying_via_dynamic_array_index() {
-        let wgsl = r#"
-struct Out {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) @interpolate(flat) idx: u32,
-};
-@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
-    var arr = array<u32, 2>(10u, 20u);
-    var o: Out;
-    o.pos = r;
-    o.idx = arr[vi & 1u];
-    return o;
-}
-@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
-    return vec4<f32>(f32(in.idx));
-}
-"#;
-        let err = transpile_all(wgsl, &req_one("vs_t", "fs_t")).err().expect("should reject dynamic array index taint");
-        assert!(err.contains("vertex_index"), "err={err}");
-    }
-
-    #[test]
-    fn reject_flat_varying_via_tainted_loop_break() {
-        let wgsl = r#"
-struct Out {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) @interpolate(flat) idx: u32,
-};
-@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
-    var o: Out;
-    o.pos = r;
-    o.idx = 0u;
-    loop {
-        if (vi == 0u) {
-            break;
-        }
-        o.idx = 1u;
-        break;
-    }
-    return o;
-}
-@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
-    return vec4<f32>(f32(in.idx));
-}
-"#;
-        let err = transpile_all(wgsl, &req_one("vs_t", "fs_t")).err().expect("should reject tainted loop break");
-        assert!(err.contains("vertex_index"), "err={err}");
-    }
-
-    #[test]
-    fn live_inputs_dynamic_array_and_early_return() {
-        let wgsl = r#"
-struct Out {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) v: vec4<f32>,
-};
-@vertex fn vs_t(@location(0) r: vec4<f32>, @location(1) selector: vec4<f32>) -> Out {
-    var arr = array<vec4<f32>, 2>(r, vec4<f32>(1.0));
-    if (selector.x != 0.0) {
-        return Out(arr[u32(selector.y) & 1u], r);
-    }
-    return Out(r, r);
-}
-@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
-    return in.v;
-}
-"#;
-        let progs = transpile_all(wgsl, &req_one("vs_t", "fs_t")).expect("transpile should succeed");
-        assert!(progs[0].vertex_attribs[0].used_in_fragment);
-        assert!(progs[0].vertex_attribs[1].used_in_fragment);
-    }
-
-    #[test]
-    fn sample_level_gradient_tracks_live_inputs() {
-        let wgsl = r#"
+    fn reject_same_stage_and_cross_stage_sampler_conflicts() {
+        let same_stage = r#"
 @group(0) @binding(0) var tex: texture_2d<f32>;
-@group(0) @binding(1) var samp: sampler;
-struct Out {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) grad: vec2<f32>,
-};
-@vertex fn vs_t(@location(0) r: vec4<f32>, @location(1) g: vec4<f32>) -> Out {
-    return Out(r, r.xy, g.xy);
+@group(0) @binding(1) var s0: sampler;
+@group(0) @binding(2) var s1: sampler;
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out {
+    return Out(r);
 }
 @fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
-    return textureSampleGrad(tex, samp, in.uv, in.grad, in.grad);
+    return textureSampleLevel(tex, s0, in.pos.xy, 0.0) + textureSampleLevel(tex, s1, in.pos.xy, 0.0);
 }
 "#;
-        let progs = transpile_all(wgsl, &req_one("vs_t", "fs_t")).expect("SampleGrad should succeed");
-        assert!(progs[0].vertex_attribs[0].used_in_fragment);
-        assert!(progs[0].vertex_attribs[1].used_in_fragment);
-    }
+        let err_same = transpile_all(same_stage, &req_one("vs_t", "fs_t"))
+            .err()
+            .expect("same-stage multiple samplers must be rejected");
+        assert!(
+            err_same.contains("multiple samplers") || err_same.contains("same stage"),
+            "err={err_same}"
+        );
 
-    #[test]
-    fn live_inputs_through_helper_call() {
-        let wgsl = r#"
-fn to_pos(p: vec4<f32>) -> vec4<f32> {
-    return p * 2.0;
-}
-struct Out {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) unused_v: vec4<f32>,
-};
-@vertex fn vs_t(@location(0) r: vec4<f32>, @location(1) unused: vec4<f32>) -> Out {
-    var o: Out;
-    o.pos = to_pos(r);
-    o.unused_v = unused;
-    return o;
+        let cross_stage = r#"
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var s0: sampler;
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs_t(@location(0) r: vec4<f32>) -> Out {
+    let t = textureSampleLevel(tex, s0, r.xy, 0.0);
+    return Out(r + t);
 }
 @fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
-    return vec4<f32>(1.0);
+    return textureSampleLevel(tex, s0, in.pos.xy, 0.0);
 }
 "#;
-        let progs = transpile_all(wgsl, &req_one("vs_t", "fs_t")).expect("transpile should succeed");
-        assert!(progs[0].vertex_attribs[0].used_in_fragment);
-        assert!(!progs[0].vertex_attribs[1].used_in_fragment);
+        let err_cross = transpile_all(cross_stage, &req_one("vs_t", "fs_t"))
+            .err()
+            .expect("cross-stage shared texture must be rejected");
+        assert!(
+            err_cross.contains("across both vertex and fragment stages"),
+            "err={err_cross}"
+        );
     }
 
     #[test]
@@ -2658,7 +1340,10 @@ struct FragOut { @location(0) c0: vec4<f32>, @location(1) c1: vec4<f32> };
 @vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { return Out(r); }
 @fragment fn fs_t(in: Out) -> FragOut { return FragOut(vec4<f32>(0.0), vec4<f32>(1.0)); }
 "#;
-        assert!(transpile_all(mrt, &req_one("vs_t", "fs_t")).err().unwrap().contains("MRT"));
+        assert!(transpile_all(mrt, &req_one("vs_t", "fs_t"))
+            .err()
+            .unwrap()
+            .contains("MRT"));
 
         let struct_vs = r#"
 struct VIn { @location(0) r: vec4<f32> };
@@ -2666,7 +1351,10 @@ struct Out { @builtin(position) pos: vec4<f32> };
 @vertex fn vs_t(v: VIn) -> Out { return Out(v.r); }
 @fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return vec4<f32>(0.0); }
 "#;
-        assert!(transpile_all(struct_vs, &req_one("vs_t", "fs_t")).err().unwrap().contains("struct vertex input"));
+        assert!(transpile_all(struct_vs, &req_one("vs_t", "fs_t"))
+            .err()
+            .unwrap()
+            .contains("struct vertex input"));
 
         let tex_arr = r#"
 @group(0) @binding(0) var tex: texture_2d_array<f32>;
@@ -2674,7 +1362,10 @@ struct Out { @builtin(position) pos: vec4<f32> };
 @vertex fn vs_t(@location(0) r: vec4<f32>) -> Out { return Out(r); }
 @fragment fn fs_t(in: Out) -> @location(0) vec4<f32> { return textureLoad(tex, vec2<i32>(0, 0), 0, 0); }
 "#;
-        assert!(transpile_all(tex_arr, &req_one("vs_t", "fs_t")).err().unwrap().contains("unsupported ImageLoad"));
+        assert!(transpile_all(tex_arr, &req_one("vs_t", "fs_t"))
+            .err()
+            .unwrap()
+            .contains("unsupported ImageLoad"));
     }
 
     #[test]
@@ -2697,143 +1388,18 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 "#;
         let a = transpile_all(wgsl, &req_one("vs_t", "fs_t")).unwrap();
         let b = transpile_all(wgsl, &req_one("vs_t", "fs_t")).unwrap();
-        assert_eq!(encode_programs_json(&a), encode_programs_json(&b));
+        let ja = encode_programs_json(&a);
+        let jb = encode_programs_json(&b);
+        assert_eq!(ja, jb);
+        assert!(!ja.contains("usesFragCoord"));
+        assert!(!ja.contains("usedInFragment"));
         assert_eq!(a[0].uniform_blocks.len(), 2);
         assert!(a[0].uniform_blocks[0].in_vertex || a[0].uniform_blocks[1].in_vertex);
         assert!(a[0].uniform_blocks[0].in_fragment || a[0].uniform_blocks[1].in_fragment);
-        assert_eq!(a[0].uniform_blocks[0].binding_point, a[0].uniform_blocks[1].binding_point);
-    }
-
-    #[test]
-    fn reject_flat_varying_via_nested_block_and_loop_iter() {
-        let nested = r#"
-struct Out {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) @interpolate(flat) idx: u32,
-};
-@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
-    var o: Out;
-    o.pos = r;
-    o.idx = 0u;
-    loop {
-        if (r.x > 0.0) {
-            if (vi == 0u) {
-                break;
-            }
-        }
-        o.idx = 1u;
-        break;
-    }
-    return o;
-}
-@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
-    return vec4<f32>(f32(in.idx));
-}
-"#;
-        assert!(transpile_all(nested, &req_one("vs_t", "fs_t")).err().unwrap().contains("vertex_index"));
-
-        let cross_iter = r#"
-struct Out {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) @interpolate(flat) idx: u32,
-};
-@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
-    var o: Out;
-    o.pos = r;
-    o.idx = 0u;
-    for (var i = 0u; i < 2u; i += 1u) {
-        if (i == 1u) {
-            o.idx = 1u;
-        }
-        if (vi == 0u) {
-            break;
-        }
-    }
-    return o;
-}
-@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
-    return vec4<f32>(f32(in.idx));
-}
-"#;
-        assert!(transpile_all(cross_iter, &req_one("vs_t", "fs_t")).err().unwrap().contains("vertex_index"));
-    }
-
-    #[test]
-    fn reject_flat_varying_via_interprocedural_private_and_ptr() {
-        let priv_helper = r#"
-var<private> g_vi: u32;
-fn set_g(x: u32) {
-    g_vi = x;
-}
-fn read_g() -> u32 {
-    return g_vi;
-}
-struct Out {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) @interpolate(flat) idx: u32,
-};
-@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
-    set_g(vi);
-    var o: Out;
-    o.pos = r;
-    o.idx = read_g();
-    return o;
-}
-@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
-    return vec4<f32>(f32(in.idx));
-}
-"#;
-        assert!(transpile_all(priv_helper, &req_one("vs_t", "fs_t")).err().unwrap().contains("vertex_index"));
-
-        let ptr_helper = r#"
-fn write_ptr(p: ptr<function, u32>, x: u32) {
-    *p = x;
-}
-struct Out {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) @interpolate(flat) idx: u32,
-};
-@vertex fn vs_t(@builtin(vertex_index) vi: u32, @location(0) r: vec4<f32>) -> Out {
-    var local_v: u32 = 0u;
-    write_ptr(&local_v, vi);
-    var o: Out;
-    o.pos = r;
-    o.idx = local_v;
-    return o;
-}
-@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
-    return vec4<f32>(f32(in.idx));
-}
-"#;
-        assert!(transpile_all(ptr_helper, &req_one("vs_t", "fs_t")).err().unwrap().contains("vertex_index"));
-    }
-
-    #[test]
-    fn live_inputs_nested_block_and_loop_cross_iter() {
-        let wgsl = r#"
-struct Out {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) v: vec4<f32>,
-};
-@vertex fn vs_t(@location(0) r: vec4<f32>, @location(1) gate: vec4<f32>) -> Out {
-    var out_v = vec4<f32>(0.0);
-    for (var i = 0u; i < 2u; i += 1u) {
-        if (i == 1u) {
-            out_v = r;
-        }
-        if (gate.x > 0.0) {
-            break;
-        }
-    }
-    return Out(r, out_v);
-}
-@fragment fn fs_t(in: Out) -> @location(0) vec4<f32> {
-    return in.v;
-}
-"#;
-        let progs = transpile_all(wgsl, &req_one("vs_t", "fs_t")).expect("transpile should succeed");
-        assert!(progs[0].vertex_attribs[0].used_in_fragment);
-        assert!(progs[0].vertex_attribs[1].used_in_fragment);
+        assert_eq!(
+            a[0].uniform_blocks[0].binding_point,
+            a[0].uniform_blocks[1].binding_point
+        );
     }
 
     #[test]

@@ -28,9 +28,9 @@ const (
 )
 
 var (
-	deadFragCoordCtorRE = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_]*\()gl_FragCoord(\s*[,)])`)
-	programsBlockRE     = regexp.MustCompile(`(?s)export const PROGRAMS = Object\.freeze\(\{\n(.*?)\n\}\);`)
-	deepFreezeRE        = regexp.MustCompile(`(?ms)^  "[^"]+": deepFreeze\((\{.*?\n  \})\),$`)
+	fragCoordIdentRE = regexp.MustCompile(`\bgl_FragCoord\b`)
+	programsBlockRE  = regexp.MustCompile(`(?s)export const PROGRAMS = Object\.freeze\(\{\n(.*?)\n\}\);`)
+	deepFreezeRE     = regexp.MustCompile(`(?ms)^  "[^"]+": deepFreeze\((\{.*?\n  \})\),$`)
 )
 
 type generatedAssets struct {
@@ -67,16 +67,15 @@ type samplerMeta struct {
 }
 
 type vertexAttribMeta struct {
-	Location       int    `json:"location"`
-	Name           string `json:"name"`
-	WGSLName       string `json:"wgslName"`
-	Components     int    `json:"components"`
-	ScalarType     string `json:"scalarType"`
-	Normalized     bool   `json:"normalized"`
-	Offset         int    `json:"offset"`
-	Stride         int    `json:"stride"`
-	Divisor        int    `json:"divisor"`
-	UsedInFragment bool   `json:"usedInFragment"`
+	Location   int    `json:"location"`
+	Name       string `json:"name"`
+	WGSLName   string `json:"wgslName"`
+	Components int    `json:"components"`
+	ScalarType string `json:"scalarType"`
+	Normalized bool   `json:"normalized"`
+	Offset     int    `json:"offset"`
+	Stride     int    `json:"stride"`
+	Divisor    int    `json:"divisor"`
 }
 
 type fragmentOutputMeta struct {
@@ -91,7 +90,6 @@ type compiledProgram struct {
 	VertexGLSL      string               `json:"vertexGLSL"`
 	FragmentGLSL    string               `json:"fragmentGLSL"`
 	FBFlipUniform   string               `json:"fbFlipUniform"`
-	UsesFragCoord   bool                 `json:"usesFragCoord"`
 	Premultiplied   bool                 `json:"premultiplied"`
 	UniformBlocks   []uniformBlockMeta   `json:"uniformBlocks"`
 	Samplers        []samplerMeta        `json:"samplers"`
@@ -122,12 +120,11 @@ type nagaSampler struct {
 }
 
 type nagaVertexAttrib struct {
-	Location       int    `json:"location"`
-	Name           string `json:"name"`
-	WGSLName       string `json:"wgslName"`
-	Components     int    `json:"components"`
-	ScalarType     string `json:"scalarType"`
-	UsedInFragment bool   `json:"usedInFragment"`
+	Location   int    `json:"location"`
+	Name       string `json:"name"`
+	WGSLName   string `json:"wgslName"`
+	Components int    `json:"components"`
+	ScalarType string `json:"scalarType"`
 }
 
 type nagaProgram struct {
@@ -136,7 +133,6 @@ type nagaProgram struct {
 	FragmentEntry   string               `json:"fragmentEntry"`
 	VertexGLSL      string               `json:"vertexGLSL"`
 	FragmentGLSL    string               `json:"fragmentGLSL"`
-	UsesFragCoord   bool                 `json:"usesFragCoord"`
 	UniformBlocks   []nagaUniformBlock   `json:"uniformBlocks"`
 	Samplers        []nagaSampler        `json:"samplers"`
 	VertexAttribs   []nagaVertexAttrib   `json:"vertexAttribs"`
@@ -362,7 +358,7 @@ func validateAndEnrichProgram(np *nagaProgram, ps pipelineSpec, texUnits map[[2]
 	if err != nil {
 		return compiledProgram{}, fmt.Errorf("%s vertex: %w", np.Key, err)
 	}
-	fragGLSL, err := injectFragmentFBFlip(np.FragmentGLSL, np.UsesFragCoord)
+	fragGLSL, err := injectFragmentFBFlip(np.FragmentGLSL)
 	if err != nil {
 		return compiledProgram{}, fmt.Errorf("%s fragment: %w", np.Key, err)
 	}
@@ -388,7 +384,6 @@ func validateAndEnrichProgram(np *nagaProgram, ps pipelineSpec, texUnits map[[2]
 		VertexGLSL:      vertGLSL,
 		FragmentGLSL:    fragGLSL,
 		FBFlipUniform:   "u_fb_flip",
-		UsesFragCoord:   np.UsesFragCoord,
 		Premultiplied:   ps.premultiplied,
 		UniformBlocks:   blocks,
 		Samplers:        samplers,
@@ -423,38 +418,25 @@ func injectVertexFBFlip(glsl string) (string, error) {
 	return wrapped + vsMainWrapperTail, nil
 }
 
-func injectFragmentFBFlip(glsl string, usesFragCoord bool) (string, error) {
+// injectFragmentFBFlip rewrites every gl_FragCoord identifier word boundary
+// to apply the Y-flip contract uniformly (matching ANGLE/Skia/Impeller). Dead
+// struct fields initialized from gl_FragCoord are left for driver DCE rather
+// than zero-clobbered.
+func injectFragmentFBFlip(glsl string) (string, error) {
 	if !strings.HasPrefix(glsl, "#version 300 es\n") {
 		return "", errors.New("missing #version 300 es header")
 	}
-	if !usesFragCoord {
-		if strings.Contains(glsl, "u_fb_flip") {
-			return "", errors.New("fragment shader without gl_FragCoord use must not declare u_fb_flip")
-		}
-		if !strings.Contains(glsl, "gl_FragCoord") {
-			return glsl, nil
-		}
-		// Naga may still construct the entry input struct with gl_FragCoord even
-		// when the position field is unused; replace that dead constructor arg.
-		matches := deadFragCoordCtorRE.FindAllStringIndex(glsl, -1)
-		if len(matches) != 1 {
-			return "", fmt.Errorf("usesFragCoord=false but found %d non-trivial gl_FragCoord references", len(matches))
-		}
-		cleaned := deadFragCoordCtorRE.ReplaceAllString(glsl, "${1}vec4(0.0)${2}")
-		if strings.Contains(cleaned, "gl_FragCoord") {
-			return "", errors.New("usesFragCoord=false shader still references gl_FragCoord after cleanup")
-		}
-		return cleaned, nil
+	if strings.Contains(glsl, "u_fb_flip") {
+		return "", errors.New("shader already contains u_fb_flip")
+	}
+	if !fragCoordIdentRE.MatchString(glsl) {
+		return glsl, nil
 	}
 	withUniform, err := insertFBFlipUniform(glsl)
 	if err != nil {
 		return "", err
 	}
-	count := strings.Count(withUniform, "gl_FragCoord")
-	if count != 1 {
-		return "", fmt.Errorf("expected exactly 1 gl_FragCoord occurrence, got %d", count)
-	}
-	return strings.Replace(withUniform, "gl_FragCoord", fbFlipFragExpr, 1), nil
+	return fragCoordIdentRE.ReplaceAllString(withUniform, fbFlipFragExpr), nil
 }
 
 func insertFBFlipUniform(glsl string) (string, error) {
@@ -553,16 +535,15 @@ func enrichVertexAttribs(np *nagaProgram, ps pipelineSpec) ([]vertexAttribMeta, 
 			return nil, fmt.Errorf("pipeline %s vertex @location(%d) must be vec4<f32>, got %s x%d", np.Key, a.Location, a.ScalarType, a.Components)
 		}
 		out[i] = vertexAttribMeta{
-			Location:       a.Location,
-			Name:           a.Name,
-			WGSLName:       a.WGSLName,
-			Components:     a.Components,
-			ScalarType:     a.ScalarType,
-			Normalized:     false,
-			Offset:         a.Location * 16,
-			Stride:         int(ps.strideBytes),
-			Divisor:        1,
-			UsedInFragment: a.UsedInFragment,
+			Location:   a.Location,
+			Name:       a.Name,
+			WGSLName:   a.WGSLName,
+			Components: a.Components,
+			ScalarType: a.ScalarType,
+			Normalized: false,
+			Offset:     a.Location * 16,
+			Stride:     int(ps.strideBytes),
+			Divisor:    1,
 		}
 	}
 	return out, nil

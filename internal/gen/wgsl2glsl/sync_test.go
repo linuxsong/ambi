@@ -101,34 +101,17 @@ func assertDerivedMetadata(t *testing.T, programs []compiledProgram) {
 	if !ok {
 		t.Fatal("missing vs_glyph:fs_atlas program")
 	}
-	if atlas.UsesFragCoord {
-		t.Fatal("fs_atlas must have UsesFragCoord=false")
-	}
-	if strings.Contains(atlas.FragmentGLSL, "u_fb_flip") {
-		t.Fatal("fs_atlas must not declare u_fb_flip")
-	}
-	if strings.Contains(atlas.FragmentGLSL, "gl_FragCoord") {
-		t.Fatal("fs_atlas must not reference dead gl_FragCoord after cleanup")
-	}
 	if len(atlas.Samplers) != 1 || atlas.Samplers[0].NeedsSampler || !atlas.Samplers[0].Unfilterable || atlas.Samplers[0].TextureUnit != 1 {
 		t.Fatalf("unexpected fs_atlas samplers: %+v", atlas.Samplers)
 	}
 	if !strings.Contains(atlas.FragmentGLSL, "min(max(") || !strings.Contains(atlas.FragmentGLSL, "textureSize(") {
 		t.Fatalf("fs_atlas must clamp texelFetch coordinates via textureSize: %s", atlas.FragmentGLSL)
 	}
-	foundUnusedColor := false
-	for _, a := range atlas.VertexAttribs {
-		if a.WGSLName == "color" && !a.UsedInFragment {
-			foundUnusedColor = true
-		}
+	if strings.Contains(atlas.FragmentGLSL, "GlyphOut(vec4(0.0)") {
+		t.Fatalf("fs_atlas must not replace dead gl_FragCoord with vec4(0.0): %s", atlas.FragmentGLSL)
 	}
-	if !foundUnusedColor {
-		t.Fatalf("expected vs_glyph:fs_atlas color attrib usedInFragment=false, got %+v", atlas.VertexAttribs)
-	}
-
-	layer := byKey["vs_layer:fs_layer"]
-	if !strings.Contains(layer.VertexGLSL, "void _ambi_vs_main() {") || !strings.Contains(layer.VertexGLSL, "_ambi_vs_main();\n    gl_Position.y *= -u_fb_flip.x;") {
-		t.Fatalf("vs_layer must wrap main() in single-exit _ambi_vs_main() for u_fb_flip:\n%s", layer.VertexGLSL)
+	if !strings.Contains(atlas.FragmentGLSL, "uniform vec2 u_fb_flip;") || !strings.Contains(atlas.FragmentGLSL, fbFlipFragExpr) {
+		t.Fatalf("fs_atlas must apply standard u_fb_flip rewrite on gl_FragCoord: %s", atlas.FragmentGLSL)
 	}
 
 	for _, key := range []string{
@@ -138,18 +121,21 @@ func assertDerivedMetadata(t *testing.T, programs []compiledProgram) {
 		"vs_shadow:fs_shadow",
 		"vs_image:fs_image",
 		"vs_layer:fs_layer",
+		"vs_glyph:fs_atlas",
 	} {
 		p, ok := byKey[key]
 		if !ok {
 			t.Fatalf("missing program %s", key)
 		}
-		if !p.UsesFragCoord {
-			t.Fatalf("%s must have UsesFragCoord=true", key)
+		if p.FBFlipUniform != "u_fb_flip" {
+			t.Fatalf("%s FBFlipUniform = %q, want u_fb_flip", key, p.FBFlipUniform)
 		}
 		if !strings.Contains(p.FragmentGLSL, "uniform vec2 u_fb_flip;") {
 			t.Fatalf("%s fragment shader missing u_fb_flip uniform", key)
 		}
-		if !strings.Contains(p.VertexGLSL, "void _ambi_vs_main() {") || !strings.Contains(p.VertexGLSL, "uniform vec2 u_fb_flip;") {
+		if !strings.Contains(p.VertexGLSL, "void _ambi_vs_main() {") ||
+			!strings.Contains(p.VertexGLSL, "uniform vec2 u_fb_flip;") ||
+			!strings.Contains(p.VertexGLSL, "_ambi_vs_main();\n    gl_Position.y *= -u_fb_flip.x;") {
 			t.Fatalf("%s vertex shader missing single-exit u_fb_flip wrapper", key)
 		}
 		if strings.Contains(p.VertexGLSL, "layout(binding") || strings.Contains(p.FragmentGLSL, "layout(binding") {
@@ -160,12 +146,13 @@ func assertDerivedMetadata(t *testing.T, programs []compiledProgram) {
 				t.Fatalf("%s must not emit layout(location) on vertex varyings: %q", key, line)
 			}
 		}
-	}
-
-	glyph := byKey["vs_glyph:fs_glyph"]
-	for _, a := range glyph.VertexAttribs {
-		if !a.UsedInFragment {
-			t.Fatalf("expected vs_glyph:fs_glyph attrib %s usedInFragment=true", a.WGSLName)
+		if len(p.VertexAttribs) == 0 {
+			t.Fatalf("%s must have non-empty vertexAttribs", key)
+		}
+		for i, a := range p.VertexAttribs {
+			if a.Location != i {
+				t.Fatalf("%s vertexAttribs[%d].Location = %d, want %d", key, i, a.Location, i)
+			}
 		}
 	}
 }

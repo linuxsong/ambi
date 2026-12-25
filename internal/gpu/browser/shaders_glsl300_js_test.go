@@ -124,21 +124,27 @@ func TestWebGL2ShadersJSModuleAndSHA256Vectors(t *testing.T) {
 		if !strings.HasPrefix(p.Get("fragmentGLSL").String(), "#version 300 es\n") {
 			t.Fatalf("program %s fragmentGLSL missing #version 300 es header", key)
 		}
-	}
-
-	atlas := programs.Get("vs_glyph:fs_atlas")
-	if atlas.Get("usesFragCoord").Bool() {
-		t.Fatal("vs_glyph:fs_atlas must have usesFragCoord=false")
-	}
-	attribs := atlas.Get("vertexAttribs")
-	colorUnused := false
-	for i := range attribs.Length() {
-		a := attribs.Index(i)
-		if a.Get("wgslName").String() == "color" && !a.Get("usedInFragment").Bool() {
-			colorUnused = true
+		if p.Get("fbFlipUniform").String() != "u_fb_flip" {
+			t.Fatalf("program %s fbFlipUniform = %q, want u_fb_flip", key, p.Get("fbFlipUniform").String())
 		}
-	}
-	if !colorUnused {
-		t.Fatal("vs_glyph:fs_atlas color attrib must have usedInFragment=false")
+		if !p.Get("usesFragCoord").IsUndefined() {
+			t.Fatalf("program %s must not export removed usesFragCoord field", key)
+		}
+		for _, field := range []string{"vertexAttribs", "uniformBlocks", "fragmentOutputs"} {
+			arr := p.Get(field)
+			if arr.IsUndefined() || arr.Length() == 0 {
+				t.Fatalf("program %s %s must be non-empty", key, field)
+			}
+			if !js.Global().Get("Object").Call("isFrozen", arr).Bool() {
+				t.Fatalf("program %s %s must be frozen", key, field)
+			}
+		}
+		attribs := p.Get("vertexAttribs")
+		for i := range attribs.Length() {
+			a := attribs.Index(i)
+			if !a.Get("usedInFragment").IsUndefined() {
+				t.Fatalf("program %s vertexAttribs[%d] must not export removed usedInFragment field", key, i)
+			}
+		}
 	}
 }

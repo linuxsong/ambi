@@ -90,16 +90,13 @@ function runAll() {
       linkLog: "",
       errors: [],
     };
-    if (meta.usesFragCoord) {
-      if (!meta.fragmentGLSL.includes("u_fb_flip")) {
-        entry.errors.push("usesFragCoord=true but fragmentGLSL missing u_fb_flip");
-      }
-    } else {
-      if (meta.fragmentGLSL.includes("u_fb_flip")) {
-        entry.errors.push("usesFragCoord=false but fragmentGLSL declares u_fb_flip");
-      }
-      if (meta.fragmentGLSL.includes("gl_FragCoord")) {
-        entry.errors.push("usesFragCoord=false but fragmentGLSL still references gl_FragCoord");
+    if (!meta.vertexGLSL.includes("u_fb_flip") || !meta.vertexGLSL.includes("void _ambi_vs_main() {")) {
+      entry.errors.push("vertexGLSL missing single-exit u_fb_flip wrapper");
+    }
+    if (meta.fragmentGLSL.includes("gl_FragCoord")) {
+      if (!meta.fragmentGLSL.includes("uniform vec2 u_fb_flip;") ||
+          !meta.fragmentGLSL.includes("u_fb_flip.y + gl_FragCoord.y * u_fb_flip.x")) {
+        entry.errors.push("fragmentGLSL references gl_FragCoord without uniform u_fb_flip rewrite");
       }
     }
     if (!vs.ok || !fs.ok || vs.log !== "" || fs.log !== "") {
@@ -250,12 +247,12 @@ function runAll() {
     }
     for (const spec of meta.vertexAttribs) {
       const loc = gl.getAttribLocation(prog, spec.name);
-      if (spec.usedInFragment) {
-        if (!activeAttribs.has(spec.name) || loc !== spec.location) {
-          entry.errors.push(`required attribute ${spec.name} missing or wrong location=${loc}`);
+      if (spec.location === 0) {
+        if (!activeAttribs.has(spec.name) || loc !== 0) {
+          entry.errors.push(`core attribute ${spec.name} at location 0 missing or wrong location=${loc}`);
         }
       } else if (loc !== -1 && loc !== spec.location) {
-        entry.errors.push(`unused attribute ${spec.name} unexpected location=${loc}`);
+        entry.errors.push(`attribute ${spec.name} unexpected location=${loc}, want ${spec.location} or -1`);
       }
     }
 

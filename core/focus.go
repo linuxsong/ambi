@@ -149,9 +149,7 @@ func (w *Window) recoverLostFocus(tree *treeStore, root *RenderNode) NodeID {
 		if len(curItems) == 0 {
 			continue
 		}
-		if next := recoverSequentialNeighbor(sc.items, curItems, sc.lostSlot); next != 0 {
-			return next
-		}
+		return recoverSequentialNeighbor(sc.items, curItems, sc.lostSlot)
 	}
 	var curBuf [32]NodeID
 	curOrder := collectAllTabStops(tree, root, curBuf[:0])

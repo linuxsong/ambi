@@ -320,7 +320,7 @@ func pickRovingTarget(st rovingArrowScan, cmd rovingCommand, boundary RovingBoun
 	}
 }
 
-func (w *Window) handleRovingGroupKey(g, from *RenderNode, ev KeyEvent) bool {
+func (w *Window) handleRovingGroupKey(t *treeStore, g, from *RenderNode, ev KeyEvent) bool {
 	if !isActiveRovingGroup(g) || from == nil {
 		return false
 	}
@@ -329,19 +329,12 @@ func (w *Window) handleRovingGroupKey(g, from *RenderNode, ev KeyEvent) bool {
 	if cmd == rovingCmdNone {
 		return false
 	}
-	t := w.input.tree()
-	if t == nil {
-		return false
-	}
 	st := rovingArrowScan{focused: from}
 	scanRovingArrow(t, g, g, &st)
 	if !st.matched {
 		return false
 	}
 	next := pickRovingTarget(st, cmd, opts.Boundary)
-	if next == nil {
-		return false
-	}
 	// Consume in place without calling requestFocusNode so focusVisible is preserved
 	// and nested subgroups whose focus differs from ActiveRef are never pulled back.
 	if next == st.matchedSlot {

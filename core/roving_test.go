@@ -3,10 +3,13 @@ package core
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 )
+
+var _ func(RovingOptions, Element) Element = RovingGroup
 
 func rovingBtn(ref *Ref, id string) Element {
 	el := Div().Ref(ref).Focusable(true).Style(NewStyle().Width(20).Height(20).Build())
@@ -513,6 +516,31 @@ func TestRovingNestingAndNegativePathMatrix(t *testing.T) {
 		hc.Settle()
 		assertNoVerifyErr(t, hc)
 		expectFocusNode(t, hc, b2, "unmount b1 recovers to successor b2")
+
+		// Remember b2, move focus outside, then unmount b2 under Oracle so both main and ref resolve lastFocused to nil.
+		dropB2 := NewState(false)
+		rOut, r0, r2 := NewRef(), NewRef(), NewRef()
+		hcDead := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				var last Element
+				if !dropB2.Get(cx) {
+					last = rovingBtn(r2, "r2")
+				}
+				return Column(
+					rovingBtn(rOut, "rOut"),
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Row(rovingBtn(r0, "r0"), last)),
+				)
+			}),
+		})
+		hcDead.Focus(uint64(r2.NodeID()))
+		hcDead.Settle()
+		hcDead.Focus(uint64(rOut.NodeID()))
+		hcDead.Settle()
+		dropB2.Set(true)
+		hcDead.Settle()
+		assertNoVerifyErr(t, hcDead)
+		sendKeyAndSettle(hcDead, KeyEvent{Key: KeyTab})
+		expectFocusNode(t, hcDead, r0, "dead remembered target falls back to first live slot r0")
 	})
 
 	// Negative path 2: Focusable RovingGroup node itself (inclusive-self roving, memory, Tab escape, L1 priority, recovery).
@@ -570,46 +598,72 @@ func TestRovingNestingAndNegativePathMatrix(t *testing.T) {
 	// Negative path 3: Hidden/disabled inner subgroup falls back in Outer + 3-level G1->G2(ActiveRef)->G3 never bypasses G2.ActiveRef.
 	t.Run("np3_empty_inner_fallback_and_three_level_active_ref", func(t *testing.T) {
 		t.Parallel()
-		hideInner := NewState(false)
-		before, inner1, g3a, g3b, g2Active, outerLast := NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
-		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Root: Func(func(cx *Cx) Element {
-				innerChild := rovingBtn(inner1, "inner1")
-				if hideInner.Get(cx) {
-					innerChild = Div().Ref(inner1).Focusable(true).Style(NewStyle().Hidden(true).Build())
-				}
-				return Column(
-					rovingBtn(before, "before"),
-					RovingGroup(RovingOptions{Orientation: RovingVertical}, Column(
-						RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Row(innerChild)),
-						RovingGroup(RovingOptions{Orientation: RovingHorizontal, ActiveRef: g2Active}, Row(
-							rovingBtn(g2Active, "g2Active"),
-							RovingGroup(RovingOptions{Orientation: RovingBoth}, Row(
-								rovingBtn(g3a, "g3a"),
-								rovingBtn(g3b, "g3b"),
+		for _, mode := range []string{"hidden", "disabled"} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+				suppressInner := NewState(false)
+				before, inner1, g3a, g3b, g2Active, outerLast := NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+				hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+					Root: Func(func(cx *Cx) Element {
+						innerChild := rovingBtn(inner1, "inner1")
+						if suppressInner.Get(cx) {
+							if mode == "hidden" {
+								innerChild = Div().Ref(inner1).Focusable(true).Style(NewStyle().Hidden(true).Build())
+							} else {
+								innerChild = Div().Ref(inner1).Focusable(true).Disabled(true).Style(NewStyle().Width(20).Height(20).Build())
+							}
+						}
+						return Column(
+							rovingBtn(before, "before"),
+							RovingGroup(RovingOptions{Orientation: RovingVertical}, Column(
+								RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Row(innerChild)),
+								RovingGroup(RovingOptions{Orientation: RovingHorizontal, ActiveRef: g2Active}, Row(
+									rovingBtn(g2Active, "g2Active"),
+									RovingGroup(RovingOptions{Orientation: RovingBoth}, Row(
+										rovingBtn(g3a, "g3a"),
+										rovingBtn(g3b, "g3b"),
+									)),
+								)),
+								rovingBtn(outerLast, "outerLast"),
 							)),
-						)),
-						rovingBtn(outerLast, "outerLast"),
-					)),
-				)
-			}),
-		})
-		// Remember inner1 in Outer, then hide inner1 so rovingStop(Inner) == nil; Outer must fall back to g2Active without breaking Tab chain.
-		hc.Focus(uint64(inner1.NodeID()))
-		hc.Settle()
-		hideInner.Set(true)
-		hc.Settle()
-		assertNoVerifyErr(t, hc)
-		expectFocusNode(t, hc, g2Active, "Outer falls back past empty Inner to g2Active")
+						)
+					}),
+				})
+				// 1) Remember inner1 in Outer, move focus outside to before, then hide/disable inner1 so rovingStop(Outer) falls back to firstRovingSlot (g2Active).
+				hc.Focus(uint64(inner1.NodeID()))
+				hc.Settle()
+				hc.Focus(uint64(before.NodeID()))
+				hc.Settle()
+				suppressInner.Set(true)
+				hc.Settle()
+				assertNoVerifyErr(t, hc)
+				stops := collectAllTabStops(hc.win.pipeline.tree, hc.win.pipeline.tree.rootNode(), nil)
+				if !slices.Contains(stops, g2Active.NodeID()) {
+					t.Fatalf("tabStops %v must include fallback stop g2Active=%d", stops, g2Active.NodeID())
+				}
+				sendKeyAndSettle(hc, KeyEvent{Key: KeyTab})
+				expectFocusNode(t, hc, g2Active, "rovingStop(Outer) falls back past empty "+mode+" Inner to g2Active")
 
-		// Now focus g3b so G1.lastFocused = g3b; leaving and re-entering G1 must stop at G2.ActiveRef (g2Active), never bypassing to g3b.
-		hc.Focus(uint64(g3b.NodeID()))
-		hc.Settle()
-		hc.Focus(uint64(before.NodeID()))
-		hc.Settle()
-		sendKeyAndSettle(hc, KeyEvent{Key: KeyTab})
-		expectFocusNode(t, hc, g2Active, "G1->G2(ActiveRef)->G3 must respect G2.ActiveRef")
-		assertNoVerifyErr(t, hc)
+				// 2) Focus inner1 while active, then hide/disable it while focused to exercise recoverLostFocus escalation.
+				suppressInner.Set(false)
+				hc.Settle()
+				hc.Focus(uint64(inner1.NodeID()))
+				hc.Settle()
+				suppressInner.Set(true)
+				hc.Settle()
+				assertNoVerifyErr(t, hc)
+				expectFocusNode(t, hc, g2Active, "recoverLostFocus escapes empty "+mode+" Inner to g2Active")
+
+				// 3) Focus g3b so G1.lastFocused = g3b; leaving and re-entering G1 must stop at G2.ActiveRef (g2Active), never bypassing to g3b.
+				hc.Focus(uint64(g3b.NodeID()))
+				hc.Settle()
+				hc.Focus(uint64(before.NodeID()))
+				hc.Settle()
+				sendKeyAndSettle(hc, KeyEvent{Key: KeyTab})
+				expectFocusNode(t, hc, g2Active, "G1->G2(ActiveRef)->G3 must respect G2.ActiveRef")
+				assertNoVerifyErr(t, hc)
+			})
+		}
 	})
 
 	// Negative path 4: Outer(V, Stop/single slot) + Inner(H, ActiveRef: b1) focused on b2 preserves b2 and focusVisible=false with 0 extra frames.
@@ -743,11 +797,151 @@ func TestRovingNestingAndNegativePathMatrix(t *testing.T) {
 		if len(stops) != 2 || stops[0] != m0.NodeID() || stops[1] != ov1.NodeID() {
 			t.Fatalf("tabStops = %v, want [%d %d]", stops, m0.NodeID(), ov1.NodeID())
 		}
+		// Tab and Shift+Tab escape overlay roving group to main-tree stop and back.
+		sendKeyAndSettle(hc, KeyEvent{Key: KeyTab})
+		expectFocusNode(t, hc, m0, "Tab escapes overlay roving group")
+		sendKeyAndSettle(hc, KeyEvent{Key: KeyTab, Modifiers: ModifierShift})
+		expectFocusNode(t, hc, ov1, "Shift+Tab re-enters overlay roving remembered stop")
 
 		showOv.Set(false)
 		hc.Settle()
 		assertNoVerifyErr(t, hc)
 		expectFocusNode(t, hc, m0, "closing overlay recovers focus to main group stop")
+	})
+
+	// Reentrant guards (focusSeqBefore / dispatchRevoked returning false), Home/End bubbling across groups, orthogonal round-trip, and vertical flattening.
+	t.Run("reentrant_focus_guards_home_end_bubble_and_vertical_flatten", func(t *testing.T) {
+		t.Parallel()
+		// L1 focusable group root calls cx.Focus(other) or cx.Blur() and returns false.
+		for _, action := range []string{"focus_other", "blur"} {
+			t.Run("l1_"+action, func(t *testing.T) {
+				t.Parallel()
+				grp, c1, other := NewRef(), NewRef(), NewRef()
+				hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+					Root: Column(
+						RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+							Div().Ref(grp).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()).
+								OnKeyDown(func(cx *Cx, ev KeyEvent) bool {
+									if ev.Key == KeyRight {
+										if action == "focus_other" {
+											cx.Focus(other.NodeID())
+										} else {
+											cx.Blur()
+										}
+									}
+									return false
+								}).
+								Children(rovingBtn(c1, "c1")),
+						),
+						rovingBtn(other, "other"),
+					),
+				})
+				hc.Focus(uint64(grp.NodeID()))
+				hc.Settle()
+				sendKeyAndSettle(hc, KeyEvent{Key: KeyRight})
+				if action == "focus_other" {
+					expectFocusNode(t, hc, other, "L1 Focus+return false must block self roving")
+				} else if hc.FocusedNode() != 0 {
+					t.Fatalf("L1 Blur+return false must stay blurred, got %d", hc.FocusedNode())
+				}
+			})
+		}
+
+		// L3 ancestor calls cx.Focus(other) or revokes dispatch via hide(), returning false.
+		for _, action := range []string{"focus_other", "hide_revoke"} {
+			t.Run("l3_"+action, func(t *testing.T) {
+				t.Parallel()
+				b0, b1, other := NewRef(), NewRef(), NewRef()
+				var hc *headlessCore
+				hc = newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+					Root: Column(
+						RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+							OnKeyDown(func(cx *Cx, ev KeyEvent) bool {
+								if ev.Key == KeyRight {
+									if action == "focus_other" {
+										cx.Focus(other.NodeID())
+									} else {
+										hc.win.hide()
+									}
+								}
+								return false
+							}, Row(rovingBtn(b0, "b0"), rovingBtn(b1, "b1"))),
+						),
+						rovingBtn(other, "other"),
+					),
+				})
+				hc.Focus(uint64(b0.NodeID()))
+				hc.Settle()
+				if action == "focus_other" {
+					sendKeyAndSettle(hc, KeyEvent{Key: KeyRight})
+					expectFocusNode(t, hc, other, "L3 Focus+return false must block group roving")
+				} else {
+					seqBefore := hc.win.focus.pendingSeq
+					hc.win.sendKey(KeyEvent{Key: KeyRight})
+					if hc.win.focus.pendingSeq != seqBefore {
+						t.Fatalf("L3 hide revoke must block roving: seq %d -> %d", seqBefore, hc.win.focus.pendingSeq)
+					}
+				}
+			})
+		}
+
+		// Inner HomeEndDisabled lets Home/End bubble to enclosing HomeEndEnabled group.
+		t.Run("home_end_disabled_bubbles_to_outer", func(t *testing.T) {
+			t.Parallel()
+			top, b1, b2, bottom := NewRef(), NewRef(), NewRef(), NewRef()
+			hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+				Root: RovingGroup(RovingOptions{Orientation: RovingVertical, HomeEnd: RovingHomeEndEnabled}, Column(
+					rovingBtn(top, "top"),
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal, HomeEnd: RovingHomeEndDisabled}, Row(
+						rovingBtn(b1, "b1"),
+						rovingBtn(b2, "b2"),
+					)),
+					rovingBtn(bottom, "bottom"),
+				)),
+			})
+			hc.Focus(uint64(b1.NodeID()))
+			hc.Settle()
+			sendKeyAndSettle(hc, KeyEvent{Key: KeyEnd})
+			expectFocusNode(t, hc, bottom, "KeyEnd bubbles from disabled inner to outer")
+			sendKeyAndSettle(hc, KeyEvent{Key: KeyHome})
+			expectFocusNode(t, hc, top, "KeyHome jumps to outer first")
+		})
+
+		// Orthogonal nested group round-trip from non-ActiveRef focus to outer next slot and back to subgroup ActiveRef.
+		t.Run("orthogonal_round_trip_and_vertical_flatten", func(t *testing.T) {
+			t.Parallel()
+			b1, b2, outerNext := NewRef(), NewRef(), NewRef()
+			hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+				Root: RovingGroup(RovingOptions{Orientation: RovingVertical}, Column(
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal, ActiveRef: b1}, Row(
+						rovingBtn(b1, "b1"),
+						rovingBtn(b2, "b2"),
+					)),
+					rovingBtn(outerNext, "outerNext"),
+				)),
+			})
+			sendMouseClickNode(t, hc, b2)
+			expectFocusNode(t, hc, b2, "focused non-ActiveRef b2")
+			sendKeyAndSettle(hc, KeyEvent{Key: KeyDown})
+			expectFocusNode(t, hc, outerNext, "Down from b2 advances outer to outerNext")
+			sendKeyAndSettle(hc, KeyEvent{Key: KeyUp})
+			expectFocusNode(t, hc, b1, "Up from outerNext returns to subgroup ActiveRef b1")
+
+			v0, v1, v2 := NewRef(), NewRef(), NewRef()
+			hcV := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+				Root: RovingGroup(RovingOptions{Orientation: RovingVertical}, Column(
+					rovingBtn(v0, "v0"),
+					RovingGroup(RovingOptions{Orientation: RovingVertical}, Column(rovingBtn(v1, "v1"), rovingBtn(v2, "v2"))),
+				)),
+			})
+			hcV.Focus(uint64(v0.NodeID()))
+			hcV.Settle()
+			sendKeyAndSettle(hcV, KeyEvent{Key: KeyDown})
+			expectFocusNode(t, hcV, v1, "vertical flatten v0->v1")
+			sendKeyAndSettle(hcV, KeyEvent{Key: KeyDown})
+			expectFocusNode(t, hcV, v2, "vertical flatten v1->v2")
+			assertNoVerifyErr(t, hcV)
+		})
 	})
 
 	// Multi-level lost-focus escalation: Inner -> Outer -> Window root.
@@ -792,7 +986,7 @@ func TestRovingOracleHelpersAndUnitBranches(t *testing.T) {
 	t.Parallel()
 
 	app := NewApp()
-	defer app.closeApp()
+	t.Cleanup(app.closeApp)
 	mt := newTreeStore(app)
 	rt := newTreeStore(app)
 	mn := mt.arena.alloc()
@@ -850,12 +1044,12 @@ func TestRovingOracleHelpersAndUnitBranches(t *testing.T) {
 	hc := newHeadlessCore(corebridge.HeadlessConfig{
 		Root: RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Div().Style(NewStyle().Width(20).Height(20).Build())),
 	})
-	defer hc.Close()
+	t.Cleanup(hc.Close)
 	root := hc.win.pipeline.tree.rootNode()
-	if hc.win.handleRovingGroupKey(nil, nil, KeyEvent{Key: KeyRight}) {
+	if hc.win.handleRovingGroupKey(hc.win.pipeline.tree, nil, nil, KeyEvent{Key: KeyRight}) {
 		t.Fatal("handleRovingGroupKey(nil) must return false")
 	}
-	if hc.win.handleRovingGroupKey(root, root, KeyEvent{Key: KeyRight}) {
+	if hc.win.handleRovingGroupKey(hc.win.pipeline.tree, root, root, KeyEvent{Key: KeyRight}) {
 		t.Fatal("unmatched roving focus must return false")
 	}
 	// Ensure rovingScopes cap release branch executes.
@@ -865,16 +1059,251 @@ func TestRovingOracleHelpersAndUnitBranches(t *testing.T) {
 	if hc.win.focus.snap.rovingScopes != nil || hc.win.focus.snap.tabAnchor != 0 {
 		t.Fatal("releasePreFrameFocusSnapshot must drop oversized rovingScopes and clear tabAnchor")
 	}
-	// Direct disabled subgroup and directSub=nil fallback coverage.
-	outer := mt.arena.alloc()
-	outer.ensureCold().roving = &rovingCold{opts: RovingOptions{Orientation: RovingVertical}}
-	sub := mt.arena.alloc()
-	sub.parentPtr = outer
-	sub.ensureCold().roving = &rovingCold{opts: RovingOptions{Orientation: RovingHorizontal}}
-	outer.children = []*RenderNode{sub}
-	if got := firstRovingSlot(mt, outer, outer); got != nil {
-		t.Fatalf("expected nil from empty nested group, got %v", got)
+	// Nested subgroup fallback variants: active child hit, then disabled/hidden/dead/overlay-blocked skip to sibling.
+	for _, kind := range []string{"disabled", "hidden", "dead", "overlay_blocked"} {
+		t.Run("subgroup_fallback_"+kind, func(t *testing.T) {
+			t.Parallel()
+			subApp := NewApp()
+			defer subApp.closeApp()
+			st := newTreeStore(subApp)
+			outer := st.arena.alloc()
+			outer.ensureCold().roving = &rovingCold{opts: RovingOptions{Orientation: RovingVertical}}
+			sub := st.arena.alloc()
+			sub.parentPtr = outer
+			sub.ensureCold().roving = &rovingCold{opts: RovingOptions{Orientation: RovingHorizontal}}
+			leaf := st.arena.alloc()
+			leaf.parentPtr = sub
+			leaf.flags = flagFocusable
+			sib := st.arena.alloc()
+			sib.parentPtr = outer
+			sib.flags = flagFocusable
+			sub.children = []*RenderNode{leaf}
+			outer.children = []*RenderNode{sub, sib}
+
+			if got := firstRovingSlot(st, outer, outer); got != leaf {
+				t.Fatalf("active subgroup must resolve to leaf %d, got %v", leaf.id, got)
+			}
+			switch kind {
+			case "disabled":
+				leaf.flags |= flagDisabled
+			case "hidden":
+				leaf.flags |= flagHidden
+			case "dead":
+				leaf.flags |= flagDead
+			case "overlay_blocked":
+				ov := st.arena.alloc()
+				ov.kind = kindOverlay
+				ov.parentPtr = outer
+				ov.ensureCold().overlay = &overlayCold{state: overlayInactive}
+				sub.parentPtr = ov
+				ov.children = []*RenderNode{sub}
+				outer.children = []*RenderNode{ov, sib}
+			}
+			if got := firstRovingSlot(st, outer, outer); got != sib {
+				t.Fatalf("%s subgroup must fall back to sibling %d, got %v", kind, sib.id, got)
+			}
+		})
 	}
+}
+
+func TestRovingCrossSubsystemOracleRegressions(t *testing.T) {
+	t.Parallel()
+
+	// 1. GlobalKey node migrating across roving groups and back preserves Oracle parity.
+	t.Run("global_key_migration", func(t *testing.T) {
+		t.Parallel()
+		gk := NewGlobalKey()
+		inSecond := NewState(false)
+		g1a, moved, g2a := NewRef(), NewRef(), NewRef()
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				var slot1, slot2 Element
+				if !inSecond.Get(cx) {
+					slot1 = GlobalKeyed(gk, rovingBtn(moved, "moved"))
+				} else {
+					slot2 = GlobalKeyed(gk, rovingBtn(moved, "moved"))
+				}
+				return Column(
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Row(rovingBtn(g1a, "g1a"), slot1)),
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Row(rovingBtn(g2a, "g2a"), slot2)),
+				)
+			}),
+		})
+		hc.Focus(uint64(moved.NodeID()))
+		hc.Settle()
+		inSecond.Set(true)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		expectFocusNode(t, hc, moved, "GlobalKey migration retains focus")
+		sendKeyAndSettle(hc, KeyEvent{Key: KeyLeft})
+		expectFocusNode(t, hc, g2a, "migrated node roves inside destination group")
+		assertNoVerifyErr(t, hc)
+	})
+
+	// 2. ErrorBoundary fallback replacing focused roving subtree under Oracle.
+	t.Run("error_boundary_fallback_recovery", func(t *testing.T) {
+		t.Parallel()
+		fail := NewState(false)
+		before, b0, fbBtn, after := NewRef(), NewRef(), NewRef(), NewRef()
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Column(
+				rovingBtn(before, "before"),
+				ErrorBoundary(func(cx *Cx) Element {
+					if fail.Get(cx) {
+						panic("boom")
+					}
+					return RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Row(rovingBtn(b0, "b0")))
+				}, func(error, func()) Element {
+					return rovingBtn(fbBtn, "fbBtn")
+				}),
+				rovingBtn(after, "after"),
+			),
+		})
+		hc.Focus(uint64(b0.NodeID()))
+		hc.Settle()
+		fail.Set(true)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		expectFocusNode(t, hc, fbBtn, "ErrorBoundary replacement recovers to fallback stop")
+	})
+
+	// 3. Unbound and cross-window ActiveRef never leak and fall back cleanly.
+	t.Run("unbound_and_cross_window_active_ref", func(t *testing.T) {
+		t.Parallel()
+		otherRef := NewRef()
+		hcOther := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: rovingBtn(otherRef, "otherRef"),
+		})
+		unboundRef := NewRef()
+		useOther := NewState(false)
+		before, b0, b1 := NewRef(), NewRef(), NewRef()
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				active := unboundRef
+				if useOther.Get(cx) {
+					active = otherRef
+				}
+				return Column(
+					rovingBtn(before, "before"),
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal, ActiveRef: active}, Row(
+						rovingBtn(b0, "b0"),
+						rovingBtn(b1, "b1"),
+					)),
+				)
+			}),
+		})
+		hc.Focus(uint64(before.NodeID()))
+		hc.Settle()
+		sendKeyAndSettle(hc, KeyEvent{Key: KeyTab})
+		expectFocusNode(t, hc, b0, "unbound ActiveRef falls back to b0")
+
+		useOther.Set(true)
+		hc.Settle()
+		hc.Focus(uint64(before.NodeID()))
+		hc.Settle()
+		sendKeyAndSettle(hc, KeyEvent{Key: KeyTab})
+		expectFocusNode(t, hc, b0, "cross-window ActiveRef does not leak and falls back to b0")
+		if hcOther.FocusedNode() != 0 {
+			t.Fatalf("other window focus unexpectedly changed to %d", hcOther.FocusedNode())
+		}
+		assertNoVerifyErr(t, hc)
+	})
+
+	// 4. Panic frame retains rovingScopes and tabAnchor for retry.
+	t.Run("panic_frame_retains_roving_scopes_and_tab_anchor", func(t *testing.T) {
+		t.Parallel()
+		dropGroup := NewState(false)
+		shouldPanic := NewState(false)
+		before, b0, b1, after := NewRef(), NewRef(), NewRef(), NewRef()
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				var g Element
+				if !dropGroup.Get(cx) {
+					g = RovingGroup(RovingOptions{Orientation: RovingHorizontal, ActiveRef: b0}, Row(
+						rovingBtn(b0, "b0"),
+						rovingBtn(b1, "b1"),
+					))
+				}
+				if shouldPanic.Get(cx) {
+					panic("transient build panic")
+				}
+				return Column(rovingBtn(before, "before"), g, rovingBtn(after, "after"))
+			}),
+		})
+		sendMouseClickNode(t, hc, b1)
+		expectFocusNode(t, hc, b1, "focused non-ActiveRef b1")
+		dropGroup.Set(true)
+		shouldPanic.Set(true)
+		func() {
+			defer func() { _ = recover() }()
+			hc.Frame()
+		}()
+		if !hc.win.focus.snap.hasSnapshot || len(hc.win.focus.snap.rovingScopes) == 0 || hc.win.focus.snap.tabAnchor != b0.NodeID() {
+			t.Fatalf("panic frame must retain snap: has=%v scopes=%d anchor=%d want=%d",
+				hc.win.focus.snap.hasSnapshot, len(hc.win.focus.snap.rovingScopes), hc.win.focus.snap.tabAnchor, b0.NodeID())
+		}
+		shouldPanic.Set(false)
+		hc.Settle()
+		expectFocusNode(t, hc, after, "retry after panic recovers via retained tabAnchor")
+	})
+
+	// 5. Keyed children reorder keeps roving direction aligned with reconciled order under Oracle.
+	t.Run("keyed_reorder_and_navigation", func(t *testing.T) {
+		t.Parallel()
+		swapped := NewState(false)
+		ka, kb, kc := NewRef(), NewRef(), NewRef()
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				a := Keyed("a", rovingBtn(ka, "a"))
+				b := Keyed("b", rovingBtn(kb, "b"))
+				c := Keyed("c", rovingBtn(kc, "c"))
+				if swapped.Get(cx) {
+					return RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Row(c, b, a))
+				}
+				return RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Row(a, b, c))
+			}),
+		})
+		hc.Focus(uint64(kb.NodeID()))
+		hc.Settle()
+		swapped.Set(true)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		sendKeyAndSettle(hc, KeyEvent{Key: KeyRight})
+		expectFocusNode(t, hc, ka, "after reorder [c,b,a], Right from b moves to a")
+		assertNoVerifyErr(t, hc)
+	})
+
+	// 6. Top-level empty RovingGroup is skipped cleanly by Tab, and Close() resets focus.snap.
+	t.Run("empty_group_tab_skip_and_close_resets_snap", func(t *testing.T) {
+		t.Parallel()
+		before, after := NewRef(), NewRef()
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Column(
+				rovingBtn(before, "before"),
+				RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Row(
+					Div().Focusable(true).Style(NewStyle().Hidden(true).Build()),
+					Div().Focusable(true).Disabled(true).Style(NewStyle().Width(10).Height(10).Build()),
+				)),
+				rovingBtn(after, "after"),
+			),
+		})
+		hc.Focus(uint64(before.NodeID()))
+		hc.Settle()
+		sendKeyAndSettle(hc, KeyEvent{Key: KeyTab})
+		expectFocusNode(t, hc, after, "Tab skips empty top-level RovingGroup")
+		assertNoVerifyErr(t, hc)
+
+		hc.win.focus.snap = preFrameFocusSnapshot{
+			hasSnapshot:  true,
+			tabOrder:     []NodeID{before.NodeID()},
+			rovingScopes: []prevRovingScope{{groupID: before.NodeID()}},
+			tabAnchor:    before.NodeID(),
+		}
+		hc.Close()
+		if s := hc.win.focus.snap; s.hasSnapshot || s.tabOrder != nil || s.rovingScopes != nil || s.tabAnchor != 0 {
+			t.Fatalf("Close() must clear focus.snap, got %+v", s)
+		}
+	})
 }
 
 func BenchmarkRovingArrowZeroAllocs(b *testing.B) {

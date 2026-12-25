@@ -193,7 +193,7 @@ func (w *Window) dispatchKeyL3Bubble(t *treeStore, focusedID NodeID, focusSeqBef
 	if focusedID.Valid() {
 		from = r.resolveLiveKeyTarget(focusedID)
 		if from != nil && ev.Modifiers == ModifierNone && w.focus.pendingSeq == focusSeqBefore && !r.dispatchRevoked() && isActiveRovingGroup(from) {
-			if w.handleRovingGroupKey(from, from, ev) {
+			if w.handleRovingGroupKey(t, from, from, ev) {
 				return true
 			}
 		}
@@ -226,7 +226,7 @@ func (w *Window) dispatchKeyL3Bubble(t *treeStore, focusedID NodeID, focusSeqBef
 			return false
 		}
 		if from != nil && ev.Modifiers == ModifierNone && w.focus.pendingSeq == focusSeqBefore && isActiveRovingGroup(n) {
-			if w.handleRovingGroupKey(n, from, ev) {
+			if w.handleRovingGroupKey(t, n, from, ev) {
 				return true
 			}
 		}

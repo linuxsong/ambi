@@ -5,6 +5,9 @@
 # LF everywhere so Windows checkouts stay byte-identical and multiline regexes
 # match cleanly.
 *.go text eol=lf
+# Generated WebGL2 ES module (webgl2_shaders_gen.mjs) must stay LF on Windows
+# so SHA-256 digest checks and multiline regexes match identically everywhere.
+*.mjs text eol=lf
 # cmd.exe misparses labels in batch files with LF line endings.
 *.cmd text eol=crlf
 # The icon generator pins the SHA-256 of each Lucide input; keep the bytes.

@@ -468,6 +468,11 @@ func (t *retryTimer) fired() {
 	t.ch = nil
 }
 
+const (
+	reqRetryProp uint8 = 1 << iota
+	reqRetryAddr
+)
+
 type sessionWatcher struct {
 	conn          *dbus.Conn
 	queue         *portalSignals
@@ -480,6 +485,7 @@ type sessionWatcher struct {
 	cancelAddr    context.CancelFunc
 	reqRetryTimer retryTimer
 	reqRetryStep  int
+	reqRetryMask  uint8
 	backoffTimer  retryTimer
 	backoffStep   int
 	isEnabled     bool
@@ -508,6 +514,7 @@ func (s *sessionWatcher) clearOwnerState() {
 	s.stopAddrCall()
 	s.reqRetryTimer.stop()
 	s.reqRetryStep = 0
+	s.reqRetryMask = 0
 	s.owner = ""
 	s.propSeq = 0
 	s.isEnabled = false
@@ -527,7 +534,8 @@ func (s *sessionWatcher) resetFull() {
 	s.queue = nil
 }
 
-func (s *sessionWatcher) scheduleReqRetry(delayFn func(int) time.Duration) {
+func (s *sessionWatcher) scheduleReqRetry(bit uint8, delayFn func(int) time.Duration) {
+	s.reqRetryMask |= bit
 	if s.reqRetryTimer.ch != nil {
 		return
 	}
@@ -666,7 +674,7 @@ func (l *watcherLoop) effectiveEnabled() bool {
 }
 
 func (l *watcherLoop) needSession() bool {
-	return l.hasFull || l.envAddr == ""
+	return l.hasFull || (l.hasCompat && l.envAddr == "")
 }
 
 func (l *watcherLoop) needAddr() bool {
@@ -747,6 +755,7 @@ func (l *watcherLoop) reconcileSession() {
 		}
 		return
 	}
+	l.syncSessionReqRetry()
 	l.maybeStartSessionRequests()
 }
 
@@ -801,6 +810,7 @@ func (l *watcherLoop) connectSession() {
 	}
 	l.sess.owner = owner
 	l.handleSessionSignals()
+	l.syncSessionReqRetry()
 	l.maybeStartSessionRequests()
 }
 
@@ -848,29 +858,46 @@ func (l *watcherLoop) handleSessionDisconnect() {
 		l.sess.conn = nil
 	}
 	l.sess.queue = nil
-	if l.envAddr == "" {
-		l.reg.resetFull()
-	}
+	l.resetRegOnSessionLoss()
 	l.sess.scheduleBackoff(l.w.reconnectDelay)
 	l.publishSnapshot()
+}
+
+func (l *watcherLoop) resetRegOnSessionLoss() {
+	l.hasFull, l.hasCompat = l.w.currentModes()
+	if l.envAddr == "" || !l.hasCompat {
+		l.reg.resetFull()
+	}
 }
 
 func (l *watcherLoop) shouldStartAddrRead() bool {
 	return l.needAddr() && l.sess.busAddr == "" && l.sess.addrCall == nil && !l.reg.backoffActive
 }
 
-func (l *watcherLoop) canStopReqRetry() bool {
-	return !l.needAddr() || l.sess.busAddr != "" || l.reg.backoffActive
+func (l *watcherLoop) syncSessionReqRetry() {
+	if l.sess.ready {
+		l.sess.reqRetryMask &^= reqRetryProp
+	}
+	if !l.needAddr() {
+		l.sess.stopAddrCall()
+		l.sess.reqRetryMask &^= reqRetryAddr
+	} else if l.sess.busAddr != "" || l.reg.backoffActive {
+		l.sess.reqRetryMask &^= reqRetryAddr
+	}
+	if l.sess.reqRetryMask == 0 {
+		l.sess.reqRetryTimer.stop()
+		l.sess.reqRetryStep = 0
+	}
 }
 
 func (l *watcherLoop) maybeStartSessionRequests() {
-	if l.sess.conn == nil || l.sess.owner == "" || l.sess.reqRetryTimer.ch != nil {
+	if l.sess.conn == nil || l.sess.owner == "" {
 		return
 	}
-	if !l.sess.ready && l.sess.propCall == nil {
+	if !l.sess.ready && l.sess.propCall == nil && l.sess.reqRetryMask&reqRetryProp == 0 {
 		l.startPropRead()
 	}
-	if l.shouldStartAddrRead() {
+	if l.shouldStartAddrRead() && l.sess.reqRetryMask&reqRetryAddr == 0 {
 		l.startAddrRead()
 	}
 }
@@ -898,15 +925,8 @@ func (l *watcherLoop) startAddrRead() {
 }
 
 func (l *watcherLoop) handleSessionReqRetry() {
-	if l.sess.conn == nil || l.sess.owner == "" {
-		return
-	}
-	if !l.sess.ready && l.sess.propCall == nil {
-		l.startPropRead()
-	}
-	if l.shouldStartAddrRead() {
-		l.startAddrRead()
-	}
+	l.sess.reqRetryMask = 0
+	l.maybeStartSessionRequests()
 }
 
 func (l *watcherLoop) handleSessionSignals() {
@@ -936,13 +956,15 @@ func (l *watcherLoop) handleOwnerChanged(sig *dbus.Signal) {
 	if !okName || !okOwner || name != a11yBusName {
 		return
 	}
+	hadState := l.sess.ready || l.reg.ready || l.sess.busAddr != ""
 	l.sess.ownerSeq = sig.Sequence
 	l.sess.clearOwnerState()
 	l.sess.owner = newOwner
-	if l.envAddr == "" {
-		l.reg.resetFull()
-	}
+	l.resetRegOnSessionLoss()
 	if newOwner != "" {
+		if hadState {
+			l.publishSnapshot()
+		}
 		l.maybeStartSessionRequests()
 		return
 	}
@@ -987,26 +1009,26 @@ func (l *watcherLoop) applyIsEnabledChanged(seq dbus.Sequence, enabled bool) {
 	l.sess.propSeq = seq
 	l.sess.isEnabled = enabled
 	l.sess.ready = true
-	if l.sess.owner != "" && l.shouldStartAddrRead() {
-		l.sess.reqRetryTimer.stop()
-		l.sess.reqRetryStep = 0
-		l.startAddrRead()
-	} else if l.canStopReqRetry() {
-		l.sess.reqRetryTimer.stop()
-		l.sess.reqRetryStep = 0
-	}
 	l.hasFull, l.hasCompat = l.w.currentModes()
+	if l.sess.owner != "" && l.shouldStartAddrRead() {
+		l.sess.reqRetryMask &^= reqRetryAddr
+		l.startAddrRead()
+	}
+	l.syncSessionReqRetry()
 	l.reconcileRegistry()
 	l.publishSnapshot()
 }
 
 func (l *watcherLoop) applyIsEnabledInvalidated(seq dbus.Sequence) {
 	l.sess.propSeq = seq
+	l.sess.reqRetryMask &^= reqRetryProp
 	l.sess.stopPropCall()
 	l.startPropRead()
 }
 
 func (l *watcherLoop) handlePropReply(completed *dbus.Call) {
+	// Drain queued wire-order signals before inspecting the reply.
+	l.handleSessionSignals()
 	if completed == nil || completed != l.sess.propCall {
 		return
 	}
@@ -1027,11 +1049,8 @@ func (l *watcherLoop) handlePropReply(completed *dbus.Call) {
 		l.sess.isEnabled = enabled
 		l.sess.ready = true
 	}
-	if l.canStopReqRetry() {
-		l.sess.reqRetryTimer.stop()
-		l.sess.reqRetryStep = 0
-	}
 	l.hasFull, l.hasCompat = l.w.currentModes()
+	l.syncSessionReqRetry()
 	l.reconcileRegistry()
 	l.maybeStartSessionRequests()
 	l.publishSnapshot()
@@ -1040,20 +1059,22 @@ func (l *watcherLoop) handlePropReply(completed *dbus.Call) {
 func (l *watcherLoop) handlePropError(err error) {
 	if ownerMissing(err) {
 		l.sess.clearOwnerState()
-		if l.envAddr == "" {
-			l.reg.resetFull()
-		}
+		l.resetRegOnSessionLoss()
 		l.publishSnapshot()
 		return
 	}
 	l.sess.ready = false
 	l.sess.isEnabled = false
-	l.sess.scheduleReqRetry(l.w.sessionReqRetryDelay)
+	l.sess.scheduleReqRetry(reqRetryProp, l.w.sessionReqRetryDelay)
+	l.hasFull, l.hasCompat = l.w.currentModes()
+	l.syncSessionReqRetry()
 	l.reconcileRegistry()
 	l.publishSnapshot()
 }
 
 func (l *watcherLoop) handleAddrReply(completed *dbus.Call) {
+	// Drain queued wire-order signals before inspecting the reply.
+	l.handleSessionSignals()
 	if completed == nil || completed != l.sess.addrCall {
 		return
 	}
@@ -1063,31 +1084,26 @@ func (l *watcherLoop) handleAddrReply(completed *dbus.Call) {
 	if err != nil {
 		if ownerMissing(err) {
 			l.sess.clearOwnerState()
-			if l.envAddr == "" {
-				l.reg.resetFull()
-			}
+			l.resetRegOnSessionLoss()
 			l.publishSnapshot()
 			return
 		}
 		// GetAddress failures must never mutate sess.isEnabled or sess.ready.
-		if l.needAddr() && l.sess.busAddr == "" {
-			l.sess.scheduleReqRetry(l.w.sessionReqRetryDelay)
+		if l.needAddr() && l.sess.busAddr == "" && !l.reg.backoffActive {
+			l.sess.scheduleReqRetry(reqRetryAddr, l.w.sessionReqRetryDelay)
 		}
 		l.publishSnapshot()
 		return
 	}
 	if addr == "" {
-		if l.needAddr() {
-			l.sess.scheduleReqRetry(l.w.sessionReqRetryDelay)
+		if l.needAddr() && !l.reg.backoffActive {
+			l.sess.scheduleReqRetry(reqRetryAddr, l.w.sessionReqRetryDelay)
 		}
 		l.publishSnapshot()
 		return
 	}
 	l.sess.busAddr = addr
-	if l.sess.ready && l.sess.propCall == nil {
-		l.sess.reqRetryTimer.stop()
-		l.sess.reqRetryStep = 0
-	}
+	l.syncSessionReqRetry()
 	l.reconcileRegistry()
 	l.publishSnapshot()
 }
@@ -1211,6 +1227,8 @@ func isRegistryOwnerChanged(sig *dbus.Signal, afterSeq dbus.Sequence) bool {
 }
 
 func (l *watcherLoop) handleRegReply(completed *dbus.Call) {
+	// Drain queued wire-order signals before inspecting the reply.
+	l.handleRegSignals()
 	if completed == nil || completed != l.reg.readCall {
 		return
 	}

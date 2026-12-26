@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -90,7 +91,7 @@ func TestParseUnixBusAddress(t *testing.T) {
 	}
 }
 
-func startStallingDBusServer(t *testing.T, sockPath string) (helloServed <-chan struct{}, stop func()) {
+func startStallingDBusServer(t *testing.T, sockPath string) (helloServed <-chan struct{}, closePeers, stop func()) {
 	t.Helper()
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
 	if err != nil {
@@ -118,20 +119,23 @@ func startStallingDBusServer(t *testing.T, sockPath string) (helloServed <-chan 
 		}
 	})
 
+	closePeers = func() {
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	}
 	stop = func() {
 		stopOnce.Do(func() {
 			close(stopCh)
 			_ = ln.Close()
-			mu.Lock()
-			for _, c := range conns {
-				_ = c.Close()
-			}
-			mu.Unlock()
+			closePeers()
 		})
 		wg.Wait()
 	}
 	t.Cleanup(stop)
-	return served, stop
+	return served, closePeers, stop
 }
 
 func serveStallingDBusConn(c *net.UnixConn, served, stopCh chan struct{}) {
@@ -262,7 +266,7 @@ func TestManagedConnCloseUnblocksStalledEmit(t *testing.T) {
 	dir := t.TempDir()
 	sockPath := filepath.Join(dir, "bus.sock")
 	missingPath := filepath.Join(dir, "missing.sock")
-	served, stopServer := startStallingDBusServer(t, sockPath)
+	served, _, stopServer := startStallingDBusServer(t, sockPath)
 
 	// Verify nil receiver safety and fallback across multiple candidates.
 	var nilMC *ManagedConn
@@ -294,17 +298,17 @@ func TestManagedConnCloseUnblocksStalledEmit(t *testing.T) {
 
 	payload := strings.Repeat("X", 64*1024)
 	emitErr := make(chan error, 1)
-	var emitAttempts atomicInt64
-	var lastProgress atomicInt64
-	lastProgress.set(time.Now().UnixNano())
+	var emitAttempts atomic.Int64
+	var lastProgress atomic.Int64
+	lastProgress.Store(time.Now().UnixNano())
 	go func() {
 		for range 4096 {
-			emitAttempts.add(1)
+			emitAttempts.Add(1)
 			if err := mc.Conn().Emit("/org/test", "org.test.Stall", payload); err != nil {
 				emitErr <- err
 				return
 			}
-			lastProgress.set(time.Now().UnixNano())
+			lastProgress.Store(time.Now().UnixNano())
 		}
 		emitErr <- errors.New("emit loop unexpectedly never blocked")
 	}()
@@ -314,14 +318,14 @@ func TestManagedConnCloseUnblocksStalledEmit(t *testing.T) {
 	for {
 		select {
 		case err := <-emitErr:
-			t.Fatalf("Emit failed before Close (attempts=%d): %v", emitAttempts.get(), err)
+			t.Fatalf("Emit failed before Close (attempts=%d): %v", emitAttempts.Load(), err)
 		default:
 		}
-		if emitAttempts.get() > 0 && time.Since(time.Unix(0, lastProgress.get())) >= 80*time.Millisecond {
+		if emitAttempts.Load() > 0 && time.Since(time.Unix(0, lastProgress.Load())) >= 80*time.Millisecond {
 			break
 		}
 		if time.Now().After(stallDeadline) {
-			t.Fatalf("Emit did not stall within 3s (attempts=%d)", emitAttempts.get())
+			t.Fatalf("Emit did not stall within 3s (attempts=%d)", emitAttempts.Load())
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -352,21 +356,53 @@ func TestManagedConnCloseUnblocksStalledEmit(t *testing.T) {
 
 	t.Run("peer_closed_first_ignores_net_err_closed", func(t *testing.T) {
 		sock2 := filepath.Join(t.TempDir(), "bus2.sock")
-		_, stop2 := startStallingDBusServer(t, sock2)
+		served2, closePeers2, stop2 := startStallingDBusServer(t, sock2)
 		mc2, err := DialManagedUnix(context.Background(), "unix:path="+sock2, DialOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		_ = mc2.uconn.Close()
+		<-served2
+		closePeers2()
+		select {
+		case <-mc2.Conn().Context().Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("client did not observe peer EOF")
+		}
 		if err := mc2.Close(); err != nil {
-			t.Fatalf("Close after pre-closed uconn = %v, want nil", err)
+			t.Fatalf("Close after peer EOF = %v, want nil", err)
 		}
 		stop2()
 	})
 
+	t.Run("connect_hook_error_cleans_socket_and_goroutines", func(t *testing.T) {
+		base := runtime.NumGoroutine()
+		sockErr := filepath.Join(t.TempDir(), "bus-err.sock")
+		_, _, stopErr := startStallingDBusServer(t, sockErr)
+		origConnect := connectUnixHook
+		defer func() { connectUnixHook = origConnect }()
+		wantErr := errors.New("simulated handshake failure")
+		var captured *net.UnixConn
+		connectUnixHook = func(uconn *net.UnixConn, opts ...dbus.ConnOption) (*dbus.Conn, error) {
+			captured = uconn
+			return nil, wantErr
+		}
+		mcErr, err := DialManagedUnix(context.Background(), "unix:path="+sockErr, DialOptions{})
+		if !errors.Is(err, wantErr) || mcErr != nil {
+			t.Fatalf("DialManagedUnix = (%v, %v), want (nil, %v)", mcErr, err, wantErr)
+		}
+		if captured == nil {
+			t.Fatal("expected captured unix conn")
+		}
+		if _, err := captured.Write([]byte{0}); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("captured uconn write err = %v, want net.ErrClosed", err)
+		}
+		stopErr()
+		waitGoroutines(t, base)
+	})
+
 	t.Run("post_handshake_cancel_stop_false_branch", func(t *testing.T) {
 		sock3 := filepath.Join(t.TempDir(), "bus3.sock")
-		_, stop3 := startStallingDBusServer(t, sock3)
+		_, _, stop3 := startStallingDBusServer(t, sock3)
 		defer stop3()
 		origConnect := connectUnixHook
 		defer func() { connectUnixHook = origConnect }()
@@ -410,27 +446,4 @@ func TestManagedConnCloseUnblocksStalledEmit(t *testing.T) {
 			t.Fatalf("dial attempts = %d, want 0", calls)
 		}
 	})
-}
-
-type atomicInt64 struct {
-	mu sync.Mutex
-	v  int64
-}
-
-func (b *atomicInt64) set(v int64) {
-	b.mu.Lock()
-	b.v = v
-	b.mu.Unlock()
-}
-
-func (b *atomicInt64) add(delta int64) {
-	b.mu.Lock()
-	b.v += delta
-	b.mu.Unlock()
-}
-
-func (b *atomicInt64) get() int64 {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.v
 }

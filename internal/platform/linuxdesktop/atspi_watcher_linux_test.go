@@ -436,8 +436,15 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		}
 		exportFakeA11yBus(t, sessSrvConn, bus)
 
+		retryScheduled := make(chan struct{}, 4)
 		w := newBusWatcher(sessAddr)
-		w.reqRetryDelay = func(int) time.Duration { return 5 * time.Second }
+		w.reqRetryDelay = func(int) time.Duration {
+			select {
+			case retryScheduled <- struct{}{}:
+			default:
+			}
+			return 5 * time.Second
+		}
 		ch, cancel, done := startSub(t, w, false)
 		waitStatus(t, ch, func(s ATSPIStatus) bool {
 			return s.SessionReady && s.IsEnabled && s.BusAddress == ""
@@ -446,6 +453,11 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		case <-firstAddrDone:
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for first GetAddress call")
+		}
+		select {
+		case <-retryScheduled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for GetAddress retry backoff to be scheduled")
 		}
 		if bus.addrCalls.Load() != 1 {
 			t.Fatalf("addrCalls=%d, want 1", bus.addrCalls.Load())
@@ -664,7 +676,11 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		waitStatus(t, ch, func(s ATSPIStatus) bool { return s.SessionReady && s.IsEnabled }, "owner2 enabled after handoff")
 		// Stale/wrong-sender PropertiesChanged from former owner1 must be ignored.
 		emitPropsChanged(t, owner1Conn, a11yStatusInterface, map[string]dbus.Variant{"IsEnabled": dbus.MakeVariant(false)}, nil)
-		time.Sleep(60 * time.Millisecond)
+		select {
+		case got := <-ch:
+			t.Fatalf("former owner signal leaked: %+v", got)
+		case <-time.After(60 * time.Millisecond):
+		}
 
 		// Closing the live session connection triggers handleSessionDisconnect and reconnect recovery.
 		prevConn := lastSessConn.Load()
@@ -675,8 +691,282 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		waitStatus(t, ch, func(s ATSPIStatus) bool { return !s.SessionReady && !s.IsEnabled }, "cleared on session disconnect")
 		waitStatus(t, ch, func(s ATSPIStatus) bool { return s.SessionReady && s.IsEnabled }, "recovered after session disconnect")
 
+		// Direct owner A -> B replacement while B blocks Properties.Get must immediately
+		// withdraw A's snapshot so late subscribers never see stale enabled state.
+		ownerAConn := dialPrivateBus(t, sessAddr)
+		ownerBConn := dialPrivateBus(t, sessAddr)
+		busA := &fakeA11yBus{enabled: true}
+		enteredB := make(chan struct{})
+		releaseB := make(chan struct{})
+		busB := &fakeA11yBus{enabled: true, blockProp: true, propEntered: enteredB, propRelease: releaseB}
+		if _, err := owner2Conn.ReleaseName(a11yBusName); err != nil {
+			t.Fatal(err)
+		}
+		waitStatus(t, ch, func(s ATSPIStatus) bool { return !s.SessionReady && !s.IsEnabled }, "cleared before ownerA")
+		if err := ownerAConn.ExportMethodTable(map[string]any{"Get": busA.Get}, a11yBusPath, propsInterface); err != nil {
+			t.Fatal(err)
+		}
+		if err := ownerAConn.ExportMethodTable(map[string]any{"GetAddress": busA.GetAddress}, a11yBusPath, a11yBusName); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := ownerAConn.RequestName(a11yBusName, dbus.NameFlagAllowReplacement|dbus.NameFlagDoNotQueue); err != nil || r != dbus.RequestNameReplyPrimaryOwner {
+			t.Fatalf("ownerA RequestName = %v, %v", r, err)
+		}
+		waitStatus(t, ch, func(s ATSPIStatus) bool { return s.SessionReady && s.IsEnabled }, "ownerA enabled")
+		if err := ownerBConn.ExportMethodTable(map[string]any{"Get": busB.Get}, a11yBusPath, propsInterface); err != nil {
+			t.Fatal(err)
+		}
+		if err := ownerBConn.ExportMethodTable(map[string]any{"GetAddress": busB.GetAddress}, a11yBusPath, a11yBusName); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := ownerBConn.RequestName(a11yBusName, dbus.NameFlagReplaceExisting|dbus.NameFlagDoNotQueue); err != nil || r != dbus.RequestNameReplyPrimaryOwner {
+			t.Fatalf("ownerB RequestName = %v, %v", r, err)
+		}
+		<-enteredB
+		waitStatus(t, ch, func(s ATSPIStatus) bool { return !s.SessionReady && !s.IsEnabled }, "ownerA snapshot withdrawn on direct handoff")
+		lateCh, cancelLate, lateDone := startSub(t, w, false)
+		select {
+		case got := <-lateCh:
+			if got.SessionReady || got.IsEnabled {
+				t.Fatalf("late subscriber received stale ownerA snapshot: %+v", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for late subscriber withdrawn snapshot")
+		}
+		close(releaseB)
+		waitStatus(t, ch, func(s ATSPIStatus) bool { return s.SessionReady && s.IsEnabled }, "ownerB enabled after unblock")
+		waitStatus(t, lateCh, func(s ATSPIStatus) bool { return s.SessionReady && s.IsEnabled }, "late subscriber sees ownerB enabled")
+		cancelLate()
+		<-lateDone
+
 		cancel()
 		<-done
+	})
+
+	t.Run("reply_drains_queued_signals_first", func(t *testing.T) {
+		sessAddr := startIsolatedBus(t, "")
+		regAddr := startIsolatedBus(t, "")
+		sessSrvConn := dialPrivateBus(t, sessAddr)
+		regSrvConn := dialPrivateBus(t, regAddr)
+		exportFakeA11yBus(t, sessSrvConn, &fakeA11yBus{enabled: true, addr: regAddr})
+		exportFakeRegistry(t, regSrvConn, &fakeRegistry{events: []registryListener{{Sender: ":1.1", Event: "object"}}})
+
+		w := newATSPIWatcher()
+		w.reqRetryDelay = func(int) time.Duration { return time.Second }
+
+		// Registry reply must consume a queued NameOwnerChanged(empty) first and ignore the stale reply.
+		regQueue := &portalSignals{wake: make(chan struct{}, 1)}
+		regConn := dialPrivateBus(t, regAddr)
+		staleRegCall := &dbus.Call{ResponseSequence: 11}
+		lReg := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1}
+		lReg.reg = registryWatcher{conn: regConn, queue: regQueue, afterSeq: 5, readCall: staleRegCall, ready: true, count: 1}
+		regQueue.DeliverSignal("", "", &dbus.Signal{Sequence: 10, Name: dbusOwnerSignal, Body: []any{registryName, ":1.1", ""}})
+		lReg.handleRegReply(staleRegCall)
+		if lReg.reg.ready || lReg.reg.count != 0 || lReg.reg.readCall != nil {
+			t.Fatalf("handleRegReply did not drain NameOwnerChanged first: %+v", lReg.reg)
+		}
+
+		// Properties.Get reply must consume a queued invalidated signal first and drop the stale call.
+		sessQueue := &portalSignals{wake: make(chan struct{}, 1)}
+		sessConn := dialPrivateBus(t, sessAddr)
+		oldPropCall := &dbus.Call{ResponseSequence: 21}
+		lProp := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1}
+		lProp.sess = sessionWatcher{conn: sessConn, queue: sessQueue, owner: ":1.5", ownerSeq: 10, propSeq: 15, propCall: oldPropCall}
+		sessQueue.DeliverSignal("", "", &dbus.Signal{
+			Sequence: 20, Sender: ":1.5", Path: a11yBusPath, Name: propsChangedSignal,
+			Body: []any{a11yStatusInterface, map[string]dbus.Variant{}, []string{"IsEnabled"}},
+		})
+		lProp.handlePropReply(oldPropCall)
+		if lProp.sess.propSeq != 20 || lProp.sess.ready || lProp.sess.propCall == nil || lProp.sess.propCall == oldPropCall {
+			t.Fatalf("handlePropReply did not drain invalidated signal first: seq=%d ready=%v sameCall=%v", lProp.sess.propSeq, lProp.sess.ready, lProp.sess.propCall == oldPropCall)
+		}
+		lProp.sess.stopPropCall()
+
+		// GetAddress reply must consume a queued NameOwnerChanged(empty) first and discard the stale address.
+		addrQueue := &portalSignals{wake: make(chan struct{}, 1)}
+		oldAddrCall := &dbus.Call{ResponseSequence: 31}
+		lAddr := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1}
+		lAddr.sess = sessionWatcher{conn: sessConn, queue: addrQueue, owner: ":1.5", ownerSeq: 10, addrCall: oldAddrCall}
+		addrQueue.DeliverSignal("", "", &dbus.Signal{
+			Sequence: 30, Sender: dbusName, Name: dbusOwnerSignal, Body: []any{a11yBusName, ":1.5", ""},
+		})
+		lAddr.handleAddrReply(oldAddrCall)
+		if lAddr.sess.owner != "" || lAddr.sess.busAddr != "" || lAddr.sess.addrCall != nil {
+			t.Fatalf("handleAddrReply did not drain NameOwnerChanged first: owner=%q addr=%q", lAddr.sess.owner, lAddr.sess.busAddr)
+		}
+	})
+
+	t.Run("env_set_full_only_closes_registry_on_session_loss", func(t *testing.T) {
+		sessAddr := startIsolatedBus(t, "")
+		regAddr := startIsolatedBus(t, "")
+		sessSrvConn := dialPrivateBus(t, sessAddr)
+		regSrvConn := dialPrivateBus(t, regAddr)
+		exportFakeRegistry(t, regSrvConn, &fakeRegistry{events: []registryListener{{Sender: ":1.3", Event: "object"}}})
+		bus := &fakeA11yBus{enabled: true, addr: regAddr}
+		exportFakeA11yBus(t, sessSrvConn, bus)
+
+		var lastSessConn atomic.Pointer[dbus.Conn]
+		var lastRegConn atomic.Pointer[dbus.Conn]
+		w := newATSPIWatcher()
+		w.readEnvAddr = func() string { return regAddr }
+		w.backoffDelay = func(int) time.Duration { return 30 * time.Millisecond }
+		w.reqRetryDelay = func(int) time.Duration { return 25 * time.Millisecond }
+		w.dialSession = func(ctx context.Context, queue *portalSignals) (*dbus.Conn, error) {
+			c, err := dbus.Connect(sessAddr, dbus.WithContext(ctx), dbus.WithSignalHandler(queue))
+			if err == nil {
+				lastSessConn.Store(c)
+			}
+			return c, err
+		}
+		w.dialRegistry = func(ctx context.Context, addr string, queue *portalSignals) (*dbus.Conn, error) {
+			c, err := dbus.Connect(addr, dbus.WithContext(ctx), dbus.WithSignalHandler(queue))
+			if err == nil {
+				lastRegConn.Store(c)
+			}
+			return c, err
+		}
+
+		waitRegClosed := func(c *dbus.Conn, desc string) {
+			t.Helper()
+			select {
+			case <-c.Context().Done():
+			case <-time.After(2 * time.Second):
+				t.Fatalf("registry conn was not closed on %s", desc)
+			}
+		}
+
+		ch, cancel, done := startSub(t, w, false)
+		waitStatus(t, ch, func(s ATSPIStatus) bool {
+			return s.SessionReady && s.IsEnabled && s.RegistryReady && s.ListenerCount == 1
+		}, "full active with env")
+		reg1 := lastRegConn.Load()
+
+		// 1) Owner release closes registry conn when no compat sub exists.
+		if _, err := sessSrvConn.ReleaseName(a11yBusName); err != nil {
+			t.Fatal(err)
+		}
+		waitRegClosed(reg1, "owner release")
+		waitStatus(t, ch, func(s ATSPIStatus) bool { return !s.SessionReady && !s.RegistryReady && s.BusAddress == "" }, "cleared on owner release")
+
+		// 2) NameHasNoOwner from Properties.Get closes registry conn.
+		requestPreferenceName(t, sessSrvConn, a11yBusName)
+		waitStatus(t, ch, func(s ATSPIStatus) bool { return s.SessionReady && s.IsEnabled && s.RegistryReady }, "recovered after owner return")
+		reg2 := lastRegConn.Load()
+		bus.mu.Lock()
+		bus.propErr = dbus.NewError(dbusName+".Error.NameHasNoOwner", nil)
+		bus.mu.Unlock()
+		emitPropsChanged(t, sessSrvConn, a11yStatusInterface, map[string]dbus.Variant{}, []string{"IsEnabled"})
+		waitRegClosed(reg2, "NameHasNoOwner")
+		waitStatus(t, ch, func(s ATSPIStatus) bool { return !s.SessionReady && !s.RegistryReady && s.BusAddress == "" }, "cleared on NameHasNoOwner")
+
+		// 3) Session disconnect closes registry conn when no compat sub exists.
+		bus.mu.Lock()
+		bus.propErr = nil
+		bus.mu.Unlock()
+		_ = lastSessConn.Load().Close()
+		waitStatus(t, ch, func(s ATSPIStatus) bool { return s.SessionReady && s.IsEnabled && s.RegistryReady }, "recovered after session reconnect")
+		reg3 := lastRegConn.Load()
+		_ = lastSessConn.Load().Close()
+		waitRegClosed(reg3, "session disconnect")
+		waitStatus(t, ch, func(s ATSPIStatus) bool { return !s.SessionReady && !s.RegistryReady && s.BusAddress == "" }, "cleared on session disconnect")
+
+		// 4) With an active compat subscriber and env set, session loss keeps registry conn alive.
+		waitStatus(t, ch, func(s ATSPIStatus) bool { return s.SessionReady && s.IsEnabled && s.RegistryReady }, "recovered before compat")
+		compatCh, cancelCompat, compatDone := startSub(t, w, true)
+		waitStatus(t, compatCh, func(s ATSPIStatus) bool { return s.RegistryReady && s.ListenerCount == 1 }, "compat attached")
+		reg4 := lastRegConn.Load()
+		if _, err := sessSrvConn.ReleaseName(a11yBusName); err != nil {
+			t.Fatal(err)
+		}
+		waitStatus(t, ch, func(s ATSPIStatus) bool { return !s.SessionReady && s.RegistryReady && s.ListenerCount == 1 }, "compat kept registry alive")
+		if reg4.Context().Err() != nil {
+			t.Fatal("registry conn closed despite active compat subscriber")
+		}
+		cancelCompat()
+		<-compatDone
+		cancel()
+		<-done
+	})
+
+	t.Run("req_retry_mask_orthogonal_and_stop_on_compat_exit", func(t *testing.T) {
+		sessAddr := startIsolatedBus(t, "")
+		regAddr := startIsolatedBus(t, "")
+		sessSrvConn := dialPrivateBus(t, sessAddr)
+		regSrvConn := dialPrivateBus(t, regAddr)
+		exportFakeRegistry(t, regSrvConn, &fakeRegistry{events: []registryListener{{Sender: ":1.4", Event: "object"}}})
+
+		addrHit := make(chan struct{}, 8)
+		var failAddr atomic.Bool
+		failAddr.Store(true)
+		bus := &fakeA11yBus{
+			enabled: false,
+			propErr: dbus.NewError(dbusName+".Error.NoReply", nil),
+			onGetAddress: func(call int32) (string, *dbus.Error) {
+				addrHit <- struct{}{}
+				if failAddr.Load() {
+					return "", dbus.NewError(dbusName+".Error.NoReply", nil)
+				}
+				return regAddr, nil
+			},
+		}
+		exportFakeA11yBus(t, sessSrvConn, bus)
+
+		retryScheduled := make(chan struct{}, 8)
+		w := newBusWatcher(sessAddr)
+		w.reqRetryDelay = func(int) time.Duration {
+			select {
+			case retryScheduled <- struct{}{}:
+			default:
+			}
+			return 5 * time.Second
+		}
+
+		// While Properties.Get is backed off for 5s, adding a compat sub must issue GetAddress immediately.
+		fullCh, cancelFull, fullDone := startSub(t, w, false)
+		waitStatus(t, fullCh, func(s ATSPIStatus) bool { return !s.SessionReady && !s.IsEnabled }, "prop backed off")
+		<-retryScheduled
+		compatCh, cancelCompat, compatDone := startSub(t, w, true)
+		select {
+		case <-addrHit:
+		case <-time.After(1 * time.Second):
+			t.Fatal("first GetAddress was blocked behind Properties.Get 5s backoff")
+		}
+		waitStatus(t, compatCh, func(s ATSPIStatus) bool { return !s.SessionReady && !s.RegistryReady }, "addr failed while compat active")
+
+		// Leaving compat clears reqRetryAddr and stops the 5s timer once IsEnabled succeeds.
+		cancelCompat()
+		<-compatDone
+		bus.mu.Lock()
+		bus.propErr = nil
+		bus.enabled = false
+		bus.mu.Unlock()
+		emitPropsChanged(t, sessSrvConn, a11yStatusInterface, map[string]dbus.Variant{"IsEnabled": dbus.MakeVariant(false)}, nil)
+		waitStatus(t, fullCh, func(s ATSPIStatus) bool { return s.SessionReady && !s.IsEnabled }, "prop resolved after compat exit")
+
+		// Re-adding compat now must immediately issue a fresh GetAddress rather than wait 5s.
+		failAddr.Store(false)
+		compatCh2, cancelCompat2, compatDone2 := startSub(t, w, true)
+		select {
+		case <-addrHit:
+		case <-time.After(1 * time.Second):
+			t.Fatal("compat re-subscribe waited on stale reqRetryTimer")
+		}
+		waitStatus(t, compatCh2, func(s ATSPIStatus) bool { return s.RegistryReady && s.ListenerCount == 1 }, "compat recovered immediately")
+		cancelCompat2()
+		<-compatDone2
+		cancelFull()
+		<-fullDone
+
+		// Unit check: handleAddrReply with reg.backoffActive and empty addr must not arm reqRetryTimer.
+		sessConn := dialPrivateBus(t, sessAddr)
+		emptyCall := &dbus.Call{ResponseSequence: 1}
+		l := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1, hasCompat: true}
+		l.reg.backoffActive = true
+		l.sess = sessionWatcher{conn: sessConn, owner: ":1.1", addrCall: emptyCall}
+		l.handleAddrReply(emptyCall)
+		if l.sess.reqRetryMask != 0 || l.sess.reqRetryTimer.ch != nil {
+			t.Fatalf("empty addr reply armed retry while reg.backoffActive: mask=%d", l.sess.reqRetryMask)
+		}
 	})
 
 	t.Run("live_registry_disconnect_throttles_get_address_before_rebind", func(t *testing.T) {

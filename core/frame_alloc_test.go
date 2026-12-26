@@ -272,3 +272,99 @@ func TestPaintBindingsAnimationAdvanceZeroAllocs(t *testing.T) {
 		t.Fatalf("expected Paints to advance during animation: %d -> %d", paintsBefore, pipe.counters.Paints)
 	}
 }
+
+func TestCanvasShapeColorZeroAllocs(t *testing.T) {
+	app := NewApp()
+	tree := newTreeStore(app)
+	pipe := newFramePipeline(tree, nil)
+	c1 := RGB(0x224466)
+	c2 := RGB(0x664422)
+	c3 := RGB(0x228844)
+	rootEl := Canvas(func(p *Painter) {
+		p.FillRect(4, 4, 40, 20, c1)
+		p.FillRoundedRect(50, 4, 40, 20, 4, c2)
+		p.FillCircle(110, 14, 10, c3)
+		p.StrokeRect(4, 32, 40, 20, Stroke{Width: 2}, c1)
+		p.StrokeRoundedRect(50, 32, 40, 20, 4, Stroke{Width: 2}, c2)
+		p.StrokeCircle(110, 42, 10, Stroke{Width: 2}, c3)
+		p.StrokeLine(4, 60, 80, 60, Stroke{Width: 2, Cap: CapRound}, c1)
+	}).Style(NewStyle().Width(200).Height(100).Build())
+
+	// Warm both double-buffered scenes and Canvas backing storage.
+	pipe.runSyncFrame(rootEl, 240, 140, 1)
+	pipe.render.visualStale = true
+	pipe.runSyncFrame(rootEl, 240, 140, 1)
+	pipe.render.visualStale = true
+	pipe.runSyncFrame(rootEl, 240, 140, 1)
+
+	rendersBefore := pipe.counters.Renders
+	layoutsBefore := pipe.counters.Layouts
+	allocs := testing.AllocsPerRun(100, func() {
+		prevPaints := pipe.counters.Paints
+		pipe.render.visualStale = true
+		pipe.runSyncFrame(rootEl, 240, 140, 1)
+		if pipe.counters.Paints != prevPaints+1 {
+			t.Fatalf("Paints did not advance: %d -> %d", prevPaints, pipe.counters.Paints)
+		}
+		if len(pipe.render.presentedScene().Quads) != 7 {
+			t.Fatalf("expected 7 Quad fast-path primitives, got %d", len(pipe.render.presentedScene().Quads))
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("Canvas shape+Color repaint allocated %v allocs/op, want 0", allocs)
+	}
+	if pipe.counters.Renders != rendersBefore || pipe.counters.Layouts != layoutsBefore {
+		t.Fatalf("unexpected render/layout during Canvas shape repaint: R %d->%d L %d->%d",
+			rendersBefore, pipe.counters.Renders, layoutsBefore, pipe.counters.Layouts)
+	}
+}
+
+func TestCanvasStateRepaintZeroAllocs(t *testing.T) {
+	app := NewApp()
+	tree := newTreeStore(app)
+	pipe := newFramePipeline(tree, nil)
+	colState := NewState(RGB(0x113355))
+	cA := RGB(0x113355)
+	cB := RGB(0x553311)
+	rootEl := Canvas(func(p *Painter) {
+		p.FillRect(8, 8, 60, 30, colState.Get(p))
+	}).Style(NewStyle().Width(120).Height(80).Build())
+
+	// Warm both double-buffered scenes, subscriber storage, and drawnCanvasIDs maps.
+	pipe.runSyncFrame(rootEl, 200, 120, 1)
+	colState.Set(cB)
+	pipe.runSyncFrame(rootEl, 200, 120, 1)
+	colState.Set(cA)
+	pipe.runSyncFrame(rootEl, 200, 120, 1)
+
+	rendersBefore := pipe.counters.Renders
+	layoutsBefore := pipe.counters.Layouts
+	wantA := toSceneColor(cA.Resolve(app.Theme()))
+	wantB := toSceneColor(cB.Resolve(app.Theme()))
+	toggle := false
+	allocs := testing.AllocsPerRun(100, func() {
+		prevPaints := pipe.counters.Paints
+		toggle = !toggle
+		want := wantA
+		if toggle {
+			colState.Set(cB)
+			want = wantB
+		} else {
+			colState.Set(cA)
+		}
+		pipe.runSyncFrame(rootEl, 200, 120, 1)
+		if pipe.counters.Paints != prevPaints+1 {
+			t.Fatalf("Paints did not advance: %d -> %d", prevPaints, pipe.counters.Paints)
+		}
+		if got := pipe.render.presentedScene().Quads[0].Fill; got != want {
+			t.Fatalf("Canvas State repaint fill = %+v, want %+v", got, want)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("Canvas State repaint allocated %v allocs/op, want 0", allocs)
+	}
+	if pipe.counters.Renders != rendersBefore || pipe.counters.Layouts != layoutsBefore {
+		t.Fatalf("unexpected render/layout during Canvas State repaint: R %d->%d L %d->%d",
+			rendersBefore, pipe.counters.Renders, layoutsBefore, pipe.counters.Layouts)
+	}
+}

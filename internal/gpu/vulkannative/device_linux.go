@@ -456,9 +456,7 @@ func (d *Device) vkGetBufferMemReq2Locked(buf uint64) (memRequirements, error) {
 		memoryTypeBits:    req2.memoryRequirements.memoryTypeBits,
 		prefersDedicated:  ded.prefersDedicatedAllocation == vkTrue,
 		requiresDedicated: ded.requiresDedicatedAllocation == vkTrue,
-	}
-	if req.prefersDedicated || req.requiresDedicated {
-		req.dedicatedBuffer = buf
+		dedicatedBuffer:   buf,
 	}
 	return req, nil
 }
@@ -526,9 +524,7 @@ func (d *Device) vkGetImageMemReq2Locked(img uint64) (memRequirements, error) {
 		memoryTypeBits:    req2.memoryRequirements.memoryTypeBits,
 		prefersDedicated:  ded.prefersDedicatedAllocation == vkTrue,
 		requiresDedicated: ded.requiresDedicatedAllocation == vkTrue,
-	}
-	if req.prefersDedicated || req.requiresDedicated {
-		req.dedicatedImage = img
+		dedicatedImage:    img,
 	}
 	return req, nil
 }

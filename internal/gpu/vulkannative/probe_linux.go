@@ -506,7 +506,7 @@ func inspectPhysicalDevice(instAPI vkInstanceAPI, phys uintptr, s *vkABIScratch)
 	info := buildAdapterInfo(
 		devName, drvName, drvInfo,
 		props2.properties.vendorID, props2.properties.deviceID, props2.properties.deviceType,
-		props2.properties.limits.maxImageDimension2D, drvProps.driverID, true,
+		props2.properties.limits.maxImageDimension2D, drvProps.driverID, drvProps.driverID != 0,
 	)
 
 	ycbcrFeats, ycbcrFeatsAddr, err := allocStruct[vkPhysicalDeviceSamplerYcbcrConversionFeatures](s)

@@ -111,6 +111,51 @@ func TestFindMemoryTypeAndForbiddenFlags(t *testing.T) {
 	if idx, coh, ok := findMemoryType(props, 0b11111, memPolicyHostReadback); !ok || idx != 4 || !coh {
 		t.Fatalf("HostReadback = (%d, coh=%v, ok=%v), want (4, true, true)", idx, coh, ok)
 	}
+	// Verify HostUpload all 3 preference tiers and HostReadback all 4 preference tiers.
+	var tierProps memProperties
+	tierProps.memoryTypeCount = 5
+	tierProps.memoryTypes[0] = memTypeInfo{propertyFlags: vkMemoryPropertyHostVisibleBit}
+	tierProps.memoryTypes[1] = memTypeInfo{propertyFlags: vkMemoryPropertyHostVisibleBit | vkMemoryPropertyHostCoherentBit}
+	tierProps.memoryTypes[2] = memTypeInfo{propertyFlags: vkMemoryPropertyDeviceLocalBit | vkMemoryPropertyHostVisibleBit | vkMemoryPropertyHostCoherentBit}
+	tierProps.memoryTypes[3] = memTypeInfo{propertyFlags: vkMemoryPropertyHostVisibleBit | vkMemoryPropertyHostCachedBit}
+	tierProps.memoryTypes[4] = memTypeInfo{propertyFlags: vkMemoryPropertyHostVisibleBit | vkMemoryPropertyHostCoherentBit | vkMemoryPropertyHostCachedBit}
+	uploadCases := []struct {
+		bits    uint32
+		wantIdx uint32
+		wantCoh bool
+	}{
+		{bits: 0b00111, wantIdx: 2, wantCoh: true},
+		{bits: 0b00011, wantIdx: 1, wantCoh: true},
+		{bits: 0b00001, wantIdx: 0, wantCoh: false},
+	}
+	for _, tc := range uploadCases {
+		idx, coh, ok := findMemoryType(tierProps, tc.bits, memPolicyHostUpload)
+		if !ok || idx != tc.wantIdx || coh != tc.wantCoh {
+			t.Fatalf("HostUpload(bits=%b) = (%d, %v, %v), want (%d, %v, true)", tc.bits, idx, coh, ok, tc.wantIdx, tc.wantCoh)
+		}
+	}
+	readbackCases := []struct {
+		bits    uint32
+		wantIdx uint32
+		wantCoh bool
+	}{
+		{bits: 0b11011, wantIdx: 4, wantCoh: true},
+		{bits: 0b01011, wantIdx: 3, wantCoh: false},
+		{bits: 0b00011, wantIdx: 1, wantCoh: true},
+		{bits: 0b00001, wantIdx: 0, wantCoh: false},
+	}
+	for _, tc := range readbackCases {
+		idx, coh, ok := findMemoryType(tierProps, tc.bits, memPolicyHostReadback)
+		if !ok || idx != tc.wantIdx || coh != tc.wantCoh {
+			t.Fatalf("HostReadback(bits=%b) = (%d, %v, %v), want (%d, %v, true)", tc.bits, idx, coh, ok, tc.wantIdx, tc.wantCoh)
+		}
+	}
+	if _, _, ok := findMemoryType(tierProps, 0, memPolicyHostUpload); ok {
+		t.Fatal("expected HostUpload(bits=0) to fail")
+	}
+	if _, _, ok := findMemoryType(tierProps, 0, memPolicyHostReadback); ok {
+		t.Fatal("expected HostReadback(bits=0) to fail")
+	}
 	// Unknown policy fails cleanly.
 	if _, _, ok := findMemoryType(props, 0b11111, memBucketPolicy(99)); ok {
 		t.Fatal("expected unknown policy to fail")
@@ -207,11 +252,16 @@ func TestUnifiedMemoryPolicyIsolationAndCoalescing(t *testing.T) {
 		t.Fatalf("coalesced ranges = %+v, want [{100 500}]", ranges)
 	}
 
-	// Verify range carving with both prefix and suffix.
+	// Verify range carving: prefix+suffix, suffix-only (prefix==0), and prefix-only (suffix==0).
 	carved := []memRange{{offset: 0, size: 1000}}
 	carveRange(&carved, 0, 256, 128)
 	if len(carved) != 2 || carved[0] != (memRange{offset: 0, size: 256}) || carved[1] != (memRange{offset: 384, size: 616}) {
 		t.Fatalf("carved = %+v, want [{0 256} {384 616}]", carved)
+	}
+	carvedTail := []memRange{{offset: 0, size: 512}}
+	carveRange(&carvedTail, 0, 256, 256)
+	if len(carvedTail) != 1 || carvedTail[0] != (memRange{offset: 0, size: 256}) {
+		t.Fatalf("carvedTail = %+v, want [{0 256}]", carvedTail)
 	}
 }
 
@@ -276,6 +326,44 @@ func TestNonCoherentSlabAndDedicatedFlushTruncate(t *testing.T) {
 		t.Fatalf("dedicated clamped flush = %+v, want {offset:96 size:104}", lastFlush)
 	}
 
+	// Unmapped block (even non-coherent) and out-of-bounds/overflow offsets must skip backend calls.
+	unmappedBlk := &memBlock{mem: 42, offset: 0, size: 64, allocSize: 64, allocationSize: 64, coherent: false}
+	if _, _, ok := a.computeNonCoherentRange(unmappedBlk, 0, 64); ok {
+		t.Fatal("expected unmapped block to skip non-coherent range sync")
+	}
+	if res := a.flushRange(unmappedBlk, 0, 64); res != vkSuccess {
+		t.Fatalf("expected unmapped flush skipped, got %d", res)
+	}
+	if _, _, ok := a.computeNonCoherentRange(b1, math.MaxUint64, 16); ok {
+		t.Fatal("expected start offset overflow to skip")
+	}
+	if _, _, ok := a.computeNonCoherentRange(b1, b1.allocSize, 16); ok {
+		t.Fatal("expected start >= limitEnd to skip")
+	}
+	if off, sz, ok := a.computeNonCoherentRange(b1, 0, math.MaxUint64); !ok || off != b1.offset || sz != b1.allocSize {
+		t.Fatalf("expected end overflow clamped to block end: off=%d sz=%d ok=%v", off, sz, ok)
+	}
+	clampBlk := &memBlock{
+		mem:            77,
+		offset:         math.MaxUint64 - 16,
+		size:           16,
+		allocSize:      16,
+		allocationSize: math.MaxUint64,
+		coherent:       false,
+		mapped:         make([]byte, 16),
+	}
+	if off, sz, ok := a.computeNonCoherentRange(clampBlk, 0, 16); !ok || off+sz != math.MaxUint64 {
+		t.Fatalf("expected alignedEnd overflow clamped to limitEnd: off=%d sz=%d ok=%v", off, sz, ok)
+	}
+
+	// Self-selected dedicated allocation (> slabSize/2 with prefers=false, requires=false)
+	// must still propagate dedicatedBuffer handle.
+	bigBuf, _, err := a.alloc(memRequirements{size: (1 << 20), alignment: 64, memoryTypeBits: 1, dedicatedBuffer: 0x1234}, memPolicyHostUpload, memKindBuffer)
+	if err != nil || bigBuf.dedicated == nil || be.allocReqs[len(be.allocReqs)-1].dedicatedBuffer != 0x1234 {
+		t.Fatalf("self-selected dedicated buffer failed: blk=%+v req=%+v err=%v", bigBuf, be.allocReqs[len(be.allocReqs)-1], err)
+	}
+	a.free(bigBuf)
+
 	// prefersDedicated with image handle also goes dedicated.
 	imgDed, _, err := a.alloc(memRequirements{size: 128, memoryTypeBits: 1, prefersDedicated: true, dedicatedImage: 0xcafe}, memPolicyHostUpload, memKindOptimalImage)
 	if err != nil || be.allocReqs[len(be.allocReqs)-1].dedicatedImage != 0xcafe {
@@ -289,25 +377,32 @@ func TestNonCoherentSlabAndDedicatedFlushTruncate(t *testing.T) {
 
 func TestHeapBoundsAndTinyHeapFallbackToDedicated(t *testing.T) {
 	var props memProperties
-	props.memoryTypeCount = 2
+	props.memoryTypeCount = 3
 	props.memoryTypes[0] = memTypeInfo{propertyFlags: vkMemoryPropertyDeviceLocalBit, heapIndex: 99} // out of bounds heapIndex
 	props.memoryTypes[1] = memTypeInfo{propertyFlags: vkMemoryPropertyDeviceLocalBit, heapIndex: 0}
-	props.memoryHeapCount = 1
+	props.memoryTypes[2] = memTypeInfo{propertyFlags: vkMemoryPropertyDeviceLocalBit, heapIndex: 1}
+	props.memoryHeapCount = 2
 	props.memoryHeaps[0] = memHeapInfo{size: 512} // eighth = 64 < effAlign 256 -> dedicated
+	props.memoryHeaps[1] = memHeapInfo{size: 0}   // zero heapSize skips heap/8 clamp
 
 	be := newFakeVKMemBackend()
 	a := newMemAllocator(be, memAllocatorConfig{memProps: props, maxAllocSize: 1024})
 	defer a.close()
 
 	// Out-of-bounds heapIndex skips heap/8 clamp and uses maxAllocSize (1024).
-	b0, _, err := a.alloc(memRequirements{size: 128, alignment: 64, memoryTypeBits: 0b01}, memPolicyDeviceLocal, memKindBuffer)
+	b0, _, err := a.alloc(memRequirements{size: 128, alignment: 64, memoryTypeBits: 0b001}, memPolicyDeviceLocal, memKindBuffer)
 	if err != nil || b0.slab == nil || b0.allocationSize != 1024 {
 		t.Fatalf("oob heapIndex alloc = (%+v, %v), want slab size 1024", b0, err)
 	}
-	// Tiny heap falls back cleanly to dedicated allocation without error.
-	b1, _, err := a.alloc(memRequirements{size: 128, alignment: 256, memoryTypeBits: 0b10}, memPolicyDeviceLocal, memKindBuffer)
-	if err != nil || b1.dedicated == nil || b1.allocationSize != 128 {
-		t.Fatalf("tiny heap alloc = (%+v, %v), want dedicated size 128", b1, err)
+	// Tiny heap falls back cleanly to dedicated allocation and forwards dedicatedImage handle.
+	b1, _, err := a.alloc(memRequirements{size: 128, alignment: 256, memoryTypeBits: 0b010, dedicatedImage: 0x5678}, memPolicyDeviceLocal, memKindOptimalImage)
+	if err != nil || b1.dedicated == nil || b1.allocationSize != 128 || be.allocReqs[len(be.allocReqs)-1].dedicatedImage != 0x5678 {
+		t.Fatalf("tiny heap alloc = (%+v, %v), want dedicated size 128 with image handle", b1, err)
+	}
+	// Zero heapSize also skips heap/8 clamp and uses maxAllocSize (1024).
+	b2, _, err := a.alloc(memRequirements{size: 128, alignment: 64, memoryTypeBits: 0b100}, memPolicyDeviceLocal, memKindBuffer)
+	if err != nil || b2.slab == nil || b2.allocationSize != 1024 {
+		t.Fatalf("zero heapSize alloc = (%+v, %v), want slab size 1024", b2, err)
 	}
 }
 
@@ -415,7 +510,57 @@ func TestHotSlabRetentionQuotaRetryAndDeviceLostNoRetry(t *testing.T) {
 	if err != nil || okBlk == nil || reclaimed != 1 {
 		t.Fatalf("OOM retry failed: blk=%+v reclaimed=%d err=%v", okBlk, reclaimed, err)
 	}
+
+	// Dedicated OOM retry success, exhausted retry cap (1 reclaim, 2 alloc calls), and DEVICE_LOST no-retry.
+	reclaimed = 0
+	be.allocReqs = nil
+	be.allocErrs = []int32{vkErrorOutOfDeviceMemory, vkSuccess}
+	dedRetryOK, _, err := a.alloc(memRequirements{size: 900, memoryTypeBits: 1}, memPolicyDeviceLocal, memKindBuffer)
+	if err != nil || dedRetryOK.dedicated == nil || reclaimed != 1 || len(be.allocReqs) != 2 {
+		t.Fatalf("dedicated OOM retry failed: blk=%+v reclaimed=%d allocCalls=%d err=%v", dedRetryOK, reclaimed, len(be.allocReqs), err)
+	}
+	a.free(dedRetryOK)
+
+	for _, retryErr := range []int32{vkErrorOutOfDeviceMemory, vkErrorOutOfHostMemory, vkErrorTooManyObjects} {
+		reclaimed = 0
+		be.allocReqs = nil
+		be.allocErrs = []int32{retryErr, retryErr}
+		if _, res, err := a.alloc(memRequirements{size: 900, memoryTypeBits: 1}, memPolicyDeviceLocal, memKindBuffer); err == nil || res != retryErr || reclaimed != 1 || len(be.allocReqs) != 2 {
+			t.Fatalf("dedicated exhausted(%d): res=%d reclaimed=%d allocCalls=%d err=%v", retryErr, res, reclaimed, len(be.allocReqs), err)
+		}
+	}
+
+	reclaimed = 0
+	be.allocReqs = nil
+	be.allocErrs = []int32{vkErrorDeviceLost, vkSuccess}
+	if _, res, err := a.alloc(memRequirements{size: 900, memoryTypeBits: 1}, memPolicyDeviceLocal, memKindBuffer); err == nil || res != vkErrorDeviceLost || reclaimed != 0 || len(be.allocReqs) != 1 {
+		t.Fatalf("dedicated DEVICE_LOST must not retry: res=%d reclaimed=%d allocCalls=%d err=%v", res, reclaimed, len(be.allocReqs), err)
+	}
+
+	// free(nil), double-free idempotency, and close()-then-free(dedicated) must never double-free backend memory.
+	a.free(nil)
+	danglingDed, _, err := a.alloc(memRequirements{size: 900, memoryTypeBits: 1}, memPolicyDeviceLocal, memKindBuffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	be.freed = nil
+	a.free(danglingDed)
+	a.free(danglingDed)
+	if len(be.freed) != 1 {
+		t.Fatalf("double free called freeMemory %d times, want 1", len(be.freed))
+	}
+
+	legacyDed, _, err := a.alloc(memRequirements{size: 900, memoryTypeBits: 1}, memPolicyDeviceLocal, memKindBuffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	be.freed = nil
 	a.close()
+	freedOnClose := len(be.freed)
+	a.free(legacyDed)
+	if len(be.freed) != freedOnClose {
+		t.Fatalf("free after close triggered duplicate freeMemory: before=%d after=%d", freedOnClose, len(be.freed))
+	}
 	if a.allocCount != 0 {
 		t.Fatalf("close leaked allocations: allocCount=%d", a.allocCount)
 	}
@@ -442,5 +587,10 @@ func TestMapMemoryFailureRollsBackAllocCount(t *testing.T) {
 	be.mapShort = true
 	if _, res, err := a.alloc(memRequirements{size: 128, memoryTypeBits: 1, requiresDedicated: true}, memPolicyHostUpload, memKindBuffer); err == nil || res != vkErrorMemoryMapFailed || a.allocCount != 0 || len(be.unmapped) != 1 || len(be.freed) != 2 {
 		t.Fatalf("dedicated short-map rollback: res=%d allocCount=%d unmapped=%v freed=%v err=%v", res, a.allocCount, be.unmapped, be.freed, err)
+	}
+
+	// Size exceeding math.MaxInt must be rejected before calling backend mapMemory.
+	if _, res, err := a.mapAllocation(1, uint64(math.MaxInt)+1); err == nil || res != vkErrorMemoryMapFailed {
+		t.Fatalf("oversized mapAllocation = (%d, %v), want vkErrorMemoryMapFailed", res, err)
 	}
 }

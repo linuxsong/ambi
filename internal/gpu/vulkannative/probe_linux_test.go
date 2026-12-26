@@ -338,36 +338,43 @@ type fakeDebugMsg struct {
 type fakeVulkanState struct {
 	events []string
 
-	instanceVersion  uint32
-	layers           []string
-	layerCalls       int
-	layerIncomplete  int
-	instanceExts     []string
-	instExtCalls     int
-	instExtIncomp    int
-	failInstExtEnum  int32
-	maxAllocSize     uint64
-	memTypeFlags     uint32
-	heapSize         uint64
-	nonCoherentAtom  uint64
-	nextMem          uint64
-	nextBuf          uint64
-	nextImg          uint64
-	failAllocMem     int32
-	failMapMem       int32
-	failCreateBuffer int32
-	failBindBuffer   int32
-	failCreateImage  int32
-	failBindImage    int32
-	failFlush        int32
-	failInvalidate   int32
-	dedicatedReq     bool
-	mappedBufs       map[uint64][]byte
+	instanceVersion     uint32
+	layers              []string
+	layerCalls          int
+	layerIncomplete     int
+	instanceExts        []string
+	instExtCalls        int
+	instExtIncomp       int
+	failInstExtEnum     int32
+	maxAllocSize        uint64
+	memTypeFlags        uint32
+	heapSize            uint64
+	nonCoherentAtom     uint64
+	nextMem             uint64
+	nextBuf             uint64
+	nextImg             uint64
+	failAllocMem        int32
+	failMapMem          int32
+	failCreateBuffer    int32
+	failBindBuffer      int32
+	failCreateImage     int32
+	failBindImage       int32
+	failFlush           int32
+	failInvalidate      int32
+	dedicatedReq        bool
+	driverIDZero        bool
+	bufReqSize          uint64
+	lastAllocHasDed     bool
+	lastDedBuffer       uint64
+	lastDedImage        uint64
+	props2Calls         map[uintptr]int
+	feats2Calls         map[uintptr]int
+	mappedAddrs         map[uint64]uintptr
 	waitIdleCalls       int
 	recordWaitIdleEvent bool
 	createDevCalls      int
-	failCreateDevN   int
-	createDevErr     int32
+	failCreateDevN      int
+	createDevErr        int32
 
 	failCreateInstance       int32
 	failLoadInstance         error
@@ -415,7 +422,9 @@ func newDefaultFakeVulkan() *fakeVulkanState {
 		nextMem:         1,
 		nextBuf:         1,
 		nextImg:         1,
-		mappedBufs:      make(map[uint64][]byte),
+		props2Calls:     make(map[uintptr]int),
+		feats2Calls:     make(map[uintptr]int),
+		mappedAddrs:     make(map[uint64]uintptr),
 		drmModifiers: []vkDrmFormatModifierPropertiesEXT{
 			{drmFormatModifier: 0, drmFormatModifierPlaneCount: 1, drmFormatModifierTilingFeatures: vkFormatFeatureSampledImageBit},
 			{drmFormatModifier: 1, drmFormatModifierPlaneCount: 2, drmFormatModifierTilingFeatures: 0x00000004},
@@ -582,15 +591,24 @@ func (f *fakeVulkanState) getPhysicalDeviceProperties(phys, propsAddr uintptr) {
 }
 
 func (f *fakeVulkanState) getPhysicalDeviceProperties2(phys, props2Addr uintptr) {
+	if f.props2Calls == nil {
+		f.props2Calls = make(map[uintptr]int)
+	}
+	f.props2Calls[phys]++
 	d := f.findPhys(phys)
 	p2 := (*vkPhysicalDeviceProperties2)(addrToUnsafePtr(props2Addr))
 	p2.properties.apiVersion = d.apiVersion
+	p2.properties.deviceType = vkPhysicalDeviceTypeCPU
 	copy(p2.properties.deviceName[:], d.name)
 	p2.properties.limits.maxMemoryAllocationCount = 4096
 	p2.properties.limits.nonCoherentAtomSize = f.nonCoherentAtom
 	if p2.pNext != 0 {
 		drv := (*vkPhysicalDeviceDriverProperties)(addrToUnsafePtr(p2.pNext))
-		drv.driverID = 13
+		if f.driverIDZero {
+			drv.driverID = 0
+		} else {
+			drv.driverID = vkDriverIDMesaLLVMpipe
+		}
 		copy(drv.driverName[:], "llvmpipe")
 		if drv.pNext != 0 {
 			idp := (*vkPhysicalDeviceIDProperties)(addrToUnsafePtr(drv.pNext))
@@ -604,6 +622,10 @@ func (f *fakeVulkanState) getPhysicalDeviceProperties2(phys, props2Addr uintptr)
 }
 
 func (f *fakeVulkanState) getPhysicalDeviceFeatures2(phys, feats2Addr uintptr) {
+	if f.feats2Calls == nil {
+		f.feats2Calls = make(map[uintptr]int)
+	}
+	f.feats2Calls[phys]++
 	d := f.findPhys(phys)
 	f2 := (*vkPhysicalDeviceFeatures2)(addrToUnsafePtr(feats2Addr))
 	if f2.pNext != 0 {
@@ -744,8 +766,20 @@ func (f *fakeVulkanState) endCommandBuffer(_ uintptr) int32 {
 func (f *fakeVulkanState) cmdPipelineBarrier(_ uintptr, _, _, _, _ uint32, _ uintptr, _ uint32, _ uintptr, _ uint32, _ uintptr) {
 }
 
-func (f *fakeVulkanState) allocateMemory(_, _, outMemAddr uintptr) int32 {
+func (f *fakeVulkanState) allocateMemory(_, infoAddr, outMemAddr uintptr) int32 {
 	f.events = append(f.events, "allocateMemory")
+	f.lastAllocHasDed = false
+	f.lastDedBuffer = 0
+	f.lastDedImage = 0
+	if infoAddr != 0 {
+		info := (*vkMemoryAllocateInfo)(addrToUnsafePtr(infoAddr))
+		if info.pNext != 0 {
+			ded := (*vkMemoryDedicatedAllocateInfo)(addrToUnsafePtr(info.pNext))
+			f.lastAllocHasDed = true
+			f.lastDedBuffer = ded.buffer
+			f.lastDedImage = ded.image
+		}
+	}
 	if f.failAllocMem != 0 {
 		return f.failAllocMem
 	}
@@ -766,17 +800,45 @@ func (f *fakeVulkanState) mapMemory(_ uintptr, mem, _, size uint64, _ uint32, ou
 	if f.failMapMem != 0 {
 		return f.failMapMem
 	}
-	if f.mappedBufs == nil {
-		f.mappedBufs = make(map[uint64][]byte)
+	if size == 0 {
+		return vkErrorMemoryMapFailed
 	}
-	buf := make([]byte, size)
-	f.mappedBufs[mem] = buf
-	*(*uintptr)(addrToUnsafePtr(outDataAddr)) = uintptr(unsafe.Pointer(&buf[0]))
+	syms, err := defaultLibcAlloc()
+	if err != nil {
+		return vkErrorOutOfHostMemory
+	}
+	addr := syms.ops().calloc(1, uintptr(size))
+	if addr == 0 {
+		return vkErrorOutOfHostMemory
+	}
+	if f.mappedAddrs == nil {
+		f.mappedAddrs = make(map[uint64]uintptr)
+	}
+	f.mappedAddrs[mem] = addr
+	*(*uintptr)(addrToUnsafePtr(outDataAddr)) = addr
 	return vkSuccess
 }
 
 func (f *fakeVulkanState) unmapMemory(_ uintptr, mem uint64) {
-	delete(f.mappedBufs, mem)
+	addr, ok := f.mappedAddrs[mem]
+	if !ok {
+		return
+	}
+	delete(f.mappedAddrs, mem)
+	if syms, err := defaultLibcAlloc(); err == nil {
+		syms.ops().free(addr)
+	}
+}
+
+func (f *fakeVulkanState) freeAllMapped() {
+	syms, err := defaultLibcAlloc()
+	if err != nil {
+		return
+	}
+	for mem, addr := range f.mappedAddrs {
+		delete(f.mappedAddrs, mem)
+		syms.ops().free(addr)
+	}
 }
 
 func (f *fakeVulkanState) flushMappedMemoryRanges(_ uintptr, _ uint32, _ uintptr) int32 {
@@ -807,7 +869,11 @@ func (f *fakeVulkanState) destroyBuffer(_ uintptr, _ uint64) {
 
 func (f *fakeVulkanState) getBufferMemoryRequirements2(_, _, reqAddr uintptr) {
 	req2 := (*vkMemoryRequirements2)(addrToUnsafePtr(reqAddr))
-	req2.memoryRequirements = vkMemoryRequirements{size: 256, alignment: 64, memoryTypeBits: 1}
+	size := f.bufReqSize
+	if size == 0 {
+		size = 256
+	}
+	req2.memoryRequirements = vkMemoryRequirements{size: size, alignment: 64, memoryTypeBits: 1}
 	if f.dedicatedReq && req2.pNext != 0 {
 		ded := (*vkMemoryDedicatedRequirements)(addrToUnsafePtr(req2.pNext))
 		ded.requiresDedicatedAllocation = vkTrue
@@ -873,6 +939,10 @@ func TestProbeRuntimeWithFakeAPI(t *testing.T) {
 		if snap.deviceName != "valid-1.2" || !snap.timelineSemaphore || !snap.hasDrmFormatModifier {
 			t.Fatalf("unexpected snapshot: %+v", snap)
 		}
+		if fake.props2Calls[0x11] != 0 || fake.feats2Calls[0x11] != 0 {
+			t.Fatalf("Vulkan 1.1 device must not be queried with 2-family procs: props2=%d feats2=%d",
+				fake.props2Calls[0x11], fake.feats2Calls[0x11])
+		}
 		wantMsgType := vkDebugUtilsMessageTypeValidationBitEXT | vkDebugUtilsMessageTypePerformanceBitEXT
 		if len(fake.observedMessageTypes) != 2 || fake.observedMessageTypes[0] != wantMsgType || fake.observedMessageTypes[1] != wantMsgType {
 			t.Fatalf("observedMessageTypes = %v, want [%#x %#x]", fake.observedMessageTypes, wantMsgType, wantMsgType)
@@ -898,6 +968,18 @@ func TestProbeRuntimeWithFakeAPI(t *testing.T) {
 		}
 		if activeDebugCollectorCount() != before {
 			t.Fatalf("leaked debug collector: before=%d after=%d", before, activeDebugCollectorCount())
+		}
+	})
+
+	t.Run("driver_id_zero_uses_name_fallback", func(t *testing.T) {
+		fake := newDefaultFakeVulkan()
+		fake.driverIDZero = true
+		snap, err := probeRuntimeWith(fake, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.adapterInfo.Type != webgpu.AdapterTypeSoftware || !snap.adapterInfo.Software || snap.adapterInfo.Virtual {
+			t.Fatalf("driverID=0 llvmpipe classified as %+v, want software", snap.adapterInfo)
 		}
 	})
 

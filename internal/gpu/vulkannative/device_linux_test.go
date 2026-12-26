@@ -237,6 +237,15 @@ func TestDeviceLifecycleFakeAPIAndFaults(t *testing.T) {
 		}
 	})
 
+	t.Run("enum_physical_devices_wraps_err_no_adapter", func(t *testing.T) {
+		fake := newDefaultFakeVulkan()
+		fake.failEnumPhys = vkErrorOutOfHostMemory
+		_, rep, err := openFake(fake, OpenOptions{}, false)
+		if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageAdapter || rep.ErrorStage != webgpu.StageAdapter || !errors.Is(err, webgpu.ErrNoAdapter) {
+			t.Fatalf("enum fail = (stage=%v ok=%v rep=%v err=%v), want StageAdapter+ErrNoAdapter", st, ok, rep.ErrorStage, err)
+		}
+	})
+
 	t.Run("candidate_create_device_fallback_and_all_fail_stage_device", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
 		fake.physDevices = append(fake.physDevices, fakePhysDevice{
@@ -330,7 +339,7 @@ func TestDeviceLifecycleFakeAPIAndFaults(t *testing.T) {
 		// Test flush/invalidate error latching into deviceFaulted.
 		fake.nonCoherentAtom = 64
 		dev.memAlloc.nonCoherentAtomSize = 64
-		blk := &memBlock{mem: 99, size: 64, allocSize: 64, allocationSize: 64, coherent: false}
+		blk := &memBlock{mem: 99, size: 64, allocSize: 64, allocationSize: 64, coherent: false, mapped: make([]byte, 64)}
 		fake.failFlush = vkErrorOutOfDeviceMemory
 		if err := dev.flushMemoryRange(blk, 0, 64); err == nil || dev.Fault() == nil || dev.DeviceLost() {
 			t.Fatalf("expected flush fault without lost: err=%v fault=%v lost=%v", err, dev.Fault(), dev.DeviceLost())
@@ -338,6 +347,52 @@ func TestDeviceLifecycleFakeAPIAndFaults(t *testing.T) {
 		fake.failInvalidate = vkErrorDeviceLost
 		if err := dev.invalidateMemoryRange(blk, 0, 64); err == nil || !dev.DeviceLost() {
 			t.Fatalf("expected invalidate DEVICE_LOST latch: err=%v lost=%v", err, dev.DeviceLost())
+		}
+	})
+
+	t.Run("fake_host_upload_mapping_and_self_selected_dedicated_info", func(t *testing.T) {
+		fake := newDefaultFakeVulkan()
+		t.Cleanup(fake.freeAllMapped)
+		dev, _, err := openFake(fake, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.Close()
+
+		// HostUpload mapping backed by safe C heap memory + write/read check.
+		upload, err := dev.createBufferWithMemory(256, vkBufferUsageUniformBufferBit, memPolicyHostUpload)
+		if err != nil || len(upload.block.mapped) != 256 {
+			t.Fatalf("HostUpload mapping failed: buf=%+v err=%v", upload, err)
+		}
+		upload.block.mapped[0] = 0x3c
+		if upload.block.mapped[0] != 0x3c {
+			t.Fatalf("unexpected mapped byte: %#x", upload.block.mapped[0])
+		}
+		dev.destroyBuffer(upload)
+
+		// mapMemory failure rolls back allocCount and destroys buffer handle.
+		fake.failMapMem = vkErrorMemoryMapFailed
+		dev.memAlloc.close()
+		if _, err := dev.createBufferWithMemory(256, vkBufferUsageUniformBufferBit, memPolicyHostUpload); err == nil || dev.memAlloc.allocCount != 0 {
+			t.Fatalf("map failure rollback mismatch: err=%v allocCount=%d", err, dev.memAlloc.allocCount)
+		}
+		fake.failMapMem = vkSuccess
+
+		// Large buffer (> slabSize/2 for 8 MiB HostUpload slab) with prefers/requires=false
+		// must still chain VkMemoryDedicatedAllocateInfo with the created buffer handle.
+		fake.bufReqSize = 5 << 20
+		fake.dedicatedReq = false
+		dedBuf, err := dev.createBufferWithMemory(5<<20, vkBufferUsageTransferDstBit, memPolicyHostUpload)
+		if err != nil {
+			t.Fatalf("self-selected dedicated buffer failed: %v", err)
+		}
+		if !fake.lastAllocHasDed || fake.lastDedBuffer != dedBuf.handle || fake.lastDedImage != 0 {
+			t.Fatalf("expected dedicated info for buffer %d, got has=%v buf=%d img=%d",
+				dedBuf.handle, fake.lastAllocHasDed, fake.lastDedBuffer, fake.lastDedImage)
+		}
+		dev.destroyBuffer(dedBuf)
+		if len(fake.mappedAddrs) != 0 {
+			t.Fatalf("leaked fake mapped allocations: %d", len(fake.mappedAddrs))
 		}
 	})
 
@@ -363,9 +418,13 @@ func TestDeviceLifecycleFakeAPIAndFaults(t *testing.T) {
 			t.Fatalf("lost Close mismatch: lost=%v fault=%v allocCount=%d collectors=%d/%d",
 				dev.DeviceLost(), dev.Fault(), dev.memAlloc.allocCount, activeDebugCollectorCount(), before)
 		}
-		wantPrefix := []string{"deviceWaitIdle", "destroyBuffer", "destroyImage"}
-		if len(fake.events) < 3 || !slices.Equal(fake.events[:3], wantPrefix) {
-			t.Fatalf("Close teardown order mismatch: %v", fake.events)
+		wantOrder := []string{
+			"deviceWaitIdle", "destroyBuffer", "destroyImage",
+			"freeMemory", "freeMemory",
+			"destroyDevice", "destroyDebugMessenger", "destroyInstance",
+		}
+		if !slices.Equal(fake.events, wantOrder) {
+			t.Fatalf("Close teardown order mismatch: got=%v want=%v", fake.events, wantOrder)
 		}
 
 		// Case 2: vkDeviceWaitIdle returns non-DEVICE_LOST OOM -> latches deviceFaulted, NOT deviceLost, and still cleans up.

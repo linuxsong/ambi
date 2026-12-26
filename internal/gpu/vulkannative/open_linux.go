@@ -129,7 +129,7 @@ func openWithOptionsWith(
 	}
 	devices, candidates, err := enumerateDeviceCandidates(instAPI, instance, probeScratch)
 	if err != nil {
-		return finishErr(webgpu.StageAdapter, err)
+		return finishErr(webgpu.StageAdapter, fmt.Errorf("%w: %w", webgpu.ErrNoAdapter, err))
 	}
 	if len(candidates) == 0 {
 		return finishErr(webgpu.StageAdapter, fmt.Errorf("%w: no Vulkan physical devices found", webgpu.ErrNoAdapter))

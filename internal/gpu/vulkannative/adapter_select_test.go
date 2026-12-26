@@ -231,20 +231,27 @@ func TestPlanVulkanCandidatesPriorityBudgetAndFiltering(t *testing.T) {
 			makeCand("d1", webgpu.AdapterTypeDiscrete, 1, 2, true),
 			makeCand("d2", webgpu.AdapterTypeDiscrete, 1, 3, true),
 			makeCand("d3", webgpu.AdapterTypeDiscrete, 1, 4, true),
-			makeCand("sw", webgpu.AdapterTypeSoftware, 1, 5, true),
+			makeCand("d4", webgpu.AdapterTypeDiscrete, 1, 5, true),
+			makeCand("sw", webgpu.AdapterTypeSoftware, 1, 6, true),
 		}
-		planned, _ := planVulkanCandidates(cands, parseAdapterFilter("auto"), OpenOptions{ExcludeSoftware: true})
+		planned, diags := planVulkanCandidates(cands, parseAdapterFilter("auto"), OpenOptions{ExcludeSoftware: true})
 		if !slices.Equal(planned, []int{0, 1, 2, 3}) {
 			t.Fatalf("planned = %v, want [0 1 2 3]", planned)
+		}
+		if diags[4].Status != "skipped" || !strings.Contains(diags[4].Reason, "attempt budget") {
+			t.Fatalf("expected 5th discrete candidate skipped by budget, got %+v", diags[4])
+		}
+		if diags[5].Status != "skipped" {
+			t.Fatalf("expected software candidate skipped by ExcludeSoftware, got %+v", diags[5])
 		}
 		if summary := FormatCandidateSummary(nil); summary != "no adapters enumerated" {
 			t.Fatalf("FormatCandidateSummary(nil) = %q", summary)
 		}
-		diags := []CandidateDiagnostic{
+		summaryDiags := []CandidateDiagnostic{
 			{Info: webgpu.AdapterInfo{Name: "", Backend: webgpu.BackendVulkan, Software: true}, Status: "skipped"},
 			{Info: webgpu.AdapterInfo{Name: "virt", Virtual: true}, Reason: "bad"},
 		}
-		gotSummary := FormatCandidateSummary(diags)
+		gotSummary := FormatCandidateSummary(summaryDiags)
 		if !strings.Contains(gotSummary, "unknown adapter (Vulkan, software): skipped") ||
 			!strings.Contains(gotSummary, "virt (virtual): bad") {
 			t.Fatalf("unexpected summary: %q", gotSummary)

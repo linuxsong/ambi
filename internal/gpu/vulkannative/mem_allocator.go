@@ -335,12 +335,10 @@ func (a *memAllocator) alloc(req memRequirements, policy memBucketPolicy, resKin
 	forceDedicated := req.requiresDedicated || req.prefersDedicated
 	if forceDedicated || !slabOK || allocSize > slabSize/2 {
 		dedReq := memAllocRequest{
-			size:         req.size,
-			memTypeIndex: memType,
-		}
-		if forceDedicated {
-			dedReq.dedicatedBuffer = req.dedicatedBuffer
-			dedReq.dedicatedImage = req.dedicatedImage
+			size:            req.size,
+			memTypeIndex:    memType,
+			dedicatedBuffer: req.dedicatedBuffer,
+			dedicatedImage:  req.dedicatedImage,
 		}
 		return a.allocDedicatedWithRetry(dedReq, coherent, needMap)
 	}
@@ -526,8 +524,11 @@ func (a *memAllocator) free(b *memBlock) {
 	if b.dedicated != nil {
 		rec := b.dedicated
 		b.dedicated = nil
-		delete(a.dedicated, rec.mem)
-		a.releaseMemRecord(rec.mem, &rec.mapped)
+		if _, exists := a.dedicated[rec.mem]; exists {
+			delete(a.dedicated, rec.mem)
+			a.releaseMemRecord(rec.mem, &rec.mapped)
+			rec.mem = 0
+		}
 		return
 	}
 	s := b.slab
@@ -555,8 +556,11 @@ func (a *memAllocator) free(b *memBlock) {
 		if cand != s {
 			continue
 		}
-		a.buckets[s.key] = append(slabs[:i], slabs[i+1:]...)
+		copy(slabs[i:], slabs[i+1:])
+		slabs[len(slabs)-1] = nil
+		a.buckets[s.key] = slabs[:len(slabs)-1]
 		a.releaseMemRecord(s.mem, &s.mapped)
+		s.mem = 0
 		return
 	}
 }
@@ -584,12 +588,14 @@ func (a *memAllocator) close() {
 	for key, slabs := range a.buckets {
 		for _, s := range slabs {
 			a.releaseMemRecord(s.mem, &s.mapped)
+			s.mem = 0
 		}
 		delete(a.buckets, key)
 	}
 	for mem, rec := range a.dedicated {
 		delete(a.dedicated, mem)
 		a.releaseMemRecord(rec.mem, &rec.mapped)
+		rec.mem = 0
 	}
 }
 
@@ -610,7 +616,7 @@ func (a *memAllocator) invalidateRange(b *memBlock, relOffset, size uint64) int3
 }
 
 func (a *memAllocator) computeNonCoherentRange(b *memBlock, relOffset, size uint64) (alignedOff, alignedSize uint64, ok bool) {
-	if b == nil || b.freed || b.coherent || size == 0 || b.mem == 0 {
+	if b == nil || b.freed || b.coherent || size == 0 || b.mem == 0 || len(b.mapped) == 0 {
 		return 0, 0, false
 	}
 	limitEnd, ok := addChecked(b.offset, b.allocSize)

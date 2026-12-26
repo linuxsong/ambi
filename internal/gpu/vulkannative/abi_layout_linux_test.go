@@ -209,8 +209,14 @@ func TestVulkanABILayoutAgainstHeader(t *testing.T) {
 	if layoutCount != len(goLayouts) {
 		t.Fatalf("layout count = %d, want %d", layoutCount, len(goLayouts))
 	}
+	seenLayouts := make(map[string]bool, layoutCount)
 	for _, entry := range layouts {
 		name := readCStringBounded(entry.name, 128)
+		if seenLayouts[name] {
+			t.Errorf("duplicate C layout entry for %s", name)
+			continue
+		}
+		seenLayouts[name] = true
 		want, ok := goLayouts[name]
 		if !ok {
 			t.Errorf("missing Go layout expectation for %s", name)
@@ -220,14 +226,23 @@ func TestVulkanABILayoutAgainstHeader(t *testing.T) {
 			t.Errorf("%s: C(size=%d, align=%d) != Go(size=%d, align=%d)", name, entry.size, entry.align, want.size, want.align)
 		}
 	}
+	if len(seenLayouts) != len(goLayouts) {
+		t.Errorf("covered Go layouts = %d, want %d", len(seenLayouts), len(goLayouts))
+	}
 
 	offsetCount := int(callUptr("abi_offset_count"))
 	offsets := unsafe.Slice((*cFieldOffset)(addrToUnsafePtr(callUptr("abi_offset_entries"))), offsetCount)
 	if offsetCount != len(goOffsets) {
 		t.Fatalf("offset count = %d, want %d", offsetCount, len(goOffsets))
 	}
+	seenOffsets := make(map[string]bool, offsetCount)
 	for _, entry := range offsets {
 		key := readCStringBounded(entry.structName, 128) + "." + readCStringBounded(entry.fieldName, 128)
+		if seenOffsets[key] {
+			t.Errorf("duplicate C offset entry for %s", key)
+			continue
+		}
+		seenOffsets[key] = true
 		want, ok := goOffsets[key]
 		if !ok {
 			t.Errorf("missing Go offset expectation for %s", key)
@@ -237,14 +252,23 @@ func TestVulkanABILayoutAgainstHeader(t *testing.T) {
 			t.Errorf("%s: C offset=%d != Go offset=%d", key, entry.offset, want)
 		}
 	}
+	if len(seenOffsets) != len(goOffsets) {
+		t.Errorf("covered Go offsets = %d, want %d", len(seenOffsets), len(goOffsets))
+	}
 
 	constCount := int(callUptr("abi_constant_count"))
 	consts := unsafe.Slice((*cConstant)(addrToUnsafePtr(callUptr("abi_constant_entries"))), constCount)
 	if constCount != len(goConsts) {
 		t.Fatalf("constant count = %d, want %d", constCount, len(goConsts))
 	}
+	seenConsts := make(map[string]bool, constCount)
 	for _, entry := range consts {
 		name := readCStringBounded(entry.name, 128)
+		if seenConsts[name] {
+			t.Errorf("duplicate C constant entry for %s", name)
+			continue
+		}
+		seenConsts[name] = true
 		want, ok := goConsts[name]
 		if !ok {
 			t.Errorf("missing Go constant expectation for %s", name)
@@ -253,6 +277,9 @@ func TestVulkanABILayoutAgainstHeader(t *testing.T) {
 		if entry.value != want {
 			t.Errorf("%s: C value=%d != Go value=%d", name, entry.value, want)
 		}
+	}
+	if len(seenConsts) != len(goConsts) {
+		t.Errorf("covered Go constants = %d, want %d", len(seenConsts), len(goConsts))
 	}
 }
 
@@ -321,25 +348,25 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		pp2   vkPhysicalDeviceProperties2
 		cv    vkConformanceVersion
 		dp    vkPhysicalDeviceDriverProperties
-		idp    vkPhysicalDeviceIDProperties
-		m3p    vkPhysicalDeviceMaintenance3Properties
-		f2     vkPhysicalDeviceFeatures2
-		vk12f  vkPhysicalDeviceVulkan12Features
-		ycbcr  vkPhysicalDeviceSamplerYcbcrConversionFeatures
-		qfp    vkQueueFamilyProperties
-		mt     vkMemoryType
-		mh     vkMemoryHeap
-		mp     vkPhysicalDeviceMemoryProperties
-		mai    vkMemoryAllocateInfo
-		mdai   vkMemoryDedicatedAllocateInfo
-		mr     vkMemoryRequirements
-		mr2    vkMemoryRequirements2
-		mdr    vkMemoryDedicatedRequirements
-		bmri2  vkBufferMemoryRequirementsInfo2
-		imri2  vkImageMemoryRequirementsInfo2
-		mmr    vkMappedMemoryRange
-		bci    vkBufferCreateInfo
-		ici2   vkImageCreateInfo
+		idp   vkPhysicalDeviceIDProperties
+		m3p   vkPhysicalDeviceMaintenance3Properties
+		f2    vkPhysicalDeviceFeatures2
+		vk12f vkPhysicalDeviceVulkan12Features
+		ycbcr vkPhysicalDeviceSamplerYcbcrConversionFeatures
+		qfp   vkQueueFamilyProperties
+		mt    vkMemoryType
+		mh    vkMemoryHeap
+		mp    vkPhysicalDeviceMemoryProperties
+		mai   vkMemoryAllocateInfo
+		mdai  vkMemoryDedicatedAllocateInfo
+		mr    vkMemoryRequirements
+		mr2   vkMemoryRequirements2
+		mdr   vkMemoryDedicatedRequirements
+		bmri2 vkBufferMemoryRequirementsInfo2
+		imri2 vkImageMemoryRequirementsInfo2
+		mmr   vkMappedMemoryRange
+		bci   vkBufferCreateInfo
+		ici2  vkImageCreateInfo
 		fp    vkFormatProperties
 		fp2   vkFormatProperties2
 		dmp   vkDrmFormatModifierPropertiesEXT

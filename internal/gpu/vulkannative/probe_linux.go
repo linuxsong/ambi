@@ -4,6 +4,7 @@ package vulkannative
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -13,7 +14,10 @@ import (
 
 const maxIncompleteRetries = 8
 
-var errValidationLayerUnavailable = errors.New("vulkannative: VK_LAYER_KHRONOS_validation is not installed")
+var (
+	errValidationLayerUnavailable = errors.New("vulkannative: VK_LAYER_KHRONOS_validation is not installed")
+	errDebugUtilsExtUnavailable   = errors.New("vulkannative: VK_EXT_debug_utils is not available")
+)
 
 type formatProbeResult struct {
 	format              uint32
@@ -30,6 +34,10 @@ type formatProbeResult struct {
 type probeSnapshot struct {
 	instanceVersion          uint32
 	deviceName               string
+	vendorID                 uint32
+	deviceID                 uint32
+	deviceType               uint32
+	maxImageDimension2D      uint32
 	apiVersion               uint32
 	driverID                 uint32
 	driverName               string
@@ -41,7 +49,10 @@ type probeSnapshot struct {
 	memoryTypeCount          uint32
 	memoryHeapCount          uint32
 	maxMemoryAllocationCount uint32
+	maxMemoryAllocationSize  uint64
 	nonCoherentAtomSize      uint64
+	memProps                 memProperties
+	adapterInfo              webgpu.AdapterInfo
 	hasExternalMemoryFd      bool
 	hasExternalMemoryDmaBuf  bool
 	hasDrmFormatModifier     bool
@@ -50,6 +61,36 @@ type probeSnapshot struct {
 	channelBFormats          []formatProbeResult
 	validationErrors         int
 	validationWarnings       int
+}
+
+func (s *probeSnapshot) channelBFeatures() *ChannelBFeatures {
+	formats := make([]FormatFeatureDiagnostic, len(s.channelBFormats))
+	for i, f := range s.channelBFormats {
+		formats[i] = FormatFeatureDiagnostic{
+			Format:              f.format,
+			LinearFeatures:      f.linearFeatures,
+			OptimalFeatures:     f.optimalFeatures,
+			BufferFeatures:      f.bufferFeatures,
+			ImageSupported:      f.imageSupported,
+			DRMModifierLinked:   f.drmModifierLinked,
+			DRMModifierCount:    f.drmModifierCount,
+			DRMModifierFeatures: f.drmModifierFeatures,
+			DRMModifierSampled:  f.drmModifierSampled,
+		}
+	}
+	return &ChannelBFeatures{
+		SamplerYCbCrConversion:  s.samplerYcbcrConversion,
+		HasExternalMemoryFD:     s.hasExternalMemoryFd,
+		HasExternalMemoryDMABuf: s.hasExternalMemoryDmaBuf,
+		HasDRMFormatModifier:    s.hasDrmFormatModifier,
+		HasExternalSemaphoreFD:  s.hasExternalSemaphoreFd,
+		HasQueueFamilyForeign:   s.hasQueueFamilyForeign,
+		Formats:                 formats,
+	}
+}
+
+func (s *probeSnapshot) deviceUUIDString() string {
+	return hex.EncodeToString(s.deviceUUID[:])
 }
 
 func probeRuntime(enableValidation bool) (*probeSnapshot, error) {
@@ -79,7 +120,7 @@ func probeRuntimeCore(api vkProbeAPI, s *vkABIScratch, enableValidation, injectB
 	var collector *debugCollector
 	var collectorToken uintptr
 	if enableValidation {
-		if err := ensureValidationLayer(api, s); err != nil {
+		if err := ensureValidationSupport(api, s); err != nil {
 			return nil, err
 		}
 		collector = &debugCollector{}
@@ -106,7 +147,7 @@ func probeRuntimeCore(api vkProbeAPI, s *vkABIScratch, enableValidation, injectB
 		}()
 	}
 
-	instance, instAPI, messenger, err := createProbeInstance(api, s, enableValidation, collectorToken)
+	instance, instAPI, messenger, err := createVulkanInstance(api, s, "ambi-vk-probe", enableValidation, collectorToken)
 	if instAPI != nil && instance != 0 {
 		defer instAPI.destroyInstance(instance)
 	}
@@ -123,7 +164,7 @@ func probeRuntimeCore(api vkProbeAPI, s *vkABIScratch, enableValidation, injectB
 	}
 	selected.snap.instanceVersion = instVersion
 
-	device, devAPI, err := createProbeDevice(instAPI, selected.phys, selected.snap.graphicsQueueFamily, s)
+	device, devAPI, err := createVulkanDevice(instAPI, selected.phys, selected.snap.graphicsQueueFamily, s)
 	if devAPI != nil && device != 0 {
 		defer devAPI.destroyDevice(device)
 	}
@@ -186,6 +227,13 @@ func enumerateWithRetry[T any](s *vkABIScratch, opName string, query func(countA
 	return nil, fmt.Errorf("vulkannative: %s exceeded %d VK_INCOMPLETE retries", opName, maxIncompleteRetries)
 }
 
+func ensureValidationSupport(api vkProbeAPI, s *vkABIScratch) error {
+	if err := ensureValidationLayer(api, s); err != nil {
+		return err
+	}
+	return ensureInstanceExtension(api, s, vkExtDebugUtilsName)
+}
+
 func ensureValidationLayer(api vkProbeAPI, s *vkABIScratch) error {
 	layers, err := enumerateWithRetry[vkLayerProperties](s, "vkEnumerateInstanceLayerProperties", api.enumerateInstanceLayerProperties)
 	if err != nil {
@@ -199,8 +247,23 @@ func ensureValidationLayer(api vkProbeAPI, s *vkABIScratch) error {
 	return errValidationLayerUnavailable
 }
 
-func createProbeInstance(api vkProbeAPI, s *vkABIScratch, enableValidation bool, collectorToken uintptr) (uintptr, vkInstanceAPI, uint64, error) {
-	appNameAddr, err := s.writeCString("ambi-vk-probe")
+func ensureInstanceExtension(api vkProbeAPI, s *vkABIScratch, extName string) error {
+	exts, err := enumerateWithRetry[vkExtensionProperties](s, "vkEnumerateInstanceExtensionProperties", func(countAddr, itemsAddr uintptr) int32 {
+		return api.enumerateInstanceExtensionProperties(0, countAddr, itemsAddr)
+	})
+	if err != nil {
+		return err
+	}
+	for i := range exts {
+		if vkCString(exts[i].extensionName[:]) == extName {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: %s", errDebugUtilsExtUnavailable, extName)
+}
+
+func createVulkanInstance(api vkProbeAPI, s *vkABIScratch, appName string, enableValidation bool, collectorToken uintptr) (uintptr, vkInstanceAPI, uint64, error) {
+	appNameAddr, err := s.writeCString(appName)
 	if err != nil {
 		return 0, nil, 0, err
 	}
@@ -226,7 +289,6 @@ func createProbeInstance(api vkProbeAPI, s *vkABIScratch, enableValidation bool,
 
 	var debugInfoAddr uintptr
 	if enableValidation {
-		var err error
 		debugInfoAddr, err = attachValidationCreateInfo(info, s, collectorToken)
 		if err != nil {
 			return 0, nil, 0, err
@@ -308,132 +370,233 @@ type selectedDevice struct {
 	snap probeSnapshot
 }
 
-func selectCompatibleDevice(instAPI vkInstanceAPI, instance uintptr, s *vkABIScratch) (selectedDevice, error) {
+func enumerateDeviceCandidates(instAPI vkInstanceAPI, instance uintptr, s *vkABIScratch) ([]selectedDevice, []vulkanAdapterCandidate, error) {
 	handles, err := enumerateWithRetry[uintptr](s, "vkEnumeratePhysicalDevices", func(countAddr, itemsAddr uintptr) int32 {
 		return instAPI.enumeratePhysicalDevices(instance, countAddr, itemsAddr)
 	})
 	if err != nil {
-		return selectedDevice{}, err
+		return nil, nil, err
 	}
 	if len(handles) == 0 {
+		return nil, nil, nil
+	}
+	devices := make([]selectedDevice, len(handles))
+	candidates := make([]vulkanAdapterCandidate, len(handles))
+	for i, phys := range handles {
+		dev, cand, err := inspectPhysicalDevice(instAPI, phys, s)
+		if err != nil {
+			return nil, nil, err
+		}
+		devices[i] = dev
+		candidates[i] = cand
+	}
+	return devices, candidates, nil
+}
+
+func selectCompatibleDevice(instAPI vkInstanceAPI, instance uintptr, s *vkABIScratch) (selectedDevice, error) {
+	devices, candidates, err := enumerateDeviceCandidates(instAPI, instance, s)
+	if err != nil {
+		return selectedDevice{}, err
+	}
+	if len(candidates) == 0 {
 		return selectedDevice{}, webgpu.WrapStage(webgpu.StageAdapter, fmt.Errorf("%w: no Vulkan physical devices found", webgpu.ErrNoAdapter))
 	}
-
-	for _, phys := range handles {
-		cand, ok, err := inspectPhysicalDevice(instAPI, phys, s)
-		if err != nil {
-			return selectedDevice{}, err
-		}
-		if ok {
-			return cand, nil
+	for i, cand := range candidates {
+		if cand.compatible {
+			return devices[i], nil
 		}
 	}
 	return selectedDevice{}, webgpu.WrapStage(webgpu.StageAdapter, fmt.Errorf("%w: no Vulkan 1.2 device with timelineSemaphore and graphics queue", webgpu.ErrNoAdapter))
 }
 
-func inspectPhysicalDevice(instAPI vkInstanceAPI, phys uintptr, s *vkABIScratch) (selectedDevice, bool, error) {
-	// Check apiVersion using plain Vulkan 1.0 Properties first so older 1.1
-	// devices are skipped before chaining Vulkan 1.2 structs.
-	props1, props1Addr, err := allocStruct[vkPhysicalDeviceProperties](s)
+func buildAdapterInfo(name, driverName, driverInfo string, vendorID, deviceID, deviceType, maxDim, driverID uint32, hasDriverProps bool) webgpu.AdapterInfo {
+	adType, software, virtual := classifyVulkanAdapter(deviceType, name, driverName, driverID, hasDriverProps)
+	return webgpu.AdapterInfo{
+		Name:                  name,
+		Driver:                driverName,
+		Description:           driverInfo,
+		Backend:               webgpu.BackendVulkan,
+		Type:                  adType,
+		Software:              software,
+		Virtual:               virtual,
+		VendorID:              vendorID,
+		DeviceID:              deviceID,
+		MaxTextureDimension2D: maxDim,
+	}
+}
+
+func queryPhysicalDeviceProps2(instAPI vkInstanceAPI, phys uintptr, s *vkABIScratch) (*vkPhysicalDeviceProperties2, *vkPhysicalDeviceDriverProperties, *vkPhysicalDeviceIDProperties, *vkPhysicalDeviceMaintenance3Properties, error) {
+	maint3, maint3Addr, err := allocStruct[vkPhysicalDeviceMaintenance3Properties](s)
 	if err != nil {
-		return selectedDevice{}, false, err
+		return nil, nil, nil, nil, err
 	}
-	instAPI.getPhysicalDeviceProperties(phys, props1Addr)
-	if props1.apiVersion < vkAPIVersion12 {
-		return selectedDevice{}, false, nil
-	}
+	maint3.sType = vkStructureTypePhysicalDeviceMaintenance3Properties
 
 	idProps, idPropsAddr, err := allocStruct[vkPhysicalDeviceIDProperties](s)
 	if err != nil {
-		return selectedDevice{}, false, err
+		return nil, nil, nil, nil, err
 	}
 	idProps.sType = vkStructureTypePhysicalDeviceIDProperties
+	idProps.pNext = maint3Addr
 
 	drvProps, drvPropsAddr, err := allocStruct[vkPhysicalDeviceDriverProperties](s)
 	if err != nil {
-		return selectedDevice{}, false, err
+		return nil, nil, nil, nil, err
 	}
 	drvProps.sType = vkStructureTypePhysicalDeviceDriverProperties
 	drvProps.pNext = idPropsAddr
 
 	props2, props2Addr, err := allocStruct[vkPhysicalDeviceProperties2](s)
 	if err != nil {
-		return selectedDevice{}, false, err
+		return nil, nil, nil, nil, err
 	}
 	props2.sType = vkStructureTypePhysicalDeviceProperties2
 	props2.pNext = drvPropsAddr
 	instAPI.getPhysicalDeviceProperties2(phys, props2Addr)
+	return props2, drvProps, idProps, maint3, nil
+}
+
+func copyMemProps(src *vkPhysicalDeviceMemoryProperties) memProperties {
+	var dst memProperties
+	dst.memoryTypeCount = min(src.memoryTypeCount, uint32(len(dst.memoryTypes)))
+	for i := range int(dst.memoryTypeCount) {
+		dst.memoryTypes[i] = memTypeInfo{
+			propertyFlags: src.memoryTypes[i].propertyFlags,
+			heapIndex:     src.memoryTypes[i].heapIndex,
+		}
+	}
+	dst.memoryHeapCount = min(src.memoryHeapCount, uint32(len(dst.memoryHeaps)))
+	for i := range int(dst.memoryHeapCount) {
+		dst.memoryHeaps[i] = memHeapInfo{
+			size: src.memoryHeaps[i].size,
+		}
+	}
+	return dst
+}
+
+func inspectPhysicalDevice(instAPI vkInstanceAPI, phys uintptr, s *vkABIScratch) (selectedDevice, vulkanAdapterCandidate, error) {
+	// Check apiVersion using plain Vulkan 1.0 Properties first so older 1.1
+	// devices are recorded as rejected before chaining Vulkan 1.2 structs.
+	props1, props1Addr, err := allocStruct[vkPhysicalDeviceProperties](s)
+	if err != nil {
+		return selectedDevice{}, vulkanAdapterCandidate{}, err
+	}
+	instAPI.getPhysicalDeviceProperties(phys, props1Addr)
+	basicInfo := buildAdapterInfo(
+		vkCString(props1.deviceName[:]), "", "",
+		props1.vendorID, props1.deviceID, props1.deviceType,
+		props1.limits.maxImageDimension2D, 0, false,
+	)
+	if props1.apiVersion < vkAPIVersion12 {
+		return selectedDevice{}, vulkanAdapterCandidate{
+			info:        basicInfo,
+			compatible:  false,
+			rejectCause: fmt.Sprintf("Vulkan apiVersion %#x is below required 1.2", props1.apiVersion),
+			rejectStage: webgpu.StageAdapter,
+		}, nil
+	}
+
+	props2, drvProps, idProps, maint3, err := queryPhysicalDeviceProps2(instAPI, phys, s)
+	if err != nil {
+		return selectedDevice{}, vulkanAdapterCandidate{}, err
+	}
+	devName := vkCString(props2.properties.deviceName[:])
+	drvName := vkCString(drvProps.driverName[:])
+	drvInfo := vkCString(drvProps.driverInfo[:])
+	info := buildAdapterInfo(
+		devName, drvName, drvInfo,
+		props2.properties.vendorID, props2.properties.deviceID, props2.properties.deviceType,
+		props2.properties.limits.maxImageDimension2D, drvProps.driverID, drvProps.driverID != 0,
+	)
 
 	ycbcrFeats, ycbcrFeatsAddr, err := allocStruct[vkPhysicalDeviceSamplerYcbcrConversionFeatures](s)
 	if err != nil {
-		return selectedDevice{}, false, err
+		return selectedDevice{}, vulkanAdapterCandidate{}, err
 	}
 	ycbcrFeats.sType = vkStructureTypePhysicalDeviceSamplerYcbcrConversionFeat
 
 	vk12Feats, vk12FeatsAddr, err := allocStruct[vkPhysicalDeviceVulkan12Features](s)
 	if err != nil {
-		return selectedDevice{}, false, err
+		return selectedDevice{}, vulkanAdapterCandidate{}, err
 	}
 	vk12Feats.sType = vkStructureTypePhysicalDeviceVulkan12Features
 	vk12Feats.pNext = ycbcrFeatsAddr
 
 	feats2, feats2Addr, err := allocStruct[vkPhysicalDeviceFeatures2](s)
 	if err != nil {
-		return selectedDevice{}, false, err
+		return selectedDevice{}, vulkanAdapterCandidate{}, err
 	}
 	feats2.sType = vkStructureTypePhysicalDeviceFeatures2
 	feats2.pNext = vk12FeatsAddr
 	instAPI.getPhysicalDeviceFeatures2(phys, feats2Addr)
 
 	if vk12Feats.timelineSemaphore != vkTrue {
-		return selectedDevice{}, false, nil
+		return selectedDevice{}, vulkanAdapterCandidate{
+			info:        info,
+			compatible:  false,
+			rejectCause: "missing Vulkan 1.2 timelineSemaphore feature",
+			rejectStage: webgpu.StageAdapter,
+		}, nil
 	}
 
 	gfxFamily, hasGfx, err := findGraphicsQueueFamily(instAPI, phys, s)
-	if err != nil || !hasGfx {
-		return selectedDevice{}, false, err
+	if err != nil {
+		return selectedDevice{}, vulkanAdapterCandidate{}, err
+	}
+	if !hasGfx {
+		return selectedDevice{}, vulkanAdapterCandidate{
+			info:        info,
+			compatible:  false,
+			rejectCause: "no graphics queue family",
+			rejectStage: webgpu.StageAdapter,
+		}, nil
 	}
 
-	memProps, memPropsAddr, err := allocStruct[vkPhysicalDeviceMemoryProperties](s)
+	rawMemProps, rawMemPropsAddr, err := allocStruct[vkPhysicalDeviceMemoryProperties](s)
 	if err != nil {
-		return selectedDevice{}, false, err
+		return selectedDevice{}, vulkanAdapterCandidate{}, err
 	}
-	instAPI.getPhysicalDeviceMemoryProperties(phys, memPropsAddr)
+	instAPI.getPhysicalDeviceMemoryProperties(phys, rawMemPropsAddr)
 
 	extNames, err := enumerateDeviceExtensionNames(instAPI, phys, s)
 	if err != nil {
-		return selectedDevice{}, false, err
+		return selectedDevice{}, vulkanAdapterCandidate{}, err
 	}
 	hasDRMMod := slices.Contains(extNames, vkExtImageDrmFormatModifierName)
 	formats, err := probeChannelBFormats(instAPI, phys, hasDRMMod, s)
 	if err != nil {
-		return selectedDevice{}, false, err
+		return selectedDevice{}, vulkanAdapterCandidate{}, err
 	}
 
-	return selectedDevice{
-		phys: phys,
-		snap: probeSnapshot{
-			deviceName:               vkCString(props2.properties.deviceName[:]),
-			apiVersion:               props2.properties.apiVersion,
-			driverID:                 drvProps.driverID,
-			driverName:               vkCString(drvProps.driverName[:]),
-			driverInfo:               vkCString(drvProps.driverInfo[:]),
-			deviceUUID:               idProps.deviceUUID,
-			graphicsQueueFamily:      gfxFamily,
-			timelineSemaphore:        true,
-			samplerYcbcrConversion:   ycbcrFeats.samplerYcbcrConversion == vkTrue,
-			memoryTypeCount:          memProps.memoryTypeCount,
-			memoryHeapCount:          memProps.memoryHeapCount,
-			maxMemoryAllocationCount: props2.properties.limits.maxMemoryAllocationCount,
-			nonCoherentAtomSize:      props2.properties.limits.nonCoherentAtomSize,
-			hasExternalMemoryFd:      slices.Contains(extNames, vkKhrExternalMemoryFdName),
-			hasExternalMemoryDmaBuf:  slices.Contains(extNames, vkExtExternalMemoryDmaBufName),
-			hasDrmFormatModifier:     hasDRMMod,
-			hasExternalSemaphoreFd:   slices.Contains(extNames, vkKhrExternalSemaphoreFdName),
-			hasQueueFamilyForeign:    slices.Contains(extNames, vkExtQueueFamilyForeignName),
-			channelBFormats:          formats,
-		},
-	}, true, nil
+	snap := probeSnapshot{
+		deviceName:               devName,
+		vendorID:                 props2.properties.vendorID,
+		deviceID:                 props2.properties.deviceID,
+		deviceType:               props2.properties.deviceType,
+		maxImageDimension2D:      props2.properties.limits.maxImageDimension2D,
+		apiVersion:               props2.properties.apiVersion,
+		driverID:                 drvProps.driverID,
+		driverName:               drvName,
+		driverInfo:               drvInfo,
+		deviceUUID:               idProps.deviceUUID,
+		graphicsQueueFamily:      gfxFamily,
+		timelineSemaphore:        true,
+		samplerYcbcrConversion:   ycbcrFeats.samplerYcbcrConversion == vkTrue,
+		memoryTypeCount:          rawMemProps.memoryTypeCount,
+		memoryHeapCount:          rawMemProps.memoryHeapCount,
+		maxMemoryAllocationCount: props2.properties.limits.maxMemoryAllocationCount,
+		maxMemoryAllocationSize:  maint3.maxMemoryAllocationSize,
+		nonCoherentAtomSize:      props2.properties.limits.nonCoherentAtomSize,
+		memProps:                 copyMemProps(rawMemProps),
+		adapterInfo:              info,
+		hasExternalMemoryFd:      slices.Contains(extNames, vkKhrExternalMemoryFdName),
+		hasExternalMemoryDmaBuf:  slices.Contains(extNames, vkExtExternalMemoryDmaBufName),
+		hasDrmFormatModifier:     hasDRMMod,
+		hasExternalSemaphoreFd:   slices.Contains(extNames, vkKhrExternalSemaphoreFdName),
+		hasQueueFamilyForeign:    slices.Contains(extNames, vkExtQueueFamilyForeignName),
+		channelBFormats:          formats,
+	}
+	return selectedDevice{phys: phys, snap: snap}, vulkanAdapterCandidate{info: info, compatible: true}, nil
 }
 
 func findGraphicsQueueFamily(instAPI vkInstanceAPI, phys uintptr, s *vkABIScratch) (uint32, bool, error) {
@@ -560,7 +723,7 @@ func probeSingleFormat(instAPI vkInstanceAPI, phys uintptr, format uint32, hasDR
 	return out, nil
 }
 
-func createProbeDevice(instAPI vkInstanceAPI, phys uintptr, queueFamily uint32, s *vkABIScratch) (uintptr, vkDeviceAPI, error) {
+func createVulkanDevice(instAPI vkInstanceAPI, phys uintptr, queueFamily uint32, s *vkABIScratch) (uintptr, vkDeviceAPI, error) {
 	prio, prioAddr, err := allocStruct[float32](s)
 	if err != nil {
 		return 0, nil, err

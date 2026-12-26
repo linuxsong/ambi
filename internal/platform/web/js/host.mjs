@@ -405,9 +405,15 @@ export function sanitizeSaveFileName(raw, allowedSuffixes = []) {
     name = "download";
   }
   if (firstSuffix && !hasFileExt(name)) {
-    const combined = name + firstSuffix;
-    if (textEncoder.encode(combined).byteLength <= MAX_FILE_NAME_BYTES) {
-      name = combined;
+    const suffixLen = textEncoder.encode(firstSuffix).byteLength;
+    if (textEncoder.encode(name).byteLength + suffixLen > MAX_FILE_NAME_BYTES) {
+      name = trimTrailingSpaceAndDot(truncateUTF8Bytes(name, MAX_FILE_NAME_BYTES - suffixLen));
+      if (name === "" || name === "." || name === "..") {
+        name = "download";
+      }
+    }
+    if (!hasFileExt(name) && textEncoder.encode(name + firstSuffix).byteLength <= MAX_FILE_NAME_BYTES) {
+      name += firstSuffix;
     }
   }
   return name;
@@ -1477,6 +1483,7 @@ export function createHostController(env = {}) {
   let windowFocused = false;
   let internalFocusTransfer = 0;
   let pageSuspended = false;
+  let pageUnloading = false;
   let syncPolicyBits = 0;
   let appliedPolicyGen = 0;
   let nextKeySeq = 0;
@@ -1688,8 +1695,16 @@ export function createHostController(env = {}) {
     suppressedRelayEscapeCodes.clear();
   }
 
+  function isFileHostStopped() {
+    return finalized || fatalShown || pageUnloading;
+  }
+
+  function fsaErrorCode(err) {
+    return err && err.name === "QuotaExceededError" ? FILE_ERR_DATA_TOO_LARGE : FILE_ERR_IO;
+  }
+
   function restoreFocusIfAllowed() {
-    if (finalized || fatalShown || !canvasVisible || !osWindowFocused || pageSuspended) {
+    if (isFileHostStopped() || !canvasVisible || !osWindowFocused || pageSuspended) {
       return;
     }
     const target = textBridge ? textBridge.preferredFocusNode(canvas) : canvas;
@@ -1706,7 +1721,7 @@ export function createHostController(env = {}) {
   }
 
   function replyFileDialog(reqID, kind, errCode, extra = {}) {
-    if (finalized || fatalShown) return;
+    if (isFileHostStopped()) return;
     postWorkerStructured({
       type: "fileDialogResult",
       reqID,
@@ -1719,7 +1734,7 @@ export function createHostController(env = {}) {
   }
 
   function replyFileStatus(type, opID, errCode) {
-    if (finalized || fatalShown) return;
+    if (isFileHostStopped()) return;
     postWorkerStructured({ type, opID, errCode });
   }
 
@@ -1756,7 +1771,7 @@ export function createHostController(env = {}) {
   }
 
   function mountRelayBar(rec, labelText, retryThunk) {
-    if (finalized || fatalShown || !doc || typeof doc.createElement !== "function") {
+    if (isFileHostStopped() || !doc || typeof doc.createElement !== "function") {
       pendingDialogs.delete(rec.reqID);
       replyFileDialog(rec.reqID, rec.kind, FILE_ERR_UNAVAILABLE);
       return;
@@ -1785,7 +1800,7 @@ export function createHostController(env = {}) {
     retryBtn.type = "button";
     retryBtn.textContent = labelText;
     retryBtn.addEventListener("click", () => {
-      if (signal.aborted || finalized || fatalShown) return;
+      if (signal.aborted || isFileHostStopped()) return;
       unmountRelayBar(false);
       retryThunk();
     }, { signal });
@@ -1809,7 +1824,11 @@ export function createHostController(env = {}) {
 
   function buildFSATypes(fsaSuffixes) {
     if (!Array.isArray(fsaSuffixes) || fsaSuffixes.length === 0) return null;
-    const list = fsaSuffixes.filter((s) => normalizeFSASuffix(s) !== null);
+    const list = [];
+    for (let i = 0; i < fsaSuffixes.length; i += 1) {
+      const norm = normalizeFSASuffix(fsaSuffixes[i]);
+      if (norm !== null) list.push(norm);
+    }
     if (list.length === 0) return null;
     return [{ description: "Files", accept: { "application/octet-stream": list } }];
   }
@@ -1829,8 +1848,9 @@ export function createHostController(env = {}) {
     cleanupInputChooser(rec);
     pendingDialogs.delete(rec.reqID);
     physicalChooserOpen = false;
-    if (!finalized && !fatalShown) {
-      replyFileDialog(rec.reqID, rec.kind, rec.canceled ? FILE_ERR_ABORTED : errCode, extra);
+    if (!isFileHostStopped()) {
+      const payload = rec.canceled ? {} : extra;
+      replyFileDialog(rec.reqID, rec.kind, rec.canceled ? FILE_ERR_ABORTED : errCode, payload);
       restoreFocusIfOnBody();
     }
   }
@@ -1924,18 +1944,22 @@ export function createHostController(env = {}) {
       const types = buildFSATypes(rec.opts.fsaSuffixes);
       if (types) pickerOpts.types = types;
       const handles = await win.showOpenFilePicker(pickerOpts);
-      if (rec.canceled || finalized || fatalShown) {
+      if (rec.canceled || isFileHostStopped()) {
         finishNativeDialog(rec, FILE_ERR_ABORTED);
         return;
       }
       const files = await Promise.all(handles.map((h) => h.getFile()));
+      if (rec.canceled || isFileHostStopped()) {
+        finishNativeDialog(rec, FILE_ERR_ABORTED);
+        return;
+      }
       finishNativeDialog(rec, FILE_ERR_NONE, { files });
     } catch (err) {
       cleanupInputChooser(rec);
       physicalChooserOpen = false;
-      if (rec.canceled || finalized || fatalShown) {
+      if (rec.canceled || isFileHostStopped()) {
         pendingDialogs.delete(rec.reqID);
-        if (!finalized && !fatalShown) replyFileDialog(rec.reqID, "open", FILE_ERR_ABORTED);
+        if (!isFileHostStopped()) replyFileDialog(rec.reqID, "open", FILE_ERR_ABORTED);
         restoreFocusIfOnBody();
         return;
       }
@@ -1957,7 +1981,7 @@ export function createHostController(env = {}) {
   }
 
   function startOpenFileDialog(msg) {
-    if (finalized || fatalShown || pageSuspended) {
+    if (isFileHostStopped() || pageSuspended) {
       replyFileDialog(msg.reqID, "open", FILE_ERR_ABORTED);
       return;
     }
@@ -2015,7 +2039,7 @@ export function createHostController(env = {}) {
         if (types) pickerOpts.types = types;
       }
       const handle = await win.showSaveFilePicker(pickerOpts);
-      if (rec.canceled || finalized || fatalShown) {
+      if (rec.canceled || isFileHostStopped()) {
         finishNativeDialog(rec, FILE_ERR_ABORTED);
         return;
       }
@@ -2039,9 +2063,9 @@ export function createHostController(env = {}) {
       finishNativeDialog(rec, FILE_ERR_NONE, { saveName, saveMIME: "" });
     } catch (err) {
       physicalChooserOpen = false;
-      if (rec.canceled || finalized || fatalShown) {
+      if (rec.canceled || isFileHostStopped()) {
         pendingDialogs.delete(rec.reqID);
-        if (!finalized && !fatalShown) replyFileDialog(rec.reqID, "save", FILE_ERR_ABORTED);
+        if (!isFileHostStopped()) replyFileDialog(rec.reqID, "save", FILE_ERR_ABORTED);
         restoreFocusIfOnBody();
         return;
       }
@@ -2063,7 +2087,7 @@ export function createHostController(env = {}) {
   }
 
   function startSaveFileDialog(msg) {
-    if (finalized || fatalShown || pageSuspended) {
+    if (isFileHostStopped() || pageSuspended) {
       replyFileDialog(msg.reqID, "save", FILE_ERR_ABORTED);
       return;
     }
@@ -2094,7 +2118,7 @@ export function createHostController(env = {}) {
     const rec = pendingDialogs.get(reqID);
     if (!rec) return;
     if (rec.phase === "relay") {
-      dismissRelayBar(FILE_ERR_ABORTED);
+      dismissRelayBar(FILE_ERR_ABORTED, !relayOnly);
       return;
     }
     if (relayOnly) return;
@@ -2139,7 +2163,7 @@ export function createHostController(env = {}) {
 
   function handleFileWriteOpen(msg) {
     enqueueWriterOp(msg.reqID, async (rec) => {
-      if (!rec || rec.state !== "dialog_ok") {
+      if (isFileHostStopped() || !rec || rec.state !== "dialog_ok") {
         replyFileStatus("fileWriteOpenResult", msg.opID, FILE_ERR_CLOSED);
         return;
       }
@@ -2153,7 +2177,7 @@ export function createHostController(env = {}) {
       }
       try {
         const writable = await rec.handle.createWritable();
-        if (rec.state !== "dialog_ok" || finalized || fatalShown) {
+        if (rec.state !== "dialog_ok" || isFileHostStopped()) {
           Promise.resolve(writable.abort?.()).catch(() => {});
           replyFileStatus("fileWriteOpenResult", msg.opID, FILE_ERR_CLOSED);
           return;
@@ -2161,16 +2185,16 @@ export function createHostController(env = {}) {
         rec.writable = writable;
         rec.state = "open";
         replyFileStatus("fileWriteOpenResult", msg.opID, FILE_ERR_NONE);
-      } catch {
+      } catch (err) {
         abortWriterRecord(rec);
-        replyFileStatus("fileWriteOpenResult", msg.opID, FILE_ERR_IO);
+        replyFileStatus("fileWriteOpenResult", msg.opID, fsaErrorCode(err));
       }
     });
   }
 
   function handleFileWriteChunk(msg) {
     enqueueWriterOp(msg.reqID, async (rec) => {
-      if (!rec || rec.state !== "open") {
+      if (isFileHostStopped() || !rec || rec.state !== "open") {
         replyFileStatus("fileWriteChunkResult", msg.opID, FILE_ERR_CLOSED);
         return;
       }
@@ -2194,10 +2218,14 @@ export function createHostController(env = {}) {
       }
       try {
         await rec.writable.write(bytes);
+        if (isFileHostStopped()) {
+          abortWriterRecord(rec);
+          return;
+        }
         replyFileStatus("fileWriteChunkResult", msg.opID, FILE_ERR_NONE);
-      } catch {
+      } catch (err) {
         abortWriterRecord(rec);
-        replyFileStatus("fileWriteChunkResult", msg.opID, FILE_ERR_IO);
+        replyFileStatus("fileWriteChunkResult", msg.opID, fsaErrorCode(err));
       }
     });
   }
@@ -2292,7 +2320,14 @@ export function createHostController(env = {}) {
       abortWriterRecord(rec);
       return FILE_ERR_UNAVAILABLE;
     }
-    const blob = new BlobCtor(rec.chunks, { type: rec.mimeType || "application/octet-stream" });
+    let url = "";
+    try {
+      const blob = new BlobCtor(rec.chunks, { type: rec.mimeType || "application/octet-stream" });
+      url = uAPI.createObjectURL(blob);
+    } catch {
+      abortWriterRecord(rec);
+      return FILE_ERR_IO;
+    }
     const bytes = rec.bytes;
     const fileName = rec.suggestedName;
     rec.chunks = [];
@@ -2300,7 +2335,6 @@ export function createHostController(env = {}) {
     rec.state = "committed";
     hostWriters.delete(rec.reqID);
 
-    const url = uAPI.createObjectURL(blob);
     nextDownloadID += 1;
     const entry = {
       id: nextDownloadID,
@@ -2324,6 +2358,9 @@ export function createHostController(env = {}) {
       parent?.appendChild?.(a);
       try {
         a.click();
+      } catch {
+        cleanupDownloadRecord(entry.id, false);
+        return FILE_ERR_IO;
       } finally {
         removeElementSafe(a);
       }
@@ -2349,6 +2386,9 @@ export function createHostController(env = {}) {
     link.style.color = "#8cf";
     link.addEventListener("click", () => {
       if (signal.aborted) return;
+      // Abort sibling listeners (including Dismiss) immediately so the 0ms
+      // removal window cannot double-handle and prematurely revoke the URL.
+      ctrl.abort();
       startRevokeTimer(entry);
       setTimeout(() => {
         if (!entry.inBar) return;
@@ -2382,7 +2422,7 @@ export function createHostController(env = {}) {
 
   function handleFileWriteCommit(msg) {
     enqueueWriterOp(msg.reqID, async (rec) => {
-      if (!rec || rec.state !== "open") {
+      if (isFileHostStopped() || !rec || rec.state !== "open") {
         replyFileStatus("fileWriteCommitResult", msg.opID, FILE_ERR_CLOSED);
         return;
       }
@@ -2398,9 +2438,9 @@ export function createHostController(env = {}) {
         rec.state = "committed";
         hostWriters.delete(rec.reqID);
         replyFileStatus("fileWriteCommitResult", msg.opID, FILE_ERR_NONE);
-      } catch {
+      } catch (err) {
         abortWriterRecord(rec);
-        replyFileStatus("fileWriteCommitResult", msg.opID, FILE_ERR_IO);
+        replyFileStatus("fileWriteCommitResult", msg.opID, fsaErrorCode(err));
       }
     });
   }
@@ -2408,6 +2448,7 @@ export function createHostController(env = {}) {
   function releaseAllFileResourcesSync() {
     unmountRelayBar(false);
     for (const rec of Array.from(pendingDialogs.values())) {
+      rec.canceled = true;
       cleanupInputChooser(rec);
       pendingDialogs.delete(rec.reqID);
     }
@@ -2901,15 +2942,24 @@ export function createHostController(env = {}) {
 
   function handleKeyDown(ev) {
     trackPhysicalCtrl(ev, true);
-    if (!finalized && !fatalShown && !pageSuspended && relayBar !== null && isEscapeKey(ev)) {
-      if (isComposingKey(ev) || Boolean(textBridge?.isComposing())) {
+    const kdCode = typeof ev?.code === "string" ? ev.code : "";
+    const composingEscape = isComposingKey(ev) || Boolean(textBridge?.isComposing());
+    if (!isFileHostStopped() && !pageSuspended && !composingEscape) {
+      if (kdCode !== "" && suppressedRelayEscapeCodes.has(kdCode)) {
+        if (ev?.repeat) {
+          if (typeof ev.preventDefault === "function") ev.preventDefault();
+          return;
+        }
+        // Prior keyup was lost; allow this fresh non-repeat press through.
+        suppressedRelayEscapeCodes.delete(kdCode);
+      }
+      if (relayBar !== null && isEscapeKey(ev)) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        const escCode = kdCode !== "" ? kdCode : "Escape";
+        suppressedRelayEscapeCodes.add(escCode);
+        dismissRelayBar(FILE_ERR_USER_CANCEL);
         return;
       }
-      if (typeof ev.preventDefault === "function") ev.preventDefault();
-      const escCode = typeof ev?.code === "string" ? ev.code : "Escape";
-      if (escCode !== "") suppressedRelayEscapeCodes.add(escCode);
-      dismissRelayBar(FILE_ERR_USER_CANCEL);
-      return;
     }
     if (!canHandleKeyboard(ev)) return;
     const bridgeTarget = textBridge?.isActive() ? textBridge.preferredFocusNode(canvas) : null;
@@ -3517,7 +3567,7 @@ export function createHostController(env = {}) {
         sendControl(encodePageLifecycle(phase, false));
         if (!persisted) {
           // Synchronous main-thread release; Worker/Go cleanup is best-effort on hard kill (D2929).
-          pageSuspended = true;
+          pageUnloading = true;
           releaseAllFileResourcesSync();
         }
       },
@@ -3641,7 +3691,7 @@ export function createHostController(env = {}) {
     if (!visible) {
       bumpForegroundEpoch();
       bumpPasteTargetEpoch();
-      suppressedPasteCodes.clear();
+      clearSuppressedTransientKeys();
       releaseAllPointersAndGestures();
       clearPendingKey();
       textBridge?.deactivate(false);
@@ -3718,25 +3768,25 @@ export function createHostController(env = {}) {
         }
         break;
       case "openFileDialog":
-        if (!fatalShown) startOpenFileDialog(msg);
+        if (!isFileHostStopped()) startOpenFileDialog(msg);
         break;
       case "saveFileDialog":
-        if (!fatalShown) startSaveFileDialog(msg);
+        if (!isFileHostStopped()) startSaveFileDialog(msg);
         break;
       case "cancelFileDialog":
-        if (!fatalShown) handleCancelFileDialog(msg.reqID, Boolean(msg.relayOnly));
+        if (!isFileHostStopped()) handleCancelFileDialog(msg.reqID, Boolean(msg.relayOnly));
         break;
       case "fileWriteOpen":
-        if (!fatalShown) handleFileWriteOpen(msg);
+        if (!isFileHostStopped()) handleFileWriteOpen(msg);
         break;
       case "fileWriteChunk":
-        if (!fatalShown) handleFileWriteChunk(msg);
+        if (!isFileHostStopped()) handleFileWriteChunk(msg);
         break;
       case "fileWriteCommit":
-        if (!fatalShown) handleFileWriteCommit(msg);
+        if (!isFileHostStopped()) handleFileWriteCommit(msg);
         break;
       case "fileWriteAbort":
-        if (!fatalShown) abortWriterRecord(hostWriters.get(msg.reqID));
+        if (!isFileHostStopped()) abortWriterRecord(hostWriters.get(msg.reqID));
         break;
       case "showFatal":
         mountFatal(msg.title, msg.message);

@@ -548,7 +548,6 @@ func (w *Window) Hide() {
 		return
 	}
 	w.shown = false
-	w.plat.files.cancelRelayForWindow(w)
 	w.reconcileTextInput(true, false, false, w.text.fieldID)
 	if w.closed || w.shown || w.input.visGen != gen {
 		return
@@ -559,6 +558,7 @@ func (w *Window) Hide() {
 		w.plat.callHostSafe("cancelRAF")
 	}
 	w.plat.callHostSafe("setVisible", false)
+	w.plat.files.cancelRelayForWindow(w)
 	w.handler.VisibilityChanged(false)
 	if !w.closed {
 		w.syncFocus()

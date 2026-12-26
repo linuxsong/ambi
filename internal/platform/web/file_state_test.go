@@ -109,6 +109,22 @@ func TestSanitizeSaveFileName6StepsAndUTF8Budget(t *testing.T) {
 	if !strings.HasSuffix(gotExposed, "a.txt") || len(gotExposed) != 254 {
 		t.Fatalf("exposed trailing strip failed: len=%d tail=%q", len(gotExposed), gotExposed[max(0, len(gotExposed)-10):])
 	}
+	// When truncation strips the original extension and leaves no byte budget for
+	// the suffix, Step 6 must re-truncate the base and re-trim before appending.
+	retruncateASCII := strings.Repeat("a", 255) + ".txt"
+	if got := sanitizeSaveFileName(retruncateASCII, []string{".txt"}); got != strings.Repeat("a", 251)+".txt" {
+		t.Fatalf("retruncate ASCII failed: len=%d tail=%q", len(got), got[max(0, len(got)-10):])
+	}
+	retruncateCN := strings.Repeat("你", 85) + ".txt"
+	gotRetruncCN := sanitizeSaveFileName(retruncateCN, []string{".txt"})
+	if !utf8.ValidString(gotRetruncCN) || len(gotRetruncCN) != 253 || gotRetruncCN != strings.Repeat("你", 83)+".txt" {
+		t.Fatalf("retruncate multibyte failed: len=%d valid=%t", len(gotRetruncCN), utf8.ValidString(gotRetruncCN))
+	}
+	retruncateTrim := strings.Repeat("a", 249) + "  " + strings.Repeat("b", 10) + ".txt"
+	gotRetruncTrim := sanitizeSaveFileName(retruncateTrim, []string{".txt"})
+	if gotRetruncTrim != strings.Repeat("a", 249)+".txt" {
+		t.Fatalf("retruncate trim failed: len=%d tail=%q", len(gotRetruncTrim), gotRetruncTrim[max(0, len(gotRetruncTrim)-10):])
+	}
 }
 
 func TestFileStateDialogLifecycleAndCapacity(t *testing.T) {
@@ -199,7 +215,7 @@ func TestFileStateDialogLifecycleAndCapacity(t *testing.T) {
 	// Save over cap also rejects and sends fileWriteAbort.
 	sent = nil
 	p7 := s.prepareSaveDialog(false, platform.SaveOptions{}, nil, func(platform.FileHandle, error) {})
-	delSaveOver, ok := s.settleDialogResult(webFileDialogResult{reqID: p7.reqID, kind: fileDialogSave, errCode: FileErrNone, saveName: "x"})
+	delSaveOver, ok := s.settleDialogResult(webFileDialogResult{reqID: p7.reqID, kind: fileDialogSave, errCode: FileErrNone, hasRemoteSave: true, saveName: "x"})
 	if !ok || !errors.Is(delSaveOver.err, platform.ErrDataTooLarge) || len(sent) != 1 || sent[0] != "fileWriteAbort" {
 		t.Fatalf("save cap+1 failed: ok=%t err=%v sent=%v", ok, delSaveOver.err, sent)
 	}
@@ -514,6 +530,114 @@ func TestFileWriteChunkingCommitCloseAndAbortRaces(t *testing.T) {
 	}
 }
 
+func TestFileWriteCloseAfterAbortAndHandleClose(t *testing.T) {
+	// Concurrent abortAllIO -> handle.Close() vs Writer.Close() must leave handle
+	// terminally closed with zero table leaks and never resurrect hCommitted.
+	for range 10 {
+		commitOpCh := make(chan uint64, 1)
+		s := newWebFileState()
+		s.sendHost = func(method string, args ...any) bool {
+			switch method {
+			case "fileWriteOpen":
+				go s.deliverIOResult(uint64(args[0].(float64)), fileIOResult{errCode: FileErrNone})
+			case "fileWriteCommit":
+				commitOpCh <- uint64(args[0].(float64))
+			}
+			return true
+		}
+		p := s.prepareSaveDialog(false, platform.SaveOptions{}, nil, func(platform.FileHandle, error) {})
+		del, _ := s.settleDialogResult(webFileDialogResult{reqID: p.reqID, kind: fileDialogSave, errCode: FileErrNone, saveName: "abort-commit.bin"})
+		h := del.handle
+		w, err := h.OpenWrite()
+		if err != nil {
+			t.Fatal(err)
+		}
+		writerDone := make(chan error, 1)
+		go func() { writerDone <- w.Close() }()
+		<-commitOpCh
+
+		handleDone := make(chan error, 1)
+		go func() { handleDone <- h.Close() }()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			s.mu.Lock()
+			st := h.(*webFileHandle).state
+			s.mu.Unlock()
+			if st == hCommittingClosing {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		s.abortAllIO(platform.ErrCanceled)
+		if err := <-handleDone; err != nil {
+			t.Fatalf("handle.Close = %v", err)
+		}
+		<-writerDone
+		if _, err := h.OpenRead(); !errors.Is(err, fs.ErrClosed) {
+			t.Fatalf("OpenRead after abort+Close = %v, want fs.ErrClosed", err)
+		}
+		if _, err := h.OpenWrite(); !errors.Is(err, fs.ErrClosed) {
+			t.Fatalf("OpenWrite after abort+Close = %v, want fs.ErrClosed", err)
+		}
+		if s.activeHandleCount() != 0 {
+			t.Fatalf("activeHandleCount = %d, want 0", s.activeHandleCount())
+		}
+	}
+
+	// Deterministic hClosed branch check: even if commit succeeds after handle
+	// already reached hClosed, Writer.Close must keep hClosed and close commitDoneCh.
+	commitOpCh := make(chan uint64, 1)
+	s := newWebFileState()
+	s.sendHost = func(method string, args ...any) bool {
+		switch method {
+		case "fileWriteOpen":
+			go s.deliverIOResult(uint64(args[0].(float64)), fileIOResult{errCode: FileErrNone})
+		case "fileWriteCommit":
+			commitOpCh <- uint64(args[0].(float64))
+		}
+		return true
+	}
+	p := s.prepareSaveDialog(false, platform.SaveOptions{}, nil, func(platform.FileHandle, error) {})
+	del, _ := s.settleDialogResult(webFileDialogResult{reqID: p.reqID, kind: fileDialogSave, errCode: FileErrNone, saveName: "hclosed.bin"})
+	h := del.handle.(*webFileHandle)
+	w, err := h.OpenWrite()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writerDone := make(chan error, 1)
+	go func() { writerDone <- w.Close() }()
+	commitOp := <-commitOpCh
+
+	s.mu.Lock()
+	commitDone := h.commitDoneCh
+	h.state = hClosed
+	h.closeClosedChLocked()
+	h.removeFromTableLocked()
+	s.mu.Unlock()
+
+	s.deliverIOResult(commitOp, fileIOResult{errCode: FileErrNone})
+	if err := <-writerDone; err != nil {
+		t.Fatalf("Writer.Close after deterministic hClosed = %v", err)
+	}
+	select {
+	case <-commitDone:
+	default:
+		t.Fatal("commitDoneCh was not closed on case hClosed")
+	}
+	s.mu.Lock()
+	finalState := h.state
+	s.mu.Unlock()
+	if finalState != hClosed || s.activeHandleCount() != 0 {
+		t.Fatalf("hClosed resurrected: state=%v active=%d", finalState, s.activeHandleCount())
+	}
+	if _, err := h.OpenRead(); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("OpenRead = %v, want fs.ErrClosed", err)
+	}
+	if _, err := h.OpenWrite(); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("OpenWrite = %v, want fs.ErrClosed", err)
+	}
+}
+
 func TestFileAbortAllIOAndSendFailure(t *testing.T) {
 	// sendHost returning false while active -> ErrUnavailable; after abortAllIO -> ErrCanceled.
 	s := newWebFileState()
@@ -627,6 +751,23 @@ func TestFileStreamCloseAndCancelActiveDialog(t *testing.T) {
 	}
 	if _, ok := s.popDialogResult(); ok {
 		t.Fatal("expected empty dialogResults queue")
+	}
+
+	// Save with FileErrIO still aborts remote writer when hasRemoteSave is true;
+	// absent hasRemoteSave sends nothing.
+	var sent []string
+	s.sendHost = func(method string, _ ...any) bool {
+		sent = append(sent, method)
+		return true
+	}
+	s.releaseRemoteDialogFiles(webFileDialogResult{kind: fileDialogSave, errCode: FileErrIO, hasRemoteSave: true, reqID: 42})
+	if len(sent) != 1 || sent[0] != "fileWriteAbort" {
+		t.Fatalf("save hasRemoteSave=true with FileErrIO did not emit fileWriteAbort: %v", sent)
+	}
+	sent = nil
+	s.releaseRemoteDialogFiles(webFileDialogResult{kind: fileDialogSave, errCode: FileErrIO, hasRemoteSave: false, reqID: 43})
+	if len(sent) != 0 {
+		t.Fatalf("save hasRemoteSave=false unexpectedly sent: %v", sent)
 	}
 
 	// drainForTeardown covers activeDialog, pendingDeliveries, dialogResults, and openHandles.

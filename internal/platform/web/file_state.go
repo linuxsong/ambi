@@ -76,12 +76,13 @@ type webFileHandleMeta struct {
 }
 
 type webFileDialogResult struct {
-	reqID    uint64
-	kind     fileDialogKind
-	errCode  uint8
-	files    []webFileHandleMeta
-	saveName string
-	saveMIME string
+	reqID         uint64
+	kind          fileDialogKind
+	errCode       uint8
+	hasRemoteSave bool
+	files         []webFileHandleMeta
+	saveName      string
+	saveMIME      string
 }
 
 type fileIOResult struct {
@@ -324,9 +325,19 @@ func sanitizeSaveFileName(raw string, allowedSuffixes []string) string {
 	if name == "" || name == "." || name == ".." {
 		name = "download"
 	}
-	// Step 6: append first valid normalized suffix when extensionless and within cap.
-	if firstSuffix != "" && !hasFileExtension(name) && len(name)+len(firstSuffix) <= maxFileNameBytes {
-		name += firstSuffix
+	// Step 6: append first valid normalized suffix when extensionless; if
+	// truncation stripped the original extension and left no budget for the
+	// suffix, re-truncate the base to fit <= 255 - len(suffix) and re-trim.
+	if firstSuffix != "" && !hasFileExtension(name) {
+		if len(name)+len(firstSuffix) > maxFileNameBytes {
+			name = trimTrailingSpaceAndDot(truncateUTF8ToBytes(name, maxFileNameBytes-len(firstSuffix)))
+			if name == "" || name == "." || name == ".." {
+				name = "download"
+			}
+		}
+		if !hasFileExtension(name) && len(name)+len(firstSuffix) <= maxFileNameBytes {
+			name += firstSuffix
+		}
 	}
 	return name
 }
@@ -474,7 +485,7 @@ func (s *webFileState) releaseRemoteDialogFiles(res webFileDialogResult) {
 		}
 		return
 	}
-	if res.kind == fileDialogSave && res.errCode == FileErrNone && res.reqID > 0 {
+	if res.kind == fileDialogSave && res.hasRemoteSave && res.reqID > 0 {
 		s.sendHostFire("fileWriteAbort", float64(res.reqID))
 	}
 }
@@ -1161,15 +1172,21 @@ func (w *webFileWriter) Close() error {
 	}
 
 	s.mu.Lock()
-	if h.state == hCommittingClosing {
+	switch h.state {
+	case hCommittingClosing:
 		h.state = hClosed
 		h.closeClosedChLocked()
 		h.removeFromTableLocked()
-	} else {
+	case hCommitting:
 		h.state = finalState
 		if retErr != nil {
 			h.writeErr = retErr
 		}
+	case hClosed:
+		// Preserve terminal hClosed state when abortAllIO + FileHandle.Close()
+		// finished before Writer.Close() returned.
+	default:
+		// Unreachable under the state machine (only committing/closed states arrive here).
 	}
 	h.closeCommitDoneLocked()
 	s.mu.Unlock()

@@ -3,9 +3,11 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"syscall/js"
 	"testing"
 	"time"
@@ -1764,12 +1766,20 @@ func TestStreamFileDialogsNoDeadlockInDoneAndLifecycle(t *testing.T) {
 
 	var readOut []byte
 	var saveErr error
-	var dirErr, canceledErr, idleErr, quitErr error
+	var dirErr, canceledErr, idleErr, idleCancelOpenErr, idleCancelSaveErr, quitErr error
 
-	// platIdle queues ErrUnavailable.
+	// platIdle queues ErrUnavailable, while an already-canceled ctx takes precedence with ErrCanceled.
 	//nolint:staticcheck // intentionally testing nil ctx handling per D2929.
 	p.OpenFileHandles(nil, platform.OpenOptions{}, func(_ []platform.FileHandle, err error) {
 		idleErr = err
+	})
+	idleCanceledCtx, cancelIdle := context.WithCancel(context.Background())
+	cancelIdle()
+	p.OpenFileHandles(idleCanceledCtx, platform.OpenOptions{}, func(_ []platform.FileHandle, err error) {
+		idleCancelOpenErr = err
+	})
+	p.SaveFileHandle(idleCanceledCtx, platform.SaveOptions{}, func(_ platform.FileHandle, err error) {
+		idleCancelSaveErr = err
 	})
 
 	err := p.Run(func() {
@@ -1873,10 +1883,11 @@ func TestStreamFileDialogsNoDeadlockInDoneAndLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !errors.Is(idleErr, platform.ErrUnavailable) || !errors.Is(dirErr, platform.ErrUnsupported) || !errors.Is(canceledErr, platform.ErrCanceled) || !errors.Is(quitErr, platform.ErrCanceled) {
-		t.Fatalf("unexpected dialog errs: idle=%v dir=%v canceled=%v quit=%v", idleErr, dirErr, canceledErr, quitErr)
+	if !errors.Is(idleErr, platform.ErrUnavailable) || !errors.Is(idleCancelOpenErr, platform.ErrCanceled) || !errors.Is(idleCancelSaveErr, platform.ErrCanceled) || !errors.Is(dirErr, platform.ErrUnsupported) || !errors.Is(canceledErr, platform.ErrCanceled) || !errors.Is(quitErr, platform.ErrCanceled) {
+		t.Fatalf("unexpected dialog errs: idle=%v idleCancelOpen=%v idleCancelSave=%v dir=%v canceled=%v quit=%v",
+			idleErr, idleCancelOpenErr, idleCancelSaveErr, dirErr, canceledErr, quitErr)
 	}
-	if string(readOut) != string(payload) || readChunks != 2 {
+	if !bytes.Equal(readOut, payload) || readChunks != 2 {
 		t.Fatalf("readOut=%q chunks=%d, want %q 2", string(readOut), readChunks, string(payload))
 	}
 	if saveErr != nil || string(savedBytes) != "saved-via-wasm" {
@@ -1908,6 +1919,27 @@ func TestStreamFileDialogsNoDeadlockInDoneAndLifecycle(t *testing.T) {
 		mh2.onFile.Invoke(map[string]any{"type": "fileDialogResult", "reqID": 0})
 		mh2.onFile.Invoke(map[string]any{"type": "fileDialogResult", "reqID": 1, "kind": "bad"})
 		mh2.onFile.Invoke(map[string]any{"type": "fileDialogResult", "reqID": 1, "kind": "open", "errCode": 0, "files": []any{map[string]any{"workerFileID": 0}}})
+		// Malformed saveName (over maxFileNameBytes*4) must still abort remote save reqID=777.
+		mh2.onFile.Invoke(map[string]any{
+			"type":     "fileDialogResult",
+			"reqID":    float64(777),
+			"kind":     "save",
+			"errCode":  float64(FileErrNone),
+			"saveName": strings.Repeat("s", maxFileNameBytes*4+1),
+			"saveMIME": "text/plain",
+		})
+		// Partially malformed open list must still release valid workerFileID 1 and 88.
+		mh2.onFile.Invoke(map[string]any{
+			"type":    "fileDialogResult",
+			"reqID":   float64(778),
+			"kind":    "open",
+			"errCode": float64(FileErrNone),
+			"files": []any{
+				map[string]any{"workerFileID": float64(1), "name": strings.Repeat("x", maxFileNameBytes*4+1), "mimeType": "text/plain", "size": float64(1)},
+				"not-an-object",
+				map[string]any{"workerFileID": float64(88), "name": "ok.bin", "mimeType": "application/octet-stream", "size": float64(2)},
+			},
+		})
 		mh2.onFile.Invoke(map[string]any{"type": "fileReadResult", "opID": 99, "errCode": 0, "data": "bad"})
 		mh2.onFile.Invoke(map[string]any{"type": "fileWriteChunkResult", "opID": 99, "errCode": 0})
 		p2.OpenFileHandles(context.Background(), platform.OpenOptions{}, func(_ []platform.FileHandle, err error) {
@@ -1924,5 +1956,26 @@ func TestStreamFileDialogsNoDeadlockInDoneAndLifecycle(t *testing.T) {
 	}
 	if !errors.Is(failOpenErr, platform.ErrUnavailable) || !errors.Is(failSaveErr, platform.ErrUnavailable) {
 		t.Fatalf("unstarted dialog errs: open=%v save=%v", failOpenErr, failSaveErr)
+	}
+	foundAbort777 := false
+	for _, id := range mh2.fileAborts {
+		if id == 777 {
+			foundAbort777 = true
+		}
+	}
+	if !foundAbort777 {
+		t.Fatalf("malformed saveName result did not emit fileWriteAbort(777): %v", mh2.fileAborts)
+	}
+	var gotRel1, gotRel88 bool
+	for _, id := range mh2.fileReleases {
+		switch id {
+		case 1:
+			gotRel1 = true
+		case 88:
+			gotRel88 = true
+		}
+	}
+	if !gotRel1 || !gotRel88 {
+		t.Fatalf("partially malformed open list did not release IDs 1 and 88: %v", mh2.fileReleases)
 	}
 }

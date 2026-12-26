@@ -1350,6 +1350,7 @@ def run_session_f_2a2b(browser, label: str, url: str, mode: str, tmp: Path) -> N
           window.__fsaSaveWrites = [];
           window.__fsaAborted = 0;
           window.__fsaQuotaFailNext = false;
+          window.__fsaQuotaFailCloseNext = false;
           window.showOpenFilePicker = async (opts) => {
             window.__fsaOpenCount += 1;
             const n = window.__fsaOpenCount;
@@ -1365,7 +1366,7 @@ def run_session_f_2a2b(browser, label: str, url: str, mode: str, tmp: Path) -> N
             if (n === 3) {
               throw Object.assign(new Error('blocked'), { name: 'SecurityError' });
             }
-            if (n === 4) {
+            if (n === 4 || n === 7) {
               throw Object.assign(new Error('needs gesture'), { name: 'NotAllowedError' });
             }
             const f2 = new File([new Uint8Array([1, 2, 3, 4])], 'relay-ok.bin', { type: 'application/octet-stream' });
@@ -1385,6 +1386,10 @@ def run_session_f_2a2b(browser, label: str, url: str, mode: str, tmp: Path) -> N
                     chunks.push(new Uint8Array(data));
                   },
                   async close() {
+                    if (window.__fsaQuotaFailCloseNext) {
+                      window.__fsaQuotaFailCloseNext = false;
+                      throw Object.assign(new Error('quota'), { name: 'QuotaExceededError' });
+                    }
                     const total = chunks.reduce((a, b) => a + b.byteLength, 0);
                     const merged = new Uint8Array(total);
                     let off = 0;
@@ -1462,25 +1467,37 @@ def run_session_f_2a2b(browser, label: str, url: str, mode: str, tmp: Path) -> N
         wait_for_marker(page, logs, 'SMOKE_F_OPEN_FILE idx=0 name="relay-ok.bin"', since=m)
         wait_for_marker(page, logs, "SMOKE_F_OPEN_DONE count=1", since=m)
 
-        # Hide() dismisses unclicked relayBar on open after NotAllowedError (using F8 -> or re-arm).
-        # Save 520 KiB via FSA mock and verify exact byte hash.
+        # Save 520 KiB via FSA mock and verify exact byte length and FNV-1a 32-bit hash.
         m = len(logs)
         page.keyboard.press("F2")
         wait_for_marker(page, logs, f"SMOKE_F_SAVE_DONE seq=1 name=\"smoke-save.bin\" bytes=532480 written=532480 fnv={save_expected_fnv} writeErr=<nil> closeErr=<nil>", since=m)
-        saved_len = page.evaluate("() => window.__fsaSaveWrites[0].byteLength")
-        assert saved_len == 520 * 1024, saved_len
+        saved_meta = page.evaluate("""() => {
+          const data = window.__fsaSaveWrites[0];
+          let h = 0x811c9dc5;
+          for (let i = 0; i < data.byteLength; i += 1) {
+            h ^= data[i];
+            h = Math.imul(h, 0x01000193) >>> 0;
+          }
+          return { len: data.byteLength, fnv: h.toString(16).padStart(8, '0') };
+        }""")
+        assert saved_meta == {"len": 520 * 1024, "fnv": save_expected_fnv}, saved_meta
 
-        # Simulated QuotaExceededError on writable.write aborts and prevents commit.
+        # Simulated QuotaExceededError on writable.write and writable.close map to ErrDataTooLarge and abort commit.
+        quota_msg = "platform: payload exceeds size or item count limit"
         page.evaluate("() => { window.__fsaQuotaFailNext = true; }")
         m = len(logs)
         page.keyboard.press("F2")
-        wait_for_marker(page, logs, "SMOKE_F_SAVE_DONE seq=2", since=m)
-        q_line = [ln for ln in logs[m:] if "SMOKE_F_SAVE_DONE seq=2" in ln][0]
-        assert "writeErr=<nil>" not in q_line and "closeErr=<nil>" not in q_line, q_line
-        assert page.evaluate("() => window.__fsaAborted >= 1") is True
+        q_line = wait_for_marker(page, logs, "SMOKE_F_SAVE_DONE seq=2", since=m)
+        assert f"writeErr={quota_msg}" in q_line and f"closeErr={quota_msg}" in q_line, q_line
+        page.evaluate("() => { window.__fsaQuotaFailCloseNext = true; }")
+        m = len(logs)
+        page.keyboard.press("F2")
+        qc_line = wait_for_marker(page, logs, "SMOKE_F_SAVE_DONE seq=3", since=m)
+        assert f"writeErr=<nil> closeErr={quota_msg}" in qc_line, qc_line
+        assert page.evaluate("() => window.__fsaAborted >= 2") is True
         assert page.evaluate("() => window.__fsaSaveWrites.length === 1") is True
 
-        # Keep handle open across hidden/visible check via F8 (reuse mock -> returns relay-ok.bin).
+        # Keep handle open across hidden/visible check via F8 (n=6 -> returns relay-ok.bin).
         m = len(logs)
         page.keyboard.press("F8")
         wait_for_marker(page, logs, "SMOKE_F_KEPT_READY", since=m)
@@ -1493,10 +1510,13 @@ def run_session_f_2a2b(browser, label: str, url: str, mode: str, tmp: Path) -> N
         wait_for_marker(page, logs, f'SMOKE_F_OPEN_FILE idx=1 name="{f2_path.name}" size=19 read=19 fnv={f2_fnv} err=<nil>', since=m)
         wait_for_marker(page, logs, "SMOKE_F_OPEN_DONE count=2", since=m)
 
-        # Save 520 KiB via Blob <a download> (active gesture from F2).
+        # Save 520 KiB via Blob <a download> (active gesture from F2) and verify exact downloaded bytes.
         m = len(logs)
-        page.keyboard.press("F2")
+        with page.expect_download(timeout=10000) as dl_f2_info:
+            page.keyboard.press("F2")
         wait_for_marker(page, logs, f"SMOKE_F_SAVE_DONE seq=1 name=\"smoke-save.bin\" bytes=532480 written=532480 fnv={save_expected_fnv} writeErr=<nil> closeErr=<nil>", since=m)
+        dl_f2_path = dl_f2_info.value.path()
+        assert dl_f2_path is not None and Path(dl_f2_path).read_bytes() == save_expected, f"({label}) F2 smoke-save.bin byte mismatch"
 
         # Wait >5s with NO page.evaluate()/input so transient user activation naturally expires
         # (Playwright's page.evaluate activates userGesture in Chromium/Firefox/WebKit).
@@ -1569,9 +1589,24 @@ def run_session_f_2a2b(browser, label: str, url: str, mode: str, tmp: Path) -> N
     page.keyboard.press("F12")
     wait_for_marker(page, logs, "SMOKE_F_KEPT_CLOSED", since=m_cl)
 
+    if mode == "chromium-fsa":
+        # Trigger NotAllowedError (n=7) -> relayBar, then verify Hide() (F6) dismisses
+        # the unclicked relayBar cleanly with ErrCanceled (zero focus steal).
+        m_relay = len(logs)
+        page.keyboard.press("F1")
+        page.wait_for_function("() => window.__ambiHostController.getState().relayActive === true", timeout=5000)
+        page.keyboard.press("F6")
+        wait_for_marker(page, logs, "SMOKE_F_HIDDEN", since=m_relay)
+        wait_for_marker(page, logs, "SMOKE_F_OPEN_ERR err=platform: operation canceled", since=m_relay)
+        assert page.evaluate("() => window.__ambiHostController.getState().relayActive") is False
+        assert page.evaluate("() => window.__ambiHostController.getState().canvasVisible") is False
+
     # 3. Two-phase exit zero-counter verification:
-    #    Phase 1: BEFORE triggering exit (width=652), verify runtime counters are already 0.
+    #    Phase 1: BEFORE triggering exit (width=652), verify runtime counters and worker pending handles are already 0.
     page.wait_for_timeout(100)
+    pre_exit_stats = request_worker_stats(page, "stats")
+    for k in ("pendingRaf", "pendingTimeouts", "pendingIntervals"):
+        assert pre_exit_stats[k] == 0, f"({label}:pre-exit) worker {k} != 0: {pre_exit_stats}"
     assert_host_clean_zero(page, f"{label}:pre-exit")
 
     #    Phase 2: Trigger exit (width=652) and verify workerFilesBeforeStop == 0 and LiveJSFuncs == 0.
@@ -1690,7 +1725,11 @@ def main() -> int:
         print(f"bfcache_verified={bfcache_verified}", flush=True)
         print(f"unload_verified={unload_verified}", flush=True)
         print("safari_native_gesture=unverified_requires_real_macos_safari", flush=True)
-        print("ALL PLAYWRIGHT CROSS-BROWSER 2A-2b ACCEPTANCE ASSERTIONS PASSED (0 SKIP)", flush=True)
+        if selected == valid:
+            print("ALL PLAYWRIGHT CROSS-BROWSER 2A-2b ACCEPTANCE ASSERTIONS PASSED (0 SKIP)", flush=True)
+        else:
+            subset = ",".join(sorted(selected))
+            print(f"SUBSET PLAYWRIGHT 2A-2b ACCEPTANCE ASSERTIONS PASSED browsers={subset}", flush=True)
         return 0
 
 

@@ -110,14 +110,18 @@ func (p *Platform) invokeFileDelivery(d filePendingDelivery, quitting bool) {
 	}
 }
 
-func (p *Platform) enqueueFileNotRunning(kind fileDialogKind, doneOpen func([]platform.FileHandle, error), doneSave func(platform.FileHandle, error)) {
+func (p *Platform) enqueueFileNotRunning(ctx context.Context, kind fileDialogKind, doneOpen func([]platform.FileHandle, error), doneSave func(platform.FileHandle, error)) {
 	switch p.state.Load() {
 	case platIdle:
+		err := platform.ErrUnavailable
+		if ctx != nil && ctx.Err() != nil {
+			err = platform.ErrCanceled
+		}
 		p.files.enqueuePendingDelivery(filePendingDelivery{
 			kind:     kind,
 			doneOpen: doneOpen,
 			doneSave: doneSave,
-			err:      platform.ErrUnavailable,
+			err:      err,
 		})
 		p.schedulePendingFileDrain()
 	case platRunning:
@@ -183,7 +187,7 @@ func (p *Platform) OpenFileHandles(ctx context.Context, opts platform.OpenOption
 		return
 	}
 	if !p.isRunning() {
-		p.enqueueFileNotRunning(fileDialogOpen, done, nil)
+		p.enqueueFileNotRunning(ctx, fileDialogOpen, done, nil)
 		return
 	}
 	parentWin := opts.Parent
@@ -214,7 +218,7 @@ func (p *Platform) SaveFileHandle(ctx context.Context, opts platform.SaveOptions
 		return
 	}
 	if !p.isRunning() {
-		p.enqueueFileNotRunning(fileDialogSave, nil, done)
+		p.enqueueFileNotRunning(ctx, fileDialogSave, nil, done)
 		return
 	}
 	parentWin := opts.Parent
@@ -280,24 +284,24 @@ func (p *Platform) parseJSFileMetaList(v js.Value) ([]webFileHandleMeta, bool) {
 		return nil, true
 	}
 	out := make([]webFileHandleMeta, 0, count)
+	valid := true
 	for i := range count {
 		item := v.Index(i)
 		if !isHostObject(item) {
-			return out, false
+			valid = false
+			continue
 		}
 		fid, ok := parseSafeJSUint(item.Get("workerFileID"), 1)
 		if !ok {
-			return out, false
+			valid = false
+			continue
 		}
-		name, ok := parseJSStringOpt(item.Get("name"), maxFileNameBytes*4)
-		if !ok {
+		name, nameOK := parseJSStringOpt(item.Get("name"), maxFileNameBytes*4)
+		mime, mimeOK := parseJSStringOpt(item.Get("mimeType"), 256)
+		if !nameOK || !mimeOK {
+			valid = false
 			out = append(out, webFileHandleMeta{workerFileID: fid})
-			return out, false
-		}
-		mime, ok := parseJSStringOpt(item.Get("mimeType"), 256)
-		if !ok {
-			out = append(out, webFileHandleMeta{workerFileID: fid})
-			return out, false
+			continue
 		}
 		sizeVal := int64(-1)
 		if rawSize, sizeOK := parseSafeJSUint(item.Get("size"), 0); sizeOK {
@@ -310,7 +314,7 @@ func (p *Platform) parseJSFileMetaList(v js.Value) ([]webFileHandleMeta, bool) {
 			size:         sizeVal,
 		})
 	}
-	return out, true
+	return out, valid
 }
 
 func (p *Platform) enqueueJSFileDialogResult(msg js.Value) {
@@ -348,6 +352,7 @@ func (p *Platform) enqueueJSFileDialogResult(msg js.Value) {
 		}
 		res.files = files
 	} else if errCode == FileErrNone {
+		res.hasRemoteSave = true
 		saveName, ok1 := parseJSStringOpt(msg.Get("saveName"), maxFileNameBytes*4)
 		saveMIME, ok2 := parseJSStringOpt(msg.Get("saveMIME"), 256)
 		if !ok1 || !ok2 {

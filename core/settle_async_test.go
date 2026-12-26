@@ -187,4 +187,28 @@ func TestSettleAsyncTimerReuseTimeoutAndBoundaryRecheck(t *testing.T) {
 	if !futureFired {
 		t.Fatal("preserved future timer must fire on follow-up Frame")
 	}
+
+	// 5. SettleSync drains synchronous work without blocking on in-flight background tasks.
+	hcSync := newAsyncTestHeadless(t, Div(), nil)
+	syncGate := make(chan struct{})
+	syncPostRan := false
+	hcSync.win.Run(func(cx *Cx) {
+		cx.Task("blocked", func(ctx TaskContext) func(*Cx) {
+			select {
+			case <-syncGate:
+			case <-ctx.Done():
+			}
+			return nil
+		})
+	})
+	hcSync.win.Post(func(*Cx) { syncPostRan = true })
+	hcSync.SettleSync()
+	if !syncPostRan || hcSync.win.async.pending.Load() != 1 {
+		t.Fatalf("SettleSync: syncPostRan=%v pending=%d, want true/1", syncPostRan, hcSync.win.async.pending.Load())
+	}
+	close(syncGate)
+	hcSync.Settle()
+	if hcSync.win.async.pending.Load() != 0 {
+		t.Fatalf("pending = %d after Settle, want 0", hcSync.win.async.pending.Load())
+	}
 }

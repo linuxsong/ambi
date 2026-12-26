@@ -668,6 +668,38 @@ func TestCxTaskLifecycleOrderingPanicsAndRace(t *testing.T) {
 		mu.Unlock()
 	}
 
+	// Explicit CancelTask cancels child ctx, clears tasks map, and releases pending; missing key is a no-op.
+	canceledExplicit := make(chan struct{})
+	hc.win.Run(func(cx *Cx) {
+		cx.Task("explicit-cancel", func(ctx TaskContext) func(*Cx) {
+			<-ctx.Done()
+			close(canceledExplicit)
+			return nil
+		})
+		if !cx.TaskRunning("explicit-cancel") {
+			t.Fatal("expected explicit-cancel task running")
+		}
+		cx.CancelTask("explicit-cancel")
+		if cx.TaskRunning("explicit-cancel") {
+			t.Fatal("CancelTask must immediately clear TaskRunning")
+		}
+		cx.CancelTask("nonexistent")
+	})
+	select {
+	case <-canceledExplicit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CancelTask did not cancel task ctx")
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		hc.app.drainExternalPosts()
+		return hc.win.async.pending.Load() == 0
+	}, "explicit-cancel task pending release")
+	app.withPhase(phaseBuild, func() {
+		assertLifecycleOpPhase(t, "Cx.CancelTask", phaseBuild.String(), func() {
+			winCx.CancelTask("explicit-cancel")
+		})
+	})
+
 	// CancelTask and component unmount cancel active tasks.
 	show := NewState(true)
 	canceledByUnmount := make(chan struct{})
@@ -727,6 +759,33 @@ func TestCxTaskLifecycleOrderingPanicsAndRace(t *testing.T) {
 	}, "1000 task replacements settled")
 	if finalCommit != totalGens {
 		t.Fatalf("finalCommit = %d, want %d", finalCommit, totalGens)
+	}
+
+	// UpdateLatest queued before window close invokes clearLatestSlot via onDrop.
+	hcDrop := newHeadlessCore(corebridge.HeadlessConfig{Root: Div()})
+	gotTC := make(chan TaskContext, 1)
+	dropGate := make(chan struct{})
+	hcDrop.win.Run(func(cx *Cx) {
+		cx.Task("drop-latest", func(ctx TaskContext) func(*Cx) {
+			gotTC <- ctx
+			<-dropGate
+			return nil
+		})
+	})
+	tc := <-gotTC
+	if !tc.UpdateLatest(func(*Cx) {}) {
+		t.Fatal("UpdateLatest before close must return true")
+	}
+	hcDrop.Close()
+	close(dropGate)
+	waitUntil(t, 2*time.Second, func() bool {
+		return hcDrop.win.async.pending.Load() == 0
+	}, "drop-latest worker pending == 0")
+	tc.entry.mu.Lock()
+	stillQueued := tc.entry.latestQueued || tc.entry.latest != nil
+	tc.entry.mu.Unlock()
+	if stillQueued {
+		t.Fatal("clearLatestSlot onDrop did not clear queued latest slot on window close")
 	}
 }
 

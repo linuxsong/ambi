@@ -363,6 +363,9 @@ func TestResourceD4469UniqueOwnershipAndZeroFalsePositives(t *testing.T) {
 		if !isUncatchablePanic(pvMut) {
 			t.Fatalf("Mutate(sameLivePtr) panic = %T (%v), want uncatchable resourceOwnershipError", pvMut, pvMut)
 		}
+		if err, ok := pvMut.(error); !ok || !strings.Contains(err.Error(), "MutateInPlace") {
+			t.Fatalf("resourceOwnershipError.Error() = %v, want hint mentioning MutateInPlace", pvMut)
+		}
 		if shared.closeCount.Load() != 0 {
 			t.Fatalf("disposer called on Mutate ownership violation: closeCount=%d", shared.closeCount.Load())
 		}
@@ -886,10 +889,15 @@ func TestResourceMutateInPlaceAndEvalSourceExceptionSafety(t *testing.T) {
 		drainUntilIdle(t, hc)
 	})
 
-	// 2. evalSource panic safety: commits deps read before panic, resets running & computedDepth, recovers on next State update.
+	// 2. evalSource panic safety: commits deps read before panic, resets running & computedDepth, recovers on next State update;
+	//    covers Computed/Selector Check->Clean truncation, Check->Dirty refresh, and markSubscriberCheckOnly -> markCheckIfClean.
 	t.Run("eval_source_panic_recovery_and_selector_check_path", func(t *testing.T) {
 		keySt := NewState(0)
+		bucketSt := NewState(0)
 		boom := NewState(false)
+		// Computed emits Check (dirty=false) to resourceSourceSub: bucketSt 0->1 keeps bucketSt/10 == 0 (Check->Clean),
+		// while 1->10 changes bucketSt/10 to 1 (Check->Dirty).
+		bucketComp := NewComputed(func(rc ReadContext) int { return bucketSt.Get(rc) / 10 })
 		sel := NewSelector(func(rc ReadContext) int { return keySt.Get(rc) })
 		var sourceCalls int
 
@@ -900,13 +908,14 @@ func TestResourceMutateInPlaceAndEvalSourceExceptionSafety(t *testing.T) {
 					func(rc ReadContext) (int, bool) {
 						sourceCalls++
 						isTwo := sel.Is(rc, 2)
+						b := bucketComp.Get(rc)
 						if boom.Get(rc) {
 							panic("source-boom")
 						}
 						if isTwo {
-							return 20, true
+							return 20 + b, true
 						}
-						return 10, true
+						return 10 + b, true
 					},
 					func(_ ResourceContext, k int) (int, error) { return k * 10, nil },
 				)
@@ -920,13 +929,28 @@ func TestResourceMutateInPlaceAndEvalSourceExceptionSafety(t *testing.T) {
 			t.Fatalf("initial data = %d, want 100", res.Peek().Data)
 		}
 
-		// Selector Check->Clean truncation: changing keySt from 0 -> 1 keeps sel.Is(rc, 2) == false.
+		// Computed Check->Clean truncation hits resourceSourceSub.checkDepsChanged() returning false.
 		callsBefore := sourceCalls
-		keySt.Set(1)
+		bucketSt.Set(1) // 1/10 == 0 (unchanged)
 		hc.app.drainPost()
 		if sourceCalls != callsBefore {
-			t.Fatalf("Selector Check->Clean did not truncate unchanged bucket: calls %d -> %d", callsBefore, sourceCalls)
+			t.Fatalf("Computed Check->Clean did not truncate unchanged dep: calls %d -> %d", callsBefore, sourceCalls)
 		}
+
+		// Computed Check->Dirty refresh hits resourceSourceSub.checkDepsChanged() returning true.
+		bucketSt.Set(10) // 10/10 == 1 (changed)
+		drainUntilIdle(t, hc)
+		if res.Peek().Data != 110 {
+			t.Fatalf("after Check->Dirty data = %d, want 110", res.Peek().Data)
+		}
+
+		// Selector markSubsCheckOnly hits selector.go:218 pendingReaction -> resourceSourceSub.markCheckIfClean().
+		res.sourceSub.state = computedClean
+		sel.sel.markSubsCheckOnly(nil)
+		if res.sourceSub.state != computedCheck {
+			t.Fatalf("markSubsCheckOnly did not transition resourceSourceSub to computedCheck: state=%v", res.sourceSub.state)
+		}
+		res.sourceSub.state = computedClean
 
 		// Trigger source panic: must restore computedDepth == 0, s.running == false, and keep read deps.
 		boom.Set(true)
@@ -943,8 +967,18 @@ func TestResourceMutateInPlaceAndEvalSourceExceptionSafety(t *testing.T) {
 			keySt.Set(2)
 		})
 		drainUntilIdle(t, hc)
-		if res.Peek().Data != 200 {
-			t.Fatalf("recovered data = %d, want 200", res.Peek().Data)
+		if res.Peek().Data != 210 {
+			t.Fatalf("recovered data = %d, want 210", res.Peek().Data)
+		}
+
+		// Verify Source[ResourceSnapshot[T]] adapter methods (isNilSource / readSource).
+		if res.isNilSource() {
+			t.Fatal("non-nil Resource must report isNilSource() == false")
+		}
+		var winCx *Cx
+		hc.win.Run(func(cx *Cx) { winCx = cx })
+		if got := res.readSource(winCx); got.Data != 210 {
+			t.Fatalf("readSource = %+v, want Data=210", got)
 		}
 
 		// After unmount, resourceSourceSub.dispose() unsubscribes all deps so source never runs again.
@@ -1199,6 +1233,21 @@ func TestResourceBatchUnmountAndBackground6cDiagnostics(t *testing.T) {
 			run.cancelAndClear()
 			wg.Wait()
 			hc.app.drainExternalPosts()
+		}
+
+		// Window close while a ReportProgress item is queued invokes clearProgressSlot onDrop.
+		hcDrop := newHeadlessCore(corebridge.HeadlessConfig{Root: Div()})
+		dropRun := &resourceRunBase{
+			win:             hcDrop.win,
+			onDrainProgress: func() {},
+		}
+		dropRun.reportProgress(hcDrop.app, 0.5, "queued")
+		hcDrop.Close()
+		dropRun.mu.Lock()
+		stillQueued := dropRun.progressQueued || dropRun.hasProgress
+		dropRun.mu.Unlock()
+		if stillQueued {
+			t.Fatal("clearProgressSlot onDrop did not clear queued progress slot on window close")
 		}
 	})
 }

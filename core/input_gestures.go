@@ -640,7 +640,7 @@ func (r *inputRouter) dispatchContextMenu(chain []NodeID, anchorID NodeID, filte
 		}
 		n := t.arena.resolve(id)
 		eligible := nodeEligibleForPointer(n)
-		if source == ContextMenuKeyboard {
+		if source == ContextMenuKeyboard || source == ContextMenuSemantic {
 			eligible = nodeEligibleForKeyOrAction(n)
 		}
 		if !eligible || !nodeHasContextMenuHandler(n) {

@@ -23,12 +23,14 @@ type pendingInputKind uint8
 const (
 	inputKindPointer pendingInputKind = iota + 1
 	inputKindKey
+	inputKindSemantic
 )
 
 type pendingInput struct {
-	kind    pendingInputKind
-	pointer PointerEvent
-	key     KeyEvent
+	kind     pendingInputKind
+	pointer  PointerEvent
+	key      KeyEvent
+	semantic semanticInput
 }
 
 type discreteFlushState struct {
@@ -341,6 +343,8 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			deferred = w.dispatchPointerSync(ev.pointer)
 		case inputKindKey:
 			deferred = w.dispatchKeySync(ev.key)
+		case inputKindSemantic:
+			_, deferred = w.dispatchSemanticSync(ev.semantic)
 		default:
 			continue
 		}
@@ -455,7 +459,7 @@ func resolveOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 		} else {
 			ov.ovDirty &^= ovDirtySubReconcile
 		}
-		if ov.ovDirty == 0 && ov.pendingInhMask == 0 && !childHasOverlayDirty {
+		if ov.ovDirty&^ovDirtySemantics == 0 && ov.pendingInhMask == 0 && !childHasOverlayDirty {
 			n.dirty &^= subDirtyOverlay
 		}
 		return false

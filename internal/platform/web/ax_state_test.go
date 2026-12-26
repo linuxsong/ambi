@@ -541,3 +541,244 @@ func TestAXActionEpochActionsAndSetValue(t *testing.T) {
 		t.Fatalf("truncateUTF8Bytes = %q (len=%d), want 6 valid bytes", clipped, len(clipped))
 	}
 }
+
+func TestAXR1NestedModalDisclosureAndModalAncestorBlock(t *testing.T) {
+	// P1-2: Nested modals always pick innermost modal (both focused and unfocused).
+	innerUnfoc := &platform.AXNode{ID: "inner-u", Role: "dialog", Modal: true, Children: []*platform.AXNode{{ID: "ib", Role: "button", Actions: []string{"press"}}}}
+	outerUnfoc := &platform.AXNode{ID: "outer-u", Role: "dialog", Modal: true, Children: []*platform.AXNode{innerUnfoc}}
+	s := newActiveAXState()
+	p, ok, _ := s.sync(&platform.AXNode{ID: "r1", Role: "window", Children: []*platform.AXNode{outerUnfoc}})
+	if !ok || p.modalNodeID != s.bySemanticID["inner-u"].id {
+		t.Fatalf("unfocused nested modal picked %d, want inner-u=%d", p.modalNodeID, s.bySemanticID["inner-u"].id)
+	}
+
+	innerFoc := &platform.AXNode{ID: "inner-f", Role: "dialog", Modal: true, Children: []*platform.AXNode{{ID: "ifb", Role: "button", Focused: true, Actions: []string{"press"}}}}
+	outerFoc := &platform.AXNode{ID: "outer-f", Role: "dialog", Modal: true, Children: []*platform.AXNode{innerFoc}}
+	sf := newActiveAXState()
+	pf, ok, _ := sf.sync(&platform.AXNode{ID: "r2", Role: "window", Children: []*platform.AXNode{outerFoc}})
+	if !ok || pf.modalNodeID != sf.bySemanticID["inner-f"].id {
+		t.Fatalf("focused nested modal picked %d, want inner-f=%d", pf.modalNodeID, sf.bySemanticID["inner-f"].id)
+	}
+
+	// P1-5: Cross-subtree popup ancestor outside modal must NOT be allowed by modal guard.
+	opt := &platform.AXNode{ID: "opt-x", Role: "row", Actions: []string{"select"}}
+	pop := &platform.AXNode{ID: "pop-x", Role: "listbox", Children: []*platform.AXNode{opt}}
+	popAnc := &platform.AXNode{ID: "pop-anc", Role: "group", Label: "PortalHost", Children: []*platform.AXNode{pop}}
+	cb := &platform.AXNode{ID: "cb-x", Role: "combobox", Focused: true, ActiveDescendantID: "opt-x"}
+	dlg := &platform.AXNode{ID: "dlg-x", Role: "dialog", Modal: true, Children: []*platform.AXNode{cb}}
+	sm := newActiveAXState()
+	_, _, _ = sm.sync(&platform.AXNode{ID: "rm", Role: "window", Children: []*platform.AXNode{dlg, popAnc}})
+	if !sm.isAllowedByModal(sm.bySemanticID["opt-x"].id) {
+		t.Fatal("opt-x inside popup must be allowed")
+	}
+	if sm.isAllowedByModal(sm.bySemanticID["pop-anc"].id) {
+		t.Fatal("popup ancestor outside modal must be blocked by isAllowedByModal")
+	}
+
+	// P1-6: Pure disclosure (expand/collapse only, no press) click fallback.
+	disc := &platform.AXNode{ID: "disc", Role: "treeitem", Expanded: new(false), Actions: []string{"expand", "collapse"}}
+	sd := newActiveAXState()
+	_, _, _ = sd.sync(&platform.AXNode{ID: "rd", Role: "window", Children: []*platform.AXNode{disc}})
+	de := sd.bySemanticID["disc"]
+	if _, act, ok := sd.resolveAction(de.id, de.actionEpoch, AXActionClick); !ok || act != "expand" {
+		t.Fatalf("collapsed disclosure click = (%q, %t), want expand", act, ok)
+	}
+	disc2 := *disc
+	disc2.Expanded = new(true)
+	_, _, _ = sd.sync(&platform.AXNode{ID: "rd", Role: "window", Children: []*platform.AXNode{&disc2}})
+	if _, act, ok := sd.resolveAction(de.id, de.actionEpoch, AXActionClick); !ok || act != "collapse" {
+		t.Fatalf("expanded disclosure click = (%q, %t), want collapse", act, ok)
+	}
+}
+
+func TestAXR1Pinned768PriorityDAGCycleDepthAndDupID(t *testing.T) {
+	// P1-7: cap / cap+1 pinned priority + DAG shared node not double-charged + never wipes whole tree.
+	makeChain := func(prefix string, length int, leaf *platform.AXNode) *platform.AXNode {
+		cur := leaf
+		for i := length - 1; i >= 0; i-- {
+			cur = &platform.AXNode{ID: fmt.Sprintf("%s-%d", prefix, i), Role: "group", Label: "g", Children: []*platform.AXNode{cur}}
+		}
+		return cur
+	}
+	filler := make([]*platform.AXNode, 0, MaxAXNodes+20)
+	for i := range MaxAXNodes {
+		filler = append(filler, &platform.AXNode{ID: fmt.Sprintf("f%d", i), Role: "statictext", Label: "f"})
+	}
+	sharedLeaf := &platform.AXNode{ID: "shared-foc", Role: "button", Focused: true, ActiveDescendantID: "ad-hi", Actions: []string{"press"}}
+	activeModal := &platform.AXNode{ID: "act-m", Role: "dialog", Modal: true, Children: []*platform.AXNode{sharedLeaf}}
+	visitedLowModal := &platform.AXNode{ID: "vis-lm", Role: "dialog", Modal: true}
+	// Add a long low-priority unfocused modal chain (>768), a visited secondary modal,
+	// a high-priority active modal + focused chain, and an ActiveDescendant target.
+	lowModal := makeChain("lm", MaxAXPinnedNodes+10, &platform.AXNode{ID: "low-m", Role: "dialog", Modal: true})
+	highChain := makeChain("hf", 3, activeModal)
+	adTarget := &platform.AXNode{ID: "ad-hi", Role: "option", Label: "HighTarget"}
+	filler = append([]*platform.AXNode{visitedLowModal}, filler...)
+	filler = append(filler, lowModal, highChain, sharedLeaf, adTarget)
+	root := &platform.AXNode{ID: "pr", Role: "window", Children: filler}
+
+	sp := newActiveAXState()
+	pp, ok, ov := sp.sync(root)
+	if !ok || ov || !pp.fullReset {
+		t.Fatalf("pinned priority sync = (ok=%t, ov=%t, fullReset=%t)", ok, ov, pp.fullReset)
+	}
+	if len(sp.byID) == 0 || len(sp.byID) > MaxAXNodes {
+		t.Fatalf("surviving nodes = %d invalid", len(sp.byID))
+	}
+	if sp.bySemanticID["shared-foc"] == nil || pp.focusNodeID == 0 {
+		t.Fatal("high-priority focused node was evicted by low-priority chain")
+	}
+	if sp.bySemanticID["ad-hi"] == nil {
+		t.Fatal("T3 ActiveDescendant target was evicted")
+	}
+
+	// P1-7: DAG reserveBudget must not double-count shared pinned pointer; releaseBudget restores counts.
+	dagNode := &platform.AXNode{ID: "dag", Role: "button"}
+	regNode := &platform.AXNode{ID: "reg", Role: "button"}
+	ws := sp.newWalkState(true, map[*platform.AXNode]struct{}{dagNode: {}})
+	pk, ok1 := ws.reserveBudget(dagNode)
+	if !ok1 || ws.pinnedUsed != 1 {
+		t.Fatalf("first pinned reserve = (%t, %d)", ok1, ws.pinnedUsed)
+	}
+	if _, ok2 := ws.reserveBudget(dagNode); !ok2 || ws.pinnedUsed != 1 {
+		t.Fatalf("second shared pinned reserve double-counted: (%t, %d)", ok2, ws.pinnedUsed)
+	}
+	rk, ok3 := ws.reserveBudget(regNode)
+	if !ok3 || ws.regularUsed != 1 {
+		t.Fatalf("regular reserve = (%t, %d)", ok3, ws.regularUsed)
+	}
+	ws.releaseBudget(dagNode, pk)
+	ws.releaseBudget(regNode, rk)
+	if ws.pinnedUsed != 0 || ws.regularUsed != 0 || len(ws.pinnedClaimed) != 0 {
+		t.Fatalf("releaseBudget leaked counters: pinned=%d regular=%d claimed=%d", ws.pinnedUsed, ws.regularUsed, len(ws.pinnedClaimed))
+	}
+
+	// P1-8: table -> group -> table self-cycle must terminate cleanly without stack overflow.
+	tbl := &platform.AXNode{ID: "cyc-tbl", Role: "table", Label: "Cycle"}
+	grp := &platform.AXNode{ID: "cyc-grp", Role: "group", Label: "Wrap", Children: []*platform.AXNode{tbl}}
+	tbl.Children = []*platform.AXNode{grp}
+	sc := newActiveAXState()
+	if _, ok, _ := sc.sync(tbl); !ok {
+		t.Fatal("cyclic table failed to sync")
+	}
+
+	// MaxAXDepth = 256 boundary truncation.
+	deep := &platform.AXNode{ID: "deep-end", Role: "button"}
+	for i := MaxAXDepth + 5; i >= 0; i-- {
+		deep = &platform.AXNode{ID: fmt.Sprintf("d%d", i), Role: "group", Children: []*platform.AXNode{deep}}
+	}
+	sd := newActiveAXState()
+	if _, ok, _ := sd.sync(deep); !ok || sd.bySemanticID["deep-end"] != nil {
+		t.Fatal("node past MaxAXDepth should be truncated")
+	}
+
+	// P1-8: Duplicate semanticID within same frame keeps primary in bySemanticID;
+	// when primary disappears, surviving node reclaims semanticID on next frame.
+	dupA := &platform.AXNode{ID: "dup", Role: "button", Label: "A", Actions: []string{"press"}}
+	dupB := &platform.AXNode{ID: "dup", Role: "button", Label: "B", Actions: []string{"press"}}
+	sdup := newActiveAXState()
+	_, _, _ = sdup.sync(&platform.AXNode{ID: "dr", Role: "window", Children: []*platform.AXNode{dupA, dupB}})
+	primary := sdup.bySemanticID["dup"]
+	if primary == nil || primary.attrs["aria-label"] != "A" {
+		t.Fatalf("primary duplicate lost: %+v", primary)
+	}
+	// Identical DAG pointer [n, n] must not produce duplicate childIDs.
+	dagRoot := &platform.AXNode{ID: "dgr", Role: "window", Children: []*platform.AXNode{dupA, dupA}}
+	sdag := newActiveAXState()
+	_, _, _ = sdag.sync(dagRoot)
+	if len(sdag.bySemanticID["dgr"].childIDs) == 2 && sdag.bySemanticID["dgr"].childIDs[0] == sdag.bySemanticID["dgr"].childIDs[1] {
+		t.Fatalf("DAG [n,n] produced duplicate childIDs: %v", sdag.bySemanticID["dgr"].childIDs)
+	}
+	// A disappears, B takes over.
+	_, _, _ = sdup.sync(&platform.AXNode{ID: "dr", Role: "window", Children: []*platform.AXNode{dupB}})
+	if got := sdup.bySemanticID["dup"]; got == nil || got.attrs["aria-label"] != "B" {
+		t.Fatalf("B did not reclaim semanticID dup: %+v", got)
+	}
+}
+
+func TestAXR1StateGatingAnonymousDataListActiveDescClearRelDirtyAndClip(t *testing.T) {
+	// P2-1: Read-only display group, button, and heading must NOT emit invalid aria-readonly/required/selected.
+	s := newActiveAXState()
+	root := &platform.AXNode{
+		ID: "rg", Role: "window",
+		Children: []*platform.AXNode{
+			{ID: "ro-btn", Role: "button", Label: "B", ReadOnly: true, Required: true, Selected: true},
+			{ID: "ro-hd", Role: "heading", Level: 1, ReadOnly: true, Required: true, Selected: true},
+			{ID: "ro-dt", Role: "datefield", ReadOnly: true, Required: true},
+		},
+	}
+	p, _, _ := s.sync(root)
+	for _, id := range []string{"ro-btn", "ro-hd", "ro-dt"} {
+		u, _ := upsertBySemID(s, p, id)
+		for _, bad := range []string{"aria-readonly", "aria-required", "aria-selected"} {
+			if _, has := u.attrs[bad]; has {
+				t.Fatalf("%s unexpectedly emitted %s: %v", id, bad, u.attrs)
+			}
+		}
+	}
+
+	// P2-3: Anonymous table dataList (ID == "") still transfers ActiveDescendantID and Multiselectable to grid.
+	row := &platform.AXNode{ID: "anon-row", Role: "row", Actions: []string{"select"}}
+	anonDL := &platform.AXNode{Role: "list", Multiselectable: true, ActiveDescendantID: "anon-row", Children: []*platform.AXNode{row}}
+	tbl := &platform.AXNode{ID: "anon-grid", Role: "table", Children: []*platform.AXNode{anonDL}}
+	st := newActiveAXState()
+	pt, _, _ := st.sync(&platform.AXNode{ID: "tr", Role: "window", Children: []*platform.AXNode{tbl}})
+	gu, _ := upsertBySemID(st, pt, "anon-grid")
+	if gu.attrs["aria-multiselectable"] != "true" || gu.activeDescID != st.bySemanticID["anon-row"].id {
+		t.Fatalf("anonymous dataList inheritance failed: %+v", gu)
+	}
+
+	// P2-5: relDirty penetrates skipped owner subtree when target disappears; clearing ActiveDescendantID wipes owns/controls.
+	opt := &platform.AXNode{ID: "p-opt", Role: "row", Actions: []string{"select"}}
+	pop := &platform.AXNode{ID: "p-box", Role: "listbox", Children: []*platform.AXNode{opt}}
+	cb := &platform.AXNode{ID: "p-cb", Role: "combobox", ActiveDescendantID: "p-opt"}
+	ownerBranch := &platform.AXNode{ID: "p-wrap", Role: "group", Label: "Wrap", Children: []*platform.AXNode{cb}}
+	sr := newActiveAXState()
+	_, _, _ = sr.sync(&platform.AXNode{ID: "rr", Role: "window", Children: []*platform.AXNode{ownerBranch, pop}})
+	if sr.bySemanticID["p-cb"].activeDescNodeID == 0 || len(sr.bySemanticID["p-cb"].ownsIDs) != 1 {
+		t.Fatal("initial portal relation missing")
+	}
+	// ownerBranch pointer is unchanged (skipped), popup disappears -> relDirty must emit p-cb update.
+	pr2, send2, _ := sr.sync(&platform.AXNode{ID: "rr", Role: "window", Children: []*platform.AXNode{ownerBranch}})
+	if !send2 {
+		t.Fatal("expected relDirty patch when portal target disappeared")
+	}
+	if u, ok := upsertBySemID(sr, pr2, "p-cb"); !ok || u.activeDescID != 0 || len(u.ownsIDs) != 0 || len(u.controlsIDs) != 0 {
+		t.Fatalf("p-cb relation not cleared via relDirty: ok=%t u=%+v", ok, u)
+	}
+	// Re-establish then clear ActiveDescendantID on owner.
+	_, _, _ = sr.sync(&platform.AXNode{ID: "rr", Role: "window", Children: []*platform.AXNode{ownerBranch, pop}})
+	cbCleared := *cb
+	cbCleared.ActiveDescendantID = ""
+	_, _, _ = sr.sync(&platform.AXNode{ID: "rr", Role: "window", Children: []*platform.AXNode{&cbCleared, pop}})
+	ce := sr.bySemanticID["p-cb"]
+	if ce.activeDescNodeID != 0 || len(ce.ownsIDs) != 0 || len(ce.controlsIDs) != 0 {
+		t.Fatalf("clearing ActiveDescendantID left stale relation fields: %+v", ce)
+	}
+
+	// P2-6: axClip clips visible scroller children and collapses offscreen nodes to (0,0,0,0), passing scroller=true.
+	inChild := &platform.AXNode{ID: "in", Role: "button", X: 10, Y: 10, W: 50, H: 60}
+	outChild := &platform.AXNode{ID: "out", Role: "button", X: 0, Y: 500, W: 40, H: 20}
+	sc := &platform.AXNode{ID: "sc", Role: "scrollarea", Scroller: true, X: 0, Y: 0, W: 100, H: 40, ShiftY: -10, Children: []*platform.AXNode{inChild, outChild}}
+	sclip := newActiveAXState()
+	pc, _, _ := sclip.sync(&platform.AXNode{ID: "cr", Role: "window", Children: []*platform.AXNode{sc}})
+	scu, _ := upsertBySemID(sclip, pc, "sc")
+	inu, _ := upsertBySemID(sclip, pc, "in")
+	outu, _ := upsertBySemID(sclip, pc, "out")
+	if !scu.scroller {
+		t.Fatal("scroller=true not propagated")
+	}
+	if inu.h != 40 {
+		t.Fatalf("clipped inChild height = %v, want 40", inu.h)
+	}
+	if outu.w != 0 || outu.h != 0 {
+		t.Fatalf("offscreen outChild should collapse to 0x0, got %vx%v", outu.w, outu.h)
+	}
+
+	// P1-1: deactivate preserves monotonic patchSeq, curGen, and nextNodeID.
+	prevSeq, prevGen, prevNext := sclip.patchSeq, sclip.curGen, sclip.nextNodeID
+	sclip.deactivate()
+	if sclip.active || sclip.patchSeq != prevSeq || sclip.curGen != prevGen || sclip.nextNodeID != prevNext {
+		t.Fatalf("deactivate reset watermarks: seq=%d/%d gen=%d/%d next=%d/%d",
+			sclip.patchSeq, prevSeq, sclip.curGen, prevGen, sclip.nextNodeID, prevNext)
+	}
+}

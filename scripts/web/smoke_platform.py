@@ -1654,9 +1654,36 @@ def run_session_g1_aria(browser, label: str, url: str, expect_backend: str, use_
       };
     }""")
     assert sentinel_info and sentinel_info["hidden"] is False and sentinel_info["tabIndex"] == 0 and sentinel_info["beforeCanvas"], sentinel_info
-    page.evaluate("() => document.querySelector('button.ambi-ax-sentinel').focus()")
-    page.wait_for_timeout(80)
+    # Real Tab enters sentinel from a preceding control, Tab leaves onto <canvas>, Shift+Tab leaves back (no WCAG 2.1.2 trap).
+    page.evaluate("""() => {
+      const s = document.querySelector('button.ambi-ax-sentinel');
+      const pre = document.createElement('button');
+      pre.id = 'pre-sentinel-probe';
+      pre.type = 'button';
+      pre.tabIndex = 0;
+      pre.textContent = 'Pre';
+      s.parentNode.insertBefore(pre, s);
+      pre.focus();
+    }""")
+    page.keyboard.press("Tab")
+    act1 = page.evaluate("() => ({ tag: document.activeElement?.tagName, cls: document.activeElement?.className, id: document.activeElement?.id })")
+    assert act1["cls"] == "ambi-ax-sentinel", act1
+    page.wait_for_timeout(60)
     assert page.evaluate("() => window.__ambiHostController.getState().ariaActive") is False
+    page.keyboard.press("Shift+Tab")
+    act_back = page.evaluate("() => ({ tag: document.activeElement?.tagName, cls: document.activeElement?.className, id: document.activeElement?.id })")
+    assert act_back["id"] == "pre-sentinel-probe", act_back
+    page.keyboard.press("Tab")
+    act_re = page.evaluate("() => ({ tag: document.activeElement?.tagName, cls: document.activeElement?.className, id: document.activeElement?.id })")
+    assert act_re["cls"] == "ambi-ax-sentinel", act_re
+    page.keyboard.press("Tab")
+    act2 = page.evaluate("() => ({ tag: document.activeElement?.tagName, cls: document.activeElement?.className, id: document.activeElement?.id })")
+    assert act2["tag"] == "CANVAS", act2
+    page.evaluate("() => { document.getElementById('pre-sentinel-probe')?.focus(); }")
+    page.keyboard.press("Tab")
+    act3 = page.evaluate("() => ({ tag: document.activeElement?.tagName, cls: document.activeElement?.className, id: document.activeElement?.id })")
+    assert act3["cls"] == "ambi-ax-sentinel", act3
+    page.evaluate("() => { document.getElementById('pre-sentinel-probe')?.remove(); }")
 
     # Activate via Enter keydown on sentinel.
     m_act = len(logs)
@@ -1664,7 +1691,7 @@ def run_session_g1_aria(browser, label: str, url: str, expect_backend: str, use_
     wait_for_marker(page, logs, "SMOKE_G1_PUB_CHANGED active=true", since=m_act)
     page.wait_for_function("() => document.querySelectorAll('.ambi-aria-layer [role=\"button\"]').length === 1", timeout=5000)
 
-    # 2. Representative roles: toggle button aria-pressed, grid + dataList role="none" + aux group kept, slider range input.
+    # 2. Representative roles: toggle button aria-pressed, grid + dataList role="none" + aux group kept, slider range input, and real rects.
     dom_check = page.evaluate("""() => {
       const layer = document.querySelector('.ambi-aria-layer');
       const btn = layer.querySelector('[role="button"]');
@@ -1674,6 +1701,8 @@ def run_session_g1_aria(browser, label: str, url: str, expect_backend: str, use_
       const slider = layer.querySelector('input[type="range"]');
       const livePolite = document.querySelector('[aria-live="polite"]');
       const liveAssertive = document.querySelector('[aria-live="assertive"]');
+      const lr = layer.getBoundingClientRect();
+      const br = btn?.getBoundingClientRect();
       return {
         btnPressed: btn?.getAttribute('aria-pressed'),
         btnHasChecked: btn?.hasAttribute('aria-checked'),
@@ -1685,12 +1714,14 @@ def run_session_g1_aria(browser, label: str, url: str, expect_backend: str, use_
         sliderStep: slider?.step,
         sliderVal: slider?.value,
         liveExternal: Boolean(livePolite && liveAssertive && !layer.contains(livePolite) && !layer.contains(liveAssertive)),
+        btnRectRel: br ? [Math.round(br.left - lr.left), Math.round(br.top - lr.top), Math.round(br.width), Math.round(br.height)] : null,
       };
     }""")
     assert dom_check["btnPressed"] == "false" and dom_check["btnHasChecked"] is False, dom_check
     assert dom_check["gridRowCount"] == "11" and dom_check["hasNone"] is True and dom_check["auxLabel"] == "Summary", dom_check
     assert dom_check["sliderMin"] == "0" and dom_check["sliderMax"] == "100" and dom_check["sliderStep"] == "any" and dom_check["sliderVal"] == "42", dom_check
     assert dom_check["liveExternal"] is True, dom_check
+    assert dom_check["btnRectRel"] == [20, 20, 120, 36], dom_check
 
     # 3. Modal + cross-subtree popup listbox (opt2) + assertive Announce not silenced by modal inert.
     m_mod = len(logs)
@@ -1707,6 +1738,9 @@ def run_session_g1_aria(browser, label: str, url: str, expect_backend: str, use_
       const opts = pop ? Array.from(pop.querySelectorAll('[role="option"]')) : [];
       const opt2 = opts.find((e) => e.getAttribute('aria-label') === 'Opt2');
       const assertive = document.querySelector('[aria-live="assertive"]');
+      const lr = layer.getBoundingClientRect();
+      const cbr = cb?.getBoundingClientRect();
+      const popr = pop?.getBoundingClientRect();
       return {
         btnInert: Boolean(btn?.inert),
         popInert: Boolean(pop?.inert),
@@ -1714,11 +1748,14 @@ def run_session_g1_aria(browser, label: str, url: str, expect_backend: str, use_
         cbControlsPop: Boolean(cb && pop && cb.getAttribute('aria-controls') === pop.id),
         opt2Exists: Boolean(opt2),
         liveText: assertive?.textContent || "",
+        cbRectRel: cbr ? [Math.round(cbr.left - lr.left), Math.round(cbr.top - lr.top)] : null,
+        popRectRel: popr ? [Math.round(popr.left - lr.left), Math.round(popr.top - lr.top)] : null,
       };
     }""")
     assert mod_check["btnInert"] is True and mod_check["popInert"] is False, mod_check
     assert mod_check["cbOwnsPop"] is True and mod_check["cbControlsPop"] is True, mod_check
     assert mod_check["opt2Exists"] is True and mod_check["liveText"] == "Modal Alert", mod_check
+    assert mod_check["cbRectRel"] == [10, 10] and mod_check["popRectRel"] == [220, 200], mod_check
 
     m_opt = len(logs)
     page.evaluate("""() => {
@@ -1742,9 +1779,9 @@ def run_session_g1_aria(browser, label: str, url: str, expect_backend: str, use_
         cdp.send("Input.insertText", {"text": "你好"})
         wait_for_marker(page, logs, 'SMOKE_TEXT text="你好"', since=m_ime)
     else:
+        assert page.evaluate("() => document.activeElement?.tagName === 'TEXTAREA'") is True
         page.evaluate("""() => {
           const ta = document.querySelector('textarea');
-          ta.focus();
           ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: '' }));
           ta.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: '你好' }));
           ta.value = '你好';
@@ -1757,9 +1794,9 @@ def run_session_g1_aria(browser, label: str, url: str, expect_backend: str, use_
     wait_for_marker(page, logs, "SMOKE_G1_TEXT open=false", since=m_close_tf)
     page.wait_for_function("() => document.activeElement?.getAttribute('aria-label') === 'Toggle G1'", timeout=5000)
 
-    # 5. Virtual scrolling burst reports 0 longtask (>50ms).
+    # 5. Virtual scrolling burst reports 0 longtask (>50ms) using F7 (avoid browser reload F5).
     m_scr = len(logs)
-    page.keyboard.press("F5")
+    page.keyboard.press("F7")
     wait_for_marker(page, logs, "SMOKE_G1_SCROLL_DONE steps=20", since=m_scr)
     page.wait_for_timeout(120)
     long_tasks = page.evaluate("() => window.__longTasks || 0")

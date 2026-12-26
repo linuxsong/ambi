@@ -11,6 +11,7 @@ import (
 	"syscall/js"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -2145,5 +2146,45 @@ func TestWindowAXLifecycleAndAnnounce(t *testing.T) {
 	}
 	if len(mh2.axClears) < 2 {
 		t.Fatalf("expected pendingClear + deactivate axClear, got %v", mh2.axClears)
+	}
+
+	// P1-1: MsgAXActivate(false) -> MsgAXActivate(true) must keep monotonic patchSeq (strictly increasing).
+	mh3 := newMockHost(map[string]any{
+		"width": 200, "height": 200, "scale": 1, "physWidth": 200, "physHeight": 200,
+		"focused": true, "docVisible": true,
+	})
+	defer mh3.release()
+	p3 := newWithHost(mh3.obj)
+	h3 := &axTestHandler{allowText: true}
+	var seqBefore, seqAfter uint64
+	if err := p3.Run(func() {
+		w3, err := p3.NewWindow(platform.WindowOptions{}, h3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mh3.sendBytes(EncodeAXActivate(true))
+		p3.Post(func() {
+			w3.SetAccessibility(&platform.AXNode{ID: "k1", Role: "window"})
+			ann3 := w3.(platform.Announcer)
+			if ann3.Announce(strings.Repeat("😀", MaxAXValueBytes/2), false) != platform.AnnounceDelivered {
+				t.Fatal("expected AnnounceDelivered")
+			}
+			seqBefore = w3.(*Window).ax.patchSeq
+			mh3.sendBytes(EncodeAXActivate(false))
+			mh3.sendBytes(EncodeAXActivate(true))
+			p3.Post(func() {
+				w3.SetAccessibility(&platform.AXNode{ID: "k2", Role: "window"})
+				seqAfter = w3.(*Window).ax.patchSeq
+				p3.Quit()
+			})
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if seqAfter <= seqBefore {
+		t.Fatalf("patchSeq regressed across deactivate/reactivate: %d -> %d", seqBefore, seqAfter)
+	}
+	if len(mh3.axAnnounces) != 1 || !utf8.ValidString(mh3.axAnnounces[0].msg) || len(mh3.axAnnounces[0].msg) > MaxAXValueBytes {
+		t.Fatalf("announced UTF-8 invalid or oversized: %d bytes", len(mh3.axAnnounces[0].msg))
 	}
 }

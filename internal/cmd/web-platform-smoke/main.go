@@ -477,7 +477,7 @@ func (a *smokeApp) handleSessionG1Key(key string) {
 		a.win.SetTextInput(nil)
 		a.publishSessionG1Tree(0)
 		fmt.Println("SMOKE_G1_TEXT open=false")
-	case "f5":
+	case "f7":
 		for i := range 20 {
 			a.publishSessionG1Tree(float32(-i * 12))
 		}

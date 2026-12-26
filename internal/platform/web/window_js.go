@@ -514,6 +514,7 @@ func (p *axPatch) toJSMap() map[string]any {
 			"tag":           u.tag,
 			"role":          u.role,
 			"text":          u.text,
+			"scroller":      u.scroller,
 			"actionEpoch":   float64(u.actionEpoch),
 			"winX":          float64(u.winX),
 			"winY":          float64(u.winY),
@@ -557,7 +558,7 @@ func uint32SliceToAny(ids []uint32) []any {
 // SetAccessibility updates the retained semantic root and emits an incremental
 // ARIA patch when the window is active and presentable.
 func (w *Window) SetAccessibility(root *platform.AXNode) {
-	if w == nil || w.closed || !w.ax.active || w.plat.quitRequested.Load() || w.plat.fatalShown.Load() {
+	if !w.PublishesAccessibility() {
 		return
 	}
 	if !w.ax.stageRoot(root, w.canPresent()) {
@@ -607,7 +608,7 @@ func (w *Window) flushAX(forceFull bool) {
 }
 
 func (w *Window) flushAXResetIfPresentable() {
-	if w == nil || w.closed || !w.ax.active || !w.canPresent() || w.plat.quitRequested.Load() || w.plat.fatalShown.Load() {
+	if !w.PublishesAccessibility() || !w.canPresent() {
 		return
 	}
 	if w.ax.consumePendingClear() {
@@ -640,14 +641,14 @@ func (w *Window) handleAXActivate(msg ControlMessage) {
 		return
 	}
 	w.emitAXClear()
-	w.ax = webAXState{}
+	w.ax.deactivate()
 	if notifier, ok := w.handler.(interface{ AccessibilityPublicationChanged() }); ok {
 		notifier.AccessibilityPublicationChanged()
 	}
 }
 
 func (w *Window) acceptsAXInput() bool {
-	return w.acceptsInput() && w.ax.active && !w.plat.quitRequested.Load() && !w.plat.fatalShown.Load()
+	return w.acceptsInput() && w.PublishesAccessibility()
 }
 
 func (w *Window) handleAXAction(msg ControlMessage) {

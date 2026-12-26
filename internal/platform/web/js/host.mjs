@@ -47,23 +47,34 @@ const SLIDER_STEP_KEYS = new Set([
   "PageDown",
 ]);
 const GLOBAL_ARIA_ATTRS = [
-  "aria-label",
-  "aria-description",
-  "aria-describedby",
-  "aria-roledescription",
-  "aria-hidden",
-  "aria-live",
   "aria-atomic",
+  "aria-braillelabel",
+  "aria-brailleroledescription",
   "aria-busy",
+  "aria-controls",
+  "aria-current",
+  "aria-describedby",
+  "aria-description",
+  "aria-details",
   "aria-disabled",
+  "aria-dropeffect",
+  "aria-errormessage",
+  "aria-flowto",
+  "aria-grabbed",
+  "aria-haspopup",
+  "aria-hidden",
+  "aria-invalid",
+  "aria-keyshortcuts",
+  "aria-label",
+  "aria-labelledby",
+  "aria-live",
+  "aria-modal",
+  "aria-owns",
+  "aria-relevant",
+  "aria-roledescription",
+  "aria-activedescendant",
   "aria-readonly",
   "aria-required",
-  "aria-invalid",
-  "aria-modal",
-  "aria-controls",
-  "aria-owns",
-  "aria-activedescendant",
-  "aria-current",
 ];
 let nextHostInstanceID = 0;
 
@@ -1228,7 +1239,7 @@ function createFocusArbiter(deps) {
 
   function isPasteTarget(target) {
     if (target == null) return false;
-    return target === getCanvas() || Boolean(getTextBridge()?.isOwnNode(target));
+    return target === getCanvas() || Boolean(getTextBridge()?.isOwnNode(target)) || Boolean(getAriaBridge()?.isOwnNode(target));
   }
 
   return {
@@ -1273,11 +1284,24 @@ function createAriaBridge(deps) {
   let awaitingAXReset = false;
   let appliedFocusNodeID = 0;
   let appliedModalNodeID = 0;
-  let appliedModalExempt = new Set();
+  let appliedModalInertBypass = new Set();
+  let appliedModalInteractive = new Set();
   const ariaNodes = new Map();
   const elToNodeID = new WeakMap();
   const inertElements = new Set();
   const announceTimers = new Map();
+
+  function lookupLiveRec(el) {
+    if (!el) return null;
+    const id = elToNodeID.get(el);
+    if (id === undefined) return null;
+    const rec = ariaNodes.get(id);
+    return rec && rec.el === el ? rec : null;
+  }
+
+  function isAllowedByModal(id) {
+    return appliedModalNodeID <= 0 || appliedModalInteractive.has(id);
+  }
 
   function domID(nodeID) {
     return `ambi-ax-${hostID}-${nodeID}`;
@@ -1327,7 +1351,8 @@ function createAriaBridge(deps) {
     }
     appliedFocusNodeID = 0;
     appliedModalNodeID = 0;
-    appliedModalExempt = new Set();
+    appliedModalInertBypass = new Set();
+    appliedModalInteractive = new Set();
   }
 
   function syncLayerGeom() {
@@ -1354,8 +1379,8 @@ function createAriaBridge(deps) {
   function resolveNodeRecFromEvent(ev) {
     let cur = ev?.target;
     while (cur && cur !== ariaLayer) {
-      const id = elToNodeID.get(cur);
-      if (id !== undefined) return ariaNodes.get(id) || null;
+      const rec = lookupLiveRec(cur);
+      if (rec) return rec;
       cur = cur.parentNode;
     }
     return null;
@@ -1367,7 +1392,7 @@ function createAriaBridge(deps) {
       if (isInternalFocusTransfer() || !focusArbiter.canApplyAXPresentation()) return;
       if (typeof doc?.hasFocus === "function") setOSWindowFocused(doc.hasFocus());
       const rec = resolveNodeRecFromEvent(ev);
-      if (!rec) return;
+      if (!rec || !isAllowedByModal(rec.id)) return;
       syncFocusState(rec.el);
       if (rec.actionEpoch > 0 && rec.focusable) {
         sendControl(encodeAXAction(AX_ACTION_FOCUS, rec.id, rec.actionEpoch));
@@ -1377,14 +1402,18 @@ function createAriaBridge(deps) {
       if (isInternalFocusTransfer() || !focusArbiter.canApplyAXPresentation()) return;
       if (typeof doc?.hasFocus === "function") setOSWindowFocused(doc.hasFocus());
       const rec = resolveNodeRecFromEvent(ev);
-      if (!rec || rec.disabled || rec.actionEpoch <= 0) return;
+      if (!rec || rec.disabled || rec.actionEpoch <= 0 || !isAllowedByModal(rec.id)) return;
       sendControl(encodeAXAction(AX_ACTION_CLICK, rec.id, rec.actionEpoch));
     }, { signal });
     const onRangeWrite = (ev) => {
       if (isInternalFocusTransfer() || !focusArbiter.canApplyAXPresentation()) return;
       const rec = resolveNodeRecFromEvent(ev);
-      if (!rec || !rec.useRangeInput || rec.disabled || rec.actionEpoch <= 0) return;
-      sendControl(encodeAXSetValue(rec.id, rec.actionEpoch, String(rec.el.value ?? "")));
+      if (!rec || !rec.useRangeInput || rec.disabled || rec.actionEpoch <= 0 || !isAllowedByModal(rec.id)) return;
+      const val = String(rec.el.value ?? "");
+      if (rec.lastRangeEpoch === rec.actionEpoch && rec.lastRangeValue === val) return;
+      rec.lastRangeEpoch = rec.actionEpoch;
+      rec.lastRangeValue = val;
+      sendControl(encodeAXSetValue(rec.id, rec.actionEpoch, val));
     };
     ariaLayer.addEventListener("input", onRangeWrite, { signal });
     ariaLayer.addEventListener("change", onRangeWrite, { signal });
@@ -1441,7 +1470,6 @@ function createAriaBridge(deps) {
     if (ariaActive || !focusArbiter.canApplyAXPresentation()) return;
     if (!doc || typeof doc.createElement !== "function") return;
     ariaActive = true;
-    removeSentinel();
 
     const parent = resolveParentContainer();
     ariaLayer = doc.createElement("div");
@@ -1468,11 +1496,14 @@ function createAriaBridge(deps) {
     if (typeof doc.hasFocus === "function") {
       setOSWindowFocused(doc.hasFocus());
     }
+    // Remove sentinel AFTER moving focus inside withInternalFocusTransfer so
+    // removing a focused sentinel never fires a spurious focusout onto doc.body.
     withInternalFocusTransfer(() => {
       const preferred = focusArbiter.preferredFocusNode();
       if (preferred && typeof preferred.focus === "function") {
         preferred.focus({ preventScroll: true });
       }
+      removeSentinel();
       syncFocusState(preferred);
     });
   }
@@ -1496,7 +1527,7 @@ function createAriaBridge(deps) {
   function createNodeElement(u) {
     const tag = u.useRangeInput ? "input" : "div";
     const el = doc.createElement(tag);
-    el.style.position = "fixed";
+    el.style.position = "absolute";
     el.style.pointerEvents = "none";
     el.style.margin = "0";
     el.style.padding = "0";
@@ -1510,6 +1541,7 @@ function createAriaBridge(deps) {
   }
 
   function replaceElementInPlace(oldEl, newEl) {
+    elToNodeID.delete(oldEl);
     if (typeof oldEl.replaceWith === "function") {
       oldEl.replaceWith(newEl);
       return;
@@ -1521,14 +1553,49 @@ function createAriaBridge(deps) {
     removeElementSafe(oldEl);
   }
 
+  function syncDirectTextNode(el, wantText) {
+    const hasChildNodes = el.childNodes != null && typeof el.childNodes.length === "number";
+    if (hasChildNodes && typeof doc?.createTextNode === "function") {
+      const textNodes = [];
+      for (let i = 0; i < el.childNodes.length; i += 1) {
+        const cn = el.childNodes[i];
+        if (cn && cn.nodeType === 3) textNodes.push(cn);
+      }
+      if (wantText === "") {
+        for (let i = 0; i < textNodes.length; i += 1) {
+          removeElementSafe(textNodes[i]);
+        }
+        return;
+      }
+      if (textNodes.length > 0) {
+        if (textNodes[0].nodeValue !== wantText) textNodes[0].nodeValue = wantText;
+        for (let i = 1; i < textNodes.length; i += 1) {
+          removeElementSafe(textNodes[i]);
+        }
+        return;
+      }
+      insertBeforeCompat(el, doc.createTextNode(wantText), el.firstChild ?? null);
+      return;
+    }
+    // Minimal fake-DOM fallback: only write textContent when no element children remain.
+    if (!el.children || el.children.length === 0) {
+      el.textContent = wantText;
+    }
+  }
+
   function syncElementAttrs(el, u, prevAttrs) {
     el.id = domID(u.id);
+    el.style.overflow = u.scroller ? "hidden" : "";
     if (u.role === "none") {
       el.setAttribute("role", "none");
       removeAttrCompat(el, "tabindex");
+      for (const k of Object.keys(prevAttrs)) {
+        removeAttrCompat(el, k);
+      }
       for (let i = 0; i < GLOBAL_ARIA_ATTRS.length; i += 1) {
         removeAttrCompat(el, GLOBAL_ARIA_ATTRS[i]);
       }
+      syncDirectTextNode(el, "");
       return {};
     }
     if (u.role) {
@@ -1556,8 +1623,9 @@ function createAriaBridge(deps) {
       el.max = String(u.rangeMax);
       el.step = "any";
       el.value = String(u.rangeValue);
-    } else if (!Array.isArray(u.childIDs) || u.childIDs.length === 0) {
-      el.textContent = typeof u.text === "string" ? u.text : "";
+    } else {
+      const hasKids = Array.isArray(u.childIDs) && u.childIDs.length > 0;
+      syncDirectTextNode(el, hasKids ? "" : (typeof u.text === "string" ? u.text : ""));
     }
     return { ...nextAttrs };
   }
@@ -1638,39 +1706,45 @@ function createAriaBridge(deps) {
     }
   }
 
-  function computeModalExemptSet(modalID) {
-    const exempt = new Set();
-    if (modalID <= 0 || !ariaNodes.has(modalID)) return exempt;
-    const modalSubtree = new Set();
-    addSubtree(modalSubtree, modalID);
-    addAncestors(exempt, modalID);
-    for (const id of modalSubtree) {
-      exempt.add(id);
+  function computeModalSets(modalID) {
+    const inertBypass = new Set();
+    const interactive = new Set();
+    if (modalID <= 0 || !ariaNodes.has(modalID)) {
+      return { inertBypass, interactive };
+    }
+    addSubtree(interactive, modalID);
+    addAncestors(inertBypass, modalID);
+    const modalNodes = Array.from(interactive);
+    for (let i = 0; i < modalNodes.length; i += 1) {
+      const id = modalNodes[i];
+      inertBypass.add(id);
       const rec = ariaNodes.get(id);
       if (!rec) continue;
-      for (let i = 0; i < rec.ownsIDs.length; i += 1) {
-        const oid = rec.ownsIDs[i];
-        addSubtree(exempt, oid);
-        addAncestors(exempt, oid);
+      for (let j = 0; j < rec.ownsIDs.length; j += 1) {
+        const oid = rec.ownsIDs[j];
+        if (!ariaNodes.has(oid)) continue;
+        addSubtree(interactive, oid);
+        addSubtree(inertBypass, oid);
+        addAncestors(inertBypass, oid);
       }
     }
-    return exempt;
+    return { inertBypass, interactive };
   }
 
-  function applyModalInert(containerEl, exempt) {
+  function applyModalInert(containerEl, inertBypass) {
     const kids = containerEl?.children;
     if (!kids || typeof kids.length !== "number") return;
     for (let i = 0; i < kids.length; i += 1) {
       const childEl = kids[i];
       const cid = elToNodeID.get(childEl);
       if (cid === undefined) continue;
-      if (!exempt.has(cid)) {
+      if (!inertBypass.has(cid)) {
         childEl.inert = true;
         childEl.setAttribute("aria-hidden", "true");
         inertElements.add(childEl);
         continue;
       }
-      applyModalInert(childEl, exempt);
+      applyModalInert(childEl, inertBypass);
     }
   }
 
@@ -1686,7 +1760,7 @@ function createAriaBridge(deps) {
 
     withInternalFocusTransfer(() => {
       const oldFocusedEl = doc ? doc.activeElement : null;
-      const hadOwnedFocusBeforeReset = Boolean(msg.fullReset && oldFocusedEl && focusArbiter.isAppOwned(oldFocusedEl));
+      const hadOwnedFocusBeforePatch = Boolean(oldFocusedEl && focusArbiter.isAppOwned(oldFocusedEl));
       if (msg.fullReset) {
         clearLayerContent();
       } else {
@@ -1696,7 +1770,7 @@ function createAriaBridge(deps) {
       const upsertedIDs = new Set();
       const rootChildren = [];
 
-      // Step 1: upsert nodes, attach/order DOM, recompute relative CSS, compute exempt set.
+      // Step 1: upsert nodes, attach/order DOM, recompute relative CSS, compute orthogonal modal sets.
       for (let i = 0; i < upserts.length; i += 1) {
         const u = upserts[i];
         if (!u || !isPositiveSafeInt(u.id)) continue;
@@ -1714,6 +1788,7 @@ function createAriaBridge(deps) {
           movedParents.add(u.id);
         }
         const savedAttrs = syncElementAttrs(el, u, oldRec ? oldRec.attrs : {});
+        const actionEpoch = isNonNegSafeInt(u.actionEpoch) ? u.actionEpoch : 0;
         const rec = {
           id: u.id,
           parentID: isNonNegSafeInt(u.parentID) ? u.parentID : 0,
@@ -1724,10 +1799,12 @@ function createAriaBridge(deps) {
           winY: Number.isFinite(u.winY) ? u.winY : 0,
           w: Number.isFinite(u.w) ? u.w : 0,
           h: Number.isFinite(u.h) ? u.h : 0,
-          actionEpoch: isNonNegSafeInt(u.actionEpoch) ? u.actionEpoch : 0,
+          actionEpoch,
           focusable: Boolean(u.focusable),
           disabled: Boolean(u.disabled),
           useRangeInput: Boolean(u.useRangeInput),
+          lastRangeEpoch: u.useRangeInput ? actionEpoch : 0,
+          lastRangeValue: u.useRangeInput ? String(el.value ?? "") : "",
           attrs: savedAttrs,
           childIDs: Array.isArray(u.childIDs) ? u.childIDs : [],
           ownsIDs: Array.isArray(u.ownsIDs) ? u.ownsIDs : [],
@@ -1768,17 +1845,20 @@ function createAriaBridge(deps) {
       }
 
       appliedFocusNodeID = isNonNegSafeInt(msg.focusNodeID) ? msg.focusNodeID : 0;
-      appliedModalNodeID = isNonNegSafeInt(msg.modalNodeID) ? msg.modalNodeID : 0;
-      appliedModalExempt = computeModalExemptSet(appliedModalNodeID);
+      const rawModalID = isNonNegSafeInt(msg.modalNodeID) ? msg.modalNodeID : 0;
+      appliedModalNodeID = rawModalID > 0 && ariaNodes.has(rawModalID) ? rawModalID : 0;
+      const { inertBypass, interactive } = computeModalSets(appliedModalNodeID);
+      appliedModalInertBypass = inertBypass;
+      appliedModalInteractive = interactive;
 
-      // Step 2: move focus using the precomputed modal exempt set before inert locks anything.
+      // Step 2: move focus using the precomputed interactive modal set before inert locks anything.
       if (focusArbiter.canArbitrateFocus()) {
-        focusArbiter.reconcileFocus(hadOwnedFocusBeforeReset && doc?.activeElement === oldFocusedEl);
+        focusArbiter.reconcileFocus(hadOwnedFocusBeforePatch && doc?.activeElement === oldFocusedEl);
       }
 
       // Step 3: apply new modal inert strictly inside aria-layer, then remove retired nodes.
       if (appliedModalNodeID > 0) {
-        applyModalInert(ariaLayer, appliedModalExempt);
+        applyModalInert(ariaLayer, appliedModalInertBypass);
       }
       for (let i = 0; i < removes.length; i += 1) {
         const rid = removes[i];
@@ -1854,21 +1934,17 @@ function createAriaBridge(deps) {
     const rec = ariaNodes.get(appliedFocusNodeID);
     if (!rec || !rec.el || !rec.focusable || rec.disabled || rec.el.inert) return null;
     if (rec.el.isConnected === false) return null;
-    if (appliedModalNodeID > 0 && !appliedModalExempt.has(appliedFocusNodeID)) return null;
+    if (!isAllowedByModal(appliedFocusNodeID)) return null;
     return rec.el;
   }
 
   function isOwnNode(el) {
-    if (!el) return false;
-    if (sentinelEl && el === sentinelEl) return true;
-    return elToNodeID.has(el) && ariaNodes.has(elToNodeID.get(el));
+    // Unactivated sentinelEl is intentionally excluded so Tab/Shift+Tab traverse freely (WCAG 2.1.2).
+    return lookupLiveRec(el) !== null;
   }
 
   function isRangeInputNode(el) {
-    if (!el) return false;
-    const id = elToNodeID.get(el);
-    if (id === undefined) return false;
-    const rec = ariaNodes.get(id);
+    const rec = lookupLiveRec(el);
     return Boolean(rec && rec.useRangeInput);
   }
 
@@ -3978,7 +4054,7 @@ export function createHostController(env = {}) {
 
   function handlePaste(ev) {
     if (!hasStrictAppPasteSurface()) return;
-    if (isEditableElement(ev?.target) && !textBridge?.isOwnNode(ev.target)) return;
+    if (isEditableElement(ev?.target) && !(focusArbiter ? focusArbiter.isOwnNode(ev.target) : textBridge?.isOwnNode(ev.target))) return;
     // Always preventDefault synchronously first so empty/blocked pastes cannot
     // mutate the hidden textarea slot.
     if (typeof ev?.preventDefault === "function") {
@@ -4461,6 +4537,8 @@ export function createHostController(env = {}) {
         pageSuspended = false;
         osWindowFocused = Boolean(doc && (typeof doc.hasFocus === "function" ? doc.hasFocus() : true));
         const visible = Boolean(doc && doc.visibilityState === "visible");
+        ariaBridge?.applyVisible(canvasVisible);
+        ariaBridge?.syncLayerGeom();
         sendControl(encodePageLifecycle(LIFECYCLE_RESUME, visible));
         syncFocusState(undefined, true);
       },
@@ -4602,8 +4680,9 @@ export function createHostController(env = {}) {
         applyVisible(Boolean(msg.visible));
         break;
       case "focus": {
+        if (finalized || fatalShown || pageUnloading) break;
         const target = focusArbiter ? focusArbiter.preferredFocusNode() : (textBridge ? textBridge.preferredFocusNode(canvas) : canvas);
-        if (!fatalShown && target && typeof target.focus === "function") {
+        if (target && typeof target.focus === "function") {
           withInternalFocusTransfer(() => target.focus({ preventScroll: true }));
           if (doc && typeof doc.hasFocus === "function") {
             osWindowFocused = doc.hasFocus();

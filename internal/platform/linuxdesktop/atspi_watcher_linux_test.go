@@ -46,6 +46,82 @@ func TestHasAnnouncementEvent(t *testing.T) {
 	}
 }
 
+func TestRPCRetrySlotContract(t *testing.T) {
+	var slot rpcRetrySlot
+	if !slot.canStart() || slot.inFlight() || slot.retryPending() || slot.doneCh() != nil || slot.retryCh() != nil {
+		t.Fatalf("zero slot unexpected state: %+v", slot)
+	}
+
+	// nil issue and issue returning nil must keep cancel clean and preserve retryStep.
+	slot.retryStep = 2
+	slot.start(t.Context(), time.Second, nil)
+	if slot.inFlight() || slot.cancel != nil || slot.retryStep != 2 {
+		t.Fatalf("nil issue broke invariants: inFlight=%v cancel=%v step=%d", slot.inFlight(), slot.cancel != nil, slot.retryStep)
+	}
+	var capturedDone <-chan struct{}
+	slot.start(t.Context(), time.Second, func(ctx context.Context) *dbus.Call {
+		capturedDone = ctx.Done()
+		return nil
+	})
+	if capturedDone == nil || slot.inFlight() || slot.cancel != nil || slot.retryStep != 2 {
+		t.Fatalf("nil call did not cancel ctx or preserve step: doneNil=%v inFlight=%v step=%d", capturedDone == nil, slot.inFlight(), slot.retryStep)
+	}
+	select {
+	case <-capturedDone:
+	default:
+		t.Fatal("nil call did not cancel reqCtx")
+	}
+
+	// Active call satisfies invariants and start preserves retryStep while stopping prior call/timer.
+	c1 := &dbus.Call{Done: make(chan *dbus.Call, 1)}
+	var done1 <-chan struct{}
+	slot.start(t.Context(), time.Second, func(ctx context.Context) *dbus.Call {
+		done1 = ctx.Done()
+		return c1
+	})
+	if !slot.inFlight() || slot.canStart() || slot.retryPending() || slot.doneCh() == nil {
+		t.Fatalf("started slot unexpected state: %+v", slot)
+	}
+
+	// clearRetry stops timer and resets step while preserving an in-flight call.
+	slot.retryStep = 3
+	slot.clearRetry()
+	if !slot.inFlight() || slot.retryStep != 0 {
+		t.Fatalf("clearRetry dropped call or kept step: inFlight=%v step=%d", slot.inFlight(), slot.retryStep)
+	}
+
+	// scheduleRetry cancels in-flight call and is idempotent while already retrying.
+	calls := 0
+	delayFn := func(step int) time.Duration {
+		calls++
+		return time.Duration(step+1) * time.Second
+	}
+	slot.scheduleRetry(delayFn)
+	slot.scheduleRetry(delayFn)
+	select {
+	case <-done1:
+	default:
+		t.Fatal("scheduleRetry did not cancel prior in-flight call")
+	}
+	if slot.inFlight() || !slot.retryPending() || calls != 1 || slot.retryStep != 1 {
+		t.Fatalf("scheduleRetry violated idempotency: inFlight=%v retry=%v calls=%d step=%d", slot.inFlight(), slot.retryPending(), calls, slot.retryStep)
+	}
+
+	// start during active retry stops timer without clearing retryStep.
+	c2 := &dbus.Call{Done: make(chan *dbus.Call, 1)}
+	slot.start(t.Context(), time.Second, func(context.Context) *dbus.Call { return c2 })
+	if !slot.inFlight() || slot.retryPending() || slot.retryStep != 1 {
+		t.Fatalf("start did not preserve retryStep: inFlight=%v retry=%v step=%d", slot.inFlight(), slot.retryPending(), slot.retryStep)
+	}
+
+	// reset clears call, timer, and step.
+	slot.scheduleRetry(delayFn)
+	slot.reset()
+	if slot.inFlight() || slot.cancel != nil || slot.retryPending() || slot.retryStep != 0 || !slot.canStart() {
+		t.Fatalf("reset did not clear all state: %+v", slot)
+	}
+}
+
 func startIsolatedBus(t *testing.T, serviceDir string) string {
 	t.Helper()
 	bin, err := exec.LookPath("dbus-daemon")
@@ -132,6 +208,15 @@ func waitStatus(t *testing.T, ch <-chan ATSPIStatus, match func(ATSPIStatus) boo
 	}
 }
 
+func waitChan(t *testing.T, ch <-chan struct{}, desc string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
 func startSub(t *testing.T, w *atspiWatcher, compatOnly bool) (<-chan ATSPIStatus, context.CancelFunc, <-chan struct{}) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -140,7 +225,10 @@ func startSub(t *testing.T, w *atspiWatcher, compatOnly bool) (<-chan ATSPIStatu
 	go func() {
 		defer close(done)
 		w.subscribe(ctx, compatOnly, func(s ATSPIStatus) {
-			ch <- s
+			select {
+			case ch <- s:
+			case <-ctx.Done():
+			}
 		})
 	}()
 	t.Cleanup(func() {
@@ -230,15 +318,20 @@ func exportFakeA11yBus(t *testing.T, conn *dbus.Conn, f *fakeA11yBus) {
 }
 
 type fakeRegistry struct {
-	mu     sync.Mutex
-	events []registryListener
+	mu      sync.Mutex
+	events  []registryListener
+	onQuery func() ([]registryListener, *dbus.Error)
 }
 
 func (r *fakeRegistry) GetRegisteredEvents() ([]registryListener, *dbus.Error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	cb := r.onQuery
 	out := make([]registryListener, len(r.events))
 	copy(out, r.events)
+	r.mu.Unlock()
+	if cb != nil {
+		return cb()
+	}
 	return out, nil
 }
 
@@ -248,6 +341,13 @@ func exportFakeRegistry(t *testing.T, conn *dbus.Conn, r *fakeRegistry) {
 		t.Fatal(err)
 	}
 	requestPreferenceName(t, conn, registryName)
+}
+
+func newFailedCall(err error) *dbus.Call {
+	ch := make(chan *dbus.Call, 1)
+	c := &dbus.Call{Err: err, Done: ch, ResponseSequence: 1}
+	ch <- c
+	return c
 }
 
 func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
@@ -361,7 +461,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 
 		w := newBusWatcher(sessAddr)
 		ch, cancel, done := startSub(t, w, false)
-		<-entered
+		waitChan(t, entered, "initial blocked Properties.Get")
 
 		// Spoofed sender, wrong interface, and unrelated property must neither update state nor cancel the in-flight read.
 		emitPropsChanged(t, spoofConn, a11yStatusInterface, map[string]dbus.Variant{"IsEnabled": dbus.MakeVariant(true)}, nil)
@@ -384,7 +484,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		bus.propRelease = release2
 		bus.mu.Unlock()
 		emitPropsChanged(t, ownerConn, a11yStatusInterface, map[string]dbus.Variant{}, []string{"IsEnabled"})
-		<-entered2
+		waitChan(t, entered2, "invalidated Properties.Get")
 		select {
 		case s := <-ch:
 			if !s.IsEnabled {
@@ -449,21 +549,13 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		waitStatus(t, ch, func(s ATSPIStatus) bool {
 			return s.SessionReady && s.IsEnabled && s.BusAddress == ""
 		}, "enabled with failed GetAddress")
-		select {
-		case <-firstAddrDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for first GetAddress call")
-		}
-		select {
-		case <-retryScheduled:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for GetAddress retry backoff to be scheduled")
-		}
+		waitChan(t, firstAddrDone, "first GetAddress call")
+		waitChan(t, retryScheduled, "GetAddress retry backoff scheduled")
 		if bus.addrCalls.Load() != 1 {
 			t.Fatalf("addrCalls=%d, want 1", bus.addrCalls.Load())
 		}
 
-		// PropertiesChanged(IsEnabled=true) during GetAddress backoff must reset and retry GetAddress immediately.
+		// PropertiesChanged(IsEnabled=true) during GetAddress backoff must clear addr retry and retry immediately.
 		failFirst.Store(false)
 		emitPropsChanged(t, sessSrvConn, a11yStatusInterface, map[string]dbus.Variant{"IsEnabled": dbus.MakeVariant(true)}, nil)
 		waitStatus(t, ch, func(s ATSPIStatus) bool {
@@ -482,6 +574,41 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 			t.Fatalf("ownerMissing unexpectedly retried: before=%d after=%d", before, after)
 		}
 
+		cancel()
+		<-done
+	})
+
+	t.Run("addr_owner_missing_clears_owner_and_slots", func(t *testing.T) {
+		sessAddr := startIsolatedBus(t, "")
+		sessSrvConn := dialPrivateBus(t, sessAddr)
+		bus := &fakeA11yBus{
+			enabled: true,
+			onGetAddress: func(int32) (string, *dbus.Error) {
+				return "", dbus.NewError(dbusName+".Error.NameHasNoOwner", nil)
+			},
+		}
+		exportFakeA11yBus(t, sessSrvConn, bus)
+
+		retryCalled := atomic.Int32{}
+		w := newBusWatcher(sessAddr)
+		w.reqRetryDelay = func(int) time.Duration {
+			retryCalled.Add(1)
+			return time.Second
+		}
+		ch, cancel, done := startSub(t, w, false)
+		waitStatus(t, ch, func(s ATSPIStatus) bool {
+			return s.SessionReady && s.IsEnabled && s.BusAddress == ""
+		}, "enabled before GetAddress ownerMissing")
+		waitStatus(t, ch, func(s ATSPIStatus) bool {
+			return !s.SessionReady && !s.IsEnabled && s.BusAddress == "" && !s.RegistryReady
+		}, "cleared after GetAddress ownerMissing")
+		time.Sleep(80 * time.Millisecond)
+		if got := bus.addrCalls.Load(); got != 1 {
+			t.Fatalf("GetAddress retried after ownerMissing: addrCalls=%d", got)
+		}
+		if got := retryCalled.Load(); got != 0 {
+			t.Fatalf("reqRetryDelay called %d times on ownerMissing", got)
+		}
 		cancel()
 		<-done
 	})
@@ -591,7 +718,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		waitStatus(t, ch1, func(s ATSPIStatus) bool { return s.SessionReady && s.IsEnabled }, "gen1 enabled")
 		cancel1()
 		<-done1
-		<-exiting
+		waitChan(t, exiting, "gen1 exiting")
 
 		// Resubscribe while gen 1 is blocked inside watcherStopping exit.
 		ch2, cancel2, done2 := startSub(t, w, false)
@@ -620,7 +747,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 				cancel()
 			})
 		}()
-		<-doneSelf
+		waitChan(t, doneSelf, "self-cancelled subscriber exit")
 		emitPropsChanged(t, sessSrvConn, a11yStatusInterface, map[string]dbus.Variant{"IsEnabled": dbus.MakeVariant(false)}, nil)
 		time.Sleep(80 * time.Millisecond)
 		if got := calls.Load(); got != 1 {
@@ -665,7 +792,6 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		}
 
 		ch, cancel, done := startSub(t, w, false)
-		// First dial failure triggers handleSessionConnectFailure backoff, then second dial succeeds.
 		waitStatus(t, ch, func(s ATSPIStatus) bool { return s.SessionReady && !s.IsEnabled }, "owner1 disabled after connect retry")
 		if _, err := owner1Conn.ReleaseName(a11yBusName); err != nil {
 			t.Fatal(err)
@@ -674,7 +800,6 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 
 		requestPreferenceName(t, owner2Conn, a11yBusName)
 		waitStatus(t, ch, func(s ATSPIStatus) bool { return s.SessionReady && s.IsEnabled }, "owner2 enabled after handoff")
-		// Stale/wrong-sender PropertiesChanged from former owner1 must be ignored.
 		emitPropsChanged(t, owner1Conn, a11yStatusInterface, map[string]dbus.Variant{"IsEnabled": dbus.MakeVariant(false)}, nil)
 		select {
 		case got := <-ch:
@@ -682,7 +807,6 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		case <-time.After(60 * time.Millisecond):
 		}
 
-		// Closing the live session connection triggers handleSessionDisconnect and reconnect recovery.
 		prevConn := lastSessConn.Load()
 		if prevConn == nil {
 			t.Fatal("expected live session connection")
@@ -722,7 +846,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		if r, err := ownerBConn.RequestName(a11yBusName, dbus.NameFlagReplaceExisting|dbus.NameFlagDoNotQueue); err != nil || r != dbus.RequestNameReplyPrimaryOwner {
 			t.Fatalf("ownerB RequestName = %v, %v", r, err)
 		}
-		<-enteredB
+		waitChan(t, enteredB, "ownerB blocked Properties.Get")
 		waitStatus(t, ch, func(s ATSPIStatus) bool { return !s.SessionReady && !s.IsEnabled }, "ownerA snapshot withdrawn on direct handoff")
 		lateCh, cancelLate, lateDone := startSub(t, w, false)
 		select {
@@ -759,40 +883,44 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		regConn := dialPrivateBus(t, regAddr)
 		staleRegCall := &dbus.Call{ResponseSequence: 11}
 		lReg := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1}
-		lReg.reg = registryWatcher{conn: regConn, queue: regQueue, afterSeq: 5, readCall: staleRegCall, ready: true, count: 1}
+		lReg.reg = registryWatcher{conn: regConn, queue: regQueue, afterSeq: 5, readCall: staleRegCall, ready: true, count: 1, dirty: true}
 		regQueue.DeliverSignal("", "", &dbus.Signal{Sequence: 10, Name: dbusOwnerSignal, Body: []any{registryName, ":1.1", ""}})
-		lReg.handleRegReply(staleRegCall)
-		if lReg.reg.ready || lReg.reg.count != 0 || lReg.reg.readCall != nil {
-			t.Fatalf("handleRegReply did not drain NameOwnerChanged first: %+v", lReg.reg)
+		lReg.onRegReply(staleRegCall)
+		if lReg.reg.ready || lReg.reg.count != 0 || lReg.reg.readCall != nil || lReg.reg.dirty {
+			t.Fatalf("onRegReply did not drain NameOwnerChanged first: %+v", lReg.reg)
 		}
 
-		// Properties.Get reply must consume a queued invalidated signal first and drop the stale call.
+		// Properties.Get reply must consume a queued invalidated signal first, drop the stale call, and mark propDirty.
 		sessQueue := &portalSignals{wake: make(chan struct{}, 1)}
 		sessConn := dialPrivateBus(t, sessAddr)
 		oldPropCall := &dbus.Call{ResponseSequence: 21}
 		lProp := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1}
-		lProp.sess = sessionWatcher{conn: sessConn, queue: sessQueue, owner: ":1.5", ownerSeq: 10, propSeq: 15, propCall: oldPropCall}
+		lProp.sess = sessionWatcher{conn: sessConn, queue: sessQueue, owner: ":1.5", ownerSeq: 10, propSeq: 15, prop: rpcRetrySlot{call: oldPropCall}}
 		sessQueue.DeliverSignal("", "", &dbus.Signal{
 			Sequence: 20, Sender: ":1.5", Path: a11yBusPath, Name: propsChangedSignal,
 			Body: []any{a11yStatusInterface, map[string]dbus.Variant{}, []string{"IsEnabled"}},
 		})
-		lProp.handlePropReply(oldPropCall)
-		if lProp.sess.propSeq != 20 || lProp.sess.ready || lProp.sess.propCall == nil || lProp.sess.propCall == oldPropCall {
-			t.Fatalf("handlePropReply did not drain invalidated signal first: seq=%d ready=%v sameCall=%v", lProp.sess.propSeq, lProp.sess.ready, lProp.sess.propCall == oldPropCall)
+		lProp.onPropReply(oldPropCall)
+		if lProp.sess.propSeq != 20 || lProp.sess.ready || !lProp.sess.propDirty || lProp.sess.prop.inFlight() {
+			t.Fatalf("onPropReply did not drain invalidated signal first: seq=%d ready=%v dirty=%v inFlight=%v", lProp.sess.propSeq, lProp.sess.ready, lProp.sess.propDirty, lProp.sess.prop.inFlight())
 		}
-		lProp.sess.stopPropCall()
+		lProp.reconcileSessionProp()
+		if !lProp.sess.prop.inFlight() {
+			t.Fatal("reconcileSessionProp did not start a fresh read after invalidated")
+		}
+		lProp.sess.prop.reset()
 
 		// GetAddress reply must consume a queued NameOwnerChanged(empty) first and discard the stale address.
 		addrQueue := &portalSignals{wake: make(chan struct{}, 1)}
 		oldAddrCall := &dbus.Call{ResponseSequence: 31}
 		lAddr := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1}
-		lAddr.sess = sessionWatcher{conn: sessConn, queue: addrQueue, owner: ":1.5", ownerSeq: 10, addrCall: oldAddrCall}
+		lAddr.sess = sessionWatcher{conn: sessConn, queue: addrQueue, owner: ":1.5", ownerSeq: 10, addr: rpcRetrySlot{call: oldAddrCall}}
 		addrQueue.DeliverSignal("", "", &dbus.Signal{
 			Sequence: 30, Sender: dbusName, Name: dbusOwnerSignal, Body: []any{a11yBusName, ":1.5", ""},
 		})
-		lAddr.handleAddrReply(oldAddrCall)
-		if lAddr.sess.owner != "" || lAddr.sess.busAddr != "" || lAddr.sess.addrCall != nil {
-			t.Fatalf("handleAddrReply did not drain NameOwnerChanged first: owner=%q addr=%q", lAddr.sess.owner, lAddr.sess.busAddr)
+		lAddr.onAddrReply(oldAddrCall)
+		if lAddr.sess.owner != "" || lAddr.sess.busAddr != "" || lAddr.sess.addr.inFlight() {
+			t.Fatalf("onAddrReply did not drain NameOwnerChanged first: owner=%q addr=%q", lAddr.sess.owner, lAddr.sess.busAddr)
 		}
 	})
 
@@ -870,7 +998,8 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		waitRegClosed(reg3, "session disconnect")
 		waitStatus(t, ch, func(s ATSPIStatus) bool { return !s.SessionReady && !s.RegistryReady && s.BusAddress == "" }, "cleared on session disconnect")
 
-		// 4) With an active compat subscriber and env set, session loss keeps registry conn alive.
+		// 4) With an active compat subscriber and env set, session loss keeps registry conn alive;
+		//    exiting compat afterwards closes reg4 while full still has no session.
 		waitStatus(t, ch, func(s ATSPIStatus) bool { return s.SessionReady && s.IsEnabled && s.RegistryReady }, "recovered before compat")
 		compatCh, cancelCompat, compatDone := startSub(t, w, true)
 		waitStatus(t, compatCh, func(s ATSPIStatus) bool { return s.RegistryReady && s.ListenerCount == 1 }, "compat attached")
@@ -884,11 +1013,13 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		}
 		cancelCompat()
 		<-compatDone
+		waitRegClosed(reg4, "compat exit after session loss")
+		waitStatus(t, ch, func(s ATSPIStatus) bool { return !s.SessionReady && !s.RegistryReady && s.BusAddress == "" }, "cleared after compat exit")
 		cancel()
 		<-done
 	})
 
-	t.Run("req_retry_mask_orthogonal_and_stop_on_compat_exit", func(t *testing.T) {
+	t.Run("orthogonal_prop_and_addr_retry_slots", func(t *testing.T) {
 		sessAddr := startIsolatedBus(t, "")
 		regAddr := startIsolatedBus(t, "")
 		sessSrvConn := dialPrivateBus(t, sessAddr)
@@ -924,16 +1055,13 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		// While Properties.Get is backed off for 5s, adding a compat sub must issue GetAddress immediately.
 		fullCh, cancelFull, fullDone := startSub(t, w, false)
 		waitStatus(t, fullCh, func(s ATSPIStatus) bool { return !s.SessionReady && !s.IsEnabled }, "prop backed off")
-		<-retryScheduled
+		waitChan(t, retryScheduled, "prop 5s backoff scheduled")
 		compatCh, cancelCompat, compatDone := startSub(t, w, true)
-		select {
-		case <-addrHit:
-		case <-time.After(1 * time.Second):
-			t.Fatal("first GetAddress was blocked behind Properties.Get 5s backoff")
-		}
+		waitChan(t, addrHit, "first GetAddress not blocked by prop backoff")
+		waitChan(t, retryScheduled, "addr 5s backoff scheduled")
 		waitStatus(t, compatCh, func(s ATSPIStatus) bool { return !s.SessionReady && !s.RegistryReady }, "addr failed while compat active")
 
-		// Leaving compat clears reqRetryAddr and stops the 5s timer once IsEnabled succeeds.
+		// Leaving compat clears addr retry and stops its timer independently of prop.
 		cancelCompat()
 		<-compatDone
 		bus.mu.Lock()
@@ -946,27 +1074,396 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		// Re-adding compat now must immediately issue a fresh GetAddress rather than wait 5s.
 		failAddr.Store(false)
 		compatCh2, cancelCompat2, compatDone2 := startSub(t, w, true)
-		select {
-		case <-addrHit:
-		case <-time.After(1 * time.Second):
-			t.Fatal("compat re-subscribe waited on stale reqRetryTimer")
-		}
+		waitChan(t, addrHit, "compat re-subscribe issued fresh GetAddress")
 		waitStatus(t, compatCh2, func(s ATSPIStatus) bool { return s.RegistryReady && s.ListenerCount == 1 }, "compat recovered immediately")
 		cancelCompat2()
 		<-compatDone2
 		cancelFull()
 		<-fullDone
 
-		// Unit check: handleAddrReply with reg.backoffActive and empty addr must not arm reqRetryTimer.
-		sessConn := dialPrivateBus(t, sessAddr)
-		emptyCall := &dbus.Call{ResponseSequence: 1}
-		l := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1, hasCompat: true}
-		l.reg.backoffActive = true
-		l.sess = sessionWatcher{conn: sessConn, owner: ":1.1", addrCall: emptyCall}
-		l.handleAddrReply(emptyCall)
-		if l.sess.reqRetryMask != 0 || l.sess.reqRetryTimer.ch != nil {
-			t.Fatalf("empty addr reply armed retry while reg.backoffActive: mask=%d", l.sess.reqRetryMask)
+		// White-box check with an active compat subscriber: handleAddrReply with
+		// reg.backoffTimer active and empty addr must not arm addr.retry.
+		compatCtx, cancelWB := context.WithCancel(t.Context())
+		wWB := newATSPIWatcher()
+		wWB.readEnvAddr = func() string { return "" }
+		var wbRetryCalls atomic.Int32
+		wWB.reqRetryDelay = func(int) time.Duration {
+			wbRetryCalls.Add(1)
+			return time.Second
 		}
+		wWB.subs[1] = &atspiSub{ctx: compatCtx, compatRegistryOnly: true, wake: make(chan struct{}, 1)}
+		sessConn := dialPrivateBus(t, sessAddr)
+		emptyCall := newFailedCall(nil)
+		l := &watcherLoop{w: wWB, genCtx: t.Context(), myGen: 1}
+		l.reg.backoffTimer.start(time.Second)
+		defer l.reg.backoffTimer.stop()
+		l.sess = sessionWatcher{conn: sessConn, owner: ":1.1", addr: rpcRetrySlot{call: emptyCall}}
+		l.onAddrReply(emptyCall)
+		if !l.needAddr() || l.sess.addr.retryPending() || wbRetryCalls.Load() != 0 {
+			t.Fatalf("empty addr reply armed retry while reg backing off: needAddr=%v retry=%v calls=%d", l.needAddr(), l.sess.addr.retryPending(), wbRetryCalls.Load())
+		}
+		cancelWB()
+	})
+
+	t.Run("invalidated_during_prop_backoff_resets_prop_only_and_keeps_addr_backoff", func(t *testing.T) {
+		sessAddr := startIsolatedBus(t, "")
+		sessSrvConn := dialPrivateBus(t, sessAddr)
+		addrHit := make(chan struct{}, 8)
+		bus := &fakeA11yBus{
+			enabled: false,
+			propErr: dbus.NewError(dbusName+".Error.NoReply", nil),
+			onGetAddress: func(int32) (string, *dbus.Error) {
+				addrHit <- struct{}{}
+				return "", dbus.NewError(dbusName+".Error.NoReply", nil)
+			},
+		}
+		exportFakeA11yBus(t, sessSrvConn, bus)
+
+		retryScheduled := make(chan struct{}, 8)
+		w := newBusWatcher(sessAddr)
+		w.reqRetryDelay = func(int) time.Duration {
+			retryScheduled <- struct{}{}
+			return 5 * time.Second
+		}
+		fullCh, cancelFull, fullDone := startSub(t, w, false)
+		compatCh, cancelCompat, compatDone := startSub(t, w, true)
+		waitChan(t, addrHit, "initial addr call")
+		waitChan(t, retryScheduled, "first retry scheduled")
+		waitChan(t, retryScheduled, "second retry scheduled")
+
+		bus.mu.Lock()
+		bus.propErr = nil
+		bus.enabled = false
+		bus.mu.Unlock()
+		emitPropsChanged(t, sessSrvConn, a11yStatusInterface, map[string]dbus.Variant{}, []string{"IsEnabled"})
+		waitStatus(t, fullCh, func(s ATSPIStatus) bool { return s.SessionReady && !s.IsEnabled }, "prop recovered on invalidated")
+		time.Sleep(80 * time.Millisecond)
+		if got := bus.addrCalls.Load(); got != 1 {
+			t.Fatalf("invalidated disrupted addr 5s backoff: addrCalls=%d, want 1", got)
+		}
+		_ = compatCh
+		cancelCompat()
+		<-compatDone
+		cancelFull()
+		<-fullDone
+	})
+
+	t.Run("prop_and_addr_independent_backoff_steps", func(t *testing.T) {
+		sessAddr := startIsolatedBus(t, "")
+		regAddr := startIsolatedBus(t, "")
+		sessSrvConn := dialPrivateBus(t, sessAddr)
+		regSrvConn := dialPrivateBus(t, regAddr)
+		exportFakeRegistry(t, regSrvConn, &fakeRegistry{events: []registryListener{{Sender: ":1.8", Event: "object"}}})
+
+		var failAddr atomic.Bool
+		failAddr.Store(true)
+		propRetrySteps := make(chan int, 8)
+		bus := &fakeA11yBus{
+			enabled: false,
+			propErr: dbus.NewError(dbusName+".Error.NoReply", nil),
+			onGetAddress: func(int32) (string, *dbus.Error) {
+				if failAddr.Load() {
+					failAddr.Store(false)
+					return "", dbus.NewError(dbusName+".Error.NoReply", nil)
+				}
+				return regAddr, nil
+			},
+		}
+		exportFakeA11yBus(t, sessSrvConn, bus)
+
+		w := newBusWatcher(sessAddr)
+		w.reqRetryDelay = func(step int) time.Duration {
+			propRetrySteps <- step
+			if step == 0 {
+				return 40 * time.Millisecond
+			}
+			return 5 * time.Second
+		}
+		fullCh, cancelFull, fullDone := startSub(t, w, false)
+		waitStatus(t, fullCh, func(s ATSPIStatus) bool { return !s.SessionReady && !s.IsEnabled }, "prop initial fail")
+		// Wait until prop has advanced to step >= 1 (5s backoff).
+		for {
+			select {
+			case step := <-propRetrySteps:
+				if step >= 1 {
+					goto propBackedOff
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for prop step >= 1")
+			}
+		}
+	propBackedOff:
+		// First addr failure must start at step 0 (40ms) and recover well before prop's 5s timer.
+		compatCh, cancelCompat, compatDone := startSub(t, w, true)
+		waitStatus(t, compatCh, func(s ATSPIStatus) bool { return s.RegistryReady && s.ListenerCount == 1 }, "addr recovered on its own step 0")
+		if got := bus.addrCalls.Load(); got != 2 {
+			t.Fatalf("addrCalls=%d, want 2", got)
+		}
+		cancelCompat()
+		<-compatDone
+		cancelFull()
+		<-fullDone
+	})
+
+	t.Run("no_half_baked_snapshot_on_mode_and_addr_switch", func(t *testing.T) {
+		sessAddr := startIsolatedBus(t, "")
+		regAddr1 := startIsolatedBus(t, "")
+		regAddr2 := startIsolatedBus(t, "")
+		sessSrvConn := dialPrivateBus(t, sessAddr)
+		regSrvConn1 := dialPrivateBus(t, regAddr1)
+		regSrvConn2 := dialPrivateBus(t, regAddr2)
+		exportFakeA11yBus(t, sessSrvConn, &fakeA11yBus{enabled: true, addr: regAddr1})
+		exportFakeRegistry(t, regSrvConn1, &fakeRegistry{events: []registryListener{{Sender: ":1.1", Event: "object"}}})
+		exportFakeRegistry(t, regSrvConn2, &fakeRegistry{events: []registryListener{{Sender: ":1.2", Event: "object"}, {Sender: ":1.2", Event: "window"}}})
+
+		var curEnv atomic.Value
+		curEnv.Store(regAddr1)
+		w := newBusWatcher(sessAddr)
+		w.readEnvAddr = func() string { return curEnv.Load().(string) }
+		compatCh, cancelCompat, compatDone := startSub(t, w, true)
+		waitStatus(t, compatCh, func(s ATSPIStatus) bool { return s.RegistryReady && s.BusAddress == regAddr1 && s.ListenerCount == 1 }, "initial reg1")
+
+		// Switch envAddr to regAddr2 and toggle full mode simultaneously.
+		curEnv.Store(regAddr2)
+		fullCh, cancelFull, fullDone := startSub(t, w, false)
+		check := func(s ATSPIStatus) {
+			t.Helper()
+			if !s.SessionReady && s.IsEnabled {
+				t.Fatalf("invalid snapshot SessionReady=false && IsEnabled=true: %+v", s)
+			}
+			if s.BusAddress == regAddr2 && s.RegistryReady && s.ListenerCount != 2 {
+				t.Fatalf("half-baked snapshot mixed regAddr2 with old reg1 state: %+v", s)
+			}
+			if s.BusAddress == regAddr1 && s.RegistryReady && s.ListenerCount != 1 {
+				t.Fatalf("half-baked snapshot mixed regAddr1 with new reg2 state: %+v", s)
+			}
+		}
+		deadline := time.After(4 * time.Second)
+		for {
+			select {
+			case s := <-compatCh:
+				check(s)
+				if s.RegistryReady && s.BusAddress == regAddr2 && s.ListenerCount == 2 {
+					goto switched
+				}
+			case s := <-fullCh:
+				check(s)
+			case <-deadline:
+				t.Fatal("timed out waiting for clean switch to reg2")
+			}
+		}
+	switched:
+		cancelFull()
+		<-fullDone
+		cancelCompat()
+		<-compatDone
+	})
+
+	t.Run("exit_guards_prevent_spurious_retry_on_addr_and_prop", func(t *testing.T) {
+		sessAddr := startIsolatedBus(t, "")
+		sessConn := dialPrivateBus(t, sessAddr)
+		noReply := dbus.NewError(dbusName+".Error.NoReply", nil)
+
+		// 1) addr failure after compat exit (full only, IsEnabled=false -> needAddr() == false).
+		fullCtx, cancelFull := context.WithCancel(t.Context())
+		defer cancelFull()
+		wAddr := newATSPIWatcher()
+		wAddr.readEnvAddr = func() string { return "" }
+		var addrRetryCalls atomic.Int32
+		wAddr.reqRetryDelay = func(int) time.Duration { addrRetryCalls.Add(1); return time.Second }
+		wAddr.subs[1] = &atspiSub{ctx: fullCtx, compatRegistryOnly: false, wake: make(chan struct{}, 1)}
+		cAddr := newFailedCall(noReply)
+		lAddr := &watcherLoop{w: wAddr, genCtx: t.Context(), myGen: 1}
+		lAddr.sess = sessionWatcher{conn: sessConn, owner: ":1.1", ready: true, isEnabled: false, addr: rpcRetrySlot{call: cAddr}}
+		lAddr.onAddrReply(cAddr)
+		if lAddr.sess.addr.retryPending() || addrRetryCalls.Load() != 0 {
+			t.Fatalf("addr failure after compat exit armed retry: pending=%v calls=%d", lAddr.sess.addr.retryPending(), addrRetryCalls.Load())
+		}
+
+		// Paired genCtx.Err() != nil guard while compat is still active.
+		compatCtx, cancelCompat := context.WithCancel(t.Context())
+		defer cancelCompat()
+		wAddr.subs[2] = &atspiSub{ctx: compatCtx, compatRegistryOnly: true, wake: make(chan struct{}, 1)}
+		cancelledGen, cancelGen := context.WithCancel(context.Background())
+		cancelGen()
+		cAddr2 := newFailedCall(noReply)
+		lAddrCancelled := &watcherLoop{w: wAddr, genCtx: cancelledGen, myGen: 1}
+		lAddrCancelled.sess = sessionWatcher{conn: sessConn, owner: ":1.1", addr: rpcRetrySlot{call: cAddr2}}
+		lAddrCancelled.onAddrReply(cAddr2)
+		if lAddrCancelled.sess.addr.retryPending() || addrRetryCalls.Load() != 0 {
+			t.Fatalf("cancelled genCtx armed addr retry: pending=%v calls=%d", lAddrCancelled.sess.addr.retryPending(), addrRetryCalls.Load())
+		}
+
+		// 2) prop failure after full exit with envAddr != "" and compat alive (needSession() == false).
+		wProp := newATSPIWatcher()
+		wProp.readEnvAddr = func() string { return "unix:path=/tmp/fake-atspi" }
+		var propRetryCalls atomic.Int32
+		wProp.reqRetryDelay = func(int) time.Duration { propRetryCalls.Add(1); return time.Second }
+		wProp.subs[1] = &atspiSub{ctx: compatCtx, compatRegistryOnly: true, wake: make(chan struct{}, 1)}
+		cProp := newFailedCall(noReply)
+		lProp := &watcherLoop{w: wProp, genCtx: t.Context(), myGen: 1}
+		lProp.sess = sessionWatcher{conn: sessConn, owner: ":1.1", prop: rpcRetrySlot{call: cProp}}
+		lProp.onPropReply(cProp)
+		if lProp.needSession() || lProp.sess.prop.retryPending() || propRetryCalls.Load() != 0 {
+			t.Fatalf("prop failure after full exit armed retry: needSession=%v pending=%v calls=%d", lProp.needSession(), lProp.sess.prop.retryPending(), propRetryCalls.Load())
+		}
+
+		// Paired last-subscriber genCtx.Err() != nil guard on onPropReply.
+		wProp.subs[2] = &atspiSub{ctx: fullCtx, compatRegistryOnly: false, wake: make(chan struct{}, 1)}
+		cProp2 := newFailedCall(noReply)
+		lPropCancelled := &watcherLoop{w: wProp, genCtx: cancelledGen, myGen: 1}
+		lPropCancelled.sess = sessionWatcher{conn: sessConn, owner: ":1.1", prop: rpcRetrySlot{call: cProp2}}
+		lPropCancelled.onPropReply(cProp2)
+		if lPropCancelled.sess.prop.retryPending() || propRetryCalls.Load() != 0 {
+			t.Fatalf("cancelled genCtx armed prop retry: pending=%v calls=%d", lPropCancelled.sess.prop.retryPending(), propRetryCalls.Load())
+		}
+	})
+
+	t.Run("compat_reg_ready_publishes_even_while_initial_prop_blocked", func(t *testing.T) {
+		sessAddr := startIsolatedBus(t, "")
+		regAddr := startIsolatedBus(t, "")
+		sessSrvConn := dialPrivateBus(t, sessAddr)
+		regSrvConn := dialPrivateBus(t, regAddr)
+		exportFakeRegistry(t, regSrvConn, &fakeRegistry{events: []registryListener{{Sender: ":1.1", Event: "object"}}})
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		exportFakeA11yBus(t, sessSrvConn, &fakeA11yBus{
+			enabled: false, addr: regAddr, blockProp: true, propEntered: entered, propRelease: release,
+		})
+
+		w := newBusWatcher(sessAddr)
+		ch, cancel, done := startSub(t, w, true)
+		waitChan(t, entered, "initial blocked Properties.Get")
+		select {
+		case first := <-ch:
+			if !first.RegistryReady || first.ListenerCount != 1 {
+				t.Fatalf("expected immediate RegistryReady=true && ListenerCount=1 without spurious zero, got %+v", first)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("timed out waiting for compat registry ready while prop blocked")
+		}
+		close(release)
+		cancel()
+		<-done
+	})
+
+	t.Run("registry_signal_during_inflight_query_discards_stale_reply", func(t *testing.T) {
+		regAddr := startIsolatedBus(t, "")
+		regSrvConn := dialPrivateBus(t, regAddr)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var queryNum atomic.Int32
+		reg := &fakeRegistry{
+			onQuery: func() ([]registryListener, *dbus.Error) {
+				if queryNum.Add(1) == 1 {
+					close(entered)
+					<-release
+					return []registryListener{{Sender: ":1.1", Event: "stale"}}, nil
+				}
+				return []registryListener{{Sender: ":1.1", Event: "a"}, {Sender: ":1.1", Event: "b"}}, nil
+			},
+		}
+		exportFakeRegistry(t, regSrvConn, reg)
+
+		w := newATSPIWatcher()
+		w.readEnvAddr = func() string { return regAddr }
+		ch, cancel, done := startSub(t, w, true)
+		waitChan(t, entered, "first in-flight GetRegisteredEvents")
+		if err := regSrvConn.Emit(registryPath, registryName+".EventListenerRegistered"); err != nil {
+			t.Fatal(err)
+		}
+		// Fresh query must complete with 2 listeners before releasing the stalled first query.
+		waitStatus(t, ch, func(s ATSPIStatus) bool { return s.RegistryReady && s.ListenerCount == 2 }, "fresh query result")
+		close(release)
+		select {
+		case got := <-ch:
+			if got.ListenerCount == 1 {
+				t.Fatalf("stale query reply overwrote fresh state: %+v", got)
+			}
+		case <-time.After(80 * time.Millisecond):
+		}
+		cancel()
+		<-done
+	})
+
+	t.Run("registry_env_addr_switch_during_backoff_connects_immediately", func(t *testing.T) {
+		regAddr2 := startIsolatedBus(t, "")
+		regSrvConn2 := dialPrivateBus(t, regAddr2)
+		exportFakeRegistry(t, regSrvConn2, &fakeRegistry{events: []registryListener{{Sender: ":1.2", Event: "object"}}})
+
+		deadAddr := "unix:path=" + filepath.Join(t.TempDir(), "dead.sock")
+		var curEnv atomic.Value
+		curEnv.Store(deadAddr)
+		backoffStarted := make(chan struct{}, 2)
+
+		w := newATSPIWatcher()
+		w.readEnvAddr = func() string { return curEnv.Load().(string) }
+		w.backoffDelay = func(int) time.Duration {
+			select {
+			case backoffStarted <- struct{}{}:
+			default:
+			}
+			return 10 * time.Second
+		}
+		ch, cancel, done := startSub(t, w, true)
+		waitChan(t, backoffStarted, "dead registry 10s backoff")
+		curEnv.Store(regAddr2)
+		// Trigger reconcile via a second compat subscriber (modeWake).
+		_, cancel2, done2 := startSub(t, w, true)
+		waitStatus(t, ch, func(s ATSPIStatus) bool {
+			return s.RegistryReady && s.BusAddress == regAddr2 && s.ListenerCount == 1
+		}, "immediate switch to regAddr2 during long backoff")
+		cancel2()
+		<-done2
+		cancel()
+		<-done
+	})
+
+	t.Run("session_connect_owner_missing_drains_queued_owner_without_zero", func(t *testing.T) {
+		sessAddr := startIsolatedBus(t, "")
+		sessSrvConn := dialPrivateBus(t, sessAddr)
+		exportFakeA11yBus(t, sessSrvConn, &fakeA11yBus{enabled: true})
+
+		// Verify directly at connectSession boundary: GetNameOwner returns NameHasNoOwner
+		// while a NameOwnerChanged(newOwner) signal is already queued before drain.
+		w := newATSPIWatcher()
+		w.readEnvAddr = func() string { return "" }
+		sessConn := dialPrivateBus(t, sessAddr)
+		queue := &portalSignals{wake: make(chan struct{}, 1)}
+		l := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1, hasFull: true}
+		l.sess = sessionWatcher{conn: sessConn, queue: queue, ownerSeq: 5}
+		queue.DeliverSignal("", "", &dbus.Signal{
+			Sequence: 6, Sender: dbusName, Name: dbusOwnerSignal, Body: []any{a11yBusName, "", ":1.99"},
+		})
+		l.drainSessionSignals()
+		if l.sess.owner != ":1.99" || l.sess.ownerSeq != 6 {
+			t.Fatalf("queued owner change not drained: owner=%q seq=%d", l.sess.owner, l.sess.ownerSeq)
+		}
+
+		// End-to-end check on connectSession() returning ownerMissing with a pre-queued owner change.
+		realConn := dialPrivateBus(t, sessAddr)
+		l2 := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1, hasFull: true}
+		w.dialSession = func(ctx context.Context, q *portalSignals) (*dbus.Conn, error) {
+			q.DeliverSignal("", "", &dbus.Signal{
+				Sequence: ^dbus.Sequence(0) - 1, Sender: dbusName, Name: dbusOwnerSignal, Body: []any{a11yBusName, "", ":1.88"},
+			})
+			return realConn, nil
+		}
+		if _, err := sessSrvConn.ReleaseName(a11yBusName); err != nil {
+			t.Fatal(err)
+		}
+		l2.connectSession()
+		if l2.sess.owner != ":1.88" {
+			t.Fatalf("connectSession did not drain queued owner on ownerMissing: owner=%q", l2.sess.owner)
+		}
+		l2.reconcileSession()
+		if !l2.initialProbePending() {
+			t.Fatal("initialProbePending must stay true while fresh owner Properties.Get is in flight")
+		}
+		l2.sess.prop.reset()
+		l2.sess.queue = nil
+		l2.sess.conn = nil
 	})
 
 	t.Run("live_registry_disconnect_throttles_get_address_before_rebind", func(t *testing.T) {

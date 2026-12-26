@@ -312,8 +312,8 @@ func (w *atspiWatcher) unregisterSub(id uint64) {
 		return
 	}
 	// Always wake the coordinator after deleting a subscriber: cancelling the
-	// subscriber's context already flips modesLocked() before this lock runs,
-	// so comparing prev vs new modes here can miss a mode transition.
+	// subscriber's context already flips sweepAndModesLocked() before this lock
+	// runs, so comparing prev vs new modes here can miss a mode transition.
 	signalWake(w.modeWake)
 }
 
@@ -449,6 +449,8 @@ type retryTimer struct {
 	ch    <-chan time.Time
 }
 
+func (t *retryTimer) active() bool { return t.ch != nil }
+
 func (t *retryTimer) start(d time.Duration) {
 	t.stop()
 	t.timer = time.NewTimer(d)
@@ -468,57 +470,96 @@ func (t *retryTimer) fired() {
 	t.ch = nil
 }
 
-const (
-	reqRetryProp uint8 = 1 << iota
-	reqRetryAddr
-)
+// rpcRetrySlot manages one independent in-flight D-Bus call and its retry
+// backoff timer. Invariants: call != nil <=> cancel != nil; call != nil => !retry.active().
+type rpcRetrySlot struct {
+	call      *dbus.Call
+	cancel    context.CancelFunc
+	retry     retryTimer
+	retryStep int
+}
+
+func (s *rpcRetrySlot) stopCall() {
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
+	s.call = nil
+}
+
+func (s *rpcRetrySlot) clearRetry() {
+	s.retry.stop()
+	s.retryStep = 0
+}
+
+func (s *rpcRetrySlot) reset() {
+	s.stopCall()
+	s.clearRetry()
+}
+
+func (s *rpcRetrySlot) start(parent context.Context, timeout time.Duration, issue func(context.Context) *dbus.Call) {
+	s.stopCall()
+	// Keep retryStep so natural retry exhaustion advances backoff normally.
+	s.retry.stop()
+	if issue == nil {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(parent, timeout)
+	call := issue(reqCtx)
+	if call == nil {
+		cancel()
+		return
+	}
+	s.cancel = cancel
+	s.call = call
+}
+
+func (s *rpcRetrySlot) scheduleRetry(delayFn func(int) time.Duration) {
+	s.stopCall()
+	if s.retry.active() {
+		return
+	}
+	d := delayFn(s.retryStep)
+	s.retryStep++
+	s.retry.start(d)
+}
+
+func (s *rpcRetrySlot) canStart() bool            { return s.call == nil && !s.retry.active() }
+func (s *rpcRetrySlot) inFlight() bool            { return s.call != nil }
+func (s *rpcRetrySlot) retryPending() bool        { return s.retry.active() }
+func (s *rpcRetrySlot) retryCh() <-chan time.Time { return s.retry.ch }
+
+func (s *rpcRetrySlot) doneCh() <-chan *dbus.Call {
+	if s.call == nil {
+		return nil
+	}
+	return s.call.Done
+}
 
 type sessionWatcher struct {
-	conn          *dbus.Conn
-	queue         *portalSignals
-	owner         string
-	ownerSeq      dbus.Sequence
-	propSeq       dbus.Sequence
-	propCall      *dbus.Call
-	cancelProp    context.CancelFunc
-	addrCall      *dbus.Call
-	cancelAddr    context.CancelFunc
-	reqRetryTimer retryTimer
-	reqRetryStep  int
-	reqRetryMask  uint8
-	backoffTimer  retryTimer
-	backoffStep   int
-	isEnabled     bool
-	busAddr       string
-	ready         bool
-}
-
-func (s *sessionWatcher) stopPropCall() {
-	if s.cancelProp != nil {
-		s.cancelProp()
-		s.cancelProp = nil
-	}
-	s.propCall = nil
-}
-
-func (s *sessionWatcher) stopAddrCall() {
-	if s.cancelAddr != nil {
-		s.cancelAddr()
-		s.cancelAddr = nil
-	}
-	s.addrCall = nil
+	conn         *dbus.Conn
+	queue        *portalSignals
+	owner        string
+	ownerSeq     dbus.Sequence
+	propSeq      dbus.Sequence
+	prop         rpcRetrySlot
+	addr         rpcRetrySlot
+	backoffTimer retryTimer
+	backoffStep  int
+	isEnabled    bool
+	busAddr      string
+	ready        bool
+	propDirty    bool
 }
 
 func (s *sessionWatcher) clearOwnerState() {
-	s.stopPropCall()
-	s.stopAddrCall()
-	s.reqRetryTimer.stop()
-	s.reqRetryStep = 0
-	s.reqRetryMask = 0
+	s.prop.reset()
+	s.addr.reset()
 	s.owner = ""
 	s.propSeq = 0
 	s.isEnabled = false
 	s.ready = false
+	s.propDirty = false
 	s.busAddr = ""
 }
 
@@ -534,37 +575,13 @@ func (s *sessionWatcher) resetFull() {
 	s.queue = nil
 }
 
-func (s *sessionWatcher) scheduleReqRetry(bit uint8, delayFn func(int) time.Duration) {
-	s.reqRetryMask |= bit
-	if s.reqRetryTimer.ch != nil {
-		return
-	}
-	d := delayFn(s.reqRetryStep)
-	s.reqRetryStep++
-	s.reqRetryTimer.start(d)
-}
-
 func (s *sessionWatcher) scheduleBackoff(delayFn func(int) time.Duration) {
-	if s.backoffTimer.ch != nil {
+	if s.backoffTimer.active() {
 		return
 	}
 	d := delayFn(s.backoffStep)
 	s.backoffStep++
 	s.backoffTimer.start(d)
-}
-
-func (s *sessionWatcher) propDone() <-chan *dbus.Call {
-	if s.propCall == nil {
-		return nil
-	}
-	return s.propCall.Done
-}
-
-func (s *sessionWatcher) addrDone() <-chan *dbus.Call {
-	if s.addrCall == nil {
-		return nil
-	}
-	return s.addrCall.Done
 }
 
 func (s *sessionWatcher) connDone() <-chan struct{} {
@@ -582,20 +599,21 @@ func (s *sessionWatcher) wakeCh() <-chan struct{} {
 }
 
 type registryWatcher struct {
-	conn          *dbus.Conn
-	queue         *portalSignals
-	addr          string
-	afterSeq      dbus.Sequence
-	readCall      *dbus.Call
-	cancelRead    context.CancelFunc
-	ready         bool
-	count         int
-	hasAnnounce   bool
-	retries       preferenceRetries
-	retryTimer    retryTimer
-	backoffTimer  retryTimer
-	backoffStep   int
-	backoffActive bool
+	conn         *dbus.Conn
+	queue        *portalSignals
+	addr         string
+	afterSeq     dbus.Sequence
+	readCall     *dbus.Call
+	cancelRead   context.CancelFunc
+	ready        bool
+	count        int
+	hasAnnounce  bool
+	retries      preferenceRetries
+	retryTimer   retryTimer
+	backoffTimer retryTimer
+	backoffStep  int
+	backoffAddr  string
+	dirty        bool
 }
 
 func (r *registryWatcher) stopRead() {
@@ -620,18 +638,26 @@ func (r *registryWatcher) clearConn() {
 	r.count = 0
 	r.hasAnnounce = false
 	r.retries = 0
+	r.dirty = false
+}
+
+func (r *registryWatcher) clearBackoff() {
+	r.backoffTimer.stop()
+	r.backoffStep = 0
+	r.backoffAddr = ""
 }
 
 func (r *registryWatcher) resetFull() {
 	r.clearConn()
-	r.backoffTimer.stop()
-	r.backoffStep = 0
-	r.backoffActive = false
+	r.clearBackoff()
 }
 
-func (r *registryWatcher) scheduleBackoff(delayFn func(int) time.Duration) {
+func (r *registryWatcher) scheduleBackoff(addr string, delayFn func(int) time.Duration) {
 	r.clearConn()
-	r.backoffActive = true
+	if r.backoffTimer.active() {
+		return
+	}
+	r.backoffAddr = addr
 	d := delayFn(r.backoffStep)
 	r.backoffStep++
 	r.backoffTimer.start(d)
@@ -665,6 +691,7 @@ type watcherLoop struct {
 	envAddr   string
 	hasFull   bool
 	hasCompat bool
+	published bool
 	sess      sessionWatcher
 	reg       registryWatcher
 }
@@ -692,111 +719,168 @@ func (l *watcherLoop) needReg() bool {
 	return (l.effectiveEnabled() || l.hasCompat) && l.resolvedAddr() != ""
 }
 
+func (l *watcherLoop) refreshInputs() {
+	l.hasFull, l.hasCompat = l.w.currentModes()
+	l.envAddr = l.w.envAddr()
+}
+
 func (l *watcherLoop) run() {
-	l.reconcile()
+	l.reconcileAndPublish()
 	for {
 		select {
 		case <-l.genCtx.Done():
 			return
 		case <-l.w.modeWake:
-			l.reconcile()
 		case <-l.sess.connDone():
-			l.handleSessionDisconnect()
+			l.onSessionDisconnect()
 		case <-l.sess.backoffTimer.ch:
 			l.sess.backoffTimer.fired()
-			l.reconcile()
-		case <-l.sess.reqRetryTimer.ch:
-			l.sess.reqRetryTimer.fired()
-			l.handleSessionReqRetry()
+		case <-l.sess.prop.retryCh():
+			l.sess.prop.retry.fired()
+		case <-l.sess.addr.retryCh():
+			l.sess.addr.retry.fired()
 		case <-l.sess.wakeCh():
-			l.handleSessionSignals()
-		case completed := <-l.sess.propDone():
-			l.handlePropReply(completed)
-		case completed := <-l.sess.addrDone():
-			l.handleAddrReply(completed)
+			l.drainSessionSignals()
+		case completed := <-l.sess.prop.doneCh():
+			l.onPropReply(completed)
+		case completed := <-l.sess.addr.doneCh():
+			l.onAddrReply(completed)
 		case <-l.reg.connDone():
-			l.handleRegDisconnect()
+			l.onRegDisconnect()
 		case <-l.reg.backoffTimer.ch:
 			l.reg.backoffTimer.fired()
-			l.reg.backoffActive = false
-			l.reconcile()
+			l.reg.backoffAddr = ""
 		case <-l.reg.retryTimer.ch:
 			l.reg.retryTimer.fired()
-			l.startRegQuery()
 		case <-l.reg.wakeCh():
-			l.handleRegSignals()
+			l.drainRegSignals()
 		case completed := <-l.reg.readDone():
-			l.handleRegReply(completed)
+			l.onRegReply(completed)
 		}
+		if l.genCtx.Err() != nil {
+			return
+		}
+		l.reconcileAndPublish()
 	}
 }
 
-func (l *watcherLoop) reconcile() {
+func (l *watcherLoop) reconcileAndPublish() {
 	if l.genCtx.Err() != nil {
 		return
 	}
-	l.hasFull, l.hasCompat = l.w.currentModes()
-	l.envAddr = l.w.envAddr()
+	l.refreshInputs()
 	l.reconcileSession()
 	l.reconcileRegistry()
+	l.maybePublish()
 }
 
 func (l *watcherLoop) reconcileSession() {
 	if !l.needSession() {
-		if l.sess.conn != nil || l.sess.backoffTimer.ch != nil {
+		if l.sess.conn != nil || l.sess.backoffTimer.active() {
 			l.sess.resetFull()
-			l.publishSnapshot()
 		}
 		return
 	}
 	if l.sess.conn == nil {
-		if l.sess.backoffTimer.ch == nil {
+		if !l.sess.backoffTimer.active() {
 			l.connectSession()
 		}
+		if l.sess.conn == nil {
+			return
+		}
+	}
+	if l.sess.owner == "" {
 		return
 	}
-	l.syncSessionReqRetry()
-	l.maybeStartSessionRequests()
+	l.reconcileSessionProp()
+	l.reconcileSessionAddr()
+}
+
+func (l *watcherLoop) reconcileSessionProp() {
+	if l.sess.ready && !l.sess.propDirty {
+		l.sess.prop.reset()
+		return
+	}
+	if l.sess.prop.canStart() {
+		l.startPropRead()
+	}
+}
+
+func (l *watcherLoop) reconcileSessionAddr() {
+	if !l.needAddr() || l.sess.busAddr != "" || l.reg.backoffTimer.active() {
+		l.sess.addr.reset()
+		return
+	}
+	if l.sess.addr.canStart() {
+		l.startAddrRead()
+	}
 }
 
 func (l *watcherLoop) reconcileRegistry() {
 	active := l.effectiveEnabled() || l.hasCompat
 	addr := l.resolvedAddr()
 	if !active {
-		if l.reg.conn != nil || l.reg.backoffActive {
+		if l.reg.conn != nil || l.reg.backoffTimer.active() {
 			l.reg.resetFull()
-			l.publishSnapshot()
 		}
 		return
 	}
 	if addr == "" {
-		// Preserve reg backoff when disconnect/dial failure cleared sess.busAddr.
-		if !l.reg.backoffActive && l.reg.conn != nil {
+		// Preserve reg backoff when disconnect or dial failure cleared sess.busAddr.
+		if !l.reg.backoffTimer.active() && l.reg.conn != nil {
 			l.reg.resetFull()
-			l.publishSnapshot()
 		}
 		return
 	}
 	if l.reg.conn != nil && l.reg.addr != addr {
 		l.reg.resetFull()
-		l.publishSnapshot()
 	}
-	if l.reg.conn == nil && !l.reg.backoffActive {
+	if l.reg.conn == nil && l.reg.backoffTimer.active() && l.reg.backoffAddr != "" && l.reg.backoffAddr != addr {
+		l.reg.clearBackoff()
+	}
+	if l.reg.conn == nil && !l.reg.backoffTimer.active() {
 		l.connectRegistry(addr)
 	}
+	if l.reg.conn != nil && l.reg.dirty && l.reg.readCall == nil && !l.reg.retryTimer.active() {
+		l.startRegQuery()
+	}
+}
+
+func (l *watcherLoop) initialProbePending() bool {
+	if l.published || l.reg.ready {
+		return false
+	}
+	sessPending := l.hasFull && l.sess.conn != nil && l.sess.owner != "" && !l.sess.ready && l.sess.prop.inFlight()
+	regPending := (l.hasCompat && l.needAddr() && l.sess.conn != nil && l.sess.owner != "" && l.sess.busAddr == "" && l.sess.addr.inFlight()) ||
+		(l.reg.conn != nil && (l.reg.readCall != nil || l.reg.retryTimer.active()))
+	return sessPending || regPending
+}
+
+func (l *watcherLoop) maybePublish() {
+	if l.initialProbePending() {
+		return
+	}
+	l.published = true
+	l.publishSnapshot()
 }
 
 func (l *watcherLoop) connectSession() {
 	queue := &portalSignals{wake: make(chan struct{}, 1)}
 	conn, err := l.w.connectSession(l.genCtx, queue)
 	if err != nil {
-		l.handleSessionConnectFailure()
+		if l.genCtx.Err() != nil {
+			return
+		}
+		l.sess.scheduleBackoff(l.w.reconnectDelay)
 		return
 	}
 	owner, ownerSeq, err := setupSessionMatchesAndOwner(l.genCtx, conn)
 	if err != nil && !ownerMissing(err) {
 		_ = conn.Close()
-		l.handleSessionConnectFailure()
+		if l.genCtx.Err() != nil {
+			return
+		}
+		l.sess.scheduleBackoff(l.w.reconnectDelay)
 		return
 	}
 	l.sess.conn = conn
@@ -805,13 +889,12 @@ func (l *watcherLoop) connectSession() {
 	l.sess.backoffStep = 0
 	if err != nil {
 		l.sess.owner = ""
-		l.publishSnapshot()
-		return
+	} else {
+		l.sess.owner = owner
 	}
-	l.sess.owner = owner
-	l.handleSessionSignals()
-	l.syncSessionReqRetry()
-	l.maybeStartSessionRequests()
+	// Always drain queued signals (including on ownerMissing) to capture
+	// ownership changes delivered between AddMatchSignal and GetNameOwner.
+	l.drainSessionSignals()
 }
 
 func setupSessionMatchesAndOwner(parent context.Context, conn *dbus.Conn) (string, dbus.Sequence, error) {
@@ -839,66 +922,24 @@ func setupSessionMatchesAndOwner(parent context.Context, conn *dbus.Conn) (strin
 	return owner, initial.ResponseSequence, err
 }
 
-func (l *watcherLoop) handleSessionConnectFailure() {
+func (l *watcherLoop) onSessionDisconnect() {
 	if l.genCtx.Err() != nil {
 		return
 	}
-	l.sess.scheduleBackoff(l.w.reconnectDelay)
-	l.publishSnapshot()
-}
-
-func (l *watcherLoop) handleSessionDisconnect() {
-	if l.genCtx.Err() != nil {
-		return
-	}
-	l.sess.clearOwnerState()
+	l.clearSessionOwner()
 	l.sess.ownerSeq = 0
 	if l.sess.conn != nil {
 		_ = l.sess.conn.Close()
 		l.sess.conn = nil
 	}
 	l.sess.queue = nil
-	l.resetRegOnSessionLoss()
 	l.sess.scheduleBackoff(l.w.reconnectDelay)
-	l.publishSnapshot()
 }
 
-func (l *watcherLoop) resetRegOnSessionLoss() {
-	l.hasFull, l.hasCompat = l.w.currentModes()
-	if l.envAddr == "" || !l.hasCompat {
-		l.reg.resetFull()
-	}
-}
-
-func (l *watcherLoop) shouldStartAddrRead() bool {
-	return l.needAddr() && l.sess.busAddr == "" && l.sess.addrCall == nil && !l.reg.backoffActive
-}
-
-func (l *watcherLoop) syncSessionReqRetry() {
-	if l.sess.ready {
-		l.sess.reqRetryMask &^= reqRetryProp
-	}
-	if !l.needAddr() {
-		l.sess.stopAddrCall()
-		l.sess.reqRetryMask &^= reqRetryAddr
-	} else if l.sess.busAddr != "" || l.reg.backoffActive {
-		l.sess.reqRetryMask &^= reqRetryAddr
-	}
-	if l.sess.reqRetryMask == 0 {
-		l.sess.reqRetryTimer.stop()
-		l.sess.reqRetryStep = 0
-	}
-}
-
-func (l *watcherLoop) maybeStartSessionRequests() {
-	if l.sess.conn == nil || l.sess.owner == "" {
-		return
-	}
-	if !l.sess.ready && l.sess.propCall == nil && l.sess.reqRetryMask&reqRetryProp == 0 {
-		l.startPropRead()
-	}
-	if l.shouldStartAddrRead() && l.sess.reqRetryMask&reqRetryAddr == 0 {
-		l.startAddrRead()
+func (l *watcherLoop) clearSessionOwner() {
+	l.sess.clearOwnerState()
+	if l.w.envAddr() == "" {
+		l.reg.clearBackoff()
 	}
 }
 
@@ -906,30 +947,25 @@ func (l *watcherLoop) startPropRead() {
 	if l.sess.conn == nil || l.sess.owner == "" {
 		return
 	}
-	l.sess.stopPropCall()
-	reqCtx, cancel := context.WithTimeout(l.genCtx, 5*time.Second)
-	l.sess.cancelProp = cancel
-	l.sess.propCall = l.sess.conn.Object(l.sess.owner, a11yBusPath).GoWithContext(
-		reqCtx, propsInterface+".Get", dbus.FlagNoAutoStart, nil, a11yStatusInterface, "IsEnabled")
+	conn, owner := l.sess.conn, l.sess.owner
+	l.sess.prop.start(l.genCtx, 5*time.Second, func(reqCtx context.Context) *dbus.Call {
+		return conn.Object(owner, a11yBusPath).GoWithContext(
+			reqCtx, propsInterface+".Get", dbus.FlagNoAutoStart, nil, a11yStatusInterface, "IsEnabled")
+	})
 }
 
 func (l *watcherLoop) startAddrRead() {
 	if l.sess.conn == nil || l.sess.owner == "" {
 		return
 	}
-	l.sess.stopAddrCall()
-	reqCtx, cancel := context.WithTimeout(l.genCtx, 5*time.Second)
-	l.sess.cancelAddr = cancel
-	l.sess.addrCall = l.sess.conn.Object(l.sess.owner, a11yBusPath).GoWithContext(
-		reqCtx, a11yBusName+".GetAddress", dbus.FlagNoAutoStart, nil)
+	conn, owner := l.sess.conn, l.sess.owner
+	l.sess.addr.start(l.genCtx, 5*time.Second, func(reqCtx context.Context) *dbus.Call {
+		return conn.Object(owner, a11yBusPath).GoWithContext(
+			reqCtx, a11yBusName+".GetAddress", dbus.FlagNoAutoStart, nil)
+	})
 }
 
-func (l *watcherLoop) handleSessionReqRetry() {
-	l.sess.reqRetryMask = 0
-	l.maybeStartSessionRequests()
-}
-
-func (l *watcherLoop) handleSessionSignals() {
+func (l *watcherLoop) drainSessionSignals() {
 	if l.sess.queue == nil {
 		return
 	}
@@ -956,19 +992,9 @@ func (l *watcherLoop) handleOwnerChanged(sig *dbus.Signal) {
 	if !okName || !okOwner || name != a11yBusName {
 		return
 	}
-	hadState := l.sess.ready || l.reg.ready || l.sess.busAddr != ""
 	l.sess.ownerSeq = sig.Sequence
-	l.sess.clearOwnerState()
+	l.clearSessionOwner()
 	l.sess.owner = newOwner
-	l.resetRegOnSessionLoss()
-	if newOwner != "" {
-		if hadState {
-			l.publishSnapshot()
-		}
-		l.maybeStartSessionRequests()
-		return
-	}
-	l.publishSnapshot()
 }
 
 func (l *watcherLoop) handlePropertiesChanged(sig *dbus.Signal) {
@@ -1005,34 +1031,32 @@ func (l *watcherLoop) isCurrentStatusSignal(sig *dbus.Signal) bool {
 }
 
 func (l *watcherLoop) applyIsEnabledChanged(seq dbus.Sequence, enabled bool) {
-	l.sess.stopPropCall()
+	l.sess.prop.reset()
 	l.sess.propSeq = seq
 	l.sess.isEnabled = enabled
 	l.sess.ready = true
-	l.hasFull, l.hasCompat = l.w.currentModes()
-	if l.sess.owner != "" && l.shouldStartAddrRead() {
-		l.sess.reqRetryMask &^= reqRetryAddr
-		l.startAddrRead()
+	l.sess.propDirty = false
+	if enabled {
+		l.sess.addr.clearRetry()
 	}
-	l.syncSessionReqRetry()
-	l.reconcileRegistry()
-	l.publishSnapshot()
 }
 
 func (l *watcherLoop) applyIsEnabledInvalidated(seq dbus.Sequence) {
 	l.sess.propSeq = seq
-	l.sess.reqRetryMask &^= reqRetryProp
-	l.sess.stopPropCall()
-	l.startPropRead()
+	l.sess.propDirty = true
+	l.sess.prop.reset()
 }
 
-func (l *watcherLoop) handlePropReply(completed *dbus.Call) {
-	// Drain queued wire-order signals before inspecting the reply.
-	l.handleSessionSignals()
-	if completed == nil || completed != l.sess.propCall {
+func (l *watcherLoop) onPropReply(completed *dbus.Call) {
+	if l.genCtx.Err() != nil {
 		return
 	}
-	l.sess.stopPropCall()
+	// Drain queued wire-order signals before inspecting the reply.
+	l.drainSessionSignals()
+	if completed == nil || completed != l.sess.prop.call {
+		return
+	}
+	l.sess.prop.stopCall()
 	var val dbus.Variant
 	err := completed.Store(&val)
 	if err != nil {
@@ -1048,76 +1072,73 @@ func (l *watcherLoop) handlePropReply(completed *dbus.Call) {
 		l.sess.propSeq = completed.ResponseSequence
 		l.sess.isEnabled = enabled
 		l.sess.ready = true
+		l.sess.propDirty = false
+		l.sess.prop.clearRetry()
+		return
 	}
-	l.hasFull, l.hasCompat = l.w.currentModes()
-	l.syncSessionReqRetry()
-	l.reconcileRegistry()
-	l.maybeStartSessionRequests()
-	l.publishSnapshot()
+	l.sess.propDirty = false
+	if l.sess.ready {
+		l.sess.prop.clearRetry()
+		return
+	}
+	l.refreshInputs()
+	if l.needSession() && l.sess.owner != "" {
+		l.sess.prop.scheduleRetry(l.w.sessionReqRetryDelay)
+	}
 }
 
 func (l *watcherLoop) handlePropError(err error) {
 	if ownerMissing(err) {
-		l.sess.clearOwnerState()
-		l.resetRegOnSessionLoss()
-		l.publishSnapshot()
+		l.clearSessionOwner()
 		return
 	}
 	l.sess.ready = false
 	l.sess.isEnabled = false
-	l.sess.scheduleReqRetry(reqRetryProp, l.w.sessionReqRetryDelay)
-	l.hasFull, l.hasCompat = l.w.currentModes()
-	l.syncSessionReqRetry()
-	l.reconcileRegistry()
-	l.publishSnapshot()
+	l.sess.propDirty = false
+	l.refreshInputs()
+	if l.needSession() && l.sess.owner != "" {
+		l.sess.prop.scheduleRetry(l.w.sessionReqRetryDelay)
+	}
 }
 
-func (l *watcherLoop) handleAddrReply(completed *dbus.Call) {
-	// Drain queued wire-order signals before inspecting the reply.
-	l.handleSessionSignals()
-	if completed == nil || completed != l.sess.addrCall {
+func (l *watcherLoop) onAddrReply(completed *dbus.Call) {
+	if l.genCtx.Err() != nil {
 		return
 	}
-	l.sess.stopAddrCall()
+	// Drain queued wire-order signals before inspecting the reply.
+	l.drainSessionSignals()
+	if completed == nil || completed != l.sess.addr.call {
+		return
+	}
+	l.sess.addr.stopCall()
 	var addr string
 	err := completed.Store(&addr)
-	if err != nil {
-		if ownerMissing(err) {
-			l.sess.clearOwnerState()
-			l.resetRegOnSessionLoss()
-			l.publishSnapshot()
-			return
-		}
-		// GetAddress failures must never mutate sess.isEnabled or sess.ready.
-		if l.needAddr() && l.sess.busAddr == "" && !l.reg.backoffActive {
-			l.sess.scheduleReqRetry(reqRetryAddr, l.w.sessionReqRetryDelay)
-		}
-		l.publishSnapshot()
+	if err != nil && ownerMissing(err) {
+		l.clearSessionOwner()
 		return
 	}
-	if addr == "" {
-		if l.needAddr() && !l.reg.backoffActive {
-			l.sess.scheduleReqRetry(reqRetryAddr, l.w.sessionReqRetryDelay)
-		}
-		l.publishSnapshot()
+	if err == nil && addr != "" {
+		l.sess.busAddr = addr
+		l.sess.addr.clearRetry()
 		return
 	}
-	l.sess.busAddr = addr
-	l.syncSessionReqRetry()
-	l.reconcileRegistry()
-	l.publishSnapshot()
+	// GetAddress failures and empty addresses must never mutate sess.isEnabled or sess.ready.
+	l.refreshInputs()
+	if l.needAddr() && l.sess.busAddr == "" && !l.reg.backoffTimer.active() {
+		l.sess.addr.scheduleRetry(l.w.sessionReqRetryDelay)
+	}
 }
 
 func (l *watcherLoop) connectRegistry(addr string) {
 	queue := &portalSignals{wake: make(chan struct{}, 1)}
 	conn, err := l.w.connectRegistry(l.genCtx, addr, queue)
 	if err != nil {
-		l.handleRegConnectFailure()
+		l.onRegConnectFailure(addr)
 		return
 	}
 	if err := setupRegistryMatches(l.genCtx, conn); err != nil {
 		_ = conn.Close()
-		l.handleRegConnectFailure()
+		l.onRegConnectFailure(addr)
 		return
 	}
 	l.reg.conn = conn
@@ -1125,7 +1146,7 @@ func (l *watcherLoop) connectRegistry(addr string) {
 	l.reg.addr = addr
 	l.reg.afterSeq = 0
 	l.reg.retries = 0
-	l.startRegQuery()
+	l.reg.dirty = true
 }
 
 func setupRegistryMatches(parent context.Context, conn *dbus.Conn) error {
@@ -1145,27 +1166,27 @@ func setupRegistryMatches(parent context.Context, conn *dbus.Conn) error {
 		dbus.WithMatchArg(0, registryName))
 }
 
-func (l *watcherLoop) handleRegConnectFailure() {
+func (l *watcherLoop) onRegConnectFailure(addr string) {
 	if l.genCtx.Err() != nil {
 		return
 	}
 	if l.envAddr == "" {
 		l.sess.busAddr = ""
 	}
-	l.reg.scheduleBackoff(l.w.reconnectDelay)
-	l.publishSnapshot()
+	l.reg.scheduleBackoff(addr, l.w.reconnectDelay)
+	l.sess.addr.reset()
 }
 
-func (l *watcherLoop) handleRegDisconnect() {
+func (l *watcherLoop) onRegDisconnect() {
 	if l.genCtx.Err() != nil {
 		return
 	}
+	failedAddr := l.reg.addr
 	l.envAddr = l.w.envAddr()
 	if l.envAddr == "" {
 		l.sess.busAddr = ""
 	}
-	l.reg.scheduleBackoff(l.w.reconnectDelay)
-	l.publishSnapshot()
+	l.reg.scheduleBackoff(failedAddr, l.w.reconnectDelay)
 }
 
 func (l *watcherLoop) startRegQuery() {
@@ -1189,11 +1210,10 @@ func nextRegistryRetryDelay(r *preferenceRetries) time.Duration {
 	return delay
 }
 
-func (l *watcherLoop) handleRegSignals() {
+func (l *watcherLoop) drainRegSignals() {
 	if l.reg.queue == nil {
 		return
 	}
-	refresh := false
 	for _, sig := range l.reg.queue.drain() {
 		prevAfter := l.reg.afterSeq
 		if isRegistryOwnerChanged(sig, prevAfter) {
@@ -1205,15 +1225,12 @@ func (l *watcherLoop) handleRegSignals() {
 			l.reg.ready = false
 			l.reg.count = 0
 			l.reg.hasAnnounce = false
-			refresh = false
-			l.publishSnapshot()
+			l.reg.dirty = false
 		}) {
-			refresh = true
+			l.reg.stopRead()
+			l.reg.retries = 0
+			l.reg.dirty = true
 		}
-	}
-	if refresh {
-		l.reg.retries = 0
-		l.startRegQuery()
 	}
 }
 
@@ -1226,9 +1243,12 @@ func isRegistryOwnerChanged(sig *dbus.Signal, afterSeq dbus.Sequence) bool {
 	return ok1 && ok2 && name == registryName
 }
 
-func (l *watcherLoop) handleRegReply(completed *dbus.Call) {
+func (l *watcherLoop) onRegReply(completed *dbus.Call) {
+	if l.genCtx.Err() != nil {
+		return
+	}
 	// Drain queued wire-order signals before inspecting the reply.
-	l.handleRegSignals()
+	l.drainRegSignals()
 	if completed == nil || completed != l.reg.readCall {
 		return
 	}
@@ -1242,7 +1262,7 @@ func (l *watcherLoop) handleRegReply(completed *dbus.Call) {
 		l.reg.ready = true
 		l.reg.count = len(events)
 		l.reg.hasAnnounce = hasAnnouncementListener(events)
-		l.publishSnapshot()
+		l.reg.dirty = false
 		return
 	}
 	if ownerMissing(err) {
@@ -1251,7 +1271,7 @@ func (l *watcherLoop) handleRegReply(completed *dbus.Call) {
 		l.reg.ready = false
 		l.reg.count = 0
 		l.reg.hasAnnounce = false
-		l.publishSnapshot()
+		l.reg.dirty = false
 		return
 	}
 	if delay := nextRegistryRetryDelay(&l.reg.retries); delay > 0 {
@@ -1261,7 +1281,7 @@ func (l *watcherLoop) handleRegReply(completed *dbus.Call) {
 	l.reg.ready = false
 	l.reg.count = 0
 	l.reg.hasAnnounce = false
-	l.publishSnapshot()
+	l.reg.dirty = false
 }
 
 func (l *watcherLoop) publishSnapshot() {

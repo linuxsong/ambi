@@ -301,6 +301,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		root := p.tree.rootNode()
 		if root == nil {
 			p.tree.clearOverlays()
+			p.tree.sem.dirty = true
 			st.overlayPlacedLen = 0
 			st.overlayOrderPublished = false
 			if st.skipPaint {
@@ -539,7 +540,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx)
 		if ov.ovDirty&ovDirtyPaint != 0 {
 			p.render.visualStale = true
 		}
-		ov.ovDirty = 0
+		ov.ovDirty &^= ^ovDirtySemantics
 	}
 	clearOverlaySubDirty(root)
 	return true, ctx.res, nil
@@ -938,7 +939,10 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 	if ov.ovDirty&ovDirtyPaint != 0 || needBuild || !prevActive {
 		p.render.visualStale = true
 	}
-	ov.ovDirty = 0
+	if needBuild || !prevActive {
+		ov.ovDirty |= ovDirtySemantics
+	}
+	ov.ovDirty &^= ^ovDirtySemantics
 	s.ovProcessed[ovNode.id] = struct{}{}
 	s.placedReady[ovNode.id] = struct{}{}
 	s.placedOrder = append(s.placedOrder, ovNode.id)
@@ -1530,6 +1534,10 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 		}
 	}
 	if len(s.dfs) == 0 {
+		if len(p.tree.overlays) > 0 {
+			p.tree.sem.dirty = true
+			p.tree.ids.dirty = true
+		}
 		p.tree.overlays = nil
 		if tx != nil {
 			tx.overlayPlacedLen = 0
@@ -1539,6 +1547,8 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 	}
 	if !slices.Equal(p.tree.overlays, s.dfs) {
 		p.tree.overlays = append(p.tree.overlays[:0], s.dfs...)
+		p.tree.sem.dirty = true
+		p.tree.ids.dirty = true
 	}
 	if tx != nil {
 		n := 0
@@ -1616,6 +1626,7 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 	if hiddenChanged {
 		childInh |= inhHidden
 		p.tree.actionsDirty = true
+		p.tree.ids.dirty = true
 	}
 	n.opacity = 1
 	n.setEffectiveLayoutDir(childCtx.layoutDir)
@@ -1845,7 +1856,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 		prevBounds := ovNode.bounds
 		for _, ch := range ovNode.children {
 			clearOverlaySubtreeLayoutDirty(ch)
-			clearOverlaySubtreeBounds(ch)
+			p.clearOverlaySubtreeBounds(ch)
 		}
 		ov.layoutErr = nil
 		ov.lastMatchSig = overlayMatchSig{}
@@ -1855,7 +1866,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 		ov.ovDirty &^= ovDirtyLayout
 		ovNode.bounds = Rect{}
 		if prevPlaced != (PlacedOverlay{}) || prevBounds != (Rect{}) {
-			ov.ovDirty |= ovDirtySummary | ovDirtyPaint
+			ov.ovDirty |= ovDirtySummary | ovDirtyPaint | ovDirtySemantics
 			res.layoutsChanged = true
 		}
 		return res, nil
@@ -1942,7 +1953,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 	ov.flippedVertical = flipV
 	ov.ovDirty &^= ovDirtyLayout
 	if ov.placed != prevPlaced {
-		ov.ovDirty |= ovDirtySummary | ovDirtyPaint
+		ov.ovDirty |= ovDirtySummary | ovDirtyPaint | ovDirtySemantics
 	}
 	res.layoutsChanged = true
 	return res, nil
@@ -2005,13 +2016,16 @@ func clearOverlaySubtreeLayoutDirty(n *RenderNode) {
 	}
 }
 
-func clearOverlaySubtreeBounds(n *RenderNode) {
+func (p *framePipeline) clearOverlaySubtreeBounds(n *RenderNode) {
 	if isOverlaySubtreeBoundary(n) {
 		return
 	}
-	n.bounds = Rect{}
+	if n.bounds != (Rect{}) {
+		n.bounds = Rect{}
+		p.tree.markSemanticsDirtyOnly(n)
+	}
 	for _, ch := range n.children {
-		clearOverlaySubtreeBounds(ch)
+		p.clearOverlaySubtreeBounds(ch)
 	}
 }
 

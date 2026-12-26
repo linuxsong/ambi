@@ -117,7 +117,7 @@ func (p *framePipeline) applyFallbackAndRedaction(n *RenderNode, ctx inheritedSt
 	if (n.flags&flagRedacted != 0) != effRedacted {
 		updateFlag(&n.flags, flagRedacted, effRedacted)
 		if n.kind != kindText {
-			p.tree.markDirty(n, dirtyPaint)
+			p.tree.markDirty(n, dirtyPaint|dirtySemantics)
 		}
 	}
 	return ctx, childInh
@@ -278,6 +278,7 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 	if n.flags&flagHidden != prevFlags&flagHidden {
 		childInh |= inhHidden
 		p.tree.actionsDirty = true
+		p.tree.ids.dirty = true
 	}
 	if n.flags&summaryAffectingFlags != prevFlags&summaryAffectingFlags {
 		p.tree.markDirty(n, dirtySummary)
@@ -340,6 +341,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	if n.flags&flagHidden != prevFlags&flagHidden {
 		childInh |= inhHidden
 		p.tree.actionsDirty = true
+		p.tree.ids.dirty = true
 	}
 	if n.flags&flagDisabled != prevFlags&flagDisabled {
 		childInh |= inhDisabled
@@ -367,7 +369,10 @@ func (p *framePipeline) markStaticStyleDirty(
 	effMask inheritedDirtyMask,
 	nextDir LayoutDirection,
 ) {
-	if n.flags&flagHidden != prevFlags&flagHidden || (prevOpacity == 0) != (n.opacity == 0) || prevDir != nextDir {
+	if n.flags&flagHidden != prevFlags&flagHidden || (prevOpacity <= 0) != (n.opacity <= 0) || prevDir != nextDir {
+		if n.flags&flagHidden != prevFlags&flagHidden || (prevOpacity <= 0) != (n.opacity <= 0) {
+			p.tree.ids.dirty = true
+		}
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		return
 	}
@@ -500,6 +505,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	if n.flags&flagHidden != prevFlags&flagHidden {
 		childInh |= inhHidden
 		p.tree.actionsDirty = true
+		p.tree.ids.dirty = true
 	}
 	if n.flags&flagDisabled != prevFlags&flagDisabled {
 		childInh |= inhDisabled
@@ -657,12 +663,18 @@ func (p *framePipeline) applyDynamicDiffDirty(
 	effMask inheritedDirtyMask,
 ) {
 	if !hadResolved {
+		if (prevOpacity <= 0) != (n.opacity <= 0) {
+			p.tree.ids.dirty = true
+		}
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		return
 	}
 	hiddenChanged := n.flags&flagHidden != prevFlags&flagHidden
-	opacityCrossZero := (prevOpacity == 0) != (n.opacity == 0)
+	opacityCrossZero := (prevOpacity <= 0) != (n.opacity <= 0)
 	if hiddenChanged || opacityCrossZero || nextDir != prevDir {
+		if hiddenChanged || opacityCrossZero {
+			p.tree.ids.dirty = true
+		}
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		return
 	}

@@ -240,8 +240,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	root = p.runPresentStagesWithRestart(&presentSt)
 	normalReturn = true
 	if p.tree.ids.dirty {
-		p.tree.ids.rebuild(root, p.tree.allowDuplicateIDs)
+		p.tree.rebuildIDIndex()
 	}
+	p.runSemanticsExportPhase(root, width, height, false)
 	if verify {
 		p.lastVerifyErr = p.verifyFrameAgainstOracle(rootEl, width, height, scale, p.now, preTree, oracle.tape, false)
 	}

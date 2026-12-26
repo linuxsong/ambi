@@ -3,6 +3,7 @@ package core
 import (
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/text"
 )
@@ -847,7 +849,10 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 		refRoot := refPipe.runPresentStagesWithRestart(&presentSt)
 		normalReturn = true
 		if refTree.ids.dirty {
-			refTree.ids.rebuild(refRoot, refTree.allowDuplicateIDs)
+			refTree.rebuildIDIndex()
+		}
+		if !skipPaint {
+			refPipe.runSemanticsExportPhase(refRoot, width, height, p.tree.sem.axEnabled)
 		}
 		if rem := replayTape.unconsumedSummary(); rem != "" {
 			err = mismatchf("%s", rem)
@@ -989,6 +994,9 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 		}
 		return nil
 	}
+	if err := compareSemanticExports(mainPipe, refPipe, mainToRef); err != nil {
+		return err
+	}
 	return compareRenderBridges(&mainPipe.render, &refPipe.render)
 }
 
@@ -1030,7 +1038,39 @@ func compareNodePairWithMode(
 	if err := compareNodeOverlay(path, mn, rn, mainToRef, mainLayoutPaths, refLayoutPaths, skipPaint); err != nil {
 		return err
 	}
+	if err := compareNodeSemantics(path, mainTree, refTree, mn, rn, mainToRef); err != nil {
+		return err
+	}
 	return compareNodeBoundary(path, mn, rn)
+}
+
+func compareNodeSemantics(path string, mainTree, refTree *treeStore, mn, rn *RenderNode, mainToRef map[NodeID]NodeID) error {
+	var ms, rs *semanticsCold
+	if mn.cold != nil {
+		ms = mn.cold.semantics
+	}
+	if rn.cold != nil {
+		rs = rn.cold.semantics
+	}
+	if (ms == nil) != (rs == nil) {
+		return mismatchf("%s semantics presence mismatch: main=%v ref=%v", path, ms != nil, rs != nil)
+	}
+	if ms == nil {
+		return nil
+	}
+	if ms.spec.activeDescendant != rs.spec.activeDescendant {
+		return mismatchf("%s semantics activeDescendant ref mismatch: main=%p ref=%p", path, ms.spec.activeDescendant, rs.spec.activeDescendant)
+	}
+	mTarget := resolveRawRefTarget(mainTree, ms.spec.activeDescendant)
+	var mappedMTarget NodeID
+	if mTarget.Valid() {
+		mappedMTarget = mainToRef[mTarget]
+	}
+	rTarget := resolveRawRefTarget(refTree, rs.spec.activeDescendant)
+	if !semanticsSpecEquivalent(&ms.spec, &rs.spec, mappedMTarget, rTarget) {
+		return mismatchf("%s semantics spec mismatch", path)
+	}
+	return nil
 }
 
 func compareNodeRoving(path string, mainTree, refTree *treeStore, mn, rn *RenderNode, mainToRef map[NodeID]NodeID) error {
@@ -1092,8 +1132,8 @@ func compareNodeOverlay(
 	}
 	mDirty, rDirty := mo.ovDirty, ro.ovDirty
 	if skipPaint {
-		mDirty &^= ovDirtyPaint
-		rDirty &^= ovDirtyPaint
+		mDirty &^= ovDirtyPaint | ovDirtySemantics
+		rDirty &^= ovDirtyPaint | ovDirtySemantics
 	}
 	if mo.state != ro.state || mDirty != rDirty || mo.pendingInhMask != ro.pendingInhMask ||
 		mo.placed != ro.placed || mo.flippedHorizontal != ro.flippedHorizontal ||
@@ -1267,7 +1307,7 @@ func compareNodeHotWithMode(path string, mn, rn *RenderNode, mci, rci int, skipP
 	}
 	mask := framePhaseDirtyMask
 	if skipPaint {
-		mask &^= dirtyPaint | subDirtyPaint
+		mask &^= dirtyPaint | subDirtyPaint | dirtySemantics | subDirtySemantics
 	}
 	if (mn.dirty & mask) != (rn.dirty & mask) {
 		return mismatchf("%s dirty main=0x%x ref=0x%x", path, mn.dirty&mask, rn.dirty&mask)
@@ -1719,7 +1759,194 @@ func compareIDIndex(mainTree, refTree *treeStore, mv, rv oracleTreeView, mainToR
 	if err := compareIDSliceMap("explicitByBareID", mi.explicitByBareID, ri.explicitByBareID, mainToRef); err != nil {
 		return err
 	}
-	return compareIDMap("byDisambigID", mi.byDisambigID, ri.byDisambigID, mainToRef)
+	if err := compareIDMap("byDisambigID", mi.byDisambigID, ri.byDisambigID, mainToRef); err != nil {
+		return err
+	}
+	if len(mi.semIDByNode) != len(ri.semIDByNode) {
+		return mismatchf("semIDByNode len main=%d ref=%d", len(mi.semIDByNode), len(ri.semIDByNode))
+	}
+	for _, path := range mv.order {
+		mn, rn := mv.entries[path].node, rv.entries[path].node
+		if mi.semIDByNode[mn.id] != ri.semIDByNode[rn.id] {
+			return mismatchf("%s semIDByNode main=%q ref=%q", path, mi.semIDByNode[mn.id], ri.semIDByNode[rn.id])
+		}
+	}
+	return compareIDMap("semNodeByID", mi.semNodeByID, ri.semNodeByID, mainToRef)
+}
+
+func compareSemanticExports(mainPipe, refPipe *framePipeline, mainToRef map[NodeID]NodeID) error {
+	ms, rs := &mainPipe.tree.sem, &refPipe.tree.sem
+	if ms.dirty || rs.dirty {
+		return mismatchf("sem.dirty after export: main=%v ref=%v", ms.dirty, rs.dirty)
+	}
+	if (ms.tree == nil) != (rs.tree == nil) {
+		return mismatchf("sem.tree nil mismatch: main=%v ref=%v", ms.tree == nil, rs.tree == nil)
+	}
+	if ms.tree != nil {
+		if ms.tree.needsRedaction != rs.tree.needsRedaction {
+			return mismatchf("sem.tree.needsRedaction mismatch: main=%v ref=%v", ms.tree.needsRedaction, rs.tree.needsRedaction)
+		}
+		if err := compareSemNodeTrees("root", ms.tree.root, rs.tree.root, mainToRef, true); err != nil {
+			return err
+		}
+		if err := compareSemByID(ms.tree.byID, rs.tree.byID, mainToRef); err != nil {
+			return err
+		}
+	}
+	if ms.semHash != rs.semHash {
+		return mismatchf("sem.semHash mismatch: main=0x%x ref=0x%x", ms.semHash, rs.semHash)
+	}
+	if !ms.axEnabled {
+		return nil
+	}
+	if err := compareAXNodeTrees("axRoot", ms.axRoot, rs.axRoot); err != nil {
+		return err
+	}
+	if ms.axHash != rs.axHash {
+		return mismatchf("sem.axHash mismatch: main=0x%x ref=0x%x", ms.axHash, rs.axHash)
+	}
+	return nil
+}
+
+func compareSemByID(m, r map[string]*semNode, mainToRef map[NodeID]NodeID) error {
+	if len(m) != len(r) {
+		return mismatchf("sem.tree.byID len main=%d ref=%d", len(m), len(r))
+	}
+	for id, mn := range m {
+		rn, ok := r[id]
+		if !ok || mn == nil || rn == nil {
+			return mismatchf("sem.tree.byID[%q] presence mismatch", id)
+		}
+		if mainToRef[mn.nodeID] != rn.nodeID {
+			return mismatchf("sem.tree.byID[%q] nodeID main=%d mapped=%d ref=%d", id, mn.nodeID, mainToRef[mn.nodeID], rn.nodeID)
+		}
+	}
+	return nil
+}
+
+func compareSemNodeTrees(path string, m, r *semNode, mainToRef map[NodeID]NodeID, isRoot bool) error {
+	if (m == nil) != (r == nil) {
+		return mismatchf("%s semNode nil mismatch: main=%v ref=%v", path, m == nil, r == nil)
+	}
+	if m == nil {
+		return nil
+	}
+	if isRoot {
+		if m.nodeID != 0 || r.nodeID != 0 {
+			return mismatchf("%s root semNode nodeID main=%d ref=%d, want 0", path, m.nodeID, r.nodeID)
+		}
+	} else if mainToRef[m.nodeID] != r.nodeID {
+		return mismatchf("%s semNode nodeID main=%d mapped=%d ref=%d", path, m.nodeID, mainToRef[m.nodeID], r.nodeID)
+	}
+	if err := compareSemNodeFields(path, m, r); err != nil {
+		return err
+	}
+	if len(m.children) != len(r.children) {
+		return mismatchf("%s semNode children len main=%d ref=%d", path, len(m.children), len(r.children))
+	}
+	for i := range m.children {
+		chPath := path + "/" + strconv.Itoa(i)
+		if err := compareSemNodeTrees(chPath, m.children[i], r.children[i], mainToRef, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func compareSemNodeFields(path string, m, r *semNode) error {
+	if m.id != r.id || m.role != r.role || m.label != r.label || m.value != r.value ||
+		m.valueText != r.valueText || m.description != r.description || m.placeholder != r.placeholder ||
+		m.activeDescendantID != r.activeDescendantID {
+		return mismatchf("%s semNode text mismatch: main=(id=%q role=%q label=%q val=%q vt=%q desc=%q ph=%q ad=%q) ref=(id=%q role=%q label=%q val=%q vt=%q desc=%q ph=%q ad=%q)",
+			path, m.id, m.role, m.label, m.value, m.valueText, m.description, m.placeholder, m.activeDescendantID,
+			r.id, r.role, r.label, r.value, r.valueText, r.description, r.placeholder, r.activeDescendantID)
+	}
+	if !rectBitsEqual(m.bounds, r.bounds) || m.present != r.present || m.flags != r.flags || m.actionMask != r.actionMask ||
+		m.checked != r.checked || m.hasPopup != r.hasPopup || m.orientation != r.orientation ||
+		m.sortDirection != r.sortDirection || m.live != r.live || m.level != r.level {
+		return mismatchf("%s semNode state mismatch: main=(bounds=%+v pres=0x%x flags=0x%x acts=0x%x) ref=(bounds=%+v pres=0x%x flags=0x%x acts=0x%x)",
+			path, m.bounds, m.present, m.flags, m.actionMask, r.bounds, r.present, r.flags, r.actionMask)
+	}
+	if m.present&semHasRange != 0 && (math.Float64bits(m.minVal) != math.Float64bits(r.minVal) || math.Float64bits(m.maxVal) != math.Float64bits(r.maxVal)) {
+		return mismatchf("%s semNode range mismatch: main=(%v,%v) ref=(%v,%v)", path, m.minVal, m.maxVal, r.minVal, r.maxVal)
+	}
+	if m.index != r.index || m.count != r.count || m.rowIndex != r.rowIndex ||
+		m.columnIndex != r.columnIndex || m.rowCount != r.rowCount || m.columnCount != r.columnCount {
+		return mismatchf("%s semNode coords mismatch", path)
+	}
+	return nil
+}
+
+func equalFloat64Ptr(a, b *float64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return math.Float64bits(*a) == math.Float64bits(*b)
+}
+
+func equalBoolPtr(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func equalIntPtr(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func compareAXNodeTrees(path string, m, r *platform.AXNode) error {
+	if (m == nil) != (r == nil) {
+		return mismatchf("%s axNode nil mismatch: main=%v ref=%v", path, m == nil, r == nil)
+	}
+	if m == nil {
+		return nil
+	}
+	if err := compareAXNodeFields(path, m, r); err != nil {
+		return err
+	}
+	if len(m.Children) != len(r.Children) {
+		return mismatchf("%s axNode children len main=%d ref=%d", path, len(m.Children), len(r.Children))
+	}
+	for i := range m.Children {
+		chPath := path + "/" + strconv.Itoa(i)
+		if err := compareAXNodeTrees(chPath, m.Children[i], r.Children[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func compareAXNodeFields(path string, m, r *platform.AXNode) error {
+	if m.ID != r.ID || m.Role != r.Role || m.Label != r.Label || m.Value != r.Value ||
+		m.ValueText != r.ValueText || m.Description != r.Description || m.Placeholder != r.Placeholder ||
+		m.Orientation != r.Orientation || m.SortDirection != r.SortDirection || m.Live != r.Live ||
+		m.ActiveDescendantID != r.ActiveDescendantID || m.HasPopup != r.HasPopup {
+		return mismatchf("%s axNode text mismatch", path)
+	}
+	if !float32Equal(m.X, r.X) || !float32Equal(m.Y, r.Y) || !float32Equal(m.W, r.W) || !float32Equal(m.H, r.H) ||
+		!float32Equal(m.ShiftX, r.ShiftX) || !float32Equal(m.ShiftY, r.ShiftY) ||
+		m.Scroller != r.Scroller || m.Checked != r.Checked || m.Disabled != r.Disabled ||
+		m.ReadOnly != r.ReadOnly || m.Focused != r.Focused || m.Selected != r.Selected ||
+		m.Secure != r.Secure || m.Modal != r.Modal || m.Busy != r.Busy ||
+		m.Required != r.Required || m.Invalid != r.Invalid || m.Editable != r.Editable ||
+		m.Multiline != r.Multiline || m.HighlightableSuggestion != r.HighlightableSuggestion ||
+		m.LiveAtomic != r.LiveAtomic || m.Level != r.Level || m.GridView != r.GridView ||
+		m.Multiselectable != r.Multiselectable {
+		return mismatchf("%s axNode state mismatch", path)
+	}
+	if !equalFloat64Ptr(m.Min, r.Min) || !equalFloat64Ptr(m.Max, r.Max) ||
+		!equalBoolPtr(m.Expanded, r.Expanded) ||
+		!equalIntPtr(m.Index, r.Index) || !equalIntPtr(m.Count, r.Count) ||
+		!equalIntPtr(m.RowCount, r.RowCount) || !equalIntPtr(m.ColumnCount, r.ColumnCount) ||
+		!equalIntPtr(m.RowIndex, r.RowIndex) || !equalIntPtr(m.ColumnIndex, r.ColumnIndex) ||
+		!slices.Equal(m.Actions, r.Actions) {
+		return mismatchf("%s axNode ptr/actions mismatch", path)
+	}
+	return nil
 }
 
 func compareIDSliceMap(name string, m, r map[string][]NodeID, mainToRef map[NodeID]NodeID) error {

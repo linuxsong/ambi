@@ -123,6 +123,7 @@ type elemMeta struct {
 	actionHandlers      []ActionHandler
 	hasRoving           bool
 	roving              RovingOptions
+	semantics           *semanticsSpec
 }
 
 type reconcileContext struct {
@@ -283,7 +284,7 @@ func (t *treeStore) runRoot(rootEl Element, forceRun bool) {
 	t.app.Batch(func() {
 		st := t.runRootPhase1(rootEl, baseCx, forceRun, nil)
 		commitReconcileLifecycle(t, st, baseCx)
-		t.ids.rebuild(t.rootNode(), t.allowDuplicateIDs)
+		t.rebuildIDIndex()
 	})
 }
 
@@ -580,6 +581,17 @@ func (t *treeStore) reconcileSingleRoot(st *phase1State, el Element, rc reconcil
 				rc.meta.actionHandlers = append(slices.Clone(rc.meta.actionHandlers), v.handler)
 			}
 			el = v.child
+		case *semanticsWrapperElement:
+			rc = rc.withFlowDepth()
+			if !v.sem.IsZero() {
+				if rc.meta.semantics == nil {
+					rc.meta.semantics = v.sem.spec
+				} else {
+					merged := mergeSemanticsSpecs(rc.meta.semantics, v.sem.spec)
+					rc.meta.semantics = &merged
+				}
+			}
+			el = v.child
 		case *fragmentElement, eachReconcileTarget:
 			panic(errMultiElementInSingleSlot)
 		default:
@@ -690,7 +702,7 @@ func (t *treeStore) reconcileContainerChild(st *phase1State, el Element, rc reco
 		return
 	}
 	switch v := el.(type) {
-	case *singleSlotGuard, *themeScopeElement, *rovingGroupElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement, *keyDownWrapperElement, *actionWrapperElement:
+	case *singleSlotGuard, *themeScopeElement, *rovingGroupElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement, *keyDownWrapperElement, *actionWrapperElement, *semanticsWrapperElement:
 		rc.childIndex = len(*out)
 		if node := t.reconcileSingleRoot(st, el, rc); node != nil {
 			*out = append(*out, node)
@@ -977,7 +989,22 @@ func needMetaCold(rc reconcileContext) bool {
 		len(rc.meta.contextMenuHandlers) > 0 ||
 		len(rc.meta.keyDownHandlers) > 0 ||
 		len(rc.meta.actionHandlers) > 0 ||
-		rc.meta.hasRoving
+		rc.meta.hasRoving ||
+		rc.meta.semantics != nil
+}
+
+func interactSemanticCapBits(ic *interactCold) uint8 {
+	if ic == nil {
+		return 0
+	}
+	var bits uint8
+	if ic.onClick != nil || !isEmptyActionCall(ic.actionCall) {
+		bits |= 1 << 0
+	}
+	if ic.onContextMenu != nil || len(ic.wrapContextMenus) > 0 {
+		bits |= 1 << 1
+	}
+	return bits
 }
 
 func syncNodeInteract(
@@ -987,7 +1014,8 @@ func syncNodeInteract(
 	wrapContextMenus []ContextMenuHandler,
 	wrapKeyDowns []KeyHandler,
 	wrapActionHandlers []ActionHandler,
-) bool {
+) (actionsChanged, semChanged bool) {
+	prevSemBits := interactSemanticCapBits(c.interact)
 	hasElem := elemInteract != nil && !elemInteract.isEmpty()
 	if !hasElem &&
 		len(wrapPointers) == 0 &&
@@ -996,7 +1024,7 @@ func syncNodeInteract(
 		len(wrapActionHandlers) == 0 {
 		changed := interactHasActions(c.interact)
 		c.interact = nil
-		return changed
+		return changed, prevSemBits != 0
 	}
 	ic := c.interact
 	if ic == nil {
@@ -1010,7 +1038,7 @@ func syncNodeInteract(
 		nextCall = actionCallMeta(elemInteract.actionCall)
 		nextHandlers = elemInteract.actionHandlers
 	}
-	actionsChanged := prevCall != nextCall ||
+	actionsChanged = prevCall != nextCall ||
 		!actionHandlersMetaEqual(ic.actionHandlers, nextHandlers) ||
 		!actionHandlersMetaEqual(ic.wrapActionHandlers, wrapActionHandlers)
 	if hasElem {
@@ -1056,7 +1084,7 @@ func syncNodeInteract(
 	} else {
 		ic.wrapActionHandlers = slices.Clone(wrapActionHandlers)
 	}
-	return actionsChanged
+	return actionsChanged, prevSemBits != interactSemanticCapBits(ic)
 }
 
 func (t *treeStore) applyNodeCommon(
@@ -1100,6 +1128,7 @@ func (t *treeStore) applyNodeCommon(
 			flags |= subDirtyOverlay
 		}
 		t.markDirty(n, flags)
+		t.ids.dirty = true
 	}
 	wasPrivate := n.flags&flagOwnPrivate != 0
 	if wasPrivate != ownPrivate {
@@ -1152,24 +1181,31 @@ func (t *treeStore) applyNodeCommon(
 		c.explicitID = rc.meta.explicitID
 		c.scopeIDs = slices.Clone(rc.meta.scopeIDs)
 		t.markDirty(n, dirtySemantics)
+		t.ids.dirty = true
 	}
 	if c.ref != ref {
 		c.ref = ref
+		t.sem.dirty = true
 	}
 	st.recordSeenRef(ref, n.id)
 
 	t.reconcileEnvScopes(n, rc.cx, rc.meta.envScopes)
 	t.reconcileThemeScope(n, rc.cx, rc.meta.theme)
 	syncNodeRoving(c, rc.meta)
-	if syncNodeInteract(
+	syncNodeSemantics(t, n, c, rc.meta.semantics)
+	actionsChanged, semChanged := syncNodeInteract(
 		c,
 		elemInteract,
 		rc.meta.pointerHandlers,
 		rc.meta.contextMenuHandlers,
 		rc.meta.keyDownHandlers,
 		rc.meta.actionHandlers,
-	) {
+	)
+	if actionsChanged {
 		t.actionsDirty = true
+	}
+	if semChanged {
+		t.markDirty(n, dirtySemantics)
 	}
 }
 
@@ -1430,7 +1466,7 @@ func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcile
 	}
 	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, elem.focusable, elem.interact, migrated)
 	if created {
-		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
 	t.syncNodeStyle(node, elem.style, elem.paint)
 	oldChildren := node.children
@@ -1438,7 +1474,7 @@ func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcile
 		childCx := childCxForNode(rc.cx, node)
 		newChildren := t.reconcileContainerChildren(st, node, childCx, elem.children, oldChildren, migrated || rc.parentMigrated, rc.nodePath)
 		if !slices.Equal(oldChildren, newChildren) {
-			t.markDirty(node, dirtyLayout|dirtyPaint|dirtySummary)
+			t.markDirty(node, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		}
 		node.children = newChildren
 	} else if node.cold != nil && len(node.cold.eachMap) > 0 {
@@ -1561,7 +1597,7 @@ func (t *treeStore) reconcileComponent(st *phase1State, elem mountedElement, rc 
 	}
 	t.applyNodeCommon(st, node, rc, nil, false, false, false, nil, migrated)
 	if created {
-		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
 	if verifyRO {
 		if node.cold.comp.propsSlot != nil {
@@ -1626,7 +1662,7 @@ func (t *treeStore) reconcileFunc(st *phase1State, elem *funcElement, rc reconci
 	}
 	t.applyNodeCommon(st, node, rc, nil, false, false, false, nil, migrated)
 	if created {
-		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
 	node.ensureCold().buildFn = elem.fn
 	childCx := childCxForNode(rc.cx, node)
@@ -1698,7 +1734,7 @@ func (t *treeStore) replaceSingleChild(st *phase1State, parent *RenderNode, body
 		parent.children = nil
 	}
 	if changed {
-		t.markDirty(parent, dirtyLayout|dirtyPaint|dirtySummary)
+		t.markDirty(parent, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
 }
 
@@ -1717,7 +1753,7 @@ func (t *treeStore) reconcileErrorBoundary(st *phase1State, elem *ErrorBoundaryE
 	}
 	t.applyNodeCommon(st, node, rc, nil, false, false, false, nil, migrated)
 	if created {
-		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
 	b := node.boundaryCold()
 	b.build = elem.build

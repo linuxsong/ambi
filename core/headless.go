@@ -191,7 +191,7 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 		ExplicitID:  tree.explicitDisplayID(n),
 		Key:         key,
 		Path:        tree.ids.pathOf(n.id),
-		Role:        string(defaultSemanticRole(geomNode.kind)),
+		Role:        string(inspectSemanticRole(n, geomNode)),
 		Hidden:      n.flags&flagHidden != 0,
 		Disabled:    n.flags&flagDisabled != 0,
 		Private:     n.flags&flagPrivate != 0,
@@ -597,7 +597,7 @@ func (hc *headlessCore) Close() {
 	}
 	tree := pipe.tree
 	if tree.ids.dirty && tree.rootNode() != nil {
-		tree.ids.rebuild(tree.rootNode(), tree.allowDuplicateIDs)
+		tree.rebuildIDIndex()
 	}
 	hc.closingDupErrors = slices.Clone(tree.ids.duplicateErrors)
 	hc.closingOverlayErrors = collectOverlayLayoutErrors(tree)
@@ -630,6 +630,9 @@ func (hc *headlessCore) Close() {
 	tree.rootSub.clearDeps()
 	tree.root = 0
 	tree.ids.reset()
+	tree.sem.reset()
+	clear(win.announcements)
+	win.announcements = nil
 	pipe.lifecycle = lifecycleHub{
 		drainingUnmounts:   pipe.lifecycle.drainingUnmounts,
 		onUnmountBatchDone: pipe.lifecycle.onUnmountBatchDone,
@@ -695,6 +698,7 @@ func (hc *headlessCore) Resize(width, height, scale float32) {
 	if root := p.tree.rootNode(); root != nil {
 		p.tree.markDirty(root, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
+	p.tree.sem.dirty = true
 	p.render.visualStale = true
 	hc.Frame()
 }
@@ -778,7 +782,7 @@ func (hc *headlessCore) Errors() []error {
 	}
 	tree := pipe.tree
 	if tree.ids.dirty {
-		tree.ids.rebuild(tree.rootNode(), tree.allowDuplicateIDs)
+		tree.rebuildIDIndex()
 	}
 	return hc.collectLiveErrors(tree.ids.duplicateErrors)
 }

@@ -1135,3 +1135,113 @@ func TestShouldShardPackage(t *testing.T) {
 		})
 	}
 }
+
+func TestParseTest2JSONPath(t *testing.T) {
+	cases := []struct {
+		name   string
+		raw    string
+		want   string
+		wantOK bool
+	}{
+		{"windows_spaces", "C:\\Program Files\\Go\\pkg\\tool\\windows_amd64\\test2json.exe\r\n", `C:\Program Files\Go\pkg\tool\windows_amd64\test2json.exe`, true},
+		{"unix_plain", "/usr/local/go/pkg/tool/darwin_arm64/test2json\n", "/usr/local/go/pkg/tool/darwin_arm64/test2json", true},
+		{"empty", "  \r\n", "", false},
+		{"multiline_lf", "line1\nline2\n", "", false},
+		{"multiline_cr", "line1\rline2\r\n", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseTest2JSONPath([]byte(tc.raw))
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("parseTest2JSONPath(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestConvDrainTimeout(t *testing.T) {
+	now := time.Date(2026, 12, 26, 15, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name   string
+		ctxErr error
+		budget time.Time
+		want   time.Duration
+	}{
+		{"normal_teardown", nil, time.Time{}, shardConvDrainTimeout},
+		{"canceled_no_budget", context.Canceled, time.Time{}, shardConvWaitDelay},
+		{"budget_plenty", context.Canceled, now.Add(5 * time.Second), shardConvWaitDelay},
+		{"budget_tight", context.Canceled, now.Add(1400 * time.Millisecond), 400 * time.Millisecond},
+		{"budget_expired", context.Canceled, now.Add(500 * time.Millisecond), 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := convDrainTimeout(tc.ctxErr, tc.budget, now); got != tc.want {
+				t.Fatalf("convDrainTimeout(%v, %v) = %v, want %v", tc.ctxErr, tc.budget, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunShardAllowsSlowConverterDrainOnNormalExit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and spawns helper subprocesses")
+	}
+	dir := t.TempDir()
+	logDir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	code := `package main
+import (
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+func main() {
+	if strings.Contains(filepath.Base(os.Args[0]), "conv") {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		time.Sleep(1300 * time.Millisecond)
+		_, _ = io.WriteString(os.Stdout, "{\"Action\":\"pass\",\"Test\":\"TestSlowConv\",\"Elapsed\":0.01}\n")
+	}
+}
+`
+	if err := os.WriteFile(src, []byte(code), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	bin := filepath.Join(dir, "slow-shard-bin"+suffix)
+	convDir := filepath.Join(dir, "conv with spaces")
+	if err := os.MkdirAll(convDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	conv := filepath.Join(convDir, "fake-conv"+suffix)
+	g := &goTester{repoDir: dir}
+	if out, err := g.runCaptured(t.Context(), dir, os.Environ(), true, "go", "build", "-o", bin, src); err != nil {
+		t.Fatalf("build helper: %v\n%s", err, out)
+	}
+	data, err := os.ReadFile(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(conv, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := shardRunConfig{
+		bin:            bin,
+		dir:            dir,
+		pkg:            "example/slow",
+		env:            os.Environ(),
+		timeout:        30 * time.Second,
+		test2json:      []string{conv},
+		logDir:         logDir,
+		cancelDeadline: g.cancelBudgetDeadline,
+	}
+	res := runShard(t.Context(), cfg, shardSpec{label: "shard 1", file: "slow-drain", names: []string{"TestSlowConv"}, expected: []string{"TestSlowConv"}})
+	if v := evaluateShard(res); !v.ok() || res.convErr != nil {
+		t.Fatalf("slow converter normal exit failed: convErr=%v verdict=%+v", res.convErr, v)
+	}
+}

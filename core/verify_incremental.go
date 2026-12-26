@@ -1178,12 +1178,8 @@ func compareNodeOverlay(
 		mo.lastMatchSig.rawMinWidth != ro.lastMatchSig.rawMinWidth {
 		return mismatchf("%s overlayCold lastMatchSig mismatch: main=%+v ref=%+v", path, mo.lastMatchSig, ro.lastMatchSig)
 	}
-	var mappedVis NodeID
-	if mo.lastMatchSig.visualRootID != 0 {
-		mappedVis = mainToRef[mo.lastMatchSig.visualRootID]
-	}
-	if mappedVis != ro.lastMatchSig.visualRootID {
-		return mismatchf("%s overlayCold lastMatchSig.visualRootID main=%d mapped=%d ref=%d", path, mo.lastMatchSig.visualRootID, mappedVis, ro.lastMatchSig.visualRootID)
+	if err := compareMappedNodeID(path+" overlayCold lastMatchSig.visualRootID", mainTree, refTree, mo.lastMatchSig.visualRootID, ro.lastMatchSig.visualRootID, mainToRef); err != nil {
+		return err
 	}
 	if err := compareMappedNodeID(path+" overlayCold anchorHostOverlay", mainTree, refTree, mo.anchorHostOverlay, ro.anchorHostOverlay, mainToRef); err != nil {
 		return err

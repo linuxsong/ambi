@@ -123,7 +123,15 @@ func (p *framePipeline) recoverBoundaryTx(
 	}
 	captured := p.tree.captureFaultModalFromRoots(bn, bn.children, nil, capCtx)
 	if tx != nil && (captured != nil || enclosingOverlay(bn) != nil) {
-		collectPurgedHostsFromRoots(bn.children, bn.id, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+		survivingHostOvID := enclosingOverlayID(bn)
+		collectPurgedHostsFromRoots(bn.children, survivingHostOvID, bn.id, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+		recordPurgedHostEntries(capCtx.purgedRefs, capCtx.purgedNodeIDs, purgedRefHost{
+			hostOverlayID:  survivingHostOvID,
+			hostBoundaryID: bn.id,
+		}, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+		var deadBuf [8]NodeID
+		deadB := collectSubtreeBoundaryIDs(bn.children, bn.id, deadBuf[:0])
+		remapPurgedHostsByBoundaryIDs(deadB, survivingHostOvID, bn.id, tx.purgedRefHosts, tx.purgedNodeHosts)
 	}
 	tx.purgeBuiltOverlaysInSubtree(bn.children)
 	if s != nil {

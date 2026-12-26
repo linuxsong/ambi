@@ -257,19 +257,10 @@ func appendUniqueLiveOverlay(t *treeStore, dst *[maxActiveOverlays]NodeID, n int
 	return n + 1
 }
 
-// walkOverlayAncestorsWithRefs performs a zero-allocation cycle-safe BFS from
-// start's direct enclosing overlay outward across three ownership edges:
-// logical parent overlay, anchorHostOverlay, and Trigger's enclosing overlay.
-// When useFrameRefs is true, TriggerRef resolution reads strictly from
-// ovPendingRefs -> frameRefs without falling back to uncommitted treeStore.refs.
-func walkOverlayAncestorsWithRefs(
-	t *treeStore,
-	start *RenderNode,
-	useFrameRefs bool,
-	frameRefs map[*Ref]NodeID,
-	ovPendingRefs map[*Ref]NodeID,
-	dst *[maxActiveOverlays]NodeID,
-) []NodeID {
+// walkOverlayAncestors performs a zero-allocation cycle-safe BFS from start's
+// direct enclosing overlay outward across three ownership edges: logical parent
+// overlay, anchorHostOverlay (and attached modal owner), and Trigger's enclosing overlay.
+func walkOverlayAncestors(t *treeStore, start *RenderNode, dst *[maxActiveOverlays]NodeID) []NodeID {
 	if t == nil || start == nil {
 		return dst[:0]
 	}
@@ -290,23 +281,17 @@ func walkOverlayAncestorsWithRefs(
 			if ov.anchorHostOverlay.Valid() {
 				n = appendUniqueLiveOverlay(t, dst, n, ov.anchorHostOverlay)
 			}
-			if !useFrameRefs && ov.isAttachedChild() {
+			if ov.isAttachedChild() {
 				n = appendUniqueLiveOverlay(t, dst, n, ov.ownerModalID)
 			}
 		}
-		if trig := resolveOverlayTriggerNodeWithRefs(t, curOv, useFrameRefs, frameRefs, ovPendingRefs); trig != nil {
+		if trig := resolveOverlayTriggerNodeWithRefs(t, curOv, false, nil, nil); trig != nil {
 			if tOv := enclosingOverlay(trig); tOv != nil {
 				n = appendUniqueLiveOverlay(t, dst, n, tOv.id)
 			}
 		}
 	}
 	return dst[:n]
-}
-
-// walkOverlayAncestors performs a zero-allocation cycle-safe BFS from start's
-// direct enclosing overlay outward across three ownership edges.
-func walkOverlayAncestors(t *treeStore, start *RenderNode, dst *[maxActiveOverlays]NodeID) []NodeID {
-	return walkOverlayAncestorsWithRefs(t, start, false, nil, nil, dst)
 }
 
 func (r *inputRouter) nextActionEpoch() uint64 {
@@ -593,14 +578,6 @@ func (r *inputRouter) dismissOverlaysForActivation(t *treeStore, target *RenderN
 func topEscapeOverlay(t *treeStore, epoch uint64) (top *RenderNode, hasAnyEscape bool) {
 	if t == nil || len(t.overlays) == 0 {
 		return nil, false
-	}
-	if topModal := activeModalNode(t); topModal != nil {
-		if ov := topModal.overlayCold(); ov != nil && ov.faultActive {
-			if faultDismissPhaseOf(t, topModal) != faultDismissIdle || ov.dismissedEpoch == epoch || ov.dismissState != overlayDismissIdle {
-				return nil, true
-			}
-			return topModal, true
-		}
 	}
 	topIdx := -1
 	for idx, id := range t.overlays {

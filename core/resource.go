@@ -964,6 +964,10 @@ func (r *Resource[T]) Cancel() {
 	r.src.notifyChanged()
 }
 
+func (r *Resource[T]) isUnavailableForMutation() bool {
+	return (r.win != nil && r.win.isAsyncUnavailable()) || (r.app != nil && !r.app.isAlive())
+}
+
 // Mutate cancels any active fetch, commits v as ResourceReady, and unconditionally
 // disposes the previous value if HasData was true and WithDispose is registered.
 // Under WithDispose, passing the same live non-zero-sized pointer as the current
@@ -980,7 +984,7 @@ func (r *Resource[T]) Mutate(v T) {
 		return
 	}
 	r.checkOwnedTransfer("Resource.Mutate", v)
-	if (r.win != nil && r.win.isAsyncUnavailable()) || (r.app != nil && !r.app.isAlive()) {
+	if r.isUnavailableForMutation() {
 		r.disposeValueUI(v)
 		return
 	}
@@ -1024,7 +1028,7 @@ func (r *Resource[T]) MutateInPlace(fn func(*T)) {
 	if r.disposed || r.discarded || !r.snap.HasData {
 		return
 	}
-	if (r.win != nil && r.win.isAsyncUnavailable()) || (r.app != nil && !r.app.isAlive()) {
+	if r.isUnavailableForMutation() {
 		return
 	}
 	r.app.beginBatch()

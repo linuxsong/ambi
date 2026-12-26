@@ -687,9 +687,3 @@ func runComponentUnmountsCollectPanic(app *App, slots []*componentSlot) any {
 	}
 	return merged
 }
-
-func runComponentUnmounts(app *App, slots []*componentSlot) {
-	if pv := runComponentUnmountsCollectPanic(app, slots); pv != nil {
-		panic(pv)
-	}
-}

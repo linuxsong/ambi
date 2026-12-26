@@ -1247,6 +1247,10 @@ func (hc *headlessCore) SettleSync() {
 	hc.settleAtCurrentNowWithBudget(&budget, &framesLeft)
 }
 
+func (hc *headlessCore) settleAsyncDone(hitLimit, aborted bool) bool {
+	return hitLimit || aborted || hc.isClosed() || !hc.hasPendingAsyncWork()
+}
+
 func (hc *headlessCore) Settle() {
 	if hc.isClosed() {
 		return
@@ -1255,7 +1259,7 @@ func (hc *headlessCore) Settle() {
 	budget := maxTimersPerTurn
 	framesLeft := maxHeadlessSettleFrames
 	hitLimit, aborted := hc.settleAtCurrentNowWithBudget(&budget, &framesLeft)
-	if hitLimit || aborted || hc.isClosed() || !hc.hasPendingAsyncWork() {
+	if hc.settleAsyncDone(hitLimit, aborted) {
 		return
 	}
 	timeout := hc.settleAsyncTimeout
@@ -1270,7 +1274,7 @@ func (hc *headlessCore) Settle() {
 	for !hc.isClosed() && hc.hasPendingAsyncWork() {
 		if hc.hasPendingSettleWork() {
 			hitLimit, aborted = hc.settleAtCurrentNowWithBudget(&budget, &framesLeft)
-			if hitLimit || aborted || hc.isClosed() || !hc.hasPendingAsyncWork() {
+			if hc.settleAsyncDone(hitLimit, aborted) {
 				return
 			}
 		}
@@ -1284,7 +1288,7 @@ func (hc *headlessCore) Settle() {
 			return
 		case <-timer.C:
 			hitLimit, aborted = hc.settleAtCurrentNowWithBudget(&budget, &framesLeft)
-			if hitLimit || aborted || hc.isClosed() || !hc.hasPendingAsyncWork() {
+			if hc.settleAsyncDone(hitLimit, aborted) {
 				return
 			}
 			hc.win.reportWindowError(fmt.Errorf("%w (%v)", errHeadlessSettleTimeout, timeout))

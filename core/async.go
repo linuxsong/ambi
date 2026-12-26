@@ -197,8 +197,12 @@ func (w *Window) isAsyncUnavailable() bool {
 	return w == nil || w.closed || w.async.closedAtomic.Load() || w.app == nil || !w.app.isAlive()
 }
 
+func (w *Window) hasLiveAsyncTree() bool {
+	return !w.isAsyncUnavailable() && w.pipeline != nil && w.pipeline.tree != nil
+}
+
 func (w *Window) buildWindowLevelCx() (*Cx, bool) {
-	if w.isAsyncUnavailable() || w.pipeline == nil || w.pipeline.tree == nil {
+	if !w.hasLiveAsyncTree() {
 		return nil, false
 	}
 	baseCx := w.pipeline.tree.baseCx()
@@ -210,7 +214,7 @@ func (w *Window) buildWindowLevelCx() (*Cx, bool) {
 }
 
 func (w *Window) buildAsyncCallbackCx(slot *componentSlot, ownerNodeID NodeID) (*Cx, bool) {
-	if w.isAsyncUnavailable() || w.pipeline == nil || w.pipeline.tree == nil {
+	if !w.hasLiveAsyncTree() {
 		return nil, false
 	}
 	if slot == nil && ownerNodeID == 0 {
@@ -386,15 +390,19 @@ type TaskContext struct {
 	entry *taskEntry
 }
 
+func (t TaskContext) canAcceptUpdate(op string, fn func(*Cx)) bool {
+	if t.entry == nil || t.win == nil || t.app == nil {
+		return false
+	}
+	t.app.checkNotDisposingFromAnyGoroutine(op)
+	return fn != nil && !t.entry.closed.Load() && !t.win.async.closedAtomic.Load()
+}
+
 // Update enqueues fn in FIFO order on the UI thread. Safe from any goroutine.
 // Returns false without enqueuing once the task is canceled, replaced,
 // completed (work returned), or its owning component/window/App is gone.
 func (t TaskContext) Update(fn func(cx *Cx)) bool {
-	if t.entry == nil || t.win == nil || t.app == nil {
-		return false
-	}
-	t.app.checkNotDisposingFromAnyGoroutine("TaskContext.Update")
-	if fn == nil || t.entry.closed.Load() || t.win.async.closedAtomic.Load() {
+	if !t.canAcceptUpdate("TaskContext.Update", fn) {
 		return false
 	}
 	if !t.entry.beginPublish() {
@@ -412,11 +420,7 @@ func (t TaskContext) Update(fn func(cx *Cx)) bool {
 // is still queued on the UI thread, guarded by the same task generation.
 // The most recent fn before draining is guaranteed not to be lost.
 func (t TaskContext) UpdateLatest(fn func(cx *Cx)) bool {
-	if t.entry == nil || t.win == nil || t.app == nil {
-		return false
-	}
-	t.app.checkNotDisposingFromAnyGoroutine("TaskContext.UpdateLatest")
-	if fn == nil || t.entry.closed.Load() || t.win.async.closedAtomic.Load() {
+	if !t.canAcceptUpdate("TaskContext.UpdateLatest", fn) {
 		return false
 	}
 	e := t.entry
@@ -609,6 +613,10 @@ func runTaskWorker(w *Window, entry *taskEntry, key string, work func(ctx TaskCo
 	}
 }
 
+func (cx *Cx) hasLiveAsyncWindow() bool {
+	return cx.offline == nil && cx.win != nil && !cx.win.isAsyncUnavailable()
+}
+
 // CancelTask cancels the active task identified by (ownerNodeID, key), if any.
 // Panics with a lifecycle phase error during forbidden phases or producingFrame.
 // No-op when cx is nil, offline, has no live window, or no matching task exists.
@@ -625,7 +633,7 @@ func (cx *Cx) CancelTask(key string) {
 		p = cx.win.pipeline
 	}
 	checkWindowStateWriteAllowed(app, p, "Cx.CancelTask")
-	if cx.offline != nil || cx.win == nil || cx.win.isAsyncUnavailable() {
+	if !cx.hasLiveAsyncWindow() {
 		return
 	}
 	ownerNodeID, _, ok := resolveAsyncOwner(cx, cx.win)
@@ -652,7 +660,7 @@ func (cx *Cx) TaskRunning(key string) bool {
 		app = cx.win.app
 	}
 	checkPeekAllowed(app, "Cx.TaskRunning")
-	if cx.offline != nil || cx.win == nil || cx.win.isAsyncUnavailable() {
+	if !cx.hasLiveAsyncWindow() {
 		return false
 	}
 	ownerNodeID, _, ok := resolveAsyncOwner(cx, cx.win)

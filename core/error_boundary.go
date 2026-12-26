@@ -155,8 +155,7 @@ func isUncatchablePanic(v any) bool {
 		if _, ok := errors.AsType[oracleMismatchError](err); ok {
 			return true
 		}
-		var lpe lifecyclePhaseError
-		if errors.As(err, &lpe) {
+		if _, ok := errors.AsType[lifecyclePhaseError](err); ok {
 			return true
 		}
 		var ucp interface{ isUncatchableCorePanic() bool }

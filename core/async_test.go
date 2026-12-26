@@ -615,10 +615,8 @@ func TestCxTaskLifecycleOrderingPanicsAndRace(t *testing.T) {
 		hc.win.Run(func(cx *Cx) {
 			cx.Task("order", func(ctx TaskContext) func(*Cx) {
 				var wg sync.WaitGroup
-				for g := range 4 {
-					wg.Add(1)
-					go func(id int) {
-						defer wg.Done()
+				for range 4 {
+					wg.Go(func() {
 						for j := range 5 {
 							if j%2 == 0 {
 								if ctx.Update(func(*Cx) {
@@ -638,7 +636,7 @@ func TestCxTaskLifecycleOrderingPanicsAndRace(t *testing.T) {
 								}
 							}
 						}
-					}(g)
+					})
 				}
 				// Intentionally return while helper goroutines are still racing Update/UpdateLatest.
 				time.Sleep(time.Microsecond)
@@ -828,9 +826,7 @@ func TestPhaseDisposingFullEntryMatrix(t *testing.T) {
 	var bgWG sync.WaitGroup
 	bgStop := make(chan struct{})
 	// Background goroutines concurrently calling Window.Post & Handle.Update while UI thread enters phaseDisposing: must be 0 -race & no panic.
-	bgWG.Add(1)
-	go func() {
-		defer bgWG.Done()
+	bgWG.Go(func() {
 		for {
 			select {
 			case <-bgStop:
@@ -840,7 +836,7 @@ func TestPhaseDisposingFullEntryMatrix(t *testing.T) {
 				_ = liveHandle.Update(func(*Cx) {})
 			}
 		}
-	}()
+	})
 
 	app.withPhase(phaseDisposing, func() {
 		// Immutable KeymapPreview remains readable during Disposing.
@@ -978,7 +974,9 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 					// Opening a new window while closing must panic errAppClosed.
 					if pv := callRecover(func() {
 						_ = newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div()})
-					}); pv != errAppClosed {
+					}); pv == nil {
+						t.Error("new window during closing must panic errAppClosed")
+					} else if err, ok := pv.(error); !ok || !errors.Is(err, errAppClosed) {
 						t.Errorf("new window during closing panic = %v, want errAppClosed", pv)
 					}
 				}}
@@ -1013,9 +1011,9 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 		}
 		// Verify ordering: w2-unmount + w2 removed happen during closeApp, then w1 removed, then app-closing hooks.
 		idxClosing := slices.Index(order, "app-closing-1")
-		idxLastRemoved := len(order) - 1
-		for i := len(order) - 1; i >= 0; i-- {
-			if order[i] == "removed" {
+		idxLastRemoved := -1
+		for i, ev := range slices.Backward(order) {
+			if ev == "removed" {
 				idxLastRemoved = i
 				break
 			}
@@ -1171,11 +1169,9 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 		// Ensure concurrent stderrWriter writes are race-free.
 		var wg sync.WaitGroup
 		for range 8 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				_, _ = app.stderrWriter().Write([]byte("concurrent\n"))
-			}()
+			})
 		}
 		wg.Wait()
 	})

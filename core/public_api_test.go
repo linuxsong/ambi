@@ -238,61 +238,63 @@ func TestPublicAPIContracts(t *testing.T) {
 
 	// Lock M1.6a window-bound async and five-phase Resource[T] exported signatures.
 	var _ core.ReadSource[core.ResourceSnapshot[int]] = (*core.Resource[int])(nil)
-	checkM16a := func(
-		winRun func(*core.Window, func(*core.Cx)) bool,
-		winPost func(*core.Window, func(*core.Cx)) bool,
-		cxHandle func(*core.Cx) *core.Handle,
-		hdlUpdate func(*core.Handle, func(*core.Cx)) bool,
-		tcUpdate func(core.TaskContext, func(*core.Cx)) bool,
-		tcLatest func(core.TaskContext, func(*core.Cx)) bool,
-		cxTask func(*core.Cx, string, func(core.TaskContext) func(*core.Cx)),
-		cxCancelTask func(*core.Cx, string),
-		cxTaskRunning func(*core.Cx, string) bool,
-		phaseStr func(core.ResourcePhase) string,
-		reportProg func(core.ResourceContext, float32, string),
-		withDispose func(func(int)) core.ResourceOption[int],
-		newRes func(core.Scope, func(core.ReadContext) (int, bool), func(core.ResourceContext, int) (int, error), ...core.ResourceOption[int]) *core.Resource[int],
-		resGet func(*core.Resource[int], core.ReadContext) core.ResourceSnapshot[int],
-		resPeek func(*core.Resource[int]) core.ResourceSnapshot[int],
-		resRefetch func(*core.Resource[int]),
-		resCancel func(*core.Resource[int]),
-		resMutate func(*core.Resource[int], int),
-		resMutateInPlace func(*core.Resource[int], func(*int)),
-	) {
-		_, _, _, _, _, _, _, _, _ = winRun, winPost, cxHandle, hdlUpdate, tcUpdate, tcLatest, cxTask, cxCancelTask, cxTaskRunning
-		_, _, _, _, _, _, _, _, _ = reportProg, withDispose, newRes, resGet, resPeek, resRefetch, resCancel, resMutate, resMutateInPlace
-		phases := []core.ResourcePhase{
-			core.ResourceIdle,
-			core.ResourceLoading,
-			core.ResourceReloading,
-			core.ResourceReady,
-			core.ResourceError,
-		}
-		for _, p := range phases {
-			if phaseStr(p) == "" {
-				t.Fatalf("empty ResourcePhase.String() for %d", p)
-			}
+	m16a := struct {
+		winRun           func(*core.Window, func(*core.Cx)) bool
+		winPost          func(*core.Window, func(*core.Cx)) bool
+		cxHandle         func(*core.Cx) *core.Handle
+		hdlUpdate        func(*core.Handle, func(*core.Cx)) bool
+		tcUpdate         func(core.TaskContext, func(*core.Cx)) bool
+		tcLatest         func(core.TaskContext, func(*core.Cx)) bool
+		cxTask           func(*core.Cx, string, func(core.TaskContext) func(*core.Cx))
+		cxCancelTask     func(*core.Cx, string)
+		cxTaskRunning    func(*core.Cx, string) bool
+		phaseStr         func(core.ResourcePhase) string
+		reportProg       func(core.ResourceContext, float32, string)
+		withDispose      func(func(int)) core.ResourceOption[int]
+		newRes           func(core.Scope, func(core.ReadContext) (int, bool), func(core.ResourceContext, int) (int, error), ...core.ResourceOption[int]) *core.Resource[int]
+		resGet           func(*core.Resource[int], core.ReadContext) core.ResourceSnapshot[int]
+		resPeek          func(*core.Resource[int]) core.ResourceSnapshot[int]
+		resRefetch       func(*core.Resource[int])
+		resCancel        func(*core.Resource[int])
+		resMutate        func(*core.Resource[int], int)
+		resMutateInPlace func(*core.Resource[int], func(*int))
+	}{
+		winRun:           (*core.Window).Run,
+		winPost:          (*core.Window).Post,
+		cxHandle:         (*core.Cx).Handle,
+		hdlUpdate:        (*core.Handle).Update,
+		tcUpdate:         core.TaskContext.Update,
+		tcLatest:         core.TaskContext.UpdateLatest,
+		cxTask:           (*core.Cx).Task,
+		cxCancelTask:     (*core.Cx).CancelTask,
+		cxTaskRunning:    (*core.Cx).TaskRunning,
+		phaseStr:         core.ResourcePhase.String,
+		reportProg:       core.ResourceContext.ReportProgress,
+		withDispose:      core.WithDispose[int],
+		newRes:           core.NewResource[int, int],
+		resGet:           (*core.Resource[int]).Get,
+		resPeek:          (*core.Resource[int]).Peek,
+		resRefetch:       (*core.Resource[int]).Refetch,
+		resCancel:        (*core.Resource[int]).Cancel,
+		resMutate:        (*core.Resource[int]).Mutate,
+		resMutateInPlace: (*core.Resource[int]).MutateInPlace,
+	}
+	if m16a.winRun == nil || m16a.winPost == nil || m16a.cxHandle == nil || m16a.hdlUpdate == nil ||
+		m16a.tcUpdate == nil || m16a.tcLatest == nil || m16a.cxTask == nil || m16a.cxCancelTask == nil ||
+		m16a.cxTaskRunning == nil || m16a.phaseStr == nil || m16a.reportProg == nil || m16a.withDispose == nil ||
+		m16a.newRes == nil || m16a.resGet == nil || m16a.resPeek == nil || m16a.resRefetch == nil ||
+		m16a.resCancel == nil || m16a.resMutate == nil || m16a.resMutateInPlace == nil {
+		t.Fatal("M1.6a exported signatures must be non-nil")
+	}
+	for _, p := range []core.ResourcePhase{
+		core.ResourceIdle,
+		core.ResourceLoading,
+		core.ResourceReloading,
+		core.ResourceReady,
+		core.ResourceError,
+	} {
+		if m16a.phaseStr(p) == "" {
+			t.Fatalf("empty ResourcePhase.String() for %d", p)
 		}
 	}
-	checkM16a(
-		(*core.Window).Run,
-		(*core.Window).Post,
-		(*core.Cx).Handle,
-		(*core.Handle).Update,
-		core.TaskContext.Update,
-		core.TaskContext.UpdateLatest,
-		(*core.Cx).Task,
-		(*core.Cx).CancelTask,
-		(*core.Cx).TaskRunning,
-		core.ResourcePhase.String,
-		core.ResourceContext.ReportProgress,
-		core.WithDispose[int],
-		core.NewResource[int, int],
-		(*core.Resource[int]).Get,
-		(*core.Resource[int]).Peek,
-		(*core.Resource[int]).Refetch,
-		(*core.Resource[int]).Cancel,
-		(*core.Resource[int]).Mutate,
-		(*core.Resource[int]).MutateInPlace,
-	)
 }

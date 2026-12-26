@@ -1187,14 +1187,12 @@ func TestResourceBatchUnmountAndBackground6cDiagnostics(t *testing.T) {
 				},
 			}
 			var wg sync.WaitGroup
-			for g := range 4 {
-				wg.Add(1)
-				go func(id int) {
-					defer wg.Done()
+			for range 4 {
+				wg.Go(func() {
 					for j := range 20 {
 						run.reportProgress(hc.app, float32(j)/20, "msg")
 					}
-				}(g)
+				})
 			}
 			time.Sleep(time.Microsecond)
 			run.finishWorker()

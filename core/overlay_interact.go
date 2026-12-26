@@ -426,12 +426,15 @@ func topEscapeOverlay(t *treeStore, epoch uint64) (top *RenderNode, hasAnyEscape
 			continue
 		}
 		hasAnyEscape = true
-		if ov.dismissedEpoch == epoch || ov.dismissState != overlayDismissIdle {
-			continue
-		}
 		if top == nil || overlayHigherPriority(ovNode, top, idx, topIdx) {
 			top = ovNode
 			topIdx = idx
+		}
+	}
+	if top != nil {
+		ov := top.overlayCold()
+		if ov.dismissedEpoch == epoch || ov.dismissState != overlayDismissIdle {
+			return nil, true
 		}
 	}
 	return top, hasAnyEscape
@@ -445,11 +448,13 @@ func (w *Window) dispatchKeyL35OverlayEscape(t *treeStore, ev KeyEvent, epoch ui
 	if ev.Repeat {
 		return w.input.escapeConsumedByOverlay || hasAny
 	}
-	if top == nil {
-		return hasAny
+	if !hasAny {
+		return false
 	}
 	w.input.escapeConsumedByOverlay = true
-	w.input.invokeMarkedOverlayDismiss(t, top, epoch)
+	if top != nil {
+		w.input.invokeMarkedOverlayDismiss(t, top, epoch)
+	}
 	return true
 }
 

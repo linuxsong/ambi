@@ -144,29 +144,34 @@ func TestOverlayInteractZeroAllocs(t *testing.T) {
 	// 2. Steady-state inside overlay click + outside consumed click + move + release.
 	dismissHits = 0
 	ptrAllocs := testing.AllocsPerRun(100, func() {
+		before := dismissHits
 		w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptInside})
 		w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptInside})
 		w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptOutside})
 		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 310, Y: 250}})
 		w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 310, Y: 250}})
+		if dismissHits != before+1 {
+			t.Fatalf("outside click dismissHits = %d, want %d", dismissHits, before+1)
+		}
 	})
 	if ptrAllocs != 0 {
 		t.Fatalf("overlay outside/inside pointer interaction allocated %v allocs/op, want 0", ptrAllocs)
-	}
-	if dismissHits == 0 {
-		t.Fatal("expected outside clicks to invoke OnDismiss")
 	}
 
 	// 3. Steady-state L3.5 Escape + Repeat interception.
 	dismissHits = 0
 	keyAllocs := testing.AllocsPerRun(100, func() {
+		before := dismissHits
 		w.sendKey(KeyEvent{Key: KeyEscape})
+		if dismissHits != before+1 {
+			t.Fatalf("Escape dismissHits = %d, want %d", dismissHits, before+1)
+		}
 		w.sendKey(KeyEvent{Key: KeyEscape, Repeat: true})
+		if dismissHits != before+1 {
+			t.Fatalf("Escape Repeat changed dismissHits to %d, want %d", dismissHits, before+1)
+		}
 	})
 	if keyAllocs != 0 {
 		t.Fatalf("overlay Escape + Repeat dispatch allocated %v allocs/op, want 0", keyAllocs)
-	}
-	if dismissHits == 0 {
-		t.Fatal("expected Escape to invoke OnDismiss")
 	}
 }

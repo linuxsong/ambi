@@ -43,7 +43,6 @@ type pendingFocusIntent struct {
 
 type overlayFocusEntry struct {
 	overlayID          NodeID
-	openSeq            uint64
 	returnFocus        NodeID
 	returnVisible      bool
 	restoreFocus       bool
@@ -553,7 +552,7 @@ func resolveOverlayRestoreCandidate(t *treeStore, e overlayFocusEntry) (NodeID, 
 		return 0, false
 	}
 	if e.triggerRef != nil || e.triggerNode != 0 {
-		trig := resolveTriggerTargetNode(t, e.triggerRef, e.triggerNode, nil)
+		trig := resolveTriggerTargetNode(t, e.triggerRef, e.triggerNode, t.arena.resolve(e.overlayID))
 		if canReceiveFocus(t, trig) {
 			return trig.id, e.returnVisible
 		}
@@ -707,7 +706,6 @@ func (w *Window) syncAndPruneOverlayStack(tree *treeStore) overlayStackPruneResu
 		ov := ovNode.overlayCold()
 		specChanged := e.triggerRef != ov.spec.triggerRef || e.triggerNode != ov.spec.triggerNode
 		e.restoreFocus = ov.spec.restoreFocus
-		e.openSeq = ov.openSeq
 		e.triggerRef = ov.spec.triggerRef
 		e.triggerNode = ov.spec.triggerNode
 		if specChanged {
@@ -819,7 +817,6 @@ func (w *Window) enterNewOverlaysOnCommit(
 		)
 		f.overlayStack = append(f.overlayStack, overlayFocusEntry{
 			overlayID:          ovID,
-			openSeq:            ov.openSeq,
 			returnFocus:        retFocus,
 			returnVisible:      retVisible,
 			restoreFocus:       ov.spec.restoreFocus,

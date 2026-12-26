@@ -179,8 +179,8 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(secondaryPress{}); got != 56 {
 		t.Fatalf("sizeof(secondaryPress) = %d, want 56", got)
 	}
-	if got := unsafe.Sizeof(overlayFocusEntry{}); got != 56 {
-		t.Fatalf("sizeof(overlayFocusEntry) = %d, want 56", got)
+	if got := unsafe.Sizeof(overlayFocusEntry{}); got != 48 {
+		t.Fatalf("sizeof(overlayFocusEntry) = %d, want 48", got)
 	}
 	if typeContainsPointer(reflect.TypeFor[PointerEvent]()) {
 		t.Fatal("PointerEvent must be pointer-free")

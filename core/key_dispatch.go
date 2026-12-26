@@ -148,7 +148,7 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 		return
 	}
 	w.focus.lastInputKeyboard = true
-	if ev.Key != KeyEscape || !ev.Repeat {
+	if r.activeActionEpoch == 0 && (ev.Key != KeyEscape || !ev.Repeat) {
 		r.escapeConsumedByOverlay = false
 	}
 	epoch := r.nextActionEpoch()

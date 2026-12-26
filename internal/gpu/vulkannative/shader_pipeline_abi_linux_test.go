@@ -31,11 +31,8 @@ const (
 	vkStructureTypeDescriptorSetLayoutCreateInfo        uint32 = 32
 	vkStructureTypeRenderPassCreateInfo                 uint32 = 38
 
-	vkFormatR8Unorm           uint32 = 9
-	vkFormatB8G8R8A8Unorm     uint32 = 44
 	vkFormatR32G32B32A32Float uint32 = 109
 
-	vkImageLayoutUndefined              uint32 = 0
 	vkImageLayoutColorAttachmentOptimal uint32 = 2
 	vkImageLayoutShaderReadOnlyOptimal  uint32 = 5
 
@@ -44,7 +41,6 @@ const (
 	vkAttachmentLoadOpDontCare  uint32 = 2
 	vkAttachmentStoreOpDontCare uint32 = 1
 
-	vkSampleCount1Bit              uint32 = 1
 	vkPipelineBindPointGraphics    uint32 = 0
 	vkSubpassExternal              uint32 = 0xffffffff
 	vkPipelineStageColorAttachOut  uint32 = 0x00000400
@@ -71,7 +67,6 @@ const (
 	vkColorComponentAll             uint32 = 0x0000000f
 	vkDynamicStateViewport          uint32 = 0
 	vkDynamicStateScissor           uint32 = 1
-	vkDriverIDMesaLLVMpipe          uint32 = 13
 )
 
 type vkShaderModuleCreateInfo struct {

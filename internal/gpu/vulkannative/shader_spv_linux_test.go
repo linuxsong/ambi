@@ -190,18 +190,18 @@ func selectPipelineTestDevice(instAPI vkInstanceAPI, instance uintptr, preferLav
 	var fallback selectedDevice
 	hasFallback := false
 	for _, phys := range handles {
-		cand, ok, err := inspectPhysicalDevice(instAPI, phys, s)
+		devCand, cand, err := inspectPhysicalDevice(instAPI, phys, s)
 		if err != nil {
 			return selectedDevice{}, err
 		}
-		if !ok {
+		if !cand.compatible {
 			continue
 		}
-		if isLavapipeDevice(cand.snap) {
-			return cand, nil
+		if isLavapipeDevice(devCand.snap) {
+			return devCand, nil
 		}
 		if !hasFallback {
-			fallback = cand
+			fallback = devCand
 			hasFallback = true
 		}
 	}
@@ -258,7 +258,7 @@ func runSevenPipelinesCheck(loader *vkLoader, enableValidation, preferLavapipe b
 		}()
 	}
 
-	instance, instAPI, messenger, err := createProbeInstance(api, s, enableValidation, collectorToken)
+	instance, instAPI, messenger, err := createVulkanInstance(api, s, "ambi-vk-pipeline-test", enableValidation, collectorToken)
 	if instAPI != nil && instance != 0 {
 		defer instAPI.destroyInstance(instance)
 	}
@@ -276,7 +276,7 @@ func runSevenPipelinesCheck(loader *vkLoader, enableValidation, preferLavapipe b
 	selected.snap.instanceVersion = instVersion
 	snap = &selected.snap
 
-	device, devAPI, err := createProbeDevice(instAPI, selected.phys, selected.snap.graphicsQueueFamily, s)
+	device, devAPI, err := createVulkanDevice(instAPI, selected.phys, selected.snap.graphicsQueueFamily, s)
 	if devAPI != nil && device != 0 {
 		defer devAPI.destroyDevice(device)
 	}

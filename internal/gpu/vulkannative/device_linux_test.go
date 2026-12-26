@@ -136,69 +136,76 @@ func TestDeviceMemoryAllocatorOnLavapipe(t *testing.T) {
 	}
 
 	// Sub-allocation reuse across DeviceLocal, HostUpload, and HostReadback buckets.
-	dlBuf1, err := dev.createBufferWithMemory(256, vkBufferUsageTransferDstBit|vkBufferUsageTransferSrcBit, memPolicyDeviceLocal)
-	if err != nil {
-		t.Fatalf("create DeviceLocal buffer 1: %v", err)
+	dlBuf1 := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageVertex, Size: 256})
+	dlBuf2 := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform, Size: 256})
+	if dlBuf1 == 0 || dlBuf2 == 0 {
+		t.Fatalf("create DeviceLocal buffers failed: %v", dev.Fault())
 	}
-	dlBuf2, err := dev.createBufferWithMemory(256, vkBufferUsageTransferDstBit, memPolicyDeviceLocal)
-	if err != nil {
-		t.Fatalf("create DeviceLocal buffer 2: %v", err)
+	b1 := dev.handles[uint64(dlBuf1)].(*bufferRes)
+	b2 := dev.handles[uint64(dlBuf2)].(*bufferRes)
+	if b1.block.mem != b2.block.mem {
+		t.Fatalf("expected sub-allocation reuse in same DeviceLocal slab: %d != %d", b1.block.mem, b2.block.mem)
 	}
-	if dlBuf1.block.mem != dlBuf2.block.mem {
-		t.Fatalf("expected sub-allocation reuse in same DeviceLocal slab: %d != %d", dlBuf1.block.mem, dlBuf2.block.mem)
+	uploadBuf := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageUniform | webgpu.BufferUsageVertex, Size: 512})
+	if uploadBuf == 0 {
+		t.Fatalf("create HostUpload buffer failed: %v", dev.Fault())
 	}
-	uploadBuf, err := dev.createBufferWithMemory(512, vkBufferUsageUniformBufferBit|vkBufferUsageVertexBufferBit, memPolicyHostUpload)
-	if err != nil {
-		t.Fatalf("create HostUpload buffer: %v", err)
+	uBuf := dev.handles[uint64(uploadBuf)].(*bufferRes)
+	if len(uBuf.block.mapped) < 512 {
+		t.Fatalf("expected mapped HostUpload buffer, got len=%d", len(uBuf.block.mapped))
 	}
-	if len(uploadBuf.block.mapped) < 512 {
-		t.Fatalf("expected mapped HostUpload buffer, got len=%d", len(uploadBuf.block.mapped))
-	}
-	uploadBuf.block.mapped[0] = 0x5a
-	if err := dev.flushMemoryRange(uploadBuf.block, 0, 512); err != nil {
-		t.Fatalf("flush upload buffer: %v", err)
-	}
+	dev.WriteBuffer(uploadBuf, 0, []byte{0x5a})
 
-	readBuf, err := dev.createBufferWithMemory(512, vkBufferUsageTransferDstBit, memPolicyHostReadback)
-	if err != nil {
-		t.Fatalf("create HostReadback buffer: %v", err)
+	readBuf := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead, Size: 512})
+	if readBuf == 0 {
+		t.Fatalf("create HostReadback buffer failed: %v", dev.Fault())
 	}
-	if err := dev.invalidateMemoryRange(readBuf.block, 0, 512); err != nil {
-		t.Fatalf("invalidate readback buffer: %v", err)
+	var readErr error
+	dev.MapRead(readBuf, 0, 512, func(_ []byte, err error) { readErr = err })
+	if readErr != nil {
+		t.Fatalf("MapRead failed: %v", readErr)
 	}
 
 	// Optimal image creation and binding (separate memKindOptimalImage bucket).
-	img, err := dev.createImageWithMemory(64, 64, vkFormatR8G8B8A8Unorm, vkImageUsageSampledBit|vkImageUsageColorAttachmentBit|vkImageUsageTransferDstBit)
-	if err != nil {
-		t.Fatalf("create optimal RGBA8 image: %v", err)
+	img := dev.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageTextureBinding | webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopyDestination,
+		Size:   webgpu.Extent3D{Width: 64, Height: 64, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	if img == 0 {
+		t.Fatalf("create optimal RGBA8 image failed: %v", dev.Fault())
 	}
-	if img.block.mem == dlBuf1.block.mem {
+	imgRes := dev.handles[uint64(img)].(*imageRes)
+	if imgRes.block.mem == b1.block.mem {
 		t.Fatalf("expected optimal image in separate bucket from buffer")
 	}
-	r8Img, err := dev.createImageWithMemory(32, 32, vkFormatR8Unorm, vkImageUsageSampledBit|vkImageUsageTransferDstBit)
-	if err != nil {
-		t.Fatalf("create optimal R8 image: %v", err)
+	r8Img := dev.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageTextureBinding | webgpu.TextureUsageCopyDestination,
+		Size:   webgpu.Extent3D{Width: 32, Height: 32, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatR8Unorm,
+	})
+	if r8Img == 0 {
+		t.Fatalf("create optimal R8 image failed: %v", dev.Fault())
 	}
 
 	// Dedicated allocation (> slabSize/2 for HostUpload 8 MiB slab -> 5 MiB).
-	dedBuf, err := dev.createBufferWithMemory(5<<20, vkBufferUsageTransferSrcBit|vkBufferUsageTransferDstBit, memPolicyHostUpload)
-	if err != nil {
-		t.Fatalf("create dedicated buffer: %v", err)
+	dedBuf := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageVertex, Size: 5 << 20})
+	if dedBuf == 0 {
+		t.Fatalf("create dedicated buffer failed: %v", dev.Fault())
 	}
-	if dedBuf.block.dedicated == nil {
+	if dev.handles[uint64(dedBuf)].(*bufferRes).block.dedicated == nil {
 		t.Fatalf("expected dedicated allocation for 5 MiB HostUpload buffer, got slab")
 	}
 
 	// Destroy buffers/images and verify allocator coalescing & zero leak on Close().
-	dev.destroyBuffer(dlBuf1)
-	dev.destroyBuffer(dlBuf2)
-	dev.destroyBuffer(uploadBuf)
-	dev.destroyBuffer(readBuf)
-	dev.destroyImage(img)
-	dev.destroyImage(r8Img)
-	dev.destroyBuffer(dedBuf)
+	dev.ReleaseBuffer(dlBuf1)
+	dev.ReleaseBuffer(dlBuf2)
+	dev.ReleaseBuffer(uploadBuf)
+	dev.ReleaseBuffer(readBuf)
+	dev.ReleaseTexture(img)
+	dev.ReleaseTexture(r8Img)
+	dev.ReleaseBuffer(dedBuf)
 
-	collector := dev.collector
 	dev.Close()
 	if dev.memAlloc.allocCount != 0 {
 		t.Fatalf("allocCount after Close = %d, want 0", dev.memAlloc.allocCount)
@@ -209,11 +216,9 @@ func TestDeviceMemoryAllocatorOnLavapipe(t *testing.T) {
 	if dev.Fault() != nil || dev.DeviceLost() {
 		t.Fatalf("unexpected device fault after clean Close: fault=%v lost=%v", dev.Fault(), dev.DeviceLost())
 	}
-	if collector != nil {
-		errs, warns, text := collector.summary()
-		if errs != 0 || warns != 0 {
-			t.Fatalf("validation reported %d error(s), %d warning(s): %s", errs, warns, text)
-		}
+	enabled, syncValEnabled, errs, warns, text := dev.ValidationSummary()
+	if !enabled || !syncValEnabled || errs != 0 || warns != 0 {
+		t.Fatalf("validation summary = (enabled=%v syncVal=%v errs=%d warns=%d): %s", enabled, syncValEnabled, errs, warns, text)
 	}
 }
 
@@ -310,43 +315,61 @@ func TestDeviceLifecycleFakeAPIAndFaults(t *testing.T) {
 		defer dev.Close()
 
 		fake.failCreateBuffer = vkErrorOutOfHostMemory
-		if _, err := dev.createBufferWithMemory(256, vkBufferUsageTransferDstBit, memPolicyDeviceLocal); err == nil {
-			t.Fatal("expected createBuffer failure")
+		if h := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageVertex, Size: 256}); h != 0 {
+			t.Fatal("expected CreateBuffer failure")
 		}
 		fake.failCreateBuffer = vkSuccess
 		fake.failBindBuffer = vkErrorOutOfDeviceMemory
-		if _, err := dev.createBufferWithMemory(256, vkBufferUsageTransferDstBit, memPolicyDeviceLocal); err == nil {
+		dev.healthState.Store(uint32(deviceHealthy))
+		dev.fault = nil
+		if h := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageVertex, Size: 256}); h != 0 {
 			t.Fatal("expected bindBufferMemory failure")
 		}
 		fake.failBindBuffer = vkSuccess
-		if len(dev.ownedBuffers) != 0 {
-			t.Fatalf("leaked ownedBuffers after bind failure: %d", len(dev.ownedBuffers))
+		if len(dev.handles) != 0 {
+			t.Fatalf("leaked handles after bind failure: %d", len(dev.handles))
 		}
 
 		fake.failCreateImage = vkErrorOutOfHostMemory
-		if _, err := dev.createImageWithMemory(16, 16, vkFormatR8G8B8A8Unorm, vkImageUsageSampledBit); err == nil {
-			t.Fatal("expected createImage failure")
+		dev.healthState.Store(uint32(deviceHealthy))
+		dev.fault = nil
+		if h := dev.CreateTexture(webgpu.TextureDescriptor{Usage: webgpu.TextureUsageTextureBinding, Size: webgpu.Extent3D{Width: 16, Height: 16, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm}); h != 0 {
+			t.Fatal("expected CreateTexture failure")
 		}
 		fake.failCreateImage = vkSuccess
 		fake.failBindImage = vkErrorOutOfDeviceMemory
-		if _, err := dev.createImageWithMemory(16, 16, vkFormatR8G8B8A8Unorm, vkImageUsageSampledBit); err == nil {
+		dev.healthState.Store(uint32(deviceHealthy))
+		dev.fault = nil
+		if h := dev.CreateTexture(webgpu.TextureDescriptor{Usage: webgpu.TextureUsageTextureBinding, Size: webgpu.Extent3D{Width: 16, Height: 16, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm}); h != 0 {
 			t.Fatal("expected bindImageMemory failure")
 		}
 		fake.failBindImage = vkSuccess
-		if len(dev.ownedImages) != 0 {
-			t.Fatalf("leaked ownedImages after bind failure: %d", len(dev.ownedImages))
+		if len(dev.handles) != 0 {
+			t.Fatalf("leaked handles after image bind failure: %d", len(dev.handles))
 		}
-		// Test flush/invalidate error latching into deviceFaulted.
+		// Test flush/invalidate error latching into deviceFaulted / deviceLost.
 		fake.nonCoherentAtom = 64
 		dev.memAlloc.nonCoherentAtomSize = 64
+		dev.healthState.Store(uint32(deviceHealthy))
+		dev.fault = nil
 		blk := &memBlock{mem: 99, size: 64, allocSize: 64, allocationSize: 64, coherent: false, mapped: make([]byte, 64)}
 		fake.failFlush = vkErrorOutOfDeviceMemory
-		if err := dev.flushMemoryRange(blk, 0, 64); err == nil || dev.Fault() == nil || dev.DeviceLost() {
-			t.Fatalf("expected flush fault without lost: err=%v fault=%v lost=%v", err, dev.Fault(), dev.DeviceLost())
+		if res := dev.memAlloc.flushRange(blk, 0, 64); res == vkSuccess {
+			t.Fatal("expected flush failure")
+		} else {
+			dev.recordVKResult("vkFlushMappedMemoryRanges", res)
+		}
+		if dev.Fault() == nil || dev.DeviceLost() {
+			t.Fatalf("expected flush fault without lost: fault=%v lost=%v", dev.Fault(), dev.DeviceLost())
 		}
 		fake.failInvalidate = vkErrorDeviceLost
-		if err := dev.invalidateMemoryRange(blk, 0, 64); err == nil || !dev.DeviceLost() {
-			t.Fatalf("expected invalidate DEVICE_LOST latch: err=%v lost=%v", err, dev.DeviceLost())
+		if res := dev.memAlloc.invalidateRange(blk, 0, 64); res == vkSuccess {
+			t.Fatal("expected invalidate failure")
+		} else {
+			dev.recordVKResult("vkInvalidateMappedMemoryRanges", res)
+		}
+		if !dev.DeviceLost() {
+			t.Fatalf("expected invalidate DEVICE_LOST latch: lost=%v", dev.DeviceLost())
 		}
 	})
 
@@ -360,37 +383,44 @@ func TestDeviceLifecycleFakeAPIAndFaults(t *testing.T) {
 		defer dev.Close()
 
 		// HostUpload mapping backed by safe C heap memory + write/read check.
-		upload, err := dev.createBufferWithMemory(256, vkBufferUsageUniformBufferBit, memPolicyHostUpload)
-		if err != nil || len(upload.block.mapped) != 256 {
-			t.Fatalf("HostUpload mapping failed: buf=%+v err=%v", upload, err)
+		upload := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: 256})
+		if upload == 0 {
+			t.Fatalf("HostUpload buffer create failed: %v", dev.Fault())
 		}
-		upload.block.mapped[0] = 0x3c
-		if upload.block.mapped[0] != 0x3c {
-			t.Fatalf("unexpected mapped byte: %#x", upload.block.mapped[0])
+		uBuf := dev.handles[uint64(upload)].(*bufferRes)
+		if len(uBuf.block.mapped) != 256 {
+			t.Fatalf("HostUpload mapping len = %d, want 256", len(uBuf.block.mapped))
 		}
-		dev.destroyBuffer(upload)
+		uBuf.block.mapped[0] = 0x3c
+		if uBuf.block.mapped[0] != 0x3c {
+			t.Fatalf("unexpected mapped byte: %#x", uBuf.block.mapped[0])
+		}
+		dev.ReleaseBuffer(upload)
 
 		// mapMemory failure rolls back allocCount and destroys buffer handle.
 		fake.failMapMem = vkErrorMemoryMapFailed
 		dev.memAlloc.close()
-		if _, err := dev.createBufferWithMemory(256, vkBufferUsageUniformBufferBit, memPolicyHostUpload); err == nil || dev.memAlloc.allocCount != 0 {
-			t.Fatalf("map failure rollback mismatch: err=%v allocCount=%d", err, dev.memAlloc.allocCount)
+		if h := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: 256}); h != 0 || dev.memAlloc.allocCount != 0 {
+			t.Fatalf("map failure rollback mismatch: h=%d allocCount=%d", h, dev.memAlloc.allocCount)
 		}
 		fake.failMapMem = vkSuccess
+		dev.healthState.Store(uint32(deviceHealthy))
+		dev.fault = nil
 
 		// Large buffer (> slabSize/2 for 8 MiB HostUpload slab) with prefers/requires=false
 		// must still chain VkMemoryDedicatedAllocateInfo with the created buffer handle.
 		fake.bufReqSize = 5 << 20
 		fake.dedicatedReq = false
-		dedBuf, err := dev.createBufferWithMemory(5<<20, vkBufferUsageTransferDstBit, memPolicyHostUpload)
-		if err != nil {
-			t.Fatalf("self-selected dedicated buffer failed: %v", err)
+		dedBuf := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageVertex, Size: 5 << 20})
+		if dedBuf == 0 {
+			t.Fatalf("self-selected dedicated buffer failed: %v", dev.Fault())
 		}
-		if !fake.lastAllocHasDed || fake.lastDedBuffer != dedBuf.handle || fake.lastDedImage != 0 {
+		vkBufHandle := dev.handles[uint64(dedBuf)].(*bufferRes).vkBuf
+		if !fake.lastAllocHasDed || fake.lastDedBuffer != vkBufHandle || fake.lastDedImage != 0 {
 			t.Fatalf("expected dedicated info for buffer %d, got has=%v buf=%d img=%d",
-				dedBuf.handle, fake.lastAllocHasDed, fake.lastDedBuffer, fake.lastDedImage)
+				vkBufHandle, fake.lastAllocHasDed, fake.lastDedBuffer, fake.lastDedImage)
 		}
-		dev.destroyBuffer(dedBuf)
+		dev.ReleaseBuffer(dedBuf)
 		if len(fake.mappedAddrs) != 0 {
 			t.Fatalf("leaked fake mapped allocations: %d", len(fake.mappedAddrs))
 		}
@@ -404,11 +434,11 @@ func TestDeviceLifecycleFakeAPIAndFaults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := dev.createBufferWithMemory(256, vkBufferUsageTransferDstBit, memPolicyDeviceLocal); err != nil {
-			t.Fatal(err)
+		if dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageVertex, Size: 256}) == 0 {
+			t.Fatal(dev.Fault())
 		}
-		if _, err := dev.createImageWithMemory(16, 16, vkFormatR8G8B8A8Unorm, vkImageUsageSampledBit); err != nil {
-			t.Fatal(err)
+		if dev.CreateTexture(webgpu.TextureDescriptor{Usage: webgpu.TextureUsageTextureBinding, Size: webgpu.Extent3D{Width: 16, Height: 16, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm}) == 0 {
+			t.Fatal(dev.Fault())
 		}
 		fake.events = nil
 		fake.recordWaitIdleEvent = true
@@ -418,13 +448,21 @@ func TestDeviceLifecycleFakeAPIAndFaults(t *testing.T) {
 			t.Fatalf("lost Close mismatch: lost=%v fault=%v allocCount=%d collectors=%d/%d",
 				dev.DeviceLost(), dev.Fault(), dev.memAlloc.allocCount, activeDebugCollectorCount(), before)
 		}
-		wantOrder := []string{
-			"deviceWaitIdle", "destroyBuffer", "destroyImage",
+		if len(fake.events) == 0 || fake.events[0] != "deviceWaitIdle" {
+			t.Fatalf("expected deviceWaitIdle first on Close, got %v", fake.events)
+		}
+		wantTail := []string{
+			"destroyRenderPass", "destroyRenderPass", "destroyRenderPass",
+			"destroyRenderPass", "destroyRenderPass", "destroyRenderPass",
+			"destroyFence", "destroyCommandPool",
 			"freeMemory", "freeMemory",
 			"destroyDevice", "destroyDebugMessenger", "destroyInstance",
 		}
-		if !slices.Equal(fake.events, wantOrder) {
-			t.Fatalf("Close teardown order mismatch: got=%v want=%v", fake.events, wantOrder)
+		if len(fake.events) != 3+len(wantTail) || !slices.Equal(fake.events[3:], wantTail) {
+			t.Fatalf("Close teardown order mismatch: got=%v want tail=%v", fake.events, wantTail)
+		}
+		if !slices.Contains(fake.events[1:3], "destroyBuffer") || !slices.Contains(fake.events[1:3], "destroyImage") {
+			t.Fatalf("expected destroyBuffer and destroyImage before init object teardown, got=%v", fake.events)
 		}
 
 		// Case 2: vkDeviceWaitIdle returns non-DEVICE_LOST OOM -> latches deviceFaulted, NOT deviceLost, and still cleans up.
@@ -435,8 +473,8 @@ func TestDeviceLifecycleFakeAPIAndFaults(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := dev2.createBufferWithMemory(256, vkBufferUsageTransferDstBit, memPolicyDeviceLocal); err != nil {
-				t.Fatal(err)
+			if dev2.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageVertex, Size: 256}) == 0 {
+				t.Fatal(dev2.Fault())
 			}
 			fake2.failWaitIdle = oom
 			dev2.Close()

@@ -353,6 +353,7 @@ type fakeVulkanState struct {
 	nextMem             uint64
 	nextBuf             uint64
 	nextImg             uint64
+	nextHandle          uint64
 	failAllocMem        int32
 	failMapMem          int32
 	failCreateBuffer    int32
@@ -361,12 +362,33 @@ type fakeVulkanState struct {
 	failBindImage       int32
 	failFlush           int32
 	failInvalidate      int32
+	failQueueSubmit     int32
+	failWaitForFences   int32
+	failResetFences     int32
+	failAllocDescSetN   int
+	allocDescSetCalls   int
+	allocDescSetErr     int32
+	freeDescSetCalls    int
+	freeCBCalls         int
+	destroyPipeCalls    int
+	destroyBGCount      int
+	destroyViewCalls    int
+	destroyFBCalls      int
+	destroyPoolCalls    int
+	destroyDeviceCalls  int
+	destroyInstCalls    int
+	freeMemCalls        int
+	flushCalls          int
+	invalidateCalls     int
 	dedicatedReq        bool
 	driverIDZero        bool
 	bufReqSize          uint64
 	lastAllocHasDed     bool
 	lastDedBuffer       uint64
 	lastDedImage        uint64
+	observedDbgPNext    uintptr
+	observedValFeatCnt  uint32
+	observedExtCount    uint32
 	props2Calls         map[uintptr]int
 	feats2Calls         map[uintptr]int
 	mappedAddrs         map[uint64]uintptr
@@ -414,7 +436,7 @@ func newDefaultFakeVulkan() *fakeVulkanState {
 	return &fakeVulkanState{
 		instanceVersion: vkAPIVersion12,
 		layers:          []string{vkValidationLayerName},
-		instanceExts:    []string{vkExtDebugUtilsName},
+		instanceExts:    []string{vkExtDebugUtilsName, vkExtValidationFeaturesName},
 		maxAllocSize:    1 << 30,
 		memTypeFlags:    vkMemoryPropertyDeviceLocalBit | vkMemoryPropertyHostVisibleBit | vkMemoryPropertyHostCoherentBit,
 		heapSize:        64 << 20,
@@ -422,6 +444,7 @@ func newDefaultFakeVulkan() *fakeVulkanState {
 		nextMem:         1,
 		nextBuf:         1,
 		nextImg:         1,
+		nextHandle:      1000,
 		props2Calls:     make(map[uintptr]int),
 		feats2Calls:     make(map[uintptr]int),
 		mappedAddrs:     make(map[uint64]uintptr),
@@ -513,10 +536,23 @@ func (f *fakeVulkanState) injectMsg(msg *fakeDebugMsg) {
 func (f *fakeVulkanState) createInstance(infoAddr, _ uintptr, outInstanceAddr uintptr) int32 {
 	f.events = append(f.events, "createInstance")
 	info := (*vkInstanceCreateInfo)(addrToUnsafePtr(infoAddr))
+	f.observedExtCount = info.enabledExtensionCount
 	if info.pNext != 0 {
-		dbg := (*vkDebugUtilsMessengerCreateInfoEXT)(addrToUnsafePtr(info.pNext))
-		f.lastCollectorToken = dbg.pUserData
-		f.observedMessageTypes = append(f.observedMessageTypes, dbg.messageType)
+		vf := (*vkValidationFeaturesEXT)(addrToUnsafePtr(info.pNext))
+		if vf.sType == vkStructureTypeValidationFeaturesEXT {
+			f.observedValFeatCnt = vf.enabledValidationFeatureCount
+			if vf.pNext != 0 {
+				dbg := (*vkDebugUtilsMessengerCreateInfoEXT)(addrToUnsafePtr(vf.pNext))
+				f.observedDbgPNext = dbg.pNext
+				f.lastCollectorToken = dbg.pUserData
+				f.observedMessageTypes = append(f.observedMessageTypes, dbg.messageType)
+			}
+		} else {
+			dbg := (*vkDebugUtilsMessengerCreateInfoEXT)(addrToUnsafePtr(info.pNext))
+			f.observedDbgPNext = dbg.pNext
+			f.lastCollectorToken = dbg.pUserData
+			f.observedMessageTypes = append(f.observedMessageTypes, dbg.messageType)
+		}
 	}
 	if f.failCreateInstance != 0 {
 		return f.failCreateInstance
@@ -534,6 +570,7 @@ func (f *fakeVulkanState) loadInstance(instance uintptr, _ bool, _ *vkABIScratch
 }
 
 func (f *fakeVulkanState) destroyInstance(_ uintptr) {
+	f.destroyInstCalls++
 	f.events = append(f.events, "destroyInstance")
 	f.injectMsg(f.injectOnDestroyInstance)
 }
@@ -726,7 +763,22 @@ func (f *fakeVulkanState) loadDevice(device uintptr, _ *vkABIScratch) (vkDeviceA
 }
 
 func (f *fakeVulkanState) destroyDevice(_ uintptr) {
+	f.destroyDeviceCalls++
 	f.events = append(f.events, "destroyDevice")
+}
+
+func (f *fakeVulkanState) queueSubmit(_ uintptr, _ uint32, _ uintptr, _ uint64) int32 {
+	f.events = append(f.events, "queueSubmit")
+	return f.failQueueSubmit
+}
+
+func (f *fakeVulkanState) nextObjHandle() uint64 {
+	if f.nextHandle == 0 {
+		f.nextHandle = 1000
+	}
+	h := f.nextHandle
+	f.nextHandle++
+	return h
 }
 
 func (f *fakeVulkanState) getDeviceQueue(_ uintptr, _, _ uint32, outQueueAddr uintptr) {
@@ -750,9 +802,149 @@ func (f *fakeVulkanState) allocateCommandBuffers(_, _, outCBAddr uintptr) int32 
 	if f.failAllocCB != 0 {
 		return f.failAllocCB
 	}
-	*(*uintptr)(addrToUnsafePtr(outCBAddr)) = 0x600
+	*(*uintptr)(addrToUnsafePtr(outCBAddr)) = uintptr(f.nextObjHandle())
 	return vkSuccess
 }
+
+func (f *fakeVulkanState) freeCommandBuffers(_ uintptr, _ uint64, _ uint32, _ uintptr) {
+	f.freeCBCalls++
+	f.events = append(f.events, "freeCommandBuffers")
+}
+
+func (f *fakeVulkanState) createImageView(_, _, outAddr uintptr) int32 {
+	*(*uint64)(addrToUnsafePtr(outAddr)) = f.nextObjHandle()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) destroyImageView(_ uintptr, _ uint64) {
+	f.destroyViewCalls++
+	f.events = append(f.events, "destroyImageView")
+}
+
+func (f *fakeVulkanState) createSampler(_, _, outAddr uintptr) int32 {
+	*(*uint64)(addrToUnsafePtr(outAddr)) = f.nextObjHandle()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) destroySampler(_ uintptr, _ uint64) {
+	f.events = append(f.events, "destroySampler")
+}
+
+func (f *fakeVulkanState) createShaderModule(_, _, outAddr uintptr) int32 {
+	*(*uint64)(addrToUnsafePtr(outAddr)) = f.nextObjHandle()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) destroyShaderModule(_ uintptr, _ uint64) {}
+
+func (f *fakeVulkanState) createDescriptorSetLayout(_, _, outAddr uintptr) int32 {
+	*(*uint64)(addrToUnsafePtr(outAddr)) = f.nextObjHandle()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) destroyDescriptorSetLayout(_ uintptr, _ uint64) {
+	f.events = append(f.events, "destroyDescriptorSetLayout")
+}
+
+func (f *fakeVulkanState) createPipelineLayout(_, _, outAddr uintptr) int32 {
+	*(*uint64)(addrToUnsafePtr(outAddr)) = f.nextObjHandle()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) destroyPipelineLayout(_ uintptr, _ uint64) {
+	f.events = append(f.events, "destroyPipelineLayout")
+}
+
+func (f *fakeVulkanState) createDescriptorPool(_, _, outAddr uintptr) int32 {
+	*(*uint64)(addrToUnsafePtr(outAddr)) = f.nextObjHandle()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) destroyDescriptorPool(_ uintptr, _ uint64) {
+	f.destroyPoolCalls++
+	f.events = append(f.events, "destroyDescriptorPool")
+}
+
+func (f *fakeVulkanState) allocateDescriptorSets(_, _, outAddr uintptr) int32 {
+	f.allocDescSetCalls++
+	if f.failAllocDescSetN > 0 && f.allocDescSetCalls == f.failAllocDescSetN {
+		return f.allocDescSetErr
+	}
+	*(*uint64)(addrToUnsafePtr(outAddr)) = f.nextObjHandle()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) freeDescriptorSets(_ uintptr, _ uint64, _ uint32, _ uintptr) int32 {
+	f.freeDescSetCalls++
+	f.destroyBGCount++
+	f.events = append(f.events, "freeDescriptorSets")
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) updateDescriptorSets(_ uintptr, _ uint32, _ uintptr, _ uint32, _ uintptr) {}
+
+func (f *fakeVulkanState) createRenderPass(_, _, outAddr uintptr) int32 {
+	*(*uint64)(addrToUnsafePtr(outAddr)) = f.nextObjHandle()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) destroyRenderPass(_ uintptr, _ uint64) {
+	f.events = append(f.events, "destroyRenderPass")
+}
+
+func (f *fakeVulkanState) createFramebuffer(_, _, outAddr uintptr) int32 {
+	*(*uint64)(addrToUnsafePtr(outAddr)) = f.nextObjHandle()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) destroyFramebuffer(_ uintptr, _ uint64) {
+	f.destroyFBCalls++
+	f.events = append(f.events, "destroyFramebuffer")
+}
+
+func (f *fakeVulkanState) createGraphicsPipelines(_ uintptr, _ uint64, _ uint32, _, outAddr uintptr) int32 {
+	*(*uint64)(addrToUnsafePtr(outAddr)) = f.nextObjHandle()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) destroyPipeline(_ uintptr, _ uint64) {
+	f.destroyPipeCalls++
+	f.events = append(f.events, "destroyPipeline")
+}
+
+func (f *fakeVulkanState) createFence(_, _, outAddr uintptr) int32 {
+	*(*uint64)(addrToUnsafePtr(outAddr)) = f.nextObjHandle()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) destroyFence(_ uintptr, _ uint64) {
+	f.events = append(f.events, "destroyFence")
+}
+
+func (f *fakeVulkanState) waitForFences(_ uintptr, _ uint32, _ uintptr, _ uint32, _ uint64) int32 {
+	return f.failWaitForFences
+}
+
+func (f *fakeVulkanState) resetFences(_ uintptr, _ uint32, _ uintptr) int32 {
+	return f.failResetFences
+}
+
+func (f *fakeVulkanState) getFenceStatus(_ uintptr, _ uint64) int32 { return vkSuccess }
+
+func (f *fakeVulkanState) cmdCopyBufferToImage(_ uintptr, _, _ uint64, _, _ uint32, _ uintptr) {}
+func (f *fakeVulkanState) cmdCopyImageToBuffer(_ uintptr, _ uint64, _ uint32, _ uint64, _ uint32, _ uintptr) {
+}
+func (f *fakeVulkanState) cmdCopyImage(_ uintptr, _ uint64, _ uint32, _ uint64, _, _ uint32, _ uintptr) {
+}
+func (f *fakeVulkanState) cmdBeginRenderPass(_, _ uintptr, _ uint32)     {}
+func (f *fakeVulkanState) cmdEndRenderPass(_ uintptr)                    {}
+func (f *fakeVulkanState) cmdBindPipeline(_ uintptr, _ uint32, _ uint64) {}
+func (f *fakeVulkanState) cmdBindDescriptorSets(_ uintptr, _ uint32, _ uint64, _, _ uint32, _ uintptr, _ uint32, _ uintptr) {
+}
+func (f *fakeVulkanState) cmdBindVertexBuffers(_ uintptr, _, _ uint32, _, _ uintptr) {}
+func (f *fakeVulkanState) cmdSetViewport(_ uintptr, _, _ uint32, _ uintptr)          {}
+func (f *fakeVulkanState) cmdSetScissor(_ uintptr, _, _ uint32, _ uintptr)           {}
+func (f *fakeVulkanState) cmdDraw(_ uintptr, _, _, _, _ uint32)                      {}
 
 func (f *fakeVulkanState) beginCommandBuffer(_, _ uintptr) int32 {
 	return f.failBeginCB
@@ -793,6 +985,7 @@ func (f *fakeVulkanState) allocateMemory(_, infoAddr, outMemAddr uintptr) int32 
 }
 
 func (f *fakeVulkanState) freeMemory(_ uintptr, _ uint64) {
+	f.freeMemCalls++
 	f.events = append(f.events, "freeMemory")
 }
 
@@ -842,10 +1035,12 @@ func (f *fakeVulkanState) freeAllMapped() {
 }
 
 func (f *fakeVulkanState) flushMappedMemoryRanges(_ uintptr, _ uint32, _ uintptr) int32 {
+	f.flushCalls++
 	return f.failFlush
 }
 
 func (f *fakeVulkanState) invalidateMappedMemoryRanges(_ uintptr, _ uint32, _ uintptr) int32 {
+	f.invalidateCalls++
 	return f.failInvalidate
 }
 
@@ -1071,6 +1266,12 @@ func TestProbeRuntimeWithFakeAPI(t *testing.T) {
 		fake.instanceExts = nil
 		if _, err := probeRuntimeWith(fake, true); !errors.Is(err, errDebugUtilsExtUnavailable) {
 			t.Fatalf("err = %v, want errDebugUtilsExtUnavailable", err)
+		}
+
+		fake = newDefaultFakeVulkan()
+		fake.instanceExts = []string{vkExtDebugUtilsName}
+		if _, err := probeRuntimeWith(fake, true); !errors.Is(err, errValidationFeaturesUnavailable) {
+			t.Fatalf("err = %v, want errValidationFeaturesUnavailable", err)
 		}
 
 		fake = newDefaultFakeVulkan()

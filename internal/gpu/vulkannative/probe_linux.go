@@ -15,8 +15,9 @@ import (
 const maxIncompleteRetries = 8
 
 var (
-	errValidationLayerUnavailable = errors.New("vulkannative: VK_LAYER_KHRONOS_validation is not installed")
-	errDebugUtilsExtUnavailable   = errors.New("vulkannative: VK_EXT_debug_utils is not available")
+	errValidationLayerUnavailable    = errors.New("vulkannative: VK_LAYER_KHRONOS_validation is not installed")
+	errDebugUtilsExtUnavailable      = errors.New("vulkannative: VK_EXT_debug_utils is not available")
+	errValidationFeaturesUnavailable = errors.New("vulkannative: VK_EXT_validation_features is not available")
 )
 
 type formatProbeResult struct {
@@ -32,35 +33,46 @@ type formatProbeResult struct {
 }
 
 type probeSnapshot struct {
-	instanceVersion          uint32
-	deviceName               string
-	vendorID                 uint32
-	deviceID                 uint32
-	deviceType               uint32
-	maxImageDimension2D      uint32
-	apiVersion               uint32
-	driverID                 uint32
-	driverName               string
-	driverInfo               string
-	deviceUUID               [vkUUIDSize]byte
-	graphicsQueueFamily      uint32
-	timelineSemaphore        bool
-	samplerYcbcrConversion   bool
-	memoryTypeCount          uint32
-	memoryHeapCount          uint32
-	maxMemoryAllocationCount uint32
-	maxMemoryAllocationSize  uint64
-	nonCoherentAtomSize      uint64
-	memProps                 memProperties
-	adapterInfo              webgpu.AdapterInfo
-	hasExternalMemoryFd      bool
-	hasExternalMemoryDmaBuf  bool
-	hasDrmFormatModifier     bool
-	hasExternalSemaphoreFd   bool
-	hasQueueFamilyForeign    bool
-	channelBFormats          []formatProbeResult
-	validationErrors         int
-	validationWarnings       int
+	instanceVersion                    uint32
+	deviceName                         string
+	vendorID                           uint32
+	deviceID                           uint32
+	deviceType                         uint32
+	maxImageDimension2D                uint32
+	apiVersion                         uint32
+	driverID                           uint32
+	driverName                         string
+	driverInfo                         string
+	deviceUUID                         [vkUUIDSize]byte
+	graphicsQueueFamily                uint32
+	timelineSemaphore                  bool
+	samplerYcbcrConversion             bool
+	memoryTypeCount                    uint32
+	memoryHeapCount                    uint32
+	maxMemoryAllocationCount           uint32
+	maxMemoryAllocationSize            uint64
+	nonCoherentAtomSize                uint64
+	maxFramebufferWidth                uint32
+	maxFramebufferHeight               uint32
+	optimalBufferCopyOffsetAlignment   uint64
+	optimalBufferCopyRowPitchAlignment uint64
+	minUniformBufferOffsetAlignment    uint64
+	minStorageBufferOffsetAlignment    uint64
+	maxUniformBufferRange              uint32
+	maxStorageBufferRange              uint32
+	maxVertexInputBindingStride        uint32
+	maxVertexInputAttributeOffset      uint32
+	maxVertexInputAttributes           uint32
+	memProps                           memProperties
+	adapterInfo                        webgpu.AdapterInfo
+	hasExternalMemoryFd                bool
+	hasExternalMemoryDmaBuf            bool
+	hasDrmFormatModifier               bool
+	hasExternalSemaphoreFd             bool
+	hasQueueFamilyForeign              bool
+	channelBFormats                    []formatProbeResult
+	validationErrors                   int
+	validationWarnings                 int
 }
 
 func (s *probeSnapshot) channelBFeatures() *ChannelBFeatures {
@@ -157,6 +169,9 @@ func probeRuntimeCore(api vkProbeAPI, s *vkABIScratch, enableValidation, injectB
 	if err != nil {
 		return nil, err
 	}
+	if collector != nil {
+		collector.setSyncValEnabled(true)
+	}
 
 	selected, err := selectCompatibleDevice(instAPI, instance, s)
 	if err != nil {
@@ -231,7 +246,48 @@ func ensureValidationSupport(api vkProbeAPI, s *vkABIScratch) error {
 	if err := ensureValidationLayer(api, s); err != nil {
 		return err
 	}
-	return ensureInstanceExtension(api, s, vkExtDebugUtilsName)
+	hasDebugUtils, hasValFeatures, err := queryValidationInstanceExtensions(api, s)
+	if err != nil {
+		return err
+	}
+	if !hasDebugUtils {
+		return fmt.Errorf("%w: %s", errDebugUtilsExtUnavailable, vkExtDebugUtilsName)
+	}
+	if !hasValFeatures {
+		return fmt.Errorf("%w: %s", errValidationFeaturesUnavailable, vkExtValidationFeaturesName)
+	}
+	return nil
+}
+
+func queryValidationInstanceExtensions(api vkProbeAPI, s *vkABIScratch) (hasDebugUtils, hasValFeatures bool, err error) {
+	scan := func(layerAddr uintptr) error {
+		exts, err := enumerateWithRetry[vkExtensionProperties](s, "vkEnumerateInstanceExtensionProperties", func(countAddr, itemsAddr uintptr) int32 {
+			return api.enumerateInstanceExtensionProperties(layerAddr, countAddr, itemsAddr)
+		})
+		if err != nil {
+			return err
+		}
+		for i := range exts {
+			switch vkCString(exts[i].extensionName[:]) {
+			case vkExtDebugUtilsName:
+				hasDebugUtils = true
+			case vkExtValidationFeaturesName:
+				hasValFeatures = true
+			}
+		}
+		return nil
+	}
+	if err := scan(0); err != nil {
+		return false, false, err
+	}
+	layerAddr, err := s.writeCString(vkValidationLayerName)
+	if err != nil {
+		return false, false, err
+	}
+	if err := scan(layerAddr); err != nil {
+		return false, false, err
+	}
+	return hasDebugUtils, hasValFeatures, nil
 }
 
 func ensureValidationLayer(api vkProbeAPI, s *vkABIScratch) error {
@@ -245,21 +301,6 @@ func ensureValidationLayer(api vkProbeAPI, s *vkABIScratch) error {
 		}
 	}
 	return errValidationLayerUnavailable
-}
-
-func ensureInstanceExtension(api vkProbeAPI, s *vkABIScratch, extName string) error {
-	exts, err := enumerateWithRetry[vkExtensionProperties](s, "vkEnumerateInstanceExtensionProperties", func(countAddr, itemsAddr uintptr) int32 {
-		return api.enumerateInstanceExtensionProperties(0, countAddr, itemsAddr)
-	})
-	if err != nil {
-		return err
-	}
-	for i := range exts {
-		if vkCString(exts[i].extensionName[:]) == extName {
-			return nil
-		}
-	}
-	return fmt.Errorf("%w: %s", errDebugUtilsExtUnavailable, extName)
 }
 
 func createVulkanInstance(api vkProbeAPI, s *vkABIScratch, appName string, enableValidation bool, collectorToken uintptr) (uintptr, vkInstanceAPI, uint64, error) {
@@ -335,15 +376,26 @@ func attachValidationCreateInfo(info *vkInstanceCreateInfo, s *vkABIScratch, col
 	}
 	layerPtrs[0] = layerStr
 
-	extStr, err := s.writeCString(vkExtDebugUtilsName)
+	debugExtStr, err := s.writeCString(vkExtDebugUtilsName)
 	if err != nil {
 		return 0, err
 	}
-	extPtrs, extPtrsAddr, err := allocSlice[uintptr](s, 1)
+	valFeatExtStr, err := s.writeCString(vkExtValidationFeaturesName)
 	if err != nil {
 		return 0, err
 	}
-	extPtrs[0] = extStr
+	extPtrs, extPtrsAddr, err := allocSlice[uintptr](s, 2)
+	if err != nil {
+		return 0, err
+	}
+	extPtrs[0] = debugExtStr
+	extPtrs[1] = valFeatExtStr
+
+	enabledFeats, enabledFeatsAddr, err := allocSlice[uint32](s, 1)
+	if err != nil {
+		return 0, err
+	}
+	enabledFeats[0] = vkValidationFeatureEnableSynchronizationValidationEXT
 
 	dbgInfo, dbgInfoAddr, err := allocStruct[vkDebugUtilsMessengerCreateInfoEXT](s)
 	if err != nil {
@@ -351,16 +403,29 @@ func attachValidationCreateInfo(info *vkInstanceCreateInfo, s *vkABIScratch, col
 	}
 	*dbgInfo = vkDebugUtilsMessengerCreateInfoEXT{
 		sType:           vkStructureTypeDebugUtilsMessengerCreateInfoEXT,
+		pNext:           0,
 		messageSeverity: vkDebugUtilsMessageSeverityWarningBitEXT | vkDebugUtilsMessageSeverityErrorBitEXT,
 		messageType:     vkDebugUtilsMessageTypeValidationBitEXT | vkDebugUtilsMessageTypePerformanceBitEXT,
 		pfnUserCallback: ensureDebugCallback(),
 		pUserData:       collectorToken,
 	}
 
-	info.pNext = dbgInfoAddr
+	valFeats, valFeatsAddr, err := allocStruct[vkValidationFeaturesEXT](s)
+	if err != nil {
+		return 0, err
+	}
+	*valFeats = vkValidationFeaturesEXT{
+		sType:                         vkStructureTypeValidationFeaturesEXT,
+		pNext:                         dbgInfoAddr,
+		enabledValidationFeatureCount: 1,
+		pEnabledValidationFeatures:    enabledFeatsAddr,
+	}
+
+	// Chain order: VkInstanceCreateInfo -> VkValidationFeaturesEXT -> VkDebugUtilsMessengerCreateInfoEXT -> 0.
+	info.pNext = valFeatsAddr
 	info.enabledLayerCount = 1
 	info.ppEnabledLayerNames = layerPtrsAddr
-	info.enabledExtensionCount = 1
+	info.enabledExtensionCount = 2
 	info.ppEnabledExtensionNames = extPtrsAddr
 	return dbgInfoAddr, nil
 }
@@ -569,32 +634,43 @@ func inspectPhysicalDevice(instAPI vkInstanceAPI, phys uintptr, s *vkABIScratch)
 	}
 
 	snap := probeSnapshot{
-		deviceName:               devName,
-		vendorID:                 props2.properties.vendorID,
-		deviceID:                 props2.properties.deviceID,
-		deviceType:               props2.properties.deviceType,
-		maxImageDimension2D:      props2.properties.limits.maxImageDimension2D,
-		apiVersion:               props2.properties.apiVersion,
-		driverID:                 drvProps.driverID,
-		driverName:               drvName,
-		driverInfo:               drvInfo,
-		deviceUUID:               idProps.deviceUUID,
-		graphicsQueueFamily:      gfxFamily,
-		timelineSemaphore:        true,
-		samplerYcbcrConversion:   ycbcrFeats.samplerYcbcrConversion == vkTrue,
-		memoryTypeCount:          rawMemProps.memoryTypeCount,
-		memoryHeapCount:          rawMemProps.memoryHeapCount,
-		maxMemoryAllocationCount: props2.properties.limits.maxMemoryAllocationCount,
-		maxMemoryAllocationSize:  maint3.maxMemoryAllocationSize,
-		nonCoherentAtomSize:      props2.properties.limits.nonCoherentAtomSize,
-		memProps:                 copyMemProps(rawMemProps),
-		adapterInfo:              info,
-		hasExternalMemoryFd:      slices.Contains(extNames, vkKhrExternalMemoryFdName),
-		hasExternalMemoryDmaBuf:  slices.Contains(extNames, vkExtExternalMemoryDmaBufName),
-		hasDrmFormatModifier:     hasDRMMod,
-		hasExternalSemaphoreFd:   slices.Contains(extNames, vkKhrExternalSemaphoreFdName),
-		hasQueueFamilyForeign:    slices.Contains(extNames, vkExtQueueFamilyForeignName),
-		channelBFormats:          formats,
+		deviceName:                         devName,
+		vendorID:                           props2.properties.vendorID,
+		deviceID:                           props2.properties.deviceID,
+		deviceType:                         props2.properties.deviceType,
+		maxImageDimension2D:                props2.properties.limits.maxImageDimension2D,
+		apiVersion:                         props2.properties.apiVersion,
+		driverID:                           drvProps.driverID,
+		driverName:                         drvName,
+		driverInfo:                         drvInfo,
+		deviceUUID:                         idProps.deviceUUID,
+		graphicsQueueFamily:                gfxFamily,
+		timelineSemaphore:                  true,
+		samplerYcbcrConversion:             ycbcrFeats.samplerYcbcrConversion == vkTrue,
+		memoryTypeCount:                    rawMemProps.memoryTypeCount,
+		memoryHeapCount:                    rawMemProps.memoryHeapCount,
+		maxMemoryAllocationCount:           props2.properties.limits.maxMemoryAllocationCount,
+		maxMemoryAllocationSize:            maint3.maxMemoryAllocationSize,
+		nonCoherentAtomSize:                props2.properties.limits.nonCoherentAtomSize,
+		maxFramebufferWidth:                props2.properties.limits.maxFramebufferWidth,
+		maxFramebufferHeight:               props2.properties.limits.maxFramebufferHeight,
+		optimalBufferCopyOffsetAlignment:   props2.properties.limits.optimalBufferCopyOffsetAlignment,
+		optimalBufferCopyRowPitchAlignment: props2.properties.limits.optimalBufferCopyRowPitchAlignment,
+		minUniformBufferOffsetAlignment:    props2.properties.limits.minUniformBufferOffsetAlignment,
+		minStorageBufferOffsetAlignment:    props2.properties.limits.minStorageBufferOffsetAlignment,
+		maxUniformBufferRange:              props2.properties.limits.maxUniformBufferRange,
+		maxStorageBufferRange:              props2.properties.limits.maxStorageBufferRange,
+		maxVertexInputBindingStride:        props2.properties.limits.maxVertexInputBindingStride,
+		maxVertexInputAttributeOffset:      props2.properties.limits.maxVertexInputAttributeOffset,
+		maxVertexInputAttributes:           props2.properties.limits.maxVertexInputAttributes,
+		memProps:                           copyMemProps(rawMemProps),
+		adapterInfo:                        info,
+		hasExternalMemoryFd:                slices.Contains(extNames, vkKhrExternalMemoryFdName),
+		hasExternalMemoryDmaBuf:            slices.Contains(extNames, vkExtExternalMemoryDmaBufName),
+		hasDrmFormatModifier:               hasDRMMod,
+		hasExternalSemaphoreFd:             slices.Contains(extNames, vkKhrExternalSemaphoreFdName),
+		hasQueueFamilyForeign:              slices.Contains(extNames, vkExtQueueFamilyForeignName),
+		channelBFormats:                    formats,
 	}
 	return selectedDevice{phys: phys, snap: snap}, vulkanAdapterCandidate{info: info, compatible: true}, nil
 }

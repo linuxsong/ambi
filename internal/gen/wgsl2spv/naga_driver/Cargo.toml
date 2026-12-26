@@ -1,0 +1,8 @@
+[package]
+name = "wgsl2spv_naga_driver"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+naga = { version = "=29.0.3", features = ["wgsl-in", "spv-out"] }
+spirv = "0.4"

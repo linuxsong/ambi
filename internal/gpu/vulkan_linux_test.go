@@ -16,32 +16,32 @@ import (
 	"github.com/linuxsong/ambi/internal/text"
 )
 
-func newVulkanTestContext(t testing.TB) *Context {
-	t.Helper()
+func newVulkanTestContext(tb testing.TB) *Context {
+	tb.Helper()
 	dev, err := vulkannative.Open()
 	if errors.Is(err, webgpu.ErrNoAdapter) || errors.Is(err, vulkannative.ErrUnsupported) {
 		if os.Getenv("AMBI_REQUIRE_VULKAN") == "1" {
-			t.Fatalf("AMBI_REQUIRE_VULKAN=1, but vulkannative.Open failed: %v", err)
+			tb.Fatalf("AMBI_REQUIRE_VULKAN=1, but vulkannative.Open failed: %v", err)
 		}
-		t.Skipf("Vulkan unavailable: %v", err)
+		tb.Skipf("Vulkan unavailable: %v", err)
 	}
 	if err != nil {
-		t.Fatalf("vulkannative.Open failed: %v", err)
+		tb.Fatalf("vulkannative.Open failed: %v", err)
 	}
 	c, err := newContext(dev, nil, NewAbandonedQuota())
 	if err != nil {
 		dev.Close()
-		t.Fatalf("newContext(vulkan) failed: %v", err)
+		tb.Fatalf("newContext(vulkan) failed: %v", err)
 	}
-	t.Cleanup(func() {
+	tb.Cleanup(func() {
 		if err := c.DeviceError(); err != nil {
-			t.Errorf("vulkan device error: %v", err)
+			tb.Errorf("vulkan device error: %v", err)
 		}
 		c.Close()
 		if os.Getenv("AMBI_VK_VALIDATION") == "1" {
 			enabled, syncValEnabled, errs, warns, detail := dev.ValidationSummary()
 			if !enabled || !syncValEnabled || errs != 0 || warns != 0 {
-				t.Errorf("vulkan validation failed: enabled=%v syncVal=%v errs=%d warns=%d detail=%s",
+				tb.Errorf("vulkan validation failed: enabled=%v syncVal=%v errs=%d warns=%d detail=%s",
 					enabled, syncValEnabled, errs, warns, detail)
 			}
 		}
@@ -49,34 +49,34 @@ func newVulkanTestContext(t testing.TB) *Context {
 	return c
 }
 
-func openVulkanTestContext(t testing.TB) (*Context, *vulkannative.Device) {
-	t.Helper()
+func openVulkanTestContext(tb testing.TB) *Context {
+	tb.Helper()
 	dev, err := vulkannative.Open()
 	if errors.Is(err, webgpu.ErrNoAdapter) || errors.Is(err, vulkannative.ErrUnsupported) {
 		if os.Getenv("AMBI_REQUIRE_VULKAN") == "1" {
-			t.Fatalf("AMBI_REQUIRE_VULKAN=1, but vulkannative.Open failed: %v", err)
+			tb.Fatalf("AMBI_REQUIRE_VULKAN=1, but vulkannative.Open failed: %v", err)
 		}
-		t.Skipf("Vulkan unavailable: %v", err)
+		tb.Skipf("Vulkan unavailable: %v", err)
 	}
 	if err != nil {
-		t.Fatalf("vulkannative.Open failed: %v", err)
+		tb.Fatalf("vulkannative.Open failed: %v", err)
 	}
 	c, err := newContext(dev, nil, NewAbandonedQuota())
 	if err != nil {
 		dev.Close()
-		t.Fatalf("newContext(vulkan) failed: %v", err)
+		tb.Fatalf("newContext(vulkan) failed: %v", err)
 	}
-	t.Cleanup(func() {
+	tb.Cleanup(func() {
 		c.Close()
 		if os.Getenv("AMBI_VK_VALIDATION") == "1" {
 			enabled, syncValEnabled, errs, warns, detail := dev.ValidationSummary()
 			if !enabled || !syncValEnabled || errs != 0 || warns != 0 {
-				t.Errorf("vulkan validation failed: enabled=%v syncVal=%v errs=%d warns=%d detail=%s",
+				tb.Errorf("vulkan validation failed: enabled=%v syncVal=%v errs=%d warns=%d detail=%s",
 					enabled, syncValEnabled, errs, warns, detail)
 			}
 		}
 	})
-	return c, dev
+	return c
 }
 
 type vkSynthRaster struct {
@@ -561,7 +561,7 @@ func TestVulkanSceneContentErrorRecovery(t *testing.T) {
 
 func TestVulkanRejectsInferredLayoutAndChecksMinSize(t *testing.T) {
 	t.Run("inferred_layout_rejected", func(t *testing.T) {
-		c, _ := openVulkanTestContext(t)
+		c := openVulkanTestContext(t)
 		sm := c.draw.CreateShaderModule(webgpu.ShaderModuleDescriptor{Label: "explicit_only", Code: shaderSource})
 		defer c.draw.ReleaseShaderModule(sm)
 		pipe := c.draw.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
@@ -582,7 +582,7 @@ func TestVulkanRejectsInferredLayoutAndChecksMinSize(t *testing.T) {
 	})
 
 	t.Run("atlas_copy_min_size_check", func(t *testing.T) {
-		c, _ := openVulkanTestContext(t)
+		c := openVulkanTestContext(t)
 		sm := c.draw.CreateShaderModule(webgpu.ShaderModuleDescriptor{Label: "atlas_min_size", Code: shaderSource})
 		defer c.draw.ReleaseShaderModule(sm)
 		bgl0 := c.draw.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{

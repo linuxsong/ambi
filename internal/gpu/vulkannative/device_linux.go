@@ -480,7 +480,7 @@ func (d *Device) pollFenceUntilDoneLocked() int32 {
 	}
 	deadline := nowFn().Add(fencePollBudget)
 	step := fencePollStepInitial
-	lastRes := vkNotReady
+	var lastRes int32
 	for {
 		res := d.pollFenceStatusLocked()
 		lastRes = res
@@ -549,7 +549,9 @@ func (d *Device) drainInFlightLocked(advanceLayouts bool) {
 	d.k1Slot.retiredQuarantine = nil
 	for i, r := range retired {
 		retired[i] = nil
-		d.releaseRefLocked(r)
+		// refs already reached 0 on enqueue (guarding against duplicate
+		// queueing), so destroy directly instead of calling releaseRefLocked.
+		r.destroyLocked(d)
 	}
 	d.k1Slot.retiredQuarantine = retired[:0]
 }
@@ -614,6 +616,8 @@ func (d *Device) Close() {
 	if d.k1Slot.inFlightFencePending {
 		if !d.DeviceLost() {
 			d.drainPendingFenceLocked()
+		} else {
+			d.drainInFlightLocked(false)
 		}
 	} else if !d.DeviceLost() && d.devFn != nil && d.device != 0 {
 		res := d.devFn.deviceWaitIdle(d.device)
@@ -642,7 +646,7 @@ func (d *Device) finishCloseLocked() {
 	// d.handles before the resource release pass runs.
 	for _, v := range d.handles {
 		if enc, ok := v.(*encoderRes); ok {
-			enc.closeActivePassLocked(d)
+			enc.closeActivePassLocked(d, false)
 		}
 	}
 	for id, v := range d.handles {

@@ -338,65 +338,70 @@ type fakeDebugMsg struct {
 type fakeVulkanState struct {
 	events []string
 
-	instanceVersion     uint32
-	layers              []string
-	layerCalls          int
-	layerIncomplete     int
-	instanceExts        []string
-	instExtCalls        int
-	instExtIncomp       int
-	failInstExtEnum     int32
-	maxAllocSize        uint64
-	memTypeFlags        uint32
-	heapSize            uint64
-	nonCoherentAtom     uint64
-	nextMem             uint64
-	nextBuf             uint64
-	nextImg             uint64
-	nextHandle          uint64
-	failAllocMem        int32
-	failMapMem          int32
-	failCreateBuffer    int32
-	failBindBuffer      int32
-	failCreateImage     int32
-	failBindImage       int32
-	failFlush           int32
-	failInvalidate      int32
-	failQueueSubmit     int32
-	failWaitForFences   int32
-	failResetFences     int32
-	failAllocDescSetN   int
-	allocDescSetCalls   int
-	allocDescSetErr     int32
-	freeDescSetCalls    int
-	freeCBCalls         int
-	destroyPipeCalls    int
-	destroyBGCount      int
-	destroyViewCalls    int
-	destroyFBCalls      int
-	destroyPoolCalls    int
-	destroyDeviceCalls  int
-	destroyInstCalls    int
-	freeMemCalls        int
-	flushCalls          int
-	invalidateCalls     int
-	dedicatedReq        bool
-	driverIDZero        bool
-	bufReqSize          uint64
-	lastAllocHasDed     bool
-	lastDedBuffer       uint64
-	lastDedImage        uint64
-	observedDbgPNext    uintptr
-	observedValFeatCnt  uint32
-	observedExtCount    uint32
-	props2Calls         map[uintptr]int
-	feats2Calls         map[uintptr]int
-	mappedAddrs         map[uint64]uintptr
-	waitIdleCalls       int
-	recordWaitIdleEvent bool
-	createDevCalls      int
-	failCreateDevN      int
-	createDevErr        int32
+	instanceVersion       uint32
+	layers                []string
+	layerCalls            int
+	layerIncomplete       int
+	instanceExts          []string
+	instExtCalls          int
+	instExtIncomp         int
+	failInstExtEnum       int32
+	maxAllocSize          uint64
+	memTypeFlags          uint32
+	heapSize              uint64
+	nonCoherentAtom       uint64
+	nextMem               uint64
+	nextBuf               uint64
+	nextImg               uint64
+	nextHandle            uint64
+	failAllocMem          int32
+	failMapMem            int32
+	failCreateBuffer      int32
+	failBindBuffer        int32
+	failCreateImage       int32
+	failBindImage         int32
+	failFlush             int32
+	failInvalidate        int32
+	failQueueSubmit       int32
+	failWaitForFences     int32
+	failResetFences       int32
+	failAllocDescSetN     int
+	allocDescSetCalls     int
+	allocDescSetErr       int32
+	freeDescSetCalls      int
+	freeCBCalls           int
+	destroyPipeCalls      int
+	destroyBGCount        int
+	destroyViewCalls      int
+	destroyFBCalls        int
+	destroyPoolCalls      int
+	destroyBufferCalls    int
+	destroyImageCalls     int
+	resetFencesCalls      int
+	cmdEndRenderPassCalls int
+	boundDescSets         []uint32
+	destroyDeviceCalls    int
+	destroyInstCalls      int
+	freeMemCalls          int
+	flushCalls            int
+	invalidateCalls       int
+	dedicatedReq          bool
+	driverIDZero          bool
+	bufReqSize            uint64
+	lastAllocHasDed       bool
+	lastDedBuffer         uint64
+	lastDedImage          uint64
+	observedDbgPNext      uintptr
+	observedValFeatCnt    uint32
+	observedExtCount      uint32
+	props2Calls           map[uintptr]int
+	feats2Calls           map[uintptr]int
+	mappedAddrs           map[uint64]uintptr
+	waitIdleCalls         int
+	recordWaitIdleEvent   bool
+	createDevCalls        int
+	failCreateDevN        int
+	createDevErr          int32
 
 	failCreateInstance       int32
 	failLoadInstance         error
@@ -926,6 +931,7 @@ func (f *fakeVulkanState) waitForFences(_ uintptr, _ uint32, _ uintptr, _ uint32
 }
 
 func (f *fakeVulkanState) resetFences(_ uintptr, _ uint32, _ uintptr) int32 {
+	f.resetFencesCalls++
 	return f.failResetFences
 }
 
@@ -936,10 +942,13 @@ func (f *fakeVulkanState) cmdCopyImageToBuffer(_ uintptr, _ uint64, _ uint32, _ 
 }
 func (f *fakeVulkanState) cmdCopyImage(_ uintptr, _ uint64, _ uint32, _ uint64, _, _ uint32, _ uintptr) {
 }
-func (f *fakeVulkanState) cmdBeginRenderPass(_, _ uintptr, _ uint32)     {}
-func (f *fakeVulkanState) cmdEndRenderPass(_ uintptr)                    {}
+func (f *fakeVulkanState) cmdBeginRenderPass(_, _ uintptr, _ uint32) {}
+func (f *fakeVulkanState) cmdEndRenderPass(_ uintptr) {
+	f.cmdEndRenderPassCalls++
+}
 func (f *fakeVulkanState) cmdBindPipeline(_ uintptr, _ uint32, _ uint64) {}
-func (f *fakeVulkanState) cmdBindDescriptorSets(_ uintptr, _ uint32, _ uint64, _, _ uint32, _ uintptr, _ uint32, _ uintptr) {
+func (f *fakeVulkanState) cmdBindDescriptorSets(_ uintptr, _ uint32, _ uint64, firstSet, _ uint32, _ uintptr, _ uint32, _ uintptr) {
+	f.boundDescSets = append(f.boundDescSets, firstSet)
 }
 func (f *fakeVulkanState) cmdBindVertexBuffers(_ uintptr, _, _ uint32, _, _ uintptr) {}
 func (f *fakeVulkanState) cmdSetViewport(_ uintptr, _, _ uint32, _ uintptr)          {}
@@ -1059,6 +1068,7 @@ func (f *fakeVulkanState) createBuffer(_, _, outBufAddr uintptr) int32 {
 }
 
 func (f *fakeVulkanState) destroyBuffer(_ uintptr, _ uint64) {
+	f.destroyBufferCalls++
 	f.events = append(f.events, "destroyBuffer")
 }
 
@@ -1094,6 +1104,7 @@ func (f *fakeVulkanState) createImage(_, _, outImgAddr uintptr) int32 {
 }
 
 func (f *fakeVulkanState) destroyImage(_ uintptr, _ uint64) {
+	f.destroyImageCalls++
 	f.events = append(f.events, "destroyImage")
 }
 

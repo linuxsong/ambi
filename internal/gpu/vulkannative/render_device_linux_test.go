@@ -9,6 +9,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -144,11 +145,12 @@ func float32SliceBytes(fs []float32) []byte {
 	return out
 }
 
-func readbackTexPixel0(t *testing.T, dev *Device, tex webgpu.Texture, w, h uint32) []byte {
+func readbackTexPixel0(t *testing.T, dev *Device, tex webgpu.Texture, w uint32) []byte {
 	t.Helper()
+	const readH = 4
 	rb := dev.CreateBuffer(webgpu.BufferDescriptor{
 		Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
-		Size:  uint64(h) * 256,
+		Size:  uint64(readH) * 256,
 	})
 	if rb == 0 {
 		t.Fatalf("create readback buffer: %v", dev.Fault())
@@ -157,8 +159,8 @@ func readbackTexPixel0(t *testing.T, dev *Device, tex webgpu.Texture, w, h uint3
 	enc := dev.CreateCommandEncoder()
 	dev.CopyTextureToBuffer(enc,
 		webgpu.TextureCopy{Texture: tex},
-		webgpu.BufferCopy{Buffer: rb, Layout: webgpu.TextureDataLayout{BytesPerRow: 256, RowsPerImage: h}},
-		webgpu.Extent3D{Width: w, Height: h, DepthOrArrayLayers: 1},
+		webgpu.BufferCopy{Buffer: rb, Layout: webgpu.TextureDataLayout{BytesPerRow: 256, RowsPerImage: readH}},
+		webgpu.Extent3D{Width: w, Height: readH, DepthOrArrayLayers: 1},
 	)
 	cb := dev.Finish(enc)
 	dev.ReleaseCommandEncoder(enc)
@@ -167,7 +169,7 @@ func readbackTexPixel0(t *testing.T, dev *Device, tex webgpu.Texture, w, h uint3
 
 	var out []byte
 	var mapErr error
-	dev.MapRead(rb, 0, uint64(h)*256, func(data []byte, err error) {
+	dev.MapRead(rb, 0, uint64(readH)*256, func(data []byte, err error) {
 		mapErr = err
 		out = append([]byte(nil), data...)
 	})
@@ -244,7 +246,7 @@ func TestReadOnlyStorageNoVBWriteMaskZeroAndReleaseBeforeDraw(t *testing.T) {
 	dev.Submit(cb)
 	dev.ReleaseCommandBuffer(cb)
 
-	px := readbackTexPixel0(t, dev, rt, 4, 4)
+	px := readbackTexPixel0(t, dev, rt, 4)
 	if px[0] < 45 || px[0] > 56 || px[1] < 199 || px[1] > 210 || px[2] < 97 || px[2] > 107 || px[3] != 255 {
 		t.Fatalf("ReadOnlyStorage pixel = %v, want ~(51,204,102,255)", px[:4])
 	}
@@ -276,7 +278,7 @@ func TestReadOnlyStorageNoVBWriteMaskZeroAndReleaseBeforeDraw(t *testing.T) {
 	dev.Submit(cb2)
 	dev.ReleaseCommandBuffer(cb2)
 
-	px2 := readbackTexPixel0(t, dev, rt, 4, 4)
+	px2 := readbackTexPixel0(t, dev, rt, 4)
 	if px2[0] != 0 || px2[1] != 0 || px2[2] != 255 || px2[3] != 255 {
 		t.Fatalf("WriteMask=0 pixel = %v, want (0,0,255,255)", px2[:4])
 	}
@@ -371,11 +373,11 @@ func TestSyncValBarriersInterleavedEncodersAndBufferCopyToVertex(t *testing.T) {
 	dev.Submit(cb1)
 	dev.ReleaseCommandBuffer(cb1)
 
-	gotTex := readbackTexPixel0(t, dev, tex, 8, 4)
+	gotTex := readbackTexPixel0(t, dev, tex, 8)
 	if !bytes.Equal(gotTex[4*4:4*4+4], []byte{0, 255, 0, 255}) {
 		t.Fatalf("same-texture copied pixel (4,0) = %v, want green", gotTex[16:20])
 	}
-	gotA := readbackTexPixel0(t, dev, rtA, 8, 4)
+	gotA := readbackTexPixel0(t, dev, rtA, 8)
 	if !bytes.Equal(gotA[0:4], []byte{0, 255, 0, 255}) {
 		t.Fatalf("rtA pixel (0,0) after RenderPass->Copy WAW = %v, want green", gotA[0:4])
 	}
@@ -494,7 +496,7 @@ func TestSyncValBarriersInterleavedEncodersAndBufferCopyToVertex(t *testing.T) {
 	dev.Submit(cb3)
 	dev.ReleaseCommandBuffer(cb3)
 
-	gotDraw := readbackTexPixel0(t, dev, rtA, 8, 4)
+	gotDraw := readbackTexPixel0(t, dev, rtA, 8)
 	if !bytes.Equal(gotDraw[0:4], []byte{255, 0, 0, 255}) {
 		t.Fatalf("pixel after CopyTextureToBuffer->Vertex Draw = %v, want red", gotDraw[0:4])
 	}
@@ -758,7 +760,7 @@ func TestLavapipeSyncValMissingBarrierNegativeSelfTest(t *testing.T) {
 	dev.Close()
 
 	enabled, syncValEnabled, errs, _, detail := dev.ValidationSummary()
-	if !enabled || !syncValEnabled || errs <= 0 || !strings.Contains(detail, "SYNC-HAZARD") {
+	if !enabled || !syncValEnabled || errs <= 0 || !strings.Contains(detail, "SYNC-HAZARD-WRITE-AFTER-WRITE") {
 		t.Fatalf("expected SyncVal WAW hazard error, got enabled=%v syncVal=%v errs=%d detail=%s",
 			enabled, syncValEnabled, errs, detail)
 	}
@@ -836,9 +838,9 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 		fake.failResetFences = vkErrorOutOfDeviceMemory
 		dev.k1Slot.pollStatusHook = func(uint64) int32 { return vkErrorDeviceLost }
 		dev.Submit(0)
-		if !dev.DeviceLost() || dev.k1Slot.inFlightFencePending || texRes.execLayout != vkImageLayoutUndefined {
-			t.Fatalf("unexpected state after poll DEVICE_LOST: lost=%v pending=%v layout=%d",
-				dev.DeviceLost(), dev.k1Slot.inFlightFencePending, texRes.execLayout)
+		if !dev.DeviceLost() || dev.k1Slot.inFlightFencePending || texRes.execLayout != vkImageLayoutUndefined || fake.resetFencesCalls != 0 {
+			t.Fatalf("unexpected state after poll DEVICE_LOST: lost=%v pending=%v layout=%d resetFencesCalls=%d",
+				dev.DeviceLost(), dev.k1Slot.inFlightFencePending, texRes.execLayout, fake.resetFencesCalls)
 		}
 		dev.ReleaseTexture(tex)
 	})
@@ -875,14 +877,19 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 		// retiredQuarantine, and quarantine orphan encoder CB solely in
 		// quarantineCBs. Also verify a zero-ref cmdBufRes enters only
 		// retiredQuarantine and never quarantineCBs.
+		texRes := dev.handles[uint64(tex)].(*imageRes)
 		beforeFree := fake.freeCBCalls
 		beforeFreeMem := fake.freeMemCalls
+		beforeDestroyImg := fake.destroyImageCalls
+		beforeDestroyBuf := fake.destroyBufferCalls
 		dev.ReleaseCommandBuffer(cb)
 		dev.ReleaseTexture(tex)
 		dev.ReleaseCommandEncoder(orphanEnc)
-		if fake.freeCBCalls != beforeFree || fake.freeMemCalls != beforeFreeMem {
-			t.Fatalf("destroyed native resources while fence indeterminate: freeCB %d->%d freeMem %d->%d",
-				beforeFree, fake.freeCBCalls, beforeFreeMem, fake.freeMemCalls)
+		if fake.freeCBCalls != beforeFree || fake.freeMemCalls != beforeFreeMem ||
+			fake.destroyImageCalls != beforeDestroyImg || fake.destroyBufferCalls != beforeDestroyBuf {
+			t.Fatalf("destroyed native resources while fence indeterminate: freeCB %d->%d freeMem %d->%d destroyImg %d->%d destroyBuf %d->%d",
+				beforeFree, fake.freeCBCalls, beforeFreeMem, fake.freeMemCalls,
+				beforeDestroyImg, fake.destroyImageCalls, beforeDestroyBuf, fake.destroyBufferCalls)
 		}
 		if len(dev.k1Slot.inFlightCmds) != 1 || len(dev.k1Slot.quarantineCBs) != 1 || len(dev.k1Slot.retiredQuarantine) != 1 {
 			t.Fatalf("unexpected quarantine counts: inFlight=%d orphanCBs=%d retired=%d",
@@ -906,8 +913,62 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 			t.Fatalf("WaitIdle did not drain k1Slot: pending=%v cmds=%d cbs=%d ret=%d",
 				dev.k1Slot.inFlightFencePending, len(dev.k1Slot.inFlightCmds), len(dev.k1Slot.quarantineCBs), len(dev.k1Slot.retiredQuarantine))
 		}
-		if dev.Fault() != stickyFault || dev.healthState.Load() != uint32(deviceFaulted) {
+		if fake.destroyImageCalls != beforeDestroyImg+1 || fake.destroyBufferCalls != beforeDestroyBuf+1 || fake.freeCBCalls != beforeFree+3 {
+			t.Fatalf("WaitIdle did not destroy quarantined resources: destroyImg=%d(+%d) destroyBuf=%d(+%d) freeCB=%d(+%d)",
+				fake.destroyImageCalls, fake.destroyImageCalls-beforeDestroyImg,
+				fake.destroyBufferCalls, fake.destroyBufferCalls-beforeDestroyBuf,
+				fake.freeCBCalls, fake.freeCBCalls-beforeFree)
+		}
+		if texRes.vkImg != 0 || texRes.block != nil || child.vkBuf != 0 || child.refs != 0 || qCmd.vkCB != 0 || qCmd.refs != nil {
+			t.Fatalf("quarantined resources retained handles after drain: tex=(%d,%v) child=(%d,%d) qCmd=(%d,%v)",
+				texRes.vkImg, texRes.block, child.vkBuf, child.refs, qCmd.vkCB, qCmd.refs)
+		}
+		if !errors.Is(dev.Fault(), stickyFault) || dev.healthState.Load() != uint32(deviceFaulted) {
 			t.Fatalf("WaitIdle cleared sticky fault or healthState: fault=%v health=%d", dev.Fault(), dev.healthState.Load())
+		}
+		dev.Close()
+		if fake.destroyImageCalls != beforeDestroyImg+1 || fake.destroyBufferCalls != beforeDestroyBuf+1 {
+			t.Fatalf("Close re-destroyed already drained quarantine resources: destroyImg=%d destroyBuf=%d",
+				fake.destroyImageCalls, fake.destroyBufferCalls)
+		}
+	})
+
+	t.Run("close_with_pending_fence_and_device_lost_drains_without_orphan", func(t *testing.T) {
+		fake := newDefaultFakeVulkan()
+		dev := openFake(fake)
+		tex := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage:  webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding,
+			Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
+			Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		enc := dev.CreateCommandEncoder()
+		cb := dev.Finish(enc)
+		dev.ReleaseCommandEncoder(enc)
+
+		fake.failWaitForFences = vkErrorOutOfDeviceMemory
+		dev.k1Slot.pollStatusHook = func(uint64) int32 { return vkErrorUnknown }
+		now := time.Unix(0, 0)
+		dev.k1Slot.nowHook = func() time.Time { return now }
+		dev.k1Slot.sleepHook = func(d time.Duration) { now = now.Add(d) }
+
+		dev.Submit(cb)
+		dev.ReleaseCommandBuffer(cb)
+		dev.ReleaseTexture(tex)
+		if !dev.k1Slot.inFlightFencePending {
+			t.Fatal("expected pending fence after OOM and unknown poll")
+		}
+		beforeDestroyImg := fake.destroyImageCalls
+		beforeFreeCB := fake.freeCBCalls
+		beforeReset := fake.resetFencesCalls
+		dev.recordDeviceLost(errors.New("lost while pending"))
+		dev.Close()
+		if dev.k1Slot.teardownAbortedInFlight || dev.k1Slot.inFlightFencePending || dev.closeState.Load() != uint32(deviceClosed) {
+			t.Fatalf("expected drain without orphan on lost Close: aborted=%v pending=%v closeState=%d",
+				dev.k1Slot.teardownAbortedInFlight, dev.k1Slot.inFlightFencePending, dev.closeState.Load())
+		}
+		if fake.destroyImageCalls != beforeDestroyImg+1 || fake.freeCBCalls != beforeFreeCB+1 || fake.resetFencesCalls != beforeReset || fake.destroyDeviceCalls != 1 {
+			t.Fatalf("unexpected teardown counts on lost Close: destroyImg=%d freeCB=%d resetFences=%d destroyDev=%d",
+				fake.destroyImageCalls-beforeDestroyImg, fake.freeCBCalls-beforeFreeCB, fake.resetFencesCalls-beforeReset, fake.destroyDeviceCalls)
 		}
 	})
 
@@ -1217,7 +1278,19 @@ func TestValidationEdgesFakeAPI(t *testing.T) {
 	})
 
 	t.Run("draw_zero_count_feedback_maxvertex_and_set_perturbation", func(t *testing.T) {
-		d := newDev(t)
+		fake := newDefaultFakeVulkan()
+		d, _, err := openWithOptionsWith(
+			func() (vkProbeAPI, error) { return fake, nil },
+			func() (*vkABIScratch, error) { return newVKABIScratch(defaultScratchCap) },
+			OpenOptions{SuppressDiagnosticPrint: true},
+			&bytes.Buffer{},
+			true,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(d.Close)
+
 		const code = "test-draw-validation-edges"
 		registerTestShader(t, code, testStorageShaderSpec())
 		sm := d.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: code})
@@ -1244,6 +1317,118 @@ func TestValidationEdgesFakeAPI(t *testing.T) {
 			Size:  webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
 		})
 		view := d.CreateTextureView(rt)
+
+		// Verify set 0/1 binding, compatible layout reuse, Vulkan §14.2.2 set 1
+		// perturbation when rebinding set 0, and incompatible set 0/1 switches.
+		const twoSetCode = "test-draw-two-set-perturb"
+		registerTestShader(t, twoSetCode, shaderModuleSpec{
+			maxVertexEnd: 3,
+			bindings: []vkBindingTarget{
+				{group: 0, binding: 0, kind: bindingBuffer, stages: webgpu.ShaderStageFragment, bufferType: webgpu.BufferBindingReadOnlyStorage},
+				{group: 1, binding: 0, kind: bindingBuffer, stages: webgpu.ShaderStageFragment, bufferType: webgpu.BufferBindingReadOnlyStorage},
+			},
+			resolveSPIRV: testStorageShaderSpec().resolveSPIRV,
+		})
+		const twoSetIncompat1Code = "test-draw-two-set-incompat1"
+		registerTestShader(t, twoSetIncompat1Code, shaderModuleSpec{
+			maxVertexEnd: 3,
+			bindings: []vkBindingTarget{
+				{group: 0, binding: 0, kind: bindingBuffer, stages: webgpu.ShaderStageFragment, bufferType: webgpu.BufferBindingReadOnlyStorage},
+				{group: 1, binding: 0, kind: bindingBuffer, stages: webgpu.ShaderStageFragment, bufferType: webgpu.BufferBindingUniform},
+			},
+			resolveSPIRV: testStorageShaderSpec().resolveSPIRV,
+		})
+		const twoSetIncompat0Code = "test-draw-two-set-incompat0"
+		registerTestShader(t, twoSetIncompat0Code, shaderModuleSpec{
+			maxVertexEnd: 3,
+			bindings: []vkBindingTarget{
+				{group: 0, binding: 0, kind: bindingBuffer, stages: webgpu.ShaderStageFragment, bufferType: webgpu.BufferBindingUniform},
+				{group: 1, binding: 0, kind: bindingBuffer, stages: webgpu.ShaderStageFragment, bufferType: webgpu.BufferBindingReadOnlyStorage},
+			},
+			resolveSPIRV: testStorageShaderSpec().resolveSPIRV,
+		})
+		sm2 := d.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: twoSetCode})
+		sm2I1 := d.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: twoSetIncompat1Code})
+		sm2I0 := d.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: twoSetIncompat0Code})
+		bgl1 := d.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+			EntryCount: 1,
+			Entries: [4]webgpu.BindGroupLayoutEntry{
+				{Binding: 0, Visibility: webgpu.ShaderStageFragment, Buffer: webgpu.BufferBindingReadOnlyStorage},
+			},
+		})
+		bglUbo := d.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+			EntryCount: 1,
+			Entries: [4]webgpu.BindGroupLayoutEntry{
+				{Binding: 0, Visibility: webgpu.ShaderStageFragment, Buffer: webgpu.BufferBindingUniform},
+			},
+		})
+		pl2A := d.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{
+			BindGroupLayoutCount: 2, BindGroupLayouts: [2]webgpu.BindGroupLayout{bgl0, bgl1},
+		})
+		pl2A2 := d.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{
+			BindGroupLayoutCount: 2, BindGroupLayouts: [2]webgpu.BindGroupLayout{bgl0, bgl1},
+		})
+		pl2I1 := d.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{
+			BindGroupLayoutCount: 2, BindGroupLayouts: [2]webgpu.BindGroupLayout{bgl0, bglUbo},
+		})
+		pl2I0 := d.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{
+			BindGroupLayoutCount: 2, BindGroupLayouts: [2]webgpu.BindGroupLayout{bglUbo, bgl1},
+		})
+		pipe2A := d.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+			Layout: pl2A, Module: sm2, VertexEntry: "vs_main", FragmentEntry: "fs_main",
+			Format: webgpu.TextureFormatRGBA8Unorm, SourceFactor: webgpu.BlendFactorOne, WriteMask: webgpu.ColorWriteAll,
+		})
+		pipe2A2 := d.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+			Layout: pl2A2, Module: sm2, VertexEntry: "vs_main", FragmentEntry: "fs_main",
+			Format: webgpu.TextureFormatRGBA8Unorm, SourceFactor: webgpu.BlendFactorOne, WriteMask: webgpu.ColorWriteAll,
+		})
+		pipe2I1 := d.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+			Layout: pl2I1, Module: sm2I1, VertexEntry: "vs_main", FragmentEntry: "fs_main",
+			Format: webgpu.TextureFormatRGBA8Unorm, SourceFactor: webgpu.BlendFactorOne, WriteMask: webgpu.ColorWriteAll,
+		})
+		pipe2I0 := d.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+			Layout: pl2I0, Module: sm2I0, VertexEntry: "vs_main", FragmentEntry: "fs_main",
+			Format: webgpu.TextureFormatRGBA8Unorm, SourceFactor: webgpu.BlendFactorOne, WriteMask: webgpu.ColorWriteAll,
+		})
+		ubo := d.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: 256})
+		bg0B := d.CreateBindGroup(webgpu.BindGroupDescriptor{
+			Layout: bgl0, EntryCount: 1,
+			Entries: [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: ssbo, Offset: 0, Size: 16}},
+		})
+		bg1A := d.CreateBindGroup(webgpu.BindGroupDescriptor{
+			Layout: bgl1, EntryCount: 1,
+			Entries: [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: ssbo, Offset: 0, Size: 16}},
+		})
+		bgUbo := d.CreateBindGroup(webgpu.BindGroupDescriptor{
+			Layout: bglUbo, EntryCount: 1,
+			Entries: [4]webgpu.BindGroupEntry{{Binding: 0, Buffer: ubo, Offset: 0, Size: 256}},
+		})
+
+		encPert := d.CreateCommandEncoder()
+		rpPert := d.BeginRenderPass(encPert, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{View: view, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+		})
+		d.SetPipeline(rpPert, pipe2A)
+		d.SetBindGroup(rpPert, 0, bg)
+		d.SetBindGroup(rpPert, 1, bg1A)
+		d.Draw(rpPert, 3, 1, 0, 0) // binds [0, 1]
+		d.SetPipeline(rpPert, pipe2A2)
+		d.Draw(rpPert, 3, 1, 0, 0) // compatible layout: binds nothing
+		d.SetBindGroup(rpPert, 0, bg0B)
+		d.Draw(rpPert, 3, 1, 0, 0) // rebinding set 0 perturbs set 1: binds [0, 1]
+		d.SetPipeline(rpPert, pipe2I1)
+		d.SetBindGroup(rpPert, 1, bgUbo)
+		d.Draw(rpPert, 3, 1, 0, 0) // set 0 compatible, set 1 changed: binds [1]
+		d.SetPipeline(rpPert, pipe2I0)
+		d.SetBindGroup(rpPert, 0, bgUbo)
+		d.SetBindGroup(rpPert, 1, bg1A)
+		d.Draw(rpPert, 3, 1, 0, 0) // set 0 changed, perturbs set 1: binds [0, 1]
+		d.EndRenderPass(rpPert)
+		d.ReleaseCommandEncoder(encPert)
+		wantSets := []uint32{0, 1, 0, 1, 1, 0, 1}
+		if d.Fault() != nil || !slices.Equal(fake.boundDescSets, wantSets) {
+			t.Fatalf("set perturbation boundDescSets = %v (fault=%v), want %v", fake.boundDescSets, d.Fault(), wantSets)
+		}
 
 		// Valid Draw with vertexCount=0 exits early cleanly.
 		enc := d.CreateCommandEncoder()
@@ -1316,7 +1501,18 @@ func TestValidationEdgesFakeAPI(t *testing.T) {
 	})
 
 	t.Run("layout_compatibility_and_abort_encoder_on_open_pass", func(t *testing.T) {
-		d := newDev(t)
+		fake := newDefaultFakeVulkan()
+		d, _, err := openWithOptionsWith(
+			func() (vkProbeAPI, error) { return fake, nil },
+			func() (*vkABIScratch, error) { return newVKABIScratch(defaultScratchCap) },
+			OpenOptions{SuppressDiagnosticPrint: true},
+			&bytes.Buffer{},
+			true,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(d.Close)
 		bglA := d.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
 			EntryCount: 1,
 			Entries: [4]webgpu.BindGroupLayoutEntry{
@@ -1370,6 +1566,9 @@ func TestValidationEdgesFakeAPI(t *testing.T) {
 		})
 		if cb := d.Finish(enc); cb != 0 {
 			t.Fatalf("Finish with open render pass returned %d, want 0", cb)
+		}
+		if fake.cmdEndRenderPassCalls != 0 {
+			t.Fatalf("Finish(open pass) emitted cmdEndRenderPass %d times, want 0", fake.cmdEndRenderPassCalls)
 		}
 		if d.Fault() == nil || !strings.Contains(d.Fault().Error(), "render pass still open") {
 			t.Fatalf("expected open render pass fault, got %v", d.Fault())

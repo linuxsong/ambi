@@ -94,8 +94,13 @@ func TestVulkanPipelineABILayoutAgainstHeader(t *testing.T) {
 	if nLayouts != len(wantLayouts) {
 		t.Fatalf("layout count = %d, want %d", nLayouts, len(wantLayouts))
 	}
+	seenLayouts := make(map[string]struct{}, nLayouts)
 	for _, entry := range cLayouts {
 		name := readCStringBounded(entry.name, 128)
+		if _, dup := seenLayouts[name]; dup {
+			t.Fatalf("duplicate layout entry %s", name)
+		}
+		seenLayouts[name] = struct{}{}
 		want, ok := wantLayouts[name]
 		if !ok {
 			t.Fatalf("missing Go layout entry for %s", name)
@@ -111,8 +116,13 @@ func TestVulkanPipelineABILayoutAgainstHeader(t *testing.T) {
 	if nOffsets != len(wantOffsets) {
 		t.Fatalf("offset count = %d, want %d", nOffsets, len(wantOffsets))
 	}
+	seenOffsets := make(map[string]struct{}, nOffsets)
 	for _, entry := range cOffsets {
 		key := readCStringBounded(entry.structName, 128) + "." + readCStringBounded(entry.fieldName, 128)
+		if _, dup := seenOffsets[key]; dup {
+			t.Fatalf("duplicate offset entry %s", key)
+		}
+		seenOffsets[key] = struct{}{}
 		want, ok := wantOffsets[key]
 		if !ok {
 			t.Fatalf("missing Go offset entry for %s", key)
@@ -127,8 +137,13 @@ func TestVulkanPipelineABILayoutAgainstHeader(t *testing.T) {
 	if nConsts != len(wantConsts) {
 		t.Fatalf("constant count = %d, want %d", nConsts, len(wantConsts))
 	}
+	seenConsts := make(map[string]struct{}, nConsts)
 	for _, entry := range cConsts {
 		name := readCStringBounded(entry.name, 128)
+		if _, dup := seenConsts[name]; dup {
+			t.Fatalf("duplicate constant entry %s", name)
+		}
+		seenConsts[name] = struct{}{}
 		want, ok := wantConsts[name]
 		if !ok {
 			t.Fatalf("missing Go constant entry for %s", name)

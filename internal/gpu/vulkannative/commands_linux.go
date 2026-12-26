@@ -1047,7 +1047,7 @@ func (d *Device) EndRenderPass(pass webgpu.RenderPassEncoder) {
 		return
 	}
 	if rp.enc != nil {
-		rp.enc.closeActivePassLocked(d)
+		rp.enc.closeActivePassLocked(d, true)
 	}
 }
 
@@ -1074,7 +1074,7 @@ func (d *Device) Finish(encoder webgpu.CommandEncoder) webgpu.CommandBuffer {
 		return 0
 	}
 	if enc.activePass != nil {
-		enc.closeActivePassLocked(d)
+		enc.closeActivePassLocked(d, false)
 		d.abortEncoderLocked(enc)
 		if !d.unusableLocked() {
 			d.failValidation("Finish encoder %d while render pass still open", encoder)

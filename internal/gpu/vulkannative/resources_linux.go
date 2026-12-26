@@ -296,7 +296,7 @@ func (e *encoderRes) releaseAllRefsLocked(d *Device) {
 	e.rtTouched = nil
 }
 
-func (e *encoderRes) closeActivePassLocked(d *Device) {
+func (e *encoderRes) closeActivePassLocked(d *Device, endPass bool) {
 	rp := e.activePass
 	if rp == nil {
 		return
@@ -308,7 +308,7 @@ func (e *encoderRes) closeActivePassLocked(d *Device) {
 		delete(d.handles, passID)
 	}
 	rp.enc = nil
-	if !e.ended && e.vkCB != 0 && d.devFn != nil && d.device != 0 {
+	if endPass && !e.ended && e.vkCB != 0 && d.devFn != nil && d.device != 0 {
 		d.devFn.cmdEndRenderPass(e.vkCB)
 	}
 }
@@ -551,7 +551,7 @@ func (d *Device) releaseHandleValueLocked(v any) {
 	case refCountedRes:
 		d.releaseRefLocked(r)
 	case *encoderRes:
-		r.closeActivePassLocked(d)
+		r.closeActivePassLocked(d, false)
 		if r.vkCB != 0 {
 			d.freeOrQuarantineCBLocked(r.vkCB)
 			r.vkCB = 0
@@ -560,7 +560,7 @@ func (d *Device) releaseHandleValueLocked(v any) {
 		r.releaseAllRefsLocked(d)
 	case *renderPassRes:
 		if r.enc != nil {
-			r.enc.closeActivePassLocked(d)
+			r.enc.closeActivePassLocked(d, false)
 		}
 	case *shaderModuleRes:
 		// Pure Go metadata only; no native handle.
@@ -1227,8 +1227,9 @@ func boolInt(b bool) int {
 	return 0
 }
 
-// Release methods drop only the caller's handle ownership; underlying Vulkan
-// resources stay alive until all parent DAG and in-flight references drop.
+// ReleaseBuffer drops only the caller's handle ownership. All Release*
+// methods share this contract: underlying Vulkan resources stay alive until
+// all parent DAG and in-flight references drop.
 func (d *Device) ReleaseBuffer(h webgpu.Buffer)           { releaseTyped[*bufferRes](d, uint64(h)) }
 func (d *Device) ReleaseTexture(h webgpu.Texture)         { releaseTyped[*imageRes](d, uint64(h)) }
 func (d *Device) ReleaseTextureView(h webgpu.TextureView) { releaseTyped[*imageViewRes](d, uint64(h)) }

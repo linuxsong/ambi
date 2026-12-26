@@ -1219,4 +1219,39 @@ func (hc *headlessCore) VerifyIncremental() error {
 	return p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), p.oracleNow(), preTree, nil, false)
 }
 
+func (hc *headlessCore) SemanticTree() any {
+	if hc.isClosed() || hc.win.pipeline == nil || hc.win.pipeline.tree == nil {
+		return nil
+	}
+	return hc.win.pipeline.tree.sem.tree
+}
+
+func (hc *headlessCore) AccessibilityTree() *corebridge.AccessibilityNode {
+	if hc.isClosed() || hc.win.pipeline == nil || hc.win.pipeline.tree == nil {
+		return nil
+	}
+	return projectAXToBridge(hc.win.pipeline.tree.ensureAXExported())
+}
+
+func (hc *headlessCore) Announcements() []corebridge.Announcement {
+	if hc.isClosed() || len(hc.win.announcements) == 0 {
+		return nil
+	}
+	out := make([]corebridge.Announcement, len(hc.win.announcements))
+	for i, a := range hc.win.announcements {
+		out[i] = corebridge.Announcement{
+			Text:       a.Text,
+			Politeness: mapLivePolitenessToBridge(a.Politeness),
+		}
+	}
+	return out
+}
+
+func (hc *headlessCore) ClearAnnouncements() {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.clearAnnouncements()
+}
+
 var _ corebridge.HeadlessHandle = (*headlessCore)(nil)

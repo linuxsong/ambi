@@ -5,10 +5,12 @@ import (
 	"hash/maphash"
 	"iter"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
+	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
@@ -1840,4 +1842,164 @@ func (t *treeStore) ensureAXExported() *platform.AXNode {
 	t.sem.axRoot = axRoot
 	t.sem.axHash = axHash
 	return axRoot
+}
+
+func cloneFloat64Ptr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func mapAXCheckedToBridge(v int8) uint8 {
+	switch v {
+	case 0:
+		return corebridge.TriStateFalse
+	case 1:
+		return corebridge.TriStateTrue
+	case 2:
+		return corebridge.TriStateMixed
+	default:
+		return corebridge.TriStateUnset
+	}
+}
+
+func mapAXPopupToBridge(s string) uint8 {
+	switch s {
+	case "menu":
+		return corebridge.PopupMenu
+	case "listbox":
+		return corebridge.PopupListbox
+	case "dialog":
+		return corebridge.PopupDialog
+	default:
+		return corebridge.PopupNone
+	}
+}
+
+func mapAXSortToBridge(s string) uint8 {
+	switch s {
+	case "ascending":
+		return corebridge.SortAscending
+	case "descending":
+		return corebridge.SortDescending
+	default:
+		return corebridge.SortNone
+	}
+}
+
+func mapAXLiveToBridge(s string) uint8 {
+	switch s {
+	case "off":
+		return corebridge.LiveOff
+	case "polite":
+		return corebridge.LivePolite
+	case "assertive":
+		return corebridge.LiveAssertive
+	default:
+		return corebridge.LiveUnset
+	}
+}
+
+func mapAXOrientationToBridge(s string) uint8 {
+	switch s {
+	case "horizontal":
+		return corebridge.OrientationHorizontal
+	case "vertical":
+		return corebridge.OrientationVertical
+	default:
+		return corebridge.OrientationUnset
+	}
+}
+
+func mapLivePolitenessToBridge(p LivePoliteness) uint8 {
+	switch p {
+	case LiveOff:
+		return corebridge.LiveOff
+	case LivePolite:
+		return corebridge.LivePolite
+	case LiveAssertive:
+		return corebridge.LiveAssertive
+	default:
+		return corebridge.LiveUnset
+	}
+}
+
+// projectAXToBridge converts an internal *platform.AXNode tree into an
+// independent pure-value *corebridge.AccessibilityNode snapshot, explicitly
+// cloning Actions and all optional pointer fields so caller mutations can never
+// corrupt treeStore.sem.axRoot or shared axActionSets.
+func projectAXToBridge(n *platform.AXNode) *corebridge.AccessibilityNode {
+	if n == nil {
+		return nil
+	}
+	out := &corebridge.AccessibilityNode{
+		ID:                      n.ID,
+		Role:                    n.Role,
+		Label:                   n.Label,
+		Value:                   n.Value,
+		ValueText:               n.ValueText,
+		Min:                     cloneFloat64Ptr(n.Min),
+		Max:                     cloneFloat64Ptr(n.Max),
+		Bounds:                  corebridge.Rect{X: n.X, Y: n.Y, Width: n.W, Height: n.H},
+		ShiftX:                  n.ShiftX,
+		ShiftY:                  n.ShiftY,
+		Scroller:                n.Scroller,
+		Checked:                 mapAXCheckedToBridge(n.Checked),
+		Disabled:                n.Disabled,
+		ReadOnly:                n.ReadOnly,
+		Focused:                 n.Focused,
+		Selected:                n.Selected,
+		Secure:                  n.Secure,
+		Description:             n.Description,
+		Modal:                   n.Modal,
+		Busy:                    n.Busy,
+		Placeholder:             n.Placeholder,
+		Required:                n.Required,
+		Invalid:                 n.Invalid,
+		Orientation:             mapAXOrientationToBridge(n.Orientation),
+		SortDirection:           mapAXSortToBridge(n.SortDirection),
+		Editable:                n.Editable,
+		Multiline:               n.Multiline,
+		HighlightableSuggestion: n.HighlightableSuggestion,
+		Live:                    mapAXLiveToBridge(n.Live),
+		LiveAtomic:              n.LiveAtomic,
+		ActiveDescendantID:      n.ActiveDescendantID,
+		Expanded:                cloneBoolPtr(n.Expanded),
+		HasPopup:                mapAXPopupToBridge(n.HasPopup),
+		Level:                   n.Level,
+		Index:                   cloneIntPtr(n.Index),
+		Count:                   cloneIntPtr(n.Count),
+		GridView:                n.GridView,
+		Multiselectable:         n.Multiselectable,
+		RowCount:                cloneIntPtr(n.RowCount),
+		ColumnCount:             cloneIntPtr(n.ColumnCount),
+		RowIndex:                cloneIntPtr(n.RowIndex),
+		ColumnIndex:             cloneIntPtr(n.ColumnIndex),
+		Actions:                 slices.Clone(n.Actions),
+	}
+	if len(n.Children) > 0 {
+		out.Children = make([]*corebridge.AccessibilityNode, len(n.Children))
+		for i, ch := range n.Children {
+			out.Children[i] = projectAXToBridge(ch)
+		}
+	}
+	return out
 }

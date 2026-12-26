@@ -89,6 +89,10 @@ func (h *dummyHeadless) Advance(d time.Duration)                 { h.advanced = 
 func (h *dummyHeadless) Animating() bool                         { return h.animating }
 func (h *dummyHeadless) Counters() FrameCounters                 { return FrameCounters{} }
 func (h *dummyHeadless) VerifyIncremental() error                { return nil }
+func (h *dummyHeadless) SemanticTree() any                       { return nil }
+func (h *dummyHeadless) AccessibilityTree() *AccessibilityNode   { return nil }
+func (h *dummyHeadless) Announcements() []Announcement           { return nil }
+func (h *dummyHeadless) ClearAnnouncements()                     {}
 
 func dummyExtractor() Extractor {
 	return Extractor{

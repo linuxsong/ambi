@@ -496,12 +496,6 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	p.prepareAnimationConsumersForFrame()
 
 	normalReturn := false
-	defer func() {
-		if !normalReturn {
-			p.tree.pruneDeadRefs()
-			p.tree.pruneDeadScrollControllers()
-		}
-	}()
 	presentSt := presentRestartState{
 		vpChanged: vpChanged,
 		skipPaint: skipPaint,
@@ -511,6 +505,13 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		baseTheme: th,
 		baseDir:   dir,
 	}
+	defer func() {
+		if !normalReturn {
+			p.tree.pruneDeadRefs()
+			p.tree.pruneDeadScrollControllers()
+			p.rollbackScrollFrameMutations(&presentSt)
+		}
+	}()
 	root := p.tree.rootNode()
 	if p.tree.rootSub.needsRun(app) || (root != nil && root.dirty&(dirtyReconcile|subDirtyReconcile) != 0) {
 		if !p.verifyOnly && p.win != nil {

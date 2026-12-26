@@ -3145,3 +3145,556 @@ func TestScrollR3P2Regressions(t *testing.T) {
 			topSC.cachedContentValid, topEpochBefore, topSC.childrenGeomEpoch)
 	}
 }
+
+func TestScrollAbortedFrameReplayAppliesScrollByOnce(t *testing.T) {
+	t.Parallel()
+	// Variant A: ScrollBy(+30) after committed ScrollToY(50) with one-shot beforePaintNode panic.
+	ctrl := NewScrollController()
+	var onScrollVals []float32
+	settled := []bool{}
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: ctrl,
+			OnScroll: func(_ *Cx, info ScrollInfo) {
+				onScrollVals = append(onScrollVals, info.Offset.Y)
+			},
+			Child: Div().ID("abort-inner").Style(NewStyle().Width(100).Height(400).Build()),
+		}).Style(NewStyle().Width(120).Height(100).Build()),
+		Width: 200, Height: 140, Scale: 1, ManualClock: true,
+	})
+	t.Cleanup(hc.Close)
+
+	hc.Run(func(any) {
+		ctrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 50, ScrollOptions{})
+	})
+	hc.Settle()
+	if ctrl.Offset().Y != 50 {
+		t.Fatalf("initial offset.Y = %v, want 50", ctrl.Offset().Y)
+	}
+	onScrollVals = nil
+
+	tripped := false
+	hc.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+		if !tripped && n.cold != nil && n.cold.explicitID == "abort-inner" {
+			tripped = true
+			panic("paint-abort-once")
+		}
+	}
+	var caught any
+	func() {
+		defer func() { caught = recover() }()
+		hc.Run(func(any) {
+			ctrl.ScrollBy(hc.win.pipeline.tree.baseCx(), Point{Y: 30}, ScrollOptions{
+				OnSettled: func(_ *Cx, ok bool) { settled = append(settled, ok) },
+			})
+		})
+	}()
+	if caught == nil || !tripped {
+		t.Fatalf("expected one-shot paint panic, caught=%v tripped=%v", caught, tripped)
+	}
+	if ctrl.Offset().Y != 50 {
+		t.Fatalf("aborted frame did not roll back offset.Y: got %v, want 50", ctrl.Offset().Y)
+	}
+	hc.Settle()
+	if ctrl.Offset().Y != 80 {
+		t.Fatalf("replayed ScrollBy offset.Y = %v, want 80", ctrl.Offset().Y)
+	}
+	if slices.Contains(onScrollVals, 110) || !slices.Equal(onScrollVals, []float32{80}) {
+		t.Fatalf("OnScroll observed wrong sequence: %v, want [80]", onScrollVals)
+	}
+	if !slices.Equal(settled, []bool{true}) {
+		t.Fatalf("OnSettled = %v, want [true]", settled)
+	}
+
+	// Variant B: ScrollIntoView aborted frame keeps members clean and preserves Focus suppression causality.
+	ctrl2 := NewScrollController()
+	midRef, focusRef := NewRef(), NewRef()
+	var ivSettled []bool
+	hc2 := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: ctrl2,
+			Child: Column(
+				Div().Style(NewStyle().Height(120).Width(80).Shrink(0).Build()),
+				Div().ID("abort-mid").Ref(midRef).Style(NewStyle().Height(40).Width(80).Shrink(0).Build()),
+				Div().Style(NewStyle().Height(220).Width(80).Shrink(0).Build()),
+				Div().Ref(focusRef).Focusable(true).Style(NewStyle().Height(40).Width(80).Shrink(0).Build()),
+			).Style(NewStyle().Shrink(0).Build()),
+		}).Style(NewStyle().Width(120).Height(100).Build()),
+		Width: 200, Height: 140, Scale: 1, ManualClock: true,
+	})
+	t.Cleanup(hc2.Close)
+
+	tripped2 := false
+	hc2.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+		if !tripped2 && n.cold != nil && n.cold.explicitID == "abort-mid" {
+			tripped2 = true
+			panic("paint-abort-iv")
+		}
+	}
+	var caught2 any
+	func() {
+		defer func() { caught2 = recover() }()
+		hc2.Run(func(any) {
+			cx := hc2.win.pipeline.tree.baseCx()
+			focusRef.Focus(cx)
+			midRef.ScrollIntoView(cx, ScrollOptions{
+				OnSettled: func(_ *Cx, ok bool) { ivSettled = append(ivSettled, ok) },
+			})
+		})
+	}()
+	if caught2 == nil || !tripped2 {
+		t.Fatalf("expected ScrollIntoView abort panic, caught=%v tripped=%v", caught2, tripped2)
+	}
+	if ctrl2.Offset().Y != 0 {
+		t.Fatalf("aborted ScrollIntoView did not roll back offset.Y: got %v", ctrl2.Offset().Y)
+	}
+	if len(hc2.win.scroll.pendingSettlements) != 1 || hc2.win.scroll.pendingSettlements[0].outcome != settlementPending {
+		t.Fatalf("aborted ScrollIntoView did not restore settlement slot: %+v", hc2.win.scroll.pendingSettlements)
+	}
+	hc2.Settle()
+	if ctrl2.Offset().Y != 60 {
+		t.Fatalf("replayed ScrollIntoView lost suppression or double-scrolled: Y=%v, want 60", ctrl2.Offset().Y)
+	}
+	if !slices.Equal(ivSettled, []bool{true}) {
+		t.Fatalf("ScrollIntoView OnSettled = %v, want [true]", ivSettled)
+	}
+}
+
+func TestScrollOverlayHostRejectedAndUnshiftedCoords(t *testing.T) {
+	t.Parallel()
+	mainCtrl := NewScrollController()
+	var gotBounds Rect
+	var gotOK bool
+	root := ScrollView(ScrollViewSpec{
+		Axis:       ScrollAxisVertical,
+		Controller: mainCtrl,
+		Child: Column(
+			Div().Style(NewStyle().Height(500).Width(100).Shrink(0).Build()),
+			WithID("ov-host", Overlay(OverlaySpec{
+				Position: &Point{X: 120, Y: 30},
+				Content: func(*Cx) Element {
+					return Div().Style(NewStyle().Width(60).Height(40).Build())
+				},
+			})),
+		).Style(NewStyle().Shrink(0).Build()),
+	}).Style(NewStyle().Width(100).Height(120).Build())
+	hc := newScrollOracleHeadless(t, root, 300, 200)
+	ovID := hc.win.pipeline.tree.overlays[0]
+
+	// 1. ScrollIntoView(ovHostID) must be rejected without scrolling main tree.
+	ivOK := true
+	hc.Run(func(any) {
+		hc.win.pipeline.tree.baseCx().ScrollIntoView(ovID, ScrollOptions{
+			OnSettled: func(_ *Cx, ok bool) { ivOK = ok },
+		})
+	})
+	hc.Settle()
+	if ivOK || mainCtrl.Offset().Y != 0 {
+		t.Fatalf("ScrollIntoView(ovHost): ok=%v mainY=%v, want false/0", ivOK, mainCtrl.Offset().Y)
+	}
+
+	// 2. Scroll main tree to Y=200; overlay host coords must remain unshifted and unclipped.
+	hc.Run(func(any) {
+		mainCtrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 200, ScrollOptions{})
+	})
+	hc.Settle()
+	ovNode := hc.win.pipeline.tree.arena.resolve(ovID)
+	gotBounds, gotOK = hc.win.pipeline.tree.baseCx().NodeBounds(ovID)
+	want := Rect{X: 120, Y: 30, Width: 60, Height: 40}
+	if !gotOK || gotBounds != want {
+		t.Fatalf("Cx.NodeBounds(ov-host) = (%+v, %v), want (%+v, true)", gotBounds, gotOK, want)
+	}
+	prevBounds, prevOK := nodePrevWindowBounds(ovNode)
+	if !prevOK || prevBounds != ovNode.prevBounds {
+		t.Fatalf("nodePrevWindowBounds(ov-host) = (%+v, %v), want (%+v, true)", prevBounds, prevOK, ovNode.prevBounds)
+	}
+	ins, err := hc.Inspect("ov-host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBR := corebridge.Rect{X: 120, Y: 30, Width: 60, Height: 40}
+	if ins.Bounds != wantBR || ins.VisibleRect != wantBR {
+		t.Fatalf("Inspect(ov-host) bounds=%+v clip=%+v vis=%+v, want bounds/vis=%+v",
+			ins.Bounds, ins.ClipRect, ins.VisibleRect, wantBR)
+	}
+	assertNoVerifyErr(t, hc)
+}
+
+func TestScrollPointerDownOpensFocusOnOpenOverlayWithExplicitScroll(t *testing.T) {
+	t.Parallel()
+	open := NewState(false)
+	ovCtrl := NewScrollController()
+	otherRef, btnRef, ovTopRef := NewRef(), NewRef(), NewRef()
+	root := Column(
+		Div().Ref(otherRef).Focusable(true).Style(NewStyle().Width(80).Height(30).Build()),
+		Div().ID("open-btn").Ref(btnRef).Style(NewStyle().Width(80).Height(30).Build()).OnPointer(func(cx *Cx, ev PointerEvent) bool {
+			if ev.Phase == PointerDown {
+				open.Set(true)
+				ovCtrl.ScrollToY(cx, 200, ScrollOptions{})
+			}
+			// Leave PointerDown unconsumed so Step 1 resolves pointer focus intent != ovTopBtn.
+			return false
+		}),
+		Func(func(cx *Cx) Element {
+			if !open.Get(cx) {
+				return nil
+			}
+			return Overlay(OverlaySpec{
+				Position:    &Point{X: 150, Y: 10},
+				FocusOnOpen: true,
+				Content: func(*Cx) Element {
+					return ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: ovCtrl,
+						Child: Column(
+							Div().Ref(ovTopRef).Focusable(true).Style(NewStyle().Height(30).Width(80).Shrink(0).Build()),
+							Div().Style(NewStyle().Height(350).Width(80).Shrink(0).Build()),
+						).Style(NewStyle().Shrink(0).Build()),
+					}).Style(NewStyle().Width(100).Height(100).Build())
+				},
+			})
+		}),
+	)
+	hc := newScrollOracleHeadless(t, root, 320, 200)
+	hc.Focus(uint64(otherRef.NodeID()))
+	hc.Settle()
+
+	hc.SendPointer(corebridge.PointerInput{Phase: corebridge.PointerPhaseDown, Type: corebridge.PointerTypeMouse, Button: corebridge.PointerButtonPrimary, PositionX: 20, PositionY: 45})
+	hc.SendPointer(corebridge.PointerInput{Phase: corebridge.PointerPhaseUp, Type: corebridge.PointerTypeMouse, Button: corebridge.PointerButtonPrimary, PositionX: 20, PositionY: 45})
+	hc.Settle()
+
+	if hc.FocusedNode() != uint64(ovTopRef.NodeID()) {
+		t.Fatalf("expected FocusOnOpen to move focus to ovTopRef (%d), got %d", ovTopRef.NodeID(), hc.FocusedNode())
+	}
+	if ovCtrl.Offset().Y != 200 {
+		t.Fatalf("FocusOnOpen RevealFocus overrode explicit ovCtrl.ScrollToY(200): Y=%v", ovCtrl.Offset().Y)
+	}
+	assertNoVerifyErr(t, hc)
+}
+
+func TestScrollPhase4aUnmountClearsSuppressionAndRestartDeliversFallback(t *testing.T) {
+	t.Parallel()
+	// 1. Phase 4a ErrorBoundary unmounts inner scroll container whose command already ran;
+	// settlement must be false and stale hadExplicitScroll must NOT suppress outer recoverLostFocus.
+	outerCtrl, innerCtrl := NewScrollController(), NewScrollController()
+	f1, focusRef2 := NewRef(), NewRef()
+	trip := NewState(false)
+	root := ScrollView(ScrollViewSpec{
+		Axis:       ScrollAxisVertical,
+		Controller: outerCtrl,
+		Child: Column(
+			ErrorBoundary(
+				func(*Cx) Element {
+					return ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: innerCtrl,
+						Child: Column(
+							Div().Ref(f1).Focusable(true).Style(NewStyle().Height(30).Width(80).Shrink(0).Build()),
+							Div().ID("inner-boom").Style(NewStyle().Height(200).Width(80).Shrink(0).Build()),
+						).Style(NewStyle().Shrink(0).Build()),
+					}).Style(NewStyle().Width(100).Height(80).Build())
+				},
+				func(error, func()) Element {
+					return Div().ID("inner-fb").Style(NewStyle().Width(80).Height(20).Build())
+				},
+			),
+			Div().Style(NewStyle().Height(220).Width(80).Shrink(0).Build()),
+			Div().Ref(focusRef2).Focusable(true).Style(NewStyle().Height(40).Width(80).Shrink(0).Build()),
+		).Style(NewStyle().Shrink(0).Build()),
+	}).Style(NewStyle().Width(140).Height(100).Build())
+	hc := newHeadlessCore(corebridge.HeadlessConfig{Root: root, Width: 240, Height: 160, Scale: 1, ManualClock: true})
+	t.Cleanup(hc.Close)
+	hc.Focus(uint64(f1.NodeID()))
+	hc.Settle()
+
+	hc.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+		if trip.Get(hc.win.pipeline.tree.baseCx()) && n.cold != nil && n.cold.explicitID == "inner-boom" {
+			panic("phase4a-unmount-inner")
+		}
+	}
+	innerOK := true
+	hc.Run(func(any) {
+		trip.Set(true)
+		innerCtrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 50, ScrollOptions{
+			OnSettled: func(_ *Cx, ok bool) { innerOK = ok },
+		})
+	})
+	hc.Settle()
+	if innerOK {
+		t.Fatal("unmounted inner scroll command unexpectedly settled true")
+	}
+	if hc.FocusedNode() != uint64(focusRef2.NodeID()) {
+		t.Fatalf("expected recoverLostFocus to focus focusRef2 (%d), got %d", focusRef2.NodeID(), hc.FocusedNode())
+	}
+	if outerCtrl.Offset().Y == 0 {
+		t.Fatal("stale hadExplicitScroll from unmounted inner container suppressed outer RevealFocus")
+	}
+
+	// 2. errOverlayTopologyRestart mounts fallback fbCtrl/fbRef inside ErrorBoundary;
+	// commands targeting fallback must NOT be prematurely killed mid-restart loop.
+	fbCtrl := NewScrollController()
+	fbRef := NewRef()
+	ovTrip := NewState(false)
+	rootRestart := ErrorBoundary(
+		func(*Cx) Element {
+			return Overlay(OverlaySpec{
+				Position: &Point{X: 10, Y: 10},
+				Content: func(*Cx) Element {
+					return Div().Style(NewStyle().Width(60).Height(30).Build()).Paint(PaintBindings{
+						Background: NewComputed(func(rc ReadContext) Color {
+							if ovTrip.Get(rc) {
+								panic("ov-topo-restart")
+							}
+							return RGB(0x223344)
+						}),
+					})
+				},
+			})
+		},
+		func(error, func()) Element {
+			return ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: fbCtrl,
+				Child: Column(
+					Div().Style(NewStyle().Height(150).Width(80).Shrink(0).Build()),
+					Div().Ref(fbRef).Style(NewStyle().Height(30).Width(80).Shrink(0).Build()),
+				).Style(NewStyle().Shrink(0).Build()),
+			}).Style(NewStyle().Width(100).Height(80).Build())
+		},
+	)
+	hcOv := newHeadlessCore(corebridge.HeadlessConfig{Root: rootRestart, Width: 240, Height: 160, Scale: 1, ManualClock: true})
+	t.Cleanup(hcOv.Close)
+	var fbOK, fbRefOK bool
+	hcOv.Run(func(any) {
+		cx := hcOv.win.pipeline.tree.baseCx()
+		ovTrip.Set(true)
+		fbCtrl.ScrollToY(cx, 60, ScrollOptions{OnSettled: func(_ *Cx, ok bool) { fbOK = ok }})
+		fbRef.ScrollIntoView(cx, ScrollOptions{OnSettled: func(_ *Cx, ok bool) { fbRefOK = ok }})
+	})
+	hcOv.Settle()
+	// Both commands survived errOverlayTopologyRestart into the fallback main tree:
+	// fbCtrl.ScrollToY ran first (60), then fbRef.ScrollIntoView scrolled to 100 and superseded fbCtrl.
+	if fbOK || !fbRefOK || fbCtrl.Offset().Y != 100 {
+		t.Fatalf("fallback commands after restart: fbOK=%v fbRefOK=%v Y=%v, want false/true/100", fbOK, fbRefOK, fbCtrl.Offset().Y)
+	}
+	// Also verify standalone fallback ScrollToY settles true without being killed mid-restart.
+	fbCtrl2 := NewScrollController()
+	ovTrip2 := NewState(false)
+	hcOv2 := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: ErrorBoundary(
+			func(*Cx) Element {
+				return Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 10},
+					Content: func(*Cx) Element {
+						return Div().Style(NewStyle().Width(60).Height(30).Build()).Paint(PaintBindings{
+							Background: NewComputed(func(rc ReadContext) Color {
+								if ovTrip2.Get(rc) {
+									panic("ov-topo-restart-2")
+								}
+								return RGB(0x223344)
+							}),
+						})
+					},
+				})
+			},
+			func(error, func()) Element {
+				return ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: fbCtrl2,
+					Child:      Div().Style(NewStyle().Height(200).Width(80).Build()),
+				}).Style(NewStyle().Width(100).Height(80).Build())
+			},
+		),
+		Width: 240, Height: 160, Scale: 1, ManualClock: true,
+	})
+	t.Cleanup(hcOv2.Close)
+	var fb2OK bool
+	hcOv2.Run(func(any) {
+		ovTrip2.Set(true)
+		fbCtrl2.ScrollToY(hcOv2.win.pipeline.tree.baseCx(), 60, ScrollOptions{
+			OnSettled: func(_ *Cx, ok bool) { fb2OK = ok },
+		})
+	})
+	hcOv2.Settle()
+	if !fb2OK || fbCtrl2.Offset().Y != 60 {
+		t.Fatalf("standalone fallback ScrollToY after restart: ok=%v Y=%v, want true/60", fb2OK, fbCtrl2.Offset().Y)
+	}
+
+	// 3. Inline [4] vs overflow 5 explicit scroll commands in a single frame.
+	var cs [5]*ScrollController
+	var items []Element
+	for i := range 5 {
+		cs[i] = NewScrollController()
+		items = append(items, ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: cs[i],
+			Child:      Div().Style(NewStyle().Width(60).Height(200).Build()),
+		}).Style(NewStyle().Width(60).Height(40).Build()))
+	}
+	hc5 := newScrollOracleHeadless(t, Column(items...), 200, 260)
+	var okCount int
+	hc5.Run(func(any) {
+		cx := hc5.win.pipeline.tree.baseCx()
+		for i := range 4 {
+			cs[i].ScrollToY(cx, 20, ScrollOptions{OnSettled: func(_ *Cx, ok bool) {
+				if ok {
+					okCount++
+				}
+			}})
+		}
+	})
+	hc5.Settle()
+	if okCount != 4 {
+		t.Fatalf("4 inline explicit commands okCount = %d, want 4", okCount)
+	}
+	okCount = 0
+	hc5.Run(func(any) {
+		cx := hc5.win.pipeline.tree.baseCx()
+		for i := range 5 {
+			cs[i].ScrollToY(cx, 40, ScrollOptions{OnSettled: func(_ *Cx, ok bool) {
+				if ok {
+					okCount++
+				}
+			}})
+		}
+	})
+	hc5.Settle()
+	if okCount != 5 {
+		t.Fatalf("5 overflow explicit commands okCount = %d, want 5", okCount)
+	}
+	assertNoVerifyErr(t, hc5)
+}
+
+func TestScrollDomainCap8And9OverflowAndMembersExtraUnmount(t *testing.T) {
+	t.Parallel()
+	// 1. cap=8 and cap+1=9 valid mixed commands in a single domain, including supersession
+	// after slice growth and Oracle verification (R4 P2-1).
+	var cs [9]*ScrollController
+	var items []Element
+	for i := range 9 {
+		cs[i] = NewScrollController()
+		items = append(items, ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: cs[i],
+			Child:      Div().Style(NewStyle().Width(40).Height(200).Build()),
+		}).Style(NewStyle().Width(40).Height(25).Build()))
+	}
+	hc := newScrollOracleHeadless(t, Column(items...), 200, 260)
+	var got8 [8]bool
+	hc.Run(func(any) {
+		cx := hc.win.pipeline.tree.baseCx()
+		for i := range 8 {
+			idx := i
+			cs[i].ScrollToY(cx, float32(10+i), ScrollOptions{OnSettled: func(_ *Cx, ok bool) { got8[idx] = ok }})
+		}
+	})
+	hc.Settle()
+	for i, ok := range got8 {
+		if !ok {
+			t.Fatalf("cap=8 cmd[%d] failed", i)
+		}
+	}
+	var firstSuperseded = true
+	var ninthOK bool
+	var gotMid [7]bool
+	hc.Run(func(any) {
+		cx := hc.win.pipeline.tree.baseCx()
+		cs[0].ScrollToY(cx, 20, ScrollOptions{OnSettled: func(_ *Cx, ok bool) { firstSuperseded = ok }})
+		for i := 1; i < 8; i++ {
+			idx := i - 1
+			cs[i].ScrollToY(cx, float32(30+i), ScrollOptions{OnSettled: func(_ *Cx, ok bool) { gotMid[idx] = ok }})
+		}
+		// 9th command triggers buf [8] heap growth and supersedes cs[0].
+		cs[0].ScrollToY(cx, 77, ScrollOptions{OnSettled: func(_ *Cx, ok bool) { ninthOK = ok }})
+	})
+	hc.Settle()
+	if firstSuperseded || !ninthOK || cs[0].Offset().Y != 77 {
+		t.Fatalf("cap+1=9 supersession failed: first=%v ninth=%v Y=%v", firstSuperseded, ninthOK, cs[0].Offset().Y)
+	}
+	for i, ok := range gotMid {
+		if !ok {
+			t.Fatalf("cap+1=9 mid[%d] failed", i)
+		}
+	}
+	assertNoVerifyErr(t, hc)
+
+	// 2. 6-layer nested scroll view: outer member (in membersExtra) loses flagScrollable
+	// in Phase 4a while deep6-leaf and inner 5 layers stay live -> hits allScrollMembersLiveAndScrollable
+	// membersExtra return false (core/scroll.go:802-803) and settles false (R4 P2-1).
+	deepRef2 := NewRef()
+	var inner2 Element = Div().ID("deep6-leaf2").Ref(deepRef2).Style(NewStyle().Height(20).Width(20).Build())
+	var ctrls2 [6]*ScrollController
+	for i := range 6 {
+		ctrls2[i] = NewScrollController()
+		inner2 = ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: ctrls2[i],
+			Child:      Column(Div().Style(NewStyle().Height(40).Width(20).Build()), inner2),
+		}).Style(NewStyle().Height(100).Width(100).Build())
+	}
+	hc6b := newHeadlessCore(corebridge.HeadlessConfig{Root: inner2, Width: 200, Height: 200, Scale: 1, ManualClock: true})
+	t.Cleanup(hc6b.Close)
+	outerNode := hc6b.win.pipeline.tree.arena.resolve(ctrls2[5].NodeID())
+	hc6b.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+		if n.cold != nil && n.cold.explicitID == "deep6-leaf2" {
+			outerNode.flags &^= flagScrollable
+		}
+	}
+	deepOK2 := true
+	hc6b.Run(func(any) {
+		deepRef2.ScrollIntoView(hc6b.win.pipeline.tree.baseCx(), ScrollOptions{
+			OnSettled: func(_ *Cx, ok bool) { deepOK2 = ok },
+		})
+	})
+	hc6b.Settle()
+	if deepOK2 {
+		t.Fatal("expected deep 6-layer ScrollIntoView to settle false when outer membersExtra container loses flagScrollable")
+	}
+}
+
+func TestScrollPhase4aRefRebindRejectsSettlement(t *testing.T) {
+	t.Parallel()
+	// R4 P2-2: Phase 4a fallback rebinds the same *Ref to a different NodeID -> OnSettled(false).
+	sharedRef := NewRef()
+	ctrl := NewScrollController()
+	trip := NewState(false)
+	root := ErrorBoundary(
+		func(*Cx) Element {
+			return ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: ctrl,
+				Child: Column(
+					Div().Style(NewStyle().Height(120).Width(80).Shrink(0).Build()),
+					Div().ID("rebind-a").Ref(sharedRef).Style(NewStyle().Height(30).Width(80).Shrink(0).Build()),
+				).Style(NewStyle().Shrink(0).Build()),
+			}).Style(NewStyle().Width(100).Height(80).Build())
+		},
+		func(error, func()) Element {
+			return Div().ID("rebind-b").Ref(sharedRef).Style(NewStyle().Width(80).Height(30).Build())
+		},
+	)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{Root: root, Width: 200, Height: 140, Scale: 1, ManualClock: true})
+	t.Cleanup(hc.Close)
+	oldID := sharedRef.NodeID()
+	hc.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+		if trip.Get(hc.win.pipeline.tree.baseCx()) && n.cold != nil && n.cold.explicitID == "rebind-a" {
+			panic("phase4a-ref-rebind")
+		}
+	}
+	rebindOK := true
+	hc.Run(func(any) {
+		trip.Set(true)
+		sharedRef.ScrollIntoView(hc.win.pipeline.tree.baseCx(), ScrollOptions{
+			OnSettled: func(_ *Cx, ok bool) { rebindOK = ok },
+		})
+	})
+	hc.Settle()
+	if sharedRef.NodeID() == oldID || !sharedRef.NodeID().Valid() {
+		t.Fatalf("expected sharedRef rebound to new node: old=%d new=%d", oldID, sharedRef.NodeID())
+	}
+	if rebindOK {
+		t.Fatal("expected OnSettled(false) when Phase 4a fallback rebound *Ref to a new node ID")
+	}
+}

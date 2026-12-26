@@ -197,12 +197,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}
 	p.prepareAnimationConsumersForFrame()
 	normalReturn := false
-	defer func() {
-		if !normalReturn {
-			p.tree.pruneDeadRefs()
-			p.tree.pruneDeadScrollControllers()
-		}
-	}()
 	th := app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	vpChanged := width != p.lastWidth || height != p.lastHeight || scale != p.lastScale
@@ -214,6 +208,13 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		baseTheme: th,
 		baseDir:   dir,
 	}
+	defer func() {
+		if !normalReturn {
+			p.tree.pruneDeadRefs()
+			p.tree.pruneDeadScrollControllers()
+			p.rollbackScrollFrameMutations(&presentSt)
+		}
+	}()
 	root := p.tree.rootNode()
 	if root == nil || p.tree.rootSub.needsRun(app) || root.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
 		if !p.verifyOnly && p.win != nil {

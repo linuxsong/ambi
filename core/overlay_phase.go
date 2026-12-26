@@ -170,6 +170,10 @@ type presentRestartState struct {
 	relocatedLen             int
 	frameCutoffSeq           uint64
 	scrollBatch              scrollCmdBatch
+	scrollUndo               scrollFrameUndo
+	explicitBuf              [4]executedExplicitScroll
+	explicitLen              int
+	explicitExtra            []executedExplicitScroll
 	hadExplicitScroll        bool
 	suppressedFocusSeq       uint64
 	consumedOwnersBuf        [4]scrollConsumedOwner
@@ -352,10 +356,12 @@ func (p *framePipeline) commitFinalFrameState(root *RenderNode, st *presentResta
 }
 
 func (p *framePipeline) finishPresentStages(finalRoot *RenderNode, st *presentRestartState) {
+	p.commitFinalFrameState(finalRoot, st)
 	if !p.verifyOnly && p.win != nil {
+		p.processRemainingScrollCommands(st)
+		p.resolveFinalScrollFocusSuppression(st)
 		p.finalizeScrollBatchBeforeOracle(st)
 	}
-	p.commitFinalFrameState(finalRoot, st)
 }
 
 func (p *framePipeline) commitFinalOverlayOpenSeqs(st *presentRestartState) {
@@ -480,7 +486,6 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 				st.mainRecovered = false
 			}
 		}
-		p.processRemainingScrollCommands(st)
 		st.vpChanged = false
 		viewport := Rect{Width: st.width, Height: st.height}
 		forceSummary := st.forceSummary && !st.oracleSummaryDone

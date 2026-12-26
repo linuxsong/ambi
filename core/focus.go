@@ -859,6 +859,7 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 
 	// Step 1: resolve explicit focus intent and distinguish programmatic vs pointer source.
 	curFocus, curVisible, intentHandled := w.resolveFocusIntent(tree, intent, startFocus, startVisible)
+	intentFocus := curFocus
 	programmaticHandled := intentHandled && intent.source == focusSourceProgrammatic
 	pointerHandled := intentHandled && intent.source == focusSourcePointer
 
@@ -892,7 +893,7 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 
 	if curFocus != 0 && curFocus != startFocus {
 		shouldReveal := !hadExplicitScroll
-		if intentHandled {
+		if intentHandled && curFocus == intentFocus {
 			shouldReveal = intentSeq > suppressedFocusSeq
 		}
 		if shouldReveal {

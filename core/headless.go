@@ -13,14 +13,17 @@ import (
 )
 
 const (
-	defaultHeadlessWidth    float32 = 640
-	defaultHeadlessHeight   float32 = 480
-	maxHeadlessSettleFrames         = 64
+	defaultHeadlessWidth              float32 = 640
+	defaultHeadlessHeight             float32 = 480
+	maxHeadlessSettleFrames                   = 64
+	defaultHeadlessSettleAsyncTimeout         = 5 * time.Second
 )
 
 var (
 	nextWindowID                    atomic.Uint64
 	errHeadlessClosed               = errors.New("core: headless window is closed")
+	errHeadlessSettleTimeout        = errors.New("core: Settle timed out waiting for async work")
+	errHeadlessSettleDrainExceeded  = errors.New("core: Settle exceeded maximum drain iterations")
 	errVerifyIncrementalPendingWork = errors.New("core: incremental verification requires a settled frame with no pending work")
 )
 
@@ -427,6 +430,8 @@ type headlessCore struct {
 	closedErrors         []error
 	closingDupErrors     []error
 	closingOverlayErrors []error
+	settleAsyncTimeout   time.Duration
+	settleTimer          *time.Timer
 }
 
 func (hc *headlessCore) isClosed() bool {
@@ -586,6 +591,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 			dropped = app.closeWindowExternalPosts(win)
 		}
 		merged = mergePanic(merged, app.runDropCallbacksCollectPanic(dropped))
+		hc.closeSettleTimer()
 		hc.closedErrors = hc.collectLiveErrors(hc.closingDupErrors)
 		hc.closedSnapshotReady = true
 		hc.closingDupErrors = nil
@@ -1084,6 +1090,7 @@ func (hc *headlessCore) isInNonSettleableContext() bool {
 		w.input.flush.phase != flushIdle ||
 		w.input.queue.draining ||
 		w.timers.draining ||
+		w.async.runDepth > 0 ||
 		p.producingFrame ||
 		p.lifecycle.drainingPostEvents ||
 		p.lifecycle.drainingUnmounts
@@ -1137,16 +1144,48 @@ func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time) (aborted bool)
 	return false
 }
 
-func (hc *headlessCore) settleAtCurrentNow(remaining *int) (hitLimit, aborted bool) {
+func (hc *headlessCore) drainReadyAppWorkBounded() (alive, exhausted bool) {
 	win := hc.win
-	pipe := win.pipeline
 	for range maxHeadlessSettleFrames {
 		if !win.drainAppWork() {
 			return false, false
 		}
-		if hc.isClosed() || !hc.hasPendingSettleWork() {
+		if hc.isClosed() {
 			return false, false
 		}
+		if !hc.app.hasPendingPostWork() && !hc.app.hasPendingExternalPostOrDraining() {
+			return true, false
+		}
+	}
+	if hc.isClosed() {
+		return false, false
+	}
+	if hc.app.hasPendingPostWork() || hc.app.hasPendingExternalPostOrDraining() {
+		win.reportWindowError(fmt.Errorf("%w (%d)", errHeadlessSettleDrainExceeded, maxHeadlessSettleFrames))
+		return true, true
+	}
+	return true, false
+}
+
+func (hc *headlessCore) settleAtCurrentNowWithBudget(remaining, framesLeft *int) (hitLimit, aborted bool) {
+	win := hc.win
+	pipe := win.pipeline
+	for {
+		alive, exhausted := hc.drainReadyAppWorkBounded()
+		if !alive || hc.isClosed() {
+			return false, false
+		}
+		if exhausted {
+			return false, true
+		}
+		if !hc.hasPendingSettleWork() {
+			return false, false
+		}
+		if *framesLeft <= 0 {
+			win.reportWindowError(fmt.Errorf("core: Settle exceeded maximum of %d frames", maxHeadlessSettleFrames))
+			return false, true
+		}
+		*framesLeft--
 		if hit, limitNow := pipe.runFrameWithTimerBudget(remaining, false); hit {
 			if hc.isClosed() {
 				return true, false
@@ -1154,24 +1193,104 @@ func (hc *headlessCore) settleAtCurrentNow(remaining *int) (hitLimit, aborted bo
 			return true, hc.settleAfterTimerLimit(limitNow)
 		}
 	}
-	if !hc.isClosed() && hc.hasPendingSettleWork() {
-		win.reportWindowError(fmt.Errorf("core: Settle exceeded maximum of %d frames", maxHeadlessSettleFrames))
-		return false, true
+}
+
+func (hc *headlessCore) settleAtCurrentNow(remaining *int) (hitLimit, aborted bool) {
+	framesLeft := maxHeadlessSettleFrames
+	return hc.settleAtCurrentNowWithBudget(remaining, &framesLeft)
+}
+
+func (hc *headlessCore) hasPendingAsyncWork() bool {
+	if hc.isClosed() {
+		return false
 	}
-	return false, false
+	return hc.win.async.pending.Load() > 0
+}
+
+func (hc *headlessCore) armSettleTimer(timeout time.Duration) *time.Timer {
+	if hc.settleTimer == nil {
+		hc.settleTimer = time.NewTimer(timeout)
+		return hc.settleTimer
+	}
+	hc.settleTimer.Reset(timeout)
+	return hc.settleTimer
+}
+
+func (hc *headlessCore) stopSettleTimer() {
+	if hc.settleTimer != nil {
+		hc.settleTimer.Stop()
+	}
+}
+
+func (hc *headlessCore) closeSettleTimer() {
+	if hc.settleTimer != nil {
+		hc.settleTimer.Stop()
+		hc.settleTimer = nil
+	}
+}
+
+func (hc *headlessCore) checkSettleContextAllowed() {
+	p := hc.win.pipeline
+	checkFrameStartAllowed(hc.app, p, "Window.Settle")
+	if hc.isInNonSettleableContext() {
+		panic(lifecyclePhaseError{op: "Window.Settle", phase: "non-settleable context"})
+	}
+}
+
+func (hc *headlessCore) SettleSync() {
+	if hc.isClosed() {
+		return
+	}
+	hc.checkSettleContextAllowed()
+	budget := maxTimersPerTurn
+	framesLeft := maxHeadlessSettleFrames
+	hc.settleAtCurrentNowWithBudget(&budget, &framesLeft)
 }
 
 func (hc *headlessCore) Settle() {
 	if hc.isClosed() {
 		return
 	}
-	p := hc.win.pipeline
-	checkFrameStartAllowed(hc.app, p, "Window.Settle")
-	if hc.isInNonSettleableContext() {
-		panic(lifecyclePhaseError{op: "Window.Settle", phase: "non-settleable context"})
-	}
+	hc.checkSettleContextAllowed()
 	budget := maxTimersPerTurn
-	hc.settleAtCurrentNow(&budget)
+	framesLeft := maxHeadlessSettleFrames
+	hitLimit, aborted := hc.settleAtCurrentNowWithBudget(&budget, &framesLeft)
+	if hitLimit || aborted || hc.isClosed() || !hc.hasPendingAsyncWork() {
+		return
+	}
+	timeout := hc.settleAsyncTimeout
+	if timeout <= 0 {
+		timeout = defaultHeadlessSettleAsyncTimeout
+	}
+	timer := hc.armSettleTimer(timeout)
+	defer hc.stopSettleTimer()
+
+	wakeCh := hc.app.extWakeCh
+	closedCh := hc.app.closedCh
+	for !hc.isClosed() && hc.hasPendingAsyncWork() {
+		if hc.hasPendingSettleWork() {
+			hitLimit, aborted = hc.settleAtCurrentNowWithBudget(&budget, &framesLeft)
+			if hitLimit || aborted || hc.isClosed() || !hc.hasPendingAsyncWork() {
+				return
+			}
+		}
+		select {
+		case <-wakeCh:
+			hitLimit, aborted = hc.settleAtCurrentNowWithBudget(&budget, &framesLeft)
+			if hitLimit || aborted {
+				return
+			}
+		case <-closedCh:
+			return
+		case <-timer.C:
+			hitLimit, aborted = hc.settleAtCurrentNowWithBudget(&budget, &framesLeft)
+			if hitLimit || aborted || hc.isClosed() || !hc.hasPendingAsyncWork() {
+				return
+			}
+			hc.win.reportWindowError(fmt.Errorf("%w (%v)", errHeadlessSettleTimeout, timeout))
+			return
+		}
+	}
 }
 
 func (hc *headlessCore) Advance(d time.Duration) {

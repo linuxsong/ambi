@@ -235,4 +235,64 @@ func TestPublicAPIContracts(t *testing.T) {
 		core.TimerHandle.Stop,
 		(*core.Cx).After,
 	)
+
+	// Lock M1.6a window-bound async and five-phase Resource[T] exported signatures.
+	var _ core.ReadSource[core.ResourceSnapshot[int]] = (*core.Resource[int])(nil)
+	checkM16a := func(
+		winRun func(*core.Window, func(*core.Cx)) bool,
+		winPost func(*core.Window, func(*core.Cx)) bool,
+		cxHandle func(*core.Cx) *core.Handle,
+		hdlUpdate func(*core.Handle, func(*core.Cx)) bool,
+		tcUpdate func(core.TaskContext, func(*core.Cx)) bool,
+		tcLatest func(core.TaskContext, func(*core.Cx)) bool,
+		cxTask func(*core.Cx, string, func(core.TaskContext) func(*core.Cx)),
+		cxCancelTask func(*core.Cx, string),
+		cxTaskRunning func(*core.Cx, string) bool,
+		phaseStr func(core.ResourcePhase) string,
+		reportProg func(core.ResourceContext, float32, string),
+		withDispose func(func(int)) core.ResourceOption[int],
+		newRes func(core.Scope, func(core.ReadContext) (int, bool), func(core.ResourceContext, int) (int, error), ...core.ResourceOption[int]) *core.Resource[int],
+		resGet func(*core.Resource[int], core.ReadContext) core.ResourceSnapshot[int],
+		resPeek func(*core.Resource[int]) core.ResourceSnapshot[int],
+		resRefetch func(*core.Resource[int]),
+		resCancel func(*core.Resource[int]),
+		resMutate func(*core.Resource[int], int),
+		resMutateInPlace func(*core.Resource[int], func(*int)),
+	) {
+		_, _, _, _, _, _, _, _, _ = winRun, winPost, cxHandle, hdlUpdate, tcUpdate, tcLatest, cxTask, cxCancelTask, cxTaskRunning
+		_, _, _, _, _, _, _, _, _ = reportProg, withDispose, newRes, resGet, resPeek, resRefetch, resCancel, resMutate, resMutateInPlace
+		phases := []core.ResourcePhase{
+			core.ResourceIdle,
+			core.ResourceLoading,
+			core.ResourceReloading,
+			core.ResourceReady,
+			core.ResourceError,
+		}
+		for _, p := range phases {
+			if phaseStr(p) == "" {
+				t.Fatalf("empty ResourcePhase.String() for %d", p)
+			}
+		}
+	}
+	checkM16a(
+		(*core.Window).Run,
+		(*core.Window).Post,
+		(*core.Cx).Handle,
+		(*core.Handle).Update,
+		core.TaskContext.Update,
+		core.TaskContext.UpdateLatest,
+		(*core.Cx).Task,
+		(*core.Cx).CancelTask,
+		(*core.Cx).TaskRunning,
+		core.ResourcePhase.String,
+		core.ResourceContext.ReportProgress,
+		core.WithDispose[int],
+		core.NewResource[int, int],
+		(*core.Resource[int]).Get,
+		(*core.Resource[int]).Peek,
+		(*core.Resource[int]).Refetch,
+		(*core.Resource[int]).Cancel,
+		(*core.Resource[int]).Mutate,
+		(*core.Resource[int]).MutateInPlace,
+	)
 }

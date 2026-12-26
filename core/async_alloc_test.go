@@ -83,4 +83,19 @@ func TestHandleUpdateAndResourceGetZeroAllocs(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("Resource.Get(cx) allocs = %v, want 0", allocs)
 	}
+
+	// 6. Purely synchronous Settle() allocates zero time.Timer instances and zero steady-state allocs.
+	hcSync := newAsyncTestHeadless(t, Div(), nil)
+	hcSync.Settle()
+	if hcSync.settleTimer != nil {
+		t.Fatal("purely synchronous Settle must not allocate settleTimer")
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		hcSync.Settle()
+	}); allocs != 0 {
+		t.Fatalf("purely synchronous Settle allocs = %v, want 0", allocs)
+	}
+	if hcSync.settleTimer != nil {
+		t.Fatal("settleTimer must remain nil after repeated synchronous Settle")
+	}
 }

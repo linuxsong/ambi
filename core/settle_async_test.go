@@ -1,0 +1,154 @@
+package core
+
+import (
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestSettleBoundedDrainNoSpuriousFrameBurn(t *testing.T) {
+	// 1. Multiple pure microtask batches that do not dirty the tree drain before touching framesLeft.
+	hc := newAsyncTestHeadless(t, Div(), nil)
+	r0 := hc.Counters().Renders
+	steps := 0
+	var chain func()
+	chain = func() {
+		steps++
+		if steps < 40 {
+			hc.win.Post(func(*Cx) { chain() })
+		}
+	}
+	hc.win.Post(func(*Cx) { chain() })
+	hc.Settle()
+	if steps != 40 {
+		t.Fatalf("steps = %d, want 40", steps)
+	}
+	if hc.Counters().Renders != r0 {
+		t.Fatalf("pure non-dirtying microtasks burned renders: %d -> %d", r0, hc.Counters().Renders)
+	}
+
+	// 2. Runaway self-reposting external queue hits bounded 64-iteration drain cap and reports explicit error (§0.0 #12).
+	hcRunaway := newAsyncTestHeadless(t, Div(), nil)
+	var selfPost func(*Cx)
+	selfPost = func(*Cx) {
+		hcRunaway.win.Post(selfPost)
+	}
+	hcRunaway.win.Post(selfPost)
+	hcRunaway.Settle()
+	foundDrainErr := false
+	for _, err := range hcRunaway.Errors() {
+		if errors.Is(err, errHeadlessSettleDrainExceeded) {
+			foundDrainErr = true
+		}
+	}
+	if !foundDrainErr {
+		t.Fatalf("expected errHeadlessSettleDrainExceeded, got %v", hcRunaway.Errors())
+	}
+}
+
+func TestSettleAsyncTimerReuseTimeoutAndBoundaryRecheck(t *testing.T) {
+	// 1. Sequential timer reuse across two async Settle calls (same *time.Timer, no stale tick) and Close clears it.
+	hc := newAsyncTestHeadless(t, Div(), nil)
+	hc.settleAsyncTimeout = 2 * time.Second
+
+	startDelayedTask := func(key string, delay time.Duration, out *int) {
+		hc.win.Run(func(cx *Cx) {
+			cx.Task(key, func(ctx TaskContext) func(*Cx) {
+				time.Sleep(delay)
+				return func(*Cx) { *out++ }
+			})
+		})
+	}
+
+	doneCount := 0
+	startDelayedTask("t1", 5*time.Millisecond, &doneCount)
+	hc.Settle()
+	firstTimer := hc.settleTimer
+	if firstTimer == nil || doneCount != 1 {
+		t.Fatalf("first async Settle: timer=%v done=%d", firstTimer, doneCount)
+	}
+
+	startDelayedTask("t2", 5*time.Millisecond, &doneCount)
+	hc.Settle()
+	if hc.settleTimer != firstTimer || doneCount != 2 {
+		t.Fatalf("second async Settle did not reuse settleTimer: same=%v done=%d", hc.settleTimer == firstTimer, doneCount)
+	}
+
+	// 2. High-frequency progress does NOT reset the total deadline; timeout reports named error WITHOUT canceling task (§0.0 #12).
+	hc.settleAsyncTimeout = 35 * time.Millisecond
+	gate := make(chan struct{})
+	var taskCanceled atomic.Bool
+	var taskFinished atomic.Bool
+	hc.win.Run(func(cx *Cx) {
+		cx.Task("slow-progress", func(ctx TaskContext) func(*Cx) {
+			ticker := time.NewTicker(4 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-gate:
+					taskFinished.Store(true)
+					return nil
+				case <-ctx.Done():
+					taskCanceled.Store(true)
+					return nil
+				case <-ticker.C:
+					ctx.UpdateLatest(func(*Cx) {})
+				}
+			}
+		})
+	})
+
+	start := time.Now()
+	hc.Settle()
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("Settle timeout took too long: %v (progress may have reset deadline)", elapsed)
+	}
+	foundTimeout := false
+	for _, err := range hc.Errors() {
+		if errors.Is(err, errHeadlessSettleTimeout) {
+			foundTimeout = true
+		}
+	}
+	if !foundTimeout {
+		t.Fatalf("expected errHeadlessSettleTimeout, got %v", hc.Errors())
+	}
+	if taskCanceled.Load() {
+		t.Fatal("Settle timeout must NOT cancel background tasks")
+	}
+
+	// Releasing gate allows the uncanceled task to complete cleanly on a follow-up Settle.
+	hc.settleAsyncTimeout = 2 * time.Second
+	close(gate)
+	hc.Settle()
+	if !taskFinished.Load() || hc.win.async.pending.Load() != 0 {
+		t.Fatalf("uncanceled task did not finish after gate release: finished=%v pending=%d", taskFinished.Load(), hc.win.async.pending.Load())
+	}
+
+	// Close stops and clears settleTimer.
+	hc.Close()
+	if hc.settleTimer != nil {
+		t.Fatal("hc.Close() must nil out settleTimer")
+	}
+
+	// 3. Final re-check at deadline boundary avoids false-positive timeout when work completes right before timer fires.
+	hcEdge := newAsyncTestHeadless(t, Div(), nil)
+	hcEdge.settleAsyncTimeout = 25 * time.Millisecond
+	completedEdge := false
+	hcEdge.win.Run(func(cx *Cx) {
+		cx.Task("edge", func(ctx TaskContext) func(*Cx) {
+			time.Sleep(10 * time.Millisecond)
+			return func(*Cx) { completedEdge = true }
+		})
+	})
+	hcEdge.Settle()
+	if !completedEdge {
+		t.Fatal("edge task must complete before timeout")
+	}
+	for _, err := range hcEdge.Errors() {
+		if errors.Is(err, errHeadlessSettleTimeout) {
+			t.Fatalf("unexpected false-positive timeout error: %v", err)
+		}
+	}
+}

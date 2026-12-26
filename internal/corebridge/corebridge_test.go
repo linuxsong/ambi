@@ -85,6 +85,7 @@ func (h *dummyHeadless) FocusOrder() []uint64                    { return h.orde
 func (h *dummyHeadless) Focus(uint64)                            {}
 func (h *dummyHeadless) Blur()                                   {}
 func (h *dummyHeadless) Settle()                                 {}
+func (h *dummyHeadless) SettleSync()                             {}
 func (h *dummyHeadless) Advance(d time.Duration)                 { h.advanced = append(h.advanced, d) }
 func (h *dummyHeadless) Animating() bool                         { return h.animating }
 func (h *dummyHeadless) Counters() FrameCounters                 { return FrameCounters{} }

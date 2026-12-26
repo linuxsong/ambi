@@ -171,6 +171,7 @@ type presentRestartState struct {
 	frameCutoffSeq           uint64
 	scrollBatch              scrollCmdBatch
 	hadExplicitScroll        bool
+	suppressedFocusSeq       uint64
 	consumedOwnersBuf        [4]scrollConsumedOwner
 	consumedOwnersLen        int
 	consumedOwnersExtra      []scrollConsumedOwner

@@ -921,7 +921,7 @@ func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle
 	case n.kind == kindScrollView:
 		sc := n.ensureScrollCold()
 		canX = sc.axis == ScrollAxisHorizontal || sc.axis == ScrollAxisBoth
-		canY = sc.axis == ScrollAxisVertical || sc.axis == ScrollAxisBoth
+		canY = sc.axis != ScrollAxisHorizontal
 	case rs != nil:
 		canX = rs.set[0]&sOverflowX != 0 && rs.overflowX == overflowScroll
 		canY = rs.set[0]&sOverflowY != 0 && rs.overflowY == overflowScroll

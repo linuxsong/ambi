@@ -723,14 +723,15 @@ const (
 )
 
 type scrollCommand struct {
-	kind         scrollCommandKind
-	seq          uint64
-	ctrl         *ScrollController
-	targetNodeID NodeID
-	targetRef    *Ref
-	offset       Point
-	index        int
-	hasCallback  bool
+	kind             scrollCommandKind
+	seq              uint64
+	suppressFocusSeq uint64
+	ctrl             *ScrollController
+	targetNodeID     NodeID
+	targetRef        *Ref
+	offset           Point
+	index            int
+	hasCallback      bool
 }
 
 type settlementOutcome uint8
@@ -808,7 +809,6 @@ type scrollWindowState struct {
 	pendingSettlements []pendingSettlement
 	nextSettlementSeq  uint64
 	offsetsDirty       bool
-	suppressedFocusSeq uint64
 }
 
 func (w *Window) hasPendingScrollWork() bool {
@@ -840,10 +840,11 @@ func resolveScrollWriteWindow(cx *Cx, op string) *Window {
 	return cx.win
 }
 
-func (w *Window) recordExplicitScrollSuppression() {
-	if w.focus.pending.kind != focusIntentNone {
-		w.scroll.suppressedFocusSeq = w.focus.pendingSeq
+func (w *Window) captureFocusSuppressSeq() uint64 {
+	if w.focus.pending.kind == focusIntentNone {
+		return 0
 	}
+	return w.focus.pendingSeq
 }
 
 func (w *Window) findPendingSettlementIdx(seq uint64) int {
@@ -858,46 +859,11 @@ func (w *Window) findPendingSettlementIdx(seq uint64) int {
 	return -1
 }
 
-func (w *Window) supersedePendingByCtrl(ctrl *ScrollController) {
-	if ctrl == nil {
-		return
-	}
-	for i := range w.scroll.pendingSettlements {
-		s := &w.scroll.pendingSettlements[i]
-		if !s.isIntoView && s.ctrl == ctrl && s.outcome == settlementPending {
-			s.outcome = settlementFalse
-		}
-	}
-	for i := range w.scroll.commands {
-		if w.scroll.commands[i].ctrl == ctrl && w.scroll.commands[i].kind != scrollCmdIntoView && w.scroll.commands[i].kind != scrollCmdRevealFocus {
-			w.scroll.commands[i].kind = 0
-		}
-	}
-}
-
 func sameIntoViewTarget(sTarget NodeID, sRef *Ref, target NodeID, ref *Ref) bool {
 	if ref != nil && sRef == ref {
 		return true
 	}
 	return target.Valid() && sTarget == target
-}
-
-func (w *Window) supersedePendingIntoView(target NodeID, ref *Ref) {
-	if !target.Valid() && ref == nil {
-		return
-	}
-	for i := range w.scroll.pendingSettlements {
-		s := &w.scroll.pendingSettlements[i]
-		if s.isIntoView && s.outcome == settlementPending && sameIntoViewTarget(s.targetNodeID, s.targetRef, target, ref) {
-			s.outcome = settlementFalse
-		}
-	}
-	for i := range w.scroll.commands {
-		cmd := &w.scroll.commands[i]
-		if cmd.kind == scrollCmdIntoView && sameIntoViewTarget(cmd.targetNodeID, cmd.targetRef, target, ref) {
-			cmd.kind = 0
-		}
-	}
 }
 
 func (w *Window) reserveFailedSettlement(ctrl *ScrollController, isIntoView bool, target NodeID, ref *Ref, opts ScrollOptions) {
@@ -927,29 +893,11 @@ func (c *ScrollController) enqueueCmd(cx *Cx, cmd scrollCommand, opts ScrollOpti
 		return
 	}
 	// Allow unbound controllers (ownerTree == nil) to resolve in the upcoming frame
-	// so same-frame mount + Scroll* matches Ref.Focus (D054).
+	// so same-frame mount + Scroll* matches Ref.Focus (D054). Tree validation,
+	// supersession, and focus suppression all happen once against the live frame tree.
 	if c == nil || (c.ownerTree != nil && c.ownerTree != w.pipeline.tree) {
 		w.reserveFailedSettlement(c, false, cmd.targetNodeID, nil, opts)
 		return
-	}
-	bound := c.ownerTree == w.pipeline.tree
-	if bound && cmd.kind == scrollCmdToNode {
-		container := w.pipeline.tree.arena.resolve(c.boundNode)
-		rawTarget := w.pipeline.tree.arena.resolve(cmd.targetNodeID)
-		if container == nil || container.flags&flagDead != 0 {
-			w.reserveFailedSettlement(c, false, cmd.targetNodeID, nil, opts)
-			return
-		}
-		if _, ok := isSameLayerScrollTarget(container, rawTarget); !ok {
-			w.reserveFailedSettlement(c, false, cmd.targetNodeID, nil, opts)
-			return
-		}
-	}
-	// Defer focus suppression and supersession for unbound controllers until execution
-	// confirms the node actually mounted, so invalid unmounted calls have zero side effects.
-	if bound {
-		w.recordExplicitScrollSuppression()
-		w.supersedePendingByCtrl(c)
 	}
 	w.scroll.nextSettlementSeq++
 	seq := w.scroll.nextSettlementSeq
@@ -964,6 +912,7 @@ func (c *ScrollController) enqueueCmd(cx *Cx, cmd scrollCommand, opts ScrollOpti
 		})
 	}
 	cmd.seq = seq
+	cmd.suppressFocusSeq = w.captureFocusSuppressSeq()
 	cmd.ctrl = c
 	cmd.hasCallback = hasCB
 	w.scroll.commands = append(w.scroll.commands, cmd)
@@ -975,13 +924,6 @@ func (w *Window) enqueueScrollIntoView(target NodeID, opts ScrollOptions) {
 		w.reserveFailedSettlement(nil, true, target, nil, opts)
 		return
 	}
-	geom := eventGeometryNode(w.pipeline.tree.arena.resolve(target))
-	if geom == nil || geom.flags&(flagDead|flagHidden) != 0 {
-		w.reserveFailedSettlement(nil, true, target, nil, opts)
-		return
-	}
-	w.recordExplicitScrollSuppression()
-	w.supersedePendingIntoView(target, nil)
 	w.scroll.nextSettlementSeq++
 	seq := w.scroll.nextSettlementSeq
 	hasCB := opts.OnSettled != nil
@@ -995,10 +937,11 @@ func (w *Window) enqueueScrollIntoView(target NodeID, opts ScrollOptions) {
 		})
 	}
 	w.scroll.commands = append(w.scroll.commands, scrollCommand{
-		kind:         scrollCmdIntoView,
-		seq:          seq,
-		targetNodeID: target,
-		hasCallback:  hasCB,
+		kind:             scrollCmdIntoView,
+		seq:              seq,
+		suppressFocusSeq: w.captureFocusSuppressSeq(),
+		targetNodeID:     target,
+		hasCallback:      hasCB,
 	})
 	w.wakeIfNeedsNextFrame()
 }
@@ -1008,17 +951,9 @@ func (w *Window) enqueueScrollIntoViewRef(r *Ref, opts ScrollOptions) {
 		w.reserveFailedSettlement(nil, true, 0, r, opts)
 		return
 	}
-	bound := NodeID(0)
-	isBound := r.ownerTree == w.pipeline.tree
-	if isBound {
+	var bound NodeID
+	if r.ownerTree == w.pipeline.tree {
 		bound = r.boundNode
-		geom := eventGeometryNode(w.pipeline.tree.arena.resolve(bound))
-		if geom == nil || geom.flags&(flagDead|flagHidden) != 0 {
-			w.reserveFailedSettlement(nil, true, bound, r, opts)
-			return
-		}
-		w.recordExplicitScrollSuppression()
-		w.supersedePendingIntoView(bound, r)
 	}
 	w.scroll.nextSettlementSeq++
 	seq := w.scroll.nextSettlementSeq
@@ -1034,11 +969,12 @@ func (w *Window) enqueueScrollIntoViewRef(r *Ref, opts ScrollOptions) {
 		})
 	}
 	w.scroll.commands = append(w.scroll.commands, scrollCommand{
-		kind:         scrollCmdIntoView,
-		seq:          seq,
-		targetNodeID: bound,
-		targetRef:    r,
-		hasCallback:  hasCB,
+		kind:             scrollCmdIntoView,
+		seq:              seq,
+		suppressFocusSeq: w.captureFocusSuppressSeq(),
+		targetNodeID:     bound,
+		targetRef:        r,
+		hasCallback:      hasCB,
 	})
 	w.wakeIfNeedsNextFrame()
 }
@@ -1180,35 +1116,125 @@ func (p *framePipeline) resolveScrollCmdCtrlNode(ctrl *ScrollController, st *pre
 	return p.tree.arena.resolve(id)
 }
 
-func (p *framePipeline) scrollCmdDomainOverlayID(st *presentRestartState, s *overlayScratch, cmd scrollCommand) (NodeID, bool) {
+type resolvedScrollCmd struct {
+	cmd     scrollCommand
+	slotIdx int
+	node    *RenderNode
+	target  *RenderNode
+}
+
+func isIntoViewCmdKind(k scrollCommandKind) bool {
+	return k == scrollCmdIntoView || k == scrollCmdRevealFocus
+}
+
+func (p *framePipeline) resolveScrollCmdDomainNode(st *presentRestartState, s *overlayScratch, cmd scrollCommand) (*RenderNode, NodeID, bool) {
 	var n *RenderNode
-	switch cmd.kind {
-	case scrollCmdIntoView, scrollCmdRevealFocus:
+	if isIntoViewCmdKind(cmd.kind) {
 		n = p.resolveScrollCmdTarget(st, s, cmd)
-	default:
+	} else {
 		n = p.resolveScrollCmdCtrlNode(cmd.ctrl, st, s)
 	}
 	if n == nil {
-		return 0, false
+		return nil, 0, false
 	}
-	return enclosingOverlayID(n), true
+	return n, enclosingOverlayID(n), true
+}
+
+func (p *framePipeline) validateScrollCmd(cmd scrollCommand, domNode *RenderNode) (node *RenderNode, target *RenderNode, ok bool) {
+	if isIntoViewCmdKind(cmd.kind) {
+		geom := eventGeometryNode(domNode)
+		if geom == nil || geom.flags&(flagDead|flagHidden) != 0 {
+			return nil, nil, false
+		}
+		return geom, nil, true
+	}
+	if domNode == nil || domNode.flags&flagDead != 0 {
+		return nil, nil, false
+	}
+	if cmd.kind == scrollCmdToNode {
+		rawTarget := p.resolveScrollCmdNode(cmd.targetNodeID)
+		targetGeom, same := isSameLayerScrollTarget(domNode, rawTarget)
+		if !same {
+			return nil, nil, false
+		}
+		return domNode, targetGeom, true
+	}
+	return domNode, nil, true
+}
+
+func (p *framePipeline) supersedeScrollSurvivor(survivors []resolvedScrollCmd, next resolvedScrollCmd) {
+	if next.cmd.kind == scrollCmdRevealFocus {
+		return
+	}
+	nextIsIntoView := next.cmd.kind == scrollCmdIntoView
+	for i := range survivors {
+		prev := &survivors[i]
+		if prev.cmd.kind == 0 || prev.cmd.kind == scrollCmdRevealFocus {
+			continue
+		}
+		prevIsIntoView := prev.cmd.kind == scrollCmdIntoView
+		if nextIsIntoView != prevIsIntoView {
+			continue
+		}
+		var dup bool
+		if nextIsIntoView {
+			dup = sameIntoViewTarget(prev.node.id, prev.cmd.targetRef, next.node.id, next.cmd.targetRef)
+		} else {
+			dup = prev.cmd.ctrl == next.cmd.ctrl || prev.node.id == next.node.id
+		}
+		if dup {
+			p.setSettlementOutcome(prev.slotIdx, settlementFalse)
+			prev.cmd.kind = 0
+		}
+	}
 }
 
 func (p *framePipeline) processScrollCommandsForDomain(st *presentRestartState, s *overlayScratch, domainOverlayID NodeID) {
 	if st == nil || st.scrollBatch.empty() {
 		return
 	}
+	// Step 1: validate every command in this domain against the live frame tree and
+	// apply same-source supersession only among valid survivors.
+	var buf [8]resolvedScrollCmd
+	survivors := buf[:0]
 	for i := range st.scrollBatch.cmds {
 		if st.scrollBatch.consumed[i] {
 			continue
 		}
 		cmd := st.scrollBatch.cmds[i]
-		domID, found := p.scrollCmdDomainOverlayID(st, s, cmd)
+		domNode, domID, found := p.resolveScrollCmdDomainNode(st, s, cmd)
 		if !found || domID != domainOverlayID {
 			continue
 		}
 		st.scrollBatch.consumed[i] = true
-		p.executeScrollCommand(st, s, cmd)
+		slotIdx := p.scrollSettlementSlot(cmd)
+		node, target, ok := p.validateScrollCmd(cmd, domNode)
+		if !ok {
+			p.setSettlementOutcome(slotIdx, settlementFalse)
+			continue
+		}
+		entry := resolvedScrollCmd{cmd: cmd, slotIdx: slotIdx, node: node, target: target}
+		p.supersedeScrollSurvivor(survivors, entry)
+		survivors = append(survivors, entry)
+	}
+	// Step 2: execute surviving valid commands in original FIFO order and record
+	// frame-local explicit scroll / focus suppression causality.
+	for i := range survivors {
+		entry := survivors[i]
+		if entry.cmd.kind == 0 {
+			continue
+		}
+		if entry.cmd.kind != scrollCmdRevealFocus {
+			st.hadExplicitScroll = true
+			if entry.cmd.suppressFocusSeq > st.suppressedFocusSeq {
+				st.suppressedFocusSeq = entry.cmd.suppressFocusSeq
+			}
+		}
+		if isIntoViewCmdKind(entry.cmd.kind) {
+			p.executeIntoViewCommand(st, entry.cmd, entry.node, entry.slotIdx)
+		} else {
+			p.executeControllerCommand(st, entry.cmd, entry.node, entry.target, entry.slotIdx)
+		}
 	}
 }
 
@@ -1221,21 +1247,16 @@ func (p *framePipeline) processRemainingScrollCommands(st *presentRestartState) 
 			continue
 		}
 		st.scrollBatch.consumed[i] = true
-		p.executeScrollCommand(st, nil, st.scrollBatch.cmds[i])
+		slotIdx := p.scrollSettlementSlot(st.scrollBatch.cmds[i])
+		p.setSettlementOutcome(slotIdx, settlementFalse)
 	}
 }
 
-func (p *framePipeline) executeScrollCommand(st *presentRestartState, s *overlayScratch, cmd scrollCommand) {
-	slotIdx := -1
-	if !p.verifyOnly && p.win != nil && cmd.hasCallback {
-		slotIdx = p.win.findPendingSettlementIdx(cmd.seq)
+func (p *framePipeline) scrollSettlementSlot(cmd scrollCommand) int {
+	if p.verifyOnly || p.win == nil || !cmd.hasCallback {
+		return -1
 	}
-	switch cmd.kind {
-	case scrollCmdIntoView, scrollCmdRevealFocus:
-		p.executeIntoViewCommand(st, s, cmd, slotIdx)
-	default:
-		p.executeControllerCommand(st, s, cmd, slotIdx)
-	}
+	return p.win.findPendingSettlementIdx(cmd.seq)
 }
 
 func isSameLayerScrollTarget(container, target *RenderNode) (*RenderNode, bool) {
@@ -1254,23 +1275,7 @@ func isSameLayerScrollTarget(container, target *RenderNode) (*RenderNode, bool) 
 	return nil, false
 }
 
-func (p *framePipeline) executeControllerCommand(st *presentRestartState, s *overlayScratch, cmd scrollCommand, slotIdx int) {
-	n := p.resolveScrollCmdCtrlNode(cmd.ctrl, st, s)
-	if n == nil || n.flags&flagDead != 0 {
-		p.setSettlementOutcome(slotIdx, settlementFalse)
-		return
-	}
-	var targetGeom *RenderNode
-	if cmd.kind == scrollCmdToNode {
-		rawTarget := p.resolveScrollCmdNode(cmd.targetNodeID)
-		var ok bool
-		targetGeom, ok = isSameLayerScrollTarget(n, rawTarget)
-		if !ok {
-			p.setSettlementOutcome(slotIdx, settlementFalse)
-			return
-		}
-	}
-	st.hadExplicitScroll = true
+func (p *framePipeline) executeControllerCommand(st *presentRestartState, cmd scrollCommand, n, targetGeom *RenderNode, slotIdx int) {
 	if !p.verifyOnly && p.win != nil && slotIdx >= 0 {
 		p.win.scroll.pendingSettlements[slotIdx].containerID = n.id
 	}
@@ -1315,15 +1320,7 @@ func (p *framePipeline) executeControllerCommand(st *presentRestartState, s *ove
 	}
 }
 
-func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, s *overlayScratch, cmd scrollCommand, slotIdx int) {
-	target := eventGeometryNode(p.resolveScrollCmdTarget(st, s, cmd))
-	if target == nil || target.flags&(flagDead|flagHidden) != 0 {
-		p.setSettlementOutcome(slotIdx, settlementFalse)
-		return
-	}
-	if cmd.kind != scrollCmdRevealFocus {
-		st.hadExplicitScroll = true
-	}
+func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, cmd scrollCommand, target *RenderNode, slotIdx int) {
 	if !p.verifyOnly && p.win != nil && slotIdx >= 0 && cmd.targetRef != nil {
 		p.win.scroll.pendingSettlements[slotIdx].targetNodeID = target.id
 	}

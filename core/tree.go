@@ -800,7 +800,10 @@ func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 		}
 		missing := bubble &^ p.dirty
 		if missing == 0 {
-			return
+			if crossedOverlay || !invalidatesScrollCache {
+				return
+			}
+			continue
 		}
 		p.dirty |= missing
 	}

@@ -259,7 +259,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)
 		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
-		p.win.settleFocusOnCommit(root, presentSt.hadExplicitScroll)
+		p.win.settleFocusOnCommit(root, presentSt.hadExplicitScroll, presentSt.suppressedFocusSeq)
 		if root == nil && len(p.win.mountedActions) > 0 {
 			p.tree.actionsDirty = true
 		}

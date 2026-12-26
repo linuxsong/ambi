@@ -845,7 +845,7 @@ func (w *Window) enterNewOverlaysOnCommit(
 	return curFocus, curVisible
 }
 
-func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool) {
+func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, suppressedFocusSeq uint64) {
 	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
 		return
 	}
@@ -893,7 +893,7 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool) {
 	if curFocus != 0 && curFocus != startFocus {
 		shouldReveal := !hadExplicitScroll
 		if intentHandled {
-			shouldReveal = intentSeq > w.scroll.suppressedFocusSeq
+			shouldReveal = intentSeq > suppressedFocusSeq
 		}
 		if shouldReveal {
 			w.enqueueRevealFocus(curFocus)

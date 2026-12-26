@@ -633,6 +633,8 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 		app.removeWindowActions(win)
 	}
 	win.input.retireAll(deliverySilent)
+	closeTok := pushActiveUIApp(app)
+	defer popActiveUIApp(closeTok)
 	batchTok := app.beginBatch()
 	batchEnded := false
 	endCloseBatch := func(ok bool) {

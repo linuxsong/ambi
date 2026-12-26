@@ -269,3 +269,103 @@ func TestHeadlessMultiWindowIsolationNonSettleableAndPendingVerify(t *testing.T)
 		t.Fatalf("t1 = %+v (err=%v), want w1-posted", info1.Text, err)
 	}
 }
+
+func TestHeadlessScrollAndTypeSettleSyncWithBlockedAsync(t *testing.T) {
+	gate := make(chan struct{})
+	ctrl := core.NewScrollController()
+	fieldState := core.NewTextFieldState("")
+	taskDone := core.NewState("pending")
+
+	var rows []core.Element
+	for range 20 {
+		rows = append(rows, core.Div().Style(core.NewStyle().Height(30).Build()))
+	}
+
+	root := core.Mount(func(ic *core.InitContext) *resourceDemoComp {
+		c := &resourceDemoComp{gate: gate}
+		c.res = core.NewResource(
+			ic,
+			func(core.ReadContext) (int, bool) { return 1, true },
+			func(ctx core.ResourceContext, k int) (string, error) {
+				select {
+				case <-gate:
+					return fmt.Sprintf("loaded-%d", k), nil
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			},
+		)
+		return c
+	})
+
+	combined := core.Func(func(cx *core.Cx) core.Element {
+		_ = taskDone.Get(cx)
+		return core.Column(
+			core.ScrollView(core.ScrollViewSpec{
+				Axis:       core.ScrollAxisVertical,
+				Controller: ctrl,
+				Child:      core.Column(rows...),
+			}).ID("sv").Style(core.NewStyle().Width(200).Height(100).Build()),
+			core.EditableText(core.EditableTextSpec{
+				State:      fieldState,
+				LineLimits: core.SingleLine(),
+			}).ID("ed").Style(core.NewStyle().Width(200).Height(32).Build()),
+			root,
+		)
+	})
+
+	h := dev.NewHeadless(combined, dev.WithSize(300, 240), dev.WithVerifyIncremental(true))
+	defer h.Close()
+
+	// Also start a blocked Cx.Task alongside the blocked Resource fetcher.
+	h.Window().Run(func(cx *core.Cx) {
+		cx.Task("blocked-bg", func(ctx core.TaskContext) func(*core.Cx) {
+			select {
+			case <-gate:
+				return func(*core.Cx) { taskDone.Set("done") }
+			case <-ctx.Done():
+				return nil
+			}
+		})
+	})
+
+	// Scroll uses SettleSync: converges scroll offset immediately without waiting on gate or timing out.
+	h.Scroll(50, 50, 0, 60)
+	svInfo, err := dev.Inspect(h, "sv")
+	if err != nil || svInfo.Scroll == nil || svInfo.Scroll.Offset.Y != 60 {
+		t.Fatalf("Scroll while async blocked: info=%+v err=%v, want Offset.Y=60", svInfo.Scroll, err)
+	}
+	if len(h.Errors()) != 0 {
+		t.Fatalf("Scroll while async blocked recorded errors: %v", h.Errors())
+	}
+
+	// Type uses SettleSync: converges edited text immediately without waiting on gate or timing out.
+	edInfo, err := dev.Inspect(h, "ed")
+	if err != nil {
+		t.Fatalf("Inspect(ed) err = %v", err)
+	}
+	h.Focus(edInfo.NodeID)
+	h.Frame()
+	h.Type("hi")
+	gotText, caret, anchor, ok := h.FieldText("ed")
+	if !ok || gotText != "hi" || caret != 2 || anchor != 2 {
+		t.Fatalf("Type while async blocked: got=(%q,%d,%d,%v), want (\"hi\",2,2,true)", gotText, caret, anchor, ok)
+	}
+	if len(h.Errors()) != 0 {
+		t.Fatalf("Type while async blocked recorded errors: %v", h.Errors())
+	}
+
+	// Release gate and settle both Resource and Cx.Task cleanly.
+	close(gate)
+	h.Settle()
+	stInfo, err := dev.Inspect(h, "status")
+	if err != nil || stInfo.Text == nil || stInfo.Text.Content != "Ready:loaded-1" {
+		t.Fatalf("Resource after Settle = %+v (err=%v), want Ready:loaded-1", stInfo.Text, err)
+	}
+	if taskDone.Peek() != "done" {
+		t.Fatalf("taskDone = %q, want done", taskDone.Peek())
+	}
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after Settle = %v, want nil", err)
+	}
+}

@@ -9,15 +9,16 @@ func (h *Headless) SendText(text string) {
 	h.handle.SendText(text)
 }
 
-// Type injects text grapheme-by-grapheme via TypeText and calls Settle once
-// without advancing the manual clock. Calling Type from a non-settleable
-// context panics; use SendText there.
+// Type injects text grapheme-by-grapheme via TypeText and settles synchronous
+// frame work once without advancing the manual clock or waiting for background
+// Cx.Task/Resource[T] work. Calling Type from a non-settleable context panics;
+// use SendText there.
 func (h *Headless) Type(text string) {
 	if h.isNil() {
 		return
 	}
 	h.handle.TypeText(text)
-	h.Settle()
+	h.handle.SettleSync()
 }
 
 // FieldText returns the text, caret focus byte offset, and selection anchor

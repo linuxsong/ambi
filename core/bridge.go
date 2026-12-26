@@ -679,6 +679,7 @@ func (a *App) finishCloseApp(firstPanic any) {
 
 	for _, w := range slices.Clone(a.windows) {
 		if w != nil {
+			w.closeCanvasResources()
 			w.timers.closeAll()
 			w.async.cancelAllTasks()
 			if w.pipeline != nil && w.pipeline.tree != nil {
@@ -735,6 +736,7 @@ func (a *App) closeApp() {
 		}
 		if !w.closed {
 			w.closed = true
+			w.closeCanvasResources()
 			w.timers.closeAll()
 			w.async.cancelAllTasks()
 			dropped := a.closeWindowExternalPosts(w)

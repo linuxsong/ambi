@@ -1603,7 +1603,8 @@ func TestAppCloseConcurrentDuringCanvasPaintNoRace(t *testing.T) {
 		t.Fatal("app.postExternal(app.closeApp) rejected on live app")
 	}
 
-	// UI thread drains external posts, executing closeApp() synchronously to close hc and release Canvas resources.
+	// UI thread drains external posts, executing queued app.closeApp() synchronously
+	// to close hc, release Canvas subscriptions, and mark the App closed.
 	app.drainExternalPosts()
 	if app.isAlive() || !hc.win.closed {
 		t.Fatalf("post-drain closeApp state: alive=%v winClosed=%v, want false/true", app.isAlive(), hc.win.closed)
@@ -1618,6 +1619,71 @@ func TestAppCloseConcurrentDuringCanvasPaintNoRace(t *testing.T) {
 	}
 	// Idempotent hc.Close() after closeApp().
 	hc.Close()
+}
+
+func TestAppCloseFallbackClosesCanvasResources(t *testing.T) {
+	t.Parallel()
+
+	app := NewApp()
+	imgNoCloseSelf := NewImage(makeTestRGBA(8, 8, 41))
+	imgResidual := NewImage(makeTestRGBA(8, 8, 42))
+
+	makeCanvasRoot := func(img *ImageData) Element {
+		return Canvas(func(p *Painter) {
+			p.DrawImage(img, Rect{Width: 40, Height: 40})
+			p.FillPath(NewPath().MoveTo(2, 2).LineTo(24, 8).LineTo(8, 24).Close(), RGB(0x336699))
+		}).Style(NewStyle().Width(80).Height(80).Build())
+	}
+
+	hc1 := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:    app,
+		Width:  100,
+		Height: 100,
+		Root:   makeCanvasRoot(imgNoCloseSelf),
+	})
+	hc2 := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:    app,
+		Width:  100,
+		Height: 100,
+		Root:   makeCanvasRoot(imgResidual),
+	})
+	if imgNoCloseSelf.subCount() != 1 || imgResidual.subCount() != 1 {
+		t.Fatalf("initial subCounts = (%d, %d), want (1, 1)", imgNoCloseSelf.subCount(), imgResidual.subCount())
+	}
+
+	// Simulate two non-headless/fallback teardown paths:
+	// 1. hc1 has no closeSelf callback -> hits closeApp() direct fallback branch.
+	// 2. hc2 has a no-op closeSelf -> stays in app.windows until finishCloseApp() cleans it up.
+	hc1.win.closeSelf = nil
+	hc2.win.closeSelf = func() {}
+
+	app.closeApp()
+
+	if app.isAlive() {
+		t.Fatal("app still alive after closeApp()")
+	}
+	if !hc1.win.closed {
+		t.Fatal("hc1.win.closed = false, want true via closeApp fallback")
+	}
+	if got := imgNoCloseSelf.subCount(); got != 0 {
+		t.Fatalf("imgNoCloseSelf.subCount() = %d, want 0", got)
+	}
+	if hc1.win.pipeline.paths != nil {
+		t.Fatal("hc1.win.pipeline.paths != nil after closeApp fallback")
+	}
+	if got := imgResidual.subCount(); got != 0 {
+		t.Fatalf("imgResidual.subCount() = %d, want 0 via finishCloseApp fallback", got)
+	}
+	if hc2.win.pipeline.paths != nil {
+		t.Fatal("hc2.win.pipeline.paths != nil after finishCloseApp fallback")
+	}
+
+	// Clean up test font handles owned by the bypassed headless shells.
+	if hc1.win.fonts != nil {
+		hc1.win.fonts.Close()
+		hc1.win.fonts = nil
+	}
+	hc2.Close()
 }
 
 func waitForExtQueue(t *testing.T, app *App) {

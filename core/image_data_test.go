@@ -700,6 +700,63 @@ func TestActiveUIAppsCrossGIDOverflowAndNestedBatch(t *testing.T) {
 			t.Fatalf("activeUIApps leaked after nested Batch/Run: (%p, %v)", act, found)
 		}
 
+		// 6b. P1-1: Closing hcB inside appA.Batch and inside 3-level appC -> appA -> hcB.Close()
+		// MUST keep activeUIApps LIFO balanced across closeInternal's endCloseBatch and finalizeClose
+		// (never clobbering appA or erasing outer appC).
+		appC := NewApp()
+		defer appC.closeApp()
+		var hookSeenApp2, hookSeenApp3 *App
+		hcBClose2 := newTestHeadless(t, corebridge.HeadlessConfig{App: appB, Width: 60, Height: 60, Root: Div()})
+		hcBClose3 := newTestHeadless(t, corebridge.HeadlessConfig{App: appB, Width: 60, Height: 60, Root: Div()})
+		detachCloseHook, err := appB.newBridgeHandle().AttachAgentHook(&asyncTestAgentHook{
+			onRemoved: func(w any) {
+				act, _ := currentActiveUIApp(gid)
+				switch w {
+				case hcBClose2.win:
+					hookSeenApp2 = act
+					assertNotDirectlyDirty("OnWindowRemoved(2-level close)", 40)
+				case hcBClose3.win:
+					hookSeenApp3 = act
+					assertNotDirectlyDirty("OnWindowRemoved(3-level close)", 41)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("AttachAgentHook failed: %v", err)
+		}
+		defer detachCloseHook()
+
+		var afterCloseInA *App
+		appA.Batch(func() {
+			hcBClose2.Close()
+			afterCloseInA, _ = currentActiveUIApp(gid)
+		})
+		if hookSeenApp2 != appB || afterCloseInA != appA {
+			t.Fatalf("2-level appA.Batch->hcB.Close activeUIApp mismatch: hook=%p(want %p) after=%p(want %p)",
+				hookSeenApp2, appB, afterCloseInA, appA)
+		}
+		if act, found := currentActiveUIApp(gid); found || act != nil {
+			t.Fatalf("activeUIApps leaked after 2-level close: (%p, %v)", act, found)
+		}
+		hcA.Frame()
+
+		var afterClose3InA, afterAInC *App
+		appC.Batch(func() {
+			appA.Batch(func() {
+				hcBClose3.Close()
+				afterClose3InA, _ = currentActiveUIApp(gid)
+			})
+			afterAInC, _ = currentActiveUIApp(gid)
+		})
+		if hookSeenApp3 != appB || afterClose3InA != appA || afterAInC != appC {
+			t.Fatalf("3-level appC->appA->hcB.Close activeUIApp mismatch: hook=%p(want %p) inA=%p(want %p) inC=%p(want %p)",
+				hookSeenApp3, appB, afterClose3InA, appA, afterAInC, appC)
+		}
+		if act, found := currentActiveUIApp(gid); found || act != nil {
+			t.Fatalf("activeUIApps leaked after 3-level close: (%p, %v)", act, found)
+		}
+		hcA.Frame()
+
 		// 7. Synthetic foreign App.uiGID forces extPosts.queue routing.
 		origGID := appA.uiGID.Swap(gid + 777777)
 		appA.postMu.Lock()

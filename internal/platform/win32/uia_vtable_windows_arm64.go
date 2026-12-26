@@ -1,0 +1,333 @@
+//go:build windows && arm64
+
+package win32
+
+import (
+	"math"
+	"syscall"
+	"unsafe"
+)
+
+// uiaARM64Frame is packed on the native stack by uiaARM64CommonEntry and
+// copied by value on entry to uiaARM64Dispatch so no stack pointer escapes.
+type uiaARM64Frame struct {
+	dispatchID uint64     // 0
+	r          [5]uintptr // 8..40
+	f0         float64    // 48
+	f1         float64    // 56
+}
+
+var (
+	_ = [1]struct{}{}[unsafe.Offsetof(uiaARM64Frame{}.dispatchID)-0]
+	_ = [1]struct{}{}[unsafe.Offsetof(uiaARM64Frame{}.r)-8]
+	_ = [1]struct{}{}[unsafe.Offsetof(uiaARM64Frame{}.f0)-48]
+	_ = [1]struct{}{}[unsafe.Offsetof(uiaARM64Frame{}.f1)-56]
+	_ = [1]struct{}{}[unsafe.Sizeof(uiaARM64Frame{})-64]
+)
+
+var uiaARM64DispatchCB uintptr //nolint:unused // Referenced by uia_trampoline_windows_arm64.s.
+
+const (
+	uiaMethodCountSimple         = 7
+	uiaMethodCountFragment       = 9
+	uiaMethodCountFragmentRoot   = 5
+	uiaMethodCountInvoke         = 4
+	uiaMethodCountToggle         = 5
+	uiaMethodCountSelection      = 6
+	uiaMethodCountSelectionItem  = 8
+	uiaMethodCountExpandCollapse = 6
+	uiaMethodCountValue          = 6
+	uiaMethodCountRangeValue     = 10
+	uiaMethodCountGrid           = 6
+	uiaMethodCountGridItem       = 8
+	uiaMethodCountTable          = 6
+	uiaMethodCountTableItem      = 5
+	uiaMethodCountWindow         = 12
+	uiaMethodCountTextProvider2  = 11
+	uiaMethodCountTextRange      = 21
+)
+
+func uiaHandleTextRangeFromPointCoords(this, xBits, yBits, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotTextProvider2))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		x := math.Float64frombits(uint64(xBits))
+		y := math.Float64frombits(uint64(yBits))
+		return uintptr(h.textRangeFromPoint(x, y, (*uintptr)(addrPointer(out))))
+	})
+}
+
+func uiaARM64FillStubs(dst *[uiaTotalDispatchCount]uintptr)
+
+type uiaARM64DispatchKind uint8
+
+const (
+	uiaA64StubNoOut uiaARM64DispatchKind = iota
+	uiaA64StubOutPtr
+	uiaA64StubOutI32
+	uiaA64StubOutF64
+	uiaA64Custom
+)
+
+type uiaARM64VtableRange struct {
+	slot  int
+	start int
+	count int
+}
+
+var uiaARM64NodeRanges = [...]uiaARM64VtableRange{
+	{uiaSlotSimple, 0, uiaMethodCountSimple},
+	{uiaSlotFragment, 7, uiaMethodCountFragment},
+	{uiaSlotFragmentRoot, 16, uiaMethodCountFragmentRoot},
+	{uiaSlotInvoke, 21, uiaMethodCountInvoke},
+	{uiaSlotToggle, 25, uiaMethodCountToggle},
+	{uiaSlotSelection, 30, uiaMethodCountSelection},
+	{uiaSlotSelectionItem, 36, uiaMethodCountSelectionItem},
+	{uiaSlotExpandCollapse, 44, uiaMethodCountExpandCollapse},
+	{uiaSlotValue, 50, uiaMethodCountValue},
+	{uiaSlotRangeValue, 56, uiaMethodCountRangeValue},
+	{uiaSlotGrid, 66, uiaMethodCountGrid},
+	{uiaSlotGridItem, 72, uiaMethodCountGridItem},
+	{uiaSlotTable, 80, uiaMethodCountTable},
+	{uiaSlotTableItem, 86, uiaMethodCountTableItem},
+	{uiaSlotWindow, 91, uiaMethodCountWindow},
+	{uiaSlotTextProvider2, 103, uiaMethodCountTextProvider2},
+}
+
+const uiaARM64RangeStart = 114
+
+type uiaARM64MethodEntry struct {
+	slot   int
+	method int
+	kind   uiaARM64DispatchKind
+	outArg int
+}
+
+var uiaARM64DispatchTable = buildUIAArm64DispatchTable()
+
+func buildUIAArm64DispatchTable() [uiaTotalDispatchCount]uiaARM64MethodEntry {
+	var tbl [uiaTotalDispatchCount]uiaARM64MethodEntry
+	for _, vr := range uiaARM64NodeRanges {
+		for m := range vr.count {
+			tbl[vr.start+m] = uiaARM64MethodEntry{
+				slot:   vr.slot,
+				method: m,
+				kind:   uiaA64Custom,
+			}
+		}
+	}
+	for m := range uiaMethodCountTextRange {
+		tbl[uiaARM64RangeStart+m] = uiaARM64MethodEntry{
+			slot:   -1,
+			method: m,
+			kind:   uiaA64Custom,
+		}
+	}
+	mark := func(id int, kind uiaARM64DispatchKind, outArg int) {
+		tbl[id].kind = kind
+		tbl[id].outArg = outArg
+	}
+	// Fragment stubs
+	mark(10, uiaA64StubOutPtr, 2)
+	mark(11, uiaA64StubOutPtr, 1)
+	mark(13, uiaA64StubOutPtr, 1)
+	mark(14, uiaA64StubNoOut, 0)
+	// FragmentRoot
+	mark(20, uiaA64StubOutPtr, 1)
+	// Invoke / Toggle
+	mark(24, uiaA64StubNoOut, 0)
+	mark(28, uiaA64StubNoOut, 0)
+	mark(29, uiaA64StubOutI32, 1)
+	// Selection / SelectionItem
+	mark(33, uiaA64StubOutPtr, 1)
+	mark(34, uiaA64StubOutI32, 1)
+	mark(35, uiaA64StubOutI32, 1)
+	mark(39, uiaA64StubNoOut, 0)
+	mark(40, uiaA64StubNoOut, 0)
+	mark(41, uiaA64StubNoOut, 0)
+	mark(42, uiaA64StubOutI32, 1)
+	mark(43, uiaA64StubOutPtr, 1)
+	// ExpandCollapse / Value / RangeValue
+	mark(47, uiaA64StubNoOut, 0)
+	mark(48, uiaA64StubNoOut, 0)
+	mark(49, uiaA64StubOutI32, 1)
+	mark(55, uiaA64StubOutI32, 1)
+	mark(61, uiaA64StubOutI32, 1)
+	mark(62, uiaA64StubOutF64, 1)
+	mark(63, uiaA64StubOutF64, 1)
+	mark(64, uiaA64StubOutF64, 1)
+	mark(65, uiaA64StubOutF64, 1)
+	// Grid / GridItem / Table / TableItem
+	mark(69, uiaA64StubOutPtr, 3)
+	mark(70, uiaA64StubOutI32, 1)
+	mark(71, uiaA64StubOutI32, 1)
+	mark(75, uiaA64StubOutI32, 1)
+	mark(76, uiaA64StubOutI32, 1)
+	mark(77, uiaA64StubOutI32, 1)
+	mark(78, uiaA64StubOutI32, 1)
+	mark(79, uiaA64StubOutPtr, 1)
+	mark(83, uiaA64StubOutPtr, 1)
+	mark(84, uiaA64StubOutPtr, 1)
+	mark(85, uiaA64StubOutI32, 1)
+	mark(89, uiaA64StubOutPtr, 1)
+	mark(90, uiaA64StubOutPtr, 1)
+	// Window
+	mark(94, uiaA64StubNoOut, 0)
+	mark(95, uiaA64StubNoOut, 0)
+	mark(96, uiaA64StubOutI32, 2)
+	mark(97, uiaA64StubOutI32, 1)
+	mark(98, uiaA64StubOutI32, 1)
+	mark(99, uiaA64StubOutI32, 1)
+	mark(100, uiaA64StubOutI32, 1)
+	mark(101, uiaA64StubOutI32, 1)
+	mark(102, uiaA64StubOutI32, 1)
+	// TextProvider2 stubs
+	mark(108, uiaA64StubOutPtr, 2)
+	mark(112, uiaA64StubOutPtr, 2)
+	// TextRange stubs
+	mark(117, uiaA64StubOutPtr, 1)
+	mark(118, uiaA64StubOutI32, 2)
+	mark(119, uiaA64StubOutI32, 4)
+	mark(120, uiaA64StubNoOut, 0)
+	mark(128, uiaA64StubOutI32, 4)
+	mark(129, uiaA64StubNoOut, 0)
+	mark(130, uiaA64StubNoOut, 0)
+	mark(131, uiaA64StubNoOut, 0)
+	mark(132, uiaA64StubNoOut, 0)
+	mark(133, uiaA64StubNoOut, 0)
+	return tbl
+}
+
+func uiaARM64Dispatch(framePtr uintptr) uintptr {
+	f := *(*uiaARM64Frame)(addrPointer(framePtr))
+	if f.dispatchID >= uiaTotalDispatchCount {
+		return uiaGuardedHRESULT(nil, func() uintptr { return uintptr(uiaENotImpl) })
+	}
+	entry := uiaARM64DispatchTable[f.dispatchID]
+	if entry.slot < 0 {
+		return uiaARM64DispatchRange(entry, &f)
+	}
+	return uiaARM64DispatchNode(entry, &f)
+}
+
+func uiaARM64DispatchNode(entry uiaARM64MethodEntry, f *uiaARM64Frame) uintptr {
+	switch entry.method {
+	case unknownQueryInterface:
+		return uiaNodeQI(f.r[0], entry.slot, f.r[1], f.r[2])
+	case unknownAddRef:
+		return uiaNodeAddRef(f.r[0], entry.slot)
+	case unknownRelease:
+		return uiaNodeRelease(f.r[0], entry.slot)
+	}
+	switch entry.kind {
+	case uiaA64StubNoOut:
+		return uiaHandleNodeStubNoOut(f.r[0], entry.slot)
+	case uiaA64StubOutPtr:
+		return uiaHandleNodeStubOutPtr(f.r[0], entry.slot, f.r[entry.outArg])
+	case uiaA64StubOutI32:
+		return uiaHandleNodeStubOutI32(f.r[0], entry.slot, f.r[entry.outArg])
+	case uiaA64StubOutF64:
+		return uiaHandleRangeValueStubOutF64(f.r[0], f.r[entry.outArg])
+	case uiaA64Custom:
+	}
+	switch f.dispatchID {
+	case 3:
+		return uiaHandleGetProviderOptions(f.r[0], f.r[1])
+	case 4:
+		return uiaHandleGetPatternProvider(f.r[0], f.r[1], f.r[2])
+	case 5:
+		return uiaHandleGetPropertyValue(f.r[0], f.r[1], f.r[2])
+	case 6:
+		return uiaHandleGetHostRawElementProvider(f.r[0], f.r[1])
+	case 12:
+		return uiaHandleGetBoundingRectangle(f.r[0], f.r[1])
+	case 15:
+		return uiaHandleGetFragmentRoot(f.r[0], f.r[1])
+	case 19:
+		// AAPCS64: X0=this, D0=x, D1=y, X1=out
+		return uiaHandleElemFromPointBits(f.r[0], uintptr(math.Float64bits(f.f0)), uintptr(math.Float64bits(f.f1)), f.r[1])
+	case 53:
+		return uiaHandleValueSetValue(f.r[0], f.r[1])
+	case 54:
+		return uiaHandleValueGetValue(f.r[0], f.r[1])
+	case 59:
+		// AAPCS64: X0=this, D0=val
+		return uiaHandleRangeSetValBits(f.r[0], uintptr(math.Float64bits(f.f0)))
+	case 60:
+		return uiaHandleRangeGetValue(f.r[0], f.r[1])
+	case 106, 107:
+		return uiaHandleTextEmptySafeArray(f.r[0], f.r[1])
+	case 109:
+		// AAPCS64: X0=this, D0=pt.x, D1=pt.y (HFA), X1=out
+		return uiaHandleTextRangeFromPointCoords(f.r[0], uintptr(math.Float64bits(f.f0)), uintptr(math.Float64bits(f.f1)), f.r[1])
+	case 110:
+		return uiaHandleTextGetDocumentRange(f.r[0], f.r[1])
+	case 111:
+		return uiaHandleTextSupportedSelection(f.r[0], f.r[1])
+	case 113:
+		return uiaHandleTextGetCaretRange(f.r[0], f.r[1], f.r[2])
+	default:
+		return uiaGuardedHRESULT(nil, func() uintptr { return uintptr(uiaENotImpl) })
+	}
+}
+
+func uiaARM64DispatchRange(entry uiaARM64MethodEntry, f *uiaARM64Frame) uintptr {
+	switch entry.method {
+	case unknownQueryInterface:
+		return uiaRangeQI(f.r[0], f.r[1], f.r[2])
+	case unknownAddRef:
+		return uiaRangeAddRef(f.r[0])
+	case unknownRelease:
+		return uiaRangeRelease(f.r[0])
+	}
+	switch entry.kind {
+	case uiaA64StubNoOut:
+		return uiaHandleRangeStubNoOut(f.r[0])
+	case uiaA64StubOutPtr:
+		return uiaHandleRangeStubOutPtr(f.r[0], f.r[entry.outArg])
+	case uiaA64StubOutI32:
+		return uiaHandleRangeStubOutI32(f.r[0], f.r[entry.outArg])
+	default:
+	}
+	switch f.dispatchID {
+	case 121:
+		// FindAttribute: X0=this, W1=attrID, X2=&VARIANT, W3=backward, X4=out
+		return uiaHandleRangeFindAttribute(f.r[0], f.r[1], f.r[2], f.r[3], f.r[4])
+	case 122:
+		return uiaHandleRangeFindText(f.r[0], f.r[1], f.r[2], f.r[3], f.r[4])
+	case 123:
+		return uiaHandleRangeStubVariant(f.r[0], f.r[2])
+	case 124:
+		return uiaHandleRangeGetBoundingRectangles(f.r[0], f.r[1])
+	case 125:
+		return uiaHandleRangeGetEnclosingElement(f.r[0], f.r[1])
+	case 126:
+		return uiaHandleRangeGetText(f.r[0], f.r[1], f.r[2])
+	case 127:
+		return uiaHandleRangeMove(f.r[0], f.r[1], f.r[2], f.r[3])
+	case 134:
+		return uiaHandleRangeGetChildren(f.r[0], f.r[1])
+	default:
+		return uiaGuardedHRESULT(nil, func() uintptr { return uintptr(uiaENotImpl) })
+	}
+}
+
+func initUIAVtables() uiaVtableBundle {
+	// Publish the single shared NewCallback target before any vtable is exposed.
+	uiaARM64DispatchCB = syscall.NewCallback(uiaARM64Dispatch)
+	var stubs [uiaTotalDispatchCount]uintptr
+	uiaARM64FillStubs(&stubs)
+
+	var b uiaVtableBundle
+	for _, vr := range uiaARM64NodeRanges {
+		b.nodes[vr.slot] = allocOffHeapVtable(stubs[vr.start : vr.start+vr.count])
+	}
+	b.textRange = allocOffHeapVtable(stubs[uiaARM64RangeStart : uiaARM64RangeStart+uiaMethodCountTextRange])
+	b.slotsUsed = 1
+	return b
+}

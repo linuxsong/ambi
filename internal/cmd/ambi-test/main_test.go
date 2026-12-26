@@ -4984,6 +4984,37 @@ echo 0
 	if err != nil || !strings.Contains(string(runCmdData), "set AMBI_REQUIRE_GPU=1\r\n") {
 		t.Fatalf("run.cmd missing set AMBI_REQUIRE_GPU=1: err=%v\n%s", err, runCmdData)
 	}
+	if !strings.Contains(string(runCmdData), "AMBI_VM_ARCH=amd64\r\n") {
+		t.Fatalf("run.cmd missing AMBI_VM_ARCH=amd64:\n%s", runCmdData)
+	}
+	if !strings.Contains(string(runCmdData), "missing accesskit.dll") {
+		t.Fatalf("default amd64 run.cmd missing accesskit.dll check:\n%s", runCmdData)
+	}
+
+	// Verify AMBI_VM_ARCH rejects unsupported architectures.
+	vmBadArchEnv := append([]string{"AMBI_VM_ARCH=riscv64"}, vmEnv...)
+	if rc, out := run("scripts/windows/vm-test.sh", nil, vmBadArchEnv); rc != 1 || !strings.Contains(out, "AMBI_VM_ARCH must be amd64 or arm64") {
+		t.Fatalf("vm-test invalid arch rc=%d, want 1\n%s", rc, out)
+	}
+
+	// Verify AMBI_VM_ARCH=arm64 skips x64 DLL staging/checks and forwards GOARCH=arm64.
+	arm64RunCmdOut := filepath.Join(t.TempDir(), "run-arm64.cmd")
+	vmArm64Env := append([]string{"AMBI_VM_ARCH=arm64", "AMBI_VM_GO_TAGS=ambi_metrics", "MOCK_RUN_CMD_OUT=" + arm64RunCmdOut}, vmEnv...)
+	if rc, out := run("scripts/windows/vm-test.sh", nil, vmArm64Env); rc != 0 || !strings.Contains(out, "passed") {
+		t.Fatalf("vm-test arm64 rc=%d, want 0\n%s", rc, out)
+	}
+	arm64RunCmd, err := os.ReadFile(arm64RunCmdOut)
+	if err != nil {
+		t.Fatalf("read arm64 run.cmd: %v", err)
+	}
+	arm64Text := string(arm64RunCmd)
+	if !strings.Contains(arm64Text, "echo AMBI_VM_ARCH=arm64\r\n") {
+		t.Fatalf("arm64 run.cmd missing AMBI_VM_ARCH=arm64:\n%s", arm64Text)
+	}
+	if strings.Contains(arm64Text, "set AMBI_REQUIRE_GPU=1") || strings.Contains(arm64Text, "accesskit.dll") {
+		t.Fatalf("arm64 run.cmd unexpectedly requires x64 GPU/AccessKit DLLs:\n%s", arm64Text)
+	}
+
 	vmSkipEnv := append([]string{"MOCK_VM_RESULT=### pkg\n    render_test.go:45: gpu unavailable: no GPU adapter\nPASS\n"}, vmEnv...)
 	if rc, out := run("scripts/windows/vm-test.sh", nil, vmSkipEnv); rc != 1 || !strings.Contains(out, "skipped or degraded without GPU") {
 		t.Fatalf("vm-test gpu unavailable skip rc=%d, want 1\n%s", rc, out)

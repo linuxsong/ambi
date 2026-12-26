@@ -48,6 +48,8 @@
 # Environment:
 #   AMBI_VM_DIR              images, ISO and logs (default ~/Library/Caches/
 #                            ambi/windows-vm on macOS, ~/.cache/... elsewhere)
+#   AMBI_VM_ARCH             guest test binary architecture: amd64 (default) or arm64
+#   AMBI_VM_GO_TAGS          optional comma-separated Go build tags passed via -tags
 #   AMBI_WINDOWS_ISO         a Windows 11 Arm64 ISO to install from
 #   AMBI_WINDOWS_LOCALE      language of that ISO (default en-US, the one
 #                            downloaded)
@@ -98,6 +100,11 @@ memory=${AMBI_VM_MEMORY:-8G}
 # Windows on Arm expects GICv3; QEMU defaults to GICv2 for up to 8 CPUs.
 machine=${AMBI_VM_MACHINE:-virt,gic-version=3}
 run_timeout=${AMBI_VM_TIMEOUT:-1800}
+vm_arch=${AMBI_VM_ARCH:-amd64}
+go_tags=()
+if [[ -n ${AMBI_VM_GO_TAGS:-} ]]; then
+	go_tags=(-tags "$AMBI_VM_GO_TAGS")
+fi
 base=$dir/windows.qcow2
 base_vars=$dir/windows-vars.fd
 # mtools checks disk geometry, which a plain image file does not have.
@@ -443,15 +450,19 @@ build_job() {
 	local job=$work/job/ambi-job list path pkgdir rel exe f module files app
 	local tags=()
 	local webview_dir=third_party/webview2/windows-amd64 accesskit_dir=third_party/accesskit/windows-amd64
-	local dll webview_dll accesskit_dll wgpu_src accesskit_src webview_src
-	stage_dep wgpu wgpu/windows-amd64/wgpu_native.dll dll
-	stage_dep webview2 webview2/windows-amd64/WebView2Loader.dll webview_dll
-	stage_dep accesskit accesskit/windows-amd64/accesskit.dll accesskit_dll
-	wgpu_src=${dll%/*}
-	webview_src=${webview_dll%/*}
-	accesskit_src=${accesskit_dll%/*}
-	mkdir -p "$job/bin" "$job/src/third_party/wgpu/windows-amd64" "$job/src/$webview_dir" "$job/src/$accesskit_dir"
-	list=$(GOOS=windows GOARCH=amd64 go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}} {{.Dir}}{{end}}' "$@" | sed '/^$/d')
+	local dll= webview_dll= accesskit_dll= wgpu_src= accesskit_src= webview_src=
+	if [[ $vm_arch == amd64 ]]; then
+		stage_dep wgpu wgpu/windows-amd64/wgpu_native.dll dll
+		stage_dep webview2 webview2/windows-amd64/WebView2Loader.dll webview_dll
+		stage_dep accesskit accesskit/windows-amd64/accesskit.dll accesskit_dll
+		wgpu_src=${dll%/*}
+		webview_src=${webview_dll%/*}
+		accesskit_src=${accesskit_dll%/*}
+		mkdir -p "$job/bin" "$job/src/third_party/wgpu/windows-amd64" "$job/src/$webview_dir" "$job/src/$accesskit_dir"
+	else
+		mkdir -p "$job/bin" "$job/src"
+	fi
+	list=$(GOOS=windows GOARCH="$vm_arch" go list ${go_tags[@]+"${go_tags[@]}"} -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}} {{.Dir}}{{end}}' "$@" | sed '/^$/d')
 	[[ $list ]] || die "no test files in $*"
 	# Tests read their sources and testdata (also a parent's) relative to the
 	# package directory. docs/ is left out: FAT may not keep its file names.
@@ -460,23 +471,28 @@ build_job() {
 		mkdir -p "$job/src/$(dirname "$f")"
 		cp "$f" "$job/src/$f"
 	done
-	cp "$dll" "$job/src/third_party/wgpu/windows-amd64/"
-	cp "$webview_dll" "$job/src/$webview_dir/"
-	cp "$accesskit_dll" "$job/src/$accesskit_dir/"
-	cp "$accesskit_src/VERSION" "$job/src/$accesskit_dir/"
-	cp "$accesskit_src/VERSION" "$job/src/$accesskit_dir/accesskit.dll.VERSION"
-	cp "$accesskit_dll" "$job/bin/accesskit.dll"
-	cp "$accesskit_src/VERSION" "$job/bin/accesskit.dll.VERSION"
+	if [[ $vm_arch == amd64 ]]; then
+		cp "$dll" "$job/src/third_party/wgpu/windows-amd64/"
+		cp "$webview_dll" "$job/src/$webview_dir/"
+		cp "$accesskit_dll" "$job/src/$accesskit_dir/"
+		cp "$accesskit_src/VERSION" "$job/src/$accesskit_dir/"
+		cp "$accesskit_src/VERSION" "$job/src/$accesskit_dir/accesskit.dll.VERSION"
+		cp "$accesskit_dll" "$job/bin/accesskit.dll"
+		cp "$accesskit_src/VERSION" "$job/bin/accesskit.dll.VERSION"
+	fi
 	# chcp 65001: cmd writes its own output (ver, its errors) in UTF-8 like
 	# the tests, not in the OEM code page of the guest's locale (GBK on a
 	# Chinese Windows).
-	printf '@echo off\r\nsetlocal\r\nchcp 65001 >nul\r\nset rc=0\r\nver\r\necho PROCESSOR_ARCHITECTURE=%%PROCESSOR_ARCHITECTURE%%\r\n' >"$job/run.cmd"
+	printf '@echo off\r\nsetlocal\r\nchcp 65001 >nul\r\nset rc=0\r\nver\r\necho PROCESSOR_ARCHITECTURE=%%PROCESSOR_ARCHITECTURE%%\r\necho AMBI_VM_ARCH=%s\r\n' "$vm_arch" >"$job/run.cmd"
 	# The job runs from a copy on the guest's system disk (D930); the job
 	# disk only brings the job in and takes result.log and exit-code.txt out.
 	printf 'set "work=%%SystemDrive%%\\ambi-job"\r\n' >>"$job/run.cmd"
 	# The agent runs in the auto-logon session, on the interactive desktop:
 	# the tests that open real windows and send them input run too.
-	printf 'set AMBI_GUI_TESTS=1\r\nset AMBI_REQUIRE_GPU=1\r\nset AMBI_GPU_ERROR_DIALOG=0\r\nset "AMBI_VM_SCREENSHOTS=%%~dp0screenshots"\r\nset "AMBI_VM_ARTIFACTS=%%~dp0artifacts"\r\n' >>"$job/run.cmd"
+	printf 'set AMBI_GUI_TESTS=1\r\nset AMBI_GPU_ERROR_DIALOG=0\r\nset "AMBI_VM_SCREENSHOTS=%%~dp0screenshots"\r\nset "AMBI_VM_ARTIFACTS=%%~dp0artifacts"\r\n' >>"$job/run.cmd"
+	if [[ $vm_arch == amd64 ]]; then
+		printf 'set AMBI_REQUIRE_GPU=1\r\n' >>"$job/run.cmd"
+	fi
 	# Keep the probe credentials in sync with vm-setup.cmd. Leave them
 	# unset on older images that lack the standard local account.
 	printf 'set AMBI_AGENT_PROBE_USER=\r\nset AMBI_AGENT_PROBE_PASSWORD=\r\nnet user ambi-probe >nul 2>&1\r\nif not errorlevel 1 (\r\n  set AMBI_AGENT_PROBE_USER=ambi-probe\r\n  set AMBI_AGENT_PROBE_PASSWORD=SocketVM-2026\r\n)\r\n' >>"$job/run.cmd"
@@ -484,6 +500,7 @@ build_job() {
 	# ones its Windows test files start are prebuilt into bin/e2e.
 	module=$(go list -m)
 	if grep -q "^$module/e2e " <<<"$list"; then
+		[[ $vm_arch == amd64 ]] || die "AMBI_VM_ARCH=$vm_arch does not support e2e (requires x64 native DLLs)"
 		mkdir -p "$job/bin/e2e"
 		# The guest has no Go or network. Give it the distributable zip
 		# itself so TestWindowsPackagedApp runs the extracted application.
@@ -546,15 +563,17 @@ build_job() {
 	# last-foreground.log.
 	cp "$here/vm-foreground.ps1" "$job/vm-foreground.ps1"
 	printf 'start "" /b powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%%~dp0vm-foreground.ps1" -Log "%%~dp0foreground.log" -Stop "%%~dp0foreground.stop" >nul 2>&1\r\n' >>"$job/run.cmd"
-	printf 'if not exist "%%work%%\\src\\third_party\\accesskit\\windows-amd64\\accesskit.dll" (echo vm-test: missing accesskit.dll in guest workspace & exit /b 1)\r\n' >>"$job/run.cmd"
-	printf 'if not exist "%%work%%\\src\\third_party\\accesskit\\windows-amd64\\accesskit.dll.VERSION" (echo vm-test: missing accesskit.dll.VERSION in guest workspace & exit /b 1)\r\n' >>"$job/run.cmd"
-	printf 'set /p AKVER=<"%%work%%\\src\\third_party\\accesskit\\windows-amd64\\accesskit.dll.VERSION"\r\necho ACCESSKIT_VERSION=%%AKVER%%\r\n' >>"$job/run.cmd"
+	if [[ $vm_arch == amd64 ]]; then
+		printf 'if not exist "%%work%%\\src\\third_party\\accesskit\\windows-amd64\\accesskit.dll" (echo vm-test: missing accesskit.dll in guest workspace & exit /b 1)\r\n' >>"$job/run.cmd"
+		printf 'if not exist "%%work%%\\src\\third_party\\accesskit\\windows-amd64\\accesskit.dll.VERSION" (echo vm-test: missing accesskit.dll.VERSION in guest workspace & exit /b 1)\r\n' >>"$job/run.cmd"
+		printf 'set /p AKVER=<"%%work%%\\src\\third_party\\accesskit\\windows-amd64\\accesskit.dll.VERSION"\r\necho ACCESSKIT_VERSION=%%AKVER%%\r\n' >>"$job/run.cmd"
+	fi
 	while read -r path pkgdir; do
 		rel=${pkgdir#"$root"}
 		rel=${rel#/}
 		exe=$(echo "${rel:-root}" | tr '/' '_').test.exe
 		log "building $path"
-		GOOS=windows GOARCH=amd64 go test -c -o "$job/bin/$exe" "$path"
+		GOOS=windows GOARCH="$vm_arch" go test -c ${go_tags[@]+"${go_tags[@]}"} -o "$job/bin/$exe" "$path"
 		# errorlevel 1 is false for the negative NTSTATUS codes of a crash.
 		# The start time matches the package to the times in foreground.log.
 		printf 'echo.\r\necho ### %s\r\necho started at %%time%%\r\ncd /d "%%work%%\\src\\%s"\r\n"%%work%%\\bin\\%s" -test.v -test.timeout=20m %s\r\nif %%errorlevel%% neq 0 set rc=1\r\n' \
@@ -664,6 +683,10 @@ run_job() {
 
 main() {
 	(($#)) || set -- ./...
+	case "$vm_arch" in
+	amd64 | arm64) ;;
+	*) die "AMBI_VM_ARCH must be amd64 or arm64 (got $vm_arch)" ;;
+	esac
 	# run.cmd hands the flags to cmd.exe, which pipes or redirects at | & < >
 	# and drops ^ outside double quotes: "-test.run A|B" would hang the run.
 	if [[ $(sed 's/"[^"]*"//g' <<<"${AMBI_VM_TEST_ARGS:-}") == *[\|\&\<\>^]* ]]; then

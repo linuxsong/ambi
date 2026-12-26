@@ -397,6 +397,23 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 				},
 			},
 			{
+				name: "tamper_overlay_last_match_sig_visual_root_id",
+				root: Column(
+					Overlay(OverlaySpec{
+						Modal: true,
+						Content: func(*Cx) Element {
+							return Div().Style(plainStyle)
+						},
+					}),
+				),
+				wantSub: "overlayCold lastMatchSig.visualRootID",
+				mutate: func(_ *testing.T, hc *headlessCore) {
+					tree := hc.win.pipeline.tree
+					ov := tree.arena.resolve(tree.overlays[0]).overlayCold()
+					ov.lastMatchSig.visualRootID = NodeID(999999)
+				},
+			},
+			{
 				name: "tamper_overlay_fault_boundary_id",
 				root: ErrorBoundary(
 					func(*Cx) Element {

@@ -397,4 +397,31 @@ func TestScenesEqualPixelEdgeCases(t *testing.T) {
 	if err := scenesEqual(a1, a2); err == nil {
 		t.Fatal("Alpha rect mismatch must fail")
 	}
+
+	// 7. P2-3: Oversized width (w > math.MaxInt/4) and int64 multiplication overflow (h-1)*stride must fail safely without panic.
+	hugeW := math.MaxInt/4 + 1
+	hugeRGBA := &image.RGBA{Rect: image.Rect(0, 0, hugeW, 2), Stride: math.MaxInt, Pix: make([]byte, 16)}
+	if err := scenesEqual(
+		&scene.Scene{Images: []scene.Image{{Src: hugeRGBA, Key: 1}}},
+		&scene.Scene{Images: []scene.Image{{Src: hugeRGBA, Key: 1}}},
+	); err == nil {
+		t.Fatal("oversized RGBA width (w > math.MaxInt/4) must mismatch safely")
+	}
+	overflowRGBA := &image.RGBA{Rect: image.Rect(0, 0, 2, math.MaxInt), Stride: math.MaxInt, Pix: make([]byte, 64)}
+	if err := scenesEqual(
+		&scene.Scene{Images: []scene.Image{{Src: overflowRGBA, Key: 1}}},
+		&scene.Scene{Images: []scene.Image{{Src: overflowRGBA, Key: 1}}},
+	); err == nil {
+		t.Fatal("RGBA with int64 (h-1)*stride overflow must mismatch safely")
+	}
+	overflowAlpha := &image.Alpha{Rect: image.Rect(0, 0, 2, math.MaxInt), Stride: math.MaxInt, Pix: make([]byte, 64)}
+	if err := scenesEqual(
+		&scene.Scene{Masks: []scene.Mask{{Src: overflowAlpha, Key: 1}}},
+		&scene.Scene{Masks: []scene.Mask{{Src: overflowAlpha, Key: 1}}},
+	); err == nil {
+		t.Fatal("Alpha with int64 (h-1)*stride overflow must mismatch safely")
+	}
+	if pixelBackingValid(16, 8, 10, 1, 8) {
+		t.Fatal("pixelBackingValid must reject firstOff+rowBytes > pixLen")
+	}
 }

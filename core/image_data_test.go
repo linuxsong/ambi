@@ -89,31 +89,44 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 				}).Style(NewStyle().Width(20).Height(20).Build())
 			}
 			wins[i] = newTestHeadless(t, corebridge.HeadlessConfig{
-				App:    app,
-				Width:  120,
-				Height: 40,
-				Root:   root,
+				App:                  app,
+				Width:                120,
+				Height:               40,
+				Root:                 root,
+				VerifyIncremental:    idx == 0,
+				VerifyIncrementalSet: idx == 0,
 			})
 		}
 		if got := img.subCount(); got != 5 {
 			t.Fatalf("img.subCount() = %d, want 5", got)
 		}
 
-		// Concurrent background Update + UI frames + closing windows.
+		// Concurrent background Update + UI frames with VerifyIncremental active on wins[0] (DE-2).
 		var wg sync.WaitGroup
 		wg.Go(func() {
-			for step := range 10 {
+			for step := range 20 {
 				img.Update(makeTestRGBA(4, 4, byte(10+step)))
 			}
 		})
-		for range 5 {
+		for range 8 {
 			wins[0].Frame()
+			if errs := wins[0].Errors(); len(errs) != 0 {
+				t.Fatalf("concurrent background Update caused Oracle/window errors on wins[0]: %v", errs)
+			}
 		}
 		wg.Wait()
 
-		// Drain and close all windows -> subCount must reach 0 with 0 lingering extPostQueue items.
-		for _, hc := range wins {
-			hc.Frame()
+		// Drain and converge all windows -> wins[0] must have 0 errors and pass VerifyIncremental.
+		for range 2 {
+			for _, hc := range wins {
+				hc.Frame()
+			}
+		}
+		if errs := wins[0].Errors(); len(errs) != 0 {
+			t.Fatalf("post-drain errors on wins[0]: %v", errs)
+		}
+		if err := wins[0].VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after concurrent background ImageData.Update failed: %v", err)
 		}
 		// Direct unit verification of canvasImageEntry.addOrMin inline(4) + extra deduplication and minDrawnVer lowering.
 		var entry canvasImageEntry
@@ -260,6 +273,30 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 		hc.Frame()
 		if hc.Counters().Paints != paintsBeforeRO+1 {
 			t.Fatalf("deferred VerifyReadOnly image update was dropped: paints %d -> %d", paintsBeforeRO, hc.Counters().Paints)
+		}
+
+		// 3b. P2-1: when App closes while pendingImageUpdates is populated under VerifyReadOnly,
+		// exiting VerifyReadOnly must clear and nil pendingImageUpdates without delivering or leaking.
+		closedApp := NewApp()
+		closedImg := NewImage(makeTestRGBA(4, 4, 3))
+		hcClosed := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    closedApp,
+			Width:  80,
+			Height: 80,
+			Root: Canvas(func(p *Painter) {
+				p.DrawImage(closedImg, Rect{Width: 20, Height: 20})
+			}).Style(NewStyle().Width(60).Height(60).Build()),
+		})
+		defer hcClosed.Close()
+		closedApp.withPhase(phaseVerifyReadOnly, func() {
+			closedImg.Update(makeTestRGBA(4, 4, 4))
+			if len(closedApp.pendingImageUpdates) != 1 {
+				t.Fatalf("expected 1 deferred update before close, got %d", len(closedApp.pendingImageUpdates))
+			}
+			closedApp.closeApp()
+		})
+		if closedApp.pendingImageUpdates != nil {
+			t.Fatalf("pendingImageUpdates must be cleared and nil after dead-app VerifyReadOnly exit, got len=%d", len(closedApp.pendingImageUpdates))
 		}
 
 		// 4. Invalid DrawImage options report ErrInvalidInput both with win != nil and win == nil.
@@ -478,6 +515,75 @@ func TestActiveUIAppsCrossGIDOverflowAndNestedBatch(t *testing.T) {
 			triggerExtQueued("ReadTracker.Replace", 19)
 		})
 
+		// 5b. P1-1: unbound Computed / ReadTracker lazily capturing appB mid-callback must push activeUIApps
+		// via computedContext.attachGuard so cross-App imgA.Update routes to appA.extPostQueue and never marks appA dirty directly.
+		assertNotDirectlyDirty := func(label string, step byte) {
+			t.Helper()
+			rootA := hcA.win.pipeline.tree.rootNode()
+			if rootA.dirty&(dirtyPaint|subDirtyPaint) != 0 {
+				t.Fatalf("%s: appA root unexpectedly dirty before update", label)
+			}
+			appA.postMu.Lock()
+			before := len(appA.extPostQueue)
+			appA.postMu.Unlock()
+			img.Update(makeTestRGBA(4, 4, step))
+			appA.postMu.Lock()
+			after := len(appA.extPostQueue)
+			appA.postMu.Unlock()
+			if after <= before {
+				t.Errorf("%s: unbound captureApp cross-App Update was not routed to appA.extPostQueue (%d -> %d)", label, before, after)
+			}
+			if rootA.dirty&(dirtyPaint|subDirtyPaint) != 0 {
+				t.Errorf("%s: cross-App Update directly marked appA dirty (0x%x) instead of queueing", label, rootA.dirty)
+			}
+		}
+
+		unboundComp := NewComputed(func(rc ReadContext) int {
+			v := stB.Get(rc) // lazily calls captureApp(appB) -> attachGuard(appB)
+			assertNotDirectlyDirty("unbound Computed.Peek", 30)
+			return v + 10
+		})
+		_ = unboundComp.Peek()
+		hcA.Frame()
+
+		unboundTrack := NewReadTracker()
+		unboundTrack.Track(nil, func(rc ReadContext) {
+			_ = stB.Get(rc) // lazily calls captureApp(appB)
+			assertNotDirectlyDirty("unbound ReadTracker.Track", 31)
+		})
+		hcA.Frame()
+
+		unboundReplace := NewReadTracker()
+		unboundReplace.Replace(nil, func(rc ReadContext) {
+			_ = stB.Get(rc) // lazily calls captureApp(appB)
+			assertNotDirectlyDirty("unbound ReadTracker.Replace", 32)
+		})
+		hcA.Frame()
+
+		// 5c. P2-2: peekVersionRO must push activeUIApps around CustomComputed.equal under VerifyReadOnly.
+		roEqRan := false
+		roCompB := NewCustomComputed(func(a, b int) bool {
+			roEqRan = true
+			assertNotDirectlyDirty("peekVersionRO CustomComputed.equal", 33)
+			return a == b
+		}, func(rc ReadContext) int {
+			return stB.Get(rc)
+		})
+		_ = roCompB.Peek()
+		vrcB := &verifyReadContext{app: appB}
+		appB.withVerifyReadOnly(vrcB, func() {
+			_ = roCompB.core.depPeekVersionReadOnly(vrcB)
+		})
+		if !roEqRan {
+			t.Fatal("peekVersionRO did not invoke CustomComputed.equal")
+		}
+		hcA.Frame()
+
+		gidCheck := currentGoroutineID()
+		if act, found := currentActiveUIApp(gidCheck); found || act != nil {
+			t.Fatalf("activeUIApps leaked after unbound/peekVersionRO tests: (%p, %v)", act, found)
+		}
+
 		// 6. Cross-nested appA.Batch -> hcB.Run -> appA.Batch (§0.0 #6).
 		gid := currentGoroutineID()
 		var seen [5]*App
@@ -514,4 +620,50 @@ func TestActiveUIAppsCrossGIDOverflowAndNestedBatch(t *testing.T) {
 		}
 		hcA.Frame()
 	})
+}
+
+func TestImageUpdateConcurrentWindowClose(t *testing.T) {
+	// P2-5: barrier-synchronized concurrent ImageData.Update and hc.Close() overlap under -race.
+	for iter := range 16 {
+		app := NewApp()
+		img := NewImage(makeTestRGBA(4, 4, byte(iter+1)))
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  100,
+			Height: 100,
+			Root: Canvas(func(p *Painter) {
+				p.DrawImage(img, Rect{X: 0, Y: 0, Width: 20, Height: 20})
+			}).Style(NewStyle().Width(80).Height(80).Build()),
+		})
+		if got := img.subCount(); got != 1 {
+			t.Fatalf("iter %d: initial subCount = %d, want 1", iter, got)
+		}
+
+		ready := make(chan struct{})
+		goRun := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			close(ready)
+			<-goRun
+			for step := range 32 {
+				img.Update(makeTestRGBA(4, 4, byte(iter+step+2)))
+			}
+		})
+		<-ready
+		close(goRun)
+		hc.Close()
+		wg.Wait()
+
+		if got := img.subCount(); got != 0 {
+			t.Fatalf("iter %d: subCount after Close = %d, want 0", iter, got)
+		}
+		app.drainExternalPosts()
+		app.postMu.Lock()
+		rem := len(app.extPostQueue)
+		app.postMu.Unlock()
+		if rem != 0 {
+			t.Fatalf("iter %d: extPostQueue not empty after drain: len=%d", iter, rem)
+		}
+		app.closeApp()
+	}
 }

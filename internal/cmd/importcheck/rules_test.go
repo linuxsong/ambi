@@ -130,16 +130,16 @@ func TestValidateLoadedPackagesIOSPrecise(t *testing.T) {
 	})
 
 	t.Run("validate_import_closure", func(t *testing.T) {
-		if err := validateImportClosure(iosSpec, []pkgInfo{{ImportPath: "fmt", Name: "fmt"}}); err != nil {
+		if err := validateImportClosure(iosSpec, "ios main import closure", []pkgInfo{{ImportPath: "fmt", Name: "fmt"}}); err != nil {
 			t.Fatalf("unexpected closure error: %v", err)
 		}
-		if err := validateImportClosure(iosSpec, nil); err == nil {
+		if err := validateImportClosure(iosSpec, "ios main import closure", nil); err == nil {
 			t.Fatal("expected error for empty closure")
 		}
-		if err := validateImportClosure(iosSpec, []pkgInfo{{ImportPath: modPrefix + "/x", Error: &pkgError{Err: "missing"}}}); err == nil {
+		if err := validateImportClosure(iosSpec, "ios main import closure", []pkgInfo{{ImportPath: modPrefix + "/x", Error: &pkgError{Err: "missing"}}}); err == nil {
 			t.Fatal("expected error for closure package error")
 		}
-		if err := validateImportClosure(iosSpec, []pkgInfo{{ImportPath: modPrefix + "/x", DepsErrors: []pkgError{{Err: "cycle"}}}}); err == nil {
+		if err := validateImportClosure(iosSpec, "ios main import closure", []pkgInfo{{ImportPath: modPrefix + "/x", DepsErrors: []pkgError{{Err: "cycle"}}}}); err == nil {
 			t.Fatal("expected error for closure deps error")
 		}
 	})
@@ -266,7 +266,12 @@ func TestValidateCoreTestPackagesAndIOSClosure(t *testing.T) {
 			{
 				name:        "pkg_error_in_closure",
 				closurePkgs: []pkgInfo{{ImportPath: "missing/pkg", Error: &pkgError{Err: "not found"}}},
-				wantSub:     "closure package error",
+				wantSub:     "ios core test import closure package error",
+			},
+			{
+				name:        "empty_closure",
+				closurePkgs: nil,
+				wantSub:     "ios core test import closure returned no packages",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -363,10 +368,9 @@ func TestValidateCoreTestPackagesAndIOSClosure(t *testing.T) {
 			},
 			{
 				name: "synthetic_variant_without_ForTest_imports_C_rejected",
-				spec: iosSpec,
+				spec: linuxSpec,
 				testPkgs: []pkgInfo{
 					{ImportPath: coreVariant, Name: "core", Imports: []string{"C"}},
-					{ImportPath: corePath + ".test", Name: "main", Imports: []string{coreVariant}, Error: &pkgError{Err: iosNoCgoLinkErr}},
 				},
 				wantSub: "must not import C",
 			},
@@ -378,6 +382,35 @@ func TestValidateCoreTestPackagesAndIOSClosure(t *testing.T) {
 				},
 				wantSub: "missing synthetic test variant",
 			},
+			{
+				name: "nested_synthetic_variant_missing_rejected",
+				spec: iosSpec,
+				testPkgs: []pkgInfo{
+					{ImportPath: coreVariant, Name: "core", ForTest: corePath, Imports: []string{coreXTestVariant}},
+					{ImportPath: corePath + ".test", Name: "main", Imports: []string{coreVariant}, Error: &pkgError{Err: iosNoCgoLinkErr}},
+				},
+				wantSub: "missing synthetic test variant",
+			},
+			{
+				name: "deep_nested_synthetic_variant_missing_propagates_error",
+				spec: iosSpec,
+				testPkgs: []pkgInfo{
+					{ImportPath: coreVariant, Name: "core", ForTest: corePath, Imports: []string{coreXTestVariant}},
+					{ImportPath: coreXTestVariant, Name: "core_test", ForTest: corePath, Imports: []string{modPrefix + "/sub [" + corePath + ".test]"}},
+					{ImportPath: corePath + ".test", Name: "main", Imports: []string{coreVariant}, Error: &pkgError{Err: iosNoCgoLinkErr}},
+				},
+				wantSub: "missing synthetic test variant",
+			},
+			{
+				name: "nested_synthetic_variant_imports_C_rejected",
+				spec: iosSpec,
+				testPkgs: []pkgInfo{
+					{ImportPath: coreVariant, Name: "core", ForTest: corePath, Imports: []string{coreXTestVariant}},
+					{ImportPath: coreXTestVariant, Name: "core_test", ForTest: corePath, Imports: []string{"C"}},
+					{ImportPath: corePath + ".test", Name: "main", Imports: []string{coreVariant}, Error: &pkgError{Err: iosNoCgoLinkErr}},
+				},
+				wantSub: "must not import C",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -386,6 +419,25 @@ func TestValidateCoreTestPackagesAndIOSClosure(t *testing.T) {
 					t.Fatalf("validateCoreTestPackages(%s) err = %v, want substring %q", tc.name, err, tc.wantSub)
 				}
 			})
+		}
+
+		// Chained nested synthetic test variants (including cycle guard via visited) recursively expand real imports.
+		nestedImports, err := validateCoreTestPackages(iosSpec, []pkgInfo{
+			{ImportPath: coreVariant, Name: "core", ForTest: corePath, Imports: []string{"fmt", coreXTestVariant}},
+			{ImportPath: coreXTestVariant, Name: "core_test", ForTest: corePath, Imports: []string{"net/url", coreVariant}},
+			{ImportPath: corePath + ".test", Name: "main", Imports: []string{"testing", coreVariant}, Error: &pkgError{Err: iosNoCgoLinkErr}},
+		}, targets)
+		if err != nil {
+			t.Fatalf("chained nested synthetic variants unexpected err = %v", err)
+		}
+		wantNested := []string{"fmt", "net/url", "testing"}
+		if !slices.Equal(nestedImports, wantNested) {
+			t.Fatalf("chained nested imports = %v, want %v", nestedImports, wantNested)
+		}
+
+		// Main import closure error prefix stays distinct from core test import closure prefix.
+		if err := validateImportClosure(iosSpec, "ios main import closure", nil); err == nil || !strings.Contains(err.Error(), "ios main import closure") {
+			t.Fatalf("expected distinct ios main import closure prefix, got %v", err)
 		}
 	})
 }

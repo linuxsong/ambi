@@ -75,16 +75,17 @@ func TestPathCacheTwoTierEvictionADR119(t *testing.T) {
 		if hc.Counters().PathRasterizations <= rastersBefore {
 			t.Fatalf("exposing cold tiles did not increment PathRasterizations: %d -> %d", rastersBefore, hc.Counters().PathRasterizations)
 		}
-		// Still partial (clipW=180 < 256): geometry remains alive until gridMaxIdle frames pass without cold rasterization.
-		if entry.hasGeometry() {
-			releasesBefore := c.gridReleases
-			for i := range 3 {
-				bg.Set(RGB(uint32(0x303030 + i)))
-				hc.Frame()
-			}
-			if c.gridReleases <= releasesBefore || entry.hasGeometry() {
-				t.Fatalf("gridMaxIdle did not release idle geometry: releases %d->%d hasGeom=%v", releasesBefore, c.gridReleases, entry.hasGeometry())
-			}
+		// Still partial (clipW=180 < 256): geometry must remain alive until gridMaxIdle frames pass without cold rasterization.
+		if !entry.hasGeometry() {
+			t.Fatal("expected partial geometry to remain alive after cold rebuild")
+		}
+		releasesBefore := c.gridReleases
+		for i := range 3 {
+			bg.Set(RGB(uint32(0x303030 + i)))
+			hc.Frame()
+		}
+		if c.gridReleases <= releasesBefore || entry.hasGeometry() {
+			t.Fatalf("gridMaxIdle did not release idle geometry: releases %d->%d hasGeom=%v", releasesBefore, c.gridReleases, entry.hasGeometry())
 		}
 	})
 
@@ -164,26 +165,140 @@ func TestPathCacheTwoTierEvictionADR119(t *testing.T) {
 		}
 	})
 
-	t.Run("failed_unswapped_frame_does_not_advance_pathCache_frame", func(t *testing.T) {
+	t.Run("failed_unswapped_frame_rolls_back_pathCache_entries_and_budgets", func(t *testing.T) {
+		// 1. Existing entry touched + new entry created during a failing unswapped frame:
+		// rollback must remove the failed new entry, restore old used/gridUsed (not shield it from eviction),
+		// and preserve frame counter so a following empty frame evicts the old entry under maxIdle=0.
 		boom := NewState(false)
+		drawOld := NewState(true)
+		clipOld := NewState(float32(60))
+		drawExtra := NewState(false)
+		drawFailedNew := NewState(false)
+		bg := NewState(RGB(0x101010))
+		bigPath := NewPath().MoveTo(5, 5).LineTo(275, 20).LineTo(40, 275).Close()
 		hc := newTestHeadless(t, corebridge.HeadlessConfig{
-			Width:  120,
-			Height: 120,
-			Root: Canvas(func(p *Painter) {
-				p.FillPath(NewPath().MoveTo(5, 5).LineTo(60, 10).LineTo(20, 60).Close(), RGB(0x229944))
-				if boom.Get(p) {
-					panic("abort-before-swap")
-				}
-			}).Style(NewStyle().Width(100).Height(100).Build()),
+			Width:  300,
+			Height: 300,
+			Root: Column(
+				Div().Style(NewStyle().Width(10).Height(4).Build()).Paint(PaintBindings{Background: bg}),
+				Canvas(func(p *Painter) {
+					if drawOld.Get(p) {
+						cw := clipOld.Get(p)
+						p.ClipRect(0, 0, cw, 280, func() {
+							p.FillPath(bigPath, RGB(0x229944))
+						})
+					}
+					if drawExtra.Get(p) {
+						p.FillPath(NewPath().MoveTo(10, 10).LineTo(90, 20).LineTo(30, 80).Close(), RGB(0xaa4422))
+					}
+					if drawFailedNew.Get(p) {
+						p.FillPath(NewPath().MoveTo(15, 15).LineTo(85, 25).LineTo(40, 90).Close(), RGB(0x2244aa))
+					}
+					if boom.Get(p) {
+						panic("abort-before-swap")
+					}
+				}).Style(NewStyle().Width(280).Height(280).Build()),
+			),
 		})
 		defer hc.Close()
-		frameBefore := hc.win.pipeline.paths.frame
+		c := hc.win.pipeline.paths
+		if len(c.entries) != 1 {
+			t.Fatalf("expected 1 initial cached path entry, got %d", len(c.entries))
+		}
+		var origKey uint64
+		var origUsed uint64
+		for k, e := range c.entries {
+			origKey, origUsed = k, e.used
+		}
+		origEntry := c.entries[origKey]
+		// Release origKey's geometry before the failing frame and add a newer committed entry so lru has 2 entries.
+		origEntry.tiles.ReleaseGeometry()
+		c.resize(origEntry)
+		if origEntry.hasGeometry() {
+			t.Fatal("expected origEntry geometry released before failing frame")
+		}
+		drawOld.Set(false)
+		drawExtra.Set(true)
+		hc.Frame()
+		if len(c.entries) != 2 {
+			t.Fatalf("expected 2 cached entries before failing frame, got %d", len(c.entries))
+		}
+		frameBefore := c.frame
+		if frameBefore <= origUsed {
+			t.Fatalf("expected c.frame (%d) > origUsed (%d)", frameBefore, origUsed)
+		}
+		origGridBytes := c.gridBytes
+
+		// Failing frame widens clipOld (rebuilding origKey's released geometry), inserts a 3rd brand-new entry,
+		// touches origKey in LRU, then panics before swap.
+		drawOld.Set(true)
+		clipOld.Set(180)
+		drawExtra.Set(false)
+		drawFailedNew.Set(true)
 		boom.Set(true)
 		if !recoverPanic(func() { hc.Frame() }) {
 			t.Fatal("expected panic")
 		}
-		if hc.win.pipeline.paths.frame != frameBefore {
-			t.Fatalf("failed unswapped frame must not advance paths.frame: %d -> %d", frameBefore, hc.win.pipeline.paths.frame)
+		if c.frame != frameBefore {
+			t.Fatalf("failed unswapped frame must not advance paths.frame: %d -> %d", frameBefore, c.frame)
+		}
+		if len(c.entries) != 2 || c.entries[origKey] == nil {
+			t.Fatalf("rollback must remove failed new entry and retain original 2 entries: len=%d", len(c.entries))
+		}
+		if c.entries[origKey].used != origUsed {
+			t.Fatalf("rollback must restore origKey.used=%d, got %d", origUsed, c.entries[origKey].used)
+		}
+		if c.entries[origKey].hasGeometry() {
+			t.Fatal("rollback must re-release geometry rebuilt during failing frame when !rec.hadGridElem")
+		}
+		backEntry, ok := c.lru.Back().Value.(*pathEntry)
+		if !ok || backEntry != origEntry {
+			t.Fatal("rollback must restore origEntry behind newer entry in lru order")
+		}
+		if c.gridBytes != origGridBytes {
+			t.Fatalf("rollback gridBytes mismatch: %d != %d", c.gridBytes, origGridBytes)
+		}
+		// Immediately follow with a clean committed frame that does NOT draw origKey under maxIdle=0:
+		// because origUsed was restored (not refreshed by the failed frame), origKey must be evicted now.
+		c.maxIdle = 0
+		boom.Set(false)
+		drawOld.Set(false)
+		drawExtra.Set(false)
+		drawFailedNew.Set(false)
+		bg.Set(RGB(0x202020))
+		hc.Frame()
+		if len(c.entries) != 0 || c.pixelBytes != 0 || c.gridBytes != 0 {
+			t.Fatalf("old entries must not be shielded by failed frame: len=%d px=%d grid=%d", len(c.entries), c.pixelBytes, c.gridBytes)
+		}
+
+		// 2. Repeated failing frames with distinct new content keys each time must keep
+		// entries/pixelBytes/gridBytes strictly bounded and rolled back to 0.
+		step := NewState(1)
+		hcLoop := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  120,
+			Height: 120,
+			Root: Canvas(func(p *Painter) {
+				s := float32(step.Get(p))
+				if s > 1 {
+					p.FillPath(NewPath().MoveTo(5, 5).LineTo(40+s*2, 10+s).LineTo(15, 50+s).Close(), RGB(0x4488cc))
+					panic("always-fail-unique-key")
+				}
+			}).Style(NewStyle().Width(100).Height(100).Build()),
+		})
+		defer hcLoop.Close()
+		for i := 2; i <= 12; i++ {
+			step.Set(i)
+			if !recoverPanic(func() { hcLoop.Frame() }) {
+				t.Fatalf("iter %d: expected panic", i)
+			}
+			pc := hcLoop.win.pipeline.paths
+			if pc == nil {
+				t.Fatalf("iter %d: expected paths initialized", i)
+			}
+			if len(pc.entries) != 0 || pc.pixelBytes != 0 || pc.gridBytes != 0 {
+				t.Fatalf("iter %d: repeated unswapped failures leaked pathCache: entries=%d px=%d grid=%d",
+					i, len(pc.entries), pc.pixelBytes, pc.gridBytes)
+			}
 		}
 	})
 }

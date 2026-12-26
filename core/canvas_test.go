@@ -437,6 +437,9 @@ func TestCanvasSubTransactionsAndTwoUnsubscribeCategories(t *testing.T) {
 		if sigOuter.src.subs.len() != 1 || sigInner.src.subs.len() != 0 {
 			t.Fatalf("boundary rewind subs: outer=%d inner=%d, want 1/0", sigOuter.src.subs.len(), sigInner.src.subs.len())
 		}
+		if hc.win.pipeline.lastVerifyErr != nil {
+			t.Fatalf("recovery frame lastVerifyErr = %v, want nil", hc.win.pipeline.lastVerifyErr)
+		}
 		// Non-window-root Phase 4a recovery intentionally marks the boundary dirty for a follow-up full layout frame.
 		hc.Frame()
 		if err := hc.VerifyIncremental(); err != nil {
@@ -704,14 +707,11 @@ func TestCanvasOrthogonalCheckOnlyAndActiveOverlay(t *testing.T) {
 		hiddenTrigger.Set(true)
 		// Also mark dirty on the pruned Canvas leaves directly so walkCanvasCheckSubtree executes effOpacity<=0 and viewport-empty returns.
 		rootCol := hc.win.pipeline.tree.rootNode()
-		if len(rootCol.children) >= 4 {
-			if len(rootCol.children[1].children) > 0 {
-				hc.win.pipeline.tree.markDirty(rootCol.children[1].children[0], subDirtyCanvasCheck)
-			}
-			if len(rootCol.children[3].children) > 0 {
-				hc.win.pipeline.tree.markDirty(rootCol.children[3].children[0], subDirtyCanvasCheck)
-			}
+		if len(rootCol.children) < 4 || len(rootCol.children[1].children) == 0 || len(rootCol.children[3].children) == 0 {
+			t.Fatalf("unexpected Column child tree structure for pruning test: rootChildren=%d", len(rootCol.children))
 		}
+		hc.win.pipeline.tree.markDirty(rootCol.children[1].children[0], subDirtyCanvasCheck)
+		hc.win.pipeline.tree.markDirty(rootCol.children[3].children[0], subDirtyCanvasCheck)
 		hc.Frame()
 
 		// Now trigger panicComp on visible Canvas -> prescan catches pendingCheckPanic -> step 6 rethrows -> ErrorBoundary catches original error chain.
@@ -722,6 +722,9 @@ func TestCanvasOrthogonalCheckOnlyAndActiveOverlay(t *testing.T) {
 		}
 		if hc.win.pipeline.pendingCheckPanic != nil {
 			t.Fatal("pendingCheckPanic must be cleared after runPaintPhaseTx")
+		}
+		if hc.win.pipeline.lastVerifyErr != nil {
+			t.Fatalf("pendingCheckPanic recovery frame lastVerifyErr = %v, want nil", hc.win.pipeline.lastVerifyErr)
 		}
 		// Settle the follow-up layout frame scheduled by non-window-root Phase 4a boundary recovery.
 		hc.Frame()
@@ -819,7 +822,7 @@ func TestCanvasOracleZeroDoubleInvokeAndAll10Ops(t *testing.T) {
 			t.Fatalf("animation VerifyIncremental failed: %v", err)
 		}
 
-		// Frame 4: WithTheme switch changes canvasPaintInputSig.theme.
+		// Frame 4: WithTheme switch changes canvasPaintInputSig.theme and settles animation (stops stillMoving at t=16ms while still reading frameTime).
 		moving.Set(false)
 		useDark.Set(true)
 		hc.Frame()
@@ -828,6 +831,22 @@ func TestCanvasOracleZeroDoubleInvokeAndAll10Ops(t *testing.T) {
 		}
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("theme switch VerifyIncremental failed: %v", err)
+		}
+
+		// Frame 5 (DE-1): advance clock to t=32ms after animation settled (stillMoving == false, frameTime was read at t=16ms),
+		// then trigger a clean check-only 0-Paint frame via same-value Computed update.
+		// Oracle must report 0 false positives (Errors empty, VerifyIncremental == nil).
+		hc.Advance(16 * time.Millisecond)
+		raw.Set(4)
+		hc.Frame()
+		if paintCalls != 3 {
+			t.Fatalf("settled animation 0-Paint frame repainted: paintCalls=%d, want 3", paintCalls)
+		}
+		if errs := hc.Errors(); len(errs) != 0 {
+			t.Fatalf("settled animation 0-Paint frame produced errors: %v", errs)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("DE-1 settled animation 0-Paint VerifyIncremental failed: %v", err)
 		}
 
 		// Verify canvasPaintInputSig detects in-place *Theme mutation (value snapshot, not bare pointer).
@@ -868,7 +887,7 @@ func TestCanvasOracleZeroDoubleInvokeAndAll10Ops(t *testing.T) {
 		for k, v := range pipe.committedCanvasTape {
 			onlyPath, rec = k, v
 		}
-		if rec == nil || len(rec.deps) != 1 || len(rec.images) != 1 || !rec.usedClock {
+		if rec == nil || len(rec.deps) != 1 || len(rec.images) != 1 || rec.now.IsZero() {
 			t.Fatalf("unexpected committedCanvasTape entry: %+v", rec)
 		}
 
@@ -884,22 +903,28 @@ func TestCanvasOracleZeroDoubleInvokeAndAll10Ops(t *testing.T) {
 			t.Fatalf("dep drift check must not re-invoke paintFn: paintCalls=%d", paintCalls)
 		}
 
-		// 2. ImageData version drift detected read-only.
-		origImgVer := rec.images[0].ver
-		rec.images[0].ver = origImgVer + 99
+		// 2. DE-2: ImageData deliveredVer drift (UI received newer version without repainting Canvas) detected read-only.
+		entry := pipe.canvasImages.committed[img]
+		origDelivered := entry.deliveredVer
+		entry.deliveredVer = origDelivered + 1
+		pipe.canvasImages.committed[img] = entry
 		err = hc.VerifyIncremental()
-		rec.images[0].ver = origImgVer
+		entry.deliveredVer = origDelivered
+		pipe.canvasImages.committed[img] = entry
 		if err == nil {
 			t.Fatal("expected committed canvas ImageData drift mismatch")
 		}
 
-		// 3. Frame clock drift detected read-only.
+		// 3. DE-1: Frame clock drift detected read-only when stillMoving == true && rec.now != p.now.
 		origNow := rec.now
+		origMoving := rec.stillMoving
+		rec.stillMoving = true
 		rec.now = origNow.Add(time.Second)
 		err = hc.VerifyIncremental()
 		rec.now = origNow
+		rec.stillMoving = origMoving
 		if err == nil {
-			t.Fatal("expected committed canvas clock drift mismatch")
+			t.Fatal("expected committed canvas clock drift mismatch when stillMoving is true")
 		}
 
 		// 4. Extra unconsumed committedCanvas entry detected when tape == nil.

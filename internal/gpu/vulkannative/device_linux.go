@@ -554,7 +554,15 @@ func (d *Device) waitIdleLocked() {
 			d.broadcastWaiters()
 			d.signalWakeup()
 		}
-		d.reapCompletedLocked()
+	}
+	d.reapCompletedLocked()
+	// Re-check after reaping in case completer finished concurrently during polling.
+	if d.submitRing.inFlight.count == 0 && d.timeline.completedSeq.Load() >= d.timeline.lastSubmitSeq.Load() {
+		if !d.submitRing.completerOrphaned && !d.DeviceLost() {
+			d.submitRing.unresolvedInFlight = false
+			d.drainQuarantineLocked()
+		}
+		return
 	}
 	d.submitRing.unresolvedInFlight = true
 }

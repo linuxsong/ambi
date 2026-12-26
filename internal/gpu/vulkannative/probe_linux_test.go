@@ -430,6 +430,7 @@ type fakeVulkanState struct {
 	feats2Calls           map[uintptr]int
 	mappedAddrs           map[uint64]uintptr
 	waitIdleCalls         int
+	waitIdleHook          func() (int32, bool)
 	recordWaitIdleEvent   bool
 	createDevCalls        int
 	failCreateDevN        int
@@ -547,6 +548,12 @@ func (f *fakeVulkanState) advanceSemaphore(sem, val uint64) {
 func (f *fakeVulkanState) setFailWaitIdle(code int32) {
 	f.mu.Lock()
 	f.failWaitIdle = code
+	f.mu.Unlock()
+}
+
+func (f *fakeVulkanState) setWaitIdleHook(fn func() (int32, bool)) {
+	f.mu.Lock()
+	f.waitIdleHook = fn
 	f.mu.Unlock()
 }
 
@@ -1423,7 +1430,15 @@ func (f *fakeVulkanState) deviceWaitIdle(_ uintptr) int32 {
 	if f.recordWaitIdleEvent {
 		f.events = append(f.events, "deviceWaitIdle")
 	}
+	hook := f.waitIdleHook
 	res := f.failWaitIdle
+	f.mu.Unlock()
+	if hook != nil {
+		if hres, handled := hook(); handled {
+			return hres
+		}
+	}
+	f.mu.Lock()
 	if res == vkSuccess && !f.semManual && f.lastSubmitSignalSem != 0 {
 		if f.lastSubmitSignalVal > f.semValues[f.lastSubmitSignalSem] {
 			f.semValues[f.lastSubmitSignalSem] = f.lastSubmitSignalVal

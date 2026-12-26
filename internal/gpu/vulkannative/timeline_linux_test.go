@@ -680,20 +680,72 @@ func TestCompleterFaultQuarantineAndWaiterUnblock(t *testing.T) {
 			dev.Close()
 		})
 
-		t.Run("wait_for_completer_exit_waitidle_success_clears_unresolved", func(t *testing.T) {
-			fake2 := newDefaultFakeVulkan()
-			fake2.setFailSignalSem(vkErrorOutOfHostMemory)
-			dev2 := openFakeDevice(t, fake2, 2)
-			cb2 := submitEmptyCmd(t, dev2)
-			dev2.ReleaseCommandBuffer(cb2)
-			dev2.mu.Lock()
-			dev2.submitRing.unresolvedInFlight = true
-			dev2.mu.Unlock()
-			dev2.Close()
-			if dev2.submitRing.completerOrphaned || dev2.submitRing.unresolvedInFlight {
-				t.Fatalf("waitForCompleterExit WaitIdle success left unresolved/orphaned: orphaned=%v unresolved=%v",
-					dev2.submitRing.completerOrphaned, dev2.submitRing.unresolvedInFlight)
+		t.Run("waitidle_poll_unknown_but_completer_finished_skips_unresolved", func(t *testing.T) {
+			fake := newDefaultFakeVulkan()
+			fake.semManual = true
+			dev := openFakeDevice(t, fake, 2)
+			defer dev.Close()
+			cb := submitEmptyCmd(t, dev)
+			dev.ReleaseCommandBuffer(cb)
+			fake.setFailWaitIdle(vkErrorOutOfDeviceMemory)
+			fake.setGetSemValHook(func(uint64) (uint64, int32, bool) {
+				// Simulate completer finishing seq 1 concurrently while WaitIdle poll returns unknown.
+				dev.advanceCompletedSeqIfHealthy(1)
+				return 0, vkErrorUnknown, true
+			})
+			dev.mu.Lock()
+			now := time.Unix(0, 0)
+			dev.timeline.nowHook = func() time.Time { return now }
+			dev.timeline.sleepHook = func(d time.Duration) { now = now.Add(d) }
+			dev.mu.Unlock()
+			dev.WaitIdle()
+			if dev.submitRing.unresolvedInFlight || dev.submitRing.inFlight.count != 0 || dev.CompletedSeq() != 1 {
+				t.Fatalf("WaitIdle mis-marked unresolved when completer finished concurrently: unresolved=%v inFlight=%d completed=%d",
+					dev.submitRing.unresolvedInFlight, dev.submitRing.inFlight.count, dev.CompletedSeq())
 			}
+		})
+
+		t.Run("wait_for_completer_exit_waitidle_success_clears_unresolved", func(t *testing.T) {
+			fake := newDefaultFakeVulkan()
+			fake.semManual = true
+			fake.setFailSignalSem(vkErrorOutOfHostMemory)
+			enteredWait := make(chan struct{}, 1)
+			fake.setWaitSemHook(func(_, _ uint64) (int32, bool) {
+				select {
+				case enteredWait <- struct{}{}:
+				default:
+				}
+				return 0, false
+			})
+			dev := openFakeDevice(t, fake, 2)
+			fake.setWaitIdleHook(func() (int32, bool) {
+				fake.advanceSemaphore(dev.timeline.timelineSem, 1)
+				return vkSuccess, true
+			})
+			cb := submitEmptyCmd(t, dev)
+			dev.ReleaseCommandBuffer(cb)
+			<-enteredWait
+
+			dev.mu.Lock()
+			dev.submitRing.unresolvedInFlight = true
+			dev.closeState.Store(uint32(deviceClosingDraining))
+			dev.mu.Unlock()
+			dev.signalStopOnce()
+			if dev.timeline.stopSignalRes != vkErrorOutOfHostMemory {
+				t.Fatalf("stopSignalRes = %d, want %d", dev.timeline.stopSignalRes, vkErrorOutOfHostMemory)
+			}
+
+			// Assert directly BEFORE Close()/finishCloseLocked() masks state.
+			orphaned := dev.waitForCompleterExit(dev.timeline.completerDone)
+			if orphaned || dev.submitRing.unresolvedInFlight || dev.CompletedSeq() != 1 {
+				t.Fatalf("waitForCompleterExit did not clear unresolved before Close: orphaned=%v unresolved=%v completed=%d",
+					orphaned, dev.submitRing.unresolvedInFlight, dev.CompletedSeq())
+			}
+			dev.mu.Lock()
+			dev.reapCompletedLocked()
+			dev.closeState.Store(uint32(deviceClosingAwaitingReads))
+			dev.finishCloseLocked()
+			dev.mu.Unlock()
 		})
 	})
 
@@ -813,6 +865,55 @@ func TestMultiSlotFullLoopBindGroupBufferTaggingAndNoFalseWakeup(t *testing.T) {
 			waitCondition(t, "all slots completed", func() bool { return dev.CompletedSeq() == uint64(k+1) })
 			dev.Close()
 		}
+	})
+
+	t.Run("write_buffer_zero_length_returns_before_wait", func(t *testing.T) {
+		fake := newDefaultFakeVulkan()
+		fake.semManual = true
+		dev := openFakeDevice(t, fake, 2)
+		defer dev.Close()
+
+		buf := dev.CreateBuffer(webgpu.BufferDescriptor{
+			Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
+			Size:  4 * 256,
+		})
+		rt := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+			Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
+			Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		enc := dev.CreateCommandEncoder()
+		dev.CopyTextureToBuffer(enc,
+			webgpu.TextureCopy{Texture: rt},
+			webgpu.BufferCopy{Buffer: buf, Layout: webgpu.TextureDataLayout{BytesPerRow: 256, RowsPerImage: 4}},
+			webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1})
+		cb := dev.Finish(enc)
+		dev.ReleaseCommandEncoder(enc)
+		dev.Submit(cb)
+		dev.ReleaseCommandBuffer(cb)
+
+		// Must return immediately without waiting on in-flight submission.
+		done := make(chan struct{})
+		go func() {
+			dev.WriteBuffer(buf, 0, nil)
+			dev.WriteBuffer(buf, 0, []byte{})
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("zero-length WriteBuffer blocked on in-flight buffer")
+		}
+		if dev.Fault() != nil {
+			t.Fatalf("unexpected fault on valid zero-length WriteBuffer: %v", dev.Fault())
+		}
+		// Validation must still reject invalid zero-length writes before early return.
+		dev.WriteBuffer(buf, 4*256+1, nil)
+		if dev.Fault() == nil {
+			t.Fatal("expected validation fault for out-of-range zero-length WriteBuffer")
+		}
+		dev.ReleaseTexture(rt)
+		dev.ReleaseBuffer(buf)
 	})
 
 	t.Run("indirect_bind_group_buffer_last_submit_seq_wait", func(t *testing.T) {
@@ -992,9 +1093,9 @@ func TestDeferredReleasesAndMemAllocReclaim(t *testing.T) {
 
 func TestLavapipeMultiSlotCrossFrameExecLayout(t *testing.T) {
 	dev := openValidatedLavapipe(t)
-	dev.mu.Lock()
-	dev.submitRing.inFlight.cap = 3
-	dev.mu.Unlock()
+	if dev.MaxInFlight() != 3 {
+		t.Fatalf("openValidatedLavapipe MaxInFlight = %d, want 3", dev.MaxInFlight())
+	}
 
 	tex := dev.CreateTexture(webgpu.TextureDescriptor{
 		Usage:  webgpu.TextureUsageCopyDestination | webgpu.TextureUsageCopySource | webgpu.TextureUsageTextureBinding,

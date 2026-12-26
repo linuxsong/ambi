@@ -46,6 +46,7 @@ type framePipeline struct {
 	dirtyScrollPrev         []NodeID
 	layoutScratch           []layout.NodeID
 	ovScratch               overlayScratch
+	overflowCommit          overflowCommitScratch
 	fonts                   *text.FontSystem
 	render                  renderBridge
 	canvasImages            canvasImageTracker
@@ -151,15 +152,23 @@ func (p *framePipeline) prepareAnimationConsumersForFrame() {
 	}
 }
 
+func (p *framePipeline) flushLiveOverflowStateWakes() {
+	if p != nil && !p.verifyOnly && p.tree != nil && p.tree.app != nil {
+		p.tree.app.flushOverflowStateWakes()
+	}
+}
+
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
 	completed := false
 	defer func() {
+		p.flushLiveOverflowStateWakes()
 		if !completed && p != nil && !p.verifyOnly {
 			p.win.wakeIfPendingDeferredWork()
 		}
 	}()
 	p.runSyncFrameBody(rootEl, width, height, scale)
 	completed = true
+	p.flushLiveOverflowStateWakes()
 	if p != nil && !p.verifyOnly && p.win != nil && !p.win.closed {
 		p.win.drainPendingInputsAtSafeExit()
 	}
@@ -226,6 +235,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			p.tree.pruneDeadRefs()
 			p.tree.pruneDeadTextFieldHosts()
 			p.tree.pruneDeadScrollControllers()
+			p.unbindDeadOverflowStatesOnUnwind()
 			p.rollbackScrollFrameMutations(&presentSt)
 		}
 	}()
@@ -296,6 +306,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		commitPrevBounds(root)
 	}
 	p.commitOverlayBoundsAfterOracle(root, &presentSt)
+	if !p.verifyOnly {
+		p.commitOverflowStates(root)
+	}
 	if len(p.tree.arena.pendingFree) > 0 {
 		p.tree.arena.drainPendingFree(nil)
 	}
@@ -1058,6 +1071,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	tx *presentRestartState,
 ) error {
 	const seedMode = seedAllActiveOverlays
+	wasCollapsed := n.flags&flagCollapsed != 0
 	committed := false
 	defer func() {
 		if committed {
@@ -1120,10 +1134,14 @@ func (p *framePipeline) runFallbackInPaintTx(
 	}
 	if isWindowVisualRoot {
 		if fbLID == invalidLayoutID || viewport.Empty() {
+			p.syncNodeCollapsed(n, false)
+			for _, ch := range n.children {
+				p.setSubtreeCollapsed(ch, false)
+			}
 			n.bounds = Rect{}
 			n.contentSize = Size{}
 		} else {
-			p.placeNode(n, 0, 0, scale)
+			p.placeNode(n, 0, 0, scale, false)
 		}
 		for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
 			cur.bounds = n.bounds
@@ -1146,7 +1164,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		return nil
 	}
 	if targetRect.Width > 0 && targetRect.Height > 0 && fbLID != invalidLayoutID {
-		p.placeNode(n, targetRect.X, targetRect.Y, scale)
+		p.placeNode(n, targetRect.X, targetRect.Y, scale, wasCollapsed)
 		p.syncVisualParentChildren(vp)
 		fbClip := origClip.Intersect(targetRect)
 		p.summarizeNode(n, th, fbClip, true)
@@ -1162,6 +1180,10 @@ func (p *framePipeline) runFallbackInPaintTx(
 			}
 		}
 	} else {
+		p.syncNodeCollapsed(n, wasCollapsed)
+		for _, ch := range n.children {
+			p.setSubtreeCollapsed(ch, wasCollapsed)
+		}
 		n.bounds = Rect{}
 		n.contentSize = Size{}
 		n.inkBounds = Rect{}

@@ -55,6 +55,7 @@ type overlayScratch struct {
 	deactivated                []NodeID
 	frameGKs                   map[GlobalKey]NodeID
 	frameRefs                  map[*Ref]NodeID
+	frameOverflowStates        map[*OverflowState]NodeID
 	ovPendingRefs              map[*Ref]NodeID
 	seenTextStates             map[*TextFieldState]NodeID
 	frameScrollControllers     map[*ScrollController]NodeID
@@ -79,6 +80,9 @@ func (s *overlayScratch) ensureMaps() {
 	}
 	if s.frameRefs == nil {
 		s.frameRefs = make(map[*Ref]NodeID)
+	}
+	if s.frameOverflowStates == nil {
+		s.frameOverflowStates = make(map[*OverflowState]NodeID)
 	}
 	if s.ovPendingRefs == nil {
 		s.ovPendingRefs = make(map[*Ref]NodeID)
@@ -116,6 +120,11 @@ func (s *overlayScratch) clearAll() {
 	s.deactivated = s.deactivated[:0]
 	clear(s.frameGKs)
 	clear(s.frameRefs)
+	if len(s.frameOverflowStates) > overflowScratchRetainCap {
+		s.frameOverflowStates = nil
+	} else {
+		clear(s.frameOverflowStates)
+	}
 	clear(s.ovPendingRefs)
 	clear(s.seenTextStates)
 	clear(s.frameScrollControllers)
@@ -633,7 +642,7 @@ func (p *framePipeline) canRunOverlayFastPath(root *RenderNode, ctx *overlayRunC
 			return false
 		}
 		if multiOverlay {
-			visRoot := firstVisibleVisualChildNode(ovNode)
+			visRoot := firstLayoutVisualChildNode(ovNode)
 			if ov.ovDirty&ovDirtyLayout != 0 || ov.pendingInhMask != 0 || p.overlayNeedsMatchResync(ov, visRoot, ctx.width) {
 				return false
 			}
@@ -690,7 +699,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 			ov.pendingInhMask = 0
 			ov.ovDirty &^= ovDirtyStyle
 		}
-		visRoot := firstVisibleVisualChildNode(ovNode)
+		visRoot := firstLayoutVisualChildNode(ovNode)
 		if multiOverlay && (ov.ovDirty&ovDirtyLayout != 0 || p.overlayNeedsMatchResync(ov, visRoot, ctx.width)) {
 			return false, overlayPhaseResult{}, nil
 		}
@@ -734,7 +743,7 @@ func (p *framePipeline) overlayNeedsMatchResync(ov *overlayCold, visRoot *Render
 		return ov.lastMatchSig.visualRootID != visRoot.id
 	}
 	rs, _ := visRoot.effectiveResolvedStyle()
-	raw := toLayoutStyle(rs, visRoot.effectiveLayoutDir(), visRoot.flags&flagHidden != 0)
+	raw := toLayoutStyle(rs, visRoot.effectiveLayoutDir(), visRoot.flags&flagStyleHidden != 0)
 	return ov.lastMatchSig.enabled != ov.spec.matchWidth ||
 		ov.lastMatchSig.visualRootID != visRoot.id ||
 		ov.lastMatchSig.viewWidth != viewWidth ||
@@ -1066,18 +1075,9 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 		p.tree.actionsDirty = true
 		tx.markBuiltOverlay(ovNode.id)
 	} else {
-		// Verify clean reused overlay descendants against frameGKs/frameRefs for cross-domain collisions.
-		if _, dup := s.cleanVerified[ovNode.id]; !dup {
-			if caught := p.scanOverlayDescendantsConflictsSafe(ovNode, s); caught != nil {
-				if isUncatchablePanic(caught) {
-					panic(caught)
-				}
-				p.recoverBoundaryCascadeTx(ovNode.parentPtr, recoveredToError(caught), ctx.baseTheme, ctx.baseDir, s, tx)
-				ctx.res.mainRecovered = true
-				ctx.res.needMainRestart = true
-				return ovStepRejectedOrInactive
-			}
-			s.cleanVerified[ovNode.id] = struct{}{}
+		// Verify clean reused overlay descendants against frameGKs/frameRefs/frameOverflowStates for cross-domain collisions.
+		if p.verifyCleanOverlayDescendants(ovNode, s, ctx, tx) {
+			return ovStepRejectedOrInactive
 		}
 		if len(ovNode.children) == 0 {
 			p.deactivateOverlay(ovNode, overlayInactive, s, tx)
@@ -1142,6 +1142,24 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 	return ovStepProgressed
 }
 
+func (p *framePipeline) verifyCleanOverlayDescendants(ovNode *RenderNode, s *overlayScratch, ctx *overlayRunCtx, tx *presentRestartState) (needRestart bool) {
+	if _, dup := s.cleanVerified[ovNode.id]; dup {
+		return false
+	}
+	caught := p.scanOverlayDescendantsConflictsSafe(ovNode, s)
+	if caught == nil {
+		s.cleanVerified[ovNode.id] = struct{}{}
+		return false
+	}
+	if isUncatchablePanic(caught) {
+		panic(caught)
+	}
+	p.recoverBoundaryCascadeTx(ovNode.parentPtr, recoveredToError(caught), ctx.baseTheme, ctx.baseDir, s, tx)
+	ctx.res.mainRecovered = true
+	ctx.res.needMainRestart = true
+	return true
+}
+
 func (p *framePipeline) overlayNeedsContentBuild(ovNode *RenderNode, ov *overlayCold, ctx *overlayRunCtx, tx *presentRestartState) bool {
 	if ov.ovDirty&(ovDirtyContent|ovDirtySubReconcile) != 0 || p.ovHostSubNeedsRun(ovNode) {
 		return true
@@ -1178,6 +1196,9 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 	maps.Copy(localSt.seenGlobalKeys, s.frameGKs)
 	for r, id := range s.frameRefs {
 		localSt.recordSeenRef(r, id)
+	}
+	for os, id := range s.frameOverflowStates {
+		localSt.recordSeenOverflowState(os, id)
 	}
 	for ts, id := range s.seenTextStates {
 		localSt.recordSeenTextState(ts, id)
@@ -1246,6 +1267,11 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 		if t.arena.resolve(id) != nil {
 			s.frameRefs[r] = id
 			s.ovPendingRefs[r] = id
+		}
+	}
+	for os, id := range localSt.seenOverflowStates {
+		if t.arena.resolve(id) != nil {
+			s.frameOverflowStates[os] = id
 		}
 	}
 	for ts, id := range localSt.seenTextStates {
@@ -1336,6 +1362,9 @@ func (p *framePipeline) purgeSubtreeFromOverlayMaps(roots []*RenderNode, s *over
 				delete(s.ovPendingRefs, r)
 			}
 		}
+		if os := nodeOverflowState(n); os != nil && s.frameOverflowStates[os] == n.id {
+			delete(s.frameOverflowStates, os)
+		}
 		if ts := nodeTextFieldState(n); ts != nil && s.seenTextStates[ts] == n.id {
 			delete(s.seenTextStates, ts)
 		}
@@ -1379,6 +1408,16 @@ func (p *framePipeline) scanLayerForOverlaySeed(n *RenderNode, s *overlayScratch
 			panic(errDuplicateRef)
 		}
 		s.frameRefs[r] = n.id
+	}
+	if os := nodeOverflowState(n); os != nil {
+		checkOwnerMatch(os.ownerApp, p.tree.app, "OverflowRow")
+		if prevID, dup := s.frameOverflowStates[os]; dup && prevID != n.id {
+			panic(errDuplicateOverflowState)
+		}
+		if p.tree.overflowStateOwnerConflict(os) {
+			panic(errDuplicateOverflowState)
+		}
+		s.frameOverflowStates[os] = n.id
 	}
 	if ts := nodeTextFieldState(n); ts != nil {
 		if prev, dup := s.seenTextStates[ts]; dup && prev != n.id {
@@ -1851,13 +1890,15 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 	}
 	effPrivate := n.flags&flagOwnPrivate != 0 || childCtx.private
 	effDisabled := n.flags&flagOwnDisabled != 0 || childCtx.disabled
-	effHidden := n.flags&flagOwnHidden != 0 || childCtx.hidden
+	effStyleHidden := n.flags&flagOwnHidden != 0 || childCtx.hidden
+	effHidden := effStyleHidden || n.flags&flagCollapsed != 0
 	updateFlag(&n.flags, flagPrivate, effPrivate)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
+	updateFlag(&n.flags, flagStyleHidden, effStyleHidden)
 	updateFlag(&n.flags, flagHidden, effHidden)
 	childCtx.private = effPrivate
 	childCtx.disabled = effDisabled
-	childCtx.hidden = effHidden
+	childCtx.hidden = effStyleHidden
 	childCtx, fbInh := p.applyFallbackAndRedaction(n, childCtx)
 	childInh |= fbInh
 	if n.flags&flagPrivate != prevFlags&flagPrivate {
@@ -1866,17 +1907,21 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 	if n.flags&flagDisabled != prevFlags&flagDisabled {
 		childInh |= inhDisabled
 	}
+	styleHiddenChanged := n.flags&flagStyleHidden != prevFlags&flagStyleHidden
 	hiddenChanged := n.flags&flagHidden != prevFlags&flagHidden
-	if hiddenChanged {
+	if styleHiddenChanged {
 		childInh |= inhHidden
 		p.tree.actionsDirty = true
 		p.tree.ids.dirty = true
+	}
+	if hiddenChanged {
+		p.tree.actionsDirty = true
 	}
 	n.opacity = 1
 	n.setEffectiveLayoutDir(childCtx.layoutDir)
 
 	ctxDiff := diffInheritedStyleCtx(ov.inheritedCtx, childCtx, ov.hasInheritedCtx)
-	if childInh != 0 || ctxDiff != 0 || hiddenChanged {
+	if childInh != 0 || ctxDiff != 0 || hiddenChanged || styleHiddenChanged {
 		ov.pendingInhMask |= childInh | ctxDiff
 		ov.ovDirty |= ovDirtyStyle
 		if hiddenChanged {
@@ -1994,8 +2039,10 @@ func (p *framePipeline) consumeFastPathPanic(tx *presentRestartState, ovNode *Re
 	if target == nil || target.flags&flagDead != 0 || enclosingOverlay(target) != ovNode {
 		return nil, phaseErrorPanic{}, false
 	}
-	// Only skip layout handoff for hidden targets; resolveStyleNode still evaluates paint bindings on hidden nodes.
-	if isLayout && target.flags&flagHidden != 0 {
+	// Only skip layout handoff for style-hidden (display:none) targets;
+	// collapsed items still participate in layout measurement this frame, and
+	// resolveStyleNode still evaluates paint bindings on hidden nodes.
+	if isLayout && target.flags&flagStyleHidden != 0 {
 		return nil, phaseErrorPanic{}, false
 	}
 	return target, fp.pep, true
@@ -2094,13 +2141,14 @@ func (p *framePipeline) layoutAndPlaceOverlay(ovNode *RenderNode, ov *overlayCol
 func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overlayCold, anchor anchorGeometry, ctx *overlayRunCtx) (overlayLayoutResult, *phaseErrorPanic) {
 	var res overlayLayoutResult
 	ov.anchorHostOverlay = anchor.hostOverlay
-	visRoot := firstVisibleVisualChildNode(ovNode)
+	visRoot := firstLayoutVisualChildNode(ovNode)
 	if visRoot == nil {
 		prevPlaced := ov.placed
 		prevBounds := ovNode.bounds
 		for _, ch := range ovNode.children {
 			clearOverlaySubtreeLayoutDirty(ch)
 			p.clearOverlaySubtreeBounds(ch)
+			p.setSubtreeCollapsed(ch, false)
 		}
 		ov.layoutErr = nil
 		ov.lastMatchSig = overlayMatchSig{}
@@ -2120,7 +2168,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 	trigger, inheritBesideFlip := p.overlayTriggerAndFlip(ov, anchor)
 	matchMinW := float32(-1)
 	rs, _ := visRoot.effectiveResolvedStyle()
-	rawStyle := toLayoutStyle(rs, visRoot.effectiveLayoutDir(), visRoot.flags&flagHidden != 0)
+	rawStyle := toLayoutStyle(rs, visRoot.effectiveLayoutDir(), visRoot.flags&flagStyleHidden != 0)
 	if ov.spec.matchWidth {
 		rawMinW := float32(0)
 		switch rawStyle.MinSize.Width.Kind {
@@ -2154,6 +2202,9 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 		rawMinWidth:  rawStyle.MinSize.Width,
 	}
 	if rootLID == invalidLayoutID {
+		for _, ch := range ovNode.children {
+			p.setSubtreeCollapsed(ch, false)
+		}
 		ov.placed = PlacedOverlay{TriggerRect: trigger}
 		ov.lastAnchorDir = 0
 		ov.lastInheritBesideFlip = false
@@ -2176,9 +2227,14 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 	)
 
 	prevPlaced := ov.placed
-	p.placeNode(visRoot, panelRect.X-l.Location.X, panelRect.Y-l.Location.Y, ctx.scale)
+	if !p.verifyOnly && p.win != nil && len(p.tree.overflowRowIDs) > 0 {
+		p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
+		p.win.ensurePreFrameFocusSnapshot(p.tree)
+	}
+	p.placeNode(visRoot, panelRect.X-l.Location.X, panelRect.Y-l.Location.Y, ctx.scale, false)
 	ovNode.bounds = panelRect
 	for cur := visRoot.parentPtr; cur != nil && cur != ovNode; cur = cur.parentPtr {
+		p.syncNodeCollapsed(cur, false)
 		if cur.bounds != panelRect {
 			cur.bounds = panelRect
 			p.tree.markSemanticsDirtyOnly(cur)
@@ -2439,6 +2495,33 @@ func firstVisibleVisualChildNode(ovNode *RenderNode) *RenderNode {
 	}
 	for _, ch := range ovNode.children {
 		if vis := firstVisibleVisualChild(ch); vis != nil {
+			return vis
+		}
+	}
+	return nil
+}
+
+func firstLayoutVisualChild(n *RenderNode) *RenderNode {
+	if n == nil || n.flags&(flagDead|flagStyleHidden) != 0 || n.isOverlayHost() {
+		return nil
+	}
+	if !n.isTransparentHost() {
+		return n
+	}
+	for _, ch := range n.children {
+		if vis := firstLayoutVisualChild(ch); vis != nil {
+			return vis
+		}
+	}
+	return nil
+}
+
+func firstLayoutVisualChildNode(ovNode *RenderNode) *RenderNode {
+	if ovNode == nil {
+		return nil
+	}
+	for _, ch := range ovNode.children {
+		if vis := firstLayoutVisualChild(ch); vis != nil {
 			return vis
 		}
 	}

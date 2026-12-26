@@ -10,8 +10,9 @@ import (
 )
 
 var (
-	errDuplicateGlobalKey = errors.New("core: duplicate GlobalKey within the same frame")
-	errDuplicateRef       = errors.New("core: duplicate Ref within active UI trees")
+	errDuplicateGlobalKey     = errors.New("core: duplicate GlobalKey within the same frame")
+	errDuplicateRef           = errors.New("core: duplicate Ref within active UI trees")
+	errDuplicateOverflowState = errors.New("core: duplicate OverflowState within active UI trees")
 )
 
 type phase1State struct {
@@ -23,6 +24,7 @@ type phase1State struct {
 	activeNodes           map[NodeID]struct{}
 	seenGlobalKeys        map[GlobalKey]NodeID
 	seenRefs              map[*Ref]NodeID
+	seenOverflowStates    map[*OverflowState]NodeID
 	seenTextStates        map[*TextFieldState]NodeID
 	seenScrollControllers map[*ScrollController]NodeID
 	detachedRoots         []*RenderNode
@@ -59,8 +61,34 @@ func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	if kind == kindEditableText {
 		st.tree.editableNodeCount++
 	}
+	if kind == kindOverflowRow {
+		st.tree.overflowRowIDs = append(st.tree.overflowRowIDs, n.id)
+	}
 	st.claimNode(n)
 	return n
+}
+
+func (st *phase1State) checkOverflowStateAvailable(s *OverflowState, id NodeID) {
+	if s == nil {
+		return
+	}
+	checkOwnerMatch(s.ownerApp, st.tree.app, "OverflowRow")
+	if prevID, dup := st.seenOverflowStates[s]; dup && prevID != id {
+		panic(errDuplicateOverflowState)
+	}
+	if st.tree.overflowStateOwnerConflict(s) {
+		panic(errDuplicateOverflowState)
+	}
+}
+
+func (st *phase1State) recordSeenOverflowState(s *OverflowState, id NodeID) {
+	if s == nil {
+		return
+	}
+	if st.seenOverflowStates == nil {
+		st.seenOverflowStates = make(map[*OverflowState]NodeID)
+	}
+	st.seenOverflowStates[s] = id
 }
 
 func (st *phase1State) checkRefAvailable(r *Ref, id NodeID) {
@@ -116,6 +144,8 @@ func (st *phase1State) claimExistingNode(n *RenderNode) {
 	}
 	ref := nodeRef(n)
 	st.checkRefAvailable(ref, n.id)
+	os := nodeOverflowState(n)
+	st.checkOverflowStateAvailable(os, n.id)
 	ts := nodeTextFieldState(n)
 	st.checkTextStateAvailable(ts, n.id)
 	ctrl := nodeScrollController(n)
@@ -124,6 +154,7 @@ func (st *phase1State) claimExistingNode(n *RenderNode) {
 		st.seenGlobalKeys[gk] = n.id
 	}
 	st.recordSeenRef(ref, n.id)
+	st.recordSeenOverflowState(os, n.id)
 	st.recordSeenTextState(ts, n.id)
 	st.recordSeenScrollController(ctrl, n.id)
 	st.claimNode(n)
@@ -917,6 +948,12 @@ func (t *treeStore) reconcileConcreteNode(st *phase1State, el Element, rc reconc
 			rc.nodePath = computeChildCanonicalPath(rc, kindScrollView)
 		}
 		return t.reconcileScrollView(st, v, rc)
+	case *OverflowRowElement:
+		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindOverflowRow)
+		}
+		return t.reconcileOverflowRow(st, v, rc)
 	case *TextElement:
 		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
 		if st.oracle != nil {
@@ -2222,6 +2259,9 @@ func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, old
 			}
 			if u.cold != nil && u.cold.ref != nil && st.seenRefs[u.cold.ref] == u.id {
 				delete(st.seenRefs, u.cold.ref)
+			}
+			if os := nodeOverflowState(u); os != nil && st.seenOverflowStates[os] == u.id {
+				delete(st.seenOverflowStates, os)
 			}
 			if s := nodeTextFieldState(u); s != nil && st.seenTextStates[s] == u.id {
 				delete(st.seenTextStates, s)

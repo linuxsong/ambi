@@ -616,7 +616,9 @@ func (hc *headlessCore) Close() {
 	win.input.retireAll(deliverySilent)
 	pipe := win.pipeline
 	finalized := false
-	finalizeClose := func() {
+	var unboundNotify []unboundOverflowState
+	closeBodyCompleted := false
+	finalizeClose := func(completed bool) {
 		if finalized {
 			return
 		}
@@ -639,21 +641,38 @@ func (hc *headlessCore) Close() {
 		}
 		if app != nil {
 			app.removeWindow(win)
-			app.notifyWindowRemoved(win)
 			if hc.ownsApp {
-				app.closeApp()
+				defer app.closeApp()
+			} else if len(unboundNotify) > 0 && app.isAlive() {
+				hookCompleted := false
+				defer func() {
+					if app.isAlive() {
+						notifyUnboundOverflowStates(app, unboundNotify, !completed || !hookCompleted)
+					}
+				}()
+				app.notifyWindowRemoved(win)
+				hookCompleted = true
+				return
 			}
+			app.notifyWindowRemoved(win)
 		}
 	}
 	defer func() {
 		if pipe != nil && pipe.lifecycle.drainingUnmounts {
-			pipe.lifecycle.onUnmountBatchDone = finalizeClose
+			prevDone := pipe.lifecycle.onUnmountBatchDone
+			pipe.lifecycle.onUnmountBatchDone = func(batchCompleted bool) {
+				if prevDone != nil {
+					prevDone(batchCompleted)
+				}
+				finalizeClose(batchCompleted && closeBodyCompleted)
+			}
 			return
 		}
-		finalizeClose()
+		finalizeClose(closeBodyCompleted)
 	}()
 
 	if pipe == nil || pipe.tree == nil {
+		closeBodyCompleted = true
 		return
 	}
 	tree := pipe.tree
@@ -688,6 +707,7 @@ func (hc *headlessCore) Close() {
 	tree.commitRefs(nil)
 	tree.commitTextFieldHosts(nil)
 	tree.commitScrollControllers(nil)
+	unboundNotify = tree.unbindOverflowStatesForClose()
 	tree.clearOverlays()
 	tree.arena.drainPendingFree(nil)
 	tree.rootSub.clearDeps()
@@ -706,6 +726,7 @@ func (hc *headlessCore) Close() {
 	pipe.oracle = nil
 
 	if len(discardSlots) == 0 && len(unmountSlots) == 0 {
+		closeBodyCompleted = true
 		return
 	}
 	app.withPhase(phaseDraining, func() {
@@ -714,6 +735,7 @@ func (hc *headlessCore) Close() {
 		}
 		runComponentUnmounts(unmountSlots)
 	})
+	closeBodyCompleted = true
 }
 
 func (hc *headlessCore) App() any {

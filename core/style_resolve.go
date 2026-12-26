@@ -216,7 +216,7 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 
 func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCtx {
 	if n.isTransparentHost() {
-		ctx.hidden = ctx.hidden || n.flags&flagHidden != 0
+		ctx.hidden = ctx.hidden || n.flags&flagStyleHidden != 0
 		ctx.disabled = ctx.disabled || n.flags&flagDisabled != 0
 		ctx.private = ctx.private || n.flags&flagPrivate != 0
 		ctx.inErrorFallback = ctx.inErrorFallback || n.flags&flagInErrorFallback != 0
@@ -234,7 +234,7 @@ func inheritFromCleanNode(n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCt
 		hasRawText = true
 	}
 	ctx = applyStyleInheritance(rs, ctx, rawText, hasRawText)
-	ctx.hidden = ctx.hidden || n.flags&flagHidden != 0
+	ctx.hidden = ctx.hidden || n.flags&flagStyleHidden != 0
 	ctx.disabled = ctx.disabled || n.flags&flagDisabled != 0
 	ctx.private = ctx.private || n.flags&flagPrivate != 0
 	ctx.inErrorFallback = ctx.inErrorFallback || n.flags&flagInErrorFallback != 0
@@ -260,14 +260,16 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 	ownHidden := n.flags&flagOwnHidden != 0
 	effPrivate := ownPrivate || ctx.private
 	effDisabled := ownDisabled || ctx.disabled
-	effHidden := ownHidden || ctx.hidden
+	effStyleHidden := ownHidden || ctx.hidden
+	effHidden := effStyleHidden || n.flags&flagCollapsed != 0
 	updateFlag(&n.flags, flagPrivate, effPrivate)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
+	updateFlag(&n.flags, flagStyleHidden, effStyleHidden)
 	updateFlag(&n.flags, flagHidden, effHidden)
 	n.setEffectiveLayoutDir(ctx.layoutDir)
 	ctx.private = effPrivate
 	ctx.disabled = effDisabled
-	ctx.hidden = effHidden
+	ctx.hidden = effStyleHidden
 	ctx, fbInh := p.applyFallbackAndRedaction(n, ctx)
 	childInh |= fbInh
 	if prevDir != ctx.layoutDir {
@@ -279,7 +281,8 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 	if n.flags&flagDisabled != prevFlags&flagDisabled {
 		childInh |= inhDisabled
 	}
-	if n.flags&flagHidden != prevFlags&flagHidden {
+	styleHiddenChanged := n.flags&flagStyleHidden != prevFlags&flagStyleHidden
+	if styleHiddenChanged {
 		childInh |= inhHidden
 		p.tree.actionsDirty = true
 		p.tree.ids.dirty = true
@@ -287,7 +290,7 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 	if n.flags&summaryAffectingFlags != prevFlags&summaryAffectingFlags {
 		p.tree.markDirty(n, dirtySummary)
 	}
-	if n.flags&flagHidden != prevFlags&flagHidden {
+	if styleHiddenChanged {
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	} else if n.flags != prevFlags {
 		p.tree.markDirty(n, dirtySemantics|dirtyPaint)
@@ -317,10 +320,11 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 
 	nextCtx := applyStyleInheritance(rs, ctx, rawText, hasRawText)
 	ownHidden := rs != nil && rs.set[0]&sDisplay != 0 && rs.hidden
-	effHidden := ownHidden || nextCtx.hidden
+	effStyleHidden := ownHidden || nextCtx.hidden
+	effHidden := effStyleHidden || n.flags&flagCollapsed != 0
 	effDisabled := n.flags&flagOwnDisabled != 0 || nextCtx.disabled
 	effPrivate := n.flags&flagOwnPrivate != 0 || nextCtx.private
-	nextCtx.hidden = effHidden
+	nextCtx.hidden = effStyleHidden
 	nextCtx.disabled = effDisabled
 	nextCtx.private = effPrivate
 	nextCtx, fbInh := p.applyFallbackAndRedaction(n, nextCtx)
@@ -333,6 +337,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	n.setEffectiveLayoutDir(nextCtx.layoutDir)
 
 	updateFlag(&n.flags, flagOwnHidden, ownHidden)
+	updateFlag(&n.flags, flagStyleHidden, effStyleHidden)
 	updateFlag(&n.flags, flagHidden, effHidden)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
@@ -343,7 +348,7 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, rs, nextCtx.theme))
 
 	childInh := fbInh
-	if n.flags&flagHidden != prevFlags&flagHidden {
+	if n.flags&flagStyleHidden != prevFlags&flagStyleHidden {
 		childInh |= inhHidden
 		p.tree.actionsDirty = true
 		p.tree.ids.dirty = true
@@ -380,8 +385,8 @@ func (p *framePipeline) markStaticStyleDirty(
 	effMask inheritedDirtyMask,
 	nextDir LayoutDirection,
 ) {
-	if n.flags&flagHidden != prevFlags&flagHidden || (prevOpacity <= 0) != (n.opacity <= 0) || prevDir != nextDir {
-		if n.flags&flagHidden != prevFlags&flagHidden || (prevOpacity <= 0) != (n.opacity <= 0) {
+	if n.flags&flagStyleHidden != prevFlags&flagStyleHidden || (prevOpacity <= 0) != (n.opacity <= 0) || prevDir != nextDir {
+		if n.flags&flagStyleHidden != prevFlags&flagStyleHidden || (prevOpacity <= 0) != (n.opacity <= 0) {
 			p.tree.ids.dirty = true
 		}
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
@@ -430,7 +435,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	if !readOnly && n.kind != kindEditableText && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
 		desiredStateFlags == dyn.lastStateFlags && !paintSubNeedsRunSafe(n, dyn.paintSub, app) {
 		nextCtx := applyStyleInheritance(&dyn.resolved, ctx, dyn.lastRawTextColor, dyn.hasRawTextColor)
-		nextCtx.hidden = n.flags&flagHidden != 0
+		nextCtx.hidden = n.flags&flagStyleHidden != 0
 		nextCtx.disabled = effDisabled
 		nextCtx.private = n.flags&flagPrivate != 0
 		nextCtx.inErrorFallback = ctx.inErrorFallback || n.flags&flagInErrorFallback != 0
@@ -482,9 +487,10 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 
 	nextCtx := applyStyleInheritance(dst, ctx, rawText, hasRawText)
 	ownHidden := dst.set[0]&sDisplay != 0 && dst.hidden
-	effHidden := ownHidden || nextCtx.hidden
+	effStyleHidden := ownHidden || nextCtx.hidden
+	effHidden := effStyleHidden || n.flags&flagCollapsed != 0
 	effPrivate := n.flags&flagOwnPrivate != 0 || nextCtx.private
-	nextCtx.hidden = effHidden
+	nextCtx.hidden = effStyleHidden
 	nextCtx.disabled = effDisabled
 	nextCtx.private = effPrivate
 	nextCtx, fbInh := p.applyFallbackAndRedaction(n, nextCtx)
@@ -499,6 +505,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	n.setEffectiveLayoutDir(nextCtx.layoutDir)
 
 	updateFlag(&n.flags, flagOwnHidden, ownHidden)
+	updateFlag(&n.flags, flagStyleHidden, effStyleHidden)
 	updateFlag(&n.flags, flagHidden, effHidden)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
@@ -515,7 +522,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	dyn.lastStateFlags = desiredStateFlags
 
 	childInh := diffInheritedMask(&p.styleScratch, oldHasRaw, oldRaw, dst, hasRawText, rawText) | fbInh
-	if n.flags&flagHidden != prevFlags&flagHidden {
+	if n.flags&flagStyleHidden != prevFlags&flagStyleHidden {
 		childInh |= inhHidden
 		p.tree.actionsDirty = true
 		p.tree.ids.dirty = true
@@ -688,7 +695,7 @@ func (p *framePipeline) applyDynamicDiffDirty(
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		return
 	}
-	hiddenChanged := n.flags&flagHidden != prevFlags&flagHidden
+	hiddenChanged := n.flags&flagStyleHidden != prevFlags&flagStyleHidden
 	opacityCrossZero := (prevOpacity <= 0) != (n.opacity <= 0)
 	if hiddenChanged || opacityCrossZero || nextDir != prevDir {
 		if hiddenChanged || opacityCrossZero {
@@ -885,7 +892,7 @@ func styleUsesThemeColor(rs *resolvedStyle) bool {
 }
 
 func isNodeOpaque(n *RenderNode, rs *resolvedStyle, th *Theme) bool {
-	if rs == nil || n.flags&flagHidden != 0 || n.opacity < 1 {
+	if rs == nil || n.flags&flagStyleHidden != 0 || n.opacity < 1 {
 		return false
 	}
 	if rs.set[0]&(sBg|sDefaultBg) == 0 {

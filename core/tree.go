@@ -598,6 +598,9 @@ type treeStore struct {
 	refs                 map[*Ref]NodeID
 	scrollControllers    map[*ScrollController]NodeID
 	textFieldHosts       map[*TextFieldState]textFieldHostEntry
+	overflowRowIDs       []NodeID
+	overflowStates       map[*OverflowState]NodeID
+	overflowSlotScratch  []overflowSlotMeta
 	editableNodeCount    int
 	editableNeedsResolve bool
 	presentedScale       float32
@@ -1155,6 +1158,27 @@ func collectSubtreeSlotsPostOrder(n *RenderNode, out *[]*RenderNode) {
 	}
 }
 
+func (t *treeStore) removeOverflowRowID(id NodeID) {
+	if t == nil || len(t.overflowRowIDs) == 0 {
+		return
+	}
+	// Linear scan + swap-remove: O(R) where R is the number of active OverflowRow nodes.
+	idx := slices.Index(t.overflowRowIDs, id)
+	if idx < 0 {
+		return
+	}
+	last := len(t.overflowRowIDs) - 1
+	t.overflowRowIDs[idx] = t.overflowRowIDs[last]
+	t.overflowRowIDs = t.overflowRowIDs[:last]
+}
+
+func (t *treeStore) overflowStateOwnerConflict(s *OverflowState) bool {
+	if s == nil || s.ownerTree == nil || s.ownerTree == t {
+		return false
+	}
+	return t.verifySourceTree == nil || s.ownerTree != t.verifySourceTree
+}
+
 func (t *treeStore) refOwnerConflict(r *Ref) bool {
 	if r == nil || r.ownerTree == nil || r.ownerTree == t {
 		return false
@@ -1429,6 +1453,9 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 	if n.kind == kindEditableText {
 		t.editableNodeCount--
 	}
+	if n.kind == kindOverflowRow {
+		t.removeOverflowRowID(n.id)
+	}
 	if c := n.cold; c != nil {
 		if c.editable != nil {
 			c.editable.clearLayoutCache()
@@ -1489,6 +1516,8 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 			c.scroll.contentLayoutID = invalidLayoutID
 			c.scroll = nil
 		}
+		// Never mutate t.overflowStates or external *OverflowState here; commit/unwind/close owns unbinds.
+		c.overflow = nil
 	}
 	delete(t.sem.cache, n.id)
 	n.children = nil

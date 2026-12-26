@@ -71,6 +71,7 @@ const (
 	kindEditableText
 	kindScrollView
 	kindCanvas
+	kindOverflowRow
 )
 
 func kindTagName(k nodeKind) string {
@@ -93,6 +94,8 @@ func kindTagName(k nodeKind) string {
 		return "scroll-view"
 	case kindCanvas:
 		return "canvas"
+	case kindOverflowRow:
+		return "overflow-row"
 	default:
 		return "node"
 	}
@@ -105,7 +108,7 @@ const (
 	flagOwnPrivate                            // node explicitly sets Private()
 	flagDead                                  // unmounted; awaiting end-of-frame arena recycle
 	flagPrivate                               // effective private (own or inherited)
-	flagHidden                                // effective hidden (own or inherited)
+	flagHidden                                // effective hidden (flagStyleHidden | flagCollapsed)
 	flagOwnHidden                             // node explicitly sets Hidden(true)
 	flagDisabled                              // effective disabled (own or inherited)
 	flagOwnDisabled                           // node explicitly sets disabled
@@ -118,6 +121,8 @@ const (
 	flagInErrorFallback                       // node is inside a failed ErrorBoundary fallback
 	flagFocusable                             // node explicitly opts into keyboard focus
 	flagScrollable                            // node is an active scroll container
+	flagStyleHidden                           // effective style-driven hidden (own or inherited, Phase 2 SSOT)
+	flagCollapsed                             // effective overflow-collapsed hidden (Phase 3a SSOT)
 )
 
 const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips | flagScrollable
@@ -268,6 +273,9 @@ type nodeCold struct {
 
 	// Scroll container config, runtime state, and O(1) summary cache.
 	scroll *scrollCold
+
+	// OverflowRow layout metadata and frame-local collapsed snapshot (nil for non-overflow rows).
+	overflow *overflowCold
 }
 
 func (n *RenderNode) ensureCold() *nodeCold {
@@ -370,6 +378,13 @@ func (n *RenderNode) overlayCold() *overlayCold {
 		return nil
 	}
 	return n.cold.overlay
+}
+
+func (n *RenderNode) overflowCold() *overflowCold {
+	if n == nil || n.kind != kindOverflowRow || n.cold == nil {
+		return nil
+	}
+	return n.cold.overflow
 }
 
 func (n *RenderNode) boundaryCold() *errorBoundaryCold {

@@ -74,22 +74,22 @@ type extractedSPVRepo struct {
 }
 
 type hlslModuleSpec struct {
-	Stage     string `json:"stage"`
-	Entry     string `json:"entry"`
-	File      string `json:"file"`
-	SHA256    string `json:"sha256"`
+	Stage     string   `json:"stage"`
+	Entry     string   `json:"entry"`
+	File      string   `json:"file"`
+	SHA256    string   `json:"sha256"`
 	Registers []string `json:"registers"`
-	AttrCount int    `json:"attr_count,omitempty"`
+	AttrCount int      `json:"attr_count,omitempty"`
 }
 
 type hlslManifest struct {
-	SchemaVersion         int              `json:"schema_version"`
-	ExpectedWGSLSHA256    string           `json:"expected_wgsl_sha256"`
-	ExpectedSPIRVSHA256   string           `json:"expected_spirv_sha256"`
-	SpirvCrossRevision    string           `json:"spirv_cross_revision"`
-	SpirvCrossBinarySHA   string           `json:"spirv_cross_binary_sha256"`
-	SpirvCrossArgs        []string         `json:"spirv_cross_args"`
-	Modules               []hlslModuleSpec `json:"modules"`
+	SchemaVersion       int              `json:"schema_version"`
+	ExpectedWGSLSHA256  string           `json:"expected_wgsl_sha256"`
+	ExpectedSPIRVSHA256 string           `json:"expected_spirv_sha256"`
+	SpirvCrossRevision  string           `json:"spirv_cross_revision"`
+	SpirvCrossBinarySHA string           `json:"spirv_cross_binary_sha256"`
+	SpirvCrossArgs      []string         `json:"spirv_cross_args"`
+	Modules             []hlslModuleSpec `json:"modules"`
 }
 
 type expectedHLSLContract struct {
@@ -98,19 +98,19 @@ type expectedHLSLContract struct {
 }
 
 var expectedHLSLContracts = map[string]expectedHLSLContract{
-	"vertex:vs_quad":         {registers: []string{"b0"}, attrCount: 6},
-	"vertex:vs_shadow":       {registers: []string{"b0"}, attrCount: 4},
-	"vertex:vs_glyph":        {registers: []string{"b0"}, attrCount: 3},
-	"vertex:vs_grad_mask":    {registers: []string{"b0"}, attrCount: 5},
-	"vertex:vs_image":        {registers: []string{"b0"}, attrCount: 6},
-	"vertex:vs_layer":        {registers: []string{"b0"}, attrCount: 5},
-	"fragment:fs_atlas":      {registers: []string{"t0"}},
-	"fragment:fs_quad":       {registers: []string{"t1"}},
-	"fragment:fs_shadow":     {registers: []string{"t1"}},
-	"fragment:fs_glyph":      {registers: []string{"t0", "t1"}},
-	"fragment:fs_grad_mask":  {registers: []string{"t0", "t1"}},
-	"fragment:fs_image":      {registers: []string{"s1", "t0", "t1"}},
-	"fragment:fs_layer":      {registers: []string{"s1", "t0", "t1"}},
+	"vertex:vs_quad":        {registers: []string{"b0"}, attrCount: 6},
+	"vertex:vs_shadow":      {registers: []string{"b0"}, attrCount: 4},
+	"vertex:vs_glyph":       {registers: []string{"b0"}, attrCount: 3},
+	"vertex:vs_grad_mask":   {registers: []string{"b0"}, attrCount: 5},
+	"vertex:vs_image":       {registers: []string{"b0"}, attrCount: 6},
+	"vertex:vs_layer":       {registers: []string{"b0"}, attrCount: 5},
+	"fragment:fs_atlas":     {registers: []string{"t0"}},
+	"fragment:fs_quad":      {registers: []string{"t1"}},
+	"fragment:fs_shadow":    {registers: []string{"t1"}},
+	"fragment:fs_glyph":     {registers: []string{"t0", "t1"}},
+	"fragment:fs_grad_mask": {registers: []string{"t0", "t1"}},
+	"fragment:fs_image":     {registers: []string{"s1", "t0", "t1"}},
+	"fragment:fs_layer":     {registers: []string{"s1", "t0", "t1"}},
 }
 
 func spirvCrossArgs() []string {

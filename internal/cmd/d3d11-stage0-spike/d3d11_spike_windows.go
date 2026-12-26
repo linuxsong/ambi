@@ -19,33 +19,33 @@ import (
 )
 
 const (
-	d3d11UsageDefault          uint32 = 0
-	d3d11UsageStaging          uint32 = 3
-	d3d11BindVertexBuf         uint32 = 0x1
-	d3d11BindConstantBuf       uint32 = 0x4
-	d3d11BindShaderRes         uint32 = 0x8
-	d3d11BindRenderTarget      uint32 = 0x20
-	d3d11CPUAccessRead         uint32 = 0x20000
-	d3d11MapRead               uint32 = 1
-	d3d11InputPerInstance      uint32 = 1
-	d3d11TopoTriangleList      uint32 = 4
-	d3dCompileOptLevel3        uint32 = 0x8000
-	d3dStripFlagsMask          uint32 = 0xB // DEBUG | REFLECTION | PRIVATE
-	d3d11FilterLinear          uint32 = 0x15
-	d3d11TexAddressClamp       uint32 = 3
-	d3d11ComparisonNever       uint32 = 1
-	d3d11ComparisonAlways      uint32 = 8
-	d3d11FillSolid             uint32 = 3
-	d3d11CullNone              uint32 = 1
-	d3d11BlendOne              uint32 = 2
-	d3d11BlendSrcAlpha         uint32 = 5
-	d3d11BlendInvSrcAlpha      uint32 = 6
-	d3d11BlendOpAdd            uint32 = 1
-	d3d11StencilOpKeep         uint32 = 1
-	d3d11SRVDimTexture2D       uint32 = 4
-	d3d11RTVDimTexture2D       uint32 = 4
-	dxgiErrorNotFound          uint32 = 0x887A0002
-	eventModifyStateAndSync    uint32 = windows.EVENT_MODIFY_STATE | windows.SYNCHRONIZE
+	d3d11UsageDefault       uint32 = 0
+	d3d11UsageStaging       uint32 = 3
+	d3d11BindVertexBuf      uint32 = 0x1
+	d3d11BindConstantBuf    uint32 = 0x4
+	d3d11BindShaderRes      uint32 = 0x8
+	d3d11BindRenderTarget   uint32 = 0x20
+	d3d11CPUAccessRead      uint32 = 0x20000
+	d3d11MapRead            uint32 = 1
+	d3d11InputPerInstance   uint32 = 1
+	d3d11TopoTriangleList   uint32 = 4
+	d3dCompileOptLevel3     uint32 = 0x8000
+	d3dStripFlagsMask       uint32 = 0xB // DEBUG | REFLECTION | PRIVATE
+	d3d11FilterLinear       uint32 = 0x15
+	d3d11TexAddressClamp    uint32 = 3
+	d3d11ComparisonNever    uint32 = 1
+	d3d11ComparisonAlways   uint32 = 8
+	d3d11FillSolid          uint32 = 3
+	d3d11CullNone           uint32 = 1
+	d3d11BlendOne           uint32 = 2
+	d3d11BlendSrcAlpha      uint32 = 5
+	d3d11BlendInvSrcAlpha   uint32 = 6
+	d3d11BlendOpAdd         uint32 = 1
+	d3d11StencilOpKeep      uint32 = 1
+	d3d11SRVDimTexture2D    uint32 = 4
+	d3d11RTVDimTexture2D    uint32 = 4
+	dxgiErrorNotFound       uint32 = 0x887A0002
+	eventModifyStateAndSync uint32 = windows.EVENT_MODIFY_STATE | windows.SYNCHRONIZE
 )
 
 var (

@@ -96,12 +96,12 @@ type pipelineDrawSpec struct {
 }
 
 type pipelineDrawReport struct {
-	Name        string `json:"name"`
-	RTFormat    uint32 `json:"rt_format"`
-	TopNonZero  int    `json:"top_nonzero"`
-	BotNonZero  int    `json:"bot_nonzero"`
-	RowPitch    uint32 `json:"row_pitch"`
-	CopyMode    string `json:"copy_mode"`
+	Name       string `json:"name"`
+	RTFormat   uint32 `json:"rt_format"`
+	TopNonZero int    `json:"top_nonzero"`
+	BotNonZero int    `json:"bot_nonzero"`
+	RowPitch   uint32 `json:"row_pitch"`
+	CopyMode   string `json:"copy_mode"`
 }
 
 // SpikeReport captures the complete deterministic output of ADR-133 Stage 0.
@@ -211,12 +211,12 @@ func floatsToBytes(vals ...float32) []byte {
 func buildStage0PipelineSpecs() []pipelineDrawSpec {
 	return []pipelineDrawSpec{
 		{
-			name:         "quad",
-			vsEntry:      "vs_quad",
-			psEntry:      "fs_quad",
-			rtFormat:     dxgiFormatB8G8R8A8Unorm,
-			stride:       96,
-			attrCount:    6,
+			name:      "quad",
+			vsEntry:   "vs_quad",
+			psEntry:   "fs_quad",
+			rtFormat:  dxgiFormatB8G8R8A8Unorm,
+			stride:    96,
+			attrCount: 6,
 			instanceData: floatsToBytes(
 				4, 2, 16, 8,
 				0.2, 0.6, 0.9, 1.0,
@@ -227,12 +227,12 @@ func buildStage0PipelineSpecs() []pipelineDrawSpec {
 			),
 		},
 		{
-			name:         "shadow",
-			vsEntry:      "vs_shadow",
-			psEntry:      "fs_shadow",
-			rtFormat:     dxgiFormatB8G8R8A8Unorm,
-			stride:       64,
-			attrCount:    4,
+			name:      "shadow",
+			vsEntry:   "vs_shadow",
+			psEntry:   "fs_shadow",
+			rtFormat:  dxgiFormatB8G8R8A8Unorm,
+			stride:    64,
+			attrCount: 4,
 			instanceData: floatsToBytes(
 				6, 4, 16, 4,
 				0.1, 0.2, 0.3, 1.0,
@@ -241,13 +241,13 @@ func buildStage0PipelineSpecs() []pipelineDrawSpec {
 			),
 		},
 		{
-			name:         "glyph",
-			vsEntry:      "vs_glyph",
-			psEntry:      "fs_glyph",
-			rtFormat:     dxgiFormatB8G8R8A8Unorm,
-			t0Format:     dxgiFormatR8Unorm,
-			stride:       48,
-			attrCount:    3,
+			name:      "glyph",
+			vsEntry:   "vs_glyph",
+			psEntry:   "fs_glyph",
+			rtFormat:  dxgiFormatB8G8R8A8Unorm,
+			t0Format:  dxgiFormatR8Unorm,
+			stride:    48,
+			attrCount: 3,
 			instanceData: floatsToBytes(
 				4, 2, 4, 4,
 				0, 0, -1, 0,
@@ -255,14 +255,14 @@ func buildStage0PipelineSpecs() []pipelineDrawSpec {
 			),
 		},
 		{
-			name:         "gradMask",
-			vsEntry:      "vs_grad_mask",
-			psEntry:      "fs_grad_mask",
-			rtFormat:     dxgiFormatB8G8R8A8Unorm,
-			t0Format:     dxgiFormatR8Unorm,
-			premul:       true,
-			stride:       80,
-			attrCount:    5,
+			name:      "gradMask",
+			vsEntry:   "vs_grad_mask",
+			psEntry:   "fs_grad_mask",
+			rtFormat:  dxgiFormatB8G8R8A8Unorm,
+			t0Format:  dxgiFormatR8Unorm,
+			premul:    true,
+			stride:    80,
+			attrCount: 5,
 			instanceData: floatsToBytes(
 				4, 2, 4, 4,
 				0, 0, -1, 0,
@@ -272,15 +272,15 @@ func buildStage0PipelineSpecs() []pipelineDrawSpec {
 			),
 		},
 		{
-			name:         "image",
-			vsEntry:      "vs_image",
-			psEntry:      "fs_image",
-			rtFormat:     dxgiFormatB8G8R8A8Unorm,
-			t0Format:     dxgiFormatB8G8R8A8Unorm,
-			useSampler:   true,
-			premul:       true,
-			stride:       96,
-			attrCount:    6,
+			name:       "image",
+			vsEntry:    "vs_image",
+			psEntry:    "fs_image",
+			rtFormat:   dxgiFormatB8G8R8A8Unorm,
+			t0Format:   dxgiFormatB8G8R8A8Unorm,
+			useSampler: true,
+			premul:     true,
+			stride:     96,
+			attrCount:  6,
 			instanceData: floatsToBytes(
 				4, 2, 16, 8,
 				0, 0, 0, 0,
@@ -291,15 +291,15 @@ func buildStage0PipelineSpecs() []pipelineDrawSpec {
 			),
 		},
 		{
-			name:         "layer",
-			vsEntry:      "vs_layer",
-			psEntry:      "fs_layer",
-			rtFormat:     dxgiFormatB8G8R8A8Unorm,
-			t0Format:     dxgiFormatB8G8R8A8Unorm,
-			useSampler:   true,
-			premul:       true,
-			stride:       80,
-			attrCount:    5,
+			name:       "layer",
+			vsEntry:    "vs_layer",
+			psEntry:    "fs_layer",
+			rtFormat:   dxgiFormatB8G8R8A8Unorm,
+			t0Format:   dxgiFormatB8G8R8A8Unorm,
+			useSampler: true,
+			premul:     true,
+			stride:     80,
+			attrCount:  5,
 			instanceData: floatsToBytes(
 				4, 2, 4, 4,
 				0, 0, 1, 1,

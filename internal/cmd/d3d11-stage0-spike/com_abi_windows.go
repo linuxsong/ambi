@@ -46,11 +46,11 @@ const (
 	slotIUnknownQueryInterface uintptr = 0
 	slotIUnknownRelease        uintptr = 2
 
-	slotIDXGIFactory1EnumAdapters1             uintptr = 12
-	slotIDXGIFactory4EnumWarpAdapter           uintptr = 27
-	slotIDXGIFactory6EnumAdapterByGpuPref      uintptr = 29
-	slotIDXGIAdapter1GetDesc1                  uintptr = 10
-	slotIDXGIDeviceGetAdapter                  uintptr = 7
+	slotIDXGIFactory1EnumAdapters1        uintptr = 12
+	slotIDXGIFactory4EnumWarpAdapter      uintptr = 27
+	slotIDXGIFactory6EnumAdapterByGpuPref uintptr = 29
+	slotIDXGIAdapter1GetDesc1             uintptr = 10
+	slotIDXGIDeviceGetAdapter             uintptr = 7
 
 	slotID3D10BlobGetBufferPointer uintptr = 3
 	slotID3D10BlobGetBufferSize    uintptr = 4
@@ -102,10 +102,10 @@ const (
 	slotID3D11FenceGetCompletedValue    uintptr = 8
 	slotID3D11FenceSetEventOnCompletion uintptr = 9
 
-	slotIDCompDeviceCommit            uintptr = 3
-	slotIDCompDeviceCreateVisual      uintptr = 7
-	slotIDCompDesktopCommit           uintptr = 3
-	slotIDCompDesktopCreateVisual     uintptr = 6
+	slotIDCompDeviceCommit        uintptr = 3
+	slotIDCompDeviceCreateVisual  uintptr = 7
+	slotIDCompDesktopCommit       uintptr = 3
+	slotIDCompDesktopCreateVisual uintptr = 6
 )
 
 var winImplIIDTable = map[string]windows.GUID{
@@ -123,63 +123,63 @@ var winImplIIDTable = map[string]windows.GUID{
 }
 
 var winImplSlotTable = map[string]int{
-	"IUnknown.QueryInterface":                   int(slotIUnknownQueryInterface),
-	"IUnknown.Release":                          int(slotIUnknownRelease),
-	"IDXGIFactory1.EnumAdapters1":               int(slotIDXGIFactory1EnumAdapters1),
-	"IDXGIFactory4.EnumWarpAdapter":             int(slotIDXGIFactory4EnumWarpAdapter),
-	"IDXGIFactory6.EnumAdapterByGpuPreference":  int(slotIDXGIFactory6EnumAdapterByGpuPref),
-	"IDXGIAdapter1.GetDesc1":                    int(slotIDXGIAdapter1GetDesc1),
-	"IDXGIDevice.GetAdapter":                    int(slotIDXGIDeviceGetAdapter),
-	"ID3D10Blob.GetBufferPointer":               int(slotID3D10BlobGetBufferPointer),
-	"ID3D10Blob.GetBufferSize":                  int(slotID3D10BlobGetBufferSize),
-	"ID3D11Device.CreateBuffer":                 int(slotID3D11DeviceCreateBuffer),
-	"ID3D11Device.CreateTexture2D":              int(slotID3D11DeviceCreateTexture2D),
-	"ID3D11Device.CreateShaderResourceView":     int(slotID3D11DeviceCreateSRV),
-	"ID3D11Device.CreateRenderTargetView":       int(slotID3D11DeviceCreateRTV),
-	"ID3D11Device.CreateInputLayout":            int(slotID3D11DeviceCreateInputLayout),
-	"ID3D11Device.CreateVertexShader":           int(slotID3D11DeviceCreateVertexShader),
-	"ID3D11Device.CreatePixelShader":            int(slotID3D11DeviceCreatePixelShader),
-	"ID3D11Device.CreateBlendState":             int(slotID3D11DeviceCreateBlendState),
-	"ID3D11Device.CreateDepthStencilState":      int(slotID3D11DeviceCreateDepthStencilState),
-	"ID3D11Device.CreateRasterizerState":        int(slotID3D11DeviceCreateRasterizerState),
-	"ID3D11Device.CreateSamplerState":           int(slotID3D11DeviceCreateSamplerState),
-	"ID3D11Device.CheckFormatSupport":           int(slotID3D11DeviceCheckFormatSupport),
-	"ID3D11Device.CheckFeatureSupport":          int(slotID3D11DeviceCheckFeatureSupport),
-	"ID3D11Device.GetFeatureLevel":              int(slotID3D11DeviceGetFeatureLevel),
-	"ID3D11Device.GetDeviceRemovedReason":       int(slotID3D11DeviceGetDeviceRemovedReason),
-	"ID3D11Device.GetImmediateContext":          int(slotID3D11DeviceGetImmediateContext),
-	"ID3D11Device4.RegisterDeviceRemovedEvent":  int(slotID3D11Device4RegisterDeviceRemoved),
-	"ID3D11Device4.UnregisterDeviceRemoved":     int(slotID3D11Device4UnregisterDeviceRemoved),
-	"ID3D11Device5.CreateFence":                 int(slotID3D11Device5CreateFence),
-	"ID3D11DeviceContext.VSSetConstantBuffers":  int(slotID3D11CtxVSSetConstantBuffers),
-	"ID3D11DeviceContext.PSSetShaderResources":  int(slotID3D11CtxPSSetShaderResources),
-	"ID3D11DeviceContext.PSSetShader":           int(slotID3D11CtxPSSetShader),
-	"ID3D11DeviceContext.PSSetSamplers":         int(slotID3D11CtxPSSetSamplers),
-	"ID3D11DeviceContext.VSSetShader":           int(slotID3D11CtxVSSetShader),
-	"ID3D11DeviceContext.Map":                   int(slotID3D11CtxMap),
-	"ID3D11DeviceContext.Unmap":                 int(slotID3D11CtxUnmap),
-	"ID3D11DeviceContext.IASetInputLayout":      int(slotID3D11CtxIASetInputLayout),
-	"ID3D11DeviceContext.IASetVertexBuffers":    int(slotID3D11CtxIASetVertexBuffers),
-	"ID3D11DeviceContext.DrawInstanced":         int(slotID3D11CtxDrawInstanced),
+	"IUnknown.QueryInterface":                    int(slotIUnknownQueryInterface),
+	"IUnknown.Release":                           int(slotIUnknownRelease),
+	"IDXGIFactory1.EnumAdapters1":                int(slotIDXGIFactory1EnumAdapters1),
+	"IDXGIFactory4.EnumWarpAdapter":              int(slotIDXGIFactory4EnumWarpAdapter),
+	"IDXGIFactory6.EnumAdapterByGpuPreference":   int(slotIDXGIFactory6EnumAdapterByGpuPref),
+	"IDXGIAdapter1.GetDesc1":                     int(slotIDXGIAdapter1GetDesc1),
+	"IDXGIDevice.GetAdapter":                     int(slotIDXGIDeviceGetAdapter),
+	"ID3D10Blob.GetBufferPointer":                int(slotID3D10BlobGetBufferPointer),
+	"ID3D10Blob.GetBufferSize":                   int(slotID3D10BlobGetBufferSize),
+	"ID3D11Device.CreateBuffer":                  int(slotID3D11DeviceCreateBuffer),
+	"ID3D11Device.CreateTexture2D":               int(slotID3D11DeviceCreateTexture2D),
+	"ID3D11Device.CreateShaderResourceView":      int(slotID3D11DeviceCreateSRV),
+	"ID3D11Device.CreateRenderTargetView":        int(slotID3D11DeviceCreateRTV),
+	"ID3D11Device.CreateInputLayout":             int(slotID3D11DeviceCreateInputLayout),
+	"ID3D11Device.CreateVertexShader":            int(slotID3D11DeviceCreateVertexShader),
+	"ID3D11Device.CreatePixelShader":             int(slotID3D11DeviceCreatePixelShader),
+	"ID3D11Device.CreateBlendState":              int(slotID3D11DeviceCreateBlendState),
+	"ID3D11Device.CreateDepthStencilState":       int(slotID3D11DeviceCreateDepthStencilState),
+	"ID3D11Device.CreateRasterizerState":         int(slotID3D11DeviceCreateRasterizerState),
+	"ID3D11Device.CreateSamplerState":            int(slotID3D11DeviceCreateSamplerState),
+	"ID3D11Device.CheckFormatSupport":            int(slotID3D11DeviceCheckFormatSupport),
+	"ID3D11Device.CheckFeatureSupport":           int(slotID3D11DeviceCheckFeatureSupport),
+	"ID3D11Device.GetFeatureLevel":               int(slotID3D11DeviceGetFeatureLevel),
+	"ID3D11Device.GetDeviceRemovedReason":        int(slotID3D11DeviceGetDeviceRemovedReason),
+	"ID3D11Device.GetImmediateContext":           int(slotID3D11DeviceGetImmediateContext),
+	"ID3D11Device4.RegisterDeviceRemovedEvent":   int(slotID3D11Device4RegisterDeviceRemoved),
+	"ID3D11Device4.UnregisterDeviceRemoved":      int(slotID3D11Device4UnregisterDeviceRemoved),
+	"ID3D11Device5.CreateFence":                  int(slotID3D11Device5CreateFence),
+	"ID3D11DeviceContext.VSSetConstantBuffers":   int(slotID3D11CtxVSSetConstantBuffers),
+	"ID3D11DeviceContext.PSSetShaderResources":   int(slotID3D11CtxPSSetShaderResources),
+	"ID3D11DeviceContext.PSSetShader":            int(slotID3D11CtxPSSetShader),
+	"ID3D11DeviceContext.PSSetSamplers":          int(slotID3D11CtxPSSetSamplers),
+	"ID3D11DeviceContext.VSSetShader":            int(slotID3D11CtxVSSetShader),
+	"ID3D11DeviceContext.Map":                    int(slotID3D11CtxMap),
+	"ID3D11DeviceContext.Unmap":                  int(slotID3D11CtxUnmap),
+	"ID3D11DeviceContext.IASetInputLayout":       int(slotID3D11CtxIASetInputLayout),
+	"ID3D11DeviceContext.IASetVertexBuffers":     int(slotID3D11CtxIASetVertexBuffers),
+	"ID3D11DeviceContext.DrawInstanced":          int(slotID3D11CtxDrawInstanced),
 	"ID3D11DeviceContext.IASetPrimitiveTopology": int(slotID3D11CtxIASetPrimitiveTopo),
-	"ID3D11DeviceContext.OMSetRenderTargets":    int(slotID3D11CtxOMSetRenderTargets),
-	"ID3D11DeviceContext.OMSetBlendState":       int(slotID3D11CtxOMSetBlendState),
+	"ID3D11DeviceContext.OMSetRenderTargets":     int(slotID3D11CtxOMSetRenderTargets),
+	"ID3D11DeviceContext.OMSetBlendState":        int(slotID3D11CtxOMSetBlendState),
 	"ID3D11DeviceContext.OMSetDepthStencilState": int(slotID3D11CtxOMSetDepthStencil),
-	"ID3D11DeviceContext.RSSetState":            int(slotID3D11CtxRSSetState),
-	"ID3D11DeviceContext.RSSetViewports":        int(slotID3D11CtxRSSetViewports),
-	"ID3D11DeviceContext.RSSetScissorRects":     int(slotID3D11CtxRSSetScissorRects),
-	"ID3D11DeviceContext.CopySubresourceRegion": int(slotID3D11CtxCopySubresourceRegion),
-	"ID3D11DeviceContext.CopyResource":          int(slotID3D11CtxCopyResource),
-	"ID3D11DeviceContext.UpdateSubresource":     int(slotID3D11CtxUpdateSubresource),
-	"ID3D11DeviceContext.ClearRenderTargetView": int(slotID3D11CtxClearRenderTargetView),
-	"ID3D11DeviceContext.Flush":                 int(slotID3D11CtxFlush),
-	"ID3D11DeviceContext4.Signal":               int(slotID3D11Ctx4Signal),
-	"ID3D11Fence.GetCompletedValue":             int(slotID3D11FenceGetCompletedValue),
-	"ID3D11Fence.SetEventOnCompletion":          int(slotID3D11FenceSetEventOnCompletion),
-	"IDCompositionDevice.Commit":                int(slotIDCompDeviceCommit),
-	"IDCompositionDevice.CreateVisual":          int(slotIDCompDeviceCreateVisual),
-	"IDCompositionDesktopDevice.Commit":         int(slotIDCompDesktopCommit),
-	"IDCompositionDesktopDevice.CreateVisual":   int(slotIDCompDesktopCreateVisual),
+	"ID3D11DeviceContext.RSSetState":             int(slotID3D11CtxRSSetState),
+	"ID3D11DeviceContext.RSSetViewports":         int(slotID3D11CtxRSSetViewports),
+	"ID3D11DeviceContext.RSSetScissorRects":      int(slotID3D11CtxRSSetScissorRects),
+	"ID3D11DeviceContext.CopySubresourceRegion":  int(slotID3D11CtxCopySubresourceRegion),
+	"ID3D11DeviceContext.CopyResource":           int(slotID3D11CtxCopyResource),
+	"ID3D11DeviceContext.UpdateSubresource":      int(slotID3D11CtxUpdateSubresource),
+	"ID3D11DeviceContext.ClearRenderTargetView":  int(slotID3D11CtxClearRenderTargetView),
+	"ID3D11DeviceContext.Flush":                  int(slotID3D11CtxFlush),
+	"ID3D11DeviceContext4.Signal":                int(slotID3D11Ctx4Signal),
+	"ID3D11Fence.GetCompletedValue":              int(slotID3D11FenceGetCompletedValue),
+	"ID3D11Fence.SetEventOnCompletion":           int(slotID3D11FenceSetEventOnCompletion),
+	"IDCompositionDevice.Commit":                 int(slotIDCompDeviceCommit),
+	"IDCompositionDevice.CreateVisual":           int(slotIDCompDeviceCreateVisual),
+	"IDCompositionDesktopDevice.Commit":          int(slotIDCompDesktopCommit),
+	"IDCompositionDesktopDevice.CreateVisual":    int(slotIDCompDesktopCreateVisual),
 }
 
 // 20 Windows SDK 64-bit host-layout structs matching d3d11_abi_oracle.c.

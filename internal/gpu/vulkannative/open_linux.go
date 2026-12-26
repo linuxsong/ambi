@@ -123,6 +123,9 @@ func openWithOptionsWith(
 		}
 		return finishErr(stage, err)
 	}
+	if collector != nil {
+		collector.setSyncValEnabled(true)
+	}
 
 	if webgpu.ConsumeFault(webgpu.FaultAdapter) {
 		return finishErr(webgpu.StageAdapter, fmt.Errorf("%w: Vulkan adapter enumeration failed (injected fault)", webgpu.ErrNoAdapter))
@@ -204,9 +207,18 @@ func openFirstPlannedDevice(
 			deepestErr = scratchErr
 			continue
 		}
+		dev, devErr := newVulkanDevice(0, nil, 0, 0, nil, sel, vkDev, devAPI, devScratch, nil)
+		if devErr != nil {
+			devScratch.free()
+			devAPI.destroyDevice(vkDev)
+			diags[idx].Status = "failed"
+			diags[idx].Reason = devErr.Error()
+			diags[idx].Stage = webgpu.StageDevice
+			deepestErr = devErr
+			continue
+		}
 		diags[idx].Status = "selected"
 		markUntriedCandidates(diags)
-		dev := newVulkanDevice(0, nil, 0, 0, nil, sel, vkDev, devAPI, devScratch, nil)
 		return dev, idx, nil
 	}
 	if deepestErr == nil {

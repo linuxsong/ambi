@@ -173,7 +173,7 @@ func (p *framePipeline) placeOverlayFaultClose(ovNode *RenderNode, ov *overlayCo
 		btnY = snapOverlayCoord(y, ctx.scale)
 	}
 
-	p.placeNode(closeBtn, btnX-l.Location.X, btnY-l.Location.Y, ctx.scale)
+	p.placeNode(closeBtn, btnX-l.Location.X, btnY-l.Location.Y, ctx.scale, false)
 	clearOverlaySubtreeLayoutDirty(closeBtn)
 	if !hasValidContent {
 		ovNode.bounds = closeBtn.bounds
@@ -222,6 +222,7 @@ func (p *framePipeline) removeOverlayFaultCloseSlot(ovNode *RenderNode, ov *over
 	p.render.visualStale = true
 	ctx.res.layoutsChanged = true
 	p.tree.ids.dirty = true
+	p.tree.sem.dirty = true
 	p.tree.actionsDirty = true
 }
 
@@ -234,6 +235,7 @@ func (p *framePipeline) ensureOverlayFaultCloseSlot(ovNode *RenderNode, ov *over
 		ov.faultCloseID = closeBtn.id
 		created = true
 		p.tree.ids.dirty = true
+		p.tree.sem.dirty = true
 		p.tree.actionsDirty = true
 	} else {
 		syncFaultCloseNodeSpec(p.tree, closeBtn, ovNode.id)
@@ -252,6 +254,7 @@ func (p *framePipeline) ensureOverlayFaultCloseSlot(ovNode *RenderNode, ov *over
 	}
 	if created || boundsChanged {
 		ctx.res.layoutsChanged = true
+		p.tree.sem.dirty = true
 	}
 	ov.ovDirty &^= ovDirtyStyle | ovDirtyLayout | ovDirtySummary | ovDirtyPaint
 }

@@ -108,6 +108,7 @@ func (a *App) KeyBindings() []KeyUse {
 		return []KeyUse{}
 	}
 	a.checkUIThread("App.KeyBindings")
+	checkNotDisposing(a, "App.KeyBindings")
 	return keyBindingsUses(a.bindings)
 }
 
@@ -118,6 +119,7 @@ func (a *App) KeyUses(k Keystroke) []KeyUse {
 	var bindings []KeyBinding
 	if a != nil {
 		a.checkUIThread("App.KeyUses")
+		checkNotDisposing(a, "App.KeyUses")
 		bindings = a.bindings
 	}
 	return keyUsesForBindings(bindings, k, runtime.GOOS, runtime.GOOS == "darwin")
@@ -130,6 +132,7 @@ func (a *App) KeyConflicts() []Keystroke {
 	var bindings []KeyBinding
 	if a != nil {
 		a.checkUIThread("App.KeyConflicts")
+		checkNotDisposing(a, "App.KeyConflicts")
 		bindings = a.bindings
 	}
 	return keyConflictsForBindings(bindings, runtime.GOOS, runtime.GOOS == "darwin")
@@ -140,6 +143,7 @@ func (a *App) KeyConflicts() []Keystroke {
 func (a *App) PreviewKeyBindings(bindings ...KeyBinding) *KeymapPreview {
 	if a != nil {
 		a.checkUIThread("App.PreviewKeyBindings")
+		checkNotDisposing(a, "App.PreviewKeyBindings")
 	}
 	valid, _, _ := a.validBindings(bindings, true)
 	return &KeymapPreview{bindings: valid}

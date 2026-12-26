@@ -52,7 +52,7 @@ func uiaHandleTextRangeFromPointCoords(this, xBits, yBits, out uintptr) uintptr 
 		if out == 0 {
 			return uintptr(uiaEPointer)
 		}
-		_, h, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotTextProvider2))
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTextProvider2))
 		if !ok || h == nil {
 			return uintptr(hrUIAElementNotAvailable)
 		}
@@ -132,13 +132,10 @@ func buildUIAArm64DispatchTable() [uiaTotalDispatchCount]uiaARM64MethodEntry {
 		tbl[id].kind = kind
 		tbl[id].outArg = outArg
 	}
-	// Fragment stubs
-	mark(10, uiaA64StubOutPtr, 2)
-	mark(11, uiaA64StubOutPtr, 1)
+	// Fragment stubs (Navigate=10 and GetRuntimeId=11 are custom handlers)
 	mark(13, uiaA64StubOutPtr, 1)
 	mark(14, uiaA64StubNoOut, 0)
-	// FragmentRoot
-	mark(20, uiaA64StubOutPtr, 1)
+	// FragmentRoot (GetFocus=20 is a custom handler)
 	// Invoke / Toggle
 	mark(24, uiaA64StubNoOut, 0)
 	mark(28, uiaA64StubNoOut, 0)
@@ -244,6 +241,10 @@ func uiaARM64DispatchNode(entry uiaARM64MethodEntry, f *uiaARM64Frame) uintptr {
 		return uiaHandleGetPropertyValue(f.r[0], f.r[1], f.r[2])
 	case 6:
 		return uiaHandleGetHostRawElementProvider(f.r[0], f.r[1])
+	case 10:
+		return uiaHandleNavigate(f.r[0], f.r[1], f.r[2])
+	case 11:
+		return uiaHandleGetRuntimeID(f.r[0], f.r[1])
 	case 12:
 		return uiaHandleGetBoundingRectangle(f.r[0], f.r[1])
 	case 15:
@@ -251,6 +252,8 @@ func uiaARM64DispatchNode(entry uiaARM64MethodEntry, f *uiaARM64Frame) uintptr {
 	case 19:
 		// AAPCS64: X0=this, D0=x, D1=y, X1=out
 		return uiaHandleElemFromPointBits(f.r[0], uintptr(math.Float64bits(f.f0)), uintptr(math.Float64bits(f.f1)), f.r[1])
+	case 20:
+		return uiaHandleGetFocus(f.r[0], f.r[1])
 	case 53:
 		return uiaHandleValueSetValue(f.r[0], f.r[1])
 	case 54:

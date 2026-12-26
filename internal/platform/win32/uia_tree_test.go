@@ -1,0 +1,1040 @@
+package win32
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+func parseAccessKitRolesFromAST(t *testing.T) map[string]struct{} {
+	t.Helper()
+	path := filepath.Join("..", "accesskit", "properties.go")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", path, err)
+	}
+	found := make(map[string]struct{})
+	addStringLit := func(expr ast.Expr) {
+		lit, ok := expr.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return
+		}
+		if s, err := strconv.Unquote(lit.Value); err == nil {
+			found[s] = struct{}{}
+		}
+	}
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok || len(vs.Names) != 1 || vs.Names[0].Name != "roles" || len(vs.Values) != 1 {
+					continue
+				}
+				cl, ok := vs.Values[0].(*ast.CompositeLit)
+				if !ok {
+					t.Fatalf("roles initializer is not a composite literal")
+				}
+				for _, elt := range cl.Elts {
+					kv, ok := elt.(*ast.KeyValueExpr)
+					if ok {
+						addStringLit(kv.Key)
+					}
+				}
+			}
+		case *ast.FuncDecl:
+			if d.Name.Name != "nodeRole" || d.Body == nil {
+				continue
+			}
+			for _, stmt := range d.Body.List {
+				sw, ok := stmt.(*ast.SwitchStmt)
+				if !ok {
+					continue
+				}
+				for _, clause := range sw.Body.List {
+					cc, ok := clause.(*ast.CaseClause)
+					if !ok {
+						continue
+					}
+					for _, expr := range cc.List {
+						addStringLit(expr)
+					}
+				}
+			}
+		}
+	}
+	return found
+}
+
+func TestUIARoleTableMatchesAccessKitPropertiesPlusWebView(t *testing.T) {
+	akRoles := parseAccessKitRolesFromAST(t)
+	if len(akRoles) != 63 {
+		t.Fatalf("parsed %d roles from accesskit/properties.go, want 63: %v", len(akRoles), akRoles)
+	}
+	for role := range akRoles {
+		if _, ok := uiaRoleTable[role]; !ok {
+			t.Errorf("missing AccessKit role %q in uiaRoleTable", role)
+		}
+	}
+	if _, ok := uiaRoleTable["webview"]; !ok {
+		t.Error("missing native role \"webview\" in uiaRoleTable")
+	}
+	if len(uiaRoleTable) != 64 {
+		t.Fatalf("len(uiaRoleTable) = %d, want 64", len(uiaRoleTable))
+	}
+	for role := range uiaRoleTable {
+		if role == "webview" {
+			continue
+		}
+		if _, ok := akRoles[role]; !ok {
+			t.Errorf("unexpected extra role %q in uiaRoleTable", role)
+		}
+	}
+}
+
+func TestUIARoleControlTypesAndAriaRoles(t *testing.T) {
+	cases := []struct {
+		role     string
+		wantCT   int32
+		wantAria string
+	}{
+		{"window", uiaControlTypeWindow, ""},
+		{"dialog", uiaControlTypeWindow, ""},
+		{"alertdialog", uiaControlTypeWindow, "alertdialog"},
+		{"button", uiaControlTypeButton, ""},
+		{"checkbox", uiaControlTypeCheckBox, ""},
+		{"switch", uiaControlTypeButton, "switch"},
+		{"radio", uiaControlTypeRadioButton, ""},
+		{"textfield", uiaControlTypeEdit, ""},
+		{"searchbox", uiaControlTypeEdit, "searchbox"},
+		{"combobox", uiaControlTypeComboBox, ""},
+		{"datefield", uiaControlTypeEdit, "datefield"},
+		{"timefield", uiaControlTypeEdit, "timefield"},
+		{"daterangefield", uiaControlTypeGroup, ""},
+		{"colorwell", uiaControlTypeButton, "colorwell"},
+		{"statictext", uiaControlTypeText, ""},
+		{"text", uiaControlTypeText, ""},
+		{"heading", uiaControlTypeText, "heading"},
+		{"document", uiaControlTypeDocument, "document"},
+		{"article", uiaControlTypeGroup, "article"},
+		{"paragraph", uiaControlTypeText, "paragraph"},
+		{"blockquote", uiaControlTypeGroup, "blockquote"},
+		{"code", uiaControlTypeGroup, "code"},
+		{"listitem", uiaControlTypeListItem, ""},
+		{"image", uiaControlTypeImage, ""},
+		{"link", uiaControlTypeHyperlink, ""},
+		{"list", uiaControlTypeList, ""},
+		{"listbox", uiaControlTypeList, "listbox"},
+		{"option", uiaControlTypeListItem, ""},
+		{"tree", uiaControlTypeTree, ""},
+		{"treeitem", uiaControlTypeTreeItem, ""},
+		{"table", uiaControlTypeTable, "table"},
+		{"treegrid", uiaControlTypeDataGrid, "treegrid"},
+		{"grid", uiaControlTypeDataGrid, ""},
+		{"row", uiaControlTypeListItem, ""},
+		{"cell", uiaControlTypeDataItem, ""},
+		{"gridcell", uiaControlTypeDataItem, ""},
+		{"columnheader", uiaControlTypeHeaderItem, ""},
+		{"group", uiaControlTypeGroup, ""},
+		{"radiogroup", uiaControlTypeGroup, ""},
+		{"scrollarea", uiaControlTypePane, ""},
+		{"tablist", uiaControlTypeTab, ""},
+		{"tab", uiaControlTypeTabItem, ""},
+		{"tabpanel", uiaControlTypePane, "tabpanel"},
+		{"toolbar", uiaControlTypeToolBar, ""},
+		{"separator", uiaControlTypeSeparator, ""},
+		{"webview", uiaControlTypePane, ""},
+		{"slider", uiaControlTypeSlider, ""},
+		{"spinbutton", uiaControlTypeSpinner, ""},
+		{"progressbar", uiaControlTypeProgressBar, ""},
+		{"menubar", uiaControlTypeMenuBar, ""},
+		{"menu", uiaControlTypeMenu, ""},
+		{"menuitem", uiaControlTypeMenuItem, ""},
+		{"menuitemcheckbox", uiaControlTypeMenuItem, ""},
+		{"menuitemradio", uiaControlTypeMenuItem, ""},
+		{"status", uiaControlTypeGroup, "status"},
+		{"alert", uiaControlTypeGroup, "alert"},
+		{"banner", uiaControlTypeGroup, ""},
+		{"navigation", uiaControlTypeGroup, ""},
+		{"main", uiaControlTypeGroup, ""},
+		{"complementary", uiaControlTypeGroup, ""},
+		{"contentinfo", uiaControlTypeGroup, ""},
+		{"search", uiaControlTypeGroup, ""},
+		{"region", uiaControlTypeGroup, ""},
+		{"form", uiaControlTypeGroup, ""},
+	}
+	if len(cases) != 64 {
+		t.Fatalf("len(cases) = %d, want 64", len(cases))
+	}
+	for _, tc := range cases {
+		props := uiaBuildNodeProps(&platform.AXNode{Role: tc.role, Checked: -1}, false, uiaCollectionContext{}, false)
+		if props.controlType != tc.wantCT || props.ariaRole != tc.wantAria {
+			t.Errorf("role %q: got (ct=%d, aria=%q), want (%d, %q)", tc.role, props.controlType, props.ariaRole, tc.wantCT, tc.wantAria)
+		}
+	}
+	// Root always coerces to Window with IsControl=true, IsContent=true.
+	rootProps := uiaBuildNodeProps(&platform.AXNode{Role: "unknown_role", Checked: -1}, true, uiaCollectionContext{}, false)
+	if rootProps.controlType != uiaControlTypeWindow || !rootProps.isControl || !rootProps.isContent {
+		t.Fatalf("root invariants broken: %+v", rootProps)
+	}
+	// Unknown non-root degrades to non-control, non-content Group.
+	unkProps := uiaBuildNodeProps(&platform.AXNode{Role: "mystery", Checked: -1}, false, uiaCollectionContext{}, false)
+	if unkProps.controlType != uiaControlTypeGroup || unkProps.isControl || unkProps.isContent {
+		t.Fatalf("unknown non-root unexpected: %+v", unkProps)
+	}
+}
+
+func TestUIAAll27PropertiesAndEdgeRules(t *testing.T) {
+	expFalse := false
+	idx0 := 0
+	cnt5 := 5
+	cnt8 := 8
+	pid := int32(os.Getpid())
+
+	// Full coverage check across all 27 Property IDs on a heading / dialog / member matrix.
+	node := &platform.AXNode{
+		ID:              "item-1",
+		Role:            "heading",
+		Label:           "Heading 3",
+		Placeholder:     "Hint",
+		Description:     "Full desc",
+		Disabled:        false,
+		Required:        true,
+		Invalid:         true,
+		Secure:          true,
+		Orientation:     "horizontal",
+		Live:            "assertive",
+		LiveAtomic:      true,
+		Busy:            true,
+		ReadOnly:        true,
+		Multiline:       true,
+		Multiselectable: true,
+		Modal:           true,
+		Expanded:        &expFalse,
+		HasPopup:        "menu",
+		SortDirection:   "ascending",
+		Checked:         2,
+		Selected:        true,
+		Level:           3,
+		Index:           &idx0,
+		Count:           &cnt5,
+		Actions:         []string{"focus"},
+	}
+	props := uiaBuildNodeProps(node, false, uiaCollectionContext{setSize: 9}, false)
+	wantProps := map[int32]uiaPropValue{
+		uiaPropProcessID:             uiaI4Prop(pid),
+		uiaPropControlType:           uiaI4Prop(uiaControlTypeText),
+		uiaPropName:                  uiaBSTRProp("Heading 3"),
+		uiaPropHasKeyboardFocus:      uiaBoolProp(true),
+		uiaPropIsKeyboardFocusable:   uiaBoolProp(true),
+		uiaPropIsEnabled:             uiaBoolProp(true),
+		uiaPropAutomationID:          uiaBSTRProp("item-1"),
+		uiaPropHelpText:              uiaBSTRProp("Hint"),
+		uiaPropIsControlElement:      uiaBoolProp(true),
+		uiaPropIsContentElement:      uiaBoolProp(true),
+		uiaPropIsPassword:            uiaBoolProp(true),
+		uiaPropIsOffscreen:           uiaBoolProp(false),
+		uiaPropOrientation:           uiaI4Prop(uiaOrientationHorizontal),
+		uiaPropFrameworkID:           uiaBSTRProp("ambi"),
+		uiaPropIsRequiredForForm:     uiaBoolProp(true),
+		uiaPropAriaRole:              uiaBSTRProp("heading"),
+		uiaPropAriaProperties:        uiaBSTRProp("atomic=true;busy=true;checked=mixed;expanded=false;haspopup=menu;multiline=true;multiselectable=true;readonly=true;selected=true;sort=ascending"),
+		uiaPropIsDataValidForForm:    uiaBoolProp(false),
+		uiaPropLiveSetting:           uiaI4Prop(uiaLiveSettingAssertive),
+		uiaPropPositionInSet:         uiaEmptyProp(), // heading is not a collection member
+		uiaPropSizeOfSet:             uiaEmptyProp(), // heading is not a collection member
+		uiaPropLevel:                 uiaI4Prop(3),
+		uiaPropLandmarkType:          uiaEmptyProp(),
+		uiaPropLocalizedLandmarkType: uiaEmptyProp(),
+		uiaPropFullDescription:       uiaBSTRProp("Full desc"),
+		uiaPropHeadingLevel:          uiaI4Prop(80053),
+		uiaPropIsDialog:              uiaEmptyProp(),
+	}
+	if len(wantProps) != 27 {
+		t.Fatalf("len(wantProps) = %d, want 27", len(wantProps))
+	}
+	for id, want := range wantProps {
+		got := props.lookup(id, pid, true, true, false)
+		if got != want {
+			t.Errorf("prop %d = %+v, want %+v", id, got, want)
+		}
+	}
+	if got := props.lookup(99999, pid, false, false, false); got != uiaEmptyProp() {
+		t.Errorf("unknown prop = %+v, want VT_EMPTY", got)
+	}
+	if got := props.lookup(uiaPropIsOffscreen, pid, false, false, true); got != uiaBoolProp(true) {
+		t.Errorf("forced offscreen = %+v, want true", got)
+	}
+	// When host window loses focus, the active focus target reports
+	// HasKeyboardFocus=false while remaining IsKeyboardFocusable=true.
+	activeTarget := uiaBuildNodeProps(&platform.AXNode{Role: "option", Checked: -1}, false, uiaCollectionContext{}, false)
+	if got := activeTarget.lookup(uiaPropHasKeyboardFocus, pid, false, true, false); got != uiaBoolProp(false) {
+		t.Errorf("unfocused window HasKeyboardFocus = %+v, want false", got)
+	}
+	if got := activeTarget.lookup(uiaPropIsKeyboardFocusable, pid, false, true, false); got != uiaBoolProp(true) {
+		t.Errorf("unfocused window active target IsKeyboardFocusable = %+v, want true", got)
+	}
+	disabledTarget := uiaBuildNodeProps(&platform.AXNode{Role: "option", Disabled: true, Checked: -1}, false, uiaCollectionContext{}, false)
+	if got := disabledTarget.lookup(uiaPropIsKeyboardFocusable, pid, false, true, false); got != uiaBoolProp(false) {
+		t.Errorf("disabled active target IsKeyboardFocusable = %+v, want false", got)
+	}
+
+	// statictext falls back from Label to Value; empty Name returns VT_EMPTY.
+	stVal := uiaBuildNodeProps(&platform.AXNode{Role: "statictext", Value: "from value", Checked: -1}, false, uiaCollectionContext{}, false)
+	if got := stVal.lookup(uiaPropName, pid, false, false, false); got != uiaBSTRProp("from value") {
+		t.Errorf("statictext Value fallback = %+v", got)
+	}
+	stLbl := uiaBuildNodeProps(&platform.AXNode{Role: "text", Label: "from label", Value: "from value", Checked: -1}, false, uiaCollectionContext{}, false)
+	if got := stLbl.lookup(uiaPropName, pid, false, false, false); got != uiaBSTRProp("from label") {
+		t.Errorf("text Label priority = %+v", got)
+	}
+	emptyWin := uiaBuildNodeProps(&platform.AXNode{Role: "window", Checked: -1}, true, uiaCollectionContext{}, false)
+	if got := emptyWin.lookup(uiaPropName, pid, false, false, false); got != uiaEmptyProp() {
+		t.Errorf("empty root Name = %+v, want VT_EMPTY", got)
+	}
+
+	// heading Level in {-1, 0, 1, 9, 10}.
+	for _, tc := range []struct {
+		lvl      int
+		wantHL   int32
+		wantLvlP uiaPropValue
+	}{
+		{-1, 80050, uiaEmptyProp()},
+		{0, 80050, uiaEmptyProp()},
+		{1, 80051, uiaI4Prop(1)},
+		{9, 80059, uiaI4Prop(9)},
+		{10, 80059, uiaI4Prop(9)},
+	} {
+		hp := uiaBuildNodeProps(&platform.AXNode{Role: "heading", Level: tc.lvl, Checked: -1}, false, uiaCollectionContext{}, false)
+		if got := hp.lookup(uiaPropHeadingLevel, pid, false, false, false); got != uiaI4Prop(tc.wantHL) {
+			t.Errorf("heading level %d HeadingLevel = %+v, want %d", tc.lvl, got, tc.wantHL)
+		}
+		if got := hp.lookup(uiaPropLevel, pid, false, false, false); got != tc.wantLvlP {
+			t.Errorf("heading level %d Level = %+v, want %+v", tc.lvl, got, tc.wantLvlP)
+		}
+	}
+
+	// dialog / alertdialog modal & IsDialog; non-dialog returns VT_EMPTY.
+	dlg := uiaBuildNodeProps(&platform.AXNode{Role: "alertdialog", Modal: true, Checked: -1}, false, uiaCollectionContext{}, false)
+	if got := dlg.lookup(uiaPropIsDialog, pid, false, false, false); got != uiaBoolProp(true) {
+		t.Errorf("alertdialog IsDialog = %+v", got)
+	}
+	if got := dlg.lookup(uiaPropAriaProperties, pid, false, false, false); got != uiaBSTRProp("modal=true") {
+		t.Errorf("alertdialog AriaProperties = %+v", got)
+	}
+	btn := uiaBuildNodeProps(&platform.AXNode{Role: "button", Modal: true, Checked: -1}, false, uiaCollectionContext{}, false)
+	if got := btn.lookup(uiaPropIsDialog, pid, false, false, false); got != uiaEmptyProp() {
+		t.Errorf("button IsDialog = %+v, want VT_EMPTY", got)
+	}
+	if got := btn.lookup(uiaPropAriaProperties, pid, false, false, false); got != uiaEmptyProp() {
+		t.Errorf("button AriaProperties = %+v, want VT_EMPTY", got)
+	}
+
+	// status / alert LiveSetting priority: explicit "off" overrides implicit polite/assertive.
+	for _, tc := range []struct {
+		role, live string
+		want       uiaPropValue
+	}{
+		{"status", "", uiaI4Prop(uiaLiveSettingPolite)},
+		{"alert", "", uiaI4Prop(uiaLiveSettingAssertive)},
+		{"status", "off", uiaI4Prop(uiaLiveSettingOff)},
+		{"alert", "off", uiaI4Prop(uiaLiveSettingOff)},
+		{"alert", "polite", uiaI4Prop(uiaLiveSettingPolite)},
+		{"status", "assertive", uiaI4Prop(uiaLiveSettingAssertive)},
+		{"group", "unknown", uiaEmptyProp()},
+	} {
+		lp := uiaBuildNodeProps(&platform.AXNode{Role: tc.role, Live: tc.live, Checked: -1}, false, uiaCollectionContext{}, false)
+		if got := lp.lookup(uiaPropLiveSetting, pid, false, false, false); got != tc.want {
+			t.Errorf("live (%q, %q) = %+v, want %+v", tc.role, tc.live, got, tc.want)
+		}
+	}
+
+	// Orientation defaults to 0 on orientation-capable roles and VT_EMPTY elsewhere.
+	for _, role := range []string{"slider", "separator", "toolbar", "listbox", "menu", "menubar", "radiogroup", "progressbar", "tablist"} {
+		op := uiaBuildNodeProps(&platform.AXNode{Role: role, Checked: -1}, false, uiaCollectionContext{}, false)
+		if got := op.lookup(uiaPropOrientation, pid, false, false, false); got != uiaI4Prop(uiaOrientationNone) {
+			t.Errorf("role %q default orientation = %+v, want 0", role, got)
+		}
+	}
+	vert := uiaBuildNodeProps(&platform.AXNode{Role: "slider", Orientation: "vertical", Checked: -1}, false, uiaCollectionContext{}, false)
+	if got := vert.lookup(uiaPropOrientation, pid, false, false, false); got != uiaI4Prop(uiaOrientationVertical) {
+		t.Errorf("vertical orientation = %+v", got)
+	}
+	if got := btn.lookup(uiaPropOrientation, pid, false, false, false); got != uiaEmptyProp() {
+		t.Errorf("button orientation = %+v, want VT_EMPTY", got)
+	}
+	// Empty optional string / set / level properties return VT_EMPTY.
+	for _, id := range []int32{
+		uiaPropAutomationID, uiaPropHelpText, uiaPropAriaRole,
+		uiaPropLiveSetting, uiaPropLevel, uiaPropFullDescription,
+		uiaPropHeadingLevel,
+	} {
+		if got := btn.lookup(id, pid, false, false, false); got != uiaEmptyProp() {
+			t.Errorf("empty button prop %d = %+v, want VT_EMPTY", id, got)
+		}
+	}
+
+	// Landmarks and LocalizedLandmarkType.
+	for _, tc := range []struct {
+		role, label string
+		wantLM      uiaPropValue
+		wantLoc     uiaPropValue
+	}{
+		{"main", "", uiaI4Prop(uiaLandmarkMain), uiaEmptyProp()},
+		{"navigation", "", uiaI4Prop(uiaLandmarkNavigation), uiaEmptyProp()},
+		{"search", "", uiaI4Prop(uiaLandmarkSearch), uiaEmptyProp()},
+		{"form", "Login", uiaI4Prop(uiaLandmarkForm), uiaEmptyProp()},
+		{"form", "", uiaEmptyProp(), uiaEmptyProp()},
+		{"banner", "", uiaI4Prop(uiaLandmarkCustom), uiaBSTRProp("banner")},
+		{"complementary", "", uiaI4Prop(uiaLandmarkCustom), uiaBSTRProp("complementary")},
+		{"contentinfo", "", uiaI4Prop(uiaLandmarkCustom), uiaBSTRProp("contentinfo")},
+		{"region", "Sidebar", uiaI4Prop(uiaLandmarkCustom), uiaBSTRProp("region")},
+		{"region", "", uiaEmptyProp(), uiaEmptyProp()},
+	} {
+		lp := uiaBuildNodeProps(&platform.AXNode{Role: tc.role, Label: tc.label, Checked: -1}, false, uiaCollectionContext{}, false)
+		if got := lp.lookup(uiaPropLandmarkType, pid, false, false, false); got != tc.wantLM {
+			t.Errorf("landmark (%q,%q) type = %+v, want %+v", tc.role, tc.label, got, tc.wantLM)
+		}
+		if got := lp.lookup(uiaPropLocalizedLandmarkType, pid, false, false, false); got != tc.wantLoc {
+			t.Errorf("landmark (%q,%q) loc = %+v, want %+v", tc.role, tc.label, got, tc.wantLoc)
+		}
+	}
+
+	// IsControlElement / IsContentElement invariants.
+	for _, tc := range []struct {
+		name              string
+		node              platform.AXNode
+		parentCtx         uiaCollectionContext
+		wantCtrl, wantCnt bool
+	}{
+		{"unnamed_group", platform.AXNode{Role: "group", Checked: -1}, uiaCollectionContext{}, false, false},
+		{"named_group", platform.AXNode{Role: "group", Label: "Box", Checked: -1}, uiaCollectionContext{}, true, true},
+		{"counted_group", platform.AXNode{Role: "group", Count: &cnt8, Checked: -1}, uiaCollectionContext{}, true, true},
+		{"unnamed_region", platform.AXNode{Role: "region", Checked: -1}, uiaCollectionContext{}, false, false},
+		{"unnamed_form", platform.AXNode{Role: "form", Checked: -1}, uiaCollectionContext{}, false, false},
+		{"table_passthrough_list", platform.AXNode{Role: "list", Checked: -1}, uiaCollectionContext{kind: uiaCollTable}, false, false},
+		{"separator", platform.AXNode{Role: "separator", Checked: -1}, uiaCollectionContext{}, true, false},
+		{"scrollarea", platform.AXNode{Role: "scrollarea", Checked: -1}, uiaCollectionContext{}, true, false},
+		{"toolbar", platform.AXNode{Role: "toolbar", Checked: -1}, uiaCollectionContext{}, true, false},
+		{"menubar", platform.AXNode{Role: "menubar", Checked: -1}, uiaCollectionContext{}, true, false},
+		{"menu", platform.AXNode{Role: "menu", Checked: -1}, uiaCollectionContext{}, true, false},
+	} {
+		p := uiaBuildNodeProps(&tc.node, false, tc.parentCtx, false)
+		if p.isControl != tc.wantCtrl || p.isContent != tc.wantCnt {
+			t.Errorf("%s: got (ctrl=%v, cnt=%v), want (%v, %v)", tc.name, p.isControl, p.isContent, tc.wantCtrl, tc.wantCnt)
+		}
+	}
+
+	// Escaping of \, ;, = in AriaProperties values.
+	if got := escapeUIAAriaValue(`a\b;c=d`); got != `a\\b\;c\=d` {
+		t.Fatalf("escapeUIAAriaValue = %q", got)
+	}
+	// Selectable roles explicitly emit selected=false when unselected.
+	for _, role := range []string{"tab", "option", "treeitem", "row", "gridcell"} {
+		sp := uiaBuildNodeProps(&platform.AXNode{Role: role, Checked: -1}, false, uiaCollectionContext{}, false)
+		if got := sp.lookup(uiaPropAriaProperties, pid, false, false, false); got != uiaBSTRProp("selected=false") {
+			t.Errorf("unselected %q AriaProperties = %+v, want selected=false", role, got)
+		}
+	}
+	// Checked bounds: -1 and 3 are omitted; 0->false, 1->true.
+	for _, tc := range []struct {
+		checked int8
+		want    uiaPropValue
+	}{
+		{-1, uiaEmptyProp()},
+		{0, uiaBSTRProp("checked=false")},
+		{1, uiaBSTRProp("checked=true")},
+		{3, uiaEmptyProp()},
+	} {
+		cp := uiaBuildNodeProps(&platform.AXNode{Role: "checkbox", Checked: tc.checked}, false, uiaCollectionContext{}, false)
+		if got := cp.lookup(uiaPropAriaProperties, pid, false, false, false); got != tc.want {
+			t.Errorf("checked=%d -> %+v, want %+v", tc.checked, got, tc.want)
+		}
+	}
+	// Expanded=true and HasPopup=dialog/listbox and sort=descending.
+	expTrue := true
+	ep := uiaBuildNodeProps(&platform.AXNode{Role: "button", Expanded: &expTrue, HasPopup: "dialog", SortDirection: "descending", Checked: -1}, false, uiaCollectionContext{}, false)
+	if got := ep.lookup(uiaPropAriaProperties, pid, false, false, false); got != uiaBSTRProp("expanded=true;haspopup=dialog;sort=descending") {
+		t.Errorf("expanded/popup/sort = %+v", got)
+	}
+	// Non-whitelist HasPopup and SortDirection are ignored.
+	ign := uiaBuildNodeProps(&platform.AXNode{Role: "button", HasPopup: "grid", SortDirection: "other", Checked: -1}, false, uiaCollectionContext{}, false)
+	if got := ign.lookup(uiaPropAriaProperties, pid, false, false, false); got != uiaEmptyProp() {
+		t.Errorf("non-whitelist popup/sort = %+v, want empty", got)
+	}
+}
+
+func TestUIAGridTablePassthroughAndSizeOfSetScoping(t *testing.T) {
+	cnt12 := 12
+	cnt3 := 3
+	idx2 := 2
+	tree := newUIATree()
+	root := &platform.AXNode{
+		ID: "win", Role: "window", W: 800, H: 600, Checked: -1,
+		Children: []*platform.AXNode{
+			{
+				ID: "tbl", Role: "table", Count: &cnt12, W: 400, H: 300, Checked: -1,
+				Children: []*platform.AXNode{
+					{
+						ID: "inner-list", Role: "list", Count: &cnt12, W: 400, H: 300, Checked: -1,
+						Children: []*platform.AXNode{
+							{
+								ID: "inner-grp", Role: "group", W: 400, H: 300, Checked: -1,
+								Children: []*platform.AXNode{
+									{
+										ID: "r1", Role: "row", Index: &idx2, W: 400, H: 30, Checked: -1,
+										Children: []*platform.AXNode{
+											{
+												ID: "c1", Role: "cell", W: 200, H: 30, Checked: -1,
+												Children: []*platform.AXNode{
+													{ID: "cell-btn", Role: "button", Label: "Edit", W: 60, H: 24, Checked: -1},
+												},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			{
+				ID: "plain-list", Role: "list", Count: &cnt3, W: 200, H: 100, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "li1", Role: "listitem", Label: "A", Index: &idx2, W: 200, H: 24, Checked: -1},
+					{ID: "li2", Role: "listitem", Label: "B", Count: &cnt12, W: 200, H: 24, Checked: -1},
+				},
+			},
+			{
+				ID: "sel-list", Role: "list", W: 200, H: 100, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "sr", Role: "row", Selected: true, W: 200, H: 24, Checked: -1},
+				},
+			},
+			{
+				ID: "grd", Role: "grid", Count: &cnt12, W: 200, H: 100, Checked: -1,
+				Children: []*platform.AXNode{
+					{
+						ID: "gs", Role: "scrollarea", W: 200, H: 100, Checked: -1,
+						Children: []*platform.AXNode{
+							{ID: "gr", Role: "row", W: 200, H: 24, Checked: -1},
+						},
+					},
+				},
+			},
+		},
+	}
+	tree.apply(root, 800, 600, false, true)
+
+	byID := func(id string) *uiaNodeRecord {
+		rec := tree.nodes[uiaNodeKey{id: id}]
+		if rec == nil {
+			t.Fatalf("missing node %q", id)
+		}
+		return rec
+	}
+
+	tbl := byID("tbl")
+	if tbl.props.hasSizeOfSet || tbl.props.hasPosInSet {
+		t.Fatalf("table container leaked set props: %+v", tbl.props)
+	}
+	innerList := byID("inner-list")
+	if innerList.props.isControl || innerList.props.isContent {
+		t.Fatalf("table passthrough list should be non-control: %+v", innerList.props)
+	}
+	r1 := byID("r1")
+	if r1.props.controlType != uiaControlTypeDataItem || !r1.props.hasSizeOfSet || r1.props.sizeOfSet != 12 || !r1.props.hasPosInSet || r1.props.posInSet != 3 {
+		t.Fatalf("row r1 unexpected: %+v", r1.props)
+	}
+	if byID("c1").props.hasSizeOfSet || byID("cell-btn").props.hasSizeOfSet {
+		t.Fatalf("cell or inner button leaked SizeOfSet")
+	}
+	if byID("li1").props.sizeOfSet != 3 || !byID("li1").props.hasPosInSet || byID("li1").props.posInSet != 3 {
+		t.Fatalf("li1 unexpected: %+v", byID("li1").props)
+	}
+	if byID("li2").props.sizeOfSet != 12 {
+		t.Fatalf("li2 own Count should override parent: %+v", byID("li2").props)
+	}
+	if byID("sr").props.controlType != uiaControlTypeListItem {
+		t.Fatalf("listbox row should map to ListItem, got %d", byID("sr").props.controlType)
+	}
+	if byID("gr").props.controlType != uiaControlTypeDataItem || byID("gr").props.sizeOfSet != 12 {
+		t.Fatalf("grid row through scrollarea unexpected: %+v", byID("gr").props)
+	}
+	// Non-member with Index/Count must not expose PositionInSet or SizeOfSet.
+	nonMember := uiaBuildNodeProps(&platform.AXNode{Role: "button", Index: &idx2, Count: &cnt3, Checked: -1}, false, uiaCollectionContext{setSize: 9}, false)
+	if nonMember.hasPosInSet || nonMember.hasSizeOfSet {
+		t.Fatalf("button leaked Pos/SizeOfSet: %+v", nonMember)
+	}
+}
+
+func TestUIATreeDuplicateIDsCyclesAndDeepLimit(t *testing.T) {
+	tree := newUIATree()
+	cycle := &platform.AXNode{ID: "cyc", Role: "group", Label: "Loop", W: 100, H: 100, Checked: -1}
+	cycle.Children = []*platform.AXNode{cycle}
+	root := &platform.AXNode{
+		ID: "dup", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "dup", Role: "button", Label: "A", W: 50, H: 20, Checked: -1},
+			{ID: "dup", Role: "button", Label: "B", W: 50, H: 20, Checked: -1},
+			cycle,
+		},
+	}
+	// Should terminate without stack overflow and assign distinct runtime IDs.
+	tree.apply(root, 400, 300, false, true)
+	if len(tree.root.children) != 3 {
+		t.Fatalf("root children = %d, want 3", len(tree.root.children))
+	}
+	r0, r1 := tree.root.children[0].runtimeID, tree.root.children[1].runtimeID
+	if r0 == 0 || r1 == 0 || r0 == r1 {
+		t.Fatalf("duplicate IDs did not get unique non-zero runtime IDs: %d, %d", r0, r1)
+	}
+	if len(tree.root.children[2].children) != 0 {
+		t.Fatalf("cycle child was expanded: %d", len(tree.root.children[2].children))
+	}
+
+	// Depth cap (256) prevents unbounded recursion.
+	deep := &platform.AXNode{Role: "group", Label: "leaf", W: 10, H: 10, Checked: -1}
+	for range 270 {
+		deep = &platform.AXNode{Role: "group", Label: "lvl", W: 10, H: 10, Checked: -1, Children: []*platform.AXNode{deep}}
+	}
+	deepTree := newUIATree()
+	deepTree.apply(&platform.AXNode{Role: "window", W: 100, H: 100, Checked: -1, Children: []*platform.AXNode{deep}}, 100, 100, false, true)
+	depth := 0
+	cur := deepTree.root
+	for len(cur.children) > 0 {
+		depth++
+		cur = cur.children[0]
+	}
+	if depth != uiaMaxTreeDepth {
+		t.Fatalf("tree depth = %d, want %d", depth, uiaMaxTreeDepth)
+	}
+}
+
+func TestUIATreeFocusBaselineActiveDescendantAndReset(t *testing.T) {
+	tree := newUIATree()
+	makeTree := func(listFocused bool, activeID string, includeOpt bool) *platform.AXNode {
+		var children []*platform.AXNode
+		if includeOpt {
+			children = append(children, &platform.AXNode{ID: "opt1", Role: "option", Label: "One", W: 100, H: 20, Checked: -1})
+		}
+		children = append(children, &platform.AXNode{ID: "btn", Role: "button", Label: "Btn", Focused: !listFocused && activeID == "btn-focus", W: 100, H: 20, Checked: -1})
+		return &platform.AXNode{
+			ID: "root-win", Role: "window", W: 400, H: 300, Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "list", Role: "listbox", Focused: listFocused, ActiveDescendantID: activeID, W: 200, H: 100, Checked: -1, Children: children},
+			},
+		}
+	}
+
+	// 1. Conventional Focused baseline with no ActiveDescendantID.
+	tree.apply(makeTree(true, "", true), 400, 300, false, true)
+	if tree.focusTarget().props.automationID != "list" {
+		t.Fatalf("baseline focus = %q, want list", tree.focusTarget().props.automationID)
+	}
+	// 2. Valid unique ActiveDescendantID overrides baseline.
+	tree.apply(makeTree(true, "opt1", true), 400, 300, false, false)
+	if tree.focusTarget().props.automationID != "opt1" {
+		t.Fatalf("active descendant focus = %q, want opt1", tree.focusTarget().props.automationID)
+	}
+	// 3. Root ID as ActiveDescendantID maps to uiaRootKey sentinel.
+	tree.apply(makeTree(true, "root-win", true), 400, 300, false, false)
+	if tree.focusTarget() != tree.root || tree.focusKey != uiaRootKey {
+		t.Fatalf("root ActiveDescendantID did not map to uiaRootKey: %+v", tree.focusKey)
+	}
+	// 4. Missing ActiveDescendantID falls back to Focused baseline ("list").
+	tree.apply(makeTree(true, "opt1", false), 400, 300, false, false)
+	if tree.focusTarget().props.automationID != "list" {
+		t.Fatalf("missing active descendant did not keep baseline: got %q", tree.focusTarget().props.automationID)
+	}
+	// 5. No focused node resets to uiaRootKey.
+	tree.apply(makeTree(false, "", false), 400, 300, false, false)
+	if tree.focusTarget() != tree.root || tree.focusKey != uiaRootKey {
+		t.Fatalf("unfocused tree did not reset focusKey to uiaRootKey: %+v", tree.focusKey)
+	}
+	// 6. Stale focusKey fallback resets cleanly to uiaRootKey.
+	tree.focusKey = uiaNodeKey{id: "retired-id"}
+	if tree.focusTarget() != tree.root || tree.focusKey != uiaRootKey {
+		t.Fatalf("stale focusKey did not reset to uiaRootKey: %+v", tree.focusKey)
+	}
+}
+
+func TestUIATreeEventsMovesAnonRebuildAndControlTypeChange(t *testing.T) {
+	tree := newUIATree()
+	// Frame 1: root -> [a(button), b(button), anon1(statictext)]
+	f1 := &platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "box", Role: "group", Label: "Box", W: 200, H: 200, Checked: -1, Children: []*platform.AXNode{
+				{ID: "moved", Role: "button", Label: "Move", W: 50, H: 20, Checked: -1},
+			}},
+			{ID: "a", Role: "button", Label: "A", W: 50, H: 20, Checked: -1},
+			{ID: "b", Role: "button", Label: "B", W: 50, H: 20, Checked: -1},
+			{Role: "statictext", Label: "Anon", W: 50, H: 20, Checked: -1},
+		},
+	}
+	retired, evs := tree.apply(f1, 400, 300, false, true)
+	if len(retired) != 0 || len(evs) != 0 {
+		t.Fatalf("initial suppressed build emitted retired=%d evs=%d", len(retired), len(evs))
+	}
+	anon1RID := tree.root.children[3].runtimeID
+	movedRID := tree.nodes[uiaNodeKey{id: "moved"}].runtimeID
+	oldBoxRID := tree.nodes[uiaNodeKey{id: "box"}].runtimeID
+
+	// Frame 2: fresh *AXNode pointers with identical anon shape -> anon runtimeID MUST be reused.
+	f2 := &platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "box", Role: "group", Label: "Box", W: 200, H: 200, Checked: -1, Children: []*platform.AXNode{
+				{ID: "moved", Role: "button", Label: "Move", W: 50, H: 20, Checked: -1},
+			}},
+			{ID: "a", Role: "button", Label: "A", W: 50, H: 20, Checked: -1},
+			{ID: "b", Role: "button", Label: "B", W: 50, H: 20, Checked: -1},
+			{Role: "statictext", Label: "Anon updated", W: 50, H: 20, Checked: -1},
+		},
+	}
+	retired, evs = tree.apply(f2, 400, 300, false, false)
+	if len(retired) != 0 || len(evs) != 0 || tree.root.children[3].runtimeID != anon1RID {
+		t.Fatalf("pointer-only change rebuilt anon node: retired=%d evs=%d rid=%d want=%d",
+			len(retired), len(evs), tree.root.children[3].runtimeID, anon1RID)
+	}
+
+	// Frame 3: change "box" ControlType (group -> button) while keeping "moved" alive under root,
+	// and reorder b before a. "moved" must NOT be retired!
+	f3 := &platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "box", Role: "button", Label: "BoxBtn", W: 200, H: 200, Checked: -1},
+			{ID: "moved", Role: "button", Label: "Move", W: 50, H: 20, Checked: -1},
+			{ID: "b", Role: "button", Label: "B", W: 50, H: 20, Checked: -1},
+			{ID: "a", Role: "button", Label: "A", W: 50, H: 20, Checked: -1},
+			{Role: "statictext", Label: "Anon updated", W: 50, H: 20, Checked: -1},
+		},
+	}
+	retired, evs = tree.apply(f3, 400, 300, false, false)
+	// Both old box (controlType change) and old anon statictext (slot shifted 3->4) retire.
+	var retiredIDs []int32
+	for _, r := range retired {
+		retiredIDs = append(retiredIDs, r.runtimeID)
+	}
+	slices.Sort(retiredIDs)
+	wantRetired := []int32{oldBoxRID, anon1RID}
+	slices.Sort(wantRetired)
+	if !slices.Equal(retiredIDs, wantRetired) {
+		t.Fatalf("retired runtimeIDs = %v, want %v", retiredIDs, wantRetired)
+	}
+	// Anon slot shifted from 3 -> 4, so root is invalidated (not duplicate ChildAdded/Reordered).
+	if len(evs) != 1 || evs[0].kind != uiaStructChildrenInvalidated || evs[0].sender != tree.root {
+		t.Fatalf("anon slot shift events = %+v, want single ChildrenInvalidated(root)", evs)
+	}
+	if tree.nodes[uiaNodeKey{id: "moved"}].runtimeID != movedRID {
+		t.Fatalf("moved node lost runtimeID across parent controlType change")
+	}
+	if tree.root.children[4].runtimeID == anon1RID {
+		t.Fatalf("anon node should have rotated runtimeID on slot shift")
+	}
+
+	// Frame 4: stable anonymous siblings; swap a/b -> ChildrenReordered; add topmost subtree -> single ChildAdded;
+	// move "moved" inside "panel" -> ChildRemoved(root) before ChildAdded(moved).
+	f4 := &platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "box", Role: "button", Label: "BoxBtn", W: 200, H: 200, Checked: -1},
+			{ID: "a", Role: "button", Label: "A", W: 50, H: 20, Checked: -1},
+			{ID: "b", Role: "button", Label: "B", W: 50, H: 20, Checked: -1},
+			{ID: "new-sub", Role: "group", Label: "Sub", W: 100, H: 50, Checked: -1, Children: []*platform.AXNode{
+				{ID: "new-leaf", Role: "button", Label: "Leaf", W: 50, H: 20, Checked: -1},
+			}},
+			{Role: "statictext", Label: "Anon updated", W: 50, H: 20, Checked: -1},
+		},
+	}
+	_, evs = tree.apply(f4, 400, 300, false, false)
+	// Slot 4 anon matches frame 3, so expect ChildRemoved(moved), ChildAdded(new-sub), ChildrenReordered(root).
+	var kinds []int32
+	for _, ev := range evs {
+		kinds = append(kinds, ev.kind)
+	}
+	if !slices.Contains(kinds, uiaStructChildRemoved) || !slices.Contains(kinds, uiaStructChildAdded) || !slices.Contains(kinds, uiaStructChildrenReordered) {
+		t.Fatalf("frame 4 events = %+v, want removed + added + reordered", evs)
+	}
+	// Verify new-leaf did NOT emit a separate ChildAdded.
+	for _, ev := range evs {
+		if ev.kind == uiaStructChildAdded && ev.sender.props.automationID == "new-leaf" {
+			t.Fatalf("nested new child emitted redundant ChildAdded: %+v", ev)
+		}
+	}
+
+	// Cross-parent move between two non-invalidated parents emits ChildRemoved(oldParent) before ChildAdded(node).
+	f5 := &platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "box", Role: "button", Label: "BoxBtn", W: 200, H: 200, Checked: -1},
+			{ID: "a", Role: "button", Label: "A", W: 50, H: 20, Checked: -1},
+			{ID: "new-sub", Role: "group", Label: "Sub", W: 100, H: 50, Checked: -1, Children: []*platform.AXNode{
+				{ID: "new-leaf", Role: "button", Label: "Leaf", W: 50, H: 20, Checked: -1},
+				{ID: "b", Role: "button", Label: "B", W: 50, H: 20, Checked: -1},
+			}},
+			{Role: "statictext", Label: "Anon updated", W: 50, H: 20, Checked: -1},
+		},
+	}
+	bRID := tree.nodes[uiaNodeKey{id: "b"}].runtimeID
+	// Slot index of anon shifted from 4 to 3 -> test move on non-invalidated parents separately using unique-only children.
+	tree2 := newUIATree()
+	m1 := &platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "p1", Role: "group", Label: "P1", W: 100, H: 100, Checked: -1, Children: []*platform.AXNode{
+				{ID: "item", Role: "button", Label: "Item", W: 40, H: 20, Checked: -1},
+			}},
+			{ID: "p2", Role: "group", Label: "P2", W: 100, H: 100, Checked: -1},
+		},
+	}
+	tree2.apply(m1, 400, 300, false, true)
+	itemRID := tree2.nodes[uiaNodeKey{id: "item"}].runtimeID
+	m2 := &platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "p1", Role: "group", Label: "P1", W: 100, H: 100, Checked: -1},
+			{ID: "p2", Role: "group", Label: "P2", W: 100, H: 100, Checked: -1, Children: []*platform.AXNode{
+				{ID: "item", Role: "button", Label: "Item", W: 40, H: 20, Checked: -1},
+			}},
+		},
+	}
+	_, mevs := tree2.apply(m2, 400, 300, false, false)
+	if len(mevs) != 2 || mevs[0].kind != uiaStructChildRemoved || mevs[0].removedRuntimeID != itemRID ||
+		mevs[1].kind != uiaStructChildAdded || mevs[1].senderRuntimeID != itemRID {
+		t.Fatalf("cross-parent move events = %+v, want [Removed(item), Added(item)]", mevs)
+	}
+	_ = bRID
+	_, _ = tree.apply(f5, 400, 300, false, false)
+
+	// IsControlElement flip invalidates parent.
+	fFlip := &platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "p1", Role: "group", Label: "", W: 100, H: 100, Checked: -1},
+			{ID: "p2", Role: "group", Label: "P2", W: 100, H: 100, Checked: -1, Children: []*platform.AXNode{
+				{ID: "item", Role: "button", Label: "Item", W: 40, H: 20, Checked: -1},
+			}},
+		},
+	}
+	_, fevs := tree2.apply(fFlip, 400, 300, false, false)
+	if len(fevs) != 1 || fevs[0].kind != uiaStructChildrenInvalidated || fevs[0].sender != tree2.root {
+		t.Fatalf("IsControl flip events = %+v, want ChildrenInvalidated(root)", fevs)
+	}
+
+	// SetRoot(nil) on Active tree retires subtree, keeps root shell, and emits ChildrenInvalidated(root).
+	retNil, evNil := tree2.apply(nil, 400, 300, false, false)
+	if len(retNil) != 3 || len(tree2.nodes) != 1 || tree2.nodes[uiaRootKey] != tree2.root || tree2.focusKey != uiaRootKey {
+		t.Fatalf("clearSubtree state: retired=%d nodes=%d focus=%+v", len(retNil), len(tree2.nodes), tree2.focusKey)
+	}
+	if len(evNil) != 1 || evNil[0].kind != uiaStructChildrenInvalidated || evNil[0].sender != tree2.root {
+		t.Fatalf("clearSubtree events = %+v, want ChildrenInvalidated(root)", evNil)
+	}
+	// Repeating SetRoot(nil) emits nothing.
+	retNil2, evNil2 := tree2.apply(nil, 400, 300, false, false)
+	if len(retNil2) != 0 || len(evNil2) != 0 {
+		t.Fatalf("repeated clearSubtree = (%d, %d), want (0, 0)", len(retNil2), len(evNil2))
+	}
+
+	// Promote Placeholder->Active with exposedPlaceholder=true emits ChildrenInvalidated(root).
+	tree3 := newUIATree()
+	_, pevs := tree3.apply(m1, 400, 300, true, false)
+	if len(pevs) != 1 || pevs[0].kind != uiaStructChildrenInvalidated || pevs[0].sender != tree3.root {
+		t.Fatalf("promote invalidate events = %+v", pevs)
+	}
+}
+
+func TestUIATreeScrollerClippingAndNavigate(t *testing.T) {
+	tree := newUIATree()
+	root := &platform.AXNode{
+		ID: "win", Role: "window", W: 0, H: 0, Checked: -1, // fallback to client rect 200x100
+		Children: []*platform.AXNode{
+			{
+				ID: "sc", Role: "scrollarea", Scroller: true, X: 0, Y: 0, W: 100, H: 50, ShiftX: -10, ShiftY: -20, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "vis", Role: "button", Label: "V", X: 20, Y: 30, W: 40, H: 20, Checked: -1},
+					{ID: "off", Role: "button", Label: "O", X: 200, Y: 200, W: 40, H: 20, Checked: -1},
+				},
+			},
+			{
+				// Non-scroller group must NOT clip a popup child outside its own box.
+				ID: "grp", Role: "group", Label: "G", X: 0, Y: 0, W: 10, H: 10, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "pop", Role: "button", Label: "P", X: 50, Y: 50, W: 30, H: 20, Checked: -1},
+				},
+			},
+			{
+				// NaN shift clips descendants offscreen safely.
+				ID: "badsc", Role: "scrollarea", Scroller: true, X: 0, Y: 0, W: 50, H: 50, ShiftX: float32(math.NaN()), Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "badoff", Role: "button", Label: "B", X: 10, Y: 10, W: 10, H: 10, Checked: -1},
+				},
+			},
+		},
+	}
+	tree.apply(root, 200, 100, false, true)
+	if tree.root.clientBounds != (uiaRectF{0, 0, 200, 100}) || tree.root.props.offscreen {
+		t.Fatalf("root fallback bounds unexpected: bounds=%+v off=%v", tree.root.clientBounds, tree.root.props.offscreen)
+	}
+	vis := tree.nodes[uiaNodeKey{id: "vis"}]
+	if vis.props.offscreen || vis.clientBounds != (uiaRectF{10, 10, 40, 20}) {
+		t.Fatalf("vis unexpected: bounds=%+v off=%v", vis.clientBounds, vis.props.offscreen)
+	}
+	if !tree.nodes[uiaNodeKey{id: "off"}].props.offscreen {
+		t.Fatal("off should be offscreen")
+	}
+	pop := tree.nodes[uiaNodeKey{id: "pop"}]
+	if pop.props.offscreen || pop.clientBounds != (uiaRectF{50, 50, 30, 20}) {
+		t.Fatalf("non-scroller clipped popup: bounds=%+v off=%v", pop.clientBounds, pop.props.offscreen)
+	}
+	if !tree.nodes[uiaNodeKey{id: "badoff"}].props.offscreen {
+		t.Fatal("NaN shift descendant should be offscreen")
+	}
+
+	// Navigate checks.
+	if tree.navigate(tree.root, uiaNavParent) != nil ||
+		tree.navigate(tree.root, uiaNavNextSibling) != nil ||
+		tree.navigate(tree.root, uiaNavPreviousSibling) != nil {
+		t.Fatal("root parent/sibling navigation must return nil")
+	}
+	sc := tree.nodes[uiaNodeKey{id: "sc"}]
+	grp := tree.nodes[uiaNodeKey{id: "grp"}]
+	badsc := tree.nodes[uiaNodeKey{id: "badsc"}]
+	if tree.navigate(tree.root, uiaNavFirstChild) != sc ||
+		tree.navigate(tree.root, uiaNavLastChild) != badsc ||
+		tree.navigate(sc, uiaNavNextSibling) != grp ||
+		tree.navigate(grp, uiaNavPreviousSibling) != sc ||
+		tree.navigate(grp, uiaNavParent) != tree.root ||
+		tree.navigate(sc, uiaNavPreviousSibling) != nil ||
+		tree.navigate(badsc, uiaNavNextSibling) != nil ||
+		tree.navigate(vis, uiaNavFirstChild) != nil ||
+		tree.navigate(vis, 99) != nil ||
+		tree.navigate(nil, uiaNavParent) != nil {
+		t.Fatal("navigate results mismatch")
+	}
+	// Ensure strings import stays relevant via aria properties check.
+	if !strings.Contains(uiaBuildNodeProps(&platform.AXNode{Role: "textfield", Multiline: true, Checked: -1}, false, uiaCollectionContext{}, false).ariaProperties, "multiline=true") {
+		t.Fatal("expected multiline=true in ariaProperties")
+	}
+}
+
+func TestUIAR1ClearSubtreeZeroClientClipAndMovedIntoNewParent(t *testing.T) {
+	// 1. [P1-1] clearSubtree resets root metadata and bounds while keeping stable root identity.
+	tree := newUIATree()
+	rootBase := tree.root
+	tree.apply(&platform.AXNode{
+		ID: "dlg-id", Role: "alertdialog", Label: "Confirm", Description: "Desc", Modal: true,
+		X: 10, Y: 20, W: 300, H: 200, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "c1", Role: "button", Label: "OK", W: 80, H: 24, Checked: -1},
+			{ID: "c2", Role: "button", Label: "Cancel", W: 80, H: 24, Checked: -1},
+		},
+	}, 300, 200, false, true)
+	retired, events := tree.apply(nil, 300, 200, false, false)
+	if tree.root != rootBase || tree.root.runtimeID != 0 || tree.root.key != uiaRootKey {
+		t.Fatal("clearSubtree replaced root identity")
+	}
+	if !tree.root.clientBounds.empty() || tree.root.props != defaultUIARootProps() {
+		t.Fatalf("clearSubtree retained stale root: bounds=%+v props=%+v", tree.root.clientBounds, tree.root.props)
+	}
+	// [P2-3] collectRetired / clearSubtree output order: assert clearSubtree returns all descendants.
+	if len(retired) != 2 || len(events) != 1 || events[0].kind != uiaStructChildrenInvalidated {
+		t.Fatalf("clearSubtree unexpected: retired=%d events=%+v", len(retired), events)
+	}
+
+	// 2. [P1-2] clientW=0, clientH=0 (minimized/pre-WM_SIZE) preserves valid child bounds
+	// without permanently baking offscreen=true; non-Scroller does not tighten clip.
+	tClip := newUIATree()
+	tClip.apply(&platform.AXNode{
+		ID: "win", Role: "window", W: 0, H: 0, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "grp", Role: "group", Label: "Container", X: 0, Y: 0, W: 40, H: 40, Checked: -1, Children: []*platform.AXNode{
+				{ID: "pop", Role: "button", Label: "Outside", X: 50, Y: 60, W: 30, H: 20, Checked: -1},
+			}},
+		},
+	}, 0, 0, false, true)
+	pop := tClip.nodes[uiaNodeKey{id: "pop"}]
+	if pop == nil || pop.clientBounds != (uiaRectF{50, 60, 30, 20}) || pop.props.offscreen {
+		t.Fatalf("zero client rect corrupted child geom: pop=%+v", pop)
+	}
+
+	// 3. [P1-4] Moving a surviving child into a replaced/new parent must emit
+	// only ChildAdded(newParent), never an extra premature ChildAdded(child).
+	for _, tc := range []struct {
+		name string
+		next *platform.AXNode
+	}{
+		{
+			name: "parent_controltype_change",
+			next: &platform.AXNode{
+				ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "p1", Role: "toolbar", Label: "NewType", W: 200, H: 40, Checked: -1, Children: []*platform.AXNode{
+						{ID: "keep", Role: "button", Label: "Keep", W: 60, H: 24, Checked: -1},
+					}},
+				},
+			},
+		},
+		{
+			name: "moved_into_new_parent",
+			next: &platform.AXNode{
+				ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "pNew", Role: "group", Label: "NewParent", W: 200, H: 100, Checked: -1, Children: []*platform.AXNode{
+						{ID: "keep", Role: "button", Label: "Keep", W: 60, H: 24, Checked: -1},
+					}},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm := newUIATree()
+			tm.apply(&platform.AXNode{
+				ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "p1", Role: "group", Label: "Old", W: 200, H: 100, Checked: -1, Children: []*platform.AXNode{
+						{ID: "keep", Role: "button", Label: "Keep", W: 60, H: 24, Checked: -1},
+					}},
+				},
+			}, 400, 300, false, true)
+			_, evs := tm.apply(tc.next, 400, 300, false, false)
+			for _, ev := range evs {
+				if ev.kind == uiaStructChildAdded && ev.sender.key.id == "keep" {
+					t.Fatalf("unexpected premature ChildAdded(keep) inside new parent: %+v", evs)
+				}
+			}
+		})
+	}
+
+	// 4. [P2-3] collectRetired returns retired records sorted ascending by runtimeID.
+	ts := newUIATree()
+	ts.apply(&platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "r1", Role: "button", W: 10, H: 10, Checked: -1},
+			{ID: "r2", Role: "button", W: 10, H: 10, Checked: -1},
+			{ID: "r3", Role: "button", W: 10, H: 10, Checked: -1},
+			{ID: "r4", Role: "button", W: 10, H: 10, Checked: -1},
+		},
+	}, 400, 300, false, true)
+	ret, _ := ts.apply(&platform.AXNode{ID: "win", Role: "window", W: 400, H: 300, Checked: -1}, 400, 300, false, false)
+	if len(ret) != 4 {
+		t.Fatalf("retired len = %d, want 4", len(ret))
+	}
+	for i := 1; i < len(ret); i++ {
+		if ret[i].runtimeID <= ret[i-1].runtimeID {
+			t.Fatalf("retired not sorted by runtimeID: %+v", ret)
+		}
+	}
+}

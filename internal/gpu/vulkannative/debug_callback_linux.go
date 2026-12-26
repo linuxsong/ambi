@@ -21,10 +21,17 @@ type debugMessage struct {
 }
 
 type debugCollector struct {
-	mu       sync.Mutex
-	errors   int
-	warnings int
-	messages []debugMessage
+	mu             sync.Mutex
+	syncValEnabled bool
+	errors         int
+	warnings       int
+	messages       []debugMessage
+}
+
+func (c *debugCollector) setSyncValEnabled(enabled bool) {
+	c.mu.Lock()
+	c.syncValEnabled = enabled
+	c.mu.Unlock()
 }
 
 func (c *debugCollector) record(severity, msgTypes uint32, idName, message string) {
@@ -46,12 +53,18 @@ func (c *debugCollector) record(severity, msgTypes uint32, idName, message strin
 }
 
 func (c *debugCollector) summary() (errs, warns int, text string) {
+	_, errs, warns, text = c.detailedSummary()
+	return errs, warns, text
+}
+
+func (c *debugCollector) detailedSummary() (syncValEnabled bool, errs, warns int, text string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	syncValEnabled = c.syncValEnabled
 	errs = c.errors
 	warns = c.warnings
 	if len(c.messages) == 0 {
-		return errs, warns, ""
+		return syncValEnabled, errs, warns, ""
 	}
 	var b strings.Builder
 	for i, m := range c.messages {
@@ -70,7 +83,7 @@ func (c *debugCollector) summary() (errs, warns int, text string) {
 			fmt.Fprintf(&b, "[%s] %s", tag, m.message)
 		}
 	}
-	return errs, warns, b.String()
+	return syncValEnabled, errs, warns, b.String()
 }
 
 type debugCollectorRegistry struct {

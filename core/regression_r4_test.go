@@ -439,7 +439,7 @@ func TestR4LocalSinkPanicAndUnwindSurvival(t *testing.T) {
 			eff.app = app
 			eff.activated = true
 			eff.state = computedDirty
-			app.enqueueEffect(eff)
+			app.enqueueReaction(eff)
 		}
 		scheduled = 0
 		assertPanics(t, "drainPost effect panic", func() { app.drainPost() })

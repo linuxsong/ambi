@@ -201,10 +201,14 @@ func (h *Headless) Frame() {
 	h.handle.Frame()
 }
 
-// Settle repeatedly executes Frame until the window has no pending post work,
-// lifecycle work, frame work, or drainable input, up to a bounded frame limit.
-// Unlike Frame, Settle panics with a lifecycle error when called inside a
-// non-settleable context (such as Batch, pointer dispatch, post callback, or OnError).
+// Settle repeatedly drains queued microtasks and executes Frame until the
+// window has no pending post work, lifecycle work, frame work, drainable input,
+// or in-flight window-bound async work (Cx.Task and Resource[T]), up to a
+// bounded frame limit (64 frames) and async wait timeout (5s default). On
+// timeout, Settle records a window diagnostic error and returns without
+// canceling background tasks. Unlike Frame, Settle panics with a lifecycle
+// error when called inside a non-settleable context (such as Batch, pointer
+// dispatch, Window.Run, post callback, or OnError).
 func (h *Headless) Settle() {
 	if h.isNil() {
 		return

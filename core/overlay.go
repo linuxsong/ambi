@@ -112,7 +112,7 @@ func (p faultDismissPhase) isPendingOrRetrying() bool {
 	return p == faultDismissPending || p == faultDismissRetrying
 }
 
-type overlayDirtyFlags uint8
+type overlayDirtyFlags uint16
 
 const (
 	ovDirtySpec overlayDirtyFlags = 1 << iota
@@ -122,6 +122,8 @@ const (
 	ovDirtyLayout
 	ovDirtySummary
 	ovDirtyPaint
+	ovDirtySemantics
+	ovDirtySubPaint
 )
 
 type overlayRejectCode uint8
@@ -506,11 +508,13 @@ func clampAxis(pos, size, limit float32) float32 {
 func (t *treeStore) reconcileOverlay(st *phase1State, elem *overlayElement, rc reconcileContext) *RenderNode {
 	// Per 2a-Q6=A, direct interaction wrappers around Overlay(...) are ignored on the host slot.
 	rc.meta.pointerHandlers = nil
+	rc.meta.wheelHandlers = nil
 	rc.meta.contextMenuHandlers = nil
 	rc.meta.keyDownHandlers = nil
 	rc.meta.actionHandlers = nil
 	rc.meta.hasRoving = false
 	rc.meta.roving = RovingOptions{}
+	rc.meta.semantics = nil
 
 	node, migrated := t.matchCandidate(st, &rc, kindOverlay, nil, nil)
 	created := node == nil
@@ -546,6 +550,9 @@ func (t *treeStore) reconcileOverlay(st *phase1State, elem *overlayElement, rc r
 	specChanged := created || !overlaySpecEqual(prevSpec, ov.spec)
 	if specChanged {
 		ov.ovDirty |= ovDirtySpec
+		if prevSpec.passThrough != ov.spec.passThrough {
+			t.sem.dirty = true
+		}
 	}
 	if prevSpec.scrim != ov.spec.scrim || prevSpec.modal != ov.spec.modal {
 		ov.ovDirty |= ovDirtyPaint

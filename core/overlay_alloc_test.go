@@ -287,10 +287,15 @@ func TestOverlayModalZeroAllocs(t *testing.T) {
 		t.Fatalf("active modal scrim click + blocked L4 key allocated %v allocs/op, want 0", interactAllocs)
 	}
 
-	// 3. Viewport resize fast-path re-centering of active centered modal.
+	// 3. Viewport resize fast-path re-centering of active centered modal (Style + Layout + OverlayFastPath + Summary + Paint).
+	// Phase 4b semantic export is excluded here because M1.5-a11y intentionally allocates a fresh immutable
+	// SemanticTree snapshot whenever viewport/node bounds change.
 	wide := false
+	baseTheme := app.Theme()
+	baseDir := pipe.tree.effectiveLayoutDir()
 	resizeAllocs := testing.AllocsPerRun(100, func() {
 		prevLayouts := pipe.counters.Layouts
+		prevPaints := pipe.counters.Paints
 		wide = !wide
 		if wide {
 			pipe.viewWidth = 440
@@ -299,9 +304,21 @@ func TestOverlayModalZeroAllocs(t *testing.T) {
 			pipe.viewWidth = 400
 			pipe.viewHeight = 300
 		}
-		pipe.runFrame()
-		if pipe.counters.Layouts != prevLayouts+1 {
-			t.Fatalf("modal resize Layouts = %d, want %d", pipe.counters.Layouts, prevLayouts+1)
+		st := presentRestartState{
+			vpChanged: true,
+			width:     pipe.viewWidth,
+			height:    pipe.viewHeight,
+			scale:     1,
+			baseTheme: baseTheme,
+			baseDir:   baseDir,
+		}
+		pipe.runPresentStagesWithRestart(&st)
+		// Viewport resize runs 1 main-tree layout + 1 active centered modal layout (M1.4b-1 counts overlay layouts).
+		if pipe.counters.Layouts != prevLayouts+2 {
+			t.Fatalf("modal resize Layouts = %d, want %d", pipe.counters.Layouts, prevLayouts+2)
+		}
+		if pipe.counters.Paints != prevPaints+1 {
+			t.Fatalf("modal resize Paints = %d, want %d", pipe.counters.Paints, prevPaints+1)
 		}
 	})
 	if resizeAllocs != 0 {

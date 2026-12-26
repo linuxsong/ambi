@@ -123,6 +123,10 @@ func (n *uiaSpikeNode) hostRawElementProvider(out *uintptr) uint32 {
 	return uint32(call(procUiaHostProviderFromHwnd, hwnd, uintptr(unsafe.Pointer(out))))
 }
 
+func (n *uiaSpikeNode) navigate(int32, *uintptr) uint32 { return 0 }
+func (n *uiaSpikeNode) getRuntimeID(*uintptr) uint32    { return 0 }
+func (n *uiaSpikeNode) getFocus(*uintptr) uint32        { return 0 }
+
 func (n *uiaSpikeNode) boundingRect(out *uiaRect) uint32 {
 	*out = uiaRect{left: 9, top: 8, width: 7, height: 6}
 	n.maybePanic("rect")
@@ -349,7 +353,7 @@ func TestUIAStage0LayoutsAndCallbackBudget(t *testing.T) {
 	}
 	own := (*uiaNodeCOM)(addrPointer(base))
 	if own.vtables[uiaSlotScrollPlaceholder] != 0 || own.vtables[uiaSlotScrollItemPlaceholder] != 0 || own.reserved != 0 {
-		t.Fatalf("reserved slots/padding not zero: slot10=%#x slot11=%#x reserved=%#x",
+		t.Fatalf("reserved slots/reserved not zero: slot10=%#x slot11=%#x reserved=%#x",
 			own.vtables[uiaSlotScrollPlaceholder], own.vtables[uiaSlotScrollItemPlaceholder], own.reserved)
 	}
 	uiaNodeReleaseBase(base)

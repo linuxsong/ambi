@@ -78,18 +78,32 @@ func (h *dummyHeadless) InspectPath(string) (InspectInfo, error) { return Inspec
 func (h *dummyHeadless) HitTest(float32, float32) (uint64, bool) { return 0, false }
 func (h *dummyHeadless) SendPointer(ev PointerInput)             { h.pointers = append(h.pointers, ev) }
 func (h *dummyHeadless) SendKey(ev KeyInput)                     { h.keys = append(h.keys, ev) }
-func (h *dummyHeadless) SetWindowActive(active bool)             { h.active = append(h.active, active) }
-func (h *dummyHeadless) FocusedNode() uint64                     { return 0 }
-func (h *dummyHeadless) FocusVisible() bool                      { return false }
-func (h *dummyHeadless) FocusOrder() []uint64                    { return h.order }
-func (h *dummyHeadless) ModalActive() bool                       { return false }
-func (h *dummyHeadless) Focus(uint64)                            {}
-func (h *dummyHeadless) Blur()                                   {}
-func (h *dummyHeadless) Settle()                                 {}
-func (h *dummyHeadless) Advance(d time.Duration)                 { h.advanced = append(h.advanced, d) }
-func (h *dummyHeadless) Animating() bool                         { return h.animating }
-func (h *dummyHeadless) Counters() FrameCounters                 { return FrameCounters{} }
-func (h *dummyHeadless) VerifyIncremental() error                { return nil }
+func (h *dummyHeadless) SendText(string)                         {}
+func (h *dummyHeadless) TypeText(string)                         {}
+func (h *dummyHeadless) FieldText(string) (string, int, int, bool) {
+	return "", 0, 0, false
+}
+func (h *dummyHeadless) FieldTextPath(string) (string, int, int, bool) {
+	return "", 0, 0, false
+}
+func (h *dummyHeadless) SendWheel(WheelInput)                  {}
+func (h *dummyHeadless) SetWindowActive(active bool)           { h.active = append(h.active, active) }
+func (h *dummyHeadless) FocusedNode() uint64                   { return 0 }
+func (h *dummyHeadless) FocusVisible() bool                    { return false }
+func (h *dummyHeadless) FocusOrder() []uint64                  { return h.order }
+func (h *dummyHeadless) ModalActive() bool                     { return false }
+func (h *dummyHeadless) Focus(uint64)                          {}
+func (h *dummyHeadless) Blur()                                 {}
+func (h *dummyHeadless) Settle()                               {}
+func (h *dummyHeadless) SettleSync()                           {}
+func (h *dummyHeadless) Advance(d time.Duration)               { h.advanced = append(h.advanced, d) }
+func (h *dummyHeadless) Animating() bool                       { return h.animating }
+func (h *dummyHeadless) Counters() FrameCounters               { return FrameCounters{} }
+func (h *dummyHeadless) VerifyIncremental() error              { return nil }
+func (h *dummyHeadless) SemanticTree() any                     { return nil }
+func (h *dummyHeadless) AccessibilityTree() *AccessibilityNode { return nil }
+func (h *dummyHeadless) Announcements() []Announcement         { return nil }
+func (h *dummyHeadless) ClearAnnouncements()                   {}
 
 func dummyExtractor() Extractor {
 	return Extractor{
@@ -473,6 +487,21 @@ func TestM12DTOAndEncodingConstants(t *testing.T) {
 	if ModifierNone != 0 || ModifierShift != 1 || ModifierControl != 2 || ModifierAlt != 4 || ModifierCommand != 8 {
 		t.Fatalf("unexpected Modifier constants")
 	}
+	if TriStateUnset != 0 || TriStateFalse != 1 || TriStateTrue != 2 || TriStateMixed != 3 {
+		t.Fatalf("unexpected TriState constants")
+	}
+	if PopupNone != 0 || PopupMenu != 1 || PopupListbox != 2 || PopupDialog != 3 {
+		t.Fatalf("unexpected PopupKind constants")
+	}
+	if SortNone != 0 || SortAscending != 1 || SortDescending != 2 {
+		t.Fatalf("unexpected SortDirection constants")
+	}
+	if LiveUnset != 0 || LiveOff != 1 || LivePolite != 2 || LiveAssertive != 3 {
+		t.Fatalf("unexpected LivePoliteness constants")
+	}
+	if OrientationUnset != 0 || OrientationHorizontal != 1 || OrientationVertical != 2 {
+		t.Fatalf("unexpected Orientation constants")
+	}
 	var dh dummyHeadless
 	dh.order = []uint64{10, 20}
 	dh.SendPointer(PointerInput{Phase: PointerPhaseMove, Type: PointerTypeMouse, PositionX: 12, PositionY: 34})
@@ -480,6 +509,10 @@ func TestM12DTOAndEncodingConstants(t *testing.T) {
 	dh.SetWindowActive(false)
 	dh.Advance(16 * time.Millisecond)
 	dh.animating = true
+	if dh.SemanticTree() != nil || dh.AccessibilityTree() != nil || dh.Announcements() != nil {
+		t.Fatalf("unexpected dummyHeadless accessibility getters")
+	}
+	dh.ClearAnnouncements()
 	if len(dh.pointers) != 1 || dh.pointers[0].Type != PointerTypeMouse || len(dh.keys) != 1 || dh.keys[0].Key != "a" || len(dh.FocusOrder()) != 2 || len(dh.active) != 1 || dh.active[0] || len(dh.advanced) != 1 || dh.advanced[0] != 16*time.Millisecond || !dh.Animating() {
 		t.Fatalf("unexpected dummyHeadless state: %+v %+v %+v %+v %+v %v", dh.pointers, dh.keys, dh.FocusOrder(), dh.active, dh.advanced, dh.Animating())
 	}

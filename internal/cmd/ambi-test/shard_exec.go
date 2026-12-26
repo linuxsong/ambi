@@ -138,6 +138,20 @@ const shardKillGrace = time.Minute
 
 const shardTailLines = 80
 
+// convDrainTimeout returns how long runShard waits for test2json to flush
+// after its stdin closes. Normal teardown uses shardConvDrainTimeout so a
+// cold-starting converter is not killed early; cancellation and budget
+// exhaustion stay bounded by shardConvWaitDelay and budget.
+func convDrainTimeout(ctxErr error, budget, now time.Time) time.Duration {
+	if ctxErr == nil && budget.IsZero() {
+		return shardConvDrainTimeout
+	}
+	if !budget.IsZero() {
+		return min(shardConvWaitDelay, max(0, budget.Sub(now)-shardConvWaitDelay))
+	}
+	return shardConvWaitDelay
+}
+
 // runShard runs one shard: the test binary with -test.v=test2json, its
 // combined output into a raw log and into go tool test2json, whose events
 // are collected. The process stays in the runner's process group, so a stop
@@ -306,10 +320,7 @@ func runShard(ctx context.Context, cfg shardRunConfig, spec shardSpec) *shardRes
 		cmdGroup.stopRestWithDeadline(cmd.Process, gotestTermGrace, stopKillDeadline(budget))
 	}
 	_ = convIn.Close()
-	drainTimeout := shardConvWaitDelay
-	if !budget.IsZero() {
-		drainTimeout = min(shardConvWaitDelay, max(0, time.Until(budget)-shardConvWaitDelay))
-	}
+	drainTimeout := convDrainTimeout(ctx.Err(), budget, time.Now())
 	if drainTimeout == 0 {
 		convCancel()
 	} else {

@@ -1,14 +1,21 @@
-# Git for Windows converts text files to CRLF on checkout by default; bash
-# then fails on the CR, so scripts keep LF everywhere (windows.yml runs them).
-*.sh text eol=lf
-# gofmt and code generators (icongen/stylegen) always emit LF; keep Go sources
-# LF everywhere so Windows checkouts stay byte-identical and multiline regexes
-# match cleanly.
-*.go text eol=lf
-# Generated WebGL2 ES module (webgl2_shaders_gen.mjs) must stay LF on Windows
-# so SHA-256 digest checks and multiline regexes match identically everywhere.
-*.mjs text eol=lf
+# Normalize text files to LF everywhere so Windows checkouts (where
+# core.autocrlf defaults to true) stay byte-identical for scripts, generators,
+# multiline regexes, and go:embed SHA-256 digests (including shaders and Go).
+* text=auto eol=lf
 # cmd.exe misparses labels in batch files with LF line endings.
 *.cmd text eol=crlf
+*.bat text eol=crlf
 # The icon generator pins the SHA-256 of each Lucide input; keep the bytes.
 internal/gen/icongen/lucide/** -text
+# Binary assets must never undergo line-ending conversion.
+*.png binary
+*.ttf binary
+*.otf binary
+*.woff2 binary
+*.ico binary
+*.icns binary
+*.bin binary
+*.exe binary
+*.dll binary
+*.so binary
+*.dylib binary

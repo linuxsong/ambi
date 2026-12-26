@@ -7,12 +7,13 @@
 // via real browser viewport, DPR, focus, visibility, media preference, and
 // pointer/wheel/keyboard events.
 //
-// Four session modes selected by initial viewport width (ADR-084 stage 2A-1):
+// Five session modes selected by initial viewport width (ADR-084 stage 2A-2b):
 //   - Default (e.g. 640x480): Session A (WebGPU + 1B-1 + stageInput1B2 + idle + Quit).
 //   - Width == 641: Session B (ShowFatalMessage + clean exit).
 //   - Width == 643: Session C (no-WebGPU pure input smoke for Firefox/WebKit).
 //   - Width == 645: Session D (stateless TextBridge IME, FocusArbiter, Secure, and 60 KiB cap).
 //   - Width == 649: Session E (ADR-084 stage 2A-2a prefs, locale, clipboard, and paste).
+//   - Width == 651: Session F (ADR-084 stage 2A-2b streaming files and visibility/unload).
 package main
 
 import (
@@ -20,9 +21,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -48,6 +51,7 @@ const (
 	stageSessionC
 	stageSessionD
 	stageSessionE
+	stageSessionF
 	stageDone
 )
 
@@ -108,6 +112,10 @@ type smokeApp struct {
 	visAtResumeArm int
 	consumeNextKey bool
 	lastError      string
+
+	fKeptHandle platform.FileHandle
+	fCancel     context.CancelFunc
+	fSaveSeq    int
 }
 
 func (a *smokeApp) fail(msg string) {
@@ -218,6 +226,13 @@ func (a *smokeApp) Frame(info platform.FrameInfo) {
 			return
 		}
 		fmt.Printf("SMOKE_PHASE input_frame_target_ok targetZero=%t\n", info.Target.IsZero())
+	case stageSessionF:
+		if info.ContentLost && info.ResetPrediction {
+			fmt.Printf("SMOKE_F_RESUME_FRAME contentLost=true resetPred=true vis_delta=%d occluded=%t\n",
+				len(a.visEvents)-a.visAtResumeArm, a.occ.Occluded())
+		} else {
+			fmt.Printf("SMOKE_F_FRAME count=%d\n", a.frameCount)
+		}
 	default:
 	}
 }
@@ -264,6 +279,19 @@ func (a *smokeApp) Resized(width, height, scale float32) {
 		if int(width) == 650 {
 			a.stage = stageDone
 			a.plat.Post(a.finishSessionE)
+		}
+	case stageSessionF:
+		switch int(width) {
+		case 652:
+			a.stage = stageDone
+			a.plat.Post(a.finishSessionF)
+		case 653:
+			a.visAtResumeArm = len(a.visEvents)
+			a.win.RequestFrame()
+			fmt.Printf("SMOKE_F_STATUS occluded=%t frames=%d live=%d\n", a.occ.Occluded(), a.frameCount, a.plat.LiveJSFuncs())
+		case 654, 655:
+			// Non-activation viewport resize trigger exercises genuine navigator.userActivation.isActive === false.
+			a.handleSessionFSave(fmt.Sprintf("inactive-%d.bin", int(width)), 4<<10, []string{".bin"})
 		}
 	default:
 	}
@@ -312,6 +340,21 @@ func (a *smokeApp) finishSessionD() {
 func (a *smokeApp) finishSessionE() {
 	a.win.Close()
 	fmt.Printf("SMOKE_E_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	a.plat.Quit()
+}
+
+func (a *smokeApp) finishSessionF() {
+	if a.fKeptHandle != nil {
+		_ = a.fKeptHandle.Close()
+		a.fKeptHandle = nil
+	}
+	if a.fCancel != nil {
+		a.fCancel()
+		a.fCancel = nil
+	}
+	fmt.Printf("SMOKE_F_BEFORE_EXIT live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	a.win.Close()
+	fmt.Printf("SMOKE_F_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
 	a.plat.Quit()
 }
 
@@ -391,7 +434,216 @@ func (a *smokeApp) Key(ev platform.KeyEvent) bool {
 	if ev.Down && a.stage == stageSessionE {
 		a.handleSessionEKey(ev.Key)
 	}
+	if ev.Down && a.stage == stageSessionF {
+		a.handleSessionFKey(ev.Key)
+	}
 	return false
+}
+
+func hashReader(r io.ReadCloser) (int, uint32, error) {
+	defer r.Close()
+	h := fnv.New32a()
+	buf := make([]byte, 64<<10)
+	total := 0
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			total += n
+			_, _ = h.Write(buf[:n])
+		}
+		if errors.Is(err, io.EOF) {
+			return total, h.Sum32(), nil
+		}
+		if err != nil {
+			return total, 0, err
+		}
+	}
+}
+
+func (a *smokeApp) handleSessionFOpenMultiple(keepFirst bool, suffixes []string) {
+	a.plat.OpenFileHandles(context.Background(), platform.OpenOptions{
+		Multiple:        true,
+		AllowedSuffixes: suffixes,
+		Parent:          a.win,
+	}, func(hs []platform.FileHandle, err error) {
+		if err != nil {
+			fmt.Printf("SMOKE_F_OPEN_ERR err=%v\n", err)
+			return
+		}
+		if len(hs) == 0 {
+			fmt.Println("SMOKE_F_OPEN_CANCELED")
+			return
+		}
+		for i, fh := range hs {
+			r, rErr := fh.OpenRead()
+			if rErr != nil {
+				fmt.Printf("SMOKE_F_OPEN_ERR idx=%d err=%v\n", i, rErr)
+				_ = fh.Close()
+				continue
+			}
+			n, sum, readErr := hashReader(r)
+			fmt.Printf("SMOKE_F_OPEN_FILE idx=%d name=%q size=%d read=%d fnv=%08x err=%v\n",
+				i, fh.Name(), fh.Size(), n, sum, readErr)
+			if i == 0 && readErr == nil {
+				r2, r2Err := fh.OpenRead()
+				if r2Err != nil {
+					fmt.Printf("SMOKE_F_REREAD_ERR err=%v\n", r2Err)
+				} else {
+					n2, sum2, err2 := hashReader(r2)
+					fmt.Printf("SMOKE_F_REREAD_OK read=%d fnv=%08x match=%t err=%v\n",
+						n2, sum2, n2 == n && sum2 == sum && err2 == nil, err2)
+				}
+			}
+			if keepFirst && i == 0 {
+				if a.fKeptHandle != nil {
+					_ = a.fKeptHandle.Close()
+				}
+				a.fKeptHandle = fh
+				fmt.Printf("SMOKE_F_KEPT_READY name=%q size=%d\n", fh.Name(), fh.Size())
+			} else {
+				_ = fh.Close()
+			}
+		}
+		fmt.Printf("SMOKE_F_OPEN_DONE count=%d\n", len(hs))
+	})
+}
+
+func (a *smokeApp) handleSessionFSave(name string, totalBytes int, suffixes []string) {
+	a.fSaveSeq++
+	seq := a.fSaveSeq
+	a.plat.SaveFileHandle(context.Background(), platform.SaveOptions{
+		Name:            name,
+		AllowedSuffixes: suffixes,
+		Parent:          a.win,
+	}, func(fh platform.FileHandle, err error) {
+		if err != nil {
+			fmt.Printf("SMOKE_F_SAVE_ERR seq=%d err=%v\n", seq, err)
+			return
+		}
+		if fh == nil {
+			fmt.Printf("SMOKE_F_SAVE_CANCELED seq=%d\n", seq)
+			return
+		}
+		defer fh.Close()
+		w, wErr := fh.OpenWrite()
+		if wErr != nil {
+			fmt.Printf("SMOKE_F_SAVE_ERR seq=%d err=%v\n", seq, wErr)
+			return
+		}
+		payload := make([]byte, totalBytes)
+		for i := range payload {
+			payload[i] = byte((i*31 + seq*17 + 7) & 0xff)
+		}
+		h := fnv.New32a()
+		_, _ = h.Write(payload)
+		written, writeErr := w.Write(payload)
+		closeErr := w.Close()
+		fmt.Printf("SMOKE_F_SAVE_DONE seq=%d name=%q bytes=%d written=%d fnv=%08x writeErr=%v closeErr=%v\n",
+			seq, fh.Name(), totalBytes, written, h.Sum32(), writeErr, closeErr)
+	})
+}
+
+func (a *smokeApp) handleSessionFKey(key string) {
+	switch key {
+	case "f1":
+		a.handleSessionFOpenMultiple(false, nil)
+	case "f2":
+		a.handleSessionFSave("smoke-save.bin", 520<<10, []string{".bin"})
+	case "f3":
+		ctx, cancel := context.WithCancel(context.Background())
+		a.plat.OpenFileHandles(ctx, platform.OpenOptions{Parent: a.win}, func(_ []platform.FileHandle, err error) {
+			fmt.Printf("SMOKE_F_CTX_CANCEL err=%v\n", err)
+		})
+		cancel()
+	case "f4":
+		a.plat.OpenFileHandles(context.Background(), platform.OpenOptions{Directories: true}, func(_ []platform.FileHandle, err error) {
+			fmt.Printf("SMOKE_F_DIRS err=%v\n", err)
+		})
+	case "f5":
+		ctx, cancel := context.WithCancel(context.Background())
+		a.fCancel = cancel
+		a.plat.OpenFileHandles(ctx, platform.OpenOptions{Parent: a.win}, func(_ []platform.FileHandle, err error) {
+			fmt.Printf("SMOKE_F_CONCURRENT_FIRST err=%v\n", err)
+		})
+		a.plat.OpenFileHandles(context.Background(), platform.OpenOptions{Parent: a.win}, func(_ []platform.FileHandle, err error) {
+			fmt.Printf("SMOKE_F_CONCURRENT_SECOND err=%v\n", err)
+		})
+	case "f6":
+		a.visAtResumeArm = len(a.visEvents)
+		a.win.Hide()
+		fmt.Printf("SMOKE_F_HIDDEN occluded=%t frames=%d\n", a.occ.Occluded(), a.frameCount)
+	case "f7":
+		a.win.Activate()
+		fmt.Printf("SMOKE_F_ACTIVATED occluded=%t frames=%d\n", a.occ.Occluded(), a.frameCount)
+	case "f8":
+		a.handleSessionFOpenMultiple(true, nil)
+	case "f9":
+		keptOK := false
+		if a.fKeptHandle != nil {
+			r, err := a.fKeptHandle.OpenRead()
+			if err == nil {
+				n, _, rErr := hashReader(r)
+				keptOK = rErr == nil && n > 0
+			}
+		}
+		fmt.Printf("SMOKE_F_STATUS occluded=%t frames=%d keptOK=%t live=%d\n",
+			a.occ.Occluded(), a.frameCount, keptOK, a.plat.LiveJSFuncs())
+	case "f10":
+		a.visAtResumeArm = len(a.visEvents)
+		a.win.RequestFrame()
+		fmt.Printf("SMOKE_F_REQ_FRAME occluded=%t frames=%d\n", a.occ.Occluded(), a.frameCount)
+	case "f11":
+		a.plat.SaveFileHandle(context.Background(), platform.SaveOptions{
+			Name:            "quota-over.bin",
+			AllowedSuffixes: []string{".bin"},
+		}, func(fh platform.FileHandle, err error) {
+			if err != nil || fh == nil {
+				fmt.Printf("SMOKE_F_QUOTA_ERR openErr=%v\n", err)
+				return
+			}
+			defer fh.Close()
+			w, wErr := fh.OpenWrite()
+			if wErr != nil {
+				fmt.Printf("SMOKE_F_QUOTA_ERR openWriteErr=%v\n", wErr)
+				return
+			}
+			chunk := make([]byte, 256<<10)
+			written := 0
+			var writeErr error
+			for range 513 {
+				n, err := w.Write(chunk)
+				written += n
+				if err != nil {
+					writeErr = err
+					break
+				}
+			}
+			closeErr := w.Close()
+			fmt.Printf("SMOKE_F_QUOTA_ERR writeErr=%v closeErr=%v written=%d\n", writeErr, closeErr, written)
+		})
+	case "f12":
+		if a.fKeptHandle != nil {
+			_ = a.fKeptHandle.Close()
+			a.fKeptHandle = nil
+		}
+		if a.fCancel != nil {
+			a.fCancel()
+			a.fCancel = nil
+		}
+		fmt.Println("SMOKE_F_KEPT_CLOSED")
+	case "b":
+		a.handleSessionFOpenMultiple(false, []string{".foo-bar", ".txt"})
+	case "r":
+		a.handleSessionFSave("empty.txt", 0, []string{".txt"})
+	case "s":
+		a.handleSessionFSave("inactive-save.bin", 4<<10, []string{".bin"})
+	case "q":
+		if a.fCancel != nil {
+			a.fCancel()
+			a.fCancel = nil
+			fmt.Println("SMOKE_F_CANCEL_SENT")
+		}
+	}
 }
 
 func (a *smokeApp) handleSessionEKey(key string) {
@@ -562,6 +814,13 @@ func main() {
 				sp.TextScale, sp.CaretBlinkInterval, sp.DoubleClickInterval, sp.DragThreshold,
 				sp.FullKeyboardAccess, sp.HasFullKeyboard, loc.RegionalFormat, len(loc.Languages),
 				dp.HourCycle, np.DecimalSeparator)
+			return
+		}
+		if int(lw) == 651 {
+			app.stage = stageSessionF
+			w.Activate()
+			w.SetTitle("Ambi Smoke Session F 2A-2b")
+			fmt.Printf("SMOKE_SESSION_F_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
 			return
 		}
 

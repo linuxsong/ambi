@@ -238,11 +238,9 @@ func TestNewClientStdStreamSnapshot(t *testing.T) {
 		if err := c.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		if _, err := inF.Stat(); err != nil {
+		var buf [1]byte
+		if _, err := inF.Read(buf[:]); err != nil && !errors.Is(err, io.EOF) {
 			t.Fatalf("std reader unexpectedly closed: %v", err)
-		}
-		if _, err := outF.Stat(); err != nil {
-			t.Fatalf("std writer unexpectedly closed: %v", err)
 		}
 		if _, err := outF.WriteString("ok"); err != nil {
 			t.Fatalf("std writer write failed after Close: %v", err)
@@ -264,11 +262,12 @@ func TestNewClientStdStreamSnapshot(t *testing.T) {
 		if err := c.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		if _, err := inF.Stat(); !errors.Is(err, os.ErrClosed) {
-			t.Fatalf("non-std reader Stat() = %v, want os.ErrClosed", err)
+		var buf [1]byte
+		if _, err := inF.Read(buf[:]); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("non-std reader Read() = %v, want os.ErrClosed", err)
 		}
-		if _, err := outF.Stat(); !errors.Is(err, os.ErrClosed) {
-			t.Fatalf("non-std writer Stat() = %v, want os.ErrClosed", err)
+		if _, err := outF.WriteString("x"); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("non-std writer WriteString() = %v, want os.ErrClosed", err)
 		}
 	})
 }

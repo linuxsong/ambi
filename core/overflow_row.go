@@ -906,7 +906,12 @@ func (p *framePipeline) unbindDeadOverflowStatesOnUnwind() {
 	t.app.pendingOverflowWake = true
 }
 
-func (t *treeStore) unbindOverflowStatesForClose() []*OverflowState {
+type unboundOverflowState struct {
+	state       *OverflowState
+	listVersion uint64
+}
+
+func (t *treeStore) unbindOverflowStatesForClose() []unboundOverflowState {
 	if t == nil {
 		return nil
 	}
@@ -917,7 +922,7 @@ func (t *treeStore) unbindOverflowStatesForClose() []*OverflowState {
 	}
 	old := t.overflowStates
 	t.overflowStates = nil
-	var unbound []*OverflowState
+	var unbound []unboundOverflowState
 	for s, oldID := range old {
 		if s == nil || s.ownerTree != t || s.nodeID != oldID {
 			continue
@@ -926,20 +931,24 @@ func (t *treeStore) unbindOverflowStatesForClose() []*OverflowState {
 		s.nodeID = 0
 		if len(s.collapsed) > 0 {
 			s.clearCollapsed()
-			unbound = append(unbound, s)
+			unbound = append(unbound, unboundOverflowState{
+				state:       s,
+				listVersion: s.listDep.src.version,
+			})
 		}
 	}
 	return unbound
 }
 
-func notifyUnboundOverflowStates(app *App, unbound []*OverflowState, unwinding bool) {
+func notifyUnboundOverflowStates(app *App, unbound []unboundOverflowState, unwinding bool) {
 	if len(unbound) == 0 || app == nil || !app.isAlive() {
 		return
 	}
 	emit := func() {
 		notified := false
-		for _, s := range unbound {
-			if s == nil || s.ownerTree != nil || s.ownerApp != app {
+		for _, entry := range unbound {
+			s := entry.state
+			if s == nil || s.ownerApp != app || s.listDep.src.version != entry.listVersion {
 				continue
 			}
 			s.countDep.src.notifyChanged()

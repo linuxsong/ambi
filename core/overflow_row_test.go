@@ -53,15 +53,18 @@ func assertPanicsLifecycle(t *testing.T, fn func(), wantPhase string) {
 	fn()
 }
 
-type panicOnWindowRemovedHook struct {
-	panicVal any
+type callbackOnWindowRemovedHook struct {
+	fn func(any)
 }
 
-func (h panicOnWindowRemovedHook) OnWindowAdded(any)   {}
-func (h panicOnWindowRemovedHook) OnWindowRemoved(any) { panic(h.panicVal) }
-func (h panicOnWindowRemovedHook) OnResolveWaiters(any) {
+func (h callbackOnWindowRemovedHook) OnWindowAdded(any) {}
+func (h callbackOnWindowRemovedHook) OnWindowRemoved(w any) {
+	if h.fn != nil {
+		h.fn(w)
+	}
 }
-func (h panicOnWindowRemovedHook) OnAppClosing() {}
+func (h callbackOnWindowRemovedHook) OnResolveWaiters(any) {}
+func (h callbackOnWindowRemovedHook) OnAppClosing()        {}
 
 type overflowTestComp struct {
 	onUnmount func()
@@ -681,7 +684,7 @@ func TestOverflowRowCoreOverflowAndHiddenOrthogonality(t *testing.T) {
 	})
 }
 
-func TestOverflowRowCrossLayerMigrationAndIntruderBlame(t *testing.T) {
+func TestOverflowRowCrossLayerMigrationAndDuplicateRecovery(t *testing.T) {
 	t.Parallel()
 
 	// 1. All 4 valid same-frame cross-layer migrations (§0.0 #2 & #6).
@@ -2068,7 +2071,9 @@ func TestOverflowRowCrossWindowWakeAndCloseOrder(t *testing.T) {
 		}), 100, 60)
 		defer wHookSib.Close()
 		wHookSib.win.setOnNeedsFrame(func() { wHookSibWakes++ })
-		detachHook, err := appHook.newBridgeHandle().AttachAgentHook(panicOnWindowRemovedHook{panicVal: "hook-window-removed-boom"})
+		detachHook, err := appHook.newBridgeHandle().AttachAgentHook(callbackOnWindowRemovedHook{
+			fn: func(any) { panic("hook-window-removed-boom") },
+		})
 		if err != nil {
 			t.Fatalf("AttachAgentHook: %v", err)
 		}
@@ -2087,6 +2092,171 @@ func TestOverflowRowCrossWindowWakeAndCloseOrder(t *testing.T) {
 				stHook.Attached(), stHook.PeekHasOverflow(), appHook.pendingOverflowWake, wHookSibWakes)
 		}
 		wHookSib.Settle()
+	})
+
+	// 3. R2 P1-1: Rebinding OverflowState during hc.Close() OnWindowRemoved gap.
+	// - Rebind to a zero-overflow live sibling window -> version unchanged, notifyUnboundOverflowStates
+	//   must still emit countDep/listDep notifications so existing Computed/Func subscribers update to 0/nil.
+	// - Rebind to a nonzero-overflow live sibling window -> commitOverflowStates already incremented
+	//   listDep/countDep version, so notifyUnboundOverflowStates must skip redundant notification.
+	t.Run("close_gap_rebind_to_zero_and_nonzero_overflow_window", func(t *testing.T) {
+		t.Parallel()
+
+		// 3a. Rebind to zero-overflow sibling window during OnWindowRemoved.
+		appZero := NewApp()
+		stZero := NewOverflowState()
+		mountOnZero := NewState(false)
+		wSrcZero := newOverflowHeadless(appZero, OverflowRow(OverflowRowSpec{
+			Items:           makeWidthItems(3, 60),
+			OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
+			State:           stZero,
+		}).Style(NewStyle().Width(100).Height(24).Build()), 160, 60)
+
+		compZeroCount := NewComputed(func(rc ReadContext) int {
+			return stZero.OverflowCount(rc)
+		})
+		compZeroList := NewComputed(func(rc ReadContext) string {
+			return fmt.Sprint(stZero.Collapsed(rc))
+		})
+		wDstZero := newOverflowHeadless(appZero, Column(
+			Func(func(cx *Cx) Element {
+				return Text(fmt.Sprintf("c=%d;l=%s", compZeroCount.Get(cx), compZeroList.Get(cx))).ID("zero-obs")
+			}),
+			Func(func(cx *Cx) Element {
+				if !mountOnZero.Get(cx) {
+					return Div()
+				}
+				return OverflowRow(OverflowRowSpec{
+					Items:           makeWidthItems(3, 60),
+					OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
+					State:           stZero,
+				}).Style(NewStyle().Width(240).Height(24).Build())
+			}),
+		).Style(NewStyle().WidthPercent(100).HeightPercent(100).Build()), 240, 80)
+		defer wDstZero.Close()
+
+		infoBefore, err := wDstZero.Inspect("zero-obs")
+		if err != nil || infoBefore.Text == nil || infoBefore.Text.Content != "c=2;l=[1 2]" {
+			t.Fatalf("before close zero-obs = (%+v, %v), want c=2;l=[1 2]", infoBefore, err)
+		}
+		zeroWakes := 0
+		wDstZero.win.setOnNeedsFrame(func() { zeroWakes++ })
+
+		var listVerBeforeNotify, countVerBeforeNotify uint64
+		reboundZero := false
+		detachZero, err := appZero.newBridgeHandle().AttachAgentHook(callbackOnWindowRemovedHook{
+			fn: func(any) {
+				if reboundZero {
+					return
+				}
+				reboundZero = true
+				mountOnZero.Set(true)
+				wDstZero.Frame()
+				listVerBeforeNotify = stZero.listDep.src.version
+				countVerBeforeNotify = stZero.countDep.src.version
+				zeroWakes = 0
+			},
+		})
+		if err != nil {
+			t.Fatalf("AttachAgentHook zero: %v", err)
+		}
+		defer detachZero()
+
+		wSrcZero.Close()
+		if !reboundZero || !stZero.Attached() || stZero.PeekOverflowCount() != 0 || stZero.PeekCollapsed() != nil {
+			t.Fatalf("zero rebind state mismatch: rebound=%v attached=%v count=%d collapsed=%v",
+				reboundZero, stZero.Attached(), stZero.PeekOverflowCount(), stZero.PeekCollapsed())
+		}
+		if stZero.listDep.src.version != listVerBeforeNotify+1 || stZero.countDep.src.version != countVerBeforeNotify+1 {
+			t.Fatalf("expected notifyUnboundOverflowStates to bump versions once: list %d->%d count %d->%d",
+				listVerBeforeNotify, stZero.listDep.src.version, countVerBeforeNotify, stZero.countDep.src.version)
+		}
+		if zeroWakes == 0 {
+			t.Fatal("expected live zero-overflow sibling window to be woken after close-gap rebind")
+		}
+		wDstZero.Settle()
+		infoAfter, err := wDstZero.Inspect("zero-obs")
+		if err != nil || infoAfter.Text == nil || infoAfter.Text.Content != "c=0;l=[]" {
+			t.Fatalf("after close zero-obs = (%+v, %v), want c=0;l=[]", infoAfter, err)
+		}
+		if got := compZeroCount.Peek(); got != 0 {
+			t.Fatalf("compZeroCount.Peek() = %d, want 0", got)
+		}
+		assertOverflowVerifyOK(t, wDstZero, "close gap rebind to zero-overflow sibling")
+
+		// 3b. Rebind to nonzero-overflow sibling window during OnWindowRemoved.
+		appNonZero := NewApp()
+		stNonZero := NewOverflowState()
+		mountOnNonZero := NewState(false)
+		wSrcNonZero := newOverflowHeadless(appNonZero, OverflowRow(OverflowRowSpec{
+			Items:           makeWidthItems(3, 60),
+			OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
+			State:           stNonZero,
+		}).Style(NewStyle().Width(100).Height(24).Build()), 160, 60)
+
+		compNonZeroCount := NewComputed(func(rc ReadContext) int {
+			return stNonZero.OverflowCount(rc)
+		})
+		compNonZeroList := NewComputed(func(rc ReadContext) string {
+			return fmt.Sprint(stNonZero.Collapsed(rc))
+		})
+		wDstNonZero := newOverflowHeadless(appNonZero, Column(
+			Func(func(cx *Cx) Element {
+				return Text(fmt.Sprintf("c=%d;l=%s", compNonZeroCount.Get(cx), compNonZeroList.Get(cx))).ID("nonzero-obs")
+			}),
+			Func(func(cx *Cx) Element {
+				if !mountOnNonZero.Get(cx) {
+					return Div()
+				}
+				return OverflowRow(OverflowRowSpec{
+					Items:           makeWidthItems(3, 60),
+					OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
+					State:           stNonZero,
+				}).Style(NewStyle().Width(100).Height(24).Build())
+			}),
+		).Style(NewStyle().WidthPercent(100).HeightPercent(100).Build()), 160, 80)
+		defer wDstNonZero.Close()
+
+		nonZeroWakes := 0
+		wDstNonZero.win.setOnNeedsFrame(func() { nonZeroWakes++ })
+		var listVerAfterFrame, countVerAfterFrame uint64
+		reboundNonZero := false
+		detachNonZero, err := appNonZero.newBridgeHandle().AttachAgentHook(callbackOnWindowRemovedHook{
+			fn: func(any) {
+				if reboundNonZero {
+					return
+				}
+				reboundNonZero = true
+				mountOnNonZero.Set(true)
+				wDstNonZero.Frame()
+				listVerAfterFrame = stNonZero.listDep.src.version
+				countVerAfterFrame = stNonZero.countDep.src.version
+				nonZeroWakes = 0
+			},
+		})
+		if err != nil {
+			t.Fatalf("AttachAgentHook nonzero: %v", err)
+		}
+		defer detachNonZero()
+
+		wSrcNonZero.Close()
+		if !reboundNonZero || !stNonZero.Attached() || !slices.Equal(stNonZero.PeekCollapsed(), []int{1, 2}) {
+			t.Fatalf("nonzero rebind state mismatch: rebound=%v attached=%v collapsed=%v",
+				reboundNonZero, stNonZero.Attached(), stNonZero.PeekCollapsed())
+		}
+		if stNonZero.listDep.src.version != listVerAfterFrame || stNonZero.countDep.src.version != countVerAfterFrame {
+			t.Fatalf("version-guarded notifyUnboundOverflowStates emitted redundant notify: list %d->%d count %d->%d",
+				listVerAfterFrame, stNonZero.listDep.src.version, countVerAfterFrame, stNonZero.countDep.src.version)
+		}
+		if nonZeroWakes != 0 {
+			t.Fatalf("expected 0 redundant wakes after nonzero close-gap rebind, got %d", nonZeroWakes)
+		}
+		wDstNonZero.Settle()
+		infoNZ, err := wDstNonZero.Inspect("nonzero-obs")
+		if err != nil || infoNZ.Text == nil || infoNZ.Text.Content != "c=2;l=[1 2]" {
+			t.Fatalf("after close nonzero-obs = (%+v, %v), want c=2;l=[1 2]", infoNZ, err)
+		}
+		assertOverflowVerifyOK(t, wDstNonZero, "close gap rebind to nonzero-overflow sibling")
 	})
 }
 

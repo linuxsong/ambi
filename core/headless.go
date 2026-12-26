@@ -557,7 +557,7 @@ func (hc *headlessCore) Close() {
 	win.input.retireAll(deliverySilent)
 	pipe := win.pipeline
 	finalized := false
-	var unboundNotify []*OverflowState
+	var unboundNotify []unboundOverflowState
 	closeBodyCompleted := false
 	finalizeClose := func(completed bool) {
 		if finalized {

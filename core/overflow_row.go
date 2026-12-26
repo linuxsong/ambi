@@ -512,25 +512,23 @@ type overflowCommitScratch struct {
 	notify       []overflowStateNotify
 }
 
+func resetOverflowSlice[T any](s []T) []T {
+	n := len(s)
+	clear(s)
+	// Pointer-bearing 16 B elements (e.g. overflowStateBinding) round up to
+	// cap=71 at len=33..64 under Go's malloc header size classes; checking len
+	// against overflowScratchRetainCap prevents frame-to-frame thrashing while
+	// still shrinking immediately whenever >64 entries are used.
+	if n > overflowScratchRetainCap || cap(s) > 2*overflowScratchRetainCap {
+		return nil
+	}
+	return s[:0]
+}
+
 func (sc *overflowCommitScratch) reset() {
-	clear(sc.liveBindings)
-	if cap(sc.liveBindings) > overflowScratchRetainCap {
-		sc.liveBindings = nil
-	} else {
-		sc.liveBindings = sc.liveBindings[:0]
-	}
-	clear(sc.detached)
-	if cap(sc.detached) > overflowScratchRetainCap {
-		sc.detached = nil
-	} else {
-		sc.detached = sc.detached[:0]
-	}
-	clear(sc.notify)
-	if cap(sc.notify) > overflowScratchRetainCap {
-		sc.notify = nil
-	} else {
-		sc.notify = sc.notify[:0]
-	}
+	sc.liveBindings = resetOverflowSlice(sc.liveBindings)
+	sc.detached = resetOverflowSlice(sc.detached)
+	sc.notify = resetOverflowSlice(sc.notify)
 	if len(sc.liveSeen) > overflowScratchRetainCap {
 		sc.liveSeen = nil
 	} else {

@@ -111,40 +111,56 @@ func (q *epochWriteQueue) advanceConsumeLocked() {
 	}
 }
 
-func (q *epochWriteQueue) cancel(seq uint64) {
+func (q *epochWriteQueue) isRetired() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.retired
+}
+
+func (q *epochWriteQueue) headReadyLocked() bool {
+	if q.retired {
+		return false
+	}
+	head, ok := q.slots[q.nextConsumeSeq]
+	return ok && head.state == slotReady
+}
+
+func (q *epochWriteQueue) cancel(seq uint64) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	slot, ok := q.slots[seq]
-	if !ok {
-		return
+	if !ok || (slot.state != slotPending && slot.state != slotReady) {
+		return false
 	}
-	if slot.state == slotPending || slot.state == slotReady {
-		q.settleLocked(slot, outcomeSkipped)
-		q.advanceConsumeLocked()
-	}
+	before := q.nextConsumeSeq
+	q.settleLocked(slot, outcomeSkipped)
+	q.advanceConsumeLocked()
+	return q.nextConsumeSeq != before && q.headReadyLocked()
 }
 
 // tryCancelOrInspect atomically cancels a slot that has not been claimed yet.
+// It inspects slot state directly under q.mu (never relying on q.slots presence)
+// so a concurrent settle(true) + prefix advance is never misreported as skipped.
 // Once a slot is slotClaimed, it returns claimed=true so GrabFocus surfaces a
 // transport timeout rather than falsely claiming zero side effects (D3614-5).
-func (q *epochWriteQueue) tryCancelOrInspect(seq uint64) (claimed, settled bool, outcome writeOutcome) {
+func (q *epochWriteQueue) tryCancelOrInspect(slot *writeSlot) (claimed, settled bool, outcome writeOutcome, headReady bool) {
+	if slot == nil {
+		return false, true, outcomeSkipped, false
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	slot, ok := q.slots[seq]
-	if !ok {
-		return false, true, outcomeSkipped
-	}
 	switch slot.state {
 	case slotPending, slotReady:
+		before := q.nextConsumeSeq
 		q.settleLocked(slot, outcomeSkipped)
 		q.advanceConsumeLocked()
-		return false, true, outcomeSkipped
+		return false, true, outcomeSkipped, q.nextConsumeSeq != before && q.headReadyLocked()
 	case slotClaimed:
-		return true, false, outcomeFalse
+		return true, false, outcomeFalse, false
 	case slotSettled:
-		return false, true, slot.outcome
+		return false, true, slot.outcome, false
 	default:
-		return false, true, outcomeSkipped
+		return false, true, outcomeSkipped, false
 	}
 }
 

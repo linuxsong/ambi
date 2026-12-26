@@ -1005,22 +1005,27 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 			t.Fatalf("normalizeATSPIStatus failed invariant: %+v", got)
 		}
 
-		// publish must also normalize RegistryReady without RegistryOwner.
+		// Synchronous white-box test verifies w.publish enforces RegistryReady <=> RegistryOwner != ""
+		// without racing the background watcher loop.
 		w := newATSPIWatcher()
-		ch, cancel, done := startSub(t, w, true)
-		defer func() { cancel(); <-done }()
-		w.readEnvAddr = func() string { return "unix:path=" + filepath.Join(t.TempDir(), "unused.sock") }
+		sub := &atspiSub{ctx: t.Context(), compatRegistryOnly: true, wake: make(chan struct{}, 1)}
 		w.mu.Lock()
-		gen := w.runGen
+		w.state = watcherRunning
+		w.runGen = 1
+		w.subs[1] = sub
 		w.mu.Unlock()
-		w.publish(gen, ATSPIStatus{RegistryReady: true, ListenerCount: 2, HasAnnounceListener: true}, false, true)
-		select {
-		case snap := <-ch:
-			if snap.RegistryReady || snap.RegistryOwner != "" || snap.ListenerCount != 0 || snap.HasAnnounceListener {
-				t.Fatalf("publish did not enforce RegistryReady <=> RegistryOwner != \"\": %+v", snap)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for normalized snapshot")
+		w.publish(1, ATSPIStatus{
+			SessionReady:        true,
+			IsEnabled:           true,
+			BusAddress:          "unix:path=/a",
+			RegistryReady:       true,
+			ListenerCount:       2,
+			HasAnnounceListener: true,
+		}, false, true)
+		snap, ok := w.takeSubSnapshot(sub)
+		if !ok || snap.BusAddress != "unix:path=/a" || !snap.SessionReady || !snap.IsEnabled ||
+			snap.RegistryReady || snap.RegistryOwner != "" || snap.ListenerCount != 0 || snap.HasAnnounceListener {
+			t.Fatalf("publish did not enforce RegistryReady <=> RegistryOwner != \"\": ok=%v snap=%+v", ok, snap)
 		}
 	})
 

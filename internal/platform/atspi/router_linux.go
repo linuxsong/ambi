@@ -114,6 +114,7 @@ type connRouter struct {
 
 	pendingMu sync.Mutex
 	pending   map[*dbus.Message]pendingWrite
+	queues    map[*epochWriteQueue]struct{}
 }
 
 func newConnRouter(
@@ -139,6 +140,7 @@ func newConnRouter(
 		onExternal:  onExternal,
 		done:        make(chan struct{}),
 		pending:     make(map[*dbus.Message]pendingWrite),
+		queues:      make(map[*epochWriteQueue]struct{}),
 	}
 }
 
@@ -164,12 +166,15 @@ func (r *connRouter) setExpectedRegistryOwner(owner string) {
 func (r *connRouter) Terminate() {
 	r.pendingMu.Lock()
 	r.terminated.Store(true)
-	r.closeDone.Do(func() { close(r.done) })
-	for msg, pw := range r.pending {
-		pw.queue.cancel(pw.seq)
-		delete(r.pending, msg)
+	for q := range r.queues {
+		q.retire()
+	}
+	for _, pw := range r.pending {
+		pw.queue.retire()
 	}
 	clear(r.pending)
+	clear(r.queues)
+	r.closeDone.Do(func() { close(r.done) })
 	r.pendingMu.Unlock()
 }
 
@@ -200,6 +205,14 @@ func (r *connRouter) IncomingInterceptor(msg *dbus.Message) {
 	seq, slot, reserved := win.queue.reserve()
 	if reserved {
 		r.pending[msg] = pendingWrite{queue: win.queue, seq: seq, slot: slot}
+		if _, exists := r.queues[win.queue]; !exists {
+			for q := range r.queues {
+				if q.isRetired() {
+					delete(r.queues, q)
+				}
+			}
+			r.queues[win.queue] = struct{}{}
+		}
 	}
 	r.pendingMu.Unlock()
 }
@@ -228,10 +241,33 @@ func (r *connRouter) takePending(msg *dbus.Message) (pendingWrite, bool) {
 	return pw, ok
 }
 
+func (r *connRouter) maybePostDrain(q *epochWriteQueue, headReady bool) {
+	if headReady && !r.terminated.Load() && r.postDrain != nil {
+		r.postDrain(q.winEpoch, q)
+	}
+}
+
+func (r *connRouter) cancelSlot(q *epochWriteQueue, seq uint64) {
+	headReady := q.cancel(seq)
+	r.maybePostDrain(q, headReady)
+}
+
 func (r *connRouter) cancelPending(msg *dbus.Message) {
 	if pw, ok := r.takePending(msg); ok {
-		pw.queue.cancel(pw.seq)
+		r.cancelSlot(pw.queue, pw.seq)
 	}
+}
+
+func (r *connRouter) finishCanceledOrClaimed(pw pendingWrite, errMsg string) ([]any, error) {
+	claimed, settled, outcome, headReady := pw.queue.tryCancelOrInspect(pw.slot)
+	r.maybePostDrain(pw.queue, headReady)
+	if settled {
+		return []any{outcome == outcomeTrue}, nil
+	}
+	if claimed {
+		return nil, makeDBusError(errTimeout, errMsg)
+	}
+	return []any{false}, nil
 }
 
 func (r *connRouter) currentSnapshot() *busSnapshot {
@@ -520,7 +556,7 @@ func (r *connRouter) handleIntrospect(obj routedObject, body []any) ([]any, erro
 	b.WriteString(xmlHeader)
 	switch obj.kind {
 	case pathAccessibleBase:
-		b.WriteString(`<node name="root"/>`)
+		b.WriteString("\n  <node name=\"root\"/>")
 		if snap := r.currentSnapshot(); snap != nil {
 			for _, ep := range snap.sortedEpochs {
 				fmt.Fprintf(&b, "\n  <node name=\"e%d\"/>", ep)
@@ -983,7 +1019,7 @@ func (r *connRouter) handleComponent(obj routedObject, method string, body []any
 		if len(body) != 0 {
 			return nil, makeDBusError(errInvalidArgs, "GetLayer takes no arguments")
 		}
-		return []any{node.layer}, nil
+		return []any{uint32(node.layer)}, nil
 	case "GetMDIZOrder":
 		if len(body) != 0 {
 			return nil, makeDBusError(errInvalidArgs, "GetMDIZOrder takes no arguments")
@@ -1046,7 +1082,7 @@ func handleGetAccessibleAtPoint(win *winSnapshot, node *pubNode, busName string,
 	if err != nil {
 		return nil, err
 	}
-	hit := hitTestNode(win, node.id, x, y, coord)
+	hit := hitTestChildren(win, node, x, y, coord)
 	if hit == 0 {
 		return []any{nullRef}, nil
 	}
@@ -1131,7 +1167,7 @@ func (r *connRouter) handleGrabFocus(obj routedObject, env callEnvelope) ([]any,
 	pw, hasPending := r.takePending(env.msg)
 	if len(env.body) != 0 {
 		if hasPending {
-			pw.queue.cancel(pw.seq)
+			r.cancelSlot(pw.queue, pw.seq)
 		}
 		return nil, makeDBusError(errInvalidArgs, "GrabFocus takes no arguments")
 	}
@@ -1139,16 +1175,16 @@ func (r *connRouter) handleGrabFocus(obj routedObject, env callEnvelope) ([]any,
 		return []any{false}, nil
 	}
 	if r.terminated.Load() {
-		pw.queue.cancel(pw.seq)
+		r.cancelSlot(pw.queue, pw.seq)
 		return []any{false}, nil
 	}
 	_, win, node, err := r.resolveNode(obj)
 	if err != nil {
-		pw.queue.cancel(pw.seq)
+		r.cancelSlot(pw.queue, pw.seq)
 		return nil, err
 	}
-	if win.queue != pw.queue || !node.focusable {
-		pw.queue.cancel(pw.seq)
+	if win.queue != pw.queue || !node.focusable || r.postDrain == nil {
+		r.cancelSlot(pw.queue, pw.seq)
 		return []any{false}, nil
 	}
 	req := writeRequest{
@@ -1162,14 +1198,9 @@ func (r *connRouter) handleGrabFocus(obj routedObject, env callEnvelope) ([]any,
 	if !pw.queue.submit(pw.seq, req) {
 		return []any{false}, nil
 	}
-	// Close the race window if Terminate ran between takePending and postDrain.
+	// Once submitted, a concurrent Terminate may race with UI claiming the slot.
 	if r.terminated.Load() {
-		pw.queue.cancel(pw.seq)
-		return []any{false}, nil
-	}
-	if r.postDrain == nil {
-		pw.queue.cancel(pw.seq)
-		return []any{false}, nil
+		return r.finishCanceledOrClaimed(pw, "GrabFocus interrupted after UI claimed the request")
 	}
 	r.postDrain(win.winEpoch, pw.queue)
 	return r.waitGrabFocusResult(pw)
@@ -1182,22 +1213,8 @@ func (r *connRouter) waitGrabFocusResult(pw pendingWrite) ([]any, error) {
 	case outcome := <-pw.slot.resultCh:
 		return []any{outcome == outcomeTrue}, nil
 	case <-timer.C:
-		claimed, settled, outcome := pw.queue.tryCancelOrInspect(pw.seq)
-		if settled {
-			return []any{outcome == outcomeTrue}, nil
-		}
-		if claimed {
-			return nil, makeDBusError(errTimeout, "GrabFocus timed out after UI claimed the request")
-		}
-		return []any{false}, nil
+		return r.finishCanceledOrClaimed(pw, "GrabFocus timed out after UI claimed the request")
 	case <-r.done:
-		claimed, settled, outcome := pw.queue.tryCancelOrInspect(pw.seq)
-		if settled {
-			return []any{outcome == outcomeTrue}, nil
-		}
-		if claimed {
-			return nil, makeDBusError(errTimeout, "GrabFocus interrupted after UI claimed the request")
-		}
-		return []any{false}, nil
+		return r.finishCanceledOrClaimed(pw, "GrabFocus interrupted after UI claimed the request")
 	}
 }

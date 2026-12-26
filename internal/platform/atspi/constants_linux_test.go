@@ -33,6 +33,7 @@ type systemAtspiDump struct {
 	TextBoundary    map[string]uint32 `json:"TextBoundaryType"`
 	TextGranularity map[string]uint32 `json:"TextGranularity"`
 	CoordType       map[string]uint32 `json:"CoordType"`
+	ComponentLayer  map[string]uint32 `json:"ComponentLayer"`
 	Live            map[string]uint32 `json:"Live"`
 }
 
@@ -58,6 +59,7 @@ print(json.dumps({
     "TextBoundaryType": dump(Atspi.TextBoundaryType),
     "TextGranularity": dump(Atspi.TextGranularity),
     "CoordType": dump(Atspi.CoordType),
+    "ComponentLayer": dump(Atspi.ComponentLayer),
     "Live": dump(Atspi.Live),
 }))
 `
@@ -267,6 +269,21 @@ print(json.dumps({
 		{"SCREEN", uint32(CoordScreen)},
 		{"WINDOW", uint32(CoordWindow)},
 		{"PARENT", uint32(CoordParent)},
+	})
+
+	assertEnum("ComponentLayer", sys.ComponentLayer, []struct {
+		name string
+		val  uint32
+	}{
+		{"INVALID", uint32(LayerInvalid)},
+		{"BACKGROUND", uint32(LayerBackground)},
+		{"CANVAS", uint32(LayerCanvas)},
+		{"WIDGET", uint32(LayerWidget)},
+		{"MDI", uint32(LayerMDI)},
+		{"POPUP", uint32(LayerPopup)},
+		{"OVERLAY", uint32(LayerOverlay)},
+		{"WINDOW", uint32(LayerWindow)},
+		{"LAST_DEFINED", uint32(LayerLastDefined)},
 	})
 
 	assertEnum("Live", sys.Live, []struct {

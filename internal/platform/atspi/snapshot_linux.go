@@ -11,10 +11,31 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
-const (
-	layerWidget uint32 = 3
-	layerWindow uint32 = 5
-)
+func (r rectI32) containsInt64(x, y int64) bool {
+	if r.w <= 0 || r.h <= 0 {
+		return false
+	}
+	rx, ry := int64(r.x), int64(r.y)
+	return x >= rx && y >= ry && x < rx+int64(r.w) && y < ry+int64(r.h)
+}
+
+func (r rectI32) contains(x, y int32) bool {
+	return r.containsInt64(int64(x), int64(y))
+}
+
+func roundCoordInt64(v float64) int64 {
+	if math.IsNaN(v) {
+		return 0
+	}
+	r := math.Round(v)
+	if r >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	if r <= float64(math.MinInt64) {
+		return math.MinInt64
+	}
+	return int64(r)
+}
 
 type rectF struct {
 	x1, y1, x2, y2 float64
@@ -44,15 +65,6 @@ type rectWire struct {
 
 func (r rectI32) wire() rectWire {
 	return rectWire{X: r.x, Y: r.y, W: r.w, H: r.h}
-}
-
-func (r rectI32) contains(x, y int32) bool {
-	if r.w <= 0 || r.h <= 0 {
-		return false
-	}
-	return x >= r.x && y >= r.y &&
-		int64(x) < int64(r.x)+int64(r.w) &&
-		int64(y) < int64(r.y)+int64(r.h)
 }
 
 func clampInt32(v int64) int32 {
@@ -115,7 +127,9 @@ type pubNode struct {
 	screenRect    rectI32
 	windowRect    rectI32
 	parentRect    rectI32
-	layer         uint32
+	parentOriginX int64
+	parentOriginY int64
+	layer         ComponentLayer
 	mdiZOrder     int16
 	alpha         float64
 	focusable     bool
@@ -333,9 +347,14 @@ func (bc *buildContext) buildNode(n *platform.AXNode, parentID uint64, indexInPa
 	isRoot := parentID == 0
 	screen, window, parent, childGeo := bc.computeCoords(n, isRoot, gf)
 	role := skeletonRole(n)
-	layer := layerWidget
+	layer := LayerWidget
 	if isRoot {
-		layer = layerWindow
+		layer = LayerWindow
+	}
+	var parentOriginX, parentOriginY int64
+	if !isRoot {
+		parentOriginX = roundCoordInt64(gf.parentRawX1)
+		parentOriginY = roundCoordInt64(gf.parentRawY1)
 	}
 	pn := &pubNode{
 		id:            entry.id,
@@ -352,6 +371,8 @@ func (bc *buildContext) buildNode(n *platform.AXNode, parentID uint64, indexInPa
 		screenRect:    screen,
 		windowRect:    window,
 		parentRect:    parent,
+		parentOriginX: parentOriginX,
+		parentOriginY: parentOriginY,
 		layer:         layer,
 		alpha:         1.0,
 		focusable:     isFocusableNode(n),
@@ -477,18 +498,38 @@ func isFocusableNode(n *platform.AXNode) bool {
 	return slices.Contains(n.Actions, "focus")
 }
 
-func hitTestNode(win *winSnapshot, nodeID uint64, x, y int32, coord uint32) uint64 {
-	node := win.nodes[nodeID]
-	if node == nil {
+// hitTestChildren implements AT-SPI2 Component.GetAccessibleAtPoint: it searches
+// only descendants in reverse draw order and never returns the caller node.
+func hitTestChildren(win *winSnapshot, node *pubNode, x, y int32, coord uint32) uint64 {
+	if win == nil || node == nil || len(node.children) == 0 {
 		return 0
 	}
-	for _, cid := range slices.Backward(node.children) {
-		if hit := hitTestNode(win, cid, x, y, coord); hit != 0 {
-			return hit
+	sharedCoord := CoordType(coord)
+	px, py := int64(x), int64(y)
+	if sharedCoord == CoordParent {
+		if node.parentID == 0 {
+			sharedCoord = CoordScreen
+		} else {
+			sharedCoord = CoordWindow
+			px += node.parentOriginX
+			py += node.parentOriginY
 		}
 	}
-	if node.rectForCoord(coord).contains(x, y) {
-		return node.id
+	return hitTestDescendants(win, node.children, px, py, sharedCoord)
+}
+
+func hitTestDescendants(win *winSnapshot, children []uint64, px, py int64, coord CoordType) uint64 {
+	for _, cid := range slices.Backward(children) {
+		child := win.nodes[cid]
+		if child == nil {
+			continue
+		}
+		if hit := hitTestDescendants(win, child.children, px, py, coord); hit != 0 {
+			return hit
+		}
+		if child.rectForCoord(uint32(coord)).containsInt64(px, py) {
+			return child.id
+		}
 	}
 	return 0
 }

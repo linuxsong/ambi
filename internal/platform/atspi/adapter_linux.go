@@ -79,6 +79,7 @@ func (a *WindowAdapter) syncFromManager() {
 			a.winEpoch = 0
 			a.policyGen = targetPolicyGen
 			a.pubEpoch++
+			a.root = nil
 			a.byKey = nil
 			a.dirty = false
 			a.notifyChanged()
@@ -133,8 +134,8 @@ func (a *WindowAdapter) SetFocused(focused bool) {
 		return
 	}
 	a.focused = focused
-	if a.active && a.root != nil {
-		a.dirty = true
+	if a.active && a.root != nil && !a.dirty {
+		a.publishCurrentTree()
 	}
 }
 

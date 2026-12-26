@@ -610,4 +610,91 @@ func TestGuardedUnixRWC(t *testing.T) {
 			t.Fatalf("onWriteFail count = %d, want 1", failCalls.Load())
 		}
 	})
+
+	t.Run("attach_write_fail_rejects_failed_or_closed", func(t *testing.T) {
+		client, _ := newPair(t)
+		rwc := newGuardedUnixRWC(client, 50*time.Millisecond, nil)
+		_ = client.Close()
+		if _, err := rwc.Write([]byte("fail")); err == nil {
+			t.Fatal("expected Write error")
+		}
+		called := false
+		if rwc.attachWriteFail(func() { called = true }) {
+			t.Fatal("attachWriteFail unexpectedly succeeded after failure")
+		}
+		if called {
+			t.Fatal("attachWriteFail must not invoke callback on rejected attach")
+		}
+	})
+}
+
+func TestDialManagedUnixWriteFailIsolationAcrossCandidates(t *testing.T) {
+	badSock := filepath.Join(t.TempDir(), "bad.sock")
+	goodSock := filepath.Join(t.TempDir(), "good.sock")
+	lnBad, err := net.ListenUnix("unix", &net.UnixAddr{Name: badSock, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnBad.Close()
+	go func() {
+		c, err := lnBad.AcceptUnix()
+		if err != nil {
+			return
+		}
+		// Immediately close during Auth so the first candidate fails on write/read.
+		_ = c.Close()
+	}()
+	served, _, stopGood := startStallingDBusServer(t, goodSock)
+	defer stopGood()
+
+	var failCalls atomic.Int32
+	origConnect := connectUnixHook
+	defer func() { connectUnixHook = origConnect }()
+	attempt := 0
+	connectUnixHook = func(rwc *guardedUnixRWC, opts ...dbus.ConnOption) (*dbus.Conn, error) {
+		attempt++
+		if attempt == 1 {
+			// Force a write failure on candidate 1 before Auth returns.
+			_ = rwc.uconn.Close()
+			_, _ = rwc.Write([]byte("auth-fail"))
+			return nil, errors.New("candidate 1 write failed")
+		}
+		return origConnect(rwc, opts...)
+	}
+
+	rawAddr := "unix:path=" + badSock + ";unix:path=" + goodSock
+	mc, err := DialManagedUnix(context.Background(), rawAddr, DialOptions{
+		WriteTimeout: 200 * time.Millisecond,
+		OnWriteFail:  func() { failCalls.Add(1) },
+	})
+	if err != nil {
+		t.Fatalf("DialManagedUnix fallback failed: %v", err)
+	}
+	defer mc.Close()
+	<-served
+	if failCalls.Load() != 0 {
+		t.Fatalf("failing candidate 1 poisoned OnWriteFail: calls=%d, want 0", failCalls.Load())
+	}
+
+	// Verify candidate 2 attaches cleanly after handshake succeeds.
+	connectUnixHook = func(rwc *guardedUnixRWC, opts ...dbus.ConnOption) (*dbus.Conn, error) {
+		conn, err := origConnect(rwc, opts...)
+		if err != nil {
+			return nil, err
+		}
+		// Simulate a post-Hello write error before DialManagedUnix attaches OnWriteFail.
+		rwc.deadlineMu.Lock()
+		rwc.failed = true
+		rwc.deadlineMu.Unlock()
+		return conn, nil
+	}
+	if mc2, err := DialManagedUnix(context.Background(), "unix:path="+goodSock, DialOptions{
+		WriteTimeout: 200 * time.Millisecond,
+		OnWriteFail:  func() { failCalls.Add(1) },
+	}); err == nil || mc2 != nil {
+		t.Fatalf("expected DialManagedUnix error when rwc failed during handshake, got (%v, %v)", mc2, err)
+	}
+	if failCalls.Load() != 0 {
+		t.Fatalf("post-handshake failed rwc invoked OnWriteFail: calls=%d, want 0", failCalls.Load())
+	}
 }

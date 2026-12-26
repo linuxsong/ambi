@@ -549,8 +549,287 @@ func dbusErrName(err error) string {
 	if err == nil {
 		return ""
 	}
+	if de, ok := errors.AsType[*dbus.Error](err); ok {
+		return de.Name
+	}
 	if de, ok := errors.AsType[dbus.Error](err); ok {
 		return de.Name
 	}
 	return err.Error()
+}
+
+func TestGetLayerAndAccessibleAtPointSemantics(t *testing.T) {
+	var nextID, nextInc atomic.Uint64
+	// Tree:
+	//   win (0,0,300,200) [X11 inner origin=(100,200), scale=1]
+	//     panel (non-scroller, 10,10,50,50)
+	//       backBtn (15,15,40,40)
+	//       frontBtn (25,25,20,20)    -- overlaps backBtn; later sibling wins
+	//       outsideBtn (100,10,30,30) -- intentionally outside non-scroller panel
+	//     scroller (Scroller=true, 200,10,40,40)
+	//       clippedBtn (210,15,60,20) -- clipped to [200,240) x [15,35)
+	backBtn := &platform.AXNode{ID: "back", Role: "button", X: 15, Y: 15, W: 40, H: 40, Checked: -1}
+	frontBtn := &platform.AXNode{ID: "front", Role: "button", X: 25, Y: 25, W: 20, H: 20, Checked: -1}
+	outsideBtn := &platform.AXNode{ID: "out", Role: "button", X: 100, Y: 10, W: 30, H: 30, Checked: -1}
+	panel := &platform.AXNode{
+		ID: "panel", Role: "group", Label: "P", X: 10, Y: 10, W: 50, H: 50, Checked: -1,
+		Children: []*platform.AXNode{backBtn, frontBtn, outsideBtn},
+	}
+	clippedBtn := &platform.AXNode{ID: "clipped", Role: "button", X: 210, Y: 15, W: 60, H: 20, Checked: -1}
+	scroller := &platform.AXNode{
+		ID: "sc", Role: "scrollarea", X: 200, Y: 10, W: 40, H: 40, Scroller: true, Checked: -1,
+		Children: []*platform.AXNode{clippedBtn},
+	}
+	win := &platform.AXNode{
+		ID: "win", Role: "window", Label: "W", X: 0, Y: 0, W: 300, H: 200, Checked: -1,
+		Children: []*platform.AXNode{panel, scroller},
+	}
+	ws, _ := buildWindowSnapshot(1, 3, 1, 1, win, true, 1, true, image.Rect(100, 200, 400, 400), nil, &nextID, &nextInc)
+	find := func(raw string) *pubNode {
+		for _, n := range ws.nodes {
+			if n.accessibleID == raw {
+				return n
+			}
+		}
+		t.Fatalf("missing node %q", raw)
+		return nil
+	}
+	winN := find("win")
+	panelN := find("panel")
+	backN := find("back")
+	frontN := find("front")
+	outN := find("out")
+	clippedN := find("clipped")
+
+	// P1-5: top-level FRAME layer is 7 (LayerWindow); descendants are 3 (LayerWidget).
+	if winN.layer != LayerWindow {
+		t.Fatalf("window layer = %d, want %d (LayerWindow)", winN.layer, LayerWindow)
+	}
+	if panelN.layer != LayerWidget || frontN.layer != LayerWidget {
+		t.Fatalf("child layers = (%d, %d), want %d (LayerWidget)", panelN.layer, frontN.layer, LayerWidget)
+	}
+
+	// P1-6: deepest descendant in reverse draw order; never returns caller itself.
+	if got := hitTestChildren(ws, winN, 30, 30, uint32(CoordWindow)); got != frontN.id {
+		t.Fatalf("overlap hit = %d, want front (%d)", got, frontN.id)
+	}
+	if got := hitTestChildren(ws, winN, 16, 16, uint32(CoordWindow)); got != backN.id {
+		t.Fatalf("back-only hit = %d, want back (%d)", got, backN.id)
+	}
+	// Non-scroller panel must NOT prune descendants outside its own box.
+	if got := hitTestChildren(ws, panelN, 110, 20, uint32(CoordWindow)); got != outN.id {
+		t.Fatalf("outside non-scroller hit = %d, want out (%d)", got, outN.id)
+	}
+	// Scroller clips descendant to [200,240).
+	if got := hitTestChildren(ws, winN, 235, 20, uint32(CoordWindow)); got != clippedN.id {
+		t.Fatalf("inside scroller clip hit = %d, want clipped (%d)", got, clippedN.id)
+	}
+	if got := hitTestChildren(ws, winN, 250, 20, uint32(CoordWindow)); got != 0 {
+		t.Fatalf("outside scroller clip hit = %d, want 0 (nullRef)", got)
+	}
+	// Empty area on container and calls on leaf nodes return 0 (nullRef).
+	if got := hitTestChildren(ws, winN, 180, 180, uint32(CoordWindow)); got != 0 {
+		t.Fatalf("window empty space hit = %d, want 0", got)
+	}
+	if got := hitTestChildren(ws, frontN, 30, 30, uint32(CoordWindow)); got != 0 {
+		t.Fatalf("leaf hit = %d, want 0", got)
+	}
+	// X11 CoordScreen origin (100,200).
+	if got := hitTestChildren(ws, winN, 130, 230, uint32(CoordScreen)); got != frontN.id {
+		t.Fatalf("CoordScreen hit = %d, want front (%d)", got, frontN.id)
+	}
+	// CoordParent on top-level FRAME uses CoordScreen.
+	if got := hitTestChildren(ws, winN, 130, 230, uint32(CoordParent)); got != frontN.id {
+		t.Fatalf("root CoordParent hit = %d, want front (%d)", got, frontN.id)
+	}
+	// CoordParent on nested panel uses panel's unclipped parent origin (0,0 here);
+	// verify nested child under offset panel shifts accurately via int64.
+	subBtn := &platform.AXNode{ID: "sub", Role: "button", X: 60, Y: 70, W: 20, H: 20, Checked: -1}
+	subPanel := &platform.AXNode{ID: "subp", Role: "group", Label: "SP", X: 50, Y: 60, W: 100, H: 100, Checked: -1, Children: []*platform.AXNode{subBtn}}
+	offsetWin := &platform.AXNode{
+		ID: "ow", Role: "window", Label: "OW", X: 0, Y: 0, W: 300, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "outer", Role: "group", Label: "O", X: 40, Y: 20, W: 200, H: 200, Checked: -1, Children: []*platform.AXNode{subPanel}},
+		},
+	}
+	wsOff, _ := buildWindowSnapshot(1, 4, 1, 1, offsetWin, true, 1, true, image.Rect(10, 10, 310, 310), nil, &nextID, &nextInc)
+	var subPanelN, subBtnN *pubNode
+	for _, n := range wsOff.nodes {
+		switch n.accessibleID {
+		case "subp":
+			subPanelN = n
+		case "sub":
+			subBtnN = n
+		}
+	}
+	// subPanel's parent ("outer") starts at (40,20), so CoordParent (25,55) -> window (65,75) hits subBtn [60,80)x[70,90).
+	if got := hitTestChildren(wsOff, subPanelN, 25, 55, uint32(CoordParent)); got != subBtnN.id {
+		t.Fatalf("nested CoordParent hit = %d, want subBtn (%d)", got, subBtnN.id)
+	}
+	// math.MaxInt32 + positive parentOrigin must NOT wrap/clamp into a false hit.
+	if got := hitTestChildren(wsOff, subPanelN, math.MaxInt32, math.MaxInt32, uint32(CoordParent)); got != 0 {
+		t.Fatalf("MaxInt32 CoordParent overflowed into hit %d", got)
+	}
+}
+
+func TestIntrospectAccessibleBaseIndentation(t *testing.T) {
+	var snapPtr atomic.Pointer[busSnapshot]
+	snapPtr.Store(&busSnapshot{connGen: 1, sortedEpochs: []uint64{2, 5}})
+	r := newConnRouter(1, &snapPtr, nil, 0, func() {})
+	out, err := r.handleIntrospect(routedObject{router: r, path: accessibleBase, kind: pathAccessibleBase}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xmlDoc := out[0].(string)
+	if !strings.Contains(xmlDoc, "\n  <node name=\"root\"/>\n  <node name=\"e2\"/>\n  <node name=\"e5\"/>") {
+		t.Fatalf("accessibleBase Introspect indentation wrong:\n%s", xmlDoc)
+	}
+}
+
+func TestQueueSettleRaceCancelWakeAndLazyPrune(t *testing.T) {
+	// P1-2: settle(true) + advanceConsumeLocked removes slot from q.slots, yet
+	// tryCancelOrInspect(slot) must still report outcomeTrue (never outcomeSkipped).
+	q := newEpochWriteQueue(1, 1)
+	seq, slot, ok := q.reserve()
+	if !ok || !q.submit(seq, writeRequest{winEpoch: 1, nodeID: 1}) {
+		t.Fatal("reserve/submit failed")
+	}
+	if q.drainReady() != slot {
+		t.Fatal("expected slot to be claimed")
+	}
+	q.settle(seq, true)
+	if _, exists := q.slots[seq]; exists {
+		t.Fatal("expected settled head slot to be removed from q.slots")
+	}
+	claimed, settled, outcome, headReady := q.tryCancelOrInspect(slot)
+	if claimed || !settled || outcome != outcomeTrue || headReady {
+		t.Fatalf("tryCancelOrInspect after settle(true) = (claimed=%v settled=%v outcome=%v headReady=%v)",
+			claimed, settled, outcome, headReady)
+	}
+
+	// P1-3: cancelling non-head seq=2 does NOT wake UI; cancelling head seq=1 advances
+	// prefix and returns headReady=true for ready seq=2 -> maybePostDrain fires once.
+	var snapPtr atomic.Pointer[busSnapshot]
+	var posts atomic.Int32
+	r := newConnRouter(1, &snapPtr, func(uint64, *epochWriteQueue) { posts.Add(1) }, 50*time.Millisecond, func() {})
+	q2 := newEpochWriteQueue(1, 2)
+	s1, _, _ := q2.reserve()
+	s2, _, _ := q2.reserve()
+	s3, _, _ := q2.reserve()
+	if !q2.submit(s2, writeRequest{winEpoch: 2, nodeID: 2}) {
+		t.Fatal("submit s2 failed")
+	}
+	// Cancel non-head s3: must not post.
+	r.cancelSlot(q2, s3)
+	if posts.Load() != 0 {
+		t.Fatalf("non-head cancel triggered postDrain: %d", posts.Load())
+	}
+	// Cancel head s1: advances to ready s2 and triggers postDrain once.
+	r.cancelSlot(q2, s1)
+	if posts.Load() != 1 {
+		t.Fatalf("head cancel did not trigger postDrain once: %d", posts.Load())
+	}
+
+	// P1-1: submit() followed by UI claim + Terminate() honors D3614-5 (errTimeout);
+	// submit() followed by unclaimed Terminate() returns false (zero side effects).
+	var nextID, nextInc atomic.Uint64
+	btn := &platform.AXNode{ID: "btn", Role: "button", Checked: -1, Actions: []string{"focus"}}
+	win := &platform.AXNode{ID: "win", Role: "window", Checked: -1, Children: []*platform.AXNode{btn}}
+	ws, _ := buildWindowSnapshot(1, 7, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
+	q3 := newEpochWriteQueue(1, 7)
+	ws.queue = q3
+	var btnID uint64
+	for _, n := range ws.nodes {
+		if n.accessibleID == "btn" {
+			btnID = n.id
+		}
+	}
+	snapPtr.Store(&busSnapshot{connGen: 1, windows: map[uint64]*winSnapshot{7: ws}, rootEpochs: []uint64{7}, sortedEpochs: []uint64{7}})
+
+	rClaim := newConnRouter(1, &snapPtr, func(uint64, *epochWriteQueue) {}, 50*time.Millisecond, func() {})
+	msgC := &dbus.Message{
+		Type: dbus.TypeMethodCall,
+		Headers: map[dbus.HeaderField]dbus.Variant{
+			dbus.FieldPath:      dbus.MakeVariant(formatNodePath(7, btnID)),
+			dbus.FieldInterface: dbus.MakeVariant(componentIface),
+			dbus.FieldMember:    dbus.MakeVariant("GrabFocus"),
+		},
+	}
+	rClaim.IncomingInterceptor(msgC)
+	pwC, ok := rClaim.takePending(msgC)
+	if !ok || !pwC.queue.submit(pwC.seq, writeRequest{winEpoch: 7, nodeID: btnID}) {
+		t.Fatal("failed to submit claimed test slot")
+	}
+	if pwC.queue.drainReady() != pwC.slot {
+		t.Fatal("expected UI claim")
+	}
+	// Terminate skips slotClaimed and marks queue retired; finishCanceledOrClaimed returns errTimeout.
+	rClaim.Terminate()
+	if _, err := rClaim.finishCanceledOrClaimed(pwC, "claimed after terminate"); dbusErrName(err) != errTimeout {
+		t.Fatalf("claimed + Terminate err = %v, want %s", err, errTimeout)
+	}
+	// Unclaimed submitted slot under Terminate resolves to false.
+	q4 := newEpochWriteQueue(1, 8)
+	ws4, _ := buildWindowSnapshot(1, 8, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
+	ws4.queue = q4
+	var btnID4 uint64
+	for _, n := range ws4.nodes {
+		if n.accessibleID == "btn" {
+			btnID4 = n.id
+		}
+	}
+	snapPtr.Store(&busSnapshot{connGen: 1, windows: map[uint64]*winSnapshot{8: ws4}, rootEpochs: []uint64{8}, sortedEpochs: []uint64{8}})
+	rUnclaim := newConnRouter(1, &snapPtr, func(uint64, *epochWriteQueue) {}, 50*time.Millisecond, func() {})
+	msgU := &dbus.Message{
+		Type: dbus.TypeMethodCall,
+		Headers: map[dbus.HeaderField]dbus.Variant{
+			dbus.FieldPath:      dbus.MakeVariant(formatNodePath(8, btnID4)),
+			dbus.FieldInterface: dbus.MakeVariant(componentIface),
+			dbus.FieldMember:    dbus.MakeVariant("GrabFocus"),
+		},
+	}
+	rUnclaim.IncomingInterceptor(msgU)
+	pwU, ok := rUnclaim.takePending(msgU)
+	if !ok || !pwU.queue.submit(pwU.seq, writeRequest{winEpoch: 8, nodeID: btnID4}) {
+		t.Fatal("failed to submit unclaimed test slot")
+	}
+	rUnclaim.Terminate()
+	if res, err := rUnclaim.finishCanceledOrClaimed(pwU, "unclaimed after terminate"); err != nil || !reflect.DeepEqual(res, []any{false}) {
+		t.Fatalf("unclaimed + Terminate = (%v, %v), want ([false], nil)", res, err)
+	}
+
+	// P1-1: lazy pruning of retired queues on r.queues when new windows open.
+	q5 := newEpochWriteQueue(1, 9)
+	ws5, _ := buildWindowSnapshot(1, 9, 1, 1, win, true, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
+	ws5.queue = q5
+	var btnID5 uint64
+	for _, n := range ws5.nodes {
+		if n.accessibleID == "btn" {
+			btnID5 = n.id
+		}
+	}
+	snapPtr.Store(&busSnapshot{connGen: 1, windows: map[uint64]*winSnapshot{9: ws5}, rootEpochs: []uint64{9}, sortedEpochs: []uint64{9}})
+	rPrune := newConnRouter(1, &snapPtr, func(uint64, *epochWriteQueue) {}, 50*time.Millisecond, func() {})
+	retiredQ := newEpochWriteQueue(1, 99)
+	retiredQ.retire()
+	rPrune.pendingMu.Lock()
+	rPrune.queues[retiredQ] = struct{}{}
+	rPrune.pendingMu.Unlock()
+	msgP := &dbus.Message{
+		Type: dbus.TypeMethodCall,
+		Headers: map[dbus.HeaderField]dbus.Variant{
+			dbus.FieldPath:      dbus.MakeVariant(formatNodePath(9, btnID5)),
+			dbus.FieldInterface: dbus.MakeVariant(componentIface),
+			dbus.FieldMember:    dbus.MakeVariant("GrabFocus"),
+		},
+	}
+	rPrune.IncomingInterceptor(msgP)
+	rPrune.pendingMu.Lock()
+	_, retiredStillPresent := rPrune.queues[retiredQ]
+	_, activePresent := rPrune.queues[q5]
+	rPrune.pendingMu.Unlock()
+	if retiredStillPresent || !activePresent {
+		t.Fatalf("lazy queue prune failed: retiredPresent=%v activePresent=%v", retiredStillPresent, activePresent)
+	}
+	rPrune.Terminate()
 }

@@ -11,10 +11,10 @@ import (
 )
 
 const (
-	appRootPath     = dbus.ObjectPath("/org/a11y/atspi/accessible/root")
-	accessibleBase  = dbus.ObjectPath("/org/a11y/atspi/accessible")
-	nullPath        = dbus.ObjectPath("/org/a11y/atspi/null")
-	nodePathPrefix  = "/org/a11y/atspi/accessible/e"
+	appRootPath    = dbus.ObjectPath("/org/a11y/atspi/accessible/root")
+	accessibleBase = dbus.ObjectPath("/org/a11y/atspi/accessible")
+	nullPath       = dbus.ObjectPath("/org/a11y/atspi/null")
+	nodePathPrefix = "/org/a11y/atspi/accessible/e"
 
 	socketIface      = "org.a11y.atspi.Socket"
 	accessibleIface  = "org.a11y.atspi.Accessible"

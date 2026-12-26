@@ -228,8 +228,14 @@ assert app is not None, f"ambi app not found on desktop (children={desk.get_chil
 assert app.get_child_count() == 2, f"child_count={app.get_child_count()}"
 w1 = app.get_child_at_index(0)
 assert w1.get_name() == "WinA", w1.get_name()
+w1_comp = w1.get_component_iface()
+assert w1_comp.get_layer() == Atspi.ComponentLayer.WINDOW, w1_comp.get_layer()
 btn = w1.get_child_at_index(0)
 comp = btn.get_component_iface()
+assert comp.get_layer() == Atspi.ComponentLayer.WIDGET, comp.get_layer()
+assert comp.get_accessible_at_point(25, 45, Atspi.CoordType.WINDOW) is None
+hit = w1_comp.get_accessible_at_point(25, 45, Atspi.CoordType.WINDOW)
+assert hit is not None and hit.get_name() == "OK", hit
 pos = comp.get_position(Atspi.CoordType.SCREEN)
 sz = comp.get_size()
 ext = comp.get_extents(Atspi.CoordType.WINDOW)

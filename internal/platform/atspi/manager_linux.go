@@ -614,6 +614,9 @@ func (m *busManager) openSession(ctx context.Context, busAddr string) bool {
 	connGen := m.nextConnGen.Add(1)
 	writeFailCh := make(chan struct{}, 1)
 	router := newConnRouter(connGen, &m.snapshot, m.postDrainForEpoch, m.callTimeout, m.onExternal)
+	m.pubMu.Lock()
+	m.storeSnapshotLocked(connGen, nil)
+	m.pubMu.Unlock()
 	mc, err := m.dialFn(ctx, busAddr, DialOptions{
 		Handler:             router,
 		IncomingInterceptor: router.IncomingInterceptor,
@@ -629,9 +632,6 @@ func (m *busManager) openSession(ctx context.Context, busAddr string) bool {
 	if names := mc.Conn().Names(); len(names) > 0 {
 		router.setBusName(names[0])
 	}
-	m.pubMu.Lock()
-	m.storeSnapshotLocked(connGen, nil)
-	m.pubMu.Unlock()
 	m.session = &connSession{
 		connGen:     connGen,
 		busAddr:     busAddr,

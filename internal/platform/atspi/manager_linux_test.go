@@ -227,9 +227,10 @@ func TestManagerLifecycleMultiWindowAndRecovery(t *testing.T) {
 		return !active
 	})
 	drainPosted()
-	if w2.Publishes() || regSrv.embedCount() != 1 {
-		t.Fatalf("Active->Pending publishes=%v embeds=%d", w2.Publishes(), regSrv.embedCount())
+	if w2.Publishes() || regSrv.embedCount() != 1 || w2.root != nil {
+		t.Fatalf("Active->Pending publishes=%v embeds=%d root=%v", w2.Publishes(), regSrv.embedCount(), w2.root)
 	}
+	// Deactivation must have cleared w2.root so reactivation never republishes a stale tree.
 	statusBus.push(linuxdesktop.ATSPIStatus{
 		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner1, ListenerCount: 1,
 	})
@@ -239,6 +240,14 @@ func TestManagerLifecycleMultiWindowAndRecovery(t *testing.T) {
 	})
 	drainPosted()
 	w2.Update()
+	if err := clientConn.Object(appRef.Name, appRootPath).Call(accessibleIface+".GetChildren", 0).Store(&kids); err != nil || len(kids) != 0 {
+		t.Fatalf("reactivation without SetRoot published stale tree: (%v, %v)", kids, err)
+	}
+	w2.SetRoot(&platform.AXNode{ID: "w2", Role: "window", Label: "Win2-Re", W: 100, H: 100, Checked: -1})
+	w2.Update()
+	if err := clientConn.Object(appRef.Name, appRootPath).Call(accessibleIface+".GetChildren", 0).Store(&kids); err != nil || len(kids) != 1 {
+		t.Fatalf("reactivation after SetRoot GetChildren = (%v, %v), want 1", kids, err)
+	}
 	if regSrv.embedCount() != 1 {
 		t.Fatalf("Pending<->Active re-embedded: count=%d", regSrv.embedCount())
 	}
@@ -260,7 +269,17 @@ func TestManagerLifecycleMultiWindowAndRecovery(t *testing.T) {
 		return active && ep > oldW2Epoch
 	})
 	drainPosted()
+	// Coalesced registry switch may either enter the deactivation branch (clearing
+	// w2.root) or the same-state epoch-swap branch (preserving w2.root). Re-stage
+	// explicitly and verify publication onto the new registry owner and epoch.
+	w2.SetRoot(&platform.AXNode{ID: "w2", Role: "window", Label: "Win2-Recovered", W: 100, H: 100, Checked: -1})
 	w2.Update()
+	regSrv2.mu.Lock()
+	appRef2 := regSrv2.embeds[0]
+	regSrv2.mu.Unlock()
+	if err := clientConn.Object(appRef2.Name, appRootPath).Call(accessibleIface+".GetChildren", 0).Store(&kids); err != nil || len(kids) != 1 {
+		t.Fatalf("registry recovery GetChildren = (%v, %v), want 1", kids, err)
+	}
 	if w2.winEpoch <= oldW2Epoch || !w2.Publishes() {
 		t.Fatalf("registry recovery epoch=%d (old=%d) publishes=%v", w2.winEpoch, oldW2Epoch, w2.Publishes())
 	}
@@ -348,9 +367,22 @@ func TestWindowAdapterSameStateEpochSwapAndCloseUnsynced(t *testing.T) {
 	if snap == nil || snap.windows[101] == nil || snap.windows[101].rootID == 0 {
 		t.Fatalf("Update after epoch swap did not publish epoch 101: %+v", snap)
 	}
-	// Focus toggle and SetRoot(nil) exercise SetFocused and clearWindowTree.
+	// Focus toggle on a static window refreshes StateActive immediately without Update(),
+	// and SetRoot(nil)+Update clears the window tree.
 	a.SetFocused(true)
-	a.Update()
+	snapFocused := mgr.snapshot.Load()
+	if snapFocused == nil || snapFocused.windows[101] == nil {
+		t.Fatalf("SetFocused snapshot missing epoch 101: %+v", snapFocused)
+	}
+	rootNode := snapFocused.windows[101].nodes[snapFocused.windows[101].rootID]
+	if rootNode == nil || (rootNode.states[0]&(1<<uint32(StateActive))) == 0 {
+		t.Fatalf("SetFocused(true) did not immediately publish StateActive: %+v", rootNode)
+	}
+	a.SetFocused(false)
+	rootNode = mgr.snapshot.Load().windows[101].nodes[mgr.snapshot.Load().windows[101].rootID]
+	if rootNode == nil || (rootNode.states[0]&(1<<uint32(StateActive))) != 0 {
+		t.Fatalf("SetFocused(false) did not immediately clear StateActive: %+v", rootNode)
+	}
 	a.SetRoot(nil)
 	a.Update()
 	snapCleared := mgr.snapshot.Load()

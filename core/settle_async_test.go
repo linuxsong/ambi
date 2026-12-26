@@ -151,4 +151,40 @@ func TestSettleAsyncTimerReuseTimeoutAndBoundaryRecheck(t *testing.T) {
 			t.Fatalf("unexpected false-positive timeout error: %v", err)
 		}
 	}
+
+	// 4. Pre-enqueued wall timer callback hitting timer limit propagates hitLimit to Settle.
+	dirty := NewState(0)
+	futureFired := false
+	var hcWall *headlessCore
+	hcWall = newAsyncTestHeadless(t, Func(func(cx *Cx) Element {
+		v := dirty.Get(cx)
+		if v > 0 && !IsVerifyReadOnly(cx) {
+			hcWall.win.timers.stopWallDriver()
+			time.Sleep(12 * time.Millisecond)
+		}
+		return Div()
+	}), nil)
+	first := true
+	var storm func(*Cx)
+	storm = func(cx *Cx) {
+		if first {
+			first = false
+			dirty.Set(1)
+			cx.After(4*time.Millisecond, func(*Cx) { futureFired = true })
+		}
+		cx.After(0, storm)
+	}
+	hcWall.win.pipeline.tree.baseCx().After(0, storm)
+	// Force the 0ms wall timer goroutine to enqueue runWallTimerCallback BEFORE Settle runs.
+	waitUntil(t, 2*time.Second, func() bool {
+		return hcWall.app.hasPendingExternalPostOrDraining()
+	}, "wall timer callback pre-enqueued")
+	hcWall.Settle()
+	if futureFired {
+		t.Fatal("pre-enqueued wall timer hitLimit must suppress future timer during Settle")
+	}
+	hcWall.Frame()
+	if !futureFired {
+		t.Fatal("preserved future timer must fire on follow-up Frame")
+	}
 }

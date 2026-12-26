@@ -1170,6 +1170,7 @@ func (hc *headlessCore) drainReadyAppWorkBounded() (alive, exhausted bool) {
 func (hc *headlessCore) settleAtCurrentNowWithBudget(remaining, framesLeft *int) (hitLimit, aborted bool) {
 	win := hc.win
 	pipe := win.pipeline
+	win.timers.lastWallHitLimitAt = time.Time{}
 	for {
 		alive, exhausted := hc.drainReadyAppWorkBounded()
 		if !alive || hc.isClosed() {
@@ -1177,6 +1178,10 @@ func (hc *headlessCore) settleAtCurrentNowWithBudget(remaining, framesLeft *int)
 		}
 		if exhausted {
 			return false, true
+		}
+		if limitNow := win.timers.lastWallHitLimitAt; !limitNow.IsZero() {
+			win.timers.lastWallHitLimitAt = time.Time{}
+			return true, hc.settleAfterTimerLimit(limitNow)
 		}
 		if !hc.hasPendingSettleWork() {
 			return false, false

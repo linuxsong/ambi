@@ -728,8 +728,10 @@ async function testHostModule(mod) {
   assert.equal(createdCanvas.removed, true);
   assert.equal(observerDisconnected, true);
   assert.equal(ctrl.getState().syncPolicyBits, 0);
-  assert.equal(body.children.length, 2);
-  const alertNode = body.children[1];
+  assert.equal(body.children.filter((el) => el.removed).length, 2);
+  const aliveChildren = body.children.filter((el) => !el.removed);
+  assert.equal(aliveChildren.length, 1);
+  const alertNode = aliveChildren[0];
   assert.equal(alertNode.getAttribute("role"), "alert");
   assert.equal(alertNode.getAttribute("aria-live"), "assertive");
   assert.equal(alertNode.getAttribute("tabindex"), "-1");
@@ -1087,7 +1089,7 @@ async function testWorkerModule(mod) {
     wasmInst: { exports: { mem: new WebAssembly.Memory({ initial: 1 }) } },
     createGPUExecutor: () => ({ dispose() { gpuDisposedCount += 1; } }),
   });
-  assert.equal(Object.keys(rt2.host).length, 26);
+  assert.equal(Object.keys(rt2.host).length, 29);
   const ex1 = globalObj.__ambiCreateGPUExecutor();
   const ex2 = globalObj.__ambiCreateGPUExecutor();
   assert.equal(rt2.getState().activeGPUExecutorsSize, 2);
@@ -3033,6 +3035,362 @@ async function testFilesAndVisibility2A2b(hostMod, workerMod) {
   }
 }
 
+async function testAriaLayerAndFocusArbiter4A1(hostMod, workerMod) {
+  const { createHostController } = hostMod;
+  const { createWorkerRuntime } = workerMod;
+
+  // Full DOM fake supporting parentNode, insertBefore, removeChild, firstChild, nextSibling, replaceWith, removeAttribute, isConnected, inert.
+  function makeRichEl(tag, ownerDoc) {
+    const attrs = new Map();
+    const children = [];
+    const target = makeFakeTarget();
+    const setOrderLog = [];
+    let minV = "";
+    let maxV = "";
+    let stepV = "";
+    let valV = "";
+    const el = {
+      tagName: tag.toUpperCase(),
+      nodeName: tag.toUpperCase(),
+      type: "",
+      id: "",
+      className: "",
+      hidden: false,
+      inert: false,
+      tabIndex: 0,
+      textContent: "",
+      style: {},
+      parentNode: null,
+      children,
+      removed: false,
+      focused: false,
+      isConnected: true,
+      _setOrder: setOrderLog,
+      get firstChild() { return children[0] ?? null; },
+      get nextSibling() {
+        if (!el.parentNode) return null;
+        const idx = el.parentNode.children.indexOf(el);
+        return idx >= 0 ? (el.parentNode.children[idx + 1] ?? null) : null;
+      },
+      get min() { return minV; },
+      set min(v) { minV = String(v); setOrderLog.push("min"); },
+      get max() { return maxV; },
+      set max(v) { maxV = String(v); setOrderLog.push("max"); },
+      get step() { return stepV; },
+      set step(v) { stepV = String(v); setOrderLog.push("step:" + v); },
+      get value() { return valV; },
+      set value(v) { valV = String(v); setOrderLog.push("value"); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k); },
+      removeAttribute(k) { attrs.delete(k); },
+      hasAttribute(k) { return attrs.has(k); },
+      appendChild(child) {
+        if (child.parentNode && child.parentNode !== el) {
+          child.parentNode.removeChild(child);
+        }
+        const idx = children.indexOf(child);
+        if (idx >= 0) children.splice(idx, 1);
+        children.push(child);
+        child.parentNode = el;
+        child.isConnected = el.isConnected;
+        return child;
+      },
+      insertBefore(child, ref) {
+        if (child.parentNode) {
+          child.parentNode.removeChild(child);
+        }
+        const refIdx = ref ? children.indexOf(ref) : -1;
+        if (refIdx >= 0) children.splice(refIdx, 0, child);
+        else children.push(child);
+        child.parentNode = el;
+        child.isConnected = el.isConnected;
+        return child;
+      },
+      removeChild(child) {
+        const idx = children.indexOf(child);
+        if (idx >= 0) children.splice(idx, 1);
+        if (child.parentNode === el) child.parentNode = null;
+        child.isConnected = false;
+        return child;
+      },
+      replaceWith(next) {
+        if (el.parentNode) {
+          el.parentNode.insertBefore(next, el);
+          el.parentNode.removeChild(el);
+        }
+        el.removed = true;
+      },
+      remove() {
+        if (el.parentNode) el.parentNode.removeChild(el);
+        el.removed = true;
+        el.isConnected = false;
+      },
+      focus() {
+        el.focused = true;
+        if (ownerDoc) ownerDoc.activeElement = el;
+      },
+      getBoundingClientRect() { return el._rect || { left: 0, top: 0, width: 0, height: 0 }; },
+      transferControlToOffscreen() { return { __offscreen: true }; },
+      addEventListener: target.addEventListener.bind(target),
+      emit: target.emit.bind(target),
+      listenerCount: target.listenerCount.bind(target),
+    };
+    return el;
+  }
+
+  let docFocused = true;
+  const winTarget = makeFakeTarget();
+  const docTarget = makeFakeTarget();
+  const doc = {
+    body: null,
+    documentElement: null,
+    activeElement: null,
+    visibilityState: "visible",
+    hasFocus: () => docFocused,
+    addEventListener: docTarget.addEventListener.bind(docTarget),
+    createElement(tag) { return makeRichEl(tag, doc); },
+  };
+  doc.body = makeRichEl("body", doc);
+  doc.documentElement = makeRichEl("html", doc);
+  doc.body.isConnected = true;
+  const canvas = makeRichEl("canvas", doc);
+  canvas._rect = { left: 10, top: 20, width: 400, height: 300 };
+  doc.body.appendChild(canvas);
+  doc.activeElement = canvas;
+  const externalInput = makeRichEl("input", doc);
+  doc.body.appendChild(externalInput);
+
+  const win = {
+    innerWidth: 800,
+    innerHeight: 600,
+    devicePixelRatio: 1,
+    matchMedia: () => null,
+    addEventListener: winTarget.addEventListener.bind(winTarget),
+  };
+  const posted = [];
+  let workerRef = null;
+  const ctrl = createHostController({
+    win, doc, canvas, container: doc.body, isMac: false, forceTextarea: true, createResizeObserver: null,
+    createWorker: () => {
+      workerRef = { onmessage: null, onerror: null, postMessage(d) { posted.push(d); }, terminate() {} };
+      return workerRef;
+    },
+  });
+  ctrl.start();
+
+  // 1. Sentinel is inserted strictly before <canvas> and stays hidden/tabIndex=-1 until visible.
+  assert.equal(ctrl.getState().hasSentinel, true);
+  assert.equal(ctrl.getState().ariaActive, false);
+  const sentinel = doc.body.children[0];
+  assert.equal(sentinel.className, "ambi-ax-sentinel");
+  assert.equal(doc.body.children[1], canvas);
+  assert.equal(sentinel.hidden, true);
+  assert.equal(sentinel.tabIndex, -1);
+  // focus on sentinel must NOT activate accessibility.
+  sentinel.emit("focus", {});
+  assert.equal(ctrl.getState().ariaActive, false);
+
+  // applyVisible(true) restores sentinel.hidden=false & tabIndex=0; applyVisible(false) hides it.
+  workerRef.onmessage({ data: { type: "setVisible", visible: true } });
+  assert.equal(sentinel.hidden, false);
+  assert.equal(sentinel.tabIndex, 0);
+  workerRef.onmessage({ data: { type: "setVisible", visible: false } });
+  assert.equal(sentinel.hidden, true);
+  assert.equal(sentinel.tabIndex, -1);
+  workerRef.onmessage({ data: { type: "setVisible", visible: true } });
+  assert.equal(sentinel.tabIndex, 0);
+
+  // Activate via Enter keydown (prevents default, suppresses paired keyup, removes sentinel, creates external live siblings).
+  const beforeAct = posted.length;
+  const enterEv = makePreventableEvent({ key: "Enter", code: "Enter", stopped: false, stopPropagation() { enterEv.stopped = true; } });
+  sentinel.emit("keydown", enterEv);
+  assert.equal(enterEv.defaultPrevented, true);
+  assert.equal(enterEv.stopped, true);
+  assert.equal(ctrl.getState().ariaActive, true);
+  assert.equal(ctrl.getState().hasSentinel, false);
+  assert.deepEqual(Array.from(new Uint8Array(posted[beforeAct])), [13, 1]);
+  const beforeKeyup = posted.length;
+  winTarget.emit("keyup", makePreventableEvent({ key: "Enter", code: "Enter" }));
+  assert.equal(posted.length, beforeKeyup);
+
+  // aria-layer and external sibling live regions (polite/assertive outside aria-layer).
+  const ariaLayer = doc.body.children.find((c) => c.className === "ambi-aria-layer");
+  const livePolite = doc.body.children.find((c) => c.getAttribute("aria-live") === "polite");
+  const liveAssertive = doc.body.children.find((c) => c.getAttribute("aria-live") === "assertive");
+  assert.ok(ariaLayer && livePolite && liveAssertive);
+  assert.equal(ariaLayer.children.includes(livePolite), false);
+  assert.equal(ariaLayer.children.includes(liveAssertive), false);
+
+  // 2. Patch 1 (fullReset=true): parent container + child + modal + cross-subtree popup + slider + role=none wrapper.
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch",
+      patchSeq: 1,
+      fullReset: true,
+      focusNodeID: 2,
+      modalNodeID: 10,
+      upserts: [
+        { id: 1, parentID: 0, tag: "div", role: "", winX: 10, winY: 20, w: 300, h: 200, actionEpoch: 1, attrs: {}, childIDs: [10, 20, 30, 40], ownsIDs: [], controlsIDs: [], activeDescID: 0 },
+        { id: 10, parentID: 1, tag: "div", role: "dialog", winX: 50, winY: 60, w: 200, h: 120, actionEpoch: 1, isModal: true, attrs: { "aria-modal": "true" }, childIDs: [2], ownsIDs: [], controlsIDs: [], activeDescID: 0 },
+        { id: 2, parentID: 10, tag: "div", role: "combobox", winX: 70, winY: 80, w: 100, h: 30, actionEpoch: 1, focusable: true, attrs: { "aria-label": "Pick" }, childIDs: [], ownsIDs: [20], controlsIDs: [20], activeDescID: 21 },
+        { id: 20, parentID: 1, tag: "div", role: "listbox", winX: 70, winY: 120, w: 100, h: 60, actionEpoch: 1, attrs: {}, childIDs: [21], ownsIDs: [], controlsIDs: [], activeDescID: 0 },
+        { id: 21, parentID: 20, tag: "div", role: "option", winX: 70, winY: 120, w: 100, h: 30, actionEpoch: 1, attrs: { "aria-label": "Opt2" }, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0 },
+        { id: 30, parentID: 1, tag: "input", role: "slider", winX: 10, winY: 20, w: 100, h: 20, actionEpoch: 1, focusable: true, useRangeInput: true, rangeMin: 0, rangeMax: 200, rangeValue: 150, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0 },
+        { id: 40, parentID: 1, tag: "div", role: "none", winX: 10, winY: 20, w: 10, h: 10, actionEpoch: 1, focusable: true, attrs: { "aria-label": "Strip" }, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0 },
+      ],
+      removes: [],
+    },
+  });
+  assert.equal(ctrl.getState().ariaNodeCount, 7);
+  const cbEl = doc.activeElement;
+  assert.equal(cbEl.getAttribute("role"), "combobox");
+  assert.equal(cbEl.style.left, "20px"); // 70 - 50
+  assert.equal(cbEl.style.top, "20px");  // 80 - 60
+  const popupEl = ariaLayer.children[0].children.find((e) => e.getAttribute("role") === "listbox");
+  const sliderEl = ariaLayer.children[0].children.find((e) => e.tagName === "INPUT");
+  const noneEl = ariaLayer.children[0].children.find((e) => e.getAttribute("role") === "none");
+  assert.equal(popupEl.inert, false);
+  assert.equal(sliderEl.inert, true);
+  assert.deepEqual(sliderEl._setOrder, ["min", "max", "step:any", "value"]);
+  assert.equal(sliderEl.value, "150");
+  assert.equal(noneEl.hasAttribute("tabindex"), false);
+  assert.equal(noneEl.hasAttribute("aria-label"), false);
+
+  // Range step keys prevented on <input type="range"> while browser keep shortcut (Ctrl+R) passes.
+  const arrowEv = makePreventableEvent({ key: "ArrowRight", code: "ArrowRight", target: sliderEl, shiftKey: true });
+  winTarget.emit("keydown", arrowEv);
+  assert.equal(arrowEv.defaultPrevented, true);
+  const keepEv = makePreventableEvent({ key: "r", code: "KeyR", target: sliderEl, ctrlKey: true });
+  winTarget.emit("keydown", keepEv);
+  assert.equal(keepEv.defaultPrevented, false);
+  const beforeRangeVal = posted.length;
+  sliderEl.value = "175";
+  ariaLayer.emit("input", { target: sliderEl });
+  assert.equal(new Uint8Array(posted[beforeRangeVal])[0], 15);
+
+  // Unfocused visible state still accepts incremental patch (parent move recomputes existing child left/top!) and Announce.
+  docFocused = false;
+  winTarget.emit("blur");
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch",
+      patchSeq: 2,
+      fullReset: false,
+      focusNodeID: 30,
+      modalNodeID: 0,
+      upserts: [
+        { id: 10, parentID: 1, tag: "div", role: "dialog", winX: 80, winY: 100, w: 200, h: 120, actionEpoch: 1, isModal: false, attrs: {}, childIDs: [2], ownsIDs: [], controlsIDs: [], activeDescID: 0 },
+      ],
+      removes: [],
+    },
+  });
+  // Existing direct child cbEl (not in upserts!) must have recomputed relative coords: 70-80=-10, 80-100=-20.
+  assert.equal(cbEl.style.left, "-10px");
+  assert.equal(cbEl.style.top, "-20px");
+
+  // Double-announce clears then schedules timer; external live region survives modal inert.
+  workerRef.onmessage({ data: { type: "axAnnounce", message: "First", assertive: true } });
+  workerRef.onmessage({ data: { type: "axAnnounce", message: "Second", assertive: true } });
+  assert.equal(ctrl.getState().announceTimersCount, 1);
+
+  // reconcileFocus must NOT steal external input focus on win.focus.
+  doc.activeElement = externalInput;
+  docFocused = true;
+  winTarget.emit("focus");
+  assert.equal(doc.activeElement, externalInput);
+
+  // Return focus to body, win.focus reconciles focus to ariaTarget (sliderEl) and syncs focus state.
+  doc.activeElement = doc.body;
+  winTarget.emit("focus");
+  assert.equal(doc.activeElement, sliderEl);
+
+  // TextBridge priority: activating TextBridge preempts ariaTarget; deactivating returns focus to sliderEl via getRestoreFocusTarget.
+  workerRef.onmessage({ data: { type: "setTextInput", active: true, multiline: false, sessionGen: 1, x: 0, y: 0, w: 80, h: 24, caretX: 0, caretY: 0, caretH: 18 } });
+  assert.equal(doc.activeElement.tagName, "TEXTAREA");
+  workerRef.onmessage({ data: { type: "setTextInput", active: false, multiline: false, sessionGen: 1, x: 0, y: 0, w: 0, h: 0, caretX: 0, caretY: 0, caretH: 0 } });
+  assert.equal(doc.activeElement, sliderEl);
+
+  // fullReset=true clears stale nodes & inertElements before rebuilding.
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch",
+      patchSeq: 3,
+      fullReset: true,
+      focusNodeID: 99,
+      modalNodeID: 0,
+      upserts: [
+        { id: 99, parentID: 0, tag: "div", role: "button", winX: 0, winY: 0, w: 50, h: 20, actionEpoch: 2, focusable: true, attrs: { "aria-label": "NewBtn" }, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0 },
+      ],
+      removes: [],
+    },
+  });
+  assert.equal(ctrl.getState().ariaNodeCount, 1);
+  assert.equal(ariaLayer.children.length, 1);
+  const newBtn = ariaLayer.children[0];
+  assert.equal(doc.activeElement, newBtn);
+  const beforeClick = posted.length;
+  ariaLayer.emit("click", { target: newBtn });
+  assert.equal(new Uint8Array(posted[beforeClick])[0], 14);
+  assert.equal(new Uint8Array(posted[beforeClick])[1], 1);
+
+  // axClear advances watermark, clears DOM/timers, keeps awaitingAXReset=true until fullReset=true.
+  workerRef.onmessage({ data: { type: "axClear", patchSeq: 4 } });
+  assert.equal(ctrl.getState().ariaNodeCount, 0);
+  assert.equal(ctrl.getState().announceTimersCount, 0);
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch", patchSeq: 5, fullReset: false, focusNodeID: 0, modalNodeID: 0,
+      upserts: [{ id: 100, parentID: 0, tag: "div", role: "button", winX: 0, winY: 0, w: 10, h: 10, actionEpoch: 1, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0 }],
+      removes: [],
+    },
+  });
+  assert.equal(ctrl.getState().ariaNodeCount, 0); // rejected while awaitingAXReset!
+  workerRef.onmessage({
+    data: {
+      type: "axApplyPatch", patchSeq: 6, fullReset: true, focusNodeID: 0, modalNodeID: 0,
+      upserts: [{ id: 100, parentID: 0, tag: "div", role: "button", winX: 0, winY: 0, w: 10, h: 10, actionEpoch: 1, attrs: {}, childIDs: [], ownsIDs: [], controlsIDs: [], activeDescID: 0 }],
+      removes: [],
+    },
+  });
+  assert.equal(ctrl.getState().ariaNodeCount, 1);
+
+  // pagehide(persisted=false) destroys all DOM and blocks sentinel recreation on subsequent setVisible(true).
+  winTarget.emit("pagehide", { persisted: false });
+  assert.equal(ctrl.getState().ariaNodeCount, 0);
+  workerRef.onmessage({ data: { type: "setVisible", visible: true } });
+  assert.equal(ctrl.getState().hasSentinel, false);
+  ctrl.finalize(0, "");
+
+  // Worker 3 new AX opcodes validation & non-coalescing + host methods.
+  const wMsgs = [];
+  const wPosts = [];
+  const rt = createWorkerRuntime({ post: (m) => wPosts.push(m) });
+  rt.host.attach((m) => wMsgs.push(Array.from(new Uint8Array(m))), () => {});
+  rt.enqueueMessage(new Uint8Array([13, 1]).buffer);
+  rt.enqueueMessage(new Uint8Array([13, 2]).buffer); // invalid bool dropped
+  const actBuf = new ArrayBuffer(16);
+  const actDV = new DataView(actBuf);
+  actDV.setUint8(0, 14); actDV.setUint8(1, 2); actDV.setUint32(4, 5, true); actDV.setUint32(8, 3, true);
+  rt.enqueueMessage(actBuf);
+  const svBuf = new ArrayBuffer(18);
+  const svDV = new DataView(svBuf);
+  svDV.setUint8(0, 15); svDV.setUint16(2, 2, true); svDV.setUint32(4, 5, true); svDV.setUint32(8, 3, true);
+  svDV.setUint8(16, 0x34); svDV.setUint8(17, 0x32);
+  rt.enqueueMessage(svBuf);
+  await new Promise((r) => queueMicrotask(r));
+  assert.equal(wMsgs.length, 3);
+  assert.equal(wMsgs[0][0], 13);
+  assert.equal(wMsgs[1][0], 14);
+  assert.equal(wMsgs[2][0], 15);
+  rt.host.axApplyPatch({ patchSeq: 1, fullReset: true, focusNodeID: 0, modalNodeID: 0, upserts: [], removes: [] });
+  rt.host.axClear(2);
+  rt.host.axAnnounce("hello", true);
+  assert.equal(wPosts.some((m) => m.type === "axApplyPatch"), true);
+  assert.equal(wPosts.some((m) => m.type === "axClear" && m.patchSeq === 2), true);
+  assert.equal(wPosts.some((m) => m.type === "axAnnounce" && m.assertive === true), true);
+  rt.localStop();
+}
+
 async function main() {
   testVerifyNoStaticImportsSelfCheck();
   verifyNoStaticImports("host.mjs", hostSource);
@@ -3057,6 +3415,7 @@ async function main() {
   await testWorkerModule(workerMod);
   await testPrefsLocalePasteClipboard2A2a(hostMod, workerMod);
   await testFilesAndVisibility2A2b(hostMod, workerMod);
+  await testAriaLayerAndFocusArbiter4A1(hostMod, workerMod);
 
   const { result } = await postIns("Profiler.takePreciseCoverage");
   await postIns("Profiler.stopPreciseCoverage");
@@ -3101,7 +3460,7 @@ async function main() {
     ["host:pointer_mouse_zero_pressure", hostCov, hostSource, "const isMouse = pType === PTR_MOUSE;", "function buildPointerMessage(ev, phase, rect, override = null) {"],
     ["host:canHandleKeyboard_hidden", hostCov, hostSource, 'if (doc && doc.visibilityState !== "visible") return false;', "function canHandleKeyboard(ev) {", "return false;"],
     ["host:canHandleKeyboard_unfocused", hostCov, hostSource, 'if (doc && typeof doc.hasFocus === "function" && !doc.hasFocus()) return false;', "function canHandleKeyboard(ev) {", "return false;"],
-    ["host:canHandleKeyboard_external", hostCov, hostSource, "if (ev && !isCanvasKeyboardTarget(ev.target, canvas, win, doc, (el) => Boolean(textBridge?.isOwnNode(el)))) {\n      return false;\n    }", "function canHandleKeyboard(ev) {", "return false;"],
+    ["host:canHandleKeyboard_external", hostCov, hostSource, "if (ev && !(focusArbiter ? focusArbiter.isKeyboardTarget(ev.target) : isCanvasKeyboardTarget(ev.target, canvas, win, doc, (el) => Boolean(textBridge?.isOwnNode(el))))) {\n      return false;\n    }", "function canHandleKeyboard(ev) {", "return false;"],
     ["host:wheel_page_split_axes", hostCov, hostSource, "unitX = Math.max(1, (lastGeom ? lastGeom.width : rect.width) || 400);", "function handleWheel(ev) {", "unitX = Math.max(1,"],
     ["host:wheel_heal_ctrl_keys", hostCov, hostSource, "physicalCtrlKeys.clear();", "function handleWheel(ev) {"],
     ["host:aux_mouse_prevent", hostCov, hostSource, "if (typeof ev.preventDefault === \"function\") ev.preventDefault();", "function handleAuxMouseDefault(ev) {"],
@@ -3211,7 +3570,7 @@ async function main() {
     ["host:download_slots_cap", hostCov, hostSource, "if (downloadRecords.size >= MAX_PENDING_DOWNLOAD_SLOTS) {\n      abortWriterRecord(rec);\n      return FILE_ERR_UNAVAILABLE;\n    }", "function commitFallbackDownload(rec) {", "return FILE_ERR_UNAVAILABLE;"],
     ["host:download_active_click", hostCov, hostSource, "a.click();", "function commitFallbackDownload(rec) {"],
     ["host:download_inactive_bar", hostCov, hostSource, "link.textContent = `Download ${fileName}`;", "function commitFallbackDownload(rec) {"],
-    ["host:pagehide_persisted_keep_url", hostCov, hostSource, "if (persisted && relayBar) {\n          dismissRelayBar(FILE_ERR_ABORTED, false);\n        }", "function bindWindowInputs(signal) {", "dismissRelayBar(FILE_ERR_ABORTED, false);"],
+    ["host:pagehide_persisted_keep_url", hostCov, hostSource, "if (relayBar) {\n            dismissRelayBar(FILE_ERR_ABORTED, false);\n          }", "function bindWindowInputs(signal) {", "dismissRelayBar(FILE_ERR_ABORTED, false);"],
     ["host:pagehide_unload_sync_release", hostCov, hostSource, "releaseAllFileResourcesSync();", "function bindWindowInputs(signal) {"],
     ["worker:workerFiles_sample_before_stop", workerCov, workerSource, "workerFilesBeforeStop = workerFiles.size;", "function localStop() {"],
     ["worker:stickyUnload_single_abortAll", workerCov, workerSource, 'fileHandler({ type: "fileAbortAll" });', "function drainInbox() {"],
@@ -3219,6 +3578,28 @@ async function main() {
     ["worker:fileReadChunk_eof", workerCov, workerSource, 'queueMicrotask(() => emit({ type: "fileReadResult", opID, errCode: FILE_ERR_NONE, data: new Uint8Array(0) }));', "function dispatchFileReadAsync(opID, workerFileID, offset, maxBytes) {"],
     ["worker:fileReadChunk_closed", workerCov, workerSource, 'queueMicrotask(() => emit({ type: "fileReadResult", opID, errCode: FILE_ERR_CLOSED }));', "function dispatchFileReadAsync(opID, workerFileID, offset, maxBytes) {"],
     ["worker:fileWriteChunk_independent_copy", workerCov, workerSource, "const bytes = toIndependentUint8(rawBytes, wasmMemory, transferSet);", "fileWriteChunk(opID, reqID, rawBytes) {"],
+
+    // New 4A-1 checks (D3612 precise coverage).
+    ["host:sentinel_insert_before", hostCov, hostSource, "insertBeforeCompat(parent, el, c);", "function ensureSentinel() {"],
+    ["host:sentinel_apply_visible_show", hostCov, hostSource, "sentinelEl.tabIndex = show ? 0 : -1;", "function applyVisible(visible) {\n    if (!ariaActive) {"],
+    ["host:sentinel_enter_suppress_keyup", hostCov, hostSource, "if (code !== \"\") recordSuppressedSentinelCode(code);", "function ensureSentinel() {"],
+    ["host:focus_arbiter_external_guard", hostCov, hostSource, "if (!trustDetachedOwned && doc && !isAppOwned(doc.activeElement)) return;", "function reconcileFocus(trustDetachedOwned = false) {", "return;"],
+    ["host:focus_arbiter_sync_after_move", hostCov, hostSource, "syncFocusState(target);", "function reconcileFocus(trustDetachedOwned = false) {"],
+    ["host:aria_full_reset_clear", hostCov, hostSource, "if (msg.fullReset) {\n        clearLayerContent();\n      } else {", "function applyPatch(msg) {", "clearLayerContent();"],
+    ["host:aria_moved_parents_geom", hostCov, hostSource, "movedParents.add(u.id);", "function applyPatch(msg) {"],
+    ["host:aria_awaiting_reset_reject", hostCov, hostSource, "if (awaitingAXReset && !msg.fullReset) return;", "function applyPatch(msg) {", "return;"],
+    ["host:aria_modal_inert_lock", hostCov, hostSource, "inertElements.add(childEl);", "function applyModalInert(containerEl, exempt) {"],
+    ["host:aria_range_order_set", hostCov, hostSource, 'el.step = "any";', "function syncElementAttrs(el, u, prevAttrs) {"],
+    ["host:aria_role_none_strip", hostCov, hostSource, 'removeAttrCompat(el, "tabindex");\n      for (let i = 0; i < GLOBAL_ARIA_ATTRS.length; i += 1) {', "function syncElementAttrs(el, u, prevAttrs) {"],
+    ["host:range_step_prevented", hostCov, hostSource, "if (ariaBridge?.isRangeInputNode(ev?.target) && isRangeStepPrevented(ev, isMac)) {", "function handleKeyDown(ev) {"],
+    ["host:textbridge_restore_target", hostCov, hostSource, 'const restoreTarget = typeof getRestoreFocusTarget === "function" ? (getRestoreFocusTarget() || c) : c;', "function destroyTextarea(restoreCanvasFocus) {", "getRestoreFocusTarget()"],
+    ["host:aria_clear_keeps_awaiting", hostCov, hostSource, "awaitingAXReset = true;", "function clear(patchSeq) {"],
+    ["worker:ax_activate_valid", workerCov, workerSource, "return isValidBoolByte(u8[pos + 1]) ? AX_ACTIVATE_PAYLOAD_SIZE : 0;", "function isValidAXActivatePacket(u8, pos) {"],
+    ["worker:ax_action_valid", workerCov, workerSource, "return AX_ACTION_PAYLOAD_SIZE;", "function isValidAXActionPacket(u8, pos) {"],
+    ["worker:ax_set_value_valid", workerCov, workerSource, "return total;", "function isValidAXSetValuePacket(u8, pos) {"],
+    ["worker:ax_apply_patch_post", workerCov, workerSource, 'type: "axApplyPatch",', "axApplyPatch(patch) {"],
+    ["worker:ax_clear_post", workerCov, workerSource, 'type: "axClear",', "axClear(patchSeq) {"],
+    ["worker:ax_announce_post", workerCov, workerSource, 'type: "axAnnounce",', "axAnnounce(message, assertive) {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

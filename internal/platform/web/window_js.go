@@ -52,12 +52,15 @@ type Window struct {
 	input webInputState
 	// Text input declared/effective state and key-commit ring (SSOT rows 1 & 2, UI thread only).
 	text webTextState
+	// Incremental accessibility mirror and activation state (SSOT rows 1 & 2, UI thread only).
+	ax webAXState
 }
 
 var (
 	_ platform.Window      = (*Window)(nil)
 	_ platform.BufferSizer = (*Window)(nil)
 	_ platform.Occlusion   = (*Window)(nil)
+	_ platform.Announcer   = (*Window)(nil)
 )
 
 func (w *Window) acceptsInput() bool {
@@ -491,11 +494,201 @@ func (w *Window) SetKeyCapture(on bool) {
 	w.pushSyncPolicy(w.syncPolicyBits())
 }
 
-// PublishesAccessibility reports false in stage 1B-2.
-func (w *Window) PublishesAccessibility() bool { return false }
+// PublishesAccessibility reports whether the user or assistive technology has
+// activated accessibility projection for this live window.
+func (w *Window) PublishesAccessibility() bool {
+	return w != nil && !w.closed && w.ax.active && !w.plat.quitRequested.Load() && !w.plat.fatalShown.Load()
+}
 
-// SetAccessibility is a no-op in stage 1B-2.
-func (w *Window) SetAccessibility(*platform.AXNode) {}
+func (p *axPatch) toJSMap() map[string]any {
+	upserts := make([]any, len(p.upserts))
+	for i := range p.upserts {
+		u := &p.upserts[i]
+		attrs := make(map[string]any, len(u.attrs))
+		for k, v := range u.attrs {
+			attrs[k] = v
+		}
+		upserts[i] = map[string]any{
+			"id":            float64(u.id),
+			"parentID":      float64(u.parentID),
+			"tag":           u.tag,
+			"role":          u.role,
+			"text":          u.text,
+			"actionEpoch":   float64(u.actionEpoch),
+			"winX":          float64(u.winX),
+			"winY":          float64(u.winY),
+			"w":             float64(u.w),
+			"h":             float64(u.h),
+			"focusable":     u.focusable,
+			"disabled":      u.disabled,
+			"isModal":       u.isModal,
+			"useRangeInput": u.useRangeInput,
+			"rangeMin":      u.rangeMin,
+			"rangeMax":      u.rangeMax,
+			"rangeValue":    u.rangeValue,
+			"attrs":         attrs,
+			"childIDs":      uint32SliceToAny(u.childIDs),
+			"ownsIDs":       uint32SliceToAny(u.ownsIDs),
+			"controlsIDs":   uint32SliceToAny(u.controlsIDs),
+			"activeDescID":  float64(u.activeDescID),
+		}
+	}
+	return map[string]any{
+		"patchSeq":    float64(p.patchSeq),
+		"fullReset":   p.fullReset,
+		"focusNodeID": float64(p.focusNodeID),
+		"modalNodeID": float64(p.modalNodeID),
+		"upserts":     upserts,
+		"removes":     uint32SliceToAny(p.removes),
+	}
+}
+
+func uint32SliceToAny(ids []uint32) []any {
+	if len(ids) == 0 {
+		return []any{}
+	}
+	out := make([]any, len(ids))
+	for i, id := range ids {
+		out[i] = float64(id)
+	}
+	return out
+}
+
+// SetAccessibility updates the retained semantic root and emits an incremental
+// ARIA patch when the window is active and presentable.
+func (w *Window) SetAccessibility(root *platform.AXNode) {
+	if w == nil || w.closed || !w.ax.active || w.plat.quitRequested.Load() || w.plat.fatalShown.Load() {
+		return
+	}
+	if !w.ax.stageRoot(root, w.canPresent()) {
+		return
+	}
+	w.flushAX(false)
+}
+
+// Announce dispatches an imperative live-region announcement when accessibility
+// projection is active and the window is presentable.
+func (w *Window) Announce(message string, assertive bool) platform.AnnounceResult {
+	if message == "" || !w.PublishesAccessibility() || !w.canPresent() {
+		return platform.AnnounceNoListener
+	}
+	clipped := truncateUTF8Bytes(message, MaxAXValueBytes)
+	if clipped == "" {
+		return platform.AnnounceNoListener
+	}
+	w.plat.callHostSafe("axAnnounce", clipped, assertive)
+	return platform.AnnounceDelivered
+}
+
+func (w *Window) emitAXClear() {
+	seq, ok := w.ax.nextPatchSeq()
+	w.ax.needsFullReset = true
+	if !ok {
+		return
+	}
+	w.plat.callHostSafe("axClear", float64(seq))
+}
+
+func (w *Window) flushAX(forceFull bool) {
+	if forceFull {
+		w.ax.needsFullReset = true
+	}
+	patch, send, overflow := w.ax.sync(w.ax.root)
+	if overflow {
+		w.ax.clearTree()
+		w.ax.active = false
+		w.emitAXClear()
+		return
+	}
+	if !send {
+		return
+	}
+	w.plat.callHostSafe("axApplyPatch", patch.toJSMap())
+}
+
+func (w *Window) flushAXResetIfPresentable() {
+	if w == nil || w.closed || !w.ax.active || !w.canPresent() || w.plat.quitRequested.Load() || w.plat.fatalShown.Load() {
+		return
+	}
+	if w.ax.consumePendingClear() {
+		w.emitAXClear()
+		return
+	}
+	if w.ax.needsFullReset && w.ax.root != nil {
+		w.flushAX(true)
+	}
+}
+
+func (w *Window) handleAXActivate(msg ControlMessage) {
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
+	if w == nil || w.closed || w.plat.quitRequested.Load() || w.plat.fatalShown.Load() {
+		return
+	}
+	if msg.AXActive {
+		if !w.ax.beginActivate() {
+			w.flushAXResetIfPresentable()
+			return
+		}
+		if notifier, ok := w.handler.(interface{ AccessibilityPublicationChanged() }); ok {
+			notifier.AccessibilityPublicationChanged()
+		}
+		w.ax.finishActivate()
+		w.flushAXResetIfPresentable()
+		return
+	}
+	if !w.ax.active {
+		return
+	}
+	w.emitAXClear()
+	w.ax = webAXState{}
+	if notifier, ok := w.handler.(interface{ AccessibilityPublicationChanged() }); ok {
+		notifier.AccessibilityPublicationChanged()
+	}
+}
+
+func (w *Window) acceptsAXInput() bool {
+	return w.acceptsInput() && w.ax.active && !w.plat.quitRequested.Load() && !w.plat.fatalShown.Load()
+}
+
+func (w *Window) handleAXAction(msg ControlMessage) {
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
+	if !w.acceptsAXInput() {
+		return
+	}
+	targetID, action, ok := w.ax.resolveAction(msg.AXNodeID, msg.AXActionEpoch, msg.AXActionCode)
+	if !ok {
+		return
+	}
+	w.handler.AXAction(targetID, action)
+}
+
+func (w *Window) handleAXSetValue(msg ControlMessage) {
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
+	if !w.acceptsAXInput() {
+		return
+	}
+	semanticID, isNumeric, isText, ok := w.ax.resolveSetValue(msg.AXNodeID, msg.AXActionEpoch, msg.AXValue, w.text.composing)
+	if !ok {
+		return
+	}
+	if isNumeric {
+		vh, hasVH := w.handler.(platform.AXValueHandler)
+		if !hasVH {
+			return
+		}
+		vh.AXSetValue(semanticID, msg.AXValue)
+		return
+	}
+	if isText {
+		th, hasTH := w.handler.(platform.AXTextTargetHandler)
+		if !hasTH || !th.AXTextTarget(semanticID) {
+			return
+		}
+	}
+	if vh, hasVH := w.handler.(platform.AXValueHandler); hasVH {
+		vh.AXSetValue(semanticID, msg.AXValue)
+	}
+}
 
 // SyncHosts is a no-op in stage 1B-2.
 func (w *Window) SyncHosts([]platform.HostSpec) {}
@@ -532,6 +725,9 @@ func (w *Window) Activate() {
 	if !w.closed && w.shown {
 		w.reconcileTextInput(false, false, false, w.text.fieldID)
 	}
+	if !w.closed && w.shown {
+		w.flushAXResetIfPresentable()
+	}
 }
 
 // Hide cancels active pointers and pinch gestures, then hides the canvas
@@ -558,6 +754,10 @@ func (w *Window) Hide() {
 		w.plat.callHostSafe("cancelRAF")
 	}
 	w.plat.callHostSafe("setVisible", false)
+	if w.ax.active {
+		w.ax.stageReset()
+		w.emitAXClear()
+	}
 	w.plat.files.cancelRelayForWindow(w)
 	w.handler.VisibilityChanged(false)
 	if !w.closed {
@@ -593,6 +793,10 @@ func (w *Window) Close() {
 	w.rafTicket++
 	w.plat.callHostSafe("cancelRAF")
 	w.plat.callHostSafe("setVisible", false)
+	if w.ax.active {
+		w.emitAXClear()
+		w.ax = webAXState{}
+	}
 	if w.plat.win == w {
 		w.plat.win = nil
 	}

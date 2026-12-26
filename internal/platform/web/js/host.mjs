@@ -29,6 +29,43 @@ const MSG_TEXT_PREEDIT = 9;
 const MSG_TEXT_COMMIT = 10;
 const MSG_SYSTEM_PREFS = 11;
 const MSG_LOCALE = 12;
+const MSG_AX_ACTIVATE = 13;
+const MSG_AX_ACTION = 14;
+const MSG_AX_SET_VALUE = 15;
+
+const AX_ACTION_CLICK = 1;
+const AX_ACTION_FOCUS = 2;
+const MAX_AX_VALUE_BYTES = MAX_TEXT_PAYLOAD_BYTES;
+const SLIDER_STEP_KEYS = new Set([
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+]);
+const GLOBAL_ARIA_ATTRS = [
+  "aria-label",
+  "aria-description",
+  "aria-describedby",
+  "aria-roledescription",
+  "aria-hidden",
+  "aria-live",
+  "aria-atomic",
+  "aria-busy",
+  "aria-disabled",
+  "aria-readonly",
+  "aria-required",
+  "aria-invalid",
+  "aria-modal",
+  "aria-controls",
+  "aria-owns",
+  "aria-activedescendant",
+  "aria-current",
+];
+let nextHostInstanceID = 0;
 
 const KEY_HEADER_SIZE = 24;
 const TEXT_PREEDIT_HEADER_SIZE = 24;
@@ -1028,6 +1065,833 @@ function encodePageLifecycle(phase, docVisible) {
   return buf;
 }
 
+function encodeAXActivate(active) {
+  const buf = new ArrayBuffer(2);
+  const dv = new DataView(buf);
+  dv.setUint8(0, MSG_AX_ACTIVATE);
+  dv.setUint8(1, active ? 1 : 0);
+  return buf;
+}
+
+function encodeAXAction(actionCode, nodeID, actionEpoch) {
+  const buf = new ArrayBuffer(16);
+  const dv = new DataView(buf);
+  dv.setUint8(0, MSG_AX_ACTION);
+  dv.setUint8(1, actionCode & 0xff);
+  dv.setUint8(2, 0);
+  dv.setUint8(3, 0);
+  dv.setUint32(4, nodeID >>> 0, true);
+  dv.setUint32(8, actionEpoch >>> 0, true);
+  dv.setUint32(12, 0, true);
+  return buf;
+}
+
+function encodeAXSetValue(nodeID, actionEpoch, rawValue) {
+  const truncated = truncateUTF8Bytes(rawValue, MAX_AX_VALUE_BYTES);
+  const valBytes = textEncoder.encode(truncated);
+  const buf = new ArrayBuffer(16 + valBytes.byteLength);
+  const dv = new DataView(buf);
+  dv.setUint8(0, MSG_AX_SET_VALUE);
+  dv.setUint8(1, 0);
+  dv.setUint16(2, valBytes.byteLength, true);
+  dv.setUint32(4, nodeID >>> 0, true);
+  dv.setUint32(8, actionEpoch >>> 0, true);
+  dv.setUint32(12, 0, true);
+  new Uint8Array(buf).set(valBytes, 16);
+  return buf;
+}
+
+function insertBeforeCompat(parent, node, ref) {
+  if (!parent || !node) return;
+  if (typeof parent.insertBefore === "function") {
+    parent.insertBefore(node, ref ?? null);
+    return;
+  }
+  if (typeof parent.appendChild === "function") {
+    parent.appendChild(node);
+  }
+}
+
+function removeAttrCompat(el, name) {
+  if (!el) return;
+  if (typeof el.removeAttribute === "function") {
+    el.removeAttribute(name);
+    return;
+  }
+  if (typeof el.setAttribute === "function") {
+    el.setAttribute(name, "");
+  }
+}
+
+function isPositiveSafeInt(v) {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
+}
+
+function isNonNegSafeInt(v) {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+
+function removeElementSafe(el) {
+  if (el && typeof el.remove === "function") {
+    try {
+      el.remove();
+    } catch {
+      // Ignore teardown removal errors.
+    }
+  }
+}
+
+function clearElementChildren(el) {
+  if (!el) return;
+  while (el.firstChild && typeof el.removeChild === "function") {
+    el.removeChild(el.firstChild);
+  }
+  if (Array.isArray(el.children) && el.children.length > 0) {
+    for (let i = el.children.length - 1; i >= 0; i -= 1) {
+      removeElementSafe(el.children[i]);
+    }
+    if (typeof el.removeChild !== "function") {
+      el.children.length = 0;
+    }
+  }
+}
+
+function isRangeStepPrevented(ev, isMac) {
+  if (!ev || !SLIDER_STEP_KEYS.has(ev.key)) return false;
+  const key = typeof ev.key === "string" ? ev.key : "";
+  const code = typeof ev.code === "string" ? ev.code : "";
+  const mods = modsFromEvent(ev);
+  const mod = isMac ? (mods & MOD_CMD) !== 0 : (mods & MOD_CTRL) !== 0;
+  const altMod = (mods & MOD_ALT) !== 0;
+  const letter = shortcutLetter(ev, isMac);
+  return !isBrowserKeepShortcut(ev, key, code, letter, mod, altMod, isMac, true);
+}
+
+function createFocusArbiter(deps) {
+  const {
+    doc,
+    win,
+    getCanvas,
+    getTextBridge,
+    getAriaBridge,
+    isStopped,
+    isCanvasVisible,
+    isPageSuspended,
+    isPageUnloading,
+    isOSWindowFocused,
+    withInternalFocusTransfer,
+    syncFocusState,
+  } = deps;
+
+  function canApplyAXPresentation() {
+    return !isStopped() && isCanvasVisible() && !isPageSuspended() && !isPageUnloading();
+  }
+
+  function canArbitrateFocus() {
+    return canApplyAXPresentation() && isOSWindowFocused();
+  }
+
+  function isOwnNode(el) {
+    if (!el) return false;
+    return Boolean(getTextBridge()?.isOwnNode(el) || getAriaBridge()?.isOwnNode(el));
+  }
+
+  function isAppOwned(el) {
+    if (el == null || el === getCanvas()) return true;
+    if (isOwnNode(el)) return true;
+    return doc != null && (el === doc.body || el === doc.documentElement);
+  }
+
+  function preferredFocusNode() {
+    const c = getCanvas();
+    const tb = getTextBridge();
+    if (tb?.isActive()) return tb.preferredFocusNode(c);
+    const ariaTarget = getAriaBridge()?.getFocusableTarget();
+    if (ariaTarget) return ariaTarget;
+    return c;
+  }
+
+  function reconcileFocus(trustDetachedOwned = false) {
+    if (!canArbitrateFocus()) return;
+    if (!trustDetachedOwned && doc && !isAppOwned(doc.activeElement)) return;
+    const target = preferredFocusNode();
+    if (!target || typeof target.focus !== "function") return;
+    if (doc && doc.activeElement === target) return;
+    withInternalFocusTransfer(() => target.focus({ preventScroll: true }));
+    syncFocusState(target);
+  }
+
+  function isKeyboardTarget(target) {
+    if (isOwnNode(target)) return true;
+    return isCanvasKeyboardTarget(target, getCanvas(), win, doc, null);
+  }
+
+  function isPasteTarget(target) {
+    if (target == null) return false;
+    return target === getCanvas() || Boolean(getTextBridge()?.isOwnNode(target));
+  }
+
+  return {
+    canApplyAXPresentation,
+    canArbitrateFocus,
+    isOwnNode,
+    isAppOwned,
+    preferredFocusNode,
+    reconcileFocus,
+    isKeyboardTarget,
+    isPasteTarget,
+  };
+}
+
+function createAriaBridge(deps) {
+  const {
+    hostID,
+    doc,
+    getCanvas,
+    getContainer,
+    readCanvasRect,
+    getLastGeom,
+    sendControl,
+    focusArbiter,
+    isStopped,
+    isPageUnloading,
+    isInternalFocusTransfer,
+    setOSWindowFocused,
+    recordSuppressedSentinelCode,
+    withInternalFocusTransfer,
+    syncFocusState,
+  } = deps;
+
+  let ariaActive = false;
+  let sentinelEl = null;
+  let sentinelAbortCtrl = null;
+  let ariaLayer = null;
+  let layerAbortCtrl = null;
+  let livePoliteEl = null;
+  let liveAssertiveEl = null;
+  let appliedPatchSeq = 0;
+  let awaitingAXReset = false;
+  let appliedFocusNodeID = 0;
+  let appliedModalNodeID = 0;
+  let appliedModalExempt = new Set();
+  const ariaNodes = new Map();
+  const elToNodeID = new WeakMap();
+  const inertElements = new Set();
+  const announceTimers = new Map();
+
+  function domID(nodeID) {
+    return `ambi-ax-${hostID}-${nodeID}`;
+  }
+
+  function resolveParentContainer() {
+    const c = getCanvas();
+    return (c && c.parentNode) || getContainer() || (doc ? doc.body : null);
+  }
+
+  function applyFixedHiddenStyle(el) {
+    el.style.position = "fixed";
+    el.style.left = "0";
+    el.style.top = "0";
+    el.style.width = "1px";
+    el.style.height = "1px";
+    el.style.padding = "0";
+    el.style.border = "0";
+    el.style.margin = "0";
+    el.style.opacity = "0";
+    el.style.overflow = "hidden";
+    el.style.pointerEvents = "none";
+  }
+
+  function clearAnnounceTimers() {
+    for (const tid of announceTimers.values()) {
+      clearTimeout(tid);
+    }
+    announceTimers.clear();
+    if (livePoliteEl) livePoliteEl.textContent = "";
+    if (liveAssertiveEl) liveAssertiveEl.textContent = "";
+  }
+
+  function clearInertSet() {
+    for (const el of inertElements) {
+      el.inert = false;
+      removeAttrCompat(el, "aria-hidden");
+    }
+    inertElements.clear();
+  }
+
+  function clearLayerContent() {
+    clearInertSet();
+    ariaNodes.clear();
+    if (ariaLayer) {
+      clearElementChildren(ariaLayer);
+    }
+    appliedFocusNodeID = 0;
+    appliedModalNodeID = 0;
+    appliedModalExempt = new Set();
+  }
+
+  function syncLayerGeom() {
+    if (!ariaLayer) return;
+    const rect = readCanvasRect();
+    const lg = getLastGeom();
+    const w = rect.width > 0 ? rect.width : (lg ? lg.width : 0);
+    const h = rect.height > 0 ? rect.height : (lg ? lg.height : 0);
+    ariaLayer.style.left = `${rect.left}px`;
+    ariaLayer.style.top = `${rect.top}px`;
+    ariaLayer.style.width = `${w}px`;
+    ariaLayer.style.height = `${h}px`;
+  }
+
+  function makeLiveSlot(role, politeness) {
+    const el = doc.createElement("div");
+    el.setAttribute("role", role);
+    el.setAttribute("aria-live", politeness);
+    el.setAttribute("aria-atomic", "true");
+    applyFixedHiddenStyle(el);
+    return el;
+  }
+
+  function resolveNodeRecFromEvent(ev) {
+    let cur = ev?.target;
+    while (cur && cur !== ariaLayer) {
+      const id = elToNodeID.get(cur);
+      if (id !== undefined) return ariaNodes.get(id) || null;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  function bindLayerListeners(signal) {
+    if (!ariaLayer || typeof ariaLayer.addEventListener !== "function") return;
+    ariaLayer.addEventListener("focusin", (ev) => {
+      if (isInternalFocusTransfer() || !focusArbiter.canApplyAXPresentation()) return;
+      if (typeof doc?.hasFocus === "function") setOSWindowFocused(doc.hasFocus());
+      const rec = resolveNodeRecFromEvent(ev);
+      if (!rec) return;
+      syncFocusState(rec.el);
+      if (rec.actionEpoch > 0 && rec.focusable) {
+        sendControl(encodeAXAction(AX_ACTION_FOCUS, rec.id, rec.actionEpoch));
+      }
+    }, { signal });
+    ariaLayer.addEventListener("click", (ev) => {
+      if (isInternalFocusTransfer() || !focusArbiter.canApplyAXPresentation()) return;
+      if (typeof doc?.hasFocus === "function") setOSWindowFocused(doc.hasFocus());
+      const rec = resolveNodeRecFromEvent(ev);
+      if (!rec || rec.disabled || rec.actionEpoch <= 0) return;
+      sendControl(encodeAXAction(AX_ACTION_CLICK, rec.id, rec.actionEpoch));
+    }, { signal });
+    const onRangeWrite = (ev) => {
+      if (isInternalFocusTransfer() || !focusArbiter.canApplyAXPresentation()) return;
+      const rec = resolveNodeRecFromEvent(ev);
+      if (!rec || !rec.useRangeInput || rec.disabled || rec.actionEpoch <= 0) return;
+      sendControl(encodeAXSetValue(rec.id, rec.actionEpoch, String(rec.el.value ?? "")));
+    };
+    ariaLayer.addEventListener("input", onRangeWrite, { signal });
+    ariaLayer.addEventListener("change", onRangeWrite, { signal });
+  }
+
+  function ensureSentinel() {
+    if (ariaActive || sentinelEl || isStopped() || isPageUnloading() || !doc || typeof doc.createElement !== "function") return;
+    const c = getCanvas();
+    const parent = resolveParentContainer();
+    if (!c || !parent) return;
+    const el = doc.createElement("button");
+    el.type = "button";
+    el.textContent = "Enable accessibility";
+    el.setAttribute("aria-label", "Enable accessibility");
+    el.className = "ambi-ax-sentinel";
+    el.hidden = true;
+    el.tabIndex = -1;
+    applyFixedHiddenStyle(el);
+    insertBeforeCompat(parent, el, c);
+
+    const ctrl = new AbortController();
+    const { signal } = ctrl;
+    if (typeof el.addEventListener === "function") {
+      el.addEventListener("keydown", (ev) => {
+        if (!focusArbiter.canApplyAXPresentation() || isComposingKey(ev)) return;
+        if (ev?.key !== "Enter" && ev?.key !== " " && ev?.key !== "Spacebar") return;
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+        const code = typeof ev.code === "string" ? ev.code : "";
+        if (code !== "") recordSuppressedSentinelCode(code);
+        activate();
+      }, { signal });
+      el.addEventListener("click", () => {
+        if (!focusArbiter.canApplyAXPresentation()) return;
+        activate();
+      }, { signal });
+    }
+    sentinelEl = el;
+    sentinelAbortCtrl = ctrl;
+  }
+
+  function removeSentinel() {
+    if (sentinelAbortCtrl) {
+      sentinelAbortCtrl.abort();
+      sentinelAbortCtrl = null;
+    }
+    if (sentinelEl) {
+      removeElementSafe(sentinelEl);
+      sentinelEl = null;
+    }
+  }
+
+  function activate() {
+    if (ariaActive || !focusArbiter.canApplyAXPresentation()) return;
+    if (!doc || typeof doc.createElement !== "function") return;
+    ariaActive = true;
+    removeSentinel();
+
+    const parent = resolveParentContainer();
+    ariaLayer = doc.createElement("div");
+    ariaLayer.className = "ambi-aria-layer";
+    ariaLayer.style.position = "fixed";
+    ariaLayer.style.pointerEvents = "none";
+    ariaLayer.style.zIndex = "1";
+    ariaLayer.style.overflow = "hidden";
+    syncLayerGeom();
+
+    // Live regions are external siblings of aria-layer so modal inert never silences Announce.
+    livePoliteEl = makeLiveSlot("status", "polite");
+    liveAssertiveEl = makeLiveSlot("alert", "assertive");
+    if (parent && typeof parent.appendChild === "function") {
+      parent.appendChild(ariaLayer);
+      parent.appendChild(livePoliteEl);
+      parent.appendChild(liveAssertiveEl);
+    }
+
+    layerAbortCtrl = new AbortController();
+    bindLayerListeners(layerAbortCtrl.signal);
+    sendControl(encodeAXActivate(true));
+
+    if (typeof doc.hasFocus === "function") {
+      setOSWindowFocused(doc.hasFocus());
+    }
+    withInternalFocusTransfer(() => {
+      const preferred = focusArbiter.preferredFocusNode();
+      if (preferred && typeof preferred.focus === "function") {
+        preferred.focus({ preventScroll: true });
+      }
+      syncFocusState(preferred);
+    });
+  }
+
+  function applyVisible(visible) {
+    if (!ariaActive) {
+      const show = Boolean(visible && focusArbiter.canApplyAXPresentation());
+      if (show) ensureSentinel();
+      if (!sentinelEl) return;
+      sentinelEl.hidden = !show;
+      sentinelEl.tabIndex = show ? 0 : -1;
+      return;
+    }
+    if (!visible) {
+      suspendClear();
+    } else {
+      syncLayerGeom();
+    }
+  }
+
+  function createNodeElement(u) {
+    const tag = u.useRangeInput ? "input" : "div";
+    const el = doc.createElement(tag);
+    el.style.position = "fixed";
+    el.style.pointerEvents = "none";
+    el.style.margin = "0";
+    el.style.padding = "0";
+    el.style.border = "0";
+    if (u.useRangeInput) {
+      el.type = "range";
+      el.tabIndex = -1;
+      el.setAttribute("tabindex", "-1");
+    }
+    return el;
+  }
+
+  function replaceElementInPlace(oldEl, newEl) {
+    if (typeof oldEl.replaceWith === "function") {
+      oldEl.replaceWith(newEl);
+      return;
+    }
+    const p = oldEl.parentNode;
+    if (p) {
+      insertBeforeCompat(p, newEl, oldEl);
+    }
+    removeElementSafe(oldEl);
+  }
+
+  function syncElementAttrs(el, u, prevAttrs) {
+    el.id = domID(u.id);
+    if (u.role === "none") {
+      el.setAttribute("role", "none");
+      removeAttrCompat(el, "tabindex");
+      for (let i = 0; i < GLOBAL_ARIA_ATTRS.length; i += 1) {
+        removeAttrCompat(el, GLOBAL_ARIA_ATTRS[i]);
+      }
+      return {};
+    }
+    if (u.role) {
+      el.setAttribute("role", u.role);
+    } else {
+      removeAttrCompat(el, "role");
+    }
+    const nextAttrs = u.attrs && typeof u.attrs === "object" ? u.attrs : {};
+    for (const k of Object.keys(prevAttrs)) {
+      if (!(k in nextAttrs)) removeAttrCompat(el, k);
+    }
+    for (const [k, v] of Object.entries(nextAttrs)) {
+      if (v !== "") el.setAttribute(k, String(v));
+      else removeAttrCompat(el, k);
+    }
+    if (u.focusable) {
+      el.tabIndex = -1;
+      el.setAttribute("tabindex", "-1");
+    } else {
+      removeAttrCompat(el, "tabindex");
+    }
+    if (u.useRangeInput) {
+      // Strict order: min -> max -> step("any") -> value prevents browser clamping bugs.
+      el.min = String(u.rangeMin);
+      el.max = String(u.rangeMax);
+      el.step = "any";
+      el.value = String(u.rangeValue);
+    } else if (!Array.isArray(u.childIDs) || u.childIDs.length === 0) {
+      el.textContent = typeof u.text === "string" ? u.text : "";
+    }
+    return { ...nextAttrs };
+  }
+
+  function syncRelationAttrs(rec) {
+    if (rec.role === "none") {
+      removeAttrCompat(rec.el, "aria-owns");
+      removeAttrCompat(rec.el, "aria-controls");
+      removeAttrCompat(rec.el, "aria-activedescendant");
+      return;
+    }
+    if (rec.ownsIDs.length > 0) {
+      rec.el.setAttribute("aria-owns", rec.ownsIDs.map(domID).join(" "));
+    } else {
+      removeAttrCompat(rec.el, "aria-owns");
+    }
+    if (rec.controlsIDs.length > 0) {
+      rec.el.setAttribute("aria-controls", rec.controlsIDs.map(domID).join(" "));
+    } else {
+      removeAttrCompat(rec.el, "aria-controls");
+    }
+    if (rec.activeDescID > 0) {
+      rec.el.setAttribute("aria-activedescendant", domID(rec.activeDescID));
+    } else {
+      removeAttrCompat(rec.el, "aria-activedescendant");
+    }
+  }
+
+  function reorderChildren(parentEl, childIDs) {
+    if (!parentEl || !Array.isArray(childIDs)) return;
+    let ref = parentEl.firstChild ?? null;
+    for (let i = 0; i < childIDs.length; i += 1) {
+      const childRec = ariaNodes.get(childIDs[i]);
+      if (!childRec) continue;
+      if (childRec.el === ref) {
+        ref = ref.nextSibling ?? null;
+        continue;
+      }
+      insertBeforeCompat(parentEl, childRec.el, ref);
+    }
+  }
+
+  function applyRelativeGeom(rec) {
+    const parentRec = rec.parentID > 0 ? ariaNodes.get(rec.parentID) : null;
+    const baseX = parentRec ? parentRec.winX : 0;
+    const baseY = parentRec ? parentRec.winY : 0;
+    rec.el.style.left = `${rec.winX - baseX}px`;
+    rec.el.style.top = `${rec.winY - baseY}px`;
+    rec.el.style.width = `${Math.max(0, rec.w)}px`;
+    rec.el.style.height = `${Math.max(0, rec.h)}px`;
+  }
+
+  function addAncestors(set, nodeID) {
+    let cur = nodeID;
+    const seen = new Set();
+    while (cur > 0 && !seen.has(cur)) {
+      seen.add(cur);
+      set.add(cur);
+      const rec = ariaNodes.get(cur);
+      if (!rec) break;
+      cur = rec.parentID;
+    }
+  }
+
+  function addSubtree(set, nodeID) {
+    const stack = [nodeID];
+    const seen = new Set();
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      set.add(cur);
+      const rec = ariaNodes.get(cur);
+      if (!rec) continue;
+      for (let i = 0; i < rec.childIDs.length; i += 1) {
+        stack.push(rec.childIDs[i]);
+      }
+    }
+  }
+
+  function computeModalExemptSet(modalID) {
+    const exempt = new Set();
+    if (modalID <= 0 || !ariaNodes.has(modalID)) return exempt;
+    const modalSubtree = new Set();
+    addSubtree(modalSubtree, modalID);
+    addAncestors(exempt, modalID);
+    for (const id of modalSubtree) {
+      exempt.add(id);
+      const rec = ariaNodes.get(id);
+      if (!rec) continue;
+      for (let i = 0; i < rec.ownsIDs.length; i += 1) {
+        const oid = rec.ownsIDs[i];
+        addSubtree(exempt, oid);
+        addAncestors(exempt, oid);
+      }
+    }
+    return exempt;
+  }
+
+  function applyModalInert(containerEl, exempt) {
+    const kids = containerEl?.children;
+    if (!kids || typeof kids.length !== "number") return;
+    for (let i = 0; i < kids.length; i += 1) {
+      const childEl = kids[i];
+      const cid = elToNodeID.get(childEl);
+      if (cid === undefined) continue;
+      if (!exempt.has(cid)) {
+        childEl.inert = true;
+        childEl.setAttribute("aria-hidden", "true");
+        inertElements.add(childEl);
+        continue;
+      }
+      applyModalInert(childEl, exempt);
+    }
+  }
+
+  function applyPatch(msg) {
+    if (!ariaActive || !ariaLayer || !focusArbiter.canApplyAXPresentation()) return;
+    if (!isPositiveSafeInt(msg?.patchSeq) || msg.patchSeq <= appliedPatchSeq) return;
+    if (awaitingAXReset && !msg.fullReset) return;
+    appliedPatchSeq = msg.patchSeq;
+    if (msg.fullReset) awaitingAXReset = false;
+
+    const upserts = Array.isArray(msg.upserts) ? msg.upserts : [];
+    const removes = Array.isArray(msg.removes) ? msg.removes : [];
+
+    withInternalFocusTransfer(() => {
+      const oldFocusedEl = doc ? doc.activeElement : null;
+      const hadOwnedFocusBeforeReset = Boolean(msg.fullReset && oldFocusedEl && focusArbiter.isAppOwned(oldFocusedEl));
+      if (msg.fullReset) {
+        clearLayerContent();
+      } else {
+        clearInertSet();
+      }
+      const movedParents = new Set();
+      const upsertedIDs = new Set();
+      const rootChildren = [];
+
+      // Step 1: upsert nodes, attach/order DOM, recompute relative CSS, compute exempt set.
+      for (let i = 0; i < upserts.length; i += 1) {
+        const u = upserts[i];
+        if (!u || !isPositiveSafeInt(u.id)) continue;
+        const oldRec = ariaNodes.get(u.id);
+        const wantTag = u.useRangeInput ? "input" : "div";
+        let el = oldRec ? oldRec.el : null;
+        if (!el) {
+          el = createNodeElement(u);
+        } else if (oldRec.tag !== wantTag) {
+          const nextEl = createNodeElement(u);
+          replaceElementInPlace(el, nextEl);
+          el = nextEl;
+        }
+        if (oldRec && (oldRec.winX !== u.winX || oldRec.winY !== u.winY)) {
+          movedParents.add(u.id);
+        }
+        const savedAttrs = syncElementAttrs(el, u, oldRec ? oldRec.attrs : {});
+        const rec = {
+          id: u.id,
+          parentID: isNonNegSafeInt(u.parentID) ? u.parentID : 0,
+          tag: wantTag,
+          role: typeof u.role === "string" ? u.role : "",
+          el,
+          winX: Number.isFinite(u.winX) ? u.winX : 0,
+          winY: Number.isFinite(u.winY) ? u.winY : 0,
+          w: Number.isFinite(u.w) ? u.w : 0,
+          h: Number.isFinite(u.h) ? u.h : 0,
+          actionEpoch: isNonNegSafeInt(u.actionEpoch) ? u.actionEpoch : 0,
+          focusable: Boolean(u.focusable),
+          disabled: Boolean(u.disabled),
+          useRangeInput: Boolean(u.useRangeInput),
+          attrs: savedAttrs,
+          childIDs: Array.isArray(u.childIDs) ? u.childIDs : [],
+          ownsIDs: Array.isArray(u.ownsIDs) ? u.ownsIDs : [],
+          controlsIDs: Array.isArray(u.controlsIDs) ? u.controlsIDs : [],
+          activeDescID: isNonNegSafeInt(u.activeDescID) ? u.activeDescID : 0,
+        };
+        ariaNodes.set(rec.id, rec);
+        elToNodeID.set(el, rec.id);
+        upsertedIDs.add(rec.id);
+        if (rec.parentID === 0) rootChildren.push(rec.id);
+      }
+
+      for (const id of upsertedIDs) {
+        const rec = ariaNodes.get(id);
+        if (rec && rec.childIDs.length > 0) {
+          reorderChildren(rec.el, rec.childIDs);
+        }
+      }
+      if (rootChildren.length > 0) {
+        reorderChildren(ariaLayer, rootChildren);
+      }
+
+      const geomTargets = new Set(upsertedIDs);
+      for (const pid of movedParents) {
+        const pRec = ariaNodes.get(pid);
+        if (!pRec) continue;
+        for (let i = 0; i < pRec.childIDs.length; i += 1) {
+          geomTargets.add(pRec.childIDs[i]);
+        }
+      }
+      for (const id of geomTargets) {
+        const rec = ariaNodes.get(id);
+        if (rec) applyRelativeGeom(rec);
+      }
+      for (const id of upsertedIDs) {
+        const rec = ariaNodes.get(id);
+        if (rec) syncRelationAttrs(rec);
+      }
+
+      appliedFocusNodeID = isNonNegSafeInt(msg.focusNodeID) ? msg.focusNodeID : 0;
+      appliedModalNodeID = isNonNegSafeInt(msg.modalNodeID) ? msg.modalNodeID : 0;
+      appliedModalExempt = computeModalExemptSet(appliedModalNodeID);
+
+      // Step 2: move focus using the precomputed modal exempt set before inert locks anything.
+      if (focusArbiter.canArbitrateFocus()) {
+        focusArbiter.reconcileFocus(hadOwnedFocusBeforeReset && doc?.activeElement === oldFocusedEl);
+      }
+
+      // Step 3: apply new modal inert strictly inside aria-layer, then remove retired nodes.
+      if (appliedModalNodeID > 0) {
+        applyModalInert(ariaLayer, appliedModalExempt);
+      }
+      for (let i = 0; i < removes.length; i += 1) {
+        const rid = removes[i];
+        const rec = ariaNodes.get(rid);
+        if (!rec) continue;
+        ariaNodes.delete(rid);
+        inertElements.delete(rec.el);
+        removeElementSafe(rec.el);
+      }
+    });
+  }
+
+  function clear(patchSeq) {
+    if (isStopped() || isPageUnloading()) return;
+    if (!isPositiveSafeInt(patchSeq) || patchSeq <= appliedPatchSeq) return;
+    appliedPatchSeq = patchSeq;
+    awaitingAXReset = true;
+    clearAnnounceTimers();
+    clearLayerContent();
+  }
+
+  function suspendClear() {
+    clearAnnounceTimers();
+    clearLayerContent();
+    if (ariaActive) awaitingAXReset = true;
+  }
+
+  function announce(message, assertive) {
+    if (!ariaActive || !focusArbiter.canApplyAXPresentation()) return;
+    const slotKey = assertive ? "assertive" : "polite";
+    const slotEl = assertive ? liveAssertiveEl : livePoliteEl;
+    if (!slotEl) return;
+    const text = truncateUTF8Bytes(String(message ?? ""), MAX_AX_VALUE_BYTES);
+    if (text === "") return;
+    const prevTimer = announceTimers.get(slotKey);
+    if (prevTimer !== undefined) {
+      clearTimeout(prevTimer);
+      announceTimers.delete(slotKey);
+    }
+    slotEl.textContent = "";
+    const tid = setTimeout(() => {
+      announceTimers.delete(slotKey);
+      if (ariaActive && focusArbiter.canApplyAXPresentation()) {
+        slotEl.textContent = text;
+      }
+    }, 16);
+    announceTimers.set(slotKey, tid);
+  }
+
+  function destroy(resetWatermarks) {
+    removeSentinel();
+    clearAnnounceTimers();
+    clearLayerContent();
+    if (layerAbortCtrl) {
+      layerAbortCtrl.abort();
+      layerAbortCtrl = null;
+    }
+    removeElementSafe(ariaLayer);
+    removeElementSafe(livePoliteEl);
+    removeElementSafe(liveAssertiveEl);
+    ariaLayer = null;
+    livePoliteEl = null;
+    liveAssertiveEl = null;
+    if (resetWatermarks) {
+      ariaActive = false;
+      appliedPatchSeq = 0;
+      awaitingAXReset = false;
+    }
+  }
+
+  function getFocusableTarget() {
+    if (!ariaActive || appliedFocusNodeID <= 0) return null;
+    const rec = ariaNodes.get(appliedFocusNodeID);
+    if (!rec || !rec.el || !rec.focusable || rec.disabled || rec.el.inert) return null;
+    if (rec.el.isConnected === false) return null;
+    if (appliedModalNodeID > 0 && !appliedModalExempt.has(appliedFocusNodeID)) return null;
+    return rec.el;
+  }
+
+  function isOwnNode(el) {
+    if (!el) return false;
+    if (sentinelEl && el === sentinelEl) return true;
+    return elToNodeID.has(el) && ariaNodes.has(elToNodeID.get(el));
+  }
+
+  function isRangeInputNode(el) {
+    if (!el) return false;
+    const id = elToNodeID.get(el);
+    if (id === undefined) return false;
+    const rec = ariaNodes.get(id);
+    return Boolean(rec && rec.useRangeInput);
+  }
+
+  return {
+    ensureSentinel,
+    activate,
+    applyVisible,
+    applyPatch,
+    clear,
+    suspendClear,
+    announce,
+    syncLayerGeom,
+    destroy,
+    getFocusableTarget,
+    isOwnNode,
+    isRangeInputNode,
+    isActive: () => ariaActive,
+    getNodeCount: () => ariaNodes.size,
+    hasSentinel: () => sentinelEl !== null,
+    getAnnounceTimersCount: () => announceTimers.size,
+  };
+}
+
 function sameGeom(a, b) {
   return (
     a !== null &&
@@ -1084,6 +1948,7 @@ function createTextBridge(deps) {
     withInternalFocusTransfer,
     shouldAutoFocus,
     canRestoreCanvasFocus,
+    getRestoreFocusTarget,
     onSessionChange,
     onPasteInvalidate,
   } = deps;
@@ -1148,8 +2013,9 @@ function createTextBridge(deps) {
     const c = getCanvas();
     const hadFocus = Boolean(doc && doc.activeElement === old);
     withInternalFocusTransfer(() => {
-      if (restoreCanvasFocus && hadFocus && canRestoreCanvasFocus() && c && typeof c.focus === "function") {
-        c.focus({ preventScroll: true });
+      const restoreTarget = typeof getRestoreFocusTarget === "function" ? (getRestoreFocusTarget() || c) : c;
+      if (restoreCanvasFocus && hadFocus && canRestoreCanvasFocus() && restoreTarget && typeof restoreTarget.focus === "function") {
+        restoreTarget.focus({ preventScroll: true });
       }
       old.value = "";
       old.disabled = true;
@@ -1451,6 +2317,7 @@ function createTextBridge(deps) {
 }
 
 export function createHostController(env = {}) {
+  const hostID = (nextHostInstanceID += 1);
   const win = env.win ?? (typeof window !== "undefined" ? window : null);
   const doc = env.doc ?? (typeof document !== "undefined" ? document : null);
   const isMac = detectIsMac(env, win);
@@ -1494,6 +2361,7 @@ export function createHostController(env = {}) {
   const physicalCtrlKeys = new Set();
   const suppressedPasteCodes = new Set();
   const suppressedRelayEscapeCodes = new Set();
+  const suppressedSentinelCodes = new Set();
   let safariGestureActive = false;
   let safariLastScale = 1;
   let safariGestureEndedAt = 0;
@@ -1522,6 +2390,8 @@ export function createHostController(env = {}) {
   let nextDownloadID = 0;
 
   let textBridge = null;
+  let ariaBridge = null;
+  let focusArbiter = null;
 
   function queryMedia(query) {
     if (!win || typeof win.matchMedia !== "function") return null;
@@ -1624,8 +2494,7 @@ export function createHostController(env = {}) {
   }
 
   function isStrictAppPasteTarget(el) {
-    if (el == null) return false;
-    return el === canvas || Boolean(textBridge?.isOwnNode(el));
+    return focusArbiter ? focusArbiter.isPasteTarget(el) : (el != null && (el === canvas || Boolean(textBridge?.isOwnNode(el))));
   }
 
   function isForegroundFocused() {
@@ -1685,6 +2554,7 @@ export function createHostController(env = {}) {
   }
 
   function isAppOwnedFocusTarget(el) {
+    if (focusArbiter) return focusArbiter.isAppOwned(el);
     if (el == null || el === canvas) return true;
     if (textBridge && textBridge.isOwnNode(el)) return true;
     return doc != null && (el === doc.body || el === doc.documentElement);
@@ -1693,6 +2563,7 @@ export function createHostController(env = {}) {
   function clearSuppressedTransientKeys() {
     suppressedPasteCodes.clear();
     suppressedRelayEscapeCodes.clear();
+    suppressedSentinelCodes.clear();
   }
 
   function isFileHostStopped() {
@@ -1704,14 +2575,14 @@ export function createHostController(env = {}) {
   }
 
   function restoreFocusIfAllowed() {
-    if (isFileHostStopped() || !canvasVisible || !osWindowFocused || pageSuspended) {
+    if (!focusArbiter || !focusArbiter.canArbitrateFocus()) {
       return;
     }
-    const target = textBridge ? textBridge.preferredFocusNode(canvas) : canvas;
+    const target = focusArbiter.preferredFocusNode();
     if (target && typeof target.focus === "function") {
       withInternalFocusTransfer(() => target.focus({ preventScroll: true }));
     }
-    syncFocusState();
+    syncFocusState(target);
   }
 
   function restoreFocusIfOnBody() {
@@ -1736,16 +2607,6 @@ export function createHostController(env = {}) {
   function replyFileStatus(type, opID, errCode) {
     if (isFileHostStopped()) return;
     postWorkerStructured({ type, opID, errCode });
-  }
-
-  function removeElementSafe(el) {
-    if (el && typeof el.remove === "function") {
-      try {
-        el.remove();
-      } catch {
-        // Ignore teardown removal errors.
-      }
-    }
   }
 
   function unmountRelayBar(restoreFocus) {
@@ -2496,7 +3357,7 @@ export function createHostController(env = {}) {
     }
     if (doc && doc.visibilityState !== "visible") return false;
     if (doc && typeof doc.hasFocus === "function" && !doc.hasFocus()) return false;
-    if (ev && !isCanvasKeyboardTarget(ev.target, canvas, win, doc, (el) => Boolean(textBridge?.isOwnNode(el)))) {
+    if (ev && !(focusArbiter ? focusArbiter.isKeyboardTarget(ev.target) : isCanvasKeyboardTarget(ev.target, canvas, win, doc, (el) => Boolean(textBridge?.isOwnNode(el))))) {
       return false;
     }
     return true;
@@ -2541,6 +3402,7 @@ export function createHostController(env = {}) {
     releaseAllPointersAndGestures();
     clearPendingKey();
     textBridge?.dispose();
+    ariaBridge?.destroy(true);
     canvasVisible = false;
     osWindowFocused = false;
     windowFocused = false;
@@ -2632,6 +3494,7 @@ export function createHostController(env = {}) {
     if (next === null || sameGeom(lastGeom, next)) return;
     lastGeom = next;
     textBridge?.refreshBounds();
+    ariaBridge?.syncLayerGeom();
     sendControl(encodeResize(next));
   }
 
@@ -2686,13 +3549,13 @@ export function createHostController(env = {}) {
   function handlePointerDown(ev) {
     if (!canAcceptPointerOrWheel()) return;
     clearPendingKey();
-    const target = textBridge ? textBridge.preferredFocusNode(canvas) : canvas;
+    const target = focusArbiter ? focusArbiter.preferredFocusNode() : (textBridge ? textBridge.preferredFocusNode(canvas) : canvas);
     if (doc && doc.activeElement !== target && target && typeof target.focus === "function") {
-      target.focus({ preventScroll: true });
+      withInternalFocusTransfer(() => target.focus({ preventScroll: true }));
       if (typeof doc.hasFocus === "function") {
         osWindowFocused = doc.hasFocus();
       }
-      syncFocusState();
+      syncFocusState(target);
     }
     handleResize();
     const rect = readCanvasRect();
@@ -2943,6 +3806,13 @@ export function createHostController(env = {}) {
   function handleKeyDown(ev) {
     trackPhysicalCtrl(ev, true);
     const kdCode = typeof ev?.code === "string" ? ev.code : "";
+    if (kdCode !== "" && suppressedSentinelCodes.has(kdCode)) {
+      if (ev?.repeat) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        return;
+      }
+      suppressedSentinelCodes.delete(kdCode);
+    }
     const composingEscape = isComposingKey(ev) || Boolean(textBridge?.isComposing());
     if (!isFileHostStopped() && !pageSuspended && !composingEscape) {
       if (kdCode !== "" && suppressedRelayEscapeCodes.has(kdCode)) {
@@ -2962,6 +3832,9 @@ export function createHostController(env = {}) {
       }
     }
     if (!canHandleKeyboard(ev)) return;
+    if (ariaBridge?.isRangeInputNode(ev?.target) && isRangeStepPrevented(ev, isMac)) {
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+    }
     const bridgeTarget = textBridge?.isActive() ? textBridge.preferredFocusNode(canvas) : null;
     const bridgeActive = Boolean(
       bridgeTarget &&
@@ -3010,6 +3883,9 @@ export function createHostController(env = {}) {
   function handleKeyUp(ev) {
     trackPhysicalCtrl(ev, false);
     const upCode = typeof ev?.code === "string" ? ev.code : "";
+    if (upCode !== "" && suppressedSentinelCodes.delete(upCode)) {
+      return;
+    }
     if (upCode !== "" && suppressedRelayEscapeCodes.delete(upCode)) {
       return;
     }
@@ -3471,7 +4347,7 @@ export function createHostController(env = {}) {
   }
 
   function handleCanvasMouseDown(ev) {
-    if (!finalized && !fatalShown && canvasVisible && textBridge?.isOwnNode(doc?.activeElement)) {
+    if (!finalized && !fatalShown && canvasVisible && (focusArbiter ? focusArbiter.isOwnNode(doc?.activeElement) : textBridge?.isOwnNode(doc?.activeElement))) {
       if (typeof ev?.preventDefault === "function") ev.preventDefault();
       return;
     }
@@ -3534,6 +4410,7 @@ export function createHostController(env = {}) {
     if (!win || typeof win.addEventListener !== "function") return;
     win.addEventListener("focus", () => {
       osWindowFocused = true;
+      focusArbiter?.reconcileFocus();
       syncFocusState();
       sendLocaleIfChanged();
     }, { signal });
@@ -3560,14 +4437,18 @@ export function createHostController(env = {}) {
         releaseAllPointersAndGestures();
         clearPendingKey();
         textBridge?.deactivate(false);
-        if (persisted && relayBar) {
-          dismissRelayBar(FILE_ERR_ABORTED, false);
+        if (persisted) {
+          ariaBridge?.suspendClear();
+          if (relayBar) {
+            dismissRelayBar(FILE_ERR_ABORTED, false);
+          }
         }
         const phase = persisted ? LIFECYCLE_SUSPEND : LIFECYCLE_UNLOAD;
         sendControl(encodePageLifecycle(phase, false));
         if (!persisted) {
           // Synchronous main-thread release; Worker/Go cleanup is best-effort on hard kill (D2929).
           pageUnloading = true;
+          ariaBridge?.destroy(false);
           releaseAllFileResourcesSync();
         }
       },
@@ -3622,8 +4503,8 @@ export function createHostController(env = {}) {
         (ev) => {
           if (internalFocusTransfer > 0) return;
           if (typeof doc.hasFocus === "function") osWindowFocused = doc.hasFocus();
-          if (!finalized && !fatalShown && canvasVisible && osWindowFocused && ev?.target === canvas && textBridge?.isActive()) {
-            const preferred = textBridge.preferredFocusNode(canvas);
+          if (focusArbiter?.canArbitrateFocus() && ev?.target === canvas) {
+            const preferred = focusArbiter.preferredFocusNode();
             if (preferred && preferred !== canvas && typeof preferred.focus === "function") {
               withInternalFocusTransfer(() => preferred.focus({ preventScroll: true }));
               syncFocusState(preferred);
@@ -3698,10 +4579,12 @@ export function createHostController(env = {}) {
     }
     canvas.style.visibility = visible ? "visible" : "hidden";
     canvas.style.pointerEvents = visible ? "auto" : "none";
+    ariaBridge?.applyVisible(visible);
     if (visible) {
       if (doc && typeof doc.hasFocus === "function") {
         osWindowFocused = doc.hasFocus();
       }
+      focusArbiter?.reconcileFocus();
       syncFocusState();
     }
   }
@@ -3719,13 +4602,13 @@ export function createHostController(env = {}) {
         applyVisible(Boolean(msg.visible));
         break;
       case "focus": {
-        const target = textBridge ? textBridge.preferredFocusNode(canvas) : canvas;
+        const target = focusArbiter ? focusArbiter.preferredFocusNode() : (textBridge ? textBridge.preferredFocusNode(canvas) : canvas);
         if (!fatalShown && target && typeof target.focus === "function") {
-          target.focus({ preventScroll: true });
+          withInternalFocusTransfer(() => target.focus({ preventScroll: true }));
           if (doc && typeof doc.hasFocus === "function") {
             osWindowFocused = doc.hasFocus();
           }
-          syncFocusState();
+          syncFocusState(target);
         }
         break;
       }
@@ -3734,6 +4617,15 @@ export function createHostController(env = {}) {
         break;
       case "setTextInput":
         if (!fatalShown && !(pageSuspended && msg.active)) textBridge?.applySnapshot(msg);
+        break;
+      case "axApplyPatch":
+        ariaBridge?.applyPatch(msg);
+        break;
+      case "axClear":
+        ariaBridge?.clear(msg.patchSeq);
+        break;
+      case "axAnnounce":
+        ariaBridge?.announce(msg.message, Boolean(msg.assertive));
         break;
       case "writeClipboard":
         if (!fatalShown) {
@@ -3831,6 +4723,20 @@ export function createHostController(env = {}) {
 
   function start() {
     ensureCanvas();
+    focusArbiter = createFocusArbiter({
+      doc,
+      win,
+      getCanvas: () => canvas,
+      getTextBridge: () => textBridge,
+      getAriaBridge: () => ariaBridge,
+      isStopped: () => finalized || fatalShown,
+      isCanvasVisible: () => canvasVisible,
+      isPageSuspended: () => pageSuspended,
+      isPageUnloading: () => pageUnloading,
+      isOSWindowFocused: () => osWindowFocused,
+      withInternalFocusTransfer,
+      syncFocusState,
+    });
     textBridge = createTextBridge({
       win,
       doc,
@@ -3842,14 +4748,34 @@ export function createHostController(env = {}) {
       clearPendingKey,
       consumePendingKey,
       withInternalFocusTransfer,
-      shouldAutoFocus: () => !finalized && !fatalShown && canvasVisible && osWindowFocused && isAppOwnedFocusTarget(doc ? doc.activeElement : null),
-      canRestoreCanvasFocus: () => !finalized && !fatalShown && canvasVisible && osWindowFocused,
+      shouldAutoFocus: () => focusArbiter.canArbitrateFocus() && focusArbiter.isAppOwned(doc ? doc.activeElement : null),
+      canRestoreCanvasFocus: () => focusArbiter.canArbitrateFocus(),
+      getRestoreFocusTarget: () => focusArbiter.preferredFocusNode(),
       onSessionChange: () => {
         lastStrictPasteTarget = isStrictAppPasteTarget(doc ? doc.activeElement : null) ? doc.activeElement : null;
         bumpPasteTargetEpoch();
+        focusArbiter.reconcileFocus();
       },
       onPasteInvalidate: () => bumpPasteTargetEpoch(),
     });
+    ariaBridge = createAriaBridge({
+      hostID,
+      doc,
+      getCanvas: () => canvas,
+      getContainer: () => container,
+      readCanvasRect,
+      getLastGeom: () => lastGeom,
+      sendControl,
+      focusArbiter,
+      isStopped: () => finalized || fatalShown,
+      isPageUnloading: () => pageUnloading,
+      isInternalFocusTransfer: () => internalFocusTransfer > 0,
+      setOSWindowFocused: (v) => { osWindowFocused = Boolean(v); },
+      recordSuppressedSentinelCode: (code) => suppressedSentinelCodes.add(code),
+      withInternalFocusTransfer,
+      syncFocusState,
+    });
+    ariaBridge.ensureSentinel();
     mediaQueries = MEDIA_PREFS_QUERIES.map((q) => queryMedia(q));
     const prefsBuf = encodeSystemPrefs(samplePrefsFlags(), 1.0);
     lastSentPrefs = new Uint8Array(prefsBuf).slice();
@@ -3927,6 +4853,10 @@ export function createHostController(env = {}) {
         relayActive: relayBar !== null,
         downloadBarActive: hasActiveDownloadBar(),
         downloadBarCount: countActiveDownloadBar(),
+        ariaActive: Boolean(ariaBridge?.isActive()),
+        ariaNodeCount: ariaBridge ? ariaBridge.getNodeCount() : 0,
+        hasSentinel: Boolean(ariaBridge?.hasSentinel()),
+        announceTimersCount: ariaBridge ? ariaBridge.getAnnounceTimersCount() : 0,
       };
     },
   };

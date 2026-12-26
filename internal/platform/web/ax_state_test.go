@@ -1,0 +1,543 @@
+package web
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+func newActiveAXState() *webAXState {
+	return &webAXState{active: true, needsFullReset: true}
+}
+
+func upsertByID(p axPatch, id uint32) (axPatchUpsert, bool) {
+	for i := range p.upserts {
+		if p.upserts[i].id == id {
+			return p.upserts[i], true
+		}
+	}
+	return axPatchUpsert{}, false
+}
+
+func upsertBySemID(s *webAXState, p axPatch, semID string) (axPatchUpsert, bool) {
+	e := s.bySemanticID[semID]
+	if e == nil {
+		return axPatchUpsert{}, false
+	}
+	return upsertByID(p, e.id)
+}
+
+func TestAX63RoleMatrixAndAttributeRules(t *testing.T) {
+	roles := []struct {
+		node     platform.AXNode
+		wantRole string
+		check    func(t *testing.T, u axPatchUpsert)
+	}{
+		{node: platform.AXNode{Role: "window"}, wantRole: ""},
+		{node: platform.AXNode{Role: "scrollarea"}, wantRole: ""},
+		{node: platform.AXNode{Role: "statictext", Label: "L", Value: "V", Checked: -1}, wantRole: "", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if u.text != "L V" || u.attrs["aria-label"] != "" {
+				t.Fatalf("statictext = %+v", u)
+			}
+		}},
+		{node: platform.AXNode{Role: "text", Label: "Only", Checked: -1}, wantRole: "", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if u.text != "Only" {
+				t.Fatalf("text = %q", u.text)
+			}
+		}},
+		{node: platform.AXNode{Role: "button", Label: "Toggle", Checked: 2}, wantRole: "button", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if u.attrs["aria-pressed"] != "mixed" {
+				t.Fatalf("button aria-pressed = %q, want mixed", u.attrs["aria-pressed"])
+			}
+			if _, has := u.attrs["aria-checked"]; has {
+				t.Fatalf("button must not emit aria-checked: %v", u.attrs)
+			}
+		}},
+		{node: platform.AXNode{Role: "checkbox", Label: "C", Checked: 1}, wantRole: "checkbox", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if u.attrs["aria-checked"] != "true" {
+				t.Fatalf("checkbox aria-checked = %q", u.attrs["aria-checked"])
+			}
+		}},
+		{node: platform.AXNode{Role: "switch", Label: "S", Checked: 2}, wantRole: "switch", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if u.attrs["aria-checked"] != "false" {
+				t.Fatalf("switch must not emit mixed, got %q", u.attrs["aria-checked"])
+			}
+		}},
+		{node: platform.AXNode{Role: "radio", Checked: 1}, wantRole: "radio"},
+		{node: platform.AXNode{Role: "radiogroup"}, wantRole: "radiogroup"},
+		{node: platform.AXNode{Role: "heading", Level: 3}, wantRole: "heading", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if u.attrs["aria-level"] != "3" {
+				t.Fatalf("heading level = %q", u.attrs["aria-level"])
+			}
+		}},
+		{node: platform.AXNode{Role: "heading", Level: 0}, wantRole: "heading", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if _, has := u.attrs["aria-level"]; has {
+				t.Fatalf("heading Level=0 must omit aria-level")
+			}
+		}},
+		{node: platform.AXNode{Role: "document"}, wantRole: "document"},
+		{node: platform.AXNode{Role: "article"}, wantRole: "article"},
+		{node: platform.AXNode{Role: "paragraph"}, wantRole: "paragraph"},
+		{node: platform.AXNode{Role: "blockquote"}, wantRole: "blockquote"},
+		{node: platform.AXNode{Role: "code"}, wantRole: "code"},
+		{node: platform.AXNode{Role: "list"}, wantRole: "list"},
+		{node: platform.AXNode{Role: "listbox"}, wantRole: "listbox"},
+		{node: platform.AXNode{Role: "row", Index: new(0), Count: new(5)}, wantRole: "row", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if u.attrs["aria-posinset"] != "1" || u.attrs["aria-setsize"] != "5" || u.attrs["aria-selected"] != "false" {
+				t.Fatalf("row attrs = %v", u.attrs)
+			}
+		}},
+		{node: platform.AXNode{Role: "option"}, wantRole: "option"},
+		{node: platform.AXNode{Role: "listitem"}, wantRole: "listitem"},
+		{node: platform.AXNode{Role: "tree"}, wantRole: "tree"},
+		{node: platform.AXNode{Role: "treeitem", Level: 2, Expanded: new(true)}, wantRole: "treeitem"},
+		{node: platform.AXNode{Role: "table"}, wantRole: "table"},
+		{node: platform.AXNode{Role: "treegrid"}, wantRole: "treegrid"},
+		{node: platform.AXNode{Role: "grid"}, wantRole: "grid"},
+		{node: platform.AXNode{Role: "gridcell"}, wantRole: "gridcell"},
+		{node: platform.AXNode{Role: "cell"}, wantRole: "cell"},
+		{node: platform.AXNode{Role: "columnheader"}, wantRole: "columnheader"},
+		{node: platform.AXNode{Role: "textfield", Value: "secret", ValueText: "masked", Secure: true, Actions: []string{"set_value"}}, wantRole: "textbox", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if u.text != "" || u.attrs["aria-valuetext"] != "" || u.attrs["aria-roledescription"] != "password" {
+				t.Fatalf("secure textfield leaked value: %+v", u)
+			}
+		}},
+		{node: platform.AXNode{Role: "textfield", Value: "hi", ValueText: "vt", Multiline: true, Actions: []string{"set_value"}}, wantRole: "textbox", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if u.text != "hi" || u.attrs["aria-multiline"] != "true" {
+				t.Fatalf("multiline textbox = %+v", u)
+			}
+			if _, has := u.attrs["aria-valuetext"]; has {
+				t.Fatalf("textbox must not emit aria-valuetext: %v", u.attrs)
+			}
+		}},
+		{node: platform.AXNode{Role: "searchbox", Value: "q", ValueText: "vt", Actions: []string{"set_value"}}, wantRole: "searchbox", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if u.attrs["aria-multiline"] != "false" {
+				t.Fatalf("single-line searchbox must set aria-multiline=false")
+			}
+			if _, has := u.attrs["aria-valuetext"]; has {
+				t.Fatalf("searchbox must not emit aria-valuetext")
+			}
+		}},
+		{node: platform.AXNode{Role: "combobox", Value: "x", ValueText: "vt", Children: []*platform.AXNode{{ID: "cb-kid", Role: "statictext", Label: "K"}}}, wantRole: "combobox", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if u.text != "" {
+				t.Fatalf("combobox with children must not write textContent, got %q", u.text)
+			}
+			if _, has := u.attrs["aria-valuetext"]; has {
+				t.Fatalf("combobox must not emit aria-valuetext")
+			}
+		}},
+		{node: platform.AXNode{Role: "datefield", Actions: []string{"set_value"}, ValueText: "bad"}, wantRole: "textbox", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if _, has := u.attrs["aria-valuetext"]; has {
+				t.Fatalf("editable datefield must not emit aria-valuetext")
+			}
+			if u.attrs["aria-roledescription"] != "date field" {
+				t.Fatalf("datefield roledescription = %q", u.attrs["aria-roledescription"])
+			}
+		}},
+		{node: platform.AXNode{Role: "timefield"}, wantRole: "group"},
+		{node: platform.AXNode{Role: "daterangefield"}, wantRole: "group"},
+		{node: platform.AXNode{Role: "colorwell", Editable: true}, wantRole: "textbox"},
+		{node: platform.AXNode{Role: "slider", Value: "5", ValueText: "5%", Min: new(0.0), Max: new(10.0), Actions: []string{"set_value"}}, wantRole: "slider", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if !u.useRangeInput || u.tag != "input" || u.attrs["aria-valuetext"] != "5%" {
+				t.Fatalf("slider = %+v", u)
+			}
+		}},
+		{node: platform.AXNode{Role: "spinbutton", Value: "2", Min: new(0.0), Max: new(5.0)}, wantRole: "spinbutton"},
+		{node: platform.AXNode{Role: "progressbar", Value: "50", Min: new(0.0), Max: new(100.0)}, wantRole: "progressbar"},
+		{node: platform.AXNode{Role: "image", Label: "Logo"}, wantRole: "img"},
+		{node: platform.AXNode{Role: "link", Label: "Docs"}, wantRole: "link"},
+		{node: platform.AXNode{Role: "tablist"}, wantRole: "tablist"},
+		{node: platform.AXNode{Role: "tab", Selected: true}, wantRole: "tab"},
+		{node: platform.AXNode{Role: "tabpanel"}, wantRole: "tabpanel"},
+		{node: platform.AXNode{Role: "toolbar"}, wantRole: "toolbar"},
+		{node: platform.AXNode{Role: "separator", Min: new(10.0), Max: new(90.0), Value: "30", ValueText: "30px"}, wantRole: "separator", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if u.attrs["aria-valuemin"] != "10" || u.attrs["aria-valuemax"] != "90" || u.attrs["aria-valuenow"] != "30" || u.attrs["aria-valuetext"] != "30px" {
+				t.Fatalf("splitter attrs = %v", u.attrs)
+			}
+		}},
+		{node: platform.AXNode{Role: "menu"}, wantRole: "menu"},
+		{node: platform.AXNode{Role: "menuitem"}, wantRole: "menuitem"},
+		{node: platform.AXNode{Role: "menuitemcheckbox", Checked: 1}, wantRole: "menuitemcheckbox"},
+		{node: platform.AXNode{Role: "menuitemradio", Checked: 2}, wantRole: "menuitemradio", check: func(t *testing.T, u axPatchUpsert) {
+			t.Helper()
+			if u.attrs["aria-checked"] != "false" {
+				t.Fatalf("menuitemradio must not emit mixed, got %q", u.attrs["aria-checked"])
+			}
+		}},
+		{node: platform.AXNode{Role: "menubar"}, wantRole: "menubar"},
+		{node: platform.AXNode{Role: "dialog", Modal: true}, wantRole: "dialog"},
+		{node: platform.AXNode{Role: "alertdialog"}, wantRole: "alertdialog"},
+		{node: platform.AXNode{Role: "alert"}, wantRole: "alert"},
+		{node: platform.AXNode{Role: "status"}, wantRole: "status"},
+		{node: platform.AXNode{Role: "banner"}, wantRole: "banner"},
+		{node: platform.AXNode{Role: "navigation"}, wantRole: "navigation"},
+		{node: platform.AXNode{Role: "main"}, wantRole: "main"},
+		{node: platform.AXNode{Role: "complementary"}, wantRole: "complementary"},
+		{node: platform.AXNode{Role: "contentinfo"}, wantRole: "contentinfo"},
+		{node: platform.AXNode{Role: "search"}, wantRole: "search"},
+		{node: platform.AXNode{Role: "region", Label: "Main"}, wantRole: "region"},
+		{node: platform.AXNode{Role: "region"}, wantRole: ""},
+		{node: platform.AXNode{Role: "form", Label: "Login"}, wantRole: "form"},
+		{node: platform.AXNode{Role: "form"}, wantRole: ""},
+		{node: platform.AXNode{Role: "group", Label: "Box"}, wantRole: "group"},
+		{node: platform.AXNode{Role: "group"}, wantRole: ""},
+		{node: platform.AXNode{Role: "unknown_custom"}, wantRole: ""},
+	}
+
+	for i, tc := range roles {
+		s := newActiveAXState()
+		n := tc.node
+		n.ID = fmt.Sprintf("n%d", i)
+		n.X = float32(math.NaN())
+		n.Y = float32(math.Inf(1))
+		n.W = -5
+		n.H = float32(math.Inf(-1))
+		if n.Role != "button" && n.Role != "checkbox" && n.Role != "switch" && n.Role != "radio" && n.Role != "menuitemcheckbox" && n.Role != "menuitemradio" {
+			n.Checked = -1
+		}
+		patch, ok, overflow := s.sync(&n)
+		if !ok || overflow {
+			t.Fatalf("case %d (%s): sync failed ok=%t overflow=%t", i, n.Role, ok, overflow)
+		}
+		u, found := upsertBySemID(s, patch, n.ID)
+		if !found {
+			t.Fatalf("case %d (%s): missing upsert", i, n.Role)
+		}
+		if u.role != tc.wantRole {
+			t.Fatalf("case %d (%s): role = %q, want %q", i, n.Role, u.role, tc.wantRole)
+		}
+		if u.winX != 0 || u.winY != 0 || u.w != 0 || u.h != 0 {
+			t.Fatalf("case %d (%s): geometry not sanitized: %v,%v,%v,%v", i, n.Role, u.winX, u.winY, u.w, u.h)
+		}
+		if tc.check != nil {
+			tc.check(t, u)
+		}
+	}
+
+	// webview is skipped completely.
+	s := newActiveAXState()
+	root := &platform.AXNode{
+		ID:   "win",
+		Role: "window",
+		Children: []*platform.AXNode{
+			{ID: "wv", Role: "webview", Children: []*platform.AXNode{{ID: "wv-kid", Role: "button"}}},
+		},
+	}
+	patch, ok, _ := s.sync(root)
+	if !ok || len(patch.upserts) != 1 || s.bySemanticID["wv"] != nil || s.bySemanticID["wv-kid"] != nil {
+		t.Fatalf("webview must be skipped: %+v", patch)
+	}
+}
+
+func TestAXStaticListAndTableElevationAndHeaderOffsets(t *testing.T) {
+	// Dynamic Selected alone must NOT promote plain list to listbox.
+	s := newActiveAXState()
+	plainList := &platform.AXNode{
+		ID: "l-static", Role: "list",
+		Children: []*platform.AXNode{{ID: "r1", Role: "row", Selected: true}},
+	}
+	p, ok, _ := s.sync(plainList)
+	if !ok {
+		t.Fatal("sync plainList failed")
+	}
+	if u, _ := upsertBySemID(s, p, "l-static"); u.role != "list" {
+		t.Fatalf("Selected-only list promoted to %q", u.role)
+	}
+	if u, _ := upsertBySemID(s, p, "r1"); u.role != "listitem" {
+		t.Fatalf("row in static list got %q, want listitem", u.role)
+	}
+
+	// Pure static predicates (press, deselect, HighlightableSuggestion, Multiselectable) promote to listbox.
+	for _, tc := range []*platform.AXNode{
+		{ID: "lp", Role: "list", Children: []*platform.AXNode{{ID: "rp", Role: "row", Actions: []string{"press"}}}},
+		{ID: "ld", Role: "list", Children: []*platform.AXNode{{ID: "rd", Role: "row", Actions: []string{"deselect"}}}},
+		{ID: "lh", Role: "list", Children: []*platform.AXNode{{ID: "rh", Role: "row", HighlightableSuggestion: true}}},
+		{ID: "lm", Role: "list", Multiselectable: true, Children: []*platform.AXNode{{ID: "rm", Role: "row"}}},
+		{ID: "lexplicit", Role: "listbox", Children: []*platform.AXNode{{ID: "rexplicit", Role: "row"}}},
+	} {
+		st := newActiveAXState()
+		pp, _, _ := st.sync(tc)
+		if u, _ := upsertBySemID(st, pp, tc.ID); u.role != "listbox" {
+			t.Fatalf("list %s got %q, want listbox", tc.ID, u.role)
+		}
+		if u, _ := upsertBySemID(st, pp, tc.Children[0].ID); u.role != "option" {
+			t.Fatalf("row %s got %q, want option", tc.Children[0].ID, u.role)
+		}
+	}
+
+	// Interactive table -> grid, dataList & hasTableContent wrapper -> role="none" with stripped tabindex/global ARIA,
+	// auxiliary group untouched, headerCount shifts rowindex & rowcount, focusProxyID delegates ActionFocus.
+	auxGrp := &platform.AXNode{ID: "aux", Role: "group", Label: "Summary"}
+	dataRow := &platform.AXNode{
+		ID: "drow0", Role: "row", Index: new(0),
+		Children: []*platform.AXNode{{ID: "c0", Role: "cell", Label: "A", Actions: []string{"press"}}},
+	}
+	dataList := &platform.AXNode{
+		ID: "dlist", Role: "list", Label: "ShouldStrip", Focused: true, Count: new(10),
+		Actions: []string{"focus"}, Children: []*platform.AXNode{dataRow},
+	}
+	headerRow := &platform.AXNode{
+		ID: "hrow", Role: "row",
+		Children: []*platform.AXNode{{ID: "h0", Role: "columnheader", Label: "Col0"}},
+	}
+	wrapper := &platform.AXNode{
+		ID: "wrap", Role: "scrollarea", Label: "WrapStrip", Scroller: true,
+		Children: []*platform.AXNode{dataList},
+	}
+	tbl := &platform.AXNode{
+		ID: "tbl", Role: "table", Label: "Users",
+		Children: []*platform.AXNode{headerRow, wrapper, auxGrp},
+	}
+	s2 := newActiveAXState()
+	p2, ok, _ := s2.sync(tbl)
+	if !ok {
+		t.Fatal("sync tbl failed")
+	}
+	tu, _ := upsertBySemID(s2, p2, "tbl")
+	if tu.role != "grid" || !tu.focusable || tu.attrs["aria-rowcount"] != "11" || tu.attrs["aria-colcount"] != "1" {
+		t.Fatalf("table upsert = %+v", tu)
+	}
+	wu, _ := upsertBySemID(s2, p2, "wrap")
+	du, _ := upsertBySemID(s2, p2, "dlist")
+	if wu.role != "none" || wu.focusable || len(wu.attrs) != 0 {
+		t.Fatalf("wrapper not stripped: %+v", wu)
+	}
+	if du.role != "none" || du.focusable || len(du.attrs) != 0 {
+		t.Fatalf("dataList not stripped: %+v", du)
+	}
+	au, _ := upsertBySemID(s2, p2, "aux")
+	if au.role != "group" || au.attrs["aria-label"] != "Summary" {
+		t.Fatalf("aux group was wrongly stripped: %+v", au)
+	}
+	ru, _ := upsertBySemID(s2, p2, "drow0")
+	if ru.attrs["aria-rowindex"] != "2" {
+		t.Fatalf("data row aria-rowindex = %q, want 2 (1-based after 1 header)", ru.attrs["aria-rowindex"])
+	}
+	cu, _ := upsertBySemID(s2, p2, "c0")
+	if cu.role != "gridcell" || cu.attrs["aria-colindex"] != "1" {
+		t.Fatalf("gridcell = %+v", cu)
+	}
+	// Focus proxy forwards ActionFocus from table (even without semanticID on table).
+	tbl.ID = ""
+	s3 := newActiveAXState()
+	_, _, _ = s3.sync(tbl)
+	rootEntry := s3.byID[s3.rootChildIDs[0]]
+	tid, act, allowed := s3.resolveAction(rootEntry.id, rootEntry.actionEpoch, AXActionFocus)
+	if !allowed || tid != "dlist" || act != "focus" {
+		t.Fatalf("focusProxy resolveAction = (%q, %q, %t), want (dlist, focus, true)", tid, act, allowed)
+	}
+
+	// treegrid always keeps role="treegrid" and maps cells to gridcell.
+	tg := &platform.AXNode{
+		ID: "tg", Role: "treegrid",
+		Children: []*platform.AXNode{{ID: "tgr", Role: "row", Children: []*platform.AXNode{{ID: "tgc", Role: "cell"}}}},
+	}
+	s4 := newActiveAXState()
+	p4, _, _ := s4.sync(tg)
+	if u, _ := upsertBySemID(s4, p4, "tg"); u.role != "treegrid" {
+		t.Fatalf("treegrid mutated to %q", u.role)
+	}
+	if u, _ := upsertBySemID(s4, p4, "tgc"); u.role != "gridcell" {
+		t.Fatalf("treegrid cell got %q, want gridcell", u.role)
+	}
+}
+
+func TestAXDirtyParentsSubtreeSkipAndMoveAndModalPopup(t *testing.T) {
+	leaf := &platform.AXNode{ID: "leaf", Role: "button", Label: "L", Actions: []string{"press"}}
+	branch := &platform.AXNode{ID: "branch", Role: "group", Label: "B", Children: []*platform.AXNode{leaf}}
+	root := &platform.AXNode{ID: "root", Role: "window", Children: []*platform.AXNode{branch}}
+
+	s := newActiveAXState()
+	p1, ok, _ := s.sync(root)
+	if !ok || !p1.fullReset || len(p1.upserts) != 3 {
+		t.Fatalf("initial sync = %+v", p1)
+	}
+	// Identical pointer tree emits no diff and keeps skipped descendants alive.
+	if p2, send, _ := s.sync(root); send {
+		t.Fatalf("expected no-op diff on identical tree, got %+v", p2)
+	}
+	if s.bySemanticID["leaf"] == nil {
+		t.Fatal("skipped descendant was mistakenly retired")
+	}
+
+	// Focus-only change (no upsert/remove property diff) must still emit a patch carrying new focusNodeID.
+	leafFocused := *leaf
+	leafFocused.Focused = true
+	branchFocus := &platform.AXNode{ID: "branch", Role: "group", Label: "B", Children: []*platform.AXNode{&leafFocused}}
+	rootFocus := &platform.AXNode{ID: "root", Role: "window", Children: []*platform.AXNode{branchFocus}}
+	pFocus, sendFocus, _ := s.sync(rootFocus)
+	if !sendFocus || pFocus.focusNodeID != s.bySemanticID["leaf"].id {
+		t.Fatalf("focus-only change must emit patch with focusNodeID=%d, got send=%t patch=%+v",
+			s.bySemanticID["leaf"].id, sendFocus, pFocus)
+	}
+
+	// Reorder + move leaf out to a sibling container (dirtyParents marks ancestors).
+	branchMoved := &platform.AXNode{ID: "branch", Role: "group", Label: "B"}
+	sib := &platform.AXNode{ID: "sib", Role: "group", Label: "S", Children: []*platform.AXNode{leaf}}
+	root2 := &platform.AXNode{ID: "root", Role: "window", Children: []*platform.AXNode{sib, branchMoved}}
+	p3, send, _ := s.sync(root2)
+	if !send || p3.fullReset {
+		t.Fatalf("expected incremental patch, got send=%t fullReset=%t", send, p3.fullReset)
+	}
+	if ru, found := upsertBySemID(s, p3, "root"); !found || ru.childIDs[0] != s.bySemanticID["sib"].id {
+		t.Fatalf("reordered root childIDs missing: %+v", ru)
+	}
+
+	// Nested + sibling modal picks subtreeFocusedModalID over unfocused modal; cross-subtree treegrid popup exempt.
+	opt2 := &platform.AXNode{ID: "opt2", Role: "row", Label: "Opt2", Actions: []string{"select"}}
+	popup := &platform.AXNode{ID: "pop", Role: "treegrid", Children: []*platform.AXNode{opt2}}
+	cb := &platform.AXNode{ID: "cb", Role: "combobox", Label: "Pick", Focused: true, ActiveDescendantID: "opt2"}
+	m1 := &platform.AXNode{ID: "m1", Role: "dialog", Modal: true, Children: []*platform.AXNode{&platform.AXNode{ID: "bgbtn", Role: "button", Actions: []string{"press"}}}}
+	m2 := &platform.AXNode{ID: "m2", Role: "dialog", Modal: true, Children: []*platform.AXNode{cb}}
+	outside := &platform.AXNode{ID: "out", Role: "button", Actions: []string{"press"}}
+	mroot := &platform.AXNode{ID: "mroot", Role: "window", Children: []*platform.AXNode{m1, m2, popup, outside}}
+
+	sm := newActiveAXState()
+	pm, ok, _ := sm.sync(mroot)
+	if !ok {
+		t.Fatal("modal sync failed")
+	}
+	if pm.modalNodeID != sm.bySemanticID["m2"].id {
+		t.Fatalf("modalNodeID = %d, want m2=%d", pm.modalNodeID, sm.bySemanticID["m2"].id)
+	}
+	cbu, _ := upsertBySemID(sm, pm, "cb")
+	if len(cbu.ownsIDs) != 1 || cbu.ownsIDs[0] != sm.bySemanticID["pop"].id || len(cbu.controlsIDs) != 1 {
+		t.Fatalf("combobox owns/controls = %+v", cbu)
+	}
+	if !sm.isAllowedByModal(sm.bySemanticID["opt2"].id) {
+		t.Fatal("opt2 inside cross-subtree treegrid popup must be allowed by modal guard")
+	}
+	if sm.isAllowedByModal(sm.bySemanticID["out"].id) {
+		t.Fatal("outside button must be blocked by modal guard")
+	}
+}
+
+func TestAXTruncatedPinnedCriticalPathAndOverflow(t *testing.T) {
+	kids := make([]*platform.AXNode, 0, MaxAXNodes+5)
+	for i := range MaxAXNodes + 3 {
+		kids = append(kids, &platform.AXNode{ID: fmt.Sprintf("k%d", i), Role: "statictext", Label: "x"})
+	}
+	// Place focused target past MaxAXNodes so first pass truncates it.
+	crit := &platform.AXNode{ID: "crit", Role: "button", Label: "Critical", Focused: true, Actions: []string{"press"}}
+	kids = append(kids, crit)
+	root := &platform.AXNode{ID: "root", Role: "window", Children: kids}
+
+	s := newActiveAXState()
+	p, ok, overflow := s.sync(root)
+	if !ok || overflow {
+		t.Fatalf("pinned sync failed ok=%t overflow=%t", ok, overflow)
+	}
+	if !p.fullReset || p.focusNodeID == 0 || s.bySemanticID["crit"] == nil {
+		t.Fatalf("expected fullReset including critical focused target, got fullReset=%t focus=%d", p.fullReset, p.focusNodeID)
+	}
+	if len(s.byID) > MaxAXNodes {
+		t.Fatalf("surviving nodes = %d exceeds MaxAXNodes=%d", len(s.byID), MaxAXNodes)
+	}
+
+	// patchSeq overflow fails closed.
+	s.patchSeq = maxSafeJSInt
+	_, send, ov := s.sync(&platform.AXNode{ID: "root2", Role: "window"})
+	if send || !ov {
+		t.Fatalf("patchSeq overflow expected (send=false, overflow=true), got (%t, %t)", send, ov)
+	}
+}
+
+func TestAXActionEpochActionsAndSetValue(t *testing.T) {
+	s := newActiveAXState()
+	item := &platform.AXNode{
+		ID: "it", Role: "option", Label: "A",
+		HighlightableSuggestion: true,
+		Expanded:                new(false),
+		Actions:                 []string{"select", "deselect", "toggle", "press", "expand", "collapse", "increment", "decrement"},
+	}
+	slider := &platform.AXNode{
+		ID: "sl", Role: "slider", Value: "5", Min: new(0.0), Max: new(10.0),
+		Actions: []string{"set_value"},
+	}
+	tf := &platform.AXNode{
+		ID: "tf", Role: "textfield", Value: "abc", Actions: []string{"set_value"},
+	}
+	root := &platform.AXNode{ID: "r", Role: "window", Children: []*platform.AXNode{item, slider, tf}}
+	_, _, _ = s.sync(root)
+
+	itE := s.bySemanticID["it"]
+	ep1 := itE.actionEpoch
+	if _, act, ok := s.resolveAction(itE.id, ep1, AXActionClick); !ok || act != "highlight_suggestion" {
+		t.Fatalf("click priority got (%q, %t), want highlight_suggestion", act, ok)
+	}
+	if _, act, ok := s.resolveAction(itE.id, ep1, AXActionExpand); !ok || act != "expand" {
+		t.Fatalf("expand got (%q, %t)", act, ok)
+	}
+	if _, _, ok := s.resolveAction(itE.id, ep1, AXActionCollapse); ok {
+		t.Fatal("collapse must fail when Expanded=false")
+	}
+	// Mutating fingerprint bumps actionEpoch and rejects stale epoch.
+	item2 := *item
+	item2.HighlightableSuggestion = false
+	item2.Selected = true
+	_, _, _ = s.sync(&platform.AXNode{ID: "r", Role: "window", Children: []*platform.AXNode{&item2, slider, tf}})
+	if itE.actionEpoch <= ep1 {
+		t.Fatalf("actionEpoch did not bump: %d -> %d", ep1, itE.actionEpoch)
+	}
+	if _, _, ok := s.resolveAction(itE.id, ep1, AXActionClick); ok {
+		t.Fatal("stale actionEpoch must be rejected")
+	}
+	if _, act, ok := s.resolveAction(itE.id, itE.actionEpoch, AXActionClick); !ok || act != "deselect" {
+		t.Fatalf("selected item click got (%q, %t), want deselect", act, ok)
+	}
+
+	// SetValue guards: numeric NaN/Inf rejected, text blocked while composing.
+	slE := s.bySemanticID["sl"]
+	if id, isNum, _, ok := s.resolveSetValue(slE.id, slE.actionEpoch, "7.5", false); !ok || !isNum || id != "sl" {
+		t.Fatalf("valid numeric set_value rejected")
+	}
+	if _, _, _, ok := s.resolveSetValue(slE.id, slE.actionEpoch, "NaN", false); ok {
+		t.Fatal("NaN numeric set_value must be rejected")
+	}
+	tfE := s.bySemanticID["tf"]
+	if _, _, _, ok := s.resolveSetValue(tfE.id, tfE.actionEpoch, "hello", true); ok {
+		t.Fatal("text set_value must be blocked while composing")
+	}
+	if id, _, isText, ok := s.resolveSetValue(tfE.id, tfE.actionEpoch, "hello", false); !ok || !isText || id != "tf" {
+		t.Fatalf("valid text set_value rejected")
+	}
+
+	// Activation / staging lifecycle helpers.
+	var st webAXState
+	if !st.beginActivate() || st.beginActivate() {
+		t.Fatal("beginActivate must succeed once while activating")
+	}
+	st.finishActivate()
+	if st.stageRoot(&platform.AXNode{ID: "r"}, false) {
+		t.Fatal("stageRoot while hidden must defer")
+	}
+	st.stageReset()
+	if st.stageRoot(nil, false) || !st.consumePendingClear() || st.consumePendingClear() {
+		t.Fatal("pendingClear transition mismatch")
+	}
+
+	// UTF-8 truncation preserves valid rune boundary.
+	clipped := truncateUTF8Bytes(strings.Repeat("你", 5), 7)
+	if !utf8.ValidString(clipped) || len(clipped) != 6 {
+		t.Fatalf("truncateUTF8Bytes = %q (len=%d), want 6 valid bytes", clipped, len(clipped))
+	}
+}

@@ -389,10 +389,9 @@ func evalComputed[T any](
 	if parent != nil {
 		nextPeekOp = ""
 	}
-	tok := pushActiveUIApp(phaseApp)
-	defer popActiveUIApp(tok)
 	c.evaluating = true
 	ctx := computedContext{app: initialApp, expectedApp: expectedApp, parent: parent, sink: sink, peekOp: nextPeekOp}
+	defer ctx.popActiveApp()
 	ctx.begin(phaseApp)
 	succeeded := false
 	defer func() {
@@ -406,15 +405,7 @@ func evalComputed[T any](
 	if ctx.capturedApp != nil {
 		validateAndBindWithDeps(c, ctx.recorder.reads, ctx.capturedApp, "Computed")
 	}
-	var same bool
-	if c.hasValue {
-		if !tok.pushed && ctx.capturedApp != nil {
-			same = callEqualWithActiveApp(ctx.capturedApp, equal, *dst, next)
-		} else {
-			same = equal(*dst, next)
-		}
-	}
-	changed := !c.hasValue || !same
+	changed := !c.hasValue || !equal(*dst, next)
 	*dst = next
 	c.replaceDeps(ctx.recorder.reads)
 	if changed {
@@ -424,12 +415,6 @@ func evalComputed[T any](
 	c.state = computedClean
 	succeeded = true
 	return *dst
-}
-
-func callEqualWithActiveApp[T any](app *App, equal func(a, b T) bool, a, b T) bool {
-	tok := pushActiveUIApp(app)
-	defer popActiveUIApp(tok)
-	return equal(a, b)
 }
 
 func evalReadOnlyWithCache[T any](
@@ -455,9 +440,8 @@ func evalReadOnlyWithCache[T any](
 		}
 	}
 	vrc.checks[c] = verifyInProgressSentinel
-	tok := pushActiveUIApp(resolved)
-	defer popActiveUIApp(tok)
 	ctx := computedContext{app: resolved, readOnly: true, verifyCtx: vrc}
+	defer ctx.popActiveApp()
 	ctx.begin(resolved)
 	defer func() {
 		if vrc.checks[c] == verifyInProgressSentinel {
@@ -513,7 +497,12 @@ func newComputedWithEqual[T any](fn func(rc ReadContext) T, equal func(a, b T) b
 	}
 	c.core.peekVersionRO = func(vrc *verifyReadContext) uint64 {
 		next := c.getReadOnly(vrc)
-		if !c.core.hasValue || !c.equal(c.value, next) {
+		if !c.core.hasValue {
+			return c.core.version + 1
+		}
+		tok := pushActiveUIApp(requireVerifyReadApp(vrc))
+		defer popActiveUIApp(tok)
+		if !c.equal(c.value, next) {
 			return c.core.version + 1
 		}
 		return c.core.version

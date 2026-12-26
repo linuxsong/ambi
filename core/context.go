@@ -1116,6 +1116,7 @@ type computedContext struct {
 	capturedApp  *App
 	parent       *computedContext
 	guardApp     *App
+	activeAppTok activeUIAppToken
 	prevVRC      *verifyReadContext
 	readOnly     bool
 	pushedVerify bool
@@ -1170,6 +1171,7 @@ func (c *computedContext) attachGuard(target *App) {
 		return
 	}
 	c.guardApp = target
+	c.activeAppTok = pushActiveUIApp(target)
 	target.computedDepth++
 	if c.isReadOnly() {
 		if vrc := c.activeVerifyCtx(); vrc != nil && target.verifyCtx != vrc {
@@ -1178,6 +1180,15 @@ func (c *computedContext) attachGuard(target *App) {
 			c.pushedVerify = true
 		}
 	}
+}
+
+func (c *computedContext) popActiveApp() {
+	if c == nil || !c.activeAppTok.pushed {
+		return
+	}
+	tok := c.activeAppTok
+	c.activeAppTok = activeUIAppToken{}
+	popActiveUIApp(tok)
 }
 
 func (c *computedContext) begin(initialGuardApp *App) {

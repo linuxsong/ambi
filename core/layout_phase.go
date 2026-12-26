@@ -172,6 +172,9 @@ func resetLayoutIDs(n *RenderNode) {
 		return
 	}
 	n.layoutID = invalidLayoutID
+	if sc := n.scrollCold(); sc != nil {
+		sc.contentLayoutID = invalidLayoutID
+	}
 	if ov := n.overlayCold(); ov != nil {
 		ov.ovDirty |= ovDirtyLayout
 		ov.lastMatchSig = overlayMatchSig{}
@@ -181,8 +184,21 @@ func resetLayoutIDs(n *RenderNode) {
 	}
 }
 
+func layoutChildrenTargetID(vp *RenderNode) layout.NodeID {
+	if vp == nil {
+		return invalidLayoutID
+	}
+	if vp.kind == kindScrollView {
+		if sc := vp.scrollCold(); sc != nil && sc.contentLayoutID != invalidLayoutID {
+			return sc.contentLayoutID
+		}
+	}
+	return vp.layoutID
+}
+
 func (p *framePipeline) syncVisualParentChildren(vp *RenderNode) {
-	if vp == nil || vp.layoutID == invalidLayoutID || p.tree == nil || p.tree.layout == nil {
+	targetID := layoutChildrenTargetID(vp)
+	if vp == nil || targetID == invalidLayoutID || p.tree == nil || p.tree.layout == nil {
 		return
 	}
 	base := len(p.layoutScratch)
@@ -190,7 +206,7 @@ func (p *framePipeline) syncVisualParentChildren(vp *RenderNode) {
 	for _, ch := range vp.children {
 		p.appendExistingVisualChildIDs(ch)
 	}
-	p.tree.layout.SetChildren(vp.layoutID, p.layoutScratch[base:]...)
+	p.tree.layout.SetChildren(targetID, p.layoutScratch[base:]...)
 }
 
 func (p *framePipeline) appendExistingVisualChildIDs(n *RenderNode) {
@@ -226,6 +242,9 @@ func (p *framePipeline) syncLayoutTreeWithMatchMin(n *RenderNode, matchMinWidth 
 	}
 	rs, _ := n.effectiveResolvedStyle()
 	ls := toLayoutStyle(rs, n.effectiveLayoutDir(), n.flags&flagHidden != 0)
+	if n.kind == kindScrollView {
+		return p.syncScrollViewLayoutTree(n, ls, matchMinWidth)
+	}
 	if matchMinWidth >= 0 && n.flags&flagHidden == 0 {
 		ls.MinSize.Width = layout.Length(matchMinWidth)
 	}
@@ -247,6 +266,67 @@ func (p *framePipeline) syncLayoutTreeWithMatchMin(n *RenderNode, matchMinWidth 
 		p.appendSyncedChildIDs(ch)
 	}
 	p.tree.layout.SetChildren(n.layoutID, p.layoutScratch[base:]...)
+	return n.layoutID
+}
+
+func (p *framePipeline) syncScrollViewLayoutTree(n *RenderNode, ls layout.Style, matchMinWidth float32) layout.NodeID {
+	sc := n.ensureScrollCold()
+	hidden := n.flags&flagHidden != 0
+	if !hidden {
+		ls.Display = layout.DisplayFlex
+		ls.FlexWrap = layout.FlexNoWrap
+		ls.AlignItems = layout.AlignItemsStretch
+		switch sc.axis {
+		case ScrollAxisHorizontal:
+			ls.FlexDirection = layout.FlexDirectionRow
+			ls.Overflow = layout.Point[layout.Overflow]{X: layout.OverflowScroll, Y: layout.OverflowHidden}
+		case ScrollAxisBoth:
+			ls.FlexDirection = layout.FlexDirectionColumn
+			ls.Overflow = layout.Point[layout.Overflow]{X: layout.OverflowScroll, Y: layout.OverflowScroll}
+		default:
+			ls.FlexDirection = layout.FlexDirectionColumn
+			ls.Overflow = layout.Point[layout.Overflow]{X: layout.OverflowHidden, Y: layout.OverflowScroll}
+		}
+		if matchMinWidth >= 0 {
+			ls.MinSize.Width = layout.Length(matchMinWidth)
+		}
+	}
+	if n.layoutID == invalidLayoutID {
+		n.layoutID = p.tree.layout.NewNode(ls)
+	} else {
+		p.tree.layout.SetStyle(n.layoutID, ls)
+	}
+	inner := layout.DefaultStyle()
+	inner.Direction = ls.Direction
+	inner.FlexDirection = ls.FlexDirection
+	if hidden {
+		if sc.axis == ScrollAxisHorizontal {
+			inner.FlexDirection = layout.FlexDirectionRow
+		} else {
+			inner.FlexDirection = layout.FlexDirectionColumn
+		}
+	}
+	inner.AlignItems = layout.AlignItemsStretch
+	inner.FlexGrow = 1
+	inner.FlexShrink = 0
+	inner.Overflow = layout.Point[layout.Overflow]{X: layout.OverflowVisible, Y: layout.OverflowVisible}
+	if sc.axis == ScrollAxisBoth {
+		inner.MinSize.Width = layout.Percent(1)
+	}
+	if sc.contentLayoutID == invalidLayoutID {
+		sc.contentLayoutID = p.tree.layout.NewNode(inner)
+	} else {
+		p.tree.layout.SetStyle(sc.contentLayoutID, inner)
+	}
+	base := len(p.layoutScratch)
+	defer func() { p.layoutScratch = p.layoutScratch[:base] }()
+	for _, ch := range n.children {
+		p.appendSyncedChildIDs(ch)
+	}
+	// Preserve dual-box topology (outer -> [contentLayoutID] -> [visual children])
+	// even when Hidden(true) so visibility flips never reconstruct handles.
+	p.tree.layout.SetChildren(sc.contentLayoutID, p.layoutScratch[base:]...)
+	p.tree.layout.SetChildren(n.layoutID, sc.contentLayoutID)
 	return n.layoutID
 }
 
@@ -315,6 +395,12 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 	}
 	if n.bounds != prevBounds || n.contentSize != prevContent {
 		p.tree.markDirty(n, dirtySummary)
+		if sc := n.scrollCold(); sc != nil {
+			sc.invalidateContentCache()
+		}
+	}
+	if n.flags&flagScrollable != 0 {
+		p.syncPlacedScrollMetrics(n, l, scale)
 	}
 	if n.kind == kindText {
 		if n.flags&flagHidden == 0 {
@@ -322,8 +408,59 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 		}
 		return
 	}
+	childOriginX, childOriginY := n.bounds.X, n.bounds.Y
+	if n.kind == kindScrollView {
+		if sc := n.scrollCold(); sc != nil && sc.contentLayoutID != invalidLayoutID {
+			cl := p.tree.layout.Layout(sc.contentLayoutID)
+			childOriginX += cl.Location.X
+			childOriginY += cl.Location.Y
+		}
+	}
 	for _, ch := range n.children {
-		p.placeNode(ch, n.bounds.X, n.bounds.Y, scale)
+		p.placeNode(ch, childOriginX, childOriginY, scale)
+	}
+}
+
+func (p *framePipeline) syncPlacedScrollMetrics(n *RenderNode, l layout.Layout, scale float32) {
+	sc := n.ensureScrollCold()
+	prevInfo := nodeScrollInfo(n)
+	rs, _ := n.effectiveResolvedStyle()
+	borderW := resolvedBorderWidths(rs, n.effectiveLayoutDir())
+	padBox := paddingBoxRect(n.bounds, borderW)
+	sc.viewport = Size{Width: padBox.Width, Height: padBox.Height}
+	sc.contentSize = Size{Width: l.ContentSize.Width, Height: l.ContentSize.Height}
+
+	var nextMin, nextMax Point
+	if sc.canScrollX {
+		nextMin.X = min(0, l.OverflowInlineStart)
+		nextMax.X = l.ScrollWidth()
+	}
+	if sc.canScrollY {
+		nextMin.Y = min(0, l.OverflowBlockStart)
+		nextMax.Y = l.ScrollHeight()
+	}
+	sc.min = nextMin
+	sc.max = nextMax
+
+	if sc.stickToBottom && sc.canScrollY {
+		wasAtBottom := !sc.hasPrevMax || sc.offset.Y >= sc.prevMaxY-1
+		if wasAtBottom && (!sc.hasPrevMax || nextMax.Y > sc.prevMaxY) {
+			sc.offset.Y = nextMax.Y
+		}
+	}
+	sc.prevMaxY = nextMax.Y
+	sc.hasPrevMax = true
+
+	sc.offset = clampScrollPoint(sc.offset, nextMin, nextMax)
+	if !sc.canScrollX {
+		sc.offset.X = 0
+	}
+	if !sc.canScrollY {
+		sc.offset.Y = 0
+	}
+	nextInfo := nodeScrollInfo(n)
+	if !sc.hasPrevOffset || sc.prevOffset != sc.offset || sc.prevScale != scale || prevInfo != nextInfo {
+		p.markScrollPrevDirty(n)
 	}
 }
 
@@ -381,15 +518,29 @@ func (p *framePipeline) summarizeNode(n *RenderNode, th *Theme, parentClip Rect,
 	n.clipRect = parentClip
 	childClip := nodeChildClip(n, parentClip)
 
+	sc := n.scrollCold()
+	isScrollable := sc != nil && n.flags&flagScrollable != 0
+	if isScrollable && !forceAll && sc.cachedContentValid && sc.cachedGeomEpoch == sc.childrenGeomEpoch && n.dirty&subDirtySummary == 0 {
+		p.aggregateNodeSummaryFromScrollCache(n, sc, nodeTheme, childClip)
+		n.dirty &^= dirtySummary | subDirtySummary
+		return
+	}
+
+	walkClip := childClip
+	if isScrollable {
+		// Decouple descendant summary clips from scroll position so pure scrolling
+		// never invalidates or re-walks off-screen rows.
+		walkClip = unboundedClipRect
+	}
 	for _, ch := range n.children {
 		if ch == nil {
 			continue
 		}
 		if !forceAll && ch.dirty&(dirtySummary|subDirtySummary) == 0 &&
-			(ch.clipRect == childClip || ch.flags&flagHidden != 0) {
+			(ch.clipRect == walkClip || ch.flags&flagHidden != 0) {
 			continue
 		}
-		p.summarizeNode(ch, nodeTheme, childClip, forceAll)
+		p.summarizeNode(ch, nodeTheme, walkClip, forceAll)
 	}
 
 	p.aggregateNodeSummary(n, nodeTheme, childClip)
@@ -406,21 +557,26 @@ func nodeChildClip(n *RenderNode, parentClip Rect) Rect {
 }
 
 func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, childClip Rect) {
-	ink := n.bounds
-	hit := n.bounds
-	if rs, _ := n.effectiveResolvedStyle(); rs != nil && rs.set[1]&sShadow != 0 {
-		sh := rs.resolveShadow(nodeTheme)
-		if sh.Color.Resolve(nodeTheme).A > 0 {
-			ink = ink.Union(shadowExtentRect(n.bounds, sh))
+	if sc := n.scrollCold(); sc != nil && n.flags&flagScrollable != 0 {
+		var contentInk, contentHit Rect
+		var below subtreeFlags
+		for _, ch := range n.children {
+			if ch == nil || ch.flags&flagDead != 0 || ch.flags&flagHidden != 0 || ch.isOverlayHost() {
+				continue
+			}
+			below |= ch.sub
+			contentInk = contentInk.Union(ch.inkBounds)
+			contentHit = contentHit.Union(ch.hitExtent)
 		}
+		sc.cachedContentInk = contentInk
+		sc.cachedContentHit = contentHit
+		sc.cachedContentBelow = below
+		sc.cachedGeomEpoch = sc.childrenGeomEpoch
+		sc.cachedContentValid = true
+		p.aggregateNodeSummaryFromScrollCache(n, sc, nodeTheme, childClip)
+		return
 	}
-	if focusRingVisibleFor(n, nodeTheme, p.focusVisible()) {
-		ink = ink.Union(expandRect(n.bounds, focusRingWidth))
-	}
-	if n.layoutID != invalidLayoutID && p.tree != nil && p.tree.layout != nil {
-		cs := p.tree.layout.Layout(n.layoutID).ContentSize
-		n.contentSize = Size{Width: cs.Width, Height: cs.Height}
-	}
+	ink, hit := p.nodeSelfSummaryBounds(n, nodeTheme)
 	clips := n.flags&flagClips != 0
 	var below subtreeFlags
 	for _, ch := range n.children {
@@ -436,6 +592,43 @@ func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, ch
 			hit = hit.Union(ch.hitExtent)
 		}
 	}
+	p.storeNodeSummary(n, ink, hit, below)
+}
+
+func (p *framePipeline) aggregateNodeSummaryFromScrollCache(n *RenderNode, sc *scrollCold, nodeTheme *Theme, childClip Rect) {
+	ink, hit := p.nodeSelfSummaryBounds(n, nodeTheme)
+	var scale float32 = 1
+	if p.tree != nil {
+		scale = normalizeScale(p.tree.presentedScale)
+	}
+	shift := sc.presentedScrollShift(scale)
+	shiftedInk := shiftRect(sc.cachedContentInk, -shift.X, -shift.Y)
+	shiftedHit := shiftRect(sc.cachedContentHit, -shift.X, -shift.Y)
+	ink = ink.Union(shiftedInk.Intersect(childClip))
+	hit = hit.Union(shiftedHit.Intersect(childClip))
+	p.storeNodeSummary(n, ink, hit, sc.cachedContentBelow)
+}
+
+func (p *framePipeline) nodeSelfSummaryBounds(n *RenderNode, nodeTheme *Theme) (ink, hit Rect) {
+	ink = n.bounds
+	hit = n.bounds
+	if rs, _ := n.effectiveResolvedStyle(); rs != nil && rs.set[1]&sShadow != 0 {
+		sh := rs.resolveShadow(nodeTheme)
+		if sh.Color.Resolve(nodeTheme).A > 0 {
+			ink = ink.Union(shadowExtentRect(n.bounds, sh))
+		}
+	}
+	if focusRingVisibleFor(n, nodeTheme, p.focusVisible()) {
+		ink = ink.Union(expandRect(n.bounds, focusRingWidth))
+	}
+	if n.layoutID != invalidLayoutID && p.tree != nil && p.tree.layout != nil {
+		cs := p.tree.layout.Layout(n.layoutID).ContentSize
+		n.contentSize = Size{Width: cs.Width, Height: cs.Height}
+	}
+	return ink, hit
+}
+
+func (p *framePipeline) storeNodeSummary(n *RenderNode, ink, hit Rect, below subtreeFlags) {
 	var sub subtreeFlags
 	if n.flags&flagPrivate != 0 {
 		sub |= subHasPrivate

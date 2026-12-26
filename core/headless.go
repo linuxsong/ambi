@@ -42,6 +42,7 @@ type Window struct {
 	timers             timerQueue
 	errLedger          errorLedger
 	mountedActions     map[string]windowAction
+	scroll             scrollWindowState
 }
 
 func (w *Window) setOnNeedsFrame(fn func()) {
@@ -185,6 +186,10 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 	rs, isResolved := geomNode.effectiveResolvedStyle()
 	th := w.effectiveThemeForNode(geomNode)
 	key, _ := n.nodeKey()
+	winBounds := n.bounds
+	if wb, ok := nodeWindowBounds(tree, geomNode); ok {
+		winBounds = wb
+	}
 	info := corebridge.InspectInfo{
 		NodeID:      uint64(n.id),
 		ExplicitID:  tree.explicitDisplayID(n),
@@ -196,11 +201,28 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 		Private:     n.flags&flagPrivate != 0,
 		Focusable:   n.flags&flagFocusable != 0,
 		Focused:     n.flags&flagHasFocus != 0,
-		Bounds:      toBridgeRect(n.bounds),
+		Bounds:      toBridgeRect(winBounds),
 		ClipRect:    toBridgeRect(n.clipRect),
-		VisibleRect: toBridgeRect(n.bounds.Intersect(n.clipRect)),
+		VisibleRect: toBridgeRect(nodeWindowVisibleRect(tree, geomNode)),
 		Style:       buildInspectStyle(geomNode, rs, isResolved, th),
 		ChildCount:  len(n.children),
+	}
+	if geomNode.flags&flagScrollable != 0 || geomNode.scrollCold() != nil {
+		si := nodeScrollInfo(geomNode)
+		if geomNode.flags&flagScrollable != 0 {
+			info.Scroll = &corebridge.InspectScroll{
+				OffsetX:        si.Offset.X,
+				OffsetY:        si.Offset.Y,
+				MinX:           si.Min.X,
+				MinY:           si.Min.Y,
+				MaxX:           si.Max.X,
+				MaxY:           si.Max.Y,
+				ViewportWidth:  si.Viewport.Width,
+				ViewportHeight: si.Viewport.Height,
+				ContentWidth:   si.ContentSize.Width,
+				ContentHeight:  si.ContentSize.Height,
+			}
+		}
 	}
 	if geomNode.kind == kindText && geomNode.cold != nil && geomNode.cold.text != nil {
 		info.Text = buildInspectText(geomNode.cold.text)
@@ -246,35 +268,49 @@ func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Th
 		Opacity:          n.opacity,
 		EffectiveOpacity: effectiveNodeOpacity(n),
 	}
-	if rs == nil {
-		return out
+	if rs != nil {
+		if rs.set[0]&(sBg|sDefaultBg) != 0 {
+			if isResolved {
+				out.Background = toBridgeColor(rs.bg)
+			} else {
+				out.Background = toBridgeColor(rs.resolveBg(th))
+			}
+		}
+		if rs.set[0]&sBorderC != 0 {
+			if isResolved {
+				out.BorderColor = toBridgeColor(rs.borderC)
+			} else {
+				out.BorderColor = toBridgeColor(rs.resolveBorderColor(th))
+			}
+		}
+		dir := n.effectiveLayoutDir()
+		out.BorderWidths = resolvedBorderWidths(rs, dir)
+		out.CornerRadii = resolvedRadii(rs, dir)
+		out.OverflowX = mapBridgeOverflow(rs.overflowX)
+		out.OverflowY = mapBridgeOverflow(rs.overflowY)
+		out.Direction = mapBridgeDirection(rs.direction)
+		out.GapX = rs.gapX
+		out.GapY = rs.gapY
+		out.FlexGrow = rs.grow
+		out.FlexShrink = rs.shrink
+		out.Elevation = mapBridgeElevation(rs.elevationValue())
+		out.Cursor = mapBridgeCursor(rs.cursor)
 	}
-	if rs.set[0]&(sBg|sDefaultBg) != 0 {
-		if isResolved {
-			out.Background = toBridgeColor(rs.bg)
-		} else {
-			out.Background = toBridgeColor(rs.resolveBg(th))
+	if n.kind == kindScrollView {
+		if sc := n.scrollCold(); sc != nil {
+			switch sc.axis {
+			case ScrollAxisHorizontal:
+				out.OverflowX = corebridge.OverflowScroll
+				out.OverflowY = corebridge.OverflowHidden
+			case ScrollAxisBoth:
+				out.OverflowX = corebridge.OverflowScroll
+				out.OverflowY = corebridge.OverflowScroll
+			default:
+				out.OverflowX = corebridge.OverflowHidden
+				out.OverflowY = corebridge.OverflowScroll
+			}
 		}
 	}
-	if rs.set[0]&sBorderC != 0 {
-		if isResolved {
-			out.BorderColor = toBridgeColor(rs.borderC)
-		} else {
-			out.BorderColor = toBridgeColor(rs.resolveBorderColor(th))
-		}
-	}
-	dir := n.effectiveLayoutDir()
-	out.BorderWidths = resolvedBorderWidths(rs, dir)
-	out.CornerRadii = resolvedRadii(rs, dir)
-	out.OverflowX = mapBridgeOverflow(rs.overflowX)
-	out.OverflowY = mapBridgeOverflow(rs.overflowY)
-	out.Direction = mapBridgeDirection(rs.direction)
-	out.GapX = rs.gapX
-	out.GapY = rs.gapY
-	out.FlexGrow = rs.grow
-	out.FlexShrink = rs.shrink
-	out.Elevation = mapBridgeElevation(rs.elevationValue())
-	out.Cursor = mapBridgeCursor(rs.cursor)
 	return out
 }
 
@@ -548,6 +584,7 @@ func (hc *headlessCore) Close() {
 	}
 	win.closed = true
 	win.timers.closeAll()
+	win.scroll = scrollWindowState{}
 	if win.pipeline != nil && win.pipeline.tree != nil {
 		win.pipeline.tree.anim.reset()
 	}
@@ -624,11 +661,14 @@ func (hc *headlessCore) Close() {
 	}
 
 	tree.commitRefs(nil)
+	tree.commitScrollControllers(nil)
 	tree.clearOverlays()
 	tree.arena.drainPendingFree(nil)
 	tree.rootSub.clearDeps()
 	tree.root = 0
+	tree.presentedScale = 0
 	tree.ids.reset()
+	pipe.dirtyScrollPrev = nil
 	pipe.lifecycle = lifecycleHub{
 		drainingUnmounts:   pipe.lifecycle.drainingUnmounts,
 		onUnmountBatchDone: pipe.lifecycle.onUnmountBatchDone,
@@ -949,6 +989,17 @@ func (hc *headlessCore) SendKey(ev corebridge.KeyInput) {
 		Text:      ev.Text,
 		Modifiers: mapBridgeModifiers(ev.Modifiers),
 		Repeat:    ev.Repeat,
+	})
+}
+
+func (hc *headlessCore) SendWheel(ev corebridge.WheelInput) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendWheel(WheelEvent{
+		Position:  Point{X: ev.PositionX, Y: ev.PositionY},
+		Delta:     Point{X: ev.DeltaX, Y: ev.DeltaY},
+		Modifiers: mapBridgeModifiers(ev.Modifiers),
 	})
 }
 

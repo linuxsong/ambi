@@ -256,10 +256,15 @@ func computeScrollableOverflowContribution(location Point[float32], size Size[fl
 		Top:    location.Y + startY,
 		Bottom: location.Y + endHeight,
 	}
-	if parentIsScrollContainer && (contribution.Right <= 0 || contribution.Bottom <= 0) {
-		// Taffy's forward extent excludes boxes wholly before the origin.
-		// Keep their inline-start edge for ambi's signed scroll range.
-		return Rect[float32]{Left: contribution.Left}
+	if parentIsScrollContainer {
+		// Keep each edge independently clamped against zero so negative
+		// overflow on one axis never discards positive overflow on the other.
+		return Rect[float32]{
+			Left:   f32Min(0, contribution.Left),
+			Right:  f32Max(0, contribution.Right),
+			Top:    f32Min(0, contribution.Top),
+			Bottom: f32Max(0, contribution.Bottom),
+		}
 	}
 	return contribution
 }

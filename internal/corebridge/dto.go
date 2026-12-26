@@ -101,6 +101,21 @@ type KeyInput struct {
 	Repeat    bool
 }
 
+// WheelInput carries pure-value wheel input from dev drivers to core.
+type WheelInput struct {
+	PositionX, PositionY float32
+	DeltaX, DeltaY       float32
+	Modifiers            uint8
+}
+
+// InspectScroll holds read-only scroll metrics for node inspection.
+type InspectScroll struct {
+	OffsetX, OffsetY              float32
+	MinX, MinY, MaxX, MaxY        float32
+	ViewportWidth, ViewportHeight float32
+	ContentWidth, ContentHeight   float32
+}
+
 // Rect is a pure-value rectangle in logical coordinates.
 type Rect struct {
 	X, Y, Width, Height float32
@@ -178,5 +193,6 @@ type InspectInfo struct {
 	VisibleRect Rect
 	Style       InspectStyle
 	Text        *InspectText
+	Scroll      *InspectScroll
 	ChildCount  int
 }

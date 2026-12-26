@@ -845,7 +845,7 @@ func (w *Window) enterNewOverlaysOnCommit(
 	return curFocus, curVisible
 }
 
-func (w *Window) settleFocusOnCommit(root *RenderNode) {
+func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool) {
 	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
 		return
 	}
@@ -854,6 +854,7 @@ func (w *Window) settleFocusOnCommit(root *RenderNode) {
 	startFocus := f.nodeID
 	startVisible := f.focusVisible
 	intent := f.pending
+	intentSeq := f.pendingSeq
 	f.pending = pendingFocusIntent{}
 
 	// Step 1: resolve explicit focus intent and distinguish programmatic vs pointer source.
@@ -888,6 +889,16 @@ func (w *Window) settleFocusOnCommit(root *RenderNode) {
 	// Step 6: finalize snapshot, roving memory, and focus dirty flags.
 	w.releasePreFrameFocusSnapshot()
 	recordRovingFocus(tree, curFocus)
+
+	if curFocus != 0 && curFocus != startFocus {
+		shouldReveal := !hadExplicitScroll
+		if intentHandled {
+			shouldReveal = intentSeq > w.scroll.suppressedFocusSeq
+		}
+		if shouldReveal {
+			w.enqueueRevealFocus(curFocus)
+		}
+	}
 
 	if curFocus == startFocus && curVisible == startVisible {
 		return

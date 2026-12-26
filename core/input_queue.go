@@ -23,12 +23,14 @@ type pendingInputKind uint8
 const (
 	inputKindPointer pendingInputKind = iota + 1
 	inputKindKey
+	inputKindWheel
 )
 
 type pendingInput struct {
 	kind    pendingInputKind
 	pointer PointerEvent
 	key     KeyEvent
+	wheel   WheelEvent
 }
 
 type discreteFlushState struct {
@@ -61,6 +63,7 @@ func (w *Window) wakeIfPendingDeferredWork() {
 	if w.pipeline.lifecycle.hasPostEvents() ||
 		w.input.hasPendingWork() ||
 		w.hasPendingFocusSettlement() ||
+		w.hasPendingScrollWork() ||
 		w.app.hasPendingOnErrors() ||
 		w.hasDueTimersNow() ||
 		w.pipeline.needsAnimationFrame() {
@@ -341,6 +344,8 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			deferred = w.dispatchPointerSync(ev.pointer)
 		case inputKindKey:
 			deferred = w.dispatchKeySync(ev.key)
+		case inputKindWheel:
+			deferred = w.dispatchWheelSync(ev.wheel)
 		default:
 			continue
 		}
@@ -405,6 +410,7 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 		t.ids.dirty ||
 		p.viewportChanged() ||
 		w.hasPendingFocusSettlement() ||
+		w.hasPendingScrollWork() ||
 		t.rootSub.state == computedDirty ||
 		(root != nil && root.dirty&fastLogicalDirty != 0) {
 		return true

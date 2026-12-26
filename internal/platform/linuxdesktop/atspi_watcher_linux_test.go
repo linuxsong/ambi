@@ -25,6 +25,9 @@ func TestHasAnnouncementEvent(t *testing.T) {
 	}{
 		{[]string{"*"}, true},
 		{[]string{"  *  "}, true},
+		{[]string{"*:*"}, true},
+		{[]string{"*:announcement"}, true},
+		{[]string{"*:state-changed"}, false},
 		{[]string{"object"}, true},
 		{[]string{"object:"}, true},
 		{[]string{"object:*"}, true},
@@ -119,6 +122,56 @@ func TestRPCRetrySlotContract(t *testing.T) {
 	slot.reset()
 	if slot.inFlight() || slot.cancel != nil || slot.retryPending() || slot.retryStep != 0 || !slot.canStart() {
 		t.Fatalf("reset did not clear all state: %+v", slot)
+	}
+}
+
+func TestWatcherProbedInvariant(t *testing.T) {
+	// 1) sweepAndModesLocked clears fullProbed/compatProbed immediately when cancelled subs drop a mode to zero.
+	w := newATSPIWatcher()
+	w.state = watcherRunning
+	w.runGen = 1
+	fullCtx, cancelFull := context.WithCancel(context.Background())
+	compatCtx, cancelCompat := context.WithCancel(context.Background())
+	defer cancelCompat()
+	w.subs[1] = &atspiSub{ctx: fullCtx, compatRegistryOnly: false, wake: make(chan struct{}, 1)}
+	w.subs[2] = &atspiSub{ctx: compatCtx, compatRegistryOnly: true, wake: make(chan struct{}, 1)}
+	w.fullProbed, w.compatProbed = true, true
+	cancelFull()
+	w.mu.Lock()
+	hasFull, hasCompat := w.sweepAndModesLocked()
+	w.mu.Unlock()
+	if hasFull || !hasCompat || w.fullProbed || !w.compatProbed {
+		t.Fatalf("sweep failed to clear fullProbed: hasFull=%v hasCompat=%v fullProbed=%v compatProbed=%v", hasFull, hasCompat, w.fullProbed, w.compatProbed)
+	}
+
+	// 2) After full drops to zero while compat stays active, a late publish(true, true) must not
+	//    re-enable fullProbed or seed a stale snapshot into a rejoining full subscriber.
+	stale := ATSPIStatus{SessionReady: true, IsEnabled: true, RegistryReady: true, ListenerCount: 1, BusAddress: "unix:path=/a"}
+	w.publish(1, stale, true, true)
+	if w.fullProbed || !w.compatProbed {
+		t.Fatalf("late publish restored fullProbed: fullProbed=%v compatProbed=%v", w.fullProbed, w.compatProbed)
+	}
+	rejoinCtx, cancelRejoin := context.WithCancel(context.Background())
+	defer cancelRejoin()
+	rejoinID, rejoinSub := w.registerSub(rejoinCtx, false)
+	if rejoinSub.hasLatest || rejoinSub.delivered {
+		t.Fatalf("rejoining full sub received stale seed: hasLatest=%v delivered=%v latest=%+v", rejoinSub.hasLatest, rejoinSub.delivered, rejoinSub.latest)
+	}
+	w.unregisterSub(rejoinID)
+
+	// 3) Symmetric check when compat drops to zero and a late publish arrives while both modes are gone.
+	cancelCompat()
+	w.mu.Lock()
+	hasFull, hasCompat = w.sweepAndModesLocked()
+	w.mu.Unlock()
+	if hasFull || hasCompat || w.fullProbed || w.compatProbed {
+		t.Fatalf("sweep failed to clear both modes: hasFull=%v hasCompat=%v fullProbed=%v compatProbed=%v", hasFull, hasCompat, w.fullProbed, w.compatProbed)
+	}
+	prevStatus := w.status
+	prevHasStatus := w.hasStatus
+	w.publish(1, ATSPIStatus{SessionReady: true, IsEnabled: false, ListenerCount: 9}, true, true)
+	if w.fullProbed || w.compatProbed || w.hasStatus != prevHasStatus || w.status != prevStatus {
+		t.Fatalf("empty-mode publish mutated watcher state: fullProbed=%v compatProbed=%v hasStatus=%v status=%+v", w.fullProbed, w.compatProbed, w.hasStatus, w.status)
 	}
 }
 
@@ -720,7 +773,10 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		w.onWatcherExit = func(gen uint64) {
 			if gen == 1 {
 				close(exiting)
-				<-releaseExit
+				select {
+				case <-releaseExit:
+				case <-t.Context().Done():
+				}
 			}
 			activeRunners.Add(-1)
 		}
@@ -833,7 +889,7 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		busA := &fakeA11yBus{enabled: true}
 		enteredB := make(chan struct{})
 		releaseB := make(chan struct{})
-		busB := &fakeA11yBus{enabled: true, blockProp: true, propEntered: enteredB, propRelease: releaseB}
+		busB := &fakeA11yBus{enabled: true, blockProp: true, propEntered: enteredB, propRelease: releaseB, stop: t.Context().Done()}
 		if _, err := owner2Conn.ReleaseName(a11yBusName); err != nil {
 			t.Fatal(err)
 		}

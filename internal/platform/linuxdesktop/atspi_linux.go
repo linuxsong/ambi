@@ -81,10 +81,7 @@ func matchesAnnouncementEvent(ev string) bool {
 		return false
 	}
 	first, rest, hasRest := strings.Cut(norm, ":")
-	if first == "*" {
-		return true
-	}
-	if first != "object" {
+	if first != "object" && first != "*" {
 		return false
 	}
 	if !hasRest {
@@ -328,12 +325,6 @@ func (w *atspiWatcher) unregisterSub(id uint64) {
 		w.stopRunningLocked()
 		return
 	}
-	if !hasFull {
-		w.fullProbed = false
-	}
-	if !hasCompat {
-		w.compatProbed = false
-	}
 	// Always wake the coordinator after deleting a subscriber: cancelling the
 	// subscriber's context already flips sweepAndModesLocked() before this lock
 	// runs, so comparing prev vs new modes here can miss a mode transition.
@@ -376,6 +367,12 @@ func (w *atspiWatcher) sweepAndModesLocked() (hasFull, hasCompat bool) {
 			hasFull = true
 		}
 	}
+	if !hasFull {
+		w.fullProbed = false
+	}
+	if !hasCompat {
+		w.compatProbed = false
+	}
 	return hasFull, hasCompat
 }
 
@@ -388,11 +385,15 @@ func (w *atspiWatcher) publish(myGen uint64, snap ATSPIStatus, fullProbed, compa
 	if w.runGen != myGen || w.state != watcherRunning {
 		return
 	}
+	hasFull, hasCompat := w.sweepAndModesLocked()
+	w.fullProbed = fullProbed && hasFull
+	w.compatProbed = compatProbed && hasCompat
+	if !w.fullProbed && !w.compatProbed {
+		return
+	}
 	changed := !w.hasStatus || w.status != snap
 	w.hasStatus = true
 	w.status = snap
-	w.fullProbed = fullProbed
-	w.compatProbed = compatProbed
 	for _, sub := range w.subs {
 		if sub.ctx.Err() != nil || !w.modeProbedLocked(sub.compatRegistryOnly) {
 			continue

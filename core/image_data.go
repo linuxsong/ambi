@@ -334,12 +334,12 @@ func (t *canvasImageTracker) flushStale(tree *treeStore, win *Window) {
 		return
 	}
 	var stackBuf [8]NodeID
-	stale := stackBuf[:0]
+	var stale []NodeID
 	if len(t.staleNodes) > len(stackBuf) {
 		stale = make([]NodeID, len(t.staleNodes))
 		copy(stale, t.staleNodes)
 	} else {
-		stale = append(stale, t.staleNodes...)
+		stale = append(stackBuf[:0], t.staleNodes...)
 	}
 	t.staleNodes = t.staleNodes[:0]
 
@@ -615,5 +615,9 @@ func (w *Window) closeCanvasResources() {
 	if w == nil || w.pipeline == nil {
 		return
 	}
-	w.pipeline.canvasImages.clearAll(w)
+	w.pipeline.clearEmptyCanvasState()
+	if w.pipeline.paths != nil {
+		w.pipeline.paths.discardAll()
+		w.pipeline.paths = nil
+	}
 }

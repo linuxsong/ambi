@@ -205,6 +205,8 @@ func isNilReadContext(rc ReadContext) bool {
 		return ctx == nil
 	case *paintReadCtx:
 		return ctx == nil
+	case *Painter:
+		return ctx == nil || !ctx.live()
 	default:
 		return false
 	}

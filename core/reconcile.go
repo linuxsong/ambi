@@ -839,6 +839,12 @@ func (t *treeStore) reconcileConcreteNode(st *phase1State, el Element, rc reconc
 			rc.nodePath = computeChildCanonicalPath(rc, kindText)
 		}
 		return t.reconcileText(st, v, rc)
+	case *CanvasElement:
+		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindCanvas)
+		}
+		return t.reconcileCanvas(st, v, rc)
 	case *funcElement:
 		if st.oracle != nil {
 			rc.nodePath = computeChildCanonicalPath(rc, kindFunc)
@@ -1444,6 +1450,47 @@ func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcile
 	} else if node.cold != nil && len(node.cold.eachMap) > 0 {
 		clear(node.cold.eachMap)
 		node.cold.eachMap = nil
+	}
+	node.dirty &^= dirtyReconcile | subDirtyReconcile
+	return node
+}
+
+func (t *treeStore) reconcileCanvas(st *phase1State, elem *CanvasElement, rc reconcileContext) *RenderNode {
+	node, migrated := t.matchCandidate(st, &rc, kindCanvas, nil, nil)
+	created := node == nil
+	if created {
+		node = st.allocNode(kindCanvas)
+	}
+	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, elem.focusable, elem.interact, migrated)
+	if created {
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+	}
+	t.syncNodeStyle(node, elem.style, elem.paint)
+
+	c := node.ensureCold()
+	cc := c.canvas
+	if cc == nil {
+		cc = &canvasCold{}
+		c.canvas = cc
+	}
+	oldHadFn := cc.paintFn != nil
+	newHasFn := elem.paintFn != nil
+	cc.paintFn = elem.paintFn
+	if !created {
+		if oldHadFn || newHasFn {
+			t.markDirty(node, dirtyPaint)
+			if cc.sub != nil {
+				cc.sub.state = computedDirty
+			}
+		}
+		if !newHasFn {
+			if cc.sub != nil {
+				cc.sub.clearDeps()
+			}
+			if t.canTrackAnim() {
+				t.anim.clearCanvasNode(node.id)
+			}
+		}
 	}
 	node.dirty &^= dirtyReconcile | subDirtyReconcile
 	return node

@@ -229,11 +229,11 @@ func TestValidateCoreTestPackagesAndIOSClosure(t *testing.T) {
 		if len(calls) != 3 {
 			t.Fatalf("goListFn call count = %d, want 3", len(calls))
 		}
-		if calls[1].withErrFlag != true || !slices.Equal(calls[1].extraArgs, []string{"-test"}) {
+		if !calls[1].withErrFlag || !slices.Equal(calls[1].extraArgs, []string{"-test"}) {
 			t.Fatalf("call[1] = %+v, want withErrFlag=true extraArgs=[-test]", calls[1])
 		}
 		wantClosurePatterns := []string{"fmt", "net/url", "os", "testing"}
-		if calls[2].withErrFlag != false || len(calls[2].extraArgs) != 0 || !slices.Equal(calls[2].patterns, wantClosurePatterns) {
+		if calls[2].withErrFlag || len(calls[2].extraArgs) != 0 || !slices.Equal(calls[2].patterns, wantClosurePatterns) {
 			t.Fatalf("call[2] = %+v, want withErrFlag=false extraArgs=[] patterns=%v", calls[2], wantClosurePatterns)
 		}
 		if len(pkgs) != 2 {

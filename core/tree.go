@@ -15,6 +15,7 @@ type subscriberKind uint8
 const (
 	subReconcile subscriberKind = iota
 	subPaint
+	subCanvas
 )
 
 type nodeSubscriber struct {
@@ -58,6 +59,12 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 		flag := subDirtyReconcile
 		if dirty {
 			flag = dirtyReconcile
+		}
+		s.tree.markDirty(target, flag)
+	case subCanvas:
+		flag := subDirtyCanvasCheck
+		if dirty {
+			flag = dirtyPaint
 		}
 		s.tree.markDirty(target, flag)
 	default:
@@ -680,6 +687,9 @@ func toOverlayDirtyFlags(flags dirtyFlags) overlayDirtyFlags {
 	if flags&(dirtyPaint|subDirtyPaint) != 0 {
 		out |= ovDirtyPaint
 	}
+	if flags&subDirtyCanvasCheck != 0 {
+		out |= ovDirtySubPaint
+	}
 	return out
 }
 
@@ -770,6 +780,9 @@ func subDirtyBubbleMask(flags dirtyFlags) dirtyFlags {
 	}
 	if flags&subDirtyOverlay != 0 {
 		bubble |= subDirtyOverlay
+	}
+	if flags&subDirtyCanvasCheck != 0 {
+		bubble |= subDirtyCanvasCheck
 	}
 	return bubble
 }
@@ -974,6 +987,13 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 				c.dynStyle.paintSub = nil
 			}
 			c.dynStyle = nil
+		}
+		if c.canvas != nil {
+			if c.canvas.sub != nil {
+				c.canvas.sub.clearDeps()
+				c.canvas.sub = nil
+			}
+			c.canvas = nil
 		}
 		if c.comp != nil {
 			c.comp.ownerTree = nil

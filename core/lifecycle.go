@@ -15,7 +15,7 @@ const framePhaseDirtyMask = dirtyReconcile | subDirtyReconcile |
 	dirtyLayout | subDirtyLayout |
 	dirtyPaint | subDirtyPaint |
 	dirtySummary | subDirtySummary |
-	subDirtyOverlay
+	subDirtyOverlay | subDirtyCanvasCheck
 
 type lifecycleHub struct {
 	unmountSlots       []*componentSlot
@@ -326,7 +326,7 @@ func (p *framePipeline) hasFrameWork() bool {
 	if p == nil || p.tree == nil {
 		return false
 	}
-	if p.tree.rootSub.needsRun(p.tree.app) || p.tree.ids.dirty || p.render.visualStale || p.viewportChanged() || (p.win != nil && p.win.hasPendingFocusSettlement()) {
+	if p.tree.rootSub.needsRun(p.tree.app) || p.tree.ids.dirty || p.render.visualStale || p.viewportChanged() || p.hasOverlaySubPaintDirty() || (p.win != nil && p.win.hasPendingFocusSettlement()) {
 		return true
 	}
 	root := p.tree.rootNode()
@@ -339,7 +339,7 @@ func (p *framePipeline) hasUnsettledFrameWork() bool {
 	if p == nil || p.tree == nil {
 		return false
 	}
-	if p.tree.rootSub == nil || p.tree.rootSub.state != computedClean || p.tree.ids.dirty || p.render.visualStale || p.viewportChanged() || (p.win != nil && p.win.hasPendingFocusSettlement()) {
+	if p.tree.rootSub == nil || p.tree.rootSub.state != computedClean || p.tree.ids.dirty || p.render.visualStale || p.viewportChanged() || p.hasOverlaySubPaintDirty() || (p.win != nil && p.win.hasPendingFocusSettlement()) {
 		return true
 	}
 	root := p.tree.rootNode()
@@ -445,6 +445,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		if p.win != nil {
 			p.win.input.clearPreFrameSnapshots()
 		}
+		p.flushStaleCanvasImagesAfterOracle()
 	}()
 	var baseCx *Cx
 	th := app.Theme()
@@ -502,6 +503,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	if verify {
 		p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, preTree, oracle.tape, skipPaint)
 	}
+	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
 		if p.tree.canTrackAnim() {
 			p.tree.reconcileAnimatingState(root)

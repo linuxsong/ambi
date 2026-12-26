@@ -109,6 +109,7 @@ const (
 	ovDirtyLayout
 	ovDirtySummary
 	ovDirtyPaint
+	ovDirtySubPaint
 )
 
 type overlayRejectCode uint8

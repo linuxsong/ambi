@@ -212,6 +212,7 @@ func TestScenesEqualFieldMutations(t *testing.T) {
 
 	for _, tc := range mutations {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			a, b := makeRichScenePair()
 			tc.mutate(b)
 			if err := scenesEqual(a, b); err == nil {

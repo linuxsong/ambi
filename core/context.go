@@ -1346,6 +1346,14 @@ func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track
 			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false
 		}
 		return ctx.app, nil, true, false
+	case *Painter:
+		if ctx == nil || !ctx.live() {
+			return nil, nil, false, true
+		}
+		if ctx.app.isVerifyReadOnly() {
+			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false
+		}
+		return ctx.app, nil, true, false
 	default:
 		return nil, nil, true, false
 	}

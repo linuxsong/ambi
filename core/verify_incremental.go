@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"image"
 	"maps"
@@ -47,11 +48,17 @@ type verifyBuildTape struct {
 	byGlobalKey        map[GlobalKey]*oracleCompQueue
 	forcedResetsByPath map[string]int
 	forcedResetsByGK   map[GlobalKey]int
+	canvasByPath       map[string]*oracleCanvasQueue
+	canvasDidPaint     bool
 	replayOnly         bool
 }
 
 type frameOracleRun struct {
-	tape *verifyBuildTape
+	tape                   *verifyBuildTape
+	vrc                    *verifyReadContext
+	canvasRecordingEnabled bool
+	committedCanvas        map[string]*canvasSceneRecording
+	committedUsed          map[string]struct{}
 }
 
 func newVerifyBuildTape() *verifyBuildTape {
@@ -141,12 +148,41 @@ func (t *verifyBuildTape) consumeForcedReset(gk GlobalKey, path string) bool {
 	return true
 }
 
+func (t *verifyBuildTape) recordCanvas(path string, rec *canvasSceneRecording) {
+	if t == nil || t.replayOnly || rec == nil {
+		return
+	}
+	if t.canvasByPath == nil {
+		t.canvasByPath = make(map[string]*oracleCanvasQueue)
+	}
+	q := t.canvasByPath[path]
+	if q == nil {
+		q = &oracleCanvasQueue{}
+		t.canvasByPath[path] = q
+	}
+	q.items = append(q.items, rec)
+}
+
+func (t *verifyBuildTape) consumeCanvas(path string) (*canvasSceneRecording, bool) {
+	if t == nil || t.canvasByPath == nil {
+		return nil, false
+	}
+	q := t.canvasByPath[path]
+	if q == nil || q.pos >= len(q.items) {
+		return nil, false
+	}
+	rec := q.items[q.pos]
+	q.pos++
+	return rec, true
+}
+
 func (t *verifyBuildTape) cloneForReplay() *verifyBuildTape {
 	if t == nil {
 		return nil
 	}
 	cp := &verifyBuildTape{
 		replayOnly:         true,
+		canvasDidPaint:     t.canvasDidPaint,
 		forcedResetsByPath: maps.Clone(t.forcedResetsByPath),
 		forcedResetsByGK:   maps.Clone(t.forcedResetsByGK),
 	}
@@ -160,6 +196,12 @@ func (t *verifyBuildTape) cloneForReplay() *verifyBuildTape {
 		cp.byGlobalKey = make(map[GlobalKey]*oracleCompQueue, len(t.byGlobalKey))
 		for k, q := range t.byGlobalKey {
 			cp.byGlobalKey[k] = &oracleCompQueue{items: slices.Clone(q.items)}
+		}
+	}
+	if len(t.canvasByPath) > 0 {
+		cp.canvasByPath = make(map[string]*oracleCanvasQueue, len(t.canvasByPath))
+		for k, q := range t.canvasByPath {
+			cp.canvasByPath[k] = &oracleCanvasQueue{items: slices.Clone(q.items)}
 		}
 	}
 	return cp
@@ -187,6 +229,11 @@ func (t *verifyBuildTape) unconsumedSummary() string {
 	for gk, rem := range t.forcedResetsByGK {
 		if rem > 0 {
 			return fmt.Sprintf("unconsumed forced reset(s) for globalKey %v (%d remaining)", gk, rem)
+		}
+	}
+	for path, q := range t.canvasByPath {
+		if q.pos < len(q.items) {
+			return fmt.Sprintf("unconsumed recorded canvas execution(s) at path %q (%d remaining)", path, len(q.items)-q.pos)
 		}
 	}
 	return ""
@@ -539,7 +586,7 @@ func newVerifyTreeStore(app *App) *treeStore {
 func needsPreFrameCold(src *RenderNode) bool {
 	c := src.cold
 	if c == nil {
-		return src.kind == kindFunc
+		return src.kind == kindFunc || src.kind == kindCanvas
 	}
 	return c.hasSlotIndex ||
 		c.flowPath != 0 ||
@@ -551,6 +598,8 @@ func needsPreFrameCold(src *RenderNode) bool {
 		c.ref != nil ||
 		c.comp != nil ||
 		src.kind == kindFunc ||
+		c.canvas != nil ||
+		src.kind == kindCanvas ||
 		c.boundary != nil ||
 		c.overlay != nil ||
 		src.kind == kindOverlay ||
@@ -707,6 +756,9 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 		if sc.roving != nil {
 			dc.roving = &rovingCold{opts: sc.roving.opts}
 		}
+		if sc.canvas != nil {
+			dc.canvas = &canvasCold{paintFn: sc.canvas.paintFn}
+		}
 		if sc.comp != nil {
 			dc.comp = &componentSlot{
 				comp:        sc.comp.comp,
@@ -801,18 +853,33 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 	refPipe.rootEl = rootEl
 
 	replayTape := tape.cloneForReplay()
-	refPipe.oracle = &frameOracleRun{tape: replayTape}
+	vrc := &verifyReadContext{app: app, now: now}
+	refPipe.oracle = &frameOracleRun{
+		tape:                   replayTape,
+		vrc:                    vrc,
+		canvasRecordingEnabled: p.verifyIncremental,
+		committedCanvas:        p.committedCanvasTape,
+	}
 	defer func() {
 		refPipe.oracle = nil
 	}()
 
-	vrc := &verifyReadContext{app: app, now: now}
 	app.withVerifyReadOnly(vrc, func() {
 		defer func() {
 			if r := recover(); r != nil {
 				if ome, ok := r.(oracleMismatchError); ok {
 					err = ome
 					return
+				}
+				if oce, ok := r.(oracleCanvasRecordingDisabledError); ok {
+					err = oce
+					return
+				}
+				if rErr, ok := r.(error); ok {
+					if _, ok := errors.AsType[oracleCanvasRecordingDisabledError](rErr); ok {
+						err = rErr
+						return
+					}
 				}
 				panic(r)
 			}
@@ -991,7 +1058,33 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 		}
 		return nil
 	}
+	if err := compareCanvasAnimIDs(mainTree.anim.canvasIDs, refPipe.verifyCanvasAnimIDs, mainToRef); err != nil {
+		return err
+	}
+	if refPipe.oracle != nil && refPipe.oracle.canvasRecordingEnabled && (refPipe.oracle.tape == nil || !refPipe.oracle.tape.canvasDidPaint) {
+		for path := range refPipe.oracle.committedCanvas {
+			if _, used := refPipe.oracle.committedUsed[path]; !used {
+				return mismatchf("unconsumed committed canvas recording for %q", path)
+			}
+		}
+	}
 	return compareRenderBridges(&mainPipe.render, &refPipe.render)
+}
+
+func compareCanvasAnimIDs(mainIDs, refIDs map[NodeID]struct{}, mainToRef map[NodeID]NodeID) error {
+	if len(mainIDs) != len(refIDs) {
+		return mismatchf("canvas anim IDs len mismatch: main=%d ref=%d", len(mainIDs), len(refIDs))
+	}
+	for mid := range mainIDs {
+		rid, ok := mainToRef[mid]
+		if !ok {
+			return mismatchf("canvas anim ID %d missing in mainToRef", mid)
+		}
+		if _, found := refIDs[rid]; !found {
+			return mismatchf("canvas anim ID main=%d mapped=%d missing in ref", mid, rid)
+		}
+	}
+	return nil
 }
 
 func compareNodePairWithMode(
@@ -1021,6 +1114,9 @@ func compareNodePairWithMode(
 		return err
 	}
 	if err := compareNodeText(path, mn, rn); err != nil {
+		return err
+	}
+	if err := compareNodeCanvas(path, mn, rn); err != nil {
 		return err
 	}
 	if err := compareNodeInteract(path, mn, rn); err != nil {
@@ -1094,8 +1190,8 @@ func compareNodeOverlay(
 	}
 	mDirty, rDirty := mo.ovDirty, ro.ovDirty
 	if skipPaint {
-		mDirty &^= ovDirtyPaint
-		rDirty &^= ovDirtyPaint
+		mDirty &^= ovDirtyPaint | ovDirtySubPaint
+		rDirty &^= ovDirtyPaint | ovDirtySubPaint
 	}
 	if mo.state != ro.state || mDirty != rDirty || mo.pendingInhMask != ro.pendingInhMask ||
 		mo.placed != ro.placed || mo.flippedHorizontal != ro.flippedHorizontal ||
@@ -1253,6 +1349,32 @@ func actionArgEqual(a, b any) bool {
 	return reflect.DeepEqual(a, b)
 }
 
+func compareNodeCanvas(path string, mn, rn *RenderNode) error {
+	var mc, rc *canvasCold
+	if mn.cold != nil {
+		mc = mn.cold.canvas
+	}
+	if rn.cold != nil {
+		rc = rn.cold.canvas
+	}
+	if (mc == nil) != (rc == nil) {
+		return mismatchf("%s canvas presence mismatch: main=%v ref=%v", path, mc != nil, rc != nil)
+	}
+	if mc == nil {
+		return nil
+	}
+	if (mc.paintFn != nil) != (rc.paintFn != nil) {
+		return mismatchf("%s canvas paintFn presence mismatch: main=%v ref=%v", path, mc.paintFn != nil, rc.paintFn != nil)
+	}
+	if mc.hasTextStyle != rc.hasTextStyle {
+		return mismatchf("%s canvas hasTextStyle mismatch: main=%v ref=%v", path, mc.hasTextStyle, rc.hasTextStyle)
+	}
+	if mc.hasTextStyle && !canvasTextStyleEqual(mc.textStyle, rc.textStyle) {
+		return mismatchf("%s canvas textStyle mismatch: main=%+v ref=%+v", path, mc.textStyle, rc.textStyle)
+	}
+	return nil
+}
+
 func compareNodeHot(path string, mn, rn *RenderNode, mci, rci int) error {
 	return compareNodeHotWithMode(path, mn, rn, mci, rci, false)
 }
@@ -1269,7 +1391,7 @@ func compareNodeHotWithMode(path string, mn, rn *RenderNode, mci, rci int, skipP
 	}
 	mask := framePhaseDirtyMask
 	if skipPaint {
-		mask &^= dirtyPaint | subDirtyPaint
+		mask &^= dirtyPaint | subDirtyPaint | subDirtyCanvasCheck
 	}
 	if (mn.dirty & mask) != (rn.dirty & mask) {
 		return mismatchf("%s dirty main=0x%x ref=0x%x", path, mn.dirty&mask, rn.dirty&mask)

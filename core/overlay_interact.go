@@ -34,12 +34,22 @@ func overlayCanReceiveDismiss(t *treeStore, ovNode *RenderNode) bool {
 	return ov != nil && ov.state == overlayActive && ov.spec.onDismiss != nil
 }
 
-func overlayEligibleForOutsideDismiss(t *treeStore, ovNode *RenderNode, epoch uint64) bool {
+func overlayMatchesOutsideDismiss(t *treeStore, ovNode *RenderNode) bool {
 	if !overlayCanReceiveDismiss(t, ovNode) {
 		return false
 	}
 	ov := ovNode.overlayCold()
-	return ov.spec.dismissOnOutsideClick && !ov.spec.modal && ov.dismissedEpoch != epoch
+	return ov.spec.dismissOnOutsideClick && !ov.spec.modal
+}
+
+func overlayEligibleForOutsideDismiss(t *treeStore, ovNode *RenderNode, epoch uint64) bool {
+	return overlayMatchesOutsideDismiss(t, ovNode) && ovNode.overlayCold().dismissedEpoch != epoch
+}
+
+func releaseReservedOverlay(n *RenderNode) {
+	if ov := n.overlayCold(); ov != nil && ov.dismissState == overlayDismissReserved {
+		ov.dismissState = overlayDismissIdle
+	}
 }
 
 // overlayHigherPriority defines the single strict weak ordering shared across
@@ -193,13 +203,6 @@ func (r *inputRouter) nextActionEpoch() uint64 {
 	return r.actionEpoch
 }
 
-func (r *inputRouter) currentActionEpoch() uint64 {
-	if r.activeActionEpoch != 0 {
-		return r.activeActionEpoch
-	}
-	return r.actionEpoch
-}
-
 func (r *inputRouter) deactivateActionEpoch() uint64 {
 	if r.activeActionEpoch != 0 {
 		return r.activeActionEpoch
@@ -215,19 +218,6 @@ func (r *inputRouter) pushActionEpoch(epoch uint64) uint64 {
 
 func (r *inputRouter) popActionEpoch(prev uint64) {
 	r.activeActionEpoch = prev
-}
-
-func (r *inputRouter) overlayDismissLeftTreeClean(commitGenBefore uint64) bool {
-	if r == nil || r.win == nil || r.win.closed || r.win.pipeline == nil || r.win.app == nil {
-		return false
-	}
-	if r.commitGen != commitGenBefore {
-		return false
-	}
-	w := r.win
-	return !w.hasLogicalWorkForDiscreteFlush() &&
-		!w.app.hasPendingPostWork() &&
-		!w.app.hasPendingExternalPostOrDraining()
 }
 
 func (r *inputRouter) invokeOverlayDismiss(t *treeStore, ovNode *RenderNode, fn func(*Cx)) {
@@ -249,12 +239,29 @@ func (r *inputRouter) invokeOverlayDismiss(t *treeStore, ovNode *RenderNode, fn 
 	fn(cx)
 }
 
+func (r *inputRouter) invokeMarkedOverlayDismiss(curTree *treeStore, ovNode *RenderNode, epoch uint64) {
+	ov := ovNode.overlayCold()
+	if curTree == nil || ov == nil || ov.dismissState != overlayDismissIdle {
+		return
+	}
+	ovID := ovNode.id
+	ov.dismissedEpoch = epoch
+	ov.dismissState = overlayDismissInFlight
+	defer func() {
+		if t := r.tree(); t != nil {
+			if c := t.arena.resolve(ovID).overlayCold(); c != nil && c.dismissState == overlayDismissInFlight {
+				c.dismissState = overlayDismissIdle
+			}
+		}
+	}()
+	r.invokeOverlayDismiss(curTree, ovNode, ov.spec.onDismiss)
+}
+
 type outsideClickDismissPlan struct {
 	targets              [maxActiveOverlays]NodeID
 	count                int
 	consumedOutside      bool
 	suppressTriggerClick bool
-	cause                overlayDismissCause
 }
 
 func (r *inputRouter) planOutsideClickDismiss(t *treeStore, ev PointerEvent, capTargetID NodeID, epoch uint64) outsideClickDismissPlan {
@@ -276,15 +283,14 @@ func (r *inputRouter) planOutsideClickDismiss(t *treeStore, ev PointerEvent, cap
 	checkTrigger := ev.Button == PointerButtonPrimary && hit != nil
 	for _, ovID := range lifo {
 		ovNode := t.arena.resolve(ovID)
-		if !overlayEligibleForOutsideDismiss(t, ovNode, epoch) {
+		if !overlayMatchesOutsideDismiss(t, ovNode) {
 			continue
 		}
 		if slices.Contains(hitOvs, ovID) || slices.Contains(capOvs, ovID) {
 			continue
 		}
-		plan.targets[plan.count] = ovID
-		plan.count++
-		if ovNode.overlayCold().spec.consumeOutsideClick {
+		ov := ovNode.overlayCold()
+		if ov.spec.consumeOutsideClick {
 			anyConsume = true
 		}
 		if checkTrigger {
@@ -292,16 +298,12 @@ func (r *inputRouter) planOutsideClickDismiss(t *treeStore, ev PointerEvent, cap
 				plan.suppressTriggerClick = true
 			}
 		}
-	}
-	if plan.count == 0 {
-		return plan
+		if ov.dismissedEpoch != epoch && ov.dismissState == overlayDismissIdle {
+			plan.targets[plan.count] = ovID
+			plan.count++
+		}
 	}
 	plan.consumedOutside = anyConsume && !r.isContextMenuTrigger(ev)
-	if plan.consumedOutside {
-		plan.cause = overlayDismissPointerConsume
-	} else {
-		plan.cause = overlayDismissPointerPassthrough
-	}
 	return plan
 }
 
@@ -309,38 +311,38 @@ func (r *inputRouter) dismissOverlaysOnPointerDown(ev PointerEvent, capTargetID 
 	t := r.tree()
 	plan := r.planOutsideClickDismiss(t, ev, capTargetID, epoch)
 	if plan.count == 0 {
-		return false, false
+		return plan.consumedOutside, plan.suppressTriggerClick
 	}
-	// Pre-stamp every planned target with the unified cause before running the
-	// first callback so a synchronous Frame() closing a sibling overlay inside
-	// an earlier OnDismiss still observes the accurate outside-click cause.
 	for _, ovID := range plan.targets[:plan.count] {
-		r.win.markOverlayDismissCause(ovID, plan.cause, epoch)
+		t.arena.resolve(ovID).overlayCold().dismissState = overlayDismissReserved
 	}
-	for i, ovID := range plan.targets[:plan.count] {
-		if r.dismissDispatchAborted() {
-			r.win.resetOverlayDismissCauses(plan.targets[i:plan.count], epoch)
-			break
+	nextIdx := 0
+	defer func() {
+		if curTree := r.tree(); curTree != nil {
+			for j := nextIdx; j < plan.count; j++ {
+				releaseReservedOverlay(curTree.arena.resolve(plan.targets[j]))
+			}
 		}
+	}()
+	for i, ovID := range plan.targets[:plan.count] {
 		curTree := r.tree()
-		if curTree == nil {
-			r.win.resetOverlayDismissCauses(plan.targets[i:plan.count], epoch)
+		if r.dismissDispatchAborted() || curTree == nil {
 			break
 		}
 		ovNode := curTree.arena.resolve(ovID)
 		if !overlayEligibleForOutsideDismiss(curTree, ovNode, epoch) {
-			ids := [1]NodeID{ovID}
-			r.win.resetOverlayDismissCauses(ids[:], epoch)
+			releaseReservedOverlay(ovNode)
+			nextIdx = i + 1
 			continue
 		}
-		iterCommitGen := r.commitGen
 		ov := ovNode.overlayCold()
-		ov.dismissedEpoch = epoch
-		r.invokeOverlayDismiss(curTree, ovNode, ov.spec.onDismiss)
-		if r.overlayDismissLeftTreeClean(iterCommitGen) {
-			ids := [1]NodeID{ovID}
-			r.win.resetOverlayDismissCauses(ids[:], epoch)
+		if ov.dismissState != overlayDismissReserved {
+			nextIdx = i + 1
+			continue
 		}
+		nextIdx = i + 1
+		ov.dismissState = overlayDismissIdle
+		r.invokeMarkedOverlayDismiss(curTree, ovNode, epoch)
 	}
 	return plan.consumedOutside, plan.suppressTriggerClick
 }
@@ -357,42 +359,54 @@ func (r *inputRouter) dismissOverlaysForActivation(t *treeStore, target *RenderN
 	planLen := 0
 	for _, ovID := range lifo {
 		ovNode := t.arena.resolve(ovID)
-		if !overlayEligibleForOutsideDismiss(t, ovNode, epoch) {
+		if !overlayMatchesOutsideDismiss(t, ovNode) {
 			continue
 		}
 		if slices.Contains(targetOvs, ovID) {
 			continue
 		}
-		plan[planLen] = ovID
-		planLen++
 		if trig := resolveOverlayTriggerNode(t, ovNode); trig != nil && isSameLayerDescendantOrSelf(target, trig) {
 			suppress = true
 		}
+		ov := ovNode.overlayCold()
+		if ov.dismissedEpoch != epoch && ov.dismissState == overlayDismissIdle {
+			plan[planLen] = ovID
+			planLen++
+		}
 	}
 	if planLen == 0 {
-		return false
+		return suppress
 	}
 	for _, ovID := range plan[:planLen] {
-		if r.dismissDispatchAborted() {
-			break
+		t.arena.resolve(ovID).overlayCold().dismissState = overlayDismissReserved
+	}
+	nextIdx := 0
+	defer func() {
+		if curTree := r.tree(); curTree != nil {
+			for j := nextIdx; j < planLen; j++ {
+				releaseReservedOverlay(curTree.arena.resolve(plan[j]))
+			}
 		}
+	}()
+	for i, ovID := range plan[:planLen] {
 		curTree := r.tree()
-		if curTree == nil {
+		if r.dismissDispatchAborted() || curTree == nil {
 			break
 		}
 		ovNode := curTree.arena.resolve(ovID)
 		if !overlayEligibleForOutsideDismiss(curTree, ovNode, epoch) {
+			releaseReservedOverlay(ovNode)
+			nextIdx = i + 1
 			continue
 		}
-		iterCommitGen := r.commitGen
 		ov := ovNode.overlayCold()
-		ov.dismissedEpoch = epoch
-		r.win.markOverlayDismissCause(ovID, overlayDismissActivation, epoch)
-		r.invokeOverlayDismiss(curTree, ovNode, ov.spec.onDismiss)
-		if r.overlayDismissLeftTreeClean(iterCommitGen) {
-			ids := [1]NodeID{ovID}
-			r.win.resetOverlayDismissCauses(ids[:], epoch)
+		if ov.dismissState != overlayDismissReserved {
+			nextIdx = i + 1
+			continue
 		}
+		nextIdx = i + 1
+		ov.dismissState = overlayDismissIdle
+		r.invokeMarkedOverlayDismiss(curTree, ovNode, epoch)
 	}
 	return suppress
 }
@@ -412,7 +426,7 @@ func topEscapeOverlay(t *treeStore, epoch uint64) (top *RenderNode, hasAnyEscape
 			continue
 		}
 		hasAnyEscape = true
-		if ov.dismissedEpoch == epoch {
+		if ov.dismissedEpoch == epoch || ov.dismissState != overlayDismissIdle {
 			continue
 		}
 		if top == nil || overlayHigherPriority(ovNode, top, idx, topIdx) {
@@ -435,15 +449,7 @@ func (w *Window) dispatchKeyL35OverlayEscape(t *treeStore, ev KeyEvent, epoch ui
 		return hasAny
 	}
 	w.input.escapeConsumedByOverlay = true
-	commitGenBefore := w.input.commitGen
-	ov := top.overlayCold()
-	ov.dismissedEpoch = epoch
-	w.markOverlayDismissCause(top.id, overlayDismissEscape, epoch)
-	w.input.invokeOverlayDismiss(t, top, ov.spec.onDismiss)
-	if w.input.overlayDismissLeftTreeClean(commitGenBefore) {
-		ids := [1]NodeID{top.id}
-		w.resetOverlayDismissCauses(ids[:], epoch)
-	}
+	w.input.invokeMarkedOverlayDismiss(t, top, epoch)
 	return true
 }
 
@@ -467,13 +473,14 @@ func (w *Window) enqueueDeactivateDismissOverlays(epoch uint64) {
 			continue
 		}
 		ovID := id
+		openSeq := ovNode.overlayCold().openSeq
 		w.pipeline.enqueuePostEvent(func() {
-			w.runDeactivateDismissOverlay(ovID, epoch)
+			w.runDeactivateDismissOverlay(ovID, openSeq, epoch)
 		})
 	}
 }
 
-func (w *Window) runDeactivateDismissOverlay(ovID NodeID, epoch uint64) {
+func (w *Window) runDeactivateDismissOverlay(ovID NodeID, openSeq uint64, epoch uint64) {
 	curTree := w.liveTree()
 	if curTree == nil {
 		return
@@ -484,13 +491,8 @@ func (w *Window) runDeactivateDismissOverlay(ovID NodeID, epoch uint64) {
 	if !overlayEligibleForOutsideDismiss(curTree, ovNode, epoch) {
 		return
 	}
-	commitGenBefore := w.input.commitGen
-	ov := ovNode.overlayCold()
-	ov.dismissedEpoch = epoch
-	w.markOverlayDismissCause(ovID, overlayDismissDeactivate, epoch)
-	w.input.invokeOverlayDismiss(curTree, ovNode, ov.spec.onDismiss)
-	if w.input.overlayDismissLeftTreeClean(commitGenBefore) {
-		ids := [1]NodeID{ovID}
-		w.resetOverlayDismissCauses(ids[:], epoch)
+	if ovNode.overlayCold().openSeq != openSeq {
+		return
 	}
+	w.input.invokeMarkedOverlayDismiss(curTree, ovNode, epoch)
 }

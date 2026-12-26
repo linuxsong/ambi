@@ -41,17 +41,6 @@ type pendingFocusIntent struct {
 	visible bool
 }
 
-type overlayDismissCause uint8
-
-const (
-	overlayDismissNone overlayDismissCause = iota
-	overlayDismissPointerPassthrough
-	overlayDismissPointerConsume
-	overlayDismissEscape
-	overlayDismissActivation
-	overlayDismissDeactivate
-)
-
 type overlayFocusEntry struct {
 	overlayID          NodeID
 	openSeq            uint64
@@ -61,8 +50,6 @@ type overlayFocusEntry struct {
 	triggerRef         *Ref
 	triggerNode        NodeID
 	triggerRovingGroup NodeID
-	dismissCause       overlayDismissCause
-	dismissCauseEpoch  uint64
 }
 
 type prevRovingScope struct {
@@ -411,32 +398,6 @@ func (w *Window) releasePreFrameFocusSnapshot() {
 	s.prevFocusOverlays = s.prevFocusOverlays[:0]
 }
 
-func (w *Window) markOverlayDismissCause(ovID NodeID, cause overlayDismissCause, epoch uint64) {
-	if w == nil || !ovID.Valid() {
-		return
-	}
-	for i := range w.focus.overlayStack {
-		if w.focus.overlayStack[i].overlayID == ovID {
-			w.focus.overlayStack[i].dismissCause = cause
-			w.focus.overlayStack[i].dismissCauseEpoch = epoch
-			return
-		}
-	}
-}
-
-func (w *Window) resetOverlayDismissCauses(ids []NodeID, epoch uint64) {
-	if w == nil || len(ids) == 0 {
-		return
-	}
-	for i := range w.focus.overlayStack {
-		e := &w.focus.overlayStack[i]
-		if e.dismissCauseEpoch == epoch && indexOfNodeID(ids, e.overlayID) >= 0 {
-			e.dismissCause = overlayDismissNone
-			e.dismissCauseEpoch = 0
-		}
-	}
-}
-
 func (w *Window) findOverlayFocusEntry(ovID NodeID) (overlayFocusEntry, bool) {
 	for i := range w.focus.overlayStack {
 		if w.focus.overlayStack[i].overlayID == ovID {
@@ -694,8 +655,14 @@ func selectOverlayReturnFocus(
 	inheritedFallback NodeID,
 	inheritedVisible bool,
 ) (NodeID, bool) {
-	if pointerHandled && validReturnFocusCandidate(t, curFocus, newOvID, closedIDs) {
-		return curFocus, false
+	if pointerHandled {
+		if validReturnFocusCandidate(t, curFocus, newOvID, closedIDs) {
+			return curFocus, false
+		}
+		if validReturnFocusCandidate(t, inheritedFallback, newOvID, closedIDs) {
+			return inheritedFallback, inheritedVisible
+		}
+		return 0, false
 	}
 	if validReturnFocusCandidate(t, startFocus, newOvID, closedIDs) {
 		return startFocus, startVisible
@@ -710,13 +677,12 @@ func selectOverlayReturnFocus(
 }
 
 type overlayStackPruneResult struct {
-	closedIDs            [maxActiveOverlays]NodeID
-	closedCount          int
-	restoreTarget        NodeID
-	restoreVisible       bool
-	inheritedFallback    NodeID
-	inheritedVisible     bool
-	clearedByPassthrough bool
+	closedIDs         [maxActiveOverlays]NodeID
+	closedCount       int
+	restoreTarget     NodeID
+	restoreVisible    bool
+	inheritedFallback NodeID
+	inheritedVisible  bool
 }
 
 func (w *Window) syncAndPruneOverlayStack(tree *treeStore) overlayStackPruneResult {
@@ -744,8 +710,6 @@ func (w *Window) syncAndPruneOverlayStack(tree *treeStore) overlayStackPruneResu
 		e.openSeq = ov.openSeq
 		e.triggerRef = ov.spec.triggerRef
 		e.triggerNode = ov.spec.triggerNode
-		e.dismissCause = overlayDismissNone
-		e.dismissCauseEpoch = 0
 		if specChanged {
 			e.triggerRovingGroup = resolveTriggerRovingGroupID(tree, e.triggerRef, e.triggerNode, ovNode)
 		} else if trig := resolveTriggerTargetNode(tree, e.triggerRef, e.triggerNode, ovNode); trig != nil {
@@ -764,7 +728,6 @@ func (w *Window) syncAndPruneOverlayStack(tree *treeStore) overlayStackPruneResu
 		return res
 	}
 
-	curActionEpoch := w.input.currentActionEpoch()
 	anyRestoreWanted := false
 	for _, ovID := range f.snap.prevFocusOverlays {
 		idx := indexOfNodeID(res.closedIDs[:res.closedCount], ovID)
@@ -772,21 +735,11 @@ func (w *Window) syncAndPruneOverlayStack(tree *treeStore) overlayStackPruneResu
 			continue
 		}
 		e := closedEntries[idx]
-		cause := overlayDismissNone
-		if e.dismissCause != overlayDismissNone && e.dismissCauseEpoch == curActionEpoch {
-			cause = e.dismissCause
-		}
-		// Latch innermost surviving returnFocus independently of PointerPassthrough.
 		if res.inheritedFallback == 0 && e.returnFocus.Valid() && canReceiveFocus(tree, tree.arena.resolve(e.returnFocus)) {
 			res.inheritedFallback = e.returnFocus
 			res.inheritedVisible = e.returnVisible
 		}
-		if cause == overlayDismissPointerPassthrough {
-			res.clearedByPassthrough = true
-			res.restoreTarget = 0
-			res.restoreVisible = false
-		}
-		if !res.clearedByPassthrough && e.restoreFocus {
+		if e.restoreFocus {
 			anyRestoreWanted = true
 			if res.restoreTarget == 0 {
 				if cand, vis := resolveOverlayRestoreCandidate(tree, e); cand != 0 {
@@ -796,7 +749,7 @@ func (w *Window) syncAndPruneOverlayStack(tree *treeStore) overlayStackPruneResu
 			}
 		}
 	}
-	if !res.clearedByPassthrough && res.restoreTarget == 0 && anyRestoreWanted && res.inheritedFallback != 0 {
+	if res.restoreTarget == 0 && anyRestoreWanted && res.inheritedFallback != 0 {
 		res.restoreTarget = res.inheritedFallback
 		res.restoreVisible = res.inheritedVisible
 	}
@@ -914,15 +867,10 @@ func (w *Window) settleFocusOnCommit(root *RenderNode) {
 	// Step 2: prune closed/blocked overlays and latch inner-to-outer restore & fallback targets.
 	prune := w.syncAndPruneOverlayStack(tree)
 
-	// Step 3: apply overlay RestoreFocus or passthrough clear when no explicit intent won.
-	if !programmaticHandled && !pointerHandled {
-		if !prune.clearedByPassthrough && prune.restoreTarget != 0 {
-			curFocus = prune.restoreTarget
-			curVisible = prune.restoreVisible
-		} else if prune.clearedByPassthrough && curFocus == startFocus {
-			curFocus = 0
-			curVisible = false
-		}
+	// Step 3: apply overlay RestoreFocus when no explicit intent won.
+	if !programmaticHandled && !pointerHandled && prune.restoreTarget != 0 {
+		curFocus = prune.restoreTarget
+		curVisible = prune.restoreVisible
 	}
 
 	// Step 4: admit newly active interactive overlays and run stack-top FocusOnOpen.
@@ -930,8 +878,8 @@ func (w *Window) settleFocusOnCommit(root *RenderNode) {
 		tree, &prune, programmaticHandled, pointerHandled, curFocus, curVisible, startFocus, startVisible,
 	)
 
-	// Step 5: lost-focus recovery (skipped on passthrough dismissal).
-	if !prune.clearedByPassthrough && curFocus == startFocus && startFocus != 0 && !canReceiveFocus(tree, tree.arena.resolve(startFocus)) {
+	// Step 5: lost-focus recovery when startFocus disappeared without an explicit focus winner.
+	if curFocus == startFocus && startFocus != 0 && !canReceiveFocus(tree, tree.arena.resolve(startFocus)) {
 		curFocus = w.recoverLostFocus(tree, root)
 		if curFocus == 0 {
 			curVisible = false

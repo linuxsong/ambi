@@ -91,6 +91,14 @@ const (
 	overlayRejected
 )
 
+type overlayDismissState uint8
+
+const (
+	overlayDismissIdle overlayDismissState = iota
+	overlayDismissReserved
+	overlayDismissInFlight
+)
+
 type overlayDirtyFlags uint8
 
 const (

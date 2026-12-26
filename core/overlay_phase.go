@@ -38,6 +38,7 @@ type overlayCold struct {
 	// Main-tree-only interaction and observation fields (excluded from Oracle comparison).
 	openSeq             uint64
 	dismissedEpoch      uint64
+	dismissState        overlayDismissState
 	lastDeliveredPlaced PlacedOverlay
 	hasDeliveredPlaced  bool
 	lastDiagSig         overlayDiagSig
@@ -1435,6 +1436,7 @@ func (p *framePipeline) deactivateOverlay(ovNode *RenderNode, state overlayState
 	ov.anchorHostOverlay = 0
 	ov.openSeq = 0
 	ov.dismissedEpoch = 0
+	ov.dismissState = overlayDismissIdle
 	ov.hasDeliveredPlaced = false
 	ov.lastDeliveredPlaced = PlacedOverlay{}
 	if state != overlayRejected {

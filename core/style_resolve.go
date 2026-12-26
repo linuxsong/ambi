@@ -331,9 +331,10 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	updateFlag(&n.flags, flagHidden, effHidden)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
-	clips := rs != nil && ((rs.set[0]&sOverflowX != 0 && rs.overflowX != overflowVisible) ||
-		(rs.set[0]&sOverflowY != 0 && rs.overflowY != overflowVisible))
+	clips := n.kind == kindScrollView || (rs != nil && ((rs.set[0]&sOverflowX != 0 && rs.overflowX != overflowVisible) ||
+		(rs.set[0]&sOverflowY != 0 && rs.overflowY != overflowVisible)))
 	updateFlag(&n.flags, flagClips, clips)
+	p.syncNodeScrollableStyle(n, rs)
 	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, rs, nextCtx.theme))
 
 	childInh := fbInh
@@ -486,9 +487,11 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	updateFlag(&n.flags, flagHidden, effHidden)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
-	clips := (dst.set[0]&sOverflowX != 0 && dst.overflowX != overflowVisible) ||
+	clips := n.kind == kindScrollView ||
+		(dst.set[0]&sOverflowX != 0 && dst.overflowX != overflowVisible) ||
 		(dst.set[0]&sOverflowY != 0 && dst.overflowY != overflowVisible)
 	updateFlag(&n.flags, flagClips, clips)
+	p.syncNodeScrollableStyle(n, dst)
 	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, dst, nextCtx.theme))
 
 	dyn.hasResolved = true
@@ -909,6 +912,39 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 	}
 	if tc.color != prev.color || tc.underline != prev.underline {
 		p.tree.markDirty(n, dirtyPaint)
+	}
+}
+
+func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle) {
+	var canX, canY bool
+	switch {
+	case n.kind == kindScrollView:
+		sc := n.ensureScrollCold()
+		canX = sc.axis == ScrollAxisHorizontal || sc.axis == ScrollAxisBoth
+		canY = sc.axis != ScrollAxisHorizontal
+	case rs != nil:
+		canX = rs.set[0]&sOverflowX != 0 && rs.overflowX == overflowScroll
+		canY = rs.set[0]&sOverflowY != 0 && rs.overflowY == overflowScroll
+	default:
+	}
+	isScrollable := canX || canY
+	updateFlag(&n.flags, flagScrollable, isScrollable)
+	if isScrollable {
+		sc := n.ensureScrollCold()
+		sc.canScrollX = canX
+		sc.canScrollY = canY
+		return
+	}
+	sc := n.scrollCold()
+	if sc == nil {
+		return
+	}
+	// Preserve prevOffset/prevScale/hasPrevOffset until commitDirtyScrollPrev so
+	// Phase 1-4a retire snapshots keep accurate pre-frame coordinates.
+	hadState := sc.hasNonZeroRuntimeOrObservation()
+	sc.clearRuntimeState()
+	if hadState {
+		p.markScrollPrevDirty(n)
 	}
 }
 

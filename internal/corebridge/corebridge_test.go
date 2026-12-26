@@ -78,6 +78,7 @@ func (h *dummyHeadless) InspectPath(string) (InspectInfo, error) { return Inspec
 func (h *dummyHeadless) HitTest(float32, float32) (uint64, bool) { return 0, false }
 func (h *dummyHeadless) SendPointer(ev PointerInput)             { h.pointers = append(h.pointers, ev) }
 func (h *dummyHeadless) SendKey(ev KeyInput)                     { h.keys = append(h.keys, ev) }
+func (h *dummyHeadless) SendWheel(WheelInput)                    {}
 func (h *dummyHeadless) SetWindowActive(active bool)             { h.active = append(h.active, active) }
 func (h *dummyHeadless) FocusedNode() uint64                     { return 0 }
 func (h *dummyHeadless) FocusVisible() bool                      { return false }

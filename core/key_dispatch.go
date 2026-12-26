@@ -317,7 +317,9 @@ func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqB
 		if !ev.Repeat {
 			w.requestBlur()
 		}
+		return
 	}
+	w.dispatchKeyL5Scroll(t, focusedID, ev)
 }
 
 func (w *Window) dispatchKeyL5Tab(t *treeStore, focusedID NodeID, reverse bool) bool {
@@ -368,7 +370,7 @@ func (w *Window) dispatchKeyL5ContextMenu(t *treeStore, focusedID NodeID, ev Key
 		}
 		return false
 	}
-	anchorRect := nodeVisibleRect(liveFN)
+	anchorRect := nodeVisibleRect(t, liveFN)
 	return r.dispatchContextMenu(chain, liveFN.id, nil, ContextMenuKeyboard, ev.Modifiers, anchorRect.Center())
 }
 

@@ -430,6 +430,8 @@ type treeStore struct {
 	overlays           []NodeID
 	overlayHostCount   int
 	refs               map[*Ref]NodeID
+	scrollControllers  map[*ScrollController]NodeID
+	presentedScale     float32
 	verifySourceTree   *treeStore
 	verifyMainToRef    map[NodeID]NodeID
 	verifyFocusVisible bool
@@ -699,17 +701,64 @@ func (t *treeStore) markOverlaySubDirty(n *RenderNode) {
 	}
 }
 
+func (t *treeStore) markScrollOffsetDirty(n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	t.fullDirtySeq++
+	n.dirty |= dirtySummary | dirtyPaint
+	bubble := subDirtySummary | subDirtyPaint
+	crossedOverlay := n.isOverlayHost()
+	if crossedOverlay {
+		if ov := n.overlayCold(); ov != nil {
+			ov.ovDirty |= ovDirtySummary | ovDirtyPaint
+		}
+		n.dirty |= subDirtyOverlay
+		bubble = subDirtyOverlay
+	}
+	for p := n.parentPtr; p != nil; p = p.parentPtr {
+		if !crossedOverlay {
+			if sc := p.scrollCold(); sc != nil {
+				sc.invalidateContentCache()
+			}
+		}
+		if p.isOverlayHost() {
+			crossedOverlay = true
+			if ov := p.overlayCold(); ov != nil {
+				ov.ovDirty |= toOverlayDirtyFlags(bubble)
+			}
+			bubble = subDirtyOverlay
+		}
+		missing := bubble &^ p.dirty
+		if missing == 0 {
+			if crossedOverlay {
+				return
+			}
+			continue
+		}
+		p.dirty |= missing
+	}
+}
+
 func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 	if n == nil || flags == 0 || n.flags&flagDead != 0 {
 		return
 	}
 	const logicalDirtyFlags = dirtyReconcile | dirtyLayout | dirtySummary | dirtySemantics
+	const scrollCacheDirtyFlags = dirtyReconcile | subDirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary
 	if flags&logicalDirtyFlags != 0 {
 		t.fullDirtySeq++
 	}
 	if flags&dirtySemantics != 0 {
 		t.ids.dirty = true
 	}
+	if flags&dirtyLayout != 0 {
+		if sc := n.scrollCold(); sc != nil {
+			sc.invalidateContentCache()
+		}
+	}
+	invalidatesScrollCache := flags&scrollCacheDirtyFlags != 0
+	crossedOverlay := n.isOverlayHost()
 	var bubble dirtyFlags
 	if n.isOverlayHost() {
 		stylePart := flags & (dirtyStyle | subDirtyStyle)
@@ -735,7 +784,13 @@ func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 		return
 	}
 	for p := n.parentPtr; p != nil; p = p.parentPtr {
+		if !crossedOverlay && invalidatesScrollCache {
+			if sc := p.scrollCold(); sc != nil {
+				sc.invalidateContentCache()
+			}
+		}
 		if p.isOverlayHost() {
+			crossedOverlay = true
 			if ovFlags := toOverlayDirtyFlags(bubble); ovFlags != 0 {
 				if ov := p.overlayCold(); ov != nil {
 					ov.ovDirty |= ovFlags
@@ -745,7 +800,10 @@ func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 		}
 		missing := bubble &^ p.dirty
 		if missing == 0 {
-			return
+			if crossedOverlay || !invalidatesScrollCache {
+				return
+			}
+			continue
 		}
 		p.dirty |= missing
 	}
@@ -994,6 +1052,13 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		}
 		c.interact = nil
 		c.roving = nil
+		if c.scroll != nil {
+			if c.scroll.contentLayoutID != invalidLayoutID && t.layout != nil {
+				t.layout.Remove(c.scroll.contentLayoutID)
+			}
+			c.scroll.contentLayoutID = invalidLayoutID
+			c.scroll = nil
+		}
 	}
 	n.children = nil
 	t.arena.markDead(n)

@@ -722,7 +722,7 @@ func (s *TextFieldState) tryCoalesceUndo(start int, oldSeg, newSeg string, oldSe
 		mergedOld = top.oldBytes.String()
 		mergedNew = top.newBytes.String() + newSeg
 	case editMergeBackspace:
-		if len(newSeg) != 0 || start+len(oldSeg) != top.start {
+		if len(newSeg) != 0 || start+len(oldSeg) != top.start || top.newBytes.Len() != 0 {
 			return false
 		}
 		mergedStart = start
@@ -834,58 +834,15 @@ func (s *TextFieldState) runInputFilter(filter InputFilter, ch TextEditChange) (
 	return filtered, filteredSel, true, nil
 }
 
-func (s *TextFieldState) applyFilteredEdit(r TextRange, inserted string, filter InputFilter, multiLine, allowTab bool, merge editMergeKind) (textChanged, selChanged, accepted bool, err error) {
-	s.checkMutationAllowed("TextFieldState.applyFilteredEdit")
-	if !utf8.ValidString(inserted) {
-		return false, false, false, errInvalidUTF8Text
-	}
-	oldText := s.text
-	oldSel := s.sel
-	rawNew := oldText[:r.Start] + inserted + oldText[r.End:]
-	rawCaret := r.Start + len(inserted)
-	rawSel := CollapsedSelection(rawCaret)
-	filtered := rawNew
-	filteredSel := rawSel
-	hasFilter := filter != nil
-	if hasFilter {
-		var ok bool
-		filtered, filteredSel, ok, err = s.runInputFilter(filter, TextEditChange{
-			OldText:      oldText,
-			OldSelection: oldSel,
-			Range:        r,
-			Inserted:     inserted,
-			NewText:      rawNew,
-			NewSelection: rawSel,
-		})
-		if err != nil {
-			return false, false, false, err
-		}
-		if !ok {
-			return false, false, false, nil
-		}
-	}
-	finalText, finalSel := sanitizeFilteredSegment(oldText, r, inserted, filtered, filteredSel, multiLine, allowTab, hasFilter)
-	finalSel = clampAndSnapSelection(finalText, finalSel)
-	if finalText == oldText && finalSel == oldSel {
-		return false, false, true, nil
-	}
-	// If the inserted segment was fully stripped/sanitized away, keep history clean unless selection moved.
-	tChanged, sChanged := s.commitChange(finalText, finalSel, merge)
-	return tChanged, sChanged, true, nil
-}
-
-func (s *TextFieldState) applyBlockIndent(sel TextSelection, outdent, multiLine bool, filter InputFilter) (textChanged, selChanged, accepted bool, err error) {
-	s.checkMutationAllowed("TextFieldState.applyBlockIndent")
-	oldText := s.text
-	oldSel := s.sel
-	rawNew, rawSel, editRange, inserted, changed := indentSelectionLines(oldText, sel, outdent)
-	if !changed {
-		return false, false, true, nil
-	}
-	filtered := rawNew
-	filteredSel := rawSel
-	hasFilter := filter != nil
-	if hasFilter {
+func (s *TextFieldState) commitFilteredCandidate(
+	oldText string, oldSel TextSelection,
+	editRange TextRange, inserted, rawNew string, rawSel TextSelection,
+	filter InputFilter, multiLine, allowTab bool, merge editMergeKind,
+) (textChanged, selChanged, accepted bool, err error) {
+	finalText, finalSel := rawNew, rawSel
+	if filter != nil {
+		var filtered string
+		var filteredSel TextSelection
 		var ok bool
 		filtered, filteredSel, ok, err = s.runInputFilter(filter, TextEditChange{
 			OldText:      oldText,
@@ -901,21 +858,40 @@ func (s *TextFieldState) applyBlockIndent(sel TextSelection, outdent, multiLine 
 		if !ok {
 			return false, false, false, nil
 		}
-	}
-	finalText, finalSel := rawNew, rawSel
-	if hasFilter && filtered != rawNew {
-		start, oldEnd, newEnd := computeTextDiff(rawNew, filtered)
-		newEnd = extendCRLFBoundary(rawNew, oldEnd, filtered, start, newEnd, multiLine)
-		finalText, finalSel = sanitizeTextSpan(filtered, start, newEnd, filteredSel, multiLine, true)
-	} else if hasFilter {
-		finalSel = filteredSel
+		if filtered != rawNew {
+			finalText, finalSel = sanitizeText(filtered, filteredSel, multiLine, allowTab)
+		} else {
+			finalSel = filteredSel
+		}
 	}
 	finalSel = clampAndSnapSelection(finalText, finalSel)
 	if finalText == oldText && finalSel == oldSel {
 		return false, false, true, nil
 	}
-	tChanged, sChanged := s.commitChange(finalText, finalSel, editMergeNone)
+	tChanged, sChanged := s.commitChange(finalText, finalSel, merge)
 	return tChanged, sChanged, true, nil
+}
+
+func (s *TextFieldState) applyFilteredEdit(r TextRange, inserted string, filter InputFilter, multiLine, allowTab bool, merge editMergeKind) (textChanged, selChanged, accepted bool, err error) {
+	s.checkMutationAllowed("TextFieldState.applyFilteredEdit")
+	if !utf8.ValidString(inserted) {
+		return false, false, false, errInvalidUTF8Text
+	}
+	oldText, oldSel := s.text, s.sel
+	cleanInserted, _ := sanitizeText(inserted, TextSelection{}, multiLine, allowTab)
+	rawNew := oldText[:r.Start] + cleanInserted + oldText[r.End:]
+	rawSel := CollapsedSelection(r.Start + len(cleanInserted))
+	return s.commitFilteredCandidate(oldText, oldSel, r, cleanInserted, rawNew, rawSel, filter, multiLine, allowTab, merge)
+}
+
+func (s *TextFieldState) applyBlockIndent(sel TextSelection, outdent, multiLine bool, filter InputFilter) (textChanged, selChanged, accepted bool, err error) {
+	s.checkMutationAllowed("TextFieldState.applyBlockIndent")
+	oldText, oldSel := s.text, s.sel
+	rawNew, rawSel, editRange, inserted, changed := indentSelectionLines(oldText, sel, outdent)
+	if !changed {
+		return false, false, true, nil
+	}
+	return s.commitFilteredCandidate(oldText, oldSel, editRange, inserted, rawNew, rawSel, filter, multiLine, true, editMergeNone)
 }
 
 func containsLineBreak(s string) bool {
@@ -1028,74 +1004,26 @@ func alignOffsetToRuneStart(s string, off int) int {
 	return off
 }
 
-// extendCRLFBoundary expands newEnd by one byte when a multi-line InputFilter
-// rewrites a bare '\n' into "\r\n", keeping the pair inside the sanitized span
-// so it normalizes to a single '\n' instead of "\n\n".
-func extendCRLFBoundary(base string, oldEnd int, filtered string, start, newEnd int, multiLine bool) int {
-	if multiLine && newEnd > start && newEnd < len(filtered) &&
-		filtered[newEnd-1] == '\r' && filtered[newEnd] == '\n' &&
-		(oldEnd == 0 || base[oldEnd-1] != '\r') {
-		return newEnd + 1
-	}
-	return newEnd
-}
-
-func filteredSanitizeBounds(oldText string, r TextRange, inserted, filtered string, multiLine, hasFilter bool) (start, end int) {
-	if !hasFilter {
-		return r.Start, r.Start + len(inserted)
-	}
-	// Bound prefix/suffix matching to untouched regions outside r so replacing
-	// e.g. "x\n" with "y\n" (single-line) or "y\r\n" (multi-line) sanitizes the
-	// entire new segment while leaving untouched surrounding characters intact.
-	maxPrefix := min(r.Start, len(filtered))
-	prefix := 0
-	for prefix < maxPrefix && oldText[prefix] == filtered[prefix] {
-		prefix++
-	}
-	for prefix > 0 && ((prefix < len(oldText) && !utf8.RuneStart(oldText[prefix])) || (prefix < len(filtered) && !utf8.RuneStart(filtered[prefix]))) {
-		prefix--
-	}
-	maxSuffix := min(len(oldText)-r.End, len(filtered)-prefix)
-	suffix := 0
-	for suffix < maxSuffix && oldText[len(oldText)-1-suffix] == filtered[len(filtered)-1-suffix] {
-		suffix++
-	}
-	for suffix > 0 && ((len(oldText)-suffix < len(oldText) && !utf8.RuneStart(oldText[len(oldText)-suffix])) || (len(filtered)-suffix < len(filtered) && !utf8.RuneStart(filtered[len(filtered)-suffix]))) {
-		suffix--
-	}
-	oldEnd := len(oldText) - suffix
-	newEnd := extendCRLFBoundary(oldText, oldEnd, filtered, prefix, len(filtered)-suffix, multiLine)
-	return prefix, newEnd
-}
-
-func sanitizeFilteredSegment(oldText string, r TextRange, inserted, filtered string, sel TextSelection, multiLine, allowTab, hasFilter bool) (string, TextSelection) {
-	start, newEnd := filteredSanitizeBounds(oldText, r, inserted, filtered, multiLine, hasFilter)
-	return sanitizeTextSpan(filtered, start, newEnd, sel, multiLine, allowTab)
-}
-
-func sanitizeTextSpan(s string, start, newEnd int, sel TextSelection, multiLine, allowTab bool) (string, TextSelection) {
+func sanitizeText(s string, sel TextSelection, multiLine, allowTab bool) (string, TextSelection) {
 	anchor := alignOffsetToRuneStart(s, sel.Anchor)
 	focus := alignOffsetToRuneStart(s, sel.Focus)
-	seg := s[start:newEnd]
-	if !segmentNeedsSanitize(seg, multiLine, allowTab) {
+	if !segmentNeedsSanitize(s, multiLine, allowTab) {
 		return s, TextSelection{Anchor: anchor, Focus: focus}
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	b.WriteString(s[:start])
 	anchorOut := anchor
 	focusOut := focus
-	if anchor == newEnd {
+	if anchor == len(s) {
 		anchorOut = -1
 	}
-	if focus == newEnd {
+	if focus == len(s) {
 		focusOut = -1
 	}
-	for i := 0; i < len(seg); {
-		r0, sz := utf8.DecodeRuneInString(seg[i:])
-		origByte := start + i
+	for i := 0; i < len(s); {
+		r0, sz := utf8.DecodeRuneInString(s[i:])
 		repl := ""
-		if r0 == '\r' && i+1 < len(seg) && seg[i+1] == '\n' {
+		if r0 == '\r' && i+1 < len(s) && s[i+1] == '\n' {
 			sz = 2
 			if multiLine {
 				repl = "\n"
@@ -1105,31 +1033,24 @@ func sanitizeTextSpan(s string, start, newEnd int, sel TextSelection, multiLine,
 		} else if allowTab && r0 == '\t' {
 			repl = "\t"
 		} else if !text.IsLineBreak(r0) && !unicode.IsControl(r0) {
-			repl = seg[i : i+sz]
+			repl = s[i : i+sz]
 		}
 		mapped := b.Len()
-		if anchor >= origByte && anchor < origByte+sz {
+		if anchor >= i && anchor < i+sz {
 			anchorOut = mapped
 		}
-		if focus >= origByte && focus < origByte+sz {
+		if focus >= i && focus < i+sz {
 			focusOut = mapped
 		}
 		b.WriteString(repl)
 		i += sz
 	}
-	endMapped := b.Len()
-	delta := endMapped - newEnd
 	if anchorOut == -1 {
-		anchorOut = endMapped
-	} else if anchor > newEnd {
-		anchorOut = anchor + delta
+		anchorOut = b.Len()
 	}
 	if focusOut == -1 {
-		focusOut = endMapped
-	} else if focus > newEnd {
-		focusOut = focus + delta
+		focusOut = b.Len()
 	}
-	b.WriteString(s[newEnd:])
 	return b.String(), TextSelection{Anchor: anchorOut, Focus: focusOut}
 }
 
@@ -1285,7 +1206,7 @@ func (c *appClipboard) write(text string) {
 	if c == nil {
 		return
 	}
-	c.text = text
+	c.text = strings.Clone(text)
 }
 
 func (c *appClipboard) clear() {

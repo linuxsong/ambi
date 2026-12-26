@@ -1906,8 +1906,8 @@ func TestEditableTextR4Regressions(t *testing.T) {
 			wantIndented string
 			wantInject   string
 		}{
-			{"a\r\nb", "\ta\r\n\tb", "\ta\r\n\tb!"},
-			{"a\vb", "\ta\v\tb", "\ta\v\tb!"},
+			{"a\r\nb", "\ta\r\n\tb", "\ta\n\tb!"},
+			{"a\vb", "\ta\v\tb", "\ta\tb!"},
 		} {
 			// nil filter & identity filter keep raw bytes verbatim on Tab and Shift+Tab.
 			for _, withIdentity := range []bool{false, true} {
@@ -1929,7 +1929,7 @@ func TestEditableTextR4Regressions(t *testing.T) {
 					t.Fatalf("outdent(%q, id=%v) got %q (ok=%v err=%v), want %q", tc.init, withIdentity, st.PeekText(), ok, err, tc.init)
 				}
 			}
-			// Rewriting filter injecting \x07 at tail sanitizes only the injected diff, keeping untouched CRLF/\v.
+			// Rewriting filter (filtered != rawNew) triggers full-string normalization via sanitizeText.
 			st := NewTextFieldState(tc.init)
 			st.SetSelection(TextSelection{Anchor: 0, Focus: len(tc.init)})
 			inject := func(ch TextEditChange) (string, TextSelection, bool) {
@@ -2303,6 +2303,147 @@ func TestEditableTextR5Regressions(t *testing.T) {
 		hc.Settle()
 		if app.clipboard.read() != "keep" || st.PeekText() != "" {
 			t.Fatalf("accepted Mod+X failed: clip=%q text=%q", app.clipboard.read(), st.PeekText())
+		}
+	})
+}
+
+func TestEditableTextR6PlanA1(t *testing.T) {
+	idFilter := func(ch TextEditChange) (string, TextSelection, bool) {
+		return ch.NewText, ch.NewSelection, true
+	}
+
+	// E2: inserting "\r" or "x\r" before '\n' in multi-line state produces identical result for nil & identity filter.
+	t.Run("E2_insert_cr_before_lf", func(t *testing.T) {
+		for _, tc := range []struct {
+			ins  string
+			want string
+		}{
+			{"\r", "a\n\nb"},
+			{"x\r", "ax\n\nb"},
+		} {
+			for _, flt := range []InputFilter{nil, idFilter} {
+				st := NewTextFieldState("a\nb")
+				if _, _, ok, err := st.applyFilteredEdit(TextRange{Start: 1, End: 1}, tc.ins, flt, true, true, editMergeNone); err != nil || !ok || st.PeekText() != tc.want {
+					t.Fatalf("ins=%q hasFilter=%v got (%q, ok=%v, err=%v), want %q", tc.ins, flt != nil, st.PeekText(), ok, err, tc.want)
+				}
+			}
+		}
+	})
+
+	// E4: LF -> CRLF rewriting filters normalize to a single '\n' across both applyFilteredEdit and applyBlockIndent.
+	t.Run("E4_filter_lf_to_crlf", func(t *testing.T) {
+		st1 := NewTextFieldState("a\nb")
+		if _, _, ok, err := st1.applyFilteredEdit(TextRange{}, "", func(TextEditChange) (string, TextSelection, bool) {
+			return "a\r\nb", CollapsedSelection(4), true
+		}, true, true, editMergeNone); err != nil || !ok || st1.PeekText() != "a\nb" {
+			t.Fatalf("applyFilteredEdit got (%q, ok=%v, err=%v), want \"a\\nb\"", st1.PeekText(), ok, err)
+		}
+		st2 := NewTextFieldState("a\nb")
+		st2.SetSelection(TextSelection{Anchor: 0, Focus: 3})
+		if _, _, ok, err := st2.applyBlockIndent(st2.PeekSelection(), false, true, func(ch TextEditChange) (string, TextSelection, bool) {
+			return strings.ReplaceAll(ch.NewText, "\n", "\r\n"), ch.NewSelection, true
+		}); err != nil || !ok || st2.PeekText() != "\ta\n\tb" {
+			t.Fatalf("applyBlockIndent got (%q, ok=%v, err=%v), want \"\\ta\\n\\tb\"", st2.PeekText(), ok, err)
+		}
+	})
+
+	// E6: select-all replacement with matching suffix/content sanitizes identically under nil & identity filter.
+	t.Run("E6_select_all_sanitize", func(t *testing.T) {
+		cases := []struct {
+			init, ins, want string
+			multi, allowTab bool
+		}{
+			{"x\n", "y\n", "y", false, false},
+			{"a\nb", "a\nb", "ab", false, false},
+			{"x\n", "y\r\n", "y\n", true, true},
+			{"a\r\nb", "a\r\nb", "a\nb", true, true},
+		}
+		for _, tc := range cases {
+			for _, flt := range []InputFilter{nil, idFilter} {
+				st := NewTextFieldState(tc.init)
+				if _, _, ok, err := st.applyFilteredEdit(TextRange{Start: 0, End: len(tc.init)}, tc.ins, flt, tc.multi, tc.allowTab, editMergeNone); err != nil || !ok || st.PeekText() != tc.want {
+					t.Fatalf("case=%+v hasFilter=%v got (%q, ok=%v, err=%v), want %q", tc, flt != nil, st.PeekText(), ok, err, tc.want)
+				}
+			}
+		}
+	})
+
+	// E7: sanitize-before-filter delivers clean Inserted and NewText to digitsOnly filter.
+	t.Run("E7_digits_only_clean_paste", func(t *testing.T) {
+		st := NewTextFieldState("12")
+		var gotIns, gotNew string
+		digitsOnly := func(ch TextEditChange) (string, TextSelection, bool) {
+			gotIns = ch.Inserted
+			gotNew = ch.NewText
+			for _, r := range ch.Inserted {
+				if r < '0' || r > '9' {
+					return "", ch.OldSelection, false
+				}
+			}
+			return ch.NewText, ch.NewSelection, true
+		}
+		if _, _, ok, err := st.applyFilteredEdit(TextRange{Start: 2, End: 2}, "34\r\n56", digitsOnly, false, false, editMergeNone); err != nil || !ok {
+			t.Fatalf("digitsOnly rejected clean paste: ok=%v err=%v", ok, err)
+		}
+		if gotIns != "3456" || gotNew != "123456" || st.PeekText() != "123456" {
+			t.Fatalf("got ins=%q new=%q final=%q, want 3456/123456/123456", gotIns, gotNew, st.PeekText())
+		}
+	})
+
+	// E8 / E9d: whole-string rewrite filters normalize historical line breaks and remap selection accurately.
+	t.Run("E8_E9d_rewrite_and_selection_remap", func(t *testing.T) {
+		stSL := NewTextFieldState("hello\nworld")
+		if _, _, ok, err := stSL.applyFilteredEdit(TextRange{Start: 11, End: 11}, "a", func(ch TextEditChange) (string, TextSelection, bool) {
+			return strings.ToUpper(ch.NewText), CollapsedSelection(len(ch.NewText)), true
+		}, false, false, editMergeNone); err != nil || !ok || stSL.PeekText() != "HELLOWORLDA" {
+			t.Fatalf("E8 got (%q, ok=%v, err=%v), want \"HELLOWORLDA\"", stSL.PeekText(), ok, err)
+		}
+		stML := NewTextFieldState("a\r\nb")
+		if _, _, ok, err := stML.applyFilteredEdit(TextRange{Start: 0, End: 0}, "", func(ch TextEditChange) (string, TextSelection, bool) {
+			return "(" + ch.NewText + ")", TextSelection{Anchor: 2, Focus: len("(" + ch.NewText + ")")}, true
+		}, true, true, editMergeNone); err != nil || !ok || stML.PeekText() != "(a\nb)" || stML.PeekSelection() != (TextSelection{Anchor: 2, Focus: 5}) {
+			t.Fatalf("E9d got text=%q sel=%+v (ok=%v, err=%v), want (\"(a\\nb)\", {2,5})", stML.PeekText(), stML.PeekSelection(), ok, err)
+		}
+	})
+
+	// E12: Undo/Redo restores exact pre-edit text & selection without re-running InputFilter.
+	t.Run("E12_undo_redo_no_refilter", func(t *testing.T) {
+		st := NewTextFieldState("a\r\nb")
+		st.SetSelection(TextSelection{Anchor: 1, Focus: 4})
+		calls := 0
+		flt := func(ch TextEditChange) (string, TextSelection, bool) {
+			calls++
+			return strings.ToUpper(ch.NewText), TextSelection{Anchor: 1, Focus: len(ch.NewText)}, true
+		}
+		if _, _, ok, err := st.applyFilteredEdit(TextRange{Start: 4, End: 4}, "c\r", flt, true, true, editMergeNone); err != nil || !ok {
+			t.Fatalf("edit failed: ok=%v err=%v", ok, err)
+		}
+		if calls != 1 || st.PeekText() != "A\nBC\n" {
+			t.Fatalf("after edit: calls=%d text=%q", calls, st.PeekText())
+		}
+		if !st.Undo() || calls != 1 || st.PeekText() != "a\r\nb" || st.PeekSelection() != (TextSelection{Anchor: 1, Focus: 4}) {
+			t.Fatalf("Undo mismatch: calls=%d text=%q sel=%+v", calls, st.PeekText(), st.PeekSelection())
+		}
+		if !st.Redo() || calls != 1 || st.PeekText() != "A\nBC\n" {
+			t.Fatalf("Redo mismatch: calls=%d text=%q", calls, st.PeekText())
+		}
+	})
+
+	// P2: editMergeBackspace must NOT coalesce when top.newBytes is non-empty (symmetric with editMergeDelete).
+	t.Run("backspace_coalesce_skips_rewritten_top", func(t *testing.T) {
+		st := NewTextFieldState("abc")
+		_, _, _, err := st.applyFilteredEdit(TextRange{Start: 2, End: 3}, "", func(TextEditChange) (string, TextSelection, bool) {
+			return "abX", CollapsedSelection(2), true
+		}, false, false, editMergeBackspace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, err = st.applyFilteredEdit(TextRange{Start: 1, End: 2}, "", nil, false, false, editMergeBackspace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.undo) != 2 || st.PeekText() != "aX" {
+			t.Fatalf("backspace coalesced across rewritten top: undo=%d text=%q", len(st.undo), st.PeekText())
 		}
 	})
 }

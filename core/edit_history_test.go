@@ -394,23 +394,22 @@ func TestTextFieldStateInputFilterAndSanitize(t *testing.T) {
 	if err != nil || sSame2.PeekText() != "a\nb" {
 		t.Fatalf("R2 P1-1 multi-line identity replace got (%q, err=%v), want \"a\\nb\"", sSame2.PeekText(), err)
 	}
-	// R0-P1-8: single-line allowTab preserves '\t', disallow strips '\t'.
-	outTab, _ := sanitizeFilteredSegment("ab", TextRange{Start: 1, End: 1}, "\t", "a\tb", CollapsedSelection(2), false, true, false)
+	// R6 A1: sanitizeText handles single-/multi-line allowTab, mid-rune/out-of-bounds alignment, and CRLF remapping.
+	outTab, _ := sanitizeText("a\tb", CollapsedSelection(2), false, true)
 	if outTab != "a\tb" {
 		t.Fatalf("allowTab=true stripped tab: %q", outTab)
 	}
-	outNoTab, _ := sanitizeFilteredSegment("ab", TextRange{Start: 1, End: 1}, "\t", "a\tb", CollapsedSelection(2), false, false, false)
+	outNoTab, _ := sanitizeText("a\tb", CollapsedSelection(2), false, false)
 	if outNoTab != "ab" {
 		t.Fatalf("allowTab=false kept tab: %q", outNoTab)
 	}
-	// R2 P2: mid-rune prefix and suffix collisions exercise prefix-- and suffix-- rune-start rollback.
-	ps, pe := filteredSanitizeBounds("éX", TextRange{Start: 2, End: 3}, "Y", "èY", false, true)
-	if ps != 0 || pe != len("èY") {
-		t.Fatalf("mid-rune prefix rollback got (%d,%d), want (0,%d)", ps, pe, len("èY"))
+	outAlign, selAlign := sanitizeText("éX", TextSelection{Anchor: -2, Focus: 99}, false, false)
+	if outAlign != "éX" || selAlign != (TextSelection{Anchor: 0, Focus: len("éX")}) {
+		t.Fatalf("out-of-bounds align got (%q, %+v)", outAlign, selAlign)
 	}
-	ss, se := filteredSanitizeBounds("X\xe2\x82\xac", TextRange{Start: 0, End: 1}, "Y", "Y\xe2\x84\xac", false, true)
-	if ss != 0 || se != len("Y\xe2\x84\xac") {
-		t.Fatalf("mid-rune suffix rollback got (%d,%d), want (0,%d)", ss, se, len("Y\xe2\x84\xac"))
+	outMid, selMid := sanitizeText("é\nX", TextSelection{Anchor: 1, Focus: 4}, false, false)
+	if outMid != "éX" || selMid != (TextSelection{Anchor: 0, Focus: 3}) {
+		t.Fatalf("mid-rune align+strip got (%q, %+v), want (\"éX\", {0,3})", outMid, selMid)
 	}
 	// R2 P2: applyFilteredEdit rejects invalid UTF-8 inserted text immediately.
 	if _, _, _, err = s.applyFilteredEdit(TextRange{}, string([]byte{0xff}), nil, false, false, editMergeNone); !errors.Is(err, errInvalidUTF8Text) {
@@ -446,12 +445,12 @@ func TestTextFieldStateInputFilterAndSanitize(t *testing.T) {
 		t.Fatalf("expected errInvalidUTF8Text, got %v", err)
 	}
 
-	// Inserted segment length change remaps filteredSel accurately.
-	out, sel := sanitizeFilteredSegment("ab", TextRange{Start: 1, End: 1}, "\r\n", "a\r\nb", TextSelection{Anchor: 1, Focus: 4}, false, false, true)
+	// Full-string length change remaps filteredSel accurately.
+	out, sel := sanitizeText("a\r\nb", TextSelection{Anchor: 1, Focus: 4}, false, false)
 	if out != "ab" || sel != (TextSelection{Anchor: 1, Focus: 2}) {
 		t.Fatalf("single-line remap got (%q, %+v), want (\"ab\", {1,2})", out, sel)
 	}
-	out, sel = sanitizeFilteredSegment("ab", TextRange{Start: 1, End: 1}, "\r\n", "a\r\nb", TextSelection{Anchor: 2, Focus: 4}, true, true, true)
+	out, sel = sanitizeText("a\r\nb", TextSelection{Anchor: 2, Focus: 4}, true, true)
 	if out != "a\nb" || sel != (TextSelection{Anchor: 1, Focus: 3}) || !utf8.ValidString(out) {
 		t.Fatalf("multi-line CRLF remap got (%q, %+v), want (\"a\\nb\", {1,3})", out, sel)
 	}

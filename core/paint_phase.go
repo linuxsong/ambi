@@ -254,9 +254,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		}
 		p.lastFrameNow = p.now
 		p.hasCommittedFrame = true
+		p.commitEditableFrames()
 	}
 	if !p.verifyOnly && p.win != nil {
-		p.commitEditableFrames()
 		p.win.input.retireOnCommit(root)
 		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
 		p.win.settleFocusOnCommit(root)

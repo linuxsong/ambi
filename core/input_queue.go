@@ -454,7 +454,7 @@ func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 		n.dirty &^= subDirtyOverlay
 		return false
 	}
-	if ov.faultDismiss == faultDismissPending {
+	if ov.faultDismiss.isPendingOrRetrying() {
 		return true
 	}
 	if ov.faultDismiss == faultDismissForced {

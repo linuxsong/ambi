@@ -124,14 +124,18 @@ func (p *framePipeline) recoverBoundaryTx(
 	captured := p.tree.captureFaultModalFromRoots(bn, bn.children, nil, capCtx)
 	if tx != nil && (captured != nil || enclosingOverlay(bn) != nil) {
 		survivingHostOvID := enclosingOverlayID(bn)
-		collectPurgedHostsFromRoots(bn.children, survivingHostOvID, bn.id, &tx.purgedRefHosts, &tx.purgedNodeHosts)
-		recordPurgedHostEntries(capCtx.purgedRefs, capCtx.purgedNodeIDs, purgedRefHost{
-			hostOverlayID:  survivingHostOvID,
-			hostBoundaryID: bn.id,
-		}, &tx.purgedRefHosts, &tx.purgedNodeHosts)
-		var deadBuf [8]NodeID
-		deadB := collectSubtreeBoundaryIDs(bn.children, bn.id, deadBuf[:0])
-		remapPurgedHostsByBoundaryIDs(deadB, survivingHostOvID, bn.id, tx.purgedRefHosts, tx.purgedNodeHosts)
+		var meta purgedFaultMeta
+		collectPurgedFaultMeta(bn.children, bn.id, nil, &meta)
+		for _, id := range capCtx.deadBoundaryIDs {
+			meta.deadBoundaryIDs = appendUniqueNodeID(meta.deadBoundaryIDs, id)
+		}
+		for _, id := range capCtx.deadOverlayIDs {
+			meta.deadOverlayIDs = appendUniqueNodeID(meta.deadOverlayIDs, id)
+		}
+		remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id, tx.purgedRefHosts, tx.purgedNodeHosts)
+		entry := purgedRefHost{hostOverlayID: survivingHostOvID, hostBoundaryID: bn.id}
+		recordPurgedHostEntries(meta.refs, meta.nodeIDs, entry, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+		recordPurgedHostEntries(capCtx.purgedRefs, capCtx.purgedNodeIDs, entry, &tx.purgedRefHosts, &tx.purgedNodeHosts)
 	}
 	tx.purgeBuiltOverlaysInSubtree(bn.children)
 	if s != nil {
@@ -168,6 +172,9 @@ func (p *framePipeline) recoverBoundaryTx(
 	}
 	p.seedBoundaryMaps(st, seedMode, s, tx)
 	defer func() {
+		if tx != nil && (b.faultModal != nil || enclosingOverlay(bn) != nil) && len(st.detachedRoots) > 0 {
+			recordAndRemapPurgedSubtree(st.detachedRoots, bn, st.activeNodes, st.purgedRefHosts, st.purgedNodeHosts, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+		}
 		p.tree.finalizeDetached(st)
 		p.stageUnmountNodes(st.pendingUnmount)
 		st.pendingUnmount = st.pendingUnmount[:0]

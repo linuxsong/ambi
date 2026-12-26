@@ -638,6 +638,11 @@ func (p *framePipeline) runFallbackInPaintTx(
 		if committed {
 			return
 		}
+		if tx != nil && len(n.children) > 0 {
+			if nb := n.boundaryCold(); (nb != nil && nb.faultModal != nil) || enclosingOverlay(n) != nil {
+				recordAndRemapPurgedSubtree(n.children, n, nil, nil, nil, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+			}
+		}
 		tx.purgeBuiltOverlaysInSubtree(n.children)
 		p.stageSubtreeUnmount(n.children)
 		n.children = nil

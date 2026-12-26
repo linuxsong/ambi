@@ -794,13 +794,11 @@ func (w *Window) syncAndPruneOverlayStack(tree *treeStore) overlayStackPruneResu
 				collectRestoreFromEntry(tree, closedEntries[idx], &res, &anyRestoreWanted)
 			}
 		}
-	} else if f.snap.prevActiveModalID.Valid() {
-		startIdx := indexOfNodeID(res.closedIDs[:res.closedCount], f.snap.prevActiveModalID)
-		for i := startIdx; i >= 0; i-- {
-			if closedEntries[i].isModal {
-				collectRestoreFromEntry(tree, closedEntries[i], &res, &anyRestoreWanted)
-			}
+		if res.restoreTarget == 0 && f.snap.prevActiveModalID.Valid() {
+			collectClosedModalChainRestore(tree, closedEntries[:res.closedCount], res.closedIDs[:res.closedCount], f.snap.prevActiveModalID, f.snap.prevFocusOverlays, &res, &anyRestoreWanted)
 		}
+	} else if f.snap.prevActiveModalID.Valid() {
+		collectClosedModalChainRestore(tree, closedEntries[:res.closedCount], res.closedIDs[:res.closedCount], f.snap.prevActiveModalID, nil, &res, &anyRestoreWanted)
 	}
 	if res.restoreTarget == 0 && anyRestoreWanted && res.inheritedFallback != 0 &&
 		canReceiveFocus(tree, tree.arena.resolve(res.inheritedFallback)) {
@@ -808,6 +806,24 @@ func (w *Window) syncAndPruneOverlayStack(tree *treeStore) overlayStackPruneResu
 		res.restoreVisible = res.inheritedVisible
 	}
 	return res
+}
+
+func collectClosedModalChainRestore(
+	tree *treeStore,
+	closedEntries []overlayFocusEntry,
+	closedIDs []NodeID,
+	prevActiveModalID NodeID,
+	skipIDs []NodeID,
+	res *overlayStackPruneResult,
+	anyRestoreWanted *bool,
+) {
+	startIdx := indexOfNodeID(closedIDs, prevActiveModalID)
+	for i := startIdx; i >= 0; i-- {
+		if !closedEntries[i].isModal || indexOfNodeID(skipIDs, closedEntries[i].overlayID) >= 0 {
+			continue
+		}
+		collectRestoreFromEntry(tree, closedEntries[i], res, anyRestoreWanted)
+	}
 }
 
 func sortOverlayFocusStack(tree *treeStore, stack []overlayFocusEntry) {

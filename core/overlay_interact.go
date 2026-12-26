@@ -379,7 +379,11 @@ func (r *inputRouter) dismissFaultModal(t *treeStore, ovNode *RenderNode, epoch 
 		b.faultModal.dismissPhase = faultDismissPending
 		t.markDirty(bn, dirtyReconcile)
 	} else {
-		ov.faultDismiss = faultDismissPending
+		if !subtreeHasAnyFailedBoundary(overlayContentChildren(ovNode)) {
+			ov.faultDismiss = faultDismissRetrying
+		} else {
+			ov.faultDismiss = faultDismissPending
+		}
 		t.markDirty(ovNode, dirtyReconcile)
 	}
 	if r.win != nil {

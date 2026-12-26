@@ -773,7 +773,6 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				modalRank:             sc.overlay.modalRank,
 				faultActive:           sc.overlay.faultActive,
 				faultDismiss:          sc.overlay.faultDismiss,
-				faultRetryPending:     sc.overlay.faultRetryPending,
 			}
 			dc.buildSub = &nodeSubscriber{
 				tree:   refTree,
@@ -1155,13 +1154,12 @@ func compareNodeOverlay(
 		mo.placed != ro.placed || mo.flippedHorizontal != ro.flippedHorizontal ||
 		mo.flippedVertical != ro.flippedVertical || mo.pendingParentMigrated != ro.pendingParentMigrated ||
 		mo.openSeq != ro.openSeq || mo.modalRank != ro.modalRank ||
-		mo.faultActive != ro.faultActive || mo.faultDismiss != ro.faultDismiss ||
-		mo.faultRetryPending != ro.faultRetryPending {
-		return mismatchf("%s overlayCold state mismatch: main=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v seq=%d rank=%d fault=%v/%d/%v) ref=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v seq=%d rank=%d fault=%v/%d/%v)",
+		mo.faultActive != ro.faultActive || mo.faultDismiss != ro.faultDismiss {
+		return mismatchf("%s overlayCold state mismatch: main=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v seq=%d rank=%d fault=%v/%d) ref=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v seq=%d rank=%d fault=%v/%d)",
 			path, mo.state, mDirty, mo.pendingInhMask, mo.placed, mo.flippedHorizontal, mo.flippedVertical, mo.pendingParentMigrated,
-			mo.openSeq, mo.modalRank, mo.faultActive, mo.faultDismiss, mo.faultRetryPending,
+			mo.openSeq, mo.modalRank, mo.faultActive, mo.faultDismiss,
 			ro.state, rDirty, ro.pendingInhMask, ro.placed, ro.flippedHorizontal, ro.flippedVertical, ro.pendingParentMigrated,
-			ro.openSeq, ro.modalRank, ro.faultActive, ro.faultDismiss, ro.faultRetryPending)
+			ro.openSeq, ro.modalRank, ro.faultActive, ro.faultDismiss)
 	}
 	if !overlaySpecEqual(mo.spec, ro.spec) {
 		return mismatchf("%s overlayCold spec mismatch", path)

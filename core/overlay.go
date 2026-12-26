@@ -104,8 +104,13 @@ type faultDismissPhase uint8
 const (
 	faultDismissIdle faultDismissPhase = iota
 	faultDismissPending
+	faultDismissRetrying
 	faultDismissForced
 )
+
+func (p faultDismissPhase) isPendingOrRetrying() bool {
+	return p == faultDismissPending || p == faultDismissRetrying
+}
 
 type overlayDirtyFlags uint8
 

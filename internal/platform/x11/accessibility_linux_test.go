@@ -120,6 +120,30 @@ var (
 )
 
 func TestX11AccessibilityBoundsAdapter(t *testing.T) {
+	// Nil and closed guards must stay safe no-ops without panicking.
+	(&window{}).accessibilityPublicationChanged()
+	(&window{closed: true, accessibility: &windowAccessibility{adapter: stubNoBoundsAdapter{}}}).accessibilityPublicationChanged()
+	(&window{}).syncAccessibilityBounds()
+	(&window{closed: true, publishAccessibility: true, accessibility: &windowAccessibility{adapter: stubNoBoundsAdapter{}, boundsDirty: true}}).syncAccessibilityBounds()
+
+	// AMBI_ACCESSKIT=0 overrides AMBI_ATSPI_NATIVE=1; AMBI_ATSPI_NATIVE=1 needs no .so.
+	t.Setenv("AMBI_ACCESSKIT", "0")
+	t.Setenv("AMBI_ATSPI_NATIVE", "1")
+	wOptOut := &window{p: &plat{scale: 1}, h: &recorder{}}
+	wOptOut.initAccessibility()
+	if wOptOut.accessibility != nil {
+		t.Fatal("AMBI_ACCESSKIT=0 did not override AMBI_ATSPI_NATIVE=1")
+	}
+	t.Setenv("AMBI_ACCESSKIT", "")
+	t.Setenv("AMBI_ATSPI_NATIVE", "1")
+	wNative := &window{p: &plat{scale: 1}, h: &recorder{}}
+	wNative.initAccessibility()
+	if wNative.accessibility == nil || wNative.accessibility.adapter == nil {
+		t.Fatal("AMBI_ATSPI_NATIVE=1 failed to initialize native adapter on X11")
+	}
+	wNative.accessibility.adapter.Close()
+	wNative.accessibility = nil
+
 	noBounds := &window{
 		publishAccessibility: true,
 		accessibility: &windowAccessibility{

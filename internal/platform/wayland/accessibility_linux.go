@@ -9,12 +9,14 @@ import (
 
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/platform/accesskit"
+	"github.com/linuxsong/ambi/internal/platform/atspi"
 	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
 )
 
 var (
 	_ platform.Announcer                = (*window)(nil)
 	_ linuxdesktop.AccessibilityAdapter = (*accesskit.UnixAdapter)(nil)
+	_ linuxdesktop.AccessibilityAdapter = (*atspi.WindowAdapter)(nil)
 )
 
 type windowAccessibility struct {
@@ -25,7 +27,20 @@ type windowAccessibility struct {
 var accessKitUnavailable sync.Once
 
 func (w *window) initAccessibility() {
-	if os.Getenv("AMBI_ACCESSKIT") == "0" || accesskit.DisabledByBundle() {
+	if os.Getenv("AMBI_ACCESSKIT") == "0" {
+		return
+	}
+	if os.Getenv("AMBI_ATSPI_NATIVE") == "1" {
+		// ADR-039 §6.4: Wayland exposes window- and parent-relative AT-SPI
+		// coordinates in logical surface pixels and omits root screen bounds.
+		adapter := atspi.NewWindowAdapter(w.handler, 1, w.p.Post, w.accessibilityPublicationChanged)
+		if adapter == nil {
+			return
+		}
+		w.accessibility = &windowAccessibility{adapter: adapter}
+		return
+	}
+	if accesskit.DisabledByBundle() {
 		return
 	}
 	library, err := accesskit.Load()

@@ -146,7 +146,7 @@ func TestWatcherProbedInvariant(t *testing.T) {
 
 	// 2) After full drops to zero while compat stays active, a late publish(true, true) must not
 	//    re-enable fullProbed or seed a stale snapshot into a rejoining full subscriber.
-	stale := ATSPIStatus{SessionReady: true, IsEnabled: true, RegistryReady: true, ListenerCount: 1, BusAddress: "unix:path=/a"}
+	stale := ATSPIStatus{SessionReady: true, IsEnabled: true, RegistryReady: true, RegistryOwner: ":1.1", ListenerCount: 1, BusAddress: "unix:path=/a"}
 	w.publish(1, stale, true, true)
 	if w.fullProbed || !w.compatProbed {
 		t.Fatalf("late publish restored fullProbed: fullProbed=%v compatProbed=%v", w.fullProbed, w.compatProbed)
@@ -950,10 +950,10 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		regConn := dialPrivateBus(t, regAddr)
 		staleRegCall := &dbus.Call{ResponseSequence: 11}
 		lReg := &watcherLoop{w: w, genCtx: t.Context(), myGen: 1}
-		lReg.reg = registryWatcher{conn: regConn, queue: regQueue, afterSeq: 5, readCall: staleRegCall, ready: true, count: 1, dirty: true}
-		regQueue.DeliverSignal("", "", &dbus.Signal{Sequence: 10, Name: dbusOwnerSignal, Body: []any{registryName, ":1.1", ""}})
+		lReg.reg = registryWatcher{conn: regConn, queue: regQueue, owner: ":1.1", ownerSeq: 5, readCall: staleRegCall, ready: true, count: 1, dirty: true}
+		regQueue.DeliverSignal("", "", &dbus.Signal{Sequence: 10, Sender: dbusName, Name: dbusOwnerSignal, Body: []any{registryName, ":1.1", ""}})
 		lReg.onRegReply(staleRegCall)
-		if lReg.reg.ready || lReg.reg.count != 0 || lReg.reg.readCall != nil || lReg.reg.dirty {
+		if lReg.reg.owner != "" || lReg.reg.ownerSeq != 10 || lReg.reg.eventsSeq != 0 || lReg.reg.ready || lReg.reg.count != 0 || lReg.reg.readCall != nil || lReg.reg.dirty {
 			t.Fatalf("onRegReply did not drain NameOwnerChanged first: %+v", lReg.reg)
 		}
 
@@ -989,6 +989,124 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 		if lAddr.sess.owner != "" || lAddr.sess.busAddr != "" || lAddr.sess.addr.inFlight() {
 			t.Fatalf("onAddrReply did not drain NameOwnerChanged first: owner=%q addr=%q", lAddr.sess.owner, lAddr.sess.busAddr)
 		}
+	})
+
+	t.Run("registry_owner_invariant_and_unique_name_query", func(t *testing.T) {
+		got := normalizeATSPIStatus(ATSPIStatus{
+			SessionReady:        true,
+			IsEnabled:           true,
+			BusAddress:          "unix:path=/a",
+			RegistryReady:       true,
+			RegistryOwner:       "",
+			ListenerCount:       3,
+			HasAnnounceListener: true,
+		})
+		if got.RegistryReady || got.RegistryOwner != "" || got.ListenerCount != 0 || got.HasAnnounceListener {
+			t.Fatalf("normalizeATSPIStatus failed invariant: %+v", got)
+		}
+
+		// publish must also normalize RegistryReady without RegistryOwner.
+		w := newATSPIWatcher()
+		ch, cancel, done := startSub(t, w, true)
+		defer func() { cancel(); <-done }()
+		w.readEnvAddr = func() string { return "unix:path=" + filepath.Join(t.TempDir(), "unused.sock") }
+		w.mu.Lock()
+		gen := w.runGen
+		w.mu.Unlock()
+		w.publish(gen, ATSPIStatus{RegistryReady: true, ListenerCount: 2, HasAnnounceListener: true}, false, true)
+		select {
+		case snap := <-ch:
+			if snap.RegistryReady || snap.RegistryOwner != "" || snap.ListenerCount != 0 || snap.HasAnnounceListener {
+				t.Fatalf("publish did not enforce RegistryReady <=> RegistryOwner != \"\": %+v", snap)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for normalized snapshot")
+		}
+	})
+
+	t.Run("registry_owner_missing_and_reply_seq", func(t *testing.T) {
+		regAddr := startIsolatedBus(t, "")
+		regSrvConn := dialPrivateBus(t, regAddr)
+		regOwner := regSrvConn.Names()[0]
+		exportFakeRegistry(t, regSrvConn, &fakeRegistry{events: []registryListener{{Sender: ":1.1", Event: "object:announcement"}}})
+
+		w := newATSPIWatcher()
+		w.readEnvAddr = func() string { return regAddr }
+		ch, cancel, done := startSub(t, w, true)
+		waitStatus(t, ch, func(s ATSPIStatus) bool {
+			return s.RegistryReady && s.RegistryOwner == regOwner && s.ListenerCount == 1 && s.HasAnnounceListener
+		}, "RegistryOwner matches unique name")
+		cancel()
+		<-done
+
+		// onRegReply ownerMissing clears owner, eventsSeq, ready, counts, and dirty.
+		regConn := dialPrivateBus(t, regAddr)
+		defer regConn.Close()
+		missingCall := regConn.Object(":1.999999", registryPath).Go(registryName+".GetRegisteredEvents", dbus.FlagNoAutoStart, nil)
+		<-missingCall.Done
+		l := &watcherLoop{
+			w:      w,
+			genCtx: t.Context(),
+			myGen:  1,
+			reg: registryWatcher{
+				conn:        regConn,
+				queue:       &portalSignals{wake: make(chan struct{}, 1)},
+				owner:       ":1.999999",
+				ownerSeq:    12,
+				eventsSeq:   15,
+				readCall:    missingCall,
+				ready:       true,
+				count:       2,
+				hasAnnounce: true,
+				dirty:       true,
+			},
+		}
+		l.onRegReply(missingCall)
+		if l.reg.owner != "" || l.reg.ownerSeq != 12 || l.reg.eventsSeq != 0 || l.reg.ready || l.reg.count != 0 || l.reg.hasAnnounce || l.reg.dirty {
+			t.Fatalf("ownerMissing reply did not clear registry state: %+v", l.reg)
+		}
+
+		// Successful reply updates eventsSeq without overwriting ownerSeq; stale seq is ignored.
+		okCall := regConn.Object(regOwner, registryPath).Go(registryName+".GetRegisteredEvents", dbus.FlagNoAutoStart, nil)
+		<-okCall.Done
+		l.reg.owner = regOwner
+		l.reg.ownerSeq = 500
+		l.reg.eventsSeq = 0
+		l.reg.readCall = okCall
+		l.reg.dirty = true
+		l.onRegReply(okCall)
+		if l.reg.ownerSeq != 500 || l.reg.eventsSeq != okCall.ResponseSequence || !l.reg.ready || l.reg.count != 1 || l.reg.dirty {
+			t.Fatalf("ok reply corrupted seq/state: %+v (respSeq=%d)", l.reg, okCall.ResponseSequence)
+		}
+		// Replay with older eventsSeq must not overwrite newer state.
+		l.reg.eventsSeq = okCall.ResponseSequence + 10
+		l.reg.count = 9
+		l.reg.readCall = okCall
+		l.reg.dirty = true
+		l.onRegReply(okCall)
+		if l.reg.count != 9 || l.reg.dirty {
+			t.Fatalf("stale reply overwrote newer count or left dirty: %+v", l.reg)
+		}
+	})
+
+	t.Run("registry_absent_waits_for_owner_without_error", func(t *testing.T) {
+		regAddr := startIsolatedBus(t, "")
+		w := newATSPIWatcher()
+		w.readEnvAddr = func() string { return regAddr }
+		ch, cancel, done := startSub(t, w, true)
+		waitStatus(t, ch, func(s ATSPIStatus) bool {
+			return s.BusAddress == regAddr && !s.RegistryReady && s.RegistryOwner == "" && s.ListenerCount == 0
+		}, "absent registry stays unready with empty owner")
+
+		// Late registry appearance triggers NameOwnerChanged -> unique-name query.
+		regSrvConn := dialPrivateBus(t, regAddr)
+		regOwner := regSrvConn.Names()[0]
+		exportFakeRegistry(t, regSrvConn, &fakeRegistry{events: []registryListener{{Sender: ":1.1", Event: "object"}}})
+		waitStatus(t, ch, func(s ATSPIStatus) bool {
+			return s.RegistryReady && s.RegistryOwner == regOwner && s.ListenerCount == 1
+		}, "late registry becomes ready")
+		cancel()
+		<-done
 	})
 
 	t.Run("env_set_full_only_closes_registry_on_session_loss", func(t *testing.T) {

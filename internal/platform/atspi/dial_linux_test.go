@@ -382,8 +382,8 @@ func TestManagedConnCloseUnblocksStalledEmit(t *testing.T) {
 		defer func() { connectUnixHook = origConnect }()
 		wantErr := errors.New("simulated handshake failure")
 		var captured *net.UnixConn
-		connectUnixHook = func(uconn *net.UnixConn, opts ...dbus.ConnOption) (*dbus.Conn, error) {
-			captured = uconn
+		connectUnixHook = func(rwc *guardedUnixRWC, opts ...dbus.ConnOption) (*dbus.Conn, error) {
+			captured = rwc.uconn
 			return nil, wantErr
 		}
 		mcErr, err := DialManagedUnix(context.Background(), "unix:path="+sockErr, DialOptions{})
@@ -409,10 +409,10 @@ func TestManagedConnCloseUnblocksStalledEmit(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		var captured *net.UnixConn
-		connectUnixHook = func(uconn *net.UnixConn, opts ...dbus.ConnOption) (*dbus.Conn, error) {
-			captured = uconn
-			conn, err := origConnect(uconn, opts...)
-			// Cancel after ConnectUnix succeeds so context.AfterFunc runs and stop() returns false.
+		connectUnixHook = func(rwc *guardedUnixRWC, opts ...dbus.ConnOption) (*dbus.Conn, error) {
+			captured = rwc.uconn
+			conn, err := origConnect(rwc, opts...)
+			// Cancel after defaultConnectUnix succeeds so context.AfterFunc runs and stop() returns false.
 			cancel()
 			time.Sleep(20 * time.Millisecond)
 			return conn, err
@@ -444,6 +444,170 @@ func TestManagedConnCloseUnblocksStalledEmit(t *testing.T) {
 		}
 		if calls != 0 {
 			t.Fatalf("dial attempts = %d, want 0", calls)
+		}
+	})
+}
+
+func TestGuardedUnixRWC(t *testing.T) {
+	newPair := func(t *testing.T) (client, server *net.UnixConn) {
+		t.Helper()
+		sock := filepath.Join(t.TempDir(), "rwc.sock")
+		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		accepted := make(chan *net.UnixConn, 1)
+		go func() {
+			c, err := ln.AcceptUnix()
+			if err == nil {
+				accepted <- c
+			}
+		}()
+		c, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: sock, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := <-accepted
+		t.Cleanup(func() { _ = c.Close(); _ = s.Close() })
+		return c, s
+	}
+
+	t.Run("first_nul_sends_ucred_and_accumulates_tail", func(t *testing.T) {
+		client, server := newPair(t)
+		// Linux requires SO_PASSCRED on the receiving stream socket to observe SCM_CREDENTIALS.
+		if raw, err := server.SyscallConn(); err == nil {
+			_ = raw.Control(func(fd uintptr) {
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_PASSCRED, 1)
+			})
+		}
+		rwc := newGuardedUnixRWC(client, 500*time.Millisecond, nil)
+		payload := []byte{0, 'A', 'U', 'T', 'H'}
+		gotCh := make(chan struct {
+			data   []byte
+			hasOOB bool
+			err    error
+		}, 1)
+		go func() {
+			buf := make([]byte, 32)
+			oob := make([]byte, 128)
+			n, oobn, _, _, err := server.ReadMsgUnix(buf, oob)
+			if err != nil {
+				gotCh <- struct {
+					data   []byte
+					hasOOB bool
+					err    error
+				}{err: err}
+				return
+			}
+			scms, err := syscall.ParseSocketControlMessage(oob[:oobn])
+			hasCred := false
+			if err == nil {
+				for _, m := range scms {
+					if _, err := syscall.ParseUnixCredentials(&m); err == nil {
+						hasCred = true
+					}
+				}
+			}
+			data := append([]byte(nil), buf[:n]...)
+			if len(data) < len(payload) {
+				rest := make([]byte, len(payload)-len(data))
+				if _, err := io.ReadFull(server, rest); err == nil {
+					data = append(data, rest...)
+				}
+			}
+			gotCh <- struct {
+				data   []byte
+				hasOOB bool
+				err    error
+			}{data: data, hasOOB: hasCred}
+		}()
+		n, err := rwc.Write(payload)
+		if err != nil || n != len(payload) {
+			t.Fatalf("Write(payload) = (%d, %v), want (%d, nil)", n, err, len(payload))
+		}
+		if !rwc.credSent {
+			t.Fatal("credSent was not set after initial NUL write")
+		}
+		got := <-gotCh
+		if got.err != nil || !got.hasOOB || !bytes.Equal(got.data, payload) {
+			t.Fatalf("server read = (data=%q hasOOB=%v err=%v)", got.data, got.hasOOB, got.err)
+		}
+		// Subsequent write takes normal uconn.Write path and Close is idempotent.
+		if n, err := rwc.Write([]byte("OK")); err != nil || n != 2 {
+			t.Fatalf("second Write = (%d, %v), want (2, nil)", n, err)
+		}
+		if err := rwc.Close(); err != nil {
+			t.Fatalf("first Close = %v, want nil", err)
+		}
+		if err := rwc.Close(); err != nil {
+			t.Fatalf("second Close = %v, want nil", err)
+		}
+		if _, err := rwc.Write([]byte("X")); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Write after Close = %v, want net.ErrClosed", err)
+		}
+	})
+
+	t.Run("write_timeout_closes_socket_and_notifies_once_without_deadlock", func(t *testing.T) {
+		client, server := newPair(t)
+		_ = server.SetReadBuffer(4096)
+		if raw, err := client.SyscallConn(); err == nil {
+			_ = raw.Control(func(fd uintptr) {
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4096)
+			})
+		}
+		var failCalls atomic.Int32
+		failCh := make(chan struct{}, 2)
+		rwc := newGuardedUnixRWC(client, 40*time.Millisecond, func() {
+			failCalls.Add(1)
+			select {
+			case failCh <- struct{}{}:
+			default:
+			}
+		})
+		// Mark credentials already sent so we stall directly on normal writes.
+		rwc.credSent = true
+		chunk := bytes.Repeat([]byte{'Z'}, 64*1024)
+		var writeErr error
+		for range 128 {
+			if _, err := rwc.Write(chunk); err != nil {
+				writeErr = err
+				break
+			}
+		}
+		if writeErr == nil {
+			t.Fatal("expected write timeout error on stalled socket")
+		}
+		select {
+		case <-failCh:
+		case <-time.After(time.Second):
+			t.Fatal("onWriteFail was not invoked")
+		}
+		// Concurrent Close after failure must stay idempotent and not notify again.
+		if err := rwc.Close(); err != nil {
+			t.Fatalf("Close after timeout = %v, want nil", err)
+		}
+		if _, err := rwc.Write([]byte("late")); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Write after timeout = %v, want net.ErrClosed", err)
+		}
+		if got := failCalls.Load(); got != 1 {
+			t.Fatalf("onWriteFail count = %d, want 1", got)
+		}
+	})
+
+	t.Run("set_write_deadline_error_branch", func(t *testing.T) {
+		client, _ := newPair(t)
+		var failCalls atomic.Int32
+		rwc := newGuardedUnixRWC(client, 50*time.Millisecond, func() {
+			failCalls.Add(1)
+		})
+		// Close the underlying UnixConn behind guardedUnixRWC to hit SetWriteDeadline error.
+		_ = client.Close()
+		if _, err := rwc.Write([]byte("boom")); err == nil {
+			t.Fatal("expected SetWriteDeadline error on closed underlying socket")
+		}
+		if failCalls.Load() != 1 {
+			t.Fatalf("onWriteFail count = %d, want 1", failCalls.Load())
 		}
 	})
 }

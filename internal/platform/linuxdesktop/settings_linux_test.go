@@ -211,32 +211,65 @@ func TestPortalHotReloadIsolatedBus(t *testing.T) {
 	waitPosted(func() bool { return latest.DoubleClickInterval == 280*time.Millisecond })
 }
 
-func TestHandleATSPISignalOwnerChanged(t *testing.T) {
-	cleared := 0
-	report := func(n int) {
-		if n == 0 {
-			cleared++
+func TestDrainRegSignalsTwoPassAndValidation(t *testing.T) {
+	newLoop := func() (*watcherLoop, *portalSignals) {
+		q := &portalSignals{wake: make(chan struct{}, 1)}
+		l := &watcherLoop{
+			w:      newATSPIWatcher(),
+			genCtx: t.Context(),
+			myGen:  1,
+			reg: registryWatcher{
+				queue:     q,
+				owner:     ":1.1",
+				ownerSeq:  5,
+				eventsSeq: 8,
+				ready:     true,
+				count:     2,
+			},
 		}
+		return l, q
 	}
-	// Stale signals <= afterSeq are ignored.
-	if handleATSPISignal(&dbus.Signal{Sequence: 5, Name: dbusOwnerSignal, Body: []any{registryName, ":1.1", ""}}, 5, report) || cleared != 0 {
-		t.Fatalf("stale NameOwnerChanged should be ignored: cleared=%d", cleared)
+
+	// Same-batch ordering: listener signal before NameOwnerChanged(newOwner) must
+	// not override ownerSeq or trigger against the stale owner.
+	l, q := newLoop()
+	q.DeliverSignal("", "", &dbus.Signal{Sequence: 9, Sender: ":1.1", Path: registryPath, Name: registryName + ".EventListenerRegistered"})
+	q.DeliverSignal("", "", &dbus.Signal{Sequence: 10, Sender: dbusName, Name: dbusOwnerSignal, Body: []any{registryName, ":1.1", ":1.9"}})
+	l.drainRegSignals()
+	if l.reg.owner != ":1.9" || l.reg.ownerSeq != 10 || l.reg.eventsSeq != 0 || l.reg.ready || l.reg.count != 0 || !l.reg.dirty {
+		t.Fatalf("owner switch in batch wrong: %+v", l.reg)
 	}
-	// Registry exit (newOwner == "") clears live count without triggering requery.
-	if handleATSPISignal(&dbus.Signal{Sequence: 6, Name: dbusOwnerSignal, Body: []any{registryName, ":1.1", ""}}, 5, report) || cleared != 1 {
-		t.Fatalf("registry exit did not clear live count cleanly: cleared=%d", cleared)
+
+	// Stale NameOwnerChanged, wrong sender, or unrelated name are ignored.
+	l, q = newLoop()
+	q.DeliverSignal("", "", &dbus.Signal{Sequence: 5, Sender: dbusName, Name: dbusOwnerSignal, Body: []any{registryName, ":1.1", ""}})
+	q.DeliverSignal("", "", &dbus.Signal{Sequence: 6, Sender: ":1.99", Name: dbusOwnerSignal, Body: []any{registryName, ":1.1", ""}})
+	q.DeliverSignal("", "", &dbus.Signal{Sequence: 7, Sender: dbusName, Name: dbusOwnerSignal, Body: []any{"org.example.Other", ":1.2", ""}})
+	l.drainRegSignals()
+	if l.reg.owner != ":1.1" || l.reg.ownerSeq != 5 || !l.reg.ready || l.reg.count != 2 || l.reg.dirty {
+		t.Fatalf("invalid NameOwnerChanged mutated state: %+v", l.reg)
 	}
-	// Registry restart (newOwner != "") triggers GetRegisteredEvents requery without clearing.
-	if !handleATSPISignal(&dbus.Signal{Sequence: 7, Name: dbusOwnerSignal, Body: []any{registryName, "", ":1.9"}}, 5, report) || cleared != 1 {
-		t.Fatalf("registry restart should requery without extra clear: cleared=%d", cleared)
+
+	// Owner exit clears owner, ready, counts, eventsSeq, and dirty.
+	q.DeliverSignal("", "", &dbus.Signal{Sequence: 9, Sender: dbusName, Name: dbusOwnerSignal, Body: []any{registryName, ":1.1", ""}})
+	q.DeliverSignal("", "", &dbus.Signal{Sequence: 10, Sender: ":1.1", Path: registryPath, Name: registryName + ".EventListenerRegistered"})
+	l.drainRegSignals()
+	if l.reg.owner != "" || l.reg.ownerSeq != 9 || l.reg.eventsSeq != 0 || l.reg.ready || l.reg.count != 0 || l.reg.dirty {
+		t.Fatalf("owner exit did not clear state: %+v", l.reg)
 	}
-	// Unrelated D-Bus name exit does not clear AT-SPI live count.
-	if handleATSPISignal(&dbus.Signal{Sequence: 8, Name: dbusOwnerSignal, Body: []any{"org.example.Other", ":1.2", ""}}, 5, report) || cleared != 1 {
-		t.Fatalf("unrelated NameOwnerChanged affected count: cleared=%d", cleared)
+
+	// Listener signal validation: wrong sender, wrong path, or seq <= eventsSeq ignored; valid marks dirty.
+	l, q = newLoop()
+	q.DeliverSignal("", "", &dbus.Signal{Sequence: 10, Sender: ":1.2", Path: registryPath, Name: registryName + ".EventListenerRegistered"})
+	q.DeliverSignal("", "", &dbus.Signal{Sequence: 10, Sender: ":1.1", Path: "/wrong", Name: registryName + ".EventListenerRegistered"})
+	q.DeliverSignal("", "", &dbus.Signal{Sequence: 8, Sender: ":1.1", Path: registryPath, Name: registryName + ".EventListenerRegistered"})
+	l.drainRegSignals()
+	if l.reg.dirty {
+		t.Fatalf("invalid listener signals marked dirty: %+v", l.reg)
 	}
-	// Listener registration signals trigger GetRegisteredEvents requery.
-	if !handleATSPISignal(&dbus.Signal{Sequence: 9, Name: registryName + ".EventListenerRegistered"}, 5, report) ||
-		!handleATSPISignal(&dbus.Signal{Sequence: 10, Name: registryName + ".EventListenerDeregistered"}, 5, report) {
-		t.Fatal("AT-SPI EventListener signals did not trigger requery")
+	q.DeliverSignal("", "", &dbus.Signal{Sequence: 11, Sender: ":1.1", Path: registryPath, Name: registryName + ".EventListenerDeregistered"})
+	l.drainRegSignals()
+	if !l.reg.dirty {
+		t.Fatalf("valid EventListenerDeregistered did not mark dirty: %+v", l.reg)
 	}
 }

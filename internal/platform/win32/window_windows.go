@@ -304,8 +304,8 @@ func wndProc(hwnd, m, wParam, lParam uintptr) (ret uintptr) {
 	w := p.windows[hwnd]
 	if w == nil {
 		if w = p.pendingDestroyWindow(hwnd); w != nil {
-			if lres, ok := w.interceptClosedWMGetObject(hwnd, uint32(m), lParam); ok {
-				return lres
+			if w.interceptClosedWMGetObject(hwnd, uint32(m), lParam) {
+				return 0
 			}
 			res := defWindowProc(hwnd, m, wParam, lParam)
 			if uint32(m) == wmNCDestroy {
@@ -383,8 +383,8 @@ func (w *window) def(m uint32, wParam, lParam uintptr) uintptr {
 
 func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 	if w.closed {
-		if lres, ok := w.interceptClosedWMGetObject(w.hwnd, m, lParam); ok {
-			return lres
+		if w.interceptClosedWMGetObject(w.hwnd, m, lParam) {
+			return 0
 		}
 		return w.def(m, wParam, lParam)
 	}

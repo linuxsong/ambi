@@ -346,6 +346,19 @@ func TestWin32UIANativeStage1E2E(t *testing.T) {
 	t.Setenv("AMBI_WIN32_UIA", "1")
 	t.Setenv("AMBI_ACCESSKIT", "")
 
+	// 1. AMBI_ACCESSKIT=0 must override AMBI_WIN32_UIA=1 and return ax == nil.
+	t.Run("AccessKit0OverridesUIA1", func(t *testing.T) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		t.Setenv("AMBI_ACCESSKIT", "0")
+		pOff, wOff, stopOff := newUIATestWindow(t, platform.WindowOptions{Title: "Disabled", Width: 200, Height: 120}, &recorder{})
+		installSkipDisconnectAllGuard(t, pOff)
+		defer stopOff()
+		if wOff.ax != nil || wOff.PublishesAccessibility() {
+			t.Fatalf("AMBI_ACCESSKIT=0 did not override AMBI_WIN32_UIA=1: ax=%v", wOff.ax)
+		}
+	})
+
 	pRaw, err := New()
 	if err != nil {
 		t.Fatal(err)
@@ -362,23 +375,6 @@ func TestWin32UIANativeStage1E2E(t *testing.T) {
 
 	go func() {
 		errCh <- p.Run(func() {
-			// 1. AMBI_ACCESSKIT=0 must override AMBI_WIN32_UIA=1 and return ax == nil.
-			prevAK := os.Getenv("AMBI_ACCESSKIT")
-			_ = os.Setenv("AMBI_ACCESSKIT", "0")
-			wOff, err := p.NewWindow(platform.WindowOptions{Title: "Disabled", Width: 200, Height: 120, Hidden: true}, &recorder{})
-			_ = os.Setenv("AMBI_ACCESSKIT", prevAK)
-			if err != nil {
-				errCh <- fmt.Errorf("disabled window: %w", err)
-				p.Quit()
-				return
-			}
-			if dw := wOff.(*window); dw.ax != nil || dw.PublishesAccessibility() {
-				errCh <- fmt.Errorf("AMBI_ACCESSKIT=0 did not override AMBI_WIN32_UIA=1: ax=%v", dw.ax)
-				p.Quit()
-				return
-			}
-			wOff.Close()
-
 			// 2. Overlay window must use ProviderOptions_RefuseNonClientSupport (0x62).
 			wOver, err := p.NewWindow(platform.WindowOptions{
 				Title: "Overlay UIA", Width: 320, Height: 200, TitleBar: platform.TitleBarOverlay, Hidden: true,
@@ -546,8 +542,12 @@ func TestWin32UIANativeStage1E2E(t *testing.T) {
 	}
 	_ = stdin.Close()
 	clientErr := cmd.Wait()
-	if ctx.Err() != nil {
-		clientErr = fmt.Errorf("subprocess timed out (%v): %w", ctx.Err(), clientErr)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if clientErr != nil {
+			clientErr = fmt.Errorf("subprocess timed out (%w): %w", ctxErr, clientErr)
+		} else {
+			clientErr = fmt.Errorf("subprocess timed out: %w", ctxErr)
+		}
 	}
 
 	closed := make(chan struct{})
@@ -724,13 +724,11 @@ func runWin32UIANativeStage1Client(t *testing.T, raw string) {
 		dl := time.Now().Add(6 * time.Second)
 		for time.Now().Before(dl) {
 			evState.mu.Lock()
-			for _, ev := range evState.events {
-				if match(ev) {
-					evState.mu.Unlock()
-					return
-				}
-			}
+			found := slices.ContainsFunc(evState.events, match)
 			evState.mu.Unlock()
+			if found {
+				return
+			}
 			time.Sleep(30 * time.Millisecond)
 		}
 		evState.mu.Lock()
@@ -764,13 +762,14 @@ func runWin32UIANativeStage1Client(t *testing.T, raw string) {
 	waitEvent("ChildrenInvalidated(win, anon)", func(ev recordedStructEvent) bool {
 		return ev.changeType == uiaStructChildrenInvalidated && ev.autoID == "win" && len(ev.runtimeID) == 0
 	})
-	// Phase 6: Active SetRoot(nil) clears subtree and emits ChildrenInvalidated.
+	// Phase 6: Active SetRoot(nil) clears subtree, resets root props (autoID=""),
+	// keeps HostRawElementProvider title merge, and emits ChildrenInvalidated.
 	evState.mu.Lock()
 	evState.events = nil
 	evState.mu.Unlock()
 	step("PHASE6")
-	waitEvent("ChildrenInvalidated(win, clear)", func(ev recordedStructEvent) bool {
-		return ev.changeType == uiaStructChildrenInvalidated && ev.autoID == "win" && len(ev.runtimeID) == 0
+	waitEvent("ChildrenInvalidated(root, clear)", func(ev recordedStructEvent) bool {
+		return ev.changeType == uiaStructChildrenInvalidated && ev.autoID == "" && ev.name == "Ambi Stage1 Host" && len(ev.runtimeID) == 0
 	})
 }
 
@@ -824,7 +823,13 @@ func TestWin32UIANativeStage1LifecycleAndEdgeCases(t *testing.T) {
 	}
 	w.hidden = true
 
-	// 4. Active SetRoot(nil) clears subtree, keeps root COM shell, and leaves Pending() == false.
+	// 4. Active SetRoot(nil) clears subtree, resets root props/bounds, keeps
+	// root COM shell, and falls back to live GetClientRect for boundingRect.
+	w.SetAccessibility(&platform.AXNode{
+		ID: "old-root", Role: "alertdialog", Label: "Stale", Description: "Old", Modal: true, W: 120, H: 80, Checked: -1,
+	})
+	p.axFlushPosted = false
+	p.flushAccessibility()
 	w.SetAccessibility(nil)
 	p.axFlushPosted = false
 	p.flushAccessibility()
@@ -832,6 +837,16 @@ func TestWin32UIANativeStage1LifecycleAndEdgeCases(t *testing.T) {
 		t.Fatalf("SetRoot(nil) unexpected: nodes=%d sameRoot=%v pending=%v",
 			len(b.tree.nodes), b.tree.root.comBase == rootBase, b.Pending())
 	}
+	if !b.tree.root.clientBounds.empty() || b.tree.root.props != defaultUIARootProps() {
+		t.Fatalf("SetRoot(nil) retained stale root metadata: bounds=%+v props=%+v", b.tree.root.clientBounds, b.tree.root.props)
+	}
+	w.hidden = false
+	var clearedRC uiaRect
+	if hr := (&uiaBridgeNode{bridge: b, rec: b.tree.root}).boundingRect(&clearedRC); hr != 0 || clearedRC.width <= 0 || clearedRC.height <= 0 {
+		w.hidden = true
+		t.Fatalf("SetRoot(nil) root boundingRect fallback failed: hr=%#x rc=%+v", hr, clearedRC)
+	}
+	w.hidden = true
 
 	// 5. Queue -> retire-sender -> drain skips dead sender without allocating COM shell.
 	w.SetAccessibility(&platform.AXNode{
@@ -1133,14 +1148,17 @@ func TestWin32UIANativeStage1DeadHWNDQuarantinesWithoutDisconnect(t *testing.T) 
 	t.Setenv("AMBI_ACCESSKIT", "")
 
 	p, w, stop := newUIATestWindow(t, platform.WindowOptions{Title: "DeadHWND", Width: 240, Height: 160}, &recorder{})
+	hwnd := w.hwnd
 	defer func() {
-		// Drain quarantined entries before shutdown so the skip guard verifies zero leftovers.
+		// Drain quarantined entries and destroy the live OS HWND before shutdown.
 		p.uia.disconnectQueue.drainAfterDisconnectAll(uiaNodeReleaseBase)
+		if hwnd != 0 && call(procIsWindow, hwnd) != 0 {
+			call(procDestroyWindow, hwnd)
+		}
 		stop()
 	}()
 	installSkipDisconnectAllGuard(t, p)
 
-	hwnd := w.hwnd
 	rBase, err := newUIANodeCOM(uiaNodeRootMask, &uiaRetiredNode{
 		providerOpts: uiaProviderOptionsStandard,
 		runtimeID:    0,
@@ -1155,6 +1173,7 @@ func TestWin32UIANativeStage1DeadHWNDQuarantinesWithoutDisconnect(t *testing.T) 
 	cBase, err := newUIANodeCOM(uiaNodeChildMask, &uiaRetiredNode{
 		providerOpts: uiaProviderOptionsStandard,
 		runtimeID:    11,
+		hwnd:         hwnd,
 		rootBase:     rBase,
 	})
 	if err != nil {
@@ -1192,7 +1211,107 @@ func TestWin32UIANativeStage1DeadHWNDQuarantinesWithoutDisconnect(t *testing.T) 
 	if drained := p.uia.disconnectQueue.drainAfterDisconnectAll(uiaNodeReleaseBase); drained != 2 {
 		t.Fatalf("drainAfterDisconnectAll = %d, want 2", drained)
 	}
+
+	// Subcase: quarantined child still anchors a root tombstone already popped
+	// from disconnectQueue; completeNCDestroy must mark that root dead via rootBase.
+	r2Base, err := newUIANodeCOM(uiaNodeRootMask, &uiaRetiredNode{
+		providerOpts: uiaProviderOptionsStandard,
+		runtimeID:    0,
+		hwnd:         hwnd,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uiaNodeAddRefBase(r2Base) == 0 {
+		t.Fatal("r2 AddRef failed")
+	}
+	c2Base, err := newUIANodeCOM(uiaNodeChildMask, &uiaRetiredNode{
+		providerOpts: uiaProviderOptionsStandard,
+		runtimeID:    12,
+		hwnd:         hwnd,
+		rootBase:     r2Base,
+	})
+	if err != nil {
+		uiaNodeReleaseBase(r2Base)
+		uiaNodeReleaseBase(r2Base)
+		t.Fatal(err)
+	}
+	uiaNodeReleaseBase(r2Base)
+	p.uia.disconnectQueue.quarantine = append(p.uia.disconnectQueue.quarantine, c2Base)
+	w.completeNCDestroy(hwnd)
+	r2Own := (*uiaNodeCOM)(addrPointer(r2Base))
+	r2Handler, ok := uiaNodePool.getWithGen(int(r2Own.slot), r2Own.gen)
+	if !ok {
+		t.Fatal("anchored root tombstone missing from pool")
+	}
+	if !r2Handler.(*uiaRetiredNode).hwndDead.Load() {
+		t.Fatal("completeNCDestroy did not mark root tombstone anchored by quarantined child dead")
+	}
+	var hostOut uintptr
+	if hr := comObject(r2Base).call(6, uintptr(unsafe.Pointer(&hostOut))); hr != hrUIAElementNotAvailable {
+		t.Fatalf("anchored dead root HostRawElementProvider = %#x, want ELEMENTNOTAVAILABLE", hr)
+	}
+	if drained := p.uia.disconnectQueue.drainAfterDisconnectAll(uiaNodeReleaseBase); drained != 1 {
+		t.Fatalf("anchored drainAfterDisconnectAll = %d, want 1", drained)
+	}
 	uiaAssertPoolsEmpty(t)
+}
+
+func TestWin32UIANativeStage1RejectsMTAFirstActivation(t *testing.T) {
+	t.Setenv("AMBI_WIN32_UIA", "1")
+	t.Setenv("AMBI_ACCESSKIT", "")
+
+	var axEvents int64
+	prevNote := uiaNoteExternalEvent
+	uiaNoteExternalEvent = func(kind platform.ExternalEventKind) {
+		if kind == platform.ExternalEventAccessibility {
+			axEvents++
+		}
+	}
+	t.Cleanup(func() { uiaNoteExternalEvent = prevNote })
+
+	errCh := make(chan error, 1)
+	go func() {
+		// Intentionally do NOT call runtime.UnlockOSThread so Go discards this
+		// MTA-initialized OS thread instead of polluting STA tests.
+		runtime.LockOSThread()
+		const coinitMultithreaded = 0
+		hr := uint32(call(procCoInitializeEx, 0, coinitMultithreaded))
+		if failed(hr) {
+			errCh <- hresultError("CoInitializeEx(MTA)", hr)
+			return
+		}
+		defer call(procCoUninitialize)
+
+		p := &plat{windows: make(map[uintptr]*window)}
+		if err := p.initCOM(); err != nil {
+			errCh <- fmt.Errorf("initCOM on MTA: %w", err)
+			return
+		}
+		if p.staReady() {
+			errCh <- fmt.Errorf("staReady() returned true on MTA thread")
+			return
+		}
+		w := &window{p: p, ready: true}
+		b := newUIABridge(w)
+		w.ax = &accessKitWindow{adapter: b}
+		if lres, ok := b.HandleWMGetObject(0, ^uintptr(24)); lres != 0 || ok {
+			errCh <- fmt.Errorf("HandleWMGetObject on MTA = (%#x, %v), want (0, false)", lres, ok)
+			return
+		}
+		if p.uia.state != uiaPlatformSTARejected || b.Publishes() || uiaNodePool.activeCount() != 0 {
+			errCh <- fmt.Errorf("unexpected state after MTA reject: plat=%v publishes=%v active=%d",
+				p.uia.state, b.Publishes(), uiaNodePool.activeCount())
+			return
+		}
+		errCh <- nil
+	}()
+	if err := <-errCh; err != nil {
+		t.Fatal(err)
+	}
+	if axEvents == 0 {
+		t.Fatal("MTA first WM_GETOBJECT(-25) did not attribute ExternalEventAccessibility")
+	}
 }
 
 func TestWin32UIANativeStage1ShutdownDisconnectAllSubprocess(t *testing.T) {
@@ -1300,8 +1419,12 @@ func TestWin32UIANativeStage1Stress100SyncAnd100Async(t *testing.T) {
 			t.Fatalf("sync #%d ElementFromHandle: %v", i, err)
 		}
 		b := w.ax.adapter.(*uiaBridge)
-		if child := b.tree.nodes[uiaNodeKey{id: "btn"}]; child != nil {
-			_, _ = b.ensureCOM(child)
+		child := b.tree.nodes[uiaNodeKey{id: "btn"}]
+		if child == nil {
+			t.Fatalf("sync #%d missing child btn", i)
+		}
+		if _, err := b.ensureCOM(child); err != nil {
+			t.Fatalf("sync #%d ensureCOM(btn): %v", i, err)
 		}
 		call(procDestroyWindow, w.hwnd)
 		p.flushAccessibility()
@@ -1317,8 +1440,12 @@ func TestWin32UIANativeStage1Stress100SyncAnd100Async(t *testing.T) {
 			t.Fatalf("async #%d ElementFromHandle: %v", i, err)
 		}
 		b := w.ax.adapter.(*uiaBridge)
-		if child := b.tree.nodes[uiaNodeKey{id: "btn"}]; child != nil {
-			_, _ = b.ensureCOM(child)
+		child := b.tree.nodes[uiaNodeKey{id: "btn"}]
+		if child == nil {
+			t.Fatalf("async #%d missing child btn", i)
+		}
+		if _, err := b.ensureCOM(child); err != nil {
+			t.Fatalf("async #%d ensureCOM(btn): %v", i, err)
 		}
 		w.Close()
 		p.flushPendingDestroys()

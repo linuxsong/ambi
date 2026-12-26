@@ -658,7 +658,7 @@ func uiaBuildNodeProps(src *platform.AXNode, isRoot bool, parentCtx uiaCollectio
 	return props
 }
 
-func (p *uiaNodeProps) lookup(propID int32, pid int32, hasFocus, forceOffscreen bool) uiaPropValue {
+func (p *uiaNodeProps) lookup(propID int32, pid int32, windowFocused, isFocusTarget, forceOffscreen bool) uiaPropValue {
 	switch propID {
 	case uiaPropProcessID:
 		return uiaI4Prop(pid)
@@ -670,9 +670,9 @@ func (p *uiaNodeProps) lookup(propID int32, pid int32, hasFocus, forceOffscreen 
 		}
 		return uiaBSTRProp(p.name)
 	case uiaPropHasKeyboardFocus:
-		return uiaBoolProp(hasFocus)
+		return uiaBoolProp(windowFocused && isFocusTarget)
 	case uiaPropIsKeyboardFocusable:
-		return uiaBoolProp(p.isFocusable || (p.isEnabled && hasFocus))
+		return uiaBoolProp(p.isFocusable || (p.isEnabled && isFocusTarget))
 	case uiaPropIsEnabled:
 		return uiaBoolProp(p.isEnabled)
 	case uiaPropAutomationID:
@@ -775,18 +775,22 @@ type uiaTree struct {
 	hasContent    bool
 }
 
+func defaultUIARootProps() uiaNodeProps {
+	return uiaNodeProps{
+		role:        "window",
+		controlType: uiaControlTypeWindow,
+		isControl:   true,
+		isContent:   true,
+		isEnabled:   true,
+		isDataValid: true,
+	}
+}
+
 func newUIATree() uiaTree {
 	root := &uiaNodeRecord{
 		key:       uiaRootKey,
 		runtimeID: 0,
-		props: uiaNodeProps{
-			role:        "window",
-			controlType: uiaControlTypeWindow,
-			isControl:   true,
-			isContent:   true,
-			isEnabled:   true,
-			isDataValid: true,
-		},
+		props:     defaultUIARootProps(),
 	}
 	return uiaTree{
 		nodes:         map[uiaNodeKey]*uiaNodeRecord{uiaRootKey: root},
@@ -945,12 +949,20 @@ func (s *uiaBuildState) capturePrevious() {
 	}
 }
 
-func (s *uiaBuildState) computeGeom(src *platform.AXNode, isRoot bool, clip uiaRectF, dx, dy float64) (clientBounds uiaRectF, offscreen bool, childClip uiaRectF, childDX, childDY float64) {
+type uiaClip struct {
+	rect   uiaRectF
+	active bool
+}
+
+func (s *uiaBuildState) computeGeom(src *platform.AXNode, isRoot bool, clip uiaClip, dx, dy float64) (clientBounds uiaRectF, offscreen bool, childClip uiaClip, childDX, childDY float64) {
 	raw := uiaRectF{x: float64(src.X), y: float64(src.Y), w: float64(src.W), h: float64(src.H)}
 	if isRoot && raw.empty() {
 		raw = s.clientRect
 	}
-	clipped := raw.intersect(clip)
+	clipped := raw
+	if clip.active {
+		clipped = raw.intersect(clip.rect)
+	}
 	if clipped.empty() {
 		offscreen = true
 	} else {
@@ -964,9 +976,9 @@ func (s *uiaBuildState) computeGeom(src *platform.AXNode, isRoot bool, clip uiaR
 	}
 	sx, sy := float64(src.ShiftX), float64(src.ShiftY)
 	if math.IsNaN(sx) || math.IsNaN(sy) || math.IsInf(sx, 0) || math.IsInf(sy, 0) || clipped.empty() {
-		return clientBounds, offscreen, uiaRectF{}, dx, dy
+		return clientBounds, offscreen, uiaClip{active: true}, dx, dy
 	}
-	return clientBounds, offscreen, uiaRectF{x: clipped.x - sx, y: clipped.y - sy, w: clipped.w, h: clipped.h}, dx + sx, dy + sy
+	return clientBounds, offscreen, uiaClip{rect: uiaRectF{x: clipped.x - sx, y: clipped.y - sy, w: clipped.w, h: clipped.h}, active: true}, dx + sx, dy + sy
 }
 
 func (s *uiaBuildState) markReplaced(old *uiaNodeRecord) {
@@ -1008,7 +1020,7 @@ func (s *uiaBuildState) claimChild(key uiaNodeKey, isAnon, anonChanged bool, new
 	return rec
 }
 
-func (s *uiaBuildState) visitChildren(srcChildren []*platform.AXNode, parent *uiaNodeRecord, parentCtx uiaCollectionContext, clip uiaRectF, dx, dy float64, depth int) {
+func (s *uiaBuildState) visitChildren(srcChildren []*platform.AXNode, parent *uiaNodeRecord, parentCtx uiaCollectionContext, clip uiaClip, dx, dy float64, depth int) {
 	if depth >= uiaMaxTreeDepth {
 		parent.anonSig = nil
 		return
@@ -1062,6 +1074,9 @@ func (s *uiaBuildState) collectRetired() []*uiaNodeRecord {
 			retired = append(retired, rec)
 		}
 	}
+	slices.SortFunc(retired, func(a, b *uiaNodeRecord) int {
+		return int(a.runtimeID - b.runtimeID)
+	})
 	return retired
 }
 
@@ -1117,7 +1132,7 @@ func (s *uiaBuildState) planEvents(retired []*uiaNodeRecord, promoteInvalidate b
 	}
 	// 2. Additions: only topmost new nodes and cross-parent move destinations.
 	for _, mv := range s.movedNodes {
-		if s.parentAliveNotInvalidated(mv.node.parent) {
+		if !s.newNodeSet[mv.node.parent] && s.parentAliveNotInvalidated(mv.node.parent) {
 			events = append(events, uiaStructEvent{
 				kind:            uiaStructChildAdded,
 				sender:          mv.node,
@@ -1215,6 +1230,8 @@ func (t *uiaTree) clearSubtree() (retired []*uiaNodeRecord, events []uiaStructEv
 	}
 	t.root.children = t.root.children[:0]
 	t.root.anonSig = nil
+	t.root.clientBounds = uiaRectF{}
+	t.root.props = defaultUIARootProps()
 	t.rootSourceID = ""
 	t.focusKey = uiaRootKey
 	t.hasContent = false
@@ -1255,7 +1272,7 @@ func (t *uiaTree) apply(root *platform.AXNode, clientW, clientH float64, promote
 	t.rootSourceID = root.ID
 	t.root.treeGen = t.treeGen
 	t.root.children = t.root.children[:0]
-	clientBounds, offscreen, nextClip, nextDX, nextDY := s.computeGeom(root, true, s.clientRect, 0, 0)
+	clientBounds, offscreen, nextClip, nextDX, nextDY := s.computeGeom(root, true, uiaClip{}, 0, 0)
 	t.root.clientBounds = clientBounds
 	t.root.props = uiaBuildNodeProps(root, true, uiaCollectionContext{}, offscreen)
 	if root.Focused {

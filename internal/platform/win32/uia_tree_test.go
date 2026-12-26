@@ -264,29 +264,42 @@ func TestUIAAll27PropertiesAndEdgeRules(t *testing.T) {
 		t.Fatalf("len(wantProps) = %d, want 27", len(wantProps))
 	}
 	for id, want := range wantProps {
-		got := props.lookup(id, pid, true, false)
+		got := props.lookup(id, pid, true, true, false)
 		if got != want {
 			t.Errorf("prop %d = %+v, want %+v", id, got, want)
 		}
 	}
-	if got := props.lookup(99999, pid, false, false); got != uiaEmptyProp() {
+	if got := props.lookup(99999, pid, false, false, false); got != uiaEmptyProp() {
 		t.Errorf("unknown prop = %+v, want VT_EMPTY", got)
 	}
-	if got := props.lookup(uiaPropIsOffscreen, pid, false, true); got != uiaBoolProp(true) {
+	if got := props.lookup(uiaPropIsOffscreen, pid, false, false, true); got != uiaBoolProp(true) {
 		t.Errorf("forced offscreen = %+v, want true", got)
+	}
+	// When host window loses focus, the active focus target reports
+	// HasKeyboardFocus=false while remaining IsKeyboardFocusable=true.
+	activeTarget := uiaBuildNodeProps(&platform.AXNode{Role: "option", Checked: -1}, false, uiaCollectionContext{}, false)
+	if got := activeTarget.lookup(uiaPropHasKeyboardFocus, pid, false, true, false); got != uiaBoolProp(false) {
+		t.Errorf("unfocused window HasKeyboardFocus = %+v, want false", got)
+	}
+	if got := activeTarget.lookup(uiaPropIsKeyboardFocusable, pid, false, true, false); got != uiaBoolProp(true) {
+		t.Errorf("unfocused window active target IsKeyboardFocusable = %+v, want true", got)
+	}
+	disabledTarget := uiaBuildNodeProps(&platform.AXNode{Role: "option", Disabled: true, Checked: -1}, false, uiaCollectionContext{}, false)
+	if got := disabledTarget.lookup(uiaPropIsKeyboardFocusable, pid, false, true, false); got != uiaBoolProp(false) {
+		t.Errorf("disabled active target IsKeyboardFocusable = %+v, want false", got)
 	}
 
 	// statictext falls back from Label to Value; empty Name returns VT_EMPTY.
 	stVal := uiaBuildNodeProps(&platform.AXNode{Role: "statictext", Value: "from value", Checked: -1}, false, uiaCollectionContext{}, false)
-	if got := stVal.lookup(uiaPropName, pid, false, false); got != uiaBSTRProp("from value") {
+	if got := stVal.lookup(uiaPropName, pid, false, false, false); got != uiaBSTRProp("from value") {
 		t.Errorf("statictext Value fallback = %+v", got)
 	}
 	stLbl := uiaBuildNodeProps(&platform.AXNode{Role: "text", Label: "from label", Value: "from value", Checked: -1}, false, uiaCollectionContext{}, false)
-	if got := stLbl.lookup(uiaPropName, pid, false, false); got != uiaBSTRProp("from label") {
+	if got := stLbl.lookup(uiaPropName, pid, false, false, false); got != uiaBSTRProp("from label") {
 		t.Errorf("text Label priority = %+v", got)
 	}
 	emptyWin := uiaBuildNodeProps(&platform.AXNode{Role: "window", Checked: -1}, true, uiaCollectionContext{}, false)
-	if got := emptyWin.lookup(uiaPropName, pid, false, false); got != uiaEmptyProp() {
+	if got := emptyWin.lookup(uiaPropName, pid, false, false, false); got != uiaEmptyProp() {
 		t.Errorf("empty root Name = %+v, want VT_EMPTY", got)
 	}
 
@@ -303,27 +316,27 @@ func TestUIAAll27PropertiesAndEdgeRules(t *testing.T) {
 		{10, 80059, uiaI4Prop(9)},
 	} {
 		hp := uiaBuildNodeProps(&platform.AXNode{Role: "heading", Level: tc.lvl, Checked: -1}, false, uiaCollectionContext{}, false)
-		if got := hp.lookup(uiaPropHeadingLevel, pid, false, false); got != uiaI4Prop(tc.wantHL) {
+		if got := hp.lookup(uiaPropHeadingLevel, pid, false, false, false); got != uiaI4Prop(tc.wantHL) {
 			t.Errorf("heading level %d HeadingLevel = %+v, want %d", tc.lvl, got, tc.wantHL)
 		}
-		if got := hp.lookup(uiaPropLevel, pid, false, false); got != tc.wantLvlP {
+		if got := hp.lookup(uiaPropLevel, pid, false, false, false); got != tc.wantLvlP {
 			t.Errorf("heading level %d Level = %+v, want %+v", tc.lvl, got, tc.wantLvlP)
 		}
 	}
 
 	// dialog / alertdialog modal & IsDialog; non-dialog returns VT_EMPTY.
 	dlg := uiaBuildNodeProps(&platform.AXNode{Role: "alertdialog", Modal: true, Checked: -1}, false, uiaCollectionContext{}, false)
-	if got := dlg.lookup(uiaPropIsDialog, pid, false, false); got != uiaBoolProp(true) {
+	if got := dlg.lookup(uiaPropIsDialog, pid, false, false, false); got != uiaBoolProp(true) {
 		t.Errorf("alertdialog IsDialog = %+v", got)
 	}
-	if got := dlg.lookup(uiaPropAriaProperties, pid, false, false); got != uiaBSTRProp("modal=true") {
+	if got := dlg.lookup(uiaPropAriaProperties, pid, false, false, false); got != uiaBSTRProp("modal=true") {
 		t.Errorf("alertdialog AriaProperties = %+v", got)
 	}
 	btn := uiaBuildNodeProps(&platform.AXNode{Role: "button", Modal: true, Checked: -1}, false, uiaCollectionContext{}, false)
-	if got := btn.lookup(uiaPropIsDialog, pid, false, false); got != uiaEmptyProp() {
+	if got := btn.lookup(uiaPropIsDialog, pid, false, false, false); got != uiaEmptyProp() {
 		t.Errorf("button IsDialog = %+v, want VT_EMPTY", got)
 	}
-	if got := btn.lookup(uiaPropAriaProperties, pid, false, false); got != uiaEmptyProp() {
+	if got := btn.lookup(uiaPropAriaProperties, pid, false, false, false); got != uiaEmptyProp() {
 		t.Errorf("button AriaProperties = %+v, want VT_EMPTY", got)
 	}
 
@@ -341,7 +354,7 @@ func TestUIAAll27PropertiesAndEdgeRules(t *testing.T) {
 		{"group", "unknown", uiaEmptyProp()},
 	} {
 		lp := uiaBuildNodeProps(&platform.AXNode{Role: tc.role, Live: tc.live, Checked: -1}, false, uiaCollectionContext{}, false)
-		if got := lp.lookup(uiaPropLiveSetting, pid, false, false); got != tc.want {
+		if got := lp.lookup(uiaPropLiveSetting, pid, false, false, false); got != tc.want {
 			t.Errorf("live (%q, %q) = %+v, want %+v", tc.role, tc.live, got, tc.want)
 		}
 	}
@@ -349,15 +362,15 @@ func TestUIAAll27PropertiesAndEdgeRules(t *testing.T) {
 	// Orientation defaults to 0 on orientation-capable roles and VT_EMPTY elsewhere.
 	for _, role := range []string{"slider", "separator", "toolbar", "listbox", "menu", "menubar", "radiogroup", "progressbar", "tablist"} {
 		op := uiaBuildNodeProps(&platform.AXNode{Role: role, Checked: -1}, false, uiaCollectionContext{}, false)
-		if got := op.lookup(uiaPropOrientation, pid, false, false); got != uiaI4Prop(uiaOrientationNone) {
+		if got := op.lookup(uiaPropOrientation, pid, false, false, false); got != uiaI4Prop(uiaOrientationNone) {
 			t.Errorf("role %q default orientation = %+v, want 0", role, got)
 		}
 	}
 	vert := uiaBuildNodeProps(&platform.AXNode{Role: "slider", Orientation: "vertical", Checked: -1}, false, uiaCollectionContext{}, false)
-	if got := vert.lookup(uiaPropOrientation, pid, false, false); got != uiaI4Prop(uiaOrientationVertical) {
+	if got := vert.lookup(uiaPropOrientation, pid, false, false, false); got != uiaI4Prop(uiaOrientationVertical) {
 		t.Errorf("vertical orientation = %+v", got)
 	}
-	if got := btn.lookup(uiaPropOrientation, pid, false, false); got != uiaEmptyProp() {
+	if got := btn.lookup(uiaPropOrientation, pid, false, false, false); got != uiaEmptyProp() {
 		t.Errorf("button orientation = %+v, want VT_EMPTY", got)
 	}
 	// Empty optional string / set / level properties return VT_EMPTY.
@@ -366,7 +379,7 @@ func TestUIAAll27PropertiesAndEdgeRules(t *testing.T) {
 		uiaPropLiveSetting, uiaPropLevel, uiaPropFullDescription,
 		uiaPropHeadingLevel,
 	} {
-		if got := btn.lookup(id, pid, false, false); got != uiaEmptyProp() {
+		if got := btn.lookup(id, pid, false, false, false); got != uiaEmptyProp() {
 			t.Errorf("empty button prop %d = %+v, want VT_EMPTY", id, got)
 		}
 	}
@@ -389,10 +402,10 @@ func TestUIAAll27PropertiesAndEdgeRules(t *testing.T) {
 		{"region", "", uiaEmptyProp(), uiaEmptyProp()},
 	} {
 		lp := uiaBuildNodeProps(&platform.AXNode{Role: tc.role, Label: tc.label, Checked: -1}, false, uiaCollectionContext{}, false)
-		if got := lp.lookup(uiaPropLandmarkType, pid, false, false); got != tc.wantLM {
+		if got := lp.lookup(uiaPropLandmarkType, pid, false, false, false); got != tc.wantLM {
 			t.Errorf("landmark (%q,%q) type = %+v, want %+v", tc.role, tc.label, got, tc.wantLM)
 		}
-		if got := lp.lookup(uiaPropLocalizedLandmarkType, pid, false, false); got != tc.wantLoc {
+		if got := lp.lookup(uiaPropLocalizedLandmarkType, pid, false, false, false); got != tc.wantLoc {
 			t.Errorf("landmark (%q,%q) loc = %+v, want %+v", tc.role, tc.label, got, tc.wantLoc)
 		}
 	}
@@ -429,7 +442,7 @@ func TestUIAAll27PropertiesAndEdgeRules(t *testing.T) {
 	// Selectable roles explicitly emit selected=false when unselected.
 	for _, role := range []string{"tab", "option", "treeitem", "row", "gridcell"} {
 		sp := uiaBuildNodeProps(&platform.AXNode{Role: role, Checked: -1}, false, uiaCollectionContext{}, false)
-		if got := sp.lookup(uiaPropAriaProperties, pid, false, false); got != uiaBSTRProp("selected=false") {
+		if got := sp.lookup(uiaPropAriaProperties, pid, false, false, false); got != uiaBSTRProp("selected=false") {
 			t.Errorf("unselected %q AriaProperties = %+v, want selected=false", role, got)
 		}
 	}
@@ -444,19 +457,19 @@ func TestUIAAll27PropertiesAndEdgeRules(t *testing.T) {
 		{3, uiaEmptyProp()},
 	} {
 		cp := uiaBuildNodeProps(&platform.AXNode{Role: "checkbox", Checked: tc.checked}, false, uiaCollectionContext{}, false)
-		if got := cp.lookup(uiaPropAriaProperties, pid, false, false); got != tc.want {
+		if got := cp.lookup(uiaPropAriaProperties, pid, false, false, false); got != tc.want {
 			t.Errorf("checked=%d -> %+v, want %+v", tc.checked, got, tc.want)
 		}
 	}
 	// Expanded=true and HasPopup=dialog/listbox and sort=descending.
 	expTrue := true
 	ep := uiaBuildNodeProps(&platform.AXNode{Role: "button", Expanded: &expTrue, HasPopup: "dialog", SortDirection: "descending", Checked: -1}, false, uiaCollectionContext{}, false)
-	if got := ep.lookup(uiaPropAriaProperties, pid, false, false); got != uiaBSTRProp("expanded=true;haspopup=dialog;sort=descending") {
+	if got := ep.lookup(uiaPropAriaProperties, pid, false, false, false); got != uiaBSTRProp("expanded=true;haspopup=dialog;sort=descending") {
 		t.Errorf("expanded/popup/sort = %+v", got)
 	}
 	// Non-whitelist HasPopup and SortDirection are ignored.
 	ign := uiaBuildNodeProps(&platform.AXNode{Role: "button", HasPopup: "grid", SortDirection: "other", Checked: -1}, false, uiaCollectionContext{}, false)
-	if got := ign.lookup(uiaPropAriaProperties, pid, false, false); got != uiaEmptyProp() {
+	if got := ign.lookup(uiaPropAriaProperties, pid, false, false, false); got != uiaEmptyProp() {
 		t.Errorf("non-whitelist popup/sort = %+v, want empty", got)
 	}
 }
@@ -913,5 +926,115 @@ func TestUIATreeScrollerClippingAndNavigate(t *testing.T) {
 	// Ensure strings import stays relevant via aria properties check.
 	if !strings.Contains(uiaBuildNodeProps(&platform.AXNode{Role: "textfield", Multiline: true, Checked: -1}, false, uiaCollectionContext{}, false).ariaProperties, "multiline=true") {
 		t.Fatal("expected multiline=true in ariaProperties")
+	}
+}
+
+func TestUIAR1ClearSubtreeZeroClientClipAndMovedIntoNewParent(t *testing.T) {
+	// 1. [P1-1] clearSubtree resets root metadata and bounds while keeping stable root identity.
+	tree := newUIATree()
+	rootBase := tree.root
+	tree.apply(&platform.AXNode{
+		ID: "dlg-id", Role: "alertdialog", Label: "Confirm", Description: "Desc", Modal: true,
+		X: 10, Y: 20, W: 300, H: 200, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "c1", Role: "button", Label: "OK", W: 80, H: 24, Checked: -1},
+			{ID: "c2", Role: "button", Label: "Cancel", W: 80, H: 24, Checked: -1},
+		},
+	}, 300, 200, false, true)
+	retired, events := tree.apply(nil, 300, 200, false, false)
+	if tree.root != rootBase || tree.root.runtimeID != 0 || tree.root.key != uiaRootKey {
+		t.Fatal("clearSubtree replaced root identity")
+	}
+	if !tree.root.clientBounds.empty() || tree.root.props != defaultUIARootProps() {
+		t.Fatalf("clearSubtree retained stale root: bounds=%+v props=%+v", tree.root.clientBounds, tree.root.props)
+	}
+	// [P2-3] collectRetired / clearSubtree output order: assert clearSubtree returns all descendants.
+	if len(retired) != 2 || len(events) != 1 || events[0].kind != uiaStructChildrenInvalidated {
+		t.Fatalf("clearSubtree unexpected: retired=%d events=%+v", len(retired), events)
+	}
+
+	// 2. [P1-2] clientW=0, clientH=0 (minimized/pre-WM_SIZE) preserves valid child bounds
+	// without permanently baking offscreen=true; non-Scroller does not tighten clip.
+	tClip := newUIATree()
+	tClip.apply(&platform.AXNode{
+		ID: "win", Role: "window", W: 0, H: 0, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "grp", Role: "group", Label: "Container", X: 0, Y: 0, W: 40, H: 40, Checked: -1, Children: []*platform.AXNode{
+				{ID: "pop", Role: "button", Label: "Outside", X: 50, Y: 60, W: 30, H: 20, Checked: -1},
+			}},
+		},
+	}, 0, 0, false, true)
+	pop := tClip.nodes[uiaNodeKey{id: "pop"}]
+	if pop == nil || pop.clientBounds != (uiaRectF{50, 60, 30, 20}) || pop.props.offscreen {
+		t.Fatalf("zero client rect corrupted child geom: pop=%+v", pop)
+	}
+
+	// 3. [P1-4] Moving a surviving child into a replaced/new parent must emit
+	// only ChildAdded(newParent), never an extra premature ChildAdded(child).
+	for _, tc := range []struct {
+		name string
+		next *platform.AXNode
+	}{
+		{
+			name: "parent_controltype_change",
+			next: &platform.AXNode{
+				ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "p1", Role: "toolbar", Label: "NewType", W: 200, H: 40, Checked: -1, Children: []*platform.AXNode{
+						{ID: "keep", Role: "button", Label: "Keep", W: 60, H: 24, Checked: -1},
+					}},
+				},
+			},
+		},
+		{
+			name: "moved_into_new_parent",
+			next: &platform.AXNode{
+				ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "pNew", Role: "group", Label: "NewParent", W: 200, H: 100, Checked: -1, Children: []*platform.AXNode{
+						{ID: "keep", Role: "button", Label: "Keep", W: 60, H: 24, Checked: -1},
+					}},
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm := newUIATree()
+			tm.apply(&platform.AXNode{
+				ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "p1", Role: "group", Label: "Old", W: 200, H: 100, Checked: -1, Children: []*platform.AXNode{
+						{ID: "keep", Role: "button", Label: "Keep", W: 60, H: 24, Checked: -1},
+					}},
+				},
+			}, 400, 300, false, true)
+			_, evs := tm.apply(tc.next, 400, 300, false, false)
+			for _, ev := range evs {
+				if ev.kind == uiaStructChildAdded && ev.sender.key.id == "keep" {
+					t.Fatalf("unexpected premature ChildAdded(keep) inside new parent: %+v", evs)
+				}
+			}
+		})
+	}
+
+	// 4. [P2-3] collectRetired returns retired records sorted ascending by runtimeID.
+	ts := newUIATree()
+	ts.apply(&platform.AXNode{
+		ID: "win", Role: "window", W: 400, H: 300, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "r1", Role: "button", W: 10, H: 10, Checked: -1},
+			{ID: "r2", Role: "button", W: 10, H: 10, Checked: -1},
+			{ID: "r3", Role: "button", W: 10, H: 10, Checked: -1},
+			{ID: "r4", Role: "button", W: 10, H: 10, Checked: -1},
+		},
+	}, 400, 300, false, true)
+	ret, _ := ts.apply(&platform.AXNode{ID: "win", Role: "window", W: 400, H: 300, Checked: -1}, 400, 300, false, false)
+	if len(ret) != 4 {
+		t.Fatalf("retired len = %d, want 4", len(ret))
+	}
+	for i := 1; i < len(ret); i++ {
+		if ret[i].runtimeID <= ret[i-1].runtimeID {
+			t.Fatalf("retired not sorted by runtimeID: %+v", ret)
+		}
 	}
 }

@@ -295,9 +295,9 @@ var onClosedWMGetObject func(hwnd uintptr) // optional test seam
 // interceptClosedWMGetObject disconnects UIA on root WM_GETOBJECT(-25) for
 // closed windows (including HoldDestroy-kept HWNDs) and reports handled so
 // DefWindowProcW cannot re-attach a default provider.
-func (w *window) interceptClosedWMGetObject(hwnd uintptr, m uint32, lParam uintptr) (uintptr, bool) {
+func (w *window) interceptClosedWMGetObject(hwnd uintptr, m uint32, lParam uintptr) bool {
 	if w == nil || w.destroyed || hwnd == 0 || m != wmGetObject || int32(uint32(lParam)) != uiaRootObjectID {
-		return 0, false
+		return false
 	}
 	if onClosedWMGetObject != nil {
 		onClosedWMGetObject(hwnd)
@@ -305,7 +305,7 @@ func (w *window) interceptClosedWMGetObject(hwnd uintptr, m uint32, lParam uintp
 	if procUiaReturnRawElementProvider.Find() == nil {
 		call(procUiaReturnRawElementProvider, hwnd, 0, 0, 0)
 	}
-	return 0, true
+	return true
 }
 
 func (w *window) handleWMGetObject(wParam, lParam uintptr) (uintptr, bool) {

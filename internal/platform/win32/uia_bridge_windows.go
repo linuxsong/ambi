@@ -40,7 +40,7 @@ const (
 var (
 	uiaProcessID                = int32(os.Getpid())
 	uiaSTARejectOnce            sync.Once
-	uiaShutdownLogMsg           = false
+	uiaShutdownLogOnce          sync.Once
 	uiaDisconnectAllProvidersFn func() uint32        // optional test seam
 	uiaDisconnectProviderFn     func(uintptr) uint32 // optional test seam
 )
@@ -179,8 +179,20 @@ func (p *plat) markUIADisconnectsHWNDDead(hwnd uintptr) {
 		if !ok {
 			return
 		}
-		if rn, isRetired := h.(*uiaRetiredNode); isRetired && rn.hwnd == hwnd {
-			rn.hwndDead.Store(true)
+		rn, isRetired := h.(*uiaRetiredNode)
+		if !isRetired || rn.hwnd != hwnd {
+			return
+		}
+		rn.hwndDead.Store(true)
+		// Also mark the anchored root tombstone dead in case it has already been
+		// popped from the queue while still retained by a quarantined child.
+		if rn.rootBase == 0 {
+			return
+		}
+		if _, rh, rok := uiaLookupNode(rn.rootBase); rok {
+			if rootRetired, okRoot := rh.(*uiaRetiredNode); okRoot {
+				rootRetired.hwndDead.Store(true)
+			}
 		}
 	})
 }
@@ -198,6 +210,7 @@ func (p *plat) drainUIADisconnectQueueCore(allowShuttingDown bool) (blocked bool
 	var blockedBySyncOrHR bool
 	_, deferred := p.uia.disconnectQueue.flush(
 		func() bool {
+			blockedBySyncOrHR = false
 			if !p.canFlushUIADisconnect(allowShuttingDown) {
 				return false
 			}
@@ -257,11 +270,10 @@ func (p *plat) shutdownUIA() {
 		hr = uiaDisconnectAllProvidersFn()
 	} else {
 		if procUiaDisconnectAllProviders.Find() != nil {
-			if !uiaShutdownLogMsg {
-				uiaShutdownLogMsg = true
+			uiaShutdownLogOnce.Do(func() {
 				log.Printf("win32: UiaDisconnectAllProviders unavailable during shutdown; retaining %d provider(s)",
 					p.uia.disconnectQueue.len()+p.uia.disconnectQueue.quarantinedLen())
-			}
+			})
 			return
 		}
 		hr = uint32(call(procUiaDisconnectAllProviders))
@@ -280,7 +292,6 @@ type uiaBridge struct {
 	w *window
 
 	state              uiaBridgeState
-	activating         bool
 	exposedPlaceholder bool
 	refuseNonClient    bool
 	focused            bool
@@ -400,12 +411,11 @@ func (b *uiaBridge) retireNodeCOM(rec *uiaNodeRecord) {
 	rec.comBase, rec.comSlot, rec.comGen = 0, 0, 0
 
 	var hwnd uintptr
+	if b.w != nil {
+		hwnd = b.w.hwnd
+	}
 	var rootBase uintptr
-	if rec == b.tree.root {
-		if b.w != nil {
-			hwnd = b.w.hwnd
-		}
-	} else if b.tree.root != nil && b.tree.root.comBase != 0 && uiaNodeAddRefBase(b.tree.root.comBase) != 0 {
+	if rec != b.tree.root && b.tree.root != nil && b.tree.root.comBase != 0 && uiaNodeAddRefBase(b.tree.root.comBase) != 0 {
 		rootBase = b.tree.root.comBase
 	}
 	retired := &uiaRetiredNode{
@@ -567,10 +577,17 @@ func (b *uiaBridge) returnRootProvider(wParam, lParam uintptr) (uintptr, bool) {
 func (b *uiaBridge) activateOnWMGetObject(wParam, lParam uintptr) (uintptr, bool) {
 	p := b.w.p
 	// Step 1: verify STA COM ownership and UiaReturnRawElementProvider availability.
-	if err := p.initCOM(); err != nil || !p.staReady() || procUiaReturnRawElementProvider.Find() != nil {
+	if err := p.initCOM(); err != nil || !p.staReady() {
 		p.uia.state = uiaPlatformSTARejected
 		uiaSTARejectOnce.Do(func() {
 			log.Printf("win32: native UIA disabled because UI thread is not an owned STA (%v)", err)
+		})
+		return 0, false
+	}
+	if err := procUiaReturnRawElementProvider.Find(); err != nil {
+		p.uia.state = uiaPlatformSTARejected
+		uiaSTARejectOnce.Do(func() {
+			log.Printf("win32: native UIA disabled because UiaReturnRawElementProvider is unavailable (%v)", err)
 		})
 		return 0, false
 	}
@@ -581,12 +598,10 @@ func (b *uiaBridge) activateOnWMGetObject(wParam, lParam uintptr) (uintptr, bool
 	// Step 3: advance platform and bridge state before invoking activateAccessibility.
 	p.uia.state = uiaPlatformActivated
 	b.state = uiaBridgePlaceholder
-	b.activating = true
 	// Step 4: produce initial frame synchronously when safe and transfer staged root.
 	b.w.activateAccessibility()
-	// Step 5: clear activating; if closed reentrantly, delegate secondary disconnect
-	// to window.handleWMGetObject and never pass rootBase back to UIA.
-	b.activating = false
+	// Step 5: if closed reentrantly, delegate secondary disconnect to
+	// window.handleWMGetObject and never pass rootBase back to UIA.
 	if b.state == uiaBridgeClosed || b.w.closed {
 		return 0, true
 	}
@@ -625,7 +640,6 @@ func (b *uiaBridge) Close() {
 		return
 	}
 	b.state = uiaBridgeClosed
-	b.activating = false
 	b.exposedPlaceholder = false
 	b.stagedRoot = nil
 	b.rootDirty = false
@@ -656,9 +670,10 @@ func (n *uiaBridgeNode) providerOptions() int32 {
 
 func (n *uiaBridgeNode) propertyValue(propID int32, out *uiaVariant) uint32 {
 	b := n.bridge
-	hasFocus := b.focused && n.rec.key == b.tree.focusKey
+	windowFocused := b.focused
+	isFocusTarget := n.rec.key == b.tree.focusKey
 	forceOffscreen := b.w != nil && (b.w.hidden || b.w.minimized)
-	val := n.rec.props.lookup(propID, uiaProcessID, hasFocus, forceOffscreen)
+	val := n.rec.props.lookup(propID, uiaProcessID, windowFocused, isFocusTarget, forceOffscreen)
 	switch val.kind {
 	case uiaPropI4:
 		out.vt = uiaVariantTypeI4
@@ -730,7 +745,26 @@ func (n *uiaBridgeNode) getRuntimeID(out *uintptr) uint32 {
 
 func (n *uiaBridgeNode) boundingRect(out *uiaRect) uint32 {
 	b := n.bridge
-	if b.w == nil || b.w.hidden || b.w.minimized || n.rec.clientBounds.empty() {
+	if b.w == nil || b.w.hidden || b.w.minimized {
+		*out = uiaRect{}
+		return 0
+	}
+	cb := n.rec.clientBounds
+	if cb.empty() && n.rec == b.tree.root && b.w.hwnd != 0 {
+		var rc rect
+		if call(procGetClientRect, b.w.hwnd, uintptr(unsafe.Pointer(&rc))) != 0 && rc.right > rc.left && rc.bottom > rc.top {
+			var origin point
+			call(procClientToScreen, b.w.hwnd, uintptr(unsafe.Pointer(&origin)))
+			*out = uiaRect{
+				left:   float64(origin.x + rc.left),
+				top:    float64(origin.y + rc.top),
+				width:  float64(rc.right - rc.left),
+				height: float64(rc.bottom - rc.top),
+			}
+			return 0
+		}
+	}
+	if cb.empty() {
 		*out = uiaRect{}
 		return 0
 	}
@@ -739,7 +773,6 @@ func (n *uiaBridgeNode) boundingRect(out *uiaRect) uint32 {
 		call(procClientToScreen, b.w.hwnd, uintptr(unsafe.Pointer(&origin)))
 	}
 	scale := normalizeUIAScale(b.scale)
-	cb := n.rec.clientBounds
 	*out = uiaRect{
 		left:   float64(origin.x) + cb.x*scale,
 		top:    float64(origin.y) + cb.y*scale,

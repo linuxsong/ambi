@@ -17,19 +17,19 @@ import (
 // Test-only Vulkan 1.2 pipeline ABI constants and struct mirrors used solely
 // by Stage 0B verification so Stage 0A production files remain untouched.
 const (
-	vkStructureTypeShaderModuleCreateInfo                 uint32 = 16
-	vkStructureTypePipelineShaderStageCreateInfo          uint32 = 18
-	vkStructureTypePipelineVertexInputStateCreateInfo     uint32 = 19
-	vkStructureTypePipelineInputAssemblyStateCreateInfo   uint32 = 20
-	vkStructureTypePipelineViewportStateCreateInfo        uint32 = 22
-	vkStructureTypePipelineRasterizationStateCreateInfo   uint32 = 23
-	vkStructureTypePipelineMultisampleStateCreateInfo     uint32 = 24
-	vkStructureTypePipelineColorBlendStateCreateInfo      uint32 = 26
-	vkStructureTypePipelineDynamicStateCreateInfo         uint32 = 27
-	vkStructureTypeGraphicsPipelineCreateInfo             uint32 = 28
-	vkStructureTypePipelineLayoutCreateInfo               uint32 = 30
-	vkStructureTypeDescriptorSetLayoutCreateInfo          uint32 = 32
-	vkStructureTypeRenderPassCreateInfo                   uint32 = 38
+	vkStructureTypeShaderModuleCreateInfo               uint32 = 16
+	vkStructureTypePipelineShaderStageCreateInfo        uint32 = 18
+	vkStructureTypePipelineVertexInputStateCreateInfo   uint32 = 19
+	vkStructureTypePipelineInputAssemblyStateCreateInfo uint32 = 20
+	vkStructureTypePipelineViewportStateCreateInfo      uint32 = 22
+	vkStructureTypePipelineRasterizationStateCreateInfo uint32 = 23
+	vkStructureTypePipelineMultisampleStateCreateInfo   uint32 = 24
+	vkStructureTypePipelineColorBlendStateCreateInfo    uint32 = 26
+	vkStructureTypePipelineDynamicStateCreateInfo       uint32 = 27
+	vkStructureTypeGraphicsPipelineCreateInfo           uint32 = 28
+	vkStructureTypePipelineLayoutCreateInfo             uint32 = 30
+	vkStructureTypeDescriptorSetLayoutCreateInfo        uint32 = 32
+	vkStructureTypeRenderPassCreateInfo                 uint32 = 38
 
 	vkFormatR8Unorm           uint32 = 9
 	vkFormatB8G8R8A8Unorm     uint32 = 44
@@ -59,19 +59,19 @@ const (
 	vkShaderStageVertexBit   uint32 = 0x00000001
 	vkShaderStageFragmentBit uint32 = 0x00000010
 
-	vkVertexInputRateInstance        uint32 = 1
-	vkPrimitiveTopologyTriangleList  uint32 = 3
-	vkPolygonModeFill                uint32 = 0
-	vkCullModeNone                   uint32 = 0
-	vkFrontFaceClockwise             uint32 = 1
-	vkBlendFactorOne                 uint32 = 1
-	vkBlendFactorSrcAlpha            uint32 = 6
-	vkBlendFactorOneMinusSrcAlpha    uint32 = 7
-	vkBlendOpAdd                     uint32 = 0
-	vkColorComponentAll              uint32 = 0x0000000f
-	vkDynamicStateViewport           uint32 = 0
-	vkDynamicStateScissor            uint32 = 1
-	vkDriverIDMesaLLVMpipe           uint32 = 13
+	vkVertexInputRateInstance       uint32 = 1
+	vkPrimitiveTopologyTriangleList uint32 = 3
+	vkPolygonModeFill               uint32 = 0
+	vkCullModeNone                  uint32 = 0
+	vkFrontFaceClockwise            uint32 = 1
+	vkBlendFactorOne                uint32 = 1
+	vkBlendFactorSrcAlpha           uint32 = 6
+	vkBlendFactorOneMinusSrcAlpha   uint32 = 7
+	vkBlendOpAdd                    uint32 = 0
+	vkColorComponentAll             uint32 = 0x0000000f
+	vkDynamicStateViewport          uint32 = 0
+	vkDynamicStateScissor           uint32 = 1
+	vkDriverIDMesaLLVMpipe          uint32 = 13
 )
 
 type vkShaderModuleCreateInfo struct {
@@ -315,16 +315,16 @@ type vkGraphicsPipelineCreateInfo struct {
 // vkPipelineTestProcs resolves the 10 device-level functions needed exclusively
 // by Stage 0B pipeline compilation tests.
 type vkPipelineTestProcs struct {
-	createShaderModule          uintptr
-	destroyShaderModule         uintptr
-	createDescriptorSetLayout   uintptr
-	destroyDescriptorSetLayout  uintptr
-	createPipelineLayout        uintptr
-	destroyPipelineLayout       uintptr
-	createRenderPass            uintptr
-	destroyRenderPass           uintptr
-	createGraphicsPipelines     uintptr
-	destroyPipeline             uintptr
+	createShaderModule         uintptr
+	destroyShaderModule        uintptr
+	createDescriptorSetLayout  uintptr
+	destroyDescriptorSetLayout uintptr
+	createPipelineLayout       uintptr
+	destroyPipelineLayout      uintptr
+	createRenderPass           uintptr
+	destroyRenderPass          uintptr
+	createGraphicsPipelines    uintptr
+	destroyPipeline            uintptr
 }
 
 func loadPipelineTestProcs(getDeviceProcAddr, device uintptr, s *vkABIScratch) (vkPipelineTestProcs, error) {
@@ -677,41 +677,41 @@ func goPipelineABITable() (map[string]goStructLayout, map[string]uintptr, map[st
 		"VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO":               int64(vkStructureTypePipelineLayoutCreateInfo),
 		"VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO":         int64(vkStructureTypeDescriptorSetLayoutCreateInfo),
 		"VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO":                   int64(vkStructureTypeRenderPassCreateInfo),
-		"VK_FORMAT_R8_UNORM":                                          int64(vkFormatR8Unorm),
-		"VK_FORMAT_B8G8R8A8_UNORM":                                    int64(vkFormatB8G8R8A8Unorm),
-		"VK_FORMAT_R32G32B32A32_SFLOAT":                               int64(vkFormatR32G32B32A32Float),
-		"VK_IMAGE_LAYOUT_UNDEFINED":                                   int64(vkImageLayoutUndefined),
-		"VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL":                    int64(vkImageLayoutColorAttachmentOptimal),
-		"VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL":                    int64(vkImageLayoutShaderReadOnlyOptimal),
-		"VK_ATTACHMENT_LOAD_OP_CLEAR":                                 int64(vkAttachmentLoadOpClear),
-		"VK_ATTACHMENT_STORE_OP_STORE":                                int64(vkAttachmentStoreOpStore),
-		"VK_ATTACHMENT_LOAD_OP_DONT_CARE":                             int64(vkAttachmentLoadOpDontCare),
-		"VK_ATTACHMENT_STORE_OP_DONT_CARE":                            int64(vkAttachmentStoreOpDontCare),
-		"VK_SAMPLE_COUNT_1_BIT":                                       int64(vkSampleCount1Bit),
-		"VK_PIPELINE_BIND_POINT_GRAPHICS":                             int64(vkPipelineBindPointGraphics),
-		"VK_SUBPASS_EXTERNAL":                                         int64(vkSubpassExternal),
-		"VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT":               int64(vkPipelineStageColorAttachOut),
-		"VK_ACCESS_COLOR_ATTACHMENT_READ_BIT":                         int64(vkAccessColorAttachmentReadBit),
-		"VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT":                        int64(vkAccessColorAttachmentWrite),
-		"VK_ACCESS_TRANSFER_READ_BIT":                                 int64(vkAccessTransferReadBit),
-		"VK_DESCRIPTOR_TYPE_SAMPLER":                                  int64(vkDescriptorTypeSampler),
-		"VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE":                            int64(vkDescriptorTypeSampledImage),
-		"VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER":                           int64(vkDescriptorTypeUniformBuffer),
-		"VK_SHADER_STAGE_VERTEX_BIT":                                  int64(vkShaderStageVertexBit),
-		"VK_SHADER_STAGE_FRAGMENT_BIT":                                int64(vkShaderStageFragmentBit),
-		"VK_VERTEX_INPUT_RATE_INSTANCE":                               int64(vkVertexInputRateInstance),
-		"VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST":                         int64(vkPrimitiveTopologyTriangleList),
-		"VK_POLYGON_MODE_FILL":                                        int64(vkPolygonModeFill),
-		"VK_CULL_MODE_NONE":                                           int64(vkCullModeNone),
-		"VK_FRONT_FACE_CLOCKWISE":                                     int64(vkFrontFaceClockwise),
-		"VK_BLEND_FACTOR_ONE":                                         int64(vkBlendFactorOne),
-		"VK_BLEND_FACTOR_SRC_ALPHA":                                   int64(vkBlendFactorSrcAlpha),
-		"VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA":                         int64(vkBlendFactorOneMinusSrcAlpha),
-		"VK_BLEND_OP_ADD":                                             int64(vkBlendOpAdd),
-		"VK_COLOR_COMPONENT_ALL":                                      int64(vkColorComponentAll),
-		"VK_DYNAMIC_STATE_VIEWPORT":                                   int64(vkDynamicStateViewport),
-		"VK_DYNAMIC_STATE_SCISSOR":                                    int64(vkDynamicStateScissor),
-		"VK_DRIVER_ID_MESA_LLVMPIPE":                                  int64(vkDriverIDMesaLLVMpipe),
+		"VK_FORMAT_R8_UNORM":                            int64(vkFormatR8Unorm),
+		"VK_FORMAT_B8G8R8A8_UNORM":                      int64(vkFormatB8G8R8A8Unorm),
+		"VK_FORMAT_R32G32B32A32_SFLOAT":                 int64(vkFormatR32G32B32A32Float),
+		"VK_IMAGE_LAYOUT_UNDEFINED":                     int64(vkImageLayoutUndefined),
+		"VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL":      int64(vkImageLayoutColorAttachmentOptimal),
+		"VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL":      int64(vkImageLayoutShaderReadOnlyOptimal),
+		"VK_ATTACHMENT_LOAD_OP_CLEAR":                   int64(vkAttachmentLoadOpClear),
+		"VK_ATTACHMENT_STORE_OP_STORE":                  int64(vkAttachmentStoreOpStore),
+		"VK_ATTACHMENT_LOAD_OP_DONT_CARE":               int64(vkAttachmentLoadOpDontCare),
+		"VK_ATTACHMENT_STORE_OP_DONT_CARE":              int64(vkAttachmentStoreOpDontCare),
+		"VK_SAMPLE_COUNT_1_BIT":                         int64(vkSampleCount1Bit),
+		"VK_PIPELINE_BIND_POINT_GRAPHICS":               int64(vkPipelineBindPointGraphics),
+		"VK_SUBPASS_EXTERNAL":                           int64(vkSubpassExternal),
+		"VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT": int64(vkPipelineStageColorAttachOut),
+		"VK_ACCESS_COLOR_ATTACHMENT_READ_BIT":           int64(vkAccessColorAttachmentReadBit),
+		"VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT":          int64(vkAccessColorAttachmentWrite),
+		"VK_ACCESS_TRANSFER_READ_BIT":                   int64(vkAccessTransferReadBit),
+		"VK_DESCRIPTOR_TYPE_SAMPLER":                    int64(vkDescriptorTypeSampler),
+		"VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE":              int64(vkDescriptorTypeSampledImage),
+		"VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER":             int64(vkDescriptorTypeUniformBuffer),
+		"VK_SHADER_STAGE_VERTEX_BIT":                    int64(vkShaderStageVertexBit),
+		"VK_SHADER_STAGE_FRAGMENT_BIT":                  int64(vkShaderStageFragmentBit),
+		"VK_VERTEX_INPUT_RATE_INSTANCE":                 int64(vkVertexInputRateInstance),
+		"VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST":           int64(vkPrimitiveTopologyTriangleList),
+		"VK_POLYGON_MODE_FILL":                          int64(vkPolygonModeFill),
+		"VK_CULL_MODE_NONE":                             int64(vkCullModeNone),
+		"VK_FRONT_FACE_CLOCKWISE":                       int64(vkFrontFaceClockwise),
+		"VK_BLEND_FACTOR_ONE":                           int64(vkBlendFactorOne),
+		"VK_BLEND_FACTOR_SRC_ALPHA":                     int64(vkBlendFactorSrcAlpha),
+		"VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA":           int64(vkBlendFactorOneMinusSrcAlpha),
+		"VK_BLEND_OP_ADD":                               int64(vkBlendOpAdd),
+		"VK_COLOR_COMPONENT_ALL":                        int64(vkColorComponentAll),
+		"VK_DYNAMIC_STATE_VIEWPORT":                     int64(vkDynamicStateViewport),
+		"VK_DYNAMIC_STATE_SCISSOR":                      int64(vkDynamicStateScissor),
+		"VK_DRIVER_ID_MESA_LLVMPIPE":                    int64(vkDriverIDMesaLLVMpipe),
 	}
 
 	return layouts, offsets, consts

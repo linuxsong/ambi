@@ -3130,7 +3130,7 @@ func TestOverlayModalR1ReviewRegressions(t *testing.T) {
 		if _, btn := activeFaultEscapeCloseNode(hc.win.pipeline.tree); btn == nil || btn.bounds.Empty() {
 			t.Fatalf("restored Topology B fault modal must mount closeBtn, got %v", btn)
 		}
-		// Now escape with no-op onDismiss -> Pending -> Forced must NOT rerun fallback and unmounts synth host cleanly.
+		// Now escape with no-op onDismiss -> Pending -> Forced must NOT rerun fallback and keeps a 0-child inactive synth host.
 		hideOnDismiss.Set(false)
 		hc.win.sendKey(KeyEvent{Key: KeyEscape})
 		hc.Frame()
@@ -3144,9 +3144,14 @@ func TestOverlayModalR1ReviewRegressions(t *testing.T) {
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("VerifyIncremental after Topology B Forced dismiss: %v", err)
 		}
-		if hc.ModalActive() || bn.boundaryCold().faultModal.dismissPhase != faultDismissForced || len(bn.children) != 0 {
-			t.Fatalf("no-op onDismiss must force-dismiss and unmount synth host: active=%v phase=%d children=%d",
+		if hc.ModalActive() || bn.boundaryCold().faultModal.dismissPhase != faultDismissForced || len(bn.children) != 1 {
+			t.Fatalf("no-op onDismiss must force-dismiss and keep 0-child inactive synth host: active=%v phase=%d children=%d",
 				hc.ModalActive(), bn.boundaryCold().faultModal.dismissPhase, len(bn.children))
+		}
+		forcedSynth := bn.children[0]
+		if !forcedSynth.isOverlayHost() || forcedSynth.overlayCold().state != overlayInactive || len(forcedSynth.children) != 0 {
+			t.Fatalf("expected 0-child overlayInactive synthetic host under bn.children[0], got kind=%v state=%v children=%d",
+				forcedSynth.kind, forcedSynth.overlayCold().state, len(forcedSynth.children))
 		}
 	})
 

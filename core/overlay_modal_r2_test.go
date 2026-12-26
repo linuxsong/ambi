@@ -682,15 +682,28 @@ func TestModalFaultTopologyARetryMorphToTopologyBAndDeactivateClear(t *testing.T
 		}
 	})
 
-	t.Run("deactivate_core_clears_forced_lock_on_anchor_invalid_self_cycle_and_max_rounds", func(t *testing.T) {
+	t.Run("retrying_deactivate_core_clears_lock_on_anchor_invalid_self_cycle_and_max_rounds", func(t *testing.T) {
 		t.Parallel()
-		// Unified scenarios: modal enters Forced, then hits one of:
-		// 1=anchorInvalid, 2=anchorSelfRejected, 3=anchorCycle, 4=maxRounds -> clears to Idle -> heals & reopens!
-		for _, modeName := range []string{"anchorInvalid", "anchorSelfRejected", "anchorCycle", "maxRounds"} {
-			t.Run(modeName, func(t *testing.T) {
+		// Legitimate end-to-end flow (no private field tampering):
+		// active fault modal -> Escape -> OnDismiss calls retry() + switches to one of 4 deactivation/rejection
+		// modes -> Retrying passes gate into anchor/classifyRemainingOverlays -> deactivateOverlayCore clears to Idle
+		// -> exact ov.state and ov.lastDiagSig.code asserted -> valid anchor + healed content reopens cleanly!
+		type deactCase struct {
+			name      string
+			wantState overlayState
+			wantDiag  overlayRejectCode
+		}
+		cases := []deactCase{
+			{name: "anchorInvalid", wantState: overlayInactive},
+			{name: "anchorSelfRejected", wantState: overlayRejected, wantDiag: ovRejectSelfAnchor},
+			{name: "anchorCycle", wantState: overlayRejected, wantDiag: ovRejectAnchorCycle},
+			{name: "maxRounds", wantState: overlayRejected, wantDiag: ovRejectMaxRounds},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				broken := NewState(true)
-				deactMode := NewState(0) // 0=valid anchor, 1=trigger deactivation/rejection, 2=healed valid anchor
+				deactMode := NewState(0) // 0=active fault modal on valid anchor, 1=deactivation/rejection, 2=healed
 				validAnchor := NewRef()
 				selfRef := NewRef()
 				cycRefA, cycRefB := NewRef(), NewRef()
@@ -699,6 +712,8 @@ func TestModalFaultTopologyARetryMorphToTopologyBAndDeactivateClear(t *testing.T
 					chainRefs[i] = NewRef()
 				}
 				rootPt := Point{X: 10, Y: 10}
+				cycPt := Point{X: 160, Y: 10}
+				var retryFn func()
 
 				hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
 					Width:  400,
@@ -706,14 +721,20 @@ func TestModalFaultTopologyARetryMorphToTopologyBAndDeactivateClear(t *testing.T
 					Root: Func(func(cx *Cx) Element {
 						m := deactMode.Get(cx)
 						var anchorHost Element
-						if !(modeName == "anchorInvalid" && m == 1) {
+						if !(tc.name == "anchorInvalid" && m == 1) {
 							anchorHost = Div().Ref(validAnchor).Style(NewStyle().Width(40).Height(20).Build())
 						}
 						spec := OverlaySpec{
 							Modal:     true,
 							AnchorRef: validAnchor,
+							OnDismiss: func(*Cx) {
+								if retryFn != nil {
+									retryFn()
+								}
+								deactMode.Set(1)
+							},
 							Content: func(cx2 *Cx) Element {
-								if modeName == "anchorSelfRejected" {
+								if tc.name == "anchorSelfRejected" {
 									return Div().Ref(selfRef).Style(plain).Child(
 										ErrorBoundary(
 											func(cx3 *Cx) Element {
@@ -722,11 +743,16 @@ func TestModalFaultTopologyARetryMorphToTopologyBAndDeactivateClear(t *testing.T
 												}
 												return Div().Style(plain).ID("reopened-ok")
 											},
-											func(error, func()) Element { return Div().Style(plain) },
+											func(_ error, retry func()) Element {
+												if retryFn == nil {
+													retryFn = retry
+												}
+												return Div().Style(plain)
+											},
 										),
 									)
 								}
-								if modeName == "anchorCycle" {
+								if tc.name == "anchorCycle" {
 									return Div().Ref(cycRefA).Style(plain).Child(
 										ErrorBoundary(
 											func(cx3 *Cx) Element {
@@ -735,7 +761,12 @@ func TestModalFaultTopologyARetryMorphToTopologyBAndDeactivateClear(t *testing.T
 												}
 												return Div().Style(plain).ID("reopened-ok")
 											},
-											func(error, func()) Element { return Div().Style(plain) },
+											func(_ error, retry func()) Element {
+												if retryFn == nil {
+													retryFn = retry
+												}
+												return Div().Style(plain)
+											},
 										),
 									)
 								}
@@ -746,26 +777,39 @@ func TestModalFaultTopologyARetryMorphToTopologyBAndDeactivateClear(t *testing.T
 										}
 										return Div().Style(plain).ID("reopened-ok")
 									},
-									func(error, func()) Element { return Div().Style(plain) },
+									func(_ error, retry func()) Element {
+										if retryFn == nil {
+											retryFn = retry
+										}
+										return Div().Style(plain)
+									},
 								)
 							},
 						}
 						var extras []Element
+						if tc.name == "anchorCycle" {
+							// Keep partner overlay mounted from frame 1 so cycRefB is bound before switching to mutual cycle!
+							partnerSpec := OverlaySpec{
+								Content: func(*Cx) Element { return Div().Ref(cycRefB).Style(plain) },
+							}
+							if m == 1 {
+								spec.AnchorRef = cycRefB
+								partnerSpec.AnchorRef = cycRefA
+							} else {
+								partnerSpec.Position = &cycPt
+							}
+							extras = append(extras, Overlay(partnerSpec))
+						}
 						if m == 1 {
-							switch modeName {
+							switch tc.name {
 							case "anchorSelfRejected":
 								spec.AnchorRef = selfRef
-							case "anchorCycle":
-								spec.AnchorRef = cycRefB
-								extras = append(extras, Overlay(OverlaySpec{
-									AnchorRef: cycRefA,
-									Content:   func(*Cx) Element { return Div().Ref(cycRefB).Style(plain) },
-								}))
 							case "maxRounds":
-								// Reverse declaration order forces 1 layer per round: modal at index 0 waits for chain[maxOverlayRounds],
-								// exceeding maxOverlayRounds=8 and landing in classifyRemainingOverlays (ovRejectMaxRounds)!
-								spec.AnchorRef = chainRefs[maxOverlayRounds]
-								for i := maxOverlayRounds; i >= 1; i-- {
+								// Reverse declaration order forces 1 layer per round: chain[0..maxOverlayRounds-1] consume all
+								// maxOverlayRounds=8 rounds so chainRefs[maxOverlayRounds-1] is bound & ready when the loop
+								// ends, placing the modal in classifyRemainingOverlays' maxRoundsSet (ovRejectMaxRounds)!
+								spec.AnchorRef = chainRefs[maxOverlayRounds-1]
+								for i := maxOverlayRounds - 1; i >= 1; i-- {
 									idx := i
 									extras = append(extras, Overlay(OverlaySpec{
 										AnchorRef: chainRefs[idx-1],
@@ -786,41 +830,43 @@ func TestModalFaultTopologyARetryMorphToTopologyBAndDeactivateClear(t *testing.T
 				})
 				assertNoVerifyErr(t, hc)
 				ovNode := findOverlayHost(hc.win.pipeline.tree.rootNode())
-				// Step 1: force-dismiss into faultDismissForced.
+				if !hc.ModalActive() || !ovNode.overlayCold().faultActive || retryFn == nil {
+					t.Fatalf("%s: expected active fault modal with retryFn before Escape", tc.name)
+				}
+				// Step 1: Escape triggers OnDismiss -> retry() sets Retrying + switches to deactivation/rejection mode!
 				hc.win.sendKey(KeyEvent{Key: KeyEscape})
 				hc.Settle()
 				assertNoVerifyErr(t, hc)
-				if ovNode.overlayCold().faultDismiss != faultDismissForced {
-					t.Fatalf("%s: expected faultDismissForced after Escape, got %d", modeName, ovNode.overlayCold().faultDismiss)
+				if err := hc.VerifyIncremental(); err != nil {
+					t.Fatalf("%s: VerifyIncremental after deactivation/rejection: %v", tc.name, err)
 				}
-				// Step 2: trigger deactivation/rejection path -> deactivateOverlayCore must clear Forced -> Idle!
-				// Note: for anchorSelfRejected/anchorCycle/maxRounds, clear Forced only when gate doesn't intercept first:
-				// wait — handleOverlayFaultDismissGate runs BEFORE anchor resolution!
-				// When the modal is in faultDismissRetrying (e.g. retried but anchor rejected/invalid/cycle/maxRounds),
-				// it passes handleOverlayFaultDismissGate and reaches anchor/classifyRemainingOverlays -> clears lock!
-				if modeName == "anchorInvalid" || modeName == "anchorSelfRejected" || modeName == "anchorCycle" || modeName == "maxRounds" {
-					// Put modal into faultDismissRetrying so it reaches anchor resolution / classifyRemainingOverlays.
-					ovNode.overlayCold().faultDismiss = faultDismissRetrying
-					deactMode.Set(1)
-					hc.Settle()
-					assertNoVerifyErr(t, hc)
-					if ovNode.overlayCold().faultDismiss != faultDismissIdle {
-						t.Fatalf("%s: deactivateOverlayCore must clear lock to Idle, got %d", modeName, ovNode.overlayCold().faultDismiss)
+				ov := ovNode.overlayCold()
+				if ov.faultDismiss != faultDismissIdle {
+					t.Fatalf("%s: deactivateOverlayCore must clear Retrying -> Idle, got %d", tc.name, ov.faultDismiss)
+				}
+				if ov.state != tc.wantState {
+					t.Fatalf("%s: ov.state = %v, want %v", tc.name, ov.state, tc.wantState)
+				}
+				if tc.wantState == overlayRejected {
+					if !ov.hasDiagSig || ov.lastDiagSig.code != tc.wantDiag {
+						t.Fatalf("%s: ov.lastDiagSig = (has=%v code=%v), want code=%v", tc.name, ov.hasDiagSig, ov.lastDiagSig.code, tc.wantDiag)
 					}
-					// Step 3: restore valid anchor and healthy content -> modal reopens cleanly!
-					broken.Set(false)
-					deactMode.Set(2)
-					hc.Settle()
-					assertNoVerifyErr(t, hc)
-					if err := hc.VerifyIncremental(); err != nil {
-						t.Fatalf("%s: VerifyIncremental after reopen: %v", modeName, err)
-					}
-					if !hc.ModalActive() {
-						t.Fatalf("%s: modal must reopen healthy after deactivation cleared lock", modeName)
-					}
-					if _, err := hc.Inspect("reopened-ok"); err != nil {
-						t.Fatalf("%s: expected reopened-ok content: %v", modeName, err)
-					}
+				} else if ov.hasDiagSig {
+					t.Fatalf("%s: expected silent inactive without diagSig, got %+v", tc.name, ov.lastDiagSig)
+				}
+				// Step 2: restore valid anchor and healthy content -> modal reopens cleanly!
+				broken.Set(false)
+				deactMode.Set(2)
+				hc.Settle()
+				assertNoVerifyErr(t, hc)
+				if err := hc.VerifyIncremental(); err != nil {
+					t.Fatalf("%s: VerifyIncremental after reopen: %v", tc.name, err)
+				}
+				if !hc.ModalActive() {
+					t.Fatalf("%s: modal must reopen healthy after deactivation cleared lock", tc.name)
+				}
+				if _, err := hc.Inspect("reopened-ok"); err != nil {
+					t.Fatalf("%s: expected reopened-ok content: %v", tc.name, err)
 				}
 			})
 		}
@@ -1023,16 +1069,21 @@ func TestModalFaultCloseBtnThemeFocusAndRestartInheritance(t *testing.T) {
 	if hc.Counters().Paints <= paintsBeforeTheme {
 		t.Fatalf("expected focus ring repaint on Theme.Focus switch: paints %d -> %d", paintsBeforeTheme, hc.Counters().Paints)
 	}
+	if hc.FocusedNode() != uint64(closeBtn.id) {
+		t.Fatalf("closeBtn %d must remain focused after Theme.Focus + sibling restart, got %d", closeBtn.id, hc.FocusedNode())
+	}
 	wantFocusCol := toSceneColor(th2.Focus.Resolve(&th2))
+	wantFocusRect := toSceneRect(expandRect(closeBtn.bounds, focusRingWidth))
 	foundFocusQuad := false
 	for _, q := range hc.win.pipeline.render.presentedScene().Quads {
-		if q.BorderColor == wantFocusCol || q.Fill == wantFocusCol {
+		if q.Bounds == wantFocusRect && q.BorderColor == wantFocusCol && q.BorderWidth == focusRingWidth {
 			foundFocusQuad = true
 			break
 		}
 	}
 	if !foundFocusQuad {
-		t.Fatalf("expected committed scene to contain repainted Theme.Focus color %+v", wantFocusCol)
+		t.Fatalf("expected exact focus ring quad Bounds=%+v BorderColor=%+v BorderWidth=%v on closeBtn",
+			wantFocusRect, wantFocusCol, focusRingWidth)
 	}
 
 	// Unrelated non-theme frame forcing runOverlaySlowPath must NOT repaint (visualStale == false)!

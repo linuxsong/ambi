@@ -330,6 +330,11 @@ func (a *App) closeApp() {
 	a.pendingOnErrors = nil
 	a.pendingOnErrorDropped = 0
 	a.postMu.Unlock()
+	for _, w := range slices.Clone(a.windows) {
+		if w != nil {
+			w.timers.closeAll()
+		}
+	}
 	for _, entry := range hooks {
 		entry.hook.OnAppClosing()
 	}

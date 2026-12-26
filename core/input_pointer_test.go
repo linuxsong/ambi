@@ -1282,7 +1282,7 @@ func TestOldWound8WrappersEnvDoubleClickSnapshotsAndOracle(t *testing.T) {
 		hoverHideStyle := NewStyle().Width(100).Height(50).Background(RGB(0x112233)).
 			Hover(NewStyle().Hidden(true).Build()).Build()
 		hc := newPointerTestHeadless(t, Div().Style(hoverHideStyle), 200, 100)
-		hc.win.onNeedsFrame = func() { woke++ }
+		hc.win.setOnNeedsFrame(func() { woke++ })
 		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 20, Y: 20}})
 		hc.Frame()
 		if err := hc.VerifyIncremental(); !errors.Is(err, errVerifyIncrementalPendingWork) {
@@ -1312,7 +1312,7 @@ func TestOldWound8WrappersEnvDoubleClickSnapshotsAndOracle(t *testing.T) {
 			return d
 		})
 		hc2 := newPointerTestHeadless(t, activeRoot, 200, 100)
-		hc2.win.onNeedsFrame = func() { woke++ }
+		hc2.win.setOnNeedsFrame(func() { woke++ })
 		hc2.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
 		hc2.Frame()
 		hasHandler.Set(false)
@@ -1379,7 +1379,7 @@ func TestD3612SlowPathsAndBoundedStacks(t *testing.T) {
 		hc := newPointerTestHeadless(t, Div(), 100, 100)
 		p := hc.win.pipeline
 		wakes := 0
-		hc.win.onNeedsFrame = func() { wakes++ }
+		hc.win.setOnNeedsFrame(func() { wakes++ })
 		count := 0
 		for range maxPostCommitEventsPerBatch + 1 {
 			p.enqueuePostEvent(func() { count++ })

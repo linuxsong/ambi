@@ -573,6 +573,9 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 	p.paintRC = paintReadCtx{app: app, readTarget: rec, now: p.now}
 	evalPaintBindings(&p.paintRC, th, *b, dst)
 	dyn.paintSub.commitRecord()
+	if p.tree.canTrackAnim() {
+		p.tree.anim.setPaintMoving(n.id, rec.stillMoving)
+	}
 	committed = true
 }
 

@@ -58,7 +58,12 @@ func (w *Window) wakeIfPendingDeferredWork() {
 	if !w.canWakeHost() {
 		return
 	}
-	if w.pipeline.lifecycle.hasPostEvents() || w.input.hasPendingWork() || w.hasPendingFocusSettlement() || w.app.hasPendingOnErrors() {
+	if w.pipeline.lifecycle.hasPostEvents() ||
+		w.input.hasPendingWork() ||
+		w.hasPendingFocusSettlement() ||
+		w.app.hasPendingOnErrors() ||
+		w.hasDueTimersNow() ||
+		w.pipeline.needsAnimationFrame() {
 		w.input.wakeIfNeeded(true)
 	}
 }
@@ -67,7 +72,12 @@ func (w *Window) wakeIfNeedsNextFrame() {
 	if !w.canWakeHost() {
 		return
 	}
-	if w.pipeline.hasUnsettledFrameWork() || w.pipeline.lifecycle.hasPostEvents() || w.input.hasPendingWork() || w.app.hasPendingOnErrors() {
+	if w.pipeline.hasUnsettledFrameWork() ||
+		w.pipeline.lifecycle.hasPostEvents() ||
+		w.input.hasPendingWork() ||
+		w.app.hasPendingOnErrors() ||
+		w.hasDueTimersNow() ||
+		w.pipeline.needsAnimationFrame() {
 		w.input.wakeIfNeeded(true)
 	}
 }
@@ -108,6 +118,8 @@ func (w *Window) isVisibleActive() bool {
 
 func (r *inputRouter) isEngineIdleForInput() bool {
 	return !r.win.pipeline.producingFrame &&
+		!r.win.timers.draining &&
+		!r.win.app.hasAnyWindowEngineBusy() &&
 		r.win.app.effectivePhase() == phaseIdle &&
 		!r.win.pipeline.lifecycle.drainingPostEvents &&
 		r.dispatchDepth == 0 &&

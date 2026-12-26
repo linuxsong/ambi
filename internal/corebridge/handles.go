@@ -1,6 +1,9 @@
 package corebridge
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // HeadlessConfig carries pure configuration values passed to NewHeadless.
 // Direction uses LayoutDirectionAutomatic (0), LayoutDirectionLeftToRight (1),
@@ -46,6 +49,8 @@ type HeadlessHandle interface {
 	Focus(id uint64)
 	Blur()
 	Settle()
+	Advance(d time.Duration)
+	Animating() bool
 	Counters() FrameCounters
 	VerifyIncremental() error
 }

@@ -133,15 +133,18 @@ type retireBatch struct {
 type inputRouter struct {
 	win *Window
 
-	dispatchDepth        int
-	commitGen            uint64
-	activePointerID      PointerID
-	activePointerType    PointerType
-	activePhase          PointerPhase
-	activeButton         PointerButton
-	activeStartCommitGen uint64
-	activeStartHideGen   uint64
-	activeAborted        bool
+	dispatchDepth           int
+	commitGen               uint64
+	actionEpoch             uint64
+	activeActionEpoch       uint64
+	activePointerID         PointerID
+	activePointerType       PointerType
+	activePhase             PointerPhase
+	activeButton            PointerButton
+	activeStartCommitGen    uint64
+	activeStartHideGen      uint64
+	activeAborted           bool
+	escapeConsumedByOverlay bool
 
 	pointers           []pointerSession
 	primaryTouchActive bool
@@ -213,15 +216,18 @@ func (r *inputRouter) leaveInputDispatch() {
 	}
 }
 
-func (r *inputRouter) dispatchRevoked() bool {
+func (r *inputRouter) dismissDispatchAborted() bool {
 	return r == nil ||
 		r.win == nil ||
 		r.win.closed ||
 		r.win.hidden ||
 		!r.win.active ||
-		r.commitGen != r.activeStartCommitGen ||
 		r.win.hideGen != r.activeStartHideGen ||
 		r.activeAborted
+}
+
+func (r *inputRouter) dispatchRevoked() bool {
+	return r.dismissDispatchAborted() || r.commitGen != r.activeStartCommitGen
 }
 
 func (r *inputRouter) tree() *treeStore {
@@ -761,6 +767,17 @@ func distSq(a, b Point) float64 {
 	return dx*dx + dy*dy
 }
 
+func visibleButtons(s *pointerSession) PointerButtons {
+	if s == nil {
+		return PointerButtonsNone
+	}
+	return s.downButtons &^ s.secondary.consumedOutsideButtons
+}
+
+func isFullyConsumedOutside(s *pointerSession) bool {
+	return s != nil && !s.capture.targetID.Valid() && s.downButtons != 0 && visibleButtons(s) == 0
+}
+
 func (r *inputRouter) normalizeCanonicalPointerInput(ev PointerEvent) (PointerEvent, bool) {
 	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
 	var sess *pointerSession
@@ -787,7 +804,7 @@ func (r *inputRouter) normalizeCanonicalPointerInput(ev PointerEvent) (PointerEv
 	}
 	var curButtons PointerButtons
 	if sess != nil {
-		curButtons = sess.downButtons
+		curButtons = visibleButtons(sess)
 		if ev.Type == PointerTouch {
 			ev.Primary = sess.primary
 		}
@@ -860,7 +877,7 @@ func (w *Window) dispatchPointerSync(ev PointerEvent) (deferred bool) {
 	case PointerMove:
 		r.handleMove(norm)
 	case PointerDown:
-		r.handleDown(norm)
+		r.dispatchPointerDown(norm)
 	case PointerUp:
 		r.handleUp(norm)
 	case PointerCancel:
@@ -872,6 +889,15 @@ func (w *Window) dispatchPointerSync(ev PointerEvent) (deferred bool) {
 	}
 	completed = true
 	return false
+}
+
+func (r *inputRouter) dispatchPointerDown(ev PointerEvent) {
+	r.win.focus.lastInputKeyboard = false
+	r.escapeConsumedByOverlay = false
+	epoch := r.nextActionEpoch()
+	prevEpoch := r.pushActionEpoch(epoch)
+	defer r.popActionEpoch(prevEpoch)
+	r.handleDown(ev, epoch)
 }
 
 func (w *Window) capturePointer(target NodeID, pointerID PointerID, onLost func(*Cx)) CaptureHandle {
@@ -893,7 +919,11 @@ func (w *Window) capturePointer(target NodeID, pointerID PointerID, onLost func(
 		return CaptureHandle{}
 	}
 	sess := &r.pointers[sessIdx]
-	owningBtn, ok := resolveCaptureOwningButton(r.activePhase, r.activeButton, sess.downButtons)
+	visButtons := visibleButtons(sess)
+	if visButtons == 0 {
+		return CaptureHandle{}
+	}
+	owningBtn, ok := resolveCaptureOwningButton(r.activePhase, r.activeButton, visButtons)
 	if !ok || sess.secondary.suppressedUpButtons.Has(owningBtn) {
 		return CaptureHandle{}
 	}
@@ -1062,7 +1092,11 @@ func (r *inputRouter) handleMoveBody(ev PointerEvent) {
 	sess.hasLastPos = true
 	sess.secondary.cancelPendingBeyondThreshold(ev.Position, defaultDragThresholdSq)
 	ev.Primary = sess.primary
-	ev.Buttons = sess.downButtons
+	outButtons := visibleButtons(sess)
+	ev.Buttons = outButtons
+	if isFullyConsumedOutside(sess) {
+		return
+	}
 	if ev.Pressure == 0 && ev.Buttons != 0 {
 		ev.Pressure = 0.5
 	}
@@ -1093,23 +1127,79 @@ func (r *inputRouter) handleMoveBody(ev PointerEvent) {
 	r.advanceDragOnMove(ev, handled)
 }
 
-func (r *inputRouter) handleDown(ev PointerEvent) {
-	sessIdx := r.ensureSessionIdx(ev.PointerID, ev.Type)
-	sess := &r.pointers[sessIdx]
+func (r *inputRouter) recordConsumedOutsideDown(sess *pointerSession, btnIdx int, mask PointerButtons, ev PointerEvent, abortDrag bool) {
 	sess.lastPos = ev.Position
 	sess.hasLastPos = true
-	ev.Primary = sess.primary
-	prevButtons := sess.downButtons
-	seqBefore := r.win.focus.pendingSeq
+	sess.downButtons |= mask
+	sess.secondary.consumedOutsideButtons |= mask
+	sess.secondary.suppressedUpButtons &^= mask
+	sess.secondary.clearPending(ev.Button)
+	r.clearPressSlot(sess, btnIdx)
+	r.lastClick = clickRecord{}
+	if abortDrag && ev.Button == PointerButtonPrimary && sess.drag.state != dragIdle {
+		r.abortExistingDrag(sess)
+	}
+}
+
+func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	mask, _ := ev.Button.Mask()
 	btnIdx, _ := buttonIndex(ev.Button)
 
+	// Step 1: read-only session lookup before overlay dismiss so aborted downs
+	// never leave orphaned sessions.
+	var capTargetID NodeID
+	var prevDownButtons PointerButtons
+	var prevVisibleButtons PointerButtons
+	capIdx := r.findSessionIdx(ev.PointerID, ev.Type)
+	if capIdx >= 0 {
+		s := &r.pointers[capIdx]
+		capTargetID = s.capture.targetID
+		prevDownButtons = s.downButtons
+		prevVisibleButtons = visibleButtons(s)
+	}
+
+	// Step 2: chord presses added while an uncaptured outside click is fully
+	// consumed are absorbed into the same consumed gesture (except context menu).
+	if !capTargetID.Valid() && prevDownButtons != 0 && prevVisibleButtons == 0 && !r.isContextMenuTrigger(ev) {
+		r.recordConsumedOutsideDown(&r.pointers[capIdx], btnIdx, mask, ev, false)
+		return
+	}
+
+	// Step 3: sample focus sequence before dismiss callbacks so programmatic
+	// Focus/Blur inside OnDismiss suppresses default pointer focus below.
+	seqBefore := r.win.focus.pendingSeq
+	consumedOutside, suppressTriggerClick := r.dismissOverlaysOnPointerDown(ev, capTargetID, epoch)
+	if consumedOutside {
+		if r.dismissDispatchAborted() {
+			return
+		}
+		sessIdx := r.ensureSessionIdx(ev.PointerID, ev.Type)
+		r.recordConsumedOutsideDown(&r.pointers[sessIdx], btnIdx, mask, ev, true)
+		return
+	}
+	if r.dispatchRevoked() {
+		return
+	}
+
+	// Step 4: materialize the pointer session only after dismiss survives liveness.
+	sessIdx := r.ensureSessionIdx(ev.PointerID, ev.Type)
+	sess := &r.pointers[sessIdx]
+	ev.Primary = sess.primary
+	prevVisibleButtons = visibleButtons(sess)
+
+	sess.lastPos = ev.Position
+	sess.hasLastPos = true
+
+	// Step 6: captured down path clears any stale consumed mask for this button.
 	if sess.capture.targetID.Valid() {
+		sess.secondary.consumedOutsideButtons &^= mask
 		r.handleCapturedDown(sessIdx, btnIdx, mask, ev)
 		return
 	}
+
+	// Step 7: uncaptured down path.
 	var chainBuf [nodeChainStackCap]NodeID
-	chain, ok := r.prepareUnCapturedDownChain(ev, prevButtons, &chainBuf)
+	chain, ok := r.prepareUnCapturedDownChain(ev, prevVisibleButtons, &chainBuf)
 	if !ok || r.dispatchRevoked() {
 		return
 	}
@@ -1119,6 +1209,7 @@ func (r *inputRouter) handleDown(ev PointerEvent) {
 	}
 	sess = &r.pointers[sessIdx]
 	sess.downButtons |= mask
+	sess.secondary.consumedOutsideButtons &^= mask
 	sess.secondary.suppressedUpButtons &^= mask
 	sess.secondary.clearPending(ev.Button)
 	r.clearPressSlot(sess, btnIdx)
@@ -1127,7 +1218,7 @@ func (r *inputRouter) handleDown(ev PointerEvent) {
 	}
 	clickTarget := r.findClickTarget(chain)
 	ev.Clicks = r.resolveDownClicks(ev, clickTarget)
-	ev.Buttons = sess.downButtons
+	ev.Buttons = visibleButtons(sess)
 	if ev.Pressure == 0 && ev.Buttons != 0 {
 		ev.Pressure = 0.5
 	}
@@ -1141,7 +1232,7 @@ func (r *inputRouter) handleDown(ev PointerEvent) {
 	if sessIdx < 0 || r.pointers[sessIdx].capture.targetID.Valid() {
 		return
 	}
-	r.applyDefaultPointerFocus(ev, prevButtons, seqBefore, chain)
+	r.applyDefaultPointerFocus(ev, prevVisibleButtons, seqBefore, chain)
 	if r.isContextMenuTrigger(ev) && len(chain) > 0 {
 		if r.contextMenuPolicy == contextMenuOnDown {
 			if r.handleContextMenuOnDown(chain, ev, btnIdx, mask) {
@@ -1161,10 +1252,10 @@ func (r *inputRouter) handleDown(ev PointerEvent) {
 		sess.presses[btnIdx].targetID = clickTarget
 		sess.presses[btnIdx].startPos = ev.Position
 		sess.presses[btnIdx].clicks = ev.Clicks
-		sess.presses[btnIdx].clickEligible = ev.Button == PointerButtonPrimary
+		sess.presses[btnIdx].clickEligible = ev.Button == PointerButtonPrimary && !suppressTriggerClick
 		r.syncActiveFlag(clickTarget)
 	}
-	if ev.Button == PointerButtonPrimary {
+	if ev.Button == PointerButtonPrimary && !suppressTriggerClick {
 		r.initPendingDrag(sess, chain, ev.Position)
 	}
 }
@@ -1200,7 +1291,7 @@ func (r *inputRouter) applyDefaultPointerFocus(ev PointerEvent, prevButtons Poin
 		if f.nodeID == target && !f.focusVisible && f.pending.kind == focusIntentNone {
 			return
 		}
-		f.pending = pendingFocusIntent{kind: focusIntentNode, nodeID: target, visible: false}
+		f.pending = pendingFocusIntent{kind: focusIntentNode, source: focusSourcePointer, nodeID: target, visible: false}
 		f.pendingSeq++
 		r.win.wakeIfNeedsNextFrame()
 		return
@@ -1208,7 +1299,7 @@ func (r *inputRouter) applyDefaultPointerFocus(ev PointerEvent, prevButtons Poin
 	if f.nodeID == 0 && !f.focusVisible && f.pending.kind == focusIntentNone {
 		return
 	}
-	f.pending = pendingFocusIntent{kind: focusIntentBlur}
+	f.pending = pendingFocusIntent{kind: focusIntentBlur, source: focusSourcePointer}
 	f.pendingSeq++
 	r.win.wakeIfNeedsNextFrame()
 }
@@ -1224,7 +1315,7 @@ func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask PointerButton
 		r.abortExistingDrag(sess)
 	}
 	ev.Clicks = r.resolveDownClicks(ev, 0)
-	ev.Buttons = sess.downButtons
+	ev.Buttons = visibleButtons(sess)
 	if ev.Pressure == 0 && ev.Buttons != 0 {
 		ev.Pressure = 0.5
 	}
@@ -1337,6 +1428,41 @@ func (r *inputRouter) abortPendingTouchEnter(id PointerID, typ PointerType, pos 
 	r.enqueueTouchLeaves(removed, pos, buttons)
 }
 
+func (r *inputRouter) handleConsumedOutsideUp(sessIdx, btnIdx int, mask PointerButtons, ev PointerEvent) {
+	sess := &r.pointers[sessIdx]
+	sess.secondary.consumedOutsideButtons &^= mask
+	sess.secondary.suppressedUpButtons &^= mask
+	r.clearPressSlot(sess, btnIdx)
+	sess.downButtons &^= mask
+	ev.Buttons = visibleButtons(sess)
+	if ev.Pressure == 0 && ev.Buttons != 0 {
+		ev.Pressure = 0.5
+	}
+	if sess.capture.targetID.Valid() && (ev.Button == sess.capture.owningBtn || sess.downButtons == 0) {
+		capInfo := sess.capture
+		sess.capture = pointerCapture{}
+		r.syncActiveFlag(capInfo.targetID)
+		if capInfo.onLost != nil {
+			r.enqueueLostObligation(lostObligation{
+				targetID: capInfo.targetID,
+				onLost:   capInfo.onLost,
+				frozenCx: r.freezeFallbackCx(capInfo.targetID),
+				livePref: true,
+			})
+		}
+	}
+	if ev.Type == PointerTouch && sess.downButtons == 0 {
+		removed := r.removeSessionAt(sessIdx)
+		if len(removed.implicitChain) > 0 {
+			r.enqueueTouchLeaves(removed, ev.Position, 0)
+		}
+		return
+	}
+	if !sess.capture.targetID.Valid() {
+		r.afterNonTouchUp(ev)
+	}
+}
+
 func (r *inputRouter) handleUp(ev PointerEvent) {
 	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
 	if sessIdx < 0 {
@@ -1351,13 +1477,24 @@ func (r *inputRouter) handleUp(ev PointerEvent) {
 	sess.hasLastPos = true
 	ev.Primary = sess.primary
 	btnIdx, _ := buttonIndex(ev.Button)
+	if sess.secondary.consumedOutsideButtons.Has(ev.Button) {
+		r.handleConsumedOutsideUp(sessIdx, btnIdx, mask, ev)
+		return
+	}
 	if sess.secondary.suppressedUpButtons.Has(ev.Button) {
 		sess.secondary.suppressedUpButtons &^= mask
 		r.clearPressSlot(sess, btnIdx)
 		sess.downButtons &^= mask
-		ev.Buttons = sess.downButtons
+		ev.Buttons = visibleButtons(sess)
 		if ev.Pressure == 0 && ev.Buttons != 0 {
 			ev.Pressure = 0.5
+		}
+		if ev.Type == PointerTouch && sess.downButtons == 0 {
+			removed := r.removeSessionAt(sessIdx)
+			if len(removed.implicitChain) > 0 {
+				r.enqueueTouchLeaves(removed, ev.Position, 0)
+			}
+			return
 		}
 		if !sess.capture.targetID.Valid() {
 			r.afterNonTouchUp(ev)
@@ -1373,7 +1510,7 @@ func (r *inputRouter) handleUp(ev PointerEvent) {
 	press := sess.presses[btnIdx]
 	sess.presses[btnIdx] = buttonPress{}
 	sess.downButtons &^= mask
-	ev.Buttons = sess.downButtons
+	ev.Buttons = visibleButtons(sess)
 	if ev.Pressure == 0 && ev.Buttons != 0 {
 		ev.Pressure = 0.5
 	}
@@ -1430,7 +1567,7 @@ func (r *inputRouter) handleCapturedUp(sessIdx, btnIdx int, mask PointerButtons,
 	drag := r.takeUpDrag(sess, ev.Button)
 	r.clearPressSlot(sess, btnIdx)
 	sess.downButtons &^= mask
-	ev.Buttons = sess.downButtons
+	ev.Buttons = visibleButtons(sess)
 	if ev.Pressure == 0 && ev.Buttons != 0 {
 		ev.Pressure = 0.5
 	}
@@ -1476,13 +1613,16 @@ func (r *inputRouter) afterNonTouchUp(ev PointerEvent) {
 		return
 	}
 	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
+	if sessIdx >= 0 && r.pointers[sessIdx].downButtons != 0 && visibleButtons(&r.pointers[sessIdx]) == 0 {
+		return
+	}
 	if ev.Type == PointerPen && sessIdx >= 0 && r.pointers[sessIdx].downButtons == 0 {
 		r.pointers[sessIdx].implicitChain = nil
 	}
 	if ev.Type == PointerMouse || (ev.Type == PointerPen && (sessIdx < 0 || r.pointers[sessIdx].downButtons == 0)) {
 		var buttons PointerButtons
 		if sessIdx >= 0 {
-			buttons = r.pointers[sessIdx].downButtons
+			buttons = visibleButtons(&r.pointers[sessIdx])
 		}
 		hit := r.hitTestEnabled(ev.Position)
 		r.syncHoverChain(ev.PointerID, ev.Type, ev.Primary, buttons, ev, hit)
@@ -1615,8 +1755,9 @@ func (r *inputRouter) handleSingleButtonCancel(sessIdx int, ev PointerEvent) {
 	r.lastClick = clickRecord{}
 	sess.downButtons &^= mask
 	sess.secondary.suppressedUpButtons &^= mask
+	sess.secondary.consumedOutsideButtons &^= mask
 	sess.secondary.clearPending(ev.Button)
-	remainingButtons := sess.downButtons
+	remainingButtons := visibleButtons(sess)
 	var cancels []cancelObligation
 	var dragCancels []dragCancelObligation
 	var losts []lostObligation
@@ -1673,7 +1814,9 @@ func (r *inputRouter) handleSingleButtonCancel(sessIdx int, ev PointerEvent) {
 
 func isPenSessionIdle(s *pointerSession) bool {
 	if s.downButtons != 0 || s.capture.targetID.Valid() || len(s.implicitChain) != 0 ||
-		s.drag.state != dragIdle || s.secondary.hasAnyPending() || s.secondary.suppressedUpButtons != PointerButtonsNone {
+		s.drag.state != dragIdle || s.secondary.hasAnyPending() ||
+		s.secondary.suppressedUpButtons != PointerButtonsNone ||
+		s.secondary.consumedOutsideButtons != PointerButtonsNone {
 		return false
 	}
 	for b := range s.presses {
@@ -1699,7 +1842,7 @@ func (r *inputRouter) handleLeave(ev PointerEvent) {
 	if r.isHoverOwner(ev.PointerID, ev.Type) {
 		var buttons PointerButtons
 		if sess != nil {
-			buttons = sess.downButtons
+			buttons = visibleButtons(sess)
 		}
 		if buttons != 0 && ev.Pressure == 0 {
 			ev.Pressure = 0.5
@@ -1829,7 +1972,7 @@ func (r *inputRouter) syncHoverChain(id PointerID, typ PointerType, primary bool
 func (r *inputRouter) hoverOwnerState(id PointerID, typ PointerType, fallbackPrimary bool, fallbackButtons PointerButtons) (bool, PointerButtons) {
 	if idx := r.findSessionIdx(id, typ); idx >= 0 {
 		s := &r.pointers[idx]
-		return s.primary, s.downButtons
+		return s.primary, visibleButtons(s)
 	}
 	if len(r.hoverChain) == 0 {
 		return fallbackPrimary, fallbackButtons
@@ -1998,6 +2141,7 @@ func (r *inputRouter) retireAll(delivery retirementDelivery) {
 	r.pointers = r.pointers[:0]
 	r.primaryTouchActive = false
 	r.lastClick = clickRecord{}
+	r.escapeConsumedByOverlay = false
 	if delivery == deliverySilent {
 		r.clearPreFrameSnapshots()
 	}

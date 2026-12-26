@@ -149,6 +149,7 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 			Build()
 		plainStyle := NewStyle().Width(60).Height(30).Background(RGB(0x101010)).Build()
 		altStyle := NewStyle().Width(60).Height(30).Background(RGB(0x444444)).Build()
+		ovAnchorRef := NewRef()
 
 		cases := []struct {
 			name    string
@@ -290,6 +291,41 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 				wantSub: "dead flag set on live tree node",
 				mutate: func(_ *testing.T, hc *headlessCore) {
 					hc.win.pipeline.tree.rootNode().children[0].flags |= flagDead
+				},
+			},
+			{
+				name: "tamper_overlay_anchor_host",
+				root: Column(
+					Overlay(OverlaySpec{
+						Position: &Point{X: 10, Y: 10},
+						Content: func(*Cx) Element {
+							return Div().Ref(ovAnchorRef).Style(plainStyle)
+						},
+					}),
+					Overlay(OverlaySpec{
+						AnchorRef: ovAnchorRef,
+						Placement: OverlayBelow,
+						Content: func(*Cx) Element {
+							return Div().Style(plainStyle)
+						},
+					}),
+				),
+				wantSub: "overlayCold anchorHostOverlay",
+				mutate: func(t *testing.T, hc *headlessCore) {
+					t.Helper()
+					tree := hc.win.pipeline.tree
+					mutated := false
+					for _, id := range tree.overlays {
+						ov := tree.arena.resolve(id).overlayCold()
+						if ov != nil && ov.anchorHostOverlay != 0 {
+							ov.anchorHostOverlay = 0
+							mutated = true
+							break
+						}
+					}
+					if !mutated {
+						t.Fatal("expected nested anchored overlay with non-zero anchorHostOverlay")
+					}
 				},
 			},
 		}

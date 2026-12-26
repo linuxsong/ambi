@@ -147,6 +147,14 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 	if t == nil || r.dispatchRevoked() {
 		return
 	}
+	w.focus.lastInputKeyboard = true
+	if r.activeActionEpoch == 0 && (ev.Key != KeyEscape || !ev.Repeat) {
+		r.escapeConsumedByOverlay = false
+	}
+	epoch := r.nextActionEpoch()
+	prevEpoch := r.pushActionEpoch(epoch)
+	defer r.popActionEpoch(prevEpoch)
+
 	focusSeqBefore := w.focus.pendingSeq
 	focusedID := w.focus.nodeID
 	var chainBuf [nodeChainStackCap]NodeID
@@ -157,10 +165,13 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 			return
 		}
 	}
-	if w.dispatchKeyL2Activate(t, focusedID, focusSeqBefore, ev) || r.dispatchRevoked() {
+	if w.dispatchKeyL2Activate(t, focusedID, focusSeqBefore, ev, epoch) || r.dispatchRevoked() {
 		return
 	}
 	if w.dispatchKeyL3Bubble(t, focusedID, focusSeqBefore, chain, ev) || r.dispatchRevoked() {
+		return
+	}
+	if w.dispatchKeyL35OverlayEscape(t, ev, epoch) || r.dispatchRevoked() {
 		return
 	}
 	if w.dispatchKeyL4Bindings(ev) || r.dispatchRevoked() {
@@ -169,7 +180,7 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 	w.dispatchKeyL5Defaults(t, focusedID, focusSeqBefore, ev)
 }
 
-func (w *Window) dispatchKeyL2Activate(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent) bool {
+func (w *Window) dispatchKeyL2Activate(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent, epoch uint64) bool {
 	if w.focus.pendingSeq != focusSeqBefore || ev.Modifiers != ModifierNone {
 		return false
 	}
@@ -181,6 +192,14 @@ func (w *Window) dispatchKeyL2Activate(t *treeStore, focusedID NodeID, focusSeqB
 		return false
 	}
 	if ev.Repeat {
+		return true
+	}
+	suppress := w.input.dismissOverlaysForActivation(t, fn, epoch)
+	if w.input.dispatchRevoked() || suppress || w.focus.pendingSeq != focusSeqBefore || w.focus.nodeID != focusedID {
+		return true
+	}
+	fn = w.input.resolveLiveKeyTarget(focusedID)
+	if fn == nil || !keyActivatable(t, fn) {
 		return true
 	}
 	w.input.activateNode(t, fn)

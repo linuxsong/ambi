@@ -99,7 +99,7 @@ const (
 	overlayDismissInFlight
 )
 
-type overlayDirtyFlags uint8
+type overlayDirtyFlags uint16
 
 const (
 	ovDirtySpec overlayDirtyFlags = 1 << iota
@@ -110,6 +110,7 @@ const (
 	ovDirtySummary
 	ovDirtyPaint
 	ovDirtySemantics
+	ovDirtySubPaint
 )
 
 type overlayRejectCode uint8

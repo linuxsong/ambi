@@ -184,6 +184,9 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(DivElement{}); got != 144 {
 		t.Fatalf("sizeof(DivElement) = %d, want 144", got)
 	}
+	if got := unsafe.Sizeof(CanvasElement{}); got > 144 {
+		t.Fatalf("sizeof(CanvasElement) = %d, want <= 144", got)
+	}
 	if got := unsafe.Sizeof(PointerEvent{}); got != 88 {
 		t.Fatalf("sizeof(PointerEvent) = %d, want 88", got)
 	}

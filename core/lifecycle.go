@@ -16,7 +16,7 @@ const framePhaseDirtyMask = dirtyReconcile | subDirtyReconcile |
 	dirtyPaint | subDirtyPaint |
 	dirtySemantics | subDirtySemantics |
 	dirtySummary | subDirtySummary |
-	subDirtyOverlay
+	subDirtyOverlay | subDirtyCanvasCheck
 
 type lifecycleHub struct {
 	unmountSlots        []*componentSlot
@@ -380,6 +380,7 @@ func (p *framePipeline) hasFrameWork() bool {
 		p.tree.hasDirtyOverlaySemantics() ||
 		p.render.visualStale ||
 		p.viewportChanged() ||
+		p.hasOverlaySubPaintDirty() ||
 		(p.win != nil && (p.win.hasPendingFocusSettlement() || p.win.hasPendingScrollWork())) {
 		return true
 	}
@@ -401,6 +402,7 @@ func (p *framePipeline) hasUnsettledFrameWork() bool {
 		p.tree.hasDirtyOverlaySemantics() ||
 		p.render.visualStale ||
 		p.viewportChanged() ||
+		p.hasOverlaySubPaintDirty() ||
 		(p.win != nil && (p.win.hasPendingFocusSettlement() || p.win.hasPendingScrollWork())) {
 		return true
 	}
@@ -418,10 +420,10 @@ func (p *framePipeline) runIdleOracleCheck() {
 }
 
 func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
-	app.beginBatch()
+	tok := app.beginBatch()
 	completed := false
 	defer func() {
-		app.endBatch(completed)
+		app.endBatch(completed, tok)
 	}()
 	if !needFrame {
 		app.withPhase(phaseDraining, p.drainPostEvents)
@@ -507,6 +509,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		if p.win != nil {
 			p.win.input.clearPreFrameSnapshots()
 		}
+		p.flushStaleCanvasImagesAfterOracle()
 	}()
 	var baseCx *Cx
 	th := app.Theme()
@@ -574,6 +577,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	if verify {
 		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch)
 	}
+	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
 		if p.tree.canTrackAnim() {
 			p.tree.reconcileAnimatingState(root)

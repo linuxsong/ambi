@@ -17,6 +17,7 @@ const (
 	subPaint
 	subEditableText
 	subEditableSelection
+	subCanvas
 )
 
 type nodeSubscriber struct {
@@ -71,6 +72,12 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 	case subEditableSelection:
 		s.tree.editableNeedsResolve = true
 		s.tree.markDirty(target, dirtyPaint)
+	case subCanvas:
+		flag := subDirtyCanvasCheck
+		if dirty {
+			flag = dirtyPaint
+		}
+		s.tree.markDirty(target, flag)
 	default:
 		panic("core: invalid subscriberKind")
 	}
@@ -855,6 +862,9 @@ func toOverlayDirtyFlags(flags dirtyFlags) overlayDirtyFlags {
 	if flags&(dirtySemantics|subDirtySemantics) != 0 {
 		out |= ovDirtySemantics
 	}
+	if flags&subDirtyCanvasCheck != 0 {
+		out |= ovDirtySubPaint
+	}
 	return out
 }
 
@@ -1062,6 +1072,9 @@ func subDirtyBubbleMask(flags dirtyFlags) dirtyFlags {
 	}
 	if flags&subDirtyOverlay != 0 {
 		bubble |= subDirtyOverlay
+	}
+	if flags&subDirtyCanvasCheck != 0 {
+		bubble |= subDirtyCanvasCheck
 	}
 	return bubble
 }
@@ -1441,6 +1454,13 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 				c.dynStyle.paintSub = nil
 			}
 			c.dynStyle = nil
+		}
+		if c.canvas != nil {
+			if c.canvas.sub != nil {
+				c.canvas.sub.clearDeps()
+				c.canvas.sub = nil
+			}
+			c.canvas = nil
 		}
 		if c.comp != nil {
 			c.comp.ownerTree = nil

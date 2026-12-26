@@ -88,7 +88,8 @@ func (w *Window) dispatchSemanticSync(ev semanticInput) (executed, deferred bool
 		r.pushFrontPendingInput(pendingInput{kind: inputKindSemantic, semantic: ev})
 		return false, true
 	}
-
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
 	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {

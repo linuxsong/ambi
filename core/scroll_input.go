@@ -47,6 +47,8 @@ func (w *Window) dispatchWheelSync(ev WheelEvent) (deferred bool) {
 		r.pushFrontPendingInput(in)
 		return true
 	}
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
 	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {

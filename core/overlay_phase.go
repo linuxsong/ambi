@@ -422,6 +422,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 	for {
 		root := p.tree.rootNode()
 		if root == nil {
+			p.clearEmptyCanvasState()
 			p.tree.clearOverlays()
 			p.tree.sem.dirty = true
 			st.overlayPlacedLen = 0
@@ -716,7 +717,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 		if ov.ovDirty&ovDirtyPaint != 0 {
 			p.render.visualStale = true
 		}
-		ov.ovDirty &^= ^ovDirtySemantics
+		ov.ovDirty &= ovDirtySemantics | ovDirtySubPaint
 	}
 	clearOverlaySubDirty(root)
 	return true, ctx.res, nil
@@ -1129,7 +1130,7 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 	if needBuild || !prevActive {
 		ov.ovDirty |= ovDirtySemantics
 	}
-	ov.ovDirty &^= ^ovDirtySemantics
+	ov.ovDirty &= ovDirtySemantics | ovDirtySubPaint
 	s.ovProcessed[ovNode.id] = struct{}{}
 	s.placedReady[ovNode.id] = struct{}{}
 	s.placedOrder = append(s.placedOrder, ovNode.id)
@@ -2277,6 +2278,9 @@ func clearOverlayPaintDirty(ovNode *RenderNode) {
 	if ovNode == nil || ovNode.flags&flagDead != 0 {
 		return
 	}
+	if ov := ovNode.overlayCold(); ov != nil {
+		ov.ovDirty &^= ovDirtyPaint | ovDirtySubPaint
+	}
 	for _, ch := range ovNode.children {
 		clearPaintDirty(ch)
 	}
@@ -2387,6 +2391,7 @@ func (p *framePipeline) paintOverlayLayerTx(sc *scene.Scene, ovNode *RenderNode,
 		ovTheme = baseTheme
 	}
 	m := sc.Mark()
+	txMark := p.markCanvasPaintTx()
 	var panicVal any
 	func() {
 		defer func() {
@@ -2403,6 +2408,7 @@ func (p *framePipeline) paintOverlayLayerTx(sc *scene.Scene, ovNode *RenderNode,
 		return false
 	}
 	sc.Rewind(m)
+	p.rewindCanvasPaintTx(txMark)
 	if isOverlayTopologyRestart(panicVal) || isUncatchablePanic(panicVal) {
 		panic(panicVal)
 	}

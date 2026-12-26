@@ -121,6 +121,7 @@ type Transform struct {
 // (a*x + b*y + tx, c*x + d*y + ty). Pure uniform positive scale + translation
 // is normalized to the fast Scale/DX/DY representation.
 func AffineTransform(a, b, c, d, tx, ty float64) Transform {
+	a, b, c, d, tx, ty = normZero(a), normZero(b), normZero(c), normZero(d), normZero(tx), normZero(ty)
 	if b == 0 && c == 0 && a == d && a > 0 {
 		return Transform{Scale: a, DX: tx, DY: ty}
 	}

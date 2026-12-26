@@ -1550,6 +1550,54 @@ func TestHeadlessConfigValidation(t *testing.T) {
 	}
 }
 
+func TestAppCloseConcurrentDuringCanvasPaintNoRace(t *testing.T) {
+	t.Parallel()
+
+	img := NewImage(makeTestRGBA(8, 8, 33))
+	app := NewApp()
+	inPaint := make(chan struct{})
+	resumePaint := make(chan struct{})
+	firstPaint := true
+	sig := NewState(0)
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:    app,
+		Width:  120,
+		Height: 120,
+		Root: Canvas(func(p *Painter) {
+			_ = sig.Get(p)
+			p.DrawImage(img, Rect{Width: 40, Height: 40})
+			p.FillPath(NewPath().MoveTo(2, 2).LineTo(30, 10).LineTo(10, 30).Close(), RGB(0x2266aa))
+			if !firstPaint {
+				close(inPaint)
+				<-resumePaint
+			}
+		}).Style(NewStyle().Width(100).Height(100).Build()),
+	})
+	firstPaint = false
+	sig.Set(1)
+
+	closeDone := make(chan struct{})
+	go func() {
+		defer close(closeDone)
+		<-inPaint
+		// Worker goroutine closes the App while UI thread is actively inside Canvas paintFn.
+		app.closeApp()
+		// Concurrent ImageData.Update after closeApp must remain race-free and blocked.
+		img.Update(makeTestRGBA(8, 8, 99))
+		close(resumePaint)
+	}()
+
+	hc.Frame()
+	<-closeDone
+
+	// UI thread owns final Canvas resource teardown via hc.Close().
+	hc.Close()
+	if got := img.subCount(); got != 0 {
+		t.Fatalf("img.subCount() after UI Close = %d, want 0", got)
+	}
+}
+
 func waitForExtQueue(t *testing.T, app *App) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)

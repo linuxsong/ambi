@@ -123,6 +123,8 @@ func (w *Window) dispatchKeySync(ev KeyEvent) (deferred bool) {
 		r.pushFrontPendingInput(in)
 		return true
 	}
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
 	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
@@ -475,6 +477,8 @@ func (w *Window) dispatchAppActionHandler(call ActionCall) (handled bool, err er
 		layoutDir: w.pipeline.tree.effectiveLayoutDir(),
 		now:       w.input.eventNow(),
 	}
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
 	return true, h.run(cx, call.actionArg())
 }
 

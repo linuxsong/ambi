@@ -364,6 +364,8 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 		p.syncTextColdFromStyle(n, rs, nextCtx, effMask)
 	case kindEditableText:
 		p.syncEditableStyle(n, rs, nextCtx, effMask)
+	case kindCanvas:
+		p.syncCanvasColdFromStyle(n, nextCtx, effMask)
 	default:
 	}
 	return nextCtx, childInh
@@ -534,6 +536,8 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		p.syncTextColdFromStyle(n, dst, nextCtx, effMask)
 	case kindEditableText:
 		p.syncEditableStyle(n, dst, nextCtx, effMask)
+	case kindCanvas:
+		p.syncCanvasColdFromStyle(n, nextCtx, effMask)
 	default:
 	}
 	return nextCtx, childInh
@@ -935,6 +939,34 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 		return
 	}
 	if tc.color != prev.color || tc.underline != prev.underline {
+		p.tree.markDirty(n, dirtyPaint)
+	}
+}
+
+func (p *framePipeline) syncCanvasColdFromStyle(n *RenderNode, ctx inheritedStyleCtx, effMask inheritedDirtyMask) {
+	if n == nil || n.cold == nil || n.cold.canvas == nil {
+		return
+	}
+	cc := n.cold.canvas
+	fontSize := ctx.fontSize
+	if !(fontSize > 0) || !isFinite(fontSize) {
+		fontSize = resolveThemeFontSize(ctx.theme)
+	}
+	weight := ctx.weight
+	if weight == 0 {
+		weight = Regular
+	}
+	next := canvasTextStyle{
+		fontSize:  fontSize,
+		weight:    weight,
+		color:     ctx.textColor.Resolve(ctx.theme),
+		lang:      ctx.lang,
+		family:    ctx.family,
+		layoutDir: ctx.layoutDir,
+	}
+	if !cc.hasTextStyle || !canvasTextStyleEqual(cc.textStyle, next) || effMask&inhTheme != 0 {
+		cc.textStyle = next
+		cc.hasTextStyle = true
 		p.tree.markDirty(n, dirtyPaint)
 	}
 }

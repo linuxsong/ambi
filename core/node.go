@@ -12,19 +12,20 @@ const invalidLayoutID = layout.NodeID(^uint32(0))
 type dirtyFlags uint16
 
 const (
-	dirtyReconcile    dirtyFlags = 1 << iota // Phase 1: reconcile subtree
-	subDirtyReconcile                        // Phase 1: descendant needs reconcile
-	dirtyStyle                               // Phase 2: recompute style and inherited context
-	subDirtyStyle                            // Phase 2: descendant needs style
-	dirtyLayout                              // Phase 3: relayout subtree
-	subDirtyLayout                           // Phase 3: descendant needs layout
-	dirtyPaint                               // Phase 4a: repaint node
-	subDirtyPaint                            // Phase 4a: descendant needs paint
-	dirtySemantics                           // Phase 4b: rebuild semantics export
-	dirtySummary                             // Phase 3d: recompute subtree summary
-	subDirtySummary                          // Phase 3d: descendant needs summary
-	subDirtyOverlay                          // Phase 3c: descendant overlay has pending work
-	subDirtySemantics                        // Phase 4b: descendant needs semantics export
+	dirtyReconcile      dirtyFlags = 1 << iota // Phase 1: reconcile subtree
+	subDirtyReconcile                          // Phase 1: descendant needs reconcile
+	dirtyStyle                                 // Phase 2: recompute style and inherited context
+	subDirtyStyle                              // Phase 2: descendant needs style
+	dirtyLayout                                // Phase 3: relayout subtree
+	subDirtyLayout                             // Phase 3: descendant needs layout
+	dirtyPaint                                 // Phase 4a: repaint node
+	subDirtyPaint                              // Phase 4a: descendant needs paint
+	dirtySemantics                             // Phase 4b: rebuild semantics export
+	dirtySummary                               // Phase 3d: recompute subtree summary
+	subDirtySummary                            // Phase 3d: descendant needs summary
+	subDirtyOverlay                            // Phase 3c: descendant overlay has pending work
+	subDirtySemantics                          // Phase 4b: descendant needs semantics export
+	subDirtyCanvasCheck                        // Phase 4a: descendant Canvas check-only invalidation
 )
 
 type inheritedDirtyMask uint16
@@ -69,6 +70,7 @@ const (
 	kindOverlay
 	kindEditableText
 	kindScrollView
+	kindCanvas
 )
 
 func kindTagName(k nodeKind) string {
@@ -89,6 +91,8 @@ func kindTagName(k nodeKind) string {
 		return "overlay"
 	case kindScrollView:
 		return "scroll-view"
+	case kindCanvas:
+		return "canvas"
 	default:
 		return "node"
 	}
@@ -229,6 +233,9 @@ type nodeCold struct {
 	// Text payload.
 	text     *textCold
 	editable *editableCold
+
+	// Canvas payload (nil for non-canvas nodes).
+	canvas *canvasCold
 
 	// Component / Func payload.
 	comp      *componentSlot

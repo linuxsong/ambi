@@ -13,8 +13,8 @@ var WebGL2ShadersJS string
 const (
 	// ExpectedWGSLSHA256 is the exact SHA-256 digest of internal/gpu's WGSL
 	// shaderSource used to generate WebGL2ShadersJS.
-	ExpectedWGSLSHA256 = "c54eb004121702d114e527e40edc627eaa281dca7abb83914e46b00a89c644ff"
+	ExpectedWGSLSHA256 = "7f0acc09d9926d4d523c44ee2a547bb4a6f4f867ed240b48084a2d8174f964ea"
 
 	// ExpectedWebGL2ShadersJSSHA256 is the exact SHA-256 digest of WebGL2ShadersJS.
-	ExpectedWebGL2ShadersJSSHA256 = "b9484d65cb6b91ce692bc091e400b5c8fb7413df926c5257feca5d0fe0587e55"
+	ExpectedWebGL2ShadersJSSHA256 = "dba85054d23ad927916c4e9b5a9bd9cfd82641669cff406ea72be3489f73dbec"
 )

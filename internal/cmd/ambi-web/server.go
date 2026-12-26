@@ -12,14 +12,16 @@ import (
 	platweb "github.com/linuxsong/ambi/internal/platform/web"
 )
 
-// BundleFiles holds the six zero-dependency static assets emitted by ambi-web.
+// BundleFiles holds the eight zero-dependency static assets emitted by ambi-web.
 type BundleFiles struct {
-	IndexHTML     []byte
-	HostJS        []byte
-	WorkerJS      []byte
-	GPUExecutorJS []byte
-	WasmExecJS    []byte
-	AppWasm       []byte
+	IndexHTML        []byte
+	HostJS           []byte
+	WorkerJS         []byte
+	GPUExecutorJS    []byte
+	WebGL2ExecutorJS []byte
+	WebGL2ShadersJS  []byte
+	WasmExecJS       []byte
+	AppWasm          []byte
 }
 
 // LocateWasmExec locates Go's wasm_exec.js beneath the provided GOROOT without
@@ -76,16 +78,18 @@ html, body {
 // caller-supplied wasm_exec.js and compiled app.wasm bytes.
 func AssembleBundle(title string, wasmExecJS, appWasm []byte) BundleFiles {
 	return BundleFiles{
-		IndexHTML:     RenderIndexHTML(title),
-		HostJS:        []byte(platweb.HostJS),
-		WorkerJS:      []byte(platweb.WorkerJS),
-		GPUExecutorJS: []byte(browser.ExecutorJS),
-		WasmExecJS:    wasmExecJS,
-		AppWasm:       appWasm,
+		IndexHTML:        RenderIndexHTML(title),
+		HostJS:           []byte(platweb.HostJS),
+		WorkerJS:         []byte(platweb.WorkerJS),
+		GPUExecutorJS:    []byte(browser.ExecutorJS),
+		WebGL2ExecutorJS: []byte(browser.WebGL2ExecutorJS),
+		WebGL2ShadersJS:  []byte(browser.WebGL2ShadersJS),
+		WasmExecJS:       wasmExecJS,
+		AppWasm:          appWasm,
 	}
 }
 
-// WriteBundle writes all six static assets into dir.
+// WriteBundle writes all eight static assets into dir.
 func WriteBundle(dir string, files BundleFiles) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -98,6 +102,8 @@ func WriteBundle(dir string, files BundleFiles) error {
 		{"host.mjs", files.HostJS},
 		{"worker.mjs", files.WorkerJS},
 		{"gpu_executor.mjs", files.GPUExecutorJS},
+		{"webgl2_executor.mjs", files.WebGL2ExecutorJS},
+		{"webgl2_shaders_gen.mjs", files.WebGL2ShadersJS},
 		{"wasm_exec.js", files.WasmExecJS},
 		{"app.wasm", files.AppWasm},
 	}
@@ -112,7 +118,7 @@ func WriteBundle(dir string, files BundleFiles) error {
 	return nil
 }
 
-// LoadBundle reads all six static assets from dir.
+// LoadBundle reads all eight static assets from dir.
 func LoadBundle(dir string) (BundleFiles, error) {
 	read := func(name string) ([]byte, error) {
 		data, err := os.ReadFile(filepath.Join(dir, name))
@@ -140,6 +146,14 @@ func LoadBundle(dir string) (BundleFiles, error) {
 	if err != nil {
 		return BundleFiles{}, err
 	}
+	webgl2ExecJS, err := read("webgl2_executor.mjs")
+	if err != nil {
+		return BundleFiles{}, err
+	}
+	webgl2ShadersJS, err := read("webgl2_shaders_gen.mjs")
+	if err != nil {
+		return BundleFiles{}, err
+	}
 	wasmExec, err := read("wasm_exec.js")
 	if err != nil {
 		return BundleFiles{}, err
@@ -149,16 +163,18 @@ func LoadBundle(dir string) (BundleFiles, error) {
 		return BundleFiles{}, err
 	}
 	return BundleFiles{
-		IndexHTML:     indexHTML,
-		HostJS:        hostJS,
-		WorkerJS:      workerJS,
-		GPUExecutorJS: gpuJS,
-		WasmExecJS:    wasmExec,
-		AppWasm:       appWasm,
+		IndexHTML:        indexHTML,
+		HostJS:           hostJS,
+		WorkerJS:         workerJS,
+		GPUExecutorJS:    gpuJS,
+		WebGL2ExecutorJS: webgl2ExecJS,
+		WebGL2ShadersJS:  webgl2ShadersJS,
+		WasmExecJS:       wasmExec,
+		AppWasm:          appWasm,
 	}, nil
 }
 
-// NewHandler serves the six static bundle assets with explicit Content-Type
+// NewHandler serves the eight static bundle assets with explicit Content-Type
 // and Cache-Control: no-store headers, returning 404 for every other path.
 func NewHandler(files BundleFiles) http.Handler {
 	type route struct {
@@ -166,13 +182,15 @@ func NewHandler(files BundleFiles) http.Handler {
 		data        []byte
 	}
 	routes := map[string]route{
-		"/":                 {contentType: "text/html; charset=utf-8", data: files.IndexHTML},
-		"/index.html":       {contentType: "text/html; charset=utf-8", data: files.IndexHTML},
-		"/host.mjs":         {contentType: "text/javascript; charset=utf-8", data: files.HostJS},
-		"/worker.mjs":       {contentType: "text/javascript; charset=utf-8", data: files.WorkerJS},
-		"/gpu_executor.mjs": {contentType: "text/javascript; charset=utf-8", data: files.GPUExecutorJS},
-		"/wasm_exec.js":     {contentType: "text/javascript; charset=utf-8", data: files.WasmExecJS},
-		"/app.wasm":         {contentType: "application/wasm", data: files.AppWasm},
+		"/":                       {contentType: "text/html; charset=utf-8", data: files.IndexHTML},
+		"/index.html":             {contentType: "text/html; charset=utf-8", data: files.IndexHTML},
+		"/host.mjs":               {contentType: "text/javascript; charset=utf-8", data: files.HostJS},
+		"/worker.mjs":             {contentType: "text/javascript; charset=utf-8", data: files.WorkerJS},
+		"/gpu_executor.mjs":       {contentType: "text/javascript; charset=utf-8", data: files.GPUExecutorJS},
+		"/webgl2_executor.mjs":    {contentType: "text/javascript; charset=utf-8", data: files.WebGL2ExecutorJS},
+		"/webgl2_shaders_gen.mjs": {contentType: "text/javascript; charset=utf-8", data: files.WebGL2ShadersJS},
+		"/wasm_exec.js":           {contentType: "text/javascript; charset=utf-8", data: files.WasmExecJS},
+		"/app.wasm":               {contentType: "application/wasm", data: files.AppWasm},
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {

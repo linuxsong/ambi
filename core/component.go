@@ -190,12 +190,18 @@ func (n *effectNode) buildEffectCx(cx *Cx, recorder *readRecorder) *Cx {
 			nodeCx := slot.ownerTree.buildNodeCx(node, slot.ownerTree.baseCx())
 			effCx := *nodeCx
 			effCx.now = cx.now
+			if effCx.now.IsZero() && effCx.win != nil {
+				effCx.now = effCx.win.currentNow()
+			}
 			effCx.scope = scope
 			effCx.readTarget = recorder
 			return &effCx
 		}
 	}
 	effCx := cx.withScope(scope)
+	if effCx.now.IsZero() && effCx.win != nil {
+		effCx.now = effCx.win.currentNow()
+	}
 	if effCx.env == nil {
 		effCx.env = n.env
 	}

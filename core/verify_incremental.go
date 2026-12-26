@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/layout"
 	"github.com/linuxsong/ambi/internal/scene"
@@ -780,6 +781,7 @@ func cloneEachMap(src map[eachSlotKey]*eachState, dstCold *nodeCold, idMap map[N
 func (p *framePipeline) verifyFrameAgainstOracle(
 	rootEl Element,
 	width, height, scale float32,
+	now time.Time,
 	refTree *treeStore,
 	tape *verifyBuildTape,
 	skipPaint bool,
@@ -790,7 +792,7 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 	app := p.tree.app
 	scale = normalizeScale(scale)
 	refPipe := newVerifyFramePipeline(refTree, p.fonts)
-	refPipe.now = p.now
+	refPipe.now = now
 	refPipe.viewWidth = width
 	refPipe.viewHeight = height
 	refPipe.viewScale = scale
@@ -802,7 +804,7 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 		refPipe.oracle = nil
 	}()
 
-	vrc := &verifyReadContext{app: app, now: p.now}
+	vrc := &verifyReadContext{app: app, now: now}
 	app.withVerifyReadOnly(vrc, func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -820,7 +822,7 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 			}
 		}()
 		refBaseCx := refTree.baseCx()
-		refBaseCx.now = p.now
+		refBaseCx.now = now
 		st := refTree.runRootPhase1WithOracle(rootEl, refBaseCx, true, refPipe.enqueueBoundaryError, refPipe.oracle, false)
 		if len(st.pendingUnmount) > 0 {
 			refPipe.stageUnmountNodes(st.pendingUnmount)

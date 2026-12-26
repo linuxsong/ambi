@@ -72,6 +72,7 @@ func (s *nodeSubscriber) beginRecord() *readRecorder {
 		clear(s.nextReads.index)
 	}
 	s.nextReads.readScope = false
+	s.nextReads.stillMoving = false
 	s.recording = true
 	return &s.nextReads
 }
@@ -135,6 +136,7 @@ func (s *nodeSubscriber) abortRecord() {
 		clear(s.nextReads.index)
 	}
 	s.nextReads.readScope = false
+	s.nextReads.stillMoving = false
 }
 
 func (s *nodeSubscriber) clearDeps() {
@@ -147,6 +149,7 @@ func (s *nodeSubscriber) clearDeps() {
 	s.nextReads.reads = nil
 	s.nextReads.index = nil
 	s.nextReads.readScope = false
+	s.nextReads.stillMoving = false
 	s.recording = false
 	s.state = computedDirty
 }
@@ -439,6 +442,7 @@ type treeStore struct {
 	windowDir          LayoutDirection
 	allowDuplicateIDs  bool
 	actionsDirty       bool
+	anim               animClockState
 	leafMeasureHook    func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
 	beforePaintNode    func(*scene.Scene, *RenderNode)
 }
@@ -934,6 +938,12 @@ func (t *treeStore) pruneDeadRefs() {
 func markNodeDead(t *treeStore, n *RenderNode) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
+	}
+	if t.canTrackAnim() {
+		t.anim.clearNode(n.id)
+		if t.win != nil {
+			t.win.timers.cancelByOwner(n.id)
+		}
 	}
 	if n.layoutID != invalidLayoutID {
 		if t.layout != nil {

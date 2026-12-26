@@ -36,11 +36,32 @@ type Window struct {
 	headless           bool
 	hideGen            uint64
 	nextOverlayOpenSeq uint64
-	onNeedsFrame       func()
+	onNeedsFrame       atomic.Pointer[func()]
 	input              inputRouter
 	focus              focusState
+	timers             timerQueue
 	errLedger          errorLedger
 	mountedActions     map[string]windowAction
+}
+
+func (w *Window) setOnNeedsFrame(fn func()) {
+	if w == nil {
+		return
+	}
+	if fn == nil {
+		w.onNeedsFrame.Store(nil)
+		return
+	}
+	w.onNeedsFrame.Store(&fn)
+}
+
+func (w *Window) wakeOnNeedsFrame() {
+	if w == nil {
+		return
+	}
+	if ptr := w.onNeedsFrame.Load(); ptr != nil && *ptr != nil {
+		(*ptr)()
+	}
 }
 
 func (w *Window) flushPostEventsIfSafe() {
@@ -48,7 +69,7 @@ func (w *Window) flushPostEventsIfSafe() {
 		return
 	}
 	p := w.pipeline
-	if p.producingFrame || w.input.dispatchDepth > 0 || p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
+	if p.producingFrame || w.app.hasAnyWindowProducingFrame() || w.input.dispatchDepth > 0 || p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
 		return
 	}
 	if w.app.isVerifyReadOnly() || !phaseAllowsImmediateFlush(w.app.effectivePhase()) {
@@ -93,6 +114,9 @@ func (w *Window) show() {
 	}
 	w.hidden = false
 	w.input.clearRetainedAndPendingOnShow()
+	if w.animating() {
+		w.wakeIfNeedsNextFrame()
+	}
 }
 
 func (w *Window) setActive(active bool) {
@@ -483,6 +507,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	}
 	win.input.win = win
 	win.input.actionEpoch = 1
+	win.timers.win = win
 	tree.win = win
 	pipe.win = win
 
@@ -522,6 +547,10 @@ func (hc *headlessCore) Close() {
 		return
 	}
 	win.closed = true
+	win.timers.closeAll()
+	if win.pipeline != nil && win.pipeline.tree != nil {
+		win.pipeline.tree.anim.reset()
+	}
 	if app != nil {
 		app.removeWindowActions(win)
 	}
@@ -762,6 +791,7 @@ func (hc *headlessCore) EnableManualClock() {
 	if p.now.IsZero() {
 		p.now = time.Unix(0, 0).UTC()
 	}
+	hc.win.timers.stopWallDriver()
 }
 
 func (hc *headlessCore) Inspect(id string) (corebridge.InspectInfo, error) {
@@ -990,15 +1020,17 @@ func (hc *headlessCore) isInNonSettleableContext() bool {
 		a.inOnError ||
 		a.inPostHook ||
 		a.panicUnwindDepth > 0 ||
+		a.hasAnyWindowEngineBusy() ||
 		w.input.dispatchDepth > 0 ||
 		w.input.flush.phase != flushIdle ||
 		w.input.queue.draining ||
+		w.timers.draining ||
 		p.producingFrame ||
 		p.lifecycle.drainingPostEvents ||
 		p.lifecycle.drainingUnmounts
 }
 
-func (hc *headlessCore) hasPendingSettleWork() bool {
+func (hc *headlessCore) hasPendingWorkIgnoringTimers() bool {
 	if hc.isClosed() {
 		return false
 	}
@@ -1007,7 +1039,67 @@ func (hc *headlessCore) hasPendingSettleWork() bool {
 		hc.app.hasPendingExternalPostOrDraining() ||
 		p.hasPendingLifecycleWork() ||
 		p.hasUnsettledFrameWork() ||
+		(p.manualClock && p.needsAnimationFrame()) ||
 		hc.win.input.canDrainPendingInputs()
+}
+
+func (hc *headlessCore) hasPendingSettleWork() bool {
+	if hc.isClosed() {
+		return false
+	}
+	return hc.hasPendingWorkIgnoringTimers() || hc.win.hasDueTimersNow()
+}
+
+func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time) (aborted bool) {
+	win := hc.win
+	pipe := win.pipeline
+	for range maxHeadlessSettleFrames {
+		if !win.drainAppWork() {
+			return false
+		}
+		win.timers.discardDue(limitNow)
+		if hc.isClosed() || !hc.hasPendingWorkIgnoringTimers() {
+			return false
+		}
+		zero := 0
+		_, _ = pipe.runFrameWithTimerBudget(&zero, true)
+		if !hc.isClosed() {
+			win.timers.discardDue(limitNow)
+		}
+	}
+	if hc.isClosed() {
+		return false
+	}
+	win.timers.discardDue(limitNow)
+	if hc.hasPendingWorkIgnoringTimers() {
+		win.reportWindowError(fmt.Errorf("core: Settle exceeded maximum of %d frames", maxHeadlessSettleFrames))
+		return true
+	}
+	return false
+}
+
+func (hc *headlessCore) settleAtCurrentNow(remaining *int) (hitLimit, aborted bool) {
+	win := hc.win
+	pipe := win.pipeline
+	for range maxHeadlessSettleFrames {
+		if !win.drainAppWork() {
+			return false, false
+		}
+		if hc.isClosed() || !hc.hasPendingSettleWork() {
+			return false, false
+		}
+		if hit, limitNow := pipe.runFrameWithTimerBudget(remaining, false); hit {
+			if hc.isClosed() {
+				return true, false
+			}
+			return true, hc.settleAfterTimerLimit(limitNow)
+		}
+	}
+	if !hc.isClosed() && hc.hasPendingSettleWork() {
+		win.reportWindowError(fmt.Errorf("core: Settle exceeded maximum of %d frames", maxHeadlessSettleFrames))
+		return false, true
+	}
+	return false, false
 }
 
 func (hc *headlessCore) Settle() {
@@ -1019,15 +1111,80 @@ func (hc *headlessCore) Settle() {
 	if hc.isInNonSettleableContext() {
 		panic(lifecyclePhaseError{op: "Window.Settle", phase: "non-settleable context"})
 	}
-	for range maxHeadlessSettleFrames {
-		if hc.isClosed() || !hc.hasPendingSettleWork() {
+	budget := maxTimersPerTurn
+	hc.settleAtCurrentNow(&budget)
+}
+
+func (hc *headlessCore) Advance(d time.Duration) {
+	if hc.isClosed() {
+		return
+	}
+	win := hc.win
+	pipe := win.pipeline
+	checkFrameStartAllowed(hc.app, pipe, "Window.Advance")
+	if hc.isInNonSettleableContext() {
+		panic(lifecyclePhaseError{op: "Window.Advance", phase: "non-settleable context"})
+	}
+	if !pipe.manualClock {
+		return
+	}
+	if d < 0 {
+		win.reportWindowError(fmt.Errorf("%w: negative Advance duration %v", ErrInvalidInput, d))
+		return
+	}
+	if !win.drainAppWork() {
+		return
+	}
+	target := pipe.now.Add(d)
+	remaining := maxTimersPerAdvance
+	if hc.hasPendingWorkIgnoringTimers() {
+		hit, aborted := hc.settleAtCurrentNow(&remaining)
+		if hit || aborted || hc.isClosed() || !win.app.isAlive() {
 			return
 		}
-		hc.Frame()
 	}
-	if !hc.isClosed() && hc.hasPendingSettleWork() {
-		hc.win.reportWindowError(fmt.Errorf("core: Settle exceeded maximum of %d frames", maxHeadlessSettleFrames))
+	for {
+		next, ok := win.timers.peek()
+		if !ok || next.at.After(target) {
+			break
+		}
+		stepAt := next.at
+		if stepAt.Before(pipe.now) {
+			stepAt = pipe.now
+		}
+		pipe.now = stepAt
+		if win.drainDueTimers(stepAt, &remaining) {
+			if !hc.isClosed() {
+				hc.settleAfterTimerLimit(stepAt)
+			}
+			return
+		}
+		if hc.isClosed() || !win.app.isAlive() {
+			return
+		}
+		if hc.hasPendingSettleWork() {
+			hit, aborted := hc.settleAtCurrentNow(&remaining)
+			if hit || aborted || hc.isClosed() || !win.app.isAlive() {
+				return
+			}
+		}
 	}
+	if hc.isClosed() || !win.app.isAlive() {
+		return
+	}
+	if target.After(pipe.now) {
+		pipe.now = target
+	}
+	if hc.hasPendingSettleWork() {
+		hc.settleAtCurrentNow(&remaining)
+	}
+}
+
+func (hc *headlessCore) Animating() bool {
+	if hc.isClosed() {
+		return false
+	}
+	return hc.win.animating()
 }
 
 func (hc *headlessCore) Counters() corebridge.FrameCounters {
@@ -1054,7 +1211,7 @@ func (hc *headlessCore) VerifyIncremental() error {
 		return errVerifyIncrementalPendingWork
 	}
 	preTree := clonePreFrameTree(p.tree)
-	return p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), preTree, nil, false)
+	return p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), p.oracleNow(), preTree, nil, false)
 }
 
 var _ corebridge.HeadlessHandle = (*headlessCore)(nil)

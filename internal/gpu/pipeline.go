@@ -136,34 +136,34 @@ fn sd_round_rect4(pt: vec2<f32>, size: vec2<f32>, radii_in: vec4<f32>) -> f32 {
 	let s = max(-pt, pt - size);
 	var d = length(max(s, vec2<f32>(0.0))) + min(max(s.x, s.y), 0.0);
 	let q_tl = vec2<f32>(r.x) - pt;
-	if (r.x > 0.0 && q_tl.x > 0.0 && q_tl.y > 0.0) {
-		d = max(d, length(q_tl) - r.x);
-	}
+	let hit_tl = all(vec3<f32>(r.x, q_tl.x, q_tl.y) > vec3<f32>(0.0));
+	d = select(d, max(d, length(q_tl) - r.x), hit_tl);
 	let q_tr = vec2<f32>(pt.x - (size.x - r.y), r.y - pt.y);
-	if (r.y > 0.0 && q_tr.x > 0.0 && q_tr.y > 0.0) {
-		d = max(d, length(q_tr) - r.y);
-	}
+	let hit_tr = all(vec3<f32>(r.y, q_tr.x, q_tr.y) > vec3<f32>(0.0));
+	d = select(d, max(d, length(q_tr) - r.y), hit_tr);
 	let q_br = pt - (size - vec2<f32>(r.z));
-	if (r.z > 0.0 && q_br.x > 0.0 && q_br.y > 0.0) {
-		d = max(d, length(q_br) - r.z);
-	}
+	let hit_br = all(vec3<f32>(r.z, q_br.x, q_br.y) > vec3<f32>(0.0));
+	d = select(d, max(d, length(q_br) - r.z), hit_br);
 	let q_bl = vec2<f32>(r.w - pt.x, pt.y - (size.y - r.w));
-	if (r.w > 0.0 && q_bl.x > 0.0 && q_bl.y > 0.0) {
-		d = max(d, length(q_bl) - r.w);
-	}
+	let hit_bl = all(vec3<f32>(r.w, q_bl.x, q_bl.y) > vec3<f32>(0.0));
+	d = select(d, max(d, length(q_bl) - r.w), hit_bl);
 	return d;
 }
 
 fn ellipse_corner_dist(toward: vec2<f32>, er: vec2<f32>, dist: f32) -> f32 {
-	if (all(er > vec2<f32>(1e-5)) && all(toward > vec2<f32>(0.0))) {
-		let q = toward / er;
-		let d = length(q);
-		let grad = length(q / er);
-		if (grad > 0.0) {
-			return max(dist, (d - 1.0) * d / grad);
-		}
-	}
-	return dist;
+	let valid = all(
+		vec4<f32>(er.x, er.y, toward.x, toward.y) >
+		vec4<f32>(1e-5, 1e-5, 0.0, 0.0)
+	);
+	let safe_er = select(vec2<f32>(1.0), er, valid);
+	let safe_toward = select(vec2<f32>(1.0), toward, valid);
+	let q = safe_toward / safe_er;
+	let d = length(q);
+	let grad = length(q / safe_er);
+	let take = select(false, grad > 0.0, valid);
+	let safe_grad = select(1.0, grad, take);
+	let candidate = max(dist, (d - 1.0) * d / safe_grad);
+	return select(dist, candidate, take);
 }
 
 // Signed distance to the inner border contour in clip-local coordinates
@@ -172,9 +172,7 @@ fn ellipse_corner_dist(toward: vec2<f32>, er: vec2<f32>, dist: f32) -> f32 {
 fn inner_sdf_local(pt: vec2<f32>, size: vec2<f32>, radii_in: vec4<f32>, edges: vec4<f32>) -> f32 {
 	let start = edges.wx;
 	let end = size - edges.yz;
-	if (any(end <= start)) {
-		return 1e9;
-	}
+	let empty = any(end <= start);
 	let r = clamp(radii_in, vec4<f32>(0.0), vec4<f32>(max(min(size.x, size.y), 0.0)));
 	let straight = max(start - pt, pt - end);
 	var distance = max(straight.x, straight.y);
@@ -186,7 +184,7 @@ fn inner_sdf_local(pt: vec2<f32>, size: vec2<f32>, radii_in: vec4<f32>, edges: v
 	distance = ellipse_corner_dist(pt - end + er_br, er_br, distance);
 	let er_bl = vec2<f32>(r.w) - edges.wz;
 	distance = ellipse_corner_dist(vec2<f32>(start.x - pt.x, pt.y - end.y) + er_bl, er_bl, distance);
-	return distance;
+	return select(distance, 1e9, empty);
 }
 
 fn inner_sdf(p: vec2<f32>, rect: vec4<f32>, radii_in: vec4<f32>, edges: vec4<f32>) -> f32 {

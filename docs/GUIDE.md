@@ -869,14 +869,14 @@ ui.Overlay("confirm").Enter(ui.Fade).Exit(ui.Fade) // Fade dialog in and out
 - `Transition(d)` (taking a `time.Duration`, e.g. `200 * time.Millisecond`) sets the duration for color, opacity, scale, and rotation transitions as well as `AnimateLayout`, `Enter`, and `Exit`.
   The latter three default to `Theme.DurationMedium` (200 ms), and layout animations default to `EasingStandard` when `Ease` is omitted.
   Color, opacity, scale, and rotation transitions require a positive `Transition` to be set.
-  Note the three-state orthogonal semantics versus `Timing{}` (see `ui.Style.Transition` and `ui.Timing` godoc): omitting `Transition` disables property transitions while keeping the 200 ms default for layout/enter/exit; passing `Transition(0)` (or negative, normalized to `0`) explicitly disables property transitions as well as layout/enter/exit animations that lack separate timing (zero timer, snap immediately); meanwhile a zero-valued `ui.Timing{}` in `EnterTiming`/`ExitTiming` falls back to default `DurationMedium` (200 ms) + `EaseOut` + zero delay.
+  Note the three-state orthogonal semantics versus `Timing{}` (see `ui.Style.Transition` and `ui.Timing` godoc): omitting `Transition` disables property transitions while keeping the 200 ms default for layout/enter/exit; passing `Transition(0)` (or negative, normalized to `0`) explicitly disables property transitions as well as layout/enter/exit animations that lack separate timing (zero timer, snap immediately); meanwhile a zero-valued `ui.Timing{}` in `EnterTiming`/`ExitTiming` falls back to default `DurationMedium` (200 ms) + `EaseOut` + zero delay, whereas `ui.Timing{}.Duration(0)` explicitly requests an instant 0 ms duration.
 - Delay: `.Delay(d)` (`time.Duration`, negative normalized to `0`) delays the start of all animations on the element (colors, opacity, scale, rotation, `AnimateLayout`, `Enter`, `Exit`).
   Values hold at their current value during delay and re-delay from the current value if the target changes mid-wait. For staggered entrances, use `.Delay(time.Duration(i) * 20 * time.Millisecond)`.
   Un-transitioned style changes and changes suppressed by Reduced Motion apply immediately. Releasing a drag starts returning immediately. When placed inside state styles like `HoverStyle`,
   delay affects only transitions entering that state. Windows keep presenting at refresh rate during delays.
-- Separate enter/exit timing: `.EnterTiming(ui.Timing{Duration: 300 * time.Millisecond, Easing: ui.SpringBounce(0.3)})`,
-  `.ExitTiming(ui.Timing{Duration: 120 * time.Millisecond, Easing: ui.EaseIn})`. When set, they replace `Transition`, `Delay`, and `Ease` for that direction;
-  unset fields default to `DurationMedium`, `EaseOut`, and zero delay respectively.
+- Separate enter/exit timing: `.EnterTiming(ui.Timing{}.Duration(300 * time.Millisecond).Ease(ui.SpringBounce(0.3)))`,
+  `.ExitTiming(ui.Timing{}.Duration(120 * time.Millisecond).Ease(ui.EaseIn))`. When set, they replace `Transition`, `Delay`, and `Ease` for that direction;
+  omitted options default to `DurationMedium`, `EaseOut`, and zero delay respectively (call `.Duration(0)` for an explicit 0 ms snap).
 - `Motion{Opacity, X, Y, Scale}` defines the starting point of an entrance or ending point of an exit: zero-value `ui.Fade` is fully transparent in place; `Motion{Y: 8}` fades and slides in from 8px below;
   `Motion{Opacity: 1, X: -24}` slides without fading; `Motion{Scale: 0.96}` fades and scales from 96% (both `0` and `1` mean no scaling).
 - Scale and rotation: `.ScaleEffect(0.97)`, `.RotationEffect(math.Pi / 4)` (radians, clockwise), with origin `.EffectOrigin(x, y)`
@@ -915,7 +915,7 @@ ui.Overlay("confirm").Enter(ui.Fade).Exit(ui.Fade) // Fade dialog in and out
 
 `LightTheme()` and `DarkTheme()` define `DurationFast`, `DurationMedium`, and `DurationSlow` as 120, 200, and 300 ms,
 and `EasingStandard`, `EasingEnter`, and `EasingExit` as `EaseOut`, `EaseOut`, and `EaseIn`.
-Copy a built-in theme, override desired fields, and apply with `App.SetTheme`. Zero or negative durations fall back to field defaults.
+Copy a built-in theme, override desired fields, and apply with `App.SetTheme`. Zero or negative durations resolve to `0` (instant motion, disabling built-in animations at the theme level); only a `nil` theme falls back to `LightTheme()` defaults.
 The zero value of a curve is `EaseOut`, so omitting `EasingExit` in a theme literal uses `EaseOut`.
 Application elements can still snap immediately with `Transition(0)`.
 
@@ -943,21 +943,21 @@ func (u *upload) Render(cx *ui.Cx) ui.Element {
 	}).Width(200).Height(8)
 	return ui.Div().Column().Gap(8).Child(bar,
 		ui.Button("start", "Upload").OnClick(func(cx *ui.Cx) {
-			u.progress.AnimateTo(cx, 1, ui.Timing{Duration: time.Second, Easing: ui.EaseInOut}).
+			u.progress.AnimateTo(cx, 1, ui.Timing{}.Duration(time.Second).Ease(ui.EaseInOut)).
 				OnSettled(func(cx *ui.Cx) { u.done = true })
 		}),
 		ui.Text("Wrong code").MarginLeft(u.shake.Value(cx))) // Read in Render: re-renders each frame while moving
 }
 
-// Shake: u.shake.Keyframes(cx, ui.Timing{Duration: 450 * time.Millisecond}, 0, -8, 8, -6, 6, 0)
+// Shake: u.shake.Keyframes(cx, ui.Timing{}.Duration(450 * time.Millisecond), 0, -8, 8, -6, 6, 0)
 ```
 
 - Animated values belong to the application (fields on a view struct or in `KeyedState`) and must be used on the UI thread only.
 - `AnimateTo(cx, target, timing)` starts from the current value and preserves spring velocity; calling it with the same target is a no-op, making declarative calls in `Render` safe.
   `Keyframes(cx, timing, values...)` steps through each value evenly over `Duration`; `Loop` repeats from the start indefinitely.
-  Zero or negative `Timing.Duration` uses the current theme's `DurationMedium`, and running animations keep the timing resolved when started.
+  An omitted duration (`ui.Timing{}`) uses the current theme's `DurationMedium`, whereas `Timing{}.Duration(0)` (or negative) requests an explicit 0 ms (instant) duration; running animations keep the timing resolved when started.
   Under Reduced Motion, `AnimateTo` jumps to target, `Keyframes` jumps to the final value (`Animated[Color]` on macOS/iOS still transitions), and `Loop` holds at its first value.
-  `Set(v)` jumps immediately to `v` and stops any animation (including `Loop`); `Target()` returns the latest target. `Timing.Delay` delays start (`Loop` delays only the first cycle).
+  `Set(v)` jumps immediately to `v` and stops any animation (including `Loop`); `Target()` returns the latest target. `.Delay(d)` delays start (`Loop` delays only the first cycle).
 - Read location determines cost: `Value(cx)` in `Render` re-renders the owning view every frame while moving (like `RequestAnimationFrame`);
   `Value(p)` inside `Canvas` repaints without `Render` or layout (like `Spinner`); reading in an event handler returns the value without requesting frames.
   Unrendered views or un-painted `Canvas` elements (hidden or scrolled offscreen) request no frames. Keep paint-only animations in `Canvas`,

@@ -24,7 +24,7 @@ func newQueueFlushTestHeadless(t *testing.T, root Element, w, h float32, wakeCou
 		VerifyIncrementalSet: true,
 	})
 	if wakeCount != nil {
-		hc.win.onNeedsFrame = func() { *wakeCount++ }
+		hc.win.setOnNeedsFrame(func() { *wakeCount++ })
 	}
 	t.Cleanup(hc.Close)
 	return hc

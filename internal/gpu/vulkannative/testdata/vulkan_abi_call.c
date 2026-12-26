@@ -1,0 +1,87 @@
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef struct {
+    float x;
+    float y;
+    float width;
+    float height;
+    float min_depth;
+    float max_depth;
+} AbiViewport;
+
+static uint32_t abi_marker_mem[4];
+static uint32_t abi_marker_buf[4];
+static uint32_t abi_marker_img[4];
+static uint8_t abi_marker_cmd[8];
+static uint8_t abi_marker_dev[8];
+
+void *abi_test_marker_cmd(void) { return abi_marker_cmd; }
+void *abi_test_marker_dev(void) { return abi_marker_dev; }
+void *abi_test_marker_mem(void) { return abi_marker_mem; }
+void *abi_test_marker_buf(void) { return abi_marker_buf; }
+void *abi_test_marker_img(void) { return abi_marker_img; }
+
+static uint32_t last_barrier_ok = 0;
+
+// Exact 10-argument PFN_vkCmdPipelineBarrier prototype to catch amd64
+// (6 reg + 4 stack) and arm64 (8 reg + 2 stack) argument placement errors.
+void abi_test_cmd_pipeline_barrier(
+    void *cmd,
+    uint32_t src_stage,
+    uint32_t dst_stage,
+    uint32_t dep_flags,
+    uint32_t mem_count,
+    const void *mems,
+    uint32_t buf_count,
+    const void *bufs,
+    uint32_t img_count,
+    const void *imgs) {
+    last_barrier_ok =
+        cmd == abi_marker_cmd &&
+        src_stage == UINT32_C(0x11223344) &&
+        dst_stage == UINT32_C(0x55667788) &&
+        dep_flags == UINT32_C(0x99aabbcc) &&
+        mem_count == UINT32_C(0x01020304) &&
+        mems == abi_marker_mem &&
+        buf_count == UINT32_C(0x05060708) &&
+        bufs == abi_marker_buf &&
+        img_count == UINT32_C(0x090a0b0c) &&
+        imgs == abi_marker_img;
+}
+
+uint32_t abi_test_last_barrier_ok(void) {
+    return last_barrier_ok;
+}
+
+uint32_t abi_test_non_dispatchable_u64(
+    void *dev,
+    uint64_t handle,
+    uint64_t offset,
+    uint64_t size,
+    uint64_t *out) {
+    if (dev != abi_marker_dev || out == NULL) {
+        return 0;
+    }
+    if (handle != UINT64_C(0xfedcba9876543210) ||
+        offset != UINT64_C(0x0123456789abcdef) ||
+        size != UINT64_C(0xa5a55a5a0f0ff0f0)) {
+        return 0;
+    }
+    *out = handle ^ offset ^ size;
+    return 1;
+}
+
+uint32_t abi_test_viewport_neg_height(const AbiViewport *vp, uint32_t *out_bits) {
+    if (vp == NULL || out_bits == NULL) {
+        return 0;
+    }
+    memcpy(&out_bits[0], &vp->x, sizeof(uint32_t));
+    memcpy(&out_bits[1], &vp->y, sizeof(uint32_t));
+    memcpy(&out_bits[2], &vp->width, sizeof(uint32_t));
+    memcpy(&out_bits[3], &vp->height, sizeof(uint32_t));
+    memcpy(&out_bits[4], &vp->min_depth, sizeof(uint32_t));
+    memcpy(&out_bits[5], &vp->max_depth, sizeof(uint32_t));
+    return 1;
+}

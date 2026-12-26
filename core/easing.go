@@ -110,22 +110,39 @@ func (e Easing) preset() easePreset {
 	return easeCustom
 }
 
+const timingInstant time.Duration = -1
+
 // Timing is the complete timing configuration for an enter/exit or value animation.
+// Timing is an opaque, comparable 24-byte value type whose zero value resolves to
+// Theme.DurationMedium, zero delay, and EaseOut.
+// Call Duration(0) to request an explicit 0 ms (instant) duration.
 type Timing struct {
-	// Duration is the animation length or spring response period; <= 0 uses Theme.DurationMedium.
-	Duration time.Duration
-	// Delay postpones the start; negative values are treated as 0.
-	Delay  time.Duration
-	Easing Easing
+	easing   Easing
+	duration time.Duration // 0: Theme.DurationMedium; timingInstant (-1): explicit 0 ms; > 0: explicit duration
+	delay    time.Duration // >= 0
 }
 
-func (t Timing) normalized() Timing {
-	if t.Duration < 0 {
-		t.Duration = 0
+// Duration returns a copy of t with its animation duration or spring response period set to d.
+// Non-positive values select an explicit 0 ms (instant) duration, distinct from the zero value Timing{}.
+func (t Timing) Duration(d time.Duration) Timing {
+	if d <= 0 {
+		t.duration = timingInstant
+		return t
 	}
-	if t.Delay < 0 {
-		t.Delay = 0
-	}
+	t.duration = d
+	return t
+}
+
+// Delay returns a copy of t with its start delay set to d.
+// Negative values are clamped to 0.
+func (t Timing) Delay(d time.Duration) Timing {
+	t.delay = max(0, d)
+	return t
+}
+
+// Ease returns a copy of t with its easing curve set to e.
+func (t Timing) Ease(e Easing) Timing {
+	t.easing = e
 	return t
 }
 

@@ -304,6 +304,9 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 			st.overlayPlacedLen = 0
 			st.overlayOrderPublished = false
 			if st.skipPaint {
+				if p.tree.canTrackAnim() {
+					p.tree.anim.reset()
+				}
 				p.tree.nodeErrors = p.tree.nodeErrors[:0]
 				p.render.visualStale = true
 				p.lastWidth, p.lastHeight, p.lastScale = st.width, st.height, st.scale
@@ -1008,6 +1011,9 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 		ov.pendingParentMigrated = false
 		t.replaceSingleChild(localSt, ovNode, bodyCx, el, parentMigrated, ovPath)
 		sub.commitRecord()
+		if t.canTrackAnim() {
+			t.anim.setReconcileMoving(ovNode.id, rec.stillMoving)
+		}
 		committed = true
 	}()
 	if caught != nil {
@@ -1452,6 +1458,9 @@ func (p *framePipeline) deactivateOverlay(ovNode *RenderNode, state overlayState
 	ovNode.below = 0
 	if ovNode.cold != nil && ovNode.cold.buildSub != nil {
 		ovNode.cold.buildSub.clearDeps()
+	}
+	if p.tree.canTrackAnim() {
+		p.tree.anim.clearNode(ovNode.id)
 	}
 	if len(ovNode.children) > 0 {
 		p.deactivateNestedOverlays(ovNode.children, state, s, tx)

@@ -181,8 +181,8 @@ func (r *inputRouter) isHoverOwner(id PointerID, typ PointerType) bool {
 }
 
 func (r *inputRouter) wakeIfNeeded(needWake bool) {
-	if needWake && r.win != nil && r.win.onNeedsFrame != nil {
-		r.win.onNeedsFrame()
+	if needWake && r.win != nil {
+		r.win.wakeOnNeedsFrame()
 	}
 }
 
@@ -238,8 +238,8 @@ func (r *inputRouter) tree() *treeStore {
 }
 
 func (r *inputRouter) eventNow() time.Time {
-	if r != nil && r.win != nil && r.win.pipeline != nil && r.win.pipeline.manualClock {
-		return r.win.pipeline.now
+	if r != nil && r.win != nil {
+		return r.win.currentNow()
 	}
 	return time.Now()
 }

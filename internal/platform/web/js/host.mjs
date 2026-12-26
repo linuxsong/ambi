@@ -27,10 +27,52 @@ const MSG_APPEARANCE = 7;
 const MSG_PAGE_LIFECYCLE = 8;
 const MSG_TEXT_PREEDIT = 9;
 const MSG_TEXT_COMMIT = 10;
+const MSG_SYSTEM_PREFS = 11;
+const MSG_LOCALE = 12;
 
 const KEY_HEADER_SIZE = 24;
 const TEXT_PREEDIT_HEADER_SIZE = 24;
 const TEXT_COMMIT_HEADER_SIZE = 24;
+const SYSTEM_PREFS_PAYLOAD_SIZE = 6;
+const LOCALE_HEADER_SIZE = 16;
+const MAX_LOCALE_PAYLOAD_BYTES = 4096;
+const MAX_LOCALE_LANGUAGES = 32;
+const MAX_LOCALE_TAG_BYTES = 128;
+const MAX_LOCALE_SEP_BYTES = 16;
+
+const CLIP_OPS_MAX = 96;
+const CLIP_OPS_MAX_BYTES = 128 * 1024 * 1024;
+const MAX_PASTE_QUEUE = 4;
+const MAX_CLIP_IMAGE_BYTES = 64 * 1024 * 1024;
+const MAX_CLIP_DATA_BYTES = 16 * 1024 * 1024;
+const MAX_CUSTOM_FORMATS = 64;
+const MAX_CUSTOM_KEY_BYTES = 255;
+
+const CLIP_ERR_NONE = 0;
+const CLIP_ERR_UNAVAILABLE = 1;
+const CLIP_ERR_DATA_TOO_LARGE = 2;
+const CLIP_ERR_UNSUPPORTED = 3;
+
+const CLIP_FMT_TEXT = 1;
+const CLIP_FMT_IMAGE = 2;
+const CLIP_FMT_HTML = 4;
+const CLIP_FMT_CUSTOM = 32;
+
+const IMAGE_MIME_PRIORITY = ["image/png", "image/jpeg", "image/bmp", "image/tiff"];
+const MEDIA_PREFS_QUERIES = [
+  "(prefers-color-scheme: dark)",
+  "(prefers-reduced-motion: reduce)",
+  "(prefers-contrast: more)",
+  "(forced-colors: active)",
+  "(prefers-reduced-transparency: reduce)",
+];
+const RESERVED_CLIPBOARD_PREFIXES = ["public.", "com.apple.", "dyn.", "org.nspasteboard."];
+const RESERVED_CLIPBOARD_KEYS = new Set([
+  "text/plain", "text/html", "text/uri-list", "text/x-moz-url",
+  "image/png", "image/jpeg", "image/bmp", "image/tiff",
+  "image/webp", "image/gif", "image/svg+xml",
+  "targets", "incr", "timestamp", "multiple", "clipboard", "primary", "secondary",
+]);
 
 const LIFECYCLE_SUSPEND = 1;
 const LIFECYCLE_RESUME = 2;
@@ -286,6 +328,15 @@ function isClipboardShortcut(ev, letter) {
     (letter === "v" && Boolean(ev.shiftKey));
 }
 
+function isNativePasteKey(ev, isMac) {
+  if (!ev || ev.shiftKey || ev.altKey || hasAltGraph(ev)) return false;
+  const mods = modsFromEvent(ev);
+  const mod = isMac ? (mods & MOD_CMD) !== 0 : (mods & MOD_CTRL) !== 0;
+  const otherMod = isMac ? (mods & MOD_CTRL) !== 0 : (mods & MOD_CMD) !== 0;
+  if (!mod || otherMod) return false;
+  return shortcutLetter(ev, isMac) === "v";
+}
+
 function isBrowserKeepShortcut(ev, key, code, letter, mod, altMod, isMac, allowClipboard = true) {
   if (FIXED_ALLOW_KEYS.has(key)) return true;
   if (mod && !ev.altKey && !altMod) {
@@ -313,7 +364,7 @@ function isHistoryShortcut(ev, key, isMac) {
   );
 }
 
-export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac, bridgeActive = false, bridgeComposing = false) {
+export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac, bridgeActive = false, bridgeComposing = false, allowNativePaste = false) {
   if (!ev || isComposingKey(ev) || bridgeComposing) return false;
   if ((syncPolicyBits & SYNC_POLICY_KEY_CAPTURE) !== 0) return true;
 
@@ -323,6 +374,16 @@ export function shouldPreventKeyDefault(ev, syncPolicyBits, isMac, bridgeActive 
   const mod = isMac ? (mods & MOD_CMD) !== 0 : (mods & MOD_CTRL) !== 0;
   const altMod = (mods & MOD_ALT) !== 0;
   const letter = shortcutLetter(ev, isMac);
+
+  // Intercept Mod+Shift+V (including Mod+Alt+Shift+V) at source so browsers
+  // never synthesize a duplicate paste event; it routes through MsgKey.
+  if (mod && ev.shiftKey && !hasAltGraph(ev) && letter === "v") {
+    return true;
+  }
+  // Allow strict single-modifier Mod+V only under strict app paste focus.
+  if (allowNativePaste && isNativePasteKey(ev, isMac)) {
+    return false;
+  }
 
   if (!bridgeActive) {
     if (isBrowserKeepShortcut(ev, key, code, letter, mod, altMod, isMac, true)) return false;
@@ -525,6 +586,339 @@ function encodeAppearance(dark, reducedMotion) {
   return buf;
 }
 
+export function encodeSystemPrefs(flags, textScale = 1.0) {
+  const scale = typeof textScale === "number" && Number.isFinite(textScale) && textScale >= 0.5 && textScale <= 4.0
+    ? textScale
+    : 1.0;
+  const buf = new ArrayBuffer(SYSTEM_PREFS_PAYLOAD_SIZE);
+  const dv = new DataView(buf);
+  dv.setUint8(0, MSG_SYSTEM_PREFS);
+  dv.setUint8(1, Number(flags) & 0x1f);
+  dv.setFloat32(2, scale, true);
+  return buf;
+}
+
+function isValidBCP47Basic(s) {
+  if (typeof s !== "string" || s.length === 0 || s.length > MAX_LOCALE_TAG_BYTES) {
+    return false;
+  }
+  let segLen = 0;
+  let segIdx = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s.charCodeAt(i);
+    if (ch === 45) {
+      if (segLen === 0) return false;
+      segLen = 0;
+      segIdx += 1;
+      continue;
+    }
+    const isAlpha = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+    const isDigit = ch >= 48 && ch <= 57;
+    if (segIdx === 0 && !isAlpha) return false;
+    if (!isAlpha && !isDigit) return false;
+    segLen += 1;
+    if (segLen > 8) return false;
+  }
+  return segLen > 0;
+}
+
+function canonicalLocaleTag(raw, intlObj) {
+  if (typeof raw !== "string" || raw.length === 0) return "";
+  let tag = raw;
+  if (intlObj && typeof intlObj.getCanonicalLocales === "function") {
+    try {
+      const res = intlObj.getCanonicalLocales(raw);
+      if (!Array.isArray(res) || res.length === 0) return "";
+      tag = String(res[0]);
+    } catch {
+      return "";
+    }
+  }
+  if (textEncoder.encode(tag).byteLength > MAX_LOCALE_TAG_BYTES) return "";
+  return isValidBCP47Basic(tag) ? tag : "";
+}
+
+function cleanLocaleSep(raw) {
+  if (typeof raw !== "string" || raw.length === 0) return "";
+  if (textEncoder.encode(raw).byteLength > MAX_LOCALE_SEP_BYTES) return "";
+  for (const ch of raw) {
+    const cp = ch.codePointAt(0);
+    if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return "";
+  }
+  return raw;
+}
+
+function sampleHourCycle(intlObj, tag) {
+  if (!intlObj || typeof intlObj.DateTimeFormat !== "function") return 0;
+  try {
+    const opts = new intlObj.DateTimeFormat(tag || undefined, { hour: "numeric" }).resolvedOptions();
+    if (opts?.hourCycle === "h11" || opts?.hourCycle === "h12") return 12;
+    if (opts?.hourCycle === "h23" || opts?.hourCycle === "h24") return 24;
+    if (opts?.hour12 === true) return 12;
+    if (opts?.hour12 === false) return 24;
+  } catch {
+    return 0;
+  }
+  return 0;
+}
+
+function sampleFirstWeekday(intlObj, tag) {
+  if (!intlObj || typeof intlObj.Locale !== "function" || !tag) return 0;
+  try {
+    const loc = new intlObj.Locale(tag);
+    const info = typeof loc.getWeekInfo === "function" ? loc.getWeekInfo() : loc.weekInfo;
+    const firstDay = info?.firstDay;
+    if (firstDay === 7) return 1; // ISO Sunday -> wire 1
+    if (typeof firstDay === "number" && firstDay >= 1 && firstDay <= 6) return firstDay + 1;
+  } catch {
+    return 0;
+  }
+  return 0;
+}
+
+function deriveGroupingFromParts(parts) {
+  let decimalSep = "";
+  let groupingSep = "";
+  const groupLens = [];
+  let sawGroup = false;
+  for (let i = 0; i < parts.length; i += 1) {
+    const p = parts[i];
+    if (p.type === "decimal") {
+      decimalSep = cleanLocaleSep(p.value);
+      break;
+    }
+    if (p.type === "group") {
+      sawGroup = true;
+      if (!groupingSep) groupingSep = cleanLocaleSep(p.value);
+      continue;
+    }
+    if (p.type === "integer") {
+      groupLens.push(p.value.length);
+    }
+  }
+  if (!sawGroup) {
+    return { decimalSep, groupingSep: "", kind: 1, count: 0, repeatLast: 0, sizes: [0, 0, 0, 0, 0, 0, 0, 0] };
+  }
+  if (groupLens.length < 2) {
+    return { decimalSep, groupingSep, kind: 0, count: 0, repeatLast: 0, sizes: [0, 0, 0, 0, 0, 0, 0, 0] };
+  }
+  const rtl = groupLens.reverse();
+  const msb = rtl[rtl.length - 1];
+  const full = rtl.slice(0, rtl.length - 1);
+  const last = full[full.length - 1];
+  while (full.length > 1 && full[full.length - 1] === last && full[full.length - 2] === last) {
+    full.pop();
+  }
+  if (full.length < 1 || full.length > 8 || full.some((n) => n < 1 || n > 9)) {
+    return { decimalSep, groupingSep, kind: 0, count: 0, repeatLast: 0, sizes: [0, 0, 0, 0, 0, 0, 0, 0] };
+  }
+  const sizes = [0, 0, 0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < full.length; i += 1) {
+    sizes[i] = full[i];
+  }
+  const repeatLast = msb <= last ? 1 : 0;
+  return { decimalSep, groupingSep, kind: 2, count: full.length, repeatLast, sizes };
+}
+
+function sampleNumberPrefs(intlObj, tag) {
+  const empty = { decimalSep: "", groupingSep: "", kind: 0, count: 0, repeatLast: 0, sizes: [0, 0, 0, 0, 0, 0, 0, 0] };
+  if (!intlObj || typeof intlObj.NumberFormat !== "function") return empty;
+  try {
+    const nf = new intlObj.NumberFormat(tag || undefined);
+    if (typeof nf.formatToParts !== "function") return empty;
+    return deriveGroupingFromParts(nf.formatToParts(123456789.12));
+  } catch {
+    return empty;
+  }
+}
+
+function isValidGroupingWire(kind, count, repeatLast, sizes) {
+  if (!Array.isArray(sizes) || sizes.length < 8) return false;
+  if (kind === 0 || kind === 1) {
+    if (count !== 0 || repeatLast) return false;
+    for (let i = 0; i < 8; i += 1) {
+      if ((sizes[i] || 0) !== 0) return false;
+    }
+    return true;
+  }
+  if (kind === 2) {
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > 8) return false;
+    for (let i = 0; i < count; i += 1) {
+      const sz = sizes[i];
+      if (typeof sz !== "number" || !Number.isInteger(sz) || sz < 1 || sz > 9) return false;
+    }
+    for (let i = count; i < 8; i += 1) {
+      if ((sizes[i] || 0) !== 0) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function encodeLocale(sample) {
+  const opts = sample ?? {};
+  const intlObj = opts.intl ?? (typeof Intl !== "undefined" ? Intl : null);
+  const rawRegional = opts.regionalFormat ?? (() => {
+    try {
+      return typeof intlObj?.DateTimeFormat === "function"
+        ? (new intlObj.DateTimeFormat().resolvedOptions?.().locale ?? "")
+        : "";
+    } catch {
+      return "";
+    }
+  })();
+  const regional = canonicalLocaleTag(rawRegional, intlObj);
+
+  const rawLangs = Array.isArray(opts.languages) && opts.languages.length > 0
+    ? opts.languages
+    : (typeof opts.language === "string" && opts.language ? [opts.language] : []);
+  const langs = [];
+  const seen = new Set();
+  for (let i = 0; i < rawLangs.length && langs.length < MAX_LOCALE_LANGUAGES; i += 1) {
+    const tag = canonicalLocaleTag(rawLangs[i], intlObj);
+    if (tag && !seen.has(tag)) {
+      seen.add(tag);
+      langs.push(tag);
+    }
+  }
+
+  const num = opts.numberPrefs ?? sampleNumberPrefs(intlObj, regional);
+  const decStr = cleanLocaleSep(num.decimalSep);
+  const grpStr = cleanLocaleSep(num.groupingSep);
+  const hourCycle = opts.hourCycle ?? sampleHourCycle(intlObj, regional);
+  const firstWeekday = opts.firstWeekday ?? sampleFirstWeekday(intlObj, regional);
+  const safeHourCycle = (hourCycle === 12 || hourCycle === 24) ? hourCycle : 0;
+  const safeWeekday = (typeof firstWeekday === "number" && firstWeekday >= 1 && firstWeekday <= 7) ? firstWeekday : 0;
+  const rawKind = num?.kind;
+  const rawCount = num?.count ?? 0;
+  const rawRepeat = Boolean(num?.repeatLast);
+  const rawSizes = num?.sizes;
+  const validNum = isValidGroupingWire(rawKind, rawCount, rawRepeat, rawSizes);
+  const kind = validNum ? rawKind : 0;
+  const count = kind === 2 ? rawCount : 0;
+  const repeatLast = kind === 2 && rawRepeat ? 1 : 0;
+  const sizes = kind === 2 ? rawSizes : [0, 0, 0, 0, 0, 0, 0, 0];
+
+  const regBytes = textEncoder.encode(regional);
+  const decBytes = textEncoder.encode(decStr);
+  const grpBytes = textEncoder.encode(grpStr);
+  let total = LOCALE_HEADER_SIZE + 2 + regBytes.byteLength + 2 + decBytes.byteLength + 2 + grpBytes.byteLength;
+  const fitLangBytes = [];
+  for (let i = 0; i < langs.length; i += 1) {
+    const lb = textEncoder.encode(langs[i]);
+    if (total + 2 + lb.byteLength > MAX_LOCALE_PAYLOAD_BYTES) break;
+    total += 2 + lb.byteLength;
+    fitLangBytes.push(lb);
+  }
+
+  const buf = new ArrayBuffer(total);
+  const dv = new DataView(buf);
+  const out = new Uint8Array(buf);
+  dv.setUint8(0, MSG_LOCALE);
+  dv.setUint8(1, safeHourCycle);
+  dv.setUint8(2, safeWeekday);
+  dv.setUint8(3, kind);
+  dv.setUint8(4, count);
+  dv.setUint8(5, repeatLast);
+  for (let i = 0; i < 8; i += 1) dv.setUint8(6 + i, sizes[i] || 0);
+  dv.setUint16(14, fitLangBytes.length, true);
+
+  let pos = LOCALE_HEADER_SIZE;
+  const writeStr = (bytes) => {
+    dv.setUint16(pos, bytes.byteLength, true);
+    pos += 2;
+    out.set(bytes, pos);
+    pos += bytes.byteLength;
+  };
+  writeStr(regBytes);
+  writeStr(decBytes);
+  writeStr(grpBytes);
+  for (let i = 0; i < fitLangBytes.length; i += 1) {
+    writeStr(fitLangBytes[i]);
+  }
+  return buf;
+}
+
+function sameByteArrays(a, b) {
+  if (!a || !b || a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function parseURIListText(raw) {
+  if (typeof raw !== "string" || raw.length === 0) return [];
+  const out = [];
+  let total = 0;
+  const lines = raw.split(/\r?\n/);
+  for (let i = 0; i < lines.length && out.length < 1024; i += 1) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith("#")) continue;
+    let hasCtrl = false;
+    for (let j = 0; j < line.length; j += 1) {
+      const c = line.charCodeAt(j);
+      if (c < 0x20 || c === 0x7f) {
+        hasCtrl = true;
+        break;
+      }
+    }
+    if (hasCtrl) continue;
+    const m = /^([A-Za-z][A-Za-z0-9+.-]+):/.exec(line);
+    if (!m || m[1].toLowerCase() === "file") continue;
+    const bytes = textEncoder.encode(line).byteLength;
+    if (total + bytes > MAX_CLIP_DATA_BYTES) break;
+    total += bytes;
+    out.push(line);
+  }
+  return out;
+}
+
+function validateCustomKeyJS(key) {
+  if (typeof key !== "string" || key.length === 0 || key.length > MAX_CUSTOM_KEY_BYTES) return false;
+  for (let i = 0; i < key.length; i += 1) {
+    const c = key.charCodeAt(i);
+    if (c < 0x21 || c > 0x7e) return false;
+  }
+  const lower = key.toLowerCase();
+  for (let i = 0; i < RESERVED_CLIPBOARD_PREFIXES.length; i += 1) {
+    if (lower.startsWith(RESERVED_CLIPBOARD_PREFIXES[i])) return false;
+  }
+  const base = lower.split(";", 1)[0];
+  return !RESERVED_CLIPBOARD_KEYS.has(base);
+}
+
+function pickPasteImageFile(cd) {
+  if (!cd) return null;
+  let best = null;
+  let bestRank = IMAGE_MIME_PRIORITY.length;
+  const consider = (type, file) => {
+    if (!file || typeof file.arrayBuffer !== "function") return;
+    const norm = typeof type === "string" ? type.toLowerCase().split(";", 1)[0].trim() : "";
+    const rank = IMAGE_MIME_PRIORITY.indexOf(norm);
+    if (rank >= 0 && rank < bestRank) {
+      bestRank = rank;
+      best = { type: norm, file };
+    }
+  };
+  if (cd.items && typeof cd.items.length === "number") {
+    for (let i = 0; i < cd.items.length; i += 1) {
+      const it = cd.items[i];
+      if (it && it.kind === "file") {
+        const f = typeof it.getAsFile === "function" ? it.getAsFile() : null;
+        consider(it.type || f?.type, f);
+      }
+    }
+  }
+  if (!best && cd.files && typeof cd.files.length === "number") {
+    for (let i = 0; i < cd.files.length; i += 1) {
+      const f = cd.files[i];
+      consider(f?.type, f);
+    }
+  }
+  return best;
+}
+
 function encodePageLifecycle(phase, docVisible) {
   const buf = new ArrayBuffer(3);
   const dv = new DataView(buf);
@@ -590,6 +984,8 @@ function createTextBridge(deps) {
     withInternalFocusTransfer,
     shouldAutoFocus,
     canRestoreCanvasFocus,
+    onSessionChange,
+    onPasteInvalidate,
   } = deps;
 
   const canvas0 = getCanvas();
@@ -740,6 +1136,7 @@ function createTextBridge(deps) {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       composing = true;
       clearPendingKey();
+      onPasteInvalidate?.();
     }, { signal });
 
     ec.addEventListener("textupdate", (ev) => {
@@ -760,6 +1157,7 @@ function createTextBridge(deps) {
     ec.addEventListener("compositionend", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       composing = false;
+      onPasteInvalidate?.();
       const finalText = String(ec.text ?? "");
       clearEditContextValue(ec);
       if (finalText.length > 0) {
@@ -823,6 +1221,7 @@ function createTextBridge(deps) {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       composing = true;
       clearPendingKey();
+      onPasteInvalidate?.();
     }, { signal });
 
     nextTa.addEventListener("compositionupdate", (ev) => {
@@ -834,6 +1233,7 @@ function createTextBridge(deps) {
     nextTa.addEventListener("compositionend", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       composing = false;
+      onPasteInvalidate?.();
       const committed = String(nextTa.value ?? "");
       nextTa.value = "";
       if (committed.length > 0) {
@@ -891,7 +1291,10 @@ function createTextBridge(deps) {
     if (snap.sessionGen < sessionGen) return;
     if (snap.sessionGen === sessionGen) {
       if (!snap.active) {
-        if (state !== BRIDGE_OFF) deactivate(true);
+        if (state !== BRIDGE_OFF) {
+          deactivate(true);
+          onSessionChange?.();
+        }
         return;
       }
       if (state === BRIDGE_ACTIVE) {
@@ -903,13 +1306,15 @@ function createTextBridge(deps) {
     if (!snap.active) {
       sessionGen = snap.sessionGen;
       deactivate(true);
+      onSessionChange?.();
       return;
     }
     if (backend === "editcontext") {
       activateEditContext(snap);
-      return;
+    } else {
+      activateTextarea(snap);
     }
-    activateTextarea(snap);
+    onSessionChange?.();
   }
 
   return {
@@ -965,13 +1370,14 @@ export function createHostController(env = {}) {
   let worker = null;
   let inputAbortCtrl = null;
   let resizeObserver = null;
-  let darkMql = null;
-  let motionMql = null;
+  let mediaQueries = [];
+  let lastSentPrefs = null;
+  let lastSentLocale = null;
   let activeDpr = 0;
   let activeDprMql = null;
   let errorNode = null;
 
-  // Main-thread input gating, unidirectional SyncPolicy(bit0), and FocusArbiter (SSOT rows 2, 3, 4).
+  // Main-thread input gating, unidirectional SyncPolicy(bit0), and FocusArbiter (SSOT rows 1, 2, 7, 8, 9).
   let canvasVisible = false;
   let osWindowFocused = false;
   let windowFocused = false;
@@ -985,9 +1391,23 @@ export function createHostController(env = {}) {
   const activeCapturedPointers = new Map();
   const fallbackActivePointers = new Set();
   const physicalCtrlKeys = new Set();
+  const suppressedPasteCodes = new Set();
   let safariGestureActive = false;
   let safariLastScale = 1;
   let safariGestureEndedAt = 0;
+
+  // Native paste and lossless serial clipboard queue state (SSOT rows 7, 8, 9).
+  let pasteTargetEpoch = 0;
+  let pasteSeq = 0;
+  let lastStrictPasteTarget = null;
+  const pasteQueue = [];
+  let pasteReading = false;
+  const clipOps = [];
+  let clipOpsBytes = 0;
+  let clipActiveCount = 0;
+  let clipActiveBytes = 0;
+  let clipRunning = false;
+  let foregroundEpoch = 0;
 
   let textBridge = null;
 
@@ -1033,6 +1453,100 @@ export function createHostController(env = {}) {
     worker.postMessage(buf, [buf]);
   }
 
+  function postWorkerStructured(msg, transfer = []) {
+    if (finalized || fatalShown || !worker || !msg) return;
+    if (transfer.length > 0) {
+      worker.postMessage(msg, transfer);
+      return;
+    }
+    worker.postMessage(msg);
+  }
+
+  function samplePrefsFlags() {
+    let flags = 0;
+    for (let i = 0; i < mediaQueries.length; i += 1) {
+      if (mediaQueries[i]?.matches) flags |= 1 << i;
+    }
+    return flags;
+  }
+
+  function sendPrefsIfChanged(force = false) {
+    if (finalized || fatalShown) return;
+    const buf = encodeSystemPrefs(samplePrefsFlags(), 1.0);
+    const u8 = new Uint8Array(buf);
+    if (!force && lastSentPrefs && sameByteArrays(lastSentPrefs, u8)) {
+      return;
+    }
+    lastSentPrefs = u8.slice();
+    sendControl(buf);
+  }
+
+  function sampleCurrentLocaleBuffer() {
+    const nav = (win && win.navigator) || (typeof navigator !== "undefined" ? navigator : null);
+    const intlObj = (win && win.Intl) || (typeof Intl !== "undefined" ? Intl : null);
+    return encodeLocale({
+      intl: intlObj,
+      languages: nav?.languages,
+      language: nav?.language,
+    });
+  }
+
+  function sendLocaleIfChanged(force = false) {
+    if (finalized || fatalShown) return;
+    const buf = sampleCurrentLocaleBuffer();
+    const u8 = new Uint8Array(buf);
+    if (!force && lastSentLocale && sameByteArrays(lastSentLocale, u8)) {
+      return;
+    }
+    lastSentLocale = u8.slice();
+    sendControl(buf);
+  }
+
+  function bumpPasteTargetEpoch() {
+    pasteTargetEpoch += 1;
+    pasteQueue.length = 0;
+  }
+
+  function bumpForegroundEpoch() {
+    foregroundEpoch += 1;
+  }
+
+  function isStrictAppPasteTarget(el) {
+    if (el == null) return false;
+    return el === canvas || Boolean(textBridge?.isOwnNode(el));
+  }
+
+  function isForegroundFocused() {
+    if (finalized || fatalShown || !canvasVisible || pageSuspended || !windowFocused) return false;
+    if (doc && doc.visibilityState !== "visible") return false;
+    if (doc && typeof doc.hasFocus === "function" && !doc.hasFocus()) return false;
+    return true;
+  }
+
+  function hasStrictAppPasteFocus() {
+    if (!canvasVisible || !isForegroundFocused()) return false;
+    if ((syncPolicyBits & SYNC_POLICY_KEY_CAPTURE) !== 0) return false;
+    return isStrictAppPasteTarget(doc ? doc.activeElement : null);
+  }
+
+  function hasStrictAppPasteSurface() {
+    if (!canvasVisible || !isForegroundFocused()) return false;
+    return isStrictAppPasteTarget(doc ? doc.activeElement : null);
+  }
+
+  function nextPasteSeq() {
+    pasteSeq += 1;
+    return pasteSeq;
+  }
+
+  function updateStrictPasteTarget(el) {
+    const next = isStrictAppPasteTarget(el) ? el : null;
+    if (next !== lastStrictPasteTarget) {
+      lastStrictPasteTarget = next;
+      bumpPasteTargetEpoch();
+    }
+  }
+
   function clearPendingKey() {
     pendingKeySeq = 0;
     pendingKeyCode = "";
@@ -1067,10 +1581,14 @@ export function createHostController(env = {}) {
   function syncFocusState(overrideTarget = undefined, forceEmit = false) {
     if (finalized || fatalShown) return;
     const activeEl = overrideTarget !== undefined ? overrideTarget : (doc ? doc.activeElement : null);
+    updateStrictPasteTarget(activeEl);
     const nextFocused = osWindowFocused && isAppOwnedFocusTarget(activeEl);
     const changed = nextFocused !== windowFocused;
     windowFocused = nextFocused;
     if (!nextFocused && changed) {
+      bumpForegroundEpoch();
+      bumpPasteTargetEpoch();
+      suppressedPasteCodes.clear();
       releaseAllPointersAndGestures();
       clearPendingKey();
       textBridge?.clearComposingSuppression();
@@ -1121,10 +1639,17 @@ export function createHostController(env = {}) {
     }
     appliedPolicyGen = gen;
     syncPolicyBits = Number(bits) & SYNC_POLICY_VALID_MASK;
+    bumpPasteTargetEpoch();
   }
 
   function detachInputs() {
     activeDprMql = null;
+    mediaQueries = [];
+    lastSentPrefs = null;
+    lastSentLocale = null;
+    suppressedPasteCodes.clear();
+    bumpPasteTargetEpoch();
+    lastStrictPasteTarget = null;
     releaseAllPointersAndGestures();
     clearPendingKey();
     textBridge?.dispose();
@@ -1150,6 +1675,11 @@ export function createHostController(env = {}) {
   function finalize(code, errorMsg) {
     if (finalized) return;
     finalized = true;
+    bumpForegroundEpoch();
+    clipOps.length = 0;
+    clipOpsBytes = 0;
+    clipActiveCount = 0;
+    clipActiveBytes = 0;
     detachInputs();
     if (worker) {
       const w = worker;
@@ -1531,14 +2061,27 @@ export function createHostController(env = {}) {
     );
     const bridgeComposing = bridgeActive && Boolean(textBridge?.isComposing());
     const composingNow = isComposingKey(ev) || bridgeComposing;
+    const code = typeof ev?.code === "string" ? ev.code : "";
+    const strictPasteFocus = hasStrictAppPasteFocus();
+    const nativePastePass = !composingNow && strictPasteFocus && isNativePasteKey(ev, isMac);
+    if (!nativePastePass && code !== "") {
+      suppressedPasteCodes.delete(code);
+    }
     if (bridgeActive && composingNow) {
-      textBridge.recordSuppressedCode(ev?.code);
+      textBridge.recordSuppressedCode(code);
       return;
     }
-    textBridge?.consumeSuppressedCode(ev?.code);
-    const prevent = shouldPreventKeyDefault(ev, syncPolicyBits, isMac, bridgeActive, bridgeComposing);
+    textBridge?.consumeSuppressedCode(code);
+    const prevent = shouldPreventKeyDefault(ev, syncPolicyBits, isMac, bridgeActive, bridgeComposing, strictPasteFocus);
     if (prevent && typeof ev.preventDefault === "function") {
       ev.preventDefault();
+    }
+    if (nativePastePass) {
+      clearPendingKey();
+      if (code !== "") {
+        suppressedPasteCodes.add(code);
+      }
+      return;
     }
     const bridgeOwned = isBridgeOwnedKeyDown(ev, syncPolicyBits, isMac, bridgeActive, bridgeComposing);
     const bridgeMeta = bridgeOwned
@@ -1548,7 +2091,7 @@ export function createHostController(env = {}) {
     if (!buf) return;
     if (bridgeMeta) {
       pendingKeySeq = bridgeMeta.keySeq;
-      pendingKeyCode = typeof ev?.code === "string" ? ev.code : "";
+      pendingKeyCode = code;
     } else if (!ISOLATED_MODIFIER_KEYS.has(typeof ev?.key === "string" ? ev.key : "")) {
       clearPendingKey();
     }
@@ -1562,10 +2105,456 @@ export function createHostController(env = {}) {
     if (pendingKeySeq !== 0 && code === pendingKeyCode) {
       clearPendingKey();
     }
+    if (code !== "" && suppressedPasteCodes.delete(code)) {
+      return;
+    }
     if (textBridge?.consumeSuppressedCode(code)) {
       return;
     }
     sendControl(encodeKey(ev, false, isMac, null));
+  }
+
+  function toOwnUint8(rawBuf) {
+    if (rawBuf instanceof ArrayBuffer) {
+      return new Uint8Array(rawBuf);
+    }
+    if (ArrayBuffer.isView(rawBuf)) {
+      const view = new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength);
+      return view.byteOffset === 0 && view.byteLength === view.buffer.byteLength ? view : view.slice();
+    }
+    return null;
+  }
+
+  function isPasteItemValid(item) {
+    return (
+      !finalized &&
+      !fatalShown &&
+      item.targetEpoch === pasteTargetEpoch &&
+      item.policyGen === appliedPolicyGen &&
+      hasStrictAppPasteFocus() &&
+      !textBridge?.isComposing()
+    );
+  }
+
+  async function readBoundedPasteImage(item) {
+    try {
+      if (typeof item.file.size === "number" && item.file.size > MAX_CLIP_IMAGE_BYTES) {
+        return null;
+      }
+      const rawBuf = await item.file.arrayBuffer();
+      if (!rawBuf || rawBuf.byteLength === 0 || rawBuf.byteLength > MAX_CLIP_IMAGE_BYTES) {
+        return null;
+      }
+      const u8 = toOwnUint8(rawBuf);
+      if (!u8) return null;
+      return { imageType: item.imageType, imageBytes: u8, transfer: [u8.buffer] };
+    } catch {
+      // Ignore file read errors without wedging pasteQueue.
+      return null;
+    }
+  }
+
+  async function pumpPasteQueue() {
+    if (pasteReading || pasteQueue.length === 0) return;
+    pasteReading = true;
+    try {
+      while (pasteQueue.length > 0 && !finalized && !fatalShown) {
+        const item = pasteQueue.shift();
+        if (!isPasteItemValid(item)) continue;
+        const img = await readBoundedPasteImage(item);
+        if (!isPasteItemValid(item)) continue;
+        if (!img && item.text === "" && item.html === "" && item.urls.length === 0) {
+          continue;
+        }
+        postWorkerStructured({
+          type: "paste",
+          seq: nextPasteSeq(),
+          sessionGen: item.sessionGen,
+          policyGen: item.policyGen,
+          async: true,
+          text: item.text,
+          html: item.html,
+          urls: item.urls,
+          imageType: img ? img.imageType : "",
+          imageBytes: img ? img.imageBytes : null,
+        }, img ? img.transfer : []);
+      }
+    } finally {
+      pasteReading = false;
+      if (pasteQueue.length > 0 && !finalized && !fatalShown) {
+        pumpPasteQueue();
+      }
+    }
+  }
+
+  function handlePaste(ev) {
+    if (!hasStrictAppPasteSurface()) return;
+    if (isEditableElement(ev?.target) && !textBridge?.isOwnNode(ev.target)) return;
+    // Always preventDefault synchronously first so empty/blocked pastes cannot
+    // mutate the hidden textarea slot.
+    if (typeof ev?.preventDefault === "function") {
+      ev.preventDefault();
+    }
+    if ((syncPolicyBits & SYNC_POLICY_KEY_CAPTURE) !== 0 || isComposingKey(ev) || textBridge?.isComposing()) {
+      return;
+    }
+    const cd = ev?.clipboardData;
+    if (!cd) return;
+    let text = "";
+    let html = "";
+    let urls = [];
+    if (typeof cd.getData === "function") {
+      const rawText = cd.getData("text/plain");
+      if (typeof rawText === "string" && textEncoder.encode(rawText).byteLength <= MAX_CLIP_DATA_BYTES) {
+        text = rawText;
+      }
+      const rawHTML = cd.getData("text/html");
+      if (typeof rawHTML === "string" && textEncoder.encode(rawHTML).byteLength <= MAX_CLIP_DATA_BYTES) {
+        html = rawHTML;
+      }
+      urls = parseURIListText(cd.getData("text/uri-list"));
+    }
+    const sessionGen = textBridge?.isActive() ? textBridge.getSessionGen() : 0;
+    const policyGen = appliedPolicyGen;
+    const picked = pickPasteImageFile(cd);
+    if (!picked) {
+      if (text === "" && html === "" && urls.length === 0) return;
+      // Non-image paste bypasses pasteQueue and posts synchronously (0ms).
+      postWorkerStructured({
+        type: "paste",
+        seq: nextPasteSeq(),
+        sessionGen,
+        policyGen,
+        async: false,
+        text,
+        html,
+        urls,
+        imageType: "",
+        imageBytes: null,
+      });
+      return;
+    }
+    if (pasteQueue.length + (pasteReading ? 1 : 0) >= MAX_PASTE_QUEUE) {
+      return;
+    }
+    pasteQueue.push({
+      targetEpoch: pasteTargetEpoch,
+      sessionGen,
+      policyGen,
+      text,
+      html,
+      urls,
+      imageType: picked.type,
+      file: picked.file,
+    });
+    pumpPasteQueue();
+  }
+
+  function replyWriteResult(writeGen, ok, writtenMask, errCode) {
+    if (finalized) return;
+    postWorkerStructured({
+      type: "clipboardWriteResult",
+      writeGen,
+      ok: Boolean(ok),
+      writtenMask: Number(writtenMask) & 0xff,
+      errCode: Number(errCode) & 0xff,
+    });
+  }
+
+  function replyReadResult(reqID, errCode, extra = {}, transfer = []) {
+    if (finalized) return;
+    postWorkerStructured({
+      type: "clipboardReadResult",
+      reqID,
+      errCode: Number(errCode) & 0xff,
+      text: extra.text ?? "",
+      html: extra.html ?? "",
+      imageType: extra.imageType ?? "",
+      imageBytes: extra.imageBytes ?? null,
+      customEntries: extra.customEntries ?? [],
+    }, transfer);
+  }
+
+  function estimateWriteOpBytes(msg) {
+    let total = 64;
+    total += typeof msg.text === "string" ? textEncoder.encode(msg.text).byteLength : 0;
+    total += typeof msg.html === "string" ? textEncoder.encode(msg.html).byteLength : 0;
+    if (msg.pngBytes && typeof msg.pngBytes.byteLength === "number") total += msg.pngBytes.byteLength;
+    if (Array.isArray(msg.customEntries)) {
+      for (let i = 0; i < msg.customEntries.length; i += 1) {
+        const b = msg.customEntries[i]?.bytes;
+        if (b && typeof b.byteLength === "number") total += b.byteLength;
+      }
+    }
+    return total;
+  }
+
+  function enqueueClipOp(op) {
+    if (finalized) return;
+    if (op.kind === "write" || op.kind === "clear") {
+      if (!isForegroundFocused()) {
+        replyWriteResult(op.id, false, 0, CLIP_ERR_UNAVAILABLE);
+        return;
+      }
+    }
+    if (clipOps.length + clipActiveCount >= CLIP_OPS_MAX || clipOpsBytes + clipActiveBytes + op.estBytes > CLIP_OPS_MAX_BYTES) {
+      if (op.kind === "read") {
+        replyReadResult(op.id, CLIP_ERR_DATA_TOO_LARGE);
+      } else {
+        replyWriteResult(op.id, false, 0, CLIP_ERR_DATA_TOO_LARGE);
+      }
+      return;
+    }
+    clipOps.push(op);
+    clipOpsBytes += op.estBytes;
+    pumpClipOps();
+  }
+
+  async function execClipWrite(op, replyOnce) {
+    const clipboard = win?.navigator?.clipboard ?? (typeof navigator !== "undefined" ? navigator.clipboard : null);
+    if (!clipboard || op.fgEpoch !== foregroundEpoch || !isForegroundFocused()) {
+      replyOnce(false, 0, CLIP_ERR_UNAVAILABLE);
+      return;
+    }
+    const msg = op.payload;
+    const hasText = Boolean(msg.hasText);
+    const text = typeof msg.text === "string" ? msg.text : "";
+    const html = typeof msg.html === "string" ? msg.html : "";
+    const pngBytes = msg.pngBytes && typeof msg.pngBytes.byteLength === "number" && msg.pngBytes.byteLength > 0 ? msg.pngBytes : null;
+    const customEntries = Array.isArray(msg.customEntries) ? msg.customEntries : [];
+
+    if (hasText && !html && !pngBytes && customEntries.length === 0) {
+      if (typeof clipboard.writeText !== "function") {
+        replyOnce(false, 0, CLIP_ERR_UNAVAILABLE);
+        return;
+      }
+      await clipboard.writeText(text);
+      replyOnce(true, CLIP_FMT_TEXT, CLIP_ERR_NONE);
+      return;
+    }
+
+    const ItemCtor = win?.ClipboardItem ?? (typeof ClipboardItem !== "undefined" ? ClipboardItem : null);
+    const BlobCtor = win?.Blob ?? (typeof Blob !== "undefined" ? Blob : null);
+    if (typeof clipboard.write !== "function" || !ItemCtor || !BlobCtor) {
+      replyOnce(false, 0, CLIP_ERR_UNAVAILABLE);
+      return;
+    }
+
+    const itemMap = {};
+    let writtenMask = 0;
+    if (hasText) {
+      itemMap["text/plain"] = new BlobCtor([text], { type: "text/plain" });
+      writtenMask |= CLIP_FMT_TEXT;
+    }
+    if (html) {
+      itemMap["text/html"] = new BlobCtor([html], { type: "text/html" });
+      writtenMask |= CLIP_FMT_HTML;
+    }
+    if (pngBytes) {
+      itemMap["image/png"] = new BlobCtor([pngBytes], { type: "image/png" });
+      writtenMask |= CLIP_FMT_IMAGE;
+    }
+    for (let i = 0; i < customEntries.length; i += 1) {
+      const entry = customEntries[i];
+      if (!entry || !validateCustomKeyJS(entry.mime) || !entry.bytes || entry.bytes.byteLength === 0) continue;
+      const webMime = `web ${entry.mime}`;
+      if (typeof ItemCtor.supports === "function") {
+        if (ItemCtor.supports(webMime)) {
+          itemMap[webMime] = new BlobCtor([entry.bytes], { type: entry.mime });
+          writtenMask |= CLIP_FMT_CUSTOM;
+        }
+      } else {
+        itemMap[webMime] = new BlobCtor([entry.bytes], { type: entry.mime });
+        writtenMask |= CLIP_FMT_CUSTOM;
+      }
+    }
+    if (writtenMask === 0) {
+      replyOnce(false, 0, CLIP_ERR_UNSUPPORTED);
+      return;
+    }
+    if (op.fgEpoch !== foregroundEpoch || !isForegroundFocused()) {
+      replyOnce(false, 0, CLIP_ERR_UNAVAILABLE);
+      return;
+    }
+    await clipboard.write([new ItemCtor(itemMap)]);
+    replyOnce(true, writtenMask, CLIP_ERR_NONE);
+  }
+
+  async function execClipClear(op, replyOnce) {
+    const clipboard = win?.navigator?.clipboard ?? (typeof navigator !== "undefined" ? navigator.clipboard : null);
+    if (!clipboard || typeof clipboard.writeText !== "function" || op.fgEpoch !== foregroundEpoch || !isForegroundFocused()) {
+      replyOnce(false, 0, CLIP_ERR_UNAVAILABLE);
+      return;
+    }
+    await clipboard.writeText("");
+    replyOnce(true, 0, CLIP_ERR_NONE);
+  }
+
+  async function readTextBlobBounded(blob) {
+    if (typeof blob.size === "number" && blob.size > MAX_CLIP_DATA_BYTES) {
+      return { errCode: CLIP_ERR_DATA_TOO_LARGE };
+    }
+    const text = await blob.text();
+    if (typeof text !== "string" || textEncoder.encode(text).byteLength > MAX_CLIP_DATA_BYTES) {
+      return { errCode: CLIP_ERR_DATA_TOO_LARGE };
+    }
+    return { errCode: CLIP_ERR_NONE, text };
+  }
+
+  async function execClipRead(op, replyOnce) {
+    const clipboard = win?.navigator?.clipboard ?? (typeof navigator !== "undefined" ? navigator.clipboard : null);
+    if (!clipboard || typeof clipboard.read !== "function") {
+      replyOnce(CLIP_ERR_UNAVAILABLE);
+      return;
+    }
+    let items;
+    try {
+      items = await clipboard.read();
+    } catch (err) {
+      if (err && (err.name === "DataError" || err.name === "NotFoundError")) {
+        replyOnce(CLIP_ERR_NONE);
+        return;
+      }
+      // Never fall back to readText() after NotAllowedError to avoid double prompts.
+      replyOnce(CLIP_ERR_UNAVAILABLE);
+      return;
+    }
+    if (finalized) return;
+
+    const wantMask = op.wantMask;
+    let text = "";
+    let html = "";
+    let imageType = "";
+    let imageBytes = null;
+    let bestImgRank = IMAGE_MIME_PRIORITY.length;
+    const customEntries = [];
+    let customTotal = 0;
+    const transfer = [];
+
+    for (let i = 0; i < (items?.length ?? 0); i += 1) {
+      const item = items[i];
+      const types = Array.isArray(item?.types) ? item.types : [];
+      if ((wantMask & CLIP_FMT_TEXT) !== 0 && text === "" && types.includes("text/plain")) {
+        const blob = await item.getType("text/plain");
+        const res = await readTextBlobBounded(blob);
+        if (res.errCode !== CLIP_ERR_NONE) {
+          replyOnce(res.errCode);
+          return;
+        }
+        text = res.text;
+      }
+      if ((wantMask & CLIP_FMT_HTML) !== 0 && html === "" && types.includes("text/html")) {
+        const blob = await item.getType("text/html");
+        const res = await readTextBlobBounded(blob);
+        if (res.errCode !== CLIP_ERR_NONE) {
+          replyOnce(res.errCode);
+          return;
+        }
+        html = res.text;
+      }
+      if ((wantMask & CLIP_FMT_IMAGE) !== 0) {
+        for (let r = 0; r < bestImgRank; r += 1) {
+          const mime = IMAGE_MIME_PRIORITY[r];
+          if (!types.includes(mime)) continue;
+          const blob = await item.getType(mime);
+          if (typeof blob.size === "number" && blob.size > MAX_CLIP_IMAGE_BYTES) {
+            replyOnce(CLIP_ERR_DATA_TOO_LARGE);
+            return;
+          }
+          const buf = await blob.arrayBuffer();
+          if (!buf || buf.byteLength > MAX_CLIP_IMAGE_BYTES) {
+            replyOnce(CLIP_ERR_DATA_TOO_LARGE);
+            return;
+          }
+          const u8 = buf.byteLength > 0 ? toOwnUint8(buf) : null;
+          if (u8) {
+            bestImgRank = r;
+            imageType = mime;
+            imageBytes = u8;
+          }
+          break;
+        }
+      }
+      if ((wantMask & CLIP_FMT_CUSTOM) !== 0) {
+        for (let j = 0; j < types.length && customEntries.length < MAX_CUSTOM_FORMATS; j += 1) {
+          const t = types[j];
+          if (typeof t !== "string" || !t.startsWith("web ")) continue;
+          const mime = t.slice(4);
+          if (!validateCustomKeyJS(mime)) continue;
+          const blob = await item.getType(t);
+          if (typeof blob.size === "number" && blob.size > MAX_CLIP_DATA_BYTES) {
+            replyOnce(CLIP_ERR_DATA_TOO_LARGE);
+            return;
+          }
+          const buf = await blob.arrayBuffer();
+          if (!buf || buf.byteLength > MAX_CLIP_DATA_BYTES || customTotal + buf.byteLength > MAX_CLIP_DATA_BYTES) {
+            replyOnce(CLIP_ERR_DATA_TOO_LARGE);
+            return;
+          }
+          const u8 = toOwnUint8(buf);
+          if (!u8) continue;
+          customTotal += u8.byteLength;
+          customEntries.push({ mime, bytes: u8 });
+          transfer.push(u8.buffer);
+        }
+      }
+    }
+    if (imageBytes) transfer.push(imageBytes.buffer);
+    replyOnce(CLIP_ERR_NONE, { text, html, imageType, imageBytes, customEntries }, transfer);
+  }
+
+  async function runOneClipOp(op) {
+    let replied = false;
+    const replyWriteOnce = (ok, writtenMask, errCode) => {
+      if (replied) return;
+      replied = true;
+      replyWriteResult(op.id, ok, writtenMask, errCode);
+    };
+    const replyReadOnce = (errCode, extra = {}, transfer = []) => {
+      if (replied) return;
+      replied = true;
+      replyReadResult(op.id, errCode, extra, transfer);
+    };
+    try {
+      if (op.kind === "write") {
+        await execClipWrite(op, replyWriteOnce);
+      } else if (op.kind === "clear") {
+        await execClipClear(op, replyWriteOnce);
+      } else if (op.kind === "read") {
+        await execClipRead(op, replyReadOnce);
+      }
+    } catch {
+      if (op.kind === "read") {
+        replyReadOnce(CLIP_ERR_UNAVAILABLE);
+      } else {
+        replyWriteOnce(false, 0, CLIP_ERR_UNAVAILABLE);
+      }
+    }
+  }
+
+  async function pumpClipOps() {
+    if (clipRunning) return;
+    clipRunning = true;
+    try {
+      while (clipOps.length > 0 && !finalized) {
+        const op = clipOps.shift();
+        clipOpsBytes -= op.estBytes;
+        if (clipOpsBytes < 0) clipOpsBytes = 0;
+        clipActiveCount = 1;
+        clipActiveBytes = op.estBytes;
+        try {
+          await runOneClipOp(op);
+        } finally {
+          clipActiveCount = 0;
+          clipActiveBytes = 0;
+        }
+      }
+    } finally {
+      clipRunning = false;
+      if (clipOps.length > 0 && !finalized) {
+        pumpClipOps();
+      }
+    }
   }
 
   function handleCanvasMouseDown(ev) {
@@ -1633,10 +2622,17 @@ export function createHostController(env = {}) {
     win.addEventListener("focus", () => {
       osWindowFocused = true;
       syncFocusState();
+      sendLocaleIfChanged();
     }, { signal });
     win.addEventListener("blur", () => {
       osWindowFocused = false;
+      bumpForegroundEpoch();
+      bumpPasteTargetEpoch();
+      suppressedPasteCodes.clear();
       syncFocusState();
+    }, { signal });
+    win.addEventListener("languagechange", () => {
+      sendLocaleIfChanged();
     }, { signal });
     win.addEventListener(
       "pagehide",
@@ -1645,6 +2641,9 @@ export function createHostController(env = {}) {
         if (persisted) pageSuspended = true;
         osWindowFocused = false;
         windowFocused = false;
+        bumpForegroundEpoch();
+        bumpPasteTargetEpoch();
+        suppressedPasteCodes.clear();
         releaseAllPointersAndGestures();
         clearPendingKey();
         textBridge?.deactivate(false);
@@ -1731,14 +2730,20 @@ export function createHostController(env = {}) {
         () => {
           const visible = doc.visibilityState === "visible";
           if (!visible) {
+            bumpForegroundEpoch();
+            bumpPasteTargetEpoch();
+            suppressedPasteCodes.clear();
             releaseAllPointersAndGestures();
             clearPendingKey();
             textBridge?.clearComposingSuppression();
+          } else {
+            sendLocaleIfChanged();
           }
           sendControl(encodeVisibility(visible));
         },
         { signal },
       );
+      doc.addEventListener("paste", handlePaste, { signal });
       doc.addEventListener(
         "selectstart",
         (ev) => {
@@ -1750,16 +2755,12 @@ export function createHostController(env = {}) {
       );
     }
 
-    const sendAppearance = () => {
-      sendControl(
-        encodeAppearance(Boolean(darkMql?.matches), Boolean(motionMql?.matches)),
-      );
-    };
-    if (darkMql && typeof darkMql.addEventListener === "function") {
-      darkMql.addEventListener("change", sendAppearance, { signal });
-    }
-    if (motionMql && typeof motionMql.addEventListener === "function") {
-      motionMql.addEventListener("change", sendAppearance, { signal });
+    const onPrefsChange = () => sendPrefsIfChanged();
+    for (let i = 0; i < mediaQueries.length; i += 1) {
+      const mql = mediaQueries[i];
+      if (mql && typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", onPrefsChange, { signal });
+      }
     }
   }
 
@@ -1767,6 +2768,9 @@ export function createHostController(env = {}) {
     if (fatalShown || !canvas) return;
     canvasVisible = visible;
     if (!visible) {
+      bumpForegroundEpoch();
+      bumpPasteTargetEpoch();
+      suppressedPasteCodes.clear();
       releaseAllPointersAndGestures();
       clearPendingKey();
       textBridge?.deactivate(false);
@@ -1809,6 +2813,38 @@ export function createHostController(env = {}) {
         break;
       case "setTextInput":
         if (!fatalShown && !(pageSuspended && msg.active)) textBridge?.applySnapshot(msg);
+        break;
+      case "writeClipboard":
+        if (!fatalShown) {
+          enqueueClipOp({
+            kind: "write",
+            id: msg.writeGen,
+            payload: msg,
+            estBytes: estimateWriteOpBytes(msg),
+            fgEpoch: foregroundEpoch,
+          });
+        }
+        break;
+      case "clearClipboard":
+        if (!fatalShown) {
+          enqueueClipOp({
+            kind: "clear",
+            id: msg.writeGen,
+            estBytes: 64,
+            fgEpoch: foregroundEpoch,
+          });
+        }
+        break;
+      case "readClipboard":
+        if (!fatalShown) {
+          enqueueClipOp({
+            kind: "read",
+            id: msg.reqID,
+            wantMask: Number(msg.wantMask) & 0xff,
+            estBytes: 64,
+            fgEpoch: foregroundEpoch,
+          });
+        }
         break;
       case "showFatal":
         mountFatal(msg.title, msg.message);
@@ -1866,14 +2902,24 @@ export function createHostController(env = {}) {
       withInternalFocusTransfer,
       shouldAutoFocus: () => !finalized && !fatalShown && canvasVisible && osWindowFocused && isAppOwnedFocusTarget(doc ? doc.activeElement : null),
       canRestoreCanvasFocus: () => !finalized && !fatalShown && canvasVisible && osWindowFocused,
+      onSessionChange: () => {
+        lastStrictPasteTarget = isStrictAppPasteTarget(doc ? doc.activeElement : null) ? doc.activeElement : null;
+        bumpPasteTargetEpoch();
+      },
+      onPasteInvalidate: () => bumpPasteTargetEpoch(),
     });
-    darkMql = queryMedia("(prefers-color-scheme: dark)");
-    motionMql = queryMedia("(prefers-reduced-motion: reduce)");
+    mediaQueries = MEDIA_PREFS_QUERIES.map((q) => queryMedia(q));
+    const prefsBuf = encodeSystemPrefs(samplePrefsFlags(), 1.0);
+    lastSentPrefs = new Uint8Array(prefsBuf).slice();
+    const localeBuf = sampleCurrentLocaleBuffer();
+    lastSentLocale = new Uint8Array(localeBuf).slice();
 
     const initGeom = sampleInitGeometry();
     lastGeom = initGeom;
     osWindowFocused = Boolean(doc && typeof doc.hasFocus === "function" && doc.hasFocus());
-    const focused = osWindowFocused && isAppOwnedFocusTarget(doc ? doc.activeElement : null);
+    const activeEl = doc ? doc.activeElement : null;
+    lastStrictPasteTarget = isStrictAppPasteTarget(activeEl) ? activeEl : null;
+    const focused = osWindowFocused && isAppOwnedFocusTarget(activeEl);
     windowFocused = focused;
     const initState = {
       width: initGeom.width,
@@ -1883,8 +2929,10 @@ export function createHostController(env = {}) {
       physHeight: initGeom.physHeight,
       focused,
       docVisible: Boolean(doc && doc.visibilityState === "visible"),
-      dark: Boolean(darkMql?.matches),
-      reducedMotion: Boolean(motionMql?.matches),
+      dark: Boolean(mediaQueries[0]?.matches),
+      reducedMotion: Boolean(mediaQueries[1]?.matches),
+      prefsPacket: new Uint8Array(prefsBuf),
+      localePacket: new Uint8Array(localeBuf),
     };
 
     const offscreen = canvas.transferControlToOffscreen();
@@ -1922,6 +2970,14 @@ export function createHostController(env = {}) {
         textBridgeComposing: Boolean(textBridge?.isComposing()),
         hasTextarea: Boolean(textBridge?.hasTextarea()),
         pendingKeySeq,
+        suppressedPasteCodesSize: suppressedPasteCodes.size,
+        pasteTargetEpoch,
+        pasteQueueLen: pasteQueue.length,
+        foregroundEpoch,
+        clipOpsLen: clipOps.length,
+        clipOpsBytes,
+        clipActiveCount,
+        clipActiveBytes,
       };
     },
   };

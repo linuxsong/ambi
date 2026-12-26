@@ -1124,7 +1124,7 @@ func TestOverlayInteractActionEpochReentrancyAndWake(t *testing.T) {
 				},
 			}),
 		})
-		hc.win.onNeedsFrame = func() { wakeCount++ }
+		hc.win.setOnNeedsFrame(func() { wakeCount++ })
 		// Simulate hide() arriving while discrete flush is running.
 		hc.win.input.flush.phase = flushRunning
 		hc.win.hide()
@@ -1396,7 +1396,7 @@ func TestOverlayInteractActionEpochReentrancyAndWake(t *testing.T) {
 				)
 			}),
 		})
-		hc.win.onNeedsFrame = func() { wakes++ }
+		hc.win.setOnNeedsFrame(func() { wakes++ })
 
 		// Hold an already-visible button (Middle pressed inside panel) so sess.downButtons != 0 and
 		// visibleButtons != 0 when Primary clicks outside; proves invokeOverlayDismiss clearing

@@ -29,7 +29,16 @@ func TestCLIBuildAndServeEndToEnd(t *testing.T) {
 		t.Fatalf("ambi-web build failed (code=%d): %s", code, stderr.String())
 	}
 
-	for _, name := range []string{"index.html", "host.mjs", "worker.mjs", "gpu_executor.mjs", "wasm_exec.js", "app.wasm"} {
+	for _, name := range []string{
+		"index.html",
+		"host.mjs",
+		"worker.mjs",
+		"gpu_executor.mjs",
+		"webgl2_executor.mjs",
+		"webgl2_shaders_gen.mjs",
+		"wasm_exec.js",
+		"app.wasm",
+	} {
 		if _, err := os.Stat(filepath.Join(outDir, name)); err != nil {
 			t.Fatalf("expected bundle file %s: %v", name, err)
 		}

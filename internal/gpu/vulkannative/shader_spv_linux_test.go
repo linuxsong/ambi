@@ -235,7 +235,7 @@ func runSevenPipelinesCheck(loader *vkLoader, enableValidation, preferLavapipe b
 	var collector *debugCollector
 	var collectorToken uintptr
 	if enableValidation {
-		if err := ensureValidationLayer(api, s); err != nil {
+		if err := ensureValidationSupport(api, s); err != nil {
 			return 0, nil, err
 		}
 		collector = &debugCollector{}
@@ -267,6 +267,9 @@ func runSevenPipelinesCheck(loader *vkLoader, enableValidation, preferLavapipe b
 	}
 	if err != nil {
 		return 0, nil, err
+	}
+	if collector != nil {
+		collector.setSyncValEnabled(true)
 	}
 
 	selected, err := selectPipelineTestDevice(instAPI, instance, preferLavapipe, s)

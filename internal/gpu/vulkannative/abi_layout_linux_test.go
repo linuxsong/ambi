@@ -285,9 +285,20 @@ func TestVulkanABILayoutAgainstHeader(t *testing.T) {
 
 func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, map[string]int64) {
 	layouts := map[string]goStructLayout{
+		"VkOffset2D":                                     {unsafe.Sizeof(vkOffset2D{}), unsafe.Alignof(vkOffset2D{})},
+		"VkExtent2D":                                     {unsafe.Sizeof(vkExtent2D{}), unsafe.Alignof(vkExtent2D{})},
+		"VkRect2D":                                       {unsafe.Sizeof(vkRect2D{}), unsafe.Alignof(vkRect2D{})},
+		"VkOffset3D":                                     {unsafe.Sizeof(vkOffset3D{}), unsafe.Alignof(vkOffset3D{})},
 		"VkExtent3D":                                     {unsafe.Sizeof(vkExtent3D{}), unsafe.Alignof(vkExtent3D{})},
+		"VkComponentMapping":                             {unsafe.Sizeof(vkComponentMapping{}), unsafe.Alignof(vkComponentMapping{})},
+		"VkImageSubresourceRange":                        {unsafe.Sizeof(vkImageSubresourceRange{}), unsafe.Alignof(vkImageSubresourceRange{})},
+		"VkImageSubresourceLayers":                       {unsafe.Sizeof(vkImageSubresourceLayers{}), unsafe.Alignof(vkImageSubresourceLayers{})},
+		"VkClearValue":                                   {unsafe.Sizeof(vkClearValue{}), unsafe.Alignof(vkClearValue{})},
 		"VkApplicationInfo":                              {unsafe.Sizeof(vkApplicationInfo{}), unsafe.Alignof(vkApplicationInfo{})},
 		"VkInstanceCreateInfo":                           {unsafe.Sizeof(vkInstanceCreateInfo{}), unsafe.Alignof(vkInstanceCreateInfo{})},
+		"VkValidationFeaturesEXT":                        {unsafe.Sizeof(vkValidationFeaturesEXT{}), unsafe.Alignof(vkValidationFeaturesEXT{})},
+		"VkLayerSettingEXT":                              {unsafe.Sizeof(vkLayerSettingEXT{}), unsafe.Alignof(vkLayerSettingEXT{})},
+		"VkLayerSettingsCreateInfoEXT":                   {unsafe.Sizeof(vkLayerSettingsCreateInfoEXT{}), unsafe.Alignof(vkLayerSettingsCreateInfoEXT{})},
 		"VkLayerProperties":                              {unsafe.Sizeof(vkLayerProperties{}), unsafe.Alignof(vkLayerProperties{})},
 		"VkExtensionProperties":                          {unsafe.Sizeof(vkExtensionProperties{}), unsafe.Alignof(vkExtensionProperties{})},
 		"VkDebugUtilsMessengerCreateInfoEXT":             {unsafe.Sizeof(vkDebugUtilsMessengerCreateInfoEXT{}), unsafe.Alignof(vkDebugUtilsMessengerCreateInfoEXT{})},
@@ -318,6 +329,16 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VkMappedMemoryRange":                            {unsafe.Sizeof(vkMappedMemoryRange{}), unsafe.Alignof(vkMappedMemoryRange{})},
 		"VkBufferCreateInfo":                             {unsafe.Sizeof(vkBufferCreateInfo{}), unsafe.Alignof(vkBufferCreateInfo{})},
 		"VkImageCreateInfo":                              {unsafe.Sizeof(vkImageCreateInfo{}), unsafe.Alignof(vkImageCreateInfo{})},
+		"VkImageViewCreateInfo":                          {unsafe.Sizeof(vkImageViewCreateInfo{}), unsafe.Alignof(vkImageViewCreateInfo{})},
+		"VkSamplerCreateInfo":                            {unsafe.Sizeof(vkSamplerCreateInfo{}), unsafe.Alignof(vkSamplerCreateInfo{})},
+		"VkDescriptorPoolSize":                           {unsafe.Sizeof(vkDescriptorPoolSize{}), unsafe.Alignof(vkDescriptorPoolSize{})},
+		"VkDescriptorPoolCreateInfo":                     {unsafe.Sizeof(vkDescriptorPoolCreateInfo{}), unsafe.Alignof(vkDescriptorPoolCreateInfo{})},
+		"VkDescriptorSetAllocateInfo":                    {unsafe.Sizeof(vkDescriptorSetAllocateInfo{}), unsafe.Alignof(vkDescriptorSetAllocateInfo{})},
+		"VkDescriptorImageInfo":                          {unsafe.Sizeof(vkDescriptorImageInfo{}), unsafe.Alignof(vkDescriptorImageInfo{})},
+		"VkDescriptorBufferInfo":                         {unsafe.Sizeof(vkDescriptorBufferInfo{}), unsafe.Alignof(vkDescriptorBufferInfo{})},
+		"VkWriteDescriptorSet":                           {unsafe.Sizeof(vkWriteDescriptorSet{}), unsafe.Alignof(vkWriteDescriptorSet{})},
+		"VkFramebufferCreateInfo":                        {unsafe.Sizeof(vkFramebufferCreateInfo{}), unsafe.Alignof(vkFramebufferCreateInfo{})},
+		"VkRenderPassBeginInfo":                          {unsafe.Sizeof(vkRenderPassBeginInfo{}), unsafe.Alignof(vkRenderPassBeginInfo{})},
 		"VkFormatProperties":                             {unsafe.Sizeof(vkFormatProperties{}), unsafe.Alignof(vkFormatProperties{})},
 		"VkFormatProperties2":                            {unsafe.Sizeof(vkFormatProperties2{}), unsafe.Alignof(vkFormatProperties2{})},
 		"VkDrmFormatModifierPropertiesEXT":               {unsafe.Sizeof(vkDrmFormatModifierPropertiesEXT{}), unsafe.Alignof(vkDrmFormatModifierPropertiesEXT{})},
@@ -327,17 +348,34 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VkImageFormatProperties2":                       {unsafe.Sizeof(vkImageFormatProperties2{}), unsafe.Alignof(vkImageFormatProperties2{})},
 		"VkDeviceQueueCreateInfo":                        {unsafe.Sizeof(vkDeviceQueueCreateInfo{}), unsafe.Alignof(vkDeviceQueueCreateInfo{})},
 		"VkDeviceCreateInfo":                             {unsafe.Sizeof(vkDeviceCreateInfo{}), unsafe.Alignof(vkDeviceCreateInfo{})},
+		"VkFenceCreateInfo":                              {unsafe.Sizeof(vkFenceCreateInfo{}), unsafe.Alignof(vkFenceCreateInfo{})},
+		"VkSubmitInfo":                                   {unsafe.Sizeof(vkSubmitInfo{}), unsafe.Alignof(vkSubmitInfo{})},
 		"VkCommandPoolCreateInfo":                        {unsafe.Sizeof(vkCommandPoolCreateInfo{}), unsafe.Alignof(vkCommandPoolCreateInfo{})},
 		"VkCommandBufferAllocateInfo":                    {unsafe.Sizeof(vkCommandBufferAllocateInfo{}), unsafe.Alignof(vkCommandBufferAllocateInfo{})},
 		"VkCommandBufferBeginInfo":                       {unsafe.Sizeof(vkCommandBufferBeginInfo{}), unsafe.Alignof(vkCommandBufferBeginInfo{})},
 		"VkMemoryBarrier":                                {unsafe.Sizeof(vkMemoryBarrier{}), unsafe.Alignof(vkMemoryBarrier{})},
+		"VkBufferMemoryBarrier":                          {unsafe.Sizeof(vkBufferMemoryBarrier{}), unsafe.Alignof(vkBufferMemoryBarrier{})},
+		"VkImageMemoryBarrier":                           {unsafe.Sizeof(vkImageMemoryBarrier{}), unsafe.Alignof(vkImageMemoryBarrier{})},
+		"VkBufferImageCopy":                              {unsafe.Sizeof(vkBufferImageCopy{}), unsafe.Alignof(vkBufferImageCopy{})},
+		"VkImageCopy":                                    {unsafe.Sizeof(vkImageCopy{}), unsafe.Alignof(vkImageCopy{})},
 		"VkViewport":                                     {unsafe.Sizeof(vkViewport{}), unsafe.Alignof(vkViewport{})},
 	}
 
 	var (
+		off2  vkOffset2D
+		ext2  vkExtent2D
+		r2d   vkRect2D
+		off3  vkOffset3D
 		ext   vkExtent3D
+		cm    vkComponentMapping
+		isr   vkImageSubresourceRange
+		isl   vkImageSubresourceLayers
+		cvVal vkClearValue
 		app   vkApplicationInfo
 		ici   vkInstanceCreateInfo
+		vf    vkValidationFeaturesEXT
+		ls    vkLayerSettingEXT
+		lsci  vkLayerSettingsCreateInfoEXT
 		lp    vkLayerProperties
 		ep    vkExtensionProperties
 		dmci  vkDebugUtilsMessengerCreateInfoEXT
@@ -367,6 +405,16 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		mmr   vkMappedMemoryRange
 		bci   vkBufferCreateInfo
 		ici2  vkImageCreateInfo
+		ivci  vkImageViewCreateInfo
+		sci   vkSamplerCreateInfo
+		dps   vkDescriptorPoolSize
+		dpci  vkDescriptorPoolCreateInfo
+		dsai  vkDescriptorSetAllocateInfo
+		dii   vkDescriptorImageInfo
+		dbi   vkDescriptorBufferInfo
+		wds   vkWriteDescriptorSet
+		fbci  vkFramebufferCreateInfo
+		rpbi  vkRenderPassBeginInfo
 		fp    vkFormatProperties
 		fp2   vkFormatProperties2
 		dmp   vkDrmFormatModifierPropertiesEXT
@@ -376,17 +424,54 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		ifp2  vkImageFormatProperties2
 		dqci  vkDeviceQueueCreateInfo
 		dci   vkDeviceCreateInfo
+		fci   vkFenceCreateInfo
+		si    vkSubmitInfo
 		cpci  vkCommandPoolCreateInfo
 		cbai  vkCommandBufferAllocateInfo
 		cbbi  vkCommandBufferBeginInfo
 		mb    vkMemoryBarrier
+		bmb   vkBufferMemoryBarrier
+		imb   vkImageMemoryBarrier
+		bic   vkBufferImageCopy
+		icpy  vkImageCopy
 		vp    vkViewport
 	)
 
 	offsets := map[string]uintptr{
+		"VkOffset2D.x": unsafe.Offsetof(off2.x),
+		"VkOffset2D.y": unsafe.Offsetof(off2.y),
+
+		"VkExtent2D.width":  unsafe.Offsetof(ext2.width),
+		"VkExtent2D.height": unsafe.Offsetof(ext2.height),
+
+		"VkRect2D.offset": unsafe.Offsetof(r2d.offset),
+		"VkRect2D.extent": unsafe.Offsetof(r2d.extent),
+
+		"VkOffset3D.x": unsafe.Offsetof(off3.x),
+		"VkOffset3D.y": unsafe.Offsetof(off3.y),
+		"VkOffset3D.z": unsafe.Offsetof(off3.z),
+
 		"VkExtent3D.width":  unsafe.Offsetof(ext.width),
 		"VkExtent3D.height": unsafe.Offsetof(ext.height),
 		"VkExtent3D.depth":  unsafe.Offsetof(ext.depth),
+
+		"VkComponentMapping.r": unsafe.Offsetof(cm.r),
+		"VkComponentMapping.g": unsafe.Offsetof(cm.g),
+		"VkComponentMapping.b": unsafe.Offsetof(cm.b),
+		"VkComponentMapping.a": unsafe.Offsetof(cm.a),
+
+		"VkImageSubresourceRange.aspectMask":     unsafe.Offsetof(isr.aspectMask),
+		"VkImageSubresourceRange.baseMipLevel":   unsafe.Offsetof(isr.baseMipLevel),
+		"VkImageSubresourceRange.levelCount":     unsafe.Offsetof(isr.levelCount),
+		"VkImageSubresourceRange.baseArrayLayer": unsafe.Offsetof(isr.baseArrayLayer),
+		"VkImageSubresourceRange.layerCount":     unsafe.Offsetof(isr.layerCount),
+
+		"VkImageSubresourceLayers.aspectMask":     unsafe.Offsetof(isl.aspectMask),
+		"VkImageSubresourceLayers.mipLevel":       unsafe.Offsetof(isl.mipLevel),
+		"VkImageSubresourceLayers.baseArrayLayer": unsafe.Offsetof(isl.baseArrayLayer),
+		"VkImageSubresourceLayers.layerCount":     unsafe.Offsetof(isl.layerCount),
+
+		"VkClearValue.color": unsafe.Offsetof(cvVal.color),
 
 		"VkApplicationInfo.sType":              unsafe.Offsetof(app.sType),
 		"VkApplicationInfo.pNext":              unsafe.Offsetof(app.pNext),
@@ -404,6 +489,24 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VkInstanceCreateInfo.ppEnabledLayerNames":     unsafe.Offsetof(ici.ppEnabledLayerNames),
 		"VkInstanceCreateInfo.enabledExtensionCount":   unsafe.Offsetof(ici.enabledExtensionCount),
 		"VkInstanceCreateInfo.ppEnabledExtensionNames": unsafe.Offsetof(ici.ppEnabledExtensionNames),
+
+		"VkValidationFeaturesEXT.sType":                          unsafe.Offsetof(vf.sType),
+		"VkValidationFeaturesEXT.pNext":                          unsafe.Offsetof(vf.pNext),
+		"VkValidationFeaturesEXT.enabledValidationFeatureCount":  unsafe.Offsetof(vf.enabledValidationFeatureCount),
+		"VkValidationFeaturesEXT.pEnabledValidationFeatures":     unsafe.Offsetof(vf.pEnabledValidationFeatures),
+		"VkValidationFeaturesEXT.disabledValidationFeatureCount": unsafe.Offsetof(vf.disabledValidationFeatureCount),
+		"VkValidationFeaturesEXT.pDisabledValidationFeatures":    unsafe.Offsetof(vf.pDisabledValidationFeatures),
+
+		"VkLayerSettingEXT.pLayerName":   unsafe.Offsetof(ls.pLayerName),
+		"VkLayerSettingEXT.pSettingName": unsafe.Offsetof(ls.pSetting),
+		"VkLayerSettingEXT.type":         unsafe.Offsetof(ls.settingType),
+		"VkLayerSettingEXT.valueCount":   unsafe.Offsetof(ls.valueCount),
+		"VkLayerSettingEXT.pValues":      unsafe.Offsetof(ls.pValues),
+
+		"VkLayerSettingsCreateInfoEXT.sType":        unsafe.Offsetof(lsci.sType),
+		"VkLayerSettingsCreateInfoEXT.pNext":        unsafe.Offsetof(lsci.pNext),
+		"VkLayerSettingsCreateInfoEXT.settingCount": unsafe.Offsetof(lsci.settingCount),
+		"VkLayerSettingsCreateInfoEXT.pSettings":    unsafe.Offsetof(lsci.pSettings),
 
 		"VkLayerProperties.layerName":             unsafe.Offsetof(lp.layerName),
 		"VkLayerProperties.specVersion":           unsafe.Offsetof(lp.specVersion),
@@ -434,12 +537,22 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VkDebugUtilsMessengerCallbackDataEXT.objectCount":      unsafe.Offsetof(dmcd.objectCount),
 		"VkDebugUtilsMessengerCallbackDataEXT.pObjects":         unsafe.Offsetof(dmcd.pObjects),
 
-		"VkPhysicalDeviceLimits.maxImageDimension1D":              unsafe.Offsetof(lim.maxImageDimension1D),
-		"VkPhysicalDeviceLimits.maxImageDimension2D":              unsafe.Offsetof(lim.maxImageDimension2D),
-		"VkPhysicalDeviceLimits.maxMemoryAllocationCount":         unsafe.Offsetof(lim.maxMemoryAllocationCount),
-		"VkPhysicalDeviceLimits.bufferImageGranularity":           unsafe.Offsetof(lim.bufferImageGranularity),
-		"VkPhysicalDeviceLimits.optimalBufferCopyOffsetAlignment": unsafe.Offsetof(lim.optimalBufferCopyOffsetAlignment),
-		"VkPhysicalDeviceLimits.nonCoherentAtomSize":              unsafe.Offsetof(lim.nonCoherentAtomSize),
+		"VkPhysicalDeviceLimits.maxImageDimension1D":                unsafe.Offsetof(lim.maxImageDimension1D),
+		"VkPhysicalDeviceLimits.maxImageDimension2D":                unsafe.Offsetof(lim.maxImageDimension2D),
+		"VkPhysicalDeviceLimits.maxUniformBufferRange":              unsafe.Offsetof(lim.maxUniformBufferRange),
+		"VkPhysicalDeviceLimits.maxStorageBufferRange":              unsafe.Offsetof(lim.maxStorageBufferRange),
+		"VkPhysicalDeviceLimits.maxMemoryAllocationCount":           unsafe.Offsetof(lim.maxMemoryAllocationCount),
+		"VkPhysicalDeviceLimits.bufferImageGranularity":             unsafe.Offsetof(lim.bufferImageGranularity),
+		"VkPhysicalDeviceLimits.maxVertexInputAttributes":           unsafe.Offsetof(lim.maxVertexInputAttributes),
+		"VkPhysicalDeviceLimits.maxVertexInputAttributeOffset":      unsafe.Offsetof(lim.maxVertexInputAttributeOffset),
+		"VkPhysicalDeviceLimits.maxVertexInputBindingStride":        unsafe.Offsetof(lim.maxVertexInputBindingStride),
+		"VkPhysicalDeviceLimits.minUniformBufferOffsetAlignment":    unsafe.Offsetof(lim.minUniformBufferOffsetAlignment),
+		"VkPhysicalDeviceLimits.minStorageBufferOffsetAlignment":    unsafe.Offsetof(lim.minStorageBufferOffsetAlignment),
+		"VkPhysicalDeviceLimits.maxFramebufferWidth":                unsafe.Offsetof(lim.maxFramebufferWidth),
+		"VkPhysicalDeviceLimits.maxFramebufferHeight":               unsafe.Offsetof(lim.maxFramebufferHeight),
+		"VkPhysicalDeviceLimits.optimalBufferCopyOffsetAlignment":   unsafe.Offsetof(lim.optimalBufferCopyOffsetAlignment),
+		"VkPhysicalDeviceLimits.optimalBufferCopyRowPitchAlignment": unsafe.Offsetof(lim.optimalBufferCopyRowPitchAlignment),
+		"VkPhysicalDeviceLimits.nonCoherentAtomSize":                unsafe.Offsetof(lim.nonCoherentAtomSize),
 
 		"VkPhysicalDeviceSparseProperties.residencyStandard2DBlockShape":            unsafe.Offsetof(sp.residencyStandard2DBlockShape),
 		"VkPhysicalDeviceSparseProperties.residencyStandard2DMultisampleBlockShape": unsafe.Offsetof(sp.residencyStandard2DMultisampleBlockSh),
@@ -622,6 +735,87 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VkImageCreateInfo.pQueueFamilyIndices":   unsafe.Offsetof(ici2.pQueueFamilyIndices),
 		"VkImageCreateInfo.initialLayout":         unsafe.Offsetof(ici2.initialLayout),
 
+		"VkImageViewCreateInfo.sType":            unsafe.Offsetof(ivci.sType),
+		"VkImageViewCreateInfo.pNext":            unsafe.Offsetof(ivci.pNext),
+		"VkImageViewCreateInfo.flags":            unsafe.Offsetof(ivci.flags),
+		"VkImageViewCreateInfo.image":            unsafe.Offsetof(ivci.image),
+		"VkImageViewCreateInfo.viewType":         unsafe.Offsetof(ivci.viewType),
+		"VkImageViewCreateInfo.format":           unsafe.Offsetof(ivci.format),
+		"VkImageViewCreateInfo.components":       unsafe.Offsetof(ivci.components),
+		"VkImageViewCreateInfo.subresourceRange": unsafe.Offsetof(ivci.subresourceRange),
+
+		"VkSamplerCreateInfo.sType":                   unsafe.Offsetof(sci.sType),
+		"VkSamplerCreateInfo.pNext":                   unsafe.Offsetof(sci.pNext),
+		"VkSamplerCreateInfo.flags":                   unsafe.Offsetof(sci.flags),
+		"VkSamplerCreateInfo.magFilter":               unsafe.Offsetof(sci.magFilter),
+		"VkSamplerCreateInfo.minFilter":               unsafe.Offsetof(sci.minFilter),
+		"VkSamplerCreateInfo.mipmapMode":              unsafe.Offsetof(sci.mipmapMode),
+		"VkSamplerCreateInfo.addressModeU":            unsafe.Offsetof(sci.addressModeU),
+		"VkSamplerCreateInfo.addressModeV":            unsafe.Offsetof(sci.addressModeV),
+		"VkSamplerCreateInfo.addressModeW":            unsafe.Offsetof(sci.addressModeW),
+		"VkSamplerCreateInfo.mipLodBias":              unsafe.Offsetof(sci.mipLodBias),
+		"VkSamplerCreateInfo.anisotropyEnable":        unsafe.Offsetof(sci.anisotropyEnable),
+		"VkSamplerCreateInfo.maxAnisotropy":           unsafe.Offsetof(sci.maxAnisotropy),
+		"VkSamplerCreateInfo.compareEnable":           unsafe.Offsetof(sci.compareEnable),
+		"VkSamplerCreateInfo.compareOp":               unsafe.Offsetof(sci.compareOp),
+		"VkSamplerCreateInfo.minLod":                  unsafe.Offsetof(sci.minLod),
+		"VkSamplerCreateInfo.maxLod":                  unsafe.Offsetof(sci.maxLod),
+		"VkSamplerCreateInfo.borderColor":             unsafe.Offsetof(sci.borderColor),
+		"VkSamplerCreateInfo.unnormalizedCoordinates": unsafe.Offsetof(sci.unnormalizedCoordinates),
+
+		"VkDescriptorPoolSize.type":            unsafe.Offsetof(dps.descriptorType),
+		"VkDescriptorPoolSize.descriptorCount": unsafe.Offsetof(dps.descriptorCount),
+
+		"VkDescriptorPoolCreateInfo.sType":         unsafe.Offsetof(dpci.sType),
+		"VkDescriptorPoolCreateInfo.pNext":         unsafe.Offsetof(dpci.pNext),
+		"VkDescriptorPoolCreateInfo.flags":         unsafe.Offsetof(dpci.flags),
+		"VkDescriptorPoolCreateInfo.maxSets":       unsafe.Offsetof(dpci.maxSets),
+		"VkDescriptorPoolCreateInfo.poolSizeCount": unsafe.Offsetof(dpci.poolSizeCount),
+		"VkDescriptorPoolCreateInfo.pPoolSizes":    unsafe.Offsetof(dpci.pPoolSizes),
+
+		"VkDescriptorSetAllocateInfo.sType":              unsafe.Offsetof(dsai.sType),
+		"VkDescriptorSetAllocateInfo.pNext":              unsafe.Offsetof(dsai.pNext),
+		"VkDescriptorSetAllocateInfo.descriptorPool":     unsafe.Offsetof(dsai.descriptorPool),
+		"VkDescriptorSetAllocateInfo.descriptorSetCount": unsafe.Offsetof(dsai.descriptorSetCount),
+		"VkDescriptorSetAllocateInfo.pSetLayouts":        unsafe.Offsetof(dsai.pSetLayouts),
+
+		"VkDescriptorImageInfo.sampler":     unsafe.Offsetof(dii.sampler),
+		"VkDescriptorImageInfo.imageView":   unsafe.Offsetof(dii.imageView),
+		"VkDescriptorImageInfo.imageLayout": unsafe.Offsetof(dii.imageLayout),
+
+		"VkDescriptorBufferInfo.buffer": unsafe.Offsetof(dbi.buffer),
+		"VkDescriptorBufferInfo.offset": unsafe.Offsetof(dbi.offset),
+		"VkDescriptorBufferInfo.range":  unsafe.Offsetof(dbi.rng),
+
+		"VkWriteDescriptorSet.sType":            unsafe.Offsetof(wds.sType),
+		"VkWriteDescriptorSet.pNext":            unsafe.Offsetof(wds.pNext),
+		"VkWriteDescriptorSet.dstSet":           unsafe.Offsetof(wds.dstSet),
+		"VkWriteDescriptorSet.dstBinding":       unsafe.Offsetof(wds.dstBinding),
+		"VkWriteDescriptorSet.dstArrayElement":  unsafe.Offsetof(wds.dstArrayElement),
+		"VkWriteDescriptorSet.descriptorCount":  unsafe.Offsetof(wds.descriptorCount),
+		"VkWriteDescriptorSet.descriptorType":   unsafe.Offsetof(wds.descriptorType),
+		"VkWriteDescriptorSet.pImageInfo":       unsafe.Offsetof(wds.pImageInfo),
+		"VkWriteDescriptorSet.pBufferInfo":      unsafe.Offsetof(wds.pBufferInfo),
+		"VkWriteDescriptorSet.pTexelBufferView": unsafe.Offsetof(wds.pTexelBufferView),
+
+		"VkFramebufferCreateInfo.sType":           unsafe.Offsetof(fbci.sType),
+		"VkFramebufferCreateInfo.pNext":           unsafe.Offsetof(fbci.pNext),
+		"VkFramebufferCreateInfo.flags":           unsafe.Offsetof(fbci.flags),
+		"VkFramebufferCreateInfo.renderPass":      unsafe.Offsetof(fbci.renderPass),
+		"VkFramebufferCreateInfo.attachmentCount": unsafe.Offsetof(fbci.attachmentCount),
+		"VkFramebufferCreateInfo.pAttachments":    unsafe.Offsetof(fbci.pAttachments),
+		"VkFramebufferCreateInfo.width":           unsafe.Offsetof(fbci.width),
+		"VkFramebufferCreateInfo.height":          unsafe.Offsetof(fbci.height),
+		"VkFramebufferCreateInfo.layers":          unsafe.Offsetof(fbci.layers),
+
+		"VkRenderPassBeginInfo.sType":           unsafe.Offsetof(rpbi.sType),
+		"VkRenderPassBeginInfo.pNext":           unsafe.Offsetof(rpbi.pNext),
+		"VkRenderPassBeginInfo.renderPass":      unsafe.Offsetof(rpbi.renderPass),
+		"VkRenderPassBeginInfo.framebuffer":     unsafe.Offsetof(rpbi.framebuffer),
+		"VkRenderPassBeginInfo.renderArea":      unsafe.Offsetof(rpbi.renderArea),
+		"VkRenderPassBeginInfo.clearValueCount": unsafe.Offsetof(rpbi.clearCount),
+		"VkRenderPassBeginInfo.pClearValues":    unsafe.Offsetof(rpbi.pClearVals),
+
 		"VkFormatProperties.linearTilingFeatures":  unsafe.Offsetof(fp.linearTilingFeatures),
 		"VkFormatProperties.optimalTilingFeatures": unsafe.Offsetof(fp.optimalTilingFeatures),
 		"VkFormatProperties.bufferFeatures":        unsafe.Offsetof(fp.bufferFeatures),
@@ -675,6 +869,20 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VkDeviceCreateInfo.ppEnabledExtensionNames": unsafe.Offsetof(dci.ppEnabledExtensionNames),
 		"VkDeviceCreateInfo.pEnabledFeatures":        unsafe.Offsetof(dci.pEnabledFeatures),
 
+		"VkFenceCreateInfo.sType": unsafe.Offsetof(fci.sType),
+		"VkFenceCreateInfo.pNext": unsafe.Offsetof(fci.pNext),
+		"VkFenceCreateInfo.flags": unsafe.Offsetof(fci.flags),
+
+		"VkSubmitInfo.sType":                unsafe.Offsetof(si.sType),
+		"VkSubmitInfo.pNext":                unsafe.Offsetof(si.pNext),
+		"VkSubmitInfo.waitSemaphoreCount":   unsafe.Offsetof(si.waitSemaphoreCount),
+		"VkSubmitInfo.pWaitSemaphores":      unsafe.Offsetof(si.pWaitSemaphores),
+		"VkSubmitInfo.pWaitDstStageMask":    unsafe.Offsetof(si.pWaitDstStageMask),
+		"VkSubmitInfo.commandBufferCount":   unsafe.Offsetof(si.commandBufferCount),
+		"VkSubmitInfo.pCommandBuffers":      unsafe.Offsetof(si.pCommandBuffers),
+		"VkSubmitInfo.signalSemaphoreCount": unsafe.Offsetof(si.signalSemaphoreCount),
+		"VkSubmitInfo.pSignalSemaphores":    unsafe.Offsetof(si.pSignalSemaphores),
+
 		"VkCommandPoolCreateInfo.sType":            unsafe.Offsetof(cpci.sType),
 		"VkCommandPoolCreateInfo.pNext":            unsafe.Offsetof(cpci.pNext),
 		"VkCommandPoolCreateInfo.flags":            unsafe.Offsetof(cpci.flags),
@@ -696,6 +904,40 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VkMemoryBarrier.srcAccessMask": unsafe.Offsetof(mb.srcAccessMask),
 		"VkMemoryBarrier.dstAccessMask": unsafe.Offsetof(mb.dstAccessMask),
 
+		"VkBufferMemoryBarrier.sType":               unsafe.Offsetof(bmb.sType),
+		"VkBufferMemoryBarrier.pNext":               unsafe.Offsetof(bmb.pNext),
+		"VkBufferMemoryBarrier.srcAccessMask":       unsafe.Offsetof(bmb.srcAccessMask),
+		"VkBufferMemoryBarrier.dstAccessMask":       unsafe.Offsetof(bmb.dstAccessMask),
+		"VkBufferMemoryBarrier.srcQueueFamilyIndex": unsafe.Offsetof(bmb.srcQueueFamilyIndex),
+		"VkBufferMemoryBarrier.dstQueueFamilyIndex": unsafe.Offsetof(bmb.dstQueueFamilyIndex),
+		"VkBufferMemoryBarrier.buffer":              unsafe.Offsetof(bmb.buffer),
+		"VkBufferMemoryBarrier.offset":              unsafe.Offsetof(bmb.offset),
+		"VkBufferMemoryBarrier.size":                unsafe.Offsetof(bmb.size),
+
+		"VkImageMemoryBarrier.sType":               unsafe.Offsetof(imb.sType),
+		"VkImageMemoryBarrier.pNext":               unsafe.Offsetof(imb.pNext),
+		"VkImageMemoryBarrier.srcAccessMask":       unsafe.Offsetof(imb.srcAccessMask),
+		"VkImageMemoryBarrier.dstAccessMask":       unsafe.Offsetof(imb.dstAccessMask),
+		"VkImageMemoryBarrier.oldLayout":           unsafe.Offsetof(imb.oldLayout),
+		"VkImageMemoryBarrier.newLayout":           unsafe.Offsetof(imb.newLayout),
+		"VkImageMemoryBarrier.srcQueueFamilyIndex": unsafe.Offsetof(imb.srcQueueFamilyIndex),
+		"VkImageMemoryBarrier.dstQueueFamilyIndex": unsafe.Offsetof(imb.dstQueueFamilyIndex),
+		"VkImageMemoryBarrier.image":               unsafe.Offsetof(imb.image),
+		"VkImageMemoryBarrier.subresourceRange":    unsafe.Offsetof(imb.subresourceRange),
+
+		"VkBufferImageCopy.bufferOffset":      unsafe.Offsetof(bic.bufferOffset),
+		"VkBufferImageCopy.bufferRowLength":   unsafe.Offsetof(bic.bufferRowLength),
+		"VkBufferImageCopy.bufferImageHeight": unsafe.Offsetof(bic.bufferImageHeight),
+		"VkBufferImageCopy.imageSubresource":  unsafe.Offsetof(bic.imageSubresource),
+		"VkBufferImageCopy.imageOffset":       unsafe.Offsetof(bic.imageOffset),
+		"VkBufferImageCopy.imageExtent":       unsafe.Offsetof(bic.imageExtent),
+
+		"VkImageCopy.srcSubresource": unsafe.Offsetof(icpy.srcSubresource),
+		"VkImageCopy.srcOffset":      unsafe.Offsetof(icpy.srcOffset),
+		"VkImageCopy.dstSubresource": unsafe.Offsetof(icpy.dstSubresource),
+		"VkImageCopy.dstOffset":      unsafe.Offsetof(icpy.dstOffset),
+		"VkImageCopy.extent":         unsafe.Offsetof(icpy.extent),
+
 		"VkViewport.x":        unsafe.Offsetof(vp.x),
 		"VkViewport.y":        unsafe.Offsetof(vp.y),
 		"VkViewport.width":    unsafe.Offsetof(vp.width),
@@ -708,6 +950,7 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VK_API_VERSION_1_2":                                                  vkAPIVersion12,
 		"VK_TRUE":                                                             vkTrue,
 		"VK_SUCCESS":                                                          int64(vkSuccess),
+		"VK_NOT_READY":                                                        int64(vkNotReady),
 		"VK_INCOMPLETE":                                                       int64(vkIncomplete),
 		"VK_ERROR_OUT_OF_HOST_MEMORY":                                         int64(vkErrorOutOfHostMemory),
 		"VK_ERROR_OUT_OF_DEVICE_MEMORY":                                       int64(vkErrorOutOfDeviceMemory),
@@ -716,6 +959,49 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VK_ERROR_INCOMPATIBLE_DRIVER":                                        int64(vkErrorIncompatibleDriver),
 		"VK_ERROR_TOO_MANY_OBJECTS":                                           int64(vkErrorTooManyObjects),
 		"VK_ERROR_FORMAT_NOT_SUPPORTED":                                       int64(vkErrorFormatNotSupported),
+		"VK_ERROR_FRAGMENTED_POOL":                                            int64(vkErrorFragmentedPool),
+		"VK_ERROR_UNKNOWN":                                                    int64(vkErrorUnknown),
+		"VK_ERROR_OUT_OF_POOL_MEMORY":                                         int64(vkErrorOutOfPoolMemory),
+		"VK_STRUCTURE_TYPE_SUBMIT_INFO":                                       int64(vkStructureTypeSubmitInfo),
+		"VK_STRUCTURE_TYPE_FENCE_CREATE_INFO":                                 int64(vkStructureTypeFenceCreateInfo),
+		"VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO":                            int64(vkStructureTypeImageViewCreateInfo),
+		"VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO":                               int64(vkStructureTypeSamplerCreateInfo),
+		"VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO":                       int64(vkStructureTypeDescriptorPoolCreateInfo),
+		"VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO":                      int64(vkStructureTypeDescriptorSetAllocateInfo),
+		"VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET":                              int64(vkStructureTypeWriteDescriptorSet),
+		"VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO":                           int64(vkStructureTypeFramebufferCreateInfo),
+		"VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO":                            int64(vkStructureTypeRenderPassBeginInfo),
+		"VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER":                             int64(vkStructureTypeBufferMemoryBarrier),
+		"VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER":                              int64(vkStructureTypeImageMemoryBarrier),
+		"VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT":                           int64(vkStructureTypeValidationFeaturesEXT),
+		"VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT":                    int64(vkStructureTypeLayerSettingsCreateInfoEXT),
+		"VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT":         int64(vkValidationFeatureEnableSynchronizationValidationEXT),
+		"VK_LAYER_SETTING_TYPE_BOOL32_EXT":                                    int64(vkLayerSettingTypeBool32EXT),
+		"VK_QUEUE_FAMILY_IGNORED":                                             int64(vkQueueFamilyIgnored),
+		"VK_IMAGE_VIEW_TYPE_2D":                                               int64(vkImageViewType2D),
+		"VK_IMAGE_LAYOUT_GENERAL":                                             int64(vkImageLayoutGeneral),
+		"VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL":                                int64(vkImageLayoutTransferSrcOptimal),
+		"VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL":                                int64(vkImageLayoutTransferDstOptimal),
+		"VK_IMAGE_ASPECT_COLOR_BIT":                                           int64(vkImageAspectColorBit),
+		"VK_COMPONENT_SWIZZLE_IDENTITY":                                       int64(vkComponentSwizzleIdentity),
+		"VK_FILTER_NEAREST":                                                   int64(vkFilterNearest),
+		"VK_FILTER_LINEAR":                                                    int64(vkFilterLinear),
+		"VK_SAMPLER_MIPMAP_MODE_NEAREST":                                      int64(vkSamplerMipmapModeNearest),
+		"VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE":                               int64(vkSamplerAddressModeClampToEdge),
+		"VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK":                             int64(vkBorderColorFloatTransparentBlack),
+		"VK_BUFFER_USAGE_STORAGE_BUFFER_BIT":                                  int64(vkBufferUsageStorageBufferBit),
+		"VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT":                     int64(vkCommandPoolCreateResetCommandBufferBit),
+		"VK_SUBPASS_CONTENTS_INLINE":                                          int64(vkSubpassContentsInline),
+		"VK_DESCRIPTOR_TYPE_STORAGE_BUFFER":                                   int64(vkDescriptorTypeStorageBuffer),
+		"VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT":                   int64(vkDescriptorPoolCreateFreeDescriptorSetBit),
+		"VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT":                                   int64(vkPipelineStageTopOfPipeBit),
+		"VK_PIPELINE_STAGE_VERTEX_INPUT_BIT":                                  int64(vkPipelineStageVertexInputBit),
+		"VK_PIPELINE_STAGE_VERTEX_SHADER_BIT":                                 int64(vkPipelineStageVertexShaderBit),
+		"VK_PIPELINE_STAGE_HOST_BIT":                                          int64(vkPipelineStageHostBit),
+		"VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT":                                 int64(vkAccessVertexAttributeReadBit),
+		"VK_ACCESS_UNIFORM_READ_BIT":                                          int64(vkAccessUniformReadBit),
+		"VK_ACCESS_HOST_READ_BIT":                                             int64(vkAccessHostReadBit),
+		"VK_ACCESS_HOST_WRITE_BIT":                                            int64(vkAccessHostWriteBit),
 		"VK_STRUCTURE_TYPE_APPLICATION_INFO":                                  int64(vkStructureTypeApplicationInfo),
 		"VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO":                              int64(vkStructureTypeInstanceCreateInfo),
 		"VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO":                          int64(vkStructureTypeDeviceQueueCreateInfo),

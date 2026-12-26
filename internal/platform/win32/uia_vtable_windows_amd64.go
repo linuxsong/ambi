@@ -18,7 +18,7 @@ func uiaHandleTextRangeFromPointPtr(this, ptPtr, out uintptr) uintptr {
 		if ptPtr == 0 {
 			return uintptr(uiaEInvalidArg)
 		}
-		_, h, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotTextProvider2))
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTextProvider2))
 		if !ok || h == nil {
 			return uintptr(hrUIAElementNotAvailable)
 		}
@@ -60,8 +60,8 @@ func uiaS00HostProvider(this, out uintptr) uintptr {
 func uiaS01QI(this, riid, out uintptr) uintptr      { return uiaNodeQI(this, 1, riid, out) }
 func uiaS01AddRef(this uintptr) uintptr             { return uiaNodeAddRef(this, 1) }
 func uiaS01Release(this uintptr) uintptr            { return uiaNodeRelease(this, 1) }
-func uiaS01Navigate(t, _, out uintptr) uintptr      { return uiaHandleNodeStubOutPtr(t, 1, out) }
-func uiaS01GetRuntimeID(this, out uintptr) uintptr  { return uiaHandleNodeStubOutPtr(this, 1, out) }
+func uiaS01Navigate(t, dir, out uintptr) uintptr    { return uiaHandleNavigate(t, dir, out) }
+func uiaS01GetRuntimeID(this, out uintptr) uintptr  { return uiaHandleGetRuntimeID(this, out) }
 func uiaS01BoundingRect(this, out uintptr) uintptr  { return uiaHandleGetBoundingRectangle(this, out) }
 func uiaS01EmbeddedRoots(this, out uintptr) uintptr { return uiaHandleNodeStubOutPtr(this, 1, out) }
 func uiaS01SetFocus(this uintptr) uintptr           { return uiaHandleNodeStubNoOut(this, 1) }
@@ -74,7 +74,7 @@ func uiaS02Release(this uintptr) uintptr       { return uiaNodeRelease(this, 2) 
 func uiaS02ElemFromPt(t, xBits, yBits, out uintptr) uintptr {
 	return uiaHandleElemFromPointBits(t, xBits, yBits, out)
 }
-func uiaS02GetFocus(this, out uintptr) uintptr { return uiaHandleNodeStubOutPtr(this, 2, out) }
+func uiaS02GetFocus(this, out uintptr) uintptr { return uiaHandleGetFocus(this, out) }
 
 // Slot 3: IInvokeProvider (4)
 func uiaS03QI(this, riid, out uintptr) uintptr { return uiaNodeQI(this, 3, riid, out) }

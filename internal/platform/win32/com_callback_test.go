@@ -272,3 +272,79 @@ func TestCOMSlotPoolGenConcurrentRace(t *testing.T) {
 		t.Fatalf("activeCount = %d, want 0", got)
 	}
 }
+
+func TestCOMSlotPoolClearWithGenGuardsAndPreservesActiveCount(t *testing.T) {
+	var pool comSlotPool[*int]
+	v1, v2 := 11, 22
+
+	s1, g1 := pool.allocWithGen(&v1)
+	// Invalid slot or mismatched/zero generation must not clear the live entry.
+	pool.clearWithGen(-1, g1)
+	pool.clearWithGen(99, g1)
+	pool.clearWithGen(s1, 0)
+	pool.clearWithGen(s1, g1+1)
+	if got, ok := pool.getWithGen(s1, g1); !ok || got != &v1 || pool.activeCount() != 1 {
+		t.Fatalf("invalid clearWithGen mutated state: got=%v ok=%v active=%d", got, ok, pool.activeCount())
+	}
+
+	// Matching generation zeroes the Go pointer immediately while preserving
+	// used=true, generation, and activeCount until takeAndFreeWithGen runs.
+	pool.clearWithGen(s1, g1)
+	if got, ok := pool.getWithGen(s1, g1); !ok || got != nil || pool.activeCount() != 1 {
+		t.Fatalf("after clearWithGen: got=%v ok=%v active=%d, want (nil, true, 1)", got, ok, pool.activeCount())
+	}
+	// Repeating clearWithGen with the same generation is idempotent.
+	pool.clearWithGen(s1, g1)
+	if got, ok := pool.getWithGen(s1, g1); !ok || got != nil || pool.activeCount() != 1 {
+		t.Fatalf("repeated clearWithGen: got=%v ok=%v active=%d", got, ok, pool.activeCount())
+	}
+
+	if took, ok := pool.takeAndFreeWithGen(s1, g1); !ok || took != nil || pool.activeCount() != 0 {
+		t.Fatalf("takeAndFreeWithGen after clearWithGen: took=%v ok=%v active=%d", took, ok, pool.activeCount())
+	}
+	// Recycled slot gets next generation; stale clearWithGen must not affect it.
+	s2, g2 := pool.allocWithGen(&v2)
+	if s2 != s1 || g2 != g1+1 {
+		t.Fatalf("reused (slot, gen) = (%d, %d), want (%d, %d)", s2, g2, s1, g1+1)
+	}
+	pool.clearWithGen(s1, g1)
+	if got, ok := pool.getWithGen(s2, g2); !ok || got != &v2 || pool.activeCount() != 1 {
+		t.Fatalf("stale clearWithGen cleared reused slot: got=%v ok=%v active=%d", got, ok, pool.activeCount())
+	}
+	if _, ok := pool.takeAndFreeWithGen(s2, g2); !ok || pool.activeCount() != 0 {
+		t.Fatalf("final drain failed: ok=%v active=%d", ok, pool.activeCount())
+	}
+}
+
+func TestCOMSlotPoolReplaceWithGenGuardsAndPreservesActiveCount(t *testing.T) {
+	var pool comSlotPool[*int]
+	v1, v2, v3 := 1, 2, 3
+
+	s1, g1 := pool.allocWithGen(&v1)
+	if pool.replaceWithGen(-1, g1, &v2) || pool.replaceWithGen(99, g1, &v2) ||
+		pool.replaceWithGen(s1, 0, &v2) || pool.replaceWithGen(s1, g1+1, &v2) {
+		t.Fatal("invalid replaceWithGen unexpectedly succeeded")
+	}
+	if got, ok := pool.getWithGen(s1, g1); !ok || got != &v1 || pool.activeCount() != 1 {
+		t.Fatalf("invalid replaceWithGen mutated slot: got=%v ok=%v active=%d", got, ok, pool.activeCount())
+	}
+	if !pool.replaceWithGen(s1, g1, &v2) {
+		t.Fatal("valid replaceWithGen returned false")
+	}
+	if got, ok := pool.getWithGen(s1, g1); !ok || got != &v2 || pool.activeCount() != 1 {
+		t.Fatalf("after replaceWithGen: got=%v ok=%v active=%d", got, ok, pool.activeCount())
+	}
+	if took, ok := pool.takeAndFreeWithGen(s1, g1); !ok || took != &v2 || pool.activeCount() != 0 {
+		t.Fatalf("takeAndFreeWithGen after replaceWithGen: took=%v ok=%v active=%d", took, ok, pool.activeCount())
+	}
+	s2, g2 := pool.allocWithGen(&v3)
+	if pool.replaceWithGen(s1, g1, &v1) {
+		t.Fatal("stale replaceWithGen mutated reused slot")
+	}
+	if got, ok := pool.getWithGen(s2, g2); !ok || got != &v3 || pool.activeCount() != 1 {
+		t.Fatalf("reused slot corrupted: got=%v ok=%v active=%d", got, ok, pool.activeCount())
+	}
+	if _, ok := pool.takeAndFreeWithGen(s2, g2); !ok || pool.activeCount() != 0 {
+		t.Fatalf("final drain failed: ok=%v active=%d", ok, pool.activeCount())
+	}
+}

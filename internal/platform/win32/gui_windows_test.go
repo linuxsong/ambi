@@ -41,7 +41,6 @@ var (
 	procGetCursor           = user32.NewProc("GetCursor")
 	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
 	procGetWindowTextW      = user32.NewProc("GetWindowTextW")
-	procIsWindow            = user32.NewProc("IsWindow")
 	procLoadKeyboardLayoutW = user32.NewProc("LoadKeyboardLayoutW")
 )
 

@@ -13,9 +13,10 @@ import (
 const defaultVulkanLibName = "libvulkan.so.1"
 
 type vkGlobalProcs struct {
-	enumerateInstanceVersion         uintptr
-	enumerateInstanceLayerProperties uintptr
-	createInstance                   uintptr
+	enumerateInstanceVersion             uintptr
+	enumerateInstanceLayerProperties     uintptr
+	enumerateInstanceExtensionProperties uintptr
+	createInstance                       uintptr
 }
 
 type vkInstanceProcs struct {
@@ -37,15 +38,29 @@ type vkInstanceProcs struct {
 }
 
 type vkDeviceProcs struct {
-	destroyDevice          uintptr
-	getDeviceQueue         uintptr
-	createCommandPool      uintptr
-	destroyCommandPool     uintptr
-	allocateCommandBuffers uintptr
-	beginCommandBuffer     uintptr
-	endCommandBuffer       uintptr
-	cmdPipelineBarrier     uintptr
-	deviceWaitIdle         uintptr
+	destroyDevice                uintptr
+	getDeviceQueue               uintptr
+	allocateMemory               uintptr
+	freeMemory                   uintptr
+	mapMemory                    uintptr
+	unmapMemory                  uintptr
+	flushMappedMemoryRanges      uintptr
+	invalidateMappedMemoryRanges uintptr
+	createBuffer                 uintptr
+	destroyBuffer                uintptr
+	getBufferMemoryRequirements2 uintptr
+	bindBufferMemory             uintptr
+	createImage                  uintptr
+	destroyImage                 uintptr
+	getImageMemoryRequirements2  uintptr
+	bindImageMemory              uintptr
+	createCommandPool            uintptr
+	destroyCommandPool           uintptr
+	allocateCommandBuffers       uintptr
+	beginCommandBuffer           uintptr
+	endCommandBuffer             uintptr
+	cmdPipelineBarrier           uintptr
+	deviceWaitIdle               uintptr
 }
 
 type vkLoader struct {
@@ -99,6 +114,7 @@ func loadVulkan(libPath string) (*vkLoader, error) {
 	entries := []procEntry{
 		{"vkEnumerateInstanceVersion", &global.enumerateInstanceVersion},
 		{"vkEnumerateInstanceLayerProperties", &global.enumerateInstanceLayerProperties},
+		{"vkEnumerateInstanceExtensionProperties", &global.enumerateInstanceExtensionProperties},
 		{"vkCreateInstance", &global.createInstance},
 	}
 	if err := resolveProcTable(getInstProc, 0, entries, s); err != nil {
@@ -166,6 +182,20 @@ func loadDeviceProcsWith(getter, device uintptr, s *vkABIScratch) (vkDeviceProcs
 	entries := []procEntry{
 		{"vkDestroyDevice", &p.destroyDevice},
 		{"vkGetDeviceQueue", &p.getDeviceQueue},
+		{"vkAllocateMemory", &p.allocateMemory},
+		{"vkFreeMemory", &p.freeMemory},
+		{"vkMapMemory", &p.mapMemory},
+		{"vkUnmapMemory", &p.unmapMemory},
+		{"vkFlushMappedMemoryRanges", &p.flushMappedMemoryRanges},
+		{"vkInvalidateMappedMemoryRanges", &p.invalidateMappedMemoryRanges},
+		{"vkCreateBuffer", &p.createBuffer},
+		{"vkDestroyBuffer", &p.destroyBuffer},
+		{"vkGetBufferMemoryRequirements2", &p.getBufferMemoryRequirements2},
+		{"vkBindBufferMemory", &p.bindBufferMemory},
+		{"vkCreateImage", &p.createImage},
+		{"vkDestroyImage", &p.destroyImage},
+		{"vkGetImageMemoryRequirements2", &p.getImageMemoryRequirements2},
+		{"vkBindImageMemory", &p.bindImageMemory},
 		{"vkCreateCommandPool", &p.createCommandPool},
 		{"vkDestroyCommandPool", &p.destroyCommandPool},
 		{"vkAllocateCommandBuffers", &p.allocateCommandBuffers},
@@ -183,6 +213,7 @@ func loadDeviceProcsWith(getter, device uintptr, s *vkABIScratch) (vkDeviceProcs
 type vkProbeAPI interface {
 	enumerateInstanceVersion(outAddr uintptr) int32
 	enumerateInstanceLayerProperties(countAddr, propsAddr uintptr) int32
+	enumerateInstanceExtensionProperties(layerAddr, countAddr, propsAddr uintptr) int32
 	createInstance(infoAddr, allocAddr, outInstanceAddr uintptr) int32
 	// loadInstance must destroy instance and return a nil API on failure so
 	// callers never invoke zero proc pointers or leak the handle.
@@ -212,6 +243,20 @@ type vkInstanceAPI interface {
 type vkDeviceAPI interface {
 	destroyDevice(device uintptr)
 	getDeviceQueue(device uintptr, family, index uint32, outQueueAddr uintptr)
+	allocateMemory(device, infoAddr, outMemAddr uintptr) int32
+	freeMemory(device uintptr, mem uint64)
+	mapMemory(device uintptr, mem, offset, size uint64, flags uint32, outDataAddr uintptr) int32
+	unmapMemory(device uintptr, mem uint64)
+	flushMappedMemoryRanges(device uintptr, count uint32, rangesAddr uintptr) int32
+	invalidateMappedMemoryRanges(device uintptr, count uint32, rangesAddr uintptr) int32
+	createBuffer(device, infoAddr, outBufAddr uintptr) int32
+	destroyBuffer(device uintptr, buf uint64)
+	getBufferMemoryRequirements2(device, infoAddr, reqAddr uintptr)
+	bindBufferMemory(device uintptr, buf, mem, offset uint64) int32
+	createImage(device, infoAddr, outImgAddr uintptr) int32
+	destroyImage(device uintptr, img uint64)
+	getImageMemoryRequirements2(device, infoAddr, reqAddr uintptr)
+	bindImageMemory(device uintptr, img, mem, offset uint64) int32
 	createCommandPool(device, infoAddr, outPoolAddr uintptr) int32
 	destroyCommandPool(device uintptr, pool uint64)
 	allocateCommandBuffers(device, infoAddr, outCBAddr uintptr) int32
@@ -232,6 +277,11 @@ func (a realVKProbeAPI) enumerateInstanceVersion(outAddr uintptr) int32 {
 
 func (a realVKProbeAPI) enumerateInstanceLayerProperties(countAddr, propsAddr uintptr) int32 {
 	r, _, _ := purego.SyscallN(a.loader.global.enumerateInstanceLayerProperties, countAddr, propsAddr)
+	return int32(r)
+}
+
+func (a realVKProbeAPI) enumerateInstanceExtensionProperties(layerAddr, countAddr, propsAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.loader.global.enumerateInstanceExtensionProperties, layerAddr, countAddr, propsAddr)
 	return int32(r)
 }
 
@@ -343,6 +393,70 @@ func (a realVKDeviceAPI) destroyDevice(device uintptr) {
 
 func (a realVKDeviceAPI) getDeviceQueue(device uintptr, family, index uint32, outQueueAddr uintptr) {
 	_, _, _ = purego.SyscallN(a.procs.getDeviceQueue, device, uintptr(family), uintptr(index), outQueueAddr)
+}
+
+func (a realVKDeviceAPI) allocateMemory(device, infoAddr, outMemAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.allocateMemory, device, infoAddr, 0, outMemAddr)
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) freeMemory(device uintptr, mem uint64) {
+	_, _, _ = purego.SyscallN(a.procs.freeMemory, device, uintptr(mem), 0)
+}
+
+func (a realVKDeviceAPI) mapMemory(device uintptr, mem, offset, size uint64, flags uint32, outDataAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.mapMemory, device, uintptr(mem), uintptr(offset), uintptr(size), uintptr(flags), outDataAddr)
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) unmapMemory(device uintptr, mem uint64) {
+	_, _, _ = purego.SyscallN(a.procs.unmapMemory, device, uintptr(mem))
+}
+
+func (a realVKDeviceAPI) flushMappedMemoryRanges(device uintptr, count uint32, rangesAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.flushMappedMemoryRanges, device, uintptr(count), rangesAddr)
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) invalidateMappedMemoryRanges(device uintptr, count uint32, rangesAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.invalidateMappedMemoryRanges, device, uintptr(count), rangesAddr)
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) createBuffer(device, infoAddr, outBufAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.createBuffer, device, infoAddr, 0, outBufAddr)
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) destroyBuffer(device uintptr, buf uint64) {
+	_, _, _ = purego.SyscallN(a.procs.destroyBuffer, device, uintptr(buf), 0)
+}
+
+func (a realVKDeviceAPI) getBufferMemoryRequirements2(device, infoAddr, reqAddr uintptr) {
+	_, _, _ = purego.SyscallN(a.procs.getBufferMemoryRequirements2, device, infoAddr, reqAddr)
+}
+
+func (a realVKDeviceAPI) bindBufferMemory(device uintptr, buf, mem, offset uint64) int32 {
+	r, _, _ := purego.SyscallN(a.procs.bindBufferMemory, device, uintptr(buf), uintptr(mem), uintptr(offset))
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) createImage(device, infoAddr, outImgAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.createImage, device, infoAddr, 0, outImgAddr)
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) destroyImage(device uintptr, img uint64) {
+	_, _, _ = purego.SyscallN(a.procs.destroyImage, device, uintptr(img), 0)
+}
+
+func (a realVKDeviceAPI) getImageMemoryRequirements2(device, infoAddr, reqAddr uintptr) {
+	_, _, _ = purego.SyscallN(a.procs.getImageMemoryRequirements2, device, infoAddr, reqAddr)
+}
+
+func (a realVKDeviceAPI) bindImageMemory(device uintptr, img, mem, offset uint64) int32 {
+	r, _, _ := purego.SyscallN(a.procs.bindImageMemory, device, uintptr(img), uintptr(mem), uintptr(offset))
+	return int32(r)
 }
 
 func (a realVKDeviceAPI) createCommandPool(device, infoAddr, outPoolAddr uintptr) int32 {

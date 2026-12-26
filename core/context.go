@@ -128,10 +128,17 @@ func (e lifecyclePhaseError) Error() string {
 
 func (e lifecyclePhaseError) isLifecyclePhaseError() bool { return true }
 
+func isExclusivePhase(p framePhase) bool {
+	return p == phaseDisposing || p == phaseMutatingInPlace
+}
+
 func checkNotDisposing(app *App, op string) {
-	if app != nil && app.effectivePhase() == phaseDisposing {
+	if app == nil {
+		return
+	}
+	if eff := app.effectivePhase(); isExclusivePhase(eff) {
 		app.checkUIThread(op)
-		panic(lifecyclePhaseError{op: op, phase: phaseDisposing.String()})
+		panic(lifecyclePhaseError{op: op, phase: eff.String()})
 	}
 }
 
@@ -144,27 +151,23 @@ func checkReadAllowed(rc ReadContext, op string) {
 
 func checkWindowRunAllowed(app *App, p *framePipeline, op string) {
 	if app != nil {
-		app.checkUIThread(op)
-		if eff := app.effectivePhase(); eff == phaseDisposing || eff == phaseMutatingInPlace {
-			panic(lifecyclePhaseError{op: op, phase: eff.String()})
-		}
-		if app.isVerifyReadOnly() {
-			panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
-		}
-		if eff := app.effectivePhase(); eff != phaseIdle {
-			panic(lifecyclePhaseError{op: op, phase: eff.String()})
-		}
+		checkWriteAllowed(app, op)
 	}
 	if (app != nil && app.hasAnyWindowProducingFrame()) || (p != nil && p.producingFrame) {
 		panic(lifecyclePhaseError{op: op, phase: "producingFrame"})
-	}
-	if (app != nil && app.hasAnyWindowDrainingTimers()) || (p != nil && p.win != nil && p.win.timers.draining) {
-		panic(lifecyclePhaseError{op: op, phase: phaseDraining.String()})
 	}
 }
 
 func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
 	checkWindowRunAllowed(app, p, op)
+	if app != nil {
+		if eff := app.effectivePhase(); eff != phaseIdle {
+			panic(lifecyclePhaseError{op: op, phase: eff.String()})
+		}
+	}
+	if (app != nil && app.hasAnyWindowDrainingTimers()) || (p != nil && p.win != nil && p.win.timers.draining) {
+		panic(lifecyclePhaseError{op: op, phase: phaseDraining.String()})
+	}
 	if (app != nil && app.hasAnyWindowInRun()) || (p != nil && p.win != nil && p.win.async.runDepth > 0) {
 		panic(lifecyclePhaseError{op: op, phase: "Window.Run"})
 	}
@@ -203,7 +206,7 @@ func checkPeekAllowed(app *App, op string) {
 	}
 	app.checkUIThread(op)
 	switch eff := app.effectivePhase(); eff {
-	case phaseBuild, phaseComputed, phaseDisposing:
+	case phaseBuild, phaseComputed, phaseDisposing, phaseMutatingInPlace:
 		panic(lifecyclePhaseError{op: op, phase: eff.String()})
 	default:
 	}
@@ -253,6 +256,19 @@ const (
 	appClosing
 )
 
+type extPostState struct {
+	queue      []extPostItem
+	drainBatch []extPostItem
+	drainHead  int
+	draining   bool
+}
+
+type appCloseBarrier struct {
+	finalizingWinDepth int
+	pendingCloseApp    bool
+	pendingPanic       any
+}
+
 // App holds isolated per-application reactive scheduling and lifecycle phase state.
 type App struct {
 	thread                threadGuard //nolint:unused // read under ambi_dev or race build tags.
@@ -282,23 +298,23 @@ type App struct {
 	theme                 *Theme
 	layoutDir             LayoutDirection
 	windows               []*Window
+	closeBarrier          appCloseBarrier
 	postMu                sync.Mutex
 	lifeState             appLifeState
 	closedCh              chan struct{}
 	extWakeCh             chan struct{}
 	drainableWinCount     int
-	extPostQueue          []extPostItem
-	extDraining           bool
+	extPosts              extPostState
 	agentHooks            []agentHookEntry
 	uiGID                 atomic.Uint64
-	disposing             atomic.Bool
+	exclusivePhase        atomic.Uint32
 }
 
 func (a *App) effectivePhase() framePhase {
 	if a == nil {
 		return phaseIdle
 	}
-	if a.phase == phaseDisposing || a.phase == phaseMutatingInPlace {
+	if isExclusivePhase(a.phase) {
 		return a.phase
 	}
 	if a.computedDepth > 0 {
@@ -308,11 +324,15 @@ func (a *App) effectivePhase() framePhase {
 }
 
 func (a *App) checkNotDisposingFromAnyGoroutine(op string) {
-	if a == nil || !a.disposing.Load() {
+	if a == nil {
+		return
+	}
+	raw := a.exclusivePhase.Load()
+	if raw == 0 {
 		return
 	}
 	if a.isSameGoroutineAsCreator() {
-		panic(lifecyclePhaseError{op: op, phase: phaseDisposing.String()})
+		panic(lifecyclePhaseError{op: op, phase: framePhase(raw).String()})
 	}
 }
 
@@ -385,7 +405,7 @@ func (a *App) hasPendingExternalPostOrDraining() bool {
 	}
 	a.postMu.Lock()
 	defer a.postMu.Unlock()
-	return len(a.extPostQueue) > 0 || a.extDraining
+	return len(a.extPosts.queue) > 0 || a.extPosts.draining
 }
 
 func (a *App) isBusyOrPending() bool {
@@ -514,10 +534,12 @@ func (a *App) withPhase(p framePhase, fn func()) {
 	}
 	prevPhase := a.phase
 	prevVRC := a.verifyCtx
-	prevDisposing := a.disposing.Load()
+	prevExclusive := a.exclusivePhase.Load()
 	a.phase = p
-	if p == phaseDisposing {
-		a.disposing.Store(true)
+	if isExclusivePhase(p) {
+		a.exclusivePhase.Store(uint32(p))
+	} else {
+		a.exclusivePhase.Store(0)
 	}
 	if p == phaseVerifyReadOnly && a.verifyCtx == nil {
 		a.verifyCtx = &verifyReadContext{app: a}
@@ -526,8 +548,8 @@ func (a *App) withPhase(p framePhase, fn func()) {
 	defer func() {
 		a.phase = prevPhase
 		a.verifyCtx = prevVRC
-		a.disposing.Store(prevDisposing)
-		if p != phaseDisposing && p != phaseMutatingInPlace {
+		a.exclusivePhase.Store(prevExclusive)
+		if !isExclusivePhase(p) {
 			a.exitDeferralScope(completed)
 		}
 	}()

@@ -8,7 +8,10 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+const errUnsafePointerDisposeMsg = "core: WithDispose does not support unsafe.Pointer"
 
 var errNoWindowForResource = errors.New("core: NewResource requires a window")
 
@@ -17,6 +20,9 @@ type resourceOwnershipError struct {
 }
 
 func (e resourceOwnershipError) Error() string {
+	if e.op == "Resource.MutateInPlace" {
+		return "core: Resource.MutateInPlace replaced top-level pointer/interface identity under WithDispose; edit fields in place or use Mutate to transfer new ownership"
+	}
 	return "core: " + e.op + " passed the same live pointer as current Resource data under WithDispose; use MutateInPlace for in-place edits or remove WithDispose for shared cached objects"
 }
 
@@ -65,12 +71,45 @@ type ResourceSnapshot[T any] struct {
 }
 
 // ResourceContext embeds context.Context for cancellation and reports coalesced
-// progress updates back to the owning Resource[T]. Zero values are safe no-ops.
+// progress updates back to the owning Resource[T]. Zero values are safe no-ops
+// whose context.Context methods behave like context.Background().
 type ResourceContext struct {
 	context.Context
 	app *App
 	win *Window
 	run *resourceRunBase
+}
+
+// Deadline delegates to the underlying context, or returns (zero, false) on zero ResourceContext.
+func (r ResourceContext) Deadline() (time.Time, bool) {
+	if r.Context == nil {
+		return time.Time{}, false
+	}
+	return r.Context.Deadline()
+}
+
+// Done delegates to the underlying context, or returns nil on zero ResourceContext.
+func (r ResourceContext) Done() <-chan struct{} {
+	if r.Context == nil {
+		return nil
+	}
+	return r.Context.Done()
+}
+
+// Err delegates to the underlying context, or returns nil on zero ResourceContext.
+func (r ResourceContext) Err() error {
+	if r.Context == nil {
+		return nil
+	}
+	return r.Context.Err()
+}
+
+// Value delegates to the underlying context, or returns nil on zero ResourceContext.
+func (r ResourceContext) Value(key any) any {
+	if r.Context == nil {
+		return nil
+	}
+	return r.Context.Value(key)
 }
 
 func normalizeProgress(p float32) float32 {
@@ -131,7 +170,7 @@ type ResourceOption[T any] func(*resourceConfig[T])
 //     leaks. Therefore fn MUST be goroutine-safe and MUST ONLY release v itself.
 func WithDispose[T any](fn func(T)) ResourceOption[T] {
 	if reflect.TypeFor[T]().Kind() == reflect.UnsafePointer {
-		panic("core: WithDispose does not support unsafe.Pointer")
+		panic(errUnsafePointerDisposeMsg)
 	}
 	return func(cfg *resourceConfig[T]) {
 		cfg.disposer = fn
@@ -143,18 +182,34 @@ func typeMayBePointerOrInterface[T any]() bool {
 	return k == reflect.Pointer || k == reflect.Interface
 }
 
-func liveNonZeroPointer(v any) (uintptr, bool) {
+func unwrapInterfaceValue(v any) (reflect.Value, bool) {
 	if v == nil {
-		return 0, false
+		return reflect.Value{}, false
 	}
 	rv := reflect.ValueOf(v)
 	for rv.Kind() == reflect.Interface {
 		if rv.IsNil() {
-			return 0, false
+			return reflect.Value{}, false
 		}
 		rv = rv.Elem()
 	}
-	if rv.Kind() != reflect.Pointer || rv.IsNil() {
+	return rv, true
+}
+
+func isUnsafePointerValue(v any) bool {
+	rv, ok := unwrapInterfaceValue(v)
+	return ok && rv.Kind() == reflect.UnsafePointer
+}
+
+func rejectUnsafePointer(v any) {
+	if isUnsafePointerValue(v) {
+		panic(errUnsafePointerDisposeMsg)
+	}
+}
+
+func liveNonZeroPointer(v any) (uintptr, bool) {
+	rv, ok := unwrapInterfaceValue(v)
+	if !ok || rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return 0, false
 	}
 	// Exclude zero-sized allocations (Go runtime.zerobase) to guarantee 0 false positives.
@@ -171,6 +226,18 @@ func sameLiveNonZeroPointer[T any](a, b T) bool {
 	}
 	pb, okB := liveNonZeroPointer(b)
 	return okB && pa == pb
+}
+
+func topLevelOwnedIdentityChanged[T any](before, after T) (isUnsafe, changed bool) {
+	if isUnsafePointerValue(after) {
+		return true, true
+	}
+	pb, okB := liveNonZeroPointer(before)
+	pa, okA := liveNonZeroPointer(after)
+	if okB != okA || (okB && pb != pa) {
+		return false, true
+	}
+	return false, false
 }
 
 type resourceRunBase struct {
@@ -537,42 +604,12 @@ func NewResource[K comparable, T any](
 	fetcher func(ctx ResourceContext, key K) (T, error),
 	opts ...ResourceOption[T],
 ) *Resource[T] {
-	if isNilScope(scope) {
-		panic("core: NewResource requires a non-nil Scope")
-	}
+	ownerApp := validateScopeRegistration(scope, "NewResource")
 	if source == nil {
 		panic("core: NewResource requires a non-nil source function")
 	}
 	if fetcher == nil {
 		panic("core: NewResource requires a non-nil fetcher function")
-	}
-
-	var ownerApp *App
-	if ic, ok := scope.(*InitContext); ok {
-		if ic.sealed {
-			panic("core: InitContext has already been sealed")
-		}
-		if ic.app != nil {
-			ic.app.checkUIThread("NewResource")
-			if eff := ic.app.effectivePhase(); eff == phaseDisposing || eff == phaseMutatingInPlace {
-				panic(lifecyclePhaseError{op: "NewResource", phase: eff.String()})
-			}
-			if ic.app.isVerifyReadOnly() {
-				panic(lifecyclePhaseError{op: "NewResource", phase: phaseVerifyReadOnly.String()})
-			}
-		}
-		ownerApp = ic.app
-	} else if cx, ok := scope.(*Cx); ok {
-		app := cx.app
-		var p *framePipeline
-		if cx.win != nil {
-			if app == nil {
-				app = cx.win.app
-			}
-			p = cx.win.pipeline
-		}
-		checkWindowStateWriteAllowed(app, p, "NewResource")
-		ownerApp = app
 	}
 
 	var cfg resourceConfig[T]
@@ -664,7 +701,11 @@ func (r *Resource[T]) hasSameLiveOwnedPtr(incoming T) bool {
 }
 
 func (r *Resource[T]) checkOwnedTransfer(op string, incoming T) {
-	if r.hasSameLiveOwnedPtr(incoming) {
+	if r.disposer == nil || !r.trackLivePtr {
+		return
+	}
+	rejectUnsafePointer(incoming)
+	if r.snap.HasData && sameLiveNonZeroPointer(r.snap.Data, incoming) {
 		panic(resourceOwnershipError{op: op})
 	}
 }
@@ -693,6 +734,9 @@ func (r *Resource[T]) disposeValueUI(val T) {
 	fn := r.disposer
 	if fn == nil {
 		return
+	}
+	if r.trackLivePtr {
+		rejectUnsafePointer(val)
 	}
 	if r.app != nil {
 		r.app.withPhase(phaseDisposing, func() {
@@ -734,6 +778,9 @@ func (r *Resource[T]) disposeValueBackground(w *Window, val T) {
 			writeFallback()
 		}
 	}()
+	if r.trackLivePtr {
+		rejectUnsafePointer(val)
+	}
 	fn(val)
 }
 
@@ -852,6 +899,11 @@ func (r *Resource[T]) applyFetchError(run *resourceRunBase, err error, fromPanic
 	if r.isRunStale(run) {
 		return
 	}
+	r.app.beginBatch()
+	completed := false
+	defer func() {
+		r.app.endBatch(completed)
+	}()
 	r.activeRun = nil
 	r.snap = ResourceSnapshot[T]{
 		Phase:   ResourceError,
@@ -863,6 +915,21 @@ func (r *Resource[T]) applyFetchError(run *resourceRunBase, err error, fromPanic
 	if fromPanic && r.win != nil {
 		r.win.reportWindowError(err)
 	}
+	completed = true
+}
+
+func (r *Resource[T]) settlePhaseOnOwnedTransferViolation() {
+	r.activeRun = nil
+	if r.snap.HasData {
+		r.snap = ResourceSnapshot[T]{
+			Phase:   ResourceReady,
+			Data:    r.snap.Data,
+			HasData: true,
+		}
+	} else {
+		r.snap = ResourceSnapshot[T]{Phase: ResourceIdle}
+	}
+	r.src.notifyChanged()
 }
 
 func (r *Resource[T]) applyFetchSuccess(run *resourceRunBase, val T) {
@@ -876,14 +943,8 @@ func (r *Resource[T]) applyFetchSuccess(run *resourceRunBase, val T) {
 	defer func() {
 		r.app.endBatch(completed)
 	}()
-	if r.hasSameLiveOwnedPtr(val) {
-		r.activeRun = nil
-		r.snap = ResourceSnapshot[T]{
-			Phase:   ResourceReady,
-			Data:    r.snap.Data,
-			HasData: true,
-		}
-		r.src.notifyChanged()
+	if r.disposer != nil && r.trackLivePtr && (isUnsafePointerValue(val) || r.hasSameLiveOwnedPtr(val)) {
+		r.settlePhaseOnOwnedTransferViolation()
 		r.checkOwnedTransfer("Resource.fetch", val)
 	}
 	r.activeRun = nil
@@ -980,6 +1041,9 @@ func (r *Resource[T]) Mutate(v T) {
 	}
 	r.checkMethodWriteAllowed("Resource.Mutate")
 	if r.disposed || r.discarded {
+		if r.disposer != nil && r.trackLivePtr {
+			rejectUnsafePointer(v)
+		}
 		r.disposeValueUI(v)
 		return
 	}
@@ -1012,11 +1076,17 @@ func (r *Resource[T]) Mutate(v T) {
 }
 
 // MutateInPlace cancels any active fetch, exits Reloading/Error to ResourceReady,
-// and edits the stored value in place without invoking WithDispose. Even if fn
-// panics, the guard clears and subscribers are notified safely in Ready state
-// (never leaving Reloading with no active run). Panics if fn is nil, during
-// forbidden phases, or if called reentrantly inside MutateInPlace. No-op when r
-// is nil, disposed, discarded, or !HasData.
+// and edits the stored value in place without invoking WithDispose.
+//
+// Under WithDispose, fn MUST edit the existing value in place and MUST NOT
+// replace the top-level pointer/interface identity or overwrite fields holding
+// owned OS handles (use Mutate to transfer a new owned value). Replacing the
+// top-level identity (or storing unsafe.Pointer) restores the original Data and
+// panics Fail-Fast with an ownership error. Even if fn panics, the guard clears
+// and subscribers are notified safely in Ready state (never leaving Reloading
+// with no active run). Panics if fn is nil, during forbidden phases, or if
+// called reentrantly inside MutateInPlace. No-op when r is nil, disposed,
+// discarded, or !HasData.
 func (r *Resource[T]) MutateInPlace(fn func(*T)) {
 	if fn == nil {
 		panic("core: Resource.MutateInPlace requires a non-nil function")
@@ -1045,9 +1115,25 @@ func (r *Resource[T]) MutateInPlace(fn func(*T)) {
 	if !r.activated {
 		r.presetBeforeActivate = true
 	}
+	trackOwned := r.disposer != nil && r.trackLivePtr
+	var origData T
+	if trackOwned {
+		origData = r.snap.Data
+	}
+	var ownershipViolation any
 	r.mutatingInPlace = true
 	func() {
 		defer func() {
+			if trackOwned {
+				if isUnsafe, changed := topLevelOwnedIdentityChanged(origData, r.snap.Data); changed {
+					r.snap.Data = origData
+					if isUnsafe {
+						ownershipViolation = errUnsafePointerDisposeMsg
+					} else {
+						ownershipViolation = resourceOwnershipError{op: "Resource.MutateInPlace"}
+					}
+				}
+			}
 			r.mutatingInPlace = false
 			r.src.notifyChanged()
 		}()
@@ -1055,6 +1141,9 @@ func (r *Resource[T]) MutateInPlace(fn func(*T)) {
 			fn(&r.snap.Data)
 		})
 	}()
+	if ownershipViolation != nil {
+		panic(ownershipViolation)
+	}
 	completed = true
 }
 
@@ -1103,6 +1192,7 @@ func (r *Resource[T]) discard() {
 }
 
 var (
+	_ context.Context                   = ResourceContext{}
 	_ ReadSource[ResourceSnapshot[int]] = (*Resource[int])(nil)
 	_ Source[ResourceSnapshot[int]]     = (*Resource[int])(nil)
 	_ scopedLifecycle                   = (*Resource[int])(nil)

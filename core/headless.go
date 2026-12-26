@@ -586,39 +586,61 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 		}
 		finalized = true
 		var merged any
-		var dropped []extPostItem
 		if app != nil {
-			dropped = app.closeWindowExternalPosts(win)
+			app.closeBarrier.finalizingWinDepth++
 		}
-		merged = mergePanic(merged, app.runDropCallbacksCollectPanic(dropped))
-		hc.closeSettleTimer()
-		hc.closedErrors = hc.collectLiveErrors(hc.closingDupErrors)
-		hc.closedSnapshotReady = true
-		hc.closingDupErrors = nil
-		hc.closingOverlayErrors = nil
-		win.errLedger.reset()
-		win.focus = focusState{}
-		if win.fonts != nil {
-			merged = mergePanic(merged, callRecover(func() {
-				win.fonts.Close()
-			}))
-			win.fonts = nil
-		}
-		if win.pipeline != nil {
-			win.pipeline.fonts = nil
-		}
+		func() {
+			defer func() {
+				if app != nil {
+					app.closeBarrier.finalizingWinDepth--
+				}
+			}()
+			var dropped []extPostItem
+			if app != nil {
+				dropped = app.closeWindowExternalPosts(win)
+			}
+			merged = mergePanic(merged, app.runDropCallbacksCollectPanic(dropped))
+			hc.closeSettleTimer()
+			hc.closedErrors = hc.collectLiveErrors(hc.closingDupErrors)
+			hc.closedSnapshotReady = true
+			hc.closingDupErrors = nil
+			hc.closingOverlayErrors = nil
+			win.errLedger.reset()
+			win.focus = focusState{}
+			if win.fonts != nil {
+				merged = mergePanic(merged, callRecover(func() {
+					win.fonts.Close()
+				}))
+				win.fonts = nil
+			}
+			if win.pipeline != nil {
+				win.pipeline.fonts = nil
+			}
+			if app != nil {
+				app.removeWindow(win)
+				merged = mergePanic(merged, app.notifyWindowRemovedCollectPanic(win))
+			}
+		}()
 		if app != nil {
-			app.removeWindow(win)
-			merged = mergePanic(merged, app.notifyWindowRemovedCollectPanic(win))
 			if closeOwnedApp {
 				merged = mergePanic(merged, callRecover(app.closeApp))
 			}
+			merged = mergePanic(merged, app.drainPendingCloseAppAfterFinalize())
 		}
 		return merged
 	}
 
 	app.beginBatch()
 	wasDrainingUnmounts := pipe != nil && pipe.lifecycle.drainingUnmounts
+	if pipe != nil && wasDrainingUnmounts {
+		// Pre-register finalizeClose BEFORE running nested slot unmounts so any nested
+		// OnUnmount calling closeApp() queues strictly after this window's finalizeClose.
+		pipe.lifecycle.onUnmountBatchDone = append(pipe.lifecycle.onUnmountBatchDone, func(outerPanicking bool) {
+			if pv := finalizeClose(outerPanicking); pv != nil {
+				panic(pv)
+			}
+		})
+	}
 	var closePanic any
 	completed := false
 	defer func() {
@@ -627,13 +649,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 			outerPanic = recover()
 		}
 		merged := mergePanic(closePanic, outerPanic)
-		if pipe != nil && wasDrainingUnmounts {
-			pipe.lifecycle.onUnmountBatchDone = append(pipe.lifecycle.onUnmountBatchDone, func(outerPanicking bool) {
-				if pv := finalizeClose(outerPanicking); pv != nil {
-					panic(pv)
-				}
-			})
-		} else {
+		if pipe == nil || !wasDrainingUnmounts {
 			if pipe != nil {
 				pipe.lifecycle.drainingUnmounts = false
 			}

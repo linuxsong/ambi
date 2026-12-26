@@ -68,6 +68,14 @@ type extPostItem struct {
 	onDrop       func()
 }
 
+func (item extPostItem) isEmpty() bool {
+	return item.fn == nil && item.cxFn == nil && item.onDrop == nil
+}
+
+func (item extPostItem) shouldDropOnWindowClose(win *Window, drainedToZero bool) bool {
+	return item.win == win || (drainedToZero && item.bgDiagnostic)
+}
+
 func (a *App) signalExtWake() {
 	if a == nil || a.extWakeCh == nil {
 		return
@@ -97,7 +105,7 @@ func (a *App) postExternal(fn func()) bool {
 		a.postMu.Unlock()
 		return false
 	}
-	a.extPostQueue = append(a.extPostQueue, extPostItem{fn: fn})
+	a.extPosts.queue = append(a.extPosts.queue, extPostItem{fn: fn})
 	a.postMu.Unlock()
 	a.signalExtWake()
 	return true
@@ -112,7 +120,7 @@ func (a *App) postExternalForWindow(w *Window, fn func(), onDrop func()) bool {
 		a.postMu.Unlock()
 		return false
 	}
-	a.extPostQueue = append(a.extPostQueue, extPostItem{
+	a.extPosts.queue = append(a.extPosts.queue, extPostItem{
 		win:    w,
 		fn:     fn,
 		onDrop: onDrop,
@@ -132,7 +140,7 @@ func (a *App) postExternalCxForWindow(w *Window, slot *componentSlot, ownerNodeI
 		a.postMu.Unlock()
 		return false
 	}
-	a.extPostQueue = append(a.extPostQueue, extPostItem{
+	a.extPosts.queue = append(a.extPosts.queue, extPostItem{
 		win:         w,
 		slot:        slot,
 		ownerNodeID: ownerNodeID,
@@ -153,7 +161,7 @@ func (a *App) postBackgroundDiagnostic(fn func(), onDrop func()) bool {
 		a.postMu.Unlock()
 		return false
 	}
-	a.extPostQueue = append(a.extPostQueue, extPostItem{
+	a.extPosts.queue = append(a.extPosts.queue, extPostItem{
 		bgDiagnostic: true,
 		fn:           fn,
 		onDrop:       onDrop,
@@ -298,6 +306,48 @@ func (a *App) isAlive() bool {
 	return alive
 }
 
+func (a *App) extractMatchingDrainBatchLocked(win *Window, drainedToZero bool, dst []extPostItem) []extPostItem {
+	if !a.extPosts.draining || a.extPosts.drainHead >= len(a.extPosts.drainBatch) {
+		return dst
+	}
+	for i := a.extPosts.drainHead; i < len(a.extPosts.drainBatch); i++ {
+		item := a.extPosts.drainBatch[i]
+		if item.isEmpty() {
+			continue
+		}
+		if item.shouldDropOnWindowClose(win, drainedToZero) {
+			a.extPosts.drainBatch[i] = extPostItem{}
+			if item.onDrop != nil {
+				dst = append(dst, item)
+			}
+		}
+	}
+	return dst
+}
+
+func (a *App) extractMatchingQueueLocked(win *Window, drainedToZero bool, dst []extPostItem) []extPostItem {
+	if len(a.extPosts.queue) == 0 {
+		return dst
+	}
+	kept := a.extPosts.queue[:0]
+	for i := range a.extPosts.queue {
+		item := a.extPosts.queue[i]
+		a.extPosts.queue[i] = extPostItem{}
+		if item.shouldDropOnWindowClose(win, drainedToZero) {
+			if item.onDrop != nil {
+				dst = append(dst, item)
+			}
+			continue
+		}
+		kept = append(kept, item)
+	}
+	a.extPosts.queue = kept
+	if len(a.extPosts.queue) == 0 {
+		a.extPosts.queue = nil
+	}
+	return dst
+}
+
 func (a *App) closeWindowExternalPosts(win *Window) []extPostItem {
 	if a == nil || win == nil {
 		return nil
@@ -315,24 +365,8 @@ func (a *App) closeWindowExternalPosts(win *Window) []extPostItem {
 		}
 	}
 	var dropped []extPostItem
-	if len(a.extPostQueue) > 0 {
-		kept := a.extPostQueue[:0]
-		for i := range a.extPostQueue {
-			item := a.extPostQueue[i]
-			a.extPostQueue[i] = extPostItem{}
-			if item.win == win || (drainedToZero && item.bgDiagnostic) {
-				if item.onDrop != nil {
-					dropped = append(dropped, item)
-				}
-				continue
-			}
-			kept = append(kept, item)
-		}
-		a.extPostQueue = kept
-		if len(a.extPostQueue) == 0 {
-			a.extPostQueue = nil
-		}
-	}
+	dropped = a.extractMatchingDrainBatchLocked(win, drainedToZero, dropped)
+	dropped = a.extractMatchingQueueLocked(win, drainedToZero, dropped)
 	a.postMu.Unlock()
 	return dropped
 }
@@ -367,10 +401,13 @@ func collectDropCallbacks(rem []extPostItem) []extPostItem {
 
 func (a *App) requeueLiveExternalItemsLocked(rem []extPostItem) []extPostItem {
 	var toDrop []extPostItem
-	live := make([]extPostItem, 0, len(rem)+len(a.extPostQueue))
+	live := make([]extPostItem, 0, len(rem)+len(a.extPosts.queue))
 	for i := range rem {
 		item := rem[i]
 		rem[i] = extPostItem{}
+		if item.isEmpty() {
+			continue
+		}
 		dropWin := item.win != nil && item.win.async.closedAtomic.Load()
 		dropDiag := item.bgDiagnostic && a.drainableWinCount == 0
 		if dropWin || dropDiag {
@@ -382,17 +419,22 @@ func (a *App) requeueLiveExternalItemsLocked(rem []extPostItem) []extPostItem {
 		live = append(live, item)
 	}
 	if len(live) > 0 {
-		live = append(live, a.extPostQueue...)
-		a.extPostQueue = live
+		live = append(live, a.extPosts.queue...)
+		a.extPosts.queue = live
 	}
 	return toDrop
 }
 
-func (a *App) requeueOrDropExternalBatch(rem []extPostItem) []extPostItem {
+func (a *App) finishDrainExternalPostsLocked() []extPostItem {
 	var toDrop []extPostItem
 	a.postMu.Lock()
-	a.extDraining = false
-	if len(rem) > 0 {
+	batch := a.extPosts.drainBatch
+	head := a.extPosts.drainHead
+	a.extPosts.drainBatch = nil
+	a.extPosts.drainHead = 0
+	a.extPosts.draining = false
+	if head < len(batch) {
+		rem := batch[head:]
 		if a.lifeState == appClosed {
 			toDrop = collectDropCallbacks(rem)
 		} else {
@@ -401,6 +443,23 @@ func (a *App) requeueOrDropExternalBatch(rem []extPostItem) []extPostItem {
 	}
 	a.postMu.Unlock()
 	return toDrop
+}
+
+func (a *App) popNextDrainExternalItem() (extPostItem, bool) {
+	a.postMu.Lock()
+	defer a.postMu.Unlock()
+	batch := a.extPosts.drainBatch
+	for a.extPosts.drainHead < len(batch) {
+		idx := a.extPosts.drainHead
+		a.extPosts.drainHead++
+		item := batch[idx]
+		batch[idx] = extPostItem{}
+		if item.isEmpty() {
+			continue
+		}
+		return item, true
+	}
+	return extPostItem{}, false
 }
 
 func (a *App) runExternalPostItem(item extPostItem) {
@@ -419,16 +478,16 @@ func (a *App) drainExternalPosts() {
 		return
 	}
 	a.postMu.Lock()
-	if a.lifeState == appClosed || a.extDraining || len(a.extPostQueue) == 0 {
+	if a.lifeState == appClosed || a.extPosts.draining || len(a.extPosts.queue) == 0 {
 		a.postMu.Unlock()
 		return
 	}
-	batch := a.extPostQueue
-	a.extPostQueue = nil
-	a.extDraining = true
+	a.extPosts.drainBatch = a.extPosts.queue
+	a.extPosts.queue = nil
+	a.extPosts.drainHead = 0
+	a.extPosts.draining = true
 	a.postMu.Unlock()
 
-	nextIdx := 0
 	completed := false
 	abortedByClose := false
 	defer func() {
@@ -437,27 +496,25 @@ func (a *App) drainExternalPosts() {
 		if panicking {
 			activePanic = recover()
 		}
-		var rem []extPostItem
-		if nextIdx < len(batch) {
-			rem = batch[nextIdx:]
-		}
-		toDrop := a.requeueOrDropExternalBatch(rem)
+		toDrop := a.finishDrainExternalPostsLocked()
 		dropPanic := a.runDropCallbacksCollectPanic(toDrop)
 		if finalPanic := mergePanic(activePanic, dropPanic); finalPanic != nil {
 			panic(finalPanic)
 		}
 	}()
 
-	for i := range batch {
+	for {
 		select {
 		case <-a.closedCh:
 			abortedByClose = true
 			return
 		default:
 		}
-		item := batch[i]
-		batch[i] = extPostItem{}
-		nextIdx = i + 1
+		item, ok := a.popNextDrainExternalItem()
+		if !ok {
+			completed = true
+			return
+		}
 		if item.win != nil && (item.win.closed || item.win.async.closedAtomic.Load()) {
 			if pv := a.runSingleDropCallback(item); pv != nil {
 				panic(pv)
@@ -466,7 +523,6 @@ func (a *App) drainExternalPosts() {
 		}
 		a.runExternalPostItem(item)
 	}
-	completed = true
 }
 
 func (a *App) isExtDraining() bool {
@@ -474,7 +530,7 @@ func (a *App) isExtDraining() bool {
 		return false
 	}
 	a.postMu.Lock()
-	draining := a.extDraining
+	draining := a.extPosts.draining
 	a.postMu.Unlock()
 	return draining
 }
@@ -540,6 +596,11 @@ func (a *App) findDrainingUnmountWindow() *Window {
 }
 
 func (a *App) deferOrFinishCloseApp(firstPanic any) {
+	if a.closeBarrier.finalizingWinDepth > 0 {
+		a.closeBarrier.pendingCloseApp = true
+		a.closeBarrier.pendingPanic = mergePanic(a.closeBarrier.pendingPanic, firstPanic)
+		return
+	}
 	if drainWin := a.findDrainingUnmountWindow(); drainWin != nil {
 		drainWin.pipeline.lifecycle.onUnmountBatchDone = append(drainWin.pipeline.lifecycle.onUnmountBatchDone, func(bool) {
 			a.deferOrFinishCloseApp(firstPanic)
@@ -547,6 +608,30 @@ func (a *App) deferOrFinishCloseApp(firstPanic any) {
 		return
 	}
 	a.finishCloseApp(firstPanic)
+}
+
+func (a *App) drainPendingCloseAppAfterFinalize() any {
+	if a == nil || a.closeBarrier.finalizingWinDepth > 0 || !a.closeBarrier.pendingCloseApp {
+		return nil
+	}
+	pendingPanic := a.closeBarrier.pendingPanic
+	a.closeBarrier.pendingCloseApp = false
+	a.closeBarrier.pendingPanic = nil
+	return callRecover(func() {
+		a.deferOrFinishCloseApp(pendingPanic)
+	})
+}
+
+func (a *App) extractAllExternalPostsOnCloseLocked() []extPostItem {
+	var dropped []extPostItem
+	if a.extPosts.draining && a.extPosts.drainHead < len(a.extPosts.drainBatch) {
+		dropped = append(dropped, collectDropCallbacks(a.extPosts.drainBatch[a.extPosts.drainHead:])...)
+	}
+	if len(a.extPosts.queue) > 0 {
+		dropped = append(dropped, collectDropCallbacks(a.extPosts.queue)...)
+		a.extPosts.queue = nil
+	}
+	return dropped
 }
 
 func (a *App) finishCloseApp(firstPanic any) {
@@ -562,8 +647,7 @@ func (a *App) finishCloseApp(firstPanic any) {
 	close(a.closedCh)
 	hooks := a.agentHooks
 	a.agentHooks = nil
-	dropped := a.extPostQueue
-	a.extPostQueue = nil
+	dropped := a.extractAllExternalPostsOnCloseLocked()
 	a.bindings = nil
 	a.actions = nil
 	a.actionHandlers = nil
@@ -590,12 +674,12 @@ func (a *App) finishCloseApp(firstPanic any) {
 		}
 	}
 
+	dropPanic := a.runDropCallbacksCollectPanic(dropped)
 	var hookPanic any
 	for _, entry := range hooks {
 		hookPanic = mergePanic(hookPanic, callRecover(entry.hook.OnAppClosing))
 	}
-	dropPanic := a.runDropCallbacksCollectPanic(dropped)
-	if finalPanic := mergePanic(mergePanic(firstPanic, hookPanic), dropPanic); finalPanic != nil {
+	if finalPanic := mergePanic(mergePanic(firstPanic, dropPanic), hookPanic); finalPanic != nil {
 		panic(finalPanic)
 	}
 }

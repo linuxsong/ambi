@@ -121,7 +121,8 @@ func TestWindowRunNegativeNestingAndWake(t *testing.T) {
 		t.Fatal("Window.Run(nil) must return false")
 	}
 
-	// Forbidden phases.
+	// Forbidden phases (phaseDraining and timers.draining are intentionally allowed
+	// for cross-window Window.Run, while frame/settle/advance stay blocked).
 	forbiddenPhases := []framePhase{
 		phaseBuild,
 		phaseComputed,
@@ -129,7 +130,6 @@ func TestWindowRunNegativeNestingAndWake(t *testing.T) {
 		phasePaint,
 		phaseMeasure,
 		phaseVerifyReadOnly,
-		phaseDraining,
 		phaseDisposing,
 		phaseMutatingInPlace,
 	}
@@ -141,18 +141,51 @@ func TestWindowRunNegativeNestingAndWake(t *testing.T) {
 		})
 	}
 
-	// Sibling producingFrame and draining timers block Window.Run.
+	// Sibling producingFrame blocks Window.Run.
 	hc2.win.pipeline.producingFrame = true
 	assertLifecycleOpPhase(t, "Window.Run", "producingFrame", func() {
 		hc1.win.Run(func(*Cx) {})
 	})
 	hc2.win.pipeline.producingFrame = false
 
-	hc2.win.timers.draining = true
-	assertLifecycleOpPhase(t, "Window.Run", phaseDraining.String(), func() {
-		hc1.win.Run(func(*Cx) {})
-	})
-	hc2.win.timers.draining = false
+	// Cross-window Window.Run is allowed inside OnMount, Effect, and Cx.After,
+	// while Frame/Settle/Advance remain blocked with phaseDraining.
+	crossRan := make([]string, 0, 3)
+	var afterFired bool
+	hcCross := newAsyncTestHeadless(t, Mount(func(ic *InitContext) *mountHookComp {
+		Effect(ic, func(cx *Cx) func() {
+			if !hc2.win.Run(func(*Cx) { crossRan = append(crossRan, "effect") }) {
+				t.Error("cross-window Window.Run inside Effect returned false")
+			}
+			assertLifecycleOpPhase(t, "Window.Run", phaseDraining.String(), func() { hc2.Frame() })
+			assertLifecycleOpPhase(t, "Window.Settle", phaseDraining.String(), func() { hc2.Settle() })
+			assertLifecycleOpPhase(t, "Window.Advance", phaseDraining.String(), func() { hc2.Advance(time.Millisecond) })
+			return nil
+		})
+		return &mountHookComp{onMount: func(cx *Cx) {
+			if !hc2.win.Run(func(*Cx) { crossRan = append(crossRan, "mount") }) {
+				t.Error("cross-window Window.Run inside OnMount returned false")
+			}
+			assertLifecycleOpPhase(t, "Window.Run", phaseDraining.String(), func() { hc2.Frame() })
+			assertLifecycleOpPhase(t, "Window.Settle", phaseDraining.String(), func() { hc2.Settle() })
+			assertLifecycleOpPhase(t, "Window.Advance", phaseDraining.String(), func() { hc2.Advance(time.Millisecond) })
+			cx.After(time.Millisecond, func(*Cx) {
+				afterFired = true
+				if !hc2.win.Run(func(*Cx) { crossRan = append(crossRan, "after") }) {
+					t.Error("cross-window Window.Run inside Cx.After returned false")
+				}
+				assertLifecycleOpPhase(t, "Window.Run", phaseDraining.String(), func() { hc2.Frame() })
+				assertLifecycleOpPhase(t, "Window.Settle", phaseDraining.String(), func() { hc2.Settle() })
+				assertLifecycleOpPhase(t, "Window.Advance", phaseDraining.String(), func() { hc2.Advance(time.Millisecond) })
+			})
+		}}
+	}), app)
+	hcCross.EnableManualClock()
+	hcCross.Advance(2 * time.Millisecond)
+	if !afterFired || !slices.Equal(crossRan, []string{"mount", "effect", "after"}) {
+		t.Fatalf("cross-window Window.Run in draining callbacks: afterFired=%v crossRan=%v", afterFired, crossRan)
+	}
+	hcCross.Close()
 
 	// 32 nested Window.Run calls (ping-pong across sibling windows) succeed; 33rd fails with diagnostic error.
 	maxReached := 0
@@ -479,16 +512,16 @@ func TestHandleLifecycleMigrationAndZeroAlloc(t *testing.T) {
 		t.Fatalf("closed Handle.Update allocs = %v, want 0", allocs)
 	}
 
-	// Active Handle.Update with reused fn and pre-sized extPostQueue: 0 allocs/op.
+	// Active Handle.Update with reused fn and pre-sized extPosts.queue: 0 allocs/op.
 	var liveH *Handle
 	hcFail.win.Run(func(cx *Cx) { liveH = cx.Handle() })
 	hcFail.app.postMu.Lock()
-	hcFail.app.extPostQueue = make([]extPostItem, 0, 128)
+	hcFail.app.extPosts.queue = make([]extPostItem, 0, 128)
 	hcFail.app.postMu.Unlock()
 	if allocs := testing.AllocsPerRun(50, func() {
 		_ = liveH.Update(noopFn)
 		hcFail.app.postMu.Lock()
-		hcFail.app.extPostQueue = hcFail.app.extPostQueue[:0]
+		hcFail.app.extPosts.queue = hcFail.app.extPosts.queue[:0]
 		hcFail.app.postMu.Unlock()
 	}); allocs != 0 {
 		t.Fatalf("active steady-state Handle.Update allocs = %v, want 0", allocs)
@@ -787,6 +820,36 @@ func TestCxTaskLifecycleOrderingPanicsAndRace(t *testing.T) {
 	if stillQueued {
 		t.Fatal("clearLatestSlot onDrop did not clear queued latest slot on window close")
 	}
+
+	// onNeedsFrame panic during TaskContext.UpdateLatest must still release publishing count
+	// via defer e.endPublish() so finishWorker never deadlocks.
+	hcWakePanic := newAsyncTestHeadless(t, Div(), nil)
+	hcWakePanic.win.setOnNeedsFrame(func() { panic("wake-boom") })
+	wakeTCCh := make(chan TaskContext, 1)
+	wakeDone := make(chan struct{})
+	hcWakePanic.win.Run(func(cx *Cx) {
+		cx.Task("wake-panic", func(ctx TaskContext) func(*Cx) {
+			wakeTCCh <- ctx
+			<-wakeDone
+			return nil
+		})
+	})
+	wakeTC := <-wakeTCCh
+	if pv := callRecover(func() { _ = wakeTC.UpdateLatest(func(*Cx) {}) }); pv != "wake-boom" {
+		t.Fatalf("UpdateLatest onNeedsFrame panic = %v, want wake-boom", pv)
+	}
+	wakeTC.entry.mu.Lock()
+	pubAfterPanic := wakeTC.entry.publishing
+	wakeTC.entry.mu.Unlock()
+	if pubAfterPanic != 0 {
+		t.Fatalf("publishing count leaked after onNeedsFrame panic: %d", pubAfterPanic)
+	}
+	hcWakePanic.win.setOnNeedsFrame(nil)
+	close(wakeDone)
+	waitUntil(t, 2*time.Second, func() bool {
+		hcWakePanic.app.drainExternalPosts()
+		return hcWakePanic.win.async.pending.Load() == 0
+	}, "wake-panic worker finished without deadlock")
 }
 
 func TestPhaseDisposingFullEntryMatrix(t *testing.T) {
@@ -968,6 +1031,22 @@ func TestPhaseDisposingFullEntryMatrix(t *testing.T) {
 			{"Window.Settle", func() { hc.Settle() }},
 			{"Window.Close", func() { hc.Close() }},
 			{"App.Close", func() { app.closeApp() }},
+			{"Effect", func() { Effect(mountedCx, func(*Cx) func() { return nil }) }},
+			{"Effect", func() { Effect(&InitContext{app: app}, func(*Cx) func() { return nil }) }},
+			{"NewResource", func() {
+				_ = NewResource(
+					mountedCx,
+					func(ReadContext) (int, bool) { return 1, true },
+					func(ResourceContext, int) (int, error) { return 1, nil },
+				)
+			}},
+			{"NewResource", func() {
+				_ = NewResource(
+					&InitContext{app: app},
+					func(ReadContext) (int, bool) { return 1, true },
+					func(ResourceContext, int) (int, error) { return 1, nil },
+				)
+			}},
 		}
 		for _, tc := range checks {
 			assertLifecycleOpPhase(t, tc.op, phaseDisposing.String(), tc.fn)
@@ -1117,6 +1196,82 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 		}
 	})
 
+	// 2b. Reentrant hc.Close() inside A.OnUnmount triggers nested B.OnUnmount calling app.closeApp();
+	//     ordering MUST be: A.OnUnmount -> B.OnUnmount -> all OnWindowRemoved -> all OnAppClosing.
+	t.Run("reentrant_unmount_close_and_nested_closeApp_order", func(t *testing.T) {
+		app := NewApp()
+		var seq []string
+		_, _ = corebridge.AppBridge(app).AttachAgentHook(&asyncTestAgentHook{
+			onRemoved: func(any) { seq = append(seq, "H1-removed") },
+			onClosing: func() { seq = append(seq, "H1-closing") },
+		})
+		_, _ = corebridge.AppBridge(app).AttachAgentHook(&asyncTestAgentHook{
+			onRemoved: func(any) { seq = append(seq, "H2-removed") },
+			onClosing: func() { seq = append(seq, "H2-closing") },
+		})
+
+		showA := NewState(true)
+		var hc *headlessCore
+		hc = newHeadlessCore(corebridge.HeadlessConfig{
+			App: app,
+			Root: Func(func(cx *Cx) Element {
+				var elA Element
+				if showA.Get(cx) {
+					elA = Mount(func(*InitContext) *orderUnmountComp {
+						return &orderUnmountComp{onUnmount: func() {
+							seq = append(seq, "A-unmount")
+							hc.Close()
+						}}
+					})
+				}
+				elB := Mount(func(*InitContext) *orderUnmountComp {
+					return &orderUnmountComp{onUnmount: func() {
+						seq = append(seq, "B-unmount")
+						app.closeApp()
+					}}
+				})
+				return Column(elA, elB)
+			}),
+		})
+
+		showA.Set(false)
+		hc.Frame()
+		want := []string{"A-unmount", "B-unmount", "H1-removed", "H2-removed", "H1-closing", "H2-closing"}
+		if !slices.Equal(seq, want) {
+			t.Fatalf("nested unmount closeApp sequence = %v, want %v", seq, want)
+		}
+	})
+
+	// 2c. Reentrant app.closeApp() inside H1.OnWindowRemoved defers OnAppClosing until H2.OnWindowRemoved completes.
+	t.Run("reentrant_closeApp_inside_onWindowRemoved_fanout", func(t *testing.T) {
+		app := NewApp()
+		var seq []string
+		_, _ = corebridge.AppBridge(app).AttachAgentHook(&asyncTestAgentHook{
+			onRemoved: func(any) {
+				seq = append(seq, "H1-removed")
+				app.closeApp()
+			},
+			onClosing: func() { seq = append(seq, "H1-closing") },
+		})
+		_, _ = corebridge.AppBridge(app).AttachAgentHook(&asyncTestAgentHook{
+			onRemoved: func(any) { seq = append(seq, "H2-removed") },
+			onClosing: func() { seq = append(seq, "H2-closing") },
+		})
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			App: app,
+			Root: Mount(func(*InitContext) *orderUnmountComp {
+				return &orderUnmountComp{onUnmount: func() {
+					seq = append(seq, "unmount")
+				}}
+			}),
+		})
+		hc.Close()
+		want := []string{"unmount", "H1-removed", "H2-removed", "H1-closing", "H2-closing"}
+		if !slices.Equal(seq, want) {
+			t.Fatalf("OnWindowRemoved closeApp fanout sequence = %v, want %v", seq, want)
+		}
+	})
+
 	// 3. Hook fanout & onDrop continue after first panic; uncatchable panic beats ordinary panic via mergePanic.
 	t.Run("hook_and_drop_panic_precedence", func(t *testing.T) {
 		app1 := NewApp()
@@ -1129,7 +1284,7 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 			onClosing: func() { hook2Ran = true; panic("hook-second") },
 		})
 		app1.postMu.Lock()
-		app1.extPostQueue = append(app1.extPostQueue, extPostItem{
+		app1.extPosts.queue = append(app1.extPosts.queue, extPostItem{
 			onDrop: func() {
 				dropRan = true
 				panic(lifecyclePhaseError{op: "drop", phase: "Disposing"})
@@ -1144,27 +1299,28 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 			t.Fatalf("expected uncatchable panic to beat ordinary panic, got %T (%v)", got, got)
 		}
 
-		// Ordinary + ordinary preserves first ordinary panic.
+		// Ordinary + ordinary preserves first ordinary panic (onDrop runs before OnAppClosing).
 		app2 := NewApp()
 		_, _ = corebridge.AppBridge(app2).AttachAgentHook(&asyncTestAgentHook{
-			onClosing: func() { panic("first-ordinary") },
+			onClosing: func() { panic("hook-ordinary") },
 		})
 		app2.postMu.Lock()
-		app2.extPostQueue = append(app2.extPostQueue, extPostItem{
-			onDrop: func() { panic("second-ordinary") },
+		app2.extPosts.queue = append(app2.extPosts.queue, extPostItem{
+			onDrop: func() { panic("drop-ordinary") },
 		})
 		app2.postMu.Unlock()
-		if got2 := callRecover(app2.closeApp); got2 != "first-ordinary" {
-			t.Fatalf("ordinary+ordinary = %v, want first-ordinary", got2)
+		if got2 := callRecover(app2.closeApp); got2 != "drop-ordinary" {
+			t.Fatalf("ordinary+ordinary = %v, want drop-ordinary", got2)
 		}
 	})
 
 	// 4. drainExternalPosts §0.0 #6: nextIdx off-by-one & panicking vs abortedByClose.
 	t.Run("drain_external_posts_nextIdx_and_panicking", func(t *testing.T) {
-		// Case A: first item closes app normally (abortedByClose=true, panicking=false); second item onDrop panic must propagate.
+		// Case A: first item closes app normally; closeApp synchronously extracts & drops second item
+		// and propagates its onDrop panic.
 		appA := NewApp()
 		appA.postMu.Lock()
-		appA.extPostQueue = append(appA.extPostQueue,
+		appA.extPosts.queue = append(appA.extPosts.queue,
 			extPostItem{fn: func() { appA.closeApp() }},
 			extPostItem{onDrop: func() { panic("drop-after-normal-close") }},
 		)
@@ -1173,25 +1329,37 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 			t.Fatalf("Case A panic = %v, want drop-after-normal-close", got)
 		}
 
-		// Case B: first item closes app then panics (panicking=true); ordinary onDrop panic must not clobber active panic.
+		// Case B: first item marks peer window closed then panics (panicking=true);
+		// defer requeueLiveExternalItemsLocked runs second item's ordinary onDrop panic without clobbering active panic.
 		appB := NewApp()
+		defer appB.closeApp()
+		peerWinB := &Window{app: appB}
 		dropBRan := false
 		appB.postMu.Lock()
-		appB.extPostQueue = append(appB.extPostQueue,
-			extPostItem{fn: func() { appB.closeApp(); panic("first-active-boom") }},
-			extPostItem{onDrop: func() { dropBRan = true; panic("secondary-drop-boom") }},
+		appB.extPosts.queue = append(appB.extPosts.queue,
+			extPostItem{fn: func() {
+				peerWinB.async.closedAtomic.Store(true)
+				panic("first-active-boom")
+			}},
+			extPostItem{win: peerWinB, onDrop: func() { dropBRan = true; panic("secondary-drop-boom") }},
 		)
 		appB.postMu.Unlock()
 		if got := callRecover(appB.drainExternalPosts); !dropBRan || got != "first-active-boom" {
 			t.Fatalf("Case B: dropRan=%v panic=%v, want true/first-active-boom", dropBRan, got)
 		}
 
-		// Case C: first item closes app then panics ordinary; second item onDrop throws uncatchable -> uncatchable wins.
+		// Case C: first item marks peer window closed then panics ordinary;
+		// second item's onDrop throws uncatchable -> uncatchable wins via mergePanic.
 		appC := NewApp()
+		defer appC.closeApp()
+		peerWinC := &Window{app: appC}
 		appC.postMu.Lock()
-		appC.extPostQueue = append(appC.extPostQueue,
-			extPostItem{fn: func() { appC.closeApp(); panic("ordinary-active") }},
-			extPostItem{onDrop: func() { panic(lifecyclePhaseError{op: "drop", phase: "Disposing"}) }},
+		appC.extPosts.queue = append(appC.extPosts.queue,
+			extPostItem{fn: func() {
+				peerWinC.async.closedAtomic.Store(true)
+				panic("ordinary-active")
+			}},
+			extPostItem{win: peerWinC, onDrop: func() { panic(lifecyclePhaseError{op: "drop", phase: "Disposing"}) }},
 		)
 		appC.postMu.Unlock()
 		if got := callRecover(appC.drainExternalPosts); !isUncatchablePanic(got) {
@@ -1233,6 +1401,108 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 			})
 		}
 		wg.Wait()
+	})
+}
+
+func TestDrainExternalPostsInBatchCloseExtractsRemainingAndBgDiag(t *testing.T) {
+	// Case A (ownsApp == false): same drain batch contains [Post(hc.Close), bgDiagnostic(headless)].
+	// hc.Close() must extract and drop the in-batch bgDiagnostic synchronously:
+	// onDrop runs exactly once, App.OnError and stderr stay silent.
+	t.Run("shared_app_in_batch_close_extracts_bg_diagnostic", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+		var buf bytes.Buffer
+		app.setStderrOut(&buf)
+		var onErrCount int
+		app.OnError(func(error) { onErrCount++ })
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div()})
+		var diagFnRan, diagDropRan, winDropRan int
+		var dropSeenOnCloseReturn bool
+
+		if !hc.win.Post(func(*Cx) {
+			hc.Close()
+			dropSeenOnCloseReturn = diagDropRan == 1 && winDropRan == 1
+		}) {
+			t.Fatal("Post(hc.Close) rejected")
+		}
+		if !app.postExternalForWindow(hc.win, func() {
+			t.Error("same-window item after hc.Close must not run")
+		}, func() {
+			winDropRan++
+		}) {
+			t.Fatal("postExternalForWindow rejected")
+		}
+		if !app.postBackgroundDiagnostic(func() {
+			diagFnRan++
+			app.recordAppError(errors.New("must-not-deliver"))
+		}, func() {
+			diagDropRan++
+			// Headless fallback stays silent on stderr.
+		}) {
+			t.Fatal("postBackgroundDiagnostic rejected")
+		}
+
+		app.drainExternalPosts()
+		if !dropSeenOnCloseReturn || diagFnRan != 0 || diagDropRan != 1 || winDropRan != 1 {
+			t.Fatalf("Case A: onCloseReturn=%v diagFn=%d diagDrop=%d winDrop=%d", dropSeenOnCloseReturn, diagFnRan, diagDropRan, winDropRan)
+		}
+		if onErrCount != 0 || buf.Len() != 0 {
+			t.Fatalf("Case A unexpected diagnostics: onErr=%d stderr=%q", onErrCount, buf.String())
+		}
+	})
+
+	// Case B (ownsApp == true): same drain batch contains [Post(hc.Close), fetchSuccess(val, pending), appItem(onDrop)].
+	// At OnWindowRemoved, OnAppClosing, and hc.Close() return, val.closeCount == 1 && pending == 0,
+	// and appItem onDrop runs strictly before OnAppClosing with zero double-drops.
+	t.Run("owned_app_in_batch_close_disposes_before_hooks_and_return", func(t *testing.T) {
+		hc := newHeadlessCore(corebridge.HeadlessConfig{Root: Div()})
+		app := hc.app
+		val := &ownedRes{id: 42}
+		hc.win.async.pending.Add(1)
+
+		var winDropCount, appDropCount int
+		var removedOK, closingOK, returnOK bool
+		_, _ = corebridge.AppBridge(app).AttachAgentHook(&asyncTestAgentHook{
+			onRemoved: func(any) {
+				removedOK = val.closeCount.Load() == 1 && hc.win.async.pending.Load() == 0 && winDropCount == 1
+			},
+			onClosing: func() {
+				closingOK = val.closeCount.Load() == 1 && hc.win.async.pending.Load() == 0 && appDropCount == 1
+			},
+		})
+
+		if !hc.win.Post(func(*Cx) {
+			hc.Close()
+			returnOK = val.closeCount.Load() == 1 && hc.win.async.pending.Load() == 0 && winDropCount == 1 && appDropCount == 1
+		}) {
+			t.Fatal("Post(hc.Close) rejected")
+		}
+		if !app.postExternalForWindow(hc.win, func() {
+			t.Error("in-batch fetch delivery must not run after hc.Close")
+		}, func() {
+			winDropCount++
+			_ = val.Close()
+			hc.win.async.pending.Add(-1)
+		}) {
+			t.Fatal("postExternalForWindow rejected")
+		}
+		app.postMu.Lock()
+		app.extPosts.queue = append(app.extPosts.queue, extPostItem{
+			fn: func() { t.Error("in-batch app item must not run after closeApp") },
+			onDrop: func() {
+				appDropCount++
+			},
+		})
+		app.postMu.Unlock()
+
+		app.drainExternalPosts()
+		if !removedOK || !closingOK || !returnOK {
+			t.Fatalf("Case B invariants failed: removedOK=%v closingOK=%v returnOK=%v", removedOK, closingOK, returnOK)
+		}
+		if val.closeCount.Load() != 1 || winDropCount != 1 || appDropCount != 1 {
+			t.Fatalf("Case B counts: val.close=%d winDrop=%d appDrop=%d, want 1/1/1", val.closeCount.Load(), winDropCount, appDropCount)
+		}
 	})
 }
 

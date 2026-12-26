@@ -132,19 +132,19 @@ func TestSettleAsyncTimerReuseTimeoutAndBoundaryRecheck(t *testing.T) {
 		t.Fatal("hc.Close() must nil out settleTimer")
 	}
 
-	// 3. Final re-check at deadline boundary avoids false-positive timeout when work completes right before timer fires.
+	// 3. Final re-check at deadline boundary (D3612): pending drops to 0 WITHOUT
+	//    signaling extWakeCh, forcing select to take case <-timer.C: and hit the
+	//    if hc.settleAsyncDone(hitLimit, aborted) { return } re-check branch.
 	hcEdge := newAsyncTestHeadless(t, Div(), nil)
-	hcEdge.settleAsyncTimeout = 25 * time.Millisecond
-	completedEdge := false
-	hcEdge.win.Run(func(cx *Cx) {
-		cx.Task("edge", func(ctx TaskContext) func(*Cx) {
-			time.Sleep(10 * time.Millisecond)
-			return func(*Cx) { completedEdge = true }
-		})
+	hcEdge.settleAsyncTimeout = 15 * time.Millisecond
+	hcEdge.win.async.pending.Add(1)
+	doneTimer := time.AfterFunc(5*time.Millisecond, func() {
+		hcEdge.win.async.pending.Add(-1)
 	})
+	defer doneTimer.Stop()
 	hcEdge.Settle()
-	if !completedEdge {
-		t.Fatal("edge task must complete before timeout")
+	if hcEdge.win.async.pending.Load() != 0 {
+		t.Fatalf("edge pending = %d, want 0", hcEdge.win.async.pending.Load())
 	}
 	for _, err := range hcEdge.Errors() {
 		if errors.Is(err, errHeadlessSettleTimeout) {

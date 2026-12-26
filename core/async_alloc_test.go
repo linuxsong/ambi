@@ -48,16 +48,16 @@ func TestHandleUpdateAndResourceGetZeroAllocs(t *testing.T) {
 		t.Fatalf("closed Handle.Update allocs = %v, want 0", allocs)
 	}
 
-	// 4. Active steady-state Handle.Update (reused fn, pre-sized extPostQueue): 0 allocs/op.
+	// 4. Active steady-state Handle.Update (reused fn, pre-sized extPosts.queue): 0 allocs/op.
 	var liveH *Handle
 	hc.win.Run(func(cx *Cx) { liveH = cx.Handle() })
 	hc.app.postMu.Lock()
-	hc.app.extPostQueue = make([]extPostItem, 0, 128)
+	hc.app.extPosts.queue = make([]extPostItem, 0, 128)
 	hc.app.postMu.Unlock()
 	if allocs := testing.AllocsPerRun(100, func() {
 		_ = liveH.Update(noopFn)
 		hc.app.postMu.Lock()
-		hc.app.extPostQueue = hc.app.extPostQueue[:0]
+		hc.app.extPosts.queue = hc.app.extPosts.queue[:0]
 		hc.app.postMu.Unlock()
 	}); allocs != 0 {
 		t.Fatalf("active steady-state Handle.Update allocs = %v, want 0", allocs)

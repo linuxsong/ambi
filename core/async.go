@@ -437,6 +437,7 @@ func (t TaskContext) UpdateLatest(fn func(cx *Cx)) bool {
 	e.latestQueued = true
 	e.publishing++
 	e.mu.Unlock()
+	defer e.endPublish()
 
 	win := t.win
 	ok := t.app.postExternalForWindow(win, func() {
@@ -447,7 +448,6 @@ func (t TaskContext) UpdateLatest(fn func(cx *Cx)) bool {
 	if !ok {
 		e.clearLatestSlot()
 	}
-	e.endPublish()
 	return ok
 }
 

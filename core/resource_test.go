@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"math"
@@ -112,9 +113,29 @@ func TestResourceFivePhaseStateMachineAndProgressNormalization(t *testing.T) {
 		}
 	}
 
-	// Zero ResourceContext is safe.
+	// Zero ResourceContext behaves like context.Background() and ignores ReportProgress.
 	var zeroRC ResourceContext
 	zeroRC.ReportProgress(0.5, "ignored")
+	if dl, ok := zeroRC.Deadline(); !dl.IsZero() || ok {
+		t.Fatalf("zero ResourceContext.Deadline() = (%v, %v), want (zero, false)", dl, ok)
+	}
+	if zeroRC.Done() != nil || zeroRC.Err() != nil || zeroRC.Value("k") != nil {
+		t.Fatalf("zero ResourceContext context methods must return nil")
+	}
+	// Non-zero ResourceContext delegates all four context.Context methods.
+	type ctxKey struct{}
+	baseCtx, cancelBase := context.WithDeadline(context.WithValue(context.Background(), ctxKey{}, "v"), time.Now().Add(time.Minute))
+	rcDeleg := ResourceContext{Context: baseCtx}
+	if dl, ok := rcDeleg.Deadline(); !ok || dl.IsZero() {
+		t.Fatalf("delegated ResourceContext.Deadline() = (%v, %v)", dl, ok)
+	}
+	if rcDeleg.Value(ctxKey{}) != "v" || rcDeleg.Done() == nil || rcDeleg.Err() != nil {
+		t.Fatalf("delegated ResourceContext Value/Done/Err mismatch")
+	}
+	cancelBase()
+	if !errors.Is(rcDeleg.Err(), context.Canceled) {
+		t.Fatalf("delegated ResourceContext.Err() = %v, want context.Canceled", rcDeleg.Err())
+	}
 
 	// Direct normalizeProgress edge cases: NaN, -Inf, negative, -0.0, in-range, >1, +Inf.
 	if got := normalizeProgress(float32(math.NaN())); got != -1 {
@@ -596,6 +617,187 @@ func TestResourceD4469UniqueOwnershipAndZeroFalsePositives(t *testing.T) {
 		}
 	})
 
+	// 3e. Dynamic unsafe.Pointer inside Resource[any] + WithDispose[any] is rejected across
+	//     Mutate (active & disposed), active fetch (Loading & Reloading), stale fetch, onDrop, and 6c background.
+	t.Run("dynamic_any_unsafe_pointer_rejected_all_paths", func(t *testing.T) {
+		var x int
+		rawPtr := unsafe.Pointer(&x)
+		var disposeCalls atomic.Int32
+		var mode atomic.Int32
+		gate := make(chan struct{})
+		staleEntered := make(chan struct{})
+		staleGate := make(chan struct{})
+		activeGate2 := make(chan struct{})
+
+		el, resPtr := mountResHost[int, any](
+			func(ic *InitContext) *Resource[any] {
+				return NewResource(
+					ic,
+					func(ReadContext) (int, bool) { return 1, true },
+					func(ResourceContext, int) (any, error) {
+						switch mode.Load() {
+						case 0:
+							<-gate
+							return rawPtr, nil
+						case 1:
+							return &ownedRes{id: 10}, nil
+						case 2:
+							<-gate
+							return rawPtr, nil
+						case 3:
+							close(staleEntered)
+							<-staleGate
+							return rawPtr, nil
+						default:
+							<-activeGate2
+							return &ownedRes{id: 20}, nil
+						}
+					},
+					WithDispose(func(v any) {
+						disposeCalls.Add(1)
+						if o, ok := v.(*ownedRes); ok {
+							_ = o.Close()
+						}
+					}),
+				)
+			},
+			nil, nil, nil, true,
+		)
+		hc := newAsyncTestHeadless(t, el, nil)
+		res := *resPtr
+
+		// Active Loading fetch returning unsafe.Pointer -> settles Idle, activeRun == nil, panics, 0 dispose calls.
+		close(gate)
+		waitUntil(t, 2*time.Second, func() bool {
+			return hc.app.hasPendingExternalPostOrDraining()
+		}, "loading unsafe.Pointer fetch queued")
+		if pv := callRecover(hc.app.drainExternalPosts); pv != errUnsafePointerDisposeMsg {
+			t.Fatalf("Loading unsafe.Pointer panic = %v, want %q", pv, errUnsafePointerDisposeMsg)
+		}
+		if snap := res.Peek(); snap.Phase != ResourceIdle || snap.HasData || res.activeRun != nil {
+			t.Fatalf("after Loading unsafe.Pointer: snap=%+v activeRun=%v", snap, res.activeRun)
+		}
+		if disposeCalls.Load() != 0 {
+			t.Fatalf("disposeCalls = %d, want 0", disposeCalls.Load())
+		}
+
+		// Active Mutate(unsafe.Pointer) -> panics without calling disposer.
+		if pv := callRecover(func() { res.Mutate(rawPtr) }); pv != errUnsafePointerDisposeMsg {
+			t.Fatalf("Mutate(unsafe.Pointer) panic = %v, want %q", pv, errUnsafePointerDisposeMsg)
+		}
+		if disposeCalls.Load() != 0 {
+			t.Fatalf("disposeCalls after Mutate = %d, want 0", disposeCalls.Load())
+		}
+
+		// Populate valid owned data, then Reloading fetch returns unsafe.Pointer -> settles Ready preserving data.
+		mode.Store(1)
+		res.Refetch()
+		drainUntilIdle(t, hc)
+		orig := res.Peek().Data.(*ownedRes)
+
+		mode.Store(2)
+		gate = make(chan struct{})
+		res.Refetch()
+		close(gate)
+		waitUntil(t, 2*time.Second, func() bool {
+			return hc.app.hasPendingExternalPostOrDraining()
+		}, "reloading unsafe.Pointer fetch queued")
+		if pv := callRecover(hc.app.drainExternalPosts); pv != errUnsafePointerDisposeMsg {
+			t.Fatalf("Reloading unsafe.Pointer panic = %v, want %q", pv, errUnsafePointerDisposeMsg)
+		}
+		if snap := res.Peek(); snap.Phase != ResourceReady || !snap.HasData || snap.Data != orig || res.activeRun != nil {
+			t.Fatalf("after Reloading unsafe.Pointer: snap=%+v activeRun=%v", snap, res.activeRun)
+		}
+		if disposeCalls.Load() != 0 {
+			t.Fatalf("disposeCalls after Reloading violation = %d, want 0", disposeCalls.Load())
+		}
+
+		// Stale fetch returning unsafe.Pointer -> panics without clobbering new activeRun or calling disposer.
+		mode.Store(3)
+		res.Refetch()
+		<-staleEntered
+		mode.Store(4)
+		res.Refetch()
+		runB := res.activeRun
+		close(staleGate)
+		waitUntil(t, 2*time.Second, func() bool {
+			return hc.app.hasPendingExternalPostOrDraining()
+		}, "stale unsafe.Pointer fetch queued")
+		if pv := callRecover(hc.app.drainExternalPosts); pv != errUnsafePointerDisposeMsg {
+			t.Fatalf("stale unsafe.Pointer panic = %v, want %q", pv, errUnsafePointerDisposeMsg)
+		}
+		if res.activeRun != runB || disposeCalls.Load() != 0 {
+			t.Fatalf("stale unsafe.Pointer corrupted state: sameRun=%v disposeCalls=%d", res.activeRun == runB, disposeCalls.Load())
+		}
+		close(activeGate2)
+		drainUntilIdle(t, hc) // replaces orig -> disposeCalls becomes 1
+
+		// Disposed Resource[any] Mutate(unsafe.Pointer) -> panics without invoking disposer.
+		hc.Close() // disposes id=20 -> disposeCalls becomes 2
+		callsBeforeDisposedMut := disposeCalls.Load()
+		if pv := callRecover(func() { res.Mutate(rawPtr) }); pv != errUnsafePointerDisposeMsg {
+			t.Fatalf("disposed Mutate(unsafe.Pointer) panic = %v, want %q", pv, errUnsafePointerDisposeMsg)
+		}
+		if disposeCalls.Load() != callsBeforeDisposedMut {
+			t.Fatalf("disposer called on disposed Mutate(unsafe.Pointer)")
+		}
+
+		// onDrop (window closes after fetch queues) & 6c background (window closes before fetch finishes).
+		appBg := NewApp()
+		defer appBg.closeApp()
+		var bgErrs []error
+		appBg.OnError(func(err error) { bgErrs = append(bgErrs, err) })
+		hcSib := newAsyncTestHeadless(t, Div(), appBg)
+
+		var dropDispCalls atomic.Int32
+		dropGate := make(chan struct{})
+		elDrop, _ := mountResHost[int, any](
+			func(ic *InitContext) *Resource[any] {
+				return NewResource(
+					ic,
+					func(ReadContext) (int, bool) { return 1, true },
+					func(ResourceContext, int) (any, error) { <-dropGate; return rawPtr, nil },
+					WithDispose(func(any) { dropDispCalls.Add(1) }),
+				)
+			},
+			nil, nil, nil, true,
+		)
+		hcDrop := newHeadlessCore(corebridge.HeadlessConfig{App: appBg, Root: elDrop})
+		close(dropGate)
+		waitUntil(t, 2*time.Second, func() bool {
+			return appBg.hasPendingExternalPostOrDraining()
+		}, "onDrop unsafe.Pointer queued")
+		if pv := callRecover(hcDrop.Close); pv != errUnsafePointerDisposeMsg {
+			t.Fatalf("onDrop unsafe.Pointer panic = %v, want %q", pv, errUnsafePointerDisposeMsg)
+		}
+		if dropDispCalls.Load() != 0 || hcDrop.win.async.pending.Load() != 0 {
+			t.Fatalf("onDrop unsafe.Pointer: dispCalls=%d pending=%d", dropDispCalls.Load(), hcDrop.win.async.pending.Load())
+		}
+
+		bgGate := make(chan struct{})
+		elBg, _ := mountResHost[int, any](
+			func(ic *InitContext) *Resource[any] {
+				return NewResource(
+					ic,
+					func(ReadContext) (int, bool) { return 1, true },
+					func(ResourceContext, int) (any, error) { <-bgGate; return rawPtr, nil },
+					WithDispose(func(any) { dropDispCalls.Add(1) }),
+				)
+			},
+			nil, nil, nil, true,
+		)
+		hcBg := newHeadlessCore(corebridge.HeadlessConfig{App: appBg, Root: elBg})
+		hcBg.Close()
+		close(bgGate)
+		waitUntil(t, 2*time.Second, func() bool {
+			hcSib.app.drainExternalPosts()
+			return hcBg.win.async.pending.Load() == 0 && len(bgErrs) == 1
+		}, "6c background unsafe.Pointer diagnostic")
+		if dropDispCalls.Load() != 0 || !strings.Contains(bgErrs[0].Error(), errUnsafePointerDisposeMsg) {
+			t.Fatalf("6c background unsafe.Pointer: dispCalls=%d errs=%v", dropDispCalls.Load(), bgErrs)
+		}
+	})
+
 	// 4. 1,000 concurrent key changes / Refetch / Cancel / close under -race: exact 1-to-1 closeCount == 1 per created object.
 	t.Run("stress_1000_exact_1to1_release", func(t *testing.T) {
 		var mu sync.Mutex
@@ -859,12 +1061,24 @@ func TestResourceMutateInPlaceAndEvalSourceExceptionSafety(t *testing.T) {
 		if res.Peek().Phase != ResourceReloading {
 			t.Fatalf("expected Reloading, got %v", res.Peek().Phase)
 		}
+		stExcl := NewState(0)
+		trExcl := NewReadTracker()
+		var liveHandle *Handle
+		hc.win.Run(func(cx *Cx) {
+			liveHandle = cx.Handle()
+			trExcl.Track(cx, func(rc ReadContext) { _ = stExcl.Get(rc) })
+		})
 		vBefore := res.src.version
 		pv := callRecover(func() {
 			res.MutateInPlace(func(v *ownedValStruct) {
-				// §0.0 #3: Close, closeApp, State.Set, and reentrant Resource writes are blocked during MutateInPlace.
+				// §0.0 #3 + P2-6: Close, closeApp, State.Set, ReadTracker.Reset, Window.Post, Handle.Update,
+				// and reentrant Resource writes are blocked during MutateInPlace.
 				assertLifecycleOpPhase(t, "Window.Close", phaseMutatingInPlace.String(), func() { hc.Close() })
 				assertLifecycleOpPhase(t, "App.Close", phaseMutatingInPlace.String(), func() { hc.app.closeApp() })
+				assertLifecycleOpPhase(t, "State.Set", phaseMutatingInPlace.String(), func() { stExcl.Set(1) })
+				assertLifecycleOpPhase(t, "ReadTracker.Reset", phaseMutatingInPlace.String(), func() { trExcl.Reset() })
+				assertLifecycleOpPhase(t, "Window.Post", phaseMutatingInPlace.String(), func() { _ = hc.win.Post(func(*Cx) {}) })
+				assertLifecycleOpPhase(t, "Handle.Update", phaseMutatingInPlace.String(), func() { _ = liveHandle.Update(func(*Cx) {}) })
 				assertLifecycleOpPhase(t, "Resource.Mutate", phaseMutatingInPlace.String(), func() { res.Mutate(ownedValStruct{}) })
 				assertLifecycleOpPhase(t, "Resource.MutateInPlace", phaseMutatingInPlace.String(), func() { res.MutateInPlace(func(*ownedValStruct) {}) })
 				assertLifecycleOpPhase(t, "Resource.Refetch", phaseMutatingInPlace.String(), func() { res.Refetch() })
@@ -887,6 +1101,101 @@ func TestResourceMutateInPlaceAndEvalSourceExceptionSafety(t *testing.T) {
 		}
 		close(gate)
 		drainUntilIdle(t, hc)
+	})
+
+	// 1b. MutateInPlace under WithDispose forbids replacing top-level pointer/interface identity or storing unsafe.Pointer.
+	t.Run("mutate_in_place_top_level_owned_identity_guard", func(t *testing.T) {
+		orig := &ownedRes{id: 1}
+		other := &ownedRes{id: 2}
+		elPtr, resPtr := mountResHost[int, *ownedRes](
+			func(ic *InitContext) *Resource[*ownedRes] {
+				return NewResource(
+					ic,
+					func(ReadContext) (int, bool) { return 0, false },
+					func(ResourceContext, int) (*ownedRes, error) { return &ownedRes{}, nil },
+					WithDispose(func(v *ownedRes) { _ = v.Close() }),
+				)
+			},
+			nil, nil, nil, false,
+		)
+		hcPtr := newAsyncTestHeadless(t, elPtr, nil)
+		res := *resPtr
+		res.Mutate(orig)
+
+		// Valid in-place field edit succeeds without calling disposer.
+		res.MutateInPlace(func(v **ownedRes) { (*v).id = 42 })
+		if res.Peek().Data != orig || orig.id != 42 || orig.closeCount.Load() != 0 {
+			t.Fatalf("in-place edit failed: data=%v id=%d close=%d", res.Peek().Data, orig.id, orig.closeCount.Load())
+		}
+
+		// Replacing top-level pointer restores orig and panics uncatchable resourceOwnershipError.
+		pvReplace := callRecover(func() {
+			res.MutateInPlace(func(v **ownedRes) { *v = other })
+		})
+		if !isUncatchablePanic(pvReplace) {
+			t.Fatalf("MutateInPlace replace panic = %T (%v), want uncatchable", pvReplace, pvReplace)
+		}
+		if err, ok := pvReplace.(error); !ok || !strings.Contains(err.Error(), "Resource.MutateInPlace") {
+			t.Fatalf("unexpected error text: %v", pvReplace)
+		}
+		if res.Peek().Data != orig || orig.closeCount.Load() != 0 || other.closeCount.Load() != 0 {
+			t.Fatalf("orig not preserved after replace violation: data=%v origClose=%d otherClose=%d", res.Peek().Data, orig.closeCount.Load(), other.closeCount.Load())
+		}
+
+		// Clearing top-level pointer to nil restores orig and panics uncatchable resourceOwnershipError.
+		pvNil := callRecover(func() {
+			res.MutateInPlace(func(v **ownedRes) { *v = nil })
+		})
+		if !isUncatchablePanic(pvNil) || res.Peek().Data != orig {
+			t.Fatalf("MutateInPlace nil violation: panic=%T (%v) data=%v", pvNil, pvNil, res.Peek().Data)
+		}
+
+		// Unmount disposes orig exactly once (no leak).
+		hcPtr.Close()
+		if orig.closeCount.Load() != 1 || other.closeCount.Load() != 0 {
+			t.Fatalf("close counts: orig=%d other=%d, want 1/0", orig.closeCount.Load(), other.closeCount.Load())
+		}
+
+		// Resource[any] + WithDispose[any]: storing unsafe.Pointer or replacing pointer identity both fail fast and restore.
+		origAny := &ownedRes{id: 10}
+		otherAny := &ownedRes{id: 20}
+		var x int
+		elAny, resAnyPtr := mountResHost[int, any](
+			func(ic *InitContext) *Resource[any] {
+				return NewResource(
+					ic,
+					func(ReadContext) (int, bool) { return 0, false },
+					func(ResourceContext, int) (any, error) { return nil, nil },
+					WithDispose(func(v any) {
+						if o, ok := v.(*ownedRes); ok {
+							_ = o.Close()
+						}
+					}),
+				)
+			},
+			nil, nil, nil, false,
+		)
+		hcAny := newAsyncTestHeadless(t, elAny, nil)
+		resAny := *resAnyPtr
+		resAny.Mutate(origAny)
+
+		if pv := callRecover(func() {
+			resAny.MutateInPlace(func(v *any) { *v = unsafe.Pointer(&x) })
+		}); pv != errUnsafePointerDisposeMsg {
+			t.Fatalf("MutateInPlace(unsafe.Pointer) panic = %v, want %q", pv, errUnsafePointerDisposeMsg)
+		}
+		if resAny.Peek().Data != origAny {
+			t.Fatalf("origAny not restored after unsafe.Pointer violation")
+		}
+		if pv := callRecover(func() {
+			resAny.MutateInPlace(func(v *any) { *v = otherAny })
+		}); !isUncatchablePanic(pv) || resAny.Peek().Data != origAny {
+			t.Fatalf("MutateInPlace(any replace) panic=%T (%v) data=%v", pv, pv, resAny.Peek().Data)
+		}
+		hcAny.Close()
+		if origAny.closeCount.Load() != 1 || otherAny.closeCount.Load() != 0 {
+			t.Fatalf("any close counts: orig=%d other=%d, want 1/0", origAny.closeCount.Load(), otherAny.closeCount.Load())
+		}
 	})
 
 	// 2. evalSource panic safety: commits deps read before panic, resets running & computedDepth, recovers on next State update;
@@ -1098,6 +1407,55 @@ func TestResourceBatchUnmountAndBackground6cDiagnostics(t *testing.T) {
 		}
 		if len(gotErrs) != 1 || !strings.Contains(gotErrs[0].Error(), "active-fetch-boom") {
 			t.Fatalf("OnError = %v, want single active-fetch-boom", gotErrs)
+		}
+	})
+
+	// 2b. applyFetchError wraps notifyChanged + reportWindowError in beginBatch so a synchronous
+	//     Effect closing the window on ResourceError cannot drop the fromPanic diagnostic.
+	t.Run("apply_fetch_error_panic_batched_against_sync_close", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+		var gotErrs []error
+		app.OnError(func(err error) { gotErrs = append(gotErrs, err) })
+		app.postHook = func() { app.drainPost() }
+
+		var hc *headlessCore
+		var resPtr **Resource[int]
+		var el Element
+		el, resPtr = mountResHost[int, int](
+			func(ic *InitContext) *Resource[int] {
+				r := NewResource(
+					ic,
+					func(ReadContext) (int, bool) { return 1, true },
+					func(ResourceContext, int) (int, error) { panic("batch-err-boom") },
+				)
+				Effect(ic, func(cx *Cx) func() {
+					if r.Get(cx).Phase == ResourceError && hc != nil {
+						hc.Close()
+					}
+					return nil
+				})
+				return r
+			},
+			nil, nil, nil, true,
+		)
+		hc = newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: el})
+		waitUntil(t, 2*time.Second, func() bool {
+			app.drainExternalPosts()
+			return hc.isClosed()
+		}, "sync effect closed window on ResourceError")
+		_ = resPtr
+		if len(gotErrs) != 1 || !strings.Contains(gotErrs[0].Error(), "batch-err-boom") {
+			t.Fatalf("OnError = %v, want single batch-err-boom", gotErrs)
+		}
+		foundWinErr := false
+		for _, err := range hc.Errors() {
+			if strings.Contains(err.Error(), "batch-err-boom") {
+				foundWinErr = true
+			}
+		}
+		if !foundWinErr {
+			t.Fatalf("closed hc.Errors() missing batch-err-boom: %v", hc.Errors())
 		}
 	})
 

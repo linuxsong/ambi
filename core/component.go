@@ -341,30 +341,49 @@ func isNilScope(scope Scope) bool {
 	}
 }
 
+func validateScopeRegistration(scope Scope, op string) *App {
+	if isNilScope(scope) {
+		panic("core: " + op + " requires a non-nil Scope")
+	}
+	if ic, ok := scope.(*InitContext); ok {
+		if ic.sealed {
+			panic("core: InitContext has already been sealed")
+		}
+		if ic.app != nil {
+			ic.app.checkUIThread(op)
+			checkNotDisposing(ic.app, op)
+		}
+		return ic.app
+	}
+	if cx, ok := scope.(*Cx); ok {
+		app := cx.app
+		var p *framePipeline
+		if cx.win != nil {
+			if app == nil {
+				app = cx.win.app
+			}
+			p = cx.win.pipeline
+		}
+		checkWindowStateWriteAllowed(app, p, op)
+		return app
+	}
+	return nil
+}
+
 // Effect registers a reactive side effect on scope (*InitContext or post-commit/event *Cx).
 // Panics if scope is nil (including typed-nil) or if called during forbidden frame phases.
 // A nil fn is a safe no-op returning the zero EffectHandle after phase validation.
 func Effect(scope Scope, fn func(cx *Cx) (cleanup func())) EffectHandle {
-	if isNilScope(scope) {
-		panic("core: Effect requires a non-nil Scope")
-	}
-	if ic, ok := scope.(*InitContext); ok && ic.sealed {
-		panic("core: InitContext has already been sealed")
-	}
-	if cx, ok := scope.(*Cx); ok && cx.app != nil {
-		checkWriteAllowed(cx.app, "Effect")
-	}
+	ownerApp := validateScopeRegistration(scope, "Effect")
 	if fn == nil {
 		return EffectHandle{}
 	}
-	node := &effectNode{fn: fn}
+	node := &effectNode{fn: fn, app: ownerApp}
 	if ic, ok := scope.(*InitContext); ok {
-		node.app = ic.app
 		ic.registerScopeResource(node)
 		return EffectHandle{node: node}
 	}
 	if cx, ok := scope.(*Cx); ok {
-		node.app = cx.app
 		node.scope = cx.scope
 		node.env = cx.env
 		cx.registerScopeResource(node)

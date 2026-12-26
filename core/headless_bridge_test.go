@@ -1555,14 +1555,14 @@ func waitForExtQueue(t *testing.T, app *App) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		app.postMu.Lock()
-		n := len(app.extPostQueue)
+		n := len(app.extPosts.queue)
 		app.postMu.Unlock()
 		if n >= 1 {
 			return
 		}
 		time.Sleep(time.Millisecond)
 	}
-	t.Fatal("timed out waiting for non-empty extPostQueue")
+	t.Fatal("timed out waiting for non-empty extPosts.queue")
 }
 
 func expectPanicMsg(t *testing.T, substr string, fn func()) {

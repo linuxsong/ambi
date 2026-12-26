@@ -3407,7 +3407,7 @@ var precompiledSPIRVModules = [...]precompiledSPIRVEntry{
 // lookupPrecompiledSPIRV returns the read-only SPIR-V word slice for (stage, entry)
 // only when wgslSHA256 matches ExpectedWGSLSHA256. Callers must not mutate the slice.
 func lookupPrecompiledSPIRV(wgslSHA256 string, stage webgpu.ShaderStage, entry string) ([]uint32, bool) {
-	if wgslSHA256 != ExpectedWGSLSHA256 {
+	if wgslSHA256 != ExpectedWGSLSHA256 || embeddedSPIRVSHA256() != ExpectedSPIRVSHA256 {
 		return nil, false
 	}
 	for i := range precompiledSPIRVModules {

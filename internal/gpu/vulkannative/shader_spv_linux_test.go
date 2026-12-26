@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -52,7 +53,7 @@ func TestPrecompiledSPIRVLookupAndDigest(t *testing.T) {
 	for i := range precompiledSPIRVModules {
 		m := &precompiledSPIRVModules[i]
 		words, ok := lookupPrecompiledSPIRV(ExpectedWGSLSHA256, m.stage, m.entry)
-		if !ok || len(words) < 5 || words[0] != 0x07230203 {
+		if !ok || !slices.Equal(words, m.words) || len(words) < 5 || words[0] != 0x07230203 {
 			t.Fatalf("lookupPrecompiledSPIRV(%s:%s) = (%d words, %v)", m.stageName, m.entry, len(words), ok)
 		}
 	}
@@ -68,6 +69,14 @@ func TestPrecompiledSPIRVLookupAndDigest(t *testing.T) {
 	}
 	if words, ok := lookupPrecompiledSPIRV(ExpectedWGSLSHA256, webgpu.ShaderStageVertex, "fs_quad"); ok || words != nil {
 		t.Fatalf("wrong stage unexpectedly matched: len=%d ok=%v", len(words), ok)
+	}
+	// Verify lookupPrecompiledSPIRV rejects lookups when embedded SPIR-V words
+	// no longer match ExpectedSPIRVSHA256.
+	origWord := precompiledSPIRVModules[0].words[0]
+	precompiledSPIRVModules[0].words[0] ^= 1
+	defer func() { precompiledSPIRVModules[0].words[0] = origWord }()
+	if words, ok := lookupPrecompiledSPIRV(ExpectedWGSLSHA256, precompiledSPIRVModules[0].stage, precompiledSPIRVModules[0].entry); ok || words != nil {
+		t.Fatalf("tampered embedded SPIR-V unexpectedly matched: len=%d ok=%v", len(words), ok)
 	}
 }
 
@@ -136,7 +145,8 @@ func TestLavapipeSevenPipelinesValidationClean(t *testing.T) {
 		t.Fatalf("expected 0 validation errors/warnings, got %d error(s), %d warning(s)",
 			snap.validationErrors, snap.validationWarnings)
 	}
-	t.Logf("Lavapipe 7-pipeline validation clean (0 errors, 0 warnings) elapsed=%v device=%q", elapsed, snap.deviceName)
+	t.Logf("Vulkan 7-pipeline validation clean (0 errors, 0 warnings) elapsed=%v device=%q driver=%q(%d)",
+		elapsed, snap.deviceName, snap.driverName, snap.driverID)
 }
 
 func replaceEnv(env []string, key, value string) []string {
@@ -474,6 +484,17 @@ func createTestDSL(procs vkPipelineTestProcs, device uintptr, bindings []vkDescr
 
 func createTestDescriptorSetLayouts(procs vkPipelineTestProcs, device uintptr, s *vkABIScratch) ([4]uint64, error) {
 	var out [4]uint64
+	ok := false
+	defer func() {
+		if ok {
+			return
+		}
+		for i := len(out) - 1; i >= 0; i-- {
+			if out[i] != 0 {
+				_, _, _ = purego.SyscallN(procs.destroyDescriptorSetLayout, device, uintptr(out[i]), 0)
+			}
+		}
+	}()
 	defs := [4][]vkDescriptorSetLayoutBinding{
 		// g0: uniform viewport (VS) + mask_tex sampled image (FS)
 		{
@@ -497,18 +518,27 @@ func createTestDescriptorSetLayouts(procs vkPipelineTestProcs, device uintptr, s
 	for i, bindings := range defs {
 		dsl, err := createTestDSL(procs, device, bindings, s)
 		if err != nil {
-			for j := i - 1; j >= 0; j-- {
-				_, _, _ = purego.SyscallN(procs.destroyDescriptorSetLayout, device, uintptr(out[j]), 0)
-			}
 			return [4]uint64{}, err
 		}
 		out[i] = dsl
 	}
+	ok = true
 	return out, nil
 }
 
 func createTestPipelineLayouts(procs vkPipelineTestProcs, device uintptr, dsls [4]uint64, s *vkABIScratch) ([4]uint64, error) {
 	var out [4]uint64
+	ok := false
+	defer func() {
+		if ok {
+			return
+		}
+		for i := len(out) - 1; i >= 0; i-- {
+			if out[i] != 0 {
+				_, _, _ = purego.SyscallN(procs.destroyPipelineLayout, device, uintptr(out[i]), 0)
+			}
+		}
+	}()
 	sets := [4][]uint64{
 		{dsls[0]},          // layout0
 		{dsls[0], dsls[2]}, // layout01Tex
@@ -536,13 +566,11 @@ func createTestPipelineLayouts(procs vkPipelineTestProcs, device uintptr, dsls [
 		}
 		res, _, _ := purego.SyscallN(procs.createPipelineLayout, device, infoAddr, 0, outAddr)
 		if int32(res) != vkSuccess {
-			for j := i - 1; j >= 0; j-- {
-				_, _, _ = purego.SyscallN(procs.destroyPipelineLayout, device, uintptr(out[j]), 0)
-			}
 			return [4]uint64{}, fmt.Errorf("vkCreatePipelineLayout[%d]: VkResult %d", i, int32(res))
 		}
 		out[i] = *outPtr
 	}
+	ok = true
 	return out, nil
 }
 

@@ -9,14 +9,11 @@ import (
 // explicit-layout decoration normalizer (D4582). Remove this file once
 // upstream gfx-rs/wgpu#11173 ships in a locked naga release.
 const (
-	spvOpUndef              uint32 = 1
 	spvOpTypeArray          uint32 = 28
 	spvOpTypeRuntimeArray   uint32 = 29
 	spvOpTypeStruct         uint32 = 30
 	spvOpTypePointer        uint32 = 32
-	spvOpTypeFunction       uint32 = 33
-	spvOpConstantNull       uint32 = 46
-	spvOpFunctionParameter  uint32 = 55
+	spvOpTypeForwardPointer uint32 = 39
 	spvOpVariable           uint32 = 59
 	spvOpAccessChain        uint32 = 65
 	spvOpInBoundsAccess     uint32 = 66
@@ -27,6 +24,7 @@ const (
 	spvOpGroupDecorate      uint32 = 74
 	spvOpGroupMemberDeco    uint32 = 75
 	spvOpDecorateId         uint32 = 332
+	spvOpMemberDecorateId   uint32 = 5127
 
 	spvDecoBlock        uint32 = 2
 	spvDecoBufferBlock  uint32 = 3
@@ -49,14 +47,22 @@ const (
 )
 
 type spirvPtrType struct {
+	id           uint32
 	storageClass uint32
 	pointee      uint32
+}
+
+type spirvVarRef struct {
+	resultType   uint32
+	storageClass uint32
 }
 
 type spirvLayoutGraph struct {
 	structMembers map[uint32][]uint32
 	arrayElems    map[uint32]uint32
 	ptrTypes      map[uint32]spirvPtrType
+	ptrOrder      []spirvPtrType
+	explicitPtrs  map[uint32]bool
 	blockTypes    map[uint32]bool
 	explicitRoots map[uint32]bool
 	implicitRoots map[uint32]bool
@@ -67,6 +73,7 @@ func newSPIRVLayoutGraph() *spirvLayoutGraph {
 		structMembers: make(map[uint32][]uint32),
 		arrayElems:    make(map[uint32]uint32),
 		ptrTypes:      make(map[uint32]spirvPtrType),
+		explicitPtrs:  make(map[uint32]bool),
 		blockTypes:    make(map[uint32]bool),
 		explicitRoots: make(map[uint32]bool),
 		implicitRoots: make(map[uint32]bool),
@@ -84,9 +91,11 @@ func (g *spirvLayoutGraph) isAggregate(id uint32) bool {
 // stripNonExplicitLayoutDecorations removes illegal explicit-layout decorations
 // emitted unconditionally by naga 29.0.3 (writer.rs:2108,2151,3456-3470) from
 // aggregate types not reachable from explicit-layout storage classes or Block /
-// BufferBlock roots. It fails closed on shared explicit/implicit aggregate IDs,
-// Block-decorated implicit types, indirect decoration groups, or unknown
-// storage classes (D4582).
+// BufferBlock roots. It preserves decorations on explicit-layout pointers and
+// fails closed on shared explicit/implicit aggregate IDs, Block-decorated
+// implicit types, indirect decoration groups, forward pointers, malformed
+// instruction arities/IDs, undeclared pointer uses, or unknown storage classes
+// (D4582).
 func stripNonExplicitLayoutDecorations(stage, entry string, words []uint32) ([]uint32, error) {
 	label := stage + ":" + entry
 	if err := validateSPIRVHeader(label, words); err != nil {
@@ -109,7 +118,7 @@ func stripNonExplicitLayoutDecorations(stage, entry string, words []uint32) ([]u
 	for i := 5; i < len(words); {
 		wc := int(words[i] >> 16)
 		ins := words[i : i+wc]
-		if !shouldStripLayoutDecoration(ins, explicitTypes) {
+		if !shouldStripLayoutDecoration(ins, explicitTypes, g.explicitPtrs) {
 			out = append(out, ins...)
 		}
 		i += wc
@@ -136,18 +145,27 @@ func validateSPIRVHeader(label string, words []uint32) error {
 	return nil
 }
 
+func validateSPIRVID(label string, id, bound uint32) error {
+	if id == 0 || id >= bound {
+		return fmt.Errorf("%s: SPIR-V id %d out of range (0, %d)", label, id, bound)
+	}
+	return nil
+}
+
+func validateIDs(label string, bound uint32, ids ...uint32) error {
+	for _, id := range ids {
+		if err := validateSPIRVID(label, id, bound); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func scanSPIRVLayoutGraph(label string, words []uint32) (*spirvLayoutGraph, error) {
+	bound := words[3]
 	g := newSPIRVLayoutGraph()
-	type funcTypeRef struct {
-		ids []uint32
-	}
-	var funcRefs []funcTypeRef
-	var typeUseIDs []uint32
-	type varRef struct {
-		resultType   uint32
-		storageClass uint32
-	}
-	var varRefs []varRef
+	var varRefs []spirvVarRef
+	var accessPtrTypes []uint32
 
 	for i := 5; i < len(words); {
 		wc := int(words[i] >> 16)
@@ -156,49 +174,28 @@ func scanSPIRVLayoutGraph(label string, words []uint32) (*spirvLayoutGraph, erro
 			return nil, fmt.Errorf("%s: invalid instruction wordCount=%d at word %d (len=%d)", label, wc, i, len(words))
 		}
 		ins := words[i : i+wc]
-		switch op {
-		case spvOpDecorationGroup, spvOpGroupDecorate, spvOpGroupMemberDeco, spvOpDecorateId:
-			return nil, fmt.Errorf("%s: unsupported indirect SPIR-V decoration opcode %d at word %d", label, op, i)
-		case spvOpDecorate:
-			if wc >= 3 && (ins[2] == spvDecoBlock || ins[2] == spvDecoBufferBlock) {
-				g.blockTypes[ins[1]] = true
-				g.explicitRoots[ins[1]] = true
-			}
-		case spvOpTypeStruct:
-			if wc >= 2 {
-				g.structMembers[ins[1]] = slices.Clone(ins[2:])
-			}
-		case spvOpTypeArray, spvOpTypeRuntimeArray:
-			if wc >= 3 {
-				g.arrayElems[ins[1]] = ins[2]
-			}
-		case spvOpTypePointer:
-			if wc != 4 {
-				return nil, fmt.Errorf("%s: OpTypePointer at word %d must have wordCount=4, got %d", label, i, wc)
-			}
-			g.ptrTypes[ins[1]] = spirvPtrType{storageClass: ins[2], pointee: ins[3]}
-		case spvOpTypeFunction:
-			if wc >= 3 {
-				funcRefs = append(funcRefs, funcTypeRef{ids: slices.Clone(ins[2:])})
-			}
-		case spvOpVariable:
-			if wc >= 4 {
-				varRefs = append(varRefs, varRef{resultType: ins[1], storageClass: ins[3]})
-			}
-		case spvOpFunctionParameter, spvOpAccessChain, spvOpInBoundsAccess, spvOpPtrAccessChain, spvOpUndef, spvOpConstantNull:
-			if wc >= 2 {
-				typeUseIDs = append(typeUseIDs, ins[1])
-			}
+		vr, ap, hasVR, hasAP, err := recordLayoutInstruction(label, op, i, bound, ins, g)
+		if err != nil {
+			return nil, err
+		}
+		if hasVR {
+			varRefs = append(varRefs, vr)
+		}
+		if hasAP {
+			accessPtrTypes = append(accessPtrTypes, ap)
 		}
 		i += wc
 	}
 
-	// Every OpTypePointer determines the storage class of its pointee aggregate.
-	// Validating and classifying once here keeps all downstream pointer-use checks
-	// single-source (D3613).
-	for _, ptr := range g.ptrTypes {
-		if err := classifyStorageRoot(label, ptr.storageClass, ptr.pointee, g); err != nil {
+	// Classify OpTypePointer declarations in scan order so errors on multiple
+	// unknown storage classes stay deterministic.
+	for _, ptr := range g.ptrOrder {
+		isExplicit, err := classifyStorageRoot(label, ptr.storageClass, ptr.pointee, g)
+		if err != nil {
 			return nil, err
+		}
+		if isExplicit {
+			g.explicitPtrs[ptr.id] = true
 		}
 	}
 	for _, vr := range varRefs {
@@ -210,41 +207,101 @@ func scanSPIRVLayoutGraph(label string, words []uint32) (*spirvLayoutGraph, erro
 			return nil, fmt.Errorf("%s: OpVariable storage class %d != pointer storage class %d", label, vr.storageClass, ptr.storageClass)
 		}
 	}
-	// Record any pointer-typed references from function signatures and value/address ops.
-	for _, fr := range funcRefs {
-		for _, id := range fr.ids {
-			if ptr, ok := g.ptrTypes[id]; ok {
-				g.recordClassifiedPointee(ptr)
-			}
-		}
-	}
-	for _, id := range typeUseIDs {
-		if ptr, ok := g.ptrTypes[id]; ok {
-			g.recordClassifiedPointee(ptr)
+	for _, ptrID := range accessPtrTypes {
+		if _, ok := g.ptrTypes[ptrID]; !ok {
+			return nil, fmt.Errorf("%s: access chain result type %d is not a declared OpTypePointer", label, ptrID)
 		}
 	}
 	return g, nil
 }
 
-func (g *spirvLayoutGraph) recordClassifiedPointee(ptr spirvPtrType) {
-	switch ptr.storageClass {
-	case spvSCUniform, spvSCPushConstant, spvSCStorageBuffer, spvSCPhysicalStorageBuffer:
-		g.explicitRoots[ptr.pointee] = true
-	default:
-		g.implicitRoots[ptr.pointee] = true
+func recordLayoutInstruction(label string, op uint32, wordIdx int, bound uint32, ins []uint32, g *spirvLayoutGraph) (vr spirvVarRef, accessPtr uint32, hasVR, hasAP bool, err error) {
+	wc := len(ins)
+	switch op {
+	case spvOpDecorationGroup, spvOpGroupDecorate, spvOpGroupMemberDeco, spvOpDecorateId, spvOpMemberDecorateId:
+		return vr, 0, false, false, fmt.Errorf("%s: unsupported indirect SPIR-V decoration opcode %d at word %d", label, op, wordIdx)
+	case spvOpTypeForwardPointer:
+		return vr, 0, false, false, fmt.Errorf("%s: unsupported OpTypeForwardPointer opcode %d at word %d", label, op, wordIdx)
+	case spvOpDecorate:
+		if wc < 3 {
+			return vr, 0, false, false, fmt.Errorf("%s: OpDecorate at word %d must have wordCount>=3, got %d", label, wordIdx, wc)
+		}
+		if err := validateSPIRVID(label, ins[1], bound); err != nil {
+			return vr, 0, false, false, err
+		}
+		if ins[2] == spvDecoBlock || ins[2] == spvDecoBufferBlock {
+			g.blockTypes[ins[1]] = true
+			g.explicitRoots[ins[1]] = true
+		}
+	case spvOpMemberDecorate:
+		if wc < 4 {
+			return vr, 0, false, false, fmt.Errorf("%s: OpMemberDecorate at word %d must have wordCount>=4, got %d", label, wordIdx, wc)
+		}
+		return vr, 0, false, false, validateSPIRVID(label, ins[1], bound)
+	case spvOpTypeStruct:
+		if wc < 2 {
+			return vr, 0, false, false, fmt.Errorf("%s: OpTypeStruct at word %d must have wordCount>=2, got %d", label, wordIdx, wc)
+		}
+		if err := validateIDs(label, bound, ins[1:]...); err != nil {
+			return vr, 0, false, false, err
+		}
+		g.structMembers[ins[1]] = slices.Clone(ins[2:])
+	case spvOpTypeArray:
+		if wc != 4 {
+			return vr, 0, false, false, fmt.Errorf("%s: OpTypeArray at word %d must have wordCount=4, got %d", label, wordIdx, wc)
+		}
+		if err := validateIDs(label, bound, ins[1], ins[2], ins[3]); err != nil {
+			return vr, 0, false, false, err
+		}
+		g.arrayElems[ins[1]] = ins[2]
+	case spvOpTypeRuntimeArray:
+		if wc != 3 {
+			return vr, 0, false, false, fmt.Errorf("%s: OpTypeRuntimeArray at word %d must have wordCount=3, got %d", label, wordIdx, wc)
+		}
+		if err := validateIDs(label, bound, ins[1], ins[2]); err != nil {
+			return vr, 0, false, false, err
+		}
+		g.arrayElems[ins[1]] = ins[2]
+	case spvOpTypePointer:
+		if wc != 4 {
+			return vr, 0, false, false, fmt.Errorf("%s: OpTypePointer at word %d must have wordCount=4, got %d", label, wordIdx, wc)
+		}
+		if err := validateIDs(label, bound, ins[1], ins[3]); err != nil {
+			return vr, 0, false, false, err
+		}
+		ptr := spirvPtrType{id: ins[1], storageClass: ins[2], pointee: ins[3]}
+		g.ptrTypes[ptr.id] = ptr
+		g.ptrOrder = append(g.ptrOrder, ptr)
+	case spvOpVariable:
+		if wc < 4 {
+			return vr, 0, false, false, fmt.Errorf("%s: OpVariable at word %d must have wordCount>=4, got %d", label, wordIdx, wc)
+		}
+		if err := validateIDs(label, bound, ins[1], ins[2]); err != nil {
+			return vr, 0, false, false, err
+		}
+		return spirvVarRef{resultType: ins[1], storageClass: ins[3]}, 0, true, false, nil
+	case spvOpAccessChain, spvOpInBoundsAccess, spvOpPtrAccessChain:
+		if wc < 4 {
+			return vr, 0, false, false, fmt.Errorf("%s: access chain opcode %d at word %d must have wordCount>=4, got %d", label, op, wordIdx, wc)
+		}
+		if err := validateIDs(label, bound, ins[1], ins[2], ins[3]); err != nil {
+			return vr, 0, false, false, err
+		}
+		return vr, ins[1], false, true, nil
 	}
+	return vr, 0, false, false, nil
 }
 
-func classifyStorageRoot(label string, storageClass, pointee uint32, g *spirvLayoutGraph) error {
+func classifyStorageRoot(label string, storageClass, pointee uint32, g *spirvLayoutGraph) (bool, error) {
 	switch storageClass {
 	case spvSCUniform, spvSCPushConstant, spvSCStorageBuffer, spvSCPhysicalStorageBuffer:
 		g.explicitRoots[pointee] = true
-		return nil
+		return true, nil
 	case spvSCUniformConstant, spvSCInput, spvSCOutput, spvSCWorkgroup, spvSCPrivate, spvSCFunction:
 		g.implicitRoots[pointee] = true
-		return nil
+		return false, nil
 	default:
-		return fmt.Errorf("%s: unsupported SPIR-V storage class %d for layout normalization", label, storageClass)
+		return false, fmt.Errorf("%s: unsupported SPIR-V storage class %d for layout normalization", label, storageClass)
 	}
 }
 
@@ -296,26 +353,21 @@ func checkLayoutGraphConflicts(label string, g *spirvLayoutGraph, explicitTypes,
 	return fmt.Errorf("%s: aggregate type %d is shared between explicit-layout and implicit-layout storage classes", label, id)
 }
 
-func shouldStripLayoutDecoration(ins []uint32, explicitTypes map[uint32]bool) bool {
-	if len(ins) < 3 {
-		return false
-	}
+func shouldStripLayoutDecoration(ins []uint32, explicitTypes, explicitPtrs map[uint32]bool) bool {
 	op := ins[0] & 0xffff
-	target := ins[1]
-	if explicitTypes[target] {
+	if op != spvOpDecorate && op != spvOpMemberDecorate {
 		return false
 	}
-	switch op {
-	case spvOpDecorate:
+	target := ins[1]
+	if explicitTypes[target] || explicitPtrs[target] {
+		return false
+	}
+	if op == spvOpDecorate {
 		return ins[2] == spvDecoArrayStride || ins[2] == spvDecoMatrixStride
-	case spvOpMemberDecorate:
-		if len(ins) < 4 {
-			return false
-		}
-		switch ins[3] {
-		case spvDecoOffset, spvDecoMatrixStride, spvDecoRowMajor, spvDecoColMajor:
-			return true
-		}
+	}
+	switch ins[3] {
+	case spvDecoOffset, spvDecoMatrixStride, spvDecoRowMajor, spvDecoColMajor:
+		return true
 	}
 	return false
 }

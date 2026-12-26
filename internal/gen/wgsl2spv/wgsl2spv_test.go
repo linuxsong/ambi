@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,14 +14,52 @@ import (
 	"testing"
 )
 
-func makeMinimalValidSPIRV(caps ...uint32) []uint32 {
+const testHelperEnv = "AMBI_WGSL2SPV_TEST_HELPER"
+
+func TestMain(m *testing.M) {
+	switch os.Getenv(testHelperEnv) {
+	case "fail":
+		_, _ = fmt.Fprintln(os.Stderr, "boom")
+		os.Exit(1)
+	case "badjson":
+		_, _ = fmt.Fprint(os.Stdout, "{not json")
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func encodeSPIRVLiteralString(s string) []uint32 {
+	raw := append([]byte(s), 0)
+	for len(raw)%4 != 0 {
+		raw = append(raw, 0)
+	}
+	words := make([]uint32, len(raw)/4)
+	for i := range words {
+		words[i] = binary.LittleEndian.Uint32(raw[i*4:])
+	}
+	return words
+}
+
+func makeEntryPointIns(stage, entry string, fnID uint32) []uint32 {
+	model := spvExecModelFragment
+	if stage == stageVertex {
+		model = spvExecModelVertex
+	}
+	ops := make([]uint32, 0, 2+len(entry)/4+1)
+	ops = append(ops, model, fnID)
+	ops = append(ops, encodeSPIRVLiteralString(entry)...)
+	return spvIns(spvOpEntryPoint, ops...)
+}
+
+func makeMinimalValidSPIRV(stage, entry string, caps ...uint32) []uint32 {
 	if len(caps) == 0 {
 		caps = []uint32{spvCapShader}
 	}
-	words := []uint32{spvMagicNumber, spvVersion15, 0, 1, 0}
+	words := []uint32{spvMagicNumber, spvVersion15, 0, 10, 0}
 	for _, c := range caps {
 		words = append(words, (2<<16)|spvOpCapability, c)
 	}
+	words = append(words, makeEntryPointIns(stage, entry, 1)...)
 	return words
 }
 
@@ -60,7 +100,7 @@ func makeValidModulesForRepo(t *testing.T, rootDir string) (*extractedRepo, []sp
 	}
 	mods := make([]spvModule, len(repo.entries))
 	for i, e := range repo.entries {
-		mods[i] = spvModule{Stage: e.stage, Entry: e.entry, Words: makeMinimalValidSPIRV(spvCapShader)}
+		mods[i] = spvModule{Stage: e.stage, Entry: e.entry, Words: makeMinimalValidSPIRV(e.stage, e.entry, spvCapShader)}
 	}
 	return repo, mods
 }
@@ -115,77 +155,185 @@ func (c *Context) atlasPipeline() (webgpu.RenderPipeline, error) {
 	})
 
 	t.Run("spirv_word_stream_validation", func(t *testing.T) {
+		badPadWord := binary.LittleEndian.Uint32([]byte{'a', 0, 0x7f, 0})
+		badUTF8Word := binary.LittleEndian.Uint32([]byte{0xff, 0xfe, 0, 0})
+		unterminatedWord := binary.LittleEndian.Uint32([]byte{'a', 'b', 'c', 'd'})
+
 		cases := []struct {
 			name    string
+			stage   string
+			entry   string
 			words   []uint32
 			wantErr string
 		}{
 			{
 				name:    "too_short",
+				stage:   stageFragment,
+				entry:   "fs_quad",
 				words:   []uint32{spvMagicNumber, spvVersion15, 0, 1},
 				wantErr: "too short",
 			},
 			{
 				name:    "bad_magic",
+				stage:   stageFragment,
+				entry:   "fs_quad",
 				words:   []uint32{0xdeadbeef, spvVersion15, 0, 1, 0, (2 << 16) | spvOpCapability, spvCapShader},
 				wantErr: "invalid SPIR-V magic",
 			},
 			{
 				name:    "bad_version",
+				stage:   stageFragment,
+				entry:   "fs_quad",
 				words:   []uint32{spvMagicNumber, 0x00010300, 0, 1, 0, (2 << 16) | spvOpCapability, spvCapShader},
 				wantErr: "invalid SPIR-V version",
 			},
 			{
 				name:    "zero_bound",
+				stage:   stageFragment,
+				entry:   "fs_quad",
 				words:   []uint32{spvMagicNumber, spvVersion15, 0, 0, 0, (2 << 16) | spvOpCapability, spvCapShader},
 				wantErr: "bound must be non-zero",
 			},
 			{
 				name:    "nonzero_reserved",
+				stage:   stageFragment,
+				entry:   "fs_quad",
 				words:   []uint32{spvMagicNumber, spvVersion15, 0, 1, 1, (2 << 16) | spvOpCapability, spvCapShader},
 				wantErr: "reserved word must be 0",
 			},
 			{
 				name:    "zero_word_count",
+				stage:   stageFragment,
+				entry:   "fs_quad",
 				words:   []uint32{spvMagicNumber, spvVersion15, 0, 1, 0, 0},
 				wantErr: "invalid instruction wordCount",
 			},
 			{
 				name:    "truncated_instruction",
+				stage:   stageFragment,
+				entry:   "fs_quad",
 				words:   []uint32{spvMagicNumber, spvVersion15, 0, 1, 0, (3 << 16) | spvOpCapability, spvCapShader},
 				wantErr: "invalid instruction wordCount",
 			},
 			{
 				name:    "op_extension_forbidden",
+				stage:   stageFragment,
+				entry:   "fs_quad",
 				words:   []uint32{spvMagicNumber, spvVersion15, 0, 1, 0, (2 << 16) | spvOpCapability, spvCapShader, (2 << 16) | spvOpExtension, 0},
 				wantErr: "unexpected OpExtension",
 			},
 			{
 				name:    "op_capability_bad_word_count",
+				stage:   stageFragment,
+				entry:   "fs_quad",
 				words:   []uint32{spvMagicNumber, spvVersion15, 0, 1, 0, (3 << 16) | spvOpCapability, spvCapShader, 0},
 				wantErr: "must have wordCount=2",
 			},
 			{
 				name:    "disallowed_capability",
-				words:   makeMinimalValidSPIRV(spvCapShader, 39), // Int8
+				stage:   stageFragment,
+				entry:   "fs_quad",
+				words:   makeMinimalValidSPIRV(stageFragment, "fs_quad", spvCapShader, 39),
 				wantErr: "disallowed OpCapability 39",
 			},
 			{
 				name:    "missing_shader_capability",
-				words:   makeMinimalValidSPIRV(spvCapImageQuery),
+				stage:   stageFragment,
+				entry:   "fs_quad",
+				words:   makeMinimalValidSPIRV(stageFragment, "fs_quad", spvCapImageQuery),
 				wantErr: "missing required OpCapability Shader(1)",
+			},
+			{
+				name:    "missing_entry_point",
+				stage:   stageFragment,
+				entry:   "fs_quad",
+				words:   []uint32{spvMagicNumber, spvVersion15, 0, 10, 0, (2 << 16) | spvOpCapability, spvCapShader},
+				wantErr: "expected exactly 1 OpEntryPoint, got 0",
+			},
+			{
+				name:  "multiple_entry_points",
+				stage: stageFragment,
+				entry: "fs_quad",
+				words: append(
+					makeMinimalValidSPIRV(stageFragment, "fs_quad", spvCapShader),
+					makeEntryPointIns(stageFragment, "fs_quad", 2)...,
+				),
+				wantErr: "expected exactly 1 OpEntryPoint, got 2",
+			},
+			{
+				name:    "entry_point_short_arity",
+				stage:   stageFragment,
+				entry:   "fs_quad",
+				words:   []uint32{spvMagicNumber, spvVersion15, 0, 10, 0, (2 << 16) | spvOpCapability, spvCapShader, (3 << 16) | spvOpEntryPoint, spvExecModelFragment, 1},
+				wantErr: "OpEntryPoint must have wordCount>=4",
+			},
+			{
+				name:    "entry_point_unsupported_stage",
+				stage:   "compute",
+				entry:   "cs_main",
+				words:   makeMinimalValidSPIRV(stageFragment, "cs_main", spvCapShader),
+				wantErr: "unsupported shader stage",
+			},
+			{
+				name:    "entry_point_stage_mismatch",
+				stage:   stageVertex,
+				entry:   "vs_quad",
+				words:   makeMinimalValidSPIRV(stageFragment, "vs_quad", spvCapShader),
+				wantErr: "execution model 4 != want 0",
+			},
+			{
+				name:    "entry_point_bad_func_id",
+				stage:   stageFragment,
+				entry:   "fs_quad",
+				words:   append([]uint32{spvMagicNumber, spvVersion15, 0, 10, 0, (2 << 16) | spvOpCapability, spvCapShader}, makeEntryPointIns(stageFragment, "fs_quad", 10)...),
+				wantErr: "id 10 out of range",
+			},
+			{
+				name:    "entry_point_name_mismatch",
+				stage:   stageFragment,
+				entry:   "fs_quad",
+				words:   makeMinimalValidSPIRV(stageFragment, "fs_other", spvCapShader),
+				wantErr: `OpEntryPoint name "fs_other" != want "fs_quad"`,
+			},
+			{
+				name:    "entry_point_unterminated_name",
+				stage:   stageFragment,
+				entry:   "fs_quad",
+				words:   []uint32{spvMagicNumber, spvVersion15, 0, 10, 0, (2 << 16) | spvOpCapability, spvCapShader, (4 << 16) | spvOpEntryPoint, spvExecModelFragment, 1, unterminatedWord},
+				wantErr: "unterminated literal string",
+			},
+			{
+				name:    "entry_point_nonzero_padding",
+				stage:   stageFragment,
+				entry:   "a",
+				words:   []uint32{spvMagicNumber, spvVersion15, 0, 10, 0, (2 << 16) | spvOpCapability, spvCapShader, (4 << 16) | spvOpEntryPoint, spvExecModelFragment, 1, badPadWord},
+				wantErr: "non-zero padding byte",
+			},
+			{
+				name:    "entry_point_invalid_utf8",
+				stage:   stageFragment,
+				entry:   "a",
+				words:   []uint32{spvMagicNumber, spvVersion15, 0, 10, 0, (2 << 16) | spvOpCapability, spvCapShader, (4 << 16) | spvOpEntryPoint, spvExecModelFragment, 1, badUTF8Word},
+				wantErr: "invalid UTF-8",
 			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				err := validateSPIRVWords(stageFragment, "fs_quad", tc.words)
+				err := validateSPIRVWords(tc.stage, tc.entry, tc.words)
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("validateSPIRVWords(%s) = %v, want substring %q", tc.name, err, tc.wantErr)
 				}
 			})
 		}
-		if err := validateSPIRVWords(stageFragment, "fs_layer", makeMinimalValidSPIRV(spvCapShader, spvCapImageQuery)); err != nil {
+		if err := validateSPIRVWords(stageFragment, "fs_layer", makeMinimalValidSPIRV(stageFragment, "fs_layer", spvCapShader, spvCapImageQuery)); err != nil {
 			t.Fatalf("valid Shader+ImageQuery rejected: %v", err)
+		}
+		// Interface IDs following the NUL-terminated name word must be allowed.
+		withIfaces := append(makeMinimalValidSPIRV(stageVertex, "vs_a", spvCapShader), 0)
+		withIfaces[7] = (uint32(len(withIfaces)-7) << 16) | spvOpEntryPoint
+		withIfaces[len(withIfaces)-1] = 2
+		if err := validateSPIRVWords(stageVertex, "vs_a", withIfaces); err != nil {
+			t.Fatalf("valid OpEntryPoint with interface operand rejected: %v", err)
 		}
 	})
 
@@ -195,24 +343,32 @@ func (c *Context) atlasPipeline() (webgpu.RenderPipeline, error) {
 			t.Fatalf("count mismatch err = %v", err)
 		}
 		dup := []spvModule{
-			{Stage: stageFragment, Entry: "fs_a", Words: makeMinimalValidSPIRV()},
-			{Stage: stageFragment, Entry: "fs_a", Words: makeMinimalValidSPIRV()},
+			{Stage: stageFragment, Entry: "fs_a", Words: makeMinimalValidSPIRV(stageFragment, "fs_a")},
+			{Stage: stageFragment, Entry: "fs_a", Words: makeMinimalValidSPIRV(stageFragment, "fs_a")},
 		}
 		if _, err := validateModuleSet(want, dup); err == nil || !strings.Contains(err.Error(), "duplicate SPIR-V module") {
 			t.Fatalf("duplicate err = %v", err)
 		}
 		unexpected := []spvModule{
-			{Stage: stageFragment, Entry: "fs_a", Words: makeMinimalValidSPIRV()},
-			{Stage: stageFragment, Entry: "fs_other", Words: makeMinimalValidSPIRV()},
+			{Stage: stageFragment, Entry: "fs_a", Words: makeMinimalValidSPIRV(stageFragment, "fs_a")},
+			{Stage: stageFragment, Entry: "fs_other", Words: makeMinimalValidSPIRV(stageFragment, "fs_other")},
 		}
 		if _, err := validateModuleSet(want, unexpected); err == nil || !strings.Contains(err.Error(), "unexpected SPIR-V module") {
 			t.Fatalf("unexpected err = %v", err)
 		}
 	})
 
+	t.Run("invalid_flag_combinations", func(t *testing.T) {
+		if err := runWithOptions(".", false, true, false, defaultToolRunner()); err == nil || !strings.Contains(err.Error(), "require -check") {
+			t.Fatalf("expected -spirv-val without -check error, got %v", err)
+		}
+		if err := runWithOptions(".", false, false, true, defaultToolRunner()); err == nil || !strings.Contains(err.Error(), "require -check") {
+			t.Fatalf("expected -naga without -check error, got %v", err)
+		}
+	})
+
 	t.Run("digest_and_file_drift_errors", func(t *testing.T) {
 		tmp := makeFakeRepoRoot(t)
-		// Flip one byte in shaderSource to break ExpectedWGSLSHA256.
 		pipePath := filepath.Join(tmp, "internal", "gpu", "pipeline.go")
 		pipeData, err := os.ReadFile(pipePath)
 		if err != nil {
@@ -229,7 +385,6 @@ func (c *Context) atlasPipeline() (webgpu.RenderPipeline, error) {
 			t.Fatalf("expected WGSL digest mismatch, got %v", err)
 		}
 
-		// Restore pipeline.go and flip ExpectedSPIRVSHA256 in shader_digest_gen.go.
 		if err := os.WriteFile(pipePath, pipeData, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -238,7 +393,6 @@ func (c *Context) atlasPipeline() (webgpu.RenderPipeline, error) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Keep length valid by rewriting the first character cleanly.
 		const marker = "ExpectedSPIRVSHA256 = \""
 		idx := bytes.Index(digestData, []byte(marker))
 		if idx < 0 {
@@ -257,7 +411,6 @@ func (c *Context) atlasPipeline() (webgpu.RenderPipeline, error) {
 			t.Fatalf("expected SPIR-V digest mismatch, got %v", err)
 		}
 
-		// Restore digest and tamper with formatting/comment inside shaders_spv_linux_gen.go.
 		if err := os.WriteFile(digestPath, digestData, 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -279,7 +432,6 @@ func (c *Context) atlasPipeline() (webgpu.RenderPipeline, error) {
 		tmp := makeFakeRepoRoot(t)
 		_, validMods := makeValidModulesForRepo(t, tmp)
 
-		// naga_driver failure during -check -naga.
 		failNaga := toolRunner{
 			runNaga: func(context.Context, string, string, []bindingPair, []stageEntry) ([]spvModule, error) {
 				return nil, errors.New("fake naga exit 1")
@@ -290,7 +442,6 @@ func (c *Context) atlasPipeline() (webgpu.RenderPipeline, error) {
 			t.Fatalf("expected naga failure, got %v", err)
 		}
 
-		// spirv-val failure during -check -spirv-val.
 		failVal := toolRunner{
 			runNaga: func(context.Context, string, string, []bindingPair, []stageEntry) ([]spvModule, error) {
 				return validMods, nil
@@ -303,12 +454,10 @@ func (c *Context) atlasPipeline() (webgpu.RenderPipeline, error) {
 			t.Fatalf("expected spirv-val failure, got %v", err)
 		}
 
-		// spirv-val failure during generate/assembleAssets.
-		if err := runWithOptions(tmp, false, false, true, failVal); err == nil || !strings.Contains(err.Error(), "fake spirv-val failed") {
+		if err := runWithOptions(tmp, false, false, false, failVal); err == nil || !strings.Contains(err.Error(), "fake spirv-val failed") {
 			t.Fatalf("expected generate spirv-val failure, got %v", err)
 		}
 
-		// Successful fake generate writes files, then -check -naga detects mismatch against disk.
 		okFake := toolRunner{
 			runNaga: func(context.Context, string, string, []bindingPair, []stageEntry) ([]spvModule, error) {
 				return validMods, nil
@@ -334,30 +483,27 @@ func (c *Context) atlasPipeline() (webgpu.RenderPipeline, error) {
 			return
 		}
 
-		// Use the current test binary as a fake executable that exits non-zero.
-		// TestMain isn't overridden so passing unknown flag -bogus guarantees exit status 2.
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable failed: %v", err)
+		}
 		dir := t.TempDir()
-		badScript := filepath.Join(dir, "fail.sh")
-		if err := os.WriteFile(badScript, []byte("#!/bin/sh\necho boom >&2\nexit 1\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		badJSONScript := filepath.Join(dir, "badjson.sh")
-		if err := os.WriteFile(badJSONScript, []byte("#!/bin/sh\nprintf '{not json'\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
 
-		t.Setenv("AMBI_WGSL2SPV_DRIVER_BIN", badScript)
+		t.Setenv(testHelperEnv, "fail")
+		t.Setenv("AMBI_WGSL2SPV_DRIVER_BIN", exe)
 		if _, err := runNagaDriver(t.Context(), "unused", "", []bindingPair{{0, 0}}, []stageEntry{{stage: stageFragment, entry: "fs_quad"}}); err == nil || !strings.Contains(err.Error(), "boom") {
 			t.Fatalf("expected non-zero driver error, got %v", err)
 		}
-		t.Setenv("AMBI_WGSL2SPV_DRIVER_BIN", badJSONScript)
+		t.Setenv(testHelperEnv, "badjson")
 		if _, err := runNagaDriver(t.Context(), "unused", "", []bindingPair{{0, 0}}, []stageEntry{{stage: stageFragment, entry: "fs_quad"}}); err == nil || !strings.Contains(err.Error(), "decode wgsl2spv_naga_driver JSON") {
 			t.Fatalf("expected invalid JSON error, got %v", err)
 		}
-		t.Setenv("AMBI_SPIRV_VAL_BIN", badScript)
-		if err := runSpirvVal(t.Context(), spvModule{Stage: stageFragment, Entry: "fs_quad", Words: makeMinimalValidSPIRV()}); err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Setenv(testHelperEnv, "fail")
+		t.Setenv("AMBI_SPIRV_VAL_BIN", exe)
+		if err := runSpirvVal(t.Context(), spvModule{Stage: stageFragment, Entry: "fs_quad", Words: makeMinimalValidSPIRV(stageFragment, "fs_quad")}); err == nil || !strings.Contains(err.Error(), "boom") {
 			t.Fatalf("expected non-zero spirv-val error, got %v", err)
 		}
+		t.Setenv(testHelperEnv, "")
 		t.Setenv("AMBI_WGSL2SPV_DRIVER_BIN", dir)
 		if _, err := findNagaDriver("unused"); err == nil {
 			t.Fatal("expected directory AMBI_WGSL2SPV_DRIVER_BIN error")
@@ -402,13 +548,12 @@ func TestFindNagaDriverFlagsAndPath(t *testing.T) {
 }
 
 func TestCanonicalSPIRVDigestOrdering(t *testing.T) {
-	// "fragment:z" must sort before "vertex:a" in UTF-8/ASCII ascending order.
-	m1 := spvModule{Stage: stageVertex, Entry: "a", Words: makeMinimalValidSPIRV(spvCapShader)}
-	m2 := spvModule{Stage: stageFragment, Entry: "z", Words: makeMinimalValidSPIRV(spvCapShader, spvCapImageQuery)}
+	m1 := spvModule{Stage: stageVertex, Entry: "a", Words: makeMinimalValidSPIRV(stageVertex, "a", spvCapShader)}
+	m2 := spvModule{Stage: stageFragment, Entry: "z", Words: makeMinimalValidSPIRV(stageFragment, "z", spvCapShader, spvCapImageQuery)}
 	if h1, h2 := canonicalSPIRVSHA256([]spvModule{m1, m2}), canonicalSPIRVSHA256([]spvModule{m2, m1}); h1 != h2 {
 		t.Fatalf("canonicalSPIRVSHA256 order-dependent: %s != %s", h1, h2)
 	}
-	m3 := spvModule{Stage: stageFragment, Entry: "z", Words: makeMinimalValidSPIRV(spvCapShader)}
+	m3 := spvModule{Stage: stageFragment, Entry: "z", Words: makeMinimalValidSPIRV(stageFragment, "z", spvCapShader)}
 	if canonicalSPIRVSHA256([]spvModule{m1, m2}) == canonicalSPIRVSHA256([]spvModule{m1, m3}) {
 		t.Fatal("canonicalSPIRVSHA256 did not change when SPIR-V payload changed")
 	}

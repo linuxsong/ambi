@@ -65,14 +65,13 @@ func TestStripLayoutPreservesExplicitAndStripsImplicit(t *testing.T) {
 		idVarUniform   uint32 = 14
 		idVarFuncArr   uint32 = 15
 		idVarFuncSt    uint32 = 16
-		idFnTy         uint32 = 17
-		idFnParam      uint32 = 18
 		idAccess       uint32 = 19
-		idUndef        uint32 = 20
-		idZero         uint32 = 21
 		idStorageArr   uint32 = 22
 		idPtrStorage   uint32 = 23
 		idVarStorage   uint32 = 24
+		idPtrPhysBuf   uint32 = 25
+		idAccessIB     uint32 = 26
+		idAccessPtr    uint32 = 27
 	)
 
 	const spvDecoLocation uint32 = 30
@@ -81,6 +80,8 @@ func TestStripLayoutPreservesExplicitAndStripsImplicit(t *testing.T) {
 	in := buildTestSPIRV(
 		spvIns(spvOpDecorate, idNestedArrExp, spvDecoArrayStride, 16),
 		spvIns(spvOpDecorate, idStorageArr, spvDecoArrayStride, 16),
+		// Explicit-layout pointer ArrayStride (e.g. PhysicalStorageBuffer) must stay.
+		spvIns(spvOpDecorate, idPtrPhysBuf, spvDecoArrayStride, 32),
 		spvIns(spvOpDecorate, idUniformSt, spvDecoMatrixStride, 16),
 		spvIns(spvOpMemberDecorate, idUniformSt, 0, spvDecoOffset, 0),
 		spvIns(spvOpMemberDecorate, idUniformSt, 0, spvDecoRowMajor),
@@ -107,18 +108,17 @@ func TestStripLayoutPreservesExplicitAndStripsImplicit(t *testing.T) {
 		spvIns(spvOpTypeStruct, idUnrefSt, idFloat),
 		spvIns(spvOpTypePointer, idPtrUniform, spvSCUniform, idBlockWrap),
 		spvIns(spvOpTypePointer, idPtrStorage, spvSCStorageBuffer, idStorageArr),
+		spvIns(spvOpTypePointer, idPtrPhysBuf, spvSCPhysicalStorageBuffer, idUniformSt),
 		spvIns(spvOpTypePointer, idPtrFuncArr, spvSCFunction, idLocalArr),
 		spvIns(spvOpTypePointer, idPtrFuncSt, spvSCFunction, idLocalSt),
-		spvIns(spvOpTypeFunction, idFnTy, idUint, idPtrFuncSt, idPtrUniform),
-		// Variable & pointer-reference instructions.
+		// Variable & access-chain pointer-use instructions.
 		spvIns(spvOpVariable, idPtrUniform, idVarUniform, spvSCUniform),
 		spvIns(spvOpVariable, idPtrStorage, idVarStorage, spvSCStorageBuffer),
 		spvIns(spvOpVariable, idPtrFuncArr, idVarFuncArr, spvSCFunction),
 		spvIns(spvOpVariable, idPtrFuncSt, idVarFuncSt, spvSCFunction),
-		spvIns(spvOpFunctionParameter, idPtrFuncSt, idFnParam),
 		spvIns(spvOpAccessChain, idPtrUniform, idAccess, idVarUniform, idLen4),
-		spvIns(spvOpUndef, idPtrFuncArr, idUndef),
-		spvIns(spvOpConstantNull, idLocalSt, idZero),
+		spvIns(spvOpInBoundsAccess, idPtrStorage, idAccessIB, idVarStorage, idLen4),
+		spvIns(spvOpPtrAccessChain, idPtrPhysBuf, idAccessPtr, idVarUniform, idUint),
 	)
 
 	out, err := stripNonExplicitLayoutDecorations(stageVertex, "vs_test", in)
@@ -129,10 +129,11 @@ func TestStripLayoutPreservesExplicitAndStripsImplicit(t *testing.T) {
 		t.Fatalf("header changed: got %v want %v", out[:5], in[:5])
 	}
 
-	// Explicit-layout decorations remain intact.
+	// Explicit-layout aggregate and pointer decorations remain intact.
 	for _, want := range []struct{ op, target, deco uint32 }{
 		{spvOpDecorate, idNestedArrExp, spvDecoArrayStride},
 		{spvOpDecorate, idStorageArr, spvDecoArrayStride},
+		{spvOpDecorate, idPtrPhysBuf, spvDecoArrayStride},
 		{spvOpDecorate, idUniformSt, spvDecoMatrixStride},
 		{spvOpMemberDecorate, idUniformSt, spvDecoOffset},
 		{spvOpMemberDecorate, idUniformSt, spvDecoRowMajor},
@@ -158,14 +159,6 @@ func TestStripLayoutPreservesExplicitAndStripsImplicit(t *testing.T) {
 		if hasDecoration(out, forbid.op, forbid.target, forbid.deco) {
 			t.Fatalf("expected decoration op=%d target=%d deco=%d to be stripped", forbid.op, forbid.target, forbid.deco)
 		}
-	}
-
-	// Direct check of defensive short-instruction branch in shouldStripLayoutDecoration.
-	if shouldStripLayoutDecoration([]uint32{spvOpNop}, map[uint32]bool{}) {
-		t.Fatal("short instruction must not be stripped")
-	}
-	if shouldStripLayoutDecoration([]uint32{(3 << 16) | spvOpMemberDecorate, 9, 0}, map[uint32]bool{}) {
-		t.Fatal("short OpMemberDecorate must not be stripped")
 	}
 }
 
@@ -231,15 +224,108 @@ func TestStripLayoutFailClosedErrors(t *testing.T) {
 			wantErr: "unsupported indirect SPIR-V decoration opcode 332",
 		},
 		{
+			name:    "member_decorate_id_ext",
+			words:   buildTestSPIRV(spvIns(spvOpMemberDecorateId, 1, 0, 35, 2)),
+			wantErr: "unsupported indirect SPIR-V decoration opcode 5127",
+		},
+		{
+			name:    "type_forward_pointer",
+			words:   buildTestSPIRV(spvIns(spvOpTypeForwardPointer, 1, spvSCPhysicalStorageBuffer)),
+			wantErr: "unsupported OpTypeForwardPointer opcode 39",
+		},
+		{
+			name:    "decorate_short_arity",
+			words:   buildTestSPIRV(spvIns(spvOpDecorate, 1)),
+			wantErr: "OpDecorate at word 5 must have wordCount>=3",
+		},
+		{
+			name:    "decorate_id_out_of_bounds",
+			words:   buildTestSPIRV(spvIns(spvOpDecorate, 100, spvDecoBlock)),
+			wantErr: "id 100 out of range",
+		},
+		{
+			name:    "member_decorate_short_arity",
+			words:   buildTestSPIRV(spvIns(spvOpMemberDecorate, 1, 0)),
+			wantErr: "OpMemberDecorate at word 5 must have wordCount>=4",
+		},
+		{
+			name:    "member_decorate_zero_id",
+			words:   buildTestSPIRV(spvIns(spvOpMemberDecorate, 0, 0, spvDecoOffset, 0)),
+			wantErr: "id 0 out of range",
+		},
+		{
+			name:    "type_struct_short_arity",
+			words:   buildTestSPIRV(spvIns(spvOpTypeStruct)),
+			wantErr: "OpTypeStruct at word 5 must have wordCount>=2",
+		},
+		{
+			name:    "type_struct_bad_member_id",
+			words:   buildTestSPIRV(spvIns(spvOpTypeStruct, 1, 101)),
+			wantErr: "id 101 out of range",
+		},
+		{
+			name:    "type_array_bad_arity",
+			words:   buildTestSPIRV(spvIns(spvOpTypeArray, 1, 2)),
+			wantErr: "OpTypeArray at word 5 must have wordCount=4",
+		},
+		{
+			name:    "type_array_bad_elem_id",
+			words:   buildTestSPIRV(spvIns(spvOpTypeArray, 1, 0, 2)),
+			wantErr: "id 0 out of range",
+		},
+		{
+			name:    "type_runtime_array_bad_arity",
+			words:   buildTestSPIRV(spvIns(spvOpTypeRuntimeArray, 1, 2, 3)),
+			wantErr: "OpTypeRuntimeArray at word 5 must have wordCount=3",
+		},
+		{
+			name:    "type_runtime_array_bad_elem_id",
+			words:   buildTestSPIRV(spvIns(spvOpTypeRuntimeArray, 1, 100)),
+			wantErr: "id 100 out of range",
+		},
+		{
 			name:    "bad_pointer_word_count",
 			words:   buildTestSPIRV(spvIns(spvOpTypePointer, 1, spvSCFunction)),
 			wantErr: "OpTypePointer at word 5 must have wordCount=4",
 		},
 		{
-			name: "unknown_storage_class",
+			name:    "pointer_bad_pointee_id",
+			words:   buildTestSPIRV(spvIns(spvOpTypePointer, 1, spvSCFunction, 0)),
+			wantErr: "id 0 out of range",
+		},
+		{
+			name:    "variable_short_arity",
+			words:   buildTestSPIRV(spvIns(spvOpVariable, 1, 2)),
+			wantErr: "OpVariable at word 5 must have wordCount>=4",
+		},
+		{
+			name:    "variable_bad_id",
+			words:   buildTestSPIRV(spvIns(spvOpVariable, 1, 100, spvSCFunction)),
+			wantErr: "id 100 out of range",
+		},
+		{
+			name:    "access_chain_short_arity",
+			words:   buildTestSPIRV(spvIns(spvOpAccessChain, 1, 2)),
+			wantErr: "access chain opcode 65 at word 5 must have wordCount>=4",
+		},
+		{
+			name:    "access_chain_bad_id",
+			words:   buildTestSPIRV(spvIns(spvOpInBoundsAccess, 1, 2, 100)),
+			wantErr: "id 100 out of range",
+		},
+		{
+			name: "access_chain_undeclared_pointer",
+			words: buildTestSPIRV(
+				spvIns(spvOpPtrAccessChain, 77, 2, 3, 4),
+			),
+			wantErr: "access chain result type 77 is not a declared OpTypePointer",
+		},
+		{
+			name: "unknown_storage_class_deterministic",
 			words: buildTestSPIRV(
 				spvIns(spvOpTypeStruct, 1),
 				spvIns(spvOpTypePointer, 2, 5402, 1), // TaskPayloadWorkgroupEXT
+				spvIns(spvOpTypePointer, 3, 5403, 1),
 			),
 			wantErr: "unsupported SPIR-V storage class 5402",
 		},

@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -32,6 +33,9 @@ func main() {
 }
 
 func runWithOptions(rootDir string, checkOnly, withSpirvVal, withNaga bool, runner toolRunner) error {
+	if !checkOnly && (withSpirvVal || withNaga) {
+		return errors.New("-spirv-val and -naga require -check")
+	}
 	ctx := context.Background()
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {

@@ -20,6 +20,14 @@ const MAX_LOCALE_SEP_BYTES = 16;
 const MIN_TEXT_SCALE = 0.5;
 const MAX_TEXT_SCALE = 4.0;
 const MAX_SAFE_JS_INT_HI = 0x001fffff;
+const MAX_SAFE_JS_INT = Number.MAX_SAFE_INTEGER;
+
+const MAX_WORKER_FILES = 64;
+const MAX_FILE_CHUNK_BYTES = 256 * 1024;
+const FILE_ERR_NONE = 0;
+const FILE_ERR_DATA_TOO_LARGE = 5;
+const FILE_ERR_CLOSED = 6;
+const FILE_ERR_IO = 7;
 
 const CLIP_RESULT_QUEUE_MAX = 64;
 const CLIP_RESULT_QUEUE_MAX_BYTES = 112 * 1024 * 1024;
@@ -585,6 +593,8 @@ export function createWorkerRuntime(deps = {}) {
 
   let callbacks = null;
   let clipboardHandler = null;
+  let fileHandler = null;
+  let fileAbortAllSent = false;
   let activeRafID = null;
   let initState = {};
   let wasmMemory = null;
@@ -592,6 +602,10 @@ export function createWorkerRuntime(deps = {}) {
 
   const canvases = new Map();
   const activeGPUExecutors = new Set();
+  const workerFiles = new Map();
+  let nextWorkerFileID = 0;
+  let workerFilesBeforeStop = 0;
+  let sampledFilesBeforeStop = false;
 
   // Single-order edgeQueue carries { kind: "ctrl", u8 } and { kind: "paste", msg, bytes }
   // so TextCommit -> Paste -> Key ordering is preserved under independent quotas.
@@ -635,9 +649,15 @@ export function createWorkerRuntime(deps = {}) {
 
   function localStop() {
     if (hostDisposed) return;
+    if (!sampledFilesBeforeStop) {
+      workerFilesBeforeStop = workerFiles.size;
+      sampledFilesBeforeStop = true;
+    }
     hostDisposed = true;
     callbacks = null;
     clipboardHandler = null;
+    fileHandler = null;
+    workerFiles.clear();
     clearInbox();
     if (activeRafID !== null) {
       const id = activeRafID;
@@ -676,6 +696,7 @@ export function createWorkerRuntime(deps = {}) {
       type: "terminated",
       code: Number(code) || 0,
       error: String(errMsg || ""),
+      workerFilesBeforeStop: sampledFilesBeforeStop ? workerFilesBeforeStop : workerFiles.size,
     }));
   }
 
@@ -707,6 +728,10 @@ export function createWorkerRuntime(deps = {}) {
           const next = stickyUnload;
           clearInbox();
           if (typeof callbacks.onMessage === "function") callbacks.onMessage(next);
+          if (!fileAbortAllSent && !hostDisposed && !terminalSent && typeof fileHandler === "function") {
+            fileAbortAllSent = true;
+            fileHandler({ type: "fileAbortAll" });
+          }
           continue;
         }
         const otherReady = hasOtherReadyWork();
@@ -1003,7 +1028,106 @@ export function createWorkerRuntime(deps = {}) {
         pushClipResult(data, estBytes, false);
       }
       scheduleDrain();
+      return;
     }
+    if (data.type === "fileDialogResult") {
+      handleInboundFileDialogResult(data);
+      return;
+    }
+    if (
+      data.type === "fileWriteOpenResult" ||
+      data.type === "fileWriteChunkResult" ||
+      data.type === "fileWriteCommitResult"
+    ) {
+      if (typeof fileHandler !== "function" || !isPositiveSafeInt(data.opID) || !isNonNegSafeInt(data.errCode)) {
+        return;
+      }
+      fileHandler({ type: data.type, opID: data.opID, errCode: data.errCode });
+    }
+  }
+
+  function handleInboundFileDialogResult(data) {
+    if (typeof fileHandler !== "function" || !isPositiveSafeInt(data.reqID) || !isNonNegSafeInt(data.errCode)) {
+      return;
+    }
+    if (data.kind === "save") {
+      fileHandler({
+        type: "fileDialogResult",
+        reqID: data.reqID,
+        kind: "save",
+        errCode: data.errCode,
+        saveName: typeof data.saveName === "string" ? data.saveName : "",
+        saveMIME: typeof data.saveMIME === "string" ? data.saveMIME : "",
+      });
+      return;
+    }
+    if (data.kind !== "open") return;
+    if (data.errCode !== FILE_ERR_NONE) {
+      fileHandler({ type: "fileDialogResult", reqID: data.reqID, kind: "open", errCode: data.errCode, files: [] });
+      return;
+    }
+    const rawFiles = Array.isArray(data.files) ? data.files : [];
+    if (
+      rawFiles.length > MAX_WORKER_FILES - workerFiles.size ||
+      nextWorkerFileID > MAX_SAFE_JS_INT - rawFiles.length
+    ) {
+      fileHandler({
+        type: "fileDialogResult",
+        reqID: data.reqID,
+        kind: "open",
+        errCode: FILE_ERR_DATA_TOO_LARGE,
+        files: [],
+      });
+      return;
+    }
+    const metas = [];
+    for (let i = 0; i < rawFiles.length; i += 1) {
+      const f = rawFiles[i];
+      if (!f || typeof f.slice !== "function") continue;
+      nextWorkerFileID += 1;
+      const fid = nextWorkerFileID;
+      workerFiles.set(fid, f);
+      metas.push({
+        workerFileID: fid,
+        name: typeof f.name === "string" ? f.name : "",
+        mimeType: typeof f.type === "string" ? f.type : "",
+        size: isNonNegSafeInt(f.size) ? f.size : -1,
+      });
+    }
+    fileHandler({
+      type: "fileDialogResult",
+      reqID: data.reqID,
+      kind: "open",
+      errCode: FILE_ERR_NONE,
+      files: metas,
+    });
+  }
+
+  function dispatchFileReadAsync(opID, workerFileID, offset, maxBytes) {
+    const file = workerFiles.get(workerFileID);
+    const emit = (payload) => {
+      if (hostDisposed || terminalSent || typeof fileHandler !== "function") return;
+      fileHandler(payload);
+    };
+    if (!file) {
+      queueMicrotask(() => emit({ type: "fileReadResult", opID, errCode: FILE_ERR_CLOSED }));
+      return;
+    }
+    const clamped = Math.min(maxBytes, MAX_FILE_CHUNK_BYTES);
+    const fileSize = typeof file.size === "number" && Number.isFinite(file.size) ? file.size : -1;
+    if (fileSize >= 0 && offset >= fileSize) {
+      queueMicrotask(() => emit({ type: "fileReadResult", opID, errCode: FILE_ERR_NONE, data: new Uint8Array(0) }));
+      return;
+    }
+    Promise.resolve()
+      .then(() => file.slice(offset, offset + clamped).arrayBuffer())
+      .then((buf) => {
+        const u8 = new Uint8Array(buf);
+        emit({ type: "fileReadResult", opID, errCode: FILE_ERR_NONE, data: u8 });
+      })
+      .catch(() => {
+        emit({ type: "fileReadResult", opID, errCode: FILE_ERR_IO });
+      });
   }
 
   const host = Object.freeze({
@@ -1116,6 +1240,91 @@ export function createWorkerRuntime(deps = {}) {
       if (hostDisposed || !isPositiveSafeInt(reqID)) return;
       post({ type: "readClipboard", reqID, wantMask: Number(wantMask) & 0xff });
     },
+    setFileHandler(fn) {
+      if (hostDisposed || terminalSent) return;
+      fileHandler = typeof fn === "function" ? fn : null;
+    },
+    openFileDialog(reqID, opts) {
+      if (hostDisposed || terminalSent || !isPositiveSafeInt(reqID) || !opts || typeof opts !== "object") {
+        return false;
+      }
+      post({
+        type: "openFileDialog",
+        reqID,
+        multiple: Boolean(opts.multiple),
+        acceptSuffixes: Array.isArray(opts.acceptSuffixes) ? opts.acceptSuffixes.filter((s) => typeof s === "string") : [],
+        fsaSuffixes: Array.isArray(opts.fsaSuffixes) ? opts.fsaSuffixes.filter((s) => typeof s === "string") : [],
+        fsaLossless: Boolean(opts.fsaLossless),
+      });
+      return true;
+    },
+    saveFileDialog(reqID, opts) {
+      if (hostDisposed || terminalSent || !isPositiveSafeInt(reqID) || !opts || typeof opts !== "object") {
+        return false;
+      }
+      post({
+        type: "saveFileDialog",
+        reqID,
+        suggestedName: typeof opts.suggestedName === "string" ? opts.suggestedName : "",
+        acceptSuffixes: Array.isArray(opts.acceptSuffixes) ? opts.acceptSuffixes.filter((s) => typeof s === "string") : [],
+        fsaSuffixes: Array.isArray(opts.fsaSuffixes) ? opts.fsaSuffixes.filter((s) => typeof s === "string") : [],
+        fsaLossless: Boolean(opts.fsaLossless),
+      });
+      return true;
+    },
+    cancelFileDialog(reqID, relayOnly) {
+      if (hostDisposed || !isPositiveSafeInt(reqID)) return;
+      post({ type: "cancelFileDialog", reqID, relayOnly: Boolean(relayOnly) });
+    },
+    fileReadChunk(opID, workerFileID, offset, maxBytes) {
+      if (
+        hostDisposed || terminalSent ||
+        !isPositiveSafeInt(opID) || !isPositiveSafeInt(workerFileID) ||
+        !isNonNegSafeInt(offset) || !isNonNegSafeInt(maxBytes)
+      ) {
+        return false;
+      }
+      dispatchFileReadAsync(opID, workerFileID, offset, maxBytes);
+      return true;
+    },
+    fileRelease(workerFileID) {
+      if (!isPositiveSafeInt(workerFileID)) return;
+      workerFiles.delete(workerFileID);
+    },
+    fileWriteOpen(opID, reqID, suggestedName, mimeType) {
+      if (hostDisposed || terminalSent || !isPositiveSafeInt(opID) || !isPositiveSafeInt(reqID)) {
+        return false;
+      }
+      post({
+        type: "fileWriteOpen",
+        opID,
+        reqID,
+        suggestedName: typeof suggestedName === "string" ? suggestedName : "",
+        mimeType: typeof mimeType === "string" ? mimeType : "",
+      });
+      return true;
+    },
+    fileWriteChunk(opID, reqID, rawBytes) {
+      if (hostDisposed || terminalSent || !isPositiveSafeInt(opID) || !isPositiveSafeInt(reqID)) {
+        return false;
+      }
+      const transferSet = new Set();
+      const bytes = toIndependentUint8(rawBytes, wasmMemory, transferSet);
+      if (!bytes) return false;
+      postWithTransfer({ type: "fileWriteChunk", opID, reqID, bytes }, Array.from(transferSet));
+      return true;
+    },
+    fileWriteCommit(opID, reqID) {
+      if (hostDisposed || terminalSent || !isPositiveSafeInt(opID) || !isPositiveSafeInt(reqID)) {
+        return false;
+      }
+      post({ type: "fileWriteCommit", opID, reqID });
+      return true;
+    },
+    fileWriteAbort(reqID) {
+      if (!isPositiveSafeInt(reqID)) return;
+      post({ type: "fileWriteAbort", reqID });
+    },
     showFatal(title, message) {
       if (terminalSent) return;
       post({
@@ -1212,6 +1421,8 @@ export function createWorkerRuntime(deps = {}) {
         hasPendingLocale: pendingLocale !== null,
         hasStickyUnload: stickyUnload !== null,
         activeGPUExecutorsSize: activeGPUExecutors.size,
+        workerFilesCount: workerFiles.size,
+        workerFilesBeforeStop,
       };
     },
   };
@@ -1258,7 +1469,15 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
       if (
         data &&
         typeof data === "object" &&
-        (data.type === "paste" || data.type === "clipboardWriteResult" || data.type === "clipboardReadResult")
+        (
+          data.type === "paste" ||
+          data.type === "clipboardWriteResult" ||
+          data.type === "clipboardReadResult" ||
+          data.type === "fileDialogResult" ||
+          data.type === "fileWriteOpenResult" ||
+          data.type === "fileWriteChunkResult" ||
+          data.type === "fileWriteCommitResult"
+        )
       ) {
         runtime.enqueueStructuredMessage(data);
         return;

@@ -1591,20 +1591,6 @@ func compareTabAndHitProjections(mainTree, refTree *treeStore, mainToRef map[Nod
 	return compareScrollHitProjections(mainTree, refTree, mainTree.rootNode(), mainToRef)
 }
 
-func compareMappedOptionalNode(path, field string, mainID, refID NodeID, mainToRef map[NodeID]NodeID) error {
-	if mainID == 0 {
-		if refID != 0 {
-			return mismatchf("%s overlayCold %s main=0 ref=%d", path, field, refID)
-		}
-		return nil
-	}
-	mapped, okM, match := nodeMappedTo(mainToRef, mainID, refID, refID != 0)
-	if !match {
-		return mismatchf("%s overlayCold %s main=%d mapped=%d okM=%v ref=%d", path, field, mainID, mapped, okM, refID)
-	}
-	return nil
-}
-
 func compareScrollHitProjections(mainTree, refTree *treeStore, n *RenderNode, mainToRef map[NodeID]NodeID) error {
 	if n == nil || n.flags&(flagDead|flagHidden) != 0 {
 		return nil

@@ -2785,23 +2785,45 @@ func TestScrollNestedCacheInvalidationAndShrinkClamp(t *testing.T) {
 	assertNoVerifyErr(t, hc)
 }
 
-func TestCompareMappedOptionalNodeRejectsZeroFold(t *testing.T) {
+func TestCompareMappedNodeIDRejectsZeroFoldAndDeadNodes(t *testing.T) {
 	t.Parallel()
-	m := map[NodeID]NodeID{10: 20}
-	if err := compareMappedOptionalNode("p", "anchorHostOverlay", 0, 0, m); err != nil {
+	app := NewApp()
+	mainTree := newTreeStore(app)
+	refTree := newVerifyTreeStore(app)
+	mLive := mainTree.arena.alloc()
+	mDead := mainTree.arena.alloc()
+	mDeadID := mDead.id
+	mainTree.arena.markDead(mDead)
+	rLive := refTree.arena.alloc()
+	rOther := refTree.arena.alloc()
+	rDead := refTree.arena.alloc()
+	rDeadID := rDead.id
+	refTree.arena.markDead(rDead)
+
+	m := map[NodeID]NodeID{
+		mLive.id: rLive.id,
+		mDeadID:  rLive.id,
+	}
+	if err := compareMappedNodeID("p overlayCold anchorHostOverlay", mainTree, refTree, 0, 0, m); err != nil {
 		t.Fatalf("(0,0) unexpected error: %v", err)
 	}
-	if err := compareMappedOptionalNode("p", "anchorHostOverlay", 0, 5, m); err == nil {
-		t.Fatal("(0,5) must fail")
+	if err := compareMappedNodeID("p overlayCold anchorHostOverlay", mainTree, refTree, 0, rLive.id, m); err == nil {
+		t.Fatal("(0,rLive) must fail")
 	}
-	if err := compareMappedOptionalNode("p", "anchorHostOverlay", 10, 0, m); err == nil {
-		t.Fatal("(10,0) must not fold to zero")
+	if err := compareMappedNodeID("p overlayCold anchorHostOverlay", mainTree, refTree, mLive.id, 0, m); err == nil {
+		t.Fatal("(mLive,0) must not fold to zero")
 	}
-	if err := compareMappedOptionalNode("p", "anchorHostOverlay", 10, 20, m); err != nil {
-		t.Fatalf("(10,20) unexpected error: %v", err)
+	if err := compareMappedNodeID("p overlayCold anchorHostOverlay", mainTree, refTree, mLive.id, rLive.id, m); err != nil {
+		t.Fatalf("(mLive,rLive) unexpected error: %v", err)
 	}
-	if err := compareMappedOptionalNode("p", "anchorHostOverlay", 10, 21, m); err == nil {
-		t.Fatal("(10,21) must fail")
+	if err := compareMappedNodeID("p overlayCold anchorHostOverlay", mainTree, refTree, mLive.id, rOther.id, m); err == nil {
+		t.Fatal("(mLive,rOther) must fail")
+	}
+	if err := compareMappedNodeID("p overlayCold anchorHostOverlay", mainTree, refTree, mDeadID, rLive.id, m); err == nil {
+		t.Fatal("(mDead,rLive) must reject dead main node")
+	}
+	if err := compareMappedNodeID("p overlayCold anchorHostOverlay", mainTree, refTree, mLive.id, rDeadID, m); err == nil {
+		t.Fatal("(mLive,rDead) must reject dead ref node")
 	}
 }
 

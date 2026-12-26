@@ -1939,7 +1939,10 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 	p.placeNode(visRoot, panelRect.X-l.Location.X, panelRect.Y-l.Location.Y, ctx.scale)
 	ovNode.bounds = panelRect
 	for cur := visRoot.parentPtr; cur != nil && cur != ovNode; cur = cur.parentPtr {
-		cur.bounds = panelRect
+		if cur.bounds != panelRect {
+			cur.bounds = panelRect
+			p.tree.markSemanticsDirtyOnly(cur)
+		}
 	}
 	for _, ch := range ovNode.children {
 		clearOverlaySubtreeLayoutDirty(ch)

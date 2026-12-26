@@ -919,7 +919,7 @@ func clearPrunedSemanticsDirty(t *treeStore, n *RenderNode, reason semPruneReaso
 		}
 		return
 	}
-	if n.dirty&(dirtySemantics|subDirtySemantics) == 0 && t.sem.cache[n.id] == nil {
+	if n.dirty&(dirtySemantics|subDirtySemantics) == 0 && t.sem.cache[n.id] == nil && (reason != semPruneHidden || t.overlayHostCount == 0) {
 		return
 	}
 	n.dirty &^= dirtySemantics | subDirtySemantics
@@ -964,7 +964,7 @@ func semanticLabelBoundary(n *RenderNode) bool {
 		return false
 	}
 	sp := &n.cold.semantics.spec
-	return sp.live != LiveUnset && (role != RoleNone || n.cold.explicitID != "")
+	return sp.live != LiveUnset
 }
 
 func nodeShouldSkipCollectText(c, root *RenderNode) bool {
@@ -1047,8 +1047,7 @@ func nodeHasSignificantSemantics(n *RenderNode) bool {
 	if n == nil || n.cold == nil || n.cold.semantics == nil {
 		return false
 	}
-	sp := &n.cold.semantics.spec
-	return sp.setMask&^semSetHidden != 0
+	return specHasSignificantSemantics(&n.cold.semantics.spec)
 }
 
 func nodeShouldExportToSem(n *RenderNode, semID string, role SemanticRole, anc semAncCtx) bool {

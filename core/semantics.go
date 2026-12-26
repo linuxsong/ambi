@@ -1011,8 +1011,13 @@ func semanticsSpecEquivalent(a, b *semanticsSpec, aActiveTarget, bActiveTarget N
 		aActiveTarget == bActiveTarget
 }
 
+func specHasSignificantSemantics(sp *semanticsSpec) bool {
+	return sp != nil && sp.setMask&^semSetHidden != 0
+}
+
 func semanticsScalarsEqual(a, b *semanticsSpec) bool {
 	return a.role == b.role &&
+		specHasSignificantSemantics(a) == specHasSignificantSemantics(b) &&
 		(a.setMask&semSetLabel != 0) == (b.setMask&semSetLabel != 0) &&
 		a.label == b.label &&
 		a.description == b.description &&
@@ -1102,10 +1107,10 @@ func syncNodeSemantics(t *treeStore, n *RenderNode, c *nodeCold, nextRaw *semant
 		return
 	}
 
-	if diagMask != oldCold.diagSig {
-		oldCold.diagSig = diagMask
-		reportSemanticsInvalidDiag(t, diagMask)
+	if newBits := diagMask &^ oldCold.diagSig; newBits != 0 {
+		reportSemanticsInvalidDiag(t, newBits)
 	}
+	oldCold.diagSig = diagMask
 	oldSpec := oldCold.spec
 	oldTarget := resolveRawRefTarget(t, oldSpec.activeDescendant)
 	nextTarget := resolveRawRefTarget(t, norm.activeDescendant)
@@ -1136,15 +1141,19 @@ func (cx *Cx) Announce(text string, politeness LivePoliteness) {
 	if cx == nil {
 		return
 	}
-	if cx.app != nil {
-		if cx.app.isVerifyReadOnly() {
+	app := cx.app
+	if app == nil && cx.win != nil {
+		app = cx.win.app
+	}
+	if app != nil {
+		if app.isVerifyReadOnly() {
 			return
 		}
 		var pipe *framePipeline
 		if cx.win != nil {
 			pipe = cx.win.pipeline
 		}
-		checkWindowStateWriteAllowed(cx.app, pipe, "Cx.Announce")
+		checkWindowStateWriteAllowed(app, pipe, "Cx.Announce")
 	}
 	if cx.offline != nil || cx.win == nil || cx.win.closed || cx.win.hidden {
 		return

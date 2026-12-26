@@ -50,7 +50,7 @@ type PasteEvent struct {
 	Text string
 }
 
-// EditEndEvent reports whether text changed during the ending focus session.
+// EditEndEvent reports whether the user edited the text during the ending focus session (programmatic mutations do not set Changed).
 type EditEndEvent struct {
 	Changed bool
 }

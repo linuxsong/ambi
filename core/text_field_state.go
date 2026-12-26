@@ -874,11 +874,11 @@ func (s *TextFieldState) applyFilteredEdit(r TextRange, inserted string, filter 
 	return tChanged, sChanged, true, nil
 }
 
-func (s *TextFieldState) applyBlockIndent(sel TextSelection, outdent bool, filter InputFilter) (textChanged, selChanged, accepted bool, err error) {
+func (s *TextFieldState) applyBlockIndent(sel TextSelection, outdent, multiLine bool, filter InputFilter) (textChanged, selChanged, accepted bool, err error) {
 	s.checkMutationAllowed("TextFieldState.applyBlockIndent")
 	oldText := s.text
 	oldSel := s.sel
-	rawNew, rawSel, editRange, inserted, _, changed := indentSelectionLines(oldText, sel, outdent)
+	rawNew, rawSel, editRange, inserted, changed := indentSelectionLines(oldText, sel, outdent)
 	if !changed {
 		return false, false, true, nil
 	}
@@ -902,13 +902,28 @@ func (s *TextFieldState) applyBlockIndent(sel TextSelection, outdent bool, filte
 			return false, false, false, nil
 		}
 	}
-	finalText, finalSel := sanitizeFilteredSegment(oldText, editRange, inserted, filtered, filteredSel, true, true, hasFilter)
+	finalText, finalSel := rawNew, rawSel
+	if hasFilter && filtered != rawNew {
+		start, _, newEnd := computeTextDiff(rawNew, filtered)
+		finalText, finalSel = sanitizeTextSpan(filtered, start, newEnd, filteredSel, multiLine, true)
+	} else if hasFilter {
+		finalSel = filteredSel
+	}
 	finalSel = clampAndSnapSelection(finalText, finalSel)
 	if finalText == oldText && finalSel == oldSel {
 		return false, false, true, nil
 	}
 	tChanged, sChanged := s.commitChange(finalText, finalSel, editMergeNone)
 	return tChanged, sChanged, true, nil
+}
+
+func containsLineBreak(s string) bool {
+	for _, r := range s {
+		if text.IsLineBreak(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func hardLineBoundsAt(s string, pos int) (start, lineEnd, nextStart int) {
@@ -925,57 +940,41 @@ func hardLineBoundsAt(s string, pos int) (start, lineEnd, nextStart int) {
 	return start, lineEnd, nextStart
 }
 
-func selectedHardLineCount(s string, rng TextRange) int {
-	firstStart, _, nextStart := hardLineBoundsAt(s, rng.Start)
-	count := 1
-	cursor := nextStart
-	for cursor < len(s) && cursor < rng.End && cursor > firstStart {
-		_, _, next := hardLineBoundsAt(s, cursor)
-		count++
-		if next <= cursor {
-			break
-		}
-		cursor = next
-	}
-	return count
-}
-
-func shiftIndentOffset(pos, lineStart, delta int) int {
-	if pos > lineStart {
-		return pos + delta
-	}
-	return pos
-}
-
-func indentSelectionLines(s string, sel TextSelection, outdent bool) (newText string, newSel TextSelection, editRange TextRange, inserted string, lineCount int, changed bool) {
+func indentSelectionLines(s string, sel TextSelection, outdent bool) (newText string, newSel TextSelection, editRange TextRange, inserted string, changed bool) {
 	rng := sel.Range()
 	firstStart, _, _ := hardLineBoundsAt(s, rng.Start)
 	var b strings.Builder
 	b.Grow(len(s) + 8)
 	b.WriteString(s[:firstStart])
 	origStart, origEnd := rng.Start, rng.End
-	mappedStart, mappedEnd := origStart, origEnd
+	deltaStart, deltaEnd := 0, 0
 	var editEnd int
 	cursor := firstStart
 	for {
 		lineStart, lineEnd, nextStart := hardLineBoundsAt(s, cursor)
-		lineCount++
 		b.WriteString(s[cursor:lineStart])
+		var d int
 		if outdent {
 			if lineStart < lineEnd && s[lineStart] == '\t' {
 				changed = true
-				mappedStart = shiftIndentOffset(mappedStart, lineStart, -1)
-				mappedEnd = shiftIndentOffset(mappedEnd, lineStart, -1)
+				d = -1
 				b.WriteString(s[lineStart+1 : nextStart])
 			} else {
 				b.WriteString(s[lineStart:nextStart])
 			}
 		} else {
 			changed = true
-			mappedStart = shiftIndentOffset(mappedStart, lineStart, 1)
-			mappedEnd = shiftIndentOffset(mappedEnd, lineStart, 1)
+			d = 1
 			b.WriteByte('\t')
 			b.WriteString(s[lineStart:nextStart])
+		}
+		if d != 0 {
+			if origStart > lineStart {
+				deltaStart += d
+			}
+			if origEnd > lineStart {
+				deltaEnd += d
+			}
 		}
 		editEnd = nextStart
 		cursor = nextStart
@@ -984,16 +983,18 @@ func indentSelectionLines(s string, sel TextSelection, outdent bool) (newText st
 		}
 	}
 	if !changed {
-		return s, sel, TextRange{}, "", lineCount, false
+		return s, sel, TextRange{}, "", false
 	}
 	seg := b.String()[firstStart:]
 	b.WriteString(s[editEnd:])
+	mappedStart := origStart + deltaStart
+	mappedEnd := origEnd + deltaEnd
 	if sel.Anchor <= sel.Focus {
 		newSel = TextSelection{Anchor: mappedStart, Focus: mappedEnd}
 	} else {
 		newSel = TextSelection{Anchor: mappedEnd, Focus: mappedStart}
 	}
-	return b.String(), newSel, TextRange{Start: firstStart, End: editEnd}, seg, lineCount, true
+	return b.String(), newSel, TextRange{Start: firstStart, End: editEnd}, seg, true
 }
 
 // computeTextDiff finds the minimal differing slices oldText[start:oldEnd] and
@@ -1053,16 +1054,20 @@ func filteredSanitizeBounds(oldText string, r TextRange, inserted, filtered stri
 }
 
 func sanitizeFilteredSegment(oldText string, r TextRange, inserted, filtered string, sel TextSelection, multiLine, allowTab, hasFilter bool) (string, TextSelection) {
-	anchor := alignOffsetToRuneStart(filtered, sel.Anchor)
-	focus := alignOffsetToRuneStart(filtered, sel.Focus)
 	start, newEnd := filteredSanitizeBounds(oldText, r, inserted, filtered, hasFilter)
-	seg := filtered[start:newEnd]
+	return sanitizeTextSpan(filtered, start, newEnd, sel, multiLine, allowTab)
+}
+
+func sanitizeTextSpan(s string, start, newEnd int, sel TextSelection, multiLine, allowTab bool) (string, TextSelection) {
+	anchor := alignOffsetToRuneStart(s, sel.Anchor)
+	focus := alignOffsetToRuneStart(s, sel.Focus)
+	seg := s[start:newEnd]
 	if !segmentNeedsSanitize(seg, multiLine, allowTab) {
-		return filtered, TextSelection{Anchor: anchor, Focus: focus}
+		return s, TextSelection{Anchor: anchor, Focus: focus}
 	}
 	var b strings.Builder
-	b.Grow(len(filtered))
-	b.WriteString(filtered[:start])
+	b.Grow(len(s))
+	b.WriteString(s[:start])
 	anchorOut := anchor
 	focusOut := focus
 	if anchor == newEnd {
@@ -1109,7 +1114,7 @@ func sanitizeFilteredSegment(oldText string, r TextRange, inserted, filtered str
 	} else if focus > newEnd {
 		focusOut = focus + delta
 	}
-	b.WriteString(filtered[newEnd:])
+	b.WriteString(s[newEnd:])
 	return b.String(), TextSelection{Anchor: anchorOut, Focus: focusOut}
 }
 

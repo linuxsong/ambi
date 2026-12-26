@@ -217,12 +217,19 @@ func (w *Window) shouldProtectEditableTextKey(focusedID NodeID, focusSeqBefore u
 }
 
 func (w *Window) handleEditableTab(t *treeStore, targetID NodeID, ec *editableCold, outdent bool) bool {
+	if !ec.spec.LineLimits.isMulti() {
+		if outdent {
+			return true
+		}
+		return w.applyEditableInsert(t, targetID, "\t", editMergeNone)
+	}
 	state := ec.state
-	if !outdent && (!ec.spec.LineLimits.isMulti() || selectedHardLineCount(state.text, state.sel.Range()) <= 1) {
+	rng := state.sel.Range()
+	if !outdent && !containsLineBreak(state.text[rng.Start:rng.End]) {
 		return w.applyEditableInsert(t, targetID, "\t", editMergeNone)
 	}
 	oldSel := state.sel
-	tChanged, sChanged, accepted, err := state.applyBlockIndent(oldSel, outdent, ec.spec.InputFilter)
+	tChanged, sChanged, accepted, err := state.applyBlockIndent(oldSel, outdent, true, ec.spec.InputFilter)
 	if err != nil {
 		w.reportWindowError(err)
 		return true
@@ -285,7 +292,7 @@ func (w *Window) dispatchKeyL15Editable(t *treeStore, focusedID NodeID, focusSeq
 		return false
 	}
 	if ec.spec.ReadOnly {
-		return true
+		return false
 	}
 	return w.applyEditableInsert(t, fn.id, textIn, insertMergeKind(textIn))
 }
@@ -432,7 +439,10 @@ func (w *Window) handleEditableDelete(t *treeStore, targetID NodeID, ec *editabl
 		case word:
 			end = nextWordBoundary(state.text, pos)
 		case ModifierCommand:
-			_, end = currentHardLineBounds(state.text, pos)
+			end, _ = editableLineEdge(ec, pos, state.affinity, true)
+			if end < pos {
+				end = pos
+			}
 		default:
 			end = text.NextGrapheme(state.text, pos)
 			merge = editMergeDelete
@@ -444,7 +454,10 @@ func (w *Window) handleEditableDelete(t *treeStore, targetID NodeID, ec *editabl
 		case word:
 			start = prevWordBoundary(state.text, pos)
 		case ModifierCommand:
-			start, _ = currentHardLineBounds(state.text, pos)
+			start, _ = editableLineEdge(ec, pos, state.affinity, false)
+			if start > pos {
+				start = pos
+			}
 		default:
 			start = text.PrevGrapheme(state.text, pos)
 			merge = editMergeBackspace

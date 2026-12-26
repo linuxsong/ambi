@@ -55,29 +55,29 @@ const (
 	uiaScrollItemPatternID     int32 = 10017
 	uiaTextPattern2ID          int32 = 10024
 
-	uiaProviderOptionsServerSide           int32 = 0x2
-	uiaProviderOptionsUseComThreading      int32 = 0x20
-	uiaProviderOptionsRefuseNonClient      int32 = 0x40
-	uiaProviderOptionsStandard             int32 = uiaProviderOptionsServerSide | uiaProviderOptionsUseComThreading
-	uiaProviderOptionsOverlay              int32 = uiaProviderOptionsStandard | uiaProviderOptionsRefuseNonClient
-	uiaEInvalidArg                         uint32 = 0x80070057
-	uiaENotImpl                            uint32 = 0x80004001
-	uiaENoInterface                        uint32 = 0x80004002
-	uiaEPointer                            uint32 = 0x80004003
-	uiaEFail                               uint32 = 0x80004005
-	uiaEUnexpected                         uint32 = 0x8000FFFF
-	uiaEOutOfMemory                        uint32 = 0x8007000e
-	uiaEInvalidOperation                   uint32 = 0x80131509
-	uiaVariantTypeEmpty                    uint16 = 0
-	uiaVariantTypeI4                       uint16 = 3
-	uiaVariantTypeR8                       uint16 = 5
-	uiaVariantTypeBSTR                     uint16 = 8
-	uiaVariantTypeBool                     uint16 = 11
-	uiaVariantTypeUnknown                  uint16 = 13
-	uiaVariantTypeArray                    uint16 = 0x2000
-	uiaDefaultMaxLPCWSTRUnits                     = 1 << 20
-	uiaSupportedTextSelectionNone          int32  = 0
-	uiaSupportedTextSelectionSingle        int32  = 1
+	uiaProviderOptionsServerSide      int32  = 0x2
+	uiaProviderOptionsUseComThreading int32  = 0x20
+	uiaProviderOptionsRefuseNonClient int32  = 0x40
+	uiaProviderOptionsStandard        int32  = uiaProviderOptionsServerSide | uiaProviderOptionsUseComThreading
+	uiaProviderOptionsOverlay         int32  = uiaProviderOptionsStandard | uiaProviderOptionsRefuseNonClient
+	uiaEInvalidArg                    uint32 = 0x80070057
+	uiaENotImpl                       uint32 = 0x80004001
+	uiaENoInterface                   uint32 = 0x80004002
+	uiaEPointer                       uint32 = 0x80004003
+	uiaEFail                          uint32 = 0x80004005
+	uiaEUnexpected                    uint32 = 0x8000FFFF
+	uiaEOutOfMemory                   uint32 = 0x8007000e
+	uiaEInvalidOperation              uint32 = 0x80131509
+	uiaVariantTypeEmpty               uint16 = 0
+	uiaVariantTypeI4                  uint16 = 3
+	uiaVariantTypeR8                  uint16 = 5
+	uiaVariantTypeBSTR                uint16 = 8
+	uiaVariantTypeBool                uint16 = 11
+	uiaVariantTypeUnknown             uint16 = 13
+	uiaVariantTypeArray               uint16 = 0x2000
+	uiaDefaultMaxLPCWSTRUnits                = 1 << 20
+	uiaSupportedTextSelectionNone     int32  = 0
+	uiaSupportedTextSelectionSingle   int32  = 1
 )
 
 // Provider interface IIDs from UIAutomationCore.idl. Every symbol carries the

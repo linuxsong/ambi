@@ -959,16 +959,6 @@ func (p *framePipeline) verifyCleanOverlayDescendants(ovNode *RenderNode, s *ove
 		s.cleanVerified[ovNode.id] = struct{}{}
 		return false
 	}
-	if ip, ok := caught.(overflowStateIntruderPanic); ok {
-		start := ovNode.parentPtr
-		if intruder := p.tree.arena.resolve(ip.prevID); intruder != nil && intruder.flags&flagDead == 0 {
-			start = intruder
-		}
-		p.recoverBoundaryCascadeTx(start, errDuplicateOverflowState, ctx.baseTheme, ctx.baseDir, s, tx)
-		ctx.res.mainRecovered = true
-		ctx.res.needMainRestart = true
-		return true
-	}
 	if isUncatchablePanic(caught) {
 		panic(caught)
 	}
@@ -1018,10 +1008,6 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 	for os, id := range s.frameOverflowStates {
 		localSt.recordSeenOverflowState(os, id)
 	}
-	if ov.state == overlayActive && len(t.overflowStates) > 0 && len(s.frameOverflowStates) > 0 {
-		localSt.overlayIntruderHost = ovNode
-		localSt.trackNewAllocs = true
-	}
 	sub := ovNode.cold.buildSub
 	rec := sub.beginRecord()
 	committed := false
@@ -1030,7 +1016,6 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 	if localSt.oracle != nil {
 		ovPath = canonicalPathOfNode(ovNode)
 	}
-	prevParentMigrated := ov.pendingParentMigrated
 	func() {
 		defer func() {
 			if !committed {
@@ -1043,8 +1028,9 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 		bodyCx := t.buildNodeCx(ovNode, baseCx)
 		bodyCx.readTarget = rec
 		el := ov.spec.content(bodyCx)
+		parentMigrated := ov.pendingParentMigrated
 		ov.pendingParentMigrated = false
-		t.replaceSingleChild(localSt, ovNode, bodyCx, el, prevParentMigrated, ovPath)
+		t.replaceSingleChild(localSt, ovNode, bodyCx, el, parentMigrated, ovPath)
 		sub.commitRecord()
 		if t.canTrackAnim() {
 			t.anim.setReconcileMoving(ovNode.id, rec.stillMoving)
@@ -1052,15 +1038,6 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 		committed = true
 	}()
 	if caught != nil {
-		if ip, ok := caught.(overflowStateIntruderPanic); ok {
-			p.rollbackOverlayBuildForIntruder(localSt, ovNode, ov, oldChildren, prevParentMigrated, s, tx)
-			start := ovNode.parentPtr
-			if intruder := t.arena.resolve(ip.prevID); intruder != nil && intruder.flags&flagDead == 0 {
-				start = intruder
-			}
-			p.recoverBoundaryCascadeTx(start, errDuplicateOverflowState, ctx.baseTheme, ctx.baseDir, s, tx)
-			return false, true
-		}
 		if isUncatchablePanic(caught) {
 			panic(caught)
 		}
@@ -1101,82 +1078,6 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 	}
 	ov.ovDirty &^= ovDirtySpec | ovDirtyContent | ovDirtySubReconcile
 	return true, false
-}
-
-func detachPreservedChildren(n *RenderNode, newAllocs map[NodeID]struct{}) {
-	if n == nil || len(n.children) == 0 {
-		return
-	}
-	kept := n.children[:0]
-	for _, ch := range n.children {
-		if ch == nil {
-			continue
-		}
-		if _, isNew := newAllocs[ch.id]; isNew {
-			kept = append(kept, ch)
-		}
-	}
-	clear(n.children[len(kept):])
-	n.children = kept
-}
-
-func pruneDeadChildren(n *RenderNode) {
-	if n == nil || len(n.children) == 0 {
-		return
-	}
-	kept := n.children[:0]
-	for _, ch := range n.children {
-		if ch != nil && ch.flags&flagDead == 0 {
-			kept = append(kept, ch)
-		}
-	}
-	clear(n.children[len(kept):])
-	n.children = kept
-}
-
-func (p *framePipeline) rollbackOverlayBuildForIntruder(
-	localSt *phase1State,
-	ovNode *RenderNode,
-	ov *overlayCold,
-	oldChildren []*RenderNode,
-	prevParentMigrated bool,
-	s *overlayScratch,
-	tx *presentRestartState,
-) {
-	ov.pendingParentMigrated = prevParentMigrated
-	ov.ovDirty |= ovDirtyContent
-	if len(localSt.pendingMount) > 0 {
-		clear(localSt.pendingMount)
-		localSt.pendingMount = localSt.pendingMount[:0]
-	}
-	if len(localSt.newAllocs) > 0 {
-		for _, u := range slices.Backward(localSt.claimedOrder) {
-			if u == nil || u == ovNode {
-				continue
-			}
-			if _, isNew := localSt.newAllocs[u.id]; !isNew {
-				continue
-			}
-			detachPreservedChildren(u, localSt.newAllocs)
-			tx.purgeBuiltOverlaysInSubtree([]*RenderNode{u})
-			if s != nil {
-				p.purgeSubtreeFromOverlayMaps([]*RenderNode{u}, s)
-			}
-			p.stageSubtreeUnmount([]*RenderNode{u})
-		}
-		for _, u := range localSt.claimedOrder {
-			if u == nil || u == ovNode || u.flags&flagDead != 0 {
-				continue
-			}
-			pruneDeadChildren(u)
-		}
-	}
-	ovNode.children = oldChildren
-	for _, ch := range ovNode.children {
-		if ch != nil && ch.flags&flagDead == 0 {
-			ch.parentPtr = ovNode
-		}
-	}
 }
 
 func (p *framePipeline) rollbackOverlayBuild(localSt *phase1State, ovNode *RenderNode, oldChildren []*RenderNode, s *overlayScratch, tx *presentRestartState) {
@@ -1291,9 +1192,6 @@ func (p *framePipeline) scanLayerForOverlaySeed(n *RenderNode, s *overlayScratch
 	if os := nodeOverflowState(n); os != nil {
 		checkOwnerMatch(os.ownerApp, p.tree.app, "OverflowRow")
 		if prevID, dup := s.frameOverflowStates[os]; dup && prevID != n.id {
-			if !queueOverlays && p.isCommittedOverflowIntruder(os, n.id, prevID) {
-				panic(overflowStateIntruderPanic{state: os, cleanID: n.id, prevID: prevID})
-			}
 			panic(errDuplicateOverflowState)
 		}
 		if p.tree.overflowStateOwnerConflict(os) {
@@ -1311,18 +1209,6 @@ func (p *framePipeline) scanLayerForOverlaySeed(n *RenderNode, s *overlayScratch
 	for _, ch := range n.children {
 		p.scanLayerForOverlaySeed(ch, s, queueOverlays)
 	}
-}
-
-func (p *framePipeline) isCommittedOverflowIntruder(s *OverflowState, cleanID, prevID NodeID) bool {
-	if s == nil || cleanID == 0 || prevID == cleanID {
-		return false
-	}
-	committedID, ok := p.tree.overflowStates[s]
-	if !ok || committedID != cleanID {
-		return false
-	}
-	intruder := p.tree.arena.resolve(prevID)
-	return intruder != nil && intruder.flags&flagDead == 0
 }
 
 func (p *framePipeline) scanOverlayDescendantsConflicts(ovNode *RenderNode, s *overlayScratch) {

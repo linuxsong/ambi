@@ -677,14 +677,6 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 			}
 		}
 	}
-	if len(mainTree.overflowStates) > 0 {
-		refTree.overflowStates = make(map[*OverflowState]NodeID, len(mainTree.overflowStates))
-		for os, mid := range mainTree.overflowStates {
-			if rid, ok := idMap[mid]; ok {
-				refTree.overflowStates[os] = rid
-			}
-		}
-	}
 	for _, pair := range eachPairs {
 		cloneEachMap(pair.src.cold.eachMap, pair.dst.cold, idMap)
 	}

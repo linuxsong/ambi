@@ -483,17 +483,6 @@ func (oc *overflowCold) clearFrameCollapsed() {
 	oc.frameCollapsed = oc.frameCollapsed[:0]
 }
 
-type overflowStateIntruderPanic struct {
-	state   *OverflowState
-	cleanID NodeID
-	prevID  NodeID
-}
-
-func isOverflowIntruderPanic(v any) bool {
-	_, ok := v.(overflowStateIntruderPanic)
-	return ok
-}
-
 type overflowStateBinding struct {
 	state *OverflowState
 	node  *RenderNode

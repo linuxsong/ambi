@@ -184,6 +184,12 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(DivElement{}); got != 144 {
 		t.Fatalf("sizeof(DivElement) = %d, want 144", got)
 	}
+	if got := unsafe.Sizeof(OverflowRowElement{}); got > 160 {
+		t.Fatalf("sizeof(OverflowRowElement) = %d, want <= 160", got)
+	}
+	if got := unsafe.Sizeof(overflowSlotMeta{}); got != 16 {
+		t.Fatalf("sizeof(overflowSlotMeta) = %d, want 16", got)
+	}
 	if got := unsafe.Sizeof(PointerEvent{}); got != 88 {
 		t.Fatalf("sizeof(PointerEvent) = %d, want 88", got)
 	}

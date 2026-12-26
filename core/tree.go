@@ -731,7 +731,10 @@ func (t *treeStore) markScrollOffsetDirty(n *RenderNode) {
 		}
 		missing := bubble &^ p.dirty
 		if missing == 0 {
-			return
+			if crossedOverlay {
+				return
+			}
+			continue
 		}
 		p.dirty |= missing
 	}

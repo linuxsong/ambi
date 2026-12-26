@@ -932,8 +932,25 @@ func (c *ScrollController) enqueueCmd(cx *Cx, cmd scrollCommand, opts ScrollOpti
 		w.reserveFailedSettlement(c, false, cmd.targetNodeID, nil, opts)
 		return
 	}
-	w.recordExplicitScrollSuppression()
-	w.supersedePendingByCtrl(c)
+	bound := c.ownerTree == w.pipeline.tree
+	if bound && cmd.kind == scrollCmdToNode {
+		container := w.pipeline.tree.arena.resolve(c.boundNode)
+		rawTarget := w.pipeline.tree.arena.resolve(cmd.targetNodeID)
+		if container == nil || container.flags&flagDead != 0 {
+			w.reserveFailedSettlement(c, false, cmd.targetNodeID, nil, opts)
+			return
+		}
+		if _, ok := isSameLayerScrollTarget(container, rawTarget); !ok {
+			w.reserveFailedSettlement(c, false, cmd.targetNodeID, nil, opts)
+			return
+		}
+	}
+	// Defer focus suppression and supersession for unbound controllers until execution
+	// confirms the node actually mounted, so invalid unmounted calls have zero side effects.
+	if bound {
+		w.recordExplicitScrollSuppression()
+		w.supersedePendingByCtrl(c)
+	}
 	w.scroll.nextSettlementSeq++
 	seq := w.scroll.nextSettlementSeq
 	hasCB := opts.OnSettled != nil
@@ -954,7 +971,12 @@ func (c *ScrollController) enqueueCmd(cx *Cx, cmd scrollCommand, opts ScrollOpti
 }
 
 func (w *Window) enqueueScrollIntoView(target NodeID, opts ScrollOptions) {
-	if !target.Valid() || w.pipeline.tree.arena.resolve(target) == nil {
+	if !target.Valid() {
+		w.reserveFailedSettlement(nil, true, target, nil, opts)
+		return
+	}
+	geom := eventGeometryNode(w.pipeline.tree.arena.resolve(target))
+	if geom == nil || geom.flags&(flagDead|flagHidden) != 0 {
 		w.reserveFailedSettlement(nil, true, target, nil, opts)
 		return
 	}
@@ -986,12 +1008,18 @@ func (w *Window) enqueueScrollIntoViewRef(r *Ref, opts ScrollOptions) {
 		w.reserveFailedSettlement(nil, true, 0, r, opts)
 		return
 	}
-	var bound NodeID
-	if r.ownerTree == w.pipeline.tree {
+	bound := NodeID(0)
+	isBound := r.ownerTree == w.pipeline.tree
+	if isBound {
 		bound = r.boundNode
+		geom := eventGeometryNode(w.pipeline.tree.arena.resolve(bound))
+		if geom == nil || geom.flags&(flagDead|flagHidden) != 0 {
+			w.reserveFailedSettlement(nil, true, bound, r, opts)
+			return
+		}
+		w.recordExplicitScrollSuppression()
+		w.supersedePendingIntoView(bound, r)
 	}
-	w.recordExplicitScrollSuppression()
-	w.supersedePendingIntoView(bound, r)
 	w.scroll.nextSettlementSeq++
 	seq := w.scroll.nextSettlementSeq
 	hasCB := opts.OnSettled != nil
@@ -1198,10 +1226,6 @@ func (p *framePipeline) processRemainingScrollCommands(st *presentRestartState) 
 }
 
 func (p *framePipeline) executeScrollCommand(st *presentRestartState, s *overlayScratch, cmd scrollCommand) {
-	isExplicit := cmd.kind != scrollCmdRevealFocus
-	if isExplicit {
-		st.hadExplicitScroll = true
-	}
 	slotIdx := -1
 	if !p.verifyOnly && p.win != nil && cmd.hasCallback {
 		slotIdx = p.win.findPendingSettlementIdx(cmd.seq)
@@ -1216,10 +1240,10 @@ func (p *framePipeline) executeScrollCommand(st *presentRestartState, s *overlay
 
 func isSameLayerScrollTarget(container, target *RenderNode) (*RenderNode, bool) {
 	geom := eventGeometryNode(target)
-	if geom == nil || geom.flags&(flagDead|flagHidden) != 0 {
+	if geom == nil || geom == container || geom.isOverlayHost() || geom.flags&(flagDead|flagHidden) != 0 {
 		return nil, false
 	}
-	for cur := geom; cur != nil; cur = cur.parentPtr {
+	for cur := geom.parentPtr; cur != nil; cur = cur.parentPtr {
 		if cur == container {
 			return geom, true
 		}
@@ -1246,6 +1270,7 @@ func (p *framePipeline) executeControllerCommand(st *presentRestartState, s *ove
 			return
 		}
 	}
+	st.hadExplicitScroll = true
 	if !p.verifyOnly && p.win != nil && slotIdx >= 0 {
 		p.win.scroll.pendingSettlements[slotIdx].containerID = n.id
 	}
@@ -1295,6 +1320,9 @@ func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, s *overl
 	if target == nil || target.flags&(flagDead|flagHidden) != 0 {
 		p.setSettlementOutcome(slotIdx, settlementFalse)
 		return
+	}
+	if cmd.kind != scrollCmdRevealFocus {
+		st.hadExplicitScroll = true
 	}
 	if !p.verifyOnly && p.win != nil && slotIdx >= 0 && cmd.targetRef != nil {
 		p.win.scroll.pendingSettlements[slotIdx].targetNodeID = target.id

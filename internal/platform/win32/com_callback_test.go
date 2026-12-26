@@ -180,3 +180,95 @@ func TestCOMSlotPoolConcurrentRace(t *testing.T) {
 		t.Fatalf("activeCount after concurrent stress = %d, want 0", got)
 	}
 }
+
+func TestCOMSlotPoolGenerationPreventsABAAndWrapsNonZero(t *testing.T) {
+	var pool comSlotPool[*int]
+	v1, v2 := 101, 202
+
+	s1, g1 := pool.allocWithGen(&v1)
+	if g1 != 1 {
+		t.Fatalf("initial gen = %d, want 1", g1)
+	}
+	if got, ok := pool.getWithGen(s1, g1); !ok || got != &v1 {
+		t.Fatalf("getWithGen(s1, g1) = (%v, %v), want (&v1, true)", got, ok)
+	}
+	if got, ok := pool.getWithGen(s1, 0); ok || got != nil {
+		t.Fatalf("getWithGen(zero gen) = (%v, %v), want (nil, false)", got, ok)
+	}
+	if got, ok := pool.getWithGen(-1, g1); ok || got != nil {
+		t.Fatalf("getWithGen(negative slot) = (%v, %v), want (nil, false)", got, ok)
+	}
+	if got, ok := pool.takeAndFreeWithGen(s1, 0); ok || got != nil {
+		t.Fatalf("takeAndFreeWithGen(zero gen) = (%v, %v), want (nil, false)", got, ok)
+	}
+	if got, ok := pool.takeAndFreeWithGen(s1, g1+1); ok || got != nil {
+		t.Fatalf("takeAndFreeWithGen(wrong gen) = (%v, %v), want (nil, false)", got, ok)
+	}
+
+	got, ok := pool.takeAndFreeWithGen(s1, g1)
+	if !ok || got != &v1 || pool.activeCount() != 0 {
+		t.Fatalf("takeAndFreeWithGen(s1, g1) = (%v, %v) active=%d", got, ok, pool.activeCount())
+	}
+	// Reusing the same slot must issue a strictly newer generation and reject stale handles.
+	s2, g2 := pool.allocWithGen(&v2)
+	if s2 != s1 || g2 != 2 {
+		t.Fatalf("reused (slot, gen) = (%d, %d), want (%d, 2)", s2, g2, s1)
+	}
+	if stale, ok := pool.getWithGen(s1, g1); ok || stale != nil {
+		t.Fatalf("stale getWithGen succeeded: (%v, %v)", stale, ok)
+	}
+	if stale, ok := pool.takeAndFreeWithGen(s1, g1); ok || stale != nil || pool.activeCount() != 1 {
+		t.Fatalf("stale takeAndFreeWithGen succeeded: (%v, %v) active=%d", stale, ok, pool.activeCount())
+	}
+
+	// Verify uint32 wrap skips 0 and resumes at 1.
+	pool.mu.Lock()
+	pool.gens[s2] = math.MaxUint32
+	pool.mu.Unlock()
+	if _, ok := pool.takeAndFreeWithGen(s2, math.MaxUint32); !ok {
+		t.Fatal("takeAndFreeWithGen(MaxUint32) failed")
+	}
+	s3, g3 := pool.allocWithGen(&v1)
+	if s3 != s2 || g3 != 1 {
+		t.Fatalf("wrapped (slot, gen) = (%d, %d), want (%d, 1)", s3, g3, s2)
+	}
+	// Exercise defensive zero-gen heal when reusing a free slot whose gen is 0.
+	if _, ok := pool.takeAndFreeWithGen(s3, g3); !ok {
+		t.Fatal("takeAndFreeWithGen(s3, g3) failed")
+	}
+	pool.mu.Lock()
+	pool.gens[s3] = 0
+	pool.mu.Unlock()
+	if s4, g4 := pool.allocWithGen(&v2); s4 != s3 || g4 != 1 {
+		t.Fatalf("healed (slot, gen) = (%d, %d), want (%d, 1)", s4, g4, s3)
+	}
+	if _, ok := pool.takeAndFreeWithGen(s3, 1); !ok || pool.activeCount() != 0 {
+		t.Fatalf("final drain failed: ok=%v active=%d", ok, pool.activeCount())
+	}
+}
+
+func TestCOMSlotPoolGenConcurrentRace(t *testing.T) {
+	var pool comSlotPool[int]
+	var wg sync.WaitGroup
+	for id := range 12 {
+		wg.Go(func() {
+			for i := range 200 {
+				want := id*1000 + i
+				slot, gen := pool.allocWithGen(want)
+				if got, ok := pool.getWithGen(slot, gen); !ok || got != want {
+					t.Errorf("getWithGen(%d, %d) = (%d, %v), want (%d, true)", slot, gen, got, ok, want)
+				}
+				if got, ok := pool.getWithGen(slot, gen+1); ok || got != 0 {
+					t.Errorf("wrong gen returned (%d, %v)", got, ok)
+				}
+				if got, ok := pool.takeAndFreeWithGen(slot, gen); !ok || got != want {
+					t.Errorf("takeAndFreeWithGen(%d, %d) = (%d, %v), want (%d, true)", slot, gen, got, ok, want)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if got := pool.activeCount(); got != 0 {
+		t.Fatalf("activeCount = %d, want 0", got)
+	}
+}

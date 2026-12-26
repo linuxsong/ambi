@@ -26,21 +26,22 @@ var (
 
 // Window owns a retained node tree, four-stage frame pipeline, and exported scene.
 type Window struct {
-	id             uint64
-	app            *App
-	pipeline       *framePipeline
-	fonts          *text.FontSystem
-	active         bool
-	hidden         bool
-	closed         bool
-	headless       bool
-	hideGen        uint64
-	onNeedsFrame   atomic.Pointer[func()]
-	input          inputRouter
-	focus          focusState
-	timers         timerQueue
-	errLedger      errorLedger
-	mountedActions map[string]windowAction
+	id                 uint64
+	app                *App
+	pipeline           *framePipeline
+	fonts              *text.FontSystem
+	active             bool
+	hidden             bool
+	closed             bool
+	headless           bool
+	hideGen            uint64
+	nextOverlayOpenSeq uint64
+	onNeedsFrame       atomic.Pointer[func()]
+	input              inputRouter
+	focus              focusState
+	timers             timerQueue
+	errLedger          errorLedger
+	mountedActions     map[string]windowAction
 }
 
 func (w *Window) setOnNeedsFrame(fn func()) {
@@ -85,13 +86,21 @@ func (w *Window) hide() {
 	if w.hidden {
 		return
 	}
+	wasVisibleActive := w.active
 	w.hidden = true
 	w.hideGen++
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
+		if wasVisibleActive {
+			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
+		}
+		w.wakeIfPendingDeferredWork()
 		return
 	}
 	w.input.retireAll(deliveryNotify)
+	if wasVisibleActive {
+		w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
+	}
 	w.flushPostAndPendingAtSafeExit()
 }
 
@@ -118,9 +127,13 @@ func (w *Window) setActive(active bool) {
 	if w.active == active {
 		return
 	}
+	wasVisibleActive := !active && !w.hidden
 	w.active = active
 	if !active {
 		w.input.retireAll(deliveryNotify)
+		if wasVisibleActive {
+			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
+		}
 		w.flushPostAndPendingAtSafeExit()
 	}
 }
@@ -493,6 +506,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		headless: true,
 	}
 	win.input.win = win
+	win.input.actionEpoch = 1
 	win.timers.win = win
 	tree.win = win
 	pipe.win = win

@@ -627,7 +627,7 @@ func (p *framePipeline) drainPostEvents() {
 			l.postEvents = l.postEvents[:rem]
 			l.postHead = 0
 		}
-		p.win.wakeIfPendingDeferredWork()
+		p.win.wakeIfNeedsNextFrame()
 	}()
 	for drained := 0; drained < maxPostCommitEventsPerBatch && l.postHead < len(l.postEvents); drained++ {
 		if p.win != nil && p.win.closed {

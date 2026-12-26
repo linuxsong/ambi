@@ -552,6 +552,8 @@ func needsPreFrameCold(src *RenderNode) bool {
 		c.boundary != nil ||
 		c.overlay != nil ||
 		src.kind == kindOverlay ||
+		c.overflow != nil ||
+		src.kind == kindOverflowRow ||
 		c.eachMap != nil ||
 		c.roving != nil
 }
@@ -601,6 +603,9 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		dst.kind = src.kind
 		if src.kind == kindOverlay {
 			refTree.overlayHostCount++
+		}
+		if src.kind == kindOverflowRow {
+			refTree.overflowRowIDs = append(refTree.overflowRowIDs, dst.id)
 		}
 		dst.prevBounds = src.prevBounds
 		dst.flags = src.flags & (flagMounted | oraclePreservedFlags)
@@ -672,6 +677,14 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 			}
 		}
 	}
+	if len(mainTree.overflowStates) > 0 {
+		refTree.overflowStates = make(map[*OverflowState]NodeID, len(mainTree.overflowStates))
+		for os, mid := range mainTree.overflowStates {
+			if rid, ok := idMap[mid]; ok {
+				refTree.overflowStates[os] = rid
+			}
+		}
+	}
 	for _, pair := range eachPairs {
 		cloneEachMap(pair.src.cold.eachMap, pair.dst.cold, idMap)
 	}
@@ -704,6 +717,13 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 		dc.ref = sc.ref
 		if sc.roving != nil {
 			dc.roving = &rovingCold{opts: sc.roving.opts}
+		}
+		if sc.overflow != nil {
+			dc.overflow = &overflowCold{
+				state:      sc.overflow.state,
+				alwaysShow: sc.overflow.alwaysShow,
+				slots:      slices.Clone(sc.overflow.slots),
+			}
 		}
 		if sc.comp != nil {
 			dc.comp = &componentSlot{
@@ -963,6 +983,9 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	if err := compareOverlayLists(mainTree.overlays, refTree.overlays, mainToRef); err != nil {
 		return err
 	}
+	if err := compareOverflowRowIDs(mainTree, refTree, mv, mainToRef); err != nil {
+		return err
+	}
 	for ref, wantID := range lastMainIDByRef {
 		if ref.NodeID() != wantID || ref.ownerTree != mainTree {
 			return mismatchf("Ref binding mismatch: ref=(node=%d owner=%p) want=(node=%d owner=%p)", ref.NodeID(), ref.ownerTree, wantID, mainTree)
@@ -1030,7 +1053,78 @@ func compareNodePairWithMode(
 	if err := compareNodeOverlay(path, mn, rn, mainToRef, mainLayoutPaths, refLayoutPaths, skipPaint); err != nil {
 		return err
 	}
+	if err := compareNodeOverflow(path, mn, rn); err != nil {
+		return err
+	}
 	return compareNodeBoundary(path, mn, rn)
+}
+
+func compareOverflowRowIDs(mainTree, refTree *treeStore, mv oracleTreeView, mainToRef map[NodeID]NodeID) error {
+	if len(mainTree.overflowRowIDs) != len(refTree.overflowRowIDs) {
+		return mismatchf("overflowRowIDs len main=%d ref=%d", len(mainTree.overflowRowIDs), len(refTree.overflowRowIDs))
+	}
+	mainMapped := make(map[NodeID]struct{}, len(mainTree.overflowRowIDs))
+	for i, mid := range mainTree.overflowRowIDs {
+		mn := mainTree.arena.resolve(mid)
+		if mn == nil || mn.flags&flagDead != 0 || mn.kind != kindOverflowRow {
+			return mismatchf("overflowRowIDs[%d] main=%d invalid live OverflowRow", i, mid)
+		}
+		rid, ok := mainToRef[mid]
+		if !ok {
+			return mismatchf("overflowRowIDs[%d] main=%d not present in live tree", i, mid)
+		}
+		if _, dup := mainMapped[rid]; dup {
+			return mismatchf("overflowRowIDs[%d] duplicate main=%d mapped=%d", i, mid, rid)
+		}
+		mainMapped[rid] = struct{}{}
+	}
+	refSeen := make(map[NodeID]struct{}, len(refTree.overflowRowIDs))
+	for i, rid := range refTree.overflowRowIDs {
+		rn := refTree.arena.resolve(rid)
+		if rn == nil || rn.flags&flagDead != 0 || rn.kind != kindOverflowRow {
+			return mismatchf("overflowRowIDs[%d] ref=%d invalid live OverflowRow", i, rid)
+		}
+		if _, dup := refSeen[rid]; dup {
+			return mismatchf("overflowRowIDs[%d] duplicate ref=%d", i, rid)
+		}
+		refSeen[rid] = struct{}{}
+		if _, ok := mainMapped[rid]; !ok {
+			return mismatchf("overflowRowIDs[%d] ref=%d missing from main mapping", i, rid)
+		}
+	}
+	liveCount := 0
+	for _, path := range mv.order {
+		if mv.entries[path].node.kind == kindOverflowRow {
+			liveCount++
+		}
+	}
+	if len(mainMapped) != liveCount {
+		return mismatchf("overflowRowIDs live completeness mismatch: tracked=%d liveTree=%d", len(mainMapped), liveCount)
+	}
+	return nil
+}
+
+func compareNodeOverflow(path string, mn, rn *RenderNode) error {
+	mo, ro := mn.overflowCold(), rn.overflowCold()
+	if (mo == nil) != (ro == nil) {
+		return mismatchf("%s overflowCold presence main=%v ref=%v", path, mo != nil, ro != nil)
+	}
+	if mo == nil {
+		return nil
+	}
+	if mo.alwaysShow != ro.alwaysShow {
+		return mismatchf("%s overflowCold alwaysShow main=%v ref=%v", path, mo.alwaysShow, ro.alwaysShow)
+	}
+	if mo.state != ro.state {
+		return mismatchf("%s overflowCold state pointer mismatch: main=%p ref=%p", path, mo.state, ro.state)
+	}
+	if !slices.Equal(mo.slots, ro.slots) {
+		return mismatchf("%s overflowCold slots mismatch: main=%+v ref=%+v", path, mo.slots, ro.slots)
+	}
+	if !slices.Equal(mo.frameCollapsed, ro.frameCollapsed) {
+		return mismatchf("%s overflowCold frameCollapsed mismatch: main=%v ref=%v", path, mo.frameCollapsed, ro.frameCollapsed)
+	}
+	return nil
 }
 
 func compareNodeRoving(path string, mainTree, refTree *treeStore, mn, rn *RenderNode, mainToRef map[NodeID]NodeID) error {

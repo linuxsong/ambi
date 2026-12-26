@@ -45,6 +45,7 @@ type framePipeline struct {
 	lifecycle           lifecycleHub
 	layoutScratch       []layout.NodeID
 	ovScratch           overlayScratch
+	overflowCommit      overflowCommitScratch
 	fonts               *text.FontSystem
 	render              renderBridge
 	counters            corebridge.FrameCounters
@@ -138,15 +139,23 @@ func (p *framePipeline) prepareAnimationConsumersForFrame() {
 	}
 }
 
+func (p *framePipeline) flushLiveOverflowStateWakes() {
+	if p != nil && !p.verifyOnly && p.tree != nil && p.tree.app != nil {
+		p.tree.app.flushOverflowStateWakes()
+	}
+}
+
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
 	completed := false
 	defer func() {
+		p.flushLiveOverflowStateWakes()
 		if !completed && p != nil && !p.verifyOnly {
 			p.win.wakeIfPendingDeferredWork()
 		}
 	}()
 	p.runSyncFrameBody(rootEl, width, height, scale)
 	completed = true
+	p.flushLiveOverflowStateWakes()
 	if p != nil && !p.verifyOnly && p.win != nil && !p.win.closed {
 		p.win.drainPendingInputsAtSafeExit()
 	}
@@ -199,6 +208,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	defer func() {
 		if !normalReturn {
 			p.tree.pruneDeadRefs()
+			p.unbindDeadOverflowStatesOnUnwind()
 		}
 	}()
 	th := app.Theme()
@@ -268,6 +278,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		commitPrevBounds(root)
 	}
 	p.commitOverlayBoundsAfterOracle(root, presentSt.overlayLayoutsChanged, presentSt.deactivatedOverlays)
+	if !p.verifyOnly {
+		p.commitOverflowStates(root)
+	}
 	if len(p.tree.arena.pendingFree) > 0 {
 		p.tree.arena.drainPendingFree(nil)
 	}

@@ -23,6 +23,10 @@ func (p *framePipeline) runLayoutPhaseTx(root *RenderNode, width, height, scale 
 			if compErr != nil {
 				p.tree.nodeErrors = append(p.tree.nodeErrors, compErr)
 			}
+			if !p.verifyOnly && p.win != nil && len(p.tree.overflowRowIDs) > 0 {
+				p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
+				p.win.ensurePreFrameFocusSnapshot(p.tree)
+			}
 			p.placeNode(root, 0, 0, scale, false)
 			p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
 			p.counters.Layouts++
@@ -209,16 +213,25 @@ func (p *framePipeline) appendExistingVisualChildIDs(n *RenderNode) {
 }
 
 func (p *framePipeline) syncLayoutTree(n *RenderNode) layout.NodeID {
-	return p.syncLayoutTreeWithMatchMin(n, -1)
+	return p.syncLayoutTreeWithToolbar(n, -1, layout.ToolbarItemFixed, 0)
 }
 
 func (p *framePipeline) syncLayoutTreeWithMatchMin(n *RenderNode, matchMinWidth float32) layout.NodeID {
+	return p.syncLayoutTreeWithToolbar(n, matchMinWidth, layout.ToolbarItemFixed, 0)
+}
+
+func (p *framePipeline) syncLayoutTreeWithToolbar(
+	n *RenderNode,
+	matchMinWidth float32,
+	tbKind layout.ToolbarItemKind,
+	tbPrio int32,
+) layout.NodeID {
 	if n.skipMainLayer() {
 		return invalidLayoutID
 	}
 	if n.isTransparentHost() {
 		for _, ch := range n.children {
-			if lid := p.syncLayoutTreeWithMatchMin(ch, matchMinWidth); lid != invalidLayoutID {
+			if lid := p.syncLayoutTreeWithToolbar(ch, matchMinWidth, tbKind, tbPrio); lid != invalidLayoutID {
 				return lid
 			}
 		}
@@ -227,8 +240,20 @@ func (p *framePipeline) syncLayoutTreeWithMatchMin(n *RenderNode, matchMinWidth 
 	rs, _ := n.effectiveResolvedStyle()
 	styleHidden := n.flags&flagStyleHidden != 0
 	ls := toLayoutStyle(rs, n.effectiveLayoutDir(), styleHidden)
-	if matchMinWidth >= 0 && !styleHidden {
-		ls.MinSize.Width = layout.Length(matchMinWidth)
+	if !styleHidden {
+		if matchMinWidth >= 0 {
+			ls.MinSize.Width = layout.Length(matchMinWidth)
+		}
+		ls.ToolbarItemKind = tbKind
+		ls.ToolbarPriority = tbPrio
+		if n.kind == kindOverflowRow {
+			if oc := n.overflowCold(); oc != nil {
+				ls.Display = layout.DisplayFlex
+				ls.FlexWrap = layout.FlexNoWrap
+				ls.ToolbarOverflow = true
+				ls.ToolbarAlwaysShowOverflow = oc.alwaysShow
+			}
+		}
 	}
 	if n.layoutID == invalidLayoutID {
 		if n.kind == kindText {
@@ -244,6 +269,16 @@ func (p *framePipeline) syncLayoutTreeWithMatchMin(n *RenderNode, matchMinWidth 
 	}
 	base := len(p.layoutScratch)
 	defer func() { p.layoutScratch = p.layoutScratch[:base] }()
+	if n.kind == kindOverflowRow {
+		if oc := n.overflowCold(); oc != nil {
+			for i, ch := range n.children {
+				kind, prio := toLayoutToolbarItem(oc.slots[i])
+				p.appendSyncedChildIDsWithToolbar(ch, kind, prio)
+			}
+			p.tree.layout.SetChildren(n.layoutID, p.layoutScratch[base:]...)
+			return n.layoutID
+		}
+	}
 	for _, ch := range n.children {
 		p.appendSyncedChildIDs(ch)
 	}
@@ -252,16 +287,20 @@ func (p *framePipeline) syncLayoutTreeWithMatchMin(n *RenderNode, matchMinWidth 
 }
 
 func (p *framePipeline) appendSyncedChildIDs(n *RenderNode) {
+	p.appendSyncedChildIDsWithToolbar(n, layout.ToolbarItemFixed, 0)
+}
+
+func (p *framePipeline) appendSyncedChildIDsWithToolbar(n *RenderNode, tbKind layout.ToolbarItemKind, tbPrio int32) {
 	if n.skipMainLayer() {
 		return
 	}
 	if n.isTransparentHost() {
 		for _, ch := range n.children {
-			p.appendSyncedChildIDs(ch)
+			p.appendSyncedChildIDsWithToolbar(ch, tbKind, tbPrio)
 		}
 		return
 	}
-	lid := p.syncLayoutTree(n)
+	lid := p.syncLayoutTreeWithToolbar(n, -1, tbKind, tbPrio)
 	if lid != invalidLayoutID {
 		p.layoutScratch = append(p.layoutScratch, lid)
 	}
@@ -306,6 +345,11 @@ func (p *framePipeline) setSubtreeCollapsed(n *RenderNode, collapsed bool) {
 	if n.isOverlayHost() {
 		return
 	}
+	if n.kind == kindOverflowRow {
+		if oc := n.overflowCold(); oc != nil {
+			oc.clearFrameCollapsed()
+		}
+	}
 	for _, ch := range n.children {
 		p.setSubtreeCollapsed(ch, collapsed)
 	}
@@ -343,6 +387,9 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 		if n.bounds != prevBounds || n.contentSize != prevContent {
 			p.tree.markDirty(n, dirtySummary)
 		}
+		if n.kind == kindOverflowRow {
+			p.collectOverflowRowFrameCollapsed(n, ancestorCollapsed)
+		}
 		return
 	}
 	if n.flags&flagHidden != 0 {
@@ -368,6 +415,10 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 		if n.flags&flagHidden == 0 {
 			p.ensureTextParagraphForBounds(n, scale)
 		}
+		return
+	}
+	if n.kind == kindOverflowRow {
+		p.placeOverflowRowChildren(n, scale, ancestorCollapsed)
 		return
 	}
 	for _, ch := range n.children {

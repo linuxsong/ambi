@@ -329,10 +329,14 @@ func (a *App) closeApp() {
 	clear(a.pendingOnErrors)
 	a.pendingOnErrors = nil
 	a.pendingOnErrorDropped = 0
+	a.pendingOverflowWake = false
 	a.postMu.Unlock()
 	for _, w := range slices.Clone(a.windows) {
 		if w != nil {
 			w.timers.closeAll()
+			if w.pipeline != nil && w.pipeline.tree != nil {
+				_ = w.pipeline.tree.unbindOverflowStatesForClose()
+			}
 		}
 	}
 	for _, entry := range hooks {

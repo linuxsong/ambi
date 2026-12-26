@@ -26,7 +26,7 @@ type lifecycleHub struct {
 	postHead           int
 	drainingPostEvents bool
 	drainingUnmounts   bool
-	onUnmountBatchDone func()
+	onUnmountBatchDone func(completed bool)
 }
 
 func (l *lifecycleHub) hasPostEvents() bool {
@@ -210,6 +210,13 @@ func syncOverlayScratchRefsAfterRecovery(t *treeStore, bn *RenderNode, st *phase
 			s.ovPendingRefs[r] = id
 		}
 	}
+	for os, id := range st.seenOverflowStates {
+		if t.arena.resolve(id) == nil {
+			delete(s.frameOverflowStates, os)
+			continue
+		}
+		s.frameOverflowStates[os] = id
+	}
 }
 
 func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedMode, s *overlayScratch, tx *presentRestartState) {
@@ -218,6 +225,11 @@ func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedM
 		for r, id := range s.frameRefs {
 			if p.tree.arena.resolve(id) != nil {
 				st.recordSeenRef(r, id)
+			}
+		}
+		for os, id := range s.frameOverflowStates {
+			if p.tree.arena.resolve(id) != nil {
+				st.recordSeenOverflowState(os, id)
 			}
 		}
 		return
@@ -234,6 +246,9 @@ func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedM
 		}
 		if r := nodeRef(n); r != nil {
 			st.recordSeenRef(r, n.id)
+		}
+		if os := nodeOverflowState(n); os != nil {
+			st.recordSeenOverflowState(os, n.id)
 		}
 		if n.isOverlayHost() {
 			if !includeActiveOverlays {
@@ -387,6 +402,9 @@ func (p *framePipeline) runFrameWithTimerBudget(budget *int, suppressTimers bool
 		if hitLimit && p.win != nil && !p.win.closed {
 			p.win.timers.discardDue(limitNow)
 		}
+		if app != nil {
+			app.flushOverflowStateWakes()
+		}
 		if completed {
 			p.win.wakeIfNeedsNextFrame()
 			return
@@ -396,7 +414,11 @@ func (p *framePipeline) runFrameWithTimerBudget(budget *int, suppressTimers bool
 	if !suppressTimers && p.win != nil && !p.win.closed && !p.win.timers.draining && p.win.hasDueTimersNow() {
 		limitNow = p.win.currentNow()
 		hitLimit = p.win.drainDueTimers(limitNow, budget)
-		if !p.win.drainAppWork() || p.win.closed {
+		drained := p.win.drainAppWork()
+		if app != nil {
+			app.flushOverflowStateWakes()
+		}
+		if !drained || p.win.closed {
 			completed = true
 			return hitLimit, limitNow
 		}
@@ -418,13 +440,28 @@ func (p *framePipeline) runFrameWithTimerBudget(budget *int, suppressTimers bool
 	if needFrame || hasDrainablePostEvents {
 		p.runBatchedFrameWork(app, needFrame)
 	}
-	if p.win == nil || !p.win.drainAppWork() {
+	if p.win == nil {
+		if app != nil {
+			app.flushOverflowStateWakes()
+		}
+		completed = true
+		return hitLimit, limitNow
+	}
+	drained := p.win.drainAppWork()
+	if app != nil {
+		app.flushOverflowStateWakes()
+	}
+	if !drained {
 		completed = true
 		return hitLimit, limitNow
 	}
 	if p.win.input.canDrainPendingInputs() {
 		p.win.drainPendingInputsAtSafeExit()
-		if !p.win.drainAppWork() {
+		drainedAfterInputs := p.win.drainAppWork()
+		if app != nil {
+			app.flushOverflowStateWakes()
+		}
+		if !drainedAfterInputs {
 			completed = true
 			return hitLimit, limitNow
 		}
@@ -467,6 +504,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	defer func() {
 		if !normalReturn {
 			p.tree.pruneDeadRefs()
+			p.unbindDeadOverflowStatesOnUnwind()
 		}
 	}()
 	presentSt := presentRestartState{
@@ -522,6 +560,9 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.enqueueOverlayPlacedEvents()
 	}
 	p.commitOverlayBoundsAfterOracle(root, presentSt.overlayLayoutsChanged, presentSt.deactivatedOverlays)
+	if !p.verifyOnly {
+		p.commitOverflowStates(root)
+	}
 	p.commitAndDrain(root, baseCx, presentSt.mainLayoutsChanged)
 }
 
@@ -572,15 +613,17 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 		}
 		func() {
 			p.lifecycle.drainingUnmounts = true
+			unmountCompleted := false
 			defer func() {
 				p.lifecycle.drainingUnmounts = false
 				done := p.lifecycle.onUnmountBatchDone
 				p.lifecycle.onUnmountBatchDone = nil
 				if done != nil {
-					done()
+					done(unmountCompleted)
 				}
 			}()
 			runComponentUnmounts(unmountSlots)
+			unmountCompleted = true
 		}()
 		for _, id := range mount {
 			if p.win != nil && p.win.closed {

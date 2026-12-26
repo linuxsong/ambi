@@ -212,6 +212,7 @@ type App struct {
 	flushingSelDepth      int
 	postScheduled         bool
 	draining              bool
+	pendingOverflowWake   bool
 	panicUnwindDepth      int
 	inPostHook            bool
 	postHook              func()
@@ -295,14 +296,20 @@ func (a *App) finishPostWork(completed bool) {
 	}
 	if !completed {
 		a.schedulePostOnUnwind()
+		a.flushOverflowStateWakes()
 		return
 	}
 	a.flushPendingOnErrors()
 	a.schedulePostIfReady()
+	a.flushOverflowStateWakes()
 }
 
 func (a *App) exitDeferralScope(completed bool) {
-	if a == nil || a.flushingSelDepth > 0 || !a.canFlushNow() || !a.hasPendingPostWork() {
+	if a == nil || a.flushingSelDepth > 0 || !a.canFlushNow() {
+		return
+	}
+	if !a.hasPendingPostWork() {
+		a.flushOverflowStateWakes()
 		return
 	}
 	if completed {
@@ -310,6 +317,7 @@ func (a *App) exitDeferralScope(completed bool) {
 		return
 	}
 	a.schedulePostOnUnwind()
+	a.flushOverflowStateWakes()
 }
 
 func (a *App) hasPendingExternalPostOrDraining() bool {

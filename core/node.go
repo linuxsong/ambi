@@ -66,6 +66,7 @@ const (
 	kindFunc
 	kindErrorBoundary
 	kindOverlay
+	kindOverflowRow
 )
 
 func kindTagName(k nodeKind) string {
@@ -82,6 +83,8 @@ func kindTagName(k nodeKind) string {
 		return "error-boundary"
 	case kindOverlay:
 		return "overlay"
+	case kindOverflowRow:
+		return "overflow-row"
 	default:
 		return "node"
 	}
@@ -248,6 +251,9 @@ type nodeCold struct {
 
 	// Roving tabindex focus group state (nil for non-roving nodes).
 	roving *rovingCold
+
+	// OverflowRow layout metadata and frame-local collapsed snapshot (nil for non-overflow rows).
+	overflow *overflowCold
 }
 
 func (n *RenderNode) ensureCold() *nodeCold {
@@ -350,6 +356,13 @@ func (n *RenderNode) overlayCold() *overlayCold {
 		return nil
 	}
 	return n.cold.overlay
+}
+
+func (n *RenderNode) overflowCold() *overflowCold {
+	if n == nil || n.kind != kindOverflowRow || n.cold == nil {
+		return nil
+	}
+	return n.cold.overflow
 }
 
 func (n *RenderNode) boundaryCold() *errorBoundaryCold {

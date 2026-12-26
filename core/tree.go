@@ -420,31 +420,34 @@ type scopedGlobalKey struct {
 // treeStore owns the live RenderNode arena, root subscription, GlobalKey table,
 // external ID index, and scope dependency roots for a single tree instance.
 type treeStore struct {
-	app                *App
-	win                *Window
-	arena              nodeArena
-	layout             *layout.Tree
-	root               NodeID
-	rootSub            *nodeSubscriber
-	globalKeys         map[scopedGlobalKey]NodeID
-	overlays           []NodeID
-	overlayHostCount   int
-	refs               map[*Ref]NodeID
-	verifySourceTree   *treeStore
-	verifyMainToRef    map[NodeID]NodeID
-	verifyFocusVisible bool
-	ids                idIndex
-	themeDep           *sourceCore
-	layoutDirDep       *sourceCore
-	defaultEnvDeps     map[uint32]*sourceCore
-	nodeErrors         []error
-	fullDirtySeq       uint64
-	windowDir          LayoutDirection
-	allowDuplicateIDs  bool
-	actionsDirty       bool
-	anim               animClockState
-	leafMeasureHook    func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
-	beforePaintNode    func(*scene.Scene, *RenderNode)
+	app                 *App
+	win                 *Window
+	arena               nodeArena
+	layout              *layout.Tree
+	root                NodeID
+	rootSub             *nodeSubscriber
+	globalKeys          map[scopedGlobalKey]NodeID
+	overlays            []NodeID
+	overlayHostCount    int
+	refs                map[*Ref]NodeID
+	overflowRowIDs      []NodeID
+	overflowStates      map[*OverflowState]NodeID
+	overflowSlotScratch []overflowSlotMeta
+	verifySourceTree    *treeStore
+	verifyMainToRef     map[NodeID]NodeID
+	verifyFocusVisible  bool
+	ids                 idIndex
+	themeDep            *sourceCore
+	layoutDirDep        *sourceCore
+	defaultEnvDeps      map[uint32]*sourceCore
+	nodeErrors          []error
+	fullDirtySeq        uint64
+	windowDir           LayoutDirection
+	allowDuplicateIDs   bool
+	actionsDirty        bool
+	anim                animClockState
+	leafMeasureHook     func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
+	beforePaintNode     func(*scene.Scene, *RenderNode)
 }
 
 func newTreeStore(app *App) *treeStore {
@@ -850,6 +853,27 @@ func collectSubtreeSlotsPostOrder(n *RenderNode, out *[]*RenderNode) {
 	}
 }
 
+func (t *treeStore) removeOverflowRowID(id NodeID) {
+	if t == nil || len(t.overflowRowIDs) == 0 {
+		return
+	}
+	// Linear scan + swap-remove: O(R) where R is the number of active OverflowRow nodes.
+	idx := slices.Index(t.overflowRowIDs, id)
+	if idx < 0 {
+		return
+	}
+	last := len(t.overflowRowIDs) - 1
+	t.overflowRowIDs[idx] = t.overflowRowIDs[last]
+	t.overflowRowIDs = t.overflowRowIDs[:last]
+}
+
+func (t *treeStore) overflowStateOwnerConflict(s *OverflowState) bool {
+	if s == nil || s.ownerTree == nil || s.ownerTree == t {
+		return false
+	}
+	return t.verifySourceTree == nil || s.ownerTree != t.verifySourceTree
+}
+
 func (t *treeStore) refOwnerConflict(r *Ref) bool {
 	if r == nil || r.ownerTree == nil || r.ownerTree == t {
 		return false
@@ -955,6 +979,9 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		t.overlayHostCount--
 		t.removeOverlayID(n.id)
 	}
+	if n.kind == kindOverflowRow {
+		t.removeOverflowRowID(n.id)
+	}
 	if c := n.cold; c != nil {
 		if c.globalKey.Valid() {
 			sgk := scopedGlobalKey{overlayID: nodeDomainOverlayID(n), key: c.globalKey}
@@ -994,6 +1021,8 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		}
 		c.interact = nil
 		c.roving = nil
+		// Never mutate t.overflowStates or external *OverflowState here; commit/unwind/close owns unbinds.
+		c.overflow = nil
 	}
 	n.children = nil
 	t.arena.markDead(n)

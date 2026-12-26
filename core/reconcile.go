@@ -10,23 +10,28 @@ import (
 )
 
 var (
-	errDuplicateGlobalKey = errors.New("core: duplicate GlobalKey within the same frame")
-	errDuplicateRef       = errors.New("core: duplicate Ref within active UI trees")
+	errDuplicateGlobalKey     = errors.New("core: duplicate GlobalKey within the same frame")
+	errDuplicateRef           = errors.New("core: duplicate Ref within active UI trees")
+	errDuplicateOverflowState = errors.New("core: duplicate OverflowState within active UI trees")
 )
 
 type phase1State struct {
-	tree            *treeStore
-	baseCx          *Cx
-	oracle          *frameOracleRun
-	onBoundaryError func(fn func(error), err error)
-	claimedOrder    []*RenderNode
-	activeNodes     map[NodeID]struct{}
-	seenGlobalKeys  map[GlobalKey]NodeID
-	seenRefs        map[*Ref]NodeID
-	detachedRoots   []*RenderNode
-	pendingMount    []*RenderNode
-	pendingUnmount  []*RenderNode
-	cascadeDepth    uint8
+	tree                *treeStore
+	baseCx              *Cx
+	oracle              *frameOracleRun
+	onBoundaryError     func(fn func(error), err error)
+	claimedOrder        []*RenderNode
+	activeNodes         map[NodeID]struct{}
+	seenGlobalKeys      map[GlobalKey]NodeID
+	seenRefs            map[*Ref]NodeID
+	seenOverflowStates  map[*OverflowState]NodeID
+	overlayIntruderHost *RenderNode
+	newAllocs           map[NodeID]struct{}
+	trackNewAllocs      bool
+	detachedRoots       []*RenderNode
+	pendingMount        []*RenderNode
+	pendingUnmount      []*RenderNode
+	cascadeDepth        uint8
 }
 
 func newPhase1State(t *treeStore) *phase1State {
@@ -54,8 +59,55 @@ func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	if kind == kindOverlay {
 		st.tree.overlayHostCount++
 	}
+	if kind == kindOverflowRow {
+		st.tree.overflowRowIDs = append(st.tree.overflowRowIDs, n.id)
+	}
+	if st.trackNewAllocs {
+		if st.newAllocs == nil {
+			st.newAllocs = make(map[NodeID]struct{})
+		}
+		st.newAllocs[n.id] = struct{}{}
+	}
 	st.claimNode(n)
 	return n
+}
+
+func (st *phase1State) isExternalOverlayIntruder(s *OverflowState, id, prevID NodeID) bool {
+	if st.overlayIntruderHost == nil || id == 0 || prevID == id {
+		return false
+	}
+	committedID, ok := st.tree.overflowStates[s]
+	if !ok || committedID != id {
+		return false
+	}
+	intruder := st.tree.arena.resolve(prevID)
+	return intruder != nil && intruder.flags&flagDead == 0 && enclosingOverlay(intruder) != st.overlayIntruderHost
+}
+
+func (st *phase1State) checkOverflowStateAvailable(s *OverflowState, id NodeID) {
+	if s == nil {
+		return
+	}
+	checkOwnerMatch(s.ownerApp, st.tree.app, "OverflowRow")
+	if prevID, dup := st.seenOverflowStates[s]; dup && prevID != id {
+		if st.isExternalOverlayIntruder(s, id, prevID) {
+			panic(overflowStateIntruderPanic{state: s, cleanID: id, prevID: prevID})
+		}
+		panic(errDuplicateOverflowState)
+	}
+	if st.tree.overflowStateOwnerConflict(s) {
+		panic(errDuplicateOverflowState)
+	}
+}
+
+func (st *phase1State) recordSeenOverflowState(s *OverflowState, id NodeID) {
+	if s == nil {
+		return
+	}
+	if st.seenOverflowStates == nil {
+		st.seenOverflowStates = make(map[*OverflowState]NodeID)
+	}
+	st.seenOverflowStates[s] = id
 }
 
 func (st *phase1State) checkRefAvailable(r *Ref, id NodeID) {
@@ -89,10 +141,13 @@ func (st *phase1State) claimExistingNode(n *RenderNode) {
 	}
 	ref := nodeRef(n)
 	st.checkRefAvailable(ref, n.id)
+	os := nodeOverflowState(n)
+	st.checkOverflowStateAvailable(os, n.id)
 	if gk.Valid() {
 		st.seenGlobalKeys[gk] = n.id
 	}
 	st.recordSeenRef(ref, n.id)
+	st.recordSeenOverflowState(os, n.id)
 	st.claimNode(n)
 }
 
@@ -833,6 +888,12 @@ func (t *treeStore) reconcileConcreteNode(st *phase1State, el Element, rc reconc
 			rc.nodePath = computeChildCanonicalPath(rc, kindDiv)
 		}
 		return t.reconcileDiv(st, v, rc)
+	case *OverflowRowElement:
+		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindOverflowRow)
+		}
+		return t.reconcileOverflowRow(st, v, rc)
 	case *TextElement:
 		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
 		if st.oracle != nil {
@@ -1840,6 +1901,9 @@ func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, c
 			sub.abortRecord()
 		}
 		if r != nil {
+			if isOverflowIntruderPanic(r) {
+				panic(r)
+			}
 			t.rollbackBoundarySubtree(st, bn, oldChildren, claimMark, mountMark)
 			if isUncatchablePanic(r) {
 				panic(r)
@@ -1881,7 +1945,7 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 	if !failed {
 		return
 	}
-	if isUncatchablePanic(caught) {
+	if isOverflowIntruderPanic(caught) || isUncatchablePanic(caught) {
 		panic(caught)
 	}
 	err := recoveredToError(caught)
@@ -1930,6 +1994,9 @@ func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, old
 			}
 			if u.cold != nil && u.cold.ref != nil && st.seenRefs[u.cold.ref] == u.id {
 				delete(st.seenRefs, u.cold.ref)
+			}
+			if os := nodeOverflowState(u); os != nil && st.seenOverflowStates[os] == u.id {
+				delete(st.seenOverflowStates, os)
 			}
 			st.queueSubtreeDetach(u)
 		}

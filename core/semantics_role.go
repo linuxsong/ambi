@@ -18,7 +18,7 @@ func defaultSemanticRole(kind nodeKind) SemanticRole {
 	switch kind {
 	case kindText:
 		return RoleText
-	case kindDiv, kindComponent, kindFunc:
+	case kindDiv, kindOverflowRow, kindComponent, kindFunc:
 		return RoleGroup
 	case kindErrorBoundary, kindOverlay:
 		return RoleNone

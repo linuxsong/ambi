@@ -369,11 +369,18 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	completed := false
 	defer func() {
 		r.flush = discreteFlushState{}
+		if w.app != nil {
+			w.app.flushOverflowStateWakes()
+		}
 		if flushed || !completed {
 			w.wakeIfNeedsNextFrame()
 		}
 	}()
-	if !w.drainAppWork() || r.flush.aborted || r.queue.overflow || !w.isVisibleActive() {
+	drainedPre := w.drainAppWork()
+	if w.app != nil {
+		w.app.flushOverflowStateWakes()
+	}
+	if !drainedPre || r.flush.aborted || r.queue.overflow || !w.isVisibleActive() {
 		completed = true
 		return false
 	}
@@ -390,6 +397,9 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 		w.pipeline.executeFramePipeline(w.app, true)
 	})
 	_ = w.drainAppWork()
+	if w.app != nil {
+		w.app.flushOverflowStateWakes()
+	}
 	aborted := r.flush.aborted || r.queue.overflow || !w.isVisibleActive()
 	completed = true
 	return !aborted

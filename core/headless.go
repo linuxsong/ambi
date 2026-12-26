@@ -42,6 +42,7 @@ type Window struct {
 	timers             timerQueue
 	errLedger          errorLedger
 	mountedActions     map[string]windowAction
+	announcements      []Announcement
 }
 
 func (w *Window) setOnNeedsFrame(fn func()) {

@@ -26,21 +26,21 @@ var (
 
 // Window owns a retained node tree, four-stage frame pipeline, and exported scene.
 type Window struct {
-	id                 uint64
-	app                *App
-	pipeline           *framePipeline
-	fonts              *text.FontSystem
-	active             bool
-	hidden             bool
+	id             uint64
+	app            *App
+	pipeline       *framePipeline
+	fonts          *text.FontSystem
+	active         bool
+	hidden         bool
 	closed         bool
 	headless       bool
 	hideGen        uint64
 	onNeedsFrame   atomic.Pointer[func()]
-	input              inputRouter
-	focus              focusState
-	timers             timerQueue
-	errLedger          errorLedger
-	mountedActions     map[string]windowAction
+	input          inputRouter
+	focus          focusState
+	timers         timerQueue
+	errLedger      errorLedger
+	mountedActions map[string]windowAction
 }
 
 func (w *Window) setOnNeedsFrame(fn func()) {

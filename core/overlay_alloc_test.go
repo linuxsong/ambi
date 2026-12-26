@@ -175,3 +175,136 @@ func TestOverlayInteractZeroAllocs(t *testing.T) {
 		t.Fatalf("overlay Escape + Repeat dispatch allocated %v allocs/op, want 0", keyAllocs)
 	}
 }
+
+func TestOverlayModalZeroAllocs(t *testing.T) {
+	hoverStyle := NewStyle().Width(120).Height(40).Background(RGB(0x222222)).
+		Hover(NewStyle().Background(RGB(0x4488cc)).Build()).
+		Build()
+	bgStyle := NewStyle().Width(100).Height(36).Background(RGB(0x111111)).Build()
+	app := NewApp()
+	bgAct := NewAction("modal.alloc.bg_action", Interact)
+	bgActHits := 0
+	app.RegisterActions(bgAct)
+	app.On(bgAct.Handle(func(*Cx) error {
+		bgActHits++
+		return nil
+	}))
+	_ = app.BindKeys(Keystroke{Key: KeyF2}.Bind(bgAct))
+
+	dismissHits := 0
+	modalItemRef := NewRef()
+	rootEl := Column(
+		Div().Focusable(true).Style(bgStyle),
+		Overlay(OverlaySpec{
+			Modal:                 true,
+			Scrim:                 true,
+			DismissOnOutsideClick: true,
+			ConsumeOutsideClick:   true,
+			FocusOnOpen:           true,
+			RestoreFocus:          true,
+			OnDismiss: func(*Cx) {
+				dismissHits++
+			},
+			Content: func(*Cx) Element {
+				return Column(
+					Div().Ref(modalItemRef).Focusable(true).Style(hoverStyle).ID("modal-item-1"),
+					Div().Focusable(true).Style(hoverStyle).ID("modal-item-2"),
+				)
+			},
+		}),
+	)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App:                  app,
+		Root:                 rootEl,
+		Width:                400,
+		Height:               300,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+	w := hc.win
+	pipe := w.pipeline
+
+	item1, err := hc.Inspect("modal-item-1")
+	if err != nil {
+		t.Fatalf("Inspect(modal-item-1): %v", err)
+	}
+	item2, err := hc.Inspect("modal-item-2")
+	if err != nil {
+		t.Fatalf("Inspect(modal-item-2): %v", err)
+	}
+	pt1 := Point{X: item1.Bounds.X + item1.Bounds.Width/2, Y: item1.Bounds.Y + item1.Bounds.Height/2}
+	pt2 := Point{X: item2.Bounds.X + item2.Bounds.Width/2, Y: item2.Bounds.Y + item2.Bounds.Height/2}
+	ptScrim := Point{X: 10, Y: 10}
+
+	// Warm hover, scrim click, blocked L4 key, and resize fast-path centering buffers.
+	w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: pt1})
+	pipe.runFrame()
+	w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: pt2})
+	pipe.runFrame()
+	w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptScrim})
+	w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptScrim})
+	w.sendKey(KeyEvent{Key: KeyF2})
+	hc.Resize(420, 320, 1)
+	hc.Resize(400, 300, 1)
+
+	// 1. Hover movement inside active centered modal.
+	toSecond := false
+	hoverAllocs := testing.AllocsPerRun(100, func() {
+		prevPaints := pipe.counters.Paints
+		toSecond = !toSecond
+		pt := pt1
+		if toSecond {
+			pt = pt2
+		}
+		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: pt})
+		pipe.runFrame()
+		if pipe.counters.Paints != prevPaints+1 {
+			t.Fatalf("modal hover Paints = %d, want %d", pipe.counters.Paints, prevPaints+1)
+		}
+	})
+	if hoverAllocs != 0 {
+		t.Fatalf("active modal hover switch allocated %v allocs/op, want 0", hoverAllocs)
+	}
+
+	// 2. Clicking modal scrim (consumed outside) + blocked L4 key.
+	dismissHits = 0
+	interactAllocs := testing.AllocsPerRun(100, func() {
+		before := dismissHits
+		w.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptScrim})
+		w.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: ptScrim})
+		w.sendKey(KeyEvent{Key: KeyF2})
+		if dismissHits != before+1 {
+			t.Fatalf("scrim click dismissHits = %d, want %d", dismissHits, before+1)
+		}
+		if bgActHits != 0 {
+			t.Fatalf("blocked background L4 action fired %d times", bgActHits)
+		}
+	})
+	if interactAllocs != 0 {
+		t.Fatalf("active modal scrim click + blocked L4 key allocated %v allocs/op, want 0", interactAllocs)
+	}
+
+	// 3. Viewport resize fast-path re-centering of active centered modal.
+	wide := false
+	resizeAllocs := testing.AllocsPerRun(100, func() {
+		prevLayouts := pipe.counters.Layouts
+		wide = !wide
+		if wide {
+			pipe.viewWidth = 440
+			pipe.viewHeight = 320
+		} else {
+			pipe.viewWidth = 400
+			pipe.viewHeight = 300
+		}
+		pipe.runFrame()
+		if pipe.counters.Layouts != prevLayouts+1 {
+			t.Fatalf("modal resize Layouts = %d, want %d", pipe.counters.Layouts, prevLayouts+1)
+		}
+	})
+	if resizeAllocs != 0 {
+		t.Fatalf("active centered modal resize fast path allocated %v allocs/op, want 0", resizeAllocs)
+	}
+}

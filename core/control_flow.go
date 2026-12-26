@@ -380,8 +380,8 @@ const (
 	flowTagFragment   uint64 = 0xbb67ae8584caa73b // SHA-512 H1: frac(sqrt(3))
 	flowTagKey        uint64 = 0x3c6ef372fe94f82b // SHA-512 H2: frac(sqrt(5))
 	flowTagFaultClose uint64 = 0xa54ff53a5f1d36f1 // SHA-512 H3: frac(sqrt(7))
-	fnvOffset64     uint64 = 14695981039346656037
-	fnvPrime64      uint64 = 1099511628211
+	fnvOffset64       uint64 = 14695981039346656037
+	fnvPrime64        uint64 = 1099511628211
 )
 
 func splitMix64(x uint64) uint64 {

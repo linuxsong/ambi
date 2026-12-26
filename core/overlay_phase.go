@@ -181,22 +181,22 @@ type purgedRefHost struct {
 }
 
 type presentRestartState struct {
-	forceStyleAndLayout   bool
-	forceSummary          bool
-	forceOverlays         bool
-	phase1Ran             bool
-	mainRecovered         bool
-	vpChanged             bool
-	skipPaint             bool
-	width                 float32
-	height                float32
-	scale                 float32
-	baseTheme             *Theme
-	baseDir               LayoutDirection
-	trackOracle           bool
-	oracleStyleDone       bool
-	oracleLayoutDone      bool
-	oracleSummaryDone     bool
+	forceStyleAndLayout      bool
+	forceSummary             bool
+	forceOverlays            bool
+	phase1Ran                bool
+	mainRecovered            bool
+	vpChanged                bool
+	skipPaint                bool
+	width                    float32
+	height                   float32
+	scale                    float32
+	baseTheme                *Theme
+	baseDir                  LayoutDirection
+	trackOracle              bool
+	oracleStyleDone          bool
+	oracleLayoutDone         bool
+	oracleSummaryDone        bool
 	builtOverlays            map[NodeID]struct{}
 	tombstoneGKs             map[GlobalKey]struct{}
 	purgedRefHosts           map[*Ref]purgedRefHost
@@ -204,12 +204,12 @@ type presentRestartState struct {
 	recoveredFaultBoundaries []NodeID
 	retriedFaultOverlays     []NodeID
 	phase1Refs               map[*Ref]NodeID
-	phase1RefsPending     bool
-	needLiveRefCommit     bool
-	fastPathPanic         *fastPathPanic
-	mainLayoutsChanged    bool
-	overlayLayoutsChanged bool
-	deactivatedOverlays   []NodeID
+	phase1RefsPending        bool
+	needLiveRefCommit        bool
+	fastPathPanic            *fastPathPanic
+	mainLayoutsChanged       bool
+	overlayLayoutsChanged    bool
+	deactivatedOverlays      []NodeID
 }
 
 func (st *presentRestartState) recordTombstone(gk GlobalKey) {

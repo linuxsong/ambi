@@ -328,6 +328,178 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 					}
 				},
 			},
+			{
+				name: "tamper_overlay_open_seq",
+				root: Column(
+					Overlay(OverlaySpec{
+						Modal: true,
+						Content: func(*Cx) Element {
+							return Div().Style(plainStyle)
+						},
+					}),
+				),
+				wantSub: "overlayCold state mismatch",
+				mutate: func(_ *testing.T, hc *headlessCore) {
+					// Zeroing openSeq on main causes Oracle to reassign openSeq=2, detecting seq drift.
+					tree := hc.win.pipeline.tree
+					tree.arena.resolve(tree.overlays[0]).overlayCold().openSeq = 0
+				},
+			},
+			{
+				name: "tamper_active_modal_id_dangling_nonzero",
+				root: Column(
+					Overlay(OverlaySpec{
+						Modal: true,
+						Content: func(*Cx) Element {
+							return Div().Style(plainStyle)
+						},
+					}),
+				),
+				wantSub: "activeModalID",
+				mutate: func(_ *testing.T, hc *headlessCore) {
+					hc.win.pipeline.tree.activeModalID = NodeID(999999)
+				},
+			},
+			{
+				name: "tamper_overlay_owner_modal_id",
+				root: Column(
+					Overlay(OverlaySpec{
+						Modal: true,
+						Content: func(*Cx) Element {
+							return Column(
+								Div().Style(plainStyle),
+								Overlay(OverlaySpec{
+									Position: &Point{X: 12, Y: 12},
+									Content: func(*Cx) Element {
+										return Div().Style(plainStyle)
+									},
+								}),
+							)
+						},
+					}),
+				),
+				wantSub: "overlayCold ownerModalID",
+				mutate: func(t *testing.T, hc *headlessCore) {
+					t.Helper()
+					tree := hc.win.pipeline.tree
+					mutated := false
+					for _, id := range tree.overlays {
+						ov := tree.arena.resolve(id).overlayCold()
+						if ov != nil && ov.ownerModalID.Valid() {
+							ov.ownerModalID = 0
+							mutated = true
+							break
+						}
+					}
+					if !mutated {
+						t.Fatal("expected attached overlay with non-zero ownerModalID")
+					}
+				},
+			},
+			{
+				name: "tamper_overlay_fault_boundary_id",
+				root: ErrorBoundary(
+					func(*Cx) Element {
+						return Overlay(OverlaySpec{
+							Modal: true,
+							Content: func(*Cx) Element {
+								panic("boom-topo-b")
+							},
+						})
+					},
+					func(error, func()) Element {
+						return Div().Focusable(true).Style(plainStyle)
+					},
+				),
+				wantSub: "overlayCold faultBoundaryID",
+				mutate: func(t *testing.T, hc *headlessCore) {
+					t.Helper()
+					tree := hc.win.pipeline.tree
+					mutated := false
+					for _, id := range tree.overlays {
+						ov := tree.arena.resolve(id).overlayCold()
+						if ov != nil && ov.faultBoundaryID.Valid() {
+							ov.faultBoundaryID = 0
+							mutated = true
+							break
+						}
+					}
+					if !mutated {
+						t.Fatal("expected synthetic fault modal with non-zero faultBoundaryID")
+					}
+				},
+			},
+			{
+				name: "tamper_overlay_fault_close_id",
+				root: Overlay(OverlaySpec{
+					Modal: true,
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element { panic("boom-topo-a") },
+							func(error, func()) Element { return Div().Style(plainStyle) },
+						)
+					},
+				}),
+				wantSub: "overlayCold faultCloseID",
+				mutate: func(t *testing.T, hc *headlessCore) {
+					t.Helper()
+					tree := hc.win.pipeline.tree
+					mutated := false
+					for _, id := range tree.overlays {
+						ov := tree.arena.resolve(id).overlayCold()
+						if ov != nil && ov.faultCloseID.Valid() {
+							ov.faultCloseID = 0
+							mutated = true
+							break
+						}
+					}
+					if !mutated {
+						t.Fatal("expected fault modal with non-zero faultCloseID")
+					}
+				},
+			},
+			{
+				name: "tamper_overlay_fault_active",
+				root: Overlay(OverlaySpec{
+					Modal: true,
+					Content: func(*Cx) Element {
+						return Div().Style(plainStyle)
+					},
+				}),
+				wantSub: "overlayCold state mismatch",
+				mutate: func(t *testing.T, hc *headlessCore) {
+					t.Helper()
+					tree := hc.win.pipeline.tree
+					ov := tree.arena.resolve(tree.overlays[0]).overlayCold()
+					ov.faultActive = true
+				},
+			},
+			{
+				name: "tamper_boundary_fault_modal_rebuilds_spec",
+				root: ErrorBoundary(
+					func(*Cx) Element {
+						return Overlay(OverlaySpec{
+							Modal: true,
+							Scrim: true,
+							Content: func(*Cx) Element {
+								panic("boom-fm")
+							},
+						})
+					},
+					func(error, func()) Element {
+						return Div().Focusable(true).Style(plainStyle)
+					},
+				),
+				wantSub: "overlayCold spec mismatch",
+				mutate: func(t *testing.T, hc *headlessCore) {
+					t.Helper()
+					bn := hc.win.pipeline.tree.rootNode()
+					if bn == nil || bn.boundaryCold() == nil || bn.boundaryCold().faultModal == nil {
+						t.Fatal("expected root ErrorBoundary with non-nil faultModal")
+					}
+					bn.boundaryCold().faultModal.scrim = false
+				},
+			},
 		}
 
 		for _, tc := range cases {
@@ -347,6 +519,42 @@ func TestIncrementalOracleDetectsInjectedDrift(t *testing.T) {
 				}
 			})
 		}
+
+		// Direct comparator coverage for faultDismiss, faultModal presence/fields, and compareMappedNodeID liveness/mapping guards.
+		t.Run("direct_fault_modal_and_mapped_id_comparators", func(t *testing.T) {
+			t.Parallel()
+			mt := newTreeStore(NewApp())
+			rt := newTreeStore(NewApp())
+			mn := mt.arena.alloc()
+			rn := rt.arena.alloc()
+			mn.kind, rn.kind = kindErrorBoundary, kindErrorBoundary
+			mn.ensureCold().boundary = &errorBoundaryCold{failed: true, faultModal: &faultModalState{scrim: true, dismissPhase: faultDismissIdle}}
+			rn.ensureCold().boundary = &errorBoundaryCold{failed: true, faultModal: nil}
+			mustOracleMismatch(t, "faultModal presence", compareNodeBoundary("eb@0", mn, rn), "errorBoundary faultModal presence")
+
+			rn.cold.boundary.faultModal = &faultModalState{scrim: true, dismissPhase: faultDismissForced}
+			mustOracleMismatch(t, "faultModal field", compareNodeBoundary("eb@0", mn, rn), "errorBoundary faultModal mismatch")
+
+			ovM := mt.arena.alloc()
+			ovR := rt.arena.alloc()
+			ovM.kind, ovR.kind = kindOverlay, kindOverlay
+			ovM.ensureCold().overlay = &overlayCold{state: overlayActive, faultDismiss: faultDismissForced}
+			ovR.ensureCold().overlay = &overlayCold{state: overlayActive, faultDismiss: faultDismissIdle}
+			mustOracleMismatch(t, "overlay faultDismiss", compareNodeOverlay("ov@0", mt, rt, ovM, ovR, map[NodeID]NodeID{ovM.id: ovR.id}, nil, nil, false), "overlayCold state mismatch")
+
+			// Non-zero liveness check prevents 0==0 false greens when one ID is dangling or unmapped.
+			mustOracleMismatch(t, "mapped id dangling", compareMappedNodeID("activeModalID", mt, rt, NodeID(8888), ovR.id, map[NodeID]NodeID{}), "liveness mismatch")
+			mustOracleMismatch(t, "mapped id unmapped", compareMappedNodeID("activeModalID", mt, rt, ovM.id, ovR.id, map[NodeID]NodeID{}), "ok=false")
+
+			// Direct tree-level nextOverlayOpenSeq drift check.
+			pMain := newFramePipeline(newTreeStore(NewApp()), nil)
+			pRef := newFramePipeline(newTreeStore(NewApp()), nil)
+			pMain.tree.ids.dirty = false
+			pRef.tree.ids.dirty = false
+			pMain.tree.nextOverlayOpenSeq = 5
+			pRef.tree.nextOverlayOpenSeq = 6
+			mustOracleMismatch(t, "nextOverlayOpenSeq drift", compareTreesAndScenesWithMode(pMain, pRef, nil, true), "nextOverlayOpenSeq mismatch")
+		})
 	})
 
 	t.Run("external_var_and_func_props_drift_idle_check", func(t *testing.T) {

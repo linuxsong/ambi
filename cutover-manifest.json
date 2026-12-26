@@ -1245,12 +1245,15 @@
       "disposition": "FIX_ON_REBUILD",
       "target_package": "ambi/core",
       "target_stage": "M1.3",
-      "status": "PARTIAL",
+      "status": "VERIFIED",
       "verification_tests": [
         "dev/overlay_test.go:TestOverlayBlackBoxInteractWorkflowAndLifecycle/cross_layer_restore_focus_inheritance_and_pointer_leave_liveness",
-        "core/overlay_interact_test.go:TestOverlayInteractFocusLifecycle/restore_focus_roving_fallback_and_wo10_p1_cross_layer_inheritance"
+        "core/overlay_interact_test.go:TestOverlayInteractFocusLifecycle/restore_focus_roving_fallback_and_wo10_p1_cross_layer_inheritance",
+        "core/overlay_modal_test.go:TestOverlayModalBlockingQ3AAndFollowup103",
+        "core/overlay_modal_test.go:TestOverlayModalFocusIsolationMultiLevelL4AndZeroFocusRestore",
+        "dev/overlay_modal_test.go:TestOverlayModalBlackBoxWorkflows"
       ],
-      "notes": "M1.3b-2b landed non-modal cross-layer focus restoration inheritance (inheritedFallback) and the source-level nodeBlockedByModalOverlay gate seam; full modal blocking and modal dismissal isolation complete in M1.3b-2c"
+      "notes": "M1.3b-2c completed full modal blocking (nodeBlockedByModalOverlay), unified six-order, single scrim, zero-focus multi-modal restore, dual-topology fault modal escape, and ModalActive() with incremental Oracle parity"
     },
     {
       "id": "WO12-R10-P0-07-agentSession-once-replayable",

@@ -190,6 +190,7 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 	if wb, ok := nodeWindowBounds(tree, geomNode); ok {
 		winBounds = wb
 	}
+	winClip := nodeWindowClipRect(tree, geomNode)
 	info := corebridge.InspectInfo{
 		NodeID:      uint64(n.id),
 		ExplicitID:  tree.explicitDisplayID(n),
@@ -202,8 +203,8 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 		Focusable:   n.flags&flagFocusable != 0,
 		Focused:     n.flags&flagHasFocus != 0,
 		Bounds:      toBridgeRect(winBounds),
-		ClipRect:    toBridgeRect(n.clipRect),
-		VisibleRect: toBridgeRect(nodeWindowVisibleRect(tree, geomNode)),
+		ClipRect:    toBridgeRect(winClip),
+		VisibleRect: toBridgeRect(winBounds.Intersect(winClip)),
 		Style:       buildInspectStyle(geomNode, rs, isResolved, th),
 		ChildCount:  len(n.children),
 	}

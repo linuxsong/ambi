@@ -633,6 +633,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		p.stageSubtreeUnmount(n.children)
 		n.children = nil
 		p.tree.pruneDeadRefs()
+		p.tree.pruneDeadScrollControllers()
 		if vp := visualParent(n); vp != nil {
 			p.syncVisualParentChildren(vp)
 		}

@@ -442,7 +442,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		if root == nil {
 			continue
 		}
-		p.processScrollCommandsForDomain(st, 0)
+		p.processScrollCommandsForDomain(st, nil, 0)
 		needOverlay := st.forceOverlays ||
 			st.phase1Ran ||
 			st.mainRecovered ||
@@ -675,7 +675,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 				didLayout = true
 			}
 		}
-		p.processScrollCommandsForDomain(st, ovNode.id)
+		p.processScrollCommandsForDomain(st, nil, ovNode.id)
 		if didLayout || ctx.vpChanged || ov.ovDirty&ovDirtySummary != 0 {
 			p.summarizeOverlayLayer(ovNode, ctx.baseTheme, ctx.viewport, false)
 		}
@@ -1087,8 +1087,8 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 		ov.ovDirty &^= ovDirtyLayout
 	}
 
-	p.processScrollCommandsForDomain(tx, ovNode.id)
-	p.summarizeOverlayLayer(ovNode, ctx.baseTheme, ctx.viewport, false)
+	p.processScrollCommandsForDomain(tx, s, ovNode.id)
+	p.summarizeOverlayLayer(ovNode, ctx.baseTheme, ctx.viewport, ctx.forceAll)
 	if ov.ovDirty&ovDirtyPaint != 0 || needBuild || !prevActive || didLayout {
 		p.render.visualStale = true
 	}

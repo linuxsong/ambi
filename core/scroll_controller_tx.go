@@ -138,6 +138,46 @@ func (t *treeStore) pruneDeadScrollControllers() {
 	t.commitScrollControllers(next)
 }
 
+func findLiveScrollControllerNode(root *RenderNode, c *ScrollController) *RenderNode {
+	if root == nil || c == nil || root.flags&flagDead != 0 {
+		return nil
+	}
+	if nodeScrollController(root) == c {
+		return root
+	}
+	if root.isOverlayHost() {
+		if ov := root.overlayCold(); ov == nil || ov.state != overlayActive {
+			return nil
+		}
+	}
+	for _, ch := range root.children {
+		if found := findLiveScrollControllerNode(ch, c); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func findLiveRefNode(root *RenderNode, r *Ref) *RenderNode {
+	if root == nil || r == nil || root.flags&flagDead != 0 {
+		return nil
+	}
+	if nodeRef(root) == r {
+		return root
+	}
+	if root.isOverlayHost() {
+		if ov := root.overlayCold(); ov == nil || ov.state != overlayActive {
+			return nil
+		}
+	}
+	for _, ch := range root.children {
+		if found := findLiveRefNode(ch, r); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
 func (p *framePipeline) resolvePendingScrollController(c *ScrollController, st *presentRestartState, s *overlayScratch) NodeID {
 	if c == nil || p.tree == nil {
 		return 0
@@ -155,8 +195,53 @@ func (p *framePipeline) resolvePendingScrollController(c *ScrollController, st *
 			return id
 		}
 	}
+	if s == nil && st != nil && st.needLiveScrollCtrlCommit {
+		if found := findLiveScrollControllerNode(p.tree.rootNode(), c); found != nil {
+			return found.id
+		}
+		return 0
+	}
 	if id, ok := p.tree.scrollControllers[c]; ok {
-		return id
+		if n := p.tree.arena.resolve(id); n != nil && nodeScrollController(n) == c {
+			if st != nil && st.phase1ScrollPending && enclosingOverlayID(n) == 0 {
+				return 0
+			}
+			return id
+		}
+	}
+	return 0
+}
+
+func (p *framePipeline) resolvePendingRef(r *Ref, st *presentRestartState, s *overlayScratch) NodeID {
+	if r == nil || p.tree == nil {
+		return 0
+	}
+	if s != nil {
+		if id, ok := s.ovPendingRefs[r]; ok {
+			return id
+		}
+		if id, ok := s.frameRefs[r]; ok {
+			return id
+		}
+	}
+	if st != nil && st.phase1RefsPending {
+		if id, ok := st.phase1Refs[r]; ok {
+			return id
+		}
+	}
+	if s == nil && st != nil && st.needLiveRefCommit {
+		if found := findLiveRefNode(p.tree.rootNode(), r); found != nil {
+			return found.id
+		}
+		return 0
+	}
+	if id, ok := p.tree.refs[r]; ok {
+		if n := p.tree.arena.resolve(id); n != nil && nodeRef(n) == r {
+			if st != nil && st.phase1RefsPending && enclosingOverlayID(n) == 0 {
+				return 0
+			}
+			return id
+		}
 	}
 	return 0
 }

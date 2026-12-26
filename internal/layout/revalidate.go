@@ -114,10 +114,12 @@ func (t *Tree) answersUnchanged(id NodeID, old *cache) bool {
 			n := &t.nodes[id]
 			l := n.unrounded
 			overflow := n.style.Overflow
-			reverseInline := n.style.Direction != t.nodes[n.parent].style.Direction
+			parent := &t.nodes[n.parent]
+			parentIsScroll := parent.style.Overflow.X.isScrollContainer() || parent.style.Overflow.Y.isScrollContainer()
+			reverseInline := n.style.Direction != parent.style.Direction
 			if !rectBitEq(
-				computeScrollableOverflowContribution(Point[float32]{}, l.size, got.scrollableOverflowRect, overflow, false, reverseInline),
-				computeScrollableOverflowContribution(Point[float32]{}, l.size, e.scrollableOverflowRect, overflow, false, reverseInline),
+				computeScrollableOverflowContribution(Point[float32]{}, l.size, got.scrollableOverflowRect, overflow, parentIsScroll, reverseInline),
+				computeScrollableOverflowContribution(Point[float32]{}, l.size, e.scrollableOverflowRect, overflow, parentIsScroll, reverseInline),
 			) {
 				return false
 			}

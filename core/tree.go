@@ -708,7 +708,8 @@ func (t *treeStore) markScrollOffsetDirty(n *RenderNode) {
 	t.fullDirtySeq++
 	n.dirty |= dirtySummary | dirtyPaint
 	bubble := subDirtySummary | subDirtyPaint
-	if n.isOverlayHost() {
+	crossedOverlay := n.isOverlayHost()
+	if crossedOverlay {
 		if ov := n.overlayCold(); ov != nil {
 			ov.ovDirty |= ovDirtySummary | ovDirtyPaint
 		}
@@ -716,7 +717,13 @@ func (t *treeStore) markScrollOffsetDirty(n *RenderNode) {
 		bubble = subDirtyOverlay
 	}
 	for p := n.parentPtr; p != nil; p = p.parentPtr {
+		if !crossedOverlay {
+			if sc := p.scrollCold(); sc != nil {
+				sc.invalidateContentCache()
+			}
+		}
 		if p.isOverlayHost() {
+			crossedOverlay = true
 			if ov := p.overlayCold(); ov != nil {
 				ov.ovDirty |= toOverlayDirtyFlags(bubble)
 			}

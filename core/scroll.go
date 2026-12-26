@@ -346,11 +346,7 @@ func (r *Ref) ScrollIntoView(cx *Cx, opts ScrollOptions) {
 	if w == nil {
 		return
 	}
-	var target NodeID
-	if r != nil && r.ownerTree == w.pipeline.tree {
-		target = r.boundNode
-	}
-	w.enqueueScrollIntoView(target, opts)
+	w.enqueueScrollIntoViewRef(r, opts)
 }
 
 // WheelEvent carries pointer-free (48 B, ptrdata == 0) wheel input in logical pixels.
@@ -647,40 +643,62 @@ func nodePrevWindowBounds(n *RenderNode) (Rect, bool) {
 	return r, true
 }
 
-func nodeWindowVisibleRect(tree *treeStore, n *RenderNode) Rect {
+func nodeWindowClipRect(tree *treeStore, n *RenderNode) Rect {
 	geom := eventGeometryNode(n)
 	if geom == nil || geom.flags&flagHidden != 0 {
 		return Rect{}
 	}
-	vis := geom.bounds
 	var scale float32 = 1
 	if tree != nil {
 		scale = normalizeScale(tree.presentedScale)
 	}
+	var clip Rect
+	hasClip := false
 	for cur := geom.parentPtr; cur != nil; cur = cur.parentPtr {
 		if cur.isOverlayHost() {
-			return vis.Intersect(cur.clipRect)
+			if hasClip {
+				return clip.Intersect(cur.clipRect)
+			}
+			return cur.clipRect
 		}
-		if cur.flags&flagScrollable != 0 {
+		if cur.flags&flagScrollable != 0 && hasClip {
 			if sc := cur.scrollCold(); sc != nil {
 				shift := sc.presentedScrollShift(scale)
-				vis.X -= shift.X
-				vis.Y -= shift.Y
+				clip.X -= shift.X
+				clip.Y -= shift.Y
 			}
 		}
 		if cur.flags&flagClips != 0 {
 			rs, _ := cur.effectiveResolvedStyle()
 			borderW := resolvedBorderWidths(rs, cur.effectiveLayoutDir())
-			vis = vis.Intersect(paddingBoxRect(cur.bounds, borderW))
-			if vis.Empty() {
+			padBox := paddingBoxRect(cur.bounds, borderW)
+			if hasClip {
+				clip = clip.Intersect(padBox)
+			} else {
+				clip = padBox
+				hasClip = true
+			}
+			if clip.Empty() {
 				return Rect{}
 			}
 		}
 		if cur.parentPtr == nil {
-			return vis.Intersect(cur.clipRect)
+			if hasClip {
+				return clip.Intersect(cur.clipRect)
+			}
+			return cur.clipRect
 		}
 	}
-	return vis.Intersect(geom.clipRect)
+	return geom.clipRect
+}
+
+func nodeWindowVisibleRect(tree *treeStore, n *RenderNode) Rect {
+	bounds, ok := nodeWindowBounds(tree, n)
+	if !ok {
+		return Rect{}
+	}
+	clip := nodeWindowClipRect(tree, n)
+	return bounds.Intersect(clip)
 }
 
 type pendingScrollEvent struct {
@@ -709,6 +727,7 @@ type scrollCommand struct {
 	seq          uint64
 	ctrl         *ScrollController
 	targetNodeID NodeID
+	targetRef    *Ref
 	offset       Point
 	index        int
 	hasCallback  bool
@@ -728,6 +747,7 @@ type pendingSettlement struct {
 	ctrl         *ScrollController
 	containerID  NodeID
 	targetNodeID NodeID
+	targetRef    *Ref
 	membersBuf   [4]NodeID
 	membersExtra []NodeID
 	outcome      settlementOutcome
@@ -855,21 +875,45 @@ func (w *Window) supersedePendingByCtrl(ctrl *ScrollController) {
 	}
 }
 
-func (w *Window) supersedePendingIntoView(target NodeID) {
-	if !target.Valid() {
+func sameIntoViewTarget(sTarget NodeID, sRef *Ref, target NodeID, ref *Ref) bool {
+	if ref != nil && sRef == ref {
+		return true
+	}
+	return target.Valid() && sTarget == target
+}
+
+func (w *Window) supersedePendingIntoView(target NodeID, ref *Ref) {
+	if !target.Valid() && ref == nil {
 		return
 	}
 	for i := range w.scroll.pendingSettlements {
 		s := &w.scroll.pendingSettlements[i]
-		if s.isIntoView && s.targetNodeID == target && s.outcome == settlementPending {
+		if s.isIntoView && s.outcome == settlementPending && sameIntoViewTarget(s.targetNodeID, s.targetRef, target, ref) {
 			s.outcome = settlementFalse
 		}
 	}
 	for i := range w.scroll.commands {
-		if w.scroll.commands[i].kind == scrollCmdIntoView && w.scroll.commands[i].targetNodeID == target {
-			w.scroll.commands[i].kind = 0
+		cmd := &w.scroll.commands[i]
+		if cmd.kind == scrollCmdIntoView && sameIntoViewTarget(cmd.targetNodeID, cmd.targetRef, target, ref) {
+			cmd.kind = 0
 		}
 	}
+}
+
+func (w *Window) reserveFailedSettlement(ctrl *ScrollController, isIntoView bool, target NodeID, ref *Ref, opts ScrollOptions) {
+	w.scroll.nextSettlementSeq++
+	if opts.OnSettled != nil {
+		w.scroll.pendingSettlements = append(w.scroll.pendingSettlements, pendingSettlement{
+			seq:          w.scroll.nextSettlementSeq,
+			isIntoView:   isIntoView,
+			ctrl:         ctrl,
+			targetNodeID: target,
+			targetRef:    ref,
+			outcome:      settlementFalse,
+			onSettled:    opts.OnSettled,
+		})
+	}
+	w.wakeIfNeedsNextFrame()
 }
 
 func (c *ScrollController) enqueueCmd(cx *Cx, cmd scrollCommand, opts ScrollOptions, op string) {
@@ -877,16 +921,23 @@ func (c *ScrollController) enqueueCmd(cx *Cx, cmd scrollCommand, opts ScrollOpti
 	if w == nil {
 		return
 	}
-	if cmd.kind != scrollCmdToIndex {
-		w.recordExplicitScrollSuppression()
+	if cmd.kind == scrollCmdToIndex {
+		w.reportWindowError(errScrollToIndexUnsupported)
+		w.reserveFailedSettlement(c, false, cmd.targetNodeID, nil, opts)
+		return
 	}
+	// Allow unbound controllers (ownerTree == nil) to resolve in the upcoming frame
+	// so same-frame mount + Scroll* matches Ref.Focus (D054).
+	if c == nil || (c.ownerTree != nil && c.ownerTree != w.pipeline.tree) {
+		w.reserveFailedSettlement(c, false, cmd.targetNodeID, nil, opts)
+		return
+	}
+	w.recordExplicitScrollSuppression()
 	w.supersedePendingByCtrl(c)
 	w.scroll.nextSettlementSeq++
 	seq := w.scroll.nextSettlementSeq
 	hasCB := opts.OnSettled != nil
-	slotIdx := -1
 	if hasCB {
-		slotIdx = len(w.scroll.pendingSettlements)
 		w.scroll.pendingSettlements = append(w.scroll.pendingSettlements, pendingSettlement{
 			seq:          seq,
 			ctrl:         c,
@@ -894,21 +945,6 @@ func (c *ScrollController) enqueueCmd(cx *Cx, cmd scrollCommand, opts ScrollOpti
 			outcome:      settlementPending,
 			onSettled:    opts.OnSettled,
 		})
-	}
-	if cmd.kind == scrollCmdToIndex {
-		w.reportWindowError(errScrollToIndexUnsupported)
-		if slotIdx >= 0 {
-			w.scroll.pendingSettlements[slotIdx].outcome = settlementFalse
-		}
-		w.wakeIfNeedsNextFrame()
-		return
-	}
-	if c == nil || c.ownerTree != w.pipeline.tree || w.pipeline.tree.arena.resolve(c.boundNode) == nil {
-		if slotIdx >= 0 {
-			w.scroll.pendingSettlements[slotIdx].outcome = settlementFalse
-		}
-		w.wakeIfNeedsNextFrame()
-		return
 	}
 	cmd.seq = seq
 	cmd.ctrl = c
@@ -918,14 +954,16 @@ func (c *ScrollController) enqueueCmd(cx *Cx, cmd scrollCommand, opts ScrollOpti
 }
 
 func (w *Window) enqueueScrollIntoView(target NodeID, opts ScrollOptions) {
+	if !target.Valid() || w.pipeline.tree.arena.resolve(target) == nil {
+		w.reserveFailedSettlement(nil, true, target, nil, opts)
+		return
+	}
 	w.recordExplicitScrollSuppression()
-	w.supersedePendingIntoView(target)
+	w.supersedePendingIntoView(target, nil)
 	w.scroll.nextSettlementSeq++
 	seq := w.scroll.nextSettlementSeq
 	hasCB := opts.OnSettled != nil
-	slotIdx := -1
 	if hasCB {
-		slotIdx = len(w.scroll.pendingSettlements)
 		w.scroll.pendingSettlements = append(w.scroll.pendingSettlements, pendingSettlement{
 			seq:          seq,
 			isIntoView:   true,
@@ -934,17 +972,44 @@ func (w *Window) enqueueScrollIntoView(target NodeID, opts ScrollOptions) {
 			onSettled:    opts.OnSettled,
 		})
 	}
-	if !target.Valid() || w.pipeline.tree.arena.resolve(target) == nil {
-		if slotIdx >= 0 {
-			w.scroll.pendingSettlements[slotIdx].outcome = settlementFalse
-		}
-		w.wakeIfNeedsNextFrame()
-		return
-	}
 	w.scroll.commands = append(w.scroll.commands, scrollCommand{
 		kind:         scrollCmdIntoView,
 		seq:          seq,
 		targetNodeID: target,
+		hasCallback:  hasCB,
+	})
+	w.wakeIfNeedsNextFrame()
+}
+
+func (w *Window) enqueueScrollIntoViewRef(r *Ref, opts ScrollOptions) {
+	if r == nil || (r.ownerTree != nil && r.ownerTree != w.pipeline.tree) {
+		w.reserveFailedSettlement(nil, true, 0, r, opts)
+		return
+	}
+	var bound NodeID
+	if r.ownerTree == w.pipeline.tree {
+		bound = r.boundNode
+	}
+	w.recordExplicitScrollSuppression()
+	w.supersedePendingIntoView(bound, r)
+	w.scroll.nextSettlementSeq++
+	seq := w.scroll.nextSettlementSeq
+	hasCB := opts.OnSettled != nil
+	if hasCB {
+		w.scroll.pendingSettlements = append(w.scroll.pendingSettlements, pendingSettlement{
+			seq:          seq,
+			isIntoView:   true,
+			targetNodeID: bound,
+			targetRef:    r,
+			outcome:      settlementPending,
+			onSettled:    opts.OnSettled,
+		})
+	}
+	w.scroll.commands = append(w.scroll.commands, scrollCommand{
+		kind:         scrollCmdIntoView,
+		seq:          seq,
+		targetNodeID: bound,
+		targetRef:    r,
 		hasCallback:  hasCB,
 	})
 	w.wakeIfNeedsNextFrame()
@@ -1068,36 +1133,40 @@ func (p *framePipeline) resolveScrollCmdNode(id NodeID) *RenderNode {
 	return p.tree.arena.resolve(id)
 }
 
-func (p *framePipeline) resolveScrollCmdCtrlNode(ctrl *ScrollController, st *presentRestartState) *RenderNode {
+func (p *framePipeline) resolveScrollCmdTarget(st *presentRestartState, s *overlayScratch, cmd scrollCommand) *RenderNode {
+	if p.tree == nil {
+		return nil
+	}
+	if cmd.targetRef != nil {
+		id := p.resolvePendingRef(cmd.targetRef, st, s)
+		return p.tree.arena.resolve(id)
+	}
+	return p.resolveScrollCmdNode(cmd.targetNodeID)
+}
+
+func (p *framePipeline) resolveScrollCmdCtrlNode(ctrl *ScrollController, st *presentRestartState, s *overlayScratch) *RenderNode {
 	if ctrl == nil || p.tree == nil {
 		return nil
 	}
-	if p.tree.arena.isVerifyArena {
-		id, ok := p.tree.scrollControllers[ctrl]
-		if !ok {
-			return nil
-		}
-		return p.tree.arena.resolve(id)
-	}
-	id := p.resolvePendingScrollController(ctrl, st, nil)
+	id := p.resolvePendingScrollController(ctrl, st, s)
 	return p.tree.arena.resolve(id)
 }
 
-func (p *framePipeline) scrollCmdDomainOverlayID(st *presentRestartState, cmd scrollCommand) NodeID {
+func (p *framePipeline) scrollCmdDomainOverlayID(st *presentRestartState, s *overlayScratch, cmd scrollCommand) (NodeID, bool) {
 	var n *RenderNode
 	switch cmd.kind {
 	case scrollCmdIntoView, scrollCmdRevealFocus:
-		n = p.resolveScrollCmdNode(cmd.targetNodeID)
+		n = p.resolveScrollCmdTarget(st, s, cmd)
 	default:
-		n = p.resolveScrollCmdCtrlNode(cmd.ctrl, st)
+		n = p.resolveScrollCmdCtrlNode(cmd.ctrl, st, s)
 	}
 	if n == nil {
-		return 0
+		return 0, false
 	}
-	return enclosingOverlayID(n)
+	return enclosingOverlayID(n), true
 }
 
-func (p *framePipeline) processScrollCommandsForDomain(st *presentRestartState, domainOverlayID NodeID) {
+func (p *framePipeline) processScrollCommandsForDomain(st *presentRestartState, s *overlayScratch, domainOverlayID NodeID) {
 	if st == nil || st.scrollBatch.empty() {
 		return
 	}
@@ -1106,11 +1175,12 @@ func (p *framePipeline) processScrollCommandsForDomain(st *presentRestartState, 
 			continue
 		}
 		cmd := st.scrollBatch.cmds[i]
-		if p.scrollCmdDomainOverlayID(st, cmd) != domainOverlayID {
+		domID, found := p.scrollCmdDomainOverlayID(st, s, cmd)
+		if !found || domID != domainOverlayID {
 			continue
 		}
 		st.scrollBatch.consumed[i] = true
-		p.executeScrollCommand(st, cmd)
+		p.executeScrollCommand(st, s, cmd)
 	}
 }
 
@@ -1123,11 +1193,11 @@ func (p *framePipeline) processRemainingScrollCommands(st *presentRestartState) 
 			continue
 		}
 		st.scrollBatch.consumed[i] = true
-		p.executeScrollCommand(st, st.scrollBatch.cmds[i])
+		p.executeScrollCommand(st, nil, st.scrollBatch.cmds[i])
 	}
 }
 
-func (p *framePipeline) executeScrollCommand(st *presentRestartState, cmd scrollCommand) {
+func (p *framePipeline) executeScrollCommand(st *presentRestartState, s *overlayScratch, cmd scrollCommand) {
 	isExplicit := cmd.kind != scrollCmdRevealFocus
 	if isExplicit {
 		st.hadExplicitScroll = true
@@ -1138,22 +1208,40 @@ func (p *framePipeline) executeScrollCommand(st *presentRestartState, cmd scroll
 	}
 	switch cmd.kind {
 	case scrollCmdIntoView, scrollCmdRevealFocus:
-		p.executeIntoViewCommand(st, cmd, slotIdx)
+		p.executeIntoViewCommand(st, s, cmd, slotIdx)
 	default:
-		p.executeControllerCommand(st, cmd, slotIdx)
+		p.executeControllerCommand(st, s, cmd, slotIdx)
 	}
 }
 
-func (p *framePipeline) executeControllerCommand(st *presentRestartState, cmd scrollCommand, slotIdx int) {
-	n := p.resolveScrollCmdCtrlNode(cmd.ctrl, st)
+func isSameLayerScrollTarget(container, target *RenderNode) (*RenderNode, bool) {
+	geom := eventGeometryNode(target)
+	if geom == nil || geom.flags&(flagDead|flagHidden) != 0 {
+		return nil, false
+	}
+	for cur := geom; cur != nil; cur = cur.parentPtr {
+		if cur == container {
+			return geom, true
+		}
+		if cur.isOverlayHost() {
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+func (p *framePipeline) executeControllerCommand(st *presentRestartState, s *overlayScratch, cmd scrollCommand, slotIdx int) {
+	n := p.resolveScrollCmdCtrlNode(cmd.ctrl, st, s)
 	if n == nil || n.flags&flagDead != 0 {
 		p.setSettlementOutcome(slotIdx, settlementFalse)
 		return
 	}
-	var targetNode *RenderNode
+	var targetGeom *RenderNode
 	if cmd.kind == scrollCmdToNode {
-		targetNode = p.resolveScrollCmdNode(cmd.targetNodeID)
-		if targetNode == nil || targetNode.flags&flagDead != 0 {
+		rawTarget := p.resolveScrollCmdNode(cmd.targetNodeID)
+		var ok bool
+		targetGeom, ok = isSameLayerScrollTarget(n, rawTarget)
+		if !ok {
 			p.setSettlementOutcome(slotIdx, settlementFalse)
 			return
 		}
@@ -1184,7 +1272,7 @@ func (p *framePipeline) executeControllerCommand(st *presentRestartState, cmd sc
 	case scrollCmdToBottom:
 		next = Point{X: prev.X, Y: sc.max.Y}
 	case scrollCmdToNode:
-		next = computeScrollIntoNodeOffset(p.tree, n, sc, targetNode)
+		next = computeScrollIntoNodeOffset(p.tree, n, sc, targetGeom)
 	default:
 		return
 	}
@@ -1202,11 +1290,14 @@ func (p *framePipeline) executeControllerCommand(st *presentRestartState, cmd sc
 	}
 }
 
-func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, cmd scrollCommand, slotIdx int) {
-	target := p.resolveScrollCmdNode(cmd.targetNodeID)
+func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, s *overlayScratch, cmd scrollCommand, slotIdx int) {
+	target := eventGeometryNode(p.resolveScrollCmdTarget(st, s, cmd))
 	if target == nil || target.flags&(flagDead|flagHidden) != 0 {
 		p.setSettlementOutcome(slotIdx, settlementFalse)
 		return
+	}
+	if !p.verifyOnly && p.win != nil && slotIdx >= 0 && cmd.targetRef != nil {
+		p.win.scroll.pendingSettlements[slotIdx].targetNodeID = target.id
 	}
 	scale := normalizeScale(p.tree.presentedScale)
 	targetRect := target.bounds
@@ -1453,7 +1544,16 @@ func (p *framePipeline) verifySettlementLiveness(s *pendingSettlement) bool {
 		return false
 	}
 	if s.isIntoView {
-		target := t.arena.resolve(s.targetNodeID)
+		var raw *RenderNode
+		if s.targetRef != nil {
+			if s.targetRef.ownerTree != t {
+				return false
+			}
+			raw = t.arena.resolve(s.targetRef.boundNode)
+		} else {
+			raw = t.arena.resolve(s.targetNodeID)
+		}
+		target := eventGeometryNode(raw)
 		if target == nil || target.flags&(flagDead|flagHidden) != 0 {
 			return false
 		}
@@ -1462,11 +1562,14 @@ func (p *framePipeline) verifySettlementLiveness(s *pendingSettlement) bool {
 	if s.ctrl == nil || s.ctrl.ownerTree != t || s.ctrl.boundNode != s.containerID {
 		return false
 	}
-	if t.arena.resolve(s.containerID) == nil {
+	container := t.arena.resolve(s.containerID)
+	if container == nil {
 		return false
 	}
-	if s.targetNodeID.Valid() && t.arena.resolve(s.targetNodeID) == nil {
-		return false
+	if s.targetNodeID.Valid() {
+		if _, ok := isSameLayerScrollTarget(container, t.arena.resolve(s.targetNodeID)); !ok {
+			return false
+		}
 	}
 	return true
 }

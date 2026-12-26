@@ -243,7 +243,7 @@ func (p *framePipeline) syncLayoutTreeWithMatchMin(n *RenderNode, matchMinWidth 
 	rs, _ := n.effectiveResolvedStyle()
 	ls := toLayoutStyle(rs, n.effectiveLayoutDir(), n.flags&flagHidden != 0)
 	if n.kind == kindScrollView {
-		return p.syncScrollViewLayoutTree(n, ls, matchMinWidth)
+		return p.syncScrollViewLayoutTree(n, rs, ls, matchMinWidth)
 	}
 	if matchMinWidth >= 0 && n.flags&flagHidden == 0 {
 		ls.MinSize.Width = layout.Length(matchMinWidth)
@@ -269,10 +269,26 @@ func (p *framePipeline) syncLayoutTreeWithMatchMin(n *RenderNode, matchMinWidth 
 	return n.layoutID
 }
 
-func (p *framePipeline) syncScrollViewLayoutTree(n *RenderNode, ls layout.Style, matchMinWidth float32) layout.NodeID {
+func (p *framePipeline) syncScrollViewLayoutTree(n *RenderNode, rs *resolvedStyle, ls layout.Style, matchMinWidth float32) layout.NodeID {
 	sc := n.ensureScrollCold()
 	hidden := n.flags&flagHidden != 0
+	var innerAlignItems layout.AlignItems
+	innerAlignItems = layout.AlignItemsStretch
+	innerGap := layout.Size[layout.Dimension]{Width: layout.Length(0), Height: layout.Length(0)}
+	var innerJustify layout.JustifyContent
+	var innerAlignContent layout.AlignContent
 	if !hidden {
+		// Move content-layout properties onto the inner box so the outer viewport
+		// box only governs size, positioning, margin, border, padding, clip, and scroll.
+		innerGap = ls.Gap
+		innerJustify = ls.JustifyContent
+		innerAlignContent = ls.AlignContent
+		if rs != nil && rs.set[0]&sAlignItems != 0 {
+			innerAlignItems = ls.AlignItems
+		}
+		ls.Gap = layout.Size[layout.Dimension]{Width: layout.Length(0), Height: layout.Length(0)}
+		ls.JustifyContent = 0
+		ls.AlignContent = 0
 		ls.Display = layout.DisplayFlex
 		ls.FlexWrap = layout.FlexNoWrap
 		ls.AlignItems = layout.AlignItemsStretch
@@ -306,7 +322,10 @@ func (p *framePipeline) syncScrollViewLayoutTree(n *RenderNode, ls layout.Style,
 			inner.FlexDirection = layout.FlexDirectionColumn
 		}
 	}
-	inner.AlignItems = layout.AlignItemsStretch
+	inner.Gap = innerGap
+	inner.JustifyContent = innerJustify
+	inner.AlignContent = innerAlignContent
+	inner.AlignItems = innerAlignItems
 	inner.FlexGrow = 1
 	inner.FlexShrink = 0
 	inner.Overflow = layout.Point[layout.Overflow]{X: layout.OverflowVisible, Y: layout.OverflowVisible}
@@ -399,7 +418,7 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 			sc.invalidateContentCache()
 		}
 	}
-	if n.flags&flagScrollable != 0 {
+	if n.flags&flagScrollable != 0 && n.flags&flagHidden == 0 {
 		p.syncPlacedScrollMetrics(n, l, scale)
 	}
 	if n.kind == kindText {
@@ -424,6 +443,7 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 func (p *framePipeline) syncPlacedScrollMetrics(n *RenderNode, l layout.Layout, scale float32) {
 	sc := n.ensureScrollCold()
 	prevInfo := nodeScrollInfo(n)
+	prevOffset := sc.offset
 	rs, _ := n.effectiveResolvedStyle()
 	borderW := resolvedBorderWidths(rs, n.effectiveLayoutDir())
 	padBox := paddingBoxRect(n.bounds, borderW)
@@ -432,8 +452,14 @@ func (p *framePipeline) syncPlacedScrollMetrics(n *RenderNode, l layout.Layout, 
 
 	var nextMin, nextMax Point
 	if sc.canScrollX {
-		nextMin.X = min(0, l.OverflowInlineStart)
-		nextMax.X = l.ScrollWidth()
+		if n.effectiveLayoutDir() == LayoutDirectionRightToLeft {
+			// Match CSSOM View scrollLeft <= 0 for RTL containers.
+			nextMin.X = -l.ScrollWidth()
+			nextMax.X = max(0, -l.OverflowInlineStart)
+		} else {
+			nextMin.X = min(0, l.OverflowInlineStart)
+			nextMax.X = l.ScrollWidth()
+		}
 	}
 	if sc.canScrollY {
 		nextMin.Y = min(0, l.OverflowBlockStart)
@@ -457,6 +483,9 @@ func (p *framePipeline) syncPlacedScrollMetrics(n *RenderNode, l layout.Layout, 
 	}
 	if !sc.canScrollY {
 		sc.offset.Y = 0
+	}
+	if sc.offset != prevOffset {
+		p.tree.markScrollOffsetDirty(n)
 	}
 	nextInfo := nodeScrollInfo(n)
 	if !sc.hasPrevOffset || sc.prevOffset != sc.offset || sc.prevScale != scale || prevInfo != nextInfo {

@@ -142,7 +142,7 @@ func (w *Window) dispatchWheelEvent(ev WheelEvent) {
 			return
 		}
 		n := t.arena.resolve(id)
-		if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.flags&flagScrollable == 0 {
+		if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || n.flags&flagScrollable == 0 || nodeBlockedByOverlay(n) {
 			continue
 		}
 		sc := n.scrollCold()
@@ -167,7 +167,16 @@ func (w *Window) dispatchWheelEvent(ev WheelEvent) {
 			w.wakeIfNeedsNextFrame()
 		}
 		if sc.chain == ScrollChainContain {
-			return
+			if sc.canScrollX {
+				rem.X = 0
+			}
+			if sc.canScrollY {
+				rem.Y = 0
+			}
+			if rem.X == 0 && rem.Y == 0 {
+				return
+			}
+			continue
 		}
 		if rem.X == 0 && rem.Y == 0 {
 			return
@@ -258,7 +267,7 @@ func (w *Window) dispatchKeyL5Scroll(t *treeStore, focusedID NodeID, ev KeyEvent
 			w.wakeIfNeedsNextFrame()
 			return true
 		}
-		if sc.chain == ScrollChainContain {
+		if ok && sc.chain == ScrollChainContain {
 			return true
 		}
 	}

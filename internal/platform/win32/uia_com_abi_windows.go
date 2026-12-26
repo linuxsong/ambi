@@ -65,6 +65,7 @@ const (
 	uiaENoInterface                        uint32 = 0x80004002
 	uiaEPointer                            uint32 = 0x80004003
 	uiaEFail                               uint32 = 0x80004005
+	uiaEUnexpected                         uint32 = 0x8000FFFF
 	uiaEOutOfMemory                        uint32 = 0x8007000e
 	uiaEInvalidOperation                   uint32 = 0x80131509
 	uiaVariantTypeEmpty                    uint16 = 0
@@ -167,7 +168,7 @@ var (
 var (
 	uiaABIOleAut32 = windows.NewLazySystemDLL("oleaut32.dll")
 
-	procUiaSysAllocString        = uiaABIOleAut32.NewProc("SysAllocString")
+	procUiaSysAllocStringLen     = uiaABIOleAut32.NewProc("SysAllocStringLen")
 	procUiaSysFreeString         = uiaABIOleAut32.NewProc("SysFreeString")
 	procUiaSysStringLen          = uiaABIOleAut32.NewProc("SysStringLen")
 	procUiaSafeArrayCreateVector = uiaABIOleAut32.NewProc("SafeArrayCreateVector")
@@ -201,7 +202,7 @@ type uiaVariant struct {
 	wReserved1 uint16
 	wReserved2 uint16
 	wReserved3 uint16
-	data       [16]byte
+	data       [2]uint64
 }
 
 // uiaPoint matches UIAutomationCore's UiaPoint (16 bytes).
@@ -218,7 +219,7 @@ type uiaRect struct {
 	height float64
 }
 
-// Bidirectional compile-time layout assertions (exact equality).
+// Bidirectional compile-time layout and alignment assertions (exact equality).
 var (
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaNodeCOM{}.vtables)-0]
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaNodeCOM{}.refs)-144]
@@ -226,6 +227,7 @@ var (
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaNodeCOM{}.gen)-152]
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaNodeCOM{}.reserved)-156]
 	_ = [1]struct{}{}[unsafe.Sizeof(uiaNodeCOM{})-160]
+	_ = [1]struct{}{}[unsafe.Alignof(uiaNodeCOM{})-8]
 
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaTextRangeCOM{}.vtable)-0]
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaTextRangeCOM{}.refs)-8]
@@ -233,6 +235,7 @@ var (
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaTextRangeCOM{}.slot)-16]
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaTextRangeCOM{}.gen)-20]
 	_ = [1]struct{}{}[unsafe.Sizeof(uiaTextRangeCOM{})-24]
+	_ = [1]struct{}{}[unsafe.Alignof(uiaTextRangeCOM{})-8]
 
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaVariant{}.vt)-0]
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaVariant{}.wReserved1)-2]
@@ -240,16 +243,19 @@ var (
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaVariant{}.wReserved3)-6]
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaVariant{}.data)-8]
 	_ = [1]struct{}{}[unsafe.Sizeof(uiaVariant{})-24]
+	_ = [1]struct{}{}[unsafe.Alignof(uiaVariant{})-8]
 
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaPoint{}.x)-0]
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaPoint{}.y)-8]
 	_ = [1]struct{}{}[unsafe.Sizeof(uiaPoint{})-16]
+	_ = [1]struct{}{}[unsafe.Alignof(uiaPoint{})-8]
 
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaRect{}.left)-0]
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaRect{}.top)-8]
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaRect{}.width)-16]
 	_ = [1]struct{}{}[unsafe.Offsetof(uiaRect{}.height)-24]
 	_ = [1]struct{}{}[unsafe.Sizeof(uiaRect{})-32]
+	_ = [1]struct{}{}[unsafe.Alignof(uiaRect{})-8]
 )
 
 // uiaNodeHandler defines the COM method dispatch surface used by the fixed
@@ -322,31 +328,62 @@ func uiaClearVariant(out uintptr) {
 	}
 }
 
-func uiaGuardedHRESULT(clearOut func(), fn func() uintptr) uintptr {
+func uiaGuardedHRESULT(clearOut func(), fn func() uintptr) (ret uintptr) {
 	if clearOut != nil {
 		clearOut()
 	}
+	if platform.ActiveFFITripped() {
+		return uintptr(uiaEUnexpected)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if clearOut != nil {
+				clearOut()
+			}
+			platform.CatchActiveFFIPanic(r)
+			ret = uintptr(uiaEUnexpected)
+		}
+	}()
 	uiaEnter()
-	hr := guardedHRESULT(fn)
+	hr := fn()
 	if failed(uint32(hr)) && clearOut != nil {
 		clearOut()
 	}
 	return hr
 }
 
-func uiaGuardedQI(out uintptr, fn func() uintptr) uintptr {
+func uiaGuardedQI(out uintptr, fn func() uintptr) (ret uintptr) {
 	uiaClearPtr(out)
+	if platform.ActiveFFITripped() {
+		return uintptr(uiaEUnexpected)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			uiaClearPtr(out)
+			platform.CatchActiveFFIPanic(r)
+			ret = uintptr(uiaEUnexpected)
+		}
+	}()
 	uiaEnter()
-	hr := guardedQueryInterface(out, fn)
+	hr := fn()
 	if failed(uint32(hr)) {
 		uiaClearPtr(out)
 	}
 	return hr
 }
 
-func uiaGuardedCount(fn func() uintptr) uintptr {
+func uiaGuardedCount(fn func() uintptr) (ret uintptr) {
+	if platform.ActiveFFITripped() {
+		return 0
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			platform.CatchActiveFFIPanic(r)
+			ret = 0
+		}
+	}()
 	uiaEnter()
-	return guardedUintptr(0, fn)
+	return fn()
 }
 
 func uiaAllocZeroed(size uintptr) uintptr {
@@ -1023,12 +1060,17 @@ func readBSTR(ptr uintptr) string {
 }
 
 func uiaAllocBSTR(s string) uintptr {
-	if procUiaSysAllocString.Find() != nil {
+	if procUiaSysAllocStringLen.Find() != nil {
 		return 0
 	}
+	if s == "" {
+		return call(procUiaSysAllocStringLen, 0, 0)
+	}
 	units := utf16.Encode([]rune(s))
-	units = append(units, 0)
-	return call(procUiaSysAllocString, uintptr(unsafe.Pointer(&units[0])))
+	if len(units) == 0 {
+		return call(procUiaSysAllocStringLen, 0, 0)
+	}
+	return call(procUiaSysAllocStringLen, uintptr(unsafe.Pointer(&units[0])), uintptr(len(units)))
 }
 
 func uiaAllocEmptyUnknownSafeArray() (uintptr, uint32) {
@@ -1070,8 +1112,15 @@ func allocOffHeapVtable(methods []uintptr) uintptr {
 
 func newUIANodeCOM(enabledMask uint32, handler uiaNodeHandler) (uintptr, error) {
 	bundle := nativeUIAVtables()
-	if bundle.nodes[uiaSlotSimple] == 0 {
-		return 0, hresultError("allocate UIA node vtables", uiaEOutOfMemory)
+	enabledMask |= 1 << uiaSlotSimple
+	for i := range uiaNodeSlotCount {
+		// Slots 10 and 11 remain zero placeholders in v1.
+		if i == uiaSlotScrollPlaceholder || i == uiaSlotScrollItemPlaceholder {
+			continue
+		}
+		if (enabledMask&(1<<i)) != 0 && bundle.nodes[i] == 0 {
+			return 0, hresultError("allocate UIA node vtables", uiaEOutOfMemory)
+		}
 	}
 	base := uiaAllocZeroed(unsafe.Sizeof(uiaNodeCOM{}))
 	if base == 0 {
@@ -1080,7 +1129,6 @@ func newUIANodeCOM(enabledMask uint32, handler uiaNodeHandler) (uintptr, error) 
 	slot, gen := uiaNodePool.allocWithGen(handler)
 	own := (*uiaNodeCOM)(addrPointer(base))
 	for i := range uiaNodeSlotCount {
-		// Slots 10 and 11 remain zero placeholders in v1.
 		if i == uiaSlotScrollPlaceholder || i == uiaSlotScrollItemPlaceholder {
 			continue
 		}

@@ -3,7 +3,6 @@
 package win32
 
 import (
-	"encoding/binary"
 	"math"
 	"runtime"
 	"sync"
@@ -44,8 +43,13 @@ var (
 		Data1: 0x32eba289, Data2: 0x3583, Data3: 0x42c9,
 		Data4: [8]byte{0x9c, 0x59, 0x3b, 0x6d, 0x9a, 0x1e, 0x9b, 0x6a},
 	}
-	procUiaTestSysAllocStringLen = uiaABIOleAut32.NewProc("SysAllocStringLen")
 )
+
+type uiaSpikeAttrCall struct {
+	attrID   int32
+	val      uiaVariant
+	backward bool
+}
 
 type uiaSpikeNode struct {
 	mu sync.Mutex
@@ -93,13 +97,13 @@ func (n *uiaSpikeNode) propertyValue(propID int32, out *uiaVariant) uint32 {
 	defer n.mu.Unlock()
 	if propID == 30003 { // UIA_ControlTypePropertyId
 		out.vt = uiaVariantTypeI4
-		binary.LittleEndian.PutUint32(out.data[:4], 50032) // Window
+		out.data[0] = 50032 // Window
 		return 0
 	}
 	if propID == 30005 { // UIA_NamePropertyId
 		b := uiaAllocBSTR("stage0-window")
 		out.vt = uiaVariantTypeBSTR
-		binary.LittleEndian.PutUint64(out.data[:8], uint64(b))
+		out.data[0] = uint64(b)
 		return 0
 	}
 	*out = uiaVariant{}
@@ -239,7 +243,7 @@ type uiaSpikeRange struct {
 	lastMaxLen     int32
 	lastMoveUnit   int32
 	lastMoveCount  int32
-	findCalls      int
+	attrCalls      []uiaSpikeAttrCall
 	childrenCalls  int
 }
 
@@ -248,7 +252,7 @@ func (r *uiaSpikeRange) findAttribute(attrID int32, val uiaVariant, backward boo
 	r.lastAttrID = attrID
 	r.lastAttrVar = val
 	r.lastBackward = backward
-	r.findCalls++
+	r.attrCalls = append(r.attrCalls, uiaSpikeAttrCall{attrID: attrID, val: val, backward: backward})
 	r.mu.Unlock()
 	rBase, err := newUIATextRangeCOM(r)
 	if err != nil {
@@ -325,8 +329,9 @@ func uiaAssertPoolsEmpty(t *testing.T) {
 func TestUIAStage0LayoutsAndCallbackBudget(t *testing.T) {
 	t.Logf("runtime.GOARCH=%s uiaCallbackSlotCount=%d", runtime.GOARCH, uiaCallbackSlotCount())
 	if unsafe.Sizeof(uiaNodeCOM{}) != 160 || unsafe.Sizeof(uiaTextRangeCOM{}) != 24 ||
-		unsafe.Sizeof(uiaVariant{}) != 24 || unsafe.Sizeof(uiaPoint{}) != 16 || unsafe.Sizeof(uiaRect{}) != 32 {
-		t.Fatalf("unexpected ABI struct sizes")
+		unsafe.Sizeof(uiaVariant{}) != 24 || unsafe.Alignof(uiaVariant{}) != 8 ||
+		unsafe.Sizeof(uiaPoint{}) != 16 || unsafe.Sizeof(uiaRect{}) != 32 {
+		t.Fatalf("unexpected ABI struct layout")
 	}
 	wantSlots := 135
 	if runtime.GOARCH == "arm64" {
@@ -440,29 +445,43 @@ func TestUIAStage0MultiInterfaceIdentityAndSlots(t *testing.T) {
 	}
 	uiaNodeReleaseBase(base)
 
-	// Subset mask must reject disabled interfaces via QI and return S_OK+NULL via GetPatternProvider.
-	simpleOnly, err := newUIANodeCOM(1<<uiaSlotSimple, &uiaSpikeNode{})
+	// Subset mask omitting slot 0 must still force slot 0 on, enable requested slots, and disable others.
+	invokeOnly, err := newUIANodeCOM(1<<uiaSlotInvoke, &uiaSpikeNode{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	simpleObj := comObject(simpleOnly)
-	var disOut comObject = 0xDEADBEEF
-	if hr := simpleObj.call(unknownQueryInterface, uintptr(unsafe.Pointer(&iidUIAInvokeProvider)), uintptr(unsafe.Pointer(&disOut))); hr != uiaENoInterface || disOut != 0 {
-		uiaNodeReleaseBase(simpleOnly)
-		t.Fatalf("disabled QI(Invoke): hr=%#x out=%#x, want E_NOINTERFACE/0", hr, disOut)
+	defer func() {
+		if invokeOnly != 0 {
+			uiaNodeReleaseBase(invokeOnly)
+		}
+	}()
+	simpleObj := comObject(invokeOnly)
+	var simpleOut comObject
+	if hr := simpleObj.call(unknownQueryInterface, uintptr(unsafe.Pointer(&iidUIARawElementProviderSimple)), uintptr(unsafe.Pointer(&simpleOut))); hr != 0 || simpleOut != simpleObj {
+		t.Fatalf("forced slot 0 QI(Simple): hr=%#x out=%#x want S_OK/%#x", hr, simpleOut, simpleObj)
+	}
+	simpleOut.call(unknownRelease)
+	var invOut comObject
+	if hr := simpleObj.call(unknownQueryInterface, uintptr(unsafe.Pointer(&iidUIAInvokeProvider)), uintptr(unsafe.Pointer(&invOut))); hr != 0 || invOut != comObject(invokeOnly+uintptr(uiaSlotInvoke)*unsafe.Sizeof(uintptr(0))) {
+		t.Fatalf("enabled QI(Invoke): hr=%#x out=%#x", hr, invOut)
+	}
+	invOut.call(unknownRelease)
+	disOut := comObject(0xDEADBEEF)
+	if hr := simpleObj.call(unknownQueryInterface, uintptr(unsafe.Pointer(&iidUIAToggleProvider)), uintptr(unsafe.Pointer(&disOut))); hr != uiaENoInterface || disOut != 0 {
+		t.Fatalf("disabled QI(Toggle): hr=%#x out=%#x, want E_NOINTERFACE/0", hr, disOut)
 	}
 	disOut = 0xCAFEBABE
-	if hr := simpleObj.call(4, uintptr(uint32(uiaInvokePatternID)), uintptr(unsafe.Pointer(&disOut))); hr != 0 || disOut != 0 {
-		uiaNodeReleaseBase(simpleOnly)
-		t.Fatalf("disabled GetPatternProvider(Invoke): hr=%#x out=%#x, want S_OK/0", hr, disOut)
+	if hr := simpleObj.call(4, uintptr(uint32(uiaTogglePatternID)), uintptr(unsafe.Pointer(&disOut))); hr != 0 || disOut != 0 {
+		t.Fatalf("disabled GetPatternProvider(Toggle): hr=%#x out=%#x, want S_OK/0", hr, disOut)
 	}
-	uiaNodeReleaseBase(simpleOnly)
+	uiaNodeReleaseBase(invokeOnly)
+	invokeOnly = 0
 	uiaAssertPoolsEmpty(t)
 }
 
 func TestUIAStage0PanicClearsOutParams(t *testing.T) {
-	// Not parallel: mutates package-level ActiveFFIGuard.
-	runGuarded := func(name string, fn func(node *uiaSpikeNode, root, frag, rng comObject, g *platform.FFIGuard)) {
+	// Not parallel: mutates package-level ActiveFFIGuard and uiaNoteExternalEvent.
+	runGuarded := func(name string, fn func(t *testing.T, node *uiaSpikeNode, root, frag, rng comObject, g *platform.FFIGuard)) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
 			node := &uiaSpikeNode{}
@@ -470,19 +489,22 @@ func TestUIAStage0PanicClearsOutParams(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() { uiaNodeReleaseBase(base) })
 			g := platform.NewFFIGuard(nil)
+			t.Cleanup(func() {
+				platform.EndActiveFFIGuard(g)
+				g.DisarmWatchdog()
+			})
 			platform.BeginActiveFFIGuard(g)
 			root := comObject(base)
 			frag := comObject(base + uintptr(uiaSlotFragment)*unsafe.Sizeof(uintptr(0)))
 			rng := comObject(base + uintptr(uiaSlotRangeValue)*unsafe.Sizeof(uintptr(0)))
-			fn(node, root, frag, rng, g)
-			platform.EndActiveFFIGuard(g)
-			g.DisarmWatchdog()
-			uiaNodeReleaseBase(base)
+			fn(t, node, root, frag, rng, g)
 		})
 	}
 
-	runGuarded("ptr", func(node *uiaSpikeNode, root, _, _ comObject, g *platform.FFIGuard) {
+	runGuarded("ptr", func(t *testing.T, node *uiaSpikeNode, root, _, _ comObject, g *platform.FFIGuard) {
+		t.Helper()
 		node.panicHook = func(s string) {
 			if s == "ptr" {
 				panic("boom-ptr")
@@ -490,28 +512,25 @@ func TestUIAStage0PanicClearsOutParams(t *testing.T) {
 		}
 		out := uintptr(0xDEADBEEF)
 		hr := root.call(6, uintptr(unsafe.Pointer(&out)))
-		if !failed(hr) || out != 0 || !g.Tripped() {
-			t.Fatalf("ptr panic: hr=%#x out=%#x tripped=%v", hr, out, g.Tripped())
-		}
-		out = 0x11223344
-		hr = root.call(6, uintptr(unsafe.Pointer(&out)))
-		if !failed(hr) || out != 0 {
-			t.Fatalf("ptr tripped: hr=%#x out=%#x", hr, out)
+		if hr != uiaEUnexpected || out != 0 || !g.Tripped() {
+			t.Fatalf("ptr panic: hr=%#x out=%#x tripped=%v, want E_UNEXPECTED/0/true", hr, out, g.Tripped())
 		}
 	})
-	runGuarded("variant", func(node *uiaSpikeNode, root, _, _ comObject, g *platform.FFIGuard) {
+	runGuarded("variant", func(t *testing.T, node *uiaSpikeNode, root, _, _ comObject, g *platform.FFIGuard) {
+		t.Helper()
 		node.panicHook = func(s string) {
 			if s == "variant" {
 				panic("boom-var")
 			}
 		}
-		v := uiaVariant{vt: 0x1234, data: [16]byte{1, 2, 3, 4}}
+		v := uiaVariant{vt: 0x1234, data: [2]uint64{0x04030201, 0x08070605}}
 		hr := root.call(5, 30003, uintptr(unsafe.Pointer(&v)))
-		if !failed(hr) || v != (uiaVariant{}) || !g.Tripped() {
-			t.Fatalf("variant panic: hr=%#x v=%+v tripped=%v", hr, v, g.Tripped())
+		if hr != uiaEUnexpected || v != (uiaVariant{}) || !g.Tripped() {
+			t.Fatalf("variant panic: hr=%#x v=%+v tripped=%v, want E_UNEXPECTED/zero/true", hr, v, g.Tripped())
 		}
 	})
-	runGuarded("int32", func(node *uiaSpikeNode, root, _, _ comObject, g *platform.FFIGuard) {
+	runGuarded("int32", func(t *testing.T, node *uiaSpikeNode, root, _, _ comObject, g *platform.FFIGuard) {
+		t.Helper()
 		node.panicHook = func(s string) {
 			if s == "options" {
 				panic("boom-i32")
@@ -519,11 +538,12 @@ func TestUIAStage0PanicClearsOutParams(t *testing.T) {
 		}
 		out := int32(-999)
 		hr := root.call(3, uintptr(unsafe.Pointer(&out)))
-		if !failed(hr) || out != 0 || !g.Tripped() {
-			t.Fatalf("int32 panic: hr=%#x out=%d tripped=%v", hr, out, g.Tripped())
+		if hr != uiaEUnexpected || out != 0 || !g.Tripped() {
+			t.Fatalf("int32 panic: hr=%#x out=%d tripped=%v, want E_UNEXPECTED/0/true", hr, out, g.Tripped())
 		}
 	})
-	runGuarded("float64", func(node *uiaSpikeNode, _, _, rng comObject, g *platform.FFIGuard) {
+	runGuarded("float64", func(t *testing.T, node *uiaSpikeNode, _, _, rng comObject, g *platform.FFIGuard) {
+		t.Helper()
 		node.panicHook = func(s string) {
 			if s == "f64" {
 				panic("boom-f64")
@@ -531,11 +551,12 @@ func TestUIAStage0PanicClearsOutParams(t *testing.T) {
 		}
 		out := 123.456
 		hr := rng.call(4, uintptr(unsafe.Pointer(&out)))
-		if !failed(hr) || out != 0 || !g.Tripped() {
-			t.Fatalf("float64 panic: hr=%#x out=%v tripped=%v", hr, out, g.Tripped())
+		if hr != uiaEUnexpected || out != 0 || !g.Tripped() {
+			t.Fatalf("float64 panic: hr=%#x out=%v tripped=%v, want E_UNEXPECTED/0/true", hr, out, g.Tripped())
 		}
 	})
-	runGuarded("rect", func(node *uiaSpikeNode, _, frag, _ comObject, g *platform.FFIGuard) {
+	runGuarded("rect", func(t *testing.T, node *uiaSpikeNode, _, frag, _ comObject, g *platform.FFIGuard) {
+		t.Helper()
 		node.panicHook = func(s string) {
 			if s == "rect" {
 				panic("boom-rect")
@@ -543,8 +564,39 @@ func TestUIAStage0PanicClearsOutParams(t *testing.T) {
 		}
 		out := uiaRect{left: 1, top: 2, width: 3, height: 4}
 		hr := frag.call(5, uintptr(unsafe.Pointer(&out)))
-		if !failed(hr) || out != (uiaRect{}) || !g.Tripped() {
-			t.Fatalf("rect panic: hr=%#x out=%+v tripped=%v", hr, out, g.Tripped())
+		if hr != uiaEUnexpected || out != (uiaRect{}) || !g.Tripped() {
+			t.Fatalf("rect panic: hr=%#x out=%+v tripped=%v, want E_UNEXPECTED/zero/true", hr, out, g.Tripped())
+		}
+	})
+	runGuarded("enter_panic_and_tripped_skip_enter", func(t *testing.T, _ *uiaSpikeNode, root, _, _ comObject, g *platform.FFIGuard) {
+		t.Helper()
+		var enterCalls atomic.Int32
+		prevNote := uiaNoteExternalEvent
+		uiaNoteExternalEvent = func(platform.ExternalEventKind) {
+			enterCalls.Add(1)
+			panic("boom-enter")
+		}
+		t.Cleanup(func() { uiaNoteExternalEvent = prevNote })
+
+		out := uintptr(0xDEADBEEF)
+		hr := root.call(6, uintptr(unsafe.Pointer(&out)))
+		if hr != uiaEUnexpected || out != 0 || !g.Tripped() || enterCalls.Load() != 1 {
+			t.Fatalf("enter panic: hr=%#x out=%#x tripped=%v enters=%d", hr, out, g.Tripped(), enterCalls.Load())
+		}
+
+		// Once tripped, HRESULT/QI/AddRef must short-circuit without calling uiaNoteExternalEvent.
+		out = 0x11223344
+		hr = root.call(6, uintptr(unsafe.Pointer(&out)))
+		if hr != uiaEUnexpected || out != 0 || enterCalls.Load() != 1 {
+			t.Fatalf("tripped HRESULT: hr=%#x out=%#x enters=%d", hr, out, enterCalls.Load())
+		}
+		qiOut := uintptr(0x55667788)
+		hr = root.call(unknownQueryInterface, uintptr(unsafe.Pointer(&iidIUnknown)), uintptr(unsafe.Pointer(&qiOut)))
+		if hr != uiaEUnexpected || qiOut != 0 || enterCalls.Load() != 1 {
+			t.Fatalf("tripped QI: hr=%#x out=%#x enters=%d", hr, qiOut, enterCalls.Load())
+		}
+		if ref := root.call(unknownAddRef); ref != 0 || enterCalls.Load() != 1 {
+			t.Fatalf("tripped AddRef: ref=%d enters=%d, want 0/1", ref, enterCalls.Load())
 		}
 	})
 	uiaAssertPoolsEmpty(t)
@@ -594,11 +646,10 @@ func TestUIAStage0ABIEdgeCalls(t *testing.T) {
 		t.Fatalf("LPCWSTR nil hr=%#x val=%q", hr, node.lastValueStr)
 	}
 
-	// Real BSTR with embedded NUL passed to FindText.
-	pattern := []uint16{'a', 0, 'b'}
-	bstr := call(procUiaTestSysAllocStringLen, uintptr(unsafe.Pointer(&pattern[0])), uintptr(len(pattern)))
+	// Real BSTR with embedded NUL round-tripped via uiaAllocBSTR (SysAllocStringLen) and FindText.
+	bstr := uiaAllocBSTR("a\x00b")
 	if bstr == 0 {
-		t.Fatal("SysAllocStringLen failed")
+		t.Fatal("uiaAllocBSTR failed")
 	}
 	var found uintptr
 	hr := comObject(rBase).call(uiaProviderTRFindText, bstr, 1, 0, uintptr(unsafe.Pointer(&found)))
@@ -610,6 +661,17 @@ func TestUIAStage0ABIEdgeCalls(t *testing.T) {
 	if rng.lastFindText != "a\x00b" || !rng.lastBackward || rng.lastIgnoreCase {
 		t.Fatalf("FindText decoded (%q, bw=%v, ic=%v)", rng.lastFindText, rng.lastBackward, rng.lastIgnoreCase)
 	}
+
+	// Empty BSTR allocation via SysAllocStringLen(0, 0).
+	emptyBSTR := uiaAllocBSTR("")
+	if emptyBSTR == 0 {
+		t.Fatal("uiaAllocBSTR empty failed")
+	}
+	if got := readBSTR(emptyBSTR); got != "" {
+		call(procUiaSysFreeString, emptyBSTR)
+		t.Fatalf("readBSTR(empty) = %q, want empty", got)
+	}
+	call(procUiaSysFreeString, emptyBSTR)
 
 	// Negative 32-bit arguments (-1) must narrow cleanly without sign corruption.
 	negOne := uintptr(uint32(0xFFFFFFFF))
@@ -624,6 +686,10 @@ func TestUIAStage0ABIEdgeCalls(t *testing.T) {
 	if textBSTR != 0 {
 		call(procUiaSysFreeString, textBSTR)
 	}
+	// Reset recorded attrCalls before Track 2 MTA assertions.
+	rng.mu.Lock()
+	rng.attrCalls = nil
+	rng.mu.Unlock()
 	uiaRangeReleaseBase(rBase)
 	rBase = 0
 
@@ -636,6 +702,11 @@ func TestUIAStage0ABIEdgeCalls(t *testing.T) {
 type uiaSpikeWindowHost struct {
 	hwnd     uintptr
 	rootBase uintptr
+}
+
+type uiaSpikeSTAReq struct {
+	fn   func()
+	done chan struct{}
 }
 
 var (
@@ -676,10 +747,11 @@ func uiaRegisterSpikeWindowClass() (*uint16, error) {
 	return uiaSpikeWinClassName, uiaSpikeWinClassErr
 }
 
-func startUIAStage0STAWindow(t *testing.T, rootBase uintptr, node *uiaSpikeNode) (hwnd uintptr, stop func()) {
+func startUIAStage0STAWindow(t *testing.T, rootBase uintptr, node *uiaSpikeNode) (hwnd uintptr, runOnSTA func(func()), stop func()) {
 	t.Helper()
 	ready := make(chan uintptr, 1)
 	errs := make(chan error, 1)
+	reqCh := make(chan uiaSpikeSTAReq, 8)
 	stopCh := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -723,6 +795,9 @@ func startUIAStage0STAWindow(t *testing.T, rootBase uintptr, node *uiaSpikeNode)
 				call(procDispatchMessageW, uintptr(unsafe.Pointer(&m)))
 			}
 			select {
+			case req := <-reqCh:
+				req.fn()
+				close(req.done)
 			case <-stopCh:
 				uiaSpikeActiveHost.Store(nil)
 				_ = call(procUiaReturnRawElementProvider, h, 0, 0, 0)
@@ -751,15 +826,30 @@ func startUIAStage0STAWindow(t *testing.T, rootBase uintptr, node *uiaSpikeNode)
 	case <-time.After(10 * time.Second):
 		t.Fatal("STA window startup timed out")
 	}
-	return hwnd, func() {
-		close(stopCh)
-		<-done
+	var stopOnce sync.Once
+	stop = func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+			<-done
+		})
 	}
+	t.Cleanup(stop)
+	runOnSTA = func(fn func()) {
+		req := uiaSpikeSTAReq{fn: fn, done: make(chan struct{})}
+		reqCh <- req
+		<-req.done
+	}
+	return hwnd, runOnSTA, stop
 }
 
 func runUIAStage0STAWithMTA(t *testing.T, rootBase uintptr, node *uiaSpikeNode, rng *uiaSpikeRange) {
 	t.Helper()
-	hwnd, stop := startUIAStage0STAWindow(t, rootBase, node)
+	hwnd, _, stop := startUIAStage0STAWindow(t, rootBase, node)
+	wantVars := []uiaVariant{
+		{vt: uiaVariantTypeBool, data: [2]uint64{0xFFFF, 0}},
+		{vt: uiaVariantTypeI4, data: [2]uint64{0x00112233, 0}},
+		{vt: uiaVariantTypeR8, data: [2]uint64{math.Float64bits(12.75), 0}},
+	}
 	errCh := make(chan error, 1)
 	done := make(chan struct{})
 	go func() {
@@ -777,18 +867,37 @@ func runUIAStage0STAWithMTA(t *testing.T, rootBase uintptr, node *uiaSpikeNode, 
 		}
 		defer elem.release()
 
-		if valPat := uiaPattern(elem, uiaPatternValue, &iidUIAValuePattern); valPat != 0 {
-			b, berr := allocBSTR("mta-hello")
-			if berr == nil {
-				_ = valPat.call(uiaValueSetValue, b)
-				call(procUiaSysFreeString, b)
-			}
+		valPat := uiaPattern(elem, uiaPatternValue, &iidUIAValuePattern)
+		if valPat == 0 {
+			errCh <- hresultError("GetPatternAs(ValuePattern)", uiaENoInterface)
+			return
+		}
+		bVal, berr := allocBSTR("mta-hello")
+		if berr != nil {
 			valPat.release()
+			errCh <- berr
+			return
 		}
-		if rangePat := uiaPattern(elem, uiaPatternRangeValue, &iidUIARangePattern); rangePat != 0 {
-			_ = uiaRangeSetFloat(rangePat, 42.625)
-			rangePat.release()
+		valHR := valPat.call(uiaValueSetValue, bVal)
+		call(procUiaSysFreeString, bVal)
+		valPat.release()
+		if failed(valHR) {
+			errCh <- hresultError("ValuePattern.SetValue", valHR)
+			return
 		}
+
+		rangePat := uiaPattern(elem, uiaPatternRangeValue, &iidUIARangePattern)
+		if rangePat == 0 {
+			errCh <- hresultError("GetPatternAs(RangeValuePattern)", uiaENoInterface)
+			return
+		}
+		rangeHR := uiaRangeSetFloat(rangePat, 42.625)
+		rangePat.release()
+		if failed(rangeHR) {
+			errCh <- hresultError("RangeValuePattern.SetValue", rangeHR)
+			return
+		}
+
 		textPat := uiaPattern(elem, uiaPatternText, &iidUIATextPatternClient)
 		if textPat == 0 {
 			errCh <- hresultError("GetPatternAs(TextPattern)", uiaENoInterface)
@@ -799,9 +908,11 @@ func runUIAStage0STAWithMTA(t *testing.T, rootBase uintptr, node *uiaSpikeNode, 
 		// IUIAutomationTextPattern::RangeFromPoint takes POINT (x, y) by value (8 B).
 		ptVal := uintptr(uint32(15)) | (uintptr(uint32(25)) << 32)
 		var ptRange comObject
-		if hr := textPat.call(uiaVtblTextRangePt, ptVal, uintptr(unsafe.Pointer(&ptRange))); !failed(hr) && ptRange != 0 {
-			ptRange.release()
+		if hr := textPat.call(uiaVtblTextRangePt, ptVal, uintptr(unsafe.Pointer(&ptRange))); failed(hr) || ptRange == 0 {
+			errCh <- hresultError("RangeFromPoint", hr)
+			return
 		}
+		ptRange.release()
 
 		var docRange comObject
 		if hr := textPat.call(uiaVtblTextDocRange, uintptr(unsafe.Pointer(&docRange))); failed(hr) || docRange == 0 {
@@ -811,13 +922,7 @@ func runUIAStage0STAWithMTA(t *testing.T, rootBase uintptr, node *uiaSpikeNode, 
 		defer docRange.release()
 
 		// Verify 24-byte VARIANT (VT_BOOL, VT_I4, VT_R8) + 5th stack slot out across MTA->STA.
-		varCases := []uiaVariant{
-			{vt: uiaVariantTypeBool, data: [16]byte{0xFF, 0xFF}},
-			{vt: uiaVariantTypeI4, data: [16]byte{0x33, 0x22, 0x11, 0x00}},
-			{vt: uiaVariantTypeR8},
-		}
-		binary.LittleEndian.PutUint64(varCases[2].data[:8], math.Float64bits(12.75))
-		for _, vc := range varCases {
+		for _, vc := range wantVars {
 			var match comObject
 			if hr := docRange.call(uiaVtblTRFindAttr, uintptr(uint32(uiaAttrForeground)), uintptr(unsafe.Pointer(&vc)), 1, uintptr(unsafe.Pointer(&match))); failed(hr) || match == 0 {
 				errCh <- hresultError("FindAttribute", hr)
@@ -826,16 +931,19 @@ func runUIAStage0STAWithMTA(t *testing.T, rootBase uintptr, node *uiaSpikeNode, 
 			match.release()
 		}
 
-		if b, berr := allocBSTR("probe"); berr == nil {
-			var match comObject
-			hr := docRange.call(uiaVtblTRFindText, b, 0, 1, uintptr(unsafe.Pointer(&match)))
-			call(procUiaSysFreeString, b)
-			if failed(hr) || match == 0 {
-				errCh <- hresultError("FindText", hr)
-				return
-			}
-			match.release()
+		bProbe, berr := allocBSTR("probe")
+		if berr != nil {
+			errCh <- berr
+			return
 		}
+		var match comObject
+		hr := docRange.call(uiaVtblTRFindText, bProbe, 0, 1, uintptr(unsafe.Pointer(&match)))
+		call(procUiaSysFreeString, bProbe)
+		if failed(hr) || match == 0 {
+			errCh <- hresultError("FindText", hr)
+			return
+		}
+		match.release()
 
 		// Index 20: GetChildren must return S_OK and an empty IUIAutomationElementArray.
 		var children comObject
@@ -852,89 +960,141 @@ func runUIAStage0STAWithMTA(t *testing.T, rootBase uintptr, node *uiaSpikeNode, 
 		children.release()
 	}()
 	<-done
+	uiaNodeReleaseBase(rootBase)
+	stop()
+
 	select {
 	case err := <-errCh:
-		uiaNodeReleaseBase(rootBase)
-		stop()
 		t.Fatalf("MTA CUIAutomation8 check failed: %v", err)
 	default:
 	}
 
-	if node.lastValueStr != "mta-hello" || node.lastRangeVal != 42.625 {
-		uiaNodeReleaseBase(rootBase)
-		stop()
-		t.Fatalf("MTA values mismatch: value=%q range=%v", node.lastValueStr, node.lastRangeVal)
+	node.mu.Lock()
+	gotVal, gotRange, gotX, gotY := node.lastValueStr, node.lastRangeVal, node.lastTRPtX, node.lastTRPtY
+	node.mu.Unlock()
+	if gotVal != "mta-hello" || gotRange != 42.625 {
+		t.Fatalf("MTA values mismatch: value=%q range=%v", gotVal, gotRange)
 	}
-	if rng.findCalls < 3 || rng.childrenCalls == 0 {
-		uiaNodeReleaseBase(rootBase)
-		stop()
-		t.Fatalf("MTA text range calls missing: findCalls=%d childrenCalls=%d", rng.findCalls, rng.childrenCalls)
+	if gotX != 15 || gotY != 25 {
+		t.Fatalf("MTA RangeFromPoint mismatch: got=(%v, %v), want (15, 25)", gotX, gotY)
 	}
-	uiaNodeReleaseBase(rootBase)
-	stop()
+
+	rng.mu.Lock()
+	attrCalls := append([]uiaSpikeAttrCall(nil), rng.attrCalls...)
+	gotFindText, gotBW, gotIC, gotChildren := rng.lastFindText, rng.lastBackward, rng.lastIgnoreCase, rng.childrenCalls
+	rng.mu.Unlock()
+	if len(attrCalls) != len(wantVars) {
+		t.Fatalf("FindAttribute calls = %d, want %d", len(attrCalls), len(wantVars))
+	}
+	for i, want := range wantVars {
+		got := attrCalls[i]
+		if got.attrID != uiaAttrForeground || !got.backward || got.val != want {
+			t.Fatalf("FindAttribute[%d] = %+v, want attr=%d backward=true val=%+v", i, got, uiaAttrForeground, want)
+		}
+	}
+	if gotFindText != "probe" || gotBW || !gotIC || gotChildren == 0 {
+		t.Fatalf("MTA text range mismatch: findText=%q bw=%v ic=%v children=%d",
+			gotFindText, gotBW, gotIC, gotChildren)
+	}
 }
 
 func TestUIAStage0DisconnectQueueNoUAF(t *testing.T) {
 	// Not parallel: owns uiaSpikeActiveHost and global COM pools.
-	disconnectFn := func(base uintptr) uint32 {
-		if err := procUiaDisconnectProvider.Find(); err != nil {
-			return uiaEFail
+	disconnectStrict := func(label string) func(uintptr) uint32 {
+		return func(base uintptr) uint32 {
+			if err := procUiaDisconnectProvider.Find(); err != nil {
+				t.Errorf("%s: UiaDisconnectProvider.Find failed: %v", label, err)
+				return uiaEFail
+			}
+			hr := uint32(call(procUiaDisconnectProvider, base))
+			if hr != hrUIASOK {
+				t.Errorf("%s: UiaDisconnectProvider hr=%#x, want S_OK (0)", label, hr)
+			}
+			return hr
 		}
-		return uint32(call(procUiaDisconnectProvider, base))
 	}
 
-	// Scenario 1: external client releases first; server enqueues under its own authoritative ref before dropping it.
+	// Scenario 1: external client releases first; server enqueues under its own
+	// authoritative ref and disconnects on the STA thread safe point.
 	node1 := &uiaSpikeNode{}
 	base1, err := newUIANodeCOM(uiaAllEnabledNodeMask, node1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	hwnd1, stop1 := startUIAStage0STAWindow(t, base1, node1)
-	mtaFetchAndRelease := func(hwnd uintptr) {
-		done := make(chan error, 1)
-		go func() {
-			client, cerr := newUIAClient()
-			if cerr != nil {
-				done <- cerr
-				return
-			}
-			defer client.close()
-			el, cerr := client.elementFromHandle(hwnd)
-			if cerr != nil {
-				done <- cerr
-				return
-			}
-			el.release()
-			done <- nil
-		}()
-		if cerr := <-done; cerr != nil {
-			t.Fatalf("MTA fetch failed: %v", cerr)
+	base1Owned := true
+	t.Cleanup(func() {
+		if base1Owned {
+			uiaNodeReleaseBase(base1)
 		}
+	})
+	hwnd1, runOnSTA1, stop1 := startUIAStage0STAWindow(t, base1, node1)
+	mtaDone := make(chan error, 1)
+	go func() {
+		client, cerr := newUIAClient()
+		if cerr != nil {
+			mtaDone <- cerr
+			return
+		}
+		defer client.close()
+		el, cerr := client.elementFromHandle(hwnd1)
+		if cerr != nil {
+			mtaDone <- cerr
+			return
+		}
+		el.release()
+		mtaDone <- nil
+	}()
+	if cerr := <-mtaDone; cerr != nil {
+		t.Fatalf("scenario 1 MTA fetch failed: %v", cerr)
 	}
-	mtaFetchAndRelease(hwnd1)
 	var q1 uiaDisconnectQueue
-	if !q1.enqueue(base1, uiaNodeAddRefBase) {
-		t.Fatal("q1.enqueue failed")
-	}
-	uiaNodeReleaseBase(base1)
-	flushed, deferred := q1.flush(func() bool { return true }, disconnectFn, uiaNodeReleaseBase)
-	if flushed != 1 || deferred || q1.len() != 0 {
-		t.Fatalf("scenario 1 flush: flushed=%d deferred=%v len=%d", flushed, deferred, q1.len())
+	var flushed int
+	var deferred bool
+	runOnSTA1(func() {
+		if !q1.enqueue(base1, uiaNodeAddRefBase) {
+			t.Errorf("q1.enqueue failed")
+			return
+		}
+		uiaNodeReleaseBase(base1)
+		base1Owned = false
+		flushed, deferred = q1.flush(func() bool { return true }, disconnectStrict("scenario1"), uiaNodeReleaseBase)
+	})
+	if flushed != 1 || deferred || q1.len() != 0 || q1.quarantinedLen() != 0 {
+		t.Fatalf("scenario 1 flush: flushed=%d deferred=%v len=%d q=%d", flushed, deferred, q1.len(), q1.quarantinedLen())
 	}
 	stop1()
 	t.Logf("after scenario 1: nodes=%d ranges=%d", uiaNodePool.activeCount(), uiaTextRangePool.activeCount())
+	uiaAssertPoolsEmpty(t)
 
 	// Scenario 2: external CUIAutomation8 client keeps a live element while the
-	// queue disconnects and drops its ref first; the client releases afterward.
+	// STA thread disconnects and drops the queue ref first; the client releases afterward.
 	node2 := &uiaSpikeNode{}
 	base2, err := newUIANodeCOM(uiaAllEnabledNodeMask, node2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	hwnd2, stop2 := startUIAStage0STAWindow(t, base2, node2)
+	base2Owned := true
+	extRefHeld := false
+	t.Cleanup(func() {
+		if extRefHeld {
+			uiaNodeReleaseBase(base2)
+		}
+		if base2Owned {
+			uiaNodeReleaseBase(base2)
+		}
+	})
+	hwnd2, runOnSTA2, stop2 := startUIAStage0STAWindow(t, base2, node2)
 	extAcquired := make(chan error, 1)
 	releaseExt := make(chan struct{})
 	extDone := make(chan struct{})
+	var extCloseOnce sync.Once
+	closeExt := func() {
+		extCloseOnce.Do(func() {
+			close(releaseExt)
+			<-extDone
+		})
+	}
+	t.Cleanup(closeExt)
 	go func() {
 		defer close(extDone)
 		client, cerr := newUIAClient()
@@ -953,66 +1113,94 @@ func TestUIAStage0DisconnectQueueNoUAF(t *testing.T) {
 		el.release()
 	}()
 	if cerr := <-extAcquired; cerr != nil {
-		close(releaseExt)
-		<-extDone
-		uiaNodeReleaseBase(base2)
-		stop2()
 		t.Fatalf("scenario 2 MTA acquire failed: %v", cerr)
 	}
-	extRef := uiaNodeAddRefBase(base2)
-	if extRef < 2 {
-		close(releaseExt)
-		<-extDone
-		uiaNodeReleaseBase(base2)
-		stop2()
+	if extRef := uiaNodeAddRefBase(base2); extRef < 2 {
 		t.Fatalf("scenario 2 extRef = %d, want >= 2", extRef)
 	}
+	extRefHeld = true
 	var q2 uiaDisconnectQueue
-	if !q2.enqueue(base2, uiaNodeAddRefBase) {
-		close(releaseExt)
-		<-extDone
+	runOnSTA2(func() {
+		if !q2.enqueue(base2, uiaNodeAddRefBase) {
+			t.Errorf("q2.enqueue failed")
+			return
+		}
 		uiaNodeReleaseBase(base2)
-		uiaNodeReleaseBase(base2)
-		stop2()
-		t.Fatal("q2.enqueue failed")
+		base2Owned = false
+		flushed, deferred = q2.flush(func() bool { return true }, disconnectStrict("scenario2"), uiaNodeReleaseBase)
+	})
+	if flushed != 1 || deferred || q2.len() != 0 || q2.quarantinedLen() != 0 {
+		t.Fatalf("scenario 2 flush: flushed=%d deferred=%v len=%d q=%d", flushed, deferred, q2.len(), q2.quarantinedLen())
 	}
-	uiaNodeReleaseBase(base2)
-	flushed, deferred = q2.flush(func() bool { return true }, disconnectFn, uiaNodeReleaseBase)
-	if flushed != 1 || deferred || q2.len() != 0 {
-		close(releaseExt)
-		<-extDone
-		uiaNodeReleaseBase(base2)
-		stop2()
-		t.Fatalf("scenario 2 flush: flushed=%d deferred=%v len=%d", flushed, deferred, q2.len())
+	if got := uiaNodePool.activeCount(); got != 1 {
+		t.Fatalf("scenario 2 activeCount before external release = %d, want 1", got)
 	}
 	// Release both external references after disconnect completed.
-	close(releaseExt)
-	<-extDone
+	closeExt()
 	uiaNodeReleaseBase(base2)
+	extRefHeld = false
 	stop2()
 	t.Logf("after scenario 2: nodes=%d ranges=%d", uiaNodePool.activeCount(), uiaTextRangePool.activeCount())
+	uiaAssertPoolsEmpty(t)
 
-	// Scenario 3: RPC_E_CANTCALLOUT_ININPUTSYNCCALL keeps head, then next safe-point flush disconnects and frees.
+	// Scenario 3: real STA-hosted provider first hits RPC_E_CANTCALLOUT_ININPUTSYNCCALL
+	// (keeps head and ref), then drains with real UiaDisconnectProvider == S_OK on the STA safe point.
 	node3 := &uiaSpikeNode{}
 	base3, err := newUIANodeCOM(uiaAllEnabledNodeMask, node3)
 	if err != nil {
 		t.Fatal(err)
 	}
+	base3Owned := true
+	t.Cleanup(func() {
+		if base3Owned {
+			uiaNodeReleaseBase(base3)
+		}
+	})
+	hwnd3, runOnSTA3, stop3 := startUIAStage0STAWindow(t, base3, node3)
+	mtaDone3 := make(chan error, 1)
+	go func() {
+		client, cerr := newUIAClient()
+		if cerr != nil {
+			mtaDone3 <- cerr
+			return
+		}
+		defer client.close()
+		el, cerr := client.elementFromHandle(hwnd3)
+		if cerr != nil {
+			mtaDone3 <- cerr
+			return
+		}
+		el.release()
+		mtaDone3 <- nil
+	}()
+	if cerr := <-mtaDone3; cerr != nil {
+		t.Fatalf("scenario 3 MTA fetch failed: %v", cerr)
+	}
 	var q3 uiaDisconnectQueue
-	if !q3.enqueue(base3, uiaNodeAddRefBase) {
-		t.Fatal("q3.enqueue failed")
+	runOnSTA3(func() {
+		if !q3.enqueue(base3, uiaNodeAddRefBase) {
+			t.Errorf("q3.enqueue failed")
+			return
+		}
+		uiaNodeReleaseBase(base3)
+		base3Owned = false
+		flushed, deferred = q3.flush(func() bool { return true }, func(uintptr) uint32 {
+			return hrUIACantCalloutInInputSyncCall
+		}, uiaNodeReleaseBase)
+	})
+	if flushed != 0 || !deferred || q3.len() != 1 || q3.quarantinedLen() != 0 || uiaNodePool.activeCount() != 1 {
+		runOnSTA3(func() { q3.drainAfterDisconnectAll(uiaNodeReleaseBase) })
+		t.Fatalf("scenario 3 deferred: flushed=%d deferred=%v len=%d q=%d active=%d",
+			flushed, deferred, q3.len(), q3.quarantinedLen(), uiaNodePool.activeCount())
 	}
-	uiaNodeReleaseBase(base3)
-	flushed, deferred = q3.flush(func() bool { return true }, func(uintptr) uint32 {
-		return hrUIACantCalloutInInputSyncCall
-	}, uiaNodeReleaseBase)
-	if flushed != 0 || !deferred || q3.len() != 1 || uiaNodePool.activeCount() != 1 {
-		t.Fatalf("scenario 3 deferred: flushed=%d deferred=%v len=%d active=%d",
-			flushed, deferred, q3.len(), uiaNodePool.activeCount())
+	runOnSTA3(func() {
+		flushed, deferred = q3.flush(func() bool { return true }, disconnectStrict("scenario3"), uiaNodeReleaseBase)
+	})
+	if flushed != 1 || deferred || q3.len() != 0 || q3.quarantinedLen() != 0 {
+		runOnSTA3(func() { q3.drainAfterDisconnectAll(uiaNodeReleaseBase) })
+		t.Fatalf("scenario 3 drain: flushed=%d deferred=%v len=%d q=%d", flushed, deferred, q3.len(), q3.quarantinedLen())
 	}
-	flushed, deferred = q3.flush(func() bool { return true }, disconnectFn, uiaNodeReleaseBase)
-	if flushed != 1 || deferred || q3.len() != 0 {
-		t.Fatalf("scenario 3 drain: flushed=%d deferred=%v len=%d", flushed, deferred, q3.len())
-	}
+	stop3()
+	t.Logf("after scenario 3: nodes=%d ranges=%d", uiaNodePool.activeCount(), uiaTextRangePool.activeCount())
 	uiaAssertPoolsEmpty(t)
 }

@@ -53,6 +53,9 @@ func callWithSentinelsAddr() uintptr
 // before into R19..R28 and D8..D15 prior to BL and capturing them into after
 // immediately on return using small-offset STP/FSTPD instructions.
 func CallWithSentinels(fn, r0, r1, r2, r3, r4 uintptr, f0, f1 float64, before, after *SentinelState) uint32 {
+	if before == nil || after == nil {
+		panic("uiaabitest: nil sentinel state")
+	}
 	args := &arm64CallArgs{
 		fn:     fn,
 		r0:     r0,
@@ -69,12 +72,8 @@ func CallWithSentinels(fn, r0, r1, r2, r3, r4 uintptr, f0, f1 float64, before, a
 	// reentrant Go callback can never relocate them across BL.
 	var pinner runtime.Pinner
 	pinner.Pin(args)
-	if before != nil {
-		pinner.Pin(before)
-	}
-	if after != nil {
-		pinner.Pin(after)
-	}
+	pinner.Pin(before)
+	pinner.Pin(after)
 	defer pinner.Unpin()
 
 	r, _, _ := syscall.SyscallN(callWithSentinelsAddr(), uintptr(unsafe.Pointer(args)))

@@ -674,6 +674,12 @@ run_job() {
 			die "TestOnNextFrameInWindow did not report PASS in Windows VM (log: $dir/last-result.log)"
 	fi
 	((code == 0)) || die "tests failed (exit $code; log: $dir/last-result.log)"
+	if grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then
+		die "required tests did not run (log: $dir/last-result.log)"
+	fi
+	if [[ -n ${AMBI_VM_TEST_ARGS:-} ]] && ! grep -qE '^--- PASS:' "$result"; then
+		die "filtered test run reported no PASS lines (log: $dir/last-result.log)"
+	fi
 	# A binary that is killed may exit 0 without its final PASS line.
 	local unfinished
 	unfinished=$(awk '/^### /{if (p != "" && !ok) print p; p = $2; ok = 0} /^PASS$/{ok = 1} END{if (p != "" && !ok) print p}' "$result")

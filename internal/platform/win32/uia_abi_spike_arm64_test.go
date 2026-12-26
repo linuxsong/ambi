@@ -3,7 +3,6 @@
 package win32
 
 import (
-	"encoding/binary"
 	"math"
 	"runtime"
 	"testing"
@@ -59,7 +58,7 @@ func runUIAStage0ArchStubChecks(t *testing.T, base, rBase uintptr, node *uiaSpik
 	attrOut := new(uintptr)
 	v := new(uiaVariant)
 	v.vt = uiaVariantTypeR8
-	binary.LittleEndian.PutUint64(v.data[:8], math.Float64bits(64.5))
+	v.data[0] = math.Float64bits(64.5)
 
 	var pinner runtime.Pinner
 	pinner.Pin(hit)

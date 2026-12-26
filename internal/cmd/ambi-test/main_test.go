@@ -4933,6 +4933,10 @@ for a in "$@"; do
   if [[ -n ${MOCK_RUN_CMD_OUT:-} && -d $a && -f $a/run.cmd ]]; then
     cp "$a/run.cmd" "$MOCK_RUN_CMD_OUT"
   fi
+  if [[ -n ${MOCK_JOB_DIR_OUT:-} && -d $a && -f $a/run.cmd ]]; then
+    rm -rf "$MOCK_JOB_DIR_OUT"
+    cp -R "$a" "$MOCK_JOB_DIR_OUT"
+  fi
   if [[ $a == ::/ambi-job/result.log ]]; then
     if [[ -n ${MOCK_VM_RESULT:-} ]]; then
       printf '%s' "$MOCK_VM_RESULT" >"$last"
@@ -4997,9 +5001,24 @@ echo 0
 		t.Fatalf("vm-test invalid arch rc=%d, want 1\n%s", rc, out)
 	}
 
-	// Verify AMBI_VM_ARCH=arm64 skips x64 DLL staging/checks and forwards GOARCH=arm64.
+	// Verify AMBI_VM_ARCH=arm64 skips x64 DLL staging/checks, passes GOARCH=arm64
+	// and -tags ambi_metrics to go list/test, and stages zero x64 DLLs.
+	arm64GoLog := filepath.Join(t.TempDir(), "go.log")
+	arm64JobDir := filepath.Join(t.TempDir(), "arm64-job")
+	arm64MockBin := filepath.Join(mockRoot, "arm64-go-bin")
+	writeDirMock(arm64MockBin, "go", `printf 'GOOS=%s GOARCH=%s ARGS=%s\n' "${GOOS:-}" "${GOARCH:-}" "$*" >>"$MOCK_GO_LOG"
+exec "$MOCK_REAL_GO" "$@"
+`)
 	arm64RunCmdOut := filepath.Join(t.TempDir(), "run-arm64.cmd")
-	vmArm64Env := append([]string{"AMBI_VM_ARCH=arm64", "AMBI_VM_GO_TAGS=ambi_metrics", "MOCK_RUN_CMD_OUT=" + arm64RunCmdOut}, vmEnv...)
+	vmArm64Env := append([]string{
+		"PATH=" + arm64MockBin + string(os.PathListSeparator) + mockBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"MOCK_REAL_GO=" + goExe,
+		"MOCK_GO_LOG=" + arm64GoLog,
+		"MOCK_JOB_DIR_OUT=" + arm64JobDir,
+		"AMBI_VM_ARCH=arm64",
+		"AMBI_VM_GO_TAGS=ambi_metrics",
+		"MOCK_RUN_CMD_OUT=" + arm64RunCmdOut,
+	}, vmEnv...)
 	if rc, out := run("scripts/windows/vm-test.sh", nil, vmArm64Env); rc != 0 || !strings.Contains(out, "passed") {
 		t.Fatalf("vm-test arm64 rc=%d, want 0\n%s", rc, out)
 	}
@@ -5013,6 +5032,52 @@ echo 0
 	}
 	if strings.Contains(arm64Text, "set AMBI_REQUIRE_GPU=1") || strings.Contains(arm64Text, "accesskit.dll") {
 		t.Fatalf("arm64 run.cmd unexpectedly requires x64 GPU/AccessKit DLLs:\n%s", arm64Text)
+	}
+	goLogData, err := os.ReadFile(arm64GoLog)
+	if err != nil {
+		t.Fatalf("read arm64 go.log: %v", err)
+	}
+	goLogText := string(goLogData)
+	if !strings.Contains(goLogText, "GOOS=windows GOARCH=arm64 ARGS=list -tags ambi_metrics") ||
+		!strings.Contains(goLogText, "GOOS=windows GOARCH=arm64 ARGS=test -c -tags ambi_metrics") {
+		t.Fatalf("arm64 go invocations missing expected GOARCH/tags:\n%s", goLogText)
+	}
+	for _, forbidden := range []string{
+		filepath.Join(arm64JobDir, "bin", "accesskit.dll"),
+		filepath.Join(arm64JobDir, "src", "third_party", "accesskit"),
+		filepath.Join(arm64JobDir, "src", "third_party", "wgpu"),
+		filepath.Join(arm64JobDir, "src", "third_party", "webview2"),
+	} {
+		if _, err := os.Stat(forbidden); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("arm64 job staged unexpected x64 artifact %s: %v", forbidden, err)
+		}
+	}
+
+	// Verify AMBI_VM_ARCH=arm64 rejects e2e packages before launching the VM.
+	e2eDir := filepath.Join(wtDir, "e2e")
+	if err := os.MkdirAll(e2eDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e2eDir, "arm64_reject_test.go"), []byte("package e2e\nimport \"testing\"\nfunc TestE2EPlaceholder(t *testing.T) {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rc, out := run("scripts/windows/vm-test.sh", []string{"./e2e"}, vmArm64Env); rc != 1 || !strings.Contains(out, "does not support e2e") {
+		_ = os.RemoveAll(e2eDir)
+		t.Fatalf("vm-test arm64 ./e2e rc=%d, want 1\n%s", rc, out)
+	}
+	_ = os.RemoveAll(e2eDir)
+
+	// Verify vm-test.sh rejects "no tests to run" and filtered runs with zero PASS lines.
+	vmNoTestsEnv := append([]string{"MOCK_VM_RESULT=### pkg\ntesting: warning: no tests to run\nPASS\n"}, vmEnv...)
+	if rc, out := run("scripts/windows/vm-test.sh", nil, vmNoTestsEnv); rc != 1 || !strings.Contains(out, "required tests did not run") {
+		t.Fatalf("vm-test no tests to run rc=%d, want 1\n%s", rc, out)
+	}
+	vmEmptyFilterEnv := append([]string{
+		"AMBI_VM_TEST_ARGS=-test.run \"^TestMissing\"",
+		"MOCK_VM_RESULT=### pkg\nPASS\n",
+	}, vmEnv...)
+	if rc, out := run("scripts/windows/vm-test.sh", nil, vmEmptyFilterEnv); rc != 1 || !strings.Contains(out, "no PASS lines") {
+		t.Fatalf("vm-test filtered run with zero PASS lines rc=%d, want 1\n%s", rc, out)
 	}
 
 	vmSkipEnv := append([]string{"MOCK_VM_RESULT=### pkg\n    render_test.go:45: gpu unavailable: no GPU adapter\nPASS\n"}, vmEnv...)

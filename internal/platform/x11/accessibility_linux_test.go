@@ -10,6 +10,7 @@ import (
 	"github.com/ebitengine/purego"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/platform/accesskit"
+	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
 )
 
 func TestX11AccessibilityBounds(t *testing.T) {
@@ -88,4 +89,75 @@ func TestX11AnnounceGatingZeroAllocs(t *testing.T) {
 	}
 	inactive.clearAccessibilityAnnouncements()
 	noAX.clearAccessibilityAnnouncements()
+}
+
+type stubNoBoundsAdapter struct{}
+
+func (stubNoBoundsAdapter) Publishes() bool          { return true }
+func (stubNoBoundsAdapter) SetRoot(*platform.AXNode) {}
+func (stubNoBoundsAdapter) SetFocused(bool)          {}
+func (stubNoBoundsAdapter) Announce(string, bool)    {}
+func (stubNoBoundsAdapter) ClearAnnouncements()      {}
+func (stubNoBoundsAdapter) Update()                  {}
+func (stubNoBoundsAdapter) Close()                   {}
+
+type stubBoundsAdapter struct {
+	stubNoBoundsAdapter
+	calls int
+	outer image.Rectangle
+	inner image.Rectangle
+}
+
+func (a *stubBoundsAdapter) SetWindowBounds(outer, inner image.Rectangle) {
+	a.calls++
+	a.outer = outer
+	a.inner = inner
+}
+
+var (
+	_ linuxdesktop.AccessibilityAdapter = stubNoBoundsAdapter{}
+	_ linuxdesktop.BoundsAdapter        = (*stubBoundsAdapter)(nil)
+)
+
+func TestX11AccessibilityBoundsAdapter(t *testing.T) {
+	noBounds := &window{
+		publishAccessibility: true,
+		accessibility: &windowAccessibility{
+			adapter:     stubNoBoundsAdapter{},
+			boundsDirty: true,
+		},
+	}
+	noBounds.syncAccessibilityBounds()
+	if noBounds.accessibility.boundsDirty {
+		t.Fatal("adapter without BoundsAdapter should clear boundsDirty")
+	}
+
+	requireX11(t)
+	t.Setenv("AMBI_ACCESSKIT", "0")
+	runHarness(t, func(h *harness) {
+		w := h.open(platform.WindowOptions{Width: 100, Height: 60}, &recorder{})
+		defer h.do(w.Close)
+		ba := &stubBoundsAdapter{}
+		h.do(func() {
+			w.publishAccessibility = true
+			w.accessibility = &windowAccessibility{adapter: ba, boundsDirty: true}
+			// Stub translateCoordinates to return 0 (unmapped/cross-screen) without emitting an X BadWindow error.
+			origTranslate := h.tx.x.translateCoordinates
+			h.tx.x.translateCoordinates = func(uintptr, uint64, uint64, int32, int32, *int32, *int32, *uint64) int32 {
+				return 0
+			}
+			w.syncAccessibilityBounds()
+			h.tx.x.translateCoordinates = origTranslate
+			if !w.accessibility.boundsDirty || ba.calls != 0 {
+				t.Errorf("failed accessibilityBounds cleared dirty=%v calls=%d", w.accessibility.boundsDirty, ba.calls)
+			}
+			w.syncAccessibilityBounds()
+			if w.accessibility.boundsDirty || ba.calls != 1 {
+				t.Errorf("valid accessibilityBounds dirty=%v calls=%d, want false and 1", w.accessibility.boundsDirty, ba.calls)
+			}
+			if ba.inner.Dx() != int(w.currentSize.w) || ba.inner.Dy() != int(w.currentSize.h) {
+				t.Errorf("SetWindowBounds inner=%v size=%+v", ba.inner, w.currentSize)
+			}
+		})
+	})
 }

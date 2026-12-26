@@ -14,14 +14,16 @@ import (
 )
 
 type windowAccessibility struct {
-	adapter         *accesskit.UnixAdapter
+	adapter         linuxdesktop.AccessibilityAdapter
 	root            *platform.AXNode // Last semantic root staged while publishing.
 	boundsDirty     bool
 	boundsScheduled bool
 }
 
 var (
-	_                    platform.Announcer = (*window)(nil)
+	_                    platform.Announcer                = (*window)(nil)
+	_                    linuxdesktop.AccessibilityAdapter = (*accesskit.UnixAdapter)(nil)
+	_                    linuxdesktop.BoundsAdapter        = (*accesskit.UnixAdapter)(nil)
 	accessKitUnavailable sync.Once
 )
 
@@ -34,9 +36,11 @@ func (w *window) initAccessibility() {
 		accessKitUnavailable.Do(func() { log.Printf("x11: AccessKit unavailable: %v", err) })
 		return
 	}
-	w.accessibility = &windowAccessibility{
-		adapter: library.NewUnixAdapter(w.h, float64(w.p.scale), w.p.Post, w.accessibilityPublicationChanged, linuxdesktop.ObserveATSPIListeners),
+	adapter := library.NewUnixAdapter(w.h, float64(w.p.scale), w.p.Post, w.accessibilityPublicationChanged, linuxdesktop.ObserveATSPIListeners)
+	if adapter == nil {
+		return
 	}
+	w.accessibility = &windowAccessibility{adapter: adapter}
 }
 
 // PublishesAccessibility implements platform.Window.
@@ -127,10 +131,15 @@ func (w *window) syncAccessibilityBounds() {
 	if !w.publishAccessibility || !state.boundsDirty {
 		return
 	}
+	b, ok := state.adapter.(linuxdesktop.BoundsAdapter)
+	if !ok {
+		state.boundsDirty = false
+		return
+	}
 	outer, inner, ok := w.accessibilityBounds()
 	if ok {
 		state.boundsDirty = false
-		state.adapter.SetWindowBounds(outer, inner)
+		b.SetWindowBounds(outer, inner)
 	}
 }
 

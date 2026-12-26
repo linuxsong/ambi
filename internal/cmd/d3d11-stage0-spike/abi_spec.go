@@ -217,7 +217,7 @@ var comABIWhitelist = []comMethodSpec{
 	{iface: "IDCompositionDevice", method: "CreateTargetForHwnd", slot: 6, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "HRESULT(this, HWND, BOOL, IDCompositionTarget**)"},
 	{iface: "IDCompositionDevice", method: "CreateVisual", slot: 7, allowed: true, requirement: slotPathConditional, oracleVerified: true, signature: "HRESULT(this, IDCompositionVisual**)"},
 	{iface: "IDCompositionDesktopDevice", method: "Commit", slot: 3, allowed: true, requirement: slotPathConditional, oracleVerified: true, signature: "HRESULT(this)"},
-	{iface: "IDCompositionDesktopDevice", method: "CreateVisual", slot: 6, allowed: true, requirement: slotPathConditional, oracleVerified: true, signature: "HRESULT(this, IDCompositionVisual**)"},
+	{iface: "IDCompositionDesktopDevice", method: "CreateVisual", slot: 6, allowed: true, requirement: slotPathConditional, oracleVerified: true, signature: "HRESULT(this, IDCompositionVisual2**)"},
 	{iface: "IDCompositionDesktopDevice", method: "CreateTargetForHwnd", slot: 24, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "HRESULT(this, HWND, BOOL, IDCompositionTarget**)"},
 	{iface: "IDCompositionTarget", method: "SetRoot", slot: 3, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "HRESULT(this, IDCompositionVisual*)"},
 	{iface: "IDCompositionVisual", method: "SetContent", slot: 15, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "HRESULT(this, IUnknown*)"},

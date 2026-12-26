@@ -22,16 +22,16 @@ static_assert(std::is_same_v<decltype(&DCompositionCreateDevice), HRESULT (WINAP
 static_assert(std::is_same_v<decltype(&DCompositionCreateDevice2), HRESULT (WINAPI *)(IUnknown*, REFIID, void**)>, "DCompositionCreateDevice2 sig");
 
 /* Compile-time member function signature checks (including overload disambiguation). */
-static_assert(std::is_same_v<decltype(&IDCompositionDevice::Commit), HRESULT (STDMETHODCALLTYPE IDCompositionDevice::*)()>, "v1 Commit sig");
-static_assert(std::is_same_v<decltype(&IDCompositionDevice::CreateTargetForHwnd), HRESULT (STDMETHODCALLTYPE IDCompositionDevice::*)(HWND, BOOL, IDCompositionTarget**)>, "v1 CreateTargetForHwnd sig");
-static_assert(std::is_same_v<decltype(&IDCompositionDevice::CreateVisual), HRESULT (STDMETHODCALLTYPE IDCompositionDevice::*)(IDCompositionVisual**)>, "v1 CreateVisual sig");
+static_assert(static_cast<HRESULT (STDMETHODCALLTYPE IDCompositionDevice::*)()>(&IDCompositionDevice::Commit) != nullptr, "v1 Commit sig");
+static_assert(static_cast<HRESULT (STDMETHODCALLTYPE IDCompositionDevice::*)(HWND, BOOL, IDCompositionTarget**)>(&IDCompositionDevice::CreateTargetForHwnd) != nullptr, "v1 CreateTargetForHwnd sig");
+static_assert(static_cast<HRESULT (STDMETHODCALLTYPE IDCompositionDevice::*)(IDCompositionVisual**)>(&IDCompositionDevice::CreateVisual) != nullptr, "v1 CreateVisual sig");
 
-static_assert(std::is_same_v<decltype(&IDCompositionDevice2::Commit), HRESULT (STDMETHODCALLTYPE IDCompositionDevice2::*)()>, "v2 Commit sig");
-static_assert(std::is_same_v<decltype(&IDCompositionDevice2::CreateVisual), HRESULT (STDMETHODCALLTYPE IDCompositionDevice2::*)(IDCompositionVisual**)>, "v2 CreateVisual sig");
-static_assert(std::is_same_v<decltype(&IDCompositionDesktopDevice::CreateTargetForHwnd), HRESULT (STDMETHODCALLTYPE IDCompositionDesktopDevice::*)(HWND, BOOL, IDCompositionTarget**)>, "desktop CreateTargetForHwnd sig");
+static_assert(static_cast<HRESULT (STDMETHODCALLTYPE IDCompositionDevice2::*)()>(&IDCompositionDevice2::Commit) != nullptr, "v2 Commit sig");
+static_assert(static_cast<HRESULT (STDMETHODCALLTYPE IDCompositionDevice2::*)(IDCompositionVisual2**)>(&IDCompositionDevice2::CreateVisual) != nullptr, "v2 CreateVisual sig");
+static_assert(static_cast<HRESULT (STDMETHODCALLTYPE IDCompositionDesktopDevice::*)(HWND, BOOL, IDCompositionTarget**)>(&IDCompositionDesktopDevice::CreateTargetForHwnd) != nullptr, "desktop CreateTargetForHwnd sig");
 
-static_assert(std::is_same_v<decltype(&IDCompositionTarget::SetRoot), HRESULT (STDMETHODCALLTYPE IDCompositionTarget::*)(IDCompositionVisual*)>, "Target.SetRoot sig");
-static_assert(std::is_same_v<decltype(&IDCompositionVisual::SetContent), HRESULT (STDMETHODCALLTYPE IDCompositionVisual::*)(IUnknown*)>, "Visual.SetContent sig");
+static_assert(static_cast<HRESULT (STDMETHODCALLTYPE IDCompositionTarget::*)(IDCompositionVisual*)>(&IDCompositionTarget::SetRoot) != nullptr, "Target.SetRoot sig");
+static_assert(static_cast<HRESULT (STDMETHODCALLTYPE IDCompositionVisual::*)(IUnknown*)>(&IDCompositionVisual::SetContent) != nullptr, "Visual.SetContent sig");
 
 /* Verify scalar-float overloads exist so our Go whitelist keeps them forbidden. */
 static_assert(static_cast<HRESULT (STDMETHODCALLTYPE IDCompositionVisual::*)(float)>(&IDCompositionVisual::SetOffsetX) != nullptr, "SetOffsetX(float)");
@@ -95,13 +95,14 @@ int main() {
 
 	IDCompositionTarget* dummyTarget = nullptr;
 	IDCompositionVisual* dummyVisual = nullptr;
+	IDCompositionVisual2* dummyVisual2 = nullptr;
 
 	int32_t d1Commit = static_cast<int32_t>(d1->Commit());
 	int32_t d1CreateTarget = static_cast<int32_t>(d1->CreateTargetForHwnd(nullptr, FALSE, &dummyTarget));
 	int32_t d1CreateVisual = static_cast<int32_t>(d1->CreateVisual(&dummyVisual));
 
 	int32_t ddCommit = static_cast<int32_t>(dd->Commit());
-	int32_t ddCreateVisual = static_cast<int32_t>(dd->CreateVisual(&dummyVisual));
+	int32_t ddCreateVisual = static_cast<int32_t>(dd->CreateVisual(&dummyVisual2));
 	int32_t ddCreateTarget = static_cast<int32_t>(dd->CreateTargetForHwnd(nullptr, FALSE, &dummyTarget));
 
 	int32_t tgtSetRoot = static_cast<int32_t>(tgt->SetRoot(nullptr));

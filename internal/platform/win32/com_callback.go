@@ -61,27 +61,55 @@ type comSlotPool[T any] struct {
 	mu    sync.Mutex
 	slots []T
 	used  []bool
+	gens  []uint32
 	free  []int
 }
 
-func (p *comSlotPool[T]) alloc(v T) int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func nextCOMSlotGen(gen uint32) uint32 {
+	gen++
+	if gen == 0 {
+		return 1
+	}
+	return gen
+}
+
+func (p *comSlotPool[T]) allocLocked(v T) (int, uint32) {
 	if n := len(p.free); n > 0 {
 		slot := p.free[n-1]
 		p.free = p.free[:n-1]
 		p.slots[slot] = v
 		p.used[slot] = true
-		return slot
+		if p.gens[slot] == 0 {
+			p.gens[slot] = 1
+		}
+		return slot, p.gens[slot]
 	}
 	slot := len(p.slots)
 	p.slots = append(p.slots, v)
 	p.used = append(p.used, true)
+	p.gens = append(p.gens, 1)
+	return slot, 1
+}
+
+func (p *comSlotPool[T]) alloc(v T) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	slot, _ := p.allocLocked(v)
 	return slot
+}
+
+func (p *comSlotPool[T]) allocWithGen(v T) (int, uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.allocLocked(v)
 }
 
 func (p *comSlotPool[T]) validLocked(slot int) bool {
 	return slot >= 0 && slot < len(p.slots) && p.used[slot]
+}
+
+func (p *comSlotPool[T]) validGenLocked(slot int, gen uint32) bool {
+	return gen != 0 && p.validLocked(slot) && p.gens[slot] == gen
 }
 
 func (p *comSlotPool[T]) get(slot int) T {
@@ -94,6 +122,16 @@ func (p *comSlotPool[T]) get(slot int) T {
 	return p.slots[slot]
 }
 
+func (p *comSlotPool[T]) getWithGen(slot int, gen uint32) (T, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.validGenLocked(slot, gen) {
+		var zero T
+		return zero, false
+	}
+	return p.slots[slot], true
+}
+
 func (p *comSlotPool[T]) clear(slot int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -102,6 +140,16 @@ func (p *comSlotPool[T]) clear(slot int) {
 	}
 	var zero T
 	p.slots[slot] = zero
+}
+
+func (p *comSlotPool[T]) takeAndFreeLocked(slot int) T {
+	v := p.slots[slot]
+	var zero T
+	p.slots[slot] = zero
+	p.used[slot] = false
+	p.gens[slot] = nextCOMSlotGen(p.gens[slot])
+	p.free = append(p.free, slot)
+	return v
 }
 
 // takeAndFree removes and returns the stored value and recycles slot.
@@ -113,12 +161,19 @@ func (p *comSlotPool[T]) takeAndFree(slot int) (T, bool) {
 		var zero T
 		return zero, false
 	}
-	v := p.slots[slot]
-	var zero T
-	p.slots[slot] = zero
-	p.used[slot] = false
-	p.free = append(p.free, slot)
-	return v, true
+	return p.takeAndFreeLocked(slot), true
+}
+
+// takeAndFreeWithGen removes and returns the stored value only when gen matches
+// the slot's current generation, then bumps the generation and recycles slot.
+func (p *comSlotPool[T]) takeAndFreeWithGen(slot int, gen uint32) (T, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.validGenLocked(slot, gen) {
+		var zero T
+		return zero, false
+	}
+	return p.takeAndFreeLocked(slot), true
 }
 
 func (p *comSlotPool[T]) activeCount() int {

@@ -34,7 +34,11 @@ type overlayCold struct {
 	lastMatchSig          overlayMatchSig
 	layoutErr             error
 	pendingParentMigrated bool
-	// Main-tree-only observation fields (excluded from Oracle comparison).
+	anchorHostOverlay     NodeID
+	// Main-tree-only interaction and observation fields (excluded from Oracle comparison).
+	openSeq             uint64
+	dismissedEpoch      uint64
+	dismissState        overlayDismissState
 	lastDeliveredPlaced PlacedOverlay
 	hasDeliveredPlaced  bool
 	lastDiagSig         overlayDiagSig
@@ -45,6 +49,7 @@ type overlayScratch struct {
 	queue         []*RenderNode
 	nextQueue     []*RenderNode
 	dfs           []NodeID
+	placedOrder   []NodeID
 	deactivated   []NodeID
 	frameGKs      map[GlobalKey]NodeID
 	frameRefs     map[*Ref]NodeID
@@ -59,6 +64,7 @@ func (s *overlayScratch) resetFast() {
 	s.queue = s.queue[:0]
 	s.nextQueue = s.nextQueue[:0]
 	s.dfs = s.dfs[:0]
+	s.placedOrder = s.placedOrder[:0]
 	s.deactivated = s.deactivated[:0]
 }
 
@@ -92,6 +98,7 @@ func (s *overlayScratch) clearAll() {
 	clear(s.nextQueue)
 	s.nextQueue = s.nextQueue[:0]
 	s.dfs = s.dfs[:0]
+	s.placedOrder = s.placedOrder[:0]
 	s.deactivated = s.deactivated[:0]
 	clear(s.frameGKs)
 	clear(s.frameRefs)
@@ -141,6 +148,9 @@ type presentRestartState struct {
 	mainLayoutsChanged    bool
 	overlayLayoutsChanged bool
 	deactivatedOverlays   []NodeID
+	overlayPlacedOrder    [maxActiveOverlays]NodeID
+	overlayPlacedLen      int
+	overlayOrderPublished bool
 }
 
 func (st *presentRestartState) recordTombstone(gk GlobalKey) {
@@ -253,11 +263,46 @@ func (p *framePipeline) commitFinalFrameRefs(root *RenderNode, st *presentRestar
 	st.phase1Refs = nil
 }
 
+func (p *framePipeline) commitFinalFrameState(root *RenderNode, st *presentRestartState) {
+	p.commitFinalFrameRefs(root, st)
+	if !p.verifyOnly && p.win != nil {
+		p.commitFinalOverlayOpenSeqs(st)
+	}
+}
+
+func (p *framePipeline) commitFinalOverlayOpenSeqs(st *presentRestartState) {
+	if p == nil || p.verifyOnly || p.win == nil || p.tree == nil || len(p.tree.overlays) == 0 {
+		return
+	}
+	assignSeq := func(id NodeID) {
+		ovNode := p.tree.arena.resolve(id)
+		if ovNode == nil || ovNode.flags&flagDead != 0 {
+			return
+		}
+		ov := ovNode.overlayCold()
+		if ov == nil || ov.state != overlayActive || ov.openSeq != 0 {
+			return
+		}
+		p.win.nextOverlayOpenSeq++
+		ov.openSeq = p.win.nextOverlayOpenSeq
+	}
+	if st != nil && st.overlayOrderPublished {
+		for _, id := range st.overlayPlacedOrder[:st.overlayPlacedLen] {
+			assignSeq(id)
+		}
+	}
+	for _, id := range p.tree.overlays {
+		assignSeq(id)
+	}
+}
+
 func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *RenderNode {
 	for {
 		root := p.tree.rootNode()
 		if root == nil {
 			p.tree.clearOverlays()
+			st.overlayPlacedLen = 0
+			st.overlayOrderPublished = false
 			if st.skipPaint {
 				if p.tree.canTrackAnim() {
 					p.tree.anim.reset()
@@ -268,7 +313,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 			} else {
 				p.clearEmptyFrame(st.baseTheme, st.width, st.height, st.scale)
 			}
-			p.commitFinalFrameRefs(nil, st)
+			p.commitFinalFrameState(nil, st)
 			return nil
 		}
 		if st.vpChanged {
@@ -318,6 +363,8 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 			if p.tree.overlayHostCount == 0 && len(p.tree.overlays) == 0 {
 				clearOverlaySubDirty(root)
 				st.fastPathPanic = nil
+				st.overlayPlacedLen = 0
+				st.overlayOrderPublished = false
 				st.phase1Ran = false
 				st.mainRecovered = false
 			} else {
@@ -350,13 +397,13 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		if st.skipPaint {
 			p.render.visualStale = true
 			finalRoot := p.tree.rootNode()
-			p.commitFinalFrameRefs(finalRoot, st)
+			p.commitFinalFrameState(finalRoot, st)
 			return finalRoot
 		}
 		p.layoutResetInPaint = false
 		if !p.runPaintPhaseTx(root, st.baseTheme, st.width, st.height, st.scale, st) {
 			finalRoot := p.tree.rootNode()
-			p.commitFinalFrameRefs(finalRoot, st)
+			p.commitFinalFrameState(finalRoot, st)
 			return finalRoot
 		}
 		st.mainRecovered = true
@@ -815,6 +862,9 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 
 	needBuild := p.overlayNeedsContentBuild(ovNode, ov, ctx, tx)
 	prevActive := ov.state == overlayActive
+	if !prevActive {
+		ov.openSeq = 0
+	}
 	if needBuild {
 		builtOK, needRestart := p.reconcileOverlayContent(ovNode, ov, s, ctx, tx)
 		if needRestart {
@@ -891,6 +941,7 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 	ov.ovDirty = 0
 	s.ovProcessed[ovNode.id] = struct{}{}
 	s.placedReady[ovNode.id] = struct{}{}
+	s.placedOrder = append(s.placedOrder, ovNode.id)
 
 	// Discover direct nested overlays inside this layer only after this layer succeeds.
 	for _, ch := range ovNode.children {
@@ -1388,6 +1439,10 @@ func (p *framePipeline) deactivateOverlay(ovNode *RenderNode, state overlayState
 	ov.flippedVertical = false
 	ov.lastMatchSig = overlayMatchSig{}
 	ov.layoutErr = nil
+	ov.anchorHostOverlay = 0
+	ov.openSeq = 0
+	ov.dismissedEpoch = 0
+	ov.dismissState = overlayDismissIdle
 	ov.hasDeliveredPlaced = false
 	ov.lastDeliveredPlaced = PlacedOverlay{}
 	if state != overlayRejected {
@@ -1476,10 +1531,31 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 	}
 	if len(s.dfs) == 0 {
 		p.tree.overlays = nil
+		if tx != nil {
+			tx.overlayPlacedLen = 0
+			tx.overlayOrderPublished = false
+		}
 		return
 	}
 	if !slices.Equal(p.tree.overlays, s.dfs) {
 		p.tree.overlays = append(p.tree.overlays[:0], s.dfs...)
+	}
+	if tx != nil {
+		n := 0
+		for _, id := range s.placedOrder {
+			if _, ready := s.placedReady[id]; !ready {
+				continue
+			}
+			if slices.Contains(tx.overlayPlacedOrder[:n], id) {
+				continue
+			}
+			if n < len(tx.overlayPlacedOrder) {
+				tx.overlayPlacedOrder[n] = id
+				n++
+			}
+		}
+		tx.overlayPlacedLen = n
+		tx.overlayOrderPublished = true
 	}
 }
 
@@ -1762,6 +1838,7 @@ func (p *framePipeline) layoutAndPlaceOverlay(ovNode *RenderNode, ov *overlayCol
 
 func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overlayCold, anchor anchorGeometry, ctx *overlayRunCtx) (overlayLayoutResult, *phaseErrorPanic) {
 	var res overlayLayoutResult
+	ov.anchorHostOverlay = anchor.hostOverlay
 	visRoot := firstVisibleVisualChildNode(ovNode)
 	if visRoot == nil {
 		prevPlaced := ov.placed

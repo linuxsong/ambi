@@ -62,8 +62,9 @@ type contextMenuPending struct {
 }
 
 type secondaryPress struct {
-	pending             [2]contextMenuPending
-	suppressedUpButtons PointerButtons
+	pending                [2]contextMenuPending
+	suppressedUpButtons    PointerButtons
+	consumedOutsideButtons PointerButtons
 }
 
 func contextMenuSlot(btn PointerButton) (int, bool) {
@@ -87,7 +88,7 @@ func (s *secondaryPress) hasAnyPending() bool {
 }
 
 func (s *secondaryPress) hasForButton(btn PointerButton) bool {
-	if s.suppressedUpButtons.Has(btn) {
+	if s.suppressedUpButtons.Has(btn) || s.consumedOutsideButtons.Has(btn) {
 		return true
 	}
 	slot, ok := contextMenuSlot(btn)
@@ -491,8 +492,9 @@ func (r *inputRouter) retireSessionDrag(batch retireBatch, s *pointerSession, t 
 }
 
 func (r *inputRouter) retireSessionSecondary(s *pointerSession, t *treeStore) {
-	// Never clear suppressedUpButtons on commit retirement; it must survive until
-	// the physical matching Up, a new Down on the same button, Cancel, or retireAll.
+	// Never clear suppressedUpButtons or consumedOutsideButtons on commit retirement;
+	// both must survive until the physical matching Up, a new Down on the same button,
+	// Cancel, or retireAll.
 	for i := range s.secondary.pending {
 		if s.secondary.pending[i].active && !nodeEligibleForPointer(t.arena.resolve(s.secondary.pending[i].anchorID)) {
 			s.secondary.pending[i] = contextMenuPending{}
@@ -607,7 +609,7 @@ func (r *inputRouter) finalizeContextMenuTakeover(id PointerID, typ PointerType,
 	targets := append(targetsBuf[:0], press.downNotified...)
 	clear(press.downNotified)
 	press.downNotified = press.downNotified[:0]
-	remainingButtons := sess.downButtons &^ mask
+	remainingButtons := visibleButtons(sess) &^ mask
 	var cancels []cancelObligation
 	var seen map[retireKey]struct{}
 	for _, nid := range targets {

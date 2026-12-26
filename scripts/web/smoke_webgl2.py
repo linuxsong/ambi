@@ -15,6 +15,7 @@ Runs:
 
 from __future__ import annotations
 
+import argparse
 import base64
 import functools
 import hashlib
@@ -23,6 +24,7 @@ import json
 import math
 import os
 import socketserver
+import statistics
 import struct
 import subprocess
 import sys
@@ -406,7 +408,621 @@ def check_common_smoke(label: str, res: dict) -> None:
         raise AssertionError(f"[{label}] missing smoke markers: {missing}; logs={res['logs']}")
 
 
+BENCH_HTML = """<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>FOLLOWUPS #100 WebGL2 Benchmark</title>
+</head>
+<body>
+<canvas id="c" width="256" height="256"></canvas>
+<script type="module">
+const params = new URLSearchParams(location.search);
+const variant = params.get("variant") || "a";
+const mode = params.get("mode") || "time";
+const draws = Number(params.get("draws") || "300");
+const frames = Number(params.get("frames") || "30");
+globalThis.__ambiBenchDone = false;
+globalThis.__ambiBenchResult = null;
+globalThis.__ambiBenchError = null;
+const canvas = document.getElementById("c");
+const offscreen = canvas.transferControlToOffscreen();
+const worker = new Worker("/bench_worker.mjs", { type: "module" });
+worker.onmessage = (ev) => {
+  const msg = ev.data || {};
+  if (msg.type === "result") {
+    globalThis.__ambiBenchResult = msg.result;
+    globalThis.__ambiBenchDone = true;
+  } else if (msg.type === "error") {
+    globalThis.__ambiBenchError = msg.error;
+    globalThis.__ambiBenchDone = true;
+  }
+};
+worker.onerror = (ev) => {
+  globalThis.__ambiBenchError = ev.message || String(ev);
+  globalThis.__ambiBenchDone = true;
+};
+worker.postMessage({ canvas: offscreen, variant, mode, draws, frames }, [offscreen]);
+</script>
+</body>
+</html>
+"""
+
+BENCH_WORKER_MJS = """import * as shadersMod from "/webgl2_shaders_gen.mjs";
+
+const PIPELINE_KEYS = Object.keys(shadersMod.PROGRAMS);
+const TTFF_KEYS = ["vs_quad:fs_quad", "vs_glyph:fs_glyph"];
+
+function makeCmdBuf(byteLen = 262144) {
+  const buf = new ArrayBuffer(byteLen);
+  const u8 = new Uint8Array(buf);
+  const dv = new DataView(buf);
+  const enc = new TextEncoder();
+  let pos = 0;
+  return {
+    buf,
+    u8,
+    dv,
+    reset() { pos = 0; },
+    u8v(v) { dv.setUint8(pos++, v); },
+    u32(v) { dv.setUint32(pos, v >>> 0, true); pos += 4; },
+    u64(v) {
+      if (v === -1) {
+        dv.setUint32(pos, 0xffffffff, true);
+        dv.setUint32(pos + 4, 0xffffffff, true);
+      } else {
+        dv.setUint32(pos, v >>> 0, true);
+        dv.setUint32(pos + 4, Math.floor(v / 0x100000000), true);
+      }
+      pos += 8;
+    },
+    f64(v) { dv.setFloat64(pos, v, true); pos += 8; },
+    str(s) {
+      const b = enc.encode(s);
+      this.u32(b.length);
+      u8.set(b, pos);
+      pos += b.length;
+    },
+    get len() { return pos; },
+  };
+}
+
+function encodePipeline(cmd, h, layoutH, modH, srcFactor, meta) {
+  const stride = meta.vertexAttribs[0].stride;
+  cmd.u8v(9);
+  cmd.u64(h); cmd.u64(layoutH); cmd.u64(modH);
+  cmd.u32(2); cmd.u8v(srcFactor); cmd.u64(15); cmd.u64(stride); cmd.u32(meta.vertexAttribs.length);
+  cmd.str(meta.key); cmd.str(meta.vertexEntry); cmd.str(meta.fragmentEntry);
+  for (const attr of meta.vertexAttribs) {
+    cmd.u64(attr.offset); cmd.u32(attr.location);
+  }
+}
+
+function openExecutor(mod, canvas, memRef, preserve) {
+  return new Promise((resolve, reject) => {
+    const exec = mod.createWebGL2Executor({
+      canvases: new Map([[1, canvas]]),
+      getWasmMemory: () => memRef,
+      preserveDrawingBuffer: preserve,
+      shaders: shadersMod,
+    });
+    exec.open(1, {
+      onSubmitDone() {},
+      onMapDone() {},
+      onDeviceEvent(kind, msg) {
+        if (kind === 2) reject(new Error("device lost: " + msg));
+      },
+      onAsyncResult(id, ok, payload) {
+        if (id === 1) {
+          if (ok) resolve(exec);
+          else reject(new Error(JSON.stringify(payload)));
+        }
+      },
+    });
+  });
+}
+
+function setupScene(exec, mem, shaderCode, keys) {
+  const cmd = makeCmdBuf(524288);
+  const origFlush = (n) => {
+    const err = exec.flush(0, n, 0, 0);
+    if (err) throw new Error("flush failed: " + err);
+  };
+  const syncArgOff = 491520;
+  const syncOutOff = 495616;
+
+  // Bind mem backing buffer via exec's mem.buffer (copy cmd into mem).
+  const memU8 = new Uint8Array(mem.buffer);
+  const memDV = new DataView(mem.buffer);
+  const flushCmd = () => {
+    memU8.set(cmd.u8.subarray(0, cmd.len), 0);
+    origFlush(cmd.len);
+  };
+  const setU64Mem = (off, v) => { memDV.setUint32(off, v >>> 0, true); memDV.setUint32(off + 4, 0, true); };
+
+  setU64Mem(syncArgOff, 1); setU64Mem(syncArgOff + 8, 1);
+  if (exec.syncCall(1, syncArgOff, 16, syncOutOff, 64) < 0) throw new Error("CreateSurface failed");
+  setU64Mem(syncArgOff, 1);
+  memDV.setUint32(syncArgOff + 8, 2, true);
+  memDV.setUint32(syncArgOff + 12, 1, true);
+  setU64Mem(syncArgOff + 16, 0x10);
+  memDV.setUint32(syncArgOff + 24, 256, true);
+  memDV.setUint32(syncArgOff + 28, 256, true);
+  if (exec.syncCall(3, syncArgOff, 32, syncOutOff, 64) < 0) throw new Error("ConfigureSurface failed");
+  setU64Mem(syncArgOff, 1); setU64Mem(syncArgOff + 8, 2);
+  if (exec.syncCall(5, syncArgOff, 16, syncOutOff, 64) !== 4) throw new Error("CurrentTexture failed");
+
+  cmd.reset();
+  // Core resources: VBO(10), UBO(11), mask(12), r8(13), rgba(14), sampler(15), views(16,17,18,19), shader(20).
+  cmd.u8v(1); cmd.u64(10); cmd.u64(4096); cmd.u64(0x28); cmd.str("vbo");
+  cmd.u8v(1); cmd.u64(11); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo");
+  cmd.u8v(2); cmd.u64(12); cmd.u32(4); cmd.u64(0x06); cmd.u32(256); cmd.u32(1); cmd.u32(1); cmd.str("mask");
+  cmd.u8v(2); cmd.u64(13); cmd.u32(1); cmd.u64(0x17); cmd.u32(16); cmd.u32(16); cmd.u32(1); cmd.str("r8");
+  cmd.u8v(2); cmd.u64(14); cmd.u32(2); cmd.u64(0x17); cmd.u32(16); cmd.u32(16); cmd.u32(1); cmd.str("rgba");
+  cmd.u8v(4); cmd.u64(15); cmd.u8v(0); cmd.str("samp");
+  cmd.u8v(3); cmd.u64(16); cmd.u64(12);
+  cmd.u8v(3); cmd.u64(17); cmd.u64(13);
+  cmd.u8v(3); cmd.u64(18); cmd.u64(14);
+  cmd.u8v(3); cmd.u64(19); cmd.u64(2);
+  cmd.u8v(5); cmd.u64(20); cmd.str("wgsl"); cmd.str(shaderCode);
+  // BGLs: g0_ubo_only(30), g0_ubo_mask(31), g1_tex_only(32), g1_tex_samp(33).
+  cmd.u8v(6); cmd.u64(30); cmd.u32(1); cmd.str("g0_u");
+  cmd.u32(0); cmd.u64(1); cmd.u8v(1); cmd.u8v(0); cmd.u8v(0);
+  cmd.u8v(6); cmd.u64(31); cmd.u32(2); cmd.str("g0_um");
+  cmd.u32(0); cmd.u64(1); cmd.u8v(1); cmd.u8v(0); cmd.u8v(0);
+  cmd.u32(1); cmd.u64(2); cmd.u8v(0); cmd.u8v(2); cmd.u8v(0);
+  cmd.u8v(6); cmd.u64(32); cmd.u32(1); cmd.str("g1_t");
+  cmd.u32(0); cmd.u64(2); cmd.u8v(0); cmd.u8v(2); cmd.u8v(0);
+  cmd.u8v(6); cmd.u64(33); cmd.u32(2); cmd.str("g1_ts");
+  cmd.u32(0); cmd.u64(2); cmd.u8v(0); cmd.u8v(2); cmd.u8v(0);
+  cmd.u32(1); cmd.u64(2); cmd.u8v(0); cmd.u8v(0); cmd.u8v(1);
+  // Pipeline layouts: l_u(40), l_um(41), l_ut(42), l_umt(43), l_umts(44).
+  cmd.u8v(7); cmd.u64(40); cmd.u32(1); cmd.str("l_u"); cmd.u64(30);
+  cmd.u8v(7); cmd.u64(41); cmd.u32(1); cmd.str("l_um"); cmd.u64(31);
+  cmd.u8v(7); cmd.u64(42); cmd.u32(2); cmd.str("l_ut"); cmd.u64(30); cmd.u64(32);
+  cmd.u8v(7); cmd.u64(43); cmd.u32(2); cmd.str("l_umt"); cmd.u64(31); cmd.u64(32);
+  cmd.u8v(7); cmd.u64(44); cmd.u32(2); cmd.str("l_umts"); cmd.u64(31); cmd.u64(33);
+  // Bind groups: bg0_u(50), bg0_um(51), bg1_r8(52), bg1_rgba_samp(53).
+  cmd.u8v(8); cmd.u64(50); cmd.u64(30); cmd.u32(1); cmd.str("bg0_u");
+  cmd.u32(0); cmd.u64(11); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0);
+  cmd.u8v(8); cmd.u64(51); cmd.u64(31); cmd.u32(2); cmd.str("bg0_um");
+  cmd.u32(0); cmd.u64(11); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0);
+  cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(16); cmd.u64(0);
+  cmd.u8v(8); cmd.u64(52); cmd.u64(32); cmd.u32(1); cmd.str("bg1_r8");
+  cmd.u32(0); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(17); cmd.u64(0);
+  cmd.u8v(8); cmd.u64(53); cmd.u64(33); cmd.u32(2); cmd.str("bg1_rs");
+  cmd.u32(0); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(18); cmd.u64(0);
+  cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(15);
+  flushCmd();
+
+  // Populate viewport UBO (256, 256, 0, 0) and a simple valid quad instance in VBO.
+  const uboF32 = new Float32Array(mem.buffer, 460000, 4);
+  uboF32[0] = 256; uboF32[1] = 256; uboF32[2] = 0; uboF32[3] = 0;
+  let err = exec.writeDirect(0, 11, 0, 460000, 16, 0, 0);
+  if (err) throw new Error("writeDirect ubo failed: " + err);
+  const vboF32 = new Float32Array(mem.buffer, 462000, 24);
+  vboF32.set([4, 4, 32, 32, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0]);
+  err = exec.writeDirect(0, 10, 0, 462000, 96, 0, 0);
+  if (err) throw new Error("writeDirect vbo failed: " + err);
+
+  const pipelines = [];
+  cmd.reset();
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    const meta = shadersMod.PROGRAMS[key];
+    const hasMask = meta.samplers.some((s) => s.group === 0 && s.binding === 1);
+    const hasG1 = meta.samplers.some((s) => s.group === 1);
+    const hasSamp = meta.samplers.some((s) => s.needsSampler);
+    let layoutH = 40;
+    let bg0 = 50;
+    let bg1 = 0;
+    if (hasMask && !hasG1) { layoutH = 41; bg0 = 51; }
+    else if (!hasMask && hasG1) { layoutH = 42; bg0 = 50; bg1 = 52; }
+    else if (hasMask && hasG1 && !hasSamp) { layoutH = 43; bg0 = 51; bg1 = 52; }
+    else if (hasMask && hasG1 && hasSamp) { layoutH = 44; bg0 = 51; bg1 = 53; }
+    const pipeH = 100 + i;
+    encodePipeline(cmd, pipeH, layoutH, 20, meta.premultiplied ? 0 : 1, meta);
+    pipelines.push({ key, pipeH, bg0, bg1 });
+  }
+  return { cmd, flushCmd, pipelines, syncArgOff, syncOutOff, setU64Mem };
+}
+
+function submitDraws(ctx, seq, drawList, cmdBase = 1000) {
+  const { cmd, flushCmd } = ctx;
+  cmd.reset();
+  const encH = cmdBase + seq * 4;
+  const passH = encH + 1;
+  const cbH = encH + 2;
+  cmd.u8v(10); cmd.u64(encH);
+  cmd.u8v(26); cmd.u64(passH); cmd.u64(encH); cmd.u64(19);
+  cmd.u8v(0); cmd.u8v(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("bench");
+  for (let i = 0; i < drawList.length; i += 1) {
+    const p = drawList[i];
+    cmd.u8v(27); cmd.u64(passH); cmd.u64(p.pipeH);
+    cmd.u8v(28); cmd.u64(passH); cmd.u32(0); cmd.u64(p.bg0);
+    if (p.bg1 !== 0) {
+      cmd.u8v(28); cmd.u64(passH); cmd.u32(1); cmd.u64(p.bg1);
+    }
+    cmd.u8v(29); cmd.u64(passH); cmd.u32(0); cmd.u64(10); cmd.u64(0); cmd.u64(-1);
+    cmd.u8v(30); cmd.u64(passH); cmd.u32(0); cmd.u32(0); cmd.u32(256); cmd.u32(256);
+    cmd.u8v(31); cmd.u64(passH); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+  }
+  cmd.u8v(32); cmd.u64(passH);
+  cmd.u8v(33); cmd.u64(cbH); cmd.u64(encH);
+  cmd.u8v(34); cmd.u64(cbH); cmd.u64(seq);
+  cmd.u8v(21); cmd.u64(cbH);
+  cmd.u8v(20); cmd.u64(encH);
+  flushCmd();
+}
+
+function statsSummary(arr) {
+  const sorted = [...arr].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const median = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  const p95Idx = Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1);
+  return { median_ms: +median.toFixed(4), p95_ms: +sorted[p95Idx].toFixed(4) };
+}
+
+async function runBench({ canvas, variant, mode, draws, frames }) {
+  const mod = await import(variant === "a" ? "/exec_a.mjs" : "/exec_b.mjs");
+  const shaderResp = await fetch("/shader_source.wgsl");
+  if (!shaderResp.ok) throw new Error("failed to fetch /shader_source.wgsl");
+  const shaderCode = await shaderResp.text();
+  const sha = shadersMod.sha256Hex(shaderCode);
+  if (sha !== shadersMod.EXPECTED_WGSL_SHA256) {
+    throw new Error(`shader SHA-256 mismatch: ${sha} != ${shadersMod.EXPECTED_WGSL_SHA256}`);
+  }
+
+  let glRaw = null;
+  const counts = {};
+  const bump = (k) => { counts[k] = (counts[k] || 0) + 1; };
+  const origGetContext = OffscreenCanvas.prototype.getContext;
+  if (mode === "count") {
+    OffscreenCanvas.prototype.getContext = function(kind, attrs) {
+      const ctx = origGetContext.call(this, kind, attrs);
+      if (kind !== "webgl2" || !ctx) return ctx;
+      glRaw = ctx;
+      return new Proxy(ctx, {
+        get(target, prop) {
+          const val = Reflect.get(target, prop, target);
+          if (typeof val !== "function") return val;
+          return (...args) => {
+            if (prop === "getShaderParameter" && args[1] === target.COMPILE_STATUS) bump("compileStatus");
+            if (prop === "getProgramParameter" && args[1] === target.LINK_STATUS) bump("linkStatus");
+            if (prop === "getProgramParameter" && args[1] === 0x91b1) bump("completionStatus");
+            if (
+              prop === "compileShader" || prop === "linkProgram" ||
+              prop === "getShaderParameter" || prop === "getProgramParameter" ||
+              prop === "useProgram" || prop === "blendFuncSeparate" ||
+              prop === "colorMask" || prop === "activeTexture" ||
+              prop === "bindTexture" || prop === "bindSampler" ||
+              prop === "bindBufferRange" || prop === "vertexAttribPointer" ||
+              prop === "vertexAttribDivisor" || prop === "scissor" ||
+              prop === "viewport" || prop === "flush" ||
+              prop === "finish" || prop === "drawArraysInstanced"
+            ) {
+              bump(prop);
+            }
+            return val.apply(target, args);
+          };
+        },
+      });
+    };
+  } else {
+    OffscreenCanvas.prototype.getContext = function(kind, attrs) {
+      const ctx = origGetContext.call(this, kind, attrs);
+      if (kind === "webgl2" && ctx) glRaw = ctx;
+      return ctx;
+    };
+  }
+
+  const mem = { buffer: new ArrayBuffer(1048576) };
+  const exec = await openExecutor(mod, canvas, mem, false);
+  const ctx7 = setupScene(exec, mem, shaderCode, PIPELINE_KEYS);
+
+  const resetCounts = () => { for (const k of Object.keys(counts)) delete counts[k]; };
+  const snapCounts = () => ({ ...counts });
+
+  if (mode === "count") {
+    resetCounts();
+    ctx7.flushCmd();
+    submitDraws(ctx7, 1, ctx7.pipelines);
+    glRaw.finish();
+    const coldCounts = snapCounts();
+    if ((coldCounts.drawArraysInstanced || 0) < PIPELINE_KEYS.length) {
+      throw new Error("expected >=1 draw per pipeline, got " + JSON.stringify(coldCounts));
+    }
+
+    const steadyList = [];
+    for (let i = 0; i < draws; i += 1) {
+      steadyList.push(ctx7.pipelines[i % ctx7.pipelines.length]);
+    }
+    resetCounts();
+    submitDraws(ctx7, 2, steadyList);
+    const steadyCounts = snapCounts();
+    exec.dispose();
+    return { variant, mode, pipelines: PIPELINE_KEYS.length, draws, cold_counts: coldCounts, steady_counts: steadyCounts };
+  }
+
+  // Timing mode (zero Proxy overhead).
+  const tCold0 = performance.now();
+  ctx7.flushCmd();
+  submitDraws(ctx7, 1, ctx7.pipelines);
+  const coldNoFinishMs = performance.now() - tCold0;
+  glRaw.finish();
+  const coldWithFinishMs = performance.now() - tCold0;
+
+  // Warmup.
+  const steadyList = [];
+  for (let i = 0; i < draws; i += 1) {
+    steadyList.push(ctx7.pipelines[i % ctx7.pipelines.length]);
+  }
+  for (let w = 0; w < 3; w += 1) {
+    submitDraws(ctx7, 10 + w, steadyList);
+  }
+  glRaw.finish();
+
+  const frameNoFinish = [];
+  const frameWithFinish = [];
+  for (let f = 0; f < frames; f += 1) {
+    const t0 = performance.now();
+    submitDraws(ctx7, 100 + f, steadyList);
+    const dtNo = performance.now() - t0;
+    glRaw.finish();
+    const dtWith = performance.now() - t0;
+    frameNoFinish.push(dtNo);
+    frameWithFinish.push(dtWith);
+  }
+  exec.dispose();
+
+  // Separate fresh executor for 2-pipeline TTFF.
+  glRaw = null;
+  const canvas2 = new OffscreenCanvas(256, 256);
+  const mem2 = { buffer: new ArrayBuffer(1048576) };
+  const exec2 = await openExecutor(mod, canvas2, mem2, false);
+  const ctx2 = setupScene(exec2, mem2, shaderCode, TTFF_KEYS);
+  const t2 = performance.now();
+  ctx2.flushCmd();
+  submitDraws(ctx2, 1, ctx2.pipelines);
+  const ttff2NoFinishMs = performance.now() - t2;
+  glRaw.finish();
+  const ttff2WithFinishMs = performance.now() - t2;
+  exec2.dispose();
+
+  return {
+    variant,
+    mode,
+    draws,
+    frames,
+    cold_7_no_finish_ms: +coldNoFinishMs.toFixed(4),
+    cold_7_with_finish_ms: +coldWithFinishMs.toFixed(4),
+    ttff_2_no_finish_ms: +ttff2NoFinishMs.toFixed(4),
+    ttff_2_with_finish_ms: +ttff2WithFinishMs.toFixed(4),
+    steady_no_finish: statsSummary(frameNoFinish),
+    steady_with_finish: statsSummary(frameWithFinish),
+  };
+}
+
+onmessage = (ev) => {
+  const data = ev.data || {};
+  if (!data.canvas) return;
+  runBench(data)
+    .then((result) => postMessage({ type: "result", result }))
+    .catch((err) => postMessage({ type: "error", error: err && err.stack ? err.stack : String(err) }));
+};
+"""
+
+
+def extract_shader_source() -> str:
+    pipeline_go = REPO_ROOT / "internal" / "gpu" / "pipeline.go"
+    src = pipeline_go.read_text(encoding="utf-8")
+    marker = "const shaderSource = `"
+    start = src.index(marker) + len(marker)
+    end = src.index("`", start)
+    return src[start:end]
+
+
+def launch_persistent_engine(p, engine: str, user_data_dir: Path, tmp: Path):
+    hw_angle = "metal" if sys.platform == "darwin" else ("d3d11" if sys.platform == "win32" else "vulkan")
+    if engine in ("chromium-metal", "chromium-hw"):
+        return p.chromium.launch_persistent_context(
+            str(user_data_dir),
+            headless=True,
+            channel="chromium",
+            args=["--use-gl=angle", f"--use-angle={hw_angle}", "--disable-gpu-shader-disk-cache"],
+            viewport={"width": 300, "height": 300},
+            device_scale_factor=1,
+        )
+    if engine == "chromium-swiftshader":
+        return p.chromium.launch_persistent_context(
+            str(user_data_dir),
+            headless=True,
+            channel="chromium",
+            args=[
+                "--use-gl=angle",
+                "--use-angle=swiftshader",
+                "--enable-unsafe-swiftshader",
+                "--disable-gpu-shader-disk-cache",
+            ],
+            viewport={"width": 300, "height": 300},
+            device_scale_factor=1,
+        )
+    if engine == "firefox-nightly":
+        return p.firefox.launch_persistent_context(
+            str(user_data_dir),
+            headless=True,
+            env=_firefox_env(tmp),
+            viewport={"width": 300, "height": 300},
+            device_scale_factor=1,
+        )
+    if engine == "webkit":
+        return p.webkit.launch_persistent_context(
+            str(user_data_dir),
+            headless=True,
+            viewport={"width": 300, "height": 300},
+            device_scale_factor=1,
+        )
+    raise ValueError(f"unsupported bench engine: {engine}")
+
+
+def run_bench_once(p, engine: str, url: str, tmp: Path) -> dict:
+    with tempfile.TemporaryDirectory(prefix=f"ambi-bench-{engine}-") as prof_dir:
+        ctx = launch_persistent_engine(p, engine, Path(prof_dir), tmp)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page_errors: list[str] = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        try:
+            page.goto(url, wait_until="domcontentloaded")
+            page.wait_for_function("() => globalThis.__ambiBenchDone === true", timeout=150000)
+            err = page.evaluate("() => globalThis.__ambiBenchError")
+            if err or page_errors:
+                raise RuntimeError(f"bench failed ({engine} {url}): worker={err} page={page_errors}")
+            return page.evaluate("() => globalThis.__ambiBenchResult")
+        finally:
+            ctx.close()
+
+
+def pct_delta(base: float, cand: float) -> float:
+    if base == 0:
+        return 0.0
+    return round(((cand - base) / base) * 100.0, 2)
+
+
+def run_bench_mode(args: argparse.Namespace) -> int:
+    if bool(args.baseline_executor) == bool(args.baseline_ref):
+        raise SystemExit("--bench requires exactly one of --baseline-executor or --baseline-ref")
+    hw_name = "chromium-metal" if sys.platform == "darwin" else "chromium-hw"
+    engines = [e.strip() for e in args.engines.split(",") if e.strip()] if args.engines else [hw_name, "chromium-swiftshader"]
+    shader_source = extract_shader_source()
+
+    with tempfile.TemporaryDirectory(prefix="ambi-webgl2-bench-") as tmp_str:
+        tmp = Path(tmp_str)
+        if args.baseline_executor:
+            baseline_bytes = Path(args.baseline_executor).read_bytes()
+            baseline_label = args.baseline_executor
+        else:
+            baseline_bytes = subprocess.check_output(
+                ["git", "show", f"{args.baseline_ref}:internal/gpu/browser/js/webgl2_executor.mjs"],
+                cwd=str(REPO_ROOT),
+            )
+            baseline_label = args.baseline_ref
+
+        routes = {
+            "/bench": ("text/html; charset=utf-8", BENCH_HTML.encode("utf-8")),
+            "/bench_worker.mjs": ("text/javascript; charset=utf-8", BENCH_WORKER_MJS.encode("utf-8")),
+            "/webgl2_shaders_gen.mjs": ("text/javascript; charset=utf-8", WEBGL2_SHADERS_JS.read_bytes()),
+            "/shader_source.wgsl": ("text/plain; charset=utf-8", shader_source.encode("utf-8")),
+            "/exec_a.mjs": ("text/javascript; charset=utf-8", baseline_bytes),
+            "/exec_b.mjs": ("text/javascript; charset=utf-8", WEBGL2_EXECUTOR_JS.read_bytes()),
+        }
+        handler = functools.partial(CountingHandler, routes=routes)
+        report: dict = {
+            "baseline": baseline_label,
+            "candidate": str(WEBGL2_EXECUTOR_JS),
+            "rounds": args.rounds,
+            "draws": args.draws,
+            "frames": args.frames,
+            "engines": {},
+        }
+
+        with socketserver.TCPServer(("127.0.0.1", 0), handler) as httpd:
+            port = httpd.server_address[1]
+            base_url = f"http://127.0.0.1:{port}/bench"
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with sync_playwright() as p:
+                    for engine in engines:
+                        # Pass 1: Proxy call-count verification (A and B separately).
+                        cnt_a = run_bench_once(p, engine, f"{base_url}?variant=a&mode=count&draws={args.draws}&frames={args.frames}", tmp)
+                        cnt_b = run_bench_once(p, engine, f"{base_url}?variant=b&mode=count&draws={args.draws}&frames={args.frames}", tmp)
+                        # Pass 2: Clean alternating A-B-A-B timing rounds (zero Proxy).
+                        samples: dict[str, list[dict]] = {"a": [], "b": []}
+                        for r in range(args.rounds):
+                            order = ("a", "b") if r % 2 == 0 else ("b", "a")
+                            for v in order:
+                                res = run_bench_once(p, engine, f"{base_url}?variant={v}&mode=time&draws={args.draws}&frames={args.frames}", tmp)
+                                samples[v].append(res)
+
+                        def med(v: str, key: str, sub: str | None = None) -> float:
+                            vals = [s[key][sub] if sub else s[key] for s in samples[v]]
+                            return round(statistics.median(vals), 4)
+
+                        summary = {
+                            "counts": {"baseline": cnt_a, "candidate": cnt_b},
+                            "cold_7_no_finish_ms": {
+                                "baseline": med("a", "cold_7_no_finish_ms"),
+                                "candidate": med("b", "cold_7_no_finish_ms"),
+                                "delta_pct": pct_delta(med("a", "cold_7_no_finish_ms"), med("b", "cold_7_no_finish_ms")),
+                            },
+                            "cold_7_with_finish_ms": {
+                                "baseline": med("a", "cold_7_with_finish_ms"),
+                                "candidate": med("b", "cold_7_with_finish_ms"),
+                                "delta_pct": pct_delta(med("a", "cold_7_with_finish_ms"), med("b", "cold_7_with_finish_ms")),
+                            },
+                            "ttff_2_no_finish_ms": {
+                                "baseline": med("a", "ttff_2_no_finish_ms"),
+                                "candidate": med("b", "ttff_2_no_finish_ms"),
+                                "delta_pct": pct_delta(med("a", "ttff_2_no_finish_ms"), med("b", "ttff_2_no_finish_ms")),
+                            },
+                            "ttff_2_with_finish_ms": {
+                                "baseline": med("a", "ttff_2_with_finish_ms"),
+                                "candidate": med("b", "ttff_2_with_finish_ms"),
+                                "delta_pct": pct_delta(med("a", "ttff_2_with_finish_ms"), med("b", "ttff_2_with_finish_ms")),
+                            },
+                            "steady_no_finish_median_ms": {
+                                "baseline": med("a", "steady_no_finish", "median_ms"),
+                                "candidate": med("b", "steady_no_finish", "median_ms"),
+                                "delta_pct": pct_delta(med("a", "steady_no_finish", "median_ms"), med("b", "steady_no_finish", "median_ms")),
+                            },
+                            "steady_no_finish_p95_ms": {
+                                "baseline": med("a", "steady_no_finish", "p95_ms"),
+                                "candidate": med("b", "steady_no_finish", "p95_ms"),
+                                "delta_pct": pct_delta(med("a", "steady_no_finish", "p95_ms"), med("b", "steady_no_finish", "p95_ms")),
+                            },
+                            "steady_with_finish_median_ms": {
+                                "baseline": med("a", "steady_with_finish", "median_ms"),
+                                "candidate": med("b", "steady_with_finish", "median_ms"),
+                                "delta_pct": pct_delta(med("a", "steady_with_finish", "median_ms"), med("b", "steady_with_finish", "median_ms")),
+                            },
+                            "steady_with_finish_p95_ms": {
+                                "baseline": med("a", "steady_with_finish", "p95_ms"),
+                                "candidate": med("b", "steady_with_finish", "p95_ms"),
+                                "delta_pct": pct_delta(med("a", "steady_with_finish", "p95_ms"), med("b", "steady_with_finish", "p95_ms")),
+                            },
+                            "raw_samples": samples,
+                        }
+                        report["engines"][engine] = summary
+                        print(f"[bench:{engine}] {json.dumps(summary)}", flush=True)
+            finally:
+                httpd.shutdown()
+                thread.join(timeout=5)
+
+    text = json.dumps(report, indent=2)
+    if args.output:
+        Path(args.output).write_text(text + "\n", encoding="utf-8")
+    print(text)
+    return 0
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="WebGL2 fallback executor smoke gate and A/B benchmark")
+    parser.add_argument("--bench", action="store_true", help="Run alternating A/B browser benchmark")
+    parser.add_argument("--baseline-executor", default="", help="Path to baseline webgl2_executor.mjs")
+    parser.add_argument("--baseline-ref", default="", help="Git ref supplying baseline webgl2_executor.mjs")
+    parser.add_argument("--engines", default="", help="Comma-separated engine names for --bench")
+    parser.add_argument("--rounds", type=int, default=4, help="Alternating A/B rounds (default: 4)")
+    parser.add_argument("--draws", type=int, default=300, help="Steady-state draws per frame (default: 300)")
+    parser.add_argument("--frames", type=int, default=30, help="Measured frames per round (default: 30)")
+    parser.add_argument("--output", default="", help="Optional JSON output path for --bench")
+    return parser.parse_args()
+
+
 def main() -> int:
+    args = parse_args()
+    if args.bench:
+        return run_bench_mode(args)
     wasm_exec_path = find_wasm_exec()
     with tempfile.TemporaryDirectory(prefix="ambi-webgl2-exec-smoke-") as tmp_str:
         tmp = Path(tmp_str)

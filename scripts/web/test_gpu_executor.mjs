@@ -215,19 +215,47 @@ function makeMockGL2(opts = {}) {
     blitCalls: [],
     readPixelsCalls: [],
     scissorCalls: [],
+    scissorEnableCalls: [],
+    colorMaskCalls: [],
+    blendFuncCalls: [],
+    viewportCalls: [],
+    clearColorCalls: [],
     pixelStoreCalls: [],
     getErrorCalls: 0,
     currentProgram: null,
     useProgramCalls: [],
     createShaderCalls: 0,
+    compileShaderCalls: 0,
+    linkProgramCalls: 0,
+    getShaderParamCalls: 0,
+    compileStatusCalls: 0,
+    getProgramParamCalls: 0,
+    linkStatusCalls: 0,
+    completionStatusCalls: 0,
     texSubImageCalls: 0,
+    texSubImageLog: [],
+    texStorageLog: [],
     drawCalls: 0,
+    activeTextureCalls: 0,
+    activeTextureLog: [],
+    bindTextureCalls: 0,
+    bindTextureLog: [],
     bindSamplerCalls: [],
+    bindFramebufferCalls: 0,
+    bindBufferCalls: 0,
     bindRangeCalls: [],
+    attribPtrCalls: 0,
+    attribDivisorCalls: 0,
+    enableAttribCalls: 0,
+    disableAttribCalls: 0,
+    uniform1iCalls: 0,
+    uniform2fCalls: 0,
+    staticPassCalls: 0,
     unbindTexUnits: 0,
     preventedDefault: 0,
     finishCalls: 0,
     flushCalls: 0,
+    opLog: [],
   };
   const live = {
     buffers: new Set(),
@@ -244,15 +272,40 @@ function makeMockGL2(opts = {}) {
   let loseOnTexSubImage = Boolean(opts.loseOnTexSubImage);
   let loseAfterReadPixels = Boolean(opts.loseAfterReadPixels);
   let loseOnFlush = Boolean(opts.loseOnFlush);
+  let loseOnFinish = Boolean(opts.loseOnFinish);
+  let failCompile = Boolean(opts.failCompile);
+  let failCompileVertex = Boolean(opts.failCompileVertex);
+  let failCompileFragment = Boolean(opts.failCompileFragment);
+  let failLink = Boolean(opts.failLink);
+  let allComplete = opts.initialComplete !== undefined ? Boolean(opts.initialComplete) : true;
+  const programComplete = new Map();
+  const programFail = new Map();
+  const throwOnceMap = new Map();
   const errQueue = (opts.errorQueue || []).slice();
   const listeners = new Map();
   let curArrayBuf = null;
   let curUniformBuf = null;
-  let curTex = null;
+  let curActiveUnit = 0;
+  const unitTex = [null, null, null, null];
   let boundFB = null;
   let readFB = null;
   let drawFB = null;
   const fboTex = new Map();
+  const shaderStages = new WeakMap();
+  const programOrder = [];
+  const COMPLETION_STATUS_KHR = 0x91b1;
+
+  function maybeThrowOnce(name) {
+    if (!throwOnceMap.has(name)) return;
+    const entry = throwOnceMap.get(name);
+    if (entry.remaining <= 1) throwOnceMap.delete(name);
+    else entry.remaining -= 1;
+    throw new Error(entry.msg);
+  }
+
+  function currentTex() {
+    return unitTex[curActiveUnit] || null;
+  }
 
   const gl = {
     NO_ERROR: 0,
@@ -323,7 +376,16 @@ function makeMockGL2(opts = {}) {
       if (p === 0x9246) return opts.software ? "SwiftShader" : "MockGL2";
       return "";
     },
-    getExtension: (n) => (n === "WEBGL_debug_renderer_info" ? { UNMASKED_RENDERER_WEBGL: 0x9246, UNMASKED_VENDOR_WEBGL: 0x9245 } : null),
+    getExtension(n) {
+      if (n === "WEBGL_debug_renderer_info") {
+        return { UNMASKED_RENDERER_WEBGL: 0x9246, UNMASKED_VENDOR_WEBGL: 0x9245 };
+      }
+      if (n === "KHR_parallel_shader_compile") {
+        if (opts.getExtensionThrowsForParallel) throw new Error("ext boom");
+        return opts.parallelCompile ? { COMPLETION_STATUS_KHR } : null;
+      }
+      return null;
+    },
     createVertexArray() {
       const o = { id: nextID++ };
       live.vaos.add(o);
@@ -338,10 +400,13 @@ function makeMockGL2(opts = {}) {
       return o;
     },
     bindBuffer(t, b) {
+      maybeThrowOnce("bindBuffer");
+      stats.bindBufferCalls += 1;
       if (t === gl.ARRAY_BUFFER) curArrayBuf = b;
       if (t === gl.UNIFORM_BUFFER) curUniformBuf = b;
     },
     bufferData(t, size) {
+      maybeThrowOnce("bufferData");
       if (opts.bufferDataThrows) {
         throw new Error("bufferData boom");
       }
@@ -361,7 +426,9 @@ function makeMockGL2(opts = {}) {
       }
     },
     bindBufferRange(t, bp, b, off, size) {
+      maybeThrowOnce("bindBufferRange");
       stats.bindRangeCalls.push({ t, bp, id: b.id, off, size });
+      curUniformBuf = b;
     },
     deleteBuffer(o) { stats.deletedBuffers += 1; live.buffers.delete(o); },
     createTexture() {
@@ -370,28 +437,39 @@ function makeMockGL2(opts = {}) {
       return o;
     },
     bindTexture(t, tx) {
+      maybeThrowOnce("bindTexture");
+      stats.bindTextureCalls += 1;
+      stats.bindTextureLog.push({ unit: curActiveUnit, id: tx ? tx.id : null });
       if (tx === null) stats.unbindTexUnits += 1;
-      curTex = tx;
+      unitTex[curActiveUnit] = tx;
     },
     texStorage2D(t, levels, ifmt, w, h) {
       if (opts.texStorageThrows) throw new Error("texStorage boom");
-      curTex.w = w; curTex.h = h; curTex.fmt = ifmt;
-      curTex.pixels = new Uint8Array(w * h * 4);
+      const tx = currentTex();
+      stats.texStorageLog.push({ unit: curActiveUnit, id: tx ? tx.id : null });
+      tx.w = w; tx.h = h; tx.fmt = ifmt;
+      tx.pixels = new Uint8Array(w * h * 4);
     },
     texParameteri() {},
-    pixelStorei(p, v) { stats.pixelStoreCalls.push([p, v]); },
+    pixelStorei(p, v) {
+      if (p === gl.UNPACK_ALIGNMENT) maybeThrowOnce("pixelStoreUnpack");
+      if (p === gl.PACK_ALIGNMENT) maybeThrowOnce("pixelStorePack");
+      stats.pixelStoreCalls.push([p, v]);
+    },
     texSubImage2D(t, lvl, ox, oy, w, h, fmt, type, src) {
       stats.texSubImageCalls += 1;
+      const tx = currentTex();
+      stats.texSubImageLog.push({ unit: curActiveUnit, id: tx ? tx.id : null });
       const u8 = src instanceof Uint8Array ? src : new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
       const bpp = fmt === gl.RED ? 1 : (type === gl.FLOAT ? 16 : 4);
       for (let r = 0; r < h; r += 1) {
         for (let c = 0; c < w; c += 1) {
-          const d = ((oy + r) * curTex.w + (ox + c)) * 4;
+          const d = ((oy + r) * tx.w + (ox + c)) * 4;
           const s = (r * w + c) * bpp;
-          curTex.pixels[d] = u8[s];
-          curTex.pixels[d + 1] = bpp >= 4 ? u8[s + 1] : 0;
-          curTex.pixels[d + 2] = bpp >= 4 ? u8[s + 2] : 0;
-          curTex.pixels[d + 3] = bpp >= 4 ? u8[s + 3] : 255;
+          tx.pixels[d] = u8[s];
+          tx.pixels[d + 1] = bpp >= 4 ? u8[s + 1] : 0;
+          tx.pixels[d + 2] = bpp >= 4 ? u8[s + 2] : 0;
+          tx.pixels[d + 3] = bpp >= 4 ? u8[s + 3] : 255;
         }
       }
       if (loseOnTexSubImage) {
@@ -408,15 +486,29 @@ function makeMockGL2(opts = {}) {
     samplerParameteri() {
       if (opts.samplerParamThrows) throw new Error("samplerParam boom");
     },
-    bindSampler(unit, s) { stats.bindSamplerCalls.push({ unit, s }); },
+    bindSampler(unit, s) {
+      maybeThrowOnce("bindSampler");
+      stats.bindSamplerCalls.push({ unit, s });
+    },
     deleteSampler(o) { stats.deletedSamplers += 1; live.samplers.delete(o); },
-    activeTexture() {},
+    activeTexture(t) {
+      const u = t - gl.TEXTURE0;
+      if (u === 0) maybeThrowOnce("activeTexture0");
+      maybeThrowOnce("activeTexture");
+      stats.activeTextureCalls += 1;
+      stats.activeTextureLog.push(u);
+      curActiveUnit = u;
+    },
     createFramebuffer() {
       const o = { id: nextID++ };
       live.fbos.add(o);
       return o;
     },
     bindFramebuffer(t, fb) {
+      if (t === gl.FRAMEBUFFER) maybeThrowOnce("bindFramebuffer");
+      if (t === gl.READ_FRAMEBUFFER) maybeThrowOnce("bindReadFramebuffer");
+      if (t === gl.DRAW_FRAMEBUFFER) maybeThrowOnce("bindDrawFramebuffer");
+      stats.bindFramebufferCalls += 1;
       if (t === gl.FRAMEBUFFER) { boundFB = fb; readFB = fb; drawFB = fb; }
       else if (t === gl.READ_FRAMEBUFFER) readFB = fb;
       else if (t === gl.DRAW_FRAMEBUFFER) drawFB = fb;
@@ -453,63 +545,173 @@ function makeMockGL2(opts = {}) {
         lost = true;
       }
     },
-    viewport() {},
-    scissor(x, y, w, h) { stats.scissorCalls.push([x, y, w, h]); },
-    enable() {},
-    disable() {},
-    colorMask() {},
-    blendEquationSeparate() {},
-    blendFuncSeparate() {},
-    clearColor() {},
+    viewport(...args) {
+      maybeThrowOnce("viewport");
+      stats.viewportCalls.push(args);
+    },
+    scissor(x, y, w, h) {
+      maybeThrowOnce("scissor");
+      stats.scissorCalls.push([x, y, w, h]);
+    },
+    enable(cap) {
+      if (cap === gl.SCISSOR_TEST) {
+        maybeThrowOnce("scissorEnable");
+        stats.scissorEnableCalls.push(true);
+      } else {
+        maybeThrowOnce("staticPass");
+        stats.staticPassCalls += 1;
+      }
+    },
+    disable(cap) {
+      if (cap === gl.SCISSOR_TEST) {
+        maybeThrowOnce("scissorDisable");
+        stats.scissorEnableCalls.push(false);
+      } else {
+        maybeThrowOnce("staticPass");
+        stats.staticPassCalls += 1;
+      }
+    },
+    colorMask(...args) {
+      maybeThrowOnce("colorMask");
+      stats.colorMaskCalls.push(args);
+    },
+    blendEquationSeparate() {
+      maybeThrowOnce("staticPass");
+      stats.staticPassCalls += 1;
+    },
+    blendFuncSeparate(...args) {
+      maybeThrowOnce("blendFunc");
+      stats.blendFuncCalls.push(args);
+    },
+    clearColor(...args) {
+      maybeThrowOnce("clearColor");
+      stats.clearColorCalls.push(args);
+    },
     clear() {},
-    createShader() {
+    createShader(stage) {
       stats.createShaderCalls += 1;
+      if (opts.loseOnCreateShader) lost = true;
+      if (opts.returnNullCreateShader) return null;
       if (opts.throwOnSecondCreateShader && stats.createShaderCalls === 2) {
         throw new Error("createShader2 boom");
       }
-      const o = { id: nextID++, kind: 0 };
+      const o = { id: nextID++, stage };
+      shaderStages.set(o, stage);
       live.shaders.add(o);
       return o;
     },
     shaderSource() {},
-    compileShader() {},
-    getShaderParameter: (sh) => !(opts.failCompile && sh),
-    getShaderInfoLog: () => (opts.failCompile ? "compile boom" : ""),
+    compileShader() { stats.compileShaderCalls += 1; },
+    getShaderParameter(sh, pname) {
+      stats.getShaderParamCalls += 1;
+      if (pname === gl.COMPILE_STATUS) stats.compileStatusCalls += 1;
+      stats.opLog.push("getShaderParameter");
+      if (opts.loseOnCompileStatus) {
+        lost = true;
+        return false;
+      }
+      const stage = shaderStages.get(sh);
+      if (failCompile) return false;
+      if (failCompileVertex && stage === gl.VERTEX_SHADER) return false;
+      if (failCompileFragment && stage === gl.FRAGMENT_SHADER) return false;
+      return Boolean(sh);
+    },
+    getShaderInfoLog(sh) {
+      if (opts.emptyInfoLog) return "";
+      const stage = shaderStages.get(sh);
+      if (failCompile || (failCompileVertex && stage === gl.VERTEX_SHADER) || (failCompileFragment && stage === gl.FRAGMENT_SHADER)) {
+        return "compile boom";
+      }
+      return "";
+    },
     deleteShader(o) { stats.deletedShaders += 1; live.shaders.delete(o); },
     createProgram() {
+      if (opts.loseOnCreateProgram) lost = true;
+      if (opts.returnNullCreateProgram) return null;
       const o = { id: nextID++ };
       live.programs.add(o);
+      programOrder.push(o);
       return o;
     },
     attachShader() {},
-    linkProgram() {},
-    getProgramParameter: () => !opts.failLink,
-    getProgramInfoLog: () => (opts.failLink ? "link boom" : ""),
+    linkProgram() { stats.linkProgramCalls += 1; },
+    getProgramParameter(p, pname) {
+      stats.getProgramParamCalls += 1;
+      if (pname === COMPLETION_STATUS_KHR) {
+        maybeThrowOnce("completionStatus");
+        stats.completionStatusCalls += 1;
+        stats.opLog.push("completionStatus");
+        return programComplete.has(p) ? programComplete.get(p) : allComplete;
+      }
+      if (pname === gl.LINK_STATUS) {
+        maybeThrowOnce("linkStatus");
+        stats.linkStatusCalls += 1;
+        stats.opLog.push("linkStatus");
+        if (opts.loseOnLinkStatus) {
+          lost = true;
+          return false;
+        }
+        if (programFail.has(p)) return !programFail.get(p);
+        return !(failLink || failCompile || failCompileVertex || failCompileFragment);
+      }
+      return true;
+    },
+    getProgramInfoLog: () => (opts.emptyInfoLog ? "" : (failLink ? "link boom" : "")),
     deleteProgram(o) { stats.deletedPrograms += 1; live.programs.delete(o); },
-    getUniformBlockIndex: () => 0,
+    getUniformBlockIndex() {
+      if (opts.loseOnGetUniformBlockIndex) {
+        lost = true;
+        return gl.INVALID_INDEX;
+      }
+      if (opts.returnInvalidBlockIndex) return gl.INVALID_INDEX;
+      return 0;
+    },
     uniformBlockBinding() {},
     useProgram(p) {
+      maybeThrowOnce("useProgram");
       stats.currentProgram = p;
       stats.useProgramCalls.push(p ? p.id : null);
     },
-    getUniformLocation: () => ({ id: nextID++ }),
+    getUniformLocation() {
+      if (opts.loseOnGetUniformLocation) {
+        lost = true;
+        return null;
+      }
+      if (opts.returnNullUniformLocation) return null;
+      return { id: nextID++ };
+    },
     uniform1i() {
+      stats.uniform1iCalls += 1;
       if (opts.throwOnUniform1i) throw new Error("uniform1i boom");
     },
-    uniform2f() {},
-    vertexAttribPointer() {},
-    vertexAttribDivisor() {},
-    enableVertexAttribArray() {},
-    disableVertexAttribArray() {},
+    uniform2f() { stats.uniform2fCalls += 1; },
+    vertexAttribPointer() {
+      maybeThrowOnce("vertexAttribPointer");
+      stats.attribPtrCalls += 1;
+    },
+    vertexAttribDivisor() {
+      maybeThrowOnce("vertexAttribDivisor");
+      stats.attribDivisorCalls += 1;
+    },
+    enableVertexAttribArray() { stats.enableAttribCalls += 1; },
+    disableVertexAttribArray() { stats.disableAttribCalls += 1; },
     drawArraysInstanced() { stats.drawCalls += 1; },
     flush() {
       stats.flushCalls += 1;
+      stats.opLog.push("flush");
       if (loseOnFlush) {
         loseOnFlush = false;
         lost = true;
       }
     },
-    finish() { stats.finishCalls += 1; },
+    finish() {
+      stats.finishCalls += 1;
+      stats.opLog.push("finish");
+      if (loseOnFinish) {
+        loseOnFinish = false;
+        lost = true;
+      }
+    },
   };
   const canvas = {
     width: 1,
@@ -533,11 +735,22 @@ function makeMockGL2(opts = {}) {
     gl,
     canvas,
     stats,
+    programOrder,
     setLost(v) { lost = Boolean(v); },
     setLoseOnBufferSubData(v) { loseOnBufferSubData = Boolean(v); },
     setLoseOnTexSubImage(v) { loseOnTexSubImage = Boolean(v); },
     setLoseAfterReadPixels(v) { loseAfterReadPixels = Boolean(v); },
     setLoseOnFlush(v) { loseOnFlush = Boolean(v); },
+    setLoseOnFinish(v) { loseOnFinish = Boolean(v); },
+    setFailCompile(v) { failCompile = Boolean(v); },
+    setFailCompileVertex(v) { failCompileVertex = Boolean(v); },
+    setFailCompileFragment(v) { failCompileFragment = Boolean(v); },
+    setFailLink(v) { failLink = Boolean(v); },
+    setAllComplete(v) { allComplete = Boolean(v); },
+    setProgramComplete(prog, v) { programComplete.set(prog, Boolean(v)); },
+    setProgramFail(prog, v) { programFail.set(prog, Boolean(v)); },
+    throwOnce(name, msg = `${name} boom`, count = 1) { throwOnceMap.set(name, { msg, remaining: count }); },
+    getActiveUnit: () => curActiveUnit,
     liveCounts: () => ({
       buffers: live.buffers.size,
       textures: live.textures.size,
@@ -1054,7 +1267,22 @@ async function testWebGL2FullBranches(gpuExecMod, gl2ExecMod, shadersMod) {
   exec.dispose();
   assertAllGLObjectsFreed(mock, "main");
 
-  // C. compileAndLinkProgram shader failure and link failure cleanup.
+  // C. Two-phase shader failure, link failure, and uniform1i throw cleanup (verified at finalize).
+  const writeCreateAndDrawBad = (cmdW, targetBuf = 10, targetTex = 11) => {
+    cmdW.reset();
+    cmdW.u8(1); cmdW.u64(targetBuf); cmdW.u64(96); cmdW.u64(0x28); cmdW.str("vbo");
+    cmdW.u8(2); cmdW.u64(targetTex); cmdW.u32(2); cmdW.u64(0x17); cmdW.u32(4); cmdW.u32(4); cmdW.u32(1); cmdW.str("rt");
+    cmdW.u8(3); cmdW.u64(12); cmdW.u64(targetTex);
+    cmdW.u8(10); cmdW.u64(13);
+    cmdW.u8(26); cmdW.u64(14); cmdW.u64(13); cmdW.u64(12); cmdW.u8(0); cmdW.u8(0); cmdW.f64(0); cmdW.f64(0); cmdW.f64(0); cmdW.f64(1); cmdW.str("bp");
+    cmdW.u8(27); cmdW.u64(14); cmdW.u64(2);
+    cmdW.u8(29); cmdW.u64(14); cmdW.u32(0); cmdW.u64(targetBuf); cmdW.u64(0); cmdW.u64(-1);
+    cmdW.u8(31); cmdW.u64(14); cmdW.u32(6); cmdW.u32(1); cmdW.u32(0); cmdW.u32(0);
+    cmdW.u8(32); cmdW.u64(14);
+    cmdW.u8(33); cmdW.u64(15); cmdW.u64(13);
+    cmdW.u8(34); cmdW.u64(15); cmdW.u64(1);
+  };
+
   const badLink = makeMockGL2({ failCompile: true });
   const lExec = gl2ExecMod.createWebGL2Executor({
     canvases: new Map([[1, badLink.canvas]]),
@@ -1069,9 +1297,15 @@ async function testWebGL2FullBranches(gpuExecMod, gl2ExecMod, shadersMod) {
   cmd.u8(9); cmd.u64(2); cmd.u64(0); cmd.u64(1); cmd.u32(2); cmd.u8(1); cmd.u64(15); cmd.u64(96); cmd.u32(6);
   cmd.str("q"); cmd.str("vs_quad"); cmd.str("fs_quad");
   for (let i = 0; i < 6; i += 1) { cmd.u64(i * 16); cmd.u32(i); }
-  assert.match(lExec.flush(0, cmd.len, stagingOff, 0), /compile failed/);
+  assert.equal(lExec.flush(0, cmd.len, stagingOff, 0), "");
+  assert.equal(badLink.stats.getShaderParamCalls, 0);
+  assert.equal(badLink.stats.getProgramParamCalls, 0);
+  writeCreateAndDrawBad(cmd);
+  assert.match(lExec.flush(0, cmd.len, stagingOff, 0), /vertex shader compile failed/);
   assert.equal(badLink.stats.deletedShaders, 2);
   assert.equal(badLink.stats.currentProgram, null);
+  assert.equal(badLink.liveCounts().programs, 0);
+  assert.equal(badLink.liveCounts().shaders, 0);
   lExec.dispose();
   assertAllGLObjectsFreed(badLink, "badCompile");
 
@@ -1084,14 +1318,21 @@ async function testWebGL2FullBranches(gpuExecMod, gl2ExecMod, shadersMod) {
   const flk = makeFakeCB();
   lkExec.open(1, flk.cb);
   await flushMicrotasks();
+  cmd.reset();
+  cmd.u8(5); cmd.u64(1); cmd.str("ok"); cmd.str(shaderCode);
+  cmd.u8(9); cmd.u64(2); cmd.u64(0); cmd.u64(1); cmd.u32(2); cmd.u8(1); cmd.u64(15); cmd.u64(96); cmd.u32(6);
+  cmd.str("q"); cmd.str("vs_quad"); cmd.str("fs_quad");
+  for (let i = 0; i < 6; i += 1) { cmd.u64(i * 16); cmd.u32(i); }
+  assert.equal(lkExec.flush(0, cmd.len, stagingOff, 0), "");
+  writeCreateAndDrawBad(cmd);
   assert.match(lkExec.flush(0, cmd.len, stagingOff, 0), /link failed/);
   assert.equal(linkBoom.stats.deletedPrograms, 1);
   assert.equal(linkBoom.stats.currentProgram, null);
   lkExec.dispose();
   assertAllGLObjectsFreed(linkBoom, "failLink");
 
-  // R2 P2: compileAndLinkProgram finally clears currentProgram when uniform1i throws after useProgram(prog),
-  // and releases vs when the second createShader throws (verified before dispose()).
+  // finalizeProgram clears currentProgram when uniform1i throws after setProgram(prog),
+  // and beginProgramCompileAndLink releases vs when the second createShader throws.
   const uniThrow = makeMockGL2({ throwOnUniform1i: true });
   const uExec = gl2ExecMod.createWebGL2Executor({
     canvases: new Map([[1, uniThrow.canvas]]),
@@ -1100,6 +1341,13 @@ async function testWebGL2FullBranches(gpuExecMod, gl2ExecMod, shadersMod) {
   });
   uExec.open(1, makeFakeCB().cb);
   await flushMicrotasks();
+  cmd.reset();
+  cmd.u8(5); cmd.u64(1); cmd.str("ok"); cmd.str(shaderCode);
+  cmd.u8(9); cmd.u64(2); cmd.u64(0); cmd.u64(1); cmd.u32(2); cmd.u8(1); cmd.u64(15); cmd.u64(96); cmd.u32(6);
+  cmd.str("q"); cmd.str("vs_quad"); cmd.str("fs_quad");
+  for (let i = 0; i < 6; i += 1) { cmd.u64(i * 16); cmd.u32(i); }
+  assert.equal(uExec.flush(0, cmd.len, stagingOff, 0), "");
+  writeCreateAndDrawBad(cmd);
   assert.match(uExec.flush(0, cmd.len, stagingOff, 0), /uniform1i boom/);
   assert.ok(uniThrow.stats.useProgramCalls.some((id) => id !== null));
   assert.equal(uniThrow.stats.currentProgram, null);
@@ -1116,6 +1364,11 @@ async function testWebGL2FullBranches(gpuExecMod, gl2ExecMod, shadersMod) {
   });
   sh2Exec.open(1, makeFakeCB().cb);
   await flushMicrotasks();
+  cmd.reset();
+  cmd.u8(5); cmd.u64(1); cmd.str("ok"); cmd.str(shaderCode);
+  cmd.u8(9); cmd.u64(2); cmd.u64(0); cmd.u64(1); cmd.u32(2); cmd.u8(1); cmd.u64(15); cmd.u64(96); cmd.u32(6);
+  cmd.str("q"); cmd.str("vs_quad"); cmd.str("fs_quad");
+  for (let i = 0; i < 6; i += 1) { cmd.u64(i * 16); cmd.u32(i); }
   assert.match(sh2Exec.flush(0, cmd.len, stagingOff, 0), /createShader2 boom/);
   assert.equal(sh2Throw.stats.deletedShaders, 1);
   assert.equal(sh2Throw.liveCounts().shaders, 0);
@@ -1524,6 +1777,1060 @@ async function testWebGL2FullBranches(gpuExecMod, gl2ExecMod, shadersMod) {
   }
 }
 
+function encodeCreatePipeline(cmd, h, layoutH, modH, srcFactor, meta) {
+  const stride = meta.vertexAttribs[0].stride;
+  cmd.u8(9);
+  cmd.u64(h); cmd.u64(layoutH); cmd.u64(modH);
+  cmd.u32(2); cmd.u8(srcFactor); cmd.u64(15); cmd.u64(stride); cmd.u32(meta.vertexAttribs.length);
+  cmd.str(meta.key); cmd.str(meta.vertexEntry); cmd.str(meta.fragmentEntry);
+  for (const attr of meta.vertexAttribs) {
+    cmd.u64(attr.offset); cmd.u32(attr.location);
+  }
+}
+
+async function testAsyncParallelCompileAndErrorRouting(gl2ExecMod, shadersMod) {
+  const mem = { buffer: new ArrayBuffer(131072) };
+  const cmd = makeCmdWriter(mem);
+  const stagingOff = 65536;
+  const wgslSrc = fs.readFileSync(path.join(REPO_ROOT, "internal/gpu/pipeline.go"), "utf8");
+  const startTok = "const shaderSource = `";
+  const sIdx = wgslSrc.indexOf(startTok) + startTok.length;
+  const shaderCode = wgslSrc.slice(sIdx, wgslSrc.indexOf("`", sIdx));
+  const keys = Object.keys(shadersMod.PROGRAMS);
+  assert.equal(keys.length, 7);
+
+  // 1. All 7 pipelines emit concurrently with 0 sync queries, then finalize with 7 LINK_STATUS and 0 COMPILE_STATUS.
+  {
+    const m = makeMockGL2({ parallelCompile: true, initialComplete: false });
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+    for (let i = 0; i < keys.length; i += 1) {
+      encodeCreatePipeline(cmd, 10 + i, 0, 1, 1, shadersMod.PROGRAMS[keys[i]]);
+    }
+    // Duplicate key reuses the Linking programHost without recompiling.
+    encodeCreatePipeline(cmd, 99, 0, 1, 1, shadersMod.PROGRAMS[keys[0]]);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(m.stats.compileShaderCalls, 14);
+    assert.equal(m.stats.linkProgramCalls, 7);
+    assert.equal(m.stats.getShaderParamCalls, 0);
+    assert.equal(m.stats.getProgramParamCalls, 0);
+    assert.equal(m.liveCounts().shaders, 14);
+    assert.equal(m.liveCounts().programs, 7);
+
+    // Submit empty command buffer while programs are still incomplete: poll sees false and does not finalize.
+    cmd.reset();
+    cmd.u8(10); cmd.u64(50);
+    cmd.u8(33); cmd.u64(51); cmd.u64(50);
+    cmd.u8(34); cmd.u64(51); cmd.u64(1);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(m.stats.linkStatusCalls, 0);
+    assert.ok(m.stats.completionStatusCalls >= 7);
+
+    // waitIdle must execute gl.finish() before finalizing pending programs.
+    m.stats.opLog.length = 0;
+    m.setAllComplete(true);
+    e.waitIdle(7);
+    await flushMicrotasks();
+    assert.equal(fb.events.async.find((x) => x.id === 7).ok, true);
+    assert.equal(m.stats.opLog[0], "finish");
+    assert.equal(m.stats.linkStatusCalls, 7);
+    assert.equal(m.stats.compileStatusCalls, 0);
+    assert.equal(m.liveCounts().shaders, 0);
+    assert.equal(m.liveCounts().programs, 7);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "parallel_7_pipelines");
+  }
+
+  // 2. Unscoped poll discovers failure -> emits device:1 once; Release/WaitIdle/PushErrorScope do not duplicate,
+  //    and subsequent draw still throws synchronously.
+  {
+    const m = makeMockGL2({ parallelCompile: true, initialComplete: true, failLink: true });
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+    encodeCreatePipeline(cmd, 10, 0, 1, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    cmd.u8(1); cmd.u64(2); cmd.u64(96); cmd.u64(0x28); cmd.str("vbo");
+    cmd.u8(2); cmd.u64(3); cmd.u32(2); cmd.u64(0x17); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("rt");
+    cmd.u8(3); cmd.u64(4); cmd.u64(3);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+
+    // Empty submit triggers poll -> finalize -> handleProgramFailure("poll") -> 1 device:1.
+    cmd.reset();
+    cmd.u8(10); cmd.u64(20);
+    cmd.u8(33); cmd.u64(21); cmd.u64(20);
+    cmd.u8(34); cmd.u64(21); cmd.u64(1);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(fb.events.device.filter((d) => d.kind === 1).length, 1);
+    assert.equal(m.liveCounts().programs, 0);
+    assert.equal(m.liveCounts().shaders, 0);
+
+    // WaitIdle and PushErrorScope do not double-report.
+    e.waitIdle(2);
+    await flushMicrotasks();
+    assert.equal(fb.events.async.find((x) => x.id === 2).ok, true);
+    assert.equal(e.pushErrorScope("validation"), "");
+    e.popErrorScope(3);
+    await flushMicrotasks();
+    assert.equal(fb.events.async.find((x) => x.id === 3).ok, true);
+    assert.equal(fb.events.device.filter((d) => d.kind === 1).length, 1);
+
+    // Drawing the already-failed pipeline without a scope still throws synchronously.
+    cmd.reset();
+    cmd.u8(10); cmd.u64(30);
+    cmd.u8(26); cmd.u64(31); cmd.u64(30); cmd.u64(4); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("p");
+    cmd.u8(27); cmd.u64(31); cmd.u64(10);
+    cmd.u8(29); cmd.u64(31); cmd.u32(0); cmd.u64(2); cmd.u64(0); cmd.u64(-1);
+    cmd.u8(31); cmd.u64(31); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+    cmd.u8(32); cmd.u64(31);
+    cmd.u8(33); cmd.u64(32); cmd.u64(30);
+    cmd.u8(34); cmd.u64(32); cmd.u64(2);
+    assert.match(e.flush(0, cmd.len, stagingOff, 0), /link failed/);
+
+    // Release already-failed pipeline does not duplicate device:1.
+    cmd.reset();
+    cmd.u8(19); cmd.u64(10);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(fb.events.device.filter((d) => d.kind === 1).length, 1);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "poll_fail_once");
+  }
+
+  // 3. Active validation ErrorScope captures compile/link failure across draw & repeat draw & second scope;
+  //    flush() returns "" and skips drawArraysInstanced without poisoning device.
+  {
+    const m = makeMockGL2({ parallelCompile: true, initialComplete: true, failLink: true });
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    assert.equal(e.pushErrorScope("validation"), "");
+    cmd.reset();
+    cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+    encodeCreatePipeline(cmd, 10, 0, 1, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    cmd.u8(1); cmd.u64(2); cmd.u64(96); cmd.u64(0x28); cmd.str("vbo");
+    cmd.u8(2); cmd.u64(3); cmd.u32(2); cmd.u64(0x17); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("rt");
+    cmd.u8(3); cmd.u64(4); cmd.u64(3);
+    cmd.u8(10); cmd.u64(20);
+    cmd.u8(26); cmd.u64(21); cmd.u64(20); cmd.u64(4); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("p");
+    cmd.u8(27); cmd.u64(21); cmd.u64(10);
+    cmd.u8(29); cmd.u64(21); cmd.u32(0); cmd.u64(2); cmd.u64(0); cmd.u64(-1);
+    cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+    cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0); // repeated draw with appliedPipe===null
+    cmd.u8(32); cmd.u64(21);
+    cmd.u8(33); cmd.u64(22); cmd.u64(20);
+    cmd.u8(34); cmd.u64(22); cmd.u64(1);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(m.stats.drawCalls, 0);
+    assert.equal(fb.events.device.length, 0);
+    e.popErrorScope(10);
+    await flushMicrotasks();
+    const s1 = fb.events.async.find((x) => x.id === 10);
+    assert.equal(s1.ok, false);
+    assert.match(s1.payload, /link failed/);
+
+    // Second independent validation scope re-drawing the same bad pipeline also captures the error.
+    assert.equal(e.pushErrorScope("validation"), "");
+    cmd.reset();
+    cmd.u8(10); cmd.u64(30);
+    cmd.u8(26); cmd.u64(31); cmd.u64(30); cmd.u64(4); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("p2");
+    cmd.u8(27); cmd.u64(31); cmd.u64(10);
+    cmd.u8(31); cmd.u64(31); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+    cmd.u8(32); cmd.u64(31);
+    cmd.u8(33); cmd.u64(32); cmd.u64(30);
+    cmd.u8(34); cmd.u64(32); cmd.u64(2);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    e.popErrorScope(11);
+    await flushMicrotasks();
+    assert.equal(fb.events.async.find((x) => x.id === 11).ok, false);
+    assert.equal(fb.events.device.length, 0);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "scope_capture_draw");
+  }
+
+  // 4. Unmatched OOM scope + pre-batch poll fail + same-batch draw: only 1 device:1, OOM scope stays ok.
+  {
+    const m = makeMockGL2({ parallelCompile: true, initialComplete: true, failLink: true });
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    assert.equal(e.pushErrorScope("out-of-memory"), "");
+    cmd.reset();
+    cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+    encodeCreatePipeline(cmd, 10, 0, 1, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    cmd.u8(2); cmd.u64(3); cmd.u32(2); cmd.u64(0x17); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("rt");
+    cmd.u8(3); cmd.u64(4); cmd.u64(3);
+    cmd.u8(10); cmd.u64(20);
+    cmd.u8(26); cmd.u64(21); cmd.u64(20); cmd.u64(4); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("p");
+    cmd.u8(27); cmd.u64(21); cmd.u64(10);
+    cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+    cmd.u8(32); cmd.u64(21);
+    cmd.u8(33); cmd.u64(22); cmd.u64(20);
+    cmd.u8(34); cmd.u64(22); cmd.u64(1);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(fb.events.device.filter((d) => d.kind === 1).length, 1);
+    e.popErrorScope(12);
+    await flushMicrotasks();
+    assert.equal(fb.events.async.find((x) => x.id === 12).ok, true);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "oom_scope_single_uncaptured");
+  }
+
+  // 5. destroyHost unconditionally finalizes Linking pipeline before deleting (with & without scope, with & without ext).
+  for (const useExt of [false, true]) {
+    for (const withScope of [false, true]) {
+      const m = makeMockGL2({ parallelCompile: useExt, initialComplete: false, failLink: true });
+      const fb = makeFakeCB();
+      const e = gl2ExecMod.createWebGL2Executor({
+        canvases: new Map([[1, m.canvas]]),
+        getWasmMemory: () => mem,
+        shaders: shadersMod,
+      });
+      e.open(1, fb.cb);
+      await flushMicrotasks();
+      if (withScope) assert.equal(e.pushErrorScope("validation"), "");
+      cmd.reset();
+      cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+      encodeCreatePipeline(cmd, 10, 0, 1, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+      cmd.u8(19); cmd.u64(10); // immediate release while still Linking
+      assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+      assert.equal(m.liveCounts().programs, 0);
+      assert.equal(m.liveCounts().shaders, 0);
+      if (withScope) {
+        assert.equal(fb.events.device.length, 0);
+        e.popErrorScope(20);
+        await flushMicrotasks();
+        assert.equal(fb.events.async.find((x) => x.id === 20).ok, false);
+      } else {
+        assert.equal(fb.events.device.filter((d) => d.kind === 1).length, 1);
+      }
+      e.dispose();
+      assertAllGLObjectsFreed(m, `destroy_linking_ext${useExt}_scope${withScope}`);
+    }
+  }
+
+  // 6. waitIdle with multiple bad pending pipelines settles all and throws first error (unscoped) or captures (scoped).
+  {
+    const m = makeMockGL2({ failCompileFragment: true });
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+    encodeCreatePipeline(cmd, 10, 0, 1, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    encodeCreatePipeline(cmd, 11, 0, 1, 1, shadersMod.PROGRAMS["vs_shadow:fs_shadow"]);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    e.waitIdle(30);
+    await flushMicrotasks();
+    const r = fb.events.async.find((x) => x.id === 30);
+    assert.equal(r.ok, false);
+    assert.match(r.payload, /fragment shader compile failed/);
+    assert.equal(m.liveCounts().shaders, 0);
+    assert.equal(m.liveCounts().programs, 0);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "waitIdle_multi_bad_unscoped");
+  }
+  {
+    const m = makeMockGL2({ failLink: true });
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    assert.equal(e.pushErrorScope("validation"), "");
+    cmd.reset();
+    cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+    encodeCreatePipeline(cmd, 10, 0, 1, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    e.waitIdle(31);
+    await flushMicrotasks();
+    assert.equal(fb.events.async.find((x) => x.id === 31).ok, true);
+    e.popErrorScope(32);
+    await flushMicrotasks();
+    assert.equal(fb.events.async.find((x) => x.id === 32).ok, false);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "waitIdle_bad_scoped");
+  }
+
+  // 7. pushErrorScope/popErrorScope finalize pending programs properly without leaking into the new scope.
+  {
+    const m = makeMockGL2({ failLink: true });
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+    encodeCreatePipeline(cmd, 10, 0, 1, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(e.pushErrorScope("validation"), ""); // drains old bad pipeline to device:1
+    assert.equal(fb.events.device.filter((d) => d.kind === 1).length, 1);
+    e.popErrorScope(40);
+    await flushMicrotasks();
+    assert.equal(fb.events.async.find((x) => x.id === 40).ok, true);
+
+    assert.equal(e.pushErrorScope("validation"), "");
+    cmd.reset();
+    encodeCreatePipeline(cmd, 11, 0, 1, 1, shadersMod.PROGRAMS["vs_shadow:fs_shadow"]);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    e.popErrorScope(41); // captures new bad pipeline in this scope
+    await flushMicrotasks();
+    assert.equal(fb.events.async.find((x) => x.id === 41).ok, false);
+    assert.equal(fb.events.device.filter((d) => d.kind === 1).length, 1);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "scope_push_pop_finalize");
+  }
+
+  // 8. finalizeProgram / beginProgramCompileAndLink null & invalid-resource & exception & context-lost matrix.
+  const allocCases = [
+    { name: "null_shader_alive", opts: { returnNullCreateShader: true }, match: /failed to allocate/ },
+    { name: "null_prog_alive", opts: { returnNullCreateProgram: true }, match: /failed to allocate/ },
+    { name: "null_shader_lost", opts: { returnNullCreateShader: true, loseOnCreateShader: true }, match: /context lost/, expectLost: true },
+    { name: "null_prog_lost", opts: { returnNullCreateProgram: true, loseOnCreateProgram: true }, match: /context lost/, expectLost: true },
+  ];
+  for (const tc of allocCases) {
+    const m = makeMockGL2(tc.opts);
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+    encodeCreatePipeline(cmd, 10, 0, 1, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    assert.match(e.flush(0, cmd.len, stagingOff, 0), tc.match, tc.name);
+    if (tc.expectLost) assert.equal(fb.events.device[0].kind, 2, tc.name);
+    assert.equal(m.liveCounts().programs, 0, tc.name);
+    assert.equal(m.liveCounts().shaders, 0, tc.name);
+    e.dispose();
+    assertAllGLObjectsFreed(m, tc.name);
+  }
+
+  const finCases = [
+    { name: "invalid_block_alive", opts: { returnInvalidBlockIndex: true }, match: /missing uniform block/ },
+    { name: "invalid_block_lost", opts: { loseOnGetUniformBlockIndex: true }, match: /context lost/, expectLost: true },
+    { name: "null_sampler_loc_alive", opts: { returnNullUniformLocation: true }, match: /missing sampler uniform/ },
+    { name: "null_sampler_loc_lost", opts: { loseOnGetUniformLocation: true }, match: /context lost/, expectLost: true },
+    { name: "link_status_lost", opts: { loseOnLinkStatus: true }, match: /context lost/, expectLost: true },
+    { name: "compile_status_lost", opts: { failLink: true, loseOnCompileStatus: true }, match: /context lost/, expectLost: true },
+    { name: "vs_empty_log", opts: { failCompileVertex: true, emptyInfoLog: true }, match: /vertex shader compile failed/ },
+    { name: "fs_empty_log", opts: { failCompileFragment: true, emptyInfoLog: true }, match: /fragment shader compile failed/ },
+    { name: "link_empty_log", opts: { failLink: true, emptyInfoLog: true }, match: /program link failed/ },
+  ];
+  for (const tc of finCases) {
+    const m = makeMockGL2(tc.opts);
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+    encodeCreatePipeline(cmd, 10, 0, 1, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    e.waitIdle(60);
+    await flushMicrotasks();
+    const r = fb.events.async.find((x) => x.id === 60);
+    assert.equal(r.ok, false, tc.name);
+    assert.match(r.payload, tc.match, tc.name);
+    if (tc.expectLost) assert.equal(fb.events.device[0].kind, 2, tc.name);
+    assert.equal(m.liveCounts().programs, 0, tc.name);
+    assert.equal(m.liveCounts().shaders, 0, tc.name);
+    e.dispose();
+    assertAllGLObjectsFreed(m, tc.name);
+  }
+
+  // completionStatus exception in poll + getExtension throwing for parallel compile + closeFence direct release of Linking.
+  {
+    const m = makeMockGL2({ parallelCompile: true, getExtensionThrowsForParallel: false, initialComplete: true });
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+    encodeCreatePipeline(cmd, 10, 0, 1, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    m.throwOnce("completionStatus", "poll status boom");
+    cmd.reset();
+    cmd.u8(10); cmd.u64(20);
+    cmd.u8(33); cmd.u64(21); cmd.u64(20);
+    cmd.u8(34); cmd.u64(21); cmd.u64(1);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(fb.events.device.filter((d) => d.kind === 1).length, 1);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "poll_completion_throw");
+  }
+  {
+    const m = makeMockGL2({ parallelCompile: true, initialComplete: true });
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+    encodeCreatePipeline(cmd, 10, 0, 1, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    m.setLost(false);
+    const origGetPP = m.gl.getProgramParameter.bind(m.gl);
+    m.gl.getProgramParameter = (p, pname) => {
+      if (pname === 0x91b1) {
+        m.setLost(true);
+        throw new Error("poll lost boom");
+      }
+      return origGetPP(p, pname);
+    };
+    cmd.reset();
+    cmd.u8(10); cmd.u64(20);
+    cmd.u8(33); cmd.u64(21); cmd.u64(20);
+    cmd.u8(34); cmd.u64(21); cmd.u64(1);
+    assert.match(e.flush(0, cmd.len, stagingOff, 0), /WebGL2 context lost/);
+    assert.equal(fb.events.device.filter((d) => d.kind === 2).length, 1);
+    assert.equal(fb.events.device.filter((d) => d.kind === 1).length, 0);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "poll_completion_throw_lost");
+  }
+  {
+    const m = makeMockGL2({ getExtensionThrowsForParallel: true });
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    assert.equal(fb.events.async[0].ok, true);
+    cmd.reset();
+    cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+    encodeCreatePipeline(cmd, 10, 0, 1, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    // Dispose without finalizing exercises closeFence direct cleanup of pendingPrograms + shaders.
+    e.dispose();
+    assertAllGLObjectsFreed(m, "close_pending_linking");
+  }
+}
+
+async function testGLStateDedupAndInvalidation(gl2ExecMod, shadersMod) {
+  const mem = { buffer: new ArrayBuffer(131072) };
+  const cmd = makeCmdWriter(mem);
+  const stagingOff = 65536;
+  const stagingU8 = new Uint8Array(mem.buffer, stagingOff);
+  const syncArgOff = 98304;
+  const syncOutOff = 99328;
+  const syncArgDV = new DataView(mem.buffer, syncArgOff, 64);
+  const writeU64 = (dv, off, v) => { dv.setUint32(off, v >>> 0, true); dv.setUint32(off + 4, 0, true); };
+  const wgslSrc = fs.readFileSync(path.join(REPO_ROOT, "internal/gpu/pipeline.go"), "utf8");
+  const startTok = "const shaderSource = `";
+  const sIdx = wgslSrc.indexOf(startTok) + startTok.length;
+  const shaderCode = wgslSrc.slice(sIdx, wgslSrc.indexOf("`", sIdx));
+
+  // 1. Steady-state draw dedup, uboSlots tuple discrimination (same glBuf diff offset/size), and Present flush gating.
+  {
+    const m = makeMockGL2();
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    writeU64(syncArgDV, 0, 100); writeU64(syncArgDV, 8, 1);
+    assert.equal(e.syncCall(1, syncArgOff, 16, syncOutOff, 64), 0);
+    writeU64(syncArgDV, 0, 100); syncArgDV.setUint32(8, 2, true); syncArgDV.setUint32(12, 1, true);
+    writeU64(syncArgDV, 16, 0x10); syncArgDV.setUint32(24, 32, true); syncArgDV.setUint32(28, 32, true);
+    assert.equal(e.syncCall(3, syncArgOff, 32, syncOutOff, 64), 0);
+    writeU64(syncArgDV, 0, 100); writeU64(syncArgDV, 8, 200);
+    assert.equal(e.syncCall(5, syncArgOff, 16, syncOutOff, 64), 4);
+
+    cmd.reset();
+    cmd.u8(1); cmd.u64(1); cmd.u64(192); cmd.u64(0x28); cmd.str("vbo");
+    cmd.u8(1); cmd.u64(2); cmd.u64(1024); cmd.u64(0x48); cmd.str("ubo");
+    cmd.u8(2); cmd.u64(3); cmd.u32(4); cmd.u64(0x06); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("mask");
+    cmd.u8(3); cmd.u64(4); cmd.u64(3);
+    cmd.u8(3); cmd.u64(5); cmd.u64(200);
+    cmd.u8(5); cmd.u64(6); cmd.str("wgsl"); cmd.str(shaderCode);
+    cmd.u8(6); cmd.u64(7); cmd.u32(2); cmd.str("g0");
+    cmd.u32(0); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+    cmd.u32(1); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+    cmd.u8(7); cmd.u64(8); cmd.u32(1); cmd.str("l0"); cmd.u64(7);
+    encodeCreatePipeline(cmd, 9, 8, 6, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    cmd.u8(8); cmd.u64(10); cmd.u64(7); cmd.u32(2); cmd.str("bgA");
+    cmd.u32(0); cmd.u64(2); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0);
+    cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(4); cmd.u64(0);
+    cmd.u8(8); cmd.u64(11); cmd.u64(7); cmd.u32(2); cmd.str("bgDiffOff");
+    cmd.u32(0); cmd.u64(2); cmd.u64(256); cmd.u64(256); cmd.u64(0); cmd.u64(0);
+    cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(4); cmd.u64(0);
+    cmd.u8(8); cmd.u64(12); cmd.u64(7); cmd.u32(2); cmd.str("bgDiffSize");
+    cmd.u32(0); cmd.u64(2); cmd.u64(256); cmd.u64(512); cmd.u64(0); cmd.u64(0);
+    cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(4); cmd.u64(0);
+    cmd.u8(10); cmd.u64(20);
+    cmd.u8(26); cmd.u64(21); cmd.u64(20); cmd.u64(5); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("p");
+    cmd.u8(27); cmd.u64(21); cmd.u64(9);
+    cmd.u8(28); cmd.u64(21); cmd.u32(0); cmd.u64(10);
+    cmd.u8(29); cmd.u64(21); cmd.u32(0); cmd.u64(1); cmd.u64(0); cmd.u64(-1);
+    cmd.u8(30); cmd.u64(21); cmd.u32(0); cmd.u32(0); cmd.u32(8); cmd.u32(8);
+    cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+    cmd.u8(30); cmd.u64(21); cmd.u32(0); cmd.u32(0); cmd.u32(8); cmd.u32(8); // identical scissor dedup
+    cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0); // identical draw dedup
+    cmd.u8(28); cmd.u64(21); cmd.u32(0); cmd.u64(11); // same glBuf, diff offset -> must rebind
+    cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+    cmd.u8(28); cmd.u64(21); cmd.u32(0); cmd.u64(12); // same glBuf, same offset, diff size -> must rebind
+    cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+    cmd.u8(32); cmd.u64(21);
+    cmd.u8(33); cmd.u64(22); cmd.u64(20);
+    cmd.u8(34); cmd.u64(22); cmd.u64(1);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(m.stats.drawCalls, 4);
+    assert.equal(m.stats.bindRangeCalls.length, 3);
+    assert.equal(m.stats.blendFuncCalls.length, 1);
+    assert.equal(m.stats.attribPtrCalls, 6);
+    assert.equal(m.stats.attribDivisorCalls, 6);
+    assert.equal(m.stats.scissorCalls.length, 1);
+    assert.equal(m.stats.viewportCalls.length, 1);
+    assert.equal(m.stats.staticPassCalls, 5);
+    // Double Present after flush: first does 0 flush (execSubmit already flushed), second also does 0.
+    const flushesAfterSubmit = m.stats.flushCalls;
+    writeU64(syncArgDV, 0, 100);
+    assert.equal(e.syncCall(6, syncArgOff, 8, syncOutOff, 64), 4);
+    assert.equal(e.syncCall(6, syncArgOff, 8, syncOutOff, 64), 4);
+    assert.equal(m.stats.flushCalls, flushesAfterSubmit);
+
+    // Resize surface invalidates viewport cache so next pass re-emits viewport.
+    writeU64(syncArgDV, 0, 100); syncArgDV.setUint32(8, 2, true); syncArgDV.setUint32(12, 1, true);
+    writeU64(syncArgDV, 16, 0x10); syncArgDV.setUint32(24, 64, true); syncArgDV.setUint32(28, 32, true);
+    assert.equal(e.syncCall(3, syncArgOff, 32, syncOutOff, 64), 0);
+    writeU64(syncArgDV, 0, 100); writeU64(syncArgDV, 8, 201);
+    assert.equal(e.syncCall(5, syncArgOff, 16, syncOutOff, 64), 4);
+    cmd.reset();
+    cmd.u8(3); cmd.u64(202); cmd.u64(201);
+    cmd.u8(10); cmd.u64(30);
+    cmd.u8(26); cmd.u64(31); cmd.u64(30); cmd.u64(202); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("r");
+    cmd.u8(32); cmd.u64(31);
+    cmd.u8(33); cmd.u64(32); cmd.u64(30);
+    cmd.u8(34); cmd.u64(32); cmd.u64(2);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.deepEqual(m.stats.viewportCalls[1], [0, 0, 64, 32]);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "state_dedup_and_viewport");
+  }
+
+  // 2. P1-3 regression: activeTexUnit === -1 sentinel after throw forces activeTexture(TEXTURE0)
+  //    in both OP_CREATE_TEXTURE and uploadTexture2D instead of corrupting texture unit 1.
+  {
+    const m = makeMockGL2();
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(2); cmd.u64(1); cmd.u32(2); cmd.u64(0x17); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("t1");
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+
+    stagingU8.set(new Uint8Array(16).fill(9), 0);
+    const metaOff = 48000;
+    const metaDV = new DataView(mem.buffer, metaOff, 40);
+    metaDV.setUint32(0, 0, true); metaDV.setUint32(4, 0, true); metaDV.setUint32(8, 0, true);
+    metaDV.setUint32(12, 8, true); metaDV.setUint32(16, 0, true);
+    metaDV.setUint32(20, 2, true); metaDV.setUint32(24, 2, true); metaDV.setUint32(28, 1, true);
+    writeU64(metaDV, 32, 0);
+    // Draw vs_image:fs_image (binds unit 0 then unit 1) and fail activeTexture(TEXTURE0)
+    // in resetGLPassState so real GL stays on unit 1 while glState.activeTexUnit === -1.
+    cmd.reset();
+    cmd.u8(1); cmd.u64(5); cmd.u64(96); cmd.u64(0x28); cmd.str("vbo");
+    cmd.u8(2); cmd.u64(6); cmd.u32(2); cmd.u64(0x17); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("img");
+    cmd.u8(2); cmd.u64(7); cmd.u32(4); cmd.u64(0x06); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("msk");
+    cmd.u8(4); cmd.u64(8); cmd.u8(0); cmd.str("smp");
+    cmd.u8(3); cmd.u64(9); cmd.u64(7);
+    cmd.u8(3); cmd.u64(10); cmd.u64(6);
+    cmd.u8(5); cmd.u64(11); cmd.str("wgsl"); cmd.str(shaderCode);
+    cmd.u8(6); cmd.u64(12); cmd.u32(2); cmd.str("g0");
+    cmd.u32(0); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+    cmd.u32(1); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+    cmd.u8(6); cmd.u64(13); cmd.u32(2); cmd.str("g1");
+    cmd.u32(0); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+    cmd.u32(1); cmd.u64(2); cmd.u8(0); cmd.u8(0); cmd.u8(1);
+    cmd.u8(7); cmd.u64(14); cmd.u32(2); cmd.str("l"); cmd.u64(12); cmd.u64(13);
+    cmd.u8(1); cmd.u64(15); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo");
+    cmd.u8(8); cmd.u64(16); cmd.u64(12); cmd.u32(2); cmd.str("bg0");
+    cmd.u32(0); cmd.u64(15); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0);
+    cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(9); cmd.u64(0);
+    cmd.u8(8); cmd.u64(17); cmd.u64(13); cmd.u32(2); cmd.str("bg1");
+    cmd.u32(0); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(10); cmd.u64(0);
+    cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(8);
+    encodeCreatePipeline(cmd, 18, 14, 11, 1, shadersMod.PROGRAMS["vs_image:fs_image"]);
+    cmd.u8(10); cmd.u64(20);
+    cmd.u8(26); cmd.u64(21); cmd.u64(20); cmd.u64(10); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("p");
+    cmd.u8(27); cmd.u64(21); cmd.u64(18);
+    cmd.u8(28); cmd.u64(21); cmd.u32(0); cmd.u64(16);
+    cmd.u8(28); cmd.u64(21); cmd.u32(1); cmd.u64(17);
+    cmd.u8(29); cmd.u64(21); cmd.u32(0); cmd.u64(5); cmd.u64(0); cmd.u64(-1);
+    cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+    cmd.u8(32); cmd.u64(21);
+    cmd.u8(33); cmd.u64(22); cmd.u64(20);
+    cmd.u8(34); cmd.u64(22); cmd.u64(1);
+    // Throw on activeTexture(TEXTURE0) during endPass + finally resetGLPassState so real GL stays parked
+    // on unit 1 while glState.activeTexUnit is strictly left at sentinel -1!
+    m.throwOnce("activeTexture0", "activeTex0 reset boom", 4);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(m.getActiveUnit(), 1);
+    m.stats.activeTextureLog.length = 0;
+    m.stats.texStorageLog.length = 0;
+    m.stats.texSubImageLog.length = 0;
+    // Now OP_CREATE_TEXTURE must force activeTexture(0) and allocate on unit 0!
+    cmd.reset();
+    cmd.u8(2); cmd.u64(30); cmd.u32(2); cmd.u64(0x17); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("t_after_sentinel");
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(m.stats.activeTextureLog[0], 0);
+    assert.equal(m.stats.texStorageLog[0].unit, 0);
+
+    // Repeat the draw to leave driver on unit 1 and glState.activeTexUnit === -1 before uploadTexture2D.
+    cmd.reset();
+    cmd.u8(10); cmd.u64(40);
+    cmd.u8(26); cmd.u64(41); cmd.u64(40); cmd.u64(10); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("p2");
+    cmd.u8(27); cmd.u64(41); cmd.u64(18);
+    cmd.u8(28); cmd.u64(41); cmd.u32(0); cmd.u64(16);
+    cmd.u8(28); cmd.u64(41); cmd.u32(1); cmd.u64(17);
+    cmd.u8(29); cmd.u64(41); cmd.u32(0); cmd.u64(5); cmd.u64(0); cmd.u64(-1);
+    cmd.u8(31); cmd.u64(41); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+    cmd.u8(32); cmd.u64(41);
+    cmd.u8(33); cmd.u64(42); cmd.u64(40);
+    cmd.u8(34); cmd.u64(42); cmd.u64(2);
+    m.throwOnce("activeTexture0", "activeTex0 reset boom 2", 4);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(m.getActiveUnit(), 1);
+    m.stats.activeTextureLog.length = 0;
+    m.stats.texSubImageLog.length = 0;
+    assert.equal(e.writeDirect(1, 30, 0, stagingOff, 16, metaOff, 40), "");
+    assert.equal(m.stats.activeTextureLog[0], 0);
+    assert.equal(m.stats.texSubImageLog[0].unit, 0);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "p1_3_active_tex_sentinel");
+  }
+
+  // 3. All setter exception sentinels recover cleanly, and resetGLPassState failures never block releaseHostSet.
+  {
+    const m = makeMockGL2();
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(1); cmd.u64(1); cmd.u64(192); cmd.u64(0x28); cmd.str("vbo");
+    cmd.u8(1); cmd.u64(2); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo");
+    cmd.u8(2); cmd.u64(3); cmd.u32(2); cmd.u64(0x17); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("rt");
+    cmd.u8(2); cmd.u64(4); cmd.u32(4); cmd.u64(0x06); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("msk");
+    cmd.u8(3); cmd.u64(5); cmd.u64(3);
+    cmd.u8(3); cmd.u64(6); cmd.u64(4);
+    cmd.u8(5); cmd.u64(7); cmd.str("wgsl"); cmd.str(shaderCode);
+    cmd.u8(6); cmd.u64(8); cmd.u32(2); cmd.str("g0");
+    cmd.u32(0); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+    cmd.u32(1); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+    cmd.u8(7); cmd.u64(9); cmd.u32(1); cmd.str("l0"); cmd.u64(8);
+    encodeCreatePipeline(cmd, 10, 9, 7, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    cmd.u8(8); cmd.u64(11); cmd.u64(8); cmd.u32(2); cmd.str("bg0");
+    cmd.u32(0); cmd.u64(2); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0);
+    cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(6); cmd.u64(0);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+
+    const buildPass = (seq) => {
+      cmd.reset();
+      cmd.u8(10); cmd.u64(20);
+      cmd.u8(26); cmd.u64(21); cmd.u64(20); cmd.u64(5); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("p");
+      cmd.u8(27); cmd.u64(21); cmd.u64(10);
+      cmd.u8(28); cmd.u64(21); cmd.u32(0); cmd.u64(11);
+      cmd.u8(29); cmd.u64(21); cmd.u32(0); cmd.u64(1); cmd.u64(0); cmd.u64(-1);
+      cmd.u8(30); cmd.u64(21); cmd.u32(0); cmd.u32(0); cmd.u32(2); cmd.u32(2);
+      cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+      cmd.u8(32); cmd.u64(21);
+      cmd.u8(33); cmd.u64(22); cmd.u64(20);
+      cmd.u8(34); cmd.u64(22); cmd.u64(seq);
+    };
+    const setterFaults = [
+      "bindFramebuffer", "viewport", "colorMask", "staticPass", "clearColor",
+      "scissor", "scissorEnable", "useProgram", "blendFunc", "bindBufferRange",
+      "bindTexture", "bindBuffer", "vertexAttribPointer", "vertexAttribDivisor",
+    ];
+    let seq = 1;
+    for (const fault of setterFaults) {
+      const fm = makeMockGL2();
+      const fe = gl2ExecMod.createWebGL2Executor({
+        canvases: new Map([[1, fm.canvas]]),
+        getWasmMemory: () => mem,
+        shaders: shadersMod,
+      });
+      fe.open(1, makeFakeCB().cb);
+      await flushMicrotasks();
+      cmd.reset();
+      cmd.u8(1); cmd.u64(1); cmd.u64(192); cmd.u64(0x28); cmd.str("vbo");
+      cmd.u8(1); cmd.u64(2); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo");
+      cmd.u8(2); cmd.u64(3); cmd.u32(2); cmd.u64(0x17); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("rt");
+      cmd.u8(2); cmd.u64(4); cmd.u32(4); cmd.u64(0x06); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("msk");
+      cmd.u8(3); cmd.u64(5); cmd.u64(3);
+      cmd.u8(3); cmd.u64(6); cmd.u64(4);
+      cmd.u8(5); cmd.u64(7); cmd.str("wgsl"); cmd.str(shaderCode);
+      cmd.u8(6); cmd.u64(8); cmd.u32(2); cmd.str("g0");
+      cmd.u32(0); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+      cmd.u32(1); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+      cmd.u8(7); cmd.u64(9); cmd.u32(1); cmd.str("l0"); cmd.u64(8);
+      encodeCreatePipeline(cmd, 10, 9, 7, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+      cmd.u8(8); cmd.u64(11); cmd.u64(8); cmd.u32(2); cmd.str("bg0");
+      cmd.u32(0); cmd.u64(2); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0);
+      cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(6); cmd.u64(0);
+      assert.equal(fe.flush(0, cmd.len, stagingOff, 0), "");
+      // Pre-finalize program before injecting useProgram/bindTexture/etc. faults so the fault hits
+      // the draw-time setter rather than finalizeProgram's setup path.
+      if (fault !== "bindFramebuffer" && fault !== "viewport" && fault !== "colorMask" && fault !== "staticPass" && fault !== "clearColor" && fault !== "scissor" && fault !== "scissorEnable") {
+        fe.waitIdle(1);
+        await flushMicrotasks();
+      }
+      fm.throwOnce(fault, `${fault} sentinel`);
+      buildPass(seq++);
+      assert.match(fe.flush(0, cmd.len, stagingOff, 0), new RegExp(`${fault} sentinel`), fault);
+      buildPass(seq++);
+      assert.equal(fe.flush(0, cmd.len, stagingOff, 0), "", `recovery after ${fault}`);
+      fe.dispose();
+      assertAllGLObjectsFreed(fm, `fault_${fault}`);
+    }
+    // bindSampler sentinel fault using vs_image:fs_image (which binds a real non-null sampler on unit 1).
+    {
+      const sm = makeMockGL2();
+      const se = gl2ExecMod.createWebGL2Executor({
+        canvases: new Map([[1, sm.canvas]]),
+        getWasmMemory: () => mem,
+        shaders: shadersMod,
+      });
+      se.open(1, makeFakeCB().cb);
+      await flushMicrotasks();
+      cmd.reset();
+      cmd.u8(1); cmd.u64(1); cmd.u64(96); cmd.u64(0x28); cmd.str("vbo");
+      cmd.u8(1); cmd.u64(2); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo");
+      cmd.u8(2); cmd.u64(3); cmd.u32(2); cmd.u64(0x17); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("img");
+      cmd.u8(2); cmd.u64(4); cmd.u32(4); cmd.u64(0x06); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("msk");
+      cmd.u8(4); cmd.u64(5); cmd.u8(0); cmd.str("smp");
+      cmd.u8(3); cmd.u64(6); cmd.u64(3);
+      cmd.u8(3); cmd.u64(7); cmd.u64(4);
+      cmd.u8(5); cmd.u64(8); cmd.str("wgsl"); cmd.str(shaderCode);
+      cmd.u8(6); cmd.u64(9); cmd.u32(2); cmd.str("g0");
+      cmd.u32(0); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+      cmd.u32(1); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+      cmd.u8(6); cmd.u64(10); cmd.u32(2); cmd.str("g1");
+      cmd.u32(0); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+      cmd.u32(1); cmd.u64(2); cmd.u8(0); cmd.u8(0); cmd.u8(1);
+      cmd.u8(7); cmd.u64(11); cmd.u32(2); cmd.str("l"); cmd.u64(9); cmd.u64(10);
+      cmd.u8(8); cmd.u64(12); cmd.u64(9); cmd.u32(2); cmd.str("bg0");
+      cmd.u32(0); cmd.u64(2); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0);
+      cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(7); cmd.u64(0);
+      cmd.u8(8); cmd.u64(13); cmd.u64(10); cmd.u32(2); cmd.str("bg1");
+      cmd.u32(0); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(6); cmd.u64(0);
+      cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(5);
+      encodeCreatePipeline(cmd, 14, 11, 8, 1, shadersMod.PROGRAMS["vs_image:fs_image"]);
+      assert.equal(se.flush(0, cmd.len, stagingOff, 0), "");
+      const imgPass = (s) => {
+        cmd.reset();
+        cmd.u8(10); cmd.u64(20);
+        cmd.u8(26); cmd.u64(21); cmd.u64(20); cmd.u64(6); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("sp");
+        cmd.u8(27); cmd.u64(21); cmd.u64(14);
+        cmd.u8(28); cmd.u64(21); cmd.u32(0); cmd.u64(12);
+        cmd.u8(28); cmd.u64(21); cmd.u32(1); cmd.u64(13);
+        cmd.u8(29); cmd.u64(21); cmd.u32(0); cmd.u64(1); cmd.u64(0); cmd.u64(-1);
+        cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+        cmd.u8(32); cmd.u64(21);
+        cmd.u8(33); cmd.u64(22); cmd.u64(20);
+        cmd.u8(34); cmd.u64(22); cmd.u64(s);
+      };
+      sm.throwOnce("bindSampler", "bindSampler sentinel");
+      imgPass(1);
+      assert.match(se.flush(0, cmd.len, stagingOff, 0), /bindSampler sentinel/);
+      imgPass(2);
+      assert.equal(se.flush(0, cmd.len, stagingOff, 0), "");
+      se.dispose();
+      assertAllGLObjectsFreed(sm, "fault_bindSampler");
+    }
+    // Faults on scissorDisable, bindReadFramebuffer, bindDrawFramebuffer, pixelStoreUnpack, pixelStorePack.
+    const metaOff = 48000;
+    const metaDV = new DataView(mem.buffer, metaOff, 40);
+    metaDV.setUint32(0, 0, true); metaDV.setUint32(4, 0, true); metaDV.setUint32(8, 0, true);
+    metaDV.setUint32(12, 0, true); metaDV.setUint32(16, 0, true);
+    metaDV.setUint32(20, 1, true); metaDV.setUint32(24, 1, true); metaDV.setUint32(28, 1, true);
+    writeU64(metaDV, 32, 0);
+    stagingU8.set([1, 2, 3, 4], 0);
+    m.throwOnce("pixelStoreUnpack", "unpack sentinel");
+    assert.match(e.writeDirect(1, 3, 0, stagingOff, 4, metaOff, 40), /unpack sentinel/);
+    assert.equal(e.writeDirect(1, 3, 0, stagingOff, 4, metaOff, 40), "");
+
+    cmd.reset();
+    cmd.u8(2); cmd.u64(40); cmd.u32(2); cmd.u64(0x17); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("dst");
+    cmd.u8(10); cmd.u64(41);
+    cmd.u8(24); cmd.u64(41); cmd.u64(3); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(40); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u32(2); cmd.u32(2); cmd.u32(1);
+    cmd.u8(33); cmd.u64(42); cmd.u64(41);
+    cmd.u8(34); cmd.u64(42); cmd.u64(seq++);
+    m.throwOnce("bindReadFramebuffer", "readFB sentinel");
+    assert.match(e.flush(0, cmd.len, stagingOff, 0), /readFB sentinel/);
+
+    cmd.reset();
+    cmd.u8(10); cmd.u64(43);
+    cmd.u8(24); cmd.u64(43); cmd.u64(3); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(40); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u32(2); cmd.u32(2); cmd.u32(1);
+    cmd.u8(33); cmd.u64(44); cmd.u64(43);
+    cmd.u8(34); cmd.u64(44); cmd.u64(seq++);
+    m.throwOnce("bindDrawFramebuffer", "drawFB sentinel");
+    assert.match(e.flush(0, cmd.len, stagingOff, 0), /drawFB sentinel/);
+
+    cmd.reset();
+    cmd.u8(10); cmd.u64(45);
+    cmd.u8(25); cmd.u64(45); cmd.u64(3); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(1); cmd.u64(0); cmd.u32(8); cmd.u32(1); cmd.u32(2); cmd.u32(1); cmd.u32(1);
+    cmd.u8(33); cmd.u64(46); cmd.u64(45);
+    cmd.u8(34); cmd.u64(46); cmd.u64(seq++);
+    m.throwOnce("pixelStorePack", "pack sentinel");
+    assert.match(e.flush(0, cmd.len, stagingOff, 0), /pack sentinel/);
+
+    // Release root handles, trigger scissorDisable throw in resetGLPassState, verify heldObjects still released.
+    cmd.reset();
+    cmd.u8(2); cmd.u64(50); cmd.u32(2); cmd.u64(0x17); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("tmp_rt");
+    cmd.u8(3); cmd.u64(51); cmd.u64(50);
+    cmd.u8(10); cmd.u64(52);
+    cmd.u8(26); cmd.u64(53); cmd.u64(52); cmd.u64(51); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("t");
+    cmd.u8(30); cmd.u64(53); cmd.u32(0); cmd.u32(0); cmd.u32(1); cmd.u32(1);
+    cmd.u8(32); cmd.u64(53);
+    cmd.u8(33); cmd.u64(54); cmd.u64(52);
+    cmd.u8(12); cmd.u64(50);
+    cmd.u8(13); cmd.u64(51);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    const texBefore = m.liveCounts().textures;
+    m.throwOnce("scissorDisable", "scissorDisable boom");
+    cmd.reset();
+    cmd.u8(34); cmd.u64(54); cmd.u64(seq++);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(m.liveCounts().textures, texBefore - 1);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "setter_sentinels_and_reset");
+  }
+
+  // 4. Incomplete FBO rollback + ensureScratchUBO bufferData throw + destroyHost invalidation of bound objects.
+  {
+    const m = makeMockGL2({ incompleteFBO: true });
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, makeFakeCB().cb);
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(2); cmd.u64(1); cmd.u32(2); cmd.u64(0x17); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("rt");
+    cmd.u8(3); cmd.u64(2); cmd.u64(1);
+    cmd.u8(10); cmd.u64(3);
+    cmd.u8(26); cmd.u64(4); cmd.u64(3); cmd.u64(2); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("p");
+    assert.match(e.flush(0, cmd.len, stagingOff, 0), /incomplete framebuffer/);
+    assert.equal(m.liveCounts().fbos, 0);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "incomplete_fbo");
+  }
+  {
+    const m = makeMockGL2();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, makeFakeCB().cb);
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(1); cmd.u64(1); cmd.u64(96); cmd.u64(0x28); cmd.str("vbo");
+    cmd.u8(1); cmd.u64(2); cmd.u64(1024); cmd.u64(0x48); cmd.str("ubo");
+    cmd.u8(2); cmd.u64(3); cmd.u32(2); cmd.u64(0x17); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("rt");
+    cmd.u8(2); cmd.u64(4); cmd.u32(4); cmd.u64(0x06); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("msk");
+    cmd.u8(3); cmd.u64(5); cmd.u64(3);
+    cmd.u8(3); cmd.u64(6); cmd.u64(4);
+    cmd.u8(5); cmd.u64(7); cmd.str("wgsl"); cmd.str(shaderCode);
+    cmd.u8(6); cmd.u64(8); cmd.u32(2); cmd.str("g0");
+    cmd.u32(0); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+    cmd.u32(1); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+    cmd.u8(7); cmd.u64(9); cmd.u32(1); cmd.str("l0"); cmd.u64(8);
+    encodeCreatePipeline(cmd, 10, 9, 7, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    // Unaligned offset=16 triggers ensureScratchUBO; throw on bufferData, then grow scratch UBO to 512 on retry.
+    cmd.u8(8); cmd.u64(11); cmd.u64(8); cmd.u32(2); cmd.str("bg_small");
+    cmd.u32(0); cmd.u64(2); cmd.u64(16); cmd.u64(64); cmd.u64(0); cmd.u64(0);
+    cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(6); cmd.u64(0);
+    cmd.u8(8); cmd.u64(12); cmd.u64(8); cmd.u32(2); cmd.str("bg_grow");
+    cmd.u32(0); cmd.u64(2); cmd.u64(16); cmd.u64(512); cmd.u64(0); cmd.u64(0);
+    cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(6); cmd.u64(0);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+
+    const submitScratch = (bgH, seq) => {
+      cmd.reset();
+      cmd.u8(10); cmd.u64(20);
+      cmd.u8(26); cmd.u64(21); cmd.u64(20); cmd.u64(5); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("p");
+      cmd.u8(27); cmd.u64(21); cmd.u64(10);
+      cmd.u8(28); cmd.u64(21); cmd.u32(0); cmd.u64(bgH);
+      cmd.u8(29); cmd.u64(21); cmd.u32(0); cmd.u64(1); cmd.u64(0); cmd.u64(-1);
+      cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+      cmd.u8(32); cmd.u64(21);
+      cmd.u8(33); cmd.u64(22); cmd.u64(20);
+      cmd.u8(34); cmd.u64(22); cmd.u64(seq);
+    };
+    m.throwOnce("bufferData", "scratch grow boom");
+    submitScratch(11, 1);
+    assert.match(e.flush(0, cmd.len, stagingOff, 0), /scratch grow boom/);
+    submitScratch(11, 2);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    const rangesAfterSmall = m.stats.bindRangeCalls.length;
+    submitScratch(12, 3); // triggers scratch grow -> invalidates uboSlots -> must re-bindBufferRange with size>=512
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(m.stats.bindRangeCalls.length, rangesAfterSmall + 1);
+    assert.equal(m.stats.bindRangeCalls[m.stats.bindRangeCalls.length - 1].size, 512);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "scratch_ubo_grow_invalidate");
+  }
+}
+
+async function testExtraByBindingSlowPaths(gl2ExecMod, shadersMod) {
+  const mem = { buffer: new ArrayBuffer(131072) };
+  const cmd = makeCmdWriter(mem);
+  const stagingOff = 65536;
+  const wgslSrc = fs.readFileSync(path.join(REPO_ROOT, "internal/gpu/pipeline.go"), "utf8");
+  const startTok = "const shaderSource = `";
+  const sIdx = wgslSrc.indexOf(startTok) + startTok.length;
+  const shaderCode = wgslSrc.slice(sIdx, wgslSrc.indexOf("`", sIdx));
+
+  const customShaders = {
+    EXPECTED_WGSL_SHA256: shadersMod.EXPECTED_WGSL_SHA256,
+    sha256Hex: shadersMod.sha256Hex,
+    PROGRAMS: {
+      "vs_extra:fs_extra": {
+        key: "vs_extra:fs_extra",
+        vertexEntry: "vs_extra",
+        fragmentEntry: "fs_extra",
+        vertexGLSL: "#version 300 es\nvoid main(){}",
+        fragmentGLSL: "#version 300 es\nvoid main(){}",
+        fbFlipUniform: "u_fb_flip",
+        uniformBlocks: [
+          { group: 0, binding: 15, blockName: "B15", bindingPoint: 0, minByteSize: 16 },
+          { group: 0, binding: 16, blockName: "B16", bindingPoint: 1, minByteSize: 16 },
+        ],
+        samplers: [
+          { group: 0, binding: 17, samplerGroup: -1, samplerBinding: -1, uniformName: "t17", textureUnit: 0, needsSampler: false },
+        ],
+        vertexAttribs: [
+          { location: 0, offset: 0, stride: 16 },
+        ],
+      },
+    },
+  };
+
+  const m = makeMockGL2();
+  const fb = makeFakeCB();
+  const e = gl2ExecMod.createWebGL2Executor({
+    canvases: new Map([[1, m.canvas]]),
+    getWasmMemory: () => mem,
+    shaders: customShaders,
+  });
+  e.open(1, fb.cb);
+  await flushMicrotasks();
+
+  cmd.reset();
+  cmd.u8(1); cmd.u64(1); cmd.u64(16); cmd.u64(0x28); cmd.str("vbo");
+  cmd.u8(1); cmd.u64(2); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo15");
+  cmd.u8(1); cmd.u64(3); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo16");
+  cmd.u8(2); cmd.u64(4); cmd.u32(2); cmd.u64(0x17); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("rt");
+  cmd.u8(3); cmd.u64(5); cmd.u64(4);
+  cmd.u8(5); cmd.u64(6); cmd.str("wgsl"); cmd.str(shaderCode);
+  // BGL includes binding 15 (inline), binding 16 (extraByBinding), duplicate binding 16 (first-wins), and binding 17.
+  cmd.u8(6); cmd.u64(7); cmd.u32(4); cmd.str("g0");
+  cmd.u32(15); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+  cmd.u32(16); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+  cmd.u32(16); cmd.u64(1); cmd.u8(0); cmd.u8(0); cmd.u8(0); // duplicate must NOT overwrite first-wins
+  cmd.u32(17); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+  cmd.u8(7); cmd.u64(8); cmd.u32(1); cmd.str("l0"); cmd.u64(7);
+  encodeCreatePipeline(cmd, 9, 8, 6, 1, customShaders.PROGRAMS["vs_extra:fs_extra"]);
+  cmd.u8(8); cmd.u64(10); cmd.u64(7); cmd.u32(4); cmd.str("bg0");
+  cmd.u32(15); cmd.u64(2); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0);
+  cmd.u32(16); cmd.u64(3); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0);
+  cmd.u32(16); cmd.u64(2); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0); // duplicate ignored (first-wins)
+  cmd.u32(17); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(5); cmd.u64(0);
+  cmd.u8(10); cmd.u64(20);
+  cmd.u8(26); cmd.u64(21); cmd.u64(20); cmd.u64(5); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("p");
+  cmd.u8(27); cmd.u64(21); cmd.u64(9);
+  cmd.u8(28); cmd.u64(21); cmd.u32(0); cmd.u64(10);
+  cmd.u8(29); cmd.u64(21); cmd.u32(0); cmd.u64(1); cmd.u64(0); cmd.u64(-1);
+  cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+  cmd.u8(32); cmd.u64(21);
+  cmd.u8(33); cmd.u64(22); cmd.u64(20);
+  // Release bindGroup before submit to verify OP_RELEASE_BIND_GROUP preserves immutable binding indices.
+  cmd.u8(18); cmd.u64(10);
+  cmd.u8(34); cmd.u64(22); cmd.u64(1);
+  assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+  assert.equal(m.stats.drawCalls, 1);
+  assert.equal(m.stats.bindRangeCalls.length, 2);
+  // Missing >=16 binding when extraByBinding === null fails closed in validatePipelineMetadata.
+  cmd.reset();
+  cmd.u8(6); cmd.u64(30); cmd.u32(1); cmd.str("g0_only15");
+  cmd.u32(15); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+  cmd.u8(7); cmd.u64(31); cmd.u32(1); cmd.str("l0_only15"); cmd.u64(30);
+  encodeCreatePipeline(cmd, 32, 31, 6, 1, customShaders.PROGRAMS["vs_extra:fs_extra"]);
+  assert.match(e.flush(0, cmd.len, stagingOff, 0), /missing uniform binding/);
+  e.dispose();
+  assertAllGLObjectsFreed(m, "extra_by_binding");
+}
+
 async function main() {
   await testAssertHitNegativeSelfCheck();
 
@@ -1546,6 +2853,9 @@ async function main() {
   ]);
   await testFacade(gpuExecMod, gl2ExecMod, shadersMod);
   await testWebGL2FullBranches(gpuExecMod, gl2ExecMod, shadersMod);
+  await testAsyncParallelCompileAndErrorRouting(gl2ExecMod, shadersMod);
+  await testGLStateDedupAndInvalidation(gl2ExecMod, shadersMod);
+  await testExtraByBindingSlowPaths(gl2ExecMod, shadersMod);
 
   const { result } = await postIns("Profiler.takePreciseCoverage");
   await postIns("Profiler.stopPreciseCoverage");
@@ -1591,7 +2901,60 @@ async function main() {
     gl2_readback_r8: assertHit(gl2Cov, gl2Src, "gl2:readback_r8", "dst.cpuData[dstOff + x] = scratch[srcOff + x * 4];", "function execCopyTexToBufReplay(op) {"),
     gl2_readback_sync_gl: assertHit(gl2Cov, gl2Src, "gl2:readback_sync_gl", "gl.bufferSubData(dst.glTarget, op.lOff, dst.cpuData.subarray(op.lOff, op.lOff + totalBytes));", "function execCopyTexToBufReplay(op) {"),
     gl2_scratch_ubo: assertHit(gl2Cov, gl2Src, "gl2:scratch_ubo", "const scratch = ensureScratchUBO(block.bindingPoint, effSize);", "function bindDrawResources(pipe, bindGroups, vertexBuf, firstInstance) {"),
-    gl2_compile_cleanup: assertHit(gl2Cov, gl2Src, "gl2:compile_cleanup", "safeCall(() => { if (vs) gl.deleteShader(vs); });", "function compileAndLinkProgram(gl, meta) {"),
+    gl2_index_extra_alloc: assertHit(gl2Cov, gl2Src, "gl2:index_extra_alloc", "if (extraByBinding === null) extraByBinding = new Map();", "function indexEntriesByBinding(entries) {"),
+    gl2_index_extra_set: assertHit(gl2Cov, gl2Src, "gl2:index_extra_set", "if (!extraByBinding.has(b)) extraByBinding.set(b, entry);", "function indexEntriesByBinding(entries) {"),
+    gl2_lookup_extra_slow: assertHit(gl2Cov, gl2Src, "gl2:lookup_extra_slow", "return indexed.extraByBinding ? indexed.extraByBinding.get(binding) : undefined;", "function lookupBinding(indexed, binding) {"),
+    gl2_validate_extra_ubo: assertHit(gl2Cov, gl2Src, "gl2:validate_extra_ubo", "const match = lookupBinding(bgl, b.binding);", "function validatePipelineMetadata(meta, layoutEntry, format, srcFactor, arrayStride, attributes) {"),
+    gl2_bind_extra_ubo: assertHit(gl2Cov, gl2Src, "gl2:bind_extra_ubo", "const entry = lookupBinding(bg, block.binding);", "function bindDrawResources(pipe, bindGroups, vertexBuf, firstInstance) {"),
+    gl2_begin_null_lost: assertHit(gl2Cov, gl2Src, "gl2:begin_null_lost", 'if (!ensureGLAliveOrMarkLost()) {\n          throw new Error("WebGL2 context lost");\n        }', "function beginProgramCompileAndLink(meta) {", 'throw new Error("WebGL2 context lost");'),
+    gl2_begin_null_alive: assertHit(gl2Cov, gl2Src, "gl2:begin_null_alive", "throw new Error(`failed to allocate WebGL2 shader/program objects (${meta.key})`);", "function beginProgramCompileAndLink(meta) {"),
+    gl2_read_link_vs: assertHit(gl2Cov, gl2Src, "gl2:read_link_vs", "return `vertex shader compile failed (${ph.key}): ${gl.getShaderInfoLog(ph.vs) || \"\"}`;", "function readLinkFailureReason(ph) {"),
+    gl2_read_link_fs: assertHit(gl2Cov, gl2Src, "gl2:read_link_fs", "return `fragment shader compile failed (${ph.key}): ${gl.getShaderInfoLog(ph.fs) || \"\"}`;", "function readLinkFailureReason(ph) {"),
+    gl2_read_link_prog: assertHit(gl2Cov, gl2Src, "gl2:read_link_prog", "return `program link failed (${ph.key}): ${gl.getProgramInfoLog(ph.prog) || \"\"}`;", "function readLinkFailureReason(ph) {"),
+    gl2_read_link_lost: assertHit(gl2Cov, gl2Src, "gl2:read_link_lost", "if (ph.vs && !gl.getShaderParameter(ph.vs, gl.COMPILE_STATUS)) {\n      if (!ensureGLAliveOrMarkLost()) return \"WebGL2 context lost\";", "function readLinkFailureReason(ph) {", 'return "WebGL2 context lost";'),
+    gl2_finalize_ready_early: assertHit(gl2Cov, gl2Src, "gl2:finalize_ready_early", 'if (ph.linkState === "Ready") return true;', "function finalizeProgram(ph, opts = {}) {"),
+    gl2_finalize_failed_early: assertHit(gl2Cov, gl2Src, "gl2:finalize_failed_early", 'if (ph.linkState === "Failed") return false;', "function finalizeProgram(ph, opts = {}) {"),
+    gl2_finalize_invalid_block: assertHit(gl2Cov, gl2Src, "gl2:finalize_invalid_block", "`missing uniform block ${block.blockName} in ${ph.key}`;\n          cleanupFailedProgram(ph, msg);\n          return false;", "function finalizeProgram(ph, opts = {}) {"),
+    gl2_finalize_null_sampler: assertHit(gl2Cov, gl2Src, "gl2:finalize_null_sampler", "`missing sampler uniform ${s.uniformName} in ${ph.key}`;\n          cleanupFailedProgram(ph, msg);\n          return false;", "function finalizeProgram(ph, opts = {}) {"),
+    gl2_finalize_catch: assertHit(gl2Cov, gl2Src, "gl2:finalize_catch", "cleanupFailedProgram(ph, errMessage(err));\n      return false;", "function finalizeProgram(ph, opts = {}) {"),
+    gl2_finalize_delete_shaders: assertHit(gl2Cov, gl2Src, "gl2:finalize_delete_shaders", "deleteProgramShaders(gl, ph);", "function finalizeProgram(ph, opts = {}) {"),
+    gl2_handle_fail_scope_match: assertHit(gl2Cov, gl2Src, "gl2:handle_fail_scope_match", 'if (hasMatchingErrorScope("validation")) {\n        routeGLError("validation", msg);\n        return;\n      }', "function handleProgramFailure(ph, caller) {"),
+    gl2_handle_fail_scope_nomatch: assertHit(gl2Cov, gl2Src, "gl2:handle_fail_scope_nomatch", '      if (!ph.uncapturedReported) {\n        ph.uncapturedReported = true;\n        routeGLError("validation", msg);\n      }\n      return;', "function handleProgramFailure(ph, caller) {"),
+    gl2_handle_fail_draw_throw: assertHit(gl2Cov, gl2Src, "gl2:handle_fail_draw_throw", 'if (caller === "draw" || caller === "waitIdle") {\n      ph.uncapturedReported = true;\n      throw new Error(msg);\n    }', "function handleProgramFailure(ph, caller) {"),
+    gl2_handle_fail_uncaptured: assertHit(gl2Cov, gl2Src, "gl2:handle_fail_uncaptured", 'if (!ph.uncapturedReported) {\n      ph.uncapturedReported = true;\n      routeGLError("validation", msg);\n    }', "function handleProgramFailure(ph, caller) {"),
+    gl2_poll_throw: assertHit(gl2Cov, gl2Src, "gl2:poll_throw", "handleProgramFailure(ph, \"poll\");\n        if (!isGLAlive()) break;\n        continue;", "function pollCompletedPrograms() {"),
+    gl2_poll_fail: assertHit(gl2Cov, gl2Src, "gl2:poll_fail", "if (!finalizeProgram(ph, { keepProgramBound: false })) {\n        handleProgramFailure(ph, \"poll\");", "function pollCompletedPrograms() {"),
+    gl2_finalize_pending_first_err: assertHit(gl2Cov, gl2Src, "gl2:finalize_pending_first_err", "if (!firstErr) firstErr = err;", "function finalizePendingPrograms(caller) {"),
+    gl2_destroy_linking: assertHit(gl2Cov, gl2Src, "gl2:destroy_linking", 'if (isGLAlive() && host.linkState === "Linking") {\n          if (!finalizeProgram(host, { keepProgramBound: false })) {\n            handleProgramFailure(host, "destroy");\n          }\n        }', "function destroyHost(host) {"),
+    gl2_active_tex_sentinel: assertHit(gl2Cov, gl2Src, "gl2:active_tex_sentinel", "glState.activeTexUnit = -1;", "function setActiveTexture(unit) {"),
+    gl2_upload_tex_unit_fallback: assertHit(gl2Cov, gl2Src, "gl2:upload_tex_unit_fallback", "const unit = glState.activeTexUnit >= 0 ? glState.activeTexUnit : 0;", "function uploadTexture2D(tex, data, ox, oy, oz, lOff, bpr, w, h, d) {"),
+    gl2_create_tex_unit_fallback: assertHit(gl2Cov, gl2Src, "gl2:create_tex_unit_fallback", "const unit = glState.activeTexUnit >= 0 ? glState.activeTexUnit : 0;", "function execCreateOp(op, r) {"),
+    gl2_set_prog_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_prog_sentinel", "glState.program = undefined;", "function setProgram(prog) {"),
+    gl2_set_blend_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_blend_sentinel", "glState.blendSrcRGB = -1;", "function setBlendSrcFactor(glSrc) {"),
+    gl2_init_static_sentinel: assertHit(gl2Cov, gl2Src, "gl2:init_static_sentinel", "glState.staticPassInitialized = false;", "function initStaticPassState() {"),
+    gl2_set_colormask_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_colormask_sentinel", "glState.colorMask = -1;", "function setColorMask(mask) {"),
+    gl2_set_scissor_en_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_scissor_en_sentinel", "glState.scissorEnabled = undefined;", "function setScissorEnabled(enabled) {"),
+    gl2_set_scissor_rect_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_scissor_rect_sentinel", "glState.scissorX = -1;", "function setScissorRect(x, y, w, h) {"),
+    gl2_set_viewport_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_viewport_sentinel", "glState.vpW = -1;", "function setViewport(w, h) {"),
+    gl2_set_clear_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_clear_sentinel", "glState.clearR = Number.NaN;", "function setClearColor(r, g, b, a) {"),
+    gl2_set_fb_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_fb_sentinel", "glState.readFB = undefined;\n      glState.drawFB = undefined;", "function setFramebuffer(fb) {"),
+    gl2_set_readfb_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_readfb_sentinel", "glState.readFB = undefined;", "function setReadFramebuffer(fb) {"),
+    gl2_set_drawfb_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_drawfb_sentinel", "glState.drawFB = undefined;", "function setDrawFramebuffer(fb) {"),
+    gl2_bind_tex_sentinel: assertHit(gl2Cov, gl2Src, "gl2:bind_tex_sentinel", "glState.tex2D[unit] = undefined;", "function bindTexture2D(unit, glTex) {"),
+    gl2_bind_sampler_sentinel: assertHit(gl2Cov, gl2Src, "gl2:bind_sampler_sentinel", "glState.samplers[unit] = undefined;", "function bindSampler(unit, glSampler) {"),
+    gl2_set_buf_sentinel_array: assertHit(gl2Cov, gl2Src, "gl2:set_buf_sentinel_array", "if (isArray) glState.arrayBuffer = undefined;", "function setBuffer(target, glBuf) {"),
+    gl2_set_ubo_range_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_ubo_range_sentinel", "glState.uboSlots[slot] = undefined;", "function setUniformBufferRange(slot, glBuf, offset, size) {"),
+    gl2_set_attrib_ptr_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_attrib_ptr_sentinel", "glState.attribPtr[loc] = undefined;", "function setVertexAttribPointer(loc, glBuf, stride, offset) {"),
+    gl2_set_attrib_div_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_attrib_div_sentinel", "glState.divisorSetMask &= ~bit;", "function setVertexAttribDivisor1(loc) {"),
+    gl2_set_unpack_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_unpack_sentinel", "glState.unpackAlign = -1;", "function setUnpackAlignment(align) {"),
+    gl2_set_pack_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_pack_sentinel", "glState.packAlign = -1;", "function setPackAlignment(align) {"),
+    gl2_ensure_scratch_invalidate: assertHit(gl2Cov, gl2Src, "gl2:ensure_scratch_invalidate", "invalidateUBOSlotsForBuffer(slot.glBuf);", "function ensureScratchUBO(bindingPoint, byteLen) {"),
+    gl2_close_pending_programs: assertHit(gl2Cov, gl2Src, "gl2:close_pending_programs", "for (const host of pendingPrograms) seen.add(host);", "function closeFence() {"),
+    gl2_wait_idle_finish_first: assertHit(gl2Cov, gl2Src, "gl2:wait_idle_finish_first", "finalizePendingPrograms(\"waitIdle\");", "waitIdle(reqID) {"),
+    gl2_present_flush_gated: assertHit(gl2Cov, gl2Src, "gl2:present_flush_gated", "if (glState.hasUnflushedCommands) {\n      gl.flush();\n      glState.hasUnflushedCommands = false;\n    }", "function handleSyncPresent(argDV, outPtr, outCap) {"),
+    gl2_apply_pipe_fail_return: assertHit(gl2Cov, gl2Src, "gl2:apply_pipe_fail_return", "handleProgramFailure(ph, \"draw\");\n      return false;", "function applyPipelineState(pipe, target) {"),
+    gl2_submit_applied_pipe_null: assertHit(gl2Cov, gl2Src, "gl2:submit_applied_pipe_null", "if (curPipe !== appliedPipe && !applyPipelineState(curPipe, target)) {\n              appliedPipe = null;\n              break;\n            }", "function execSubmit(cmd, seq) {"),
+    gl2_ext_throw_catch: assertHit(gl2Cov, gl2Src, "gl2:ext_throw_catch", "parallelCompileExt = null;\n    }", "function execOpen(reqID, cb) {"),
   };
   console.log("V8_ASSERT_HIT_PASS", JSON.stringify(hitCounts));
   console.log("ALL NODE GPU/WEBGL2 EXECUTOR TESTS & V8 COVERAGE SELF-CHECKS PASSED");

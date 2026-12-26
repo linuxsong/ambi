@@ -7,6 +7,7 @@ const MAX_SAFE_INT = 9007199254740991;
 const MAX_SAFE_HI = 0x1fffff;
 const WRITE_TEXTURE_META_SIZE = 40;
 const MAX_GL_ERROR_DRAIN = 64;
+const BINDING_INDEX_INLINE_CAP = 16;
 
 const OP_CREATE_BUFFER = 1;
 const OP_CREATE_TEXTURE = 2;
@@ -200,6 +201,28 @@ function copyPixelsBGRA8Swap(src, srcOff, dst, dstOff, pixelCount) {
   }
 }
 
+function indexEntriesByBinding(entries) {
+  const byBinding = new Array(BINDING_INDEX_INLINE_CAP);
+  let extraByBinding = null;
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    const b = entry.binding;
+    if (b < BINDING_INDEX_INLINE_CAP) {
+      if (byBinding[b] === undefined) byBinding[b] = entry;
+      continue;
+    }
+    if (extraByBinding === null) extraByBinding = new Map();
+    if (!extraByBinding.has(b)) extraByBinding.set(b, entry);
+  }
+  return { byBinding, extraByBinding };
+}
+
+function lookupBinding(indexed, binding) {
+  if (!indexed) return undefined;
+  if (binding < BINDING_INDEX_INLINE_CAP) return indexed.byBinding[binding];
+  return indexed.extraByBinding ? indexed.extraByBinding.get(binding) : undefined;
+}
+
 function validatePipelineMetadata(meta, layoutEntry, format, srcFactor, arrayStride, attributes) {
   if (format === FORMAT_RGBA32FLOAT) {
     throw new Error("webgl2: rgba32float is not a color-renderable pipeline format");
@@ -221,75 +244,23 @@ function validatePipelineMetadata(meta, layoutEntry, format, srcFactor, arrayStr
   if (!layoutEntry) return;
   for (const b of meta.uniformBlocks) {
     const bgl = layoutEntry.layouts[b.group];
-    const match = bgl && bgl.entries.find((e) => e.binding === b.binding && e.bufType === 1);
-    if (!match) {
+    const match = lookupBinding(bgl, b.binding);
+    if (!match || match.bufType !== 1) {
       throw new Error(`pipeline layout missing uniform binding (${b.group},${b.binding}) for ${meta.key}`);
     }
   }
   for (const s of meta.samplers) {
     const texBgl = layoutEntry.layouts[s.group];
-    const texMatch = texBgl && texBgl.entries.find((e) => e.binding === s.binding && e.texType !== 0);
-    if (!texMatch) {
+    const texMatch = lookupBinding(texBgl, s.binding);
+    if (!texMatch || texMatch.texType === 0) {
       throw new Error(`pipeline layout missing texture binding (${s.group},${s.binding}) for ${meta.key}`);
     }
     if (!s.needsSampler) continue;
     const sampBgl = layoutEntry.layouts[s.samplerGroup];
-    const sampMatch = sampBgl && sampBgl.entries.find((e) => e.binding === s.samplerBinding && e.sampType === 1);
-    if (!sampMatch) {
+    const sampMatch = lookupBinding(sampBgl, s.samplerBinding);
+    if (!sampMatch || sampMatch.sampType !== 1) {
       throw new Error(`pipeline layout missing sampler binding (${s.samplerGroup},${s.samplerBinding}) for ${meta.key}`);
     }
-  }
-}
-
-function compileAndLinkProgram(gl, meta) {
-  let vs = null;
-  let fs = null;
-  let prog = null;
-  try {
-    vs = gl.createShader(gl.VERTEX_SHADER);
-    fs = gl.createShader(gl.FRAGMENT_SHADER);
-    gl.shaderSource(vs, meta.vertexGLSL);
-    gl.compileShader(vs);
-    if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
-      throw new Error(`vertex shader compile failed (${meta.key}): ${gl.getShaderInfoLog(vs) || ""}`);
-    }
-    gl.shaderSource(fs, meta.fragmentGLSL);
-    gl.compileShader(fs);
-    if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
-      throw new Error(`fragment shader compile failed (${meta.key}): ${gl.getShaderInfoLog(fs) || ""}`);
-    }
-    prog = gl.createProgram();
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, fs);
-    gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      throw new Error(`program link failed (${meta.key}): ${gl.getProgramInfoLog(prog) || ""}`);
-    }
-    for (const block of meta.uniformBlocks) {
-      const idx = gl.getUniformBlockIndex(prog, block.blockName);
-      if (idx === gl.INVALID_INDEX) {
-        throw new Error(`missing uniform block ${block.blockName} in ${meta.key}`);
-      }
-      gl.uniformBlockBinding(prog, idx, block.bindingPoint);
-    }
-    gl.useProgram(prog);
-    for (const s of meta.samplers) {
-      const loc = gl.getUniformLocation(prog, s.uniformName);
-      if (loc === null) {
-        throw new Error(`missing sampler uniform ${s.uniformName} in ${meta.key}`);
-      }
-      gl.uniform1i(loc, s.textureUnit);
-    }
-    gl.useProgram(null);
-    const uFBFlipLoc = gl.getUniformLocation(prog, meta.fbFlipUniform);
-    const out = prog;
-    prog = null;
-    return { out, uFBFlipLoc };
-  } finally {
-    safeCall(() => gl.useProgram(null));
-    safeCall(() => { if (vs) gl.deleteShader(vs); });
-    safeCall(() => { if (fs) gl.deleteShader(fs); });
-    safeCall(() => { if (prog) gl.deleteProgram(prog); });
   }
 }
 
@@ -382,17 +353,348 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
   let lastNotifiedSeq = 0;
 
   let vao = null;
-  let enabledAttribMask = 0;
+  let parallelCompileExt = null;
   let uploadScratch = new ArrayBuffer(0);
   let readbackScratch = new Uint8Array(0);
   const scratchUBOs = new Map();
   const errorScopeStack = [];
   const pendingDeviceEvents = [];
+  const pendingPrograms = new Set();
 
   const resources = new Map();
   const programCache = new Map();
   const surfaces = new Map();
   const activeCanvasIDs = new Set();
+
+  function createInitialGLState() {
+    return {
+      program: null,
+      blendSrcRGB: -1,
+      staticPassInitialized: false,
+      colorMask: -1,
+      scissorEnabled: false,
+      scissorX: -1,
+      scissorY: -1,
+      scissorW: -1,
+      scissorH: -1,
+      vpW: -1,
+      vpH: -1,
+      clearR: Number.NaN,
+      clearG: Number.NaN,
+      clearB: Number.NaN,
+      clearA: Number.NaN,
+      readFB: null,
+      drawFB: null,
+      activeTexUnit: 0,
+      tex2D: [null, null],
+      samplers: [null, null],
+      arrayBuffer: null,
+      uniformBuffer: null,
+      uboSlots: [],
+      attribPtr: new Array(16).fill(null),
+      divisorSetMask: 0,
+      enabledAttribMask: 0,
+      unpackAlign: 4,
+      packAlign: 4,
+      hasUnflushedCommands: false,
+    };
+  }
+
+  let glState = createInitialGLState();
+
+  function resetGLStateCache() {
+    glState = createInitialGLState();
+  }
+
+  function invalidateUBOSlotsForBuffer(glBuf) {
+    for (let i = 0; i < glState.uboSlots.length; i += 1) {
+      const cur = glState.uboSlots[i];
+      if (cur && cur.glBuf === glBuf) glState.uboSlots[i] = undefined;
+    }
+  }
+
+  function invalidateBufferMirror(glBuf) {
+    invalidateUBOSlotsForBuffer(glBuf);
+    for (let loc = 0; loc < 16; loc += 1) {
+      const ap = glState.attribPtr[loc];
+      if (ap && ap.glBuf === glBuf) glState.attribPtr[loc] = null;
+    }
+  }
+
+  function setProgram(prog) {
+    if (glState.program === prog) return;
+    try {
+      gl.useProgram(prog);
+      glState.program = prog;
+    } catch (err) {
+      glState.program = undefined;
+      throw err;
+    }
+  }
+
+  function setBlendSrcFactor(glSrc) {
+    if (glState.blendSrcRGB === glSrc) return;
+    try {
+      gl.blendFuncSeparate(glSrc, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      glState.blendSrcRGB = glSrc;
+    } catch (err) {
+      glState.blendSrcRGB = -1;
+      throw err;
+    }
+  }
+
+  function initStaticPassState() {
+    if (glState.staticPassInitialized) return;
+    try {
+      gl.disable(gl.CULL_FACE);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.STENCIL_TEST);
+      gl.enable(gl.BLEND);
+      gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
+      glState.staticPassInitialized = true;
+    } catch (err) {
+      glState.staticPassInitialized = false;
+      throw err;
+    }
+  }
+
+  function setColorMask(mask) {
+    const m = Number(mask) & 15;
+    if (glState.colorMask === m) return;
+    try {
+      gl.colorMask((m & 1) !== 0, (m & 2) !== 0, (m & 4) !== 0, (m & 8) !== 0);
+      glState.colorMask = m;
+    } catch (err) {
+      glState.colorMask = -1;
+      throw err;
+    }
+  }
+
+  function setScissorEnabled(enabled) {
+    if (glState.scissorEnabled === enabled) return;
+    try {
+      if (enabled) gl.enable(gl.SCISSOR_TEST);
+      else gl.disable(gl.SCISSOR_TEST);
+      glState.scissorEnabled = enabled;
+    } catch (err) {
+      glState.scissorEnabled = undefined;
+      throw err;
+    }
+  }
+
+  function setScissorRect(x, y, w, h) {
+    if (glState.scissorX === x && glState.scissorY === y && glState.scissorW === w && glState.scissorH === h) {
+      return;
+    }
+    try {
+      gl.scissor(x, y, w, h);
+      glState.scissorX = x;
+      glState.scissorY = y;
+      glState.scissorW = w;
+      glState.scissorH = h;
+    } catch (err) {
+      glState.scissorX = -1;
+      glState.scissorY = -1;
+      glState.scissorW = -1;
+      glState.scissorH = -1;
+      throw err;
+    }
+  }
+
+  function setViewport(w, h) {
+    if (glState.vpW === w && glState.vpH === h) return;
+    try {
+      gl.viewport(0, 0, w, h);
+      glState.vpW = w;
+      glState.vpH = h;
+    } catch (err) {
+      glState.vpW = -1;
+      glState.vpH = -1;
+      throw err;
+    }
+  }
+
+  function setClearColor(r, g, b, a) {
+    if (glState.clearR === r && glState.clearG === g && glState.clearB === b && glState.clearA === a) {
+      return;
+    }
+    try {
+      gl.clearColor(r, g, b, a);
+      glState.clearR = r;
+      glState.clearG = g;
+      glState.clearB = b;
+      glState.clearA = a;
+    } catch (err) {
+      glState.clearR = Number.NaN;
+      glState.clearG = Number.NaN;
+      glState.clearB = Number.NaN;
+      glState.clearA = Number.NaN;
+      throw err;
+    }
+  }
+
+  function setFramebuffer(fb) {
+    if (glState.readFB === fb && glState.drawFB === fb) return;
+    try {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      glState.readFB = fb;
+      glState.drawFB = fb;
+    } catch (err) {
+      glState.readFB = undefined;
+      glState.drawFB = undefined;
+      throw err;
+    }
+  }
+
+  function setReadFramebuffer(fb) {
+    if (glState.readFB === fb) return;
+    try {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb);
+      glState.readFB = fb;
+    } catch (err) {
+      glState.readFB = undefined;
+      throw err;
+    }
+  }
+
+  function setDrawFramebuffer(fb) {
+    if (glState.drawFB === fb) return;
+    try {
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
+      glState.drawFB = fb;
+    } catch (err) {
+      glState.drawFB = undefined;
+      throw err;
+    }
+  }
+
+  function setActiveTexture(unit) {
+    if (glState.activeTexUnit === unit) return;
+    try {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      glState.activeTexUnit = unit;
+    } catch (err) {
+      glState.activeTexUnit = -1;
+      throw err;
+    }
+  }
+
+  function bindTexture2D(unit, glTex) {
+    if (glState.tex2D[unit] === glTex) return;
+    try {
+      setActiveTexture(unit);
+      gl.bindTexture(gl.TEXTURE_2D, glTex);
+      glState.tex2D[unit] = glTex;
+    } catch (err) {
+      glState.tex2D[unit] = undefined;
+      throw err;
+    }
+  }
+
+  function bindSampler(unit, glSampler) {
+    if (glState.samplers[unit] === glSampler) return;
+    try {
+      gl.bindSampler(unit, glSampler);
+      glState.samplers[unit] = glSampler;
+    } catch (err) {
+      glState.samplers[unit] = undefined;
+      throw err;
+    }
+  }
+
+  function setBuffer(target, glBuf) {
+    const isArray = target === gl.ARRAY_BUFFER;
+    if (isArray ? glState.arrayBuffer === glBuf : glState.uniformBuffer === glBuf) return;
+    try {
+      gl.bindBuffer(target, glBuf);
+      if (isArray) glState.arrayBuffer = glBuf;
+      else glState.uniformBuffer = glBuf;
+    } catch (err) {
+      if (isArray) glState.arrayBuffer = undefined;
+      else glState.uniformBuffer = undefined;
+      throw err;
+    }
+  }
+
+  function setUniformBufferRange(slot, glBuf, offset, size) {
+    const prev = glState.uboSlots[slot];
+    if (prev && prev.glBuf === glBuf && prev.offset === offset && prev.size === size) {
+      return;
+    }
+    try {
+      gl.bindBufferRange(gl.UNIFORM_BUFFER, slot, glBuf, offset, size);
+      glState.uboSlots[slot] = { glBuf, offset, size };
+      glState.uniformBuffer = glBuf;
+    } catch (err) {
+      glState.uboSlots[slot] = undefined;
+      glState.uniformBuffer = undefined;
+      throw err;
+    }
+  }
+
+  function setVertexAttribPointer(loc, glBuf, stride, offset) {
+    const prev = glState.attribPtr[loc];
+    if (prev && prev.glBuf === glBuf && prev.stride === stride && prev.offset === offset) {
+      return;
+    }
+    try {
+      gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, stride, offset);
+      glState.attribPtr[loc] = { glBuf, stride, offset };
+    } catch (err) {
+      glState.attribPtr[loc] = undefined;
+      throw err;
+    }
+  }
+
+  function setVertexAttribDivisor1(loc) {
+    const bit = 1 << loc;
+    if ((glState.divisorSetMask & bit) !== 0) return;
+    try {
+      gl.vertexAttribDivisor(loc, 1);
+      glState.divisorSetMask |= bit;
+    } catch (err) {
+      glState.divisorSetMask &= ~bit;
+      throw err;
+    }
+  }
+
+  function setEnabledAttribMask(wantMask) {
+    const diff = glState.enabledAttribMask ^ wantMask;
+    if (diff === 0) return;
+    for (let loc = 0; loc < 16; loc += 1) {
+      const bit = 1 << loc;
+      if ((diff & bit) === 0) continue;
+      if ((wantMask & bit) !== 0) {
+        gl.enableVertexAttribArray(loc);
+        glState.enabledAttribMask |= bit;
+      } else {
+        gl.disableVertexAttribArray(loc);
+        glState.enabledAttribMask &= ~bit;
+      }
+    }
+  }
+
+  function setUnpackAlignment(align) {
+    if (glState.unpackAlign === align) return;
+    try {
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, align);
+      glState.unpackAlign = align;
+    } catch (err) {
+      glState.unpackAlign = -1;
+      throw err;
+    }
+  }
+
+  function setPackAlignment(align) {
+    if (glState.packAlign === align) return;
+    try {
+      gl.pixelStorei(gl.PACK_ALIGNMENT, align);
+      glState.packAlign = align;
+    } catch (err) {
+      glState.packAlign = -1;
+      throw err;
+    }
+  }
 
   function refreshMemory() {
     const mem = typeof getWasmMemory === "function" ? getWasmMemory() : null;
@@ -476,9 +778,235 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
   function markContextLost(reason = "WebGL2 context lost") {
     if (lostState === "lost") return;
     lostState = "lost";
+    resetGLStateCache();
     if (isLive(generation)) {
       pendingDeviceEvents.unshift({ kind: 2, msg: reason });
     }
+  }
+
+  function hasMatchingErrorScope(filter) {
+    for (let i = errorScopeStack.length - 1; i >= 0; i -= 1) {
+      if (errorScopeStack[i].filter === filter) return true;
+    }
+    return false;
+  }
+
+  function deleteProgramShaders(ctx, ph) {
+    if (ph.vs) {
+      if (ctx) safeCall(() => ctx.deleteShader(ph.vs));
+      ph.vs = null;
+    }
+    if (ph.fs) {
+      if (ctx) safeCall(() => ctx.deleteShader(ph.fs));
+      ph.fs = null;
+    }
+  }
+
+  function cleanupFailedProgram(ph, reason) {
+    ph.linkState = "Failed";
+    ph.linkError = reason;
+    pendingPrograms.delete(ph);
+    if (programCache.get(ph.key) === ph) programCache.delete(ph.key);
+    const ctx = gl;
+    if (ph.prog && glState.program === ph.prog) {
+      safeCall(() => setProgram(null));
+    }
+    deleteProgramShaders(ctx, ph);
+    if (ph.prog) {
+      if (ctx) safeCall(() => ctx.deleteProgram(ph.prog));
+      ph.prog = null;
+    }
+    ph.uFBFlipLoc = null;
+  }
+
+  // Single authoritative routing point for shader compile/link failures (D2930).
+  function handleProgramFailure(ph, caller) {
+    if (!ensureGLAliveOrMarkLost()) {
+      if (caller === "draw" || caller === "waitIdle") {
+        throw new Error("WebGL2 context lost");
+      }
+      return;
+    }
+    const msg = ph.linkError || `program failed (${ph.key})`;
+    if (errorScopeStack.length > 0) {
+      if (hasMatchingErrorScope("validation")) {
+        routeGLError("validation", msg);
+        return;
+      }
+      if (!ph.uncapturedReported) {
+        ph.uncapturedReported = true;
+        routeGLError("validation", msg);
+      }
+      return;
+    }
+    if (caller === "draw" || caller === "waitIdle") {
+      ph.uncapturedReported = true;
+      throw new Error(msg);
+    }
+    if (!ph.uncapturedReported) {
+      ph.uncapturedReported = true;
+      routeGLError("validation", msg);
+    }
+  }
+
+  function beginProgramCompileAndLink(meta) {
+    let vs = null;
+    let fs = null;
+    let prog = null;
+    try {
+      vs = gl.createShader(gl.VERTEX_SHADER);
+      fs = gl.createShader(gl.FRAGMENT_SHADER);
+      prog = gl.createProgram();
+      if (!vs || !fs || !prog) {
+        if (!ensureGLAliveOrMarkLost()) {
+          throw new Error("WebGL2 context lost");
+        }
+        throw new Error(`failed to allocate WebGL2 shader/program objects (${meta.key})`);
+      }
+      gl.shaderSource(vs, meta.vertexGLSL);
+      gl.compileShader(vs);
+      gl.shaderSource(fs, meta.fragmentGLSL);
+      gl.compileShader(fs);
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      glState.hasUnflushedCommands = true;
+      const ph = {
+        hostKind: "program",
+        key: meta.key,
+        vs,
+        fs,
+        prog,
+        uFBFlipLoc: null,
+        lastFlipX: Number.NaN,
+        lastFlipY: Number.NaN,
+        meta,
+        refCount: 0,
+        state: "Live",
+        linkState: "Linking",
+        linkError: "",
+        uncapturedReported: false,
+      };
+      vs = null;
+      fs = null;
+      prog = null;
+      programCache.set(meta.key, ph);
+      pendingPrograms.add(ph);
+      return ph;
+    } catch (err) {
+      if (vs) safeCall(() => gl.deleteShader(vs));
+      if (fs) safeCall(() => gl.deleteShader(fs));
+      if (prog) safeCall(() => gl.deleteProgram(prog));
+      throw err;
+    }
+  }
+
+  function readLinkFailureReason(ph) {
+    if (!ensureGLAliveOrMarkLost()) return "WebGL2 context lost";
+    if (ph.vs && !gl.getShaderParameter(ph.vs, gl.COMPILE_STATUS)) {
+      if (!ensureGLAliveOrMarkLost()) return "WebGL2 context lost";
+      return `vertex shader compile failed (${ph.key}): ${gl.getShaderInfoLog(ph.vs) || ""}`;
+    }
+    if (ph.fs && !gl.getShaderParameter(ph.fs, gl.COMPILE_STATUS)) {
+      if (!ensureGLAliveOrMarkLost()) return "WebGL2 context lost";
+      return `fragment shader compile failed (${ph.key}): ${gl.getShaderInfoLog(ph.fs) || ""}`;
+    }
+    return `program link failed (${ph.key}): ${gl.getProgramInfoLog(ph.prog) || ""}`;
+  }
+
+  function finalizeProgram(ph, opts = {}) {
+    if (!ph) return false;
+    if (ph.linkState === "Ready") return true;
+    if (ph.linkState === "Failed") return false;
+    pendingPrograms.delete(ph);
+    const keepBound = Boolean(opts.keepProgramBound);
+    try {
+      const linked = gl.getProgramParameter(ph.prog, gl.LINK_STATUS);
+      if (!linked) {
+        cleanupFailedProgram(ph, readLinkFailureReason(ph));
+        return false;
+      }
+      for (const block of ph.meta.uniformBlocks) {
+        const idx = gl.getUniformBlockIndex(ph.prog, block.blockName);
+        if (idx === gl.INVALID_INDEX) {
+          const msg = !ensureGLAliveOrMarkLost()
+            ? "WebGL2 context lost"
+            : `missing uniform block ${block.blockName} in ${ph.key}`;
+          cleanupFailedProgram(ph, msg);
+          return false;
+        }
+        gl.uniformBlockBinding(ph.prog, idx, block.bindingPoint);
+      }
+      setProgram(ph.prog);
+      for (const s of ph.meta.samplers) {
+        const loc = gl.getUniformLocation(ph.prog, s.uniformName);
+        if (loc === null) {
+          const msg = !ensureGLAliveOrMarkLost()
+            ? "WebGL2 context lost"
+            : `missing sampler uniform ${s.uniformName} in ${ph.key}`;
+          cleanupFailedProgram(ph, msg);
+          return false;
+        }
+        gl.uniform1i(loc, s.textureUnit);
+      }
+      ph.uFBFlipLoc = gl.getUniformLocation(ph.prog, ph.meta.fbFlipUniform);
+      ph.linkState = "Ready";
+      if (!keepBound) setProgram(null);
+      drainGLErrorsIfScoped();
+      return true;
+    } catch (err) {
+      ensureGLAliveOrMarkLost();
+      cleanupFailedProgram(ph, errMessage(err));
+      return false;
+    } finally {
+      deleteProgramShaders(gl, ph);
+    }
+  }
+
+  function pollCompletedPrograms() {
+    if (!parallelCompileExt || pendingPrograms.size === 0 || !isGLAlive()) return;
+    const ext = parallelCompileExt;
+    for (const ph of [...pendingPrograms]) {
+      if (!ensureGLAliveOrMarkLost()) break;
+      let complete = false;
+      try {
+        complete = Boolean(gl.getProgramParameter(ph.prog, ext.COMPLETION_STATUS_KHR));
+      } catch (err) {
+        ensureGLAliveOrMarkLost();
+        cleanupFailedProgram(ph, errMessage(err));
+        handleProgramFailure(ph, "poll");
+        if (!isGLAlive()) break;
+        continue;
+      }
+      if (!complete) continue;
+      if (!finalizeProgram(ph, { keepProgramBound: false })) {
+        handleProgramFailure(ph, "poll");
+        if (!isGLAlive()) break;
+      }
+    }
+  }
+
+  function finalizePendingPrograms(caller) {
+    if (pendingPrograms.size === 0 || !isGLAlive()) return;
+    let firstErr = null;
+    for (const ph of [...pendingPrograms]) {
+      if (!ensureGLAliveOrMarkLost()) {
+        if (caller === "waitIdle") throw new Error("WebGL2 context lost");
+        break;
+      }
+      if (finalizeProgram(ph, { keepProgramBound: false })) continue;
+      try {
+        handleProgramFailure(ph, caller);
+      } catch (err) {
+        if (!isGLAlive()) throw err;
+        if (!firstErr) firstErr = err;
+      }
+      if (!isGLAlive()) {
+        if (caller === "waitIdle") throw new Error("WebGL2 context lost");
+        break;
+      }
+    }
+    if (firstErr) throw firstErr;
   }
 
   function routeGLError(filter, msg) {
@@ -517,24 +1045,54 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     const ctx = gl;
     switch (host.hostKind) {
       case "buffer":
-        if (ctx && host.glBuf) safeCall(() => ctx.deleteBuffer(host.glBuf));
+        if (host.glBuf) {
+          if (ctx && glState.arrayBuffer === host.glBuf) safeCall(() => setBuffer(ctx.ARRAY_BUFFER, null));
+          if (ctx && glState.uniformBuffer === host.glBuf) safeCall(() => setBuffer(ctx.UNIFORM_BUFFER, null));
+          invalidateBufferMirror(host.glBuf);
+          if (ctx) safeCall(() => ctx.deleteBuffer(host.glBuf));
+        }
         host.glBuf = null;
         host.cpuData = null;
         break;
       case "texture":
-        if (ctx && host.fbo) safeCall(() => ctx.deleteFramebuffer(host.fbo));
+        if (host.fbo) {
+          if (ctx && glState.readFB === host.fbo) safeCall(() => setReadFramebuffer(null));
+          if (ctx && glState.drawFB === host.fbo) safeCall(() => setDrawFramebuffer(null));
+          if (ctx) safeCall(() => ctx.deleteFramebuffer(host.fbo));
+        }
         host.fbo = null;
-        if (ctx && host.glTex) safeCall(() => ctx.deleteTexture(host.glTex));
+        if (host.glTex) {
+          for (let u = 0; u < glState.tex2D.length; u += 1) {
+            if (ctx && glState.tex2D[u] === host.glTex) safeCall(() => bindTexture2D(u, null));
+          }
+          if (ctx) safeCall(() => ctx.deleteTexture(host.glTex));
+        }
         host.glTex = null;
         break;
       case "sampler":
-        if (ctx && host.glSampler) safeCall(() => ctx.deleteSampler(host.glSampler));
+        if (host.glSampler) {
+          for (let u = 0; u < glState.samplers.length; u += 1) {
+            if (ctx && glState.samplers[u] === host.glSampler) safeCall(() => bindSampler(u, null));
+          }
+          if (ctx) safeCall(() => ctx.deleteSampler(host.glSampler));
+        }
         host.glSampler = null;
         break;
       case "program":
+        // Always finalize in-flight linking before teardown so compile/link errors
+        // are routed identically regardless of KHR_parallel_shader_compile (D2930).
+        if (isGLAlive() && host.linkState === "Linking") {
+          if (!finalizeProgram(host, { keepProgramBound: false })) {
+            handleProgramFailure(host, "destroy");
+          }
+        }
+        pendingPrograms.delete(host);
         if (programCache.get(host.key) === host) programCache.delete(host.key);
+        if (ctx && host.prog && glState.program === host.prog) safeCall(() => setProgram(null));
+        deleteProgramShaders(ctx, host);
         if (ctx && host.prog) safeCall(() => ctx.deleteProgram(host.prog));
         host.prog = null;
+        host.uFBFlipLoc = null;
         break;
       default:
         break;
@@ -594,10 +1152,16 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       scratchUBOs.set(bindingPoint, slot);
     }
     if (slot.cap < byteLen) {
-      slot.cap = Math.max(byteLen, 256);
-      gl.bindBuffer(gl.UNIFORM_BUFFER, slot.glBuf);
-      gl.bufferData(gl.UNIFORM_BUFFER, slot.cap, gl.DYNAMIC_DRAW);
-      gl.bindBuffer(gl.UNIFORM_BUFFER, null);
+      const nextCap = Math.max(byteLen, 256);
+      invalidateUBOSlotsForBuffer(slot.glBuf);
+      try {
+        setBuffer(gl.UNIFORM_BUFFER, slot.glBuf);
+        gl.bufferData(gl.UNIFORM_BUFFER, nextCap, gl.DYNAMIC_DRAW);
+        glState.hasUnflushedCommands = true;
+        slot.cap = nextCap;
+      } finally {
+        safeCall(() => setBuffer(gl.UNIFORM_BUFFER, null));
+      }
     }
     return slot;
   }
@@ -608,13 +1172,18 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     }
     if (tex.fbo) return tex.fbo;
     const fbo = gl.createFramebuffer();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex.glTex, 0);
-    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+    try {
+      setFramebuffer(fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex.glTex, 0);
+      const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+      if (status !== gl.FRAMEBUFFER_COMPLETE) {
+        throw new Error(`webgl2: incomplete framebuffer status 0x${status.toString(16)}`);
+      }
+    } catch (err) {
       safeCall(() => gl.deleteFramebuffer(fbo));
-      throw new Error(`webgl2: incomplete framebuffer status 0x${status.toString(16)}`);
+      throw err;
+    } finally {
+      safeCall(() => setFramebuffer(null));
     }
     tex.fbo = fbo;
     return fbo;
@@ -659,24 +1228,23 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       throw new RangeError(`scissor rect (${x},${y})+${w}x${h} exceeds target ${target.width}x${target.height}`);
     }
     const glY = target.kind === "default" ? target.height - (y + h) : y;
-    gl.scissor(x, glY, w, h);
-    gl.enable(gl.SCISSOR_TEST);
+    setScissorRect(x, glY, w, h);
+    setScissorEnabled(true);
   }
 
   function resetGLPassState() {
     if (!gl || lostState === "lost") return;
-    safeCall(() => gl.useProgram(null));
-    gl.disable(gl.SCISSOR_TEST);
-    gl.colorMask(true, true, true, true);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    safeCall(() => setProgram(null));
+    safeCall(() => setScissorEnabled(false));
+    safeCall(() => setColorMask(15));
+    safeCall(() => setReadFramebuffer(null));
+    safeCall(() => setDrawFramebuffer(null));
     for (let u = 0; u < 2; u += 1) {
-      gl.activeTexture(gl.TEXTURE0 + u);
-      gl.bindTexture(gl.TEXTURE_2D, null);
-      gl.bindSampler(u, null);
+      safeCall(() => bindTexture2D(u, null));
+      safeCall(() => bindSampler(u, null));
     }
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    safeCall(() => setActiveTexture(0));
+    safeCall(() => setBuffer(gl.ARRAY_BUFFER, null));
   }
 
   function closeFence() {
@@ -713,8 +1281,10 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       if (entry.target && entry.target.hostKind === "texture") seen.add(entry.target);
     }
     for (const host of programCache.values()) seen.add(host);
+    for (const host of pendingPrograms) seen.add(host);
     resources.clear();
     programCache.clear();
+    pendingPrograms.clear();
 
     const prevGL = ctx;
     for (const host of seen) {
@@ -727,13 +1297,17 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         if (host.glTex) safeCall(() => prevGL.deleteTexture(host.glTex));
       }
       if (host.hostKind === "sampler" && host.glSampler) safeCall(() => prevGL.deleteSampler(host.glSampler));
-      if (host.hostKind === "program" && host.prog) safeCall(() => prevGL.deleteProgram(host.prog));
+      if (host.hostKind === "program") {
+        deleteProgramShaders(prevGL, host);
+        if (host.prog) safeCall(() => prevGL.deleteProgram(host.prog));
+      }
       host.glBuf = null;
       host.cpuData = null;
       host.fbo = null;
       host.glTex = null;
       host.glSampler = null;
       host.prog = null;
+      host.uFBFlipLoc = null;
     }
 
     if (prevGL) {
@@ -743,7 +1317,8 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       }
     }
     vao = null;
-    enabledAttribMask = 0;
+    parallelCompileExt = null;
+    resetGLStateCache();
     scratchUBOs.clear();
     uploadScratch = new ArrayBuffer(0);
     readbackScratch = new Uint8Array(0);
@@ -819,6 +1394,8 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     if (surf.canvas.width !== width || surf.canvas.height !== height) {
       surf.canvas.width = width;
       surf.canvas.height = height;
+      glState.vpW = -1;
+      glState.vpH = -1;
     }
     surf.configured = true;
     surf.configureEpoch += 1;
@@ -862,7 +1439,10 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     if (!ensureGLAliveOrMarkLost()) {
       return writeSyncStatus(outPtr, outCap, SURFACE_STATUS_LOST);
     }
-    gl.flush();
+    if (glState.hasUnflushedCommands) {
+      gl.flush();
+      glState.hasUnflushedCommands = false;
+    }
     drainGLErrorsIfScoped();
     if (!ensureGLAliveOrMarkLost()) {
       return writeSyncStatus(outPtr, outCap, SURFACE_STATUS_LOST);
@@ -926,12 +1506,15 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       uploadView = dst;
     }
 
-    gl.bindTexture(gl.TEXTURE_2D, tex.glTex);
+    const unit = glState.activeTexUnit >= 0 ? glState.activeTexUnit : 0;
     try {
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      setActiveTexture(unit);
+      bindTexture2D(unit, tex.glTex);
+      setUnpackAlignment(1);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, ox, oy, w, h, spec.format, spec.type, uploadView);
+      glState.hasUnflushedCommands = true;
     } finally {
-      gl.bindTexture(gl.TEXTURE_2D, null);
+      safeCall(() => bindTexture2D(unit, null));
     }
     drainGLErrorsIfScoped();
   }
@@ -946,9 +1529,13 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     if (data.byteLength === 0) return;
     host.cpuData.set(data, offset);
     if (host.glTarget !== 0) {
-      gl.bindBuffer(host.glTarget, host.glBuf);
-      gl.bufferSubData(host.glTarget, offset, data);
-      gl.bindBuffer(host.glTarget, null);
+      try {
+        setBuffer(host.glTarget, host.glBuf);
+        gl.bufferSubData(host.glTarget, offset, data);
+        glState.hasUnflushedCommands = true;
+      } finally {
+        safeCall(() => setBuffer(host.glTarget, null));
+      }
       drainGLErrorsIfScoped();
     }
   }
@@ -966,7 +1553,8 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       const sampType = r.u8Val();
       entries.push({ binding, visibility, bufType, texType, sampType });
     }
-    resources.set(h, { kind: "bindGroupLayout", label, entries });
+    const { byBinding, extraByBinding } = indexEntriesByBinding(entries);
+    resources.set(h, { kind: "bindGroupLayout", label, entries, byBinding, extraByBinding });
   }
 
   function execCreatePipelineLayout(r) {
@@ -1020,7 +1608,8 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
 
     const hosts = new Set();
     for (const host of toRetain) retainHostInto(hosts, host);
-    resources.set(h, { kind: "bindGroup", label, entries, hosts });
+    const { byBinding, extraByBinding } = indexEntriesByBinding(entries);
+    resources.set(h, { kind: "bindGroup", label, entries, byBinding, extraByBinding, hosts });
   }
 
   function execCreateRenderPipeline(r) {
@@ -1052,22 +1641,11 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       throw new Error(`webgl2: unknown pipeline program key ${key}`);
     }
     validatePipelineMetadata(meta, layoutEntry, format, srcFactor, arrayStride, attributes);
+    const glSrcFactor = glBlendFactor(gl, srcFactor);
 
     let programHost = programCache.get(key);
     if (!programHost) {
-      const compiled = compileAndLinkProgram(gl, meta);
-      programHost = {
-        hostKind: "program",
-        key,
-        prog: compiled.out,
-        uFBFlipLoc: compiled.uFBFlipLoc,
-        lastFlipX: Number.NaN,
-        lastFlipY: Number.NaN,
-        meta,
-        refCount: 0,
-        state: "Live",
-      };
-      programCache.set(key, programHost);
+      programHost = beginProgramCompileAndLink(meta);
     }
     retainHost(programHost);
     resources.set(h, {
@@ -1076,11 +1654,11 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       programHost,
       format,
       srcFactor,
+      glSrcFactor,
       writeMask,
       arrayStride,
       attributes,
     });
-    drainGLErrorsIfScoped();
   }
 
   function execCreateOp(op, r) {
@@ -1096,13 +1674,14 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         if (glTarget !== 0) {
           try {
             glBuf = gl.createBuffer();
-            gl.bindBuffer(glTarget, glBuf);
+            setBuffer(glTarget, glBuf);
             gl.bufferData(glTarget, size, gl.DYNAMIC_DRAW);
+            glState.hasUnflushedCommands = true;
           } catch (err) {
             if (glBuf) safeCall(() => gl.deleteBuffer(glBuf));
             throw err;
           } finally {
-            safeCall(() => gl.bindBuffer(glTarget, null));
+            safeCall(() => setBuffer(glTarget, null));
           }
         }
         const host = {
@@ -1132,11 +1711,14 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
           throw new RangeError(`invalid texture extent ${width}x${height}x${depth}`);
         }
         const spec = glTextureFormatSpec(gl, format);
+        const unit = glState.activeTexUnit >= 0 ? glState.activeTexUnit : 0;
         let glTex = null;
         try {
           glTex = gl.createTexture();
-          gl.bindTexture(gl.TEXTURE_2D, glTex);
+          setActiveTexture(unit);
+          bindTexture2D(unit, glTex);
           gl.texStorage2D(gl.TEXTURE_2D, 1, spec.internalFormat, width, height);
+          glState.hasUnflushedCommands = true;
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
           gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1145,7 +1727,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
           if (glTex) safeCall(() => gl.deleteTexture(glTex));
           throw err;
         } finally {
-          safeCall(() => gl.bindTexture(gl.TEXTURE_2D, null));
+          safeCall(() => bindTexture2D(unit, null));
         }
         const host = {
           hostKind: "texture",
@@ -1333,18 +1915,19 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       op.w, op.h,
     );
     try {
-      gl.disable(gl.SCISSOR_TEST);
-      gl.colorMask(true, true, true, true);
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, readFB);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, drawFB);
+      setScissorEnabled(false);
+      setColorMask(15);
+      setReadFramebuffer(readFB);
+      setDrawFramebuffer(drawFB);
       gl.blitFramebuffer(
         coords[0], coords[1], coords[2], coords[3],
         coords[4], coords[5], coords[6], coords[7],
         gl.COLOR_BUFFER_BIT, gl.NEAREST,
       );
+      glState.hasUnflushedCommands = true;
     } finally {
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+      safeCall(() => setReadFramebuffer(null));
+      safeCall(() => setDrawFramebuffer(null));
     }
     drainGLErrorsIfScoped();
   }
@@ -1369,11 +1952,11 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     const scratchBytes = op.w * op.h * 4;
     const scratch = ensureReadbackScratch(scratchBytes).subarray(0, scratchBytes);
     try {
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, readFB);
-      gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
+      setReadFramebuffer(readFB);
+      setPackAlignment(1);
       gl.readPixels(op.sx, srcY, op.w, op.h, gl.RGBA, gl.UNSIGNED_BYTE, scratch);
     } finally {
-      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      safeCall(() => setReadFramebuffer(null));
     }
     drainGLErrors();
     if (!ensureGLAliveOrMarkLost()) {
@@ -1395,15 +1978,26 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       }
     }
     if (dst.glTarget !== 0) {
-      gl.bindBuffer(dst.glTarget, dst.glBuf);
-      gl.bufferSubData(dst.glTarget, op.lOff, dst.cpuData.subarray(op.lOff, op.lOff + totalBytes));
-      gl.bindBuffer(dst.glTarget, null);
+      try {
+        setBuffer(dst.glTarget, dst.glBuf);
+        gl.bufferSubData(dst.glTarget, op.lOff, dst.cpuData.subarray(op.lOff, op.lOff + totalBytes));
+        glState.hasUnflushedCommands = true;
+      } finally {
+        safeCall(() => setBuffer(dst.glTarget, null));
+      }
     }
   }
 
   function applyPipelineState(pipe, target) {
     const ph = pipe.programHost;
-    gl.useProgram(ph.prog);
+    if (!finalizeProgram(ph, { keepProgramBound: true })) {
+      handleProgramFailure(ph, "draw");
+      return false;
+    }
+    if (!ensureGLAliveOrMarkLost()) {
+      throw new Error("WebGL2 context lost");
+    }
+    setProgram(ph.prog);
     const flipX = target.kind === "default" ? -1.0 : 1.0;
     const flipY = target.kind === "default" ? target.height : 0.0;
     if (ph.uFBFlipLoc !== null && (ph.lastFlipX !== flipX || ph.lastFlipY !== flipY)) {
@@ -1411,17 +2005,19 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       ph.lastFlipX = flipX;
       ph.lastFlipY = flipY;
     }
-    gl.blendFuncSeparate(glBlendFactor(gl, pipe.srcFactor), gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    const m = pipe.writeMask;
-    gl.colorMask((m & 1) !== 0, (m & 2) !== 0, (m & 4) !== 0, (m & 8) !== 0);
+    setBlendSrcFactor(pipe.glSrcFactor);
+    setColorMask(pipe.writeMask);
+    return true;
   }
 
   function bindDrawResources(pipe, bindGroups, vertexBuf, firstInstance) {
     const meta = pipe.programHost.meta;
     for (const block of meta.uniformBlocks) {
       const bg = bindGroups[block.group];
-      const entry = bg && bg.find((e) => e.binding === block.binding && e.kind === "buffer");
-      if (!entry) throw new Error(`missing uniform buffer binding (${block.group},${block.binding})`);
+      const entry = lookupBinding(bg, block.binding);
+      if (!entry || entry.kind !== "buffer") {
+        throw new Error(`missing uniform buffer binding (${block.group},${block.binding})`);
+      }
       const host = entry.host;
       if (host.state === "Destroyed") throw new Error("uniform buffer destroyed");
       const effSize = entry.size === -1 ? host.size - entry.offset : entry.size;
@@ -1429,32 +2025,37 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         throw new RangeError(`uniform buffer range out of bounds for ${block.blockName}`);
       }
       if (host.glTarget === gl.UNIFORM_BUFFER && (entry.offset % uboAlign) === 0) {
-        gl.bindBufferRange(gl.UNIFORM_BUFFER, block.bindingPoint, host.glBuf, entry.offset, effSize);
+        setUniformBufferRange(block.bindingPoint, host.glBuf, entry.offset, effSize);
       } else {
         const scratch = ensureScratchUBO(block.bindingPoint, effSize);
-        gl.bindBuffer(gl.UNIFORM_BUFFER, scratch.glBuf);
-        gl.bufferSubData(gl.UNIFORM_BUFFER, 0, host.cpuData.subarray(entry.offset, entry.offset + effSize));
-        gl.bindBuffer(gl.UNIFORM_BUFFER, null);
-        gl.bindBufferRange(gl.UNIFORM_BUFFER, block.bindingPoint, scratch.glBuf, 0, scratch.cap);
+        try {
+          setBuffer(gl.UNIFORM_BUFFER, scratch.glBuf);
+          gl.bufferSubData(gl.UNIFORM_BUFFER, 0, host.cpuData.subarray(entry.offset, entry.offset + effSize));
+          glState.hasUnflushedCommands = true;
+        } finally {
+          safeCall(() => setBuffer(gl.UNIFORM_BUFFER, null));
+        }
+        setUniformBufferRange(block.bindingPoint, scratch.glBuf, 0, scratch.cap);
       }
     }
 
     for (const s of meta.samplers) {
       const texBG = bindGroups[s.group];
-      const texEntry = texBG && texBG.find((e) => e.binding === s.binding && e.kind === "texture");
-      if (!texEntry) throw new Error(`missing texture binding (${s.group},${s.binding})`);
+      const texEntry = lookupBinding(texBG, s.binding);
+      if (!texEntry || texEntry.kind !== "texture") {
+        throw new Error(`missing texture binding (${s.group},${s.binding})`);
+      }
       if (texEntry.host.state === "Destroyed") throw new Error("bound texture destroyed");
-      gl.activeTexture(gl.TEXTURE0 + s.textureUnit);
-      gl.bindTexture(gl.TEXTURE_2D, texEntry.host.glTex);
+      bindTexture2D(s.textureUnit, texEntry.host.glTex);
       if (s.needsSampler) {
         const sampBG = bindGroups[s.samplerGroup];
-        const sampEntry = sampBG && sampBG.find((e) => e.binding === s.samplerBinding && e.kind === "sampler");
-        if (!sampEntry || sampEntry.host.state === "Destroyed") {
+        const sampEntry = lookupBinding(sampBG, s.samplerBinding);
+        if (!sampEntry || sampEntry.kind !== "sampler" || sampEntry.host.state === "Destroyed") {
           throw new Error(`missing sampler binding (${s.samplerGroup},${s.samplerBinding})`);
         }
-        gl.bindSampler(s.textureUnit, sampEntry.host.glSampler);
+        bindSampler(s.textureUnit, sampEntry.host.glSampler);
       } else {
-        gl.bindSampler(s.textureUnit, null);
+        bindSampler(s.textureUnit, null);
       }
     }
 
@@ -1465,24 +2066,15 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       }
       const stride = pipe.arrayStride;
       const baseOff = vertexBuf.offset + firstInstance * stride;
-      gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuf.host.glBuf);
+      setBuffer(gl.ARRAY_BUFFER, vertexBuf.host.glBuf);
       for (const attr of pipe.attributes) {
         const loc = attr.shaderLocation;
         wantMask |= 1 << loc;
-        gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, stride, baseOff + attr.offset);
-        gl.vertexAttribDivisor(loc, 1);
+        setVertexAttribPointer(loc, vertexBuf.host.glBuf, stride, baseOff + attr.offset);
+        setVertexAttribDivisor1(loc);
       }
     }
-    const diff = enabledAttribMask ^ wantMask;
-    if (diff !== 0) {
-      for (let loc = 0; loc < 16; loc += 1) {
-        const bit = 1 << loc;
-        if ((diff & bit) === 0) continue;
-        if ((wantMask & bit) !== 0) gl.enableVertexAttribArray(loc);
-        else gl.disableVertexAttribArray(loc);
-      }
-      enabledAttribMask = wantMask;
-    }
+    setEnabledAttribMask(wantMask);
   }
 
   function execSubmit(cmd, seq) {
@@ -1495,10 +2087,12 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
 
     let target = null;
     let curPipe = null;
+    let appliedPipe = null;
     let curBindGroups = [];
     let curVB = null;
 
     try {
+      pollCompletedPrograms();
       for (let i = 0; i < ops.length; i += 1) {
         requireGL();
         const op = ops[i];
@@ -1514,30 +2108,27 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
             const fb = target.kind === "offscreen" ? ensureTextureFBO(target.tex) : null;
             target.fb = fb;
             curPipe = null;
+            appliedPipe = null;
             curBindGroups = [];
             curVB = null;
-            gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-            gl.disable(gl.SCISSOR_TEST);
-            gl.viewport(0, 0, target.width, target.height);
-            gl.colorMask(true, true, true, true);
-            gl.disable(gl.CULL_FACE);
-            gl.disable(gl.DEPTH_TEST);
-            gl.disable(gl.STENCIL_TEST);
-            gl.enable(gl.BLEND);
-            gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
+            setFramebuffer(fb);
+            setScissorEnabled(false);
+            setViewport(target.width, target.height);
+            setColorMask(15);
+            initStaticPassState();
             if (op.loadOp === 0) {
-              gl.clearColor(op.cr, op.cg, op.cb, op.ca);
+              setClearColor(op.cr, op.cg, op.cb, op.ca);
               gl.clear(gl.COLOR_BUFFER_BIT);
+              glState.hasUnflushedCommands = true;
             }
             break;
           }
           case "setPipeline":
-            curPipe = op.pipe;
             if (!target) throw new Error("setPipeline outside active render pass");
-            applyPipelineState(curPipe, target);
+            curPipe = op.pipe;
             break;
           case "setBindGroup":
-            curBindGroups[op.index] = op.entries;
+            curBindGroups[op.index] = op.group;
             break;
           case "setVB":
             if (op.slot === 0) curVB = op;
@@ -1549,12 +2140,19 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
           case "draw":
             if (!target || !curPipe) throw new Error("draw without active pass or pipeline");
             if (op.vertexCount === 0 || op.instanceCount === 0) break;
+            if (curPipe !== appliedPipe && !applyPipelineState(curPipe, target)) {
+              appliedPipe = null;
+              break;
+            }
+            appliedPipe = curPipe;
             bindDrawResources(curPipe, curBindGroups, curVB, op.firstInstance);
             gl.drawArraysInstanced(gl.TRIANGLES, op.firstVertex, op.vertexCount, op.instanceCount);
+            glState.hasUnflushedCommands = true;
             break;
           case "endPass":
             target = null;
             curPipe = null;
+            appliedPipe = null;
             curBindGroups = [];
             curVB = null;
             resetGLPassState();
@@ -1563,7 +2161,10 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
             throw new Error(`unknown recorded op: ${op.kind}`);
         }
       }
+      pollCompletedPrograms();
+      // Keep execSubmit's unconditional flush so post-flush context loss is detected promptly.
       gl.flush();
+      glState.hasUnflushedCommands = false;
       drainGLErrorsIfScoped();
       if (!ensureGLAliveOrMarkLost()) {
         throw new Error("WebGL2 context lost");
@@ -1755,7 +2356,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         const groupH = r.u64();
         const group = requireEntry(groupH, "bindGroup");
         for (const host of group.hosts) retainHostInto(pass.ownerEnc.heldObjects, host);
-        pass.ownerEnc.ops.push({ kind: "setBindGroup", index, entries: group.entries });
+        pass.ownerEnc.ops.push({ kind: "setBindGroup", index, group });
         return true;
       }
       case OP_SET_VERTEX_BUFFER: {
@@ -1895,6 +2496,11 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     gl.bindVertexArray(vao);
     maxTexDim = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
     uboAlign = gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT) || 256;
+    try {
+      parallelCompileExt = gl.getExtension("KHR_parallel_shader_compile") || null;
+    } catch {
+      parallelCompileExt = null;
+    }
     drainGLErrors();
     if (!ensureGLAliveOrMarkLost()) {
       flushPendingEvents(gen);
@@ -2131,6 +2737,11 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       }
       try {
         gl.finish();
+        glState.hasUnflushedCommands = false;
+        if (!ensureGLAliveOrMarkLost()) {
+          throw new Error("WebGL2 context lost");
+        }
+        finalizePendingPrograms("waitIdle");
         drainGLErrors();
       } catch (err) {
         ensureGLAliveOrMarkLost();
@@ -2167,6 +2778,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         if (filter !== "validation" && filter !== "out-of-memory" && filter !== "internal") {
           return `unsupported error scope filter: ${filter}`;
         }
+        finalizePendingPrograms("scope");
         drainGLErrors();
         if (!ensureGLAliveOrMarkLost()) throw new Error("WebGL2 context lost");
         errorScopeStack.push({ filter, firstError: "" });
@@ -2192,6 +2804,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         });
         return;
       }
+      finalizePendingPrograms("scope");
       drainGLErrors();
       if (!ensureGLAliveOrMarkLost()) {
         Promise.resolve().then(() => {

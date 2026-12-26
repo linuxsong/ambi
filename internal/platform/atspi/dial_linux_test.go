@@ -1,0 +1,436 @@
+//go:build linux && !android && (amd64 || arm64)
+
+package atspi
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+)
+
+func TestParseUnixBusAddress(t *testing.T) {
+	valid := []struct {
+		name string
+		raw  string
+		want []UnixEndpoint
+	}{
+		{
+			name: "single_path_with_guid",
+			raw:  "unix:path=/tmp/atspi%20bus/sock,guid=0123456789abcdef",
+			want: []UnixEndpoint{{DialAddr: "/tmp/atspi bus/sock", IsAbstract: false}},
+		},
+		{
+			name: "single_abstract",
+			raw:  "unix:abstract=/tmp/dbus-abc,guid=deadbeef",
+			want: []UnixEndpoint{{DialAddr: "@/tmp/dbus-abc", IsAbstract: true}},
+		},
+		{
+			name: "skip_non_unix_keep_multiple",
+			raw:  "tcp:host=127.0.0.1,port=1234;unix:path=/run/user/1000/at-spi/bus;;unix:abstract=a11y",
+			want: []UnixEndpoint{
+				{DialAddr: "/run/user/1000/at-spi/bus", IsAbstract: false},
+				{DialAddr: "@a11y", IsAbstract: true},
+			},
+		},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseUnixBusAddress(tc.raw)
+			if err != nil {
+				t.Fatalf("ParseUnixBusAddress(%q) error: %v", tc.raw, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("ParseUnixBusAddress(%q) = %+v, want %+v", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		raw  string
+	}{
+		{"empty", ""},
+		{"only_non_unix", "tcp:host=127.0.0.1,port=5555"},
+		{"empty_unix_params", "unix:"},
+		{"missing_equals", "unix:path"},
+		{"empty_key", "unix:=foo"},
+		{"bad_percent_escape", "unix:path=/tmp/%zz"},
+		{"nul_byte_in_path", "unix:path=/tmp/a%00b"},
+		{"nul_byte_in_guid", "unix:path=/tmp/a,guid=1%002"},
+		{"empty_path", "unix:path="},
+		{"relative_path", "unix:path=tmp/sock"},
+		{"at_prefixed_path", "unix:path=@abstract"},
+		{"duplicate_path", "unix:path=/a,path=/b"},
+		{"empty_abstract", "unix:abstract="},
+		{"duplicate_abstract", "unix:abstract=a,abstract=b"},
+		{"both_path_and_abstract", "unix:path=/a,abstract=b"},
+		{"neither_path_nor_abstract", "unix:guid=1234"},
+		{"bad_second_unix_candidate", "unix:path=/ok;unix:path=relative"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := ParseUnixBusAddress(tc.raw); err == nil {
+				t.Fatalf("ParseUnixBusAddress(%q) = %+v, want error", tc.raw, got)
+			}
+		})
+	}
+}
+
+func startStallingDBusServer(t *testing.T, sockPath string) (helloServed <-chan struct{}, stop func()) {
+	t.Helper()
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan struct{})
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var conns []*net.UnixConn
+
+	wg.Go(func() {
+		for {
+			c, err := ln.AcceptUnix()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+			wg.Go(func() {
+				serveStallingDBusConn(c, served, stopCh)
+			})
+		}
+	})
+
+	stop = func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+			_ = ln.Close()
+			mu.Lock()
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			mu.Unlock()
+		})
+		wg.Wait()
+	}
+	t.Cleanup(stop)
+	return served, stop
+}
+
+func serveStallingDBusConn(c *net.UnixConn, served, stopCh chan struct{}) {
+	_ = c.SetReadBuffer(4096)
+	rd := bufio.NewReader(c)
+	// Consume leading NUL credentials byte used by D-Bus EXTERNAL auth.
+	if b, err := rd.ReadByte(); err != nil || b != 0 {
+		return
+	}
+	for {
+		line, err := rd.ReadString('\n')
+		if err != nil {
+			return
+		}
+		cmd := strings.TrimRight(line, "\r\n")
+		switch {
+		case cmd == "AUTH":
+			if _, err := io.WriteString(c, "REJECTED EXTERNAL\r\n"); err != nil {
+				return
+			}
+		case strings.HasPrefix(cmd, "AUTH "):
+			if _, err := io.WriteString(c, "OK 0123456789abcdef0123456789abcdef\r\n"); err != nil {
+				return
+			}
+		case cmd == "NEGOTIATE_UNIX_FD":
+			if _, err := io.WriteString(c, "AGREE_UNIX_FD\r\n"); err != nil {
+				return
+			}
+		case cmd == "BEGIN":
+			if serial, err := readDBusCallSerial(rd); err != nil {
+				return
+			} else if err := writeHelloReply(c, serial); err != nil {
+				return
+			}
+			select {
+			case <-served:
+			default:
+				close(served)
+			}
+			// Intentionally stop reading until stopCh closes so the client send buffer fills.
+			<-stopCh
+			return
+		}
+	}
+}
+
+func readDBusCallSerial(rd *bufio.Reader) (uint32, error) {
+	var head [16]byte
+	if _, err := io.ReadFull(rd, head[:]); err != nil {
+		return 0, err
+	}
+	var order binary.ByteOrder = binary.LittleEndian
+	if head[0] == 'B' {
+		order = binary.BigEndian
+	}
+	bodyLen := order.Uint32(head[4:8])
+	serial := order.Uint32(head[8:12])
+	headerLen := order.Uint32(head[12:16])
+	padded := headerLen
+	if padded%8 != 0 {
+		padded += 8 - padded%8
+	}
+	if _, err := io.CopyN(io.Discard, rd, int64(padded)+int64(bodyLen)); err != nil {
+		return 0, err
+	}
+	return serial, nil
+}
+
+func writeHelloReply(w io.Writer, replySerial uint32) error {
+	// Little-endian METHOD_RETURN replying to Hello with unique name ":1.1".
+	var body bytes.Buffer
+	name := ":1.1"
+	_ = binary.Write(&body, binary.LittleEndian, uint32(len(name)))
+	body.WriteString(name)
+	body.WriteByte(0)
+
+	var fields bytes.Buffer
+	// Field 5: REPLY_SERIAL (uint32)
+	fields.Write([]byte{5, 1, 'u', 0})
+	_ = binary.Write(&fields, binary.LittleEndian, replySerial)
+	// Field 8: SIGNATURE ("s")
+	fields.Write([]byte{8, 1, 'g', 0, 1, 's', 0, 0})
+	// Field 6: DESTINATION (":1.1")
+	fields.Write([]byte{6, 1, 's', 0})
+	_ = binary.Write(&fields, binary.LittleEndian, uint32(len(name)))
+	fields.WriteString(name)
+	fields.WriteByte(0)
+	// Field 7: SENDER ("org.freedesktop.DBus")
+	for fields.Len()%8 != 0 {
+		fields.WriteByte(0)
+	}
+	sender := "org.freedesktop.DBus"
+	fields.Write([]byte{7, 1, 's', 0})
+	_ = binary.Write(&fields, binary.LittleEndian, uint32(len(sender)))
+	fields.WriteString(sender)
+	fields.WriteByte(0)
+
+	headerLen := uint32(fields.Len())
+	for fields.Len()%8 != 0 {
+		fields.WriteByte(0)
+	}
+
+	var pkt bytes.Buffer
+	pkt.Write([]byte{'l', 2, 1, 1}) // METHOD_RETURN, NO_REPLY_EXPECTED, proto 1
+	_ = binary.Write(&pkt, binary.LittleEndian, uint32(body.Len()))
+	_ = binary.Write(&pkt, binary.LittleEndian, uint32(1))
+	_ = binary.Write(&pkt, binary.LittleEndian, headerLen)
+	pkt.Write(fields.Bytes())
+	pkt.Write(body.Bytes())
+	_, err := w.Write(pkt.Bytes())
+	return err
+}
+
+func waitGoroutines(t *testing.T, base int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= base {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("goroutines leaked: got %d, base %d", runtime.NumGoroutine(), base)
+}
+
+func TestManagedConnCloseUnblocksStalledEmit(t *testing.T) {
+	baseGoroutines := runtime.NumGoroutine()
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "bus.sock")
+	missingPath := filepath.Join(dir, "missing.sock")
+	served, stopServer := startStallingDBusServer(t, sockPath)
+
+	// Verify nil receiver safety and fallback across multiple candidates.
+	var nilMC *ManagedConn
+	if nilMC.Conn() != nil || nilMC.Close() != nil {
+		t.Fatal("nil ManagedConn methods should be safe no-ops")
+	}
+
+	rawAddr := "unix:path=" + missingPath + ";unix:path=" + sockPath
+	mc, err := DialManagedUnix(nil, rawAddr, DialOptions{}) //nolint:staticcheck // Intentionally verifies nil handshakeCtx normalization.
+	if err != nil {
+		t.Fatalf("DialManagedUnix fallback failed: %v", err)
+	}
+	if mc.Conn() == nil {
+		t.Fatal("ManagedConn.Conn() returned nil")
+	}
+	<-served
+
+	// Shrink client SO_SNDBUF so Emit reliably blocks against the stalled peer.
+	if raw, err := mc.uconn.SyscallConn(); err == nil {
+		_ = raw.Control(func(fd uintptr) {
+			_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4096)
+		})
+	}
+
+	// First send a tiny probe signal to prove the connection is writable, then stall with large payloads.
+	if err := mc.Conn().Emit("/org/test", "org.test.Probe", "hi"); err != nil {
+		t.Fatalf("probe Emit failed: %v", err)
+	}
+
+	payload := strings.Repeat("X", 64*1024)
+	emitErr := make(chan error, 1)
+	var emitAttempts atomicInt64
+	var lastProgress atomicInt64
+	lastProgress.set(time.Now().UnixNano())
+	go func() {
+		for range 4096 {
+			emitAttempts.add(1)
+			if err := mc.Conn().Emit("/org/test", "org.test.Stall", payload); err != nil {
+				emitErr <- err
+				return
+			}
+			lastProgress.set(time.Now().UnixNano())
+		}
+		emitErr <- errors.New("emit loop unexpectedly never blocked")
+	}()
+
+	// Wait deterministically until an entered Emit stops returning (>80ms stalled inside socket write).
+	stallDeadline := time.Now().Add(3 * time.Second)
+	for {
+		select {
+		case err := <-emitErr:
+			t.Fatalf("Emit failed before Close (attempts=%d): %v", emitAttempts.get(), err)
+		default:
+		}
+		if emitAttempts.get() > 0 && time.Since(time.Unix(0, lastProgress.get())) >= 80*time.Millisecond {
+			break
+		}
+		if time.Now().After(stallDeadline) {
+			t.Fatalf("Emit did not stall within 3s (attempts=%d)", emitAttempts.get())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	closeStart := time.Now()
+	closeErr := mc.Close()
+	closeElapsed := time.Since(closeStart)
+	if closeErr != nil {
+		t.Fatalf("ManagedConn.Close() = %v, want nil", closeErr)
+	}
+	if closeElapsed >= 500*time.Millisecond {
+		t.Fatalf("ManagedConn.Close() took %v, want < 500ms", closeElapsed)
+	}
+
+	select {
+	case err := <-emitErr:
+		if err == nil {
+			t.Fatal("stalled Emit returned nil after Close")
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("stalled Emit did not unblock within 500ms after Close")
+	}
+	if err := mc.Close(); err != nil {
+		t.Fatalf("second Close() = %v, want nil", err)
+	}
+	stopServer()
+	waitGoroutines(t, baseGoroutines)
+
+	t.Run("peer_closed_first_ignores_net_err_closed", func(t *testing.T) {
+		sock2 := filepath.Join(t.TempDir(), "bus2.sock")
+		_, stop2 := startStallingDBusServer(t, sock2)
+		mc2, err := DialManagedUnix(context.Background(), "unix:path="+sock2, DialOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = mc2.uconn.Close()
+		if err := mc2.Close(); err != nil {
+			t.Fatalf("Close after pre-closed uconn = %v, want nil", err)
+		}
+		stop2()
+	})
+
+	t.Run("post_handshake_cancel_stop_false_branch", func(t *testing.T) {
+		sock3 := filepath.Join(t.TempDir(), "bus3.sock")
+		_, stop3 := startStallingDBusServer(t, sock3)
+		defer stop3()
+		origConnect := connectUnixHook
+		defer func() { connectUnixHook = origConnect }()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var captured *net.UnixConn
+		connectUnixHook = func(uconn *net.UnixConn, opts ...dbus.ConnOption) (*dbus.Conn, error) {
+			captured = uconn
+			conn, err := origConnect(uconn, opts...)
+			// Cancel after ConnectUnix succeeds so context.AfterFunc runs and stop() returns false.
+			cancel()
+			time.Sleep(20 * time.Millisecond)
+			return conn, err
+		}
+		mc3, err := DialManagedUnix(ctx, "unix:path="+sock3, DialOptions{})
+		if !errors.Is(err, context.Canceled) || mc3 != nil {
+			t.Fatalf("DialManagedUnix = (%v, %v), want (nil, context.Canceled)", mc3, err)
+		}
+		if captured == nil {
+			t.Fatal("expected captured unix conn")
+		}
+		if _, err := captured.Write([]byte{0}); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("captured uconn write err = %v, want net.ErrClosed", err)
+		}
+	})
+
+	t.Run("cancelled_ctx_short_circuits_candidates", func(t *testing.T) {
+		origDial := dialUnixHook
+		defer func() { dialUnixHook = origDial }()
+		calls := 0
+		dialUnixHook = func(ctx context.Context, addr string) (net.Conn, error) {
+			calls++
+			return nil, errors.New("unreachable")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := DialManagedUnix(ctx, "unix:path=/a;unix:path=/b", DialOptions{}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("DialManagedUnix cancelled err = %v, want context.Canceled", err)
+		}
+		if calls != 0 {
+			t.Fatalf("dial attempts = %d, want 0", calls)
+		}
+	})
+}
+
+type atomicInt64 struct {
+	mu sync.Mutex
+	v  int64
+}
+
+func (b *atomicInt64) set(v int64) {
+	b.mu.Lock()
+	b.v = v
+	b.mu.Unlock()
+}
+
+func (b *atomicInt64) add(delta int64) {
+	b.mu.Lock()
+	b.v += delta
+	b.mu.Unlock()
+}
+
+func (b *atomicInt64) get() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.v
+}

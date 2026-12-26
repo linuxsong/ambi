@@ -12,23 +12,13 @@ import (
 	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
 )
 
-type accessibilityAdapter interface {
-	Publishes() bool
-	SetRoot(*platform.AXNode)
-	SetFocused(bool)
-	Announce(message string, assertive bool)
-	ClearAnnouncements()
-	Update()
-	Close()
-}
-
 var (
-	_ platform.Announcer   = (*window)(nil)
-	_ accessibilityAdapter = (*accesskit.UnixAdapter)(nil)
+	_ platform.Announcer                = (*window)(nil)
+	_ linuxdesktop.AccessibilityAdapter = (*accesskit.UnixAdapter)(nil)
 )
 
 type windowAccessibility struct {
-	adapter accessibilityAdapter
+	adapter linuxdesktop.AccessibilityAdapter
 	root    *platform.AXNode // Last semantic root staged while publishing.
 }
 
@@ -45,9 +35,11 @@ func (w *window) initAccessibility() {
 	}
 	// ADR-039 §6.4: Wayland exposes window- and parent-relative AT-SPI
 	// coordinates in logical surface pixels and omits root screen bounds.
-	w.accessibility = &windowAccessibility{
-		adapter: library.NewUnixAdapter(w.handler, 1, w.p.Post, w.accessibilityPublicationChanged, linuxdesktop.ObserveATSPIListeners),
+	adapter := library.NewUnixAdapter(w.handler, 1, w.p.Post, w.accessibilityPublicationChanged, linuxdesktop.ObserveATSPIListeners)
+	if adapter == nil {
+		return
 	}
+	w.accessibility = &windowAccessibility{adapter: adapter}
 }
 
 // PublishesAccessibility implements platform.Window.

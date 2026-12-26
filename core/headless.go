@@ -34,6 +34,7 @@ type Window struct {
 	hidden             bool
 	closed             bool
 	headless           bool
+	extClosed          atomic.Bool
 	hideGen            uint64
 	nextOverlayOpenSeq uint64
 	onNeedsFrame       atomic.Pointer[func()]
@@ -547,6 +548,12 @@ func (hc *headlessCore) Close() {
 		return
 	}
 	win.closed = true
+	if app != nil {
+		app.revokeWindowExternalPosts(win)
+	} else {
+		win.extClosed.Store(true)
+	}
+	win.closeCanvasResources()
 	win.timers.closeAll()
 	if win.pipeline != nil && win.pipeline.tree != nil {
 		win.pipeline.tree.anim.reset()
@@ -667,7 +674,11 @@ func (hc *headlessCore) Run(fn func(app any)) {
 	}
 	checkFrameStartAllowed(hc.app, hc.win.pipeline, "Window.Run")
 	if fn != nil {
-		fn(hc.app)
+		tok := pushActiveUIApp(hc.app)
+		func() {
+			defer popActiveUIApp(tok)
+			fn(hc.app)
+		}()
 	}
 	if !hc.win.drainAppWork() {
 		return

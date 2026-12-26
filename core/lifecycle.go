@@ -356,10 +356,10 @@ func (p *framePipeline) runIdleOracleCheck() {
 }
 
 func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
-	app.beginBatch()
+	tok := app.beginBatch()
 	completed := false
 	defer func() {
-		app.endBatch(completed)
+		app.endBatch(completed, tok)
 	}()
 	if !needFrame {
 		app.withPhase(phaseDraining, p.drainPostEvents)

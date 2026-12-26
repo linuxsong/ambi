@@ -47,6 +47,7 @@ type framePipeline struct {
 	ovScratch           overlayScratch
 	fonts               *text.FontSystem
 	render              renderBridge
+	canvasImages        canvasImageTracker
 	counters            corebridge.FrameCounters
 	paintRC             paintReadCtx
 	styleScratch        resolvedStyle
@@ -171,9 +172,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	batched := p.shouldTrackPhase()
 	completed := false
 	if batched {
-		app.beginBatch()
+		tok := app.beginBatch()
 		defer func() {
-			app.endBatch(completed)
+			app.endBatch(completed, tok)
 		}()
 	}
 	if !p.verifyOnly {

@@ -58,19 +58,67 @@ type appBridgeHandle struct {
 	app *App
 }
 
-func (h *appBridgeHandle) Post(fn func()) bool {
-	if h == nil || h.app == nil || fn == nil {
+type extPostEntry struct {
+	win *Window
+	fn  func()
+}
+
+func (a *App) postExternal(fn func()) bool {
+	if a == nil || fn == nil {
 		return false
 	}
-	a := h.app
 	a.postMu.Lock()
 	if !a.alive {
 		a.postMu.Unlock()
 		return false
 	}
-	a.extPostQueue = append(a.extPostQueue, fn)
+	a.extPostQueue = append(a.extPostQueue, extPostEntry{fn: fn})
 	a.postMu.Unlock()
 	return true
+}
+
+func (a *App) postExternalForWindow(w *Window, fn func()) bool {
+	if a == nil || w == nil || fn == nil {
+		return false
+	}
+	a.postMu.Lock()
+	if !a.alive || w.extClosed.Load() {
+		a.postMu.Unlock()
+		return false
+	}
+	a.extPostQueue = append(a.extPostQueue, extPostEntry{win: w, fn: fn})
+	a.postMu.Unlock()
+	return true
+}
+
+func (a *App) revokeWindowExternalPosts(w *Window) {
+	if w != nil {
+		w.extClosed.Store(true)
+	}
+	if a == nil || w == nil {
+		return
+	}
+	a.postMu.Lock()
+	if len(a.extPostQueue) > 0 {
+		dst := 0
+		for _, entry := range a.extPostQueue {
+			if entry.win == w {
+				continue
+			}
+			a.extPostQueue[dst] = entry
+			dst++
+		}
+		clear(a.extPostQueue[dst:])
+		a.extPostQueue = a.extPostQueue[:dst]
+	}
+	a.postMu.Unlock()
+}
+
+func (h *appBridgeHandle) Post(fn func()) bool {
+	if h == nil || h.app == nil {
+		return false
+	}
+	return h.app.postExternal(fn)
 }
 
 func (h *appBridgeHandle) RunSync(ctx context.Context, fn func()) error {
@@ -91,6 +139,8 @@ func (h *appBridgeHandle) RunSync(ctx context.Context, fn func()) error {
 		return nil
 	}
 	if a.isSameGoroutineAsCreator() {
+		tok := pushActiveUIApp(a)
+		defer popActiveUIApp(tok)
 		fn()
 		return nil
 	}
@@ -215,6 +265,9 @@ func (a *App) drainExternalPosts() {
 	a.extDraining = true
 	a.postMu.Unlock()
 
+	tok := pushActiveUIApp(a)
+	defer popActiveUIApp(tok)
+
 	idx := 0
 	completed := false
 	defer func() {
@@ -222,9 +275,14 @@ func (a *App) drainExternalPosts() {
 		a.extDraining = false
 		if !completed && idx+1 < len(batch) {
 			if a.alive {
-				rem := make([]func(), len(batch)-(idx+1)+len(a.extPostQueue))
-				n := copy(rem, batch[idx+1:])
-				copy(rem[n:], a.extPostQueue)
+				rem := make([]extPostEntry, 0, len(batch)-(idx+1)+len(a.extPostQueue))
+				for _, entry := range batch[idx+1:] {
+					if entry.win != nil && entry.win.extClosed.Load() {
+						continue
+					}
+					rem = append(rem, entry)
+				}
+				rem = append(rem, a.extPostQueue...)
 				a.extPostQueue = rem
 			}
 			clear(batch[idx+1:])
@@ -240,10 +298,13 @@ func (a *App) drainExternalPosts() {
 			return
 		default:
 		}
-		fn := batch[idx]
-		batch[idx] = nil
-		if fn != nil {
-			fn()
+		entry := batch[idx]
+		batch[idx] = extPostEntry{}
+		if entry.win != nil && entry.win.extClosed.Load() {
+			continue
+		}
+		if entry.fn != nil {
+			entry.fn()
 		}
 	}
 	completed = true

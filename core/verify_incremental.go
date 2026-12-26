@@ -539,7 +539,7 @@ func newVerifyTreeStore(app *App) *treeStore {
 func needsPreFrameCold(src *RenderNode) bool {
 	c := src.cold
 	if c == nil {
-		return src.kind == kindFunc
+		return src.kind == kindFunc || src.kind == kindScrollView
 	}
 	return c.hasSlotIndex ||
 		c.flowPath != 0 ||
@@ -555,7 +555,9 @@ func needsPreFrameCold(src *RenderNode) bool {
 		c.overlay != nil ||
 		src.kind == kindOverlay ||
 		c.eachMap != nil ||
-		c.roving != nil
+		c.roving != nil ||
+		c.scroll != nil ||
+		src.kind == kindScrollView
 }
 
 // clonePreFrameTree builds an isolated skeleton of mainTree carrying only
@@ -570,6 +572,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	refTree.verifyFocusVisible = mainTree.win != nil && mainTree.win.focus.focusVisible
 	refTree.windowDir = mainTree.windowDir
 	refTree.allowDuplicateIDs = mainTree.allowDuplicateIDs
+	refTree.presentedScale = mainTree.presentedScale
 	mainRoot := mainTree.rootNode()
 	if mainRoot == nil {
 		return refTree
@@ -674,6 +677,14 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 			}
 		}
 	}
+	if len(mainTree.scrollControllers) > 0 {
+		refTree.scrollControllers = make(map[*ScrollController]NodeID, len(mainTree.scrollControllers))
+		for c, mid := range mainTree.scrollControllers {
+			if rid, ok := idMap[mid]; ok {
+				refTree.scrollControllers[c] = rid
+			}
+		}
+	}
 	for _, pair := range eachPairs {
 		cloneEachMap(pair.src.cold.eachMap, pair.dst.cold, idMap)
 	}
@@ -746,6 +757,8 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				flippedHorizontal:     sc.overlay.flippedHorizontal,
 				flippedVertical:       sc.overlay.flippedVertical,
 				pendingParentMigrated: sc.overlay.pendingParentMigrated,
+				lastAnchorDir:         sc.overlay.lastAnchorDir,
+				lastInheritBesideFlip: sc.overlay.lastInheritBesideFlip,
 			}
 			dc.buildSub = &nodeSubscriber{
 				tree:   refTree,
@@ -753,6 +766,34 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				state:  computedDirty,
 			}
 		}
+		if sc.scroll != nil {
+			src := sc.scroll
+			dc.scroll = &scrollCold{
+				controller:      src.controller,
+				onScroll:        src.onScroll,
+				axis:            src.axis,
+				chain:           src.chain,
+				scrollbarX:      src.scrollbarX,
+				scrollbarY:      src.scrollbarY,
+				stickToBottom:   src.stickToBottom,
+				contentLayoutID: invalidLayoutID,
+				offset:          src.offset,
+				min:             src.min,
+				max:             src.max,
+				viewport:        src.viewport,
+				contentSize:     src.contentSize,
+				canScrollX:      src.canScrollX,
+				canScrollY:      src.canScrollY,
+				hasPrevMax:      src.hasPrevMax,
+				prevMaxY:        src.prevMaxY,
+				prevOffset:      src.prevOffset,
+				prevScale:       src.prevScale,
+				hasPrevOffset:   src.hasPrevOffset,
+			}
+		}
+	}
+	if src.kind == kindScrollView && dc.scroll == nil {
+		dc.scroll = newScrollCold()
 	}
 	if (src.kind == kindFunc || src.kind == kindOverlay) && dc.buildSub == nil {
 		dc.buildSub = &nodeSubscriber{
@@ -788,6 +829,18 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 	tape *verifyBuildTape,
 	skipPaint bool,
 ) (err error) {
+	return p.verifyFrameAgainstOracleWithScroll(rootEl, width, height, scale, now, refTree, tape, skipPaint, nil)
+}
+
+func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
+	rootEl Element,
+	width, height, scale float32,
+	now time.Time,
+	refTree *treeStore,
+	tape *verifyBuildTape,
+	skipPaint bool,
+	scrollBatch *scrollCmdBatch,
+) (err error) {
 	if p == nil || p.tree == nil || refTree == nil {
 		return nil
 	}
@@ -821,6 +874,7 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 		defer func() {
 			if !normalReturn {
 				refTree.pruneDeadRefs()
+				refTree.pruneDeadScrollControllers()
 			}
 		}()
 		refBaseCx := refTree.baseCx()
@@ -830,20 +884,27 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 			refPipe.stageUnmountNodes(st.pendingUnmount)
 			st.pendingUnmount = st.pendingUnmount[:0]
 		}
+		var oracleScroll scrollCmdBatch
+		if scrollBatch != nil {
+			oracleScroll = scrollBatch.cloneForOracle()
+		}
 		presentSt := presentRestartState{
-			forceStyleAndLayout: true,
-			forceSummary:        true,
-			forceOverlays:       true,
-			phase1Ran:           true,
-			phase1Refs:          st.seenRefs,
-			phase1RefsPending:   true,
-			skipPaint:           skipPaint,
-			width:               width,
-			height:              height,
-			scale:               scale,
-			baseTheme:           refBaseCx.theme,
-			baseDir:             refBaseCx.layoutDir,
-			trackOracle:         true,
+			forceStyleAndLayout:     true,
+			forceSummary:            true,
+			forceOverlays:           true,
+			phase1Ran:               true,
+			phase1Refs:              st.seenRefs,
+			phase1RefsPending:       true,
+			phase1ScrollControllers: st.seenScrollControllers,
+			phase1ScrollPending:     true,
+			skipPaint:               skipPaint,
+			width:                   width,
+			height:                  height,
+			scale:                   scale,
+			baseTheme:               refBaseCx.theme,
+			baseDir:                 refBaseCx.layoutDir,
+			trackOracle:             true,
+			scrollBatch:             oracleScroll,
 		}
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		refRoot := refPipe.runPresentStagesWithRestart(&presentSt)
@@ -897,6 +958,9 @@ func collectOracleTreeView(tree *treeStore) oracleTreeView {
 		view.order = append(view.order, path)
 		if n.layoutID != invalidLayoutID {
 			view.pathByLayoutID[n.layoutID] = path
+		}
+		if sc := n.scrollCold(); sc != nil && sc.contentLayoutID != invalidLayoutID {
+			view.pathByLayoutID[sc.contentLayoutID] = path + "#content"
 		}
 		for ci, ch := range n.children {
 			if ch == nil {
@@ -973,7 +1037,13 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 			return mismatchf("Ref binding mismatch: ref=(node=%d owner=%p) want=(node=%d owner=%p)", ref.NodeID(), ref.ownerTree, wantID, mainTree)
 		}
 	}
+	if !float32Equal(mainTree.presentedScale, refTree.presentedScale) {
+		return mismatchf("presentedScale mismatch: main=%v ref=%v", mainTree.presentedScale, refTree.presentedScale)
+	}
 	if err := compareTreeRefs(mainTree, refTree, mainToRef); err != nil {
+		return err
+	}
+	if err := compareScrollControllers(mainTree, refTree, mainToRef); err != nil {
 		return err
 	}
 	if err := compareGlobalKeys(mainTree.globalKeys, refTree.globalKeys, mainToRef); err != nil {
@@ -1033,6 +1103,9 @@ func compareNodePairWithMode(
 		return err
 	}
 	if err := compareNodeRoving(path, mainTree, refTree, mn, rn, mainToRef); err != nil {
+		return err
+	}
+	if err := compareNodeScroll(path, mn, rn); err != nil {
 		return err
 	}
 	if err := compareNodeOverlay(path, mn, rn, mainToRef, mainLayoutPaths, refLayoutPaths, skipPaint); err != nil {
@@ -1137,10 +1210,11 @@ func compareNodeOverlay(
 	}
 	if mo.state != ro.state || mDirty != rDirty || mo.pendingInhMask != ro.pendingInhMask ||
 		mo.placed != ro.placed || mo.flippedHorizontal != ro.flippedHorizontal ||
-		mo.flippedVertical != ro.flippedVertical || mo.pendingParentMigrated != ro.pendingParentMigrated {
-		return mismatchf("%s overlayCold state mismatch: main=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v) ref=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v)",
-			path, mo.state, mDirty, mo.pendingInhMask, mo.placed, mo.flippedHorizontal, mo.flippedVertical, mo.pendingParentMigrated,
-			ro.state, rDirty, ro.pendingInhMask, ro.placed, ro.flippedHorizontal, ro.flippedVertical, ro.pendingParentMigrated)
+		mo.flippedVertical != ro.flippedVertical || mo.pendingParentMigrated != ro.pendingParentMigrated ||
+		mo.lastAnchorDir != ro.lastAnchorDir || mo.lastInheritBesideFlip != ro.lastInheritBesideFlip {
+		return mismatchf("%s overlayCold state mismatch: main=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v dir=%d inhFlip=%v) ref=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v dir=%d inhFlip=%v)",
+			path, mo.state, mDirty, mo.pendingInhMask, mo.placed, mo.flippedHorizontal, mo.flippedVertical, mo.pendingParentMigrated, mo.lastAnchorDir, mo.lastInheritBesideFlip,
+			ro.state, rDirty, ro.pendingInhMask, ro.placed, ro.flippedHorizontal, ro.flippedVertical, ro.pendingParentMigrated, ro.lastAnchorDir, ro.lastInheritBesideFlip)
 	}
 	if !overlaySpecEqual(mo.spec, ro.spec) {
 		return mismatchf("%s overlayCold spec mismatch", path)
@@ -1157,19 +1231,11 @@ func compareNodeOverlay(
 		mo.lastMatchSig.rawMinWidth != ro.lastMatchSig.rawMinWidth {
 		return mismatchf("%s overlayCold lastMatchSig mismatch: main=%+v ref=%+v", path, mo.lastMatchSig, ro.lastMatchSig)
 	}
-	var mappedVis NodeID
-	if mo.lastMatchSig.visualRootID != 0 {
-		mappedVis = mainToRef[mo.lastMatchSig.visualRootID]
+	if err := compareMappedOptionalNode(path, "lastMatchSig.visualRootID", mo.lastMatchSig.visualRootID, ro.lastMatchSig.visualRootID, mainToRef); err != nil {
+		return err
 	}
-	if mappedVis != ro.lastMatchSig.visualRootID {
-		return mismatchf("%s overlayCold lastMatchSig.visualRootID main=%d mapped=%d ref=%d", path, mo.lastMatchSig.visualRootID, mappedVis, ro.lastMatchSig.visualRootID)
-	}
-	var mappedAnchorHost NodeID
-	if mo.anchorHostOverlay != 0 {
-		mappedAnchorHost = mainToRef[mo.anchorHostOverlay]
-	}
-	if mappedAnchorHost != ro.anchorHostOverlay {
-		return mismatchf("%s overlayCold anchorHostOverlay main=%d mapped=%d ref=%d", path, mo.anchorHostOverlay, mappedAnchorHost, ro.anchorHostOverlay)
+	if err := compareMappedOptionalNode(path, "anchorHostOverlay", mo.anchorHostOverlay, ro.anchorHostOverlay, mainToRef); err != nil {
+		return err
 	}
 	if (mo.layoutErr == nil) != (ro.layoutErr == nil) {
 		return mismatchf("%s overlayCold layoutErr presence main=%v ref=%v", path, mo.layoutErr, ro.layoutErr)
@@ -1208,6 +1274,138 @@ func compareTabAndHitProjections(mainTree, refTree *treeStore, mainToRef map[Nod
 			}
 		}
 	}
+	return compareScrollHitProjections(mainTree, refTree, mainTree.rootNode(), mainToRef)
+}
+
+func compareMappedOptionalNode(path, field string, mainID, refID NodeID, mainToRef map[NodeID]NodeID) error {
+	if mainID == 0 {
+		if refID != 0 {
+			return mismatchf("%s overlayCold %s main=0 ref=%d", path, field, refID)
+		}
+		return nil
+	}
+	mapped, okM, match := nodeMappedTo(mainToRef, mainID, refID, refID != 0)
+	if !match {
+		return mismatchf("%s overlayCold %s main=%d mapped=%d okM=%v ref=%d", path, field, mainID, mapped, okM, refID)
+	}
+	return nil
+}
+
+func compareScrollHitProjections(mainTree, refTree *treeStore, n *RenderNode, mainToRef map[NodeID]NodeID) error {
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 {
+		return nil
+	}
+	if n.flags&flagScrollable != 0 {
+		vis := nodeWindowVisibleRect(mainTree, n)
+		if !vis.Empty() {
+			pts := [2]Point{
+				{X: vis.X + 1, Y: vis.Y + 1},
+				vis.Center(),
+			}
+			for _, pt := range pts {
+				if err := compareHitPoint(mainTree, refTree, pt, mainToRef, "scroll"); err != nil {
+					return err
+				}
+			}
+		}
+		if err := compareScrollChildrenHitPoints(mainTree, refTree, n, mainToRef); err != nil {
+			return err
+		}
+	}
+	for _, ch := range n.children {
+		if err := compareScrollHitProjections(mainTree, refTree, ch, mainToRef); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func compareScrollChildrenHitPoints(mainTree, refTree *treeStore, parent *RenderNode, mainToRef map[NodeID]NodeID) error {
+	for _, ch := range parent.children {
+		if ch == nil || ch.flags&(flagDead|flagHidden) != 0 || ch.isOverlayHost() {
+			continue
+		}
+		if ch.isTransparentHost() {
+			if err := compareScrollChildrenHitPoints(mainTree, refTree, ch, mainToRef); err != nil {
+				return err
+			}
+			continue
+		}
+		vis := nodeWindowVisibleRect(mainTree, ch)
+		if !vis.Empty() {
+			if err := compareHitPoint(mainTree, refTree, vis.Center(), mainToRef, "scroll child"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func compareHitPoint(mainTree, refTree *treeStore, pt Point, mainToRef map[NodeID]NodeID, label string) error {
+	mh := hitTestTree(mainTree, pt)
+	rh := hitTestTree(refTree, pt)
+	if (mh == nil) != (rh == nil) || (mh != nil && mainToRef[mh.id] != rh.id) {
+		return mismatchf("%s hitTestTree(%+v) mismatch", label, pt)
+	}
+	return nil
+}
+
+func compareNodeScroll(path string, mn, rn *RenderNode) error {
+	ms, rs := mn.scrollCold(), rn.scrollCold()
+	if (ms == nil) != (rs == nil) {
+		return mismatchf("%s scrollCold presence main=%v ref=%v", path, ms != nil, rs != nil)
+	}
+	if ms == nil {
+		return nil
+	}
+	if ms.controller != rs.controller ||
+		(ms.onScroll == nil) != (rs.onScroll == nil) ||
+		ms.axis != rs.axis ||
+		ms.chain != rs.chain ||
+		ms.scrollbarX != rs.scrollbarX ||
+		ms.scrollbarY != rs.scrollbarY ||
+		ms.stickToBottom != rs.stickToBottom {
+		return mismatchf("%s scrollCold config mismatch", path)
+	}
+	if ms.offset != rs.offset ||
+		ms.min != rs.min ||
+		ms.max != rs.max ||
+		ms.viewport != rs.viewport ||
+		ms.contentSize != rs.contentSize ||
+		ms.canScrollX != rs.canScrollX ||
+		ms.canScrollY != rs.canScrollY ||
+		ms.hasPrevMax != rs.hasPrevMax ||
+		!float32Equal(ms.prevMaxY, rs.prevMaxY) ||
+		ms.prevOffset != rs.prevOffset ||
+		!float32Equal(ms.prevScale, rs.prevScale) ||
+		ms.hasPrevOffset != rs.hasPrevOffset {
+		return mismatchf("%s scrollCold runtime mismatch: main=(off=%+v min=%+v max=%+v vp=%+v cs=%+v prev=%+v/%v/%v) ref=(off=%+v min=%+v max=%+v vp=%+v cs=%+v prev=%+v/%v/%v)",
+			path, ms.offset, ms.min, ms.max, ms.viewport, ms.contentSize, ms.prevOffset, ms.prevScale, ms.hasPrevOffset,
+			rs.offset, rs.min, rs.max, rs.viewport, rs.contentSize, rs.prevOffset, rs.prevScale, rs.hasPrevOffset)
+	}
+	return nil
+}
+
+func nodeMappedTo(mainToRef map[NodeID]NodeID, mid, rid NodeID, okR bool) (NodeID, bool, bool) {
+	mapped, okM := mainToRef[mid]
+	return mapped, okM, okM && okR && mapped == rid
+}
+
+func compareScrollControllers(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) error {
+	if len(mainTree.scrollControllers) != len(refTree.scrollControllers) {
+		return mismatchf("scrollControllers len main=%d ref=%d", len(mainTree.scrollControllers), len(refTree.scrollControllers))
+	}
+	for c, mid := range mainTree.scrollControllers {
+		rid, okR := refTree.scrollControllers[c]
+		mapped, okM, match := nodeMappedTo(mainToRef, mid, rid, okR)
+		if !match {
+			return mismatchf("scrollControllers[%p] mismatch: main=%d mapped=%d okM=%v ref=%d okR=%v", c, mid, mapped, okM, rid, okR)
+		}
+		if c.boundNode != mid || c.ownerTree != mainTree {
+			return mismatchf("scrollControllers[%p] external binding mismatch: got=(node=%d owner=%p) want=(node=%d owner=%p)",
+				c, c.boundNode, c.ownerTree, mid, mainTree)
+		}
+	}
 	return nil
 }
 
@@ -1230,16 +1428,18 @@ func compareNodeInteract(path string, mn, rn *RenderNode) error {
 		(mi.onPointer == nil) != (ri.onPointer == nil) ||
 		(mi.onDrag == nil) != (ri.onDrag == nil) ||
 		(mi.onContextMenu == nil) != (ri.onContextMenu == nil) ||
-		(mi.onKeyDown == nil) != (ri.onKeyDown == nil) {
+		(mi.onKeyDown == nil) != (ri.onKeyDown == nil) ||
+		(mi.onWheel == nil) != (ri.onWheel == nil) {
 		return mismatchf("%s interact callback presence mismatch", path)
 	}
 	if len(mi.wrapPointers) != len(ri.wrapPointers) ||
 		len(mi.wrapContextMenus) != len(ri.wrapContextMenus) ||
-		len(mi.wrapKeyDowns) != len(ri.wrapKeyDowns) {
-		return mismatchf("%s interact wrapper chain len mismatch: main=(%d,%d,%d) ref=(%d,%d,%d)",
+		len(mi.wrapKeyDowns) != len(ri.wrapKeyDowns) ||
+		len(mi.wrapWheels) != len(ri.wrapWheels) {
+		return mismatchf("%s interact wrapper chain len mismatch: main=(%d,%d,%d,%d) ref=(%d,%d,%d,%d)",
 			path,
-			len(mi.wrapPointers), len(mi.wrapContextMenus), len(mi.wrapKeyDowns),
-			len(ri.wrapPointers), len(ri.wrapContextMenus), len(ri.wrapKeyDowns))
+			len(mi.wrapPointers), len(mi.wrapContextMenus), len(mi.wrapKeyDowns), len(mi.wrapWheels),
+			len(ri.wrapPointers), len(ri.wrapContextMenus), len(ri.wrapKeyDowns), len(ri.wrapWheels))
 	}
 	if err := compareActionHandlers(path, "actionHandlers", mi.actionHandlers, ri.actionHandlers); err != nil {
 		return err
@@ -1972,9 +2172,9 @@ func compareTreeRefs(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) 
 		return mismatchf("refs len main=%d ref=%d", len(mainTree.refs), len(refTree.refs))
 	}
 	for r, mid := range mainTree.refs {
-		mapped, okM := mainToRef[mid]
 		rid, okR := refTree.refs[r]
-		if !okM || !okR || mapped != rid {
+		mapped, okM, match := nodeMappedTo(mainToRef, mid, rid, okR)
+		if !match {
 			return mismatchf("refs[%p] mismatch: main=%d mapped=%d okM=%v ref=%d okR=%v", r, mid, mapped, okM, rid, okR)
 		}
 		if r.NodeID() != mid || r.ownerTree != mainTree {
@@ -1998,9 +2198,9 @@ func compareGlobalKeys(mainGKs, refGKs map[scopedGlobalKey]NodeID, mainToRef map
 			}
 		}
 		refSGK := scopedGlobalKey{overlayID: refOvID, key: sgk.key}
-		mapped, okM := mainToRef[mid]
 		rid, okR := refGKs[refSGK]
-		if !okM || !okR || mapped != rid {
+		mapped, okM, match := nodeMappedTo(mainToRef, mid, rid, okR)
+		if !match {
 			return mismatchf("globalKeys[%+v] mismatch: main=%d mapped=%d okM=%v ref=%d okR=%v", sgk, mid, mapped, okM, rid, okR)
 		}
 	}

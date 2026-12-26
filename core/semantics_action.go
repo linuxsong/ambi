@@ -334,7 +334,7 @@ func (w *Window) executeSemanticActionOp(t *treeStore, target *RenderNode, op se
 	case semActContextMenu:
 		var buf [nodeChainStackCap]NodeID
 		chain := w.input.fillNodeChain(buf[:0], target)
-		anchorRect := nodeVisibleRect(target)
+		anchorRect := nodeVisibleRect(t, target)
 		return w.input.dispatchContextMenu(chain, target.id, nil, ContextMenuSemantic, ModifierNone, anchorRect.Center())
 	default:
 		return false

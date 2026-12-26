@@ -121,6 +121,12 @@ func (p *plat) initCOM() error {
 	return nil
 }
 
+// staReady reports whether COM was initialized as a single-threaded apartment
+// owned by this platform (rejecting threads previously initialized as MTA).
+func (p *plat) staReady() bool {
+	return p != nil && p.comReady && p.comUninitialize
+}
+
 func (p *plat) initOLE() error {
 	if err := findProcs(oleProcs); err != nil {
 		return err

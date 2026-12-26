@@ -126,6 +126,9 @@ type Layout struct {
 	// OverflowInlineStart is the signed start of the overflow measured on
 	// the same inline axis as ContentSize (negative before the origin).
 	OverflowInlineStart float32
+	// OverflowBlockStart is the signed start of the overflow measured on
+	// the block axis (negative above the scroll origin).
+	OverflowBlockStart float32
 	// Border, Padding and Margin are the resolved edges (auto margins are
 	// resolved; margins are never rounded).
 	Border, Padding, Margin Rect[float32]
@@ -1193,11 +1196,26 @@ func (t *Tree) Layout(id NodeID) Layout {
 		Size:                l.size,
 		ContentSize:         Size[float32]{Width: l.scrollableOverflowRect.Right, Height: l.scrollableOverflowRect.Bottom},
 		OverflowInlineStart: l.scrollableOverflowRect.Left,
+		OverflowBlockStart:  l.scrollableOverflowRect.Top,
 		Border:              l.border,
 		Padding:             l.padding,
 		Margin:              l.margin,
 		Scrollbar:           l.scrollbarSize,
 	}
+}
+
+// HasPendingInSubtree reports whether any node whose top-level root is root
+// currently has a pending dirty mark in this layout tree.
+func (t *Tree) HasPendingInSubtree(root NodeID) bool {
+	if !t.valid(root) || len(t.pending) == 0 {
+		return false
+	}
+	for _, id := range t.pending {
+		if t.valid(id) && t.nodes[id].pending && t.topRoot(id) == root {
+			return true
+		}
+	}
+	return false
 }
 
 // Collapsed reports whether id was collapsed by an enclosing ToolbarOverflow

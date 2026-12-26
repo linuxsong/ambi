@@ -42,6 +42,7 @@ type HeadlessHandle interface {
 	HitTest(x, y float32) (uint64, bool)
 	SendPointer(ev PointerInput)
 	SendKey(ev KeyInput)
+	SendWheel(ev WheelInput)
 	SetWindowActive(active bool)
 	FocusedNode() uint64
 	FocusVisible() bool

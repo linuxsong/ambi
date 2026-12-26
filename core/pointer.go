@@ -236,20 +236,31 @@ type divInteract struct {
 	onDrag         DragHandler
 	onContextMenu  ContextMenuHandler
 	onKeyDown      KeyHandler
+	onWheel        WheelHandler
 	actionHandlers []ActionHandler
 	actionCall     ActionCall
+	scroll         *divScrollConfig
+}
+
+func (di *divInteract) hasInteractCallbacks() bool {
+	return di != nil &&
+		(di.onClick != nil ||
+			di.onDoubleClick != nil ||
+			di.onPointer != nil ||
+			di.onDrag != nil ||
+			di.onContextMenu != nil ||
+			di.onKeyDown != nil ||
+			di.onWheel != nil ||
+			len(di.actionHandlers) > 0 ||
+			!isEmptyActionCall(di.actionCall))
+}
+
+func (di *divInteract) hasScrollConfig() bool {
+	return di != nil && !di.scroll.isEmpty()
 }
 
 func (di *divInteract) isEmpty() bool {
-	return di == nil ||
-		(di.onClick == nil &&
-			di.onDoubleClick == nil &&
-			di.onPointer == nil &&
-			di.onDrag == nil &&
-			di.onContextMenu == nil &&
-			di.onKeyDown == nil &&
-			len(di.actionHandlers) == 0 &&
-			isEmptyActionCall(di.actionCall))
+	return !di.hasInteractCallbacks() && !di.hasScrollConfig()
 }
 
 // interactCold holds reconciled node interaction callbacks and enclosing
@@ -261,11 +272,13 @@ type interactCold struct {
 	onDrag             DragHandler
 	onContextMenu      ContextMenuHandler
 	onKeyDown          KeyHandler
+	onWheel            WheelHandler
 	actionHandlers     []ActionHandler
 	actionCall         ActionCall
 	wrapPointers       []PointerHandler
 	wrapContextMenus   []ContextMenuHandler
 	wrapKeyDowns       []KeyHandler
+	wrapWheels         []WheelHandler
 	wrapActionHandlers []ActionHandler
 }
 
@@ -420,4 +433,8 @@ var (
 	_ Element            = (*actionWrapperElement)(nil)
 	_ nilCheckable       = (*actionWrapperElement)(nil)
 	_ transparentWrapper = (*actionWrapperElement)(nil)
+
+	_ Element            = (*wheelWrapperElement)(nil)
+	_ nilCheckable       = (*wheelWrapperElement)(nil)
+	_ transparentWrapper = (*wheelWrapperElement)(nil)
 )

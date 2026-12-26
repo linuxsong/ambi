@@ -352,10 +352,12 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	}
 
 	p.markStaticStyleDirty(n, rs, prevFlags, prevOpacity, prevDir, effMask, nextCtx.layoutDir)
-	if n.kind == kindText {
+	switch n.kind {
+	case kindText:
 		p.syncTextColdFromStyle(n, rs, nextCtx, effMask)
-	} else if n.kind == kindCanvas {
+	case kindCanvas:
 		p.syncCanvasColdFromStyle(n, nextCtx, effMask)
+	default:
 	}
 	return nextCtx, childInh
 }
@@ -514,10 +516,12 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	}
 
 	p.applyDynamicDiffDirty(n, &p.styleScratch, dst, hadResolved, prevFlags, prevOpacity, prevDir, nextCtx.theme, nextCtx.layoutDir, effMask)
-	if n.kind == kindText {
+	switch n.kind {
+	case kindText:
 		p.syncTextColdFromStyle(n, dst, nextCtx, effMask)
-	} else if n.kind == kindCanvas {
+	case kindCanvas:
 		p.syncCanvasColdFromStyle(n, nextCtx, effMask)
+	default:
 	}
 	return nextCtx, childInh
 }

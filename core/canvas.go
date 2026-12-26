@@ -1214,8 +1214,12 @@ func (p *Painter) FillEllipse(cx, cy, rx, ry float32, brush Brush) {
 	}
 }
 
+func (p *Painter) canDrawEllipse(cx, cy, rx, ry float32) bool {
+	return p.ready() && allFinite32(cx, cy, rx, ry) && rx > 0 && ry > 0
+}
+
 func (p *Painter) fillEllipseColor(cx, cy, rx, ry float32, c Color) {
-	if !p.ready() || !allFinite32(cx, cy, rx, ry) || !(rx > 0 && ry > 0) {
+	if !p.canDrawEllipse(cx, cy, rx, ry) {
 		return
 	}
 	if rx == ry {
@@ -1226,7 +1230,7 @@ func (p *Painter) fillEllipseColor(cx, cy, rx, ry float32, c Color) {
 }
 
 func (p *Painter) fillEllipseGradient(cx, cy, rx, ry float32, g Gradient) {
-	if !p.ready() || !allFinite32(cx, cy, rx, ry) || !(rx > 0 && ry > 0) {
+	if !p.canDrawEllipse(cx, cy, rx, ry) {
 		return
 	}
 	if rx == ry {
@@ -1458,7 +1462,7 @@ func (p *Painter) StrokeEllipse(cx, cy, rx, ry float32, stroke Stroke, brush Bru
 }
 
 func (p *Painter) strokeEllipseColor(cx, cy, rx, ry float32, s Stroke, c Color) {
-	if !p.ready() || !allFinite32(cx, cy, rx, ry) || !(rx > 0 && ry > 0) {
+	if !p.canDrawEllipse(cx, cy, rx, ry) {
 		return
 	}
 	scCol := p.resolveSceneColor(c, p.opacity)
@@ -1481,7 +1485,7 @@ func (p *Painter) strokeEllipseColor(cx, cy, rx, ry float32, s Stroke, c Color) 
 }
 
 func (p *Painter) strokeEllipseGradient(cx, cy, rx, ry float32, s Stroke, g Gradient) {
-	if !p.ready() || !allFinite32(cx, cy, rx, ry) || !(rx > 0 && ry > 0) {
+	if !p.canDrawEllipse(cx, cy, rx, ry) {
 		return
 	}
 	w, ok := effectiveStrokeWidth(s.Width)

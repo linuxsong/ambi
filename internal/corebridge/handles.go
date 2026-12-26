@@ -54,6 +54,7 @@ type HeadlessHandle interface {
 	Focus(id uint64)
 	Blur()
 	Settle()
+	SettleSync()
 	Advance(d time.Duration)
 	Animating() bool
 	Counters() FrameCounters

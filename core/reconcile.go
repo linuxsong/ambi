@@ -1810,7 +1810,7 @@ func (t *treeStore) scheduleMigratedScopeEffects(n *RenderNode) {
 			continue
 		}
 		eff.state = computedDirty
-		t.app.enqueueEffect(eff)
+		t.app.enqueueReaction(eff)
 		t.app.schedulePostIfReady()
 	}
 }

@@ -110,10 +110,11 @@ type timerQueue struct {
 	win *Window
 
 	// UI-thread-exclusive min-heap and drain guard.
-	entries  []timerEntry
-	nextID   uint64
-	draining bool
-	drainNow time.Time
+	entries            []timerEntry
+	nextID             uint64
+	draining           bool
+	drainNow           time.Time
+	lastWallHitLimitAt time.Time
 
 	// Wall-clock driver guarded by mu; never nested with App.postMu.
 	mu        sync.Mutex
@@ -348,11 +349,9 @@ func (q *timerQueue) onWallTimerFired(w *Window, epoch uint64) {
 	if app == nil {
 		return
 	}
-	if app.newBridgeHandle().Post(func() {
+	app.postExternalForWindow(w, func() {
 		w.runWallTimerCallback(epoch)
-	}) {
-		w.wakeOnNeedsFrame()
-	}
+	}, nil)
 }
 
 func (w *Window) currentNow() time.Time {
@@ -389,7 +388,10 @@ func (w *Window) runWallTimerCallback(epoch uint64) {
 	defer w.timers.syncWallTimer()
 
 	budget := maxTimersPerTurn
-	w.drainDueTimers(w.currentNow(), &budget)
+	limitNow := w.currentNow()
+	if w.drainDueTimers(limitNow, &budget) {
+		w.timers.lastWallHitLimitAt = limitNow
+	}
 }
 
 func (w *Window) buildTimerCallbackCx(entry timerEntry) (*Cx, bool) {

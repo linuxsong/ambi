@@ -572,7 +572,7 @@ func currentActiveUIApp(gid uint64) (*App, bool) {
 }
 
 func (w *Window) notifyCanvasImageUpdate(d *ImageData, ver, callerGID uint64) {
-	if w == nil || w.app == nil || w.extClosed.Load() || !w.app.isAlive() {
+	if w == nil || w.app == nil || w.async.closedAtomic.Load() || !w.app.isAlive() {
 		return
 	}
 	sameThread := callerGID != 0 && callerGID == w.app.uiGID.Load()
@@ -582,9 +582,7 @@ func (w *Window) notifyCanvasImageUpdate(d *ImageData, ver, callerGID uint64) {
 		}
 	}
 	if !sameThread {
-		if w.app.postExternalForWindow(w, func() { w.deliverCanvasImageUpdateOnUI(d, ver) }) {
-			w.wakeOnNeedsFrame()
-		}
+		w.app.postExternalForWindow(w, func() { w.deliverCanvasImageUpdateOnUI(d, ver) }, nil)
 		return
 	}
 	w.deliverCanvasImageUpdateOnUI(d, ver)
@@ -603,9 +601,7 @@ func (w *Window) deliverCanvasImageUpdateOnUI(d *ImageData, ver uint64) {
 		return
 	}
 	if !phaseAllowsImmediateFlush(w.app.effectivePhase()) || w.app.hasAnyWindowProducingFrame() {
-		if w.app.postExternalForWindow(w, func() { w.deliverCanvasImageUpdateOnUI(d, ver) }) {
-			w.wakeOnNeedsFrame()
-		}
+		w.app.postExternalForWindow(w, func() { w.deliverCanvasImageUpdateOnUI(d, ver) }, nil)
 		return
 	}
 	w.markSubscribedCanvasNodesDirty(d, ver)

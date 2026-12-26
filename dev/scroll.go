@@ -19,8 +19,10 @@ func (h *Headless) SendWheel(ev core.WheelEvent) {
 	})
 }
 
-// Scroll injects a wheel delta at (x, y) and calls Settle.
-// Calling Scroll from a non-settleable context panics; use SendWheel there instead.
+// Scroll injects a wheel delta at (x, y) and settles synchronous frame work
+// without advancing the manual clock or waiting for background
+// Cx.Task/Resource[T] work. Calling Scroll from a non-settleable context
+// panics; use SendWheel there instead.
 func (h *Headless) Scroll(x, y, dx, dy float32) {
 	if h.isNil() {
 		return
@@ -29,5 +31,5 @@ func (h *Headless) Scroll(x, y, dx, dy float32) {
 		Position: core.Point{X: x, Y: y},
 		Delta:    core.Point{X: dx, Y: dy},
 	})
-	h.Settle()
+	h.handle.SettleSync()
 }

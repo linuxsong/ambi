@@ -147,8 +147,8 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 		// close wins[1] before draining, and verify wins[1]'s entry is revoked while wins[2]'s survives.
 		w1Ran := false
 		w2Ran := false
-		app.postExternalForWindow(wins[1].win, func() { w1Ran = true })
-		app.postExternalForWindow(wins[2].win, func() { w2Ran = true })
+		app.postExternalForWindow(wins[1].win, func() { w1Ran = true }, nil)
+		app.postExternalForWindow(wins[2].win, func() { w2Ran = true }, nil)
 		wins[1].Close()
 		wins[2].Frame()
 		if w1Ran || !w2Ran {
@@ -287,17 +287,31 @@ func TestImageDataConcurrencyStableKeyAndPrivateCopy(t *testing.T) {
 				p.DrawImage(closedImg, Rect{Width: 20, Height: 20})
 			}).Style(NewStyle().Width(60).Height(60).Build()),
 		})
-		defer hcClosed.Close()
+		defer func() {
+			hcClosed.Close()
+			closedApp.closeApp()
+		}()
 		closedApp.withPhase(phaseVerifyReadOnly, func() {
 			closedImg.Update(makeTestRGBA(4, 4, 4))
 			if len(closedApp.pendingImageUpdates) != 1 {
 				t.Fatalf("expected 1 deferred update before close, got %d", len(closedApp.pendingImageUpdates))
 			}
-			closedApp.closeApp()
+			// M1.6a contract: App.closeApp() is forbidden during VerifyReadOnly.
+			assertLifecycleOpPhase(t, "App.Close", phaseVerifyReadOnly.String(), func() {
+				closedApp.closeApp()
+			})
+			// White-box simulate closed App before exiting VerifyReadOnly to cover
+			// flushPendingImageUpdatesIfWritable's !a.isAlive() cleanup branch.
+			closedApp.postMu.Lock()
+			closedApp.lifeState = appClosed
+			closedApp.postMu.Unlock()
 		})
 		if closedApp.pendingImageUpdates != nil {
 			t.Fatalf("pendingImageUpdates must be cleared and nil after dead-app VerifyReadOnly exit, got len=%d", len(closedApp.pendingImageUpdates))
 		}
+		closedApp.postMu.Lock()
+		closedApp.lifeState = appAlive
+		closedApp.postMu.Unlock()
 
 		// 4. Invalid DrawImage options report ErrInvalidInput both with win != nil and win == nil.
 		hcErr := newTestHeadless(t, corebridge.HeadlessConfig{
@@ -399,14 +413,14 @@ func TestActiveUIAppsCrossGIDOverflowAndNestedBatch(t *testing.T) {
 		appB := NewApp()
 		triggerExtQueued := func(label string, step byte) {
 			appA.postMu.Lock()
-			before := len(appA.extPostQueue)
+			before := len(appA.extPosts.queue)
 			appA.postMu.Unlock()
 			img.Update(makeTestRGBA(4, 4, step))
 			appA.postMu.Lock()
-			after := len(appA.extPostQueue)
+			after := len(appA.extPosts.queue)
 			appA.postMu.Unlock()
 			if after <= before {
-				t.Errorf("%s: same-goroutine cross-App Update was not routed to App A extPostQueue (%d -> %d)", label, before, after)
+				t.Errorf("%s: same-goroutine cross-App Update was not routed to App A extPosts.queue (%d -> %d)", label, before, after)
 			}
 			hcA.Frame()
 		}
@@ -524,14 +538,14 @@ func TestActiveUIAppsCrossGIDOverflowAndNestedBatch(t *testing.T) {
 				t.Fatalf("%s: appA root unexpectedly dirty before update", label)
 			}
 			appA.postMu.Lock()
-			before := len(appA.extPostQueue)
+			before := len(appA.extPosts.queue)
 			appA.postMu.Unlock()
 			img.Update(makeTestRGBA(4, 4, step))
 			appA.postMu.Lock()
-			after := len(appA.extPostQueue)
+			after := len(appA.extPosts.queue)
 			appA.postMu.Unlock()
 			if after <= before {
-				t.Errorf("%s: unbound captureApp cross-App Update was not routed to appA.extPostQueue (%d -> %d)", label, before, after)
+				t.Errorf("%s: unbound captureApp cross-App Update was not routed to appA.extPosts.queue (%d -> %d)", label, before, after)
 			}
 			if rootA.dirty&(dirtyPaint|subDirtyPaint) != 0 {
 				t.Errorf("%s: cross-App Update directly marked appA dirty (0x%x) instead of queueing", label, rootA.dirty)
@@ -595,6 +609,71 @@ func TestActiveUIAppsCrossGIDOverflowAndNestedBatch(t *testing.T) {
 		}
 		hcA.Frame()
 
+		// 5e. M1.6a cross-line synergy: Window.Run, Window.Post (via drainExternalPosts),
+		// and Resource (source, MutateInPlace, WithDispose) on appB must all push activeUIApps
+		// so cross-App imgA.Update routes to appA.extPosts.queue without mutating appA inline.
+		if !hcB.win.Run(func(*Cx) {
+			assertNotDirectlyDirty("Window.Run", 35)
+		}) {
+			t.Fatal("hcB.win.Run returned false")
+		}
+		hcA.Frame()
+
+		postRan := false
+		if !hcB.win.Post(func(*Cx) {
+			postRan = true
+			assertNotDirectlyDirty("Window.Post/drainExternalPosts", 36)
+		}) {
+			t.Fatal("hcB.win.Post returned false")
+		}
+		appB.drainExternalPosts()
+		if !postRan {
+			t.Fatal("hcB.win.Post callback did not execute")
+		}
+		hcA.Frame()
+
+		resKeyB := NewState(1)
+		var resSourceRan, resMutateRan, resDisposeRan bool
+		elResB, resBPtr := mountResHost[int, int](
+			func(ic *InitContext) *Resource[int] {
+				return NewResource(
+					ic,
+					func(rc ReadContext) (int, bool) {
+						k := resKeyB.Get(rc)
+						if k > 1 {
+							resSourceRan = true
+							assertNotDirectlyDirty("Resource.source", 37)
+						}
+						return k, false
+					},
+					func(ResourceContext, int) (int, error) { return 1, nil },
+					WithDispose(func(int) {
+						resDisposeRan = true
+						assertNotDirectlyDirty("Resource.WithDispose", 39)
+					}),
+				)
+			},
+			nil, nil, nil, false,
+		)
+		hcResB := newTestHeadless(t, corebridge.HeadlessConfig{App: appB, Width: 80, Height: 80, Root: elResB})
+		resB := *resBPtr
+		resKeyB.Set(2)
+		appB.drainPost()
+		hcA.Frame()
+		resB.Mutate(10)
+		resB.MutateInPlace(func(v *int) {
+			resMutateRan = true
+			*v = 20
+			assertNotDirectlyDirty("Resource.MutateInPlace", 38)
+		})
+		hcA.Frame()
+		resB.Mutate(30) // triggers WithDispose(20)
+		hcA.Frame()
+		hcResB.Close()
+		if !resSourceRan || !resMutateRan || !resDisposeRan {
+			t.Fatalf("M1.6a Resource activeUIApps callbacks missed: source=%v mutateInPlace=%v dispose=%v", resSourceRan, resMutateRan, resDisposeRan)
+		}
+
 		gidCheck := currentGoroutineID()
 		if act, found := currentActiveUIApp(gidCheck); found || act != nil {
 			t.Fatalf("activeUIApps leaked after unbound/peekVersionRO tests: (%p, %v)", act, found)
@@ -621,18 +700,75 @@ func TestActiveUIAppsCrossGIDOverflowAndNestedBatch(t *testing.T) {
 			t.Fatalf("activeUIApps leaked after nested Batch/Run: (%p, %v)", act, found)
 		}
 
-		// 7. Synthetic foreign App.uiGID forces extPostQueue routing.
+		// 6b. P1-1: Closing hcB inside appA.Batch and inside 3-level appC -> appA -> hcB.Close()
+		// MUST keep activeUIApps LIFO balanced across closeInternal's endCloseBatch and finalizeClose
+		// (never clobbering appA or erasing outer appC).
+		appC := NewApp()
+		defer appC.closeApp()
+		var hookSeenApp2, hookSeenApp3 *App
+		hcBClose2 := newTestHeadless(t, corebridge.HeadlessConfig{App: appB, Width: 60, Height: 60, Root: Div()})
+		hcBClose3 := newTestHeadless(t, corebridge.HeadlessConfig{App: appB, Width: 60, Height: 60, Root: Div()})
+		detachCloseHook, err := appB.newBridgeHandle().AttachAgentHook(&asyncTestAgentHook{
+			onRemoved: func(w any) {
+				act, _ := currentActiveUIApp(gid)
+				switch w {
+				case hcBClose2.win:
+					hookSeenApp2 = act
+					assertNotDirectlyDirty("OnWindowRemoved(2-level close)", 40)
+				case hcBClose3.win:
+					hookSeenApp3 = act
+					assertNotDirectlyDirty("OnWindowRemoved(3-level close)", 41)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("AttachAgentHook failed: %v", err)
+		}
+		defer detachCloseHook()
+
+		var afterCloseInA *App
+		appA.Batch(func() {
+			hcBClose2.Close()
+			afterCloseInA, _ = currentActiveUIApp(gid)
+		})
+		if hookSeenApp2 != appB || afterCloseInA != appA {
+			t.Fatalf("2-level appA.Batch->hcB.Close activeUIApp mismatch: hook=%p(want %p) after=%p(want %p)",
+				hookSeenApp2, appB, afterCloseInA, appA)
+		}
+		if act, found := currentActiveUIApp(gid); found || act != nil {
+			t.Fatalf("activeUIApps leaked after 2-level close: (%p, %v)", act, found)
+		}
+		hcA.Frame()
+
+		var afterClose3InA, afterAInC *App
+		appC.Batch(func() {
+			appA.Batch(func() {
+				hcBClose3.Close()
+				afterClose3InA, _ = currentActiveUIApp(gid)
+			})
+			afterAInC, _ = currentActiveUIApp(gid)
+		})
+		if hookSeenApp3 != appB || afterClose3InA != appA || afterAInC != appC {
+			t.Fatalf("3-level appC->appA->hcB.Close activeUIApp mismatch: hook=%p(want %p) inA=%p(want %p) inC=%p(want %p)",
+				hookSeenApp3, appB, afterClose3InA, appA, afterAInC, appC)
+		}
+		if act, found := currentActiveUIApp(gid); found || act != nil {
+			t.Fatalf("activeUIApps leaked after 3-level close: (%p, %v)", act, found)
+		}
+		hcA.Frame()
+
+		// 7. Synthetic foreign App.uiGID forces extPosts.queue routing.
 		origGID := appA.uiGID.Swap(gid + 777777)
 		appA.postMu.Lock()
-		qBefore := len(appA.extPostQueue)
+		qBefore := len(appA.extPosts.queue)
 		appA.postMu.Unlock()
 		img.Update(makeTestRGBA(4, 4, 25))
 		appA.postMu.Lock()
-		qAfter := len(appA.extPostQueue)
+		qAfter := len(appA.extPosts.queue)
 		appA.postMu.Unlock()
 		appA.uiGID.Store(origGID)
 		if qAfter <= qBefore {
-			t.Fatalf("foreign App.uiGID did not route via extPostQueue: %d -> %d", qBefore, qAfter)
+			t.Fatalf("foreign App.uiGID did not route via extPosts.queue: %d -> %d", qBefore, qAfter)
 		}
 		hcA.Frame()
 	})
@@ -675,10 +811,10 @@ func TestImageUpdateConcurrentWindowClose(t *testing.T) {
 		}
 		app.drainExternalPosts()
 		app.postMu.Lock()
-		rem := len(app.extPostQueue)
+		rem := len(app.extPosts.queue)
 		app.postMu.Unlock()
 		if rem != 0 {
-			t.Fatalf("iter %d: extPostQueue not empty after drain: len=%d", iter, rem)
+			t.Fatalf("iter %d: extPosts.queue not empty after drain: len=%d", iter, rem)
 		}
 		app.closeApp()
 	}

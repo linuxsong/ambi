@@ -230,15 +230,18 @@ func (p *framePipeline) syncLayoutTreeWithMatchMin(n *RenderNode, matchMinWidth 
 		ls.MinSize.Width = layout.Length(matchMinWidth)
 	}
 	if n.layoutID == invalidLayoutID {
-		if n.kind == kindText {
+		switch n.kind {
+		case kindText:
 			n.layoutID = p.tree.layout.NewLeaf(ls, p.ensureTextLeaf(n))
-		} else {
+		case kindEditableText:
+			n.layoutID = p.tree.layout.NewLeaf(ls, p.ensureEditableLeaf(n))
+		default:
 			n.layoutID = p.tree.layout.NewNode(ls)
 		}
 	} else {
 		p.tree.layout.SetStyle(n.layoutID, ls)
 	}
-	if n.kind == kindText {
+	if n.kind == kindText || n.kind == kindEditableText {
 		return n.layoutID
 	}
 	base := len(p.layoutScratch)
@@ -320,6 +323,9 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 		if n.flags&flagHidden == 0 {
 			p.ensureTextParagraphForBounds(n, scale)
 		}
+		return
+	}
+	if n.kind == kindEditableText {
 		return
 	}
 	for _, ch := range n.children {

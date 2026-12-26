@@ -23,6 +23,7 @@ type phase1State struct {
 	activeNodes     map[NodeID]struct{}
 	seenGlobalKeys  map[GlobalKey]NodeID
 	seenRefs        map[*Ref]NodeID
+	seenTextStates  map[*TextFieldState]NodeID
 	detachedRoots   []*RenderNode
 	pendingMount    []*RenderNode
 	pendingUnmount  []*RenderNode
@@ -54,6 +55,9 @@ func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	if kind == kindOverlay {
 		st.tree.overlayHostCount++
 	}
+	if kind == kindEditableText {
+		st.tree.editableNodeCount++
+	}
 	st.claimNode(n)
 	return n
 }
@@ -80,6 +84,28 @@ func (st *phase1State) recordSeenRef(r *Ref, id NodeID) {
 	st.seenRefs[r] = id
 }
 
+func (st *phase1State) checkTextStateAvailable(s *TextFieldState, id NodeID) {
+	if s == nil {
+		return
+	}
+	if prevID, dup := st.seenTextStates[s]; dup && prevID != id {
+		panic(errDupTextFieldState)
+	}
+	if st.tree.textFieldStateOwnerConflict(s) {
+		panic(errDupTextFieldState)
+	}
+}
+
+func (st *phase1State) recordSeenTextState(s *TextFieldState, id NodeID) {
+	if s == nil {
+		return
+	}
+	if st.seenTextStates == nil {
+		st.seenTextStates = make(map[*TextFieldState]NodeID)
+	}
+	st.seenTextStates[s] = id
+}
+
 func (st *phase1State) claimExistingNode(n *RenderNode) {
 	gk := n.globalKey()
 	if gk.Valid() {
@@ -89,10 +115,13 @@ func (st *phase1State) claimExistingNode(n *RenderNode) {
 	}
 	ref := nodeRef(n)
 	st.checkRefAvailable(ref, n.id)
+	ts := nodeTextFieldState(n)
+	st.checkTextStateAvailable(ts, n.id)
 	if gk.Valid() {
 		st.seenGlobalKeys[gk] = n.id
 	}
 	st.recordSeenRef(ref, n.id)
+	st.recordSeenTextState(ts, n.id)
 	st.claimNode(n)
 }
 
@@ -243,8 +272,33 @@ func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun
 	t.finalizeDetached(st)
 	if commitRefsNow {
 		t.commitPhase1Refs(st)
+		t.commitPhase1TextFieldHosts(st)
 	}
 	return st
+}
+
+func (t *treeStore) commitPhase1TextFieldHosts(st *phase1State) {
+	if len(t.overlays) == 0 {
+		t.commitTextFieldHosts(st.seenTextStates)
+		return
+	}
+	merged := make(map[*TextFieldState]NodeID, len(st.seenTextStates)+len(t.textFieldHosts))
+	maps.Copy(merged, st.seenTextStates)
+	for s, entry := range t.textFieldHosts {
+		if _, already := merged[s]; already {
+			continue
+		}
+		n := t.arena.resolve(entry.nodeID)
+		if n == nil {
+			continue
+		}
+		if outer := outermostOverlay(n); outer != nil {
+			if _, active := st.activeNodes[outer.id]; active {
+				merged[s] = entry.nodeID
+			}
+		}
+	}
+	t.commitTextFieldHosts(merged)
 }
 
 func (t *treeStore) commitPhase1Refs(st *phase1State) {
@@ -839,6 +893,12 @@ func (t *treeStore) reconcileConcreteNode(st *phase1State, el Element, rc reconc
 			rc.nodePath = computeChildCanonicalPath(rc, kindText)
 		}
 		return t.reconcileText(st, v, rc)
+	case *EditableTextElement:
+		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindEditableText)
+		}
+		return t.reconcileEditableText(st, v, rc)
 	case *funcElement:
 		if st.oracle != nil {
 			rc.nodePath = computeChildCanonicalPath(rc, kindFunc)
@@ -1472,6 +1532,66 @@ func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconci
 	return node
 }
 
+func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextElement, rc reconcileContext) *RenderNode {
+	if elem.spec.State == nil {
+		panic(errNilTextFieldState)
+	}
+	checkOwnerMatch(elem.spec.State.ownerApp, t.app, "EditableText")
+	if t.textFieldStateOwnerConflict(elem.spec.State) {
+		panic(errDupTextFieldState)
+	}
+	node, migrated := t.matchCandidate(st, &rc, kindEditableText, nil, nil)
+	if node == nil {
+		if _, dup := st.seenTextStates[elem.spec.State]; dup {
+			panic(errDupTextFieldState)
+		}
+		node = st.allocNode(kindEditableText)
+	}
+	st.checkTextStateAvailable(elem.spec.State, node.id)
+	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, true, elem.interact, migrated)
+	st.recordSeenTextState(elem.spec.State, node.id)
+	c := node.ensureCold()
+	if c.editable == nil {
+		c.editable = &editableCold{state: elem.spec.State, spec: elem.spec}
+		t.editableNeedsResolve = true
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+	} else {
+		ec := c.editable
+		stateSwapped := ec.state != elem.spec.State
+		limitsChanged := ec.spec.LineLimits != elem.spec.LineLimits
+		placeholderChanged := ec.spec.Placeholder != elem.spec.Placeholder
+		ec.spec = elem.spec
+		if stateSwapped {
+			if ec.state != nil {
+				ec.state.breakUndoCoalescing()
+			}
+			ec.state = elem.spec.State
+			// Symmetrically reset committedScrollX on both main and Oracle trees.
+			ec.committedScrollX = 0
+			ec.frameScrollX = 0
+			ec.clearLayoutCache()
+			ec.resolved = false
+			ec.resolvedSig = editableResolvedSig{}
+			if t.layout != nil && node.layoutID != invalidLayoutID {
+				t.layout.MarkDirty(node.layoutID)
+			}
+			t.editableNeedsResolve = true
+			t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		} else if limitsChanged || placeholderChanged {
+			ec.clearLayoutCache()
+			ec.resolved = false
+			if t.layout != nil && node.layoutID != invalidLayoutID {
+				t.layout.MarkDirty(node.layoutID)
+			}
+			t.editableNeedsResolve = true
+			t.markDirty(node, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		}
+	}
+	t.syncNodeStyle(node, elem.style, elem.paint)
+	node.dirty &^= dirtyReconcile | subDirtyReconcile
+	return node
+}
+
 func (t *treeStore) scheduleMigratedScopeEffects(n *RenderNode) {
 	if n == nil || n.cold == nil || n.cold.comp == nil || (t.app != nil && t.app.isVerifyReadOnly()) {
 		return
@@ -1930,6 +2050,9 @@ func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, old
 			}
 			if u.cold != nil && u.cold.ref != nil && st.seenRefs[u.cold.ref] == u.id {
 				delete(st.seenRefs, u.cold.ref)
+			}
+			if s := nodeTextFieldState(u); s != nil && st.seenTextStates[s] == u.id {
+				delete(st.seenTextStates, s)
 			}
 			st.queueSubtreeDetach(u)
 		}

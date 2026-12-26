@@ -199,6 +199,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	defer func() {
 		if !normalReturn {
 			p.tree.pruneDeadRefs()
+			p.tree.pruneDeadTextFieldHosts()
 		}
 	}()
 	th := app.Theme()
@@ -228,6 +229,8 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		presentSt.phase1Refs = st.seenRefs
 		presentSt.phase1RefsPending = true
+		presentSt.phase1TextStates = st.seenTextStates
+		presentSt.phase1TextPending = true
 		if !p.verifyOnly {
 			p.appendLifecycleFromPhase1(st)
 		} else if len(st.pendingUnmount) > 0 {
@@ -253,6 +256,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.hasCommittedFrame = true
 	}
 	if !p.verifyOnly && p.win != nil {
+		p.commitEditableFrames()
 		p.win.input.retireOnCommit(root)
 		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
 		p.win.settleFocusOnCommit(root)
@@ -323,7 +327,7 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 		return false
 	}
 	p.layoutResetInPaint = false
-	if root.dirty&(dirtyPaint|subDirtyPaint) == 0 && !p.render.visualStale {
+	if root.dirty&(dirtyPaint|subDirtyPaint) == 0 && !p.render.visualStale && !p.tree.editableNeedsResolve {
 		return false
 	}
 	scale = normalizeScale(scale)
@@ -433,8 +437,12 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 		}
 		pushedClip = true
 	}
-	if n.kind == kindText {
+	switch n.kind {
+	case kindText:
 		p.paintTextNode(sc, n, scale)
+	case kindEditableText:
+		p.paintEditableTextNode(sc, n, scale)
+	default:
 	}
 	for _, ch := range n.children {
 		p.paintNodeTx(sc, ch, nodeTheme, effOpacity, viewport, scale, tx)
@@ -579,6 +587,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		p.stageSubtreeUnmount(n.children)
 		n.children = nil
 		p.tree.pruneDeadRefs()
+		p.tree.pruneDeadTextFieldHosts()
 		if vp := visualParent(n); vp != nil {
 			p.syncVisualParentChildren(vp)
 		}
@@ -641,6 +650,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		p.summarizeNode(p.tree.rootNode(), appTheme, viewport, false)
 		clearWindowRootFallbackDirty(n)
 		p.counters.Layouts++
+		p.resolveEditableInSubtree(n, scale)
 		if fbLID != invalidLayoutID && !viewport.Empty() {
 			if fbErr := p.paintFallbackSubtreeTx(sc, n, th, parentOpacity, viewport, scale, false, Rect{}, tx); fbErr != nil {
 				if errors.Is(fbErr, errOverlayTopologyRestart) {

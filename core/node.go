@@ -66,6 +66,7 @@ const (
 	kindFunc
 	kindErrorBoundary
 	kindOverlay
+	kindEditableText
 )
 
 func kindTagName(k nodeKind) string {
@@ -74,6 +75,8 @@ func kindTagName(k nodeKind) string {
 		return "div"
 	case kindText:
 		return "text"
+	case kindEditableText:
+		return "editable-text"
 	case kindComponent:
 		return "component"
 	case kindFunc:
@@ -219,7 +222,8 @@ type nodeCold struct {
 	dynStyle      *dynamicStyleCold
 
 	// Text payload.
-	text *textCold
+	text     *textCold
+	editable *editableCold
 
 	// Component / Func payload.
 	comp      *componentSlot

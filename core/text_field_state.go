@@ -1,0 +1,1120 @@
+package core
+
+import (
+	"errors"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/linuxsong/ambi/internal/text"
+)
+
+const (
+	undoMaxBytes            = 64 << 10
+	undoMaxSteps            = 200
+	editInlineCap           = 16
+	editDiffRingCap         = 8
+	singleLineBreakSentinel = '\x1f'
+)
+
+var (
+	// These sentinel errors intentionally do NOT wrap ErrInvalidInput so they
+	// are both recorded in Errors() and dispatched to App.OnError.
+	errInvalidTextOffset = errors.New("core: invalid text offset")
+	errInvalidTextRange  = errors.New("core: invalid text range")
+	errInvalidUTF8Text   = errors.New("core: invalid UTF-8 text")
+	errNilTextFieldState = errors.New("core: EditableText requires a non-nil *TextFieldState")
+	errDupTextFieldState = errors.New("core: TextFieldState bound to multiple EditableText nodes in active trees")
+)
+
+// TextRange represents a half-open UTF-8 byte interval [Start, End) with Start <= End.
+type TextRange struct {
+	Start int
+	End   int
+}
+
+// Empty reports whether r covers zero bytes.
+func (r TextRange) Empty() bool { return r.Start >= r.End }
+
+// Len returns the non-negative byte length of r.
+func (r TextRange) Len() int { return max(0, r.End-r.Start) }
+
+// TextSelection is a directed selection in UTF-8 byte offsets.
+type TextSelection struct {
+	Anchor int
+	Focus  int
+}
+
+// CollapsedSelection returns a caret selection positioned at offset.
+func CollapsedSelection(offset int) TextSelection {
+	return TextSelection{Anchor: offset, Focus: offset}
+}
+
+// Range returns the normalized half-open range spanning Anchor and Focus.
+func (s TextSelection) Range() TextRange {
+	if s.Anchor <= s.Focus {
+		return TextRange{Start: s.Anchor, End: s.Focus}
+	}
+	return TextRange{Start: s.Focus, End: s.Anchor}
+}
+
+// Collapsed reports whether Anchor equals Focus.
+func (s TextSelection) Collapsed() bool { return s.Anchor == s.Focus }
+
+// TextEditChange describes a candidate edit presented to an InputFilter.
+type TextEditChange struct {
+	OldText      string
+	OldSelection TextSelection
+	Range        TextRange
+	Inserted     string
+	NewText      string
+	NewSelection TextSelection
+}
+
+// InputFilter inspects and optionally rewrites or rejects a candidate edit.
+type InputFilter func(change TextEditChange) (newText string, newSelection TextSelection, accept bool)
+
+// TextEditBuffer stages atomic text and selection edits inside TextFieldState.Edit.
+type TextEditBuffer struct {
+	state  *TextFieldState
+	text   string
+	sel    TextSelection
+	err    error
+	closed bool
+}
+
+func (b *TextEditBuffer) checkOpen(op string) {
+	if b == nil || b.closed {
+		panic(lifecyclePhaseError{op: op, phase: "closed edit buffer"})
+	}
+}
+
+// Text returns the staged buffer text.
+func (b *TextEditBuffer) Text() string {
+	b.checkOpen("TextEditBuffer.Text")
+	return b.text
+}
+
+// Selection returns the staged buffer selection.
+func (b *TextEditBuffer) Selection() TextSelection {
+	b.checkOpen("TextEditBuffer.Selection")
+	return b.sel
+}
+
+// Replace replaces r with replacement in the staged buffer. Invalid offsets,
+// ranges, or UTF-8 latch the first error and short-circuit subsequent edits.
+func (b *TextEditBuffer) Replace(r TextRange, replacement string) {
+	b.checkOpen("TextEditBuffer.Replace")
+	if b.err != nil {
+		return
+	}
+	if err := validateTextRange(b.text, r); err != nil {
+		b.err = err
+		return
+	}
+	if !utf8.ValidString(replacement) {
+		b.err = errInvalidUTF8Text
+		return
+	}
+	next := b.text[:r.Start] + replacement + b.text[r.End:]
+	caret := snapToGraphemeBoundary(next, r.Start+len(replacement))
+	b.text = next
+	b.sel = CollapsedSelection(caret)
+}
+
+// Select updates the staged buffer selection. Invalid offsets latch the first
+// error and short-circuit subsequent edits.
+func (b *TextEditBuffer) Select(sel TextSelection) {
+	b.checkOpen("TextEditBuffer.Select")
+	if b.err != nil {
+		return
+	}
+	if err := validateTextOffset(b.text, sel.Anchor); err != nil {
+		b.err = err
+		return
+	}
+	if err := validateTextOffset(b.text, sel.Focus); err != nil {
+		b.err = err
+		return
+	}
+	b.sel = snapSelectionToGraphemes(b.text, sel)
+}
+
+type editMergeKind uint8
+
+const (
+	editMergeNone editMergeKind = iota
+	editMergeInsert
+	editMergeBackspace
+	editMergeDelete
+)
+
+// editBytes stores up to editInlineCap bytes inline and clones larger payloads
+// so undo history never pins a huge document backing string.
+type editBytes struct {
+	inline [editInlineCap]byte
+	n      uint8
+	heap   string
+}
+
+func makeEditBytes(s string) editBytes {
+	if len(s) <= editInlineCap {
+		var eb editBytes
+		eb.n = uint8(len(s))
+		copy(eb.inline[:], s)
+		return eb
+	}
+	return editBytes{heap: strings.Clone(s)}
+}
+
+func (e editBytes) Len() int {
+	if e.heap != "" {
+		return len(e.heap)
+	}
+	return int(e.n)
+}
+
+func (e editBytes) String() string {
+	if e.heap != "" {
+		return e.heap
+	}
+	return string(e.inline[:e.n])
+}
+
+type undoEntry struct {
+	start    int
+	oldBytes editBytes
+	newBytes editBytes
+	oldSel   TextSelection
+	newSel   TextSelection
+	oldAff   text.Affinity
+	newAff   text.Affinity
+	cost     int
+}
+
+type editDiffEntry struct {
+	start  int
+	oldEnd int
+	newEnd int
+}
+
+type textFieldDepNode struct {
+	src  sourceCore
+	host *TextFieldState
+}
+
+func (d *textFieldDepNode) depOwner() *App {
+	if d.host != nil {
+		return d.host.ownerApp
+	}
+	return d.src.ownerApp
+}
+
+func (d *textFieldDepNode) depValidateOwner(app *App, op string, _ map[depNode]struct{}) {
+	checkOwnerMatch(d.depOwner(), app, op)
+}
+
+func (d *textFieldDepNode) depCollectApp(found **App, op string, _ *map[depNode]struct{}) {
+	owner := d.depOwner()
+	if owner == nil {
+		return
+	}
+	if *found != nil && *found != owner {
+		panic(lifecyclePhaseError{op: op, phase: "cross-app access"})
+	}
+	*found = owner
+}
+
+func (d *textFieldDepNode) depBind(app *App, op string) {
+	if d.host != nil {
+		d.host.bindApp(app, op)
+		return
+	}
+	d.src.depBind(app, op)
+}
+
+func (d *textFieldDepNode) depAssignOwner(app *App, _ map[depNode]struct{}) {
+	if d.host != nil {
+		if d.host.ownerApp == nil {
+			d.host.ownerApp = app
+			d.host.textDep.src.ownerApp = app
+			d.host.selDep.src.ownerApp = app
+			d.host.historyDep.src.ownerApp = app
+		}
+		return
+	}
+	if d.src.ownerApp == nil {
+		d.src.ownerApp = app
+	}
+}
+
+func (d *textFieldDepNode) depVersion() uint64 { return d.src.version }
+
+func (d *textFieldDepNode) depIsStale() bool { return false }
+
+func (d *textFieldDepNode) depPull(*notifyPass, string, *App, *computedContext) {}
+
+func (d *textFieldDepNode) depHasDrift(*map[depNode]struct{}, bool) bool { return false }
+
+func (d *textFieldDepNode) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
+	if vrc != nil {
+		checkOwnerMatch(d.depOwner(), requireVerifyReadApp(vrc), "TextFieldState")
+	}
+	return d.src.version
+}
+
+func (d *textFieldDepNode) depSubscribe(sub subscriber) { d.src.subs.add(sub) }
+
+func (d *textFieldDepNode) depUnsubscribe(sub subscriber) { d.src.subs.remove(sub) }
+
+// TextFieldState is the single authoritative reactive model for an editable
+// text field, holding UTF-8 text, selection, affinity, incremental diff ring,
+// and bounded undo/redo history.
+type TextFieldState struct {
+	ownerApp   *App
+	textDep    textFieldDepNode
+	selDep     textFieldDepNode
+	historyDep textFieldDepNode
+
+	text      string
+	sel       TextSelection
+	affinity  text.Affinity
+	textRev   uint64
+	diff      [editDiffRingCap]editDiffEntry
+	undo      []undoEntry
+	redo      []undoEntry
+	undoBytes int
+	redoBytes int
+	lastMerge editMergeKind
+
+	lastCanUndo bool
+	lastCanRedo bool
+	inMutation  bool
+}
+
+// NewTextFieldState constructs an unbound TextFieldState initialized with initial.
+// Invalid UTF-8 bytes in initial are replaced with U+FFFD.
+func NewTextFieldState(initial string) *TextFieldState {
+	if !utf8.ValidString(initial) {
+		initial = strings.ToValidUTF8(initial, string(utf8.RuneError))
+	}
+	s := &TextFieldState{
+		text: initial,
+		sel:  CollapsedSelection(len(initial)),
+	}
+	s.initDeps()
+	return s
+}
+
+func (s *TextFieldState) initDeps() {
+	if s.textDep.host == nil {
+		s.textDep.host = s
+		s.selDep.host = s
+		s.historyDep.host = s
+	}
+}
+
+func (s *TextFieldState) bindApp(app *App, op string) {
+	s.initDeps()
+	bindOwnerApp(&s.ownerApp, app, op)
+	s.textDep.src.ownerApp = s.ownerApp
+	s.selDep.src.ownerApp = s.ownerApp
+	s.historyDep.src.ownerApp = s.ownerApp
+}
+
+func (s *TextFieldState) readSourceRef(rc ReadContext, dep *textFieldDepNode, op string) {
+	s.initDeps()
+	readSourceDep(rc, dep, op)
+}
+
+func (s *TextFieldState) checkMutationAllowed(op string) {
+	if s.inMutation {
+		panic(lifecyclePhaseError{op: op, phase: "reentrant text mutation"})
+	}
+	checkWriteAllowed(s.ownerApp, op)
+}
+
+func (s *TextFieldState) findHostWindow() *Window {
+	if s == nil || s.ownerApp == nil {
+		return nil
+	}
+	for _, w := range s.ownerApp.windows {
+		if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
+			continue
+		}
+		if _, ok := w.pipeline.tree.textFieldHosts[s]; ok {
+			return w
+		}
+	}
+	return nil
+}
+
+func (s *TextFieldState) reportTextError(err error) {
+	if s == nil || err == nil {
+		return
+	}
+	if w := s.findHostWindow(); w != nil {
+		w.reportWindowError(err)
+		return
+	}
+	s.ownerApp.recordAppError(err)
+}
+
+// Text returns the current text and subscribes rc to text changes.
+func (s *TextFieldState) Text(rc ReadContext) string {
+	if s == nil {
+		return ""
+	}
+	s.readSourceRef(rc, &s.textDep, "TextFieldState.Text")
+	return s.text
+}
+
+// Selection returns the current selection and subscribes rc to selection changes.
+func (s *TextFieldState) Selection(rc ReadContext) TextSelection {
+	if s == nil {
+		return TextSelection{}
+	}
+	s.readSourceRef(rc, &s.selDep, "TextFieldState.Selection")
+	return s.sel
+}
+
+// CanUndo reports whether Undo would revert a change and subscribes rc to
+// undo/redo availability flips.
+func (s *TextFieldState) CanUndo(rc ReadContext) bool {
+	if s == nil {
+		return false
+	}
+	s.readSourceRef(rc, &s.historyDep, "TextFieldState.CanUndo")
+	return len(s.undo) > 0
+}
+
+// CanRedo reports whether Redo would reapply a change and subscribes rc to
+// undo/redo availability flips.
+func (s *TextFieldState) CanRedo(rc ReadContext) bool {
+	if s == nil {
+		return false
+	}
+	s.readSourceRef(rc, &s.historyDep, "TextFieldState.CanRedo")
+	return len(s.redo) > 0
+}
+
+// PeekText returns the current text without subscribing.
+func (s *TextFieldState) PeekText() string {
+	if s == nil {
+		return ""
+	}
+	checkPeekAllowed(s.ownerApp, "TextFieldState.PeekText")
+	return s.text
+}
+
+// PeekSelection returns the current selection without subscribing.
+func (s *TextFieldState) PeekSelection() TextSelection {
+	if s == nil {
+		return TextSelection{}
+	}
+	checkPeekAllowed(s.ownerApp, "TextFieldState.PeekSelection")
+	return s.sel
+}
+
+// PeekCanUndo reports whether Undo is available without subscribing.
+func (s *TextFieldState) PeekCanUndo() bool {
+	if s == nil {
+		return false
+	}
+	checkPeekAllowed(s.ownerApp, "TextFieldState.PeekCanUndo")
+	return len(s.undo) > 0
+}
+
+// PeekCanRedo reports whether Redo is available without subscribing.
+func (s *TextFieldState) PeekCanRedo() bool {
+	if s == nil {
+		return false
+	}
+	checkPeekAllowed(s.ownerApp, "TextFieldState.PeekCanRedo")
+	return len(s.redo) > 0
+}
+
+// SetText replaces the entire text, clamping selection to valid grapheme boundaries.
+func (s *TextFieldState) SetText(text string) {
+	if s == nil {
+		panic(errNilTextFieldState)
+	}
+	s.checkMutationAllowed("TextFieldState.SetText")
+	if !utf8.ValidString(text) {
+		s.reportTextError(errInvalidUTF8Text)
+		return
+	}
+	nextSel := clampAndSnapSelection(text, s.sel)
+	s.commitChange(text, nextSel, s.affinity, editMergeNone)
+}
+
+// SetSelection updates the selection without altering text or recording undo history.
+func (s *TextFieldState) SetSelection(sel TextSelection) {
+	if s == nil {
+		panic(errNilTextFieldState)
+	}
+	s.checkMutationAllowed("TextFieldState.SetSelection")
+	if err := validateTextOffset(s.text, sel.Anchor); err != nil {
+		s.reportTextError(err)
+		return
+	}
+	if err := validateTextOffset(s.text, sel.Focus); err != nil {
+		s.reportTextError(err)
+		return
+	}
+	nextSel := snapSelectionToGraphemes(s.text, sel)
+	s.breakUndoCoalescing()
+	if nextSel == s.sel {
+		return
+	}
+	s.sel = nextSel
+	s.affinity = text.AffinityStrong
+	s.notifyDeps(false, true, false)
+}
+
+// Replace replaces the UTF-8 byte range r with replacement and places the caret
+// at the end of replacement.
+func (s *TextFieldState) Replace(r TextRange, replacement string) {
+	if s == nil {
+		panic(errNilTextFieldState)
+	}
+	s.checkMutationAllowed("TextFieldState.Replace")
+	if err := validateTextRange(s.text, r); err != nil {
+		s.reportTextError(err)
+		return
+	}
+	if !utf8.ValidString(replacement) {
+		s.reportTextError(errInvalidUTF8Text)
+		return
+	}
+	next := s.text[:r.Start] + replacement + s.text[r.End:]
+	caret := snapToGraphemeBoundary(next, r.Start+len(replacement))
+	s.commitChange(next, CollapsedSelection(caret), text.AffinityStrong, editMergeNone)
+}
+
+// Edit executes fn against an atomic staging buffer. Invalid offsets or ranges
+// roll back the staged edits and report diagnostics after releasing the
+// mutation lock.
+func (s *TextFieldState) Edit(fn func(b *TextEditBuffer)) {
+	if s == nil {
+		panic(errNilTextFieldState)
+	}
+	s.checkMutationAllowed("TextFieldState.Edit")
+	if fn == nil {
+		return
+	}
+	buf := &TextEditBuffer{
+		state: s,
+		text:  s.text,
+		sel:   s.sel,
+	}
+	s.inMutation = true
+	func() {
+		defer func() {
+			buf.closed = true
+			s.inMutation = false
+		}()
+		fn(buf)
+	}()
+	if buf.err != nil {
+		s.reportTextError(buf.err)
+		return
+	}
+	s.commitChange(buf.text, buf.sel, s.affinity, editMergeNone)
+}
+
+// Undo reverts the latest undo entry if present.
+func (s *TextFieldState) Undo() bool {
+	if s == nil {
+		panic(errNilTextFieldState)
+	}
+	s.checkMutationAllowed("TextFieldState.Undo")
+	if len(s.undo) == 0 {
+		return false
+	}
+	entry := s.undo[len(s.undo)-1]
+	s.undo = s.undo[:len(s.undo)-1]
+	s.undoBytes -= entry.cost
+	s.redo = append(s.redo, entry)
+	s.redoBytes += entry.cost
+	s.lastMerge = editMergeNone
+
+	newLen := entry.newBytes.Len()
+	oldStr := entry.oldBytes.String()
+	next := s.text[:entry.start] + oldStr + s.text[entry.start+newLen:]
+	s.applyRestoredState(next, entry.start, entry.start+newLen, entry.start+len(oldStr), entry.oldSel, entry.oldAff)
+	return true
+}
+
+// Redo reapplies the latest undone entry if present.
+func (s *TextFieldState) Redo() bool {
+	if s == nil {
+		panic(errNilTextFieldState)
+	}
+	s.checkMutationAllowed("TextFieldState.Redo")
+	if len(s.redo) == 0 {
+		return false
+	}
+	entry := s.redo[len(s.redo)-1]
+	s.redo = s.redo[:len(s.redo)-1]
+	s.redoBytes -= entry.cost
+	s.undo = append(s.undo, entry)
+	s.undoBytes += entry.cost
+	s.lastMerge = editMergeNone
+
+	oldLen := entry.oldBytes.Len()
+	newStr := entry.newBytes.String()
+	next := s.text[:entry.start] + newStr + s.text[entry.start+oldLen:]
+	s.applyRestoredState(next, entry.start, entry.start+oldLen, entry.start+len(newStr), entry.newSel, entry.newAff)
+	return true
+}
+
+// ClearHistory empties both undo and redo stacks and breaks coalescing.
+func (s *TextFieldState) ClearHistory() {
+	if s == nil {
+		panic(errNilTextFieldState)
+	}
+	s.checkMutationAllowed("TextFieldState.ClearHistory")
+	s.clearHistoryStacks()
+	if s.syncHistoryFlip() {
+		s.notifyDeps(false, false, true)
+	}
+}
+
+func (s *TextFieldState) clearHistoryStacks() {
+	clear(s.undo)
+	clear(s.redo)
+	s.undo = nil
+	s.redo = nil
+	s.undoBytes = 0
+	s.redoBytes = 0
+	s.lastMerge = editMergeNone
+}
+
+func (s *TextFieldState) breakUndoCoalescing() {
+	if s != nil {
+		s.lastMerge = editMergeNone
+	}
+}
+
+func (s *TextFieldState) syncHistoryFlip() bool {
+	canUndo := len(s.undo) > 0
+	canRedo := len(s.redo) > 0
+	flipped := canUndo != s.lastCanUndo || canRedo != s.lastCanRedo
+	s.lastCanUndo = canUndo
+	s.lastCanRedo = canRedo
+	return flipped
+}
+
+func (s *TextFieldState) recordDiff(start, oldEnd, newEnd int) {
+	s.textRev++
+	s.diff[(s.textRev-1)%editDiffRingCap] = editDiffEntry{
+		start:  start,
+		oldEnd: oldEnd,
+		newEnd: newEnd,
+	}
+}
+
+func (s *TextFieldState) diffsSince(sinceRev uint64) (buf [editDiffRingCap]editDiffEntry, count int, ok bool) {
+	if s == nil || sinceRev == s.textRev {
+		return buf, 0, true
+	}
+	if sinceRev > s.textRev || s.textRev-sinceRev > editDiffRingCap {
+		return buf, 0, false
+	}
+	count = int(s.textRev - sinceRev)
+	for i := range count {
+		rev := sinceRev + uint64(i) + 1
+		buf[i] = s.diff[(rev-1)%editDiffRingCap]
+	}
+	return buf, count, true
+}
+
+func (s *TextFieldState) applyRestoredState(next string, start, oldEnd, newEnd int, sel TextSelection, aff text.Affinity) {
+	textChanged := next != s.text
+	selChanged := sel != s.sel
+	s.text = next
+	s.sel = sel
+	s.affinity = aff
+	if textChanged {
+		s.recordDiff(start, oldEnd, newEnd)
+	}
+	histFlipped := s.syncHistoryFlip()
+	s.notifyDeps(textChanged, selChanged, histFlipped)
+}
+
+func (s *TextFieldState) commitChange(nextText string, nextSel TextSelection, nextAff text.Affinity, merge editMergeKind) (textChanged, selChanged bool) {
+	textChanged = nextText != s.text
+	selChanged = nextSel != s.sel
+	if !textChanged && !selChanged {
+		return false, false
+	}
+	oldText, oldSel, oldAff := s.text, s.sel, s.affinity
+	var start, oldEnd, newEnd int
+	if textChanged {
+		start, oldEnd, newEnd = computeTextDiff(oldText, nextText)
+	}
+	s.text = nextText
+	s.sel = nextSel
+	s.affinity = nextAff
+	if textChanged {
+		s.recordDiff(start, oldEnd, newEnd)
+		s.pushUndo(start, oldText[start:oldEnd], nextText[start:newEnd], oldSel, nextSel, oldAff, nextAff, merge)
+	} else {
+		s.lastMerge = editMergeNone
+	}
+	histFlipped := s.syncHistoryFlip()
+	s.notifyDeps(textChanged, selChanged, histFlipped)
+	return textChanged, selChanged
+}
+
+func (s *TextFieldState) pushUndo(start int, oldSeg, newSeg string, oldSel, newSel TextSelection, oldAff, newAff text.Affinity, merge editMergeKind) {
+	clear(s.redo)
+	s.redo = nil
+	s.redoBytes = 0
+
+	cost := len(oldSeg) + len(newSeg)
+	if cost > undoMaxBytes {
+		s.clearHistoryStacks()
+		return
+	}
+	if merge != editMergeNone && s.lastMerge == merge && len(s.undo) > 0 {
+		if s.tryCoalesceUndo(start, oldSeg, newSeg, oldSel, newSel, newAff) {
+			s.evictUndoBudget()
+			return
+		}
+	}
+	entry := undoEntry{
+		start:    start,
+		oldBytes: makeEditBytes(oldSeg),
+		newBytes: makeEditBytes(newSeg),
+		oldSel:   oldSel,
+		newSel:   newSel,
+		oldAff:   oldAff,
+		newAff:   newAff,
+		cost:     cost,
+	}
+	s.undo = append(s.undo, entry)
+	s.undoBytes += cost
+	s.lastMerge = merge
+	s.evictUndoBudget()
+}
+
+func (s *TextFieldState) tryCoalesceUndo(start int, oldSeg, newSeg string, oldSel, newSel TextSelection, newAff text.Affinity) bool {
+	top := &s.undo[len(s.undo)-1]
+	if oldSel != top.newSel {
+		return false
+	}
+	topNewEnd := top.start + top.newBytes.Len()
+	var mergedStart int
+	var mergedOld, mergedNew string
+	switch s.lastMerge {
+	case editMergeInsert:
+		if len(oldSeg) != 0 || start != topNewEnd {
+			return false
+		}
+		mergedStart = top.start
+		mergedOld = top.oldBytes.String()
+		mergedNew = top.newBytes.String() + newSeg
+	case editMergeBackspace:
+		if len(newSeg) != 0 || start+len(oldSeg) != top.start {
+			return false
+		}
+		mergedStart = start
+		mergedOld = oldSeg + top.oldBytes.String()
+		mergedNew = top.newBytes.String()
+	case editMergeDelete:
+		if len(newSeg) != 0 || start != top.start {
+			return false
+		}
+		mergedStart = top.start
+		mergedOld = top.oldBytes.String() + oldSeg
+		mergedNew = top.newBytes.String()
+	default:
+		return false
+	}
+	mergedCost := len(mergedOld) + len(mergedNew)
+	if mergedCost > undoMaxBytes {
+		s.clearHistoryStacks()
+		return true
+	}
+	s.undoBytes += mergedCost - top.cost
+	top.start = mergedStart
+	top.oldBytes = makeEditBytes(mergedOld)
+	top.newBytes = makeEditBytes(mergedNew)
+	top.newSel = newSel
+	top.newAff = newAff
+	top.cost = mergedCost
+	return true
+}
+
+func (s *TextFieldState) evictUndoBudget() {
+	drop := 0
+	for drop < len(s.undo) && (len(s.undo)-drop > undoMaxSteps || s.undoBytes+s.redoBytes > undoMaxBytes) {
+		s.undoBytes -= s.undo[drop].cost
+		drop++
+	}
+	if drop == 0 {
+		return
+	}
+	remain := copy(s.undo, s.undo[drop:])
+	clear(s.undo[remain:])
+	s.undo = s.undo[:remain]
+}
+
+func (s *TextFieldState) notifyDeps(textChanged, selChanged, histFlipped bool) {
+	if textChanged {
+		s.textDep.src.version++
+	}
+	if selChanged {
+		s.selDep.src.version++
+	}
+	if histFlipped {
+		s.historyDep.src.version++
+	}
+	tLen := 0
+	if textChanged {
+		tLen = s.textDep.src.subs.len()
+	}
+	sLen := 0
+	if selChanged {
+		sLen = s.selDep.src.subs.len()
+	}
+	hLen := 0
+	if histFlipped {
+		hLen = s.historyDep.src.subs.len()
+	}
+	if tLen == 0 && sLen == 0 && hLen == 0 {
+		return
+	}
+	// Fast zero-allocation path when only inline nodeSubscribers are attached.
+	if hLen == 0 &&
+		(tLen == 0 || s.textDep.src.subs.notifyNodeSubsOnly()) &&
+		(sLen == 0 || s.selDep.src.subs.notifyNodeSubsOnly()) {
+		return
+	}
+	pass := newNotifyPass(s.ownerApp)
+	completed := false
+	defer func() {
+		if pass.hasPending() {
+			pass.finishOnExit(completed)
+		}
+	}()
+	if tLen > 0 {
+		s.textDep.src.subs.notify(&pass, true)
+	}
+	if sLen > 0 {
+		s.selDep.src.subs.notify(&pass, true)
+	}
+	if hLen > 0 {
+		s.historyDep.src.subs.notify(&pass, true)
+	}
+	completed = true
+}
+
+func (s *TextFieldState) applyFilteredEdit(r TextRange, inserted string, filter InputFilter, multiLine bool, merge editMergeKind) (textChanged, selChanged, accepted bool, err error) {
+	oldText := s.text
+	oldSel := s.sel
+	rawNew := oldText[:r.Start] + inserted + oldText[r.End:]
+	rawCaret := r.Start + len(inserted)
+	rawSel := CollapsedSelection(rawCaret)
+	filtered := rawNew
+	filteredSel := rawSel
+	if filter != nil {
+		s.inMutation = true
+		var ok bool
+		func() {
+			defer func() {
+				s.inMutation = false
+			}()
+			filtered, filteredSel, ok = filter(TextEditChange{
+				OldText:      oldText,
+				OldSelection: oldSel,
+				Range:        r,
+				Inserted:     inserted,
+				NewText:      rawNew,
+				NewSelection: rawSel,
+			})
+		}()
+		if !ok {
+			return false, false, false, nil
+		}
+		if !utf8.ValidString(filtered) {
+			return false, false, false, errInvalidUTF8Text
+		}
+	}
+	finalText, finalSel := sanitizeFilteredSegment(oldText, filtered, filteredSel, multiLine)
+	finalSel = clampAndSnapSelection(finalText, finalSel)
+	if finalText == oldText && finalSel == oldSel {
+		return false, false, true, nil
+	}
+	// If the inserted segment was fully stripped/sanitized away, keep history clean unless selection moved.
+	tChanged, sChanged := s.commitChange(finalText, finalSel, text.AffinityStrong, merge)
+	return tChanged, sChanged, true, nil
+}
+
+// computeTextDiff finds the minimal differing slices oldText[start:oldEnd] and
+// newText[start:newEnd] aligned to UTF-8 rune boundaries without overlap.
+func computeTextDiff(oldText, newText string) (start, oldEnd, newEnd int) {
+	minLen := min(len(oldText), len(newText))
+	for start < minLen && oldText[start] == newText[start] {
+		start++
+	}
+	oldEnd, newEnd = len(oldText), len(newText)
+	for oldEnd > start && newEnd > start && oldText[oldEnd-1] == newText[newEnd-1] {
+		oldEnd--
+		newEnd--
+	}
+	for start > 0 && ((start < len(oldText) && !utf8.RuneStart(oldText[start])) || (start < len(newText) && !utf8.RuneStart(newText[start]))) {
+		start--
+	}
+	for (oldEnd < len(oldText) && !utf8.RuneStart(oldText[oldEnd])) || (newEnd < len(newText) && !utf8.RuneStart(newText[newEnd])) {
+		oldEnd++
+		newEnd++
+	}
+	return start, oldEnd, newEnd
+}
+
+func alignOffsetToRuneStart(s string, off int) int {
+	off = min(max(off, 0), len(s))
+	for off > 0 && off < len(s) && !utf8.RuneStart(s[off]) {
+		off--
+	}
+	return off
+}
+
+func sanitizeFilteredSegment(oldText, filtered string, sel TextSelection, multiLine bool) (string, TextSelection) {
+	anchor := alignOffsetToRuneStart(filtered, sel.Anchor)
+	focus := alignOffsetToRuneStart(filtered, sel.Focus)
+	if oldText == filtered {
+		return filtered, TextSelection{Anchor: anchor, Focus: focus}
+	}
+	start, _, newEnd := computeTextDiff(oldText, filtered)
+	seg := filtered[start:newEnd]
+	if !segmentNeedsSanitize(seg, multiLine) {
+		return filtered, TextSelection{Anchor: anchor, Focus: focus}
+	}
+	var b strings.Builder
+	b.Grow(len(filtered))
+	b.WriteString(filtered[:start])
+	anchorOut := anchor
+	focusOut := focus
+	if anchor == newEnd {
+		anchorOut = -1
+	}
+	if focus == newEnd {
+		focusOut = -1
+	}
+	for i := 0; i < len(seg); {
+		r, sz := utf8.DecodeRuneInString(seg[i:])
+		origByte := start + i
+		repl := ""
+		if r == '\r' && i+1 < len(seg) && seg[i+1] == '\n' {
+			sz = 2
+			if multiLine {
+				repl = "\n"
+			}
+		} else if multiLine && (r == '\r' || r == '\n') {
+			repl = "\n"
+		} else if multiLine && r == '\t' {
+			repl = "\t"
+		} else if !text.IsLineBreak(r) && !unicode.IsControl(r) {
+			repl = seg[i : i+sz]
+		}
+		mapped := b.Len()
+		if anchor >= origByte && anchor < origByte+sz {
+			anchorOut = mapped
+		}
+		if focus >= origByte && focus < origByte+sz {
+			focusOut = mapped
+		}
+		b.WriteString(repl)
+		i += sz
+	}
+	endMapped := b.Len()
+	delta := endMapped - newEnd
+	if anchorOut == -1 {
+		anchorOut = endMapped
+	} else if anchor > newEnd {
+		anchorOut = anchor + delta
+	}
+	if focusOut == -1 {
+		focusOut = endMapped
+	} else if focus > newEnd {
+		focusOut = focus + delta
+	}
+	b.WriteString(filtered[newEnd:])
+	return b.String(), TextSelection{Anchor: anchorOut, Focus: focusOut}
+}
+
+func segmentNeedsSanitize(seg string, multiLine bool) bool {
+	for i := 0; i < len(seg); {
+		r, sz := utf8.DecodeRuneInString(seg[i:])
+		if multiLine {
+			if r == '\r' || (r != '\n' && r != '\t' && (text.IsLineBreak(r) || unicode.IsControl(r))) {
+				return true
+			}
+		} else if text.IsLineBreak(r) || unicode.IsControl(r) {
+			return true
+		}
+		i += sz
+	}
+	return false
+}
+
+func validateTextOffset(s string, off int) error {
+	if off < 0 || off > len(s) {
+		return errInvalidTextOffset
+	}
+	if off > 0 && off < len(s) && !utf8.RuneStart(s[off]) {
+		return errInvalidTextOffset
+	}
+	return nil
+}
+
+func validateTextRange(s string, r TextRange) error {
+	if r.Start < 0 || r.End < r.Start || r.End > len(s) {
+		return errInvalidTextRange
+	}
+	if (r.Start > 0 && r.Start < len(s) && !utf8.RuneStart(s[r.Start])) ||
+		(r.End > 0 && r.End < len(s) && !utf8.RuneStart(s[r.End])) {
+		return errInvalidTextRange
+	}
+	return nil
+}
+
+func snapToGraphemeBoundary(s string, off int) int {
+	off = alignOffsetToRuneStart(s, off)
+	if off == 0 || off == len(s) {
+		return off
+	}
+	prev := text.PrevGrapheme(s, off)
+	next := text.NextGrapheme(s, prev)
+	if next == off {
+		return off
+	}
+	if off-prev <= next-off {
+		return prev
+	}
+	return next
+}
+
+func snapSelectionToGraphemes(s string, sel TextSelection) TextSelection {
+	return TextSelection{
+		Anchor: snapToGraphemeBoundary(s, sel.Anchor),
+		Focus:  snapToGraphemeBoundary(s, sel.Focus),
+	}
+}
+
+func clampAndSnapSelection(s string, sel TextSelection) TextSelection {
+	return snapSelectionToGraphemes(s, sel)
+}
+
+type lineBreakEntry struct {
+	origOff int
+	projOff int
+	origLen int
+}
+
+func projectSingleLine(s string) (proj string, breakMap []lineBreakEntry) {
+	first := -1
+	for i, r := range s {
+		if text.IsLineBreak(r) {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		return s, nil
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	b.WriteString(s[:first])
+	for i := first; i < len(s); {
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if !text.IsLineBreak(r) {
+			b.WriteString(s[i : i+sz])
+			i += sz
+			continue
+		}
+		origLen := sz
+		if r == '\r' && i+1 < len(s) && s[i+1] == '\n' {
+			origLen = 2
+		}
+		breakMap = append(breakMap, lineBreakEntry{
+			origOff: i,
+			projOff: b.Len(),
+			origLen: origLen,
+		})
+		b.WriteByte(singleLineBreakSentinel)
+		i += origLen
+	}
+	return b.String(), breakMap
+}
+
+func origToProjOffset(orig int, breakMap []lineBreakEntry) int {
+	delta := 0
+	for _, e := range breakMap {
+		if orig < e.origOff {
+			break
+		}
+		if orig < e.origOff+e.origLen {
+			return e.projOff
+		}
+		delta += e.origLen - 1
+	}
+	return orig - delta
+}
+
+func projToOrigOffset(proj int, breakMap []lineBreakEntry) int {
+	delta := 0
+	for _, e := range breakMap {
+		if proj < e.projOff {
+			break
+		}
+		if proj == e.projOff {
+			return e.origOff
+		}
+		delta += e.origLen - 1
+	}
+	return proj + delta
+}
+
+type clipboardDriver interface {
+	read() string
+	write(text string)
+}
+
+type appClipboard struct {
+	text   string
+	driver clipboardDriver
+}
+
+func (c *appClipboard) read() string {
+	if c == nil {
+		return ""
+	}
+	if c.driver != nil {
+		return c.driver.read()
+	}
+	return c.text
+}
+
+func (c *appClipboard) write(text string) {
+	if c == nil {
+		return
+	}
+	if c.driver != nil {
+		c.driver.write(text)
+		return
+	}
+	c.text = text
+}
+
+func (c *appClipboard) clear() {
+	if c == nil {
+		return
+	}
+	c.text = ""
+	c.driver = nil
+}

@@ -1,0 +1,532 @@
+package core
+
+import (
+	"runtime"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/linuxsong/ambi/internal/text"
+)
+
+func (r *inputRouter) resolveLiveEditable(id NodeID) *RenderNode {
+	n := r.resolveLiveKeyTarget(id)
+	if n == nil || n.kind != kindEditableText || n.cold == nil || n.cold.editable == nil || n.cold.editable.state == nil {
+		return nil
+	}
+	return n
+}
+
+func (w *Window) dispatchTextSync(s string) (deferred bool) {
+	r := &w.input
+	in := pendingInput{kind: inputKindText, text: s}
+	if !w.prepareDiscreteInput(in) {
+		return false
+	}
+	if w.pipeline.lifecycle.hasPostEvents() {
+		r.pushFrontPendingInput(in)
+		return true
+	}
+	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+	completed := false
+	defer func() {
+		r.leaveInputDispatch()
+		if r.dispatchDepth != 0 {
+			return
+		}
+		if completed {
+			w.flushPostEventsIfSafe()
+			return
+		}
+		w.wakeIfPendingDeferredWork()
+	}()
+	w.dispatchTextEvent(s)
+	completed = true
+	return false
+}
+
+func (w *Window) dispatchTextEvent(s string) {
+	r := &w.input
+	t := r.tree()
+	if t == nil || r.dispatchRevoked() || s == "" {
+		return
+	}
+	if !utf8.ValidString(s) {
+		w.reportWindowError(errInvalidUTF8Text)
+		return
+	}
+	fn := r.resolveLiveEditable(w.focus.nodeID)
+	if fn == nil || fn.cold.editable.spec.ReadOnly {
+		return
+	}
+	merge := editMergeNone
+	if utf8.RuneCountInString(s) == 1 {
+		r0, _ := utf8.DecodeRuneInString(s)
+		if !text.IsLineBreak(r0) && !unicode.IsControl(r0) && !unicode.IsSpace(r0) {
+			merge = editMergeInsert
+		}
+	}
+	w.applyEditableInsert(t, fn.id, s, merge)
+}
+
+func (w *Window) fireEditableCallbacks(t *treeStore, targetID NodeID, state *TextFieldState, textChanged, selChanged bool) {
+	r := &w.input
+	if !textChanged && !selChanged {
+		return
+	}
+	if textChanged && w.focus.activeEdit.nodeID == targetID && w.focus.activeEdit.state == state {
+		w.focus.activeEdit.editedSinceFocus = true
+	}
+	if textChanged {
+		fn := r.resolveLiveEditable(targetID)
+		if fn != nil && fn.cold.editable.spec.OnChange != nil {
+			cb := fn.cold.editable.spec.OnChange
+			val := state.text
+			r.withNodeEventCx(t, fn, func(cx *Cx) {
+				cb(cx, val)
+			})
+		}
+	}
+	if !selChanged || r.dispatchRevoked() {
+		return
+	}
+	fn := r.resolveLiveEditable(targetID)
+	if fn != nil && fn.cold.editable.spec.OnSelectionChange != nil {
+		cb := fn.cold.editable.spec.OnSelectionChange
+		sel := state.sel
+		r.withNodeEventCx(t, fn, func(cx *Cx) {
+			cb(cx, sel)
+		})
+	}
+}
+
+func (w *Window) applyEditableEdit(t *treeStore, targetID NodeID, rng TextRange, inserted string, merge editMergeKind) bool {
+	fn := w.input.resolveLiveEditable(targetID)
+	if fn == nil {
+		return false
+	}
+	ec := fn.cold.editable
+	if ec.spec.ReadOnly {
+		return true
+	}
+	state := ec.state
+	tChanged, sChanged, accepted, err := state.applyFilteredEdit(rng, inserted, ec.spec.InputFilter, ec.spec.LineLimits.isMulti(), merge)
+	if err != nil {
+		w.reportWindowError(err)
+		return true
+	}
+	if !accepted {
+		return true
+	}
+	w.fireEditableCallbacks(t, targetID, state, tChanged, sChanged)
+	return true
+}
+
+func (w *Window) applyEditableInsert(t *treeStore, targetID NodeID, inserted string, merge editMergeKind) bool {
+	fn := w.input.resolveLiveEditable(targetID)
+	if fn == nil {
+		return false
+	}
+	rng := fn.cold.editable.state.sel.Range()
+	return w.applyEditableEdit(t, targetID, rng, inserted, merge)
+}
+
+func (w *Window) applyEditableSelection(t *treeStore, targetID NodeID, nextSel TextSelection, nextAff text.Affinity) {
+	fn := w.input.resolveLiveEditable(targetID)
+	if fn == nil {
+		return
+	}
+	state := fn.cold.editable.state
+	state.breakUndoCoalescing()
+	nextSel = clampAndSnapSelection(state.text, nextSel)
+	if nextSel == state.sel && nextAff == state.affinity {
+		return
+	}
+	selChanged := nextSel != state.sel
+	state.sel = nextSel
+	state.affinity = nextAff
+	if selChanged {
+		state.notifyDeps(false, true, false)
+		w.fireEditableCallbacks(t, targetID, state, false, true)
+	}
+}
+
+func (w *Window) dispatchKeyL15Editable(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent) bool {
+	if w.input.dispatchRevoked() || w.focus.pendingSeq != focusSeqBefore {
+		return false
+	}
+	fn := w.input.resolveLiveEditable(focusedID)
+	if fn == nil {
+		return false
+	}
+	ec := fn.cold.editable
+	mod := modKeyForOS(runtime.GOOS)
+	word := wordModForOS(runtime.GOOS)
+	if ev.Modifiers == mod {
+		if consumed := w.handleEditableModKey(t, fn, ec, ev.Key); consumed {
+			return true
+		}
+	}
+	if ev.Modifiers == mod|ModifierShift && ev.Key == "z" {
+		if !ec.spec.ReadOnly {
+			w.applyEditableUndoRedo(t, fn.id, ec.state, true)
+		}
+		return true
+	}
+	if handled := w.handleEditableNavOrEditKey(t, fn, ec, ev, mod, word); handled {
+		return true
+	}
+	if ev.Text != "" && (ev.Modifiers == ModifierNone || ev.Modifiers == ModifierShift) {
+		if ec.spec.ReadOnly || !utf8.ValidString(ev.Text) {
+			return true
+		}
+		r0, sz := utf8.DecodeRuneInString(ev.Text)
+		if sz == len(ev.Text) && (text.IsLineBreak(r0) || unicode.IsControl(r0)) {
+			return true
+		}
+		merge := editMergeNone
+		if sz == len(ev.Text) && !unicode.IsSpace(r0) {
+			merge = editMergeInsert
+		}
+		return w.applyEditableInsert(t, fn.id, ev.Text, merge)
+	}
+	return false
+}
+
+func (w *Window) handleEditableModKey(t *treeStore, fn *RenderNode, ec *editableCold, key KeyName) bool {
+	state := ec.state
+	switch key {
+	case "a":
+		w.applyEditableSelection(t, fn.id, TextSelection{Anchor: 0, Focus: len(state.text)}, text.AffinityStrong)
+		return true
+	case "c":
+		if !state.sel.Collapsed() && w.app != nil {
+			r := state.sel.Range()
+			w.app.clipboard.write(state.text[r.Start:r.End])
+		}
+		return true
+	case "x":
+		if ec.spec.ReadOnly || state.sel.Collapsed() {
+			return true
+		}
+		r := state.sel.Range()
+		if w.app != nil {
+			w.app.clipboard.write(state.text[r.Start:r.End])
+		}
+		w.applyEditableEdit(t, fn.id, r, "", editMergeNone)
+		return true
+	case "v":
+		if ec.spec.ReadOnly {
+			return true
+		}
+		w.handleEditablePaste(t, fn, ec)
+		return true
+	case "z":
+		if !ec.spec.ReadOnly {
+			w.applyEditableUndoRedo(t, fn.id, state, false)
+		}
+		return true
+	case "y":
+		if runtime.GOOS != "darwin" && !ec.spec.ReadOnly {
+			w.applyEditableUndoRedo(t, fn.id, state, true)
+			return true
+		}
+		return false
+	case KeyEnter:
+		if ec.spec.LineLimits.isMulti() && ec.spec.OnSubmit != nil {
+			cb := ec.spec.OnSubmit
+			w.input.withNodeEventCx(t, fn, cb)
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *Window) handleEditablePaste(t *treeStore, fn *RenderNode, ec *editableCold) {
+	clip := ""
+	if w.app != nil {
+		clip = w.app.clipboard.read()
+	}
+	if ec.spec.OnPaste != nil {
+		cb := ec.spec.OnPaste
+		handled := false
+		w.input.withNodeEventCx(t, fn, func(cx *Cx) {
+			handled = cb(cx, PasteEvent{Text: clip})
+		})
+		if handled || w.input.dispatchRevoked() || w.input.resolveLiveEditable(fn.id) == nil {
+			return
+		}
+	}
+	if clip != "" {
+		w.applyEditableInsert(t, fn.id, clip, editMergeNone)
+	}
+}
+
+func (w *Window) applyEditableUndoRedo(t *treeStore, targetID NodeID, state *TextFieldState, redo bool) {
+	oldText, oldSel := state.text, state.sel
+	var ok bool
+	if redo {
+		ok = state.Redo()
+	} else {
+		ok = state.Undo()
+	}
+	if !ok {
+		return
+	}
+	w.fireEditableCallbacks(t, targetID, state, state.text != oldText, state.sel != oldSel)
+}
+
+func (w *Window) handleEditableNavOrEditKey(t *treeStore, fn *RenderNode, ec *editableCold, ev KeyEvent, mod, word Modifiers) bool {
+	switch ev.Key {
+	case KeyBackspace:
+		return w.handleEditableDelete(t, fn.id, ec, false, ev.Modifiers, word)
+	case KeyDelete:
+		return w.handleEditableDelete(t, fn.id, ec, true, ev.Modifiers, word)
+	case KeyEnter:
+		if ev.Modifiers != ModifierNone {
+			return false
+		}
+		if ec.spec.LineLimits.isMulti() {
+			if !ec.spec.ReadOnly {
+				w.applyEditableInsert(t, fn.id, "\n", editMergeNone)
+			}
+			return true
+		}
+		if ec.spec.OnSubmit != nil {
+			cb := ec.spec.OnSubmit
+			w.input.withNodeEventCx(t, fn, cb)
+		}
+		return true
+	case KeyTab:
+		if ev.Modifiers == ModifierNone && !ec.spec.ReadOnly && ec.spec.AcceptsTab {
+			w.applyEditableInsert(t, fn.id, "\t", editMergeNone)
+			return true
+		}
+		return false
+	case KeyLeft, KeyRight:
+		return w.handleEditableHorizMove(t, fn.id, ec, ev.Key == KeyRight, ev.Modifiers, word)
+	case KeyHome, KeyEnd:
+		return w.handleEditableHomeEnd(t, fn.id, ec, ev.Key == KeyEnd, ev.Modifiers, mod)
+	case KeyUp, KeyDown:
+		return w.handleEditableVertMove(t, fn.id, ec, ev.Key == KeyDown, ev.Modifiers)
+	default:
+		return false
+	}
+}
+
+func (w *Window) handleEditableDelete(t *treeStore, targetID NodeID, ec *editableCold, forward bool, mods, word Modifiers) bool {
+	if mods != ModifierNone && mods != ModifierShift && mods != word && mods != ModifierCommand {
+		return false
+	}
+	if ec.spec.ReadOnly {
+		return true
+	}
+	state := ec.state
+	if !state.sel.Collapsed() {
+		return w.applyEditableEdit(t, targetID, state.sel.Range(), "", editMergeNone)
+	}
+	pos := state.sel.Focus
+	merge := editMergeNone
+	var rng TextRange
+	if forward {
+		var end int
+		switch mods {
+		case word:
+			end = nextWordBoundary(state.text, pos)
+		case ModifierCommand:
+			_, end = currentHardLineBounds(state.text, pos)
+		default:
+			end = text.NextGrapheme(state.text, pos)
+			merge = editMergeDelete
+		}
+		rng = TextRange{Start: pos, End: end}
+	} else {
+		var start int
+		switch mods {
+		case word:
+			start = prevWordBoundary(state.text, pos)
+		case ModifierCommand:
+			start, _ = currentHardLineBounds(state.text, pos)
+		default:
+			start = text.PrevGrapheme(state.text, pos)
+			merge = editMergeBackspace
+		}
+		rng = TextRange{Start: start, End: pos}
+	}
+	if rng.Empty() {
+		return true
+	}
+	return w.applyEditableEdit(t, targetID, rng, "", merge)
+}
+
+func (w *Window) handleEditableHorizMove(t *treeStore, targetID NodeID, ec *editableCold, right bool, mods, word Modifiers) bool {
+	shift := mods&ModifierShift != 0
+	base := mods &^ ModifierShift
+	if base != ModifierNone && base != word && !(base == ModifierCommand && runtime.GOOS == "darwin") {
+		return false
+	}
+	state := ec.state
+	if !shift && base == ModifierNone && !state.sel.Collapsed() {
+		rng := state.sel.Range()
+		target := rng.Start
+		if right {
+			target = rng.End
+		}
+		w.applyEditableSelection(t, targetID, CollapsedSelection(target), text.AffinityStrong)
+		return true
+	}
+	pos := state.sel.Focus
+	var next int
+	switch {
+	case base == ModifierCommand && runtime.GOOS == "darwin":
+		next = editableLineEdge(ec, pos, state.affinity, right)
+	case base == word:
+		if right {
+			next = nextWordBoundary(state.text, pos)
+		} else {
+			next = prevWordBoundary(state.text, pos)
+		}
+	case right:
+		next = text.NextGrapheme(state.text, pos)
+	default:
+		next = text.PrevGrapheme(state.text, pos)
+	}
+	anchor := next
+	if shift {
+		anchor = state.sel.Anchor
+	}
+	w.applyEditableSelection(t, targetID, TextSelection{Anchor: anchor, Focus: next}, text.AffinityStrong)
+	return true
+}
+
+func (w *Window) handleEditableHomeEnd(t *treeStore, targetID NodeID, ec *editableCold, toEnd bool, mods, mod Modifiers) bool {
+	shift := mods&ModifierShift != 0
+	base := mods &^ ModifierShift
+	if base != ModifierNone && base != mod {
+		return false
+	}
+	state := ec.state
+	var next int
+	if base == mod || !ec.spec.LineLimits.isMulti() {
+		if toEnd {
+			next = len(state.text)
+		}
+	} else {
+		next = editableLineEdge(ec, state.sel.Focus, state.affinity, toEnd)
+	}
+	anchor := next
+	if shift {
+		anchor = state.sel.Anchor
+	}
+	w.applyEditableSelection(t, targetID, TextSelection{Anchor: anchor, Focus: next}, text.AffinityStrong)
+	return true
+}
+
+func (w *Window) handleEditableVertMove(t *treeStore, targetID NodeID, ec *editableCold, down bool, mods Modifiers) bool {
+	if mods != ModifierNone && mods != ModifierShift {
+		return false
+	}
+	shift := mods&ModifierShift != 0
+	state := ec.state
+	next := 0
+	aff := text.AffinityStrong
+	if ec.spec.LineLimits.isMulti() && ec.blocks != nil {
+		dir := -1
+		if down {
+			dir = 1
+		}
+		next, aff = ec.blocks.Vertical(state.sel.Focus, state.affinity, dir, nil)
+	} else if down {
+		next = len(state.text)
+	}
+	anchor := next
+	if shift {
+		anchor = state.sel.Anchor
+	}
+	w.applyEditableSelection(t, targetID, TextSelection{Anchor: anchor, Focus: next}, aff)
+	return true
+}
+
+func editableLineEdge(ec *editableCold, pos int, aff text.Affinity, toEnd bool) int {
+	if ec.spec.LineLimits.isMulti() && ec.blocks != nil {
+		start, end := ec.blocks.LineBounds(pos, aff)
+		if toEnd {
+			return end
+		}
+		return start
+	}
+	if !ec.spec.LineLimits.isMulti() {
+		if toEnd {
+			return len(ec.state.text)
+		}
+		return 0
+	}
+	start, end := currentHardLineBounds(ec.state.text, pos)
+	if toEnd {
+		return end
+	}
+	return start
+}
+
+func currentHardLineBounds(s string, pos int) (start, end int) {
+	pos = alignOffsetToRuneStart(s, pos)
+	start = pos
+	for start > 0 {
+		r, sz := utf8.DecodeLastRuneInString(s[:start])
+		if text.IsLineBreak(r) {
+			break
+		}
+		start -= sz
+	}
+	end = pos
+	for end < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[end:])
+		if text.IsLineBreak(r) {
+			break
+		}
+		end += sz
+	}
+	return start, end
+}
+
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func prevWordBoundary(s string, pos int) int {
+	pos = alignOffsetToRuneStart(s, pos)
+	for pos > 0 {
+		r, sz := utf8.DecodeLastRuneInString(s[:pos])
+		if isWordRune(r) {
+			break
+		}
+		pos -= sz
+	}
+	for pos > 0 {
+		r, sz := utf8.DecodeLastRuneInString(s[:pos])
+		if !isWordRune(r) {
+			break
+		}
+		pos -= sz
+	}
+	return pos
+}
+
+func nextWordBoundary(s string, pos int) int {
+	pos = alignOffsetToRuneStart(s, pos)
+	for pos < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[pos:])
+		if isWordRune(r) {
+			break
+		}
+		pos += sz
+	}
+	for pos < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[pos:])
+		if !isWordRune(r) {
+			break
+		}
+		pos += sz
+	}
+	return pos
+}

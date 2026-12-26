@@ -260,7 +260,7 @@ func (fs *FontSystem) shape(s string, styles []Run, st Style) *shaped {
 	}
 
 	var pen int64
-	items := fs.itemize(text, graph, styleOf, chains, logical, sh.levels)
+	items := fs.itemize(sh.runes, text, graph, styleOf, chains, logical, sh.levels)
 	if fs.closed {
 		return nil
 	}
@@ -584,19 +584,21 @@ func IsLineBreak(r rune) bool {
 // were the whole text (ADR-094, D3483). So a paragraph shapes the same in
 // a Layout of the whole text as on its own in Blocks, and a combining mark
 // after a break starts a run instead of joining the previous one.
-func (fs *FontSystem) itemize(text []rune, graph []bool, styleOf []uint32, chains []*chain, logical []float64, levels []int8) []run {
+func (fs *FontSystem) itemize(raw, text []rune, graph []bool, styleOf []uint32, chains []*chain, logical []float64, levels []int8) []run {
 	var runs []run
 	ctx, first := 0, 0 // start of the text after the last break, and its first run
+	prevCtrl := false
 	for a := 0; a < len(text); {
 		b := a + 1
 		for b < len(text) && !graph[b] {
 			b++
 		}
-		if IsLineBreak(text[a]) {
+		if IsLineBreak(raw[a]) {
 			for i := first; i < len(runs); i++ {
 				runs[i].ctxEnd = a
 			}
 			ctx, first = b, len(runs)
+			prevCtrl = false
 			a = b
 			continue
 		}
@@ -609,6 +611,27 @@ func (fs *FontSystem) itemize(text []rune, graph []bool, styleOf []uint32, chain
 		if fs.closed {
 			return nil
 		}
+		if unicode.IsControl(raw[a]) {
+			if !prevCtrl {
+				for i := first; i < len(runs); i++ {
+					runs[i].ctxEnd = a
+				}
+			}
+			if k := len(runs) - 1; prevCtrl && k >= 0 && runs[k].face == face && runs[k].style == style && runs[k].level == level {
+				runs[k].end = b
+				runs[k].ctxEnd = b
+			} else {
+				runs = append(runs, run{
+					start: a, end: b, ctxStart: a, ctxEnd: b,
+					face: face, script: language.Latin, style: style, level: level,
+				})
+			}
+			ctx, first = b, len(runs)
+			prevCtrl = true
+			a = b
+			continue
+		}
+		prevCtrl = false
 		sc := graphemeScript(text[a:b])
 		if k := len(runs) - 1; k >= first && runs[k].face == face && runs[k].style == style && runs[k].level == level &&
 			(!strong(sc) || !strong(runs[k].script) || runs[k].script == sc) {

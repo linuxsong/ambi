@@ -329,6 +329,7 @@ func (a *App) closeApp() {
 	clear(a.pendingOnErrors)
 	a.pendingOnErrors = nil
 	a.pendingOnErrorDropped = 0
+	a.clipboard.clear()
 	a.postMu.Unlock()
 	for _, w := range slices.Clone(a.windows) {
 		if w != nil {

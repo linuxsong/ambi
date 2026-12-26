@@ -65,6 +65,13 @@ type preFrameFocusSnapshot struct {
 	tabAnchor         NodeID
 }
 
+type activeEditSession struct {
+	nodeID           NodeID
+	state            *TextFieldState
+	onEditEnd        func(cx *Cx, ev EditEndEvent)
+	editedSinceFocus bool
+}
+
 type focusState struct {
 	nodeID            NodeID
 	focusVisible      bool
@@ -73,6 +80,7 @@ type focusState struct {
 	pendingSeq        uint64
 	overlayStack      []overlayFocusEntry
 	snap              preFrameFocusSnapshot
+	activeEdit        activeEditSession
 }
 
 func canReceiveFocus(_ *treeStore, n *RenderNode) bool {
@@ -889,21 +897,83 @@ func (w *Window) settleFocusOnCommit(root *RenderNode) {
 	w.releasePreFrameFocusSnapshot()
 	recordRovingFocus(tree, curFocus)
 
-	if curFocus == startFocus && curVisible == startVisible {
+	if curFocus != startFocus || curVisible != startVisible {
+		f.nodeID = curFocus
+		f.focusVisible = curVisible
+
+		const focusDirty = dirtyStyle | dirtyPaint | dirtySummary | dirtySemantics
+		if oldNode := tree.arena.resolve(startFocus); oldNode != nil && oldNode.id != curFocus {
+			oldNode.flags &^= flagHasFocus
+			tree.markDirty(oldNode, focusDirty)
+		}
+		if newNode := tree.arena.resolve(curFocus); newNode != nil {
+			newNode.flags |= flagHasFocus
+			tree.markDirty(newNode, focusDirty)
+		}
+	}
+	w.migrateActiveEditSession(tree, root, curFocus)
+}
+
+func (w *Window) migrateActiveEditSession(tree *treeStore, root *RenderNode, curFocus NodeID) {
+	f := &w.focus
+	old := f.activeEdit
+	var newEditNode NodeID
+	var newState *TextFieldState
+	var newOnEditEnd func(cx *Cx, ev EditEndEvent)
+	if n := tree.arena.resolve(curFocus); n != nil && n.flags&flagDead == 0 && n.kind == kindEditableText && n.cold != nil && n.cold.editable != nil && n.cold.editable.state != nil {
+		newEditNode = n.id
+		newState = n.cold.editable.state
+		newOnEditEnd = n.cold.editable.spec.OnEditEnd
+	}
+	if old.nodeID == newEditNode && old.state == newState {
+		f.activeEdit.onEditEnd = newOnEditEnd
 		return
 	}
-	f.nodeID = curFocus
-	f.focusVisible = curVisible
-
-	const focusDirty = dirtyStyle | dirtyPaint | dirtySummary | dirtySemantics
-	if oldNode := tree.arena.resolve(startFocus); oldNode != nil && oldNode.id != curFocus {
-		oldNode.flags &^= flagHasFocus
-		tree.markDirty(oldNode, focusDirty)
+	if old.state != nil {
+		old.state.breakUndoCoalescing()
 	}
-	if newNode := tree.arena.resolve(curFocus); newNode != nil {
-		newNode.flags |= flagHasFocus
-		tree.markDirty(newNode, focusDirty)
+	if old.nodeID != 0 && old.nodeID != newEditNode {
+		if oldN := tree.arena.resolve(old.nodeID); oldN != nil && oldN.flags&flagDead == 0 {
+			tree.editableNeedsResolve = true
+			tree.markDirty(oldN, dirtyStyle|dirtyPaint)
+		}
 	}
+	if newEditNode != 0 && newEditNode != old.nodeID {
+		if newN := tree.arena.resolve(newEditNode); newN != nil && newN.flags&flagDead == 0 {
+			tree.editableNeedsResolve = true
+			tree.markDirty(newN, dirtyStyle|dirtyPaint)
+		}
+	}
+	f.activeEdit = activeEditSession{
+		nodeID:    newEditNode,
+		state:     newState,
+		onEditEnd: newOnEditEnd,
+	}
+	if old.onEditEnd == nil || w.pipeline == nil {
+		return
+	}
+	cb := old.onEditEnd
+	changed := old.editedSinceFocus
+	oldID := old.nodeID
+	now := w.pipeline.now
+	w.pipeline.enqueuePostEvent(func() {
+		if w.closed {
+			return
+		}
+		baseCx := tree.baseCx()
+		baseCx.now = now
+		target := tree.arena.resolve(oldID)
+		if target == nil || target.flags&flagDead != 0 {
+			target = root
+		}
+		var cx *Cx
+		if target != nil && target.flags&flagDead == 0 {
+			cx = tree.buildNodeCx(target, baseCx)
+		} else {
+			cx = baseCx
+		}
+		cb(cx, EditEndEvent{Changed: changed})
+	})
 }
 
 func focusRingVisibleFor(n *RenderNode, th *Theme, focusVisible bool) bool {

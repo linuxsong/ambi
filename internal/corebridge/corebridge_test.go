@@ -78,17 +78,24 @@ func (h *dummyHeadless) InspectPath(string) (InspectInfo, error) { return Inspec
 func (h *dummyHeadless) HitTest(float32, float32) (uint64, bool) { return 0, false }
 func (h *dummyHeadless) SendPointer(ev PointerInput)             { h.pointers = append(h.pointers, ev) }
 func (h *dummyHeadless) SendKey(ev KeyInput)                     { h.keys = append(h.keys, ev) }
-func (h *dummyHeadless) SetWindowActive(active bool)             { h.active = append(h.active, active) }
-func (h *dummyHeadless) FocusedNode() uint64                     { return 0 }
-func (h *dummyHeadless) FocusVisible() bool                      { return false }
-func (h *dummyHeadless) FocusOrder() []uint64                    { return h.order }
-func (h *dummyHeadless) Focus(uint64)                            {}
-func (h *dummyHeadless) Blur()                                   {}
-func (h *dummyHeadless) Settle()                                 {}
-func (h *dummyHeadless) Advance(d time.Duration)                 { h.advanced = append(h.advanced, d) }
-func (h *dummyHeadless) Animating() bool                         { return h.animating }
-func (h *dummyHeadless) Counters() FrameCounters                 { return FrameCounters{} }
-func (h *dummyHeadless) VerifyIncremental() error                { return nil }
+func (h *dummyHeadless) SendText(string)                         {}
+func (h *dummyHeadless) FieldText(string) (string, int, int, bool) {
+	return "", 0, 0, false
+}
+func (h *dummyHeadless) FieldTextPath(string) (string, int, int, bool) {
+	return "", 0, 0, false
+}
+func (h *dummyHeadless) SetWindowActive(active bool) { h.active = append(h.active, active) }
+func (h *dummyHeadless) FocusedNode() uint64         { return 0 }
+func (h *dummyHeadless) FocusVisible() bool          { return false }
+func (h *dummyHeadless) FocusOrder() []uint64        { return h.order }
+func (h *dummyHeadless) Focus(uint64)                {}
+func (h *dummyHeadless) Blur()                       {}
+func (h *dummyHeadless) Settle()                     {}
+func (h *dummyHeadless) Advance(d time.Duration)     { h.advanced = append(h.advanced, d) }
+func (h *dummyHeadless) Animating() bool             { return h.animating }
+func (h *dummyHeadless) Counters() FrameCounters     { return FrameCounters{} }
+func (h *dummyHeadless) VerifyIncremental() error    { return nil }
 
 func dummyExtractor() Extractor {
 	return Extractor{

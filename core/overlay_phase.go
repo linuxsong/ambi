@@ -46,18 +46,19 @@ type overlayCold struct {
 }
 
 type overlayScratch struct {
-	queue         []*RenderNode
-	nextQueue     []*RenderNode
-	dfs           []NodeID
-	placedOrder   []NodeID
-	deactivated   []NodeID
-	frameGKs      map[GlobalKey]NodeID
-	frameRefs     map[*Ref]NodeID
-	ovPendingRefs map[*Ref]NodeID
-	ovProcessed   map[NodeID]struct{}
-	placedReady   map[NodeID]struct{}
-	pendingSet    map[NodeID]struct{}
-	cleanVerified map[NodeID]struct{}
+	queue          []*RenderNode
+	nextQueue      []*RenderNode
+	dfs            []NodeID
+	placedOrder    []NodeID
+	deactivated    []NodeID
+	frameGKs       map[GlobalKey]NodeID
+	frameRefs      map[*Ref]NodeID
+	ovPendingRefs  map[*Ref]NodeID
+	seenTextStates map[*TextFieldState]NodeID
+	ovProcessed    map[NodeID]struct{}
+	placedReady    map[NodeID]struct{}
+	pendingSet     map[NodeID]struct{}
+	cleanVerified  map[NodeID]struct{}
 }
 
 func (s *overlayScratch) resetFast() {
@@ -77,6 +78,9 @@ func (s *overlayScratch) ensureMaps() {
 	}
 	if s.ovPendingRefs == nil {
 		s.ovPendingRefs = make(map[*Ref]NodeID)
+	}
+	if s.seenTextStates == nil {
+		s.seenTextStates = make(map[*TextFieldState]NodeID)
 	}
 	if s.ovProcessed == nil {
 		s.ovProcessed = make(map[NodeID]struct{})
@@ -103,6 +107,7 @@ func (s *overlayScratch) clearAll() {
 	clear(s.frameGKs)
 	clear(s.frameRefs)
 	clear(s.ovPendingRefs)
+	clear(s.seenTextStates)
 	clear(s.ovProcessed)
 	clear(s.placedReady)
 	clear(s.pendingSet)
@@ -144,6 +149,9 @@ type presentRestartState struct {
 	phase1Refs            map[*Ref]NodeID
 	phase1RefsPending     bool
 	needLiveRefCommit     bool
+	phase1TextStates      map[*TextFieldState]NodeID
+	phase1TextPending     bool
+	needLiveTextCommit    bool
 	fastPathPanic         *fastPathPanic
 	mainLayoutsChanged    bool
 	overlayLayoutsChanged bool
@@ -227,6 +235,9 @@ func (st *presentRestartState) markNeedLiveRefCommit() {
 	st.needLiveRefCommit = true
 	st.phase1RefsPending = false
 	st.phase1Refs = nil
+	st.needLiveTextCommit = true
+	st.phase1TextPending = false
+	st.phase1TextStates = nil
 }
 
 func (st *presentRestartState) clearFastPathPanicForOverlay(ovID NodeID) {
@@ -263,8 +274,23 @@ func (p *framePipeline) commitFinalFrameRefs(root *RenderNode, st *presentRestar
 	st.phase1Refs = nil
 }
 
+func (p *framePipeline) commitFinalFrameTextHosts(root *RenderNode, st *presentRestartState) {
+	if st == nil {
+		return
+	}
+	if st.needLiveTextCommit {
+		p.tree.commitLiveTextFieldHosts(root)
+	} else if st.phase1TextPending {
+		p.tree.commitTextFieldHosts(st.phase1TextStates)
+	}
+	st.needLiveTextCommit = false
+	st.phase1TextPending = false
+	st.phase1TextStates = nil
+}
+
 func (p *framePipeline) commitFinalFrameState(root *RenderNode, st *presentRestartState) {
 	p.commitFinalFrameRefs(root, st)
+	p.commitFinalFrameTextHosts(root, st)
 	if !p.verifyOnly && p.win != nil {
 		p.commitFinalOverlayOpenSeqs(st)
 	}
@@ -394,6 +420,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		if st.trackOracle {
 			st.oracleSummaryDone = true
 		}
+		p.resolveEditableFrames(root, st.scale)
 		if st.skipPaint {
 			p.render.visualStale = true
 			finalRoot := p.tree.rootNode()
@@ -987,6 +1014,9 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 	for r, id := range s.frameRefs {
 		localSt.recordSeenRef(r, id)
 	}
+	for ts, id := range s.seenTextStates {
+		localSt.recordSeenTextState(ts, id)
+	}
 	sub := ovNode.cold.buildSub
 	rec := sub.beginRecord()
 	committed := false
@@ -1048,6 +1078,11 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 		if t.arena.resolve(id) != nil {
 			s.frameRefs[r] = id
 			s.ovPendingRefs[r] = id
+		}
+	}
+	for ts, id := range localSt.seenTextStates {
+		if t.arena.resolve(id) != nil {
+			s.seenTextStates[ts] = id
 		}
 	}
 	ov.ovDirty &^= ovDirtySpec | ovDirtyContent | ovDirtySubReconcile
@@ -1127,6 +1162,9 @@ func (p *framePipeline) purgeSubtreeFromOverlayMaps(roots []*RenderNode, s *over
 				delete(s.ovPendingRefs, r)
 			}
 		}
+		if ts := nodeTextFieldState(n); ts != nil && s.seenTextStates[ts] == n.id {
+			delete(s.seenTextStates, ts)
+		}
 		if n.isOverlayHost() {
 			delete(s.placedReady, n.id)
 			delete(s.ovProcessed, n.id)
@@ -1159,6 +1197,15 @@ func (p *framePipeline) scanLayerForOverlaySeed(n *RenderNode, s *overlayScratch
 			panic(errDuplicateRef)
 		}
 		s.frameRefs[r] = n.id
+	}
+	if ts := nodeTextFieldState(n); ts != nil {
+		if prev, dup := s.seenTextStates[ts]; dup && prev != n.id {
+			panic(errDupTextFieldState)
+		}
+		if p.tree.textFieldStateOwnerConflict(ts) {
+			panic(errDupTextFieldState)
+		}
+		s.seenTextStates[ts] = n.id
 	}
 	if n.isOverlayHost() {
 		if queueOverlays {

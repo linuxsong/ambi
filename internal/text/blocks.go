@@ -78,10 +78,12 @@ func (fs *FontSystem) NewBlocks(s string, runs []Run, st Style, opt LayoutOption
 	return b
 }
 
-// blocksOptions normalizes opt for Blocks: wrapped and never truncated.
+// blocksOptions normalizes opt for Blocks: never truncated, and wrapped unless
+// NoHangTrailingSpace is set with unbounded MaxWidth.
 func blocksOptions(opt LayoutOptions) LayoutOptions {
+	noHang := opt.NoHangTrailingSpace
 	opt = opt.normalize()
-	opt.Wrap = true
+	opt.Wrap = !(noHang && opt.MaxWidth <= 0)
 	opt.MaxLines, opt.Ellipsis = 0, false
 	return opt
 }

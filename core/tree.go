@@ -15,6 +15,8 @@ type subscriberKind uint8
 const (
 	subReconcile subscriberKind = iota
 	subPaint
+	subEditableText
+	subEditableSelection
 )
 
 type nodeSubscriber struct {
@@ -60,6 +62,15 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 			flag = dirtyReconcile
 		}
 		s.tree.markDirty(target, flag)
+	case subEditableText:
+		if target.layoutID != invalidLayoutID && s.tree.layout != nil {
+			s.tree.layout.MarkDirty(target.layoutID)
+		}
+		s.tree.editableNeedsResolve = true
+		s.tree.markDirty(target, dirtyLayout|dirtyPaint)
+	case subEditableSelection:
+		s.tree.editableNeedsResolve = true
+		s.tree.markDirty(target, dirtyPaint)
 	default:
 		panic("core: invalid subscriberKind")
 	}
@@ -417,34 +428,44 @@ type scopedGlobalKey struct {
 	key       GlobalKey
 }
 
+type textFieldHostEntry struct {
+	nodeID  NodeID
+	textSub *nodeSubscriber
+	selSub  *nodeSubscriber
+}
+
 // treeStore owns the live RenderNode arena, root subscription, GlobalKey table,
 // external ID index, and scope dependency roots for a single tree instance.
 type treeStore struct {
-	app                *App
-	win                *Window
-	arena              nodeArena
-	layout             *layout.Tree
-	root               NodeID
-	rootSub            *nodeSubscriber
-	globalKeys         map[scopedGlobalKey]NodeID
-	overlays           []NodeID
-	overlayHostCount   int
-	refs               map[*Ref]NodeID
-	verifySourceTree   *treeStore
-	verifyMainToRef    map[NodeID]NodeID
-	verifyFocusVisible bool
-	ids                idIndex
-	themeDep           *sourceCore
-	layoutDirDep       *sourceCore
-	defaultEnvDeps     map[uint32]*sourceCore
-	nodeErrors         []error
-	fullDirtySeq       uint64
-	windowDir          LayoutDirection
-	allowDuplicateIDs  bool
-	actionsDirty       bool
-	anim               animClockState
-	leafMeasureHook    func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
-	beforePaintNode    func(*scene.Scene, *RenderNode)
+	app                  *App
+	win                  *Window
+	arena                nodeArena
+	layout               *layout.Tree
+	root                 NodeID
+	rootSub              *nodeSubscriber
+	globalKeys           map[scopedGlobalKey]NodeID
+	overlays             []NodeID
+	overlayHostCount     int
+	refs                 map[*Ref]NodeID
+	textFieldHosts       map[*TextFieldState]textFieldHostEntry
+	editableNodeCount    int
+	editableNeedsResolve bool
+	verifyWindowActive   bool
+	verifySourceTree     *treeStore
+	verifyMainToRef      map[NodeID]NodeID
+	verifyFocusVisible   bool
+	ids                  idIndex
+	themeDep             *sourceCore
+	layoutDirDep         *sourceCore
+	defaultEnvDeps       map[uint32]*sourceCore
+	nodeErrors           []error
+	fullDirtySeq         uint64
+	windowDir            LayoutDirection
+	allowDuplicateIDs    bool
+	actionsDirty         bool
+	anim                 animClockState
+	leafMeasureHook      func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
+	beforePaintNode      func(*scene.Scene, *RenderNode)
 }
 
 func newTreeStore(app *App) *treeStore {
@@ -935,6 +956,171 @@ func (t *treeStore) pruneDeadRefs() {
 	t.commitRefs(next)
 }
 
+func (t *treeStore) textFieldStateOwnerConflict(s *TextFieldState) bool {
+	if s == nil || s.ownerApp == nil || s.ownerApp == t.app {
+		// Still check whether another live window/tree in the same App already hosts s.
+		if s == nil || s.ownerApp == nil || t == nil {
+			return false
+		}
+		for _, w := range s.ownerApp.windows {
+			if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
+				continue
+			}
+			other := w.pipeline.tree
+			if other == t || other == t.verifySourceTree {
+				continue
+			}
+			if _, ok := other.textFieldHosts[s]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func nodeTextFieldState(n *RenderNode) *TextFieldState {
+	if n == nil || n.kind != kindEditableText || n.cold == nil || n.cold.editable == nil {
+		return nil
+	}
+	return n.cold.editable.state
+}
+
+// commitTextFieldHosts is the sole authoritative mutator of
+// treeStore.textFieldHosts and TextFieldState node subscriptions.
+// Phase 1 unsubscribes via oldEntry.textSub/selSub without relying on
+// arena.resolve, and clears committedState on surviving nodes before phase 2
+// rebinds so same-frame S1 <-> S2 swaps always succeed cleanly.
+func (t *treeStore) commitTextFieldHosts(nextStates map[*TextFieldState]NodeID) {
+	if t == nil || (len(t.textFieldHosts) == 0 && len(nextStates) == 0) {
+		return
+	}
+	if len(t.textFieldHosts) == len(nextStates) {
+		unchanged := true
+		for st, newID := range nextStates {
+			oldEntry, ok := t.textFieldHosts[st]
+			if !ok || oldEntry.nodeID != newID {
+				unchanged = false
+				break
+			}
+		}
+		if unchanged {
+			return
+		}
+	}
+	writeExternal := !t.arena.isVerifyArena && (t.app == nil || !t.app.isVerifyReadOnly())
+	// Phase 1: unsubscribe removed or moved entries without relying on arena.resolve,
+	// and clear committedState on surviving nodes so same-frame S1 <-> S2 swaps work.
+	for st, oldEntry := range t.textFieldHosts {
+		if newID, keep := nextStates[st]; keep && newID == oldEntry.nodeID {
+			continue
+		}
+		if writeExternal {
+			if oldEntry.textSub != nil {
+				st.textDep.src.subs.remove(oldEntry.textSub)
+			}
+			if oldEntry.selSub != nil {
+				st.selDep.src.subs.remove(oldEntry.selSub)
+			}
+		}
+		if oldNode := t.arena.resolve(oldEntry.nodeID); oldNode != nil && oldNode.cold != nil && oldNode.cold.editable != nil {
+			if oldNode.cold.editable.committedState == st {
+				oldNode.cold.editable.committedState = nil
+			}
+		}
+	}
+	if len(nextStates) == 0 {
+		t.textFieldHosts = nil
+		return
+	}
+	// Phase 2: retain unchanged entries and subscribe newly bound or moved ones.
+	nextHosts := make(map[*TextFieldState]textFieldHostEntry, len(nextStates))
+	for st, newID := range nextStates {
+		if oldEntry, ok := t.textFieldHosts[st]; ok && oldEntry.nodeID == newID {
+			nextHosts[st] = oldEntry
+			continue
+		}
+		entry := textFieldHostEntry{nodeID: newID}
+		if writeExternal {
+			st.initDeps()
+			st.bindApp(t.app, "EditableText")
+			entry.textSub = &nodeSubscriber{
+				tree:   t,
+				nodeID: newID,
+				kind:   subEditableText,
+				state:  computedClean,
+			}
+			entry.selSub = &nodeSubscriber{
+				tree:   t,
+				nodeID: newID,
+				kind:   subEditableSelection,
+				state:  computedClean,
+			}
+			st.textDep.src.subs.add(entry.textSub)
+			st.selDep.src.subs.add(entry.selSub)
+			if newNode := t.arena.resolve(newID); newNode != nil && newNode.cold != nil && newNode.cold.editable != nil {
+				newNode.cold.editable.committedState = st
+			}
+		}
+		nextHosts[st] = entry
+	}
+	t.textFieldHosts = nextHosts
+}
+
+func (t *treeStore) commitLiveTextFieldHosts(root *RenderNode) {
+	if t == nil {
+		return
+	}
+	if root == nil {
+		t.commitTextFieldHosts(nil)
+		return
+	}
+	var live map[*TextFieldState]NodeID
+	var walk func(n *RenderNode)
+	walk = func(n *RenderNode) {
+		if n == nil || n.flags&flagDead != 0 {
+			return
+		}
+		if st := nodeTextFieldState(n); st != nil {
+			if live == nil {
+				live = make(map[*TextFieldState]NodeID)
+			}
+			live[st] = n.id
+		}
+		if n.isOverlayHost() {
+			ov := n.overlayCold()
+			if ov == nil || ov.state != overlayActive {
+				return
+			}
+		}
+		for _, ch := range n.children {
+			walk(ch)
+		}
+	}
+	walk(root)
+	t.commitTextFieldHosts(live)
+}
+
+func (t *treeStore) pruneDeadTextFieldHosts() {
+	if t == nil || len(t.textFieldHosts) == 0 {
+		return
+	}
+	var next map[*TextFieldState]NodeID
+	for st, entry := range t.textFieldHosts {
+		if n := t.arena.resolve(entry.nodeID); n == nil || nodeTextFieldState(n) != st {
+			continue
+		}
+		if next == nil {
+			next = make(map[*TextFieldState]NodeID, len(t.textFieldHosts))
+		}
+		next[st] = entry.nodeID
+	}
+	if len(next) == len(t.textFieldHosts) {
+		return
+	}
+	t.commitTextFieldHosts(next)
+}
+
 func markNodeDead(t *treeStore, n *RenderNode) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
@@ -955,7 +1141,16 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		t.overlayHostCount--
 		t.removeOverlayID(n.id)
 	}
+	if n.kind == kindEditableText {
+		t.editableNodeCount--
+	}
 	if c := n.cold; c != nil {
+		if c.editable != nil {
+			c.editable.clearLayoutCache()
+			c.editable.leaf = nil
+			c.editable.committedState = nil
+			c.editable = nil
+		}
 		if c.globalKey.Valid() {
 			sgk := scopedGlobalKey{overlayID: nodeDomainOverlayID(n), key: c.globalKey}
 			if t.globalKeys[sgk] == n.id {

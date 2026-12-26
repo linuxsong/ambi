@@ -553,7 +553,8 @@ func needsPreFrameCold(src *RenderNode) bool {
 		c.overlay != nil ||
 		src.kind == kindOverlay ||
 		c.eachMap != nil ||
-		c.roving != nil
+		c.roving != nil ||
+		c.editable != nil
 }
 
 // clonePreFrameTree builds an isolated skeleton of mainTree carrying only
@@ -566,6 +567,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	refTree := newVerifyTreeStore(mainTree.app)
 	refTree.verifySourceTree = mainTree
 	refTree.verifyFocusVisible = mainTree.win != nil && mainTree.win.focus.focusVisible
+	refTree.verifyWindowActive = mainTree.win == nil || mainTree.win.active
 	refTree.windowDir = mainTree.windowDir
 	refTree.allowDuplicateIDs = mainTree.allowDuplicateIDs
 	mainRoot := mainTree.rootNode()
@@ -601,6 +603,9 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		dst.kind = src.kind
 		if src.kind == kindOverlay {
 			refTree.overlayHostCount++
+		}
+		if src.kind == kindEditableText {
+			refTree.editableNodeCount++
 		}
 		dst.prevBounds = src.prevBounds
 		dst.flags = src.flags & (flagMounted | oraclePreservedFlags)
@@ -672,6 +677,14 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 			}
 		}
 	}
+	if len(mainTree.textFieldHosts) > 0 {
+		refTree.textFieldHosts = make(map[*TextFieldState]textFieldHostEntry, len(mainTree.textFieldHosts))
+		for st, entry := range mainTree.textFieldHosts {
+			if rid, ok := idMap[entry.nodeID]; ok {
+				refTree.textFieldHosts[st] = textFieldHostEntry{nodeID: rid}
+			}
+		}
+	}
 	for _, pair := range eachPairs {
 		cloneEachMap(pair.src.cold.eachMap, pair.dst.cold, idMap)
 	}
@@ -704,6 +717,13 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 		dc.ref = sc.ref
 		if sc.roving != nil {
 			dc.roving = &rovingCold{opts: sc.roving.opts}
+		}
+		if sc.editable != nil {
+			dc.editable = &editableCold{
+				state:            sc.editable.state,
+				committedScrollX: sc.editable.committedScrollX,
+				frameScrollX:     sc.editable.committedScrollX,
+			}
 		}
 		if sc.comp != nil {
 			dc.comp = &componentSlot{
@@ -819,6 +839,7 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 		defer func() {
 			if !normalReturn {
 				refTree.pruneDeadRefs()
+				refTree.pruneDeadTextFieldHosts()
 			}
 		}()
 		refBaseCx := refTree.baseCx()
@@ -835,6 +856,8 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 			phase1Ran:           true,
 			phase1Refs:          st.seenRefs,
 			phase1RefsPending:   true,
+			phase1TextStates:    st.seenTextStates,
+			phase1TextPending:   true,
 			skipPaint:           skipPaint,
 			width:               width,
 			height:              height,
@@ -971,6 +994,9 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	if err := compareTreeRefs(mainTree, refTree, mainToRef); err != nil {
 		return err
 	}
+	if err := compareTreeTextFieldHosts(mainTree, refTree, mainToRef); err != nil {
+		return err
+	}
 	if err := compareGlobalKeys(mainTree.globalKeys, refTree.globalKeys, mainToRef); err != nil {
 		return err
 	}
@@ -1019,6 +1045,9 @@ func compareNodePairWithMode(
 		return err
 	}
 	if err := compareNodeText(path, mn, rn); err != nil {
+		return err
+	}
+	if err := compareNodeEditable(path, mn, rn); err != nil {
 		return err
 	}
 	if err := compareNodeInteract(path, mn, rn); err != nil {
@@ -1628,10 +1657,96 @@ func compareNodeText(path string, mn, rn *RenderNode) error {
 }
 
 func paragraphsEqual(a, b *text.Paragraph) bool {
-	if a == b {
-		return true
+	return text.ParagraphEqual(a, b)
+}
+
+func compareNodeEditable(path string, mn, rn *RenderNode) error {
+	var me, re *editableCold
+	if mn.cold != nil {
+		me = mn.cold.editable
 	}
-	return oracleValuesEqual(a, b)
+	if rn.cold != nil {
+		re = rn.cold.editable
+	}
+	if (me == nil) != (re == nil) {
+		return mismatchf("%s editableCold presence main=%v ref=%v", path, me != nil, re != nil)
+	}
+	if me == nil {
+		return nil
+	}
+	if me.state != re.state ||
+		me.spec.LineLimits != re.spec.LineLimits ||
+		me.spec.ReadOnly != re.spec.ReadOnly ||
+		me.spec.AcceptsTab != re.spec.AcceptsTab ||
+		me.spec.Placeholder != re.spec.Placeholder ||
+		(me.spec.InputFilter == nil) != (re.spec.InputFilter == nil) ||
+		(me.spec.OnChange == nil) != (re.spec.OnChange == nil) ||
+		(me.spec.OnSelectionChange == nil) != (re.spec.OnSelectionChange == nil) ||
+		(me.spec.OnSubmit == nil) != (re.spec.OnSubmit == nil) ||
+		(me.spec.OnEditEnd == nil) != (re.spec.OnEditEnd == nil) ||
+		(me.spec.OnPaste == nil) != (re.spec.OnPaste == nil) {
+		return mismatchf("%s editable spec/state mismatch", path)
+	}
+	if !float32Equal(me.fontSize, re.fontSize) ||
+		!float32Equal(me.lineHeight, re.lineHeight) ||
+		me.weight != re.weight ||
+		me.textAlign != re.textAlign ||
+		me.lang != re.lang ||
+		me.family != re.family ||
+		me.color != re.color ||
+		me.selectionColor != re.selectionColor ||
+		me.caretColor != re.caretColor ||
+		me.placeholderColor != re.placeholderColor ||
+		me.redacted != re.redacted {
+		return mismatchf("%s editable style mismatch", path)
+	}
+	if !float32Equal(me.committedScrollX, re.committedScrollX) ||
+		!float32Equal(me.frameScrollX, re.frameScrollX) ||
+		me.resolved != re.resolved ||
+		me.resolvedSig != re.resolvedSig ||
+		me.layoutTextRev != re.layoutTextRev ||
+		me.layoutKey != re.layoutKey ||
+		me.placeholderKey != re.placeholderKey ||
+		me.placeholderText != re.placeholderText ||
+		!slices.Equal(me.breakMap, re.breakMap) {
+		return mismatchf("%s editable resolve/cache mismatch: main=(committed=%v frame=%v resolved=%v) ref=(committed=%v frame=%v resolved=%v)",
+			path, me.committedScrollX, me.frameScrollX, me.resolved, re.committedScrollX, re.frameScrollX, re.resolved)
+	}
+	if !text.ParagraphEqual(me.para, re.para) {
+		return mismatchf("%s editable para mismatch", path)
+	}
+	if !text.ParagraphEqual(me.placeholderPara, re.placeholderPara) {
+		return mismatchf("%s editable placeholderPara mismatch", path)
+	}
+	if !text.BlocksEqual(me.blocks, re.blocks) {
+		return mismatchf("%s editable blocks mismatch", path)
+	}
+	return nil
+}
+
+func compareTreeTextFieldHosts(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) error {
+	if mainTree.editableNodeCount != refTree.editableNodeCount {
+		return mismatchf("editableNodeCount mismatch: main=%d ref=%d", mainTree.editableNodeCount, refTree.editableNodeCount)
+	}
+	if len(mainTree.textFieldHosts) != len(refTree.textFieldHosts) {
+		return mismatchf("textFieldHosts len main=%d ref=%d", len(mainTree.textFieldHosts), len(refTree.textFieldHosts))
+	}
+	for st, mEntry := range mainTree.textFieldHosts {
+		mapped, okM := mainToRef[mEntry.nodeID]
+		rEntry, okR := refTree.textFieldHosts[st]
+		if !okM || !okR || mapped != rEntry.nodeID {
+			return mismatchf("textFieldHosts[%p] mismatch: main=%d mapped=%d okM=%v ref=%d okR=%v",
+				st, mEntry.nodeID, mapped, okM, rEntry.nodeID, okR)
+		}
+		if mEntry.textSub == nil || mEntry.selSub == nil {
+			return mismatchf("textFieldHosts[%p] main node subscribers missing", st)
+		}
+		mn := mainTree.arena.resolve(mEntry.nodeID)
+		if mn == nil || mn.cold == nil || mn.cold.editable == nil || mn.cold.editable.committedState != st {
+			return mismatchf("textFieldHosts[%p] main committedState mismatch", st)
+		}
+	}
+	return nil
 }
 
 func compareNodeBoundary(path string, mn, rn *RenderNode) error {

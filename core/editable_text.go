@@ -1,0 +1,1121 @@
+package core
+
+import (
+	"math"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/scene"
+	"github.com/linuxsong/ambi/internal/text"
+)
+
+// LineLimitsKind selects single-line or multi-line layout for EditableText.
+type LineLimitsKind uint8
+
+const (
+	// LineLimitsSingle renders EditableText on a single horizontally scrollable line.
+	LineLimitsSingle LineLimitsKind = iota
+	// LineLimitsMulti renders EditableText with soft wrapping and hard line breaks.
+	LineLimitsMulti
+)
+
+// LineLimits configures the row behavior and height bounds of an EditableText.
+type LineLimits struct {
+	Kind    LineLimitsKind
+	MinRows int
+	MaxRows int
+}
+
+// SingleLine returns single-line limits.
+func SingleLine() LineLimits {
+	return LineLimits{Kind: LineLimitsSingle, MinRows: 1, MaxRows: 1}
+}
+
+// MultiLine returns multi-line limits clamped so minRows >= 1 and, when maxRows > 0,
+// maxRows >= minRows.
+func MultiLine(minRows, maxRows int) LineLimits {
+	if minRows < 1 {
+		minRows = 1
+	}
+	if maxRows > 0 && maxRows < minRows {
+		maxRows = minRows
+	}
+	return LineLimits{Kind: LineLimitsMulti, MinRows: minRows, MaxRows: maxRows}
+}
+
+func (l LineLimits) isMulti() bool { return l.Kind == LineLimitsMulti }
+
+// PasteEvent carries clipboard text delivered to EditableTextSpec.OnPaste.
+type PasteEvent struct {
+	Text string
+}
+
+// EditEndEvent reports whether text changed during the ending focus session.
+type EditEndEvent struct {
+	Changed bool
+}
+
+// EditableTextSpec configures an EditableText element.
+type EditableTextSpec struct {
+	State             *TextFieldState
+	LineLimits        LineLimits
+	ReadOnly          bool
+	AcceptsTab        bool
+	Placeholder       string
+	InputFilter       InputFilter
+	OnChange          func(cx *Cx, text string)
+	OnSelectionChange func(cx *Cx, sel TextSelection)
+	OnSubmit          func(cx *Cx)
+	OnEditEnd         func(cx *Cx, ev EditEndEvent)
+	OnPaste           func(cx *Cx, ev PasteEvent) bool
+}
+
+// EditableTextElement describes an editable text leaf node backed by *TextFieldState.
+type EditableTextElement struct {
+	spec      EditableTextSpec
+	style     styleChain
+	paint     *PaintBindings
+	ref       *Ref
+	id        string
+	scopeID   string
+	key       string
+	hasKey    bool
+	globalKey GlobalKey
+	disabled  bool
+	private   bool
+	interact  *divInteract
+}
+
+func (*EditableTextElement) isElement() {}
+
+func (e *EditableTextElement) isNilElem() bool { return e == nil }
+
+// EditableText constructs an editable text element configured by spec.
+func EditableText(spec EditableTextSpec) *EditableTextElement {
+	return &EditableTextElement{spec: spec}
+}
+
+// Style appends immutable styles left-to-right onto e, skipping zero styles.
+func (e *EditableTextElement) Style(styles ...Style) *EditableTextElement {
+	if e == nil {
+		return nil
+	}
+	for _, s := range styles {
+		e.style.appendStyle(s)
+	}
+	return e
+}
+
+// Paint attaches dynamic paint-only bindings; an empty PaintBindings clears them.
+func (e *EditableTextElement) Paint(b PaintBindings) *EditableTextElement {
+	if e == nil {
+		return nil
+	}
+	if b.isEmpty() {
+		e.paint = nil
+		return e
+	}
+	cp := b
+	e.paint = &cp
+	return e
+}
+
+// Ref binds r to the reconciled NodeID of this element.
+func (e *EditableTextElement) Ref(r *Ref) *EditableTextElement {
+	if e == nil {
+		return nil
+	}
+	e.ref = r
+	return e
+}
+
+// ID sets the explicit external node ID of this element.
+func (e *EditableTextElement) ID(id string) *EditableTextElement {
+	if e == nil {
+		return nil
+	}
+	e.id = id
+	return e
+}
+
+// ScopeID establishes a descendant semantic path namespace on this element.
+func (e *EditableTextElement) ScopeID(scope string) *EditableTextElement {
+	if e == nil {
+		return nil
+	}
+	e.scopeID = scope
+	return e
+}
+
+// Key sets the explicit reconciliation key of this element.
+func (e *EditableTextElement) Key(key string) *EditableTextElement {
+	if e == nil {
+		return nil
+	}
+	e.key = key
+	e.hasKey = true
+	return e
+}
+
+// GlobalKey sets the cross-parent migration key of this element.
+func (e *EditableTextElement) GlobalKey(key GlobalKey) *EditableTextElement {
+	if e == nil {
+		return nil
+	}
+	e.globalKey = key
+	return e
+}
+
+// Disabled marks this element as disabled.
+func (e *EditableTextElement) Disabled(disabled bool) *EditableTextElement {
+	if e == nil {
+		return nil
+	}
+	e.disabled = disabled
+	return e
+}
+
+// Private marks this element as privacy-sensitive.
+func (e *EditableTextElement) Private() *EditableTextElement {
+	if e == nil {
+		return nil
+	}
+	e.private = true
+	return e
+}
+
+// OnKeyDown attaches a key-down handler invoked before built-in text editing keys.
+func (e *EditableTextElement) OnKeyDown(fn KeyHandler) *EditableTextElement {
+	if e == nil {
+		return nil
+	}
+	if fn == nil {
+		if e.interact != nil {
+			e.interact.onKeyDown = nil
+		}
+		return e
+	}
+	if e.interact == nil {
+		e.interact = &divInteract{}
+	}
+	e.interact.onKeyDown = fn
+	return e
+}
+
+var (
+	_ Element           = (*EditableTextElement)(nil)
+	_ nilCheckable      = (*EditableTextElement)(nil)
+	_ layout.SizingLeaf = (*editableLeaf)(nil)
+)
+
+type editableLayoutKey struct {
+	scale      float32
+	maxWidthPx float32
+	rtl        bool
+	multiLine  bool
+	fontSize   float32
+	lineHeight float32
+	weight     Weight
+	lang       langID
+	family     familyID
+}
+
+type editableResolvedSig struct {
+	state          *TextFieldState
+	textRev        uint64
+	sel            TextSelection
+	aff            text.Affinity
+	focused        bool
+	winActive      bool
+	contentW       float32
+	contentH       float32
+	scale          float32
+	textAlign      Align
+	rtl            bool
+	hidden         bool
+	redacted       bool
+	multiLine      bool
+	hasPlaceholder bool
+}
+
+// editableCold stores layout caches and scroll projection for a kindEditableText
+// node without duplicating text or selection values from TextFieldState.
+type editableCold struct {
+	state          *TextFieldState
+	committedState *TextFieldState
+	spec           EditableTextSpec
+
+	fontSize         float32
+	lineHeight       float32
+	weight           Weight
+	textAlign        Align
+	lang             langID
+	family           familyID
+	color            ResolvedColor
+	selectionColor   ResolvedColor
+	caretColor       ResolvedColor
+	placeholderColor ResolvedColor
+	redacted         bool
+
+	para            *text.Paragraph
+	placeholderPara *text.Paragraph
+	blocks          *text.Blocks
+	breakMap        []lineBreakEntry
+	layoutTextRev   uint64
+	layoutKey       editableLayoutKey
+	placeholderKey  editableLayoutKey
+	placeholderText string
+	leaf            *editableLeaf
+
+	// committedScrollX is published solely by commitEditableFrames (and reset
+	// symmetrically when swapping state in reconcileEditableText).
+	committedScrollX float32
+	frameScrollX     float32
+	resolved         bool
+	resolvedSig      editableResolvedSig
+}
+
+func (ec *editableCold) clearLayoutCache() {
+	ec.para = nil
+	ec.placeholderPara = nil
+	ec.blocks = nil
+	ec.breakMap = nil
+	ec.layoutKey = editableLayoutKey{}
+	ec.placeholderKey = editableLayoutKey{}
+	ec.placeholderText = ""
+}
+
+func (ec *editableCold) buildTextStyle(scale float32, rtl bool) text.Style {
+	scale = normalizeScale(scale)
+	fontSize := ec.fontSize
+	if !(fontSize > 0) || !isFinite(fontSize) {
+		fontSize = defaultFontSize
+	}
+	var fam, lang string
+	if ec.family != 0 {
+		fam = ec.family.String()
+	}
+	if ec.lang != 0 {
+		lang = ec.lang.String()
+	}
+	w := text.Weight(ec.weight)
+	if w == 0 {
+		w = text.WeightRegular
+	}
+	return text.Style{
+		Size:                fontSize * scale,
+		Weight:              w,
+		Mono:                ec.family == monoGenericID && monoGenericID != 0,
+		FallbackRightToLeft: rtl,
+		Scale:               scale,
+		Lang:                lang,
+		Family:              fam,
+	}
+}
+
+func (ec *editableCold) lineHeightPx(scale float32) float32 {
+	if ec.lineHeight > 0 && isFinite(ec.lineHeight) {
+		return ec.fontSize * ec.lineHeight * normalizeScale(scale)
+	}
+	return 0
+}
+
+func (ec *editableCold) logicalLineHeight(fonts *text.FontSystem, scale float32, rtl bool) float32 {
+	scale = normalizeScale(scale)
+	if lh := ec.lineHeightPx(scale); lh > 0 {
+		return lh / scale
+	}
+	if fonts == nil {
+		return defaultFontSize
+	}
+	m := fonts.Metrics(ec.buildTextStyle(scale, rtl))
+	return m.LineHeight / scale
+}
+
+func (ec *editableCold) metricsChanged(prev editableCold) bool {
+	return ec.fontSize != prev.fontSize ||
+		ec.lineHeight != prev.lineHeight ||
+		ec.weight != prev.weight ||
+		ec.textAlign != prev.textAlign ||
+		ec.lang != prev.lang ||
+		ec.family != prev.family ||
+		ec.redacted != prev.redacted
+}
+
+func (ec *editableCold) colorsChanged(prev editableCold) bool {
+	return ec.color != prev.color ||
+		ec.selectionColor != prev.selectionColor ||
+		ec.caretColor != prev.caretColor ||
+		ec.placeholderColor != prev.placeholderColor
+}
+
+func (ec *editableCold) makeLayoutKey(scale, maxWidthPx float32, rtl, multi bool) editableLayoutKey {
+	return editableLayoutKey{
+		scale:      scale,
+		maxWidthPx: maxWidthPx,
+		rtl:        rtl,
+		multiLine:  multi,
+		fontSize:   ec.fontSize,
+		lineHeight: ec.lineHeight,
+		weight:     ec.weight,
+		lang:       ec.lang,
+		family:     ec.family,
+	}
+}
+
+func (ec *editableCold) ensureSingleLineLayout(fonts *text.FontSystem, scale float32, rtl bool) *text.Paragraph {
+	if fonts == nil || ec.state == nil {
+		return nil
+	}
+	scale = normalizeScale(scale)
+	key := ec.makeLayoutKey(scale, 0, rtl, false)
+	if ec.para != nil && ec.layoutTextRev == ec.state.textRev && ec.layoutKey == key {
+		return ec.para
+	}
+	proj, breakMap := projectSingleLine(ec.state.text)
+	st := ec.buildTextStyle(scale, rtl)
+	opt := text.LayoutOptions{
+		MaxWidth:            0,
+		Wrap:                false,
+		NoHangTrailingSpace: true,
+		LineHeight:          ec.lineHeightPx(scale),
+	}
+	ec.para = fonts.Layout(proj, st, opt)
+	ec.blocks = nil
+	ec.breakMap = breakMap
+	ec.layoutTextRev = ec.state.textRev
+	ec.layoutKey = key
+	return ec.para
+}
+
+func foldEditDiffs(diffs []editDiffEntry) (start, oldEnd, newEnd int) {
+	start, oldEnd, newEnd = diffs[0].start, diffs[0].oldEnd, diffs[0].newEnd
+	for _, d := range diffs[1:] {
+		if d.start < start {
+			start = d.start
+		}
+		if d.oldEnd > newEnd {
+			oldEnd += d.oldEnd - newEnd
+			newEnd = d.newEnd
+		} else {
+			newEnd += d.newEnd - d.oldEnd
+		}
+	}
+	return start, oldEnd, newEnd
+}
+
+func (ec *editableCold) ensureMultiLineLayout(fonts *text.FontSystem, maxWidthPx, scale float32, rtl bool) *text.Blocks {
+	if fonts == nil || ec.state == nil {
+		return nil
+	}
+	scale = normalizeScale(scale)
+	if !(maxWidthPx > 0) || !isFinite(maxWidthPx) {
+		maxWidthPx = 0
+	}
+	key := ec.makeLayoutKey(scale, maxWidthPx, rtl, true)
+	if ec.blocks != nil && ec.layoutKey == key {
+		if ec.layoutTextRev == ec.state.textRev {
+			return ec.blocks
+		}
+		if diffs, count, ok := ec.state.diffsSince(ec.layoutTextRev); ok && count > 0 {
+			start, oldEnd, newEnd := foldEditDiffs(diffs[:count])
+			ec.blocks.Update(ec.state.text, nil, start, oldEnd, newEnd)
+			ec.layoutTextRev = ec.state.textRev
+			return ec.blocks
+		}
+	}
+	st := ec.buildTextStyle(scale, rtl)
+	opt := text.LayoutOptions{
+		MaxWidth:   maxWidthPx,
+		Wrap:       true,
+		LineHeight: ec.lineHeightPx(scale),
+	}
+	if ec.blocks != nil {
+		ec.blocks.Reset(ec.state.text, nil, st, opt)
+	} else {
+		ec.blocks = fonts.NewBlocks(ec.state.text, nil, st, opt)
+	}
+	ec.para = nil
+	ec.breakMap = nil
+	ec.layoutTextRev = ec.state.textRev
+	ec.layoutKey = key
+	return ec.blocks
+}
+
+func (ec *editableCold) ensurePlaceholderLayout(fonts *text.FontSystem, maxWidthPx, scale float32, rtl bool) *text.Paragraph {
+	if fonts == nil || ec.state == nil || ec.state.text != "" || ec.spec.Placeholder == "" {
+		ec.placeholderPara = nil
+		ec.placeholderText = ""
+		return nil
+	}
+	scale = normalizeScale(scale)
+	multi := ec.spec.LineLimits.isMulti()
+	if !multi {
+		maxWidthPx = 0
+	}
+	key := ec.makeLayoutKey(scale, maxWidthPx, rtl, multi)
+	if ec.placeholderPara != nil && ec.placeholderText == ec.spec.Placeholder && ec.placeholderKey == key {
+		return ec.placeholderPara
+	}
+	st := ec.buildTextStyle(scale, rtl)
+	opt := text.LayoutOptions{
+		MaxWidth:   maxWidthPx,
+		Wrap:       multi,
+		LineHeight: ec.lineHeightPx(scale),
+	}
+	ec.placeholderPara = fonts.Layout(ec.spec.Placeholder, st, opt)
+	ec.placeholderText = ec.spec.Placeholder
+	ec.placeholderKey = key
+	return ec.placeholderPara
+}
+
+type editableLeaf struct {
+	pipeline *framePipeline
+	nodeID   NodeID
+}
+
+func (l *editableLeaf) Sizing() layout.LeafSizing {
+	return layout.LeafSizingHeightForWidth
+}
+
+func (n *RenderNode) editableCold() *editableCold {
+	if n == nil || n.cold == nil {
+		return nil
+	}
+	return n.cold.editable
+}
+
+func (p *framePipeline) hasEditableNodes() bool {
+	return p != nil && p.tree != nil && p.tree.editableNodeCount > 0
+}
+
+func (l *editableLeaf) Measure(known layout.Size[float32], available layout.Size[layout.AvailableSpace]) layout.Size[float32] {
+	if l == nil || l.pipeline == nil || l.pipeline.tree == nil || l.pipeline.fonts == nil {
+		return layout.Size[float32]{}
+	}
+	n := l.pipeline.tree.arena.resolve(l.nodeID)
+	ec := n.editableCold()
+	if ec == nil {
+		return layout.Size[float32]{}
+	}
+	app := l.pipeline.tree.app
+	trackPhase := l.pipeline.shouldTrackPhase()
+	var prevPhase framePhase
+	if trackPhase {
+		prevPhase = app.phase
+		app.phase = phaseMeasure
+	}
+	defer func() {
+		r := recover()
+		if trackPhase {
+			app.phase = prevPhase
+			app.exitDeferralScope(r == nil)
+		}
+		if r != nil {
+			if isUncatchablePanic(r) {
+				panic(r)
+			}
+			panic(phaseErrorPanic{nodeID: l.nodeID, err: recoveredToError(r)})
+		}
+	}()
+	if ec.redacted || ec.state == nil {
+		var w, h float32
+		if isKnownDim(known.Width) {
+			w = known.Width
+		}
+		if isKnownDim(known.Height) {
+			h = known.Height
+		}
+		return layout.Size[float32]{Width: w, Height: h}
+	}
+	scale := normalizeScale(l.pipeline.layoutScale)
+	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
+	if ec.spec.LineLimits.isMulti() {
+		return l.measureMultiLine(ec, known, available, scale, rtl)
+	}
+	return l.measureSingleLine(ec, known, scale, rtl)
+}
+
+func isKnownDim(v float32) bool {
+	return !math.IsNaN(float64(v)) && isFinite(v) && v >= 0
+}
+
+func (l *editableLeaf) measureSingleLine(ec *editableCold, known layout.Size[float32], scale float32, rtl bool) layout.Size[float32] {
+	para := ec.ensureSingleLineLayout(l.pipeline.fonts, scale, rtl)
+	lineH := ec.logicalLineHeight(l.pipeline.fonts, scale, rtl)
+	var w, h float32
+	if para != nil {
+		w = float32(math.Ceil(float64(para.Width / scale)))
+		h = float32(math.Ceil(float64(para.Height / scale)))
+	}
+	if ec.state.text == "" {
+		w = 0
+		if h == 0 {
+			h = float32(math.Ceil(float64(lineH)))
+		}
+	} else {
+		w += 1
+	}
+	if isKnownDim(known.Width) {
+		w = known.Width
+	}
+	if isKnownDim(known.Height) {
+		h = known.Height
+	}
+	return layout.Size[float32]{Width: w, Height: h}
+}
+
+func resolveEditableMultiWidthPx(knownW float32, availW layout.AvailableSpace, scale float32) float32 {
+	if isKnownDim(knownW) {
+		return max(knownW, 1) * scale
+	}
+	switch availW.Kind {
+	case layout.AvailableDefinite:
+		return max(availW.Value, 1) * scale
+	case layout.AvailableMinContent:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (l *editableLeaf) measureMultiLine(ec *editableCold, known layout.Size[float32], available layout.Size[layout.AvailableSpace], scale float32, rtl bool) layout.Size[float32] {
+	maxWidthPx := resolveEditableMultiWidthPx(known.Width, available.Width, scale)
+	blocks := ec.ensureMultiLineLayout(l.pipeline.fonts, maxWidthPx, scale, rtl)
+	lineH := ec.logicalLineHeight(l.pipeline.fonts, scale, rtl)
+	rows := 1
+	var w float32
+	if blocks != nil {
+		w = float32(math.Ceil(float64(blocks.Width() / scale)))
+		rows = blocks.LineCount()
+		if _, _, virtual := blocks.LineOf(len(ec.state.text), text.AffinityStrong); virtual {
+			rows++
+		}
+		if blh := blocks.LineHeight(); blh > 0 {
+			lineH = blh / scale
+		}
+	}
+	minRows := max(ec.spec.LineLimits.MinRows, 1)
+	if rows < minRows {
+		rows = minRows
+	}
+	if maxRows := ec.spec.LineLimits.MaxRows; maxRows > 0 && rows > maxRows {
+		rows = maxRows
+	}
+	h := float32(math.Ceil(float64(float32(rows) * lineH)))
+	if isKnownDim(known.Width) {
+		w = known.Width
+	}
+	if isKnownDim(known.Height) {
+		h = known.Height
+	}
+	return layout.Size[float32]{Width: w, Height: h}
+}
+
+func (l *editableLeaf) Baselines(content layout.Size[float32]) layout.LeafBaselines {
+	if l == nil || l.pipeline == nil || l.pipeline.tree == nil {
+		return layout.LeafBaselines{}
+	}
+	ec := l.pipeline.tree.arena.resolve(l.nodeID).editableCold()
+	if ec == nil {
+		return layout.LeafBaselines{}
+	}
+	if ec.redacted || ec.state == nil {
+		return layout.LeafBaselines{}
+	}
+	scale := normalizeScale(l.pipeline.layoutScale)
+	var b float32
+	if ec.spec.LineLimits.isMulti() {
+		if ec.blocks != nil {
+			b = ec.blocks.Baseline() / scale
+		}
+	} else if ec.para != nil {
+		b = ec.para.Baseline / scale
+	}
+	if b > content.Height && content.Height > 0 {
+		b = content.Height
+	}
+	return layout.LeafBaselines{First: b, Last: b, HasFirst: true, HasLast: true}
+}
+
+func (p *framePipeline) ensureEditableLeaf(n *RenderNode) layout.SizingLeaf {
+	if n.cold != nil && n.cold.editable != nil && n.cold.editable.leaf != nil {
+		return n.cold.editable.leaf
+	}
+	leaf := &editableLeaf{pipeline: p, nodeID: n.id}
+	if n.cold != nil && n.cold.editable != nil {
+		n.cold.editable.leaf = leaf
+	}
+	return leaf
+}
+
+func (p *framePipeline) windowActive() bool {
+	if p == nil || p.tree == nil {
+		return true
+	}
+	if p.verifyOnly {
+		return p.tree.verifyWindowActive
+	}
+	if p.win != nil {
+		return p.win.active
+	}
+	return true
+}
+
+func editableContentRect(n *RenderNode) (Rect, [4]float32) {
+	rs, _ := n.effectiveResolvedStyle()
+	dir := n.effectiveLayoutDir()
+	pad := resolvedPadding(rs, dir)
+	border := resolvedBorderWidths(rs, dir)
+	r := Rect{
+		X:      n.bounds.X + pad[3] + border[3],
+		Y:      n.bounds.Y + pad[0] + border[0],
+		Width:  max(0, n.bounds.Width-pad[3]-pad[1]-border[3]-border[1]),
+		Height: max(0, n.bounds.Height-pad[0]-pad[2]-border[0]-border[2]),
+	}
+	return r, pad
+}
+
+func clampF32(v, lo, hi float32) float32 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func computeSingleLineScrollX(
+	line *text.Line,
+	projFocus int,
+	aff text.Affinity,
+	baseScroll float32,
+	contentRect Rect,
+	scale float32,
+	textAlign Align,
+	focused, winActive, hidden, redacted bool,
+) (originX, frameScrollX float32) {
+	contentW := max(contentRect.Width, 0)
+	caretX := line.CaretXAffinity(projFocus, aff) / scale
+	extentMin := min(0, line.InkLeft/scale)
+	extentMax := max(line.Width/scale, line.InkRight/scale)
+	textW := extentMax - extentMin
+	availForText := max(0, contentW-1)
+	if textW <= availForText {
+		alignOff := alignedLineOffsetX(availForText, textW, textAlign, line.RightToLeft)
+		return contentRect.X + alignOff - extentMin, 0
+	}
+	if !focused || !winActive || hidden || redacted {
+		if line.RightToLeft {
+			return contentRect.X + contentW - extentMax, 0
+		}
+		return contentRect.X - extentMin, 0
+	}
+	caretPos := caretX - extentMin
+	maxScroll := textW - availForText
+	scroll := baseScroll
+	if contentW <= 1 {
+		scroll = clampF32(caretPos, 0, maxScroll)
+	} else {
+		if caretPos-scroll < 0 {
+			scroll = caretPos
+		}
+		if caretPos-scroll+1 > contentW {
+			scroll = caretPos + 1 - contentW
+		}
+		scroll = clampF32(scroll, 0, maxScroll)
+	}
+	return contentRect.X - extentMin - scroll, scroll
+}
+
+func singleLineOriginX(line *text.Line, contentRect Rect, scale float32, textAlign Align, focused bool, frameScrollX float32) float32 {
+	contentW := max(contentRect.Width, 0)
+	extentMin := min(0, line.InkLeft/scale)
+	extentMax := max(line.Width/scale, line.InkRight/scale)
+	textW := extentMax - extentMin
+	availForText := max(0, contentW-1)
+	if textW <= availForText {
+		alignOff := alignedLineOffsetX(availForText, textW, textAlign, line.RightToLeft)
+		return contentRect.X + alignOff - extentMin
+	}
+	if !focused {
+		if line.RightToLeft {
+			return contentRect.X + contentW - extentMax
+		}
+		return contentRect.X - extentMin
+	}
+	return contentRect.X - extentMin - frameScrollX
+}
+
+func (p *framePipeline) resolveEditableFrames(root *RenderNode, scale float32) {
+	if !p.hasEditableNodes() {
+		return
+	}
+	scale = normalizeScale(scale)
+	p.resolveEditableInSubtree(root, scale)
+	for _, ovID := range p.tree.overlays {
+		ovNode := p.tree.arena.resolve(ovID)
+		if ovNode == nil || ovNode.flags&flagDead != 0 {
+			continue
+		}
+		ov := ovNode.overlayCold()
+		if ov == nil || ov.state != overlayActive {
+			continue
+		}
+		for _, ch := range ovNode.children {
+			p.resolveEditableInSubtree(ch, scale)
+		}
+	}
+}
+
+func (p *framePipeline) resolveEditableInSubtree(n *RenderNode, scale float32) {
+	if !p.hasEditableNodes() {
+		return
+	}
+	if n.skipMainLayer() {
+		return
+	}
+	if n.kind == kindEditableText {
+		p.resolveSingleEditable(n, scale)
+		return
+	}
+	for _, ch := range n.children {
+		p.resolveEditableInSubtree(ch, scale)
+	}
+}
+
+func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
+	ec := n.editableCold()
+	if ec == nil {
+		return
+	}
+	hidden := n.flags&flagHidden != 0
+	if hidden || ec.redacted || ec.state == nil {
+		ec.clearLayoutCache()
+		ec.frameScrollX = 0
+		ec.resolved = false
+		ec.resolvedSig = editableResolvedSig{}
+		return
+	}
+	contentRect, _ := editableContentRect(n)
+	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
+	focused := n.flags&flagHasFocus != 0
+	winActive := p.windowActive()
+	multi := ec.spec.LineLimits.isMulti()
+	sig := editableResolvedSig{
+		state:          ec.state,
+		textRev:        ec.state.textRev,
+		sel:            ec.state.sel,
+		aff:            ec.state.affinity,
+		focused:        focused,
+		winActive:      winActive,
+		contentW:       contentRect.Width,
+		contentH:       contentRect.Height,
+		scale:          scale,
+		textAlign:      ec.textAlign,
+		rtl:            rtl,
+		hidden:         hidden,
+		redacted:       ec.redacted,
+		multiLine:      multi,
+		hasPlaceholder: ec.state.text == "" && ec.spec.Placeholder != "",
+	}
+	maxWidthPx := float32(0)
+	if multi {
+		maxWidthPx = max(contentRect.Width, 1) * scale
+		ec.ensureMultiLineLayout(p.fonts, maxWidthPx, scale, rtl)
+		ec.frameScrollX = 0
+	} else {
+		para := ec.ensureSingleLineLayout(p.fonts, scale, rtl)
+		if para != nil && len(para.Lines) > 0 {
+			projFocus := origToProjOffset(ec.state.sel.Focus, ec.breakMap)
+			_, ec.frameScrollX = computeSingleLineScrollX(
+				&para.Lines[0],
+				projFocus,
+				ec.state.affinity,
+				ec.committedScrollX,
+				contentRect,
+				scale,
+				ec.textAlign,
+				focused,
+				winActive,
+				hidden,
+				ec.redacted,
+			)
+		} else {
+			ec.frameScrollX = 0
+		}
+	}
+	ec.ensurePlaceholderLayout(p.fonts, maxWidthPx, scale, rtl)
+	ec.resolved = true
+	ec.resolvedSig = sig
+}
+
+// commitEditableFrames is the sole publisher of editableCold.committedScrollX
+// and clears treeStore.editableNeedsResolve unconditionally on non-verify frames.
+func (p *framePipeline) commitEditableFrames() {
+	if p == nil || p.verifyOnly || p.tree == nil {
+		return
+	}
+	p.tree.editableNeedsResolve = false
+	if len(p.tree.textFieldHosts) == 0 {
+		return
+	}
+	for _, entry := range p.tree.textFieldHosts {
+		n := p.tree.arena.resolve(entry.nodeID)
+		if n == nil || n.flags&flagDead != 0 || n.cold == nil || n.cold.editable == nil {
+			continue
+		}
+		ec := n.cold.editable
+		ec.committedScrollX = ec.frameScrollX
+	}
+}
+
+func (p *framePipeline) syncEditableStyle(n *RenderNode, rs *resolvedStyle, ctx inheritedStyleCtx, effMask inheritedDirtyMask) {
+	if n.cold == nil || n.cold.editable == nil {
+		return
+	}
+	ec := n.cold.editable
+	prev := *ec
+	ec.fontSize = ctx.fontSize
+	if ec.fontSize <= 0 {
+		ec.fontSize = resolveThemeFontSize(ctx.theme)
+	}
+	ec.lineHeight = ctx.lineHeight
+	ec.weight = ctx.weight
+	ec.textAlign = ctx.textAlign
+	ec.lang = ctx.lang
+	ec.family = ctx.family
+	ec.color = ctx.textColor.Resolve(ctx.theme)
+	ec.caretColor = ec.color
+	ec.placeholderColor = ColorTextMuted.Resolve(ctx.theme)
+	selColor := ColorSelection.Resolve(ctx.theme)
+	if n.flags&flagHasFocus == 0 || !p.windowActive() {
+		selColor = ColorSelectionInactive.Resolve(ctx.theme)
+	}
+	ec.selectionColor = selColor
+	ec.redacted = n.flags&flagRedacted != 0
+	_ = rs
+	metricsDirty := ec.metricsChanged(prev) || (effMask&inhTheme != 0 && (ec.fontSize != prev.fontSize || ec.family != prev.family))
+	if metricsDirty {
+		ec.clearLayoutCache()
+		ec.resolved = false
+		if n.layoutID != invalidLayoutID && p.tree.layout != nil {
+			p.tree.layout.MarkDirty(n.layoutID)
+		}
+		p.tree.editableNeedsResolve = true
+		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		return
+	}
+	if ec.colorsChanged(prev) {
+		p.tree.markDirty(n, dirtyPaint)
+	}
+}
+
+func hasPositivePadding(pad [4]float32) bool {
+	return pad[0] > 0 || pad[1] > 0 || pad[2] > 0 || pad[3] > 0
+}
+
+func (p *framePipeline) paintEditableTextNode(sc *scene.Scene, n *RenderNode, scale float32) {
+	ec := n.editableCold()
+	if ec == nil {
+		return
+	}
+	if ec.redacted || n.flags&flagHidden != 0 || ec.state == nil {
+		return
+	}
+	scale = normalizeScale(scale)
+	invScale := 1 / scale
+	contentRect, pad := editableContentRect(n)
+	if contentRect.Empty() {
+		return
+	}
+	pushedContentClip := hasPositivePadding(pad)
+	if pushedContentClip {
+		sc.PushClip(toSceneRect(contentRect))
+		defer sc.PopClip()
+	}
+	focused := n.flags&flagHasFocus != 0 && p.windowActive()
+	if ec.spec.LineLimits.isMulti() {
+		p.paintEditableMultiLine(sc, ec, contentRect, scale, invScale, focused)
+		return
+	}
+	p.paintEditableSingleLine(sc, ec, contentRect, scale, invScale, focused)
+}
+
+func (p *framePipeline) paintEditableSingleLine(sc *scene.Scene, ec *editableCold, contentRect Rect, scale, invScale float32, focused bool) {
+	if ec.state.text == "" {
+		if ec.placeholderPara != nil {
+			paintParagraphLines(sc, ec.placeholderPara, contentRect.X, contentRect.Y, contentRect.Width, ec.textAlign, invScale, toSceneColor(ec.placeholderColor))
+		}
+		if focused {
+			lineH := ec.logicalLineHeight(p.fonts, scale, false)
+			x := contentRect.X
+			if ec.placeholderPara != nil && len(ec.placeholderPara.Lines) > 0 && ec.placeholderPara.Lines[0].RightToLeft {
+				x = contentRect.X + max(0, contentRect.Width-1)
+			}
+			sc.AddQuad(scene.Quad{
+				Bounds: scene.Rect{X: x, Y: contentRect.Y, W: 1, H: lineH},
+				Fill:   toSceneColor(ec.caretColor),
+			})
+		}
+		return
+	}
+	if ec.para == nil || len(ec.para.Lines) == 0 {
+		return
+	}
+	line := &ec.para.Lines[0]
+	projFocus := origToProjOffset(ec.state.sel.Focus, ec.breakMap)
+	originX := singleLineOriginX(line, contentRect, scale, ec.textAlign, focused, ec.frameScrollX)
+	topY := contentRect.Y + line.Top()*invScale
+	lineH := line.Height * invScale
+	if !ec.state.sel.Collapsed() && ec.selectionColor.A > 0 {
+		rng := ec.state.sel.Range()
+		ps := origToProjOffset(rng.Start, ec.breakMap)
+		pe := origToProjOffset(rng.End, ec.breakMap)
+		selCol := toSceneColor(ec.selectionColor)
+		for _, ext := range line.RangeExtents(ps, pe) {
+			sc.AddQuad(scene.Quad{
+				Bounds: scene.Rect{
+					X: originX + ext.Left*invScale,
+					Y: topY,
+					W: (ext.Right - ext.Left) * invScale,
+					H: lineH,
+				},
+				Fill: selCol,
+			})
+		}
+	}
+	paintLineGlyphs(sc, line, originX, contentRect.Y+line.Baseline*invScale, invScale, toSceneColor(ec.color))
+	if focused && ec.caretColor.A > 0 {
+		caretX := originX + line.CaretXAffinity(projFocus, ec.state.affinity)*invScale
+		sc.AddQuad(scene.Quad{
+			Bounds: scene.Rect{X: caretX, Y: topY, W: 1, H: lineH},
+			Fill:   toSceneColor(ec.caretColor),
+		})
+	}
+}
+
+func (p *framePipeline) paintEditableMultiLine(sc *scene.Scene, ec *editableCold, contentRect Rect, scale, invScale float32, focused bool) {
+	if ec.state.text == "" {
+		if ec.placeholderPara != nil {
+			paintParagraphLines(sc, ec.placeholderPara, contentRect.X, contentRect.Y, contentRect.Width, ec.textAlign, invScale, toSceneColor(ec.placeholderColor))
+		}
+		if focused && ec.caretColor.A > 0 {
+			lineH := ec.logicalLineHeight(p.fonts, scale, false)
+			sc.AddQuad(scene.Quad{
+				Bounds: scene.Rect{X: contentRect.X, Y: contentRect.Y, W: 1, H: lineH},
+				Fill:   toSceneColor(ec.caretColor),
+			})
+		}
+		return
+	}
+	if ec.blocks == nil {
+		return
+	}
+	selRng := ec.state.sel.Range()
+	hasSel := !ec.state.sel.Collapsed() && ec.selectionColor.A > 0
+	selCol := toSceneColor(ec.selectionColor)
+	fgCol := toSceneColor(ec.color)
+	availW := max(contentRect.Width, 0)
+	maxY := contentRect.Y + contentRect.Height
+	for bl := range ec.blocks.LinesFrom(0, 0) {
+		topY := contentRect.Y + bl.Top*invScale
+		if topY >= maxY {
+			break
+		}
+		l := bl.Line
+		lineH := l.Height * invScale
+		originX := contentRect.X + alignedLineOffsetX(availW, l.Width*invScale, ec.textAlign, l.RightToLeft)
+		if hasSel {
+			ls := bl.Start + l.Start
+			le := bl.Start + l.End
+			s := max(selRng.Start, ls) - bl.Start
+			e := min(selRng.End, le) - bl.Start
+			if s < e {
+				for _, ext := range l.RangeExtents(s, e) {
+					sc.AddQuad(scene.Quad{
+						Bounds: scene.Rect{
+							X: originX + ext.Left*invScale,
+							Y: topY,
+							W: (ext.Right - ext.Left) * invScale,
+							H: lineH,
+						},
+						Fill: selCol,
+					})
+				}
+			}
+		}
+		paintLineGlyphs(sc, l, originX, contentRect.Y+bl.Baseline*invScale, invScale, fgCol)
+	}
+	if focused && ec.caretColor.A > 0 {
+		shift := func(l *text.Line) float32 {
+			return alignedLineOffsetX(availW, l.Width*invScale, ec.textAlign, l.RightToLeft) * scale
+		}
+		cx, cy := ec.blocks.Caret(ec.state.sel.Focus, ec.state.affinity, shift)
+		_, ch := ec.blocks.CaretLine(ec.state.sel.Focus, ec.state.affinity)
+		topY := contentRect.Y + cy*invScale
+		if topY < maxY {
+			sc.AddQuad(scene.Quad{
+				Bounds: scene.Rect{X: contentRect.X + cx*invScale, Y: topY, W: 1, H: ch * invScale},
+				Fill:   toSceneColor(ec.caretColor),
+			})
+		}
+	}
+}
+
+func paintParagraphLines(sc *scene.Scene, para *text.Paragraph, contentX, contentY, contentW float32, align Align, invScale float32, col scene.Color) {
+	if para == nil || col.A <= 0 {
+		return
+	}
+	availW := max(contentW, 0)
+	for i := range para.Lines {
+		l := &para.Lines[i]
+		originX := contentX + alignedLineOffsetX(availW, l.Width*invScale, align, l.RightToLeft)
+		paintLineGlyphs(sc, l, originX, contentY+l.Baseline*invScale, invScale, col)
+	}
+}
+
+func paintLineGlyphs(sc *scene.Scene, line *text.Line, originX, baseY, invScale float32, col scene.Color) {
+	if len(line.Glyphs) == 0 || col.A <= 0 {
+		return
+	}
+	buf := sc.GlyphBufferN(len(line.Glyphs))
+	for _, g := range line.Glyphs {
+		buf = append(buf, scene.Glyph{
+			Key: scene.GlyphKey{
+				Face:  g.Face,
+				Glyph: g.ID,
+				Size:  g.Size * invScale,
+			},
+			X:     originX + g.X*invScale,
+			Y:     baseY + g.Y*invScale,
+			Color: col,
+		})
+	}
+	sc.AddGlyphs(buf)
+}
+
+func buildInspectEditableText(ec *editableCold) *corebridge.InspectText {
+	out := &corebridge.InspectText{
+		Redacted: ec.redacted,
+		FontSize: ec.fontSize,
+	}
+	if !ec.redacted && ec.state != nil {
+		out.Content = ec.state.text
+	}
+	if ec.spec.LineLimits.isMulti() && ec.blocks != nil {
+		out.Lines = ec.blocks.LineCount()
+		if sc := ec.resolvedSig.scale; sc > 0 {
+			out.LineHeight = ec.blocks.LineHeight() / sc
+		}
+	} else if ec.para != nil {
+		out.Lines = len(ec.para.Lines)
+		if sc := ec.resolvedSig.scale; sc > 0 {
+			out.LineHeight = ec.para.LineHeight / sc
+		}
+	} else if ec.lineHeight > 0 && ec.fontSize > 0 {
+		out.LineHeight = ec.fontSize * ec.lineHeight
+	}
+	return out
+}

@@ -175,6 +175,7 @@ func (p *framePipeline) recoverBoundaryTx(
 			tx.markNeedLiveRefCommit()
 		} else {
 			p.tree.commitLiveRefs(p.tree.rootNode())
+			p.tree.commitLiveTextFieldHosts(p.tree.rootNode())
 		}
 	}()
 	if fbErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); fbErr != nil {
@@ -210,6 +211,13 @@ func syncOverlayScratchRefsAfterRecovery(t *treeStore, bn *RenderNode, st *phase
 			s.ovPendingRefs[r] = id
 		}
 	}
+	for ts, id := range st.seenTextStates {
+		if t.arena.resolve(id) == nil {
+			delete(s.seenTextStates, ts)
+			continue
+		}
+		s.seenTextStates[ts] = id
+	}
 }
 
 func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedMode, s *overlayScratch, tx *presentRestartState) {
@@ -218,6 +226,11 @@ func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedM
 		for r, id := range s.frameRefs {
 			if p.tree.arena.resolve(id) != nil {
 				st.recordSeenRef(r, id)
+			}
+		}
+		for ts, id := range s.seenTextStates {
+			if p.tree.arena.resolve(id) != nil {
+				st.recordSeenTextState(ts, id)
 			}
 		}
 		return
@@ -234,6 +247,9 @@ func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedM
 		}
 		if r := nodeRef(n); r != nil {
 			st.recordSeenRef(r, n.id)
+		}
+		if ts := nodeTextFieldState(n); ts != nil {
+			st.recordSeenTextState(ts, n.id)
 		}
 		if n.isOverlayHost() {
 			if !includeActiveOverlays {
@@ -326,7 +342,7 @@ func (p *framePipeline) hasFrameWork() bool {
 	if p == nil || p.tree == nil {
 		return false
 	}
-	if p.tree.rootSub.needsRun(p.tree.app) || p.tree.ids.dirty || p.render.visualStale || p.viewportChanged() || (p.win != nil && p.win.hasPendingFocusSettlement()) {
+	if p.tree.rootSub.needsRun(p.tree.app) || p.tree.ids.dirty || p.tree.editableNeedsResolve || p.render.visualStale || p.viewportChanged() || (p.win != nil && p.win.hasPendingFocusSettlement()) {
 		return true
 	}
 	root := p.tree.rootNode()
@@ -339,7 +355,7 @@ func (p *framePipeline) hasUnsettledFrameWork() bool {
 	if p == nil || p.tree == nil {
 		return false
 	}
-	if p.tree.rootSub == nil || p.tree.rootSub.state != computedClean || p.tree.ids.dirty || p.render.visualStale || p.viewportChanged() || (p.win != nil && p.win.hasPendingFocusSettlement()) {
+	if p.tree.rootSub == nil || p.tree.rootSub.state != computedClean || p.tree.ids.dirty || p.tree.editableNeedsResolve || p.render.visualStale || p.viewportChanged() || (p.win != nil && p.win.hasPendingFocusSettlement()) {
 		return true
 	}
 	root := p.tree.rootNode()
@@ -467,6 +483,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	defer func() {
 		if !normalReturn {
 			p.tree.pruneDeadRefs()
+			p.tree.pruneDeadTextFieldHosts()
 		}
 	}()
 	presentSt := presentRestartState{
@@ -490,6 +507,8 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		presentSt.phase1Refs = st.seenRefs
 		presentSt.phase1RefsPending = true
+		presentSt.phase1TextStates = st.seenTextStates
+		presentSt.phase1TextPending = true
 		p.appendLifecycleFromPhase1(st)
 		p.counters.Renders++
 		presentSt.phase1Ran = true
@@ -510,6 +529,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.hasCommittedFrame = true
 	}
 	if !p.verifyOnly && p.win != nil {
+		p.commitEditableFrames()
 		p.win.input.retireOnCommit(root)
 		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
 		p.win.settleFocusOnCommit(root)

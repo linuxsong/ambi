@@ -32,6 +32,55 @@ func GraphemeBoundaries(s string) []int {
 	return append(out, len(s))
 }
 
+// ForEachGrapheme invokes fn with byte bounds [start, end) for each UAX #29
+// grapheme cluster in s in linear time, stopping early when fn returns false.
+func ForEachGrapheme(s string, fn func(start, end int) bool) {
+	if s == "" {
+		return
+	}
+	ascii := true
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		for i := 0; i < len(s); {
+			next := i + 1
+			if s[i] == '\r' && next < len(s) && s[next] == '\n' {
+				next++
+			}
+			if !fn(i, next) {
+				return
+			}
+			i = next
+		}
+		return
+	}
+	runes := make([]rune, 0, len(s))
+	offs := make([]int, 0, len(s))
+	for i, r := range s {
+		runes = append(runes, r)
+		offs = append(offs, i)
+	}
+	var seg segmenter.Segmenter
+	seg.Init(runes)
+	start := 0
+	for it := seg.GraphemeIterator(); it.Next(); {
+		off := offs[it.Grapheme().Offset]
+		if off > start {
+			if !fn(start, off) {
+				return
+			}
+			start = off
+		}
+	}
+	if start < len(s) {
+		fn(start, len(s))
+	}
+}
+
 const (
 	graphemeInlineCap    = 128 // stack buffer rune capacity before heap fallback
 	graphemeParaMaxBytes = 512 // paragraphs within this limit skip cut-point search

@@ -584,6 +584,10 @@ func IsLineBreak(r rune) bool {
 // were the whole text (ADR-094, D3483). So a paragraph shapes the same in
 // a Layout of the whole text as on its own in Blocks, and a combining mark
 // after a break starts a run instead of joining the previous one.
+// Non-line-break control characters (such as \t or \x1f) are isolated into
+// control-only runs (coalescing consecutive ones with matching style, face,
+// and bidi level) and likewise terminate preceding shaping context so they
+// never merge with neighboring marks or break run bounds.
 func (fs *FontSystem) itemize(raw, text []rune, graph []bool, styleOf []uint32, chains []*chain, logical []float64, levels []int8) []run {
 	var runs []run
 	ctx, first := 0, 0 // start of the text after the last break, and its first run

@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -1326,6 +1327,481 @@ func TestEditableTextR2Regressions(t *testing.T) {
 		}
 		if !st.Undo() || st.PeekText() != "" {
 			t.Fatalf("undo 3 got %q, want \"\"", st.PeekText())
+		}
+	})
+}
+
+func TestEditableTextR3Regressions(t *testing.T) {
+	// P0-1: multi-line AcceptsTab(true) block indent/outdent with tail-line-at-col-0 exclusion.
+	t.Run("multiline_tab_indent_outdent", func(t *testing.T) {
+		st := NewTextFieldState("abc\ndef\nghi")
+		changes := 0
+		var filterMode string
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      st,
+				LineLimits: MultiLine(2, 6),
+				AcceptsTab: true,
+				OnChange: func(*Cx, string) {
+					changes++
+				},
+				InputFilter: func(ch TextEditChange) (string, TextSelection, bool) {
+					switch filterMode {
+					case "reject":
+						return "", ch.OldSelection, false
+					case "bad_utf8":
+						return string([]byte{0xff}), ch.NewSelection, true
+					default:
+						return ch.NewText, ch.NewSelection, true
+					}
+				},
+			}).ID("tabml").Style(NewStyle().Width(240).Height(120).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+		id, _ := hc.win.pipeline.tree.lookupByID("tabml")
+		hc.Focus(uint64(id))
+		hc.Settle()
+
+		// Multi-line selection ending at col 0 of line 3 ("abc\ndef\n") indents lines 1 & 2 only.
+		st.SetSelection(TextSelection{Anchor: 0, Focus: 8})
+		changes = 0
+		hc.win.sendKey(KeyEvent{Key: KeyTab})
+		hc.Settle()
+		if st.PeekText() != "\tabc\n\tdef\nghi" || st.PeekSelection() != (TextSelection{Anchor: 0, Focus: 10}) {
+			t.Fatalf("indent got text=%q sel=%+v", st.PeekText(), st.PeekSelection())
+		}
+		if changes != 1 {
+			t.Fatalf("indent OnChange count=%d, want 1", changes)
+		}
+		// Single Undo reverts both lines atomically.
+		if !st.Undo() || st.PeekText() != "abc\ndef\nghi" {
+			t.Fatalf("indent undo got %q", st.PeekText())
+		}
+
+		// Reverse selection mid-line preserves direction across indent and outdent.
+		st.SetSelection(TextSelection{Anchor: 5, Focus: 1})
+		hc.win.sendKey(KeyEvent{Key: KeyTab})
+		hc.Settle()
+		if st.PeekText() != "\tabc\n\tdef\nghi" || st.PeekSelection() != (TextSelection{Anchor: 7, Focus: 2}) {
+			t.Fatalf("reverse indent got text=%q sel=%+v", st.PeekText(), st.PeekSelection())
+		}
+		// Shift+Tab outdents back cleanly in a single step.
+		changes = 0
+		hc.win.sendKey(KeyEvent{Key: KeyTab, Modifiers: ModifierShift})
+		hc.Settle()
+		if st.PeekText() != "abc\ndef\nghi" || st.PeekSelection() != (TextSelection{Anchor: 5, Focus: 1}) || changes != 1 {
+			t.Fatalf("reverse outdent got text=%q sel=%+v changes=%d", st.PeekText(), st.PeekSelection(), changes)
+		}
+
+		// Outdent with no leading tabs consumes without recording undo or firing OnChange.
+		st.ClearHistory()
+		changes = 0
+		hc.win.sendKey(KeyEvent{Key: KeyTab, Modifiers: ModifierShift})
+		hc.Settle()
+		if st.PeekCanUndo() || changes != 0 {
+			t.Fatalf("no-op outdent polluted history=%v changes=%d", st.PeekCanUndo(), changes)
+		}
+
+		// Partial outdent removes leading tab only where present; collapsed Shift+Tab outdents current line.
+		st.SetText("\tabc\ndef")
+		st.SetSelection(TextSelection{Anchor: 0, Focus: len("\tabc\ndef")})
+		hc.win.sendKey(KeyEvent{Key: KeyTab, Modifiers: ModifierShift})
+		hc.Settle()
+		if st.PeekText() != "abc\ndef" || st.PeekSelection() != (TextSelection{Anchor: 0, Focus: 7}) {
+			t.Fatalf("partial outdent got text=%q sel=%+v", st.PeekText(), st.PeekSelection())
+		}
+		st.SetText("\tabc")
+		st.SetSelection(CollapsedSelection(2))
+		hc.win.sendKey(KeyEvent{Key: KeyTab, Modifiers: ModifierShift})
+		hc.Settle()
+		if st.PeekText() != "abc" || st.PeekSelection() != CollapsedSelection(1) {
+			t.Fatalf("collapsed outdent got text=%q sel=%+v", st.PeekText(), st.PeekSelection())
+		}
+
+		// Single-line selection + Tab still replaces selection with '\t'.
+		st.SetText("abc\ndef")
+		st.SetSelection(TextSelection{Anchor: 1, Focus: 2})
+		hc.win.sendKey(KeyEvent{Key: KeyTab})
+		hc.Settle()
+		if st.PeekText() != "a\tc\ndef" {
+			t.Fatalf("single-line Tab replace got %q", st.PeekText())
+		}
+
+		// Option/Alt+Tab must NOT indent or insert.
+		st.SetText("abc\ndef")
+		st.SetSelection(TextSelection{Anchor: 0, Focus: 7})
+		hc.win.sendKey(KeyEvent{Key: KeyTab, Modifiers: ModifierAlt})
+		hc.Settle()
+		if st.PeekText() != "abc\ndef" {
+			t.Fatalf("Alt+Tab must not indent, got %q", st.PeekText())
+		}
+
+		// InputFilter reject and invalid UTF-8 paths on block indent.
+		filterMode = "reject"
+		hc.win.sendKey(KeyEvent{Key: KeyTab})
+		hc.Settle()
+		if st.PeekText() != "abc\ndef" {
+			t.Fatalf("rejected block indent mutated text: %q", st.PeekText())
+		}
+		filterMode = "bad_utf8"
+		errBefore := len(hc.Errors())
+		hc.win.sendKey(KeyEvent{Key: KeyTab})
+		hc.Settle()
+		if len(hc.Errors()) <= errBefore || st.PeekText() != "abc\ndef" {
+			t.Fatalf("invalid UTF-8 filter on block indent errors=%v text=%q", hc.Errors()[errBefore:], st.PeekText())
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// P1-1 (D3980): writable EditableText protects Space/Shift+Space/single printable keys from L4 bindings.
+	t.Run("l4_binding_protection", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+		actSpace := NewAction("act.space", Interact)
+		actK := NewAction("act.k", Interact)
+		actCtrlK := NewAction("act.ctrlk", Interact)
+		app.RegisterActions(actSpace, actK, actCtrlK)
+		spaceHits, kHits, ctrlKHits := 0, 0, 0
+		app.On(actSpace.Handle(func(*Cx) error { spaceHits++; return nil }))
+		app.On(actK.Handle(func(*Cx) error { kHits++; return nil }))
+		app.On(actCtrlK.Handle(func(*Cx) error { ctrlKHits++; return nil }))
+		if err := app.BindKeys(
+			Key("space", actSpace),
+			Key("shift-space", actSpace),
+			Key("k", actK),
+			Key("shift-k", actK),
+			Key("ctrl-k", actCtrlK),
+		); err != nil {
+			t.Fatal(err)
+		}
+		st := NewTextFieldState("")
+		readOnly := NewState(false)
+		disabled := NewState(false)
+		hc := newEditableTestHC(Func(func(cx *Cx) Element {
+			return Column(
+				EditableText(EditableTextSpec{
+					State:      st,
+					LineLimits: SingleLine(),
+					ReadOnly:   readOnly.Get(cx),
+				}).ID("ed").Disabled(disabled.Get(cx)).Style(NewStyle().Width(180).Height(30).Build()),
+				Div().ID("other").Focusable(true).Style(NewStyle().Width(60).Height(28).Build()),
+			)
+		}), app, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		otherID, _ := hc.win.pipeline.tree.lookupByID("other")
+		hc.Focus(uint64(edID))
+		hc.Settle()
+
+		// Even with empty Text, Space/Shift+Space/k/Shift+k must skip L4 and insert nothing for "k".
+		hc.win.sendKey(KeyEvent{Key: "k"})
+		hc.win.sendKey(KeyEvent{Key: "k", Modifiers: ModifierShift})
+		hc.win.sendKey(KeyEvent{Key: KeySpace, Modifiers: ModifierShift, Text: " "})
+		hc.Settle()
+		if spaceHits != 0 || kHits != 0 {
+			t.Fatalf("L4 stole keys from writable EditableText: space=%d k=%d", spaceHits, kHits)
+		}
+		// Ctrl+K is NOT protected and still invokes L4.
+		hc.win.sendKey(KeyEvent{Key: "k", Modifiers: ModifierControl})
+		hc.Settle()
+		if ctrlKHits != 1 {
+			t.Fatalf("Ctrl+K should still hit L4, got %d", ctrlKHits)
+		}
+		// ReadOnly field does NOT block L4.
+		readOnly.Set(true)
+		hc.Settle()
+		hc.win.sendKey(KeyEvent{Key: "k"})
+		hc.Settle()
+		if kHits != 1 {
+			t.Fatalf("ReadOnly field should allow L4 k binding, got %d", kHits)
+		}
+		// Disabled or unfocused field allows L4.
+		readOnly.Set(false)
+		disabled.Set(true)
+		hc.Settle()
+		hc.win.sendKey(KeyEvent{Key: "k"})
+		hc.Settle()
+		if kHits != 2 {
+			t.Fatalf("Disabled field should allow L4 k binding, got %d", kHits)
+		}
+		disabled.Set(false)
+		hc.Focus(uint64(otherID))
+		hc.Settle()
+		hc.win.sendKey(KeyEvent{Key: "k"})
+		hc.Settle()
+		if kHits != 3 {
+			t.Fatalf("Unfocused field should allow L4 k binding, got %d", kHits)
+		}
+		// Verify isSinglePrintableKey guards empty and multi-rune names.
+		if isSinglePrintableKey("") || isSinglePrintableKey(KeyEnter) || isSinglePrintableKey("\x07") || !isSinglePrintableKey("a") {
+			t.Fatal("isSinglePrintableKey returned unexpected classification")
+		}
+	})
+
+	// P1-2 (D3981) & P2-5: cross-platform Alt text policy and Ctrl+Y redo policy.
+	t.Run("platform_alt_and_redoy_policy", func(t *testing.T) {
+		cases := []struct {
+			goos      string
+			wantAlt   bool
+			wantRedoY bool
+		}{
+			{"darwin", true, false},
+			{"linux", false, true},
+			{"windows", false, true},
+		}
+		for _, tc := range cases {
+			if got := allowAltTextInput(tc.goos); got != tc.wantAlt {
+				t.Fatalf("allowAltTextInput(%q)=%v want %v", tc.goos, got, tc.wantAlt)
+			}
+			if got := textInputModifiersAllowed(ModifierAlt, tc.goos); got != tc.wantAlt {
+				t.Fatalf("textInputModifiersAllowed(Alt,%q)=%v want %v", tc.goos, got, tc.wantAlt)
+			}
+			if textInputModifiersAllowed(ModifierControl, tc.goos) || textInputModifiersAllowed(ModifierCommand, tc.goos) {
+				t.Fatalf("Ctrl/Cmd must never pass textInputModifiersAllowed(%q)", tc.goos)
+			}
+			if got := redoYKeyAllowed(tc.goos); got != tc.wantRedoY {
+				t.Fatalf("redoYKeyAllowed(%q)=%v want %v", tc.goos, got, tc.wantRedoY)
+			}
+		}
+		st := NewTextFieldState("a")
+		readOnly := NewState(false)
+		hc := newEditableTestHC(Func(func(cx *Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      st,
+				LineLimits: SingleLine(),
+				ReadOnly:   readOnly.Get(cx),
+			}).ID("ry").Style(NewStyle().Width(140).Height(30).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+		id, _ := hc.win.pipeline.tree.lookupByID("ry")
+		n := hc.win.pipeline.tree.arena.resolve(id)
+		ec := n.editableCold()
+		st.SetText("ab")
+		st.Undo()
+		hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		if hc.win.handleEditableModKeyForOS(hc.win.pipeline.tree, n, ec, "y", "darwin") {
+			hc.win.input.leaveInputDispatch()
+			t.Fatal("darwin mod+y must return false")
+		}
+		if !hc.win.handleEditableModKeyForOS(hc.win.pipeline.tree, n, ec, "y", "linux") || st.PeekText() != "ab" {
+			hc.win.input.leaveInputDispatch()
+			t.Fatalf("linux writable Ctrl+Y failed: text=%q", st.PeekText())
+		}
+		hc.win.input.leaveInputDispatch()
+		st.Undo()
+		readOnly.Set(true)
+		hc.Settle()
+		n = hc.win.pipeline.tree.arena.resolve(id)
+		ec = n.editableCold()
+		hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		defer hc.win.input.leaveInputDispatch()
+		if !hc.win.handleEditableModKeyForOS(hc.win.pipeline.tree, n, ec, "y", "windows") || st.PeekText() != "a" {
+			t.Fatalf("windows read-only Ctrl+Y must consume without redo: text=%q", st.PeekText())
+		}
+	})
+
+	// P1-3: unified KeySpace/text path and multi-rune line-break/control rejection.
+	t.Run("unified_text_and_multiline_ctrl_filter", func(t *testing.T) {
+		if !isAllLineBreakOrControl("\r\n") || !isAllLineBreakOrControl("\x07\n") || isAllLineBreakOrControl("") || isAllLineBreakOrControl("a\n") {
+			t.Fatal("isAllLineBreakOrControl classification mismatch")
+		}
+		st := NewTextFieldState("x")
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      st,
+				LineLimits: SingleLine(),
+			}).ID("ut").Style(NewStyle().Width(160).Height(30).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+		id, _ := hc.win.pipeline.tree.lookupByID("ut")
+		hc.Focus(uint64(id))
+		hc.Settle()
+		hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		defer hc.win.input.leaveInputDispatch()
+		tStore := hc.win.pipeline.tree
+		seq := hc.win.focus.pendingSeq
+		if hc.win.dispatchKeyL15Editable(tStore, id, seq, KeyEvent{Key: KeyEnter, Modifiers: ModifierShift, Text: "\r\n"}) {
+			t.Fatal("Shift+Enter with CRLF Text must return false from L1.5")
+		}
+		if hc.win.dispatchKeyL15Editable(tStore, id, seq, KeyEvent{Key: KeySpace, Text: "\x07"}) {
+			t.Fatal("KeySpace with control Text must return false from L1.5")
+		}
+		if hc.win.dispatchKeyL15Editable(tStore, id, seq, KeyEvent{Key: KeySpace, Modifiers: ModifierAlt}) {
+			t.Fatal("Alt+KeySpace with empty Text must return false")
+		}
+		if !hc.win.dispatchKeyL15Editable(tStore, id, seq, KeyEvent{Key: KeySpace}) || st.PeekText() != "x " {
+			t.Fatalf("KeySpace empty Text got %q", st.PeekText())
+		}
+	})
+
+	// P1-4: handleEditableDelete full branch coverage + multi-line Enter/mod+Enter +
+	// multi-line selection/placeholder + soft-wrap AffinityBefore + TypeText close mid-stream + non-finite guards.
+	t.Run("delete_multiline_and_misc_branches", func(t *testing.T) {
+		st := NewTextFieldState("one two\nthree four")
+		readOnly := NewState(false)
+		submits := 0
+		hc := newEditableTestHC(Func(func(cx *Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:       st,
+				LineLimits:  MultiLine(2, 5),
+				ReadOnly:    readOnly.Get(cx),
+				Placeholder: "Enter notes",
+				OnSubmit: func(*Cx) {
+					submits++
+				},
+			}).ID("ml").Style(NewStyle().Width(220).Height(100).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+		id, _ := hc.win.pipeline.tree.lookupByID("ml")
+		hc.Focus(uint64(id))
+		hc.Settle()
+
+		// Multi-line selection highlight quad check.
+		st.SetSelection(TextSelection{Anchor: 0, Focus: 5})
+		hc.Settle()
+		sc := hc.win.pipeline.render.presentedScene()
+		if len(sc.Quads) < 2 {
+			t.Fatalf("expected selection and caret quads on multi-line field, got %d", len(sc.Quads))
+		}
+		// Delete selection via Backspace and Delete; unsupported modifier returns false.
+		hc.win.sendKey(KeyEvent{Key: KeyBackspace})
+		hc.Settle()
+		if st.PeekText() != "wo\nthree four" {
+			t.Fatalf("selection Backspace got %q", st.PeekText())
+		}
+		// Backspace at start is a no-op; Delete at end is a no-op.
+		st.SetSelection(CollapsedSelection(0))
+		hc.win.sendKey(KeyEvent{Key: KeyBackspace})
+		hc.Settle()
+		if st.PeekText() != "wo\nthree four" {
+			t.Fatalf("Backspace at start mutated text: %q", st.PeekText())
+		}
+		st.SetSelection(CollapsedSelection(len(st.PeekText())))
+		hc.win.sendKey(KeyEvent{Key: KeyDelete})
+		hc.Settle()
+		if st.PeekText() != "wo\nthree four" {
+			t.Fatalf("Delete at end mutated text: %q", st.PeekText())
+		}
+		// Single grapheme Backspace & Delete, word Backspace & Delete, darwin Command line Backspace & Delete.
+		st.SetText("alpha beta gamma")
+		st.SetSelection(CollapsedSelection(5))
+		hc.win.sendKey(KeyEvent{Key: KeyBackspace})
+		hc.Settle()
+		if st.PeekText() != "alph beta gamma" {
+			t.Fatalf("single Backspace got %q", st.PeekText())
+		}
+		hc.win.sendKey(KeyEvent{Key: KeyDelete})
+		hc.Settle()
+		if st.PeekText() != "alphbeta gamma" {
+			t.Fatalf("single Delete got %q", st.PeekText())
+		}
+		word := wordModForOS(runtime.GOOS)
+		hc.win.sendKey(KeyEvent{Key: KeyBackspace, Modifiers: word})
+		hc.Settle()
+		if st.PeekText() != "beta gamma" {
+			t.Fatalf("word Backspace got %q", st.PeekText())
+		}
+		hc.win.sendKey(KeyEvent{Key: KeyDelete, Modifiers: word})
+		hc.Settle()
+		if st.PeekText() != " gamma" {
+			t.Fatalf("word Delete got %q", st.PeekText())
+		}
+		n := hc.win.pipeline.tree.arena.resolve(id)
+		ec := n.editableCold()
+		hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		if hc.win.handleEditableDelete(hc.win.pipeline.tree, id, ec, false, ModifierControl|ModifierAlt, word) {
+			t.Fatal("unsupported modifier on Delete/Backspace must return false")
+		}
+		if runtime.GOOS == "darwin" {
+			st.SetText("hello world")
+			st.SetSelection(CollapsedSelection(5))
+			hc.win.handleEditableDelete(hc.win.pipeline.tree, id, ec, false, ModifierCommand, word)
+			if st.PeekText() != " world" {
+				t.Fatalf("darwin Cmd+Backspace got %q", st.PeekText())
+			}
+			hc.win.handleEditableDelete(hc.win.pipeline.tree, id, ec, true, ModifierCommand, word)
+			if st.PeekText() != "" {
+				t.Fatalf("darwin Cmd+Delete got %q", st.PeekText())
+			}
+		}
+		hc.win.input.leaveInputDispatch()
+
+		// Multi-line Enter inserts newline; mod+Enter fires OnSubmit; ReadOnly blocks delete/Enter.
+		st.SetText("hi")
+		st.SetSelection(CollapsedSelection(2))
+		hc.win.sendKey(KeyEvent{Key: KeyEnter})
+		hc.Settle()
+		if st.PeekText() != "hi\n" {
+			t.Fatalf("multi-line Enter got %q", st.PeekText())
+		}
+		hc.win.sendKey(KeyEvent{Key: KeyEnter, Modifiers: modKeyForOS(runtime.GOOS)})
+		hc.Settle()
+		if submits != 1 {
+			t.Fatalf("multi-line mod+Enter submits=%d, want 1", submits)
+		}
+		readOnly.Set(true)
+		hc.Settle()
+		hc.win.sendKey(KeyEvent{Key: KeyBackspace})
+		hc.win.sendKey(KeyEvent{Key: KeyEnter})
+		hc.Settle()
+		if st.PeekText() != "hi\n" {
+			t.Fatalf("ReadOnly mutated multi-line text: %q", st.PeekText())
+		}
+		// Empty multi-line placeholder renders cleanly.
+		readOnly.Set(false)
+		st.SetText("")
+		hc.Settle()
+		if ec.placeholderPara == nil {
+			t.Fatal("expected placeholderPara on empty multi-line field")
+		}
+		// Soft-wrap End at a hanging-space wrap falls back to PrevGrapheme with AffinityStrong
+		// when LineOf(end, AffinityBefore) assigns end to the next visual line.
+		st.SetText("supercalifragilistic expialidocious wrapping text here")
+		hc.Settle()
+		st.SetSelection(CollapsedSelection(0))
+		hc.Settle()
+		_, line0End := ec.blocks.LineBounds(0, text.AffinityStrong)
+		hc.win.sendKey(KeyEvent{Key: KeyEnd})
+		hc.Settle()
+		if ec.blocks.LineCount() < 2 || st.PeekSelection().Focus != text.PrevGrapheme(st.PeekText(), line0End) || st.affinity != text.AffinityStrong {
+			t.Fatalf("soft-wrap End got lines=%d sel=%+v aff=%v (line0End=%d)", ec.blocks.LineCount(), st.PeekSelection(), st.affinity, line0End)
+		}
+		// Non-finite lineHeightPx guard.
+		badEC := editableCold{fontSize: 16, lineHeight: float32(math.NaN())}
+		if badEC.lineHeightPx(1) != 0 {
+			t.Fatal("NaN lineHeight must yield 0 lineHeightPx")
+		}
+		badEC.lineHeight = float32(math.Inf(1))
+		if badEC.lineHeightPx(1) != 0 {
+			t.Fatal("+Inf lineHeight must yield 0 lineHeightPx")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+
+		// TypeText early-exit when window closes mid-stream.
+		var seen []string
+		stClose := NewTextFieldState("")
+		var hcClose *headlessCore
+		hcClose = newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stClose,
+				LineLimits: SingleLine(),
+				InputFilter: func(ch TextEditChange) (string, TextSelection, bool) {
+					seen = append(seen, ch.Inserted)
+					hcClose.Close()
+					return ch.NewText, ch.NewSelection, true
+				},
+			}).ID("cl").Style(NewStyle().Width(140).Height(30).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		clID, _ := hcClose.win.pipeline.tree.lookupByID("cl")
+		hcClose.Focus(uint64(clID))
+		hcClose.Settle()
+		hcClose.TypeText("abc")
+		if len(seen) != 1 || seen[0] != "a" {
+			t.Fatalf("TypeText should stop after Close(), seen=%v", seen)
 		}
 	})
 }

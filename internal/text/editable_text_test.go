@@ -109,6 +109,71 @@ func TestItemizeControlRunIsolation(t *testing.T) {
 	if items[0].start != 0 || items[0].end != 1 || items[1].start != 1 || items[1].end != len(manyTabs) {
 		t.Fatalf("unexpected run bounds: %+v", items)
 	}
+	// Non-line-break control run isolates preceding and following runs including combining marks.
+	rawStr := "A\t\u0301B"
+	ctrlItems := testItems(fs, rawStr, nil, st)
+	if len(ctrlItems) != 3 {
+		t.Fatalf("expected 3 runs for A\\t\\u0301B, got %d: %+v", len(ctrlItems), ctrlItems)
+	}
+	if ctrlItems[0].start != 0 || ctrlItems[0].end != 1 || ctrlItems[1].start != 1 || ctrlItems[1].end != 2 || ctrlItems[2].start != 2 || ctrlItems[2].end != len(rawStr) {
+		t.Fatalf("unexpected run bounds for A\\t\\u0301B: %+v", ctrlItems)
+	}
+	// Verify ctxStart/ctxEnd directly via itemize so preceding/following shaping contexts stay disjoint.
+	rawRunes := []rune(rawStr)
+	// True UAX#29 grapheme boundaries for "A\t\u0301B": A | \t | \u0301 | B.
+	graph := []bool{true, true, true, true}
+	ch := fs.chainForSize(WeightRegular, "", false, "", 16)
+	rawRuns := fs.itemize(rawRunes, rawRunes, graph, make([]uint32, len(rawRunes)), []*chain{ch}, []float64{16}, nil)
+	if len(rawRuns) != 3 || rawRuns[0].ctxEnd != 1 || rawRuns[1].ctxStart != 1 || rawRuns[1].ctxEnd != 2 || rawRuns[2].ctxStart != 2 {
+		t.Fatalf("control run failed to isolate context: %+v", rawRuns)
+	}
+}
+
+func TestForEachGrapheme(t *testing.T) {
+	cases := []struct {
+		name string
+		s    string
+		want []string
+	}{
+		{"empty", "", nil},
+		{"ascii_crlf", "a\r\nb", []string{"a", "\r\n", "b"}},
+		{"combining", "ae\u0301b", []string{"a", "e\u0301", "b"}},
+		{"emoji_zwj", "x👨\u200d👩\u200d👧y", []string{"x", "👨\u200d👩\u200d👧", "y"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			ForEachGrapheme(tc.s, func(start, end int) bool {
+				got = append(got, tc.s[start:end])
+				return true
+			})
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %#v, want %#v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("index %d: got %q, want %q", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+	// Early stop works for both ASCII and non-ASCII paths.
+	countASCII := 0
+	ForEachGrapheme("abcd", func(_, _ int) bool {
+		countASCII++
+		return countASCII < 2
+	})
+	if countASCII != 2 {
+		t.Fatalf("ASCII early stop count=%d, want 2", countASCII)
+	}
+	countUni := 0
+	ForEachGrapheme("ae\u0301bc", func(_, _ int) bool {
+		countUni++
+		return countUni < 2
+	})
+	if countUni != 2 {
+		t.Fatalf("Unicode early stop count=%d, want 2", countUni)
+	}
 }
 
 func TestParagraphAndBlocksEqual(t *testing.T) {
@@ -156,13 +221,13 @@ func TestParagraphAndBlocksEqual(t *testing.T) {
 	if !BlocksEqual(b1, b3) {
 		t.Fatal("BlocksEqual must treat incrementally updated and freshly built Blocks as equal")
 	}
-	// BlocksEqual skips redundant per-line src string comparison when top-level b.s matches.
+	// BlocksEqual checks per-line src strings as well so stale line sources never pass silently.
 	b3.paras[0].p = &Paragraph{}
 	*b3.paras[0].p = *b1.paras[0].p
 	b3.paras[0].p.Lines = append([]Line(nil), b1.paras[0].p.Lines...)
-	b3.paras[0].p.Lines[0].src = "ignored-in-blocks-equal"
-	if !BlocksEqual(b1, b3) {
-		t.Fatal("BlocksEqual must skip redundant line.src check when top-level text matches")
+	b3.paras[0].p.Lines[0].src = "different-src"
+	if BlocksEqual(b1, b3) {
+		t.Fatal("BlocksEqual must detect line.src mismatch")
 	}
 	if ParagraphEqual(b1.paras[0].p, b3.paras[0].p) {
 		t.Fatal("ParagraphEqual must still compare line.src")

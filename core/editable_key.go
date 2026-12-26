@@ -162,6 +162,78 @@ func (w *Window) applyEditableSelection(t *treeStore, targetID NodeID, nextSel T
 	}
 }
 
+func allowAltTextInput(goos string) bool {
+	return goos == "darwin"
+}
+
+func textInputModifiersAllowed(mods Modifiers, goos string) bool {
+	blocked := ModifierControl | ModifierCommand
+	if !allowAltTextInput(goos) {
+		blocked |= ModifierAlt
+	}
+	return mods&blocked == 0
+}
+
+func redoYKeyAllowed(goos string) bool {
+	return goos != "darwin"
+}
+
+func isAllLineBreakOrControl(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !text.IsLineBreak(r) && !unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSinglePrintableKey(k KeyName) bool {
+	s := string(k)
+	if s == "" {
+		return false
+	}
+	r, sz := utf8.DecodeRuneInString(s)
+	return sz == len(s) && unicode.IsPrint(r)
+}
+
+// shouldProtectEditableTextKey prevents L4 global bindings from stealing
+// plain/Shift Space or single printable character keys from a focused writable
+// EditableText, even when KeyEvent.Text is empty (D3980).
+func (w *Window) shouldProtectEditableTextKey(focusedID NodeID, focusSeqBefore uint64, ev KeyEvent) bool {
+	if w.focus.pendingSeq != focusSeqBefore {
+		return false
+	}
+	if ev.Modifiers != ModifierNone && ev.Modifiers != ModifierShift {
+		return false
+	}
+	if ev.Key != KeySpace && !isSinglePrintableKey(ev.Key) {
+		return false
+	}
+	fn := w.input.resolveLiveEditable(focusedID)
+	return fn != nil && !fn.cold.editable.spec.ReadOnly
+}
+
+func (w *Window) handleEditableTab(t *treeStore, targetID NodeID, ec *editableCold, outdent bool) bool {
+	state := ec.state
+	if !outdent && (!ec.spec.LineLimits.isMulti() || selectedHardLineCount(state.text, state.sel.Range()) <= 1) {
+		return w.applyEditableInsert(t, targetID, "\t", editMergeNone)
+	}
+	oldSel := state.sel
+	tChanged, sChanged, accepted, err := state.applyBlockIndent(oldSel, outdent, ec.spec.InputFilter)
+	if err != nil {
+		w.reportWindowError(err)
+		return true
+	}
+	if !accepted {
+		return true
+	}
+	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
+	return true
+}
+
 func (w *Window) dispatchKeyL15Editable(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent) bool {
 	if w.input.dispatchRevoked() || w.focus.pendingSeq != focusSeqBefore {
 		return false
@@ -180,10 +252,7 @@ func (w *Window) dispatchKeyL15Editable(t *treeStore, focusedID NodeID, focusSeq
 		if ec.spec.ReadOnly || !ec.spec.AcceptsTab {
 			return false
 		}
-		if ev.Modifiers == ModifierNone {
-			w.applyEditableInsert(t, fn.id, "\t", editMergeNone)
-		}
-		return true
+		return w.handleEditableTab(t, fn.id, ec, ev.Modifiers == ModifierShift)
 	}
 	mod := modKeyForOS(runtime.GOOS)
 	word := wordModForOS(runtime.GOOS)
@@ -201,38 +270,31 @@ func (w *Window) dispatchKeyL15Editable(t *treeStore, focusedID NodeID, focusSeq
 	if handled := w.handleEditableNavOrEditKey(t, fn, ec, ev, mod, word); handled {
 		return true
 	}
-	if ev.Key == KeySpace && ev.Modifiers&(ModifierControl|ModifierAlt|ModifierCommand) == 0 {
-		ins := ev.Text
-		if ins == "" {
-			ins = " "
-		}
-		if !utf8.ValidString(ins) {
-			w.reportWindowError(errInvalidUTF8Text)
-			return true
-		}
-		if ec.spec.ReadOnly {
-			return true
-		}
-		return w.applyEditableInsert(t, fn.id, ins, editMergeNone)
+	textIn := ev.Text
+	if ev.Key == KeySpace && textIn == "" && ev.Modifiers&(ModifierControl|ModifierAlt|ModifierCommand) == 0 {
+		textIn = " "
 	}
-	if ev.Text != "" && ev.Modifiers&(ModifierControl|ModifierCommand) == 0 {
-		if !utf8.ValidString(ev.Text) {
-			w.reportWindowError(errInvalidUTF8Text)
-			return true
-		}
-		r0, sz := utf8.DecodeRuneInString(ev.Text)
-		if sz == len(ev.Text) && (text.IsLineBreak(r0) || unicode.IsControl(r0)) {
-			return false
-		}
-		if ec.spec.ReadOnly {
-			return true
-		}
-		return w.applyEditableInsert(t, fn.id, ev.Text, insertMergeKind(ev.Text))
+	if textIn == "" || !textInputModifiersAllowed(ev.Modifiers, runtime.GOOS) {
+		return false
 	}
-	return false
+	if !utf8.ValidString(textIn) {
+		w.reportWindowError(errInvalidUTF8Text)
+		return true
+	}
+	if isAllLineBreakOrControl(textIn) {
+		return false
+	}
+	if ec.spec.ReadOnly {
+		return true
+	}
+	return w.applyEditableInsert(t, fn.id, textIn, insertMergeKind(textIn))
 }
 
 func (w *Window) handleEditableModKey(t *treeStore, fn *RenderNode, ec *editableCold, key KeyName) bool {
+	return w.handleEditableModKeyForOS(t, fn, ec, key, runtime.GOOS)
+}
+
+func (w *Window) handleEditableModKeyForOS(t *treeStore, fn *RenderNode, ec *editableCold, key KeyName, goos string) bool {
 	state := ec.state
 	switch key {
 	case "a":
@@ -266,7 +328,7 @@ func (w *Window) handleEditableModKey(t *treeStore, fn *RenderNode, ec *editable
 		}
 		return true
 	case "y":
-		if runtime.GOOS != "darwin" {
+		if redoYKeyAllowed(goos) {
 			if !ec.spec.ReadOnly {
 				w.applyEditableUndoRedo(t, fn.id, state, true)
 			}

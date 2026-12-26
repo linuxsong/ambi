@@ -178,8 +178,10 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 	if w.dispatchKeyL35OverlayEscape(t, ev, epoch) || r.dispatchRevoked() {
 		return
 	}
-	if w.dispatchKeyL4Bindings(ev) || r.dispatchRevoked() {
-		return
+	if !w.shouldProtectEditableTextKey(focusedID, focusSeqBefore, ev) {
+		if w.dispatchKeyL4Bindings(ev) || r.dispatchRevoked() {
+			return
+		}
 	}
 	w.dispatchKeyL5Defaults(t, focusedID, focusSeqBefore, ev)
 }

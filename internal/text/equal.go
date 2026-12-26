@@ -186,7 +186,7 @@ func BlocksEqual(a, b *Blocks) bool {
 			!eqF64(ap.height, bp.height) ||
 			ap.run != bp.run ||
 			ap.nRuns != bp.nRuns ||
-			!paragraphEqual(ap.p, bp.p, false) {
+			!paragraphEqual(ap.p, bp.p, true) {
 			return false
 		}
 	}

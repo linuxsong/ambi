@@ -316,7 +316,10 @@ func (ec *editableCold) buildTextStyle(scale float32, rtl bool) text.Style {
 
 func (ec *editableCold) lineHeightPx(scale float32) float32 {
 	if ec.lineHeight > 0 && isFinite(ec.lineHeight) {
-		return ec.fontSize * ec.lineHeight * normalizeScale(scale)
+		px := ec.fontSize * ec.lineHeight * normalizeScale(scale)
+		if isFinite(px) && px > 0 {
+			return px
+		}
 	}
 	return 0
 }
@@ -638,8 +641,11 @@ func (l *editableLeaf) Baselines(content layout.Size[float32]) layout.LeafBaseli
 	if lh <= 0 {
 		lh = m.LineHeight
 	}
+	if !(lh > 0) || !isFinite(lh) {
+		return layout.LeafBaselines{}
+	}
 	b := ((lh-(m.Ascent+m.Descent))/2 + m.Ascent) / scale
-	if !(b > 0) {
+	if !(b > 0) || !isFinite(b) {
 		return layout.LeafBaselines{}
 	}
 	if b > content.Height && content.Height > 0 {
@@ -1082,7 +1088,7 @@ func (p *framePipeline) paintEditableMultiLine(sc *scene.Scene, ec *editableCold
 		_, ch := ec.blocks.CaretLine(ec.state.sel.Focus, ec.state.affinity)
 		topY := contentRect.Y + cy*invScale
 		if topY < maxY {
-			caretX := min(contentRect.X+cx*invScale, contentRect.X+max(0, availW-1))
+			caretX := clampF32(contentRect.X+cx*invScale, contentRect.X, contentRect.X+max(0, availW-1))
 			sc.AddQuad(scene.Quad{
 				Bounds: scene.Rect{X: caretX, Y: topY, W: 1, H: ch * invScale},
 				Fill:   toSceneColor(ec.caretColor),

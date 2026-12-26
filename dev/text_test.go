@@ -113,15 +113,28 @@ func TestHeadlessTextAPIs(t *testing.T) {
 	if len(inserted) != 3 || inserted[0] != "a" || inserted[1] != "e\u0301" || inserted[2] != "b" {
 		t.Fatalf("Type grapheme splits = %#v, want [\"a\" \"e\\u0301\" \"b\"]", inserted)
 	}
-	if ts.PeekText() != "ae\u0301b" || cAfter.Renders-cBefore.Renders > 1 {
-		t.Fatalf("Type text=%q renders delta=%d", ts.PeekText(), cAfter.Renders-cBefore.Renders)
+	// subEditableText updates layout/paint without rebuilding (Renders=0).
+	// ADR-092 prepareDiscreteInput runs a skipPaint logical flush before each
+	// subsequent grapheme (2 flushes) plus the final Settle frame (L=3, P=1).
+	if ts.PeekText() != "ae\u0301b" || cAfter.Renders-cBefore.Renders != 0 || cAfter.Layouts-cBefore.Layouts != 3 || cAfter.Paints-cBefore.Paints != 1 {
+		t.Fatalf("Type text=%q deltas(R=%d,L=%d,P=%d), want (0,3,1)",
+			ts.PeekText(), cAfter.Renders-cBefore.Renders, cAfter.Layouts-cBefore.Layouts, cAfter.Paints-cBefore.Paints)
 	}
 	// All 3 grapheme inserts coalesce into a single undo entry.
 	if !ts.Undo() || ts.PeekText() != "" {
 		t.Fatalf("Type undo did not revert coalesced graphemes: %q", ts.PeekText())
 	}
 	hType.Settle()
+	// Empty, invalid UTF-8, and closed-window Type calls stay safe.
+	hType.Type("")
+	errBefore := len(hType.Errors())
+	hType.Type(string([]byte{0xff}))
+	if len(hType.Errors()) <= errBefore {
+		t.Fatalf("expected invalid UTF-8 diagnostic from Type, errors=%v", hType.Errors())
+	}
 	if err := hType.VerifyIncremental(); err != nil {
 		t.Fatal(err)
 	}
+	hType.Close()
+	hType.Type("after-close")
 }

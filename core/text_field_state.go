@@ -817,6 +817,23 @@ func (s *TextFieldState) notifyDeps(textChanged, selChanged, histFlipped bool) {
 	completed = true
 }
 
+func (s *TextFieldState) runInputFilter(filter InputFilter, ch TextEditChange) (filtered string, filteredSel TextSelection, ok bool, err error) {
+	s.inMutation = true
+	func() {
+		defer func() {
+			s.inMutation = false
+		}()
+		filtered, filteredSel, ok = filter(ch)
+	}()
+	if !ok {
+		return "", TextSelection{}, false, nil
+	}
+	if !utf8.ValidString(filtered) {
+		return "", TextSelection{}, false, errInvalidUTF8Text
+	}
+	return filtered, filteredSel, true, nil
+}
+
 func (s *TextFieldState) applyFilteredEdit(r TextRange, inserted string, filter InputFilter, multiLine, allowTab bool, merge editMergeKind) (textChanged, selChanged, accepted bool, err error) {
 	s.checkMutationAllowed("TextFieldState.applyFilteredEdit")
 	if !utf8.ValidString(inserted) {
@@ -831,26 +848,20 @@ func (s *TextFieldState) applyFilteredEdit(r TextRange, inserted string, filter 
 	filteredSel := rawSel
 	hasFilter := filter != nil
 	if hasFilter {
-		s.inMutation = true
 		var ok bool
-		func() {
-			defer func() {
-				s.inMutation = false
-			}()
-			filtered, filteredSel, ok = filter(TextEditChange{
-				OldText:      oldText,
-				OldSelection: oldSel,
-				Range:        r,
-				Inserted:     inserted,
-				NewText:      rawNew,
-				NewSelection: rawSel,
-			})
-		}()
+		filtered, filteredSel, ok, err = s.runInputFilter(filter, TextEditChange{
+			OldText:      oldText,
+			OldSelection: oldSel,
+			Range:        r,
+			Inserted:     inserted,
+			NewText:      rawNew,
+			NewSelection: rawSel,
+		})
+		if err != nil {
+			return false, false, false, err
+		}
 		if !ok {
 			return false, false, false, nil
-		}
-		if !utf8.ValidString(filtered) {
-			return false, false, false, errInvalidUTF8Text
 		}
 	}
 	finalText, finalSel := sanitizeFilteredSegment(oldText, r, inserted, filtered, filteredSel, multiLine, allowTab, hasFilter)
@@ -861,6 +872,128 @@ func (s *TextFieldState) applyFilteredEdit(r TextRange, inserted string, filter 
 	// If the inserted segment was fully stripped/sanitized away, keep history clean unless selection moved.
 	tChanged, sChanged := s.commitChange(finalText, finalSel, merge)
 	return tChanged, sChanged, true, nil
+}
+
+func (s *TextFieldState) applyBlockIndent(sel TextSelection, outdent bool, filter InputFilter) (textChanged, selChanged, accepted bool, err error) {
+	s.checkMutationAllowed("TextFieldState.applyBlockIndent")
+	oldText := s.text
+	oldSel := s.sel
+	rawNew, rawSel, editRange, inserted, _, changed := indentSelectionLines(oldText, sel, outdent)
+	if !changed {
+		return false, false, true, nil
+	}
+	filtered := rawNew
+	filteredSel := rawSel
+	hasFilter := filter != nil
+	if hasFilter {
+		var ok bool
+		filtered, filteredSel, ok, err = s.runInputFilter(filter, TextEditChange{
+			OldText:      oldText,
+			OldSelection: oldSel,
+			Range:        editRange,
+			Inserted:     inserted,
+			NewText:      rawNew,
+			NewSelection: rawSel,
+		})
+		if err != nil {
+			return false, false, false, err
+		}
+		if !ok {
+			return false, false, false, nil
+		}
+	}
+	finalText, finalSel := sanitizeFilteredSegment(oldText, editRange, inserted, filtered, filteredSel, true, true, hasFilter)
+	finalSel = clampAndSnapSelection(finalText, finalSel)
+	if finalText == oldText && finalSel == oldSel {
+		return false, false, true, nil
+	}
+	tChanged, sChanged := s.commitChange(finalText, finalSel, editMergeNone)
+	return tChanged, sChanged, true, nil
+}
+
+func hardLineBoundsAt(s string, pos int) (start, lineEnd, nextStart int) {
+	start, lineEnd = currentHardLineBounds(s, pos)
+	nextStart = lineEnd
+	if nextStart < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[nextStart:])
+		if r == '\r' && nextStart+1 < len(s) && s[nextStart+1] == '\n' {
+			nextStart += 2
+		} else if text.IsLineBreak(r) {
+			nextStart += sz
+		}
+	}
+	return start, lineEnd, nextStart
+}
+
+func selectedHardLineCount(s string, rng TextRange) int {
+	firstStart, _, nextStart := hardLineBoundsAt(s, rng.Start)
+	count := 1
+	cursor := nextStart
+	for cursor < len(s) && cursor < rng.End && cursor > firstStart {
+		_, _, next := hardLineBoundsAt(s, cursor)
+		count++
+		if next <= cursor {
+			break
+		}
+		cursor = next
+	}
+	return count
+}
+
+func shiftIndentOffset(pos, lineStart, delta int) int {
+	if pos > lineStart {
+		return pos + delta
+	}
+	return pos
+}
+
+func indentSelectionLines(s string, sel TextSelection, outdent bool) (newText string, newSel TextSelection, editRange TextRange, inserted string, lineCount int, changed bool) {
+	rng := sel.Range()
+	firstStart, _, _ := hardLineBoundsAt(s, rng.Start)
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	b.WriteString(s[:firstStart])
+	origStart, origEnd := rng.Start, rng.End
+	mappedStart, mappedEnd := origStart, origEnd
+	var editEnd int
+	cursor := firstStart
+	for {
+		lineStart, lineEnd, nextStart := hardLineBoundsAt(s, cursor)
+		lineCount++
+		b.WriteString(s[cursor:lineStart])
+		if outdent {
+			if lineStart < lineEnd && s[lineStart] == '\t' {
+				changed = true
+				mappedStart = shiftIndentOffset(mappedStart, lineStart, -1)
+				mappedEnd = shiftIndentOffset(mappedEnd, lineStart, -1)
+				b.WriteString(s[lineStart+1 : nextStart])
+			} else {
+				b.WriteString(s[lineStart:nextStart])
+			}
+		} else {
+			changed = true
+			mappedStart = shiftIndentOffset(mappedStart, lineStart, 1)
+			mappedEnd = shiftIndentOffset(mappedEnd, lineStart, 1)
+			b.WriteByte('\t')
+			b.WriteString(s[lineStart:nextStart])
+		}
+		editEnd = nextStart
+		cursor = nextStart
+		if cursor >= len(s) || cursor >= rng.End {
+			break
+		}
+	}
+	if !changed {
+		return s, sel, TextRange{}, "", lineCount, false
+	}
+	seg := b.String()[firstStart:]
+	b.WriteString(s[editEnd:])
+	if sel.Anchor <= sel.Focus {
+		newSel = TextSelection{Anchor: mappedStart, Focus: mappedEnd}
+	} else {
+		newSel = TextSelection{Anchor: mappedEnd, Focus: mappedStart}
+	}
+	return b.String(), newSel, TextRange{Start: firstStart, End: editEnd}, seg, lineCount, true
 }
 
 // computeTextDiff finds the minimal differing slices oldText[start:oldEnd] and
@@ -1117,32 +1250,19 @@ func projToOrigOffset(proj int, breakMap []lineBreakEntry) int {
 	return proj + delta
 }
 
-type clipboardDriver interface {
-	read() string
-	write(text string)
-}
-
 type appClipboard struct {
-	text   string
-	driver clipboardDriver
+	text string
 }
 
 func (c *appClipboard) read() string {
 	if c == nil {
 		return ""
 	}
-	if c.driver != nil {
-		return c.driver.read()
-	}
 	return c.text
 }
 
 func (c *appClipboard) write(text string) {
 	if c == nil {
-		return
-	}
-	if c.driver != nil {
-		c.driver.write(text)
 		return
 	}
 	c.text = text
@@ -1153,5 +1273,4 @@ func (c *appClipboard) clear() {
 		return
 	}
 	c.text = ""
-	c.driver = nil
 }

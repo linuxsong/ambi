@@ -984,14 +984,13 @@ func (hc *headlessCore) TypeText(s string) {
 		hc.win.sendText(s)
 		return
 	}
-	for pos := 0; pos < len(s); {
-		next := text.NextGrapheme(s, pos)
-		if next <= pos {
-			break
+	text.ForEachGrapheme(s, func(start, end int) bool {
+		if hc.isClosed() {
+			return false
 		}
-		hc.win.sendText(s[pos:next])
-		pos = next
-	}
+		hc.win.sendText(s[start:end])
+		return true
+	})
 }
 
 func (hc *headlessCore) fieldTextForNode(id NodeID) (text string, caret, anchor int, ok bool) {

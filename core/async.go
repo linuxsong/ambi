@@ -266,6 +266,8 @@ func (w *Window) Run(fn func(cx *Cx)) bool {
 	if !ok {
 		return false
 	}
+	tok := pushActiveUIApp(app)
+	defer popActiveUIApp(tok)
 	w.async.runDepth++
 	if app != nil {
 		app.windowRunDepth++

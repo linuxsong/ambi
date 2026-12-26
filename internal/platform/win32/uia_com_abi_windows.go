@@ -5,6 +5,7 @@ package win32
 import (
 	"math"
 	"sync"
+	"sync/atomic"
 	"unicode/utf16"
 	"unsafe"
 
@@ -168,13 +169,20 @@ var (
 var (
 	uiaABIOleAut32 = windows.NewLazySystemDLL("oleaut32.dll")
 
+	procInSendMessageEx = user32.NewProc("InSendMessageEx")
+
 	procUiaSysAllocStringLen     = uiaABIOleAut32.NewProc("SysAllocStringLen")
 	procUiaSysFreeString         = uiaABIOleAut32.NewProc("SysFreeString")
 	procUiaSysStringLen          = uiaABIOleAut32.NewProc("SysStringLen")
 	procUiaSafeArrayCreateVector = uiaABIOleAut32.NewProc("SafeArrayCreateVector")
+	procUiaSafeArrayAccessData   = uiaABIOleAut32.NewProc("SafeArrayAccessData")
+	procUiaSafeArrayUnaccessData = uiaABIOleAut32.NewProc("SafeArrayUnaccessData")
+	procUiaSafeArrayDestroy      = uiaABIOleAut32.NewProc("SafeArrayDestroy")
 
-	procUiaDisconnectProvider   = uiautomationcore.NewProc("UiaDisconnectProvider")
-	procUiaHostProviderFromHwnd = uiautomationcore.NewProc("UiaHostProviderFromHwnd")
+	procUiaDisconnectProvider         = uiautomationcore.NewProc("UiaDisconnectProvider")
+	procUiaDisconnectAllProviders     = uiautomationcore.NewProc("UiaDisconnectAllProviders")
+	procUiaHostProviderFromHwnd       = uiautomationcore.NewProc("UiaHostProviderFromHwnd")
+	procUiaRaiseStructureChangedEvent = uiautomationcore.NewProc("UiaRaiseStructureChangedEvent")
 )
 
 // uiaNodeCOM is the fixed 160-byte off-heap COM shell shared by all UIA node
@@ -264,9 +272,12 @@ type uiaNodeHandler interface {
 	providerOptions() int32
 	propertyValue(propID int32, out *uiaVariant) uint32
 	hostRawElementProvider(out *uintptr) uint32
+	navigate(direction int32, out *uintptr) uint32
+	getRuntimeID(out *uintptr) uint32
 	boundingRect(out *uiaRect) uint32
 	fragmentRoot(base uintptr, out *uintptr) uint32
 	elementProviderFromPoint(base uintptr, x, y float64, out *uintptr) uint32
+	getFocus(out *uintptr) uint32
 	rangeValueSetValue(val float64) uint32
 	rangeValueGetValue(out *float64) uint32
 	valueSetValue(val string, valid bool) uint32
@@ -486,6 +497,19 @@ func uiaNodeAddRefBase(base uintptr) uint32 {
 	return (*uiaNodeCOM)(addrPointer(base)).refs.addRef()
 }
 
+// uiaNodeFinishRelease frees the off-heap COM shell outside uiaNodePool.mu
+// and releases a retired child tombstone's single strong reference to its root.
+// The child -> root dependency is a 1-level DAG (root tombstones keep rootBase 0).
+func uiaNodeFinishRelease(base uintptr, own *uiaNodeCOM) {
+	h, ok := uiaNodePool.takeAndFreeWithGen(int(own.slot), own.gen)
+	call(procCoTaskMemFree, base)
+	if ok {
+		if rn, isRetired := h.(*uiaRetiredNode); isRetired && rn.rootBase != 0 {
+			uiaNodeReleaseBase(rn.rootBase)
+		}
+	}
+}
+
 func uiaNodeReleaseBase(base uintptr) {
 	if base == 0 {
 		return
@@ -495,8 +519,7 @@ func uiaNodeReleaseBase(base uintptr) {
 	if !freed {
 		return
 	}
-	_, _ = uiaNodePool.takeAndFreeWithGen(int(own.slot), own.gen)
-	call(procCoTaskMemFree, base)
+	uiaNodeFinishRelease(base, own)
 }
 
 func uiaRangeReleaseBase(base uintptr) {
@@ -512,13 +535,135 @@ func uiaRangeReleaseBase(base uintptr) {
 	call(procCoTaskMemFree, base)
 }
 
+const uiaPropNativeWindowHandle int32 = 30020
+
+// uiaRetiredNode replaces *uiaBridgeNode inside uiaNodePool the moment a node
+// is retired. It holds zero pointers to uiaBridge, window, or plat so Go GC
+// can reclaim them immediately while Windows 11 UiaDisconnectProvider can still
+// query the 6 scalar/structural callbacks it requires to release the provider.
+type uiaRetiredNode struct {
+	providerOpts int32
+	runtimeID    int32 // 0 for root
+	hwnd         uintptr
+	rootBase     uintptr
+	hwndDead     atomic.Bool
+}
+
+func (r *uiaRetiredNode) isHWNDDead() bool {
+	if r.hwndDead.Load() {
+		return true
+	}
+	if r.hwnd != 0 && call(procIsWindow, r.hwnd) == 0 {
+		r.hwndDead.Store(true)
+		return true
+	}
+	return false
+}
+
+func (r *uiaRetiredNode) providerOptions() int32 {
+	return r.providerOpts
+}
+
+func (r *uiaRetiredNode) propertyValue(propID int32, out *uiaVariant) uint32 {
+	if propID == uiaPropNativeWindowHandle {
+		*out = uiaVariant{}
+		return 0
+	}
+	return hrUIAElementNotAvailable
+}
+
+func (r *uiaRetiredNode) hostRawElementProvider(out *uintptr) uint32 {
+	if r.runtimeID != 0 {
+		*out = 0
+		return 0
+	}
+	if r.hwnd == 0 || r.isHWNDDead() {
+		*out = 0
+		return hrUIAElementNotAvailable
+	}
+	if procUiaHostProviderFromHwnd.Find() != nil {
+		*out = 0
+		return 0
+	}
+	return uint32(call(procUiaHostProviderFromHwnd, r.hwnd, uintptr(unsafe.Pointer(out))))
+}
+
+func (*uiaRetiredNode) navigate(_ int32, out *uintptr) uint32 {
+	*out = 0
+	return 0
+}
+
+func (r *uiaRetiredNode) getRuntimeID(out *uintptr) uint32 {
+	if r.runtimeID == 0 {
+		*out = 0
+		return 0
+	}
+	sa, hr := uiaAllocI4PairSafeArray(uiaAppendRuntimeID, r.runtimeID)
+	if failed(hr) {
+		return hr
+	}
+	*out = sa
+	return 0
+}
+
+func (r *uiaRetiredNode) fragmentRoot(base uintptr, out *uintptr) uint32 {
+	target := r.rootBase
+	if r.runtimeID == 0 {
+		target = base
+	}
+	if target == 0 {
+		*out = 0
+		return 0
+	}
+	if uiaNodeAddRefBase(target) == 0 {
+		*out = 0
+		return hrUIAElementNotAvailable
+	}
+	*out = target + uintptr(uiaSlotFragmentRoot)*unsafe.Sizeof(uintptr(0))
+	return 0
+}
+
+func (*uiaRetiredNode) boundingRect(*uiaRect) uint32 { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) elementProviderFromPoint(uintptr, float64, float64, *uintptr) uint32 {
+	return hrUIAElementNotAvailable
+}
+func (*uiaRetiredNode) getFocus(*uintptr) uint32           { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) rangeValueSetValue(float64) uint32  { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) rangeValueGetValue(*float64) uint32 { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) valueSetValue(string, bool) uint32  { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) valueGetValue(*uintptr) uint32      { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) textRangeFromPoint(float64, float64, *uintptr) uint32 {
+	return hrUIAElementNotAvailable
+}
+func (*uiaRetiredNode) textGetDocumentRange(*uintptr) uint32      { return hrUIAElementNotAvailable }
+func (*uiaRetiredNode) textGetCaretRange(*int32, *uintptr) uint32 { return hrUIAElementNotAvailable }
+
+// uiaLookupNode resolves both live handlers and *uiaRetiredNode tombstones.
+// Only the 6 callbacks queried by UiaDisconnectProvider may use it; all other
+// entry points must call uiaLookupLiveNode.
 func uiaLookupNode(base uintptr) (*uiaNodeCOM, uiaNodeHandler, bool) {
 	if base == 0 {
 		return nil, nil, false
 	}
 	own := (*uiaNodeCOM)(addrPointer(base))
 	h, ok := uiaNodePool.getWithGen(int(own.slot), own.gen)
-	return own, h, ok
+	if !ok || h == nil {
+		return nil, nil, false
+	}
+	return own, h, true
+}
+
+// uiaLookupLiveNode resolves only active, non-retired node handlers so
+// tombstones fail uniformly with UIA_E_ELEMENTNOTAVAILABLE outside disconnect.
+func uiaLookupLiveNode(base uintptr) (*uiaNodeCOM, uiaNodeHandler, bool) {
+	own, h, ok := uiaLookupNode(base)
+	if !ok {
+		return nil, nil, false
+	}
+	if _, isRetired := h.(*uiaRetiredNode); isRetired {
+		return nil, nil, false
+	}
+	return own, h, true
 }
 
 func uiaLookupRange(base uintptr) (uiaTextRangeHandler, bool) {
@@ -572,8 +717,7 @@ func uiaNodeRelease(this uintptr, slot int) uintptr {
 		if !freed {
 			return uintptr(rem)
 		}
-		_, _ = uiaNodePool.takeAndFreeWithGen(int(own.slot), own.gen)
-		call(procCoTaskMemFree, base)
+		uiaNodeFinishRelease(base, own)
 		return 0
 	})
 }
@@ -641,7 +785,7 @@ func uiaHandleGetPatternProvider(this, patternIDRaw, out uintptr) uintptr {
 			return uintptr(uiaEPointer)
 		}
 		base := uiaNodeBase(this, uiaSlotSimple)
-		own, _, ok := uiaLookupNode(base)
+		own, _, ok := uiaLookupLiveNode(base)
 		if !ok {
 			return uintptr(hrUIAElementNotAvailable)
 		}
@@ -686,12 +830,55 @@ func uiaHandleGetHostRawElementProvider(this, out uintptr) uintptr {
 	})
 }
 
+func uiaHandleNavigate(this, dirRaw, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotFragment))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		dir := int32(uint32(dirRaw))
+		if dir < uiaNavParent || dir > uiaNavLastChild {
+			return uintptr(uiaEInvalidArg)
+		}
+		return uintptr(h.navigate(dir, (*uintptr)(addrPointer(out))))
+	})
+}
+
+func uiaHandleGetRuntimeID(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotFragment))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.getRuntimeID((*uintptr)(addrPointer(out))))
+	})
+}
+
+func uiaHandleGetFocus(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotFragmentRoot))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		return uintptr(h.getFocus((*uintptr)(addrPointer(out))))
+	})
+}
+
 func uiaHandleGetBoundingRectangle(this, out uintptr) uintptr {
 	return uiaGuardedHRESULT(func() { uiaClearRect(out) }, func() uintptr {
 		if out == 0 {
 			return uintptr(uiaEPointer)
 		}
-		_, h, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotFragment))
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotFragment))
 		if !ok || h == nil {
 			return uintptr(hrUIAElementNotAvailable)
 		}
@@ -719,7 +906,7 @@ func uiaHandleElemFromPointBits(this, xBits, yBits, out uintptr) uintptr {
 			return uintptr(uiaEPointer)
 		}
 		base := uiaNodeBase(this, uiaSlotFragmentRoot)
-		_, h, ok := uiaLookupNode(base)
+		_, h, ok := uiaLookupLiveNode(base)
 		if !ok || h == nil {
 			return uintptr(hrUIAElementNotAvailable)
 		}
@@ -731,7 +918,7 @@ func uiaHandleElemFromPointBits(this, xBits, yBits, out uintptr) uintptr {
 
 func uiaHandleRangeSetValBits(this, valBits uintptr) uintptr {
 	return uiaGuardedHRESULT(nil, func() uintptr {
-		_, h, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotRangeValue))
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotRangeValue))
 		if !ok || h == nil {
 			return uintptr(hrUIAElementNotAvailable)
 		}
@@ -744,7 +931,7 @@ func uiaHandleRangeGetValue(this, out uintptr) uintptr {
 		if out == 0 {
 			return uintptr(uiaEPointer)
 		}
-		_, h, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotRangeValue))
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotRangeValue))
 		if !ok || h == nil {
 			return uintptr(hrUIAElementNotAvailable)
 		}
@@ -754,7 +941,7 @@ func uiaHandleRangeGetValue(this, out uintptr) uintptr {
 
 func uiaHandleValueSetValue(this, lpcwstr uintptr) uintptr {
 	return uiaGuardedHRESULT(nil, func() uintptr {
-		_, h, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotValue))
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotValue))
 		if !ok || h == nil {
 			return uintptr(hrUIAElementNotAvailable)
 		}
@@ -768,7 +955,7 @@ func uiaHandleValueGetValue(this, out uintptr) uintptr {
 		if out == 0 {
 			return uintptr(uiaEPointer)
 		}
-		_, h, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotValue))
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotValue))
 		if !ok || h == nil {
 			return uintptr(hrUIAElementNotAvailable)
 		}
@@ -781,7 +968,7 @@ func uiaHandleTextGetDocumentRange(this, out uintptr) uintptr {
 		if out == 0 {
 			return uintptr(uiaEPointer)
 		}
-		_, h, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotTextProvider2))
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTextProvider2))
 		if !ok || h == nil {
 			return uintptr(hrUIAElementNotAvailable)
 		}
@@ -797,7 +984,7 @@ func uiaHandleTextGetCaretRange(this, isActivePtr, out uintptr) uintptr {
 		if isActivePtr == 0 || out == 0 {
 			return uintptr(uiaEPointer)
 		}
-		_, h, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotTextProvider2))
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTextProvider2))
 		if !ok || h == nil {
 			return uintptr(hrUIAElementNotAvailable)
 		}
@@ -810,7 +997,7 @@ func uiaHandleTextSupportedSelection(this, out uintptr) uintptr {
 		if out == 0 {
 			return uintptr(uiaEPointer)
 		}
-		if _, _, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotTextProvider2)); !ok {
+		if _, _, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTextProvider2)); !ok {
 			return uintptr(hrUIAElementNotAvailable)
 		}
 		*(*int32)(addrPointer(out)) = uiaSupportedTextSelectionSingle
@@ -823,7 +1010,7 @@ func uiaHandleTextEmptySafeArray(this, out uintptr) uintptr {
 		if out == 0 {
 			return uintptr(uiaEPointer)
 		}
-		if _, _, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotTextProvider2)); !ok {
+		if _, _, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTextProvider2)); !ok {
 			return uintptr(hrUIAElementNotAvailable)
 		}
 		sa, hr := uiaAllocEmptySafeArray(uiaVariantTypeUnknown)
@@ -840,7 +1027,7 @@ func uiaHandleNodeStubOutPtr(this uintptr, slot int, out uintptr) uintptr {
 		if out == 0 {
 			return uintptr(uiaEPointer)
 		}
-		if _, _, ok := uiaLookupNode(uiaNodeBase(this, slot)); !ok {
+		if _, _, ok := uiaLookupLiveNode(uiaNodeBase(this, slot)); !ok {
 			return uintptr(hrUIAElementNotAvailable)
 		}
 		return 0
@@ -852,7 +1039,7 @@ func uiaHandleNodeStubOutI32(this uintptr, slot int, out uintptr) uintptr {
 		if out == 0 {
 			return uintptr(uiaEPointer)
 		}
-		if _, _, ok := uiaLookupNode(uiaNodeBase(this, slot)); !ok {
+		if _, _, ok := uiaLookupLiveNode(uiaNodeBase(this, slot)); !ok {
 			return uintptr(hrUIAElementNotAvailable)
 		}
 		return 0
@@ -864,7 +1051,7 @@ func uiaHandleRangeValueStubOutF64(this, out uintptr) uintptr {
 		if out == 0 {
 			return uintptr(uiaEPointer)
 		}
-		if _, _, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotRangeValue)); !ok {
+		if _, _, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotRangeValue)); !ok {
 			return uintptr(hrUIAElementNotAvailable)
 		}
 		return 0
@@ -873,7 +1060,7 @@ func uiaHandleRangeValueStubOutF64(this, out uintptr) uintptr {
 
 func uiaHandleNodeStubNoOut(this uintptr, slot int) uintptr {
 	return uiaGuardedHRESULT(nil, func() uintptr {
-		if _, _, ok := uiaLookupNode(uiaNodeBase(this, slot)); !ok {
+		if _, _, ok := uiaLookupLiveNode(uiaNodeBase(this, slot)); !ok {
 			return uintptr(hrUIAElementNotAvailable)
 		}
 		return 0
@@ -1081,6 +1268,49 @@ func uiaAllocEmptySafeArray(vt uint16) (uintptr, uint32) {
 	if sa == 0 {
 		return 0, uiaEOutOfMemory
 	}
+	return sa, 0
+}
+
+// uiaAllocI4PairSafeArray builds a zero-based 2-element SAFEARRAY(VT_I4) while
+// guaranteeing paired SafeArrayUnaccessData and SafeArrayDestroy on any error
+// or panic before publication.
+func uiaAllocI4PairSafeArray(a, b int32) (uintptr, uint32) {
+	if err := findProcs([]*windows.LazyProc{
+		procUiaSafeArrayCreateVector,
+		procUiaSafeArrayAccessData,
+		procUiaSafeArrayUnaccessData,
+		procUiaSafeArrayDestroy,
+	}); err != nil {
+		return 0, uiaEFail
+	}
+	sa := call(procUiaSafeArrayCreateVector, uintptr(uiaVariantTypeI4), 0, 2)
+	if sa == 0 {
+		return 0, uiaEOutOfMemory
+	}
+	var dataPtr uintptr
+	accessed := false
+	published := false
+	defer func() {
+		if accessed {
+			call(procUiaSafeArrayUnaccessData, sa)
+		}
+		if !published {
+			call(procUiaSafeArrayDestroy, sa)
+		}
+	}()
+	if hr := uint32(call(procUiaSafeArrayAccessData, sa, uintptr(unsafe.Pointer(&dataPtr)))); failed(hr) || dataPtr == 0 {
+		if failed(hr) {
+			return 0, hr
+		}
+		return 0, uiaEFail
+	}
+	accessed = true
+	dst := unsafe.Slice((*int32)(addrPointer(dataPtr)), 2)
+	dst[0] = a
+	dst[1] = b
+	call(procUiaSafeArrayUnaccessData, sa)
+	accessed = false
+	published = true
 	return sa, 0
 }
 

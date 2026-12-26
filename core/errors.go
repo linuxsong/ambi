@@ -218,6 +218,8 @@ func (a *App) flushPendingOnErrors() {
 	if !a.canDispatchOnErrorNow() || !a.hasPendingOnErrors() {
 		return
 	}
+	tok := pushActiveUIApp(a)
+	defer popActiveUIApp(tok)
 	completed := false
 	a.inOnError = true
 	defer func() {

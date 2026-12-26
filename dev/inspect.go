@@ -63,6 +63,15 @@ type InspectText struct {
 	Truncated  bool
 }
 
+// InspectScroll holds read-only scroll state for a scroll container node.
+type InspectScroll struct {
+	Offset      core.Point
+	Min         core.Point
+	Max         core.Point
+	Viewport    core.Size
+	ContentSize core.Size
+}
+
 // InspectInfo is the 5-dimensional read-only inspection snapshot for a node.
 type InspectInfo struct {
 	NodeID      core.NodeID
@@ -80,6 +89,7 @@ type InspectInfo struct {
 	VisibleRect core.Rect
 	Style       InspectStyle
 	Text        *InspectText
+	Scroll      *InspectScroll
 	ChildCount  int
 }
 
@@ -126,6 +136,7 @@ func fromBridgeInspectInfo(info corebridge.InspectInfo) InspectInfo {
 		VisibleRect: fromBridgeRect(info.VisibleRect),
 		Style:       fromBridgeInspectStyle(info.Style),
 		Text:        fromBridgeInspectText(info.Text),
+		Scroll:      fromBridgeInspectScroll(info.Scroll),
 		ChildCount:  info.ChildCount,
 	}
 }
@@ -161,6 +172,19 @@ func fromBridgeInspectText(t *corebridge.InspectText) *InspectText {
 		LineHeight: t.LineHeight,
 		FontSize:   t.FontSize,
 		Truncated:  t.Truncated,
+	}
+}
+
+func fromBridgeInspectScroll(s *corebridge.InspectScroll) *InspectScroll {
+	if s == nil {
+		return nil
+	}
+	return &InspectScroll{
+		Offset:      core.Point{X: s.OffsetX, Y: s.OffsetY},
+		Min:         core.Point{X: s.MinX, Y: s.MinY},
+		Max:         core.Point{X: s.MaxX, Y: s.MaxY},
+		Viewport:    core.Size{Width: s.ViewportWidth, Height: s.ViewportHeight},
+		ContentSize: core.Size{Width: s.ContentWidth, Height: s.ContentHeight},
 	}
 }
 

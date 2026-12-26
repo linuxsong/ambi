@@ -457,6 +457,7 @@ func evalResourceSource[K comparable](s *resourceSourceSub, fn func(rc ReadConte
 		sink:        &localSink,
 	}
 	s.running = true
+	defer cc.popActiveApp()
 	cc.begin(s.app)
 	completed := false
 	defer func() {
@@ -797,10 +798,10 @@ func (r *Resource[T]) clearToIdle() {
 	if r.isCleanIdle() {
 		return
 	}
-	r.app.beginBatch()
+	tok := r.app.beginBatch()
 	completed := false
 	defer func() {
-		r.app.endBatch(completed)
+		r.app.endBatch(completed, tok)
 	}()
 	hadOld := r.snap.HasData
 	oldVal := r.snap.Data
@@ -903,10 +904,10 @@ func (r *Resource[T]) applyFetchError(run *resourceRunBase, err error, fromPanic
 	if r.isRunStale(run) {
 		return
 	}
-	r.app.beginBatch()
+	tok := r.app.beginBatch()
 	completed := false
 	defer func() {
-		r.app.endBatch(completed)
+		r.app.endBatch(completed, tok)
 	}()
 	r.activeRun = nil
 	r.snap = ResourceSnapshot[T]{
@@ -942,10 +943,10 @@ func (r *Resource[T]) applyFetchSuccess(run *resourceRunBase, val T) {
 		r.disposeValueUI(val)
 		return
 	}
-	r.app.beginBatch()
+	tok := r.app.beginBatch()
 	completed := false
 	defer func() {
-		r.app.endBatch(completed)
+		r.app.endBatch(completed, tok)
 	}()
 	if r.disposer != nil && r.trackLivePtr && (isUnsafePointerValue(val) || r.hasSameLiveOwnedPtr(val)) {
 		r.settlePhaseOnOwnedTransferViolation()
@@ -1000,6 +1001,8 @@ func (r *Resource[T]) Refetch() {
 	if r.disposed || r.discarded || !r.activated || r.win == nil || r.win.isAsyncUnavailable() {
 		return
 	}
+	tok := pushActiveUIApp(r.app)
+	defer popActiveUIApp(tok)
 	r.driver.refetch()
 }
 
@@ -1016,6 +1019,8 @@ func (r *Resource[T]) Cancel() {
 	if r.disposed || r.discarded || r.activeRun == nil {
 		return
 	}
+	tok := pushActiveUIApp(r.app)
+	defer popActiveUIApp(tok)
 	r.cancelActiveRun()
 	if r.snap.HasData {
 		r.snap = ResourceSnapshot[T]{
@@ -1053,10 +1058,10 @@ func (r *Resource[T]) Mutate(v T) {
 		r.disposeValueUI(v)
 		return
 	}
-	r.app.beginBatch()
+	tok := r.app.beginBatch()
 	completed := false
 	defer func() {
-		r.app.endBatch(completed)
+		r.app.endBatch(completed, tok)
 	}()
 	r.cancelActiveRun()
 	hadOld := r.snap.HasData
@@ -1103,10 +1108,10 @@ func (r *Resource[T]) MutateInPlace(fn func(*T)) {
 	if r.isUnavailableForMutation() {
 		return
 	}
-	r.app.beginBatch()
+	tok := r.app.beginBatch()
 	completed := false
 	defer func() {
-		r.app.endBatch(completed)
+		r.app.endBatch(completed, tok)
 	}()
 	r.cancelActiveRun()
 	r.snap = ResourceSnapshot[T]{

@@ -196,6 +196,8 @@ func (h *appBridgeHandle) RunSync(ctx context.Context, fn func()) error {
 		return nil
 	}
 	if a.isSameGoroutineAsCreator() {
+		tok := pushActiveUIApp(a)
+		defer popActiveUIApp(tok)
 		fn()
 		return nil
 	}
@@ -488,6 +490,9 @@ func (a *App) drainExternalPosts() {
 	a.extPosts.draining = true
 	a.postMu.Unlock()
 
+	tok := pushActiveUIApp(a)
+	defer popActiveUIApp(tok)
+
 	completed := false
 	abortedByClose := false
 	defer func() {
@@ -656,6 +661,8 @@ func (a *App) finishCloseApp(firstPanic any) {
 	clear(a.pendingOnErrors)
 	a.pendingOnErrors = nil
 	a.pendingOnErrorDropped = 0
+	a.pendingOverflowWake = false
+	a.clipboard.clear()
 	a.postMu.Unlock()
 
 	a.clearPendingEffectsAndSelectors()
@@ -667,10 +674,16 @@ func (a *App) finishCloseApp(firstPanic any) {
 		a.postScheduled = false
 	}
 
+	tok := pushActiveUIApp(a)
+	defer popActiveUIApp(tok)
+
 	for _, w := range slices.Clone(a.windows) {
 		if w != nil {
 			w.timers.closeAll()
 			w.async.cancelAllTasks()
+			if w.pipeline != nil && w.pipeline.tree != nil {
+				_ = w.pipeline.tree.unbindOverflowStatesForClose()
+			}
 		}
 	}
 
@@ -707,6 +720,9 @@ func (a *App) closeApp() {
 	}
 	a.lifeState = appClosing
 	a.postMu.Unlock()
+
+	tok := pushActiveUIApp(a)
+	defer popActiveUIApp(tok)
 
 	var firstPanic any
 	for _, w := range slices.Clone(a.windows) {

@@ -1550,6 +1550,76 @@ func TestHeadlessConfigValidation(t *testing.T) {
 	}
 }
 
+func TestAppCloseConcurrentDuringCanvasPaintNoRace(t *testing.T) {
+	t.Parallel()
+
+	img := NewImage(makeTestRGBA(8, 8, 33))
+	app := NewApp()
+	inPaint := make(chan struct{})
+	resumePaint := make(chan struct{})
+	firstPaint := true
+	sig := NewState(0)
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:    app,
+		Width:  120,
+		Height: 120,
+		Root: Canvas(func(p *Painter) {
+			_ = sig.Get(p)
+			p.DrawImage(img, Rect{Width: 40, Height: 40})
+			p.FillPath(NewPath().MoveTo(2, 2).LineTo(30, 10).LineTo(10, 30).Close(), RGB(0x2266aa))
+			if !firstPaint {
+				close(inPaint)
+				<-resumePaint
+			}
+		}).Style(NewStyle().Width(100).Height(100).Build()),
+	})
+	firstPaint = false
+	sig.Set(1)
+
+	closeDone := make(chan struct{})
+	var directClosePanic any
+	var postedClose bool
+	go func() {
+		defer close(closeDone)
+		<-inPaint
+		// M1.6a contract: direct cross-thread / mid-paint app.closeApp() panics Fail-Fast
+		// without touching the live tree being painted on the UI thread.
+		directClosePanic = callRecover(app.closeApp)
+		// Legitimate cross-thread shutdown routes via external post queue alongside concurrent ImageData.Update.
+		postedClose = app.postExternal(app.closeApp)
+		img.Update(makeTestRGBA(8, 8, 99))
+		close(resumePaint)
+	}()
+
+	hc.Frame()
+	<-closeDone
+
+	lpe, ok := directClosePanic.(lifecyclePhaseError)
+	if !ok || lpe.op != "App.Close" || (lpe.phase != "non-UI thread" && lpe.phase != phasePaint.String()) {
+		t.Fatalf("direct worker closeApp panic = %#v, want lifecyclePhaseError{op:App.Close, phase:non-UI thread|Paint}", directClosePanic)
+	}
+	if !postedClose {
+		t.Fatal("app.postExternal(app.closeApp) rejected on live app")
+	}
+
+	// UI thread drains external posts, executing closeApp() synchronously to close hc and release Canvas resources.
+	app.drainExternalPosts()
+	if app.isAlive() || !hc.win.closed {
+		t.Fatalf("post-drain closeApp state: alive=%v winClosed=%v, want false/true", app.isAlive(), hc.win.closed)
+	}
+	if got := img.subCount(); got != 0 {
+		t.Fatalf("img.subCount() after drained closeApp = %d, want 0", got)
+	}
+	// Further ImageData.Update after shutdown remains race-free and never re-subscribes.
+	img.Update(makeTestRGBA(8, 8, 100))
+	if got := img.subCount(); got != 0 {
+		t.Fatalf("img.subCount() after post-close Update = %d, want 0", got)
+	}
+	// Idempotent hc.Close() after closeApp().
+	hc.Close()
+}
+
 func waitForExtQueue(t *testing.T, app *App) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)

@@ -301,10 +301,11 @@ func (b *syncBuffer) Bytes() []byte {
 }
 
 const (
-	gotestStopBudget   = 6 * time.Second
-	gotestTermGrace    = 3 * time.Second
-	gotestWaitDelay    = 2 * time.Second
-	shardConvWaitDelay = 1 * time.Second
+	gotestStopBudget      = 6 * time.Second
+	gotestTermGrace       = 3 * time.Second
+	gotestWaitDelay       = 2 * time.Second
+	shardConvWaitDelay    = 1 * time.Second
+	shardConvDrainTimeout = 10 * time.Second
 )
 
 func stopKillDeadline(budget time.Time) time.Time {
@@ -980,13 +981,21 @@ func (g *goTester) listPackages(ctx context.Context, p *goTestPass) ([]listedPac
 	return pkgs, nil
 }
 
+func parseTest2JSONPath(out []byte) (string, bool) {
+	p := strings.TrimSpace(string(out))
+	if p == "" || strings.ContainsAny(p, "\r\n") {
+		return "", false
+	}
+	return p, true
+}
+
 // test2json returns the argv prefix of the converter: the tool binary when
 // go tool -n can name it, otherwise go tool test2json.
 func (g *goTester) test2json(ctx context.Context) []string {
 	g.test2jsonOnce.Do(func() {
 		g.test2jsonArgv = []string{"go", "tool", "test2json"}
 		if out, err := g.runCaptured(ctx, g.repoDir, nil, false, "go", "tool", "-n", "test2json"); err == nil {
-			if p := strings.TrimSpace(string(out)); p != "" && !strings.ContainsAny(p, " \n") {
+			if p, ok := parseTest2JSONPath(out); ok {
 				if _, err := os.Stat(p); err == nil {
 					g.test2jsonArgv = []string{p}
 				}

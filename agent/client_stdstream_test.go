@@ -4,6 +4,7 @@ package agent_test
 
 import (
 	"errors"
+	"io"
 	"os"
 	"testing"
 	"time"
@@ -24,16 +25,28 @@ func mustPipe(t *testing.T) (*os.File, *os.File) {
 	return r, w
 }
 
-func waitFileClosed(t *testing.T, name string, f *os.File) {
+func waitFileClosed(t *testing.T, name string, f *os.File, writer bool) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
+	var buf [1]byte
 	for {
-		_, err := f.Stat()
+		var err error
+		if writer {
+			// A zero-byte write checks poll.FD closed state without filling the
+			// unread pipe buffer or blocking.
+			_, err = f.Write(nil)
+		} else {
+			_, err = f.Read(buf[:])
+		}
 		if errors.Is(err, os.ErrClosed) {
 			return
 		}
-		if err != nil {
-			t.Fatalf("%s.Stat() = %v, want os.ErrClosed", name, err)
+		if err != nil && (writer || !errors.Is(err, io.EOF)) {
+			op := "Read"
+			if writer {
+				op = "Write"
+			}
+			t.Fatalf("%s.%s() = %v, want os.ErrClosed", name, op, err)
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s to close", name)
@@ -74,11 +87,9 @@ func TestClientStdStreamSnapshot(t *testing.T) {
 		if err := c.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
-		if _, err := inR.Stat(); err != nil {
+		var buf [1]byte
+		if _, err := inR.Read(buf[:]); err != nil && !errors.Is(err, io.EOF) {
 			t.Fatalf("std reader unexpectedly closed: %v", err)
-		}
-		if _, err := outW.Stat(); err != nil {
-			t.Fatalf("std writer unexpectedly closed: %v", err)
 		}
 		if _, err := outW.WriteString("ok"); err != nil {
 			t.Fatalf("std writer write failed after Close: %v", err)
@@ -96,8 +107,8 @@ func TestClientStdStreamSnapshot(t *testing.T) {
 		if err := inW.Close(); err != nil {
 			t.Fatal(err)
 		}
-		waitFileClosed(t, "non-std reader", inR)
-		waitFileClosed(t, "non-std writer", outW)
+		waitFileClosed(t, "non-std reader", inR, false)
+		waitFileClosed(t, "non-std writer", outW, true)
 		if err := c.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}

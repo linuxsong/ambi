@@ -878,9 +878,28 @@
       ],
       "target_package": "ambi/core",
       "target_stage": "M1.5",
-      "verification_requirements": "Key containing '/' with '%2F' escaping (ADR-129), strict duplicate .ID() error in dev.Headless, AccessibilityNode mirror in ambi/dev with zero internal/platform leakage, external AT-SPI/NSAccessibility/UIA checks",
-      "status": "PLANNED",
-      "verification_tests": []
+      "verification_requirements": "Key containing '/' with '%2F' escaping (ADR-129), strict duplicate .ID() error in dev.Headless, AccessibilityNode mirror in ambi/dev with zero internal/platform leakage, external AT-SPI/NSAccessibility/UIA checks (native screen reader host verification closes in M1.7)",
+      "status": "PARTIAL",
+      "verification_tests": [
+        "core/semantics_test.go:TestSemanticsBuilderCOWEnumsAndNilSafety",
+        "core/semantics_test.go:TestWithSemanticsMergeInvalidMaskAndSingleSlot",
+        "core/semantics_test.go:TestAnnouncementsGuardsAndBoundedCap",
+        "core/semantics_export_test.go:TestSemNodeHandleIteratorsAndString",
+        "core/semantics_export_test.go:TestSemanticTreePointerSharingBoundsRevAndActiveDescendant",
+        "core/semantics_export_test.go:TestOverlaySemanticsIsolationOrderAndScope",
+        "core/semantics_export_test.go:TestDualTrackIDIndexAndBidirectionalDiff",
+        "core/semantics_export_test.go:TestClearPrunedSemanticsDirtyCollectTextAndLiveRegions",
+        "core/semantics_export_test.go:TestPrivacyRedactedThreeTracksErrorBoundaryAndEnsureAX",
+        "core/semantics_action_test.go:TestSemanticActionEligibilityD4469AndPlatformDowngrade",
+        "core/semantics_action_test.go:TestSemanticActionOverlayGating",
+        "core/semantics_action_test.go:TestSemanticActionFIFOAndIdentityPreservation",
+        "core/hot_struct_size_test.go:TestInputEventAndDivElementSizes",
+        "core/frame_alloc_test.go:TestWithSemanticsHoverSwitchZeroAllocs",
+        "dev/headless_test.go:TestPublicAPIZeroInternalLeakage",
+        "dev/accessibility_test.go:TestHeadlessAccessibilityNilZeroAndClosedSafety",
+        "dev/accessibility_test.go:TestHeadlessAccessibilityTreePrivacyAndAntiPollution",
+        "dev/accessibility_test.go:TestHeadlessAccessibilityComplexOracleMutations"
+      ]
     },
     {
       "id": 5,
@@ -1008,8 +1027,11 @@
       "disposition": "SUPERSEDED_BY_NEW_ARCH",
       "target_package": "ambi/core",
       "target_stage": "M1.5",
-      "status": "PLANNED",
-      "verification_tests": []
+      "status": "VERIFIED",
+      "verification_tests": [
+        "core/semantics_export_test.go:TestDualTrackIDIndexAndBidirectionalDiff",
+        "dev/accessibility_test.go:TestHeadlessAccessibilityComplexOracleMutations"
+      ]
     },
     {
       "id": "ADR-099-7-offset-purification",

@@ -220,6 +220,23 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := typePtrData(reflect.TypeFor[CaptureHandle]()); got != 0 {
 		t.Fatalf("ptrdata(CaptureHandle) = %d, want 0", got)
 	}
+	if got := unsafe.Sizeof(SemNode{}); got != 8 {
+		t.Fatalf("sizeof(SemNode) = %d, want 8", got)
+	}
+	if got := typePtrData(reflect.TypeFor[SemNode]()); got != 8 {
+		t.Fatalf("ptrdata(SemNode) = %d, want 8", got)
+	}
+	assertComparable[SemNode]()
+	if got := unsafe.Sizeof(Semantics{}); got != 8 {
+		t.Fatalf("sizeof(Semantics) = %d, want 8", got)
+	}
+	if got := typePtrData(reflect.TypeFor[Semantics]()); got != 8 {
+		t.Fatalf("ptrdata(Semantics) = %d, want 8", got)
+	}
+	assertComparable[Semantics]()
+	if got := unsafe.Sizeof(SemanticsBuilder{}); got != 16 {
+		t.Fatalf("sizeof(SemanticsBuilder) = %d, want 16", got)
+	}
 	tree := newTreeStore(NewApp())
 	pipe := newFramePipeline(tree, nil)
 	pipe.runSyncFrame(Div().Disabled(true), 200, 100, 1)

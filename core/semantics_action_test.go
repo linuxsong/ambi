@@ -1,0 +1,669 @@
+package core
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+)
+
+func TestSemanticActionEligibilityD4469AndPlatformDowngrade(t *testing.T) {
+	t.Parallel()
+
+	var log []string
+	toggleRoles := []struct {
+		id   string
+		role SemanticRole
+	}{
+		{"ro-cb", RoleCheckbox},
+		{"ro-sw", RoleSwitch},
+		{"ro-rad", RoleRadio},
+		{"ro-micb", RoleMenuItemCheckbox},
+		{"ro-mir", RoleMenuItemRadio},
+	}
+
+	expandedState := NewState(false)
+	triggerExpanded := NewState(false)
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:  400,
+		Height: 300,
+		Root: Func(func(cx *Cx) Element {
+			expVal := expandedState.Get(cx)
+			trigExp := triggerExpanded.Get(cx)
+			children := []Element{
+				// 1. Disabled node blocks all 9 actions including focus and context_menu.
+				WithSemantics(NewSemantics().
+					Role(RoleSlider).
+					Expanded(false).
+					OnActivate(func(*Cx) { log = append(log, "dis-act") }).
+					OnSetValue(func(*Cx, string) { log = append(log, "dis-set") }).
+					OnIncrement(func(*Cx) { log = append(log, "dis-inc") }).
+					OnDecrement(func(*Cx) { log = append(log, "dis-dec") }).
+					OnExpand(func(*Cx, bool) { log = append(log, "dis-exp") }).
+					Build(),
+					OnContextMenu(func(*Cx, ContextMenuEvent) bool { log = append(log, "dis-cm"); return true },
+						Div().ID("dis").Disabled(true).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+					),
+				),
+				// 2. ReadOnly positive control: ordinary RoleButton + ReadOnly + OnActivate MUST allow activate, focus, context_menu, expand, collapse,
+				//    while blocking set_value, increment, decrement.
+				WithSemantics(NewSemantics().
+					Role(RoleButton).
+					ReadOnly(true).
+					Expanded(expVal).
+					OnActivate(func(*Cx) { log = append(log, "ro-btn-act") }).
+					OnSetValue(func(*Cx, string) { log = append(log, "ro-btn-set") }).
+					OnIncrement(func(*Cx) { log = append(log, "ro-btn-inc") }).
+					OnDecrement(func(*Cx) { log = append(log, "ro-btn-dec") }).
+					OnExpand(func(*Cx, bool) { log = append(log, "ro-btn-exp") }).
+					Build(),
+					OnContextMenu(func(*Cx, ContextMenuEvent) bool { log = append(log, "ro-btn-cm"); return true },
+						Div().ID("ro-btn").Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+					),
+				),
+				// 3. Busy node blocks activate/toggle/set_value/inc/dec/expand/collapse on SELF, allows focus & context_menu on SELF,
+				//    and NEVER inherits to descendants.
+				WithSemantics(NewSemantics().
+					Role(RoleButton).
+					Busy(true).
+					Expanded(false).
+					OnActivate(func(*Cx) { log = append(log, "busy-act") }).
+					OnSetValue(func(*Cx, string) { log = append(log, "busy-set") }).
+					OnIncrement(func(*Cx) { log = append(log, "busy-inc") }).
+					OnDecrement(func(*Cx) { log = append(log, "busy-dec") }).
+					OnExpand(func(*Cx, bool) { log = append(log, "busy-exp") }).
+					Build(),
+					OnContextMenu(func(*Cx, ContextMenuEvent) bool { log = append(log, "busy-cm"); return true },
+						Div().ID("busy-self").Focusable(true).Style(NewStyle().Width(80).Height(40).Build()).Children(
+							WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) { log = append(log, "busy-child-act") }).Build(),
+								Div().ID("busy-child").Style(NewStyle().Width(30).Height(20).Build()),
+							),
+						),
+					),
+				),
+				// 4. Overlay trigger button: Expanded without OnExpand falls back to activate path (ADR-004:57-58).
+				WithSemantics(NewSemantics().Role(RoleButton).Expanded(trigExp).HasPopup(PopupMenu).Build(),
+					Div().ID("popup-trig").OnClick(func(*Cx) {
+						log = append(log, "trig-click")
+						triggerExpanded.Set(!triggerExpanded.Get(nil))
+					}).Style(NewStyle().Width(40).Height(20).Build()),
+				),
+				// 5. Normal toggle checkbox & full slider actions (OnActivate takes precedence over OnClick).
+				WithSemantics(NewSemantics().Role(RoleCheckbox).OnActivate(func(*Cx) { log = append(log, "cb-onact") }).Build(),
+					Div().ID("live-cb").OnClick(func(*Cx) { log = append(log, "cb-onclick-should-not-run") }),
+				),
+				WithSemantics(NewSemantics().
+					Role(RoleSlider).
+					OnSetValue(func(_ *Cx, v string) { log = append(log, "set:"+v) }).
+					OnIncrement(func(*Cx) { log = append(log, "inc") }).
+					OnDecrement(func(*Cx) { log = append(log, "dec") }).
+					Build(),
+					Div().ID("slider"),
+				),
+			}
+			for _, tr := range toggleRoles {
+				id := tr.id
+				children = append(children, WithSemantics(
+					NewSemantics().Role(tr.role).ReadOnly(true).OnActivate(func(*Cx) { log = append(log, id+"-ran") }).Build(),
+					Div().ID(id),
+				))
+			}
+			return Column(children...)
+		}),
+	})
+	defer hc.Close()
+
+	axRoot := hc.win.pipeline.tree.ensureAXExported()
+	st := hc.win.pipeline.tree.sem.tree
+
+	// 1. Disabled blocks all 9 actions in SemNode, AXNode, and dispatch.
+	disSem, _ := st.Find("dis")
+	if disSem.ActionCount() != 0 {
+		t.Fatalf("disabled node must expose 0 actions, got %d", disSem.ActionCount())
+	}
+	for _, op := range []string{"activate", "press", "toggle", "focus", "set_value", "increment", "decrement", "expand", "collapse", "context_menu"} {
+		if hc.win.performSemanticAction("dis", op, "1") {
+			t.Fatalf("disabled node accepted %q", op)
+		}
+	}
+
+	// 2. ReadOnly ordinary RoleButton allows activate, focus, context_menu, expand, collapse and blocks set_value/inc/dec.
+	roBtnSem, _ := st.Find("ro-btn")
+	if !roBtnSem.HasAction("activate") || !roBtnSem.HasAction("focus") || !roBtnSem.HasAction("context_menu") ||
+		!roBtnSem.HasAction("expand") || !roBtnSem.HasAction("collapse") ||
+		roBtnSem.HasAction("set_value") || roBtnSem.HasAction("increment") || roBtnSem.HasAction("decrement") {
+		t.Fatalf("ro-btn actions mismatch: count=%d", roBtnSem.ActionCount())
+	}
+	// Verify AXNode downgrade: "press" present, "context_menu" omitted.
+	for _, ch := range axRoot.Children {
+		if ch.ID == "ro-btn" {
+			if !slices.Contains(ch.Actions, "press") || slices.Contains(ch.Actions, "context_menu") || slices.Contains(ch.Actions, "set_value") {
+				t.Fatalf("ro-btn AXNode actions downgrade mismatch: %v", ch.Actions)
+			}
+		}
+	}
+	if !hc.win.performSemanticAction("ro-btn", "activate", "") ||
+		!hc.win.performSemanticAction("ro-btn", "press", "") ||
+		!hc.win.performSemanticAction("ro-btn", "context_menu", "") ||
+		!hc.win.performSemanticAction("ro-btn", "expand", "") ||
+		!hc.win.performSemanticAction("ro-btn", "collapse", "") || // already collapsed -> idempotent true without callback
+		!hc.win.performSemanticAction("ro-btn", "focus", "") {
+		t.Fatal("ro-btn allowed actions failed")
+	}
+	if hc.win.performSemanticAction("ro-btn", "set_value", "x") ||
+		hc.win.performSemanticAction("ro-btn", "increment", "") ||
+		hc.win.performSemanticAction("ro-btn", "decrement", "") {
+		t.Fatal("ro-btn must block set_value/increment/decrement")
+	}
+	if !slices.Equal(log, []string{"ro-btn-act", "ro-btn-act", "ro-btn-cm", "ro-btn-exp"}) {
+		t.Fatalf("ro-btn log = %v, want [ro-btn-act ro-btn-act ro-btn-cm ro-btn-exp]", log)
+	}
+	log = nil
+
+	// 3. ReadOnly toggle roles must reject toggle, activate, and press (zero activate bypass).
+	for _, tr := range toggleRoles {
+		sn, _ := st.Find(tr.id)
+		if sn.HasAction("toggle") || sn.HasAction("activate") {
+			t.Fatalf("readOnly toggle role %s exposed toggle/activate", tr.id)
+		}
+		for _, op := range []string{"toggle", "activate", "press"} {
+			if hc.win.performSemanticAction(tr.id, op, "") {
+				t.Fatalf("readOnly toggle role %s accepted %q", tr.id, op)
+			}
+		}
+	}
+
+	// 4. Busy node self blocks mutating ops, allows focus & context_menu, and never inherits to child.
+	busySem, _ := st.Find("busy-self")
+	if !busySem.HasAction("focus") || !busySem.HasAction("context_menu") ||
+		busySem.HasAction("activate") || busySem.HasAction("set_value") || busySem.HasAction("expand") {
+		t.Fatalf("busy-self actions mismatch")
+	}
+	if hc.win.performSemanticAction("busy-self", "activate", "") ||
+		hc.win.performSemanticAction("busy-self", "set_value", "x") ||
+		hc.win.performSemanticAction("busy-self", "increment", "") ||
+		hc.win.performSemanticAction("busy-self", "decrement", "") ||
+		hc.win.performSemanticAction("busy-self", "expand", "") {
+		t.Fatal("busy-self must reject mutating/activating actions")
+	}
+	if !hc.win.performSemanticAction("busy-self", "focus", "") ||
+		!hc.win.performSemanticAction("busy-self", "context_menu", "") ||
+		!hc.win.performSemanticAction("busy-child", "activate", "") {
+		t.Fatal("busy-self focus/context_menu or non-inherited busy-child activate failed")
+	}
+	if !slices.Equal(log, []string{"busy-cm", "busy-child-act"}) {
+		t.Fatalf("busy log = %v, want [busy-cm busy-child-act]", log)
+	}
+	log = nil
+
+	// 5. Overlay trigger button without OnExpand supports expand/collapse via activate fallback + idempotency.
+	if !hc.win.performSemanticAction("popup-trig", "collapse", "") || len(log) != 0 {
+		t.Fatalf("already-collapsed trigger must be idempotent no-op: log=%v", log)
+	}
+	if !hc.win.performSemanticAction("popup-trig", "expand", "") || !slices.Equal(log, []string{"trig-click"}) {
+		t.Fatalf("trigger expand fallback failed: log=%v", log)
+	}
+	hc.Settle()
+	log = nil
+	if !hc.win.performSemanticAction("popup-trig", "expand", "") || len(log) != 0 {
+		t.Fatalf("already-expanded trigger must be idempotent no-op: log=%v", log)
+	}
+	if !hc.win.performSemanticAction("popup-trig", "collapse", "") || !slices.Equal(log, []string{"trig-click"}) {
+		t.Fatalf("trigger collapse fallback failed: log=%v", log)
+	}
+	log = nil
+
+	// 6. Toggle checkbox only accepts toggle (not activate), OnActivate beats OnClick; slider set_value/inc/dec.
+	if hc.win.performSemanticAction("live-cb", "activate", "") {
+		t.Fatal("toggle role must not accept activate")
+	}
+	if !hc.win.performSemanticAction("live-cb", "toggle", "") ||
+		!hc.win.performSemanticAction("slider", "set_value", "42") ||
+		!hc.win.performSemanticAction("slider", "increment", "") ||
+		!hc.win.performSemanticAction("slider", "decrement", "") {
+		t.Fatal("live-cb / slider actions failed")
+	}
+	if !slices.Equal(log, []string{"cb-onact", "set:42", "inc", "dec"}) {
+		t.Fatalf("log = %v, want [cb-onact set:42 inc dec]", log)
+	}
+	if hc.win.performSemanticAction("slider", "unknown_op", "") {
+		t.Fatal("unknown op must return false")
+	}
+}
+
+func TestSemanticActionOverlayGating(t *testing.T) {
+	t.Parallel()
+
+	t.Run("non_modal_floating_panel_and_passthrough_outside_dismiss", func(t *testing.T) {
+		t.Parallel()
+		ptDismissed := false
+		mainClicked := 0
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			Root: Column(
+				WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) { mainClicked++ }).Build(),
+					Div().ID("main-btn").Style(NewStyle().Width(80).Height(30).Build()),
+				),
+				// Non-modal persistent floating panel (!modal && !dismissOnOutsideClick && !passThrough).
+				Overlay(OverlaySpec{
+					Position: &Point{X: 200, Y: 10},
+					Content: func(*Cx) Element {
+						return Div().ID("float-panel").Style(NewStyle().Width(80).Height(30).Build())
+					},
+				}),
+				// PassThrough overlay with DismissOnOutsideClick MUST still be dismissed (not skipped).
+				Overlay(OverlaySpec{
+					Position:              &Point{X: 200, Y: 60},
+					PassThrough:           true,
+					DismissOnOutsideClick: true,
+					OnDismiss:             func(*Cx) { ptDismissed = true },
+					Content: func(*Cx) Element {
+						return Div().ID("pt-panel").Style(NewStyle().Width(80).Height(30).Build())
+					},
+				}),
+			),
+		})
+		defer hc.Close()
+
+		if !hc.win.performSemanticAction("main-btn", "activate", "") {
+			t.Fatal("non-modal persistent panel must not block main-btn")
+		}
+		if mainClicked != 1 {
+			t.Fatalf("mainClicked = %d, want 1", mainClicked)
+		}
+		if !ptDismissed {
+			t.Fatal("PassThrough overlay with DismissOnOutsideClick must be dismissed")
+		}
+	})
+
+	t.Run("multi_layer_ownership_consume_and_trigger_suppress", func(t *testing.T) {
+		t.Parallel()
+		ancOpen := NewState(true)
+		ov1Open := NewState(true)
+		ov2Open := NewState(true)
+		ov3Open := NewState(true)
+		consumeOpen := NewState(false)
+		trigOvOpen := NewState(false)
+
+		ancRef := NewRef()
+		trigRef := NewRef()
+		var events []string
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			Root: Func(func(cx *Cx) Element {
+				var ovs []Element
+				if ov1Open.Get(cx) {
+					ovs = append(ovs, Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss:             func(*Cx) { events = append(events, "dismiss-ov1"); ov1Open.Set(false) },
+						Content:               func(*Cx) Element { return Div().ID("ov1-body") },
+					}))
+				}
+				if ancOpen.Get(cx) {
+					ovs = append(ovs, Overlay(OverlaySpec{
+						Position:              &Point{X: 80, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss:             func(*Cx) { events = append(events, "dismiss-anc"); ancOpen.Set(false) },
+						Content: func(*Cx) Element {
+							return Div().ID("anc-body").Ref(ancRef).Style(NewStyle().Width(60).Height(30).Build())
+						},
+					}))
+				}
+				if ov2Open.Get(cx) {
+					ovs = append(ovs, Overlay(OverlaySpec{
+						AnchorRef:             ancRef,
+						DismissOnOutsideClick: true,
+						OnDismiss:             func(*Cx) { events = append(events, "dismiss-ov2"); ov2Open.Set(false) },
+						Content: func(*Cx) Element {
+							return WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) { events = append(events, "ov2-act") }).Build(),
+								Div().ID("ov2-btn").Style(NewStyle().Width(60).Height(30).Build()),
+							)
+						},
+					}))
+				}
+				if ov3Open.Get(cx) {
+					ovs = append(ovs, Overlay(OverlaySpec{
+						Position:              &Point{X: 200, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss:             func(*Cx) { events = append(events, "dismiss-ov3"); ov3Open.Set(false) },
+						Content:               func(*Cx) Element { return Div().ID("ov3-body") },
+					}))
+				}
+				if consumeOpen.Get(cx) {
+					ovs = append(ovs, Overlay(OverlaySpec{
+						Position:              &Point{X: 250, Y: 10},
+						DismissOnOutsideClick: true,
+						ConsumeOutsideClick:   true,
+						OnDismiss:             func(*Cx) { events = append(events, "dismiss-consume"); consumeOpen.Set(false) },
+						Content:               func(*Cx) Element { return Div().ID("consume-body") },
+					}))
+				}
+				if trigOvOpen.Get(cx) {
+					ovs = append(ovs, Overlay(OverlaySpec{
+						Position:              &Point{X: 250, Y: 60},
+						DismissOnOutsideClick: true,
+						TriggerRef:            trigRef,
+						OnDismiss:             func(*Cx) { events = append(events, "dismiss-trig-ov"); trigOvOpen.Set(false) },
+						Content:               func(*Cx) Element { return Div().ID("trig-ov-body") },
+					}))
+				}
+				return Column(
+					WithSemantics(NewSemantics().Role(RoleButton).Expanded(false).
+						OnActivate(func(*Cx) { events = append(events, "trig-act") }).
+						OnExpand(func(*Cx, bool) { events = append(events, "trig-exp") }).
+						Build(),
+						OnContextMenu(func(*Cx, ContextMenuEvent) bool { events = append(events, "trig-cm"); return true },
+							Div().ID("trig-btn").Ref(trigRef).Focusable(true).Style(NewStyle().Width(60).Height(30).Build()),
+						),
+					),
+					Fragment(ovs...),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		// 1. Target in Ov2 (anchored to Anc): dismisses Ov3 and unrelated lower Ov1, preserves Ov2 and Anc.
+		if !hc.win.performSemanticAction("ov2-btn", "activate", "") {
+			t.Fatal("ov2-btn activate failed")
+		}
+		hc.Settle()
+		if !ov2Open.Get(nil) || !ancOpen.Get(nil) {
+			t.Fatal("ov2 and its owner ancestor must stay open")
+		}
+		if ov3Open.Get(nil) || ov1Open.Get(nil) {
+			t.Fatal("independent ov3 and ov1 must be dismissed")
+		}
+		if !slices.Contains(events, "ov2-act") {
+			t.Fatalf("missing ov2-act in %v", events)
+		}
+
+		// Close anc/ov2 before testing consumeOutsideClick and suppressTrigger cleanly.
+		ov2Open.Set(false)
+		ancOpen.Set(false)
+		hc.Settle()
+
+		// 2. ConsumeOutsideClick swallows activate, but context_menu is exempt (overlay_interact.go:306).
+		events = nil
+		consumeOpen.Set(true)
+		hc.Settle()
+		if hc.win.performSemanticAction("trig-btn", "activate", "") {
+			t.Fatal("ConsumeOutsideClick must swallow activate")
+		}
+		if !slices.Equal(events, []string{"dismiss-consume"}) {
+			t.Fatalf("consume activate events = %v", events)
+		}
+		hc.Settle()
+
+		events = nil
+		consumeOpen.Set(true)
+		hc.Settle()
+		if !hc.win.performSemanticAction("trig-btn", "context_menu", "") {
+			t.Fatal("context_menu must bypass ConsumeOutsideClick")
+		}
+		if !slices.Equal(events, []string{"dismiss-consume", "trig-cm"}) {
+			t.Fatalf("consume context_menu events = %v", events)
+		}
+		hc.Settle()
+
+		// 3. suppressTrigger blocks activate/expand on Trigger, but allows focus & context_menu.
+		events = nil
+		trigOvOpen.Set(true)
+		hc.Settle()
+		if hc.win.performSemanticAction("trig-btn", "activate", "") {
+			t.Fatal("suppressTrigger must block activate on trigger")
+		}
+		hc.Settle()
+		events = nil
+		trigOvOpen.Set(true)
+		hc.Settle()
+		if hc.win.performSemanticAction("trig-btn", "expand", "") {
+			t.Fatal("suppressTrigger must block expand on trigger")
+		}
+		hc.Settle()
+		events = nil
+		trigOvOpen.Set(true)
+		hc.Settle()
+		if !hc.win.performSemanticAction("trig-btn", "focus", "") {
+			t.Fatal("suppressTrigger must allow focus on trigger")
+		}
+		hc.Settle()
+		events = nil
+		trigOvOpen.Set(true)
+		hc.Settle()
+		if !hc.win.performSemanticAction("trig-btn", "context_menu", "") {
+			t.Fatal("suppressTrigger must allow context_menu on trigger")
+		}
+		if !slices.Equal(events, []string{"dismiss-trig-ov", "trig-cm"}) {
+			t.Fatalf("suppressTrigger context_menu events = %v", events)
+		}
+	})
+}
+
+func TestSemanticActionFIFOAndIdentityPreservation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("queue_fifo_and_pushFront_on_postEvents", func(t *testing.T) {
+		t.Parallel()
+		var order []string
+		openOv := NewState(false)
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  300,
+			Height: 200,
+			Root: Func(func(cx *Cx) Element {
+				var ov Element
+				if openOv.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position: &Point{X: 10, Y: 80},
+						OnPlaced: func(*Cx, PlacedOverlay) {
+							order = append(order, "post-placed")
+						},
+						Content: func(*Cx) Element { return Div().ID("ov") },
+					})
+				}
+				return Column(
+					WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {
+						order = append(order, "sem1")
+					}).Build(), OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+						if ev.Key == KeyName("a") {
+							order = append(order, "key2")
+							return true
+						}
+						return false
+					}, Div().ID("btn1").Focusable(true).Style(NewStyle().Width(60).Height(30).Build()))),
+					ov,
+				)
+			}),
+		})
+		defer hc.Close()
+
+		// Focus btn1 so KeyName("a") routes to it.
+		hc.Focus(uint64(hc.win.pipeline.tree.ids.semNodeByID["btn1"]))
+		hc.Settle()
+
+		// 1. Entry !canAcceptSyncInput enqueues at tail behind existing queued key input (FIFO).
+		hc.win.pipeline.enqueuePostEvent(func() { order = append(order, "pre-post") })
+		hc.win.sendKey(KeyEvent{Key: KeyName("a")})
+		if hc.win.performSemanticAction("btn1", "activate", "") {
+			t.Fatal("deferred performSemanticAction must return false")
+		}
+		hc.Settle()
+		if !slices.Equal(order, []string{"pre-post", "key2", "sem1"}) {
+			t.Fatalf("tail FIFO violated: %v, want [pre-post key2 sem1]", order)
+		}
+
+		// 2. dispatchSemanticSync encountering postEvents after prepareDiscreteInput uses pushFrontPendingInput
+		//    to preserve [Sem1, Key2] order. Schedule an app post callback that enqueues a window postEvent
+		//    during Sem1's prepareDiscreteInput drainAppWork() so hasPostEvents() is true on return.
+		order = nil
+		hc.win.pipeline.enqueuePostEvent(func() { order = append(order, "gate-post") })
+		if hc.win.performSemanticAction("missing-while-deferred", "activate", "") {
+			t.Fatal("deferred unknown ID must return false without enqueuing")
+		}
+		hc.Settle()
+
+		order = nil
+		hc.app.post(func() {
+			hc.win.pipeline.enqueuePostEvent(func() {
+				order = append(order, "post-during-flush")
+			})
+		})
+		if hc.win.performSemanticAction("btn1", "activate", "") {
+			t.Fatal("Sem1 deferred by postEvents in prepareDiscreteInput must return false")
+		}
+		// Queue Key2 behind Sem1 (which was pushed back to front); Sem1 must run BEFORE Key2.
+		hc.win.sendKey(KeyEvent{Key: KeyName("a")})
+		hc.Settle()
+		if !slices.Equal(order, []string{"post-during-flush", "sem1", "key2"}) {
+			t.Fatalf("pushFront FIFO violated for [Sem1, Key2]: %v", order)
+		}
+		// Keep openOv exercised for OnPlaced interaction as well.
+		openOv.Set(true)
+		hc.Settle()
+		if hc.win.performSemanticAction("nonexistent-sync", "activate", "") {
+			t.Fatal("sync unknown ID must return false")
+		}
+	})
+
+	t.Run("three_state_target_identity_on_sync_and_deferred_remount", func(t *testing.T) {
+		t.Parallel()
+		gen := NewState(1)
+		showNew := NewState(false)
+		hitsA, hitsB, hitsNew := 0, 0, 0
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  300,
+			Height: 200,
+			Root: Func(func(cx *Cx) Element {
+				g := gen.Get(cx)
+				var btn Element
+				if g == 1 {
+					btn = Keyed("k1", WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) { hitsA++ }).Build(),
+						Div().ID("submit").Style(NewStyle().Width(60).Height(30).Build()),
+					))
+				} else {
+					btn = Keyed("k2", WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) { hitsB++ }).Build(),
+						Div().ID("submit").Style(NewStyle().Width(60).Height(30).Build()),
+					))
+				}
+				var late Element
+				if showNew.Get(cx) {
+					late = WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) { hitsNew++ }).Build(),
+						Div().ID("late-btn").Style(NewStyle().Width(60).Height(30).Build()),
+					)
+				}
+				return Column(btn, late)
+			}),
+		})
+		defer hc.Close()
+
+		// 1. Sync action when ids.dirty == true reads committed sem.tree.byID, then prepareDiscreteInput
+		//    remounts same ID "submit" from A -> B and state 2/3 rejects without overwriting targetID.
+		hc.win.pipeline.tree.ids.dirty = true
+		gen.Set(2) // pending state change, not yet settled; committed tree still has Node A for "submit"
+		if hc.win.performSemanticAction("submit", "activate", "") {
+			t.Fatal("sync action must reject remounted same-ID node during prepareDiscreteInput")
+		}
+		if hitsA != 0 || hitsB != 0 {
+			t.Fatalf("remounted node must not fire: hitsA=%d hitsB=%d", hitsA, hitsB)
+		}
+		hc.Settle()
+
+		// 2. Sync action for brand-new pending node ("late-btn" absent before flush, state 1) resolves & executes.
+		showNew.Set(true)
+		if !hc.win.performSemanticAction("late-btn", "activate", "") || hitsNew != 1 {
+			t.Fatalf("state-1 pending node resolution failed: hitsNew=%d", hitsNew)
+		}
+		hc.Settle()
+
+		// 3. Deferred action queued for B, then pre-drain postEvent remounts back to A -> rejected on drain.
+		hc.win.pipeline.enqueuePostEvent(func() { gen.Set(1) })
+		if hc.win.performSemanticAction("submit", "activate", "") {
+			t.Fatal("expected deferred return false")
+		}
+		hc.Settle()
+		if hitsA != 0 || hitsB != 0 {
+			t.Fatalf("deferred action misrouted after same-ID remount: hitsA=%d hitsB=%d", hitsA, hitsB)
+		}
+	})
+
+	t.Run("reentrancy_close_panic_and_inactive_window", func(t *testing.T) {
+		t.Parallel()
+		var seq []string
+		panicNow := false
+		closeNow := false
+		var hc *headlessCore
+		hc = newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  300,
+			Height: 200,
+			Root: Column(
+				WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {
+					seq = append(seq, "outer-begin")
+					if hc.win.performSemanticAction("btn2", "activate", "") {
+						t.Error("reentrant performSemanticAction must defer and return false")
+					}
+					seq = append(seq, "outer-end")
+					if panicNow {
+						panic("action-boom")
+					}
+					if closeNow {
+						hc.Close()
+					}
+				}).Build(), Div().ID("btn1")),
+				WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {
+					seq = append(seq, "inner-btn2")
+				}).Build(), Div().ID("btn2")),
+			),
+		})
+		defer hc.Close()
+
+		// Reentrant performSemanticAction defers to queue tail and drains cleanly at safe exit.
+		if !hc.win.performSemanticAction("btn1", "activate", "") {
+			t.Fatal("outer btn1 activate failed")
+		}
+		if !slices.Equal(seq, []string{"outer-begin", "outer-end", "inner-btn2"}) {
+			t.Fatalf("reentrant order = %v, want [outer-begin outer-end inner-btn2]", seq)
+		}
+
+		// Inactive / hidden window rejects performSemanticAction immediately.
+		hc.SetWindowActive(false)
+		if hc.win.performSemanticAction("btn2", "activate", "") {
+			t.Fatal("inactive window must reject semantic action")
+		}
+		hc.SetWindowActive(true)
+		hc.win.hide()
+		if hc.win.performSemanticAction("btn2", "activate", "") {
+			t.Fatal("hidden window must reject semantic action")
+		}
+		hc.win.show()
+
+		// Callback panic unwinds cleanly without wedging dispatchDepth.
+		seq = nil
+		panicNow = true
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatal("expected action panic")
+				}
+			}()
+			_ = hc.win.performSemanticAction("btn1", "activate", "")
+		}()
+		panicNow = false
+		if hc.win.input.dispatchDepth != 0 {
+			t.Fatalf("dispatchDepth wedged after panic: %d", hc.win.input.dispatchDepth)
+		}
+		hc.Settle()
+
+		// Callback closing window discards queued reentrant actions safely.
+		seq = nil
+		closeNow = true
+		_ = hc.win.performSemanticAction("btn1", "activate", "")
+		if slices.Contains(seq, "inner-btn2") {
+			t.Fatalf("closed window must not execute deferred btn2: %v", seq)
+		}
+	})
+}

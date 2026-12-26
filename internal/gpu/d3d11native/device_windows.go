@@ -72,6 +72,9 @@ type mappedReadNode struct {
 type testRuntimeHooks struct {
 	queryFactory6      func(factory uintptr) (uintptr, uint32)
 	checkFormatSupport func(dev uintptr, format uint32, support *uint32) uint32
+	createBlendState   func(dev uintptr, desc *d3d11BlendDesc, out *uintptr) uint32
+	createTexture2D    func(dev uintptr, desc *d3d11Texture2DDesc, initData *d3d11SubresourceData, out *uintptr) uint32
+	mapResource        func(ctx, res uintptr, subres, mapType, mapFlags uint32, mapped *d3d11MappedSubresource) uint32
 	fenceSignal        func(ctx4, fence uintptr, val uint64) uint32
 	fenceSetEvent      func(fence uintptr, val uint64, ev uintptr) uint32
 	fenceCompleted     func(fence uintptr) uint64
@@ -637,10 +640,6 @@ func (d *Device) DeviceLost() bool {
 	return d.healthState.Load() == uint32(healthLost)
 }
 
-func (d *Device) hrError(op string, hr uint32) error {
-	return hrErr(op, hr)
-}
-
 func (d *Device) recordFault(err error) {
 	if err == nil {
 		return
@@ -694,11 +693,12 @@ func (d *Device) canOperateLocked(op string) bool {
 	if d.closeState.Load() != uint32(deviceOpen) {
 		return false
 	}
-	if d.DeviceLost() {
+	health := deviceHealthState(d.healthState.Load())
+	if health == healthLost {
 		d.recordFault(webgpu.ForceStage(webgpu.StageDeviceLost, fmt.Errorf("d3d11native: %s after device lost", op)))
 		return false
 	}
-	return true
+	return health != healthFaulted
 }
 
 func (d *Device) insertHandleLocked(obj any) uint64 {
@@ -865,6 +865,10 @@ func (d *Device) releaseRefLocked(obj any) {
 		d.releaseEncoderContentsLocked(r)
 		d.encoderPool = append(d.encoderPool, r)
 	case *renderPassRes:
+		if r.enc != nil {
+			r.enc.activePass = nil
+			r.enc = nil
+		}
 		d.releasePassContentsLocked(r)
 		d.passPool = append(d.passPool, r)
 	case *cmdBufRes:
@@ -1249,7 +1253,13 @@ func (d *Device) mapReadStagingLocked(buf *bufferRes, offset, size uint64, done 
 		return
 	}
 	var mapped d3d11MappedSubresource
-	if hr := ctxMap(d.d3dCtx, buf.stagingTex, 0, d3d11MapRead, 0, &mapped); int32(hr) < 0 || mapped.PData == 0 {
+	var hr uint32
+	if d.hooks != nil && d.hooks.mapResource != nil {
+		hr = d.hooks.mapResource(d.d3dCtx, buf.stagingTex, 0, d3d11MapRead, 0, &mapped)
+	} else {
+		hr = ctxMap(d.d3dCtx, buf.stagingTex, 0, d3d11MapRead, 0, &mapped)
+	}
+	if int32(hr) < 0 {
 		d.recordHRFault("Map(staging READ)", hr)
 		err := d.Fault()
 		d.mu.Unlock()
@@ -1257,8 +1267,19 @@ func (d *Device) mapReadStagingLocked(buf *bufferRes, offset, size uint64, done 
 		done(nil, err)
 		return
 	}
+	if mapped.PData == 0 {
+		ctxUnmap(d.d3dCtx, buf.stagingTex, 0)
+		d.recordFault(errors.New("d3d11native: Map(staging READ) returned NULL pData"))
+		err := d.Fault()
+		d.mu.Unlock()
+		finishNode()
+		done(nil, err)
+		return
+	}
+	// DE-1: direct borrow only when trailing row padding cannot leak unzeroed bytes.
 	directOK := meta.dstOffset == 0 &&
-		(meta.height == 1 || mapped.RowPitch == meta.dstBytesPerRow) &&
+		((meta.height == 1 && offset+size <= uint64(meta.rowBytes)) ||
+			(mapped.RowPitch == meta.dstBytesPerRow && meta.dstBytesPerRow == meta.rowBytes)) &&
 		offset+size <= uint64(mapped.RowPitch)*uint64(meta.height)
 	if directOK {
 		base := unsafe.Slice((*byte)(foreignPtr(mapped.PData)), int(offset+size))

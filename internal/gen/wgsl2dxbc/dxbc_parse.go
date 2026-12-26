@@ -513,10 +513,11 @@ func walkSHEXInstructions(key string, words []uint32) ([]string, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s at pc=%d: %w", key, pc, err)
 			}
-			if !seen[reg] {
-				seen[reg] = true
-				regs = append(regs, reg)
+			if seen[reg] {
+				return nil, fmt.Errorf("%s: duplicate SHEX declaration for register %s at pc=%d", key, reg, pc)
 			}
+			seen[reg] = true
+			regs = append(regs, reg)
 		}
 		pc += int(instLen)
 	}
@@ -578,15 +579,19 @@ func parseSHEXDeclRegister(op uint32, inst []uint32) (string, error) {
 	}
 	opType := (opTok >> 12) & 0xFF
 	indexDim := (opTok >> 20) & 0x3
-	idx0Rep := (opTok >> 22) & 0x3
+	idx0Rep := (opTok >> 22) & 0x7
 	if idx0Rep != d3d10OperandIndexImm32 || idx >= len(inst) {
 		return "", fmt.Errorf("declaration opcode %d unsupported index encoding (dim=%d rep=%d)", op, indexDim, idx0Rep)
 	}
 	regNum := inst[idx]
 	switch op {
 	case d3d10OpcodeDclConstantBuffer:
+		idx1Rep := (opTok >> 25) & 0x7
 		if opType != d3d10OperandTypeCBuffer || indexDim != 2 {
 			return "", fmt.Errorf("dcl_constantbuffer invalid operand (type=%d dim=%d)", opType, indexDim)
+		}
+		if idx1Rep != d3d10OperandIndexImm32 || idx+1 >= len(inst) || inst[idx+1] == 0 {
+			return "", fmt.Errorf("dcl_constantbuffer invalid size encoding (idx1Rep=%d words=%d)", idx1Rep, len(inst)-idx-1)
 		}
 		return fmt.Sprintf("b%d", regNum), nil
 	case d3d10OpcodeDclResource:

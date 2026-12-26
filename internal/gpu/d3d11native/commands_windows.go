@@ -59,12 +59,11 @@ type recordedCmd struct {
 }
 
 type encoderRes struct {
-	cmds           []recordedCmd
-	activePass     *renderPassRes
-	failed         bool
-	hasCopyToBuf   bool
-	copiedReadback map[*bufferRes]bool
-	refs           uint32
+	cmds         []recordedCmd
+	activePass   *renderPassRes
+	failed       bool
+	hasCopyToBuf bool
+	refs         uint32
 }
 
 type renderPassRes struct {
@@ -104,9 +103,6 @@ func (d *Device) CreateCommandEncoder() webgpu.CommandEncoder {
 	enc.activePass = nil
 	enc.failed = false
 	enc.hasCopyToBuf = false
-	if enc.copiedReadback != nil {
-		clear(enc.copiedReadback)
-	}
 	enc.refs = 1
 	return webgpu.CommandEncoder(d.insertHandleLocked(enc))
 }
@@ -166,6 +162,9 @@ func (d *Device) failEncoderLocked(enc *encoderRes, err error) {
 func (d *Device) SetPipeline(handle webgpu.RenderPassEncoder, pipeHandle webgpu.RenderPipeline) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if !d.canOperateLocked("SetPipeline") {
+		return
+	}
 	pass, ok := d.lookupPassLocked(handle)
 	if !ok || pass.enc == nil {
 		d.recordFault(fmt.Errorf("d3d11native: SetPipeline invalid pass %d", handle))
@@ -188,6 +187,9 @@ func (d *Device) SetPipeline(handle webgpu.RenderPassEncoder, pipeHandle webgpu.
 func (d *Device) SetBindGroup(handle webgpu.RenderPassEncoder, index uint32, groupHandle webgpu.BindGroup) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if !d.canOperateLocked("SetBindGroup") {
+		return
+	}
 	pass, ok := d.lookupPassLocked(handle)
 	if !ok || pass.enc == nil {
 		d.recordFault(fmt.Errorf("d3d11native: SetBindGroup invalid pass %d", handle))
@@ -210,6 +212,9 @@ func (d *Device) SetBindGroup(handle webgpu.RenderPassEncoder, index uint32, gro
 func (d *Device) SetVertexBuffer(handle webgpu.RenderPassEncoder, slot uint32, bufHandle webgpu.Buffer, offset, size uint64) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if !d.canOperateLocked("SetVertexBuffer") {
+		return
+	}
 	pass, ok := d.lookupPassLocked(handle)
 	if !ok || pass.enc == nil {
 		d.recordFault(fmt.Errorf("d3d11native: SetVertexBuffer invalid pass %d", handle))
@@ -245,6 +250,9 @@ func (d *Device) SetVertexBuffer(handle webgpu.RenderPassEncoder, slot uint32, b
 func (d *Device) SetScissorRect(handle webgpu.RenderPassEncoder, x, y, width, height uint32) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if !d.canOperateLocked("SetScissorRect") {
+		return
+	}
 	pass, ok := d.lookupPassLocked(handle)
 	if !ok || pass.enc == nil {
 		d.recordFault(fmt.Errorf("d3d11native: SetScissorRect invalid pass %d", handle))
@@ -267,6 +275,9 @@ func (d *Device) SetScissorRect(handle webgpu.RenderPassEncoder, x, y, width, he
 func (d *Device) Draw(handle webgpu.RenderPassEncoder, vertexCount, instanceCount, firstVertex, firstInstance uint32) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if !d.canOperateLocked("Draw") {
+		return
+	}
 	pass, ok := d.lookupPassLocked(handle)
 	if !ok || pass.enc == nil {
 		d.recordFault(fmt.Errorf("d3d11native: Draw invalid pass %d", handle))
@@ -366,6 +377,9 @@ func (d *Device) EndRenderPass(handle webgpu.RenderPassEncoder) {
 func (d *Device) CopyTextureToTexture(encHandle webgpu.CommandEncoder, _, _ webgpu.TextureCopy, _ webgpu.Extent3D) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if !d.canOperateLocked("CopyTextureToTexture") {
+		return
+	}
 	enc, ok := d.lookupEncoderLocked(encHandle)
 	if !ok {
 		d.recordFault(fmt.Errorf("d3d11native: CopyTextureToTexture invalid encoder %d", encHandle))
@@ -409,11 +423,7 @@ func (d *Device) CopyTextureToBuffer(encHandle webgpu.CommandEncoder, src webgpu
 		d.failEncoderLocked(enc, err)
 		return
 	}
-	if enc.copiedReadback == nil {
-		enc.copiedReadback = make(map[*bufferRes]bool, 1)
-	}
 	enc.hasCopyToBuf = true
-	enc.copiedReadback[dstBuf] = true
 	srcTex.addRef()
 	dstBuf.addRef()
 	enc.cmds = append(enc.cmds, recordedCmd{
@@ -527,7 +537,9 @@ func (d *Device) Submit(handle webgpu.CommandBuffer) {
 			d.replayRenderPassLocked(cmd.pass)
 		case cmdCopyTexToBuf:
 			if err := d.replayCopyTexToBufLocked(&cmd.copy); err != nil {
-				d.recordFault(err)
+				if i > 0 {
+					d.immediatePending = true
+				}
 				return
 			}
 		}
@@ -706,8 +718,15 @@ func (d *Device) replayCopyTexToBufLocked(cp *copyTexToBufCmd) error {
 			SampleDesc: dxgiSampleDesc{Count: 1}, Usage: d3d11UsageStaging, CPUAccessFlags: d3d11CPUAccessRead,
 		}
 		var st uintptr
-		if hr := devCreateTexture2D(d.d3dDev, &td, nil, &st); int32(hr) < 0 || st == 0 {
-			return hrErr("CreateTexture2D(staging)", hr)
+		var hr uint32
+		if d.hooks != nil && d.hooks.createTexture2D != nil {
+			hr = d.hooks.createTexture2D(d.d3dDev, &td, nil, &st)
+		} else {
+			hr = devCreateTexture2D(d.d3dDev, &td, nil, &st)
+		}
+		if int32(hr) < 0 || st == 0 {
+			d.recordHRFault("CreateTexture2D(staging)", hr)
+			return d.Fault()
 		}
 		dst.stagingTex = st
 	}
@@ -730,24 +749,34 @@ func (d *Device) replayCopyTexToBufLocked(cp *copyTexToBufCmd) error {
 	return nil
 }
 
+func (d *Device) dropOpenPassLocked(enc *encoderRes) {
+	pass := enc.activePass
+	if pass == nil {
+		return
+	}
+	for h, obj := range d.handles {
+		if obj == pass {
+			delete(d.handles, h)
+			break
+		}
+	}
+	enc.activePass = nil
+	pass.enc = nil
+	d.releasePassContentsLocked(pass)
+	d.passPool = append(d.passPool, pass)
+}
+
 func (d *Device) releaseEncoderContentsLocked(enc *encoderRes) {
 	if enc == nil {
 		return
 	}
-	if enc.activePass != nil {
-		d.releasePassContentsLocked(enc.activePass)
-		d.passPool = append(d.passPool, enc.activePass)
-		enc.activePass = nil
-	}
+	d.dropOpenPassLocked(enc)
 	for i := range enc.cmds {
 		d.releaseCmdContentsLocked(&enc.cmds[i])
 	}
 	enc.cmds = enc.cmds[:0]
 	enc.failed = false
 	enc.hasCopyToBuf = false
-	if enc.copiedReadback != nil {
-		clear(enc.copiedReadback)
-	}
 }
 
 func (d *Device) releasePassContentsLocked(pass *renderPassRes) {

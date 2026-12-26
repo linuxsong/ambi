@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 func buildTestDXBC(chunks []struct {
@@ -161,6 +164,10 @@ func TestLayer1ReflectionValidationAndNegatives(t *testing.T) {
 		{"wrong_entry", `{"entryPoints":[{"name":"other","mode":"vert"}]}`, "unexpected entry point"},
 		{"wrong_input_count", `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[]}`, "inputs len=0"},
 		{"unexpected_ssbo", `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"ssbos":[{"name":"s"}]}`, "unexpected ssbos"},
+		{"unexpected_images", `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"images":[{"name":"i"}]}`, "unexpected images"},
+		{"unexpected_push_constants", `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"push_constants":[{"name":"p"}]}`, "unexpected push_constants"},
+		{"unexpected_counters", `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"counters":[{"name":"c"}]}`, "unexpected counters"},
+		{"unexpected_tensors", `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"tensors":[{"name":"t"}]}`, "unexpected tensors"},
 		{"small_cb", `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"ubos":[{"name":"_16_15","block_size":8,"set":0,"binding":0}]}`, "block_size=8"},
 		{"empty_name", `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"ubos":[{"name":"","block_size":16,"set":0,"binding":0}]}`, "empty reflect name"},
 		{"wrong_slot", `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"ubos":[{"name":"_16_15","block_size":16,"set":0,"binding":9}]}`, "missing expected resource"},
@@ -231,6 +238,36 @@ func TestSHEXDecoderCustomDataAndForbiddenOpcodes(t *testing.T) {
 	}
 	if _, err := decodeSHEXRegisters(contract, buildTestSHEX(shexProgramVS, []uint32{d3d10OpcodeCustomData, 99})); err == nil || !strings.Contains(err.Error(), "overflows SHEX") {
 		t.Fatalf("expected overflow error, got %v", err)
+	}
+
+	// idx0Rep=4 (IMMEDIATE64_PLUS_RELATIVE) must not be truncated by a 2-bit mask.
+	badIdx0OpTok := (uint32(2) << 20) | (d3d10OperandTypeCBuffer << 12) | (uint32(4) << 22)
+	badIdx0 := []uint32{(4 << 24) | d3d10OpcodeDclConstantBuffer, badIdx0OpTok, 0, 1, (1 << 24) | 62}
+	if _, err := decodeSHEXRegisters(contract, buildTestSHEX(shexProgramVS, badIdx0)); err == nil || !strings.Contains(err.Error(), "unsupported index encoding") {
+		t.Fatalf("expected idx0Rep=4 rejection, got %v", err)
+	}
+
+	// dcl_constantbuffer must reject non-imm32 idx1Rep, missing size word, and zero size.
+	badIdx1OpTok := (uint32(2) << 20) | (d3d10OperandTypeCBuffer << 12) | (uint32(1) << 25)
+	badIdx1 := []uint32{(4 << 24) | d3d10OpcodeDclConstantBuffer, badIdx1OpTok, 0, 1, (1 << 24) | 62}
+	if _, err := decodeSHEXRegisters(contract, buildTestSHEX(shexProgramVS, badIdx1)); err == nil || !strings.Contains(err.Error(), "invalid size encoding") {
+		t.Fatalf("expected idx1Rep!=0 rejection, got %v", err)
+	}
+	missingSize := append(makeDeclInst(d3d10OpcodeDclConstantBuffer, d3d10OperandTypeCBuffer, 2, 0), (1<<24)|62)
+	if _, err := decodeSHEXRegisters(contract, buildTestSHEX(shexProgramVS, missingSize)); err == nil || !strings.Contains(err.Error(), "invalid size encoding") {
+		t.Fatalf("expected missing cb size word rejection, got %v", err)
+	}
+	zeroSize := append(makeDeclInst(d3d10OpcodeDclConstantBuffer, d3d10OperandTypeCBuffer, 2, 0, 0), (1<<24)|62)
+	if _, err := decodeSHEXRegisters(contract, buildTestSHEX(shexProgramVS, zeroSize)); err == nil || !strings.Contains(err.Error(), "invalid size encoding") {
+		t.Fatalf("expected zero cb size rejection, got %v", err)
+	}
+
+	// Duplicate register declaration (e.g. b0 declared twice) must fail closed.
+	dupDecl := append(makeDeclInst(d3d10OpcodeDclConstantBuffer, d3d10OperandTypeCBuffer, 2, 0, 1),
+		makeDeclInst(d3d10OpcodeDclConstantBuffer, d3d10OperandTypeCBuffer, 2, 0, 1)...)
+	dupDecl = append(dupDecl, (1<<24)|62)
+	if _, err := decodeSHEXRegisters(contract, buildTestSHEX(shexProgramVS, dupDecl)); err == nil || !strings.Contains(err.Error(), "duplicate SHEX declaration") {
+		t.Fatalf("expected duplicate register declaration rejection, got %v", err)
 	}
 }
 
@@ -332,6 +369,50 @@ ret
 	}
 }
 
+func loadRepoAssetsMapFS(t *testing.T, root string) fstest.MapFS {
+	t.Helper()
+	m := make(fstest.MapFS)
+	addFile := func(rel string) {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		m[rel] = &fstest.MapFile{Data: data}
+	}
+	addDir := func(rel string) {
+		t.Helper()
+		dir := filepath.Join(root, filepath.FromSlash(rel))
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", rel, err)
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			addFile(rel + "/" + e.Name())
+		}
+	}
+	addFile("internal/gpu/pipeline.go")
+	addFile(spvDigestFileRel)
+	addFile(spvSourceFileRel)
+	addFile(dxbcDigestGenRel)
+	addFile(hlslManifestRel)
+	addFile(dxbcManifestRel)
+	addDir(hlslOutDirRel)
+	addDir(dxbcOutDirRel)
+	return m
+}
+
+func cloneMapFS(src fstest.MapFS) fstest.MapFS {
+	dst := make(fstest.MapFS, len(src))
+	for k, v := range src {
+		dst[k] = &fstest.MapFile{Data: bytes.Clone(v.Data)}
+	}
+	return dst
+}
+
 func TestCheckDXBCSyncRealRepoAssetsIfPresent(t *testing.T) {
 	root, err := findRepoRoot()
 	if err != nil {
@@ -340,7 +421,86 @@ func TestCheckDXBCSyncRealRepoAssetsIfPresent(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(dxbcManifestRel))); os.IsNotExist(err) {
 		t.Skip("dxbc_manifest.json not yet generated")
 	}
-	if err := checkDXBCSync(os.DirFS(root)); err != nil {
+	base := loadRepoAssetsMapFS(t, root)
+	if err := checkDXBCSync(base); err != nil {
 		t.Fatalf("checkDXBCSync failed: %v", err)
 	}
+
+	// [P1-6] Tampering a single SPIR-V word in shaders_spv_linux_gen.go must fail checkDXBCSync.
+	t.Run("tampered_spv_word", func(t *testing.T) {
+		fsys := cloneMapFS(base)
+		orig := string(fsys[spvSourceFileRel].Data)
+		mut := strings.Replace(orig, "0x07230203", "0x07230204", 1)
+		if mut == orig {
+			t.Fatal("failed to locate SPIR-V magic word to mutate")
+		}
+		fsys[spvSourceFileRel].Data = []byte(mut)
+		if err := checkDXBCSync(fsys); err == nil || !strings.Contains(err.Error(), "SPIR-V SHA-256 mismatch") {
+			t.Fatalf("expected SPIR-V mismatch, got %v", err)
+		}
+	})
+
+	// [P1-7] HLSL manifest metadata tampering must fail checkDXBCSync.
+	hlslCases := []struct {
+		name   string
+		mutate func(*hlslManifest)
+		want   string
+	}{
+		{"schema_version", func(m *hlslManifest) { m.SchemaVersion = 2 }, "schema_version"},
+		{"empty_revision", func(m *hlslManifest) { m.SpirvCrossRevision = "" }, "spirv_cross_revision"},
+		{"bad_binary_sha", func(m *hlslManifest) { m.SpirvCrossBinarySHA = "XYZ" }, "spirv_cross_binary_sha256"},
+		{"missing_module", func(m *hlslManifest) { m.Modules = m.Modules[:len(m.Modules)-1] }, "module count"},
+		{"duplicate_module", func(m *hlslManifest) { m.Modules[1] = m.Modules[0] }, "duplicate module"},
+		{"tampered_binding_role", func(m *hlslManifest) { m.Modules[0].Bindings[0].Role = "wrong" }, "metadata mismatch"},
+	}
+	for _, tc := range hlslCases {
+		t.Run("hlsl_"+tc.name, func(t *testing.T) {
+			fsys := cloneMapFS(base)
+			var m hlslManifest
+			if err := json.Unmarshal(fsys[hlslManifestRel].Data, &m); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(&m)
+			raw, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fsys[hlslManifestRel].Data = raw
+			if err := checkDXBCSync(fsys); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got err=%v, want substring %q", err, tc.want)
+			}
+		})
+	}
+
+	// [P1-7] DXBC manifest metadata tampering must fail checkDXBCSync.
+	dxbcCases := []struct {
+		name   string
+		mutate func(*dxbcBuildReport)
+		want   string
+	}{
+		{"schema_version", func(r *dxbcBuildReport) { r.SchemaVersion = 9 }, "schema_version"},
+		{"compile_opt_flags", func(r *dxbcBuildReport) { r.CompileOptFlags = 0 }, "compile_opt_flags"},
+		{"empty_dll_path", func(r *dxbcBuildReport) { r.CompilerDLLPath = "" }, "compiler DLL metadata"},
+		{"bad_bytes", func(r *dxbcBuildReport) { r.Modules[0].Bytes++ }, "bytes="},
+		{"bad_attr_count", func(r *dxbcBuildReport) { r.Modules[0].AttrCount = 7 }, "attr_count="},
+	}
+	for _, tc := range dxbcCases {
+		t.Run("dxbc_"+tc.name, func(t *testing.T) {
+			fsys := cloneMapFS(base)
+			var r dxbcBuildReport
+			if err := json.Unmarshal(fsys[dxbcManifestRel].Data, &r); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(&r)
+			raw, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fsys[dxbcManifestRel].Data = raw
+			if err := checkDXBCSync(fsys); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got err=%v, want substring %q", err, tc.want)
+			}
+		})
+	}
+	var _ fs.FS = base
 }

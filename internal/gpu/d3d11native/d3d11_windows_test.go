@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -74,23 +75,29 @@ func TestOpenFallbackFactory1AndMissingBlendableRejected(t *testing.T) {
 }
 
 func TestCreateBufferThreeWayDispatchWriteBufferAndSubmitZero(t *testing.T) {
-	dev, _ := openTestDevice(t, nil)
-
-	// Invalid usages and zero size must return 0 and record fault.
+	// Invalid usages, zero size, and > uint32 sizes must each fail cleanly on a fresh device.
 	for _, tc := range []webgpu.BufferDescriptor{
 		{Label: "zero_usage", Usage: 0, Size: 16},
 		{Label: "zero_size", Usage: webgpu.BufferUsageUniform, Size: 0},
 		{Label: "uniform_too_big", Usage: webgpu.BufferUsageUniform, Size: maxConstantBufferBytes + 16},
 		{Label: "uniform_with_vertex", Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageVertex, Size: 16},
 		{Label: "readback_with_vertex", Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageVertex, Size: 16},
+		{Label: "readback_over_uint32", Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: uint64(math.MaxUint32) + 1},
+		{Label: "readback_uint64_max", Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: math.MaxUint64},
+		{Label: "default_over_uint32", Usage: webgpu.BufferUsageVertex | webgpu.BufferUsageCopyDestination, Size: uint64(math.MaxUint32) + 1},
 	} {
-		if h := dev.CreateBuffer(tc); h != 0 {
-			t.Fatalf("CreateBuffer(%s) = %d, want 0", tc.Label, h)
-		}
+		t.Run("invalid_"+tc.Label, func(t *testing.T) {
+			dev, _ := openTestDevice(t, nil)
+			if h := dev.CreateBuffer(tc); h != 0 {
+				t.Fatalf("CreateBuffer(%s) = %d, want 0", tc.Label, h)
+			}
+			if dev.Fault() == nil {
+				t.Fatalf("expected Fault() after invalid CreateBuffer(%s)", tc.Label)
+			}
+		})
 	}
-	if dev.Fault() == nil {
-		t.Fatal("expected Fault() after invalid CreateBuffer calls")
-	}
+
+	dev, _ := openTestDevice(t, nil)
 
 	// UniformDynamic buffer with shadow update + partial write + zero-length no-op.
 	uBuf := dev.CreateBuffer(webgpu.BufferDescriptor{
@@ -136,33 +143,23 @@ func TestCreateBufferThreeWayDispatchWriteBufferAndSubmitZero(t *testing.T) {
 	}
 
 	// ReadbackTicket must explicitly reject WriteBuffer (even for empty slice).
-	rb := dev.CreateBuffer(webgpu.BufferDescriptor{
-		Label: "rb", Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: 256,
+	t.Run("readback_rejects_write_buffer", func(t *testing.T) {
+		rbDev, _ := openTestDevice(t, nil)
+		rb := rbDev.CreateBuffer(webgpu.BufferDescriptor{
+			Label: "rb", Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: 256,
+		})
+		if rb == 0 {
+			t.Fatal("CreateBuffer(readback) failed")
+		}
+		defer rbDev.ReleaseBuffer(rb)
+		rbDev.WriteBuffer(rb, 0, nil)
+		if rbDev.Fault() == nil {
+			t.Fatal("WriteBuffer must reject ReadbackTicket even for empty data")
+		}
 	})
-	if rb == 0 {
-		t.Fatal("CreateBuffer(readback) failed")
-	}
-	defer dev.ReleaseBuffer(rb)
-	dev.faultMu.Lock()
-	dev.fault = nil
-	dev.faultMu.Unlock()
-	dev.WriteBuffer(rb, 0, nil)
-	if dev.Fault() == nil {
-		t.Fatal("WriteBuffer must reject ReadbackTicket even for empty data")
-	}
 }
 
 func TestWriteTextureThreeBranchesAndBounds(t *testing.T) {
-	dev, _ := openTestDevice(t, nil)
-	tex := dev.CreateTexture(webgpu.TextureDescriptor{
-		Label: "wt", Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageCopySource,
-		Size: webgpu.Extent3D{Width: 4, Height: 3, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
-	})
-	if tex == 0 {
-		t.Fatalf("CreateTexture failed: %v", dev.Fault())
-	}
-	defer dev.ReleaseTexture(tex)
-
 	// Invalid calls: origin.Z != 0, RowsPerImage < Height, offset > len, insufficient data, depth > 1.
 	badCases := []struct {
 		name   string
@@ -178,19 +175,31 @@ func TestWriteTextureThreeBranchesAndBounds(t *testing.T) {
 		{"short_data", webgpu.Origin3D{}, webgpu.TextureDataLayout{BytesPerRow: 24}, webgpu.Extent3D{Width: 4, Height: 2, DepthOrArrayLayers: 1}, make([]byte, 30)},
 	}
 	for _, tc := range badCases {
-		dev.faultMu.Lock()
-		dev.fault = nil
-		dev.faultMu.Unlock()
-		dev.WriteTexture(webgpu.TextureCopy{Texture: tex, Origin: tc.origin}, tc.data, tc.layout, tc.size)
-		if dev.Fault() == nil {
-			t.Fatalf("WriteTexture(%s) should record fault", tc.name)
-		}
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			badDev, _ := openTestDevice(t, nil)
+			badTex := badDev.CreateTexture(webgpu.TextureDescriptor{
+				Label: "wt", Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageCopySource,
+				Size: webgpu.Extent3D{Width: 4, Height: 3, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+			})
+			defer badDev.ReleaseTexture(badTex)
+			badDev.WriteTexture(webgpu.TextureCopy{Texture: badTex, Origin: tc.origin}, tc.data, tc.layout, tc.size)
+			if badDev.Fault() == nil {
+				t.Fatalf("WriteTexture(%s) should record fault", tc.name)
+			}
+		})
 	}
 
+	dev, _ := openTestDevice(t, nil)
+	tex := dev.CreateTexture(webgpu.TextureDescriptor{
+		Label: "wt", Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageCopySource,
+		Size: webgpu.Extent3D{Width: 4, Height: 3, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	if tex == 0 {
+		t.Fatalf("CreateTexture failed: %v", dev.Fault())
+	}
+	defer dev.ReleaseTexture(tex)
+
 	readPixel := func(ox, oy, w, h uint32) []byte {
-		dev.faultMu.Lock()
-		dev.fault = nil
-		dev.faultMu.Unlock()
 		bpr := uint32(256)
 		rb := dev.CreateBuffer(webgpu.BufferDescriptor{
 			Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: uint64(bpr * h),
@@ -286,6 +295,47 @@ func TestRecordingValidationMapReadReentryAndCloseAwaitingReads(t *testing.T) {
 }
 
 func TestMapReadUnpackNonZeroOffsetAndCopyValidation(t *testing.T) {
+	// Unaligned CopyTextureToBuffer must fail at recording time and return CommandBuffer 0.
+	t.Run("unaligned_bpr", func(t *testing.T) {
+		badDev, _ := openTestDevice(t, nil)
+		badTex := badDev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 4, Height: 2, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer badDev.ReleaseTexture(badTex)
+		badRB := badDev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: 1024})
+		defer badDev.ReleaseBuffer(badRB)
+		badEnc := badDev.CreateCommandEncoder()
+		badDev.CopyTextureToBuffer(badEnc,
+			webgpu.TextureCopy{Texture: badTex},
+			webgpu.BufferCopy{Buffer: badRB, Layout: webgpu.TextureDataLayout{BytesPerRow: 128}},
+			webgpu.Extent3D{Width: 4, Height: 2, DepthOrArrayLayers: 1})
+		if badDev.Finish(badEnc) != 0 {
+			t.Fatal("expected Finish()==0 for unaligned BytesPerRow")
+		}
+		if badDev.Fault() == nil {
+			t.Fatal("expected Fault() for unaligned BytesPerRow")
+		}
+	})
+
+	// CopyTextureToTexture must fail explicitly in Stage 1A (never silent no-op).
+	t.Run("copy_tex_to_tex_unimplemented", func(t *testing.T) {
+		badDev, _ := openTestDevice(t, nil)
+		badTex := badDev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 4, Height: 2, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer badDev.ReleaseTexture(badTex)
+		cttEnc := badDev.CreateCommandEncoder()
+		badDev.CopyTextureToTexture(cttEnc, webgpu.TextureCopy{Texture: badTex}, webgpu.TextureCopy{Texture: badTex}, webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
+		if badDev.Finish(cttEnc) != 0 {
+			t.Fatal("expected Finish()==0 for unimplemented CopyTextureToTexture")
+		}
+		if badDev.Fault() == nil {
+			t.Fatal("expected Fault() for unimplemented CopyTextureToTexture")
+		}
+	})
+
 	dev, _ := openTestDevice(t, nil)
 	tex := dev.CreateTexture(webgpu.TextureDescriptor{
 		Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageCopySource,
@@ -298,24 +348,8 @@ func TestMapReadUnpackNonZeroOffsetAndCopyValidation(t *testing.T) {
 	}
 	dev.WriteTexture(webgpu.TextureCopy{Texture: tex}, pixels, webgpu.TextureDataLayout{BytesPerRow: 16, RowsPerImage: 2}, webgpu.Extent3D{Width: 4, Height: 2, DepthOrArrayLayers: 1})
 
-	// Unaligned CopyTextureToBuffer must fail at recording time and return CommandBuffer 0.
 	rb := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: 1024})
 	defer dev.ReleaseBuffer(rb)
-	badEnc := dev.CreateCommandEncoder()
-	dev.CopyTextureToBuffer(badEnc,
-		webgpu.TextureCopy{Texture: tex},
-		webgpu.BufferCopy{Buffer: rb, Layout: webgpu.TextureDataLayout{BytesPerRow: 128}},
-		webgpu.Extent3D{Width: 4, Height: 2, DepthOrArrayLayers: 1})
-	if dev.Finish(badEnc) != 0 {
-		t.Fatal("expected Finish()==0 for unaligned BytesPerRow")
-	}
-
-	// CopyTextureToTexture must fail explicitly in Stage 1A (never silent no-op).
-	cttEnc := dev.CreateCommandEncoder()
-	dev.CopyTextureToTexture(cttEnc, webgpu.TextureCopy{Texture: tex}, webgpu.TextureCopy{Texture: tex}, webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
-	if dev.Finish(cttEnc) != 0 {
-		t.Fatal("expected Finish()==0 for unimplemented CopyTextureToTexture")
-	}
 
 	// Non-zero dstOffset forces unpack path + scratch buffer and preserves pixel order.
 	enc := dev.CreateCommandEncoder()
@@ -443,17 +477,52 @@ func TestVertexBufferDirtyKeyAndRecordingZeroCountValidation(t *testing.T) {
 	defer dev.ReleaseTextureView(rtView)
 	defer dev.ReleaseTexture(rt)
 
-	// Draw without pipeline with zero counts MUST STILL fail validation first.
-	enc := dev.CreateCommandEncoder()
-	pass := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
-		ColorAttachment: webgpu.RenderPassColorAttachment{View: rtView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+	// [P1-8] Test invalid SetScissorRect and zero-count Draw without pipeline on separate devices/encoders.
+	t.Run("invalid_scissor", func(t *testing.T) {
+		sDev, _ := openTestDevice(t, nil)
+		sRT := sDev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 16, Height: 16, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatBGRA8Unorm,
+		})
+		sView := sDev.CreateTextureView(sRT)
+		defer sDev.ReleaseTextureView(sView)
+		defer sDev.ReleaseTexture(sRT)
+		enc := sDev.CreateCommandEncoder()
+		pass := sDev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{View: sView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+		})
+		sDev.SetScissorRect(pass, 10, 10, 10, 10) // exceeds 16x16
+		sDev.EndRenderPass(pass)
+		if sDev.Finish(enc) != 0 {
+			t.Fatal("expected Finish()==0 when SetScissorRect exceeds render target")
+		}
+		if sDev.Fault() == nil {
+			t.Fatal("expected Fault() after invalid SetScissorRect")
+		}
 	})
-	dev.SetScissorRect(pass, 10, 10, 10, 10) // exceeds 16x16
-	dev.Draw(pass, 0, 0, 0, 0)
-	dev.EndRenderPass(pass)
-	if dev.Finish(enc) != 0 {
-		t.Fatal("expected Finish()==0 when SetScissorRect/Draw validation fails before zero-count early exit")
-	}
+	t.Run("zero_count_draw_without_pipeline", func(t *testing.T) {
+		dDev, _ := openTestDevice(t, nil)
+		dRT := dDev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 16, Height: 16, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatBGRA8Unorm,
+		})
+		dView := dDev.CreateTextureView(dRT)
+		defer dDev.ReleaseTextureView(dView)
+		defer dDev.ReleaseTexture(dRT)
+		enc := dDev.CreateCommandEncoder()
+		pass := dDev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{View: dView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+		})
+		// Draw without pipeline with zero counts MUST STILL fail validation first.
+		dDev.Draw(pass, 0, 0, 0, 0)
+		dDev.EndRenderPass(pass)
+		if dDev.Finish(enc) != 0 {
+			t.Fatal("expected Finish()==0 when Draw without pipeline fails validation before zero-count early exit")
+		}
+		if dDev.Fault() == nil {
+			t.Fatal("expected Fault() after Draw without pipeline")
+		}
+	})
 
 	// Verify zero-alloc steady-state COM wrapper call (comVtableFn + syscall.SyscallN).
 	// Under -cover -gcflags=all=-d=checkptr=2 instrumentation, checkptr=2 forces &addr
@@ -504,6 +573,45 @@ func TestMapReadDirectBorrowAndDrawZeroCountVBOffset(t *testing.T) {
 	})
 	if !bytes.Equal(gotRow, wantRow) {
 		t.Fatalf("direct MapRead mismatch")
+	}
+
+	// [DE-1] Non-256B-aligned multi-row width (3x2 RGBA8 -> rowBytes=12, bpr=256)
+	// must take the unpack path and keep trailing padding zeroed.
+	narrowTex := dev.CreateTexture(webgpu.TextureDescriptor{
+		Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageCopySource,
+		Size:  webgpu.Extent3D{Width: 3, Height: 2, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	defer dev.ReleaseTexture(narrowTex)
+	narrowPx := make([]byte, 24)
+	for i := range narrowPx {
+		narrowPx[i] = byte(0xA0 + i)
+	}
+	dev.WriteTexture(webgpu.TextureCopy{Texture: narrowTex}, narrowPx, webgpu.TextureDataLayout{BytesPerRow: 12, RowsPerImage: 2}, webgpu.Extent3D{Width: 3, Height: 2, DepthOrArrayLayers: 1})
+	narrowRB := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: 512})
+	defer dev.ReleaseBuffer(narrowRB)
+	narrowEnc := dev.CreateCommandEncoder()
+	dev.CopyTextureToBuffer(narrowEnc,
+		webgpu.TextureCopy{Texture: narrowTex},
+		webgpu.BufferCopy{Buffer: narrowRB, Layout: webgpu.TextureDataLayout{Offset: 0, BytesPerRow: 256, RowsPerImage: 2}},
+		webgpu.Extent3D{Width: 3, Height: 2, DepthOrArrayLayers: 1})
+	narrowCmd := dev.Finish(narrowEnc)
+	if narrowCmd == 0 {
+		t.Fatalf("narrow Finish failed: %v", dev.Fault())
+	}
+	dev.Submit(narrowCmd)
+	var narrowGot []byte
+	dev.MapRead(narrowRB, 0, 512, func(data []byte, err error) {
+		if err != nil {
+			t.Fatalf("narrow MapRead failed: %v", err)
+		}
+		narrowGot = append([]byte(nil), data...)
+	})
+	if !bytes.Equal(narrowGot[:12], narrowPx[:12]) || !bytes.Equal(narrowGot[256:268], narrowPx[12:24]) {
+		t.Fatalf("narrow MapRead pixel mismatch: row0=%v row1=%v", narrowGot[:12], narrowGot[256:268])
+	}
+	zeros244 := make([]byte, 244)
+	if !bytes.Equal(narrowGot[12:256], zeros244) || !bytes.Equal(narrowGot[268:512], zeros244) {
+		t.Fatal("DE-1: narrow MapRead leaked non-zero bytes in trailing row padding")
 	}
 
 	// 2. Build quad pipeline via internal helper to hit valid Draw zero-count early exit
@@ -605,4 +713,342 @@ func TestMapReadDirectBorrowAndDrawZeroCountVBOffset(t *testing.T) {
 	if dev.Fault() != nil {
 		t.Fatalf("unexpected fault after quad Submit: %v", dev.Fault())
 	}
+}
+
+func TestR1FaultedBlocksOpsWaitIdleAndSignalPreservesPending(t *testing.T) {
+	dev, _ := openTestDevice(t, &testRuntimeHooks{
+		fenceSignal: func(_, _ uintptr, _ uint64) uint32 { return hrOutOfMemory },
+	})
+	rt := dev.CreateTexture(webgpu.TextureDescriptor{
+		Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+		Size:  webgpu.Extent3D{Width: 8, Height: 8, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatBGRA8Unorm,
+	})
+	rtView := dev.CreateTextureView(rt)
+	defer dev.ReleaseTextureView(rtView)
+	defer dev.ReleaseTexture(rt)
+	enc := dev.CreateCommandEncoder()
+	pass := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+		ColorAttachment: webgpu.RenderPassColorAttachment{View: rtView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+	})
+	uBuf := dev.CreateBuffer(webgpu.BufferDescriptor{
+		Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: 16,
+	})
+	defer dev.ReleaseBuffer(uBuf)
+	var data [16]byte
+	dev.WriteBuffer(uBuf, 0, data[:])
+	if !dev.immediatePending {
+		t.Fatal("expected immediatePending=true after WriteBuffer")
+	}
+	// Trigger a non-lost healthFaulted state via invalid CreateBuffer.
+	if h := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform, Size: 0}); h != 0 {
+		t.Fatalf("expected CreateBuffer(size=0)=0, got %d", h)
+	}
+	if dev.DeviceLost() || deviceHealthState(dev.healthState.Load()) != healthFaulted {
+		t.Fatalf("expected healthFaulted without DeviceLost, state=%d", dev.healthState.Load())
+	}
+	// All pass/encoder/submit ops must now be blocked by canOperateLocked.
+	dev.SetPipeline(pass, 1)
+	dev.SetBindGroup(pass, 0, 1)
+	dev.SetVertexBuffer(pass, 0, uBuf, 0, webgpu.WholeSize)
+	dev.SetScissorRect(pass, 0, 0, 4, 4)
+	dev.Draw(pass, 6, 1, 0, 0)
+	dev.CopyTextureToTexture(enc, webgpu.TextureCopy{Texture: rt}, webgpu.TextureCopy{Texture: rt}, webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
+	dev.Submit(0)
+	dev.EndRenderPass(pass)
+	if dev.Finish(enc) != 0 {
+		t.Fatal("expected Finish()==0 on faulted device")
+	}
+	// WaitIdle must still attempt fence draining; failed Signal must preserve immediatePending.
+	dev.WaitIdle()
+	if !dev.immediatePending {
+		t.Fatal("failed fence Signal during WaitIdle must preserve immediatePending")
+	}
+}
+
+func TestR1DropOpenPassOnFinishReleaseAndClose(t *testing.T) {
+	// Path A: Finish with open pass drops pass handle and avoids polluting next pass.
+	t.Run("finish_drops_open_pass", func(t *testing.T) {
+		dev, _ := openTestDevice(t, nil)
+		rt := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageRenderAttachment, Size: webgpu.Extent3D{Width: 8, Height: 8, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatBGRA8Unorm,
+		})
+		view := dev.CreateTextureView(rt)
+		defer dev.ReleaseTextureView(view)
+		defer dev.ReleaseTexture(rt)
+		enc := dev.CreateCommandEncoder()
+		pass := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{View: view, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+		})
+		if dev.Finish(enc) != 0 {
+			t.Fatal("expected Finish()==0 with open pass")
+		}
+		dev.mu.Lock()
+		_, stillPresent := dev.handles[uint64(pass)]
+		dev.mu.Unlock()
+		if stillPresent {
+			t.Fatal("open pass handle remained in Device.handles after Finish")
+		}
+	})
+
+	// Path B: ReleaseCommandEncoder with open pass drops pass handle and lets a fresh pass work.
+	t.Run("release_encoder_drops_open_pass", func(t *testing.T) {
+		dev, _ := openTestDevice(t, nil)
+		rt := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageRenderAttachment, Size: webgpu.Extent3D{Width: 8, Height: 8, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatBGRA8Unorm,
+		})
+		view := dev.CreateTextureView(rt)
+		defer dev.ReleaseTextureView(view)
+		defer dev.ReleaseTexture(rt)
+		enc := dev.CreateCommandEncoder()
+		oldPass := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{View: view, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+		})
+		dev.ReleaseCommandEncoder(enc)
+		dev.mu.Lock()
+		_, stillPresent := dev.handles[uint64(oldPass)]
+		dev.mu.Unlock()
+		if stillPresent {
+			t.Fatal("open pass handle remained in Device.handles after ReleaseCommandEncoder")
+		}
+		// New encoder + pass must work without dangling state.
+		enc2 := dev.CreateCommandEncoder()
+		pass2 := dev.BeginRenderPass(enc2, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{View: view, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+		})
+		dev.EndRenderPass(pass2)
+		cmd := dev.Finish(enc2)
+		if cmd == 0 {
+			t.Fatalf("subsequent pass Finish failed: %v", dev.Fault())
+		}
+		dev.ReleaseCommandBuffer(cmd)
+	})
+
+	// Path C: Releasing *renderPassRes before encoder (as Close map iteration can do) clears both pointers.
+	t.Run("release_pass_ref_clears_encoder_link_and_close", func(t *testing.T) {
+		dev, _ := openTestDevice(t, nil)
+		rt := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageRenderAttachment, Size: webgpu.Extent3D{Width: 8, Height: 8, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatBGRA8Unorm,
+		})
+		view := dev.CreateTextureView(rt)
+		enc := dev.CreateCommandEncoder()
+		passH := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{View: view, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+		})
+		dev.mu.Lock()
+		encObj, _ := dev.lookupEncoderLocked(enc)
+		passObj, _ := dev.lookupPassLocked(passH)
+		delete(dev.handles, uint64(passH))
+		dev.releaseRefLocked(passObj)
+		activeCleared := encObj.activePass == nil && passObj.enc == nil
+		dev.mu.Unlock()
+		if !activeCleared {
+			t.Fatal("releaseRefLocked(*renderPassRes) failed to clear bidirectional links")
+		}
+		dev.ReleaseCommandEncoder(enc)
+		dev.ReleaseTextureView(view)
+		dev.ReleaseTexture(rt)
+		dev.Close()
+		if deviceCloseState(dev.closeState.Load()) != deviceClosed {
+			t.Fatalf("expected deviceClosed, got %d", dev.closeState.Load())
+		}
+	})
+}
+
+func TestR1CreateBindGroupRejectsDuplicateBindings(t *testing.T) {
+	t.Run("dup_below_64", func(t *testing.T) {
+		dev, _ := openTestDevice(t, nil)
+		vp := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: 16})
+		defer dev.ReleaseBuffer(vp)
+		bgl := dev.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+			EntryCount: 2,
+			Entries: [4]webgpu.BindGroupLayoutEntry{
+				{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+				{Binding: 1, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+			},
+		})
+		defer dev.ReleaseBindGroupLayout(bgl)
+		bg := dev.CreateBindGroup(webgpu.BindGroupDescriptor{
+			Layout: bgl, EntryCount: 2,
+			Entries: [4]webgpu.BindGroupEntry{
+				{Binding: 0, Buffer: vp, Size: webgpu.WholeSize},
+				{Binding: 0, Buffer: vp, Size: webgpu.WholeSize},
+			},
+		})
+		if bg != 0 || dev.Fault() == nil {
+			t.Fatalf("expected duplicate binding 0 rejection, got bg=%d fault=%v", bg, dev.Fault())
+		}
+	})
+
+	t.Run("high_binding_fallback_distinct_and_dup", func(t *testing.T) {
+		dev, _ := openTestDevice(t, nil)
+		vp := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageUniform | webgpu.BufferUsageCopyDestination, Size: 16})
+		defer dev.ReleaseBuffer(vp)
+		bgl := dev.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+			EntryCount: 2,
+			Entries: [4]webgpu.BindGroupLayoutEntry{
+				{Binding: 70, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+				{Binding: 71, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+			},
+		})
+		defer dev.ReleaseBindGroupLayout(bgl)
+		okBG := dev.CreateBindGroup(webgpu.BindGroupDescriptor{
+			Layout: bgl, EntryCount: 2,
+			Entries: [4]webgpu.BindGroupEntry{
+				{Binding: 70, Buffer: vp, Size: webgpu.WholeSize},
+				{Binding: 71, Buffer: vp, Size: webgpu.WholeSize},
+			},
+		})
+		if okBG == 0 {
+			t.Fatalf("expected distinct high bindings (70,71) to succeed: %v", dev.Fault())
+		}
+		dev.ReleaseBindGroup(okBG)
+		dupBG := dev.CreateBindGroup(webgpu.BindGroupDescriptor{
+			Layout: bgl, EntryCount: 2,
+			Entries: [4]webgpu.BindGroupEntry{
+				{Binding: 70, Buffer: vp, Size: webgpu.WholeSize},
+				{Binding: 70, Buffer: vp, Size: webgpu.WholeSize},
+			},
+		})
+		if dupBG != 0 || dev.Fault() == nil {
+			t.Fatalf("expected duplicate binding 70 rejection, got bg=%d fault=%v", dupBG, dev.Fault())
+		}
+	})
+}
+
+func TestR1RuntimeFaultHooksBlendStagingSubmitAndNullMap(t *testing.T) {
+	buildQuad := func(t *testing.T, dev *Device) webgpu.RenderPipeline {
+		t.Helper()
+		bgl0 := dev.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+			EntryCount: 2,
+			Entries: [4]webgpu.BindGroupLayoutEntry{
+				{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+				{Binding: 1, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleUnfilterableFloat},
+			},
+		})
+		defer dev.ReleaseBindGroupLayout(bgl0)
+		plH := dev.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{
+			BindGroupLayoutCount: 1, BindGroupLayouts: [2]webgpu.BindGroupLayout{bgl0},
+		})
+		defer dev.ReleasePipelineLayout(plH)
+		expect, _ := lookupPipelineExpectation("vs_quad", "fs_quad")
+		attrs := make([]webgpu.VertexAttribute, expect.attrCount)
+		for i := range attrs {
+			attrs[i] = webgpu.VertexAttribute{Offset: uint64(i * 16), ShaderLocation: uint32(i)}
+		}
+		dev.mu.Lock()
+		pl, _ := dev.lookupPipelineLayoutLocked(plH)
+		p := dev.buildPipelineLocked(webgpu.RenderPipelineDescriptor{
+			Label: "quad", Layout: plH, VertexEntry: "vs_quad", FragmentEntry: "fs_quad",
+			ArrayStride: expect.stride, Attributes: attrs,
+			Format: webgpu.TextureFormatBGRA8Unorm, SourceFactor: webgpu.BlendFactorSourceAlpha, WriteMask: webgpu.ColorWriteAll,
+		}, expect, pl)
+		dev.mu.Unlock()
+		return p
+	}
+
+	t.Run("blend_oom_fault_only", func(t *testing.T) {
+		dev, _ := openTestDevice(t, &testRuntimeHooks{
+			createBlendState: func(_ uintptr, _ *d3d11BlendDesc, _ *uintptr) uint32 { return hrOutOfMemory },
+		})
+		if p := buildQuad(t, dev); p != 0 {
+			t.Fatalf("expected pipeline 0 on blend OOM, got %d", p)
+		}
+		if dev.Fault() == nil || dev.DeviceLost() {
+			t.Fatalf("want fault-only, got fault=%v lost=%v", dev.Fault(), dev.DeviceLost())
+		}
+	})
+
+	t.Run("blend_device_removed_lost", func(t *testing.T) {
+		dev, _ := openTestDevice(t, &testRuntimeHooks{
+			createBlendState: func(_ uintptr, _ *d3d11BlendDesc, _ *uintptr) uint32 { return dxgiErrorDeviceRemoved },
+			getRemovedReason: func(_ uintptr) uint32 { return dxgiErrorDeviceReset },
+		})
+		if p := buildQuad(t, dev); p != 0 {
+			t.Fatalf("expected pipeline 0 on blend DEVICE_REMOVED, got %d", p)
+		}
+		if !dev.DeviceLost() {
+			t.Fatal("expected DeviceLost() after blend DEVICE_REMOVED")
+		}
+	})
+
+	t.Run("staging_removed_and_submit_mid_failure_sets_pending", func(t *testing.T) {
+		dev, _ := openTestDevice(t, &testRuntimeHooks{
+			createTexture2D: func(_ uintptr, desc *d3d11Texture2DDesc, _ *d3d11SubresourceData, _ *uintptr) uint32 {
+				if desc.Usage == d3d11UsageStaging {
+					return dxgiErrorDeviceRemoved
+				}
+				return hrOutOfMemory
+			},
+			getRemovedReason: func(_ uintptr) uint32 { return dxgiErrorDeviceHung },
+		})
+		rt := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatBGRA8Unorm,
+		})
+		rtView := dev.CreateTextureView(rt)
+		rb := dev.CreateBuffer(webgpu.BufferDescriptor{
+			Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: 256 * 4,
+		})
+		defer dev.ReleaseBuffer(rb)
+		defer dev.ReleaseTextureView(rtView)
+		defer dev.ReleaseTexture(rt)
+
+		// Put a render pass before CopyTextureToBuffer so i > 0 when staging creation fails.
+		enc := dev.CreateCommandEncoder()
+		pass := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+			ColorAttachment: webgpu.RenderPassColorAttachment{View: rtView, LoadOperation: webgpu.LoadOperationClear, StoreOperation: webgpu.StoreOperationStore},
+		})
+		dev.EndRenderPass(pass)
+		dev.CopyTextureToBuffer(enc,
+			webgpu.TextureCopy{Texture: rt},
+			webgpu.BufferCopy{Buffer: rb, Layout: webgpu.TextureDataLayout{BytesPerRow: 256, RowsPerImage: 4}},
+			webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1})
+		cmd := dev.Finish(enc)
+		if cmd == 0 {
+			t.Fatalf("Finish failed: %v", dev.Fault())
+		}
+		dev.Submit(cmd)
+		if !dev.DeviceLost() {
+			t.Fatal("expected DeviceLost() after staging CreateTexture2D DEVICE_REMOVED")
+		}
+		if !dev.immediatePending {
+			t.Fatal("expected immediatePending=true after Submit failed at cmd index > 0")
+		}
+	})
+
+	t.Run("map_ok_with_null_pdata_unmaps_and_errors", func(t *testing.T) {
+		dev, _ := openTestDevice(t, &testRuntimeHooks{
+			mapResource: func(_, _ uintptr, _, _, _ uint32, mapped *d3d11MappedSubresource) uint32 {
+				mapped.PData = 0
+				mapped.RowPitch = 256
+				return 0 // S_OK with NULL pData
+			},
+		})
+		src := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageCopySource,
+			Size:  webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer dev.ReleaseTexture(src)
+		rb := dev.CreateBuffer(webgpu.BufferDescriptor{
+			Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: 256,
+		})
+		defer dev.ReleaseBuffer(rb)
+		enc := dev.CreateCommandEncoder()
+		dev.CopyTextureToBuffer(enc,
+			webgpu.TextureCopy{Texture: src},
+			webgpu.BufferCopy{Buffer: rb, Layout: webgpu.TextureDataLayout{BytesPerRow: 256, RowsPerImage: 1}},
+			webgpu.Extent3D{Width: 4, Height: 1, DepthOrArrayLayers: 1})
+		cmd := dev.Finish(enc)
+		if cmd == 0 {
+			t.Fatalf("Finish failed: %v", dev.Fault())
+		}
+		dev.Submit(cmd)
+		var mapErr error
+		dev.MapRead(rb, 0, 16, func(_ []byte, err error) {
+			mapErr = err
+		})
+		if mapErr == nil || !strings.Contains(mapErr.Error(), "NULL pData") {
+			t.Fatalf("expected NULL pData error, got %v", mapErr)
+		}
+	})
 }

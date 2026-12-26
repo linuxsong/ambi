@@ -53,11 +53,15 @@ type spirvCrossReflectJSON struct {
 	SubpassInputs       []reflectResource   `json:"subpass_inputs"`
 	StorageImages       []reflectResource   `json:"storage_images"`
 	Textures            []reflectResource   `json:"textures"`
+	Images              []reflectResource   `json:"images"`
 	SeparateImages      []reflectResource   `json:"separate_images"`
 	SeparateSamplers    []reflectResource   `json:"separate_samplers"`
 	AtomicCounters      []reflectResource   `json:"atomic_counters"`
+	Counters            []reflectResource   `json:"counters"`
 	AccelerationStruct  []reflectResource   `json:"acceleration_structures"`
 	PushConstantBuffers []reflectResource   `json:"push_constant_buffers"`
+	PushConstants       []reflectResource   `json:"push_constants"`
+	Tensors             []reflectResource   `json:"tensors"`
 }
 
 // validateLayer1Reflection checks the raw JSON emitted by `spirv-cross - --reflect`
@@ -119,9 +123,13 @@ func checkReflectUnexpectedResources(key string, doc *spirvCrossReflectJSON) err
 		{"subpass_inputs", len(doc.SubpassInputs)},
 		{"storage_images", len(doc.StorageImages)},
 		{"textures", len(doc.Textures)},
+		{"images", len(doc.Images)},
 		{"atomic_counters", len(doc.AtomicCounters)},
+		{"counters", len(doc.Counters)},
 		{"acceleration_structures", len(doc.AccelerationStruct)},
 		{"push_constant_buffers", len(doc.PushConstantBuffers)},
+		{"push_constants", len(doc.PushConstants)},
+		{"tensors", len(doc.Tensors)},
 	}
 	for _, chk := range checks {
 		if chk.count != 0 {

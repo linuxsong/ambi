@@ -281,6 +281,10 @@ func (d *Device) CreateBuffer(desc webgpu.BufferDescriptor) webgpu.Buffer {
 		d.recordFault(fmt.Errorf("d3d11native: CreateBuffer(%q) size must be > 0", desc.Label))
 		return 0
 	}
+	if desc.Size > math.MaxUint32 {
+		d.recordFault(fmt.Errorf("d3d11native: CreateBuffer(%q) size %d exceeds uint32", desc.Label, desc.Size))
+		return 0
+	}
 	if role == roleReadbackTicket {
 		res := &bufferRes{role: roleReadbackTicket, usage: desc.Usage, size: desc.Size, refs: 1}
 		return webgpu.Buffer(d.insertHandleLocked(res))
@@ -531,7 +535,14 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 	}
 	bg := &bindGroupRes{layout: layout, entryCount: desc.EntryCount, refs: 1}
 	layout.addRef()
+	var seenMask uint64
 	for i := range desc.EntryCount {
+		b := desc.Entries[i].Binding
+		if isDuplicateBindGroupEntry(desc.Entries[:i], b, &seenMask) {
+			d.releaseRefLocked(bg)
+			d.recordFault(fmt.Errorf("d3d11native: duplicate binding %d in CreateBindGroup", b))
+			return 0
+		}
 		resolved, err := d.resolveBindGroupEntryLocked(layout.desc, desc.Entries[i])
 		if err != nil {
 			d.releaseRefLocked(bg)
@@ -541,6 +552,23 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 		bg.entries[i] = resolved
 	}
 	return webgpu.BindGroup(d.insertHandleLocked(bg))
+}
+
+func isDuplicateBindGroupEntry(prev []webgpu.BindGroupEntry, binding uint32, seenMask *uint64) bool {
+	if binding < 64 {
+		bit := uint64(1) << binding
+		if *seenMask&bit != 0 {
+			return true
+		}
+		*seenMask |= bit
+		return false
+	}
+	for i := range prev {
+		if prev[i].Binding == binding {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *Device) resolveBindGroupEntryLocked(layout webgpu.BindGroupLayoutDescriptor, entry webgpu.BindGroupEntry) (resolvedBindEntry, error) {
@@ -694,7 +722,6 @@ func (d *Device) buildPipelineLocked(desc webgpu.RenderPipelineDescriptor, expec
 	}
 	blend, err := d.getOrCreateBlendStateLocked(desc.SourceFactor, desc.WriteMask)
 	if err != nil {
-		d.recordFault(err)
 		return 0
 	}
 	var vs, ps, il uintptr
@@ -760,8 +787,15 @@ func (d *Device) getOrCreateBlendStateLocked(src webgpu.BlendFactor, mask webgpu
 		RenderTargetWriteMask: uint8(mask & 0x0F),
 	}
 	var bs uintptr
-	if hr := devCreateBlendState(d.d3dDev, &bd, &bs); int32(hr) < 0 || bs == 0 {
-		return 0, d.hrError("CreateBlendState", hr)
+	var hr uint32
+	if d.hooks != nil && d.hooks.createBlendState != nil {
+		hr = d.hooks.createBlendState(d.d3dDev, &bd, &bs)
+	} else {
+		hr = devCreateBlendState(d.d3dDev, &bd, &bs)
+	}
+	if int32(hr) < 0 || bs == 0 {
+		d.recordHRFault("CreateBlendState", hr)
+		return 0, d.Fault()
 	}
 	d.blendStates[key] = bs
 	return bs, nil

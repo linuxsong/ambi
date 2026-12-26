@@ -97,6 +97,15 @@ func generateGoAssetsFromDXBC(rootDir, dxbcDir string) error {
 	if err := json.Unmarshal(reportRaw, &report); err != nil {
 		return fmt.Errorf("decode dxbc_build_report.json: %w", err)
 	}
+	if report.SchemaVersion != 1 {
+		return fmt.Errorf("dxbc_build_report schema_version=%d, want 1", report.SchemaVersion)
+	}
+	if report.CompileOptFlags != 0x8000 {
+		return fmt.Errorf("dxbc_build_report compile_opt_flags=%#x, want 0x8000", report.CompileOptFlags)
+	}
+	if report.CompilerDLLPath == "" || report.CompilerDLLVersion == "" || !isLowerHex64(report.CompilerDLLSHA256) {
+		return errors.New("dxbc_build_report missing or invalid compiler DLL metadata")
+	}
 	if report.StripFlags != 0xF {
 		return fmt.Errorf("dxbc_build_report strip_flags=%#x, want 0xF", report.StripFlags)
 	}
@@ -228,10 +237,11 @@ func writeEmbedGoFile(rootDir string) error {
 // checkDXBCSync is Layer 3: pure Go cross-platform verification requiring zero
 // external tools, zero VM, and zero d3dcompiler_47.dll.
 func checkDXBCSync(fsys fs.FS) error {
-	wgslSHA, spirvSHA, err := extractRepoDigests(fsys)
+	repo, err := extractSPVFromRepo(fsys)
 	if err != nil {
 		return err
 	}
+	wgslSHA, spirvSHA := repo.wgslSHA256, repo.spirvSHA256
 	digestSrc, err := fs.ReadFile(fsys, dxbcDigestGenRel)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", dxbcDigestGenRel, err)
@@ -261,6 +271,51 @@ func checkDXBCSync(fsys fs.FS) error {
 	return checkAllStrippedDXBCModules(fsys, dManifest)
 }
 
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isDigit := c >= '0' && c <= '9'
+		isHex := c >= 'a' && c <= 'f'
+		if !isDigit && !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func validateManifestBindings(key string, contract moduleContract, got []reflectedBinding) error {
+	if len(got) != len(contract.Resources) {
+		return fmt.Errorf("HLSL %s bindings len=%d, want %d", key, len(got), len(contract.Resources))
+	}
+	expByReg := make(map[string]expectedResource, len(contract.Resources))
+	for _, r := range contract.Resources {
+		expByReg[r.Register] = r
+	}
+	seenReg := make(map[string]bool, len(got))
+	seenName := make(map[string]bool, len(got))
+	for _, b := range got {
+		if b.ReflectName == "" || seenName[b.ReflectName] {
+			return fmt.Errorf("HLSL %s invalid or duplicate reflect_name %q", key, b.ReflectName)
+		}
+		if seenReg[b.Register] {
+			return fmt.Errorf("HLSL %s duplicate binding register %q", key, b.Register)
+		}
+		exp, ok := expByReg[b.Register]
+		if !ok {
+			return fmt.Errorf("HLSL %s unexpected binding register %q", key, b.Register)
+		}
+		if b.Set != exp.Set || b.Binding != exp.Binding || b.Role != exp.Role || b.Kind != exp.Kind || b.BindPoint != exp.BindPoint || b.MinCBBytes != exp.MinCBBytes {
+			return fmt.Errorf("HLSL %s binding %q metadata mismatch: got %+v, want %+v", key, b.Register, b, exp)
+		}
+		seenName[b.ReflectName] = true
+		seenReg[b.Register] = true
+	}
+	return nil
+}
+
 func checkHLSLManifestSync(fsys fs.FS, wgslSHA, spirvSHA string) (*hlslManifest, error) {
 	raw, err := fs.ReadFile(fsys, hlslManifestRel)
 	if err != nil {
@@ -270,26 +325,63 @@ func checkHLSLManifestSync(fsys fs.FS, wgslSHA, spirvSHA string) (*hlslManifest,
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", hlslManifestRel, err)
 	}
+	if m.SchemaVersion != 1 {
+		return nil, fmt.Errorf("hlsl_manifest.json schema_version=%d, want 1", m.SchemaVersion)
+	}
+	if m.SpirvCrossRevision == "" {
+		return nil, errors.New("hlsl_manifest.json missing spirv_cross_revision")
+	}
+	if !isLowerHex64(m.SpirvCrossBinarySHA) {
+		return nil, errors.New("hlsl_manifest.json invalid spirv_cross_binary_sha256")
+	}
 	if m.ExpectedWGSLSHA256 != wgslSHA || m.ExpectedSPIRVSHA256 != spirvSHA {
 		return nil, errors.New("hlsl_manifest.json digests do not match repo WGSL/SPIR-V")
 	}
 	if !slices.Equal(m.ReflectArgs, spirvCrossReflectArgs()) || !slices.Equal(m.HLSLArgs, spirvCrossHLSLArgs()) {
 		return nil, errors.New("hlsl_manifest.json spirv-cross args mismatch")
 	}
+	if len(m.Modules) != len(expectedModuleContracts) {
+		return nil, fmt.Errorf("hlsl_manifest.json module count=%d, want %d", len(m.Modules), len(expectedModuleContracts))
+	}
+	seen := make(map[string]bool, len(m.Modules))
 	for i := range m.Modules {
-		mod := &m.Modules[i]
-		data, err := fs.ReadFile(fsys, hlslOutDirRel+"/"+mod.File)
-		if err != nil {
-			return nil, fmt.Errorf("read HLSL %s: %w", mod.File, err)
-		}
-		if got := sha256Hex(data); got != mod.SHA256 {
-			return nil, fmt.Errorf("HLSL %s SHA-256 mismatch: got %s, manifest %s", mod.File, got, mod.SHA256)
-		}
-		if len(mod.Bindings) == 0 {
-			return nil, fmt.Errorf("HLSL %s missing reflected bindings", mod.File)
+		if err := checkHLSLModuleSpec(fsys, &m.Modules[i], seen); err != nil {
+			return nil, err
 		}
 	}
 	return &m, nil
+}
+
+func checkHLSLModuleSpec(fsys fs.FS, mod *hlslModuleSpec, seen map[string]bool) error {
+	key := mod.Stage + ":" + mod.Entry
+	contract, ok := expectedModuleContracts[key]
+	if !ok {
+		return fmt.Errorf("unexpected module %q in hlsl_manifest", key)
+	}
+	if seen[key] {
+		return fmt.Errorf("duplicate module %q in hlsl_manifest", key)
+	}
+	seen[key] = true
+	if mod.File != contract.hlslFileName() {
+		return fmt.Errorf("HLSL %s file=%q, want %q", key, mod.File, contract.hlslFileName())
+	}
+	if mod.AttrCount != contract.AttrCount {
+		return fmt.Errorf("HLSL %s attr_count=%d, want %d", key, mod.AttrCount, contract.AttrCount)
+	}
+	if !slices.Equal(mod.Registers, contract.expectedRegisters()) {
+		return fmt.Errorf("HLSL %s registers %v != contract %v", key, mod.Registers, contract.expectedRegisters())
+	}
+	if !isLowerHex64(mod.ReflectRaw) {
+		return fmt.Errorf("HLSL %s invalid reflect_sha256 %q", key, mod.ReflectRaw)
+	}
+	data, err := fs.ReadFile(fsys, hlslOutDirRel+"/"+mod.File)
+	if err != nil {
+		return fmt.Errorf("read HLSL %s: %w", mod.File, err)
+	}
+	if got := sha256Hex(data); got != mod.SHA256 {
+		return fmt.Errorf("HLSL %s SHA-256 mismatch: got %s, manifest %s", mod.File, got, mod.SHA256)
+	}
+	return validateManifestBindings(key, contract, mod.Bindings)
 }
 
 func readDXBCManifest(fsys fs.FS, wgslSHA, spirvSHA, dxbcSHA, compVer, compSHA string) (*dxbcBuildReport, error) {
@@ -300,6 +392,15 @@ func readDXBCManifest(fsys fs.FS, wgslSHA, spirvSHA, dxbcSHA, compVer, compSHA s
 	var r dxbcBuildReport
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", dxbcManifestRel, err)
+	}
+	if r.SchemaVersion != 1 {
+		return nil, fmt.Errorf("dxbc_manifest.json schema_version=%d, want 1", r.SchemaVersion)
+	}
+	if r.CompileOptFlags != 0x8000 {
+		return nil, fmt.Errorf("dxbc_manifest.json compile_opt_flags=%#x, want 0x8000", r.CompileOptFlags)
+	}
+	if r.CompilerDLLPath == "" || r.CompilerDLLVersion == "" || !isLowerHex64(r.CompilerDLLSHA256) {
+		return nil, errors.New("dxbc_manifest.json missing or invalid compiler DLL metadata")
 	}
 	if r.ExpectedWGSLSHA256 != wgslSHA || r.ExpectedSPIRVSHA256 != spirvSHA || r.ExpectedDXBCSHA256 != dxbcSHA {
 		return nil, errors.New("dxbc_manifest.json digests do not match repo/d3d11native constants")
@@ -328,12 +429,21 @@ func checkAllStrippedDXBCModules(fsys fs.FS, report *dxbcBuildReport) error {
 		if _, dup := blobs[key]; dup {
 			return fmt.Errorf("duplicate module %q in dxbc_manifest", key)
 		}
+		if mod.File != contract.dxbcFileName() {
+			return fmt.Errorf("%s file=%q, want %q", key, mod.File, contract.dxbcFileName())
+		}
+		if mod.AttrCount != contract.AttrCount {
+			return fmt.Errorf("%s attr_count=%d, want %d", key, mod.AttrCount, contract.AttrCount)
+		}
 		if !mod.Deterministic || !mod.DisasmChecked {
 			return fmt.Errorf("%s missing deterministic/disasm verification flag", key)
 		}
 		data, err := fs.ReadFile(fsys, dxbcOutDirRel+"/"+mod.File)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", mod.File, err)
+		}
+		if mod.Bytes != len(data) {
+			return fmt.Errorf("%s bytes=%d, actual %d", key, mod.Bytes, len(data))
 		}
 		if got := sha256Hex(data); got != mod.SHA256 {
 			return fmt.Errorf("%s DXBC SHA-256 mismatch: got %s, manifest %s", key, got, mod.SHA256)

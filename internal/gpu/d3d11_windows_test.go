@@ -230,7 +230,8 @@ func TestD3D11QuadOffscreenAndParityAgainstWGPU(t *testing.T) {
 	maskExtent := webgpu.Extent3D{Width: 2, Height: 2, DepthOrArrayLayers: 1}
 
 	const w, h = 40, 32
-	scissor := [4]uint32{2, 2, 34, 26}
+	// Narrow scissor clips the right edge of q1/q2 and the bottom edge of q2.
+	scissor := [4]uint32{2, 2, 18, 16}
 	gotD3D := renderSingleQuadScene(t, d3d, w, h, webgpu.TextureFormatBGRA8Unorm, instances, scissor, subMask, maskLayout, maskOrigin, maskExtent, 96)
 	gotWGPU := renderSingleQuadScene(t, wgpuDev, w, h, webgpu.TextureFormatBGRA8Unorm, instances, scissor, subMask, maskLayout, maskOrigin, maskExtent, 96)
 
@@ -249,8 +250,25 @@ func TestD3D11QuadOffscreenAndParityAgainstWGPU(t *testing.T) {
 	if maxDiff > 1 {
 		t.Fatalf("quad pixel diff %d LSB exceeds <= 1 LSB threshold", maxDiff)
 	}
-	// Verify scissor left pixel (0,0) at clear color (unpainted by quads).
-	if gotD3D[0] == gotD3D[(10*w+10)*4] && gotD3D[2] == gotD3D[(10*w+10)*4+2] {
-		t.Fatal("quad draw did not differ from cleared corner pixel")
+	pixelAt := func(px, py uint32) [4]byte {
+		off := (py*w + px) * 4
+		return [4]byte{gotD3D[off], gotD3D[off+1], gotD3D[off+2], gotD3D[off+3]}
+	}
+	clearPx := pixelAt(0, 0)
+	insideQ1 := pixelAt(10, 10)
+	insideOverlap := pixelAt(16, 12)
+	clippedRight := pixelAt(24, 12)
+	clippedBottom := pixelAt(14, 22)
+	if insideQ1 == clearPx {
+		t.Fatalf("inside scissor q1 pixel (10,10)=%v equals clear pixel %v", insideQ1, clearPx)
+	}
+	if insideOverlap == clearPx || insideOverlap == insideQ1 {
+		t.Fatalf("inside scissor overlap pixel (16,12)=%v did not blend q2 over q1=%v (clear=%v)", insideOverlap, insideQ1, clearPx)
+	}
+	if clippedRight != clearPx {
+		t.Fatalf("right-clipped pixel (24,12)=%v escaped scissor [2,2,18,16], want clear=%v", clippedRight, clearPx)
+	}
+	if clippedBottom != clearPx {
+		t.Fatalf("bottom-clipped pixel (14,22)=%v escaped scissor [2,2,18,16], want clear=%v", clippedBottom, clearPx)
 	}
 }

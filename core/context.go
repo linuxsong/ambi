@@ -298,6 +298,7 @@ type App struct {
 	theme                 *Theme
 	layoutDir             LayoutDirection
 	windows               []*Window
+	windowRunDepth        int
 	closeBarrier          appCloseBarrier
 	postMu                sync.Mutex
 	lifeState             appLifeState

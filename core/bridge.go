@@ -688,9 +688,17 @@ func (a *App) closeApp() {
 	if a == nil {
 		return
 	}
-	if eff := a.effectivePhase(); eff == phaseDisposing || eff == phaseMutatingInPlace {
+	if eff := a.effectivePhase(); eff != phaseIdle && eff != phaseDraining {
 		a.checkUIThread("App.Close")
 		panic(lifecyclePhaseError{op: "App.Close", phase: eff.String()})
+	}
+	if a.isVerifyReadOnly() {
+		a.checkUIThread("App.Close")
+		panic(lifecyclePhaseError{op: "App.Close", phase: phaseVerifyReadOnly.String()})
+	}
+	if a.hasAnyWindowProducingFrame() {
+		a.checkUIThread("App.Close")
+		panic(lifecyclePhaseError{op: "App.Close", phase: "producingFrame"})
 	}
 	a.postMu.Lock()
 	if a.lifeState != appAlive {

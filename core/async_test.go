@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"reflect"
 	"slices"
@@ -276,6 +277,73 @@ func TestWindowRunNegativeNestingAndWake(t *testing.T) {
 	if hc2.win.Run(func(*Cx) {}) {
 		t.Fatal("closed Window.Run must return false")
 	}
+
+	// P1-3: Closing a window inside its own Window.Run keeps App.windowRunDepth > 0
+	// so sibling Frame/Settle remain blocked with phase "Window.Run", and closing/reopening
+	// windows across nested Run calls cannot bypass the 32-level nesting cap.
+	hcSib := newAsyncTestHeadless(t, Div(), app)
+	hcSelfClose := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div()})
+	if !hcSelfClose.win.Run(func(*Cx) {
+		hcSelfClose.Close()
+		assertLifecycleOpPhase(t, "Window.Run", "Window.Run", func() { hcSib.Frame() })
+		assertLifecycleOpPhase(t, "Window.Settle", "Window.Run", func() { hcSib.Settle() })
+	}) {
+		t.Fatal("self-closing Window.Run returned false")
+	}
+	if app.windowRunDepth != 0 {
+		t.Fatalf("app.windowRunDepth = %d after self-closing Window.Run, want 0", app.windowRunDepth)
+	}
+	hcSib.Frame()
+	hcSib.Settle()
+
+	// Pre-create 33 windows so each level enters Run, closes itself (removing itself from
+	// app.windows), and recurses into the next window; even though app.windows shrinks to
+	// 1 window with runDepth==0, App.windowRunDepth still rejects the 33rd level.
+	preOpened := make([]*headlessCore, maxWindowRunDepth+1)
+	for i := range preOpened {
+		preOpened[i] = newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div()})
+	}
+	defer func() {
+		for _, w := range preOpened {
+			w.Close()
+		}
+	}()
+	var closeNextDepth int
+	var nestCloseNext func(depth int) bool
+	nestCloseNext = func(depth int) bool {
+		cur := preOpened[depth-1]
+		return cur.win.Run(func(*Cx) {
+			closeNextDepth = depth
+			cur.Close()
+			if depth < maxWindowRunDepth+1 {
+				ok := nestCloseNext(depth + 1)
+				if depth == maxWindowRunDepth && ok {
+					t.Fatal("33rd nested Window.Run across closed windows must return false")
+				}
+				if depth < maxWindowRunDepth && !ok {
+					t.Fatalf("nested close/next Window.Run depth %d returned false", depth+1)
+				}
+			}
+		})
+	}
+	if !nestCloseNext(1) || closeNextDepth != maxWindowRunDepth {
+		t.Fatalf("closeNextDepth = %d, want %d", closeNextDepth, maxWindowRunDepth)
+	}
+	if app.windowRunDepth != 0 {
+		t.Fatalf("app.windowRunDepth = %d after nested close/next Run, want 0", app.windowRunDepth)
+	}
+	lastOpened := preOpened[maxWindowRunDepth]
+	foundReopenDepthErr := false
+	for _, err := range lastOpened.Errors() {
+		if errors.Is(err, errWindowRunDepthExceeded) {
+			foundReopenDepthErr = true
+		}
+	}
+	if !foundReopenDepthErr {
+		t.Fatalf("expected errWindowRunDepthExceeded on 33rd window, got %v", lastOpened.Errors())
+	}
+
+	hcSib.Close()
 	hc1.Close()
 	app.closeApp()
 	if hc1.win.Run(func(*Cx) {}) {
@@ -529,10 +597,30 @@ func TestHandleLifecycleMigrationAndZeroAlloc(t *testing.T) {
 }
 
 func TestCxTaskLifecycleOrderingPanicsAndRace(t *testing.T) {
-	// Zero TaskContext is safe.
+	// Zero TaskContext is safe and behaves like context.Background().
 	var zeroTC TaskContext
 	if zeroTC.Update(func(*Cx) {}) || zeroTC.UpdateLatest(func(*Cx) {}) {
 		t.Fatal("zero TaskContext must return false")
+	}
+	if dl, ok := zeroTC.Deadline(); !dl.IsZero() || ok {
+		t.Fatalf("zero TaskContext.Deadline() = (%v, %v), want (zero, false)", dl, ok)
+	}
+	if zeroTC.Done() != nil || zeroTC.Err() != nil || zeroTC.Value("k") != nil {
+		t.Fatal("zero TaskContext context.Context methods must return nil")
+	}
+	// Non-zero TaskContext delegates all four context.Context methods.
+	type taskCtxKey struct{}
+	baseCtx, cancelBase := context.WithDeadline(context.WithValue(context.Background(), taskCtxKey{}, "tv"), time.Now().Add(time.Minute))
+	tcDeleg := TaskContext{Context: baseCtx}
+	if dl, ok := tcDeleg.Deadline(); !ok || dl.IsZero() {
+		t.Fatalf("delegated TaskContext.Deadline() = (%v, %v)", dl, ok)
+	}
+	if tcDeleg.Value(taskCtxKey{}) != "tv" || tcDeleg.Done() == nil || tcDeleg.Err() != nil {
+		t.Fatal("delegated TaskContext Value/Done/Err mismatch")
+	}
+	cancelBase()
+	if !errors.Is(tcDeleg.Err(), context.Canceled) {
+		t.Fatalf("delegated TaskContext.Err() = %v, want context.Canceled", tcDeleg.Err())
 	}
 
 	// Offline Cx ignored without falling back to window; missing window records errNoWindowForTask.
@@ -645,9 +733,9 @@ func TestCxTaskLifecycleOrderingPanicsAndRace(t *testing.T) {
 		events := make([]string, 0, 16)
 		var acceptedUpdates atomic.Int32
 		var acceptedLatest atomic.Int32
+		var wg sync.WaitGroup
 		hc.win.Run(func(cx *Cx) {
 			cx.Task("order", func(ctx TaskContext) func(*Cx) {
-				var wg sync.WaitGroup
 				for range 4 {
 					wg.Go(func() {
 						for j := range 5 {
@@ -673,7 +761,6 @@ func TestCxTaskLifecycleOrderingPanicsAndRace(t *testing.T) {
 				}
 				// Intentionally return while helper goroutines are still racing Update/UpdateLatest.
 				time.Sleep(time.Microsecond)
-				go func() { wg.Wait() }()
 				return func(*Cx) {
 					mu.Lock()
 					events = append(events, "done")
@@ -685,6 +772,7 @@ func TestCxTaskLifecycleOrderingPanicsAndRace(t *testing.T) {
 			hc.app.drainExternalPosts()
 			return hc.win.async.pending.Load() == 0
 		}, "order task completion")
+		wg.Wait()
 		mu.Lock()
 		if len(events) == 0 || events[len(events)-1] != "done" {
 			t.Fatalf("iter %d: completion reordered before accepted updates: events=%v", iter, events)
@@ -1091,8 +1179,18 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 	t.Run("multi_window_sync_close_and_reentry", func(t *testing.T) {
 		app := NewApp()
 		var order []string
+		var hc1, hc2 *headlessCore
 		hook1 := &asyncTestAgentHook{
-			onRemoved: func(w any) { order = append(order, "removed") },
+			onRemoved: func(w any) {
+				switch w {
+				case hc1.win:
+					order = append(order, "w1-removed")
+				case hc2.win:
+					order = append(order, "w2-removed")
+				default:
+					order = append(order, "unknown-removed")
+				}
+			},
 			onClosing: func() { order = append(order, "app-closing-1") },
 		}
 		hook2 := &asyncTestAgentHook{
@@ -1101,7 +1199,6 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 		_, _ = corebridge.AppBridge(app).AttachAgentHook(hook1)
 		_, _ = corebridge.AppBridge(app).AttachAgentHook(hook2)
 
-		var hc1, hc2 *headlessCore
 		hc1 = newHeadlessCore(corebridge.HeadlessConfig{
 			App: app,
 			Root: Mount(func(*InitContext) *orderUnmountComp {
@@ -1129,17 +1226,30 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 			}),
 		})
 
+		// P2-5: closeApp rejects forbidden frame phases without mutating app.lifeState.
+		for _, ph := range []framePhase{phaseBuild, phaseComputed, phaseStyle, phasePaint, phaseMeasure, phaseVerifyReadOnly} {
+			app.withPhase(ph, func() {
+				assertLifecycleOpPhase(t, "App.Close", ph.String(), func() { app.closeApp() })
+			})
+		}
+		hc1.win.pipeline.producingFrame = true
+		assertLifecycleOpPhase(t, "App.Close", "producingFrame", func() { app.closeApp() })
+		hc1.win.pipeline.producingFrame = false
+		if !app.isAlive() {
+			t.Fatal("rejected closeApp in forbidden phase must not close app")
+		}
+
 		// Queue an item with onDrop on w2 and an app-level microtask.
-		droppedW2 := false
-		app.postExternalForWindow(hc2.win, func() {}, func() { droppedW2 = true })
+		droppedW2Count := 0
+		app.postExternalForWindow(hc2.win, func() {}, func() { droppedW2Count++ })
 		app.postQueue = append(app.postQueue, func() { t.Error("pending postQueue must be cleared on closeApp") })
 
 		// Close hc1: its OnUnmount calls app.closeApp(), which must close hc2 synchronously
 		// while deferring finishCloseApp until hc1 finishes finalizeClose.
 		hc1.Close()
 
-		if !droppedW2 {
-			t.Fatal("w2 queued item onDrop must run during closeApp")
+		if droppedW2Count != 1 {
+			t.Fatalf("w2 queued item onDrop count = %d, want 1", droppedW2Count)
 		}
 		if app.isAlive() {
 			t.Fatal("app must be closed after closeApp finishes")
@@ -1147,17 +1257,10 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 		if len(app.postQueue) != 0 || len(app.pendingEffects) != 0 || len(app.pendingSel) != 0 {
 			t.Fatal("app microtask queues must be empty after closeApp")
 		}
-		// Verify ordering: w2-unmount + w2 removed happen during closeApp, then w1 removed, then app-closing hooks.
-		idxClosing := slices.Index(order, "app-closing-1")
-		idxLastRemoved := -1
-		for i, ev := range slices.Backward(order) {
-			if ev == "removed" {
-				idxLastRemoved = i
-				break
-			}
-		}
-		if idxClosing < 0 || idxLastRemoved > idxClosing {
-			t.Fatalf("OnAppClosing ran before all OnWindowRemoved completed: %v", order)
+		// Verify exact per-window ordering: w1-unmount -> w2-unmount -> w2-removed -> w1-removed -> app-closing hooks.
+		wantOrder := []string{"w1-unmount", "w2-unmount", "w2-removed", "w1-removed", "app-closing-1", "app-closing-2"}
+		if !slices.Equal(order, wantOrder) {
+			t.Fatalf("closeApp order = %v, want %v", order, wantOrder)
 		}
 		// Second hc2.Close() is idempotent.
 		hc2.Close()
@@ -1334,18 +1437,18 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 		appB := NewApp()
 		defer appB.closeApp()
 		peerWinB := &Window{app: appB}
-		dropBRan := false
+		dropBCount := 0
 		appB.postMu.Lock()
 		appB.extPosts.queue = append(appB.extPosts.queue,
 			extPostItem{fn: func() {
 				peerWinB.async.closedAtomic.Store(true)
 				panic("first-active-boom")
 			}},
-			extPostItem{win: peerWinB, onDrop: func() { dropBRan = true; panic("secondary-drop-boom") }},
+			extPostItem{win: peerWinB, onDrop: func() { dropBCount++; panic("secondary-drop-boom") }},
 		)
 		appB.postMu.Unlock()
-		if got := callRecover(appB.drainExternalPosts); !dropBRan || got != "first-active-boom" {
-			t.Fatalf("Case B: dropRan=%v panic=%v, want true/first-active-boom", dropBRan, got)
+		if got := callRecover(appB.drainExternalPosts); dropBCount != 1 || got != "first-active-boom" {
+			t.Fatalf("Case B: dropCount=%d panic=%v, want 1/first-active-boom", dropBCount, got)
 		}
 
 		// Case C: first item marks peer window closed then panics ordinary;
@@ -1353,17 +1456,18 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 		appC := NewApp()
 		defer appC.closeApp()
 		peerWinC := &Window{app: appC}
+		dropCCount := 0
 		appC.postMu.Lock()
 		appC.extPosts.queue = append(appC.extPosts.queue,
 			extPostItem{fn: func() {
 				peerWinC.async.closedAtomic.Store(true)
 				panic("ordinary-active")
 			}},
-			extPostItem{win: peerWinC, onDrop: func() { panic(lifecyclePhaseError{op: "drop", phase: "Disposing"}) }},
+			extPostItem{win: peerWinC, onDrop: func() { dropCCount++; panic(lifecyclePhaseError{op: "drop", phase: "Disposing"}) }},
 		)
 		appC.postMu.Unlock()
-		if got := callRecover(appC.drainExternalPosts); !isUncatchablePanic(got) {
-			t.Fatalf("Case C: expected uncatchable panic, got %T (%v)", got, got)
+		if got := callRecover(appC.drainExternalPosts); dropCCount != 1 || !isUncatchablePanic(got) {
+			t.Fatalf("Case C: dropCount=%d expected uncatchable panic, got %T (%v)", dropCCount, got, got)
 		}
 	})
 

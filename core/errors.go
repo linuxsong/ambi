@@ -104,15 +104,7 @@ func (a *App) hasAnyWindowDrainingTimers() bool {
 }
 
 func (a *App) hasAnyWindowInRun() bool {
-	if a == nil {
-		return false
-	}
-	for _, w := range a.windows {
-		if w != nil && w.async.runDepth > 0 {
-			return true
-		}
-	}
-	return false
+	return a != nil && a.windowRunDepth > 0
 }
 
 func (a *App) hasAnyWindowEngineBusy() bool {

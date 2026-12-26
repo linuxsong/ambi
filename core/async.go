@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const maxWindowRunDepth = 32
@@ -173,26 +174,6 @@ func (s *windowAsyncState) cancelByOwner(ownerNodeID NodeID) {
 	}
 }
 
-func (a *App) totalWindowRunDepth(extra *Window) int {
-	total := 0
-	seenExtra := false
-	if a != nil {
-		for _, w := range a.windows {
-			if w == nil {
-				continue
-			}
-			if w == extra {
-				seenExtra = true
-			}
-			total += w.async.runDepth
-		}
-	}
-	if !seenExtra && extra != nil {
-		total += extra.async.runDepth
-	}
-	return total
-}
-
 func (w *Window) isAsyncUnavailable() bool {
 	return w == nil || w.closed || w.async.closedAtomic.Load() || w.app == nil || !w.app.isAlive()
 }
@@ -272,7 +253,12 @@ func (w *Window) Run(fn func(cx *Cx)) bool {
 	if fn == nil || w.isAsyncUnavailable() || w.pipeline == nil || w.pipeline.tree == nil {
 		return false
 	}
-	if w.app.totalWindowRunDepth(w) >= maxWindowRunDepth {
+	app := w.app
+	depth := w.async.runDepth
+	if app != nil {
+		depth = app.windowRunDepth
+	}
+	if depth >= maxWindowRunDepth {
 		w.reportWindowError(errWindowRunDepthExceeded)
 		return false
 	}
@@ -281,8 +267,14 @@ func (w *Window) Run(fn func(cx *Cx)) bool {
 		return false
 	}
 	w.async.runDepth++
+	if app != nil {
+		app.windowRunDepth++
+	}
 	completed := false
 	defer func() {
+		if app != nil {
+			app.windowRunDepth--
+		}
 		w.async.runDepth--
 		if w.async.runDepth == 0 {
 			if completed {
@@ -382,12 +374,45 @@ func (h *Handle) post(fn func(cx *Cx)) bool {
 
 // TaskContext embeds context.Context for cancellation and provides
 // generation-guarded UI updates back to the task's owning scope.
-// Zero values are safe: Update and UpdateLatest return false.
+// Zero values are safe: Update and UpdateLatest return false, and
+// context.Context methods behave like context.Background().
 type TaskContext struct {
 	context.Context
 	app   *App
 	win   *Window
 	entry *taskEntry
+}
+
+// Deadline delegates to the underlying context, or returns (zero, false) on zero TaskContext.
+func (t TaskContext) Deadline() (time.Time, bool) {
+	if t.Context == nil {
+		return time.Time{}, false
+	}
+	return t.Context.Deadline()
+}
+
+// Done delegates to the underlying context, or returns nil on zero TaskContext.
+func (t TaskContext) Done() <-chan struct{} {
+	if t.Context == nil {
+		return nil
+	}
+	return t.Context.Done()
+}
+
+// Err delegates to the underlying context, or returns nil on zero TaskContext.
+func (t TaskContext) Err() error {
+	if t.Context == nil {
+		return nil
+	}
+	return t.Context.Err()
+}
+
+// Value delegates to the underlying context, or returns nil on zero TaskContext.
+func (t TaskContext) Value(key any) any {
+	if t.Context == nil {
+		return nil
+	}
+	return t.Context.Value(key)
 }
 
 func (t TaskContext) canAcceptUpdate(op string, fn func(*Cx)) bool {
@@ -669,3 +694,5 @@ func (cx *Cx) TaskRunning(key string) bool {
 	}
 	return cx.win.async.tasks[taskKey{ownerNodeID: ownerNodeID, key: key}] != nil
 }
+
+var _ context.Context = TaskContext{}

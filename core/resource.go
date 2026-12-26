@@ -16,10 +16,14 @@ const errUnsafePointerDisposeMsg = "core: WithDispose does not support unsafe.Po
 var errNoWindowForResource = errors.New("core: NewResource requires a window")
 
 type resourceOwnershipError struct {
-	op string
+	op            string
+	unsafePointer bool
 }
 
 func (e resourceOwnershipError) Error() string {
+	if e.unsafePointer {
+		return errUnsafePointerDisposeMsg
+	}
 	if e.op == "Resource.MutateInPlace" {
 		return "core: Resource.MutateInPlace replaced top-level pointer/interface identity under WithDispose; edit fields in place or use Mutate to transfer new ownership"
 	}
@@ -170,7 +174,7 @@ type ResourceOption[T any] func(*resourceConfig[T])
 //     leaks. Therefore fn MUST be goroutine-safe and MUST ONLY release v itself.
 func WithDispose[T any](fn func(T)) ResourceOption[T] {
 	if reflect.TypeFor[T]().Kind() == reflect.UnsafePointer {
-		panic(errUnsafePointerDisposeMsg)
+		panic(resourceOwnershipError{op: "WithDispose", unsafePointer: true})
 	}
 	return func(cfg *resourceConfig[T]) {
 		cfg.disposer = fn
@@ -203,7 +207,7 @@ func isUnsafePointerValue(v any) bool {
 
 func rejectUnsafePointer(v any) {
 	if isUnsafePointerValue(v) {
-		panic(errUnsafePointerDisposeMsg)
+		panic(resourceOwnershipError{unsafePointer: true})
 	}
 }
 
@@ -1041,9 +1045,6 @@ func (r *Resource[T]) Mutate(v T) {
 	}
 	r.checkMethodWriteAllowed("Resource.Mutate")
 	if r.disposed || r.discarded {
-		if r.disposer != nil && r.trackLivePtr {
-			rejectUnsafePointer(v)
-		}
 		r.disposeValueUI(v)
 		return
 	}
@@ -1079,14 +1080,15 @@ func (r *Resource[T]) Mutate(v T) {
 // and edits the stored value in place without invoking WithDispose.
 //
 // Under WithDispose, fn MUST edit the existing value in place and MUST NOT
-// replace the top-level pointer/interface identity or overwrite fields holding
-// owned OS handles (use Mutate to transfer a new owned value). Replacing the
-// top-level identity (or storing unsafe.Pointer) restores the original Data and
-// panics Fail-Fast with an ownership error. Even if fn panics, the guard clears
-// and subscribers are notified safely in Ready state (never leaving Reloading
-// with no active run). Panics if fn is nil, during forbidden phases, or if
-// called reentrantly inside MutateInPlace. No-op when r is nil, disposed,
-// discarded, or !HasData.
+// replace the top-level non-zero pointer identity (including pointers wrapped
+// in interfaces) or overwrite fields holding owned OS handles (use Mutate to
+// transfer a new owned value). D4469 enforces top-level non-zero pointer
+// identity (including interface-wrapped pointers) and rejects unsafe.Pointer:
+// violations restore the original Data and panic Fail-Fast with an uncatchable
+// ownership error. Even if fn panics, the guard clears and subscribers are
+// notified safely in Ready state (never leaving Reloading with no active run).
+// Panics if fn is nil, during forbidden phases, or if called reentrantly inside
+// MutateInPlace. No-op when r is nil, disposed, discarded, or !HasData.
 func (r *Resource[T]) MutateInPlace(fn func(*T)) {
 	if fn == nil {
 		panic("core: Resource.MutateInPlace requires a non-nil function")
@@ -1122,15 +1124,14 @@ func (r *Resource[T]) MutateInPlace(fn func(*T)) {
 	}
 	var ownershipViolation any
 	r.mutatingInPlace = true
-	func() {
+	fnPanic := callRecover(func() {
 		defer func() {
 			if trackOwned {
 				if isUnsafe, changed := topLevelOwnedIdentityChanged(origData, r.snap.Data); changed {
 					r.snap.Data = origData
-					if isUnsafe {
-						ownershipViolation = errUnsafePointerDisposeMsg
-					} else {
-						ownershipViolation = resourceOwnershipError{op: "Resource.MutateInPlace"}
+					ownershipViolation = resourceOwnershipError{
+						op:            "Resource.MutateInPlace",
+						unsafePointer: isUnsafe,
 					}
 				}
 			}
@@ -1140,9 +1141,9 @@ func (r *Resource[T]) MutateInPlace(fn func(*T)) {
 		r.app.withPhase(phaseMutatingInPlace, func() {
 			fn(&r.snap.Data)
 		})
-	}()
-	if ownershipViolation != nil {
-		panic(ownershipViolation)
+	})
+	if finalPanic := mergePanic(fnPanic, ownershipViolation); finalPanic != nil {
+		panic(finalPanic)
 	}
 	completed = true
 }

@@ -136,7 +136,7 @@ func TestSettleAsyncTimerReuseTimeoutAndBoundaryRecheck(t *testing.T) {
 	//    signaling extWakeCh, forcing select to take case <-timer.C: and hit the
 	//    if hc.settleAsyncDone(hitLimit, aborted) { return } re-check branch.
 	hcEdge := newAsyncTestHeadless(t, Div(), nil)
-	hcEdge.settleAsyncTimeout = 15 * time.Millisecond
+	hcEdge.settleAsyncTimeout = 50 * time.Millisecond
 	hcEdge.win.async.pending.Add(1)
 	doneTimer := time.AfterFunc(5*time.Millisecond, func() {
 		hcEdge.win.async.pending.Add(-1)

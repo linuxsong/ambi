@@ -4491,7 +4491,10 @@ func TestOverlayR4FastPathPanicLifecycle(t *testing.T) {
 		deadNode.flags |= flagDead
 		hiddenChild := p.tree.arena.alloc()
 		hiddenChild.parentPtr = ovNode
-		hiddenChild.flags |= flagHidden
+		hiddenChild.flags |= flagStyleHidden | flagHidden
+		collapsedChild := p.tree.arena.alloc()
+		collapsedChild.parentPtr = ovNode
+		collapsedChild.flags |= flagCollapsed | flagHidden
 
 		sentinel := errors.New("r4-consume")
 		cases := []struct {
@@ -4505,6 +4508,7 @@ func TestOverlayR4FastPathPanicLifecycle(t *testing.T) {
 			{"wrong_owner_main_node", mainNode.id, false, false},
 			{"hidden_target_layout_skipped", hiddenChild.id, true, false},
 			{"hidden_target_style_allowed", hiddenChild.id, false, true},
+			{"collapsed_target_layout_allowed", collapsedChild.id, true, true},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

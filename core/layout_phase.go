@@ -23,7 +23,7 @@ func (p *framePipeline) runLayoutPhaseTx(root *RenderNode, width, height, scale 
 			if compErr != nil {
 				p.tree.nodeErrors = append(p.tree.nodeErrors, compErr)
 			}
-			p.placeNode(root, 0, 0, scale)
+			p.placeNode(root, 0, 0, scale, false)
 			p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
 			p.counters.Layouts++
 			clearLayoutDirty(root)
@@ -225,8 +225,9 @@ func (p *framePipeline) syncLayoutTreeWithMatchMin(n *RenderNode, matchMinWidth 
 		return invalidLayoutID
 	}
 	rs, _ := n.effectiveResolvedStyle()
-	ls := toLayoutStyle(rs, n.effectiveLayoutDir(), n.flags&flagHidden != 0)
-	if matchMinWidth >= 0 && n.flags&flagHidden == 0 {
+	styleHidden := n.flags&flagStyleHidden != 0
+	ls := toLayoutStyle(rs, n.effectiveLayoutDir(), styleHidden)
+	if matchMinWidth >= 0 && !styleHidden {
 		ls.MinSize.Width = layout.Length(matchMinWidth)
 	}
 	if n.layoutID == invalidLayoutID {
@@ -277,15 +278,53 @@ func (p *framePipeline) ensureTextLeaf(n *RenderNode) layout.SizingLeaf {
 	return leaf
 }
 
-func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32) {
-	if n.skipMainLayer() {
+func (p *framePipeline) syncNodeCollapsed(n *RenderNode, nextCollapsed bool) {
+	prevFlags := n.flags
+	updateFlag(&n.flags, flagCollapsed, nextCollapsed)
+	updateFlag(&n.flags, flagHidden, n.flags&flagStyleHidden != 0 || nextCollapsed)
+	if n.flags&flagHidden == prevFlags&flagHidden {
+		return
+	}
+	p.tree.actionsDirty = true
+	p.tree.ids.dirty = true
+	if n.isOverlayHost() {
+		if ov := n.overlayCold(); ov != nil {
+			ov.ovDirty |= ovDirtySpec | ovDirtyStyle
+		}
+		p.tree.markOverlaySubDirty(n)
+		p.render.visualStale = true
+		return
+	}
+	p.tree.markDirty(n, dirtySummary|dirtyPaint|dirtySemantics)
+}
+
+func (p *framePipeline) setSubtreeCollapsed(n *RenderNode, collapsed bool) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	p.syncNodeCollapsed(n, collapsed)
+	if n.isOverlayHost() {
+		return
+	}
+	for _, ch := range n.children {
+		p.setSubtreeCollapsed(ch, collapsed)
+	}
+}
+
+func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32, ancestorCollapsed bool) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	if n.isOverlayHost() {
+		p.syncNodeCollapsed(n, ancestorCollapsed)
 		return
 	}
 	prevBounds := n.bounds
 	prevContent := n.contentSize
 	if n.isTransparentHost() {
+		p.syncNodeCollapsed(n, ancestorCollapsed)
 		for _, ch := range n.children {
-			p.placeNode(ch, parentX, parentY, scale)
+			p.placeNode(ch, parentX, parentY, scale, ancestorCollapsed)
 		}
 		if len(n.children) == 1 && n.children[0] != nil && !n.children[0].isOverlayHost() {
 			n.bounds = n.children[0].bounds
@@ -297,21 +336,30 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 		}
 		return
 	}
+	p.syncNodeCollapsed(n, ancestorCollapsed)
 	if n.layoutID == invalidLayoutID {
 		n.bounds = Rect{}
 		n.contentSize = Size{}
+		if n.bounds != prevBounds || n.contentSize != prevContent {
+			p.tree.markDirty(n, dirtySummary)
+		}
 		return
 	}
-	l := p.tree.layout.Layout(n.layoutID)
-	n.bounds = Rect{
-		X:      parentX + l.Location.X,
-		Y:      parentY + l.Location.Y,
-		Width:  l.Size.Width,
-		Height: l.Size.Height,
-	}
-	n.contentSize = Size{
-		Width:  l.ContentSize.Width,
-		Height: l.ContentSize.Height,
+	if n.flags&flagHidden != 0 {
+		n.bounds = Rect{}
+		n.contentSize = Size{}
+	} else {
+		l := p.tree.layout.Layout(n.layoutID)
+		n.bounds = Rect{
+			X:      parentX + l.Location.X,
+			Y:      parentY + l.Location.Y,
+			Width:  l.Size.Width,
+			Height: l.Size.Height,
+		}
+		n.contentSize = Size{
+			Width:  l.ContentSize.Width,
+			Height: l.ContentSize.Height,
+		}
 	}
 	if n.bounds != prevBounds || n.contentSize != prevContent {
 		p.tree.markDirty(n, dirtySummary)
@@ -323,7 +371,7 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 		return
 	}
 	for _, ch := range n.children {
-		p.placeNode(ch, n.bounds.X, n.bounds.Y, scale)
+		p.placeNode(ch, n.bounds.X, n.bounds.Y, scale, ancestorCollapsed)
 	}
 }
 

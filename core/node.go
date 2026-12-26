@@ -94,7 +94,7 @@ const (
 	flagOwnPrivate                            // node explicitly sets Private()
 	flagDead                                  // unmounted; awaiting end-of-frame arena recycle
 	flagPrivate                               // effective private (own or inherited)
-	flagHidden                                // effective hidden (own or inherited)
+	flagHidden                                // effective hidden (flagStyleHidden | flagCollapsed)
 	flagOwnHidden                             // node explicitly sets Hidden(true)
 	flagDisabled                              // effective disabled (own or inherited)
 	flagOwnDisabled                           // node explicitly sets disabled
@@ -106,6 +106,8 @@ const (
 	flagRedacted                              // effective PII redaction inside an error fallback
 	flagInErrorFallback                       // node is inside a failed ErrorBoundary fallback
 	flagFocusable                             // node explicitly opts into keyboard focus
+	flagStyleHidden                           // effective style-driven hidden (own or inherited, Phase 2 SSOT)
+	flagCollapsed                             // effective overflow-collapsed hidden (Phase 3a SSOT)
 )
 
 const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips

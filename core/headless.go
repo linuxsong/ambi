@@ -957,11 +957,18 @@ func (hc *headlessCore) SendKey(ev corebridge.KeyInput) {
 	})
 }
 
-func (hc *headlessCore) FocusOrder() []uint64 {
-	if hc.isClosed() || hc.win.pipeline == nil || hc.win.pipeline.tree == nil {
+func (hc *headlessCore) liveTree() *treeStore {
+	if hc.isClosed() || hc.win.pipeline == nil {
 		return nil
 	}
-	t := hc.win.pipeline.tree
+	return hc.win.pipeline.tree
+}
+
+func (hc *headlessCore) FocusOrder() []uint64 {
+	t := hc.liveTree()
+	if t == nil {
+		return nil
+	}
 	var buf [32]NodeID
 	stops := collectAllTabStops(t, t.rootNode(), buf[:0])
 	if len(stops) == 0 {
@@ -1220,17 +1227,19 @@ func (hc *headlessCore) VerifyIncremental() error {
 }
 
 func (hc *headlessCore) SemanticTree() any {
-	if hc.isClosed() || hc.win.pipeline == nil || hc.win.pipeline.tree == nil {
+	t := hc.liveTree()
+	if t == nil {
 		return nil
 	}
-	return hc.win.pipeline.tree.sem.tree
+	return t.sem.tree
 }
 
 func (hc *headlessCore) AccessibilityTree() *corebridge.AccessibilityNode {
-	if hc.isClosed() || hc.win.pipeline == nil || hc.win.pipeline.tree == nil {
+	t := hc.liveTree()
+	if t == nil {
 		return nil
 	}
-	return projectAXToBridge(hc.win.pipeline.tree.ensureAXExported())
+	return projectAXToBridge(t.ensureAXExported())
 }
 
 func (hc *headlessCore) Announcements() []corebridge.Announcement {

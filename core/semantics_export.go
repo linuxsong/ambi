@@ -1076,8 +1076,6 @@ type semBuilder struct {
 	wantAX bool
 	force  bool
 	buf    []byte
-	byID   map[string]*semNode
-	hasRed bool
 }
 
 func (b *semBuilder) exportOverlayLayer(ovNode *RenderNode, dst *[]semEntry) {

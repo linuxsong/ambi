@@ -2447,3 +2447,68 @@ func TestEditableTextR6PlanA1(t *testing.T) {
 		}
 	})
 }
+
+func findAXNodeByID(n *corebridge.AccessibilityNode, id string) *corebridge.AccessibilityNode {
+	if n == nil {
+		return nil
+	}
+	if n.ID == id {
+		return n
+	}
+	for _, ch := range n.Children {
+		if found := findAXNodeByID(ch, id); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func TestEditableTextExportSemanticRole(t *testing.T) {
+	stBare := NewTextFieldState("plain")
+	stSearch := NewTextFieldState("query")
+	hc := newEditableTestHC(Func(func(*Cx) Element {
+		return Column(
+			EditableText(EditableTextSpec{
+				State:      stBare,
+				LineLimits: SingleLine(),
+			}).ID("bare").Style(NewStyle().Width(140).Height(28).Build()),
+			WithSemantics(
+				NewSemantics().Role(RoleSearchBox).Build(),
+				EditableText(EditableTextSpec{
+					State:      stSearch,
+					LineLimits: SingleLine(),
+				}).ID("search").Style(NewStyle().Width(140).Height(28).Build()),
+			),
+		)
+	}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+	defer hc.Close()
+
+	semTree, ok := hc.SemanticTree().(*SemanticTree)
+	if !ok || semTree == nil {
+		t.Fatalf("expected non-nil *SemanticTree, got %T", hc.SemanticTree())
+	}
+	axRoot := hc.AccessibilityTree()
+	if axRoot == nil {
+		t.Fatal("expected non-nil AccessibilityTree")
+	}
+
+	for _, tc := range []struct {
+		id   string
+		want SemanticRole
+	}{
+		{"bare", RoleTextField},
+		{"search", RoleSearchBox},
+	} {
+		semNode, found := semTree.Find(tc.id)
+		if !found || semNode.Role() != tc.want {
+			t.Fatalf("SemanticTree[%q] found=%v role=%q, want %q", tc.id, found, semNode.Role(), tc.want)
+		}
+		axNode := findAXNodeByID(axRoot, tc.id)
+		if axNode == nil || axNode.Role != string(tc.want) {
+			t.Fatalf("AccessibilityTree[%q] node=%+v, want role %q", tc.id, axNode, tc.want)
+		}
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -345,10 +345,14 @@ func exportSemanticRole(n *RenderNode) SemanticRole {
 	if r := declaredSemanticRole(n); r != RoleNone {
 		return r
 	}
-	if n.kind == kindText {
+	switch n.kind {
+	case kindText:
 		return RoleText
+	case kindEditableText:
+		return RoleTextField
+	default:
+		return RoleNone
 	}
-	return RoleNone
 }
 
 // inspectSemanticRole returns the role reported by Window.inspectNode,

@@ -103,6 +103,32 @@ func Fail(err error) Element {
 	return &failElement{err: err}
 }
 
+type faultModalState struct {
+	scrim                 bool
+	focusOnOpen           bool
+	restoreFocus          bool
+	private               bool
+	dismissOnOutsideClick bool
+	dismissOnEscape       bool
+	triggerRef            *Ref
+	triggerNode           NodeID
+	onDismiss             func(*Cx)
+	dismissPhase          faultDismissPhase
+}
+
+func normalizeFaultModalState(fm *faultModalState) {
+	if fm == nil {
+		return
+	}
+	if fm.triggerRef != nil && fm.triggerNode != 0 {
+		fm.triggerNode = 0
+	}
+	if fm.onDismiss == nil {
+		fm.dismissOnOutsideClick = false
+		fm.dismissOnEscape = false
+	}
+}
+
 type errorBoundaryCold struct {
 	failed      bool
 	err         error
@@ -112,6 +138,7 @@ type errorBoundaryCold struct {
 	fallback    func(err error, retry func()) Element
 	onError     func(error)
 	retryFn     func()
+	faultModal  *faultModalState
 }
 
 type boundaryDoubleError struct {

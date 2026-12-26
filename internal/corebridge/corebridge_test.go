@@ -82,6 +82,7 @@ func (h *dummyHeadless) SetWindowActive(active bool)             { h.active = ap
 func (h *dummyHeadless) FocusedNode() uint64                     { return 0 }
 func (h *dummyHeadless) FocusVisible() bool                      { return false }
 func (h *dummyHeadless) FocusOrder() []uint64                    { return h.order }
+func (h *dummyHeadless) ModalActive() bool                       { return false }
 func (h *dummyHeadless) Focus(uint64)                            {}
 func (h *dummyHeadless) Blur()                                   {}
 func (h *dummyHeadless) Settle()                                 {}

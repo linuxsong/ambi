@@ -32,11 +32,10 @@ type Window struct {
 	fonts              *text.FontSystem
 	active             bool
 	hidden             bool
-	closed             bool
-	headless           bool
-	hideGen            uint64
-	nextOverlayOpenSeq uint64
-	onNeedsFrame       atomic.Pointer[func()]
+	closed         bool
+	headless       bool
+	hideGen        uint64
+	onNeedsFrame   atomic.Pointer[func()]
 	input              inputRouter
 	focus              focusState
 	timers             timerQueue
@@ -988,6 +987,13 @@ func (hc *headlessCore) FocusVisible() bool {
 		return false
 	}
 	return hc.win.focus.focusVisible
+}
+
+func (hc *headlessCore) ModalActive() bool {
+	if hc.isClosed() || hc.win.pipeline == nil {
+		return false
+	}
+	return activeModalNode(hc.win.pipeline.tree) != nil
 }
 
 func (hc *headlessCore) Focus(id uint64) {

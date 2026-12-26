@@ -568,6 +568,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	refTree.verifyFocusVisible = mainTree.win != nil && mainTree.win.focus.focusVisible
 	refTree.windowDir = mainTree.windowDir
 	refTree.allowDuplicateIDs = mainTree.allowDuplicateIDs
+	refTree.nextOverlayOpenSeq = mainTree.nextOverlayOpenSeq
 	mainRoot := mainTree.rootNode()
 	if mainRoot == nil {
 		return refTree
@@ -664,6 +665,9 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 			}
 		}
 	}
+	if mainTree.activeModalID != 0 {
+		refTree.activeModalID = idMap[mainTree.activeModalID]
+	}
 	if len(mainTree.refs) > 0 {
 		refTree.refs = make(map[*Ref]NodeID, len(mainTree.refs))
 		for r, mid := range mainTree.refs {
@@ -681,8 +685,19 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		}
 	}
 	for _, pair := range overlayPairs {
-		if oldHost := pair.src.cold.overlay.anchorHostOverlay; oldHost != 0 {
-			pair.dst.cold.overlay.anchorHostOverlay = idMap[oldHost]
+		srcOv := pair.src.cold.overlay
+		dstOv := pair.dst.cold.overlay
+		if srcOv.anchorHostOverlay != 0 {
+			dstOv.anchorHostOverlay = idMap[srcOv.anchorHostOverlay]
+		}
+		if srcOv.ownerModalID != 0 {
+			dstOv.ownerModalID = idMap[srcOv.ownerModalID]
+		}
+		if srcOv.faultBoundaryID != 0 {
+			dstOv.faultBoundaryID = idMap[srcOv.faultBoundaryID]
+		}
+		if srcOv.faultCloseID != 0 {
+			dstOv.faultCloseID = idMap[srcOv.faultCloseID]
 		}
 	}
 	return refTree
@@ -723,11 +738,17 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 			}
 		}
 		if sc.boundary != nil {
+			var fmCopy *faultModalState
+			if sc.boundary.faultModal != nil {
+				cp := *sc.boundary.faultModal
+				fmCopy = &cp
+			}
 			dc.boundary = &errorBoundaryCold{
 				resetKey:    sc.boundary.resetKey,
 				hasResetKey: sc.boundary.hasResetKey,
 				failed:      sc.boundary.failed,
 				err:         sc.boundary.err,
+				faultModal:  fmCopy,
 			}
 			dc.buildSub = &nodeSubscriber{
 				tree:   refTree,
@@ -744,6 +765,11 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				flippedHorizontal:     sc.overlay.flippedHorizontal,
 				flippedVertical:       sc.overlay.flippedVertical,
 				pendingParentMigrated: sc.overlay.pendingParentMigrated,
+				openSeq:               sc.overlay.openSeq,
+				modalRank:             sc.overlay.modalRank,
+				faultActive:           sc.overlay.faultActive,
+				faultDismiss:          sc.overlay.faultDismiss,
+				faultRetryPending:     sc.overlay.faultRetryPending,
 			}
 			dc.buildSub = &nodeSubscriber{
 				tree:   refTree,
@@ -960,6 +986,12 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	if mainTree.overlayHostCount != refTree.overlayHostCount {
 		return mismatchf("overlayHostCount mismatch: main=%d ref=%d", mainTree.overlayHostCount, refTree.overlayHostCount)
 	}
+	if mainTree.nextOverlayOpenSeq != refTree.nextOverlayOpenSeq {
+		return mismatchf("nextOverlayOpenSeq mismatch: main=%d ref=%d", mainTree.nextOverlayOpenSeq, refTree.nextOverlayOpenSeq)
+	}
+	if err := compareMappedNodeID("activeModalID", mainTree, refTree, mainTree.activeModalID, refTree.activeModalID, mainToRef); err != nil {
+		return err
+	}
 	if err := compareOverlayLists(mainTree.overlays, refTree.overlays, mainToRef); err != nil {
 		return err
 	}
@@ -1027,7 +1059,7 @@ func compareNodePairWithMode(
 	if err := compareNodeRoving(path, mainTree, refTree, mn, rn, mainToRef); err != nil {
 		return err
 	}
-	if err := compareNodeOverlay(path, mn, rn, mainToRef, mainLayoutPaths, refLayoutPaths, skipPaint); err != nil {
+	if err := compareNodeOverlay(path, mainTree, refTree, mn, rn, mainToRef, mainLayoutPaths, refLayoutPaths, skipPaint); err != nil {
 		return err
 	}
 	return compareNodeBoundary(path, mn, rn)
@@ -1076,8 +1108,27 @@ func compareOverlayLists(mainOvs, refOvs []NodeID, mainToRef map[NodeID]NodeID) 
 	return nil
 }
 
+func compareMappedNodeID(label string, mainTree, refTree *treeStore, mainID, refID NodeID, mainToRef map[NodeID]NodeID) error {
+	if mainID == 0 && refID == 0 {
+		return nil
+	}
+	if mainID == 0 || refID == 0 {
+		return mismatchf("%s mismatch: main=%d ref=%d", label, mainID, refID)
+	}
+	if mainTree.arena.resolve(mainID) == nil || refTree.arena.resolve(refID) == nil {
+		return mismatchf("%s liveness mismatch: main=%d(live=%v) ref=%d(live=%v)",
+			label, mainID, mainTree.arena.resolve(mainID) != nil, refID, refTree.arena.resolve(refID) != nil)
+	}
+	mapped, ok := mainToRef[mainID]
+	if !ok || mapped != refID {
+		return mismatchf("%s mismatch: main=%d mapped=%d ok=%v ref=%d", label, mainID, mapped, ok, refID)
+	}
+	return nil
+}
+
 func compareNodeOverlay(
 	path string,
+	mainTree, refTree *treeStore,
 	mn, rn *RenderNode,
 	mainToRef map[NodeID]NodeID,
 	mainLayoutPaths, refLayoutPaths map[layout.NodeID]string,
@@ -1097,10 +1148,15 @@ func compareNodeOverlay(
 	}
 	if mo.state != ro.state || mDirty != rDirty || mo.pendingInhMask != ro.pendingInhMask ||
 		mo.placed != ro.placed || mo.flippedHorizontal != ro.flippedHorizontal ||
-		mo.flippedVertical != ro.flippedVertical || mo.pendingParentMigrated != ro.pendingParentMigrated {
-		return mismatchf("%s overlayCold state mismatch: main=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v) ref=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v)",
+		mo.flippedVertical != ro.flippedVertical || mo.pendingParentMigrated != ro.pendingParentMigrated ||
+		mo.openSeq != ro.openSeq || mo.modalRank != ro.modalRank ||
+		mo.faultActive != ro.faultActive || mo.faultDismiss != ro.faultDismiss ||
+		mo.faultRetryPending != ro.faultRetryPending {
+		return mismatchf("%s overlayCold state mismatch: main=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v seq=%d rank=%d fault=%v/%d/%v) ref=(state=%d dirty=0x%x inh=0x%x placed=%+v flip=%v/%v mig=%v seq=%d rank=%d fault=%v/%d/%v)",
 			path, mo.state, mDirty, mo.pendingInhMask, mo.placed, mo.flippedHorizontal, mo.flippedVertical, mo.pendingParentMigrated,
-			ro.state, rDirty, ro.pendingInhMask, ro.placed, ro.flippedHorizontal, ro.flippedVertical, ro.pendingParentMigrated)
+			mo.openSeq, mo.modalRank, mo.faultActive, mo.faultDismiss, mo.faultRetryPending,
+			ro.state, rDirty, ro.pendingInhMask, ro.placed, ro.flippedHorizontal, ro.flippedVertical, ro.pendingParentMigrated,
+			ro.openSeq, ro.modalRank, ro.faultActive, ro.faultDismiss, ro.faultRetryPending)
 	}
 	if !overlaySpecEqual(mo.spec, ro.spec) {
 		return mismatchf("%s overlayCold spec mismatch", path)
@@ -1124,12 +1180,17 @@ func compareNodeOverlay(
 	if mappedVis != ro.lastMatchSig.visualRootID {
 		return mismatchf("%s overlayCold lastMatchSig.visualRootID main=%d mapped=%d ref=%d", path, mo.lastMatchSig.visualRootID, mappedVis, ro.lastMatchSig.visualRootID)
 	}
-	var mappedAnchorHost NodeID
-	if mo.anchorHostOverlay != 0 {
-		mappedAnchorHost = mainToRef[mo.anchorHostOverlay]
+	if err := compareMappedNodeID(path+" overlayCold.anchorHostOverlay", mainTree, refTree, mo.anchorHostOverlay, ro.anchorHostOverlay, mainToRef); err != nil {
+		return err
 	}
-	if mappedAnchorHost != ro.anchorHostOverlay {
-		return mismatchf("%s overlayCold anchorHostOverlay main=%d mapped=%d ref=%d", path, mo.anchorHostOverlay, mappedAnchorHost, ro.anchorHostOverlay)
+	if err := compareMappedNodeID(path+" overlayCold.ownerModalID", mainTree, refTree, mo.ownerModalID, ro.ownerModalID, mainToRef); err != nil {
+		return err
+	}
+	if err := compareMappedNodeID(path+" overlayCold.faultBoundaryID", mainTree, refTree, mo.faultBoundaryID, ro.faultBoundaryID, mainToRef); err != nil {
+		return err
+	}
+	if err := compareMappedNodeID(path+" overlayCold.faultCloseID", mainTree, refTree, mo.faultCloseID, ro.faultCloseID, mainToRef); err != nil {
+		return err
 	}
 	if (mo.layoutErr == nil) != (ro.layoutErr == nil) {
 		return mismatchf("%s overlayCold layoutErr presence main=%v ref=%v", path, mo.layoutErr, ro.layoutErr)
@@ -1648,6 +1709,24 @@ func compareNodeBoundary(path string, mn, rn *RenderNode) error {
 	}
 	if (mb.err == nil) != (rb.err == nil) || (mb.err != nil && mb.err.Error() != rb.err.Error()) {
 		return mismatchf("%s errorBoundary err main=%v ref=%v", path, mb.err, rb.err)
+	}
+	if (mb.faultModal == nil) != (rb.faultModal == nil) {
+		return mismatchf("%s errorBoundary faultModal presence main=%v ref=%v", path, mb.faultModal != nil, rb.faultModal != nil)
+	}
+	if mb.faultModal != nil {
+		mf, rf := mb.faultModal, rb.faultModal
+		if mf.scrim != rf.scrim ||
+			mf.focusOnOpen != rf.focusOnOpen ||
+			mf.restoreFocus != rf.restoreFocus ||
+			mf.private != rf.private ||
+			mf.dismissOnOutsideClick != rf.dismissOnOutsideClick ||
+			mf.dismissOnEscape != rf.dismissOnEscape ||
+			mf.triggerRef != rf.triggerRef ||
+			mf.triggerNode != rf.triggerNode ||
+			(mf.onDismiss != nil) != (rf.onDismiss != nil) ||
+			mf.dismissPhase != rf.dismissPhase {
+			return mismatchf("%s errorBoundary faultModal mismatch: main=%+v ref=%+v", path, *mf, *rf)
+		}
 	}
 	return nil
 }

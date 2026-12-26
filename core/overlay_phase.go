@@ -35,14 +35,67 @@ type overlayCold struct {
 	layoutErr             error
 	pendingParentMigrated bool
 	anchorHostOverlay     NodeID
+	openSeq               uint64
+	ownerModalID          NodeID
+	modalRank             uint8
+	faultBoundaryID       NodeID
+	faultCloseID          NodeID
+	faultActive           bool
+	faultDismiss          faultDismissPhase
+	faultRetryPending     bool
 	// Main-tree-only interaction and observation fields (excluded from Oracle comparison).
-	openSeq             uint64
 	dismissedEpoch      uint64
 	dismissState        overlayDismissState
 	lastDeliveredPlaced PlacedOverlay
 	hasDeliveredPlaced  bool
 	lastDiagSig         overlayDiagSig
 	hasDiagSig          bool
+}
+
+func (ov *overlayCold) isIndependentModal() bool {
+	return ov != nil && ov.state == overlayActive && ov.spec.modal && !ov.ownerModalID.Valid() && ov.modalRank > 0
+}
+
+func (ov *overlayCold) isAttachedChild() bool {
+	return ov != nil && ov.state == overlayActive && ov.ownerModalID.Valid() && ov.modalRank > 0
+}
+
+func overlayFaultCloseChild(ovNode *RenderNode) *RenderNode {
+	if ovNode == nil {
+		return nil
+	}
+	ov := ovNode.overlayCold()
+	if ov == nil || !ov.faultCloseID.Valid() || len(ovNode.children) == 0 {
+		return nil
+	}
+	last := ovNode.children[len(ovNode.children)-1]
+	if last != nil && last.id == ov.faultCloseID {
+		return last
+	}
+	return nil
+}
+
+func overlayContentChildren(ovNode *RenderNode) []*RenderNode {
+	if ovNode == nil {
+		return nil
+	}
+	if overlayFaultCloseChild(ovNode) != nil {
+		return ovNode.children[:len(ovNode.children)-1]
+	}
+	return ovNode.children
+}
+
+func topScrimHostID(t *treeStore) NodeID {
+	if t == nil {
+		return 0
+	}
+	for _, id := range slices.Backward(t.overlays) {
+		ov := t.arena.resolve(id).overlayCold()
+		if ov != nil && ov.isIndependentModal() && ov.spec.scrim {
+			return id
+		}
+	}
+	return 0
 }
 
 type overlayScratch struct {
@@ -122,6 +175,11 @@ type fastPathPanic struct {
 	isLayout bool
 }
 
+type purgedRefHost struct {
+	hostOverlayID  NodeID
+	hostBoundaryID NodeID
+}
+
 type presentRestartState struct {
 	forceStyleAndLayout   bool
 	forceSummary          bool
@@ -141,6 +199,8 @@ type presentRestartState struct {
 	oracleSummaryDone     bool
 	builtOverlays         map[NodeID]struct{}
 	tombstoneGKs          map[GlobalKey]struct{}
+	purgedRefHosts        map[*Ref]purgedRefHost
+	purgedNodeHosts       map[NodeID]purgedRefHost
 	phase1Refs            map[*Ref]NodeID
 	phase1RefsPending     bool
 	needLiveRefCommit     bool
@@ -148,9 +208,6 @@ type presentRestartState struct {
 	mainLayoutsChanged    bool
 	overlayLayoutsChanged bool
 	deactivatedOverlays   []NodeID
-	overlayPlacedOrder    [maxActiveOverlays]NodeID
-	overlayPlacedLen      int
-	overlayOrderPublished bool
 }
 
 func (st *presentRestartState) recordTombstone(gk GlobalKey) {
@@ -265,35 +322,6 @@ func (p *framePipeline) commitFinalFrameRefs(root *RenderNode, st *presentRestar
 
 func (p *framePipeline) commitFinalFrameState(root *RenderNode, st *presentRestartState) {
 	p.commitFinalFrameRefs(root, st)
-	if !p.verifyOnly && p.win != nil {
-		p.commitFinalOverlayOpenSeqs(st)
-	}
-}
-
-func (p *framePipeline) commitFinalOverlayOpenSeqs(st *presentRestartState) {
-	if p == nil || p.verifyOnly || p.win == nil || p.tree == nil || len(p.tree.overlays) == 0 {
-		return
-	}
-	assignSeq := func(id NodeID) {
-		ovNode := p.tree.arena.resolve(id)
-		if ovNode == nil || ovNode.flags&flagDead != 0 {
-			return
-		}
-		ov := ovNode.overlayCold()
-		if ov == nil || ov.state != overlayActive || ov.openSeq != 0 {
-			return
-		}
-		p.win.nextOverlayOpenSeq++
-		ov.openSeq = p.win.nextOverlayOpenSeq
-	}
-	if st != nil && st.overlayOrderPublished {
-		for _, id := range st.overlayPlacedOrder[:st.overlayPlacedLen] {
-			assignSeq(id)
-		}
-	}
-	for _, id := range p.tree.overlays {
-		assignSeq(id)
-	}
 }
 
 func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *RenderNode {
@@ -301,8 +329,6 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		root := p.tree.rootNode()
 		if root == nil {
 			p.tree.clearOverlays()
-			st.overlayPlacedLen = 0
-			st.overlayOrderPublished = false
 			if st.skipPaint {
 				if p.tree.canTrackAnim() {
 					p.tree.anim.reset()
@@ -362,9 +388,8 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		if needOverlay {
 			if p.tree.overlayHostCount == 0 && len(p.tree.overlays) == 0 {
 				clearOverlaySubDirty(root)
+				p.tree.activeModalID = 0
 				st.fastPathPanic = nil
-				st.overlayPlacedLen = 0
-				st.overlayOrderPublished = false
 				st.phase1Ran = false
 				st.mainRecovered = false
 			} else {
@@ -454,20 +479,20 @@ func (p *framePipeline) canRunOverlayFastPath(root *RenderNode, ctx *overlayRunC
 			return false
 		}
 		ov := ovNode.overlayCold()
-		if ov == nil || ov.state != overlayActive {
+		if ov == nil || ov.state != overlayActive || ov.faultActive || ov.faultCloseID.Valid() || ov.faultDismiss != faultDismissIdle {
 			return false
 		}
 		if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtySubReconcile) != 0 || p.ovHostSubNeedsRun(ovNode) {
 			return false
 		}
 		if multiOverlay {
-			visRoot := firstVisibleVisualChildNode(ovNode)
+			visRoot := firstVisibleOverlayContentNode(ovNode)
 			if ov.ovDirty&ovDirtyLayout != 0 || ov.pendingInhMask != 0 || p.overlayNeedsMatchResync(ov, visRoot, ctx.width) {
 				return false
 			}
 		}
 		anchor := p.resolveVisibleAnchorGeometry(ovNode, ov, nil, nil, nil, false, false)
-		if anchor.kind != anchorResolved && anchor.kind != anchorRootFallback {
+		if !anchor.kind.isResolved() {
 			return false
 		}
 		if ov.ovDirty&ovDirtyStyle != 0 || ov.pendingInhMask != 0 {
@@ -513,7 +538,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx)
 			ov.pendingInhMask = 0
 			ov.ovDirty &^= ovDirtyStyle
 		}
-		visRoot := firstVisibleVisualChildNode(ovNode)
+		visRoot := firstVisibleOverlayContentNode(ovNode)
 		if multiOverlay && (ov.ovDirty&ovDirtyLayout != 0 || p.overlayNeedsMatchResync(ov, visRoot, ctx.width)) {
 			return false, overlayPhaseResult{}, nil
 		}
@@ -521,7 +546,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx)
 		didLayout := false
 		if needLayout {
 			anchor := p.resolveVisibleAnchorGeometry(ovNode, ov, nil, nil, nil, false, false)
-			if anchor.kind != anchorResolved && anchor.kind != anchorRootFallback {
+			if !anchor.kind.isResolved() {
 				return false, overlayPhaseResult{}, nil
 			}
 			layoutRes, pep := p.layoutAndPlaceOverlayCore(ovNode, ov, anchor, ctx)
@@ -605,8 +630,8 @@ func (p *framePipeline) runOverlaySlowPath(root *RenderNode, ctx *overlayRunCtx,
 			p.classifyRemainingOverlays(s, tx)
 		}
 
-		// Single atomic publication of tree.overlays in declaration preorder DFS.
-		p.publishOverlayOrder(root, s, tx)
+		// Single atomic publication of tree.overlays in unified six-order.
+		p.publishOverlayOrder(root, s, tx, ctx)
 		clearOverlaySubDirty(root)
 		// Anti-swallow invariant: fail loud only if the target overlay stayed live and active.
 		if tx.fastPathPanic != nil {
@@ -698,7 +723,7 @@ func (p *framePipeline) classifyRemainingOverlays(s *overlayScratch, tx *present
 	for _, ovNode := range rem {
 		ov := ovNode.overlayCold()
 		anchor := p.resolveVisibleAnchorGeometry(ovNode, ov, s, s.frameRefs, s.ovPendingRefs, false, true)
-		if anchor.kind == anchorResolved || anchor.kind == anchorRootFallback {
+		if anchor.kind.isResolved() {
 			maxRoundsSet[ovNode.id] = struct{}{}
 		}
 	}
@@ -1249,6 +1274,9 @@ func (p *framePipeline) resolveVisibleAnchorGeometry(
 		}
 		return p.resolveExplicitAnchorNode(targetID, ovNode, s, allowDefer)
 	}
+	if spec.modal {
+		return anchorGeometry{kind: anchorModalViewportCenter, dir: dir}
+	}
 	return p.resolveImplicitAncestorAnchor(ovNode, s, allowDefer)
 }
 
@@ -1411,6 +1439,10 @@ func (p *framePipeline) reportOverlayError(err error) {
 }
 
 func (p *framePipeline) deactivateOverlay(ovNode *RenderNode, state overlayState, s *overlayScratch, tx *presentRestartState) {
+	p.deactivateOverlayWithDeps(ovNode, state, s, tx, false)
+}
+
+func (p *framePipeline) deactivateOverlayWithDeps(ovNode *RenderNode, state overlayState, s *overlayScratch, tx *presentRestartState, keepBuildDeps bool) {
 	if ovNode == nil {
 		return
 	}
@@ -1441,6 +1473,11 @@ func (p *framePipeline) deactivateOverlay(ovNode *RenderNode, state overlayState
 	ov.layoutErr = nil
 	ov.anchorHostOverlay = 0
 	ov.openSeq = 0
+	ov.ownerModalID = 0
+	ov.modalRank = 0
+	ov.faultActive = false
+	ov.faultCloseID = 0
+	ov.faultRetryPending = false
 	ov.dismissedEpoch = 0
 	ov.dismissState = overlayDismissIdle
 	ov.hasDeliveredPlaced = false
@@ -1456,7 +1493,7 @@ func (p *framePipeline) deactivateOverlay(ovNode *RenderNode, state overlayState
 	ovNode.contentSize = Size{}
 	ovNode.sub = 0
 	ovNode.below = 0
-	if ovNode.cold != nil && ovNode.cold.buildSub != nil {
+	if !keepBuildDeps && ovNode.cold != nil && ovNode.cold.buildSub != nil {
 		ovNode.cold.buildSub.clearDeps()
 	}
 	if p.tree.canTrackAnim() {
@@ -1493,7 +1530,357 @@ func (p *framePipeline) deactivateNestedOverlays(nodes []*RenderNode, state over
 	}
 }
 
-func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch, tx *presentRestartState) {
+func isOwnFaultModalLayer(t *treeStore, ovNode *RenderNode) bool {
+	if t == nil || ovNode == nil || ovNode.flags&flagDead != 0 {
+		return false
+	}
+	ov := ovNode.overlayCold()
+	if ov == nil || !ov.spec.modal {
+		return false
+	}
+	if ov.faultBoundaryID.Valid() {
+		bn := t.arena.resolve(ov.faultBoundaryID)
+		b := bn.boundaryCold()
+		return bn != nil && bn.flags&flagDead == 0 && b != nil && b.failed && b.faultModal != nil && b.faultModal.dismissPhase != faultDismissForced
+	}
+	return subtreeHasTopologyAFailedBoundary(overlayContentChildren(ovNode))
+}
+
+func subtreeHasTopologyAFailedBoundary(nodes []*RenderNode) bool {
+	for _, n := range nodes {
+		if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
+			continue
+		}
+		if b := n.boundaryCold(); b != nil && b.failed && b.faultModal == nil {
+			return true
+		}
+		if subtreeHasTopologyAFailedBoundary(n.children) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *framePipeline) assignOverlayOpenSeqs(s *overlayScratch) {
+	assign := func(id NodeID) {
+		ovNode := p.tree.arena.resolve(id)
+		if ovNode == nil || ovNode.flags&flagDead != 0 {
+			return
+		}
+		ov := ovNode.overlayCold()
+		if ov == nil || ov.state != overlayActive || ov.openSeq != 0 {
+			return
+		}
+		p.tree.nextOverlayOpenSeq++
+		ov.openSeq = p.tree.nextOverlayOpenSeq
+	}
+	for _, id := range s.placedOrder {
+		if _, ready := s.placedReady[id]; ready {
+			assign(id)
+		}
+	}
+	for _, id := range s.dfs {
+		assign(id)
+	}
+}
+
+func matchPurgedFaultHost(t *treeStore, host purgedRefHost, dfs []NodeID, ownFault []bool) NodeID {
+	if host.hostOverlayID.Valid() {
+		if idx := slices.Index(dfs, host.hostOverlayID); idx >= 0 && ownFault[idx] {
+			return host.hostOverlayID
+		}
+	}
+	if !host.hostBoundaryID.Valid() {
+		return 0
+	}
+	for idx, id := range dfs {
+		if !ownFault[idx] {
+			continue
+		}
+		ov := t.arena.resolve(id).overlayCold()
+		if ov != nil && ov.faultBoundaryID == host.hostBoundaryID {
+			return id
+		}
+	}
+	return 0
+}
+
+func hasLiveFrameRef(ref *Ref, s *overlayScratch) bool {
+	if _, ok := s.ovPendingRefs[ref]; ok {
+		return true
+	}
+	_, ok := s.frameRefs[ref]
+	return ok
+}
+
+func (p *framePipeline) resolveTombstoneRefHost(ref *Ref, ovNode *RenderNode, s *overlayScratch, tx *presentRestartState, ownFault []bool) NodeID {
+	h, ok := tx.purgedRefHosts[ref]
+	if !ok {
+		return 0
+	}
+	id := matchPurgedFaultHost(p.tree, h, s.dfs, ownFault)
+	if !id.Valid() || id == ovNode.id {
+		return 0
+	}
+	return id
+}
+
+func (p *framePipeline) resolveTombstoneNodeHost(rawID NodeID, ovNode *RenderNode, s *overlayScratch, tx *presentRestartState, ownFault []bool) NodeID {
+	targetID := rawID
+	if p.tree.arena.isVerifyArena {
+		targetID = p.tree.verifyMainToRef[rawID]
+	}
+	h, ok := tx.purgedNodeHosts[targetID]
+	if !ok {
+		return 0
+	}
+	id := matchPurgedFaultHost(p.tree, h, s.dfs, ownFault)
+	if !id.Valid() || id == ovNode.id {
+		return 0
+	}
+	return id
+}
+
+func (p *framePipeline) resolveTombstoneFaultHostForOverlay(
+	ovNode *RenderNode,
+	s *overlayScratch,
+	tx *presentRestartState,
+	ownFault []bool,
+) NodeID {
+	if tx == nil || (len(tx.purgedRefHosts) == 0 && len(tx.purgedNodeHosts) == 0) {
+		return 0
+	}
+	ov := ovNode.overlayCold()
+	if ov == nil {
+		return 0
+	}
+	if ov.spec.triggerRef != nil && resolveTriggerTargetNodeWithRefs(p.tree, ov.spec.triggerRef, 0, ovNode, true, s.frameRefs, s.ovPendingRefs) == nil {
+		if id := p.resolveTombstoneRefHost(ov.spec.triggerRef, ovNode, s, tx, ownFault); id.Valid() {
+			return id
+		}
+	}
+	if ov.spec.triggerNode != 0 && resolveTriggerTargetNodeWithRefs(p.tree, nil, ov.spec.triggerNode, ovNode, true, s.frameRefs, s.ovPendingRefs) == nil {
+		if id := p.resolveTombstoneNodeHost(ov.spec.triggerNode, ovNode, s, tx, ownFault); id.Valid() {
+			return id
+		}
+	}
+	if ov.spec.anchorRef != nil && !ov.anchorHostOverlay.Valid() && !hasLiveFrameRef(ov.spec.anchorRef, s) {
+		if id := p.resolveTombstoneRefHost(ov.spec.anchorRef, ovNode, s, tx, ownFault); id.Valid() {
+			return id
+		}
+	}
+	if ov.spec.anchorNode != 0 && !ov.anchorHostOverlay.Valid() {
+		targetID := ov.spec.anchorNode
+		if p.tree.arena.isVerifyArena {
+			targetID = p.tree.verifyMainToRef[ov.spec.anchorNode]
+		}
+		if p.tree.arena.resolve(targetID) == nil {
+			if id := p.resolveTombstoneNodeHost(ov.spec.anchorNode, ovNode, s, tx, ownFault); id.Valid() {
+				return id
+			}
+		}
+	}
+	return 0
+}
+
+func (p *framePipeline) collectPublishOverlayAncestors(
+	ovNode *RenderNode,
+	s *overlayScratch,
+	tx *presentRestartState,
+	ownFault []bool,
+	dst *[maxActiveOverlays]NodeID,
+) int {
+	anc := walkOverlayAncestorsWithRefs(p.tree, ovNode, true, s.frameRefs, s.ovPendingRefs, dst)
+	n := len(anc)
+	for head := 0; head < n; head++ {
+		curOv := p.tree.arena.resolve(dst[head])
+		if curOv == nil || !curOv.isOverlayHost() {
+			continue
+		}
+		if tombHost := p.resolveTombstoneFaultHostForOverlay(curOv, s, tx, ownFault); tombHost.Valid() {
+			n = appendUniqueLiveOverlay(p.tree, dst, n, tombHost)
+		}
+		if pOv := enclosingOverlay(curOv.parentPtr); pOv != nil {
+			n = appendUniqueLiveOverlay(p.tree, dst, n, pOv.id)
+		}
+		if ov := curOv.overlayCold(); ov != nil && ov.anchorHostOverlay.Valid() {
+			n = appendUniqueLiveOverlay(p.tree, dst, n, ov.anchorHostOverlay)
+		}
+		if trig := resolveOverlayTriggerNodeWithRefs(p.tree, curOv, true, s.frameRefs, s.ovPendingRefs); trig != nil {
+			if tOv := enclosingOverlay(trig); tOv != nil {
+				n = appendUniqueLiveOverlay(p.tree, dst, n, tOv.id)
+			}
+		}
+	}
+	return n
+}
+
+func (p *framePipeline) overlayLostTargetRefOrNode(ovNode *RenderNode, s *overlayScratch) bool {
+	ov := ovNode.overlayCold()
+	if ov == nil {
+		return false
+	}
+	if ov.spec.triggerRef != nil && resolveTriggerTargetNodeWithRefs(p.tree, ov.spec.triggerRef, 0, ovNode, true, s.frameRefs, s.ovPendingRefs) == nil {
+		return true
+	}
+	if ov.spec.triggerNode != 0 && resolveTriggerTargetNodeWithRefs(p.tree, nil, ov.spec.triggerNode, ovNode, true, s.frameRefs, s.ovPendingRefs) == nil {
+		return true
+	}
+	if ov.spec.anchorRef != nil && !ov.anchorHostOverlay.Valid() && !hasLiveFrameRef(ov.spec.anchorRef, s) {
+		return true
+	}
+	if ov.spec.anchorNode != 0 && !ov.anchorHostOverlay.Valid() {
+		targetID := ov.spec.anchorNode
+		if p.tree.arena.isVerifyArena {
+			targetID = p.tree.verifyMainToRef[ov.spec.anchorNode]
+		}
+		if n := p.tree.arena.resolve(targetID); n == nil || n.flags&(flagDead|flagHidden) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func overlayLessByOpenSeqDecl(a, b *overlayCold, declA, declB int) bool {
+	if a.openSeq != b.openSeq {
+		return a.openSeq < b.openSeq
+	}
+	return declA < declB
+}
+
+func overlayLessByUnifiedOrder(a, b *overlayCold, declA, declB int) bool {
+	if a.modalRank != b.modalRank {
+		return a.modalRank < b.modalRank
+	}
+	attA, attB := a.isAttachedChild(), b.isAttachedChild()
+	if attA != attB {
+		return !attA
+	}
+	return overlayLessByOpenSeqDecl(a, b, declA, declB)
+}
+
+func (p *framePipeline) computeOverlayModalHierarchy(s *overlayScratch, tx *presentRestartState) (count int, nodes [maxActiveOverlays]*RenderNode) {
+	count = min(len(s.dfs), maxActiveOverlays)
+	var prevOwner [maxActiveOverlays]NodeID
+	var ownFault [maxActiveOverlays]bool
+	var ancList [maxActiveOverlays][maxActiveOverlays]NodeID
+	var ancLen [maxActiveOverlays]int
+	var hasFaultAnc [maxActiveOverlays]bool
+
+	// Step C.1: preserve previous ownerModalID before resetting derived modal indices.
+	for i := range count {
+		ovNode := p.tree.arena.resolve(s.dfs[i])
+		nodes[i] = ovNode
+		ov := ovNode.overlayCold()
+		prevOwner[i] = ov.ownerModalID
+		ov.ownerModalID = 0
+		ov.modalRank = 0
+		ov.faultActive = false
+		ownFault[i] = ov.spec.modal && isOwnFaultModalLayer(p.tree, ovNode)
+	}
+
+	// Step C.2: intra-frame three-edge closure (plus frame-scoped fault tombstones).
+	for i := range count {
+		ancLen[i] = p.collectPublishOverlayAncestors(nodes[i], s, tx, ownFault[:count], &ancList[i])
+	}
+	for i := range count {
+		ovI := nodes[i].overlayCold()
+		for _, ancID := range ancList[i][1:ancLen[i]] {
+			j := slices.Index(s.dfs[:count], ancID)
+			if j < 0 || !ownFault[j] {
+				continue
+			}
+			mutual := slices.Contains(ancList[j][1:ancLen[j]], s.dfs[i])
+			if !mutual || overlayLessByOpenSeqDecl(nodes[j].overlayCold(), ovI, j, i) {
+				hasFaultAnc[i] = true
+				break
+			}
+		}
+	}
+	// Preserve fault ownership when Trigger/Anchor target was unmounted and previous owner remains an effective fault modal.
+	for i := range count {
+		if hasFaultAnc[i] || !prevOwner[i].Valid() {
+			continue
+		}
+		k := slices.Index(s.dfs[:count], prevOwner[i])
+		if k < 0 || k == i || !ownFault[k] || hasFaultAnc[k] {
+			continue
+		}
+		if p.overlayLostTargetRefOrNode(nodes[i], s) {
+			hasFaultAnc[i] = true
+			ancLen[i] = appendUniqueLiveOverlay(p.tree, &ancList[i], ancLen[i], prevOwner[i])
+		}
+	}
+	for i := range count {
+		ov := nodes[i].overlayCold()
+		ov.faultActive = ov.spec.modal && ownFault[i] && !hasFaultAnc[i]
+	}
+
+	// Step C.3: rank independent active modals by (openSeq ASC, declIdx ASC) and publish activeModalID.
+	var modalIdx [maxActiveOverlays]int
+	modalCount := 0
+	for i := range count {
+		ov := nodes[i].overlayCold()
+		if !ov.spec.modal || hasFaultAnc[i] {
+			continue
+		}
+		pos := modalCount
+		for pos > 0 {
+			prev := modalIdx[pos-1]
+			if !overlayLessByOpenSeqDecl(ov, nodes[prev].overlayCold(), i, prev) {
+				break
+			}
+			modalIdx[pos] = prev
+			pos--
+		}
+		modalIdx[pos] = i
+		modalCount++
+	}
+	p.tree.activeModalID = 0
+	for rank := range modalCount {
+		idx := modalIdx[rank]
+		ov := nodes[idx].overlayCold()
+		ov.modalRank = uint8(rank + 1)
+		ov.ownerModalID = 0
+		p.tree.activeModalID = s.dfs[idx]
+	}
+
+	// Step C.4: attach remaining overlays (suppressed modals & non-modals) to highest-rank reachable modal.
+	for i := range count {
+		ov := nodes[i].overlayCold()
+		if ov.isIndependentModal() {
+			continue
+		}
+		var bestOwner NodeID
+		var bestRank uint8
+		requireFault := hasFaultAnc[i]
+		for _, ancID := range ancList[i][1:ancLen[i]] {
+			ancOv := p.tree.arena.resolve(ancID).overlayCold()
+			if ancOv == nil || !ancOv.isIndependentModal() {
+				continue
+			}
+			if requireFault && !ancOv.faultActive {
+				continue
+			}
+			if ancOv.modalRank > bestRank {
+				bestRank = ancOv.modalRank
+				bestOwner = ancID
+			}
+		}
+		if bestOwner.Valid() {
+			ov.ownerModalID = bestOwner
+			ov.modalRank = bestRank
+		}
+	}
+	return count, nodes
+}
+
+func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch, tx *presentRestartState, ctx *overlayRunCtx) {
+	// Step 0: sample previous scrim host before Step A/C mutates overlay state.
+	prevScrimHost := topScrimHostID(p.tree)
+	prevHadOverlays := len(p.tree.overlays) > 0
+
+	// Step A: collect converged active overlays in declaration preorder DFS and deactivate omitted layers.
 	s.dfs = s.dfs[:0]
 	var walk func(n *RenderNode)
 	walk = func(n *RenderNode) {
@@ -1518,7 +1905,6 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 		}
 	}
 	walk(root)
-	// Deactivate any previously published overlays excluded from the converged preorder DFS.
 	for _, oldID := range slices.Backward(p.tree.overlays) {
 		if slices.Contains(s.dfs, oldID) {
 			continue
@@ -1531,33 +1917,51 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 	}
 	if len(s.dfs) == 0 {
 		p.tree.overlays = nil
-		if tx != nil {
-			tx.overlayPlacedLen = 0
-			tx.overlayOrderPublished = false
+		p.tree.activeModalID = 0
+		if prevHadOverlays || prevScrimHost.Valid() {
+			p.render.visualStale = true
 		}
 		return
 	}
-	if !slices.Equal(p.tree.overlays, s.dfs) {
-		p.tree.overlays = append(p.tree.overlays[:0], s.dfs...)
-	}
-	if tx != nil {
-		n := 0
-		for _, id := range s.placedOrder {
-			if _, ready := s.placedReady[id]; !ready {
-				continue
+
+	// Step B: assign monotonic openSeq to newly active overlays.
+	p.assignOverlayOpenSeqs(s)
+
+	// Step C: derive faultActive, modalRank, ownerModalID, and activeModalID.
+	count, nodes := p.computeOverlayModalHierarchy(s, tx)
+
+	// Step D: publish tree.overlays in unified six-order (modalRank, isAttachedChild, openSeq, declIdx).
+	var sortedIdx [maxActiveOverlays]int
+	for i := range count {
+		ov := nodes[i].overlayCold()
+		pos := i
+		for pos > 0 {
+			prev := sortedIdx[pos-1]
+			if !overlayLessByUnifiedOrder(ov, nodes[prev].overlayCold(), i, prev) {
+				break
 			}
-			if slices.Contains(tx.overlayPlacedOrder[:n], id) {
-				continue
-			}
-			if n < len(tx.overlayPlacedOrder) {
-				tx.overlayPlacedOrder[n] = id
-				n++
-			}
+			sortedIdx[pos] = prev
+			pos--
 		}
-		tx.overlayPlacedLen = n
-		tx.overlayOrderPublished = true
+		sortedIdx[pos] = i
 	}
+	var nextOrder [maxActiveOverlays]NodeID
+	for i := range count {
+		nextOrder[i] = s.dfs[sortedIdx[i]]
+	}
+	if !slices.Equal(p.tree.overlays, nextOrder[:count]) {
+		p.tree.overlays = append(p.tree.overlays[:0], nextOrder[:count]...)
+		p.render.visualStale = true
+	}
+	if topScrimHostID(p.tree) != prevScrimHost {
+		p.render.visualStale = true
+	}
+
+	// Step E: synchronize shell-managed fault close slots (wired in Commit 3).
+	p.syncOverlayFaultCloseSlots(ctx)
 }
+
+func (p *framePipeline) syncOverlayFaultCloseSlots(_ *overlayRunCtx) {}
 
 func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inheritedStyleCtx, inhMask inheritedDirtyMask, forceAll bool) {
 	if n == nil || n.flags&flagDead != 0 {
@@ -1596,7 +2000,7 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 		}
 	}
 	effPrivate := n.flags&flagOwnPrivate != 0 || childCtx.private
-	effDisabled := n.flags&flagOwnDisabled != 0 || childCtx.disabled
+	effDisabled := n.flags&flagOwnDisabled != 0 || (!ov.spec.modal && childCtx.disabled)
 	effHidden := n.flags&flagOwnHidden != 0 || childCtx.hidden
 	updateFlag(&n.flags, flagPrivate, effPrivate)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
@@ -1626,6 +2030,9 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 		ov.ovDirty |= ovDirtyStyle
 		if hiddenChanged {
 			ov.ovDirty |= ovDirtySpec
+		}
+		if ov.spec.modal && ov.spec.scrim && (childInh|ctxDiff)&inhTheme != 0 {
+			ov.ovDirty |= ovDirtyPaint
 		}
 		p.tree.markOverlaySubDirty(n)
 	}
@@ -1839,11 +2246,11 @@ func (p *framePipeline) layoutAndPlaceOverlay(ovNode *RenderNode, ov *overlayCol
 func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overlayCold, anchor anchorGeometry, ctx *overlayRunCtx) (overlayLayoutResult, *phaseErrorPanic) {
 	var res overlayLayoutResult
 	ov.anchorHostOverlay = anchor.hostOverlay
-	visRoot := firstVisibleVisualChildNode(ovNode)
+	visRoot := firstVisibleOverlayContentNode(ovNode)
 	if visRoot == nil {
 		prevPlaced := ov.placed
 		prevBounds := ovNode.bounds
-		for _, ch := range ovNode.children {
+		for _, ch := range overlayContentChildren(ovNode) {
 			clearOverlaySubtreeLayoutDirty(ch)
 			clearOverlaySubtreeBounds(ch)
 		}
@@ -1861,7 +2268,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 		return res, nil
 	}
 	trigger := anchor.rect
-	if anchor.kind == anchorRootFallback {
+	if anchor.kind == anchorRootFallback || anchor.kind == anchorModalViewportCenter {
 		trigger = Rect{}
 	}
 	matchMinW := float32(-1)
@@ -1897,32 +2304,44 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 		rawMinWidth:  rawStyle.MinSize.Width,
 	}
 	if rootLID == invalidLayoutID {
+		for _, ch := range overlayContentChildren(ovNode) {
+			clearOverlaySubtreeLayoutDirty(ch)
+			clearOverlaySubtreeBounds(ch)
+		}
 		ov.placed = PlacedOverlay{TriggerRect: trigger}
 		ovNode.bounds = Rect{}
 		return res, nil
 	}
 
 	l := p.tree.layout.Layout(rootLID)
-	inheritBesideFlip := false
-	if ov.spec.placement == OverlayBeside && anchor.hostOverlay != 0 {
-		if hostNode := p.tree.arena.resolve(anchor.hostOverlay); hostNode != nil {
-			if hostOv := hostNode.overlayCold(); hostOv != nil && hostOv.spec.placement == OverlayBeside && hostOv.flippedHorizontal {
-				inheritBesideFlip = true
+	panelSize := Size{Width: l.Size.Width, Height: l.Size.Height}
+	var panelRect Rect
+	var flipH, flipV bool
+	if anchor.kind == anchorModalViewportCenter {
+		x := snapOverlayCoord(clampAxis((ctx.width-panelSize.Width)/2, panelSize.Width, ctx.width), ctx.scale)
+		y := snapOverlayCoord(clampAxis((ctx.height-panelSize.Height)/2, panelSize.Height, ctx.height), ctx.scale)
+		panelRect = Rect{X: x, Y: y, Width: panelSize.Width, Height: panelSize.Height}
+	} else {
+		inheritBesideFlip := false
+		if ov.spec.placement == OverlayBeside && anchor.hostOverlay != 0 {
+			if hostNode := p.tree.arena.resolve(anchor.hostOverlay); hostNode != nil {
+				if hostOv := hostNode.overlayCold(); hostOv != nil && hostOv.spec.placement == OverlayBeside && hostOv.flippedHorizontal {
+					inheritBesideFlip = true
+				}
 			}
 		}
+		panelRect, flipH, flipV = computeOverlayPlacement(
+			ov.spec.placement,
+			trigger,
+			panelSize,
+			ov.spec.gap,
+			anchor.dir,
+			ctx.width,
+			ctx.height,
+			inheritBesideFlip,
+			ctx.scale,
+		)
 	}
-	panelSize := Size{Width: l.Size.Width, Height: l.Size.Height}
-	panelRect, flipH, flipV := computeOverlayPlacement(
-		ov.spec.placement,
-		trigger,
-		panelSize,
-		ov.spec.gap,
-		anchor.dir,
-		ctx.width,
-		ctx.height,
-		inheritBesideFlip,
-		ctx.scale,
-	)
 
 	prevPlaced := ov.placed
 	p.placeNode(visRoot, panelRect.X-l.Location.X, panelRect.Y-l.Location.Y, ctx.scale)
@@ -1930,7 +2349,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 	for cur := visRoot.parentPtr; cur != nil && cur != ovNode; cur = cur.parentPtr {
 		cur.bounds = panelRect
 	}
-	for _, ch := range ovNode.children {
+	for _, ch := range overlayContentChildren(ovNode) {
 		clearOverlaySubtreeLayoutDirty(ch)
 	}
 	ov.placed = PlacedOverlay{
@@ -2162,6 +2581,18 @@ func firstVisibleVisualChildNode(ovNode *RenderNode) *RenderNode {
 		return nil
 	}
 	for _, ch := range ovNode.children {
+		if vis := firstVisibleVisualChild(ch); vis != nil {
+			return vis
+		}
+	}
+	return nil
+}
+
+func firstVisibleOverlayContentNode(ovNode *RenderNode) *RenderNode {
+	if ovNode == nil {
+		return nil
+	}
+	for _, ch := range overlayContentChildren(ovNode) {
 		if vis := firstVisibleVisualChild(ch); vis != nil {
 			return vis
 		}

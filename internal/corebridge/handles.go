@@ -46,6 +46,7 @@ type HeadlessHandle interface {
 	FocusedNode() uint64
 	FocusVisible() bool
 	FocusOrder() []uint64
+	ModalActive() bool
 	Focus(id uint64)
 	Blur()
 	Settle()

@@ -75,13 +75,13 @@ type focusState struct {
 	snap              preFrameFocusSnapshot
 }
 
-func canReceiveFocus(_ *treeStore, n *RenderNode) bool {
+func canReceiveFocus(t *treeStore, n *RenderNode) bool {
 	return n != nil &&
 		n.flags&flagDead == 0 &&
 		n.flags&flagFocusable != 0 &&
 		n.flags&flagHidden == 0 &&
 		n.flags&flagDisabled == 0 &&
-		!nodeBlockedByOverlay(n)
+		!nodeBlockedByOverlay(t, n)
 }
 
 func isTabStop(t *treeStore, n *RenderNode) bool {
@@ -208,7 +208,7 @@ func buildOverlayTabPlan(t *treeStore, plan *overlayTabPlan) {
 		var insertAfterHost NodeID
 		if insertAfterNode != nil &&
 			insertAfterNode.flags&(flagDead|flagHidden|flagDisabled) == 0 &&
-			!nodeBlockedByOverlay(insertAfterNode) {
+			!nodeBlockedByOverlay(t, insertAfterNode) {
 			if owner := rovingTabOwner(insertAfterNode); owner != nil {
 				insertAfterNode = owner
 			}

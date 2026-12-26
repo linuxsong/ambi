@@ -651,7 +651,7 @@ func nodeHasPointerHandler(n *RenderNode) bool {
 }
 
 func nodeEligibleForPointer(n *RenderNode) bool {
-	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(n) {
+	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOwnOverlay(n) {
 		return false
 	}
 	geom := eventGeometryNode(n)

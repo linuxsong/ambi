@@ -16,7 +16,7 @@ func isOverlayInteractive(t *treeStore, ovNode *RenderNode) bool {
 	if !isOverlayHostCandidate(t, ovNode) {
 		return false
 	}
-	if ovNode.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(ovNode) {
+	if ovNode.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(t, ovNode) {
 		return false
 	}
 	ov := ovNode.overlayCold()
@@ -54,20 +54,28 @@ func releaseReservedOverlay(n *RenderNode) {
 
 // overlayHigherPriority defines the single strict weak ordering shared across
 // LIFO dismiss dispatch, Escape target selection, and overlay focus stack order:
-// modal layers first, then higher openSeq, then higher declaration index.
+// modalRank descending, attached children above their owning modal, openSeq
+// descending, then declaration index descending.
 func overlayHigherPriority(a, b *RenderNode, idxA, idxB int) bool {
 	ovA, ovB := a.overlayCold(), b.overlayCold()
-	modalA := ovA != nil && ovA.spec.modal
-	modalB := ovB != nil && ovB.spec.modal
-	if modalA != modalB {
-		return modalA
-	}
+	var rankA, rankB uint8
+	var attachedA, attachedB bool
 	var seqA, seqB uint64
 	if ovA != nil {
+		rankA = ovA.modalRank
+		attachedA = ovA.isAttachedChild()
 		seqA = ovA.openSeq
 	}
 	if ovB != nil {
+		rankB = ovB.modalRank
+		attachedB = ovB.isAttachedChild()
 		seqB = ovB.openSeq
+	}
+	if rankA != rankB {
+		return rankA > rankB
+	}
+	if attachedA != attachedB {
+		return attachedA
 	}
 	if seqA != seqB {
 		return seqA > seqB
@@ -110,13 +118,29 @@ func collectActiveOverlaysLIFO(t *treeStore, dst *[maxActiveOverlays]NodeID) []N
 	return dst[:n]
 }
 
-func resolveTriggerTargetNode(t *treeStore, triggerRef *Ref, triggerNode NodeID, excludeOverlay *RenderNode) *RenderNode {
+func resolveTriggerTargetNodeWithRefs(
+	t *treeStore,
+	triggerRef *Ref,
+	triggerNode NodeID,
+	excludeOverlay *RenderNode,
+	useFrameRefs bool,
+	frameRefs map[*Ref]NodeID,
+	ovPendingRefs map[*Ref]NodeID,
+) *RenderNode {
 	if t == nil {
 		return nil
 	}
 	var targetID NodeID
 	if triggerRef != nil {
-		targetID = t.refs[triggerRef]
+		if useFrameRefs {
+			if id, ok := ovPendingRefs[triggerRef]; ok {
+				targetID = id
+			} else {
+				targetID = frameRefs[triggerRef]
+			}
+		} else {
+			targetID = t.refs[triggerRef]
+		}
 	} else if triggerNode != 0 {
 		targetID = triggerNode
 		if t.arena.isVerifyArena {
@@ -140,7 +164,17 @@ func resolveTriggerTargetNode(t *treeStore, triggerRef *Ref, triggerNode NodeID,
 	return trig
 }
 
-func resolveOverlayTriggerNode(t *treeStore, ovNode *RenderNode) *RenderNode {
+func resolveTriggerTargetNode(t *treeStore, triggerRef *Ref, triggerNode NodeID, excludeOverlay *RenderNode) *RenderNode {
+	return resolveTriggerTargetNodeWithRefs(t, triggerRef, triggerNode, excludeOverlay, false, nil, nil)
+}
+
+func resolveOverlayTriggerNodeWithRefs(
+	t *treeStore,
+	ovNode *RenderNode,
+	useFrameRefs bool,
+	frameRefs map[*Ref]NodeID,
+	ovPendingRefs map[*Ref]NodeID,
+) *RenderNode {
 	if t == nil || ovNode == nil {
 		return nil
 	}
@@ -148,7 +182,11 @@ func resolveOverlayTriggerNode(t *treeStore, ovNode *RenderNode) *RenderNode {
 	if ov == nil {
 		return nil
 	}
-	return resolveTriggerTargetNode(t, ov.spec.triggerRef, ov.spec.triggerNode, ovNode)
+	return resolveTriggerTargetNodeWithRefs(t, ov.spec.triggerRef, ov.spec.triggerNode, ovNode, useFrameRefs, frameRefs, ovPendingRefs)
+}
+
+func resolveOverlayTriggerNode(t *treeStore, ovNode *RenderNode) *RenderNode {
+	return resolveOverlayTriggerNodeWithRefs(t, ovNode, false, nil, nil)
 }
 
 func appendUniqueLiveOverlay(t *treeStore, dst *[maxActiveOverlays]NodeID, n int, id NodeID) int {
@@ -163,10 +201,19 @@ func appendUniqueLiveOverlay(t *treeStore, dst *[maxActiveOverlays]NodeID, n int
 	return n + 1
 }
 
-// walkOverlayAncestors performs a zero-allocation cycle-safe BFS from start's
-// direct enclosing overlay outward across three ownership edges: logical parent
-// overlay, anchorHostOverlay, and Trigger's enclosing overlay.
-func walkOverlayAncestors(t *treeStore, start *RenderNode, dst *[maxActiveOverlays]NodeID) []NodeID {
+// walkOverlayAncestorsWithRefs performs a zero-allocation cycle-safe BFS from
+// start's direct enclosing overlay outward across three ownership edges:
+// logical parent overlay, anchorHostOverlay, and Trigger's enclosing overlay.
+// When useFrameRefs is true, TriggerRef resolution reads strictly from
+// ovPendingRefs -> frameRefs without falling back to uncommitted treeStore.refs.
+func walkOverlayAncestorsWithRefs(
+	t *treeStore,
+	start *RenderNode,
+	useFrameRefs bool,
+	frameRefs map[*Ref]NodeID,
+	ovPendingRefs map[*Ref]NodeID,
+	dst *[maxActiveOverlays]NodeID,
+) []NodeID {
 	if t == nil || start == nil {
 		return dst[:0]
 	}
@@ -186,13 +233,19 @@ func walkOverlayAncestors(t *treeStore, start *RenderNode, dst *[maxActiveOverla
 		if ov := curOv.overlayCold(); ov != nil && ov.anchorHostOverlay.Valid() {
 			n = appendUniqueLiveOverlay(t, dst, n, ov.anchorHostOverlay)
 		}
-		if trig := resolveOverlayTriggerNode(t, curOv); trig != nil {
+		if trig := resolveOverlayTriggerNodeWithRefs(t, curOv, useFrameRefs, frameRefs, ovPendingRefs); trig != nil {
 			if tOv := enclosingOverlay(trig); tOv != nil {
 				n = appendUniqueLiveOverlay(t, dst, n, tOv.id)
 			}
 		}
 	}
 	return dst[:n]
+}
+
+// walkOverlayAncestors performs a zero-allocation cycle-safe BFS from start's
+// direct enclosing overlay outward across three ownership edges.
+func walkOverlayAncestors(t *treeStore, start *RenderNode, dst *[maxActiveOverlays]NodeID) []NodeID {
+	return walkOverlayAncestorsWithRefs(t, start, false, nil, nil, dst)
 }
 
 func (r *inputRouter) nextActionEpoch() uint64 {

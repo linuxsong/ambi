@@ -251,6 +251,15 @@ func (h *Headless) FocusVisible() bool {
 	return h.handle.FocusVisible()
 }
 
+// ModalActive reports whether the window currently has an active independent
+// modal overlay. It returns false for nil, zero-value, or closed windows.
+func (h *Headless) ModalActive() bool {
+	if h.isNil() {
+		return false
+	}
+	return h.handle.ModalActive()
+}
+
 // Focus queues a programmatic focus request (with focusVisible=true) without
 // automatically running a frame. Call Frame or Settle to commit the transition.
 func (h *Headless) Focus(id core.NodeID) {

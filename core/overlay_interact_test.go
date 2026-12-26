@@ -152,24 +152,24 @@ func TestOverlayInteractSpecValidationAndHotReload(t *testing.T) {
 			wantErr    error
 		}{
 			{
-				name: "invalid_placement_beats_deferred_modal",
+				name: "invalid_placement_beats_deferred_surface_policy",
 				spec: OverlaySpec{
-					Placement: OverlayPlacement(9),
-					Modal:     true,
+					Placement:     OverlayPlacement(9),
+					SurfacePolicy: OverlayNativeIfAvailable,
 				},
 				wantCode:   ovRejectInvalidPlacement,
 				wantDetail: 9,
 				wantErr:    errOverlayInvalidPlacement,
 			},
 			{
-				name: "deferred_modal_beats_conflicting_trigger",
+				name: "deferred_surface_policy_beats_conflicting_trigger",
 				spec: OverlaySpec{
-					Modal:       true,
-					TriggerRef:  trigRef,
-					TriggerNode: 42,
+					SurfacePolicy: OverlayNativeIfAvailable,
+					TriggerRef:    trigRef,
+					TriggerNode:   42,
 				},
 				wantCode:   ovRejectDeferredField,
-				wantDetail: ovFieldModal,
+				wantDetail: ovFieldSurfacePolicy,
 				wantErr:    errOverlayDeferredField,
 			},
 			{

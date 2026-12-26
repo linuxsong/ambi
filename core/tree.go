@@ -125,6 +125,39 @@ func (s *nodeSubscriber) commitRecord() {
 	s.state = computedClean
 }
 
+// commitRecordMergeOnPanic preserves all existing subscriptions while merging
+// newly recorded reads collected before a catchable panic so invalidated
+// dependencies (such as a panicking Computed) can still wake future probes.
+func (s *nodeSubscriber) commitRecordMergeOnPanic() {
+	if !s.recording {
+		return
+	}
+	s.recording = false
+	next := s.nextReads.reads
+	for _, newRec := range next {
+		updated := false
+		for i := range s.deps {
+			if s.deps[i].dep == newRec.dep {
+				s.deps[i].version = newRec.version
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			newRec.dep.depSubscribe(s)
+			s.deps = append(s.deps, newRec)
+		}
+	}
+	clear(next)
+	s.nextReads.reads = next[:0]
+	if s.nextReads.index != nil {
+		clear(s.nextReads.index)
+	}
+	s.nextReads.readScope = false
+	s.nextReads.stillMoving = false
+	s.state = computedClean
+}
+
 func (s *nodeSubscriber) abortRecord() {
 	if !s.recording {
 		return
@@ -429,6 +462,8 @@ type treeStore struct {
 	globalKeys         map[scopedGlobalKey]NodeID
 	overlays           []NodeID
 	overlayHostCount   int
+	nextOverlayOpenSeq uint64
+	activeModalID      NodeID
 	refs               map[*Ref]NodeID
 	verifySourceTree   *treeStore
 	verifyMainToRef    map[NodeID]NodeID
@@ -577,6 +612,7 @@ func (t *treeStore) clearOverlays() {
 		return
 	}
 	t.overlays = nil
+	t.activeModalID = 0
 }
 
 func (t *treeStore) removeOverlayID(id NodeID) {
@@ -589,6 +625,53 @@ func (t *treeStore) removeOverlayID(id NodeID) {
 	}
 	copy(t.overlays[idx:], t.overlays[idx+1:])
 	t.overlays = t.overlays[:len(t.overlays)-1]
+	if t.activeModalID == id {
+		t.recomputeActiveModalID()
+	}
+}
+
+func (t *treeStore) recomputeActiveModalID() {
+	var bestID NodeID
+	var bestRank uint8
+	for _, ovID := range t.overlays {
+		ov := t.arena.resolve(ovID).overlayCold()
+		if ov != nil && ov.isIndependentModal() && ov.modalRank >= bestRank {
+			bestRank = ov.modalRank
+			bestID = ovID
+		}
+	}
+	t.activeModalID = bestID
+}
+
+func activeModalNode(t *treeStore) *RenderNode {
+	if t == nil || !t.activeModalID.Valid() {
+		return nil
+	}
+	n := t.arena.resolve(t.activeModalID)
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 {
+		return nil
+	}
+	ov := n.overlayCold()
+	if ov == nil || !ov.isIndependentModal() {
+		return nil
+	}
+	return n
+}
+
+func activeFaultEscapeCloseNode(t *treeStore) (topModal, closeBtn *RenderNode) {
+	topModal = activeModalNode(t)
+	if topModal == nil {
+		return nil, nil
+	}
+	ov := topModal.overlayCold()
+	if ov == nil || !ov.faultActive {
+		return nil, nil
+	}
+	closeBtn = overlayFaultCloseChild(topModal)
+	if closeBtn == nil || closeBtn.flags&(flagDead|flagHidden) != 0 {
+		return nil, nil
+	}
+	return topModal, closeBtn
 }
 
 func enclosingOverlay(n *RenderNode) *RenderNode {
@@ -635,17 +718,28 @@ func nodeInInactiveOverlay(n *RenderNode) bool {
 	return false
 }
 
-func nodeBlockedByOverlay(n *RenderNode) bool {
+func nodeBlockedByOwnOverlay(n *RenderNode) bool {
+	ignorePassThrough := false
 	for cur := n; cur != nil; cur = cur.parentPtr {
 		if !cur.isOverlayHost() {
 			continue
 		}
 		ov := cur.overlayCold()
-		if ov == nil || ov.state != overlayActive || ov.spec.passThrough {
+		if ov == nil || ov.state != overlayActive {
 			return true
+		}
+		if ov.spec.passThrough && !ignorePassThrough {
+			return true
+		}
+		if ov.isIndependentModal() {
+			ignorePassThrough = true
 		}
 	}
 	return false
+}
+
+func nodeBlockedByOverlay(t *treeStore, n *RenderNode) bool {
+	return nodeBlockedByOwnOverlay(n) || nodeBlockedByModalOverlay(t, n)
 }
 
 func isSameLayerDescendantOrSelf(n, ancestor *RenderNode) bool {

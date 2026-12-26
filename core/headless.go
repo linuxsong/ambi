@@ -30,26 +30,25 @@ var (
 
 // Window owns a retained node tree, four-stage frame pipeline, and exported scene.
 type Window struct {
-	id                 uint64
-	app                *App
-	pipeline           *framePipeline
-	fonts              *text.FontSystem
-	active             bool
-	hidden             bool
-	closed             bool
-	headless           bool
-	hideGen            uint64
-	nextOverlayOpenSeq uint64
-	onNeedsFrame       atomic.Pointer[func()]
-	input              inputRouter
-	focus              focusState
-	timers             timerQueue
-	async              windowAsyncState
-	closeSelf          func()
-	errLedger          errorLedger
-	mountedActions     map[string]windowAction
-	announcements      []Announcement
-	scroll             scrollWindowState
+	id             uint64
+	app            *App
+	pipeline       *framePipeline
+	fonts          *text.FontSystem
+	active         bool
+	hidden         bool
+	closed         bool
+	headless       bool
+	hideGen        uint64
+	onNeedsFrame   atomic.Pointer[func()]
+	input          inputRouter
+	focus          focusState
+	timers         timerQueue
+	async          windowAsyncState
+	closeSelf      func()
+	errLedger      errorLedger
+	mountedActions map[string]windowAction
+	announcements  []Announcement
+	scroll         scrollWindowState
 }
 
 func (w *Window) setOnNeedsFrame(fn func()) {
@@ -1239,6 +1238,13 @@ func (hc *headlessCore) FocusVisible() bool {
 		return false
 	}
 	return hc.win.focus.focusVisible
+}
+
+func (hc *headlessCore) ModalActive() bool {
+	if hc.isClosed() || hc.win.pipeline == nil {
+		return false
+	}
+	return activeModalNode(hc.win.pipeline.tree) != nil
 }
 
 func (hc *headlessCore) Focus(id uint64) {

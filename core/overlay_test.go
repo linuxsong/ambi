@@ -384,9 +384,7 @@ func TestOverlayFailClosedLimitsAndVerifyGuard(t *testing.T) {
 			spec    OverlaySpec
 			wantErr error
 		}{
-			{"modal", OverlaySpec{Modal: true}, errOverlayDeferredField},
-			{"scrim_without_modal", OverlaySpec{Scrim: true}, errOverlayDeferredField},
-			{"trap_focus", OverlaySpec{TrapFocus: true}, errOverlayDeferredField},
+			{"scrim_without_modal", OverlaySpec{Scrim: true}, errOverlayScrimRequiresModal},
 			{"surface_policy", OverlaySpec{SurfacePolicy: OverlayNativeIfAvailable}, errOverlayDeferredField},
 			{"invalid_placement", OverlaySpec{Placement: OverlayPlacement(99)}, errOverlayInvalidPlacement},
 			{"invalid_surface_policy", OverlaySpec{SurfacePolicy: OverlaySurfacePolicy(99)}, errOverlayInvalidSurfacePolicy},
@@ -396,6 +394,7 @@ func TestOverlayFailClosedLimitsAndVerifyGuard(t *testing.T) {
 			{"missing_on_dismiss_outside", OverlaySpec{DismissOnOutsideClick: true}, errOverlayMissingOnDismiss},
 			{"missing_on_dismiss_escape", OverlaySpec{DismissOnEscape: true}, errOverlayMissingOnDismiss},
 			{"missing_on_dismiss_consume", OverlaySpec{ConsumeOutsideClick: true}, errOverlayMissingOnDismiss},
+			{"passthrough_modal", OverlaySpec{PassThrough: true, Modal: true}, errOverlayPassThroughConflict},
 			{"passthrough_focus_on_open", OverlaySpec{PassThrough: true, FocusOnOpen: true}, errOverlayPassThroughConflict},
 			{"passthrough_restore_focus", OverlaySpec{PassThrough: true, RestoreFocus: true}, errOverlayPassThroughConflict},
 			{"passthrough_consume_outside", OverlaySpec{PassThrough: true, DismissOnOutsideClick: true, ConsumeOutsideClick: true, OnDismiss: noopDismiss}, errOverlayPassThroughConflict},
@@ -3467,7 +3466,7 @@ func TestOverlayR2Regressions(t *testing.T) {
 					Content: func(*Cx) Element {
 						el := Div().Ref(refs[idx]).Style(NewStyle().Width(20).Height(10).Build())
 						if idx == depth-1 {
-							if leaf.Modal {
+							if leaf.SurfacePolicy != OverlayInWindow {
 								el = el.Child(Overlay(child))
 							} else if leaf.Content == nil {
 								el = el.Child(Overlay(child))
@@ -3489,7 +3488,7 @@ func TestOverlayR2Regressions(t *testing.T) {
 			return Column(children...)
 		}
 		hcInvSpec := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Root: makeDeepNested(8, OverlaySpec{Modal: true, Content: func(*Cx) Element { return Div() }}),
+			Root: makeDeepNested(8, OverlaySpec{SurfacePolicy: OverlayNativeIfAvailable, Content: func(*Cx) Element { return Div() }}),
 		})
 		assertNoVerifyErr(t, hcInvSpec)
 		if !slices.ContainsFunc(hcInvSpec.Errors(), func(e error) bool { return errors.Is(e, errOverlayDeferredField) }) {

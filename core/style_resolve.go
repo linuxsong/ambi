@@ -70,7 +70,7 @@ func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme 
 				return p.collectFailedAncestors(bn.parentPtr, stopAt, routedErr)
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, seedMode, nil, tx); fbErr != nil {
+			if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, seedMode, nil, tx, faultModalCaptureCtx{}); fbErr != nil {
 				curNode = bn.parentPtr
 				curErr = fbErr
 				continue

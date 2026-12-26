@@ -353,7 +353,7 @@ func (r *inputRouter) syncActiveFlag(id NodeID) bool {
 	}
 	if want {
 		n.flags |= flagHasActive
-		if nodeEligibleForPointer(n) && !n.hasStaticStyleOnly() {
+		if nodeEligibleForPointer(t, n) && !n.hasStaticStyleOnly() {
 			t.markDirty(n, dirtyStyle)
 		}
 		return false
@@ -393,7 +393,7 @@ func (r *inputRouter) setHoverFlag(id NodeID) {
 		return
 	}
 	n.flags |= flagHasHover
-	if nodeEligibleForPointer(n) && !n.hasStaticStyleOnly() {
+	if nodeEligibleForPointer(t, n) && !n.hasStaticStyleOnly() {
 		t.markDirty(n, dirtyStyle)
 	}
 }
@@ -670,8 +670,8 @@ func nodeHasPointerHandler(n *RenderNode) bool {
 	return ic.onPointer != nil || hasNonNilPointerWrapper(ic.wrapPointers)
 }
 
-func nodeEligibleForPointer(n *RenderNode) bool {
-	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(n) {
+func nodeEligibleForPointer(t *treeStore, n *RenderNode) bool {
+	if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(t, n) {
 		return false
 	}
 	geom := eventGeometryNode(n)
@@ -913,7 +913,9 @@ func (w *Window) dispatchPointerSync(ev PointerEvent) (deferred bool) {
 
 func (r *inputRouter) dispatchPointerDown(ev PointerEvent) {
 	r.win.focus.lastInputKeyboard = false
-	r.escapeConsumedByOverlay = false
+	if r.activeActionEpoch == 0 {
+		r.escapeConsumedByOverlay = false
+	}
 	epoch := r.nextActionEpoch()
 	prevEpoch := r.pushActionEpoch(epoch)
 	defer r.popActionEpoch(prevEpoch)
@@ -948,7 +950,7 @@ func (w *Window) capturePointer(target NodeID, pointerID PointerID, onLost func(
 		return CaptureHandle{}
 	}
 	t := r.tree()
-	if t == nil || !target.Valid() || !nodeEligibleForPointer(t.arena.resolve(target)) {
+	if t == nil || !target.Valid() || !nodeEligibleForPointer(t, t.arena.resolve(target)) {
 		return CaptureHandle{}
 	}
 	if sess.capture.targetID.Valid() {
@@ -1064,7 +1066,7 @@ func (r *inputRouter) findClickTarget(chain []NodeID) NodeID {
 	}
 	for _, id := range slices.Backward(chain) {
 		n := t.arena.resolve(id)
-		if nodeEligibleForPointer(n) && hasClickOrActiveTarget(n) {
+		if nodeEligibleForPointer(t, n) && hasClickOrActiveTarget(n) {
 			return n.id
 		}
 	}
@@ -1343,7 +1345,7 @@ func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask PointerButton
 	r.activeButton = ev.Button
 	if t := r.tree(); t != nil {
 		n := t.arena.resolve(capTarget)
-		if nodeEligibleForPointer(n) && nodeHasPointerHandler(n) {
+		if nodeEligibleForPointer(t, n) && nodeHasPointerHandler(n) {
 			r.recordDownNotified(ev.PointerID, ev.Type, btnIdx, capTarget)
 		}
 	}
@@ -1408,7 +1410,7 @@ func (r *inputRouter) enterTouchImplicitChain(ev PointerEvent, buttons PointerBu
 		}
 		t := r.tree()
 		n := t.arena.resolve(id)
-		if !nodeEligibleForPointer(n) {
+		if !nodeEligibleForPointer(t, n) {
 			continue
 		}
 		r.pointers[sessIdx].implicitChain = append(r.pointers[sessIdx].implicitChain, id)
@@ -1573,7 +1575,7 @@ func (r *inputRouter) dispatchPendingContextMenuOnUp(sec contextMenuPending, ev 
 	}
 	upHit := r.hitTestEnabled(ev.Position)
 	anchorNode := t.arena.resolve(sec.anchorID)
-	if upHit == nil || !nodeEligibleForPointer(anchorNode) {
+	if upHit == nil || !nodeEligibleForPointer(t, anchorNode) {
 		return false
 	}
 	var upBuf [nodeChainStackCap]NodeID
@@ -1656,7 +1658,7 @@ func (r *inputRouter) dispatchClickAndDoubleClick(press buttonPress, ev PointerE
 	}
 	upHit := r.hitTestEnabled(ev.Position)
 	targetNode := t.arena.resolve(press.targetID)
-	if upHit == nil || !nodeEligibleForPointer(targetNode) || !isSameLayerDescendantOrSelf(upHit, targetNode) {
+	if upHit == nil || !nodeEligibleForPointer(t, targetNode) || !isSameLayerDescendantOrSelf(upHit, targetNode) {
 		return
 	}
 	r.lastClick = clickRecord{
@@ -1672,7 +1674,7 @@ func (r *inputRouter) dispatchClickAndDoubleClick(press buttonPress, ev PointerE
 		return
 	}
 	targetNode = t.arena.resolve(press.targetID)
-	if !nodeEligibleForPointer(targetNode) || targetNode.cold == nil || targetNode.cold.interact == nil || targetNode.cold.interact.onDoubleClick == nil {
+	if !nodeEligibleForPointer(t, targetNode) || targetNode.cold == nil || targetNode.cold.interact == nil || targetNode.cold.interact.onDoubleClick == nil {
 		return
 	}
 	fn := targetNode.cold.interact.onDoubleClick
@@ -1956,7 +1958,7 @@ func (r *inputRouter) syncHoverChain(id PointerID, typ PointerType, primary bool
 		}
 		t := r.tree()
 		n := t.arena.resolve(nid)
-		if !nodeEligibleForPointer(n) {
+		if !nodeEligibleForPointer(t, n) {
 			continue
 		}
 		r.hoverChain = append(r.hoverChain, nid)
@@ -2029,7 +2031,7 @@ func (r *inputRouter) dispatchChainPointer(chain []NodeID, ev PointerEvent, down
 			return false
 		}
 		n := t.arena.resolve(id)
-		if !nodeEligibleForPointer(n) || !nodeHasPointerHandler(n) {
+		if !nodeEligibleForPointer(t, n) || !nodeHasPointerHandler(n) {
 			continue
 		}
 		if downBtnIdx >= 0 {
@@ -2048,7 +2050,7 @@ func (r *inputRouter) dispatchSinglePointer(id NodeID, ev PointerEvent) {
 		return
 	}
 	n := t.arena.resolve(id)
-	if !nodeEligibleForPointer(n) || !nodeHasPointerHandler(n) {
+	if !nodeEligibleForPointer(t, n) || !nodeHasPointerHandler(n) {
 		return
 	}
 	r.invokeNodePointer(t, n, ev)
@@ -2194,7 +2196,7 @@ func (r *inputRouter) retireOnCommit(_ *RenderNode) {
 			r.lastClick = clickRecord{}
 		} else {
 			n := t.arena.resolve(r.lastClick.targetID)
-			if !nodeEligibleForPointer(n) || !hasClickOrActiveTarget(n) {
+			if !nodeEligibleForPointer(t, n) || !hasClickOrActiveTarget(n) {
 				r.lastClick = clickRecord{}
 			}
 		}
@@ -2262,7 +2264,7 @@ func compactEligibleChain(chainPtr *[]NodeID, t *treeStore) {
 	chain := *chainPtr
 	kept := chain[:0]
 	for _, nid := range chain {
-		if nodeEligibleForPointer(t.arena.resolve(nid)) {
+		if nodeEligibleForPointer(t, t.arena.resolve(nid)) {
 			kept = append(kept, nid)
 		}
 	}
@@ -2277,7 +2279,7 @@ func (r *inputRouter) retireSessionCapture(batch retireBatch, s *pointerSession,
 	n := t.arena.resolve(s.capture.targetID)
 	preSnap, hadSnap := r.lookupPreFrameSnapshot(s.capture.targetID)
 	droppedHandler := hadSnap && preSnap.hasPointerHandler() && !nodeHasPointerHandler(n)
-	if nodeEligibleForPointer(n) && !droppedHandler {
+	if nodeEligibleForPointer(t, n) && !droppedHandler {
 		return batch
 	}
 	capInfo := s.capture
@@ -2303,7 +2305,7 @@ func (r *inputRouter) retireSessionPresses(batch retireBatch, s *pointerSession,
 		p := &s.presses[b]
 		if p.targetID.Valid() {
 			n := t.arena.resolve(p.targetID)
-			if !nodeEligibleForPointer(n) || !hasClickOrActiveTarget(n) {
+			if !nodeEligibleForPointer(t, n) || !hasClickOrActiveTarget(n) {
 				batch.flags = appendUniqueID(batch.flags, p.targetID)
 				p.active = false
 				p.targetID = 0
@@ -2313,7 +2315,7 @@ func (r *inputRouter) retireSessionPresses(batch retireBatch, s *pointerSession,
 		kept := p.downNotified[:0]
 		for _, id := range p.downNotified {
 			n := t.arena.resolve(id)
-			if nodeEligibleForPointer(n) && nodeHasPointerHandler(n) {
+			if nodeEligibleForPointer(t, n) && nodeHasPointerHandler(n) {
 				kept = append(kept, id)
 				continue
 			}
@@ -2344,7 +2346,7 @@ func (r *inputRouter) retireChainSlice(
 	// Collect Leave obligations inner-to-outer before compacting the chain.
 	for _, nid := range slices.Backward(chain) {
 		n := t.arena.resolve(nid)
-		if !nodeEligibleForPointer(n) {
+		if !nodeEligibleForPointer(t, n) {
 			if trackHover {
 				batch.clearedHover = appendUniqueID(batch.clearedHover, nid)
 			}
@@ -2607,7 +2609,7 @@ func (r *inputRouter) buildLostClosure(ob lostObligation) func() {
 		}
 		t := w.input.tree()
 		if ob.livePref && t != nil {
-			if n := t.arena.resolve(ob.targetID); nodeEligibleForPointer(n) {
+			if n := t.arena.resolve(ob.targetID); nodeEligibleForPointer(t, n) {
 				cx, depth := w.input.pushEventCx(t, n, w.input.eventNow())
 				defer w.input.popEventCx(depth)
 				ob.onLost(cx)
@@ -2627,7 +2629,7 @@ func (r *inputRouter) enqueueLostObligation(ob lostObligation) {
 func (r *inputRouter) deliverDeferredPointer(frozen frozenInteractNode, ev PointerEvent, livePref bool) {
 	t := r.tree()
 	if livePref && t != nil {
-		if n := t.arena.resolve(frozen.id); nodeEligibleForPointer(n) && nodeHasPointerHandler(n) {
+		if n := t.arena.resolve(frozen.id); nodeEligibleForPointer(t, n) && nodeHasPointerHandler(n) {
 			r.invokeNodePointer(t, n, ev)
 			return
 		}

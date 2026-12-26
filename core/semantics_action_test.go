@@ -679,66 +679,104 @@ func TestSemanticActionDE1TriStateGateMatrix(t *testing.T) {
 	t.Run("T13_to_T15_modal_priority_nested_ownership_and_dismiss_close", func(t *testing.T) {
 		t.Parallel()
 		modalAnchorRef := NewRef()
+		showModal := NewState(true)
 		subClicked := 0
 		nonModalDismissed := false
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		modalDismissed := false
+		modalSibDismissed := false
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
 			Width:  400,
 			Height: 300,
-			Root: Column(
-				WithSemantics(NewSemantics().Role(RoleButton).Expanded(true).OnExpand(func(*Cx, bool) {}).Build(),
-					Div().ID("main-exp").Style(NewStyle().Width(60).Height(24).Build()),
-				),
-				// Non-modal dismissible overlay that must NOT be touched when modal blocks main-exp.
-				Overlay(OverlaySpec{
-					Position:              &Point{X: 10, Y: 100},
-					DismissOnOutsideClick: true,
-					OnDismiss:             func(*Cx) { nonModalDismissed = true },
-					Content:               func(*Cx) Element { return Div().ID("non-modal") },
-				}),
-				// Active overlay promoted to modal via white-box state for M1.3b-2c gate verification.
-				Overlay(OverlaySpec{
-					Position: &Point{X: 120, Y: 40},
-					Content: func(*Cx) Element {
-						return Div().ID("modal-body").Ref(modalAnchorRef).Style(NewStyle().Width(100).Height(60).Build())
-					},
-				}),
-				// Non-modal child overlay anchored inside the modal overlay (owned by modal via walkOverlayAncestors).
-				Overlay(OverlaySpec{
-					AnchorRef: modalAnchorRef,
-					Content: func(*Cx) Element {
-						return WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) { subClicked++ }).Build(),
-							Div().ID("modal-sub-btn").Style(NewStyle().Width(60).Height(24).Build()),
-						)
-					},
-				}),
-			),
+			Root: Func(func(cx *Cx) Element {
+				var modalEl, sibPopEl, subEl Element
+				if showModal.Get(cx) {
+					modalEl = Overlay(OverlaySpec{
+						Modal:                 true,
+						Scrim:                 true,
+						DismissOnOutsideClick: true,
+						OnDismiss:             func(*Cx) { modalDismissed = true },
+						Content: func(*Cx) Element {
+							return Div().ID("modal-body").Ref(modalAnchorRef).Style(NewStyle().Width(100).Height(60).Build())
+						},
+					})
+					// Sibling dismissible non-modal overlay owned by modal (same modal domain -> dismissed when modal-sub-btn runs).
+					sibPopEl = Overlay(OverlaySpec{
+						AnchorRef:             modalAnchorRef,
+						DismissOnOutsideClick: true,
+						OnDismiss:             func(*Cx) { modalSibDismissed = true },
+						Content: func(*Cx) Element {
+							return Div().ID("modal-sib-pop").Style(NewStyle().Width(60).Height(24).Build())
+						},
+					})
+					// Non-modal child overlay anchored inside the modal overlay (owned by modal via ownerModalID / walkOverlayAncestors).
+					subEl = Overlay(OverlaySpec{
+						AnchorRef: modalAnchorRef,
+						Content: func(*Cx) Element {
+							return WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) { subClicked++ }).Build(),
+								Div().ID("modal-sub-btn").Style(NewStyle().Width(60).Height(24).Build()),
+							)
+						},
+					})
+				}
+				return Column(
+					WithSemantics(NewSemantics().Role(RoleButton).Expanded(true).OnExpand(func(*Cx, bool) {}).Build(),
+						Div().ID("main-exp").Style(NewStyle().Width(60).Height(24).Build()),
+					),
+					// Main-tree non-modal dismissible overlay blocked under the active modal: must NOT be touched while modal is open.
+					Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 100},
+						DismissOnOutsideClick: true,
+						OnDismiss:             func(*Cx) { nonModalDismissed = true },
+						Content:               func(*Cx) Element { return Div().ID("non-modal").Style(NewStyle().Width(40).Height(20).Build()) },
+					}),
+					modalEl,
+					sibPopEl,
+					subEl,
+				)
+			}),
 		})
-		defer hc.Close()
+		assertNoVerifyErr(t, hc)
 
-		// Inject active modal flag on the middle overlay host (index 1 in tree.overlays).
-		tree := hc.win.pipeline.tree
-		modalOv := tree.arena.resolve(tree.overlays[1])
-		modalOv.overlayCold().spec.modal = true
-
-		// T13: modal barrier has strict priority over idempotency, returning false with zero side effects on non-modal overlay.
+		// T13: modal barrier has strict priority over idempotency, clears exported actions on blocked main-tree nodes,
+		// and returns false with zero side effects on underlying overlays.
+		sem, _ := hc.SemanticTree().(*SemanticTree)
+		if sn, ok := sem.Find("main-exp"); !ok || sn.ActionCount() != 0 {
+			t.Fatalf("T13: blocked main-exp must export 0 actions while modal is active, got ok=%v count=%d", ok, sn.ActionCount())
+		}
 		if hc.win.performSemanticAction("main-exp", "expand", "") {
 			t.Fatal("T13: modal overlay must block even idempotent expand on main tree")
 		}
-		if nonModalDismissed {
-			t.Fatal("T13: modal barrier must be zero-side-effect and never dismiss non-modal overlays")
+		if nonModalDismissed || modalDismissed || modalSibDismissed {
+			t.Fatalf("T13: modal barrier must be zero-side-effect: nonModal=%v modal=%v modalSib=%v",
+				nonModalDismissed, modalDismissed, modalSibDismissed)
 		}
 
-		// T14: non-modal child overlay owned by modal overlay is NOT falsely blocked by its modal ancestor.
+		// T14: non-modal child overlay owned by modal overlay is NOT blocked by its modal ancestor;
+		// activating it dismisses sibling non-modal overlay in the same modal domain while keeping both the owning modal
+		// and modal-blocked underlying main-tree overlays untouched.
 		if !hc.win.performSemanticAction("modal-sub-btn", "activate", "") || subClicked != 1 {
 			t.Fatalf("T14: child overlay inside modal was falsely blocked: subClicked=%d", subClicked)
 		}
-		// nonModalDismissed was dismissed as an unrelated outside-dismiss overlay when modal-sub-btn ran.
-		if !nonModalDismissed {
-			t.Fatal("T14: unrelated outside-dismiss overlay should be dismissed when modal child runs")
+		if modalDismissed {
+			t.Fatal("T14: activating owned child overlay must NOT dismiss its owning modal")
+		}
+		if nonModalDismissed {
+			t.Fatal("T14: modal-blocked underlying non-modal overlay must NOT be dismissed while modal is active")
+		}
+		if !modalSibDismissed {
+			t.Fatal("T14: sibling dismissible overlay in the same modal domain must be dismissed")
+		}
+
+		// Closing modal invalidates main-tree semantic cache and restores exported actions with Oracle parity.
+		showModal.Set(false)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		sem, _ = hc.SemanticTree().(*SemanticTree)
+		if sn, ok := sem.Find("main-exp"); !ok || sn.ActionCount() == 0 {
+			t.Fatalf("T14: closing modal must restore main-exp semantic actions, got ok=%v count=%d", ok, sn.ActionCount())
 		}
 
 		// T15: OnDismiss closing the window revokes dispatch cleanly and returns false.
-		modalOv.overlayCold().spec.modal = false
 		var hcClose *headlessCore
 		btnRan := false
 		hcClose = newHeadlessCore(corebridge.HeadlessConfig{
@@ -983,6 +1021,249 @@ func TestSemanticActionFIFOAndIdentityPreservation(t *testing.T) {
 		_ = hc.win.performSemanticAction("btn1", "activate", "")
 		if slices.Contains(seq, "inner-btn2") {
 			t.Fatalf("closed window must not execute deferred btn2: %v", seq)
+		}
+	})
+}
+
+func TestSemanticActionAndCrossLineModalConvergence(t *testing.T) {
+	t.Parallel()
+	plain := NewStyle().Width(80).Height(28).Build()
+
+	t.Run("stacked_modals_actions_and_semantic_blocking", func(t *testing.T) {
+		t.Parallel()
+		showM2 := NewState(true)
+		m1Clicks, m2Clicks := 0, 0
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			Root: Func(func(cx *Cx) Element {
+				var m2 Element
+				if showM2.Get(cx) {
+					m2 = Overlay(OverlaySpec{
+						Modal:               true,
+						Scrim:               true,
+						ConsumeOutsideClick: true,
+						Content: func(*Cx) Element {
+							return WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) { m2Clicks++ }).Build(),
+								Div().ID("m2-btn").Style(plain),
+							)
+						},
+					})
+				}
+				return Column(
+					Overlay(OverlaySpec{
+						Modal:               true,
+						Scrim:               true,
+						ConsumeOutsideClick: true,
+						Content: func(*Cx) Element {
+							return WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) { m1Clicks++ }).Build(),
+								Div().ID("m1-btn").Style(plain),
+							)
+						},
+					}),
+					m2,
+				)
+			}),
+		})
+		assertNoVerifyErr(t, hc)
+
+		// While M2 is topmost, M1 is blocked both in SemanticTree/AXTree export and performSemanticAction.
+		sem, _ := hc.SemanticTree().(*SemanticTree)
+		if m1, ok := sem.Find("m1-btn"); !ok || m1.ActionCount() != 0 {
+			t.Fatalf("lower modal m1-btn must export 0 actions under M2, got ok=%v count=%d", ok, m1.ActionCount())
+		}
+		if m2, ok := sem.Find("m2-btn"); !ok || !m2.HasAction("activate") {
+			t.Fatalf("top modal m2-btn must export activate, got ok=%v count=%d", ok, m2.ActionCount())
+		}
+		if hc.win.performSemanticAction("m1-btn", "activate", "") || m1Clicks != 0 {
+			t.Fatalf("lower modal m1-btn must be blocked by M2: m1Clicks=%d", m1Clicks)
+		}
+		if !hc.win.performSemanticAction("m2-btn", "activate", "") || m2Clicks != 1 {
+			t.Fatalf("top modal m2-btn must activate cleanly: m2Clicks=%d", m2Clicks)
+		}
+
+		// Dismissing M2 restores M1 exported actions and semantic activation with Oracle parity.
+		showM2.Set(false)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		sem, _ = hc.SemanticTree().(*SemanticTree)
+		if m1, ok := sem.Find("m1-btn"); !ok || !m1.HasAction("activate") {
+			t.Fatalf("M1 m1-btn must restore activate after M2 closes, got ok=%v count=%d", ok, m1.ActionCount())
+		}
+		if !hc.win.performSemanticAction("m1-btn", "activate", "") || m1Clicks != 1 {
+			t.Fatalf("M1 m1-btn must activate after M2 closes: m1Clicks=%d", m1Clicks)
+		}
+	})
+
+	t.Run("fault_modal_escape_close_semantic_activate_bypasses_attached_consume_popover", func(t *testing.T) {
+		t.Parallel()
+		fbAnchor := NewRef()
+		popDismissed := false
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			Root: Column(
+				ErrorBoundary(
+					func(*Cx) Element {
+						return Overlay(OverlaySpec{
+							Modal:   true,
+							Scrim:   true,
+							Content: func(*Cx) Element { panic("sem-fault-boom") },
+						})
+					},
+					func(error, func()) Element {
+						// Unfocusable fallback mounts shell-managed Close button AND anchors a ConsumeOutsideClick child popover.
+						return Div().Ref(fbAnchor).Style(plain).ID("fault-fb-body")
+					},
+				),
+				Overlay(OverlaySpec{
+					AnchorRef:             fbAnchor,
+					DismissOnOutsideClick: true,
+					ConsumeOutsideClick:   true,
+					OnDismiss:             func(*Cx) { popDismissed = true },
+					Content:               func(*Cx) Element { return Div().Style(plain).ID("fault-child-pop") },
+				}),
+			),
+		})
+		assertNoVerifyErr(t, hc)
+		if !hc.ModalActive() {
+			t.Fatal("expected active Topology B fault modal")
+		}
+		tree := hc.win.pipeline.tree
+		_, closeBtn := activeFaultEscapeCloseNode(tree)
+		if closeBtn == nil {
+			t.Fatal("expected shell-managed fault Close button")
+		}
+		// Verify shell-managed fault Close button is exported in SemanticTree with activate+focus actions.
+		sem, _ := hc.SemanticTree().(*SemanticTree)
+		var foundClose SemNode
+		var findByNodeID func(sn SemNode)
+		findByNodeID = func(sn SemNode) {
+			if foundClose.Valid() || !sn.Valid() {
+				return
+			}
+			if sn.NodeID() == closeBtn.id {
+				foundClose = sn
+				return
+			}
+			for i := range sn.ChildCount() {
+				findByNodeID(sn.Child(i))
+			}
+		}
+		findByNodeID(sem.Root())
+		if !foundClose.Valid() || !foundClose.HasAction("activate") || !foundClose.HasAction("focus") {
+			t.Fatalf("fault Close button must export activate+focus in SemanticTree, got valid=%v actions=%d",
+				foundClose.Valid(), foundClose.ActionCount())
+		}
+		// Dispatch semantic activate targeting closeBtn: must hit resolveSemanticOverlayGate's escapeCloseBtn
+		// fast-path, bypass attached ConsumeOutsideClick popover, and trigger fault modal escape!
+		r := &hc.win.input
+		r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		epoch := r.nextActionEpoch()
+		prevEpoch := r.pushActionEpoch(epoch)
+		activated := hc.win.dispatchSemanticAction(closeBtn.id, semActActivate, "", epoch)
+		r.popActionEpoch(prevEpoch)
+		r.leaveInputDispatch()
+		if !activated {
+			t.Fatal("semantic activate on fault Close button must succeed")
+		}
+		if popDismissed {
+			t.Fatal("escapeCloseBtn fast path must bypass attached popover outside-dismiss")
+		}
+		hc.Frame()
+		assertNoVerifyErr(t, hc)
+		if hc.ModalActive() {
+			t.Fatal("fault modal must dismiss to Forced after semantic Close activation")
+		}
+	})
+
+	t.Run("cross_line_modal_blocks_editable_text_and_scroll_wheel", func(t *testing.T) {
+		t.Parallel()
+		showModal := NewState(false)
+		bgEdit := NewTextFieldState("init")
+		modalEdit := NewTextFieldState("m")
+		bgScroll := NewScrollController()
+		tall := NewStyle().Width(160).Height(400).Build()
+		viewStyle := NewStyle().Width(180).Height(80).Build()
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			Root: Func(func(cx *Cx) Element {
+				var modalEl Element
+				if showModal.Get(cx) {
+					modalEl = Overlay(OverlaySpec{
+						Modal:               true,
+						Scrim:               true,
+						ConsumeOutsideClick: true,
+						FocusOnOpen:         true,
+						Content: func(*Cx) Element {
+							return EditableText(EditableTextSpec{State: modalEdit}).ID("modal-ed").Style(plain)
+						},
+					})
+				}
+				return Column(
+					EditableText(EditableTextSpec{State: bgEdit}).ID("bg-ed").Style(plain),
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: bgScroll,
+						Child:      Div().Style(tall),
+					}).ID("bg-scroll").Style(viewStyle),
+					modalEl,
+				)
+			}),
+		})
+		assertNoVerifyErr(t, hc)
+
+		// Focus background EditableText before modal opens.
+		bgEdInfo, err := hc.Inspect("bg-ed")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hc.Focus(bgEdInfo.NodeID)
+		hc.Settle()
+		hc.SendText("1")
+		hc.Settle()
+		if bgEdit.PeekText() != "init1" {
+			t.Fatalf("expected bgEdit updated before modal, got %q", bgEdit.PeekText())
+		}
+
+		// Open modal: FocusOnOpen moves focus into modal-ed, bg-ed is blocked, and bg-scroll rejects wheel.
+		showModal.Set(true)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		hc.SendText("2")
+		hc.Settle()
+		if bgEdit.PeekText() != "init1" || modalEdit.PeekText() != "m2" {
+			t.Fatalf("modal must redirect text input: bg=%q modal=%q", bgEdit.PeekText(), modalEdit.PeekText())
+		}
+		scInfo, err := hc.Inspect("bg-scroll")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hc.SendWheel(corebridge.WheelInput{
+			PositionX: scInfo.Bounds.X + 10,
+			PositionY: scInfo.Bounds.Y + 10,
+			DeltaY:    60,
+		})
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		if off := bgScroll.Offset(); off.Y != 0 {
+			t.Fatalf("modal must block background ScrollView wheel, got offset=%+v", off)
+		}
+
+		// Close modal and verify background scroll resumes cleanly with Oracle parity.
+		showModal.Set(false)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		hc.SendWheel(corebridge.WheelInput{
+			PositionX: scInfo.Bounds.X + 10,
+			PositionY: scInfo.Bounds.Y + 10,
+			DeltaY:    60,
+		})
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		if off := bgScroll.Offset(); off.Y <= 0 {
+			t.Fatalf("background ScrollView must scroll after modal closes, got offset=%+v", off)
 		}
 	})
 }

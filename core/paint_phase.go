@@ -253,6 +253,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		}
 		st := p.tree.runRootPhase1WithOracle(rootEl, baseCx, false, onErr, p.oracle, false)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
+		presentSt.importPhase1FaultTracking(st)
 		presentSt.phase1Refs = st.seenRefs
 		presentSt.phase1RefsPending = true
 		presentSt.phase1TextStates = st.seenTextStates
@@ -808,10 +809,23 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 		clearOverlayPaintDirty(p.tree.arena.resolve(ovID))
 	}
 	p.paintNodeTx(sc, root, th, 1, viewport, scale, tx)
+	scrimHostID := topScrimHostID(p.tree)
+	escapeModal, escapeCloseBtn := activeFaultEscapeCloseNode(p.tree)
 	for _, ovID := range p.tree.overlays {
-		if p.paintOverlayLayerTx(sc, p.tree.arena.resolve(ovID), th, viewport, scale, tx) {
+		ovNode := p.tree.arena.resolve(ovID)
+		if ovID == scrimHostID && ovNode != nil {
+			p.paintModalScrim(sc, ovNode.overlayCold(), th, viewport)
+		}
+		var skipClose *RenderNode
+		if ovNode == escapeModal {
+			skipClose = escapeCloseBtn
+		}
+		if p.paintOverlayLayerTx(sc, ovNode, th, viewport, scale, tx, skipClose) {
 			return true
 		}
+	}
+	if escapeCloseBtn != nil {
+		p.paintFaultEscapeCloseChromeTx(sc, escapeModal, escapeCloseBtn, th, viewport, scale, tx)
 	}
 	p.render.swap()
 	p.commitCanvasPaintTx()
@@ -819,6 +833,55 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 	p.counters.Paints++
 	swapped = true
 	return false
+}
+
+func (p *framePipeline) paintModalScrim(sc *scene.Scene, ov *overlayCold, baseTheme *Theme, viewport Rect) {
+	if ov == nil || viewport.Empty() {
+		return
+	}
+	ovTheme := overlayInheritedCtx(ov, p.tree).theme
+	if ovTheme == nil {
+		ovTheme = baseTheme
+	}
+	if ovTheme == nil {
+		return
+	}
+	col := ovTheme.Scrim.Resolve(ovTheme)
+	if col.A <= 0 {
+		return
+	}
+	sc.AddQuad(scene.Quad{
+		Bounds: toSceneRect(viewport),
+		Fill:   toSceneColor(col),
+	})
+}
+
+func (p *framePipeline) paintFaultEscapeCloseChromeTx(
+	sc *scene.Scene,
+	escapeModal *RenderNode,
+	closeBtn *RenderNode,
+	baseTheme *Theme,
+	viewport Rect,
+	scale float32,
+	tx *presentRestartState,
+) {
+	if escapeModal == nil || closeBtn == nil || closeBtn.flags&(flagDead|flagHidden) != 0 {
+		return
+	}
+	escTheme := overlayInheritedCtx(escapeModal.overlayCold(), p.tree).theme
+	if escTheme == nil {
+		escTheme = baseTheme
+	}
+	m := sc.Mark()
+	done := false
+	defer func() {
+		if !done {
+			sc.Rewind(m)
+		}
+	}()
+	p.paintNodeTx(sc, closeBtn, escTheme, 1, viewport, scale, tx)
+	sc.ReleaseMark(m)
+	done = true
 }
 
 func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, parentOpacity float32, viewport Rect, scale float32, tx *presentRestartState) {
@@ -1077,6 +1140,11 @@ func (p *framePipeline) runFallbackInPaintTx(
 		if committed {
 			return
 		}
+		if tx != nil && len(n.children) > 0 {
+			if nb := n.boundaryCold(); (nb != nil && nb.faultModal != nil) || enclosingOverlay(n) != nil {
+				recordAndRemapPurgedSubtree(n.children, n, nil, nil, nil, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+			}
+		}
 		tx.purgeBuiltOverlaysInSubtree(n.children)
 		p.stageSubtreeUnmount(n.children)
 		n.children = nil
@@ -1090,7 +1158,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	appTheme := p.tree.app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	hadOverlay := subtreeContainsOverlay(n)
-	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx); fbErr != nil {
+	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, faultModalCaptureCtx{}); fbErr != nil {
 		return fbErr
 	}
 	ov := enclosingOverlay(n)
@@ -1108,9 +1176,9 @@ func (p *framePipeline) runFallbackInPaintTx(
 		return errOverlayTopologyRestart
 	}
 	vp := visualParent(n)
-	if vp == nil && ov != nil {
+	if ov != nil && (vp == nil || ov.overlayCold().spec.modal) {
 		if ovCold := ov.overlayCold(); ovCold != nil {
-			ovCold.ovDirty |= ovDirtyLayout | ovDirtySummary | ovDirtyPaint
+			ovCold.ovDirty |= ovDirtySpec | ovDirtyStyle | ovDirtyLayout | ovDirtySummary | ovDirtyPaint
 		}
 		p.tree.markOverlaySubDirty(ov)
 		p.render.visualStale = true

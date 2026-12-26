@@ -8,26 +8,27 @@ import (
 )
 
 type fakeSpikeAPI struct {
-	hits            map[string]int
-	liveCOM         int
-	liveHandles     int
-	enumPath        string
-	cands           []adapterCandidate
-	warpCand        adapterCandidate
-	warpFail        bool
-	nullWarpFail    bool
-	devFailOnHandle map[uintptr]bool
-	dcompV1HR       uint32
-	dcompV1Handle   uintptr
-	dcompV1TestErr  error
-	dcompV2HR       uint32
-	dcompV2Handle   uintptr
-	dcompV2TestErr  error
-	sessionID       uint32
-	dxbcMismatch    bool
-	drawOverride    func(spec pipelineDrawSpec) (d3d11DrawResult, error)
-	createdHandle   uintptr
-	opts            d3d11OptionsResult
+	hits                 map[string]int
+	liveCOM              int
+	liveHandles          int
+	enumPath             string
+	cands                []adapterCandidate
+	warpCand             adapterCandidate
+	warpFail             bool
+	nullWarpFail         bool
+	devFailOnHandle      map[uintptr]bool
+	queryAdapterDescFail bool
+	dcompV1HR            uint32
+	dcompV1Handle        uintptr
+	dcompV1TestErr       error
+	dcompV2HR            uint32
+	dcompV2Handle        uintptr
+	dcompV2TestErr       error
+	sessionID            uint32
+	dxbcMismatch         bool
+	drawOverride         func(spec pipelineDrawSpec) (d3d11DrawResult, error)
+	createdHandle        uintptr
+	opts                 d3d11OptionsResult
 }
 
 func newFakeSpikeAPI() *fakeSpikeAPI {
@@ -219,6 +220,9 @@ func (d *fakeDevice) queryInterfaceDevice5() (uintptr, error) {
 	return 21, nil
 }
 func (d *fakeDevice) queryAdapterDesc1() (adapterCandidate, error) {
+	if d.api.queryAdapterDescFail {
+		return adapterCandidate{}, errors.New("desc1 failed")
+	}
 	d.api.hit("IDXGIDevice.GetAdapter")
 	d.api.hit("IDXGIAdapter1.GetDesc1")
 	return adapterCandidate{description: "Fake GPU", vendorID: 0x10DE, deviceID: 0x1234, luidLow: 1, luidHigh: 2}, nil
@@ -290,7 +294,6 @@ func (d *fakeDevice) drawPipeline(spec pipelineDrawSpec, _, _ []byte) (d3d11Draw
 	if spec.rtFormat == dxgiFormatR8Unorm {
 		bpp = 1
 	}
-	// Use padded RowPitch > width*bpp to test strided readback handling.
 	rowPitch := drawCanvasSize*bpp + 64
 	pixels := make([]byte, drawCanvasSize*rowPitch)
 	pixels[2*rowPitch+4*bpp] = 0xFF
@@ -339,6 +342,8 @@ func TestRunD3D11Stage0SpikePathsAndCleanup(t *testing.T) {
 		wantErr      string
 		wantDComp    string
 		wantEnumPath string
+		wantWARP     bool
+		wantHandle   uintptr
 	}{
 		{
 			name:         "happy_v1_factory6",
@@ -346,6 +351,42 @@ func TestRunD3D11Stage0SpikePathsAndCleanup(t *testing.T) {
 			setup:        func(_ *fakeSpikeAPI) {},
 			wantDComp:    "v1",
 			wantEnumPath: "factory6_gpu_preference",
+		},
+		{
+			name:         "adapter_factory1_enum_adapters1",
+			requireDComp: true,
+			setup: func(api *fakeSpikeAPI) {
+				api.enumPath = "factory1_enum_adapters1"
+			},
+			wantDComp:    "v1",
+			wantEnumPath: "factory1_enum_adapters1",
+		},
+		{
+			name:         "adapter_hw_fail_sw_candidate_succeeds",
+			requireDComp: true,
+			setup: func(api *fakeSpikeAPI) {
+				api.cands = []adapterCandidate{
+					{handle: 10, description: "HW", vendorID: 0x10DE, deviceID: 0x1234},
+					{handle: 11, description: "SW", vendorID: 0x1414, deviceID: 0x008C, flags: dxgiAdapterFlagSoftware},
+				}
+				api.devFailOnHandle[10] = true
+			},
+			wantDComp:    "v1",
+			wantEnumPath: "factory6_gpu_preference",
+			wantWARP:     true,
+			wantHandle:   11,
+		},
+		{
+			name:         "adapter_fallback_to_factory4_warp",
+			requireDComp: true,
+			setup: func(api *fakeSpikeAPI) {
+				api.devFailOnHandle[10] = true
+				api.warpCand = adapterCandidate{handle: 12, description: "WARP", vendorID: 0x1414, deviceID: 0x008C, flags: dxgiAdapterFlagSoftware}
+			},
+			wantDComp:    "v1",
+			wantEnumPath: "factory4_warp_adapter",
+			wantWARP:     true,
+			wantHandle:   12,
 		},
 		{
 			name:         "adapter_fallback_to_null_warp",
@@ -356,6 +397,24 @@ func TestRunD3D11Stage0SpikePathsAndCleanup(t *testing.T) {
 			},
 			wantDComp:    "v1",
 			wantEnumPath: "null_adapter_warp",
+			wantWARP:     true,
+		},
+		{
+			name:         "query_adapter_desc_fail_releases_device",
+			requireDComp: true,
+			setup: func(api *fakeSpikeAPI) {
+				api.queryAdapterDescFail = true
+			},
+			wantErr: "queryAdapterDesc1",
+		},
+		{
+			name:         "dcomp_v1_null_hr_ok_hard_fail",
+			requireDComp: false,
+			setup: func(api *fakeSpikeAPI) {
+				api.dcompV1HR = hrOK
+				api.dcompV1Handle = 0
+			},
+			wantErr: "dcomp v1 returned non-negative HRESULT",
 		},
 		{
 			name:         "dcomp_v1_post_create_hard_fail_headless",
@@ -373,6 +432,16 @@ func TestRunD3D11Stage0SpikePathsAndCleanup(t *testing.T) {
 			},
 			wantDComp:    "v2_desktop_device",
 			wantEnumPath: "factory6_gpu_preference",
+		},
+		{
+			name:         "dcomp_v2_null_hr_ok_hard_fail",
+			requireDComp: false,
+			setup: func(api *fakeSpikeAPI) {
+				api.dcompV1HR = hrInvalidArg
+				api.dcompV2HR = hrOK
+				api.dcompV2Handle = 0
+			},
+			wantErr: "dcomp v2 returned non-negative HRESULT",
 		},
 		{
 			name:         "dcomp_v2_post_create_hard_fail_headless",
@@ -461,15 +530,37 @@ func TestRunD3D11Stage0SpikePathsAndCleanup(t *testing.T) {
 			if report.AdapterEnumPath != tc.wantEnumPath {
 				t.Fatalf("AdapterEnumPath=%q, want %q", report.AdapterEnumPath, tc.wantEnumPath)
 			}
+			if tc.wantWARP && !report.UsedWARP {
+				t.Fatal("expected UsedWARP=true")
+			}
+			if tc.wantHandle != 0 && api.createdHandle != tc.wantHandle {
+				t.Fatalf("createdHandle=%d, want %d", api.createdHandle, tc.wantHandle)
+			}
 			if err := validateRequiredSlotHits(report, tc.requireDComp); err != nil {
 				t.Fatalf("validateRequiredSlotHits: %v", err)
 			}
-			// Verify SlotHits ownership is decoupled from api.hits.
 			report.SlotHits["IUnknown.QueryInterface"] = -999
 			if api.hits["IUnknown.QueryInterface"] <= 0 {
 				t.Fatal("mutating report.SlotHits affected internal probeRuntime map")
 			}
 		})
+	}
+}
+
+func TestValidateRequiredSlotHitsMissingConditionalSlots(t *testing.T) {
+	baseHits := make(map[string]int)
+	for _, k := range sortedAlwaysRequiredSlotKeys() {
+		baseHits[k] = 1
+	}
+
+	r1 := &SpikeReport{AdapterEnumPath: "factory1_enum_adapters1", DCompPath: "unavailable_headless", SlotHits: maps.Clone(baseHits)}
+	if err := validateRequiredSlotHits(r1, false); err == nil || !strings.Contains(err.Error(), "EnumAdapters1") {
+		t.Fatalf("expected missing EnumAdapters1 error, got %v", err)
+	}
+
+	r4 := &SpikeReport{AdapterEnumPath: "factory4_warp_adapter", DCompPath: "unavailable_headless", SlotHits: maps.Clone(baseHits)}
+	if err := validateRequiredSlotHits(r4, false); err == nil || !strings.Contains(err.Error(), "EnumWarpAdapter") {
+		t.Fatalf("expected missing EnumWarpAdapter error, got %v", err)
 	}
 }
 

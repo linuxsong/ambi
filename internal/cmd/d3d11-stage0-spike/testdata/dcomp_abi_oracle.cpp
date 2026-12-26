@@ -16,6 +16,7 @@ static_assert(std::is_base_of_v<IUnknown, IDCompositionDevice2>, "IDCompositionD
 static_assert(std::is_base_of_v<IDCompositionDevice2, IDCompositionDesktopDevice>, "IDCompositionDesktopDevice inheritance");
 static_assert(std::is_base_of_v<IUnknown, IDCompositionTarget>, "IDCompositionTarget inheritance");
 static_assert(std::is_base_of_v<IUnknown, IDCompositionVisual>, "IDCompositionVisual inheritance");
+static_assert(std::is_base_of_v<IDCompositionVisual, IDCompositionVisual2>, "IDCompositionVisual2 inheritance");
 
 /* Compile-time export function signature checks. */
 static_assert(std::is_same_v<decltype(&DCompositionCreateDevice), HRESULT (WINAPI *)(IDXGIDevice*, REFIID, void**)>, "DCompositionCreateDevice sig");

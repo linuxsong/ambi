@@ -12,3 +12,6 @@
 *.cmd text eol=crlf
 # The icon generator pins the SHA-256 of each Lucide input; keep the bytes.
 internal/gen/icongen/lucide/** -text
+# Embedded HLSL SM 5.0 shaders must stay LF on Windows checkouts so go:embed
+# SHA-256 digests match identically everywhere.
+*.hlsl text eol=lf

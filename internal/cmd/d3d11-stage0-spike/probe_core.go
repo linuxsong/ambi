@@ -570,7 +570,10 @@ func probeFenceAndDeviceRemoved(api d3d11SpikeAPI, dev d3d11DeviceHandle, ctx d3
 // mask post-creation CreateVisual/Commit failures.
 func probeDirectComposition(api d3d11SpikeAPI, requireDComp bool, report *SpikeReport) error {
 	v1, hr1 := api.dcompCreateV1()
-	if int32(hr1) >= 0 && v1 != 0 {
+	if int32(hr1) >= 0 {
+		if v1 == 0 {
+			return fmt.Errorf("dcomp v1 returned non-negative HRESULT (%#x) with NULL device", hr1)
+		}
 		defer api.releaseCOM(v1)
 		if err := api.dcompTestV1(v1); err != nil {
 			return fmt.Errorf("dcomp v1 post-creation failure: %w", err)
@@ -582,7 +585,10 @@ func probeDirectComposition(api d3d11SpikeAPI, requireDComp bool, report *SpikeR
 	report.DCompV1FallbackHR = hr1
 	if hr1 == hrInvalidArg {
 		v2, hr2 := api.dcompCreateV2Desktop()
-		if int32(hr2) >= 0 && v2 != 0 {
+		if int32(hr2) >= 0 {
+			if v2 == 0 {
+				return fmt.Errorf("dcomp v2 returned non-negative HRESULT (%#x) with NULL device", hr2)
+			}
 			defer api.releaseCOM(v2)
 			if err := api.dcompTestV2Desktop(v2); err != nil {
 				return fmt.Errorf("dcomp v2 post-creation failure: %w", err)

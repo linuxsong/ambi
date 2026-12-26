@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"runtime"
 	"strings"
@@ -55,9 +56,13 @@ func TestEmbeddedHLSLManifestAndRepoSync(t *testing.T) {
 	}
 }
 
-func TestValidateHLSLSM50NegativeCases(t *testing.T) {
+func TestValidateHLSLSM50Cases(t *testing.T) {
 	validVS := `
+// Comment mentioning SV_InstanceID and nagaSamplerHeap should be ignored.
 cbuffer Viewport : register(b0) { float2 size; };
+uint2 spvTextureSize(Texture2D<float4> Tex, uint Level, out uint Param) {
+    return uint2(0, 0);
+}
 struct SPIRV_Cross_Input {
     float4 a0 : TEXCOORD0;
     float4 a1 : TEXCOORD1;
@@ -67,7 +72,7 @@ struct SPIRV_Cross_Input {
 float4 main(SPIRV_Cross_Input i) : SV_Position { return i.a0; }
 `
 	if err := validateHLSLSM50(stageVertex, "vs_glyph", validVS); err != nil {
-		t.Fatalf("valid vs_glyph rejected: %v", err)
+		t.Fatalf("valid vs_glyph (with function param Texture2D and comment) rejected: %v", err)
 	}
 
 	cases := []struct {
@@ -92,10 +97,10 @@ float4 main(SPIRV_Cross_Input i) : SV_Position { return i.a0; }
 			wantErr: "register space",
 		},
 		{
-			name:    "naga_sampler_heap",
+			name:    "naga_sampler_heap_case_insensitive",
 			stage:   stageFragment,
 			entry:   "fs_image",
-			hlsl:    "Texture2D<float4> t0 : register(t0); Texture2D<float4> t1 : register(t1); SamplerState nagaSamplerHeap[2048] : register(s1); float4 main() : SV_Target0 { return 0; }",
+			hlsl:    "Texture2D<float4> t0 : register(t0); Texture2D<float4> t1 : register(t1); SamplerState NAGASAMPLERHEAP[2048] : register(s1); float4 main() : SV_Target0 { return 0; }",
 			wantErr: "nagaSamplerHeap",
 		},
 		{
@@ -106,10 +111,10 @@ float4 main(SPIRV_Cross_Input i) : SV_Position { return i.a0; }
 			wantErr: "SamplerState array",
 		},
 		{
-			name:    "sv_instance_id",
+			name:    "sv_instance_id_case_insensitive",
 			stage:   stageVertex,
 			entry:   "vs_glyph",
-			hlsl:    strings.Replace(validVS, "SV_VertexID", "SV_InstanceID", 1),
+			hlsl:    strings.Replace(validVS, "SV_VertexID", "sv_instanceid", 1),
 			wantErr: "SV_InstanceID",
 		},
 		{
@@ -120,11 +125,46 @@ float4 main(SPIRV_Cross_Input i) : SV_Position { return i.a0; }
 			wantErr: "missing entry point main(",
 		},
 		{
+			name:    "unbound_indented_sampler",
+			stage:   stageVertex,
+			entry:   "vs_glyph",
+			hlsl:    validVS + "\n  SamplerState hidden;\n",
+			wantErr: "missing register binding",
+		},
+		{
+			name:    "unbound_cbuffer",
+			stage:   stageVertex,
+			entry:   "vs_glyph",
+			hlsl:    validVS + "\ncbuffer Unbound { float4 v; };\n",
+			wantErr: "missing register binding",
+		},
+		{
 			name:    "wrong_register_set",
 			stage:   stageVertex,
 			entry:   "vs_glyph",
 			hlsl:    strings.Replace(validVS, "register(b0)", "register(b1)", 1),
 			wantErr: "register set mismatch",
+		},
+		{
+			name:    "missing_cross_input_struct",
+			stage:   stageVertex,
+			entry:   "vs_glyph",
+			hlsl:    strings.Replace(validVS, "SPIRV_Cross_Input", "OtherInput", 2),
+			wantErr: "missing SPIRV_Cross_Input struct",
+		},
+		{
+			name:    "wrong_vs_attr_count",
+			stage:   stageVertex,
+			entry:   "vs_glyph",
+			hlsl:    strings.Replace(validVS, "float4 a2 : TEXCOORD2;", "", 1),
+			wantErr: "TEXCOORD inputs, want",
+		},
+		{
+			name:    "gap_in_vs_texcoord_indices",
+			stage:   stageVertex,
+			entry:   "vs_glyph",
+			hlsl:    strings.Replace(validVS, "TEXCOORD2", "TEXCOORD3", 1),
+			wantErr: "vertex input semantics",
 		},
 	}
 
@@ -144,15 +184,14 @@ func TestExtractSPVFromRepoTamperedDigest(t *testing.T) {
 		t.Fatalf("findRepoRoot: %v", err)
 	}
 	realFS := os.DirFS(root)
-	digestBytes, err := os.ReadFile(root + "/" + spvDigestFileRel)
+	digestBytes, err := fs.ReadFile(realFS, spvDigestFileRel)
 	if err != nil {
 		t.Fatalf("read digest: %v", err)
 	}
-	spvBytes, err := os.ReadFile(root + "/" + spvSourceFileRel)
+	spvBytes, err := fs.ReadFile(realFS, spvSourceFileRel)
 	if err != nil {
 		t.Fatalf("read spv: %v", err)
 	}
-	_ = realFS
 	tampered := strings.Replace(string(digestBytes), "4ebf0f1a", "00000000", 1)
 	memFS := fstest.MapFS{
 		spvDigestFileRel: &fstest.MapFile{Data: []byte(tampered)},

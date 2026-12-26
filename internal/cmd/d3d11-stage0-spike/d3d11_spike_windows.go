@@ -89,6 +89,16 @@ func hrErr(op string, hr uint32) error {
 	return fmt.Errorf("%s failed: %w (%#x)", op, syscall.Errno(hr), hr)
 }
 
+func checkHRAndPtr(op string, hr uint32, obj uintptr) error {
+	if int32(hr) < 0 {
+		return hrErr(op, hr)
+	}
+	if obj == 0 {
+		return fmt.Errorf("%s returned non-negative HRESULT (%#x) with NULL handle", op, hr)
+	}
+	return nil
+}
+
 func (a *winSpikeAPI) createDXGIFactory2() (uintptr, error) {
 	if err := procCreateDXGIFactory2.Find(); err != nil {
 		return 0, err
@@ -97,6 +107,9 @@ func (a *winSpikeAPI) createDXGIFactory2() (uintptr, error) {
 	r, _, _ := procCreateDXGIFactory2.Call(0, uintptr(unsafe.Pointer(&iidIDXGIFactory2)), uintptr(unsafe.Pointer(&factory)))
 	if int32(r) < 0 {
 		return 0, hrErr("CreateDXGIFactory2", uint32(r))
+	}
+	if factory == 0 {
+		return 0, errors.New("CreateDXGIFactory2 returned S_OK with NULL factory")
 	}
 	return factory, nil
 }
@@ -126,11 +139,11 @@ func (a *winSpikeAPI) enumWithFactory6(factory6 uintptr) ([]adapterCandidate, er
 		if hr == dxgiErrorNotFound {
 			break
 		}
-		if int32(hr) < 0 {
+		if err := checkHRAndPtr("EnumAdapterByGpuPreference", hr, adapter1); err != nil {
 			for _, c := range out {
 				a.rt.comRelease(c.handle)
 			}
-			return nil, hrErr("EnumAdapterByGpuPreference", hr)
+			return nil, err
 		}
 		cand, err := a.readAdapterDesc(adapter1)
 		if err != nil {
@@ -153,11 +166,11 @@ func (a *winSpikeAPI) enumWithFactory1(factory uintptr) ([]adapterCandidate, err
 		if hr == dxgiErrorNotFound {
 			break
 		}
-		if int32(hr) < 0 {
+		if err := checkHRAndPtr("EnumAdapters1", hr, adapter1); err != nil {
 			for _, c := range out {
 				a.rt.comRelease(c.handle)
 			}
-			return nil, hrErr("EnumAdapters1", hr)
+			return nil, err
 		}
 		cand, err := a.readAdapterDesc(adapter1)
 		if err != nil {
@@ -195,8 +208,8 @@ func (a *winSpikeAPI) enumWarpAdapter(factory uintptr) (adapterCandidate, error)
 	}
 	defer a.rt.comRelease(factory4)
 	var adapter1 uintptr
-	if hr := a.rt.factory4EnumWarpAdapter(factory4, &iidIDXGIAdapter1, &adapter1); int32(hr) < 0 {
-		return adapterCandidate{}, hrErr("EnumWarpAdapter", hr)
+	if err := checkHRAndPtr("EnumWarpAdapter", a.rt.factory4EnumWarpAdapter(factory4, &iidIDXGIAdapter1, &adapter1), adapter1); err != nil {
+		return adapterCandidate{}, err
 	}
 	cand, err := a.readAdapterDesc(adapter1)
 	if err != nil {
@@ -231,6 +244,11 @@ func (a *winSpikeAPI) createDevice(adapter uintptr, driverType, flags uint32) (d
 	)
 	if int32(r) < 0 {
 		return nil, hrErr("D3D11CreateDevice", uint32(r))
+	}
+	if dev == 0 || ctx == 0 {
+		a.rt.comRelease(ctx)
+		a.rt.comRelease(dev)
+		return nil, errors.New("D3D11CreateDevice returned non-negative HRESULT with NULL device or context")
 	}
 	return &winDevice{rt: a.rt, dev: dev, ctx: ctx}, nil
 }
@@ -295,6 +313,9 @@ func (a *winSpikeAPI) dcompTestV1(dev uintptr) error {
 	if hr := a.rt.dcompV1CreateVisual(dev, &visual); int32(hr) < 0 {
 		return hrErr("IDCompositionDevice.CreateVisual", hr)
 	}
+	if visual == 0 {
+		return errors.New("IDCompositionDevice.CreateVisual returned non-negative HRESULT with NULL visual")
+	}
 	defer a.rt.comRelease(visual)
 	if hr := a.rt.dcompV1Commit(dev); int32(hr) < 0 {
 		return hrErr("IDCompositionDevice.Commit", hr)
@@ -306,6 +327,9 @@ func (a *winSpikeAPI) dcompTestV2Desktop(dev uintptr) error {
 	var visual uintptr
 	if hr := a.rt.dcompV2DesktopCreateVisual(dev, &visual); int32(hr) < 0 {
 		return hrErr("IDCompositionDesktopDevice.CreateVisual", hr)
+	}
+	if visual == 0 {
+		return errors.New("IDCompositionDesktopDevice.CreateVisual returned non-negative HRESULT with NULL visual")
 	}
 	defer a.rt.comRelease(visual)
 	if hr := a.rt.dcompV2DesktopCommit(dev); int32(hr) < 0 {
@@ -425,19 +449,31 @@ func (a *winSpikeAPI) compileAndStripDXBC(stage, entry, hlsl string) ([]byte, er
 		}
 		return nil, fmt.Errorf("D3DCompile(%s:%s): %w (%#x): %s", stage, entry, syscall.Errno(uint32(r)), uint32(r), msg)
 	}
+	if codeBlob == 0 {
+		return nil, errors.New("D3DCompile returned non-negative HRESULT with NULL blob")
+	}
 	defer a.rt.comRelease(codeBlob)
 
 	codePtr := a.rt.blobGetBufferPointer(codeBlob)
 	codeLen := a.rt.blobGetBufferSize(codeBlob)
+	if codePtr == 0 || codeLen == 0 {
+		return nil, errors.New("D3DCompile returned empty code blob")
+	}
 	var strippedBlob uintptr
 	sr, _, _ := procD3DStripShader.Call(codePtr, codeLen, uintptr(d3dStripFlagsMask), uintptr(unsafe.Pointer(&strippedBlob)))
 	if int32(sr) < 0 {
 		return nil, hrErr("D3DStripShader("+stage+":"+entry+")", uint32(sr))
 	}
+	if strippedBlob == 0 {
+		return nil, errors.New("D3DStripShader returned non-negative HRESULT with NULL blob")
+	}
 	defer a.rt.comRelease(strippedBlob)
 
 	stripPtr := a.rt.blobGetBufferPointer(strippedBlob)
 	stripLen := a.rt.blobGetBufferSize(strippedBlob)
+	if stripPtr == 0 || stripLen == 0 {
+		return nil, errors.New("D3DStripShader returned empty stripped blob")
+	}
 	out := make([]byte, int(stripLen))
 	copy(out, unsafe.Slice((*byte)(foreignPtr(stripPtr)), int(stripLen)))
 	return out, nil
@@ -466,36 +502,36 @@ func (d *winDevice) getDeviceRemovedReason() uint32 {
 
 func (d *winDevice) queryInterfaceDevice4() (uintptr, error) {
 	var out uintptr
-	if hr := d.rt.comQueryInterface(d.dev, &iidID3D11Device4, &out); int32(hr) < 0 {
-		return 0, hrErr("QI(ID3D11Device4)", hr)
+	if err := checkHRAndPtr("QI(ID3D11Device4)", d.rt.comQueryInterface(d.dev, &iidID3D11Device4, &out), out); err != nil {
+		return 0, err
 	}
 	return out, nil
 }
 
 func (d *winDevice) queryInterfaceDevice5() (uintptr, error) {
 	var out uintptr
-	if hr := d.rt.comQueryInterface(d.dev, &iidID3D11Device5, &out); int32(hr) < 0 {
-		return 0, hrErr("QI(ID3D11Device5)", hr)
+	if err := checkHRAndPtr("QI(ID3D11Device5)", d.rt.comQueryInterface(d.dev, &iidID3D11Device5, &out), out); err != nil {
+		return 0, err
 	}
 	return out, nil
 }
 
 func (d *winDevice) queryAdapterDesc1() (adapterCandidate, error) {
 	var dxgiDev uintptr
-	if hr := d.rt.comQueryInterface(d.dev, &iidIDXGIDevice, &dxgiDev); int32(hr) < 0 {
-		return adapterCandidate{}, hrErr("QI(IDXGIDevice)", hr)
+	if err := checkHRAndPtr("QI(IDXGIDevice)", d.rt.comQueryInterface(d.dev, &iidIDXGIDevice, &dxgiDev), dxgiDev); err != nil {
+		return adapterCandidate{}, err
 	}
 	defer d.rt.comRelease(dxgiDev)
 
 	var adapter uintptr
-	if hr := d.rt.dxgiDeviceGetAdapter(dxgiDev, &adapter); int32(hr) < 0 {
-		return adapterCandidate{}, hrErr("IDXGIDevice.GetAdapter", hr)
+	if err := checkHRAndPtr("IDXGIDevice.GetAdapter", d.rt.dxgiDeviceGetAdapter(dxgiDev, &adapter), adapter); err != nil {
+		return adapterCandidate{}, err
 	}
 	defer d.rt.comRelease(adapter)
 
 	var adapter1 uintptr
-	if hr := d.rt.comQueryInterface(adapter, &iidIDXGIAdapter1, &adapter1); int32(hr) < 0 {
-		return adapterCandidate{}, hrErr("QI(IDXGIAdapter1)", hr)
+	if err := checkHRAndPtr("QI(IDXGIAdapter1)", d.rt.comQueryInterface(adapter, &iidIDXGIAdapter1, &adapter1), adapter1); err != nil {
+		return adapterCandidate{}, err
 	}
 	defer d.rt.comRelease(adapter1)
 
@@ -533,14 +569,14 @@ func (d *winDevice) checkFormatSupport(format uint32) (uint32, uint32) {
 
 func (d *winDevice) createFence(initial uint64) (uintptr, error) {
 	var dev5 uintptr
-	if hr := d.rt.comQueryInterface(d.dev, &iidID3D11Device5, &dev5); int32(hr) < 0 {
-		return 0, hrErr("QI(ID3D11Device5)", hr)
+	if err := checkHRAndPtr("QI(ID3D11Device5)", d.rt.comQueryInterface(d.dev, &iidID3D11Device5, &dev5), dev5); err != nil {
+		return 0, err
 	}
 	defer d.rt.comRelease(dev5)
 
 	var fence uintptr
-	if hr := d.rt.dev5CreateFence(dev5, initial, 0, &iidID3D11Fence, &fence); int32(hr) < 0 {
-		return 0, hrErr("CreateFence", hr)
+	if err := checkHRAndPtr("CreateFence", d.rt.dev5CreateFence(dev5, initial, 0, &iidID3D11Fence, &fence), fence); err != nil {
+		return 0, err
 	}
 	return fence, nil
 }
@@ -600,23 +636,26 @@ func (d *winDevice) drawPipelineInner(spec pipelineDrawSpec, vsDXBC, psDXBC []by
 	if err != nil {
 		return d3d11DrawResult{}, err
 	}
-	defer d.rt.comRelease(cb)
+	// Register defers in creation order so LIFO releases cb before vb.
 	defer d.rt.comRelease(vb)
+	defer d.rt.comRelease(cb)
 
 	rtTex, rtv, staging, err := d.createTargets(spec.rtFormat)
 	if err != nil {
 		return d3d11DrawResult{}, err
 	}
-	defer d.rt.comRelease(staging)
-	defer d.rt.comRelease(rtv)
+	// Register defers in creation order so LIFO releases staging, then rtv, then rtTex.
 	defer d.rt.comRelease(rtTex)
+	defer d.rt.comRelease(rtv)
+	defer d.rt.comRelease(staging)
 
 	maskTex, maskSRV, err := d.createFilledTexSRV(1, 1, dxgiFormatR32G32B32A32Float, make([]byte, 16), 16)
 	if err != nil {
 		return d3d11DrawResult{}, err
 	}
-	defer d.rt.comRelease(maskSRV)
+	// Register defers in creation order so LIFO releases maskSRV before maskTex.
 	defer d.rt.comRelease(maskTex)
+	defer d.rt.comRelease(maskSRV)
 
 	var t0Tex, t0SRV uintptr
 	if spec.t0Format != 0 {
@@ -632,8 +671,9 @@ func (d *winDevice) drawPipelineInner(spec pipelineDrawSpec, vsDXBC, psDXBC []by
 		if err != nil {
 			return d3d11DrawResult{}, err
 		}
-		defer d.rt.comRelease(t0SRV)
+		// Register defers in creation order so LIFO releases t0SRV before t0Tex.
 		defer d.rt.comRelease(t0Tex)
+		defer d.rt.comRelease(t0SRV)
 	}
 
 	vp := d3d11Viewport{TopLeftX: 0, TopLeftY: 0, Width: drawCanvasSize, Height: drawCanvasSize, MinDepth: 0, MaxDepth: 1}
@@ -677,6 +717,9 @@ func (d *winDevice) drawPipelineInner(spec pipelineDrawSpec, vsDXBC, psDXBC []by
 		return d3d11DrawResult{}, hrErr("Map(staging)", hr)
 	}
 	defer d.rt.ctxUnmap(d.ctx, staging, 0)
+	if mapped.PData == 0 || mapped.RowPitch == 0 {
+		return d3d11DrawResult{}, fmt.Errorf("Map(staging) returned invalid pData=%#x rowPitch=%d", mapped.PData, mapped.RowPitch)
+	}
 
 	total := drawCanvasSize * int(mapped.RowPitch)
 	pixels := make([]byte, total)
@@ -856,8 +899,8 @@ func (d *winDevice) release() {
 
 func (c *winContext) queryInterfaceContext4() (uintptr, error) {
 	var out uintptr
-	if hr := c.rt.comQueryInterface(c.ctx, &iidID3D11DeviceContext4, &out); int32(hr) < 0 {
-		return 0, hrErr("QI(ID3D11DeviceContext4)", hr)
+	if err := checkHRAndPtr("QI(ID3D11DeviceContext4)", c.rt.comQueryInterface(c.ctx, &iidID3D11DeviceContext4, &out), out); err != nil {
+		return 0, err
 	}
 	return out, nil
 }

@@ -85,38 +85,173 @@ _Static_assert(SLOT(ID3D11DeviceContext4, Wait) == 148, "ID3D11DeviceContext4.Wa
 _Static_assert(SLOT(ID3D11Fence, GetCompletedValue) == 8, "ID3D11Fence.GetCompletedValue");
 _Static_assert(SLOT(ID3D11Fence, SetEventOnCompletion) == 9, "ID3D11Fence.SetEventOnCompletion");
 
-/* Compile-time struct layout assertions (20 structs). */
+/* Compile-time struct layout assertions for all non-padding fields (20 structs). */
+#define CHECK_FIELD(S, F, Off) _Static_assert(offsetof(S, F) == (Off), #S "." #F)
+
 _Static_assert(sizeof(LUID) == 8, "LUID size");
-_Static_assert(offsetof(LUID, LowPart) == 0 && offsetof(LUID, HighPart) == 4, "LUID fields");
+CHECK_FIELD(LUID, LowPart, 0);
+CHECK_FIELD(LUID, HighPart, 4);
 
 _Static_assert(sizeof(DXGI_ADAPTER_DESC1) == 312, "DXGI_ADAPTER_DESC1 size");
-_Static_assert(offsetof(DXGI_ADAPTER_DESC1, Description) == 0, "DXGI_ADAPTER_DESC1.Description");
-_Static_assert(offsetof(DXGI_ADAPTER_DESC1, VendorId) == 256, "DXGI_ADAPTER_DESC1.VendorId");
-_Static_assert(offsetof(DXGI_ADAPTER_DESC1, DeviceId) == 260, "DXGI_ADAPTER_DESC1.DeviceId");
-_Static_assert(offsetof(DXGI_ADAPTER_DESC1, AdapterLuid) == 296, "DXGI_ADAPTER_DESC1.AdapterLuid");
-_Static_assert(offsetof(DXGI_ADAPTER_DESC1, Flags) == 304, "DXGI_ADAPTER_DESC1.Flags");
+CHECK_FIELD(DXGI_ADAPTER_DESC1, Description, 0);
+CHECK_FIELD(DXGI_ADAPTER_DESC1, VendorId, 256);
+CHECK_FIELD(DXGI_ADAPTER_DESC1, DeviceId, 260);
+CHECK_FIELD(DXGI_ADAPTER_DESC1, SubSysId, 264);
+CHECK_FIELD(DXGI_ADAPTER_DESC1, Revision, 268);
+CHECK_FIELD(DXGI_ADAPTER_DESC1, DedicatedVideoMemory, 272);
+CHECK_FIELD(DXGI_ADAPTER_DESC1, DedicatedSystemMemory, 280);
+CHECK_FIELD(DXGI_ADAPTER_DESC1, SharedSystemMemory, 288);
+CHECK_FIELD(DXGI_ADAPTER_DESC1, AdapterLuid, 296);
+CHECK_FIELD(DXGI_ADAPTER_DESC1, Flags, 304);
 
 _Static_assert(sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS) == 56, "D3D11_FEATURE_DATA_D3D11_OPTIONS size");
-_Static_assert(offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, ConstantBufferPartialUpdate) == 24, "ConstantBufferPartialUpdate");
-_Static_assert(offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, ConstantBufferOffsetting) == 28, "ConstantBufferOffsetting");
+CHECK_FIELD(D3D11_FEATURE_DATA_D3D11_OPTIONS, OutputMergerLogicOp, 0);
+CHECK_FIELD(D3D11_FEATURE_DATA_D3D11_OPTIONS, UAVOnlyRenderingForcedSampleCount, 4);
+CHECK_FIELD(D3D11_FEATURE_DATA_D3D11_OPTIONS, DiscardAPIsSeenByDriver, 8);
+CHECK_FIELD(D3D11_FEATURE_DATA_D3D11_OPTIONS, FlagsForUpdateAndCopySeenByDriver, 12);
+CHECK_FIELD(D3D11_FEATURE_DATA_D3D11_OPTIONS, ClearView, 16);
+CHECK_FIELD(D3D11_FEATURE_DATA_D3D11_OPTIONS, CopyWithOverlap, 20);
+CHECK_FIELD(D3D11_FEATURE_DATA_D3D11_OPTIONS, ConstantBufferPartialUpdate, 24);
+CHECK_FIELD(D3D11_FEATURE_DATA_D3D11_OPTIONS, ConstantBufferOffsetting, 28);
+CHECK_FIELD(D3D11_FEATURE_DATA_D3D11_OPTIONS, MapNoOverwriteOnDynamicConstantBuffer, 32);
+CHECK_FIELD(D3D11_FEATURE_DATA_D3D11_OPTIONS, MapNoOverwriteOnDynamicBufferSRV, 36);
+CHECK_FIELD(D3D11_FEATURE_DATA_D3D11_OPTIONS, MultisampleRTVWithForcedSampleCountOne, 40);
+CHECK_FIELD(D3D11_FEATURE_DATA_D3D11_OPTIONS, SAD4ShaderInstructions, 44);
+CHECK_FIELD(D3D11_FEATURE_DATA_D3D11_OPTIONS, ExtendedDoublesShaderInstructions, 48);
+CHECK_FIELD(D3D11_FEATURE_DATA_D3D11_OPTIONS, ExtendedResourceSharing, 52);
 
 _Static_assert(sizeof(DXGI_SAMPLE_DESC) == 8, "DXGI_SAMPLE_DESC size");
+CHECK_FIELD(DXGI_SAMPLE_DESC, Count, 0);
+CHECK_FIELD(DXGI_SAMPLE_DESC, Quality, 4);
+
 _Static_assert(sizeof(D3D11_BUFFER_DESC) == 24, "D3D11_BUFFER_DESC size");
+CHECK_FIELD(D3D11_BUFFER_DESC, ByteWidth, 0);
+CHECK_FIELD(D3D11_BUFFER_DESC, Usage, 4);
+CHECK_FIELD(D3D11_BUFFER_DESC, BindFlags, 8);
+CHECK_FIELD(D3D11_BUFFER_DESC, CPUAccessFlags, 12);
+CHECK_FIELD(D3D11_BUFFER_DESC, MiscFlags, 16);
+CHECK_FIELD(D3D11_BUFFER_DESC, StructureByteStride, 20);
+
 _Static_assert(sizeof(D3D11_TEXTURE2D_DESC) == 44, "D3D11_TEXTURE2D_DESC size");
+CHECK_FIELD(D3D11_TEXTURE2D_DESC, Width, 0);
+CHECK_FIELD(D3D11_TEXTURE2D_DESC, Height, 4);
+CHECK_FIELD(D3D11_TEXTURE2D_DESC, MipLevels, 8);
+CHECK_FIELD(D3D11_TEXTURE2D_DESC, ArraySize, 12);
+CHECK_FIELD(D3D11_TEXTURE2D_DESC, Format, 16);
+CHECK_FIELD(D3D11_TEXTURE2D_DESC, SampleDesc, 20);
+CHECK_FIELD(D3D11_TEXTURE2D_DESC, Usage, 28);
+CHECK_FIELD(D3D11_TEXTURE2D_DESC, BindFlags, 32);
+CHECK_FIELD(D3D11_TEXTURE2D_DESC, CPUAccessFlags, 36);
+CHECK_FIELD(D3D11_TEXTURE2D_DESC, MiscFlags, 40);
+
 _Static_assert(sizeof(D3D11_SUBRESOURCE_DATA) == 16, "D3D11_SUBRESOURCE_DATA size");
+CHECK_FIELD(D3D11_SUBRESOURCE_DATA, pSysMem, 0);
+CHECK_FIELD(D3D11_SUBRESOURCE_DATA, SysMemPitch, 8);
+CHECK_FIELD(D3D11_SUBRESOURCE_DATA, SysMemSlicePitch, 12);
+
 _Static_assert(sizeof(D3D11_MAPPED_SUBRESOURCE) == 16, "D3D11_MAPPED_SUBRESOURCE size");
+CHECK_FIELD(D3D11_MAPPED_SUBRESOURCE, pData, 0);
+CHECK_FIELD(D3D11_MAPPED_SUBRESOURCE, RowPitch, 8);
+CHECK_FIELD(D3D11_MAPPED_SUBRESOURCE, DepthPitch, 12);
+
 _Static_assert(sizeof(D3D11_BOX) == 24, "D3D11_BOX size");
+CHECK_FIELD(D3D11_BOX, left, 0);
+CHECK_FIELD(D3D11_BOX, top, 4);
+CHECK_FIELD(D3D11_BOX, front, 8);
+CHECK_FIELD(D3D11_BOX, right, 12);
+CHECK_FIELD(D3D11_BOX, bottom, 16);
+CHECK_FIELD(D3D11_BOX, back, 20);
+
 _Static_assert(sizeof(D3D11_VIEWPORT) == 24, "D3D11_VIEWPORT size");
+CHECK_FIELD(D3D11_VIEWPORT, TopLeftX, 0);
+CHECK_FIELD(D3D11_VIEWPORT, TopLeftY, 4);
+CHECK_FIELD(D3D11_VIEWPORT, Width, 8);
+CHECK_FIELD(D3D11_VIEWPORT, Height, 12);
+CHECK_FIELD(D3D11_VIEWPORT, MinDepth, 16);
+CHECK_FIELD(D3D11_VIEWPORT, MaxDepth, 20);
+
 _Static_assert(sizeof(D3D11_RECT) == 16, "D3D11_RECT size");
+CHECK_FIELD(D3D11_RECT, left, 0);
+CHECK_FIELD(D3D11_RECT, top, 4);
+CHECK_FIELD(D3D11_RECT, right, 8);
+CHECK_FIELD(D3D11_RECT, bottom, 12);
+
 _Static_assert(sizeof(D3D11_INPUT_ELEMENT_DESC) == 32, "D3D11_INPUT_ELEMENT_DESC size");
+CHECK_FIELD(D3D11_INPUT_ELEMENT_DESC, SemanticName, 0);
+CHECK_FIELD(D3D11_INPUT_ELEMENT_DESC, SemanticIndex, 8);
+CHECK_FIELD(D3D11_INPUT_ELEMENT_DESC, Format, 12);
+CHECK_FIELD(D3D11_INPUT_ELEMENT_DESC, InputSlot, 16);
+CHECK_FIELD(D3D11_INPUT_ELEMENT_DESC, AlignedByteOffset, 20);
+CHECK_FIELD(D3D11_INPUT_ELEMENT_DESC, InputSlotClass, 24);
+CHECK_FIELD(D3D11_INPUT_ELEMENT_DESC, InstanceDataStepRate, 28);
+
 _Static_assert(sizeof(D3D11_RENDER_TARGET_BLEND_DESC) == 32, "D3D11_RENDER_TARGET_BLEND_DESC size");
+CHECK_FIELD(D3D11_RENDER_TARGET_BLEND_DESC, BlendEnable, 0);
+CHECK_FIELD(D3D11_RENDER_TARGET_BLEND_DESC, SrcBlend, 4);
+CHECK_FIELD(D3D11_RENDER_TARGET_BLEND_DESC, DestBlend, 8);
+CHECK_FIELD(D3D11_RENDER_TARGET_BLEND_DESC, BlendOp, 12);
+CHECK_FIELD(D3D11_RENDER_TARGET_BLEND_DESC, SrcBlendAlpha, 16);
+CHECK_FIELD(D3D11_RENDER_TARGET_BLEND_DESC, DestBlendAlpha, 20);
+CHECK_FIELD(D3D11_RENDER_TARGET_BLEND_DESC, BlendOpAlpha, 24);
+CHECK_FIELD(D3D11_RENDER_TARGET_BLEND_DESC, RenderTargetWriteMask, 28);
+
 _Static_assert(sizeof(D3D11_BLEND_DESC) == 264, "D3D11_BLEND_DESC size");
+CHECK_FIELD(D3D11_BLEND_DESC, AlphaToCoverageEnable, 0);
+CHECK_FIELD(D3D11_BLEND_DESC, IndependentBlendEnable, 4);
+CHECK_FIELD(D3D11_BLEND_DESC, RenderTarget, 8);
+
 _Static_assert(sizeof(D3D11_RASTERIZER_DESC) == 40, "D3D11_RASTERIZER_DESC size");
+CHECK_FIELD(D3D11_RASTERIZER_DESC, FillMode, 0);
+CHECK_FIELD(D3D11_RASTERIZER_DESC, CullMode, 4);
+CHECK_FIELD(D3D11_RASTERIZER_DESC, FrontCounterClockwise, 8);
+CHECK_FIELD(D3D11_RASTERIZER_DESC, DepthBias, 12);
+CHECK_FIELD(D3D11_RASTERIZER_DESC, DepthBiasClamp, 16);
+CHECK_FIELD(D3D11_RASTERIZER_DESC, SlopeScaledDepthBias, 20);
+CHECK_FIELD(D3D11_RASTERIZER_DESC, DepthClipEnable, 24);
+CHECK_FIELD(D3D11_RASTERIZER_DESC, ScissorEnable, 28);
+CHECK_FIELD(D3D11_RASTERIZER_DESC, MultisampleEnable, 32);
+CHECK_FIELD(D3D11_RASTERIZER_DESC, AntialiasedLineEnable, 36);
+
 _Static_assert(sizeof(D3D11_DEPTH_STENCILOP_DESC) == 16, "D3D11_DEPTH_STENCILOP_DESC size");
+CHECK_FIELD(D3D11_DEPTH_STENCILOP_DESC, StencilFailOp, 0);
+CHECK_FIELD(D3D11_DEPTH_STENCILOP_DESC, StencilDepthFailOp, 4);
+CHECK_FIELD(D3D11_DEPTH_STENCILOP_DESC, StencilPassOp, 8);
+CHECK_FIELD(D3D11_DEPTH_STENCILOP_DESC, StencilFunc, 12);
+
 _Static_assert(sizeof(D3D11_DEPTH_STENCIL_DESC) == 52, "D3D11_DEPTH_STENCIL_DESC size");
+CHECK_FIELD(D3D11_DEPTH_STENCIL_DESC, DepthEnable, 0);
+CHECK_FIELD(D3D11_DEPTH_STENCIL_DESC, DepthWriteMask, 4);
+CHECK_FIELD(D3D11_DEPTH_STENCIL_DESC, DepthFunc, 8);
+CHECK_FIELD(D3D11_DEPTH_STENCIL_DESC, StencilEnable, 12);
+CHECK_FIELD(D3D11_DEPTH_STENCIL_DESC, StencilReadMask, 16);
+CHECK_FIELD(D3D11_DEPTH_STENCIL_DESC, StencilWriteMask, 17);
+CHECK_FIELD(D3D11_DEPTH_STENCIL_DESC, FrontFace, 20);
+CHECK_FIELD(D3D11_DEPTH_STENCIL_DESC, BackFace, 36);
+
 _Static_assert(sizeof(D3D11_SAMPLER_DESC) == 52, "D3D11_SAMPLER_DESC size");
+CHECK_FIELD(D3D11_SAMPLER_DESC, Filter, 0);
+CHECK_FIELD(D3D11_SAMPLER_DESC, AddressU, 4);
+CHECK_FIELD(D3D11_SAMPLER_DESC, AddressV, 8);
+CHECK_FIELD(D3D11_SAMPLER_DESC, AddressW, 12);
+CHECK_FIELD(D3D11_SAMPLER_DESC, MipLODBias, 16);
+CHECK_FIELD(D3D11_SAMPLER_DESC, MaxAnisotropy, 20);
+CHECK_FIELD(D3D11_SAMPLER_DESC, ComparisonFunc, 24);
+CHECK_FIELD(D3D11_SAMPLER_DESC, BorderColor, 28);
+CHECK_FIELD(D3D11_SAMPLER_DESC, MinLOD, 44);
+CHECK_FIELD(D3D11_SAMPLER_DESC, MaxLOD, 48);
+
 _Static_assert(sizeof(D3D11_SHADER_RESOURCE_VIEW_DESC) == 24, "D3D11_SHADER_RESOURCE_VIEW_DESC size");
+CHECK_FIELD(D3D11_SHADER_RESOURCE_VIEW_DESC, Format, 0);
+CHECK_FIELD(D3D11_SHADER_RESOURCE_VIEW_DESC, ViewDimension, 4);
+CHECK_FIELD(D3D11_SHADER_RESOURCE_VIEW_DESC, Texture2D, 8);
+CHECK_FIELD(D3D11_SHADER_RESOURCE_VIEW_DESC, Texture2D.MostDetailedMip, 8);
+CHECK_FIELD(D3D11_SHADER_RESOURCE_VIEW_DESC, Texture2D.MipLevels, 12);
+
 _Static_assert(sizeof(D3D11_RENDER_TARGET_VIEW_DESC) == 20, "D3D11_RENDER_TARGET_VIEW_DESC size");
+CHECK_FIELD(D3D11_RENDER_TARGET_VIEW_DESC, Format, 0);
+CHECK_FIELD(D3D11_RENDER_TARGET_VIEW_DESC, ViewDimension, 4);
+CHECK_FIELD(D3D11_RENDER_TARGET_VIEW_DESC, Texture2D, 8);
+CHECK_FIELD(D3D11_RENDER_TARGET_VIEW_DESC, Texture2D.MipSlice, 8);
 
 /* Critical SDK constants. */
 _Static_assert(D3D11_CREATE_DEVICE_BGRA_SUPPORT == 0x20, "D3D11_CREATE_DEVICE_BGRA_SUPPORT");
@@ -283,13 +418,29 @@ int main(void) {
 	printf("  \"structs\": {\n");
 	printf("    \"LUID\": {\"size\": %zu, \"offsets\": {\"LowPart\": %zu, \"HighPart\": %zu}},\n",
 		sizeof(LUID), offsetof(LUID, LowPart), offsetof(LUID, HighPart));
-	printf("    \"DXGI_ADAPTER_DESC1\": {\"size\": %zu, \"offsets\": {\"Description\": %zu, \"VendorId\": %zu, \"DeviceId\": %zu, \"AdapterLuid\": %zu, \"Flags\": %zu}},\n",
-		sizeof(DXGI_ADAPTER_DESC1), offsetof(DXGI_ADAPTER_DESC1, Description), offsetof(DXGI_ADAPTER_DESC1, VendorId),
-		offsetof(DXGI_ADAPTER_DESC1, DeviceId), offsetof(DXGI_ADAPTER_DESC1, AdapterLuid), offsetof(DXGI_ADAPTER_DESC1, Flags));
-	printf("    \"D3D11_FEATURE_DATA_D3D11_OPTIONS\": {\"size\": %zu, \"offsets\": {\"ConstantBufferPartialUpdate\": %zu, \"ConstantBufferOffsetting\": %zu}},\n",
+	printf("    \"DXGI_ADAPTER_DESC1\": {\"size\": %zu, \"offsets\": {\"Description\": %zu, \"VendorId\": %zu, \"DeviceId\": %zu, \"SubSysId\": %zu, \"Revision\": %zu, \"DedicatedVideoMemory\": %zu, \"DedicatedSystemMemory\": %zu, \"SharedSystemMemory\": %zu, \"AdapterLuid\": %zu, \"Flags\": %zu}},\n",
+		sizeof(DXGI_ADAPTER_DESC1),
+		offsetof(DXGI_ADAPTER_DESC1, Description), offsetof(DXGI_ADAPTER_DESC1, VendorId),
+		offsetof(DXGI_ADAPTER_DESC1, DeviceId), offsetof(DXGI_ADAPTER_DESC1, SubSysId),
+		offsetof(DXGI_ADAPTER_DESC1, Revision), offsetof(DXGI_ADAPTER_DESC1, DedicatedVideoMemory),
+		offsetof(DXGI_ADAPTER_DESC1, DedicatedSystemMemory), offsetof(DXGI_ADAPTER_DESC1, SharedSystemMemory),
+		offsetof(DXGI_ADAPTER_DESC1, AdapterLuid), offsetof(DXGI_ADAPTER_DESC1, Flags));
+	printf("    \"D3D11_FEATURE_DATA_D3D11_OPTIONS\": {\"size\": %zu, \"offsets\": {\"OutputMergerLogicOp\": %zu, \"UAVOnlyRenderingForcedSampleCount\": %zu, \"DiscardAPIsSeenByDriver\": %zu, \"FlagsForUpdateAndCopySeenByDriver\": %zu, \"ClearView\": %zu, \"CopyWithOverlap\": %zu, \"ConstantBufferPartialUpdate\": %zu, \"ConstantBufferOffsetting\": %zu, \"MapNoOverwriteOnDynamicConstantBuffer\": %zu, \"MapNoOverwriteOnDynamicBufferSRV\": %zu, \"MultisampleRTVWithForcedSampleCountOne\": %zu, \"SAD4ShaderInstructions\": %zu, \"ExtendedDoublesShaderInstructions\": %zu, \"ExtendedResourceSharing\": %zu}},\n",
 		sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS),
+		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, OutputMergerLogicOp),
+		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, UAVOnlyRenderingForcedSampleCount),
+		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, DiscardAPIsSeenByDriver),
+		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, FlagsForUpdateAndCopySeenByDriver),
+		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, ClearView),
+		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, CopyWithOverlap),
 		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, ConstantBufferPartialUpdate),
-		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, ConstantBufferOffsetting));
+		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, ConstantBufferOffsetting),
+		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, MapNoOverwriteOnDynamicConstantBuffer),
+		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, MapNoOverwriteOnDynamicBufferSRV),
+		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, MultisampleRTVWithForcedSampleCountOne),
+		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, SAD4ShaderInstructions),
+		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, ExtendedDoublesShaderInstructions),
+		offsetof(D3D11_FEATURE_DATA_D3D11_OPTIONS, ExtendedResourceSharing));
 	printf("    \"DXGI_SAMPLE_DESC\": {\"size\": %zu, \"offsets\": {\"Count\": %zu, \"Quality\": %zu}},\n",
 		sizeof(DXGI_SAMPLE_DESC), offsetof(DXGI_SAMPLE_DESC, Count), offsetof(DXGI_SAMPLE_DESC, Quality));
 	printf("    \"D3D11_BUFFER_DESC\": {\"size\": %zu, \"offsets\": {\"ByteWidth\": %zu, \"Usage\": %zu, \"BindFlags\": %zu, \"CPUAccessFlags\": %zu, \"MiscFlags\": %zu, \"StructureByteStride\": %zu}},\n",
@@ -332,28 +483,38 @@ int main(void) {
 	printf("    \"D3D11_BLEND_DESC\": {\"size\": %zu, \"offsets\": {\"AlphaToCoverageEnable\": %zu, \"IndependentBlendEnable\": %zu, \"RenderTarget\": %zu}},\n",
 		sizeof(D3D11_BLEND_DESC), offsetof(D3D11_BLEND_DESC, AlphaToCoverageEnable),
 		offsetof(D3D11_BLEND_DESC, IndependentBlendEnable), offsetof(D3D11_BLEND_DESC, RenderTarget));
-	printf("    \"D3D11_RASTERIZER_DESC\": {\"size\": %zu, \"offsets\": {\"FillMode\": %zu, \"CullMode\": %zu, \"DepthClipEnable\": %zu, \"ScissorEnable\": %zu}},\n",
+	printf("    \"D3D11_RASTERIZER_DESC\": {\"size\": %zu, \"offsets\": {\"FillMode\": %zu, \"CullMode\": %zu, \"FrontCounterClockwise\": %zu, \"DepthBias\": %zu, \"DepthBiasClamp\": %zu, \"SlopeScaledDepthBias\": %zu, \"DepthClipEnable\": %zu, \"ScissorEnable\": %zu, \"MultisampleEnable\": %zu, \"AntialiasedLineEnable\": %zu}},\n",
 		sizeof(D3D11_RASTERIZER_DESC), offsetof(D3D11_RASTERIZER_DESC, FillMode),
-		offsetof(D3D11_RASTERIZER_DESC, CullMode), offsetof(D3D11_RASTERIZER_DESC, DepthClipEnable),
-		offsetof(D3D11_RASTERIZER_DESC, ScissorEnable));
+		offsetof(D3D11_RASTERIZER_DESC, CullMode), offsetof(D3D11_RASTERIZER_DESC, FrontCounterClockwise),
+		offsetof(D3D11_RASTERIZER_DESC, DepthBias), offsetof(D3D11_RASTERIZER_DESC, DepthBiasClamp),
+		offsetof(D3D11_RASTERIZER_DESC, SlopeScaledDepthBias), offsetof(D3D11_RASTERIZER_DESC, DepthClipEnable),
+		offsetof(D3D11_RASTERIZER_DESC, ScissorEnable), offsetof(D3D11_RASTERIZER_DESC, MultisampleEnable),
+		offsetof(D3D11_RASTERIZER_DESC, AntialiasedLineEnable));
 	printf("    \"D3D11_DEPTH_STENCILOP_DESC\": {\"size\": %zu, \"offsets\": {\"StencilFailOp\": %zu, \"StencilDepthFailOp\": %zu, \"StencilPassOp\": %zu, \"StencilFunc\": %zu}},\n",
 		sizeof(D3D11_DEPTH_STENCILOP_DESC), offsetof(D3D11_DEPTH_STENCILOP_DESC, StencilFailOp),
 		offsetof(D3D11_DEPTH_STENCILOP_DESC, StencilDepthFailOp), offsetof(D3D11_DEPTH_STENCILOP_DESC, StencilPassOp),
 		offsetof(D3D11_DEPTH_STENCILOP_DESC, StencilFunc));
-	printf("    \"D3D11_DEPTH_STENCIL_DESC\": {\"size\": %zu, \"offsets\": {\"DepthEnable\": %zu, \"DepthFunc\": %zu, \"FrontFace\": %zu, \"BackFace\": %zu}},\n",
+	printf("    \"D3D11_DEPTH_STENCIL_DESC\": {\"size\": %zu, \"offsets\": {\"DepthEnable\": %zu, \"DepthWriteMask\": %zu, \"DepthFunc\": %zu, \"StencilEnable\": %zu, \"StencilReadMask\": %zu, \"StencilWriteMask\": %zu, \"FrontFace\": %zu, \"BackFace\": %zu}},\n",
 		sizeof(D3D11_DEPTH_STENCIL_DESC), offsetof(D3D11_DEPTH_STENCIL_DESC, DepthEnable),
-		offsetof(D3D11_DEPTH_STENCIL_DESC, DepthFunc), offsetof(D3D11_DEPTH_STENCIL_DESC, FrontFace),
+		offsetof(D3D11_DEPTH_STENCIL_DESC, DepthWriteMask), offsetof(D3D11_DEPTH_STENCIL_DESC, DepthFunc),
+		offsetof(D3D11_DEPTH_STENCIL_DESC, StencilEnable), offsetof(D3D11_DEPTH_STENCIL_DESC, StencilReadMask),
+		offsetof(D3D11_DEPTH_STENCIL_DESC, StencilWriteMask), offsetof(D3D11_DEPTH_STENCIL_DESC, FrontFace),
 		offsetof(D3D11_DEPTH_STENCIL_DESC, BackFace));
-	printf("    \"D3D11_SAMPLER_DESC\": {\"size\": %zu, \"offsets\": {\"Filter\": %zu, \"AddressU\": %zu, \"MaxAnisotropy\": %zu, \"ComparisonFunc\": %zu, \"MaxLOD\": %zu}},\n",
+	printf("    \"D3D11_SAMPLER_DESC\": {\"size\": %zu, \"offsets\": {\"Filter\": %zu, \"AddressU\": %zu, \"AddressV\": %zu, \"AddressW\": %zu, \"MipLODBias\": %zu, \"MaxAnisotropy\": %zu, \"ComparisonFunc\": %zu, \"BorderColor\": %zu, \"MinLOD\": %zu, \"MaxLOD\": %zu}},\n",
 		sizeof(D3D11_SAMPLER_DESC), offsetof(D3D11_SAMPLER_DESC, Filter), offsetof(D3D11_SAMPLER_DESC, AddressU),
-		offsetof(D3D11_SAMPLER_DESC, MaxAnisotropy), offsetof(D3D11_SAMPLER_DESC, ComparisonFunc),
-		offsetof(D3D11_SAMPLER_DESC, MaxLOD));
-	printf("    \"D3D11_SHADER_RESOURCE_VIEW_DESC\": {\"size\": %zu, \"offsets\": {\"Format\": %zu, \"ViewDimension\": %zu, \"Texture2D\": %zu}},\n",
+		offsetof(D3D11_SAMPLER_DESC, AddressV), offsetof(D3D11_SAMPLER_DESC, AddressW),
+		offsetof(D3D11_SAMPLER_DESC, MipLODBias), offsetof(D3D11_SAMPLER_DESC, MaxAnisotropy),
+		offsetof(D3D11_SAMPLER_DESC, ComparisonFunc), offsetof(D3D11_SAMPLER_DESC, BorderColor),
+		offsetof(D3D11_SAMPLER_DESC, MinLOD), offsetof(D3D11_SAMPLER_DESC, MaxLOD));
+	printf("    \"D3D11_SHADER_RESOURCE_VIEW_DESC\": {\"size\": %zu, \"offsets\": {\"Format\": %zu, \"ViewDimension\": %zu, \"Texture2D\": %zu, \"Texture2D.MostDetailedMip\": %zu, \"Texture2D.MipLevels\": %zu}},\n",
 		sizeof(D3D11_SHADER_RESOURCE_VIEW_DESC), offsetof(D3D11_SHADER_RESOURCE_VIEW_DESC, Format),
-		offsetof(D3D11_SHADER_RESOURCE_VIEW_DESC, ViewDimension), offsetof(D3D11_SHADER_RESOURCE_VIEW_DESC, Texture2D));
-	printf("    \"D3D11_RENDER_TARGET_VIEW_DESC\": {\"size\": %zu, \"offsets\": {\"Format\": %zu, \"ViewDimension\": %zu, \"Texture2D\": %zu}}\n",
+		offsetof(D3D11_SHADER_RESOURCE_VIEW_DESC, ViewDimension), offsetof(D3D11_SHADER_RESOURCE_VIEW_DESC, Texture2D),
+		offsetof(D3D11_SHADER_RESOURCE_VIEW_DESC, Texture2D.MostDetailedMip),
+		offsetof(D3D11_SHADER_RESOURCE_VIEW_DESC, Texture2D.MipLevels));
+	printf("    \"D3D11_RENDER_TARGET_VIEW_DESC\": {\"size\": %zu, \"offsets\": {\"Format\": %zu, \"ViewDimension\": %zu, \"Texture2D\": %zu, \"Texture2D.MipSlice\": %zu}}\n",
 		sizeof(D3D11_RENDER_TARGET_VIEW_DESC), offsetof(D3D11_RENDER_TARGET_VIEW_DESC, Format),
-		offsetof(D3D11_RENDER_TARGET_VIEW_DESC, ViewDimension), offsetof(D3D11_RENDER_TARGET_VIEW_DESC, Texture2D));
+		offsetof(D3D11_RENDER_TARGET_VIEW_DESC, ViewDimension), offsetof(D3D11_RENDER_TARGET_VIEW_DESC, Texture2D),
+		offsetof(D3D11_RENDER_TARGET_VIEW_DESC, Texture2D.MipSlice));
 	printf("  },\n");
 
 	printf("  \"iids\": {\n");
@@ -364,6 +525,7 @@ int main(void) {
 	print_guid("IDXGIAdapter1", &IID_IDXGIAdapter1, 1);
 	print_guid("IDXGIDevice", &IID_IDXGIDevice, 1);
 	print_guid("IDXGISwapChain1", &IID_IDXGISwapChain1, 1);
+	print_guid("ID3D11Device4", &IID_ID3D11Device4, 1);
 	print_guid("ID3D11Device5", &IID_ID3D11Device5, 1);
 	print_guid("ID3D11DeviceContext4", &IID_ID3D11DeviceContext4, 1);
 	print_guid("ID3D11Fence", &IID_ID3D11Fence, 0);

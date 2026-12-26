@@ -77,6 +77,23 @@ func TestABIOracleSnapshot(t *testing.T) {
 	if err := validateABIOracleSnapshot(&pendingCopy, false); err == nil {
 		t.Fatal("expected validateABIOracleSnapshot to reject pending_msvc_ci without opt-in")
 	}
+
+	// Verify msvc_verified snapshots require non-empty MSVC and SDK versions.
+	noMSVC := *snap
+	noMSVC.OracleStatus = "msvc_verified"
+	noMSVC.MSVCVersion = ""
+	noMSVC.SDKVersion = "10.0.26100.0"
+	if err := validateABIOracleSnapshot(&noMSVC, false); err == nil || !strings.Contains(err.Error(), "msvc_version") {
+		t.Fatalf("expected msvc_version error, got %v", err)
+	}
+
+	noSDK := *snap
+	noSDK.OracleStatus = "msvc_verified"
+	noSDK.MSVCVersion = "14.52.37025"
+	noSDK.SDKVersion = ""
+	if err := validateABIOracleSnapshot(&noSDK, false); err == nil || !strings.Contains(err.Error(), "sdk_version") {
+		t.Fatalf("expected sdk_version error, got %v", err)
+	}
 }
 
 func TestPackageImportBoundaries(t *testing.T) {

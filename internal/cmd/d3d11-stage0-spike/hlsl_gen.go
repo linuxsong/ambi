@@ -50,6 +50,7 @@ var (
 	reMainEntry     = regexp.MustCompile(`\bmain\s*\(`)
 	reCrossInput    = regexp.MustCompile(`(?s)struct\s+SPIRV_Cross_Input\s*\{([^}]*)\}`)
 	reTexCoordSem   = regexp.MustCompile(`\bTEXCOORD([0-9]+)\b`)
+	reLeadingIdent  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*`)
 )
 
 type spvModule struct {
@@ -447,28 +448,140 @@ func validateHLSLSM50(stage, entry, hlsl string) error {
 	if !ok {
 		return fmt.Errorf("unknown shader module %q", key)
 	}
-	if reRegisterSpace.MatchString(hlsl) {
+	stripped := stripHLSLComments(hlsl)
+	lower := strings.ToLower(stripped)
+	if reRegisterSpace.MatchString(stripped) {
 		return fmt.Errorf("%s: disallowed register space qualifier in HLSL SM 5.0", key)
 	}
-	if strings.Contains(hlsl, "nagaSamplerHeap") {
+	if strings.Contains(lower, "nagasamplerheap") {
 		return fmt.Errorf("%s: disallowed nagaSamplerHeap in HLSL SM 5.0", key)
 	}
-	if reSamplerArray.MatchString(hlsl) {
+	if reSamplerArray.MatchString(stripped) {
 		return fmt.Errorf("%s: disallowed SamplerState array in HLSL SM 5.0", key)
 	}
-	if strings.Contains(hlsl, "SV_InstanceID") {
+	if strings.Contains(lower, "sv_instanceid") {
 		return fmt.Errorf("%s: disallowed SV_InstanceID semantic", key)
 	}
-	if !reMainEntry.MatchString(hlsl) {
+	if !reMainEntry.MatchString(stripped) {
 		return fmt.Errorf("%s: missing entry point main(", key)
 	}
-	gotRegs := extractHLSLRegisters(hlsl)
+	if err := validateTopLevelHLSLResources(key, stripped); err != nil {
+		return err
+	}
+	gotRegs := extractHLSLRegisters(stripped)
 	if !slices.Equal(gotRegs, contract.registers) {
 		return fmt.Errorf("%s: register set mismatch: got %v, want %v", key, gotRegs, contract.registers)
 	}
 	if stage == stageVertex {
-		if err := validateVertexInputSemantics(key, hlsl, contract.attrCount); err != nil {
+		if err := validateVertexInputSemantics(key, stripped, contract.attrCount); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func stripHLSLComments(src string) string {
+	var b strings.Builder
+	b.Grow(len(src))
+	i := 0
+	for i < len(src) {
+		if i+1 < len(src) && src[i] == '/' && src[i+1] == '/' {
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if i+1 < len(src) && src[i] == '/' && src[i+1] == '*' {
+			i += 2
+			for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+				if src[i] == '\n' {
+					b.WriteByte('\n')
+				}
+				i++
+			}
+			i += 2
+			continue
+		}
+		b.WriteByte(src[i])
+		i++
+	}
+	return b.String()
+}
+
+func topLevelHLSLStatements(src string) []string {
+	var stmts []string
+	var cur strings.Builder
+	braceDepth := 0
+	parenDepth := 0
+	for i := range len(src) {
+		ch := src[i]
+		switch ch {
+		case '(':
+			parenDepth++
+			if braceDepth == 0 {
+				cur.WriteByte(ch)
+			}
+		case ')':
+			if braceDepth == 0 {
+				cur.WriteByte(ch)
+			}
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '{':
+			if braceDepth == 0 && parenDepth == 0 {
+				if s := strings.TrimSpace(cur.String()); s != "" {
+					stmts = append(stmts, s)
+				}
+				cur.Reset()
+			}
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case ';':
+			if braceDepth == 0 && parenDepth == 0 {
+				if s := strings.TrimSpace(cur.String()); s != "" {
+					stmts = append(stmts, s)
+				}
+				cur.Reset()
+			}
+		default:
+			if braceDepth == 0 {
+				cur.WriteByte(ch)
+			}
+		}
+	}
+	if s := strings.TrimSpace(cur.String()); s != "" {
+		stmts = append(stmts, s)
+	}
+	return stmts
+}
+
+func isHLSLResourceDecl(stmt string) bool {
+	tok := reLeadingIdent.FindString(stmt)
+	if tok == "" {
+		return false
+	}
+	lower := strings.ToLower(tok)
+	switch lower {
+	case "cbuffer", "tbuffer", "buffer", "structuredbuffer",
+		"byteaddressbuffer", "appendstructuredbuffer", "consumestructuredbuffer":
+		return true
+	}
+	return strings.HasPrefix(lower, "texture") ||
+		strings.HasPrefix(lower, "sampler") ||
+		strings.HasPrefix(lower, "rw")
+}
+
+func validateTopLevelHLSLResources(key, stripped string) error {
+	for _, stmt := range topLevelHLSLStatements(stripped) {
+		if !isHLSLResourceDecl(stmt) {
+			continue
+		}
+		if !reRegisterBind.MatchString(stmt) {
+			return fmt.Errorf("%s: top-level resource declaration missing register binding: %q", key, stmt)
 		}
 	}
 	return nil

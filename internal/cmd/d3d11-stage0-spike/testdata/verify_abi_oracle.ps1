@@ -82,13 +82,15 @@ New-Item -ItemType Directory -Path $workDir | Out-Null
 try {
     $d3dExe = Join-Path $workDir "d3d11_abi_oracle.exe"
     $dcompExe = Join-Path $workDir "dcomp_abi_oracle.exe"
+    $d3dX64Obj = Join-Path $workDir "d3d11_abi_oracle_x64.obj"
+    $dcompX64Obj = Join-Path $workDir "dcomp_abi_oracle_x64.obj"
     $d3dArmObj = Join-Path $workDir "d3d11_abi_oracle_arm64.obj"
     $dcompArmObj = Join-Path $workDir "dcomp_abi_oracle_arm64.obj"
 
     Write-Host "Using vcvarsall: $vcVars"
 
-    # Build and run x64 oracles with explicit library links (no INITGUID).
-    $x64Cmd = "`"$vcVars`" x64 >nul && cl.exe /nologo /W4 /std:c11 `"$cSrc`" /Fe:`"$d3dExe`" /link dxguid.lib uuid.lib && cl.exe /nologo /W4 /std:c++17 /EHsc `"$cppSrc`" /Fe:`"$dcompExe`" /link dcomp.lib uuid.lib"
+    # Build and run x64 oracles with explicit library links (no INITGUID) and /Fo into $workDir.
+    $x64Cmd = "`"$vcVars`" x64 >nul && cl.exe /nologo /W4 /std:c11 `"$cSrc`" /Fo:`"$d3dX64Obj`" /Fe:`"$d3dExe`" /link dxguid.lib uuid.lib && cl.exe /nologo /W4 /std:c++17 /EHsc `"$cppSrc`" /Fo:`"$dcompX64Obj`" /Fe:`"$dcompExe`" /link dcomp.lib uuid.lib"
     Invoke-CmdChecked $x64Cmd | Write-Host
 
     # Cross-compile for ARM64 (/c only) to enforce all static_assert and signature checks.
@@ -101,6 +103,12 @@ try {
     foreach ($line in $envInfoRaw) {
         if ($line -match '^VCToolsVersion=(.+)$') { $msvcVersion = $Matches[1].Trim() }
         if ($line -match '^WindowsSDKVersion=(.+)$') { $sdkVersion = $Matches[1].Trim().TrimEnd('\') }
+    }
+    if ([string]::IsNullOrWhiteSpace($msvcVersion)) {
+        throw "Failed to detect non-empty VCToolsVersion from vcvarsall environment"
+    }
+    if ([string]::IsNullOrWhiteSpace($sdkVersion)) {
+        throw "Failed to detect non-empty WindowsSDKVersion from vcvarsall environment"
     }
 
     $d3dJson = (& $d3dExe | Out-String) | ConvertFrom-Json
@@ -170,6 +178,12 @@ try {
         $snap = (Get-Content -Raw -Path $snapshotPath) | ConvertFrom-Json
         if ($snap.oracle_status -cne "msvc_verified") {
             throw "Snapshot oracle_status is '$($snap.oracle_status)'; must be 'msvc_verified'"
+        }
+        if ([string]::IsNullOrWhiteSpace($snap.msvc_version)) {
+            throw "Snapshot msvc_version must be non-empty"
+        }
+        if ([string]::IsNullOrWhiteSpace($snap.sdk_version)) {
+            throw "Snapshot sdk_version must be non-empty"
         }
         $candObj = $candidateJsonText | ConvertFrom-Json
         Assert-JsonEqual "schema_version" $candObj.schema_version $snap.schema_version

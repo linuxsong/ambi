@@ -119,7 +119,7 @@ var comInterfaces = []comInterfaceSpec{
 	{name: "ID3D11Device1", parent: "ID3D11Device", ownMethods: 7, totalSlots: 50, headerGroup: "d3d11"},
 	{name: "ID3D11Device2", parent: "ID3D11Device1", ownMethods: 4, totalSlots: 54, headerGroup: "d3d11"},
 	{name: "ID3D11Device3", parent: "ID3D11Device2", ownMethods: 11, totalSlots: 65, headerGroup: "d3d11"},
-	{name: "ID3D11Device4", parent: "ID3D11Device3", ownMethods: 2, totalSlots: 67, headerGroup: "d3d11"},
+	{name: "ID3D11Device4", parent: "ID3D11Device3", ownMethods: 2, totalSlots: 67, iid: "8992ab71-02e6-4b8d-ba48-b056dcda42c4", headerGroup: "d3d11"},
 	{name: "ID3D11Device5", parent: "ID3D11Device4", ownMethods: 2, totalSlots: 69, iid: "8ffde202-a0e7-45df-9e01-e837801b5ea0", headerGroup: "d3d11"},
 
 	{name: "ID3D11DeviceChild", parent: "IUnknown", ownMethods: 4, totalSlots: 7, headerGroup: "d3d11"},
@@ -229,8 +229,19 @@ var comABIWhitelist = []comMethodSpec{
 // C11 Oracle, and the embedded oracle snapshot.
 var expectedStructs = []structLayoutExpect{
 	{Name: "LUID", Size: 8, Fields: []structFieldExpect{{"LowPart", 0}, {"HighPart", 4}}},
-	{Name: "DXGI_ADAPTER_DESC1", Size: 312, Fields: []structFieldExpect{{"Description", 0}, {"VendorId", 256}, {"DeviceId", 260}, {"AdapterLuid", 296}, {"Flags", 304}}},
-	{Name: "D3D11_FEATURE_DATA_D3D11_OPTIONS", Size: 56, Fields: []structFieldExpect{{"ConstantBufferPartialUpdate", 24}, {"ConstantBufferOffsetting", 28}}},
+	{Name: "DXGI_ADAPTER_DESC1", Size: 312, Fields: []structFieldExpect{
+		{"Description", 0}, {"VendorId", 256}, {"DeviceId", 260}, {"SubSysId", 264}, {"Revision", 268},
+		{"DedicatedVideoMemory", 272}, {"DedicatedSystemMemory", 280}, {"SharedSystemMemory", 288},
+		{"AdapterLuid", 296}, {"Flags", 304},
+	}},
+	{Name: "D3D11_FEATURE_DATA_D3D11_OPTIONS", Size: 56, Fields: []structFieldExpect{
+		{"OutputMergerLogicOp", 0}, {"UAVOnlyRenderingForcedSampleCount", 4}, {"DiscardAPIsSeenByDriver", 8},
+		{"FlagsForUpdateAndCopySeenByDriver", 12}, {"ClearView", 16}, {"CopyWithOverlap", 20},
+		{"ConstantBufferPartialUpdate", 24}, {"ConstantBufferOffsetting", 28},
+		{"MapNoOverwriteOnDynamicConstantBuffer", 32}, {"MapNoOverwriteOnDynamicBufferSRV", 36},
+		{"MultisampleRTVWithForcedSampleCountOne", 40}, {"SAD4ShaderInstructions", 44},
+		{"ExtendedDoublesShaderInstructions", 48}, {"ExtendedResourceSharing", 52},
+	}},
 	{Name: "DXGI_SAMPLE_DESC", Size: 8, Fields: []structFieldExpect{{"Count", 0}, {"Quality", 4}}},
 	{Name: "D3D11_BUFFER_DESC", Size: 24, Fields: []structFieldExpect{{"ByteWidth", 0}, {"Usage", 4}, {"BindFlags", 8}, {"CPUAccessFlags", 12}, {"MiscFlags", 16}, {"StructureByteStride", 20}}},
 	{Name: "D3D11_TEXTURE2D_DESC", Size: 44, Fields: []structFieldExpect{{"Width", 0}, {"Height", 4}, {"MipLevels", 8}, {"ArraySize", 12}, {"Format", 16}, {"SampleDesc", 20}, {"Usage", 28}, {"BindFlags", 32}, {"CPUAccessFlags", 36}, {"MiscFlags", 40}}},
@@ -242,12 +253,27 @@ var expectedStructs = []structLayoutExpect{
 	{Name: "D3D11_INPUT_ELEMENT_DESC", Size: 32, Fields: []structFieldExpect{{"SemanticName", 0}, {"SemanticIndex", 8}, {"Format", 12}, {"InputSlot", 16}, {"AlignedByteOffset", 20}, {"InputSlotClass", 24}, {"InstanceDataStepRate", 28}}},
 	{Name: "D3D11_RENDER_TARGET_BLEND_DESC", Size: 32, Fields: []structFieldExpect{{"BlendEnable", 0}, {"SrcBlend", 4}, {"DestBlend", 8}, {"BlendOp", 12}, {"SrcBlendAlpha", 16}, {"DestBlendAlpha", 20}, {"BlendOpAlpha", 24}, {"RenderTargetWriteMask", 28}}},
 	{Name: "D3D11_BLEND_DESC", Size: 264, Fields: []structFieldExpect{{"AlphaToCoverageEnable", 0}, {"IndependentBlendEnable", 4}, {"RenderTarget", 8}}},
-	{Name: "D3D11_RASTERIZER_DESC", Size: 40, Fields: []structFieldExpect{{"FillMode", 0}, {"CullMode", 4}, {"DepthClipEnable", 24}, {"ScissorEnable", 28}}},
+	{Name: "D3D11_RASTERIZER_DESC", Size: 40, Fields: []structFieldExpect{
+		{"FillMode", 0}, {"CullMode", 4}, {"FrontCounterClockwise", 8}, {"DepthBias", 12},
+		{"DepthBiasClamp", 16}, {"SlopeScaledDepthBias", 20}, {"DepthClipEnable", 24},
+		{"ScissorEnable", 28}, {"MultisampleEnable", 32}, {"AntialiasedLineEnable", 36},
+	}},
 	{Name: "D3D11_DEPTH_STENCILOP_DESC", Size: 16, Fields: []structFieldExpect{{"StencilFailOp", 0}, {"StencilDepthFailOp", 4}, {"StencilPassOp", 8}, {"StencilFunc", 12}}},
-	{Name: "D3D11_DEPTH_STENCIL_DESC", Size: 52, Fields: []structFieldExpect{{"DepthEnable", 0}, {"DepthFunc", 8}, {"FrontFace", 20}, {"BackFace", 36}}},
-	{Name: "D3D11_SAMPLER_DESC", Size: 52, Fields: []structFieldExpect{{"Filter", 0}, {"AddressU", 4}, {"MaxAnisotropy", 20}, {"ComparisonFunc", 24}, {"MaxLOD", 48}}},
-	{Name: "D3D11_SHADER_RESOURCE_VIEW_DESC", Size: 24, Fields: []structFieldExpect{{"Format", 0}, {"ViewDimension", 4}, {"Texture2D", 8}}},
-	{Name: "D3D11_RENDER_TARGET_VIEW_DESC", Size: 20, Fields: []structFieldExpect{{"Format", 0}, {"ViewDimension", 4}, {"Texture2D", 8}}},
+	{Name: "D3D11_DEPTH_STENCIL_DESC", Size: 52, Fields: []structFieldExpect{
+		{"DepthEnable", 0}, {"DepthWriteMask", 4}, {"DepthFunc", 8}, {"StencilEnable", 12},
+		{"StencilReadMask", 16}, {"StencilWriteMask", 17}, {"FrontFace", 20}, {"BackFace", 36},
+	}},
+	{Name: "D3D11_SAMPLER_DESC", Size: 52, Fields: []structFieldExpect{
+		{"Filter", 0}, {"AddressU", 4}, {"AddressV", 8}, {"AddressW", 12}, {"MipLODBias", 16},
+		{"MaxAnisotropy", 20}, {"ComparisonFunc", 24}, {"BorderColor", 28}, {"MinLOD", 44}, {"MaxLOD", 48},
+	}},
+	{Name: "D3D11_SHADER_RESOURCE_VIEW_DESC", Size: 24, Fields: []structFieldExpect{
+		{"Format", 0}, {"ViewDimension", 4}, {"Texture2D", 8},
+		{"Texture2D.MostDetailedMip", 8}, {"Texture2D.MipLevels", 12},
+	}},
+	{Name: "D3D11_RENDER_TARGET_VIEW_DESC", Size: 20, Fields: []structFieldExpect{
+		{"Format", 0}, {"ViewDimension", 4}, {"Texture2D", 8}, {"Texture2D.MipSlice", 8},
+	}},
 }
 
 var expectedConstants = map[string]uint64{
@@ -279,6 +305,12 @@ func validateABIOracleSnapshot(snap *abiOracleSnapshot, allowPending bool) error
 	}
 	switch snap.OracleStatus {
 	case "msvc_verified":
+		if snap.MSVCVersion == "" {
+			return errors.New("oracle snapshot msvc_version must be non-empty when oracle_status is msvc_verified")
+		}
+		if snap.SDKVersion == "" {
+			return errors.New("oracle snapshot sdk_version must be non-empty when oracle_status is msvc_verified")
+		}
 	case "pending_msvc_ci":
 		if !allowPending {
 			return fmt.Errorf("oracle_status is %q; require \"msvc_verified\" (set AMBI_ALLOW_PENDING_ABI_ORACLE=1 only for pre-CI local checks)", snap.OracleStatus)

@@ -309,11 +309,7 @@ func (s *OverflowState) readSourceRef(rc ReadContext, dep *overflowDepNode, op s
 }
 
 func (s *OverflowState) setCollapsed(next []int) {
-	if len(next) == 0 {
-		s.clearCollapsed()
-		return
-	}
-	s.collapsed = append(s.collapsed[:0], next...)
+	s.collapsed = assignShrinkableSlice(s.collapsed, next)
 }
 
 func (s *OverflowState) clearCollapsed() {
@@ -501,6 +497,21 @@ type overflowCommitScratch struct {
 	notify       []overflowStateNotify
 }
 
+func assignShrinkableSlice[T any](dst, src []T) []T {
+	if len(src) == 0 {
+		if cap(dst) > overflowScratchRetainCap {
+			return nil
+		}
+		return dst[:0]
+	}
+	if len(src) <= overflowScratchRetainCap && cap(dst) > 2*overflowScratchRetainCap {
+		out := make([]T, len(src))
+		copy(out, src)
+		return out
+	}
+	return append(dst[:0], src...)
+}
+
 func resetOverflowSlice[T any](s []T) []T {
 	n := len(s)
 	clear(s)
@@ -616,11 +627,7 @@ func (t *treeStore) reconcileOverflowRow(st *phase1State, elem *OverflowRowEleme
 	childrenChanged := !slices.Equal(oldChildren, newChildren)
 	oc.alwaysShow = elem.alwaysShowOverflow
 	if metaChanged {
-		if len(nextSlots) == 0 && cap(oc.slots) > overflowScratchRetainCap {
-			oc.slots = nil
-		} else {
-			oc.slots = append(oc.slots[:0], nextSlots...)
-		}
+		oc.slots = assignShrinkableSlice(oc.slots, nextSlots)
 	}
 	if childrenChanged {
 		node.children = newChildren
@@ -762,6 +769,8 @@ func (p *framePipeline) collectOverflowRowFrameCollapsed(n *RenderNode, rowColla
 	}
 	if len(oc.frameCollapsed) == 0 && cap(oc.frameCollapsed) > overflowScratchRetainCap {
 		oc.frameCollapsed = nil
+	} else if len(oc.frameCollapsed) > 0 && len(oc.frameCollapsed) <= overflowScratchRetainCap && cap(oc.frameCollapsed) > 2*overflowScratchRetainCap {
+		oc.frameCollapsed = slices.Clone(oc.frameCollapsed)
 	}
 }
 
@@ -824,7 +833,7 @@ func (p *framePipeline) commitOverflowStates(root *RenderNode) {
 			}
 			sc.liveBindings = append(sc.liveBindings, overflowStateBinding{state: oc.state, node: n})
 			if sc.liveSeen == nil {
-				sc.liveSeen = make(map[*OverflowState]struct{}, len(t.overflowRowIDs))
+				sc.liveSeen = make(map[*OverflowState]struct{}, min(len(t.overflowRowIDs), overflowScratchRetainCap))
 			}
 			sc.liveSeen[oc.state] = struct{}{}
 		}
@@ -953,7 +962,8 @@ func notifyUnboundOverflowStates(app *App, unbound []*OverflowState, unwinding b
 }
 
 func (a *App) flushOverflowStateWakes() {
-	if a == nil || !a.pendingOverflowWake || !a.isAlive() || a.batchDepth > 0 || a.draining {
+	if a == nil || !a.pendingOverflowWake || !a.isAlive() ||
+		a.batchDepth > 0 || a.flushingSelDepth > 0 || a.draining || !a.canFlushNow() {
 		return
 	}
 	a.pendingOverflowWake = false

@@ -648,6 +648,7 @@ func (a *App) drainPost() {
 			a.draining = false
 			if !completed {
 				a.schedulePostOnUnwind()
+				a.flushOverflowStateWakes()
 			}
 		}()
 		a.drainPostQueue()

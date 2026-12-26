@@ -579,12 +579,20 @@ func (hc *headlessCore) Close() {
 		}
 		if app != nil {
 			app.removeWindow(win)
-			app.notifyWindowRemoved(win)
 			if hc.ownsApp {
-				app.closeApp()
+				defer app.closeApp()
 			} else if len(unboundNotify) > 0 && app.isAlive() {
-				notifyUnboundOverflowStates(app, unboundNotify, !completed)
+				hookCompleted := false
+				defer func() {
+					if app.isAlive() {
+						notifyUnboundOverflowStates(app, unboundNotify, !completed || !hookCompleted)
+					}
+				}()
+				app.notifyWindowRemoved(win)
+				hookCompleted = true
+				return
 			}
+			app.notifyWindowRemoved(win)
 		}
 	}
 	defer func() {

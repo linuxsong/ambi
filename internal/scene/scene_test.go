@@ -3330,3 +3330,53 @@ func TestGlyphKeySize(t *testing.T) {
 		t.Fatalf("sizeof(GlyphKey) = %d, want 16", got)
 	}
 }
+
+func TestHasRedactionAndIsClipSegment(t *testing.T) {
+	var nilScene *Scene
+	if nilScene.HasRedaction() {
+		t.Fatal("nil Scene must report HasRedaction() == false")
+	}
+
+	var s Scene
+	s.Reset(200, 200, Color{})
+	if s.HasRedaction() {
+		t.Fatal("empty Scene must report HasRedaction() == false")
+	}
+	s.AddQuad(Quad{Bounds: Rect{X: 0, Y: 0, W: 10, H: 10}, Fill: Color{A: 1}})
+	if s.HasRedaction() {
+		t.Fatal("ordinary quad must not set HasRedaction()")
+	}
+	s.AddQuad(Quad{Bounds: Rect{X: 0, Y: 0, W: 10, H: 10}, Redact: true})
+	if !s.HasRedaction() {
+		t.Fatal("redaction quad must set HasRedaction() == true")
+	}
+
+	s.Reset(200, 200, Color{})
+	s.PushLayer(Layer{Opacity: 0.5, Scale: 1})
+	s.AddQuad(Quad{Bounds: Rect{X: 0, Y: 0, W: 20, H: 20}, Fill: Color{A: 1}})
+	s.AddQuad(Quad{Bounds: Rect{X: 5, Y: 5, W: 20, H: 20}, Fill: Color{R: 1, A: 1}})
+	s.PopLayer()
+	if len(s.Layers) != 1 || s.Layers[0].IsClipSegment() {
+		t.Fatalf("explicit opacity layer must report IsClipSegment() == false, layers=%+v", s.Layers)
+	}
+
+	s.Reset(200, 200, Color{})
+	for i := range MaxClipMaskDepth + 1 {
+		off := float32(i)
+		s.PushRoundedClip(Rect{X: off, Y: off, W: 100, H: 100}, UniformRadii(4))
+	}
+	s.AddQuad(Quad{Bounds: Rect{X: 40, Y: 40, W: 20, H: 20}, Fill: Color{A: 1}})
+	for range MaxClipMaskDepth + 1 {
+		s.PopClip()
+	}
+	foundSegment := false
+	for _, l := range s.Layers {
+		if l.IsClipSegment() {
+			foundSegment = true
+			break
+		}
+	}
+	if !foundSegment {
+		t.Fatalf("expected clip mask overflow past MaxClipMaskDepth to emit a segment layer, got %+v", s.Layers)
+	}
+}

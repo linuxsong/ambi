@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -138,6 +141,251 @@ func TestValidateLoadedPackagesIOSPrecise(t *testing.T) {
 		}
 		if err := validateImportClosure(iosSpec, []pkgInfo{{ImportPath: modPrefix + "/x", DepsErrors: []pkgError{{Err: "cycle"}}}}); err == nil {
 			t.Fatal("expected error for closure deps error")
+		}
+	})
+}
+
+func TestIsUnicodeNormDepBranches(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{path: "unicode/norm", want: true},
+		{path: "unicode/norm/sub", want: true},
+		{path: "golang.org/x/text/unicode/norm", want: true},
+		{path: "golang.org/x/text/unicode/norm/internal", want: true},
+		{path: "unicode/norm2", want: false},
+		{path: "golang.org/x/text/unicode/norm2", want: false},
+		{path: "myunicode/norm", want: false},
+		{path: "unicode/utf8", want: false},
+	}
+	for _, tc := range cases {
+		if got := isUnicodeNormDep(tc.path); got != tc.want {
+			t.Fatalf("isUnicodeNormDep(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestValidateCoreTestPackagesAndIOSClosure(t *testing.T) {
+	iosSpec := loadSpec{target: target{goos: "ios", goarch: "arm64"}, cgoEnabled: "0"}
+	linuxSpec := loadSpec{target: target{goos: "linux", goarch: "amd64"}, cgoEnabled: "0"}
+	corePath := modPrefix + "/core"
+	coreSubPath := modPrefix + "/core/sub"
+	coreVariant := corePath + " [" + corePath + ".test]"
+	coreXTestVariant := corePath + "_test [" + corePath + ".test]"
+
+	t.Run("ios_second_stage_closure_success_via_goListFn", func(t *testing.T) {
+		orig := goListFn
+		t.Cleanup(func() { goListFn = orig })
+
+		type callRecord struct {
+			withErrFlag bool
+			extraArgs   []string
+			patterns    []string
+		}
+		var calls []callRecord
+		goListFn = func(_ context.Context, _ string, _ loadSpec, withErrFlag bool, extraArgs, patterns []string) ([]pkgInfo, error) {
+			calls = append(calls, callRecord{
+				withErrFlag: withErrFlag,
+				extraArgs:   slices.Clone(extraArgs),
+				patterns:    slices.Clone(patterns),
+			})
+			switch len(calls) {
+			case 1:
+				return []pkgInfo{
+					{ImportPath: corePath, Name: "core", Imports: []string{"fmt"}},
+					{ImportPath: coreSubPath, Name: "sub", Imports: []string{"strings"}},
+				}, nil
+			case 2:
+				return []pkgInfo{
+					{ImportPath: corePath, Name: "core", Imports: []string{"fmt"}},
+					{ImportPath: coreVariant, Name: "core", ForTest: corePath, Imports: []string{"fmt", "net/url"}, Deps: []string{"net/url", "errors"}},
+					{ImportPath: coreXTestVariant, Name: "core_test", ForTest: corePath, Imports: []string{"testing", coreVariant}, Deps: []string{"testing", "net/http/httptest"}},
+					{
+						ImportPath: corePath + ".test",
+						Name:       "main",
+						Imports:    []string{"os", "testing", coreVariant, coreXTestVariant},
+						Deps:       []string{"os", "testing", "crypto/tls"},
+						Error:      &pkgError{Err: iosNoCgoLinkErr},
+					},
+					{ImportPath: coreSubPath, Name: "sub", Imports: []string{"strings"}},
+				}, nil
+			case 3:
+				return []pkgInfo{
+					{ImportPath: "fmt", Name: "fmt"},
+					{ImportPath: "net/url", Name: "url"},
+					{ImportPath: "os", Name: "os"},
+					{ImportPath: "testing", Name: "testing"},
+				}, nil
+			default:
+				return nil, errors.New("unexpected extra goListFn call")
+			}
+		}
+
+		pkgs, err := runGoList(t.Context(), ".", iosSpec)
+		if err != nil {
+			t.Fatalf("runGoList failed: %v", err)
+		}
+		if len(calls) != 3 {
+			t.Fatalf("goListFn call count = %d, want 3", len(calls))
+		}
+		if calls[1].withErrFlag != true || !slices.Equal(calls[1].extraArgs, []string{"-test"}) {
+			t.Fatalf("call[1] = %+v, want withErrFlag=true extraArgs=[-test]", calls[1])
+		}
+		wantClosurePatterns := []string{"fmt", "net/url", "os", "testing"}
+		if calls[2].withErrFlag != false || len(calls[2].extraArgs) != 0 || !slices.Equal(calls[2].patterns, wantClosurePatterns) {
+			t.Fatalf("call[2] = %+v, want withErrFlag=false extraArgs=[] patterns=%v", calls[2], wantClosurePatterns)
+		}
+		if len(pkgs) != 2 {
+			t.Fatalf("returned pkgs count = %d, want 2 (test packages must not leak into set.pkgs)", len(pkgs))
+		}
+		for _, wantDep := range []string{"crypto/tls", "errors", "fmt", "net/http/httptest", "net/url", "os", "testing"} {
+			if !slices.Contains(pkgs[0].TestDeps, wantDep) {
+				t.Fatalf("pkgs[0].TestDeps = %v, missing %q", pkgs[0].TestDeps, wantDep)
+			}
+		}
+		for _, dep := range pkgs[0].TestDeps {
+			if isSyntheticTestVariant(dep) {
+				t.Fatalf("synthetic test variant %q leaked into TestDeps", dep)
+			}
+		}
+	})
+
+	t.Run("ios_second_stage_closure_errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			closurePkgs []pkgInfo
+			closureErr  error
+			wantSub     string
+		}{
+			{
+				name:       "exec_error",
+				closureErr: errors.New("cannot find package missing/pkg"),
+				wantSub:    "ios core test import closure",
+			},
+			{
+				name:        "pkg_error_in_closure",
+				closurePkgs: []pkgInfo{{ImportPath: "missing/pkg", Error: &pkgError{Err: "not found"}}},
+				wantSub:     "closure package error",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				call := 0
+				listFn := func(_ context.Context, _ string, _ loadSpec, withErrFlag bool, _, _ []string) ([]pkgInfo, error) {
+					call++
+					switch call {
+					case 1:
+						return []pkgInfo{{ImportPath: corePath, Name: "core"}}, nil
+					case 2:
+						return []pkgInfo{
+							{ImportPath: coreVariant, Name: "core", ForTest: corePath, Imports: []string{"missing/pkg"}},
+							{ImportPath: corePath + ".test", Name: "main", Imports: []string{"testing", coreVariant}, Error: &pkgError{Err: iosNoCgoLinkErr}},
+						}, nil
+					case 3:
+						if withErrFlag {
+							t.Fatal("second-stage closure must run with withErrFlag=false")
+						}
+						return tc.closurePkgs, tc.closureErr
+					default:
+						return nil, errors.New("unexpected call")
+					}
+				}
+				_, err := runGoListWith(t.Context(), ".", iosSpec, listFn)
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("err = %v, want substring %q", err, tc.wantSub)
+				}
+			})
+		}
+	})
+
+	t.Run("validateCoreTestPackages_rejects_errors_and_C", func(t *testing.T) {
+		targets := map[string]int{corePath: 0}
+		cases := []struct {
+			name     string
+			spec     loadSpec
+			testPkgs []pkgInfo
+			wantSub  string
+		}{
+			{
+				name:     "empty_test_pkgs",
+				spec:     iosSpec,
+				testPkgs: nil,
+				wantSub:  "returned no packages",
+			},
+			{
+				name: "deps_error",
+				spec: iosSpec,
+				testPkgs: []pkgInfo{
+					{ImportPath: coreVariant, ForTest: corePath, DepsErrors: []pkgError{{Err: "missing dep"}}},
+				},
+				wantSub: "dependency error",
+			},
+			{
+				name: "non_core_target_test_main_rejected",
+				spec: iosSpec,
+				testPkgs: []pkgInfo{
+					{ImportPath: modPrefix + "/widgets.test", Name: "main", Error: &pkgError{Err: iosNoCgoLinkErr}},
+				},
+				wantSub: "package error",
+			},
+			{
+				name: "linux_disallows_ios_link_error",
+				spec: linuxSpec,
+				testPkgs: []pkgInfo{
+					{ImportPath: corePath + ".test", Name: "main", Error: &pkgError{Err: iosNoCgoLinkErr}},
+				},
+				wantSub: "package error",
+			},
+			{
+				name: "ios_test_main_imports_C_rejected",
+				spec: iosSpec,
+				testPkgs: []pkgInfo{
+					{ImportPath: corePath + ".test", Name: "main", Imports: []string{"C"}, Error: &pkgError{Err: iosNoCgoLinkErr}},
+				},
+				wantSub: "must not import C",
+			},
+			{
+				name: "synthetic_variant_imports_C_rejected",
+				spec: iosSpec,
+				testPkgs: []pkgInfo{
+					{ImportPath: coreVariant, Name: "core", ForTest: corePath, Imports: []string{"C"}},
+					{ImportPath: corePath + ".test", Name: "main", Imports: []string{coreVariant}, Error: &pkgError{Err: iosNoCgoLinkErr}},
+				},
+				wantSub: "must not import C",
+			},
+			{
+				name: "synthetic_xtest_variant_imports_C_rejected",
+				spec: linuxSpec,
+				testPkgs: []pkgInfo{
+					{ImportPath: coreXTestVariant, Name: "core_test", ForTest: corePath, Imports: []string{"C"}},
+				},
+				wantSub: "must not import C",
+			},
+			{
+				name: "synthetic_variant_without_ForTest_imports_C_rejected",
+				spec: iosSpec,
+				testPkgs: []pkgInfo{
+					{ImportPath: coreVariant, Name: "core", Imports: []string{"C"}},
+					{ImportPath: corePath + ".test", Name: "main", Imports: []string{coreVariant}, Error: &pkgError{Err: iosNoCgoLinkErr}},
+				},
+				wantSub: "must not import C",
+			},
+			{
+				name: "missing_synthetic_variant_rejected",
+				spec: iosSpec,
+				testPkgs: []pkgInfo{
+					{ImportPath: corePath + ".test", Name: "main", Imports: []string{coreVariant}, Error: &pkgError{Err: iosNoCgoLinkErr}},
+				},
+				wantSub: "missing synthetic test variant",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := validateCoreTestPackages(tc.spec, tc.testPkgs, targets)
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("validateCoreTestPackages(%s) err = %v, want substring %q", tc.name, err, tc.wantSub)
+				}
+			})
 		}
 	})
 }
@@ -496,6 +744,66 @@ func TestRulesMatrixTable(t *testing.T) {
 				ImportPath: modPrefix + "/core",
 				Imports:    []string{modPrefix + "/internal/agentserver"},
 				Deps:       []string{modPrefix + "/agent", "regexp"},
+			},
+		},
+		{
+			name:     "adr123_core_direct_crypto_tls_rejected",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{"crypto/tls"}},
+			wantFail: true,
+			wantSub:  "crypto/tls",
+		},
+		{
+			name:     "adr123_core_transitive_crypto_tls_rejected",
+			spec:     loadSpec{target: linux, tags: "ambi_dev", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{"crypto/tls"}},
+			wantFail: true,
+			wantSub:  "crypto/tls",
+		},
+		{
+			name:     "adr123_core_direct_unicode_norm_subpkg_rejected",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{"golang.org/x/text/unicode/norm/sub"}},
+			wantFail: true,
+			wantSub:  "unicode/norm",
+		},
+		{
+			name:     "adr123_core_transitive_unicode_norm_rejected",
+			spec:     loadSpec{target: darwin, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Deps: []string{"golang.org/x/text/unicode/norm"}},
+			wantFail: true,
+			wantSub:  "unicode/norm",
+		},
+		{
+			name:     "adr123_core_test_direct_net_http_rejected",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", TestImports: []string{"net/http"}},
+			wantFail: true,
+			wantSub:  "core tests must not depend on net/http or crypto/tls",
+		},
+		{
+			name:     "adr123_core_xtest_crypto_tls_rejected",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", XTestImports: []string{"crypto/tls"}},
+			wantFail: true,
+			wantSub:  "core tests must not depend on net/http or crypto/tls",
+		},
+		{
+			name:     "adr123_core_test_transitive_net_http_rejected",
+			spec:     loadSpec{target: ios, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", TestDeps: []string{"net/http/httptest"}},
+			wantFail: true,
+			wantSub:  "core tests must not depend on net/http or crypto/tls",
+		},
+		{
+			name: "adr123_core_and_tests_allow_net_url",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/core",
+				Imports:      []string{"net/url"},
+				TestImports:  []string{"net/url"},
+				XTestImports: []string{"net/url"},
+				TestDeps:     []string{"net/url"},
 			},
 		},
 		{

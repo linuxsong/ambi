@@ -303,11 +303,15 @@ func (c *ruleChecker) checkCoreRules(p *pkgInfo) {
 		return matchesTree(imp, puregoPkg)
 	}, "core must not directly import purego (platform/gpu internal packages own FFI bindings)")
 	c.forbidDeps(p, func(dep string) bool {
-		if matchesTree(dep, "net/http") || dep == "flag" || matchesTree(dep, modPrefix+"/internal/cldr") {
+		if matchesTree(dep, "net/http") || matchesTree(dep, "crypto/tls") || dep == "flag" ||
+			matchesTree(dep, modPrefix+"/internal/cldr") || isUnicodeNormDep(dep) {
 			return true
 		}
 		return !isDevBuild && matchesTree(dep, modPrefix+"/agent")
 	}, coreTransitiveDepRuleMsg(isDevBuild))
+	c.forbidTestDeps(p, func(dep string) bool {
+		return matchesTree(dep, "net/http") || matchesTree(dep, "crypto/tls")
+	}, "core tests must not depend on net/http or crypto/tls (ADR-123 §5)")
 
 	// On darwin, github.com/ebitengine/purego/objc transitively pulls in regexp,
 	// so core enforces transitive zero regexp only off darwin.
@@ -318,13 +322,20 @@ func (c *ruleChecker) checkCoreRules(p *pkgInfo) {
 	}
 }
 
+func isUnicodeNormDep(path string) bool {
+	return path == "unicode/norm" ||
+		strings.HasPrefix(path, "unicode/norm/") ||
+		strings.HasSuffix(path, "/unicode/norm") ||
+		strings.Contains(path, "/unicode/norm/")
+}
+
 func isCoreForbiddenDirectImport(imp string, isDevBuild bool) bool {
 	if matchesAnyTree(imp,
-		"net/http", "regexp", "encoding/json",
+		"net/http", "crypto/tls", "regexp", "encoding/json",
 		modPrefix+"/internal/cldr",
 		modPrefix+"/agent",
 		modPrefix+"/ui",
-	) || imp == "flag" {
+	) || imp == "flag" || isUnicodeNormDep(imp) {
 		return true
 	}
 	if !isDevBuild && matchesTree(imp, modPrefix+"/internal/agentserver") {
@@ -340,16 +351,16 @@ func isCoreForbiddenDirectImport(imp string, isDevBuild bool) bool {
 
 func coreDirectImportRuleMsg(isDevBuild bool) string {
 	if isDevBuild {
-		return "core (-tags ambi_dev) must not directly import net/http, regexp, flag, encoding/json, internal/cldr, agent or upper public layers"
+		return "core (-tags ambi_dev) must not directly import net/http, crypto/tls, unicode/norm, regexp, flag, encoding/json, internal/cldr, agent or upper public layers"
 	}
-	return "core default build must not directly import net/http, regexp, flag, encoding/json, internal/cldr, internal/agentserver, agent or upper public layers"
+	return "core default build must not directly import net/http, crypto/tls, unicode/norm, regexp, flag, encoding/json, internal/cldr, internal/agentserver, agent or upper public layers"
 }
 
 func coreTransitiveDepRuleMsg(isDevBuild bool) string {
 	if isDevBuild {
-		return "core (-tags ambi_dev) must not transitively depend on net/http, flag or internal/cldr"
+		return "core (-tags ambi_dev) must not transitively depend on net/http, crypto/tls, unicode/norm, flag or internal/cldr"
 	}
-	return "core must not transitively depend on net/http, flag, internal/cldr or agent"
+	return "core must not transitively depend on net/http, crypto/tls, unicode/norm, flag, internal/cldr or agent"
 }
 
 func (c *ruleChecker) checkPublicLayerRules(p *pkgInfo) {
@@ -759,6 +770,18 @@ func (c *ruleChecker) forbidDeps(p *pkgInfo, forbid func(string) bool, rule stri
 		if !seen[dep] && forbid(dep) {
 			seen[dep] = true
 			c.add(rule, p.ImportPath, dep)
+		}
+	}
+}
+
+func (c *ruleChecker) forbidTestDeps(p *pkgInfo, forbid func(string) bool, rule string) {
+	seen := make(map[string]bool)
+	for _, list := range [3][]string{p.TestImports, p.XTestImports, p.TestDeps} {
+		for _, dep := range list {
+			if !seen[dep] && forbid(dep) {
+				seen[dep] = true
+				c.add(rule, p.ImportPath, dep)
+			}
 		}
 	}
 }

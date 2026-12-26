@@ -76,15 +76,22 @@ type pkgError struct {
 type pkgInfo struct {
 	ImportPath   string     `json:"ImportPath"`
 	Name         string     `json:"Name"`
+	ForTest      string     `json:"ForTest"`
 	Imports      []string   `json:"Imports"`
 	Deps         []string   `json:"Deps"`
 	TestGoFiles  []string   `json:"TestGoFiles"`
 	TestImports  []string   `json:"TestImports"`
 	XTestImports []string   `json:"XTestImports"`
+	TestDeps     []string   `json:"-"`
 	CgoFiles     []string   `json:"CgoFiles"`
 	Error        *pkgError  `json:"Error"`
 	DepsErrors   []pkgError `json:"DepsErrors"`
 }
+
+type goListFunc func(ctx context.Context, dir string, spec loadSpec, withErrFlag bool, extraArgs, patterns []string) ([]pkgInfo, error)
+
+// goListFn is the package-loader seam used by runGoList and overridden in white-box tests.
+var goListFn goListFunc = execGoListWithArgs
 
 type loadedSet struct {
 	spec loadSpec
@@ -147,8 +154,12 @@ func defaultLoadMatrix(ctx context.Context, dir string, specs []loadSpec) ([]loa
 }
 
 func runGoList(ctx context.Context, dir string, spec loadSpec) ([]pkgInfo, error) {
+	return runGoListWith(ctx, dir, spec, goListFn)
+}
+
+func runGoListWith(ctx context.Context, dir string, spec loadSpec, listFn goListFunc) ([]pkgInfo, error) {
 	allowIOSMainErr := spec.target.goos == "ios" && spec.target.goarch == "arm64" && spec.cgoEnabled == "0"
-	pkgs, err := execGoList(ctx, dir, spec, allowIOSMainErr, []string{"./..."})
+	pkgs, err := listFn(ctx, dir, spec, allowIOSMainErr, nil, []string{"./..."})
 	if err != nil {
 		return nil, err
 	}
@@ -156,28 +167,73 @@ func runGoList(ctx context.Context, dir string, spec loadSpec) ([]pkgInfo, error
 	if err != nil {
 		return nil, err
 	}
-	if len(iosMainImports) == 0 {
+	if len(iosMainImports) > 0 {
+		// Re-check imported library packages without -e so missing packages,
+		// dependency errors, or import cycles referenced by an ios/arm64 main
+		// package are never masked by the main-linking error tolerance.
+		closure, err := listFn(ctx, dir, spec, false, nil, iosMainImports)
+		if err != nil {
+			return nil, fmt.Errorf("ios main import closure (%s %s): %w", spec.target, spec.label(), err)
+		}
+		if err := validateImportClosure(spec, closure); err != nil {
+			return nil, err
+		}
+	}
+	corePkgs, coreTargetSet := collectCorePackages(pkgs)
+	if len(corePkgs) == 0 {
 		return pkgs, nil
 	}
-	// Re-check imported library packages without -e so missing packages,
-	// dependency errors, or import cycles referenced by an ios/arm64 main
-	// package are never masked by the main-linking error tolerance.
-	closure, err := execGoList(ctx, dir, spec, false, iosMainImports)
+	testPkgs, err := listFn(ctx, dir, spec, allowIOSMainErr, []string{"-test"}, corePkgs)
 	if err != nil {
-		return nil, fmt.Errorf("ios main import closure (%s %s): %w", spec.target, spec.label(), err)
-	}
-	if err := validateImportClosure(spec, closure); err != nil {
 		return nil, err
 	}
+	iosTestImports, err := validateCoreTestPackages(spec, testPkgs, coreTargetSet)
+	if err != nil {
+		return nil, err
+	}
+	if len(iosTestImports) > 0 {
+		closure, err := listFn(ctx, dir, spec, false, nil, iosTestImports)
+		if err != nil {
+			return nil, fmt.Errorf("ios core test import closure (%s %s): %w", spec.target, spec.label(), err)
+		}
+		if err := validateImportClosure(spec, closure); err != nil {
+			return nil, err
+		}
+	}
+	mergeCoreTestDeps(pkgs, testPkgs, coreTargetSet)
 	return pkgs, nil
 }
 
-func execGoList(ctx context.Context, dir string, spec loadSpec, withErrFlag bool, patterns []string) ([]pkgInfo, error) {
+func collectCorePackages(pkgs []pkgInfo) ([]string, map[string]int) {
+	var corePkgs []string
+	var targetSet map[string]int
+	for i := range pkgs {
+		ip := pkgs[i].ImportPath
+		if !matchesTree(ip, modPrefix+"/core") {
+			continue
+		}
+		if targetSet == nil {
+			targetSet = make(map[string]int)
+		}
+		targetSet[ip] = i
+		corePkgs = append(corePkgs, ip)
+	}
+	return corePkgs, targetSet
+}
+
+func isSyntheticTestVariant(imp string) bool {
+	return strings.Contains(imp, " [") && strings.HasSuffix(imp, "]")
+}
+
+func execGoListWithArgs(ctx context.Context, dir string, spec loadSpec, withErrFlag bool, extraArgs, patterns []string) ([]pkgInfo, error) {
 	args := []string{"list"}
 	if withErrFlag {
 		// ios/arm64 rejects linking main packages without cgo; -e still reports
 		// their metadata so validateLoadedPackages can enforce the exact error.
 		args = append(args, "-e")
+	}
+	if len(extraArgs) > 0 {
+		args = append(args, extraArgs...)
 	}
 	if spec.tags != "" {
 		args = append(args, "-tags", spec.tags)
@@ -273,6 +329,119 @@ func validateImportClosure(spec loadSpec, pkgs []pkgInfo) error {
 		}
 	}
 	return nil
+}
+
+func validateCoreTestPackages(spec loadSpec, testPkgs []pkgInfo, coreTargetSet map[string]int) ([]string, error) {
+	if len(testPkgs) == 0 {
+		return nil, fmt.Errorf("go list -test returned no packages (%s %s)", spec.target, spec.label())
+	}
+	allowIOSMainErr := spec.target.goos == "ios" && spec.target.goarch == "arm64" && spec.cgoEnabled == "0"
+	validByPath := make(map[string]*pkgInfo, len(testPkgs))
+	var iosTestMains []*pkgInfo
+
+	for i := range testPkgs {
+		tp := &testPkgs[i]
+		if len(tp.DepsErrors) > 0 {
+			return nil, fmt.Errorf("go list -test dependency error (%s %s) in %s: %s", spec.target, spec.label(), tp.ImportPath, tp.DepsErrors[0].Err)
+		}
+		if tp.Error != nil {
+			target, hasTestSuffix := strings.CutSuffix(tp.ImportPath, ".test")
+			_, isCoreTarget := coreTargetSet[target]
+			if !allowIOSMainErr || tp.Name != "main" || tp.Error.Err != iosNoCgoLinkErr || !hasTestSuffix || !isCoreTarget {
+				return nil, fmt.Errorf("go list -test package error (%s %s) in %s (name=%q): %s", spec.target, spec.label(), tp.ImportPath, tp.Name, tp.Error.Err)
+			}
+			iosTestMains = append(iosTestMains, tp)
+			continue
+		}
+		validByPath[tp.ImportPath] = tp
+		if tp.ForTest != "" && slices.Contains(tp.Imports, "C") {
+			return nil, fmt.Errorf("core test variant %s must not import C", tp.ImportPath)
+		}
+	}
+	return collectIOSTestImports(iosTestMains, validByPath)
+}
+
+func collectIOSTestImports(iosTestMains []*pkgInfo, validByPath map[string]*pkgInfo) ([]string, error) {
+	if len(iosTestMains) == 0 {
+		return nil, nil
+	}
+	var iosTestImports []string
+	for _, tp := range iosTestMains {
+		for _, imp := range tp.Imports {
+			if imp == "C" {
+				return nil, fmt.Errorf("ios/arm64 test main package %s must not import C", tp.ImportPath)
+			}
+			if !isSyntheticTestVariant(imp) {
+				iosTestImports = append(iosTestImports, imp)
+				continue
+			}
+			variant, ok := validByPath[imp]
+			if !ok {
+				return nil, fmt.Errorf("ios/arm64 test main package %s references missing synthetic test variant %q", tp.ImportPath, imp)
+			}
+			var err error
+			iosTestImports, err = appendVariantRealImports(iosTestImports, variant)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(iosTestImports) == 0 {
+		return nil, nil
+	}
+	slices.Sort(iosTestImports)
+	return slices.Compact(iosTestImports), nil
+}
+
+func appendVariantRealImports(dst []string, variant *pkgInfo) ([]string, error) {
+	for _, imp := range variant.Imports {
+		if imp == "C" {
+			return nil, fmt.Errorf("ios/arm64 test variant %s must not import C", variant.ImportPath)
+		}
+		if !isSyntheticTestVariant(imp) {
+			dst = append(dst, imp)
+		}
+	}
+	return dst, nil
+}
+
+func mergeCoreTestDeps(pkgs []pkgInfo, testPkgs []pkgInfo, coreTargetSet map[string]int) {
+	depsByIdx := make(map[int][]string, len(coreTargetSet))
+	for i := range testPkgs {
+		tp := &testPkgs[i]
+		target := tp.ForTest
+		if target == "" && tp.Name == "main" {
+			if trimmed, ok := strings.CutSuffix(tp.ImportPath, ".test"); ok {
+				target = trimmed
+			}
+		}
+		if target == "" {
+			continue
+		}
+		idx, ok := coreTargetSet[target]
+		if !ok {
+			continue
+		}
+		dst := depsByIdx[idx]
+		for _, imp := range tp.Imports {
+			if !isSyntheticTestVariant(imp) {
+				dst = append(dst, imp)
+			}
+		}
+		for _, dep := range tp.Deps {
+			if !isSyntheticTestVariant(dep) {
+				dst = append(dst, dep)
+			}
+		}
+		depsByIdx[idx] = dst
+	}
+	for idx, deps := range depsByIdx {
+		if len(deps) == 0 {
+			continue
+		}
+		slices.Sort(deps)
+		pkgs[idx].TestDeps = slices.Compact(deps)
+	}
 }
 
 func withEnvOverrides(base []string, overrides map[string]string) []string {

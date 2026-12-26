@@ -277,7 +277,7 @@ func (r *uiaSpikeRange) findText(text string, backward, ignoreCase bool, out *ui
 }
 
 func (r *uiaSpikeRange) getBoundingRectangles(out *uintptr) uint32 {
-	sa, hr := uiaAllocEmptyUnknownSafeArray()
+	sa, hr := uiaAllocEmptySafeArray(uiaVariantTypeR8)
 	if failed(hr) {
 		return hr
 	}
@@ -311,7 +311,7 @@ func (r *uiaSpikeRange) getChildren(out *uintptr) uint32 {
 	r.mu.Lock()
 	r.childrenCalls++
 	r.mu.Unlock()
-	sa, hr := uiaAllocEmptyUnknownSafeArray()
+	sa, hr := uiaAllocEmptySafeArray(uiaVariantTypeUnknown)
 	if failed(hr) {
 		return hr
 	}
@@ -747,28 +747,24 @@ func uiaRegisterSpikeWindowClass() (*uint16, error) {
 	return uiaSpikeWinClassName, uiaSpikeWinClassErr
 }
 
-func startUIAStage0STAWindow(t *testing.T, rootBase uintptr, node *uiaSpikeNode) (hwnd uintptr, runOnSTA func(func()), stop func()) {
+func startUIAStage0STAWindow(t *testing.T, rootBase uintptr, node *uiaSpikeNode) (hwnd uintptr, runOnSTA func(func()), detach func(), stop func()) {
 	t.Helper()
 	ready := make(chan uintptr, 1)
 	errs := make(chan error, 1)
 	reqCh := make(chan uiaSpikeSTAReq, 8)
 	stopCh := make(chan struct{})
 	done := make(chan struct{})
+	var detachHost func()
 	go func() {
 		defer close(done)
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		hr := uint32(call(procOleInitialize, 0))
-		uninit := hr == 0 || hr == 1
-		if failed(hr) && hr != rpcEChangedMode {
+		if hr != 0 && hr != 1 {
 			errs <- hresultError("OleInitialize", hr)
 			return
 		}
-		defer func() {
-			if uninit {
-				call(procOleUninitialize)
-			}
-		}()
+		defer call(procOleUninitialize)
 		cls, err := uiaRegisterSpikeWindowClass()
 		if err != nil {
 			errs <- err
@@ -786,6 +782,15 @@ func startUIAStage0STAWindow(t *testing.T, rootBase uintptr, node *uiaSpikeNode)
 		node.hwnd = h
 		node.mu.Unlock()
 		uiaSpikeActiveHost.Store(host)
+		detached := false
+		detachHost = func() {
+			if detached {
+				return
+			}
+			detached = true
+			uiaSpikeActiveHost.Store(nil)
+			_ = call(procUiaReturnRawElementProvider, h, 0, 0, 0)
+		}
 		ready <- h
 
 		var m msg
@@ -799,8 +804,7 @@ func startUIAStage0STAWindow(t *testing.T, rootBase uintptr, node *uiaSpikeNode)
 				req.fn()
 				close(req.done)
 			case <-stopCh:
-				uiaSpikeActiveHost.Store(nil)
-				_ = call(procUiaReturnRawElementProvider, h, 0, 0, 0)
+				detachHost()
 				_ = call(procDestroyWindow, h)
 				drainDeadline := time.Now().Add(5 * time.Second)
 				for time.Now().Before(drainDeadline) {
@@ -836,15 +840,26 @@ func startUIAStage0STAWindow(t *testing.T, rootBase uintptr, node *uiaSpikeNode)
 	t.Cleanup(stop)
 	runOnSTA = func(fn func()) {
 		req := uiaSpikeSTAReq{fn: fn, done: make(chan struct{})}
-		reqCh <- req
-		<-req.done
+		select {
+		case reqCh <- req:
+			select {
+			case <-req.done:
+			case <-done:
+			}
+		case <-done:
+		}
 	}
-	return hwnd, runOnSTA, stop
+	// detach revokes WM_GETOBJECT exposure on the STA thread before callers drop
+	// the authoritative root provider reference.
+	detach = func() {
+		runOnSTA(detachHost)
+	}
+	return hwnd, runOnSTA, detach, stop
 }
 
 func runUIAStage0STAWithMTA(t *testing.T, rootBase uintptr, node *uiaSpikeNode, rng *uiaSpikeRange) {
 	t.Helper()
-	hwnd, _, stop := startUIAStage0STAWindow(t, rootBase, node)
+	hwnd, _, detach, stop := startUIAStage0STAWindow(t, rootBase, node)
 	wantVars := []uiaVariant{
 		{vt: uiaVariantTypeBool, data: [2]uint64{0xFFFF, 0}},
 		{vt: uiaVariantTypeI4, data: [2]uint64{0x00112233, 0}},
@@ -960,6 +975,7 @@ func runUIAStage0STAWithMTA(t *testing.T, rootBase uintptr, node *uiaSpikeNode, 
 		children.release()
 	}()
 	<-done
+	detach()
 	uiaNodeReleaseBase(rootBase)
 	stop()
 
@@ -1027,7 +1043,7 @@ func TestUIAStage0DisconnectQueueNoUAF(t *testing.T) {
 			uiaNodeReleaseBase(base1)
 		}
 	})
-	hwnd1, runOnSTA1, stop1 := startUIAStage0STAWindow(t, base1, node1)
+	hwnd1, runOnSTA1, detach1, stop1 := startUIAStage0STAWindow(t, base1, node1)
 	mtaDone := make(chan error, 1)
 	go func() {
 		client, cerr := newUIAClient()
@@ -1047,6 +1063,7 @@ func TestUIAStage0DisconnectQueueNoUAF(t *testing.T) {
 	if cerr := <-mtaDone; cerr != nil {
 		t.Fatalf("scenario 1 MTA fetch failed: %v", cerr)
 	}
+	detach1()
 	var q1 uiaDisconnectQueue
 	var flushed int
 	var deferred bool
@@ -1083,7 +1100,7 @@ func TestUIAStage0DisconnectQueueNoUAF(t *testing.T) {
 			uiaNodeReleaseBase(base2)
 		}
 	})
-	hwnd2, runOnSTA2, stop2 := startUIAStage0STAWindow(t, base2, node2)
+	hwnd2, runOnSTA2, detach2, stop2 := startUIAStage0STAWindow(t, base2, node2)
 	extAcquired := make(chan error, 1)
 	releaseExt := make(chan struct{})
 	extDone := make(chan struct{})
@@ -1119,6 +1136,7 @@ func TestUIAStage0DisconnectQueueNoUAF(t *testing.T) {
 		t.Fatalf("scenario 2 extRef = %d, want >= 2", extRef)
 	}
 	extRefHeld = true
+	detach2()
 	var q2 uiaDisconnectQueue
 	runOnSTA2(func() {
 		if !q2.enqueue(base2, uiaNodeAddRefBase) {
@@ -1156,7 +1174,7 @@ func TestUIAStage0DisconnectQueueNoUAF(t *testing.T) {
 			uiaNodeReleaseBase(base3)
 		}
 	})
-	hwnd3, runOnSTA3, stop3 := startUIAStage0STAWindow(t, base3, node3)
+	hwnd3, runOnSTA3, detach3, stop3 := startUIAStage0STAWindow(t, base3, node3)
 	mtaDone3 := make(chan error, 1)
 	go func() {
 		client, cerr := newUIAClient()
@@ -1176,6 +1194,7 @@ func TestUIAStage0DisconnectQueueNoUAF(t *testing.T) {
 	if cerr := <-mtaDone3; cerr != nil {
 		t.Fatalf("scenario 3 MTA fetch failed: %v", cerr)
 	}
+	detach3()
 	var q3 uiaDisconnectQueue
 	runOnSTA3(func() {
 		if !q3.enqueue(base3, uiaNodeAddRefBase) {

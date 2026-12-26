@@ -5067,10 +5067,26 @@ exec "$MOCK_REAL_GO" "$@"
 	}
 	_ = os.RemoveAll(e2eDir)
 
-	// Verify vm-test.sh rejects "no tests to run" and filtered runs with zero PASS lines.
+	// Verify vm-test.sh rejects "no tests to run" without a run filter, allows
+	// per-package warnings when another package matches a run filter, and
+	// rejects filtered runs with zero PASS lines.
 	vmNoTestsEnv := append([]string{"MOCK_VM_RESULT=### pkg\ntesting: warning: no tests to run\nPASS\n"}, vmEnv...)
 	if rc, out := run("scripts/windows/vm-test.sh", nil, vmNoTestsEnv); rc != 1 || !strings.Contains(out, "required tests did not run") {
 		t.Fatalf("vm-test no tests to run rc=%d, want 1\n%s", rc, out)
+	}
+	vmMultiPkgFilterEnv := append([]string{
+		"AMBI_VM_TEST_ARGS=-test.run \"^TestMatch\"",
+		"MOCK_VM_RESULT=### pkgA\n=== RUN   TestMatch\n--- PASS: TestMatch (0.00s)\nPASS\n### pkgB\ntesting: warning: no tests to run\nPASS\n",
+	}, vmEnv...)
+	if rc, out := run("scripts/windows/vm-test.sh", nil, vmMultiPkgFilterEnv); rc != 0 || !strings.Contains(out, "passed") {
+		t.Fatalf("vm-test multi-package filtered run rc=%d, want 0\n%s", rc, out)
+	}
+	vmFilterAllWarnEnv := append([]string{
+		"AMBI_VM_TEST_ARGS=-test.run \"^TestMissing\"",
+		"MOCK_VM_RESULT=### pkg\ntesting: warning: no tests to run\nPASS\n",
+	}, vmEnv...)
+	if rc, out := run("scripts/windows/vm-test.sh", nil, vmFilterAllWarnEnv); rc != 1 || !strings.Contains(out, "no PASS lines") {
+		t.Fatalf("vm-test filtered run with only no-tests warnings rc=%d, want 1\n%s", rc, out)
 	}
 	vmEmptyFilterEnv := append([]string{
 		"AMBI_VM_TEST_ARGS=-test.run \"^TestMissing\"",

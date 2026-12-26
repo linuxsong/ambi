@@ -674,7 +674,7 @@ run_job() {
 			die "TestOnNextFrameInWindow did not report PASS in Windows VM (log: $dir/last-result.log)"
 	fi
 	((code == 0)) || die "tests failed (exit $code; log: $dir/last-result.log)"
-	if grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then
+	if [[ ${AMBI_VM_TEST_ARGS:-} != *-test.run* && ${AMBI_VM_TEST_ARGS:-} != *-run* ]] && grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then
 		die "required tests did not run (log: $dir/last-result.log)"
 	fi
 	if [[ -n ${AMBI_VM_TEST_ARGS:-} ]] && ! grep -qE '^--- PASS:' "$result"; then

@@ -826,7 +826,7 @@ func uiaHandleTextEmptySafeArray(this, out uintptr) uintptr {
 		if _, _, ok := uiaLookupNode(uiaNodeBase(this, uiaSlotTextProvider2)); !ok {
 			return uintptr(hrUIAElementNotAvailable)
 		}
-		sa, hr := uiaAllocEmptyUnknownSafeArray()
+		sa, hr := uiaAllocEmptySafeArray(uiaVariantTypeUnknown)
 		if failed(hr) {
 			return uintptr(hr)
 		}
@@ -1073,11 +1073,11 @@ func uiaAllocBSTR(s string) uintptr {
 	return call(procUiaSysAllocStringLen, uintptr(unsafe.Pointer(&units[0])), uintptr(len(units)))
 }
 
-func uiaAllocEmptyUnknownSafeArray() (uintptr, uint32) {
+func uiaAllocEmptySafeArray(vt uint16) (uintptr, uint32) {
 	if err := procUiaSafeArrayCreateVector.Find(); err != nil {
 		return 0, uiaEFail
 	}
-	sa := call(procUiaSafeArrayCreateVector, uintptr(uiaVariantTypeUnknown), 0, 0)
+	sa := call(procUiaSafeArrayCreateVector, uintptr(vt), 0, 0)
 	if sa == 0 {
 		return 0, uiaEOutOfMemory
 	}

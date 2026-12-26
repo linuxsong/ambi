@@ -1,6 +1,8 @@
 {
   "schema_version": 1,
   "oracle_status": "msvc_verified",
+  "msvc_version": "14.52.37025",
+  "sdk_version": "10.0.26100.0",
   "pointer_size": 8,
   "slots": {
     "ID3D10Blob.GetBufferPointer": 3,
@@ -108,7 +110,11 @@
         "BackFace": 36,
         "DepthEnable": 0,
         "DepthFunc": 8,
-        "FrontFace": 20
+        "DepthWriteMask": 4,
+        "FrontFace": 20,
+        "StencilEnable": 12,
+        "StencilReadMask": 16,
+        "StencilWriteMask": 17
       }
     },
     "D3D11_DEPTH_STENCILOP_DESC": {
@@ -123,8 +129,20 @@
     "D3D11_FEATURE_DATA_D3D11_OPTIONS": {
       "size": 56,
       "offsets": {
+        "ClearView": 16,
         "ConstantBufferOffsetting": 28,
-        "ConstantBufferPartialUpdate": 24
+        "ConstantBufferPartialUpdate": 24,
+        "CopyWithOverlap": 20,
+        "DiscardAPIsSeenByDriver": 8,
+        "ExtendedDoublesShaderInstructions": 48,
+        "ExtendedResourceSharing": 52,
+        "FlagsForUpdateAndCopySeenByDriver": 12,
+        "MapNoOverwriteOnDynamicBufferSRV": 36,
+        "MapNoOverwriteOnDynamicConstantBuffer": 32,
+        "MultisampleRTVWithForcedSampleCountOne": 40,
+        "OutputMergerLogicOp": 0,
+        "SAD4ShaderInstructions": 44,
+        "UAVOnlyRenderingForcedSampleCount": 4
       }
     },
     "D3D11_INPUT_ELEMENT_DESC": {
@@ -150,10 +168,16 @@
     "D3D11_RASTERIZER_DESC": {
       "size": 40,
       "offsets": {
+        "AntialiasedLineEnable": 36,
         "CullMode": 4,
+        "DepthBias": 12,
+        "DepthBiasClamp": 16,
         "DepthClipEnable": 24,
         "FillMode": 0,
-        "ScissorEnable": 28
+        "FrontCounterClockwise": 8,
+        "MultisampleEnable": 32,
+        "ScissorEnable": 28,
+        "SlopeScaledDepthBias": 20
       }
     },
     "D3D11_RECT": {
@@ -183,6 +207,7 @@
       "offsets": {
         "Format": 0,
         "Texture2D": 8,
+        "Texture2D.MipSlice": 8,
         "ViewDimension": 4
       }
     },
@@ -190,10 +215,15 @@
       "size": 52,
       "offsets": {
         "AddressU": 4,
+        "AddressV": 8,
+        "AddressW": 12,
+        "BorderColor": 28,
         "ComparisonFunc": 24,
         "Filter": 0,
         "MaxAnisotropy": 20,
-        "MaxLOD": 48
+        "MaxLOD": 48,
+        "MinLOD": 44,
+        "MipLODBias": 16
       }
     },
     "D3D11_SHADER_RESOURCE_VIEW_DESC": {
@@ -201,6 +231,8 @@
       "offsets": {
         "Format": 0,
         "Texture2D": 8,
+        "Texture2D.MipLevels": 12,
+        "Texture2D.MostDetailedMip": 8,
         "ViewDimension": 4
       }
     },
@@ -242,9 +274,14 @@
       "size": 312,
       "offsets": {
         "AdapterLuid": 296,
+        "DedicatedSystemMemory": 280,
+        "DedicatedVideoMemory": 272,
         "Description": 0,
         "DeviceId": 260,
         "Flags": 304,
+        "Revision": 268,
+        "SharedSystemMemory": 288,
+        "SubSysId": 264,
         "VendorId": 256
       }
     },
@@ -264,6 +301,7 @@
     }
   },
   "iids": {
+    "ID3D11Device4": "8992ab71-02e6-4b8d-ba48-b056dcda42c4",
     "ID3D11Device5": "8ffde202-a0e7-45df-9e01-e837801b5ea0",
     "ID3D11DeviceContext4": "917600da-f58c-4c33-98d8-3e15b390fa24",
     "ID3D11Fence": "affde9d1-1df7-4bb7-8a34-0f46251dab80",

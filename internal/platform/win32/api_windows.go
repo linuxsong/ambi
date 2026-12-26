@@ -78,6 +78,7 @@ var (
 	procInsertMenuItemW               = user32.NewProc("InsertMenuItemW")
 	procIsClipboardFormatAvailable    = user32.NewProc("IsClipboardFormatAvailable")
 	procIsIconic                      = user32.NewProc("IsIconic")
+	procIsWindow                      = user32.NewProc("IsWindow")
 	procIsWindowEnabled               = user32.NewProc("IsWindowEnabled")
 	procIsWindowVisible               = user32.NewProc("IsWindowVisible")
 	procIsZoomed                      = user32.NewProc("IsZoomed")
@@ -185,7 +186,7 @@ var requiredProcs = []*windows.LazyProc{
 	procGetDoubleClickTime, procGetDpiForSystem, procGetDpiForWindow, procGetForegroundWindow, procGetGUIThreadInfo, procGetKeyState, procGetKeyboardLayout, procGetMessageTime,
 	procGetMessageW, procGetMonitorInfoW, procGetSysColor, procGetSystemMenu, procGetSystemMetricsForDpi, procGetWindow, procGetWindowLongPtrW, procGetWindowPlacement, procGetWindowRect, procInsertMenuItemW,
 	procIsClipboardFormatAvailable,
-	procIsIconic, procIsWindowEnabled, procIsWindowVisible, procIsZoomed, procLoadCursorW, procLoadImageW, procMapVirtualKeyW, procMessageBeep, procMonitorFromPoint, procMonitorFromRect, procMonitorFromWindow, procMsgWaitForMultipleObjectsEx, procOpenClipboard,
+	procIsIconic, procIsWindow, procIsWindowEnabled, procIsWindowVisible, procIsZoomed, procLoadCursorW, procLoadImageW, procMapVirtualKeyW, procMessageBeep, procMonitorFromPoint, procMonitorFromRect, procMonitorFromWindow, procMsgWaitForMultipleObjectsEx, procOpenClipboard,
 	procPeekMessageW, procPostMessageW, procPostQuitMessage, procRegisterClassExW,
 	procRegisterWindowMessageW, procReleaseCapture, procScreenToClient, procSendMessageW, procSetActiveWindow, procSetCapture, procSetCaretPos, procSetClipboardData,
 	procSetCursor, procSetForegroundWindow, procSetMenu, procSetProcessDpiAwarenessContext, procSetWinEventHook,

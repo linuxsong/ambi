@@ -101,6 +101,21 @@ type KeyInput struct {
 	Repeat    bool
 }
 
+// WheelInput carries pure-value wheel input from dev drivers to core.
+type WheelInput struct {
+	PositionX, PositionY float32
+	DeltaX, DeltaY       float32
+	Modifiers            uint8
+}
+
+// InspectScroll holds read-only scroll metrics for node inspection.
+type InspectScroll struct {
+	OffsetX, OffsetY              float32
+	MinX, MinY, MaxX, MaxY        float32
+	ViewportWidth, ViewportHeight float32
+	ContentWidth, ContentHeight   float32
+}
+
 // Rect is a pure-value rectangle in logical coordinates.
 type Rect struct {
 	X, Y, Width, Height float32
@@ -178,5 +193,93 @@ type InspectInfo struct {
 	VisibleRect Rect
 	Style       InspectStyle
 	Text        *InspectText
+	Scroll      *InspectScroll
 	ChildCount  int
+}
+
+// TriState encoding values for AccessibilityNode.Checked.
+const (
+	TriStateUnset uint8 = 0
+	TriStateFalse uint8 = 1
+	TriStateTrue  uint8 = 2
+	TriStateMixed uint8 = 3
+)
+
+// PopupKind encoding values for AccessibilityNode.HasPopup.
+const (
+	PopupNone    uint8 = 0
+	PopupMenu    uint8 = 1
+	PopupListbox uint8 = 2
+	PopupDialog  uint8 = 3
+)
+
+// SortDirection encoding values for AccessibilityNode.SortDirection.
+const (
+	SortNone       uint8 = 0
+	SortAscending  uint8 = 1
+	SortDescending uint8 = 2
+)
+
+// LivePoliteness encoding values for AccessibilityNode.Live and Announcement.Politeness.
+const (
+	LiveUnset     uint8 = 0
+	LiveOff       uint8 = 1
+	LivePolite    uint8 = 2
+	LiveAssertive uint8 = 3
+)
+
+// SemanticOrientation encoding values for AccessibilityNode.Orientation.
+const (
+	OrientationUnset      uint8 = 0
+	OrientationHorizontal uint8 = 1
+	OrientationVertical   uint8 = 2
+)
+
+// AccessibilityNode is a pure-value stdlib-only bridge mirror of platform.AXNode.
+type AccessibilityNode struct {
+	ID                      string
+	Role                    string
+	Label                   string
+	Value                   string
+	ValueText               string
+	Min, Max                *float64
+	Bounds                  Rect
+	ShiftX, ShiftY          float32
+	Scroller                bool
+	Checked                 uint8
+	Disabled                bool
+	ReadOnly                bool
+	Focused                 bool
+	Selected                bool
+	Secure                  bool
+	Description             string
+	Modal                   bool
+	Busy                    bool
+	Placeholder             string
+	Required                bool
+	Invalid                 bool
+	Orientation             uint8
+	SortDirection           uint8
+	Editable                bool
+	Multiline               bool
+	HighlightableSuggestion bool
+	Live                    uint8
+	LiveAtomic              bool
+	ActiveDescendantID      string
+	Expanded                *bool
+	HasPopup                uint8
+	Level                   int
+	Index, Count            *int
+	GridView                bool
+	Multiselectable         bool
+	RowCount, ColumnCount   *int
+	RowIndex, ColumnIndex   *int
+	Actions                 []string
+	Children                []*AccessibilityNode
+}
+
+// Announcement is a pure-value bridge mirror of an imperative accessibility announcement.
+type Announcement struct {
+	Text       string
+	Politeness uint8
 }

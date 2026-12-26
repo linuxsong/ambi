@@ -126,7 +126,7 @@ func testItems(fs *FontSystem, s string, styles []Run, st Style) []testItem {
 		styleOf[i] = uint32(ri)
 	}
 	var items []testItem
-	for _, r := range fs.itemize(text, graph, styleOf, chains, logical, levels) {
+	for _, r := range fs.itemize(runes, text, graph, styleOf, chains, logical, levels) {
 		items = append(items, testItem{off[r.start], off[r.end], r.face, r.script, r.style, r.level})
 	}
 	return items

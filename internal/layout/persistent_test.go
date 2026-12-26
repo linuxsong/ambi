@@ -53,6 +53,7 @@ func layoutBitEq(a, b Layout) bool {
 		sizeBitEq(a.Size, b.Size) &&
 		sizeBitEq(a.ContentSize, b.ContentSize) &&
 		f32BitEq(a.OverflowInlineStart, b.OverflowInlineStart) &&
+		f32BitEq(a.OverflowBlockStart, b.OverflowBlockStart) &&
 		rectBitEq(a.Border, b.Border) &&
 		rectBitEq(a.Padding, b.Padding) &&
 		rectBitEq(a.Margin, b.Margin) &&

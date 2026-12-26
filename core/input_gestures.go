@@ -164,12 +164,8 @@ func nodeHasContextMenuHandler(n *RenderNode) bool {
 	return ic.onContextMenu != nil || hasNonNilContextMenuWrapper(ic.wrapContextMenus)
 }
 
-func nodeVisibleRect(n *RenderNode) Rect {
-	geom := eventGeometryNode(n)
-	if geom == nil || geom.flags&flagHidden != 0 {
-		return Rect{}
-	}
-	return geom.bounds.Intersect(geom.clipRect)
+func nodeVisibleRect(tree *treeStore, n *RenderNode) Rect {
+	return nodeWindowVisibleRect(tree, n)
 }
 
 func (r *inputRouter) postEventsLen() int {
@@ -201,7 +197,7 @@ func (r *inputRouter) initPendingDrag(sess *pointerSession, chain []NodeID, pos 
 	t := r.tree()
 	var localStart Point
 	if t != nil {
-		if bounds, valid := nodeLiveBounds(t.arena.resolve(dragTarget)); valid {
+		if bounds, valid := nodeLiveBounds(t, t.arena.resolve(dragTarget)); valid {
 			localStart = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
 		}
 	}
@@ -368,7 +364,7 @@ func (r *inputRouter) invokeDrag(
 	delta Point,
 	translation Point,
 ) {
-	bounds, valid := nodeLiveBounds(n)
+	bounds, valid := nodeLiveBounds(t, n)
 	ev := DragEvent{
 		Phase:       phase,
 		PointerType: typ,
@@ -538,7 +534,7 @@ func (r *inputRouter) deliverDeferredDragCancel(ob dragCancelObligation) {
 	t := r.tree()
 	if ob.livePref && t != nil {
 		if n := t.arena.resolve(ob.targetID); nodeCanReceiveDrag(n) {
-			if bounds, valid := nodeLiveBounds(n); valid {
+			if bounds, valid := nodeLiveBounds(t, n); valid {
 				ev.TargetSize = Size{Width: bounds.Width, Height: bounds.Height}
 				ev.LocalPosition = ev.Position.Sub(Point{X: bounds.X, Y: bounds.Y})
 			}
@@ -625,7 +621,7 @@ func (r *inputRouter) dispatchContextMenu(chain []NodeID, anchorID NodeID, filte
 	if t == nil {
 		return false
 	}
-	anchorRect := nodeVisibleRect(t.arena.resolve(anchorID))
+	anchorRect := nodeVisibleRect(t, t.arena.resolve(anchorID))
 	prevPhase, prevBtn := r.activePhase, r.activeButton
 	r.activePhase = 0
 	r.activeButton = PointerButtonNone
@@ -640,7 +636,7 @@ func (r *inputRouter) dispatchContextMenu(chain []NodeID, anchorID NodeID, filte
 		}
 		n := t.arena.resolve(id)
 		eligible := nodeEligibleForPointer(n)
-		if source == ContextMenuKeyboard {
+		if source == ContextMenuKeyboard || source == ContextMenuSemantic {
 			eligible = nodeEligibleForKeyOrAction(n)
 		}
 		if !eligible || !nodeHasContextMenuHandler(n) {
@@ -659,7 +655,7 @@ func (r *inputRouter) dispatchContextMenu(chain []NodeID, anchorID NodeID, filte
 			AnchorRect: anchorRect,
 			Position:   pos,
 		}
-		if bounds, valid := nodeLiveBounds(n); valid {
+		if bounds, valid := nodeLiveBounds(t, n); valid {
 			ev.LocalPosition = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
 		}
 		if r.invokeNodeContextMenu(t, n, ev, onMenu, wraps) {

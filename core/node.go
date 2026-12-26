@@ -24,6 +24,7 @@ const (
 	dirtySummary                               // Phase 3d: recompute subtree summary
 	subDirtySummary                            // Phase 3d: descendant needs summary
 	subDirtyOverlay                            // Phase 3c: descendant overlay has pending work
+	subDirtySemantics                          // Phase 4b: descendant needs semantics export
 	subDirtyCanvasCheck                        // Phase 4a: descendant Canvas check-only invalidation
 )
 
@@ -67,6 +68,8 @@ const (
 	kindFunc
 	kindErrorBoundary
 	kindOverlay
+	kindEditableText
+	kindScrollView
 	kindCanvas
 )
 
@@ -76,6 +79,8 @@ func kindTagName(k nodeKind) string {
 		return "div"
 	case kindText:
 		return "text"
+	case kindEditableText:
+		return "editable-text"
 	case kindComponent:
 		return "component"
 	case kindFunc:
@@ -84,6 +89,8 @@ func kindTagName(k nodeKind) string {
 		return "error-boundary"
 	case kindOverlay:
 		return "overlay"
+	case kindScrollView:
+		return "scroll-view"
 	case kindCanvas:
 		return "canvas"
 	default:
@@ -110,9 +117,10 @@ const (
 	flagRedacted                              // effective PII redaction inside an error fallback
 	flagInErrorFallback                       // node is inside a failed ErrorBoundary fallback
 	flagFocusable                             // node explicitly opts into keyboard focus
+	flagScrollable                            // node is an active scroll container
 )
 
-const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips
+const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips | flagScrollable
 
 // RenderNode is the mutable retained UI tree node owned exclusively by the UI thread.
 // All pointer fields live in the first 32 bytes so Go GC ptrdata stays <= 32 B.
@@ -223,7 +231,8 @@ type nodeCold struct {
 	dynStyle      *dynamicStyleCold
 
 	// Text payload.
-	text *textCold
+	text     *textCold
+	editable *editableCold
 
 	// Canvas payload (nil for non-canvas nodes).
 	canvas *canvasCold
@@ -253,6 +262,12 @@ type nodeCold struct {
 
 	// Roving tabindex focus group state (nil for non-roving nodes).
 	roving *rovingCold
+
+	// Explicit semantic declarations and deduplicated diagnostic state.
+	semantics *semanticsCold
+
+	// Scroll container config, runtime state, and O(1) summary cache.
+	scroll *scrollCold
 }
 
 func (n *RenderNode) ensureCold() *nodeCold {

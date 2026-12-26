@@ -42,6 +42,11 @@ type HeadlessHandle interface {
 	HitTest(x, y float32) (uint64, bool)
 	SendPointer(ev PointerInput)
 	SendKey(ev KeyInput)
+	SendText(text string)
+	TypeText(text string)
+	FieldText(id string) (text string, caret, anchor int, ok bool)
+	FieldTextPath(path string) (text string, caret, anchor int, ok bool)
+	SendWheel(ev WheelInput)
 	SetWindowActive(active bool)
 	FocusedNode() uint64
 	FocusVisible() bool
@@ -53,6 +58,10 @@ type HeadlessHandle interface {
 	Animating() bool
 	Counters() FrameCounters
 	VerifyIncremental() error
+	SemanticTree() any
+	AccessibilityTree() *AccessibilityNode
+	Announcements() []Announcement
+	ClearAnnouncements()
 }
 
 // AppHandle exposes narrow instance-scoped runtime operations for

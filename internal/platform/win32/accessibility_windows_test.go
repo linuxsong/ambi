@@ -342,7 +342,7 @@ func TestAccessibilityFlushNilRootAndPlaceholderNoSpin(t *testing.T) {
 	}
 }
 
-func TestAccessibilityHandleWMGetObjectCloseDuringActivateReturnsFalse(t *testing.T) {
+func TestAccessibilityHandleWMGetObjectCloseDuringActivateReturnsTrue(t *testing.T) {
 	p := &plat{windows: make(map[uintptr]*window)}
 	bridge := &fakeAccessKitBridge{}
 	w := &window{
@@ -358,16 +358,29 @@ func TestAccessibilityHandleWMGetObjectCloseDuringActivateReturnsFalse(t *testin
 		w.ax.activated = true
 		w.retire()
 		// Even if a mock/native adapter returned a non-zero LRESULT, win32 must
-		// suppress it once the window closed reentrantly.
+		// suppress it once the window closed reentrantly and report handled (0, true)
+		// for root WM_GETOBJECT(-25) so DefWindowProcW does not re-attach a provider (D4622).
 		return 0x4242, true
 	}
 
 	lres, ok := w.handleWMGetObject(0, ^uintptr(24))
-	if ok || lres != 0 {
-		t.Fatalf("handleWMGetObject returned (%#x, %v) after reentrant retire, want (0, false)", lres, ok)
+	if !ok || lres != 0 {
+		t.Fatalf("handleWMGetObject(root) returned (%#x, %v) after reentrant retire, want (0, true)", lres, ok)
 	}
 	if !w.closed || w.ax != nil || bridge.closes != 1 {
 		t.Fatalf("post-reentrant-close state: closed=%v ax=%v closes=%d", w.closed, w.ax, bridge.closes)
+	}
+
+	// Non-root lParam (e.g. OBJID_CLIENT = -4) still returns (0, false) on reentrant close.
+	bridge2 := &fakeAccessKitBridge{}
+	w2 := &window{p: p, hwnd: 0, dpi: 96, ready: true, ax: &accessKitWindow{adapter: bridge2}}
+	p.order = []*window{w2}
+	bridge2.onWMGetObj = func(_, _ uintptr) (uintptr, bool) {
+		w2.retire()
+		return 0x4242, true
+	}
+	if lres2, ok2 := w2.handleWMGetObject(0, ^uintptr(3)); ok2 || lres2 != 0 {
+		t.Fatalf("handleWMGetObject(non-root) returned (%#x, %v) after reentrant retire, want (0, false)", lres2, ok2)
 	}
 }
 

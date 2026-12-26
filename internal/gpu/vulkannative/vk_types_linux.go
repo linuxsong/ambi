@@ -10,15 +10,14 @@ const (
 	vkAPIVersion12 = (1 << 22) | (2 << 12)
 	vkTrue         = 1
 
-	vkSuccess                 int32 = 0
-	vkIncomplete              int32 = 5
-	vkErrorIncompatibleDriver int32 = -9
-	vkErrorFormatNotSupported int32 = -11
-
 	vkStructureTypeApplicationInfo                          uint32 = 0
 	vkStructureTypeInstanceCreateInfo                       uint32 = 1
 	vkStructureTypeDeviceQueueCreateInfo                    uint32 = 2
 	vkStructureTypeDeviceCreateInfo                         uint32 = 3
+	vkStructureTypeMemoryAllocateInfo                       uint32 = 5
+	vkStructureTypeMappedMemoryRange                        uint32 = 6
+	vkStructureTypeBufferCreateInfo                         uint32 = 12
+	vkStructureTypeImageCreateInfo                          uint32 = 14
 	vkStructureTypeCommandPoolCreateInfo                    uint32 = 39
 	vkStructureTypeCommandBufferAllocateInfo                uint32 = 40
 	vkStructureTypeCommandBufferBeginInfo                   uint32 = 42
@@ -30,9 +29,15 @@ const (
 	vkStructureTypeImageFormatProperties2                   uint32 = 1000059003
 	vkStructureTypePhysicalDeviceImageFormatInfo2           uint32 = 1000059004
 	vkStructureTypePhysicalDeviceIDProperties               uint32 = 1000071004
+	vkStructureTypeMemoryDedicatedRequirements              uint32 = 1000127000
+	vkStructureTypeMemoryDedicatedAllocateInfo              uint32 = 1000127001
 	vkStructureTypeDebugUtilsMessengerCreateInfoEXT         uint32 = 1000128004
+	vkStructureTypeBufferMemoryRequirementsInfo2            uint32 = 1000146000
+	vkStructureTypeImageMemoryRequirementsInfo2             uint32 = 1000146001
+	vkStructureTypeMemoryRequirements2                      uint32 = 1000146003
 	vkStructureTypePhysicalDeviceSamplerYcbcrConversionFeat uint32 = 1000156004
 	vkStructureTypeDrmFormatModifierPropertiesListEXT       uint32 = 1000158000
+	vkStructureTypePhysicalDeviceMaintenance3Properties     uint32 = 1000168000
 	vkStructureTypePhysicalDeviceDriverProperties           uint32 = 1000196000
 
 	vkMaxPhysicalDeviceNameSize = 256
@@ -42,19 +47,34 @@ const (
 	vkLUIDSize                  = 8
 	vkMaxDriverNameSize         = 256
 	vkMaxDriverInfoSize         = 256
-	vkMaxMemoryTypes            = 32
-	vkMaxMemoryHeaps            = 16
 
 	vkQueueGraphicsBit uint32 = 0x00000001
 
-	vkFormatR8G8Unorm              uint32 = 16
-	vkFormatR16G16B16A16Sfloat     uint32 = 97
+	vkFormatR8Unorm            uint32 = 9
+	vkFormatR8G8Unorm          uint32 = 16
+	vkFormatR8G8B8A8Unorm      uint32 = 37
+	vkFormatB8G8R8A8Unorm      uint32 = 44
+	vkFormatR16G16B16A16Sfloat uint32 = 97
+
 	vkFormatFeatureSampledImageBit uint32 = 0x00000001
 	vkImageType2D                  uint32 = 1
 	vkImageTilingOptimal           uint32 = 0
+	vkImageLayoutUndefined         uint32 = 0
+	vkSharingModeExclusive         uint32 = 0
+	vkSampleCount1Bit              uint32 = 0x00000001
+
+	vkBufferUsageTransferSrcBit   uint32 = 0x00000001
+	vkBufferUsageTransferDstBit   uint32 = 0x00000002
+	vkBufferUsageUniformBufferBit uint32 = 0x00000010
+	vkBufferUsageVertexBufferBit  uint32 = 0x00000080
+
+	vkImageUsageTransferSrcBit     uint32 = 0x00000001
+	vkImageUsageTransferDstBit     uint32 = 0x00000002
 	vkImageUsageSampledBit         uint32 = 0x00000004
-	vkCommandBufferLevelPrimary    uint32 = 0
-	vkCommandBufferUsageOneTime    uint32 = 0x00000001
+	vkImageUsageColorAttachmentBit uint32 = 0x00000010
+
+	vkCommandBufferLevelPrimary uint32 = 0
+	vkCommandBufferUsageOneTime uint32 = 0x00000001
 
 	vkPipelineStageFragmentShaderBit uint32 = 0x00000080
 	vkPipelineStageTransferBit       uint32 = 0x00001000
@@ -221,6 +241,14 @@ type vkPhysicalDeviceIDProperties struct {
 	deviceLUIDValid uint32
 }
 
+type vkPhysicalDeviceMaintenance3Properties struct {
+	_                       structs.HostLayout
+	sType                   uint32
+	pNext                   uintptr
+	maxPerSetDescriptors    uint32
+	maxMemoryAllocationSize uint64
+}
+
 type vkPhysicalDeviceFeatures struct {
 	_ structs.HostLayout
 	_ [55]uint32
@@ -319,6 +347,98 @@ type vkPhysicalDeviceMemoryProperties struct {
 	memoryTypes     [vkMaxMemoryTypes]vkMemoryType
 	memoryHeapCount uint32
 	memoryHeaps     [vkMaxMemoryHeaps]vkMemoryHeap
+}
+
+type vkMemoryAllocateInfo struct {
+	_               structs.HostLayout
+	sType           uint32
+	pNext           uintptr
+	allocationSize  uint64
+	memoryTypeIndex uint32
+}
+
+type vkMemoryDedicatedAllocateInfo struct {
+	_      structs.HostLayout
+	sType  uint32
+	pNext  uintptr
+	image  uint64
+	buffer uint64
+}
+
+type vkMemoryRequirements struct {
+	_              structs.HostLayout
+	size           uint64
+	alignment      uint64
+	memoryTypeBits uint32
+}
+
+type vkMemoryRequirements2 struct {
+	_                  structs.HostLayout
+	sType              uint32
+	pNext              uintptr
+	memoryRequirements vkMemoryRequirements
+}
+
+type vkMemoryDedicatedRequirements struct {
+	_                           structs.HostLayout
+	sType                       uint32
+	pNext                       uintptr
+	prefersDedicatedAllocation  uint32
+	requiresDedicatedAllocation uint32
+}
+
+type vkBufferMemoryRequirementsInfo2 struct {
+	_      structs.HostLayout
+	sType  uint32
+	pNext  uintptr
+	buffer uint64
+}
+
+type vkImageMemoryRequirementsInfo2 struct {
+	_     structs.HostLayout
+	sType uint32
+	pNext uintptr
+	image uint64
+}
+
+type vkMappedMemoryRange struct {
+	_      structs.HostLayout
+	sType  uint32
+	pNext  uintptr
+	memory uint64
+	offset uint64
+	size   uint64
+}
+
+type vkBufferCreateInfo struct {
+	_                     structs.HostLayout
+	sType                 uint32
+	pNext                 uintptr
+	flags                 uint32
+	size                  uint64
+	usage                 uint32
+	sharingMode           uint32
+	queueFamilyIndexCount uint32
+	pQueueFamilyIndices   uintptr
+}
+
+type vkImageCreateInfo struct {
+	_                     structs.HostLayout
+	sType                 uint32
+	pNext                 uintptr
+	flags                 uint32
+	imageType             uint32
+	format                uint32
+	extent                vkExtent3D
+	mipLevels             uint32
+	arrayLayers           uint32
+	samples               uint32
+	tiling                uint32
+	usage                 uint32
+	sharingMode           uint32
+	queueFamilyIndexCount uint32
+	pQueueFamilyIndices   uintptr
+	initialLayout         uint32
 }
 
 type vkFormatProperties struct {

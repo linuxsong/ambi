@@ -205,10 +205,22 @@ func (c *ruleChecker) checkLowLevelInternalRules(p *pkgInfo) {
 			return isStdlib(imp) || imp == modPrefix+"/internal/platform" || imp == puregoPkg
 		}, "AccessKit depends on platform types and purego only")
 	}
+	if ip == modPrefix+"/internal/platform/atspi" {
+		c.onlyAllowedAll(p, func(imp string) bool {
+			return isStdlib(imp) ||
+				imp == modPrefix+"/internal/platform" ||
+				imp == modPrefix+"/internal/platform/linuxdesktop" ||
+				imp == "github.com/godbus/dbus/v5" ||
+				imp == modPrefix+"/internal/platform/atspi"
+		}, "atspi depends on stdlib, platform, linuxdesktop and godbus only")
+	}
 	if isAnyPublicOrLegacyUI(ip) {
 		c.forbidImports(p, func(imp string) bool {
 			return matchesTree(imp, modPrefix+"/internal/platform/accesskit")
 		}, "only platform backends use AccessKit")
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal/platform/atspi")
+		}, "only platform backends use atspi")
 	}
 	if ip == gpuPkg {
 		c.forbidImports(p, func(imp string) bool {
@@ -860,6 +872,7 @@ func isDesktopBackendOrPurego(dep string) bool {
 		modPrefix+"/internal/platform/linuxdesktop",
 		modPrefix+"/internal/platform/sni",
 		modPrefix+"/internal/platform/accesskit",
+		modPrefix+"/internal/platform/atspi",
 		puregoPkg,
 	)
 }

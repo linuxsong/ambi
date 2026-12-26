@@ -100,7 +100,8 @@ type plat struct {
 	axFlushPosted bool        // wmAmbiAX is queued on the helper window
 	axFlushing    bool        // flushAccessibility is running on the UI thread
 	postAX        func() bool // optional test seam for posting wmAmbiAX
-	uiBusy        int         // Handler, ready, posted callback, or ShowWindow is running
+	uia           uiaPlatformState
+	uiBusy        int // Handler, ready, posted callback, or ShowWindow is running
 	frameStop     chan struct{}
 	iterations    uint64 // messages Run dispatched (tests check the idle loop)
 
@@ -585,6 +586,7 @@ func (p *plat) shutdown() {
 			break
 		}
 	}
+	p.shutdownUIA()
 	if p.oleUninitialize {
 		call(procOleUninitialize)
 	} else if p.coUninitialize {

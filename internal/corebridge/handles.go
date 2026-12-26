@@ -46,6 +46,7 @@ type HeadlessHandle interface {
 	TypeText(text string)
 	FieldText(id string) (text string, caret, anchor int, ok bool)
 	FieldTextPath(path string) (text string, caret, anchor int, ok bool)
+	SendWheel(ev WheelInput)
 	SetWindowActive(active bool)
 	FocusedNode() uint64
 	FocusVisible() bool
@@ -57,6 +58,10 @@ type HeadlessHandle interface {
 	Animating() bool
 	Counters() FrameCounters
 	VerifyIncremental() error
+	SemanticTree() any
+	AccessibilityTree() *AccessibilityNode
+	Announcements() []Announcement
+	ClearAnnouncements()
 }
 
 // AppHandle exposes narrow instance-scoped runtime operations for

@@ -39,15 +39,15 @@ func hitTestTree(t *treeStore, pt Point) *RenderNode {
 			continue
 		}
 		for _, ch := range slices.Backward(ovNode.children) {
-			if hit := hitTestNode(ch, pt); hit != nil {
+			if hit := hitTestNode(t, ch, pt); hit != nil {
 				return hit
 			}
 		}
 	}
-	return hitTestNode(t.rootNode(), pt)
+	return hitTestNode(t, t.rootNode(), pt)
 }
 
-func hitTestNode(n *RenderNode, pt Point) *RenderNode {
+func hitTestNode(t *treeStore, n *RenderNode, pt Point) *RenderNode {
 	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() {
 		return nil
 	}
@@ -58,8 +58,18 @@ func hitTestNode(n *RenderNode, pt Point) *RenderNode {
 		return nil
 	}
 	if len(n.children) > 0 && (n.flags&flagClips == 0 || hitInnerClip(n, pt)) {
+		childPt := pt
+		if n.flags&flagScrollable != 0 {
+			if sc := n.scrollCold(); sc != nil {
+				var scale float32 = 1
+				if t != nil {
+					scale = normalizeScale(t.presentedScale)
+				}
+				childPt = childPt.Add(sc.presentedScrollShift(scale))
+			}
+		}
 		for _, ch := range slices.Backward(n.children) {
-			if hit := hitTestNode(ch, pt); hit != nil {
+			if hit := hitTestNode(t, ch, childPt); hit != nil {
 				return hit
 			}
 		}

@@ -946,7 +946,7 @@ func (cx *Cx) NodeBounds(id NodeID) (Rect, bool) {
 	if geom == nil || geom.flags&flagHidden != 0 || nodeInInactiveOverlay(geom) {
 		return Rect{}, false
 	}
-	return geom.bounds, true
+	return nodeWindowBounds(cx.tree, geom)
 }
 
 // CapturePointer requests explicit pointer capture for pointerID on target

@@ -24,13 +24,17 @@ const (
 	inputKindPointer pendingInputKind = iota + 1
 	inputKindKey
 	inputKindText
+	inputKindSemantic
+	inputKindWheel
 )
 
 type pendingInput struct {
-	kind    pendingInputKind
-	pointer PointerEvent
-	key     KeyEvent
-	text    string
+	kind     pendingInputKind
+	pointer  PointerEvent
+	key      KeyEvent
+	text     string
+	semantic semanticInput
+	wheel    WheelEvent
 }
 
 type discreteFlushState struct {
@@ -63,6 +67,7 @@ func (w *Window) wakeIfPendingDeferredWork() {
 	if w.pipeline.lifecycle.hasPostEvents() ||
 		w.input.hasPendingWork() ||
 		w.hasPendingFocusSettlement() ||
+		w.hasPendingScrollWork() ||
 		w.app.hasPendingOnErrors() ||
 		w.hasDueTimersNow() ||
 		w.pipeline.needsAnimationFrame() {
@@ -364,6 +369,10 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			deferred = w.dispatchKeySync(ev.key)
 		case inputKindText:
 			deferred = w.dispatchTextSync(ev.text)
+		case inputKindSemantic:
+			_, deferred = w.dispatchSemanticSync(ev.semantic)
+		case inputKindWheel:
+			deferred = w.dispatchWheelSync(ev.wheel)
 		default:
 			continue
 		}
@@ -429,6 +438,7 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 		t.editableNeedsResolve ||
 		p.viewportChanged() ||
 		w.hasPendingFocusSettlement() ||
+		w.hasPendingScrollWork() ||
 		t.rootSub.state == computedDirty ||
 		(root != nil && root.dirty&fastLogicalDirty != 0) {
 		return true
@@ -479,7 +489,7 @@ func resolveOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 		} else {
 			ov.ovDirty &^= ovDirtySubReconcile
 		}
-		if ov.ovDirty == 0 && ov.pendingInhMask == 0 && !childHasOverlayDirty {
+		if ov.ovDirty&^ovDirtySemantics == 0 && ov.pendingInhMask == 0 && !childHasOverlayDirty {
 			n.dirty &^= subDirtyOverlay
 		}
 		return false

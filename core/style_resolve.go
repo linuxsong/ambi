@@ -116,8 +116,12 @@ func (p *framePipeline) applyFallbackAndRedaction(n *RenderNode, ctx inheritedSt
 	}
 	if (n.flags&flagRedacted != 0) != effRedacted {
 		updateFlag(&n.flags, flagRedacted, effRedacted)
-		if n.kind != kindText && n.kind != kindEditableText {
-			p.tree.markDirty(n, dirtyPaint)
+		if n.kind != kindText {
+			flags := dirtyPaint | dirtySemantics
+			if n.kind == kindEditableText {
+				flags = dirtySemantics
+			}
+			p.tree.markDirty(n, flags)
 		}
 	}
 	return ctx, childInh
@@ -278,6 +282,7 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 	if n.flags&flagHidden != prevFlags&flagHidden {
 		childInh |= inhHidden
 		p.tree.actionsDirty = true
+		p.tree.ids.dirty = true
 	}
 	if n.flags&summaryAffectingFlags != prevFlags&summaryAffectingFlags {
 		p.tree.markDirty(n, dirtySummary)
@@ -331,15 +336,17 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	updateFlag(&n.flags, flagHidden, effHidden)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
-	clips := rs != nil && ((rs.set[0]&sOverflowX != 0 && rs.overflowX != overflowVisible) ||
-		(rs.set[0]&sOverflowY != 0 && rs.overflowY != overflowVisible))
+	clips := n.kind == kindScrollView || (rs != nil && ((rs.set[0]&sOverflowX != 0 && rs.overflowX != overflowVisible) ||
+		(rs.set[0]&sOverflowY != 0 && rs.overflowY != overflowVisible)))
 	updateFlag(&n.flags, flagClips, clips)
+	p.syncNodeScrollableStyle(n, rs)
 	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, rs, nextCtx.theme))
 
 	childInh := fbInh
 	if n.flags&flagHidden != prevFlags&flagHidden {
 		childInh |= inhHidden
 		p.tree.actionsDirty = true
+		p.tree.ids.dirty = true
 	}
 	if n.flags&flagDisabled != prevFlags&flagDisabled {
 		childInh |= inhDisabled
@@ -371,7 +378,10 @@ func (p *framePipeline) markStaticStyleDirty(
 	effMask inheritedDirtyMask,
 	nextDir LayoutDirection,
 ) {
-	if n.flags&flagHidden != prevFlags&flagHidden || (prevOpacity == 0) != (n.opacity == 0) || prevDir != nextDir {
+	if n.flags&flagHidden != prevFlags&flagHidden || (prevOpacity <= 0) != (n.opacity <= 0) || prevDir != nextDir {
+		if n.flags&flagHidden != prevFlags&flagHidden || (prevOpacity <= 0) != (n.opacity <= 0) {
+			p.tree.ids.dirty = true
+		}
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		return
 	}
@@ -490,9 +500,11 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	updateFlag(&n.flags, flagHidden, effHidden)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
-	clips := (dst.set[0]&sOverflowX != 0 && dst.overflowX != overflowVisible) ||
+	clips := n.kind == kindScrollView ||
+		(dst.set[0]&sOverflowX != 0 && dst.overflowX != overflowVisible) ||
 		(dst.set[0]&sOverflowY != 0 && dst.overflowY != overflowVisible)
 	updateFlag(&n.flags, flagClips, clips)
+	p.syncNodeScrollableStyle(n, dst)
 	updateFlag(&n.flags, flagOpaque, isNodeOpaque(n, dst, nextCtx.theme))
 
 	dyn.hasResolved = true
@@ -504,6 +516,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	if n.flags&flagHidden != prevFlags&flagHidden {
 		childInh |= inhHidden
 		p.tree.actionsDirty = true
+		p.tree.ids.dirty = true
 	}
 	if n.flags&flagDisabled != prevFlags&flagDisabled {
 		childInh |= inhDisabled
@@ -665,12 +678,18 @@ func (p *framePipeline) applyDynamicDiffDirty(
 	effMask inheritedDirtyMask,
 ) {
 	if !hadResolved {
+		if (prevOpacity <= 0) != (n.opacity <= 0) {
+			p.tree.ids.dirty = true
+		}
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		return
 	}
 	hiddenChanged := n.flags&flagHidden != prevFlags&flagHidden
-	opacityCrossZero := (prevOpacity == 0) != (n.opacity == 0)
+	opacityCrossZero := (prevOpacity <= 0) != (n.opacity <= 0)
 	if hiddenChanged || opacityCrossZero || nextDir != prevDir {
+		if hiddenChanged || opacityCrossZero {
+			p.tree.ids.dirty = true
+		}
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		return
 	}
@@ -917,6 +936,39 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 	}
 	if tc.color != prev.color || tc.underline != prev.underline {
 		p.tree.markDirty(n, dirtyPaint)
+	}
+}
+
+func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle) {
+	var canX, canY bool
+	switch {
+	case n.kind == kindScrollView:
+		sc := n.ensureScrollCold()
+		canX = sc.axis == ScrollAxisHorizontal || sc.axis == ScrollAxisBoth
+		canY = sc.axis != ScrollAxisHorizontal
+	case rs != nil:
+		canX = rs.set[0]&sOverflowX != 0 && rs.overflowX == overflowScroll
+		canY = rs.set[0]&sOverflowY != 0 && rs.overflowY == overflowScroll
+	default:
+	}
+	isScrollable := canX || canY
+	updateFlag(&n.flags, flagScrollable, isScrollable)
+	if isScrollable {
+		sc := n.ensureScrollCold()
+		sc.canScrollX = canX
+		sc.canScrollY = canY
+		return
+	}
+	sc := n.scrollCold()
+	if sc == nil {
+		return
+	}
+	// Preserve prevOffset/prevScale/hasPrevOffset until commitDirtyScrollPrev so
+	// Phase 1-4a retire snapshots keep accurate pre-frame coordinates.
+	hadState := sc.hasNonZeroRuntimeOrObservation()
+	sc.clearRuntimeState()
+	if hadState {
+		p.markScrollPrevDirty(n)
 	}
 }
 

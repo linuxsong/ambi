@@ -50,3 +50,26 @@ jobs:
           # The adapter and library must be present: no test may skip for lack
           # of them. Platform-specific and opt-in tests skip (as in ci.yml).
           scripts/check-no-gpu-skip.sh test.log
+
+  d3d11-abi-oracle:
+    name: D3D11 and DComp MSVC ABI oracle
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Emit MSVC ABI oracle candidate (x64 runtime + amd64_arm64 compile-time)
+        run: ./internal/cmd/d3d11-stage0-spike/testdata/verify_abi_oracle.ps1 -EmitCandidate abi_oracle_candidate.json
+      - name: Upload MSVC ABI oracle candidate artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: d3d11-abi-oracle-candidate
+          path: abi_oracle_candidate.json
+          if-no-files-found: warn
+      - name: Check committed ABI oracle snapshot
+        run: ./internal/cmd/d3d11-stage0-spike/testdata/verify_abi_oracle.ps1 -Check

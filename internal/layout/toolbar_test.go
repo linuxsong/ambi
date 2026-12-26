@@ -1193,6 +1193,7 @@ func checkFiniteLayout(t *testing.T, l Layout) {
 		l.Size.Width, l.Size.Height,
 		l.ContentSize.Width, l.ContentSize.Height,
 		l.OverflowInlineStart,
+		l.OverflowBlockStart,
 	}
 	for _, v := range vals {
 		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
@@ -1209,7 +1210,8 @@ func layoutApproxOrBitEq(a, b Layout) bool {
 		f32BitEq(a.Size.Height, b.Size.Height) &&
 		f32BitEq(a.ContentSize.Width, b.ContentSize.Width) &&
 		f32BitEq(a.ContentSize.Height, b.ContentSize.Height) &&
-		f32BitEq(a.OverflowInlineStart, b.OverflowInlineStart)
+		f32BitEq(a.OverflowInlineStart, b.OverflowInlineStart) &&
+		f32BitEq(a.OverflowBlockStart, b.OverflowBlockStart)
 }
 
 func TestToolbarOverflowMaxContentFixedSizeAndBasisAlignment(t *testing.T) {

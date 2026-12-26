@@ -43,6 +43,7 @@ type framePipeline struct {
 	tree                *treeStore
 	rootEl              Element
 	lifecycle           lifecycleHub
+	dirtyScrollPrev     []NodeID
 	layoutScratch       []layout.NodeID
 	ovScratch           overlayScratch
 	fonts               *text.FontSystem
@@ -196,12 +197,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}
 	p.prepareAnimationConsumersForFrame()
 	normalReturn := false
-	defer func() {
-		if !normalReturn {
-			p.tree.pruneDeadRefs()
-			p.tree.pruneDeadTextFieldHosts()
-		}
-	}()
 	th := app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	vpChanged := width != p.lastWidth || height != p.lastHeight || scale != p.lastScale
@@ -213,6 +208,14 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		baseTheme: th,
 		baseDir:   dir,
 	}
+	defer func() {
+		if !normalReturn {
+			p.tree.pruneDeadRefs()
+			p.tree.pruneDeadTextFieldHosts()
+			p.tree.pruneDeadScrollControllers()
+			p.rollbackScrollFrameMutations(&presentSt)
+		}
+	}()
 	root := p.tree.rootNode()
 	if root == nil || p.tree.rootSub.needsRun(app) || root.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
 		if !p.verifyOnly && p.win != nil {
@@ -231,6 +234,8 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		presentSt.phase1RefsPending = true
 		presentSt.phase1TextStates = st.seenTextStates
 		presentSt.phase1TextPending = true
+		presentSt.phase1ScrollControllers = st.seenScrollControllers
+		presentSt.phase1ScrollPending = true
 		if !p.verifyOnly {
 			p.appendLifecycleFromPhase1(st)
 		} else if len(st.pendingUnmount) > 0 {
@@ -243,10 +248,11 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	root = p.runPresentStagesWithRestart(&presentSt)
 	normalReturn = true
 	if p.tree.ids.dirty {
-		p.tree.ids.rebuild(root, p.tree.allowDuplicateIDs)
+		p.tree.rebuildIDIndex()
 	}
+	p.runSemanticsExportPhase(root, width, height, false)
 	if verify {
-		p.lastVerifyErr = p.verifyFrameAgainstOracle(rootEl, width, height, scale, p.now, preTree, oracle.tape, false)
+		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(rootEl, width, height, scale, p.now, preTree, oracle.tape, false, &presentSt.scrollBatch)
 	}
 	if !p.verifyOnly {
 		if p.tree.canTrackAnim() {
@@ -259,19 +265,23 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)
 		p.win.input.markCommittedLogicalState(p.tree.fullDirtySeq)
-		p.win.settleFocusOnCommit(root)
+		p.win.settleFocusOnCommit(root, presentSt.hadExplicitScroll, presentSt.suppressedFocusSeq)
 		if root == nil && len(p.win.mountedActions) > 0 {
 			p.tree.actionsDirty = true
 		}
 		p.win.syncMountedActions(root)
 	}
 	if !p.verifyOnly {
+		p.commitDirtyScrollPrev()
+		if p.win != nil {
+			p.flushReadyScrollSettlements(presentSt.frameCutoffSeq)
+		}
 		p.enqueueOverlayPlacedEvents()
 	}
 	if root != nil && presentSt.mainLayoutsChanged {
 		commitPrevBounds(root)
 	}
-	p.commitOverlayBoundsAfterOracle(root, presentSt.overlayLayoutsChanged, presentSt.deactivatedOverlays)
+	p.commitOverlayBoundsAfterOracle(root, &presentSt)
 	if len(p.tree.arena.pendingFree) > 0 {
 		p.tree.arena.drainPendingFree(nil)
 	}
@@ -426,6 +436,8 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 		p.paintNodeBox(sc, n, rs, isResolved, nodeTheme, borderW, radii)
 	}
 	pushedClip := false
+	childViewport := viewport
+	skipChildren := false
 	if n.flags&flagClips != 0 {
 		inner := paddingBoxRect(n.bounds, borderW)
 		if inner.Empty() || !hasPositiveRadius(radii) {
@@ -436,6 +448,15 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 			sc.PushInsetClip(toSceneRect(inner), radii, borderW)
 		}
 		pushedClip = true
+		visInner := inner
+		if !viewport.Empty() {
+			visInner = inner.Intersect(viewport)
+		}
+		if visInner.Empty() {
+			skipChildren = true
+		} else {
+			childViewport = visInner
+		}
 	}
 	switch n.kind {
 	case kindText:
@@ -444,8 +465,8 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 		p.paintEditableTextNode(sc, n, scale)
 	default:
 	}
-	for _, ch := range n.children {
-		p.paintNodeTx(sc, ch, nodeTheme, effOpacity, viewport, scale, tx)
+	if !skipChildren && len(n.children) > 0 {
+		p.paintNodeChildrenTx(sc, n, nodeTheme, effOpacity, childViewport, scale, tx)
 	}
 	if pushedClip {
 		sc.PopClip()
@@ -460,6 +481,41 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 	}
 	if pushedLayer {
 		sc.PopLayer()
+	}
+}
+
+func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, effOpacity float32, childViewport Rect, scale float32, tx *presentRestartState) {
+	if n.flags&flagScrollable == 0 {
+		for _, ch := range n.children {
+			p.paintNodeTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx)
+		}
+		return
+	}
+	scCold := n.scrollCold()
+	if scCold == nil {
+		for _, ch := range n.children {
+			p.paintNodeTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx)
+		}
+		return
+	}
+	snapX, snapY := scCold.snappedPhysicalShift(scale)
+	prevXF := sc.Transform()
+	if snapX != 0 || snapY != 0 {
+		nextXF := prevXF
+		nextXF.X -= snapX
+		nextXF.Y -= snapY
+		sc.SetTransform(nextXF)
+		defer sc.SetTransform(prevXF)
+		inv := 1 / normalizeScale(scale)
+		childViewport = Rect{
+			X:      childViewport.X + snapX*inv - inv,
+			Y:      childViewport.Y + snapY*inv - inv,
+			Width:  childViewport.Width + 2*inv,
+			Height: childViewport.Height + 2*inv,
+		}
+	}
+	for _, ch := range n.children {
+		p.paintNodeTx(sc, ch, nodeTheme, effOpacity, childViewport, scale, tx)
 	}
 }
 
@@ -588,6 +644,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		n.children = nil
 		p.tree.pruneDeadRefs()
 		p.tree.pruneDeadTextFieldHosts()
+		p.tree.pruneDeadScrollControllers()
 		if vp := visualParent(n); vp != nil {
 			p.syncVisualParentChildren(vp)
 		}
@@ -691,6 +748,9 @@ func (p *framePipeline) runFallbackInPaintTx(
 	}
 	if ov != nil {
 		for cur := n.parentPtr; cur != nil && cur != ov; cur = cur.parentPtr {
+			if sc := cur.scrollCold(); sc != nil {
+				sc.invalidateContentCache()
+			}
 			p.aggregateNodeSummary(cur, nodeEffectiveTheme(cur, appTheme), nodeChildClip(cur, cur.clipRect))
 		}
 		p.aggregateNodeSummary(ov, nodeEffectiveTheme(ov, appTheme), ov.clipRect)

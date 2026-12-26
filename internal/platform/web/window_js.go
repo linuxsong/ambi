@@ -558,6 +558,7 @@ func (w *Window) Hide() {
 		w.plat.callHostSafe("cancelRAF")
 	}
 	w.plat.callHostSafe("setVisible", false)
+	w.plat.files.cancelRelayForWindow(w)
 	w.handler.VisibilityChanged(false)
 	if !w.closed {
 		w.syncFocus()
@@ -578,6 +579,7 @@ func (w *Window) Close() {
 		return
 	}
 	w.closed = true
+	w.plat.files.cancelRelayForWindow(w)
 	w.input.visGen++
 	w.input.cancelGen++
 	w.input.pointers.reset()

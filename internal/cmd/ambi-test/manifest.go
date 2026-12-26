@@ -212,7 +212,7 @@ var (
 	}
 
 	DefaultGUIPaths = []string{
-		`internal/platform/(appearance|clipboard_data|external_event|external_event_off|external_event_on|ffi_guard|frame_signal_off|frame_signal_on|geometry|input_time|input_time_off|input_time_on|locale|menu_helpers|paste|platform|preferences|process_name|titlebar|tray_panel|uri_list)\.go$`,
+		`internal/platform/(appearance|clipboard_data|external_event|external_event_off|external_event_on|ffi_guard|file_handle|frame_signal_off|frame_signal_on|geometry|input_time|input_time_off|input_time_on|locale|menu_helpers|paste|platform|preferences|process_name|titlebar|tray_panel|uri_list)\.go$`,
 		`internal/platform/singleinstance/(peercred_[^/]+|singleinstance(|_other|_unix|_windows))\.go$`,
 		`internal/platform/accesskit/`,
 		`internal/gpu/`,

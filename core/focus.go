@@ -853,7 +853,7 @@ func (w *Window) enterNewOverlaysOnCommit(
 	return curFocus, curVisible
 }
 
-func (w *Window) settleFocusOnCommit(root *RenderNode) {
+func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, suppressedFocusSeq uint64) {
 	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
 		return
 	}
@@ -862,10 +862,12 @@ func (w *Window) settleFocusOnCommit(root *RenderNode) {
 	startFocus := f.nodeID
 	startVisible := f.focusVisible
 	intent := f.pending
+	intentSeq := f.pendingSeq
 	f.pending = pendingFocusIntent{}
 
 	// Step 1: resolve explicit focus intent and distinguish programmatic vs pointer source.
 	curFocus, curVisible, intentHandled := w.resolveFocusIntent(tree, intent, startFocus, startVisible)
+	intentFocus := curFocus
 	programmaticHandled := intentHandled && intent.source == focusSourceProgrammatic
 	pointerHandled := intentHandled && intent.source == focusSourcePointer
 
@@ -911,6 +913,17 @@ func (w *Window) settleFocusOnCommit(root *RenderNode) {
 			tree.markDirty(newNode, focusDirty)
 		}
 	}
+	if curFocus != 0 && curFocus != startFocus {
+		shouldReveal := !hadExplicitScroll
+		if intentHandled && curFocus == intentFocus {
+			shouldReveal = intentSeq > suppressedFocusSeq
+		}
+		if shouldReveal {
+			w.enqueueRevealFocus(curFocus)
+		}
+	}
+	// Migrate active edit session unconditionally before any early return so
+	// same-node TextFieldState swaps and OnEditEnd updates still settle.
 	w.migrateActiveEditSession(tree, curFocus)
 }
 

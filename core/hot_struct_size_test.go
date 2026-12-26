@@ -208,6 +208,18 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(overlayFocusEntry{}); got != 48 {
 		t.Fatalf("sizeof(overlayFocusEntry) = %d, want 48", got)
 	}
+	if got := unsafe.Sizeof(ScrollInfo{}); got != 40 {
+		t.Fatalf("sizeof(ScrollInfo) = %d, want 40", got)
+	}
+	if got := typePtrData(reflect.TypeFor[ScrollInfo]()); got != 0 {
+		t.Fatalf("ptrdata(ScrollInfo) = %d, want 0", got)
+	}
+	if got := unsafe.Sizeof(WheelEvent{}); got != 48 {
+		t.Fatalf("sizeof(WheelEvent) = %d, want 48", got)
+	}
+	if got := typePtrData(reflect.TypeFor[WheelEvent]()); got != 0 {
+		t.Fatalf("ptrdata(WheelEvent) = %d, want 0", got)
+	}
 	if typeContainsPointer(reflect.TypeFor[PointerEvent]()) {
 		t.Fatal("PointerEvent must be pointer-free")
 	}
@@ -219,6 +231,23 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	}
 	if got := typePtrData(reflect.TypeFor[CaptureHandle]()); got != 0 {
 		t.Fatalf("ptrdata(CaptureHandle) = %d, want 0", got)
+	}
+	if got := unsafe.Sizeof(SemNode{}); got != 8 {
+		t.Fatalf("sizeof(SemNode) = %d, want 8", got)
+	}
+	if got := typePtrData(reflect.TypeFor[SemNode]()); got != 8 {
+		t.Fatalf("ptrdata(SemNode) = %d, want 8", got)
+	}
+	assertComparable[SemNode]()
+	if got := unsafe.Sizeof(Semantics{}); got != 8 {
+		t.Fatalf("sizeof(Semantics) = %d, want 8", got)
+	}
+	if got := typePtrData(reflect.TypeFor[Semantics]()); got != 8 {
+		t.Fatalf("ptrdata(Semantics) = %d, want 8", got)
+	}
+	assertComparable[Semantics]()
+	if got := unsafe.Sizeof(SemanticsBuilder{}); got != 16 {
+		t.Fatalf("sizeof(SemanticsBuilder) = %d, want 16", got)
 	}
 	tree := newTreeStore(NewApp())
 	pipe := newFramePipeline(tree, nil)

@@ -3,9 +3,11 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
+	"strings"
 	"syscall/js"
 	"testing"
 	"time"
@@ -14,24 +16,35 @@ import (
 )
 
 type mockHost struct {
-	obj        js.Value
-	onMessage  js.Value
-	onRAF      js.Value
-	onClip     js.Value
-	rafCalls   []uint64
-	cancels    int
-	titles     []string
-	cursors    []string
-	visibles   []bool
-	focusCalls int
-	policies   [][2]uint64
-	textInputs []map[string]any
-	clipWrites []js.Value
-	clipClears []uint64
-	clipReads  [][2]uint64
-	fatals     [][2]string
-	disposed   int
-	funcs      []js.Func
+	obj          js.Value
+	onMessage    js.Value
+	onRAF        js.Value
+	onClip       js.Value
+	onFile       js.Value
+	rafCalls     []uint64
+	cancels      int
+	titles       []string
+	cursors      []string
+	visibles     []bool
+	focusCalls   int
+	policies     [][2]uint64
+	textInputs   []map[string]any
+	clipWrites   []js.Value
+	clipClears   []uint64
+	clipReads    [][2]uint64
+	fileOpens    []uint64
+	fileSaves    []uint64
+	fileCancels  [][2]uint64
+	fileReleases []uint64
+	fileAborts   []uint64
+	onFileRead   func(opID, workerFileID, offset, maxBytes uint64)
+	onFileWOpen  func(opID, reqID uint64)
+	onFileWChunk func(opID, reqID uint64, data []byte)
+	onFileWClose func(opID, reqID uint64)
+	fileRetFalse bool
+	fatals       [][2]string
+	disposed     int
+	funcs        []js.Func
 }
 
 func newMockHost(initObj map[string]any) *mockHost {
@@ -110,6 +123,79 @@ func newMockHost(initObj map[string]any) *mockHost {
 	})
 	add("readClipboard", func(args []js.Value) any {
 		m.clipReads = append(m.clipReads, [2]uint64{uint64(args[0].Float()), uint64(args[1].Float())})
+		return nil
+	})
+	add("setFileHandler", func(args []js.Value) any {
+		m.onFile = args[0]
+		return nil
+	})
+	add("openFileDialog", func(args []js.Value) any {
+		if m.fileRetFalse {
+			return false
+		}
+		m.fileOpens = append(m.fileOpens, uint64(args[0].Float()))
+		return true
+	})
+	add("saveFileDialog", func(args []js.Value) any {
+		if m.fileRetFalse {
+			return false
+		}
+		m.fileSaves = append(m.fileSaves, uint64(args[0].Float()))
+		return true
+	})
+	add("cancelFileDialog", func(args []js.Value) any {
+		flag := uint64(0)
+		if len(args) > 1 && args[1].Bool() {
+			flag = 1
+		}
+		m.fileCancels = append(m.fileCancels, [2]uint64{uint64(args[0].Float()), flag})
+		return nil
+	})
+	add("fileReadChunk", func(args []js.Value) any {
+		if m.fileRetFalse {
+			return false
+		}
+		if m.onFileRead != nil {
+			m.onFileRead(uint64(args[0].Float()), uint64(args[1].Float()), uint64(args[2].Float()), uint64(args[3].Float()))
+		}
+		return true
+	})
+	add("fileRelease", func(args []js.Value) any {
+		m.fileReleases = append(m.fileReleases, uint64(args[0].Float()))
+		return nil
+	})
+	add("fileWriteOpen", func(args []js.Value) any {
+		if m.fileRetFalse {
+			return false
+		}
+		if m.onFileWOpen != nil {
+			m.onFileWOpen(uint64(args[0].Float()), uint64(args[1].Float()))
+		}
+		return true
+	})
+	add("fileWriteChunk", func(args []js.Value) any {
+		if m.fileRetFalse {
+			return false
+		}
+		u8 := args[2]
+		buf := make([]byte, u8.Get("byteLength").Int())
+		js.CopyBytesToGo(buf, u8)
+		if m.onFileWChunk != nil {
+			m.onFileWChunk(uint64(args[0].Float()), uint64(args[1].Float()), buf)
+		}
+		return true
+	})
+	add("fileWriteCommit", func(args []js.Value) any {
+		if m.fileRetFalse {
+			return false
+		}
+		if m.onFileWClose != nil {
+			m.onFileWClose(uint64(args[0].Float()), uint64(args[1].Float()))
+		}
+		return true
+	})
+	add("fileWriteAbort", func(args []js.Value) any {
+		m.fileAborts = append(m.fileAborts, uint64(args[0].Float()))
 		return nil
 	})
 	add("showFatal", func(args []js.Value) any {
@@ -1189,8 +1275,8 @@ func TestPlatformPrefsLocaleClipboardPasteAndFairness(t *testing.T) {
 	var order []string
 
 	err := p.Run(func() {
-		if p.LiveJSFuncs() != 3 {
-			t.Fatalf("LiveJSFuncs during Run = %d, want 3", p.LiveJSFuncs())
+		if p.LiveJSFuncs() != 4 {
+			t.Fatalf("LiveJSFuncs during Run = %d, want 4", p.LiveJSFuncs())
 		}
 		if _, err := p.NewWindow(platform.WindowOptions{}, h); err != nil {
 			t.Fatal(err)
@@ -1618,5 +1704,278 @@ func TestPlatformR2BoundedDrainSingleTokenAndPanicPropagation(t *testing.T) {
 	})
 	if closedCalls != 0 || len(p3.clip.pendingDeliveries) != 0 {
 		t.Fatalf("platClosed ReadClipboardData got calls=%d pending=%d, want 0 0", closedCalls, len(p3.clip.pendingDeliveries))
+	}
+}
+
+func TestStreamFileDialogsNoDeadlockInDoneAndLifecycle(t *testing.T) {
+	mh := newMockHost(map[string]any{
+		"width": 640, "height": 480, "scale": 1, "physWidth": 640, "physHeight": 480, "focused": true, "docVisible": true,
+	})
+	defer mh.release()
+
+	p := newWithHost(mh.obj)
+	h := &recordingHandler{}
+
+	// Schedule async JS callback replies via Promise.resolve().then(...) so the
+	// real syscall/js eventHandler stack delivers IO replies while G_ui is
+	// synchronously blocked inside done -> r.Read() (Go Wasm lock_js.go regression).
+	scheduleReply := func(payload map[string]any) {
+		jsVal := js.ValueOf(payload)
+		var cb js.Func
+		cb = js.FuncOf(func(_ js.Value, _ []js.Value) any {
+			defer cb.Release()
+			mh.onFile.Invoke(jsVal)
+			return nil
+		})
+		js.Global().Get("Promise").Call("resolve").Call("then", cb)
+	}
+
+	readChunks := 0
+	payload := []byte("hello-stream-wasm")
+	mh.onFileRead = func(opID, _, offset, _ uint64) {
+		readChunks++
+		if offset >= uint64(len(payload)) {
+			scheduleReply(map[string]any{
+				"type":    "fileReadResult",
+				"opID":    float64(opID),
+				"errCode": float64(FileErrNone),
+				"data":    js.Global().Get("Uint8Array").New(0),
+			})
+			return
+		}
+		u8 := js.Global().Get("Uint8Array").New(len(payload) - int(offset))
+		js.CopyBytesToJS(u8, payload[offset:])
+		scheduleReply(map[string]any{
+			"type":    "fileReadResult",
+			"opID":    float64(opID),
+			"errCode": float64(FileErrNone),
+			"data":    u8,
+		})
+	}
+	var savedBytes []byte
+	mh.onFileWOpen = func(opID, _ uint64) {
+		scheduleReply(map[string]any{"type": "fileWriteOpenResult", "opID": float64(opID), "errCode": float64(FileErrNone)})
+	}
+	mh.onFileWChunk = func(opID, _ uint64, data []byte) {
+		savedBytes = append(savedBytes, data...)
+		scheduleReply(map[string]any{"type": "fileWriteChunkResult", "opID": float64(opID), "errCode": float64(FileErrNone)})
+	}
+	mh.onFileWClose = func(opID, _ uint64) {
+		scheduleReply(map[string]any{"type": "fileWriteCommitResult", "opID": float64(opID), "errCode": float64(FileErrNone)})
+	}
+
+	var readOut []byte
+	var saveErr error
+	var dirErr, canceledErr, idleErr, idleCancelOpenErr, idleCancelSaveErr, quitErr error
+
+	// platIdle queues ErrUnavailable, while an already-canceled ctx takes precedence with ErrCanceled.
+	//nolint:staticcheck // intentionally testing nil ctx handling per D2929.
+	p.OpenFileHandles(nil, platform.OpenOptions{}, func(_ []platform.FileHandle, err error) {
+		idleErr = err
+	})
+	idleCanceledCtx, cancelIdle := context.WithCancel(context.Background())
+	cancelIdle()
+	p.OpenFileHandles(idleCanceledCtx, platform.OpenOptions{}, func(_ []platform.FileHandle, err error) {
+		idleCancelOpenErr = err
+	})
+	p.SaveFileHandle(idleCanceledCtx, platform.SaveOptions{}, func(_ platform.FileHandle, err error) {
+		idleCancelSaveErr = err
+	})
+
+	err := p.Run(func() {
+		win, err := p.NewWindow(platform.WindowOptions{}, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Post(func() {
+			// Verify nil-ctx Directories fail-closed and already-canceled ctx precedence.
+			//nolint:staticcheck // intentionally testing nil ctx handling per D2929.
+			p.OpenFileHandles(nil, platform.OpenOptions{Directories: true}, func(_ []platform.FileHandle, err error) {
+				dirErr = err
+			})
+			cctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			p.OpenFileHandles(cctx, platform.OpenOptions{Directories: true}, func(_ []platform.FileHandle, err error) {
+				canceledErr = err
+			})
+			// Live dialog -> done synchronously opens & reads entire file without deadlock!
+			p.OpenFileHandles(context.Background(), platform.OpenOptions{Multiple: true}, func(hs []platform.FileHandle, err error) {
+				if err != nil || len(hs) != 1 {
+					t.Errorf("open callback = (%d, %v)", len(hs), err)
+					p.Quit()
+					return
+				}
+				fh := hs[0]
+				defer fh.Close()
+				r, rErr := fh.OpenRead()
+				if rErr != nil {
+					t.Errorf("OpenRead = %v", rErr)
+					p.Quit()
+					return
+				}
+				defer r.Close()
+				buf := make([]byte, 64)
+				for {
+					n, err := r.Read(buf)
+					if n > 0 {
+						readOut = append(readOut, buf[:n]...)
+					}
+					if err != nil {
+						break
+					}
+				}
+				// Next chain SaveFileHandle synchronously inside Post.
+				p.SaveFileHandle(context.Background(), platform.SaveOptions{Name: "out.txt"}, func(sfh platform.FileHandle, sErr error) {
+					if sErr != nil {
+						saveErr = sErr
+						p.Quit()
+						return
+					}
+					defer sfh.Close()
+					w, wErr := sfh.OpenWrite()
+					if wErr != nil {
+						saveErr = wErr
+						p.Quit()
+						return
+					}
+					if _, wErr = w.Write([]byte("saved-via-wasm")); wErr != nil {
+						saveErr = wErr
+						_ = w.Close()
+						p.Quit()
+						return
+					}
+					saveErr = w.Close()
+					// Verify Hide/Close emit relayOnly cancel when dialog active.
+					p.OpenFileHandles(context.Background(), platform.OpenOptions{Parent: win}, func(_ []platform.FileHandle, _ error) {})
+					win.Hide()
+					// Trigger fileAbortAll via real JS callback and quit.
+					mh.onFile.Invoke(map[string]any{"type": "fileAbortAll"})
+					p.Quit()
+					p.SaveFileHandle(context.Background(), platform.SaveOptions{}, func(_ platform.FileHandle, err error) {
+						quitErr = err
+					})
+				})
+				scheduleReply(map[string]any{
+					"type":     "fileDialogResult",
+					"reqID":    float64(mh.fileSaves[len(mh.fileSaves)-1]),
+					"kind":     "save",
+					"errCode":  float64(FileErrNone),
+					"saveName": "out.txt",
+					"saveMIME": "text/plain",
+				})
+			})
+			scheduleReply(map[string]any{
+				"type":    "fileDialogResult",
+				"reqID":   float64(mh.fileOpens[len(mh.fileOpens)-1]),
+				"kind":    "open",
+				"errCode": float64(FileErrNone),
+				"files": []any{
+					map[string]any{
+						"workerFileID": float64(1),
+						"name":         "hello.txt",
+						"mimeType":     "text/plain",
+						"size":         float64(len(payload)),
+					},
+				},
+			})
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(idleErr, platform.ErrUnavailable) || !errors.Is(idleCancelOpenErr, platform.ErrCanceled) || !errors.Is(idleCancelSaveErr, platform.ErrCanceled) || !errors.Is(dirErr, platform.ErrUnsupported) || !errors.Is(canceledErr, platform.ErrCanceled) || !errors.Is(quitErr, platform.ErrCanceled) {
+		t.Fatalf("unexpected dialog errs: idle=%v idleCancelOpen=%v idleCancelSave=%v dir=%v canceled=%v quit=%v",
+			idleErr, idleCancelOpenErr, idleCancelSaveErr, dirErr, canceledErr, quitErr)
+	}
+	if !bytes.Equal(readOut, payload) || readChunks != 2 {
+		t.Fatalf("readOut=%q chunks=%d, want %q 2", string(readOut), readChunks, string(payload))
+	}
+	if saveErr != nil || string(savedBytes) != "saved-via-wasm" {
+		t.Fatalf("saveErr=%v savedBytes=%q", saveErr, string(savedBytes))
+	}
+	if len(mh.fileReleases) == 0 {
+		t.Fatal("expected fileRelease call after closing read handle")
+	}
+	if len(mh.fileCancels) == 0 || mh.fileCancels[0][1] != 1 {
+		t.Fatalf("expected relayOnly=1 cancel on Hide, got %v", mh.fileCancels)
+	}
+	if p.LiveJSFuncs() != 0 {
+		t.Fatalf("LiveJSFuncs after Run = %d, want 0", p.LiveJSFuncs())
+	}
+
+	// Verify fileRetFalse settles unstarted dialog cleanly without hanging, and
+	// malformed onFile payloads are safely dropped.
+	mh2 := newMockHost(map[string]any{
+		"width": 100, "height": 100, "scale": 1, "physWidth": 100, "physHeight": 100, "docVisible": true,
+	})
+	defer mh2.release()
+	mh2.fileRetFalse = true
+	p2 := newWithHost(mh2.obj)
+	var failOpenErr, failSaveErr error
+	if err := p2.Run(func() {
+		mh2.onFile.Invoke()
+		mh2.onFile.Invoke(js.Null())
+		mh2.onFile.Invoke(map[string]any{"type": "unknown"})
+		mh2.onFile.Invoke(map[string]any{"type": "fileDialogResult", "reqID": 0})
+		mh2.onFile.Invoke(map[string]any{"type": "fileDialogResult", "reqID": 1, "kind": "bad"})
+		mh2.onFile.Invoke(map[string]any{"type": "fileDialogResult", "reqID": 1, "kind": "open", "errCode": 0, "files": []any{map[string]any{"workerFileID": 0}}})
+		// Malformed saveName (over maxFileNameBytes*4) must still abort remote save reqID=777.
+		mh2.onFile.Invoke(map[string]any{
+			"type":     "fileDialogResult",
+			"reqID":    float64(777),
+			"kind":     "save",
+			"errCode":  float64(FileErrNone),
+			"saveName": strings.Repeat("s", maxFileNameBytes*4+1),
+			"saveMIME": "text/plain",
+		})
+		// Partially malformed open list must still release valid workerFileID 1 and 88.
+		mh2.onFile.Invoke(map[string]any{
+			"type":    "fileDialogResult",
+			"reqID":   float64(778),
+			"kind":    "open",
+			"errCode": float64(FileErrNone),
+			"files": []any{
+				map[string]any{"workerFileID": float64(1), "name": strings.Repeat("x", maxFileNameBytes*4+1), "mimeType": "text/plain", "size": float64(1)},
+				"not-an-object",
+				map[string]any{"workerFileID": float64(88), "name": "ok.bin", "mimeType": "application/octet-stream", "size": float64(2)},
+			},
+		})
+		mh2.onFile.Invoke(map[string]any{"type": "fileReadResult", "opID": 99, "errCode": 0, "data": "bad"})
+		mh2.onFile.Invoke(map[string]any{"type": "fileWriteChunkResult", "opID": 99, "errCode": 0})
+		p2.OpenFileHandles(context.Background(), platform.OpenOptions{}, func(_ []platform.FileHandle, err error) {
+			failOpenErr = err
+		})
+		p2.Post(func() {
+			p2.SaveFileHandle(context.Background(), platform.SaveOptions{}, func(_ platform.FileHandle, err error) {
+				failSaveErr = err
+			})
+			p2.Post(p2.Quit)
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(failOpenErr, platform.ErrUnavailable) || !errors.Is(failSaveErr, platform.ErrUnavailable) {
+		t.Fatalf("unstarted dialog errs: open=%v save=%v", failOpenErr, failSaveErr)
+	}
+	foundAbort777 := false
+	for _, id := range mh2.fileAborts {
+		if id == 777 {
+			foundAbort777 = true
+		}
+	}
+	if !foundAbort777 {
+		t.Fatalf("malformed saveName result did not emit fileWriteAbort(777): %v", mh2.fileAborts)
+	}
+	var gotRel1, gotRel88 bool
+	for _, id := range mh2.fileReleases {
+		switch id {
+		case 1:
+			gotRel1 = true
+		case 88:
+			gotRel88 = true
+		}
+	}
+	if !gotRel1 || !gotRel88 {
+		t.Fatalf("partially malformed open list did not release IDs 1 and 88: %v", mh2.fileReleases)
 	}
 }

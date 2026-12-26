@@ -202,6 +202,9 @@ type idIndex struct {
 	explicitByBareID map[string][]NodeID
 	disambigByID     map[NodeID]string
 	byDisambigID     map[string]NodeID
+	semIDByNode      map[NodeID]string
+	semNodeByID      map[string]NodeID
+	prevSemIDByNode  map[NodeID]string
 	duplicateErrors  []error
 	dirty            bool
 }
@@ -263,6 +266,16 @@ func (idx *idIndex) resetMaps() {
 	} else {
 		clear(idx.byDisambigID)
 	}
+	if idx.semIDByNode == nil {
+		idx.semIDByNode = make(map[NodeID]string)
+	} else {
+		clear(idx.semIDByNode)
+	}
+	if idx.semNodeByID == nil {
+		idx.semNodeByID = make(map[string]NodeID)
+	} else {
+		clear(idx.semNodeByID)
+	}
 }
 
 func (idx *idIndex) reset() {
@@ -274,18 +287,37 @@ func (idx *idIndex) reset() {
 	clear(idx.explicitByBareID)
 	clear(idx.disambigByID)
 	clear(idx.byDisambigID)
+	clear(idx.semIDByNode)
+	clear(idx.semNodeByID)
+	clear(idx.prevSemIDByNode)
 	idx.dirty = false
 }
 
-func (idx *idIndex) rebuild(root *RenderNode, allowDuplicates bool) {
+// rebuildIDIndex is the single authoritative entry point for rebuilding both
+// Track A (low-level HitTest/Inspect addressing) and Track B (semantic export
+// IDs & exclusive duplicateErrors) with bidirectional semantic dirty diffing.
+func (t *treeStore) rebuildIDIndex() {
+	if t == nil {
+		return
+	}
+	idx := &t.ids
+	idx.prevSemIDByNode, idx.semIDByNode = idx.semIDByNode, idx.prevSemIDByNode
 	idx.resetMaps()
 	clear(idx.duplicateErrors)
 	idx.duplicateErrors = idx.duplicateErrors[:0]
 	idx.dirty = false
-	if root == nil {
-		return
-	}
 
+	root := t.rootNode()
+	if root != nil {
+		t.rebuildTrackA(root)
+		t.rebuildTrackB(root)
+	}
+	t.diffSemIDChanges()
+	clear(idx.prevSemIDByNode)
+}
+
+func (t *treeStore) rebuildTrackA(root *RenderNode) {
+	idx := &t.ids
 	var entries []idEntry
 	reserved := make(map[string]struct{})
 	scopeCounts := make(map[string]map[nodeKind]int)
@@ -293,7 +325,7 @@ func (idx *idIndex) rebuild(root *RenderNode, allowDuplicates bool) {
 
 	taken := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
-		finalPath, suffix := idx.assignPath(entry, taken, reserved, allowDuplicates)
+		finalPath, suffix := assignUniqueIDPath(entry.rawPath, entry.isExplicit, taken, reserved)
 		taken[finalPath] = struct{}{}
 		idx.pathByID[entry.id] = finalPath
 		idx.idByPath[finalPath] = entry.id
@@ -311,20 +343,130 @@ func (idx *idIndex) rebuild(root *RenderNode, allowDuplicates bool) {
 	}
 }
 
-func (idx *idIndex) assignPath(entry idEntry, taken, reserved map[string]struct{}, allowDuplicates bool) (finalPath, suffix string) {
-	_, used := taken[entry.rawPath]
-	if !used && (entry.isExplicit || !containsString(reserved, entry.rawPath)) {
-		return entry.rawPath, ""
+func (t *treeStore) rebuildTrackB(root *RenderNode) {
+	idx := &t.ids
+	var semEntries []idEntry
+	semReserved := make(map[string]struct{})
+	collectSemIDEntries(root, idScope{}, false, false, false, &semEntries, semReserved)
+	for _, ovID := range t.overlays {
+		ovNode := t.arena.resolve(ovID)
+		if _, ok := isActiveVisibleOverlayHost(ovNode); !ok {
+			continue
+		}
+		ovScope := computeOverlayInheritedScope(ovNode)
+		for _, ch := range ovNode.children {
+			collectSemIDEntries(ch, ovScope, false, false, false, &semEntries, semReserved)
+		}
 	}
-	if entry.isExplicit && !allowDuplicates {
-		idx.duplicateErrors = append(idx.duplicateErrors, fmt.Errorf("core: duplicate id %q", entry.rawPath))
+
+	semTaken := make(map[string]struct{}, len(semEntries))
+	for _, entry := range semEntries {
+		finalPath, _ := idx.assignTrackBPath(entry, semTaken, semReserved, t.allowDuplicateIDs)
+		semTaken[finalPath] = struct{}{}
+		idx.semIDByNode[entry.id] = finalPath
+		idx.semNodeByID[finalPath] = entry.id
+	}
+}
+
+func (t *treeStore) diffSemIDChanges() {
+	idx := &t.ids
+	for nid, nextID := range idx.semIDByNode {
+		if prevID, existed := idx.prevSemIDByNode[nid]; !existed || prevID != nextID {
+			if n := t.arena.resolve(nid); n != nil {
+				t.markSemanticsDirtyOnly(n)
+			}
+		}
+	}
+	for nid := range idx.prevSemIDByNode {
+		if _, still := idx.semIDByNode[nid]; !still {
+			if n := t.arena.resolve(nid); n != nil {
+				t.markSemanticsDirtyOnly(n)
+			}
+		}
+	}
+}
+
+func assignUniqueIDPath(rawPath string, isExplicit bool, taken, reserved map[string]struct{}) (finalPath, suffix string) {
+	_, used := taken[rawPath]
+	if !used && (isExplicit || !containsString(reserved, rawPath)) {
+		return rawPath, ""
 	}
 	for n := 2; ; n++ {
 		suf := "#" + strconv.Itoa(n)
-		cand := entry.rawPath + suf
+		cand := rawPath + suf
 		if !containsString(taken, cand) && !containsString(reserved, cand) {
 			return cand, suf
 		}
+	}
+}
+
+func (idx *idIndex) assignTrackBPath(entry idEntry, taken, reserved map[string]struct{}, allowDuplicates bool) (finalPath, suffix string) {
+	if !containsString(taken, entry.rawPath) {
+		return entry.rawPath, ""
+	}
+	if !allowDuplicates {
+		idx.duplicateErrors = append(idx.duplicateErrors, fmt.Errorf("core: duplicate id %q", entry.rawPath))
+	}
+	return assignUniqueIDPath(entry.rawPath, true, taken, reserved)
+}
+
+// computeOverlayInheritedScope computes the semantic ID scope inherited by
+// ovNode's content, including any ScopeID or Each row scope declared on ovNode
+// itself as well as its ancestors.
+func computeOverlayInheritedScope(ovNode *RenderNode) idScope {
+	if ovNode == nil {
+		return idScope{}
+	}
+	var stack [16]*RenderNode
+	anc := stack[:0]
+	for cur := ovNode; cur != nil; cur = cur.parentPtr {
+		anc = append(anc, cur)
+	}
+	var scope idScope
+	for _, node := range slices.Backward(anc) {
+		if node.cold != nil {
+			scope = advanceNodeIDScope(scope, node.cold)
+		}
+	}
+	return scope
+}
+
+func collectSemIDEntries(
+	n *RenderNode,
+	scope idScope,
+	parentOpacityZero bool,
+	parentSemHidden bool,
+	parentExcludeDesc bool,
+	entries *[]idEntry,
+	reserved map[string]struct{},
+) {
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() {
+		return
+	}
+	effOpacityZero := advanceOpacityZero(n, parentOpacityZero)
+	effSemHidden := parentSemHidden || nodeSemHidden(n)
+	if effOpacityZero || effSemHidden || parentExcludeDesc {
+		return
+	}
+	nodeScope := scope
+	if n.cold != nil {
+		nodeScope = advanceNodeIDScope(scope, n.cold)
+	}
+	if n.cold != nil && n.cold.explicitID != "" {
+		rawPath := joinScopeAndName(nodeScope.prefix, nodeScope.hasScope, n.cold.explicitID)
+		reserved[rawPath] = struct{}{}
+		*entries = append(*entries, idEntry{
+			id:         n.id,
+			rawPath:    rawPath,
+			bareID:     n.cold.explicitID,
+			isExplicit: true,
+		})
+	}
+	if nodeSemExcludeDescendants(n) {
+		return
+	}
+	for _, ch := range n.children {
+		collectSemIDEntries(ch, nodeScope, effOpacityZero, effSemHidden, false, entries, reserved)
 	}
 }
 
@@ -447,14 +589,17 @@ type treeStore struct {
 	overlays             []NodeID
 	overlayHostCount     int
 	refs                 map[*Ref]NodeID
+	scrollControllers    map[*ScrollController]NodeID
 	textFieldHosts       map[*TextFieldState]textFieldHostEntry
 	editableNodeCount    int
 	editableNeedsResolve bool
+	presentedScale       float32
 	verifyWindowActive   bool
 	verifySourceTree     *treeStore
 	verifyMainToRef      map[NodeID]NodeID
 	verifyFocusVisible   bool
 	ids                  idIndex
+	sem                  semExportState
 	themeDep             *sourceCore
 	layoutDirDep         *sourceCore
 	defaultEnvDeps       map[uint32]*sourceCore
@@ -507,7 +652,7 @@ func (t *treeStore) lookupByID(id string) (NodeID, error) {
 		return 0, errors.New("core: empty node id")
 	}
 	if t.ids.dirty {
-		t.ids.rebuild(t.rootNode(), t.allowDuplicateIDs)
+		t.rebuildIDIndex()
 	}
 	if ids := t.ids.explicitByBareID[id]; len(ids) > 0 {
 		if len(ids) > 1 && !t.allowDuplicateIDs {
@@ -531,7 +676,7 @@ func (t *treeStore) lookupByPath(path string) (NodeID, error) {
 		return 0, errors.New("core: empty node path")
 	}
 	if t.ids.dirty {
-		t.ids.rebuild(t.rootNode(), t.allowDuplicateIDs)
+		t.rebuildIDIndex()
 	}
 	if nid := t.ids.resolveByPath(path); nid != 0 {
 		return nid, nil
@@ -597,6 +742,10 @@ func (t *treeStore) clearOverlays() {
 	if t == nil {
 		return
 	}
+	if len(t.overlays) > 0 {
+		t.sem.dirty = true
+		t.ids.dirty = true
+	}
 	t.overlays = nil
 }
 
@@ -610,6 +759,8 @@ func (t *treeStore) removeOverlayID(id NodeID) {
 	}
 	copy(t.overlays[idx:], t.overlays[idx+1:])
 	t.overlays = t.overlays[:len(t.overlays)-1]
+	t.sem.dirty = true
+	t.ids.dirty = true
 }
 
 func enclosingOverlay(n *RenderNode) *RenderNode {
@@ -701,7 +852,75 @@ func toOverlayDirtyFlags(flags dirtyFlags) overlayDirtyFlags {
 	if flags&(dirtyPaint|subDirtyPaint) != 0 {
 		out |= ovDirtyPaint
 	}
+	if flags&(dirtySemantics|subDirtySemantics) != 0 {
+		out |= ovDirtySemantics
+	}
 	return out
+}
+
+func isActiveVisibleOverlayHost(n *RenderNode) (*overlayCold, bool) {
+	if !n.isOverlayHost() || n.flags&flagHidden != 0 {
+		return nil, false
+	}
+	ov := n.overlayCold()
+	if ov == nil || ov.state != overlayActive {
+		return nil, false
+	}
+	return ov, true
+}
+
+func applyOverlayDirtyFlags(host *RenderNode, ovFlags overlayDirtyFlags) (hasNonSem bool) {
+	nonSem := ovFlags &^ ovDirtySemantics
+	if ov := host.overlayCold(); ov != nil {
+		if nonSem != 0 {
+			ov.ovDirty |= nonSem
+		}
+		if ovFlags&ovDirtySemantics != 0 && host.flags&flagHidden == 0 && ov.state == overlayActive {
+			ov.ovDirty |= ovDirtySemantics
+		}
+	}
+	return nonSem != 0
+}
+
+func (t *treeStore) hasDirtyOverlaySemantics() bool {
+	if t == nil || len(t.overlays) == 0 {
+		return false
+	}
+	for _, id := range t.overlays {
+		ovNode := t.arena.resolve(id)
+		if ov, ok := isActiveVisibleOverlayHost(ovNode); ok && ov.ovDirty&ovDirtySemantics != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// markSemanticsDirtyOnly propagates semantic dirty flags without touching
+// ids.dirty, fullDirtySeq, or subDirtyOverlay so Track B bidirectional diffing
+// never triggers self-exciting loops or irrelevant Phase 3c overlay relayouts.
+func (t *treeStore) markSemanticsDirtyOnly(n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	if n.isOverlayHost() {
+		if ov, ok := isActiveVisibleOverlayHost(n); ok {
+			ov.ovDirty |= ovDirtySemantics
+		}
+		return
+	}
+	n.dirty |= dirtySemantics
+	for p := n.parentPtr; p != nil; p = p.parentPtr {
+		if p.isOverlayHost() {
+			if ov, ok := isActiveVisibleOverlayHost(p); ok {
+				ov.ovDirty |= ovDirtySemantics
+			}
+			return
+		}
+		if p.dirty&subDirtySemantics != 0 {
+			return
+		}
+		p.dirty |= subDirtySemantics
+	}
 }
 
 func toOverlayNonStyleDirtyFlags(flags dirtyFlags) overlayDirtyFlags {
@@ -720,17 +939,61 @@ func (t *treeStore) markOverlaySubDirty(n *RenderNode) {
 	}
 }
 
+func (t *treeStore) markScrollOffsetDirty(n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	t.fullDirtySeq++
+	n.dirty |= dirtySummary | dirtyPaint
+	bubble := subDirtySummary | subDirtyPaint
+	crossedOverlay := n.isOverlayHost()
+	if crossedOverlay {
+		if ov := n.overlayCold(); ov != nil {
+			ov.ovDirty |= ovDirtySummary | ovDirtyPaint
+		}
+		n.dirty |= subDirtyOverlay
+		bubble = subDirtyOverlay
+	}
+	for p := n.parentPtr; p != nil; p = p.parentPtr {
+		if !crossedOverlay {
+			if sc := p.scrollCold(); sc != nil {
+				sc.invalidateContentCache()
+			}
+		}
+		if p.isOverlayHost() {
+			crossedOverlay = true
+			if ov := p.overlayCold(); ov != nil {
+				ov.ovDirty |= toOverlayDirtyFlags(bubble)
+			}
+			bubble = subDirtyOverlay
+		}
+		missing := bubble &^ p.dirty
+		if missing == 0 {
+			if crossedOverlay {
+				return
+			}
+			continue
+		}
+		p.dirty |= missing
+	}
+}
+
 func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 	if n == nil || flags == 0 || n.flags&flagDead != 0 {
 		return
 	}
 	const logicalDirtyFlags = dirtyReconcile | dirtyLayout | dirtySummary | dirtySemantics
+	const scrollCacheDirtyFlags = dirtyReconcile | subDirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary
 	if flags&logicalDirtyFlags != 0 {
 		t.fullDirtySeq++
 	}
-	if flags&dirtySemantics != 0 {
-		t.ids.dirty = true
+	if flags&dirtyLayout != 0 {
+		if sc := n.scrollCold(); sc != nil {
+			sc.invalidateContentCache()
+		}
 	}
+	invalidatesScrollCache := flags&scrollCacheDirtyFlags != 0
+	crossedOverlay := n.isOverlayHost()
 	var bubble dirtyFlags
 	if n.isOverlayHost() {
 		stylePart := flags & (dirtyStyle | subDirtyStyle)
@@ -738,13 +1001,9 @@ func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 			n.dirty |= stylePart
 			bubble |= subDirtyStyle
 		}
-		if ovFlags := toOverlayNonStyleDirtyFlags(flags); ovFlags != 0 {
-			if ov := n.overlayCold(); ov != nil {
-				ov.ovDirty |= ovFlags
-			}
-			n.dirty |= subDirtyOverlay
-			bubble |= subDirtyOverlay
-		} else if flags&subDirtyOverlay != 0 {
+		ovFlags := toOverlayNonStyleDirtyFlags(flags)
+		hasNonSem := applyOverlayDirtyFlags(n, ovFlags)
+		if hasNonSem || flags&subDirtyOverlay != 0 {
 			n.dirty |= subDirtyOverlay
 			bubble |= subDirtyOverlay
 		}
@@ -756,17 +1015,26 @@ func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 		return
 	}
 	for p := n.parentPtr; p != nil; p = p.parentPtr {
+		if !crossedOverlay && invalidatesScrollCache {
+			if sc := p.scrollCold(); sc != nil {
+				sc.invalidateContentCache()
+			}
+		}
 		if p.isOverlayHost() {
-			if ovFlags := toOverlayDirtyFlags(bubble); ovFlags != 0 {
-				if ov := p.overlayCold(); ov != nil {
-					ov.ovDirty |= ovFlags
-				}
+			crossedOverlay = true
+			ovFlags := toOverlayDirtyFlags(bubble)
+			hasNonSem := applyOverlayDirtyFlags(p, ovFlags)
+			if !hasNonSem && bubble&subDirtyOverlay == 0 {
+				return
 			}
 			bubble = subDirtyOverlay
 		}
 		missing := bubble &^ p.dirty
 		if missing == 0 {
-			return
+			if crossedOverlay || !invalidatesScrollCache {
+				return
+			}
+			continue
 		}
 		p.dirty |= missing
 	}
@@ -788,6 +1056,9 @@ func subDirtyBubbleMask(flags dirtyFlags) dirtyFlags {
 	}
 	if flags&(dirtySummary|subDirtySummary) != 0 {
 		bubble |= subDirtySummary
+	}
+	if flags&(dirtySemantics|subDirtySemantics) != 0 {
+		bubble |= subDirtySemantics
 	}
 	if flags&subDirtyOverlay != 0 {
 		bubble |= subDirtyOverlay
@@ -1190,7 +1461,16 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		}
 		c.interact = nil
 		c.roving = nil
+		c.semantics = nil
+		if c.scroll != nil {
+			if c.scroll.contentLayoutID != invalidLayoutID && t.layout != nil {
+				t.layout.Remove(c.scroll.contentLayoutID)
+			}
+			c.scroll.contentLayoutID = invalidLayoutID
+			c.scroll = nil
+		}
 	}
+	delete(t.sem.cache, n.id)
 	n.children = nil
 	t.arena.markDead(n)
 }

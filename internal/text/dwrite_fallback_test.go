@@ -681,8 +681,9 @@ func TestDWFallbackIntegrationDedupCmapColorAndGotextIsolation(t *testing.T) {
 
 		// Lazy ensureDWFallback on a FontSystem without pre-populated dwFallback.
 		fsLazy := newGoFS(t)
+		defer fsLazy.Close()
 		fsLazy.directWrite = true
-		_ = fsLazy.Layout(string(missRune), Style{Size: 16}, LayoutOptions{})
+		_ = fsLazy.Layout("\U0010FFFD", Style{Size: 16}, LayoutOptions{})
 		fsLazy.mu.Lock()
 		lazyInit := fsLazy.dwFallback != nil && fsLazy.dwFallback.cache.misses.len() == 1
 		fsLazy.mu.Unlock()

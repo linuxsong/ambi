@@ -307,24 +307,25 @@ func (r *inputRouter) planOutsideClickDismiss(t *treeStore, ev PointerEvent, cap
 	return plan
 }
 
-func (r *inputRouter) dismissOverlaysOnPointerDown(ev PointerEvent, capTargetID NodeID, epoch uint64) (consumedOutside, suppressTriggerClick bool) {
+func (r *inputRouter) executeOverlayDismissPlan(targets []NodeID, epoch uint64) {
 	t := r.tree()
-	plan := r.planOutsideClickDismiss(t, ev, capTargetID, epoch)
-	if plan.count == 0 {
-		return plan.consumedOutside, plan.suppressTriggerClick
+	if t == nil || len(targets) == 0 {
+		return
 	}
-	for _, ovID := range plan.targets[:plan.count] {
-		t.arena.resolve(ovID).overlayCold().dismissState = overlayDismissReserved
+	for _, ovID := range targets {
+		if ov := t.arena.resolve(ovID).overlayCold(); ov != nil {
+			ov.dismissState = overlayDismissReserved
+		}
 	}
 	nextIdx := 0
 	defer func() {
 		if curTree := r.tree(); curTree != nil {
-			for j := nextIdx; j < plan.count; j++ {
-				releaseReservedOverlay(curTree.arena.resolve(plan.targets[j]))
+			for j := nextIdx; j < len(targets); j++ {
+				releaseReservedOverlay(curTree.arena.resolve(targets[j]))
 			}
 		}
 	}()
-	for i, ovID := range plan.targets[:plan.count] {
+	for i, ovID := range targets {
 		curTree := r.tree()
 		if r.dismissDispatchAborted() || curTree == nil {
 			break
@@ -344,6 +345,15 @@ func (r *inputRouter) dismissOverlaysOnPointerDown(ev PointerEvent, capTargetID 
 		ov.dismissState = overlayDismissIdle
 		r.invokeMarkedOverlayDismiss(curTree, ovNode, epoch)
 	}
+}
+
+func (r *inputRouter) dismissOverlaysOnPointerDown(ev PointerEvent, capTargetID NodeID, epoch uint64) (consumedOutside, suppressTriggerClick bool) {
+	t := r.tree()
+	plan := r.planOutsideClickDismiss(t, ev, capTargetID, epoch)
+	if plan.count == 0 {
+		return plan.consumedOutside, plan.suppressTriggerClick
+	}
+	r.executeOverlayDismissPlan(plan.targets[:plan.count], epoch)
 	return plan.consumedOutside, plan.suppressTriggerClick
 }
 
@@ -377,37 +387,7 @@ func (r *inputRouter) dismissOverlaysForActivation(t *treeStore, target *RenderN
 	if planLen == 0 {
 		return suppress
 	}
-	for _, ovID := range plan[:planLen] {
-		t.arena.resolve(ovID).overlayCold().dismissState = overlayDismissReserved
-	}
-	nextIdx := 0
-	defer func() {
-		if curTree := r.tree(); curTree != nil {
-			for j := nextIdx; j < planLen; j++ {
-				releaseReservedOverlay(curTree.arena.resolve(plan[j]))
-			}
-		}
-	}()
-	for i, ovID := range plan[:planLen] {
-		curTree := r.tree()
-		if r.dismissDispatchAborted() || curTree == nil {
-			break
-		}
-		ovNode := curTree.arena.resolve(ovID)
-		if !overlayEligibleForOutsideDismiss(curTree, ovNode, epoch) {
-			releaseReservedOverlay(ovNode)
-			nextIdx = i + 1
-			continue
-		}
-		ov := ovNode.overlayCold()
-		if ov.dismissState != overlayDismissReserved {
-			nextIdx = i + 1
-			continue
-		}
-		nextIdx = i + 1
-		ov.dismissState = overlayDismissIdle
-		r.invokeMarkedOverlayDismiss(curTree, ovNode, epoch)
-	}
+	r.executeOverlayDismissPlan(plan[:planLen], epoch)
 	return suppress
 }
 

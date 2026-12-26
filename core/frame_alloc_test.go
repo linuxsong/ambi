@@ -272,3 +272,74 @@ func TestPaintBindingsAnimationAdvanceZeroAllocs(t *testing.T) {
 		t.Fatalf("expected Paints to advance during animation: %d -> %d", paintsBefore, pipe.counters.Paints)
 	}
 }
+
+func TestWithSemanticsHoverSwitchZeroAllocs(t *testing.T) {
+	hoverStyle := NewStyle().Width(100).Height(40).Background(RGB(0x202020)).
+		Hover(NewStyle().Background(RGB(0x804020)).Build()).
+		Build()
+	optRef := NewRef()
+	rootEl := Row(
+		WithSemantics(NewSemantics().Role(RoleComboBox).Label("Combo").ActiveDescendant(optRef).Build(),
+			Div().ID("combo").Style(hoverStyle),
+		),
+		WithSemantics(NewSemantics().Role(RoleOption).Label("Opt").Build(),
+			Div().ID("opt").Ref(optRef).Style(hoverStyle),
+		),
+	)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 rootEl,
+		Width:                400,
+		Height:               300,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+	// Enable AX export as well to verify steady paint-only frames skip Phase 4b with 0 allocs.
+	_ = hc.win.pipeline.tree.ensureAXExported()
+
+	pipe := hc.win.pipeline
+	ptA := Point{X: 50, Y: 20}
+	ptB := Point{X: 150, Y: 20}
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: ptA})
+	pipe.runFrame()
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: ptB})
+	pipe.runFrame()
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: ptA})
+	pipe.runFrame()
+
+	rendersBefore := pipe.counters.Renders
+	layoutsBefore := pipe.counters.Layouts
+	paintsBefore := pipe.counters.Paints
+	revBefore := pipe.tree.sem.tree.Rev()
+	toB := false
+	allocs := testing.AllocsPerRun(100, func() {
+		prevPaints := pipe.counters.Paints
+		toB = !toB
+		pt := ptA
+		if toB {
+			pt = ptB
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: pt})
+		pipe.runFrame()
+		if pipe.counters.Paints != prevPaints+1 {
+			t.Fatalf("semantics hover Paints did not advance by 1: %d -> %d", prevPaints, pipe.counters.Paints)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("WithSemantics + ActiveDescendant hover switch allocated %v allocs/op, want 0", allocs)
+	}
+	if pipe.counters.Renders != rendersBefore {
+		t.Fatalf("Renders incremented during semantics hover switch: %d -> %d", rendersBefore, pipe.counters.Renders)
+	}
+	if pipe.counters.Layouts != layoutsBefore {
+		t.Fatalf("Layouts incremented during semantics hover switch: %d -> %d", layoutsBefore, pipe.counters.Layouts)
+	}
+	if pipe.counters.Paints <= paintsBefore {
+		t.Fatalf("expected Paints to advance during semantics hover switch: %d -> %d", paintsBefore, pipe.counters.Paints)
+	}
+	if pipe.tree.sem.tree.Rev() != revBefore {
+		t.Fatalf("hover paint-only switch bumped SemanticTree.Rev: %d -> %d", revBefore, pipe.tree.sem.tree.Rev())
+	}
+}

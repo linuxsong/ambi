@@ -8,12 +8,13 @@ import (
 
 const maxPostCommitEventsPerBatch = 256
 
-// framePhaseDirtyMask excludes dirtySemantics because idIndex staleness is
-// tracked solely by treeStore.ids.dirty.
+// framePhaseDirtyMask tracks all node dirty flags settled by the 4-stage frame
+// pipeline (Phases 1 through 4b).
 const framePhaseDirtyMask = dirtyReconcile | subDirtyReconcile |
 	dirtyStyle | subDirtyStyle |
 	dirtyLayout | subDirtyLayout |
 	dirtyPaint | subDirtyPaint |
+	dirtySemantics | subDirtySemantics |
 	dirtySummary | subDirtySummary |
 	subDirtyOverlay
 
@@ -356,7 +357,12 @@ func (p *framePipeline) hasFrameWork() bool {
 	if p == nil || p.tree == nil {
 		return false
 	}
-	if p.tree.rootSub.needsRun(p.tree.app) || p.tree.ids.dirty || p.render.visualStale || p.viewportChanged() ||
+	if p.tree.rootSub.needsRun(p.tree.app) ||
+		p.tree.ids.dirty ||
+		p.tree.sem.dirty ||
+		p.tree.hasDirtyOverlaySemantics() ||
+		p.render.visualStale ||
+		p.viewportChanged() ||
 		(p.win != nil && (p.win.hasPendingFocusSettlement() || p.win.hasPendingScrollWork())) {
 		return true
 	}
@@ -370,7 +376,13 @@ func (p *framePipeline) hasUnsettledFrameWork() bool {
 	if p == nil || p.tree == nil {
 		return false
 	}
-	if p.tree.rootSub == nil || p.tree.rootSub.state != computedClean || p.tree.ids.dirty || p.render.visualStale || p.viewportChanged() ||
+	if p.tree.rootSub == nil ||
+		p.tree.rootSub.state != computedClean ||
+		p.tree.ids.dirty ||
+		p.tree.sem.dirty ||
+		p.tree.hasDirtyOverlaySemantics() ||
+		p.render.visualStale ||
+		p.viewportChanged() ||
 		(p.win != nil && (p.win.hasPendingFocusSettlement() || p.win.hasPendingScrollWork())) {
 		return true
 	}
@@ -533,7 +545,10 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	root = p.runPresentStagesWithRestart(&presentSt)
 	normalReturn = true
 	if p.tree.ids.dirty {
-		p.tree.ids.rebuild(root, p.tree.allowDuplicateIDs)
+		p.tree.rebuildIDIndex()
+	}
+	if !skipPaint {
+		p.runSemanticsExportPhase(root, p.viewWidth, p.viewHeight, false)
 	}
 	if verify {
 		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch)

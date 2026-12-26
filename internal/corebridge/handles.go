@@ -54,6 +54,10 @@ type HeadlessHandle interface {
 	Animating() bool
 	Counters() FrameCounters
 	VerifyIncremental() error
+	SemanticTree() any
+	AccessibilityTree() *AccessibilityNode
+	Announcements() []Announcement
+	ClearAnnouncements()
 }
 
 // AppHandle exposes narrow instance-scoped runtime operations for

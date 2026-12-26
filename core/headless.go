@@ -42,6 +42,7 @@ type Window struct {
 	timers             timerQueue
 	errLedger          errorLedger
 	mountedActions     map[string]windowAction
+	announcements      []Announcement
 	scroll             scrollWindowState
 }
 
@@ -196,7 +197,7 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 		ExplicitID:  tree.explicitDisplayID(n),
 		Key:         key,
 		Path:        tree.ids.pathOf(n.id),
-		Role:        string(defaultSemanticRole(geomNode.kind)),
+		Role:        string(inspectSemanticRole(n, geomNode)),
 		Hidden:      n.flags&flagHidden != 0,
 		Disabled:    n.flags&flagDisabled != 0,
 		Private:     n.flags&flagPrivate != 0,
@@ -634,7 +635,7 @@ func (hc *headlessCore) Close() {
 	}
 	tree := pipe.tree
 	if tree.ids.dirty && tree.rootNode() != nil {
-		tree.ids.rebuild(tree.rootNode(), tree.allowDuplicateIDs)
+		tree.rebuildIDIndex()
 	}
 	hc.closingDupErrors = slices.Clone(tree.ids.duplicateErrors)
 	hc.closingOverlayErrors = collectOverlayLayoutErrors(tree)
@@ -669,6 +670,9 @@ func (hc *headlessCore) Close() {
 	tree.root = 0
 	tree.presentedScale = 0
 	tree.ids.reset()
+	tree.sem.reset()
+	clear(win.announcements)
+	win.announcements = nil
 	pipe.dirtyScrollPrev = nil
 	pipe.lifecycle = lifecycleHub{
 		drainingUnmounts:   pipe.lifecycle.drainingUnmounts,
@@ -735,6 +739,7 @@ func (hc *headlessCore) Resize(width, height, scale float32) {
 	if root := p.tree.rootNode(); root != nil {
 		p.tree.markDirty(root, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
+	p.tree.sem.dirty = true
 	p.render.visualStale = true
 	hc.Frame()
 }
@@ -818,7 +823,7 @@ func (hc *headlessCore) Errors() []error {
 	}
 	tree := pipe.tree
 	if tree.ids.dirty {
-		tree.ids.rebuild(tree.rootNode(), tree.allowDuplicateIDs)
+		tree.rebuildIDIndex()
 	}
 	return hc.collectLiveErrors(tree.ids.duplicateErrors)
 }
@@ -1004,11 +1009,18 @@ func (hc *headlessCore) SendWheel(ev corebridge.WheelInput) {
 	})
 }
 
-func (hc *headlessCore) FocusOrder() []uint64 {
-	if hc.isClosed() || hc.win.pipeline == nil || hc.win.pipeline.tree == nil {
+func (hc *headlessCore) liveTree() *treeStore {
+	if hc.isClosed() || hc.win.pipeline == nil {
 		return nil
 	}
-	t := hc.win.pipeline.tree
+	return hc.win.pipeline.tree
+}
+
+func (hc *headlessCore) FocusOrder() []uint64 {
+	t := hc.liveTree()
+	if t == nil {
+		return nil
+	}
 	var buf [32]NodeID
 	stops := collectAllTabStops(t, t.rootNode(), buf[:0])
 	if len(stops) == 0 {
@@ -1264,6 +1276,43 @@ func (hc *headlessCore) VerifyIncremental() error {
 	}
 	preTree := clonePreFrameTree(p.tree)
 	return p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), p.oracleNow(), preTree, nil, false)
+}
+
+func (hc *headlessCore) SemanticTree() any {
+	t := hc.liveTree()
+	if t == nil {
+		return nil
+	}
+	return t.sem.tree
+}
+
+func (hc *headlessCore) AccessibilityTree() *corebridge.AccessibilityNode {
+	t := hc.liveTree()
+	if t == nil {
+		return nil
+	}
+	return projectAXToBridge(t.ensureAXExported())
+}
+
+func (hc *headlessCore) Announcements() []corebridge.Announcement {
+	if hc.isClosed() || len(hc.win.announcements) == 0 {
+		return nil
+	}
+	out := make([]corebridge.Announcement, len(hc.win.announcements))
+	for i, a := range hc.win.announcements {
+		out[i] = corebridge.Announcement{
+			Text:       a.Text,
+			Politeness: mapLivePolitenessToBridge(a.Politeness),
+		}
+	}
+	return out
+}
+
+func (hc *headlessCore) ClearAnnouncements() {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.clearAnnouncements()
 }
 
 var _ corebridge.HeadlessHandle = (*headlessCore)(nil)

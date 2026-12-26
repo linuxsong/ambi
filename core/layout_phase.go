@@ -392,13 +392,16 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 			n.bounds = Rect{}
 		}
 		if n.bounds != prevBounds {
-			p.tree.markDirty(n, dirtySummary)
+			p.tree.markDirty(n, dirtySummary|dirtySemantics)
 		}
 		return
 	}
 	if n.layoutID == invalidLayoutID {
 		n.bounds = Rect{}
 		n.contentSize = Size{}
+		if prevBounds != (Rect{}) {
+			p.tree.markDirty(n, dirtySummary|dirtySemantics)
+		}
 		return
 	}
 	l := p.tree.layout.Layout(n.layoutID)
@@ -413,7 +416,11 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 		Height: l.ContentSize.Height,
 	}
 	if n.bounds != prevBounds || n.contentSize != prevContent {
-		p.tree.markDirty(n, dirtySummary)
+		dirty := dirtySummary
+		if n.bounds != prevBounds {
+			dirty |= dirtySemantics
+		}
+		p.tree.markDirty(n, dirty)
 		if sc := n.scrollCold(); sc != nil {
 			sc.invalidateContentCache()
 		}

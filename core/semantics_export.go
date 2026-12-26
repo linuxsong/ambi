@@ -1,0 +1,2002 @@
+package core
+
+import (
+	"encoding/binary"
+	"hash/maphash"
+	"iter"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+// semHashSeed is shared across all semantic and accessibility Merkle hashes in
+// this process so incremental and full-rebuild oracle trees produce identical
+// hashes for identical semantic snapshots.
+var semHashSeed = maphash.MakeSeed()
+
+var (
+	semBoolFalse = false
+	semBoolTrue  = true
+)
+
+type semFieldPresence uint16
+
+const (
+	semHasRange semFieldPresence = 1 << iota
+	semHasExpanded
+	semHasIndex
+	semHasCount
+	semHasRowIndex
+	semHasColumnIndex
+	semHasRowCount
+	semHasColumnCount
+)
+
+type semNodeFlags uint16
+
+const (
+	semFlagDisabled semNodeFlags = 1 << iota
+	semFlagReadOnly
+	semFlagRequired
+	semFlagInvalid
+	semFlagFocused
+	semFlagSelected
+	semFlagSecure
+	semFlagModal
+	semFlagBusy
+	semFlagPrivate
+	semFlagMultiselectable
+	semFlagLiveAtomic
+	semFlagExpandedVal
+)
+
+type semActionMask uint16
+
+const (
+	semActActivate semActionMask = 1 << iota
+	semActToggle
+	semActFocus
+	semActSetValue
+	semActIncrement
+	semActDecrement
+	semActExpand
+	semActCollapse
+	semActContextMenu
+)
+
+var semActionNames = [...]string{
+	"activate",
+	"toggle",
+	"focus",
+	"set_value",
+	"increment",
+	"decrement",
+	"expand",
+	"collapse",
+	"context_menu",
+}
+
+// axActionNames defines the 8-bit AX action wire order.
+// Context menu is intentionally omitted at the AX layer (downgraded in
+// semMaskToAXMask) because platform AX layers have no context_menu primitive,
+// and activate maps to wire name "press".
+var axActionNames = [...]string{
+	"press",
+	"toggle",
+	"focus",
+	"set_value",
+	"increment",
+	"decrement",
+	"expand",
+	"collapse",
+}
+
+// axActionSets holds the 256 prebuilt read-only AX action slices shared across
+// exported *platform.AXNode instances.
+var axActionSets [1 << len(axActionNames)][]string
+
+func init() {
+	for m := range axActionSets {
+		if m == 0 {
+			continue
+		}
+		acts := make([]string, 0, len(axActionNames))
+		for i, name := range axActionNames {
+			if m&(1<<i) != 0 {
+				acts = append(acts, name)
+			}
+		}
+		axActionSets[m] = acts
+	}
+}
+
+func semMaskToAXMask(m semActionMask) uint8 {
+	// Bits 0..7 align 1:1 with axActionNames (activate->press, toggle, focus,
+	// set_value, increment, decrement, expand, collapse). Bit 8 (context_menu)
+	// is explicitly downgraded/omitted.
+	return uint8(m &^ semActContextMenu)
+}
+
+func parseSemanticActionOp(op string) (semActionMask, bool) {
+	switch op {
+	case "activate", "press":
+		return semActActivate, true
+	case "toggle":
+		return semActToggle, true
+	case "focus":
+		return semActFocus, true
+	case "set_value":
+		return semActSetValue, true
+	case "increment":
+		return semActIncrement, true
+	case "decrement":
+		return semActDecrement, true
+	case "expand":
+		return semActExpand, true
+	case "collapse":
+		return semActCollapse, true
+	case "context_menu":
+		return semActContextMenu, true
+	default:
+		return 0, false
+	}
+}
+
+// semanticActionAllowed is the sole action-level eligibility source of truth
+// shared by computeNodeSemanticActions, SemNode.Actions, AXNode.Actions, and
+// performSemanticAction/dispatchSemanticAction (D4469, ADR-004:47,54).
+func semanticActionAllowed(n *RenderNode, op semActionMask) bool {
+	if n == nil || op == 0 || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(n) {
+		return false
+	}
+	var readOnly, busy bool
+	if n.cold != nil && n.cold.semantics != nil {
+		readOnly = n.cold.semantics.spec.readOnly
+		busy = n.cold.semantics.spec.busy
+	}
+	if readOnly && op&(semActSetValue|semActIncrement|semActDecrement|semActToggle) != 0 {
+		return false
+	}
+	if busy && op&(semActActivate|semActToggle|semActSetValue|semActIncrement|semActDecrement|semActExpand|semActCollapse) != 0 {
+		return false
+	}
+	return true
+}
+
+func hasActivateHandler(n *RenderNode) bool {
+	if n == nil || n.cold == nil {
+		return false
+	}
+	if n.cold.semantics != nil && n.cold.semantics.spec.onActivate != nil {
+		return true
+	}
+	if ic := n.cold.interact; ic != nil {
+		return ic.onClick != nil || !isEmptyActionCall(ic.actionCall)
+	}
+	return false
+}
+
+func computeNodeSemanticActions(n *RenderNode, role SemanticRole) semActionMask {
+	if n == nil {
+		return 0
+	}
+	var spec *semanticsSpec
+	if n.cold != nil && n.cold.semantics != nil {
+		spec = &n.cold.semantics.spec
+	}
+	var raw semActionMask
+	hasAct := hasActivateHandler(n)
+	if hasAct {
+		if isToggleSemanticRole(role) {
+			raw |= semActToggle
+		} else {
+			raw |= semActActivate
+		}
+	}
+	if n.flags&flagFocusable != 0 {
+		raw |= semActFocus
+	}
+	if spec != nil {
+		if spec.onSetValue != nil {
+			raw |= semActSetValue
+		}
+		if spec.onIncrement != nil {
+			raw |= semActIncrement
+		}
+		if spec.onDecrement != nil {
+			raw |= semActDecrement
+		}
+		expandedCapable := spec.hasExpanded && (spec.onExpand != nil || (!isToggleSemanticRole(role) && hasAct))
+		if expandedCapable {
+			raw |= semActExpand | semActCollapse
+		}
+	}
+	if nodeHasContextMenuHandler(n) {
+		raw |= semActContextMenu
+	}
+	if raw == 0 {
+		return 0
+	}
+	var out semActionMask
+	for bit := semActionMask(1); bit <= semActContextMenu; bit <<= 1 {
+		if raw&bit != 0 && semanticActionAllowed(n, bit) {
+			out |= bit
+		}
+	}
+	return out
+}
+
+type semNode struct {
+	nodeID             NodeID
+	id                 string
+	role               SemanticRole
+	label              string
+	value              string
+	valueText          string
+	description        string
+	placeholder        string
+	activeDescendantID string
+
+	bounds Rect
+	minVal float64
+	maxVal float64
+
+	level       int
+	index       int
+	count       int
+	rowIndex    int
+	columnIndex int
+	rowCount    int
+	columnCount int
+
+	present    semFieldPresence
+	flags      semNodeFlags
+	actionMask semActionMask
+
+	checked       TriState
+	hasPopup      PopupKind
+	orientation   SemanticOrientation
+	sortDirection SortDirection
+	live          LivePoliteness
+
+	children []*semNode
+}
+
+func (n *semNode) isPrivate() bool {
+	return n != nil && n.flags&semFlagPrivate != 0
+}
+
+func semNodeNeedsRedaction(n *semNode) bool {
+	return n != nil && (n.isPrivate() || n.role == RoleWebView)
+}
+
+// SemNode is an immutable, 8-byte comparable read-only handle to a node in an
+// exported SemanticTree. Zero values are safe to query and never panic.
+// Value equality (a == b) tests pointer identity across unchanged subtrees.
+type SemNode struct {
+	n *semNode
+}
+
+// Valid reports whether s refers to a live exported semantic node.
+func (s SemNode) Valid() bool { return s.n != nil }
+
+// NodeID returns the backing RenderNode handle (0 for the synthetic RoleWindow root).
+func (s SemNode) NodeID() NodeID {
+	if s.n == nil {
+		return 0
+	}
+	return s.n.nodeID
+}
+
+// ID returns the disambiguated semantic ID of s, or "" if anonymous.
+func (s SemNode) ID() string {
+	if s.n == nil {
+		return ""
+	}
+	return s.n.id
+}
+
+// Role returns the semantic role of s.
+func (s SemNode) Role() SemanticRole {
+	if s.n == nil {
+		return RoleNone
+	}
+	return s.n.role
+}
+
+// Label returns the accessible label of s.
+func (s SemNode) Label() string {
+	if s.n == nil {
+		return ""
+	}
+	return s.n.label
+}
+
+// Value returns the accessible value of s.
+func (s SemNode) Value() string {
+	if s.n == nil {
+		return ""
+	}
+	return s.n.value
+}
+
+// ValueText returns the localized value text of s.
+func (s SemNode) ValueText() string {
+	if s.n == nil {
+		return ""
+	}
+	return s.n.valueText
+}
+
+// Description returns the accessible description of s.
+func (s SemNode) Description() string {
+	if s.n == nil {
+		return ""
+	}
+	return s.n.description
+}
+
+// Placeholder returns the accessible placeholder text of s.
+func (s SemNode) Placeholder() string {
+	if s.n == nil {
+		return ""
+	}
+	return s.n.placeholder
+}
+
+// Range returns the numeric [min, max] range bounds and whether a range is set.
+func (s SemNode) Range() (minVal, maxVal float64, ok bool) {
+	if s.n == nil || s.n.present&semHasRange == 0 {
+		return 0, 0, false
+	}
+	return s.n.minVal, s.n.maxVal, true
+}
+
+// Bounds returns the logical window-space bounds of s.
+func (s SemNode) Bounds() Rect {
+	if s.n == nil {
+		return Rect{}
+	}
+	return s.n.bounds
+}
+
+// Checked returns the checkable TriState of s.
+func (s SemNode) Checked() TriState {
+	if s.n == nil {
+		return TriStateUnset
+	}
+	return s.n.checked
+}
+
+// Expanded returns the expanded state and whether the node is expandable.
+func (s SemNode) Expanded() (bool, bool) {
+	if s.n == nil || s.n.present&semHasExpanded == 0 {
+		return false, false
+	}
+	return s.n.flags&semFlagExpandedVal != 0, true
+}
+
+// HasPopup returns the associated popup kind of s.
+func (s SemNode) HasPopup() PopupKind {
+	if s.n == nil {
+		return PopupNone
+	}
+	return s.n.hasPopup
+}
+
+// ActiveDescendantID returns the exported semantic ID of the active descendant,
+// or "" when unset or unexported.
+func (s SemNode) ActiveDescendantID() string {
+	if s.n == nil {
+		return ""
+	}
+	return s.n.activeDescendantID
+}
+
+// Orientation returns the widget orientation of s.
+func (s SemNode) Orientation() SemanticOrientation {
+	if s.n == nil {
+		return OrientationUnset
+	}
+	return s.n.orientation
+}
+
+// SortDirection returns the sort direction of s.
+func (s SemNode) SortDirection() SortDirection {
+	if s.n == nil {
+		return SortNone
+	}
+	return s.n.sortDirection
+}
+
+// Live returns the effective live region politeness of s.
+func (s SemNode) Live() LivePoliteness {
+	if s.n == nil {
+		return LiveUnset
+	}
+	return s.n.live
+}
+
+// LiveAtomic reports whether updates announce the entire live region.
+func (s SemNode) LiveAtomic() bool {
+	return s.n != nil && s.n.flags&semFlagLiveAtomic != 0
+}
+
+// Level returns the 1-based heading or hierarchy depth (0 when unset).
+func (s SemNode) Level() int {
+	if s.n == nil {
+		return 0
+	}
+	return s.n.level
+}
+
+// Disabled reports whether s is disabled.
+func (s SemNode) Disabled() bool { return s.n != nil && s.n.flags&semFlagDisabled != 0 }
+
+// ReadOnly reports whether s is read-only.
+func (s SemNode) ReadOnly() bool { return s.n != nil && s.n.flags&semFlagReadOnly != 0 }
+
+// Required reports whether s is required.
+func (s SemNode) Required() bool { return s.n != nil && s.n.flags&semFlagRequired != 0 }
+
+// Invalid reports whether s is invalid.
+func (s SemNode) Invalid() bool { return s.n != nil && s.n.flags&semFlagInvalid != 0 }
+
+// Focused reports whether s holds keyboard focus.
+func (s SemNode) Focused() bool { return s.n != nil && s.n.flags&semFlagFocused != 0 }
+
+// Selected reports whether s is selected.
+func (s SemNode) Selected() bool { return s.n != nil && s.n.flags&semFlagSelected != 0 }
+
+// Secure reports whether s is a password/secret control.
+func (s SemNode) Secure() bool { return s.n != nil && s.n.flags&semFlagSecure != 0 }
+
+// Modal reports whether s defines a modal scope.
+func (s SemNode) Modal() bool { return s.n != nil && s.n.flags&semFlagModal != 0 }
+
+// Busy reports whether s is currently busy.
+func (s SemNode) Busy() bool { return s.n != nil && s.n.flags&semFlagBusy != 0 }
+
+// Private reports whether s carries privacy-sensitive content.
+func (s SemNode) Private() bool { return s.n != nil && s.n.flags&semFlagPrivate != 0 }
+
+// Multiselectable reports whether s supports selecting multiple items.
+func (s SemNode) Multiselectable() bool {
+	return s.n != nil && s.n.flags&semFlagMultiselectable != 0
+}
+
+// Index returns the 0-based position in set and whether it is present.
+func (s SemNode) Index() (int, bool) {
+	if s.n == nil || s.n.present&semHasIndex == 0 {
+		return 0, false
+	}
+	return s.n.index, true
+}
+
+// Count returns the collection size and whether it is present.
+func (s SemNode) Count() (int, bool) {
+	if s.n == nil || s.n.present&semHasCount == 0 {
+		return 0, false
+	}
+	return s.n.count, true
+}
+
+// RowIndex returns the 0-based row index and whether it is present.
+func (s SemNode) RowIndex() (int, bool) {
+	if s.n == nil || s.n.present&semHasRowIndex == 0 {
+		return 0, false
+	}
+	return s.n.rowIndex, true
+}
+
+// ColumnIndex returns the 0-based column index and whether it is present.
+func (s SemNode) ColumnIndex() (int, bool) {
+	if s.n == nil || s.n.present&semHasColumnIndex == 0 {
+		return 0, false
+	}
+	return s.n.columnIndex, true
+}
+
+// RowCount returns the row count and whether it is present.
+func (s SemNode) RowCount() (int, bool) {
+	if s.n == nil || s.n.present&semHasRowCount == 0 {
+		return 0, false
+	}
+	return s.n.rowCount, true
+}
+
+// ColumnCount returns the column count and whether it is present.
+func (s SemNode) ColumnCount() (int, bool) {
+	if s.n == nil || s.n.present&semHasColumnCount == 0 {
+		return 0, false
+	}
+	return s.n.columnCount, true
+}
+
+// ActionCount returns the number of enabled semantic actions on s.
+func (s SemNode) ActionCount() int {
+	if s.n == nil || s.n.actionMask == 0 {
+		return 0
+	}
+	count := 0
+	for i := range semActionNames {
+		if s.n.actionMask&(1<<i) != 0 {
+			count++
+		}
+	}
+	return count
+}
+
+// Action returns the i-th enabled semantic action name in canonical order, or
+// "" if i is out of range.
+func (s SemNode) Action(i int) string {
+	if s.n == nil || i < 0 || s.n.actionMask == 0 {
+		return ""
+	}
+	idx := 0
+	for bit, name := range semActionNames {
+		if s.n.actionMask&(1<<bit) == 0 {
+			continue
+		}
+		if idx == i {
+			return name
+		}
+		idx++
+	}
+	return ""
+}
+
+// HasAction reports whether action is enabled on s.
+func (s SemNode) HasAction(action string) bool {
+	if s.n == nil || s.n.actionMask == 0 {
+		return false
+	}
+	for bit, name := range semActionNames {
+		if name == action {
+			return s.n.actionMask&(1<<bit) != 0
+		}
+	}
+	return false
+}
+
+// Actions returns an iterator over the enabled semantic action names on s.
+func (s SemNode) Actions() iter.Seq[string] {
+	return func(yield func(string) bool) {
+		if s.n == nil || s.n.actionMask == 0 {
+			return
+		}
+		for bit, name := range semActionNames {
+			if s.n.actionMask&(1<<bit) != 0 {
+				if !yield(name) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// ChildCount returns the number of direct semantic children of s.
+func (s SemNode) ChildCount() int {
+	if s.n == nil {
+		return 0
+	}
+	return len(s.n.children)
+}
+
+// Child returns the i-th semantic child of s, or the zero SemNode if i is out
+// of range.
+func (s SemNode) Child(i int) SemNode {
+	if s.n == nil || i < 0 || i >= len(s.n.children) {
+		return SemNode{}
+	}
+	return SemNode{n: s.n.children[i]}
+}
+
+// Children returns an iterator over the direct semantic children of s.
+func (s SemNode) Children() iter.Seq[SemNode] {
+	return func(yield func(SemNode) bool) {
+		if s.n == nil {
+			return
+		}
+		for _, ch := range s.n.children {
+			if !yield(SemNode{n: ch}) {
+				return
+			}
+		}
+	}
+}
+
+// Descendants returns a preorder DFS iterator over all strict descendants of s.
+func (s SemNode) Descendants() iter.Seq[SemNode] {
+	return func(yield func(SemNode) bool) {
+		if s.n == nil {
+			return
+		}
+		var walk func(*semNode) bool
+		walk = func(cur *semNode) bool {
+			for _, ch := range cur.children {
+				if !yield(SemNode{n: ch}) {
+					return false
+				}
+				if !walk(ch) {
+					return false
+				}
+			}
+			return true
+		}
+		walk(s.n)
+	}
+}
+
+// Find searches s and its descendants in preorder DFS for the node with id.
+// An empty id always returns (SemNode{}, false).
+func (s SemNode) Find(id string) (SemNode, bool) {
+	if s.n == nil || id == "" {
+		return SemNode{}, false
+	}
+	if s.n.id == id {
+		return s, true
+	}
+	for d := range s.Descendants() {
+		if d.n.id == id {
+			return d, true
+		}
+	}
+	return SemNode{}, false
+}
+
+// String formats s and its subtree as a human-readable indented summary.
+func (s SemNode) String() string {
+	if s.n == nil {
+		return ""
+	}
+	var sb strings.Builder
+	writeSemNodeString(&sb, s.n, 0)
+	return sb.String()
+}
+
+func writeSemNodeString(sb *strings.Builder, n *semNode, depth int) {
+	for range depth {
+		sb.WriteString("  ")
+	}
+	sb.WriteString(string(n.role))
+	if n.id != "" {
+		sb.WriteByte('#')
+		sb.WriteString(n.id)
+	}
+	if n.label != "" {
+		sb.WriteByte(' ')
+		sb.WriteString(strconv.Quote(n.label))
+	}
+	if n.value != "" {
+		sb.WriteString(" value=")
+		sb.WriteString(strconv.Quote(n.value))
+	}
+	if n.flags&semFlagDisabled != 0 {
+		sb.WriteString(" disabled")
+	}
+	if n.flags&semFlagFocused != 0 {
+		sb.WriteString(" focused")
+	}
+	if n.flags&semFlagPrivate != 0 {
+		sb.WriteString(" private")
+	}
+	for _, ch := range n.children {
+		sb.WriteByte('\n')
+		writeSemNodeString(sb, ch, depth+1)
+	}
+}
+
+// SemanticTree is an immutable, pointer-shared exported semantic snapshot.
+// All methods are nil-receiver safe.
+type SemanticTree struct {
+	root           *semNode
+	rev            uint64
+	byID           map[string]*semNode
+	needsRedaction bool
+	redactedOnce   sync.Once
+	redacted       *SemanticTree
+}
+
+// Root returns the root SemNode of t, or the zero SemNode when t is nil.
+func (t *SemanticTree) Root() SemNode {
+	if t == nil {
+		return SemNode{}
+	}
+	return SemNode{n: t.root}
+}
+
+// Rev returns the monotonic semantic revision number of t (0 when t is nil).
+func (t *SemanticTree) Rev() uint64 {
+	if t == nil {
+		return 0
+	}
+	return t.rev
+}
+
+// Find returns the SemNode with the given exported ID, or (SemNode{}, false)
+// when t is nil, id is empty, or no node matches.
+func (t *SemanticTree) Find(id string) (SemNode, bool) {
+	if t == nil || id == "" || len(t.byID) == 0 {
+		return SemNode{}, false
+	}
+	if n := t.byID[id]; n != nil {
+		return SemNode{n: n}, true
+	}
+	return SemNode{}, false
+}
+
+// Redacted returns an immutable redacted projection of t where Private nodes
+// have protected text/value/range fields cleared and RoleWebView nodes have
+// Value cleared, backed by an independent redacted ID index while sharing
+// unchanged non-private, non-webview sibling subtrees by pointer.
+func (t *SemanticTree) Redacted() *SemanticTree {
+	if t == nil || !t.needsRedaction {
+		return t
+	}
+	t.redactedOnce.Do(func() {
+		redRoot := redactSemNode(t.root)
+		var redByID map[string]*semNode
+		if len(t.byID) > 0 {
+			redByID = make(map[string]*semNode, len(t.byID))
+			indexSemTreeByID(redRoot, redByID)
+		}
+		t.redacted = &SemanticTree{
+			root:           redRoot,
+			rev:            t.rev,
+			byID:           redByID,
+			needsRedaction: false,
+		}
+	})
+	return t.redacted
+}
+
+// String formats t's root subtree as a human-readable indented summary.
+func (t *SemanticTree) String() string {
+	if t == nil || t.root == nil {
+		return ""
+	}
+	return SemNode{n: t.root}.String()
+}
+
+func redactSemNode(n *semNode) *semNode {
+	if n == nil {
+		return nil
+	}
+	var kids []*semNode
+	for i, ch := range n.children {
+		rc := redactSemNode(ch)
+		if rc != ch && kids == nil {
+			kids = make([]*semNode, len(n.children))
+			copy(kids, n.children[:i])
+		}
+		if kids != nil {
+			kids[i] = rc
+		}
+	}
+	needsSelf := semNodeNeedsRedaction(n)
+	if !needsSelf && kids == nil {
+		return n
+	}
+	cp := *n
+	if kids != nil {
+		cp.children = kids
+	}
+	if cp.isPrivate() {
+		cp.label = ""
+		cp.value = ""
+		cp.valueText = ""
+		cp.description = ""
+		cp.placeholder = ""
+		cp.minVal = 0
+		cp.maxVal = 0
+		cp.present &^= semHasRange
+	} else if cp.role == RoleWebView {
+		cp.value = ""
+	}
+	return &cp
+}
+
+func indexSemTreeByID(n *semNode, dst map[string]*semNode) {
+	if n == nil {
+		return
+	}
+	if n.id != "" {
+		dst[n.id] = n
+	}
+	for _, ch := range n.children {
+		indexSemTreeByID(ch, dst)
+	}
+}
+
+type semAncCtx struct {
+	opacityZero      bool
+	semHidden        bool
+	excludeDesc      bool
+	inLabelScope     bool
+	blockedByOverlay bool
+}
+
+type semEntry struct {
+	sem     *semNode
+	ax      *platform.AXNode
+	semHash uint64
+	axHash  uint64
+}
+
+type semOut struct {
+	anc           semAncCtx
+	items         []semEntry
+	one           [1]semEntry
+	hasAX         bool
+	hasActiveDesc bool
+	spliced       bool
+}
+
+type semExportState struct {
+	dirty     bool
+	axEnabled bool
+	cache     map[NodeID]*semOut
+	tree      *SemanticTree
+	axRoot    *platform.AXNode
+	semHash   uint64
+	axHash    uint64
+	rev       uint64
+	lastViewW float32
+	lastViewH float32
+}
+
+func (s *semExportState) reset() {
+	if s == nil {
+		return
+	}
+	s.dirty = false
+	s.axEnabled = false
+	clear(s.cache)
+	s.cache = nil
+	s.tree = nil
+	s.axRoot = nil
+	s.semHash = 0
+	s.axHash = 0
+	s.rev = 0
+	s.lastViewW = 0
+	s.lastViewH = 0
+}
+
+type semPruneReason uint8
+
+const (
+	semPruneLocal semPruneReason = iota
+	semPruneHidden
+)
+
+// advanceOpacityZero computes effective opacity-zero visibility across the three
+// node classes: overlay hosts start a fresh layer (false), transparent hosts
+// preserve their parent's opacity state (Phase 2 does not write n.opacity), and
+// visual nodes combine parent state with n.opacity <= 0.
+func advanceOpacityZero(n *RenderNode, parentOpacityZero bool) bool {
+	if n == nil || n.isOverlayHost() {
+		return false
+	}
+	if n.isTransparentHost() {
+		return parentOpacityZero
+	}
+	return parentOpacityZero || n.opacity <= 0
+}
+
+func nodeSemHidden(n *RenderNode) bool {
+	return n != nil && n.cold != nil && n.cold.semantics != nil && n.cold.semantics.spec.hidden
+}
+
+func nodeSemExcludeDescendants(n *RenderNode) bool {
+	return n != nil && n.cold != nil && n.cold.semantics != nil && n.cold.semantics.spec.excludeDescendants
+}
+
+func clearPrunedSemanticsDirty(t *treeStore, n *RenderNode, reason semPruneReason) {
+	if t == nil || n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	if n.isOverlayHost() {
+		if reason == semPruneLocal {
+			return
+		}
+		ov := n.overlayCold()
+		if ov != nil && ov.state == overlayActive && n.flags&flagHidden == 0 {
+			return
+		}
+		if ov != nil {
+			ov.ovDirty &^= ovDirtySemantics
+		}
+		n.dirty &^= dirtySemantics | subDirtySemantics
+		delete(t.sem.cache, n.id)
+		for _, ch := range n.children {
+			clearPrunedSemanticsDirty(t, ch, reason)
+		}
+		return
+	}
+	if n.dirty&(dirtySemantics|subDirtySemantics) == 0 && t.sem.cache[n.id] == nil && (reason != semPruneHidden || t.overlayHostCount == 0) {
+		return
+	}
+	n.dirty &^= dirtySemantics | subDirtySemantics
+	delete(t.sem.cache, n.id)
+	for _, ch := range n.children {
+		clearPrunedSemanticsDirty(t, ch, reason)
+	}
+}
+
+// resolveActiveDescendantID resolves ref against the single source of truth:
+// treeStore.refs + liveness + Track B treeStore.ids.semIDByNode (requires
+// !t.ids.dirty).
+func resolveActiveDescendantID(t *treeStore, ref *Ref) string {
+	if t == nil || ref == nil || len(t.refs) == 0 {
+		return ""
+	}
+	targetID := t.refs[ref]
+	if !targetID.Valid() {
+		return ""
+	}
+	target := t.arena.resolve(targetID)
+	if target == nil || target.flags&flagDead != 0 {
+		return ""
+	}
+	return t.ids.semIDByNode[target.id]
+}
+
+func overlaySemAncCtx(ovNode *RenderNode) semAncCtx {
+	return semAncCtx{
+		blockedByOverlay: nodeBlockedByOverlay(ovNode),
+	}
+}
+
+func semanticLabelBoundary(n *RenderNode) bool {
+	role := exportSemanticRole(n)
+	switch role {
+	case RoleDocument, RoleArticle, RoleParagraph, RoleBlockquote, RoleListItem, RoleCode, RoleStatus, RoleAlert, RoleList:
+		return true
+	default:
+	}
+	if n.cold == nil || n.cold.semantics == nil {
+		return false
+	}
+	sp := &n.cold.semantics.spec
+	return sp.live != LiveUnset
+}
+
+func nodeShouldSkipCollectText(c, root *RenderNode) bool {
+	if c == nil || c.flags&flagDead != 0 || c.isOverlayHost() {
+		return true
+	}
+	if c == root {
+		return false
+	}
+	if c.flags&(flagHidden|flagRedacted) != 0 || nodeSemHidden(c) {
+		return true
+	}
+	if !c.isTransparentHost() && c.opacity <= 0 {
+		return true
+	}
+	if c.kind == kindText && c.cold != nil && c.cold.text != nil && c.cold.text.redacted {
+		return true
+	}
+	return semanticLabelBoundary(c)
+}
+
+func textNodeSemanticText(c *RenderNode) (text string, hasExplicit bool, isRedacted bool) {
+	if c.flags&flagRedacted != 0 {
+		return "", false, true
+	}
+	if c.cold != nil && c.cold.text != nil && c.cold.text.redacted {
+		return "", false, true
+	}
+	if c.cold != nil && c.cold.semantics != nil && c.cold.semantics.spec.setMask&semSetLabel != 0 {
+		return c.cold.semantics.spec.label, true, false
+	}
+	if c.cold != nil && c.cold.text != nil {
+		return c.cold.text.content, false, false
+	}
+	return "", false, false
+}
+
+// collectText joins visible descendant text for label-bearing control roles,
+// skipping overlay hosts, hidden/zero-opacity/semHidden/redacted subtrees,
+// independent document/live boundaries, and children of excludeDescendants.
+func collectText(root *RenderNode) (label string, private bool) {
+	var first string
+	var parts []string
+	var walk func(c *RenderNode)
+	walk = func(c *RenderNode) {
+		if nodeShouldSkipCollectText(c, root) {
+			return
+		}
+		if c.kind == kindText {
+			txt, hasExplicit, isRedacted := textNodeSemanticText(c)
+			if !isRedacted && (hasExplicit || txt != "") {
+				private = private || (c.flags&flagPrivate != 0)
+			}
+			if !isRedacted && txt != "" {
+				switch {
+				case parts != nil:
+					parts = append(parts, txt)
+				case first == "":
+					first = txt
+				default:
+					parts = []string{first, txt}
+				}
+			}
+		}
+		if nodeSemExcludeDescendants(c) {
+			return
+		}
+		for _, ch := range c.children {
+			walk(ch)
+		}
+	}
+	walk(root)
+	if parts != nil {
+		return strings.Join(parts, " "), private
+	}
+	return first, private
+}
+
+func nodeHasSignificantSemantics(n *RenderNode) bool {
+	if n == nil || n.cold == nil || n.cold.semantics == nil {
+		return false
+	}
+	return specHasSignificantSemantics(&n.cold.semantics.spec)
+}
+
+func nodeShouldExportToSem(n *RenderNode, semID string, role SemanticRole, anc semAncCtx) bool {
+	if n.kind == kindText {
+		if !anc.inLabelScope {
+			return true
+		}
+		return semID != "" ||
+			declaredSemanticRole(n) != RoleNone ||
+			nodeHasSignificantSemantics(n) ||
+			n.flags&flagFocusable != 0 ||
+			hasActivateHandler(n) ||
+			nodeHasContextMenuHandler(n)
+	}
+	return role != RoleNone ||
+		semID != "" ||
+		nodeHasSignificantSemantics(n) ||
+		n.flags&flagFocusable != 0 ||
+		hasActivateHandler(n) ||
+		nodeHasContextMenuHandler(n)
+}
+
+type semBuilder struct {
+	tree   *treeStore
+	wantAX bool
+	force  bool
+	buf    []byte
+}
+
+func (b *semBuilder) exportOverlayLayer(ovNode *RenderNode, dst *[]semEntry) {
+	if ovNode == nil || ovNode.flags&flagDead != 0 {
+		return
+	}
+	ov := ovNode.overlayCold()
+	if ov == nil || ov.state != overlayActive || ovNode.flags&flagHidden != 0 {
+		clearPrunedSemanticsDirty(b.tree, ovNode, semPruneHidden)
+		return
+	}
+	anc := overlaySemAncCtx(ovNode)
+	for _, ch := range ovNode.children {
+		out := b.exportNode(ch, anc)
+		if out != nil && len(out.items) > 0 {
+			*dst = append(*dst, out.items...)
+		}
+	}
+	ov.ovDirty &^= ovDirtySemantics
+	ovNode.dirty &^= dirtySemantics | subDirtySemantics
+}
+
+func (b *semBuilder) exportNode(n *RenderNode, anc semAncCtx) *semOut {
+	if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
+		return nil
+	}
+	if n.flags&flagHidden != 0 {
+		clearPrunedSemanticsDirty(b.tree, n, semPruneHidden)
+		return nil
+	}
+	effOpacityZero := advanceOpacityZero(n, anc.opacityZero)
+	effSemHidden := anc.semHidden || nodeSemHidden(n)
+	if effOpacityZero || effSemHidden || anc.excludeDesc {
+		clearPrunedSemanticsDirty(b.tree, n, semPruneLocal)
+		return nil
+	}
+
+	cached := b.tree.sem.cache[n.id]
+	if !b.force &&
+		n.dirty&(dirtySemantics|subDirtySemantics) == 0 &&
+		cached != nil &&
+		cached.anc == anc &&
+		(!b.wantAX || cached.hasAX) &&
+		!cached.hasActiveDesc {
+		return cached
+	}
+
+	semID := b.tree.ids.semIDByNode[n.id]
+	expRole := exportSemanticRole(n)
+	exportSelf := nodeShouldExportToSem(n, semID, expRole, anc)
+	excludeDesc := nodeSemExcludeDescendants(n)
+
+	childAnc := semAncCtx{
+		opacityZero:      effOpacityZero,
+		semHidden:        effSemHidden,
+		excludeDesc:      false,
+		inLabelScope:     anc.inLabelScope,
+		blockedByOverlay: anc.blockedByOverlay,
+	}
+	if exportSelf {
+		effRole := expRole
+		if effRole == RoleNone {
+			effRole = RoleGroup
+		}
+		if isLabelTextControlRole(effRole) {
+			childAnc.inLabelScope = true
+		} else if semanticLabelBoundary(n) {
+			childAnc.inLabelScope = false
+		}
+	}
+
+	var childEntries []semEntry
+	anyChildActiveDesc := false
+	if excludeDesc {
+		for _, ch := range n.children {
+			clearPrunedSemanticsDirty(b.tree, ch, semPruneLocal)
+		}
+	} else {
+		for _, ch := range n.children {
+			co := b.exportNode(ch, childAnc)
+			if co == nil {
+				continue
+			}
+			if co.hasActiveDesc {
+				anyChildActiveDesc = true
+			}
+			if len(co.items) > 0 {
+				childEntries = append(childEntries, co.items...)
+			}
+		}
+	}
+
+	var out *semOut
+	if !exportSelf {
+		out = b.buildSplicedOut(anc, childEntries, anyChildActiveDesc)
+	} else {
+		out = b.buildExportedOut(n, semID, expRole, anc, cached, childEntries, anyChildActiveDesc)
+	}
+
+	if b.tree.sem.cache == nil {
+		b.tree.sem.cache = make(map[NodeID]*semOut)
+	}
+	b.tree.sem.cache[n.id] = out
+	n.dirty &^= dirtySemantics | subDirtySemantics
+	return out
+}
+
+func (b *semBuilder) buildSplicedOut(anc semAncCtx, childEntries []semEntry, hasActiveDesc bool) *semOut {
+	out := &semOut{
+		anc:           anc,
+		hasAX:         b.wantAX,
+		hasActiveDesc: hasActiveDesc,
+		spliced:       true,
+	}
+	switch len(childEntries) {
+	case 0:
+	case 1:
+		out.one[0] = childEntries[0]
+		out.items = out.one[:]
+	default:
+		out.items = childEntries
+	}
+	return out
+}
+
+func (b *semBuilder) buildExportedOut(
+	n *RenderNode,
+	semID string,
+	expRole SemanticRole,
+	anc semAncCtx,
+	cached *semOut,
+	childEntries []semEntry,
+	anyChildActiveDesc bool,
+) *semOut {
+	var spec *semanticsSpec
+	if n.cold != nil && n.cold.semantics != nil {
+		spec = &n.cold.semantics.spec
+	}
+	selfHasActiveDesc := spec != nil && spec.activeDescendant != nil
+	hasActiveDesc := selfHasActiveDesc || anyChildActiveDesc
+
+	activeDescID := ""
+	if selfHasActiveDesc {
+		activeDescID = resolveActiveDescendantID(b.tree, spec.activeDescendant)
+	}
+
+	canReuseCached := !b.force &&
+		n.dirty&dirtySemantics == 0 &&
+		(n.dirty&subDirtySemantics == 0 || !nodeUsesCollectText(n, expRole)) &&
+		cached != nil &&
+		!cached.spliced &&
+		cached.anc == anc &&
+		len(cached.items) == 1 &&
+		(!b.wantAX || cached.hasAX) &&
+		cached.items[0].sem.activeDescendantID == activeDescID &&
+		semChildrenMatch(cached.items[0].sem.children, cached.items[0].ax, childEntries, b.wantAX)
+	if canReuseCached {
+		out := &semOut{
+			anc:           anc,
+			hasAX:         cached.hasAX,
+			hasActiveDesc: hasActiveDesc,
+		}
+		out.one[0] = cached.items[0]
+		out.items = out.one[:]
+		return out
+	}
+
+	sn := buildSemNode(n, semID, expRole, activeDescID, childEntries)
+	semH := b.computeSemHash(sn, childEntries)
+	axH := b.computeAXHash(sn, childEntries)
+	var ax *platform.AXNode
+	if b.wantAX {
+		ax = buildAXNodeFromSem(sn, childEntries)
+	}
+	out := &semOut{
+		anc:           anc,
+		hasAX:         b.wantAX,
+		hasActiveDesc: hasActiveDesc,
+	}
+	out.one[0] = semEntry{
+		sem:     sn,
+		ax:      ax,
+		semHash: semH,
+		axHash:  axH,
+	}
+	out.items = out.one[:]
+	return out
+}
+
+func nodeUsesCollectText(n *RenderNode, expRole SemanticRole) bool {
+	if n == nil || n.kind == kindText {
+		return false
+	}
+	if n.cold != nil && n.cold.semantics != nil && n.cold.semantics.spec.setMask&semSetLabel != 0 {
+		return false
+	}
+	role := expRole
+	if role == RoleNone {
+		role = RoleGroup
+	}
+	return isLabelTextControlRole(role)
+}
+
+func semChildrenMatch(oldSem []*semNode, oldAX *platform.AXNode, next []semEntry, wantAX bool) bool {
+	if len(oldSem) != len(next) {
+		return false
+	}
+	if wantAX {
+		if oldAX == nil || len(oldAX.Children) != len(next) {
+			return false
+		}
+	}
+	for i, e := range next {
+		if oldSem[i] != e.sem {
+			return false
+		}
+		if wantAX && oldAX.Children[i] != e.ax {
+			return false
+		}
+	}
+	return true
+}
+
+func buildSemNode(n *RenderNode, semID string, expRole SemanticRole, activeDescID string, childEntries []semEntry) *semNode {
+	role := expRole
+	if role == RoleNone {
+		role = RoleGroup
+	}
+	var spec *semanticsSpec
+	if n.cold != nil && n.cold.semantics != nil {
+		spec = &n.cold.semantics.spec
+	}
+
+	sn := &semNode{
+		nodeID:             n.id,
+		id:                 semID,
+		role:               role,
+		bounds:             n.bounds,
+		activeDescendantID: activeDescID,
+		actionMask:         computeNodeSemanticActions(n, role),
+	}
+	applySemNodeBaseFlags(sn, n, spec)
+	applySemNodeTextAndProps(sn, n, spec, role)
+	applySemNodeRedactionAndSecure(sn, n)
+
+	if len(childEntries) > 0 {
+		kids := make([]*semNode, len(childEntries))
+		for i, e := range childEntries {
+			kids[i] = e.sem
+		}
+		sn.children = kids
+	}
+	return sn
+}
+
+func applySemNodeBaseFlags(sn *semNode, n *RenderNode, spec *semanticsSpec) {
+	if n.flags&flagDisabled != 0 {
+		sn.flags |= semFlagDisabled
+	}
+	if n.flags&flagHasFocus != 0 {
+		sn.flags |= semFlagFocused
+	}
+	if n.flags&flagPrivate != 0 {
+		sn.flags |= semFlagPrivate
+	}
+	if spec == nil {
+		return
+	}
+	if spec.readOnly {
+		sn.flags |= semFlagReadOnly
+	}
+	if spec.required {
+		sn.flags |= semFlagRequired
+	}
+	if spec.invalid {
+		sn.flags |= semFlagInvalid
+	}
+	if spec.selected {
+		sn.flags |= semFlagSelected
+	}
+	if spec.secure {
+		sn.flags |= semFlagSecure
+	}
+	if spec.modal {
+		sn.flags |= semFlagModal
+	}
+	if spec.busy {
+		sn.flags |= semFlagBusy
+	}
+	if spec.multiselectable {
+		sn.flags |= semFlagMultiselectable
+	}
+	if spec.liveAtomic {
+		sn.flags |= semFlagLiveAtomic
+	}
+	if spec.hasExpanded {
+		sn.present |= semHasExpanded
+		if spec.expanded {
+			sn.flags |= semFlagExpandedVal
+		}
+	}
+}
+
+func applySemNodeTextAndProps(sn *semNode, n *RenderNode, spec *semanticsSpec, role SemanticRole) {
+	hasExplicitLabel := spec != nil && spec.setMask&semSetLabel != 0
+	if spec != nil {
+		sn.label = spec.label
+		sn.description = spec.description
+		sn.placeholder = spec.placeholder
+		sn.value = spec.value
+		sn.valueText = spec.valueText
+		if spec.hasRange {
+			sn.present |= semHasRange
+			sn.minVal = spec.minVal
+			sn.maxVal = spec.maxVal
+		}
+		sn.checked = spec.checked
+		sn.hasPopup = spec.hasPopup
+		sn.orientation = spec.orientation
+		sn.sortDirection = spec.sortDirection
+		sn.live = effectiveLivePoliteness(role, spec.live)
+		// HeadingLevel(1..6) takes precedence over Level when role is RoleHeading.
+		if role == RoleHeading && spec.headingLevel >= 1 && spec.headingLevel <= 6 {
+			sn.level = int(spec.headingLevel)
+		} else {
+			sn.level = spec.level
+		}
+		applySemNodeCoords(sn, spec)
+	} else {
+		sn.live = effectiveLivePoliteness(role, LiveUnset)
+	}
+
+	if hasExplicitLabel {
+		return
+	}
+	if n.kind == kindText {
+		txt, _, isRedacted := textNodeSemanticText(n)
+		if !isRedacted {
+			sn.label = txt
+		}
+		return
+	}
+	if isLabelTextControlRole(role) {
+		lbl, fromPriv := collectText(n)
+		sn.label = lbl
+		if fromPriv {
+			sn.flags |= semFlagPrivate
+		}
+	}
+}
+
+func applySemNodeCoords(sn *semNode, spec *semanticsSpec) {
+	if spec.hasIndex {
+		sn.present |= semHasIndex
+		sn.index = spec.index
+	}
+	if spec.hasCount {
+		sn.present |= semHasCount
+		sn.count = spec.count
+	}
+	if spec.hasRowIndex {
+		sn.present |= semHasRowIndex
+		sn.rowIndex = spec.rowIndex
+	}
+	if spec.hasColumnIndex {
+		sn.present |= semHasColumnIndex
+		sn.columnIndex = spec.columnIndex
+	}
+	if spec.hasRowCount {
+		sn.present |= semHasRowCount
+		sn.rowCount = spec.rowCount
+	}
+	if spec.hasColumnCount {
+		sn.present |= semHasColumnCount
+		sn.columnCount = spec.columnCount
+	}
+}
+
+func applySemNodeRedactionAndSecure(sn *semNode, n *RenderNode) {
+	if sn.flags&semFlagSecure != 0 {
+		sn.value = ""
+		sn.valueText = ""
+	}
+	textRedacted := n.kind == kindText && n.cold != nil && n.cold.text != nil && n.cold.text.redacted
+	if n.flags&flagRedacted != 0 || textRedacted {
+		sn.label = ""
+		sn.value = ""
+		sn.valueText = ""
+		sn.description = ""
+		sn.placeholder = ""
+		sn.minVal = 0
+		sn.maxVal = 0
+		sn.present &^= semHasRange
+	}
+}
+
+func buildAXNodeFromSem(sn *semNode, childEntries []semEntry) *platform.AXNode {
+	var kids []*platform.AXNode
+	if len(childEntries) > 0 {
+		kids = make([]*platform.AXNode, len(childEntries))
+		for i, e := range childEntries {
+			kids[i] = e.ax
+		}
+	}
+	return buildAXNodeWithChildren(sn, kids)
+}
+
+func buildAXNodeWithChildren(sn *semNode, kids []*platform.AXNode) *platform.AXNode {
+	ax := &platform.AXNode{
+		ID:                 sn.id,
+		Role:               string(sn.role),
+		Label:              sn.label,
+		Value:              sn.value,
+		ValueText:          sn.valueText,
+		X:                  sn.bounds.X,
+		Y:                  sn.bounds.Y,
+		W:                  sn.bounds.Width,
+		H:                  sn.bounds.Height,
+		Checked:            sn.checked.axChecked(),
+		Disabled:           sn.flags&semFlagDisabled != 0,
+		ReadOnly:           sn.flags&semFlagReadOnly != 0,
+		Focused:            sn.flags&semFlagFocused != 0,
+		Selected:           sn.flags&semFlagSelected != 0,
+		Secure:             sn.flags&semFlagSecure != 0,
+		Description:        sn.description,
+		Modal:              sn.flags&semFlagModal != 0,
+		Busy:               sn.flags&semFlagBusy != 0,
+		Placeholder:        sn.placeholder,
+		Required:           sn.flags&semFlagRequired != 0,
+		Invalid:            sn.flags&semFlagInvalid != 0,
+		Orientation:        sn.orientation.String(),
+		SortDirection:      sn.sortDirection.String(),
+		Live:               sn.live.String(),
+		LiveAtomic:         sn.flags&semFlagLiveAtomic != 0,
+		ActiveDescendantID: sn.activeDescendantID,
+		HasPopup:           sn.hasPopup.String(),
+		Level:              sn.level,
+		Multiselectable:    sn.flags&semFlagMultiselectable != 0,
+		Actions:            axActionSets[semMaskToAXMask(sn.actionMask)],
+		Children:           kids,
+	}
+	if sn.present&semHasRange != 0 {
+		ax.Min = &sn.minVal
+		ax.Max = &sn.maxVal
+	}
+	if sn.present&semHasExpanded != 0 {
+		if sn.flags&semFlagExpandedVal != 0 {
+			ax.Expanded = &semBoolTrue
+		} else {
+			ax.Expanded = &semBoolFalse
+		}
+	}
+	if sn.present&semHasIndex != 0 {
+		ax.Index = &sn.index
+	}
+	if sn.present&semHasCount != 0 {
+		ax.Count = &sn.count
+	}
+	if sn.present&semHasRowIndex != 0 {
+		ax.RowIndex = &sn.rowIndex
+	}
+	if sn.present&semHasColumnIndex != 0 {
+		ax.ColumnIndex = &sn.columnIndex
+	}
+	if sn.present&semHasRowCount != 0 {
+		ax.RowCount = &sn.rowCount
+	}
+	if sn.present&semHasColumnCount != 0 {
+		ax.ColumnCount = &sn.columnCount
+	}
+	return ax
+}
+
+func appendHashString(buf []byte, s string) []byte {
+	buf = binary.AppendUvarint(buf, uint64(len(s)))
+	return append(buf, s...)
+}
+
+func appendSemNodeCommonHash(buf []byte, sn *semNode) []byte {
+	buf = appendHashString(buf, sn.id)
+	buf = appendHashString(buf, string(sn.role))
+	buf = appendHashString(buf, sn.label)
+	buf = appendHashString(buf, sn.value)
+	buf = appendHashString(buf, sn.valueText)
+	buf = appendHashString(buf, sn.description)
+	buf = appendHashString(buf, sn.placeholder)
+	buf = appendHashString(buf, sn.activeDescendantID)
+	buf = binary.LittleEndian.AppendUint16(buf, uint16(sn.present))
+	buf = binary.LittleEndian.AppendUint16(buf, uint16(sn.flags))
+	buf = binary.LittleEndian.AppendUint16(buf, uint16(sn.actionMask))
+	buf = append(buf, byte(sn.checked), byte(sn.hasPopup), byte(sn.orientation), byte(sn.sortDirection), byte(sn.live))
+	if sn.present&semHasRange != 0 {
+		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(sn.minVal))
+		buf = binary.LittleEndian.AppendUint64(buf, math.Float64bits(sn.maxVal))
+	}
+	buf = binary.AppendVarint(buf, int64(sn.level))
+	if sn.present&semHasIndex != 0 {
+		buf = binary.AppendVarint(buf, int64(sn.index))
+	}
+	if sn.present&semHasCount != 0 {
+		buf = binary.AppendVarint(buf, int64(sn.count))
+	}
+	if sn.present&semHasRowIndex != 0 {
+		buf = binary.AppendVarint(buf, int64(sn.rowIndex))
+	}
+	if sn.present&semHasColumnIndex != 0 {
+		buf = binary.AppendVarint(buf, int64(sn.columnIndex))
+	}
+	if sn.present&semHasRowCount != 0 {
+		buf = binary.AppendVarint(buf, int64(sn.rowCount))
+	}
+	if sn.present&semHasColumnCount != 0 {
+		buf = binary.AppendVarint(buf, int64(sn.columnCount))
+	}
+	return buf
+}
+
+func (b *semBuilder) computeSemHash(sn *semNode, kids []semEntry) uint64 {
+	buf := appendSemNodeCommonHash(b.buf[:0], sn)
+	buf = binary.AppendUvarint(buf, uint64(len(kids)))
+	for _, k := range kids {
+		buf = binary.LittleEndian.AppendUint64(buf, k.semHash)
+	}
+	b.buf = buf
+	return maphash.Bytes(semHashSeed, buf)
+}
+
+func (b *semBuilder) computeAXHash(sn *semNode, kids []semEntry) uint64 {
+	buf := appendSemNodeCommonHash(b.buf[:0], sn)
+	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.X)))
+	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.Y)))
+	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.Width)))
+	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.Height)))
+	buf = binary.AppendUvarint(buf, uint64(len(kids)))
+	for _, k := range kids {
+		buf = binary.LittleEndian.AppendUint64(buf, k.axHash)
+	}
+	b.buf = buf
+	return maphash.Bytes(semHashSeed, buf)
+}
+
+func computeAXHashStandalone(buf []byte, sn *semNode, childAXHashes []uint64) (uint64, []byte) {
+	buf = appendSemNodeCommonHash(buf[:0], sn)
+	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.X)))
+	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.Y)))
+	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.Width)))
+	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(normFiniteZero(sn.bounds.Height)))
+	buf = binary.AppendUvarint(buf, uint64(len(childAXHashes)))
+	for _, h := range childAXHashes {
+		buf = binary.LittleEndian.AppendUint64(buf, h)
+	}
+	return maphash.Bytes(semHashSeed, buf), buf
+}
+
+func collectSemTreeMeta(n *semNode, byID map[string]*semNode, needsRed *bool) {
+	if n == nil {
+		return
+	}
+	if n.id != "" {
+		byID[n.id] = n
+	}
+	if semNodeNeedsRedaction(n) {
+		*needsRed = true
+	}
+	for _, ch := range n.children {
+		collectSemTreeMeta(ch, byID, needsRed)
+	}
+}
+
+func (p *framePipeline) runSemanticsExportPhase(root *RenderNode, width, height float32, forceAX bool) {
+	if p == nil || p.tree == nil {
+		return
+	}
+	t := p.tree
+	if t.ids.dirty {
+		t.rebuildIDIndex()
+	}
+	wantAX := forceAX || t.sem.axEnabled
+	force := p.verifyOnly
+	viewChanged := t.sem.lastViewW != width || t.sem.lastViewH != height
+	rootDirty := root != nil && root.dirty&(dirtySemantics|subDirtySemantics) != 0
+	if !force &&
+		!t.sem.dirty &&
+		t.sem.tree != nil &&
+		!viewChanged &&
+		!rootDirty &&
+		!t.hasDirtyOverlaySemantics() &&
+		(!wantAX || t.sem.axRoot != nil) {
+		return
+	}
+
+	b := semBuilder{
+		tree:   t,
+		wantAX: wantAX,
+		force:  force,
+	}
+	var topEntries []semEntry
+	if root != nil {
+		if rootOut := b.exportNode(root, semAncCtx{}); rootOut != nil && len(rootOut.items) > 0 {
+			topEntries = append(topEntries, rootOut.items...)
+		}
+		for _, ovID := range t.overlays {
+			b.exportOverlayLayer(t.arena.resolve(ovID), &topEntries)
+		}
+	}
+
+	winSem := &semNode{
+		role:   RoleWindow,
+		bounds: Rect{Width: width, Height: height},
+	}
+	if len(topEntries) > 0 {
+		kids := make([]*semNode, len(topEntries))
+		for i, e := range topEntries {
+			kids[i] = e.sem
+		}
+		winSem.children = kids
+	}
+	nextSemHash := b.computeSemHash(winSem, topEntries)
+	nextAXHash := b.computeAXHash(winSem, topEntries)
+
+	var byID map[string]*semNode
+	if len(t.ids.semNodeByID) > 0 {
+		byID = make(map[string]*semNode, len(t.ids.semNodeByID))
+	}
+	needsRed := false
+	if byID != nil {
+		collectSemTreeMeta(winSem, byID, &needsRed)
+	} else {
+		collectSemTreeNeedsRedaction(winSem, &needsRed)
+	}
+
+	if t.sem.tree == nil || nextSemHash != t.sem.semHash {
+		t.sem.rev++
+	}
+	t.sem.semHash = nextSemHash
+	t.sem.lastViewW = width
+	t.sem.lastViewH = height
+	t.sem.tree = &SemanticTree{
+		root:           winSem,
+		rev:            t.sem.rev,
+		byID:           byID,
+		needsRedaction: needsRed,
+	}
+	if wantAX {
+		t.sem.axRoot = buildAXNodeFromSem(winSem, topEntries)
+		t.sem.axHash = nextAXHash
+	} else {
+		t.sem.axRoot = nil
+		t.sem.axHash = 0
+	}
+	t.sem.dirty = false
+}
+
+func collectSemTreeNeedsRedaction(n *semNode, needsRed *bool) {
+	if n == nil || *needsRed {
+		return
+	}
+	if semNodeNeedsRedaction(n) {
+		*needsRed = true
+		return
+	}
+	for _, ch := range n.children {
+		collectSemTreeNeedsRedaction(ch, needsRed)
+	}
+}
+
+type semAXPair struct {
+	ax     *platform.AXNode
+	axHash uint64
+}
+
+func projectSemTreeToAX(root *semNode, cache map[NodeID]*semOut) (*platform.AXNode, uint64) {
+	if root == nil {
+		return nil, 0
+	}
+	var axBySem map[*semNode]semAXPair
+	if len(cache) > 0 {
+		axBySem = make(map[*semNode]semAXPair)
+	}
+	var buf []byte
+	var walk func(sn *semNode) (*platform.AXNode, uint64)
+	walk = func(sn *semNode) (*platform.AXNode, uint64) {
+		var childAX []*platform.AXNode
+		var childHashes []uint64
+		if len(sn.children) > 0 {
+			childAX = make([]*platform.AXNode, len(sn.children))
+			childHashes = make([]uint64, len(sn.children))
+			for i, ch := range sn.children {
+				childAX[i], childHashes[i] = walk(ch)
+			}
+		}
+		ax := buildAXNodeWithChildren(sn, childAX)
+		var h uint64
+		h, buf = computeAXHashStandalone(buf, sn, childHashes)
+		if axBySem != nil {
+			axBySem[sn] = semAXPair{ax: ax, axHash: h}
+		}
+		return ax, h
+	}
+	axRoot, axHash := walk(root)
+	if len(axBySem) > 0 {
+		backfillAXCacheEntries(cache, axBySem)
+	}
+	return axRoot, axHash
+}
+
+func backfillAXCacheEntries(cache map[NodeID]*semOut, axBySem map[*semNode]semAXPair) {
+	for _, entry := range cache {
+		if entry == nil || entry.hasAX {
+			continue
+		}
+		if len(entry.items) == 0 {
+			entry.hasAX = true
+			continue
+		}
+		allMatched := true
+		for i := range entry.items {
+			if _, ok := axBySem[entry.items[i].sem]; !ok {
+				allMatched = false
+				break
+			}
+		}
+		if !allMatched {
+			continue
+		}
+		for i := range entry.items {
+			pair := axBySem[entry.items[i].sem]
+			entry.items[i].ax = pair.ax
+			entry.items[i].axHash = pair.axHash
+		}
+		entry.hasAX = true
+	}
+}
+
+// ensureAXExported returns the accessibility tree for the latest committed
+// SemanticTree. Under VerifyReadOnly it performs a pure read-only temporary
+// projection without mutating any field on t.sem. On normal calls it enables
+// incremental AX export, projects from the committed sem.tree without touching
+// dirty flags, and backfills axRoot, axHash, and strictly matched cache entries.
+func (t *treeStore) ensureAXExported() *platform.AXNode {
+	if t == nil {
+		return nil
+	}
+	if t.app != nil && t.app.isVerifyReadOnly() {
+		if t.sem.axRoot != nil {
+			return t.sem.axRoot
+		}
+		if t.sem.tree == nil || t.sem.tree.root == nil {
+			return nil
+		}
+		axRoot, _ := projectSemTreeToAX(t.sem.tree.root, nil)
+		return axRoot
+	}
+	t.sem.axEnabled = true
+	if t.sem.axRoot != nil {
+		return t.sem.axRoot
+	}
+	if t.sem.tree == nil || t.sem.tree.root == nil {
+		return nil
+	}
+	axRoot, axHash := projectSemTreeToAX(t.sem.tree.root, t.sem.cache)
+	t.sem.axRoot = axRoot
+	t.sem.axHash = axHash
+	return axRoot
+}
+
+func cloneFloat64Ptr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func mapAXCheckedToBridge(v int8) uint8 {
+	switch v {
+	case 0:
+		return corebridge.TriStateFalse
+	case 1:
+		return corebridge.TriStateTrue
+	case 2:
+		return corebridge.TriStateMixed
+	default:
+		return corebridge.TriStateUnset
+	}
+}
+
+func mapAXPopupToBridge(s string) uint8 {
+	switch s {
+	case "menu":
+		return corebridge.PopupMenu
+	case "listbox":
+		return corebridge.PopupListbox
+	case "dialog":
+		return corebridge.PopupDialog
+	default:
+		return corebridge.PopupNone
+	}
+}
+
+func mapAXSortToBridge(s string) uint8 {
+	switch s {
+	case "ascending":
+		return corebridge.SortAscending
+	case "descending":
+		return corebridge.SortDescending
+	default:
+		return corebridge.SortNone
+	}
+}
+
+func mapAXLiveToBridge(s string) uint8 {
+	switch s {
+	case "off":
+		return corebridge.LiveOff
+	case "polite":
+		return corebridge.LivePolite
+	case "assertive":
+		return corebridge.LiveAssertive
+	default:
+		return corebridge.LiveUnset
+	}
+}
+
+func mapAXOrientationToBridge(s string) uint8 {
+	switch s {
+	case "horizontal":
+		return corebridge.OrientationHorizontal
+	case "vertical":
+		return corebridge.OrientationVertical
+	default:
+		return corebridge.OrientationUnset
+	}
+}
+
+func mapLivePolitenessToBridge(p LivePoliteness) uint8 {
+	switch p {
+	case LiveOff:
+		return corebridge.LiveOff
+	case LivePolite:
+		return corebridge.LivePolite
+	case LiveAssertive:
+		return corebridge.LiveAssertive
+	default:
+		return corebridge.LiveUnset
+	}
+}
+
+// projectAXToBridge converts an internal *platform.AXNode tree into an
+// independent pure-value *corebridge.AccessibilityNode snapshot, explicitly
+// cloning Actions and all optional pointer fields so caller mutations can never
+// corrupt treeStore.sem.axRoot or shared axActionSets.
+func projectAXToBridge(n *platform.AXNode) *corebridge.AccessibilityNode {
+	if n == nil {
+		return nil
+	}
+	out := &corebridge.AccessibilityNode{
+		ID:                      n.ID,
+		Role:                    n.Role,
+		Label:                   n.Label,
+		Value:                   n.Value,
+		ValueText:               n.ValueText,
+		Min:                     cloneFloat64Ptr(n.Min),
+		Max:                     cloneFloat64Ptr(n.Max),
+		Bounds:                  corebridge.Rect{X: n.X, Y: n.Y, Width: n.W, Height: n.H},
+		ShiftX:                  n.ShiftX,
+		ShiftY:                  n.ShiftY,
+		Scroller:                n.Scroller,
+		Checked:                 mapAXCheckedToBridge(n.Checked),
+		Disabled:                n.Disabled,
+		ReadOnly:                n.ReadOnly,
+		Focused:                 n.Focused,
+		Selected:                n.Selected,
+		Secure:                  n.Secure,
+		Description:             n.Description,
+		Modal:                   n.Modal,
+		Busy:                    n.Busy,
+		Placeholder:             n.Placeholder,
+		Required:                n.Required,
+		Invalid:                 n.Invalid,
+		Orientation:             mapAXOrientationToBridge(n.Orientation),
+		SortDirection:           mapAXSortToBridge(n.SortDirection),
+		Editable:                n.Editable,
+		Multiline:               n.Multiline,
+		HighlightableSuggestion: n.HighlightableSuggestion,
+		Live:                    mapAXLiveToBridge(n.Live),
+		LiveAtomic:              n.LiveAtomic,
+		ActiveDescendantID:      n.ActiveDescendantID,
+		Expanded:                cloneBoolPtr(n.Expanded),
+		HasPopup:                mapAXPopupToBridge(n.HasPopup),
+		Level:                   n.Level,
+		Index:                   cloneIntPtr(n.Index),
+		Count:                   cloneIntPtr(n.Count),
+		GridView:                n.GridView,
+		Multiselectable:         n.Multiselectable,
+		RowCount:                cloneIntPtr(n.RowCount),
+		ColumnCount:             cloneIntPtr(n.ColumnCount),
+		RowIndex:                cloneIntPtr(n.RowIndex),
+		ColumnIndex:             cloneIntPtr(n.ColumnIndex),
+		Actions:                 slices.Clone(n.Actions),
+	}
+	if len(n.Children) > 0 {
+		out.Children = make([]*corebridge.AccessibilityNode, len(n.Children))
+		for i, ch := range n.Children {
+			out.Children[i] = projectAXToBridge(ch)
+		}
+	}
+	return out
+}

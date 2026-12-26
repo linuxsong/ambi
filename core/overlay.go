@@ -109,6 +109,7 @@ const (
 	ovDirtyLayout
 	ovDirtySummary
 	ovDirtyPaint
+	ovDirtySemantics
 )
 
 type overlayRejectCode uint8
@@ -501,6 +502,7 @@ func (t *treeStore) reconcileOverlay(st *phase1State, elem *overlayElement, rc r
 	rc.meta.actionHandlers = nil
 	rc.meta.hasRoving = false
 	rc.meta.roving = RovingOptions{}
+	rc.meta.semantics = nil
 
 	node, migrated := t.matchCandidate(st, &rc, kindOverlay, nil, nil)
 	created := node == nil
@@ -535,6 +537,9 @@ func (t *treeStore) reconcileOverlay(st *phase1State, elem *overlayElement, rc r
 	specChanged := created || !overlaySpecEqual(prevSpec, ov.spec)
 	if specChanged {
 		ov.ovDirty |= ovDirtySpec
+		if prevSpec.passThrough != ov.spec.passThrough {
+			t.sem.dirty = true
+		}
 	}
 	// Re-evaluating the parent declaration always refreshes overlay content,
 	// matching Func semantics so closures capturing updated locals stay current.

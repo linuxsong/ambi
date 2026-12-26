@@ -24,6 +24,7 @@ const (
 	dirtySummary                             // Phase 3d: recompute subtree summary
 	subDirtySummary                          // Phase 3d: descendant needs summary
 	subDirtyOverlay                          // Phase 3c: descendant overlay has pending work
+	subDirtySemantics                        // Phase 4b: descendant needs semantics export
 )
 
 type inheritedDirtyMask uint16
@@ -250,6 +251,9 @@ type nodeCold struct {
 
 	// Roving tabindex focus group state (nil for non-roving nodes).
 	roving *rovingCold
+
+	// Explicit semantic declarations and deduplicated diagnostic state.
+	semantics *semanticsCold
 
 	// Scroll container config, runtime state, and O(1) summary cache.
 	scroll *scrollCold

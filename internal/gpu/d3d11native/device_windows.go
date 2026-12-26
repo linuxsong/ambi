@@ -1,0 +1,1338 @@
+//go:build windows && (amd64 || arm64)
+
+package d3d11native
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"unsafe"
+
+	"github.com/linuxsong/ambi/internal/gpu/webgpu"
+	"golang.org/x/sys/windows"
+)
+
+const (
+	hrInvalidArg           uint32 = 0x80070057
+	hrOutOfMemory          uint32 = 0x8007000E
+	dxgiErrorNotFound      uint32 = 0x887A0002
+	dxgiErrorDeviceRemoved uint32 = 0x887A0005
+	dxgiErrorDeviceHung    uint32 = 0x887A0006
+	dxgiErrorDeviceReset   uint32 = 0x887A0007
+	dxgiErrorDriverIntern  uint32 = 0x887A0020
+
+	dxgiGPUPreferenceMinPwr uint32 = 1
+	d3dFeatureLevel110      uint32 = 0xB000
+	d3dFeatureLevel111      uint32 = 0xB100
+	d3dDriverTypeUnknown    uint32 = 0
+	d3dDriverTypeWARP       uint32 = 5
+	d3d11CreateDeviceBGRA   uint32 = 0x20
+	d3d11SDKVersion         uint32 = 7
+	d3d11FeatureOptions     uint32 = 5
+
+	d3d11FmtSupTexture2D    uint32 = 0x20
+	d3d11FmtSupShaderLoad   uint32 = 0x100
+	d3d11FmtSupShaderSample uint32 = 0x200
+	d3d11FmtSupRenderTarget uint32 = 0x4000
+	d3d11FmtSupBlendable    uint32 = 0x8000
+
+	eventModifyStateAndSync uint32 = windows.EVENT_MODIFY_STATE | windows.SYNCHRONIZE
+	waitObject0             uint32 = 0
+)
+
+type deviceCloseState uint32
+
+const (
+	deviceOpen deviceCloseState = iota
+	deviceClosingDraining
+	deviceClosingAwaitingReads
+	deviceClosed
+)
+
+type deviceHealthState uint32
+
+const (
+	healthHealthy deviceHealthState = iota
+	healthFaulted
+	healthLost
+)
+
+type mappedReadNode struct {
+	next *mappedReadNode
+	buf  *bufferRes
+}
+
+// testRuntimeHooks lets in-package fault-injection tests exercise cold error
+// branches (D3612) while keeping the nil-pointer production hot path allocation-free.
+type testRuntimeHooks struct {
+	queryFactory6      func(factory uintptr) (uintptr, uint32)
+	checkFormatSupport func(dev uintptr, format uint32, support *uint32) uint32
+	fenceSignal        func(ctx4, fence uintptr, val uint64) uint32
+	fenceSetEvent      func(fence uintptr, val uint64, ev uintptr) uint32
+	fenceCompleted     func(fence uintptr) uint64
+	waitForEvent       func(ev uintptr, timeoutMS uint32) (uint32, error)
+	getRemovedReason   func(dev uintptr) uint32
+}
+
+// Device implements webgpu.RenderDevice synchronously (K=1) over Direct3D 11.
+// Stage 1A deliberately does not implement SurfaceDevice, SubmissionTracker,
+// or DeviceEpochProvider (deferred to Stage 2 / Stage 3A).
+type Device struct {
+	// Immutable device metadata.
+	adapterInfo webgpu.AdapterInfo
+	report      *OpenReport
+
+	// Lifecycle & health atomics (lock order: mu -> faultMu).
+	closeState    atomic.Uint32
+	healthState   atomic.Uint32
+	removedReason atomic.Uint32
+
+	faultMu sync.Mutex
+	fault   error
+
+	mu sync.Mutex
+
+	// Owned COM handles (released in finishCloseLocked).
+	d3dDev            uintptr
+	d3dCtx            uintptr
+	d3dCtx4           uintptr
+	fence             uintptr
+	fenceEvent        windows.Handle
+	rasterizerState   uintptr
+	depthStencilState uintptr
+	linearSampler     uintptr
+	nearestSampler    uintptr
+	blendStates       map[blendKey]uintptr
+
+	// K=1 synchronous fence sequence and dirty immediate-write tracking.
+	nextSeq          uint64
+	completedSeq     uint64
+	immediatePending bool
+
+	// Handle table (sole owner of API-level ref counts).
+	nextHandle uint64
+	handles    map[uint64]any
+
+	// Active MapRead intrusive linked list and unpack scratch buffer.
+	reading              *mappedReadNode
+	readbackScratch      []byte
+	readbackScratchInUse bool
+
+	// Pooled pure-Go command recording structs.
+	encoderPool []*encoderRes
+	passPool    []*renderPassRes
+	cmdBufPool  []*cmdBufRes
+
+	hooks *testRuntimeHooks
+}
+
+var _ webgpu.RenderDevice = (*Device)(nil)
+
+// Available reports whether d3d11.dll and dxgi.dll can be loaded on this Windows system.
+func Available() bool {
+	return procD3D11CreateDevice.Find() == nil && procCreateDXGIFactory2.Find() == nil
+}
+
+// Open opens a synchronous K=1 Direct3D 11 RenderDevice using default options.
+func Open() (*Device, error) {
+	dev, _, err := OpenWithOptions(OpenOptions{})
+	return dev, err
+}
+
+// OpenWithOptions enumerates DXGI adapters, applies filtering and WARP fallback,
+// validates D3D11.4/11.5 (Win10 1703 floor) and required format BLENDABLE support,
+// and initializes a synchronous K=1 RenderDevice.
+func OpenWithOptions(opts OpenOptions) (*Device, *OpenReport, error) {
+	return openWithOptionsHooks(opts, nil)
+}
+
+func openWithOptionsHooks(opts OpenOptions, hooks *testRuntimeHooks) (*Device, *OpenReport, error) {
+	filterRaw, maxInFlight := normalizeOpenOptions(opts)
+	rep := &OpenReport{
+		FormatVersion: DiagnosticReportVersion,
+		Backend:       webgpu.BackendD3D11,
+		AdapterFilter: filterRaw,
+		MaxInFlight:   maxInFlight,
+	}
+	fail := func(stage webgpu.Stage, err error) (*Device, *OpenReport, error) {
+		wrapped := webgpu.WrapStage(stage, err)
+		rep.ErrorStage = stage
+		rep.Error = wrapped.Error()
+		emitDiagnosticReportTo(os.Stderr, rep, opts.SuppressDiagnosticPrint)
+		return nil, rep, wrapped
+	}
+
+	if err := procCreateDXGIFactory2.Find(); err != nil {
+		return fail(webgpu.StageLibrary, err)
+	}
+	if err := procD3D11CreateDevice.Find(); err != nil {
+		return fail(webgpu.StageLibrary, err)
+	}
+
+	var factory uintptr
+	r, _, _ := procCreateDXGIFactory2.Call(0, uintptr(unsafe.Pointer(&iidIDXGIFactory2)), uintptr(unsafe.Pointer(&factory)))
+	if int32(r) < 0 || factory == 0 {
+		return fail(webgpu.StageAdapter, hrErr("CreateDXGIFactory2", uint32(r)))
+	}
+	defer comRelease(factory)
+
+	enumPath, cands, err := enumerateDXGICandidates(factory, hooks)
+	if err != nil {
+		return fail(webgpu.StageAdapter, err)
+	}
+	defer func() {
+		for i := range cands {
+			comRelease(cands[i].handle)
+		}
+	}()
+	rep.AdapterEnumPath = enumPath
+
+	filter := parseAdapterFilter(filterRaw)
+	planned, diags := planD3D11Candidates(cands, filter, opts)
+	rep.Candidates = diags
+	if len(planned) == 0 {
+		return fail(webgpu.StageAdapter, fmt.Errorf("%w: %s", webgpu.ErrNoAdapter, FormatCandidateSummary(diags)))
+	}
+
+	var lastStage = webgpu.StageDevice
+	var lastErr error
+	for _, idx := range planned {
+		dev, stage, openErr := tryOpenCandidate(&cands[idx], rep, hooks)
+		if openErr == nil {
+			diags[idx].Status = "selected"
+			markUntriedCandidates(diags)
+			emitDiagnosticReportTo(os.Stderr, rep, opts.SuppressDiagnosticPrint)
+			return dev, rep, nil
+		}
+		diags[idx].Status = "failed"
+		diags[idx].Reason = openErr.Error()
+		diags[idx].Stage = stage
+		lastStage, lastErr = stage, openErr
+	}
+	markUntriedCandidates(diags)
+	return fail(lastStage, fmt.Errorf("%w: %w (%s)", webgpu.ErrNoAdapter, lastErr, FormatCandidateSummary(diags)))
+}
+
+func enumerateDXGICandidates(factory uintptr, hooks *testRuntimeHooks) (string, []d3d11AdapterCandidate, error) {
+	enumPath := "factory1_enum_adapters1"
+	var factory6 uintptr
+	var hr6 uint32
+	if hooks != nil && hooks.queryFactory6 != nil {
+		factory6, hr6 = hooks.queryFactory6(factory)
+	} else {
+		hr6 = comQueryInterface(factory, &iidIDXGIFactory6, &factory6)
+	}
+
+	var cands []d3d11AdapterCandidate
+	var err error
+	if int32(hr6) >= 0 && factory6 != 0 {
+		defer comRelease(factory6)
+		enumPath = "factory6_gpu_preference"
+		cands, err = enumAdaptersWithFactory6(factory6)
+	} else {
+		cands, err = enumAdaptersWithFactory1(factory)
+	}
+	if err != nil {
+		return "", nil, err
+	}
+
+	// Unconditionally include WARP in the candidate list before running the unified filter.
+	hasSoftware := false
+	for i := range cands {
+		if cands[i].info.Software {
+			hasSoftware = true
+			break
+		}
+	}
+	if !hasSoftware {
+		warpCand, ok := enumerateWARPCandidate(factory)
+		if ok {
+			cands = append(cands, warpCand)
+		} else {
+			cands = append(cands, d3d11AdapterCandidate{
+				driverType: d3dDriverTypeWARP,
+				compatible: true,
+				info: webgpu.AdapterInfo{
+					Name:                  "Microsoft Basic Render Driver",
+					Driver:                "d3d11",
+					Description:           "WARP software adapter fallback",
+					Backend:               webgpu.BackendD3D11,
+					Type:                  webgpu.AdapterTypeSoftware,
+					Software:              true,
+					VendorID:              warpVendorID,
+					DeviceID:              warpDeviceID,
+					MaxTextureDimension2D: d3d11MaxTextureDim2D,
+				},
+			})
+		}
+	}
+	return enumPath, cands, nil
+}
+
+func enumAdaptersWithFactory6(factory6 uintptr) ([]d3d11AdapterCandidate, error) {
+	var out []d3d11AdapterCandidate
+	for idx := uint32(0); ; idx++ {
+		var ad uintptr
+		hr := factory6EnumAdapterByGpuPreference(factory6, idx, dxgiGPUPreferenceMinPwr, &iidIDXGIAdapter1, &ad)
+		if hr == dxgiErrorNotFound {
+			return out, nil
+		}
+		if int32(hr) < 0 || ad == 0 {
+			for i := range out {
+				comRelease(out[i].handle)
+			}
+			return nil, hrErr("EnumAdapterByGpuPreference", hr)
+		}
+		cand, err := readDXGIAdapterCandidate(ad)
+		if err != nil {
+			comRelease(ad)
+			for i := range out {
+				comRelease(out[i].handle)
+			}
+			return nil, err
+		}
+		out = append(out, cand)
+	}
+}
+
+func enumAdaptersWithFactory1(factory uintptr) ([]d3d11AdapterCandidate, error) {
+	var out []d3d11AdapterCandidate
+	for idx := uint32(0); ; idx++ {
+		var ad uintptr
+		hr := factory1EnumAdapters1(factory, idx, &ad)
+		if hr == dxgiErrorNotFound {
+			return out, nil
+		}
+		if int32(hr) < 0 || ad == 0 {
+			for i := range out {
+				comRelease(out[i].handle)
+			}
+			return nil, hrErr("EnumAdapters1", hr)
+		}
+		cand, err := readDXGIAdapterCandidate(ad)
+		if err != nil {
+			comRelease(ad)
+			for i := range out {
+				comRelease(out[i].handle)
+			}
+			return nil, err
+		}
+		out = append(out, cand)
+	}
+}
+
+func enumerateWARPCandidate(factory uintptr) (d3d11AdapterCandidate, bool) {
+	var factory4 uintptr
+	if hr := comQueryInterface(factory, &iidIDXGIFactory4, &factory4); int32(hr) < 0 || factory4 == 0 {
+		return d3d11AdapterCandidate{}, false
+	}
+	defer comRelease(factory4)
+	var warp uintptr
+	if hr := factory4EnumWarpAdapter(factory4, &iidIDXGIAdapter1, &warp); int32(hr) < 0 || warp == 0 {
+		return d3d11AdapterCandidate{}, false
+	}
+	cand, err := readDXGIAdapterCandidate(warp)
+	if err != nil {
+		comRelease(warp)
+		return d3d11AdapterCandidate{}, false
+	}
+	return cand, true
+}
+
+func readDXGIAdapterCandidate(ad uintptr) (d3d11AdapterCandidate, error) {
+	var desc dxgiAdapterDesc1
+	if hr := adapter1GetDesc1(ad, &desc); int32(hr) < 0 {
+		return d3d11AdapterCandidate{}, hrErr("IDXGIAdapter1.GetDesc1", hr)
+	}
+	name := windows.UTF16ToString(desc.Description[:])
+	at, isSW := classifyD3D11Adapter(desc.VendorID, desc.DeviceID, desc.Flags, uint64(desc.DedicatedVideoMemory))
+	return d3d11AdapterCandidate{
+		handle:     ad,
+		driverType: d3dDriverTypeUnknown,
+		luidLow:    desc.AdapterLuid.LowPart,
+		luidHigh:   desc.AdapterLuid.HighPart,
+		flags:      desc.Flags,
+		compatible: true,
+		info: webgpu.AdapterInfo{
+			Name:                  name,
+			Driver:                "d3d11",
+			Description:           name,
+			Backend:               webgpu.BackendD3D11,
+			Type:                  at,
+			Software:              isSW,
+			VendorID:              desc.VendorID,
+			DeviceID:              desc.DeviceID,
+			MaxTextureDimension2D: d3d11MaxTextureDim2D,
+		},
+	}, nil
+}
+
+func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, hooks *testRuntimeHooks) (*Device, webgpu.Stage, error) {
+	driverType := d3dDriverTypeUnknown
+	if cand.handle == 0 {
+		driverType = cand.driverType
+	}
+	levels := [2]uint32{d3dFeatureLevel111, d3dFeatureLevel110}
+	var d3dDev, d3dCtx uintptr
+	var gotLevel uint32
+	r, _, _ := procD3D11CreateDevice.Call(
+		cand.handle,
+		uintptr(driverType),
+		0,
+		uintptr(d3d11CreateDeviceBGRA),
+		uintptr(unsafe.Pointer(&levels[0])),
+		uintptr(len(levels)),
+		uintptr(d3d11SDKVersion),
+		uintptr(unsafe.Pointer(&d3dDev)),
+		uintptr(unsafe.Pointer(&gotLevel)),
+		uintptr(unsafe.Pointer(&d3dCtx)),
+	)
+	if int32(r) < 0 || d3dDev == 0 || d3dCtx == 0 {
+		comRelease(d3dCtx)
+		comRelease(d3dDev)
+		return nil, webgpu.StageDevice, hrErr("D3D11CreateDevice", uint32(r))
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			comRelease(d3dCtx)
+			comRelease(d3dDev)
+		}
+	}()
+
+	fl := devGetFeatureLevel(d3dDev)
+	if fl < d3dFeatureLevel110 {
+		return nil, webgpu.StageDevice, fmt.Errorf("d3d11native: feature level %#x < 11_0", fl)
+	}
+	if reason := devGetDeviceRemovedReason(d3dDev); reason != 0 {
+		return nil, webgpu.StageDevice, hrErr("GetDeviceRemovedReason", reason)
+	}
+
+	var optsData d3d11FeatureDataOptions
+	if hr := devCheckFeatureSupport(d3dDev, d3d11FeatureOptions, unsafe.Pointer(&optsData), uint32(unsafe.Sizeof(optsData))); int32(hr) < 0 {
+		return nil, webgpu.StageDevice, hrErr("CheckFeatureSupport(D3D11_OPTIONS)", hr)
+	}
+
+	// Enforce Win10 1703 floor via QI(ID3D11Device4) + QI(ID3D11Device5); release immediately after CreateFence.
+	var dev4, dev5, ctx4, fence uintptr
+	if hr := comQueryInterface(d3dDev, &iidID3D11Device4, &dev4); int32(hr) < 0 || dev4 == 0 {
+		return nil, webgpu.StageDevice, hrErr("QI(ID3D11Device4)", hr)
+	}
+	defer comRelease(dev4)
+	if hr := comQueryInterface(d3dDev, &iidID3D11Device5, &dev5); int32(hr) < 0 || dev5 == 0 {
+		return nil, webgpu.StageDevice, hrErr("QI(ID3D11Device5)", hr)
+	}
+	defer comRelease(dev5)
+	if hr := comQueryInterface(d3dCtx, &iidID3D11DeviceContext4, &ctx4); int32(hr) < 0 || ctx4 == 0 {
+		return nil, webgpu.StageDevice, hrErr("QI(ID3D11DeviceContext4)", hr)
+	}
+	defer func() {
+		if !ok {
+			comRelease(ctx4)
+		}
+	}()
+	if hr := dev5CreateFence(dev5, 0, 0, &iidID3D11Fence, &fence); int32(hr) < 0 || fence == 0 {
+		return nil, webgpu.StageDevice, hrErr("CreateFence", hr)
+	}
+	defer func() {
+		if !ok {
+			comRelease(fence)
+		}
+	}()
+
+	probes, err := probeRequiredFormats(d3dDev, hooks)
+	rep.FormatProbes = probes
+	if err != nil {
+		return nil, webgpu.StageDevice, err
+	}
+
+	// Query real adapter metadata when D3D11CreateDevice used synthetic pAdapter=0, WARP.
+	info := cand.info
+	luidLow, luidHigh := cand.luidLow, cand.luidHigh
+	if cand.handle == 0 {
+		if realInfo, lo, hi, qerr := queryDeviceAdapterInfo(d3dDev); qerr == nil {
+			info, luidLow, luidHigh = realInfo, lo, hi
+		}
+	}
+
+	fenceEvent, err := windows.CreateEventEx(nil, nil, 0, eventModifyStateAndSync)
+	if err != nil {
+		return nil, webgpu.StageDevice, fmt.Errorf("CreateEventEx(fence): %w", err)
+	}
+	defer func() {
+		if !ok {
+			_ = windows.CloseHandle(fenceEvent)
+		}
+	}()
+
+	rast, dss, linSamp, nearSamp, err := createDefaultRenderStates(d3dDev)
+	if err != nil {
+		return nil, webgpu.StageDevice, err
+	}
+
+	infoCopy := info
+	rep.Selected = &infoCopy
+	rep.AdapterLUID = fmt.Sprintf("%08x:%08x", uint32(luidHigh), luidLow)
+	rep.UsedWARP = info.Software
+	rep.FeatureLevel = fl
+	rep.ConstantBufferOffsetting = optsData.ConstantBufferOffsetting != 0
+	rep.ConstantBufferPartial = optsData.ConstantBufferPartialUpdate != 0
+
+	dev := &Device{
+		adapterInfo:       info,
+		report:            rep,
+		d3dDev:            d3dDev,
+		d3dCtx:            d3dCtx,
+		d3dCtx4:           ctx4,
+		fence:             fence,
+		fenceEvent:        fenceEvent,
+		rasterizerState:   rast,
+		depthStencilState: dss,
+		linearSampler:     linSamp,
+		nearestSampler:    nearSamp,
+		blendStates:       make(map[blendKey]uintptr, 4),
+		handles:           make(map[uint64]any, 64),
+		hooks:             hooks,
+	}
+	ok = true
+	return dev, webgpu.StageUnknown, nil
+}
+
+func probeRequiredFormats(d3dDev uintptr, hooks *testRuntimeHooks) ([]FormatSupportDiagnostic, error) {
+	blendTarget := d3d11FmtSupTexture2D | d3d11FmtSupRenderTarget | d3d11FmtSupBlendable | d3d11FmtSupShaderSample | d3d11FmtSupShaderLoad
+	r8Target := d3d11FmtSupTexture2D | d3d11FmtSupRenderTarget | d3d11FmtSupBlendable | d3d11FmtSupShaderLoad
+	maskTarget := d3d11FmtSupTexture2D | d3d11FmtSupShaderLoad
+	specs := []struct {
+		format uint32
+		req    uint32
+		name   string
+	}{
+		{dxgiFormatB8G8R8A8Unorm, blendTarget, "BGRA8_UNORM"},
+		{dxgiFormatR8G8B8A8Unorm, blendTarget, "RGBA8_UNORM"},
+		{dxgiFormatR8Unorm, r8Target, "R8_UNORM"},
+		{dxgiFormatR32G32B32A32Float, maskTarget, "RGBA32_FLOAT"},
+	}
+	out := make([]FormatSupportDiagnostic, 0, len(specs))
+	for _, sp := range specs {
+		var sup uint32
+		var hr uint32
+		if hooks != nil && hooks.checkFormatSupport != nil {
+			hr = hooks.checkFormatSupport(d3dDev, sp.format, &sup)
+		} else {
+			hr = devCheckFormatSupport(d3dDev, sp.format, &sup)
+		}
+		ok := int32(hr) >= 0 && (sup&sp.req) == sp.req
+		out = append(out, FormatSupportDiagnostic{
+			Format: sp.format, Support: sup, HRESULT: hr, Required: sp.req, OK: ok,
+		})
+		if !ok {
+			return out, fmt.Errorf("d3d11native: format %s missing required support (hr=%#x sup=%#x req=%#x)", sp.name, hr, sup, sp.req)
+		}
+	}
+	return out, nil
+}
+
+func queryDeviceAdapterInfo(d3dDev uintptr) (webgpu.AdapterInfo, uint32, int32, error) {
+	var dxgiDev uintptr
+	if hr := comQueryInterface(d3dDev, &iidIDXGIDevice, &dxgiDev); int32(hr) < 0 || dxgiDev == 0 {
+		return webgpu.AdapterInfo{}, 0, 0, hrErr("QI(IDXGIDevice)", hr)
+	}
+	defer comRelease(dxgiDev)
+	var ad uintptr
+	if hr := dxgiDeviceGetAdapter(dxgiDev, &ad); int32(hr) < 0 || ad == 0 {
+		return webgpu.AdapterInfo{}, 0, 0, hrErr("IDXGIDevice.GetAdapter", hr)
+	}
+	defer comRelease(ad)
+	var ad1 uintptr
+	if hr := comQueryInterface(ad, &iidIDXGIAdapter1, &ad1); int32(hr) < 0 || ad1 == 0 {
+		return webgpu.AdapterInfo{}, 0, 0, hrErr("QI(IDXGIAdapter1)", hr)
+	}
+	defer comRelease(ad1)
+	cand, err := readDXGIAdapterCandidate(ad1)
+	if err != nil {
+		return webgpu.AdapterInfo{}, 0, 0, err
+	}
+	return cand.info, cand.luidLow, cand.luidHigh, nil
+}
+
+func createDefaultRenderStates(d3dDev uintptr) (rast, dss, linSamp, nearSamp uintptr, err error) {
+	rd := d3d11RasterizerDesc{
+		FillMode:        d3d11FillSolid,
+		CullMode:        d3d11CullNone,
+		DepthClipEnable: 1,
+		ScissorEnable:   1,
+	}
+	if hr := devCreateRasterizerState(d3dDev, &rd, &rast); int32(hr) < 0 || rast == 0 {
+		return 0, 0, 0, 0, hrErr("CreateRasterizerState", hr)
+	}
+	op := d3d11DepthStencilOpDesc{
+		StencilFailOp: d3d11StencilOpKeep, StencilDepthFailOp: d3d11StencilOpKeep,
+		StencilPassOp: d3d11StencilOpKeep, StencilFunc: d3d11ComparisonAlways,
+	}
+	dd := d3d11DepthStencilDesc{
+		DepthEnable: 0, DepthFunc: d3d11ComparisonAlways,
+		StencilReadMask: 0xFF, StencilWriteMask: 0xFF,
+		FrontFace: op, BackFace: op,
+	}
+	if hr := devCreateDepthStencilState(d3dDev, &dd, &dss); int32(hr) < 0 || dss == 0 {
+		comRelease(rast)
+		return 0, 0, 0, 0, hrErr("CreateDepthStencilState", hr)
+	}
+	makeSamp := func(filter uint32) (uintptr, error) {
+		sd := d3d11SamplerDesc{
+			Filter: filter, AddressU: d3d11TexAddressClamp, AddressV: d3d11TexAddressClamp,
+			AddressW: d3d11TexAddressClamp, MaxAnisotropy: 1, ComparisonFunc: d3d11ComparisonNever,
+			MaxLOD: math.MaxFloat32,
+		}
+		var s uintptr
+		if hr := devCreateSamplerState(d3dDev, &sd, &s); int32(hr) < 0 || s == 0 {
+			return 0, hrErr("CreateSamplerState", hr)
+		}
+		return s, nil
+	}
+	linSamp, err = makeSamp(d3d11FilterLinear)
+	if err != nil {
+		comRelease(dss)
+		comRelease(rast)
+		return 0, 0, 0, 0, err
+	}
+	nearSamp, err = makeSamp(d3d11FilterNearest)
+	if err != nil {
+		comRelease(linSamp)
+		comRelease(dss)
+		comRelease(rast)
+		return 0, 0, 0, 0, err
+	}
+	return rast, dss, linSamp, nearSamp, nil
+}
+
+func hrErr(op string, hr uint32) error {
+	return fmt.Errorf("d3d11native: %s failed: %w (%#x)", op, syscall.Errno(hr), hr)
+}
+
+func isDeviceLostHRESULT(hr uint32) bool {
+	switch hr {
+	case dxgiErrorDeviceRemoved, dxgiErrorDeviceReset, dxgiErrorDeviceHung, dxgiErrorDriverIntern:
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *Device) AdapterInfo() webgpu.AdapterInfo { return d.adapterInfo }
+
+func (d *Device) Fault() error {
+	d.faultMu.Lock()
+	err := d.fault
+	d.faultMu.Unlock()
+	return err
+}
+
+func (d *Device) DeviceLost() bool {
+	return d.healthState.Load() == uint32(healthLost)
+}
+
+func (d *Device) hrError(op string, hr uint32) error {
+	return hrErr(op, hr)
+}
+
+func (d *Device) recordFault(err error) {
+	if err == nil {
+		return
+	}
+	d.healthState.CompareAndSwap(uint32(healthHealthy), uint32(healthFaulted))
+	d.faultMu.Lock()
+	if d.fault == nil {
+		d.fault = err
+	}
+	d.faultMu.Unlock()
+}
+
+func (d *Device) recordDeviceLost(err error, reason uint32) {
+	d.removedReason.Store(reason)
+	for {
+		cur := d.healthState.Load()
+		if cur >= uint32(healthLost) {
+			break
+		}
+		if d.healthState.CompareAndSwap(cur, uint32(healthLost)) {
+			break
+		}
+	}
+	d.faultMu.Lock()
+	if d.fault == nil {
+		d.fault = webgpu.ForceStage(webgpu.StageDeviceLost, err)
+	}
+	d.faultMu.Unlock()
+}
+
+func (d *Device) recordHRFault(op string, hr uint32) {
+	if isDeviceLostHRESULT(hr) {
+		reason := d.queryRemovedReason()
+		d.recordDeviceLost(fmt.Errorf("%w (removedReason=%#x)", hrErr(op, hr), reason), reason)
+		return
+	}
+	d.recordFault(hrErr(op, hr))
+}
+
+func (d *Device) queryRemovedReason() uint32 {
+	if d.hooks != nil && d.hooks.getRemovedReason != nil {
+		return d.hooks.getRemovedReason(d.d3dDev)
+	}
+	if d.d3dDev == 0 {
+		return 0
+	}
+	return devGetDeviceRemovedReason(d.d3dDev)
+}
+
+func (d *Device) canOperateLocked(op string) bool {
+	if d.closeState.Load() != uint32(deviceOpen) {
+		return false
+	}
+	if d.DeviceLost() {
+		d.recordFault(webgpu.ForceStage(webgpu.StageDeviceLost, fmt.Errorf("d3d11native: %s after device lost", op)))
+		return false
+	}
+	return true
+}
+
+func (d *Device) insertHandleLocked(obj any) uint64 {
+	d.nextHandle++
+	h := d.nextHandle
+	d.handles[h] = obj
+	return h
+}
+
+func (d *Device) lookupBufferLocked(h webgpu.Buffer) (*bufferRes, bool) {
+	v, ok := d.handles[uint64(h)].(*bufferRes)
+	return v, ok
+}
+
+func (d *Device) lookupTextureLocked(h webgpu.Texture) (*textureRes, bool) {
+	v, ok := d.handles[uint64(h)].(*textureRes)
+	return v, ok
+}
+
+func (d *Device) lookupTextureViewLocked(h webgpu.TextureView) (*textureViewRes, bool) {
+	v, ok := d.handles[uint64(h)].(*textureViewRes)
+	return v, ok
+}
+
+func (d *Device) lookupSamplerLocked(h webgpu.Sampler) (*samplerRes, bool) {
+	v, ok := d.handles[uint64(h)].(*samplerRes)
+	return v, ok
+}
+
+func (d *Device) lookupShaderModuleLocked(h webgpu.ShaderModule) (*shaderModuleRes, bool) {
+	v, ok := d.handles[uint64(h)].(*shaderModuleRes)
+	return v, ok
+}
+
+func (d *Device) lookupBGLLocked(h webgpu.BindGroupLayout) (*bglRes, bool) {
+	v, ok := d.handles[uint64(h)].(*bglRes)
+	return v, ok
+}
+
+func (d *Device) lookupPipelineLayoutLocked(h webgpu.PipelineLayout) (*pipelineLayoutRes, bool) {
+	v, ok := d.handles[uint64(h)].(*pipelineLayoutRes)
+	return v, ok
+}
+
+func (d *Device) lookupBindGroupLocked(h webgpu.BindGroup) (*bindGroupRes, bool) {
+	v, ok := d.handles[uint64(h)].(*bindGroupRes)
+	return v, ok
+}
+
+func (d *Device) lookupPipelineLocked(h webgpu.RenderPipeline) (*renderPipelineRes, bool) {
+	v, ok := d.handles[uint64(h)].(*renderPipelineRes)
+	return v, ok
+}
+
+func (d *Device) lookupEncoderLocked(h webgpu.CommandEncoder) (*encoderRes, bool) {
+	v, ok := d.handles[uint64(h)].(*encoderRes)
+	return v, ok
+}
+
+func (d *Device) lookupPassLocked(h webgpu.RenderPassEncoder) (*renderPassRes, bool) {
+	v, ok := d.handles[uint64(h)].(*renderPassRes)
+	return v, ok
+}
+
+func (d *Device) lookupCmdBufLocked(h webgpu.CommandBuffer) (*cmdBufRes, bool) {
+	v, ok := d.handles[uint64(h)].(*cmdBufRes)
+	return v, ok
+}
+
+func (d *Device) releaseHandle(h uint64) {
+	if h == 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	obj, ok := d.handles[h]
+	if !ok {
+		return
+	}
+	delete(d.handles, h)
+	d.releaseRefLocked(obj)
+}
+
+func (d *Device) releaseRefLocked(obj any) {
+	switch r := obj.(type) {
+	case *bufferRes:
+		if r == nil || r.refs == 0 {
+			return
+		}
+		r.refs--
+		if r.refs == 0 {
+			r.releaseCOM()
+		}
+	case *textureRes:
+		if r == nil || r.refs == 0 {
+			return
+		}
+		r.refs--
+		if r.refs == 0 {
+			r.releaseCOM()
+		}
+	case *textureViewRes:
+		if r == nil || r.refs == 0 {
+			return
+		}
+		r.refs--
+		if r.refs == 0 {
+			comRelease(r.srv)
+			comRelease(r.rtv)
+			r.srv, r.rtv = 0, 0
+			d.releaseRefLocked(r.tex)
+			r.tex = nil
+		}
+	case *samplerRes:
+		if r != nil && r.refs > 0 {
+			r.refs--
+		}
+	case *shaderModuleRes:
+		if r != nil && r.refs > 0 {
+			r.refs--
+		}
+	case *bglRes:
+		if r != nil && r.refs > 0 {
+			r.refs--
+		}
+	case *pipelineLayoutRes:
+		if r == nil || r.refs == 0 {
+			return
+		}
+		r.refs--
+		if r.refs == 0 {
+			for i := range r.count {
+				d.releaseRefLocked(r.groups[i])
+				r.groups[i] = nil
+			}
+		}
+	case *bindGroupRes:
+		if r == nil || r.refs == 0 {
+			return
+		}
+		r.refs--
+		if r.refs == 0 {
+			for i := range r.entryCount {
+				e := &r.entries[i]
+				d.releaseRefLocked(e.buf)
+				d.releaseRefLocked(e.view)
+				d.releaseRefLocked(e.sampler)
+				*e = resolvedBindEntry{}
+			}
+			d.releaseRefLocked(r.layout)
+			r.layout = nil
+		}
+	case *renderPipelineRes:
+		if r == nil || r.refs == 0 {
+			return
+		}
+		r.refs--
+		if r.refs == 0 {
+			r.releaseCOM()
+			d.releaseRefLocked(r.layout)
+			r.layout = nil
+		}
+	case *encoderRes:
+		d.releaseEncoderContentsLocked(r)
+		d.encoderPool = append(d.encoderPool, r)
+	case *renderPassRes:
+		d.releasePassContentsLocked(r)
+		d.passPool = append(d.passPool, r)
+	case *cmdBufRes:
+		d.releaseCmdBufContentsLocked(r)
+		d.cmdBufPool = append(d.cmdBufPool, r)
+	}
+}
+
+func (d *Device) WriteBuffer(handle webgpu.Buffer, offset uint64, data []byte) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.canOperateLocked("WriteBuffer") {
+		return
+	}
+	buf, ok := d.lookupBufferLocked(handle)
+	if !ok {
+		d.recordFault(fmt.Errorf("d3d11native: WriteBuffer invalid buffer %d", handle))
+		return
+	}
+	if buf.role == roleReadbackTicket {
+		d.recordFault(errors.New("d3d11native: WriteBuffer rejects ReadbackTicket buffer"))
+		return
+	}
+	if buf.usage&webgpu.BufferUsageCopyDestination == 0 {
+		d.recordFault(fmt.Errorf("d3d11native: WriteBuffer buffer %d lacks CopyDestination", handle))
+		return
+	}
+	if buf.mappedCount > 0 {
+		d.recordFault(fmt.Errorf("d3d11native: WriteBuffer buffer %d is currently mapped", handle))
+		return
+	}
+	if offset%4 != 0 || len(data)%4 != 0 {
+		d.recordFault(fmt.Errorf("d3d11native: WriteBuffer requires 4-byte alignment (off=%d len=%d)", offset, len(data)))
+		return
+	}
+	if offset > buf.size || uint64(len(data)) > buf.size-offset {
+		d.recordFault(fmt.Errorf("d3d11native: WriteBuffer range [%d+%d] exceeds %d", offset, len(data), buf.size))
+		return
+	}
+	if len(data) == 0 {
+		return
+	}
+	if buf.role == roleUniformDynamic {
+		copy(buf.shadow[offset:], data)
+		var mapped d3d11MappedSubresource
+		if hr := ctxMap(d.d3dCtx, buf.d3dBuf, 0, d3d11MapWriteDiscard, 0, &mapped); int32(hr) < 0 {
+			d.recordHRFault("Map(WRITE_DISCARD)", hr)
+			return
+		}
+		if mapped.PData == 0 {
+			ctxUnmap(d.d3dCtx, buf.d3dBuf, 0)
+			d.recordFault(errors.New("d3d11native: Map(WRITE_DISCARD) returned NULL pData"))
+			return
+		}
+		copy(unsafe.Slice((*byte)(foreignPtr(mapped.PData)), len(buf.shadow)), buf.shadow)
+		ctxUnmap(d.d3dCtx, buf.d3dBuf, 0)
+		d.immediatePending = true
+		return
+	}
+	box := d3d11Box{Left: uint32(offset), Right: uint32(offset + uint64(len(data))), Bottom: 1, Back: 1}
+	ctxUpdateSubresource(d.d3dCtx, buf.d3dBuf, 0, &box, unsafe.Pointer(&data[0]), uint32(len(data)), 0)
+	d.immediatePending = true
+}
+
+func isEmptyExtent(size webgpu.Extent3D) bool {
+	return size.Width == 0 || size.Height == 0 || size.DepthOrArrayLayers == 0
+}
+
+func (d *Device) WriteTexture(dst webgpu.TextureCopy, data []byte, layout webgpu.TextureDataLayout, size webgpu.Extent3D) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.canOperateLocked("WriteTexture") {
+		return
+	}
+	tex, ok := d.lookupTextureLocked(dst.Texture)
+	if !ok {
+		d.recordFault(fmt.Errorf("d3d11native: WriteTexture invalid texture %d", dst.Texture))
+		return
+	}
+	_, bpp, _ := dxgiFormatFor(tex.format)
+	if err := validateWriteTextureArgs(tex, dst.Origin, data, layout, size, bpp); err != nil {
+		d.recordFault(err)
+		return
+	}
+	if isEmptyExtent(size) {
+		return
+	}
+	rowBytes := uint64(size.Width) * uint64(bpp)
+	bytesPerRow := uint64(layout.BytesPerRow)
+	if bytesPerRow == 0 {
+		bytesPerRow = rowBytes
+	}
+	off := layout.Offset
+	// Branch 1: single row or tightly packed (no row padding).
+	if size.Height == 1 || bytesPerRow == rowBytes {
+		box := d3d11Box{
+			Left: dst.Origin.X, Top: dst.Origin.Y,
+			Right: dst.Origin.X + size.Width, Bottom: dst.Origin.Y + size.Height, Back: 1,
+		}
+		ctxUpdateSubresource(d.d3dCtx, tex.d3dTex, 0, &box, unsafe.Pointer(&data[off]), uint32(rowBytes), 0)
+		d.immediatePending = true
+		return
+	}
+	// Branch 2: multiple rows with full trailing padding on the final row.
+	fullBytes := uint64(size.Height) * bytesPerRow
+	if fullBytes/bytesPerRow == uint64(size.Height) && fullBytes <= uint64(len(data))-off {
+		box := d3d11Box{
+			Left: dst.Origin.X, Top: dst.Origin.Y,
+			Right: dst.Origin.X + size.Width, Bottom: dst.Origin.Y + size.Height, Back: 1,
+		}
+		ctxUpdateSubresource(d.d3dCtx, tex.d3dTex, 0, &box, unsafe.Pointer(&data[off]), uint32(bytesPerRow), 0)
+		d.immediatePending = true
+		return
+	}
+	// Branch 3: multiple rows with truncated final row (no trailing padding).
+	// Split into two zero-alloc UpdateSubresource calls so D3D11 never reads past len(data).
+	bodyBox := d3d11Box{
+		Left: dst.Origin.X, Top: dst.Origin.Y,
+		Right: dst.Origin.X + size.Width, Bottom: dst.Origin.Y + size.Height - 1, Back: 1,
+	}
+	ctxUpdateSubresource(d.d3dCtx, tex.d3dTex, 0, &bodyBox, unsafe.Pointer(&data[off]), uint32(bytesPerRow), 0)
+	lastOff := off + uint64(size.Height-1)*bytesPerRow
+	lastBox := d3d11Box{
+		Left: dst.Origin.X, Top: dst.Origin.Y + size.Height - 1,
+		Right: dst.Origin.X + size.Width, Bottom: dst.Origin.Y + size.Height, Back: 1,
+	}
+	ctxUpdateSubresource(d.d3dCtx, tex.d3dTex, 0, &lastBox, unsafe.Pointer(&data[lastOff]), uint32(rowBytes), 0)
+	d.immediatePending = true
+}
+
+func validateWriteTextureArgs(tex *textureRes, origin webgpu.Origin3D, data []byte, layout webgpu.TextureDataLayout, size webgpu.Extent3D, bpp uint32) error {
+	if tex.usage&webgpu.TextureUsageCopyDestination == 0 {
+		return errors.New("d3d11native: WriteTexture destination lacks CopyDestination")
+	}
+	if origin.Z != 0 || size.DepthOrArrayLayers > 1 {
+		return fmt.Errorf("d3d11native: WriteTexture unsupported depth/array origin.Z=%d depth=%d", origin.Z, size.DepthOrArrayLayers)
+	}
+	if origin.X > tex.width || size.Width > tex.width-origin.X ||
+		origin.Y > tex.height || size.Height > tex.height-origin.Y {
+		return fmt.Errorf("d3d11native: WriteTexture region (%d,%d)+(%dx%d) exceeds %dx%d",
+			origin.X, origin.Y, size.Width, size.Height, tex.width, tex.height)
+	}
+	if layout.RowsPerImage != 0 && layout.RowsPerImage < size.Height {
+		return fmt.Errorf("d3d11native: WriteTexture RowsPerImage=%d < Height=%d", layout.RowsPerImage, size.Height)
+	}
+	if layout.Offset > uint64(len(data)) {
+		return fmt.Errorf("d3d11native: WriteTexture offset=%d > len=%d", layout.Offset, len(data))
+	}
+	if isEmptyExtent(size) {
+		return nil
+	}
+	rowBytes := uint64(size.Width) * uint64(bpp)
+	bytesPerRow := uint64(layout.BytesPerRow)
+	if bytesPerRow == 0 {
+		if size.Height > 1 {
+			return fmt.Errorf("d3d11native: WriteTexture BytesPerRow=0 with Height=%d > 1", size.Height)
+		}
+		bytesPerRow = rowBytes
+	}
+	if bytesPerRow < rowBytes {
+		return fmt.Errorf("d3d11native: WriteTexture BytesPerRow=%d < rowBytes=%d", bytesPerRow, rowBytes)
+	}
+	avail := uint64(len(data)) - layout.Offset
+	prevRows := uint64(size.Height - 1)
+	if prevRows > 0 && bytesPerRow > math.MaxUint64/prevRows {
+		return errors.New("d3d11native: WriteTexture stride overflow")
+	}
+	prevBytes := prevRows * bytesPerRow
+	if prevBytes > math.MaxUint64-rowBytes || prevBytes+rowBytes > avail {
+		return fmt.Errorf("d3d11native: WriteTexture data too small (avail=%d < need=%d)", avail, prevBytes+rowBytes)
+	}
+	return nil
+}
+
+func (d *Device) signalAndWaitFenceLocked() error {
+	if d.nextSeq >= math.MaxUint64-1 {
+		err := errors.New("d3d11native: fence sequence exhausted")
+		d.recordDeviceLost(err, d.queryRemovedReason())
+		return err
+	}
+	target := d.nextSeq + 1
+	var sigHR uint32
+	if d.hooks != nil && d.hooks.fenceSignal != nil {
+		sigHR = d.hooks.fenceSignal(d.d3dCtx4, d.fence, target)
+	} else {
+		sigHR = ctx4Signal(d.d3dCtx4, d.fence, target)
+	}
+	if int32(sigHR) < 0 {
+		d.recordHRFault("ID3D11DeviceContext4.Signal", sigHR)
+		return d.Fault()
+	}
+	d.nextSeq = target
+	ctxFlush(d.d3dCtx)
+
+	var evHR uint32
+	if d.hooks != nil && d.hooks.fenceSetEvent != nil {
+		evHR = d.hooks.fenceSetEvent(d.fence, target, uintptr(d.fenceEvent))
+	} else {
+		evHR = fenceSetEventOnCompletion(d.fence, target, uintptr(d.fenceEvent))
+	}
+	if int32(evHR) < 0 {
+		d.recordHRFault("ID3D11Fence.SetEventOnCompletion", evHR)
+		return d.Fault()
+	}
+
+	var waitRes uint32
+	var waitErr error
+	if d.hooks != nil && d.hooks.waitForEvent != nil {
+		waitRes, waitErr = d.hooks.waitForEvent(uintptr(d.fenceEvent), windows.INFINITE)
+	} else {
+		waitRes, waitErr = windows.WaitForSingleObject(d.fenceEvent, windows.INFINITE)
+	}
+	if waitErr != nil || waitRes != waitObject0 {
+		err := fmt.Errorf("d3d11native: WaitForSingleObject(fence) failed (res=%#x err=%w)", waitRes, waitErr)
+		d.recordFault(err)
+		return err
+	}
+
+	var completed uint64
+	if d.hooks != nil && d.hooks.fenceCompleted != nil {
+		completed = d.hooks.fenceCompleted(d.fence)
+	} else {
+		completed = fenceGetCompletedValue(d.fence)
+	}
+	if completed == math.MaxUint64 {
+		reason := d.queryRemovedReason()
+		err := fmt.Errorf("d3d11native: ID3D11Fence.GetCompletedValue returned UINT64_MAX (removedReason=%#x)", reason)
+		d.recordDeviceLost(err, reason)
+		return err
+	}
+	if completed < target {
+		err := fmt.Errorf("d3d11native: fence completed=%d < target=%d", completed, target)
+		d.recordFault(err)
+		return err
+	}
+	d.completedSeq = completed
+	d.immediatePending = false
+	return nil
+}
+
+func (d *Device) WaitIdle() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closeState.Load() != uint32(deviceOpen) || d.DeviceLost() {
+		return
+	}
+	if d.immediatePending || d.nextSeq > d.completedSeq {
+		_ = d.signalAndWaitFenceLocked()
+	}
+}
+
+func (d *Device) Close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closeState.Load() != uint32(deviceOpen) {
+		return
+	}
+	d.closeState.Store(uint32(deviceClosingDraining))
+	// Stage 1A is synchronous (no background waiter goroutine yet), so drop handle
+	// table refs immediately and either finish closing or wait for active MapRead nodes.
+	for h, obj := range d.handles {
+		delete(d.handles, h)
+		d.releaseRefLocked(obj)
+	}
+	if d.reading == nil {
+		d.finishCloseLocked()
+		return
+	}
+	d.closeState.Store(uint32(deviceClosingAwaitingReads))
+}
+
+func (d *Device) finishCloseLocked() {
+	if d.closeState.Load() == uint32(deviceClosed) {
+		return
+	}
+	for k, bs := range d.blendStates {
+		comRelease(bs)
+		delete(d.blendStates, k)
+	}
+	comRelease(d.nearestSampler)
+	comRelease(d.linearSampler)
+	comRelease(d.depthStencilState)
+	comRelease(d.rasterizerState)
+	d.nearestSampler, d.linearSampler, d.depthStencilState, d.rasterizerState = 0, 0, 0, 0
+	if d.fenceEvent != 0 {
+		_ = windows.CloseHandle(d.fenceEvent)
+		d.fenceEvent = 0
+	}
+	comRelease(d.fence)
+	comRelease(d.d3dCtx4)
+	comRelease(d.d3dCtx)
+	comRelease(d.d3dDev)
+	d.fence, d.d3dCtx4, d.d3dCtx, d.d3dDev = 0, 0, 0, 0
+	d.readbackScratch = nil
+	d.encoderPool = nil
+	d.passPool = nil
+	d.cmdBufPool = nil
+	d.closeState.Store(uint32(deviceClosed))
+}
+
+func (d *Device) MapRead(handle webgpu.Buffer, offset, size uint64, done func([]byte, error)) {
+	if done == nil {
+		return
+	}
+	d.mu.Lock()
+	if !d.canOperateLocked("MapRead") {
+		err := d.Fault()
+		if err == nil {
+			err = errors.New("d3d11native: MapRead on closed device")
+		}
+		d.mu.Unlock()
+		done(nil, err)
+		return
+	}
+	buf, ok := d.lookupBufferLocked(handle)
+	if !ok || buf.role != roleReadbackTicket {
+		err := fmt.Errorf("d3d11native: MapRead invalid or non-readback buffer %d", handle)
+		d.recordFault(err)
+		d.mu.Unlock()
+		done(nil, err)
+		return
+	}
+	if buf.mappedCount > 0 {
+		err := fmt.Errorf("d3d11native: MapRead re-entrant map on buffer %d", handle)
+		d.recordFault(err)
+		d.mu.Unlock()
+		done(nil, err)
+		return
+	}
+	if offset > buf.size || size > buf.size-offset {
+		err := fmt.Errorf("d3d11native: MapRead range [%d+%d] exceeds %d", offset, size, buf.size)
+		d.recordFault(err)
+		d.mu.Unlock()
+		done(nil, err)
+		return
+	}
+	if d.immediatePending || d.nextSeq > d.completedSeq {
+		if err := d.signalAndWaitFenceLocked(); err != nil {
+			d.mu.Unlock()
+			done(nil, err)
+			return
+		}
+	}
+
+	node := &mappedReadNode{next: d.reading, buf: buf}
+	d.reading = node
+	buf.addRef()
+	buf.mappedCount++
+
+	finishNode := func() {
+		d.mu.Lock()
+		d.unlinkMappedReadLocked(node)
+		buf.mappedCount--
+		d.releaseRefLocked(buf)
+		if d.closeState.Load() == uint32(deviceClosingAwaitingReads) && d.reading == nil {
+			d.finishCloseLocked()
+		}
+		d.mu.Unlock()
+	}
+
+	if size == 0 || buf.stagingTex == 0 {
+		d.mu.Unlock()
+		defer finishNode()
+		var out []byte
+		if size > 0 {
+			out = make([]byte, size)
+		}
+		done(out, nil)
+		return
+	}
+	d.mapReadStagingLocked(buf, offset, size, done, finishNode)
+}
+
+func (d *Device) mapReadStagingLocked(buf *bufferRes, offset, size uint64, done func([]byte, error), finishNode func()) {
+	meta := buf.stagingMeta
+	if offset+size > meta.totalBytes {
+		err := fmt.Errorf("d3d11native: MapRead range [%d+%d] exceeds staging bytes %d", offset, size, meta.totalBytes)
+		d.recordFault(err)
+		d.mu.Unlock()
+		finishNode()
+		done(nil, err)
+		return
+	}
+	var mapped d3d11MappedSubresource
+	if hr := ctxMap(d.d3dCtx, buf.stagingTex, 0, d3d11MapRead, 0, &mapped); int32(hr) < 0 || mapped.PData == 0 {
+		d.recordHRFault("Map(staging READ)", hr)
+		err := d.Fault()
+		d.mu.Unlock()
+		finishNode()
+		done(nil, err)
+		return
+	}
+	directOK := meta.dstOffset == 0 &&
+		(meta.height == 1 || mapped.RowPitch == meta.dstBytesPerRow) &&
+		offset+size <= uint64(mapped.RowPitch)*uint64(meta.height)
+	if directOK {
+		base := unsafe.Slice((*byte)(foreignPtr(mapped.PData)), int(offset+size))
+		slice := base[offset : offset+size]
+		d.mu.Unlock()
+		defer func() {
+			d.mu.Lock()
+			ctxUnmap(d.d3dCtx, buf.stagingTex, 0)
+			d.mu.Unlock()
+			finishNode()
+		}()
+		done(slice, nil)
+		return
+	}
+
+	// Unpack into scratch (or local slice if scratch is already borrowed by a nested MapRead).
+	usingScratch := !d.readbackScratchInUse
+	var dst []byte
+	if usingScratch {
+		d.readbackScratchInUse = true
+		if uint64(cap(d.readbackScratch)) < size {
+			d.readbackScratch = make([]byte, size)
+		} else {
+			d.readbackScratch = d.readbackScratch[:size]
+		}
+		dst = d.readbackScratch
+	} else {
+		dst = make([]byte, size)
+	}
+	unpackStagingToBuffer(dst, unsafe.Slice((*byte)(foreignPtr(mapped.PData)), int(uint64(mapped.RowPitch)*uint64(meta.height))), mapped.RowPitch, meta, offset)
+	// Unmap immediately before invoking the re-entrant callback.
+	ctxUnmap(d.d3dCtx, buf.stagingTex, 0)
+	d.mu.Unlock()
+	defer func() {
+		if usingScratch {
+			d.mu.Lock()
+			d.readbackScratchInUse = false
+			d.mu.Unlock()
+		}
+		finishNode()
+	}()
+	done(dst, nil)
+}
+
+func unpackStagingToBuffer(dst, src []byte, stagingRowPitch uint32, meta stagingMeta, offset uint64) {
+	clear(dst)
+	dstBPR := uint64(meta.dstBytesPerRow)
+	rowLen := uint64(meta.rowBytes)
+	end := offset + uint64(len(dst))
+	for y := range uint64(meta.height) {
+		rowStart := meta.dstOffset + y*dstBPR
+		rowEnd := rowStart + rowLen
+		lo := max(rowStart, offset)
+		hi := min(rowEnd, end)
+		if lo >= hi {
+			continue
+		}
+		srcBase := y*uint64(stagingRowPitch) + (lo - rowStart)
+		n := hi - lo
+		copy(dst[lo-offset:lo-offset+n], src[srcBase:srcBase+n])
+	}
+}
+
+func (d *Device) unlinkMappedReadLocked(target *mappedReadNode) {
+	prev := &d.reading
+	for cur := *prev; cur != nil; cur = cur.next {
+		if cur == target {
+			*prev = cur.next
+			cur.next = nil
+			return
+		}
+		prev = &cur.next
+	}
+}
+
+// Keep runtime.LockOSThread referenced only where callers enforce single-thread affinity.
+var _ = runtime.LockOSThread

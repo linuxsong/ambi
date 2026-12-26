@@ -471,6 +471,7 @@ func (c *ruleChecker) checkGPURules(p *pkgInfo) {
 				gpuPkg+"/webgputest",
 				gpuPkg+"/metalnative",
 				gpuPkg+"/vulkannative",
+				gpuPkg+"/d3d11native",
 			)
 		}, "renderer and interface are backend-independent")
 	}
@@ -504,6 +505,7 @@ func (c *ruleChecker) checkGPURules(p *pkgInfo) {
 
 	c.checkMetalAndWgpuUsers(p)
 	c.checkVulkanRules(p)
+	c.checkD3D11Rules(p)
 }
 
 func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
@@ -645,6 +647,46 @@ func (c *ruleChecker) checkVulkanRules(p *pkgInfo) {
 	c.forbidDeps(p, func(dep string) bool {
 		return matchesTree(dep, gpuPkg+"/vulkannative")
 	}, "default build must not depend on vulkannative")
+}
+
+func (c *ruleChecker) checkD3D11Rules(p *pkgInfo) {
+	ip := p.ImportPath
+	isD3D11Tag := c.spec.tags == "ambi_d3d11_native" || c.spec.tags == "ambi_metrics,ambi_d3d11_native"
+	if c.spec.target.isWindowsDesktop() {
+		if ip == gpuPkg+"/d3d11native" {
+			c.onlyAllowed(p, func(imp string) bool {
+				return isStdlib(imp) || imp == gpuPkg+"/webgpu" ||
+					imp == modPrefix+"/internal/platform" || imp == "golang.org/x/sys/windows"
+			}, "native D3D11 backend depends on stdlib, webgpu, platform and x/sys/windows only")
+		}
+		if isD3D11Tag {
+			if ip != gpuPkg+"/wgpunative" && ip != modPrefix+"/internal/cmd/gpu-device-cost" {
+				c.forbidDeps(p, func(dep string) bool {
+					return matchesTree(dep, gpuPkg+"/wgpunative")
+				}, c.spec.tags+" packages outside gpu-device-cost must not depend on wgpunative")
+			}
+			if matchesTree(ip, modPrefix+"/core") {
+				c.forbidTestImports(p, func(imp string) bool {
+					return matchesTree(imp, gpuPkg+"/wgpunative")
+				}, c.spec.tags+" core tests must not import wgpunative")
+			}
+			if ip != modPrefix+"/core" {
+				c.forbidImports(p, func(imp string) bool {
+					return matchesTree(imp, gpuPkg+"/d3d11native")
+				}, "only core assembles d3d11native under "+c.spec.tags)
+			}
+		}
+	} else if ip == gpuPkg+"/d3d11native" {
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) || imp == gpuPkg+"/webgpu"
+		}, "non-windows D3D11 stub depends on webgpu only")
+	}
+
+	if !isD3D11Tag && ip != gpuPkg+"/d3d11native" {
+		c.forbidDeps(p, func(dep string) bool {
+			return matchesTree(dep, gpuPkg+"/d3d11native")
+		}, "default build must not depend on d3d11native")
+	}
 }
 
 func (c *ruleChecker) checkMobileAndInputRules(p *pkgInfo) {
@@ -864,6 +906,7 @@ func isDesktopBackendOrPurego(dep string) bool {
 		gpuPkg+"/wgpunative",
 		gpuPkg+"/metalnative",
 		gpuPkg+"/vulkannative",
+		gpuPkg+"/d3d11native",
 		modPrefix+"/internal/platform/darwin",
 		modPrefix+"/internal/platform/x11",
 		modPrefix+"/internal/platform/wayland",

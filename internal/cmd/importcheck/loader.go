@@ -42,11 +42,16 @@ func (t target) isLinuxDesktop() bool {
 	return t.goos == "linux" && (t.goarch == "amd64" || t.goarch == "arm64")
 }
 
+func (t target) isWindowsDesktop() bool {
+	return t.goos == "windows" && (t.goarch == "amd64" || t.goarch == "arm64")
+}
+
 var matrixTargets = []target{
 	{goos: "darwin", goarch: "arm64"},
 	{goos: "linux", goarch: "amd64"},
 	{goos: "linux", goarch: "arm64"},
 	{goos: "windows", goarch: "amd64"},
+	{goos: "windows", goarch: "arm64"},
 	{goos: "js", goarch: "wasm"},
 	{goos: "android", goarch: "arm64"},
 	{goos: "ios", goarch: "arm64"},
@@ -99,6 +104,9 @@ func buildLoadSpecs() []loadSpec {
 		tags := []string{"", "ambi_dev", "ambi_metrics"}
 		if t.isDarwinArm64() {
 			tags = append(tags, "ambi_metal_native", "ambi_metrics,ambi_metal_native")
+		}
+		if t.isWindowsDesktop() {
+			tags = append(tags, "ambi_d3d11_native", "ambi_metrics,ambi_d3d11_native")
 		}
 		for _, tag := range tags {
 			specs = append(specs, loadSpec{target: t, tags: tag, cgoEnabled: "0"})

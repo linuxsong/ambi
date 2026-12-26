@@ -98,6 +98,7 @@ type Backend uint32
 // Backend IDs keep the adapter diagnostics printed by the desktop renderer.
 const (
 	BackendUndefined Backend = 0
+	BackendD3D11     Backend = 3
 	BackendD3D12     Backend = 4
 	BackendMetal     Backend = 5
 	BackendVulkan    Backend = 6
@@ -106,6 +107,8 @@ const (
 // String returns the human-readable backend name.
 func (b Backend) String() string {
 	switch b {
+	case BackendD3D11:
+		return "D3D11"
 	case BackendD3D12:
 		return "D3D12"
 	case BackendMetal:
@@ -155,7 +158,7 @@ type ShaderModuleDescriptor struct{ Label, Code string }
 // RenderPipelineDescriptor describes a triangle-list pipeline with one
 // instanced vertex buffer of Float32x4 attributes and additive blending.
 // Alpha uses One and OneMinusSourceAlpha. Color uses SourceFactor and
-// OneMinusSourceAlpha. When Layout is zero, the layout is inferred from the shader.
+// OneMinusSourceAlpha. Layout must be a valid non-zero PipelineLayout.
 // When ArrayStride is zero and Attributes is empty, no vertex buffer is bound.
 type RenderPipelineDescriptor struct {
 	Label                      string

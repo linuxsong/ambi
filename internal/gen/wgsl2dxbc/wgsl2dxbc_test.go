@@ -1,0 +1,346 @@
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func buildTestDXBC(chunks []struct {
+	fourCC string
+	data   []byte
+}) []byte {
+	hdrLen := dxbcHeaderSize + len(chunks)*4
+	total := hdrLen
+	for _, ch := range chunks {
+		total += 8 + len(ch.data)
+	}
+	out := make([]byte, total)
+	copy(out[:4], dxbcMagic)
+	binary.LittleEndian.PutUint32(out[20:24], 1)
+	binary.LittleEndian.PutUint32(out[24:28], uint32(total))
+	binary.LittleEndian.PutUint32(out[28:32], uint32(len(chunks)))
+	off := hdrLen
+	for i, ch := range chunks {
+		binary.LittleEndian.PutUint32(out[dxbcHeaderSize+i*4:], uint32(off))
+		copy(out[off:off+4], ch.fourCC)
+		binary.LittleEndian.PutUint32(out[off+4:off+8], uint32(len(ch.data)))
+		copy(out[off+8:], ch.data)
+		off += 8 + len(ch.data)
+	}
+	return out
+}
+
+func buildTestSigChunk(elems []sigElement) []byte {
+	tableLen := 8 + len(elems)*24
+	var strBuf bytes.Buffer
+	offsets := make([]uint32, len(elems))
+	for i, el := range elems {
+		offsets[i] = uint32(tableLen + strBuf.Len())
+		strBuf.WriteString(el.SemanticName)
+		strBuf.WriteByte(0)
+	}
+	for strBuf.Len()%4 != 0 {
+		strBuf.WriteByte(0)
+	}
+	out := make([]byte, tableLen+strBuf.Len())
+	binary.LittleEndian.PutUint32(out[0:4], uint32(len(elems)))
+	binary.LittleEndian.PutUint32(out[4:8], 8)
+	for i, el := range elems {
+		base := 8 + i*24
+		binary.LittleEndian.PutUint32(out[base:base+4], offsets[i])
+		binary.LittleEndian.PutUint32(out[base+4:base+8], el.SemanticIndex)
+		binary.LittleEndian.PutUint32(out[base+8:base+12], el.SystemValueType)
+		binary.LittleEndian.PutUint32(out[base+12:base+16], el.ComponentType)
+		binary.LittleEndian.PutUint32(out[base+16:base+20], el.Register)
+		out[base+20] = el.Mask
+		out[base+21] = el.ReadWriteMask
+	}
+	copy(out[tableLen:], strBuf.Bytes())
+	return out
+}
+
+func buildTestSHEX(progType uint32, body []uint32) []byte {
+	words := make([]uint32, 2+len(body))
+	words[0] = (progType << 16) | (5 << 4)
+	words[1] = uint32(len(words))
+	copy(words[2:], body)
+	out := make([]byte, len(words)*4)
+	for i, w := range words {
+		binary.LittleEndian.PutUint32(out[i*4:], w)
+	}
+	return out
+}
+
+func makeDeclInst(op, opType, dim, reg uint32, extra ...uint32) []uint32 {
+	// Operand token: indexDim in bits [21:20], operandType in bits [19:12], idx0Rep=0 (imm32).
+	opTok := (dim << 20) | (opType << 12)
+	length := uint32(3 + len(extra))
+	tok0 := (length << 24) | op
+	inst := make([]uint32, 0, length)
+	inst = append(inst, tok0, opTok, reg)
+	inst = append(inst, extra...)
+	return inst
+}
+
+func buildTestRDEF(progType uint16, cbName string, cbBytes uint32, bindName string, bindType, bindPoint, bindCount uint32, bindStructSize uint32) []byte {
+	cbCount := uint32(0)
+	if cbName != "" {
+		cbCount = 1
+	}
+	cbOff := uint32(60)
+	bindOff := cbOff + cbCount*rdefBufferSizeSM50
+	strOff := bindOff + rdefBindSizeSM50
+	var strs bytes.Buffer
+	cbNameOff := uint32(0)
+	if cbName != "" {
+		cbNameOff = strOff + uint32(strs.Len())
+		strs.WriteString(cbName)
+		strs.WriteByte(0)
+	}
+	bindNameOff := strOff + uint32(strs.Len())
+	strs.WriteString(bindName)
+	strs.WriteByte(0)
+	for strs.Len()%4 != 0 {
+		strs.WriteByte(0)
+	}
+	out := make([]byte, int(strOff)+strs.Len())
+	binary.LittleEndian.PutUint32(out[0:4], cbCount)
+	binary.LittleEndian.PutUint32(out[4:8], cbOff)
+	binary.LittleEndian.PutUint32(out[8:12], 1)
+	binary.LittleEndian.PutUint32(out[12:16], bindOff)
+	out[16] = 0
+	out[17] = 5
+	binary.LittleEndian.PutUint16(out[18:20], progType)
+	copy(out[28:32], rd11Magic)
+	binary.LittleEndian.PutUint32(out[32:36], 60)
+	binary.LittleEndian.PutUint32(out[36:40], rdefBufferSizeSM50)
+	binary.LittleEndian.PutUint32(out[40:44], bindStructSize)
+	binary.LittleEndian.PutUint32(out[44:48], 40)
+	binary.LittleEndian.PutUint32(out[48:52], 36)
+	if cbCount == 1 {
+		binary.LittleEndian.PutUint32(out[cbOff:cbOff+4], cbNameOff)
+		binary.LittleEndian.PutUint32(out[cbOff+12:cbOff+16], cbBytes)
+	}
+	binary.LittleEndian.PutUint32(out[bindOff:bindOff+4], bindNameOff)
+	binary.LittleEndian.PutUint32(out[bindOff+4:bindOff+8], bindType)
+	binary.LittleEndian.PutUint32(out[bindOff+20:bindOff+24], bindPoint)
+	binary.LittleEndian.PutUint32(out[bindOff+24:bindOff+28], bindCount)
+	copy(out[strOff:], strs.Bytes())
+	return out
+}
+
+func TestLayer1ReflectionValidationAndNegatives(t *testing.T) {
+	contract := expectedModuleContracts["vertex:vs_glyph"]
+	valid := []byte(`{
+		"entryPoints": [{"name":"vs_glyph","mode":"vert"}],
+		"inputs": [
+			{"type":"vec4","name":"a","location":0},
+			{"type":"vec4","name":"b","location":1},
+			{"type":"vec4","name":"c","location":2}
+		],
+		"ubos": [{"type":"_16","name":"_16_15","block_size":16,"set":0,"binding":0}]
+	}`)
+	bindings, err := validateLayer1Reflection(contract, valid)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(bindings) != 1 || bindings[0].ReflectName != "_16_15" || bindings[0].Register != "b0" {
+		t.Fatalf("unexpected bindings: %+v", bindings)
+	}
+
+	negatives := []struct {
+		name string
+		json string
+		want string
+	}{
+		{"wrong_entry", `{"entryPoints":[{"name":"other","mode":"vert"}]}`, "unexpected entry point"},
+		{"wrong_input_count", `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[]}`, "inputs len=0"},
+		{"unexpected_ssbo", `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"ssbos":[{"name":"s"}]}`, "unexpected ssbos"},
+		{"small_cb", `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"ubos":[{"name":"_16_15","block_size":8,"set":0,"binding":0}]}`, "block_size=8"},
+		{"empty_name", `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"ubos":[{"name":"","block_size":16,"set":0,"binding":0}]}`, "empty reflect name"},
+		{"wrong_slot", `{"entryPoints":[{"name":"vs_glyph","mode":"vert"}],"inputs":[{"type":"vec4","location":0},{"type":"vec4","location":1},{"type":"vec4","location":2}],"ubos":[{"name":"_16_15","block_size":16,"set":0,"binding":9}]}`, "missing expected resource"},
+	}
+	for _, tc := range negatives {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := validateLayer1Reflection(contract, []byte(tc.json))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got err=%v, want substring %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSHEXDecoderCustomDataAndForbiddenOpcodes(t *testing.T) {
+	contract := expectedModuleContracts["vertex:vs_glyph"]
+	var body []uint32
+	// CUSTOMDATA=53 with length=4 (includes payload words).
+	body = append(body, d3d10OpcodeCustomData, 4, 0x1234, 0x5678)
+	// dcl_constantbuffer cb0[1] (dim=2, opType=6, reg=0, size=1).
+	body = append(body, makeDeclInst(d3d10OpcodeDclConstantBuffer, d3d10OperandTypeCBuffer, 2, 0, 1)...)
+	// ret (opcode 62, len 1)
+	body = append(body, (1<<24)|62)
+
+	regs, err := decodeSHEXRegisters(contract, buildTestSHEX(shexProgramVS, body))
+	if err != nil {
+		t.Fatalf("valid SHEX failed: %v", err)
+	}
+	if !slices.Equal(regs, []string{"b0"}) {
+		t.Fatalf("got regs %v, want [b0]", regs)
+	}
+
+	// All 7 forbidden resource declaration opcodes (156..162) must fail closed.
+	for op := d3d11OpcodeDclUAVTyped; op <= d3d11OpcodeDclResourceStructure; op++ {
+		bad := append([]uint32{(1 << 24) | op}, (1<<24)|62)
+		_, err := decodeSHEXRegisters(contract, buildTestSHEX(shexProgramVS, bad))
+		if err == nil || !strings.Contains(err.Error(), "forbidden SHEX") {
+			t.Fatalf("opcode %d: got err=%v, want forbidden SHEX error", op, err)
+		}
+	}
+
+	// Verify PS SHEX header and dcl_resource/dcl_sampler decoding too.
+	psContract := expectedModuleContracts["fragment:fs_image"]
+	var psBody []uint32
+	psBody = append(psBody, makeDeclInst(d3d10OpcodeDclResource, d3d10OperandTypeResource, 1, 0)...)
+	psBody = append(psBody, makeDeclInst(d3d10OpcodeDclResource, d3d10OperandTypeResource, 1, 1)...)
+	psBody = append(psBody, makeDeclInst(d3d10OpcodeDclSampler, d3d10OperandTypeSampler, 1, 1)...)
+	psBody = append(psBody, (1<<24)|62)
+	psRegs, err := decodeSHEXRegisters(psContract, buildTestSHEX(shexProgramPS, psBody))
+	if err != nil {
+		t.Fatalf("valid PS SHEX failed: %v", err)
+	}
+	if !slices.Equal(psRegs, []string{"s1", "t0", "t1"}) {
+		t.Fatalf("got PS regs %v, want [s1 t0 t1]", psRegs)
+	}
+
+	// Unknown opcode > maxValidSM50Opcode must fail closed.
+	if _, err := decodeSHEXRegisters(contract, buildTestSHEX(shexProgramVS, []uint32{(1 << 24) | (maxValidSM50Opcode + 1)})); err == nil || !strings.Contains(err.Error(), "unknown SM 5.0 opcode") {
+		t.Fatalf("expected unknown opcode failure, got %v", err)
+	}
+
+	// Truncated CUSTOMDATA length and overflowing CUSTOMDATA must fail closed.
+	if _, err := decodeSHEXRegisters(contract, buildTestSHEX(shexProgramVS, []uint32{d3d10OpcodeCustomData})); err == nil || !strings.Contains(err.Error(), "truncated CUSTOMDATA") {
+		t.Fatalf("expected truncated CUSTOMDATA error, got %v", err)
+	}
+	if _, err := decodeSHEXRegisters(contract, buildTestSHEX(shexProgramVS, []uint32{d3d10OpcodeCustomData, 1})); err == nil || !strings.Contains(err.Error(), "invalid CUSTOMDATA") {
+		t.Fatalf("expected invalid CUSTOMDATA error, got %v", err)
+	}
+	if _, err := decodeSHEXRegisters(contract, buildTestSHEX(shexProgramVS, []uint32{d3d10OpcodeCustomData, 99})); err == nil || !strings.Contains(err.Error(), "overflows SHEX") {
+		t.Fatalf("expected overflow error, got %v", err)
+	}
+}
+
+func TestDXBCContainerAllowlistRDEFAndSignatureLink(t *testing.T) {
+	vsContract := expectedModuleContracts["vertex:vs_glyph"]
+	isgn := buildTestSigChunk([]sigElement{
+		{SemanticName: "TEXCOORD", SemanticIndex: 0, SystemValueType: d3dNameUndefined, ComponentType: d3dComponentFloat32, Mask: 0xF},
+		{SemanticName: "TEXCOORD", SemanticIndex: 1, SystemValueType: d3dNameUndefined, ComponentType: d3dComponentFloat32, Mask: 0xF},
+		{SemanticName: "TEXCOORD", SemanticIndex: 2, SystemValueType: d3dNameUndefined, ComponentType: d3dComponentFloat32, Mask: 0xF},
+		{SemanticName: "SV_VertexID", SemanticIndex: 0, SystemValueType: d3dNameVertexID, ComponentType: d3dComponentUint32, Mask: 0x1},
+	})
+	osgn := buildTestSigChunk([]sigElement{
+		{SemanticName: "TEXCOORD", SemanticIndex: 0, SystemValueType: d3dNameUndefined, ComponentType: d3dComponentFloat32, Mask: 0xF},
+		{SemanticName: "SV_Position", SemanticIndex: 0, SystemValueType: d3dNamePosition, ComponentType: d3dComponentFloat32, Mask: 0xF},
+	})
+	shex := buildTestSHEX(shexProgramVS, append(makeDeclInst(d3d10OpcodeDclConstantBuffer, d3d10OperandTypeCBuffer, 2, 0, 1), (1<<24)|62))
+
+	validDXBC := buildTestDXBC([]struct {
+		fourCC string
+		data   []byte
+	}{
+		{"ISGN", isgn},
+		{"OSGN", osgn},
+		{"SHEX", shex},
+	})
+	gotISGN, gotOSGN, gotRegs, err := validateStrippedDXBC(vsContract, validDXBC)
+	if err != nil {
+		t.Fatalf("valid stripped DXBC rejected: %v", err)
+	}
+	if !slices.Equal(gotRegs, []string{"b0"}) || len(gotISGN) != 4 || len(gotOSGN) != 2 {
+		t.Fatalf("unexpected decoded DXBC result: regs=%v isgn=%d osgn=%d", gotRegs, len(gotISGN), len(gotOSGN))
+	}
+
+	// Extra RDEF/STAT chunk violates strict [ISGN SHEX OSGN] allowlist.
+	extraChunk := buildTestDXBC([]struct {
+		fourCC string
+		data   []byte
+	}{
+		{"RDEF", buildTestRDEF(rdefProgramVS, "_16_15", 16, "_16_15", d3dSITBuffer, 0, 1, rdefBindSizeSM50)},
+		{"ISGN", isgn},
+		{"OSGN", osgn},
+		{"SHEX", shex},
+	})
+	if _, _, _, err := validateStrippedDXBC(vsContract, extraChunk); err == nil || !strings.Contains(err.Error(), "ISGN SHEX OSGN") {
+		t.Fatalf("expected chunk allowlist rejection, got %v", err)
+	}
+
+	// Unstripped RDEF validation matches reflectName and rejects mismatched name or SM 5.1 bindSize.
+	bindings := []reflectedBinding{{Set: 0, Binding: 0, Role: "viewport", Kind: resKindCBuffer, Register: "b0", BindPoint: 0, ReflectName: "_16_15", MinCBBytes: 16}}
+	if err := validateUnstrippedRDEF(vsContract, bindings, extraChunk); err != nil {
+		t.Fatalf("valid RDEF rejected: %v", err)
+	}
+	badRDEF := buildTestDXBC([]struct {
+		fourCC string
+		data   []byte
+	}{
+		{"RDEF", buildTestRDEF(rdefProgramVS, "_wrong", 16, "_wrong", d3dSITBuffer, 0, 1, rdefBindSizeSM50)},
+	})
+	if err := validateUnstrippedRDEF(vsContract, bindings, badRDEF); err == nil || !strings.Contains(err.Error(), "unexpected binding name") {
+		t.Fatalf("expected reflectName mismatch rejection, got %v", err)
+	}
+
+	// SV_InstanceID must be rejected in VS ISGN.
+	instISGN := []sigElement{{SemanticName: "SV_InstanceID", SystemValueType: d3dNameInstanceID, ComponentType: d3dComponentUint32, Mask: 0x1}}
+	if err := validateVertexISGN("vertex:vs_glyph", instISGN, 0); err == nil || !strings.Contains(err.Error(), "SV_InstanceID") {
+		t.Fatalf("expected SV_InstanceID rejection, got %v", err)
+	}
+
+	// PS ISGN subset check: succeeds when covered, fails when missing or under-masked.
+	psGood := []sigElement{{SemanticName: "TEXCOORD", SemanticIndex: 0, SystemValueType: d3dNameUndefined, ComponentType: d3dComponentFloat32, Mask: 0x3}}
+	if err := validatePipelineSignatureLink("quad", gotOSGN, psGood); err != nil {
+		t.Fatalf("subset PS ISGN rejected: %v", err)
+	}
+	psMissing := []sigElement{{SemanticName: "TEXCOORD", SemanticIndex: 9, SystemValueType: d3dNameUndefined, ComponentType: d3dComponentFloat32, Mask: 0x1}}
+	if err := validatePipelineSignatureLink("quad", gotOSGN, psMissing); err == nil || !strings.Contains(err.Error(), "not covered by VS OSGN") {
+		t.Fatalf("expected missing semantic link failure, got %v", err)
+	}
+}
+
+func TestParseDisassemblyRegisters(t *testing.T) {
+	asm := `
+// Generated by Microsoft HLSL Shader Compiler
+ps_5_0
+dcl_constantbuffer CB0[1], immediateIndexed
+dcl_sampler s1, mode_default
+dcl_resource_texture2d (float,float,float,float) t0
+dcl_resource_texture2d (float,float,float,float) t1
+ret
+`
+	regs, err := parseDisassemblyRegisters(asm)
+	if err != nil {
+		t.Fatalf("parseDisassemblyRegisters failed: %v", err)
+	}
+	if !slices.Equal(regs, []string{"b0", "s1", "t0", "t1"}) {
+		t.Fatalf("got %v, want [b0 s1 t0 t1]", regs)
+	}
+	if _, err := parseDisassemblyRegisters("dcl_uav_typed_texture2d (float,float,float,float) u0\n"); err == nil {
+		t.Fatal("expected forbidden declaration rejection")
+	}
+}
+
+func TestCheckDXBCSyncRealRepoAssetsIfPresent(t *testing.T) {
+	root, err := findRepoRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(dxbcManifestRel))); os.IsNotExist(err) {
+		t.Skip("dxbc_manifest.json not yet generated")
+	}
+	if err := checkDXBCSync(os.DirFS(root)); err != nil {
+		t.Fatalf("checkDXBCSync failed: %v", err)
+	}
+}

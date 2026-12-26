@@ -225,8 +225,7 @@ type editableResolvedSig struct {
 	textRev        uint64
 	sel            TextSelection
 	aff            text.Affinity
-	focused        bool
-	winActive      bool
+	activeFocus    bool
 	contentW       float32
 	contentH       float32
 	scale          float32
@@ -709,7 +708,7 @@ func computeSingleLineScrollX(
 	contentRect Rect,
 	scale float32,
 	textAlign Align,
-	focused, winActive, hidden, redacted bool,
+	activeFocus, hidden, redacted bool,
 ) (originX, frameScrollX float32) {
 	contentW := max(contentRect.Width, 0)
 	caretX := line.CaretXAffinity(projFocus, aff) / scale
@@ -721,7 +720,7 @@ func computeSingleLineScrollX(
 		alignOff := alignedLineOffsetX(availForText, textW, textAlign, line.RightToLeft)
 		return contentRect.X + alignOff - extentMin, 0
 	}
-	if !focused || !winActive || hidden || redacted {
+	if !activeFocus || hidden || redacted {
 		if line.RightToLeft {
 			return contentRect.X + contentW - extentMax, 0
 		}
@@ -816,7 +815,7 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 	contentRect := editableContentRect(n)
 	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
 	focused := n.flags&flagHasFocus != 0
-	winActive := p.windowActive()
+	activeFocus := focused && p.windowActive()
 	multi := ec.spec.LineLimits.isMulti()
 	hasPlaceholder := ec.state.text == "" && ec.spec.Placeholder != ""
 	maxWidthPx := float32(0)
@@ -829,8 +828,7 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 		textRev:        ec.state.textRev,
 		sel:            ec.state.sel,
 		aff:            ec.state.affinity,
-		focused:        focused,
-		winActive:      winActive,
+		activeFocus:    activeFocus,
 		contentW:       contentRect.Width,
 		contentH:       contentRect.Height,
 		scale:          scale,
@@ -863,8 +861,7 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 				contentRect,
 				scale,
 				ec.textAlign,
-				focused,
-				winActive,
+				activeFocus,
 				hidden,
 				ec.redacted,
 			)

@@ -196,18 +196,18 @@ func TestEditableTextAlignmentAndScrollX(t *testing.T) {
 
 	// contentW <= 1 edge branch: caretX=0, extentMin=-2 => caretPos=2.
 	narrowLine := &text.Line{Width: 80, InkLeft: -2, InkRight: 84}
-	oxNarrow, scrollNarrow := computeSingleLineScrollX(narrowLine, 0, text.AffinityStrong, 0, Rect{Width: 1, Height: 20}, 1, Start, true, true, false, false)
+	oxNarrow, scrollNarrow := computeSingleLineScrollX(narrowLine, 0, text.AffinityStrong, 0, Rect{Width: 1, Height: 20}, 1, Start, true, false, false)
 	if scrollNarrow != 2 || oxNarrow != 0 {
 		t.Fatalf("narrow scroll got (ox=%v, scroll=%v), want (0, 2)", oxNarrow, scrollNarrow)
 	}
 	// Overflow RTL unfocused.
 	rtlLine := &text.Line{Width: 120, InkRight: 120, RightToLeft: true}
-	ox, srtl := computeSingleLineScrollX(rtlLine, 0, text.AffinityStrong, 0, Rect{Width: 50, Height: 20}, 1, Start, false, true, false, false)
+	ox, srtl := computeSingleLineScrollX(rtlLine, 0, text.AffinityStrong, 0, Rect{Width: 50, Height: 20}, 1, Start, false, false, false)
 	if srtl != 0 || ox != 50-120 {
 		t.Fatalf("rtl unfocused overflow got ox=%v s=%v", ox, srtl)
 	}
 	// Scroll left clamp when caret moves behind committedScrollX (extentMin=-2 => caretPos=2).
-	ox, scLeft := computeSingleLineScrollX(narrowLine, 0, text.AffinityStrong, 30, Rect{Width: 20, Height: 20}, 1, Start, true, true, false, false)
+	ox, scLeft := computeSingleLineScrollX(narrowLine, 0, text.AffinityStrong, 30, Rect{Width: 20, Height: 20}, 1, Start, true, false, false)
 	if scLeft != 2 || ox != 0 {
 		t.Fatalf("scroll left clamp got (ox=%v, scroll=%v), want (0, 2)", ox, scLeft)
 	}
@@ -1982,7 +1982,7 @@ func TestEditableTextR4Regressions(t *testing.T) {
 		}
 	})
 
-	// P2-2: macOS Cmd+Backspace / Cmd+Delete align with editableLineEdge (visual line & single-line with '\n').
+	// R4 P2-2 / R5 P1-1, P1-2: Cmd+Backspace / Cmd+Delete use handleEditableDeleteForOS and editableLineBounds.
 	t.Run("cmd_delete_visual_and_single_line_edges", func(t *testing.T) {
 		stML := NewTextFieldState("supercalifragilistic expialidocious wrapping text here")
 		hcML := newEditableTestHC(Func(func(*Cx) Element {
@@ -2002,27 +2002,57 @@ func TestEditableTextR4Regressions(t *testing.T) {
 			t.Fatal("expected soft-wrapped multi-line field")
 		}
 		word := wordModForOS("darwin")
-		// On line 2, Cmd+Backspace deletes only back to visual line 2 start (preserving line 0).
 		origML := stML.PeekText()
 		line0Prefix := origML[:line0End]
+		// Non-darwin platforms reject ModifierCommand delete without mutating text.
+		hcML.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		if hcML.win.handleEditableDeleteForOS(hcML.win.pipeline.tree, mlID, ecML, false, ModifierCommand, word, "linux") ||
+			hcML.win.handleEditableDeleteForOS(hcML.win.pipeline.tree, mlID, ecML, true, ModifierCommand, word, "windows") ||
+			stML.PeekText() != origML {
+			hcML.win.input.leaveInputDispatch()
+			t.Fatalf("non-darwin ModifierCommand delete must return false without mutating: %q", stML.PeekText())
+		}
+		// On line 2, darwin Cmd+Backspace deletes only back to visual line 2 start (exact text).
 		mid := line0End + 4
 		stML.SetSelection(CollapsedSelection(mid))
-		hcML.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
-		hcML.win.handleEditableDelete(hcML.win.pipeline.tree, mlID, ecML, false, ModifierCommand, word)
+		if !hcML.win.handleEditableDeleteForOS(hcML.win.pipeline.tree, mlID, ecML, false, ModifierCommand, word, "darwin") {
+			hcML.win.input.leaveInputDispatch()
+			t.Fatal("darwin Cmd+Backspace must return true")
+		}
 		wantAfterBS := line0Prefix + origML[mid:]
 		if stML.PeekText() != wantAfterBS {
+			hcML.win.input.leaveInputDispatch()
 			t.Fatalf("Cmd+Backspace on visual line 2 got %q, want %q", stML.PeekText(), wantAfterBS)
 		}
-		// At soft-wrap line 0 end (pos=line0End), Cmd+Delete stays safe with no error.
+		// On soft-wrapped line 0 at line0End-1, darwin Cmd+Delete deletes through line0End (exact text, no missed grapheme).
+		hcML.win.input.leaveInputDispatch()
 		stML.SetText(origML)
 		stML.SetSelection(CollapsedSelection(line0End - 1))
-		hcML.win.handleEditableDelete(hcML.win.pipeline.tree, mlID, ecML, true, ModifierCommand, word)
-		hcML.win.input.leaveInputDispatch()
-		if len(hcML.Errors()) != 0 {
-			t.Fatalf("Cmd+Delete at soft-wrap end reported error: %v", hcML.Errors())
+		hcML.Settle()
+		nML = hcML.win.pipeline.tree.arena.resolve(mlID)
+		ecML = nML.editableCold()
+		hcML.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		if !hcML.win.handleEditableDeleteForOS(hcML.win.pipeline.tree, mlID, ecML, true, ModifierCommand, word, "darwin") {
+			hcML.win.input.leaveInputDispatch()
+			t.Fatal("darwin Cmd+Delete must return true")
 		}
+		wantAfterDel := origML[:line0End-1] + origML[line0End:]
+		if stML.PeekText() != wantAfterDel {
+			hcML.win.input.leaveInputDispatch()
+			t.Fatalf("Cmd+Delete at soft-wrap end got %q, want %q", stML.PeekText(), wantAfterDel)
+		}
+		// Stale multi-line blocks fall back to currentHardLineBounds.
+		savedBlocks := ecML.blocks
+		ecML.blocks = nil
+		if s, e := editableLineBounds(ecML, 3, text.AffinityStrong); s != 0 || e != len(stML.PeekText()) {
+			ecML.blocks = savedBlocks
+			hcML.win.input.leaveInputDispatch()
+			t.Fatalf("stale editableLineBounds got (%d,%d), want (0,%d)", s, e, len(stML.PeekText()))
+		}
+		ecML.blocks = savedBlocks
+		hcML.win.input.leaveInputDispatch()
 
-		// Single-line field containing literal '\n' deletes to full text boundaries (matches editableLineEdge).
+		// Single-line field containing literal '\n' deletes to full text boundaries (matches editableLineBounds).
 		stSL := NewTextFieldState("ab\ncd")
 		hcSL := newEditableTestHC(Func(func(*Cx) Element {
 			return EditableText(EditableTextSpec{
@@ -2038,13 +2068,14 @@ func TestEditableTextR4Regressions(t *testing.T) {
 		ecSL := nSL.editableCold()
 		stSL.SetSelection(CollapsedSelection(3))
 		hcSL.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
-		hcSL.win.handleEditableDelete(hcSL.win.pipeline.tree, slID, ecSL, false, ModifierCommand, word)
+		hcSL.win.handleEditableDeleteForOS(hcSL.win.pipeline.tree, slID, ecSL, false, ModifierCommand, word, "darwin")
 		if stSL.PeekText() != "cd" {
+			hcSL.win.input.leaveInputDispatch()
 			t.Fatalf("single-line Cmd+Backspace across '\\n' got %q, want \"cd\"", stSL.PeekText())
 		}
 		stSL.SetText("ab\ncd")
 		stSL.SetSelection(CollapsedSelection(1))
-		hcSL.win.handleEditableDelete(hcSL.win.pipeline.tree, slID, ecSL, true, ModifierCommand, word)
+		hcSL.win.handleEditableDeleteForOS(hcSL.win.pipeline.tree, slID, ecSL, true, ModifierCommand, word, "darwin")
 		hcSL.win.input.leaveInputDispatch()
 		if stSL.PeekText() != "a" {
 			t.Fatalf("single-line Cmd+Delete across '\\n' got %q, want \"a\"", stSL.PeekText())
@@ -2108,5 +2139,170 @@ func TestEditableTextR4Regressions(t *testing.T) {
 		}
 		st.SetText("after-unmount")
 		hc.Settle()
+	})
+}
+
+func TestEditableTextR5Regressions(t *testing.T) {
+	// P1-3: InputFilter rewriting bare '\n' to "\r\n" extends boundary and normalizes to single '\n' (never "\n\n").
+	t.Run("filter_crlf_boundary_extension", func(t *testing.T) {
+		st1 := NewTextFieldState("a\nb")
+		_, _, ok, err := st1.applyFilteredEdit(
+			TextRange{}, "",
+			func(TextEditChange) (string, TextSelection, bool) {
+				return "a\r\nb", CollapsedSelection(4), true
+			},
+			true, true, editMergeNone,
+		)
+		if err != nil || !ok || st1.PeekText() != "a\nb" {
+			t.Fatalf("applyFilteredEdit LF->CRLF got (%q, ok=%v, err=%v), want \"a\\nb\"", st1.PeekText(), ok, err)
+		}
+
+		st2 := NewTextFieldState("a\nb")
+		st2.SetSelection(TextSelection{Anchor: 0, Focus: 3})
+		_, _, ok, err = st2.applyBlockIndent(
+			st2.PeekSelection(), false, true,
+			func(ch TextEditChange) (string, TextSelection, bool) {
+				return strings.ReplaceAll(ch.NewText, "\n", "\r\n"), ch.NewSelection, true
+			},
+		)
+		if err != nil || !ok || st2.PeekText() != "\ta\n\tb" {
+			t.Fatalf("applyBlockIndent LF->CRLF got (%q, ok=%v, err=%v), want \"\\ta\\n\\tb\"", st2.PeekText(), ok, err)
+		}
+	})
+
+	// P1-4: Window deactivate/activate with an unfocused EditableText keeps VerifyIncremental green.
+	t.Run("window_active_unfocused_oracle", func(t *testing.T) {
+		stFocused := NewTextFieldState("focused-long-text-for-overflow-check")
+		stIdle := NewTextFieldState("idle-unfocused-text")
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return Column(
+				EditableText(EditableTextSpec{State: stFocused, LineLimits: SingleLine()}).ID("f").Style(NewStyle().Width(90).Height(28).Build()),
+				EditableText(EditableTextSpec{State: stIdle, LineLimits: SingleLine()}).ID("u").Style(NewStyle().Width(90).Height(28).Build()),
+			)
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+		fID, _ := hc.win.pipeline.tree.lookupByID("f")
+		hc.Focus(uint64(fID))
+		hc.Settle()
+		for _, active := range []bool{false, true, false, true} {
+			hc.SetWindowActive(active)
+			hc.Settle()
+			if err := hc.VerifyIncremental(); err != nil {
+				t.Fatalf("active=%v VerifyIncremental failed: %v", active, err)
+			}
+		}
+	})
+
+	// P1-5: Unmounting a focused edited EditableText must NOT fire OnEditEnd on rootNode (ADR-049 §4.8),
+	// while still breaking undo coalescing and clearing activeEdit.
+	t.Run("unmount_focused_no_edit_end", func(t *testing.T) {
+		st := NewTextFieldState("abc")
+		show := NewState(true)
+		editEnds := 0
+		hc := newEditableTestHC(Func(func(cx *Cx) Element {
+			if !show.Get(cx) {
+				return Div()
+			}
+			return EditableText(EditableTextSpec{
+				State:      st,
+				LineLimits: SingleLine(),
+				OnEditEnd:  func(*Cx, EditEndEvent) { editEnds++ },
+			}).ID("ed").Style(NewStyle().Width(140).Height(28).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+		id, _ := hc.win.pipeline.tree.lookupByID("ed")
+		hc.Focus(uint64(id))
+		hc.Settle()
+		hc.SendText("d")
+		hc.Settle()
+		if st.lastMerge != editMergeInsert {
+			t.Fatalf("expected active insert coalescing before unmount, got %d", st.lastMerge)
+		}
+		show.Set(false)
+		hc.Settle()
+		if editEnds != 0 {
+			t.Fatalf("unmount unexpectedly fired OnEditEnd %d time(s)", editEnds)
+		}
+		if st.lastMerge != editMergeNone || hc.win.focus.activeEdit.nodeID != 0 || hc.win.focus.activeEdit.state != nil {
+			t.Fatalf("unmount did not reset session cleanly: lastMerge=%d activeEdit=%+v", st.lastMerge, hc.win.focus.activeEdit)
+		}
+		// Remount stays clean with no stray callback.
+		show.Set(true)
+		hc.Settle()
+		if editEnds != 0 {
+			t.Fatalf("remount fired stray OnEditEnd %d time(s)", editEnds)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// P2-1 & P2-2: single-line Mod+Enter falls through to L4; rejected/errored Mod+X never mutates clipboard.
+	t.Run("single_line_mod_enter_and_cut_clipboard_guard", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+		actSubmit := NewAction("act.modenter", Interact)
+		app.RegisterActions(actSubmit)
+		modEnterHits := 0
+		app.On(actSubmit.Handle(func(*Cx) error { modEnterHits++; return nil }))
+		mod := modKeyForOS(runtime.GOOS)
+		modKeyName := "ctrl-enter"
+		if mod == ModifierCommand {
+			modKeyName = "cmd-enter"
+		}
+		if err := app.BindKeys(Key(modKeyName, actSubmit)); err != nil {
+			t.Fatal(err)
+		}
+		st := NewTextFieldState("keep")
+		filterMode := "reject"
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      st,
+				LineLimits: SingleLine(),
+				InputFilter: func(ch TextEditChange) (string, TextSelection, bool) {
+					switch filterMode {
+					case "reject":
+						return "", ch.OldSelection, false
+					case "bad_utf8":
+						return string([]byte{0xff}), ch.NewSelection, true
+					default:
+						return ch.NewText, ch.NewSelection, true
+					}
+				},
+			}).ID("slc").Style(NewStyle().Width(160).Height(30).Build())
+		}), app, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+		id, _ := hc.win.pipeline.tree.lookupByID("slc")
+		hc.Focus(uint64(id))
+		hc.Settle()
+
+		// P2-1: Single-line Mod+Enter bubbles to L4 binding.
+		hc.win.sendKey(KeyEvent{Key: KeyEnter, Modifiers: mod})
+		hc.Settle()
+		if modEnterHits != 1 {
+			t.Fatalf("single-line Mod+Enter did not reach L4: hits=%d", modEnterHits)
+		}
+
+		// P2-2: Rejected and invalid-UTF-8 Mod+X preserve clipboard and text; accepted Mod+X writes clipboard.
+		app.clipboard.write("ORIG")
+		st.SetSelection(TextSelection{Anchor: 0, Focus: 4})
+		hc.win.sendKey(KeyEvent{Key: "x", Modifiers: mod})
+		hc.Settle()
+		if app.clipboard.read() != "ORIG" || st.PeekText() != "keep" {
+			t.Fatalf("rejected Mod+X polluted clipboard/text: clip=%q text=%q", app.clipboard.read(), st.PeekText())
+		}
+		filterMode = "bad_utf8"
+		errBefore := len(hc.Errors())
+		hc.win.sendKey(KeyEvent{Key: "x", Modifiers: mod})
+		hc.Settle()
+		if len(hc.Errors()) <= errBefore || app.clipboard.read() != "ORIG" || st.PeekText() != "keep" {
+			t.Fatalf("errored Mod+X polluted clipboard/text: clip=%q text=%q errs=%v", app.clipboard.read(), st.PeekText(), hc.Errors()[errBefore:])
+		}
+		filterMode = "accept"
+		hc.win.sendKey(KeyEvent{Key: "x", Modifiers: mod})
+		hc.Settle()
+		if app.clipboard.read() != "keep" || st.PeekText() != "" {
+			t.Fatalf("accepted Mod+X failed: clip=%q text=%q", app.clipboard.read(), st.PeekText())
+		}
 	})
 }

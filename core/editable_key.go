@@ -317,11 +317,7 @@ func (w *Window) handleEditableModKeyForOS(t *treeStore, fn *RenderNode, ec *edi
 		if ec.spec.ReadOnly || state.sel.Collapsed() {
 			return true
 		}
-		r := state.sel.Range()
-		if w.app != nil {
-			w.app.clipboard.write(state.text[r.Start:r.End])
-		}
-		w.applyEditableEdit(t, fn.id, r, "", editMergeNone)
+		w.cutEditableSelection(t, fn.id, ec)
 		return true
 	case "v":
 		if ec.spec.ReadOnly {
@@ -343,7 +339,10 @@ func (w *Window) handleEditableModKeyForOS(t *treeStore, fn *RenderNode, ec *edi
 		}
 		return false
 	case KeyEnter:
-		if ec.spec.LineLimits.isMulti() && ec.spec.OnSubmit != nil {
+		if !ec.spec.LineLimits.isMulti() {
+			return false
+		}
+		if ec.spec.OnSubmit != nil {
 			cb := ec.spec.OnSubmit
 			w.input.withNodeEventCx(t, fn, cb)
 		}
@@ -351,6 +350,27 @@ func (w *Window) handleEditableModKeyForOS(t *treeStore, fn *RenderNode, ec *edi
 	default:
 		return false
 	}
+}
+
+func (w *Window) cutEditableSelection(t *treeStore, targetID NodeID, ec *editableCold) {
+	state := ec.state
+	oldSel := state.sel
+	r := oldSel.Range()
+	cut := state.text[r.Start:r.End]
+	multi := ec.spec.LineLimits.isMulti()
+	allowTab := multi || ec.spec.AcceptsTab
+	tChanged, sChanged, accepted, err := state.applyFilteredEdit(r, "", ec.spec.InputFilter, multi, allowTab, editMergeNone)
+	if err != nil {
+		w.reportWindowError(err)
+		return
+	}
+	if !accepted {
+		return
+	}
+	if w.app != nil {
+		w.app.clipboard.write(cut)
+	}
+	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
 }
 
 func (w *Window) handleEditablePaste(t *treeStore, fn *RenderNode, ec *editableCold) {
@@ -420,7 +440,11 @@ func (w *Window) handleEditableNavOrEditKey(t *treeStore, fn *RenderNode, ec *ed
 }
 
 func (w *Window) handleEditableDelete(t *treeStore, targetID NodeID, ec *editableCold, forward bool, mods, word Modifiers) bool {
-	if mods != ModifierNone && mods != ModifierShift && mods != word && !(mods == ModifierCommand && runtime.GOOS == "darwin") {
+	return w.handleEditableDeleteForOS(t, targetID, ec, forward, mods, word, runtime.GOOS)
+}
+
+func (w *Window) handleEditableDeleteForOS(t *treeStore, targetID NodeID, ec *editableCold, forward bool, mods, word Modifiers, goos string) bool {
+	if mods != ModifierNone && mods != ModifierShift && mods != word && !(mods == ModifierCommand && goos == "darwin") {
 		return false
 	}
 	if ec.spec.ReadOnly {
@@ -439,10 +463,7 @@ func (w *Window) handleEditableDelete(t *treeStore, targetID NodeID, ec *editabl
 		case word:
 			end = nextWordBoundary(state.text, pos)
 		case ModifierCommand:
-			end, _ = editableLineEdge(ec, pos, state.affinity, true)
-			if end < pos {
-				end = pos
-			}
+			_, end = editableLineBounds(ec, pos, state.affinity)
 		default:
 			end = text.NextGrapheme(state.text, pos)
 			merge = editMergeDelete
@@ -454,10 +475,7 @@ func (w *Window) handleEditableDelete(t *treeStore, targetID NodeID, ec *editabl
 		case word:
 			start = prevWordBoundary(state.text, pos)
 		case ModifierCommand:
-			start, _ = editableLineEdge(ec, pos, state.affinity, false)
-			if start > pos {
-				start = pos
-			}
+			start, _ = editableLineBounds(ec, pos, state.affinity)
 		default:
 			start = text.PrevGrapheme(state.text, pos)
 			merge = editMergeBackspace
@@ -570,6 +588,16 @@ func (w *Window) handleEditableVertMove(t *treeStore, targetID NodeID, ec *edita
 	}
 	w.applyEditableSelection(t, targetID, TextSelection{Anchor: anchor, Focus: next}, aff)
 	return true
+}
+
+func editableLineBounds(ec *editableCold, pos int, aff text.Affinity) (start, end int) {
+	if ec.hasFreshBlocks() {
+		return ec.blocks.LineBounds(pos, aff)
+	}
+	if !ec.spec.LineLimits.isMulti() {
+		return 0, len(ec.state.text)
+	}
+	return currentHardLineBounds(ec.state.text, pos)
 }
 
 func editableLineEdge(ec *editableCold, pos int, aff text.Affinity, toEnd bool) (int, text.Affinity) {

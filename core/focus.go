@@ -952,26 +952,24 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 	if old.onEditEnd == nil || w.pipeline == nil {
 		return
 	}
+	oldID := old.nodeID
+	if oldTarget := tree.arena.resolve(oldID); oldTarget == nil || oldTarget.flags&flagDead != 0 {
+		return
+	}
 	cb := old.onEditEnd
 	changed := old.editedSinceFocus
-	oldID := old.nodeID
 	now := w.pipeline.now
 	w.pipeline.enqueuePostEvent(func() {
 		if w.closed {
 			return
 		}
-		baseCx := tree.baseCx()
-		baseCx.now = now
 		target := tree.arena.resolve(oldID)
 		if target == nil || target.flags&flagDead != 0 {
-			target = tree.rootNode()
+			return
 		}
-		var cx *Cx
-		if target != nil && target.flags&flagDead == 0 {
-			cx = tree.buildNodeCx(target, baseCx)
-		} else {
-			cx = baseCx
-		}
+		baseCx := tree.baseCx()
+		baseCx.now = now
+		cx := tree.buildNodeCx(target, baseCx)
 		cb(cx, EditEndEvent{Changed: changed})
 	})
 }

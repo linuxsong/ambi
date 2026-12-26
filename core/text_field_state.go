@@ -904,7 +904,8 @@ func (s *TextFieldState) applyBlockIndent(sel TextSelection, outdent, multiLine 
 	}
 	finalText, finalSel := rawNew, rawSel
 	if hasFilter && filtered != rawNew {
-		start, _, newEnd := computeTextDiff(rawNew, filtered)
+		start, oldEnd, newEnd := computeTextDiff(rawNew, filtered)
+		newEnd = extendCRLFBoundary(rawNew, oldEnd, filtered, start, newEnd, multiLine)
 		finalText, finalSel = sanitizeTextSpan(filtered, start, newEnd, filteredSel, multiLine, true)
 	} else if hasFilter {
 		finalSel = filteredSel
@@ -1027,7 +1028,19 @@ func alignOffsetToRuneStart(s string, off int) int {
 	return off
 }
 
-func filteredSanitizeBounds(oldText string, r TextRange, inserted, filtered string, hasFilter bool) (start, end int) {
+// extendCRLFBoundary expands newEnd by one byte when a multi-line InputFilter
+// rewrites a bare '\n' into "\r\n", keeping the pair inside the sanitized span
+// so it normalizes to a single '\n' instead of "\n\n".
+func extendCRLFBoundary(base string, oldEnd int, filtered string, start, newEnd int, multiLine bool) int {
+	if multiLine && newEnd > start && newEnd < len(filtered) &&
+		filtered[newEnd-1] == '\r' && filtered[newEnd] == '\n' &&
+		(oldEnd == 0 || base[oldEnd-1] != '\r') {
+		return newEnd + 1
+	}
+	return newEnd
+}
+
+func filteredSanitizeBounds(oldText string, r TextRange, inserted, filtered string, multiLine, hasFilter bool) (start, end int) {
 	if !hasFilter {
 		return r.Start, r.Start + len(inserted)
 	}
@@ -1050,11 +1063,13 @@ func filteredSanitizeBounds(oldText string, r TextRange, inserted, filtered stri
 	for suffix > 0 && ((len(oldText)-suffix < len(oldText) && !utf8.RuneStart(oldText[len(oldText)-suffix])) || (len(filtered)-suffix < len(filtered) && !utf8.RuneStart(filtered[len(filtered)-suffix]))) {
 		suffix--
 	}
-	return prefix, len(filtered) - suffix
+	oldEnd := len(oldText) - suffix
+	newEnd := extendCRLFBoundary(oldText, oldEnd, filtered, prefix, len(filtered)-suffix, multiLine)
+	return prefix, newEnd
 }
 
 func sanitizeFilteredSegment(oldText string, r TextRange, inserted, filtered string, sel TextSelection, multiLine, allowTab, hasFilter bool) (string, TextSelection) {
-	start, newEnd := filteredSanitizeBounds(oldText, r, inserted, filtered, hasFilter)
+	start, newEnd := filteredSanitizeBounds(oldText, r, inserted, filtered, multiLine, hasFilter)
 	return sanitizeTextSpan(filtered, start, newEnd, sel, multiLine, allowTab)
 }
 

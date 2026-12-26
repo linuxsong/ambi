@@ -404,11 +404,11 @@ func TestTextFieldStateInputFilterAndSanitize(t *testing.T) {
 		t.Fatalf("allowTab=false kept tab: %q", outNoTab)
 	}
 	// R2 P2: mid-rune prefix and suffix collisions exercise prefix-- and suffix-- rune-start rollback.
-	ps, pe := filteredSanitizeBounds("éX", TextRange{Start: 2, End: 3}, "Y", "èY", true)
+	ps, pe := filteredSanitizeBounds("éX", TextRange{Start: 2, End: 3}, "Y", "èY", false, true)
 	if ps != 0 || pe != len("èY") {
 		t.Fatalf("mid-rune prefix rollback got (%d,%d), want (0,%d)", ps, pe, len("èY"))
 	}
-	ss, se := filteredSanitizeBounds("X\xe2\x82\xac", TextRange{Start: 0, End: 1}, "Y", "Y\xe2\x84\xac", true)
+	ss, se := filteredSanitizeBounds("X\xe2\x82\xac", TextRange{Start: 0, End: 1}, "Y", "Y\xe2\x84\xac", false, true)
 	if ss != 0 || se != len("Y\xe2\x84\xac") {
 		t.Fatalf("mid-rune suffix rollback got (%d,%d), want (0,%d)", ss, se, len("Y\xe2\x84\xac"))
 	}

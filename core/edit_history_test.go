@@ -183,7 +183,7 @@ func TestTextFieldStateEditBytesAndUndoBudget(t *testing.T) {
 }
 
 func TestTextFieldStateLargeDocHeapDelta(t *testing.T) {
-	if os.Getenv("AMBI_TEST_LARGE_DOC_HELPER") == "1" {
+	if os.Getenv("AMBI_TEST_LARGE_DOC_HELPER") == "1" || runtime.GOOS == "js" {
 		doc := strings.Repeat("line0123456789\n", 70000) // ~1.05 MiB
 		s := NewTextFieldState(doc)
 		runtime.GC()

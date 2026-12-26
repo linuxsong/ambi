@@ -68,7 +68,7 @@ func (w *Window) dispatchTextEvent(s string) {
 	w.applyEditableInsert(t, fn.id, s, merge)
 }
 
-func (w *Window) fireEditableCallbacks(t *treeStore, targetID NodeID, state *TextFieldState, textChanged, selChanged bool) {
+func (w *Window) fireEditableCallbacks(t *treeStore, targetID NodeID, state *TextFieldState, oldSel TextSelection, textChanged, selChanged bool) {
 	r := &w.input
 	if !textChanged && !selChanged {
 		return
@@ -78,7 +78,7 @@ func (w *Window) fireEditableCallbacks(t *treeStore, targetID NodeID, state *Tex
 	}
 	if textChanged {
 		fn := r.resolveLiveEditable(targetID)
-		if fn != nil && fn.cold.editable.spec.OnChange != nil {
+		if fn != nil && fn.cold.editable.state == state && fn.cold.editable.spec.OnChange != nil {
 			cb := fn.cold.editable.spec.OnChange
 			val := state.text
 			r.withNodeEventCx(t, fn, func(cx *Cx) {
@@ -89,14 +89,16 @@ func (w *Window) fireEditableCallbacks(t *treeStore, targetID NodeID, state *Tex
 	if !selChanged || r.dispatchRevoked() {
 		return
 	}
+	// Re-check liveness, same bound state, and current selection after OnChange.
 	fn := r.resolveLiveEditable(targetID)
-	if fn != nil && fn.cold.editable.spec.OnSelectionChange != nil {
-		cb := fn.cold.editable.spec.OnSelectionChange
-		sel := state.sel
-		r.withNodeEventCx(t, fn, func(cx *Cx) {
-			cb(cx, sel)
-		})
+	if fn == nil || fn.cold.editable.state != state || state.sel == oldSel || fn.cold.editable.spec.OnSelectionChange == nil {
+		return
 	}
+	cb := fn.cold.editable.spec.OnSelectionChange
+	sel := state.sel
+	r.withNodeEventCx(t, fn, func(cx *Cx) {
+		cb(cx, sel)
+	})
 }
 
 func (w *Window) applyEditableEdit(t *treeStore, targetID NodeID, rng TextRange, inserted string, merge editMergeKind) bool {
@@ -109,7 +111,10 @@ func (w *Window) applyEditableEdit(t *treeStore, targetID NodeID, rng TextRange,
 		return true
 	}
 	state := ec.state
-	tChanged, sChanged, accepted, err := state.applyFilteredEdit(rng, inserted, ec.spec.InputFilter, ec.spec.LineLimits.isMulti(), merge)
+	oldSel := state.sel
+	multi := ec.spec.LineLimits.isMulti()
+	allowTab := multi || ec.spec.AcceptsTab
+	tChanged, sChanged, accepted, err := state.applyFilteredEdit(rng, inserted, ec.spec.InputFilter, multi, allowTab, merge)
 	if err != nil {
 		w.reportWindowError(err)
 		return true
@@ -117,7 +122,7 @@ func (w *Window) applyEditableEdit(t *treeStore, targetID NodeID, rng TextRange,
 	if !accepted {
 		return true
 	}
-	w.fireEditableCallbacks(t, targetID, state, tChanged, sChanged)
+	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
 	return true
 }
 
@@ -136,17 +141,20 @@ func (w *Window) applyEditableSelection(t *treeStore, targetID NodeID, nextSel T
 		return
 	}
 	state := fn.cold.editable.state
+	state.checkMutationAllowed("TextFieldState.applyEditableSelection")
 	state.breakUndoCoalescing()
+	oldSel := state.sel
 	nextSel = clampAndSnapSelection(state.text, nextSel)
-	if nextSel == state.sel && nextAff == state.affinity {
+	selChanged := nextSel != oldSel
+	affChanged := nextAff != state.affinity
+	if !selChanged && !affChanged {
 		return
 	}
-	selChanged := nextSel != state.sel
 	state.sel = nextSel
 	state.affinity = nextAff
+	state.notifyDeps(false, true, false)
 	if selChanged {
-		state.notifyDeps(false, true, false)
-		w.fireEditableCallbacks(t, targetID, state, false, true)
+		w.fireEditableCallbacks(t, targetID, state, oldSel, false, true)
 	}
 }
 
@@ -176,7 +184,11 @@ func (w *Window) dispatchKeyL15Editable(t *treeStore, focusedID NodeID, focusSeq
 		return true
 	}
 	if ev.Text != "" && (ev.Modifiers == ModifierNone || ev.Modifiers == ModifierShift) {
-		if ec.spec.ReadOnly || !utf8.ValidString(ev.Text) {
+		if ec.spec.ReadOnly {
+			return true
+		}
+		if !utf8.ValidString(ev.Text) {
+			w.reportWindowError(errInvalidUTF8Text)
 			return true
 		}
 		r0, sz := utf8.DecodeRuneInString(ev.Text)
@@ -273,7 +285,7 @@ func (w *Window) applyEditableUndoRedo(t *treeStore, targetID NodeID, state *Tex
 	if !ok {
 		return
 	}
-	w.fireEditableCallbacks(t, targetID, state, state.text != oldText, state.sel != oldSel)
+	w.fireEditableCallbacks(t, targetID, state, oldSel, state.text != oldText, state.sel != oldSel)
 }
 
 func (w *Window) handleEditableNavOrEditKey(t *treeStore, fn *RenderNode, ec *editableCold, ev KeyEvent, mod, word Modifiers) bool {
@@ -315,7 +327,7 @@ func (w *Window) handleEditableNavOrEditKey(t *treeStore, fn *RenderNode, ec *ed
 }
 
 func (w *Window) handleEditableDelete(t *treeStore, targetID NodeID, ec *editableCold, forward bool, mods, word Modifiers) bool {
-	if mods != ModifierNone && mods != ModifierShift && mods != word && mods != ModifierCommand {
+	if mods != ModifierNone && mods != ModifierShift && mods != word && !(mods == ModifierCommand && runtime.GOOS == "darwin") {
 		return false
 	}
 	if ec.spec.ReadOnly {
@@ -377,9 +389,10 @@ func (w *Window) handleEditableHorizMove(t *treeStore, targetID NodeID, ec *edit
 	}
 	pos := state.sel.Focus
 	var next int
+	nextAff := text.AffinityStrong
 	switch {
 	case base == ModifierCommand && runtime.GOOS == "darwin":
-		next = editableLineEdge(ec, pos, state.affinity, right)
+		next, nextAff = editableLineEdge(ec, pos, state.affinity, right)
 	case base == word:
 		if right {
 			next = nextWordBoundary(state.text, pos)
@@ -395,7 +408,7 @@ func (w *Window) handleEditableHorizMove(t *treeStore, targetID NodeID, ec *edit
 	if shift {
 		anchor = state.sel.Anchor
 	}
-	w.applyEditableSelection(t, targetID, TextSelection{Anchor: anchor, Focus: next}, text.AffinityStrong)
+	w.applyEditableSelection(t, targetID, TextSelection{Anchor: anchor, Focus: next}, nextAff)
 	return true
 }
 
@@ -407,19 +420,24 @@ func (w *Window) handleEditableHomeEnd(t *treeStore, targetID NodeID, ec *editab
 	}
 	state := ec.state
 	var next int
+	nextAff := text.AffinityStrong
 	if base == mod || !ec.spec.LineLimits.isMulti() {
 		if toEnd {
 			next = len(state.text)
 		}
 	} else {
-		next = editableLineEdge(ec, state.sel.Focus, state.affinity, toEnd)
+		next, nextAff = editableLineEdge(ec, state.sel.Focus, state.affinity, toEnd)
 	}
 	anchor := next
 	if shift {
 		anchor = state.sel.Anchor
 	}
-	w.applyEditableSelection(t, targetID, TextSelection{Anchor: anchor, Focus: next}, text.AffinityStrong)
+	w.applyEditableSelection(t, targetID, TextSelection{Anchor: anchor, Focus: next}, nextAff)
 	return true
+}
+
+func (ec *editableCold) hasFreshBlocks() bool {
+	return ec.spec.LineLimits.isMulti() && ec.blocks != nil && ec.state != nil && ec.layoutTextRev == ec.state.textRev
 }
 
 func (w *Window) handleEditableVertMove(t *treeStore, targetID NodeID, ec *editableCold, down bool, mods Modifiers) bool {
@@ -430,12 +448,20 @@ func (w *Window) handleEditableVertMove(t *treeStore, targetID NodeID, ec *edita
 	state := ec.state
 	next := 0
 	aff := text.AffinityStrong
-	if ec.spec.LineLimits.isMulti() && ec.blocks != nil {
+	if ec.hasFreshBlocks() {
 		dir := -1
 		if down {
 			dir = 1
 		}
-		next, aff = ec.blocks.Vertical(state.sel.Focus, state.affinity, dir, nil)
+		shiftFn := ec.lineShiftFunc(max(ec.resolvedSig.contentW, 0), ec.resolvedSig.scale)
+		next, aff = ec.blocks.Vertical(state.sel.Focus, state.affinity, dir, shiftFn)
+	} else if ec.spec.LineLimits.isMulti() {
+		start, end := currentHardLineBounds(state.text, state.sel.Focus)
+		if down {
+			next = end
+		} else {
+			next = start
+		}
 	} else if down {
 		next = len(state.text)
 	}
@@ -447,25 +473,42 @@ func (w *Window) handleEditableVertMove(t *treeStore, targetID NodeID, ec *edita
 	return true
 }
 
-func editableLineEdge(ec *editableCold, pos int, aff text.Affinity, toEnd bool) int {
-	if ec.spec.LineLimits.isMulti() && ec.blocks != nil {
+func editableLineEdge(ec *editableCold, pos int, aff text.Affinity, toEnd bool) (int, text.Affinity) {
+	if ec.hasFreshBlocks() {
 		start, end := ec.blocks.LineBounds(pos, aff)
-		if toEnd {
-			return end
+		if !toEnd {
+			return start, text.AffinityStrong
 		}
-		return start
+		k, li, virtual := ec.blocks.LineOf(pos, aff)
+		if virtual {
+			return end, text.AffinityStrong
+		}
+		// Keep the caret on the current soft-wrapped visual line instead of
+		// jumping to the start of the next line (matching Blocks.softWrapLineEnd).
+		nk, nl, _ := ec.blocks.LineOf(end, text.AffinityBefore)
+		if nk == k && nl == li {
+			return end, text.AffinityBefore
+		}
+		sk, sl, _ := ec.blocks.LineOf(end, text.AffinityStrong)
+		if sk == k && sl == li {
+			return end, text.AffinityStrong
+		}
+		if end > start {
+			return text.PrevGrapheme(ec.state.text, end), text.AffinityStrong
+		}
+		return end, text.AffinityStrong
 	}
 	if !ec.spec.LineLimits.isMulti() {
 		if toEnd {
-			return len(ec.state.text)
+			return len(ec.state.text), text.AffinityStrong
 		}
-		return 0
+		return 0, text.AffinityStrong
 	}
 	start, end := currentHardLineBounds(ec.state.text, pos)
 	if toEnd {
-		return end
+		return end, text.AffinityStrong
 	}
-	return start
+	return start, text.AffinityStrong
 }
 
 func currentHardLineBounds(s string, pos int) (start, end int) {
@@ -493,40 +536,49 @@ func isWordRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
 }
 
-func prevWordBoundary(s string, pos int) int {
-	pos = alignOffsetToRuneStart(s, pos)
-	for pos > 0 {
-		r, sz := utf8.DecodeLastRuneInString(s[:pos])
+func isWordGrapheme(g string) bool {
+	for _, r := range g {
 		if isWordRune(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func prevWordBoundary(s string, pos int) int {
+	pos = snapToGraphemeBoundary(s, pos)
+	for pos > 0 {
+		prev := text.PrevGrapheme(s, pos)
+		if isWordGrapheme(s[prev:pos]) {
 			break
 		}
-		pos -= sz
+		pos = prev
 	}
 	for pos > 0 {
-		r, sz := utf8.DecodeLastRuneInString(s[:pos])
-		if !isWordRune(r) {
+		prev := text.PrevGrapheme(s, pos)
+		if !isWordGrapheme(s[prev:pos]) {
 			break
 		}
-		pos -= sz
+		pos = prev
 	}
 	return pos
 }
 
 func nextWordBoundary(s string, pos int) int {
-	pos = alignOffsetToRuneStart(s, pos)
+	pos = snapToGraphemeBoundary(s, pos)
 	for pos < len(s) {
-		r, sz := utf8.DecodeRuneInString(s[pos:])
-		if isWordRune(r) {
+		next := text.NextGrapheme(s, pos)
+		if isWordGrapheme(s[pos:next]) {
 			break
 		}
-		pos += sz
+		pos = next
 	}
 	for pos < len(s) {
-		r, sz := utf8.DecodeRuneInString(s[pos:])
-		if !isWordRune(r) {
+		next := text.NextGrapheme(s, pos)
+		if !isWordGrapheme(s[pos:next]) {
 			break
 		}
-		pos += sz
+		pos = next
 	}
 	return pos
 }

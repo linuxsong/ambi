@@ -1562,9 +1562,6 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 		placeholderChanged := ec.spec.Placeholder != elem.spec.Placeholder
 		ec.spec = elem.spec
 		if stateSwapped {
-			if ec.state != nil {
-				ec.state.breakUndoCoalescing()
-			}
 			ec.state = elem.spec.State
 			// Symmetrically reset committedScrollX on both main and Oracle trees.
 			ec.committedScrollX = 0

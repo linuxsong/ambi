@@ -669,6 +669,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		p.syncVisualParentChildren(vp)
 		fbClip := origClip.Intersect(targetRect)
 		p.summarizeNode(n, th, fbClip, true)
+		p.resolveEditableInSubtree(n, scale)
 		if !fbClip.Empty() {
 			if fbErr := p.paintFallbackSubtreeTx(sc, n, th, parentOpacity, fbClip, scale, true, targetRect, tx); fbErr != nil {
 				if errors.Is(fbErr, errOverlayTopologyRestart) {
@@ -686,6 +687,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		n.clipRect = Rect{}
 		n.hitExtent = Rect{}
 		p.syncVisualParentChildren(vp)
+		p.resolveEditableInSubtree(n, scale)
 	}
 	if ov != nil {
 		for cur := n.parentPtr; cur != nil && cur != ov; cur = cur.parentPtr {

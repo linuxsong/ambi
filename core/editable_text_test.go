@@ -1,11 +1,13 @@
 package core
 
 import (
+	"errors"
 	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/layout"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/text"
 )
@@ -102,7 +104,7 @@ func TestEditableTextAlignmentAndScrollX(t *testing.T) {
 			n := hc.win.pipeline.tree.arena.resolve(nid)
 			ec := n.cold.editable
 			line := &ec.para.Lines[0]
-			cr, _ := editableContentRect(n)
+			cr := editableContentRect(n)
 			unfocX := singleLineOriginX(line, cr, 1, ec.textAlign, false, ec.frameScrollX)
 			hc.Focus(uint64(nid))
 			hc.Settle()
@@ -137,10 +139,14 @@ func TestEditableTextAlignmentAndScrollX(t *testing.T) {
 	if scrollEnd <= 0 {
 		t.Fatalf("expected positive scrollX after focusing end of overflowing field, got %v", scrollEnd)
 	}
-	// Verify caret quad was emitted in presented scene.
+	// Verify caret quad and exact padded contentRect clip were emitted (R0-P1-4).
 	sc := hc.win.pipeline.render.presentedScene()
 	if !sceneHasThinCaretQuad(sc) {
 		t.Fatal("expected caret quad immediately after focusing static EditableText without :focus style")
+	}
+	cr := editableContentRect(n)
+	if !sceneHasClipRect(sc, cr) {
+		t.Fatalf("expected contentRect clip %+v in scene clips %+v", cr, sc.Clips)
 	}
 	// Moving to start scrolls back so caret lands at contentRect.X (scroll == -min(0, InkLeft)).
 	hc.win.sendKey(KeyEvent{Key: KeyHome})
@@ -150,7 +156,6 @@ func TestEditableTextAlignmentAndScrollX(t *testing.T) {
 	if n.cold.editable.committedScrollX != wantHomeScroll {
 		t.Fatalf("expected scrollX=%v after Home, got %v", wantHomeScroll, n.cold.editable.committedScrollX)
 	}
-	cr, _ := editableContentRect(n)
 	if gotOrigin := singleLineOriginX(line, cr, 1, n.cold.editable.textAlign, true, n.cold.editable.frameScrollX); gotOrigin != cr.X {
 		t.Fatalf("after Home originX=%v, want contentRect.X=%v", gotOrigin, cr.X)
 	}
@@ -213,6 +218,19 @@ func sceneHasThinCaretQuad(sc *scene.Scene) bool {
 	}
 	for _, q := range sc.Quads {
 		if q.Bounds.W == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func sceneHasClipRect(sc *scene.Scene, want Rect) bool {
+	if sc == nil {
+		return false
+	}
+	target := toSceneRect(want)
+	for _, cl := range sc.Clips {
+		if cl.Rect == target {
 			return true
 		}
 	}
@@ -351,10 +369,21 @@ func TestEditableTextLifecycleAndSubscriptions(t *testing.T) {
 		t.Fatalf("notifyNodeSubsOnly allocated %v allocs/op, want 0", allocs)
 	}
 
-	// Closing window and re-hosting on a second window in same App breaks undo coalescing.
+	// Closing window while an active insert coalescing run exists must silently break coalescing (headless.go:582-585).
+	f1ReID, _ := hc.win.pipeline.tree.lookupByID("f1")
+	hc.Focus(uint64(f1ReID))
+	hc.Settle()
+	hc.SendText("q")
+	hc.Settle()
+	if st2.lastMerge != editMergeInsert {
+		t.Fatalf("expected editMergeInsert on focused state before Close, got %d", st2.lastMerge)
+	}
 	hc.Close()
-	if st1.textDep.src.subs.len() != 0 || st1.selDep.src.subs.len() != 0 {
-		t.Fatalf("Close leaked subscribers: text=%d sel=%d", st1.textDep.src.subs.len(), st1.selDep.src.subs.len())
+	if st2.lastMerge != editMergeNone {
+		t.Fatalf("Close did not break undo coalescing on activeEdit state: got %d", st2.lastMerge)
+	}
+	if st1.textDep.src.subs.len() != 0 || st1.selDep.src.subs.len() != 0 || st2.textDep.src.subs.len() != 0 {
+		t.Fatalf("Close leaked subscribers: st1=(%d,%d) st2=%d", st1.textDep.src.subs.len(), st1.selDep.src.subs.len(), st2.textDep.src.subs.len())
 	}
 	hc2 := newEditableTestHC(Func(func(*Cx) Element {
 		return EditableText(EditableTextSpec{
@@ -551,4 +580,445 @@ func TestEditableTextKeyboardAndClipboard(t *testing.T) {
 	if err := hc.VerifyIncremental(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestEditableTextR1Regressions(t *testing.T) {
+	// 1. R0-P0-2: ErrorBoundary rollback after state swap must NOT break old state's undo coalescing in Phase 1.
+	t.Run("rollback_preserves_coalescing", func(t *testing.T) {
+		oldSt := NewTextFieldState("hi")
+		newSt := NewTextFieldState("new")
+		trig := NewState(false)
+		observedInFallback := editMergeNone
+		fallbackRecorded := false
+		hc := newEditableTestHC(Func(func(cx *Cx) Element {
+			return ErrorBoundary(
+				func(bcx *Cx) Element {
+					if trig.Get(bcx) {
+						return Column(
+							EditableText(EditableTextSpec{State: newSt, LineLimits: SingleLine()}).ID("sw"),
+							Func(func(*Cx) Element { panic("rollback") }),
+						)
+					}
+					return EditableText(EditableTextSpec{State: oldSt, LineLimits: SingleLine()}).ID("sw").Style(NewStyle().Width(120).Height(28).Build())
+				},
+				func(error, func()) Element {
+					// Capture the main-tree Phase 1 rollback state before commitTextFieldHosts
+					// (and before the Oracle replay invokes fallback a second time).
+					if !fallbackRecorded {
+						fallbackRecorded = true
+						observedInFallback = oldSt.lastMerge
+					}
+					return Text("fb")
+				},
+			)
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+		id, _ := hc.win.pipeline.tree.lookupByID("sw")
+		hc.Focus(uint64(id))
+		hc.Settle()
+		hc.SendText("x")
+		hc.Settle()
+		if oldSt.lastMerge != editMergeInsert {
+			t.Fatalf("expected editMergeInsert before rollback, got %d", oldSt.lastMerge)
+		}
+		trig.Set(true)
+		hc.Settle()
+		if observedInFallback != editMergeInsert {
+			t.Fatalf("R0-P0-2: Phase 1 broke oldSt coalescing before commitTextFieldHosts: got %d", observedInFallback)
+		}
+		if oldSt.lastMerge != editMergeNone || oldSt.textDep.src.subs.len() != 0 {
+			t.Fatalf("commitTextFieldHosts did not break coalescing & unsubscribe oldSt: merge=%d subs=%d", oldSt.lastMerge, oldSt.textDep.src.subs.len())
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// 2. R0-P0-3: EditableText with PaintBindings must refresh selectionColor on SetWindowActive.
+	t.Run("paint_bindings_window_active", func(t *testing.T) {
+		st := NewTextFieldState("hello")
+		st.SetSelection(TextSelection{Anchor: 0, Focus: 5})
+		sig := NewState(float32(1))
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{State: st, LineLimits: SingleLine()}).
+				ID("pb").
+				Style(NewStyle().Width(160).Height(28).Build()).
+				Paint(PaintBindings{Opacity: sig})
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+		id, _ := hc.win.pipeline.tree.lookupByID("pb")
+		hc.Focus(uint64(id))
+		hc.Settle()
+		ec := hc.win.pipeline.tree.arena.resolve(id).editableCold()
+		th := hc.app.Theme()
+		if ec.selectionColor != ColorSelection.Resolve(th) {
+			t.Fatalf("active selectionColor=%+v, want %+v", ec.selectionColor, ColorSelection.Resolve(th))
+		}
+		hc.SetWindowActive(false)
+		hc.Settle()
+		if ec.selectionColor != ColorSelectionInactive.Resolve(th) {
+			t.Fatalf("inactive selectionColor=%+v, want %+v", ec.selectionColor, ColorSelectionInactive.Resolve(th))
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// 3. R0-P0-4: non-window-root ErrorBoundary paint fallback resolves EditableText (both non-empty & empty clip).
+	t.Run("paint_fallback_non_root", func(t *testing.T) {
+		for _, emptyBox := range []bool{false, true} {
+			fbState := NewTextFieldState("fallback-text")
+			w := float32(180)
+			h := float32(36)
+			if emptyBox {
+				w, h = 0, 0
+			}
+			hc := newEditableTestHC(Func(func(*Cx) Element {
+				return Column(
+					Text("header"),
+					ErrorBoundary(
+						func(*Cx) Element {
+							return Div().ID("boom-paint").Style(NewStyle().Width(w).Height(h).Build())
+						},
+						func(error, func()) Element {
+							return EditableText(EditableTextSpec{State: fbState, LineLimits: SingleLine()}).
+								ID("fbed").Style(NewStyle().Width(w).Height(h).Build())
+						},
+					),
+				)
+			}), nil, 300, 200, 1, LayoutDirectionLeftToRight, false)
+			boomID, err := hc.win.pipeline.tree.lookupByID("boom-paint")
+			if err != nil {
+				hc.Close()
+				t.Fatalf("emptyBox=%v: boom-paint not found: %v", emptyBox, err)
+			}
+			armed := true
+			hc.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+				if armed && n.id == boomID {
+					armed = false
+					panic("paint boom")
+				}
+			}
+			hc.win.pipeline.tree.markDirty(hc.win.pipeline.tree.rootNode(), dirtyPaint)
+			hc.Settle()
+			id, err := hc.win.pipeline.tree.lookupByID("fbed")
+			if err != nil {
+				hc.Close()
+				t.Fatalf("emptyBox=%v: fallback editable not found: %v", emptyBox, err)
+			}
+			ec := hc.win.pipeline.tree.arena.resolve(id).editableCold()
+			if !emptyBox && !ec.resolved {
+				hc.Close()
+				t.Fatal("non-root fallback EditableText was not resolved in runFallbackInPaintTx")
+			}
+			hc.Close()
+		}
+	})
+
+	// 4. R0-P1-2: word navigation & deletion never split combining grapheme clusters.
+	t.Run("combining_word_boundaries", func(t *testing.T) {
+		word := "cafe\u0301"
+		s := word + " hi"
+		if got := prevWordBoundary(s, len(word)); got != 0 {
+			t.Fatalf("prevWordBoundary(%q, %d) = %d, want 0", s, len(word), got)
+		}
+		if got := nextWordBoundary(s, 0); got != len(word) {
+			t.Fatalf("nextWordBoundary(%q, 0) = %d, want %d", s, got, len(word))
+		}
+		// Ensure mid-grapheme offset snaps cleanly.
+		if got := prevWordBoundary(word, len("cafe")); got != 0 {
+			t.Fatalf("prevWordBoundary mid-grapheme = %d, want 0", got)
+		}
+	})
+
+	// 5. R0-P1-3 + R0-P1-10: multi-line center alignment vertical move and soft-wrap End affinity.
+	t.Run("multiline_align_vertical_and_softwrap_end", func(t *testing.T) {
+		st := NewTextFieldState("hello world wrapping here now")
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      st,
+				LineLimits: MultiLine(2, 4),
+			}).ID("ml").Style(NewStyle().Width(90).TextAlign(Center).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+		id, _ := hc.win.pipeline.tree.lookupByID("ml")
+		hc.Focus(uint64(id))
+		hc.Settle()
+		ec := hc.win.pipeline.tree.arena.resolve(id).editableCold()
+		if ec.blocks.LineCount() < 2 {
+			t.Fatalf("expected soft-wrapped multi-line text, got %d line(s)", ec.blocks.LineCount())
+		}
+		// Place caret at start of line 0, press End -> must stay on visual line 0.
+		st.SetSelection(CollapsedSelection(0))
+		hc.Settle()
+		hc.win.sendKey(KeyEvent{Key: KeyEnd})
+		hc.Settle()
+		_, li, _ := ec.blocks.LineOf(st.PeekSelection().Focus, st.affinity)
+		if li != 0 {
+			t.Fatalf("soft-wrap End jumped to visual line %d, want 0", li)
+		}
+		// Vertical move down uses lineShiftFunc (center alignment) without crashing or leaving bounds.
+		hc.win.sendKey(KeyEvent{Key: KeyDown})
+		hc.Settle()
+		if _, liDown, _ := ec.blocks.LineOf(st.PeekSelection().Focus, st.affinity); liDown != 1 {
+			t.Fatalf("vertical down moved to line %d, want 1", liDown)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// 6. R0-P1-4: zero-padding EditableText still emits PushClip(contentRect).
+	t.Run("zero_padding_clip", func(t *testing.T) {
+		st := NewTextFieldState("clip me")
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      st,
+				LineLimits: SingleLine(),
+			}).ID("zp").Style(NewStyle().Width(100).Height(28).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+		id, _ := hc.win.pipeline.tree.lookupByID("zp")
+		n := hc.win.pipeline.tree.arena.resolve(id)
+		cr := editableContentRect(n)
+		if !sceneHasClipRect(hc.win.pipeline.render.presentedScene(), cr) {
+			t.Fatalf("zero-padding EditableText missing contentRect clip %+v", cr)
+		}
+	})
+
+	// 7. R0-P1-5 + R0-P1-6 + R0-P1-7 + R0-P1-8 + R0-P1-9 + P2-6.
+	t.Run("keys_callbacks_tabs_and_stale_blocks", func(t *testing.T) {
+		// Single-line AcceptsTab preserves '\t'.
+		stTab := NewTextFieldState("ab")
+		stTab.SetSelection(CollapsedSelection(1))
+		hcTab := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stTab,
+				LineLimits: SingleLine(),
+				AcceptsTab: true,
+			}).ID("tab").Style(NewStyle().Width(120).Height(28).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hcTab.Close()
+		tabID, _ := hcTab.win.pipeline.tree.lookupByID("tab")
+		hcTab.Focus(uint64(tabID))
+		hcTab.Settle()
+		hcTab.win.sendKey(KeyEvent{Key: KeyTab})
+		hcTab.Settle()
+		if stTab.PeekText() != "a\tb" {
+			t.Fatalf("single-line AcceptsTab did not keep tab: %q", stTab.PeekText())
+		}
+
+		// applyEditableSelection with affinity-only change notifies deps without calling OnSelectionChange.
+		selCB := 0
+		stAff := NewTextFieldState("ab")
+		hcAff := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stAff,
+				LineLimits: SingleLine(),
+				OnSelectionChange: func(*Cx, TextSelection) {
+					selCB++
+				},
+			}).ID("aff").Style(NewStyle().Width(120).Height(28).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, false)
+		defer hcAff.Close()
+		affID, _ := hcAff.win.pipeline.tree.lookupByID("aff")
+		hcAff.Focus(uint64(affID))
+		hcAff.Settle()
+		v0 := stAff.selDep.src.version
+		hcAff.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		hcAff.win.applyEditableSelection(hcAff.win.pipeline.tree, affID, stAff.PeekSelection(), text.AffinityBefore)
+		hcAff.win.input.leaveInputDispatch()
+		if stAff.selDep.src.version != v0+1 || selCB != 0 {
+			t.Fatalf("affinity-only change: ver=%d->%d selCB=%d (want +1, 0)", v0, stAff.selDep.src.version, selCB)
+		}
+
+		// OnChange resetting selection back to oldSel suppresses OnSelectionChange (R0-P1-9).
+		selCB2 := 0
+		stSup := NewTextFieldState("ab")
+		stSup.SetSelection(CollapsedSelection(1))
+		hcSup := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stSup,
+				LineLimits: SingleLine(),
+				OnChange: func(*Cx, string) {
+					stSup.SetSelection(CollapsedSelection(1))
+				},
+				OnSelectionChange: func(*Cx, TextSelection) {
+					selCB2++
+				},
+			}).ID("sup").Style(NewStyle().Width(120).Height(28).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, false)
+		defer hcSup.Close()
+		supID, _ := hcSup.win.pipeline.tree.lookupByID("sup")
+		hcSup.Focus(uint64(supID))
+		hcSup.Settle()
+		hcSup.SendText("Z")
+		if selCB2 != 0 {
+			t.Fatalf("OnSelectionChange fired despite OnChange restoring oldSel: %d", selCB2)
+		}
+		// Invalid UTF-8 in KeyEvent.Text reports errInvalidUTF8Text (P2-6).
+		hcSup.win.sendKey(KeyEvent{Key: "a", Text: string([]byte{0xff})})
+		foundUTF8Err := false
+		for _, err := range hcSup.Errors() {
+			if errors.Is(err, errInvalidUTF8Text) {
+				foundUTF8Err = true
+			}
+		}
+		if !foundUTF8Err {
+			t.Fatalf("expected errInvalidUTF8Text for invalid KeyEvent.Text, got %v", hcSup.Errors())
+		}
+
+		// Stale Blocks fallback when OnKeyDown mutates text and returns false (R0-P1-7).
+		stStale := NewTextFieldState("line1\nline2")
+		hcStale := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stStale,
+				LineLimits: MultiLine(2, 4),
+			}).ID("stale").Style(NewStyle().Width(120).Build()).OnKeyDown(func(*Cx, KeyEvent) bool {
+				stStale.SetText("fresh1\nfresh2\nfresh3")
+				return false
+			})
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, false)
+		defer hcStale.Close()
+		staleID, _ := hcStale.win.pipeline.tree.lookupByID("stale")
+		hcStale.Focus(uint64(staleID))
+		hcStale.Settle()
+		hcStale.win.sendKey(KeyEvent{Key: KeyDown})
+		hcStale.win.sendKey(KeyEvent{Key: KeyEnd})
+		hcStale.Settle()
+		if stStale.PeekSelection().Focus > len(stStale.PeekText()) {
+			t.Fatalf("stale blocks produced out-of-bounds offset %d", stStale.PeekSelection().Focus)
+		}
+
+		// sendText drains pending queue inputs on exit (R0-P1-5).
+		stQ := NewTextFieldState("")
+		queued := false
+		var hcQ *headlessCore
+		hcQ = newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      stQ,
+				LineLimits: SingleLine(),
+				OnChange: func(*Cx, string) {
+					if !queued {
+						queued = true
+						hcQ.win.input.enqueuePendingInput(pendingInput{kind: inputKindText, text: "!"})
+					}
+				},
+			}).ID("q").Style(NewStyle().Width(120).Height(28).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, false)
+		defer hcQ.Close()
+		qID, _ := hcQ.win.pipeline.tree.lookupByID("q")
+		hcQ.Focus(uint64(qID))
+		hcQ.Settle()
+		hcQ.win.sendText("hi")
+		if stQ.PeekText() != "hi!" {
+			t.Fatalf("sendText did not drain pending input on exit: %q", stQ.PeekText())
+		}
+	})
+
+	// 8. R0-P1-11 + P2-5 + P2-8: Measure double-known skip, Baselines fallback, empty caret align, redacted inspect.
+	t.Run("measure_baselines_caret_and_redacted_inspect", func(t *testing.T) {
+		st := NewTextFieldState("hello")
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      st,
+				LineLimits: SingleLine(),
+			}).ID("mb").Style(NewStyle().Width(120).Height(28).TextAlign(Center).Build())
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+		id, _ := hc.win.pipeline.tree.lookupByID("mb")
+		n := hc.win.pipeline.tree.arena.resolve(id)
+		ec := n.editableCold()
+		ec.clearLayoutCache()
+		leaf := &editableLeaf{pipeline: hc.win.pipeline, nodeID: id}
+		sz := leaf.Measure(layout.Size[float32]{Width: 120, Height: 28}, layout.Size[layout.AvailableSpace]{})
+		if sz.Width != 120 || sz.Height != 28 || ec.para != nil || ec.blocks != nil {
+			t.Fatalf("double-known Measure did not skip layout: sz=%+v para=%v", sz, ec.para)
+		}
+		bl := leaf.Baselines(layout.Size[float32]{Width: 120, Height: 28})
+		if !bl.HasFirst || !(bl.First > 0) {
+			t.Fatalf("Baselines fallback failed: %+v", bl)
+		}
+		// Empty fonts returns zero LeafBaselines rather than HasFirst:true, First:0.
+		leafNoFont := &editableLeaf{pipeline: &framePipeline{tree: hc.win.pipeline.tree}, nodeID: id}
+		if got := leafNoFont.Baselines(layout.Size[float32]{Width: 120, Height: 28}); got.HasFirst {
+			t.Fatalf("Baselines without fonts must return zero value, got %+v", got)
+		}
+		// Empty caret centering.
+		cr := Rect{X: 10, Y: 5, Width: 100, Height: 24}
+		if x := emptyEditableCaretX(cr, Center, nil); x <= cr.X || x >= cr.X+cr.Width {
+			t.Fatalf("centered empty caret x=%v out of interior", x)
+		}
+		// P2-8: buildInspectEditableText enforces n.flags&flagRedacted even when ec.redacted is false.
+		ec.redacted = false
+		n.flags |= flagRedacted
+		info := buildInspectEditableText(n, ec)
+		if !info.Redacted || info.Content != "" {
+			t.Fatalf("buildInspectEditableText leaked unredacted content: %+v", info)
+		}
+	})
+
+	// 9. Same-frame state swap + blur fires OnEditEnd exactly once, and Overlay EditableText matches Oracle.
+	t.Run("swap_plus_blur_and_overlay", func(t *testing.T) {
+		s1 := NewTextFieldState("one")
+		s2 := NewTextFieldState("two")
+		swapped := NewState(false)
+		ends := 0
+		hc := newEditableTestHC(Func(func(cx *Cx) Element {
+			cur := s1
+			if swapped.Get(cx) {
+				cur = s2
+			}
+			return Column(
+				EditableText(EditableTextSpec{
+					State:      cur,
+					LineLimits: SingleLine(),
+					OnEditEnd:  func(*Cx, EditEndEvent) { ends++ },
+				}).ID("ed").Style(NewStyle().Width(120).Height(28).Build()),
+				Div().ID("other").Focusable(true).Style(NewStyle().Width(60).Height(28).Build()),
+			)
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		hc.Focus(uint64(edID))
+		hc.Settle()
+		swapped.Set(true)
+		hc.Blur()
+		hc.Settle()
+		if ends != 1 {
+			t.Fatalf("same-frame swap+blur fired OnEditEnd %d times, want 1", ends)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Overlay hosting EditableText (entry 2).
+		ovState := NewTextFieldState("ov")
+		hcOv := newEditableTestHC(Func(func(*Cx) Element {
+			return Overlay(OverlaySpec{
+				Position: &Point{X: 10, Y: 10},
+				Content: func(*Cx) Element {
+					return EditableText(EditableTextSpec{
+						State:      ovState,
+						LineLimits: SingleLine(),
+					}).ID("oved").Style(NewStyle().Width(140).Height(28).Build())
+				},
+			})
+		}), nil, 300, 200, 1, LayoutDirectionLeftToRight, true)
+		defer hcOv.Close()
+		ovID, err := hcOv.win.pipeline.tree.lookupByID("oved")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hcOv.Focus(uint64(ovID))
+		hcOv.Settle()
+		hcOv.SendText("!")
+		hcOv.Settle()
+		if ovState.PeekText() != "ov!" {
+			t.Fatalf("overlay editable text = %q, want \"ov!\"", ovState.PeekText())
+		}
+		if err := hcOv.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

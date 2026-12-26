@@ -84,7 +84,7 @@ func lineExtraEqual(a, b *lineExtra) bool {
 	return true
 }
 
-func lineEqual(a, b *Line) bool {
+func lineEqual(a, b *Line, checkSrc bool) bool {
 	if a == b {
 		return true
 	}
@@ -108,7 +108,7 @@ func lineEqual(a, b *Line) bool {
 		!eqF32(a.Baseline, b.Baseline) ||
 		!eqF32(a.above, b.above) ||
 		!eqF32(a.startPen, b.startPen) ||
-		a.src != b.src ||
+		(checkSrc && a.src != b.src) ||
 		len(a.Glyphs) != len(b.Glyphs) ||
 		!lineExtraEqual(a.extra, b.extra) {
 		return false
@@ -124,6 +124,10 @@ func lineEqual(a, b *Line) bool {
 // ParagraphEqual reports whether two laid-out paragraphs have identical
 // exported and internal layout fields.
 func ParagraphEqual(a, b *Paragraph) bool {
+	return paragraphEqual(a, b, true)
+}
+
+func paragraphEqual(a, b *Paragraph, checkSrc bool) bool {
 	if a == b {
 		return true
 	}
@@ -143,7 +147,7 @@ func ParagraphEqual(a, b *Paragraph) bool {
 		return false
 	}
 	for i := range a.Lines {
-		if !lineEqual(&a.Lines[i], &b.Lines[i]) {
+		if !lineEqual(&a.Lines[i], &b.Lines[i], checkSrc) {
 			return false
 		}
 	}
@@ -182,7 +186,7 @@ func BlocksEqual(a, b *Blocks) bool {
 			!eqF64(ap.height, bp.height) ||
 			ap.run != bp.run ||
 			ap.nRuns != bp.nRuns ||
-			!ParagraphEqual(ap.p, bp.p) {
+			!paragraphEqual(ap.p, bp.p, false) {
 			return false
 		}
 	}

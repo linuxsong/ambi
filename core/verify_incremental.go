@@ -1741,6 +1741,9 @@ func compareTreeTextFieldHosts(mainTree, refTree *treeStore, mainToRef map[NodeI
 		if mEntry.textSub == nil || mEntry.selSub == nil {
 			return mismatchf("textFieldHosts[%p] main node subscribers missing", st)
 		}
+		if rEntry.textSub != nil || rEntry.selSub != nil {
+			return mismatchf("textFieldHosts[%p] ref node subscribers must be nil", st)
+		}
 		mn := mainTree.arena.resolve(mEntry.nodeID)
 		if mn == nil || mn.cold == nil || mn.cold.editable == nil || mn.cold.editable.committedState != st {
 			return mismatchf("textFieldHosts[%p] main committedState mismatch", st)

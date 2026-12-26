@@ -234,7 +234,10 @@ func (w *Window) sendText(text string) {
 		r.enqueuePendingInput(pendingInput{kind: inputKindText, text: text})
 		return
 	}
-	_ = w.dispatchTextSync(text)
+	if deferred := w.dispatchTextSync(text); deferred {
+		return
+	}
+	w.drainPendingInputsAtSafeExit()
 }
 
 func (w *Window) sendKey(ev KeyEvent) {

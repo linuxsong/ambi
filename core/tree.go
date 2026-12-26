@@ -1016,6 +1016,7 @@ func (t *treeStore) commitTextFieldHosts(nextStates map[*TextFieldState]NodeID) 
 			continue
 		}
 		if writeExternal {
+			st.breakUndoCoalescing()
 			if oldEntry.textSub != nil {
 				st.textDep.src.subs.remove(oldEntry.textSub)
 			}

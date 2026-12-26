@@ -1,6 +1,7 @@
 package text
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"unsafe"
@@ -75,8 +76,27 @@ func TestItemizeControlRunIsolation(t *testing.T) {
 			if len(p.Lines) == 0 {
 				t.Fatal("expected at least one line")
 			}
-			_ = p.Lines[0].CaretXAffinity(len(tc.s), AffinityStrong)
-			_ = p.Lines[0].RangeExtents(0, len(tc.s))
+			// Hard line breaks split into multiple lines and exclude trailing terminators from Line.End.
+			wantEnd := len(strings.TrimRight(tc.s, "\n"))
+			if gotEnd := p.Lines[len(p.Lines)-1].End; gotEnd != wantEnd {
+				t.Fatalf("%s: last line.End=%d, want %d (lines=%d)", tc.name, gotEnd, wantEnd, len(p.Lines))
+			}
+			for li := range p.Lines {
+				line := &p.Lines[li]
+				cx := line.CaretXAffinity(line.End, AffinityStrong)
+				if math.IsNaN(float64(cx)) || math.IsInf(float64(cx), 0) || cx < 0 {
+					t.Fatalf("%s line %d: invalid end CaretXAffinity=%v", tc.name, li, cx)
+				}
+				exts := line.RangeExtents(line.Start, line.End)
+				if line.Width > 0 && len(exts) == 0 {
+					t.Fatalf("%s line %d: expected non-empty RangeExtents for width=%v", tc.name, li, line.Width)
+				}
+				for _, ext := range exts {
+					if math.IsNaN(float64(ext.Left)) || math.IsNaN(float64(ext.Right)) || ext.Right < ext.Left {
+						t.Fatalf("%s line %d: invalid extent %+v", tc.name, li, ext)
+					}
+				}
+			}
 		})
 	}
 
@@ -135,6 +155,17 @@ func TestParagraphAndBlocksEqual(t *testing.T) {
 	b3 := fs.NewBlocks("line1\nline2X\nline3", nil, st, opt)
 	if !BlocksEqual(b1, b3) {
 		t.Fatal("BlocksEqual must treat incrementally updated and freshly built Blocks as equal")
+	}
+	// BlocksEqual skips redundant per-line src string comparison when top-level b.s matches.
+	b3.paras[0].p = &Paragraph{}
+	*b3.paras[0].p = *b1.paras[0].p
+	b3.paras[0].p.Lines = append([]Line(nil), b1.paras[0].p.Lines...)
+	b3.paras[0].p.Lines[0].src = "ignored-in-blocks-equal"
+	if !BlocksEqual(b1, b3) {
+		t.Fatal("BlocksEqual must skip redundant line.src check when top-level text matches")
+	}
+	if ParagraphEqual(b1.paras[0].p, b3.paras[0].p) {
+		t.Fatal("ParagraphEqual must still compare line.src")
 	}
 	if BlocksEqual(b1, b2) {
 		t.Fatal("BlocksEqual must detect text difference")

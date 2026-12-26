@@ -215,7 +215,7 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 	if geomNode.kind == kindText && geomNode.cold != nil && geomNode.cold.text != nil {
 		info.Text = buildInspectText(geomNode.cold.text)
 	} else if geomNode.kind == kindEditableText && geomNode.cold != nil && geomNode.cold.editable != nil {
-		info.Text = buildInspectEditableText(geomNode.cold.editable)
+		info.Text = buildInspectEditableText(geomNode, geomNode.cold.editable)
 	}
 	return info, nil
 }

@@ -911,10 +911,10 @@ func (w *Window) settleFocusOnCommit(root *RenderNode) {
 			tree.markDirty(newNode, focusDirty)
 		}
 	}
-	w.migrateActiveEditSession(tree, root, curFocus)
+	w.migrateActiveEditSession(tree, curFocus)
 }
 
-func (w *Window) migrateActiveEditSession(tree *treeStore, root *RenderNode, curFocus NodeID) {
+func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 	f := &w.focus
 	old := f.activeEdit
 	var newEditNode NodeID
@@ -964,7 +964,7 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, root *RenderNode, cur
 		baseCx.now = now
 		target := tree.arena.resolve(oldID)
 		if target == nil || target.flags&flagDead != 0 {
-			target = root
+			target = tree.rootNode()
 		}
 		var cx *Cx
 		if target != nil && target.flags&flagDead == 0 {

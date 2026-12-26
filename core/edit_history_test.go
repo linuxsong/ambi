@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/linuxsong/ambi/internal/text"
 )
 
 func TestTextFieldStateRangeAndSelection(t *testing.T) {
@@ -81,11 +83,11 @@ func TestTextFieldStateEditBytesAndUndoBudget(t *testing.T) {
 
 	// Coalesced insert exceeding 64 KiB triggers the same barrier.
 	s4 := NewTextFieldState("")
-	_, _, _, err := s4.applyFilteredEdit(TextRange{}, strings.Repeat("b", undoMaxBytes-4), nil, false, editMergeInsert)
+	_, _, _, err := s4.applyFilteredEdit(TextRange{}, strings.Repeat("b", undoMaxBytes-4), nil, false, false, editMergeInsert)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, err = s4.applyFilteredEdit(TextRange{Start: undoMaxBytes - 4, End: undoMaxBytes - 4}, "12345", nil, false, editMergeInsert)
+	_, _, _, err = s4.applyFilteredEdit(TextRange{Start: undoMaxBytes - 4, End: undoMaxBytes - 4}, "12345", nil, false, false, editMergeInsert)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,26 +97,61 @@ func TestTextFieldStateEditBytesAndUndoBudget(t *testing.T) {
 
 	// Normal coalescing for insert, backspace, and forward delete stays in 1 undo entry per group.
 	sc := NewTextFieldState("xy")
-	_, _, _, _ = sc.applyFilteredEdit(TextRange{Start: 2, End: 2}, "a", nil, false, editMergeInsert)
-	_, _, _, _ = sc.applyFilteredEdit(TextRange{Start: 3, End: 3}, "b", nil, false, editMergeInsert)
+	_, _, _, _ = sc.applyFilteredEdit(TextRange{Start: 2, End: 2}, "a", nil, false, false, editMergeInsert)
+	_, _, _, _ = sc.applyFilteredEdit(TextRange{Start: 3, End: 3}, "b", nil, false, false, editMergeInsert)
 	if len(sc.undo) != 1 || sc.PeekText() != "xyab" {
 		t.Fatalf("insert coalesce failed: undo=%d text=%q", len(sc.undo), sc.PeekText())
 	}
 	sc.breakUndoCoalescing()
-	_, _, _, _ = sc.applyFilteredEdit(TextRange{Start: 3, End: 4}, "", nil, false, editMergeBackspace)
-	_, _, _, _ = sc.applyFilteredEdit(TextRange{Start: 2, End: 3}, "", nil, false, editMergeBackspace)
+	_, _, _, _ = sc.applyFilteredEdit(TextRange{Start: 3, End: 4}, "", nil, false, false, editMergeBackspace)
+	_, _, _, _ = sc.applyFilteredEdit(TextRange{Start: 2, End: 3}, "", nil, false, false, editMergeBackspace)
 	if len(sc.undo) != 2 || sc.PeekText() != "xy" {
 		t.Fatalf("backspace coalesce failed: undo=%d text=%q", len(sc.undo), sc.PeekText())
 	}
 	sc.SetSelection(CollapsedSelection(0))
-	_, _, _, _ = sc.applyFilteredEdit(TextRange{Start: 0, End: 1}, "", nil, false, editMergeDelete)
-	_, _, _, _ = sc.applyFilteredEdit(TextRange{Start: 0, End: 1}, "", nil, false, editMergeDelete)
+	_, _, _, _ = sc.applyFilteredEdit(TextRange{Start: 0, End: 1}, "", nil, false, false, editMergeDelete)
+	_, _, _, _ = sc.applyFilteredEdit(TextRange{Start: 0, End: 1}, "", nil, false, false, editMergeDelete)
 	if len(sc.undo) != 3 || sc.PeekText() != "" {
 		t.Fatalf("delete coalesce failed: undo=%d text=%q", len(sc.undo), sc.PeekText())
 	}
+	// Verify popped undo slot is zeroed (no GC retention).
 	sc.Undo()
 	if sc.PeekText() != "xy" {
 		t.Fatalf("undo after delete coalesce = %q, want \"xy\"", sc.PeekText())
+	}
+	if popped := sc.undo[:cap(sc.undo)][len(sc.undo)]; popped.oldBytes.heap != "" || popped.oldBytes.n != 0 || popped.newBytes.n != 0 {
+		t.Fatalf("popped undo slot was not zeroed: %+v", popped)
+	}
+	sc.Redo()
+	if poppedR := sc.redo[:cap(sc.redo)][len(sc.redo)]; poppedR.oldBytes.heap != "" || poppedR.oldBytes.n != 0 || poppedR.newBytes.n != 0 {
+		t.Fatalf("popped redo slot was not zeroed: %+v", poppedR)
+	}
+
+	// R0-P0-1: editMergeDelete must NOT coalesce when top.newBytes is non-empty (e.g. InputFilter rewrote deletion).
+	sd := NewTextFieldState("abcd")
+	rewriteOnce := false
+	rewriteFilter := func(ch TextEditChange) (string, TextSelection, bool) {
+		if !rewriteOnce {
+			rewriteOnce = true
+			return "Xbcd", CollapsedSelection(0), true
+		}
+		return ch.NewText, CollapsedSelection(0), true
+	}
+	_, _, _, err = sd.applyFilteredEdit(TextRange{Start: 0, End: 1}, "", rewriteFilter, false, false, editMergeDelete)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err = sd.applyFilteredEdit(TextRange{Start: 0, End: 1}, "", rewriteFilter, false, false, editMergeDelete)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sd.undo) != 2 {
+		t.Fatalf("R0-P0-1: delete coalesced across non-empty newBytes, undo len=%d", len(sd.undo))
+	}
+	ok1 := sd.Undo()
+	ok2 := sd.Undo()
+	if !ok1 || !ok2 || sd.PeekText() != "abcd" {
+		t.Fatalf("R0-P0-1: undo sequence corrupted text: ok1=%v ok2=%v text=%q", ok1, ok2, sd.PeekText())
 	}
 
 	// Verify ClearHistory and historyDep flip-only notifications.
@@ -218,8 +255,10 @@ func TestTextFieldStateValidationAndErrorCallback(t *testing.T) {
 	var escaped *TextEditBuffer
 	func() {
 		defer func() {
-			if r := recover(); r == nil {
-				t.Fatal("expected panic on reentrant mutation inside Edit")
+			r := recover()
+			lpe, ok := r.(lifecyclePhaseError)
+			if !ok || lpe.phase != "reentrant text mutation" {
+				t.Fatalf("expected lifecyclePhaseError(reentrant text mutation), got %#v", r)
 			}
 		}()
 		s.Edit(func(b *TextEditBuffer) {
@@ -227,15 +266,46 @@ func TestTextFieldStateValidationAndErrorCallback(t *testing.T) {
 			s.SetText("boom")
 		})
 	}()
-	// Escaped closed buffer panics.
+	// Reentrant applyFilteredEdit inside InputFilter panics lifecyclePhaseError (R0-P1-1).
 	func() {
 		defer func() {
-			if r := recover(); r == nil {
-				t.Fatal("expected panic on closed TextEditBuffer")
+			r := recover()
+			lpe, ok := r.(lifecyclePhaseError)
+			if !ok || lpe.phase != "reentrant text mutation" {
+				t.Fatalf("expected lifecyclePhaseError on reentrant applyFilteredEdit, got %#v", r)
+			}
+		}()
+		_, _, _, _ = s.applyFilteredEdit(TextRange{}, "a", func(ch TextEditChange) (string, TextSelection, bool) {
+			_, _, _, _ = s.applyFilteredEdit(TextRange{}, "b", nil, false, false, editMergeNone)
+			return ch.NewText, ch.NewSelection, true
+		}, false, false, editMergeNone)
+	}()
+	// Escaped closed buffer panics lifecyclePhaseError.
+	func() {
+		defer func() {
+			r := recover()
+			lpe, ok := r.(lifecyclePhaseError)
+			if !ok || lpe.phase != "closed edit buffer" {
+				t.Fatalf("expected lifecyclePhaseError(closed edit buffer), got %#v", r)
 			}
 		}()
 		escaped.Replace(TextRange{}, "nope")
 	}()
+
+	// P2-7: SetText and Edit reset affinity to AffinityStrong.
+	sa := NewTextFieldState("abc")
+	sa.affinity = text.AffinityBefore
+	sa.SetText("abcd")
+	if sa.affinity != text.AffinityStrong {
+		t.Fatalf("SetText kept affinity %v", sa.affinity)
+	}
+	sa.affinity = text.AffinityBefore
+	sa.Edit(func(b *TextEditBuffer) {
+		b.Replace(TextRange{Start: 0, End: 1}, "Z")
+	})
+	if sa.affinity != text.AffinityStrong {
+		t.Fatalf("Edit kept affinity %v", sa.affinity)
+	}
 
 	// Mid-grapheme valid UTF-8 offset snaps to nearest grapheme boundary.
 	s2 := NewTextFieldState("e\u0301x")
@@ -255,6 +325,7 @@ func TestTextFieldStateInputFilterAndSanitize(t *testing.T) {
 			return ch.NewText, ch.NewSelection, true
 		},
 		false,
+		false,
 		editMergeNone,
 	)
 	if err != nil || !ok {
@@ -262,6 +333,51 @@ func TestTextFieldStateInputFilterAndSanitize(t *testing.T) {
 	}
 	if s.PeekText() != "hello\nworld!?" {
 		t.Fatalf("single-line sanitize corrupted existing newline or missed inserted newline: %q", s.PeekText())
+	}
+
+	// R0-DE-1: select-all replace "x\n" -> "y\n" (single-line) strips "\n".
+	sDE1 := NewTextFieldState("x\n")
+	_, _, _, err = sDE1.applyFilteredEdit(
+		TextRange{Start: 0, End: 2},
+		"y\n",
+		func(ch TextEditChange) (string, TextSelection, bool) {
+			return ch.NewText, ch.NewSelection, true
+		},
+		false,
+		false,
+		editMergeNone,
+	)
+	if err != nil || sDE1.PeekText() != "y" {
+		t.Fatalf("R0-DE-1 single-line select-all replace got (%q, err=%v), want \"y\"", sDE1.PeekText(), err)
+	}
+	// R0-DE-1: select-all replace "x\n" -> "y\r\n" (multi-line) normalizes to "y\n" (never "y\n\n").
+	sDE2 := NewTextFieldState("x\n")
+	_, _, _, err = sDE2.applyFilteredEdit(
+		TextRange{Start: 0, End: 2},
+		"y\r\n",
+		func(ch TextEditChange) (string, TextSelection, bool) {
+			return ch.NewText, ch.NewSelection, true
+		},
+		true,
+		true,
+		editMergeNone,
+	)
+	if err != nil || sDE2.PeekText() != "y\n" {
+		t.Fatalf("R0-DE-1 multi-line select-all replace got (%q, err=%v), want \"y\\n\"", sDE2.PeekText(), err)
+	}
+	// R0-P1-8: single-line allowTab preserves '\t', disallow strips '\t'.
+	outTab, _ := sanitizeFilteredSegment("ab", TextRange{Start: 1, End: 1}, "\t", "a\tb", CollapsedSelection(2), false, true, false)
+	if outTab != "a\tb" {
+		t.Fatalf("allowTab=true stripped tab: %q", outTab)
+	}
+	outNoTab, _ := sanitizeFilteredSegment("ab", TextRange{Start: 1, End: 1}, "\t", "a\tb", CollapsedSelection(2), false, false, false)
+	if outNoTab != "ab" {
+		t.Fatalf("allowTab=false kept tab: %q", outNoTab)
+	}
+	// UTF-8 rune-start alignment inside bounded prefix/suffix matching.
+	outUTF8, _ := sanitizeFilteredSegment("éxé", TextRange{Start: 2, End: 3}, "è", "éèé", CollapsedSelection(4), false, false, true)
+	if outUTF8 != "éèé" || !utf8.ValidString(outUTF8) {
+		t.Fatalf("UTF-8 bounded sanitize failed: %q", outUTF8)
 	}
 
 	// Invalid UTF-8 returned by InputFilter is rejected without mutating text.
@@ -272,6 +388,7 @@ func TestTextFieldStateInputFilterAndSanitize(t *testing.T) {
 			return string([]byte{0xff}), CollapsedSelection(0), true
 		},
 		false,
+		false,
 		editMergeNone,
 	)
 	if !errors.Is(err, errInvalidUTF8Text) {
@@ -279,15 +396,41 @@ func TestTextFieldStateInputFilterAndSanitize(t *testing.T) {
 	}
 
 	// Inserted segment length change remaps filteredSel accurately.
-	out, sel := sanitizeFilteredSegment("ab", "a\r\nb", TextSelection{Anchor: 1, Focus: 4}, false)
+	out, sel := sanitizeFilteredSegment("ab", TextRange{Start: 1, End: 1}, "\r\n", "a\r\nb", TextSelection{Anchor: 1, Focus: 4}, false, false, true)
 	if out != "ab" || sel != (TextSelection{Anchor: 1, Focus: 2}) {
 		t.Fatalf("single-line remap got (%q, %+v), want (\"ab\", {1,2})", out, sel)
 	}
-	out, sel = sanitizeFilteredSegment("ab", "a\r\nb", TextSelection{Anchor: 2, Focus: 4}, true)
+	out, sel = sanitizeFilteredSegment("ab", TextRange{Start: 1, End: 1}, "\r\n", "a\r\nb", TextSelection{Anchor: 2, Focus: 4}, true, true, true)
 	if out != "a\nb" || sel != (TextSelection{Anchor: 1, Focus: 3}) || !utf8.ValidString(out) {
 		t.Fatalf("multi-line CRLF remap got (%q, %+v), want (\"a\\nb\", {1,3})", out, sel)
 	}
+
+	// P2-3: when textDep takes the fast nodeSubscriber path and selDep falls back to notifyPass,
+	// textDep's nodeSubscriber must be notified exactly once (no double notify).
+	app := NewApp()
+	sn := NewTextFieldState("a")
+	sn.bindApp(app, "test")
+	tree := newTreeStore(app)
+	rootNode := tree.arena.alloc()
+	tree.root = rootNode.id
+	sn.textDep.src.subs.add(&nodeSubscriber{tree: tree, nodeID: rootNode.id, kind: subEditableText, state: computedClean})
+	selSubHits := 0
+	sn.selDep.src.subs.add(testSubscriberFunc(func(*notifyPass, bool) {
+		selSubHits++
+	}))
+	seqBefore := tree.fullDirtySeq
+	sn.Replace(TextRange{Start: 1, End: 1}, "b")
+	if tree.fullDirtySeq != seqBefore+1 {
+		t.Fatalf("textDep notified %d times across mixed fast/slow path, want 1", tree.fullDirtySeq-seqBefore)
+	}
+	if selSubHits != 1 {
+		t.Fatalf("selDep notified %d times, want 1", selSubHits)
+	}
 }
+
+type testSubscriberFunc func(*notifyPass, bool)
+
+func (f testSubscriberFunc) onInvalidate(pass *notifyPass, dirty bool) { f(pass, dirty) }
 
 func TestTextFieldStateComputedAndDepOwner(t *testing.T) {
 	app := NewApp()

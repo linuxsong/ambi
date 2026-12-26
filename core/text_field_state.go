@@ -435,17 +435,17 @@ func (s *TextFieldState) PeekCanRedo() bool {
 }
 
 // SetText replaces the entire text, clamping selection to valid grapheme boundaries.
-func (s *TextFieldState) SetText(text string) {
+func (s *TextFieldState) SetText(value string) {
 	if s == nil {
 		panic(errNilTextFieldState)
 	}
 	s.checkMutationAllowed("TextFieldState.SetText")
-	if !utf8.ValidString(text) {
+	if !utf8.ValidString(value) {
 		s.reportTextError(errInvalidUTF8Text)
 		return
 	}
-	nextSel := clampAndSnapSelection(text, s.sel)
-	s.commitChange(text, nextSel, s.affinity, editMergeNone)
+	nextSel := clampAndSnapSelection(value, s.sel)
+	s.commitChange(value, nextSel, editMergeNone)
 }
 
 // SetSelection updates the selection without altering text or recording undo history.
@@ -489,7 +489,7 @@ func (s *TextFieldState) Replace(r TextRange, replacement string) {
 	}
 	next := s.text[:r.Start] + replacement + s.text[r.End:]
 	caret := snapToGraphemeBoundary(next, r.Start+len(replacement))
-	s.commitChange(next, CollapsedSelection(caret), text.AffinityStrong, editMergeNone)
+	s.commitChange(next, CollapsedSelection(caret), editMergeNone)
 }
 
 // Edit executes fn against an atomic staging buffer. Invalid offsets or ranges
@@ -520,7 +520,7 @@ func (s *TextFieldState) Edit(fn func(b *TextEditBuffer)) {
 		s.reportTextError(buf.err)
 		return
 	}
-	s.commitChange(buf.text, buf.sel, s.affinity, editMergeNone)
+	s.commitChange(buf.text, buf.sel, editMergeNone)
 }
 
 // Undo reverts the latest undo entry if present.
@@ -533,6 +533,7 @@ func (s *TextFieldState) Undo() bool {
 		return false
 	}
 	entry := s.undo[len(s.undo)-1]
+	s.undo[len(s.undo)-1] = undoEntry{}
 	s.undo = s.undo[:len(s.undo)-1]
 	s.undoBytes -= entry.cost
 	s.redo = append(s.redo, entry)
@@ -556,6 +557,7 @@ func (s *TextFieldState) Redo() bool {
 		return false
 	}
 	entry := s.redo[len(s.redo)-1]
+	s.redo[len(s.redo)-1] = undoEntry{}
 	s.redo = s.redo[:len(s.redo)-1]
 	s.redoBytes -= entry.cost
 	s.undo = append(s.undo, entry)
@@ -643,7 +645,7 @@ func (s *TextFieldState) applyRestoredState(next string, start, oldEnd, newEnd i
 	s.notifyDeps(textChanged, selChanged, histFlipped)
 }
 
-func (s *TextFieldState) commitChange(nextText string, nextSel TextSelection, nextAff text.Affinity, merge editMergeKind) (textChanged, selChanged bool) {
+func (s *TextFieldState) commitChange(nextText string, nextSel TextSelection, merge editMergeKind) (textChanged, selChanged bool) {
 	textChanged = nextText != s.text
 	selChanged = nextSel != s.sel
 	if !textChanged && !selChanged {
@@ -656,10 +658,10 @@ func (s *TextFieldState) commitChange(nextText string, nextSel TextSelection, ne
 	}
 	s.text = nextText
 	s.sel = nextSel
-	s.affinity = nextAff
+	s.affinity = text.AffinityStrong
 	if textChanged {
 		s.recordDiff(start, oldEnd, newEnd)
-		s.pushUndo(start, oldText[start:oldEnd], nextText[start:newEnd], oldSel, nextSel, oldAff, nextAff, merge)
+		s.pushUndo(start, oldText[start:oldEnd], nextText[start:newEnd], oldSel, nextSel, oldAff, text.AffinityStrong, merge)
 	} else {
 		s.lastMerge = editMergeNone
 	}
@@ -724,7 +726,7 @@ func (s *TextFieldState) tryCoalesceUndo(start int, oldSeg, newSeg string, oldSe
 		mergedOld = oldSeg + top.oldBytes.String()
 		mergedNew = top.newBytes.String()
 	case editMergeDelete:
-		if len(newSeg) != 0 || start != top.start {
+		if len(newSeg) != 0 || start != top.start || top.newBytes.Len() != 0 {
 			return false
 		}
 		mergedStart = top.start
@@ -788,9 +790,9 @@ func (s *TextFieldState) notifyDeps(textChanged, selChanged, histFlipped bool) {
 		return
 	}
 	// Fast zero-allocation path when only inline nodeSubscribers are attached.
-	if hLen == 0 &&
-		(tLen == 0 || s.textDep.src.subs.notifyNodeSubsOnly()) &&
-		(sLen == 0 || s.selDep.src.subs.notifyNodeSubsOnly()) {
+	tFast := tLen == 0 || s.textDep.src.subs.notifyNodeSubsOnly()
+	sFast := sLen == 0 || s.selDep.src.subs.notifyNodeSubsOnly()
+	if hLen == 0 && tFast && sFast {
 		return
 	}
 	pass := newNotifyPass(s.ownerApp)
@@ -800,10 +802,10 @@ func (s *TextFieldState) notifyDeps(textChanged, selChanged, histFlipped bool) {
 			pass.finishOnExit(completed)
 		}
 	}()
-	if tLen > 0 {
+	if !tFast {
 		s.textDep.src.subs.notify(&pass, true)
 	}
-	if sLen > 0 {
+	if !sFast {
 		s.selDep.src.subs.notify(&pass, true)
 	}
 	if hLen > 0 {
@@ -812,7 +814,8 @@ func (s *TextFieldState) notifyDeps(textChanged, selChanged, histFlipped bool) {
 	completed = true
 }
 
-func (s *TextFieldState) applyFilteredEdit(r TextRange, inserted string, filter InputFilter, multiLine bool, merge editMergeKind) (textChanged, selChanged, accepted bool, err error) {
+func (s *TextFieldState) applyFilteredEdit(r TextRange, inserted string, filter InputFilter, multiLine, allowTab bool, merge editMergeKind) (textChanged, selChanged, accepted bool, err error) {
+	s.checkMutationAllowed("TextFieldState.applyFilteredEdit")
 	oldText := s.text
 	oldSel := s.sel
 	rawNew := oldText[:r.Start] + inserted + oldText[r.End:]
@@ -820,7 +823,8 @@ func (s *TextFieldState) applyFilteredEdit(r TextRange, inserted string, filter 
 	rawSel := CollapsedSelection(rawCaret)
 	filtered := rawNew
 	filteredSel := rawSel
-	if filter != nil {
+	hasFilter := filter != nil
+	if hasFilter {
 		s.inMutation = true
 		var ok bool
 		func() {
@@ -843,13 +847,13 @@ func (s *TextFieldState) applyFilteredEdit(r TextRange, inserted string, filter 
 			return false, false, false, errInvalidUTF8Text
 		}
 	}
-	finalText, finalSel := sanitizeFilteredSegment(oldText, filtered, filteredSel, multiLine)
+	finalText, finalSel := sanitizeFilteredSegment(oldText, r, inserted, filtered, filteredSel, multiLine, allowTab, hasFilter)
 	finalSel = clampAndSnapSelection(finalText, finalSel)
 	if finalText == oldText && finalSel == oldSel {
 		return false, false, true, nil
 	}
 	// If the inserted segment was fully stripped/sanitized away, keep history clean unless selection moved.
-	tChanged, sChanged := s.commitChange(finalText, finalSel, text.AffinityStrong, merge)
+	tChanged, sChanged := s.commitChange(finalText, finalSel, merge)
 	return tChanged, sChanged, true, nil
 }
 
@@ -883,15 +887,41 @@ func alignOffsetToRuneStart(s string, off int) int {
 	return off
 }
 
-func sanitizeFilteredSegment(oldText, filtered string, sel TextSelection, multiLine bool) (string, TextSelection) {
+func filteredSanitizeBounds(oldText string, r TextRange, inserted, filtered string, hasFilter bool) (start, end int) {
+	if !hasFilter {
+		return r.Start, r.Start + len(inserted)
+	}
+	// Bound prefix/suffix matching to untouched regions outside r so replacing
+	// e.g. "x\n" with "y\n" (single-line) or "y\r\n" (multi-line) sanitizes the
+	// entire new segment while leaving untouched surrounding characters intact.
+	maxPrefix := min(r.Start, len(filtered))
+	prefix := 0
+	for prefix < maxPrefix && oldText[prefix] == filtered[prefix] {
+		prefix++
+	}
+	for prefix > 0 && ((prefix < len(oldText) && !utf8.RuneStart(oldText[prefix])) || (prefix < len(filtered) && !utf8.RuneStart(filtered[prefix]))) {
+		prefix--
+	}
+	maxSuffix := min(len(oldText)-r.End, len(filtered)-prefix)
+	suffix := 0
+	for suffix < maxSuffix && oldText[len(oldText)-1-suffix] == filtered[len(filtered)-1-suffix] {
+		suffix++
+	}
+	for suffix > 0 && ((len(oldText)-suffix < len(oldText) && !utf8.RuneStart(oldText[len(oldText)-suffix])) || (len(filtered)-suffix < len(filtered) && !utf8.RuneStart(filtered[len(filtered)-suffix]))) {
+		suffix--
+	}
+	return prefix, len(filtered) - suffix
+}
+
+func sanitizeFilteredSegment(oldText string, r TextRange, inserted, filtered string, sel TextSelection, multiLine, allowTab, hasFilter bool) (string, TextSelection) {
 	anchor := alignOffsetToRuneStart(filtered, sel.Anchor)
 	focus := alignOffsetToRuneStart(filtered, sel.Focus)
 	if oldText == filtered {
 		return filtered, TextSelection{Anchor: anchor, Focus: focus}
 	}
-	start, _, newEnd := computeTextDiff(oldText, filtered)
+	start, newEnd := filteredSanitizeBounds(oldText, r, inserted, filtered, hasFilter)
 	seg := filtered[start:newEnd]
-	if !segmentNeedsSanitize(seg, multiLine) {
+	if !segmentNeedsSanitize(seg, multiLine, allowTab) {
 		return filtered, TextSelection{Anchor: anchor, Focus: focus}
 	}
 	var b strings.Builder
@@ -906,19 +936,19 @@ func sanitizeFilteredSegment(oldText, filtered string, sel TextSelection, multiL
 		focusOut = -1
 	}
 	for i := 0; i < len(seg); {
-		r, sz := utf8.DecodeRuneInString(seg[i:])
+		r0, sz := utf8.DecodeRuneInString(seg[i:])
 		origByte := start + i
 		repl := ""
-		if r == '\r' && i+1 < len(seg) && seg[i+1] == '\n' {
+		if r0 == '\r' && i+1 < len(seg) && seg[i+1] == '\n' {
 			sz = 2
 			if multiLine {
 				repl = "\n"
 			}
-		} else if multiLine && (r == '\r' || r == '\n') {
+		} else if multiLine && (r0 == '\r' || r0 == '\n') {
 			repl = "\n"
-		} else if multiLine && r == '\t' {
+		} else if allowTab && r0 == '\t' {
 			repl = "\t"
-		} else if !text.IsLineBreak(r) && !unicode.IsControl(r) {
+		} else if !text.IsLineBreak(r0) && !unicode.IsControl(r0) {
 			repl = seg[i : i+sz]
 		}
 		mapped := b.Len()
@@ -947,11 +977,15 @@ func sanitizeFilteredSegment(oldText, filtered string, sel TextSelection, multiL
 	return b.String(), TextSelection{Anchor: anchorOut, Focus: focusOut}
 }
 
-func segmentNeedsSanitize(seg string, multiLine bool) bool {
+func segmentNeedsSanitize(seg string, multiLine, allowTab bool) bool {
 	for i := 0; i < len(seg); {
 		r, sz := utf8.DecodeRuneInString(seg[i:])
+		if r == '\t' && allowTab {
+			i += sz
+			continue
+		}
 		if multiLine {
-			if r == '\r' || (r != '\n' && r != '\t' && (text.IsLineBreak(r) || unicode.IsControl(r))) {
+			if r == '\r' || (r != '\n' && (text.IsLineBreak(r) || unicode.IsControl(r))) {
 				return true
 			}
 		} else if text.IsLineBreak(r) || unicode.IsControl(r) {

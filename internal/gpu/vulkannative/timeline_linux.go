@@ -55,8 +55,6 @@ type timelineState struct {
 	// Test hooks; set before first Submit (or protect closure state with atomics/mutex).
 	afterQueueSubmitHook func(seq uint64)
 	stopWaitTimeoutHook  func() time.Duration
-	completerWaitHook    func(target uint64) (int32, bool)
-	pollCounterHook      func(sem uint64) (uint64, int32)
 	nowHook              func() time.Time
 	sleepHook            func(time.Duration)
 }
@@ -229,10 +227,12 @@ func (d *Device) advanceCompletedSeqIfHealthy(seq uint64) bool {
 func (d *Device) signalStopOnce() {
 	d.timeline.stopRequested.Store(true)
 	d.broadcastWaiters()
-	if d.timeline.stopSem == 0 || d.devFn == nil || d.device == 0 || d.timeline.stopSignalScratchAddr == 0 {
-		return
-	}
+	d.signalWakeup()
 	d.timeline.stopSignalOnce.Do(func() {
+		if d.timeline.stopSem == 0 || d.devFn == nil || d.device == 0 ||
+			d.timeline.stopSignalScratch == nil || d.timeline.stopSignalScratchAddr == 0 {
+			return
+		}
 		// Never acquire locks or re-enter recordDeviceLost/signalStopOnce inside Do.
 		d.timeline.stopSignalRes = d.devFn.signalSemaphore(d.device, d.timeline.stopSignalScratchAddr)
 	})
@@ -389,19 +389,16 @@ func (d *Device) nextCompleterTarget() (uint64, bool) {
 		if d.shouldCompleterExit() {
 			return 0, false
 		}
-		if d.timeline.lastSubmitSeq.Load() > d.timeline.completedSeq.Load() {
-			return d.timeline.completedSeq.Load() + 1, true
+		submitted := d.timeline.lastSubmitSeq.Load()
+		completed := d.timeline.completedSeq.Load()
+		if submitted > completed {
+			return completed + 1, true
 		}
 		d.timeline.waitCond.Wait()
 	}
 }
 
 func (d *Device) waitCompleterSemaphores(target uint64) int32 {
-	if hook := d.timeline.completerWaitHook; hook != nil {
-		if res, handled := hook(target); handled {
-			return res
-		}
-	}
 	vals := unsafe.Slice((*uint64)(addrToUnsafePtr(d.timeline.completerWaitValsAddr)), 2)
 	vals[0] = target
 	vals[1] = 1
@@ -409,16 +406,7 @@ func (d *Device) waitCompleterSemaphores(target uint64) int32 {
 }
 
 func (d *Device) readAndAdvanceTimeline() bool {
-	var val uint64
-	var res int32
-	if hook := d.timeline.pollCounterHook; hook != nil {
-		val, res = hook(d.timeline.timelineSem)
-	} else {
-		res = d.devFn.getSemaphoreCounterValue(d.device, d.timeline.timelineSem, d.timeline.completerOutValAddr)
-		if res == vkSuccess {
-			val = *(*uint64)(addrToUnsafePtr(d.timeline.completerOutValAddr))
-		}
-	}
+	res := d.devFn.getSemaphoreCounterValue(d.device, d.timeline.timelineSem, d.timeline.completerOutValAddr)
 	if res == vkErrorDeviceLost {
 		d.recordDeviceLost(fmt.Errorf("vulkannative: vkGetSemaphoreCounterValue: VkResult %d", res))
 		return false
@@ -427,6 +415,7 @@ func (d *Device) readAndAdvanceTimeline() bool {
 		d.latchAndNotifyCompleterFault(fmt.Errorf("vulkannative: vkGetSemaphoreCounterValue: VkResult %d", res))
 		return false
 	}
+	val := *(*uint64)(addrToUnsafePtr(d.timeline.completerOutValAddr))
 	// Clamp to published lastSubmitSeq when GPU completes ahead of the owner's
 	// Store; the owner's imminent Store+Broadcast wakes us on the next waitMu check.
 	pub := d.timeline.lastSubmitSeq.Load()
@@ -457,6 +446,9 @@ func (d *Device) waitForCompleterExit(doneCh chan struct{}) bool {
 		res := d.devFn.deviceWaitIdle(d.device)
 		if res == vkSuccess {
 			d.advanceCompletedSeqIfHealthy(d.timeline.lastSubmitSeq.Load())
+			if !d.DeviceLost() {
+				d.submitRing.unresolvedInFlight = false
+			}
 		} else {
 			d.recordVKResult("vkDeviceWaitIdle(stop)", res)
 		}
@@ -473,15 +465,17 @@ func (d *Device) waitForCompleterExit(doneCh chan struct{}) bool {
 	case <-doneCh:
 		return false
 	case <-timer.C:
-		// Do not mutate d.submitRing without d.mu; caller publishes orphan state under d.mu.
-		return true
+		select {
+		case <-doneCh:
+			return false
+		default:
+			// Do not mutate d.submitRing without d.mu; caller publishes orphan state under d.mu.
+			return true
+		}
 	}
 }
 
 func (d *Device) pollSemaphoreCounterLocked() (uint64, int32) {
-	if d.timeline.pollCounterHook != nil {
-		return d.timeline.pollCounterHook(d.timeline.timelineSem)
-	}
 	defer d.scratch.reset()
 	out, outAddr, err := allocStruct[uint64](d.scratch)
 	if err != nil {
@@ -623,6 +617,9 @@ func (d *Device) reapCompletedLocked() {
 	hasDueSlot := d.submitRing.inFlight.count > 0 && d.submitRing.inFlight.oldestSeq() <= completed
 	hasDueDeferred := len(d.submitRing.deferredReleases) > 0 && d.submitRing.deferredMinSeq <= completed
 	if !hasDueSlot && !hasDueDeferred {
+		if d.clearResolvedInFlightLocked(completed) {
+			d.drainQuarantineLocked()
+		}
 		return
 	}
 
@@ -636,12 +633,24 @@ func (d *Device) reapCompletedLocked() {
 		d.retireSlotLocked(&due[i], canPoolCB)
 	}
 
+	_ = d.clearResolvedInFlightLocked(completed)
 	if !d.isQuarantinedLocked() && d.submitRing.inFlight.count == 0 {
 		d.drainQuarantineLocked()
 	}
 	if hasDueDeferred {
 		d.runDueDeferredReleasesLocked(completed)
 	}
+}
+
+func (d *Device) clearResolvedInFlightLocked(completed uint64) bool {
+	if !d.submitRing.unresolvedInFlight || d.submitRing.completerOrphaned || d.DeviceLost() {
+		return false
+	}
+	if d.submitRing.inFlight.count != 0 || completed < d.timeline.lastSubmitSeq.Load() {
+		return false
+	}
+	d.submitRing.unresolvedInFlight = false
+	return true
 }
 
 // deferReleaseLocked schedules a non-reentrant cleanup callback to run once

@@ -107,7 +107,7 @@ func openValidatedLavapipe(t *testing.T) *Device {
 			return realVKProbeAPI{loader: loader}, nil
 		},
 		func() (*vkABIScratch, error) { return newVKABIScratch(defaultScratchCap) },
-		OpenOptions{SuppressDiagnosticPrint: true},
+		OpenOptions{SuppressDiagnosticPrint: true, MaxInFlight: 3},
 		&diag,
 		true,
 	)
@@ -820,14 +820,14 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 
 		fake.setFailWaitIdle(vkErrorOutOfDeviceMemory)
 		polls := 0
-		dev.mu.Lock()
-		dev.timeline.pollCounterHook = func(uint64) (uint64, int32) {
+		fake.setGetSemValHook(func(uint64) (uint64, int32, bool) {
 			polls++
 			if polls == 1 {
-				return 0, vkSuccess
+				return 0, vkSuccess, true
 			}
-			return 1, vkSuccess
-		}
+			return 1, vkSuccess, true
+		})
+		dev.mu.Lock()
 		now := time.Unix(0, 0)
 		dev.timeline.nowHook = func() time.Time { return now }
 		dev.timeline.sleepHook = func(d time.Duration) { now = now.Add(d) }
@@ -865,9 +865,7 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 		}
 
 		fake.setFailWaitIdle(vkErrorOutOfHostMemory)
-		dev.mu.Lock()
-		dev.timeline.pollCounterHook = func(uint64) (uint64, int32) { return 99, vkErrorDeviceLost }
-		dev.mu.Unlock()
+		fake.setGetSemValHook(func(uint64) (uint64, int32, bool) { return 99, vkErrorDeviceLost, true })
 		dev.WaitIdle()
 		if !dev.DeviceLost() || dev.CompletedSeq() != 0 {
 			t.Fatalf("unexpected state after poll DEVICE_LOST: lost=%v completed=%d",
@@ -894,8 +892,8 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 
 		dev.Submit(cb)
 		fake.setFailWaitIdle(vkErrorOutOfDeviceMemory)
+		fake.setGetSemValHook(func(uint64) (uint64, int32, bool) { return 0, vkErrorUnknown, true })
 		dev.mu.Lock()
-		dev.timeline.pollCounterHook = func(uint64) (uint64, int32) { return 0, vkErrorUnknown }
 		now := time.Unix(0, 0)
 		dev.timeline.nowHook = func() time.Time { return now }
 		dev.timeline.sleepHook = func(d time.Duration) { now = now.Add(d) }
@@ -926,7 +924,10 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 				beforeFree, fake.freeCBCalls, beforeFreeMem, fake.freeMemCalls,
 				beforeDestroyImg, fake.destroyImageCalls, beforeDestroyBuf, fake.destroyBufferCalls)
 		}
-		if dev.submitRing.inFlight.count != 1 || len(dev.submitRing.quarantineCBs) != 1 || len(dev.submitRing.retiredQuarantine) != 1 {
+		// Under D4584, releasing the submitted tombstone cmdBufRes (vkCB==0) also
+		// queues it into retiredQuarantine alongside tex (destroyLocked is a no-op
+		// for tombstones), keeping native freeCB count unchanged at +3 on drain.
+		if dev.submitRing.inFlight.count != 1 || len(dev.submitRing.quarantineCBs) != 1 || len(dev.submitRing.retiredQuarantine) != 2 {
 			t.Fatalf("unexpected quarantine counts: inFlight=%d orphanCBs=%d retired=%d",
 				dev.submitRing.inFlight.count, len(dev.submitRing.quarantineCBs), len(dev.submitRing.retiredQuarantine))
 		}
@@ -935,7 +936,7 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 		qCmd := &cmdBufRes{vkCB: 8888, refs: []refCountedRes{child}, refsCount: 1}
 		dev.releaseRefLocked(qCmd)
 		dev.mu.Unlock()
-		if len(dev.submitRing.quarantineCBs) != 1 || len(dev.submitRing.retiredQuarantine) != 2 || child.refs != 1 {
+		if len(dev.submitRing.quarantineCBs) != 1 || len(dev.submitRing.retiredQuarantine) != 3 || child.refs != 1 {
 			t.Fatalf("cmdBufRes quarantine violated single-channel DAG rule: orphanCBs=%d retired=%d child.refs=%d",
 				len(dev.submitRing.quarantineCBs), len(dev.submitRing.retiredQuarantine), child.refs)
 		}
@@ -983,8 +984,8 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 
 		dev.Submit(cb)
 		fake.setFailWaitIdle(vkErrorOutOfDeviceMemory)
+		fake.setGetSemValHook(func(uint64) (uint64, int32, bool) { return 0, vkErrorUnknown, true })
 		dev.mu.Lock()
-		dev.timeline.pollCounterHook = func(uint64) (uint64, int32) { return 0, vkErrorUnknown }
 		now := time.Unix(0, 0)
 		dev.timeline.nowHook = func() time.Time { return now }
 		dev.timeline.sleepHook = func(d time.Duration) { now = now.Add(d) }
@@ -1021,8 +1022,8 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 
 		dev.Submit(cb)
 		fake.setFailWaitIdle(vkErrorUnknown)
+		fake.setGetSemValHook(func(uint64) (uint64, int32, bool) { return 0, vkErrorUnknown, true })
 		dev.mu.Lock()
-		dev.timeline.pollCounterHook = func(uint64) (uint64, int32) { return 0, vkErrorUnknown }
 		now := time.Unix(0, 0)
 		dev.timeline.nowHook = func() time.Time { return now }
 		dev.timeline.sleepHook = func(d time.Duration) { now = now.Add(d) }

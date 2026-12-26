@@ -274,7 +274,7 @@ func (d *Device) WriteBuffer(buffer webgpu.Buffer, offset uint64, data []byte) {
 		return
 	}
 	buf, ok := d.validateWriteBufferArgsLocked(buffer, offset, n)
-	if !ok {
+	if !ok || n == 0 {
 		return
 	}
 	for buf.lastSubmitSeq > d.CompletedSeq() {
@@ -290,9 +290,6 @@ func (d *Device) WriteBuffer(buffer webgpu.Buffer, offset uint64, data []byte) {
 		if !ok {
 			return
 		}
-	}
-	if n == 0 {
-		return
 	}
 	if buf.block == nil || uint64(len(buf.block.mapped)) < offset+n {
 		d.failValidation("WriteBuffer buffer %d is not host-mapped", buffer)

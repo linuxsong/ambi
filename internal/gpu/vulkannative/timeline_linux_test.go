@@ -13,14 +13,14 @@ import (
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 )
 
-func openFakeDevice(t *testing.T, fake *fakeVulkanState, maxInFlight int, enableVal bool) *Device {
+func openFakeDevice(t *testing.T, fake *fakeVulkanState, maxInFlight int) *Device {
 	t.Helper()
 	dev, _, err := openWithOptionsWith(
 		func() (vkProbeAPI, error) { return fake, nil },
 		func() (*vkABIScratch, error) { return newVKABIScratch(defaultScratchCap) },
 		OpenOptions{SuppressDiagnosticPrint: true, MaxInFlight: maxInFlight},
 		&bytes.Buffer{},
-		enableVal,
+		false,
 	)
 	if err != nil {
 		t.Fatalf("openFakeDevice(maxInFlight=%d) failed: %v", maxInFlight, err)
@@ -58,7 +58,7 @@ func waitCondition(t *testing.T, label string, cond func() bool) {
 func TestCommandBufferOwnershipAndFreePool(t *testing.T) {
 	t.Run("tombstone_and_delayed_release_after_reuse", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
-		dev := openFakeDevice(t, fake, 3, false)
+		dev := openFakeDevice(t, fake, 3)
 		defer dev.Close()
 
 		cb1 := submitEmptyCmd(t, dev)
@@ -100,7 +100,7 @@ func TestCommandBufferOwnershipAndFreePool(t *testing.T) {
 
 	t.Run("out_of_order_submit_and_pool_cap_8", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
-		dev := openFakeDevice(t, fake, 4, false)
+		dev := openFakeDevice(t, fake, 4)
 		defer dev.Close()
 
 		const total = maxFreeCBs + 3
@@ -133,7 +133,7 @@ func TestCommandBufferOwnershipAndFreePool(t *testing.T) {
 
 	t.Run("abnormal_paths_never_return_cb_to_free_pool", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
-		dev := openFakeDevice(t, fake, 2, false)
+		dev := openFakeDevice(t, fake, 2)
 		defer dev.Close()
 
 		// 1. Unfinished encoder released directly.
@@ -184,7 +184,7 @@ func TestCommandBufferOwnershipAndFreePool(t *testing.T) {
 			// Transfer-only path.
 			fake1 := newDefaultFakeVulkan()
 			t.Cleanup(fake1.freeAllMapped)
-			dev1 := openFakeDevice(t, fake1, 2, false)
+			dev1 := openFakeDevice(t, fake1, 2)
 			tex1 := dev1.CreateTexture(webgpu.TextureDescriptor{
 				Usage:  webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding,
 				Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
@@ -207,7 +207,7 @@ func TestCommandBufferOwnershipAndFreePool(t *testing.T) {
 			// Transfer + user cmd path: sealed transfer is freed, user cmdBufRes keeps ownership.
 			fake2 := newDefaultFakeVulkan()
 			t.Cleanup(fake2.freeAllMapped)
-			dev2 := openFakeDevice(t, fake2, 2, false)
+			dev2 := openFakeDevice(t, fake2, 2)
 			tex2 := dev2.CreateTexture(webgpu.TextureDescriptor{
 				Usage:  webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding,
 				Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
@@ -242,7 +242,7 @@ func TestCommandBufferOwnershipAndFreePool(t *testing.T) {
 func TestStopSignalOnceAndOrphanedCompleterScratch(t *testing.T) {
 	t.Run("concurrent_close_and_device_lost_signals_once", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
-		dev := openFakeDevice(t, fake, 3, false)
+		dev := openFakeDevice(t, fake, 3)
 		var wg sync.WaitGroup
 		for range 8 {
 			wg.Add(2)
@@ -273,7 +273,7 @@ func TestStopSignalOnceAndOrphanedCompleterScratch(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				fake := newDefaultFakeVulkan()
 				fake.failSignalSem = tc.code
-				dev := openFakeDevice(t, fake, 2, false)
+				dev := openFakeDevice(t, fake, 2)
 				dev.Close()
 				if dev.Fault() == nil || dev.DeviceLost() != tc.wantLost || fake.signalSemCallCount() != 1 {
 					t.Fatalf("signal error(%s): fault=%v lost=%v(want %v) calls=%d",
@@ -288,18 +288,18 @@ func TestStopSignalOnceAndOrphanedCompleterScratch(t *testing.T) {
 		fake.semManual = true
 		releaseWait := make(chan struct{})
 		enteredWait := make(chan struct{}, 1)
-		fake.waitSemHook = func(_, _ uint64) (int32, bool) {
+		fake.setWaitSemHook(func(_, _ uint64) (int32, bool) {
 			select {
 			case enteredWait <- struct{}{}:
 			default:
 			}
 			<-releaseWait
 			return vkTimeout, true
-		}
-		fake.failSignalSem = vkErrorOutOfHostMemory
+		})
+		fake.setFailSignalSem(vkErrorOutOfHostMemory)
 		fake.setFailWaitIdle(vkErrorOutOfDeviceMemory)
 
-		dev := openFakeDevice(t, fake, 2, false)
+		dev := openFakeDevice(t, fake, 2)
 		dev.mu.Lock()
 		dev.timeline.stopWaitTimeoutHook = func() time.Duration { return 20 * time.Millisecond }
 		dev.mu.Unlock()
@@ -338,15 +338,15 @@ func TestCompleterHandshakeTimeoutJumpAndLinearization(t *testing.T) {
 		var seq2HookDone = make(chan struct{})
 		var seq1Entered = make(chan struct{}, 1)
 
-		fake.getSemValHook = func(_ uint64) (uint64, int32, bool) {
+		fake.setGetSemValHook(func(_ uint64) (uint64, int32, bool) {
 			if !clampObserved.Load() {
 				// Report seq 2 complete while lastSubmitSeq is still 1 (after seq=2 submit, before Store(2)).
 				clampObserved.Store(true)
 				return 2, vkSuccess, true
 			}
 			return 0, 0, false
-		}
-		fake.waitSemHook = func(_, target uint64) (int32, bool) {
+		})
+		fake.setWaitSemHook(func(_, target uint64) (int32, bool) {
 			if target == 1 {
 				select {
 				case seq1Entered <- struct{}{}:
@@ -354,9 +354,9 @@ func TestCompleterHandshakeTimeoutJumpAndLinearization(t *testing.T) {
 				}
 			}
 			return 0, false
-		}
+		})
 
-		dev := openFakeDevice(t, fake, 3, false)
+		dev := openFakeDevice(t, fake, 3)
 		defer dev.Close()
 		dev.mu.Lock()
 		dev.timeline.afterQueueSubmitHook = func(seq uint64) {
@@ -386,13 +386,13 @@ func TestCompleterHandshakeTimeoutJumpAndLinearization(t *testing.T) {
 		fake := newDefaultFakeVulkan()
 		fake.semManual = true
 		var timeouts atomic.Int32
-		fake.waitSemHook = func(_, _ uint64) (int32, bool) {
+		fake.setWaitSemHook(func(_, _ uint64) (int32, bool) {
 			if timeouts.Add(1) <= 2 {
 				return vkTimeout, true
 			}
 			return 0, false
-		}
-		dev := openFakeDevice(t, fake, 4, false)
+		})
+		dev := openFakeDevice(t, fake, 4)
 		defer dev.Close()
 
 		for range 4 {
@@ -411,7 +411,7 @@ func TestCompleterHandshakeTimeoutJumpAndLinearization(t *testing.T) {
 	t.Run("device_lost_prevents_completed_seq_growth_and_stop_sem_does_not_advance", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
 		fake.semManual = true
-		dev := openFakeDevice(t, fake, 2, false)
+		dev := openFakeDevice(t, fake, 2)
 		cb := submitEmptyCmd(t, dev)
 		dev.ReleaseCommandBuffer(cb)
 		dev.recordDeviceLost(errors.New("loss before completion"))
@@ -426,7 +426,7 @@ func TestCompleterHandshakeTimeoutJumpAndLinearization(t *testing.T) {
 
 	t.Run("idle_zero_polling", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
-		dev := openFakeDevice(t, fake, 2, false)
+		dev := openFakeDevice(t, fake, 2)
 		defer dev.Close()
 		beforeWait := fake.waitSemCallCount()
 		time.Sleep(30 * time.Millisecond)
@@ -441,7 +441,7 @@ func TestCompleterFaultQuarantineAndWaiterUnblock(t *testing.T) {
 		fake := newDefaultFakeVulkan()
 		fake.semManual = true
 		fake.failWaitSem = vkErrorOutOfDeviceMemory
-		dev := openFakeDevice(t, fake, 2, false)
+		dev := openFakeDevice(t, fake, 2)
 		defer dev.Close()
 
 		tex := dev.CreateTexture(webgpu.TextureDescriptor{
@@ -481,19 +481,19 @@ func TestCompleterFaultQuarantineAndWaiterUnblock(t *testing.T) {
 	t.Run("waiters_unblock_on_completer_fault", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
 		fake.semManual = true
-		dev := openFakeDevice(t, fake, 1, false)
+		dev := openFakeDevice(t, fake, 1)
 		defer dev.Close()
 
 		buf := dev.CreateBuffer(webgpu.BufferDescriptor{
 			Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
-			Size:  64,
+			Size:  4 * 256,
 		})
-		enc := dev.CreateCommandEncoder()
 		rt := dev.CreateTexture(webgpu.TextureDescriptor{
 			Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
 			Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
 			Format: webgpu.TextureFormatRGBA8Unorm,
 		})
+		enc := dev.CreateCommandEncoder()
 		dev.CopyTextureToBuffer(enc,
 			webgpu.TextureCopy{Texture: rt},
 			webgpu.BufferCopy{Buffer: buf, Layout: webgpu.TextureDataLayout{BytesPerRow: 256, RowsPerImage: 4}},
@@ -503,24 +503,251 @@ func TestCompleterFaultQuarantineAndWaiterUnblock(t *testing.T) {
 		dev.Submit(cb)
 		dev.ReleaseCommandBuffer(cb)
 
-		doneMap := make(chan error, 1)
+		extraEnc := dev.CreateCommandEncoder()
+		extraCB := dev.Finish(extraEnc)
+		dev.ReleaseCommandEncoder(extraEnc)
+
+		mapErrCh := make(chan error, 1)
+		writeDone := make(chan struct{})
+		submitDone := make(chan struct{})
+
 		go func() {
-			dev.MapRead(buf, 0, 4, func(_ []byte, err error) { doneMap <- err })
+			dev.MapRead(buf, 0, 4, func(_ []byte, err error) { mapErrCh <- err })
 		}()
-		time.Sleep(15 * time.Millisecond)
-		dev.latchAndNotifyCompleterFault(errors.New("injected completer fault"))
+		go func() {
+			dev.WriteBuffer(buf, 0, []byte{1, 2, 3, 4})
+			close(writeDone)
+		}()
+		go func() {
+			dev.Submit(extraCB)
+			close(submitDone)
+		}()
+
+		// Give all three waiters time to enter waitForSeq and release d.mu.
+		time.Sleep(30 * time.Millisecond)
+		var waitersUnlocked bool
+		dev.mu.Lock()
+		waitersUnlocked = !dev.timeline.completerFaulted.Load() && dev.submitRing.inFlight.count == 1
+		dev.mu.Unlock()
+		if !waitersUnlocked {
+			t.Fatal("expected waiters blocked with inFlight=1 and no fault yet")
+		}
+		select {
+		case err := <-mapErrCh:
+			t.Fatalf("MapRead exited before completer fault: %v", err)
+		case <-writeDone:
+			t.Fatal("WriteBuffer exited before completer fault")
+		case <-submitDone:
+			t.Fatal("full-slot Submit exited before completer fault")
+		default:
+		}
+
+		// Trigger real runCompleter() fault path via fake vkWaitSemaphores OOM.
+		fake.setFailWaitSem(vkErrorOutOfDeviceMemory)
 
 		select {
-		case err := <-doneMap:
+		case err := <-mapErrCh:
 			if err == nil {
 				t.Fatal("expected MapRead error after completer fault")
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("MapRead waiter hung after completer fault")
 		}
-		// WriteBuffer and full-slot Submit must also return immediately without blocking.
-		dev.WriteBuffer(buf, 0, []byte{1, 2, 3, 4})
-		dev.Submit(0)
+		select {
+		case <-writeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("WriteBuffer waiter hung after completer fault")
+		}
+		select {
+		case <-submitDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("full-slot Submit waiter hung after completer fault")
+		}
+		if !dev.timeline.completerFaulted.Load() || dev.Fault() == nil {
+			t.Fatalf("expected completerFaulted=true and non-nil Fault: faulted=%v fault=%v",
+				dev.timeline.completerFaulted.Load(), dev.Fault())
+		}
+		dev.ReleaseCommandBuffer(extraCB)
+		dev.ReleaseTexture(rt)
+		dev.ReleaseBuffer(buf)
+	})
+
+	t.Run("completer_wait_and_counter_error_branches", func(t *testing.T) {
+		t.Run("wait_semaphores_device_lost", func(t *testing.T) {
+			fake := newDefaultFakeVulkan()
+			fake.semManual = true
+			fake.setFailWaitSem(vkErrorDeviceLost)
+			dev := openFakeDevice(t, fake, 2)
+			cb := submitEmptyCmd(t, dev)
+			dev.ReleaseCommandBuffer(cb)
+			waitCondition(t, "DeviceLost from waitSemaphores", dev.DeviceLost)
+			if dev.CompletedSeq() != 0 || fake.signalSemCallCount() != 1 {
+				t.Fatalf("waitSem DEVICE_LOST mismatch: completed=%d signalCalls=%d",
+					dev.CompletedSeq(), fake.signalSemCallCount())
+			}
+			dev.Close()
+		})
+
+		for _, tc := range []struct {
+			name         string
+			code         int32
+			wantLost     bool
+			wantCFaulted bool
+		}{
+			{"get_counter_device_lost", vkErrorDeviceLost, true, false},
+			{"get_counter_oom_host", vkErrorOutOfHostMemory, false, true},
+			{"get_counter_oom_device", vkErrorOutOfDeviceMemory, false, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := newDefaultFakeVulkan()
+				fake.semManual = true
+				fake.setFailGetSemVal(tc.code)
+				dev := openFakeDevice(t, fake, 2)
+				cb := submitEmptyCmd(t, dev)
+				dev.ReleaseCommandBuffer(cb)
+				fake.advanceSemaphore(dev.timeline.timelineSem, 1)
+				waitCondition(t, tc.name, func() bool {
+					return dev.DeviceLost() == tc.wantLost && dev.timeline.completerFaulted.Load() == tc.wantCFaulted && dev.Fault() != nil
+				})
+				if dev.CompletedSeq() != 0 {
+					t.Fatalf("%s unexpectedly advanced completedSeq to %d", tc.name, dev.CompletedSeq())
+				}
+				dev.Close()
+			})
+		}
+	})
+
+	t.Run("p1_2_unresolved_inflight_clearing_and_lost_ordering", func(t *testing.T) {
+		t.Run("reap_early_exit_clears_unresolved_and_drains_quarantine", func(t *testing.T) {
+			fake := newDefaultFakeVulkan()
+			fake.semManual = true
+			dev := openFakeDevice(t, fake, 2)
+			defer dev.Close()
+			dev.mu.Lock()
+			dev.submitRing.unresolvedInFlight = true
+			qBuf := &bufferRes{vkBuf: 7777, refs: 1}
+			dev.releaseRefLocked(qBuf)
+			before := fake.destroyBufferCalls
+			dev.reapCompletedLocked()
+			stillUnresolved := dev.submitRing.unresolvedInFlight
+			dev.mu.Unlock()
+			if stillUnresolved || fake.destroyBufferCalls != before+1 || qBuf.vkBuf != 0 {
+				t.Fatalf("reap early exit did not clear/drain: unresolved=%v destroyBuf=%d->%d",
+					stillUnresolved, before, fake.destroyBufferCalls)
+			}
+		})
+
+		t.Run("waitidle_early_exit_clears_unresolved_and_drains_quarantine", func(t *testing.T) {
+			fake := newDefaultFakeVulkan()
+			fake.semManual = true
+			fake.setFailWaitIdle(vkErrorOutOfDeviceMemory)
+			dev := openFakeDevice(t, fake, 2)
+			defer dev.Close()
+			dev.mu.Lock()
+			dev.submitRing.unresolvedInFlight = true
+			qBuf := &bufferRes{vkBuf: 7778, refs: 1}
+			dev.releaseRefLocked(qBuf)
+			before := fake.destroyBufferCalls
+			dev.mu.Unlock()
+			dev.WaitIdle()
+			if dev.submitRing.unresolvedInFlight || fake.destroyBufferCalls != before+1 || qBuf.vkBuf != 0 {
+				t.Fatalf("waitIdle early exit did not clear/drain: unresolved=%v destroyBuf=%d->%d",
+					dev.submitRing.unresolvedInFlight, before, fake.destroyBufferCalls)
+			}
+		})
+
+		t.Run("waitidle_oom_with_concurrent_device_lost_skips_unresolved", func(t *testing.T) {
+			fake := newDefaultFakeVulkan()
+			fake.semManual = true
+			dev := openFakeDevice(t, fake, 2)
+			cb := submitEmptyCmd(t, dev)
+			dev.ReleaseCommandBuffer(cb)
+			fake.setFailWaitIdle(vkErrorOutOfDeviceMemory)
+			fake.setGetSemValHook(func(uint64) (uint64, int32, bool) {
+				dev.latchDeviceLost(errors.New("concurrent loss during poll"))
+				return 0, vkErrorUnknown, true
+			})
+			dev.mu.Lock()
+			now := time.Unix(0, 0)
+			dev.timeline.nowHook = func() time.Time { return now }
+			dev.timeline.sleepHook = func(d time.Duration) { now = now.Add(d) }
+			dev.mu.Unlock()
+			dev.WaitIdle()
+			if !dev.DeviceLost() || dev.submitRing.unresolvedInFlight {
+				t.Fatalf("WaitIdle mis-marked unresolvedInFlight after concurrent loss: lost=%v unresolved=%v",
+					dev.DeviceLost(), dev.submitRing.unresolvedInFlight)
+			}
+			dev.Close()
+		})
+
+		t.Run("wait_for_completer_exit_waitidle_success_clears_unresolved", func(t *testing.T) {
+			fake2 := newDefaultFakeVulkan()
+			fake2.setFailSignalSem(vkErrorOutOfHostMemory)
+			dev2 := openFakeDevice(t, fake2, 2)
+			cb2 := submitEmptyCmd(t, dev2)
+			dev2.ReleaseCommandBuffer(cb2)
+			dev2.mu.Lock()
+			dev2.submitRing.unresolvedInFlight = true
+			dev2.mu.Unlock()
+			dev2.Close()
+			if dev2.submitRing.completerOrphaned || dev2.submitRing.unresolvedInFlight {
+				t.Fatalf("waitForCompleterExit WaitIdle success left unresolved/orphaned: orphaned=%v unresolved=%v",
+					dev2.submitRing.completerOrphaned, dev2.submitRing.unresolvedInFlight)
+			}
+		})
+	})
+
+	t.Run("map_read_non_coherent_invalidates_only_after_wait", func(t *testing.T) {
+		fake := newDefaultFakeVulkan()
+		fake.semManual = true
+		fake.memTypeFlags = vkMemoryPropertyDeviceLocalBit | vkMemoryPropertyHostVisibleBit
+		fake.nonCoherentAtom = 64
+		t.Cleanup(fake.freeAllMapped)
+		dev := openFakeDevice(t, fake, 2)
+		defer dev.Close()
+
+		buf := dev.CreateBuffer(webgpu.BufferDescriptor{
+			Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
+			Size:  4 * 256,
+		})
+		rt := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+			Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
+			Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		enc := dev.CreateCommandEncoder()
+		dev.CopyTextureToBuffer(enc,
+			webgpu.TextureCopy{Texture: rt},
+			webgpu.BufferCopy{Buffer: buf, Layout: webgpu.TextureDataLayout{BytesPerRow: 256, RowsPerImage: 4}},
+			webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1})
+		cb := dev.Finish(enc)
+		dev.ReleaseCommandEncoder(enc)
+		dev.Submit(cb)
+		dev.ReleaseCommandBuffer(cb)
+
+		done := make(chan error, 1)
+		go func() {
+			dev.MapRead(buf, 0, 4, func(_ []byte, err error) { done <- err })
+		}()
+		time.Sleep(25 * time.Millisecond)
+		dev.mu.Lock()
+		invBefore := fake.invalidateCalls
+		dev.mu.Unlock()
+		if invBefore != 0 {
+			t.Fatalf("MapRead called invalidateRange before completion: %d", invBefore)
+		}
+		fake.advanceSemaphore(dev.timeline.timelineSem, 1)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("MapRead failed after completion: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("MapRead timed out after completion")
+		}
+		if fake.invalidateCalls != 1 {
+			t.Fatalf("invalidateCalls after completion = %d, want 1", fake.invalidateCalls)
+		}
 		dev.ReleaseTexture(rt)
 		dev.ReleaseBuffer(buf)
 	})
@@ -530,7 +757,7 @@ func TestMultiSlotFullLoopBindGroupBufferTaggingAndNoFalseWakeup(t *testing.T) {
 	t.Run("submit_does_not_signal_wakeup_and_empty_submit0_noop", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
 		fake.semManual = true
-		dev := openFakeDevice(t, fake, 1, false)
+		dev := openFakeDevice(t, fake, 1)
 		defer dev.Close()
 
 		dev.Submit(0)
@@ -556,7 +783,7 @@ func TestMultiSlotFullLoopBindGroupBufferTaggingAndNoFalseWakeup(t *testing.T) {
 		for _, k := range []int{1, 3, 4} {
 			fake := newDefaultFakeVulkan()
 			fake.semManual = true
-			dev := openFakeDevice(t, fake, k, false)
+			dev := openFakeDevice(t, fake, k)
 			for range k {
 				cb := submitEmptyCmd(t, dev)
 				dev.ReleaseCommandBuffer(cb)
@@ -591,7 +818,7 @@ func TestMultiSlotFullLoopBindGroupBufferTaggingAndNoFalseWakeup(t *testing.T) {
 	t.Run("indirect_bind_group_buffer_last_submit_seq_wait", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
 		fake.semManual = true
-		dev := openFakeDevice(t, fake, 2, false)
+		dev := openFakeDevice(t, fake, 2)
 		defer dev.Close()
 
 		const code = "test-indirect-bg-seq"
@@ -658,7 +885,7 @@ func TestDeferredReleasesAndMemAllocReclaim(t *testing.T) {
 	t.Run("out_of_order_deferred_releases_no_head_of_line_blocking", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
 		fake.semManual = true
-		dev := openFakeDevice(t, fake, 2, false)
+		dev := openFakeDevice(t, fake, 2)
 		defer dev.Close()
 
 		var ran []int
@@ -687,11 +914,38 @@ func TestDeferredReleasesAndMemAllocReclaim(t *testing.T) {
 		}
 	})
 
+	t.Run("deferred_releases_stack_cap_8_and_overflow_9", func(t *testing.T) {
+		for _, count := range []int{8, 9} {
+			fake := newDefaultFakeVulkan()
+			fake.semManual = true
+			dev := openFakeDevice(t, fake, 2)
+			var ran []int
+			dev.mu.Lock()
+			for i := range count {
+				idx := i + 1
+				dev.deferReleaseLocked(1, func() { ran = append(ran, idx) })
+			}
+			dev.timeline.completedSeq.Store(1)
+			dev.reapCompletedLocked()
+			rem := len(dev.submitRing.deferredReleases)
+			dev.mu.Unlock()
+			if len(ran) != count || rem != 0 {
+				t.Fatalf("count=%d: ran=%d rem=%d, want %d and 0", count, len(ran), rem, count)
+			}
+			for i := range count {
+				if ran[i] != i+1 {
+					t.Fatalf("count=%d: ran[%d]=%d, want %d", count, i, ran[i], i+1)
+				}
+			}
+			dev.Close()
+		}
+	})
+
 	t.Run("mem_alloc_on_reclaim_retries_oom_after_reaping", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
 		fake.semManual = true
 		fake.heapSize = 64 << 10 // 8 KiB DeviceLocal slab
-		dev := openFakeDevice(t, fake, 2, false)
+		dev := openFakeDevice(t, fake, 2)
 		defer dev.Close()
 
 		// Fill [0..4096) persistently, then [4096..6144) in-flight so [6144..8192)
@@ -771,5 +1025,30 @@ func TestLavapipeMultiSlotCrossFrameExecLayout(t *testing.T) {
 	}
 	if dev.CompletedSeq() != dev.LastSubmittedSeq() {
 		t.Fatalf("completed=%d != submitted=%d", dev.CompletedSeq(), dev.LastSubmittedSeq())
+	}
+}
+
+func TestLavapipeDeviceLostCloseZeroValidationErrors(t *testing.T) {
+	dev := openValidatedLavapipe(t)
+	tex := dev.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding,
+		Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	dev.WriteTexture(webgpu.TextureCopy{Texture: tex}, bytes.Repeat([]byte{9}, 64),
+		webgpu.TextureDataLayout{BytesPerRow: 16, RowsPerImage: 4},
+		webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1})
+	dev.Submit(0)
+	waitCondition(t, "lavapipe submit completed before simulated loss", func() bool {
+		return dev.CompletedSeq() == dev.LastSubmittedSeq()
+	})
+	dev.ReleaseTexture(tex)
+	dev.recordDeviceLost(errors.New("simulated native device loss"))
+	if !dev.DeviceLost() || dev.Fault() == nil {
+		t.Fatalf("expected DeviceLost and Fault set: lost=%v fault=%v", dev.DeviceLost(), dev.Fault())
+	}
+	dev.Close()
+	if dev.closeState.Load() != uint32(deviceClosed) {
+		t.Fatalf("expected deviceClosed after lost Close, got %d", dev.closeState.Load())
 	}
 }

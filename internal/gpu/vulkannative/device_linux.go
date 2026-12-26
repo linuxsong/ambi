@@ -519,6 +519,10 @@ func (d *Device) waitIdleLocked() {
 	}
 	target := d.timeline.lastSubmitSeq.Load()
 	if d.submitRing.inFlight.count == 0 && d.timeline.completedSeq.Load() >= target {
+		if !d.submitRing.completerOrphaned && !d.DeviceLost() {
+			d.submitRing.unresolvedInFlight = false
+			d.drainQuarantineLocked()
+		}
 		return
 	}
 	val, pollRes := d.pollTimelineUntilDoneLocked(target)
@@ -526,12 +530,14 @@ func (d *Device) waitIdleLocked() {
 		d.recordVKResult("vkGetSemaphoreCounterValue", pollRes)
 		return
 	}
-	if pollRes == vkSuccess && val >= target && !d.DeviceLost() {
+	if pollRes == vkSuccess && val >= target {
 		advanced := d.advanceCompletedSeqIfHealthy(target)
-		d.submitRing.unresolvedInFlight = false
-		d.reapCompletedLocked()
-		if d.submitRing.inFlight.count == 0 {
-			d.drainQuarantineLocked()
+		if !d.DeviceLost() {
+			d.submitRing.unresolvedInFlight = false
+			d.reapCompletedLocked()
+			if d.submitRing.inFlight.count == 0 {
+				d.drainQuarantineLocked()
+			}
 		}
 		if advanced {
 			d.broadcastWaiters()
@@ -539,7 +545,10 @@ func (d *Device) waitIdleLocked() {
 		}
 		return
 	}
-	if val > 0 && !d.DeviceLost() {
+	if d.DeviceLost() {
+		return
+	}
+	if val > 0 {
 		clamped := min(val, target)
 		if d.advanceCompletedSeqIfHealthy(clamped) {
 			d.broadcastWaiters()

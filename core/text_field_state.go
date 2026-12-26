@@ -464,7 +464,9 @@ func (s *TextFieldState) SetSelection(sel TextSelection) {
 	}
 	nextSel := snapSelectionToGraphemes(s.text, sel)
 	s.breakUndoCoalescing()
-	if nextSel == s.sel {
+	selChanged := nextSel != s.sel
+	affChanged := s.affinity != text.AffinityStrong
+	if !selChanged && !affChanged {
 		return
 	}
 	s.sel = nextSel
@@ -648,7 +650,8 @@ func (s *TextFieldState) applyRestoredState(next string, start, oldEnd, newEnd i
 func (s *TextFieldState) commitChange(nextText string, nextSel TextSelection, merge editMergeKind) (textChanged, selChanged bool) {
 	textChanged = nextText != s.text
 	selChanged = nextSel != s.sel
-	if !textChanged && !selChanged {
+	affChanged := s.affinity != text.AffinityStrong
+	if !textChanged && !selChanged && !affChanged {
 		return false, false
 	}
 	oldText, oldSel, oldAff := s.text, s.sel, s.affinity
@@ -666,7 +669,7 @@ func (s *TextFieldState) commitChange(nextText string, nextSel TextSelection, me
 		s.lastMerge = editMergeNone
 	}
 	histFlipped := s.syncHistoryFlip()
-	s.notifyDeps(textChanged, selChanged, histFlipped)
+	s.notifyDeps(textChanged, selChanged || affChanged, histFlipped)
 	return textChanged, selChanged
 }
 
@@ -816,6 +819,9 @@ func (s *TextFieldState) notifyDeps(textChanged, selChanged, histFlipped bool) {
 
 func (s *TextFieldState) applyFilteredEdit(r TextRange, inserted string, filter InputFilter, multiLine, allowTab bool, merge editMergeKind) (textChanged, selChanged, accepted bool, err error) {
 	s.checkMutationAllowed("TextFieldState.applyFilteredEdit")
+	if !utf8.ValidString(inserted) {
+		return false, false, false, errInvalidUTF8Text
+	}
 	oldText := s.text
 	oldSel := s.sel
 	rawNew := oldText[:r.Start] + inserted + oldText[r.End:]
@@ -916,9 +922,6 @@ func filteredSanitizeBounds(oldText string, r TextRange, inserted, filtered stri
 func sanitizeFilteredSegment(oldText string, r TextRange, inserted, filtered string, sel TextSelection, multiLine, allowTab, hasFilter bool) (string, TextSelection) {
 	anchor := alignOffsetToRuneStart(filtered, sel.Anchor)
 	focus := alignOffsetToRuneStart(filtered, sel.Focus)
-	if oldText == filtered {
-		return filtered, TextSelection{Anchor: anchor, Focus: focus}
-	}
 	start, newEnd := filteredSanitizeBounds(oldText, r, inserted, filtered, hasFilter)
 	seg := filtered[start:newEnd]
 	if !segmentNeedsSanitize(seg, multiLine, allowTab) {

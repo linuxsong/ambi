@@ -85,4 +85,43 @@ func TestHeadlessTextAPIs(t *testing.T) {
 	if txt, c, a, ok := hRed.FieldText("sec"); ok || txt != "" || c != 0 || a != 0 {
 		t.Fatalf("redacted FieldText = (%q,%d,%d,%v), want (\"\",0,0,false)", txt, c, a, ok)
 	}
+
+	// R2 P1-7: Type dispatches text grapheme-by-grapheme and settles once.
+	var inserted []string
+	ts := core.NewTextFieldState("")
+	hType := dev.NewHeadless(
+		core.EditableText(core.EditableTextSpec{
+			State:      ts,
+			LineLimits: core.SingleLine(),
+			InputFilter: func(ch core.TextEditChange) (string, core.TextSelection, bool) {
+				inserted = append(inserted, ch.Inserted)
+				return ch.NewText, ch.NewSelection, true
+			},
+		}).ID("ty").Style(core.NewStyle().Width(200).Height(32).Build()),
+		dev.WithVerifyIncremental(true),
+	)
+	defer hType.Close()
+	tyInfo, err := dev.Inspect(hType, "ty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hType.Focus(tyInfo.NodeID)
+	hType.Settle()
+	cBefore := hType.Counters()
+	hType.Type("ae\u0301b")
+	cAfter := hType.Counters()
+	if len(inserted) != 3 || inserted[0] != "a" || inserted[1] != "e\u0301" || inserted[2] != "b" {
+		t.Fatalf("Type grapheme splits = %#v, want [\"a\" \"e\\u0301\" \"b\"]", inserted)
+	}
+	if ts.PeekText() != "ae\u0301b" || cAfter.Renders-cBefore.Renders > 1 {
+		t.Fatalf("Type text=%q renders delta=%d", ts.PeekText(), cAfter.Renders-cBefore.Renders)
+	}
+	// All 3 grapheme inserts coalesce into a single undo entry.
+	if !ts.Undo() || ts.PeekText() != "" {
+		t.Fatalf("Type undo did not revert coalesced graphemes: %q", ts.PeekText())
+	}
+	hType.Settle()
+	if err := hType.VerifyIncremental(); err != nil {
+		t.Fatal(err)
+	}
 }

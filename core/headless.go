@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/text"
@@ -973,6 +974,24 @@ func (hc *headlessCore) SendText(text string) {
 		return
 	}
 	hc.win.sendText(text)
+}
+
+func (hc *headlessCore) TypeText(s string) {
+	if hc.isClosed() || s == "" {
+		return
+	}
+	if !utf8.ValidString(s) {
+		hc.win.sendText(s)
+		return
+	}
+	for pos := 0; pos < len(s); {
+		next := text.NextGrapheme(s, pos)
+		if next <= pos {
+			break
+		}
+		hc.win.sendText(s[pos:next])
+		pos = next
+	}
 }
 
 func (hc *headlessCore) fieldTextForNode(id NodeID) (text string, caret, anchor int, ok bool) {

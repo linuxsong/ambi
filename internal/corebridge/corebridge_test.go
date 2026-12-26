@@ -79,6 +79,7 @@ func (h *dummyHeadless) HitTest(float32, float32) (uint64, bool) { return 0, fal
 func (h *dummyHeadless) SendPointer(ev PointerInput)             { h.pointers = append(h.pointers, ev) }
 func (h *dummyHeadless) SendKey(ev KeyInput)                     { h.keys = append(h.keys, ev) }
 func (h *dummyHeadless) SendText(string)                         {}
+func (h *dummyHeadless) TypeText(string)                         {}
 func (h *dummyHeadless) FieldText(string) (string, int, int, bool) {
 	return "", 0, 0, false
 }

@@ -58,14 +58,18 @@ func (w *Window) dispatchTextEvent(s string) {
 	if fn == nil || fn.cold.editable.spec.ReadOnly {
 		return
 	}
-	merge := editMergeNone
-	if utf8.RuneCountInString(s) == 1 {
-		r0, _ := utf8.DecodeRuneInString(s)
-		if !text.IsLineBreak(r0) && !unicode.IsControl(r0) && !unicode.IsSpace(r0) {
-			merge = editMergeInsert
-		}
+	w.applyEditableInsert(t, fn.id, s, insertMergeKind(s))
+}
+
+func insertMergeKind(s string) editMergeKind {
+	if s == "" || text.NextGrapheme(s, 0) != len(s) {
+		return editMergeNone
 	}
-	w.applyEditableInsert(t, fn.id, s, merge)
+	r0, _ := utf8.DecodeRuneInString(s)
+	if text.IsLineBreak(r0) || unicode.IsControl(r0) || unicode.IsSpace(r0) {
+		return editMergeNone
+	}
+	return editMergeInsert
 }
 
 func (w *Window) fireEditableCallbacks(t *treeStore, targetID NodeID, state *TextFieldState, oldSel TextSelection, textChanged, selChanged bool) {
@@ -167,6 +171,20 @@ func (w *Window) dispatchKeyL15Editable(t *treeStore, focusedID NodeID, focusSeq
 		return false
 	}
 	ec := fn.cold.editable
+	// Escape always bubbles to L3.5/L5 without entering text filtering.
+	if ev.Key == KeyEscape {
+		return false
+	}
+	// Tab / Shift+Tab are mutually exclusive: only writable AcceptsTab fields consume them.
+	if ev.Key == KeyTab && (ev.Modifiers == ModifierNone || ev.Modifiers == ModifierShift) {
+		if ec.spec.ReadOnly || !ec.spec.AcceptsTab {
+			return false
+		}
+		if ev.Modifiers == ModifierNone {
+			w.applyEditableInsert(t, fn.id, "\t", editMergeNone)
+		}
+		return true
+	}
 	mod := modKeyForOS(runtime.GOOS)
 	word := wordModForOS(runtime.GOOS)
 	if ev.Modifiers == mod {
@@ -183,23 +201,33 @@ func (w *Window) dispatchKeyL15Editable(t *treeStore, focusedID NodeID, focusSeq
 	if handled := w.handleEditableNavOrEditKey(t, fn, ec, ev, mod, word); handled {
 		return true
 	}
-	if ev.Text != "" && (ev.Modifiers == ModifierNone || ev.Modifiers == ModifierShift) {
+	if ev.Key == KeySpace && ev.Modifiers&(ModifierControl|ModifierAlt|ModifierCommand) == 0 {
+		ins := ev.Text
+		if ins == "" {
+			ins = " "
+		}
+		if !utf8.ValidString(ins) {
+			w.reportWindowError(errInvalidUTF8Text)
+			return true
+		}
 		if ec.spec.ReadOnly {
 			return true
 		}
+		return w.applyEditableInsert(t, fn.id, ins, editMergeNone)
+	}
+	if ev.Text != "" && ev.Modifiers&(ModifierControl|ModifierCommand) == 0 {
 		if !utf8.ValidString(ev.Text) {
 			w.reportWindowError(errInvalidUTF8Text)
 			return true
 		}
 		r0, sz := utf8.DecodeRuneInString(ev.Text)
 		if sz == len(ev.Text) && (text.IsLineBreak(r0) || unicode.IsControl(r0)) {
+			return false
+		}
+		if ec.spec.ReadOnly {
 			return true
 		}
-		merge := editMergeNone
-		if sz == len(ev.Text) && !unicode.IsSpace(r0) {
-			merge = editMergeInsert
-		}
-		return w.applyEditableInsert(t, fn.id, ev.Text, merge)
+		return w.applyEditableInsert(t, fn.id, ev.Text, insertMergeKind(ev.Text))
 	}
 	return false
 }
@@ -238,8 +266,10 @@ func (w *Window) handleEditableModKey(t *treeStore, fn *RenderNode, ec *editable
 		}
 		return true
 	case "y":
-		if runtime.GOOS != "darwin" && !ec.spec.ReadOnly {
-			w.applyEditableUndoRedo(t, fn.id, state, true)
+		if runtime.GOOS != "darwin" {
+			if !ec.spec.ReadOnly {
+				w.applyEditableUndoRedo(t, fn.id, state, true)
+			}
 			return true
 		}
 		return false
@@ -309,12 +339,6 @@ func (w *Window) handleEditableNavOrEditKey(t *treeStore, fn *RenderNode, ec *ed
 			w.input.withNodeEventCx(t, fn, cb)
 		}
 		return true
-	case KeyTab:
-		if ev.Modifiers == ModifierNone && !ec.spec.ReadOnly && ec.spec.AcceptsTab {
-			w.applyEditableInsert(t, fn.id, "\t", editMergeNone)
-			return true
-		}
-		return false
 	case KeyLeft, KeyRight:
 		return w.handleEditableHorizMove(t, fn.id, ec, ev.Key == KeyRight, ev.Modifiers, word)
 	case KeyHome, KeyEnd:
@@ -483,15 +507,15 @@ func editableLineEdge(ec *editableCold, pos int, aff text.Affinity, toEnd bool) 
 		if virtual {
 			return end, text.AffinityStrong
 		}
-		// Keep the caret on the current soft-wrapped visual line instead of
-		// jumping to the start of the next line (matching Blocks.softWrapLineEnd).
-		nk, nl, _ := ec.blocks.LineOf(end, text.AffinityBefore)
-		if nk == k && nl == li {
-			return end, text.AffinityBefore
-		}
+		// Prefer AffinityStrong when end stays on the current visual line (hard breaks,
+		// BiDi ends, paragraph end); fall back to AffinityBefore only on soft wraps.
 		sk, sl, _ := ec.blocks.LineOf(end, text.AffinityStrong)
 		if sk == k && sl == li {
 			return end, text.AffinityStrong
+		}
+		nk, nl, _ := ec.blocks.LineOf(end, text.AffinityBefore)
+		if nk == k && nl == li {
+			return end, text.AffinityBefore
 		}
 		if end > start {
 			return text.PrevGrapheme(ec.state.text, end), text.AffinityStrong

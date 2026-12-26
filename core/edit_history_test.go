@@ -365,6 +365,35 @@ func TestTextFieldStateInputFilterAndSanitize(t *testing.T) {
 	if err != nil || sDE2.PeekText() != "y\n" {
 		t.Fatalf("R0-DE-1 multi-line select-all replace got (%q, err=%v), want \"y\\n\"", sDE2.PeekText(), err)
 	}
+	// R2 P1-1: no oldText == filtered early-exit; select-all identity replacement still sanitizes.
+	sSame1 := NewTextFieldState("a\nb")
+	_, _, _, err = sSame1.applyFilteredEdit(
+		TextRange{Start: 0, End: 3},
+		"a\nb",
+		func(ch TextEditChange) (string, TextSelection, bool) {
+			return ch.NewText, ch.NewSelection, true
+		},
+		false,
+		false,
+		editMergeNone,
+	)
+	if err != nil || sSame1.PeekText() != "ab" {
+		t.Fatalf("R2 P1-1 single-line identity replace got (%q, err=%v), want \"ab\"", sSame1.PeekText(), err)
+	}
+	sSame2 := NewTextFieldState("a\r\nb")
+	_, _, _, err = sSame2.applyFilteredEdit(
+		TextRange{Start: 0, End: 4},
+		"a\r\nb",
+		func(ch TextEditChange) (string, TextSelection, bool) {
+			return ch.NewText, ch.NewSelection, true
+		},
+		true,
+		true,
+		editMergeNone,
+	)
+	if err != nil || sSame2.PeekText() != "a\nb" {
+		t.Fatalf("R2 P1-1 multi-line identity replace got (%q, err=%v), want \"a\\nb\"", sSame2.PeekText(), err)
+	}
 	// R0-P1-8: single-line allowTab preserves '\t', disallow strips '\t'.
 	outTab, _ := sanitizeFilteredSegment("ab", TextRange{Start: 1, End: 1}, "\t", "a\tb", CollapsedSelection(2), false, true, false)
 	if outTab != "a\tb" {
@@ -374,10 +403,32 @@ func TestTextFieldStateInputFilterAndSanitize(t *testing.T) {
 	if outNoTab != "ab" {
 		t.Fatalf("allowTab=false kept tab: %q", outNoTab)
 	}
-	// UTF-8 rune-start alignment inside bounded prefix/suffix matching.
-	outUTF8, _ := sanitizeFilteredSegment("éxé", TextRange{Start: 2, End: 3}, "è", "éèé", CollapsedSelection(4), false, false, true)
-	if outUTF8 != "éèé" || !utf8.ValidString(outUTF8) {
-		t.Fatalf("UTF-8 bounded sanitize failed: %q", outUTF8)
+	// R2 P2: mid-rune prefix and suffix collisions exercise prefix-- and suffix-- rune-start rollback.
+	ps, pe := filteredSanitizeBounds("éX", TextRange{Start: 2, End: 3}, "Y", "èY", true)
+	if ps != 0 || pe != len("èY") {
+		t.Fatalf("mid-rune prefix rollback got (%d,%d), want (0,%d)", ps, pe, len("èY"))
+	}
+	ss, se := filteredSanitizeBounds("X\xe2\x82\xac", TextRange{Start: 0, End: 1}, "Y", "Y\xe2\x84\xac", true)
+	if ss != 0 || se != len("Y\xe2\x84\xac") {
+		t.Fatalf("mid-rune suffix rollback got (%d,%d), want (0,%d)", ss, se, len("Y\xe2\x84\xac"))
+	}
+	// R2 P2: applyFilteredEdit rejects invalid UTF-8 inserted text immediately.
+	if _, _, _, err = s.applyFilteredEdit(TextRange{}, string([]byte{0xff}), nil, false, false, editMergeNone); !errors.Is(err, errInvalidUTF8Text) {
+		t.Fatalf("expected errInvalidUTF8Text for invalid inserted, got %v", err)
+	}
+	// R2 P2: SetSelection and commitChange reset non-strong affinity and notify selDep without faking selChanged.
+	sa := NewTextFieldState("ab")
+	sa.affinity = text.AffinityBefore
+	vAff0 := sa.selDep.src.version
+	sa.SetSelection(sa.PeekSelection())
+	if sa.affinity != text.AffinityStrong || sa.selDep.src.version != vAff0+1 {
+		t.Fatalf("SetSelection affinity reset got (aff=%v ver=%d->%d)", sa.affinity, vAff0, sa.selDep.src.version)
+	}
+	sa.affinity = text.AffinityBefore
+	vAff1 := sa.selDep.src.version
+	tc, sc := sa.commitChange("ab", sa.PeekSelection(), editMergeNone)
+	if tc || sc || sa.affinity != text.AffinityStrong || sa.selDep.src.version != vAff1+1 {
+		t.Fatalf("commitChange affinity reset got (tc=%v sc=%v aff=%v ver=%d->%d)", tc, sc, sa.affinity, vAff1, sa.selDep.src.version)
 	}
 
 	// Invalid UTF-8 returned by InputFilter is rejected without mutating text.

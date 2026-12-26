@@ -953,14 +953,24 @@ func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState) {
 	}
 	restoreOffset := func(o scrollOffsetUndo) {
 		n := p.tree.arena.resolve(o.nodeID)
-		if n == nil || n.flags&flagDead != 0 {
+		if n == nil || n.flags&flagDead != 0 || n.flags&flagScrollable == 0 {
 			return
 		}
 		sc := n.scrollCold()
-		if sc == nil || sc.offset == o.offset {
+		if sc == nil {
 			return
 		}
-		sc.offset = o.offset
+		restored := clampScrollPoint(o.offset, sc.min, sc.max)
+		if !sc.canScrollX {
+			restored.X = 0
+		}
+		if !sc.canScrollY {
+			restored.Y = 0
+		}
+		if sc.offset == restored {
+			return
+		}
+		sc.offset = restored
 		p.tree.markScrollOffsetDirty(n)
 	}
 	for i := range u.offsetsLen {
@@ -1442,11 +1452,15 @@ func isSameLayerScrollTarget(container, target *RenderNode) (*RenderNode, bool) 
 	return nil, false
 }
 
+func (p *framePipeline) hasLiveSettlementSlot(slotIdx int) bool {
+	return !p.verifyOnly && p.win != nil && slotIdx >= 0
+}
+
 func (p *framePipeline) executeControllerCommand(st *presentRestartState, rec *executedExplicitScroll, cmd scrollCommand, n, targetGeom *RenderNode, slotIdx int) {
 	if rec != nil {
 		rec.containerID = n.id
 	}
-	if !p.verifyOnly && p.win != nil && slotIdx >= 0 {
+	if p.hasLiveSettlementSlot(slotIdx) {
 		st.recordScrollSettlementUndo(p.win, slotIdx)
 		p.win.scroll.pendingSettlements[slotIdx].containerID = n.id
 	}
@@ -1498,7 +1512,7 @@ func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, rec *exe
 	if rec != nil {
 		rec.targetNodeID = target.id
 	}
-	if !p.verifyOnly && p.win != nil && slotIdx >= 0 && cmd.targetRef != nil {
+	if p.hasLiveSettlementSlot(slotIdx) {
 		st.recordScrollSettlementUndo(p.win, slotIdx)
 		p.win.scroll.pendingSettlements[slotIdx].targetNodeID = target.id
 	}
@@ -1514,7 +1528,7 @@ func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, rec *exe
 		if rec != nil {
 			addScrollMember(&rec.membersBuf, &rec.membersExtra, cur.id)
 		}
-		if !p.verifyOnly && p.win != nil && slotIdx >= 0 {
+		if p.hasLiveSettlementSlot(slotIdx) {
 			st.recordScrollSettlementUndo(p.win, slotIdx)
 			p.win.scroll.pendingSettlements[slotIdx].addMember(cur.id)
 		}

@@ -3698,3 +3698,240 @@ func TestScrollPhase4aRefRebindRejectsSettlement(t *testing.T) {
 		t.Fatal("expected OnSettled(false) when Phase 4a fallback rebound *Ref to a new node ID")
 	}
 }
+
+func TestScrollIntoViewTransparentHostNodeID(t *testing.T) {
+	t.Parallel()
+	// R5 P1-1: ScrollIntoView by transparent host NodeID (targetRef == nil) records
+	// the unwrapped geometry node ID so verifySettlementLiveness matches and settles true.
+	ctrl := NewScrollController()
+	var funcHost *RenderNode
+	root := ScrollView(ScrollViewSpec{
+		Axis:       ScrollAxisVertical,
+		Controller: ctrl,
+		Child: Column(
+			Div().Style(NewStyle().Height(120).Width(80).Shrink(0).Build()),
+			Func(func(*Cx) Element {
+				return Div().ID("trans-geom").Style(NewStyle().Height(40).Width(80).Shrink(0).Build())
+			}),
+			Div().Style(NewStyle().Height(200).Width(80).Shrink(0).Build()),
+		).Style(NewStyle().Shrink(0).Build()),
+	}).Style(NewStyle().Width(120).Height(100).Build())
+	hc := newScrollOracleHeadless(t, root, 200, 140)
+	funcHost = findFirstKind(hc.win.pipeline.tree.rootNode(), kindFunc)
+	if funcHost == nil {
+		t.Fatal("expected kindFunc transparent host node")
+	}
+	var settled bool
+	hc.Run(func(any) {
+		hc.win.pipeline.tree.baseCx().ScrollIntoView(funcHost.id, ScrollOptions{
+			OnSettled: func(_ *Cx, ok bool) { settled = ok },
+		})
+	})
+	hc.Settle()
+	if !settled || ctrl.Offset().Y != 60 {
+		t.Fatalf("ScrollIntoView(transparentHostID): settled=%v Y=%v, want true/60", settled, ctrl.Offset().Y)
+	}
+	assertNoVerifyErr(t, hc)
+}
+
+func TestScrollRollbackClampsToShrunkRangeAndNonScrollable(t *testing.T) {
+	t.Parallel()
+	// R5 P1-2: A. End-to-end range shrink + same-frame paint abort stays within [Min, Max] with Oracle green.
+	ctrl := NewScrollController()
+	tall := NewState(true)
+	root := Func(func(cx *Cx) Element {
+		h := float32(400)
+		if !tall.Get(cx) {
+			h = 160
+		}
+		return ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: ctrl,
+			Child:      Div().ID("r5-shrink-inner").Style(NewStyle().Width(100).Height(h).Build()),
+		}).Style(NewStyle().Width(120).Height(100).Build())
+	})
+	hc := newScrollOracleHeadless(t, root, 200, 140)
+	hc.Run(func(any) {
+		ctrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 150, ScrollOptions{})
+	})
+	hc.Settle()
+	if ctrl.Offset().Y != 150 {
+		t.Fatalf("initial offset.Y = %v, want 150", ctrl.Offset().Y)
+	}
+
+	tripped := false
+	hc.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+		if !tripped && n.cold != nil && n.cold.explicitID == "r5-shrink-inner" {
+			tripped = true
+			panic("r5-shrink-abort")
+		}
+	}
+	var caught any
+	var settled bool
+	func() {
+		defer func() { caught = recover() }()
+		hc.Run(func(any) {
+			tall.Set(false)
+			ctrl.ScrollBy(hc.win.pipeline.tree.baseCx(), Point{Y: 10}, ScrollOptions{
+				OnSettled: func(_ *Cx, ok bool) { settled = ok },
+			})
+		})
+	}()
+	if caught == nil || !tripped {
+		t.Fatalf("expected shrink abort panic, caught=%v tripped=%v", caught, tripped)
+	}
+	info := ctrl.Info()
+	if ctrl.Offset().Y < info.Min.Y || ctrl.Offset().Y > info.Max.Y || ctrl.Offset().Y != 60 {
+		t.Fatalf("rolled-back offset %+v out of [%+v, %+v], want Y=60", ctrl.Offset(), info.Min, info.Max)
+	}
+	hc.Settle()
+	if !settled || ctrl.Offset().Y != 60 {
+		t.Fatalf("after settle: settled=%v Y=%v, want true/60", settled, ctrl.Offset().Y)
+	}
+	assertNoVerifyErr(t, hc)
+
+	// B. Direct single-axis collapse (!canScrollX, !canScrollY), shrunk max, and non-scrollable abort.
+	for _, tc := range []struct {
+		name   string
+		mutate func(n *RenderNode)
+		want   Point
+	}{
+		{
+			name: "clamp-max-and-drop-x",
+			mutate: func(n *RenderNode) {
+				sc := n.scrollCold()
+				sc.max = Point{X: 0, Y: 60}
+				sc.canScrollX = false
+			},
+			want: Point{X: 0, Y: 60},
+		},
+		{
+			name: "drop-y",
+			mutate: func(n *RenderNode) {
+				sc := n.scrollCold()
+				sc.max = Point{X: 50, Y: 0}
+				sc.canScrollY = false
+			},
+			want: Point{X: 50, Y: 0},
+		},
+		{
+			name: "non-scrollable",
+			mutate: func(n *RenderNode) {
+				n.flags &^= flagScrollable
+				n.scrollCold().offset = Point{}
+			},
+			want: Point{X: 0, Y: 0},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := NewScrollController()
+			h := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisBoth,
+					Controller: c,
+					Child:      Div().ID("r5-axis-inner").Style(NewStyle().Width(300).Height(300).Build()),
+				}).Style(NewStyle().Width(100).Height(100).Build()),
+				Width: 160, Height: 160, Scale: 1, ManualClock: true,
+			})
+			t.Cleanup(h.Close)
+			h.Run(func(any) {
+				c.ScrollTo(h.win.pipeline.tree.baseCx(), Point{X: 100, Y: 100}, ScrollOptions{})
+			})
+			h.Settle()
+			svNode := h.win.pipeline.tree.arena.resolve(c.NodeID())
+			once := false
+			h.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+				if !once && n.cold != nil && n.cold.explicitID == "r5-axis-inner" {
+					once = true
+					tc.mutate(svNode)
+					panic("r5-axis-abort")
+				}
+			}
+			var pan any
+			func() {
+				defer func() { pan = recover() }()
+				h.Run(func(any) {
+					c.ScrollBy(h.win.pipeline.tree.baseCx(), Point{X: 10, Y: 10}, ScrollOptions{})
+				})
+			}()
+			if pan == nil || !once {
+				t.Fatalf("%s: expected abort panic", tc.name)
+			}
+			if got := svNode.scrollCold().offset; got != tc.want {
+				t.Fatalf("%s: restored offset = %+v, want %+v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestScrollRollbackUndoOverflowExt(t *testing.T) {
+	t.Parallel()
+	// R5 P2-1: 6 scroll containers exceed inline [4] undo buffers (offsetsExt + slotsExt).
+	const count = 6
+	var ctrls [count]*ScrollController
+	var items []Element
+	for i := range count {
+		ctrls[i] = NewScrollController()
+		id := fmt.Sprintf("r5-undo-%d", i)
+		items = append(items, ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisVertical,
+			Controller: ctrls[i],
+			Child:      Div().ID(id).Style(NewStyle().Width(40).Height(200).Build()),
+		}).Style(NewStyle().Width(40).Height(30).Build()))
+	}
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: Column(items...), Width: 120, Height: 240, Scale: 1, ManualClock: true,
+	})
+	t.Cleanup(hc.Close)
+
+	hc.Run(func(any) {
+		cx := hc.win.pipeline.tree.baseCx()
+		for i := range count {
+			ctrls[i].ScrollToY(cx, 50, ScrollOptions{})
+		}
+	})
+	hc.Settle()
+
+	tripped := false
+	hc.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+		if !tripped && n.cold != nil && n.cold.explicitID == "r5-undo-5" {
+			tripped = true
+			panic("r5-undo-ext-abort")
+		}
+	}
+	var settled [count][]bool
+	var caught any
+	func() {
+		defer func() { caught = recover() }()
+		hc.Run(func(any) {
+			cx := hc.win.pipeline.tree.baseCx()
+			for i := range count {
+				idx := i
+				ctrls[i].ScrollBy(cx, Point{Y: 25}, ScrollOptions{
+					OnSettled: func(_ *Cx, ok bool) { settled[idx] = append(settled[idx], ok) },
+				})
+			}
+		})
+	}()
+	if caught == nil || !tripped {
+		t.Fatalf("expected undo overflow abort panic, caught=%v tripped=%v", caught, tripped)
+	}
+	for i := range count {
+		if ctrls[i].Offset().Y != 50 {
+			t.Fatalf("ctrl[%d] offset.Y = %v after rollback, want 50", i, ctrls[i].Offset().Y)
+		}
+		if hc.win.scroll.pendingSettlements[i].outcome != settlementPending {
+			t.Fatalf("slot[%d] outcome = %d after rollback, want pending", i, hc.win.scroll.pendingSettlements[i].outcome)
+		}
+	}
+	hc.Settle()
+	for i := range count {
+		if ctrls[i].Offset().Y != 75 {
+			t.Fatalf("ctrl[%d] offset.Y = %v after replay, want 75", i, ctrls[i].Offset().Y)
+		}
+		if !slices.Equal(settled[i], []bool{true}) {
+			t.Fatalf("settled[%d] = %v, want [true]", i, settled[i])
+		}
+	}
+}

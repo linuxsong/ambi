@@ -3,6 +3,7 @@ package core
 import (
 	"reflect"
 	"slices"
+	"sync/atomic"
 )
 
 type funcElement struct {
@@ -30,6 +31,10 @@ type Component interface {
 type scopedLifecycle interface {
 	activate(cx *Cx)
 	dispose()
+}
+
+type discardableLifecycle interface {
+	discard()
 }
 
 // Scope marks valid registration targets for reactive effects and scoped resources.
@@ -153,11 +158,33 @@ func (n *effectNode) replaceDeps(next []depRecord, readsScope bool) {
 	n.readsScope = readsScope
 }
 
+func (n *effectNode) reactionApp() *App { return n.app }
+
+func (n *effectNode) reactionDisposed() bool { return n.disposed }
+
+func (n *effectNode) reactionQueued() bool { return n.queued }
+
+func (n *effectNode) setReactionQueued(q bool) { n.queued = q }
+
+func (n *effectNode) markDirtyOrCheck(dirty bool) {
+	if dirty {
+		n.state = computedDirty
+	} else if n.state == computedClean {
+		n.state = computedCheck
+	}
+}
+
+func (n *effectNode) markCheckIfClean() {
+	if n.state == computedClean {
+		n.state = computedCheck
+	}
+}
+
 func (n *effectNode) onInvalidate(pass *notifyPass, dirty bool) {
 	if n.disposed || n.running {
 		return
 	}
-	pass.addEffect(n, dirty)
+	pass.addReaction(n, dirty)
 }
 
 func (n *effectNode) checkDepsChanged() bool {
@@ -279,7 +306,7 @@ func (n *effectNode) runIfDirty(cx *Cx) {
 			n.state = computedCheck
 		}
 		if n.app != nil {
-			n.app.enqueueEffect(n)
+			n.app.enqueueReaction(n)
 			n.app.schedulePostIfReady()
 		}
 	}
@@ -350,7 +377,7 @@ func Effect(scope Scope, fn func(cx *Cx) (cleanup func())) EffectHandle {
 		node.activated = true
 		node.state = computedDirty
 		if cx.app != nil {
-			cx.app.enqueueEffect(node)
+			cx.app.enqueueReaction(node)
 			cx.app.schedulePostIfReady()
 		}
 		return EffectHandle{node: node}
@@ -803,6 +830,15 @@ type componentSlot struct {
 	mounted     bool
 	unmounted   bool
 	discarded   bool
+	dead        atomic.Bool
+}
+
+func (s *componentSlot) isAliveForTree(tree *treeStore) bool {
+	if s == nil || tree == nil || s.unmounted || s.discarded || s.ownerTree != tree || s.ownerNodeID == 0 {
+		return false
+	}
+	n := tree.arena.resolve(s.ownerNodeID)
+	return n != nil && n.flags&flagDead == 0 && n.cold != nil && n.cold.comp == s
 }
 
 func (s *componentSlot) registerScopeResource(r scopedLifecycle) {
@@ -812,6 +848,10 @@ func (s *componentSlot) registerScopeResource(r scopedLifecycle) {
 	if s == nil || s.unmounted || s.discarded {
 		if eff, ok := r.(*effectNode); ok {
 			eff.disposed = true
+			return
+		}
+		if d, ok := r.(discardableLifecycle); ok {
+			d.discard()
 		}
 		return
 	}
@@ -907,38 +947,64 @@ func (s *componentSlot) commitUnmount() {
 	if s == nil || !s.mounted || s.discarded {
 		return
 	}
+	s.dead.Store(true)
 	s.mounted = false
 	s.unmounted = true
+	var merged any
+	defer func() {
+		clear(s.effects)
+		s.effects = nil
+		clear(s.resources)
+		s.resources = nil
+	}()
 	for _, eff := range slices.Backward(s.effects) {
-		eff.dispose()
+		if eff != nil {
+			merged = mergePanic(merged, callRecover(eff.dispose))
+		}
 	}
 	for _, r := range slices.Backward(s.resources) {
-		r.dispose()
+		if r != nil {
+			merged = mergePanic(merged, callRecover(r.dispose))
+		}
 	}
 	if u, ok := s.comp.(Unmounter); ok {
-		u.OnUnmount()
+		merged = mergePanic(merged, callRecover(u.OnUnmount))
 	}
-	clear(s.effects)
-	s.effects = nil
-	clear(s.resources)
-	s.resources = nil
+	if merged != nil {
+		panic(merged)
+	}
 }
 
 func (s *componentSlot) discard() {
 	if s == nil || s.mounted || s.discarded {
 		return
 	}
+	s.dead.Store(true)
 	s.discarded = true
+	var merged any
+	defer func() {
+		clear(s.effects)
+		s.effects = nil
+		clear(s.resources)
+		s.resources = nil
+	}()
 	for _, eff := range s.effects {
-		eff.disposed = true
+		if eff != nil {
+			eff.disposed = true
+		}
 	}
-	clear(s.effects)
-	s.effects = nil
-	clear(s.resources)
-	s.resources = nil
+	for _, r := range slices.Backward(s.resources) {
+		if d, ok := r.(discardableLifecycle); ok && d != nil {
+			merged = mergePanic(merged, callRecover(d.discard))
+		}
+	}
+	if merged != nil {
+		panic(merged)
+	}
 }
 
 var (
+	_ pendingReaction    = (*effectNode)(nil)
 	_ Scope              = (*InitContext)(nil)
 	_ Scope              = (*Cx)(nil)
 	_ ReadSource[int]    = (*State[int])(nil)

@@ -1021,6 +1021,7 @@ func (cx *Cx) App() *App {
 	if cx == nil {
 		return nil
 	}
+	checkReadAllowed(cx, "Cx.App")
 	return cx.app
 }
 

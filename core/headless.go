@@ -40,6 +40,8 @@ type Window struct {
 	input              inputRouter
 	focus              focusState
 	timers             timerQueue
+	async              windowAsyncState
+	closeSelf          func()
 	errLedger          errorLedger
 	mountedActions     map[string]windowAction
 }
@@ -453,7 +455,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		if !ok || typed == nil {
 			panic("core: HeadlessConfig.App must be a non-nil *core.App")
 		}
-		if !typed.isAlive() {
+		if !typed.canAcceptWindow() {
 			panic(errAppClosed)
 		}
 		app = typed
@@ -508,6 +510,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	win.input.win = win
 	win.input.actionEpoch = 1
 	win.timers.win = win
+	win.async.init()
 	tree.win = win
 	pipe.win = win
 
@@ -516,6 +519,12 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		ownsApp: ownsApp,
 		win:     win,
 	}
+	win.closeSelf = func() { hc.closeInternal(false) }
+	app.postMu.Lock()
+	win.async.countedDrainable = true
+	app.drainableWinCount++
+	app.postMu.Unlock()
+
 	committed := false
 	defer func() {
 		if !committed {
@@ -531,6 +540,13 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 }
 
 func (hc *headlessCore) Close() {
+	if hc == nil {
+		return
+	}
+	hc.closeInternal(hc.ownsApp)
+}
+
+func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	if hc == nil || hc.closed {
 		return
 	}
@@ -541,13 +557,14 @@ func (hc *headlessCore) Close() {
 	}
 	hc.closed = true
 	if win == nil || win.closed {
-		if hc.ownsApp && app != nil {
+		if closeOwnedApp && app != nil {
 			app.closeApp()
 		}
 		return
 	}
 	win.closed = true
 	win.timers.closeAll()
+	win.async.cancelAllTasks()
 	if win.pipeline != nil && win.pipeline.tree != nil {
 		win.pipeline.tree.anim.reset()
 	}
@@ -557,11 +574,18 @@ func (hc *headlessCore) Close() {
 	win.input.retireAll(deliverySilent)
 	pipe := win.pipeline
 	finalized := false
-	finalizeClose := func() {
+	finalizeClose := func(outerPanicking bool) any {
+		_ = outerPanicking
 		if finalized {
-			return
+			return nil
 		}
 		finalized = true
+		var merged any
+		var dropped []extPostItem
+		if app != nil {
+			dropped = app.closeWindowExternalPosts(win)
+		}
+		merged = mergePanic(merged, app.runDropCallbacksCollectPanic(dropped))
 		hc.closedErrors = hc.collectLiveErrors(hc.closingDupErrors)
 		hc.closedSnapshotReady = true
 		hc.closingDupErrors = nil
@@ -569,7 +593,9 @@ func (hc *headlessCore) Close() {
 		win.errLedger.reset()
 		win.focus = focusState{}
 		if win.fonts != nil {
-			win.fonts.Close()
+			merged = mergePanic(merged, callRecover(func() {
+				win.fonts.Close()
+			}))
 			win.fonts = nil
 		}
 		if win.pipeline != nil {
@@ -577,21 +603,49 @@ func (hc *headlessCore) Close() {
 		}
 		if app != nil {
 			app.removeWindow(win)
-			app.notifyWindowRemoved(win)
-			if hc.ownsApp {
-				app.closeApp()
+			merged = mergePanic(merged, app.notifyWindowRemovedCollectPanic(win))
+			if closeOwnedApp {
+				merged = mergePanic(merged, callRecover(app.closeApp))
 			}
 		}
+		return merged
 	}
+
+	app.beginBatch()
+	wasDrainingUnmounts := pipe != nil && pipe.lifecycle.drainingUnmounts
+	var closePanic any
+	completed := false
 	defer func() {
-		if pipe != nil && pipe.lifecycle.drainingUnmounts {
-			pipe.lifecycle.onUnmountBatchDone = finalizeClose
+		var outerPanic any
+		if !completed {
+			outerPanic = recover()
+		}
+		merged := mergePanic(closePanic, outerPanic)
+		if pipe != nil && wasDrainingUnmounts {
+			pipe.lifecycle.onUnmountBatchDone = append(pipe.lifecycle.onUnmountBatchDone, func(outerPanicking bool) {
+				if pv := finalizeClose(outerPanicking); pv != nil {
+					panic(pv)
+				}
+			})
+		} else {
+			if pipe != nil {
+				pipe.lifecycle.drainingUnmounts = false
+			}
+			merged = mergePanic(merged, finalizeClose(merged != nil))
+			if pipe != nil {
+				merged = mergePanic(merged, drainUnmountFinalizers(&pipe.lifecycle, merged != nil))
+			}
+		}
+		if merged == nil {
+			app.endBatch(true)
 			return
 		}
-		finalizeClose()
+		app.endBatch(false)
+		panic(merged)
 	}()
 
 	if pipe == nil || pipe.tree == nil {
+		completed = true
 		return
 	}
 	tree := pipe.tree
@@ -636,15 +690,20 @@ func (hc *headlessCore) Close() {
 	pipe.frameRecoveryRounds = 0
 	pipe.oracle = nil
 
-	if len(discardSlots) == 0 && len(unmountSlots) == 0 {
-		return
-	}
-	app.withPhase(phaseDraining, func() {
-		for _, slot := range discardSlots {
-			slot.discard()
+	if len(discardSlots) > 0 || len(unmountSlots) > 0 {
+		if !wasDrainingUnmounts {
+			pipe.lifecycle.drainingUnmounts = true
 		}
-		runComponentUnmounts(unmountSlots)
-	})
+		app.withPhase(phaseDraining, func() {
+			discardPanic := runSlotDiscardsCollectPanic(discardSlots)
+			unmountPanic := runComponentUnmountsCollectPanic(app, unmountSlots)
+			closePanic = mergePanic(discardPanic, unmountPanic)
+		})
+		if !wasDrainingUnmounts {
+			pipe.lifecycle.drainingUnmounts = false
+		}
+	}
+	completed = true
 }
 
 func (hc *headlessCore) App() any {

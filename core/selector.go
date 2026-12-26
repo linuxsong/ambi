@@ -215,10 +215,8 @@ func markSubscriberCheckOnly(sub subscriber, seen map[subscriber]struct{}) {
 		node.subs.forEach(func(next subscriber) {
 			markSubscriberCheckOnly(next, seen)
 		})
-	case *effectNode:
-		if node.state == computedClean {
-			node.state = computedCheck
-		}
+	case pendingReaction:
+		node.markCheckIfClean()
 	default:
 	}
 }
@@ -535,12 +533,15 @@ func (s *Selector[K]) Is(rc ReadContext, key K) bool {
 	if s == nil {
 		return false
 	}
+	checkReadAllowed(rc, "Selector.Is")
 	app, vrc, track, isNil := inspectReadContext(rc)
 	if isNil {
 		return s.isUntracked(key)
 	}
+	checkNotDisposing(s.sel.core.ownerApp, "Selector.Is")
 	if vrc != nil {
-		checkGraphOwner(s.sel.core.ownerApp, s.sel.core.deps, app, "Selector.Is")
+		nodeApp := checkGraphOwner(s.sel.core.ownerApp, s.sel.core.deps, app, "Selector.Is")
+		checkNotDisposing(nodeApp, "Selector.Is")
 		return s.isReadOnlyKey(vrc, key)
 	}
 	checkWritableComputedContext(rc, "Selector.Is")
@@ -549,8 +550,11 @@ func (s *Selector[K]) Is(rc ReadContext, key K) bool {
 		return s.isFromUnboundComputed(cc, key)
 	}
 	if app == nil {
-		if nodeApp := checkGraphOwner(s.sel.core.ownerApp, s.sel.core.deps, nil, "Selector.Is"); nodeApp != nil && nodeApp.isVerifyReadOnly() {
-			return s.isReadOnlyKey(nodeApp.verifyCtxForReadOnly(), key)
+		if nodeApp := checkGraphOwner(s.sel.core.ownerApp, s.sel.core.deps, nil, "Selector.Is"); nodeApp != nil {
+			checkNotDisposing(nodeApp, "Selector.Is")
+			if nodeApp.isVerifyReadOnly() {
+				return s.isReadOnlyKey(nodeApp.verifyCtxForReadOnly(), key)
+			}
 		}
 	}
 	if track && app != nil {

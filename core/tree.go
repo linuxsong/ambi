@@ -823,7 +823,7 @@ func (t *treeStore) invalidateSubtreeSubscriber(ancestor, root *RenderNode, sub 
 			return
 		}
 		s.state = computedDirty
-		t.app.enqueueEffect(s)
+		t.app.enqueueReaction(s)
 		t.app.schedulePostIfReady()
 	default:
 	}
@@ -943,6 +943,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		t.anim.clearNode(n.id)
 		if t.win != nil {
 			t.win.timers.cancelByOwner(n.id)
+			t.win.async.cancelByOwner(n.id)
 		}
 	}
 	if n.layoutID != invalidLayoutID {
@@ -1057,10 +1058,11 @@ func commitReconcileLifecycle(t *treeStore, st *phase1State, baseCx *Cx) {
 	t.arena.drainPendingFree(nil)
 
 	t.app.withPhase(phaseDraining, func() {
-		for _, slot := range discardSlots {
-			slot.discard()
+		discardPanic := runSlotDiscardsCollectPanic(discardSlots)
+		unmountPanic := runComponentUnmountsCollectPanic(t.app, unmountSlots)
+		if merged := mergePanic(discardPanic, unmountPanic); merged != nil {
+			panic(merged)
 		}
-		runComponentUnmounts(unmountSlots)
 		for _, n := range st.pendingMount {
 			if n == nil || n.flags&flagDead != 0 || n.cold == nil || n.cold.comp == nil {
 				continue

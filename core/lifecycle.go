@@ -26,7 +26,7 @@ type lifecycleHub struct {
 	postHead           int
 	drainingPostEvents bool
 	drainingUnmounts   bool
-	onUnmountBatchDone func()
+	onUnmountBatchDone []func(outerPanicking bool)
 }
 
 func (l *lifecycleHub) hasPostEvents() bool {
@@ -567,21 +567,21 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 		baseCx.now = p.now
 	}
 	p.tree.app.withPhase(phaseDraining, func() {
-		for _, slot := range discardSlots {
-			slot.discard()
-		}
+		discardPanic := runSlotDiscardsCollectPanic(discardSlots)
+		var unmountPanic any
+		var finalizerPanic any
 		func() {
 			p.lifecycle.drainingUnmounts = true
 			defer func() {
 				p.lifecycle.drainingUnmounts = false
-				done := p.lifecycle.onUnmountBatchDone
-				p.lifecycle.onUnmountBatchDone = nil
-				if done != nil {
-					done()
-				}
+				outerPanicking := discardPanic != nil || unmountPanic != nil
+				finalizerPanic = drainUnmountFinalizers(&p.lifecycle, outerPanicking)
 			}()
-			runComponentUnmounts(unmountSlots)
+			unmountPanic = runComponentUnmountsCollectPanic(p.tree.app, unmountSlots)
 		}()
+		if merged := mergePanic(mergePanic(discardPanic, unmountPanic), finalizerPanic); merged != nil {
+			panic(merged)
+		}
 		for _, id := range mount {
 			if p.win != nil && p.win.closed {
 				return
@@ -642,29 +642,54 @@ func (p *framePipeline) drainPostEvents() {
 	}
 }
 
-func callSlotUnmount(slot *componentSlot) (panicVal any) {
-	defer func() {
-		if r := recover(); r != nil {
-			panicVal = r
+func drainUnmountFinalizers(l *lifecycleHub, outerPanicking bool) any {
+	var merged any
+	for len(l.onUnmountBatchDone) > 0 {
+		queue := l.onUnmountBatchDone
+		l.onUnmountBatchDone = nil
+		for i, fn := range queue {
+			queue[i] = nil
+			if fn == nil {
+				continue
+			}
+			pv := callRecover(func() { fn(outerPanicking || merged != nil) })
+			merged = mergePanic(merged, pv)
 		}
-	}()
-	slot.commitUnmount()
-	return nil
+	}
+	return merged
 }
 
-func runComponentUnmounts(slots []*componentSlot) {
-	var firstPanic any
-	hasPanic := false
+func runSlotDiscardsCollectPanic(slots []*componentSlot) any {
+	var merged any
 	for _, slot := range slots {
 		if slot == nil {
 			continue
 		}
-		if pv := callSlotUnmount(slot); pv != nil && !hasPanic {
-			firstPanic = pv
-			hasPanic = true
-		}
+		merged = mergePanic(merged, callRecover(slot.discard))
 	}
-	if hasPanic {
-		panic(firstPanic)
+	return merged
+}
+
+func runComponentUnmountsCollectPanic(app *App, slots []*componentSlot) any {
+	if len(slots) == 0 {
+		return nil
+	}
+	app.beginBatch()
+	var merged any
+	defer func() {
+		app.endBatch(merged == nil)
+	}()
+	for _, slot := range slots {
+		if slot == nil {
+			continue
+		}
+		merged = mergePanic(merged, callRecover(slot.commitUnmount))
+	}
+	return merged
+}
+
+func runComponentUnmounts(app *App, slots []*componentSlot) {
+	if pv := runComponentUnmountsCollectPanic(app, slots); pv != nil {
+		panic(pv)
 	}
 }

@@ -64,6 +64,17 @@ type subscriber interface {
 	onInvalidate(pass *notifyPass, dirty bool)
 }
 
+type pendingReaction interface {
+	subscriber
+	reactionApp() *App
+	reactionDisposed() bool
+	reactionQueued() bool
+	setReactionQueued(bool)
+	markDirtyOrCheck(dirty bool)
+	markCheckIfClean()
+	runIfDirty(cx *Cx)
+}
+
 type framePhase uint8
 
 const (
@@ -75,6 +86,8 @@ const (
 	phaseMeasure
 	phaseVerifyReadOnly
 	phaseDraining
+	phaseDisposing
+	phaseMutatingInPlace
 )
 
 func (p framePhase) String() string {
@@ -95,6 +108,10 @@ func (p framePhase) String() string {
 		return "VerifyReadOnly"
 	case phaseDraining:
 		return "drainPost"
+	case phaseDisposing:
+		return "Disposing"
+	case phaseMutatingInPlace:
+		return "MutateInPlace"
 	default:
 		return "unknown"
 	}
@@ -111,9 +128,26 @@ func (e lifecyclePhaseError) Error() string {
 
 func (e lifecyclePhaseError) isLifecyclePhaseError() bool { return true }
 
-func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
+func checkNotDisposing(app *App, op string) {
+	if app != nil && app.effectivePhase() == phaseDisposing {
+		app.checkUIThread(op)
+		panic(lifecyclePhaseError{op: op, phase: phaseDisposing.String()})
+	}
+}
+
+func checkReadAllowed(rc ReadContext, op string) {
+	app, _, _, isNil := inspectReadContext(rc)
+	if !isNil && app != nil {
+		checkNotDisposing(app, op)
+	}
+}
+
+func checkWindowRunAllowed(app *App, p *framePipeline, op string) {
 	if app != nil {
 		app.checkUIThread(op)
+		if eff := app.effectivePhase(); eff == phaseDisposing || eff == phaseMutatingInPlace {
+			panic(lifecyclePhaseError{op: op, phase: eff.String()})
+		}
 		if app.isVerifyReadOnly() {
 			panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
 		}
@@ -126,6 +160,13 @@ func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
 	}
 	if (app != nil && app.hasAnyWindowDrainingTimers()) || (p != nil && p.win != nil && p.win.timers.draining) {
 		panic(lifecyclePhaseError{op: op, phase: phaseDraining.String()})
+	}
+}
+
+func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
+	checkWindowRunAllowed(app, p, op)
+	if (app != nil && app.hasAnyWindowInRun()) || (p != nil && p.win != nil && p.win.async.runDepth > 0) {
+		panic(lifecyclePhaseError{op: op, phase: "Window.Run"})
 	}
 }
 
@@ -143,11 +184,14 @@ func checkWriteAllowed(app *App, op string) {
 		return
 	}
 	app.checkUIThread(op)
+	if eff := app.effectivePhase(); eff == phaseDisposing || eff == phaseMutatingInPlace {
+		panic(lifecyclePhaseError{op: op, phase: eff.String()})
+	}
 	if app.isVerifyReadOnly() {
 		panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
 	}
 	switch eff := app.effectivePhase(); eff {
-	case phaseBuild, phaseComputed, phaseStyle, phasePaint, phaseMeasure, phaseVerifyReadOnly:
+	case phaseBuild, phaseComputed, phaseStyle, phasePaint, phaseMeasure, phaseVerifyReadOnly, phaseDisposing, phaseMutatingInPlace:
 		panic(lifecyclePhaseError{op: op, phase: eff.String()})
 	default:
 	}
@@ -159,7 +203,7 @@ func checkPeekAllowed(app *App, op string) {
 	}
 	app.checkUIThread(op)
 	switch eff := app.effectivePhase(); eff {
-	case phaseBuild, phaseComputed:
+	case phaseBuild, phaseComputed, phaseDisposing:
 		panic(lifecyclePhaseError{op: op, phase: eff.String()})
 	default:
 	}
@@ -201,6 +245,14 @@ func phaseAllowsImmediateFlush(p framePhase) bool {
 	return p == phaseIdle || p == phaseDraining
 }
 
+type appLifeState uint8
+
+const (
+	appClosed appLifeState = iota
+	appAlive
+	appClosing
+)
+
 // App holds isolated per-application reactive scheduling and lifecycle phase state.
 type App struct {
 	thread                threadGuard //nolint:unused // read under ambi_dev or race build tags.
@@ -216,7 +268,7 @@ type App struct {
 	inPostHook            bool
 	postHook              func()
 	postQueue             []func()
-	pendingEffects        []*effectNode
+	pendingEffects        []pendingReaction
 	pendingSel            []*selectorCore
 	errLedger             errorLedger
 	onError               func(error)
@@ -231,22 +283,37 @@ type App struct {
 	layoutDir             LayoutDirection
 	windows               []*Window
 	postMu                sync.Mutex
-	alive                 bool
+	lifeState             appLifeState
 	closedCh              chan struct{}
-	extPostQueue          []func()
+	extWakeCh             chan struct{}
+	drainableWinCount     int
+	extPostQueue          []extPostItem
 	extDraining           bool
 	agentHooks            []agentHookEntry
 	uiGID                 atomic.Uint64
+	disposing             atomic.Bool
 }
 
 func (a *App) effectivePhase() framePhase {
 	if a == nil {
 		return phaseIdle
 	}
+	if a.phase == phaseDisposing || a.phase == phaseMutatingInPlace {
+		return a.phase
+	}
 	if a.computedDepth > 0 {
 		return phaseComputed
 	}
 	return a.phase
+}
+
+func (a *App) checkNotDisposingFromAnyGoroutine(op string) {
+	if a == nil || !a.disposing.Load() {
+		return
+	}
+	if a.isSameGoroutineAsCreator() {
+		panic(lifecyclePhaseError{op: op, phase: phaseDisposing.String()})
+	}
 }
 
 func (a *App) canFlushNow() bool {
@@ -334,8 +401,9 @@ func (a *App) isBusyOrPending() bool {
 
 func newApp() *App {
 	a := &App{
-		alive:    true,
-		closedCh: make(chan struct{}),
+		lifeState: appAlive,
+		closedCh:  make(chan struct{}),
+		extWakeCh: make(chan struct{}, 1),
 	}
 	a.uiGID.Store(currentGoroutineID())
 	a.bindUIThread()
@@ -352,6 +420,9 @@ func NewApp() *App {
 
 // Theme returns the application default Theme, falling back to LightTheme when unset.
 func (a *App) Theme() *Theme {
+	if a != nil {
+		checkNotDisposing(a, "App.Theme")
+	}
 	if a == nil || a.theme == nil {
 		return LightTheme()
 	}
@@ -383,6 +454,9 @@ func (a *App) SetTheme(t *Theme) {
 // LayoutDirection returns the application default layout direction.
 // LayoutDirectionAutomatic resolves to LayoutDirectionLeftToRight.
 func (a *App) LayoutDirection() LayoutDirection {
+	if a != nil {
+		checkNotDisposing(a, "App.LayoutDirection")
+	}
 	if a == nil || a.layoutDir == LayoutDirectionAutomatic {
 		return LayoutDirectionLeftToRight
 	}
@@ -440,7 +514,11 @@ func (a *App) withPhase(p framePhase, fn func()) {
 	}
 	prevPhase := a.phase
 	prevVRC := a.verifyCtx
+	prevDisposing := a.disposing.Load()
 	a.phase = p
+	if p == phaseDisposing {
+		a.disposing.Store(true)
+	}
 	if p == phaseVerifyReadOnly && a.verifyCtx == nil {
 		a.verifyCtx = &verifyReadContext{app: a}
 	}
@@ -448,7 +526,10 @@ func (a *App) withPhase(p framePhase, fn func()) {
 	defer func() {
 		a.phase = prevPhase
 		a.verifyCtx = prevVRC
-		a.exitDeferralScope(completed)
+		a.disposing.Store(prevDisposing)
+		if p != phaseDisposing && p != phaseMutatingInPlace {
+			a.exitDeferralScope(completed)
+		}
 	}()
 	fn()
 	completed = true
@@ -506,6 +587,9 @@ func (a *App) endBatch(completed bool) {
 // Batch defers reactive selector reconciliations and Effect microtask scheduling
 // until the outermost Batch on a returns. Batch is reentrant and panic-safe.
 func (a *App) Batch(fn func()) {
+	if a != nil {
+		checkNotDisposing(a, "App.Batch")
+	}
 	if fn == nil {
 		return
 	}
@@ -539,12 +623,12 @@ func (a *App) flushAfterBatch() {
 	completed = true
 }
 
-func (a *App) enqueueEffect(eff *effectNode) {
-	if eff == nil || eff.disposed || eff.queued {
+func (a *App) enqueueReaction(r pendingReaction) {
+	if r == nil || r.reactionDisposed() || r.reactionQueued() {
 		return
 	}
-	eff.queued = true
-	a.pendingEffects = append(a.pendingEffects, eff)
+	r.setReactionQueued(true)
+	a.pendingEffects = append(a.pendingEffects, r)
 }
 
 func (a *App) invokePostHook() {
@@ -676,51 +760,57 @@ func (a *App) drainPostQueue() {
 	}
 }
 
-func (a *App) runEffectBatch(batch []*effectNode, cx *Cx) {
+func (a *App) runEffectBatch(batch []pendingReaction, cx *Cx) {
 	idx := 0
 	completed := false
 	defer func() {
 		if completed || idx+1 >= len(batch) {
 			return
 		}
-		rem := make([]*effectNode, 0, len(batch)-(idx+1)+len(a.pendingEffects))
-		for _, eff := range batch[idx+1:] {
-			if eff == nil || eff.disposed {
-				if eff != nil {
-					eff.queued = false
+		rem := make([]pendingReaction, 0, len(batch)-(idx+1)+len(a.pendingEffects))
+		for _, r := range batch[idx+1:] {
+			if r == nil || r.reactionDisposed() {
+				if r != nil {
+					r.setReactionQueued(false)
 				}
 				continue
 			}
-			eff.queued = true
-			rem = append(rem, eff)
+			r.setReactionQueued(true)
+			rem = append(rem, r)
 		}
 		rem = append(rem, a.pendingEffects...)
 		a.pendingEffects = rem
 	}()
 	for idx = range batch {
-		eff := batch[idx]
-		if eff == nil {
+		r := batch[idx]
+		if r == nil {
 			continue
 		}
-		eff.queued = false
-		eff.runIfDirty(cx)
+		r.setReactionQueued(false)
+		r.runIfDirty(cx)
 	}
 	completed = true
 }
 
 func (a *App) clearPendingEffectsAndSelectors() {
-	for _, eff := range a.pendingEffects {
-		eff.queued = false
+	if len(a.pendingEffects) > 0 {
+		for _, r := range a.pendingEffects {
+			if r != nil {
+				r.setReactionQueued(false)
+			}
+		}
+		clear(a.pendingEffects)
+		a.pendingEffects = a.pendingEffects[:0]
 	}
-	clear(a.pendingEffects)
-	a.pendingEffects = a.pendingEffects[:0]
-	markSeen := make(map[subscriber]struct{})
-	for _, sel := range a.pendingSel {
-		sel.queued = false
-		sel.markSubsCheckOnly(markSeen)
+	if len(a.pendingSel) > 0 {
+		markSeen := make(map[subscriber]struct{})
+		for _, sel := range a.pendingSel {
+			sel.queued = false
+			sel.markSubsCheckOnly(markSeen)
+		}
+		clear(a.pendingSel)
+		a.pendingSel = a.pendingSel[:0]
 	}
-	clear(a.pendingSel)
-	a.pendingSel = a.pendingSel[:0]
 }
 
 func (a *App) drainPendingEffects() {
@@ -782,6 +872,7 @@ func (cx *Cx) Theme() *Theme {
 	if cx == nil {
 		return LightTheme()
 	}
+	checkReadAllowed(cx, "Cx.Theme")
 	if cx.readTarget != nil && !cx.app.isVerifyReadOnly() {
 		cx.readTarget.readScope = true
 	}
@@ -802,6 +893,7 @@ func (cx *Cx) LayoutDirection() LayoutDirection {
 	if cx == nil {
 		return LayoutDirectionLeftToRight
 	}
+	checkReadAllowed(cx, "Cx.LayoutDirection")
 	if cx.readTarget != nil && !cx.app.isVerifyReadOnly() {
 		cx.readTarget.readScope = true
 	}
@@ -846,6 +938,7 @@ func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
 	if cx == nil {
 		return nil, false
 	}
+	checkReadAllowed(cx, "ReadEnvironment")
 	if cx.readTarget != nil && !cx.app.isVerifyReadOnly() {
 		cx.readTarget.readScope = true
 	}
@@ -895,6 +988,9 @@ func (cx *Cx) registerScopeResource(r scopedLifecycle) {
 // Batch defers reactive selector reconciliations and Effect microtask scheduling
 // until the outermost Batch on cx's owning App returns.
 func (cx *Cx) Batch(fn func()) {
+	if cx != nil && cx.app != nil {
+		checkNotDisposing(cx.app, "Cx.Batch")
+	}
 	if fn == nil {
 		return
 	}
@@ -1266,6 +1362,8 @@ func checkWritableComputedContext(rc ReadContext, op string) {
 
 func readSourceDep(rc ReadContext, dep depNode, op string) {
 	owner := dep.depOwner()
+	checkReadAllowed(rc, op)
+	checkNotDisposing(owner, op)
 	app, vrc, track, isNil := inspectReadContext(rc)
 	if isNil {
 		checkPeekAllowed(owner, op)

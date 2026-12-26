@@ -196,7 +196,7 @@ type notifyPass struct {
 	inlineSels [4]*selectorCore
 	selCount   int
 	selectors  []*selectorCore
-	effects    []*effectNode
+	effects    []pendingReaction
 }
 
 func newNotifyPass(app *App) notifyPass {
@@ -241,9 +241,9 @@ func (p *notifyPass) drainEffectsToApp() {
 	if p.app == nil || len(p.effects) == 0 {
 		return
 	}
-	for _, eff := range p.effects {
-		eff.queued = false
-		p.app.enqueueEffect(eff)
+	for _, r := range p.effects {
+		r.setReactionQueued(false)
+		p.app.enqueueReaction(r)
 	}
 	p.effects = nil
 }
@@ -279,22 +279,17 @@ func (p *notifyPass) addSelector(sel *selectorCore) {
 	p.selectors = append(p.selectors, sel)
 }
 
-func (p *notifyPass) addEffect(eff *effectNode, dirty bool) {
-	if eff == nil || eff.disposed {
+func (p *notifyPass) addReaction(r pendingReaction, dirty bool) {
+	if r == nil || r.reactionDisposed() {
 		return
 	}
-	p.bindApp(eff.app)
-	prev := eff.state
-	if dirty {
-		eff.state = computedDirty
-	} else if prev == computedClean {
-		eff.state = computedCheck
-	}
-	if eff.queued {
+	p.bindApp(r.reactionApp())
+	r.markDirtyOrCheck(dirty)
+	if r.reactionQueued() {
 		return
 	}
-	eff.queued = true
-	p.effects = append(p.effects, eff)
+	r.setReactionQueued(true)
+	p.effects = append(p.effects, r)
 }
 
 func (p *notifyPass) clearQueued() {
@@ -324,9 +319,9 @@ func (p *notifyPass) clearQueued() {
 		sel.markSubsCheckOnly(markSeen)
 	}
 	p.selectors = nil
-	for i, eff := range p.effects {
-		if eff != nil {
-			eff.queued = false
+	for i, r := range p.effects {
+		if r != nil {
+			r.setReactionQueued(false)
 			p.effects[i] = nil
 		}
 	}

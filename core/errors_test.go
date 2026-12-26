@@ -523,7 +523,7 @@ func TestOnErrorReentrantPopAndPhaseDrainingAndUnwindGuard(t *testing.T) {
 				return nil
 			},
 		}
-		pass.effects = []*effectNode{eff}
+		pass.effects = []pendingReaction{eff}
 		var selPanic any
 		func() {
 			defer func() { selPanic = recover() }()
@@ -690,7 +690,7 @@ func TestR2PostTicketAndDeferralScopeModelA(t *testing.T) {
 					fn:        func(*Cx) func() { effRan++; return nil },
 				}
 				pass := newNotifyPass(app)
-				pass.effects = []*effectNode{peerEff}
+				pass.effects = []pendingReaction{peerEff}
 				pass.selectors = []*selectorCore{&sel.sel}
 				sel.sel.queued = true
 

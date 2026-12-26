@@ -148,14 +148,47 @@ func isUncatchablePanic(v any) bool {
 	if lpe, ok := v.(interface{ isLifecyclePhaseError() bool }); ok && lpe.isLifecyclePhaseError() {
 		return true
 	}
+	if ucp, ok := v.(interface{ isUncatchableCorePanic() bool }); ok && ucp.isUncatchableCorePanic() {
+		return true
+	}
 	if err, ok := v.(error); ok {
 		if _, ok := errors.AsType[oracleMismatchError](err); ok {
 			return true
 		}
 		var lpe lifecyclePhaseError
-		return errors.As(err, &lpe)
+		if errors.As(err, &lpe) {
+			return true
+		}
+		var ucp interface{ isUncatchableCorePanic() bool }
+		return errors.As(err, &ucp) && ucp.isUncatchableCorePanic()
 	}
 	return false
+}
+
+func callRecover(fn func()) (panicVal any) {
+	if fn == nil {
+		return nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			panicVal = r
+		}
+	}()
+	fn()
+	return nil
+}
+
+func mergePanic(cur, next any) any {
+	if next == nil {
+		return cur
+	}
+	if cur == nil {
+		return next
+	}
+	if !isUncatchablePanic(cur) && isUncatchablePanic(next) {
+		return next
+	}
+	return cur
 }
 
 func recoveredToError(r any) error {

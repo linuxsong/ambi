@@ -149,8 +149,7 @@ func TestPendingInputQueueReenterAndBudget(t *testing.T) {
 
 		// Also queue during prepareDiscreteInput -> drainAppWork -> extPost.
 		trigger.Set(false)
-		hc.win.app.postMu.Lock()
-		hc.win.app.extPostQueue = append(hc.win.app.extPostQueue, func() {
+		hc.win.app.postExternal(func() {
 			if !queuedExtPost {
 				queuedExtPost = true
 				inProtected = true
@@ -158,7 +157,6 @@ func TestPendingInputQueueReenterAndBudget(t *testing.T) {
 				inProtected = false
 			}
 		})
-		hc.win.app.postMu.Unlock()
 		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 20, 20))
 		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 20, 20))
 
@@ -829,9 +827,7 @@ func TestPendingInputQueueOverflowAndPanicWake(t *testing.T) {
 		var hcStage3 *headlessCore
 		hcStage3 = newQueueFlushTestHeadless(t, Div().Style(NewStyle().Width(100).Height(80).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
 			if ev.Phase == PointerMove && ev.Position.X == 14 {
-				hcStage3.win.app.postMu.Lock()
-				hcStage3.win.app.extPostQueue = append(hcStage3.win.app.extPostQueue, hcStage3.Close)
-				hcStage3.win.app.postMu.Unlock()
+				hcStage3.win.app.postExternal(hcStage3.Close)
 			}
 			return true
 		}), 120, 100, &wakes)
@@ -1287,9 +1283,7 @@ func TestDiscreteInputFlushAndOracleSkipPaint(t *testing.T) {
 	t.Run("flush_exit_boundaries_and_sync_post_hook", func(t *testing.T) {
 		// Pre-flush drainAppWork calling Close/hide aborts cleanly.
 		hcPre := newQueueFlushTestHeadless(t, Div().Style(NewStyle().Width(80).Height(80).Build()), 100, 100, nil)
-		hcPre.win.app.postMu.Lock()
-		hcPre.win.app.extPostQueue = append(hcPre.win.app.extPostQueue, hcPre.win.hide)
-		hcPre.win.app.postMu.Unlock()
+		hcPre.win.app.postExternal(hcPre.win.hide)
 		hcPre.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 10, 10))
 		if !hcPre.win.hidden || hcPre.win.input.hasRetainedButtons() {
 			t.Fatalf("pre-flush hide: hidden=%v retained=%v", hcPre.win.hidden, hcPre.win.input.hasRetainedButtons())
@@ -1337,9 +1331,7 @@ func TestDiscreteInputFlushAndOracleSkipPaint(t *testing.T) {
 		extState := NewState(false)
 		var extComp = Mount(func(*InitContext) *mountHookComp {
 			return &mountHookComp{onMount: func(*Cx) {
-				hcExt.win.app.postMu.Lock()
-				hcExt.win.app.extPostQueue = append(hcExt.win.app.extPostQueue, hcExt.win.hide)
-				hcExt.win.app.postMu.Unlock()
+				hcExt.win.app.postExternal(hcExt.win.hide)
 			}}
 		})
 		hcExt = newQueueFlushTestHeadless(t, Func(func(cx *Cx) Element {

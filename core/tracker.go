@@ -275,6 +275,8 @@ type trackerCallPlan struct {
 }
 
 func (t *ReadTracker) prepareCall(parent ReadContext, op string, captureOldDeps bool) trackerCallPlan {
+	checkReadAllowed(parent, op)
+	checkNotDisposing(t.ownerApp, op)
 	parentCC, hasParentCC := parent.(*computedContext)
 	if parentCC == nil {
 		hasParentCC = false
@@ -311,6 +313,7 @@ func (t *ReadTracker) prepareCall(parent ReadContext, op string, captureOldDeps 
 			targetApp = oldDepApp
 		}
 	}
+	checkNotDisposing(targetApp, op)
 	if hasParentCC && !parentCC.isReadOnly() && targetApp != nil && targetApp.isVerifyReadOnly() {
 		panic(lifecyclePhaseError{op: op, phase: phaseVerifyReadOnly.String()})
 	}
@@ -654,6 +657,7 @@ func (t *ReadTracker) Reset() {
 	}
 	if owner != nil {
 		owner.checkUIThread("ReadTracker.Reset")
+		checkNotDisposing(owner, "ReadTracker.Reset")
 		if owner.isVerifyReadOnly() {
 			panic(lifecyclePhaseError{op: "ReadTracker.Reset", phase: phaseVerifyReadOnly.String()})
 		}
@@ -676,6 +680,7 @@ func (t *ReadTracker) Version(rc ReadContext) uint64 {
 	if t == nil {
 		return 0
 	}
+	checkReadAllowed(rc, "ReadTracker.Version")
 	app, vrc, track, isNil := inspectReadContext(rc)
 	if isNil {
 		nodeApp := checkGraphOwner(t.ownerApp, t.deps, nil, "ReadTracker.Version(nil)")
@@ -686,8 +691,10 @@ func (t *ReadTracker) Version(rc ReadContext) uint64 {
 		t.pullWithLocalSink("ReadTracker.Version(nil)")
 		return t.version
 	}
+	checkNotDisposing(t.ownerApp, "ReadTracker.Version")
 	if vrc != nil {
-		checkGraphOwner(t.ownerApp, t.deps, app, "ReadTracker.Version")
+		nodeApp := checkGraphOwner(t.ownerApp, t.deps, app, "ReadTracker.Version")
+		checkNotDisposing(nodeApp, "ReadTracker.Version")
 		return t.depPeekVersionReadOnly(vrc)
 	}
 	checkWritableComputedContext(rc, "ReadTracker.Version")
@@ -699,8 +706,11 @@ func (t *ReadTracker) Version(rc ReadContext) uint64 {
 		return t.version
 	}
 	if app == nil {
-		if nodeApp := checkGraphOwner(t.ownerApp, t.deps, nil, "ReadTracker.Version"); nodeApp != nil && nodeApp.isVerifyReadOnly() {
-			return t.depPeekVersionReadOnly(nodeApp.verifyCtxForReadOnly())
+		if nodeApp := checkGraphOwner(t.ownerApp, t.deps, nil, "ReadTracker.Version"); nodeApp != nil {
+			checkNotDisposing(nodeApp, "ReadTracker.Version")
+			if nodeApp.isVerifyReadOnly() {
+				return t.depPeekVersionReadOnly(nodeApp.verifyCtxForReadOnly())
+			}
 		}
 	}
 	if track && app != nil {

@@ -198,6 +198,7 @@ func (l *List[T]) SplicesSince(sinceVersion uint64) (splices []ListSplice, curre
 	}
 	if l.ownerApp != nil {
 		l.ownerApp.checkUIThread("List.SplicesSince")
+		checkNotDisposing(l.ownerApp, "List.SplicesSince")
 	}
 	cur := l.contentDep.src.version
 	if sinceVersion == cur {

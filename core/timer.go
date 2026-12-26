@@ -348,11 +348,9 @@ func (q *timerQueue) onWallTimerFired(w *Window, epoch uint64) {
 	if app == nil {
 		return
 	}
-	if app.newBridgeHandle().Post(func() {
+	app.postExternalForWindow(w, func() {
 		w.runWallTimerCallback(epoch)
-	}) {
-		w.wakeOnNeedsFrame()
-	}
+	}, nil)
 }
 
 func (w *Window) currentNow() time.Time {

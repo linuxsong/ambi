@@ -276,20 +276,39 @@ func TestHeadlessAccessibilityComplexOracleMutations(t *testing.T) {
 		t.Fatalf("ActiveDescendantID after swap = %q, want dup-ov", combo.ActiveDescendantID())
 	}
 
-	// Step 2: empty overlay visRoot + ErrorBoundary failure + skipPaint discrete input flush.
+	// Step 2: empty overlay visRoot + ErrorBoundary failure + real skipPaint discrete input flush (PointerDown).
 	hideOvContent.Set(true)
 	failBoundary.Set(true)
 	renameOpt.Set(true)
-	// SendPointer triggers skipPaint discrete flush before Settle commits paint + Phase 4b.
+	// Discrete PointerDown triggers prepareDiscreteInput -> executeFramePipeline(skipPaint=true),
+	// leaving committed SemanticTree untouched until full frame settles.
 	h.SendPointer(core.PointerEvent{
-		Phase:     core.PointerMove,
+		Phase:     core.PointerDown,
 		Type:      core.PointerMouse,
 		PointerID: core.MousePointerID,
+		Button:    core.PointerButtonPrimary,
+		Buttons:   core.PointerButtonsPrimary,
+		Position:  core.Point{X: 20, Y: 10},
+	})
+	if _, stillOld := h.Find("opt-a"); !stillOld {
+		t.Fatal("P1-4: PointerDown skipPaint must keep previous committed SemanticTree until Phase 4b runs")
+	}
+	if _, alreadyNew := h.Find("opt-b"); alreadyNew {
+		t.Fatal("P1-4: PointerDown skipPaint unexpectedly exported Phase 4b early")
+	}
+	h.SendPointer(core.PointerEvent{
+		Phase:     core.PointerUp,
+		Type:      core.PointerMouse,
+		PointerID: core.MousePointerID,
+		Button:    core.PointerButtonPrimary,
 		Position:  core.Point{X: 20, Y: 10},
 	})
 	h.Settle()
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental after empty visRoot + ErrorBoundary + skipPaint: %v", err)
+	}
+	if _, ok := h.Find("opt-b"); !ok {
+		t.Fatal("expected opt-b after Settle commits Phase 4b")
 	}
 	if fb, ok := h.Find("eb-fb"); !ok || fb.Label() != "" {
 		t.Fatalf("ErrorBoundary redacted fallback button leaked label: ok=%v label=%q", ok, fb.Label())
@@ -301,5 +320,47 @@ func TestHeadlessAccessibilityComplexOracleMutations(t *testing.T) {
 	h.Settle()
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental after recovery: %v", err)
+	}
+}
+
+func TestHeadlessAccessibilityAllEnumMappings(t *testing.T) {
+	t.Parallel()
+
+	root := core.Column(
+		core.WithSemantics(core.NewSemantics().Role(core.RoleCheckbox).Checked(core.TriStateUnset).HasPopup(core.PopupNone).SortDirection(core.SortNone).Live(core.LiveUnset).Orientation(core.OrientationUnset).Build(), core.Div().ID("e0")),
+		core.WithSemantics(core.NewSemantics().Role(core.RoleCheckbox).Checked(core.TriStateFalse).HasPopup(core.PopupMenu).SortDirection(core.SortAscending).Live(core.LiveOff).Orientation(core.OrientationHorizontal).Build(), core.Div().ID("e1")),
+		core.WithSemantics(core.NewSemantics().Role(core.RoleCheckbox).Checked(core.TriStateTrue).HasPopup(core.PopupListbox).SortDirection(core.SortDescending).Live(core.LivePolite).Orientation(core.OrientationVertical).Build(), core.Div().ID("e2")),
+		core.WithSemantics(core.NewSemantics().Role(core.RoleCheckbox).Checked(core.TriStateMixed).HasPopup(core.PopupDialog).Live(core.LiveAssertive).Build(), core.Div().ID("e3")),
+	)
+	h := dev.NewHeadless(root, dev.WithSize(300, 200))
+	defer h.Close()
+
+	ax := h.AccessibilityTree()
+	if ax == nil {
+		t.Fatal("expected non-nil AccessibilityTree")
+	}
+	cases := []struct {
+		id     string
+		chk    core.TriState
+		pop    core.PopupKind
+		sort   core.SortDirection
+		live   core.LivePoliteness
+		orient core.SemanticOrientation
+	}{
+		{"e0", core.TriStateUnset, core.PopupNone, core.SortNone, core.LiveUnset, core.OrientationUnset},
+		{"e1", core.TriStateFalse, core.PopupMenu, core.SortAscending, core.LiveOff, core.OrientationHorizontal},
+		{"e2", core.TriStateTrue, core.PopupListbox, core.SortDescending, core.LivePolite, core.OrientationVertical},
+		{"e3", core.TriStateMixed, core.PopupDialog, core.SortNone, core.LiveAssertive, core.OrientationUnset},
+	}
+	for _, tc := range cases {
+		n := ax.Find(tc.id)
+		if n == nil {
+			t.Fatalf("missing AX node %q", tc.id)
+		}
+		if n.Checked != tc.chk || n.HasPopup != tc.pop || n.SortDirection != tc.sort || n.Live != tc.live || n.Orientation != tc.orient {
+			t.Fatalf("%s enums = (chk=%v pop=%v sort=%v live=%v orient=%v), want (%v %v %v %v %v)",
+				tc.id, n.Checked, n.HasPopup, n.SortDirection, n.Live, n.Orientation,
+				tc.chk, tc.pop, tc.sort, tc.live, tc.orient)
+		}
 	}
 }

@@ -890,15 +890,18 @@
         "core/semantics_export_test.go:TestDualTrackIDIndexAndBidirectionalDiff",
         "core/semantics_export_test.go:TestClearPrunedSemanticsDirtyCollectTextAndLiveRegions",
         "core/semantics_export_test.go:TestPrivacyRedactedThreeTracksErrorBoundaryAndEnsureAX",
+        "core/semantics_export_test.go:TestSemanticsR1RegressionsAndBranchCoverage",
         "core/semantics_action_test.go:TestSemanticActionEligibilityD4469AndPlatformDowngrade",
         "core/semantics_action_test.go:TestSemanticActionOverlayGating",
+        "core/semantics_action_test.go:TestSemanticActionDE1TriStateGateMatrix",
         "core/semantics_action_test.go:TestSemanticActionFIFOAndIdentityPreservation",
         "core/hot_struct_size_test.go:TestInputEventAndDivElementSizes",
         "core/frame_alloc_test.go:TestWithSemanticsHoverSwitchZeroAllocs",
         "dev/headless_test.go:TestPublicAPIZeroInternalLeakage",
         "dev/accessibility_test.go:TestHeadlessAccessibilityNilZeroAndClosedSafety",
         "dev/accessibility_test.go:TestHeadlessAccessibilityTreePrivacyAndAntiPollution",
-        "dev/accessibility_test.go:TestHeadlessAccessibilityComplexOracleMutations"
+        "dev/accessibility_test.go:TestHeadlessAccessibilityComplexOracleMutations",
+        "dev/accessibility_test.go:TestHeadlessAccessibilityAllEnumMappings"
       ]
     },
     {

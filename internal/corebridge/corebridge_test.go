@@ -476,6 +476,21 @@ func TestM12DTOAndEncodingConstants(t *testing.T) {
 	if ModifierNone != 0 || ModifierShift != 1 || ModifierControl != 2 || ModifierAlt != 4 || ModifierCommand != 8 {
 		t.Fatalf("unexpected Modifier constants")
 	}
+	if TriStateUnset != 0 || TriStateFalse != 1 || TriStateTrue != 2 || TriStateMixed != 3 {
+		t.Fatalf("unexpected TriState constants")
+	}
+	if PopupNone != 0 || PopupMenu != 1 || PopupListbox != 2 || PopupDialog != 3 {
+		t.Fatalf("unexpected PopupKind constants")
+	}
+	if SortNone != 0 || SortAscending != 1 || SortDescending != 2 {
+		t.Fatalf("unexpected SortDirection constants")
+	}
+	if LiveUnset != 0 || LiveOff != 1 || LivePolite != 2 || LiveAssertive != 3 {
+		t.Fatalf("unexpected LivePoliteness constants")
+	}
+	if OrientationUnset != 0 || OrientationHorizontal != 1 || OrientationVertical != 2 {
+		t.Fatalf("unexpected Orientation constants")
+	}
 	var dh dummyHeadless
 	dh.order = []uint64{10, 20}
 	dh.SendPointer(PointerInput{Phase: PointerPhaseMove, Type: PointerTypeMouse, PositionX: 12, PositionY: 34})
@@ -483,6 +498,10 @@ func TestM12DTOAndEncodingConstants(t *testing.T) {
 	dh.SetWindowActive(false)
 	dh.Advance(16 * time.Millisecond)
 	dh.animating = true
+	if dh.SemanticTree() != nil || dh.AccessibilityTree() != nil || dh.Announcements() != nil {
+		t.Fatalf("unexpected dummyHeadless accessibility getters")
+	}
+	dh.ClearAnnouncements()
 	if len(dh.pointers) != 1 || dh.pointers[0].Type != PointerTypeMouse || len(dh.keys) != 1 || dh.keys[0].Key != "a" || len(dh.FocusOrder()) != 2 || len(dh.active) != 1 || dh.active[0] || len(dh.advanced) != 1 || dh.advanced[0] != 16*time.Millisecond || !dh.Animating() {
 		t.Fatalf("unexpected dummyHeadless state: %+v %+v %+v %+v %+v %v", dh.pointers, dh.keys, dh.FocusOrder(), dh.active, dh.advanced, dh.Animating())
 	}

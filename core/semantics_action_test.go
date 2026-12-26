@@ -410,36 +410,355 @@ func TestSemanticActionOverlayGating(t *testing.T) {
 		}
 		hc.Settle()
 
-		// 3. suppressTrigger blocks activate/expand on Trigger, but allows focus & context_menu.
+		// 3. DE-1: self-trigger dismiss completes activate (returns true without re-triggering trig-act),
+		//    desynced expand self-heals by dismissing and returns false, and focus/context_menu still proceed.
 		events = nil
 		trigOvOpen.Set(true)
 		hc.Settle()
-		if hc.win.performSemanticAction("trig-btn", "activate", "") {
-			t.Fatal("suppressTrigger must block activate on trigger")
+		if !hc.win.performSemanticAction("trig-btn", "activate", "") {
+			t.Fatal("DE-1: activate dismissing self trigger overlay must complete and return true")
+		}
+		if !slices.Equal(events, []string{"dismiss-trig-ov"}) {
+			t.Fatalf("DE-1 self-trigger activate events = %v, want [dismiss-trig-ov]", events)
 		}
 		hc.Settle()
 		events = nil
 		trigOvOpen.Set(true)
 		hc.Settle()
 		if hc.win.performSemanticAction("trig-btn", "expand", "") {
-			t.Fatal("suppressTrigger must block expand on trigger")
+			t.Fatal("DE-1: desynced expand (Expanded=false while self overlay open) must dismiss and return false")
+		}
+		if !slices.Equal(events, []string{"dismiss-trig-ov"}) {
+			t.Fatalf("DE-1 desynced expand events = %v, want [dismiss-trig-ov]", events)
 		}
 		hc.Settle()
 		events = nil
 		trigOvOpen.Set(true)
 		hc.Settle()
 		if !hc.win.performSemanticAction("trig-btn", "focus", "") {
-			t.Fatal("suppressTrigger must allow focus on trigger")
+			t.Fatal("self-trigger overlay without ConsumeOutsideClick must allow focus")
 		}
 		hc.Settle()
 		events = nil
 		trigOvOpen.Set(true)
 		hc.Settle()
 		if !hc.win.performSemanticAction("trig-btn", "context_menu", "") {
-			t.Fatal("suppressTrigger must allow context_menu on trigger")
+			t.Fatal("self-trigger overlay must allow context_menu")
 		}
 		if !slices.Equal(events, []string{"dismiss-trig-ov", "trig-cm"}) {
-			t.Fatalf("suppressTrigger context_menu events = %v", events)
+			t.Fatalf("self-trigger context_menu events = %v", events)
+		}
+	})
+}
+
+func TestSemanticActionDE1TriStateGateMatrix(t *testing.T) {
+	t.Parallel()
+
+	t.Run("T1_to_T5_T11_T12_trigger_without_OnExpand", func(t *testing.T) {
+		t.Parallel()
+		expanded := NewState(true)
+		selfOpen := NewState(true)
+		selfConsume := NewState(false)
+		selfDismissOutside := NewState(true)
+		trigRef := NewRef()
+		var events []string
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  360,
+			Height: 240,
+			Root: Func(func(cx *Cx) Element {
+				var ov Element
+				if selfOpen.Get(cx) {
+					spec := OverlaySpec{
+						Position:              &Point{X: 120, Y: 20},
+						TriggerRef:            trigRef,
+						DismissOnOutsideClick: selfDismissOutside.Get(cx),
+						ConsumeOutsideClick:   selfConsume.Get(cx),
+						Content:               func(*Cx) Element { return Div().ID("self-menu") },
+					}
+					if spec.DismissOnOutsideClick {
+						spec.OnDismiss = func(*Cx) {
+							events = append(events, "dismiss-self")
+							selfOpen.Set(false)
+							expanded.Set(false)
+						}
+					}
+					ov = Overlay(spec)
+				}
+				return Column(
+					WithSemantics(NewSemantics().Role(RoleButton).Expanded(expanded.Get(cx)).HasPopup(PopupMenu).Build(),
+						Div().ID("menu-btn").Ref(trigRef).OnClick(func(*Cx) {
+							events = append(events, "click-fallback")
+							next := !selfOpen.Get(nil)
+							selfOpen.Set(next)
+							expanded.Set(next)
+						}).Style(NewStyle().Width(80).Height(28).Build()),
+					),
+					ov,
+				)
+			}),
+		})
+		defer hc.Close()
+
+		// T1: idempotent expand on Expanded(true) returns true with zero side effects (overlay stays open).
+		if !hc.win.performSemanticAction("menu-btn", "expand", "") {
+			t.Fatal("T1: idempotent expand must return true")
+		}
+		if len(events) != 0 || !selfOpen.Get(nil) {
+			t.Fatalf("T1: idempotent expand caused side effects: events=%v open=%v", events, selfOpen.Get(nil))
+		}
+
+		// T2: collapse with ConsumeOutsideClick=false dismisses self overlay, returns true, skips fallback activate.
+		if !hc.win.performSemanticAction("menu-btn", "collapse", "") || !slices.Equal(events, []string{"dismiss-self"}) {
+			t.Fatalf("T2: collapse failed: events=%v", events)
+		}
+		hc.Settle()
+
+		// T3: collapse with ConsumeOutsideClick=true completes and is NOT bitten by self ConsumeOutsideClick.
+		events = nil
+		selfConsume.Set(true)
+		selfOpen.Set(true)
+		expanded.Set(true)
+		hc.Settle()
+		if !hc.win.performSemanticAction("menu-btn", "collapse", "") || !slices.Equal(events, []string{"dismiss-self"}) {
+			t.Fatalf("T3: collapse with self ConsumeOutsideClick=true failed: events=%v", events)
+		}
+		hc.Settle()
+
+		// T4: activate with ConsumeOutsideClick=false dismisses self overlay, returns true, skips fallback click.
+		events = nil
+		selfConsume.Set(false)
+		selfOpen.Set(true)
+		expanded.Set(true)
+		hc.Settle()
+		if !hc.win.performSemanticAction("menu-btn", "activate", "") || !slices.Equal(events, []string{"dismiss-self"}) {
+			t.Fatalf("T4: activate failed: events=%v", events)
+		}
+		hc.Settle()
+
+		// T5: activate with ConsumeOutsideClick=true completes and returns true without fallback click.
+		events = nil
+		selfConsume.Set(true)
+		selfOpen.Set(true)
+		expanded.Set(true)
+		hc.Settle()
+		if !hc.win.performSemanticAction("menu-btn", "activate", "") || !slices.Equal(events, []string{"dismiss-self"}) {
+			t.Fatalf("T5: activate with self ConsumeOutsideClick=true failed: events=%v", events)
+		}
+		hc.Settle()
+
+		// T11: DismissOnOutsideClick=false falls through to fallback activate and returns true.
+		events = nil
+		selfConsume.Set(false)
+		selfDismissOutside.Set(false)
+		selfOpen.Set(true)
+		expanded.Set(true)
+		hc.Settle()
+		if !hc.win.performSemanticAction("menu-btn", "collapse", "") || !slices.Equal(events, []string{"click-fallback"}) {
+			t.Fatalf("T11: DismissOnOutsideClick=false collapse failed: events=%v", events)
+		}
+		hc.Settle()
+
+		// T12: desynced state (Expanded=false while self DismissOnOutsideClick overlay is actually open).
+		events = nil
+		selfDismissOutside.Set(true)
+		selfOpen.Set(true)
+		expanded.Set(false)
+		hc.Settle()
+		// Desynced collapse hits idempotency first -> true with zero side effects.
+		if !hc.win.performSemanticAction("menu-btn", "collapse", "") || len(events) != 0 || !selfOpen.Get(nil) {
+			t.Fatalf("T12a: desynced collapse must be idempotent no-op: events=%v open=%v", events, selfOpen.Get(nil))
+		}
+		// Desynced expand dismisses self overlay to self-heal and returns false (no double-toggle flicker).
+		if hc.win.performSemanticAction("menu-btn", "expand", "") || !slices.Equal(events, []string{"dismiss-self"}) {
+			t.Fatalf("T12b: desynced expand failed: events=%v", events)
+		}
+		hc.Settle()
+	})
+
+	t.Run("T6_to_T10_explicit_OnExpand_and_unrelated_overlays", func(t *testing.T) {
+		t.Parallel()
+		expanded := NewState(true)
+		selfOpen := NewState(true)
+		otherOpen := NewState(false)
+		otherConsume := NewState(false)
+		trigRef := NewRef()
+		var events []string
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  360,
+			Height: 240,
+			Root: Func(func(cx *Cx) Element {
+				var ovs []Element
+				if selfOpen.Get(cx) {
+					ovs = append(ovs, Overlay(OverlaySpec{
+						Position:              &Point{X: 120, Y: 20},
+						TriggerRef:            trigRef,
+						DismissOnOutsideClick: true,
+						ConsumeOutsideClick:   true,
+						OnDismiss:             func(*Cx) { events = append(events, "dismiss-self"); selfOpen.Set(false) },
+						Content:               func(*Cx) Element { return Div().ID("self-ov") },
+					}))
+				}
+				if otherOpen.Get(cx) {
+					ovs = append(ovs, Overlay(OverlaySpec{
+						Position:              &Point{X: 220, Y: 20},
+						DismissOnOutsideClick: true,
+						ConsumeOutsideClick:   otherConsume.Get(cx),
+						OnDismiss:             func(*Cx) { events = append(events, "dismiss-other"); otherOpen.Set(false) },
+						Content:               func(*Cx) Element { return Div().ID("other-ov") },
+					}))
+				}
+				return Column(
+					WithSemantics(NewSemantics().Role(RoleButton).Expanded(expanded.Get(cx)).
+						OnExpand(func(_ *Cx, open bool) {
+							if open {
+								events = append(events, "onexpand-true")
+							} else {
+								events = append(events, "onexpand-false")
+							}
+							expanded.Set(open)
+							selfOpen.Set(open)
+						}).Build(),
+						Div().ID("exp-trig").Ref(trigRef).Style(NewStyle().Width(80).Height(28).Build()),
+					),
+					Fragment(ovs...),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		// T6: explicit OnExpand collapse skips self outside-dismiss; OnExpand(cx, false) owns execution exclusively.
+		if !hc.win.performSemanticAction("exp-trig", "collapse", "") || !slices.Equal(events, []string{"onexpand-false"}) {
+			t.Fatalf("T6: explicit OnExpand collapse failed: events=%v", events)
+		}
+		hc.Settle()
+
+		// T7: explicit OnExpand collapse with unrelated non-consuming overlay dismisses unrelated overlay then runs OnExpand.
+		events = nil
+		expanded.Set(true)
+		selfOpen.Set(true)
+		otherOpen.Set(true)
+		otherConsume.Set(false)
+		hc.Settle()
+		if !hc.win.performSemanticAction("exp-trig", "collapse", "") || !slices.Equal(events, []string{"dismiss-other", "onexpand-false"}) {
+			t.Fatalf("T7: explicit OnExpand + unrelated pass-through failed: events=%v", events)
+		}
+		hc.Settle()
+
+		// T8: explicit OnExpand collapse with unrelated ConsumeOutsideClick=true overlay dismisses unrelated and returns false (OnExpand skipped, self skipped).
+		events = nil
+		expanded.Set(true)
+		selfOpen.Set(true)
+		otherOpen.Set(true)
+		otherConsume.Set(true)
+		hc.Settle()
+		if hc.win.performSemanticAction("exp-trig", "collapse", "") || !slices.Equal(events, []string{"dismiss-other"}) || !selfOpen.Get(nil) {
+			t.Fatalf("T8: explicit OnExpand + unrelated consuming failed: events=%v selfOpen=%v", events, selfOpen.Get(nil))
+		}
+		hc.Settle()
+
+		// T9: unrelated ConsumeOutsideClick=true overlay open + idempotent expand -> returns true without touching unrelated overlay.
+		events = nil
+		selfOpen.Set(false)
+		expanded.Set(true)
+		otherOpen.Set(true)
+		otherConsume.Set(true)
+		hc.Settle()
+		if !hc.win.performSemanticAction("exp-trig", "expand", "") || len(events) != 0 || !otherOpen.Get(nil) {
+			t.Fatalf("T9: idempotent expand must not dismiss unrelated consuming overlay: events=%v otherOpen=%v", events, otherOpen.Get(nil))
+		}
+
+		// T10: unrelated ConsumeOutsideClick=true overlay open (no self overlay) + non-idempotent collapse -> dismisses unrelated and returns false.
+		if hc.win.performSemanticAction("exp-trig", "collapse", "") || !slices.Equal(events, []string{"dismiss-other"}) {
+			t.Fatalf("T10: non-idempotent collapse under unrelated consuming overlay failed: events=%v", events)
+		}
+		hc.Settle()
+	})
+
+	t.Run("T13_to_T15_modal_priority_nested_ownership_and_dismiss_close", func(t *testing.T) {
+		t.Parallel()
+		modalAnchorRef := NewRef()
+		subClicked := 0
+		nonModalDismissed := false
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			Root: Column(
+				WithSemantics(NewSemantics().Role(RoleButton).Expanded(true).OnExpand(func(*Cx, bool) {}).Build(),
+					Div().ID("main-exp").Style(NewStyle().Width(60).Height(24).Build()),
+				),
+				// Non-modal dismissible overlay that must NOT be touched when modal blocks main-exp.
+				Overlay(OverlaySpec{
+					Position:              &Point{X: 10, Y: 100},
+					DismissOnOutsideClick: true,
+					OnDismiss:             func(*Cx) { nonModalDismissed = true },
+					Content:               func(*Cx) Element { return Div().ID("non-modal") },
+				}),
+				// Active overlay promoted to modal via white-box state for M1.3b-2c gate verification.
+				Overlay(OverlaySpec{
+					Position: &Point{X: 120, Y: 40},
+					Content: func(*Cx) Element {
+						return Div().ID("modal-body").Ref(modalAnchorRef).Style(NewStyle().Width(100).Height(60).Build())
+					},
+				}),
+				// Non-modal child overlay anchored inside the modal overlay (owned by modal via walkOverlayAncestors).
+				Overlay(OverlaySpec{
+					AnchorRef: modalAnchorRef,
+					Content: func(*Cx) Element {
+						return WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) { subClicked++ }).Build(),
+							Div().ID("modal-sub-btn").Style(NewStyle().Width(60).Height(24).Build()),
+						)
+					},
+				}),
+			),
+		})
+		defer hc.Close()
+
+		// Inject active modal flag on the middle overlay host (index 1 in tree.overlays).
+		tree := hc.win.pipeline.tree
+		modalOv := tree.arena.resolve(tree.overlays[1])
+		modalOv.overlayCold().spec.modal = true
+
+		// T13: modal barrier has strict priority over idempotency, returning false with zero side effects on non-modal overlay.
+		if hc.win.performSemanticAction("main-exp", "expand", "") {
+			t.Fatal("T13: modal overlay must block even idempotent expand on main tree")
+		}
+		if nonModalDismissed {
+			t.Fatal("T13: modal barrier must be zero-side-effect and never dismiss non-modal overlays")
+		}
+
+		// T14: non-modal child overlay owned by modal overlay is NOT falsely blocked by its modal ancestor.
+		if !hc.win.performSemanticAction("modal-sub-btn", "activate", "") || subClicked != 1 {
+			t.Fatalf("T14: child overlay inside modal was falsely blocked: subClicked=%d", subClicked)
+		}
+		// nonModalDismissed was dismissed as an unrelated outside-dismiss overlay when modal-sub-btn ran.
+		if !nonModalDismissed {
+			t.Fatal("T14: unrelated outside-dismiss overlay should be dismissed when modal child runs")
+		}
+
+		// T15: OnDismiss closing the window revokes dispatch cleanly and returns false.
+		modalOv.overlayCold().spec.modal = false
+		var hcClose *headlessCore
+		btnRan := false
+		hcClose = newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  300,
+			Height: 200,
+			Root: Column(
+				WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) { btnRan = true }).Build(),
+					Div().ID("target-after-close"),
+				),
+				Overlay(OverlaySpec{
+					Position:              &Point{X: 100, Y: 10},
+					DismissOnOutsideClick: true,
+					OnDismiss:             func(*Cx) { hcClose.Close() },
+					Content:               func(*Cx) Element { return Div().ID("closing-ov") },
+				}),
+			),
+		})
+		defer hcClose.Close()
+		if hcClose.win.performSemanticAction("target-after-close", "activate", "") || btnRan {
+			t.Fatalf("T15: OnDismiss closing window must revoke dispatch and return false: btnRan=%v", btnRan)
 		}
 	})
 }

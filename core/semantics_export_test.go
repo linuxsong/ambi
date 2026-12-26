@@ -952,3 +952,252 @@ func TestPrivacyRedactedThreeTracksErrorBoundaryAndEnsureAX(t *testing.T) {
 		t.Fatal("backfilled AX cache did not share unchanged sibling *platform.AXNode on next frame")
 	}
 }
+
+func TestSemanticsR1RegressionsAndBranchCoverage(t *testing.T) {
+	t.Parallel()
+
+	t.Run("P1_1_anonymous_live_container_is_label_boundary", func(t *testing.T) {
+		t.Parallel()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                300,
+			Height:               200,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: WithSemantics(NewSemantics().Role(RoleButton).Build(),
+				Div().ID("outer-btn").Children(
+					Text("ClickMe"),
+					WithSemantics(NewSemantics().Live(LivePolite).Build(),
+						Div(Text("LiveStatus")),
+					),
+				),
+			),
+		})
+		defer hc.Close()
+
+		btn, ok := hc.win.pipeline.tree.sem.tree.Find("outer-btn")
+		if !ok {
+			t.Fatal("missing outer-btn")
+		}
+		if btn.Label() != "ClickMe" {
+			t.Fatalf("P1-1: button absorbed anonymous live container text: label=%q, want ClickMe", btn.Label())
+		}
+		foundLive, foundLiveText := false, false
+		for d := range btn.Descendants() {
+			if d.Live() == LivePolite && d.Role() == RoleGroup {
+				foundLive = true
+				for ch := range d.Children() {
+					if ch.Role() == RoleText && ch.Label() == "LiveStatus" {
+						foundLiveText = true
+					}
+				}
+			}
+		}
+		if !foundLive || !foundLiveText {
+			t.Fatalf("P1-1: anonymous live region lost its text (foundLive=%v foundLiveText=%v): %s", foundLive, foundLiveText, btn.String())
+		}
+	})
+
+	t.Run("P1_2_zero_value_significant_semantics_toggle_oracle", func(t *testing.T) {
+		t.Parallel()
+		mode := NewState(0) // 0: Hidden(false) [spliced], 1: Hidden(false)+ReadOnly(false) [exported], 2: Description("") [exported]
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                300,
+			Height:               200,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				var sem Semantics
+				switch mode.Get(cx) {
+				case 0:
+					sem = NewSemantics().Hidden(false).Build()
+				case 1:
+					sem = NewSemantics().Hidden(false).ReadOnly(false).Build()
+				default:
+					sem = NewSemantics().Description("").Build()
+				}
+				return Column(
+					WithSemantics(sem, Div(Text("Leaf"))),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		// Mode 0: Hidden(false) has no significant semantics -> Div is spliced, Text("Leaf") is direct child of RoleWindow.
+		if hc.win.pipeline.tree.sem.tree.Root().Child(0).Role() != RoleText {
+			t.Fatalf("mode 0 expected spliced RoleText, got %q", hc.win.pipeline.tree.sem.tree.Root().Child(0).Role())
+		}
+		// Mode 0 -> 1: Hidden(false) -> Hidden(false).ReadOnly(false) must mark dirtySemantics & export RoleGroup.
+		mode.Set(1)
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P1-2 mode 0->1 VerifyIncremental: %v", err)
+		}
+		if hc.win.pipeline.tree.sem.tree.Root().Child(0).Role() != RoleGroup {
+			t.Fatalf("mode 1 expected exported RoleGroup, got %q", hc.win.pipeline.tree.sem.tree.Root().Child(0).Role())
+		}
+		// Mode 1 -> 0: back to spliced.
+		mode.Set(0)
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P1-2 mode 1->0 VerifyIncremental: %v", err)
+		}
+		if hc.win.pipeline.tree.sem.tree.Root().Child(0).Role() != RoleText {
+			t.Fatalf("mode 0 restored expected RoleText, got %q", hc.win.pipeline.tree.sem.tree.Root().Child(0).Role())
+		}
+		// Mode 0 -> 2: Hidden(false) -> Description("") exports RoleGroup.
+		mode.Set(2)
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P1-2 mode 0->2 VerifyIncremental: %v", err)
+		}
+		if hc.win.pipeline.tree.sem.tree.Root().Child(0).Role() != RoleGroup {
+			t.Fatalf("mode 2 expected exported RoleGroup, got %q", hc.win.pipeline.tree.sem.tree.Root().Child(0).Role())
+		}
+	})
+
+	t.Run("P1_3_overlay_transparent_host_bounds_dirty_semantics", func(t *testing.T) {
+		t.Parallel()
+		posX := NewState(float32(20))
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                400,
+			Height:               300,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				x := posX.Get(cx)
+				return Column(
+					Overlay(OverlaySpec{
+						Position: &Point{X: x, Y: 30},
+						Content: func(*Cx) Element {
+							return WithID("ov-dlg-host", WithSemantics(
+								NewSemantics().Role(RoleDialog).Label("MovedDialog").ExcludeDescendants(true).Build(),
+								Func(func(*Cx) Element {
+									return Div().Style(NewStyle().Width(90).Height(40).Build())
+								}),
+							))
+						},
+					}),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		dlg1, ok := hc.win.pipeline.tree.sem.tree.Find("ov-dlg-host")
+		if !ok || dlg1.Bounds().X != 20 {
+			t.Fatalf("initial ov-dlg-host bounds = (%v, %+v), want X=20", ok, dlg1.Bounds())
+		}
+		posX.Set(150)
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P1-3 VerifyIncremental after overlay host move: %v", err)
+		}
+		dlg2, _ := hc.win.pipeline.tree.sem.tree.Find("ov-dlg-host")
+		if dlg2.Bounds().X != 150 {
+			t.Fatalf("P1-3 updated ov-dlg-host bounds.X = %v, want 150", dlg2.Bounds().X)
+		}
+	})
+
+	t.Run("P1_4_passthrough_flip_empty_root_skipPaint_and_empty_resize", func(t *testing.T) {
+		t.Parallel()
+		// 1. Dynamic PassThrough flip hits overlay.go:539-541 t.sem.dirty = true.
+		pt := NewState(true)
+		hcPT := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                300,
+			Height:               200,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				return Column(
+					Overlay(OverlaySpec{
+						Position:    &Point{X: 10, Y: 10},
+						PassThrough: pt.Get(cx),
+						Content: func(*Cx) Element {
+							return Div().ID("pt-focus").Focusable(true).Style(NewStyle().Width(50).Height(20).Build())
+						},
+					}),
+				)
+			}),
+		})
+		defer hcPT.Close()
+
+		if n, _ := hcPT.win.pipeline.tree.sem.tree.Find("pt-focus"); n.HasAction("focus") {
+			t.Fatal("PassThrough=true must suppress focus action")
+		}
+		pt.Set(false)
+		hcPT.Settle()
+		if err := hcPT.VerifyIncremental(); err != nil {
+			t.Fatalf("PassThrough true->false VerifyIncremental: %v", err)
+		}
+		if n, _ := hcPT.win.pipeline.tree.sem.tree.Find("pt-focus"); !n.HasAction("focus") {
+			t.Fatal("PassThrough=false must restore focus action")
+		}
+		pt.Set(true)
+		hcPT.Settle()
+		if err := hcPT.VerifyIncremental(); err != nil {
+			t.Fatalf("PassThrough false->true VerifyIncremental: %v", err)
+		}
+		if n, _ := hcPT.win.pipeline.tree.sem.tree.Find("pt-focus"); n.HasAction("focus") {
+			t.Fatal("PassThrough=true again must suppress focus action")
+		}
+
+		// 2. Non-empty root -> true nil root during skipPaint (PointerDown) + empty root Resize.
+		//    Replacing pipeline.rootEl with nil and dirtying rootSub drives tree.root == 0 (overlay_phase.go:302).
+		hcEmpty := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                300,
+			Height:               200,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 Div().ID("non-empty").Style(NewStyle().Width(100).Height(40).Build()),
+		})
+		defer hcEmpty.Close()
+
+		if _, ok := hcEmpty.win.pipeline.tree.sem.tree.Find("non-empty"); !ok {
+			t.Fatal("expected initial non-empty node")
+		}
+		hcEmpty.win.pipeline.rootEl = nil
+		hcEmpty.win.pipeline.tree.rootSub.state = computedDirty
+		// Discrete PointerDown flushes logical tree with skipPaint=true (hits overlay_phase.go root==nil + skipPaint).
+		hcEmpty.win.sendPointer(PointerEvent{
+			Phase:     PointerDown,
+			Type:      PointerMouse,
+			PointerID: MousePointerID,
+			Button:    PointerButtonPrimary,
+			Buttons:   PointerButtonsPrimary,
+			Position:  Point{X: 10, Y: 10},
+		})
+		if hcEmpty.win.pipeline.tree.rootNode() != nil {
+			t.Fatal("expected true nil root after skipPaint transition")
+		}
+		if !hcEmpty.win.pipeline.tree.sem.dirty {
+			t.Fatal("skipPaint transition to nil root must leave sem.dirty == true")
+		}
+		// Committed SemanticTree still reflects pre-skipPaint snapshot until full frame runs.
+		if _, ok := hcEmpty.win.pipeline.tree.sem.tree.Find("non-empty"); !ok {
+			t.Fatal("skipPaint must not overwrite committed SemanticTree before Phase 4b")
+		}
+		hcEmpty.win.sendPointer(PointerEvent{
+			Phase:     PointerUp,
+			Type:      PointerMouse,
+			PointerID: MousePointerID,
+			Button:    PointerButtonPrimary,
+			Position:  Point{X: 10, Y: 10},
+		})
+		hcEmpty.Settle()
+		if err := hcEmpty.VerifyIncremental(); err != nil {
+			t.Fatalf("empty root after skipPaint VerifyIncremental: %v", err)
+		}
+		if hcEmpty.win.pipeline.tree.sem.tree.Root().ChildCount() != 0 {
+			t.Fatalf("empty root childCount = %d, want 0", hcEmpty.win.pipeline.tree.sem.tree.Root().ChildCount())
+		}
+
+		// 3. Resize on empty root updates RoleWindow bounds via sem.dirty = true (headless.go:698-702).
+		hcEmpty.Resize(800, 600, 1)
+		if err := hcEmpty.VerifyIncremental(); err != nil {
+			t.Fatalf("empty root Resize VerifyIncremental: %v", err)
+		}
+		gotB := hcEmpty.win.pipeline.tree.sem.tree.Root().Bounds()
+		if gotB != (Rect{Width: 800, Height: 600}) {
+			t.Fatalf("empty root Resize bounds = %+v, want 800x600", gotB)
+		}
+	})
+}

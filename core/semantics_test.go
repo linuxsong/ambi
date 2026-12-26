@@ -211,13 +211,19 @@ func TestWithSemanticsMergeInvalidMaskAndSingleSlot(t *testing.T) {
 				invalidCount++
 			}
 		}
-		if invalidCount < 10 {
-			t.Fatalf("expected >= 10 ErrInvalidInput diagnostics, got %d: %v", invalidCount, errs)
+		if invalidCount != 11 {
+			t.Fatalf("expected exactly 11 ErrInvalidInput diagnostics, got %d: %v", invalidCount, errs)
 		}
 
 		badNode, ok := hc.win.pipeline.tree.sem.tree.Find("bad")
 		if !ok {
 			t.Fatal("missing bad node")
+		}
+		if badNode.Checked() != TriStateUnset || badNode.HasPopup() != PopupNone ||
+			badNode.Orientation() != OrientationUnset || badNode.SortDirection() != SortNone ||
+			badNode.Live() != LiveUnset {
+			t.Fatalf("out-of-range enums must clear to zero: checked=%v popup=%v orient=%v sort=%v live=%v",
+				badNode.Checked(), badNode.HasPopup(), badNode.Orientation(), badNode.SortDirection(), badNode.Live())
 		}
 		if _, _, okR := badNode.Range(); okR {
 			t.Fatal("Range(10, 5) must be cleared")
@@ -292,6 +298,29 @@ func TestWithSemanticsMergeInvalidMaskAndSingleSlot(t *testing.T) {
 		of, _ := hcClean.win.pipeline.tree.sem.tree.Find("outer-fixed")
 		if minV, maxV, okR := of.Range(); !okR || minV != 0 || maxV != 10 {
 			t.Fatalf("outer-fixed Range = (%v,%v,%v), want (0,10,true)", minV, maxV, okR)
+		}
+
+		// 4. Incremental diagnostic delta reporting (P2-2): adding a new invalid bit only emits the new bit.
+		addLevelErr := NewState(false)
+		hcDiag := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 100,
+			Root: Func(func(cx *Cx) Element {
+				sb := NewSemantics().Range(10, 5)
+				if addLevelErr.Get(cx) {
+					sb.Level(-1)
+				}
+				return WithSemantics(sb.Build(), Div().ID("diag-delta"))
+			}),
+		})
+		defer hcDiag.Close()
+		if len(hcDiag.Errors()) != 1 {
+			t.Fatalf("initial diagnostic count = %d, want 1 (%v)", len(hcDiag.Errors()), hcDiag.Errors())
+		}
+		addLevelErr.Set(true)
+		hcDiag.Settle()
+		if len(hcDiag.Errors()) != 2 {
+			t.Fatalf("incremental newBit diagnostic count = %d, want 2 (no duplicate Range error): %v", len(hcDiag.Errors()), hcDiag.Errors())
 		}
 	})
 
@@ -423,11 +452,15 @@ func TestAnnouncementsGuardsAndBoundedCap(t *testing.T) {
 		t.Fatalf("VerifyReadOnly mutated announcements: %+v", got)
 	}
 
-	// Protected phase (phaseBuild) panics with lifecyclePhaseError even on a hidden window.
+	// Protected phase (phaseBuild) panics with lifecyclePhaseError even on a hidden window
+	// and when Cx.app is nil (falls back to cx.win.app per P2-3).
 	hc.win.hide()
 	hc.app.withPhase(phaseBuild, func() {
 		assertLifecyclePhasePanic(t, func() {
 			(&Cx{app: hc.app, win: hc.win}).Announce("bad", LivePolite)
+		})
+		assertLifecyclePhasePanic(t, func() {
+			(&Cx{win: hc.win}).Announce("bad-nil-app", LivePolite)
 		})
 		assertLifecyclePhasePanic(t, func() {
 			hc.win.Announce("bad", LivePolite)

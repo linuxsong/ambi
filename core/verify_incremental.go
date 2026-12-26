@@ -1,7 +1,9 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
+	"image"
 	"maps"
 	"reflect"
 	"slices"
@@ -1810,30 +1812,273 @@ func scenesEqual(a, b *scene.Scene) error {
 	if a.ClipDepth() != 0 || a.LayerDepth() != 0 || b.ClipDepth() != 0 || b.LayerDepth() != 0 {
 		return mismatchf("scene stack depth non-zero: main=(%d,%d) ref=(%d,%d)", a.ClipDepth(), a.LayerDepth(), b.ClipDepth(), b.LayerDepth())
 	}
-	if a.Width != b.Width || a.Height != b.Height || a.Clear != b.Clear || a.Transform() != b.Transform() {
-		return mismatchf("scene header mismatch: main=(%dx%d %+v %+v) ref=(%dx%d %+v %+v)",
-			a.Width, a.Height, a.Clear, a.Transform(), b.Width, b.Height, b.Clear, b.Transform())
+	if a.Width != b.Width || a.Height != b.Height ||
+		!sceneColorEqual(a.Clear, b.Clear) ||
+		!sceneTransformEqual(a.Transform(), b.Transform()) ||
+		a.HasRedaction() != b.HasRedaction() {
+		return mismatchf("scene header mismatch: main=(%dx%d %+v %+v redact=%v) ref=(%dx%d %+v %+v redact=%v)",
+			a.Width, a.Height, a.Clear, a.Transform(), a.HasRedaction(),
+			b.Width, b.Height, b.Clear, b.Transform(), b.HasRedaction())
 	}
-	if !slices.Equal(a.Cmds, b.Cmds) || !slices.Equal(a.Quads, b.Quads) {
-		return mismatchf("scene Cmds/Quads mismatch")
+	if !slices.Equal(a.Cmds, b.Cmds) {
+		return mismatchf("scene Cmds mismatch: main=%d ref=%d", len(a.Cmds), len(b.Cmds))
+	}
+	if err := compareSceneQuads(a, b); err != nil {
+		return err
+	}
+	if err := compareSceneGlyphsAndShadows(a, b); err != nil {
+		return err
+	}
+	if err := compareSceneImagesAndMasks(a, b); err != nil {
+		return err
+	}
+	return compareSceneClipsAndLayers(a, b)
+}
+
+func sceneColorEqual(a, b scene.Color) bool {
+	return float32Equal(a.R, b.R) && float32Equal(a.G, b.G) && float32Equal(a.B, b.B) && float32Equal(a.A, b.A)
+}
+
+func sceneRectEqual(a, b scene.Rect) bool {
+	return float32Equal(a.X, b.X) && float32Equal(a.Y, b.Y) && float32Equal(a.W, b.W) && float32Equal(a.H, b.H)
+}
+
+func scenePointEqual(a, b scene.Point) bool {
+	return float32Equal(a.X, b.X) && float32Equal(a.Y, b.Y)
+}
+
+func sceneTransformEqual(a, b scene.Transform) bool {
+	return float32Equal(a.Scale, b.Scale) && float32Equal(a.X, b.X) && float32Equal(a.Y, b.Y)
+}
+
+func float32Array4Equal(a, b [4]float32) bool {
+	return float32Equal(a[0], b[0]) && float32Equal(a[1], b[1]) && float32Equal(a[2], b[2]) && float32Equal(a[3], b[3])
+}
+
+func float32Array9Equal(a, b [9]float32) bool {
+	for i := range a {
+		if !float32Equal(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func compareSceneQuads(a, b *scene.Scene) error {
+	if len(a.Quads) != len(b.Quads) {
+		return mismatchf("scene Quads len mismatch: main=%d ref=%d", len(a.Quads), len(b.Quads))
 	}
 	for i := range a.Quads {
+		aq, bq := a.Quads[i], b.Quads[i]
+		if !sceneRectEqual(aq.Bounds, bq.Bounds) ||
+			!sceneColorEqual(aq.Fill, bq.Fill) ||
+			!sceneColorEqual(aq.BorderColor, bq.BorderColor) ||
+			!float32Equal(aq.BorderWidth, bq.BorderWidth) ||
+			!float32Array4Equal(aq.Radii, bq.Radii) ||
+			aq.Redact != bq.Redact {
+			return mismatchf("scene Quad[%d] mismatch", i)
+		}
 		ab, aok := a.BorderWidths(i)
 		bb, bok := b.BorderWidths(i)
-		if aok != bok || ab != bb {
+		if aok != bok || (aok && !float32Array4Equal(ab, bb)) {
 			return mismatchf("scene BorderWidths[%d] mismatch", i)
 		}
 	}
-	if !slices.Equal(a.Glyphs, b.Glyphs) ||
-		!slices.Equal(a.Shadows, b.Shadows) ||
-		!slices.Equal(a.Images, b.Images) ||
-		!slices.Equal(a.Masks, b.Masks) ||
-		!slices.Equal(a.GradMasks, b.GradMasks) ||
-		!slices.Equal(a.Clips, b.Clips) ||
-		!slices.Equal(a.ClipMasks, b.ClipMasks) ||
-		!slices.Equal(a.Layers, b.Layers) ||
-		!slices.Equal(a.LayerTransforms, b.LayerTransforms) {
-		return mismatchf("scene payload slice mismatch")
+	return nil
+}
+
+func compareSceneGlyphsAndShadows(a, b *scene.Scene) error {
+	if len(a.Glyphs) != len(b.Glyphs) {
+		return mismatchf("scene Glyphs len mismatch: main=%d ref=%d", len(a.Glyphs), len(b.Glyphs))
+	}
+	for i := range a.Glyphs {
+		ag, bg := a.Glyphs[i], b.Glyphs[i]
+		if ag.Key.Face != bg.Key.Face || ag.Key.Glyph != bg.Key.Glyph ||
+			!float32Equal(ag.Key.Size, bg.Key.Size) ||
+			ag.Key.SubX != bg.Key.SubX || ag.Key.Tone != bg.Key.Tone ||
+			!float32Equal(ag.X, bg.X) || !float32Equal(ag.Y, bg.Y) ||
+			!sceneColorEqual(ag.Color, bg.Color) {
+			return mismatchf("scene Glyph[%d] mismatch", i)
+		}
+	}
+	if len(a.Shadows) != len(b.Shadows) {
+		return mismatchf("scene Shadows len mismatch: main=%d ref=%d", len(a.Shadows), len(b.Shadows))
+	}
+	for i := range a.Shadows {
+		as, bs := a.Shadows[i], b.Shadows[i]
+		if !sceneRectEqual(as.Bounds, bs.Bounds) ||
+			!float32Array4Equal(as.Radii, bs.Radii) ||
+			!float32Equal(as.Blur, bs.Blur) ||
+			!float32Equal(as.Spread, bs.Spread) ||
+			!sceneColorEqual(as.Color, bs.Color) {
+			return mismatchf("scene Shadow[%d] mismatch", i)
+		}
 	}
 	return nil
+}
+
+func compareSceneImagesAndMasks(a, b *scene.Scene) error {
+	if len(a.Images) != len(b.Images) {
+		return mismatchf("scene Images len mismatch: main=%d ref=%d", len(a.Images), len(b.Images))
+	}
+	for i := range a.Images {
+		ai, bi := a.Images[i], b.Images[i]
+		if !sceneRectEqual(ai.Bounds, bi.Bounds) ||
+			!sceneRectEqual(ai.SrcRect, bi.SrcRect) ||
+			ai.Key != bi.Key || ai.Version != bi.Version ||
+			!float32Array4Equal(ai.Radii, bi.Radii) ||
+			!float32Array4Equal(ai.Affine, bi.Affine) ||
+			!float32Equal(ai.Opacity, bi.Opacity) ||
+			ai.Filter != bi.Filter ||
+			ai.HasAffine != bi.HasAffine ||
+			ai.Host != bi.Host || ai.HostPrivate != bi.HostPrivate ||
+			!imagePixelsEqual(ai, bi) {
+			return mismatchf("scene Image[%d] mismatch", i)
+		}
+	}
+	if len(a.Masks) != len(b.Masks) {
+		return mismatchf("scene Masks len mismatch: main=%d ref=%d", len(a.Masks), len(b.Masks))
+	}
+	for i := range a.Masks {
+		am, bm := a.Masks[i], b.Masks[i]
+		if !float32Equal(am.X, bm.X) || !float32Equal(am.Y, bm.Y) ||
+			am.Key != bm.Key ||
+			!sceneColorEqual(am.Color, bm.Color) ||
+			!alphaPixelsEqual(am.Src, bm.Src) {
+			return mismatchf("scene Mask[%d] mismatch", i)
+		}
+	}
+	if len(a.GradMasks) != len(b.GradMasks) {
+		return mismatchf("scene GradMasks len mismatch: main=%d ref=%d", len(a.GradMasks), len(b.GradMasks))
+	}
+	for i := range a.GradMasks {
+		am, bm := a.GradMasks[i], b.GradMasks[i]
+		if !float32Equal(am.X, bm.X) || !float32Equal(am.Y, bm.Y) ||
+			am.Key != bm.Key ||
+			!float32Equal(am.T0, bm.T0) || !float32Equal(am.GX, bm.GX) || !float32Equal(am.GY, bm.GY) ||
+			!float32Equal(am.Opacity, bm.Opacity) ||
+			!sceneColorEqual(am.C0, bm.C0) || !sceneColorEqual(am.C1, bm.C1) ||
+			!alphaPixelsEqual(am.Src, bm.Src) {
+			return mismatchf("scene GradMask[%d] mismatch", i)
+		}
+	}
+	return nil
+}
+
+func compareSceneClipsAndLayers(a, b *scene.Scene) error {
+	if len(a.Clips) != len(b.Clips) {
+		return mismatchf("scene Clips len mismatch: main=%d ref=%d", len(a.Clips), len(b.Clips))
+	}
+	for i := range a.Clips {
+		if !sceneRectEqual(a.Clips[i].Rect, b.Clips[i].Rect) || a.Clips[i].MaskIndex != b.Clips[i].MaskIndex {
+			return mismatchf("scene Clip[%d] mismatch", i)
+		}
+	}
+	if len(a.ClipMasks) != len(b.ClipMasks) {
+		return mismatchf("scene ClipMasks len mismatch: main=%d ref=%d", len(a.ClipMasks), len(b.ClipMasks))
+	}
+	for i := range a.ClipMasks {
+		ac, bc := a.ClipMasks[i], b.ClipMasks[i]
+		if !sceneRectEqual(ac.Rect, bc.Rect) ||
+			!float32Array4Equal(ac.Radii, bc.Radii) ||
+			!float32Array4Equal(ac.Insets, bc.Insets) ||
+			ac.Parent != bc.Parent {
+			return mismatchf("scene ClipMask[%d] mismatch", i)
+		}
+	}
+	if len(a.Layers) != len(b.Layers) {
+		return mismatchf("scene Layers len mismatch: main=%d ref=%d", len(a.Layers), len(b.Layers))
+	}
+	for i := range a.Layers {
+		al, bl := a.Layers[i], b.Layers[i]
+		if !sceneRectEqual(al.Bounds, bl.Bounds) ||
+			!float32Equal(al.Opacity, bl.Opacity) ||
+			!float32Equal(al.Scale, bl.Scale) ||
+			!float32Equal(al.Rotation, bl.Rotation) ||
+			!scenePointEqual(al.Origin, bl.Origin) ||
+			al.TransformPlusOne != bl.TransformPlusOne ||
+			al.IsClipSegment() != bl.IsClipSegment() {
+			return mismatchf("scene Layer[%d] mismatch", i)
+		}
+	}
+	if len(a.LayerTransforms) != len(b.LayerTransforms) {
+		return mismatchf("scene LayerTransforms len mismatch: main=%d ref=%d", len(a.LayerTransforms), len(b.LayerTransforms))
+	}
+	for i := range a.LayerTransforms {
+		at, bt := a.LayerTransforms[i], b.LayerTransforms[i]
+		if !float32Array9Equal(at.H, bt.H) ||
+			at.Perspective != bt.Perspective ||
+			at.BackfaceHidden != bt.BackfaceHidden ||
+			at.FrontFacing != bt.FrontFacing ||
+			at.Degenerate != bt.Degenerate {
+			return mismatchf("scene LayerTransform[%d] mismatch", i)
+		}
+	}
+	return nil
+}
+
+func pixelBackingValid(pixLen, stride, firstOff, h, rowBytes int) bool {
+	if stride <= 0 || stride < rowBytes || firstOff < 0 || rowBytes <= 0 || h <= 0 {
+		return false
+	}
+	end := int64(firstOff) + int64(h-1)*int64(stride) + int64(rowBytes)
+	return end >= 0 && end <= int64(pixLen)
+}
+
+func imagePixelsEqual(a, b scene.Image) bool {
+	if (a.Src == nil) != (b.Src == nil) {
+		return false
+	}
+	if a.Src == nil {
+		return a.Key != 0 && a.Key == b.Key && a.Version == b.Version
+	}
+	if a.Src.Rect != b.Src.Rect {
+		return false
+	}
+	w, h := a.Src.Rect.Dx(), a.Src.Rect.Dy()
+	if w <= 0 || h <= 0 {
+		return true
+	}
+	rowBytes := w * 4
+	aOff := a.Src.PixOffset(a.Src.Rect.Min.X, a.Src.Rect.Min.Y)
+	bOff := b.Src.PixOffset(b.Src.Rect.Min.X, b.Src.Rect.Min.Y)
+	if !pixelBackingValid(len(a.Src.Pix), a.Src.Stride, aOff, h, rowBytes) ||
+		!pixelBackingValid(len(b.Src.Pix), b.Src.Stride, bOff, h, rowBytes) {
+		return false
+	}
+	for range h {
+		if !bytes.Equal(a.Src.Pix[aOff:aOff+rowBytes], b.Src.Pix[bOff:bOff+rowBytes]) {
+			return false
+		}
+		aOff += a.Src.Stride
+		bOff += b.Src.Stride
+	}
+	return true
+}
+
+func alphaPixelsEqual(a, b *image.Alpha) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.Rect != b.Rect {
+		return false
+	}
+	w, h := a.Rect.Dx(), a.Rect.Dy()
+	if w <= 0 || h <= 0 {
+		return true
+	}
+	aOff := a.PixOffset(a.Rect.Min.X, a.Rect.Min.Y)
+	bOff := b.PixOffset(b.Rect.Min.X, b.Rect.Min.Y)
+	if !pixelBackingValid(len(a.Pix), a.Stride, aOff, h, w) ||
+		!pixelBackingValid(len(b.Pix), b.Stride, bOff, h, w) {
+		return false
+	}
+	for range h {
+		if !bytes.Equal(a.Pix[aOff:aOff+w], b.Pix[bOff:bOff+w]) {
+			return false
+		}
+		aOff += a.Stride
+		bOff += b.Stride
+	}
+	return true
 }

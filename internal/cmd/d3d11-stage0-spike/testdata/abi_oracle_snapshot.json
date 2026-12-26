@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "oracle_status": "pending_msvc_ci",
+  "oracle_status": "msvc_verified",
   "pointer_size": 8,
   "slots": {
     "ID3D10Blob.GetBufferPointer": 3,
@@ -102,15 +102,6 @@
         "Usage": 4
       }
     },
-    "D3D11_DEPTH_STENCILOP_DESC": {
-      "size": 16,
-      "offsets": {
-        "StencilDepthFailOp": 4,
-        "StencilFailOp": 0,
-        "StencilFunc": 12,
-        "StencilPassOp": 8
-      }
-    },
     "D3D11_DEPTH_STENCIL_DESC": {
       "size": 52,
       "offsets": {
@@ -118,6 +109,15 @@
         "DepthEnable": 0,
         "DepthFunc": 8,
         "FrontFace": 20
+      }
+    },
+    "D3D11_DEPTH_STENCILOP_DESC": {
+      "size": 16,
+      "offsets": {
+        "StencilDepthFailOp": 4,
+        "StencilFailOp": 0,
+        "StencilFunc": 12,
+        "StencilPassOp": 8
       }
     },
     "D3D11_FEATURE_DATA_D3D11_OPTIONS": {
@@ -143,8 +143,8 @@
       "size": 16,
       "offsets": {
         "DepthPitch": 12,
-        "RowPitch": 8,
-        "pData": 0
+        "pData": 0,
+        "RowPitch": 8
       }
     },
     "D3D11_RASTERIZER_DESC": {
@@ -207,9 +207,9 @@
     "D3D11_SUBRESOURCE_DATA": {
       "size": 16,
       "offsets": {
+        "pSysMem": 0,
         "SysMemPitch": 8,
-        "SysMemSlicePitch": 12,
-        "pSysMem": 0
+        "SysMemSlicePitch": 12
       }
     },
     "D3D11_TEXTURE2D_DESC": {
@@ -284,7 +284,7 @@
     "D3D11_CREATE_DEVICE_BGRA_SUPPORT": 32,
     "D3D11_FEATURE_D3D11_OPTIONS": 5,
     "D3D11_SDK_VERSION": 7,
-    "D3DCOMPILER_STRIP_FLAGS_MASK": 11,
-    "D3DCOMPILE_OPTIMIZATION_LEVEL3": 32768
+    "D3DCOMPILE_OPTIMIZATION_LEVEL3": 32768,
+    "D3DCOMPILER_STRIP_FLAGS_MASK": 11
   }
 }

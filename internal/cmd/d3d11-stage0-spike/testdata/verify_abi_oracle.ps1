@@ -95,12 +95,12 @@ try {
     $arm64Cmd = "`"$vcVars`" amd64_arm64 >nul && cl.exe /nologo /W4 /std:c11 /c `"$cSrc`" /Fo:`"$d3dArmObj`" && cl.exe /nologo /W4 /std:c++17 /EHsc /c `"$cppSrc`" /Fo:`"$dcompArmObj`""
     Invoke-CmdChecked $arm64Cmd | Write-Host
 
-    $envInfoRaw = Invoke-CmdChecked "`"$vcVars`" x64 >nul && echo MSVC=%VCToolsVersion% && echo SDK=%WindowsSDKVersion%"
+    $envInfoRaw = Invoke-CmdChecked "`"$vcVars`" x64 >nul && set VCToolsVersion && set WindowsSDKVersion"
     $msvcVersion = ""
     $sdkVersion = ""
     foreach ($line in $envInfoRaw) {
-        if ($line -match '^MSVC=(.+)$') { $msvcVersion = $Matches[1].Trim() }
-        if ($line -match '^SDK=(.+)$') { $sdkVersion = $Matches[1].Trim().TrimEnd('\') }
+        if ($line -match '^VCToolsVersion=(.+)$') { $msvcVersion = $Matches[1].Trim() }
+        if ($line -match '^WindowsSDKVersion=(.+)$') { $sdkVersion = $Matches[1].Trim().TrimEnd('\') }
     }
 
     $d3dJson = (& $d3dExe | Out-String) | ConvertFrom-Json

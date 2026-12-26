@@ -1890,37 +1890,255 @@ func TestR1RealtimeSettleHitLimitPreservesFutureTimerAcrossSlowFrame(t *testing.
 }
 
 func TestR1MultiWindowDrainingTimersBlocksSiblingReentry(t *testing.T) {
-	app := NewApp()
-	var hc1, hc2 *headlessCore
-	checked := false
-	app.OnError(func(error) {
-		checked = true
-		if !app.hasAnyWindowDrainingTimers() {
-			t.Error("expected app.hasAnyWindowDrainingTimers() == true")
+	// 1. W1 drainDueTimers -> OnError window blocks W2 frame start, sync input (queues instead of flushing), and VerifyIncremental.
+	t.Run("onError_window_blocks_sibling_frame_input_and_verify", func(t *testing.T) {
+		app := NewApp()
+		s := NewState(0)
+		var hc1, hc2 *headlessCore
+		var ptrCount, keyCount int
+		checked := false
+		app.OnError(func(error) {
+			checked = true
+			if !app.hasAnyWindowDrainingTimers() {
+				t.Error("expected app.hasAnyWindowDrainingTimers() == true")
+			}
+			if hc2.win.input.isEngineIdleForInput() {
+				t.Error("W2 isEngineIdleForInput() must be false while W1.timers.draining is true")
+			}
+			if err := hc2.VerifyIncremental(); !errors.Is(err, errVerifyIncrementalPendingWork) {
+				t.Errorf("W2.VerifyIncremental() during W1 OnError = %v, want errVerifyIncrementalPendingWork", err)
+			}
+			rendersBefore := hc2.Counters().Renders
+			hc2.win.sendPointer(PointerEvent{
+				Phase:     PointerDown,
+				Type:      PointerMouse,
+				PointerID: MousePointerID,
+				Button:    PointerButtonPrimary,
+				Position:  Point{X: 10, Y: 10},
+			})
+			hc2.win.sendKey(KeyEvent{Key: "k"})
+			if !hc2.win.input.hasPendingInputs() {
+				t.Error("W2 PointerDown/KeyDown during W1 OnError must queue as pending inputs")
+			}
+			if hc2.Counters().Renders != rendersBefore {
+				t.Errorf("W2 synchronously ran executeFramePipeline during W1 OnError: renders %d -> %d", rendersBefore, hc2.Counters().Renders)
+			}
+			mustPanicLifecyclePhase(t, "W2/Frame", func() { hc2.Frame() })
+			mustPanicLifecyclePhase(t, "W2/Run", func() { hc2.Run(func(any) {}) })
+			mustPanicLifecyclePhase(t, "W2/Resize", func() { hc2.Resize(320, 240, 1) })
+			mustPanicLifecyclePhase(t, "W2/Settle", func() { hc2.Settle() })
+			mustPanicLifecyclePhase(t, "W2/Advance", func() { hc2.Advance(time.Millisecond) })
+		})
+		hc1 = newClockTestHeadless(t, corebridge.HeadlessConfig{
+			App:         app,
+			ManualClock: true,
+			Root:        Div().Style(NewStyle().Width(80).Height(40).Build()),
+		})
+		hc2 = newClockTestHeadless(t, corebridge.HeadlessConfig{
+			App:         app,
+			ManualClock: true,
+			Root: Func(func(cx *Cx) Element {
+				return Div(Text(strconv.Itoa(s.Get(cx)))).
+					Style(NewStyle().Width(80).Height(40).Build()).
+					Focusable(true).
+					OnPointer(func(_ *Cx, ev PointerEvent) bool {
+						if ev.Phase == PointerDown {
+							ptrCount++
+						}
+						return true
+					}).
+					OnKeyDown(func(_ *Cx, _ KeyEvent) bool {
+						keyCount++
+						return true
+					})
+			}),
+		})
+		hc1.win.pipeline.tree.baseCx().After(10*time.Millisecond, func(*Cx) {
+			s.Set(1)
+			hc1.win.reportWindowError(errors.New("w1-timer-diag"))
+		})
+		hc1.Advance(10 * time.Millisecond)
+		if !checked {
+			t.Fatal("OnError did not run for W1 timer diagnostic")
 		}
-		mustPanicLifecyclePhase(t, "W2/Frame", func() { hc2.Frame() })
-		mustPanicLifecyclePhase(t, "W2/Run", func() { hc2.Run(func(any) {}) })
-		mustPanicLifecyclePhase(t, "W2/Resize", func() { hc2.Resize(320, 240, 1) })
-		mustPanicLifecyclePhase(t, "W2/Settle", func() { hc2.Settle() })
-		mustPanicLifecyclePhase(t, "W2/Advance", func() { hc2.Advance(time.Millisecond) })
+		if ptrCount != 0 || keyCount != 0 {
+			t.Fatalf("W2 dispatched queued inputs prematurely: ptr=%d key=%d", ptrCount, keyCount)
+		}
+		hc2.Settle()
+		if ptrCount != 1 || keyCount != 1 {
+			t.Fatalf("W2 did not drain queued inputs after Settle: ptr=%d key=%d", ptrCount, keyCount)
+		}
+		assertClockOracleClean(t, hc1)
+		assertClockOracleClean(t, hc2)
 	})
-	hc1 = newClockTestHeadless(t, corebridge.HeadlessConfig{
-		App:         app,
-		ManualClock: true,
-		Root:        Div().Style(NewStyle().Width(80).Height(40).Build()),
+
+	// 2. W1 drainDueTimers -> postHook window (with app.phase == phaseIdle & W1.timers.draining == true) blocks W2.
+	t.Run("postHook_window_blocks_sibling_frame_input_and_verify", func(t *testing.T) {
+		app := NewApp()
+		s := NewState(0)
+		effSig := NewState(0)
+		var hc1, hc2 *headlessCore
+		var ptrCount, keyCount int
+		postHookChecked := false
+		app.OnError(func(error) {
+			// Mutate state watched by W1's Effect during withPhase-exit OnError dispatch
+			// (app.phase == phaseIdle, W1.timers.draining == true) so schedulePostIfReady invokes postHook.
+			s.Set(1)
+			effSig.Set(1)
+		})
+		app.postHook = func() {
+			if !hc1.win.timers.draining {
+				return
+			}
+			postHookChecked = true
+			if app.effectivePhase() != phaseIdle {
+				t.Errorf("expected phaseIdle during postHook from drainDueTimers exit, got %v", app.effectivePhase())
+			}
+			if hc2.win.input.isEngineIdleForInput() {
+				t.Error("W2 isEngineIdleForInput() must be false during W1 postHook while W1.timers.draining is true")
+			}
+			if err := hc2.VerifyIncremental(); !errors.Is(err, errVerifyIncrementalPendingWork) {
+				t.Errorf("W2.VerifyIncremental() during W1 postHook = %v, want errVerifyIncrementalPendingWork", err)
+			}
+			rendersBefore := hc2.Counters().Renders
+			hc2.win.sendPointer(PointerEvent{
+				Phase:     PointerDown,
+				Type:      PointerMouse,
+				PointerID: MousePointerID,
+				Button:    PointerButtonPrimary,
+				Position:  Point{X: 10, Y: 10},
+			})
+			hc2.win.sendKey(KeyEvent{Key: "p"})
+			if !hc2.win.input.hasPendingInputs() {
+				t.Error("W2 inputs during W1 postHook must queue")
+			}
+			if hc2.Counters().Renders != rendersBefore {
+				t.Errorf("W2 synchronously ran executeFramePipeline during W1 postHook: renders %d -> %d", rendersBefore, hc2.Counters().Renders)
+			}
+			mustPanicLifecyclePhase(t, "postHook/W2/Frame", func() { hc2.Frame() })
+			mustPanicLifecyclePhase(t, "postHook/W2/Run", func() { hc2.Run(func(any) {}) })
+			mustPanicLifecyclePhase(t, "postHook/W2/Resize", func() { hc2.Resize(320, 240, 1) })
+			mustPanicLifecyclePhase(t, "postHook/W2/Settle", func() { hc2.Settle() })
+			mustPanicLifecyclePhase(t, "postHook/W2/Advance", func() { hc2.Advance(time.Millisecond) })
+		}
+		hc1 = newClockTestHeadless(t, corebridge.HeadlessConfig{
+			App:         app,
+			ManualClock: true,
+			Root: Mount(func(ic *InitContext) *hookTimerComp {
+				Effect(ic, func(ecx *Cx) func() {
+					_ = effSig.Get(ecx)
+					return nil
+				})
+				return &hookTimerComp{}
+			}),
+		})
+		hc2 = newClockTestHeadless(t, corebridge.HeadlessConfig{
+			App:         app,
+			ManualClock: true,
+			Root: Func(func(cx *Cx) Element {
+				return Div(Text(strconv.Itoa(s.Get(cx)))).
+					Style(NewStyle().Width(80).Height(40).Build()).
+					Focusable(true).
+					OnPointer(func(_ *Cx, ev PointerEvent) bool {
+						if ev.Phase == PointerDown {
+							ptrCount++
+						}
+						return true
+					}).
+					OnKeyDown(func(_ *Cx, _ KeyEvent) bool {
+						keyCount++
+						return true
+					})
+			}),
+		})
+		hc1.win.pipeline.tree.baseCx().After(10*time.Millisecond, func(*Cx) {
+			hc1.win.reportWindowError(errors.New("w1-posthook-diag"))
+		})
+		hc1.Advance(10 * time.Millisecond)
+		if !postHookChecked {
+			t.Fatal("postHook did not fire during W1 drainDueTimers exit")
+		}
+		hc2.Settle()
+		if ptrCount != 1 || keyCount != 1 {
+			t.Fatalf("W2 did not drain queued inputs after postHook Settle: ptr=%d key=%d", ptrCount, keyCount)
+		}
+		assertClockOracleClean(t, hc1)
+		assertClockOracleClean(t, hc2)
 	})
-	hc2 = newClockTestHeadless(t, corebridge.HeadlessConfig{
-		App:         app,
-		ManualClock: true,
-		Root:        Div().Style(NewStyle().Width(80).Height(40).Build()),
+
+	// 3. Sibling producingFrame (with app.phase == phaseIdle & inOnError/inPostHook false) blocks W2 across all gates.
+	t.Run("sibling_producingFrame_and_draining_direct_gates", func(t *testing.T) {
+		app := NewApp()
+		s := NewState(0)
+		hc1 := newClockTestHeadless(t, corebridge.HeadlessConfig{
+			App:         app,
+			ManualClock: true,
+			Root:        Div().Style(NewStyle().Width(80).Height(40).Build()),
+		})
+		var ptrCount int
+		hc2 := newClockTestHeadless(t, corebridge.HeadlessConfig{
+			App:         app,
+			ManualClock: true,
+			Root: Func(func(cx *Cx) Element {
+				return Div(Text(strconv.Itoa(s.Get(cx)))).
+					Style(NewStyle().Width(80).Height(40).Build()).
+					OnPointer(func(_ *Cx, ev PointerEvent) bool {
+						if ev.Phase == PointerDown {
+							ptrCount++
+						}
+						return true
+					})
+			}),
+		})
+		s.Set(1)
+
+		// 3a. W1.producingFrame == true (phaseIdle, no inOnError/inPostHook).
+		hc1.win.pipeline.producingFrame = true
+		if hc2.win.input.isEngineIdleForInput() {
+			t.Fatal("W2 isEngineIdleForInput() must be false while W1.producingFrame is true")
+		}
+		if !hc2.isInNonSettleableContext() {
+			t.Fatal("W2 isInNonSettleableContext() must be true while W1.producingFrame is true")
+		}
+		if err := hc2.VerifyIncremental(); !errors.Is(err, errVerifyIncrementalPendingWork) {
+			t.Fatalf("W2.VerifyIncremental() while W1.producingFrame = %v, want errVerifyIncrementalPendingWork", err)
+		}
+		mustPanicLifecyclePhase(t, "W1.producingFrame/W2.Frame", func() { hc2.Frame() })
+		rendersBefore := hc2.Counters().Renders
+		hc2.win.sendPointer(PointerEvent{
+			Phase:     PointerDown,
+			Type:      PointerMouse,
+			PointerID: MousePointerID,
+			Button:    PointerButtonPrimary,
+			Position:  Point{X: 10, Y: 10},
+		})
+		if !hc2.win.input.hasPendingInputs() || hc2.Counters().Renders != rendersBefore {
+			t.Fatalf("W2 input during W1.producingFrame must queue without rendering: pending=%v renders=%d->%d",
+				hc2.win.input.hasPendingInputs(), rendersBefore, hc2.Counters().Renders)
+		}
+		postRan := false
+		hc2.win.pipeline.enqueuePostEvent(func() { postRan = true })
+		hc2.win.flushPostEventsIfSafe()
+		if postRan || !hc2.win.pipeline.lifecycle.hasPostEvents() {
+			t.Fatal("W2.flushPostEventsIfSafe() must skip while W1.producingFrame is true")
+		}
+		hc1.win.pipeline.producingFrame = false
+
+		// 3b. W1.timers.draining == true directly without inOnError/inPostHook hits hasAnyWindowEngineBusy() in isInNonSettleableContext.
+		hc1.win.timers.draining = true
+		if !hc2.isInNonSettleableContext() {
+			t.Fatal("W2 isInNonSettleableContext() must be true while W1.timers.draining is true")
+		}
+		if err := hc2.VerifyIncremental(); !errors.Is(err, errVerifyIncrementalPendingWork) {
+			t.Fatalf("W2.VerifyIncremental() while W1.timers.draining = %v, want errVerifyIncrementalPendingWork", err)
+		}
+		hc1.win.timers.draining = false
+
+		hc2.Settle()
+		if ptrCount != 1 || !postRan {
+			t.Fatalf("W2 Settle after releasing W1 busy state: ptr=%d postRan=%v, want 1/true", ptrCount, postRan)
+		}
+		assertClockOracleClean(t, hc1)
+		assertClockOracleClean(t, hc2)
 	})
-	hc1.win.pipeline.tree.baseCx().After(10*time.Millisecond, func(*Cx) {
-		hc1.win.reportWindowError(errors.New("w1-timer-diag"))
-	})
-	hc1.Advance(10 * time.Millisecond)
-	if !checked {
-		t.Fatal("OnError did not run for W1 timer diagnostic")
-	}
-	assertClockOracleClean(t, hc1)
-	assertClockOracleClean(t, hc2)
 }

@@ -118,9 +118,10 @@ func (w *Window) isVisibleActive() bool {
 
 func (r *inputRouter) isEngineIdleForInput() bool {
 	return !r.win.pipeline.producingFrame &&
+		!r.win.timers.draining &&
+		!r.win.app.hasAnyWindowEngineBusy() &&
 		r.win.app.effectivePhase() == phaseIdle &&
 		!r.win.pipeline.lifecycle.drainingPostEvents &&
-		!r.win.timers.draining &&
 		r.dispatchDepth == 0 &&
 		r.flush.phase == flushIdle &&
 		!r.queue.draining

@@ -80,6 +80,10 @@ func (a *App) hasAnyWindowDrainingTimers() bool {
 	return false
 }
 
+func (a *App) hasAnyWindowEngineBusy() bool {
+	return a.hasAnyWindowProducingFrame() || a.hasAnyWindowDrainingTimers()
+}
+
 func (a *App) hasPendingOnErrors() bool {
 	return a != nil && (len(a.pendingOnErrors) > 0 || a.pendingOnErrorDropped > 0)
 }

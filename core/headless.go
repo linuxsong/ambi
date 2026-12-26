@@ -68,7 +68,7 @@ func (w *Window) flushPostEventsIfSafe() {
 		return
 	}
 	p := w.pipeline
-	if p.producingFrame || w.input.dispatchDepth > 0 || p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
+	if p.producingFrame || w.app.hasAnyWindowProducingFrame() || w.input.dispatchDepth > 0 || p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
 		return
 	}
 	if w.app.isVerifyReadOnly() || !phaseAllowsImmediateFlush(w.app.effectivePhase()) {
@@ -1006,6 +1006,7 @@ func (hc *headlessCore) isInNonSettleableContext() bool {
 		a.inOnError ||
 		a.inPostHook ||
 		a.panicUnwindDepth > 0 ||
+		a.hasAnyWindowEngineBusy() ||
 		w.input.dispatchDepth > 0 ||
 		w.input.flush.phase != flushIdle ||
 		w.input.queue.draining ||
@@ -1149,7 +1150,7 @@ func (hc *headlessCore) Advance(d time.Duration) {
 		}
 		if hc.hasPendingSettleWork() {
 			hit, aborted := hc.settleAtCurrentNow(&remaining)
-			if hit || aborted || hc.isClosed() {
+			if hit || aborted || hc.isClosed() || !win.app.isAlive() {
 				return
 			}
 		}

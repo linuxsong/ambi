@@ -121,7 +121,7 @@ func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
 			panic(lifecyclePhaseError{op: op, phase: eff.String()})
 		}
 	}
-	if p != nil && p.producingFrame {
+	if (app != nil && app.hasAnyWindowProducingFrame()) || (p != nil && p.producingFrame) {
 		panic(lifecyclePhaseError{op: op, phase: "producingFrame"})
 	}
 	if (app != nil && app.hasAnyWindowDrainingTimers()) || (p != nil && p.win != nil && p.win.timers.draining) {

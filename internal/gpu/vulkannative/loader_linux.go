@@ -81,6 +81,11 @@ type vkDeviceProcs struct {
 	waitForFences                uintptr
 	resetFences                  uintptr
 	getFenceStatus               uintptr
+	createSemaphore              uintptr
+	destroySemaphore             uintptr
+	waitSemaphores               uintptr
+	signalSemaphore              uintptr
+	getSemaphoreCounterValue     uintptr
 	createCommandPool            uintptr
 	destroyCommandPool           uintptr
 	allocateCommandBuffers       uintptr
@@ -262,6 +267,11 @@ func loadDeviceProcsWith(getter, device uintptr, s *vkABIScratch) (vkDeviceProcs
 		{"vkWaitForFences", &p.waitForFences},
 		{"vkResetFences", &p.resetFences},
 		{"vkGetFenceStatus", &p.getFenceStatus},
+		{"vkCreateSemaphore", &p.createSemaphore},
+		{"vkDestroySemaphore", &p.destroySemaphore},
+		{"vkWaitSemaphores", &p.waitSemaphores},
+		{"vkSignalSemaphore", &p.signalSemaphore},
+		{"vkGetSemaphoreCounterValue", &p.getSemaphoreCounterValue},
 		{"vkCreateCommandPool", &p.createCommandPool},
 		{"vkDestroyCommandPool", &p.destroyCommandPool},
 		{"vkAllocateCommandBuffers", &p.allocateCommandBuffers},
@@ -362,6 +372,11 @@ type vkDeviceAPI interface {
 	waitForFences(device uintptr, count uint32, fencesAddr uintptr, waitAll uint32, timeout uint64) int32
 	resetFences(device uintptr, count uint32, fencesAddr uintptr) int32
 	getFenceStatus(device uintptr, fence uint64) int32
+	createSemaphore(device, infoAddr, outSemAddr uintptr) int32
+	destroySemaphore(device uintptr, sem uint64)
+	waitSemaphores(device, waitInfoAddr uintptr, timeout uint64) int32
+	signalSemaphore(device, signalInfoAddr uintptr) int32
+	getSemaphoreCounterValue(device uintptr, sem uint64, outValAddr uintptr) int32
 	createCommandPool(device, infoAddr, outPoolAddr uintptr) int32
 	destroyCommandPool(device uintptr, pool uint64)
 	allocateCommandBuffers(device, infoAddr, outCBAddr uintptr) int32
@@ -697,6 +712,30 @@ func (a realVKDeviceAPI) resetFences(device uintptr, count uint32, fencesAddr ui
 
 func (a realVKDeviceAPI) getFenceStatus(device uintptr, fence uint64) int32 {
 	r, _, _ := purego.SyscallN(a.procs.getFenceStatus, device, uintptr(fence))
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) createSemaphore(device, infoAddr, outSemAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.createSemaphore, device, infoAddr, 0, outSemAddr)
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) destroySemaphore(device uintptr, sem uint64) {
+	_, _, _ = purego.SyscallN(a.procs.destroySemaphore, device, uintptr(sem), 0)
+}
+
+func (a realVKDeviceAPI) waitSemaphores(device, waitInfoAddr uintptr, timeout uint64) int32 {
+	r, _, _ := purego.SyscallN(a.procs.waitSemaphores, device, waitInfoAddr, uintptr(timeout))
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) signalSemaphore(device, signalInfoAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.signalSemaphore, device, signalInfoAddr)
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) getSemaphoreCounterValue(device uintptr, sem uint64, outValAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.getSemaphoreCounterValue, device, uintptr(sem), outValAddr)
 	return int32(r)
 }
 

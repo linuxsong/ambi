@@ -7,12 +7,17 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 )
 
-var _ webgpu.RenderDevice = (*Device)(nil)
+var (
+	_ webgpu.RenderDevice        = (*Device)(nil)
+	_ webgpu.SubmissionTracker   = (*Device)(nil)
+	_ webgpu.DeviceEpochProvider = (*Device)(nil)
+)
+
+var nextDeviceEpoch atomic.Uint64
 
 type deviceCloseState uint32
 
@@ -29,13 +34,6 @@ const (
 	deviceHealthy deviceHealthState = iota
 	deviceFaulted
 	deviceLost
-)
-
-const (
-	fencePollBudget      = 500 * time.Millisecond
-	fencePollStepInitial = 100 * time.Microsecond
-	fencePollStepMid     = 1 * time.Millisecond
-	fencePollStepMax     = 5 * time.Millisecond
 )
 
 type refCountedRes interface {
@@ -76,22 +74,6 @@ type descPoolChunk struct {
 	vkPool uint64
 }
 
-type k1SlotState struct {
-	cmdPool                 uint64
-	submitFence             uint64
-	inFlightFencePending    bool
-	inFlightCmds            []*cmdBufRes
-	inFlightInitTextures    []*imageRes
-	retiredQuarantine       []refCountedRes
-	quarantineCBs           []uintptr
-	teardownAbortedInFlight bool
-
-	// Test hooks; zero values use real Vulkan calls and wall clock.
-	pollStatusHook func(fence uint64) int32
-	nowHook        func() time.Time
-	sleepHook      func(time.Duration)
-}
-
 type pendingTransferState struct {
 	vkCB             uintptr
 	recording        bool
@@ -124,13 +106,16 @@ type deviceLimits struct {
 	maxMemoryAllocationSize            uint64
 }
 
-// Device owns a Vulkan 1.2 instance, logical device, graphics queue, K=1
-// submission slot, pure-Go memory allocator, descriptor pools, render-pass
-// templates, framebuffer cache, and tracked RenderDevice handles.
-// Lock order is strictly d.mu -> d.faultMu; faultMu never guards Vulkan calls.
+// Device owns a Vulkan 1.2 instance, logical device, graphics queue,
+// multi-slot timeline semaphore submission ring, pure-Go memory allocator,
+// descriptor pools, render-pass templates, framebuffer cache, and tracked
+// RenderDevice handles.
+// Lock order is strictly d.mu -> d.timeline.waitMu -> d.faultMu; faultMu is a
+// leaf lock that never guards Vulkan calls or nested locks.
 type Device struct {
 	mu sync.Mutex
 
+	epoch       uint64
 	closeState  atomic.Uint32
 	healthState atomic.Uint32
 	faultMu     sync.Mutex
@@ -151,7 +136,8 @@ type Device struct {
 	nextHandle       uint64
 	handles          map[uint64]any
 	reading          *mappedReadNode
-	k1Slot           k1SlotState
+	timeline         timelineState
+	submitRing       submitRingState
 	pendingTransfer  pendingTransferState
 	renderPasses     map[renderPassKey]uint64
 	framebufferCache map[fbKey]uint64
@@ -174,7 +160,13 @@ func newVulkanDevice(
 	devFn vkDeviceAPI,
 	devScratch *vkABIScratch,
 	report *OpenReport,
+	maxInFlight int,
 ) (*Device, error) {
+	if maxInFlight <= defaultMaxInFlight {
+		maxInFlight = defaultMaxInFlight
+	} else if maxInFlight > maxInFlightLimit {
+		maxInFlight = maxInFlightLimit
+	}
 	backend := &linuxVKMemBackend{
 		devAPI:  devFn,
 		device:  device,
@@ -198,13 +190,8 @@ func newVulkanDevice(
 		nonCoherentAtomSize:                selected.snap.nonCoherentAtomSize,
 		maxMemoryAllocationSize:            selected.snap.maxMemoryAllocationSize,
 	}
-	alloc := newMemAllocator(backend, memAllocatorConfig{
-		memProps:            selected.snap.memProps,
-		maxAllocCount:       limits.maxMemoryAllocationCount,
-		nonCoherentAtomSize: limits.nonCoherentAtomSize,
-		maxAllocSize:        limits.maxMemoryAllocationSize,
-	})
 	d := &Device{
+		epoch:            nextDeviceEpoch.Add(1),
 		instance:         instance,
 		instFn:           instFn,
 		messenger:        messenger,
@@ -214,7 +201,6 @@ func newVulkanDevice(
 		device:           device,
 		devFn:            devFn,
 		scratch:          devScratch,
-		memAlloc:         alloc,
 		nextHandle:       1,
 		handles:          make(map[uint64]any, 64),
 		renderPasses:     make(map[renderPassKey]uint64, 6),
@@ -224,14 +210,27 @@ func newVulkanDevice(
 		adapterInfo:      selected.snap.adapterInfo,
 		report:           report,
 	}
+	d.timeline.wakeupCh = make(chan struct{}, 1)
+	d.timeline.waitCond = sync.NewCond(&d.timeline.waitMu)
+	d.submitRing.inFlight.cap = maxInFlight
+	d.memAlloc = newMemAllocator(backend, memAllocatorConfig{
+		memProps:            selected.snap.memProps,
+		maxAllocCount:       limits.maxMemoryAllocationCount,
+		nonCoherentAtomSize: limits.nonCoherentAtomSize,
+		maxAllocSize:        limits.maxMemoryAllocationSize,
+		onReclaim:           d.reapCompletedLocked,
+	})
 
 	if err := d.initDeviceObjectsLocked(); err != nil {
 		// Unwind only objects created inside newVulkanDevice; caller owns
 		// devScratch and VkDevice teardown on error.
 		d.destroyInitObjectsLocked()
-		alloc.close()
+		d.memAlloc.close()
 		return nil, err
 	}
+	d.timeline.completerDone = make(chan struct{})
+	d.timeline.completerStarted = true
+	go d.runCompleter()
 	return d, nil
 }
 
@@ -246,13 +245,11 @@ func (d *Device) initDeviceObjectsLocked() error {
 	if err != nil {
 		return err
 	}
-	d.k1Slot.cmdPool = pool
+	d.submitRing.cmdPool = pool
 
-	fence, err := d.vkCreateFenceLocked()
-	if err != nil {
+	if err := d.initTimelineObjectsLocked(); err != nil {
 		return err
 	}
-	d.k1Slot.submitFence = fence
 
 	formats := [3]uint32{vkFormatR8Unorm, vkFormatR8G8B8A8Unorm, vkFormatB8G8R8A8Unorm}
 	layouts := [2]uint32{vkImageLayoutColorAttachmentOptimal, vkImageLayoutShaderReadOnlyOptimal}
@@ -269,22 +266,18 @@ func (d *Device) initDeviceObjectsLocked() error {
 }
 
 func (d *Device) destroyInitObjectsLocked() {
-	if d.devFn == nil || d.device == 0 {
-		return
-	}
-	for key, rp := range d.renderPasses {
-		delete(d.renderPasses, key)
-		if rp != 0 {
-			d.devFn.destroyRenderPass(d.device, rp)
+	if d.devFn != nil && d.device != 0 {
+		for key, rp := range d.renderPasses {
+			delete(d.renderPasses, key)
+			if rp != 0 {
+				d.devFn.destroyRenderPass(d.device, rp)
+			}
 		}
 	}
-	if d.k1Slot.submitFence != 0 {
-		d.devFn.destroyFence(d.device, d.k1Slot.submitFence)
-		d.k1Slot.submitFence = 0
-	}
-	if d.k1Slot.cmdPool != 0 {
-		d.devFn.destroyCommandPool(d.device, d.k1Slot.cmdPool)
-		d.k1Slot.cmdPool = 0
+	d.destroyTimelineObjectsLocked()
+	if d.devFn != nil && d.device != 0 && d.submitRing.cmdPool != 0 {
+		d.devFn.destroyCommandPool(d.device, d.submitRing.cmdPool)
+		d.submitRing.cmdPool = 0
 	}
 }
 
@@ -341,7 +334,7 @@ func (d *Device) isFaulted() bool {
 	return d != nil && d.healthState.Load() != uint32(deviceHealthy)
 }
 
-func (d *Device) recordFault(err error) {
+func (d *Device) latchFault(err error) {
 	if err == nil {
 		return
 	}
@@ -356,7 +349,30 @@ func (d *Device) recordFault(err error) {
 	d.faultMu.Unlock()
 }
 
-func (d *Device) recordDeviceLost(err error) {
+func (d *Device) latchCompleterFault(err error) {
+	if err == nil {
+		err = errors.New("vulkannative: timeline completer failed")
+	}
+	wrapped := webgpu.WrapStage(webgpu.StageDevice, err)
+	d.faultMu.Lock()
+	if d.fault == nil {
+		d.fault = wrapped
+	}
+	if d.healthState.Load() == uint32(deviceHealthy) {
+		d.healthState.Store(uint32(deviceFaulted))
+	}
+	// Set completerFaulted strictly after latching fault and healthState under faultMu.
+	d.timeline.completerFaulted.Store(true)
+	d.faultMu.Unlock()
+}
+
+func (d *Device) latchAndNotifyCompleterFault(err error) {
+	d.latchCompleterFault(err)
+	d.broadcastWaiters()
+	d.signalWakeup()
+}
+
+func (d *Device) latchDeviceLost(err error) {
 	if err == nil {
 		err = errors.New("vulkannative: device lost")
 	}
@@ -367,6 +383,22 @@ func (d *Device) recordDeviceLost(err error) {
 	}
 	d.healthState.Store(uint32(deviceLost))
 	d.faultMu.Unlock()
+}
+
+func (d *Device) recordFault(err error) {
+	if err == nil {
+		return
+	}
+	d.latchFault(err)
+	d.broadcastWaiters()
+	d.signalWakeup()
+}
+
+func (d *Device) recordDeviceLost(err error) {
+	d.latchDeviceLost(err)
+	d.signalStopOnce()
+	d.broadcastWaiters()
+	d.signalWakeup()
 }
 
 func (d *Device) recordVKResult(op string, res int32) {
@@ -390,7 +422,7 @@ func (d *Device) hasNativeDeviceLocked() bool {
 }
 
 func (d *Device) unusableLocked() bool {
-	return d.closeState.Load() != uint32(deviceOpen) || d.isFaulted() || d.k1Slot.inFlightFencePending
+	return d.closeState.Load() != uint32(deviceOpen) || d.isFaulted() || d.isQuarantinedLocked()
 }
 
 func (d *Device) registerLocked(v any) uint64 {
@@ -438,10 +470,10 @@ func (d *Device) releaseRefLocked(r refCountedRes) {
 	if *p != 0 {
 		return
 	}
-	// While a submission fence is unresolved, quarantine the entire parent
+	// While submissions remain unresolved or quarantined, keep the entire parent
 	// object without decrementing its child references or destroying handles.
-	if d.k1Slot.inFlightFencePending {
-		d.k1Slot.retiredQuarantine = append(d.k1Slot.retiredQuarantine, r)
+	if d.isQuarantinedLocked() {
+		d.submitRing.retiredQuarantine = append(d.submitRing.retiredQuarantine, r)
 		return
 	}
 	r.destroyLocked(d)
@@ -451,136 +483,85 @@ func (d *Device) freeOrQuarantineCBLocked(cb uintptr) {
 	if cb == 0 {
 		return
 	}
-	if d.k1Slot.inFlightFencePending {
-		d.k1Slot.quarantineCBs = append(d.k1Slot.quarantineCBs, cb)
+	if d.isQuarantinedLocked() {
+		d.submitRing.quarantineCBs = append(d.submitRing.quarantineCBs, cb)
 		return
 	}
 	d.vkFreeOneCommandBufferLocked(cb)
 }
 
-func isTerminalFenceResult(res int32) bool {
-	return res == vkSuccess || res == vkErrorDeviceLost
-}
-
-func (d *Device) pollFenceStatusLocked() int32 {
-	if d.k1Slot.pollStatusHook != nil {
-		return d.k1Slot.pollStatusHook(d.k1Slot.submitFence)
-	}
-	return d.devFn.getFenceStatus(d.device, d.k1Slot.submitFence)
-}
-
-func (d *Device) pollFenceUntilDoneLocked() int32 {
-	nowFn := time.Now
-	if d.k1Slot.nowHook != nil {
-		nowFn = d.k1Slot.nowHook
-	}
-	sleepFn := time.Sleep
-	if d.k1Slot.sleepHook != nil {
-		sleepFn = d.k1Slot.sleepHook
-	}
-	deadline := nowFn().Add(fencePollBudget)
-	step := fencePollStepInitial
-	var lastRes int32
-	for {
-		res := d.pollFenceStatusLocked()
-		lastRes = res
-		if isTerminalFenceResult(res) {
-			return res
-		}
-		if res != vkNotReady {
-			d.recordVKResult("vkGetFenceStatus", res)
-		}
-		now := nowFn()
-		if !now.Before(deadline) {
-			return lastRes
-		}
-		wait := min(step, deadline.Sub(now))
-		sleepFn(wait)
-		if step < fencePollStepMid {
-			step = fencePollStepMid
-		} else if step < fencePollStepMax {
-			step = fencePollStepMax
-		}
-	}
-}
-
-func (d *Device) drainInFlightLocked(advanceLayouts bool) {
-	d.k1Slot.inFlightFencePending = false
-
-	initTex := d.k1Slot.inFlightInitTextures
-	d.k1Slot.inFlightInitTextures = nil
-	if advanceLayouts {
-		for _, tex := range initTex {
-			if tex != nil {
-				tex.execLayout = tex.steadyLayout
-			}
-		}
-		if d.k1Slot.submitFence != 0 && d.devFn != nil && d.device != 0 {
-			res := d.vkResetSubmitFenceLocked()
-			d.recordVKResult("vkResetFences", res)
-		}
-	}
-
-	// Drain in strict order: inFlightCmds -> inFlightInitTextures ->
-	// quarantineCBs -> retiredQuarantine, clearing slots to nil before [:0].
-	cmds := d.k1Slot.inFlightCmds
-	d.k1Slot.inFlightCmds = nil
-	for i, cmd := range cmds {
-		cmds[i] = nil
-		d.releaseRefLocked(cmd)
-	}
-	d.k1Slot.inFlightCmds = cmds[:0]
-
-	for i, tex := range initTex {
-		initTex[i] = nil
-		d.releaseRefLocked(tex)
-	}
-	d.k1Slot.inFlightInitTextures = initTex[:0]
-
-	cbs := d.k1Slot.quarantineCBs
-	d.k1Slot.quarantineCBs = nil
-	for i, cb := range cbs {
-		cbs[i] = 0
-		d.vkFreeOneCommandBufferLocked(cb)
-	}
-	d.k1Slot.quarantineCBs = cbs[:0]
-
-	retired := d.k1Slot.retiredQuarantine
-	d.k1Slot.retiredQuarantine = nil
-	for i, r := range retired {
-		retired[i] = nil
-		// refs already reached 0 on enqueue (guarding against duplicate
-		// queueing), so destroy directly instead of calling releaseRefLocked.
-		r.destroyLocked(d)
-	}
-	d.k1Slot.retiredQuarantine = retired[:0]
-}
-
-func (d *Device) drainPendingFenceLocked() {
-	if !d.k1Slot.inFlightFencePending || d.devFn == nil || d.device == 0 {
+func (d *Device) waitIdleLocked() {
+	if d.devFn == nil || d.device == 0 {
 		return
 	}
 	res := d.devFn.deviceWaitIdle(d.device)
-	if isTerminalFenceResult(res) {
-		if res == vkErrorDeviceLost {
-			d.recordVKResult("vkDeviceWaitIdle", res)
+	if res == vkSuccess {
+		pub := d.timeline.lastSubmitSeq.Load()
+		advanced := d.advanceCompletedSeqIfHealthy(pub)
+		if !d.DeviceLost() {
+			// Clear unresolvedInFlight before reaping so confirmed slots drain
+			// even if completerFaulted was latched earlier.
+			d.submitRing.unresolvedInFlight = false
+			d.reapCompletedLocked()
+			if d.submitRing.inFlight.count == 0 {
+				d.drainQuarantineLocked()
+			}
 		}
-		d.drainInFlightLocked(res == vkSuccess)
+		if advanced {
+			d.broadcastWaiters()
+			d.signalWakeup()
+		}
 		return
 	}
 	d.recordVKResult("vkDeviceWaitIdle", res)
-	pollRes := d.pollFenceUntilDoneLocked()
-	if isTerminalFenceResult(pollRes) {
-		if pollRes == vkErrorDeviceLost {
-			d.recordVKResult("vkGetFenceStatus", pollRes)
+	if res == vkErrorDeviceLost {
+		return
+	}
+	target := d.timeline.lastSubmitSeq.Load()
+	if d.submitRing.inFlight.count == 0 && d.timeline.completedSeq.Load() >= target {
+		return
+	}
+	val, pollRes := d.pollTimelineUntilDoneLocked(target)
+	if pollRes == vkErrorDeviceLost {
+		d.recordVKResult("vkGetSemaphoreCounterValue", pollRes)
+		return
+	}
+	if pollRes == vkSuccess && val >= target && !d.DeviceLost() {
+		advanced := d.advanceCompletedSeqIfHealthy(target)
+		d.submitRing.unresolvedInFlight = false
+		d.reapCompletedLocked()
+		if d.submitRing.inFlight.count == 0 {
+			d.drainQuarantineLocked()
 		}
-		d.drainInFlightLocked(pollRes == vkSuccess)
+		if advanced {
+			d.broadcastWaiters()
+			d.signalWakeup()
+		}
+		return
+	}
+	if val > 0 && !d.DeviceLost() {
+		clamped := min(val, target)
+		if d.advanceCompletedSeqIfHealthy(clamped) {
+			d.broadcastWaiters()
+			d.signalWakeup()
+		}
+		d.reapCompletedLocked()
+	}
+	d.submitRing.unresolvedInFlight = true
+}
+
+func (d *Device) drainBeforeCloseLocked() {
+	if !d.DeviceLost() {
+		d.waitIdleLocked()
+	}
+	if d.DeviceLost() {
+		d.drainAllOnLostLocked()
 	}
 }
 
 // WaitIdle waits for queued device work to finish when d is open and not lost.
-// Faulted (non-lost) devices still allow WaitIdle so an unresolved OOM fence
-// can drain safely without clearing the sticky fault.
+// Faulted (non-lost) devices still allow WaitIdle so unresolved submissions can
+// drain safely without clearing the sticky fault.
 func (d *Device) WaitIdle() {
 	if d == nil {
 		return
@@ -590,40 +571,45 @@ func (d *Device) WaitIdle() {
 	if d.closeState.Load() != uint32(deviceOpen) || d.DeviceLost() || d.devFn == nil || d.device == 0 {
 		return
 	}
-	if d.k1Slot.inFlightFencePending {
-		d.drainPendingFenceLocked()
-		return
-	}
-	res := d.devFn.deviceWaitIdle(d.device)
-	d.recordVKResult("vkDeviceWaitIdle", res)
+	d.waitIdleLocked()
 }
 
-// Close idempotently drains the device (unless lost or awaiting active MapRead
-// callbacks), destroys tracked child objects in DAG order, releases allocator
-// memory, destroys Vulkan handles, unregisters the debug collector, and frees
-// the exclusive ABI scratch buffer.
+// Close idempotently stops the timeline completer, drains in-flight work
+// (unless lost or orphaned), awaits active MapRead callbacks via
+// deviceClosingAwaitingReads, destroys tracked resources in DAG order, and
+// frees C heap scratch buffers.
 func (d *Device) Close() {
 	if d == nil {
 		return
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.closeState.Load() != uint32(deviceOpen) {
+		d.mu.Unlock()
 		return
 	}
 	d.closeState.Store(uint32(deviceClosingDraining))
+	started := d.timeline.completerStarted
+	doneCh := d.timeline.completerDone
+	d.mu.Unlock()
 
-	if d.k1Slot.inFlightFencePending {
-		if !d.DeviceLost() {
-			d.drainPendingFenceLocked()
-		} else {
-			d.drainInFlightLocked(false)
-		}
-	} else if !d.DeviceLost() && d.devFn != nil && d.device != 0 {
-		res := d.devFn.deviceWaitIdle(d.device)
-		d.recordVKResult("vkDeviceWaitIdle", res)
+	d.signalStopOnce()
+	d.signalWakeup()
+
+	orphaned := false
+	if started {
+		orphaned = d.waitForCompleterExit(doneCh)
 	}
 
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if orphaned {
+		d.submitRing.completerOrphaned = true
+		d.submitRing.unresolvedInFlight = true
+	}
+	d.reapCompletedLocked()
+	if !d.submitRing.completerOrphaned {
+		d.drainBeforeCloseLocked()
+	}
 	d.closeState.Store(uint32(deviceClosingAwaitingReads))
 	if d.reading != nil {
 		return
@@ -632,10 +618,9 @@ func (d *Device) Close() {
 }
 
 func (d *Device) finishCloseLocked() {
-	if d.k1Slot.inFlightFencePending {
-		// Controlled Orphan (#102): fence state remains indeterminate after OOM
-		// and bounded vkGetFenceStatus polling, so skip every Vulkan teardown
-		// call and leave driver reclamation to process exit.
+	if d.submitRing.unresolvedInFlight || d.submitRing.completerOrphaned || d.submitRing.inFlight.count > 0 {
+		// Controlled Orphan (#102): work or completer state remains indeterminate,
+		// so skip Vulkan teardown calls and leave reclamation to process exit.
 		d.orphanOnCloseLocked()
 		return
 	}
@@ -653,6 +638,9 @@ func (d *Device) finishCloseLocked() {
 		delete(d.handles, id)
 		d.releaseHandleValueLocked(v)
 	}
+	d.drainQuarantineLocked()
+	d.drainAllDeferredReleasesLocked()
+	d.freeAllPooledCBsLocked()
 
 	d.destroyAllFramebuffersLocked()
 	d.destroyDescPoolsLocked()
@@ -692,6 +680,11 @@ func (d *Device) orphanOnCloseLocked() {
 		d.scratch.free()
 		d.scratch = nil
 	}
+	// Never free completerScratch or stopSignalScratch while an orphaned
+	// completer goroutine may still be executing against them.
+	if !d.submitRing.completerOrphaned {
+		d.freeCompleterScratchLocked()
+	}
 	clear(d.handles)
 	d.handles = nil
 	clear(d.framebufferCache)
@@ -700,17 +693,18 @@ func (d *Device) orphanOnCloseLocked() {
 	d.renderPasses = nil
 	clear(d.descPools)
 	d.descPools = nil
-	clear(d.k1Slot.inFlightCmds)
-	d.k1Slot.inFlightCmds = nil
-	clear(d.k1Slot.inFlightInitTextures)
-	d.k1Slot.inFlightInitTextures = nil
-	clear(d.k1Slot.retiredQuarantine)
-	d.k1Slot.retiredQuarantine = nil
-	clear(d.k1Slot.quarantineCBs)
-	d.k1Slot.quarantineCBs = nil
+	clear(d.submitRing.freeCBs)
+	d.submitRing.freeCBs = nil
+	clear(d.submitRing.deferredReleases)
+	d.submitRing.deferredReleases = nil
+	d.submitRing.deferredMinSeq = 0
+	clear(d.submitRing.retiredQuarantine)
+	d.submitRing.retiredQuarantine = nil
+	clear(d.submitRing.quarantineCBs)
+	d.submitRing.quarantineCBs = nil
+	d.submitRing.inFlight.popAll(&[maxInFlightLimit]inFlightSlot{})
 	clear(d.pendingTransfer.refs)
 	d.pendingTransfer = pendingTransferState{}
-	d.k1Slot.teardownAbortedInFlight = true
 	d.closeState.Store(uint32(deviceClosed))
 }
 
@@ -748,43 +742,6 @@ func (d *Device) vkCreateCommandPoolLocked(family uint32) (uint64, error) {
 	return *out, nil
 }
 
-func (d *Device) vkCreateFenceLocked() (uint64, error) {
-	defer d.scratch.reset()
-	info, infoAddr, err := allocStruct[vkFenceCreateInfo](d.scratch)
-	if err != nil {
-		return 0, err
-	}
-	*info = vkFenceCreateInfo{sType: vkStructureTypeFenceCreateInfo}
-	out, outAddr, err := allocStruct[uint64](d.scratch)
-	if err != nil {
-		return 0, err
-	}
-	if res := d.devFn.createFence(d.device, infoAddr, outAddr); res != vkSuccess {
-		return 0, fmt.Errorf("vulkannative: vkCreateFence: VkResult %d", res)
-	}
-	return *out, nil
-}
-
-func (d *Device) vkResetSubmitFenceLocked() int32 {
-	defer d.scratch.reset()
-	fencePtr, fenceAddr, err := allocStruct[uint64](d.scratch)
-	if err != nil {
-		return vkErrorOutOfHostMemory
-	}
-	*fencePtr = d.k1Slot.submitFence
-	return d.devFn.resetFences(d.device, 1, fenceAddr)
-}
-
-func (d *Device) vkWaitSubmitFenceLocked() int32 {
-	defer d.scratch.reset()
-	fencePtr, fenceAddr, err := allocStruct[uint64](d.scratch)
-	if err != nil {
-		return vkErrorOutOfHostMemory
-	}
-	*fencePtr = d.k1Slot.submitFence
-	return d.devFn.waitForFences(d.device, 1, fenceAddr, vkTrue, ^uint64(0))
-}
-
 func (d *Device) vkAllocOneCommandBufferLocked() (uintptr, int32, error) {
 	defer d.scratch.reset()
 	info, infoAddr, err := allocStruct[vkCommandBufferAllocateInfo](d.scratch)
@@ -793,7 +750,7 @@ func (d *Device) vkAllocOneCommandBufferLocked() (uintptr, int32, error) {
 	}
 	*info = vkCommandBufferAllocateInfo{
 		sType:              vkStructureTypeCommandBufferAllocateInfo,
-		commandPool:        d.k1Slot.cmdPool,
+		commandPool:        d.submitRing.cmdPool,
 		level:              vkCommandBufferLevelPrimary,
 		commandBufferCount: 1,
 	}
@@ -808,7 +765,7 @@ func (d *Device) vkAllocOneCommandBufferLocked() (uintptr, int32, error) {
 }
 
 func (d *Device) vkFreeOneCommandBufferLocked(cb uintptr) {
-	if cb == 0 || d.devFn == nil || d.device == 0 || d.k1Slot.cmdPool == 0 {
+	if cb == 0 || d.devFn == nil || d.device == 0 || d.submitRing.cmdPool == 0 {
 		return
 	}
 	defer d.scratch.reset()
@@ -817,7 +774,7 @@ func (d *Device) vkFreeOneCommandBufferLocked(cb uintptr) {
 		return
 	}
 	*cbPtr = cb
-	d.devFn.freeCommandBuffers(d.device, d.k1Slot.cmdPool, 1, cbAddr)
+	d.devFn.freeCommandBuffers(d.device, d.submitRing.cmdPool, 1, cbAddr)
 }
 
 func (d *Device) vkBeginOneTimeCBLocked(cb uintptr) int32 {

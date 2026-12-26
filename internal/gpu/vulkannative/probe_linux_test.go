@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -336,6 +337,8 @@ type fakeDebugMsg struct {
 }
 
 type fakeVulkanState struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
 	events []string
 
 	instanceVersion       uint32
@@ -365,6 +368,23 @@ type fakeVulkanState struct {
 	failQueueSubmit       int32
 	failWaitForFences     int32
 	failResetFences       int32
+	semManual             bool
+	semValues             map[uint64]uint64
+	failCreateSem         int32
+	failCreateSemN        int
+	createSemCalls        int
+	destroySemCalls       int
+	failWaitSem           int32
+	waitSemCalls          int
+	waitSemHook           func(sem, target uint64) (int32, bool)
+	failSignalSem         int32
+	signalSemCalls        int
+	signalSemHook         func(sem, val uint64) (int32, bool)
+	failGetSemVal         int32
+	getSemValCalls        int
+	getSemValHook         func(sem uint64) (uint64, int32, bool)
+	lastSubmitSignalSem   uint64
+	lastSubmitSignalVal   uint64
 	failAllocDescSetN     int
 	allocDescSetCalls     int
 	allocDescSetErr       int32
@@ -438,7 +458,7 @@ type fakePhysDevice struct {
 }
 
 func newDefaultFakeVulkan() *fakeVulkanState {
-	return &fakeVulkanState{
+	f := &fakeVulkanState{
 		instanceVersion: vkAPIVersion12,
 		layers:          []string{vkValidationLayerName},
 		instanceExts:    []string{vkExtDebugUtilsName, vkExtValidationFeaturesName},
@@ -450,6 +470,7 @@ func newDefaultFakeVulkan() *fakeVulkanState {
 		nextBuf:         1,
 		nextImg:         1,
 		nextHandle:      1000,
+		semValues:       make(map[uint64]uint64),
 		props2Calls:     make(map[uintptr]int),
 		feats2Calls:     make(map[uintptr]int),
 		mappedAddrs:     make(map[uint64]uintptr),
@@ -482,6 +503,60 @@ func newDefaultFakeVulkan() *fakeVulkanState {
 			},
 		},
 	}
+	f.cond = sync.NewCond(&f.mu)
+	return f
+}
+
+func (f *fakeVulkanState) ensureCondLocked() {
+	if f.cond == nil {
+		f.cond = sync.NewCond(&f.mu)
+	}
+	if f.semValues == nil {
+		f.semValues = make(map[uint64]uint64)
+	}
+}
+
+func (f *fakeVulkanState) appendEvent(ev string) {
+	f.mu.Lock()
+	f.events = append(f.events, ev)
+	f.mu.Unlock()
+}
+
+func (f *fakeVulkanState) advanceSemaphore(sem, val uint64) {
+	f.mu.Lock()
+	f.ensureCondLocked()
+	if val > f.semValues[sem] {
+		f.semValues[sem] = val
+	}
+	f.cond.Broadcast()
+	f.mu.Unlock()
+}
+
+func (f *fakeVulkanState) wakeWaiters() {
+	f.mu.Lock()
+	f.ensureCondLocked()
+	f.cond.Broadcast()
+	f.mu.Unlock()
+}
+
+func (f *fakeVulkanState) setFailWaitIdle(code int32) {
+	f.mu.Lock()
+	f.failWaitIdle = code
+	f.mu.Unlock()
+}
+
+func (f *fakeVulkanState) signalSemCallCount() int {
+	f.mu.Lock()
+	n := f.signalSemCalls
+	f.mu.Unlock()
+	return n
+}
+
+func (f *fakeVulkanState) waitSemCallCount() int {
+	f.mu.Lock()
+	n := f.waitSemCalls
+	f.mu.Unlock()
+	return n
 }
 
 func (f *fakeVulkanState) enumerateInstanceVersion(outAddr uintptr) int32 {
@@ -772,9 +847,36 @@ func (f *fakeVulkanState) destroyDevice(_ uintptr) {
 	f.events = append(f.events, "destroyDevice")
 }
 
-func (f *fakeVulkanState) queueSubmit(_ uintptr, _ uint32, _ uintptr, _ uint64) int32 {
+func (f *fakeVulkanState) queueSubmit(_ uintptr, submitCount uint32, submitsAddr uintptr, _ uint64) int32 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensureCondLocked()
 	f.events = append(f.events, "queueSubmit")
-	return f.failQueueSubmit
+	if f.failQueueSubmit != 0 {
+		return f.failQueueSubmit
+	}
+	if submitCount == 0 || submitsAddr == 0 {
+		return vkSuccess
+	}
+	si := (*vkSubmitInfo)(addrToUnsafePtr(submitsAddr))
+	if si.signalSemaphoreCount == 0 || si.pSignalSemaphores == 0 || si.pNext == 0 {
+		return vkSuccess
+	}
+	tl := (*vkTimelineSemaphoreSubmitInfo)(addrToUnsafePtr(si.pNext))
+	if tl.sType != vkStructureTypeTimelineSemaphoreSubmitInfo || tl.signalSemaphoreValueCount == 0 || tl.pSignalSemaphoreValues == 0 {
+		return vkSuccess
+	}
+	sem := *(*uint64)(addrToUnsafePtr(si.pSignalSemaphores))
+	val := *(*uint64)(addrToUnsafePtr(tl.pSignalSemaphoreValues))
+	f.lastSubmitSignalSem = sem
+	f.lastSubmitSignalVal = val
+	if !f.semManual {
+		if val > f.semValues[sem] {
+			f.semValues[sem] = val
+		}
+		f.cond.Broadcast()
+	}
+	return vkSuccess
 }
 
 func (f *fakeVulkanState) nextObjHandle() uint64 {
@@ -936,6 +1038,153 @@ func (f *fakeVulkanState) resetFences(_ uintptr, _ uint32, _ uintptr) int32 {
 }
 
 func (f *fakeVulkanState) getFenceStatus(_ uintptr, _ uint64) int32 { return vkSuccess }
+
+func (f *fakeVulkanState) createSemaphore(_, infoAddr, outAddr uintptr) int32 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensureCondLocked()
+	f.createSemCalls++
+	if f.failCreateSemN > 0 && f.createSemCalls == f.failCreateSemN {
+		return f.failCreateSem
+	}
+	if f.failCreateSem != 0 && f.failCreateSemN == 0 {
+		return f.failCreateSem
+	}
+	var initVal uint64
+	if infoAddr != 0 {
+		info := (*vkSemaphoreCreateInfo)(addrToUnsafePtr(infoAddr))
+		if info.pNext != 0 {
+			ti := (*vkSemaphoreTypeCreateInfo)(addrToUnsafePtr(info.pNext))
+			if ti.sType == vkStructureTypeSemaphoreTypeCreateInfo {
+				initVal = ti.initialValue
+			}
+		}
+	}
+	h := f.nextObjHandle()
+	f.semValues[h] = initVal
+	*(*uint64)(addrToUnsafePtr(outAddr)) = h
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) destroySemaphore(_ uintptr, sem uint64) {
+	f.mu.Lock()
+	f.destroySemCalls++
+	delete(f.semValues, sem)
+	f.events = append(f.events, "destroySemaphore")
+	f.mu.Unlock()
+}
+
+func (f *fakeVulkanState) waitSemaphores(_, waitInfoAddr uintptr, timeout uint64) int32 {
+	wi := (*vkSemaphoreWaitInfo)(addrToUnsafePtr(waitInfoAddr))
+	sems := unsafe.Slice((*uint64)(addrToUnsafePtr(wi.pSemaphores)), wi.semaphoreCount)
+	vals := unsafe.Slice((*uint64)(addrToUnsafePtr(wi.pValues)), wi.semaphoreCount)
+	var primarySem, primaryVal uint64
+	if len(sems) > 0 {
+		primarySem, primaryVal = sems[0], vals[0]
+	}
+
+	f.mu.Lock()
+	f.ensureCondLocked()
+	f.waitSemCalls++
+	hook := f.waitSemHook
+	failCode := f.failWaitSem
+	f.mu.Unlock()
+
+	if hook != nil {
+		if res, handled := hook(primarySem, primaryVal); handled {
+			return res
+		}
+	}
+	if failCode != 0 {
+		return failCode
+	}
+
+	waitAny := wi.flags&vkSemaphoreWaitAnyBit != 0
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for {
+		if f.failWaitSem != 0 {
+			return f.failWaitSem
+		}
+		if f.semWaitSatisfiedLocked(sems, vals, waitAny) {
+			return vkSuccess
+		}
+		if timeout == 0 {
+			return vkTimeout
+		}
+		f.cond.Wait()
+	}
+}
+
+func (f *fakeVulkanState) semWaitSatisfiedLocked(sems, vals []uint64, waitAny bool) bool {
+	if len(sems) == 0 {
+		return true
+	}
+	if waitAny {
+		for i := range sems {
+			if f.semValues[sems[i]] >= vals[i] {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range sems {
+		if f.semValues[sems[i]] < vals[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *fakeVulkanState) signalSemaphore(_, signalInfoAddr uintptr) int32 {
+	si := (*vkSemaphoreSignalInfo)(addrToUnsafePtr(signalInfoAddr))
+	f.mu.Lock()
+	f.ensureCondLocked()
+	f.signalSemCalls++
+	hook := f.signalSemHook
+	failCode := f.failSignalSem
+	f.mu.Unlock()
+
+	if hook != nil {
+		if res, handled := hook(si.semaphore, si.value); handled {
+			return res
+		}
+	}
+	if failCode != 0 {
+		return failCode
+	}
+	f.mu.Lock()
+	if si.value > f.semValues[si.semaphore] {
+		f.semValues[si.semaphore] = si.value
+	}
+	f.cond.Broadcast()
+	f.mu.Unlock()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) getSemaphoreCounterValue(_ uintptr, sem uint64, outValAddr uintptr) int32 {
+	f.mu.Lock()
+	f.ensureCondLocked()
+	f.getSemValCalls++
+	hook := f.getSemValHook
+	failCode := f.failGetSemVal
+	val := f.semValues[sem]
+	f.mu.Unlock()
+
+	if hook != nil {
+		if hv, hres, handled := hook(sem); handled {
+			if hres == vkSuccess {
+				*(*uint64)(addrToUnsafePtr(outValAddr)) = hv
+			}
+			return hres
+		}
+	}
+	if failCode != 0 {
+		return failCode
+	}
+	*(*uint64)(addrToUnsafePtr(outValAddr)) = val
+	return vkSuccess
+}
 
 func (f *fakeVulkanState) cmdCopyBufferToImage(_ uintptr, _, _ uint64, _, _ uint32, _ uintptr) {}
 func (f *fakeVulkanState) cmdCopyImageToBuffer(_ uintptr, _ uint64, _ uint32, _ uint64, _ uint32, _ uintptr) {
@@ -1122,11 +1371,21 @@ func (f *fakeVulkanState) bindImageMemory(_ uintptr, _, _, _ uint64) int32 {
 }
 
 func (f *fakeVulkanState) deviceWaitIdle(_ uintptr) int32 {
+	f.mu.Lock()
+	f.ensureCondLocked()
 	f.waitIdleCalls++
 	if f.recordWaitIdleEvent {
 		f.events = append(f.events, "deviceWaitIdle")
 	}
-	return f.failWaitIdle
+	res := f.failWaitIdle
+	if res == vkSuccess && !f.semManual && f.lastSubmitSignalSem != 0 {
+		if f.lastSubmitSignalVal > f.semValues[f.lastSubmitSignalSem] {
+			f.semValues[f.lastSubmitSignalSem] = f.lastSubmitSignalVal
+		}
+		f.cond.Broadcast()
+	}
+	f.mu.Unlock()
+	return res
 }
 
 func TestProbeRuntimeWithFakeAPI(t *testing.T) {

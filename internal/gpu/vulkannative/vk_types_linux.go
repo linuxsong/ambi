@@ -11,6 +11,7 @@ const (
 	vkTrue         = 1
 
 	vkNotReady             int32 = 1
+	vkTimeout              int32 = 2
 	vkErrorFragmentedPool  int32 = -12
 	vkErrorUnknown         int32 = -13
 	vkErrorOutOfPoolMemory int32 = -1000069000
@@ -23,6 +24,7 @@ const (
 	vkStructureTypeMemoryAllocateInfo                       uint32 = 5
 	vkStructureTypeMappedMemoryRange                        uint32 = 6
 	vkStructureTypeFenceCreateInfo                          uint32 = 8
+	vkStructureTypeSemaphoreCreateInfo                      uint32 = 9
 	vkStructureTypeBufferCreateInfo                         uint32 = 12
 	vkStructureTypeImageCreateInfo                          uint32 = 14
 	vkStructureTypeImageViewCreateInfo                      uint32 = 15
@@ -68,6 +70,10 @@ const (
 	vkStructureTypeDrmFormatModifierPropertiesListEXT       uint32 = 1000158000
 	vkStructureTypePhysicalDeviceMaintenance3Properties     uint32 = 1000168000
 	vkStructureTypePhysicalDeviceDriverProperties           uint32 = 1000196000
+	vkStructureTypeSemaphoreTypeCreateInfo                  uint32 = 1000207002
+	vkStructureTypeTimelineSemaphoreSubmitInfo              uint32 = 1000207003
+	vkStructureTypeSemaphoreWaitInfo                        uint32 = 1000207004
+	vkStructureTypeSemaphoreSignalInfo                      uint32 = 1000207005
 	vkStructureTypeValidationFeaturesEXT                    uint32 = 1000247000
 	vkStructureTypeLayerSettingsCreateInfoEXT               uint32 = 1000496000
 
@@ -129,6 +135,9 @@ const (
 	vkCommandBufferLevelPrimary              uint32 = 0
 	vkCommandBufferUsageOneTime              uint32 = 0x00000001
 	vkSubpassContentsInline                  uint32 = 0
+	vkSemaphoreTypeBinary                    uint32 = 0
+	vkSemaphoreTypeTimeline                  uint32 = 1
+	vkSemaphoreWaitAnyBit                    uint32 = 0x00000001
 
 	vkAttachmentLoadOpClear     uint32 = 1
 	vkAttachmentStoreOpStore    uint32 = 0
@@ -1071,6 +1080,49 @@ type vkFenceCreateInfo struct {
 	sType uint32
 	pNext uintptr
 	flags uint32
+}
+
+type vkSemaphoreCreateInfo struct {
+	_     structs.HostLayout
+	sType uint32
+	pNext uintptr
+	flags uint32
+}
+
+type vkSemaphoreTypeCreateInfo struct {
+	_             structs.HostLayout
+	sType         uint32
+	pNext         uintptr
+	semaphoreType uint32
+	initialValue  uint64
+}
+
+type vkTimelineSemaphoreSubmitInfo struct {
+	_                         structs.HostLayout
+	sType                     uint32
+	pNext                     uintptr
+	waitSemaphoreValueCount   uint32
+	pWaitSemaphoreValues      uintptr
+	signalSemaphoreValueCount uint32
+	pSignalSemaphoreValues    uintptr
+}
+
+type vkSemaphoreWaitInfo struct {
+	_              structs.HostLayout
+	sType          uint32
+	pNext          uintptr
+	flags          uint32
+	semaphoreCount uint32
+	pSemaphores    uintptr
+	pValues        uintptr
+}
+
+type vkSemaphoreSignalInfo struct {
+	_         structs.HostLayout
+	sType     uint32
+	pNext     uintptr
+	semaphore uint64
+	value     uint64
 }
 
 type vkSubmitInfo struct {

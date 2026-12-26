@@ -106,7 +106,7 @@ func (d *Device) ensurePendingTransferLocked() bool {
 	if pt.recording && pt.vkCB != 0 {
 		return true
 	}
-	cb, res, err := d.vkAllocOneCommandBufferLocked()
+	cb, res, err := d.acquireCommandBufferLocked()
 	if err != nil {
 		d.recordVKResult("vkAllocateCommandBuffers(transfer)", res)
 		return false
@@ -179,10 +179,29 @@ func (d *Device) discardPendingTransferLocked() {
 	pt.refs = pt.refs[:0]
 }
 
-func (d *Device) sealPendingTransferLocked() (transferCmd *cmdBufRes, initTex []*imageRes, ok bool) {
+type sealedTransfer struct {
+	vkCB uintptr
+	refs []refCountedRes
+}
+
+func (d *Device) hasPendingTransferLocked() bool {
+	return d.pendingTransfer.recording && d.pendingTransfer.vkCB != 0
+}
+
+func (d *Device) releaseSealedTransferLocked(tr sealedTransfer) {
+	if tr.vkCB != 0 {
+		d.freeOrQuarantineCBLocked(tr.vkCB)
+	}
+	for i, r := range tr.refs {
+		tr.refs[i] = nil
+		d.releaseRefLocked(r)
+	}
+}
+
+func (d *Device) sealPendingTransferLocked() (sealed sealedTransfer, initTex []*imageRes, hasTransfer, ok bool) {
 	pt := &d.pendingTransfer
 	if !pt.recording || pt.vkCB == 0 {
-		return nil, nil, true
+		return sealedTransfer{}, nil, false, true
 	}
 	for tex := range pt.dirtyDstTextures {
 		dstStage, dstAccess := usageDstSync(tex.usage)
@@ -197,58 +216,80 @@ func (d *Device) sealPendingTransferLocked() (transferCmd *cmdBufRes, initTex []
 			dstAccess,
 		) {
 			d.discardPendingTransferLocked()
-			return nil, nil, false
+			return sealedTransfer{}, nil, false, false
 		}
 	}
 	if res := d.devFn.endCommandBuffer(pt.vkCB); res != vkSuccess {
 		d.recordVKResult("vkEndCommandBuffer(transfer)", res)
 		d.discardPendingTransferLocked()
-		return nil, nil, false
+		return sealedTransfer{}, nil, false, false
 	}
 	for tex := range pt.recordingLayouts {
 		if tex.execLayout == vkImageLayoutUndefined {
 			initTex = append(initTex, tex)
 		}
 	}
-	transferCmd = &cmdBufRes{
-		vkCB:      pt.vkCB,
-		submitted: true,
-		refs:      slices.Clone(pt.refs),
-		refsCount: 1,
+	sealed = sealedTransfer{
+		vkCB: pt.vkCB,
+		refs: slices.Clone(pt.refs),
 	}
-	// Ownership of pt.vkCB and pt.refs transfers into transferCmd.
+	// Ownership of pt.vkCB and pt.refs transfers into sealed.
 	pt.vkCB = 0
 	pt.recording = false
 	clear(pt.dirtyDstTextures)
 	clear(pt.recordingLayouts)
 	clear(pt.refs)
 	pt.refs = pt.refs[:0]
-	return transferCmd, initTex, true
+	return sealed, initTex, true, true
 }
 
-// WriteBuffer copies data into a host-mapped buffer and flushes non-coherent ranges.
-func (d *Device) WriteBuffer(buffer webgpu.Buffer, offset uint64, data []byte) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.unusableLocked() {
-		return
-	}
+func (d *Device) validateWriteBufferArgsLocked(buffer webgpu.Buffer, offset, n uint64) (*bufferRes, bool) {
 	buf, ok := lookup[*bufferRes](d, uint64(buffer), "WriteBuffer")
 	if !ok {
-		return
+		return nil, false
 	}
 	if buf.mappedCount > 0 {
 		d.failValidation("WriteBuffer buffer %d is currently mapped", buffer)
-		return
+		return nil, false
 	}
 	if buf.usage&webgpu.BufferUsageCopyDestination == 0 {
 		d.failValidation("WriteBuffer buffer %d lacks BufferUsageCopyDestination", buffer)
-		return
+		return nil, false
 	}
-	n := uint64(len(data))
 	if offset > buf.size || n > buf.size-offset {
 		d.failValidation("WriteBuffer range [%d, +%d) exceeds buffer size %d", offset, n, buf.size)
+		return nil, false
+	}
+	return buf, true
+}
+
+// WriteBuffer waits outside d.mu until prior submissions referencing buffer
+// retire, copies data into its host-mapped range, and flushes non-coherent pages.
+func (d *Device) WriteBuffer(buffer webgpu.Buffer, offset uint64, data []byte) {
+	n := uint64(len(data))
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.reapCompletedLocked()
+	if d.unusableLocked() {
 		return
+	}
+	buf, ok := d.validateWriteBufferArgsLocked(buffer, offset, n)
+	if !ok {
+		return
+	}
+	for buf.lastSubmitSeq > d.CompletedSeq() {
+		target := buf.lastSubmitSeq
+		d.mu.Unlock()
+		d.waitForSeq(target)
+		d.mu.Lock()
+		d.reapCompletedLocked()
+		if d.unusableLocked() {
+			return
+		}
+		buf, ok = d.validateWriteBufferArgsLocked(buffer, offset, n)
+		if !ok {
+			return
+		}
 	}
 	if n == 0 {
 		return
@@ -296,6 +337,7 @@ func (d *Device) computeStagingPitchLocked(tex *imageRes, width, height uint32) 
 func (d *Device) WriteTexture(destination webgpu.TextureCopy, data []byte, layout webgpu.TextureDataLayout, size webgpu.Extent3D) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.reapCompletedLocked()
 	if d.unusableLocked() {
 		return
 	}
@@ -404,14 +446,16 @@ func (d *Device) fillStagingRowsLocked(staging *bufferRes, data []byte, offset, 
 	return true
 }
 
-// CreateCommandEncoder allocates and begins a primary one-time Vulkan command buffer.
+// CreateCommandEncoder allocates (or reuses a retired healthy CB) and begins
+// a primary one-time Vulkan command buffer.
 func (d *Device) CreateCommandEncoder() webgpu.CommandEncoder {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.reapCompletedLocked()
 	if d.unusableLocked() {
 		return 0
 	}
-	cb, res, err := d.vkAllocOneCommandBufferLocked()
+	cb, res, err := d.acquireCommandBufferLocked()
 	if err != nil {
 		d.recordVKResult("vkAllocateCommandBuffers", res)
 		return 0
@@ -1137,99 +1181,190 @@ func (d *Device) cmdReferencesMappedBufferLocked(cmd *cmdBufRes) bool {
 	return false
 }
 
-// Submit seals pendingTransfer, submits [transferCB, userCB] to the graphics
-// queue under the K=1 fence, and waits synchronously until completion or fault.
-func (d *Device) Submit(command webgpu.CommandBuffer) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.unusableLocked() {
-		return
-	}
-	var cmd *cmdBufRes
-	if command != 0 {
-		var ok bool
-		cmd, ok = lookup[*cmdBufRes](d, uint64(command), "Submit")
-		if !ok {
-			return
-		}
-		if cmd.submitted {
-			d.failValidation("Submit command buffer %d more than once", command)
-			return
-		}
-		if d.cmdReferencesMappedBufferLocked(cmd) {
-			d.failValidation("Submit command buffer %d references currently mapped buffer", command)
-			return
-		}
-	}
-
-	transferCmd, initTex, ok := d.sealPendingTransferLocked()
+func (d *Device) validateSubmitCommandLocked(command webgpu.CommandBuffer) (*cmdBufRes, bool) {
+	cmd, ok := lookup[*cmdBufRes](d, uint64(command), "Submit")
 	if !ok {
-		return
+		return nil, false
 	}
-	if transferCmd == nil && cmd == nil {
-		return
+	if cmd.submitted {
+		d.failValidation("Submit command buffer %d more than once", command)
+		return nil, false
 	}
+	if d.cmdReferencesMappedBufferLocked(cmd) {
+		d.failValidation("Submit command buffer %d references currently mapped buffer", command)
+		return nil, false
+	}
+	return cmd, true
+}
 
+func markSubmittedBuffers(refs []refCountedRes, seq uint64) {
+	for _, r := range refs {
+		switch res := r.(type) {
+		case *bufferRes:
+			if seq > res.lastSubmitSeq {
+				res.lastSubmitSeq = seq
+			}
+		case *bindGroupRes:
+			for i := range res.entries {
+				if b := res.entries[i].buf; b != nil && seq > b.lastSubmitSeq {
+					b.lastSubmitSeq = seq
+				}
+			}
+		}
+	}
+}
+
+func (d *Device) submitSealedLocked(tr sealedTransfer, hasTransfer bool, cmd *cmdBufRes, initTex []*imageRes) {
 	var cbsBuf [2]uintptr
 	cbs := cbsBuf[:0]
-	if transferCmd != nil {
-		cbs = append(cbs, transferCmd.vkCB)
+	if hasTransfer {
+		cbs = append(cbs, tr.vkCB)
 	}
 	if cmd != nil {
 		cbs = append(cbs, cmd.vkCB)
 	}
 
-	res := d.vkQueueSubmitLocked(cbs, d.k1Slot.submitFence)
+	nextSeq := d.timeline.lastSubmitSeq.Load() + 1
+	res := d.vkQueueSubmitTimelineLocked(cbs, d.timeline.timelineSem, nextSeq)
 	if res != vkSuccess {
 		d.recordVKResult("vkQueueSubmit", res)
-		if transferCmd != nil {
-			d.releaseRefLocked(transferCmd)
+		if hasTransfer {
+			d.releaseSealedTransferLocked(tr)
 		}
+		// User cmdBufRes stays unsubmitted with its original vkCB and refs ownership.
 		return
 	}
 
-	d.k1Slot.inFlightFencePending = true
-	if transferCmd != nil {
-		d.k1Slot.inFlightCmds = append(d.k1Slot.inFlightCmds, transferCmd)
+	slot := inFlightSlot{seq: nextSeq}
+	if hasTransfer {
+		slot.transferCB = tr.vkCB
+		slot.refs = append(slot.refs, tr.refs...)
+		clear(tr.refs)
 	}
 	if cmd != nil {
-		cmd.submitted = true
-		d.retainRefLocked(cmd)
-		d.k1Slot.inFlightCmds = append(d.k1Slot.inFlightCmds, cmd)
+		// Transfer single CB and reference ownership to the in-flight slot and
+		// demote cmdBufRes into an ownerless submitted tombstone.
+		slot.userCB = cmd.vkCB
+		cmd.vkCB = 0
+		slot.refs = append(slot.refs, cmd.refs...)
+		clear(cmd.refs)
+		cmd.refs = nil
 		for _, tex := range cmd.rtTouched {
 			if tex.execLayout == vkImageLayoutUndefined {
 				initTex = append(initTex, tex)
 			}
 		}
+		clear(cmd.rtTouched)
+		cmd.rtTouched = nil
+		cmd.submitted = true
 	}
+
+	markSubmittedBuffers(slot.refs, nextSeq)
+	// Per D4584, image layouts transition in single-queue submission order once
+	// vkQueueSubmit succeeds so later frames in flight never emit oldLayout=UNDEFINED.
 	for _, tex := range initTex {
-		if !slices.Contains(d.k1Slot.inFlightInitTextures, tex) {
-			d.retainRefLocked(tex)
-			d.k1Slot.inFlightInitTextures = append(d.k1Slot.inFlightInitTextures, tex)
+		if tex != nil && tex.execLayout == vkImageLayoutUndefined {
+			tex.execLayout = tex.steadyLayout
 		}
 	}
 
-	waitRes := d.vkWaitSubmitFenceLocked()
-	if waitRes == vkSuccess {
-		d.drainInFlightLocked(true)
-		return
+	d.submitRing.inFlight.push(slot)
+	if d.timeline.afterQueueSubmitHook != nil {
+		d.timeline.afterQueueSubmitHook(nextSeq)
 	}
-	d.recordVKResult("vkWaitForFences", waitRes)
-	if waitRes == vkErrorDeviceLost {
-		d.drainInFlightLocked(false)
-		return
-	}
-	pollRes := d.pollFenceUntilDoneLocked()
-	if isTerminalFenceResult(pollRes) {
-		if pollRes == vkErrorDeviceLost {
-			d.recordVKResult("vkGetFenceStatus", pollRes)
-		}
-		d.drainInFlightLocked(pollRes == vkSuccess)
-	}
+	d.timeline.lastSubmitSeq.Store(nextSeq)
+	// Wake the completer only; Wakeup() is signaled once CompletedSeq advances.
+	d.broadcastWaiters()
 }
 
-// MapRead synchronously borrows a host-readback buffer range and invokes done
-// exactly once outside d.mu, holding a strong ref until done exits (including panic).
+// Submit waits outside d.mu if all in-flight slots are full, seals
+// pendingTransfer, submits [transferCB, userCB] signaling timelineSem = nextSeq,
+// transfers CB/ref ownership into the ring on success, and leaves user
+// cmdBufRes untouched on failure.
+func (d *Device) Submit(command webgpu.CommandBuffer) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.reapCompletedLocked()
+	if d.unusableLocked() {
+		return
+	}
+	if command == 0 && !d.hasPendingTransferLocked() {
+		return
+	}
+	var cmd *cmdBufRes
+	if command != 0 {
+		var ok bool
+		cmd, ok = d.validateSubmitCommandLocked(command)
+		if !ok {
+			return
+		}
+	}
+	for d.submitRing.inFlight.count >= d.submitRing.inFlight.cap {
+		oldestSeq := d.submitRing.inFlight.oldestSeq()
+		d.mu.Unlock()
+		d.waitForSeq(oldestSeq)
+		d.mu.Lock()
+		d.reapCompletedLocked()
+		if d.unusableLocked() {
+			return
+		}
+		if command == 0 && !d.hasPendingTransferLocked() {
+			return
+		}
+		if command != 0 {
+			var ok bool
+			cmd, ok = d.validateSubmitCommandLocked(command)
+			if !ok {
+				return
+			}
+		}
+	}
+
+	sealed, initTex, hasTransfer, ok := d.sealPendingTransferLocked()
+	if !ok {
+		return
+	}
+	if !hasTransfer && cmd == nil {
+		return
+	}
+	d.submitSealedLocked(sealed, hasTransfer, cmd, initTex)
+}
+
+func (d *Device) validateMapReadLocked(buffer webgpu.Buffer, offset, size uint64) (*bufferRes, uint64, error) {
+	if d.closeState.Load() != uint32(deviceOpen) {
+		return nil, 0, webgpu.WrapStage(webgpu.StageDevice, errors.New("vulkannative: MapRead on closed device"))
+	}
+	if d.isQuarantinedLocked() {
+		if err := d.Fault(); err != nil {
+			return nil, 0, err
+		}
+		return nil, 0, webgpu.WrapStage(webgpu.StageDevice, errors.New("vulkannative: MapRead blocked while submission is quarantined"))
+	}
+	if d.isFaulted() {
+		return nil, 0, d.Fault()
+	}
+	buf, ok := lookup[*bufferRes](d, uint64(buffer), "MapRead")
+	if !ok {
+		return nil, 0, d.Fault()
+	}
+	if buf.usage&webgpu.BufferUsageMapRead == 0 {
+		d.failValidation("MapRead buffer %d lacks BufferUsageMapRead", buffer)
+		return nil, 0, d.Fault()
+	}
+	if buf.mappedCount > 0 {
+		d.failValidation("MapRead buffer %d is already mapped", buffer)
+		return nil, 0, d.Fault()
+	}
+	readLen, ok := d.validateBufferRangeLocked("MapRead", buf.size, offset, size, true)
+	if !ok {
+		return nil, 0, d.Fault()
+	}
+	return buf, readLen, nil
+}
+
+// MapRead waits outside d.mu until prior submissions referencing buffer retire,
+// invalidates non-coherent ranges, and invokes done exactly once outside d.mu
+// while holding a strong reference until done exits (including panic).
 func (d *Device) MapRead(buffer webgpu.Buffer, offset, size uint64, done func([]byte, error)) {
 	if done == nil {
 		return
@@ -1239,37 +1374,23 @@ func (d *Device) MapRead(buffer webgpu.Buffer, offset, size uint64, done func([]
 		d.mu.Unlock()
 		done(nil, err)
 	}
-	if d.closeState.Load() != uint32(deviceOpen) {
-		failLocked(webgpu.WrapStage(webgpu.StageDevice, errors.New("vulkannative: MapRead on closed device")))
+	d.reapCompletedLocked()
+	buf, readLen, err := d.validateMapReadLocked(buffer, offset, size)
+	if err != nil {
+		failLocked(err)
 		return
 	}
-	if d.k1Slot.inFlightFencePending {
-		failLocked(webgpu.WrapStage(webgpu.StageDevice, errors.New("vulkannative: MapRead blocked while submission fence is pending")))
-		return
-	}
-	if d.isFaulted() {
-		failLocked(d.Fault())
-		return
-	}
-	buf, ok := lookup[*bufferRes](d, uint64(buffer), "MapRead")
-	if !ok {
-		failLocked(d.Fault())
-		return
-	}
-	if buf.usage&webgpu.BufferUsageMapRead == 0 {
-		d.failValidation("MapRead buffer %d lacks BufferUsageMapRead", buffer)
-		failLocked(d.Fault())
-		return
-	}
-	if buf.mappedCount > 0 {
-		d.failValidation("MapRead buffer %d is already mapped", buffer)
-		failLocked(d.Fault())
-		return
-	}
-	readLen, ok := d.validateBufferRangeLocked("MapRead", buf.size, offset, size, true)
-	if !ok {
-		failLocked(d.Fault())
-		return
+	for buf.lastSubmitSeq > d.CompletedSeq() {
+		target := buf.lastSubmitSeq
+		d.mu.Unlock()
+		d.waitForSeq(target)
+		d.mu.Lock()
+		d.reapCompletedLocked()
+		buf, readLen, err = d.validateMapReadLocked(buffer, offset, size)
+		if err != nil {
+			failLocked(err)
+			return
+		}
 	}
 
 	view := []byte{}
@@ -1532,6 +1653,47 @@ func (d *Device) cmdBindOneVertexBufferLocked(cb uintptr, buf, offset uint64) bo
 	*offPtr = offset
 	d.devFn.cmdBindVertexBuffers(cb, 0, 1, bufAddr, offAddr)
 	return true
+}
+
+func (d *Device) vkQueueSubmitTimelineLocked(cbs []uintptr, timelineSem, signalVal uint64) int32 {
+	defer d.scratch.reset()
+	cCBs, cbsAddr, err := allocSlice[uintptr](d.scratch, len(cbs))
+	if err != nil {
+		return vkErrorOutOfHostMemory
+	}
+	copy(cCBs, cbs)
+	semPtr, semAddr, err := allocStruct[uint64](d.scratch)
+	if err != nil {
+		return vkErrorOutOfHostMemory
+	}
+	*semPtr = timelineSem
+	valPtr, valAddr, err := allocStruct[uint64](d.scratch)
+	if err != nil {
+		return vkErrorOutOfHostMemory
+	}
+	*valPtr = signalVal
+	tlInfo, tlInfoAddr, err := allocStruct[vkTimelineSemaphoreSubmitInfo](d.scratch)
+	if err != nil {
+		return vkErrorOutOfHostMemory
+	}
+	*tlInfo = vkTimelineSemaphoreSubmitInfo{
+		sType:                     vkStructureTypeTimelineSemaphoreSubmitInfo,
+		signalSemaphoreValueCount: 1,
+		pSignalSemaphoreValues:    valAddr,
+	}
+	si, siAddr, err := allocStruct[vkSubmitInfo](d.scratch)
+	if err != nil {
+		return vkErrorOutOfHostMemory
+	}
+	*si = vkSubmitInfo{
+		sType:                vkStructureTypeSubmitInfo,
+		pNext:                tlInfoAddr,
+		commandBufferCount:   uint32(len(cbs)),
+		pCommandBuffers:      cbsAddr,
+		signalSemaphoreCount: 1,
+		pSignalSemaphores:    semAddr,
+	}
+	return d.devFn.queueSubmit(d.queue, 1, siAddr, 0)
 }
 
 func (d *Device) vkQueueSubmitLocked(cbs []uintptr, fence uint64) int32 {

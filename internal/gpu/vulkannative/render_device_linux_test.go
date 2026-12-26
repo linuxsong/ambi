@@ -750,9 +750,22 @@ func TestLavapipeSyncValMissingBarrierNegativeSelfTest(t *testing.T) {
 	// Deliberately omit the WAW barrier between the two copies to the same image.
 	dev.cmdCopyBufferToImageLocked(cb, staging.vkBuf, img.vkImg, 0, webgpu.Origin3D{}, webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1})
 	_ = dev.devFn.endCommandBuffer(cb)
-	_ = dev.vkQueueSubmitLocked([]uintptr{cb}, dev.k1Slot.submitFence)
-	_ = dev.vkWaitSubmitFenceLocked()
-	_ = dev.vkResetSubmitFenceLocked()
+	var testFence uint64
+	dev.scratch.reset()
+	fInfo, fInfoAddr, _ := allocStruct[vkFenceCreateInfo](dev.scratch)
+	*fInfo = vkFenceCreateInfo{sType: vkStructureTypeFenceCreateInfo}
+	fOut, fOutAddr, _ := allocStruct[uint64](dev.scratch)
+	if res := dev.devFn.createFence(dev.device, fInfoAddr, fOutAddr); res != vkSuccess {
+		dev.mu.Unlock()
+		t.Fatalf("createFence failed: %d", res)
+	}
+	testFence = *fOut
+	_ = dev.vkQueueSubmitLocked([]uintptr{cb}, testFence)
+	dev.scratch.reset()
+	fPtr, fAddr, _ := allocStruct[uint64](dev.scratch)
+	*fPtr = testFence
+	_ = dev.devFn.waitForFences(dev.device, 1, fAddr, vkTrue, ^uint64(0))
+	dev.devFn.destroyFence(dev.device, testFence)
 	dev.vkFreeOneCommandBufferLocked(cb)
 	dev.releaseRefLocked(staging)
 	dev.mu.Unlock()
@@ -783,8 +796,9 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 		return dev
 	}
 
-	t.Run("wait_oom_then_poll_success_drains_keeps_fault", func(t *testing.T) {
+	t.Run("wait_idle_oom_then_poll_success_drains_keeps_fault", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
+		fake.semManual = true
 		dev := openFake(fake)
 		defer dev.Close()
 		tex := dev.CreateTexture(webgpu.TextureDescriptor{
@@ -797,31 +811,42 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 			webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1})
 		texRes := dev.handles[uint64(tex)].(*imageRes)
 
-		fake.failWaitForFences = vkErrorOutOfDeviceMemory
+		dev.Submit(0)
+		// Per D4584, execLayout advances on vkQueueSubmit == VK_SUCCESS before completion.
+		if texRes.execLayout != texRes.steadyLayout || dev.submitRing.inFlight.count != 1 {
+			t.Fatalf("after submit: layout=%d want=%d inFlight=%d",
+				texRes.execLayout, texRes.steadyLayout, dev.submitRing.inFlight.count)
+		}
+
+		fake.setFailWaitIdle(vkErrorOutOfDeviceMemory)
 		polls := 0
-		dev.k1Slot.pollStatusHook = func(uint64) int32 {
+		dev.mu.Lock()
+		dev.timeline.pollCounterHook = func(uint64) (uint64, int32) {
 			polls++
 			if polls == 1 {
-				return vkNotReady
+				return 0, vkSuccess
 			}
-			return vkSuccess
+			return 1, vkSuccess
 		}
 		now := time.Unix(0, 0)
-		dev.k1Slot.nowHook = func() time.Time { return now }
-		dev.k1Slot.sleepHook = func(d time.Duration) { now = now.Add(d) }
+		dev.timeline.nowHook = func() time.Time { return now }
+		dev.timeline.sleepHook = func(d time.Duration) { now = now.Add(d) }
+		dev.mu.Unlock()
 
-		dev.Submit(0)
-		if dev.Fault() == nil || dev.DeviceLost() || dev.k1Slot.inFlightFencePending {
-			t.Fatalf("unexpected state after poll success: fault=%v lost=%v pending=%v", dev.Fault(), dev.DeviceLost(), dev.k1Slot.inFlightFencePending)
+		dev.WaitIdle()
+		if dev.Fault() == nil || dev.DeviceLost() || dev.submitRing.unresolvedInFlight || dev.submitRing.inFlight.count != 0 {
+			t.Fatalf("unexpected state after poll success: fault=%v lost=%v unresolved=%v inFlight=%d",
+				dev.Fault(), dev.DeviceLost(), dev.submitRing.unresolvedInFlight, dev.submitRing.inFlight.count)
 		}
-		if texRes.execLayout != texRes.steadyLayout || polls != 2 {
-			t.Fatalf("expected steadyLayout advance and 2 polls, got layout=%d polls=%d", texRes.execLayout, polls)
+		if dev.CompletedSeq() != 1 || polls != 2 {
+			t.Fatalf("expected completed=1 and 2 polls, got completed=%d polls=%d", dev.CompletedSeq(), polls)
 		}
 		dev.ReleaseTexture(tex)
 	})
 
-	t.Run("wait_oom_then_poll_device_lost_no_reset_no_layout_advance", func(t *testing.T) {
+	t.Run("wait_idle_oom_then_poll_device_lost_no_completed_advance", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
+		fake.semManual = true
 		dev := openFake(fake)
 		defer dev.Close()
 		tex := dev.CreateTexture(webgpu.TextureDescriptor{
@@ -834,19 +859,26 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 			webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1})
 		texRes := dev.handles[uint64(tex)].(*imageRes)
 
-		fake.failWaitForFences = vkErrorOutOfHostMemory
-		fake.failResetFences = vkErrorOutOfDeviceMemory
-		dev.k1Slot.pollStatusHook = func(uint64) int32 { return vkErrorDeviceLost }
 		dev.Submit(0)
-		if !dev.DeviceLost() || dev.k1Slot.inFlightFencePending || texRes.execLayout != vkImageLayoutUndefined || fake.resetFencesCalls != 0 {
-			t.Fatalf("unexpected state after poll DEVICE_LOST: lost=%v pending=%v layout=%d resetFencesCalls=%d",
-				dev.DeviceLost(), dev.k1Slot.inFlightFencePending, texRes.execLayout, fake.resetFencesCalls)
+		if texRes.execLayout != texRes.steadyLayout {
+			t.Fatalf("expected execLayout advanced on submit success, got %d", texRes.execLayout)
+		}
+
+		fake.setFailWaitIdle(vkErrorOutOfHostMemory)
+		dev.mu.Lock()
+		dev.timeline.pollCounterHook = func(uint64) (uint64, int32) { return 99, vkErrorDeviceLost }
+		dev.mu.Unlock()
+		dev.WaitIdle()
+		if !dev.DeviceLost() || dev.CompletedSeq() != 0 {
+			t.Fatalf("unexpected state after poll DEVICE_LOST: lost=%v completed=%d",
+				dev.DeviceLost(), dev.CompletedSeq())
 		}
 		dev.ReleaseTexture(tex)
 	})
 
 	t.Run("indeterminate_poll_quarantine_then_waitidle_drains_keeps_fault", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
+		fake.semManual = true
 		dev := openFake(fake)
 		defer dev.Close()
 
@@ -860,58 +892,61 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 		dev.ReleaseCommandEncoder(enc)
 		orphanEnc := dev.CreateCommandEncoder()
 
-		fake.failWaitForFences = vkErrorOutOfDeviceMemory
-		dev.k1Slot.pollStatusHook = func(uint64) int32 { return vkErrorUnknown }
-		now := time.Unix(0, 0)
-		dev.k1Slot.nowHook = func() time.Time { return now }
-		dev.k1Slot.sleepHook = func(d time.Duration) { now = now.Add(d) }
-
 		dev.Submit(cb)
-		if !dev.k1Slot.inFlightFencePending || dev.Fault() == nil || dev.DeviceLost() {
-			t.Fatalf("expected indeterminate pending fence: pending=%v fault=%v lost=%v",
-				dev.k1Slot.inFlightFencePending, dev.Fault(), dev.DeviceLost())
+		fake.setFailWaitIdle(vkErrorOutOfDeviceMemory)
+		dev.mu.Lock()
+		dev.timeline.pollCounterHook = func(uint64) (uint64, int32) { return 0, vkErrorUnknown }
+		now := time.Unix(0, 0)
+		dev.timeline.nowHook = func() time.Time { return now }
+		dev.timeline.sleepHook = func(d time.Duration) { now = now.Add(d) }
+		dev.mu.Unlock()
+
+		dev.WaitIdle()
+		if !dev.submitRing.unresolvedInFlight || dev.Fault() == nil || dev.DeviceLost() {
+			t.Fatalf("expected indeterminate quarantine: unresolved=%v fault=%v lost=%v",
+				dev.submitRing.unresolvedInFlight, dev.Fault(), dev.DeviceLost())
 		}
 
-		// Releasing while pending must keep cmdBufRes retained by inFlightCmds
-		// (never double-queued into quarantineCBs), quarantine tex in
-		// retiredQuarantine, and quarantine orphan encoder CB solely in
-		// quarantineCBs. Also verify a zero-ref cmdBufRes enters only
-		// retiredQuarantine and never quarantineCBs.
+		// Releasing while unresolved must keep submitted CB owned by inFlight
+		// (cmdBufRes is an ownerless tombstone), quarantine tex in retiredQuarantine,
+		// and quarantine orphan encoder CB solely in quarantineCBs.
 		texRes := dev.handles[uint64(tex)].(*imageRes)
+		dev.mu.Lock()
 		beforeFree := fake.freeCBCalls
 		beforeFreeMem := fake.freeMemCalls
 		beforeDestroyImg := fake.destroyImageCalls
 		beforeDestroyBuf := fake.destroyBufferCalls
+		dev.mu.Unlock()
 		dev.ReleaseCommandBuffer(cb)
 		dev.ReleaseTexture(tex)
 		dev.ReleaseCommandEncoder(orphanEnc)
 		if fake.freeCBCalls != beforeFree || fake.freeMemCalls != beforeFreeMem ||
 			fake.destroyImageCalls != beforeDestroyImg || fake.destroyBufferCalls != beforeDestroyBuf {
-			t.Fatalf("destroyed native resources while fence indeterminate: freeCB %d->%d freeMem %d->%d destroyImg %d->%d destroyBuf %d->%d",
+			t.Fatalf("destroyed native resources while quarantined: freeCB %d->%d freeMem %d->%d destroyImg %d->%d destroyBuf %d->%d",
 				beforeFree, fake.freeCBCalls, beforeFreeMem, fake.freeMemCalls,
 				beforeDestroyImg, fake.destroyImageCalls, beforeDestroyBuf, fake.destroyBufferCalls)
 		}
-		if len(dev.k1Slot.inFlightCmds) != 1 || len(dev.k1Slot.quarantineCBs) != 1 || len(dev.k1Slot.retiredQuarantine) != 1 {
+		if dev.submitRing.inFlight.count != 1 || len(dev.submitRing.quarantineCBs) != 1 || len(dev.submitRing.retiredQuarantine) != 1 {
 			t.Fatalf("unexpected quarantine counts: inFlight=%d orphanCBs=%d retired=%d",
-				len(dev.k1Slot.inFlightCmds), len(dev.k1Slot.quarantineCBs), len(dev.k1Slot.retiredQuarantine))
+				dev.submitRing.inFlight.count, len(dev.submitRing.quarantineCBs), len(dev.submitRing.retiredQuarantine))
 		}
 		dev.mu.Lock()
 		child := &bufferRes{vkBuf: 9999, refs: 1}
 		qCmd := &cmdBufRes{vkCB: 8888, refs: []refCountedRes{child}, refsCount: 1}
 		dev.releaseRefLocked(qCmd)
 		dev.mu.Unlock()
-		if len(dev.k1Slot.quarantineCBs) != 1 || len(dev.k1Slot.retiredQuarantine) != 2 || child.refs != 1 {
+		if len(dev.submitRing.quarantineCBs) != 1 || len(dev.submitRing.retiredQuarantine) != 2 || child.refs != 1 {
 			t.Fatalf("cmdBufRes quarantine violated single-channel DAG rule: orphanCBs=%d retired=%d child.refs=%d",
-				len(dev.k1Slot.quarantineCBs), len(dev.k1Slot.retiredQuarantine), child.refs)
+				len(dev.submitRing.quarantineCBs), len(dev.submitRing.retiredQuarantine), child.refs)
 		}
 
 		// WaitIdle succeeds and drains quarantine without clearing sticky fault.
 		stickyFault := dev.Fault()
-		fake.failWaitIdle = vkSuccess
+		fake.setFailWaitIdle(vkSuccess)
 		dev.WaitIdle()
-		if dev.k1Slot.inFlightFencePending || len(dev.k1Slot.inFlightCmds) != 0 || len(dev.k1Slot.quarantineCBs) != 0 || len(dev.k1Slot.retiredQuarantine) != 0 {
-			t.Fatalf("WaitIdle did not drain k1Slot: pending=%v cmds=%d cbs=%d ret=%d",
-				dev.k1Slot.inFlightFencePending, len(dev.k1Slot.inFlightCmds), len(dev.k1Slot.quarantineCBs), len(dev.k1Slot.retiredQuarantine))
+		if dev.submitRing.unresolvedInFlight || dev.submitRing.inFlight.count != 0 || len(dev.submitRing.quarantineCBs) != 0 || len(dev.submitRing.retiredQuarantine) != 0 {
+			t.Fatalf("WaitIdle did not drain submitRing: unresolved=%v inFlight=%d cbs=%d ret=%d",
+				dev.submitRing.unresolvedInFlight, dev.submitRing.inFlight.count, len(dev.submitRing.quarantineCBs), len(dev.submitRing.retiredQuarantine))
 		}
 		if fake.destroyImageCalls != beforeDestroyImg+1 || fake.destroyBufferCalls != beforeDestroyBuf+1 || fake.freeCBCalls != beforeFree+3 {
 			t.Fatalf("WaitIdle did not destroy quarantined resources: destroyImg=%d(+%d) destroyBuf=%d(+%d) freeCB=%d(+%d)",
@@ -933,8 +968,9 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 		}
 	})
 
-	t.Run("close_with_pending_fence_and_device_lost_drains_without_orphan", func(t *testing.T) {
+	t.Run("close_with_pending_submission_and_device_lost_drains_without_orphan", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
+		fake.semManual = true
 		dev := openFake(fake)
 		tex := dev.CreateTexture(webgpu.TextureDescriptor{
 			Usage:  webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding,
@@ -945,49 +981,54 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 		cb := dev.Finish(enc)
 		dev.ReleaseCommandEncoder(enc)
 
-		fake.failWaitForFences = vkErrorOutOfDeviceMemory
-		dev.k1Slot.pollStatusHook = func(uint64) int32 { return vkErrorUnknown }
-		now := time.Unix(0, 0)
-		dev.k1Slot.nowHook = func() time.Time { return now }
-		dev.k1Slot.sleepHook = func(d time.Duration) { now = now.Add(d) }
-
 		dev.Submit(cb)
+		fake.setFailWaitIdle(vkErrorOutOfDeviceMemory)
+		dev.mu.Lock()
+		dev.timeline.pollCounterHook = func(uint64) (uint64, int32) { return 0, vkErrorUnknown }
+		now := time.Unix(0, 0)
+		dev.timeline.nowHook = func() time.Time { return now }
+		dev.timeline.sleepHook = func(d time.Duration) { now = now.Add(d) }
+		dev.mu.Unlock()
+		dev.WaitIdle()
+
 		dev.ReleaseCommandBuffer(cb)
 		dev.ReleaseTexture(tex)
-		if !dev.k1Slot.inFlightFencePending {
-			t.Fatal("expected pending fence after OOM and unknown poll")
+		if !dev.submitRing.unresolvedInFlight {
+			t.Fatal("expected unresolvedInFlight after OOM and unknown poll")
 		}
 		beforeDestroyImg := fake.destroyImageCalls
 		beforeFreeCB := fake.freeCBCalls
-		beforeReset := fake.resetFencesCalls
 		dev.recordDeviceLost(errors.New("lost while pending"))
 		dev.Close()
-		if dev.k1Slot.teardownAbortedInFlight || dev.k1Slot.inFlightFencePending || dev.closeState.Load() != uint32(deviceClosed) {
-			t.Fatalf("expected drain without orphan on lost Close: aborted=%v pending=%v closeState=%d",
-				dev.k1Slot.teardownAbortedInFlight, dev.k1Slot.inFlightFencePending, dev.closeState.Load())
+		if dev.submitRing.completerOrphaned || dev.submitRing.unresolvedInFlight || dev.closeState.Load() != uint32(deviceClosed) {
+			t.Fatalf("expected drain without orphan on lost Close: orphaned=%v unresolved=%v closeState=%d",
+				dev.submitRing.completerOrphaned, dev.submitRing.unresolvedInFlight, dev.closeState.Load())
 		}
-		if fake.destroyImageCalls != beforeDestroyImg+1 || fake.freeCBCalls != beforeFreeCB+1 || fake.resetFencesCalls != beforeReset || fake.destroyDeviceCalls != 1 {
-			t.Fatalf("unexpected teardown counts on lost Close: destroyImg=%d freeCB=%d resetFences=%d destroyDev=%d",
-				fake.destroyImageCalls-beforeDestroyImg, fake.freeCBCalls-beforeFreeCB, fake.resetFencesCalls-beforeReset, fake.destroyDeviceCalls)
+		if fake.destroyImageCalls != beforeDestroyImg+1 || fake.freeCBCalls != beforeFreeCB+1 || fake.destroyDeviceCalls != 1 {
+			t.Fatalf("unexpected teardown counts on lost Close: destroyImg=%d freeCB=%d destroyDev=%d",
+				fake.destroyImageCalls-beforeDestroyImg, fake.freeCBCalls-beforeFreeCB, fake.destroyDeviceCalls)
 		}
 	})
 
 	t.Run("controlled_orphan_skips_all_vulkan_teardown", func(t *testing.T) {
 		fake := newDefaultFakeVulkan()
+		fake.semManual = true
 		beforeCol := activeDebugCollectorCount()
 		dev := openFake(fake)
 		enc := dev.CreateCommandEncoder()
 		cb := dev.Finish(enc)
 		dev.ReleaseCommandEncoder(enc)
 
-		fake.failWaitForFences = vkErrorOutOfDeviceMemory
-		fake.failWaitIdle = vkErrorUnknown
-		dev.k1Slot.pollStatusHook = func(uint64) int32 { return vkErrorUnknown }
-		now := time.Unix(0, 0)
-		dev.k1Slot.nowHook = func() time.Time { return now }
-		dev.k1Slot.sleepHook = func(d time.Duration) { now = now.Add(d) }
-
 		dev.Submit(cb)
+		fake.setFailWaitIdle(vkErrorUnknown)
+		dev.mu.Lock()
+		dev.timeline.pollCounterHook = func(uint64) (uint64, int32) { return 0, vkErrorUnknown }
+		now := time.Unix(0, 0)
+		dev.timeline.nowHook = func() time.Time { return now }
+		dev.timeline.sleepHook = func(d time.Duration) { now = now.Add(d) }
+		dev.mu.Unlock()
+		dev.WaitIdle()
+
 		fake.freeCBCalls = 0
 		fake.freeMemCalls = 0
 		fake.destroyDeviceCalls = 0
@@ -995,9 +1036,9 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 		fake.destroyPoolCalls = 0
 		dev.Close()
 
-		if !dev.k1Slot.teardownAbortedInFlight || dev.closeState.Load() != uint32(deviceClosed) {
-			t.Fatalf("expected controlled orphan teardown: aborted=%v closeState=%d",
-				dev.k1Slot.teardownAbortedInFlight, dev.closeState.Load())
+		if !dev.submitRing.unresolvedInFlight || dev.closeState.Load() != uint32(deviceClosed) {
+			t.Fatalf("expected controlled orphan teardown: unresolved=%v closeState=%d",
+				dev.submitRing.unresolvedInFlight, dev.closeState.Load())
 		}
 		if fake.freeCBCalls != 0 || fake.freeMemCalls != 0 || fake.destroyDeviceCalls != 0 || fake.destroyInstCalls != 0 || fake.destroyPoolCalls != 0 {
 			t.Fatalf("controlled orphan issued Vulkan destroy calls: cb=%d mem=%d dev=%d inst=%d pool=%d",
@@ -1059,9 +1100,9 @@ func TestQuarantineAndControlledOrphanFakeAPI(t *testing.T) {
 		}
 		fake.failQueueSubmit = vkErrorOutOfDeviceMemory
 		dev.Submit(0)
-		if dev.k1Slot.inFlightFencePending || texRes.execLayout != vkImageLayoutUndefined || dev.pendingTransfer.recording {
-			t.Fatalf("Submit failure leaked pending transfer or advanced layout: pending=%v layout=%d rec=%v",
-				dev.k1Slot.inFlightFencePending, texRes.execLayout, dev.pendingTransfer.recording)
+		if dev.submitRing.inFlight.count != 0 || texRes.execLayout != vkImageLayoutUndefined || dev.pendingTransfer.recording {
+			t.Fatalf("Submit failure leaked pending transfer or advanced layout: inFlight=%d layout=%d rec=%v",
+				dev.submitRing.inFlight.count, texRes.execLayout, dev.pendingTransfer.recording)
 		}
 		dev.ReleaseTexture(tex)
 		dev.ReleaseBuffer(buf)
@@ -1239,28 +1280,7 @@ func TestValidationEdgesFakeAPI(t *testing.T) {
 		}
 	})
 
-	t.Run("drain_reset_fence_failure_and_init_rollback", func(t *testing.T) {
-		fake := newDefaultFakeVulkan()
-		dev, _, err := openWithOptionsWith(
-			func() (vkProbeAPI, error) { return fake, nil },
-			func() (*vkABIScratch, error) { return newVKABIScratch(defaultScratchCap) },
-			OpenOptions{SuppressDiagnosticPrint: true},
-			&bytes.Buffer{},
-			false,
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fake.failResetFences = vkErrorOutOfDeviceMemory
-		dev.mu.Lock()
-		dev.k1Slot.inFlightFencePending = true
-		dev.drainInFlightLocked(true)
-		dev.mu.Unlock()
-		if dev.Fault() == nil || dev.DeviceLost() {
-			t.Fatalf("vkResetFences failure mismatch: fault=%v lost=%v", dev.Fault(), dev.DeviceLost())
-		}
-		dev.Close()
-
+	t.Run("init_rollback_on_create_pool_and_semaphore_failure", func(t *testing.T) {
 		// newVulkanDevice init failure must unwind only its own objects and leave
 		// caller-owned scratch/VkDevice teardown without double-destroy.
 		fakeInit := newDefaultFakeVulkan()
@@ -1273,7 +1293,23 @@ func TestValidationEdgesFakeAPI(t *testing.T) {
 			false,
 		)
 		if initErr == nil || fakeInit.destroyDeviceCalls != 1 {
-			t.Fatalf("init failure rollback mismatch: err=%v destroyDeviceCalls=%d", initErr, fakeInit.destroyDeviceCalls)
+			t.Fatalf("init failure rollback mismatch (pool): err=%v destroyDeviceCalls=%d", initErr, fakeInit.destroyDeviceCalls)
+		}
+
+		// Second semaphore creation failure must destroy first semaphore and command pool.
+		fakeSem := newDefaultFakeVulkan()
+		fakeSem.failCreateSemN = 2
+		fakeSem.failCreateSem = vkErrorOutOfDeviceMemory
+		_, _, semErr := openWithOptionsWith(
+			func() (vkProbeAPI, error) { return fakeSem, nil },
+			func() (*vkABIScratch, error) { return newVKABIScratch(defaultScratchCap) },
+			OpenOptions{SuppressDiagnosticPrint: true},
+			&bytes.Buffer{},
+			false,
+		)
+		if semErr == nil || fakeSem.destroySemCalls != 1 || fakeSem.destroyDeviceCalls != 1 {
+			t.Fatalf("init failure rollback mismatch (sem2): err=%v destroySem=%d destroyDev=%d",
+				semErr, fakeSem.destroySemCalls, fakeSem.destroyDeviceCalls)
 		}
 	})
 

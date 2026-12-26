@@ -211,6 +211,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	defer func() {
 		if !normalReturn {
 			p.tree.pruneDeadRefs()
+			p.tree.pruneDeadTextFieldHosts()
 			p.tree.pruneDeadScrollControllers()
 			p.rollbackScrollFrameMutations(&presentSt)
 		}
@@ -231,6 +232,8 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		presentSt.phase1Refs = st.seenRefs
 		presentSt.phase1RefsPending = true
+		presentSt.phase1TextStates = st.seenTextStates
+		presentSt.phase1TextPending = true
 		presentSt.phase1ScrollControllers = st.seenScrollControllers
 		presentSt.phase1ScrollPending = true
 		if !p.verifyOnly {
@@ -257,6 +260,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		}
 		p.lastFrameNow = p.now
 		p.hasCommittedFrame = true
+		p.commitEditableFrames()
 	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)
@@ -333,7 +337,7 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 		return false
 	}
 	p.layoutResetInPaint = false
-	if root.dirty&(dirtyPaint|subDirtyPaint) == 0 && !p.render.visualStale {
+	if root.dirty&(dirtyPaint|subDirtyPaint) == 0 && !p.render.visualStale && !p.tree.editableNeedsResolve {
 		return false
 	}
 	scale = normalizeScale(scale)
@@ -454,8 +458,12 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 			childViewport = visInner
 		}
 	}
-	if n.kind == kindText {
+	switch n.kind {
+	case kindText:
 		p.paintTextNode(sc, n, scale)
+	case kindEditableText:
+		p.paintEditableTextNode(sc, n, scale)
+	default:
 	}
 	if !skipChildren && len(n.children) > 0 {
 		p.paintNodeChildrenTx(sc, n, nodeTheme, effOpacity, childViewport, scale, tx)
@@ -635,6 +643,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		p.stageSubtreeUnmount(n.children)
 		n.children = nil
 		p.tree.pruneDeadRefs()
+		p.tree.pruneDeadTextFieldHosts()
 		p.tree.pruneDeadScrollControllers()
 		if vp := visualParent(n); vp != nil {
 			p.syncVisualParentChildren(vp)
@@ -698,6 +707,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		p.summarizeNode(p.tree.rootNode(), appTheme, viewport, false)
 		clearWindowRootFallbackDirty(n)
 		p.counters.Layouts++
+		p.resolveEditableInSubtree(n, scale)
 		if fbLID != invalidLayoutID && !viewport.Empty() {
 			if fbErr := p.paintFallbackSubtreeTx(sc, n, th, parentOpacity, viewport, scale, false, Rect{}, tx); fbErr != nil {
 				if errors.Is(fbErr, errOverlayTopologyRestart) {
@@ -716,6 +726,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		p.syncVisualParentChildren(vp)
 		fbClip := origClip.Intersect(targetRect)
 		p.summarizeNode(n, th, fbClip, true)
+		p.resolveEditableInSubtree(n, scale)
 		if !fbClip.Empty() {
 			if fbErr := p.paintFallbackSubtreeTx(sc, n, th, parentOpacity, fbClip, scale, true, targetRect, tx); fbErr != nil {
 				if errors.Is(fbErr, errOverlayTopologyRestart) {
@@ -733,6 +744,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		n.clipRect = Rect{}
 		n.hitExtent = Rect{}
 		p.syncVisualParentChildren(vp)
+		p.resolveEditableInSubtree(n, scale)
 	}
 	if ov != nil {
 		for cur := n.parentPtr; cur != nil && cur != ov; cur = cur.parentPtr {

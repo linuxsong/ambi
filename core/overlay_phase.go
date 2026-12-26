@@ -56,6 +56,7 @@ type overlayScratch struct {
 	frameGKs                   map[GlobalKey]NodeID
 	frameRefs                  map[*Ref]NodeID
 	ovPendingRefs              map[*Ref]NodeID
+	seenTextStates             map[*TextFieldState]NodeID
 	frameScrollControllers     map[*ScrollController]NodeID
 	ovPendingScrollControllers map[*ScrollController]NodeID
 	ovProcessed                map[NodeID]struct{}
@@ -81,6 +82,9 @@ func (s *overlayScratch) ensureMaps() {
 	}
 	if s.ovPendingRefs == nil {
 		s.ovPendingRefs = make(map[*Ref]NodeID)
+	}
+	if s.seenTextStates == nil {
+		s.seenTextStates = make(map[*TextFieldState]NodeID)
 	}
 	if s.frameScrollControllers == nil {
 		s.frameScrollControllers = make(map[*ScrollController]NodeID)
@@ -113,6 +117,7 @@ func (s *overlayScratch) clearAll() {
 	clear(s.frameGKs)
 	clear(s.frameRefs)
 	clear(s.ovPendingRefs)
+	clear(s.seenTextStates)
 	clear(s.frameScrollControllers)
 	clear(s.ovPendingScrollControllers)
 	clear(s.ovProcessed)
@@ -156,6 +161,9 @@ type presentRestartState struct {
 	phase1Refs               map[*Ref]NodeID
 	phase1RefsPending        bool
 	needLiveRefCommit        bool
+	phase1TextStates         map[*TextFieldState]NodeID
+	phase1TextPending        bool
+	needLiveTextCommit       bool
 	phase1ScrollControllers  map[*ScrollController]NodeID
 	phase1ScrollPending      bool
 	needLiveScrollCtrlCommit bool
@@ -288,6 +296,9 @@ func (st *presentRestartState) markNeedLiveRefCommit() {
 	st.needLiveRefCommit = true
 	st.phase1RefsPending = false
 	st.phase1Refs = nil
+	st.needLiveTextCommit = true
+	st.phase1TextPending = false
+	st.phase1TextStates = nil
 }
 
 func (st *presentRestartState) markNeedLiveScrollCtrlCommit() {
@@ -333,6 +344,20 @@ func (p *framePipeline) commitFinalFrameRefs(root *RenderNode, st *presentRestar
 	st.phase1Refs = nil
 }
 
+func (p *framePipeline) commitFinalFrameTextHosts(root *RenderNode, st *presentRestartState) {
+	if st == nil {
+		return
+	}
+	if st.needLiveTextCommit {
+		p.tree.commitLiveTextFieldHosts(root)
+	} else if st.phase1TextPending {
+		p.tree.commitTextFieldHosts(st.phase1TextStates)
+	}
+	st.needLiveTextCommit = false
+	st.phase1TextPending = false
+	st.phase1TextStates = nil
+}
+
 func (p *framePipeline) commitFinalFrameScrollControllers(root *RenderNode, st *presentRestartState) {
 	if st == nil {
 		return
@@ -349,6 +374,7 @@ func (p *framePipeline) commitFinalFrameScrollControllers(root *RenderNode, st *
 
 func (p *framePipeline) commitFinalFrameState(root *RenderNode, st *presentRestartState) {
 	p.commitFinalFrameRefs(root, st)
+	p.commitFinalFrameTextHosts(root, st)
 	p.commitFinalFrameScrollControllers(root, st)
 	if !p.verifyOnly && p.win != nil {
 		p.commitFinalOverlayOpenSeqs(st)
@@ -494,6 +520,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 		if st.trackOracle {
 			st.oracleSummaryDone = true
 		}
+		p.resolveEditableFrames(root, st.scale)
 		if st.skipPaint {
 			p.render.visualStale = true
 			finalRoot := p.tree.rootNode()
@@ -1151,6 +1178,9 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 	for r, id := range s.frameRefs {
 		localSt.recordSeenRef(r, id)
 	}
+	for ts, id := range s.seenTextStates {
+		localSt.recordSeenTextState(ts, id)
+	}
 	for c, id := range s.frameScrollControllers {
 		localSt.recordSeenScrollController(c, id)
 	}
@@ -1215,6 +1245,11 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 		if t.arena.resolve(id) != nil {
 			s.frameRefs[r] = id
 			s.ovPendingRefs[r] = id
+		}
+	}
+	for ts, id := range localSt.seenTextStates {
+		if t.arena.resolve(id) != nil {
+			s.seenTextStates[ts] = id
 		}
 	}
 	for c, id := range localSt.seenScrollControllers {
@@ -1300,6 +1335,9 @@ func (p *framePipeline) purgeSubtreeFromOverlayMaps(roots []*RenderNode, s *over
 				delete(s.ovPendingRefs, r)
 			}
 		}
+		if ts := nodeTextFieldState(n); ts != nil && s.seenTextStates[ts] == n.id {
+			delete(s.seenTextStates, ts)
+		}
 		if c := nodeScrollController(n); c != nil {
 			if s.frameScrollControllers[c] == n.id {
 				delete(s.frameScrollControllers, c)
@@ -1340,6 +1378,15 @@ func (p *framePipeline) scanLayerForOverlaySeed(n *RenderNode, s *overlayScratch
 			panic(errDuplicateRef)
 		}
 		s.frameRefs[r] = n.id
+	}
+	if ts := nodeTextFieldState(n); ts != nil {
+		if prev, dup := s.seenTextStates[ts]; dup && prev != n.id {
+			panic(errDupTextFieldState)
+		}
+		if p.tree.textFieldStateOwnerConflict(ts) {
+			panic(errDupTextFieldState)
+		}
+		s.seenTextStates[ts] = n.id
 	}
 	if c := nodeScrollController(n); c != nil {
 		if prev, dup := s.frameScrollControllers[c]; dup && prev != n.id {

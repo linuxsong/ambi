@@ -117,7 +117,11 @@ func (p *framePipeline) applyFallbackAndRedaction(n *RenderNode, ctx inheritedSt
 	if (n.flags&flagRedacted != 0) != effRedacted {
 		updateFlag(&n.flags, flagRedacted, effRedacted)
 		if n.kind != kindText {
-			p.tree.markDirty(n, dirtyPaint|dirtySemantics)
+			flags := dirtyPaint | dirtySemantics
+			if n.kind == kindEditableText {
+				flags = dirtySemantics
+			}
+			p.tree.markDirty(n, flags)
 		}
 	}
 	return ctx, childInh
@@ -355,8 +359,12 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	}
 
 	p.markStaticStyleDirty(n, rs, prevFlags, prevOpacity, prevDir, effMask, nextCtx.layoutDir)
-	if n.kind == kindText {
+	switch n.kind {
+	case kindText:
 		p.syncTextColdFromStyle(n, rs, nextCtx, effMask)
+	case kindEditableText:
+		p.syncEditableStyle(n, rs, nextCtx, effMask)
+	default:
 	}
 	return nextCtx, childInh
 }
@@ -417,7 +425,7 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 
 	// Short-circuit when only a paintSub check-only signal woke Phase 2 and
 	// upstream Computed values remained unchanged (0 Paint, 0 Layout).
-	if !readOnly && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
+	if !readOnly && n.kind != kindEditableText && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
 		desiredStateFlags == dyn.lastStateFlags && !paintSubNeedsRunSafe(n, dyn.paintSub, app) {
 		nextCtx := applyStyleInheritance(&dyn.resolved, ctx, dyn.lastRawTextColor, dyn.hasRawTextColor)
 		nextCtx.hidden = n.flags&flagHidden != 0
@@ -521,8 +529,12 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	}
 
 	p.applyDynamicDiffDirty(n, &p.styleScratch, dst, hadResolved, prevFlags, prevOpacity, prevDir, nextCtx.theme, nextCtx.layoutDir, effMask)
-	if n.kind == kindText {
+	switch n.kind {
+	case kindText:
 		p.syncTextColdFromStyle(n, dst, nextCtx, effMask)
+	case kindEditableText:
+		p.syncEditableStyle(n, dst, nextCtx, effMask)
+	default:
 	}
 	return nextCtx, childInh
 }

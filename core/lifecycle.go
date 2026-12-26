@@ -180,6 +180,7 @@ func (p *framePipeline) recoverBoundaryTx(
 			tx.markNeedLiveScrollCtrlCommit()
 		} else {
 			p.tree.commitLiveRefs(p.tree.rootNode())
+			p.tree.commitLiveTextFieldHosts(p.tree.rootNode())
 			p.tree.commitLiveScrollControllers(p.tree.rootNode())
 		}
 	}()
@@ -216,6 +217,13 @@ func syncOverlayScratchRefsAfterRecovery(t *treeStore, bn *RenderNode, st *phase
 			s.ovPendingRefs[r] = id
 		}
 	}
+	for ts, id := range st.seenTextStates {
+		if t.arena.resolve(id) == nil {
+			delete(s.seenTextStates, ts)
+			continue
+		}
+		s.seenTextStates[ts] = id
+	}
 }
 
 func syncOverlayScratchScrollControllersAfterRecovery(t *treeStore, bn *RenderNode, st *phase1State, s *overlayScratch) {
@@ -243,6 +251,11 @@ func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedM
 				st.recordSeenRef(r, id)
 			}
 		}
+		for ts, id := range s.seenTextStates {
+			if p.tree.arena.resolve(id) != nil {
+				st.recordSeenTextState(ts, id)
+			}
+		}
 		for c, id := range s.frameScrollControllers {
 			if p.tree.arena.resolve(id) != nil {
 				st.recordSeenScrollController(c, id)
@@ -262,6 +275,9 @@ func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedM
 		}
 		if r := nodeRef(n); r != nil {
 			st.recordSeenRef(r, n.id)
+		}
+		if ts := nodeTextFieldState(n); ts != nil {
+			st.recordSeenTextState(ts, n.id)
 		}
 		if c := nodeScrollController(n); c != nil {
 			st.recordSeenScrollController(c, n.id)
@@ -359,6 +375,7 @@ func (p *framePipeline) hasFrameWork() bool {
 	}
 	if p.tree.rootSub.needsRun(p.tree.app) ||
 		p.tree.ids.dirty ||
+		p.tree.editableNeedsResolve ||
 		p.tree.sem.dirty ||
 		p.tree.hasDirtyOverlaySemantics() ||
 		p.render.visualStale ||
@@ -379,6 +396,7 @@ func (p *framePipeline) hasUnsettledFrameWork() bool {
 	if p.tree.rootSub == nil ||
 		p.tree.rootSub.state != computedClean ||
 		p.tree.ids.dirty ||
+		p.tree.editableNeedsResolve ||
 		p.tree.sem.dirty ||
 		p.tree.hasDirtyOverlaySemantics() ||
 		p.render.visualStale ||
@@ -520,6 +538,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	defer func() {
 		if !normalReturn {
 			p.tree.pruneDeadRefs()
+			p.tree.pruneDeadTextFieldHosts()
 			p.tree.pruneDeadScrollControllers()
 			p.rollbackScrollFrameMutations(&presentSt)
 		}
@@ -536,6 +555,8 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		presentSt.phase1Refs = st.seenRefs
 		presentSt.phase1RefsPending = true
+		presentSt.phase1TextStates = st.seenTextStates
+		presentSt.phase1TextPending = true
 		presentSt.phase1ScrollControllers = st.seenScrollControllers
 		presentSt.phase1ScrollPending = true
 		p.appendLifecycleFromPhase1(st)
@@ -559,6 +580,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		}
 		p.lastFrameNow = p.now
 		p.hasCommittedFrame = true
+		p.commitEditableFrames()
 	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)

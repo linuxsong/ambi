@@ -308,7 +308,11 @@ type LayoutOptions struct {
 	// (CSS overflow-wrap: anywhere). When false such a word stays whole on
 	// its own line and that line may be wider than MaxWidth.
 	BreakWords bool
-	MaxLines   int // 0: unlimited
+	// NoHangTrailingSpace disables wrapping when MaxWidth <= 0 so trailing
+	// whitespace keeps its advance width instead of hanging. Placed in the
+	// existing padding byte after BreakWords to keep LayoutOptions at 24 B.
+	NoHangTrailingSpace bool
+	MaxLines            int // 0: unlimited
 	// Ellipsis appends "…" to the last kept line when MaxLines drops text,
 	// and, without Wrap, cuts every line wider than MaxWidth so that it
 	// Fits. Lines wrapped with Wrap are not cut for width.
@@ -883,6 +887,10 @@ func (o LayoutOptions) normalize() LayoutOptions {
 	if !(o.MaxWidth > 0) {
 		o.MaxWidth = 0
 	}
+	if o.NoHangTrailingSpace && o.MaxWidth <= 0 {
+		o.Wrap = false
+	}
+	o.NoHangTrailingSpace = false
 	if o.MaxLines < 0 {
 		o.MaxLines = 0
 	}

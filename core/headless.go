@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/text"
@@ -131,6 +132,16 @@ func (w *Window) setActive(active bool) {
 	}
 	wasVisibleActive := !active && !w.hidden
 	w.active = active
+	if !active && w.focus.activeEdit.state != nil {
+		w.focus.activeEdit.state.breakUndoCoalescing()
+	}
+	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.editableNodeCount > 0 {
+		if fn := w.pipeline.tree.arena.resolve(w.focus.nodeID); fn != nil && fn.kind == kindEditableText {
+			w.pipeline.tree.editableNeedsResolve = true
+			w.pipeline.tree.markDirty(fn, dirtyStyle|dirtyPaint)
+		}
+		w.wakeIfNeedsNextFrame()
+	}
 	if !active {
 		w.input.retireAll(deliveryNotify)
 		if wasVisibleActive {
@@ -228,6 +239,8 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 	}
 	if geomNode.kind == kindText && geomNode.cold != nil && geomNode.cold.text != nil {
 		info.Text = buildInspectText(geomNode.cold.text)
+	} else if geomNode.kind == kindEditableText && geomNode.cold != nil && geomNode.cold.editable != nil {
+		info.Text = buildInspectEditableText(geomNode, geomNode.cold.editable)
 	}
 	return info, nil
 }
@@ -606,6 +619,9 @@ func (hc *headlessCore) Close() {
 		hc.closingDupErrors = nil
 		hc.closingOverlayErrors = nil
 		win.errLedger.reset()
+		if win.focus.activeEdit.state != nil {
+			win.focus.activeEdit.state.breakUndoCoalescing()
+		}
 		win.focus = focusState{}
 		if win.fonts != nil {
 			win.fonts.Close()
@@ -663,6 +679,7 @@ func (hc *headlessCore) Close() {
 	}
 
 	tree.commitRefs(nil)
+	tree.commitTextFieldHosts(nil)
 	tree.commitScrollControllers(nil)
 	tree.clearOverlays()
 	tree.arena.drainPendingFree(nil)
@@ -996,6 +1013,64 @@ func (hc *headlessCore) SendKey(ev corebridge.KeyInput) {
 		Modifiers: mapBridgeModifiers(ev.Modifiers),
 		Repeat:    ev.Repeat,
 	})
+}
+
+func (hc *headlessCore) SendText(text string) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendText(text)
+}
+
+func (hc *headlessCore) TypeText(s string) {
+	if hc.isClosed() || s == "" {
+		return
+	}
+	if !utf8.ValidString(s) {
+		hc.win.sendText(s)
+		return
+	}
+	text.ForEachGrapheme(s, func(start, end int) bool {
+		if hc.isClosed() {
+			return false
+		}
+		hc.win.sendText(s[start:end])
+		return true
+	})
+}
+
+func (hc *headlessCore) fieldTextForNode(id NodeID) (text string, caret, anchor int, ok bool) {
+	n := hc.win.pipeline.tree.arena.resolve(id)
+	if n == nil || n.flags&flagDead != 0 || n.kind != kindEditableText || n.cold == nil || n.cold.editable == nil {
+		return "", 0, 0, false
+	}
+	ec := n.cold.editable
+	if ec.redacted || n.flags&flagRedacted != 0 || ec.state == nil {
+		return "", 0, 0, false
+	}
+	return ec.state.text, ec.state.sel.Focus, ec.state.sel.Anchor, true
+}
+
+func (hc *headlessCore) FieldText(id string) (text string, caret, anchor int, ok bool) {
+	if hc.isClosed() {
+		return "", 0, 0, false
+	}
+	nid, err := hc.win.pipeline.tree.lookupByID(id)
+	if err != nil {
+		return "", 0, 0, false
+	}
+	return hc.fieldTextForNode(nid)
+}
+
+func (hc *headlessCore) FieldTextPath(path string) (text string, caret, anchor int, ok bool) {
+	if hc.isClosed() {
+		return "", 0, 0, false
+	}
+	nid, err := hc.win.pipeline.tree.lookupByPath(path)
+	if err != nil {
+		return "", 0, 0, false
+	}
+	return hc.fieldTextForNode(nid)
 }
 
 func (hc *headlessCore) SendWheel(ev corebridge.WheelInput) {

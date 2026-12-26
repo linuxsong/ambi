@@ -236,6 +236,7 @@ type App struct {
 	extPostQueue          []func()
 	extDraining           bool
 	agentHooks            []agentHookEntry
+	clipboard             appClipboard
 	uiGID                 atomic.Uint64
 }
 

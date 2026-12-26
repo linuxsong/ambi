@@ -727,6 +727,67 @@ func TestCxTaskLifecycleOrderingPanicsAndRace(t *testing.T) {
 		t.Fatalf("worker panic OnError = %v, want single active-worker-boom", appErrs)
 	}
 
+	// §0.0 #7 (1.6a-R2-P2-2): Deterministic test proving active publication (publishing > 0)
+	// blocks finishWorker from enqueuing completion until endPublish releases it.
+	t.Run("publication_blocks_completion", func(t *testing.T) {
+		hcDet := newAsyncTestHeadless(t, Div(), nil)
+		var detEvents []string
+		tcCh := make(chan TaskContext, 1)
+		releaseWorker := make(chan struct{})
+		hcDet.win.Run(func(cx *Cx) {
+			cx.Task("det-order", func(ctx TaskContext) func(*Cx) {
+				tcCh <- ctx
+				<-releaseWorker
+				return func(*Cx) {
+					detEvents = append(detEvents, "done")
+				}
+			})
+		})
+		ctx := <-tcCh
+		entry := ctx.entry
+		if !entry.beginPublish() {
+			t.Fatal("beginPublish failed on active task entry")
+		}
+		entry.mu.Lock()
+		pubCount := entry.publishing
+		entry.mu.Unlock()
+		if pubCount != 1 {
+			t.Fatalf("entry.publishing = %d, want 1", pubCount)
+		}
+
+		// Allow worker to return and enter finishWorker(); wait deterministically until
+		// finishWorker seals closed == true and blocks on pubCond waiting for publishing == 0.
+		close(releaseWorker)
+		waitUntil(t, 2*time.Second, func() bool {
+			return entry.closed.Load()
+		}, "finishWorker sealed closed while blocked on publishing > 0")
+
+		if hcDet.app.hasPendingExternalPostOrDraining() || hcDet.win.async.pending.Load() != 1 {
+			t.Fatalf("completion enqueued while publishing > 0: hasExt=%v pending=%d",
+				hcDet.app.hasPendingExternalPostOrDraining(), hcDet.win.async.pending.Load())
+		}
+
+		// Enqueue the already-accepted update while holding the publication slot, then release.
+		acceptedUpdates := 0
+		if hcDet.app.postExternalForWindow(hcDet.win, func() {
+			hcDet.win.runTaskUpdate(entry, func(*Cx) {
+				detEvents = append(detEvents, "u")
+			})
+		}, nil) {
+			acceptedUpdates++
+		}
+		entry.endPublish()
+
+		waitUntil(t, 2*time.Second, func() bool {
+			hcDet.app.drainExternalPosts()
+			return hcDet.win.async.pending.Load() == 0
+		}, "deterministic publication task completion")
+
+		if acceptedUpdates != 1 || !slices.Equal(detEvents, []string{"u", "done"}) {
+			t.Fatalf("deterministic publication ordering failed: accepted=%d events=%v, want 1/[u done]", acceptedUpdates, detEvents)
+		}
+	})
+
 	// §0.0 #7: Concurrent Update & UpdateLatest accepted (returning true) NEVER reorder past completion.
 	for iter := range 20 {
 		var mu sync.Mutex

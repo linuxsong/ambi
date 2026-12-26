@@ -2,9 +2,14 @@ package core
 
 import (
 	"errors"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
 )
 
 func TestSettleBoundedDrainNoSpuriousFrameBurn(t *testing.T) {
@@ -132,25 +137,37 @@ func TestSettleAsyncTimerReuseTimeoutAndBoundaryRecheck(t *testing.T) {
 		t.Fatal("hc.Close() must nil out settleTimer")
 	}
 
-	// 3. Final re-check at deadline boundary (D3612): pending drops to 0 WITHOUT
-	//    signaling extWakeCh, forcing select to take case <-timer.C: and hit the
-	//    if hc.settleAsyncDone(hitLimit, aborted) { return } re-check branch.
-	hcEdge := newAsyncTestHeadless(t, Div(), nil)
-	hcEdge.settleAsyncTimeout = 50 * time.Millisecond
-	hcEdge.win.async.pending.Add(1)
-	doneTimer := time.AfterFunc(5*time.Millisecond, func() {
-		hcEdge.win.async.pending.Add(-1)
-	})
-	defer doneTimer.Stop()
-	hcEdge.Settle()
-	if hcEdge.win.async.pending.Load() != 0 {
-		t.Fatalf("edge pending = %d, want 0", hcEdge.win.async.pending.Load())
-	}
-	for _, err := range hcEdge.Errors() {
-		if errors.Is(err, errHeadlessSettleTimeout) {
-			t.Fatalf("unexpected false-positive timeout error: %v", err)
+	// 3. Final re-check at deadline boundary (D3612): run inside a deterministic
+	//    testing/synctest virtual-clock bubble so pending drops to 0 WITHOUT
+	//    signaling extWakeCh strictly before the timer fires, guaranteeing
+	//    case <-timer.C: hits if hc.settleAsyncDone(hitLimit, aborted) { return }
+	//    with zero wall-clock jitter.
+	synctest.Test(t, func(t *testing.T) {
+		hcEdge := newHeadlessCore(corebridge.HeadlessConfig{
+			Root:                 Div(),
+			Width:                200,
+			Height:               120,
+			Scale:                1,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hcEdge.Close()
+		hcEdge.settleAsyncTimeout = 20 * time.Millisecond
+		hcEdge.win.async.pending.Add(1)
+		go func() {
+			time.Sleep(5 * time.Millisecond)
+			hcEdge.win.async.pending.Add(-1)
+		}()
+		hcEdge.Settle()
+		if hcEdge.win.async.pending.Load() != 0 {
+			t.Fatalf("edge pending = %d, want 0", hcEdge.win.async.pending.Load())
 		}
-	}
+		for _, err := range hcEdge.Errors() {
+			if errors.Is(err, errHeadlessSettleTimeout) {
+				t.Fatalf("unexpected false-positive timeout error: %v", err)
+			}
+		}
+	})
 
 	// 4. Pre-enqueued wall timer callback hitting timer limit propagates hitLimit to Settle.
 	dirty := NewState(0)
@@ -211,4 +228,80 @@ func TestSettleAsyncTimerReuseTimeoutAndBoundaryRecheck(t *testing.T) {
 	if hcSync.win.async.pending.Load() != 0 {
 		t.Fatalf("pending = %d after Settle, want 0", hcSync.win.async.pending.Load())
 	}
+}
+
+func TestSettleAfterTimerLimitSharesFrameBudget(t *testing.T) {
+	runScenario := func(t *testing.T, runawayAfter64 bool) (renders int, errs []error) {
+		t.Helper()
+		tick := NewState(0)
+		var storm func(*Cx)
+		storm = func(cx *Cx) {
+			cx.After(0, storm)
+		}
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			ManualClock:          true,
+			Width:                200,
+			Height:               120,
+			Scale:                1,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				v := tick.Get(cx)
+				if v == 0 {
+					return Div()
+				}
+				return Mount(func(*InitContext) *mountHookComp {
+					return &mountHookComp{onMount: func(mcx *Cx) {
+						// On frame 62 (maxHeadlessSettleFrames-2), arm a 0ms timer storm so
+						// frame 63 hits the timer limit with exactly 1 frame left in framesLeft.
+						if v == maxHeadlessSettleFrames-2 {
+							mcx.After(0, storm)
+						}
+						if runawayAfter64 || v < maxHeadlessSettleFrames {
+							tick.Set(v + 1)
+						}
+					}}
+				}).Key(strconv.Itoa(v))
+			}),
+		})
+		defer hc.Close()
+
+		r0 := hc.Counters().Renders
+		tick.Set(1)
+		hc.Settle()
+		return int(hc.Counters().Renders - r0), hc.Errors()
+	}
+
+	// 1. After 63 frames + timer-limit hit, continued dirtying aborts at total 64 frames with max-frame error.
+	t.Run("shared_budget_aborts_at_64_frames", func(t *testing.T) {
+		renders, errs := runScenario(t, true)
+		if renders > maxHeadlessSettleFrames {
+			t.Fatalf("total renders = %d, must not exceed %d", renders, maxHeadlessSettleFrames)
+		}
+		if renders != maxHeadlessSettleFrames {
+			t.Fatalf("total renders = %d, want exact %d", renders, maxHeadlessSettleFrames)
+		}
+		foundMaxFrames := false
+		for _, err := range errs {
+			if strings.Contains(err.Error(), "Settle exceeded maximum of 64 frames") {
+				foundMaxFrames = true
+			}
+		}
+		if !foundMaxFrames {
+			t.Fatalf("expected Settle exceeded maximum of 64 frames error, got %v", errs)
+		}
+	})
+
+	// 2. After 63 frames + timer-limit hit, a single final converging frame finishes cleanly at 64 frames with no max-frame error.
+	t.Run("shared_budget_converges_cleanly_at_64_frames", func(t *testing.T) {
+		renders, errs := runScenario(t, false)
+		if renders != maxHeadlessSettleFrames {
+			t.Fatalf("total renders = %d, want exact %d", renders, maxHeadlessSettleFrames)
+		}
+		for _, err := range errs {
+			if strings.Contains(err.Error(), "Settle exceeded maximum of 64 frames") {
+				t.Fatalf("unexpected max-frame error on converging 64th frame: %v", errs)
+			}
+		}
+	})
 }

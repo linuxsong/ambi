@@ -1306,66 +1306,132 @@ func TestResourceMutateInPlaceAndEvalSourceExceptionSafety(t *testing.T) {
 			t.Fatalf("any close counts: orig=%d other=%d, want 1/0", origAny.closeCount.Load(), otherAny.closeCount.Load())
 		}
 
-		// P1-1: MutateInPlace replacing top-level pointer OR storing unsafe.Pointer followed by
-		// an ordinary panic in fn MUST let uncatchable resourceOwnershipError win via mergePanic
-		// and pierce ErrorBoundary (never swallowed by ErrorBoundary fallback), while rollback
-		// disposes the restored origEB exactly once without touching otherEB.
+		// P1-1a: MutateInPlace replacing top-level pointer OR storing unsafe.Pointer followed by
+		// an ordinary panic in fn during OnMount MUST let uncatchable resourceOwnershipError win
+		// via mergePanic, while newHeadlessCore rollback disposes the restored orig exactly once
+		// without touching other.
 		for _, modeName := range []string{"replace_ptr_then_ordinary_panic", "unsafe_ptr_then_ordinary_panic"} {
-			origEB := &ownedRes{id: 55}
-			otherEB := &ownedRes{id: 66}
+			origRB := &ownedRes{id: 55}
+			otherRB := &ownedRes{id: 66}
 			var y int
-			fallbackRan := false
-			ebRoot := ErrorBoundary(
-				func(*Cx) Element {
-					el, _ := mountResHost[int, any](
-						func(ic *InitContext) *Resource[any] {
-							return NewResource(
-								ic,
-								func(ReadContext) (int, bool) { return 0, false },
-								func(ResourceContext, int) (any, error) { return nil, nil },
-								WithDispose(func(v any) {
-									if o, ok := v.(*ownedRes); ok {
-										_ = o.Close()
-									}
-								}),
-							)
-						},
-						func(_ *Cx, r *Resource[any]) {
-							r.Mutate(origEB)
-							r.MutateInPlace(func(v *any) {
-								if modeName == "unsafe_ptr_then_ordinary_panic" {
-									*v = unsafe.Pointer(&y)
-								} else {
-									*v = otherEB
-								}
-								panic("ordinary-user-boom")
-							})
-						},
-						nil, nil, false,
+			elRB, _ := mountResHost[int, any](
+				func(ic *InitContext) *Resource[any] {
+					return NewResource(
+						ic,
+						func(ReadContext) (int, bool) { return 0, false },
+						func(ResourceContext, int) (any, error) { return nil, nil },
+						WithDispose(func(v any) {
+							if o, ok := v.(*ownedRes); ok {
+								_ = o.Close()
+							}
+						}),
 					)
-					return el
 				},
-				func(error, func()) Element {
-					fallbackRan = true
-					return Text("must-not-catch")
+				func(_ *Cx, r *Resource[any]) {
+					r.Mutate(origRB)
+					r.MutateInPlace(func(v *any) {
+						if modeName == "unsafe_ptr_then_ordinary_panic" {
+							*v = unsafe.Pointer(&y)
+						} else {
+							*v = otherRB
+						}
+						panic("ordinary-user-boom")
+					})
 				},
+				nil, nil, false,
 			)
-			pvEB := callRecover(func() {
-				_ = newHeadlessCore(corebridge.HeadlessConfig{Root: ebRoot})
+			pvRB := callRecover(func() {
+				_ = newHeadlessCore(corebridge.HeadlessConfig{Root: elRB})
 			})
-			if fallbackRan {
-				t.Fatalf("%s: ErrorBoundary swallowed uncatchable ownership violation", modeName)
-			}
-			if !isUncatchablePanic(pvEB) {
-				t.Fatalf("%s: panic = %T (%v), want uncatchable resourceOwnershipError", modeName, pvEB, pvEB)
+			if !isUncatchablePanic(pvRB) {
+				t.Fatalf("%s: panic = %T (%v), want uncatchable resourceOwnershipError", modeName, pvRB, pvRB)
 			}
 			if modeName == "unsafe_ptr_then_ordinary_panic" {
-				assertUnsafePointerOwnershipPanic(t, pvEB, modeName)
-			} else if err, ok := pvEB.(error); !ok || !strings.Contains(err.Error(), "Resource.MutateInPlace") {
-				t.Fatalf("%s: unexpected error = %v", modeName, pvEB)
+				assertUnsafePointerOwnershipPanic(t, pvRB, modeName)
+			} else if err, ok := pvRB.(error); !ok || !strings.Contains(err.Error(), "Resource.MutateInPlace") {
+				t.Fatalf("%s: unexpected error = %v", modeName, pvRB)
 			}
-			if origEB.closeCount.Load() != 1 || otherEB.closeCount.Load() != 0 {
-				t.Fatalf("%s: rollback close counts orig=%d other=%d, want 1/0", modeName, origEB.closeCount.Load(), otherEB.closeCount.Load())
+			if origRB.closeCount.Load() != 1 || otherRB.closeCount.Load() != 0 {
+				t.Fatalf("%s: rollback close counts orig=%d other=%d, want 1/0", modeName, origRB.closeCount.Load(), otherRB.closeCount.Load())
+			}
+		}
+
+		// P1-1b (D3612): Verify ErrorBoundary callInBoundary during Phase 1 Build actually catches
+		// an ordinary panic (positive control) while letting uncatchable resourceOwnershipError
+		// variants pierce ErrorBoundary untouched (fallbackRan == false).
+		controlFallbackRan := false
+		hcControl := newAsyncTestHeadless(t, ErrorBoundary(
+			func(*Cx) Element {
+				panic("ordinary-build-boom")
+			},
+			func(error, func()) Element {
+				controlFallbackRan = true
+				return Text("caught-ordinary")
+			},
+		), nil)
+		if !controlFallbackRan || hcControl.isClosed() {
+			t.Fatalf("ErrorBoundary control failed: fallbackRan=%v closed=%v", controlFallbackRan, hcControl.isClosed())
+		}
+
+		pierceCases := []struct {
+			name       string
+			unsafeCase bool
+			body       func(*Cx) Element
+		}{
+			{
+				name:       "build_with_dispose_unsafe_pointer",
+				unsafeCase: true,
+				body: func(*Cx) Element {
+					_ = WithDispose[unsafe.Pointer](func(unsafe.Pointer) {})
+					return Div()
+				},
+			},
+			{
+				name:       "init_new_resource_with_dispose_unsafe_pointer",
+				unsafeCase: true,
+				body: func(*Cx) Element {
+					return Mount(func(ic *InitContext) *resHostComp[int, unsafe.Pointer] {
+						r := NewResource(
+							ic,
+							func(ReadContext) (int, bool) { return 0, false },
+							func(ResourceContext, int) (unsafe.Pointer, error) { return nil, nil },
+							WithDispose[unsafe.Pointer](func(unsafe.Pointer) {}),
+						)
+						return &resHostComp[int, unsafe.Pointer]{res: r}
+					})
+				},
+			},
+			{
+				name:       "build_mutate_in_place_ownership_error",
+				unsafeCase: false,
+				body: func(*Cx) Element {
+					panic(resourceOwnershipError{op: "Resource.MutateInPlace"})
+				},
+			},
+		}
+		for _, tc := range pierceCases {
+			fallbackRan := false
+			pvEB := callRecover(func() {
+				_ = newHeadlessCore(corebridge.HeadlessConfig{
+					Root: ErrorBoundary(
+						tc.body,
+						func(error, func()) Element {
+							fallbackRan = true
+							return Text("must-not-catch")
+						},
+					),
+				})
+			})
+			if fallbackRan {
+				t.Fatalf("%s: ErrorBoundary callInBoundary swallowed uncatchable resourceOwnershipError", tc.name)
+			}
+			if !isUncatchablePanic(pvEB) {
+				t.Fatalf("%s: panic = %T (%v), want uncatchable resourceOwnershipError", tc.name, pvEB, pvEB)
+			}
+			if tc.unsafeCase {
+				assertUnsafePointerOwnershipPanic(t, pvEB, tc.name)
+			} else if err, ok := pvEB.(error); !ok || !strings.Contains(err.Error(), "Resource.MutateInPlace") {
+				t.Fatalf("%s: unexpected error = %v", tc.name, pvEB)
 			}
 		}
 	})

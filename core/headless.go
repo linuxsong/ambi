@@ -1132,10 +1132,10 @@ func (hc *headlessCore) hasPendingSettleWork() bool {
 	return hc.hasPendingWorkIgnoringTimers() || hc.win.hasDueTimersNow()
 }
 
-func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time) (aborted bool) {
+func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time, framesLeft *int) (aborted bool) {
 	win := hc.win
 	pipe := win.pipeline
-	for range maxHeadlessSettleFrames {
+	for {
 		if !win.drainAppWork() {
 			return false
 		}
@@ -1143,21 +1143,17 @@ func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time) (aborted bool)
 		if hc.isClosed() || !hc.hasPendingWorkIgnoringTimers() {
 			return false
 		}
+		if *framesLeft <= 0 {
+			win.reportWindowError(fmt.Errorf("core: Settle exceeded maximum of %d frames", maxHeadlessSettleFrames))
+			return true
+		}
+		*framesLeft--
 		zero := 0
 		_, _ = pipe.runFrameWithTimerBudget(&zero, true)
 		if !hc.isClosed() {
 			win.timers.discardDue(limitNow)
 		}
 	}
-	if hc.isClosed() {
-		return false
-	}
-	win.timers.discardDue(limitNow)
-	if hc.hasPendingWorkIgnoringTimers() {
-		win.reportWindowError(fmt.Errorf("core: Settle exceeded maximum of %d frames", maxHeadlessSettleFrames))
-		return true
-	}
-	return false
 }
 
 func (hc *headlessCore) drainReadyAppWorkBounded() (alive, exhausted bool) {
@@ -1197,7 +1193,7 @@ func (hc *headlessCore) settleAtCurrentNowWithBudget(remaining, framesLeft *int)
 		}
 		if limitNow := win.timers.lastWallHitLimitAt; !limitNow.IsZero() {
 			win.timers.lastWallHitLimitAt = time.Time{}
-			return true, hc.settleAfterTimerLimit(limitNow)
+			return true, hc.settleAfterTimerLimit(limitNow, framesLeft)
 		}
 		if !hc.hasPendingSettleWork() {
 			return false, false
@@ -1211,7 +1207,7 @@ func (hc *headlessCore) settleAtCurrentNowWithBudget(remaining, framesLeft *int)
 			if hc.isClosed() {
 				return true, false
 			}
-			return true, hc.settleAfterTimerLimit(limitNow)
+			return true, hc.settleAfterTimerLimit(limitNow, framesLeft)
 		}
 	}
 }
@@ -1358,7 +1354,8 @@ func (hc *headlessCore) Advance(d time.Duration) {
 		pipe.now = stepAt
 		if win.drainDueTimers(stepAt, &remaining) {
 			if !hc.isClosed() {
-				hc.settleAfterTimerLimit(stepAt)
+				framesLeft := maxHeadlessSettleFrames
+				hc.settleAfterTimerLimit(stepAt, &framesLeft)
 			}
 			return
 		}

@@ -258,8 +258,8 @@ func TestStyleBuilderSanitizesNonFiniteAndCoversSetters(t *testing.T) {
 		Transition(-time.Second).Transition(200 * time.Millisecond).
 		Delay(-time.Second).Delay(50 * time.Millisecond).
 		Ease(CubicBezier(0.2, 0.8, 0.4, 1.1)).Ease(EaseInOut).Ease(SpringBounce(0.3)).Ease(Linear).
-		EnterTiming(Timing{Duration: -time.Second, Delay: -time.Millisecond, Easing: EaseIn}).
-		ExitTiming(Timing{Duration: time.Second, Delay: time.Millisecond, Easing: Spring}).
+		EnterTiming(Timing{}.Duration(-time.Second).Delay(-time.Millisecond).Ease(EaseIn)).
+		ExitTiming(Timing{}.Duration(time.Second).Delay(time.Millisecond).Ease(Spring)).
 		AnimateLayout().AnimateLayoutAs("card-1").
 		Enter(Motion{Opacity: nan, X: inf, Y: ninf, Scale: -1}).
 		Exit(Fade).
@@ -697,8 +697,8 @@ func TestResolvedStyleApplyMergesRareAndMotionGroups(t *testing.T) {
 		Shadow(BoxShadow{Blur: 4, Color: ColorScrim.ScaleAlpha(0.5)}).
 		Elevation(ElevationRaised).RadiusTopStart(2).
 		ScaleEffect(1.1).RotationEffect(0.2).EffectOrigin(0.2, 0.3).
-		EnterTiming(Timing{Duration: 100 * time.Millisecond}).
-		ExitTiming(Timing{Duration: 150 * time.Millisecond}).
+		EnterTiming(Timing{}.Duration(100 * time.Millisecond)).
+		ExitTiming(Timing{}.Duration(150 * time.Millisecond)).
 		Enter(Motion{Opacity: 0, Y: 4}).Exit(Fade).AnimateLayoutAs("item-a").
 		Build()
 
@@ -726,8 +726,8 @@ func TestResolvedStyleApplyMergesRareAndMotionGroups(t *testing.T) {
 		Shadow(BoxShadow{Blur: 8, Color: ColorDanger.WithAlpha(0.4)}).
 		Elevation(ElevationModal).RadiusBottomEnd(6).
 		ScaleEffect(0.9).RotationEffect(0.5).EffectOrigin(0.5, 0.5).
-		EnterTiming(Timing{Duration: 200 * time.Millisecond}).
-		ExitTiming(Timing{Duration: 250 * time.Millisecond}).
+		EnterTiming(Timing{}.Duration(200 * time.Millisecond)).
+		ExitTiming(Timing{}.Duration(250 * time.Millisecond)).
 		Enter(Motion{Opacity: 0.2, X: 8}).Exit(Motion{Y: -4}).AnimateLayoutAs("item-b").
 		Build()
 

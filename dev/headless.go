@@ -2,6 +2,7 @@ package dev
 
 import (
 	"errors"
+	"time"
 
 	"github.com/linuxsong/ambi/core"
 	"github.com/linuxsong/ambi/internal/corebridge"
@@ -209,6 +210,28 @@ func (h *Headless) Settle() {
 		return
 	}
 	h.handle.Settle()
+}
+
+// Advance moves the headless window's manual clock forward by d, executing due
+// timers in chronological order and settling frame work at each boundary.
+// It is a safe no-op for nil, zero-value, closed, or non-manual-clock windows.
+// Under manual clock mode, a negative d records an ErrInvalidInput error without
+// advancing the clock.
+func (h *Headless) Advance(d time.Duration) {
+	if h.isNil() {
+		return
+	}
+	h.handle.Advance(d)
+}
+
+// Animating reports whether this headless window currently has active visible
+// frame-clock animation consumers. It returns false for nil, zero-value, closed,
+// or hidden windows, and does not count pending Cx.After timers.
+func (h *Headless) Animating() bool {
+	if h.isNil() {
+		return false
+	}
+	return h.handle.Animating()
 }
 
 // FocusedNode returns the currently committed focused NodeID for this window,

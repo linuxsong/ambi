@@ -320,6 +320,9 @@ func (t *treeStore) runRootRebuild(st *phase1State, baseCx *Cx, oldRoot *RenderN
 		t.clearOverlays()
 	}
 	t.rootSub.commitRecord()
+	if t.canTrackAnim() {
+		t.anim.setRootMoving(rec.stillMoving)
+	}
 	committed = true
 }
 
@@ -1307,9 +1310,12 @@ func foldChainPreview(chain styleChain, scratch *resolvedStyle) (rs *resolvedSty
 	return rs, false, Color{}
 }
 
-func clearNodePaintSub(n *RenderNode) {
+func clearNodePaintSub(t *treeStore, n *RenderNode) {
 	if sub := n.paintSubscriber(); sub != nil {
 		sub.clearDeps()
+	}
+	if t.canTrackAnim() && n != nil {
+		t.anim.clearPaintNode(n.id)
 	}
 }
 
@@ -1351,7 +1357,7 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 				n.cold.dynStyle.hasRawTextColor = false
 				n.cold.dynStyle.lastRawTextColor = Color{}
 			}
-			clearNodePaintSub(n)
+			clearNodePaintSub(t, n)
 		}
 		t.markStyleDiffDirty(n, oldRS, oldHasRaw, oldRaw, newRS, newHasRaw, newRaw, paintRemoved)
 		return
@@ -1373,7 +1379,7 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 	if paintChanged {
 		if paint == nil {
 			c.paintBindings = nil
-			clearNodePaintSub(n)
+			clearNodePaintSub(t, n)
 		} else {
 			cp := *paint
 			c.paintBindings = &cp
@@ -1599,6 +1605,9 @@ func (t *treeStore) rebuildComponentBody(st *phase1State, n *RenderNode, childCx
 	el := c.comp.comp.Build(&compCx)
 	t.replaceSingleChild(st, n, &compCx, el, parentMigrated, nodePath)
 	sub.commitRecord()
+	if t.canTrackAnim() {
+		t.anim.setReconcileMoving(n.id, rec.stillMoving)
+	}
 	committed = true
 	n.dirty &^= dirtyReconcile | subDirtyReconcile
 }
@@ -1647,6 +1656,9 @@ func (t *treeStore) rebuildFuncBody(st *phase1State, n *RenderNode, childCx *Cx,
 	el := c.buildFn(&fnCx)
 	t.replaceSingleChild(st, n, &fnCx, el, parentMigrated, nodePath)
 	sub.commitRecord()
+	if t.canTrackAnim() {
+		t.anim.setReconcileMoving(n.id, rec.stillMoving)
+	}
 	committed = true
 	n.dirty &^= dirtyReconcile | subDirtyReconcile
 }
@@ -1788,6 +1800,9 @@ func (t *treeStore) rebuildBoundaryBodyInner(st *phase1State, n *RenderNode, chi
 	}
 	t.replaceSingleChild(st, n, &bodyCx, el, parentMigrated, nodePath)
 	sub.commitRecord()
+	if t.canTrackAnim() {
+		t.anim.setReconcileMoving(n.id, rec.stillMoving)
+	}
 	committed = true
 	n.dirty &^= dirtyReconcile | subDirtyReconcile
 }
@@ -1840,6 +1855,9 @@ func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, c
 	}
 	t.replaceSingleChild(st, bn, &fbCx, el, parentMigrated, nodePath)
 	sub.commitRecord()
+	if t.canTrackAnim() {
+		t.anim.setReconcileMoving(bn.id, rec.stillMoving)
+	}
 	committed = true
 	bn.dirty &^= dirtyReconcile | subDirtyReconcile
 }

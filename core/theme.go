@@ -99,9 +99,9 @@ type Theme struct {
 	RadiusExtraLarge float32    // corner radius of modal dialogs
 	ControlHeight    float32    // height of buttons, text fields, and selects
 
-	DurationFast   time.Duration // quick feedback and popup entry; <= 0 means 120 ms
-	DurationMedium time.Duration // layout and default animation timing; <= 0 means 200 ms
-	DurationSlow   time.Duration // larger transitions; <= 0 means 300 ms
+	DurationFast   time.Duration // quick feedback and popup entry; <= 0 means 0 ms (instant); LightTheme/DarkTheme default 120 ms
+	DurationMedium time.Duration // layout and default animation timing; <= 0 means 0 ms (instant); LightTheme/DarkTheme default 200 ms
+	DurationSlow   time.Duration // larger transitions; <= 0 means 0 ms (instant); LightTheme/DarkTheme default 300 ms
 	EasingStandard Easing        // transitions between states
 	EasingEnter    Easing        // elements appearing
 	EasingExit     Easing        // elements leaving
@@ -346,15 +346,9 @@ func normalizeThemeValue(t Theme) Theme {
 	t.RadiusExtraLarge = sanitizeNonNegativeMetric(t.RadiusExtraLarge, defaultRadiusExtraLarge)
 	t.ControlHeight = sanitizePositiveMetric(t.ControlHeight, defaultControlHeight)
 
-	if t.DurationFast <= 0 {
-		t.DurationFast = defaultDurationFast
-	}
-	if t.DurationMedium <= 0 {
-		t.DurationMedium = defaultDurationMedium
-	}
-	if t.DurationSlow <= 0 {
-		t.DurationSlow = defaultDurationSlow
-	}
+	t.DurationFast = max(0, t.DurationFast)
+	t.DurationMedium = max(0, t.DurationMedium)
+	t.DurationSlow = max(0, t.DurationSlow)
 	return t
 }
 

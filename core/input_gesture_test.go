@@ -402,7 +402,7 @@ func TestOnDragRetireMutationsAndOfflineSnapshot(t *testing.T) {
 			return d
 		})
 		hc := newPointerTestHeadless(t, root, 100, 60)
-		hc.win.onNeedsFrame = func() { wakes++ }
+		hc.win.setOnNeedsFrame(func() { wakes++ })
 		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
 		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Modifiers: ModifierShift, Position: Point{X: 25, Y: 10}})
 		node := hc.win.pipeline.tree.arena.resolve(ref.NodeID())
@@ -758,7 +758,7 @@ func TestOnDragReentryAndPanicWakeSafety(t *testing.T) {
 						return false
 					})
 				hc := newPointerTestHeadless(t, Div(boxA, boxB).Style(NewStyle().Width(200).Height(100).Build()), 200, 100)
-				hc.win.onNeedsFrame = func() { wakes++ }
+				hc.win.setOnNeedsFrame(func() { wakes++ })
 				node := hc.win.pipeline.tree.arena.resolve(ref.NodeID())
 
 				hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 20, Y: 20}})
@@ -881,7 +881,7 @@ func TestOnDragReentryAndPanicWakeSafety(t *testing.T) {
 				hc = newPointerTestHeadless(t, Func(func(cx *Cx) Element {
 					return When(show.Get(cx), target)
 				}), 100, 80)
-				hc.win.onNeedsFrame = func() { wakes++ }
+				hc.win.setOnNeedsFrame(func() { wakes++ })
 				hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: tc.typ, PointerID: tc.id, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
 				hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: tc.typ, PointerID: tc.id, Position: Point{X: 25, Y: 10}})
 				log = nil
@@ -1035,7 +1035,7 @@ func TestOnContextMenuPoliciesWrappersAndSuppression(t *testing.T) {
 						})
 				})
 				hc = newPointerTestHeadless(t, root, 100, 80)
-				hc.win.onNeedsFrame = func() { wakes++ }
+				hc.win.setOnNeedsFrame(func() { wakes++ })
 
 				if mode == "frame_panic" {
 					var rec any

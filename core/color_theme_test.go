@@ -370,8 +370,11 @@ func TestThemeSurfacesTextRolesAndNormalize(t *testing.T) {
 		math.Signbit(float64(clean.Spacing.ExtraLarge)) {
 		t.Fatalf("dirty spacing not sanitized: %+v", clean.Spacing)
 	}
-	if clean.DurationFast != defaultDurationFast || clean.DurationMedium != defaultDurationMedium || clean.DurationSlow != defaultDurationSlow {
-		t.Fatalf("dirty durations not sanitized: %v %v %v", clean.DurationFast, clean.DurationMedium, clean.DurationSlow)
+	if clean.DurationFast != 0 || clean.DurationMedium != 0 || clean.DurationSlow != 0 {
+		t.Fatalf("non-positive durations must normalize to 0: %v %v %v", clean.DurationFast, clean.DurationMedium, clean.DurationSlow)
+	}
+	if def := normalizeTheme(nil); def.DurationFast != defaultDurationFast || def.DurationMedium != defaultDurationMedium || def.DurationSlow != defaultDurationSlow {
+		t.Fatalf("normalizeTheme(nil) durations = %v/%v/%v, want defaults", def.DurationFast, def.DurationMedium, def.DurationSlow)
 	}
 	if clean.AccentFill != dirty.Accent || clean.DangerFill != dirty.Danger || clean.DangerText != White ||
 		clean.SuccessFill != dirty.Success || clean.WarningFill != dirty.Warning {

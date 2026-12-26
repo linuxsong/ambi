@@ -2,6 +2,7 @@ package core_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/core"
 )
@@ -190,5 +191,48 @@ func TestPublicAPIContracts(t *testing.T) {
 		core.CaptureHandle.Valid,
 		(*core.Cx).CapturePointer,
 		(*core.Cx).ReleasePointer,
+	)
+
+	// Lock M1.4a Timing, TimerHandle, and Cx.After exported signatures.
+	checkM14a := func(
+		dur func(core.Timing, time.Duration) core.Timing,
+		del func(core.Timing, time.Duration) core.Timing,
+		ease func(core.Timing, core.Easing) core.Timing,
+		stop func(core.TimerHandle),
+		after func(*core.Cx, time.Duration, func(*core.Cx)) core.TimerHandle,
+	) {
+		var zeroTiming core.Timing
+		instant := dur(zeroTiming, 0)
+		if instant == zeroTiming {
+			t.Fatal("Timing{}.Duration(0) must be distinct from zero Timing{}")
+		}
+		if instant != dur(zeroTiming, -time.Second) {
+			t.Fatal("negative Timing.Duration must normalize equal to Duration(0)")
+		}
+		if del(zeroTiming, -time.Millisecond) != zeroTiming {
+			t.Fatal("negative Timing.Delay must normalize to zero")
+		}
+		if ease(zeroTiming, core.EaseOut) != zeroTiming {
+			t.Fatal("Timing.Ease(EaseOut) must equal zero Timing{}")
+		}
+		custom := ease(del(dur(zeroTiming, 250*time.Millisecond), 10*time.Millisecond), core.Spring)
+		if custom != (core.Timing{}).Duration(250*time.Millisecond).Delay(10*time.Millisecond).Ease(core.Spring) {
+			t.Fatal("Timing chaining must be comparable and deterministic")
+		}
+		var zeroHandle core.TimerHandle
+		stop(zeroHandle)
+		if zeroHandle != (core.TimerHandle{}) {
+			t.Fatal("zero TimerHandle comparability mismatch")
+		}
+		if after == nil {
+			t.Fatal("Cx.After signature must be non-nil")
+		}
+	}
+	checkM14a(
+		core.Timing.Duration,
+		core.Timing.Delay,
+		core.Timing.Ease,
+		core.TimerHandle.Stop,
+		(*core.Cx).After,
 	)
 }

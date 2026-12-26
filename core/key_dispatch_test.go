@@ -841,7 +841,7 @@ func TestD033ModalEdgeCasesAndKeyDispatchExtra(t *testing.T) {
 		ManualClock: true,
 	})
 	defer hcP.Close()
-	hcP.win.onNeedsFrame = func() { wakes++ }
+	hcP.win.setOnNeedsFrame(func() { wakes++ })
 	wakes = 0
 	panicked := false
 	func() {

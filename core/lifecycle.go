@@ -352,64 +352,91 @@ func (p *framePipeline) shouldVerifyIncremental() bool {
 
 func (p *framePipeline) runIdleOracleCheck() {
 	preTree := clonePreFrameTree(p.tree)
-	p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), preTree, nil, false)
+	p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), p.oracleNow(), preTree, nil, false)
+}
+
+func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
+	app.beginBatch()
+	completed := false
+	defer func() {
+		app.endBatch(completed)
+	}()
+	if !needFrame {
+		app.withPhase(phaseDraining, p.drainPostEvents)
+		completed = true
+		return
+	}
+	p.executeFramePipeline(app, false)
+	completed = true
 }
 
 func (p *framePipeline) runFrame() {
+	budget := maxTimersPerTurn
+	_, _ = p.runFrameWithTimerBudget(&budget, false)
+}
+
+func (p *framePipeline) runFrameWithTimerBudget(budget *int, suppressTimers bool) (hitLimit bool, limitNow time.Time) {
 	if p == nil || p.tree == nil {
-		return
+		return false, time.Time{}
 	}
 	checkFrameStartAllowed(p.tree.app, p, "runFrame")
 	p.prepareFrameRecoveryState()
 	app := p.tree.app
-	needFrame := p.hasFrameWork()
+	completed := false
+	defer func() {
+		if hitLimit && p.win != nil && !p.win.closed {
+			p.win.timers.discardDue(limitNow)
+		}
+		if completed {
+			p.win.wakeIfNeedsNextFrame()
+			return
+		}
+		p.win.wakeIfPendingDeferredWork()
+	}()
+	if !suppressTimers && p.win != nil && !p.win.closed && !p.win.timers.draining && p.win.hasDueTimersNow() {
+		limitNow = p.win.currentNow()
+		hitLimit = p.win.drainDueTimers(limitNow, budget)
+		if !p.win.drainAppWork() || p.win.closed {
+			completed = true
+			return hitLimit, limitNow
+		}
+	}
+	needFrame := p.hasFrameWork() || p.needsAnimationFrame()
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	hasDrainablePostEvents := canDrainPost && p.lifecycle.hasPostEvents()
 	hasPendingInputs := p.win != nil && p.win.input.canDrainPendingInputs()
-	completed := false
-	defer func() {
-		if !completed {
-			p.win.wakeIfPendingDeferredWork()
-		}
-	}()
 	if !needFrame && !hasDrainablePostEvents && !hasPendingInputs {
 		if p.shouldVerifyIncremental() {
 			p.runIdleOracleCheck()
 		}
 		completed = true
-		return
+		return hitLimit, limitNow
 	}
 	if !needFrame && p.shouldVerifyIncremental() {
 		p.runIdleOracleCheck()
 	}
 	if needFrame || hasDrainablePostEvents {
-		app.Batch(func() {
-			if !needFrame {
-				app.withPhase(phaseDraining, p.drainPostEvents)
-				return
-			}
-			p.executeFramePipeline(app, false)
-		})
+		p.runBatchedFrameWork(app, needFrame)
 	}
 	if p.win == nil || !p.win.drainAppWork() {
 		completed = true
-		return
+		return hitLimit, limitNow
 	}
 	if p.win.input.canDrainPendingInputs() {
 		p.win.drainPendingInputsAtSafeExit()
 		if !p.win.drainAppWork() {
 			completed = true
-			return
+			return hitLimit, limitNow
 		}
 	}
 	app.notifyResolveWaiters(p.win)
 	completed = true
-	p.win.wakeIfNeedsNextFrame()
+	return hitLimit, limitNow
 }
 
 func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	p.prepareFrameRecoveryState()
-	if !p.manualClock {
+	if !p.verifyOnly && !p.manualClock {
 		p.now = time.Now()
 	}
 	p.producingFrame = true
@@ -434,6 +461,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.oracle = oracle
 		defer func() { p.oracle = nil }()
 	}
+	p.prepareAnimationConsumersForFrame()
 
 	normalReturn := false
 	defer func() {
@@ -472,7 +500,14 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.tree.ids.rebuild(root, p.tree.allowDuplicateIDs)
 	}
 	if verify {
-		p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, scale, preTree, oracle.tape, skipPaint)
+		p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, preTree, oracle.tape, skipPaint)
+	}
+	if !p.verifyOnly {
+		if p.tree.canTrackAnim() {
+			p.tree.reconcileAnimatingState(root)
+		}
+		p.lastFrameNow = p.now
+		p.hasCommittedFrame = true
 	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)

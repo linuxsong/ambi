@@ -121,8 +121,11 @@ func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
 			panic(lifecyclePhaseError{op: op, phase: eff.String()})
 		}
 	}
-	if p != nil && p.producingFrame {
+	if (app != nil && app.hasAnyWindowProducingFrame()) || (p != nil && p.producingFrame) {
 		panic(lifecyclePhaseError{op: op, phase: "producingFrame"})
+	}
+	if (app != nil && app.hasAnyWindowDrainingTimers()) || (p != nil && p.win != nil && p.win.timers.draining) {
+		panic(lifecyclePhaseError{op: op, phase: phaseDraining.String()})
 	}
 }
 
@@ -766,7 +769,6 @@ type Cx struct {
 	layoutDirDep   *sourceCore
 	defaultEnvDeps map[uint32]*sourceCore
 	now            time.Time
-	moving         bool
 	scope          Scope
 	readTarget     *readRecorder
 }
@@ -874,9 +876,10 @@ func (cx *Cx) frameTime() time.Time {
 }
 
 func (cx *Cx) stillMoving() {
-	if cx != nil {
-		cx.moving = true
+	if cx == nil || cx.readTarget == nil || cx.app.isVerifyReadOnly() {
+		return
 	}
+	cx.readTarget.stillMoving = true
 }
 
 func (cx *Cx) registerScopeResource(r scopedLifecycle) {
@@ -1009,7 +1012,12 @@ func (c *paintReadCtx) frameTime() time.Time {
 	return c.now
 }
 
-func (c *paintReadCtx) stillMoving() {}
+func (c *paintReadCtx) stillMoving() {
+	if c == nil || c.readTarget == nil || c.app.isVerifyReadOnly() {
+		return
+	}
+	c.readTarget.stillMoving = true
+}
 
 // verifyReadContext runs reactive reads strictly read-only without mutating caches
 // or registering subscriptions.
@@ -1046,9 +1054,10 @@ func (v *verifyReadContext) stillMoving() {}
 
 // readRecorder deduplicates reactive dependencies collected during one evaluation.
 type readRecorder struct {
-	reads     []depRecord
-	index     map[depNode]int
-	readScope bool
+	reads       []depRecord
+	index       map[depNode]int
+	readScope   bool
+	stillMoving bool
 }
 
 type depRecord struct {

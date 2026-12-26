@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type dummyApp struct {
@@ -54,12 +55,14 @@ func (h *dummyAppHandle) AttachAgentHook(hook AgentHook) (detach func(), err err
 }
 
 type dummyHeadless struct {
-	cfg      HeadlessConfig
-	closed   bool
-	pointers []PointerInput
-	keys     []KeyInput
-	active   []bool
-	order    []uint64
+	cfg       HeadlessConfig
+	closed    bool
+	pointers  []PointerInput
+	keys      []KeyInput
+	active    []bool
+	order     []uint64
+	advanced  []time.Duration
+	animating bool
 }
 
 func (h *dummyHeadless) Close()                                  { h.closed = true }
@@ -82,6 +85,8 @@ func (h *dummyHeadless) FocusOrder() []uint64                    { return h.orde
 func (h *dummyHeadless) Focus(uint64)                            {}
 func (h *dummyHeadless) Blur()                                   {}
 func (h *dummyHeadless) Settle()                                 {}
+func (h *dummyHeadless) Advance(d time.Duration)                 { h.advanced = append(h.advanced, d) }
+func (h *dummyHeadless) Animating() bool                         { return h.animating }
 func (h *dummyHeadless) Counters() FrameCounters                 { return FrameCounters{} }
 func (h *dummyHeadless) VerifyIncremental() error                { return nil }
 
@@ -472,8 +477,10 @@ func TestM12DTOAndEncodingConstants(t *testing.T) {
 	dh.SendPointer(PointerInput{Phase: PointerPhaseMove, Type: PointerTypeMouse, PositionX: 12, PositionY: 34})
 	dh.SendKey(KeyInput{Key: "a", Text: "a", Modifiers: ModifierShift, Repeat: true})
 	dh.SetWindowActive(false)
-	if len(dh.pointers) != 1 || dh.pointers[0].Type != PointerTypeMouse || len(dh.keys) != 1 || dh.keys[0].Key != "a" || len(dh.FocusOrder()) != 2 || len(dh.active) != 1 || dh.active[0] {
-		t.Fatalf("unexpected dummyHeadless state: %+v %+v %+v %+v", dh.pointers, dh.keys, dh.FocusOrder(), dh.active)
+	dh.Advance(16 * time.Millisecond)
+	dh.animating = true
+	if len(dh.pointers) != 1 || dh.pointers[0].Type != PointerTypeMouse || len(dh.keys) != 1 || dh.keys[0].Key != "a" || len(dh.FocusOrder()) != 2 || len(dh.active) != 1 || dh.active[0] || len(dh.advanced) != 1 || dh.advanced[0] != 16*time.Millisecond || !dh.Animating() {
+		t.Fatalf("unexpected dummyHeadless state: %+v %+v %+v %+v %+v %v", dh.pointers, dh.keys, dh.FocusOrder(), dh.active, dh.advanced, dh.Animating())
 	}
 	var _ = (AgentActionCatalog)(nil)
 }

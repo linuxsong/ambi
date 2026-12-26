@@ -1518,7 +1518,7 @@ func (b *StyleBuilder) Ease(curve Easing) *StyleBuilder {
 func (b *StyleBuilder) EnterTiming(t Timing) *StyleBuilder {
 	s := b.ensureWritable()
 	m := s.motionValues()
-	m.enter = t.normalized()
+	m.enter = t
 	s.setMotion(m)
 	s.set[0] |= sEnterTiming
 	return b
@@ -1528,7 +1528,7 @@ func (b *StyleBuilder) EnterTiming(t Timing) *StyleBuilder {
 func (b *StyleBuilder) ExitTiming(t Timing) *StyleBuilder {
 	s := b.ensureWritable()
 	m := s.motionValues()
-	m.exit = t.normalized()
+	m.exit = t
 	s.setMotion(m)
 	s.set[0] |= sExitTiming
 	return b

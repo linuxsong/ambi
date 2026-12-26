@@ -50,12 +50,16 @@ func SubscribeATSPIStatus(ctx context.Context, onChange func(ATSPIStatus)) {
 // It shares the process-wide AT-SPI monitor in registry-compatibility mode so
 // callers without Session IsEnabled still observe active listeners.
 func ObserveATSPIListeners(ctx context.Context, report func(int)) {
+	observeATSPIListeners(sharedATSPIWatcher, ctx, report)
+}
+
+func observeATSPIListeners(w *atspiWatcher, ctx context.Context, report func(int)) {
 	if ctx == nil || report == nil || ctx.Err() != nil {
 		return
 	}
 	var sent bool
 	var lastCount int
-	sharedATSPIWatcher.subscribe(ctx, true, func(status ATSPIStatus) {
+	w.subscribe(ctx, true, func(status ATSPIStatus) {
 		if !sent || status.ListenerCount != lastCount {
 			sent = true
 			lastCount = status.ListenerCount
@@ -133,18 +137,21 @@ type atspiSub struct {
 	wake               chan struct{}
 	latest             ATSPIStatus
 	hasLatest          bool
+	delivered          bool
 }
 
 type atspiWatcher struct {
-	mu        sync.Mutex
-	state     watcherState
-	runGen    uint64
-	cancel    context.CancelFunc
-	modeWake  chan struct{}
-	hasStatus bool
-	status    ATSPIStatus
-	nextSubID uint64
-	subs      map[uint64]*atspiSub
+	mu           sync.Mutex
+	state        watcherState
+	runGen       uint64
+	cancel       context.CancelFunc
+	modeWake     chan struct{}
+	hasStatus    bool
+	fullProbed   bool
+	compatProbed bool
+	status       ATSPIStatus
+	nextSubID    uint64
+	subs         map[uint64]*atspiSub
 
 	// Test seams (nil in production).
 	readEnvAddr    func() string
@@ -281,15 +288,18 @@ func (w *atspiWatcher) registerSub(ctx context.Context, compatOnly bool) (uint64
 	case watcherIdle:
 		w.state = watcherRunning
 		w.hasStatus = false
+		w.fullProbed = false
+		w.compatProbed = false
 		w.status = ATSPIStatus{}
 		w.runGen++
 		genCtx, cancel := context.WithCancel(context.Background())
 		w.cancel = cancel
 		go w.runWatcher(genCtx, w.runGen)
 	case watcherRunning:
-		if w.hasStatus {
+		if w.hasStatus && w.modeProbedLocked(compatOnly) {
 			sub.latest = w.status
 			sub.hasLatest = true
+			sub.delivered = true
 			signalWake(sub.wake)
 		}
 		signalWake(w.modeWake)
@@ -297,6 +307,13 @@ func (w *atspiWatcher) registerSub(ctx context.Context, compatOnly bool) (uint64
 		// Wait for the exiting runWatcher generation to hand off cleanly.
 	}
 	return id, sub
+}
+
+func (w *atspiWatcher) modeProbedLocked(compatOnly bool) bool {
+	if compatOnly {
+		return w.compatProbed
+	}
+	return w.fullProbed
 }
 
 func (w *atspiWatcher) unregisterSub(id uint64) {
@@ -310,6 +327,12 @@ func (w *atspiWatcher) unregisterSub(id uint64) {
 	if !hasFull && !hasCompat {
 		w.stopRunningLocked()
 		return
+	}
+	if !hasFull {
+		w.fullProbed = false
+	}
+	if !hasCompat {
+		w.compatProbed = false
 	}
 	// Always wake the coordinator after deleting a subscriber: cancelling the
 	// subscriber's context already flips sweepAndModesLocked() before this lock
@@ -356,7 +379,7 @@ func (w *atspiWatcher) sweepAndModesLocked() (hasFull, hasCompat bool) {
 	return hasFull, hasCompat
 }
 
-func (w *atspiWatcher) publish(myGen uint64, snap ATSPIStatus) {
+func (w *atspiWatcher) publish(myGen uint64, snap ATSPIStatus, fullProbed, compatProbed bool) {
 	if !snap.SessionReady {
 		snap.IsEnabled = false
 	}
@@ -365,17 +388,21 @@ func (w *atspiWatcher) publish(myGen uint64, snap ATSPIStatus) {
 	if w.runGen != myGen || w.state != watcherRunning {
 		return
 	}
-	if w.hasStatus && w.status == snap {
-		return
-	}
+	changed := !w.hasStatus || w.status != snap
 	w.hasStatus = true
 	w.status = snap
+	w.fullProbed = fullProbed
+	w.compatProbed = compatProbed
 	for _, sub := range w.subs {
-		if sub.ctx.Err() != nil {
+		if sub.ctx.Err() != nil || !w.modeProbedLocked(sub.compatRegistryOnly) {
+			continue
+		}
+		if !changed && sub.delivered {
 			continue
 		}
 		sub.latest = snap
 		sub.hasLatest = true
+		sub.delivered = true
 		signalWake(sub.wake)
 	}
 }
@@ -388,6 +415,8 @@ func (w *atspiWatcher) finishWatcher(myGen uint64) (context.Context, uint64, boo
 	}
 	hasFull, hasCompat := w.sweepAndModesLocked()
 	w.hasStatus = false
+	w.fullProbed = false
+	w.compatProbed = false
 	w.status = ATSPIStatus{}
 	if hasFull || hasCompat {
 		w.state = watcherRunning
@@ -685,15 +714,16 @@ func (r *registryWatcher) wakeCh() <-chan struct{} {
 }
 
 type watcherLoop struct {
-	w         *atspiWatcher
-	genCtx    context.Context
-	myGen     uint64
-	envAddr   string
-	hasFull   bool
-	hasCompat bool
-	published bool
-	sess      sessionWatcher
-	reg       registryWatcher
+	w            *atspiWatcher
+	genCtx       context.Context
+	myGen        uint64
+	envAddr      string
+	hasFull      bool
+	hasCompat    bool
+	fullProbed   bool
+	compatProbed bool
+	sess         sessionWatcher
+	reg          registryWatcher
 }
 
 func (l *watcherLoop) effectiveEnabled() bool {
@@ -776,9 +806,7 @@ func (l *watcherLoop) reconcileAndPublish() {
 
 func (l *watcherLoop) reconcileSession() {
 	if !l.needSession() {
-		if l.sess.conn != nil || l.sess.backoffTimer.active() {
-			l.sess.resetFull()
-		}
+		l.sess.resetFull()
 		return
 	}
 	if l.sess.conn == nil {
@@ -807,7 +835,12 @@ func (l *watcherLoop) reconcileSessionProp() {
 }
 
 func (l *watcherLoop) reconcileSessionAddr() {
-	if !l.needAddr() || l.sess.busAddr != "" || l.reg.backoffTimer.active() {
+	if !l.needAddr() {
+		l.sess.busAddr = ""
+		l.sess.addr.reset()
+		return
+	}
+	if l.sess.busAddr != "" || l.reg.backoffTimer.active() {
 		l.sess.addr.reset()
 		return
 	}
@@ -820,9 +853,7 @@ func (l *watcherLoop) reconcileRegistry() {
 	active := l.effectiveEnabled() || l.hasCompat
 	addr := l.resolvedAddr()
 	if !active {
-		if l.reg.conn != nil || l.reg.backoffTimer.active() {
-			l.reg.resetFull()
-		}
+		l.reg.resetFull()
 		return
 	}
 	if addr == "" {
@@ -846,22 +877,34 @@ func (l *watcherLoop) reconcileRegistry() {
 	}
 }
 
-func (l *watcherLoop) initialProbePending() bool {
-	if l.published || l.reg.ready {
+func (l *watcherLoop) fullProbePending() bool {
+	return l.sess.conn != nil && l.sess.owner != "" && !l.sess.ready && l.sess.prop.inFlight()
+}
+
+func (l *watcherLoop) compatProbePending() bool {
+	if l.reg.ready {
 		return false
 	}
-	sessPending := l.hasFull && l.sess.conn != nil && l.sess.owner != "" && !l.sess.ready && l.sess.prop.inFlight()
-	regPending := (l.hasCompat && l.needAddr() && l.sess.conn != nil && l.sess.owner != "" && l.sess.busAddr == "" && l.sess.addr.inFlight()) ||
-		(l.reg.conn != nil && (l.reg.readCall != nil || l.reg.retryTimer.active()))
-	return sessPending || regPending
+	addrPending := l.needAddr() && l.sess.conn != nil && l.sess.owner != "" && l.sess.busAddr == "" && l.sess.addr.inFlight()
+	regPending := l.reg.conn != nil && (l.reg.readCall != nil || l.reg.retryTimer.active())
+	return addrPending || regPending
 }
 
 func (l *watcherLoop) maybePublish() {
-	if l.initialProbePending() {
+	if !l.hasFull {
+		l.fullProbed = false
+	} else if !l.fullProbed && !l.fullProbePending() {
+		l.fullProbed = true
+	}
+	if !l.hasCompat {
+		l.compatProbed = false
+	} else if !l.compatProbed && !l.compatProbePending() {
+		l.compatProbed = true
+	}
+	if !l.fullProbed && !l.compatProbed {
 		return
 	}
-	l.published = true
-	l.publishSnapshot()
+	l.publishSnapshot(l.fullProbed, l.compatProbed)
 }
 
 func (l *watcherLoop) connectSession() {
@@ -1197,7 +1240,7 @@ func (l *watcherLoop) startRegQuery() {
 	reqCtx, cancel := context.WithTimeout(l.genCtx, 5*time.Second)
 	l.reg.cancelRead = cancel
 	l.reg.readCall = l.reg.conn.Object(registryName, registryPath).GoWithContext(
-		reqCtx, registryName+".GetRegisteredEvents", 0, nil)
+		reqCtx, registryName+".GetRegisteredEvents", dbus.FlagNoAutoStart, nil)
 }
 
 func nextRegistryRetryDelay(r *preferenceRetries) time.Duration {
@@ -1284,7 +1327,7 @@ func (l *watcherLoop) onRegReply(completed *dbus.Call) {
 	l.reg.dirty = false
 }
 
-func (l *watcherLoop) publishSnapshot() {
+func (l *watcherLoop) publishSnapshot(fullProbed, compatProbed bool) {
 	snap := ATSPIStatus{
 		SessionReady: l.sess.ready,
 		IsEnabled:    l.effectiveEnabled(),
@@ -1295,5 +1338,5 @@ func (l *watcherLoop) publishSnapshot() {
 		snap.ListenerCount = l.reg.count
 		snap.HasAnnounceListener = l.reg.hasAnnounce
 	}
-	l.w.publish(l.myGen, snap)
+	l.w.publish(l.myGen, snap, fullProbed, compatProbed)
 }

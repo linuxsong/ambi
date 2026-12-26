@@ -259,6 +259,7 @@ type fakeA11yBus struct {
 	blockProp    bool
 	propEntered  chan struct{}
 	propRelease  chan struct{}
+	stop         <-chan struct{}
 	onGetAddress func(call int32) (string, *dbus.Error)
 }
 
@@ -271,6 +272,7 @@ func (f *fakeA11yBus) Get(iface, prop string) (dbus.Variant, *dbus.Error) {
 	block := f.blockProp
 	entered := f.propEntered
 	release := f.propRelease
+	stop := f.stop
 	err := f.propErr
 	enabled := f.enabled
 	f.mu.Unlock()
@@ -282,7 +284,11 @@ func (f *fakeA11yBus) Get(iface, prop string) (dbus.Variant, *dbus.Error) {
 				close(entered)
 			}
 		}
-		<-release
+		select {
+		case <-release:
+		case <-stop:
+			return dbus.Variant{}, dbus.NewError(dbusName+".Error.NoReply", nil)
+		}
 	}
 	if err != nil {
 		return dbus.Variant{}, err
@@ -308,6 +314,11 @@ func (f *fakeA11yBus) GetAddress() (string, *dbus.Error) {
 
 func exportFakeA11yBus(t *testing.T, conn *dbus.Conn, f *fakeA11yBus) {
 	t.Helper()
+	f.mu.Lock()
+	if f.stop == nil {
+		f.stop = t.Context().Done()
+	}
+	f.mu.Unlock()
 	if err := conn.ExportMethodTable(map[string]any{"Get": f.Get}, a11yBusPath, propsInterface); err != nil {
 		t.Fatal(err)
 	}
@@ -1358,7 +1369,11 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 			onQuery: func() ([]registryListener, *dbus.Error) {
 				if queryNum.Add(1) == 1 {
 					close(entered)
-					<-release
+					select {
+					case <-release:
+					case <-t.Context().Done():
+						return nil, dbus.NewError(dbusName+".Error.NoReply", nil)
+					}
 					return []registryListener{{Sender: ":1.1", Event: "stale"}}, nil
 				}
 				return []registryListener{{Sender: ":1.1", Event: "a"}, {Sender: ":1.1", Event: "b"}}, nil
@@ -1458,12 +1473,211 @@ func TestSharedATSPIWatcherNoAutoStartAndLifecycle(t *testing.T) {
 			t.Fatalf("connectSession did not drain queued owner on ownerMissing: owner=%q", l2.sess.owner)
 		}
 		l2.reconcileSession()
-		if !l2.initialProbePending() {
-			t.Fatal("initialProbePending must stay true while fresh owner Properties.Get is in flight")
+		if !l2.fullProbePending() {
+			t.Fatal("fullProbePending must stay true while fresh owner Properties.Get is in flight")
 		}
 		l2.sess.prop.reset()
 		l2.sess.queue = nil
 		l2.sess.conn = nil
+	})
+
+	t.Run("registry_no_autostart_with_activatable_service", func(t *testing.T) {
+		svcDir := t.TempDir()
+		marker := filepath.Join(t.TempDir(), "reg-activated")
+		execScript := filepath.Join(svcDir, "fake-registry.sh")
+		script := fmt.Sprintf("#!/bin/sh\necho ok > %q\nexit 1\n", marker)
+		if err := os.WriteFile(execScript, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		serviceFile := fmt.Sprintf("[D-BUS Service]\nName=%s\nExec=%s\n", registryName, execScript)
+		if err := os.WriteFile(filepath.Join(svcDir, registryName+".service"), []byte(serviceFile), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Positive control: active call without FlagNoAutoStart triggers activation.
+		controlAddr := startIsolatedBus(t, svcDir)
+		controlConn := dialPrivateBus(t, controlAddr)
+		_ = controlConn.Object(registryName, registryPath).Call(registryName+".GetRegisteredEvents", 0).Err
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(marker); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("positive control did not activate Registry .service: %v", err)
+		}
+		_ = os.Remove(marker)
+
+		// Negative test: shared watcher passes FlagNoAutoStart and must never activate Registry.
+		regAddr := startIsolatedBus(t, svcDir)
+		w := newATSPIWatcher()
+		w.readEnvAddr = func() string { return regAddr }
+		ch, cancel, done := startSub(t, w, true)
+		waitStatus(t, ch, func(s ATSPIStatus) bool {
+			return s.BusAddress == regAddr && !s.RegistryReady && s.ListenerCount == 0
+		}, "unactivated registry status")
+		time.Sleep(150 * time.Millisecond)
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatalf("watcher unexpectedly activated %s: err=%v", registryName, err)
+		}
+		cancel()
+		<-done
+	})
+
+	t.Run("dual_axis_first_probe_gating_no_spurious_zero", func(t *testing.T) {
+		t.Run("full_then_compat_with_listener_first_is_1", func(t *testing.T) {
+			sessAddr := startIsolatedBus(t, "")
+			regAddr := startIsolatedBus(t, "")
+			sessSrvConn := dialPrivateBus(t, sessAddr)
+			regSrvConn := dialPrivateBus(t, regAddr)
+			exportFakeRegistry(t, regSrvConn, &fakeRegistry{events: []registryListener{{Sender: ":1.1", Event: "object"}}})
+			exportFakeA11yBus(t, sessSrvConn, &fakeA11yBus{enabled: false, addr: regAddr})
+
+			w := newBusWatcher(sessAddr)
+			fullCh, cancelFull, fullDone := startSub(t, w, false)
+			waitStatus(t, fullCh, func(s ATSPIStatus) bool {
+				return s.SessionReady && !s.IsEnabled && s.BusAddress == "" && !s.RegistryReady
+			}, "initial full disabled")
+
+			counts := make(chan int, 8)
+			compatCtx, cancelCompat := context.WithCancel(context.Background())
+			compatDone := make(chan struct{})
+			go func() {
+				defer close(compatDone)
+				observeATSPIListeners(w, compatCtx, func(n int) {
+					select {
+					case counts <- n:
+					case <-compatCtx.Done():
+					}
+				})
+			}()
+			t.Cleanup(func() {
+				cancelCompat()
+				<-compatDone
+			})
+
+			select {
+			case first := <-counts:
+				if first != 1 {
+					t.Fatalf("first compat callback = %d, want 1 (no spurious 0 -> 1 pulse)", first)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("timed out waiting for first compat callback")
+			}
+			cancelCompat()
+			<-compatDone
+			cancelFull()
+			<-fullDone
+		})
+
+		t.Run("full_then_compat_equal_zero_still_delivers_first_0", func(t *testing.T) {
+			sessAddr := startIsolatedBus(t, "")
+			sessSrvConn := dialPrivateBus(t, sessAddr)
+			exportFakeA11yBus(t, sessSrvConn, &fakeA11yBus{
+				enabled: false,
+				addrErr: dbus.NewError(dbusName+".Error.NoReply", nil),
+			})
+
+			w := newBusWatcher(sessAddr)
+			w.reqRetryDelay = func(int) time.Duration { return 5 * time.Second }
+			fullCh, cancelFull, fullDone := startSub(t, w, false)
+			waitStatus(t, fullCh, func(s ATSPIStatus) bool {
+				return s.SessionReady && !s.IsEnabled && s.BusAddress == "" && !s.RegistryReady
+			}, "initial full disabled")
+
+			counts := make(chan int, 8)
+			compatCtx, cancelCompat := context.WithCancel(context.Background())
+			compatDone := make(chan struct{})
+			go func() {
+				defer close(compatDone)
+				observeATSPIListeners(w, compatCtx, func(n int) {
+					select {
+					case counts <- n:
+					case <-compatCtx.Done():
+					}
+				})
+			}()
+			t.Cleanup(func() {
+				cancelCompat()
+				<-compatDone
+			})
+
+			select {
+			case first := <-counts:
+				if first != 0 {
+					t.Fatalf("first compat callback = %d, want 0", first)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("timed out waiting for first compat 0 when snapshot equals prior w.status")
+			}
+			cancelCompat()
+			<-compatDone
+			cancelFull()
+			<-fullDone
+		})
+
+		t.Run("compat_then_full_and_full_rejoin_first_is_session_ready", func(t *testing.T) {
+			sessAddr := startIsolatedBus(t, "")
+			regAddr := startIsolatedBus(t, "")
+			sessSrvConn := dialPrivateBus(t, sessAddr)
+			regSrvConn := dialPrivateBus(t, regAddr)
+			exportFakeRegistry(t, regSrvConn, &fakeRegistry{events: []registryListener{{Sender: ":1.1", Event: "object"}}})
+			exportFakeA11yBus(t, sessSrvConn, &fakeA11yBus{enabled: false, addr: regAddr})
+
+			var lastSessConn atomic.Pointer[dbus.Conn]
+			w := newATSPIWatcher()
+			w.readEnvAddr = func() string { return regAddr }
+			w.dialSession = func(ctx context.Context, queue *portalSignals) (*dbus.Conn, error) {
+				c, err := dbus.Connect(sessAddr, dbus.WithContext(ctx), dbus.WithSignalHandler(queue))
+				if err == nil {
+					lastSessConn.Store(c)
+				}
+				return c, err
+			}
+
+			compatCh, cancelCompat, compatDone := startSub(t, w, true)
+			waitStatus(t, compatCh, func(s ATSPIStatus) bool { return s.RegistryReady && s.ListenerCount == 1 }, "initial compat ready")
+
+			// First hot-added full must receive SessionReady=true as its very first callback.
+			fullCh1, cancelFull1, fullDone1 := startSub(t, w, false)
+			select {
+			case first := <-fullCh1:
+				if !first.SessionReady {
+					t.Fatalf("first full callback had SessionReady=false: %+v", first)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("timed out waiting for first full callback")
+			}
+
+			// Exit full while compat stays alive, wait for session connection close, then rejoin full.
+			sessConn1 := lastSessConn.Load()
+			if sessConn1 == nil {
+				t.Fatal("expected live session conn")
+			}
+			cancelFull1()
+			<-fullDone1
+			select {
+			case <-sessConn1.Context().Done():
+			case <-time.After(2 * time.Second):
+				t.Fatal("session conn was not closed after full exit")
+			}
+
+			fullCh2, cancelFull2, fullDone2 := startSub(t, w, false)
+			select {
+			case first := <-fullCh2:
+				if !first.SessionReady {
+					t.Fatalf("rejoined full callback had SessionReady=false: %+v", first)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("timed out waiting for rejoined full callback")
+			}
+			cancelFull2()
+			<-fullDone2
+			cancelCompat()
+			<-compatDone
+		})
 	})
 
 	t.Run("live_registry_disconnect_throttles_get_address_before_rebind", func(t *testing.T) {

@@ -206,9 +206,15 @@ type canvasImageNode struct {
 }
 
 type canvasImageEntry struct {
-	inline [inlineCanvasImageCap]canvasImageNode
-	n      int
-	extra  []canvasImageNode
+	inline       [inlineCanvasImageCap]canvasImageNode
+	n            int
+	extra        []canvasImageNode
+	deliveredVer uint64
+}
+
+type staleImageVer struct {
+	img *ImageData
+	ver uint64
 }
 
 func (e *canvasImageEntry) addOrMin(id NodeID, ver uint64) {
@@ -252,16 +258,19 @@ type canvasImageRecord struct {
 }
 
 type canvasImageTracker struct {
-	committed  map[*ImageData]canvasImageEntry
-	staging    map[*ImageData]canvasImageEntry
-	pendingLog []canvasImageRecord
-	staleNodes []NodeID
+	committed      map[*ImageData]canvasImageEntry
+	staging        map[*ImageData]canvasImageEntry
+	pendingLog     []canvasImageRecord
+	staleNodes     []NodeID
+	staleDelivered []staleImageVer
 }
 
 func (t *canvasImageTracker) begin() {
 	clear(t.pendingLog)
 	t.pendingLog = t.pendingLog[:0]
 	t.staleNodes = t.staleNodes[:0]
+	clear(t.staleDelivered)
+	t.staleDelivered = t.staleDelivered[:0]
 }
 
 func (t *canvasImageTracker) mark() int {
@@ -306,7 +315,16 @@ func (t *canvasImageTracker) commit(win *Window) {
 	for _, rec := range t.pendingLog {
 		entry := t.staging[rec.img]
 		entry.addOrMin(rec.nodeID, rec.ver)
+		if rec.ver > entry.deliveredVer {
+			entry.deliveredVer = rec.ver
+		}
 		t.staging[rec.img] = entry
+	}
+	for img, entry := range t.staging {
+		if old, ok := t.committed[img]; ok && old.deliveredVer > entry.deliveredVer {
+			entry.deliveredVer = old.deliveredVer
+			t.staging[img] = entry
+		}
 	}
 	if win != nil {
 		for img := range t.committed {
@@ -316,11 +334,16 @@ func (t *canvasImageTracker) commit(win *Window) {
 		}
 		for img, entry := range t.staging {
 			curVer := img.ensureSubscriberAndCheckVersion(win)
+			hasStale := false
 			entry.forEach(func(node canvasImageNode) {
 				if node.minDrawnVer != curVer {
 					t.staleNodes = append(t.staleNodes, node.id)
+					hasStale = true
 				}
 			})
+			if hasStale {
+				t.staleDelivered = append(t.staleDelivered, staleImageVer{img: img, ver: curVer})
+			}
 		}
 	}
 	clear(t.committed)
@@ -331,6 +354,10 @@ func (t *canvasImageTracker) commit(win *Window) {
 
 func (t *canvasImageTracker) flushStale(tree *treeStore, win *Window) {
 	if len(t.staleNodes) == 0 || tree == nil {
+		if len(t.staleDelivered) > 0 {
+			clear(t.staleDelivered)
+			t.staleDelivered = t.staleDelivered[:0]
+		}
 		return
 	}
 	var stackBuf [8]NodeID
@@ -350,6 +377,16 @@ func (t *canvasImageTracker) flushStale(tree *treeStore, win *Window) {
 			marked = true
 		}
 	}
+	if len(t.staleDelivered) > 0 {
+		for _, sv := range t.staleDelivered {
+			if entry, ok := t.committed[sv.img]; ok && sv.ver > entry.deliveredVer {
+				entry.deliveredVer = sv.ver
+				t.committed[sv.img] = entry
+			}
+		}
+		clear(t.staleDelivered)
+		t.staleDelivered = t.staleDelivered[:0]
+	}
 	if marked && win != nil {
 		win.wakeIfNeedsNextFrame()
 	}
@@ -359,6 +396,8 @@ func (t *canvasImageTracker) clearAll(win *Window) {
 	clear(t.pendingLog)
 	t.pendingLog = t.pendingLog[:0]
 	t.staleNodes = t.staleNodes[:0]
+	clear(t.staleDelivered)
+	t.staleDelivered = t.staleDelivered[:0]
 	if win != nil {
 		for img := range t.committed {
 			img.removeSubscriber(win)
@@ -580,6 +619,10 @@ func (w *Window) markSubscribedCanvasNodesDirty(d *ImageData, ver uint64) {
 	if !ok {
 		return
 	}
+	if ver > entry.deliveredVer {
+		entry.deliveredVer = ver
+		w.pipeline.canvasImages.committed[d] = entry
+	}
 	marked := false
 	tree := w.pipeline.tree
 	entry.forEach(func(node canvasImageNode) {
@@ -597,7 +640,12 @@ func (w *Window) markSubscribedCanvasNodesDirty(d *ImageData, ver uint64) {
 }
 
 func (a *App) flushPendingImageUpdatesIfWritable() {
-	if a == nil || len(a.pendingImageUpdates) == 0 || a.isVerifyReadOnly() || !a.isAlive() {
+	if a == nil || len(a.pendingImageUpdates) == 0 || a.isVerifyReadOnly() {
+		return
+	}
+	if !a.isAlive() {
+		clear(a.pendingImageUpdates)
+		a.pendingImageUpdates = nil
 		return
 	}
 	pending := a.pendingImageUpdates

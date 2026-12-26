@@ -58,6 +58,7 @@ type framePipeline struct {
 	pendingCanvasRecordings []pendingCanvasRec
 	committedCanvasTape     map[string]*canvasSceneRecording
 	verifyCanvasAnimIDs     map[NodeID]struct{}
+	canvasPaintTxActive     bool
 	counters                corebridge.FrameCounters
 	paintRC                 paintReadCtx
 	styleScratch            resolvedStyle
@@ -346,7 +347,11 @@ func (p *framePipeline) beginCanvasPaintTx() {
 	clear(p.pendingCanvasRecordings)
 	p.pendingCanvasRecordings = p.pendingCanvasRecordings[:0]
 	if !p.verifyOnly {
+		p.canvasPaintTxActive = true
 		p.canvasImages.begin()
+		if p.paths != nil {
+			p.paths.beginFrame()
+		}
 	}
 }
 
@@ -388,7 +393,11 @@ func (p *framePipeline) rewindCanvasPaintTx(m paintCanvasTxMark) {
 func (p *framePipeline) rollbackCanvasPaintTx() {
 	p.rewindCanvasPaintTx(paintCanvasTxMark{})
 	if !p.verifyOnly {
+		p.canvasPaintTxActive = false
 		p.canvasImages.rollback()
+		if p.paths != nil {
+			p.paths.rollbackFrame()
+		}
 	}
 }
 
@@ -444,8 +453,9 @@ func (p *framePipeline) commitCanvasPaintTx() {
 	clear(p.pendingCanvasRecordings)
 	p.pendingCanvasRecordings = p.pendingCanvasRecordings[:0]
 
+	p.canvasPaintTxActive = false
 	if p.paths != nil {
-		p.paths.endFrame()
+		p.paths.commitFrame()
 	}
 }
 

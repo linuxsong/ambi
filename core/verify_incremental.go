@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -59,6 +60,18 @@ type frameOracleRun struct {
 	canvasRecordingEnabled bool
 	committedCanvas        map[string]*canvasSceneRecording
 	committedUsed          map[string]struct{}
+	mainCanvasImages       *canvasImageTracker
+}
+
+func (o *frameOracleRun) deliveredImageVer(img *ImageData) (uint64, bool) {
+	if o == nil || o.mainCanvasImages == nil || img == nil {
+		return 0, false
+	}
+	entry, ok := o.mainCanvasImages.committed[img]
+	if !ok {
+		return 0, false
+	}
+	return entry.deliveredVer, true
 }
 
 func newVerifyBuildTape() *verifyBuildTape {
@@ -859,6 +872,7 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 		vrc:                    vrc,
 		canvasRecordingEnabled: p.verifyIncremental,
 		committedCanvas:        p.committedCanvasTape,
+		mainCanvasImages:       &p.canvasImages,
 	}
 	defer func() {
 		refPipe.oracle = nil
@@ -2143,8 +2157,11 @@ func pixelBackingValid(pixLen, stride, firstOff, h, rowBytes int) bool {
 	if stride <= 0 || stride < rowBytes || firstOff < 0 || rowBytes <= 0 || h <= 0 {
 		return false
 	}
-	end := int64(firstOff) + int64(h-1)*int64(stride) + int64(rowBytes)
-	return end >= 0 && end <= int64(pixLen)
+	if firstOff > pixLen || rowBytes > pixLen-firstOff {
+		return false
+	}
+	rem := pixLen - firstOff - rowBytes
+	return h-1 <= rem/stride
 }
 
 func imagePixelsEqual(a, b scene.Image) bool {
@@ -2160,6 +2177,9 @@ func imagePixelsEqual(a, b scene.Image) bool {
 	w, h := a.Src.Rect.Dx(), a.Src.Rect.Dy()
 	if w <= 0 || h <= 0 {
 		return true
+	}
+	if w > math.MaxInt/4 {
+		return false
 	}
 	rowBytes := w * 4
 	aOff := a.Src.PixOffset(a.Src.Rect.Min.X, a.Src.Rect.Min.Y)

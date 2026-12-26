@@ -175,7 +175,7 @@ func runGoListWith(ctx context.Context, dir string, spec loadSpec, listFn goList
 		if err != nil {
 			return nil, fmt.Errorf("ios main import closure (%s %s): %w", spec.target, spec.label(), err)
 		}
-		if err := validateImportClosure(spec, closure); err != nil {
+		if err := validateImportClosure(spec, "ios main import closure", closure); err != nil {
 			return nil, err
 		}
 	}
@@ -196,7 +196,7 @@ func runGoListWith(ctx context.Context, dir string, spec loadSpec, listFn goList
 		if err != nil {
 			return nil, fmt.Errorf("ios core test import closure (%s %s): %w", spec.target, spec.label(), err)
 		}
-		if err := validateImportClosure(spec, closure); err != nil {
+		if err := validateImportClosure(spec, "ios core test import closure", closure); err != nil {
 			return nil, err
 		}
 	}
@@ -315,17 +315,17 @@ func validateLoadedPackages(spec loadSpec, pkgs []pkgInfo) ([]string, error) {
 	return slices.Compact(iosMainImports), nil
 }
 
-func validateImportClosure(spec loadSpec, pkgs []pkgInfo) error {
+func validateImportClosure(spec loadSpec, kind string, pkgs []pkgInfo) error {
 	if len(pkgs) == 0 {
-		return fmt.Errorf("ios main import closure returned no packages (%s %s)", spec.target, spec.label())
+		return fmt.Errorf("%s returned no packages (%s %s)", kind, spec.target, spec.label())
 	}
 	for i := range pkgs {
 		p := &pkgs[i]
 		if len(p.DepsErrors) > 0 {
-			return fmt.Errorf("ios main import closure dependency error (%s %s) in %s: %s", spec.target, spec.label(), p.ImportPath, p.DepsErrors[0].Err)
+			return fmt.Errorf("%s dependency error (%s %s) in %s: %s", kind, spec.target, spec.label(), p.ImportPath, p.DepsErrors[0].Err)
 		}
 		if p.Error != nil {
-			return fmt.Errorf("ios main import closure package error (%s %s) in %s (name=%q): %s", spec.target, spec.label(), p.ImportPath, p.Name, p.Error.Err)
+			return fmt.Errorf("%s package error (%s %s) in %s (name=%q): %s", kind, spec.target, spec.label(), p.ImportPath, p.Name, p.Error.Err)
 		}
 	}
 	return nil
@@ -354,7 +354,7 @@ func validateCoreTestPackages(spec loadSpec, testPkgs []pkgInfo, coreTargetSet m
 			continue
 		}
 		validByPath[tp.ImportPath] = tp
-		if tp.ForTest != "" && slices.Contains(tp.Imports, "C") {
+		if (tp.ForTest != "" || isSyntheticTestVariant(tp.ImportPath)) && slices.Contains(tp.Imports, "C") {
 			return nil, fmt.Errorf("core test variant %s must not import C", tp.ImportPath)
 		}
 	}
@@ -366,6 +366,7 @@ func collectIOSTestImports(iosTestMains []*pkgInfo, validByPath map[string]*pkgI
 		return nil, nil
 	}
 	var iosTestImports []string
+	visited := make(map[string]bool)
 	for _, tp := range iosTestMains {
 		for _, imp := range tp.Imports {
 			if imp == "C" {
@@ -380,7 +381,7 @@ func collectIOSTestImports(iosTestMains []*pkgInfo, validByPath map[string]*pkgI
 				return nil, fmt.Errorf("ios/arm64 test main package %s references missing synthetic test variant %q", tp.ImportPath, imp)
 			}
 			var err error
-			iosTestImports, err = appendVariantRealImports(iosTestImports, variant)
+			iosTestImports, err = appendVariantRealImports(iosTestImports, variant, validByPath, visited)
 			if err != nil {
 				return nil, err
 			}
@@ -393,13 +394,27 @@ func collectIOSTestImports(iosTestMains []*pkgInfo, validByPath map[string]*pkgI
 	return slices.Compact(iosTestImports), nil
 }
 
-func appendVariantRealImports(dst []string, variant *pkgInfo) ([]string, error) {
+func appendVariantRealImports(dst []string, variant *pkgInfo, validByPath map[string]*pkgInfo, visited map[string]bool) ([]string, error) {
+	if visited[variant.ImportPath] {
+		return dst, nil
+	}
+	visited[variant.ImportPath] = true
 	for _, imp := range variant.Imports {
 		if imp == "C" {
 			return nil, fmt.Errorf("ios/arm64 test variant %s must not import C", variant.ImportPath)
 		}
 		if !isSyntheticTestVariant(imp) {
 			dst = append(dst, imp)
+			continue
+		}
+		nested, ok := validByPath[imp]
+		if !ok {
+			return nil, fmt.Errorf("ios/arm64 test variant %s references missing synthetic test variant %q", variant.ImportPath, imp)
+		}
+		var err error
+		dst, err = appendVariantRealImports(dst, nested, validByPath, visited)
+		if err != nil {
+			return nil, err
 		}
 	}
 	return dst, nil

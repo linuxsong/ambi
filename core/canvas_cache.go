@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"image"
 	"math"
+	"slices"
 
 	"github.com/linuxsong/ambi/internal/paint"
 	"github.com/linuxsong/ambi/internal/scene"
@@ -44,19 +45,32 @@ type pathCache struct {
 	evictions       int
 	gridReleases    int
 	gridRebuilds    int
+	txActive        bool
+	txSeq           uint64
+	txCreated       []*pathEntry
+	txTouched       []pathCacheTouched
+}
+
+type pathCacheTouched struct {
+	entry        *pathEntry
+	prevUsed     uint64
+	prevGridUsed uint64
+	hadGridElem  bool
 }
 
 type pathEntry struct {
-	key       uint64
-	tiles     *paint.Tiles
-	img       *image.RGBA
-	off       image.Point
-	pixelSize int
-	gridSize  int
-	used      uint64
-	gridUsed  uint64
-	elem      *list.Element
-	gridElem  *list.Element
+	key        uint64
+	tiles      *paint.Tiles
+	img        *image.RGBA
+	off        image.Point
+	pixelSize  int
+	gridSize   int
+	used       uint64
+	gridUsed   uint64
+	createdSeq uint64
+	touchedSeq uint64
+	elem       *list.Element
+	gridElem   *list.Element
 }
 
 func (e *pathEntry) pixelBytes() int {
@@ -91,11 +105,94 @@ func newPathCache() *pathCache {
 	}
 }
 
+func (c *pathCache) beginFrame() {
+	c.txActive = true
+	c.txSeq++
+	clear(c.txCreated)
+	c.txCreated = c.txCreated[:0]
+	clear(c.txTouched)
+	c.txTouched = c.txTouched[:0]
+}
+
+func (c *pathCache) recordTouch(e *pathEntry) {
+	if !c.txActive || e == nil || e.createdSeq == c.txSeq || e.touchedSeq == c.txSeq {
+		return
+	}
+	e.touchedSeq = c.txSeq
+	c.txTouched = append(c.txTouched, pathCacheTouched{
+		entry:        e,
+		prevUsed:     e.used,
+		prevGridUsed: e.gridUsed,
+		hadGridElem:  e.gridElem != nil,
+	})
+}
+
+func (c *pathCache) commitFrame() {
+	c.txActive = false
+	clear(c.txCreated)
+	c.txCreated = c.txCreated[:0]
+	clear(c.txTouched)
+	c.txTouched = c.txTouched[:0]
+	c.endFrame()
+}
+
+func (c *pathCache) rollbackFrame() {
+	c.txActive = false
+	for _, e := range slices.Backward(c.txCreated) {
+		if e != nil && c.entries[e.key] == e {
+			c.removeEntry(e)
+		}
+	}
+	for _, rec := range slices.Backward(c.txTouched) {
+		e := rec.entry
+		if e == nil || c.entries[e.key] != e {
+			continue
+		}
+		e.used = rec.prevUsed
+		e.gridUsed = rec.prevGridUsed
+		if !rec.hadGridElem && e.hasGeometry() && e.tiles != nil {
+			e.tiles.ReleaseGeometry()
+		}
+		c.resize(e)
+		reinsertLRUByFrame(&c.lru, e.elem, e.used, false)
+		reinsertLRUByFrame(&c.gridLRU, e.gridElem, e.gridUsed, true)
+	}
+	clear(c.txCreated)
+	c.txCreated = c.txCreated[:0]
+	clear(c.txTouched)
+	c.txTouched = c.txTouched[:0]
+}
+
+func reinsertLRUByFrame(l *list.List, el *list.Element, target uint64, byGrid bool) {
+	if el == nil {
+		return
+	}
+	for cur := l.Back(); cur != nil; cur = cur.Prev() {
+		if cur == el {
+			continue
+		}
+		other, ok := cur.Value.(*pathEntry)
+		if !ok {
+			continue
+		}
+		otherFrame := other.used
+		if byGrid {
+			otherFrame = other.gridUsed
+		}
+		if otherFrame >= target {
+			l.MoveAfter(el, cur)
+			return
+		}
+	}
+	l.MoveToFront(el)
+}
+
 func (c *pathCache) get(key uint64) *pathEntry {
 	e := c.entries[key]
 	if e == nil {
 		return nil
 	}
+	c.recordTouch(e)
 	e.used = c.frame
 	c.lru.MoveToFront(e.elem)
 	return e
@@ -109,6 +206,10 @@ func (c *pathCache) put(e *pathEntry) *pathEntry {
 		e.gridUsed = c.frame
 		e.gridElem = c.gridLRU.PushFront(e)
 	}
+	if c.txActive {
+		e.createdSeq = c.txSeq
+		c.txCreated = append(c.txCreated, e)
+	}
 	c.resize(e)
 	return e
 }
@@ -117,6 +218,7 @@ func (c *pathCache) put(e *pathEntry) *pathEntry {
 // Callers invoke touchGrid only when cold tiles were rasterized or geometry
 // was rebuilt, never on hot tile cache hits.
 func (c *pathCache) touchGrid(e *pathEntry) {
+	c.recordTouch(e)
 	e.gridUsed = c.frame
 	if !e.hasGeometry() {
 		return
@@ -129,6 +231,7 @@ func (c *pathCache) touchGrid(e *pathEntry) {
 }
 
 func (c *pathCache) resize(e *pathEntry) {
+	c.recordTouch(e)
 	px := e.pixelBytes()
 	gr := e.geometryBytes()
 	c.pixelBytes += px - e.pixelSize
@@ -141,7 +244,7 @@ func (c *pathCache) resize(e *pathEntry) {
 	}
 }
 
-func (c *pathCache) evictEntry(e *pathEntry) {
+func (c *pathCache) removeEntry(e *pathEntry) {
 	if e.elem != nil {
 		c.lru.Remove(e.elem)
 		e.elem = nil
@@ -158,6 +261,10 @@ func (c *pathCache) evictEntry(e *pathEntry) {
 	if e.tiles != nil {
 		e.tiles.Discard()
 	}
+}
+
+func (c *pathCache) evictEntry(e *pathEntry) {
+	c.removeEntry(e)
 	c.evictions++
 }
 
@@ -214,6 +321,11 @@ func (c *pathCache) discardAll() {
 	c.gridLRU.Init()
 	c.pixelBytes = 0
 	c.gridBytes = 0
+	c.txActive = false
+	clear(c.txCreated)
+	c.txCreated = c.txCreated[:0]
+	clear(c.txTouched)
+	c.txTouched = c.txTouched[:0]
 }
 
 type canvasHash uint64

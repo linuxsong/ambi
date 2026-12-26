@@ -527,7 +527,6 @@ type canvasSceneRecording struct {
 	glyphs      []scene.Glyph
 	deps        []depRecord
 	images      []recordedImageVer
-	usedClock   bool
 	now         time.Time
 	stillMoving bool
 	panicVal    any
@@ -616,7 +615,6 @@ func (p *Painter) frameTime() time.Time {
 		return time.Time{}
 	}
 	if p.rec != nil {
-		p.rec.usedClock = true
 		p.rec.now = p.now
 	}
 	return p.now
@@ -627,6 +625,9 @@ func (p *Painter) stillMoving() {
 		return
 	}
 	p.readTarget.stillMoving = true
+	if p.rec != nil {
+		p.rec.now = p.now
+	}
 }
 
 // Size returns the element's logical border-box size, or Size{} when p is not
@@ -893,6 +894,9 @@ func (p *Painter) reportError(err error) {
 func (p *Painter) ensurePathCache() *pathCache {
 	if p.pipe.paths == nil {
 		p.pipe.paths = newPathCache()
+		if !p.pipe.verifyOnly && p.pipe.canvasPaintTxActive {
+			p.pipe.paths.beginFrame()
+		}
 	}
 	return p.pipe.paths
 }
@@ -2491,7 +2495,7 @@ func (p *Painter) DrawImage(img *ImageData, dst Rect, opts ...DrawImageOptions) 
 		return
 	}
 	rgba, key, ver := img.snapshot()
-	if !p.pipe.verifyOnly && p.win != nil {
+	if !p.pipe.verifyOnly {
 		p.pipe.canvasImages.record(p.node.id, img, ver)
 	}
 	if p.rec != nil {
@@ -2802,7 +2806,7 @@ func (p *framePipeline) executeCanvasPaint(
 	var nodePath string
 	if p.verifyIncremental && p.oracle != nil && p.oracle.tape != nil && !p.oracle.tape.replayOnly {
 		sig := makeCanvasPaintInputSig(n, sc.CurrentClip(), prevXF, cc.textStyle, effScale, th)
-		sceneRec = &canvasSceneRecording{inputSig: sig}
+		sceneRec = &canvasSceneRecording{inputSig: sig, now: p.now}
 		nodePath = canonicalPathOfNode(n)
 	}
 
@@ -2933,12 +2937,12 @@ func (p *framePipeline) verifyCommittedCanvasDynamicInputs(path string, rec *can
 		}
 	}
 	for _, imgRec := range rec.images {
-		_, curKey, curVer := imgRec.img.snapshot()
-		if curKey != imgRec.key || curVer != imgRec.ver {
-			panic(mismatchf("committed canvas %q ImageData drifted: recorded=(%d,%d) current=(%d,%d)", path, imgRec.key, imgRec.ver, curKey, curVer))
+		deliveredVer, ok := p.oracle.deliveredImageVer(imgRec.img)
+		if (imgRec.key != 0 && !ok) || deliveredVer > imgRec.ver {
+			panic(mismatchf("committed canvas %q ImageData drifted: recorded=(%d,%d) delivered=%d present=%v", path, imgRec.key, imgRec.ver, deliveredVer, ok))
 		}
 	}
-	if rec.usedClock && !p.now.Equal(rec.now) {
+	if rec.stillMoving && !p.now.Equal(rec.now) {
 		panic(mismatchf("committed canvas %q frame clock drifted: recorded=%v current=%v", path, rec.now, p.now))
 	}
 }

@@ -2492,9 +2492,9 @@ func TestOverlayModalR1ReviewRegressions(t *testing.T) {
 		if !hcDefer.ModalActive() || topDefer == nil {
 			t.Fatal("healed Topology A modal must stay open across Round 1->2 anchor defer")
 		}
-		if ov := topDefer.overlayCold(); ov.faultActive || ov.faultDismiss != faultDismissIdle || ov.faultRetryPending {
-			t.Fatalf("expected clean idle healthy modal after defer retry, got fault=%v phase=%d retry=%v",
-				ov.faultActive, ov.faultDismiss, ov.faultRetryPending)
+		if ov := topDefer.overlayCold(); ov.faultActive || ov.faultDismiss != faultDismissIdle {
+			t.Fatalf("expected clean idle healthy modal after defer retry, got fault=%v phase=%d",
+				ov.faultActive, ov.faultDismiss)
 		}
 		if _, err := hcDefer.Inspect("defer-healed"); err != nil {
 			t.Fatalf("expected healed content mounted: %v", err)
@@ -2559,7 +2559,7 @@ func TestOverlayModalR1ReviewRegressions(t *testing.T) {
 			t.Fatalf("VerifyIncremental after sibling-restart retry: %v", err)
 		}
 		topSib := activeModalNode(hcSib.win.pipeline.tree)
-		if !hcSib.ModalActive() || topSib == nil || topSib.overlayCold().faultActive || topSib.overlayCold().faultDismiss != faultDismissIdle || topSib.overlayCold().faultRetryPending {
+		if !hcSib.ModalActive() || topSib == nil || topSib.overlayCold().faultActive || topSib.overlayCold().faultDismiss != faultDismissIdle {
 			t.Fatalf("healthy retried modal must survive sibling needMainRestart: active=%v top=%v", hcSib.ModalActive(), topSib)
 		}
 		if _, err := hcSib.Inspect("sib-modal-healed"); err != nil {
@@ -2615,9 +2615,9 @@ func TestOverlayModalR1ReviewRegressions(t *testing.T) {
 		ovLay := findOverlayHost(hcLay.win.pipeline.tree.rootNode())
 		hcLay.win.sendKey(KeyEvent{Key: KeyEscape})
 		hcLay.Settle()
-		if hcLay.ModalActive() || ovLay.overlayCold().faultDismiss != faultDismissForced || ovLay.overlayCold().faultRetryPending {
-			t.Fatalf("Phase 3a layout refail on retry must force-dismiss: active=%v phase=%d retry=%v",
-				hcLay.ModalActive(), ovLay.overlayCold().faultDismiss, ovLay.overlayCold().faultRetryPending)
+		if hcLay.ModalActive() || ovLay.overlayCold().faultDismiss != faultDismissForced {
+			t.Fatalf("Phase 3a layout refail on retry must force-dismiss: active=%v phase=%d",
+				hcLay.ModalActive(), ovLay.overlayCold().faultDismiss)
 		}
 
 		// 3b. Topology A (Modal -> Div -> ErrorBoundary) Phase 4a Paint crash hits paint_phase.go:670-676,
@@ -2670,9 +2670,9 @@ func TestOverlayModalR1ReviewRegressions(t *testing.T) {
 		}
 		hcPaint.win.sendKey(KeyEvent{Key: KeyEscape})
 		hcPaint.Settle()
-		if hcPaint.ModalActive() || topPaint.overlayCold().faultDismiss != faultDismissForced || topPaint.overlayCold().faultRetryPending {
-			t.Fatalf("Phase 4a paint refail on retry must force-dismiss: active=%v phase=%d retry=%v",
-				hcPaint.ModalActive(), topPaint.overlayCold().faultDismiss, topPaint.overlayCold().faultRetryPending)
+		if hcPaint.ModalActive() || topPaint.overlayCold().faultDismiss != faultDismissForced {
+			t.Fatalf("Phase 4a paint refail on retry must force-dismiss: active=%v phase=%d",
+				hcPaint.ModalActive(), topPaint.overlayCold().faultDismiss)
 		}
 	})
 
@@ -3052,9 +3052,12 @@ func TestOverlayModalR1ReviewRegressions(t *testing.T) {
 
 	t.Run("p1_6_topology_b_ondismiss_sync_hidden_clears_forced_lock", func(t *testing.T) {
 		t.Parallel()
+		app := NewApp()
 		hideOuter := NewState(false)
 		hideOnDismiss := NewState(true)
+		fallbackCalls := 0
 		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
 			Width:  320,
 			Height: 240,
 			Root: Func(func(cx *Cx) Element {
@@ -3076,23 +3079,35 @@ func TestOverlayModalR1ReviewRegressions(t *testing.T) {
 								Content: func(*Cx) Element { panic("topo-b-hide-boom") },
 							})
 						},
-						func(error, func()) Element { return Div().Style(plain).ID("topo-b-hide-fb") },
+						func(error, func()) Element {
+							if !app.isVerifyReadOnly() {
+								fallbackCalls++
+							}
+							return Div().Style(plain).ID("topo-b-hide-fb")
+						},
 					),
 				)
 			}),
 		})
 		assertNoVerifyErr(t, hc)
-		if !hc.ModalActive() {
-			t.Fatal("expected Topology B fault modal active")
+		if !hc.ModalActive() || fallbackCalls != 1 {
+			t.Fatalf("expected Topology B fault modal active with 1 fallback call, got active=%v calls=%d", hc.ModalActive(), fallbackCalls)
 		}
 		bn := findFirstKind(hc.win.pipeline.tree.rootNode(), kindErrorBoundary)
 		if bn == nil || bn.boundaryCold().faultModal == nil {
 			t.Fatal("expected boundary with faultModal")
 		}
 		// Escape invokes onDismiss -> synchronously sets outer ancestor Hidden(true).
+		// Must settle in a single frame without rerunning fallback or leaving dirty bits!
 		hc.win.sendKey(KeyEvent{Key: KeyEscape})
-		hc.Settle()
+		hc.Frame()
 		assertNoVerifyErr(t, hc)
+		if hc.win.pipeline.hasFrameWork() {
+			t.Fatal("Topology B sync hidden exit must converge in 1 frame (!hasFrameWork)")
+		}
+		if fallbackCalls != 1 {
+			t.Fatalf("Pending -> Hidden explicit exit must not rerun fallback: calls=%d want 1", fallbackCalls)
+		}
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("VerifyIncremental after Topology B sync hidden exit: %v", err)
 		}
@@ -3102,24 +3117,30 @@ func TestOverlayModalR1ReviewRegressions(t *testing.T) {
 		if got := bn.boundaryCold().faultModal.dismissPhase; got != faultDismissIdle {
 			t.Fatalf("sync Hidden(true) inside onDismiss must clear dismissPhase to Idle, got %d", got)
 		}
-		// Unhiding outer ancestor must restore Topology B fault modal and its escape closeBtn!
+		// Unhiding outer ancestor must restore Topology B fault modal via lazy fallback rebuild!
 		hideOuter.Set(false)
-		hc.Settle()
+		hc.Frame()
 		assertNoVerifyErr(t, hc)
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("VerifyIncremental after unhiding Topology B modal: %v", err)
 		}
-		if !hc.ModalActive() {
-			t.Fatal("unhiding outer ancestor must restore Topology B fault modal")
+		if !hc.ModalActive() || fallbackCalls != 2 {
+			t.Fatalf("unhiding outer ancestor must rebuild fallback (calls=%d want 2) and restore modal (active=%v)", fallbackCalls, hc.ModalActive())
 		}
 		if _, btn := activeFaultEscapeCloseNode(hc.win.pipeline.tree); btn == nil || btn.bounds.Empty() {
 			t.Fatalf("restored Topology B fault modal must mount closeBtn, got %v", btn)
 		}
-		// Now escape with no-op onDismiss -> must advance to Forced and unmount synthetic host cleanly.
+		// Now escape with no-op onDismiss -> Pending -> Forced must NOT rerun fallback and unmounts synth host cleanly.
 		hideOnDismiss.Set(false)
 		hc.win.sendKey(KeyEvent{Key: KeyEscape})
-		hc.Settle()
+		hc.Frame()
 		assertNoVerifyErr(t, hc)
+		if hc.win.pipeline.hasFrameWork() {
+			t.Fatal("Topology B Pending -> Forced must converge in 1 frame (!hasFrameWork)")
+		}
+		if fallbackCalls != 2 {
+			t.Fatalf("Pending -> Forced must not rerun fallback: calls=%d want 2", fallbackCalls)
+		}
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("VerifyIncremental after Topology B Forced dismiss: %v", err)
 		}

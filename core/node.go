@@ -343,6 +343,21 @@ func nodeBuildSubNeedsRun(n *RenderNode, app *App) bool {
 	return n != nil && n.cold != nil && n.cold.buildSub != nil && n.cold.buildSub.needsRun(app)
 }
 
+func nodeBuildSubNeedsRunSafe(n *RenderNode, app *App) (needs bool) {
+	if n == nil || n.cold == nil || n.cold.buildSub == nil {
+		return false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if isUncatchablePanic(r) {
+				panic(r)
+			}
+			needs = true
+		}
+	}()
+	return n.cold.buildSub.needsRun(app)
+}
+
 func (n *RenderNode) overlayCold() *overlayCold {
 	if n == nil || n.kind != kindOverlay || n.cold == nil {
 		return nil

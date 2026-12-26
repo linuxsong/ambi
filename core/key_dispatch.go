@@ -461,6 +461,10 @@ func overlaySubtreeHasActionBinding(n *RenderNode, meta *actionMeta, allowHostRo
 	return false
 }
 
+func isAttachedToModal(ov *overlayCold, modalID NodeID) bool {
+	return ov != nil && ov.isAttachedChild() && ov.ownerModalID == modalID
+}
+
 func modalScopeHasActionBinding(t *treeStore, modal *RenderNode, meta *actionMeta) bool {
 	if t == nil || modal == nil || meta == nil {
 		return false
@@ -473,11 +477,8 @@ func modalScopeHasActionBinding(t *treeStore, modal *RenderNode, meta *actionMet
 		if !isOverlayInteractive(t, ovNode) {
 			continue
 		}
-		ov := ovNode.overlayCold()
-		if ov != nil && ov.isAttachedChild() && ov.ownerModalID == modal.id {
-			if overlaySubtreeHasActionBinding(ovNode, meta, true) {
-				return true
-			}
+		if isAttachedToModal(ovNode.overlayCold(), modal.id) && overlaySubtreeHasActionBinding(ovNode, meta, true) {
+			return true
 		}
 	}
 	return false
@@ -503,10 +504,8 @@ func (w *Window) dispatchModalOverlayScope(t *treeStore, from *RenderNode, call 
 	if enc == modal {
 		return w.dispatchNodeChainOnly(from, call, modal)
 	}
-	if enc != nil && isOverlayInteractive(t, enc) {
-		if encOv := enc.overlayCold(); encOv != nil && encOv.isAttachedChild() && encOv.ownerModalID == modal.id {
-			return w.dispatchAttachedOverlayChain(t, from, enc, call, modal)
-		}
+	if enc != nil && isOverlayInteractive(t, enc) && isAttachedToModal(enc.overlayCold(), modal.id) {
+		return w.dispatchAttachedOverlayChain(t, from, enc, call, modal)
 	}
 	origin := unfocusedOverlayOrigin(t, modal)
 	if origin == nil {
@@ -529,7 +528,7 @@ func (w *Window) dispatchAttachedOverlayChain(t *treeStore, from, firstOv *Rende
 		if !isOverlayInteractive(t, ovNode) {
 			continue
 		}
-		if ov := ovNode.overlayCold(); ov != nil && ov.isAttachedChild() && ov.ownerModalID == modal.id {
+		if isAttachedToModal(ovNode.overlayCold(), modal.id) {
 			attached = append(attached, ovID)
 		}
 	}
@@ -623,10 +622,6 @@ func (w *Window) dispatchDirect(fromID NodeID, call ActionCall) error {
 		return err
 	}
 	return ErrNoHandler{Action: meta.name}
-}
-
-func (w *Window) dispatchIndirect(fromID NodeID, call ActionCall) (bool, error) {
-	return w.dispatchIndirectInScope(fromID, call, nil)
 }
 
 func (w *Window) dispatchIndirectInScope(fromID NodeID, call ActionCall, modal *RenderNode) (bool, error) {

@@ -870,6 +870,7 @@ func (p *framePipeline) verifyFrameAgainstOracle(
 			trackOracle:         true,
 		}
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
+		presentSt.importPhase1FaultTracking(st)
 		refRoot := refPipe.runPresentStagesWithRestart(&presentSt)
 		normalReturn = true
 		if refTree.ids.dirty {
@@ -1180,16 +1181,16 @@ func compareNodeOverlay(
 	if mappedVis != ro.lastMatchSig.visualRootID {
 		return mismatchf("%s overlayCold lastMatchSig.visualRootID main=%d mapped=%d ref=%d", path, mo.lastMatchSig.visualRootID, mappedVis, ro.lastMatchSig.visualRootID)
 	}
-	if err := compareMappedNodeID(path+" overlayCold.anchorHostOverlay", mainTree, refTree, mo.anchorHostOverlay, ro.anchorHostOverlay, mainToRef); err != nil {
+	if err := compareMappedNodeID(path+" overlayCold anchorHostOverlay", mainTree, refTree, mo.anchorHostOverlay, ro.anchorHostOverlay, mainToRef); err != nil {
 		return err
 	}
-	if err := compareMappedNodeID(path+" overlayCold.ownerModalID", mainTree, refTree, mo.ownerModalID, ro.ownerModalID, mainToRef); err != nil {
+	if err := compareMappedNodeID(path+" overlayCold ownerModalID", mainTree, refTree, mo.ownerModalID, ro.ownerModalID, mainToRef); err != nil {
 		return err
 	}
-	if err := compareMappedNodeID(path+" overlayCold.faultBoundaryID", mainTree, refTree, mo.faultBoundaryID, ro.faultBoundaryID, mainToRef); err != nil {
+	if err := compareMappedNodeID(path+" overlayCold faultBoundaryID", mainTree, refTree, mo.faultBoundaryID, ro.faultBoundaryID, mainToRef); err != nil {
 		return err
 	}
-	if err := compareMappedNodeID(path+" overlayCold.faultCloseID", mainTree, refTree, mo.faultCloseID, ro.faultCloseID, mainToRef); err != nil {
+	if err := compareMappedNodeID(path+" overlayCold faultCloseID", mainTree, refTree, mo.faultCloseID, ro.faultCloseID, mainToRef); err != nil {
 		return err
 	}
 	if (mo.layoutErr == nil) != (ro.layoutErr == nil) {
@@ -1201,6 +1202,15 @@ func compareNodeOverlay(
 		if ms != rs {
 			return mismatchf("%s overlayCold layoutErr main=%q ref=%q", path, ms, rs)
 		}
+	}
+	return nil
+}
+
+func compareHitTestPoint(label string, mainTree, refTree *treeStore, pt Point, mainToRef map[NodeID]NodeID) error {
+	mh := hitTestTree(mainTree, pt)
+	rh := hitTestTree(refTree, pt)
+	if (mh == nil) != (rh == nil) || (mh != nil && mainToRef[mh.id] != rh.id) {
+		return mismatchf("%s(%+v) mismatch", label, pt)
 	}
 	return nil
 }
@@ -1222,10 +1232,21 @@ func compareTabAndHitProjections(mainTree, refTree *treeStore, mainToRef map[Nod
 			continue
 		}
 		for _, pt := range []Point{ov.placed.PanelRect.Center(), ov.placed.TriggerRect.Center()} {
-			mh := hitTestTree(mainTree, pt)
-			rh := hitTestTree(refTree, pt)
-			if (mh == nil) != (rh == nil) || (mh != nil && mainToRef[mh.id] != rh.id) {
-				return mismatchf("hitTestTree(%+v) mismatch", pt)
+			if err := compareHitTestPoint("hitTestTree", mainTree, refTree, pt, mainToRef); err != nil {
+				return err
+			}
+		}
+	}
+	if mainRoot := mainTree.rootNode(); mainRoot != nil && activeModalNode(mainTree) != nil {
+		pts := [3]Point{{X: 1, Y: 1}, mainRoot.bounds.Center()}
+		nPts := 2
+		if _, closeBtn := activeFaultEscapeCloseNode(mainTree); closeBtn != nil {
+			pts[nPts] = closeBtn.bounds.Center()
+			nPts++
+		}
+		for _, pt := range pts[:nPts] {
+			if err := compareHitTestPoint("modal hitTestTree", mainTree, refTree, pt, mainToRef); err != nil {
+				return err
 			}
 		}
 	}

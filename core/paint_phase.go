@@ -648,7 +648,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	appTheme := p.tree.app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	hadOverlay := subtreeContainsOverlay(n)
-	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx); fbErr != nil {
+	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, faultModalCaptureCtx{}); fbErr != nil {
 		return fbErr
 	}
 	ov := enclosingOverlay(n)
@@ -666,9 +666,9 @@ func (p *framePipeline) runFallbackInPaintTx(
 		return errOverlayTopologyRestart
 	}
 	vp := visualParent(n)
-	if vp == nil && ov != nil {
+	if ov != nil && (vp == nil || ov.overlayCold().spec.modal) {
 		if ovCold := ov.overlayCold(); ovCold != nil {
-			ovCold.ovDirty |= ovDirtyLayout | ovDirtySummary | ovDirtyPaint
+			ovCold.ovDirty |= ovDirtySpec | ovDirtyStyle | ovDirtyLayout | ovDirtySummary | ovDirtyPaint
 		}
 		p.tree.markOverlaySubDirty(ov)
 		p.render.visualStale = true

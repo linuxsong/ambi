@@ -111,6 +111,7 @@ func (p *framePipeline) recoverBoundaryTx(
 	seedMode boundarySeedMode,
 	s *overlayScratch,
 	tx *presentRestartState,
+	capCtx faultModalCaptureCtx,
 ) error {
 	b := bn.boundaryCold()
 	if b == nil {
@@ -120,6 +121,10 @@ func (p *framePipeline) recoverBoundaryTx(
 		p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
 		p.win.ensurePreFrameFocusSnapshot(p.tree)
 	}
+	captured := p.tree.captureFaultModalFromRoots(bn, bn.children, nil, capCtx)
+	if tx != nil && (captured != nil || enclosingOverlay(bn) != nil) {
+		collectPurgedHostsFromRoots(bn.children, bn.id, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+	}
 	tx.purgeBuiltOverlaysInSubtree(bn.children)
 	if s != nil {
 		p.purgeSubtreeFromOverlayMaps(bn.children, s)
@@ -128,6 +133,7 @@ func (p *framePipeline) recoverBoundaryTx(
 	bn.children = nil
 	b.failed = true
 	b.err = err
+	b.faultModal = captured
 	trackPhase := p.shouldTrackPhase()
 	if trackPhase {
 		p.enqueueBoundaryError(b.onError, err)
@@ -171,6 +177,7 @@ func (p *framePipeline) recoverBoundaryTx(
 		if s != nil {
 			syncOverlayScratchRefsAfterRecovery(p.tree, bn, st, s)
 		}
+		tx.importPhase1FaultTracking(st)
 		if tx != nil {
 			tx.markNeedLiveRefCommit()
 		} else {
@@ -488,6 +495,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		baseCx.now = p.now
 		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle, false)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
+		presentSt.importPhase1FaultTracking(st)
 		presentSt.phase1Refs = st.seenRefs
 		presentSt.phase1RefsPending = true
 		p.appendLifecycleFromPhase1(st)

@@ -15,18 +15,21 @@ var (
 )
 
 type phase1State struct {
-	tree            *treeStore
-	baseCx          *Cx
-	oracle          *frameOracleRun
-	onBoundaryError func(fn func(error), err error)
-	claimedOrder    []*RenderNode
-	activeNodes     map[NodeID]struct{}
-	seenGlobalKeys  map[GlobalKey]NodeID
-	seenRefs        map[*Ref]NodeID
-	detachedRoots   []*RenderNode
-	pendingMount    []*RenderNode
-	pendingUnmount  []*RenderNode
-	cascadeDepth    uint8
+	tree                     *treeStore
+	baseCx                   *Cx
+	oracle                   *frameOracleRun
+	onBoundaryError          func(fn func(error), err error)
+	claimedOrder             []*RenderNode
+	activeNodes              map[NodeID]struct{}
+	seenGlobalKeys           map[GlobalKey]NodeID
+	seenRefs                 map[*Ref]NodeID
+	purgedRefHosts           map[*Ref]purgedRefHost
+	purgedNodeHosts          map[NodeID]purgedRefHost
+	recoveredFaultBoundaries []NodeID
+	detachedRoots            []*RenderNode
+	pendingMount             []*RenderNode
+	pendingUnmount           []*RenderNode
+	cascadeDepth             uint8
 }
 
 func newPhase1State(t *treeStore) *phase1State {
@@ -1726,15 +1729,19 @@ func (t *treeStore) reconcileErrorBoundary(st *phase1State, elem *ErrorBoundaryE
 	resetChanged := resolveBoundaryResetChanged(t, st, b, elem, created, rc.meta.globalKey, rc.nodePath)
 	b.resetKey = elem.resetKey
 	b.hasResetKey = elem.hasResetKey
-	if resetChanged && b.failed {
+	if resetChanged && (b.failed || b.faultModal != nil) {
+		wasFailed := b.failed
 		b.failed = false
 		b.err = nil
-		if node.cold.buildSub != nil {
-			node.cold.buildSub.state = computedDirty
+		b.faultModal = nil
+		if wasFailed {
+			if node.cold.buildSub != nil {
+				node.cold.buildSub.state = computedDirty
+			}
+			t.markDirty(node, dirtyReconcile|dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+			node.addInhDirtyMask(inhFallback)
+			t.ids.dirty = true
 		}
-		t.markDirty(node, dirtyReconcile|dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
-		node.addInhDirtyMask(inhFallback)
-		t.ids.dirty = true
 	}
 	childCx := childCxForNode(rc.cx, node)
 	propMigrated := migrated || rc.parentMigrated
@@ -1805,6 +1812,9 @@ func (t *treeStore) rebuildBoundaryBodyInner(st *phase1State, n *RenderNode, chi
 	}
 	committed = true
 	n.dirty &^= dirtyReconcile | subDirtyReconcile
+	if b.faultModal != nil {
+		st.recordRecoveredFaultBoundary(n.id)
+	}
 }
 
 func (t *treeStore) boundarySubNeedsRun(st *phase1State, n *RenderNode, b *errorBoundaryCold) (needs bool) {
@@ -1849,11 +1859,52 @@ func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, c
 	}()
 	fbCx := *childCx
 	fbCx.readTarget = rec
-	var el Element
-	if b.fallback != nil {
-		el = b.fallback(err, bn.ensureRetryFn(t))
+	if fm := b.faultModal; fm != nil {
+		if fm.dismissPhase == faultDismissPending {
+			fm.dismissPhase = faultDismissForced
+		}
+		if fm.dismissPhase == faultDismissForced {
+			t.replaceSingleChild(st, bn, &fbCx, nil, parentMigrated, nodePath)
+			sub.commitRecord()
+			if t.canTrackAnim() {
+				t.anim.setReconcileMoving(bn.id, rec.stillMoving)
+			}
+			committed = true
+			bn.dirty &^= dirtyReconcile | subDirtyReconcile
+			return
+		}
+		var el Element
+		if b.fallback != nil {
+			el = b.fallback(err, bn.ensureRetryFn(t))
+		}
+		if _, _, slotErr := unwrapSingleSlot(el); slotErr != nil {
+			panic(slotErr)
+		}
+		synth := &overlayElement{
+			spec: overlaySnapshot{
+				modal:                 true,
+				scrim:                 fm.scrim,
+				focusOnOpen:           fm.focusOnOpen,
+				restoreFocus:          fm.restoreFocus,
+				dismissOnOutsideClick: fm.dismissOnOutsideClick,
+				dismissOnEscape:       fm.dismissOnEscape,
+				consumeOutsideClick:   true,
+				triggerRef:            fm.triggerRef,
+				triggerNode:           fm.triggerNode,
+				onDismiss:             fm.onDismiss,
+				content:               func(*Cx) Element { return el },
+			},
+			ownPrivate:      fm.private,
+			faultBoundaryID: bn.id,
+		}
+		t.replaceSingleChild(st, bn, &fbCx, synth, parentMigrated, nodePath)
+	} else {
+		var el Element
+		if b.fallback != nil {
+			el = b.fallback(err, bn.ensureRetryFn(t))
+		}
+		t.replaceSingleChild(st, bn, &fbCx, el, parentMigrated, nodePath)
 	}
-	t.replaceSingleChild(st, bn, &fbCx, el, parentMigrated, nodePath)
 	sub.commitRecord()
 	if t.canTrackAnim() {
 		t.anim.setReconcileMoving(bn.id, rec.stillMoving)
@@ -1885,8 +1936,18 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 		panic(caught)
 	}
 	err := recoveredToError(caught)
-	t.rollbackBoundarySubtree(st, bn, oldChildren, claimMark, mountMark)
 	b := bn.boundaryCold()
+	var captured *faultModalState
+	var localPurgedRefs map[*Ref]purgedRefHost
+	var localPurgedNodes map[NodeID]purgedRefHost
+	if !b.failed {
+		captured = t.captureFaultModalFromPhase1(bn, oldChildren, st)
+		if captured != nil || enclosingOverlay(bn) != nil {
+			collectPurgedHostsFromRoots(oldChildren, bn.id, &localPurgedRefs, &localPurgedNodes)
+			collectPurgedHostsFromRoots(bn.children, bn.id, &localPurgedRefs, &localPurgedNodes)
+		}
+	}
+	t.rollbackBoundarySubtree(st, bn, oldChildren, claimMark, mountMark)
 	if b.failed {
 		panic(wrapBoundaryDoubleError(b.err, err))
 	}
@@ -1895,6 +1956,8 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 	}
 	b.failed = true
 	b.err = err
+	b.faultModal = captured
+	mergePurgedHosts(&st.purgedRefHosts, &st.purgedNodeHosts, localPurgedRefs, localPurgedNodes)
 	if st.onBoundaryError != nil && b.onError != nil {
 		st.onBoundaryError(b.onError, err)
 	}
@@ -1979,6 +2042,13 @@ func (n *RenderNode) ensureRetryFn(t *treeStore) func() {
 		}
 		bc.failed = false
 		bc.err = nil
+		if bc.faultModal == nil {
+			if ovHost := enclosingOverlay(bn); ovHost != nil {
+				if ov := ovHost.overlayCold(); ov != nil && !ov.faultBoundaryID.Valid() && ov.faultDismiss == faultDismissPending {
+					ov.faultRetryPending = true
+				}
+			}
+		}
 		if bn.cold.buildSub != nil {
 			bn.cold.buildSub.state = computedDirty
 		}

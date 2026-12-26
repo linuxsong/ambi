@@ -2523,7 +2523,7 @@ func (p *framePipeline) enqueueOverlayPlacedEvents() {
 	}
 }
 
-func (p *framePipeline) paintOverlayLayerTx(sc *scene.Scene, ovNode *RenderNode, baseTheme *Theme, viewport Rect, scale float32, tx *presentRestartState) bool {
+func (p *framePipeline) paintOverlayLayerTx(sc *scene.Scene, ovNode *RenderNode, baseTheme *Theme, viewport Rect, scale float32, tx *presentRestartState, skipCloseBtn *RenderNode) bool {
 	if ovNode == nil || ovNode.flags&(flagDead|flagHidden) != 0 {
 		return false
 	}
@@ -2535,6 +2535,10 @@ func (p *framePipeline) paintOverlayLayerTx(sc *scene.Scene, ovNode *RenderNode,
 	if ovTheme == nil {
 		ovTheme = baseTheme
 	}
+	children := ovNode.children
+	if skipCloseBtn != nil {
+		children = overlayContentChildren(ovNode)
+	}
 	m := sc.Mark()
 	var panicVal any
 	func() {
@@ -2543,7 +2547,7 @@ func (p *framePipeline) paintOverlayLayerTx(sc *scene.Scene, ovNode *RenderNode,
 				panicVal = r
 			}
 		}()
-		for _, ch := range ovNode.children {
+		for _, ch := range children {
 			p.paintNodeTx(sc, ch, ovTheme, 1, viewport, scale, tx)
 		}
 	}()

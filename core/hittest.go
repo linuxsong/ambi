@@ -33,16 +33,35 @@ func hitTestTree(t *treeStore, pt Point) *RenderNode {
 	if t == nil {
 		return nil
 	}
+	escapeModal, escapeCloseBtn := activeFaultEscapeCloseNode(t)
+	if escapeCloseBtn != nil && !nodeBlockedByOverlay(t, escapeModal) {
+		if hit := hitTestNode(escapeCloseBtn, pt); hit != nil {
+			return hit
+		}
+	}
 	for _, id := range slices.Backward(t.overlays) {
 		ovNode := t.arena.resolve(id)
 		if ovNode == nil || ovNode.flags&(flagDead|flagHidden) != 0 || nodeBlockedByOverlay(t, ovNode) {
+			if id == t.activeModalID {
+				return nil
+			}
 			continue
 		}
-		for _, ch := range slices.Backward(ovNode.children) {
+		children := ovNode.children
+		if ovNode == escapeModal && escapeCloseBtn != nil {
+			children = overlayContentChildren(ovNode)
+		}
+		for _, ch := range slices.Backward(children) {
 			if hit := hitTestNode(ch, pt); hit != nil {
 				return hit
 			}
 		}
+		if id == t.activeModalID {
+			return nil
+		}
+	}
+	if activeModalNode(t) != nil {
+		return nil
 	}
 	return hitTestNode(t.rootNode(), pt)
 }

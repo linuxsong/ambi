@@ -452,7 +452,63 @@ worker.postMessage({ canvas: offscreen, variant, mode, draws, frames }, [offscre
 BENCH_WORKER_MJS = """import * as shadersMod from "/webgl2_shaders_gen.mjs";
 
 const PIPELINE_KEYS = Object.keys(shadersMod.PROGRAMS);
+const EXPECTED_PIPELINE_KEYS = [
+  "vs_glyph:fs_atlas",
+  "vs_glyph:fs_glyph",
+  "vs_grad_mask:fs_grad_mask",
+  "vs_image:fs_image",
+  "vs_layer:fs_layer",
+  "vs_quad:fs_quad",
+  "vs_shadow:fs_shadow",
+];
 const TTFF_KEYS = ["vs_quad:fs_quad", "vs_glyph:fs_glyph"];
+const COUNTED_GL_METHODS = new Set([
+  "compileShader",
+  "linkProgram",
+  "getShaderParameter",
+  "getProgramParameter",
+  "getShaderInfoLog",
+  "getProgramInfoLog",
+  "getUniformBlockIndex",
+  "uniformBlockBinding",
+  "getUniformLocation",
+  "uniform1i",
+  "uniform2f",
+  "createShader",
+  "createProgram",
+  "deleteShader",
+  "deleteProgram",
+  "useProgram",
+  "blendFuncSeparate",
+  "blendEquationSeparate",
+  "colorMask",
+  "enable",
+  "disable",
+  "scissor",
+  "viewport",
+  "clearColor",
+  "clear",
+  "bindFramebuffer",
+  "bindBuffer",
+  "bufferData",
+  "bufferSubData",
+  "bindBufferRange",
+  "activeTexture",
+  "bindTexture",
+  "bindSampler",
+  "texStorage2D",
+  "texSubImage2D",
+  "pixelStorei",
+  "vertexAttribPointer",
+  "vertexAttribDivisor",
+  "enableVertexAttribArray",
+  "disableVertexAttribArray",
+  "drawArraysInstanced",
+  "flush",
+  "finish",
+  "getError",
+  "isContextLost",
+]);
 
 function makeCmdBuf(byteLen = 262144) {
   const buf = new ArrayBuffer(byteLen);
@@ -523,16 +579,21 @@ function openExecutor(mod, canvas, memRef, preserve) {
   });
 }
 
-function setupScene(exec, mem, shaderCode, keys) {
-  const cmd = makeCmdBuf(524288);
+function setupScene(exec, mem, shaderCode, keys, draws = 300) {
+  const cmdCap = Math.max(524288, draws * 160 + 65536);
+  const cmd = makeCmdBuf(cmdCap);
+  const memNeed = cmdCap + 131072;
+  if (mem.buffer.byteLength < memNeed) {
+    throw new Error(`bench memory buffer too small: ${mem.buffer.byteLength} < ${memNeed}`);
+  }
   const origFlush = (n) => {
     const err = exec.flush(0, n, 0, 0);
     if (err) throw new Error("flush failed: " + err);
   };
-  const syncArgOff = 491520;
-  const syncOutOff = 495616;
+  const syncArgOff = cmdCap;
+  const syncOutOff = cmdCap + 4096;
+  const dataOff = cmdCap + 8192;
 
-  // Bind mem backing buffer via exec's mem.buffer (copy cmd into mem).
   const memU8 = new Uint8Array(mem.buffer);
   const memDV = new DataView(mem.buffer);
   const flushCmd = () => {
@@ -550,11 +611,9 @@ function setupScene(exec, mem, shaderCode, keys) {
   memDV.setUint32(syncArgOff + 24, 256, true);
   memDV.setUint32(syncArgOff + 28, 256, true);
   if (exec.syncCall(3, syncArgOff, 32, syncOutOff, 64) < 0) throw new Error("ConfigureSurface failed");
-  setU64Mem(syncArgOff, 1); setU64Mem(syncArgOff + 8, 2);
-  if (exec.syncCall(5, syncArgOff, 16, syncOutOff, 64) !== 4) throw new Error("CurrentTexture failed");
 
   cmd.reset();
-  // Core resources: VBO(10), UBO(11), mask(12), r8(13), rgba(14), sampler(15), views(16,17,18,19), shader(20).
+  // Core resources: VBO(10), UBO(11), mask(12), r8(13), rgba(14), sampler(15), views(16,17,18), shader(20).
   cmd.u8v(1); cmd.u64(10); cmd.u64(4096); cmd.u64(0x28); cmd.str("vbo");
   cmd.u8v(1); cmd.u64(11); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo");
   cmd.u8v(2); cmd.u64(12); cmd.u32(4); cmd.u64(0x06); cmd.u32(256); cmd.u32(1); cmd.u32(1); cmd.str("mask");
@@ -564,7 +623,6 @@ function setupScene(exec, mem, shaderCode, keys) {
   cmd.u8v(3); cmd.u64(16); cmd.u64(12);
   cmd.u8v(3); cmd.u64(17); cmd.u64(13);
   cmd.u8v(3); cmd.u64(18); cmd.u64(14);
-  cmd.u8v(3); cmd.u64(19); cmd.u64(2);
   cmd.u8v(5); cmd.u64(20); cmd.str("wgsl"); cmd.str(shaderCode);
   // BGLs: g0_ubo_only(30), g0_ubo_mask(31), g1_tex_only(32), g1_tex_samp(33).
   cmd.u8v(6); cmd.u64(30); cmd.u32(1); cmd.str("g0_u");
@@ -596,14 +654,14 @@ function setupScene(exec, mem, shaderCode, keys) {
   cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(15);
   flushCmd();
 
-  // Populate viewport UBO (256, 256, 0, 0) and a simple valid quad instance in VBO.
-  const uboF32 = new Float32Array(mem.buffer, 460000, 4);
+  // Populate viewport UBO (256, 256, 0, 0) and a simple valid red quad instance in VBO.
+  const uboF32 = new Float32Array(mem.buffer, dataOff, 4);
   uboF32[0] = 256; uboF32[1] = 256; uboF32[2] = 0; uboF32[3] = 0;
-  let err = exec.writeDirect(0, 11, 0, 460000, 16, 0, 0);
+  let err = exec.writeDirect(0, 11, 0, dataOff, 16, 0, 0);
   if (err) throw new Error("writeDirect ubo failed: " + err);
-  const vboF32 = new Float32Array(mem.buffer, 462000, 24);
+  const vboF32 = new Float32Array(mem.buffer, dataOff + 256, 24);
   vboF32.set([4, 4, 32, 32, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0]);
-  err = exec.writeDirect(0, 10, 0, 462000, 96, 0, 0);
+  err = exec.writeDirect(0, 10, 0, dataOff + 256, 96, 0, 0);
   if (err) throw new Error("writeDirect vbo failed: " + err);
 
   const pipelines = [];
@@ -625,17 +683,29 @@ function setupScene(exec, mem, shaderCode, keys) {
     encodePipeline(cmd, pipeH, layoutH, 20, meta.premultiplied ? 0 : 1, meta);
     pipelines.push({ key, pipeH, bg0, bg1 });
   }
-  return { cmd, flushCmd, pipelines, syncArgOff, syncOutOff, setU64Mem };
+  return { exec, cmd, flushCmd, pipelines, syncArgOff, syncOutOff, memDV, setU64Mem };
 }
 
-function submitDraws(ctx, seq, drawList, cmdBase = 1000) {
-  const { cmd, flushCmd } = ctx;
+function submitFrame(ctx, seq, drawList, onBeforePresent = null) {
+  const { exec, cmd, flushCmd, syncArgOff, syncOutOff, memDV, setU64Mem } = ctx;
+  const base = 10000 + seq * 8;
+  const texH = base;
+  const viewH = base + 1;
+  const encH = base + 2;
+  const passH = base + 3;
+  const cbH = base + 4;
+
+  // Full presentation lifecycle: CurrentTexture -> view -> pass..draws..submit -> release -> Present.
+  setU64Mem(syncArgOff, 1);
+  setU64Mem(syncArgOff + 8, texH);
+  if (exec.syncCall(5, syncArgOff, 16, syncOutOff, 64) !== 4 || memDV.getUint32(syncOutOff, true) !== 1) {
+    throw new Error("CurrentTexture failed on frame " + seq);
+  }
+
   cmd.reset();
-  const encH = cmdBase + seq * 4;
-  const passH = encH + 1;
-  const cbH = encH + 2;
+  cmd.u8v(3); cmd.u64(viewH); cmd.u64(texH);
   cmd.u8v(10); cmd.u64(encH);
-  cmd.u8v(26); cmd.u64(passH); cmd.u64(encH); cmd.u64(19);
+  cmd.u8v(26); cmd.u64(passH); cmd.u64(encH); cmd.u64(viewH);
   cmd.u8v(0); cmd.u8v(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("bench");
   for (let i = 0; i < drawList.length; i += 1) {
     const p = drawList[i];
@@ -653,7 +723,16 @@ function submitDraws(ctx, seq, drawList, cmdBase = 1000) {
   cmd.u8v(34); cmd.u64(cbH); cmd.u64(seq);
   cmd.u8v(21); cmd.u64(cbH);
   cmd.u8v(20); cmd.u64(encH);
+  cmd.u8v(13); cmd.u64(viewH);
+  cmd.u8v(12); cmd.u64(texH);
   flushCmd();
+
+  if (onBeforePresent) onBeforePresent();
+
+  setU64Mem(syncArgOff, 1);
+  if (exec.syncCall(6, syncArgOff, 8, syncOutOff, 64) !== 4 || memDV.getUint32(syncOutOff, true) !== 1) {
+    throw new Error("Present failed on frame " + seq);
+  }
 }
 
 function statsSummary(arr) {
@@ -691,17 +770,7 @@ async function runBench({ canvas, variant, mode, draws, frames }) {
             if (prop === "getShaderParameter" && args[1] === target.COMPILE_STATUS) bump("compileStatus");
             if (prop === "getProgramParameter" && args[1] === target.LINK_STATUS) bump("linkStatus");
             if (prop === "getProgramParameter" && args[1] === 0x91b1) bump("completionStatus");
-            if (
-              prop === "compileShader" || prop === "linkProgram" ||
-              prop === "getShaderParameter" || prop === "getProgramParameter" ||
-              prop === "useProgram" || prop === "blendFuncSeparate" ||
-              prop === "colorMask" || prop === "activeTexture" ||
-              prop === "bindTexture" || prop === "bindSampler" ||
-              prop === "bindBufferRange" || prop === "vertexAttribPointer" ||
-              prop === "vertexAttribDivisor" || prop === "scissor" ||
-              prop === "viewport" || prop === "flush" ||
-              prop === "finish" || prop === "drawArraysInstanced"
-            ) {
+            if (COUNTED_GL_METHODS.has(prop)) {
               bump(prop);
             }
             return val.apply(target, args);
@@ -717,20 +786,45 @@ async function runBench({ canvas, variant, mode, draws, frames }) {
     };
   }
 
-  const mem = { buffer: new ArrayBuffer(1048576) };
+  const memBytes = Math.max(1048576, draws * 160 + 262144);
+  const mem = { buffer: new ArrayBuffer(memBytes) };
   const exec = await openExecutor(mod, canvas, mem, false);
-  const ctx7 = setupScene(exec, mem, shaderCode, PIPELINE_KEYS);
 
+  // Isolated cold-start 2-pipeline TTFF mode (never loads or compiles the other 5 pipelines).
+  if (mode === "ttff") {
+    const ctx2 = setupScene(exec, mem, shaderCode, TTFF_KEYS, draws);
+    const t2 = performance.now();
+    ctx2.flushCmd();
+    submitFrame(ctx2, 1, ctx2.pipelines);
+    const ttff2NoFinishMs = performance.now() - t2;
+    glRaw.finish();
+    const ttff2WithFinishMs = performance.now() - t2;
+    exec.dispose();
+    return {
+      variant,
+      mode,
+      pipelines: TTFF_KEYS.length,
+      ttff_2_no_finish_ms: +ttff2NoFinishMs.toFixed(4),
+      ttff_2_with_finish_ms: +ttff2WithFinishMs.toFixed(4),
+    };
+  }
+
+  const ctx7 = setupScene(exec, mem, shaderCode, PIPELINE_KEYS, draws);
   const resetCounts = () => { for (const k of Object.keys(counts)) delete counts[k]; };
   const snapCounts = () => ({ ...counts });
 
   if (mode === "count") {
+    const sortedKeys = [...PIPELINE_KEYS].sort();
+    if (sortedKeys.length !== EXPECTED_PIPELINE_KEYS.length || sortedKeys.some((k, i) => k !== EXPECTED_PIPELINE_KEYS[i])) {
+      throw new Error("unexpected pipeline keys: " + JSON.stringify(sortedKeys));
+    }
+
     resetCounts();
     ctx7.flushCmd();
-    submitDraws(ctx7, 1, ctx7.pipelines);
+    submitFrame(ctx7, 1, ctx7.pipelines);
     glRaw.finish();
     const coldCounts = snapCounts();
-    if ((coldCounts.drawArraysInstanced || 0) < PIPELINE_KEYS.length) {
+    if ((coldCounts.drawArraysInstanced || 0) < EXPECTED_PIPELINE_KEYS.length) {
       throw new Error("expected >=1 draw per pipeline, got " + JSON.stringify(coldCounts));
     }
 
@@ -739,16 +833,54 @@ async function runBench({ canvas, variant, mode, draws, frames }) {
       steadyList.push(ctx7.pipelines[i % ctx7.pipelines.length]);
     }
     resetCounts();
-    submitDraws(ctx7, 2, steadyList);
+    submitFrame(ctx7, 2, steadyList);
     const steadyCounts = snapCounts();
+
+    // Sentinel pixel check (vs_quad red rect at top-left [4..36, 4..36] and black background).
+    const quadPipe = ctx7.pipelines.find((p) => p.key === "vs_quad:fs_quad");
+    const fgPx = new Uint8Array(4);
+    const bgPx = new Uint8Array(4);
+    submitFrame(ctx7, 3, [quadPipe], () => {
+      glRaw.finish();
+      glRaw.readPixels(20, 256 - 20 - 1, 1, 1, glRaw.RGBA, glRaw.UNSIGNED_BYTE, fgPx);
+      glRaw.readPixels(200, 50, 1, 1, glRaw.RGBA, glRaw.UNSIGNED_BYTE, bgPx);
+    });
+    if (fgPx[0] < 200 || fgPx[1] > 16 || fgPx[2] > 16 || fgPx[3] !== 255) {
+      throw new Error("sentinel foreground pixel mismatch: " + Array.from(fgPx).join(","));
+    }
+    if (bgPx[0] > 16 || bgPx[1] > 16 || bgPx[2] > 16 || bgPx[3] !== 255) {
+      throw new Error("sentinel background pixel mismatch: " + Array.from(bgPx).join(","));
+    }
+
+    // Drain GL errors outside the counted windows and assert NO_ERROR.
+    const glErrs = [];
+    for (let i = 0; i < 64; i += 1) {
+      const code = glRaw.getError();
+      if (code === glRaw.NO_ERROR) break;
+      glErrs.push("0x" + code.toString(16));
+    }
+    if (glErrs.length > 0) {
+      throw new Error("non-zero GL errors in count pass: " + glErrs.join(","));
+    }
+
     exec.dispose();
-    return { variant, mode, pipelines: PIPELINE_KEYS.length, draws, cold_counts: coldCounts, steady_counts: steadyCounts };
+    return {
+      variant,
+      mode,
+      pipelines: EXPECTED_PIPELINE_KEYS.length,
+      pipeline_keys: sortedKeys,
+      draws,
+      sentinel_pixel_ok: true,
+      gl_error: "NO_ERROR",
+      cold_counts: coldCounts,
+      steady_counts: steadyCounts,
+    };
   }
 
-  // Timing mode (zero Proxy overhead).
+  // Timing mode (zero Proxy overhead, full presentation lifecycle per frame).
   const tCold0 = performance.now();
   ctx7.flushCmd();
-  submitDraws(ctx7, 1, ctx7.pipelines);
+  submitFrame(ctx7, 1, ctx7.pipelines);
   const coldNoFinishMs = performance.now() - tCold0;
   glRaw.finish();
   const coldWithFinishMs = performance.now() - tCold0;
@@ -759,7 +891,7 @@ async function runBench({ canvas, variant, mode, draws, frames }) {
     steadyList.push(ctx7.pipelines[i % ctx7.pipelines.length]);
   }
   for (let w = 0; w < 3; w += 1) {
-    submitDraws(ctx7, 10 + w, steadyList);
+    submitFrame(ctx7, 10 + w, steadyList);
   }
   glRaw.finish();
 
@@ -767,7 +899,7 @@ async function runBench({ canvas, variant, mode, draws, frames }) {
   const frameWithFinish = [];
   for (let f = 0; f < frames; f += 1) {
     const t0 = performance.now();
-    submitDraws(ctx7, 100 + f, steadyList);
+    submitFrame(ctx7, 100 + f, steadyList);
     const dtNo = performance.now() - t0;
     glRaw.finish();
     const dtWith = performance.now() - t0;
@@ -776,20 +908,6 @@ async function runBench({ canvas, variant, mode, draws, frames }) {
   }
   exec.dispose();
 
-  // Separate fresh executor for 2-pipeline TTFF.
-  glRaw = null;
-  const canvas2 = new OffscreenCanvas(256, 256);
-  const mem2 = { buffer: new ArrayBuffer(1048576) };
-  const exec2 = await openExecutor(mod, canvas2, mem2, false);
-  const ctx2 = setupScene(exec2, mem2, shaderCode, TTFF_KEYS);
-  const t2 = performance.now();
-  ctx2.flushCmd();
-  submitDraws(ctx2, 1, ctx2.pipelines);
-  const ttff2NoFinishMs = performance.now() - t2;
-  glRaw.finish();
-  const ttff2WithFinishMs = performance.now() - t2;
-  exec2.dispose();
-
   return {
     variant,
     mode,
@@ -797,8 +915,6 @@ async function runBench({ canvas, variant, mode, draws, frames }) {
     frames,
     cold_7_no_finish_ms: +coldNoFinishMs.toFixed(4),
     cold_7_with_finish_ms: +coldWithFinishMs.toFixed(4),
-    ttff_2_no_finish_ms: +ttff2NoFinishMs.toFixed(4),
-    ttff_2_with_finish_ms: +ttff2WithFinishMs.toFixed(4),
     steady_no_finish: statsSummary(frameNoFinish),
     steady_with_finish: statsSummary(frameWithFinish),
   };
@@ -852,7 +968,7 @@ def launch_persistent_engine(p, engine: str, user_data_dir: Path, tmp: Path):
         return p.firefox.launch_persistent_context(
             str(user_data_dir),
             headless=True,
-            env=_firefox_env(tmp),
+            env=_firefox_env(user_data_dir),
             viewport={"width": 300, "height": 300},
             device_scale_factor=1,
         )
@@ -939,59 +1055,64 @@ def run_bench_mode(args: argparse.Namespace) -> int:
                         cnt_b = run_bench_once(p, engine, f"{base_url}?variant=b&mode=count&draws={args.draws}&frames={args.frames}", tmp)
                         # Pass 2: Clean alternating A-B-A-B timing rounds (zero Proxy).
                         samples: dict[str, list[dict]] = {"a": [], "b": []}
+                        ttff_samples: dict[str, list[dict]] = {"a": [], "b": []}
                         for r in range(args.rounds):
                             order = ("a", "b") if r % 2 == 0 else ("b", "a")
                             for v in order:
                                 res = run_bench_once(p, engine, f"{base_url}?variant={v}&mode=time&draws={args.draws}&frames={args.frames}", tmp)
                                 samples[v].append(res)
+                            for v in order:
+                                tres = run_bench_once(p, engine, f"{base_url}?variant={v}&mode=ttff&draws={args.draws}&frames={args.frames}", tmp)
+                                ttff_samples[v].append(tres)
 
-                        def med(v: str, key: str, sub: str | None = None) -> float:
-                            vals = [s[key][sub] if sub else s[key] for s in samples[v]]
+                        def med(src: dict[str, list[dict]], v: str, key: str, sub: str | None = None) -> float:
+                            vals = [s[key][sub] if sub else s[key] for s in src[v]]
                             return round(statistics.median(vals), 4)
 
                         summary = {
                             "counts": {"baseline": cnt_a, "candidate": cnt_b},
                             "cold_7_no_finish_ms": {
-                                "baseline": med("a", "cold_7_no_finish_ms"),
-                                "candidate": med("b", "cold_7_no_finish_ms"),
-                                "delta_pct": pct_delta(med("a", "cold_7_no_finish_ms"), med("b", "cold_7_no_finish_ms")),
+                                "baseline": med(samples, "a", "cold_7_no_finish_ms"),
+                                "candidate": med(samples, "b", "cold_7_no_finish_ms"),
+                                "delta_pct": pct_delta(med(samples, "a", "cold_7_no_finish_ms"), med(samples, "b", "cold_7_no_finish_ms")),
                             },
                             "cold_7_with_finish_ms": {
-                                "baseline": med("a", "cold_7_with_finish_ms"),
-                                "candidate": med("b", "cold_7_with_finish_ms"),
-                                "delta_pct": pct_delta(med("a", "cold_7_with_finish_ms"), med("b", "cold_7_with_finish_ms")),
+                                "baseline": med(samples, "a", "cold_7_with_finish_ms"),
+                                "candidate": med(samples, "b", "cold_7_with_finish_ms"),
+                                "delta_pct": pct_delta(med(samples, "a", "cold_7_with_finish_ms"), med(samples, "b", "cold_7_with_finish_ms")),
                             },
                             "ttff_2_no_finish_ms": {
-                                "baseline": med("a", "ttff_2_no_finish_ms"),
-                                "candidate": med("b", "ttff_2_no_finish_ms"),
-                                "delta_pct": pct_delta(med("a", "ttff_2_no_finish_ms"), med("b", "ttff_2_no_finish_ms")),
+                                "baseline": med(ttff_samples, "a", "ttff_2_no_finish_ms"),
+                                "candidate": med(ttff_samples, "b", "ttff_2_no_finish_ms"),
+                                "delta_pct": pct_delta(med(ttff_samples, "a", "ttff_2_no_finish_ms"), med(ttff_samples, "b", "ttff_2_no_finish_ms")),
                             },
                             "ttff_2_with_finish_ms": {
-                                "baseline": med("a", "ttff_2_with_finish_ms"),
-                                "candidate": med("b", "ttff_2_with_finish_ms"),
-                                "delta_pct": pct_delta(med("a", "ttff_2_with_finish_ms"), med("b", "ttff_2_with_finish_ms")),
+                                "baseline": med(ttff_samples, "a", "ttff_2_with_finish_ms"),
+                                "candidate": med(ttff_samples, "b", "ttff_2_with_finish_ms"),
+                                "delta_pct": pct_delta(med(ttff_samples, "a", "ttff_2_with_finish_ms"), med(ttff_samples, "b", "ttff_2_with_finish_ms")),
                             },
                             "steady_no_finish_median_ms": {
-                                "baseline": med("a", "steady_no_finish", "median_ms"),
-                                "candidate": med("b", "steady_no_finish", "median_ms"),
-                                "delta_pct": pct_delta(med("a", "steady_no_finish", "median_ms"), med("b", "steady_no_finish", "median_ms")),
+                                "baseline": med(samples, "a", "steady_no_finish", "median_ms"),
+                                "candidate": med(samples, "b", "steady_no_finish", "median_ms"),
+                                "delta_pct": pct_delta(med(samples, "a", "steady_no_finish", "median_ms"), med(samples, "b", "steady_no_finish", "median_ms")),
                             },
                             "steady_no_finish_p95_ms": {
-                                "baseline": med("a", "steady_no_finish", "p95_ms"),
-                                "candidate": med("b", "steady_no_finish", "p95_ms"),
-                                "delta_pct": pct_delta(med("a", "steady_no_finish", "p95_ms"), med("b", "steady_no_finish", "p95_ms")),
+                                "baseline": med(samples, "a", "steady_no_finish", "p95_ms"),
+                                "candidate": med(samples, "b", "steady_no_finish", "p95_ms"),
+                                "delta_pct": pct_delta(med(samples, "a", "steady_no_finish", "p95_ms"), med(samples, "b", "steady_no_finish", "p95_ms")),
                             },
                             "steady_with_finish_median_ms": {
-                                "baseline": med("a", "steady_with_finish", "median_ms"),
-                                "candidate": med("b", "steady_with_finish", "median_ms"),
-                                "delta_pct": pct_delta(med("a", "steady_with_finish", "median_ms"), med("b", "steady_with_finish", "median_ms")),
+                                "baseline": med(samples, "a", "steady_with_finish", "median_ms"),
+                                "candidate": med(samples, "b", "steady_with_finish", "median_ms"),
+                                "delta_pct": pct_delta(med(samples, "a", "steady_with_finish", "median_ms"), med(samples, "b", "steady_with_finish", "median_ms")),
                             },
                             "steady_with_finish_p95_ms": {
-                                "baseline": med("a", "steady_with_finish", "p95_ms"),
-                                "candidate": med("b", "steady_with_finish", "p95_ms"),
-                                "delta_pct": pct_delta(med("a", "steady_with_finish", "p95_ms"), med("b", "steady_with_finish", "p95_ms")),
+                                "baseline": med(samples, "a", "steady_with_finish", "p95_ms"),
+                                "candidate": med(samples, "b", "steady_with_finish", "p95_ms"),
+                                "delta_pct": pct_delta(med(samples, "a", "steady_with_finish", "p95_ms"), med(samples, "b", "steady_with_finish", "p95_ms")),
                             },
                             "raw_samples": samples,
+                            "raw_ttff_samples": ttff_samples,
                         }
                         report["engines"][engine] = summary
                         print(f"[bench:{engine}] {json.dumps(summary)}", flush=True)

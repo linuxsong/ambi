@@ -659,18 +659,26 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
   }
 
   function setEnabledAttribMask(wantMask) {
-    const diff = glState.enabledAttribMask ^ wantMask;
-    if (diff === 0) return;
-    for (let loc = 0; loc < 16; loc += 1) {
-      const bit = 1 << loc;
-      if ((diff & bit) === 0) continue;
-      if ((wantMask & bit) !== 0) {
-        gl.enableVertexAttribArray(loc);
-        glState.enabledAttribMask |= bit;
-      } else {
-        gl.disableVertexAttribArray(loc);
-        glState.enabledAttribMask &= ~bit;
+    const resync = glState.enabledAttribMask === -1;
+    if (!resync && glState.enabledAttribMask === wantMask) return;
+    const diff = resync ? 0xffff : (glState.enabledAttribMask ^ wantMask);
+    try {
+      let nextMask = resync ? 0 : glState.enabledAttribMask;
+      for (let loc = 0; loc < 16; loc += 1) {
+        const bit = 1 << loc;
+        if ((diff & bit) === 0) continue;
+        if ((wantMask & bit) !== 0) {
+          gl.enableVertexAttribArray(loc);
+          nextMask |= bit;
+        } else {
+          gl.disableVertexAttribArray(loc);
+          nextMask &= ~bit;
+        }
       }
+      glState.enabledAttribMask = nextMask;
+    } catch (err) {
+      glState.enabledAttribMask = -1;
+      throw err;
     }
   }
 
@@ -1239,8 +1247,10 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     safeCall(() => setColorMask(15));
     safeCall(() => setReadFramebuffer(null));
     safeCall(() => setDrawFramebuffer(null));
-    for (let u = 0; u < 2; u += 1) {
+    for (let u = 0; u < glState.tex2D.length; u += 1) {
       safeCall(() => bindTexture2D(u, null));
+    }
+    for (let u = 0; u < glState.samplers.length; u += 1) {
       safeCall(() => bindSampler(u, null));
     }
     safeCall(() => setActiveTexture(0));
@@ -1988,14 +1998,38 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     }
   }
 
+  function prelinkSubmitPrograms(ops, failedOut) {
+    let scanPipe = null;
+    for (let i = 0; i < ops.length; i += 1) {
+      const op = ops[i];
+      if (op.kind === "beginPass" || op.kind === "endPass") {
+        scanPipe = null;
+        continue;
+      }
+      if (op.kind === "setPipeline") {
+        scanPipe = op.pipe;
+        continue;
+      }
+      if (op.kind !== "draw" || !scanPipe || op.vertexCount === 0 || op.instanceCount === 0) {
+        continue;
+      }
+      const ph = scanPipe.programHost;
+      if (ph.linkState !== "Linking") continue;
+      if (!finalizeProgram(ph, { keepProgramBound: false })) {
+        failedOut.push(ph);
+        continue;
+      }
+      if (!ensureGLAliveOrMarkLost()) {
+        throw new Error("WebGL2 context lost");
+      }
+    }
+  }
+
   function applyPipelineState(pipe, target) {
     const ph = pipe.programHost;
     if (!finalizeProgram(ph, { keepProgramBound: true })) {
       handleProgramFailure(ph, "draw");
       return false;
-    }
-    if (!ensureGLAliveOrMarkLost()) {
-      throw new Error("WebGL2 context lost");
     }
     setProgram(ph.prog);
     const flipX = target.kind === "default" ? -1.0 : 1.0;
@@ -2090,9 +2124,14 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     let appliedPipe = null;
     let curBindGroups = [];
     let curVB = null;
+    const failedPrelinked = [];
 
     try {
       pollCompletedPrograms();
+      // Finalize all Linking programs drawn in this batch before any draw call is queued:
+      // on synchronous drivers such as ANGLE/SwiftShader, calling LINK_STATUS after an
+      // unflushed draw forces an implicit pipeline drain (+35 ms per newly drawn program).
+      prelinkSubmitPrograms(ops, failedPrelinked);
       for (let i = 0; i < ops.length; i += 1) {
         requireGL();
         const op = ops[i];
@@ -2170,6 +2209,11 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         throw new Error("WebGL2 context lost");
       }
     } finally {
+      for (let i = 0; i < failedPrelinked.length; i += 1) {
+        if (!failedPrelinked[i].uncapturedReported) {
+          handleProgramFailure(failedPrelinked[i], "poll");
+        }
+      }
       resetGLPassState();
       if (held) releaseHostSet(held);
       cmd.ops = null;

@@ -693,8 +693,14 @@ function makeMockGL2(opts = {}) {
       maybeThrowOnce("vertexAttribDivisor");
       stats.attribDivisorCalls += 1;
     },
-    enableVertexAttribArray() { stats.enableAttribCalls += 1; },
-    disableVertexAttribArray() { stats.disableAttribCalls += 1; },
+    enableVertexAttribArray() {
+      maybeThrowOnce("enableAttrib");
+      stats.enableAttribCalls += 1;
+    },
+    disableVertexAttribArray() {
+      maybeThrowOnce("disableAttrib");
+      stats.disableAttribCalls += 1;
+    },
     drawArraysInstanced() { stats.drawCalls += 1; },
     flush() {
       stats.flushCalls += 1;
@@ -2258,6 +2264,74 @@ async function testAsyncParallelCompileAndErrorRouting(gl2ExecMod, shadersMod) {
     e.dispose();
     assertAllGLObjectsFreed(m, "close_pending_linking");
   }
+
+  // Context lost reported via getError() inside finalizeProgram's drainGLErrorsIfScoped() on cold draw.
+  {
+    const m = makeMockGL2({ loseOnContextLostError: true });
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    // open() drains initial errorQueue, so push CONTEXT_LOST_WEBGL after open.
+    assert.equal(e.pushErrorScope("validation"), "");
+    cmd.reset();
+    cmd.u8(2); cmd.u64(3); cmd.u32(2); cmd.u64(0x17); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("rt");
+    cmd.u8(3); cmd.u64(4); cmd.u64(3);
+    cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+    encodeCreatePipeline(cmd, 10, 0, 1, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    m.pushError(m.gl.CONTEXT_LOST_WEBGL);
+    cmd.reset();
+    cmd.u8(10); cmd.u64(20);
+    cmd.u8(26); cmd.u64(21); cmd.u64(20); cmd.u64(4); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("cl");
+    cmd.u8(27); cmd.u64(21); cmd.u64(10);
+    cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+    cmd.u8(32); cmd.u64(21);
+    cmd.u8(33); cmd.u64(22); cmd.u64(20);
+    cmd.u8(34); cmd.u64(22); cmd.u64(1);
+    assert.match(e.flush(0, cmd.len, stagingOff, 0), /WebGL2 context lost/);
+    assert.equal(fb.events.device.filter((d) => d.kind === 2).length, 1);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "cold_finalize_drain_lost");
+  }
+
+  // Early throw in execSubmit before a second prelinked bad pipeline's draw still reports device:1 in finally.
+  {
+    const m = makeMockGL2({ failLink: true });
+    const fb = makeFakeCB();
+    const e = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, m.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    e.open(1, fb.cb);
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(2); cmd.u64(3); cmd.u32(2); cmd.u64(0x17); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("rt");
+    cmd.u8(3); cmd.u64(4); cmd.u64(3);
+    cmd.u8(5); cmd.u64(1); cmd.str("wgsl"); cmd.str(shaderCode);
+    encodeCreatePipeline(cmd, 10, 0, 1, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]);
+    encodeCreatePipeline(cmd, 11, 0, 1, 1, shadersMod.PROGRAMS["vs_shadow:fs_shadow"]);
+    assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
+    cmd.reset();
+    cmd.u8(10); cmd.u64(20);
+    cmd.u8(26); cmd.u64(21); cmd.u64(20); cmd.u64(4); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("ep");
+    cmd.u8(27); cmd.u64(21); cmd.u64(10);
+    cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0); // throws on bad #1
+    cmd.u8(27); cmd.u64(21); cmd.u64(11);
+    cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0); // unreached bad #2
+    cmd.u8(32); cmd.u64(21);
+    cmd.u8(33); cmd.u64(22); cmd.u64(20);
+    cmd.u8(34); cmd.u64(22); cmd.u64(1);
+    assert.match(e.flush(0, cmd.len, stagingOff, 0), /link failed/);
+    assert.equal(fb.events.device.filter((d) => d.kind === 1).length, 1);
+    e.dispose();
+    assertAllGLObjectsFreed(m, "prelink_early_throw_reports_unreached");
+  }
 }
 
 async function testGLStateDedupAndInvalidation(gl2ExecMod, shadersMod) {
@@ -2542,11 +2616,54 @@ async function testGLStateDedupAndInvalidation(gl2ExecMod, shadersMod) {
         fe.waitIdle(1);
         await flushMicrotasks();
       }
+      const before = {
+        viewport: fm.stats.viewportCalls.length,
+        colorMask: fm.stats.colorMaskCalls.length,
+        scissor: fm.stats.scissorCalls.length,
+        blendFunc: fm.stats.blendFuncCalls.length,
+        clearColor: fm.stats.clearColorCalls.length,
+        useProgram: fm.stats.useProgramCalls.length,
+        bindRange: fm.stats.bindRangeCalls.length,
+        attribPtr: fm.stats.attribPtrCalls,
+        attribDiv: fm.stats.attribDivisorCalls,
+        staticPass: fm.stats.staticPassCalls,
+      };
       fm.throwOnce(fault, `${fault} sentinel`);
       buildPass(seq++);
       assert.match(fe.flush(0, cmd.len, stagingOff, 0), new RegExp(`${fault} sentinel`), fault);
+      const retryBefore = {
+        viewport: fm.stats.viewportCalls.length,
+        colorMask: fm.stats.colorMaskCalls.length,
+        scissor: fm.stats.scissorCalls.length,
+        blendFunc: fm.stats.blendFuncCalls.length,
+        clearColor: fm.stats.clearColorCalls.length,
+        useProgram: fm.stats.useProgramCalls.length,
+        bindRange: fm.stats.bindRangeCalls.length,
+        attribPtr: fm.stats.attribPtrCalls,
+        attribDiv: fm.stats.attribDivisorCalls,
+        staticPass: fm.stats.staticPassCalls,
+      };
       buildPass(seq++);
       assert.equal(fe.flush(0, cmd.len, stagingOff, 0), "", `recovery after ${fault}`);
+      if (fault === "viewport") assert.deepEqual(fm.stats.viewportCalls[retryBefore.viewport], [0, 0, 4, 4]);
+      if (fault === "colorMask") {
+        // resetGLPassState already re-emits colorMask(15) in the failing submit's finally block.
+        assert.ok(fm.stats.colorMaskCalls.length > before.colorMask);
+        assert.deepEqual(fm.stats.colorMaskCalls[fm.stats.colorMaskCalls.length - 1], [true, true, true, true]);
+      }
+      if (fault === "scissor") assert.deepEqual(fm.stats.scissorCalls[retryBefore.scissor], [0, 0, 2, 2]);
+      if (fault === "blendFunc") assert.deepEqual(fm.stats.blendFuncCalls[retryBefore.blendFunc], [fm.gl.SRC_ALPHA, fm.gl.ONE_MINUS_SRC_ALPHA, fm.gl.ONE, fm.gl.ONE_MINUS_SRC_ALPHA]);
+      if (fault === "clearColor") assert.deepEqual(fm.stats.clearColorCalls[retryBefore.clearColor], [0, 0, 0, 1]);
+      if (fault === "useProgram") assert.ok(fm.stats.useProgramCalls.slice(retryBefore.useProgram).some((id) => id !== null));
+      if (fault === "bindBufferRange") {
+        const r = fm.stats.bindRangeCalls[retryBefore.bindRange];
+        assert.equal(r.bp, 0);
+        assert.equal(r.off, 0);
+        assert.equal(r.size, 256);
+      }
+      if (fault === "vertexAttribPointer") assert.ok(fm.stats.attribPtrCalls > retryBefore.attribPtr);
+      if (fault === "vertexAttribDivisor") assert.ok(fm.stats.attribDivisorCalls > retryBefore.attribDiv);
+      if (fault === "staticPass") assert.equal(fm.stats.staticPassCalls - retryBefore.staticPass, 5);
       fe.dispose();
       assertAllGLObjectsFreed(fm, `fault_${fault}`);
     }
@@ -2604,6 +2721,93 @@ async function testGLStateDedupAndInvalidation(gl2ExecMod, shadersMod) {
       assert.equal(se.flush(0, cmd.len, stagingOff, 0), "");
       se.dispose();
       assertAllGLObjectsFreed(sm, "fault_bindSampler");
+    }
+
+    // UNIFORM_BUFFER setBuffer sentinel reset & retry + enable/disable attrib 16-bit full resync.
+    {
+      const um = makeMockGL2();
+      const ue = gl2ExecMod.createWebGL2Executor({
+        canvases: new Map([[1, um.canvas]]),
+        getWasmMemory: () => mem,
+        shaders: shadersMod,
+      });
+      ue.open(1, makeFakeCB().cb);
+      await flushMicrotasks();
+      cmd.reset();
+      cmd.u8(1); cmd.u64(1); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo_err");
+      assert.equal(ue.flush(0, cmd.len, stagingOff, 0), "");
+      stagingU8.set([1, 2, 3, 4], 0);
+      um.throwOnce("bindBuffer", "ubo bind sentinel");
+      assert.match(ue.writeDirect(0, 1, 0, stagingOff, 4, 0, 0), /ubo bind sentinel/);
+      const bindBefore = um.stats.bindBufferCalls;
+      assert.equal(ue.writeDirect(0, 1, 0, stagingOff, 4, 0, 0), "");
+      assert.ok(um.stats.bindBufferCalls > bindBefore);
+      ue.dispose();
+      assertAllGLObjectsFreed(um, "fault_ubo_set_buffer");
+    }
+    {
+      const am = makeMockGL2();
+      const ae = gl2ExecMod.createWebGL2Executor({
+        canvases: new Map([[1, am.canvas]]),
+        getWasmMemory: () => mem,
+        shaders: shadersMod,
+      });
+      ae.open(1, makeFakeCB().cb);
+      await flushMicrotasks();
+      cmd.reset();
+      cmd.u8(1); cmd.u64(1); cmd.u64(192); cmd.u64(0x28); cmd.str("vbo");
+      cmd.u8(1); cmd.u64(2); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo");
+      cmd.u8(2); cmd.u64(3); cmd.u32(2); cmd.u64(0x17); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("rt");
+      cmd.u8(2); cmd.u64(4); cmd.u32(4); cmd.u64(0x06); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("msk");
+      cmd.u8(3); cmd.u64(5); cmd.u64(3);
+      cmd.u8(3); cmd.u64(6); cmd.u64(4);
+      cmd.u8(5); cmd.u64(7); cmd.str("wgsl"); cmd.str(shaderCode);
+      cmd.u8(6); cmd.u64(8); cmd.u32(2); cmd.str("g0");
+      cmd.u32(0); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+      cmd.u32(1); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+      cmd.u8(7); cmd.u64(9); cmd.u32(1); cmd.str("l0"); cmd.u64(8);
+      encodeCreatePipeline(cmd, 10, 9, 7, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"]); // 6 attrs (0x3f)
+      encodeCreatePipeline(cmd, 12, 9, 7, 1, shadersMod.PROGRAMS["vs_shadow:fs_shadow"]); // 4 attrs (0x0f)
+      cmd.u8(8); cmd.u64(11); cmd.u64(8); cmd.u32(2); cmd.str("bg0");
+      cmd.u32(0); cmd.u64(2); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0);
+      cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(6); cmd.u64(0);
+      assert.equal(ae.flush(0, cmd.len, stagingOff, 0), "");
+
+      const drawPipe = (pipeH, s) => {
+        cmd.reset();
+        cmd.u8(10); cmd.u64(20);
+        cmd.u8(26); cmd.u64(21); cmd.u64(20); cmd.u64(5); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("ap");
+        cmd.u8(27); cmd.u64(21); cmd.u64(pipeH);
+        cmd.u8(28); cmd.u64(21); cmd.u32(0); cmd.u64(11);
+        cmd.u8(29); cmd.u64(21); cmd.u32(0); cmd.u64(1); cmd.u64(0); cmd.u64(-1);
+        cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+        cmd.u8(32); cmd.u64(21);
+        cmd.u8(33); cmd.u64(22); cmd.u64(20);
+        cmd.u8(34); cmd.u64(22); cmd.u64(s);
+      };
+      // Fault on enableVertexAttribArray -> enabledAttribMask = -1 -> next draw resyncs all 16 bits (6 en, 10 dis).
+      am.throwOnce("enableAttrib", "enableAttrib boom");
+      drawPipe(10, 1);
+      assert.match(ae.flush(0, cmd.len, stagingOff, 0), /enableAttrib boom/);
+      am.stats.enableAttribCalls = 0;
+      am.stats.disableAttribCalls = 0;
+      drawPipe(10, 2);
+      assert.equal(ae.flush(0, cmd.len, stagingOff, 0), "");
+      assert.equal(am.stats.enableAttribCalls, 6);
+      assert.equal(am.stats.disableAttribCalls, 10);
+
+      // Fault on disableVertexAttribArray when switching 6 -> 4 attrs -> next draw resyncs all 16 bits (4 en, 12 dis).
+      am.throwOnce("disableAttrib", "disableAttrib boom");
+      drawPipe(12, 3);
+      assert.match(ae.flush(0, cmd.len, stagingOff, 0), /disableAttrib boom/);
+      am.stats.enableAttribCalls = 0;
+      am.stats.disableAttribCalls = 0;
+      drawPipe(12, 4);
+      assert.equal(ae.flush(0, cmd.len, stagingOff, 0), "");
+      assert.equal(am.stats.enableAttribCalls, 4);
+      assert.equal(am.stats.disableAttribCalls, 12);
+      ae.dispose();
+      assertAllGLObjectsFreed(am, "attrib_mask_resync");
     }
     // Faults on scissorDisable, bindReadFramebuffer, bindDrawFramebuffer, pixelStoreUnpack, pixelStorePack.
     const metaOff = 48000;
@@ -2740,6 +2944,76 @@ async function testGLStateDedupAndInvalidation(gl2ExecMod, shadersMod) {
     e.dispose();
     assertAllGLObjectsFreed(m, "scratch_ubo_grow_invalidate");
   }
+
+  // 5. destroyHost invalidates currently bound buffer, texture, fbo, sampler, and program mirrors.
+  {
+    const dm = makeMockGL2();
+    const de = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, dm.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    de.open(1, makeFakeCB().cb);
+    await flushMicrotasks();
+    cmd.reset();
+    cmd.u8(1); cmd.u64(1); cmd.u64(96); cmd.u64(0x28); cmd.str("vbo");
+    cmd.u8(1); cmd.u64(2); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo");
+    cmd.u8(2); cmd.u64(3); cmd.u32(2); cmd.u64(0x17); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("img");
+    cmd.u8(2); cmd.u64(4); cmd.u32(4); cmd.u64(0x06); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("msk");
+    cmd.u8(4); cmd.u64(5); cmd.u8(0); cmd.str("smp");
+    cmd.u8(3); cmd.u64(6); cmd.u64(3);
+    cmd.u8(3); cmd.u64(7); cmd.u64(4);
+    cmd.u8(5); cmd.u64(8); cmd.str("wgsl"); cmd.str(shaderCode);
+    cmd.u8(6); cmd.u64(9); cmd.u32(2); cmd.str("g0");
+    cmd.u32(0); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+    cmd.u32(1); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+    cmd.u8(6); cmd.u64(10); cmd.u32(2); cmd.str("g1");
+    cmd.u32(0); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+    cmd.u32(1); cmd.u64(2); cmd.u8(0); cmd.u8(0); cmd.u8(1);
+    cmd.u8(7); cmd.u64(11); cmd.u32(2); cmd.str("l"); cmd.u64(9); cmd.u64(10);
+    cmd.u8(8); cmd.u64(12); cmd.u64(9); cmd.u32(2); cmd.str("bg0");
+    cmd.u32(0); cmd.u64(2); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0);
+    cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(7); cmd.u64(0);
+    cmd.u8(8); cmd.u64(13); cmd.u64(10); cmd.u32(2); cmd.str("bg1");
+    cmd.u32(0); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(6); cmd.u64(0);
+    cmd.u32(1); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(5);
+    encodeCreatePipeline(cmd, 14, 11, 8, 1, shadersMod.PROGRAMS["vs_image:fs_image"]);
+    cmd.u8(10); cmd.u64(20);
+    cmd.u8(26); cmd.u64(21); cmd.u64(20); cmd.u64(6); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("dh");
+    cmd.u8(27); cmd.u64(21); cmd.u64(14);
+    cmd.u8(28); cmd.u64(21); cmd.u32(0); cmd.u64(12);
+    cmd.u8(28); cmd.u64(21); cmd.u32(1); cmd.u64(13);
+    cmd.u8(29); cmd.u64(21); cmd.u32(0); cmd.u64(1); cmd.u64(0); cmd.u64(-1);
+    cmd.u8(31); cmd.u64(21); cmd.u32(6); cmd.u32(1); cmd.u32(0); cmd.u32(0);
+    cmd.u8(32); cmd.u64(21);
+    cmd.u8(33); cmd.u64(22); cmd.u64(20);
+    cmd.u8(34); cmd.u64(22); cmd.u64(1);
+    assert.equal(de.flush(0, cmd.len, stagingOff, 0), "");
+
+    // Re-bind then release root handles with resetGLPassState partially blocked so objects stay
+    // mirrored as bound when destroyHost runs.
+    const bbBefore = dm.stats.bindBufferCalls;
+    cmd.reset();
+    cmd.u8(18); cmd.u64(12);
+    cmd.u8(18); cmd.u64(13);
+    cmd.u8(13); cmd.u64(6);
+    cmd.u8(13); cmd.u64(7);
+    cmd.u8(11); cmd.u64(2); // ubo still in glState.uniformBuffer & glState.uboSlots[0]
+    cmd.u8(11); cmd.u64(1); // vbo still in glState.attribPtr[0..5]
+    cmd.u8(12); cmd.u64(3); // img + fbo
+    cmd.u8(12); cmd.u64(4); // msk
+    cmd.u8(14); cmd.u64(5); // sampler
+    cmd.u8(19); cmd.u64(14); // program
+    assert.equal(de.flush(0, cmd.len, stagingOff, 0), "");
+    assert.ok(dm.stats.bindBufferCalls > bbBefore);
+    assert.equal(dm.liveCounts().buffers, 0);
+    assert.equal(dm.liveCounts().textures, 0);
+    assert.equal(dm.liveCounts().fbos, 0);
+    assert.equal(dm.liveCounts().samplers, 0);
+    assert.equal(dm.liveCounts().programs, 0);
+    de.dispose();
+    assertAllGLObjectsFreed(dm, "destroy_host_invalidate");
+  }
 }
 
 async function testExtraByBindingSlowPaths(gl2ExecMod, shadersMod) {
@@ -2790,21 +3064,24 @@ async function testExtraByBindingSlowPaths(gl2ExecMod, shadersMod) {
   cmd.u8(1); cmd.u64(1); cmd.u64(16); cmd.u64(0x28); cmd.str("vbo");
   cmd.u8(1); cmd.u64(2); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo15");
   cmd.u8(1); cmd.u64(3); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo16");
+  cmd.u8(1); cmd.u64(11); cmd.u64(256); cmd.u64(0x48); cmd.str("ubo15_dup");
   cmd.u8(2); cmd.u64(4); cmd.u32(2); cmd.u64(0x17); cmd.u32(2); cmd.u32(2); cmd.u32(1); cmd.str("rt");
   cmd.u8(3); cmd.u64(5); cmd.u64(4);
   cmd.u8(5); cmd.u64(6); cmd.str("wgsl"); cmd.str(shaderCode);
-  // BGL includes binding 15 (inline), binding 16 (extraByBinding), duplicate binding 16 (first-wins), and binding 17.
-  cmd.u8(6); cmd.u64(7); cmd.u32(4); cmd.str("g0");
+  // BGL includes binding 15 (inline) + duplicate 15, binding 16 (extraByBinding) + duplicate 16, and binding 17.
+  cmd.u8(6); cmd.u64(7); cmd.u32(5); cmd.str("g0");
   cmd.u32(15); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+  cmd.u32(15); cmd.u64(1); cmd.u8(0); cmd.u8(0); cmd.u8(0); // duplicate must NOT overwrite first-wins (<16)
   cmd.u32(16); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
-  cmd.u32(16); cmd.u64(1); cmd.u8(0); cmd.u8(0); cmd.u8(0); // duplicate must NOT overwrite first-wins
+  cmd.u32(16); cmd.u64(1); cmd.u8(0); cmd.u8(0); cmd.u8(0); // duplicate must NOT overwrite first-wins (>=16)
   cmd.u32(17); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
   cmd.u8(7); cmd.u64(8); cmd.u32(1); cmd.str("l0"); cmd.u64(7);
   encodeCreatePipeline(cmd, 9, 8, 6, 1, customShaders.PROGRAMS["vs_extra:fs_extra"]);
-  cmd.u8(8); cmd.u64(10); cmd.u64(7); cmd.u32(4); cmd.str("bg0");
+  cmd.u8(8); cmd.u64(10); cmd.u64(7); cmd.u32(5); cmd.str("bg0");
   cmd.u32(15); cmd.u64(2); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0);
+  cmd.u32(15); cmd.u64(11); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0); // duplicate ignored (first-wins <16)
   cmd.u32(16); cmd.u64(3); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0);
-  cmd.u32(16); cmd.u64(2); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0); // duplicate ignored (first-wins)
+  cmd.u32(16); cmd.u64(2); cmd.u64(0); cmd.u64(256); cmd.u64(0); cmd.u64(0); // duplicate ignored (first-wins >=16)
   cmd.u32(17); cmd.u64(0); cmd.u64(0); cmd.u64(0); cmd.u64(5); cmd.u64(0);
   cmd.u8(10); cmd.u64(20);
   cmd.u8(26); cmd.u64(21); cmd.u64(20); cmd.u64(5); cmd.u8(0); cmd.u8(0); cmd.f64(0); cmd.f64(0); cmd.f64(0); cmd.f64(1); cmd.str("p");
@@ -2820,6 +3097,31 @@ async function testExtraByBindingSlowPaths(gl2ExecMod, shadersMod) {
   assert.equal(e.flush(0, cmd.len, stagingOff, 0), "");
   assert.equal(m.stats.drawCalls, 1);
   assert.equal(m.stats.bindRangeCalls.length, 2);
+  // First-wins check: bp 0 binds ubo15 (id 3), bp 1 binds ubo16 (id 4) — not duplicates ubo15_dup / ubo15.
+  assert.equal(m.stats.bindRangeCalls[0].bp, 0);
+  assert.equal(m.stats.bindRangeCalls[1].bp, 1);
+  assert.notEqual(m.stats.bindRangeCalls[0].id, m.stats.bindRangeCalls[1].id);
+  const firstBufID = m.stats.bindRangeCalls[0].id;
+  assert.equal(m.stats.bindRangeCalls[1].id, firstBufID + 1);
+  // Reverse order first-wins validation check (invalid bufType=0 before valid bufType=1) for both 15 and 16.
+  cmd.reset();
+  cmd.u8(6); cmd.u64(40); cmd.u32(4); cmd.str("g0_bad_first15");
+  cmd.u32(15); cmd.u64(1); cmd.u8(0); cmd.u8(0); cmd.u8(0);
+  cmd.u32(15); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+  cmd.u32(16); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+  cmd.u32(17); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+  cmd.u8(7); cmd.u64(41); cmd.u32(1); cmd.str("l0_bad_first15"); cmd.u64(40);
+  encodeCreatePipeline(cmd, 42, 41, 6, 1, customShaders.PROGRAMS["vs_extra:fs_extra"]);
+  assert.match(e.flush(0, cmd.len, stagingOff, 0), /missing uniform binding \(0,15\)/);
+  cmd.reset();
+  cmd.u8(6); cmd.u64(50); cmd.u32(4); cmd.str("g0_bad_first16");
+  cmd.u32(15); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+  cmd.u32(16); cmd.u64(1); cmd.u8(0); cmd.u8(0); cmd.u8(0);
+  cmd.u32(16); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+  cmd.u32(17); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+  cmd.u8(7); cmd.u64(51); cmd.u32(1); cmd.str("l0_bad_first16"); cmd.u64(50);
+  encodeCreatePipeline(cmd, 52, 51, 6, 1, customShaders.PROGRAMS["vs_extra:fs_extra"]);
+  assert.match(e.flush(0, cmd.len, stagingOff, 0), /missing uniform binding \(0,16\)/);
   // Missing >=16 binding when extraByBinding === null fails closed in validatePipelineMetadata.
   cmd.reset();
   cmd.u8(6); cmd.u64(30); cmd.u32(1); cmd.str("g0_only15");
@@ -2943,6 +3245,12 @@ async function main() {
     gl2_bind_tex_sentinel: assertHit(gl2Cov, gl2Src, "gl2:bind_tex_sentinel", "glState.tex2D[unit] = undefined;", "function bindTexture2D(unit, glTex) {"),
     gl2_bind_sampler_sentinel: assertHit(gl2Cov, gl2Src, "gl2:bind_sampler_sentinel", "glState.samplers[unit] = undefined;", "function bindSampler(unit, glSampler) {"),
     gl2_set_buf_sentinel_array: assertHit(gl2Cov, gl2Src, "gl2:set_buf_sentinel_array", "if (isArray) glState.arrayBuffer = undefined;", "function setBuffer(target, glBuf) {"),
+    gl2_set_buf_sentinel_uniform: assertHit(gl2Cov, gl2Src, "gl2:set_buf_sentinel_uniform", "else glState.uniformBuffer = undefined;", "function setBuffer(target, glBuf) {"),
+    gl2_set_enabled_mask_resync: assertHit(gl2Cov, gl2Src, "gl2:set_enabled_mask_resync", "const diff = resync ? 0xffff : (glState.enabledAttribMask ^ wantMask);", "function setEnabledAttribMask(wantMask) {"),
+    gl2_set_enabled_mask_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_enabled_mask_sentinel", "glState.enabledAttribMask = -1;", "function setEnabledAttribMask(wantMask) {"),
+    gl2_prelink_drain_lost: assertHit(gl2Cov, gl2Src, "gl2:prelink_drain_lost", "if (!ensureGLAliveOrMarkLost()) {\n        throw new Error(\"WebGL2 context lost\");\n      }", "function prelinkSubmitPrograms(ops, failedOut) {"),
+    gl2_prelink_finally_report: assertHit(gl2Cov, gl2Src, "gl2:prelink_finally_report", "if (!failedPrelinked[i].uncapturedReported) {\n          handleProgramFailure(failedPrelinked[i], \"poll\");\n        }", "function execSubmit(cmd, seq) {"),
+    gl2_destroy_uniform_buf: assertHit(gl2Cov, gl2Src, "gl2:destroy_uniform_buf", "if (ctx && glState.uniformBuffer === host.glBuf) safeCall(() => setBuffer(ctx.UNIFORM_BUFFER, null));", "function destroyHost(host) {"),
     gl2_set_ubo_range_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_ubo_range_sentinel", "glState.uboSlots[slot] = undefined;", "function setUniformBufferRange(slot, glBuf, offset, size) {"),
     gl2_set_attrib_ptr_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_attrib_ptr_sentinel", "glState.attribPtr[loc] = undefined;", "function setVertexAttribPointer(loc, glBuf, stride, offset) {"),
     gl2_set_attrib_div_sentinel: assertHit(gl2Cov, gl2Src, "gl2:set_attrib_div_sentinel", "glState.divisorSetMask &= ~bit;", "function setVertexAttribDivisor1(loc) {"),

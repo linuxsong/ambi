@@ -579,6 +579,22 @@ func TestActiveUIAppsCrossGIDOverflowAndNestedBatch(t *testing.T) {
 		}
 		hcA.Frame()
 
+		// 5d. TextFieldState.Edit bound to appB must push activeUIApps so cross-App imgA.Update routes to appA.extPostQueue.
+		tfB := NewTextFieldState("hello")
+		hcB.Run(func(any) {
+			tfB.bindApp(appB, "bind")
+		})
+		tfEditRan := false
+		tfB.Edit(func(b *TextEditBuffer) {
+			tfEditRan = true
+			b.Replace(TextRange{Start: 5, End: 5}, "!")
+			assertNotDirectlyDirty("TextFieldState.Edit", 34)
+		})
+		if !tfEditRan || tfB.PeekText() != "hello!" {
+			t.Fatalf("TextFieldState.Edit did not commit: ran=%v text=%q", tfEditRan, tfB.PeekText())
+		}
+		hcA.Frame()
+
 		gidCheck := currentGoroutineID()
 		if act, found := currentActiveUIApp(gidCheck); found || act != nil {
 			t.Fatalf("activeUIApps leaked after unbound/peekVersionRO tests: (%p, %v)", act, found)

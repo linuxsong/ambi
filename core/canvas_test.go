@@ -734,6 +734,135 @@ func TestCanvasOrthogonalCheckOnlyAndActiveOverlay(t *testing.T) {
 	})
 }
 
+func TestCanvasScrollViewCheckOnlyPreScanAndOracle(t *testing.T) {
+	rawTop := NewState(0)
+	topParity := NewComputed(func(rc ReadContext) int { return rawTop.Get(rc) % 2 })
+	rawBot := NewState(0)
+	botParity := NewComputed(func(rc ReadContext) int { return rawBot.Get(rc) % 2 })
+	ctrl := NewScrollController()
+	paintsTop, paintsBot, paintsZeroClip := 0, 0, 0
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                220,
+		Height:               140,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Column(
+			Div().ID("scroll-btn").Style(NewStyle().Width(40).Height(20).Build()).OnClick(func(cx *Cx) {
+				ctrl.ScrollToY(cx, 200, ScrollOptions{})
+			}),
+			ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: ctrl,
+				Child: Column(
+					Canvas(func(p *Painter) {
+						paintsTop++
+						col := RGB(0x228844)
+						if topParity.Get(p) != 0 {
+							col = RGB(0x884422)
+						}
+						p.FillRect(0, 0, 40, 40, col)
+					}).Style(NewStyle().Width(160).Height(80).Build()),
+					Div().Style(NewStyle().Width(160).Height(140).Build()),
+					Canvas(func(p *Painter) {
+						paintsBot++
+						col := RGB(0x224488)
+						if botParity.Get(p) != 0 {
+							col = RGB(0x882266)
+						}
+						p.FillRect(0, 0, 40, 40, col)
+					}).Style(NewStyle().Width(160).Height(80).Build()),
+				).Style(NewStyle().Width(160).Build()),
+			}).Style(NewStyle().Width(180).Height(100).Build()),
+			// Zero-inner-area clipped container to cover childViewportForCanvasCheck visInner.Empty() branch.
+			Div(
+				Canvas(func(p *Painter) {
+					paintsZeroClip++
+					p.FillRect(0, 0, 10, 10, RGB(0x333333))
+				}).Style(NewStyle().Width(20).Height(20).Build()),
+			).ID("zero-clip").Style(NewStyle().Width(10).Height(10).Border(6, RGB(0x444444)).OverflowHidden().Build()),
+		).Style(NewStyle().Width(220).Height(140).Build()),
+	})
+	defer hc.Close()
+
+	if paintsTop != 1 || paintsBot != 0 || paintsZeroClip != 0 {
+		t.Fatalf("initial scroll+canvas paints = (top=%d, bot=%d, zeroClip=%d), want (1, 0, 0)", paintsTop, paintsBot, paintsZeroClip)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("initial VerifyIncremental failed: %v", err)
+	}
+
+	// 1. Pre-scroll check-only same-value Computed update: 0 Paints, Oracle clean.
+	paints0 := hc.Counters().Paints
+	rawTop.Set(2)
+	hc.Frame()
+	if hc.Counters().Paints != paints0 || paintsTop != 1 || paintsBot != 0 {
+		t.Fatalf("pre-scroll clean check-only repainted: paints %d->%d top=%d bot=%d", paints0, hc.Counters().Paints, paintsTop, paintsBot)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("pre-scroll clean check-only VerifyIncremental failed: %v", err)
+	}
+
+	// 2. Pre-scroll check-only dirty Computed update on top visible Canvas: repaints top only.
+	rawTop.Set(3)
+	hc.Frame()
+	if hc.Counters().Paints != paints0+1 || paintsTop != 2 || paintsBot != 0 {
+		t.Fatalf("pre-scroll dirty check-only mismatch: paints %d->%d top=%d bot=%d", paints0, hc.Counters().Paints, paintsTop, paintsBot)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("pre-scroll dirty check-only VerifyIncremental failed: %v", err)
+	}
+
+	// 3. Scroll down y=200 so top Canvas leaves viewport and bottom Canvas enters viewport.
+	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: 10, Y: 10}})
+	hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 10}})
+	hc.Frame()
+	if paintsBot != 1 {
+		t.Fatalf("bottom Canvas did not paint after scrolling into viewport: paintsBot=%d", paintsBot)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("post-scroll VerifyIncremental failed: %v", err)
+	}
+
+	// 4. Post-scroll (snapY != 0) check-only same-value Computed update on bottom Canvas:
+	// hits childViewportForCanvasCheck scroll shift branch and resolves clean (0 Paints).
+	paints1 := hc.Counters().Paints
+	rawBot.Set(2)
+	hc.Frame()
+	if hc.Counters().Paints != paints1 || paintsBot != 1 || paintsTop != 2 {
+		t.Fatalf("post-scroll clean check-only repainted: paints %d->%d top=%d bot=%d", paints1, hc.Counters().Paints, paintsTop, paintsBot)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("post-scroll clean check-only VerifyIncremental failed: %v", err)
+	}
+
+	// 5. Post-scroll (snapY != 0) check-only dirty Computed update on bottom Canvas:
+	// childViewportForCanvasCheck shifts viewport so bottom Canvas is NOT pruned and repaints; top stays pruned.
+	rawBot.Set(3)
+	hc.Frame()
+	if hc.Counters().Paints != paints1+1 || paintsBot != 2 || paintsTop != 2 {
+		t.Fatalf("post-scroll dirty check-only mismatch: paints %d->%d top=%d bot=%d", paints1, hc.Counters().Paints, paintsTop, paintsBot)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("post-scroll dirty check-only VerifyIncremental failed: %v", err)
+	}
+
+	// 6. Zero-inner-area clipped container check-only mark: hits childViewportForCanvasCheck visInner.Empty() -> 0 Paints.
+	zeroClipNode := findNodeByID(hc.win.pipeline.tree.rootNode(), "zero-clip")
+	if zeroClipNode == nil || len(zeroClipNode.children) == 0 {
+		t.Fatalf("zero-clip container or its Canvas child not found")
+	}
+	paints2 := hc.Counters().Paints
+	hc.win.pipeline.tree.markDirty(zeroClipNode.children[0], subDirtyCanvasCheck)
+	hc.Frame()
+	if hc.Counters().Paints != paints2 || paintsZeroClip != 0 {
+		t.Fatalf("zero-clip container check-only must not repaint: paints %d->%d zeroClip=%d", paints2, hc.Counters().Paints, paintsZeroClip)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("zero-clip check-only VerifyIncremental failed: %v", err)
+	}
+}
+
 func TestCanvasOracleZeroDoubleInvokeAndAll10Ops(t *testing.T) {
 	t.Run("zero_double_invoke_all_10_ops_and_theme_mutation", func(t *testing.T) {
 		img := NewImage(makeTestRGBA(8, 8, 90))

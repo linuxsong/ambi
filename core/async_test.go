@@ -151,37 +151,46 @@ func TestWindowRunNegativeNestingAndWake(t *testing.T) {
 
 	// Cross-window Window.Run is allowed inside OnMount, Effect, and Cx.After,
 	// while Frame/Settle/Advance remain blocked with phaseDraining.
+	// Lock manual clock before mounting so cx.After uses virtual time (zero wall-clock skew under js/wasm).
 	crossRan := make([]string, 0, 3)
 	var afterFired bool
-	hcCross := newAsyncTestHeadless(t, Mount(func(ic *InitContext) *mountHookComp {
-		Effect(ic, func(cx *Cx) func() {
-			if !hc2.win.Run(func(*Cx) { crossRan = append(crossRan, "effect") }) {
-				t.Error("cross-window Window.Run inside Effect returned false")
-			}
-			assertLifecycleOpPhase(t, "Window.Run", phaseDraining.String(), func() { hc2.Frame() })
-			assertLifecycleOpPhase(t, "Window.Settle", phaseDraining.String(), func() { hc2.Settle() })
-			assertLifecycleOpPhase(t, "Window.Advance", phaseDraining.String(), func() { hc2.Advance(time.Millisecond) })
-			return nil
-		})
-		return &mountHookComp{onMount: func(cx *Cx) {
-			if !hc2.win.Run(func(*Cx) { crossRan = append(crossRan, "mount") }) {
-				t.Error("cross-window Window.Run inside OnMount returned false")
-			}
-			assertLifecycleOpPhase(t, "Window.Run", phaseDraining.String(), func() { hc2.Frame() })
-			assertLifecycleOpPhase(t, "Window.Settle", phaseDraining.String(), func() { hc2.Settle() })
-			assertLifecycleOpPhase(t, "Window.Advance", phaseDraining.String(), func() { hc2.Advance(time.Millisecond) })
-			cx.After(time.Millisecond, func(*Cx) {
-				afterFired = true
-				if !hc2.win.Run(func(*Cx) { crossRan = append(crossRan, "after") }) {
-					t.Error("cross-window Window.Run inside Cx.After returned false")
+	showCross := NewState(false)
+	hcCross := newAsyncTestHeadless(t, Func(func(cx *Cx) Element {
+		if !showCross.Get(cx) {
+			return Div()
+		}
+		return Mount(func(ic *InitContext) *mountHookComp {
+			Effect(ic, func(cx *Cx) func() {
+				if !hc2.win.Run(func(*Cx) { crossRan = append(crossRan, "effect") }) {
+					t.Error("cross-window Window.Run inside Effect returned false")
 				}
 				assertLifecycleOpPhase(t, "Window.Run", phaseDraining.String(), func() { hc2.Frame() })
 				assertLifecycleOpPhase(t, "Window.Settle", phaseDraining.String(), func() { hc2.Settle() })
 				assertLifecycleOpPhase(t, "Window.Advance", phaseDraining.String(), func() { hc2.Advance(time.Millisecond) })
+				return nil
 			})
-		}}
+			return &mountHookComp{onMount: func(cx *Cx) {
+				if !hc2.win.Run(func(*Cx) { crossRan = append(crossRan, "mount") }) {
+					t.Error("cross-window Window.Run inside OnMount returned false")
+				}
+				assertLifecycleOpPhase(t, "Window.Run", phaseDraining.String(), func() { hc2.Frame() })
+				assertLifecycleOpPhase(t, "Window.Settle", phaseDraining.String(), func() { hc2.Settle() })
+				assertLifecycleOpPhase(t, "Window.Advance", phaseDraining.String(), func() { hc2.Advance(time.Millisecond) })
+				cx.After(time.Millisecond, func(*Cx) {
+					afterFired = true
+					if !hc2.win.Run(func(*Cx) { crossRan = append(crossRan, "after") }) {
+						t.Error("cross-window Window.Run inside Cx.After returned false")
+					}
+					assertLifecycleOpPhase(t, "Window.Run", phaseDraining.String(), func() { hc2.Frame() })
+					assertLifecycleOpPhase(t, "Window.Settle", phaseDraining.String(), func() { hc2.Settle() })
+					assertLifecycleOpPhase(t, "Window.Advance", phaseDraining.String(), func() { hc2.Advance(time.Millisecond) })
+				})
+			}}
+		})
 	}), app)
 	hcCross.EnableManualClock()
+	showCross.Set(true)
+	hcCross.Frame()
 	hcCross.Advance(2 * time.Millisecond)
 	if !afterFired || !slices.Equal(crossRan, []string{"mount", "effect", "after"}) {
 		t.Fatalf("cross-window Window.Run in draining callbacks: afterFired=%v crossRan=%v", afterFired, crossRan)

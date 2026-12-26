@@ -304,6 +304,9 @@ func wndProc(hwnd, m, wParam, lParam uintptr) (ret uintptr) {
 	w := p.windows[hwnd]
 	if w == nil {
 		if w = p.pendingDestroyWindow(hwnd); w != nil {
+			if lres, ok := w.interceptClosedWMGetObject(hwnd, uint32(m), lParam); ok {
+				return lres
+			}
 			res := defWindowProc(hwnd, m, wParam, lParam)
 			if uint32(m) == wmNCDestroy {
 				w.completeNCDestroy(hwnd)
@@ -380,6 +383,9 @@ func (w *window) def(m uint32, wParam, lParam uintptr) uintptr {
 
 func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 	if w.closed {
+		if lres, ok := w.interceptClosedWMGetObject(w.hwnd, m, lParam); ok {
+			return lres
+		}
 		return w.def(m, wParam, lParam)
 	}
 	// Messages sent while CreateWindowExW runs.
@@ -545,6 +551,9 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 		w.p.enterUI()
 		w.h.Closed()
 		w.p.leaveUI()
+		if !w.p.ffiTripped() {
+			w.p.drainUIADisconnectQueueForDestroy()
+		}
 		// retire already removed hwnd from p.windows, so the trailing WM_NCDESTROY
 		// falls through to DefWindowProcW and needs completeNCDestroy here.
 		w.completeNCDestroy(hwnd)
@@ -1634,6 +1643,7 @@ func (w *window) completeNCDestroy(hwnd uintptr) {
 		return
 	}
 	w.destroyed = true
+	w.p.markUIADisconnectsHWNDDead(hwnd)
 	w.detachTreeOnClose()
 	w.p.untrackPendingDestroy(w)
 	delete(w.p.windows, hwnd)
@@ -1668,6 +1678,11 @@ func (w *window) finishDestroy() bool {
 	}
 	hwnd := w.hwnd
 	w.destroying = true
+	p.drainUIADisconnectQueueForDestroy()
+	if p.ffiTripped() || w.destroyed || w.hwnd != hwnd {
+		w.destroying = false
+		return false
+	}
 	ok := destroyWindowFn(hwnd)
 	w.destroying = false
 	if !ok && !w.destroyed {

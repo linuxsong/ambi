@@ -72,6 +72,13 @@ func (w *window) initAccessibility() {
 	if w.closed || w.hwnd == 0 {
 		return
 	}
+	if os.Getenv("AMBI_ACCESSKIT") == "0" {
+		return
+	}
+	if os.Getenv("AMBI_WIN32_UIA") == "1" {
+		w.ax = &accessKitWindow{adapter: newUIABridge(w)}
+		return
+	}
 	lib := loadWindowAccessKit()
 	if lib == nil {
 		return
@@ -116,6 +123,9 @@ func (w *window) Announce(message string, assertive bool) platform.AnnounceResul
 	if w.ax == nil {
 		return platform.AnnounceUnsupported
 	}
+	if _, isUIA := w.ax.adapter.(*uiaBridge); isUIA {
+		return platform.AnnounceUnsupported
+	}
 	if !w.ax.adapter.Publishes() {
 		return platform.AnnounceNoListener
 	}
@@ -155,8 +165,11 @@ func (w *window) scheduleAccessibilityFlush() {
 	if w.closed || w.ax == nil {
 		return
 	}
+	if uia, ok := w.ax.adapter.(*uiaBridge); ok && !uia.Publishes() {
+		return
+	}
 	w.ax.updateNeeded = true
-	if w.p.uiBusy == 0 && !w.p.axFlushing && !w.inFrame {
+	if w.p.uiBusy == 0 && !w.p.axFlushing && !w.inFrame && !w.p.uia.retry.armed {
 		w.p.scheduleAccessibilityFlush()
 	}
 }
@@ -175,15 +188,28 @@ func (p *plat) scheduleAccessibilityFlush() {
 	p.axFlushPosted = postMessage(p.helper, wmAmbiAX, 0, 0)
 }
 
+func (p *plat) hasPendingWindowFlush() bool {
+	for _, w := range p.order {
+		if !w.closed && !w.inFrame && w.ax != nil && w.ax.updateNeeded {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *plat) hasPendingDisconnectFlush() bool {
+	return p.uia.disconnectQueue.len() > 0 && !p.uia.disconnecting && !p.anyWindowInFrame()
+}
+
 func (p *plat) maybeScheduleAccessibilityFlush() {
 	if p.uiBusy != 0 || p.axFlushing || p.axFlushPosted || p.shuttingDown || p.dead || (p.helper == 0 && p.postAX == nil) {
 		return
 	}
-	for _, w := range p.order {
-		if !w.closed && !w.inFrame && w.ax != nil && w.ax.updateNeeded {
-			p.scheduleAccessibilityFlush()
-			return
-		}
+	if p.uia.retry.armed {
+		return
+	}
+	if p.hasPendingDisconnectFlush() || p.hasPendingWindowFlush() {
+		p.scheduleAccessibilityFlush()
 	}
 }
 
@@ -191,20 +217,34 @@ func (p *plat) flushAccessibility() {
 	if p.uiBusy != 0 || p.axFlushing || p.shuttingDown || p.dead {
 		return
 	}
+	hasWindowWork := p.hasPendingWindowFlush()
+	if !hasWindowWork && !p.hasPendingDisconnectFlush() {
+		if p.uia.retry.armed {
+			p.finishUIARetry(false, false)
+		}
+		return
+	}
 	p.axFlushing = true
 	defer func() {
 		p.axFlushing = false
 		p.maybeScheduleAccessibilityFlush()
 	}()
-	for _, w := range slices.Clone(p.order) {
-		if w.closed || w.inFrame || w.ax == nil || !w.ax.updateNeeded {
-			continue
-		}
-		w.flushAccessibility()
-		if p.uiBusy != 0 || p.shuttingDown || p.dead {
-			return
+	var eventsBlocked bool
+	if hasWindowWork {
+		for _, w := range slices.Clone(p.order) {
+			if w.closed || w.inFrame || w.ax == nil || !w.ax.updateNeeded {
+				continue
+			}
+			if w.flushAccessibility() {
+				eventsBlocked = true
+			}
+			if p.uiBusy != 0 || p.shuttingDown || p.dead || p.ffiTripped() {
+				break
+			}
 		}
 	}
+	disconnectBlocked := p.drainUIADisconnectQueue()
+	p.finishUIARetry(eventsBlocked, disconnectBlocked)
 }
 
 func (w *window) syncAccessKitStagedState() {
@@ -229,10 +269,10 @@ func (w *window) clearAccessibilityAnnouncements() {
 	}
 }
 
-func (w *window) flushAccessibility() {
+func (w *window) flushAccessibility() bool {
 	kit := w.ax
 	if kit == nil || w.closed || w.inFrame || w.p.uiBusy != 0 {
-		return
+		return false
 	}
 	if w.hidden {
 		kit.adapter.ClearAnnouncements()
@@ -240,9 +280,32 @@ func (w *window) flushAccessibility() {
 	kit.updateNeeded = false
 	w.syncAccessKitStagedState()
 	kit.adapter.Update()
+	var eventsBlocked bool
+	if uia, ok := kit.adapter.(*uiaBridge); ok && !w.closed && w.ax == kit {
+		eventsBlocked = w.flushUIAStructEvents(uia)
+	}
 	if !w.closed && w.ax == kit && (kit.rootChanged || kit.focusChanged || kit.adapter.Pending()) {
 		kit.updateNeeded = true
 	}
+	return eventsBlocked
+}
+
+var onClosedWMGetObject func(hwnd uintptr) // optional test seam
+
+// interceptClosedWMGetObject disconnects UIA on root WM_GETOBJECT(-25) for
+// closed windows (including HoldDestroy-kept HWNDs) and reports handled so
+// DefWindowProcW cannot re-attach a default provider.
+func (w *window) interceptClosedWMGetObject(hwnd uintptr, m uint32, lParam uintptr) (uintptr, bool) {
+	if w == nil || w.destroyed || hwnd == 0 || m != wmGetObject || int32(uint32(lParam)) != uiaRootObjectID {
+		return 0, false
+	}
+	if onClosedWMGetObject != nil {
+		onClosedWMGetObject(hwnd)
+	}
+	if procUiaReturnRawElementProvider.Find() == nil {
+		call(procUiaReturnRawElementProvider, hwnd, 0, 0, 0)
+	}
+	return 0, true
 }
 
 func (w *window) handleWMGetObject(wParam, lParam uintptr) (uintptr, bool) {
@@ -257,11 +320,15 @@ func (w *window) handleWMGetObject(wParam, lParam uintptr) (uintptr, bool) {
 	lres, ok := kit.adapter.HandleWMGetObject(wParam, lParam)
 	if w.closed || w.ax != kit {
 		// The window closed reentrantly inside onActivate/Frame. Now that the
-		// native HandleWMGetObject call has unwound and freed the adapter,
-		// disconnect UIA again if the HWND is still alive and never return a
-		// provider LRESULT for a closed window.
-		if (kit.activated || kit.adapter.Publishes()) && !w.destroyed && w.hwnd != 0 && procUiaReturnRawElementProvider.Find() == nil {
+		// HandleWMGetObject call has unwound, disconnect UIA again on root
+		// WM_GETOBJECT(-25) and return (0, true) so DefWindowProcW cannot
+		// re-attach a default HWND provider (D4622).
+		isRoot := int32(uint32(lParam)) == uiaRootObjectID
+		if isRoot && !w.destroyed && w.hwnd != 0 && procUiaReturnRawElementProvider.Find() == nil {
 			call(procUiaReturnRawElementProvider, w.hwnd, 0, 0, 0)
+		}
+		if isRoot {
+			return 0, true
 		}
 		return 0, false
 	}

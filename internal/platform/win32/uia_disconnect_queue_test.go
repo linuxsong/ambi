@@ -300,3 +300,81 @@ func TestUIADisconnectQueueDrainAfterDisconnectAll(t *testing.T) {
 		}
 	}
 }
+
+func TestUIARetryStateFinishAndTokenGuards(t *testing.T) {
+	var s uiaRetryState
+	if uiaShouldDeferRetry(false, false) {
+		t.Fatal("expected false when neither phase is blocked")
+	}
+	if !uiaShouldDeferRetry(true, false) || !uiaShouldDeferRetry(false, true) || !uiaShouldDeferRetry(true, true) {
+		t.Fatal("expected true when either phase is blocked")
+	}
+
+	// Clearing an unarmed state is a no-op and does not advance token.
+	s.clear()
+	if s.armed || s.token != 0 {
+		t.Fatalf("clear unarmed mutated state: %+v", s)
+	}
+
+	// Events blocked arms once; disconnect blocked while already armed does not re-schedule.
+	tok1, sched1 := s.finish(true, false, true)
+	if !sched1 || tok1 != 1 || !s.armed {
+		t.Fatalf("first arm = (%d, %v) state=%+v", tok1, sched1, s)
+	}
+	if tok2, sched2 := s.finish(false, true, true); sched2 || tok2 != tok1 || !s.armed {
+		t.Fatalf("idempotent arm = (%d, %v) state=%+v", tok2, sched2, s)
+	}
+
+	// Unblocked flush with pending work (e.g. deferred by uiBusy/inFrame) keeps existing arm intact.
+	if tok, sched := s.finish(false, false, true); sched || tok != 0 || !s.armed || s.token != tok1 {
+		t.Fatalf("unblocked pending finish = (%d, %v) state=%+v", tok, sched, s)
+	}
+
+	// Fully drained flush clears arm and invalidates old token.
+	if tok, sched := s.finish(false, false, false); sched || tok != 0 || s.armed || s.token != tok1+1 {
+		t.Fatalf("drained finish = (%d, %v) state=%+v", tok, sched, s)
+	}
+	if s.consume(tok1) {
+		t.Fatal("stale token was consumed after clear")
+	}
+
+	// Re-arm and consume matching token vs wrong token.
+	tok3, sched3 := s.finish(false, true, true)
+	if !sched3 || tok3 == tok1 || !s.armed {
+		t.Fatalf("re-arm = (%d, %v) state=%+v", tok3, sched3, s)
+	}
+	if s.consume(tok3 + 1) {
+		t.Fatal("mismatched token was consumed")
+	}
+	if !s.consume(tok3) || s.armed {
+		t.Fatalf("matching token consume failed: state=%+v", s)
+	}
+	if s.consume(tok3) {
+		t.Fatal("double consume succeeded")
+	}
+}
+
+func TestUIADisconnectQueueVisitAll(t *testing.T) {
+	var q uiaDisconnectQueue
+	addRefOK := func(uintptr) uint32 { return 2 }
+	q.visitAll(nil)
+
+	q.enqueue(0x1001, addRefOK)
+	q.enqueue(0x1002, addRefOK)
+	// Move 0x1001 into quarantine and leave 0x1002 queued.
+	q.flush(
+		func() bool { return q.quarantinedLen() == 0 },
+		func(uintptr) uint32 { return hrUIAFault },
+		nil,
+	)
+
+	var seen []uintptr
+	q.visitAll(func(base uintptr) { seen = append(seen, base) })
+	want := []uintptr{0x1002, 0x1001}
+	if !reflect.DeepEqual(seen, want) {
+		t.Fatalf("visitAll = %v, want %v", seen, want)
+	}
+	if q.len() != 1 || q.quarantinedLen() != 1 {
+		t.Fatalf("visitAll mutated queue: len=%d quar=%d", q.len(), q.quarantinedLen())
+	}
+}

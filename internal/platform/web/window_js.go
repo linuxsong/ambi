@@ -548,6 +548,7 @@ func (w *Window) Hide() {
 		return
 	}
 	w.shown = false
+	w.plat.files.cancelRelayForWindow(w)
 	w.reconcileTextInput(true, false, false, w.text.fieldID)
 	if w.closed || w.shown || w.input.visGen != gen {
 		return
@@ -578,6 +579,7 @@ func (w *Window) Close() {
 		return
 	}
 	w.closed = true
+	w.plat.files.cancelRelayForWindow(w)
 	w.input.visGen++
 	w.input.cancelGen++
 	w.input.pointers.reset()

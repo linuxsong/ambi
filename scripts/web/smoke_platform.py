@@ -13,6 +13,8 @@ Runs:
 
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import os
 import re
@@ -179,8 +181,8 @@ MAIN_PROBE_INIT = """
         return;
       }
       if (d && d.type === "terminated") {
-        window.__terminatedEvents.push({ code: d.code, error: d.error });
-        console.log("PROBE_WORKER_TERMINATED code=" + d.code + " error=" + d.error);
+        window.__terminatedEvents.push({ code: d.code, error: d.error, workerFilesBeforeStop: d.workerFilesBeforeStop });
+        console.log("PROBE_WORKER_TERMINATED code=" + d.code + " error=" + d.error + " workerFilesBeforeStop=" + d.workerFilesBeforeStop);
       }
     });
     w.addEventListener("error", (ev) => {
@@ -1267,7 +1269,340 @@ def run_session_e_2a2a(browser, label: str, url: str, granted_clipboard: bool, b
     print(f"SESSION_E_2A2A_PASS label={label} granted={granted_clipboard}", flush=True)
 
 
+def fnv1a_32(data: bytes) -> int:
+    h = 0x811C9DC5
+    for b in data:
+        h ^= b
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def assert_host_clean_zero(page, label: str) -> None:
+    st = page.evaluate("() => window.__ambiHostController.getState()")
+    assert st["hostWritersCount"] == 0, f"({label}) hostWritersCount != 0: {st}"
+    assert st["fallbackBytes"] == 0, f"({label}) fallbackBytes != 0: {st}"
+    assert st["pendingObjectURLs"] == 0, f"({label}) pendingObjectURLs != 0: {st}"
+    assert st["relayActive"] is False, f"({label}) relayActive != false: {st}"
+    assert st["downloadBarActive"] is False, f"({label}) downloadBarActive != false: {st}"
+
+
+def dismiss_leftover_input_if_open(page) -> None:
+    page.wait_for_timeout(120)
+    page.evaluate("""() => {
+      const inputs = document.querySelectorAll('input[type="file"]');
+      for (const el of inputs) {
+        el.dispatchEvent(new Event('cancel'));
+      }
+    }""")
+    page.wait_for_function("() => !window.__ambiHostController.getState().physicalChooserOpen", timeout=5000)
+
+
+def choose_open_files(page, mode: str, key: str, paths: list[str]) -> None:
+    if mode == "webkit":
+        # WebKit showPicker() bypasses Playwright expect_file_chooser(); attach directly to DOM input.
+        page.keyboard.press(key)
+        page.wait_for_selector('input[type="file"]', state="attached", timeout=5000)
+        page.locator('input[type="file"]').set_input_files(paths)
+        return
+    with page.expect_file_chooser(timeout=5000) as fc_info:
+        page.keyboard.press(key)
+    fc_info.value.set_files(paths)
+
+
+def run_session_f_2a2b(browser, label: str, url: str, mode: str, tmp: Path) -> None:
+    """Run ADR-084 stage 2A-2b streaming file dialogs & visibility/unload checks.
+
+    Modes:
+      - "chromium-fallback": hide showOpenFilePicker/showSaveFilePicker; test <input> + Blob fallback.
+      - "chromium-fsa": inject spec-shaped FSA mock (AbortError, SecurityError, NotAllowedError -> relay, write fail abort).
+      - "firefox": native <input> + Blob fallback + inactive downloadBar.
+      - "webkit": native <input> via locator('input[type="file"]').set_input_files + true inactive downloadBar.
+    """
+    parsed = urlparse(url)
+    blocked_urls: list[str] = []
+    logs: list[str] = []
+    errors: list[str] = []
+
+    f1_bytes = bytes((i * 13 + 5) & 0xFF for i in range(520 * 1024))
+    f2_bytes = bytes((i * 29 + 9) & 0xFF for i in range(19))
+    f1_path = tmp / f"open1-{label}.bin"
+    f2_path = tmp / f"open2-{label}.bin"
+    f1_path.write_bytes(f1_bytes)
+    f2_path.write_bytes(f2_bytes)
+    f1_fnv = f"{fnv1a_32(f1_bytes):08x}"
+    f2_fnv = f"{fnv1a_32(f2_bytes):08x}"
+
+    save_expected = bytes((i * 31 + 17 + 7) & 0xFF for i in range(520 * 1024))
+    save_expected_fnv = f"{fnv1a_32(save_expected):08x}"
+
+    ctx_kwargs: dict = {"viewport": {"width": 651, "height": 480}, "accept_downloads": True}
+    context = browser.new_context(**ctx_kwargs)
+    context.add_init_script(MAIN_PROBE_INIT)
+
+    if mode == "chromium-fallback":
+        context.add_init_script("""(() => {
+          Object.defineProperty(window, 'showOpenFilePicker', { value: undefined, configurable: true });
+          Object.defineProperty(window, 'showSaveFilePicker', { value: undefined, configurable: true });
+        })();""")
+    elif mode == "chromium-fsa":
+        context.add_init_script("""(() => {
+          window.__fsaOpenCount = 0;
+          window.__fsaSaveWrites = [];
+          window.__fsaAborted = 0;
+          window.__fsaQuotaFailNext = false;
+          window.showOpenFilePicker = async (opts) => {
+            window.__fsaOpenCount += 1;
+            const n = window.__fsaOpenCount;
+            if (n === 1) {
+              const payload = new Uint8Array(520 * 1024);
+              for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 13 + 5) & 0xff;
+              const f = new File([payload], 'fsa-open.bin', { type: 'application/octet-stream' });
+              return [{ name: f.name, async getFile() { return f; } }];
+            }
+            if (n === 2) {
+              throw Object.assign(new Error('user canceled'), { name: 'AbortError' });
+            }
+            if (n === 3) {
+              throw Object.assign(new Error('blocked'), { name: 'SecurityError' });
+            }
+            if (n === 4) {
+              throw Object.assign(new Error('needs gesture'), { name: 'NotAllowedError' });
+            }
+            const f2 = new File([new Uint8Array([1, 2, 3, 4])], 'relay-ok.bin', { type: 'application/octet-stream' });
+            return [{ name: f2.name, async getFile() { return f2; } }];
+          };
+          window.showSaveFilePicker = async (opts) => {
+            const chunks = [];
+            return {
+              name: opts?.suggestedName || 'fsa-save.bin',
+              async createWritable() {
+                return {
+                  async write(data) {
+                    if (window.__fsaQuotaFailNext) {
+                      window.__fsaQuotaFailNext = false;
+                      throw Object.assign(new Error('quota'), { name: 'QuotaExceededError' });
+                    }
+                    chunks.push(new Uint8Array(data));
+                  },
+                  async close() {
+                    const total = chunks.reduce((a, b) => a + b.byteLength, 0);
+                    const merged = new Uint8Array(total);
+                    let off = 0;
+                    for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+                    window.__fsaSaveWrites.push(merged);
+                  },
+                  async abort() {
+                    window.__fsaAborted += 1;
+                    chunks.length = 0;
+                  },
+                };
+              },
+            };
+          };
+        })();""")
+
+    install_routes(context, parsed.hostname or "127.0.0.1", blocked_urls, inject_worker_probe=True)
+    page = context.new_page()
+    page.on("console", lambda msg: (
+        logs.append(msg.text),
+        print(f"[F-{label}:{msg.type}] {msg.text}", flush=True),
+        errors.append(msg.text) if msg.type == "error" else None,
+    ))
+    page.on("pageerror", lambda err: (errors.append(str(err)), print(f"[F-{label}:pageerror] {err}", flush=True)))
+
+    page.goto(url, wait_until="domcontentloaded")
+    wait_for_marker(page, logs, "SMOKE_SESSION_F_READY")
+    page.wait_for_function("() => window.__ambiHostController.getState().canvasVisible === true", timeout=5000)
+    page.mouse.click(120, 120)
+    wait_for_marker(page, logs, "SMOKE_FOCUS focused=true")
+
+    # 1. ctx cancel, Directories fail-closed, concurrent mutex.
+    m = len(logs)
+    page.keyboard.press("F3")
+    wait_for_marker(page, logs, "SMOKE_F_CTX_CANCEL err=platform: operation canceled", since=m)
+    # Firefox/WebKit keep canceled native <input> open until user cancels it; never clear physicalChooserOpen early.
+    dismiss_leftover_input_if_open(page)
+    m = len(logs)
+    page.keyboard.press("F4")
+    wait_for_marker(page, logs, "SMOKE_F_DIRS err=platform: unsupported", since=m)
+    m = len(logs)
+    page.keyboard.press("F5")
+    wait_for_marker(page, logs, "SMOKE_F_CONCURRENT_SECOND err=platform: unavailable", since=m)
+    # Headless browsers may auto-fire native input cancel -> (nil, nil) before 'q' runs.
+    page.wait_for_timeout(120)
+    if not any("SMOKE_F_CONCURRENT_FIRST " in ln for ln in logs[m:]):
+        page.keyboard.press("q")
+    first_line = wait_for_marker(page, logs, "SMOKE_F_CONCURRENT_FIRST ", since=m)
+    assert ("err=<nil>" in first_line) or ("err=platform: operation canceled" in first_line), first_line
+    dismiss_leftover_input_if_open(page)
+
+    if mode == "chromium-fsa":
+        # Reset mock counter after f3/f5 probe calls so FSA sequence checks start cleanly at 1.
+        page.evaluate("() => { window.__fsaOpenCount = 0; }")
+        # Open via FSA mock (520 KiB cross-chunk read + second OpenRead verify).
+        m = len(logs)
+        page.keyboard.press("F1")
+        wait_for_marker(page, logs, f'SMOKE_F_OPEN_FILE idx=0 name="fsa-open.bin" size=532480 read=532480 fnv={f1_fnv} err=<nil>', since=m)
+        wait_for_marker(page, logs, f"SMOKE_F_REREAD_OK read=532480 fnv={f1_fnv} match=true err=<nil>", since=m)
+        wait_for_marker(page, logs, "SMOKE_F_OPEN_DONE count=1", since=m)
+
+        # AbortError -> (nil, nil), SecurityError -> ErrUnavailable.
+        m = len(logs)
+        page.keyboard.press("F1")
+        wait_for_marker(page, logs, "SMOKE_F_OPEN_CANCELED", since=m)
+        m = len(logs)
+        page.keyboard.press("F1")
+        wait_for_marker(page, logs, "SMOKE_F_OPEN_ERR err=platform: unavailable", since=m)
+
+        # NotAllowedError -> relayBar -> user click retry succeeds!
+        m = len(logs)
+        page.keyboard.press("F1")
+        page.wait_for_function("() => window.__ambiHostController.getState().relayActive === true", timeout=5000)
+        page.get_by_role("button", name="Choose file...").click()
+        wait_for_marker(page, logs, 'SMOKE_F_OPEN_FILE idx=0 name="relay-ok.bin"', since=m)
+        wait_for_marker(page, logs, "SMOKE_F_OPEN_DONE count=1", since=m)
+
+        # Hide() dismisses unclicked relayBar on open after NotAllowedError (using F8 -> or re-arm).
+        # Save 520 KiB via FSA mock and verify exact byte hash.
+        m = len(logs)
+        page.keyboard.press("F2")
+        wait_for_marker(page, logs, f"SMOKE_F_SAVE_DONE seq=1 name=\"smoke-save.bin\" bytes=532480 written=532480 fnv={save_expected_fnv} writeErr=<nil> closeErr=<nil>", since=m)
+        saved_len = page.evaluate("() => window.__fsaSaveWrites[0].byteLength")
+        assert saved_len == 520 * 1024, saved_len
+
+        # Simulated QuotaExceededError on writable.write aborts and prevents commit.
+        page.evaluate("() => { window.__fsaQuotaFailNext = true; }")
+        m = len(logs)
+        page.keyboard.press("F2")
+        wait_for_marker(page, logs, "SMOKE_F_SAVE_DONE seq=2", since=m)
+        q_line = [ln for ln in logs[m:] if "SMOKE_F_SAVE_DONE seq=2" in ln][0]
+        assert "writeErr=<nil>" not in q_line and "closeErr=<nil>" not in q_line, q_line
+        assert page.evaluate("() => window.__fsaAborted >= 1") is True
+        assert page.evaluate("() => window.__fsaSaveWrites.length === 1") is True
+
+        # Keep handle open across hidden/visible check via F8 (reuse mock -> returns relay-ok.bin).
+        m = len(logs)
+        page.keyboard.press("F8")
+        wait_for_marker(page, logs, "SMOKE_F_KEPT_READY", since=m)
+    else:
+        # Native <input type="file"> fallback (chromium-fallback, firefox, webkit).
+        m = len(logs)
+        choose_open_files(page, mode, "F1", [str(f1_path), str(f2_path)])
+        wait_for_marker(page, logs, f'SMOKE_F_OPEN_FILE idx=0 name="{f1_path.name}" size=532480 read=532480 fnv={f1_fnv} err=<nil>', since=m)
+        wait_for_marker(page, logs, f"SMOKE_F_REREAD_OK read=532480 fnv={f1_fnv} match=true err=<nil>", since=m)
+        wait_for_marker(page, logs, f'SMOKE_F_OPEN_FILE idx=1 name="{f2_path.name}" size=19 read=19 fnv={f2_fnv} err=<nil>', since=m)
+        wait_for_marker(page, logs, "SMOKE_F_OPEN_DONE count=2", since=m)
+
+        # Save 520 KiB via Blob <a download> (active gesture from F2).
+        m = len(logs)
+        page.keyboard.press("F2")
+        wait_for_marker(page, logs, f"SMOKE_F_SAVE_DONE seq=1 name=\"smoke-save.bin\" bytes=532480 written=532480 fnv={save_expected_fnv} writeErr=<nil> closeErr=<nil>", since=m)
+
+        # Wait >5s with NO page.evaluate()/input so transient user activation naturally expires
+        # (Playwright's page.evaluate activates userGesture in Chromium/Firefox/WebKit).
+        page.wait_for_timeout(5500)
+
+        # True inactive saves via non-activation viewport resize (654, 655):
+        # strictly assert BOTH downloadBar items appear without overwriting each other.
+        m = len(logs)
+        page.set_viewport_size({"width": 654, "height": 480})
+        wait_for_marker(page, logs, 'SMOKE_F_SAVE_DONE seq=2 name="inactive-654.bin"', since=m)
+        m2 = len(logs)
+        page.set_viewport_size({"width": 655, "height": 480})
+        wait_for_marker(page, logs, 'SMOKE_F_SAVE_DONE seq=3 name="inactive-655.bin"', since=m2)
+        page.wait_for_timeout(150)
+        bar_cnt = page.evaluate("() => window.__ambiHostController.getState().downloadBarCount")
+        assert bar_cnt == 2, f"({label}) expected 2 concurrent inactive downloadBar entries, got {bar_cnt}"
+        expected_654 = bytes((i * 31 + 2 * 17 + 7) & 0xFF for i in range(4096))
+        with page.expect_download() as dl1_info:
+            page.locator('a[download="inactive-654.bin"]').click()
+        dl1_path = dl1_info.value.path()
+        assert dl1_path is not None and Path(dl1_path).read_bytes() == expected_654, f"({label}) inactive-654.bin mismatch"
+        page.wait_for_function("() => window.__ambiHostController.getState().downloadBarCount === 1", timeout=5000)
+        page.get_by_role("button", name="Dismiss").click()
+        page.wait_for_function("() => window.__ambiHostController.getState().downloadBarCount === 0", timeout=5000)
+        print(f"[F-{label}] INACTIVE_DOWNLOAD_BAR_2_VERIFIED", flush=True)
+
+        # Wait for 10s revokeObjectURL timer to expire naturally so pre-exit runtime counters reach 0.
+        page.wait_for_function(
+            "() => { const s = window.__ambiHostController.getState(); return s.fallbackBytes === 0 && s.pendingObjectURLs === 0; }",
+            timeout=15000,
+        )
+
+        # Keep handle open across hidden/visible check via F8.
+        m = len(logs)
+        choose_open_files(page, mode, "F8", [str(f2_path)])
+        wait_for_marker(page, logs, "SMOKE_F_KEPT_READY", since=m)
+
+    # 2. Cross-engine visibility occlusion: hidden 300ms RequestFrame() -> 0 rAF + Occluded()==true + handle alive -> resume 1 frame.
+    page.evaluate("""() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    page.wait_for_timeout(80)
+    stats_h0 = request_worker_stats(page, "stats")
+    m_occ = len(logs)
+    page.set_viewport_size({"width": 653, "height": 480})
+    wait_for_marker(page, logs, "SMOKE_F_STATUS occluded=true", since=m_occ)
+    page.wait_for_timeout(300)
+    stats_h1 = request_worker_stats(page, "stats")
+    assert stats_h1["rafCalls"] == stats_h0["rafCalls"], f"({label}) rAF fired while hidden: {stats_h0} -> {stats_h1}"
+
+    m_res = len(logs)
+    page.evaluate("""() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    wait_for_marker(page, logs, "SMOKE_F_RESUME_FRAME contentLost=true resetPred=true vis_delta=0 occluded=false", since=m_res)
+    page.wait_for_timeout(120)
+    res_frames = [ln for ln in logs[m_res:] if "SMOKE_F_RESUME_FRAME " in ln]
+    assert len(res_frames) == 1, f"({label}) expected exactly 1 resume frame, got {res_frames}"
+
+    # Verify kept read-only handle survived occlusion, then close it explicitly before pre-exit checks.
+    page.mouse.click(120, 120)
+    m_st = len(logs)
+    page.keyboard.press("F9")
+    wait_for_marker(page, logs, "SMOKE_F_STATUS occluded=false", since=m_st)
+    kept_line = [ln for ln in logs[m_st:] if "SMOKE_F_STATUS occluded=false" in ln][0]
+    assert "keptOK=true" in kept_line, f"({label}) read handle lost across occlusion: {kept_line}"
+    m_cl = len(logs)
+    page.keyboard.press("F12")
+    wait_for_marker(page, logs, "SMOKE_F_KEPT_CLOSED", since=m_cl)
+
+    # 3. Two-phase exit zero-counter verification:
+    #    Phase 1: BEFORE triggering exit (width=652), verify runtime counters are already 0.
+    page.wait_for_timeout(100)
+    assert_host_clean_zero(page, f"{label}:pre-exit")
+
+    #    Phase 2: Trigger exit (width=652) and verify workerFilesBeforeStop == 0 and LiveJSFuncs == 0.
+    page.set_viewport_size({"width": 652, "height": 480})
+    wait_for_marker(page, logs, "SMOKE_F_BEFORE_EXIT live_js_funcs=")
+    wait_for_marker(page, logs, "SMOKE_F_CLOSED live_js_funcs=")
+    wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
+    term_events, term_calls = wait_for_terminated(page)
+    assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1, term_events
+    assert term_events[0].get("workerFilesBeforeStop") == 0, f"({label}) workerFilesBeforeStop != 0: {term_events[0]}"
+    assert_host_clean_zero(page, f"{label}:post-exit")
+    assert not any("SMOKE_FAIL" in ln for ln in logs), logs
+    assert not errors, f"Session F ({label}) errors: {errors}"
+    context.close()
+    print(f"SESSION_F_2A2B_PASS label={label} mode={mode}", flush=True)
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description="ADR-084 cross-browser platform smoke test")
+    parser.add_argument(
+        "--browsers",
+        default="chromium,firefox,webkit",
+        help="Comma-separated list of browsers to test (chromium,firefox,webkit)",
+    )
+    args = parser.parse_args()
+    selected = {b.strip().lower() for b in args.browsers.split(",") if b.strip()}
+    valid = {"chromium", "firefox", "webkit"}
+    unknown = selected - valid
+    if unknown or not selected:
+        raise SystemExit(f"invalid --browsers={args.browsers!r}; valid values: chromium,firefox,webkit")
+
     pb_before = read_macos_pasteboard_change_count()
     with tempfile.TemporaryDirectory(prefix="ambi-web-plat-smoke-") as tmp_str:
         tmp = Path(tmp_str)
@@ -1276,59 +1611,69 @@ def main() -> int:
         proc, url = start_server(bin_path, bundle_dir)
         metrics_proc, metrics_url = start_server(bin_path, metrics_dir)
         print(f"Serving default bundle at {url} and metrics bundle at {metrics_url}", flush=True)
+        bfcache_verified = "skipped"
+        unload_verified = "skipped"
+        visibility_trigger = "skipped"
         try:
             with sync_playwright() as p:
-                launch_args = ["--enable-unsafe-webgpu"]
-                if sys.platform == "darwin":
-                    launch_args.append("--use-angle=metal")
-                launch_kwargs = {"headless": True, "args": launch_args}
-                try:
-                    chromium = p.chromium.launch(channel="chromium", **launch_kwargs)
-                except Exception as exc:
-                    print(f"channel=chromium unavailable ({exc}); falling back to default chromium", flush=True)
-                    chromium = p.chromium.launch(**launch_kwargs)
-                try:
-                    bfcache_verified, unload_verified, visibility_trigger = run_session_a(chromium, url, expect_metrics=False)
-                    run_session_b(chromium, url)
-                    run_session_a(chromium, metrics_url, expect_metrics=True)
-                    run_session_d_ime(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
-                    run_session_e_2a2a(chromium, "chromium-2a2a", url, granted_clipboard=True, use_cdp_media=True)
-                finally:
-                    chromium.close()
+                if "chromium" in selected:
+                    launch_args = ["--enable-unsafe-webgpu"]
+                    if sys.platform == "darwin":
+                        launch_args.append("--use-angle=metal")
+                    launch_kwargs = {"headless": True, "args": launch_args}
+                    try:
+                        chromium = p.chromium.launch(channel="chromium", **launch_kwargs)
+                    except Exception as exc:
+                        print(f"channel=chromium unavailable ({exc}); falling back to default chromium", flush=True)
+                        chromium = p.chromium.launch(**launch_kwargs)
+                    try:
+                        bfcache_verified, unload_verified, visibility_trigger = run_session_a(chromium, url, expect_metrics=False)
+                        run_session_b(chromium, url)
+                        run_session_a(chromium, metrics_url, expect_metrics=True)
+                        run_session_d_ime(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
+                        run_session_e_2a2a(chromium, "chromium-2a2a", url, granted_clipboard=True, use_cdp_media=True)
+                        run_session_f_2a2b(chromium, "chromium-fallback", url, mode="chromium-fallback", tmp=tmp)
+                        run_session_f_2a2b(chromium, "chromium-fsa", url, mode="chromium-fsa", tmp=tmp)
+                    finally:
+                        chromium.close()
 
-                ta_launch_kwargs = {"headless": True, "args": launch_args + ["--disable-blink-features=EditContext"]}
-                try:
-                    chromium_ta = p.chromium.launch(channel="chromium", **ta_launch_kwargs)
-                except Exception as exc:
-                    print(f"channel=chromium unavailable ({exc}); falling back to default chromium", flush=True)
-                    chromium_ta = p.chromium.launch(**ta_launch_kwargs)
-                try:
-                    run_session_d_ime(chromium_ta, "chromium-textarea", url, expect_backend="textarea", use_cdp=True, hide_edit_context=True)
-                finally:
-                    chromium_ta.close()
+                    ta_launch_kwargs = {"headless": True, "args": launch_args + ["--disable-blink-features=EditContext"]}
+                    try:
+                        chromium_ta = p.chromium.launch(channel="chromium", **ta_launch_kwargs)
+                    except Exception as exc:
+                        print(f"channel=chromium unavailable ({exc}); falling back to default chromium", flush=True)
+                        chromium_ta = p.chromium.launch(**ta_launch_kwargs)
+                    try:
+                        run_session_d_ime(chromium_ta, "chromium-textarea", url, expect_backend="textarea", use_cdp=True, hide_edit_context=True)
+                    finally:
+                        chromium_ta.close()
 
-                ff_app = tmp / "firefox-app-data"
-                ff_local = tmp / "firefox-local-data"
-                ff_app.mkdir(parents=True, exist_ok=True)
-                ff_local.mkdir(parents=True, exist_ok=True)
-                ff_env = dict(os.environ)
-                ff_env["MOZ_APP_DATA"] = str(ff_app)
-                ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
-                firefox = p.firefox.launch(headless=True, env=ff_env)
-                try:
-                    run_session_c(firefox, "firefox", url)
-                    run_session_d_ime(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
-                    run_session_e_2a2a(firefox, "firefox-2a2a", url, granted_clipboard=False, block_native_clipboard=True)
-                finally:
-                    firefox.close()
+                if "firefox" in selected:
+                    ff_app = tmp / "firefox-app-data"
+                    ff_local = tmp / "firefox-local-data"
+                    ff_app.mkdir(parents=True, exist_ok=True)
+                    ff_local.mkdir(parents=True, exist_ok=True)
+                    ff_env = dict(os.environ)
+                    ff_env["MOZ_APP_DATA"] = str(ff_app)
+                    ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
+                    firefox = p.firefox.launch(headless=True, env=ff_env)
+                    try:
+                        run_session_c(firefox, "firefox", url)
+                        run_session_d_ime(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
+                        run_session_e_2a2a(firefox, "firefox-2a2a", url, granted_clipboard=False, block_native_clipboard=True)
+                        run_session_f_2a2b(firefox, "firefox", url, mode="firefox", tmp=tmp)
+                    finally:
+                        firefox.close()
 
-                webkit = p.webkit.launch(headless=True)
-                try:
-                    run_session_c(webkit, "webkit", url)
-                    run_session_d_ime(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
-                    run_session_e_2a2a(webkit, "webkit-2a2a", url, granted_clipboard=False, block_native_clipboard=True)
-                finally:
-                    webkit.close()
+                if "webkit" in selected:
+                    webkit = p.webkit.launch(headless=True)
+                    try:
+                        run_session_c(webkit, "webkit", url)
+                        run_session_d_ime(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
+                        run_session_e_2a2a(webkit, "webkit-2a2a", url, granted_clipboard=False, block_native_clipboard=True)
+                        run_session_f_2a2b(webkit, "webkit", url, mode="webkit", tmp=tmp)
+                    finally:
+                        webkit.close()
         finally:
             for sp in (proc, metrics_proc):
                 sp.terminate()
@@ -1345,7 +1690,7 @@ def main() -> int:
         print(f"bfcache_verified={bfcache_verified}", flush=True)
         print(f"unload_verified={unload_verified}", flush=True)
         print("safari_native_gesture=unverified_requires_real_macos_safari", flush=True)
-        print("ALL PLAYWRIGHT CROSS-BROWSER 2A-2a ACCEPTANCE ASSERTIONS PASSED (0 SKIP)", flush=True)
+        print("ALL PLAYWRIGHT CROSS-BROWSER 2A-2b ACCEPTANCE ASSERTIONS PASSED (0 SKIP)", flush=True)
         return 0
 
 

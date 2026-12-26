@@ -1087,7 +1087,7 @@ async function testWorkerModule(mod) {
     wasmInst: { exports: { mem: new WebAssembly.Memory({ initial: 1 }) } },
     createGPUExecutor: () => ({ dispose() { gpuDisposedCount += 1; } }),
   });
-  assert.equal(Object.keys(rt2.host).length, 16);
+  assert.equal(Object.keys(rt2.host).length, 26);
   const ex1 = globalObj.__ambiCreateGPUExecutor();
   const ex2 = globalObj.__ambiCreateGPUExecutor();
   assert.equal(rt2.getState().activeGPUExecutorsSize, 2);
@@ -2375,6 +2375,448 @@ async function testTextBridgeDualPaths(mod) {
   ctrl2.finalize(0, "");
 }
 
+async function testFilesAndVisibility2A2b(hostMod, workerMod) {
+  const { createHostController, normalizeFSASuffix, sanitizeSaveFileName } = hostMod;
+  const { createWorkerRuntime } = workerMod;
+
+  // 1. WICG FSA suffix & 6-step sanitizeSaveFileName vectors.
+  assert.equal(normalizeFSASuffix(""), null);
+  assert.equal(normalizeFSASuffix("."), null);
+  assert.equal(normalizeFSASuffix("a"), ".a");
+  assert.equal(normalizeFSASuffix(".txt"), ".txt");
+  assert.equal(normalizeFSASuffix("." + "x".repeat(15)), "." + "x".repeat(15));
+  assert.equal(normalizeFSASuffix("." + "x".repeat(16)), null);
+  assert.equal(normalizeFSASuffix(".foo-bar"), null);
+  assert.equal(normalizeFSASuffix(".foo."), null);
+  assert.equal(sanitizeSaveFileName("", [".foo-bar", ".txt"]), "download.txt");
+  assert.equal(sanitizeSaveFileName("C:\\dir/sub\\my:file*?. . ", [".log"]), "myfile.log");
+  assert.equal(sanitizeSaveFileName("你".repeat(84), [".txt"]), "你".repeat(83) + ".txt");
+  assert.equal(Buffer.byteLength(sanitizeSaveFileName("a".repeat(250) + "  .  b", [".txt"])), 254);
+
+  const makeFileHarness = (opts = {}) => {
+    const winTarget = makeFakeTarget();
+    const docTarget = makeFakeTarget();
+    const createdElements = [];
+    const posted = [];
+    const revoked = [];
+    let urlSeq = 0;
+    let fakeNow = 100;
+    let timers = [];
+    const worker = {
+      onmessage: null,
+      onerror: null,
+      postMessage(msg) { posted.push(msg); },
+      terminate() {},
+    };
+    const canvas = makeFakeElement("canvas");
+    canvas._rect = { left: 0, top: 0, width: 640, height: 480 };
+    const body = makeFakeElement("body");
+    const doc = {
+      visibilityState: "visible",
+      activeElement: canvas,
+      body,
+      documentElement: body,
+      title: "",
+      hasFocus: () => true,
+      createElement(tag) {
+        const el = makeFakeElement(tag);
+        el.clicked = 0;
+        el.click = () => {
+          el.clicked += 1;
+          if (opts.onElClick) opts.onElClick(el);
+          el.emit("click", {});
+        };
+        if (tag === "input") {
+          if (opts.hasOnCancel !== false) el.oncancel = null;
+          if (opts.hasShowPicker !== false) {
+            el.showPicker = () => {
+              el.showPickerCalled = true;
+              if (opts.throwShowPicker) throw new Error("picker blocked");
+              if (opts.onShowPicker) opts.onShowPicker(el);
+            };
+          }
+          el.files = opts.inputFiles || [];
+        }
+        createdElements.push(el);
+        return el;
+      },
+      addEventListener: docTarget.addEventListener.bind(docTarget),
+      emit: docTarget.emit.bind(docTarget),
+    };
+    const win = {
+      devicePixelRatio: 1,
+      innerWidth: 640,
+      innerHeight: 480,
+      navigator: { userActivation: { isActive: Boolean(opts.userActive) } },
+      URL: {
+        createObjectURL(blob) {
+          urlSeq += 1;
+          const u = `blob:test/${urlSeq}:${blob.size}`;
+          return u;
+        },
+        revokeObjectURL(u) { revoked.push(u); },
+      },
+      Blob: globalThis.Blob,
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      emit: winTarget.emit.bind(winTarget),
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      ...(opts.winExtra || {}),
+    };
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    if (opts.mockTimers) {
+      globalThis.setTimeout = (fn, delay) => {
+        const entry = { id: timers.length + 1, fn, delay, cleared: false };
+        timers.push(entry);
+        return entry.id;
+      };
+      globalThis.clearTimeout = (id) => {
+        const entry = timers.find((t) => t.id === id);
+        if (entry) entry.cleared = true;
+      };
+    }
+    const ctrl = createHostController({
+      win,
+      doc,
+      canvas,
+      container: body,
+      createWorker: () => worker,
+      createResizeObserver: () => ({ observe() {}, disconnect() {} }),
+    });
+    ctrl.start();
+    worker.onmessage({ data: { type: "setVisible", visible: true } });
+    return {
+      ctrl, win, doc, canvas, body, worker, winTarget, docTarget, createdElements, posted, revoked, timers,
+      restoreTimers() {
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+      },
+      flushTimeouts(exactDelay) {
+        const pending = timers.filter((t) => !t.cleared && t.delay === exactDelay);
+        for (const t of pending) {
+          t.cleared = true;
+          t.fn();
+        }
+      },
+      lastFileMsg(kind) {
+        for (let i = posted.length - 1; i >= 0; i -= 1) {
+          if (posted[i]?.type === kind) return posted[i];
+        }
+        return null;
+      },
+    };
+  };
+
+  // 2. No showPicker() -> immediate relayBar without blind .click(); click retries synchronously.
+  {
+    let clickedInRetry = false;
+    const h = makeFileHarness({
+      hasShowPicker: false,
+      onElClick: (el) => { if (el.tagName === "INPUT") clickedInRetry = true; },
+    });
+    h.worker.onmessage({ data: { type: "openFileDialog", reqID: 1, multiple: true, acceptSuffixes: [".txt"], fsaSuffixes: [], fsaLossless: false } });
+    assert.equal(h.ctrl.getState().relayActive, true);
+    assert.equal(h.ctrl.getState().physicalChooserOpen, false);
+    assert.equal(clickedInRetry, false);
+    const inputPlaceholder = h.createdElements.find((e) => e.tagName === "INPUT");
+    assert.equal(inputPlaceholder.removed, true);
+    const retryBtn = h.createdElements.find((e) => e.tagName === "BUTTON" && e.textContent === "Choose file...");
+    retryBtn.click();
+    assert.equal(clickedInRetry, true);
+    assert.equal(h.ctrl.getState().physicalChooserOpen, true);
+    const retryInput = h.createdElements.filter((e) => e.tagName === "INPUT")[1];
+    retryInput.emit("cancel", {});
+    assert.equal(h.ctrl.getState().physicalChooserOpen, false);
+    assert.equal(h.lastFileMsg("fileDialogResult").errCode, 1);
+    h.ctrl.finalize(0, "");
+  }
+
+  // 3. showPicker() throws -> removes orphan <input>, mounts relayBar; Escape closes relayBar while IME composing Escape passes through.
+  {
+    const h = makeFileHarness({ throwShowPicker: true });
+    h.worker.onmessage({ data: { type: "openFileDialog", reqID: 2, multiple: false, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: false } });
+    const orphan = h.createdElements.find((e) => e.tagName === "INPUT");
+    assert.equal(orphan.removed, true);
+    assert.equal(h.ctrl.getState().relayActive, true);
+    assert.equal(h.ctrl.getState().physicalChooserOpen, false);
+    // Composing Escape must NOT dismiss relayBar!
+    h.winTarget.emit("keydown", makePreventableEvent({ key: "Escape", code: "Escape", isComposing: true }));
+    assert.equal(h.ctrl.getState().relayActive, true);
+    // Non-composing Escape dismisses relayBar and suppresses matching keyup.
+    const escDown = makePreventableEvent({ key: "Escape", code: "Escape" });
+    h.winTarget.emit("keydown", escDown);
+    assert.equal(escDown.defaultPrevented, true);
+    assert.equal(h.ctrl.getState().relayActive, false);
+    assert.equal(h.lastFileMsg("fileDialogResult").errCode, 1);
+    const beforeUp = h.posted.length;
+    h.winTarget.emit("keyup", makePreventableEvent({ key: "Escape", code: "Escape" }));
+    assert.equal(h.posted.length, beforeUp);
+    h.ctrl.finalize(0, "");
+  }
+
+  // 4. Missing oncancel fails closed with FILE_ERR_UNAVAILABLE (3); cancelFileDialog relayOnly vs canceled native absorption.
+  {
+    const h = makeFileHarness({ hasOnCancel: false });
+    h.worker.onmessage({ data: { type: "openFileDialog", reqID: 3, multiple: false, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: false } });
+    assert.equal(h.lastFileMsg("fileDialogResult").errCode, 3);
+    assert.equal(h.ctrl.getState().physicalChooserOpen, false);
+    h.ctrl.finalize(0, "");
+
+    const h2 = makeFileHarness({});
+    h2.worker.onmessage({ data: { type: "openFileDialog", reqID: 4, multiple: false, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: false } });
+    assert.equal(h2.ctrl.getState().physicalChooserOpen, true);
+    // relayOnly=true does not cancel native chooser.
+    h2.worker.onmessage({ data: { type: "cancelFileDialog", reqID: 4, relayOnly: true } });
+    assert.equal(h2.ctrl.getState().physicalChooserOpen, true);
+    // relayOnly=false marks canceled=true without clearing physicalChooserOpen early.
+    h2.worker.onmessage({ data: { type: "cancelFileDialog", reqID: 4, relayOnly: false } });
+    assert.equal(h2.ctrl.getState().physicalChooserOpen, true);
+    const inp = h2.createdElements.find((e) => e.tagName === "INPUT");
+    inp.files = [new Blob(["late"], { type: "text/plain" })];
+    inp.emit("change", {});
+    assert.equal(h2.ctrl.getState().physicalChooserOpen, false);
+    assert.equal(h2.lastFileMsg("fileDialogResult").errCode, 2);
+    h2.ctrl.finalize(0, "");
+
+    // cancelFileDialog on relayBar immediately unmounts and replies aborted (2).
+    const h3 = makeFileHarness({ hasShowPicker: false });
+    h3.worker.onmessage({ data: { type: "openFileDialog", reqID: 5, multiple: false, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: false } });
+    h3.worker.onmessage({ data: { type: "cancelFileDialog", reqID: 5, relayOnly: true } });
+    assert.equal(h3.ctrl.getState().relayActive, false);
+    assert.equal(h3.lastFileMsg("fileDialogResult").errCode, 2);
+    h3.ctrl.finalize(0, "");
+  }
+
+  // 5. FSA open/save: AbortError, SecurityError, NotAllowedError -> relayBar retry, fsaLossless=false omits types.
+  {
+    let openCall = 0;
+    let savedOpts = null;
+    const h = makeFileHarness({
+      winExtra: {
+        async showOpenFilePicker() {
+          openCall += 1;
+          if (openCall === 1) throw Object.assign(new Error("no activation"), { name: "NotAllowedError" });
+          if (openCall === 2) throw Object.assign(new Error("user cancel"), { name: "AbortError" });
+          throw Object.assign(new Error("sec"), { name: "SecurityError" });
+        },
+        async showSaveFilePicker(opts) {
+          savedOpts = opts;
+          throw Object.assign(new Error("cancel"), { name: "AbortError" });
+        },
+      },
+    });
+    h.worker.onmessage({ data: { type: "openFileDialog", reqID: 10, multiple: false, acceptSuffixes: [".txt"], fsaSuffixes: [".txt"], fsaLossless: true } });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.ctrl.getState().relayActive, true);
+    const retryBtn = h.createdElements.find((e) => e.tagName === "BUTTON" && e.textContent === "Choose file...");
+    retryBtn.click();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.lastFileMsg("fileDialogResult").errCode, 1);
+
+    h.worker.onmessage({ data: { type: "openFileDialog", reqID: 11, multiple: false, acceptSuffixes: [".txt"], fsaSuffixes: [".txt"], fsaLossless: true } });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.lastFileMsg("fileDialogResult").errCode, 3);
+
+    h.worker.onmessage({ data: { type: "saveFileDialog", reqID: 12, suggestedName: "doc.txt", acceptSuffixes: [".foo-bar"], fsaSuffixes: [], fsaLossless: false } });
+    await new Promise((r) => setImmediate(r));
+    assert.equal("types" in savedOpts, false);
+    assert.equal(h.lastFileMsg("fileDialogResult").errCode, 1);
+
+    h.worker.onmessage({ data: { type: "saveFileDialog", reqID: 13, suggestedName: "doc.txt", acceptSuffixes: [".txt"], fsaSuffixes: [".txt"], fsaLossless: true } });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(Array.isArray(savedOpts.types), true);
+    assert.equal(h.lastFileMsg("fileDialogResult").errCode, 1);
+    h.ctrl.finalize(0, "");
+  }
+
+  // 6. Global 128 MiB quota rollback, 16-slot shared downloadRecords cap, 10s timer starts ONLY after click,
+  //    pagehide(persisted=true) keeps started URL, pagehide(persisted=false) & mountFatal release synchronously without focus steal.
+  {
+    const h = makeFileHarness({ userActive: false, mockTimers: true });
+    try {
+      // Quota overflow: write 128 MiB + 1 byte -> FILE_ERR_DATA_TOO_LARGE (5) & quota cleared to 0.
+      h.worker.onmessage({ data: { type: "saveFileDialog", reqID: 20, suggestedName: "big.bin", acceptSuffixes: [".bin"], fsaSuffixes: [".bin"], fsaLossless: true } });
+      h.worker.onmessage({ data: { type: "fileWriteOpen", opID: 1, reqID: 20, suggestedName: "big.bin", mimeType: "" } });
+      await new Promise((r) => setImmediate(r));
+      const oneMiB = new Uint8Array(1024 * 1024);
+      for (let i = 0; i < 128; i += 1) {
+        h.worker.onmessage({ data: { type: "fileWriteChunk", opID: 10 + i, reqID: 20, bytes: oneMiB } });
+      }
+      h.worker.onmessage({ data: { type: "fileWriteChunk", opID: 200, reqID: 20, bytes: new Uint8Array(1) } });
+      for (let k = 0; k < 20 && h.lastFileMsg("fileWriteChunkResult")?.opID !== 200; k += 1) {
+        await new Promise((r) => setImmediate(r));
+      }
+      assert.equal(h.ctrl.getState().fallbackBytes, 0);
+      assert.equal(h.lastFileMsg("fileWriteChunkResult").errCode, 5);
+
+      // 16-slot cap: 16 inactive download bars succeed without starting any 10s timer; 17th fails with FILE_ERR_UNAVAILABLE (3).
+      for (let i = 0; i < 16; i += 1) {
+        const rid = 30 + i;
+        h.worker.onmessage({ data: { type: "saveFileDialog", reqID: rid, suggestedName: `f${i}.bin`, acceptSuffixes: [".bin"], fsaSuffixes: [".bin"], fsaLossless: true } });
+        h.worker.onmessage({ data: { type: "fileWriteOpen", opID: 300 + i, reqID: rid, suggestedName: `f${i}.bin`, mimeType: "" } });
+        h.worker.onmessage({ data: { type: "fileWriteChunk", opID: 400 + i, reqID: rid, bytes: new Uint8Array([1, 2, 3, 4]) } });
+        h.worker.onmessage({ data: { type: "fileWriteCommit", opID: 500 + i, reqID: rid } });
+      }
+      for (let k = 0; k < 20 && h.ctrl.getState().pendingObjectURLs < 16; k += 1) {
+        await new Promise((r) => setImmediate(r));
+      }
+      assert.equal(h.ctrl.getState().pendingObjectURLs, 16);
+      assert.equal(h.ctrl.getState().downloadBarCount, 16);
+      assert.equal(h.timers.filter((t) => t.delay === 10000).length, 0);
+
+      // 17th commit fails and rolls back its quota.
+      h.worker.onmessage({ data: { type: "saveFileDialog", reqID: 99, suggestedName: "overflow.bin", acceptSuffixes: [".bin"], fsaSuffixes: [".bin"], fsaLossless: true } });
+      h.worker.onmessage({ data: { type: "fileWriteOpen", opID: 600, reqID: 99, suggestedName: "overflow.bin", mimeType: "" } });
+      h.worker.onmessage({ data: { type: "fileWriteChunk", opID: 601, reqID: 99, bytes: new Uint8Array(8) } });
+      h.worker.onmessage({ data: { type: "fileWriteCommit", opID: 602, reqID: 99 } });
+      for (let k = 0; k < 20 && h.lastFileMsg("fileWriteCommitResult")?.opID !== 602; k += 1) {
+        await new Promise((r) => setImmediate(r));
+      }
+      assert.equal(h.lastFileMsg("fileWriteCommitResult").errCode, 3);
+      assert.equal(h.ctrl.getState().fallbackBytes, 64);
+
+      // Clicking entry 0 starts 10s timer WITHOUT doubling slot count; setTimeout(0) removes bar only.
+      const firstLink = h.createdElements.find((e) => e.tagName === "A" && e.textContent === "Download f0.bin");
+      firstLink.click();
+      assert.equal(h.ctrl.getState().pendingObjectURLs, 16);
+      assert.equal(h.timers.filter((t) => t.delay === 10000 && !t.cleared).length, 1);
+      h.flushTimeouts(0);
+      assert.equal(h.ctrl.getState().downloadBarCount, 15);
+      assert.equal(h.ctrl.getState().pendingObjectURLs, 16);
+      h.flushTimeouts(10000);
+      assert.equal(h.ctrl.getState().pendingObjectURLs, 15);
+      assert.equal(h.ctrl.getState().fallbackBytes, 60);
+    } finally {
+      h.restoreTimers();
+    }
+    h.ctrl.finalize(0, "");
+  }
+
+  // Separate clean test for 10s timer only-after-click + pagehide(persisted=true/false) + mountFatal no-focus-steal.
+  {
+    const h = makeFileHarness({ userActive: true, hasShowPicker: false });
+    h.worker.onmessage({ data: { type: "saveFileDialog", reqID: 70, suggestedName: "auto.bin", acceptSuffixes: [".bin"], fsaSuffixes: [".bin"], fsaLossless: true } });
+    h.worker.onmessage({ data: { type: "fileWriteOpen", opID: 700, reqID: 70, suggestedName: "auto.bin", mimeType: "" } });
+    h.worker.onmessage({ data: { type: "fileWriteChunk", opID: 701, reqID: 70, bytes: new Uint8Array(10) } });
+    h.worker.onmessage({ data: { type: "fileWriteCommit", opID: 702, reqID: 70 } });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(h.ctrl.getState().pendingObjectURLs, 1);
+    assert.equal(h.ctrl.getState().downloadBarActive, false);
+    h.worker.onmessage({ data: { type: "openFileDialog", reqID: 71, multiple: false, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: false } });
+    assert.equal(h.ctrl.getState().relayActive, true);
+    // pagehide(persisted=true) MUST dismiss relayBar (aborted=2) while NOT revoking started download ObjectURL.
+    h.winTarget.emit("pagehide", { persisted: true });
+    assert.equal(h.ctrl.getState().relayActive, false);
+    assert.equal(h.lastFileMsg("fileDialogResult").errCode, 2);
+    assert.equal(h.revoked.length, 0);
+    // pagehide(persisted=false) MUST synchronously revoke ObjectURL and release quota.
+    h.winTarget.emit("pagehide", { persisted: false });
+    assert.equal(h.revoked.length, 1);
+    assert.equal(h.ctrl.getState().fallbackBytes, 0);
+    assert.equal(h.ctrl.getState().pendingObjectURLs, 0);
+    h.ctrl.finalize(0, "");
+  }
+  {
+    const h = makeFileHarness({ hasShowPicker: false });
+    h.worker.onmessage({ data: { type: "openFileDialog", reqID: 80, multiple: false, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: false } });
+    assert.equal(h.ctrl.getState().relayActive, true);
+    h.canvas.focused = false;
+    const beforeFatal = h.posted.length;
+    h.worker.onmessage({ data: { type: "showFatal", title: "Boom", message: "Err" } });
+    assert.equal(h.ctrl.getState().relayActive, false);
+    assert.equal(h.canvas.focused, false);
+    assert.equal(h.posted.length, beforeFatal);
+    h.ctrl.finalize(0, "");
+  }
+
+  // 7. Worker runtime: workerFiles cap=64/65, async fileReadChunk, EOF, toIndependentUint8,
+  //    stickyUnload single fileAbortAll, workerFilesBeforeStop sampling, zero callback on localStop/finishTerminal.
+  {
+    const posted = [];
+    const fileEvents = [];
+    let msgCount = 0;
+    const wasmBuf = new ArrayBuffer(64);
+    const rt = createWorkerRuntime({
+      post(msg) { posted.push(msg); },
+      requestRAF: () => 1,
+      cancelRAF() {},
+      clearTimeout() {},
+    });
+    const fakeGo = { _resume() {}, exit() {}, _resolveExitPromise() {} };
+    const fakeWasm = { exports: { mem: { buffer: wasmBuf } } };
+    rt.host.setFileHandler((ev) => fileEvents.push(ev));
+    rt.host.attach(() => { msgCount += 1; }, () => {});
+    // Open 64 files ok, 65th batch rejected with FILE_ERR_DATA_TOO_LARGE (5).
+    const makeFakeFile = (name, bytes) => ({
+      name,
+      type: "application/octet-stream",
+      size: bytes.byteLength,
+      slice(a, b) {
+        return { arrayBuffer: async () => bytes.slice(a, b).buffer };
+      },
+    });
+    const files64 = Array.from({ length: 64 }, (_, i) => makeFakeFile(`f${i}`, new Uint8Array([i])));
+    rt.enqueueStructuredMessage({ type: "fileDialogResult", reqID: 1, kind: "open", errCode: 0, files: files64 });
+    assert.equal(rt.getState().workerFilesCount, 64);
+    assert.equal(fileEvents.at(-1).files.length, 64);
+    rt.enqueueStructuredMessage({ type: "fileDialogResult", reqID: 2, kind: "open", errCode: 0, files: [makeFakeFile("overflow", new Uint8Array([9]))] });
+    assert.equal(rt.getState().workerFilesCount, 64);
+    assert.equal(fileEvents.at(-1).errCode, 5);
+
+    // Async read + EOF + closed handle.
+    assert.equal(rt.host.fileReadChunk(1, 1, 0, 10), true);
+    assert.equal(rt.host.fileReadChunk(2, 1, 1, 10), true);
+    assert.equal(rt.host.fileReadChunk(3, 999, 0, 10), true);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(fileEvents.find((e) => e.opID === 1).data.byteLength, 1);
+    assert.equal(fileEvents.find((e) => e.opID === 2).data.byteLength, 0);
+    assert.equal(fileEvents.find((e) => e.opID === 3).errCode, 6);
+
+    // fileWriteChunk copies out of wasmMemory.buffer (never transfers wasmMemory.buffer).
+    await rt.runInstance({
+      canvas: {},
+      state: {},
+      goInst: { ...fakeGo, async run() {
+        const view = new Uint8Array(wasmBuf, 0, 8);
+        view.set([1, 2, 3, 4, 5, 6, 7, 8]);
+        assert.equal(rt.host.fileWriteChunk(9, 1, view), true);
+        assert.equal(wasmBuf.byteLength, 64);
+        // Trigger stickyUnload -> single fileAbortAll.
+        rt.enqueueMessage(new Uint8Array([8, 3, 0]));
+        await Promise.resolve();
+        // Verify workerFilesBeforeStop samples before clearing.
+        assert.equal(rt.getState().workerFilesCount, 64);
+      } },
+      wasmInst: fakeWasm,
+    });
+    assert.equal(fileEvents.filter((e) => e.type === "fileAbortAll").length, 1);
+    assert.equal(msgCount >= 1, true);
+    const term = posted.find((m) => m.type === "terminated");
+    assert.equal(term.workerFilesBeforeStop, 64);
+    assert.equal(rt.getState().workerFilesCount, 0);
+  }
+  {
+    // Verify fileRelease drops count to 0 so workerFilesBeforeStop === 0 on clean exit.
+    const posted = [];
+    const fileEvents = [];
+    const rt = createWorkerRuntime({ post: (m) => posted.push(m), requestRAF: () => 1, cancelRAF() {}, clearTimeout() {} });
+    rt.host.setFileHandler((ev) => fileEvents.push(ev));
+    rt.enqueueStructuredMessage({
+      type: "fileDialogResult",
+      reqID: 1,
+      kind: "open",
+      errCode: 0,
+      files: [{ name: "a", type: "", size: 1, slice: () => ({ arrayBuffer: async () => new ArrayBuffer(1) }) }],
+    });
+    rt.host.fileRelease(1);
+    assert.equal(rt.getState().workerFilesCount, 0);
+    rt.localStop();
+    rt.finishTerminal(0, "");
+    assert.equal(posted.find((m) => m.type === "terminated").workerFilesBeforeStop, 0);
+    assert.equal(fileEvents.filter((e) => e.type === "fileAbortAll").length, 0);
+  }
+}
+
 async function main() {
   testVerifyNoStaticImportsSelfCheck();
   verifyNoStaticImports("host.mjs", hostSource);
@@ -2398,6 +2840,7 @@ async function main() {
   await testTextBridgeDualPaths(hostMod);
   await testWorkerModule(workerMod);
   await testPrefsLocalePasteClipboard2A2a(hostMod, workerMod);
+  await testFilesAndVisibility2A2b(hostMod, workerMod);
 
   const { result } = await postIns("Profiler.takePreciseCoverage");
   await postIns("Profiler.stopPreciseCoverage");
@@ -2524,6 +2967,32 @@ async function main() {
     ["worker:writeClipboard_post", workerCov, workerSource, 'type: "writeClipboard",', "writeClipboard(writeGen, payload) {"],
     ["worker:clearClipboard_post", workerCov, workerSource, 'type: "clearClipboard",', "clearClipboard(writeGen) {"],
     ["worker:readClipboard_post", workerCov, workerSource, 'type: "readClipboard",', "readClipboard(reqID, wantMask) {"],
+
+    // New 2A-2b checks (D3612 precise coverage).
+    ["host:normalizeFSASuffix_invalid", hostCov, hostSource, "if (s.length < MIN_FSA_SUFFIX_LEN || s.length > MAX_FSA_SUFFIX_LEN || s.endsWith(\".\")) {\n    return null;\n  }", "export function normalizeFSASuffix(raw) {", "return null;"],
+    ["host:sanitizeSaveFileName_fallback", hostCov, hostSource, 'name = "download";', "export function sanitizeSaveFileName(raw, allowedSuffixes = []) {"],
+    ["host:relayBar_escape_compose_guard", hostCov, hostSource, "if (isComposingKey(ev) || Boolean(textBridge?.isComposing())) {\n        return;\n      }", "function handleKeyDown(ev) {", "return;"],
+    ["host:relayBar_escape_dismiss", hostCov, hostSource, "dismissRelayBar(FILE_ERR_USER_CANCEL);", "function handleKeyDown(ev) {"],
+    ["host:relayBar_keyup_suppress", hostCov, hostSource, "if (upCode !== \"\" && suppressedRelayEscapeCodes.delete(upCode)) {\n      return;\n    }", "function handleKeyUp(ev) {", "return;"],
+    ["host:input_no_oncancel_failclosed", hostCov, hostSource, 'if (!("oncancel" in input)) {\n      pendingDialogs.delete(rec.reqID);\n      replyFileDialog(rec.reqID, "open", FILE_ERR_UNAVAILABLE);\n      return;\n    }', "function openInputElement(rec, fromUserGesture) {"],
+    ["host:input_no_showPicker_relay", hostCov, hostSource, "if (!fromUserGesture && typeof input.showPicker !== \"function\") {", "function openInputElement(rec, fromUserGesture) {"],
+    ["host:input_showPicker_catch_relay", hostCov, hostSource, "cleanupInputChooser(rec);\n      physicalChooserOpen = false;", "function openInputElement(rec, fromUserGesture) {"],
+    ["host:fsa_open_not_allowed_relay", hostCov, hostSource, 'if (err && err.name === "NotAllowedError" && !rec.retried) {', "async function openViaFSA(rec) {"],
+    ["host:fsa_save_omit_types", hostCov, hostSource, "if (rec.opts.fsaLossless) {", "async function saveViaFSA(rec, suggestedName) {"],
+    ["host:cancelFileDialog_relay", hostCov, hostSource, "if (rec.phase === \"relay\") {\n      dismissRelayBar(FILE_ERR_ABORTED);\n      return;\n    }", "function handleCancelFileDialog(reqID, relayOnly) {"],
+    ["host:cancelFileDialog_relayOnly_ignore", hostCov, hostSource, "if (relayOnly) return;", "function handleCancelFileDialog(reqID, relayOnly) {", "return;"],
+    ["host:fallback_quota_exceeded", hostCov, hostSource, "if (fallbackQuotaBytes + bytes.byteLength > MAX_FALLBACK_QUOTA_BYTES) {", "function handleFileWriteChunk(msg) {"],
+    ["host:download_slots_cap", hostCov, hostSource, "if (downloadRecords.size >= MAX_PENDING_DOWNLOAD_SLOTS) {", "function commitFallbackDownload(rec) {"],
+    ["host:download_active_click", hostCov, hostSource, "a.click();", "function commitFallbackDownload(rec) {"],
+    ["host:download_inactive_bar", hostCov, hostSource, "link.textContent = `Download ${fileName}`;", "function commitFallbackDownload(rec) {"],
+    ["host:pagehide_persisted_keep_url", hostCov, hostSource, "if (persisted && relayBar) {", "function bindWindowInputs(signal) {"],
+    ["host:pagehide_unload_sync_release", hostCov, hostSource, "releaseAllFileResourcesSync();", "function bindWindowInputs(signal) {"],
+    ["worker:workerFiles_sample_before_stop", workerCov, workerSource, "workerFilesBeforeStop = workerFiles.size;", "function localStop() {"],
+    ["worker:stickyUnload_single_abortAll", workerCov, workerSource, 'fileHandler({ type: "fileAbortAll" });', "function drainInbox() {"],
+    ["worker:workerFiles_cap_reject", workerCov, workerSource, "errCode: FILE_ERR_DATA_TOO_LARGE,", "function handleInboundFileDialogResult(data) {"],
+    ["worker:fileReadChunk_eof", workerCov, workerSource, "if (fileSize >= 0 && offset >= fileSize) {", "function dispatchFileReadAsync(opID, workerFileID, offset, maxBytes) {"],
+    ["worker:fileReadChunk_closed", workerCov, workerSource, "if (!file) {", "function dispatchFileReadAsync(opID, workerFileID, offset, maxBytes) {"],
+    ["worker:fileWriteChunk_independent_copy", workerCov, workerSource, "const bytes = toIndependentUint8(rawBytes, wasmMemory, transferSet);", "fileWriteChunk(opID, reqID, rawBytes) {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

@@ -58,6 +58,22 @@ const CLIP_FMT_IMAGE = 2;
 const CLIP_FMT_HTML = 4;
 const CLIP_FMT_CUSTOM = 32;
 
+const FILE_ERR_NONE = 0;
+const FILE_ERR_USER_CANCEL = 1;
+const FILE_ERR_ABORTED = 2;
+const FILE_ERR_UNAVAILABLE = 3;
+const FILE_ERR_DATA_TOO_LARGE = 5;
+const FILE_ERR_CLOSED = 6;
+const FILE_ERR_IO = 7;
+
+const MAX_FALLBACK_QUOTA_BYTES = 128 * 1024 * 1024;
+const MAX_PENDING_DOWNLOAD_SLOTS = 16;
+const MAX_FILE_HANDLES = 64;
+const MAX_FILE_NAME_BYTES = 255;
+const OBJECT_URL_REVOKE_DELAY_MS = 10000;
+const MIN_FSA_SUFFIX_LEN = 2;
+const MAX_FSA_SUFFIX_LEN = 16;
+
 const IMAGE_MIME_PRIORITY = ["image/png", "image/jpeg", "image/bmp", "image/tiff"];
 const MEDIA_PREFS_QUERIES = [
   "(prefers-color-scheme: dark)",
@@ -321,6 +337,84 @@ export function truncateUTF8Bytes(raw, maxBytes) {
     out += ch;
   }
   return out;
+}
+
+function isFSASuffixCode(ch) {
+  return (
+    (ch >= 65 && ch <= 90) ||
+    (ch >= 97 && ch <= 122) ||
+    (ch >= 48 && ch <= 57) ||
+    ch === 43 ||
+    ch === 46
+  );
+}
+
+// normalizeFSASuffix normalizes a suffix per WICG FSA rules: leading '.',
+// total length in [2, 16], remaining bytes in [A-Za-z0-9+.], no trailing '.'.
+export function normalizeFSASuffix(raw) {
+  if (typeof raw !== "string" || raw.length === 0) return null;
+  const s = raw.startsWith(".") ? raw : `.${raw}`;
+  if (s.length < MIN_FSA_SUFFIX_LEN || s.length > MAX_FSA_SUFFIX_LEN || s.endsWith(".")) {
+    return null;
+  }
+  for (let i = 1; i < s.length; i += 1) {
+    if (!isFSASuffixCode(s.charCodeAt(i))) return null;
+  }
+  return s;
+}
+
+function isIllegalSaveChar(cp) {
+  if (cp < 0x20 || cp === 0x7f) return true;
+  return cp === 60 || cp === 62 || cp === 58 || cp === 34 || cp === 47 || cp === 92 || cp === 124 || cp === 63 || cp === 42;
+}
+
+function trimTrailingSpaceAndDot(s) {
+  return s.replace(/[\s.]+$/u, "");
+}
+
+function hasFileExt(name) {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && dot < name.length - 1;
+}
+
+function firstValidFSASuffix(allowedSuffixes) {
+  if (!Array.isArray(allowedSuffixes)) return "";
+  for (let i = 0; i < allowedSuffixes.length; i += 1) {
+    const norm = normalizeFSASuffix(allowedSuffixes[i]);
+    if (norm) return norm;
+  }
+  return "";
+}
+
+// sanitizeSaveFileName applies the 6-step cross-platform save filename cleanup
+// bounded strictly to 255 UTF-8 bytes (D2929).
+export function sanitizeSaveFileName(raw, allowedSuffixes = []) {
+  const input = typeof raw === "string" ? raw : "";
+  const slash = Math.max(input.lastIndexOf("/"), input.lastIndexOf("\\"));
+  const seg = slash >= 0 ? input.slice(slash + 1) : input;
+  let cleaned = "";
+  for (const ch of seg) {
+    const cp = ch.codePointAt(0);
+    if (!isIllegalSaveChar(cp)) cleaned += ch;
+  }
+  let name = trimTrailingSpaceAndDot(cleaned.trim());
+  const firstSuffix = firstValidFSASuffix(allowedSuffixes);
+  const suffixBudget = firstSuffix && !hasFileExt(name) ? textEncoder.encode(firstSuffix).byteLength : 0;
+  name = trimTrailingSpaceAndDot(truncateUTF8Bytes(name, MAX_FILE_NAME_BYTES - suffixBudget));
+  if (name === "" || name === "." || name === "..") {
+    name = "download";
+  }
+  if (firstSuffix && !hasFileExt(name)) {
+    const combined = name + firstSuffix;
+    if (textEncoder.encode(combined).byteLength <= MAX_FILE_NAME_BYTES) {
+      name = combined;
+    }
+  }
+  return name;
+}
+
+function isEscapeKey(ev) {
+  return ev?.key === "Escape" || ev?.key === "Esc" || ev?.code === "Escape";
 }
 
 function isClipboardShortcut(ev, letter) {
@@ -1392,6 +1486,7 @@ export function createHostController(env = {}) {
   const fallbackActivePointers = new Set();
   const physicalCtrlKeys = new Set();
   const suppressedPasteCodes = new Set();
+  const suppressedRelayEscapeCodes = new Set();
   let safariGestureActive = false;
   let safariLastScale = 1;
   let safariGestureEndedAt = 0;
@@ -1408,6 +1503,16 @@ export function createHostController(env = {}) {
   let clipActiveBytes = 0;
   let clipRunning = false;
   let foregroundEpoch = 0;
+
+  // Streaming file dialogs, relayBar, writers, global quota, and downloadBar (SSOT rows 6 & 7).
+  let physicalChooserOpen = false;
+  const pendingDialogs = new Map();
+  let relayBar = null;
+  const hostWriters = new Map();
+  let fallbackQuotaBytes = 0;
+  let downloadContainer = null;
+  const downloadRecords = new Map();
+  let nextDownloadID = 0;
 
   let textBridge = null;
 
@@ -1578,6 +1683,748 @@ export function createHostController(env = {}) {
     return doc != null && (el === doc.body || el === doc.documentElement);
   }
 
+  function clearSuppressedTransientKeys() {
+    suppressedPasteCodes.clear();
+    suppressedRelayEscapeCodes.clear();
+  }
+
+  function restoreFocusIfAllowed() {
+    if (finalized || fatalShown || !canvasVisible || !osWindowFocused || pageSuspended) {
+      return;
+    }
+    const target = textBridge ? textBridge.preferredFocusNode(canvas) : canvas;
+    if (target && typeof target.focus === "function") {
+      withInternalFocusTransfer(() => target.focus({ preventScroll: true }));
+    }
+    syncFocusState();
+  }
+
+  function restoreFocusIfOnBody() {
+    if (doc && doc.activeElement === doc.body) {
+      restoreFocusIfAllowed();
+    }
+  }
+
+  function replyFileDialog(reqID, kind, errCode, extra = {}) {
+    if (finalized || fatalShown) return;
+    postWorkerStructured({
+      type: "fileDialogResult",
+      reqID,
+      kind,
+      errCode,
+      files: extra.files ?? [],
+      saveName: extra.saveName ?? "",
+      saveMIME: extra.saveMIME ?? "",
+    });
+  }
+
+  function replyFileStatus(type, opID, errCode) {
+    if (finalized || fatalShown) return;
+    postWorkerStructured({ type, opID, errCode });
+  }
+
+  function removeElementSafe(el) {
+    if (el && typeof el.remove === "function") {
+      try {
+        el.remove();
+      } catch {
+        // Ignore teardown removal errors.
+      }
+    }
+  }
+
+  function unmountRelayBar(restoreFocus) {
+    if (!relayBar) return;
+    const old = relayBar;
+    relayBar = null;
+    if (old.abortCtrl) old.abortCtrl.abort();
+    removeElementSafe(old.el);
+    if (restoreFocus) {
+      restoreFocusIfAllowed();
+    }
+  }
+
+  function dismissRelayBar(errCode, restoreFocus = true) {
+    if (!relayBar) return;
+    const reqID = relayBar.reqID;
+    const rec = pendingDialogs.get(reqID);
+    pendingDialogs.delete(reqID);
+    unmountRelayBar(restoreFocus);
+    if (rec) {
+      replyFileDialog(rec.reqID, rec.kind, errCode);
+    }
+  }
+
+  function mountRelayBar(rec, labelText, retryThunk) {
+    if (finalized || fatalShown || !doc || typeof doc.createElement !== "function") {
+      pendingDialogs.delete(rec.reqID);
+      replyFileDialog(rec.reqID, rec.kind, FILE_ERR_UNAVAILABLE);
+      return;
+    }
+    unmountRelayBar(false);
+    rec.phase = "relay";
+    const ctrl = new AbortController();
+    const { signal } = ctrl;
+
+    const bar = doc.createElement("div");
+    bar.setAttribute("role", "dialog");
+    bar.setAttribute("aria-label", labelText);
+    bar.setAttribute("tabindex", "-1");
+    bar.style.position = "fixed";
+    bar.style.bottom = "16px";
+    bar.style.right = "16px";
+    bar.style.zIndex = "2147483646";
+    bar.style.display = "flex";
+    bar.style.gap = "8px";
+    bar.style.padding = "8px 12px";
+    bar.style.background = "#222";
+    bar.style.color = "#fff";
+    bar.style.borderRadius = "8px";
+
+    const retryBtn = doc.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.textContent = labelText;
+    retryBtn.addEventListener("click", () => {
+      if (signal.aborted || finalized || fatalShown) return;
+      unmountRelayBar(false);
+      retryThunk();
+    }, { signal });
+
+    const cancelBtn = doc.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.addEventListener("click", () => {
+      if (signal.aborted) return;
+      dismissRelayBar(FILE_ERR_USER_CANCEL);
+    }, { signal });
+
+    bar.appendChild(retryBtn);
+    bar.appendChild(cancelBtn);
+    const parent = container || doc.body;
+    if (parent && typeof parent.appendChild === "function") {
+      parent.appendChild(bar);
+    }
+    relayBar = { reqID: rec.reqID, el: bar, abortCtrl: ctrl, retryThunk };
+  }
+
+  function buildFSATypes(fsaSuffixes) {
+    if (!Array.isArray(fsaSuffixes) || fsaSuffixes.length === 0) return null;
+    const list = fsaSuffixes.filter((s) => normalizeFSASuffix(s) !== null);
+    if (list.length === 0) return null;
+    return [{ description: "Files", accept: { "application/octet-stream": list } }];
+  }
+
+  function cleanupInputChooser(rec) {
+    if (rec.inputAbort) {
+      rec.inputAbort.abort();
+      rec.inputAbort = null;
+    }
+    if (rec.activeInput) {
+      removeElementSafe(rec.activeInput);
+      rec.activeInput = null;
+    }
+  }
+
+  function finishNativeDialog(rec, errCode, extra = {}) {
+    cleanupInputChooser(rec);
+    pendingDialogs.delete(rec.reqID);
+    physicalChooserOpen = false;
+    if (!finalized && !fatalShown) {
+      replyFileDialog(rec.reqID, rec.kind, rec.canceled ? FILE_ERR_ABORTED : errCode, extra);
+      restoreFocusIfOnBody();
+    }
+  }
+
+  function openInputElement(rec, fromUserGesture) {
+    if (!doc || typeof doc.createElement !== "function") {
+      pendingDialogs.delete(rec.reqID);
+      replyFileDialog(rec.reqID, "open", FILE_ERR_UNAVAILABLE);
+      return;
+    }
+    const input = doc.createElement("input");
+    input.type = "file";
+    input.multiple = Boolean(rec.opts.multiple);
+    if (Array.isArray(rec.opts.acceptSuffixes) && rec.opts.acceptSuffixes.length > 0) {
+      input.accept = rec.opts.acceptSuffixes.join(",");
+    }
+    // Fail closed when native cancel event is unavailable (D2929).
+    if (!("oncancel" in input)) {
+      pendingDialogs.delete(rec.reqID);
+      replyFileDialog(rec.reqID, "open", FILE_ERR_UNAVAILABLE);
+      return;
+    }
+    // Visually hidden connected element (never display:none).
+    input.style.position = "fixed";
+    input.style.left = "-9999px";
+    input.style.top = "0";
+    input.style.width = "1px";
+    input.style.height = "1px";
+    input.style.opacity = "0";
+    input.style.pointerEvents = "none";
+    const parent = container || doc.body;
+    if (parent && typeof parent.appendChild === "function") {
+      parent.appendChild(input);
+    }
+
+    if (!fromUserGesture && typeof input.showPicker !== "function") {
+      // Older engines without showPicker() must enter via a user click gesture.
+      removeElementSafe(input);
+      if (!rec.retried) {
+        rec.retried = true;
+        mountRelayBar(rec, "Choose file...", () => openInputElement(rec, true));
+        return;
+      }
+      pendingDialogs.delete(rec.reqID);
+      replyFileDialog(rec.reqID, "open", FILE_ERR_UNAVAILABLE);
+      return;
+    }
+
+    const ctrl = new AbortController();
+    const { signal } = ctrl;
+    rec.phase = "native";
+    rec.activeInput = input;
+    rec.inputAbort = ctrl;
+    physicalChooserOpen = true;
+
+    input.addEventListener("change", () => {
+      if (signal.aborted) return;
+      const files = input.files ? Array.from(input.files) : [];
+      finishNativeDialog(rec, FILE_ERR_NONE, { files });
+    }, { once: true, signal });
+
+    input.addEventListener("cancel", () => {
+      if (signal.aborted) return;
+      finishNativeDialog(rec, FILE_ERR_USER_CANCEL);
+    }, { once: true, signal });
+
+    try {
+      if (fromUserGesture) {
+        input.click();
+      } else {
+        input.showPicker();
+      }
+    } catch {
+      cleanupInputChooser(rec);
+      physicalChooserOpen = false;
+      if (!fromUserGesture && !rec.retried) {
+        rec.retried = true;
+        mountRelayBar(rec, "Choose file...", () => openInputElement(rec, true));
+        return;
+      }
+      pendingDialogs.delete(rec.reqID);
+      replyFileDialog(rec.reqID, "open", FILE_ERR_UNAVAILABLE);
+    }
+  }
+
+  async function openViaFSA(rec) {
+    rec.phase = "native";
+    physicalChooserOpen = true;
+    try {
+      const pickerOpts = { multiple: Boolean(rec.opts.multiple) };
+      const types = buildFSATypes(rec.opts.fsaSuffixes);
+      if (types) pickerOpts.types = types;
+      const handles = await win.showOpenFilePicker(pickerOpts);
+      if (rec.canceled || finalized || fatalShown) {
+        finishNativeDialog(rec, FILE_ERR_ABORTED);
+        return;
+      }
+      const files = await Promise.all(handles.map((h) => h.getFile()));
+      finishNativeDialog(rec, FILE_ERR_NONE, { files });
+    } catch (err) {
+      cleanupInputChooser(rec);
+      physicalChooserOpen = false;
+      if (rec.canceled || finalized || fatalShown) {
+        pendingDialogs.delete(rec.reqID);
+        if (!finalized && !fatalShown) replyFileDialog(rec.reqID, "open", FILE_ERR_ABORTED);
+        restoreFocusIfOnBody();
+        return;
+      }
+      if (err && err.name === "AbortError") {
+        pendingDialogs.delete(rec.reqID);
+        replyFileDialog(rec.reqID, "open", FILE_ERR_USER_CANCEL);
+        restoreFocusIfOnBody();
+        return;
+      }
+      if (err && err.name === "NotAllowedError" && !rec.retried) {
+        rec.retried = true;
+        mountRelayBar(rec, "Choose file...", () => { openViaFSA(rec); });
+        return;
+      }
+      pendingDialogs.delete(rec.reqID);
+      replyFileDialog(rec.reqID, "open", FILE_ERR_UNAVAILABLE);
+      restoreFocusIfOnBody();
+    }
+  }
+
+  function startOpenFileDialog(msg) {
+    if (finalized || fatalShown || pageSuspended) {
+      replyFileDialog(msg.reqID, "open", FILE_ERR_ABORTED);
+      return;
+    }
+    if (physicalChooserOpen || pendingDialogs.size > 0) {
+      replyFileDialog(msg.reqID, "open", FILE_ERR_UNAVAILABLE);
+      return;
+    }
+    const rec = {
+      reqID: msg.reqID,
+      kind: "open",
+      opts: msg,
+      canceled: false,
+      retried: false,
+      phase: "init",
+      activeInput: null,
+      inputAbort: null,
+    };
+    pendingDialogs.set(rec.reqID, rec);
+    if (typeof win?.showOpenFilePicker === "function" && msg.fsaLossless) {
+      openViaFSA(rec);
+      return;
+    }
+    openInputElement(rec, false);
+  }
+
+  function registerFallbackWriter(rec, suggestedName) {
+    if (hostWriters.size >= MAX_FILE_HANDLES) {
+      pendingDialogs.delete(rec.reqID);
+      replyFileDialog(rec.reqID, "save", FILE_ERR_UNAVAILABLE);
+      return;
+    }
+    hostWriters.set(rec.reqID, {
+      reqID: rec.reqID,
+      mode: "fallback",
+      handle: null,
+      writable: null,
+      chunks: [],
+      bytes: 0,
+      suggestedName,
+      mimeType: "",
+      state: "dialog_ok",
+      chain: Promise.resolve(),
+    });
+    pendingDialogs.delete(rec.reqID);
+    replyFileDialog(rec.reqID, "save", FILE_ERR_NONE, { saveName: suggestedName, saveMIME: "" });
+  }
+
+  async function saveViaFSA(rec, suggestedName) {
+    rec.phase = "native";
+    physicalChooserOpen = true;
+    try {
+      const pickerOpts = { suggestedName };
+      if (rec.opts.fsaLossless) {
+        const types = buildFSATypes(rec.opts.fsaSuffixes);
+        if (types) pickerOpts.types = types;
+      }
+      const handle = await win.showSaveFilePicker(pickerOpts);
+      if (rec.canceled || finalized || fatalShown) {
+        finishNativeDialog(rec, FILE_ERR_ABORTED);
+        return;
+      }
+      if (hostWriters.size >= MAX_FILE_HANDLES) {
+        finishNativeDialog(rec, FILE_ERR_UNAVAILABLE);
+        return;
+      }
+      const saveName = typeof handle?.name === "string" && handle.name ? handle.name : suggestedName;
+      hostWriters.set(rec.reqID, {
+        reqID: rec.reqID,
+        mode: "fsa",
+        handle,
+        writable: null,
+        chunks: null,
+        bytes: 0,
+        suggestedName: saveName,
+        mimeType: "",
+        state: "dialog_ok",
+        chain: Promise.resolve(),
+      });
+      finishNativeDialog(rec, FILE_ERR_NONE, { saveName, saveMIME: "" });
+    } catch (err) {
+      physicalChooserOpen = false;
+      if (rec.canceled || finalized || fatalShown) {
+        pendingDialogs.delete(rec.reqID);
+        if (!finalized && !fatalShown) replyFileDialog(rec.reqID, "save", FILE_ERR_ABORTED);
+        restoreFocusIfOnBody();
+        return;
+      }
+      if (err && err.name === "AbortError") {
+        pendingDialogs.delete(rec.reqID);
+        replyFileDialog(rec.reqID, "save", FILE_ERR_USER_CANCEL);
+        restoreFocusIfOnBody();
+        return;
+      }
+      if (err && err.name === "NotAllowedError" && !rec.retried) {
+        rec.retried = true;
+        mountRelayBar(rec, "Save file...", () => { saveViaFSA(rec, suggestedName); });
+        return;
+      }
+      pendingDialogs.delete(rec.reqID);
+      replyFileDialog(rec.reqID, "save", FILE_ERR_UNAVAILABLE);
+      restoreFocusIfOnBody();
+    }
+  }
+
+  function startSaveFileDialog(msg) {
+    if (finalized || fatalShown || pageSuspended) {
+      replyFileDialog(msg.reqID, "save", FILE_ERR_ABORTED);
+      return;
+    }
+    if (physicalChooserOpen || pendingDialogs.size > 0) {
+      replyFileDialog(msg.reqID, "save", FILE_ERR_UNAVAILABLE);
+      return;
+    }
+    const suggestedName = sanitizeSaveFileName(msg.suggestedName, msg.acceptSuffixes);
+    const rec = {
+      reqID: msg.reqID,
+      kind: "save",
+      opts: msg,
+      canceled: false,
+      retried: false,
+      phase: "init",
+      activeInput: null,
+      inputAbort: null,
+    };
+    pendingDialogs.set(rec.reqID, rec);
+    if (typeof win?.showSaveFilePicker === "function") {
+      saveViaFSA(rec, suggestedName);
+      return;
+    }
+    registerFallbackWriter(rec, suggestedName);
+  }
+
+  function handleCancelFileDialog(reqID, relayOnly) {
+    const rec = pendingDialogs.get(reqID);
+    if (!rec) return;
+    if (rec.phase === "relay") {
+      dismissRelayBar(FILE_ERR_ABORTED);
+      return;
+    }
+    if (relayOnly) return;
+    rec.canceled = true;
+  }
+
+  function releaseFallbackBytes(n) {
+    fallbackQuotaBytes -= n;
+    if (fallbackQuotaBytes < 0) fallbackQuotaBytes = 0;
+  }
+
+  function abortWriterRecord(rec) {
+    if (!rec || rec.state === "aborted") return;
+    rec.state = "aborted";
+    hostWriters.delete(rec.reqID);
+    if (rec.mode === "fsa") {
+      if (rec.writable && typeof rec.writable.abort === "function") {
+        try {
+          Promise.resolve(rec.writable.abort()).catch(() => {});
+        } catch {
+          // Ignore synchronous abort failures.
+        }
+      }
+      rec.writable = null;
+      return;
+    }
+    if (rec.bytes > 0) {
+      releaseFallbackBytes(rec.bytes);
+      rec.bytes = 0;
+    }
+    rec.chunks = [];
+  }
+
+  function enqueueWriterOp(reqID, task) {
+    const rec = hostWriters.get(reqID);
+    if (!rec) {
+      task(null);
+      return;
+    }
+    rec.chain = rec.chain.then(() => task(rec), () => task(rec));
+  }
+
+  function handleFileWriteOpen(msg) {
+    enqueueWriterOp(msg.reqID, async (rec) => {
+      if (!rec || rec.state !== "dialog_ok") {
+        replyFileStatus("fileWriteOpenResult", msg.opID, FILE_ERR_CLOSED);
+        return;
+      }
+      rec.mimeType = typeof msg.mimeType === "string" ? msg.mimeType : "";
+      if (rec.mode === "fallback") {
+        rec.state = "open";
+        rec.chunks = [];
+        rec.bytes = 0;
+        replyFileStatus("fileWriteOpenResult", msg.opID, FILE_ERR_NONE);
+        return;
+      }
+      try {
+        const writable = await rec.handle.createWritable();
+        if (rec.state !== "dialog_ok" || finalized || fatalShown) {
+          Promise.resolve(writable.abort?.()).catch(() => {});
+          replyFileStatus("fileWriteOpenResult", msg.opID, FILE_ERR_CLOSED);
+          return;
+        }
+        rec.writable = writable;
+        rec.state = "open";
+        replyFileStatus("fileWriteOpenResult", msg.opID, FILE_ERR_NONE);
+      } catch {
+        abortWriterRecord(rec);
+        replyFileStatus("fileWriteOpenResult", msg.opID, FILE_ERR_IO);
+      }
+    });
+  }
+
+  function handleFileWriteChunk(msg) {
+    enqueueWriterOp(msg.reqID, async (rec) => {
+      if (!rec || rec.state !== "open") {
+        replyFileStatus("fileWriteChunkResult", msg.opID, FILE_ERR_CLOSED);
+        return;
+      }
+      const bytes = msg.bytes instanceof Uint8Array ? msg.bytes : null;
+      if (!bytes) {
+        abortWriterRecord(rec);
+        replyFileStatus("fileWriteChunkResult", msg.opID, FILE_ERR_IO);
+        return;
+      }
+      if (rec.mode === "fallback") {
+        if (fallbackQuotaBytes + bytes.byteLength > MAX_FALLBACK_QUOTA_BYTES) {
+          abortWriterRecord(rec);
+          replyFileStatus("fileWriteChunkResult", msg.opID, FILE_ERR_DATA_TOO_LARGE);
+          return;
+        }
+        fallbackQuotaBytes += bytes.byteLength;
+        rec.bytes += bytes.byteLength;
+        rec.chunks.push(bytes);
+        replyFileStatus("fileWriteChunkResult", msg.opID, FILE_ERR_NONE);
+        return;
+      }
+      try {
+        await rec.writable.write(bytes);
+        replyFileStatus("fileWriteChunkResult", msg.opID, FILE_ERR_NONE);
+      } catch {
+        abortWriterRecord(rec);
+        replyFileStatus("fileWriteChunkResult", msg.opID, FILE_ERR_IO);
+      }
+    });
+  }
+
+  function urlAPI() {
+    return win?.URL ?? (typeof URL !== "undefined" ? URL : null);
+  }
+
+  function cleanupDownloadRecord(dlID, restoreFocus) {
+    const entry = downloadRecords.get(dlID);
+    if (!entry) return;
+    downloadRecords.delete(dlID);
+    if (entry.revokeTimer !== null) {
+      clearTimeout(entry.revokeTimer);
+      entry.revokeTimer = null;
+    }
+    if (entry.abortCtrl) entry.abortCtrl.abort();
+    const hadBar = entry.inBar;
+    entry.inBar = false;
+    removeElementSafe(entry.el);
+    entry.el = null;
+    if (downloadContainer && !hasActiveDownloadBar()) {
+      removeElementSafe(downloadContainer);
+      downloadContainer = null;
+    }
+    if (entry.url) {
+      try {
+        urlAPI()?.revokeObjectURL?.(entry.url);
+      } catch {
+        // Ignore revoke errors during teardown.
+      }
+      entry.url = "";
+    }
+    releaseFallbackBytes(entry.bytes);
+    entry.bytes = 0;
+    if (restoreFocus && hadBar) {
+      restoreFocusIfAllowed();
+    }
+  }
+
+  function hasActiveDownloadBar() {
+    for (const entry of downloadRecords.values()) {
+      if (entry.inBar) return true;
+    }
+    return false;
+  }
+
+  function countActiveDownloadBar() {
+    let n = 0;
+    for (const entry of downloadRecords.values()) {
+      if (entry.inBar) n += 1;
+    }
+    return n;
+  }
+
+  function startRevokeTimer(entry) {
+    if (entry.revokeTimer !== null) return;
+    entry.started = true;
+    entry.revokeTimer = setTimeout(() => {
+      cleanupDownloadRecord(entry.id, false);
+    }, OBJECT_URL_REVOKE_DELAY_MS);
+  }
+
+  function ensureDownloadContainer() {
+    if (downloadContainer) return downloadContainer;
+    const box = doc.createElement("div");
+    box.setAttribute("role", "status");
+    box.setAttribute("aria-live", "polite");
+    box.style.position = "fixed";
+    box.style.bottom = "16px";
+    box.style.left = "16px";
+    box.style.zIndex = "2147483645";
+    box.style.display = "flex";
+    box.style.flexDirection = "column";
+    box.style.gap = "6px";
+    const parent = container || doc.body;
+    if (parent && typeof parent.appendChild === "function") {
+      parent.appendChild(box);
+    }
+    downloadContainer = box;
+    return box;
+  }
+
+  function commitFallbackDownload(rec) {
+    if (downloadRecords.size >= MAX_PENDING_DOWNLOAD_SLOTS) {
+      abortWriterRecord(rec);
+      return FILE_ERR_UNAVAILABLE;
+    }
+    const BlobCtor = win?.Blob ?? (typeof Blob !== "undefined" ? Blob : null);
+    const uAPI = urlAPI();
+    if (!BlobCtor || typeof uAPI?.createObjectURL !== "function" || !doc || typeof doc.createElement !== "function") {
+      abortWriterRecord(rec);
+      return FILE_ERR_UNAVAILABLE;
+    }
+    const blob = new BlobCtor(rec.chunks, { type: rec.mimeType || "application/octet-stream" });
+    const bytes = rec.bytes;
+    const fileName = rec.suggestedName;
+    rec.chunks = [];
+    rec.bytes = 0;
+    rec.state = "committed";
+    hostWriters.delete(rec.reqID);
+
+    const url = uAPI.createObjectURL(blob);
+    nextDownloadID += 1;
+    const entry = {
+      id: nextDownloadID,
+      url,
+      bytes,
+      inBar: false,
+      started: false,
+      el: null,
+      abortCtrl: null,
+      revokeTimer: null,
+    };
+    downloadRecords.set(entry.id, entry);
+
+    const isActive = Boolean(win?.navigator?.userActivation?.isActive);
+    if (isActive) {
+      const a = doc.createElement("a");
+      a.href = url;
+      a.download = fileName;
+      a.style.display = "none";
+      const parent = container || doc.body;
+      parent?.appendChild?.(a);
+      try {
+        a.click();
+      } finally {
+        removeElementSafe(a);
+      }
+      startRevokeTimer(entry);
+      return FILE_ERR_NONE;
+    }
+
+    const ctrl = new AbortController();
+    const { signal } = ctrl;
+    const row = doc.createElement("div");
+    row.style.display = "flex";
+    row.style.gap = "8px";
+    row.style.alignItems = "center";
+    row.style.padding = "6px 10px";
+    row.style.background = "#222";
+    row.style.color = "#fff";
+    row.style.borderRadius = "6px";
+
+    const link = doc.createElement("a");
+    link.href = url;
+    link.download = fileName;
+    link.textContent = `Download ${fileName}`;
+    link.style.color = "#8cf";
+    link.addEventListener("click", () => {
+      if (signal.aborted) return;
+      startRevokeTimer(entry);
+      setTimeout(() => {
+        if (!entry.inBar) return;
+        entry.inBar = false;
+        removeElementSafe(entry.el);
+        entry.el = null;
+        if (downloadContainer && !hasActiveDownloadBar()) {
+          removeElementSafe(downloadContainer);
+          downloadContainer = null;
+        }
+        restoreFocusIfAllowed();
+      }, 0);
+    }, { once: true, signal });
+
+    const closeBtn = doc.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "Dismiss";
+    closeBtn.addEventListener("click", () => {
+      if (signal.aborted) return;
+      cleanupDownloadRecord(entry.id, true);
+    }, { once: true, signal });
+
+    row.appendChild(link);
+    row.appendChild(closeBtn);
+    ensureDownloadContainer().appendChild(row);
+    entry.inBar = true;
+    entry.el = row;
+    entry.abortCtrl = ctrl;
+    return FILE_ERR_NONE;
+  }
+
+  function handleFileWriteCommit(msg) {
+    enqueueWriterOp(msg.reqID, async (rec) => {
+      if (!rec || rec.state !== "open") {
+        replyFileStatus("fileWriteCommitResult", msg.opID, FILE_ERR_CLOSED);
+        return;
+      }
+      if (rec.mode === "fallback") {
+        const code = commitFallbackDownload(rec);
+        replyFileStatus("fileWriteCommitResult", msg.opID, code);
+        return;
+      }
+      rec.state = "committing";
+      try {
+        await rec.writable.close();
+        rec.writable = null;
+        rec.state = "committed";
+        hostWriters.delete(rec.reqID);
+        replyFileStatus("fileWriteCommitResult", msg.opID, FILE_ERR_NONE);
+      } catch {
+        abortWriterRecord(rec);
+        replyFileStatus("fileWriteCommitResult", msg.opID, FILE_ERR_IO);
+      }
+    });
+  }
+
+  function releaseAllFileResourcesSync() {
+    unmountRelayBar(false);
+    for (const rec of Array.from(pendingDialogs.values())) {
+      cleanupInputChooser(rec);
+      pendingDialogs.delete(rec.reqID);
+    }
+    physicalChooserOpen = false;
+    for (const rec of Array.from(hostWriters.values())) {
+      abortWriterRecord(rec);
+    }
+    for (const id of Array.from(downloadRecords.keys())) {
+      cleanupDownloadRecord(id, false);
+    }
+    if (downloadContainer) {
+      removeElementSafe(downloadContainer);
+      downloadContainer = null;
+    }
+    fallbackQuotaBytes = 0;
+  }
+
   function syncFocusState(overrideTarget = undefined, forceEmit = false) {
     if (finalized || fatalShown) return;
     const activeEl = overrideTarget !== undefined ? overrideTarget : (doc ? doc.activeElement : null);
@@ -1588,7 +2435,7 @@ export function createHostController(env = {}) {
     if (!nextFocused && changed) {
       bumpForegroundEpoch();
       bumpPasteTargetEpoch();
-      suppressedPasteCodes.clear();
+      clearSuppressedTransientKeys();
       releaseAllPointersAndGestures();
       clearPendingKey();
       textBridge?.clearComposingSuppression();
@@ -1647,7 +2494,7 @@ export function createHostController(env = {}) {
     mediaQueries = [];
     lastSentPrefs = null;
     lastSentLocale = null;
-    suppressedPasteCodes.clear();
+    clearSuppressedTransientKeys();
     bumpPasteTargetEpoch();
     lastStrictPasteTarget = null;
     releaseAllPointersAndGestures();
@@ -1680,6 +2527,7 @@ export function createHostController(env = {}) {
     clipOpsBytes = 0;
     clipActiveCount = 0;
     clipActiveBytes = 0;
+    releaseAllFileResourcesSync();
     detachInputs();
     if (worker) {
       const w = worker;
@@ -1700,6 +2548,7 @@ export function createHostController(env = {}) {
   function mountFatal(title, message) {
     if (fatalShown) return;
     fatalShown = true;
+    releaseAllFileResourcesSync();
     detachInputs();
     if (canvas) {
       canvas.style.visibility = "hidden";
@@ -2052,6 +2901,16 @@ export function createHostController(env = {}) {
 
   function handleKeyDown(ev) {
     trackPhysicalCtrl(ev, true);
+    if (!finalized && !fatalShown && !pageSuspended && relayBar !== null && isEscapeKey(ev)) {
+      if (isComposingKey(ev) || Boolean(textBridge?.isComposing())) {
+        return;
+      }
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      const escCode = typeof ev?.code === "string" ? ev.code : "Escape";
+      if (escCode !== "") suppressedRelayEscapeCodes.add(escCode);
+      dismissRelayBar(FILE_ERR_USER_CANCEL);
+      return;
+    }
     if (!canHandleKeyboard(ev)) return;
     const bridgeTarget = textBridge?.isActive() ? textBridge.preferredFocusNode(canvas) : null;
     const bridgeActive = Boolean(
@@ -2100,6 +2959,10 @@ export function createHostController(env = {}) {
 
   function handleKeyUp(ev) {
     trackPhysicalCtrl(ev, false);
+    const upCode = typeof ev?.code === "string" ? ev.code : "";
+    if (upCode !== "" && suppressedRelayEscapeCodes.delete(upCode)) {
+      return;
+    }
     if (!canHandleKeyboard(ev)) return;
     const code = typeof ev?.code === "string" ? ev.code : "";
     if (pendingKeySeq !== 0 && code === pendingKeyCode) {
@@ -2628,7 +3491,7 @@ export function createHostController(env = {}) {
       osWindowFocused = false;
       bumpForegroundEpoch();
       bumpPasteTargetEpoch();
-      suppressedPasteCodes.clear();
+      clearSuppressedTransientKeys();
       syncFocusState();
     }, { signal });
     win.addEventListener("languagechange", () => {
@@ -2643,12 +3506,20 @@ export function createHostController(env = {}) {
         windowFocused = false;
         bumpForegroundEpoch();
         bumpPasteTargetEpoch();
-        suppressedPasteCodes.clear();
+        clearSuppressedTransientKeys();
         releaseAllPointersAndGestures();
         clearPendingKey();
         textBridge?.deactivate(false);
+        if (persisted && relayBar) {
+          dismissRelayBar(FILE_ERR_ABORTED, false);
+        }
         const phase = persisted ? LIFECYCLE_SUSPEND : LIFECYCLE_UNLOAD;
         sendControl(encodePageLifecycle(phase, false));
+        if (!persisted) {
+          // Synchronous main-thread release; Worker/Go cleanup is best-effort on hard kill (D2929).
+          pageSuspended = true;
+          releaseAllFileResourcesSync();
+        }
       },
       { signal },
     );
@@ -2732,7 +3603,7 @@ export function createHostController(env = {}) {
           if (!visible) {
             bumpForegroundEpoch();
             bumpPasteTargetEpoch();
-            suppressedPasteCodes.clear();
+            clearSuppressedTransientKeys();
             releaseAllPointersAndGestures();
             clearPendingKey();
             textBridge?.clearComposingSuppression();
@@ -2845,6 +3716,27 @@ export function createHostController(env = {}) {
             fgEpoch: foregroundEpoch,
           });
         }
+        break;
+      case "openFileDialog":
+        if (!fatalShown) startOpenFileDialog(msg);
+        break;
+      case "saveFileDialog":
+        if (!fatalShown) startSaveFileDialog(msg);
+        break;
+      case "cancelFileDialog":
+        if (!fatalShown) handleCancelFileDialog(msg.reqID, Boolean(msg.relayOnly));
+        break;
+      case "fileWriteOpen":
+        if (!fatalShown) handleFileWriteOpen(msg);
+        break;
+      case "fileWriteChunk":
+        if (!fatalShown) handleFileWriteChunk(msg);
+        break;
+      case "fileWriteCommit":
+        if (!fatalShown) handleFileWriteCommit(msg);
+        break;
+      case "fileWriteAbort":
+        if (!fatalShown) abortWriterRecord(hostWriters.get(msg.reqID));
         break;
       case "showFatal":
         mountFatal(msg.title, msg.message);
@@ -2978,6 +3870,13 @@ export function createHostController(env = {}) {
         clipOpsBytes,
         clipActiveCount,
         clipActiveBytes,
+        physicalChooserOpen,
+        hostWritersCount: hostWriters.size,
+        fallbackBytes: fallbackQuotaBytes,
+        pendingObjectURLs: downloadRecords.size,
+        relayActive: relayBar !== null,
+        downloadBarActive: hasActiveDownloadBar(),
+        downloadBarCount: countActiveDownloadBar(),
       };
     },
   };

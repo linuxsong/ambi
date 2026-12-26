@@ -63,8 +63,9 @@ type inboundItem struct {
 // Platform implements platform.Platform, platform.FatalMessageBox,
 // platform.SystemPreferencesSource, platform.LocaleSource,
 // platform.LocaleWatcher, platform.LocaleDatePreferences,
-// platform.LocaleNumberPreferences, and platform.Clipboard on top of the
-// Worker-side frozen globalThis.__ambiPlatformHost bridge.
+// platform.LocaleNumberPreferences, platform.Clipboard, and
+// platform.StreamFileDialogs on top of the Worker-side frozen
+// globalThis.__ambiPlatformHost bridge.
 type Platform struct {
 	// Lifecycle state (SSOT row 1).
 	state         atomic.Uint32
@@ -91,10 +92,11 @@ type Platform struct {
 	winCreated bool
 	latestGeom geomState
 
-	// Preferences, locale, clipboard, and application handler (SSOT rows 1..6).
+	// Preferences, locale, clipboard, file dialogs, and application handler.
 	prefs      webPrefsState
 	locale     webLocaleState
 	clip       webClipboardState
+	files      webFileState
 	appHandler platform.AppHandler
 }
 
@@ -107,6 +109,7 @@ var (
 	_ platform.LocaleDatePreferences   = (*Platform)(nil)
 	_ platform.LocaleNumberPreferences = (*Platform)(nil)
 	_ platform.Clipboard               = (*Platform)(nil)
+	_ platform.StreamFileDialogs       = (*Platform)(nil)
 )
 
 // New constructs a Web Platform bound to globalThis.__ambiPlatformHost.
@@ -115,7 +118,7 @@ func New() *Platform {
 }
 
 func newWithHost(host js.Value) *Platform {
-	return &Platform{
+	p := &Platform{
 		host:      host,
 		perf:      js.Global().Get("performance"),
 		u8Ctor:    js.Global().Get("Uint8Array"),
@@ -132,6 +135,8 @@ func newWithHost(host js.Value) *Platform {
 		prefs: newWebPrefsState(),
 		clip:  newWebClipboardState(),
 	}
+	p.initFileBridge()
+	return p
 }
 
 func (p *Platform) workerNowEpochMs() float64 {
@@ -205,6 +210,7 @@ func (p *Platform) Run(ready func()) error {
 	p.applyInitialState()
 	p.installJSFuncs()
 	p.callHostSafe("setClipboardHandler", p.jsFuncs[2])
+	p.callHostSafe("setFileHandler", p.jsFuncs[3])
 	p.host.Call("attach", p.jsFuncs[0], p.jsFuncs[1])
 
 	if !p.fatalShown.Load() && !p.quitRequested.Load() && ready != nil {
@@ -222,6 +228,7 @@ func (p *Platform) Run(ready func()) error {
 
 func (p *Platform) teardown(firstPanic *any, hasPanic *bool) {
 	p.state.Store(platClosing)
+	p.files.abortAllIO(platform.ErrCanceled)
 
 	if w := p.win; w != nil && !w.closed {
 		runRecover(w.Close, firstPanic, hasPanic)
@@ -232,6 +239,18 @@ func (p *Platform) teardown(firstPanic *any, hasPanic *bool) {
 	for _, done := range canceledReads {
 		cb := done
 		runRecover(func() { cb(platform.ClipboardData{}, platform.ErrCanceled) }, firstPanic, hasPanic)
+	}
+	fileDeliveries, remoteResults, openHandles := p.files.drainForTeardown()
+	for _, res := range remoteResults {
+		p.files.releaseRemoteDialogFiles(res)
+	}
+	for _, h := range openHandles {
+		hh := h
+		runRecover(func() { _ = hh.Close() }, firstPanic, hasPanic)
+	}
+	for _, d := range fileDeliveries {
+		dd := d
+		runRecover(func() { p.invokeFileDelivery(dd, true) }, firstPanic, hasPanic)
 	}
 	p.clearQueues()
 	runRecover(func() { p.callHostSafe("dispose") }, firstPanic, hasPanic)
@@ -273,7 +292,10 @@ func (p *Platform) installJSFuncs() {
 	onClipboard := js.FuncOf(func(_ js.Value, args []js.Value) any {
 		return p.handleJSClipboard(args)
 	})
-	p.jsFuncs = []js.Func{onMessage, onRAF, onClipboard}
+	onFile := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		return p.handleJSFile(args)
+	})
+	p.jsFuncs = []js.Func{onMessage, onRAF, onClipboard, onFile}
 	p.liveFuncCnt.Store(int32(len(p.jsFuncs)))
 }
 
@@ -435,6 +457,13 @@ func (p *Platform) signalWakeup() {
 }
 
 func (p *Platform) dispatchOnce() bool {
+	if res, ok := p.files.popDialogResult(); ok {
+		p.resetClipResultBurst()
+		if d, matched := p.files.settleDialogResult(res); matched {
+			p.invokeFileDelivery(d, p.quitRequested.Load())
+		}
+		return true
+	}
 	if res, ok := p.popClipResultWithinBudget(); ok {
 		p.applyClipResult(res)
 		return true
@@ -653,6 +682,7 @@ func (p *Platform) applyPageLifecycle(msg ControlMessage) {
 }
 
 func (p *Platform) handleUnload() {
+	p.files.abortAllIO(platform.ErrCanceled)
 	if p.appHandler == nil {
 		p.Quit()
 		return
@@ -722,6 +752,7 @@ func (p *Platform) Quit() {
 	if p == nil {
 		return
 	}
+	p.files.abortAllIO(platform.ErrCanceled)
 	p.quitRequested.Store(true)
 	p.signalWakeup()
 }
@@ -733,6 +764,7 @@ func (p *Platform) ShowFatalMessage(title, message string) {
 	if p == nil {
 		return
 	}
+	p.files.abortAllIO(platform.ErrCanceled)
 	p.callHostSafe("showFatal", title, message)
 	p.fatalShown.Store(true)
 	p.quitRequested.Store(true)

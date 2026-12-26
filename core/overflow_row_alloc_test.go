@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/layout"
 )
 
 func TestOverflowRowSteadyFrameZeroAllocs(t *testing.T) {
@@ -88,9 +89,10 @@ func TestOverflowRowSteadyFrameZeroAllocs(t *testing.T) {
 		pipe.runSyncFrame(rootEl, 105, 400, 1)
 	}
 
-	// 1. Steady sibling repaint with 10 states + 20 collapsed items -> 0 allocs/op and 0 extra layouts.
+	// 1. Steady sibling repaint with 10 states + 20 collapsed items -> 0 allocs/op, 0 extra layouts, 0 layout cache bust.
 	rendersBefore := pipe.counters.Renders
 	layoutsBefore := pipe.counters.Layouts
+	genBefore := pipe.tree.layout.Generation()
 	allocsRepaint := testing.AllocsPerRun(50, func() {
 		opToggle = !opToggle
 		if opToggle {
@@ -103,12 +105,12 @@ func TestOverflowRowSteadyFrameZeroAllocs(t *testing.T) {
 	if allocsRepaint != 0 {
 		t.Fatalf("steady sibling repaint allocs = %.2f, want 0", allocsRepaint)
 	}
-	if pipe.counters.Renders != rendersBefore || pipe.counters.Layouts != layoutsBefore {
-		t.Fatalf("steady repaint caused extra renders/layouts: renders %d->%d layouts %d->%d",
-			rendersBefore, pipe.counters.Renders, layoutsBefore, pipe.counters.Layouts)
+	if pipe.counters.Renders != rendersBefore || pipe.counters.Layouts != layoutsBefore || pipe.tree.layout.Generation() != genBefore {
+		t.Fatalf("steady repaint caused extra renders/layouts/gen: renders %d->%d layouts %d->%d gen %d->%d",
+			rendersBefore, pipe.counters.Renders, layoutsBefore, pipe.counters.Layouts, genBefore, pipe.tree.layout.Generation())
 	}
 
-	// 2. Same-partition width tweak (105 <-> 108, still 2 items fit + 20 collapsed) -> 0 allocs/op.
+	// 2. Same-partition viewport width tweak (105 <-> 108, still 2 items fit + 20 collapsed) -> 0 allocs/op.
 	for range 5 {
 		widthToggle = !widthToggle
 		w := float32(105)
@@ -130,5 +132,87 @@ func TestOverflowRowSteadyFrameZeroAllocs(t *testing.T) {
 	}
 	if got := states[0].PeekOverflowCount(); got != collapsedGoal {
 		t.Fatalf("states[0] collapsed drifted to %d, want %d", got, collapsedGoal)
+	}
+
+	// 3. P2-4: Explicit layout.Tree cache preservation proof under fixed viewport
+	// (layout.Tree.Compute reuses caches when viewport availableSpace is unchanged).
+	// Mutating only rowA's width runs full syncLayoutTreeWithToolbar + layout.Tree.Compute;
+	// unchanged fixed-width rowB (with unsized Text leaf) must incur 0 leaf measurements and
+	// ChangedSince == false.
+	rowAW := NewState(float32(105))
+	stA := NewOverflowState()
+	stB := NewOverflowState()
+	cacheLeafRef := NewRef()
+	cacheRoot := Column(
+		Func(func(cx *Cx) Element {
+			return OverflowRow(OverflowRowSpec{
+				Items:           row0Items,
+				OverflowTrigger: Div().Style(trigStyle),
+				State:           stA,
+			}).Style(NewStyle().Width(rowAW.Get(cx)).Height(24).Build())
+		}),
+		OverflowRow(OverflowRowSpec{
+			Items: []OverflowItemSpec{
+				{Priority: 2, Child: Text("keep").Ref(cacheLeafRef).Style(NewStyle().Height(20).Build())},
+				{Priority: 1, Child: Div().Style(itemStyle)},
+			},
+			OverflowTrigger: Div().Style(trigStyle),
+			State:           stB,
+		}).Style(NewStyle().Width(65).Height(24).Build()),
+	).Style(NewStyle().WidthPercent(100).HeightPercent(100).Build())
+	hcCache := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 cacheRoot,
+		Width:                120,
+		Height:               120,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hcCache.Close()
+
+	cachePipe := hcCache.win.pipeline
+	cacheLeafID := cacheLeafRef.NodeID()
+	rowBNode := cachePipe.tree.arena.resolve(stB.NodeID())
+	if stA.PeekOverflowCount() != collapsedGoal || stB.PeekOverflowCount() != 1 {
+		t.Fatalf("cache test initial counts = (%d, %d), want (%d, 1)",
+			stA.PeekOverflowCount(), stB.PeekOverflowCount(), collapsedGoal)
+	}
+	// Warm up both widths under fixed viewport 120x120.
+	rowAW.Set(108)
+	hcCache.Frame()
+	rowAW.Set(105)
+	hcCache.Frame()
+
+	leafMeasures := 0
+	cachePipe.tree.leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+		if id == cacheLeafID {
+			leafMeasures++
+		}
+		return layout.Size[float32]{}, false
+	}
+	layoutsBeforeLocal := cachePipe.counters.Layouts
+	genLocalBefore := cachePipe.tree.layout.Generation()
+	for i := range 10 {
+		if i%2 == 0 {
+			rowAW.Set(108)
+		} else {
+			rowAW.Set(105)
+		}
+		hcCache.Frame()
+	}
+	cachePipe.tree.leafMeasureHook = nil
+	if got := cachePipe.counters.Layouts - layoutsBeforeLocal; got != 10 {
+		t.Fatalf("expected 10 incremental layout passes, got %d", got)
+	}
+	if leafMeasures != 0 {
+		t.Fatalf("syncLayoutTreeWithToolbar busted layout.Tree cache on unchanged rowB leaf: measures = %d, want 0", leafMeasures)
+	}
+	if cachePipe.tree.layout.ChangedSince(rowBNode.layoutID, genLocalBefore) {
+		t.Fatal("unchanged fixed-width rowB layout should not be marked changed during sibling rowA width tweak")
+	}
+	if stA.PeekOverflowCount() != collapsedGoal || stB.PeekOverflowCount() != 1 {
+		t.Fatalf("cache test post counts = (%d, %d), want (%d, 1)",
+			stA.PeekOverflowCount(), stB.PeekOverflowCount(), collapsedGoal)
 	}
 }

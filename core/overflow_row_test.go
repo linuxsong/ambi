@@ -53,6 +53,16 @@ func assertPanicsLifecycle(t *testing.T, fn func(), wantPhase string) {
 	fn()
 }
 
+type panicOnWindowRemovedHook struct {
+	panicVal any
+}
+
+func (h panicOnWindowRemovedHook) OnWindowAdded(any)   {}
+func (h panicOnWindowRemovedHook) OnWindowRemoved(any) { panic(h.panicVal) }
+func (h panicOnWindowRemovedHook) OnResolveWaiters(any) {
+}
+func (h panicOnWindowRemovedHook) OnAppClosing() {}
+
 type overflowTestComp struct {
 	onUnmount func()
 	build     func(*Cx) Element
@@ -745,106 +755,130 @@ func TestOverflowRowCrossLayerMigrationAndIntruderBlame(t *testing.T) {
 		}
 	})
 
-	// 2. Intruder blame: main ErrorBoundary intrudes clean Overlay (with and without inner ErrorBoundary) and dirty Overlay.
-	t.Run("main_intruder_blamed_preserving_clean_and_dirty_overlay", func(t *testing.T) {
+	// 2. Cross-layer duplicate OverflowState aligns with Ref/GlobalKey (DE-1 Option 1):
+	// both clean and rebuilt overlays route errDuplicateOverflowState to the overlay's
+	// enclosing ErrorBoundary, including destructive rebuilds with mutated stateful
+	// components/Func and sibling OverflowRows without leaving zombies, slot corruption,
+	// or stale overflowRowIDs.
+	t.Run("cross_layer_duplicate_aligns_with_ref_and_destructive_rebuild_rollback", func(t *testing.T) {
 		t.Parallel()
-		for _, withInnerEB := range []bool{false, true} {
-			for _, dirtyOverlay := range []bool{false, true} {
-				name := fmt.Sprintf("innerEB=%v_dirtyOv=%v", withInnerEB, dirtyOverlay)
-				t.Run(name, func(t *testing.T) {
-					t.Parallel()
-					st := NewOverflowState()
-					intrude := NewState(false)
-					ovTick := NewState(0)
-					var caughtErr error
-					ovUnmounts := 0
-					itemStyle := NewStyle().Width(50).Height(20).Build()
+		// 2a. Clean overlay vs main tree duplicate -> caught by overlay's enclosing ErrorBoundary (mirroring Ref/GlobalKey).
+		for _, dirtyOverlay := range []bool{false, true} {
+			name := fmt.Sprintf("dirtyOv=%v", dirtyOverlay)
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				st1 := NewOverflowState()
+				st2 := NewOverflowState()
+				dupInMain := NewState(false)
+				ovTick := NewState(0)
+				var caughtErr error
+				ovUnmounts := 0
+				itemStyle := NewStyle().Width(50).Height(20).Build()
 
-					ovComp := Mount(func(*InitContext) *overflowTestComp {
-						return &overflowTestComp{
-							onUnmount: func() { ovUnmounts++ },
-							build: func(cx *Cx) Element {
-								tick := ovTick.Get(cx)
-								row := OverflowRow(OverflowRowSpec{
+				// Stateful component inside Overlay that mutates its child type (Div -> Text)
+				// and alters a sibling OverflowRow(st2) on the same frame the conflict fires.
+				ovComp := Mount(func(*InitContext) *overflowTestComp {
+					return &overflowTestComp{
+						onUnmount: func() { ovUnmounts++ },
+						build: func(cx *Cx) Element {
+							tick := ovTick.Get(cx)
+							var mutating Element
+							var s2Items []OverflowItemSpec
+							if tick == 0 {
+								mutating = Div().ID("ov-mut").Style(itemStyle)
+								s2Items = makeWidthItems(2, 50)
+							} else {
+								mutating = Text("mutated-to-text").ID("ov-mut")
+								s2Items = makeWidthItems(4, 50)
+							}
+							return Column(
+								Func(func(*Cx) Element { return mutating }),
+								OverflowRow(OverflowRowSpec{
+									Items:           s2Items,
+									OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
+									State:           st2,
+								}).ID("ov-sib-row").Style(NewStyle().Width(80).Height(24).Build()),
+								OverflowRow(OverflowRowSpec{
 									Items: []OverflowItemSpec{
 										{Priority: 2, Child: Div().Style(itemStyle)},
 										{Priority: 1, Child: Div().Style(itemStyle)},
 									},
 									OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
-									State:           st,
-								}).ID("ov-owner").Style(NewStyle().Width(80).Height(24).Build())
-								var prefix Element
-								if tick > 0 {
-									prefix = Text(fmt.Sprintf("tick=%d", tick)).ID("ov-tick")
-								}
-								if withInnerEB {
-									return ErrorBoundary(
-										func(*Cx) Element { return Column(prefix, row) },
-										func(error, func()) Element { return Text("ov-inner-fb").ID("ov-inner-fb") },
-									)
-								}
-								return Column(prefix, row)
-							},
-						}
-					})
-
-					hc := newOverflowHeadless(nil, Column(
-						ErrorBoundary(
-							func(cx *Cx) Element {
-								if intrude.Get(cx) {
-									return OverflowRow(OverflowRowSpec{
-										Items: makeWidthItems(2, 50),
-										State: st,
-									}).ID("main-intruder").Style(NewStyle().Width(80).Height(24).Build())
-								}
-								return Text("main-ok").ID("main-ok")
-							},
-							func(error, func()) Element {
-								return Text("main-fb").ID("main-fb")
-							},
-						).OnError(func(err error) { caughtErr = err }),
-						Overlay(OverlaySpec{
-							Position: &Point{X: 0, Y: 40},
-							Content:  func(*Cx) Element { return ovComp },
-						}),
-					).Style(NewStyle().WidthPercent(100).HeightPercent(100).Build()), 200, 120)
-					defer hc.Close()
-
-					origOvID := st.NodeID()
-					if origOvID == 0 {
-						t.Fatal("overlay must own st on frame 1")
+									State:           st1,
+								}).ID("ov-owner").Style(NewStyle().Width(80).Height(24).Build()),
+							)
+						},
 					}
-					assertOverflowVerifyOK(t, hc, name+" frame 1")
-
-					// Frame 2: main tree intrudes st; optionally also dirty the overlay.
-					intrude.Set(true)
-					if dirtyOverlay {
-						ovTick.Set(1)
-					}
-					hc.Frame()
-					hc.Settle()
-
-					if !errors.Is(caughtErr, errDuplicateOverflowState) {
-						t.Fatalf("main ErrorBoundary caughtErr = %v, want errDuplicateOverflowState", caughtErr)
-					}
-					if _, err := hc.Inspect("main-fb"); err != nil {
-						t.Fatalf("expected main fallback rendered: %v", err)
-					}
-					if _, err := hc.Inspect("ov-inner-fb"); err == nil {
-						t.Fatal("clean/owner overlay inner ErrorBoundary must NOT be blamed")
-					}
-					if ovUnmounts != 0 {
-						t.Fatalf("owner overlay component unmounted %d times, want 0", ovUnmounts)
-					}
-					if st.NodeID() != origOvID || !st.Attached() {
-						t.Fatalf("owner overlay state lost: got id=%d want %d", st.NodeID(), origOvID)
-					}
-					if len(hc.win.pipeline.tree.overflowRowIDs) != 1 {
-						t.Fatalf("overflowRowIDs leaked: len=%d want 1", len(hc.win.pipeline.tree.overflowRowIDs))
-					}
-					assertOverflowVerifyOK(t, hc, name+" frame 2")
 				})
-			}
+
+				hc := newOverflowHeadless(nil, Column(
+					Func(func(cx *Cx) Element {
+						if dupInMain.Get(cx) {
+							return OverflowRow(OverflowRowSpec{
+								Items:           makeWidthItems(2, 50),
+								OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
+								State:           st1,
+							}).ID("main-dup").Style(NewStyle().Width(80).Height(24).Build())
+						}
+						return Text("main-ok").ID("main-ok")
+					}),
+					ErrorBoundary(
+						func(*Cx) Element {
+							return Overlay(OverlaySpec{
+								Position: &Point{X: 0, Y: 40},
+								Content:  func(*Cx) Element { return ovComp },
+							})
+						},
+						func(error, func()) Element {
+							return Text("ov-eb-fb").ID("ov-eb-fb")
+						},
+					).OnError(func(err error) { caughtErr = err }),
+				).Style(NewStyle().WidthPercent(100).HeightPercent(100).Build()), 200, 140)
+				defer hc.Close()
+
+				if !st1.Attached() || !st2.Attached() {
+					t.Fatalf("frame 1 must attach st1(%v) and st2(%v)", st1.Attached(), st2.Attached())
+				}
+				assertOverflowVerifyOK(t, hc, name+" frame 1")
+
+				// Frame 2: main tree declares st1 while overlay is either clean or rebuilding with mutated subtree.
+				dupInMain.Set(true)
+				if dirtyOverlay {
+					ovTick.Set(1)
+				}
+				hc.Frame()
+				hc.Settle()
+
+				if !errors.Is(caughtErr, errDuplicateOverflowState) {
+					t.Fatalf("overlay enclosing ErrorBoundary caughtErr = %v, want errDuplicateOverflowState", caughtErr)
+				}
+				if _, err := hc.Inspect("ov-eb-fb"); err != nil {
+					t.Fatalf("expected overlay enclosing ErrorBoundary fallback: %v", err)
+				}
+				if ovUnmounts != 1 {
+					t.Fatalf("rolled-back overlay component must unmount once, got %d", ovUnmounts)
+				}
+				// Sibling st2 inside rolled-back overlay must be cleanly detached and zeroed.
+				if st2.Attached() || st2.NodeID() != 0 || st2.PeekHasOverflow() {
+					t.Fatalf("rolled-back sibling st2 leaked: attached=%v id=%d collapsed=%v",
+						st2.Attached(), st2.NodeID(), st2.PeekCollapsed())
+				}
+				// Main tree row must cleanly own st1 with zero ghost overflowRowIDs and valid oc.slots length.
+				mainRowID := hc.win.pipeline.tree.ids.explicitByBareID["main-dup"][0]
+				if !st1.Attached() || st1.NodeID() != mainRowID || !slices.Equal(st1.PeekCollapsed(), []int{1}) {
+					t.Fatalf("main-dup ownership mismatch: attached=%v id=%d want=%d collapsed=%v",
+						st1.Attached(), st1.NodeID(), mainRowID, st1.PeekCollapsed())
+				}
+				if len(hc.win.pipeline.tree.overflowRowIDs) != 1 || hc.win.pipeline.tree.overflowRowIDs[0] != mainRowID {
+					t.Fatalf("overflowRowIDs ghost/leak: %v, want [%d]", hc.win.pipeline.tree.overflowRowIDs, mainRowID)
+				}
+				mainRow := hc.win.pipeline.tree.arena.resolve(mainRowID)
+				if len(mainRow.children) != len(mainRow.overflowCold().slots) {
+					t.Fatalf("oc.slots length invariant violated: children=%d slots=%d",
+						len(mainRow.children), len(mainRow.overflowCold().slots))
+				}
+				assertOverflowVerifyOK(t, hc, name+" frame 2")
+			})
 		}
 	})
 
@@ -1033,6 +1067,8 @@ func TestOverflowRowCommitDiffUnwindAndFallback(t *testing.T) {
 		stOuter := NewOverflowState()
 		stInOv := NewOverflowState()
 		hideOvRoot := NewState(false)
+		ovRowRef := NewRef()
+		ovCollItemRef := NewRef()
 		itemStyle := NewStyle().Width(80).Height(24).Build()
 
 		hc := newOverflowHeadless(nil, Column(
@@ -1065,7 +1101,7 @@ func TestOverflowRowCommitDiffUnwindAndFallback(t *testing.T) {
 								{Priority: 10, Child: Div().Style(NewStyle().Width(60).Height(20).Build())},
 								{
 									Priority: 1,
-									Child: Div().ID("ov-coll-item").Style(NewStyle().Width(60).Height(20).Build()).Child(
+									Child: Div().ID("ov-coll-item").Ref(ovCollItemRef).Style(NewStyle().Width(60).Height(20).Build()).Child(
 										Overlay(OverlaySpec{
 											Position: &Point{X: 10, Y: 130},
 											Content:  func(*Cx) Element { return Div().ID("nested-ov-leaf").Style(NewStyle().Width(20).Height(10).Build()) },
@@ -1075,7 +1111,7 @@ func TestOverflowRowCommitDiffUnwindAndFallback(t *testing.T) {
 							},
 							OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
 							State:           stInOv,
-						}).Style(NewStyle().Width(90).Height(24).Build()),
+						}).Ref(ovRowRef).Style(NewStyle().Width(90).Height(24).Build()),
 					)
 				},
 			}),
@@ -1104,12 +1140,41 @@ func TestOverflowRowCommitDiffUnwindAndFallback(t *testing.T) {
 		}
 		assertOverflowVerifyOK(t, hc, "overlay reactivated")
 
+		// Capture nodes before visRoot == nil to verify exact flag/frameCollapsed clearing and nested overlay boundary stop (P2-3).
+		ovRowNode := hc.win.pipeline.tree.arena.resolve(ovRowRef.NodeID())
+		ovCollNode := hc.win.pipeline.tree.arena.resolve(ovCollItemRef.NodeID())
+		nestedOvHost := findOverlayHost(ovCollNode)
+		if ovRowNode == nil || ovCollNode == nil || nestedOvHost == nil {
+			t.Fatalf("missing overlay subtree nodes: row=%v coll=%v nestedOv=%v", ovRowNode, ovCollNode, nestedOvHost)
+		}
+		if ovCollNode.flags&flagCollapsed == 0 || nestedOvHost.flags&flagCollapsed == 0 || len(ovRowNode.overflowCold().frameCollapsed) != 1 {
+			t.Fatalf("pre-hide collapsed invariant not set: coll=0x%x host=0x%x frame=%v",
+				ovCollNode.flags, nestedOvHost.flags, ovRowNode.overflowCold().frameCollapsed)
+		}
+
 		// Hide overlay visual root -> hits layoutAndPlaceOverlayCore visRoot == nil -> setSubtreeCollapsed(ch, false) clears collapsed+frameCollapsed.
 		hideOvRoot.Set(true)
 		hc.Frame()
 		if !stInOv.Attached() || stInOv.PeekHasOverflow() || stInOv.PeekCollapsed() != nil {
 			t.Fatalf("visRoot==nil must keep attached and clear collapsed: attached=%v collapsed=%v",
 				stInOv.Attached(), stInOv.PeekCollapsed())
+		}
+		if ovRowNode.flags&flagCollapsed != 0 || (ovRowNode.flags&flagHidden != 0) != (ovRowNode.flags&flagStyleHidden != 0) || len(ovRowNode.overflowCold().frameCollapsed) != 0 {
+			t.Fatalf("ovRowNode after visRoot==nil: flags=0x%x frame=%v", ovRowNode.flags, ovRowNode.overflowCold().frameCollapsed)
+		}
+		if ovCollNode.flags&flagCollapsed != 0 || (ovCollNode.flags&flagHidden != 0) != (ovCollNode.flags&flagStyleHidden != 0) {
+			t.Fatalf("ovCollNode after visRoot==nil: flags=0x%x", ovCollNode.flags)
+		}
+		if nestedOvHost.flags&flagCollapsed != 0 || (nestedOvHost.flags&flagHidden != 0) != (nestedOvHost.flags&flagStyleHidden != 0) {
+			t.Fatalf("nestedOvHost after visRoot==nil must sync host flags: flags=0x%x", nestedOvHost.flags)
+		}
+		// Verify setSubtreeCollapsed stops at isOverlayHost() without mutating a nested overlay's own content child.
+		sentinelChild := &RenderNode{id: 999999, kind: kindDiv, flags: flagCollapsed | flagHidden}
+		nestedOvHost.children = []*RenderNode{sentinelChild}
+		hc.win.pipeline.setSubtreeCollapsed(nestedOvHost, false)
+		nestedOvHost.children = nil
+		if sentinelChild.flags&flagCollapsed == 0 {
+			t.Fatal("setSubtreeCollapsed must stop at isOverlayHost() and not descend into overlay content")
 		}
 		assertOverflowVerifyOK(t, hc, "overlay visRoot nil cleared")
 
@@ -1316,8 +1381,19 @@ func TestOverflowRowCommitDiffUnwindAndFallback(t *testing.T) {
 			t.Fatalf("non-root regular fallback OverflowRow failed: attached=%v collapsed=%v", stFB.Attached(), stFB.PeekCollapsed())
 		}
 
-		// 4b. Non-window-root degenerate branch (targetRect 0x0) running setSubtreeCollapsed(ch, wasCollapsed)
-		// over live fallback OverflowRow and nested Overlay host.
+		// 4b. Non-window-root degenerate branch (targetRect 0x0):
+		// Note: recoverBoundaryTx unconditionally unmounts bn.children and seeds all live sibling
+		// GlobalKeys into st.seenGlobalKeys (seedAllActiveOverlays), so end-to-end Paint Fallback
+		// cannot reuse an active sibling GlobalKey node (reusing an active sibling GK raises
+		// errDuplicateGlobalKey, while unmounting the sibling in Phase 1 kills its node before
+		// Phase 4a). Therefore both paint_phase.go:647-650 and :691-694 act as defensive symmetric
+		// collapsed-flag synchronization. We verify:
+		// (i)  end-to-end non-root 0x0 degenerate fallback hits paint_phase.go:690-694;
+		// (ii) same-frame Phase 1->3a GlobalKey migration out of a collapsed OverflowRow slot reuses
+		//      origID and clears flagCollapsed/flagHidden/frameCollapsed;
+		// (iii) direct white-box runFallbackInPaintTx invocation on a collapsed non-root ErrorBoundary
+		//       (0x0 targetRect) proves paint_phase.go:691-694 synchronizes the fallback subtree
+		//       (removing :691-694 deterministically fails this assertion).
 		stMig := NewOverflowState()
 		fbDegRowRef := NewRef()
 		fbDegHostRef := NewRef()
@@ -1358,8 +1434,96 @@ func TestOverflowRowCommitDiffUnwindAndFallback(t *testing.T) {
 				stMig.Attached(), stMig.PeekCollapsed())
 		}
 
-		// 4c. Window-root degenerate branch (viewport.Empty()) running setSubtreeCollapsed(ch, false)
-		// over live fallback OverflowRow.
+		// (ii) Same-frame GlobalKey migration out of an active collapsed sibling OverflowRow reuses origID and clears flags/frameCollapsed.
+		sibMigGK := NewGlobalKey()
+		sibMoved := NewState(false)
+		sibInnerSt := NewOverflowState()
+		sibItemRef := NewRef()
+		hcSibMig := newOverflowHeadless(nil, Func(func(cx *Cx) Element {
+			moved := sibMoved.Get(cx)
+			payload := Div().Ref(sibItemRef).GlobalKey(sibMigGK).Style(NewStyle().Width(80).Height(20).Build()).Child(
+				OverflowRow(OverflowRowSpec{
+					Items:           makeWidthItems(2, 50),
+					OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
+					State:           sibInnerSt,
+				}).Style(NewStyle().Width(70).Height(20).Build()),
+			)
+			if !moved {
+				return Column(
+					OverflowRow(OverflowRowSpec{
+						Items: []OverflowItemSpec{
+							{Priority: 10, Child: Div().Style(NewStyle().Width(80).Height(20).Build())},
+							{Priority: 1, Child: payload},
+						},
+						OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
+					}).Style(NewStyle().Width(110).Height(24).Build()),
+				).Style(NewStyle().WidthPercent(100).HeightPercent(100).Build())
+			}
+			return Column(
+				Div().Style(NewStyle().Width(0).Height(0).Build()).Child(payload),
+			).Style(NewStyle().WidthPercent(100).HeightPercent(100).Build())
+		}), 160, 80)
+		defer hcSibMig.Close()
+		origNode := hcSibMig.win.pipeline.tree.arena.resolve(sibItemRef.NodeID())
+		if origNode == nil || origNode.flags&flagCollapsed == 0 {
+			t.Fatalf("expected GlobalKey node collapsed on frame 1, node=%v", origNode)
+		}
+		origID := origNode.id
+		sibMoved.Set(true)
+		hcSibMig.Frame()
+		if sibItemRef.NodeID() != origID {
+			t.Fatalf("GlobalKey migration must reuse origID %d, got %d", origID, sibItemRef.NodeID())
+		}
+		if origNode.flags&flagCollapsed != 0 || (origNode.flags&flagHidden != 0) != (origNode.flags&flagStyleHidden != 0) {
+			t.Fatalf("migrated node kept collapsed/hidden flags: 0x%x", origNode.flags)
+		}
+		assertOverflowVerifyOK(t, hcSibMig, "GlobalKey migration out of collapsed sibling")
+
+		// (iii) Direct regression for paint_phase.go:691-694 (deleting :691-694 fails this check):
+		// a collapsed non-root ErrorBoundary entering the 0x0 degenerate branch must propagate
+		// wasCollapsed onto its freshly reconciled fallback subtree.
+		hcCollDeg := newOverflowHeadless(nil, Column(
+			OverflowRow(OverflowRowSpec{
+				Items: []OverflowItemSpec{
+					{Priority: 10, Child: Div().Style(NewStyle().Width(90).Height(20).Build())},
+					{
+						Priority: 1,
+						Child: ErrorBoundary(
+							func(*Cx) Element { return Div().Style(NewStyle().Width(90).Height(20).Build()) },
+							func(error, func()) Element {
+								return OverflowRow(OverflowRowSpec{
+									Items:           makeWidthItems(2, 50),
+									OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
+								}).Style(NewStyle().Width(70).Height(20).Build())
+							},
+						).ID("coll-eb-deg"),
+					},
+				},
+				OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
+			}).Style(NewStyle().Width(120).Height(24).Build()),
+		).Style(NewStyle().WidthPercent(100).HeightPercent(100).Build()), 160, 80)
+		defer hcCollDeg.Close()
+		collRow := hcCollDeg.win.pipeline.tree.rootNode().children[0]
+		collEB := collRow.children[1]
+		if collEB.kind != kindErrorBoundary || collEB.flags&flagCollapsed == 0 {
+			t.Fatalf("expected collapsed ErrorBoundary slot, got kind=%v flags=0x%x", collEB.kind, collEB.flags)
+		}
+		var dummySc scene.Scene
+		pDeg := hcCollDeg.win.pipeline
+		if err := pDeg.runFallbackInPaintTx(&dummySc, collEB, errors.New("deg-collapsed"), pDeg.tree.app.Theme(), 1, Rect{Width: 160, Height: 80}, 1, Rect{}, Rect{}, nil); err != nil {
+			t.Fatalf("runFallbackInPaintTx collapsed degenerate err = %v", err)
+		}
+		if len(collEB.children) != 1 || collEB.children[0].flags&flagCollapsed == 0 || collEB.children[0].flags&flagHidden == 0 {
+			t.Fatalf("paint_phase.go:691-694 must propagate wasCollapsed to degenerate fallback child: %+v", collEB.children)
+		}
+		if len(collEB.children[0].overflowCold().frameCollapsed) != 0 {
+			t.Fatalf("degenerate fallback OverflowRow must have empty frameCollapsed, got %v", collEB.children[0].overflowCold().frameCollapsed)
+		}
+
+		// 4c. Window-root degenerate branch (viewport.Empty()):
+		// Window-root recoverBoundaryTx unconditionally unmounts the entire previous tree before
+		// reconciling the fallback, so paint_phase.go:647-650 is defensive symmetric clearing.
+		// Verified via -covermode=count (>0 hits on paint_phase.go:645-650).
 		stWinMig := NewOverflowState()
 		winFBRowRef := NewRef()
 		hcWinDeg := newOverflowHeadless(nil, ErrorBoundary(
@@ -1386,7 +1550,6 @@ func TestOverflowRowCommitDiffUnwindAndFallback(t *testing.T) {
 		pWin.render.visualStale = true
 		pWin.runPaintPhase(pWin.tree.rootNode(), pWin.tree.app.Theme(), 0, 0, pWin.viewScale)
 		pWin.tree.beforePaintNode = nil
-		// Resolve the live fallback OverflowRow child under the window-root ErrorBoundary.
 		ebRoot := pWin.tree.rootNode()
 		if ebRoot == nil || len(ebRoot.children) != 1 || ebRoot.children[0].kind != kindOverflowRow {
 			t.Fatalf("expected live OverflowRow child under window-root fallback, got %+v", ebRoot)
@@ -1396,6 +1559,70 @@ func TestOverflowRowCommitDiffUnwindAndFallback(t *testing.T) {
 			t.Fatalf("window-root degenerate fallback must clear collapsed/hidden/frameCollapsed: flags=0x%x frame=%v",
 				winFBRow.flags, winFBRow.overflowCold().frameCollapsed)
 		}
+
+		// 4d. P2-6: Direct child slot of OverflowRow is an ErrorBoundary that crashes in Paint,
+		// recovers to fallback, and on subsequent Resize still collapses according to its original Priority.
+		stSlotEB := NewOverflowState()
+		slotBox := NewStyle().Width(60).Height(24).Build()
+		hcSlotEB := newOverflowHeadless(nil, OverflowRow(OverflowRowSpec{
+			Items: []OverflowItemSpec{
+				{Priority: 10, Child: Div().ID("slot0").Style(slotBox)},
+				{
+					Priority: 5,
+					Child: ErrorBoundary(
+						func(*Cx) Element { return Div().ID("slot1-crash").Style(slotBox) },
+						func(error, func()) Element { return Div().ID("slot1-fb").Style(slotBox) },
+					),
+				},
+				{Priority: 1, Child: Div().ID("slot2").Style(slotBox)},
+			},
+			OverflowTrigger: Div().ID("slot-trig").Style(NewStyle().Width(20).Height(24).Build()),
+			State:           stSlotEB,
+		}).Style(NewStyle().WidthPercent(100).Height(30).Build()), 240, 60)
+		defer hcSlotEB.Close()
+
+		if stSlotEB.PeekHasOverflow() {
+			t.Fatalf("expected all 3 slots visible wide, got %v", stSlotEB.PeekCollapsed())
+		}
+		crashID := hcSlotEB.win.pipeline.tree.ids.explicitByBareID["slot1-crash"][0]
+		hcSlotEB.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+			if n.id == crashID {
+				panic("slot1-paint-boom")
+			}
+		}
+		hcSlotEB.win.pipeline.render.visualStale = true
+		hcSlotEB.Frame()
+		hcSlotEB.win.pipeline.tree.beforePaintNode = nil
+		if _, err := hcSlotEB.Inspect("slot1-fb"); err != nil {
+			t.Fatalf("expected slot1 fallback rendered: %v", err)
+		}
+		// Non-window-root Paint fallback intentionally marks dirtyLayout|dirtyPaint|dirtySummary
+		// for full relayout on the next frame (see paint_phase.go:703).
+		if !hcSlotEB.win.pipeline.hasFrameWork() {
+			t.Fatal("expected non-root Paint fallback to leave dirty work for next frame relayout")
+		}
+
+		// Directly Resize on the very next frame to 150px: fits slot0(60) + slot1-fb(60) + trig(20) = 140px;
+		// slot2(Priority=1) collapses first and the frame settles cleanly.
+		hcSlotEB.Resize(150, 60, 1)
+		if !slices.Equal(stSlotEB.PeekCollapsed(), []int{2}) {
+			t.Fatalf("150px collapsed = %v, want [2]", stSlotEB.PeekCollapsed())
+		}
+		assertOverflowVerifyOK(t, hcSlotEB, "slot1 EB recovered 150px")
+
+		// Narrow to 90px: fits slot0(60) + trig(20) = 80px; slot1-fb(Priority=5) now collapses with slot2.
+		hcSlotEB.Resize(90, 60, 1)
+		if !slices.Equal(stSlotEB.PeekCollapsed(), []int{1, 2}) {
+			t.Fatalf("90px collapsed = %v, want [1 2]", stSlotEB.PeekCollapsed())
+		}
+		assertOverflowVerifyOK(t, hcSlotEB, "slot1 EB recovered 90px")
+
+		// Widen back to 240px: slot1-fb expands back cleanly.
+		hcSlotEB.Resize(240, 60, 1)
+		if stSlotEB.PeekHasOverflow() {
+			t.Fatalf("240px collapsed = %v, want nil", stSlotEB.PeekCollapsed())
+		}
+		assertOverflowVerifyOK(t, hcSlotEB, "slot1 EB recovered 240px")
 	})
 
 	// 5. Direct Oracle compareOverflowRowIDs & compareNodeOverflow malformed-input checks (§5.1 #8).
@@ -1762,6 +1989,104 @@ func TestOverflowRowCrossWindowWakeAndCloseOrder(t *testing.T) {
 		if stOwn.Attached() || stOwn.PeekHasOverflow() || appOwn.pendingOverflowWake {
 			t.Fatalf("ownsApp Close failed: attached=%v has=%v wake=%v", stOwn.Attached(), stOwn.PeekHasOverflow(), appOwn.pendingOverflowWake)
 		}
+
+		// 2e. P1-2: standalone app.drainPost() running [E1 closes source window, E2 panics]
+		// must still flush sibling wake on unwind and clear pendingOverflowWake.
+		appDP := NewApp()
+		stDP := NewOverflowState()
+		wSrc := newOverflowHeadless(appDP, OverflowRow(OverflowRowSpec{
+			Items:           makeWidthItems(3, 60),
+			OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
+			State:           stDP,
+		}).Style(NewStyle().Width(100).Height(24).Build()), 160, 60)
+		wSibDPWakes := 0
+		wSibDP := newOverflowHeadless(appDP, Func(func(cx *Cx) Element {
+			return Text(fmt.Sprintf("%d", stDP.OverflowCount(cx)))
+		}), 100, 60)
+		defer wSibDP.Close()
+		wSibDP.win.setOnNeedsFrame(func() { wSibDPWakes++ })
+		wSibDPWakes = 0
+
+		appDP.post(func() { wSrc.Close() })
+		appDP.post(func() { panic("drain-post-e2-boom") })
+		var dpCaught any
+		func() {
+			defer func() { dpCaught = recover() }()
+			appDP.drainPost()
+		}()
+		if dpCaught != "drain-post-e2-boom" {
+			t.Fatalf("drainPost unwind panic = %v, want drain-post-e2-boom", dpCaught)
+		}
+		if stDP.Attached() || appDP.pendingOverflowWake || wSibDPWakes == 0 {
+			t.Fatalf("P1-2 drainPost unwind failed: attached=%v pendingWake=%v wakes=%d",
+				stDP.Attached(), appDP.pendingOverflowWake, wSibDPWakes)
+		}
+
+		// 2f. P1-2: flushingSelDepth > 0 gates flushOverflowStateWakes until outer finishPostWork exits.
+		appSel := NewApp()
+		stSel := NewOverflowState()
+		wSelSrc := newOverflowHeadless(appSel, OverflowRow(OverflowRowSpec{
+			Items:           makeWidthItems(3, 60),
+			OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
+			State:           stSel,
+		}).Style(NewStyle().Width(100).Height(24).Build()), 160, 60)
+		defer wSelSrc.Close()
+		wSelWakes := 0
+		wSelSib := newOverflowHeadless(appSel, Func(func(cx *Cx) Element {
+			return Text(fmt.Sprintf("%d", stSel.OverflowCount(cx)))
+		}), 100, 60)
+		defer wSelSib.Close()
+		wSelSib.win.setOnNeedsFrame(func() { wSelWakes++ })
+		// Mark sibling unsettled and set pendingOverflowWake while simulating active selector flush.
+		wSelSib.win.pipeline.render.visualStale = true
+		appSel.pendingOverflowWake = true
+		appSel.flushingSelDepth = 1
+		wSelWakes = 0
+		appSel.flushOverflowStateWakes()
+		if !appSel.pendingOverflowWake || wSelWakes != 0 {
+			t.Fatalf("flushingSelDepth>0 must defer flushOverflowStateWakes: pending=%v wakes=%d",
+				appSel.pendingOverflowWake, wSelWakes)
+		}
+		appSel.flushingSelDepth = 0
+		appSel.finishPostWork(true)
+		if appSel.pendingOverflowWake || wSelWakes == 0 {
+			t.Fatalf("outer finishPostWork must flush deferred wake: pending=%v wakes=%d",
+				appSel.pendingOverflowWake, wSelWakes)
+		}
+
+		// 2g. P2-2: AgentHook.OnWindowRemoved panic during hc.Close() must not skip notifyUnboundOverflowStates.
+		appHook := NewApp()
+		stHook := NewOverflowState()
+		wHookSrc := newOverflowHeadless(appHook, OverflowRow(OverflowRowSpec{
+			Items:           makeWidthItems(3, 60),
+			OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Build()),
+			State:           stHook,
+		}).Style(NewStyle().Width(100).Height(24).Build()), 160, 60)
+		wHookSibWakes := 0
+		wHookSib := newOverflowHeadless(appHook, Func(func(cx *Cx) Element {
+			return Text(fmt.Sprintf("%d", stHook.OverflowCount(cx)))
+		}), 100, 60)
+		defer wHookSib.Close()
+		wHookSib.win.setOnNeedsFrame(func() { wHookSibWakes++ })
+		detachHook, err := appHook.newBridgeHandle().AttachAgentHook(panicOnWindowRemovedHook{panicVal: "hook-window-removed-boom"})
+		if err != nil {
+			t.Fatalf("AttachAgentHook: %v", err)
+		}
+		defer detachHook()
+		wHookSibWakes = 0
+		var hookCaught any
+		func() {
+			defer func() { hookCaught = recover() }()
+			wHookSrc.Close()
+		}()
+		if hookCaught != "hook-window-removed-boom" {
+			t.Fatalf("OnWindowRemoved panic = %v, want hook-window-removed-boom", hookCaught)
+		}
+		if stHook.Attached() || stHook.PeekHasOverflow() || appHook.pendingOverflowWake || wHookSibWakes == 0 {
+			t.Fatalf("OnWindowRemoved panic skipped overflow unbind notification: attached=%v has=%v pending=%v wakes=%d",
+				stHook.Attached(), stHook.PeekHasOverflow(), appHook.pendingOverflowWake, wHookSibWakes)
+		}
+		wHookSib.Settle()
 	})
 }
 
@@ -1915,5 +2240,47 @@ func TestOverflowRowScratchRetainAndShrinkThresholds(t *testing.T) {
 				t.Fatalf("state[%d] still attached/overflowing after unmount", i)
 			}
 		}
+	})
+
+	// 3. P2-1: Non-zero shrink from 1025 collapsed items down to 2 items (1 collapsed) shrinks
+	// oc.slots, oc.frameCollapsed, and s.collapsed without requiring an empty/zero pass.
+	t.Run("non_zero_shrink_1025_to_2_items", func(t *testing.T) {
+		t.Parallel()
+		st := NewOverflowState()
+		itemCount := NewState(1025)
+		rowW := NewState(float32(10))
+
+		hc := newOverflowHeadless(nil, Func(func(cx *Cx) Element {
+			n := itemCount.Get(cx)
+			return OverflowRow(OverflowRowSpec{
+				Items:           makeWidthItems(n, 20),
+				OverflowTrigger: Div().Style(NewStyle().Width(10).Height(20).Build()),
+				State:           st,
+			}).ID("nz-shrink-row").Style(NewStyle().Width(rowW.Get(cx)).Height(24).Build())
+		}), 200, 60)
+		defer hc.Close()
+
+		row := hc.win.pipeline.tree.arena.resolve(hc.win.pipeline.tree.ids.explicitByBareID["nz-shrink-row"][0])
+		oc := row.overflowCold()
+		if len(oc.slots) != 1026 || len(oc.frameCollapsed) != 1025 || len(st.collapsed) != 1025 {
+			t.Fatalf("1025 setup mismatch: slots=%d frame=%d state=%d", len(oc.slots), len(oc.frameCollapsed), len(st.collapsed))
+		}
+		if cap(oc.slots) <= 2*overflowScratchRetainCap || cap(oc.frameCollapsed) <= 2*overflowScratchRetainCap || cap(st.collapsed) <= 2*overflowScratchRetainCap {
+			t.Fatalf("expected huge initial caps > 128, got slots=%d frame=%d state=%d",
+				cap(oc.slots), cap(oc.frameCollapsed), cap(st.collapsed))
+		}
+
+		// Shrink directly to 2 items with width=35 (1 visible + 10px trigger = 30px, 1 item collapsed — non-zero!).
+		itemCount.Set(2)
+		rowW.Set(35)
+		hc.Frame()
+		if len(oc.slots) != 3 || !slices.Equal(oc.frameCollapsed, []int{1}) || !slices.Equal(st.collapsed, []int{1}) {
+			t.Fatalf("2-item non-zero state mismatch: slots=%d frame=%v state=%v", len(oc.slots), oc.frameCollapsed, st.collapsed)
+		}
+		if cap(oc.slots) > overflowScratchRetainCap || cap(oc.frameCollapsed) > overflowScratchRetainCap || cap(st.collapsed) > overflowScratchRetainCap {
+			t.Fatalf("1025 -> 2 non-zero shrink failed: cap(slots)=%d cap(frame)=%d cap(state)=%d (want <= %d)",
+				cap(oc.slots), cap(oc.frameCollapsed), cap(st.collapsed), overflowScratchRetainCap)
+		}
+		assertOverflowVerifyOK(t, hc, "1025 -> 2 non-zero shrink")
 	})
 }

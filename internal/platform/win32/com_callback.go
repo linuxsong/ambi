@@ -142,6 +142,32 @@ func (p *comSlotPool[T]) clear(slot int) {
 	p.slots[slot] = zero
 }
 
+// clearWithGen drops the stored Go reference only when gen matches the slot's
+// current generation, keeping used[slot] true and gens[slot] intact so
+// activeCount remains accurate until the final 1 -> 0 Release recycles it.
+func (p *comSlotPool[T]) clearWithGen(slot int, gen uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.validGenLocked(slot, gen) {
+		return
+	}
+	var zero T
+	p.slots[slot] = zero
+}
+
+// replaceWithGen swaps the stored Go value only when gen matches the slot's
+// current generation, keeping used[slot] true, gens[slot] intact, and
+// activeCount unchanged until the final 1 -> 0 Release recycles the slot.
+func (p *comSlotPool[T]) replaceWithGen(slot int, gen uint32, v T) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.validGenLocked(slot, gen) {
+		return false
+	}
+	p.slots[slot] = v
+	return true
+}
+
 func (p *comSlotPool[T]) takeAndFreeLocked(slot int) T {
 	v := p.slots[slot]
 	var zero T

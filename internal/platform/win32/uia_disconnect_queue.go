@@ -37,6 +37,20 @@ func (q *uiaDisconnectQueue) quarantinedLen() int {
 	return len(q.quarantine)
 }
 
+// visitAll invokes fn for every queued and quarantined provider base without
+// mutating either slice. Callers must not enqueue or drain reentrantly.
+func (q *uiaDisconnectQueue) visitAll(fn func(uintptr)) {
+	if fn == nil {
+		return
+	}
+	for _, base := range q.items {
+		fn(base)
+	}
+	for _, base := range q.quarantine {
+		fn(base)
+	}
+}
+
 func (q *uiaDisconnectQueue) enqueue(base uintptr, addRef func(uintptr) uint32) bool {
 	if base == 0 || addRef == nil || addRef(base) == 0 {
 		return false
@@ -145,4 +159,58 @@ func (q *uiaDisconnectQueue) popHead() {
 	copy(q.items, q.items[1:])
 	q.items[n-1] = 0
 	q.items = q.items[:n-1]
+}
+
+// uiaRetryState tracks the single UI-thread backoff timer token shared by
+// deferred UIA structure events and the platform disconnect queue.
+type uiaRetryState struct {
+	armed bool
+	token uint64
+}
+
+func uiaShouldDeferRetry(eventsBlocked, disconnectBlocked bool) bool {
+	return eventsBlocked || disconnectBlocked
+}
+
+// arm starts a single backoff cycle if none is currently active. It returns
+// (token, true) only when the caller should schedule a new timer callback.
+func (s *uiaRetryState) arm() (uint64, bool) {
+	if s.armed {
+		return s.token, false
+	}
+	s.token++
+	s.armed = true
+	return s.token, true
+}
+
+// clear cancels any active backoff cycle by bumping token so in-flight timer
+// callbacks become stale no-ops.
+func (s *uiaRetryState) clear() {
+	if !s.armed {
+		return
+	}
+	s.token++
+	s.armed = false
+}
+
+// consume marks the active backoff cycle finished when token matches.
+func (s *uiaRetryState) consume(token uint64) bool {
+	if !s.armed || s.token != token {
+		return false
+	}
+	s.armed = false
+	return true
+}
+
+// finishUIARetry decides whether to arm or clear the shared backoff timer after
+// both flush phases finish. It clears only when neither phase was blocked and
+// nothing remains pending.
+func (s *uiaRetryState) finish(eventsBlocked, disconnectBlocked, hasPending bool) (scheduleTok uint64, shouldSchedule bool) {
+	if uiaShouldDeferRetry(eventsBlocked, disconnectBlocked) {
+		return s.arm()
+	}
+	if !hasPending {
+		s.clear()
+	}
+	return 0, false
 }

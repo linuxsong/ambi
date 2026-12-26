@@ -2454,3 +2454,119 @@ func TestOverflowRowScratchRetainAndShrinkThresholds(t *testing.T) {
 		assertOverflowVerifyOK(t, hc, "1025 -> 2 non-zero shrink")
 	})
 }
+
+func TestOverflowRowCrossFeatureSemanticsScrollOverlayOracle(t *testing.T) {
+	t.Parallel()
+
+	st := NewOverflowState()
+	sc := NewScrollController()
+	slotBox := NewStyle().Width(60).Height(24).Build()
+	row := OverflowRow(OverflowRowSpec{
+		Items: []OverflowItemSpec{
+			{
+				Priority: 10,
+				Child: WithSemantics(
+					NewSemantics().Role(RoleButton).Label("Save").Build(),
+					Div().ID("cross-s0").Style(slotBox).Child(Text("Save")),
+				),
+			},
+			{
+				Priority: 5,
+				Child: WithSemantics(
+					NewSemantics().Label("ScrollSlot").Build(),
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: sc,
+						Child: Column(
+							Div().Style(NewStyle().Width(50).Height(60).Build()),
+							Div().Style(NewStyle().Width(50).Height(60).Build()),
+						),
+					}).ID("cross-s1").Style(slotBox),
+				),
+			},
+			{
+				Priority: 1,
+				Child: WithSemantics(
+					NewSemantics().Role(RoleButton).Label("Extra").Build(),
+					Div().ID("cross-s2").Style(slotBox).Children(
+						Text("Extra"),
+						Overlay(OverlaySpec{
+							Position: &Point{X: 10, Y: 40},
+							Content: func(*Cx) Element {
+								return WithSemantics(
+									NewSemantics().Role(RoleButton).Label("OvAction").Build(),
+									Div().ID("cross-ov-btn").Style(NewStyle().Width(50).Height(20).Build()).Child(Text("Ov")),
+								)
+							},
+						}),
+					),
+				),
+			},
+		},
+		OverflowTrigger: WithSemantics(
+			NewSemantics().Role(RoleButton).Label("More").Build(),
+			Div().ID("cross-trig").Style(NewStyle().Width(20).Height(24).Build()),
+		),
+		State: st,
+	}).Style(NewStyle().WidthPercent(100).Height(30).Build())
+
+	hc := newOverflowHeadless(nil, row, 240, 100)
+	defer hc.Close()
+	// Enable AX export via official backfill so both SemanticTree and AXNode are verified by Oracle.
+	if hc.win.pipeline.tree.ensureAXExported() == nil {
+		t.Fatal("expected non-nil AXNode after ensureAXExported")
+	}
+
+	assertSemPresence := func(label string, present, absent []string) {
+		t.Helper()
+		semTree := hc.win.pipeline.tree.sem.tree
+		if semTree == nil {
+			t.Fatalf("%s: nil SemanticTree", label)
+		}
+		for _, id := range present {
+			if _, ok := semTree.Find(id); !ok {
+				t.Fatalf("%s: expected %q present in SemanticTree", label, id)
+			}
+		}
+		for _, id := range absent {
+			if _, ok := semTree.Find(id); ok {
+				t.Fatalf("%s: expected %q pruned from SemanticTree", label, id)
+			}
+		}
+	}
+
+	// 1. Wide (240px): all 3 slots + nested overlay visible; trigger collapsed.
+	if st.PeekHasOverflow() {
+		t.Fatalf("wide collapsed = %v, want nil", st.PeekCollapsed())
+	}
+	assertSemPresence("wide", []string{"cross-s0", "cross-s1", "cross-s2", "cross-ov-btn"}, []string{"cross-trig"})
+	assertOverflowVerifyOK(t, hc, "cross wide initial")
+
+	// 2. Narrow to 150px: slot 2 (with nested Overlay) collapses; slot 0, ScrollView slot 1, trigger visible.
+	hc.Resize(150, 100, 1)
+	if !slices.Equal(st.PeekCollapsed(), []int{2}) {
+		t.Fatalf("150px collapsed = %v, want [2]", st.PeekCollapsed())
+	}
+	assertSemPresence("narrow-150", []string{"cross-s0", "cross-s1", "cross-trig"}, []string{"cross-s2", "cross-ov-btn"})
+	assertOverflowVerifyOK(t, hc, "cross narrow 150px")
+
+	// 3. Narrow to 90px: ScrollView slot 1 + slot 2 both collapse; only slot 0 and trigger remain.
+	hc.Resize(90, 100, 1)
+	if !slices.Equal(st.PeekCollapsed(), []int{1, 2}) {
+		t.Fatalf("90px collapsed = %v, want [1 2]", st.PeekCollapsed())
+	}
+	assertSemPresence("narrow-90", []string{"cross-s0", "cross-trig"}, []string{"cross-s1", "cross-s2", "cross-ov-btn"})
+	assertOverflowVerifyOK(t, hc, "cross narrow 90px")
+
+	// 4. Widen back to 240px: ScrollView (syncScrollViewLayoutTree uses flagStyleHidden) and Overlay expand back.
+	hc.Resize(240, 100, 1)
+	if st.PeekHasOverflow() {
+		t.Fatalf("restore 240px collapsed = %v, want nil", st.PeekCollapsed())
+	}
+	assertSemPresence("restore-240", []string{"cross-s0", "cross-s1", "cross-s2", "cross-ov-btn"}, []string{"cross-trig"})
+	s1Info, err := hc.Inspect("cross-s1")
+	if err != nil || s1Info.Bounds.Width != 60 || s1Info.Bounds.Height != 24 {
+		t.Fatalf("restored ScrollView slot bounds = (%+v, %v), want 60x24", s1Info.Bounds, err)
+	}
+	assertOverflowVerifyOK(t, hc, "cross restore 240px")
+}

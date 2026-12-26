@@ -166,9 +166,11 @@ type inputRouter struct {
 	lastFlushedFullDirtySeq uint64
 	flush                   discreteFlushState
 
-	eventCxStack  [eventCxStackCap]Cx
-	eventEnvStack [eventCxStackCap][eventEnvStackCap]envScope
-	eventCxDepth  int
+	eventCxStack        [eventCxStackCap]Cx
+	eventEnvStack       [eventCxStackCap][eventEnvStackCap]envScope
+	eventActiveAppStack [eventCxStackCap]activeUIAppToken
+	eventActiveAppExtra []activeUIAppToken
+	eventCxDepth        int
 }
 
 func (r *inputRouter) resetHoverOwner() {
@@ -496,7 +498,7 @@ func treeWin(t *treeStore) *Window {
 }
 
 func buildFrozenInteractNode(tree *treeStore, n *RenderNode, now time.Time, usePrevBounds bool) frozenInteractNode {
-	bounds, boundsValid := nodeSnapshotBounds(n, usePrevBounds)
+	bounds, boundsValid := nodeSnapshotBounds(tree, n, usePrevBounds)
 	var onPtr PointerHandler
 	var wraps []PointerHandler
 	var onDrag DragHandler
@@ -516,26 +518,26 @@ func buildFrozenInteractNode(tree *treeStore, n *RenderNode, now time.Time, useP
 	}
 }
 
-func nodeSnapshotBounds(n *RenderNode, usePrevBounds bool) (Rect, bool) {
+func nodeSnapshotBounds(tree *treeStore, n *RenderNode, usePrevBounds bool) (Rect, bool) {
 	geom := eventGeometryNode(n)
 	if geom == nil {
 		return Rect{}, false
 	}
 	if usePrevBounds {
-		return geom.prevBounds, true
+		return nodePrevWindowBounds(geom)
 	}
 	if geom.flags&flagHidden != 0 {
 		return Rect{}, false
 	}
-	return geom.bounds, true
+	return nodeWindowBounds(tree, geom)
 }
 
-func nodeLiveBounds(n *RenderNode) (Rect, bool) {
+func nodeLiveBounds(tree *treeStore, n *RenderNode) (Rect, bool) {
 	geom := eventGeometryNode(n)
 	if geom == nil || geom.flags&flagHidden != 0 {
 		return Rect{}, false
 	}
-	return geom.bounds, true
+	return nodeWindowBounds(tree, geom)
 }
 
 func collectAncestors(n *RenderNode, buf *[nodeChainStackCap]*RenderNode) []*RenderNode {
@@ -613,10 +615,18 @@ func freezeOfflineNodeCx(tree *treeStore, n *RenderNode, now time.Time, bounds R
 func (r *inputRouter) pushEventCx(tree *treeStore, n *RenderNode, now time.Time) (*Cx, int) {
 	depth := r.eventCxDepth
 	r.eventCxDepth++
+	tok := pushActiveUIApp(treeApp(tree))
 	if depth < len(r.eventCxStack) {
+		r.eventActiveAppStack[depth] = tok
 		cx := &r.eventCxStack[depth]
 		populateNodeCx(cx, &r.eventEnvStack[depth], tree, n, now)
 		return cx, depth
+	}
+	extraIdx := depth - len(r.eventCxStack)
+	if extraIdx < len(r.eventActiveAppExtra) {
+		r.eventActiveAppExtra[extraIdx] = tok
+	} else {
+		r.eventActiveAppExtra = append(r.eventActiveAppExtra, tok)
 	}
 	cx := &Cx{}
 	populateNodeCx(cx, nil, tree, n, now)
@@ -624,10 +634,20 @@ func (r *inputRouter) pushEventCx(tree *treeStore, n *RenderNode, now time.Time)
 }
 
 func (r *inputRouter) popEventCx(depth int) {
+	var tok activeUIAppToken
 	if depth < len(r.eventCxStack) {
+		tok = r.eventActiveAppStack[depth]
+		r.eventActiveAppStack[depth] = activeUIAppToken{}
 		r.eventCxStack[depth] = Cx{}
 		clear(r.eventEnvStack[depth][:])
+	} else if extraIdx := depth - len(r.eventCxStack); extraIdx >= 0 && extraIdx < len(r.eventActiveAppExtra) {
+		tok = r.eventActiveAppExtra[extraIdx]
+		r.eventActiveAppExtra[extraIdx] = activeUIAppToken{}
+		if extraIdx == len(r.eventActiveAppExtra)-1 {
+			r.eventActiveAppExtra = r.eventActiveAppExtra[:extraIdx]
+		}
 	}
+	popActiveUIApp(tok)
 	if r.eventCxDepth > 0 {
 		r.eventCxDepth--
 	}
@@ -2036,7 +2056,7 @@ func (r *inputRouter) dispatchSinglePointer(id NodeID, ev PointerEvent) {
 
 func (r *inputRouter) invokeNodePointer(t *treeStore, n *RenderNode, ev PointerEvent) bool {
 	ic := n.cold.interact
-	bounds, valid := nodeLiveBounds(n)
+	bounds, valid := nodeLiveBounds(t, n)
 	ev.Target = n.id
 	if valid {
 		ev.TargetSize = Size{Width: bounds.Width, Height: bounds.Height}
@@ -2357,7 +2377,7 @@ func (r *inputRouter) freezeFallbackCx(id NodeID) *Cx {
 	now := r.eventNow()
 	if t != nil {
 		if n := t.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
-			bounds, valid := nodeLiveBounds(n)
+			bounds, valid := nodeLiveBounds(t, n)
 			return freezeOfflineNodeCx(t, n, now, bounds, valid)
 		}
 	}

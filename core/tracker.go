@@ -507,6 +507,7 @@ func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 		peekOp:      plan.peekOp,
 	}
 	t.evaluating = true
+	defer ctx.popActiveApp()
 	ctx.begin(guardApp)
 	completed := false
 	defer func() {
@@ -575,6 +576,7 @@ func (t *ReadTracker) Replace(parent ReadContext, fn func(rc ReadContext)) {
 		peekOp:      plan.peekOp,
 	}
 	t.evaluating = true
+	defer ctx.popActiveApp()
 	ctx.begin(plan.targetApp)
 	completed := false
 	defer func() {

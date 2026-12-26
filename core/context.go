@@ -231,12 +231,14 @@ type App struct {
 	theme                 *Theme
 	layoutDir             LayoutDirection
 	windows               []*Window
+	pendingImageUpdates   []pendingImageUpdate
 	postMu                sync.Mutex
 	alive                 bool
 	closedCh              chan struct{}
-	extPostQueue          []func()
+	extPostQueue          []extPostEntry
 	extDraining           bool
 	agentHooks            []agentHookEntry
+	clipboard             appClipboard
 	uiGID                 atomic.Uint64
 }
 
@@ -336,6 +338,7 @@ func (a *App) isBusyOrPending() bool {
 		a.batchDepth > 0 ||
 		a.flushingSelDepth > 0 ||
 		a.draining ||
+		len(a.pendingImageUpdates) > 0 ||
 		a.hasPendingPostWork() ||
 		a.hasPendingExternalPostOrDraining())
 }
@@ -446,6 +449,8 @@ func (a *App) withPhase(p framePhase, fn func()) {
 	if p == phaseVerifyReadOnly && a.effectivePhase() == phaseComputed && !a.isVerifyReadOnly() {
 		panic(lifecyclePhaseError{op: "App.withPhase", phase: phaseVerifyReadOnly.String()})
 	}
+	tok := pushActiveUIApp(a)
+	defer popActiveUIApp(tok)
 	prevPhase := a.phase
 	prevVRC := a.verifyCtx
 	a.phase = p
@@ -456,6 +461,7 @@ func (a *App) withPhase(p framePhase, fn func()) {
 	defer func() {
 		a.phase = prevPhase
 		a.verifyCtx = prevVRC
+		a.flushPendingImageUpdatesIfWritable()
 		a.exitDeferralScope(completed)
 	}()
 	fn()
@@ -484,6 +490,8 @@ func (a *App) withVerifyReadOnly(vrc *verifyReadContext, fn func()) {
 	} else {
 		targetVRC = &verifyReadContext{app: a}
 	}
+	tok := pushActiveUIApp(a)
+	defer popActiveUIApp(tok)
 	prevPhase := a.phase
 	prevVRC := a.verifyCtx
 	a.phase = phaseVerifyReadOnly
@@ -491,22 +499,26 @@ func (a *App) withVerifyReadOnly(vrc *verifyReadContext, fn func()) {
 	defer func() {
 		a.phase = prevPhase
 		a.verifyCtx = prevVRC
+		a.flushPendingImageUpdatesIfWritable()
 	}()
 	fn()
 }
 
-func (a *App) beginBatch() {
+func (a *App) beginBatch() activeUIAppToken {
 	if a == nil {
-		return
+		return activeUIAppToken{}
 	}
 	a.checkUIThread("App.Batch")
+	tok := pushActiveUIApp(a)
 	a.batchDepth++
+	return tok
 }
 
-func (a *App) endBatch(completed bool) {
+func (a *App) endBatch(completed bool, tok activeUIAppToken) {
 	if a == nil {
 		return
 	}
+	defer popActiveUIApp(tok)
 	a.batchDepth--
 	a.exitDeferralScope(completed)
 }
@@ -521,10 +533,10 @@ func (a *App) Batch(fn func()) {
 		fn()
 		return
 	}
-	a.beginBatch()
+	tok := a.beginBatch()
 	completed := false
 	defer func() {
-		a.endBatch(completed)
+		a.endBatch(completed, tok)
 	}()
 	fn()
 	completed = true
@@ -634,6 +646,8 @@ func (a *App) drainPost() {
 		return
 	}
 	a.checkUIThread("drainPost")
+	tok := pushActiveUIApp(a)
+	defer popActiveUIApp(tok)
 	a.postScheduled = false
 	if a.panicUnwindDepth > 0 {
 		return
@@ -954,7 +968,7 @@ func (cx *Cx) NodeBounds(id NodeID) (Rect, bool) {
 	if geom == nil || geom.flags&flagHidden != 0 || nodeInInactiveOverlay(geom) {
 		return Rect{}, false
 	}
-	return geom.bounds, true
+	return nodeWindowBounds(cx.tree, geom)
 }
 
 // CapturePointer requests explicit pointer capture for pointerID on target
@@ -1112,6 +1126,7 @@ type computedContext struct {
 	capturedApp  *App
 	parent       *computedContext
 	guardApp     *App
+	activeAppTok activeUIAppToken
 	prevVRC      *verifyReadContext
 	readOnly     bool
 	pushedVerify bool
@@ -1166,6 +1181,7 @@ func (c *computedContext) attachGuard(target *App) {
 		return
 	}
 	c.guardApp = target
+	c.activeAppTok = pushActiveUIApp(target)
 	target.computedDepth++
 	if c.isReadOnly() {
 		if vrc := c.activeVerifyCtx(); vrc != nil && target.verifyCtx != vrc {
@@ -1174,6 +1190,15 @@ func (c *computedContext) attachGuard(target *App) {
 			c.pushedVerify = true
 		}
 	}
+}
+
+func (c *computedContext) popActiveApp() {
+	if c == nil || !c.activeAppTok.pushed {
+		return
+	}
+	tok := c.activeAppTok
+	c.activeAppTok = activeUIAppToken{}
+	popActiveUIApp(tok)
 }
 
 func (c *computedContext) begin(initialGuardApp *App) {
@@ -1225,6 +1250,7 @@ func (c *computedContext) releaseGuard() *App {
 		c.pushedVerify = false
 	}
 	target.computedDepth--
+	target.flushPendingImageUpdatesIfWritable()
 	return target
 }
 
@@ -1335,6 +1361,14 @@ func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track
 		return ctx.app, nil, true, false
 	case *paintReadCtx:
 		if ctx == nil {
+			return nil, nil, false, true
+		}
+		if ctx.app.isVerifyReadOnly() {
+			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false
+		}
+		return ctx.app, nil, true, false
+	case *Painter:
+		if ctx == nil || !ctx.live() {
 			return nil, nil, false, true
 		}
 		if ctx.app.isVerifyReadOnly() {

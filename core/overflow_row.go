@@ -607,7 +607,7 @@ func (t *treeStore) reconcileOverflowRow(st *phase1State, elem *OverflowRowEleme
 	st.recordSeenOverflowState(elem.state, node.id)
 
 	if created {
-		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySummary)
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
 	t.syncNodeStyle(node, elem.style, elem.paint)
 
@@ -633,7 +633,7 @@ func (t *treeStore) reconcileOverflowRow(st *phase1State, elem *OverflowRowEleme
 		node.children = newChildren
 	}
 	if metaChanged || childrenChanged {
-		t.markDirty(node, dirtyLayout|dirtyPaint|dirtySummary)
+		t.markDirty(node, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
 	node.dirty &^= dirtyReconcile | subDirtyReconcile
 	return node
@@ -960,9 +960,9 @@ func notifyUnboundOverflowStates(app *App, unbound []unboundOverflowState, unwin
 		}
 	}
 	if unwinding {
-		app.beginBatch()
+		tok := app.beginBatch()
 		emit()
-		app.endBatch(false)
+		app.endBatch(false, tok)
 		app.flushOverflowStateWakes()
 		return
 	}

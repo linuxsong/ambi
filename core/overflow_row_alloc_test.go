@@ -110,15 +110,68 @@ func TestOverflowRowSteadyFrameZeroAllocs(t *testing.T) {
 			rendersBefore, pipe.counters.Renders, layoutsBefore, pipe.counters.Layouts, genBefore, pipe.tree.layout.Generation())
 	}
 
-	// 2. Same-partition viewport width tweak (105 <-> 108, still 2 items fit + 20 collapsed) -> 0 allocs/op.
+	// 2. Same-partition viewport width tweak (105 <-> 108, still 2 items fit + 20 collapsed):
+	//    (a) Full runSyncFrame net allocation delta vs an identical-topology plain Div baseline
+	//        must be 0 allocs/op (any fixed allocations belong exclusively to M1.5-a11y's
+	//        immutable SemanticTree snapshot rebuild on viewport/bounds change).
+	//    (b) Direct OverflowRow Phase 3a + 3d hot path (runLayoutPhase + commitOverflowStates)
+	//        must itself be strictly 0 allocs/op.
+	baseItemStyle := NewStyle().Width(40).Height(20).Shrink(0).Build()
+	baseTrigStyle := NewStyle().Width(20).Height(20).Shrink(0).Build()
+	baseHiddenItemStyle := NewStyle().Width(40).Height(20).Hidden(true).Build()
+	baseDivChildren := make([]Element, 0, itemCount+1)
+	for i := range itemCount {
+		if i < itemCount-collapsedGoal {
+			baseDivChildren = append(baseDivChildren, Div().Style(baseItemStyle))
+		} else {
+			baseDivChildren = append(baseDivChildren, Div().Style(baseHiddenItemStyle))
+		}
+	}
+	baseDivChildren = append(baseDivChildren, Div().Style(baseTrigStyle))
+	baseRows := make([]Element, 0, stateCount+1)
+	baseRows = append(baseRows, Div(baseDivChildren...).Style(NewStyle().Row().WidthPercent(100).Height(24).Build()))
+	for i := 1; i < stateCount; i++ {
+		baseRows = append(baseRows, Div(
+			Div().Style(baseItemStyle),
+			Div().Style(baseHiddenItemStyle),
+			Div().Style(baseTrigStyle),
+		).Style(NewStyle().Row().Width(65).Height(24).Build()))
+	}
+	baseSibPaint := NewState(float32(0.5))
+	baseRows = append(baseRows, Div().
+		Style(NewStyle().Width(40).Height(20).Background(ColorSurface).Build()).
+		Paint(PaintBindings{Opacity: baseSibPaint}))
+	baseRootEl := Column(baseRows...).Style(NewStyle().WidthPercent(100).HeightPercent(100).Build())
+	hcBase := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 baseRootEl,
+		Width:                105,
+		Height:               400,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hcBase.Close()
+	basePipe := hcBase.win.pipeline
+
 	for range 5 {
 		widthToggle = !widthToggle
 		w := float32(105)
 		if widthToggle {
 			w = 108
 		}
+		basePipe.runSyncFrame(baseRootEl, w, 400, 1)
 		pipe.runSyncFrame(rootEl, w, 400, 1)
 	}
+	baseWidthToggle := widthToggle
+	allocsBaseResize := testing.AllocsPerRun(50, func() {
+		baseWidthToggle = !baseWidthToggle
+		w := float32(105)
+		if baseWidthToggle {
+			w = 108
+		}
+		basePipe.runSyncFrame(baseRootEl, w, 400, 1)
+	})
 	allocsResize := testing.AllocsPerRun(50, func() {
 		widthToggle = !widthToggle
 		w := float32(105)
@@ -127,8 +180,37 @@ func TestOverflowRowSteadyFrameZeroAllocs(t *testing.T) {
 		}
 		pipe.runSyncFrame(rootEl, w, 400, 1)
 	})
-	if allocsResize != 0 {
-		t.Fatalf("same-partition width tweak allocs = %.2f, want 0", allocsResize)
+	if delta := allocsResize - allocsBaseResize; delta != 0 {
+		t.Fatalf("same-partition width tweak net OverflowRow allocs = %.2f (overflow=%.2f baseline=%.2f), want 0",
+			delta, allocsResize, allocsBaseResize)
+	}
+
+	rootNode := pipe.tree.rootNode()
+	for range 2 {
+		widthToggle = !widthToggle
+		w := float32(105)
+		if widthToggle {
+			w = 108
+		}
+		pipe.runLayoutPhase(rootNode, w, 400, 1, false)
+		pipe.commitOverflowStates(rootNode)
+	}
+	hotLayoutsBefore := pipe.counters.Layouts
+	allocsHotPath := testing.AllocsPerRun(50, func() {
+		widthToggle = !widthToggle
+		w := float32(105)
+		if widthToggle {
+			w = 108
+		}
+		pipe.runLayoutPhase(rootNode, w, 400, 1, false)
+		pipe.commitOverflowStates(rootNode)
+	})
+	if allocsHotPath != 0 {
+		t.Fatalf("OverflowRow Phase 3a+3d hot path allocs = %.2f, want 0", allocsHotPath)
+	}
+	if pipe.counters.Layouts <= hotLayoutsBefore {
+		t.Fatalf("expected Phase 3a layouts to run during hot-path alloc check: %d -> %d",
+			hotLayoutsBefore, pipe.counters.Layouts)
 	}
 	if got := states[0].PeekOverflowCount(); got != collapsedGoal {
 		t.Fatalf("states[0] collapsed drifted to %d, want %d", got, collapsedGoal)

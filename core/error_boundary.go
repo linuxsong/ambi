@@ -145,11 +145,17 @@ func isUncatchablePanic(v any) bool {
 	if _, ok := v.(oracleMismatchError); ok {
 		return true
 	}
+	if _, ok := v.(oracleCanvasRecordingDisabledError); ok {
+		return true
+	}
 	if lpe, ok := v.(interface{ isLifecyclePhaseError() bool }); ok && lpe.isLifecyclePhaseError() {
 		return true
 	}
 	if err, ok := v.(error); ok {
 		if _, ok := errors.AsType[oracleMismatchError](err); ok {
+			return true
+		}
+		if _, ok := errors.AsType[oracleCanvasRecordingDisabledError](err); ok {
 			return true
 		}
 		var lpe lifecyclePhaseError

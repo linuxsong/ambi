@@ -23,12 +23,18 @@ type pendingInputKind uint8
 const (
 	inputKindPointer pendingInputKind = iota + 1
 	inputKindKey
+	inputKindText
+	inputKindSemantic
+	inputKindWheel
 )
 
 type pendingInput struct {
-	kind    pendingInputKind
-	pointer PointerEvent
-	key     KeyEvent
+	kind     pendingInputKind
+	pointer  PointerEvent
+	key      KeyEvent
+	text     string
+	semantic semanticInput
+	wheel    WheelEvent
 }
 
 type discreteFlushState struct {
@@ -61,6 +67,7 @@ func (w *Window) wakeIfPendingDeferredWork() {
 	if w.pipeline.lifecycle.hasPostEvents() ||
 		w.input.hasPendingWork() ||
 		w.hasPendingFocusSettlement() ||
+		w.hasPendingScrollWork() ||
 		w.app.hasPendingOnErrors() ||
 		w.hasDueTimersNow() ||
 		w.pipeline.needsAnimationFrame() {
@@ -219,6 +226,25 @@ func (w *Window) sendPointer(ev PointerEvent) {
 	w.drainPendingInputsAtSafeExit()
 }
 
+func (w *Window) sendText(text string) {
+	if w == nil || w.closed || text == "" {
+		return
+	}
+	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.sendText")
+	r := &w.input
+	if !w.isVisibleActive() {
+		return
+	}
+	if !r.canAcceptSyncInput() {
+		r.enqueuePendingInput(pendingInput{kind: inputKindText, text: text})
+		return
+	}
+	if deferred := w.dispatchTextSync(text); deferred {
+		return
+	}
+	w.drainPendingInputsAtSafeExit()
+}
+
 func (w *Window) sendKey(ev KeyEvent) {
 	if !w.isVisibleActive() {
 		return
@@ -341,6 +367,12 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			deferred = w.dispatchPointerSync(ev.pointer)
 		case inputKindKey:
 			deferred = w.dispatchKeySync(ev.key)
+		case inputKindText:
+			deferred = w.dispatchTextSync(ev.text)
+		case inputKindSemantic:
+			_, deferred = w.dispatchSemanticSync(ev.semantic)
+		case inputKindWheel:
+			deferred = w.dispatchWheelSync(ev.wheel)
 		default:
 			continue
 		}
@@ -413,8 +445,10 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 	const fastLogicalDirty = dirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary
 	if r.lastFlushedFullDirtySeq != t.fullDirtySeq ||
 		t.ids.dirty ||
+		t.editableNeedsResolve ||
 		p.viewportChanged() ||
 		w.hasPendingFocusSettlement() ||
+		w.hasPendingScrollWork() ||
 		t.rootSub.state == computedDirty ||
 		(root != nil && root.dirty&fastLogicalDirty != 0) {
 		return true
@@ -465,7 +499,7 @@ func resolveOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 		} else {
 			ov.ovDirty &^= ovDirtySubReconcile
 		}
-		if ov.ovDirty == 0 && ov.pendingInhMask == 0 && !childHasOverlayDirty {
+		if ov.ovDirty&^ovDirtySemantics == 0 && ov.pendingInhMask == 0 && !childHasOverlayDirty {
 			n.dirty &^= subDirtyOverlay
 		}
 		return false

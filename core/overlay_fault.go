@@ -351,7 +351,7 @@ type faultModalCandidate struct {
 type faultModalCollector struct {
 	tree                *treeStore
 	items               []faultModalCandidate
-	inPhase1            bool
+	hasRecoveryTrack    bool
 	recoveredBoundaries []NodeID
 }
 
@@ -363,8 +363,8 @@ func (c *faultModalCollector) boundaryFaultModalActive(bn *RenderNode) bool {
 	if b == nil || b.faultModal == nil {
 		return false
 	}
-	if c.inPhase1 {
-		return !slices.Contains(c.recoveredBoundaries, bn.id)
+	if c.hasRecoveryTrack {
+		return b.failed || !slices.Contains(c.recoveredBoundaries, bn.id)
 	}
 	return b.failed
 }
@@ -546,7 +546,9 @@ func (c *faultModalCollector) scanSubtree(n *RenderNode, bn *RenderNode, scratch
 		c.addBoundary(n, n.boundaryCold().faultModal, 1)
 	}
 	for _, ch := range n.children {
-		c.scanSubtree(ch, bn, scratch)
+		if ch != nil && ch.parentPtr == n {
+			c.scanSubtree(ch, bn, scratch)
+		}
 	}
 }
 
@@ -584,11 +586,15 @@ func (c *faultModalCollector) finalize() *faultModalState {
 	return &out
 }
 
-func (t *treeStore) captureFaultModalFromRoots(bn *RenderNode, roots []*RenderNode, extraRoots []*RenderNode, capCtx faultModalCaptureCtx) *faultModalState {
+func (t *treeStore) captureFaultModalFromRoots(bn *RenderNode, roots []*RenderNode, extraRoots []*RenderNode, capCtx faultModalCaptureCtx, tx *presentRestartState) *faultModalState {
 	if t == nil || bn == nil {
 		return nil
 	}
 	col := faultModalCollector{tree: t}
+	if tx != nil {
+		col.hasRecoveryTrack = true
+		col.recoveredBoundaries = tx.recoveredFaultBoundaries
+	}
 	for _, r := range roots {
 		col.scanSubtree(r, bn, capCtx.scratch)
 	}
@@ -604,22 +610,24 @@ func (t *treeStore) captureFaultModalFromRoots(bn *RenderNode, roots []*RenderNo
 	return col.finalize()
 }
 
-func (t *treeStore) captureFaultModalFromPhase1(bn *RenderNode, oldChildren []*RenderNode, st *phase1State) *faultModalState {
+func (t *treeStore) captureFaultModalFromPhase1(bn *RenderNode, oldChildren []*RenderNode, st *phase1State, claimMark int) *faultModalState {
 	if t == nil || bn == nil {
 		return nil
 	}
-	col := faultModalCollector{
-		tree:     t,
-		inPhase1: true,
-	}
+	col := faultModalCollector{tree: t}
 	if st != nil {
+		col.hasRecoveryTrack = true
 		col.recoveredBoundaries = st.recoveredFaultBoundaries
 	}
 	for _, r := range oldChildren {
-		col.scanSubtree(r, bn, nil)
+		if r != nil && r.parentPtr == bn {
+			col.scanSubtree(r, bn, nil)
+		}
 	}
 	for _, r := range bn.children {
-		col.scanSubtree(r, bn, nil)
+		if r != nil && r.parentPtr == bn {
+			col.scanSubtree(r, bn, nil)
+		}
 	}
 	for _, ovID := range t.overlays {
 		ovNode := t.arena.resolve(ovID)
@@ -631,6 +639,11 @@ func (t *treeStore) captureFaultModalFromPhase1(bn *RenderNode, oldChildren []*R
 		}
 	}
 	if st != nil {
+		for _, u := range st.claimedOrder[claimMark:] {
+			if u != nil && u != bn && isDescendantOrSelf(u, bn) {
+				col.scanSubtree(u, bn, nil)
+			}
+		}
 		for _, r := range st.detachedRoots {
 			if r != nil && isDescendantOrSelf(r, bn) {
 				col.scanSubtree(r, bn, nil)
@@ -641,6 +654,14 @@ func (t *treeStore) captureFaultModalFromPhase1(bn *RenderNode, oldChildren []*R
 		col.addBoundary(bn, b.faultModal, 0)
 	}
 	return col.finalize()
+}
+
+func collectDirectOwnedPurgedFaultMeta(children []*RenderNode, owner *RenderNode, dst *purgedFaultMeta) {
+	for _, r := range children {
+		if r != nil && r.parentPtr == owner {
+			collectPurgedFaultMeta([]*RenderNode{r}, owner.id, nil, dst)
+		}
+	}
 }
 
 func appendUniqueNodeID(dst []NodeID, id NodeID) []NodeID {

@@ -889,15 +889,9 @@ func (p *framePipeline) clearTopologyBFaultDismiss(ov *overlayCold) {
 	}
 }
 
-func (p *framePipeline) forceDismissTopologyBOverlay(bn *RenderNode, b *errorBoundaryCold, ovNode *RenderNode, s *overlayScratch, tx *presentRestartState) {
+func (p *framePipeline) forceDismissTopologyBOverlay(b *errorBoundaryCold, ovNode *RenderNode, s *overlayScratch, tx *presentRestartState) {
 	b.faultModal.dismissPhase = faultDismissForced
 	p.deactivateOverlayCore(ovNode, overlayInactive, s, tx, false, true)
-	if len(bn.children) == 1 && bn.children[0] == ovNode {
-		bn.children = nil
-	} else {
-		bn.children = slices.DeleteFunc(bn.children, func(ch *RenderNode) bool { return ch == ovNode })
-	}
-	p.stageSubtreeUnmount([]*RenderNode{ovNode})
 	p.tree.ids.dirty = true
 	p.tree.actionsDirty = true
 	p.render.visualStale = true
@@ -917,8 +911,15 @@ func (p *framePipeline) handleOverlayFaultDismissGate(ovNode *RenderNode, ov *ov
 		if b == nil || b.faultModal == nil {
 			return false
 		}
-		if b.faultModal.dismissPhase == faultDismissPending || b.faultModal.dismissPhase == faultDismissForced {
-			p.forceDismissTopologyBOverlay(bn, b, ovNode, s, tx)
+		phase := b.faultModal.dismissPhase
+		if phase == faultDismissPending || (phase == faultDismissForced && (ov.state != overlayInactive || len(ovNode.children) > 0)) {
+			p.forceDismissTopologyBOverlay(b, ovNode, s, tx)
+			return true
+		}
+		if phase == faultDismissForced {
+			ov.ovDirty = 0
+			ov.pendingInhMask = 0
+			s.ovProcessed[ovNode.id] = struct{}{}
 			return true
 		}
 		return false
@@ -1217,12 +1218,16 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 	return true, false
 }
 
-func (p *framePipeline) recordSubtreeOverlayTombstones(roots []*RenderNode, s *overlayScratch, tx *presentRestartState) {
+func (p *framePipeline) recordSubtreeOverlayTombstones(roots []*RenderNode, excludeID NodeID, visited map[NodeID]struct{}, s *overlayScratch, tx *presentRestartState) {
 	var walk func(n *RenderNode)
 	walk = func(n *RenderNode) {
-		if n == nil || n.flags&flagDead != 0 {
+		if n == nil || n.flags&flagDead != 0 || n.id == excludeID {
 			return
 		}
+		if _, seen := visited[n.id]; seen {
+			return
+		}
+		visited[n.id] = struct{}{}
 		if gk := n.globalKey(); gk.Valid() {
 			p.recordOverlayTombstone(gk, s, tx)
 		}
@@ -1275,14 +1280,10 @@ func (p *framePipeline) rollbackOverlayBuild(localSt *phase1State, ovNode *Rende
 			p.recordOverlayTombstone(gk, s, tx)
 		}
 	}
-	p.recordSubtreeOverlayTombstones(inactiveDetached, s, tx)
-	for _, u := range localSt.claimedOrder {
-		if u != nil && u != ovNode {
-			if gk := u.globalKey(); gk.Valid() {
-				p.recordOverlayTombstone(gk, s, tx)
-			}
-		}
-	}
+	visited := make(map[NodeID]struct{}, len(oldChildren)+len(inactiveDetached)+len(localSt.claimedOrder))
+	p.recordSubtreeOverlayTombstones(oldChildren, ovNode.id, visited, s, tx)
+	p.recordSubtreeOverlayTombstones(inactiveDetached, ovNode.id, visited, s, tx)
+	p.recordSubtreeOverlayTombstones(localSt.claimedOrder, ovNode.id, visited, s, tx)
 	for _, u := range slices.Backward(localSt.claimedOrder) {
 		if u == nil || u == ovNode {
 			continue
@@ -1657,6 +1658,9 @@ func (p *framePipeline) deactivateOverlayCore(ovNode *RenderNode, state overlayS
 	if !preserveFaultDismiss {
 		ov.faultDismiss = faultDismissIdle
 		p.clearTopologyBFaultDismiss(ov)
+	}
+	if ov.faultBoundaryID.Valid() && ov.spec.content != nil {
+		ov.spec.content = makeLazyFaultModalFallbackContent(ov.faultBoundaryID)
 	}
 	ov.dismissedEpoch = 0
 	ov.dismissState = overlayDismissIdle

@@ -1856,16 +1856,12 @@ func buildFaultModalOverlayElement(bn *RenderNode, fm *faultModalState, contentF
 	}
 }
 
-func makeLazyFaultModalFallbackContent(ownerTree *treeStore, bnID NodeID) func(*Cx) Element {
+func makeLazyFaultModalFallbackContent(bnID NodeID) func(*Cx) Element {
 	return func(cx *Cx) Element {
 		if cx == nil || cx.tree == nil {
 			return nil
 		}
-		id := bnID
-		if cx.tree != ownerTree && cx.tree.arena.isVerifyArena {
-			id = cx.tree.verifyMainToRef[bnID]
-		}
-		bn := cx.tree.arena.resolve(id)
+		bn := cx.tree.arena.resolve(bnID)
 		b := bn.boundaryCold()
 		if bn == nil || bn.flags&flagDead != 0 || b == nil || b.fallback == nil {
 			return nil
@@ -1903,19 +1899,10 @@ func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, c
 	fbCx.readTarget = rec
 	if fm := b.faultModal; fm != nil {
 		switch fm.dismissPhase {
-		case faultDismissForced:
-			t.replaceSingleChild(st, bn, &fbCx, nil, parentMigrated, nodePath)
-			sub.commitRecord()
-			if t.canTrackAnim() {
-				t.anim.setReconcileMoving(bn.id, rec.stillMoving)
-			}
-			committed = true
-			bn.dirty &^= dirtyReconcile | subDirtyReconcile
-			return
-		case faultDismissPending:
-			// Defer Pending -> Forced until Phase 2 Style resolves flagHidden without running fallback.
-			// Use a lazy content provider so unhiding on a later Phase 2/3c-only frame rebuilds fresh fallback.
-			synth := buildFaultModalOverlayElement(bn, fm, makeLazyFaultModalFallbackContent(t, bn.id))
+		case faultDismissPending, faultDismissForced:
+			// Keep an empty synthetic overlay shell without invoking fallback so Phase 2/3c
+			// can observe ancestor flagHidden transitions and lazily rebuild on reappear.
+			synth := buildFaultModalOverlayElement(bn, fm, makeLazyFaultModalFallbackContent(bn.id))
 			t.replaceSingleChild(st, bn, &fbCx, synth, parentMigrated, nodePath)
 		default:
 			var el Element
@@ -1972,11 +1959,11 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 	var meta purgedFaultMeta
 	var survivingHostOvID NodeID
 	if !b.failed {
-		captured = t.captureFaultModalFromPhase1(bn, oldChildren, st)
+		captured = t.captureFaultModalFromPhase1(bn, oldChildren, st, claimMark)
 		if captured != nil || enclosingOverlay(bn) != nil {
 			survivingHostOvID = enclosingOverlayID(bn)
-			collectPurgedFaultMeta(oldChildren, bn.id, nil, &meta)
-			collectPurgedFaultMeta(bn.children, bn.id, nil, &meta)
+			collectDirectOwnedPurgedFaultMeta(oldChildren, bn, &meta)
+			collectDirectOwnedPurgedFaultMeta(bn.children, bn, &meta)
 			collectPurgedFaultMeta(st.claimedOrder[claimMark:], bn.id, nil, &meta)
 			for _, r := range st.detachedRoots[detachMark:] {
 				if r != nil && r != bn && isDescendantOrSelf(r, bn) {

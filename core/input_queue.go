@@ -454,11 +454,16 @@ func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 		n.dirty &^= subDirtyOverlay
 		return false
 	}
-	if ov.faultDismiss.isPendingOrRetrying() {
+	phase := faultDismissPhaseOf(t, n)
+	if phase.isPendingOrRetrying() {
 		return true
 	}
-	if ov.faultDismiss == faultDismissForced {
-		if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtySubReconcile) != 0 || nodeBuildSubNeedsRunSafe(n, t.app) {
+	if phase == faultDismissForced {
+		if ov.faultBoundaryID.Valid() {
+			if ov.ovDirty&ovDirtySpec != 0 || ov.state != overlayInactive || len(n.children) > 0 {
+				return true
+			}
+		} else if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtySubReconcile) != 0 || nodeBuildSubNeedsRunSafe(n, t.app) {
 			return true
 		}
 		ov.ovDirty = 0

@@ -121,7 +121,7 @@ func (p *framePipeline) recoverBoundaryTx(
 		p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
 		p.win.ensurePreFrameFocusSnapshot(p.tree)
 	}
-	captured := p.tree.captureFaultModalFromRoots(bn, bn.children, nil, capCtx)
+	captured := p.tree.captureFaultModalFromRoots(bn, bn.children, nil, capCtx, tx)
 	if tx != nil && (captured != nil || enclosingOverlay(bn) != nil) {
 		survivingHostOvID := enclosingOverlayID(bn)
 		var meta purgedFaultMeta

@@ -1,0 +1,290 @@
+{
+  "schema_version": 1,
+  "oracle_status": "pending_msvc_ci",
+  "pointer_size": 8,
+  "slots": {
+    "ID3D10Blob.GetBufferPointer": 3,
+    "ID3D10Blob.GetBufferSize": 4,
+    "ID3D11Device.CheckFeatureSupport": 33,
+    "ID3D11Device.CheckFormatSupport": 29,
+    "ID3D11Device.CreateBlendState": 20,
+    "ID3D11Device.CreateBuffer": 3,
+    "ID3D11Device.CreateDepthStencilState": 21,
+    "ID3D11Device.CreateInputLayout": 11,
+    "ID3D11Device.CreatePixelShader": 15,
+    "ID3D11Device.CreateRasterizerState": 22,
+    "ID3D11Device.CreateRenderTargetView": 9,
+    "ID3D11Device.CreateSamplerState": 23,
+    "ID3D11Device.CreateShaderResourceView": 7,
+    "ID3D11Device.CreateTexture2D": 5,
+    "ID3D11Device.CreateVertexShader": 12,
+    "ID3D11Device.GetDeviceRemovedReason": 39,
+    "ID3D11Device.GetFeatureLevel": 37,
+    "ID3D11Device.GetImmediateContext": 40,
+    "ID3D11Device4.RegisterDeviceRemovedEvent": 65,
+    "ID3D11Device4.UnregisterDeviceRemoved": 66,
+    "ID3D11Device5.CreateFence": 68,
+    "ID3D11DeviceContext.ClearRenderTargetView": 50,
+    "ID3D11DeviceContext.CopyResource": 47,
+    "ID3D11DeviceContext.CopySubresourceRegion": 46,
+    "ID3D11DeviceContext.DrawInstanced": 21,
+    "ID3D11DeviceContext.Flush": 111,
+    "ID3D11DeviceContext.IASetInputLayout": 17,
+    "ID3D11DeviceContext.IASetPrimitiveTopology": 24,
+    "ID3D11DeviceContext.IASetVertexBuffers": 18,
+    "ID3D11DeviceContext.Map": 14,
+    "ID3D11DeviceContext.OMSetBlendState": 35,
+    "ID3D11DeviceContext.OMSetDepthStencilState": 36,
+    "ID3D11DeviceContext.OMSetRenderTargets": 33,
+    "ID3D11DeviceContext.PSSetSamplers": 10,
+    "ID3D11DeviceContext.PSSetShader": 9,
+    "ID3D11DeviceContext.PSSetShaderResources": 8,
+    "ID3D11DeviceContext.RSSetScissorRects": 45,
+    "ID3D11DeviceContext.RSSetState": 43,
+    "ID3D11DeviceContext.RSSetViewports": 44,
+    "ID3D11DeviceContext.Unmap": 15,
+    "ID3D11DeviceContext.UpdateSubresource": 48,
+    "ID3D11DeviceContext.VSSetConstantBuffers": 7,
+    "ID3D11DeviceContext.VSSetShader": 11,
+    "ID3D11DeviceContext4.Signal": 147,
+    "ID3D11DeviceContext4.Wait": 148,
+    "ID3D11Fence.GetCompletedValue": 8,
+    "ID3D11Fence.SetEventOnCompletion": 9,
+    "IDCompositionDesktopDevice.Commit": 3,
+    "IDCompositionDesktopDevice.CreateTargetForHwnd": 24,
+    "IDCompositionDesktopDevice.CreateVisual": 6,
+    "IDCompositionDevice.Commit": 3,
+    "IDCompositionDevice.CreateTargetForHwnd": 6,
+    "IDCompositionDevice.CreateVisual": 7,
+    "IDCompositionTarget.SetRoot": 3,
+    "IDCompositionVisual.SetContent": 15,
+    "IDXGIAdapter1.GetDesc1": 10,
+    "IDXGIDevice.GetAdapter": 7,
+    "IDXGIFactory.MakeWindowAssociation": 8,
+    "IDXGIFactory1.EnumAdapters1": 12,
+    "IDXGIFactory2.CreateSwapChainForComposition": 24,
+    "IDXGIFactory2.CreateSwapChainForHwnd": 15,
+    "IDXGIFactory4.EnumWarpAdapter": 27,
+    "IDXGIFactory6.EnumAdapterByGpuPreference": 29,
+    "IDXGISwapChain.ResizeBuffers": 13,
+    "IDXGISwapChain1.Present1": 22,
+    "IUnknown.QueryInterface": 0,
+    "IUnknown.Release": 2
+  },
+  "structs": {
+    "D3D11_BLEND_DESC": {
+      "size": 264,
+      "offsets": {
+        "AlphaToCoverageEnable": 0,
+        "IndependentBlendEnable": 4,
+        "RenderTarget": 8
+      }
+    },
+    "D3D11_BOX": {
+      "size": 24,
+      "offsets": {
+        "back": 20,
+        "bottom": 16,
+        "front": 8,
+        "left": 0,
+        "right": 12,
+        "top": 4
+      }
+    },
+    "D3D11_BUFFER_DESC": {
+      "size": 24,
+      "offsets": {
+        "BindFlags": 8,
+        "ByteWidth": 0,
+        "CPUAccessFlags": 12,
+        "MiscFlags": 16,
+        "StructureByteStride": 20,
+        "Usage": 4
+      }
+    },
+    "D3D11_DEPTH_STENCILOP_DESC": {
+      "size": 16,
+      "offsets": {
+        "StencilDepthFailOp": 4,
+        "StencilFailOp": 0,
+        "StencilFunc": 12,
+        "StencilPassOp": 8
+      }
+    },
+    "D3D11_DEPTH_STENCIL_DESC": {
+      "size": 52,
+      "offsets": {
+        "BackFace": 36,
+        "DepthEnable": 0,
+        "DepthFunc": 8,
+        "FrontFace": 20
+      }
+    },
+    "D3D11_FEATURE_DATA_D3D11_OPTIONS": {
+      "size": 56,
+      "offsets": {
+        "ConstantBufferOffsetting": 28,
+        "ConstantBufferPartialUpdate": 24
+      }
+    },
+    "D3D11_INPUT_ELEMENT_DESC": {
+      "size": 32,
+      "offsets": {
+        "AlignedByteOffset": 20,
+        "Format": 12,
+        "InputSlot": 16,
+        "InputSlotClass": 24,
+        "InstanceDataStepRate": 28,
+        "SemanticIndex": 8,
+        "SemanticName": 0
+      }
+    },
+    "D3D11_MAPPED_SUBRESOURCE": {
+      "size": 16,
+      "offsets": {
+        "DepthPitch": 12,
+        "RowPitch": 8,
+        "pData": 0
+      }
+    },
+    "D3D11_RASTERIZER_DESC": {
+      "size": 40,
+      "offsets": {
+        "CullMode": 4,
+        "DepthClipEnable": 24,
+        "FillMode": 0,
+        "ScissorEnable": 28
+      }
+    },
+    "D3D11_RECT": {
+      "size": 16,
+      "offsets": {
+        "bottom": 12,
+        "left": 0,
+        "right": 8,
+        "top": 4
+      }
+    },
+    "D3D11_RENDER_TARGET_BLEND_DESC": {
+      "size": 32,
+      "offsets": {
+        "BlendEnable": 0,
+        "BlendOp": 12,
+        "BlendOpAlpha": 24,
+        "DestBlend": 8,
+        "DestBlendAlpha": 20,
+        "RenderTargetWriteMask": 28,
+        "SrcBlend": 4,
+        "SrcBlendAlpha": 16
+      }
+    },
+    "D3D11_RENDER_TARGET_VIEW_DESC": {
+      "size": 20,
+      "offsets": {
+        "Format": 0,
+        "Texture2D": 8,
+        "ViewDimension": 4
+      }
+    },
+    "D3D11_SAMPLER_DESC": {
+      "size": 52,
+      "offsets": {
+        "AddressU": 4,
+        "ComparisonFunc": 24,
+        "Filter": 0,
+        "MaxAnisotropy": 20,
+        "MaxLOD": 48
+      }
+    },
+    "D3D11_SHADER_RESOURCE_VIEW_DESC": {
+      "size": 24,
+      "offsets": {
+        "Format": 0,
+        "Texture2D": 8,
+        "ViewDimension": 4
+      }
+    },
+    "D3D11_SUBRESOURCE_DATA": {
+      "size": 16,
+      "offsets": {
+        "SysMemPitch": 8,
+        "SysMemSlicePitch": 12,
+        "pSysMem": 0
+      }
+    },
+    "D3D11_TEXTURE2D_DESC": {
+      "size": 44,
+      "offsets": {
+        "ArraySize": 12,
+        "BindFlags": 32,
+        "CPUAccessFlags": 36,
+        "Format": 16,
+        "Height": 4,
+        "MipLevels": 8,
+        "MiscFlags": 40,
+        "SampleDesc": 20,
+        "Usage": 28,
+        "Width": 0
+      }
+    },
+    "D3D11_VIEWPORT": {
+      "size": 24,
+      "offsets": {
+        "Height": 12,
+        "MaxDepth": 20,
+        "MinDepth": 16,
+        "TopLeftX": 0,
+        "TopLeftY": 4,
+        "Width": 8
+      }
+    },
+    "DXGI_ADAPTER_DESC1": {
+      "size": 312,
+      "offsets": {
+        "AdapterLuid": 296,
+        "Description": 0,
+        "DeviceId": 260,
+        "Flags": 304,
+        "VendorId": 256
+      }
+    },
+    "DXGI_SAMPLE_DESC": {
+      "size": 8,
+      "offsets": {
+        "Count": 0,
+        "Quality": 4
+      }
+    },
+    "LUID": {
+      "size": 8,
+      "offsets": {
+        "HighPart": 4,
+        "LowPart": 0
+      }
+    }
+  },
+  "iids": {
+    "ID3D11Device5": "8ffde202-a0e7-45df-9e01-e837801b5ea0",
+    "ID3D11DeviceContext4": "917600da-f58c-4c33-98d8-3e15b390fa24",
+    "ID3D11Fence": "affde9d1-1df7-4bb7-8a34-0f46251dab80",
+    "IDCompositionDesktopDevice": "5f4633fe-1e08-4cb8-8c75-ce24333f5602",
+    "IDCompositionDevice": "c37ea93a-e7aa-450d-b16f-9746cb0407f3",
+    "IDCompositionDevice2": "75f6468d-1b8e-447c-9bc6-75fea80b5b25",
+    "IDCompositionTarget": "eacdd04c-117e-4e17-88f4-d1b12b0e3d89",
+    "IDCompositionVisual": "4d93059d-097b-4651-9a60-f0f25116e2f3",
+    "IDXGIAdapter1": "29038f61-3839-4626-91fd-086879011a05",
+    "IDXGIDevice": "54ec77fa-1377-44e6-8c32-88fd5f44c84c",
+    "IDXGIFactory2": "50c83a1c-e072-4c48-87b0-3630fa36a6d0",
+    "IDXGIFactory4": "1bc6ea02-ef36-464f-bf0c-21ca39e5168a",
+    "IDXGIFactory6": "c1b6694f-ff09-44a9-b03c-77900a0a1d17",
+    "IDXGISwapChain1": "790a45f7-0d42-4876-983a-0a55cfe6f4aa",
+    "IUnknown": "00000000-0000-0000-c000-000000000046"
+  },
+  "constants": {
+    "D3D11_CREATE_DEVICE_BGRA_SUPPORT": 32,
+    "D3D11_FEATURE_D3D11_OPTIONS": 5,
+    "D3D11_SDK_VERSION": 7,
+    "D3DCOMPILER_STRIP_FLAGS_MASK": 11,
+    "D3DCOMPILE_OPTIMIZATION_LEVEL3": 32768
+  }
+}

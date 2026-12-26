@@ -1,0 +1,126 @@
+package main
+
+import (
+	goparser "go/parser"
+	gotoken "go/token"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func TestCOMInterfaceHierarchyAndWhitelist(t *testing.T) {
+	byName := make(map[string]comInterfaceSpec, len(comInterfaces))
+	for _, spec := range comInterfaces {
+		if _, dup := byName[spec.name]; dup {
+			t.Fatalf("duplicate interface spec %s", spec.name)
+		}
+		if spec.parent == "" {
+			if spec.ownMethods != spec.totalSlots {
+				t.Fatalf("root interface %s own=%d != total=%d", spec.name, spec.ownMethods, spec.totalSlots)
+			}
+		} else {
+			parent, ok := byName[spec.parent]
+			if !ok {
+				t.Fatalf("interface %s references unknown parent %s", spec.name, spec.parent)
+			}
+			if parent.totalSlots+spec.ownMethods != spec.totalSlots {
+				t.Fatalf("interface %s slots mismatch: parent(%d)+own(%d) != total(%d)",
+					spec.name, parent.totalSlots, spec.ownMethods, spec.totalSlots)
+			}
+		}
+		byName[spec.name] = spec
+	}
+
+	seen := make(map[string]bool, len(comABIWhitelist))
+	for _, m := range comABIWhitelist {
+		if seen[m.key()] {
+			t.Fatalf("duplicate whitelist entry %s", m.key())
+		}
+		seen[m.key()] = true
+		iface, ok := byName[m.iface]
+		if !ok {
+			t.Fatalf("whitelist method %s references unknown interface %s", m.key(), m.iface)
+		}
+		if m.slot < 0 || m.slot >= iface.totalSlots {
+			t.Fatalf("whitelist method %s slot=%d out of range [0,%d)", m.key(), m.slot, iface.totalSlots)
+		}
+		if m.allowed && (m.hasScalarFloat || m.hasByValStruct) {
+			t.Fatalf("allowed method %s violates no-scalar-float / no-byval-struct rule", m.key())
+		}
+		if m.allowed && !m.oracleVerified {
+			t.Fatalf("allowed method %s must be oracleVerified", m.key())
+		}
+		if (m.method == "SetOffsetX" || m.method == "SetOffsetY") && m.allowed {
+			t.Fatalf("scalar-float method %s must stay forbidden", m.key())
+		}
+	}
+	if len(expectedStructs) != 20 {
+		t.Fatalf("expectedStructs len=%d, want 20", len(expectedStructs))
+	}
+}
+
+func TestABIOracleSnapshot(t *testing.T) {
+	snap, err := loadEmbeddedABIOracleSnapshot()
+	if err != nil {
+		t.Fatalf("loadEmbeddedABIOracleSnapshot: %v", err)
+	}
+	allowPending := os.Getenv("AMBI_ALLOW_PENDING_ABI_ORACLE") == "1"
+	if err := validateABIOracleSnapshot(snap, allowPending); err != nil {
+		t.Fatalf("validateABIOracleSnapshot(allowPending=%v): %v", allowPending, err)
+	}
+
+	// Verify strict mode rejects pending_msvc_ci snapshots unconditionally.
+	pendingCopy := *snap
+	pendingCopy.OracleStatus = "pending_msvc_ci"
+	if err := validateABIOracleSnapshot(&pendingCopy, false); err == nil {
+		t.Fatal("expected validateABIOracleSnapshot to reject pending_msvc_ci without opt-in")
+	}
+}
+
+func TestPackageImportBoundaries(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	fset := gotoken.NewFileSet()
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", name, err)
+		}
+		isWindowsOnly := strings.HasSuffix(name, "_windows.go") ||
+			strings.HasSuffix(name, "_windows_test.go") ||
+			strings.Contains(string(src[:min(len(src), 160)]), "//go:build windows")
+
+		file, err := goparser.ParseFile(fset, name, src, goparser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("ParseFile(%s): %v", name, err)
+		}
+		for _, imp := range file.Imports {
+			path, err := strconv.Unquote(imp.Path.Value)
+			if err != nil {
+				t.Fatalf("Unquote(%s): %v", name, err)
+			}
+			isStdlib := !strings.Contains(path, ".")
+			if isWindowsOnly {
+				if !isStdlib && path != "golang.org/x/sys/windows" {
+					t.Fatalf("%s imports disallowed package %q", name, path)
+				}
+				continue
+			}
+			if !isStdlib {
+				t.Fatalf("non-Windows file %s imports non-stdlib package %q", name, path)
+			}
+		}
+	}
+	// Spot-check that forbidden production packages are absent from whitelist keys.
+	if slices.Contains(sortedAlwaysRequiredSlotKeys(), "IDCompositionVisual.SetOffsetX") {
+		t.Fatal("SetOffsetX must never be required")
+	}
+}

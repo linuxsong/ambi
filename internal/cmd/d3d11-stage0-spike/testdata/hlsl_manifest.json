@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "expected_wgsl_sha256": "7f0acc09d9926d4d523c44ee2a547bb4a6f4f867ed240b48084a2d8174f964ea",
+  "expected_spirv_sha256": "4ebf0f1a1df8f6fa118f2dc7864eceb05922462e1f923f369af7de3525a31216",
+  "spirv_cross_revision": "Git commit:  Timestamp: 2026-12-02T10:34:39",
+  "spirv_cross_binary_sha256": "06aa7f4bfe144d275a13f1c359beacb4043d7fd2361d31c363376b7b55ebadf3",
+  "spirv_cross_args": [
+    "-",
+    "--hlsl",
+    "--shader-model",
+    "50"
+  ],
+  "modules": [
+    {
+      "stage": "fragment",
+      "entry": "fs_atlas",
+      "file": "fragment_fs_atlas.hlsl",
+      "sha256": "8fa2e5d095be59d53149907022be18080ba445419b3d5a5a88b17b573b592e06",
+      "registers": [
+        "t0"
+      ]
+    },
+    {
+      "stage": "fragment",
+      "entry": "fs_glyph",
+      "file": "fragment_fs_glyph.hlsl",
+      "sha256": "3241ff1d515dda9c4786e2b8b34f31363147c969d053c901bd76383d7a38fa63",
+      "registers": [
+        "t0",
+        "t1"
+      ]
+    },
+    {
+      "stage": "fragment",
+      "entry": "fs_grad_mask",
+      "file": "fragment_fs_grad_mask.hlsl",
+      "sha256": "b9b11a0d87dae7591ed3741b865f40f9f4bf1fe5e00b89d4dec19564dc51ea60",
+      "registers": [
+        "t0",
+        "t1"
+      ]
+    },
+    {
+      "stage": "fragment",
+      "entry": "fs_image",
+      "file": "fragment_fs_image.hlsl",
+      "sha256": "b99b97ed6eb9559033cbe87d218a3d5bd216828b7cbbd51d98ec1469129105a7",
+      "registers": [
+        "s1",
+        "t0",
+        "t1"
+      ]
+    },
+    {
+      "stage": "fragment",
+      "entry": "fs_layer",
+      "file": "fragment_fs_layer.hlsl",
+      "sha256": "e8f0ea4c4ebdce122ecae73549ace7f64e84df79554c7d038fd9a668e3a9b4fe",
+      "registers": [
+        "s1",
+        "t0",
+        "t1"
+      ]
+    },
+    {
+      "stage": "fragment",
+      "entry": "fs_quad",
+      "file": "fragment_fs_quad.hlsl",
+      "sha256": "a2759df2bb955cba7fc6824249f89b9c123f48c7d51e31d33ab698684a15a895",
+      "registers": [
+        "t1"
+      ]
+    },
+    {
+      "stage": "fragment",
+      "entry": "fs_shadow",
+      "file": "fragment_fs_shadow.hlsl",
+      "sha256": "cdb70a30b73e0b8dca0d461d9d35544127c19c7d9fdbabefd0b4ca4b436c900b",
+      "registers": [
+        "t1"
+      ]
+    },
+    {
+      "stage": "vertex",
+      "entry": "vs_glyph",
+      "file": "vertex_vs_glyph.hlsl",
+      "sha256": "901ab60ce0fbd5d2eb5956cad62a6243747dc465b44ec378596321e044a32cff",
+      "registers": [
+        "b0"
+      ],
+      "attr_count": 3
+    },
+    {
+      "stage": "vertex",
+      "entry": "vs_grad_mask",
+      "file": "vertex_vs_grad_mask.hlsl",
+      "sha256": "f0b8fd2c655346be507e3b4895c0360fb262bfa6a4c8527516db292029e4b933",
+      "registers": [
+        "b0"
+      ],
+      "attr_count": 5
+    },
+    {
+      "stage": "vertex",
+      "entry": "vs_image",
+      "file": "vertex_vs_image.hlsl",
+      "sha256": "0e16f6547410fa45487d839cd4903d0c36e026778a6ff090c83e959f00777a90",
+      "registers": [
+        "b0"
+      ],
+      "attr_count": 6
+    },
+    {
+      "stage": "vertex",
+      "entry": "vs_layer",
+      "file": "vertex_vs_layer.hlsl",
+      "sha256": "9bf2c5f4203308c55d634d967252548af6732f61d39eaf4b7a19b3d48dd818fc",
+      "registers": [
+        "b0"
+      ],
+      "attr_count": 5
+    },
+    {
+      "stage": "vertex",
+      "entry": "vs_quad",
+      "file": "vertex_vs_quad.hlsl",
+      "sha256": "0b5b80725fbd401561e1aef90bcb39ca87d70bae7bf47f1ce49d522720cb6801",
+      "registers": [
+        "b0"
+      ],
+      "attr_count": 6
+    },
+    {
+      "stage": "vertex",
+      "entry": "vs_shadow",
+      "file": "vertex_vs_shadow.hlsl",
+      "sha256": "80a84864946871d3e5bf49b18f0f2ac2e2102aff4311da9a87be8ef2c8564529",
+      "registers": [
+        "b0"
+      ],
+      "attr_count": 4
+    }
+  ]
+}

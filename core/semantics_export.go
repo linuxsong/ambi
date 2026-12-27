@@ -150,8 +150,8 @@ func parseSemanticActionOp(op string) (semActionMask, bool) {
 // semanticActionAllowed is the sole action-level eligibility source of truth
 // shared by computeNodeSemanticActions, SemNode.Actions, AXNode.Actions, and
 // performSemanticAction/dispatchSemanticAction (D4469, ADR-004:47,54).
-func semanticActionAllowed(n *RenderNode, op semActionMask) bool {
-	if n == nil || op == 0 || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(n) {
+func semanticActionAllowed(t *treeStore, n *RenderNode, op semActionMask) bool {
+	if n == nil || op == 0 || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(t, n) {
 		return false
 	}
 	var readOnly, busy bool
@@ -181,7 +181,7 @@ func hasActivateHandler(n *RenderNode) bool {
 	return false
 }
 
-func computeNodeSemanticActions(n *RenderNode, role SemanticRole) semActionMask {
+func computeNodeSemanticActions(t *treeStore, n *RenderNode, role SemanticRole) semActionMask {
 	if n == nil {
 		return 0
 	}
@@ -224,7 +224,7 @@ func computeNodeSemanticActions(n *RenderNode, role SemanticRole) semActionMask 
 	}
 	var out semActionMask
 	for bit := semActionMask(1); bit <= semActContextMenu; bit <<= 1 {
-		if raw&bit != 0 && semanticActionAllowed(n, bit) {
+		if raw&bit != 0 && semanticActionAllowed(t, n, bit) {
 			out |= bit
 		}
 	}
@@ -947,9 +947,9 @@ func resolveActiveDescendantID(t *treeStore, ref *Ref) string {
 	return t.ids.semIDByNode[target.id]
 }
 
-func overlaySemAncCtx(ovNode *RenderNode) semAncCtx {
+func overlaySemAncCtx(t *treeStore, ovNode *RenderNode) semAncCtx {
 	return semAncCtx{
-		blockedByOverlay: nodeBlockedByOverlay(ovNode),
+		blockedByOverlay: nodeBlockedByOverlay(t, ovNode),
 	}
 }
 
@@ -1086,7 +1086,7 @@ func (b *semBuilder) exportOverlayLayer(ovNode *RenderNode, dst *[]semEntry) {
 		clearPrunedSemanticsDirty(b.tree, ovNode, semPruneHidden)
 		return
 	}
-	anc := overlaySemAncCtx(ovNode)
+	anc := overlaySemAncCtx(b.tree, ovNode)
 	for _, ch := range ovNode.children {
 		out := b.exportNode(ch, anc)
 		if out != nil && len(out.items) > 0 {
@@ -1242,7 +1242,7 @@ func (b *semBuilder) buildExportedOut(
 		return out
 	}
 
-	sn := buildSemNode(n, semID, expRole, activeDescID, childEntries)
+	sn := buildSemNode(b.tree, n, semID, expRole, activeDescID, childEntries)
 	semH := b.computeSemHash(sn, childEntries)
 	axH := b.computeAXHash(sn, childEntries)
 	var ax *platform.AXNode
@@ -1298,7 +1298,7 @@ func semChildrenMatch(oldSem []*semNode, oldAX *platform.AXNode, next []semEntry
 	return true
 }
 
-func buildSemNode(n *RenderNode, semID string, expRole SemanticRole, activeDescID string, childEntries []semEntry) *semNode {
+func buildSemNode(t *treeStore, n *RenderNode, semID string, expRole SemanticRole, activeDescID string, childEntries []semEntry) *semNode {
 	role := expRole
 	if role == RoleNone {
 		role = RoleGroup
@@ -1314,7 +1314,7 @@ func buildSemNode(n *RenderNode, semID string, expRole SemanticRole, activeDescI
 		role:               role,
 		bounds:             n.bounds,
 		activeDescendantID: activeDescID,
-		actionMask:         computeNodeSemanticActions(n, role),
+		actionMask:         computeNodeSemanticActions(t, n, role),
 	}
 	applySemNodeBaseFlags(sn, n, spec)
 	applySemNodeTextAndProps(sn, n, spec, role)
@@ -1673,7 +1673,7 @@ func (p *framePipeline) runSemanticsExportPhase(root *RenderNode, width, height 
 	}
 	var topEntries []semEntry
 	if root != nil {
-		if rootOut := b.exportNode(root, semAncCtx{}); rootOut != nil && len(rootOut.items) > 0 {
+		if rootOut := b.exportNode(root, semAncCtx{blockedByOverlay: activeModalNode(t) != nil}); rootOut != nil && len(rootOut.items) > 0 {
 			topEntries = append(topEntries, rootOut.items...)
 		}
 		for _, ovID := range t.overlays {

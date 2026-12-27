@@ -47,6 +47,8 @@ func (w *Window) dispatchWheelSync(ev WheelEvent) (deferred bool) {
 		r.pushFrontPendingInput(in)
 		return true
 	}
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
 	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
@@ -122,7 +124,7 @@ func (w *Window) dispatchWheelEvent(ev WheelEvent) {
 	chain := fillSameLayerChain(buf[:0], hit)
 	for _, id := range slices.Backward(chain) {
 		n := t.arena.resolve(id)
-		if !nodeEligibleForPointer(n) {
+		if !nodeEligibleForPointer(t, n) {
 			continue
 		}
 		if r.invokeNodeWheel(t, n, ev) || r.dispatchRevoked() {
@@ -142,7 +144,7 @@ func (w *Window) dispatchWheelEvent(ev WheelEvent) {
 			return
 		}
 		n := t.arena.resolve(id)
-		if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || n.flags&flagScrollable == 0 || nodeBlockedByOverlay(n) {
+		if n == nil || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || n.flags&flagScrollable == 0 || nodeBlockedByOverlay(t, n) {
 			continue
 		}
 		sc := n.scrollCold()

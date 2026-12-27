@@ -12,19 +12,20 @@ const invalidLayoutID = layout.NodeID(^uint32(0))
 type dirtyFlags uint16
 
 const (
-	dirtyReconcile    dirtyFlags = 1 << iota // Phase 1: reconcile subtree
-	subDirtyReconcile                        // Phase 1: descendant needs reconcile
-	dirtyStyle                               // Phase 2: recompute style and inherited context
-	subDirtyStyle                            // Phase 2: descendant needs style
-	dirtyLayout                              // Phase 3: relayout subtree
-	subDirtyLayout                           // Phase 3: descendant needs layout
-	dirtyPaint                               // Phase 4a: repaint node
-	subDirtyPaint                            // Phase 4a: descendant needs paint
-	dirtySemantics                           // Phase 4b: rebuild semantics export
-	dirtySummary                             // Phase 3d: recompute subtree summary
-	subDirtySummary                          // Phase 3d: descendant needs summary
-	subDirtyOverlay                          // Phase 3c: descendant overlay has pending work
-	subDirtySemantics                        // Phase 4b: descendant needs semantics export
+	dirtyReconcile      dirtyFlags = 1 << iota // Phase 1: reconcile subtree
+	subDirtyReconcile                          // Phase 1: descendant needs reconcile
+	dirtyStyle                                 // Phase 2: recompute style and inherited context
+	subDirtyStyle                              // Phase 2: descendant needs style
+	dirtyLayout                                // Phase 3: relayout subtree
+	subDirtyLayout                             // Phase 3: descendant needs layout
+	dirtyPaint                                 // Phase 4a: repaint node
+	subDirtyPaint                              // Phase 4a: descendant needs paint
+	dirtySemantics                             // Phase 4b: rebuild semantics export
+	dirtySummary                               // Phase 3d: recompute subtree summary
+	subDirtySummary                            // Phase 3d: descendant needs summary
+	subDirtyOverlay                            // Phase 3c: descendant overlay has pending work
+	subDirtySemantics                          // Phase 4b: descendant needs semantics export
+	subDirtyCanvasCheck                        // Phase 4a: descendant Canvas check-only invalidation
 )
 
 type inheritedDirtyMask uint16
@@ -67,7 +68,10 @@ const (
 	kindFunc
 	kindErrorBoundary
 	kindOverlay
+	kindEditableText
 	kindScrollView
+	kindCanvas
+	kindOverflowRow
 )
 
 func kindTagName(k nodeKind) string {
@@ -76,6 +80,8 @@ func kindTagName(k nodeKind) string {
 		return "div"
 	case kindText:
 		return "text"
+	case kindEditableText:
+		return "editable-text"
 	case kindComponent:
 		return "component"
 	case kindFunc:
@@ -86,6 +92,10 @@ func kindTagName(k nodeKind) string {
 		return "overlay"
 	case kindScrollView:
 		return "scroll-view"
+	case kindCanvas:
+		return "canvas"
+	case kindOverflowRow:
+		return "overflow-row"
 	default:
 		return "node"
 	}
@@ -98,7 +108,7 @@ const (
 	flagOwnPrivate                            // node explicitly sets Private()
 	flagDead                                  // unmounted; awaiting end-of-frame arena recycle
 	flagPrivate                               // effective private (own or inherited)
-	flagHidden                                // effective hidden (own or inherited)
+	flagHidden                                // effective hidden (flagStyleHidden | flagCollapsed)
 	flagOwnHidden                             // node explicitly sets Hidden(true)
 	flagDisabled                              // effective disabled (own or inherited)
 	flagOwnDisabled                           // node explicitly sets disabled
@@ -111,6 +121,8 @@ const (
 	flagInErrorFallback                       // node is inside a failed ErrorBoundary fallback
 	flagFocusable                             // node explicitly opts into keyboard focus
 	flagScrollable                            // node is an active scroll container
+	flagStyleHidden                           // effective style-driven hidden (own or inherited, Phase 2 SSOT)
+	flagCollapsed                             // effective overflow-collapsed hidden (Phase 3a SSOT)
 )
 
 const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips | flagScrollable
@@ -224,7 +236,11 @@ type nodeCold struct {
 	dynStyle      *dynamicStyleCold
 
 	// Text payload.
-	text *textCold
+	text     *textCold
+	editable *editableCold
+
+	// Canvas payload (nil for non-canvas nodes).
+	canvas *canvasCold
 
 	// Component / Func payload.
 	comp      *componentSlot
@@ -257,6 +273,9 @@ type nodeCold struct {
 
 	// Scroll container config, runtime state, and O(1) summary cache.
 	scroll *scrollCold
+
+	// OverflowRow layout metadata and frame-local collapsed snapshot (nil for non-overflow rows).
+	overflow *overflowCold
 }
 
 func (n *RenderNode) ensureCold() *nodeCold {
@@ -354,11 +373,33 @@ func nodeBuildSubNeedsRun(n *RenderNode, app *App) bool {
 	return n != nil && n.cold != nil && n.cold.buildSub != nil && n.cold.buildSub.needsRun(app)
 }
 
+func nodeBuildSubNeedsRunSafe(n *RenderNode, app *App) (needs bool) {
+	if n == nil || n.cold == nil || n.cold.buildSub == nil {
+		return false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			if isUncatchablePanic(r) {
+				panic(r)
+			}
+			needs = true
+		}
+	}()
+	return n.cold.buildSub.needsRun(app)
+}
+
 func (n *RenderNode) overlayCold() *overlayCold {
 	if n == nil || n.kind != kindOverlay || n.cold == nil {
 		return nil
 	}
 	return n.cold.overlay
+}
+
+func (n *RenderNode) overflowCold() *overflowCold {
+	if n == nil || n.kind != kindOverflowRow || n.cold == nil {
+		return nil
+	}
+	return n.cold.overflow
 }
 
 func (n *RenderNode) boundaryCold() *errorBoundaryCold {

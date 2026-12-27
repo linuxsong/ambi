@@ -59,11 +59,8 @@ func (p *matrixCorePool) acquire(ctx context.Context, queuedCount func() int) (i
 		pending += max(0, queuedCount())
 	}
 	slotsLeft := max(1, min(p.maxJobs-p.running, pending))
-	grant := free
-	if !(slotsLeft == 1 && p.running == 0) {
-		want := (free + slotsLeft - 1) / slotsLeft
-		grant = max(1, min(free, want))
-	}
+	want := (free + slotsLeft - 1) / slotsLeft
+	grant := max(1, min(free, want))
 	p.used += grant
 	p.running++
 	return grant, nil

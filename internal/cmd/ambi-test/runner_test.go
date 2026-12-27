@@ -81,9 +81,14 @@ func TestRunnerSkipsMissingUnmountedPackageDirs(t *testing.T) {
 	}
 	sc := &stepContext{workDir: emptyDir}
 
-	if rc := r.runMetrics(sc, &out); rc != 0 || len(calls) != 0 || !strings.Contains(out.String(), "skipped") {
-		t.Fatalf("empty metrics: rc=%d calls=%v out=%q", rc, calls, out.String())
+	for _, targetOS := range []string{"windows", "linux", "darwin"} {
+		out.Reset()
+		r.OS = targetOS
+		if rc := r.runMetrics(sc, &out); rc != 0 || len(calls) != 0 || !strings.Contains(out.String(), "skipped") {
+			t.Fatalf("empty metrics (%s): rc=%d calls=%v out=%q", targetOS, rc, calls, out.String())
+		}
 	}
+	r.OS = "windows"
 	out.Reset()
 	if rc := r.runLayoutCheck(sc, true, &out); rc != 0 || len(calls) != 0 || !strings.Contains(out.String(), "./ui not present") {
 		t.Fatalf("empty layoutcheck: rc=%d calls=%v out=%q", rc, calls, out.String())

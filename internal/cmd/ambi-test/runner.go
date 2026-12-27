@@ -1248,6 +1248,9 @@ func platformMetricsPasses(workDir, goos string) ([][]string, error) {
 	}
 	var out [][]string
 	for _, p := range pkgs {
+		if len(existingPkgDirs(workDir, p[0])) == 0 {
+			continue
+		}
 		run, err := platformMetricsRun(workDir, p[0], goos, p[1])
 		if err != nil {
 			return nil, fmt.Errorf("discover %s: %w", p[0], err)

@@ -85,9 +85,11 @@ type pkgSnapshot struct {
 	importPath   string
 	name         string
 	goFiles      []string
+	cgoFiles     []string
 	testGoFiles  []string
 	xTestGoFiles []string
 	sFiles       []string
+	nativeFiles  []string
 	imports      []string
 	testImports  []string
 }
@@ -99,7 +101,9 @@ func (p pkgSnapshot) hasTests() bool {
 func (p pkgSnapshot) prodEqual(other pkgSnapshot) bool {
 	return p.name == other.name &&
 		slices.Equal(p.goFiles, other.goFiles) &&
-		slices.Equal(p.sFiles, other.sFiles)
+		slices.Equal(p.cgoFiles, other.cgoFiles) &&
+		slices.Equal(p.sFiles, other.sFiles) &&
+		slices.Equal(p.nativeFiles, other.nativeFiles)
 }
 
 func (p pkgSnapshot) testEqual(other pkgSnapshot) bool {
@@ -251,7 +255,7 @@ func (v *repoVFS) walkDir(dir, importPath string, isRoot bool) error {
 }
 
 func isMajorVersionSegment(seg string) bool {
-	if len(seg) < 2 || seg[0] != 'v' || seg[1] < '2' || seg[1] > '9' {
+	if len(seg) < 2 || seg[0] != 'v' || seg[1] < '1' || seg[1] > '9' || seg == "v1" {
 		return false
 	}
 	for i := 2; i < len(seg); i++ {
@@ -275,43 +279,100 @@ func testBinaryBaseName(importPath string) string {
 	return base
 }
 
+func expandAMD64ToolTags(level string) []string {
+	if level == "" {
+		level = "v1"
+	}
+	maxVer := 1
+	if len(level) == 2 && level[0] == 'v' && level[1] >= '1' && level[1] <= '4' {
+		maxVer = int(level[1] - '0')
+	}
+	out := make([]string, 0, maxVer)
+	for v := 1; v <= maxVer; v++ {
+		out = append(out, "amd64.v"+strconv.Itoa(v))
+	}
+	return out
+}
+
+func expandARM64ToolTags(raw string) []string {
+	level, _, _ := strings.Cut(raw, ",")
+	if level == "" {
+		level = "v8.0"
+	}
+	majorStr, minorStr, ok := strings.Cut(strings.TrimPrefix(level, "v"), ".")
+	major, err1 := strconv.Atoi(majorStr)
+	minor, err2 := strconv.Atoi(minorStr)
+	if !ok || err1 != nil || err2 != nil || minor < 0 || (major != 8 && major != 9) {
+		return []string{"arm64." + level}
+	}
+	var out []string
+	if major == 9 {
+		for m := 0; m <= minor; m++ {
+			out = append(out, fmt.Sprintf("arm64.v9.%d", m))
+		}
+		for m := 0; m <= minor+5; m++ {
+			out = append(out, fmt.Sprintf("arm64.v8.%d", m))
+		}
+		return out
+	}
+	for m := 0; m <= minor; m++ {
+		out = append(out, fmt.Sprintf("arm64.v8.%d", m))
+	}
+	return out
+}
+
+func parseGoExperimentDwarf5(raw string, goos string) (keepDefaults bool, wantDwarf5 bool) {
+	keepDefaults = true
+	wantDwarf5 = goos == "linux" || goos == "windows" || goos == "android" || goos == "js"
+	if strings.TrimSpace(raw) == "" {
+		return keepDefaults, wantDwarf5
+	}
+	for tok := range strings.SplitSeq(raw, ",") {
+		switch strings.TrimSpace(tok) {
+		case "none":
+			keepDefaults = false
+			wantDwarf5 = false
+		case "nodwarf5":
+			wantDwarf5 = false
+		case "dwarf5":
+			wantDwarf5 = true
+		}
+	}
+	return keepDefaults, wantDwarf5
+}
+
 func normalizeToolTags(defaultTags []string, goos, goarch string) []string {
 	if goos == runtime.GOOS && goarch == runtime.GOARCH {
 		return slices.Clone(defaultTags)
 	}
-	out := make([]string, 0, len(defaultTags)+4)
-	for _, tag := range defaultTags {
-		switch {
-		case strings.HasPrefix(tag, "amd64."),
-			strings.HasPrefix(tag, "arm64."),
-			strings.HasPrefix(tag, "wasm."),
-			tag == "goexperiment.dwarf5",
-			tag == "goexperiment.regabiwrappers",
-			tag == "goexperiment.regabiargs":
-			continue
-		default:
-			out = append(out, tag)
+	keepDefaults, wantDwarf5 := parseGoExperimentDwarf5(os.Getenv("GOEXPERIMENT"), goos)
+	out := make([]string, 0, len(defaultTags)+8)
+	if keepDefaults {
+		for _, tag := range defaultTags {
+			switch {
+			case strings.HasPrefix(tag, "amd64."),
+				strings.HasPrefix(tag, "arm64."),
+				strings.HasPrefix(tag, "wasm."),
+				tag == "goexperiment.dwarf5",
+				tag == "goexperiment.regabiwrappers",
+				tag == "goexperiment.regabiargs":
+				continue
+			default:
+				out = append(out, tag)
+			}
 		}
 	}
 	if goos != "js" && (goarch == "amd64" || goarch == "arm64") {
 		out = append(out, "goexperiment.regabiwrappers", "goexperiment.regabiargs")
 	}
-	if goos == "linux" || goos == "windows" || goos == "android" || goos == "js" {
+	if wantDwarf5 {
 		out = append(out, "goexperiment.dwarf5")
 	}
 	switch goarch {
 	case "amd64":
-		level := os.Getenv("GOAMD64")
-		if level == "" {
-			level = "v1"
-		}
-		out = append(out, "amd64."+level)
+		out = append(out, expandAMD64ToolTags(os.Getenv("GOAMD64"))...)
 	case "arm64":
-		level := os.Getenv("GOARM64")
-		if level == "" {
-			level = "v8.0"
-		}
-		out = append(out, "arm64."+level)
+		out = append(out, expandARM64ToolTags(os.Getenv("GOARM64"))...)
 	case "wasm":
 		out = append(out, "wasm.satconv", "wasm.signext")
 	}
@@ -388,17 +449,25 @@ func (v *repoVFS) evaluateViewWithCgo(goos, goarch string, cgoEnabled bool, rawT
 		testImps = append(testImps, pkg.XTestImports...)
 		slices.Sort(testImps)
 		testImps = slices.Compact(testImps)
+		nativeFiles := make([]string, 0, len(pkg.CFiles)+len(pkg.CXXFiles)+len(pkg.MFiles))
+		nativeFiles = append(nativeFiles, pkg.CFiles...)
+		nativeFiles = append(nativeFiles, pkg.CXXFiles...)
+		nativeFiles = append(nativeFiles, pkg.MFiles...)
+		slices.Sort(nativeFiles)
 		snap := pkgSnapshot{
 			importPath:   entry.importPath,
 			name:         pkg.Name,
 			goFiles:      slices.Clone(pkg.GoFiles),
+			cgoFiles:     slices.Clone(pkg.CgoFiles),
 			testGoFiles:  slices.Clone(pkg.TestGoFiles),
 			xTestGoFiles: slices.Clone(pkg.XTestGoFiles),
 			sFiles:       slices.Clone(pkg.SFiles),
+			nativeFiles:  nativeFiles,
 			imports:      slices.Clone(pkg.Imports),
 			testImports:  testImps,
 		}
 		slices.Sort(snap.goFiles)
+		slices.Sort(snap.cgoFiles)
 		slices.Sort(snap.testGoFiles)
 		slices.Sort(snap.xTestGoFiles)
 		slices.Sort(snap.sFiles)
@@ -435,9 +504,11 @@ func computeViewSnapshotHash(view map[string]pkgSnapshot) string {
 		writeField(p.importPath)
 		writeField(p.name)
 		writeList(p.goFiles)
+		writeList(p.cgoFiles)
 		writeList(p.testGoFiles)
 		writeList(p.xTestGoFiles)
 		writeList(p.sFiles)
+		writeList(p.nativeFiles)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

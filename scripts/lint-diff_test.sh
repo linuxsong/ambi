@@ -375,7 +375,6 @@ printf 'package mconsumer\nimport "example.com/lintdifftest/mbase"\nfunc Use() b
 : >"$lint_log"
 AMBI_TEST_STATE_DIR="$t2e_state" PATH="$stub_dir:$PATH" "$BASH" "$t2_repo/scripts/lint-diff.sh" --base origin/main ./okpkg example.com/lintdifftest/mconsumer ./bompkg ./blkpkg >"$work/t2f.out"
 got_args=$(cat "$lint_log")
-want_args=$(printf 'run --new-from-merge-base=origin/main ./blkpkg ./bompkg ./mconsumer ./okpkg\nrun --build-tags=ambi_metrics --new-from-merge-base=origin/main ./blkpkg ./bompkg ./mconsumer')
 # Note: blkpkg and bompkg have only ambi_metrics files, so default pass excludes them.
 want_args=$(printf 'run --new-from-merge-base=origin/main ./mconsumer ./okpkg\nrun --build-tags=ambi_metrics --new-from-merge-base=origin/main ./blkpkg ./bompkg ./mconsumer')
 if [[ $got_args != "$want_args" ]]; then

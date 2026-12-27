@@ -649,7 +649,7 @@ build_job() {
 			imp = $1
 			n = split(imp, parts, "/")
 			base = parts[n]
-			if (base ~ /^v[2-9][0-9]*$/ && n > 1) {
+			if (base ~ /^v([2-9][0-9]*|1[0-9]+)$/ && n > 1) {
 				base = parts[n - 1]
 			}
 			key = tolower(base)

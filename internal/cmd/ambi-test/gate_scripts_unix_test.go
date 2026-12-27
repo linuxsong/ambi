@@ -316,6 +316,7 @@ func TestVMTestMultiBatchDuplicateBasenamesAndTar(t *testing.T) {
 	writeFile("a/util/util_test.go", "package util\nimport \"testing\"\nfunc TestA(t *testing.T) {}\n", 0o644)
 	writeFile("b/util/util_test.go", "package util\nimport \"testing\"\nfunc TestB(t *testing.T) {}\n", 0o644)
 	writeFile("c/other/other_test.go", "package other\nimport \"testing\"\nfunc TestC(t *testing.T) {}\n", 0o644)
+	writeFile("d/util/v10/util_test.go", "package util\nimport \"testing\"\nfunc TestD(t *testing.T) {}\n", 0o644)
 	if err := os.WriteFile(filepath.Join(repo, "data.txt"), []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -376,8 +377,8 @@ done
 	if err != nil {
 		t.Fatalf("vm-test multi-batch failed: %v\n%s", err, out)
 	}
-	// Both duplicate-basename util packages and other must land as distinct renamed binaries in order.
-	for _, bin := range []string{"a_util.test.exe", "b_util.test.exe", "c_other.test.exe"} {
+	// Both duplicate-basename util packages (including /v10) and other must land as distinct renamed binaries in order.
+	for _, bin := range []string{"a_util.test.exe", "b_util.test.exe", "c_other.test.exe", "d_util_v10.test.exe"} {
 		if _, err := os.Stat(filepath.Join(jobOut, "bin", bin)); err != nil {
 			t.Fatalf("missing renamed binary %s: %v", bin, err)
 		}
@@ -395,7 +396,8 @@ done
 	ia := strings.Index(text, "### example.com/vmbatch/a/util")
 	ib := strings.Index(text, "### example.com/vmbatch/b/util")
 	ic := strings.Index(text, "### example.com/vmbatch/c/other")
-	if ia < 0 || ib <= ia || ic <= ib {
+	id := strings.Index(text, "### example.com/vmbatch/d/util/v10")
+	if ia < 0 || ib <= ia || ic <= ib || id <= ic {
 		t.Fatalf("run.cmd ordering mismatch:\n%s", text)
 	}
 }

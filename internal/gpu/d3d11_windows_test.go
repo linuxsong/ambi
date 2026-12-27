@@ -623,7 +623,7 @@ func buildD3D11ComparisonScenes(t *testing.T) []struct {
 				for range depth {
 					sc.PushLayer(scene.Layer{
 						Bounds:  scene.Rect{X: 4, Y: 4, W: 40, H: 40},
-						Opacity: 0.999,
+						Opacity: 1, // keeps every layer un-elided by Scene.tryElideLayer
 						Scale:   1,
 					})
 				}

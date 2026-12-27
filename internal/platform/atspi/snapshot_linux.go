@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/axplan"
 )
 
 func (r rectI32) containsInt64(x, y int64) bool {
@@ -39,19 +40,6 @@ func roundCoordInt64(v float64) int64 {
 
 type rectF struct {
 	x1, y1, x2, y2 float64
-}
-
-func intersectRectF(a, b rectF) rectF {
-	out := rectF{
-		x1: max(a.x1, b.x1),
-		y1: max(a.y1, b.y1),
-		x2: min(a.x2, b.x2),
-		y2: min(a.y2, b.y2),
-	}
-	if out.x2 <= out.x1 || out.y2 <= out.y1 {
-		return rectF{}
-	}
-	return out
 }
 
 type rectI32 struct {
@@ -117,6 +105,7 @@ type pubNode struct {
 	parentID      uint64
 	indexInParent int32
 	children      []uint64
+	ifaces        ifaceMask
 	role          Role
 	rawRole       string
 	actionNodeID  string
@@ -124,6 +113,10 @@ type pubNode struct {
 	name          string
 	description   string
 	states        [2]uint32
+	attrs         []attrKV
+	actions       []actionEntry
+	value         pubValue
+	fp            actionFingerprint
 	screenRect    rectI32
 	windowRect    rectI32
 	parentRect    rectI32
@@ -175,19 +168,28 @@ func (s *busSnapshot) rootIndex(winEpoch uint64) int32 {
 	return -1
 }
 
+type activeDescReq struct {
+	containerNodeID uint64
+	targetRawID     string
+}
+
 type buildContext struct {
-	winEpoch      uint64
-	winFocused    bool
-	scale         float64
-	hasBounds     bool
-	inner         image.Rectangle
-	prevKeys      map[nodeKey]nodeEntry
-	nextKeys      map[nodeKey]nodeEntry
-	seenRawID     map[string]int
-	seenAnon      map[anonKey]int
-	nodes         map[uint64]*pubNode
-	nextID        *atomic.Uint64
-	nextIncarnate *atomic.Uint64
+	winEpoch         uint64
+	winFocused       bool
+	scale            float64
+	hasBounds        bool
+	inner            image.Rectangle
+	prevKeys         map[nodeKey]nodeEntry
+	nextKeys         map[nodeKey]nodeEntry
+	idCounts         map[string]int
+	uniquePubByRawID map[string]uint64
+	seenAnon         map[anonKey]int
+	nodes            map[uint64]*pubNode
+	visiting         map[*platform.AXNode]struct{}
+	activeRequests   []activeDescReq
+	focusedFieldID   string
+	nextID           *atomic.Uint64
+	nextIncarnate    *atomic.Uint64
 }
 
 type anonKey struct {
@@ -196,12 +198,11 @@ type anonKey struct {
 }
 
 type geoFrame struct {
-	shiftX      float64
-	shiftY      float64
-	parentRawX1 float64
-	parentRawY1 float64
-	hasClip     bool
-	clipRect    rectF
+	dx, dy      float32     // accumulated logical scroll offset
+	hasClip     bool        // whether logical clipRect is active
+	clipRect    axplan.Rect // logical content-space clip rect
+	parentRawX1 float64     // true parent pubNode unclipped physical X origin (CoordParent)
+	parentRawY1 float64     // true parent pubNode unclipped physical Y origin (CoordParent)
 }
 
 func normalizeScale(scale float64) float64 {
@@ -209,6 +210,57 @@ func normalizeScale(scale float64) float64 {
 		return 1
 	}
 	return scale
+}
+
+func scanUniqueIDs(root *platform.AXNode) map[string]int {
+	if root == nil || root.Role == "webview" {
+		return nil
+	}
+	counts := make(map[string]int)
+	visiting := make(map[*platform.AXNode]struct{})
+	walkUniqueIDs(root, nil, 0, visiting, counts)
+	return counts
+}
+
+func walkUniqueIDs(
+	n *platform.AXNode,
+	tp *axplan.TablePlan,
+	depth int,
+	visiting map[*platform.AXNode]struct{},
+	counts map[string]int,
+) {
+	if n == nil || n.Role == "webview" || depth > maxTreeDepth {
+		return
+	}
+	if _, seen := visiting[n]; seen {
+		return
+	}
+	visiting[n] = struct{}{}
+	defer delete(visiting, n)
+
+	isRoot := depth == 0
+	if !isRoot && isTablePassthrough(tp, n) {
+		for _, child := range n.Children {
+			walkUniqueIDs(child, tp, depth+1, visiting, counts)
+		}
+		return
+	}
+	if shouldFlattenGroup(n, isRoot) {
+		for _, child := range n.Children {
+			walkUniqueIDs(child, nil, depth+1, visiting, counts)
+		}
+		return
+	}
+	if n.ID != "" {
+		counts[n.ID]++
+	}
+	childTP := planTablePtr(n)
+	if !isRoot && isRetainedTableWrapper(tp, n) {
+		childTP = tp
+	}
+	for _, child := range n.Children {
+		walkUniqueIDs(child, childTP, depth+1, visiting, counts)
+	}
 }
 
 func buildWindowSnapshot(
@@ -220,30 +272,33 @@ func buildWindowSnapshot(
 	inner image.Rectangle,
 	prevKeys map[nodeKey]nodeEntry,
 	nextID, nextIncarnate *atomic.Uint64,
-) (*winSnapshot, map[nodeKey]nodeEntry) {
+) (*winSnapshot, map[nodeKey]nodeEntry, string) {
 	if root == nil || root.Role == "webview" {
 		return &winSnapshot{
 			winID:    winID,
 			winEpoch: winEpoch,
 			pubEpoch: pubEpoch,
 			order:    order,
-		}, make(map[nodeKey]nodeEntry)
+		}, make(map[nodeKey]nodeEntry), ""
 	}
 	bc := &buildContext{
-		winEpoch:      winEpoch,
-		winFocused:    winFocused,
-		scale:         normalizeScale(scale),
-		hasBounds:     hasBounds,
-		inner:         inner,
-		prevKeys:      prevKeys,
-		nextKeys:      make(map[nodeKey]nodeEntry),
-		seenRawID:     make(map[string]int),
-		seenAnon:      make(map[anonKey]int),
-		nodes:         make(map[uint64]*pubNode),
-		nextID:        nextID,
-		nextIncarnate: nextIncarnate,
+		winEpoch:         winEpoch,
+		winFocused:       winFocused,
+		scale:            normalizeScale(scale),
+		hasBounds:        hasBounds,
+		inner:            inner,
+		prevKeys:         prevKeys,
+		nextKeys:         make(map[nodeKey]nodeEntry),
+		idCounts:         scanUniqueIDs(root),
+		uniquePubByRawID: make(map[string]uint64),
+		seenAnon:         make(map[anonKey]int),
+		nodes:            make(map[uint64]*pubNode),
+		visiting:         make(map[*platform.AXNode]struct{}),
+		nextID:           nextID,
+		nextIncarnate:    nextIncarnate,
 	}
-	rootNode := bc.buildNode(root, 0, 0, geoFrame{})
+	rootNode := bc.buildNode(root, 0, 0, geoFrame{}, treeParentCtx{}, nil, 0)
+	bc.projectActiveDescendants()
 	sortedIDs := make([]uint64, 0, len(bc.nodes))
 	for id := range bc.nodes {
 		sortedIDs = append(sortedIDs, id)
@@ -257,15 +312,17 @@ func buildWindowSnapshot(
 		rootID:    rootNode.id,
 		nodes:     bc.nodes,
 		sortedIDs: sortedIDs,
-	}, bc.nextKeys
+	}, bc.nextKeys, bc.focusedFieldID
 }
 
-func (bc *buildContext) allocEntry(n *platform.AXNode, parentID uint64) nodeEntry {
+func (bc *buildContext) isUniqueID(rawID string) bool {
+	return rawID != "" && bc.idCounts[rawID] == 1
+}
+
+func (bc *buildContext) allocEntry(n *platform.AXNode, parentID uint64, uniqueID bool) nodeEntry {
 	var key nodeKey
-	if n.ID != "" {
-		occ := bc.seenRawID[n.ID]
-		bc.seenRawID[n.ID] = occ + 1
-		key = nodeKey{hasRawID: true, rawID: n.ID, occurrence: occ}
+	if uniqueID {
+		key = nodeKey{hasRawID: true, rawID: n.ID}
 	} else {
 		ak := anonKey{parentID: parentID, role: n.Role}
 		occ := bc.seenAnon[ak]
@@ -284,21 +341,58 @@ func (bc *buildContext) allocEntry(n *platform.AXNode, parentID uint64) nodeEntr
 	return entry
 }
 
-func (bc *buildContext) computeCoords(n *platform.AXNode, isRoot bool, gf geoFrame) (screen, window, parent rectI32, childGeo geoFrame) {
-	wx1 := float64(n.X) + gf.shiftX
-	wy1 := float64(n.Y) + gf.shiftY
-	rawWin := rectF{
-		x1: wx1 * bc.scale,
-		y1: wy1 * bc.scale,
-		x2: (wx1 + float64(n.W)) * bc.scale,
-		y2: (wy1 + float64(n.H)) * bc.scale,
+func advanceScrollerGeo(n *platform.AXNode, gf geoFrame) geoFrame {
+	if !n.Scroller {
+		return gf
 	}
-	if isRoot && bc.hasBounds && bc.inner.Dx() > 0 && bc.inner.Dy() > 0 {
-		rawWin = rectF{x1: 0, y1: 0, x2: float64(bc.inner.Dx()), y2: float64(bc.inner.Dy())}
+	nodeRect := axplan.Rect{X: n.X, Y: n.Y, W: n.W, H: n.H}
+	childClip, childVisible, nextDX, nextDY := axplan.EnterScroller(
+		nodeRect, n.ShiftX, n.ShiftY, gf.clipRect, gf.hasClip, gf.dx, gf.dy,
+	)
+	out := geoFrame{
+		parentRawX1: gf.parentRawX1,
+		parentRawY1: gf.parentRawY1,
+		hasClip:     true,
 	}
-	visWin := rawWin
+	if !childVisible {
+		return out
+	}
+	out.clipRect = childClip
+	out.dx = nextDX
+	out.dy = nextDY
+	return out
+}
+
+func (bc *buildContext) computeCoords(n *platform.AXNode, isRoot bool, gf geoFrame) (screen, window, parent rectI32, showing bool, childGeo geoFrame) {
+	rawX1 := (float64(n.X) + float64(gf.dx)) * bc.scale
+	rawY1 := (float64(n.Y) + float64(gf.dy)) * bc.scale
+	var visWin rectF
 	if gf.hasClip {
-		visWin = intersectRectF(rawWin, gf.clipRect)
+		nodeRect := axplan.Rect{X: n.X, Y: n.Y, W: n.W, H: n.H}
+		visRect, vis := axplan.ClipRect(nodeRect, gf.clipRect)
+		showing = vis
+		if vis {
+			visWin = rectF{
+				x1: (float64(visRect.X) + float64(gf.dx)) * bc.scale,
+				y1: (float64(visRect.Y) + float64(gf.dy)) * bc.scale,
+				x2: (float64(visRect.X) + float64(visRect.W) + float64(gf.dx)) * bc.scale,
+				y2: (float64(visRect.Y) + float64(visRect.H) + float64(gf.dy)) * bc.scale,
+			}
+		}
+	} else {
+		showing = true
+		if isRoot && bc.hasBounds && bc.inner.Dx() > 0 && bc.inner.Dy() > 0 {
+			rawX1 = 0
+			rawY1 = 0
+			visWin = rectF{x1: 0, y1: 0, x2: float64(bc.inner.Dx()), y2: float64(bc.inner.Dy())}
+		} else {
+			visWin = rectF{
+				x1: rawX1,
+				y1: rawY1,
+				x2: (float64(n.X) + float64(n.W) + float64(gf.dx)) * bc.scale,
+				y2: (float64(n.Y) + float64(n.H) + float64(gf.dy)) * bc.scale,
+			}
+		}
 	}
 	window = roundRectI32(visWin)
 	if window.w > 0 && window.h > 0 {
@@ -323,32 +417,77 @@ func (bc *buildContext) computeCoords(n *platform.AXNode, isRoot bool, gf geoFra
 			}
 		}
 	}
-	childGeo = geoFrame{
-		shiftX:      gf.shiftX,
-		shiftY:      gf.shiftY,
-		parentRawX1: rawWin.x1,
-		parentRawY1: rawWin.y1,
+	childGeo = advanceScrollerGeo(n, geoFrame{
+		dx:          gf.dx,
+		dy:          gf.dy,
 		hasClip:     gf.hasClip,
 		clipRect:    gf.clipRect,
-	}
-	if n.Scroller {
-		childGeo.shiftX += float64(n.ShiftX)
-		childGeo.shiftY += float64(n.ShiftY)
-		if gf.hasClip {
-			childGeo.clipRect = intersectRectF(gf.clipRect, rawWin)
-		} else {
-			childGeo.clipRect = rawWin
-		}
-		childGeo.hasClip = true
-	}
-	return screen, window, parent, childGeo
+		parentRawX1: rawX1,
+		parentRawY1: rawY1,
+	})
+	return screen, window, parent, showing, childGeo
 }
 
-func (bc *buildContext) buildNode(n *platform.AXNode, parentID uint64, indexInParent int32, gf geoFrame) *pubNode {
-	entry := bc.allocEntry(n, parentID)
+func (bc *buildContext) buildNode(
+	n *platform.AXNode,
+	parentID uint64,
+	indexInParent int32,
+	gf geoFrame,
+	pctx treeParentCtx,
+	parentTP *axplan.TablePlan,
+	depth int,
+) *pubNode {
+	bc.visiting[n] = struct{}{}
+	defer delete(bc.visiting, n)
+
 	isRoot := parentID == 0
-	screen, window, parent, childGeo := bc.computeCoords(n, isRoot, gf)
-	role := skeletonRole(n)
+	uniqueID := bc.isUniqueID(n.ID)
+	entry := bc.allocEntry(n, parentID, uniqueID)
+	actionNodeID := ""
+	if uniqueID {
+		actionNodeID = n.ID
+		bc.uniquePubByRawID[n.ID] = entry.id
+	}
+	if bc.focusedFieldID == "" && n.Focused && uniqueID && axplan.IsTextFieldLike(n) {
+		bc.focusedFieldID = n.ID
+	}
+
+	tp := planTablePtr(n)
+	effectiveFocused, effectiveActiveID, effectiveMulti := resolveFocusAndMulti(n, tp, depth, bc.visiting)
+	if effectiveFocused && effectiveActiveID != "" {
+		bc.activeRequests = append(bc.activeRequests, activeDescReq{
+			containerNodeID: entry.id,
+			targetRawID:     effectiveActiveID,
+		})
+	}
+
+	screen, window, parent, showing, childGeo := bc.computeCoords(n, isRoot, gf)
+	role, xmlRole := mapRole(n, isRoot, pctx)
+	nodeLive := resolveNodeLive(n, pctx.live)
+	focusable := isFocusableNode(n) && uniqueID
+	states := buildStates(nodeStateInput{
+		node:            n,
+		isRoot:          isRoot,
+		winFocused:      bc.winFocused,
+		showing:         showing,
+		focusable:       focusable,
+		focused:         effectiveFocused,
+		multiselectable: effectiveMulti,
+		parentCtx:       pctx,
+	})
+	actions := buildActions(n)
+	val, hasValue := buildValue(n, actionNodeID)
+	ifaces := ifaceAccessible | ifaceComponent
+	if len(actions) > 0 {
+		ifaces |= ifaceAction
+	}
+	if hasValue {
+		ifaces |= ifaceValue
+	}
+	var fp actionFingerprint
+	if actionNodeID != "" && (focusable || len(actions) > 0 || val.writable) {
+		fp = captureFingerprint(n)
+	}
 	layer := LayerWidget
 	if isRoot {
 		layer = LayerWindow
@@ -363,13 +502,18 @@ func (bc *buildContext) buildNode(n *platform.AXNode, parentID uint64, indexInPa
 		incarnation:   entry.incarnation,
 		parentID:      parentID,
 		indexInParent: indexInParent,
+		ifaces:        ifaces,
 		role:          role,
 		rawRole:       n.Role,
-		actionNodeID:  n.ID,
+		actionNodeID:  actionNodeID,
 		accessibleID:  sanitizeText(n.ID),
 		name:          sanitizeText(n.Label),
 		description:   sanitizeText(n.Description),
-		states:        skeletonStates(n, isRoot, bc.winFocused),
+		states:        states,
+		attrs:         buildAttrs(n, xmlRole, pctx, nodeLive),
+		actions:       actions,
+		value:         val,
+		fp:            fp,
 		screenRect:    screen,
 		windowRect:    window,
 		parentRect:    parent,
@@ -377,120 +521,142 @@ func (bc *buildContext) buildNode(n *platform.AXNode, parentID uint64, indexInPa
 		parentOriginY: parentOriginY,
 		layer:         layer,
 		alpha:         1.0,
-		focusable:     isFocusableNode(n),
+		focusable:     focusable,
 	}
 	bc.nodes[entry.id] = pn
-	if len(n.Children) == 0 {
-		return pn
+	childTP := tp
+	childCtx := nextParentCtx(n, role, tp, pctx, nodeLive)
+	if !isRoot && isRetainedTableWrapper(parentTP, n) {
+		childTP = parentTP
+		childCtx = pctx
+		childCtx.live = nodeLive
 	}
-	pn.children = make([]uint64, 0, len(n.Children))
-	for _, child := range n.Children {
-		if child == nil || child.Role == "webview" {
-			continue
-		}
-		cn := bc.buildNode(child, entry.id, int32(len(pn.children)), childGeo)
-		pn.children = append(pn.children, cn.id)
-	}
+	bc.appendChildren(pn, n.Children, childGeo, childCtx, childTP, depth+1)
 	return pn
 }
 
-func skeletonRole(n *platform.AXNode) Role {
-	switch n.Role {
-	case "window":
-		return RoleFrame
-	case "button":
-		if n.Checked >= 0 {
-			return RoleToggleButton
+func (bc *buildContext) appendChildren(
+	parent *pubNode,
+	children []*platform.AXNode,
+	gf geoFrame,
+	pctx treeParentCtx,
+	tp *axplan.TablePlan,
+	depth int,
+) {
+	if depth > maxTreeDepth || len(children) == 0 {
+		return
+	}
+	for _, child := range children {
+		if child == nil || child.Role == "webview" {
+			continue
 		}
-		return RoleButton
-	case "checkbox":
-		return RoleCheckBox
-	case "radio":
-		return RoleRadioButton
-	case "textfield", "searchbox":
-		if n.Secure {
-			return RolePasswordText
+		if _, seen := bc.visiting[child]; seen {
+			continue
 		}
-		return RoleEntry
-	case "statictext", "text":
-		return RoleLabel
-	case "scrollarea":
-		return RoleScrollPane
-	case "list":
-		return RoleList
-	case "listbox":
-		return RoleListBox
-	case "option", "listitem":
-		return RoleListItem
-	case "row":
-		return RoleTableRow
-	default:
-		return RolePanel
+		if isTablePassthrough(tp, child) {
+			bc.visiting[child] = struct{}{}
+			passGeo := advanceScrollerGeo(child, gf)
+			passCtx := pctx
+			passCtx.live = resolveNodeLive(child, pctx.live)
+			bc.appendChildren(parent, child.Children, passGeo, passCtx, tp, depth+1)
+			delete(bc.visiting, child)
+			continue
+		}
+		if shouldFlattenGroup(child, false) {
+			bc.visiting[child] = struct{}{}
+			bc.appendChildren(parent, child.Children, gf, pctx, nil, depth+1)
+			delete(bc.visiting, child)
+			continue
+		}
+		cn := bc.buildNode(child, parent.id, int32(len(parent.children)), gf, pctx, tp, depth)
+		parent.children = append(parent.children, cn.id)
 	}
 }
 
-func roleName(r Role) string {
-	switch r {
-	case RoleApplication:
-		return "application"
-	case RoleFrame:
-		return "frame"
-	case RoleButton:
-		return "push button"
-	case RoleToggleButton:
-		return "toggle button"
-	case RoleCheckBox:
-		return "check box"
-	case RoleRadioButton:
-		return "radio button"
-	case RoleEntry:
-		return "entry"
-	case RolePasswordText:
-		return "password text"
-	case RoleLabel:
-		return "label"
-	case RoleScrollPane:
-		return "scroll pane"
-	case RoleList:
-		return "list"
-	case RoleListBox:
-		return "list box"
-	case RoleListItem:
-		return "list item"
-	case RoleTableRow:
-		return "table row"
-	case RolePanel:
-		return "panel"
-	default:
-		return "unknown"
+func resolveFocusAndMulti(
+	n *platform.AXNode,
+	tp *axplan.TablePlan,
+	depth int,
+	visiting map[*platform.AXNode]struct{},
+) (focused bool, activeID string, multi bool) {
+	focused = n.Focused
+	activeID = n.ActiveDescendantID
+	multi = n.Multiselectable
+	if tp != nil {
+		focused = tp.Focused
+		activeID = tp.FocusActiveID
+		if activeID == "" {
+			activeID = tp.DataListActiveDescendant
+		}
+		multi = n.Multiselectable || tp.DataListMultiselectable
+		return focused, activeID, multi
 	}
+	if focused && activeID == "" && !multi && (n.Role == "list" || n.Role == "tree") {
+		activeID = findSingleSelectedChildID(n.Children, depth+1, visiting)
+	}
+	return focused, activeID, multi
 }
 
-func skeletonStates(n *platform.AXNode, isRoot, winFocused bool) [2]uint32 {
-	var states []State
-	states = append(states, StateVisible, StateShowing)
-	if !n.Disabled {
-		states = append(states, StateEnabled, StateSensitive)
+func findSingleSelectedChildID(children []*platform.AXNode, depth int, visiting map[*platform.AXNode]struct{}) string {
+	selectedCount := 0
+	singleID := ""
+	var walk func(nodes []*platform.AXNode, d int)
+	walk = func(nodes []*platform.AXNode, d int) {
+		if d > maxTreeDepth || selectedCount > 1 {
+			return
+		}
+		for _, c := range nodes {
+			if c == nil || c.Role == "webview" {
+				continue
+			}
+			if _, seen := visiting[c]; seen {
+				continue
+			}
+			if shouldFlattenGroup(c, false) {
+				visiting[c] = struct{}{}
+				walk(c.Children, d+1)
+				delete(visiting, c)
+				continue
+			}
+			if c.Selected && c.ID != "" {
+				selectedCount++
+				singleID = c.ID
+				if selectedCount > 1 {
+					return
+				}
+			}
+		}
 	}
-	if isRoot && winFocused {
-		states = append(states, StateActive)
+	walk(children, depth)
+	if selectedCount == 1 {
+		return singleID
 	}
-	if isFocusableNode(n) {
-		states = append(states, StateFocusable)
+	return ""
+}
+
+func (bc *buildContext) projectActiveDescendants() {
+	focusedBit := StateBitmask(StateFocused)
+	managesBit := StateBitmask(StateManagesDescendants)
+	for _, req := range bc.activeRequests {
+		if !bc.isUniqueID(req.targetRawID) {
+			continue
+		}
+		targetID, ok := bc.uniquePubByRawID[req.targetRawID]
+		if !ok || targetID == req.containerNodeID {
+			continue
+		}
+		container := bc.nodes[req.containerNodeID]
+		target := bc.nodes[targetID]
+		if container == nil || target == nil {
+			continue
+		}
+		container.states[0] &^= focusedBit[0]
+		container.states[1] &^= focusedBit[1]
+		container.states[0] |= managesBit[0]
+		container.states[1] |= managesBit[1]
+		target.states[0] |= focusedBit[0]
+		target.states[1] |= focusedBit[1]
 	}
-	if n.Focused {
-		states = append(states, StateFocused)
-	}
-	switch n.Checked {
-	case 1:
-		states = append(states, StateChecked)
-	case 2:
-		states = append(states, StateIndeterminate)
-	}
-	if n.Selected {
-		states = append(states, StateSelected)
-	}
-	return StateBitmask(states...)
 }
 
 func isFocusableNode(n *platform.AXNode) bool {

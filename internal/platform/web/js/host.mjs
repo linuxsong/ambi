@@ -2860,14 +2860,79 @@ function createTextBridge(deps) {
   };
 }
 
+export const DEFAULT_BUNDLE_ASSETS = Object.freeze({
+  worker: "./worker.mjs",
+  gpuExecutor: "./gpu_executor.mjs",
+  webgl2Executor: "./webgl2_executor.mjs",
+  webgl2Shaders: "./webgl2_shaders_gen.mjs",
+  wasmExec: "./wasm_exec.js",
+  appWasm: "./app.wasm",
+});
+
+const BUNDLE_ASSET_KEYS = Object.keys(DEFAULT_BUNDLE_ASSETS);
+const SAFE_RELATIVE_ASSET_RE = /^\.\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function isSafeRelativeAsset(val) {
+  return typeof val === "string" && !val.includes("..") && SAFE_RELATIVE_ASSET_RE.test(val);
+}
+
+export function resolveBundleAssets(doc) {
+  const out = { ...DEFAULT_BUNDLE_ASSETS };
+  if (doc && typeof doc.getElementById === "function") {
+    const el = doc.getElementById("ambi-bundle-assets");
+    const raw = el && typeof el.textContent === "string" ? el.textContent : "";
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          for (let i = 0; i < BUNDLE_ASSET_KEYS.length; i += 1) {
+            const key = BUNDLE_ASSET_KEYS[i];
+            if (isSafeRelativeAsset(parsed[key])) {
+              out[key] = parsed[key];
+            }
+          }
+        }
+      } catch {
+        // Fall back to default logical filenames on malformed JSON.
+      }
+    }
+  }
+  return Object.freeze(out);
+}
+
+function resolveAssetURL(relPath, baseURL) {
+  return new URL(relPath, baseURL).href;
+}
+
+function resolveForceWebGL2(env, win) {
+  if (typeof env.forceWebGL2 === "boolean") return env.forceWebGL2;
+  const search = typeof win?.location?.search === "string" ? win.location.search : "";
+  if (!search) return false;
+  return new URLSearchParams(search).get("backend") === "webgl2";
+}
+
+function bootErrMessage(err) {
+  if (!err) return "unknown error";
+  if (typeof err === "string") return err;
+  return err.message ? String(err.message) : String(err);
+}
+
 export function createHostController(env = {}) {
   const hostID = (nextHostInstanceID += 1);
   const win = env.win ?? (typeof window !== "undefined" ? window : null);
   const doc = env.doc ?? (typeof document !== "undefined" ? document : null);
   const isMac = detectIsMac(env, win);
+  const baseURL = env.baseURL ?? doc?.baseURI ?? win?.location?.href ?? import.meta.url;
+  const fetchImpl =
+    typeof env.fetch === "function"
+      ? env.fetch
+      : win
+        ? (typeof win.fetch === "function" ? win.fetch.bind(win) : null)
+        : (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : null);
+  const wasmImpl = env.WebAssembly ?? globalThis.WebAssembly;
   const createWorker =
     env.createWorker ??
-    (() => new Worker(new URL("./worker.mjs", import.meta.url), { type: "module" }));
+    ((url) => new Worker(url, { type: "module" }));
   const createResizeObserver =
     env.createResizeObserver ??
     (typeof ResizeObserver !== "undefined" ? (cb) => new ResizeObserver(cb) : null);
@@ -2875,6 +2940,8 @@ export function createHostController(env = {}) {
 
   let fatalShown = false;
   let finalized = false;
+  let wasmBootPhase = "idle";
+  let wasmAbortCtrl = null;
   let lastGeom = null;
   let canvas = env.canvas ?? null;
   let container = env.container ?? (doc ? doc.body : null);
@@ -3976,6 +4043,17 @@ export function createHostController(env = {}) {
   function finalize(code, errorMsg) {
     if (finalized) return;
     finalized = true;
+    if (wasmBootPhase === "loading") {
+      wasmBootPhase = "aborted";
+      if (wasmAbortCtrl) {
+        try {
+          wasmAbortCtrl.abort();
+        } catch {
+          // Ignore abort errors during teardown.
+        }
+      }
+    }
+    wasmAbortCtrl = null;
     bumpForegroundEpoch();
     clipOps.length = 0;
     clipOpsBytes = 0;
@@ -5391,15 +5469,102 @@ export function createHostController(env = {}) {
       localePacket: new Uint8Array(localeBuf),
     };
 
+    const bundleAssets = resolveBundleAssets(doc);
+    const workerURL = resolveAssetURL(bundleAssets.worker, baseURL);
+    const appWasmURL = resolveAssetURL(bundleAssets.appWasm, baseURL);
+    const forceWebGL2 = resolveForceWebGL2(env, win);
+    const canPrecompile = Boolean(fetchImpl && wasmImpl && typeof wasmImpl.compileStreaming === "function");
+
     const offscreen = canvas.transferControlToOffscreen();
-    worker = createWorker();
+    worker = createWorker(workerURL);
     worker.onmessage = handleWorkerMessage;
     worker.onerror = (ev) => {
       finalize(1, ev && ev.message ? String(ev.message) : "worker error");
     };
-    worker.postMessage({ type: "init", canvas: offscreen, state: initState }, [offscreen]);
+    worker.postMessage({
+      type: "init",
+      canvas: offscreen,
+      state: initState,
+      assets: bundleAssets,
+      forceWebGL2,
+      wasmPrecompile: canPrecompile,
+    }, [offscreen]);
+    startWasmBootstrap(worker, appWasmURL, canPrecompile);
 
     bindInputs();
+  }
+
+  function handleWasmBootError(targetWorker, err) {
+    if (wasmBootPhase !== "loading" || finalized || worker !== targetWorker) return;
+    wasmBootPhase = "failed";
+    wasmAbortCtrl = null;
+    const errText = bootErrMessage(err);
+    try {
+      targetWorker.postMessage({ type: "wasmError", error: errText });
+    } catch {
+      finalize(1, errText);
+    }
+  }
+
+  function startWasmBootstrap(targetWorker, appWasmURL, canPrecompile) {
+    if (!canPrecompile) {
+      wasmBootPhase = "fallback-worker";
+      return;
+    }
+    wasmBootPhase = "loading";
+    wasmAbortCtrl = new AbortController();
+    let respPromise;
+    try {
+      // Match default no-cors/include semantics of <link rel="preload" as="fetch"> without crossorigin
+      // to prevent WebKit 26.4 Origin-header cache mismatches; same-origin ./<file> returns basic 200.
+      respPromise = fetchImpl(appWasmURL, {
+        mode: "no-cors",
+        credentials: "include",
+        signal: wasmAbortCtrl.signal,
+      });
+    } catch (err) {
+      handleWasmBootError(targetWorker, err);
+      return;
+    }
+    if (respPromise && typeof respPromise.catch === "function") {
+      respPromise.catch(() => {});
+    }
+    const checkedResp = Promise.resolve(respPromise).then((resp) => {
+      if (!resp || resp.ok === false) {
+        throw new Error(`failed to fetch app.wasm (HTTP ${resp ? resp.status : "unknown"})`);
+      }
+      return resp;
+    });
+    checkedResp.catch(() => {});
+    let compilePromise;
+    try {
+      compilePromise = wasmImpl.compileStreaming(checkedResp);
+    } catch (err) {
+      handleWasmBootError(targetWorker, err);
+      return;
+    }
+    compilePromise.then(
+      (module) => {
+        if (wasmBootPhase !== "loading" || finalized || worker !== targetWorker) return;
+        wasmAbortCtrl = null;
+        wasmBootPhase = "ready";
+        try {
+          targetWorker.postMessage({ type: "wasmReady", module });
+        } catch {
+          if (finalized || worker !== targetWorker) return;
+          wasmBootPhase = "fallback-worker";
+          try {
+            targetWorker.postMessage({ type: "wasmFallback" });
+          } catch (fallbackErr) {
+            wasmBootPhase = "failed";
+            finalize(1, bootErrMessage(fallbackErr));
+          }
+        }
+      },
+      (err) => {
+        handleWasmBootError(targetWorker, err);
+      },
+    );
   }
 
   return {
@@ -5410,6 +5575,7 @@ export function createHostController(env = {}) {
       return {
         fatalShown,
         finalized,
+        wasmBootPhase,
         lastGeom,
         hasErrorNode: errorNode !== null,
         appliedPolicyGen,

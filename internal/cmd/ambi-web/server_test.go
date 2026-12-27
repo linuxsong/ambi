@@ -4,10 +4,14 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -49,7 +53,7 @@ func TestLocateWasmExec(t *testing.T) {
 	}
 }
 
-func TestRenderIndexHTMLEscapesTitleAndPreloadsHostOnly(t *testing.T) {
+func TestRenderIndexHTMLEscapesTitleAndPreloads(t *testing.T) {
 	if got := string(RenderIndexHTML("Default")); !strings.Contains(got, `<link rel="modulepreload" href="./host.mjs">`) {
 		t.Fatalf("RenderIndexHTML missing host.mjs modulepreload: %s", got)
 	}
@@ -65,12 +69,41 @@ func TestRenderIndexHTMLEscapesTitleAndPreloadsHostOnly(t *testing.T) {
 		if !strings.Contains(htmlStr, `<link rel="modulepreload" href="./host.mjs">`) {
 			t.Fatalf("mode=%s missing host.mjs modulepreload: %s", mode, htmlStr)
 		}
-		if strings.Contains(htmlStr, `href="./app.wasm"`) {
-			t.Fatalf("mode=%s must not preload app.wasm in stage 7A: %s", mode, htmlStr)
+		if strings.Contains(htmlStr, `<link rel="preload"`) {
+			t.Fatalf("mode=%s without hashed app.wasm must not emit fetch preload: %s", mode, htmlStr)
+		}
+		if !strings.Contains(htmlStr, `<script type="application/json" id="ambi-bundle-assets">`) {
+			t.Fatalf("mode=%s missing #ambi-bundle-assets JSON: %s", mode, htmlStr)
 		}
 		if !strings.Contains(htmlStr, `src="./host.mjs"`) {
 			t.Fatalf("mode=%s missing host.mjs module script: %s", mode, htmlStr)
 		}
+	}
+
+	// Hashed prod bundle emits ordered modulepreload -> fetch preload -> JSON map -> script.
+	hashedNames := map[string]string{
+		"host.mjs":               "host.0123456789abcdef.mjs",
+		"worker.mjs":             "worker.1111111111111111.mjs",
+		"gpu_executor.mjs":       "gpu_executor.2222222222222222.mjs",
+		"webgl2_executor.mjs":    "webgl2_executor.3333333333333333.mjs",
+		"webgl2_shaders_gen.mjs": "webgl2_shaders_gen.4444444444444444.mjs",
+		"wasm_exec.js":           "wasm_exec.5555555555555555.js",
+		"app.wasm":               "app.6666666666666666.wasm",
+	}
+	prodHTML := string(RenderIndexHTMLWithAssets("Prod", ModeProd, hashedNames))
+	idxMod := strings.Index(prodHTML, `<link rel="modulepreload" href="./host.0123456789abcdef.mjs">`)
+	idxPre := strings.Index(prodHTML, `<link rel="preload" href="./app.6666666666666666.wasm" as="fetch">`)
+	idxMap := strings.Index(prodHTML, `<script type="application/json" id="ambi-bundle-assets">`)
+	idxHeadEnd := strings.Index(prodHTML, `</head>`)
+	idxScript := strings.Index(prodHTML, `<script type="module" src="./host.0123456789abcdef.mjs"></script>`)
+	if !(idxMod >= 0 && idxMod < idxPre && idxPre < idxMap && idxMap < idxHeadEnd && idxHeadEnd < idxScript) {
+		t.Fatalf("unexpected prod HTML element order: mod=%d pre=%d map=%d headEnd=%d script=%d html=%s",
+			idxMod, idxPre, idxMap, idxHeadEnd, idxScript, prodHTML)
+	}
+	// ModeDev with hashed names still must not emit app.wasm preload.
+	devHashedHTML := string(RenderIndexHTMLWithAssets("Dev", ModeDev, hashedNames))
+	if strings.Contains(devHashedHTML, `<link rel="preload"`) {
+		t.Fatalf("ModeDev must not emit app.wasm preload even with hashed assetNames: %s", devHashedHTML)
 	}
 }
 
@@ -148,12 +181,30 @@ func TestWriteBundleCleansStaleSidecarsAndManifest(t *testing.T) {
 	files := AssembleBundleWithMode("Cleanup", ModeProd, []byte("// wasm_exec"), []byte{0x00, 0x61, 0x73, 0x6d})
 	files.Gzip = map[string][]byte{"app.wasm": []byte("gz-wasm")}
 	files.Brotli = map[string][]byte{"app.wasm": []byte("br-wasm")}
-	files.Manifest = []byte(`{"mode":"prod"}`)
+	manifest, err := buildManifest(files, ModeProd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files.Manifest = manifest
+	appFile := files.AssetNames["app.wasm"]
+
+	// Unmanaged file, subdirectory, and symlink must survive cleanup untouched.
+	if err := os.MkdirAll(filepath.Join(dir, "keepdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("user"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink("keep.txt", filepath.Join(dir, "app.wasm")); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	if err := WriteBundle(dir, files); err != nil {
 		t.Fatalf("WriteBundle prod(gz+br) failed: %v", err)
 	}
-	for _, name := range []string{"app.wasm.gz", "app.wasm.br", manifestFilename} {
+	for _, name := range []string{appFile, appFile + ".gz", appFile + ".br", manifestFilename} {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			t.Fatalf("expected %s to exist: %v", name, err)
 		}
@@ -161,26 +212,67 @@ func TestWriteBundleCleansStaleSidecarsAndManifest(t *testing.T) {
 
 	// prod(gz+br) -> prod(-brotli=off): .br must be removed while .gz and manifest stay.
 	files.Brotli = nil
+	files.Manifest, err = buildManifest(files, ModeProd)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := WriteBundle(dir, files); err != nil {
 		t.Fatalf("WriteBundle prod(gz-only) failed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "app.wasm.br")); !os.IsNotExist(err) {
-		t.Fatalf("expected stale app.wasm.br to be removed, err=%v", err)
+	if _, err := os.Stat(filepath.Join(dir, appFile+".br")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale %s.br to be removed, err=%v", appFile, err)
 	}
-	for _, name := range []string{"app.wasm.gz", manifestFilename} {
+	for _, name := range []string{appFile + ".gz", manifestFilename, "keep.txt", "keepdir"} {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			t.Fatalf("expected %s to remain: %v", name, err)
 		}
 	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Lstat(filepath.Join(dir, "app.wasm"))
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected managed-named symlink app.wasm to be skipped, info=%v err=%v", info, err)
+		}
+		if err := os.Remove(filepath.Join(dir, "app.wasm")); err != nil {
+			t.Fatal(err)
+		}
+	}
 
-	// prod -> dev: all sidecars and manifest must be removed.
+	// prod(v1) -> prod(v2): old hashed app.wasm and .gz are replaced and pruned.
+	filesV2 := AssembleBundleWithMode("Cleanup", ModeProd, []byte("// wasm_exec"), []byte{0x00, 0x61, 0x73, 0x6d, 0x02})
+	filesV2.Manifest, err = buildManifest(filesV2, ModeProd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appFileV2 := filesV2.AssetNames["app.wasm"]
+	if appFileV2 == appFile {
+		t.Fatal("distinct wasm bytes must produce distinct hashed filename")
+	}
+	if err := WriteBundle(dir, filesV2); err != nil {
+		t.Fatalf("WriteBundle prod(v2) failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, appFile)); !os.IsNotExist(err) {
+		t.Fatalf("expected stale %s to be removed, err=%v", appFile, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, appFile+".gz")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale %s.gz to be removed, err=%v", appFile, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, appFileV2)); err != nil {
+		t.Fatalf("expected %s to exist: %v", appFileV2, err)
+	}
+
+	// prod -> dev: all hashed files, sidecars, and manifest must be removed.
 	devFiles := AssembleBundleWithMode("Cleanup", ModeDev, []byte("// wasm_exec"), []byte{0x00, 0x61, 0x73, 0x6d})
 	if err := WriteBundle(dir, devFiles); err != nil {
 		t.Fatalf("WriteBundle dev failed: %v", err)
 	}
-	for _, name := range []string{"app.wasm.gz", "app.wasm.br", manifestFilename} {
+	for _, name := range []string{appFileV2, manifestFilename} {
 		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
 			t.Fatalf("expected stale %s to be removed in dev mode, err=%v", name, err)
+		}
+	}
+	for _, name := range []string{"app.wasm", "keep.txt", "keepdir"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("expected %s to exist after dev rebuild: %v", name, err)
 		}
 	}
 }
@@ -223,11 +315,17 @@ func TestHandlerDevAndProdRFC9110(t *testing.T) {
 	files := AssembleBundleWithMode("RFC", ModeProd, []byte("// wasm_exec"), rawWasm)
 	files.Gzip = map[string][]byte{"app.wasm": gzWasm}
 	files.Brotli = map[string][]byte{"app.wasm": brWasm}
-	files.Manifest = []byte(`{"mode":"prod"}`)
+	manifest, err := buildManifest(files, ModeProd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files.Manifest = manifest
+	appFile := files.AssetNames["app.wasm"]
+	hostFile := files.AssetNames["host.mjs"]
 
-	// Dev mode never upgrades to prod even when sidecars are populated.
+	// Dev mode never upgrades to prod even when sidecars and hashed names are populated.
 	devHandler := NewHandlerWithMode(files, ModeDev)
-	devReq := httptest.NewRequest(http.MethodGet, "/app.wasm", nil)
+	devReq := httptest.NewRequest(http.MethodGet, "/"+appFile, nil)
 	devReq.Header.Add("Accept-Encoding", "br, gzip")
 	devRec := httptest.NewRecorder()
 	devHandler.ServeHTTP(devRec, devReq)
@@ -241,13 +339,13 @@ func TestHandlerDevAndProdRFC9110(t *testing.T) {
 	}
 
 	// Dev HEAD carries Content-Length and If-None-Match yields 304 with empty body.
-	devHead := httptest.NewRequest(http.MethodHead, "/app.wasm", nil)
+	devHead := httptest.NewRequest(http.MethodHead, "/"+appFile, nil)
 	devHeadRec := httptest.NewRecorder()
 	devHandler.ServeHTTP(devHeadRec, devHead)
 	if devHeadRec.Code != http.StatusOK || devHeadRec.Header().Get("Content-Length") != strconv.Itoa(len(rawWasm)) || devHeadRec.Body.Len() != 0 {
 		t.Fatalf("dev HEAD mismatch: code=%d cl=%q len=%d", devHeadRec.Code, devHeadRec.Header().Get("Content-Length"), devHeadRec.Body.Len())
 	}
-	dev304 := httptest.NewRequest(http.MethodGet, "/app.wasm", nil)
+	dev304 := httptest.NewRequest(http.MethodGet, "/"+appFile, nil)
 	dev304.Header.Set("If-None-Match", "W/"+etagID)
 	dev304Rec := httptest.NewRecorder()
 	devHandler.ServeHTTP(dev304Rec, dev304)
@@ -255,7 +353,7 @@ func TestHandlerDevAndProdRFC9110(t *testing.T) {
 		t.Fatalf("dev 304 mismatch: code=%d hdr=%v len=%d", dev304Rec.Code, dev304Rec.Header(), dev304Rec.Body.Len())
 	}
 
-	// Prod mode negotiation, caching headers, manifest 404, ETag, and 304.
+	// Prod mode negotiation, caching headers, manifest/unhashed 404, ETag, and 304.
 	prodHandler := NewHandlerWithMode(files, ModeProd)
 
 	for _, tc := range []struct {
@@ -265,8 +363,10 @@ func TestHandlerDevAndProdRFC9110(t *testing.T) {
 	}{
 		{"/", "public, no-cache", http.StatusOK},
 		{"/index.html", "public, no-cache", http.StatusOK},
-		{"/host.mjs", "public, no-cache", http.StatusOK},
-		{"/app.wasm", "public, no-cache", http.StatusOK},
+		{"/" + hostFile, "public, max-age=31536000, immutable", http.StatusOK},
+		{"/" + appFile, "public, max-age=31536000, immutable", http.StatusOK},
+		{"/host.mjs", "", http.StatusNotFound},
+		{"/app.wasm", "", http.StatusNotFound},
 		{"/bundle-manifest.json", "", http.StatusNotFound},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
@@ -280,6 +380,16 @@ func TestHandlerDevAndProdRFC9110(t *testing.T) {
 				t.Fatalf("prod GET %s hdr=%v, want cc=%q Vary=Accept-Encoding", tc.path, rec.Header(), tc.wantCC)
 			}
 		}
+	}
+
+	// Forged 16-hex filename not matching raw SHA-256 downgrades Cache-Control at source.
+	forged := files
+	forged.AssetNames = map[string]string{"app.wasm": "app.0000000000000000.wasm"}
+	forgedReq := httptest.NewRequest(http.MethodGet, "/app.0000000000000000.wasm", nil)
+	forgedRec := httptest.NewRecorder()
+	NewHandlerWithMode(forged, ModeProd).ServeHTTP(forgedRec, forgedReq)
+	if forgedRec.Code != http.StatusOK || forgedRec.Header().Get("Cache-Control") != "public, no-cache" {
+		t.Fatalf("forged hashed filename must not be immutable: code=%d hdr=%v", forgedRec.Code, forgedRec.Header())
 	}
 
 	negCases := []struct {
@@ -300,7 +410,7 @@ func TestHandlerDevAndProdRFC9110(t *testing.T) {
 	}
 	for _, tc := range negCases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/app.wasm", nil)
+			req := httptest.NewRequest(http.MethodGet, "/"+appFile, nil)
 			for _, h := range tc.headers {
 				req.Header.Add("Accept-Encoding", h)
 			}
@@ -331,7 +441,7 @@ func TestHandlerDevAndProdRFC9110(t *testing.T) {
 		{name: "mismatch_returns_200", inm: []string{etagID}, ae: "br", want: http.StatusOK, etag: etagBR, enc: "br"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/app.wasm", nil)
+			req := httptest.NewRequest(http.MethodGet, "/"+appFile, nil)
 			req.Header.Set("Accept-Encoding", tc.ae)
 			for _, v := range tc.inm {
 				req.Header.Add("If-None-Match", v)
@@ -348,7 +458,7 @@ func TestHandlerDevAndProdRFC9110(t *testing.T) {
 	}
 
 	// HEAD in prod sets Content-Length to the negotiated representation size.
-	headReq := httptest.NewRequest(http.MethodHead, "/app.wasm", nil)
+	headReq := httptest.NewRequest(http.MethodHead, "/"+appFile, nil)
 	headReq.Header.Set("Accept-Encoding", "br")
 	headRec := httptest.NewRecorder()
 	prodHandler.ServeHTTP(headRec, headReq)
@@ -359,7 +469,7 @@ func TestHandlerDevAndProdRFC9110(t *testing.T) {
 	// Missing .br sidecar falls back to gzip when both are accepted.
 	gzOnly := files
 	gzOnly.Brotli = nil
-	gzReq := httptest.NewRequest(http.MethodGet, "/app.wasm", nil)
+	gzReq := httptest.NewRequest(http.MethodGet, "/"+appFile, nil)
 	gzReq.Header.Set("Accept-Encoding", "br, gzip")
 	gzRec := httptest.NewRecorder()
 	NewHandlerWithMode(gzOnly, ModeProd).ServeHTTP(gzRec, gzReq)
@@ -371,7 +481,7 @@ func TestHandlerDevAndProdRFC9110(t *testing.T) {
 	gzAlt := files
 	gzAlt.Brotli = nil
 	gzAlt.Gzip = map[string][]byte{"app.wasm": gzWasmAlt}
-	gzAltReq := httptest.NewRequest(http.MethodGet, "/app.wasm", nil)
+	gzAltReq := httptest.NewRequest(http.MethodGet, "/"+appFile, nil)
 	gzAltReq.Header.Set("Accept-Encoding", "gzip")
 	gzAltReq.Header.Set("If-None-Match", etagGZ)
 	gzAltRec := httptest.NewRecorder()
@@ -441,4 +551,285 @@ func TestSplitETagListNoBackslashEscape(t *testing.T) {
 	if !matchIfNoneMatch([]string{`"abc\", "target-etag"`}, `"target-etag"`) {
 		t.Fatal("expected backslash before closing quote not to swallow following ETag")
 	}
+}
+
+func TestContentHashNamingWriteAndLoadValidation(t *testing.T) {
+	// Naming helper edge cases.
+	sum := sha256.Sum256([]byte("payload"))
+	hexStr := hex.EncodeToString(sum[:])
+	if got := hashedFilenameFromSum("index.html", sum); got != "index.html" {
+		t.Fatalf("index.html must not be hashed, got %q", got)
+	}
+	if stem, ext := splitAssetName("noext"); stem != "noext" || ext != "" {
+		t.Fatalf("splitAssetName(noext) = (%q, %q)", stem, ext)
+	}
+	if isLowerHex("") || isLowerHex("0123ABCDEF") || isLowerHex("zzzz") || !isLowerHex("0123456789abcdef") {
+		t.Fatal("isLowerHex returned unexpected result")
+	}
+	wantApp := "app." + hexStr[:16] + ".wasm"
+	if got := hashedFilenameFromSum("app.wasm", sum); got != wantApp {
+		t.Fatalf("hashedFilenameFromSum = %q, want %q", got, wantApp)
+	}
+	if isHashedAssetFilename("index.html", "index.0123456789abcdef.html") ||
+		isHashedAssetFilename("app.wasm", "app.1234.wasm") ||
+		isHashedAssetFilename("app.wasm", "other.0123456789abcdef.wasm") ||
+		isHashedAssetFilename("app.wasm", "app.0123456789ABCDEF.wasm") ||
+		!isHashedAssetFilename("app.wasm", wantApp) {
+		t.Fatal("isHashedAssetFilename returned unexpected result")
+	}
+	if !isManagedBundleFilename(manifestFilename) ||
+		!isManagedBundleFilename(wantApp+".gz") ||
+		!isManagedBundleFilename(wantApp+".br") ||
+		isManagedBundleFilename("README.md") ||
+		isManagedBundleFilename("app.NOTHEX0123456789.wasm") {
+		t.Fatal("isManagedBundleFilename returned unexpected result")
+	}
+
+	// WriteBundle pre-write validation must fail without creating or writing files.
+	badDir := filepath.Join(t.TempDir(), "should-not-exist")
+	base := AssembleBundleWithMode("Val", ModeProd, []byte("// exec"), []byte{0x00, 0x61, 0x73, 0x6d})
+	base.Manifest = nil
+	if err := WriteBundle(badDir, base); err == nil || !strings.Contains(err.Error(), "requires non-empty bundle-manifest.json") {
+		t.Fatalf("expected missing manifest error, got %v", err)
+	}
+	if _, err := os.Stat(badDir); !os.IsNotExist(err) {
+		t.Fatalf("WriteBundle must not touch disk when validation fails, err=%v", err)
+	}
+	badName := AssembleBundle("Val", []byte("// exec"), []byte{0x00, 0x61, 0x73, 0x6d})
+	badName.AssetNames = map[string]string{"app.wasm": "../evil.wasm"}
+	if err := WriteBundle(badDir, badName); err == nil || !strings.Contains(err.Error(), "invalid bundle filename") {
+		t.Fatalf("expected invalid filename error, got %v", err)
+	}
+	emptyAsset := AssembleBundle("Val", []byte("// exec"), nil)
+	if err := WriteBundle(badDir, emptyAsset); err == nil || !strings.Contains(err.Error(), "empty bundle asset") {
+		t.Fatalf("expected empty asset error, got %v", err)
+	}
+	dupName := AssembleBundle("Val", []byte("// exec"), []byte{0x00, 0x61, 0x73, 0x6d})
+	dupName.AssetNames = map[string]string{"app.wasm": "host.mjs"}
+	if err := WriteBundle(badDir, dupName); err == nil || !strings.Contains(err.Error(), "invalid bundle filename") {
+		t.Fatalf("expected mismatched asset filename error, got %v", err)
+	}
+
+	// Valid prod bundle round-trips via WriteBundle -> LoadBundle with Manifest preserved.
+	makeProdDir := func(t *testing.T) (string, BundleFiles, bundleManifest) {
+		t.Helper()
+		dir := t.TempDir()
+		f := AssembleBundleWithMode("Load", ModeProd, []byte("// exec"), []byte{0x00, 0x61, 0x73, 0x6d, 0x01})
+		f.Gzip = map[string][]byte{"app.wasm": []byte("gz-bytes")}
+		f.Brotli = map[string][]byte{"app.wasm": []byte("br-bytes")}
+		mBytes, err := buildManifest(f, ModeProd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Manifest = mBytes
+		if err := WriteBundle(dir, f); err != nil {
+			t.Fatal(err)
+		}
+		var m bundleManifest
+		if err := json.Unmarshal(mBytes, &m); err != nil {
+			t.Fatal(err)
+		}
+		return dir, f, m
+	}
+
+	dir, prodFiles, prodManifest := makeProdDir(t)
+	loaded, err := LoadBundle(dir)
+	if err != nil {
+		t.Fatalf("LoadBundle(valid prod) failed: %v", err)
+	}
+	if !bytes.Equal(loaded.Manifest, prodFiles.Manifest) {
+		t.Fatal("LoadBundle must populate BundleFiles.Manifest")
+	}
+	if loaded.AssetNames["app.wasm"] != prodFiles.AssetNames["app.wasm"] {
+		t.Fatalf("AssetNames mismatch: got %q want %q", loaded.AssetNames["app.wasm"], prodFiles.AssetNames["app.wasm"])
+	}
+	if !bytes.Equal(loaded.Gzip["app.wasm"], prodFiles.Gzip["app.wasm"]) || !bytes.Equal(loaded.Brotli["app.wasm"], prodFiles.Brotli["app.wasm"]) {
+		t.Fatal("LoadBundle sidecars mismatch")
+	}
+
+	// Non-ErrNotExist error on bundle-manifest.json must fail instead of falling back.
+	dirErr := t.TempDir()
+	devFiles := AssembleBundle("Dev", []byte("// exec"), []byte{0x00, 0x61, 0x73, 0x6d})
+	if err := WriteBundle(dirErr, devFiles); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dirErr, manifestFilename), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadBundle(dirErr); err == nil || !strings.Contains(err.Error(), "read bundle-manifest.json") {
+		t.Fatalf("LoadBundle(manifest dir) = %v, want read error", err)
+	}
+
+	// Table of manifest tampering failures.
+	mutCases := []struct {
+		name    string
+		mutate  func(t *testing.T, d string, m *bundleManifest) []byte
+		wantErr string
+	}{
+		{
+			name:    "empty_manifest",
+			mutate:  func(_ *testing.T, _ string, _ *bundleManifest) []byte { return nil },
+			wantErr: "empty bundle-manifest.json",
+		},
+		{
+			name:    "invalid_json",
+			mutate:  func(_ *testing.T, _ string, _ *bundleManifest) []byte { return []byte("{bad") },
+			wantErr: "parse bundle-manifest.json",
+		},
+		{
+			name: "wrong_mode",
+			mutate: func(_ *testing.T, _ string, m *bundleManifest) []byte {
+				m.Mode = ModeDev
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "unsupported manifest mode",
+		},
+		{
+			name: "wrong_asset_count",
+			mutate: func(_ *testing.T, _ string, m *bundleManifest) []byte {
+				m.Assets = m.Assets[:7]
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "expected 8",
+		},
+		{
+			name: "unknown_asset",
+			mutate: func(_ *testing.T, _ string, m *bundleManifest) []byte {
+				m.Assets[7].Name = "unknown.js"
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "unknown manifest asset",
+		},
+		{
+			name: "duplicate_asset",
+			mutate: func(_ *testing.T, _ string, m *bundleManifest) []byte {
+				m.Assets[7].Name = "host.mjs"
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "duplicate manifest asset",
+		},
+		{
+			name: "invalid_filename",
+			mutate: func(_ *testing.T, _ string, m *bundleManifest) []byte {
+				m.Assets[7].File = "../app.wasm"
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "invalid manifest filename",
+		},
+		{
+			name: "hashed_flag_mismatch",
+			mutate: func(_ *testing.T, _ string, m *bundleManifest) []byte {
+				m.Assets[7].Hashed = false
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "hashed=false mismatch",
+		},
+		{
+			name: "missing_file",
+			mutate: func(t *testing.T, d string, m *bundleManifest) []byte {
+				t.Helper()
+				if err := os.Remove(filepath.Join(d, m.Assets[7].File)); err != nil {
+					t.Fatal(err)
+				}
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "read app.",
+		},
+		{
+			name: "empty_file",
+			mutate: func(t *testing.T, d string, m *bundleManifest) []byte {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(d, m.Assets[7].File), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "empty bundle asset",
+		},
+		{
+			name: "raw_size_mismatch",
+			mutate: func(_ *testing.T, _ string, m *bundleManifest) []byte {
+				m.Assets[7].RawBytes++
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "manifest expects",
+		},
+		{
+			name: "sha256_mismatch",
+			mutate: func(_ *testing.T, _ string, m *bundleManifest) []byte {
+				m.Assets[7].SHA256 = strings.Repeat("0", 64)
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "sha256=",
+		},
+		{
+			name: "filename_hash_mismatch",
+			mutate: func(t *testing.T, d string, m *bundleManifest) []byte {
+				t.Helper()
+				orig := m.Assets[7].File
+				wrong := "app.0000000000000000.wasm"
+				if err := os.Rename(filepath.Join(d, orig), filepath.Join(d, wrong)); err != nil {
+					t.Fatal(err)
+				}
+				m.Assets[7].File = wrong
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "does not match content hash",
+		},
+		{
+			name: "negative_sidecar_size",
+			mutate: func(_ *testing.T, _ string, m *bundleManifest) []byte {
+				m.Assets[7].GzipBytes = -1
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "negative sidecar size",
+		},
+		{
+			name: "missing_declared_sidecar",
+			mutate: func(t *testing.T, d string, m *bundleManifest) []byte {
+				t.Helper()
+				if err := os.Remove(filepath.Join(d, m.Assets[7].File+".gz")); err != nil {
+					t.Fatal(err)
+				}
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "missing sidecar",
+		},
+		{
+			name: "sidecar_size_mismatch",
+			mutate: func(_ *testing.T, _ string, m *bundleManifest) []byte {
+				m.Assets[7].BrotliBytes += 5
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "sidecar ",
+		},
+	}
+
+	for _, tc := range mutCases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _, m := makeProdDir(t)
+			raw := tc.mutate(t, d, &m)
+			if err := os.WriteFile(filepath.Join(d, manifestFilename), raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadBundle(d); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("%s: LoadBundle err=%v, want substring %q", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+	_ = prodManifest
 }

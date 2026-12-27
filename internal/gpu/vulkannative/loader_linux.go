@@ -35,12 +35,19 @@ type vkInstanceProcs struct {
 	getDeviceProcAddr                  uintptr
 	createDebugUtilsMessengerEXT       uintptr
 	destroyDebugUtilsMessengerEXT      uintptr
+	destroySurfaceKHR                  uintptr
+	getPhysicalDeviceSurfaceSupportKHR uintptr
+	getPhysicalDeviceSurfaceCapsKHR    uintptr
+	getPhysicalDeviceSurfaceFormatsKHR uintptr
+	getPhysicalDeviceSurfaceModesKHR   uintptr
+	createXlibSurfaceKHR               uintptr
 }
 
 type vkDeviceProcs struct {
 	destroyDevice                uintptr
 	getDeviceQueue               uintptr
 	queueSubmit                  uintptr
+	queueWaitIdle                uintptr
 	allocateMemory               uintptr
 	freeMemory                   uintptr
 	mapMemory                    uintptr
@@ -105,6 +112,11 @@ type vkDeviceProcs struct {
 	cmdSetScissor                uintptr
 	cmdDraw                      uintptr
 	deviceWaitIdle               uintptr
+	createSwapchainKHR           uintptr
+	destroySwapchainKHR          uintptr
+	getSwapchainImagesKHR        uintptr
+	acquireNextImageKHR          uintptr
+	queuePresentKHR              uintptr
 }
 
 type vkLoader struct {
@@ -187,7 +199,7 @@ func resolveProcTable(getter, obj uintptr, entries []procEntry, s *vkABIScratch)
 	return nil
 }
 
-func loadInstanceProcsWith(getter, instance uintptr, enableValidation bool, s *vkABIScratch) (vkInstanceProcs, error) {
+func loadInstanceProcsWith(getter, instance uintptr, enableValidation, enableXlibWSI bool, s *vkABIScratch) (vkInstanceProcs, error) {
 	var p vkInstanceProcs
 	required := []procEntry{
 		{"vkDestroyInstance", &p.destroyInstance},
@@ -218,15 +230,29 @@ func loadInstanceProcsWith(getter, instance uintptr, enableValidation bool, s *v
 			return p, err
 		}
 	}
+	if enableXlibWSI {
+		wsiEntries := []procEntry{
+			{"vkDestroySurfaceKHR", &p.destroySurfaceKHR},
+			{"vkGetPhysicalDeviceSurfaceSupportKHR", &p.getPhysicalDeviceSurfaceSupportKHR},
+			{"vkGetPhysicalDeviceSurfaceCapabilitiesKHR", &p.getPhysicalDeviceSurfaceCapsKHR},
+			{"vkGetPhysicalDeviceSurfaceFormatsKHR", &p.getPhysicalDeviceSurfaceFormatsKHR},
+			{"vkGetPhysicalDeviceSurfacePresentModesKHR", &p.getPhysicalDeviceSurfaceModesKHR},
+			{"vkCreateXlibSurfaceKHR", &p.createXlibSurfaceKHR},
+		}
+		if err := resolveProcTable(getter, instance, wsiEntries, s); err != nil {
+			return p, err
+		}
+	}
 	return p, nil
 }
 
-func loadDeviceProcsWith(getter, device uintptr, s *vkABIScratch) (vkDeviceProcs, error) {
+func loadDeviceProcsWith(getter, device uintptr, enableSwapchain bool, s *vkABIScratch) (vkDeviceProcs, error) {
 	var p vkDeviceProcs
 	entries := []procEntry{
 		{"vkDestroyDevice", &p.destroyDevice},
 		{"vkGetDeviceQueue", &p.getDeviceQueue},
 		{"vkQueueSubmit", &p.queueSubmit},
+		{"vkQueueWaitIdle", &p.queueWaitIdle},
 		{"vkAllocateMemory", &p.allocateMemory},
 		{"vkFreeMemory", &p.freeMemory},
 		{"vkMapMemory", &p.mapMemory},
@@ -295,6 +321,18 @@ func loadDeviceProcsWith(getter, device uintptr, s *vkABIScratch) (vkDeviceProcs
 	if err := resolveProcTable(getter, device, entries, s); err != nil {
 		return p, err
 	}
+	if enableSwapchain {
+		wsiEntries := []procEntry{
+			{"vkCreateSwapchainKHR", &p.createSwapchainKHR},
+			{"vkDestroySwapchainKHR", &p.destroySwapchainKHR},
+			{"vkGetSwapchainImagesKHR", &p.getSwapchainImagesKHR},
+			{"vkAcquireNextImageKHR", &p.acquireNextImageKHR},
+			{"vkQueuePresentKHR", &p.queuePresentKHR},
+		}
+		if err := resolveProcTable(getter, device, wsiEntries, s); err != nil {
+			return p, err
+		}
+	}
 	return p, nil
 }
 
@@ -305,13 +343,19 @@ type vkProbeAPI interface {
 	createInstance(infoAddr, allocAddr, outInstanceAddr uintptr) int32
 	// loadInstance must destroy instance and return a nil API on failure so
 	// callers never invoke zero proc pointers or leak the handle.
-	loadInstance(instance uintptr, enableValidation bool, s *vkABIScratch) (vkInstanceAPI, error)
+	loadInstance(instance uintptr, enableValidation, enableXlibWSI bool, s *vkABIScratch) (vkInstanceAPI, error)
 }
 
 type vkInstanceAPI interface {
 	destroyInstance(instance uintptr)
 	createDebugUtilsMessengerEXT(instance, infoAddr, outAddr uintptr) int32
 	destroyDebugUtilsMessengerEXT(instance uintptr, messenger uint64)
+	destroySurfaceKHR(instance uintptr, surface uint64)
+	getPhysicalDeviceSurfaceSupportKHR(phys uintptr, queueFamily uint32, surface uint64, outSupportedAddr uintptr) int32
+	getPhysicalDeviceSurfaceCapabilitiesKHR(phys uintptr, surface uint64, outCapsAddr uintptr) int32
+	getPhysicalDeviceSurfaceFormatsKHR(phys uintptr, surface uint64, countAddr, formatsAddr uintptr) int32
+	getPhysicalDeviceSurfacePresentModesKHR(phys uintptr, surface uint64, countAddr, modesAddr uintptr) int32
+	createXlibSurfaceKHR(instance, infoAddr, outSurfaceAddr uintptr) int32
 	enumeratePhysicalDevices(instance, countAddr, devsAddr uintptr) int32
 	getPhysicalDeviceProperties(phys, propsAddr uintptr)
 	getPhysicalDeviceProperties2(phys, props2Addr uintptr)
@@ -325,13 +369,14 @@ type vkInstanceAPI interface {
 	createDevice(phys, infoAddr, outDevAddr uintptr) int32
 	// loadDevice must destroy device and return a nil API on failure so callers
 	// never invoke zero proc pointers or leak the handle.
-	loadDevice(device uintptr, s *vkABIScratch) (vkDeviceAPI, error)
+	loadDevice(device uintptr, enableSwapchain bool, s *vkABIScratch) (vkDeviceAPI, error)
 }
 
 type vkDeviceAPI interface {
 	destroyDevice(device uintptr)
 	getDeviceQueue(device uintptr, family, index uint32, outQueueAddr uintptr)
 	queueSubmit(queue uintptr, submitCount uint32, submitsAddr uintptr, fence uint64) int32
+	queueWaitIdle(queue uintptr) int32
 	allocateMemory(device, infoAddr, outMemAddr uintptr) int32
 	freeMemory(device uintptr, mem uint64)
 	mapMemory(device uintptr, mem, offset, size uint64, flags uint32, outDataAddr uintptr) int32
@@ -396,6 +441,11 @@ type vkDeviceAPI interface {
 	cmdSetScissor(cb uintptr, firstScissor, count uint32, scissorsAddr uintptr)
 	cmdDraw(cb uintptr, vertexCount, instanceCount, firstVertex, firstInstance uint32)
 	deviceWaitIdle(device uintptr) int32
+	createSwapchainKHR(device, infoAddr, outSwapchainAddr uintptr) int32
+	destroySwapchainKHR(device uintptr, swapchain uint64)
+	getSwapchainImagesKHR(device uintptr, swapchain uint64, countAddr, imagesAddr uintptr) int32
+	acquireNextImageKHR(device uintptr, swapchain, timeout, sem, fence uint64, outImageIndexAddr uintptr) int32
+	queuePresentKHR(queue, presentInfoAddr uintptr) int32
 }
 
 type realVKProbeAPI struct {
@@ -422,11 +472,11 @@ func (a realVKProbeAPI) createInstance(infoAddr, allocAddr, outInstanceAddr uint
 	return int32(r)
 }
 
-func (a realVKProbeAPI) loadInstance(instance uintptr, enableValidation bool, s *vkABIScratch) (vkInstanceAPI, error) {
+func (a realVKProbeAPI) loadInstance(instance uintptr, enableValidation, enableXlibWSI bool, s *vkABIScratch) (vkInstanceAPI, error) {
 	if instance == 0 {
 		return nil, errors.New("vulkannative: null VkInstance")
 	}
-	procs, err := loadInstanceProcsWith(a.loader.getInstanceProcAddr, instance, enableValidation, s)
+	procs, err := loadInstanceProcsWith(a.loader.getInstanceProcAddr, instance, enableValidation, enableXlibWSI, s)
 	if err != nil {
 		if procs.destroyInstance != 0 {
 			_, _, _ = purego.SyscallN(procs.destroyInstance, instance, 0)
@@ -451,6 +501,35 @@ func (a realVKInstanceAPI) createDebugUtilsMessengerEXT(instance, infoAddr, outA
 
 func (a realVKInstanceAPI) destroyDebugUtilsMessengerEXT(instance uintptr, messenger uint64) {
 	_, _, _ = purego.SyscallN(a.procs.destroyDebugUtilsMessengerEXT, instance, uintptr(messenger), 0)
+}
+
+func (a realVKInstanceAPI) destroySurfaceKHR(instance uintptr, surface uint64) {
+	_, _, _ = purego.SyscallN(a.procs.destroySurfaceKHR, instance, uintptr(surface), 0)
+}
+
+func (a realVKInstanceAPI) getPhysicalDeviceSurfaceSupportKHR(phys uintptr, queueFamily uint32, surface uint64, outSupportedAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.getPhysicalDeviceSurfaceSupportKHR, phys, uintptr(queueFamily), uintptr(surface), outSupportedAddr)
+	return int32(r)
+}
+
+func (a realVKInstanceAPI) getPhysicalDeviceSurfaceCapabilitiesKHR(phys uintptr, surface uint64, outCapsAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.getPhysicalDeviceSurfaceCapsKHR, phys, uintptr(surface), outCapsAddr)
+	return int32(r)
+}
+
+func (a realVKInstanceAPI) getPhysicalDeviceSurfaceFormatsKHR(phys uintptr, surface uint64, countAddr, formatsAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.getPhysicalDeviceSurfaceFormatsKHR, phys, uintptr(surface), countAddr, formatsAddr)
+	return int32(r)
+}
+
+func (a realVKInstanceAPI) getPhysicalDeviceSurfacePresentModesKHR(phys uintptr, surface uint64, countAddr, modesAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.getPhysicalDeviceSurfaceModesKHR, phys, uintptr(surface), countAddr, modesAddr)
+	return int32(r)
+}
+
+func (a realVKInstanceAPI) createXlibSurfaceKHR(instance, infoAddr, outSurfaceAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.createXlibSurfaceKHR, instance, infoAddr, 0, outSurfaceAddr)
+	return int32(r)
 }
 
 func (a realVKInstanceAPI) enumeratePhysicalDevices(instance, countAddr, devsAddr uintptr) int32 {
@@ -501,11 +580,11 @@ func (a realVKInstanceAPI) createDevice(phys, infoAddr, outDevAddr uintptr) int3
 	return int32(r)
 }
 
-func (a realVKInstanceAPI) loadDevice(device uintptr, s *vkABIScratch) (vkDeviceAPI, error) {
+func (a realVKInstanceAPI) loadDevice(device uintptr, enableSwapchain bool, s *vkABIScratch) (vkDeviceAPI, error) {
 	if device == 0 {
 		return nil, errors.New("vulkannative: null VkDevice")
 	}
-	procs, err := loadDeviceProcsWith(a.procs.getDeviceProcAddr, device, s)
+	procs, err := loadDeviceProcsWith(a.procs.getDeviceProcAddr, device, enableSwapchain, s)
 	if err != nil {
 		if procs.destroyDevice != 0 {
 			_, _, _ = purego.SyscallN(procs.destroyDevice, device, 0)
@@ -529,6 +608,11 @@ func (a realVKDeviceAPI) getDeviceQueue(device uintptr, family, index uint32, ou
 
 func (a realVKDeviceAPI) queueSubmit(queue uintptr, submitCount uint32, submitsAddr uintptr, fence uint64) int32 {
 	r, _, _ := purego.SyscallN(a.procs.queueSubmit, queue, uintptr(submitCount), submitsAddr, uintptr(fence))
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) queueWaitIdle(queue uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.queueWaitIdle, queue)
 	return int32(r)
 }
 
@@ -829,5 +913,29 @@ func (a realVKDeviceAPI) cmdDraw(cb uintptr, vertexCount, instanceCount, firstVe
 
 func (a realVKDeviceAPI) deviceWaitIdle(device uintptr) int32 {
 	r, _, _ := purego.SyscallN(a.procs.deviceWaitIdle, device)
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) createSwapchainKHR(device, infoAddr, outSwapchainAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.createSwapchainKHR, device, infoAddr, 0, outSwapchainAddr)
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) destroySwapchainKHR(device uintptr, swapchain uint64) {
+	_, _, _ = purego.SyscallN(a.procs.destroySwapchainKHR, device, uintptr(swapchain), 0)
+}
+
+func (a realVKDeviceAPI) getSwapchainImagesKHR(device uintptr, swapchain uint64, countAddr, imagesAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.getSwapchainImagesKHR, device, uintptr(swapchain), countAddr, imagesAddr)
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) acquireNextImageKHR(device uintptr, swapchain, timeout, sem, fence uint64, outImageIndexAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.acquireNextImageKHR, device, uintptr(swapchain), uintptr(timeout), uintptr(sem), uintptr(fence), outImageIndexAddr)
+	return int32(r)
+}
+
+func (a realVKDeviceAPI) queuePresentKHR(queue, presentInfoAddr uintptr) int32 {
+	r, _, _ := purego.SyscallN(a.procs.queuePresentKHR, queue, presentInfoAddr)
 	return int32(r)
 }

@@ -70,6 +70,7 @@ type probeSnapshot struct {
 	hasDrmFormatModifier               bool
 	hasExternalSemaphoreFd             bool
 	hasQueueFamilyForeign              bool
+	hasSwapchain                       bool
 	channelBFormats                    []formatProbeResult
 	validationErrors                   int
 	validationWarnings                 int
@@ -159,7 +160,7 @@ func probeRuntimeCore(api vkProbeAPI, s *vkABIScratch, enableValidation, injectB
 		}()
 	}
 
-	instance, instAPI, messenger, err := createVulkanInstance(api, s, "ambi-vk-probe", enableValidation, collectorToken)
+	instance, instAPI, messenger, err := createVulkanInstance(api, s, "ambi-vk-probe", enableValidation, false, collectorToken)
 	if instAPI != nil && instance != 0 {
 		defer instAPI.destroyInstance(instance)
 	}
@@ -179,7 +180,7 @@ func probeRuntimeCore(api vkProbeAPI, s *vkABIScratch, enableValidation, injectB
 	}
 	selected.snap.instanceVersion = instVersion
 
-	device, devAPI, err := createVulkanDevice(instAPI, selected.phys, selected.snap.graphicsQueueFamily, s)
+	device, devAPI, err := createVulkanDevice(instAPI, selected.phys, selected.snap.graphicsQueueFamily, false, s)
 	if devAPI != nil && device != 0 {
 		defer devAPI.destroyDevice(device)
 	}
@@ -260,7 +261,20 @@ func ensureValidationSupport(api vkProbeAPI, s *vkABIScratch) error {
 }
 
 func queryValidationInstanceExtensions(api vkProbeAPI, s *vkABIScratch) (hasDebugUtils, hasValFeatures bool, err error) {
-	scan := func(layerAddr uintptr) error {
+	info, err := queryInstanceExtensions(api, s, true)
+	return info.hasDebugUtils, info.hasValFeatures, err
+}
+
+type instanceExtSupport struct {
+	hasDebugUtils     bool
+	hasValFeatures    bool
+	hasKHRSurface     bool
+	hasKHRXlibSurface bool
+}
+
+func queryInstanceExtensions(api vkProbeAPI, s *vkABIScratch, scanValidationLayer bool) (instanceExtSupport, error) {
+	var out instanceExtSupport
+	scan := func(layerAddr uintptr, includeWSI bool) error {
 		exts, err := enumerateWithRetry[vkExtensionProperties](s, "vkEnumerateInstanceExtensionProperties", func(countAddr, itemsAddr uintptr) int32 {
 			return api.enumerateInstanceExtensionProperties(layerAddr, countAddr, itemsAddr)
 		})
@@ -270,24 +284,34 @@ func queryValidationInstanceExtensions(api vkProbeAPI, s *vkABIScratch) (hasDebu
 		for i := range exts {
 			switch vkCString(exts[i].extensionName[:]) {
 			case vkExtDebugUtilsName:
-				hasDebugUtils = true
+				out.hasDebugUtils = true
 			case vkExtValidationFeaturesName:
-				hasValFeatures = true
+				out.hasValFeatures = true
+			case vkKhrSurfaceName:
+				if includeWSI {
+					out.hasKHRSurface = true
+				}
+			case vkKhrXlibSurfaceName:
+				if includeWSI {
+					out.hasKHRXlibSurface = true
+				}
 			}
 		}
 		return nil
 	}
-	if err := scan(0); err != nil {
-		return false, false, err
+	if err := scan(0, true); err != nil {
+		return instanceExtSupport{}, err
 	}
-	layerAddr, err := s.writeCString(vkValidationLayerName)
-	if err != nil {
-		return false, false, err
+	if scanValidationLayer {
+		layerAddr, err := s.writeCString(vkValidationLayerName)
+		if err != nil {
+			return instanceExtSupport{}, err
+		}
+		if err := scan(layerAddr, false); err != nil {
+			return instanceExtSupport{}, err
+		}
 	}
-	if err := scan(layerAddr); err != nil {
-		return false, false, err
-	}
-	return hasDebugUtils, hasValFeatures, nil
+	return out, nil
 }
 
 func ensureValidationLayer(api vkProbeAPI, s *vkABIScratch) error {
@@ -303,7 +327,7 @@ func ensureValidationLayer(api vkProbeAPI, s *vkABIScratch) error {
 	return errValidationLayerUnavailable
 }
 
-func createVulkanInstance(api vkProbeAPI, s *vkABIScratch, appName string, enableValidation bool, collectorToken uintptr) (uintptr, vkInstanceAPI, uint64, error) {
+func createVulkanInstance(api vkProbeAPI, s *vkABIScratch, appName string, enableValidation, enableXlibWSI bool, collectorToken uintptr) (uintptr, vkInstanceAPI, uint64, error) {
 	appNameAddr, err := s.writeCString(appName)
 	if err != nil {
 		return 0, nil, 0, err
@@ -328,6 +352,29 @@ func createVulkanInstance(api vkProbeAPI, s *vkABIScratch, appName string, enabl
 		pApplicationInfo: appAddr,
 	}
 
+	extNames := make([]string, 0, 4)
+	if enableValidation {
+		extNames = append(extNames, vkExtDebugUtilsName, vkExtValidationFeaturesName)
+	}
+	if enableXlibWSI {
+		extNames = append(extNames, vkKhrSurfaceName, vkKhrXlibSurfaceName)
+	}
+	if len(extNames) > 0 {
+		extPtrs, extPtrsAddr, err := allocSlice[uintptr](s, len(extNames))
+		if err != nil {
+			return 0, nil, 0, err
+		}
+		for i, name := range extNames {
+			extAddr, err := s.writeCString(name)
+			if err != nil {
+				return 0, nil, 0, err
+			}
+			extPtrs[i] = extAddr
+		}
+		info.enabledExtensionCount = uint32(len(extNames))
+		info.ppEnabledExtensionNames = extPtrsAddr
+	}
+
 	var debugInfoAddr uintptr
 	if enableValidation {
 		debugInfoAddr, err = attachValidationCreateInfo(info, s, collectorToken)
@@ -347,7 +394,7 @@ func createVulkanInstance(api vkProbeAPI, s *vkABIScratch, appName string, enabl
 		return 0, nil, 0, fmt.Errorf("vulkannative: vkCreateInstance: VkResult %d", res)
 	}
 	instance := *instPtr
-	instAPI, err := api.loadInstance(instance, enableValidation, s)
+	instAPI, err := api.loadInstance(instance, enableValidation, enableXlibWSI, s)
 	if err != nil {
 		return 0, nil, 0, err
 	}
@@ -375,21 +422,6 @@ func attachValidationCreateInfo(info *vkInstanceCreateInfo, s *vkABIScratch, col
 		return 0, err
 	}
 	layerPtrs[0] = layerStr
-
-	debugExtStr, err := s.writeCString(vkExtDebugUtilsName)
-	if err != nil {
-		return 0, err
-	}
-	valFeatExtStr, err := s.writeCString(vkExtValidationFeaturesName)
-	if err != nil {
-		return 0, err
-	}
-	extPtrs, extPtrsAddr, err := allocSlice[uintptr](s, 2)
-	if err != nil {
-		return 0, err
-	}
-	extPtrs[0] = debugExtStr
-	extPtrs[1] = valFeatExtStr
 
 	enabledFeats, enabledFeatsAddr, err := allocSlice[uint32](s, 1)
 	if err != nil {
@@ -422,11 +454,10 @@ func attachValidationCreateInfo(info *vkInstanceCreateInfo, s *vkABIScratch, col
 	}
 
 	// Chain order: VkInstanceCreateInfo -> VkValidationFeaturesEXT -> VkDebugUtilsMessengerCreateInfoEXT -> 0.
+	// Enabled extensions are assembled once by createVulkanInstance so WSI extensions are preserved.
 	info.pNext = valFeatsAddr
 	info.enabledLayerCount = 1
 	info.ppEnabledLayerNames = layerPtrsAddr
-	info.enabledExtensionCount = 2
-	info.ppEnabledExtensionNames = extPtrsAddr
 	return dbgInfoAddr, nil
 }
 
@@ -435,7 +466,7 @@ type selectedDevice struct {
 	snap probeSnapshot
 }
 
-func enumerateDeviceCandidates(instAPI vkInstanceAPI, instance uintptr, s *vkABIScratch) ([]selectedDevice, []vulkanAdapterCandidate, error) {
+func enumerateDeviceCandidates(instAPI vkInstanceAPI, instance uintptr, probeSurface uint64, s *vkABIScratch) ([]selectedDevice, []vulkanAdapterCandidate, error) {
 	handles, err := enumerateWithRetry[uintptr](s, "vkEnumeratePhysicalDevices", func(countAddr, itemsAddr uintptr) int32 {
 		return instAPI.enumeratePhysicalDevices(instance, countAddr, itemsAddr)
 	})
@@ -448,7 +479,7 @@ func enumerateDeviceCandidates(instAPI vkInstanceAPI, instance uintptr, s *vkABI
 	devices := make([]selectedDevice, len(handles))
 	candidates := make([]vulkanAdapterCandidate, len(handles))
 	for i, phys := range handles {
-		dev, cand, err := inspectPhysicalDevice(instAPI, phys, s)
+		dev, cand, err := inspectPhysicalDevice(instAPI, phys, probeSurface, s)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -459,7 +490,7 @@ func enumerateDeviceCandidates(instAPI vkInstanceAPI, instance uintptr, s *vkABI
 }
 
 func selectCompatibleDevice(instAPI vkInstanceAPI, instance uintptr, s *vkABIScratch) (selectedDevice, error) {
-	devices, candidates, err := enumerateDeviceCandidates(instAPI, instance, s)
+	devices, candidates, err := enumerateDeviceCandidates(instAPI, instance, 0, s)
 	if err != nil {
 		return selectedDevice{}, err
 	}
@@ -539,7 +570,7 @@ func copyMemProps(src *vkPhysicalDeviceMemoryProperties) memProperties {
 	return dst
 }
 
-func inspectPhysicalDevice(instAPI vkInstanceAPI, phys uintptr, s *vkABIScratch) (selectedDevice, vulkanAdapterCandidate, error) {
+func inspectPhysicalDevice(instAPI vkInstanceAPI, phys uintptr, probeSurface uint64, s *vkABIScratch) (selectedDevice, vulkanAdapterCandidate, error) {
 	// Check apiVersion using plain Vulkan 1.0 Properties first so older 1.1
 	// devices are recorded as rejected before chaining Vulkan 1.2 structs.
 	props1, props1Addr, err := allocStruct[vkPhysicalDeviceProperties](s)
@@ -604,11 +635,11 @@ func inspectPhysicalDevice(instAPI vkInstanceAPI, phys uintptr, s *vkABIScratch)
 		}, nil
 	}
 
-	gfxFamily, hasGfx, err := findGraphicsQueueFamily(instAPI, phys, s)
+	gfxFamilies, err := findGraphicsQueueFamilies(instAPI, phys, s)
 	if err != nil {
 		return selectedDevice{}, vulkanAdapterCandidate{}, err
 	}
-	if !hasGfx {
+	if len(gfxFamilies) == 0 {
 		return selectedDevice{}, vulkanAdapterCandidate{
 			info:        info,
 			compatible:  false,
@@ -626,6 +657,31 @@ func inspectPhysicalDevice(instAPI vkInstanceAPI, phys uintptr, s *vkABIScratch)
 	extNames, err := enumerateDeviceExtensionNames(instAPI, phys, s)
 	if err != nil {
 		return selectedDevice{}, vulkanAdapterCandidate{}, err
+	}
+	hasSwapchain := slices.Contains(extNames, vkKhrSwapchainName)
+	gfxFamily := gfxFamilies[0]
+	if probeSurface != 0 {
+		if !hasSwapchain {
+			return selectedDevice{}, vulkanAdapterCandidate{
+				info:        info,
+				compatible:  false,
+				rejectCause: "missing VK_KHR_swapchain extension",
+				rejectStage: webgpu.StageAdapter,
+			}, nil
+		}
+		matchedFamily, ok, suppErr := findSurfaceGraphicsQueueFamily(instAPI, phys, gfxFamilies, probeSurface, s)
+		if suppErr != nil {
+			return selectedDevice{}, vulkanAdapterCandidate{}, suppErr
+		}
+		if !ok {
+			return selectedDevice{}, vulkanAdapterCandidate{
+				info:        info,
+				compatible:  false,
+				rejectCause: "no graphics queue family supports surface",
+				rejectStage: webgpu.StageAdapter,
+			}, nil
+		}
+		gfxFamily = matchedFamily
 	}
 	hasDRMMod := slices.Contains(extNames, vkExtImageDrmFormatModifierName)
 	formats, err := probeChannelBFormats(instAPI, phys, hasDRMMod, s)
@@ -670,29 +726,49 @@ func inspectPhysicalDevice(instAPI vkInstanceAPI, phys uintptr, s *vkABIScratch)
 		hasDrmFormatModifier:               hasDRMMod,
 		hasExternalSemaphoreFd:             slices.Contains(extNames, vkKhrExternalSemaphoreFdName),
 		hasQueueFamilyForeign:              slices.Contains(extNames, vkExtQueueFamilyForeignName),
+		hasSwapchain:                       hasSwapchain,
 		channelBFormats:                    formats,
 	}
 	return selectedDevice{phys: phys, snap: snap}, vulkanAdapterCandidate{info: info, compatible: true}, nil
 }
 
-func findGraphicsQueueFamily(instAPI vkInstanceAPI, phys uintptr, s *vkABIScratch) (uint32, bool, error) {
+func findGraphicsQueueFamilies(instAPI vkInstanceAPI, phys uintptr, s *vkABIScratch) ([]uint32, error) {
 	countPtr, countAddr, err := allocStruct[uint32](s)
 	if err != nil {
-		return 0, false, err
+		return nil, err
 	}
 	instAPI.getPhysicalDeviceQueueFamilyProperties(phys, countAddr, 0)
 	if *countPtr == 0 {
-		return 0, false, nil
+		return nil, nil
 	}
 	families, familiesAddr, err := allocSlice[vkQueueFamilyProperties](s, int(*countPtr))
 	if err != nil {
-		return 0, false, err
+		return nil, err
 	}
 	instAPI.getPhysicalDeviceQueueFamilyProperties(phys, countAddr, familiesAddr)
 	n := min(int(*countPtr), len(families))
+	var out []uint32
 	for i := range n {
 		if families[i].queueCount > 0 && families[i].queueFlags&vkQueueGraphicsBit != 0 {
-			return uint32(i), true, nil
+			out = append(out, uint32(i))
+		}
+	}
+	return out, nil
+}
+
+func findSurfaceGraphicsQueueFamily(instAPI vkInstanceAPI, phys uintptr, gfxFamilies []uint32, surface uint64, s *vkABIScratch) (uint32, bool, error) {
+	supportedPtr, supportedAddr, err := allocStruct[uint32](s)
+	if err != nil {
+		return 0, false, err
+	}
+	for _, fam := range gfxFamilies {
+		*supportedPtr = 0
+		res := instAPI.getPhysicalDeviceSurfaceSupportKHR(phys, fam, surface, supportedAddr)
+		if res != vkSuccess {
+			return 0, false, fmt.Errorf("vulkannative: vkGetPhysicalDeviceSurfaceSupportKHR(family=%d): VkResult %d", fam, res)
+		}
+		if *supportedPtr == vkTrue {
+			return fam, true, nil
 		}
 	}
 	return 0, false, nil
@@ -799,7 +875,7 @@ func probeSingleFormat(instAPI vkInstanceAPI, phys uintptr, format uint32, hasDR
 	return out, nil
 }
 
-func createVulkanDevice(instAPI vkInstanceAPI, phys uintptr, queueFamily uint32, s *vkABIScratch) (uintptr, vkDeviceAPI, error) {
+func createVulkanDevice(instAPI vkInstanceAPI, phys uintptr, queueFamily uint32, enableSwapchain bool, s *vkABIScratch) (uintptr, vkDeviceAPI, error) {
 	prio, prioAddr, err := allocStruct[float32](s)
 	if err != nil {
 		return 0, nil, err
@@ -836,6 +912,19 @@ func createVulkanDevice(instAPI vkInstanceAPI, phys uintptr, queueFamily uint32,
 		queueCreateInfoCount: 1,
 		pQueueCreateInfos:    qInfoAddr,
 	}
+	if enableSwapchain {
+		extStr, err := s.writeCString(vkKhrSwapchainName)
+		if err != nil {
+			return 0, nil, err
+		}
+		extPtrs, extPtrsAddr, err := allocSlice[uintptr](s, 1)
+		if err != nil {
+			return 0, nil, err
+		}
+		extPtrs[0] = extStr
+		devInfo.enabledExtensionCount = 1
+		devInfo.ppEnabledExtensionNames = extPtrsAddr
+	}
 
 	devPtr, devAddr, err := allocStruct[uintptr](s)
 	if err != nil {
@@ -845,7 +934,7 @@ func createVulkanDevice(instAPI vkInstanceAPI, phys uintptr, queueFamily uint32,
 		return 0, nil, fmt.Errorf("vulkannative: vkCreateDevice: VkResult %d", res)
 	}
 	device := *devPtr
-	devAPI, err := instAPI.loadDevice(device, s)
+	devAPI, err := instAPI.loadDevice(device, enableSwapchain, s)
 	if err != nil {
 		return 0, nil, err
 	}

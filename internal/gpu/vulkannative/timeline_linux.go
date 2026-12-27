@@ -63,6 +63,7 @@ type inFlightSlot struct {
 	seq        uint64
 	transferCB uintptr
 	userCB     uintptr
+	presentCB  uintptr
 	refs       []refCountedRes
 }
 
@@ -129,6 +130,7 @@ type submitRingState struct {
 	quarantineCBs      []uintptr
 	unresolvedInFlight bool
 	completerOrphaned  bool
+	wsiOrphaned        bool
 }
 
 // MaxInFlight returns the normalized in-flight submission slot limit in [1, 4].
@@ -442,11 +444,11 @@ func (d *Device) waitForCompleterExit(doneCh chan struct{}) bool {
 
 	// Best-effort WaitIdle to unblock completer when stopSem signal failed with OOM.
 	d.mu.Lock()
-	if !d.DeviceLost() && d.devFn != nil && d.device != 0 {
+	if !d.nativeDeviceLost.Load() && !d.submitRing.wsiOrphaned && !d.submitRing.completerOrphaned && d.devFn != nil && d.device != 0 {
 		res := d.devFn.deviceWaitIdle(d.device)
 		if res == vkSuccess {
 			d.advanceCompletedSeqIfHealthy(d.timeline.lastSubmitSeq.Load())
-			if !d.DeviceLost() {
+			if !d.nativeDeviceLost.Load() && !d.submitRing.wsiOrphaned && !d.submitRing.completerOrphaned {
 				d.submitRing.unresolvedInFlight = false
 			}
 		} else {
@@ -533,7 +535,9 @@ func (d *Device) pollTimelineUntilDoneLocked(target uint64) (uint64, int32) {
 
 func (d *Device) isQuarantinedLocked() bool {
 	return d.submitRing.unresolvedInFlight ||
-		(d.submitRing.inFlight.count > 0 && d.timeline.completerFaulted.Load() && !d.DeviceLost())
+		d.submitRing.wsiOrphaned ||
+		d.submitRing.completerOrphaned ||
+		(d.submitRing.inFlight.count > 0 && d.timeline.completerFaulted.Load() && !d.nativeDeviceLost.Load())
 }
 
 func (d *Device) canPoolReturnedCBLocked() bool {
@@ -584,6 +588,11 @@ func (d *Device) retireSlotLocked(slot *inFlightSlot, canPoolCB bool) {
 		slot.userCB = 0
 		d.returnOrFreeCBLocked(cb, canPoolCB)
 	}
+	if slot.presentCB != 0 {
+		cb := slot.presentCB
+		slot.presentCB = 0
+		d.returnOrFreeCBLocked(cb, canPoolCB)
+	}
 	for i, r := range slot.refs {
 		slot.refs[i] = nil
 		d.releaseRefLocked(r)
@@ -592,6 +601,9 @@ func (d *Device) retireSlotLocked(slot *inFlightSlot, canPoolCB bool) {
 }
 
 func (d *Device) drainQuarantineLocked() {
+	if d.submitRing.wsiOrphaned || d.submitRing.completerOrphaned {
+		return
+	}
 	cbs := d.submitRing.quarantineCBs
 	d.submitRing.quarantineCBs = nil
 	for i, cb := range cbs {
@@ -643,7 +655,7 @@ func (d *Device) reapCompletedLocked() {
 }
 
 func (d *Device) clearResolvedInFlightLocked(completed uint64) bool {
-	if !d.submitRing.unresolvedInFlight || d.submitRing.completerOrphaned || d.DeviceLost() {
+	if !d.submitRing.unresolvedInFlight || d.submitRing.completerOrphaned || d.submitRing.wsiOrphaned || d.nativeDeviceLost.Load() {
 		return false
 	}
 	if d.submitRing.inFlight.count != 0 || completed < d.timeline.lastSubmitSeq.Load() {
@@ -712,6 +724,9 @@ func (d *Device) drainAllDeferredReleasesLocked() {
 }
 
 func (d *Device) drainAllOnLostLocked() {
+	if d.submitRing.wsiOrphaned || d.submitRing.completerOrphaned || !d.nativeDeviceLost.Load() {
+		return
+	}
 	d.submitRing.unresolvedInFlight = false
 	var all [maxInFlightLimit]inFlightSlot
 	n := d.submitRing.inFlight.popAll(&all)

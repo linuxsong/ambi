@@ -198,8 +198,46 @@ func (d *Device) releaseSealedTransferLocked(tr sealedTransfer) {
 	}
 }
 
-func (d *Device) sealPendingTransferLocked() (sealed sealedTransfer, initTex []*imageRes, hasTransfer, ok bool) {
+func (d *Device) ensureTexReadyForEncoderLocked(enc *encoderRes, tex *imageRes) bool {
+	if !tex.isSwapchain {
+		return d.ensureTexSteadyInPendingLocked(tex)
+	}
+	if !d.validateLiveTextureLocked("encoder swapchain", tex) {
+		return false
+	}
+	if slices.Contains(enc.rtTouched, tex) {
+		return true
+	}
+	if enc.swapchainNeedsPreInit != nil && enc.swapchainNeedsPreInit != tex {
+		d.failValidation("command encoder references multiple swapchain textures needing pre-init")
+		return false
+	}
+	enc.swapchainNeedsPreInit = tex
+	return true
+}
+
+func (d *Device) sealPendingTransferLocked(swapchainPreInit *imageRes, waitDstStage uint32) (sealed sealedTransfer, initTex []*imageRes, hasTransfer, ok bool) {
 	pt := &d.pendingTransfer
+	if swapchainPreInit != nil {
+		if !d.ensurePendingTransferLocked() {
+			return sealedTransfer{}, nil, false, false
+		}
+		dstStage, dstAccess := usageDstSync(swapchainPreInit.usage)
+		if !d.cmdImageBarrierLocked(
+			pt.vkCB,
+			swapchainPreInit.vkImg,
+			vkImageLayoutUndefined,
+			swapchainPreInit.steadyLayout,
+			waitDstStage,
+			0,
+			dstStage,
+			dstAccess,
+		) {
+			d.discardPendingTransferLocked()
+			return sealedTransfer{}, nil, false, false
+		}
+		pt.recordingLayouts[swapchainPreInit] = swapchainPreInit.steadyLayout
+	}
 	if !pt.recording || pt.vkCB == 0 {
 		return sealedTransfer{}, nil, false, true
 	}
@@ -340,6 +378,9 @@ func (d *Device) WriteTexture(destination webgpu.TextureCopy, data []byte, layou
 	}
 	tex, ok := lookup[*imageRes](d, uint64(destination.Texture), "WriteTexture")
 	if !ok {
+		return
+	}
+	if !d.validateLiveTextureLocked("WriteTexture", tex) {
 		return
 	}
 	if tex.usage&webgpu.TextureUsageCopyDestination == 0 {
@@ -495,6 +536,11 @@ func (d *Device) CopyTextureToTexture(encoder webgpu.CommandEncoder, source, des
 		enc.failed = true
 		return
 	}
+	if !d.validateLiveTextureLocked("CopyTextureToTexture(src)", srcTex) ||
+		!d.validateLiveTextureLocked("CopyTextureToTexture(dst)", dstTex) {
+		enc.failed = true
+		return
+	}
 	if srcTex.usage&webgpu.TextureUsageCopySource == 0 || dstTex.usage&webgpu.TextureUsageCopyDestination == 0 {
 		enc.failed = true
 		d.failValidation("CopyTextureToTexture missing CopySource/CopyDestination usage")
@@ -518,7 +564,7 @@ func (d *Device) CopyTextureToTexture(encoder webgpu.CommandEncoder, source, des
 	if size.Width == 0 || size.Height == 0 {
 		return
 	}
-	if !d.ensureTexSteadyInPendingLocked(srcTex) || !d.ensureTexSteadyInPendingLocked(dstTex) {
+	if !d.ensureTexReadyForEncoderLocked(enc, srcTex) || !d.ensureTexReadyForEncoderLocked(enc, dstTex) {
 		enc.failed = true
 		return
 	}
@@ -587,6 +633,10 @@ func (d *Device) CopyTextureToBuffer(encoder webgpu.CommandEncoder, source webgp
 		enc.failed = true
 		return
 	}
+	if !d.validateLiveTextureLocked("CopyTextureToBuffer", srcTex) {
+		enc.failed = true
+		return
+	}
 	dstBuf, ok := lookup[*bufferRes](d, uint64(destination.Buffer), "CopyTextureToBuffer")
 	if !ok {
 		enc.failed = true
@@ -600,7 +650,7 @@ func (d *Device) CopyTextureToBuffer(encoder webgpu.CommandEncoder, source webgp
 	if earlyExit {
 		return
 	}
-	if !d.ensureTexSteadyInPendingLocked(srcTex) {
+	if !d.ensureTexReadyForEncoderLocked(enc, srcTex) {
 		enc.failed = true
 		return
 	}
@@ -703,7 +753,11 @@ func (d *Device) BeginRenderPass(encoder webgpu.CommandEncoder, pass webgpu.Rend
 		enc.failed = true
 		return 0
 	}
-	if tv.tex == nil || tv.tex.usage&webgpu.TextureUsageRenderAttachment == 0 || tv.tex.format == webgpu.TextureFormatRGBA32Float {
+	if !d.validateLiveTextureViewLocked("BeginRenderPass", tv) {
+		enc.failed = true
+		return 0
+	}
+	if tv.tex.usage&webgpu.TextureUsageRenderAttachment == 0 || tv.tex.format == webgpu.TextureFormatRGBA32Float {
 		enc.failed = true
 		d.failValidation("BeginRenderPass attachment texture invalid or lacks RenderAttachment usage")
 		return 0
@@ -802,6 +856,12 @@ func (d *Device) SetBindGroup(pass webgpu.RenderPassEncoder, index uint32, group
 	if !ok {
 		rp.enc.failed = true
 		return
+	}
+	for i := range bg.entries {
+		if bg.entries[i].kind == bindingTexture && !d.validateLiveTextureViewLocked("SetBindGroup", bg.entries[i].view) {
+			rp.enc.failed = true
+			return
+		}
 	}
 	if int(index) >= len(rp.sets) {
 		rp.enc.failed = true
@@ -943,9 +1003,14 @@ func (d *Device) validateDrawBindingsLocked(rp *renderPassRes, p *pipelineRes) b
 				target.group, target.binding, e.size, target.minSize)
 			return false
 		}
-		if target.kind == bindingTexture && e.view != nil && e.view.tex == rp.rtTex {
-			d.failValidation("Draw @group(%d) @binding(%d) samples the active render target (feedback loop)", target.group, target.binding)
-			return false
+		if target.kind == bindingTexture {
+			if !d.validateLiveTextureViewLocked("Draw", e.view) {
+				return false
+			}
+			if e.view.tex == rp.rtTex {
+				d.failValidation("Draw @group(%d) @binding(%d) samples the active render target (feedback loop)", target.group, target.binding)
+				return false
+			}
 		}
 	}
 	return true
@@ -1022,7 +1087,7 @@ func (d *Device) emitDrawSideEffectsLocked(rp *renderPassRes, vertexCount, insta
 		}
 		e, ok := findVKBoundEntry(rp.sets[target.group], target.binding)
 		if ok && e.view != nil && e.view.tex != nil {
-			if !d.ensureTexSteadyInPendingLocked(e.view.tex) {
+			if !d.ensureTexReadyForEncoderLocked(rp.enc, e.view.tex) {
 				return false
 			}
 		}
@@ -1133,10 +1198,11 @@ func (d *Device) Finish(encoder webgpu.CommandEncoder) webgpu.CommandBuffer {
 	}
 	enc.ended = true
 	cmd := &cmdBufRes{
-		vkCB:      enc.vkCB,
-		refs:      slices.Clone(enc.refs),
-		rtTouched: slices.Clone(enc.rtTouched),
-		refsCount: 1,
+		vkCB:                  enc.vkCB,
+		refs:                  slices.Clone(enc.refs),
+		rtTouched:             slices.Clone(enc.rtTouched),
+		swapchainNeedsPreInit: enc.swapchainNeedsPreInit,
+		refsCount:             1,
 	}
 	enc.vkCB = 0
 	clear(enc.refs)
@@ -1145,6 +1211,7 @@ func (d *Device) Finish(encoder webgpu.CommandEncoder) webgpu.CommandBuffer {
 	enc.refsSet = nil
 	clear(enc.rtTouched)
 	enc.rtTouched = nil
+	enc.swapchainNeedsPreInit = nil
 	return webgpu.CommandBuffer(d.registerLocked(cmd))
 }
 
@@ -1155,6 +1222,7 @@ func (d *Device) abortEncoderLocked(enc *encoderRes) {
 		enc.vkCB = 0
 	}
 	enc.releaseAllRefsLocked(d)
+	enc.swapchainNeedsPreInit = nil
 }
 
 func (d *Device) cmdReferencesMappedBufferLocked(cmd *cmdBufRes) bool {
@@ -1178,20 +1246,24 @@ func (d *Device) cmdReferencesMappedBufferLocked(cmd *cmdBufRes) bool {
 	return false
 }
 
-func (d *Device) validateSubmitCommandLocked(command webgpu.CommandBuffer) (*cmdBufRes, bool) {
+func (d *Device) validateSubmitCommandLocked(command webgpu.CommandBuffer) (*cmdBufRes, *submitWSITarget, bool) {
 	cmd, ok := lookup[*cmdBufRes](d, uint64(command), "Submit")
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
 	if cmd.submitted {
 		d.failValidation("Submit command buffer %d more than once", command)
-		return nil, false
+		return nil, nil, false
 	}
 	if d.cmdReferencesMappedBufferLocked(cmd) {
 		d.failValidation("Submit command buffer %d references currently mapped buffer", command)
-		return nil, false
+		return nil, nil, false
 	}
-	return cmd, true
+	wsiTarget, ok := d.collectSubmitSwapchainTargetLocked(cmd)
+	if !ok {
+		return nil, nil, false
+	}
+	return cmd, wsiTarget, true
 }
 
 func markSubmittedBuffers(refs []refCountedRes, seq uint64) {
@@ -1211,8 +1283,17 @@ func markSubmittedBuffers(refs []refCountedRes, seq uint64) {
 	}
 }
 
-func (d *Device) submitSealedLocked(tr sealedTransfer, hasTransfer bool, cmd *cmdBufRes, initTex []*imageRes) {
-	var cbsBuf [2]uintptr
+type submitWSITarget struct {
+	surface      *surfaceRes
+	bundle       *swapchainBundle
+	tex          *imageRes
+	imageIndex   uint32
+	slotIndex    int
+	waitDstStage uint32
+}
+
+func (d *Device) submitSealedLocked(tr sealedTransfer, hasTransfer bool, cmd *cmdBufRes, initTex []*imageRes, wsiTarget *submitWSITarget, presentCB uintptr) {
+	var cbsBuf [3]uintptr
 	cbs := cbsBuf[:0]
 	if hasTransfer {
 		cbs = append(cbs, tr.vkCB)
@@ -1220,19 +1301,35 @@ func (d *Device) submitSealedLocked(tr sealedTransfer, hasTransfer bool, cmd *cm
 	if cmd != nil {
 		cbs = append(cbs, cmd.vkCB)
 	}
+	if presentCB != 0 {
+		cbs = append(cbs, presentCB)
+	}
 
 	nextSeq := d.timeline.lastSubmitSeq.Load() + 1
-	res := d.vkQueueSubmitTimelineLocked(cbs, d.timeline.timelineSem, nextSeq)
+	var res int32
+	if wsiTarget != nil {
+		acqSlot := &wsiTarget.bundle.acquireSlots[wsiTarget.slotIndex]
+		renderDone := wsiTarget.bundle.renderFinished[wsiTarget.imageIndex]
+		res = d.vkQueueSubmitTimelineWSILocked(cbs, d.timeline.timelineSem, nextSeq, acqSlot.sem, wsiTarget.waitDstStage, renderDone)
+	} else {
+		res = d.vkQueueSubmitTimelineLocked(cbs, d.timeline.timelineSem, nextSeq)
+	}
 	if res != vkSuccess {
-		d.recordVKResult("vkQueueSubmit", res)
+		if wsiTarget != nil && wsiTarget.surface.state != surfaceLost {
+			wsiTarget.surface.state = surfaceNeedRecreate
+		}
 		if hasTransfer {
 			d.releaseSealedTransferLocked(tr)
 		}
+		if presentCB != 0 {
+			d.freeOrQuarantineCBLocked(presentCB)
+		}
+		d.recordVKResult("vkQueueSubmit", res)
 		// User cmdBufRes stays unsubmitted with its original vkCB and refs ownership.
 		return
 	}
 
-	slot := inFlightSlot{seq: nextSeq}
+	slot := inFlightSlot{seq: nextSeq, presentCB: presentCB}
 	if hasTransfer {
 		slot.transferCB = tr.vkCB
 		slot.refs = append(slot.refs, tr.refs...)
@@ -1253,7 +1350,17 @@ func (d *Device) submitSealedLocked(tr sealedTransfer, hasTransfer bool, cmd *cm
 		}
 		clear(cmd.rtTouched)
 		cmd.rtTouched = nil
+		cmd.swapchainNeedsPreInit = nil
 		cmd.submitted = true
+	}
+	if wsiTarget != nil {
+		acqSlot := &wsiTarget.bundle.acquireSlots[wsiTarget.slotIndex]
+		acqSlot.waitSeq = nextSeq
+		wsiTarget.bundle.lastDrawSeq = nextSeq
+		if af := wsiTarget.surface.acquired; af != nil && af.tex == wsiTarget.tex {
+			af.disposition = acquireSubmitted
+			af.submitSeq = nextSeq
+		}
 	}
 
 	markSubmittedBuffers(slot.refs, nextSeq)
@@ -1275,7 +1382,8 @@ func (d *Device) submitSealedLocked(tr sealedTransfer, hasTransfer bool, cmd *cm
 }
 
 // Submit waits outside d.mu if all in-flight slots are full, seals
-// pendingTransfer, submits [transferCB, userCB] signaling timelineSem = nextSeq,
+// pendingTransfer, submits [transferCB, userCB, presentCB] signaling timelineSem = nextSeq
+// (plus binary WSI semaphores when referencing an acquired swapchain texture),
 // transfers CB/ref ownership into the ring on success, and leaves user
 // cmdBufRes untouched on failure.
 func (d *Device) Submit(command webgpu.CommandBuffer) {
@@ -1289,9 +1397,10 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 		return
 	}
 	var cmd *cmdBufRes
+	var wsiTarget *submitWSITarget
 	if command != 0 {
 		var ok bool
-		cmd, ok = d.validateSubmitCommandLocked(command)
+		cmd, wsiTarget, ok = d.validateSubmitCommandLocked(command)
 		if !ok {
 			return
 		}
@@ -1310,21 +1419,46 @@ func (d *Device) Submit(command webgpu.CommandBuffer) {
 		}
 		if command != 0 {
 			var ok bool
-			cmd, ok = d.validateSubmitCommandLocked(command)
+			cmd, wsiTarget, ok = d.validateSubmitCommandLocked(command)
 			if !ok {
 				return
 			}
 		}
 	}
 
-	sealed, initTex, hasTransfer, ok := d.sealPendingTransferLocked()
+	var swapchainPreInit *imageRes
+	var waitDstStage uint32
+	if wsiTarget != nil {
+		waitDstStage = wsiTarget.waitDstStage
+		if cmd.swapchainNeedsPreInit == wsiTarget.tex {
+			swapchainPreInit = wsiTarget.tex
+		}
+	}
+	sealed, initTex, hasTransfer, ok := d.sealPendingTransferLocked(swapchainPreInit, waitDstStage)
 	if !ok {
+		if wsiTarget != nil && wsiTarget.surface.state != surfaceLost {
+			wsiTarget.surface.state = surfaceNeedRecreate
+		}
 		return
+	}
+	var presentCB uintptr
+	if wsiTarget != nil && wsiTarget.tex.steadyLayout != vkImageLayoutPresentSrcKHR {
+		var pok bool
+		presentCB, pok = d.recordSwapchainPresentTransitionLocked(cmd, wsiTarget)
+		if !pok {
+			if hasTransfer {
+				d.releaseSealedTransferLocked(sealed)
+			}
+			if wsiTarget.surface.state != surfaceLost {
+				wsiTarget.surface.state = surfaceNeedRecreate
+			}
+			return
+		}
 	}
 	if !hasTransfer && cmd == nil {
 		return
 	}
-	d.submitSealedLocked(sealed, hasTransfer, cmd, initTex)
+	d.submitSealedLocked(sealed, hasTransfer, cmd, initTex, wsiTarget, presentCB)
 }
 
 func (d *Device) validateMapReadLocked(buffer webgpu.Buffer, offset, size uint64) (*bufferRes, uint64, error) {

@@ -672,8 +672,9 @@ func (c *ruleChecker) checkVulkanRules(p *pkgInfo) {
 			}, "native Vulkan backend depends on the device contract, surface target and purego only")
 		} else {
 			c.onlyAllowed(p, func(imp string) bool {
-				return isStdlib(imp) || imp == gpuPkg+"/webgpu"
-			}, "non-linux desktop Vulkan stub depends on webgpu only")
+				return isStdlib(imp) || imp == gpuPkg+"/webgpu" ||
+					imp == modPrefix+"/internal/platform"
+			}, "non-linux desktop Vulkan stub depends on webgpu and platform only")
 		}
 		return
 	}

@@ -185,19 +185,30 @@ func TestLoadVulkanErrors(t *testing.T) {
 			return 0x1000
 		})
 		missingSym = "vkCreateDebugUtilsMessengerEXT"
-		if _, err := loadInstanceProcsWith(getter, 1, false, s); err != nil {
+		if _, err := loadInstanceProcsWith(getter, 1, false, false, s); err != nil {
 			t.Fatalf("loadInstanceProcsWith(validation=false) rejected missing debug sym: %v", err)
 		}
-		if _, err := loadInstanceProcsWith(getter, 1, true, s); err == nil || !strings.Contains(err.Error(), missingSym) {
+		if _, err := loadInstanceProcsWith(getter, 1, true, false, s); err == nil || !strings.Contains(err.Error(), missingSym) {
 			t.Fatalf("loadInstanceProcsWith(validation=true) err = %v, want missing %s", err, missingSym)
 		}
+		missingSym = "vkCreateXlibSurfaceKHR"
+		if _, err := loadInstanceProcsWith(getter, 1, false, false, s); err != nil {
+			t.Fatalf("loadInstanceProcsWith(xlibWSI=false) rejected missing WSI sym: %v", err)
+		}
+		if _, err := loadInstanceProcsWith(getter, 1, false, true, s); err == nil || !strings.Contains(err.Error(), missingSym) {
+			t.Fatalf("loadInstanceProcsWith(xlibWSI=true) err = %v, want missing %s", err, missingSym)
+		}
 		missingSym = "vkCreateDevice"
-		if _, err := loadInstanceProcsWith(getter, 1, false, s); err == nil || !strings.Contains(err.Error(), missingSym) {
+		if _, err := loadInstanceProcsWith(getter, 1, false, false, s); err == nil || !strings.Contains(err.Error(), missingSym) {
 			t.Fatalf("loadInstanceProcsWith(required missing) err = %v, want missing %s", err, missingSym)
 		}
 		missingSym = "vkCmdPipelineBarrier"
-		if _, err := loadDeviceProcsWith(getter, 1, s); err == nil || !strings.Contains(err.Error(), missingSym) {
+		if _, err := loadDeviceProcsWith(getter, 1, false, s); err == nil || !strings.Contains(err.Error(), missingSym) {
 			t.Fatalf("loadDeviceProcsWith err = %v, want missing %s", err, missingSym)
+		}
+		missingSym = "vkQueueWaitIdle"
+		if _, err := loadDeviceProcsWith(getter, 1, false, s); err == nil || !strings.Contains(err.Error(), missingSym) {
+			t.Fatalf("loadDeviceProcsWith(missing vkQueueWaitIdle) err = %v", err)
 		}
 		for _, semSym := range []string{
 			"vkCreateSemaphore",
@@ -207,8 +218,23 @@ func TestLoadVulkanErrors(t *testing.T) {
 			"vkGetSemaphoreCounterValue",
 		} {
 			missingSym = semSym
-			if _, err := loadDeviceProcsWith(getter, 1, s); err == nil || !strings.Contains(err.Error(), semSym) {
+			if _, err := loadDeviceProcsWith(getter, 1, false, s); err == nil || !strings.Contains(err.Error(), semSym) {
 				t.Fatalf("loadDeviceProcsWith(missing %s) err = %v, want missing %s", semSym, err, semSym)
+			}
+		}
+		for _, wsiSym := range []string{
+			"vkCreateSwapchainKHR",
+			"vkDestroySwapchainKHR",
+			"vkGetSwapchainImagesKHR",
+			"vkAcquireNextImageKHR",
+			"vkQueuePresentKHR",
+		} {
+			missingSym = wsiSym
+			if _, err := loadDeviceProcsWith(getter, 1, false, s); err != nil {
+				t.Fatalf("loadDeviceProcsWith(swapchain=false, missing %s) err = %v", wsiSym, err)
+			}
+			if _, err := loadDeviceProcsWith(getter, 1, true, s); err == nil || !strings.Contains(err.Error(), wsiSym) {
+				t.Fatalf("loadDeviceProcsWith(swapchain=true, missing %s) err = %v, want missing %s", wsiSym, err, wsiSym)
 			}
 		}
 	})
@@ -277,7 +303,7 @@ func TestRealLoadCleanupOnPartialFailure(t *testing.T) {
 	probeAPI := realVKProbeAPI{loader: &vkLoader{getInstanceProcAddr: instGetter}}
 
 	missingInstSym = "vkCreateDevice"
-	if api, err := probeAPI.loadInstance(0xabc1, false, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
+	if api, err := probeAPI.loadInstance(0xabc1, false, false, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
 		t.Fatalf("loadInstance(missing required) = (%v, %v), want nil and %s", api, err, missingInstSym)
 	}
 	if destroyInstCalls != 1 || destroyedInst != 0xabc1 || destroyedInstAlc != 0 {
@@ -285,7 +311,7 @@ func TestRealLoadCleanupOnPartialFailure(t *testing.T) {
 	}
 
 	missingInstSym = "vkCreateDebugUtilsMessengerEXT"
-	if api, err := probeAPI.loadInstance(0xabc2, true, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
+	if api, err := probeAPI.loadInstance(0xabc2, true, false, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
 		t.Fatalf("loadInstance(missing debug) = (%v, %v), want nil and %s", api, err, missingInstSym)
 	}
 	if destroyInstCalls != 2 || destroyedInst != 0xabc2 || destroyedInstAlc != 0 {
@@ -293,7 +319,7 @@ func TestRealLoadCleanupOnPartialFailure(t *testing.T) {
 	}
 
 	missingInstSym = "vkDestroyInstance"
-	if api, err := probeAPI.loadInstance(0xabc3, false, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
+	if api, err := probeAPI.loadInstance(0xabc3, false, false, s); api != nil || err == nil || !strings.Contains(err.Error(), missingInstSym) {
 		t.Fatalf("loadInstance(missing destroy) = (%v, %v), want nil and %s", api, err, missingInstSym)
 	}
 	if destroyInstCalls != 2 {
@@ -325,7 +351,7 @@ func TestRealLoadCleanupOnPartialFailure(t *testing.T) {
 	instAPI := realVKInstanceAPI{procs: vkInstanceProcs{getDeviceProcAddr: devGetter}}
 
 	missingDevSym = "vkCmdPipelineBarrier"
-	if api, err := instAPI.loadDevice(0xdef1, s); api != nil || err == nil || !strings.Contains(err.Error(), missingDevSym) {
+	if api, err := instAPI.loadDevice(0xdef1, false, s); api != nil || err == nil || !strings.Contains(err.Error(), missingDevSym) {
 		t.Fatalf("loadDevice(missing required) = (%v, %v), want nil and %s", api, err, missingDevSym)
 	}
 	if destroyDevCalls != 1 || destroyedDev != 0xdef1 || destroyedDevAlc != 0 {
@@ -333,7 +359,7 @@ func TestRealLoadCleanupOnPartialFailure(t *testing.T) {
 	}
 
 	missingDevSym = "vkDestroyDevice"
-	if api, err := instAPI.loadDevice(0xdef2, s); api != nil || err == nil || !strings.Contains(err.Error(), missingDevSym) {
+	if api, err := instAPI.loadDevice(0xdef2, false, s); api != nil || err == nil || !strings.Contains(err.Error(), missingDevSym) {
 		t.Fatalf("loadDevice(missing destroy) = (%v, %v), want nil and %s", api, err, missingDevSym)
 	}
 	if destroyDevCalls != 1 {
@@ -457,6 +483,53 @@ type fakeVulkanState struct {
 	injectCallbackMsg        *fakeDebugMsg
 	injectOnDestroyInstance  *fakeDebugMsg
 	lastCollectorToken       uintptr
+
+	// WSI fake hooks and recorded observations.
+	observedInstExts       []string
+	observedDevExts        []string
+	observedWaitDstStages  []uint32
+	observedWaitSemVals    []uint64
+	observedSigSemVals     []uint64
+	observedBarriers       []vkImageMemoryBarrier
+	observedSwapchainInfos []vkSwapchainCreateInfoKHR
+	observedSubmitCBCounts []uint32
+	observedCreateDevFam   uint32
+	surfaceCaps            vkSurfaceCapabilitiesKHR
+	surfaceFormats         []vkSurfaceFormatKHR
+	surfacePresentModes    []uint32
+	surfaceSupport         map[uint32]bool
+	surfaceSupportFunc     func(phys uintptr, family uint32, surface uint64) (uint32, int32)
+	failCreateXlibSurface  int32
+	failSurfaceCaps        int32
+	failSurfaceFormats     int32
+	failSurfaceModes       int32
+	failCreateSwapchain    int32
+	createSwapchainHook    func() int32
+	failGetSwapchainImgs   int32
+	swapchainImgCount      int
+	swapchainImages        []uint64
+	failQueueWaitIdle      int32
+	queueWaitIdleHook      func() int32
+	failAcquireNextImage   int32
+	acquireNextImageHook   func(sem, fence uint64) (uint32, int32)
+	acquireImageIdx        uint32
+	failQueuePresent       int32
+	queuePresentHook       func() int32
+	waitForFencesHook      func(fence uint64) int32
+	resetFencesHook        func(fence uint64) int32
+	createFenceHook        func(h uint64) int32
+	createBinarySemHook    func(h uint64) int32
+	destroySurfaceCalls    int
+	destroySwapchainCalls  int
+	destroyFenceCalls      int
+	queueWaitIdleCalls     int
+	waitForFencesCalls     int
+	acquireCalls           int
+	presentCalls           int
+	presentModesCalls      int
+	surfaceCapsCalls       int
+	wsiBinarySems          map[uint64]bool
+	enableDefaultWSI       bool
 }
 
 type fakePhysDevice struct {
@@ -465,6 +538,7 @@ type fakePhysDevice struct {
 	apiVersion        uint32
 	timelineSemaphore bool
 	queueFlags        uint32
+	queueFamilyFlags  []uint32
 	extensions        []string
 	extIncomplete     int
 	extCalls          int
@@ -661,6 +735,7 @@ func (f *fakeVulkanState) createInstance(infoAddr, _ uintptr, outInstanceAddr ui
 	f.appendEvent("createInstance")
 	info := (*vkInstanceCreateInfo)(addrToUnsafePtr(infoAddr))
 	f.observedExtCount = info.enabledExtensionCount
+	f.observedInstExts = readCStringArray(info.ppEnabledExtensionNames, int(info.enabledExtensionCount))
 	if info.pNext != 0 {
 		vf := (*vkValidationFeaturesEXT)(addrToUnsafePtr(info.pNext))
 		if vf.sType == vkStructureTypeValidationFeaturesEXT {
@@ -685,7 +760,7 @@ func (f *fakeVulkanState) createInstance(infoAddr, _ uintptr, outInstanceAddr ui
 	return vkSuccess
 }
 
-func (f *fakeVulkanState) loadInstance(instance uintptr, _ bool, _ *vkABIScratch) (vkInstanceAPI, error) {
+func (f *fakeVulkanState) loadInstance(instance uintptr, _, _ bool, _ *vkABIScratch) (vkInstanceAPI, error) {
 	if f.failLoadInstance != nil {
 		f.destroyInstance(instance)
 		return nil, f.failLoadInstance
@@ -811,6 +886,18 @@ func (f *fakeVulkanState) getPhysicalDeviceMemoryProperties(_, memPropsAddr uint
 
 func (f *fakeVulkanState) getPhysicalDeviceQueueFamilyProperties(phys, countAddr, propsAddr uintptr) {
 	d := f.findPhys(phys)
+	if len(d.queueFamilyFlags) > 0 {
+		if propsAddr == 0 {
+			*(*uint32)(addrToUnsafePtr(countAddr)) = uint32(len(d.queueFamilyFlags))
+			return
+		}
+		dst := unsafe.Slice((*vkQueueFamilyProperties)(addrToUnsafePtr(propsAddr)), len(d.queueFamilyFlags))
+		for i, flags := range d.queueFamilyFlags {
+			dst[i] = vkQueueFamilyProperties{queueCount: 1, queueFlags: flags}
+		}
+		*(*uint32)(addrToUnsafePtr(countAddr)) = uint32(len(d.queueFamilyFlags))
+		return
+	}
 	if propsAddr == 0 {
 		*(*uint32)(addrToUnsafePtr(countAddr)) = 1
 		return
@@ -865,8 +952,16 @@ func (f *fakeVulkanState) getPhysicalDeviceImageFormatProperties2(_, _, _ uintpt
 	return f.imgFormatResult
 }
 
-func (f *fakeVulkanState) createDevice(_, _, outDevAddr uintptr) int32 {
+func (f *fakeVulkanState) createDevice(_, infoAddr, outDevAddr uintptr) int32 {
 	f.appendEvent("createDevice")
+	if infoAddr != 0 {
+		di := (*vkDeviceCreateInfo)(addrToUnsafePtr(infoAddr))
+		f.observedDevExts = readCStringArray(di.ppEnabledExtensionNames, int(di.enabledExtensionCount))
+		if di.queueCreateInfoCount > 0 && di.pQueueCreateInfos != 0 {
+			qi := (*vkDeviceQueueCreateInfo)(addrToUnsafePtr(di.pQueueCreateInfos))
+			f.observedCreateDevFam = qi.queueFamilyIndex
+		}
+	}
 	f.createDevCalls++
 	if f.failCreateDevN > 0 && f.createDevCalls == f.failCreateDevN {
 		return f.createDevErr
@@ -878,7 +973,7 @@ func (f *fakeVulkanState) createDevice(_, _, outDevAddr uintptr) int32 {
 	return vkSuccess
 }
 
-func (f *fakeVulkanState) loadDevice(device uintptr, _ *vkABIScratch) (vkDeviceAPI, error) {
+func (f *fakeVulkanState) loadDevice(device uintptr, _ bool, _ *vkABIScratch) (vkDeviceAPI, error) {
 	if f.failLoadDevice != nil {
 		f.destroyDevice(device)
 		return nil, f.failLoadDevice
@@ -903,6 +998,11 @@ func (f *fakeVulkanState) queueSubmit(_ uintptr, submitCount uint32, submitsAddr
 		return vkSuccess
 	}
 	si := (*vkSubmitInfo)(addrToUnsafePtr(submitsAddr))
+	f.observedSubmitCBCounts = append(f.observedSubmitCBCounts, si.commandBufferCount)
+	if si.waitSemaphoreCount > 0 && si.pWaitDstStageMask != 0 {
+		stages := unsafe.Slice((*uint32)(addrToUnsafePtr(si.pWaitDstStageMask)), si.waitSemaphoreCount)
+		f.observedWaitDstStages = append(f.observedWaitDstStages, stages...)
+	}
 	if si.signalSemaphoreCount == 0 || si.pSignalSemaphores == 0 || si.pNext == 0 {
 		return vkSuccess
 	}
@@ -910,6 +1010,12 @@ func (f *fakeVulkanState) queueSubmit(_ uintptr, submitCount uint32, submitsAddr
 	if tl.sType != vkStructureTypeTimelineSemaphoreSubmitInfo || tl.signalSemaphoreValueCount == 0 || tl.pSignalSemaphoreValues == 0 {
 		return vkSuccess
 	}
+	if tl.waitSemaphoreValueCount > 0 && tl.pWaitSemaphoreValues != 0 {
+		f.observedWaitSemVals = append([]uint64(nil), unsafe.Slice((*uint64)(addrToUnsafePtr(tl.pWaitSemaphoreValues)), tl.waitSemaphoreValueCount)...)
+	} else {
+		f.observedWaitSemVals = nil
+	}
+	f.observedSigSemVals = append([]uint64(nil), unsafe.Slice((*uint64)(addrToUnsafePtr(tl.pSignalSemaphoreValues)), tl.signalSemaphoreValueCount)...)
 	sem := *(*uint64)(addrToUnsafePtr(si.pSignalSemaphores))
 	val := *(*uint64)(addrToUnsafePtr(tl.pSignalSemaphoreValues))
 	f.lastSubmitSignalSem = sem
@@ -1071,20 +1177,43 @@ func (f *fakeVulkanState) destroyPipeline(_ uintptr, _ uint64) {
 }
 
 func (f *fakeVulkanState) createFence(_, _, outAddr uintptr) int32 {
-	*(*uint64)(addrToUnsafePtr(outAddr)) = f.nextObjHandle()
+	h := f.nextObjHandle()
+	if f.createFenceHook != nil {
+		if res := f.createFenceHook(h); res != vkSuccess {
+			return res
+		}
+	}
+	*(*uint64)(addrToUnsafePtr(outAddr)) = h
 	return vkSuccess
 }
 
 func (f *fakeVulkanState) destroyFence(_ uintptr, _ uint64) {
+	f.destroyFenceCalls++
 	f.appendEvent("destroyFence")
 }
 
-func (f *fakeVulkanState) waitForFences(_ uintptr, _ uint32, _ uintptr, _ uint32, _ uint64) int32 {
+func (f *fakeVulkanState) waitForFences(_ uintptr, count uint32, fencesAddr uintptr, _ uint32, _ uint64) int32 {
+	f.waitForFencesCalls++
+	f.appendEvent("waitForFences")
+	var fence uint64
+	if count > 0 && fencesAddr != 0 {
+		fence = *(*uint64)(addrToUnsafePtr(fencesAddr))
+	}
+	if f.waitForFencesHook != nil {
+		return f.waitForFencesHook(fence)
+	}
 	return f.failWaitForFences
 }
 
-func (f *fakeVulkanState) resetFences(_ uintptr, _ uint32, _ uintptr) int32 {
+func (f *fakeVulkanState) resetFences(_ uintptr, count uint32, fencesAddr uintptr) int32 {
 	f.resetFencesCalls++
+	var fence uint64
+	if count > 0 && fencesAddr != 0 {
+		fence = *(*uint64)(addrToUnsafePtr(fencesAddr))
+	}
+	if f.resetFencesHook != nil {
+		return f.resetFencesHook(fence)
+	}
 	return f.failResetFences
 }
 
@@ -1105,8 +1234,22 @@ func (f *fakeVulkanState) createSemaphore(_, infoAddr, outAddr uintptr) int32 {
 		return vkErrorUnknown
 	}
 	info := (*vkSemaphoreCreateInfo)(addrToUnsafePtr(infoAddr))
-	if info.sType != vkStructureTypeSemaphoreCreateInfo || info.pNext == 0 {
+	if info.sType != vkStructureTypeSemaphoreCreateInfo {
 		return vkErrorUnknown
+	}
+	if info.pNext == 0 {
+		h := f.nextObjHandleLocked()
+		if f.createBinarySemHook != nil {
+			if res := f.createBinarySemHook(h); res != vkSuccess {
+				return res
+			}
+		}
+		if f.wsiBinarySems == nil {
+			f.wsiBinarySems = make(map[uint64]bool)
+		}
+		f.wsiBinarySems[h] = true
+		*(*uint64)(addrToUnsafePtr(outAddr)) = h
+		return vkSuccess
 	}
 	ti := (*vkSemaphoreTypeCreateInfo)(addrToUnsafePtr(info.pNext))
 	if ti.sType != vkStructureTypeSemaphoreTypeCreateInfo || ti.semaphoreType != vkSemaphoreTypeTimeline {
@@ -1266,7 +1409,172 @@ func (f *fakeVulkanState) endCommandBuffer(_ uintptr) int32 {
 	return f.failEndCB
 }
 
-func (f *fakeVulkanState) cmdPipelineBarrier(_ uintptr, _, _, _, _ uint32, _ uintptr, _ uint32, _ uintptr, _ uint32, _ uintptr) {
+func (f *fakeVulkanState) cmdPipelineBarrier(_ uintptr, _, _, _, _ uint32, _ uintptr, _ uint32, _ uintptr, imgCount uint32, imgAddr uintptr) {
+	if imgCount > 0 && imgAddr != 0 {
+		bars := unsafe.Slice((*vkImageMemoryBarrier)(addrToUnsafePtr(imgAddr)), imgCount)
+		f.observedBarriers = append(f.observedBarriers, bars...)
+	}
+}
+
+func readCStringArray(arrAddr uintptr, count int) []string {
+	if arrAddr == 0 || count <= 0 {
+		return nil
+	}
+	ptrs := unsafe.Slice((*uintptr)(addrToUnsafePtr(arrAddr)), count)
+	out := make([]string, count)
+	for i, p := range ptrs {
+		out[i] = readCStringBounded(p, 128)
+	}
+	return out
+}
+
+func (f *fakeVulkanState) destroySurfaceKHR(_ uintptr, _ uint64) {
+	f.destroySurfaceCalls++
+	f.appendEvent("destroySurfaceKHR")
+}
+
+func (f *fakeVulkanState) getPhysicalDeviceSurfaceSupportKHR(phys uintptr, queueFamily uint32, surface uint64, outSupportedAddr uintptr) int32 {
+	if f.surfaceSupportFunc != nil {
+		sup, res := f.surfaceSupportFunc(phys, queueFamily, surface)
+		*(*uint32)(addrToUnsafePtr(outSupportedAddr)) = sup
+		return res
+	}
+	if f.surfaceSupport != nil {
+		if f.surfaceSupport[queueFamily] {
+			*(*uint32)(addrToUnsafePtr(outSupportedAddr)) = vkTrue
+		} else {
+			*(*uint32)(addrToUnsafePtr(outSupportedAddr)) = 0
+		}
+		return vkSuccess
+	}
+	*(*uint32)(addrToUnsafePtr(outSupportedAddr)) = vkTrue
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) getPhysicalDeviceSurfaceCapabilitiesKHR(_ uintptr, _ uint64, outCapsAddr uintptr) int32 {
+	f.surfaceCapsCalls++
+	if f.failSurfaceCaps != 0 {
+		return f.failSurfaceCaps
+	}
+	*(*vkSurfaceCapabilitiesKHR)(addrToUnsafePtr(outCapsAddr)) = f.surfaceCaps
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) getPhysicalDeviceSurfaceFormatsKHR(_ uintptr, _ uint64, countAddr, formatsAddr uintptr) int32 {
+	if f.failSurfaceFormats != 0 {
+		return f.failSurfaceFormats
+	}
+	if formatsAddr == 0 {
+		*(*uint32)(addrToUnsafePtr(countAddr)) = uint32(len(f.surfaceFormats))
+		return vkSuccess
+	}
+	n := min(int(*(*uint32)(addrToUnsafePtr(countAddr))), len(f.surfaceFormats))
+	dst := unsafe.Slice((*vkSurfaceFormatKHR)(addrToUnsafePtr(formatsAddr)), n)
+	copy(dst, f.surfaceFormats[:n])
+	*(*uint32)(addrToUnsafePtr(countAddr)) = uint32(n)
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) getPhysicalDeviceSurfacePresentModesKHR(_ uintptr, _ uint64, countAddr, modesAddr uintptr) int32 {
+	f.presentModesCalls++
+	if f.failSurfaceModes != 0 {
+		return f.failSurfaceModes
+	}
+	if modesAddr == 0 {
+		*(*uint32)(addrToUnsafePtr(countAddr)) = uint32(len(f.surfacePresentModes))
+		return vkSuccess
+	}
+	n := min(int(*(*uint32)(addrToUnsafePtr(countAddr))), len(f.surfacePresentModes))
+	dst := unsafe.Slice((*uint32)(addrToUnsafePtr(modesAddr)), n)
+	copy(dst, f.surfacePresentModes[:n])
+	*(*uint32)(addrToUnsafePtr(countAddr)) = uint32(n)
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) createXlibSurfaceKHR(_, _, outSurfaceAddr uintptr) int32 {
+	f.appendEvent("createXlibSurfaceKHR")
+	if f.failCreateXlibSurface != 0 {
+		return f.failCreateXlibSurface
+	}
+	*(*uint64)(addrToUnsafePtr(outSurfaceAddr)) = f.nextObjHandle()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) queueWaitIdle(_ uintptr) int32 {
+	f.queueWaitIdleCalls++
+	f.appendEvent("queueWaitIdle")
+	if f.queueWaitIdleHook != nil {
+		return f.queueWaitIdleHook()
+	}
+	return f.failQueueWaitIdle
+}
+
+func (f *fakeVulkanState) createSwapchainKHR(_, infoAddr, outSwapchainAddr uintptr) int32 {
+	f.appendEvent("createSwapchainKHR")
+	if infoAddr != 0 {
+		f.observedSwapchainInfos = append(f.observedSwapchainInfos, *(*vkSwapchainCreateInfoKHR)(addrToUnsafePtr(infoAddr)))
+	}
+	if f.createSwapchainHook != nil {
+		if res := f.createSwapchainHook(); res != vkSuccess {
+			return res
+		}
+	}
+	if f.failCreateSwapchain != 0 {
+		return f.failCreateSwapchain
+	}
+	*(*uint64)(addrToUnsafePtr(outSwapchainAddr)) = f.nextObjHandle()
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) destroySwapchainKHR(_ uintptr, _ uint64) {
+	f.destroySwapchainCalls++
+	f.appendEvent("destroySwapchainKHR")
+}
+
+func (f *fakeVulkanState) getSwapchainImagesKHR(_ uintptr, _ uint64, countAddr, imagesAddr uintptr) int32 {
+	if f.failGetSwapchainImgs != 0 {
+		return f.failGetSwapchainImgs
+	}
+	imgs := f.swapchainImages
+	if len(imgs) == 0 && f.swapchainImgCount > 0 {
+		imgs = make([]uint64, f.swapchainImgCount)
+		for i := range imgs {
+			imgs[i] = uint64(0x9000 + i)
+		}
+	}
+	if imagesAddr == 0 {
+		*(*uint32)(addrToUnsafePtr(countAddr)) = uint32(len(imgs))
+		return vkSuccess
+	}
+	n := min(int(*(*uint32)(addrToUnsafePtr(countAddr))), len(imgs))
+	dst := unsafe.Slice((*uint64)(addrToUnsafePtr(imagesAddr)), n)
+	copy(dst, imgs[:n])
+	*(*uint32)(addrToUnsafePtr(countAddr)) = uint32(n)
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) acquireNextImageKHR(_ uintptr, _, _, sem, fence uint64, outImageIndexAddr uintptr) int32 {
+	f.acquireCalls++
+	f.appendEvent("acquireNextImageKHR")
+	if f.acquireNextImageHook != nil {
+		idx, res := f.acquireNextImageHook(sem, fence)
+		*(*uint32)(addrToUnsafePtr(outImageIndexAddr)) = idx
+		return res
+	}
+	if f.failAcquireNextImage != 0 {
+		return f.failAcquireNextImage
+	}
+	*(*uint32)(addrToUnsafePtr(outImageIndexAddr)) = f.acquireImageIdx
+	return vkSuccess
+}
+
+func (f *fakeVulkanState) queuePresentKHR(_, _ uintptr) int32 {
+	f.presentCalls++
+	f.appendEvent("queuePresentKHR")
+	if f.queuePresentHook != nil {
+		return f.queuePresentHook()
+	}
+	return f.failQueuePresent
 }
 
 func (f *fakeVulkanState) allocateMemory(_, infoAddr, outMemAddr uintptr) int32 {

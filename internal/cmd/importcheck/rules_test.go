@@ -1141,18 +1141,23 @@ func TestRulesMatrixTable(t *testing.T) {
 			wantSub:  "native Vulkan backend depends on the device contract, surface target and purego only",
 		},
 		{
-			name:     "vulkannative_android_arm64_rejects_platform",
+			name: "vulkannative_android_arm64_allows_platform",
+			spec: loadSpec{target: android, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: gpuPkg + "/vulkannative", Imports: []string{gpuPkg + "/webgpu", modPrefix + "/internal/platform"}},
+		},
+		{
+			name:     "vulkannative_android_arm64_rejects_purego",
 			spec:     loadSpec{target: android, cgoEnabled: "0"},
-			pkg:      pkgInfo{ImportPath: gpuPkg + "/vulkannative", Imports: []string{modPrefix + "/internal/platform"}},
+			pkg:      pkgInfo{ImportPath: gpuPkg + "/vulkannative", Imports: []string{modPrefix + "/internal/platform", puregoPkg}},
 			wantFail: true,
-			wantSub:  "non-linux desktop Vulkan stub depends on webgpu only",
+			wantSub:  "non-linux desktop Vulkan stub depends on webgpu and platform only",
 		},
 		{
 			name:     "vulkannative_darwin_arm64_rejects_purego",
 			spec:     loadSpec{target: darwin, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: gpuPkg + "/vulkannative", Imports: []string{puregoPkg}},
 			wantFail: true,
-			wantSub:  "non-linux desktop Vulkan stub depends on webgpu only",
+			wantSub:  "non-linux desktop Vulkan stub depends on webgpu and platform only",
 		},
 		{
 			name:     "vulkannative_default_build_disallows_dep",

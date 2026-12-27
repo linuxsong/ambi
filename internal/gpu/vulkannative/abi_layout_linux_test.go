@@ -195,6 +195,54 @@ func TestVulkanABICall10ArgsAndViewport(t *testing.T) {
 			t.Fatalf("semaphore ABI probe mask = %#x, want 0x1f", uint32(mask))
 		}
 	})
+
+	t.Run("wsi_3_pfns_including_6arg_acquire", func(t *testing.T) {
+		sym := func(name string) uintptr {
+			t.Helper()
+			p, err := purego.Dlsym(lib, name)
+			if err != nil {
+				t.Fatalf("dlsym %s: %v", name, err)
+			}
+			return p
+		}
+		instAPI := realVKInstanceAPI{
+			procs: vkInstanceProcs{
+				createXlibSurfaceKHR: sym("abi_test_create_xlib_surface_khr"),
+			},
+		}
+		devAPI := realVKDeviceAPI{
+			procs: vkDeviceProcs{
+				acquireNextImageKHR: sym("abi_test_acquire_next_image_khr"),
+				queuePresentKHR:     sym("abi_test_queue_present_khr"),
+			},
+		}
+		s, err := newVKABIScratch(64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.free()
+		outSurf, outSurfAddr, err := allocStruct[uint64](s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outIdx, outIdxAddr, err := allocStruct[uint32](s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := instAPI.createXlibSurfaceKHR(dev, mem, outSurfAddr); res != vkSuccess || *outSurf != 0x2233445566778899 {
+			t.Fatalf("createXlibSurfaceKHR = (%d, %#x)", res, *outSurf)
+		}
+		if res := devAPI.acquireNextImageKHR(dev, 0x0123456789abcdef, 0xfedcba9876543210, 0x1111222233334444, 0x5555666677778888, outIdxAddr); res != vkSuboptimalKHR || *outIdx != 2 {
+			t.Fatalf("acquireNextImageKHR = (%d, %d), want (%d, 2)", res, *outIdx, vkSuboptimalKHR)
+		}
+		if res := devAPI.queuePresentKHR(cmd, buf); res != vkErrorOutOfDateKHR {
+			t.Fatalf("queuePresentKHR = %d, want %d", res, vkErrorOutOfDateKHR)
+		}
+		mask, _, _ := purego.SyscallN(sym("abi_test_wsi_probe_mask"))
+		if uint32(mask) != 0x7 {
+			t.Fatalf("WSI ABI probe mask = %#x, want 0x7", uint32(mask))
+		}
+	})
 }
 
 type cStructLayout struct {
@@ -415,6 +463,11 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VkBufferImageCopy":                              {unsafe.Sizeof(vkBufferImageCopy{}), unsafe.Alignof(vkBufferImageCopy{})},
 		"VkImageCopy":                                    {unsafe.Sizeof(vkImageCopy{}), unsafe.Alignof(vkImageCopy{})},
 		"VkViewport":                                     {unsafe.Sizeof(vkViewport{}), unsafe.Alignof(vkViewport{})},
+		"VkXlibSurfaceCreateInfoKHR":                     {unsafe.Sizeof(vkXlibSurfaceCreateInfoKHR{}), unsafe.Alignof(vkXlibSurfaceCreateInfoKHR{})},
+		"VkSurfaceCapabilitiesKHR":                       {unsafe.Sizeof(vkSurfaceCapabilitiesKHR{}), unsafe.Alignof(vkSurfaceCapabilitiesKHR{})},
+		"VkSurfaceFormatKHR":                             {unsafe.Sizeof(vkSurfaceFormatKHR{}), unsafe.Alignof(vkSurfaceFormatKHR{})},
+		"VkSwapchainCreateInfoKHR":                       {unsafe.Sizeof(vkSwapchainCreateInfoKHR{}), unsafe.Alignof(vkSwapchainCreateInfoKHR{})},
+		"VkPresentInfoKHR":                               {unsafe.Sizeof(vkPresentInfoKHR{}), unsafe.Alignof(vkPresentInfoKHR{})},
 	}
 
 	var (
@@ -496,6 +549,11 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		bic   vkBufferImageCopy
 		icpy  vkImageCopy
 		vp    vkViewport
+		xsci  vkXlibSurfaceCreateInfoKHR
+		scaps vkSurfaceCapabilitiesKHR
+		sfmt  vkSurfaceFormatKHR
+		swci  vkSwapchainCreateInfoKHR
+		pi    vkPresentInfoKHR
 	)
 
 	offsets := map[string]uintptr{
@@ -1033,6 +1091,54 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VkViewport.height":   unsafe.Offsetof(vp.height),
 		"VkViewport.minDepth": unsafe.Offsetof(vp.minDepth),
 		"VkViewport.maxDepth": unsafe.Offsetof(vp.maxDepth),
+
+		"VkXlibSurfaceCreateInfoKHR.sType":  unsafe.Offsetof(xsci.sType),
+		"VkXlibSurfaceCreateInfoKHR.pNext":  unsafe.Offsetof(xsci.pNext),
+		"VkXlibSurfaceCreateInfoKHR.flags":  unsafe.Offsetof(xsci.flags),
+		"VkXlibSurfaceCreateInfoKHR.dpy":    unsafe.Offsetof(xsci.dpy),
+		"VkXlibSurfaceCreateInfoKHR.window": unsafe.Offsetof(xsci.window),
+
+		"VkSurfaceCapabilitiesKHR.minImageCount":           unsafe.Offsetof(scaps.minImageCount),
+		"VkSurfaceCapabilitiesKHR.maxImageCount":           unsafe.Offsetof(scaps.maxImageCount),
+		"VkSurfaceCapabilitiesKHR.currentExtent":           unsafe.Offsetof(scaps.currentExtent),
+		"VkSurfaceCapabilitiesKHR.minImageExtent":          unsafe.Offsetof(scaps.minImageExtent),
+		"VkSurfaceCapabilitiesKHR.maxImageExtent":          unsafe.Offsetof(scaps.maxImageExtent),
+		"VkSurfaceCapabilitiesKHR.maxImageArrayLayers":     unsafe.Offsetof(scaps.maxImageArrayLayers),
+		"VkSurfaceCapabilitiesKHR.supportedTransforms":     unsafe.Offsetof(scaps.supportedTransforms),
+		"VkSurfaceCapabilitiesKHR.currentTransform":        unsafe.Offsetof(scaps.currentTransform),
+		"VkSurfaceCapabilitiesKHR.supportedCompositeAlpha": unsafe.Offsetof(scaps.supportedCompositeAlpha),
+		"VkSurfaceCapabilitiesKHR.supportedUsageFlags":     unsafe.Offsetof(scaps.supportedUsageFlags),
+
+		"VkSurfaceFormatKHR.format":     unsafe.Offsetof(sfmt.format),
+		"VkSurfaceFormatKHR.colorSpace": unsafe.Offsetof(sfmt.colorSpace),
+
+		"VkSwapchainCreateInfoKHR.sType":                 unsafe.Offsetof(swci.sType),
+		"VkSwapchainCreateInfoKHR.pNext":                 unsafe.Offsetof(swci.pNext),
+		"VkSwapchainCreateInfoKHR.flags":                 unsafe.Offsetof(swci.flags),
+		"VkSwapchainCreateInfoKHR.surface":               unsafe.Offsetof(swci.surface),
+		"VkSwapchainCreateInfoKHR.minImageCount":         unsafe.Offsetof(swci.minImageCount),
+		"VkSwapchainCreateInfoKHR.imageFormat":           unsafe.Offsetof(swci.imageFormat),
+		"VkSwapchainCreateInfoKHR.imageColorSpace":       unsafe.Offsetof(swci.imageColorSpace),
+		"VkSwapchainCreateInfoKHR.imageExtent":           unsafe.Offsetof(swci.imageExtent),
+		"VkSwapchainCreateInfoKHR.imageArrayLayers":      unsafe.Offsetof(swci.imageArrayLayers),
+		"VkSwapchainCreateInfoKHR.imageUsage":            unsafe.Offsetof(swci.imageUsage),
+		"VkSwapchainCreateInfoKHR.imageSharingMode":      unsafe.Offsetof(swci.imageSharingMode),
+		"VkSwapchainCreateInfoKHR.queueFamilyIndexCount": unsafe.Offsetof(swci.queueFamilyIndexCount),
+		"VkSwapchainCreateInfoKHR.pQueueFamilyIndices":   unsafe.Offsetof(swci.pQueueFamilyIndices),
+		"VkSwapchainCreateInfoKHR.preTransform":          unsafe.Offsetof(swci.preTransform),
+		"VkSwapchainCreateInfoKHR.compositeAlpha":        unsafe.Offsetof(swci.compositeAlpha),
+		"VkSwapchainCreateInfoKHR.presentMode":           unsafe.Offsetof(swci.presentMode),
+		"VkSwapchainCreateInfoKHR.clipped":               unsafe.Offsetof(swci.clipped),
+		"VkSwapchainCreateInfoKHR.oldSwapchain":          unsafe.Offsetof(swci.oldSwapchain),
+
+		"VkPresentInfoKHR.sType":              unsafe.Offsetof(pi.sType),
+		"VkPresentInfoKHR.pNext":              unsafe.Offsetof(pi.pNext),
+		"VkPresentInfoKHR.waitSemaphoreCount": unsafe.Offsetof(pi.waitSemaphoreCount),
+		"VkPresentInfoKHR.pWaitSemaphores":    unsafe.Offsetof(pi.pWaitSemaphores),
+		"VkPresentInfoKHR.swapchainCount":     unsafe.Offsetof(pi.swapchainCount),
+		"VkPresentInfoKHR.pSwapchains":        unsafe.Offsetof(pi.pSwapchains),
+		"VkPresentInfoKHR.pImageIndices":      unsafe.Offsetof(pi.pImageIndices),
+		"VkPresentInfoKHR.pResults":           unsafe.Offsetof(pi.pResults),
 	}
 
 	consts := map[string]int64{
@@ -1172,6 +1278,21 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT":                         int64(vkDebugUtilsMessageTypeGeneralBitEXT),
 		"VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT":                      int64(vkDebugUtilsMessageTypeValidationBitEXT),
 		"VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT":                     int64(vkDebugUtilsMessageTypePerformanceBitEXT),
+		"VK_SUBOPTIMAL_KHR":                                                   int64(vkSuboptimalKHR),
+		"VK_ERROR_SURFACE_LOST_KHR":                                           int64(vkErrorSurfaceLostKHR),
+		"VK_ERROR_NATIVE_WINDOW_IN_USE_KHR":                                   int64(vkErrorNativeWindowInUseKHR),
+		"VK_ERROR_OUT_OF_DATE_KHR":                                            int64(vkErrorOutOfDateKHR),
+		"VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR":                         int64(vkStructureTypeSwapchainCreateInfoKHR),
+		"VK_STRUCTURE_TYPE_PRESENT_INFO_KHR":                                  int64(vkStructureTypePresentInfoKHR),
+		"VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR":                      int64(vkStructureTypeXlibSurfaceCreateInfoKHR),
+		"VK_IMAGE_LAYOUT_PRESENT_SRC_KHR":                                     int64(vkImageLayoutPresentSrcKHR),
+		"VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT":                                int64(vkPipelineStageBottomOfPipeBit),
+		"VK_COLOR_SPACE_SRGB_NONLINEAR_KHR":                                   int64(vkColorSpaceSRGBNonlinearKHR),
+		"VK_PRESENT_MODE_FIFO_KHR":                                            int64(vkPresentModeFIFOKHR),
+		"VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR":                               int64(vkSurfaceTransformIdentityBitKHR),
+		"VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR":                                   int64(vkCompositeAlphaOpaqueBitKHR),
+		"VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR":                                  int64(vkCompositeAlphaInheritBitKHR),
+		"VK_FORMAT_UNDEFINED":                                                 int64(vkFormatUndefined),
 	}
 
 	return layouts, offsets, consts

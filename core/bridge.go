@@ -243,6 +243,36 @@ func (h *appBridgeHandle) RunSync(ctx context.Context, fn func()) error {
 	return nil
 }
 
+var _ corebridge.OffscreenScreenshotConfig = (*appBridgeHandle)(nil)
+
+func (h *appBridgeHandle) HasOffscreenRasterizerFactory() bool {
+	if h == nil || h.app == nil {
+		return false
+	}
+	h.app.checkUIThread("App.HasOffscreenRasterizerFactory")
+	if !h.app.isAlive() {
+		return false
+	}
+	return h.app.offscreenRasterFactory != nil
+}
+
+func (h *appBridgeHandle) SetOffscreenRasterizerFactory(factory corebridge.OffscreenRasterizerFactory) {
+	if h == nil || h.app == nil {
+		return
+	}
+	h.app.checkUIThread("App.SetOffscreenRasterizerFactory")
+	checkWriteAllowed(h.app, "App.SetOffscreenRasterizerFactory")
+	if !h.app.isAlive() {
+		return
+	}
+	h.app.offscreenRasterFactory = factory
+	for _, w := range slices.Clone(h.app.windows) {
+		if w != nil {
+			w.closeScreenshot()
+		}
+	}
+}
+
 func (h *appBridgeHandle) Alive() bool {
 	if h == nil || h.app == nil {
 		return false
@@ -677,9 +707,11 @@ func (a *App) finishCloseApp(firstPanic any) {
 	tok := pushActiveUIApp(a)
 	defer popActiveUIApp(tok)
 
+	a.offscreenRasterFactory = nil
 	for _, w := range slices.Clone(a.windows) {
 		if w != nil {
 			w.closeCanvasResources()
+			w.closeScreenshot()
 			w.timers.closeAll()
 			w.async.cancelAllTasks()
 			if w.pipeline != nil && w.pipeline.tree != nil {
@@ -737,6 +769,7 @@ func (a *App) closeApp() {
 		if !w.closed {
 			w.closed = true
 			w.closeCanvasResources()
+			w.closeScreenshot()
 			w.timers.closeAll()
 			w.async.cancelAllTasks()
 			dropped := a.closeWindowExternalPosts(w)

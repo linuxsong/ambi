@@ -745,19 +745,39 @@ func TestPrivateRichRedactCoversAllModesAncestorOpacityAndLateFocusRing(t *testi
 					}
 					runRichFrame(t, hc)
 					scCheck := hc.win.pipeline.render.presentedScene()
+					if !scCheck.HasRedaction() {
+						t.Fatal("expected Private Rich scene to have redaction")
+					}
 					focusCol := toSceneColor(hc.app.Theme().Focus.Resolve(hc.app.Theme()))
-					sawFocusRing := false
-					sawRedactAfterRing := false
+					var focusRingBounds []scene.Rect
 					for _, q := range scCheck.Quads {
 						if q.BorderColor == focusCol && q.BorderWidth > 0 {
-							sawFocusRing = true
-						}
-						if q.Redact && sawFocusRing {
-							sawRedactAfterRing = true
+							focusRingBounds = append(focusRingBounds, q.Bounds)
 						}
 					}
-					if !sawFocusRing || !sawRedactAfterRing {
-						t.Fatalf("expected multi-rect link focus ring painted BEFORE Private Redact quad: ring=%v redactAfter=%v", sawFocusRing, sawRedactAfterRing)
+					if len(focusRingBounds) == 0 {
+						t.Fatal("expected multi-rect link focus ring painted in original scene")
+					}
+					redCheck := scCheck.Redacted()
+					for _, q := range redCheck.Quads {
+						if q.BorderColor == focusCol && q.BorderWidth > 0 {
+							t.Fatalf("private link focus ring leaked into Redacted scene: %+v", q)
+						}
+					}
+					for _, rb := range focusRingBounds {
+						covered := false
+						for _, q := range redCheck.Quads {
+							if q.Fill == (scene.Color{A: 1}) &&
+								q.Bounds.X <= rb.X && q.Bounds.Y <= rb.Y &&
+								q.Bounds.X+q.Bounds.W >= rb.X+rb.W &&
+								q.Bounds.Y+q.Bounds.H >= rb.Y+rb.H {
+								covered = true
+								break
+							}
+						}
+						if !covered {
+							t.Fatalf("link focus ring %+v not covered by any first-class black mask quad in Redacted scene", rb)
+						}
 					}
 				}
 				sc := hc.win.pipeline.render.presentedScene()

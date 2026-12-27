@@ -59,17 +59,20 @@ type stageSlotKey struct {
 }
 
 type parsedMSLEntry struct {
-	stage string
-	name  string
-	slots []metalSlot
+	stage      string
+	name       string
+	hasStageIn bool
+	slots      []metalSlot
 }
 
 var (
-	mslEntryHeaderRE = regexp.MustCompile(`(?m)^(vertex|fragment)\s+[A-Za-z0-9_:]+\s+([A-Za-z0-9_]+)\s*\(([\s\S]*?)\)\s*\{`)
-	mslSlotAttrRE    = regexp.MustCompile(`\[\[(buffer|texture|sampler)\((\d+)\)\]\]`)
-	mslCornerFuncRE  = regexp.MustCompile(`(?s)metal::float2\s+corner\s*\([^)]*\)\s*\{(.*?)\n\}`)
+	mslEntryHeaderRE = regexp.MustCompile(`(?m)^(vertex|fragment)\s+[A-Za-z0-9_:]+\s+([A-Za-z0-9_]+)\s*\(([^;{}]*)\)\s*\{`)
+	mslSlotAttrRE    = regexp.MustCompile(`\[\[\s*(buffer|texture|sampler)\s*\(\s*(\d+)\s*\)\s*\]\]`)
+	mslStageInRE     = regexp.MustCompile(`\[\[\s*stage_in\s*\]\]`)
+	mslCornerFuncRE  = regexp.MustCompile(`(?ms)^metal::float2\s+corner\s*\(([^;{}]*)\)\s*\{(.*?)\n\}`)
 	mslCornerRefRE   = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_]*)\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\{\{`)
-	mslFloat2ArrRE   = regexp.MustCompile(`struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{\s*metal::float2\s+inner\[(\d+)\]\s*;\s*\}`)
+	mslStructDeclRE  = regexp.MustCompile(`(?m)^struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{`)
+	mslFloat2ArrRE   = regexp.MustCompile(`(?m)^struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{\s*metal::float2\s+inner\[(\d+)\]\s*;\s*\}`)
 )
 
 type generatedAssets struct {
@@ -308,11 +311,15 @@ func validateMSLStructure(repo *extractedRepo, msl []byte, table map[bindingPair
 	if firstLine != mslHeaderLine {
 		return fmt.Errorf("MSL first line = %q, want %q", firstLine, mslHeaderLine)
 	}
+	stripped, err := stripMSLComments(src)
+	if err != nil {
+		return err
+	}
 	_, slotMap, err := resolveMetalBindings(repo.bindings, table)
 	if err != nil {
 		return err
 	}
-	entries, err := parseMSLEntryPoints(src)
+	entries, err := parseMSLEntryPoints(stripped)
 	if err != nil {
 		return err
 	}
@@ -324,10 +331,58 @@ func validateMSLStructure(repo *extractedRepo, msl []byte, table map[bindingPair
 			return err
 		}
 	}
-	if err := validateCornerTableLength(src, wantCornerTableLen); err != nil {
+	if err := validateCornerTableLength(stripped, wantCornerTableLen); err != nil {
 		return err
 	}
 	return nil
+}
+
+// stripMSLComments removes // line comments and /* ... */ block comments while
+// preserving newline boundaries so line-anchored declarations remain accurate.
+func stripMSLComments(src string) (string, error) {
+	var b strings.Builder
+	b.Grow(len(src))
+	for i := 0; i < len(src); {
+		if src[i] == '/' && i+1 < len(src) {
+			next, err := skipMSLComment(&b, src, i)
+			if err != nil {
+				return "", err
+			}
+			if next > i {
+				i = next
+				continue
+			}
+		}
+		b.WriteByte(src[i])
+		i++
+	}
+	return b.String(), nil
+}
+
+func skipMSLComment(b *strings.Builder, src string, start int) (int, error) {
+	switch src[start+1] {
+	case '/':
+		end := strings.IndexByte(src[start+2:], '\n')
+		if end < 0 {
+			return len(src), nil
+		}
+		b.WriteByte('\n')
+		return start + 2 + end + 1, nil
+	case '*':
+		end := strings.Index(src[start+2:], "*/")
+		if end < 0 {
+			return 0, errors.New("unterminated block comment in MSL")
+		}
+		commentBody := src[start+2 : start+2+end]
+		for j := 0; j < len(commentBody); j++ {
+			if commentBody[j] == '\n' {
+				b.WriteByte('\n')
+			}
+		}
+		return start + 2 + end + 2, nil
+	default:
+		return start, nil
+	}
 }
 
 func parseMSLEntryPoints(src string) (map[string]parsedMSLEntry, error) {
@@ -341,11 +396,17 @@ func parseMSLEntryPoints(src string) (map[string]parsedMSLEntry, error) {
 		if _, dup := entries[name]; dup {
 			return nil, fmt.Errorf("duplicate MSL entry point %q", name)
 		}
-		slots, err := parseMSLSlots(name, m[3])
+		params := m[3]
+		slots, err := parseMSLSlots(name, params)
 		if err != nil {
 			return nil, err
 		}
-		entries[name] = parsedMSLEntry{stage: m[1], name: name, slots: slots}
+		entries[name] = parsedMSLEntry{
+			stage:      m[1],
+			name:       name,
+			hasStageIn: mslStageInRE.MatchString(params),
+			slots:      slots,
+		}
 	}
 	return entries, nil
 }
@@ -378,6 +439,9 @@ func validateEntrySet(wantEntries []stageEntry, got map[string]parsedMSLEntry) e
 		}
 		if entry.stage != want.stage {
 			return fmt.Errorf("MSL entry point %q has stage %s, want %s", want.entry, entry.stage, want.stage)
+		}
+		if entry.stage == stageVertex && !entry.hasStageIn {
+			return fmt.Errorf("MSL vertex entry point %q missing [[stage_in]] input", want.entry)
 		}
 	}
 	return nil
@@ -440,13 +504,19 @@ func expectedPipelineSlots(layout pipelineLayoutSpec, slotMap map[bindingPair]me
 }
 
 func validateCornerTableLength(src string, wantLen int) error {
-	fnMatch := mslCornerFuncRE.FindStringSubmatch(src)
-	if len(fnMatch) != 2 {
+	fnMatches := mslCornerFuncRE.FindAllStringSubmatch(src, -1)
+	if len(fnMatches) == 0 {
 		return errors.New("MSL missing corner() lookup function")
 	}
-	refMatch := mslCornerRefRE.FindStringSubmatch(fnMatch[1])
+	if len(fnMatches) > 1 {
+		return fmt.Errorf("MSL declares duplicate corner() lookup function (%d)", len(fnMatches))
+	}
+	refMatch := mslCornerRefRE.FindStringSubmatch(fnMatches[0][2])
 	if len(refMatch) != 3 || refMatch[1] != refMatch[2] {
 		return errors.New("MSL corner() lookup table declaration not recognized")
+	}
+	if err := checkUniqueMSLStructs(src); err != nil {
+		return err
 	}
 	arrLengths := make(map[string]int)
 	for _, m := range mslFloat2ArrRE.FindAllStringSubmatch(src, -1) {
@@ -462,6 +532,18 @@ func validateCornerTableLength(src string, wantLen int) error {
 	}
 	if gotLen != wantLen {
 		return fmt.Errorf("MSL corner() table length = %d, want %d", gotLen, wantLen)
+	}
+	return nil
+}
+
+func checkUniqueMSLStructs(src string) error {
+	seen := make(map[string]bool)
+	for _, m := range mslStructDeclRE.FindAllStringSubmatch(src, -1) {
+		name := m[1]
+		if seen[name] {
+			return fmt.Errorf("MSL declares duplicate struct %q", name)
+		}
+		seen[name] = true
 	}
 	return nil
 }

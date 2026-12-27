@@ -7,12 +7,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 )
 
@@ -22,15 +24,24 @@ const (
 )
 
 func main() {
-	rootDir := flag.String("root", ".", "repository root directory")
-	checkOnly := flag.Bool("check", false, "verify generated files match disk without writing")
-	withNaga := flag.Bool("naga", false, "with -check, also invoke offline naga_driver for byte-for-byte regeneration")
-	flag.Parse()
-
-	if err := runWithOptions(*rootDir, *checkOnly, *withNaga, defaultToolRunner()); err != nil {
+	if err := runCLI(os.Args[1:], defaultToolRunner()); err != nil {
 		fmt.Fprintf(os.Stderr, "wgsl2metal: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func runCLI(args []string, runner toolRunner) error {
+	fs := flag.NewFlagSet("wgsl2metal", flag.ContinueOnError)
+	rootDir := fs.String("root", ".", "repository root directory")
+	checkOnly := fs.Bool("check", false, "verify generated files match disk without writing")
+	withNaga := fs.Bool("naga", false, "with -check, also invoke offline naga_driver for byte-for-byte regeneration")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
+	}
+	return runWithOptions(*rootDir, *checkOnly, *withNaga, runner)
 }
 
 func runWithOptions(rootDir string, checkOnly, withNaga bool, runner toolRunner) error {
@@ -133,16 +144,31 @@ func verifyAssets(root *os.Root, assets *generatedAssets) error {
 }
 
 func writeRootFile(root *os.Root, rel string, data []byte) error {
-	f, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return fmt.Errorf("generate temp suffix for %s: %w", rel, err)
+	}
+	tmpName := fmt.Sprintf(".%s.tmp-%s", path.Base(rel), hex.EncodeToString(nonce[:]))
+	tmpRel := path.Join(path.Dir(rel), tmpName)
+	f, err := root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
-		return fmt.Errorf("open %s: %w", rel, err)
+		return fmt.Errorf("create temp %s: %w", tmpRel, err)
+	}
+	cleanup := func() {
+		_ = root.Remove(tmpRel)
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		return fmt.Errorf("write %s: %w", rel, err)
+		cleanup()
+		return fmt.Errorf("write %s: %w", tmpRel, err)
 	}
 	if err := f.Close(); err != nil {
-		return fmt.Errorf("close %s: %w", rel, err)
+		cleanup()
+		return fmt.Errorf("close %s: %w", tmpRel, err)
+	}
+	if err := root.Rename(tmpRel, rel); err != nil {
+		cleanup()
+		return fmt.Errorf("rename %s to %s: %w", tmpRel, rel, err)
 	}
 	return nil
 }

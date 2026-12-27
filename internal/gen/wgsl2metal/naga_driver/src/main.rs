@@ -38,26 +38,32 @@ fn run() -> Result<(), String> {
 }
 
 fn parse_args(args: &[String]) -> Result<(Vec<BindingMapping>, BTreeSet<String>, String), String> {
-    let mut mappings: Vec<BindingMapping> = Vec::new();
-    let mut expected_entries: BTreeSet<String> = BTreeSet::new();
+    let mut mappings: Option<Vec<BindingMapping>> = None;
+    let mut expected_entries: Option<BTreeSet<String>> = None;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--bindings" => {
+                if mappings.is_some() {
+                    return Err("duplicate --bindings flag".to_string());
+                }
                 i += 1;
                 if i >= args.len() {
                     return Err("--bindings requires a comma-separated g:b=kind:slot list".to_string());
                 }
-                mappings = parse_bindings(&args[i])?;
+                mappings = Some(parse_bindings(&args[i])?);
             }
             "--entries" => {
+                if expected_entries.is_some() {
+                    return Err("duplicate --entries flag".to_string());
+                }
                 i += 1;
                 if i >= args.len() {
                     return Err("--entries requires a comma-separated entry point list".to_string());
                 }
-                expected_entries = parse_entries(&args[i])?;
+                expected_entries = Some(parse_entries(&args[i])?);
             }
             other if other.starts_with('-') && other != "-" => {
                 return Err(format!("unknown flag {other:?}"));
@@ -73,12 +79,9 @@ fn parse_args(args: &[String]) -> Result<(Vec<BindingMapping>, BTreeSet<String>,
                 .to_string(),
         );
     }
-    if mappings.is_empty() {
-        return Err("--bindings must specify at least one mapping".to_string());
-    }
-    if expected_entries.is_empty() {
-        return Err("--entries must specify at least one entry point".to_string());
-    }
+    let mappings = mappings.ok_or_else(|| "--bindings must specify at least one mapping".to_string())?;
+    let expected_entries = expected_entries
+        .ok_or_else(|| "--entries must specify at least one entry point".to_string())?;
     Ok((mappings, expected_entries, positional[0].clone()))
 }
 
@@ -237,6 +240,13 @@ fn compile_wgsl_to_msl(
     let (metal, translation_info) = msl::write_string(&module, &info, &options, &pipeline)
         .map_err(|e| format!("emit MSL 2.3 failed: {e}"))?;
 
+    if translation_info.entry_point_names.len() != module.entry_points.len() {
+        return Err(format!(
+            "entry_point_names length mismatch: got {}, want {}",
+            translation_info.entry_point_names.len(),
+            module.entry_points.len()
+        ));
+    }
     for (entry, name_res) in module
         .entry_points
         .iter()
@@ -315,5 +325,26 @@ fn fs_main() -> @location(0) vec4<f32> {
         let bindings = parse_bindings("0:0=buffer:0").unwrap();
         let wrong_entries = parse_entries("vs_main,fs_missing").unwrap();
         assert!(compile_wgsl_to_msl(MIN_WGSL, &bindings, &wrong_entries).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_cli_flags() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(parse_args(&args(&[
+            "--bindings", "0:0=buffer:0",
+            "--bindings", "0:1=texture:0",
+            "--entries", "vs_main",
+            "-",
+        ]))
+        .unwrap_err()
+        .contains("duplicate --bindings"));
+        assert!(parse_args(&args(&[
+            "--bindings", "0:0=buffer:0",
+            "--entries", "vs_main",
+            "--entries", "fs_main",
+            "-",
+        ]))
+        .unwrap_err()
+        .contains("duplicate --entries"));
     }
 }

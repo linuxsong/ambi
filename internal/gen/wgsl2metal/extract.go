@@ -423,9 +423,6 @@ func applyBGLEntryField(es *bglEntrySpec, hasBinding *bool, key string, val ast.
 		if err != nil {
 			return false, err
 		}
-		if v < 0 {
-			return false, fmt.Errorf("bind group layout entry Binding must be non-negative, got %d", v)
-		}
 		es.binding = v
 		*hasBinding = true
 		return false, nil

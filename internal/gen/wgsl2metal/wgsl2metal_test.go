@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -21,6 +23,9 @@ func TestMain(m *testing.M) {
 		_, _ = fmt.Fprintln(os.Stderr, "boom")
 		os.Exit(1)
 	case "empty":
+		os.Exit(0)
+	case "ok":
+		fmt.Print("// language: metal2.3\n")
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
@@ -456,6 +461,34 @@ func TestValidateMSLStructureErrors(t *testing.T) {
 			},
 			wantErr: "corner() table length = 5, want 6",
 		},
+		{
+			name: "unterminated_block_comment",
+			mutate: func(s string) string {
+				return s + "\n/* unterminated\n"
+			},
+			wantErr: "unterminated block comment",
+		},
+		{
+			name: "duplicate_corner_fn",
+			mutate: func(s string) string {
+				return s + "\nmetal::float2 corner(uint i) {\n    return metal::float2(0.0);\n}\n"
+			},
+			wantErr: "duplicate corner() lookup function",
+		},
+		{
+			name: "duplicate_struct_name",
+			mutate: func(s string) string {
+				return s + "\nstruct type_6 {\n    metal::float2 inner[6];\n};\n"
+			},
+			wantErr: `duplicate struct "type_6"`,
+		},
+		{
+			name: "missing_vertex_stage_in",
+			mutate: func(s string) string {
+				return strings.Replace(s, "vs_quadInput varyings [[stage_in]]", "vs_quadInput varyings", 1)
+			},
+			wantErr: `vertex entry point "vs_quad" missing [[stage_in]]`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -470,6 +503,43 @@ func TestValidateMSLStructureErrors(t *testing.T) {
 		})
 	}
 
+	t.Run("comment_decoys_and_whitespace_variants_pass", func(t *testing.T) {
+		decoy := src + `
+// vertex void vs_fake(constant Viewport& v [[buffer(1)]]) {
+/*
+fragment void fs_fake() {}
+metal::float2 corner(uint i) {
+    return metal::float2(0.0);
+}
+struct type_6 { metal::float2 inner[9]; };
+*/
+vertex void vs_forward_decl(uint i); // forward decl with semicolon must not swallow next declaration
+`
+		withSpaces := strings.ReplaceAll(decoy, "[[buffer(0)]]", "[[ buffer ( 0 ) ]]")
+		withSpaces = strings.ReplaceAll(withSpaces, "[[texture(0)]]", "[[ texture ( 0 ) ]]")
+		withSpaces = strings.ReplaceAll(withSpaces, "[[sampler(0)]]", "[[ sampler ( 0 ) ]]")
+		withSpaces = strings.ReplaceAll(withSpaces, "[[stage_in]]", "[[ stage_in ]]")
+		if err := validateMSLStructure(repo, []byte(withSpaces), metalBindingTable); err != nil {
+			t.Fatalf("comment decoys / whitespace variants unexpectedly rejected: %v", err)
+		}
+	})
+
+	t.Run("forward_decl_does_not_swallow_next_entry", func(t *testing.T) {
+		mut := strings.Replace(src,
+			"vertex vs_quadOutput vs_quad(",
+			"vertex vs_quadOutput vs_decl_only(int x);\nvertex vs_quadOutput vs_quad(", 1)
+		if err := validateMSLStructure(repo, []byte(mut), metalBindingTable); err != nil {
+			t.Fatalf("forward declaration should not swallow vs_quad: %v", err)
+		}
+	})
+
+	t.Run("non_line_start_decl_ignored", func(t *testing.T) {
+		mut := src + "\nstatic int dummy = 0; fragment void fs_inline() {}\n"
+		if err := validateMSLStructure(repo, []byte(mut), metalBindingTable); err != nil {
+			t.Fatalf("non-line-start token unexpectedly parsed as entry point: %v", err)
+		}
+	})
+
 	if _, err := assembleAssets(repo, []byte(mslHeaderLine+"\r\n"), metalBindingTable); err == nil || !strings.Contains(err.Error(), "CRLF") {
 		t.Fatalf("expected CRLF rejection from assembleAssets, got %v", err)
 	}
@@ -479,6 +549,15 @@ func TestValidateMSLStructureErrors(t *testing.T) {
 }
 
 func TestRunWithOptionsAndDriftErrors(t *testing.T) {
+	t.Run("cli_unexpected_positional_args", func(t *testing.T) {
+		if err := runCLI([]string{"-check", "extra-arg"}, defaultToolRunner()); err == nil || !strings.Contains(err.Error(), "unexpected positional argument") {
+			t.Fatalf("expected unexpected positional argument error, got %v", err)
+		}
+		if err := runCLI([]string{"-root", "../../..", "-check"}, defaultToolRunner()); err != nil {
+			t.Fatalf("runCLI -check failed: %v", err)
+		}
+	})
+
 	t.Run("invalid_flag_combination", func(t *testing.T) {
 		if err := runWithOptions(".", false, true, defaultToolRunner()); err == nil || !strings.Contains(err.Error(), "requires -check") {
 			t.Fatalf("expected -naga without -check error, got %v", err)
@@ -561,6 +640,27 @@ func TestRunWithOptionsAndDriftErrors(t *testing.T) {
 		if err := runWithOptions(tmp, true, false, defaultToolRunner()); err == nil || !strings.Contains(err.Error(), "is out of date") {
 			t.Fatalf("expected digest format/header mismatch, got %v", err)
 		}
+
+		// Matching ExpectedMSLSHA256 with structurally invalid MSL must still fail in verifyDigestsAndMetadata.
+		badMSL := strings.Replace(string(mslData), "metal::float2 inner[6];", "metal::float2 inner[5];", 1)
+		badSum := sha256.Sum256([]byte(badMSL))
+		repo, err := extractFromSource(pipeData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badDigest, err := renderDigestGoFile(repo.wgslSHA256, hex.EncodeToString(badSum[:]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(mslPath, []byte(badMSL), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(digestPath, badDigest, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runWithOptions(tmp, true, false, defaultToolRunner()); err == nil || !strings.Contains(err.Error(), "validation failed") {
+			t.Fatalf("expected validation failed after matching digest, got %v", err)
+		}
 	})
 
 	t.Run("injected_runner_generate_and_check_roundtrip", func(t *testing.T) {
@@ -586,9 +686,18 @@ func TestRunWithOptionsAndDriftErrors(t *testing.T) {
 			t.Fatalf("expected verifyAssets mismatch, got %v", err)
 		}
 
-		// Write mode updates disk files so subsequent -check passes cleanly.
+		// Write mode updates disk files atomically without leaving .tmp-* leftovers.
 		if err := runWithOptions(tmp, false, false, driftRunner); err != nil {
 			t.Fatalf("write mode failed: %v", err)
+		}
+		entries, err := os.ReadDir(filepath.Join(tmp, "internal", "gpu", "metalnative"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".tmp-") {
+				t.Fatalf("leftover temp file after atomic write: %s", e.Name())
+			}
 		}
 		if err := runWithOptions(tmp, true, true, driftRunner); err != nil {
 			t.Fatalf("check -naga after write mode failed: %v", err)
@@ -646,6 +755,11 @@ func TestFindNagaDriverAndSubprocessErrors(t *testing.T) {
 	t.Setenv(testHelperEnv, "empty")
 	if _, err := runNagaDriver(t.Context(), "unused", "", []resolvedBinding{{group: 0, binding: 0, slot: metalSlot{kind: resourceBuffer, index: 0}}}, []stageEntry{{stage: stageFragment, entry: "fs_quad"}}); err == nil || !strings.Contains(err.Error(), "empty MSL output") {
 		t.Fatalf("expected empty output error, got %v", err)
+	}
+	t.Setenv(testHelperEnv, "ok")
+	gotOK, err := runNagaDriver(t.Context(), "unused", "", []resolvedBinding{{group: 0, binding: 0, slot: metalSlot{kind: resourceBuffer, index: 0}}}, []stageEntry{{stage: stageFragment, entry: "fs_quad"}})
+	if err != nil || string(gotOK) != "// language: metal2.3\n" {
+		t.Fatalf("runNagaDriver ok = (%q, %v), want (%q, nil)", string(gotOK), err, "// language: metal2.3\n")
 	}
 	t.Setenv(testHelperEnv, "")
 

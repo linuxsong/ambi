@@ -205,6 +205,7 @@ var comABIWhitelist = []comMethodSpec{
 	{iface: "ID3D11DeviceContext", method: "UpdateSubresource", slot: 48, allowed: true, requirement: slotAlways, oracleVerified: true, signature: "void(this, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT)"},
 	{iface: "ID3D11DeviceContext", method: "ClearRenderTargetView", slot: 50, allowed: true, requirement: slotAlways, oracleVerified: true, signature: "void(this, ID3D11RenderTargetView*, const FLOAT[4])"},
 	{iface: "ID3D11DeviceContext", method: "Flush", slot: 111, allowed: true, requirement: slotAlways, oracleVerified: true, signature: "void(this)"},
+	{iface: "ID3D11DeviceContext1", method: "VSSetConstantBuffers1", slot: 119, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "void(this, UINT, UINT, ID3D11Buffer* const*, const UINT*, const UINT*)"},
 	{iface: "ID3D11DeviceContext4", method: "Signal", slot: 147, allowed: true, requirement: slotAlways, oracleVerified: true, signature: "HRESULT(this, ID3D11Fence*, UINT64)"},
 	{iface: "ID3D11DeviceContext4", method: "Wait", slot: 148, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "HRESULT(this, ID3D11Fence*, UINT64)"},
 

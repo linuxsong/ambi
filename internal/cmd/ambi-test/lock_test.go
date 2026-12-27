@@ -456,6 +456,20 @@ func TestLockFDNotInheritedByChildProcess(t *testing.T) {
 
 	// Spawn a long-lived child while parent holds the kernel lock.
 	child, _ := startLockHelperProcessWithMode(t, lockPath, "sleep", "", 30*time.Second, "STARTED")
+	// Reap child in a background goroutine so a prematurely exited child is
+	// observed via waitCh instead of lingering as a POSIX zombie where Kill returns nil.
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- child.Wait()
+	}()
+	reaped := false
+	defer func() {
+		if !reaped {
+			_ = child.Process.Kill()
+			<-waitCh
+			reaped = true
+		}
+	}()
 
 	// Close ONLY the parent's file descriptor without calling unlockFileOS.
 	// If the child had inherited the lock FD/handle, the kernel would keep the
@@ -473,15 +487,25 @@ func TestLockFDNotInheritedByChildProcess(t *testing.T) {
 	// briefly hold a duplicate of the O_CLOEXEC FD until execve closes it. Poll
 	// briefly instead of probing once with wait=0, then assert child is still
 	// alive so a real FD leak to the 30s-sleeping child still fails deterministically.
+	start := time.Now()
 	next, err := acquireLockWith(lockPath, true, LockMeta{Step: "next"}, 2*time.Second, 20*time.Millisecond, &buf, time.Now, nil)
+	elapsed := time.Since(start)
 	if err != nil {
-		t.Fatalf("child inherited lock FD after parent closed fd: %v", err)
+		t.Fatalf("child inherited lock FD after parent closed fd (waited %s): %v", elapsed, err)
 	}
 	next.Release()
-	if err := child.Process.Kill(); err != nil {
-		t.Fatalf("child exited before verifying lock release: %v", err)
+	select {
+	case waitErr := <-waitCh:
+		reaped = true
+		t.Fatalf("child exited prematurely before lock check (elapsed %s): %v", elapsed, waitErr)
+	default:
 	}
-	_ = child.Wait()
+	killErr := child.Process.Kill()
+	waitErr := <-waitCh
+	reaped = true
+	if killErr != nil {
+		t.Fatalf("child exited before Kill after lock check (elapsed %s, waitErr=%v): %v", elapsed, waitErr, killErr)
+	}
 }
 
 func TestExternalLockDirPreservesPermissionsAndDefaultPrivateLocksDown(t *testing.T) {

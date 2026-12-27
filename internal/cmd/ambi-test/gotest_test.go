@@ -1492,12 +1492,27 @@ func TestParseGoTestPackageDurationAndObserver(t *testing.T) {
 
 	var passthrough bytes.Buffer
 	obs := &plainDurationObserver{dst: &passthrough}
+	const exactPrefix, exactSuffix = "ok  \texample.com/", "\t1.25s"
+	pkgExact := "example.com/" + strings.Repeat("a", maxPlainObserverLineBytes-len(exactPrefix)-len(exactSuffix))
+	lineExact := "ok  \t" + pkgExact + "\t1.25s"
+	if len(lineExact) != maxPlainObserverLineBytes {
+		t.Fatalf("lineExact len = %d, want %d", len(lineExact), maxPlainObserverLineBytes)
+	}
+	const overPrefix, overSuffix = "ok  \texample.com/", "\t2.5s"
+	pkgOver := "example.com/" + strings.Repeat("b", maxPlainObserverLineBytes+1-len(overPrefix)-len(overSuffix))
+	lineOver := "ok  \t" + pkgOver + "\t2.5s"
+	if len(lineOver) != maxPlainObserverLineBytes+1 {
+		t.Fatalf("lineOver len = %d, want %d", len(lineOver), maxPlainObserverLineBytes+1)
+	}
 	longPart1 := "ok  \texample.com/long\t" + strings.Repeat("x", maxPlainObserverLineBytes+100)
 	longPart2 := "\t20.0s\n"
 	chunks := []string{
 		"ok  \texample.com/dup\t1.5s\n",
+		lineExact + "\n",
+		lineOver + "\n",
 		longPart1,
 		longPart2,
+		"ok  \t", "example.com/", "split\t", "3.5", "s\n",
 		"ok  \texample.com/dup\t15.25s\r\n",
 		"ok  \texample.com/tail\t250ms",
 	}
@@ -1510,8 +1525,17 @@ func TestParseGoTestPackageDurationAndObserver(t *testing.T) {
 		t.Fatal("observer altered or buffered passthrough bytes")
 	}
 	obs.flush()
+	if got := obs.durations[pkgExact]; got != 1.25 {
+		t.Fatalf("exact %dB line duration = %v, want 1.25", maxPlainObserverLineBytes, got)
+	}
+	if _, leaked := obs.durations[pkgOver]; leaked {
+		t.Fatalf("line of length %dB should have been dropped", maxPlainObserverLineBytes+1)
+	}
 	if _, leaked := obs.durations["example.com/long"]; leaked {
 		t.Fatal("oversized line should have been dropped until newline")
+	}
+	if got := obs.durations["example.com/split"]; got != 3.5 {
+		t.Fatalf("split-chunk duration = %v, want 3.5", got)
 	}
 	if got := obs.durations["example.com/dup"]; got != 15.25 {
 		t.Fatalf("last duration for dup = %v, want 15.25", got)

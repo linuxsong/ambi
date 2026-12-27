@@ -941,6 +941,7 @@ func TestStartCaffeinateCmdStopAndReap(t *testing.T) {
 	killGroupOnCleanup(t, pidFile)
 	wrapper := writeScript(t, dir, "record-caffeinate.sh", "echo $$ >"+pidFile+"\nexec sleep 60\n")
 	stop := startCaffeinateCmd(t.Context(), wrapper)
+	defer stop()
 	pid := waitPID(t, pidFile)
 	stop()
 	// Second call must be a safe idempotent no-op.

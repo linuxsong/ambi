@@ -15,6 +15,9 @@ type subscriberKind uint8
 const (
 	subReconcile subscriberKind = iota
 	subPaint
+	subEditableText
+	subEditableSelection
+	subCanvas
 )
 
 type nodeSubscriber struct {
@@ -58,6 +61,21 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 		flag := subDirtyReconcile
 		if dirty {
 			flag = dirtyReconcile
+		}
+		s.tree.markDirty(target, flag)
+	case subEditableText:
+		if target.layoutID != invalidLayoutID && s.tree.layout != nil {
+			s.tree.layout.MarkDirty(target.layoutID)
+		}
+		s.tree.editableNeedsResolve = true
+		s.tree.markDirty(target, dirtyLayout|dirtyPaint)
+	case subEditableSelection:
+		s.tree.editableNeedsResolve = true
+		s.tree.markDirty(target, dirtyPaint)
+	case subCanvas:
+		flag := subDirtyCanvasCheck
+		if dirty {
+			flag = dirtyPaint
 		}
 		s.tree.markDirty(target, flag)
 	default:
@@ -122,6 +140,39 @@ func (s *nodeSubscriber) commitRecord() {
 	if s.nextReads.index != nil {
 		clear(s.nextReads.index)
 	}
+	s.state = computedClean
+}
+
+// commitRecordMergeOnPanic preserves all existing subscriptions while merging
+// newly recorded reads collected before a catchable panic so invalidated
+// dependencies (such as a panicking Computed) can still wake future probes.
+func (s *nodeSubscriber) commitRecordMergeOnPanic() {
+	if !s.recording {
+		return
+	}
+	s.recording = false
+	next := s.nextReads.reads
+	for _, newRec := range next {
+		updated := false
+		for i := range s.deps {
+			if s.deps[i].dep == newRec.dep {
+				s.deps[i].version = newRec.version
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			newRec.dep.depSubscribe(s)
+			s.deps = append(s.deps, newRec)
+		}
+	}
+	clear(next)
+	s.nextReads.reads = next[:0]
+	if s.nextReads.index != nil {
+		clear(s.nextReads.index)
+	}
+	s.nextReads.readScope = false
+	s.nextReads.stillMoving = false
 	s.state = computedClean
 }
 
@@ -559,37 +610,52 @@ type scopedGlobalKey struct {
 	key       GlobalKey
 }
 
+type textFieldHostEntry struct {
+	nodeID  NodeID
+	textSub *nodeSubscriber
+	selSub  *nodeSubscriber
+}
+
 // treeStore owns the live RenderNode arena, root subscription, GlobalKey table,
 // external ID index, and scope dependency roots for a single tree instance.
 type treeStore struct {
-	app                *App
-	win                *Window
-	arena              nodeArena
-	layout             *layout.Tree
-	root               NodeID
-	rootSub            *nodeSubscriber
-	globalKeys         map[scopedGlobalKey]NodeID
-	overlays           []NodeID
-	overlayHostCount   int
-	refs               map[*Ref]NodeID
-	scrollControllers  map[*ScrollController]NodeID
-	presentedScale     float32
-	verifySourceTree   *treeStore
-	verifyMainToRef    map[NodeID]NodeID
-	verifyFocusVisible bool
-	ids                idIndex
-	sem                semExportState
-	themeDep           *sourceCore
-	layoutDirDep       *sourceCore
-	defaultEnvDeps     map[uint32]*sourceCore
-	nodeErrors         []error
-	fullDirtySeq       uint64
-	windowDir          LayoutDirection
-	allowDuplicateIDs  bool
-	actionsDirty       bool
-	anim               animClockState
-	leafMeasureHook    func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
-	beforePaintNode    func(*scene.Scene, *RenderNode)
+	app                  *App
+	win                  *Window
+	arena                nodeArena
+	layout               *layout.Tree
+	root                 NodeID
+	rootSub              *nodeSubscriber
+	globalKeys           map[scopedGlobalKey]NodeID
+	overlays             []NodeID
+	overlayHostCount     int
+	nextOverlayOpenSeq   uint64
+	activeModalID        NodeID
+	refs                 map[*Ref]NodeID
+	scrollControllers    map[*ScrollController]NodeID
+	textFieldHosts       map[*TextFieldState]textFieldHostEntry
+	overflowRowIDs       []NodeID
+	overflowStates       map[*OverflowState]NodeID
+	overflowSlotScratch  []overflowSlotMeta
+	editableNodeCount    int
+	editableNeedsResolve bool
+	presentedScale       float32
+	verifyWindowActive   bool
+	verifySourceTree     *treeStore
+	verifyMainToRef      map[NodeID]NodeID
+	verifyFocusVisible   bool
+	ids                  idIndex
+	sem                  semExportState
+	themeDep             *sourceCore
+	layoutDirDep         *sourceCore
+	defaultEnvDeps       map[uint32]*sourceCore
+	nodeErrors           []error
+	fullDirtySeq         uint64
+	windowDir            LayoutDirection
+	allowDuplicateIDs    bool
+	actionsDirty         bool
+	anim                 animClockState
+	leafMeasureHook      func(NodeID, layout.Size[float32], layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool)
+	beforePaintNode      func(*scene.Scene, *RenderNode)
 }
 
 func newTreeStore(app *App) *treeStore {
@@ -726,6 +792,7 @@ func (t *treeStore) clearOverlays() {
 		t.ids.dirty = true
 	}
 	t.overlays = nil
+	t.activeModalID = 0
 }
 
 func (t *treeStore) removeOverlayID(id NodeID) {
@@ -738,8 +805,55 @@ func (t *treeStore) removeOverlayID(id NodeID) {
 	}
 	copy(t.overlays[idx:], t.overlays[idx+1:])
 	t.overlays = t.overlays[:len(t.overlays)-1]
+	if t.activeModalID == id {
+		t.recomputeActiveModalID()
+	}
 	t.sem.dirty = true
 	t.ids.dirty = true
+}
+
+func (t *treeStore) recomputeActiveModalID() {
+	var bestID NodeID
+	var bestRank uint8
+	for _, ovID := range t.overlays {
+		ov := t.arena.resolve(ovID).overlayCold()
+		if ov != nil && ov.isIndependentModal() && ov.modalRank >= bestRank {
+			bestRank = ov.modalRank
+			bestID = ovID
+		}
+	}
+	t.activeModalID = bestID
+}
+
+func activeModalNode(t *treeStore) *RenderNode {
+	if t == nil || !t.activeModalID.Valid() {
+		return nil
+	}
+	n := t.arena.resolve(t.activeModalID)
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 {
+		return nil
+	}
+	ov := n.overlayCold()
+	if ov == nil || !ov.isIndependentModal() {
+		return nil
+	}
+	return n
+}
+
+func activeFaultEscapeCloseNode(t *treeStore) (topModal, closeBtn *RenderNode) {
+	topModal = activeModalNode(t)
+	if topModal == nil {
+		return nil, nil
+	}
+	ov := topModal.overlayCold()
+	if ov == nil || !ov.faultActive {
+		return nil, nil
+	}
+	closeBtn = overlayFaultCloseChild(topModal)
+	if closeBtn == nil || closeBtn.flags&(flagDead|flagHidden) != 0 {
+		return nil, nil
+	}
+	return topModal, closeBtn
 }
 
 func enclosingOverlay(n *RenderNode) *RenderNode {
@@ -786,17 +900,28 @@ func nodeInInactiveOverlay(n *RenderNode) bool {
 	return false
 }
 
-func nodeBlockedByOverlay(n *RenderNode) bool {
+func nodeBlockedByOwnOverlay(n *RenderNode) bool {
+	ignorePassThrough := false
 	for cur := n; cur != nil; cur = cur.parentPtr {
 		if !cur.isOverlayHost() {
 			continue
 		}
 		ov := cur.overlayCold()
-		if ov == nil || ov.state != overlayActive || ov.spec.passThrough {
+		if ov == nil || ov.state != overlayActive {
 			return true
+		}
+		if ov.spec.passThrough && !ignorePassThrough {
+			return true
+		}
+		if ov.isIndependentModal() {
+			ignorePassThrough = true
 		}
 	}
 	return false
+}
+
+func nodeBlockedByOverlay(t *treeStore, n *RenderNode) bool {
+	return nodeBlockedByOwnOverlay(n) || nodeBlockedByModalOverlay(t, n)
 }
 
 func isSameLayerDescendantOrSelf(n, ancestor *RenderNode) bool {
@@ -833,6 +958,9 @@ func toOverlayDirtyFlags(flags dirtyFlags) overlayDirtyFlags {
 	}
 	if flags&(dirtySemantics|subDirtySemantics) != 0 {
 		out |= ovDirtySemantics
+	}
+	if flags&subDirtyCanvasCheck != 0 {
+		out |= ovDirtySubPaint
 	}
 	return out
 }
@@ -1042,6 +1170,9 @@ func subDirtyBubbleMask(flags dirtyFlags) dirtyFlags {
 	if flags&subDirtyOverlay != 0 {
 		bubble |= subDirtyOverlay
 	}
+	if flags&subDirtyCanvasCheck != 0 {
+		bubble |= subDirtyCanvasCheck
+	}
 	return bubble
 }
 
@@ -1094,7 +1225,7 @@ func (t *treeStore) invalidateSubtreeSubscriber(ancestor, root *RenderNode, sub 
 			return
 		}
 		s.state = computedDirty
-		t.app.enqueueEffect(s)
+		t.app.enqueueReaction(s)
 		t.app.schedulePostIfReady()
 	default:
 	}
@@ -1119,6 +1250,27 @@ func collectSubtreeSlotsPostOrder(n *RenderNode, out *[]*RenderNode) {
 	if n.cold != nil && n.cold.comp != nil {
 		*out = append(*out, n)
 	}
+}
+
+func (t *treeStore) removeOverflowRowID(id NodeID) {
+	if t == nil || len(t.overflowRowIDs) == 0 {
+		return
+	}
+	// Linear scan + swap-remove: O(R) where R is the number of active OverflowRow nodes.
+	idx := slices.Index(t.overflowRowIDs, id)
+	if idx < 0 {
+		return
+	}
+	last := len(t.overflowRowIDs) - 1
+	t.overflowRowIDs[idx] = t.overflowRowIDs[last]
+	t.overflowRowIDs = t.overflowRowIDs[:last]
+}
+
+func (t *treeStore) overflowStateOwnerConflict(s *OverflowState) bool {
+	if s == nil || s.ownerTree == nil || s.ownerTree == t {
+		return false
+	}
+	return t.verifySourceTree == nil || s.ownerTree != t.verifySourceTree
 }
 
 func (t *treeStore) refOwnerConflict(r *Ref) bool {
@@ -1206,6 +1358,172 @@ func (t *treeStore) pruneDeadRefs() {
 	t.commitRefs(next)
 }
 
+func (t *treeStore) textFieldStateOwnerConflict(s *TextFieldState) bool {
+	if s == nil || s.ownerApp == nil || s.ownerApp == t.app {
+		// Still check whether another live window/tree in the same App already hosts s.
+		if s == nil || s.ownerApp == nil || t == nil {
+			return false
+		}
+		for _, w := range s.ownerApp.windows {
+			if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
+				continue
+			}
+			other := w.pipeline.tree
+			if other == t || other == t.verifySourceTree {
+				continue
+			}
+			if _, ok := other.textFieldHosts[s]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func nodeTextFieldState(n *RenderNode) *TextFieldState {
+	if n == nil || n.kind != kindEditableText || n.cold == nil || n.cold.editable == nil {
+		return nil
+	}
+	return n.cold.editable.state
+}
+
+// commitTextFieldHosts is the sole authoritative mutator of
+// treeStore.textFieldHosts and TextFieldState node subscriptions.
+// Phase 1 unsubscribes via oldEntry.textSub/selSub without relying on
+// arena.resolve, and clears committedState on surviving nodes before phase 2
+// rebinds so same-frame S1 <-> S2 swaps always succeed cleanly.
+func (t *treeStore) commitTextFieldHosts(nextStates map[*TextFieldState]NodeID) {
+	if t == nil || (len(t.textFieldHosts) == 0 && len(nextStates) == 0) {
+		return
+	}
+	if len(t.textFieldHosts) == len(nextStates) {
+		unchanged := true
+		for st, newID := range nextStates {
+			oldEntry, ok := t.textFieldHosts[st]
+			if !ok || oldEntry.nodeID != newID {
+				unchanged = false
+				break
+			}
+		}
+		if unchanged {
+			return
+		}
+	}
+	writeExternal := !t.arena.isVerifyArena && (t.app == nil || !t.app.isVerifyReadOnly())
+	// Phase 1: unsubscribe removed or moved entries without relying on arena.resolve,
+	// and clear committedState on surviving nodes so same-frame S1 <-> S2 swaps work.
+	for st, oldEntry := range t.textFieldHosts {
+		if newID, keep := nextStates[st]; keep && newID == oldEntry.nodeID {
+			continue
+		}
+		if writeExternal {
+			st.breakUndoCoalescing()
+			if oldEntry.textSub != nil {
+				st.textDep.src.subs.remove(oldEntry.textSub)
+			}
+			if oldEntry.selSub != nil {
+				st.selDep.src.subs.remove(oldEntry.selSub)
+			}
+		}
+		if oldNode := t.arena.resolve(oldEntry.nodeID); oldNode != nil && oldNode.cold != nil && oldNode.cold.editable != nil {
+			if oldNode.cold.editable.committedState == st {
+				oldNode.cold.editable.committedState = nil
+			}
+		}
+	}
+	if len(nextStates) == 0 {
+		t.textFieldHosts = nil
+		return
+	}
+	// Phase 2: retain unchanged entries and subscribe newly bound or moved ones.
+	nextHosts := make(map[*TextFieldState]textFieldHostEntry, len(nextStates))
+	for st, newID := range nextStates {
+		if oldEntry, ok := t.textFieldHosts[st]; ok && oldEntry.nodeID == newID {
+			nextHosts[st] = oldEntry
+			continue
+		}
+		entry := textFieldHostEntry{nodeID: newID}
+		if writeExternal {
+			st.initDeps()
+			st.bindApp(t.app, "EditableText")
+			entry.textSub = &nodeSubscriber{
+				tree:   t,
+				nodeID: newID,
+				kind:   subEditableText,
+				state:  computedClean,
+			}
+			entry.selSub = &nodeSubscriber{
+				tree:   t,
+				nodeID: newID,
+				kind:   subEditableSelection,
+				state:  computedClean,
+			}
+			st.textDep.src.subs.add(entry.textSub)
+			st.selDep.src.subs.add(entry.selSub)
+			if newNode := t.arena.resolve(newID); newNode != nil && newNode.cold != nil && newNode.cold.editable != nil {
+				newNode.cold.editable.committedState = st
+			}
+		}
+		nextHosts[st] = entry
+	}
+	t.textFieldHosts = nextHosts
+}
+
+func (t *treeStore) commitLiveTextFieldHosts(root *RenderNode) {
+	if t == nil {
+		return
+	}
+	if root == nil {
+		t.commitTextFieldHosts(nil)
+		return
+	}
+	var live map[*TextFieldState]NodeID
+	var walk func(n *RenderNode)
+	walk = func(n *RenderNode) {
+		if n == nil || n.flags&flagDead != 0 {
+			return
+		}
+		if st := nodeTextFieldState(n); st != nil {
+			if live == nil {
+				live = make(map[*TextFieldState]NodeID)
+			}
+			live[st] = n.id
+		}
+		if n.isOverlayHost() {
+			ov := n.overlayCold()
+			if ov == nil || ov.state != overlayActive {
+				return
+			}
+		}
+		for _, ch := range n.children {
+			walk(ch)
+		}
+	}
+	walk(root)
+	t.commitTextFieldHosts(live)
+}
+
+func (t *treeStore) pruneDeadTextFieldHosts() {
+	if t == nil || len(t.textFieldHosts) == 0 {
+		return
+	}
+	var next map[*TextFieldState]NodeID
+	for st, entry := range t.textFieldHosts {
+		if n := t.arena.resolve(entry.nodeID); n == nil || nodeTextFieldState(n) != st {
+			continue
+		}
+		if next == nil {
+			next = make(map[*TextFieldState]NodeID, len(t.textFieldHosts))
+		}
+		next[st] = entry.nodeID
+	}
+	if len(next) == len(t.textFieldHosts) {
+		return
+	}
+	t.commitTextFieldHosts(next)
+}
+
 func markNodeDead(t *treeStore, n *RenderNode) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
@@ -1214,6 +1532,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		t.anim.clearNode(n.id)
 		if t.win != nil {
 			t.win.timers.cancelByOwner(n.id)
+			t.win.async.cancelByOwner(n.id)
 		}
 	}
 	if n.layoutID != invalidLayoutID {
@@ -1226,7 +1545,19 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		t.overlayHostCount--
 		t.removeOverlayID(n.id)
 	}
+	if n.kind == kindEditableText {
+		t.editableNodeCount--
+	}
+	if n.kind == kindOverflowRow {
+		t.removeOverflowRowID(n.id)
+	}
 	if c := n.cold; c != nil {
+		if c.editable != nil {
+			c.editable.clearLayoutCache()
+			c.editable.leaf = nil
+			c.editable.committedState = nil
+			c.editable = nil
+		}
 		if c.globalKey.Valid() {
 			sgk := scopedGlobalKey{overlayID: nodeDomainOverlayID(n), key: c.globalKey}
 			if t.globalKeys[sgk] == n.id {
@@ -1245,6 +1576,13 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 				c.dynStyle.paintSub = nil
 			}
 			c.dynStyle = nil
+		}
+		if c.canvas != nil {
+			if c.canvas.sub != nil {
+				c.canvas.sub.clearDeps()
+				c.canvas.sub = nil
+			}
+			c.canvas = nil
 		}
 		if c.comp != nil {
 			c.comp.ownerTree = nil
@@ -1273,6 +1611,8 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 			c.scroll.contentLayoutID = invalidLayoutID
 			c.scroll = nil
 		}
+		// Never mutate t.overflowStates or external *OverflowState here; commit/unwind/close owns unbinds.
+		c.overflow = nil
 	}
 	delete(t.sem.cache, n.id)
 	n.children = nil
@@ -1337,10 +1677,11 @@ func commitReconcileLifecycle(t *treeStore, st *phase1State, baseCx *Cx) {
 	t.arena.drainPendingFree(nil)
 
 	t.app.withPhase(phaseDraining, func() {
-		for _, slot := range discardSlots {
-			slot.discard()
+		discardPanic := runSlotDiscardsCollectPanic(discardSlots)
+		unmountPanic := runComponentUnmountsCollectPanic(t.app, unmountSlots)
+		if merged := mergePanic(discardPanic, unmountPanic); merged != nil {
+			panic(merged)
 		}
-		runComponentUnmounts(unmountSlots)
 		for _, n := range st.pendingMount {
 			if n == nil || n.flags&flagDead != 0 || n.cold == nil || n.cold.comp == nil {
 				continue

@@ -88,7 +88,8 @@ func (w *Window) dispatchSemanticSync(ev semanticInput) (executed, deferred bool
 		r.pushFrontPendingInput(pendingInput{kind: inputKindSemantic, semantic: ev})
 		return false, true
 	}
-
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
 	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
@@ -119,37 +120,10 @@ const (
 	semGateBlock
 )
 
-// semanticNodeBlockedByModal checks whether target is blocked by a modal
-// overlay without mutating state or dismissing any non-modal overlay.
+// semanticNodeBlockedByModal checks whether target is blocked by the active
+// topmost modal overlay without mutating state or dismissing any overlay.
 func semanticNodeBlockedByModal(t *treeStore, target *RenderNode) bool {
-	if t == nil || target == nil {
-		return false
-	}
-	if nodeBlockedByModalOverlay(t, target) {
-		return true
-	}
-	if len(t.overlays) == 0 {
-		return false
-	}
-	targetHost := enclosingOverlay(target)
-	var targetOvBuf [maxActiveOverlays]NodeID
-	targetOvs := walkOverlayAncestors(t, target, &targetOvBuf)
-	var lifoBuf [maxActiveOverlays]NodeID
-	lifo := collectActiveOverlaysLIFO(t, &lifoBuf)
-	for _, ovID := range lifo {
-		if targetHost != nil && ovID == targetHost.id {
-			return false
-		}
-		if slices.Contains(targetOvs, ovID) {
-			continue
-		}
-		ovNode := t.arena.resolve(ovID)
-		ov := ovNode.overlayCold()
-		if ov != nil && ov.state == overlayActive && ov.spec.modal {
-			return true
-		}
-	}
-	return false
+	return nodeBlockedByModalOverlay(t, target)
 }
 
 func isSemanticExpandIdempotent(n *RenderNode, op semActionMask) bool {
@@ -168,6 +142,9 @@ func (w *Window) resolveSemanticOverlayGate(t *treeStore, target *RenderNode, op
 	if len(t.overlays) == 0 {
 		return semGateProceed
 	}
+	if _, escapeCloseBtn := activeFaultEscapeCloseNode(t); escapeCloseBtn != nil && isSameLayerDescendantOrSelf(target, escapeCloseBtn) {
+		return semGateProceed
+	}
 	var targetOvBuf [maxActiveOverlays]NodeID
 	targetOvs := walkOverlayAncestors(t, target, &targetOvBuf)
 	var lifoBuf [maxActiveOverlays]NodeID
@@ -184,7 +161,7 @@ func (w *Window) resolveSemanticOverlayGate(t *treeStore, target *RenderNode, op
 			continue
 		}
 		ovNode := t.arena.resolve(ovID)
-		if !overlayMatchesOutsideDismiss(t, ovNode) {
+		if !overlayMatchesOutsideClickDismiss(t, ovNode) {
 			continue
 		}
 		trig := resolveOverlayTriggerNode(t, ovNode)
@@ -227,15 +204,15 @@ func (w *Window) resolveSemanticOverlayGate(t *treeStore, target *RenderNode, op
 	return semGateProceed
 }
 
-func semanticNodeSupportsAction(n *RenderNode, op semActionMask) bool {
-	if !semanticActionAllowed(n, op) {
+func semanticNodeSupportsAction(t *treeStore, n *RenderNode, op semActionMask) bool {
+	if !semanticActionAllowed(t, n, op) {
 		return false
 	}
 	role := exportSemanticRole(n)
 	if role == RoleNone {
 		role = RoleGroup
 	}
-	return computeNodeSemanticActions(n, role)&op != 0
+	return computeNodeSemanticActions(t, n, role)&op != 0
 }
 
 func (w *Window) invokeSemanticActivate(t *treeStore, target *RenderNode) {
@@ -254,7 +231,7 @@ func (w *Window) dispatchSemanticAction(targetID NodeID, op semActionMask, value
 		return false
 	}
 	target := t.arena.resolve(targetID)
-	if !semanticNodeSupportsAction(target, op) || semanticNodeBlockedByModal(t, target) {
+	if !semanticNodeSupportsAction(t, target, op) || semanticNodeBlockedByModal(t, target) {
 		return false
 	}
 	if isSemanticExpandIdempotent(target, op) {
@@ -274,7 +251,7 @@ func (w *Window) dispatchSemanticAction(targetID NodeID, op semActionMask, value
 		return false
 	}
 	target = t.arena.resolve(targetID)
-	if !semanticNodeSupportsAction(target, op) || semanticNodeBlockedByModal(t, target) {
+	if !semanticNodeSupportsAction(t, target, op) || semanticNodeBlockedByModal(t, target) {
 		return false
 	}
 	return w.executeSemanticActionOp(t, target, op, value)

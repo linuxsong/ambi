@@ -27,12 +27,13 @@ const (
 )
 
 type bufferRes struct {
-	vkBuf       uint64
-	block       *memBlock
-	size        uint64
-	usage       webgpu.BufferUsage
-	mappedCount uint32
-	refs        uint32
+	vkBuf         uint64
+	block         *memBlock
+	size          uint64
+	usage         webgpu.BufferUsage
+	lastSubmitSeq uint64
+	mappedCount   uint32
+	refs          uint32
 }
 
 func (b *bufferRes) refsPtr() *uint32 { return &b.refs }
@@ -665,6 +666,7 @@ func (d *Device) createImageInternalLocked(width, height, vkFmt uint32, vkUsage 
 func (d *Device) CreateBuffer(desc webgpu.BufferDescriptor) webgpu.Buffer {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.reapCompletedLocked()
 	if d.unusableLocked() {
 		return 0
 	}
@@ -691,6 +693,7 @@ func (d *Device) CreateBuffer(desc webgpu.BufferDescriptor) webgpu.Buffer {
 func (d *Device) CreateTexture(desc webgpu.TextureDescriptor) webgpu.Texture {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.reapCompletedLocked()
 	if d.unusableLocked() {
 		return 0
 	}
@@ -982,6 +985,7 @@ func (d *Device) validateBindGroupBufferLocked(kind webgpu.BufferBindingType, bu
 func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGroup {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.reapCompletedLocked()
 	if d.unusableLocked() {
 		return 0
 	}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 )
 
 const (
@@ -37,11 +38,33 @@ func (l *errorLedger) reset() {
 	l.dropped = 0
 }
 
-func (a *App) stderrWriter() io.Writer {
-	if a != nil && a.stderrOut != nil {
-		return a.stderrOut
+var bgStderrMu sync.Mutex
+
+type lockedStderrWriter struct {
+	app *App
+}
+
+func (w lockedStderrWriter) Write(p []byte) (int, error) {
+	bgStderrMu.Lock()
+	defer bgStderrMu.Unlock()
+	out := io.Writer(os.Stderr)
+	if w.app != nil && w.app.stderrOut != nil {
+		out = w.app.stderrOut
 	}
-	return os.Stderr
+	return out.Write(p)
+}
+
+func (a *App) stderrWriter() io.Writer {
+	return lockedStderrWriter{app: a}
+}
+
+func (a *App) setStderrOut(w io.Writer) {
+	if a == nil {
+		return
+	}
+	bgStderrMu.Lock()
+	a.stderrOut = w
+	bgStderrMu.Unlock()
 }
 
 func (a *App) hasHeadlessWindow() bool {
@@ -80,8 +103,12 @@ func (a *App) hasAnyWindowDrainingTimers() bool {
 	return false
 }
 
+func (a *App) hasAnyWindowInRun() bool {
+	return a != nil && a.windowRunDepth > 0
+}
+
 func (a *App) hasAnyWindowEngineBusy() bool {
-	return a.hasAnyWindowProducingFrame() || a.hasAnyWindowDrainingTimers()
+	return a.hasAnyWindowProducingFrame() || a.hasAnyWindowDrainingTimers() || a.hasAnyWindowInRun()
 }
 
 func (a *App) hasPendingOnErrors() bool {
@@ -90,7 +117,7 @@ func (a *App) hasPendingOnErrors() bool {
 
 func (a *App) isErrorDispatchContextIdle() bool {
 	return a != nil &&
-		a.alive &&
+		a.lifeState != appClosed &&
 		!a.isVerifyReadOnly() &&
 		a.effectivePhase() == phaseIdle &&
 		a.batchDepth == 0 &&
@@ -191,6 +218,8 @@ func (a *App) flushPendingOnErrors() {
 	if !a.canDispatchOnErrorNow() || !a.hasPendingOnErrors() {
 		return
 	}
+	tok := pushActiveUIApp(a)
+	defer popActiveUIApp(tok)
 	completed := false
 	a.inOnError = true
 	defer func() {

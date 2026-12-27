@@ -10,24 +10,30 @@ import (
 )
 
 var (
-	errDuplicateGlobalKey = errors.New("core: duplicate GlobalKey within the same frame")
-	errDuplicateRef       = errors.New("core: duplicate Ref within active UI trees")
+	errDuplicateGlobalKey     = errors.New("core: duplicate GlobalKey within the same frame")
+	errDuplicateRef           = errors.New("core: duplicate Ref within active UI trees")
+	errDuplicateOverflowState = errors.New("core: duplicate OverflowState within active UI trees")
 )
 
 type phase1State struct {
-	tree                  *treeStore
-	baseCx                *Cx
-	oracle                *frameOracleRun
-	onBoundaryError       func(fn func(error), err error)
-	claimedOrder          []*RenderNode
-	activeNodes           map[NodeID]struct{}
-	seenGlobalKeys        map[GlobalKey]NodeID
-	seenRefs              map[*Ref]NodeID
-	seenScrollControllers map[*ScrollController]NodeID
-	detachedRoots         []*RenderNode
-	pendingMount          []*RenderNode
-	pendingUnmount        []*RenderNode
-	cascadeDepth          uint8
+	tree                     *treeStore
+	baseCx                   *Cx
+	oracle                   *frameOracleRun
+	onBoundaryError          func(fn func(error), err error)
+	claimedOrder             []*RenderNode
+	activeNodes              map[NodeID]struct{}
+	seenGlobalKeys           map[GlobalKey]NodeID
+	seenRefs                 map[*Ref]NodeID
+	seenOverflowStates       map[*OverflowState]NodeID
+	seenTextStates           map[*TextFieldState]NodeID
+	seenScrollControllers    map[*ScrollController]NodeID
+	purgedRefHosts           map[*Ref]purgedRefHost
+	purgedNodeHosts          map[NodeID]purgedRefHost
+	recoveredFaultBoundaries []NodeID
+	detachedRoots            []*RenderNode
+	pendingMount             []*RenderNode
+	pendingUnmount           []*RenderNode
+	cascadeDepth             uint8
 }
 
 func newPhase1State(t *treeStore) *phase1State {
@@ -55,8 +61,37 @@ func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	if kind == kindOverlay {
 		st.tree.overlayHostCount++
 	}
+	if kind == kindEditableText {
+		st.tree.editableNodeCount++
+	}
+	if kind == kindOverflowRow {
+		st.tree.overflowRowIDs = append(st.tree.overflowRowIDs, n.id)
+	}
 	st.claimNode(n)
 	return n
+}
+
+func (st *phase1State) checkOverflowStateAvailable(s *OverflowState, id NodeID) {
+	if s == nil {
+		return
+	}
+	checkOwnerMatch(s.ownerApp, st.tree.app, "OverflowRow")
+	if prevID, dup := st.seenOverflowStates[s]; dup && prevID != id {
+		panic(errDuplicateOverflowState)
+	}
+	if st.tree.overflowStateOwnerConflict(s) {
+		panic(errDuplicateOverflowState)
+	}
+}
+
+func (st *phase1State) recordSeenOverflowState(s *OverflowState, id NodeID) {
+	if s == nil {
+		return
+	}
+	if st.seenOverflowStates == nil {
+		st.seenOverflowStates = make(map[*OverflowState]NodeID)
+	}
+	st.seenOverflowStates[s] = id
 }
 
 func (st *phase1State) checkRefAvailable(r *Ref, id NodeID) {
@@ -81,6 +116,28 @@ func (st *phase1State) recordSeenRef(r *Ref, id NodeID) {
 	st.seenRefs[r] = id
 }
 
+func (st *phase1State) checkTextStateAvailable(s *TextFieldState, id NodeID) {
+	if s == nil {
+		return
+	}
+	if prevID, dup := st.seenTextStates[s]; dup && prevID != id {
+		panic(errDupTextFieldState)
+	}
+	if st.tree.textFieldStateOwnerConflict(s) {
+		panic(errDupTextFieldState)
+	}
+}
+
+func (st *phase1State) recordSeenTextState(s *TextFieldState, id NodeID) {
+	if s == nil {
+		return
+	}
+	if st.seenTextStates == nil {
+		st.seenTextStates = make(map[*TextFieldState]NodeID)
+	}
+	st.seenTextStates[s] = id
+}
+
 func (st *phase1State) claimExistingNode(n *RenderNode) {
 	gk := n.globalKey()
 	if gk.Valid() {
@@ -90,12 +147,18 @@ func (st *phase1State) claimExistingNode(n *RenderNode) {
 	}
 	ref := nodeRef(n)
 	st.checkRefAvailable(ref, n.id)
+	os := nodeOverflowState(n)
+	st.checkOverflowStateAvailable(os, n.id)
+	ts := nodeTextFieldState(n)
+	st.checkTextStateAvailable(ts, n.id)
 	ctrl := nodeScrollController(n)
 	st.checkScrollControllerAvailable(ctrl, n.id)
 	if gk.Valid() {
 		st.seenGlobalKeys[gk] = n.id
 	}
 	st.recordSeenRef(ref, n.id)
+	st.recordSeenOverflowState(os, n.id)
+	st.recordSeenTextState(ts, n.id)
 	st.recordSeenScrollController(ctrl, n.id)
 	st.claimNode(n)
 }
@@ -249,9 +312,34 @@ func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun
 	t.finalizeDetached(st)
 	if commitRefsNow {
 		t.commitPhase1Refs(st)
+		t.commitPhase1TextFieldHosts(st)
 		t.commitPhase1ScrollControllers(st)
 	}
 	return st
+}
+
+func (t *treeStore) commitPhase1TextFieldHosts(st *phase1State) {
+	if len(t.overlays) == 0 {
+		t.commitTextFieldHosts(st.seenTextStates)
+		return
+	}
+	merged := make(map[*TextFieldState]NodeID, len(st.seenTextStates)+len(t.textFieldHosts))
+	maps.Copy(merged, st.seenTextStates)
+	for s, entry := range t.textFieldHosts {
+		if _, already := merged[s]; already {
+			continue
+		}
+		n := t.arena.resolve(entry.nodeID)
+		if n == nil {
+			continue
+		}
+		if outer := outermostOverlay(n); outer != nil {
+			if _, active := st.activeNodes[outer.id]; active {
+				merged[s] = entry.nodeID
+			}
+		}
+	}
+	t.commitTextFieldHosts(merged)
 }
 
 func (t *treeStore) commitPhase1Refs(st *phase1State) {
@@ -863,12 +951,30 @@ func (t *treeStore) reconcileConcreteNode(st *phase1State, el Element, rc reconc
 			rc.nodePath = computeChildCanonicalPath(rc, kindScrollView)
 		}
 		return t.reconcileScrollView(st, v, rc)
+	case *OverflowRowElement:
+		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindOverflowRow)
+		}
+		return t.reconcileOverflowRow(st, v, rc)
 	case *TextElement:
 		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
 		if st.oracle != nil {
 			rc.nodePath = computeChildCanonicalPath(rc, kindText)
 		}
 		return t.reconcileText(st, v, rc)
+	case *EditableTextElement:
+		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindEditableText)
+		}
+		return t.reconcileEditableText(st, v, rc)
+	case *CanvasElement:
+		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindCanvas)
+		}
+		return t.reconcileCanvas(st, v, rc)
 	case *funcElement:
 		if st.oracle != nil {
 			rc.nodePath = computeChildCanonicalPath(rc, kindFunc)
@@ -1515,6 +1621,47 @@ func (t *treeStore) reconcileDiv(st *phase1State, elem *DivElement, rc reconcile
 	return node
 }
 
+func (t *treeStore) reconcileCanvas(st *phase1State, elem *CanvasElement, rc reconcileContext) *RenderNode {
+	node, migrated := t.matchCandidate(st, &rc, kindCanvas, nil, nil)
+	created := node == nil
+	if created {
+		node = st.allocNode(kindCanvas)
+	}
+	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, elem.focusable, elem.interact, migrated)
+	if created {
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+	}
+	t.syncNodeStyle(node, elem.style, elem.paint)
+
+	c := node.ensureCold()
+	cc := c.canvas
+	if cc == nil {
+		cc = &canvasCold{}
+		c.canvas = cc
+	}
+	oldHadFn := cc.paintFn != nil
+	newHasFn := elem.paintFn != nil
+	cc.paintFn = elem.paintFn
+	if !created {
+		if oldHadFn || newHasFn {
+			t.markDirty(node, dirtyPaint)
+			if cc.sub != nil {
+				cc.sub.state = computedDirty
+			}
+		}
+		if !newHasFn {
+			if cc.sub != nil {
+				cc.sub.clearDeps()
+			}
+			if t.canTrackAnim() {
+				t.anim.clearCanvasNode(node.id)
+			}
+		}
+	}
+	node.dirty &^= dirtyReconcile | subDirtyReconcile
+	return node
+}
+
 func (t *treeStore) syncDivScrollConfig(st *phase1State, node *RenderNode, di *divInteract) {
 	var cfg *divScrollConfig
 	if di != nil {
@@ -1600,6 +1747,63 @@ func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconci
 	return node
 }
 
+func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextElement, rc reconcileContext) *RenderNode {
+	if elem.spec.State == nil {
+		panic(errNilTextFieldState)
+	}
+	checkOwnerMatch(elem.spec.State.ownerApp, t.app, "EditableText")
+	if t.textFieldStateOwnerConflict(elem.spec.State) {
+		panic(errDupTextFieldState)
+	}
+	node, migrated := t.matchCandidate(st, &rc, kindEditableText, nil, nil)
+	if node == nil {
+		if _, dup := st.seenTextStates[elem.spec.State]; dup {
+			panic(errDupTextFieldState)
+		}
+		node = st.allocNode(kindEditableText)
+	}
+	st.checkTextStateAvailable(elem.spec.State, node.id)
+	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, true, elem.interact, migrated)
+	st.recordSeenTextState(elem.spec.State, node.id)
+	c := node.ensureCold()
+	if c.editable == nil {
+		c.editable = &editableCold{state: elem.spec.State, spec: elem.spec}
+		t.editableNeedsResolve = true
+		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+	} else {
+		ec := c.editable
+		stateSwapped := ec.state != elem.spec.State
+		limitsChanged := ec.spec.LineLimits != elem.spec.LineLimits
+		placeholderChanged := ec.spec.Placeholder != elem.spec.Placeholder
+		ec.spec = elem.spec
+		if stateSwapped {
+			ec.state = elem.spec.State
+			// Symmetrically reset committedScrollX on both main and Oracle trees.
+			ec.committedScrollX = 0
+			ec.frameScrollX = 0
+			ec.clearLayoutCache()
+			ec.resolved = false
+			ec.resolvedSig = editableResolvedSig{}
+			if t.layout != nil && node.layoutID != invalidLayoutID {
+				t.layout.MarkDirty(node.layoutID)
+			}
+			t.editableNeedsResolve = true
+			t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		} else if limitsChanged || placeholderChanged {
+			ec.clearLayoutCache()
+			ec.resolved = false
+			if t.layout != nil && node.layoutID != invalidLayoutID {
+				t.layout.MarkDirty(node.layoutID)
+			}
+			t.editableNeedsResolve = true
+			t.markDirty(node, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		}
+	}
+	t.syncNodeStyle(node, elem.style, elem.paint)
+	node.dirty &^= dirtyReconcile | subDirtyReconcile
+	return node
+}
+
 func (t *treeStore) scheduleMigratedScopeEffects(n *RenderNode) {
 	if n == nil || n.cold == nil || n.cold.comp == nil || (t.app != nil && t.app.isVerifyReadOnly()) {
 		return
@@ -1609,7 +1813,7 @@ func (t *treeStore) scheduleMigratedScopeEffects(n *RenderNode) {
 			continue
 		}
 		eff.state = computedDirty
-		t.app.enqueueEffect(eff)
+		t.app.enqueueReaction(eff)
 		t.app.schedulePostIfReady()
 	}
 }
@@ -1854,15 +2058,19 @@ func (t *treeStore) reconcileErrorBoundary(st *phase1State, elem *ErrorBoundaryE
 	resetChanged := resolveBoundaryResetChanged(t, st, b, elem, created, rc.meta.globalKey, rc.nodePath)
 	b.resetKey = elem.resetKey
 	b.hasResetKey = elem.hasResetKey
-	if resetChanged && b.failed {
+	if resetChanged && (b.failed || b.faultModal != nil) {
+		wasFailed := b.failed
 		b.failed = false
 		b.err = nil
-		if node.cold.buildSub != nil {
-			node.cold.buildSub.state = computedDirty
+		b.faultModal = nil
+		if wasFailed {
+			if node.cold.buildSub != nil {
+				node.cold.buildSub.state = computedDirty
+			}
+			t.markDirty(node, dirtyReconcile|dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+			node.addInhDirtyMask(inhFallback)
+			t.ids.dirty = true
 		}
-		t.markDirty(node, dirtyReconcile|dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
-		node.addInhDirtyMask(inhFallback)
-		t.ids.dirty = true
 	}
 	childCx := childCxForNode(rc.cx, node)
 	propMigrated := migrated || rc.parentMigrated
@@ -1933,6 +2141,9 @@ func (t *treeStore) rebuildBoundaryBodyInner(st *phase1State, n *RenderNode, chi
 	}
 	committed = true
 	n.dirty &^= dirtyReconcile | subDirtyReconcile
+	if b.faultModal != nil {
+		st.recordRecoveredFaultBoundary(n.id)
+	}
 }
 
 func (t *treeStore) boundarySubNeedsRun(st *phase1State, n *RenderNode, b *errorBoundaryCold) (needs bool) {
@@ -1952,6 +2163,44 @@ func (t *treeStore) boundarySubNeedsRun(st *phase1State, n *RenderNode, b *error
 		}
 	}()
 	return n.cold.buildSub.needsRun(t.app)
+}
+
+func buildFaultModalOverlayElement(bn *RenderNode, fm *faultModalState, contentFn func(*Cx) Element) *overlayElement {
+	return &overlayElement{
+		spec: overlaySnapshot{
+			modal:                 true,
+			scrim:                 fm.scrim,
+			focusOnOpen:           fm.focusOnOpen,
+			restoreFocus:          fm.restoreFocus,
+			dismissOnOutsideClick: fm.dismissOnOutsideClick,
+			dismissOnEscape:       fm.dismissOnEscape,
+			consumeOutsideClick:   true,
+			triggerRef:            fm.triggerRef,
+			triggerNode:           fm.triggerNode,
+			onDismiss:             fm.onDismiss,
+			content:               contentFn,
+		},
+		ownPrivate:      fm.private,
+		faultBoundaryID: bn.id,
+	}
+}
+
+func makeLazyFaultModalFallbackContent(bnID NodeID) func(*Cx) Element {
+	return func(cx *Cx) Element {
+		if cx == nil || cx.tree == nil {
+			return nil
+		}
+		bn := cx.tree.arena.resolve(bnID)
+		b := bn.boundaryCold()
+		if bn == nil || bn.flags&flagDead != 0 || b == nil || b.fallback == nil {
+			return nil
+		}
+		el := b.fallback(b.err, bn.ensureRetryFn(cx.tree))
+		if _, _, slotErr := unwrapSingleSlot(el); slotErr != nil {
+			panic(slotErr)
+		}
+		return el
+	}
 }
 
 func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, childCx *Cx, err error, parentMigrated bool, nodePath string) {
@@ -1977,11 +2226,31 @@ func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, c
 	}()
 	fbCx := *childCx
 	fbCx.readTarget = rec
-	var el Element
-	if b.fallback != nil {
-		el = b.fallback(err, bn.ensureRetryFn(t))
+	if fm := b.faultModal; fm != nil {
+		switch fm.dismissPhase {
+		case faultDismissPending, faultDismissForced:
+			// Keep an empty synthetic overlay shell without invoking fallback so Phase 2/3c
+			// can observe ancestor flagHidden transitions and lazily rebuild on reappear.
+			synth := buildFaultModalOverlayElement(bn, fm, makeLazyFaultModalFallbackContent(bn.id))
+			t.replaceSingleChild(st, bn, &fbCx, synth, parentMigrated, nodePath)
+		default:
+			var el Element
+			if b.fallback != nil {
+				el = b.fallback(err, bn.ensureRetryFn(t))
+			}
+			if _, _, slotErr := unwrapSingleSlot(el); slotErr != nil {
+				panic(slotErr)
+			}
+			synth := buildFaultModalOverlayElement(bn, fm, func(*Cx) Element { return el })
+			t.replaceSingleChild(st, bn, &fbCx, synth, parentMigrated, nodePath)
+		}
+	} else {
+		var el Element
+		if b.fallback != nil {
+			el = b.fallback(err, bn.ensureRetryFn(t))
+		}
+		t.replaceSingleChild(st, bn, &fbCx, el, parentMigrated, nodePath)
 	}
-	t.replaceSingleChild(st, bn, &fbCx, el, parentMigrated, nodePath)
 	sub.commitRecord()
 	if t.canTrackAnim() {
 		t.anim.setReconcileMoving(bn.id, rec.stillMoving)
@@ -1994,6 +2263,7 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 	oldChildren := slices.Clone(bn.children)
 	claimMark := len(st.claimedOrder)
 	mountMark := len(st.pendingMount)
+	detachMark := len(st.detachedRoots)
 	prevCascade := st.cascadeDepth
 	var caught any
 	failed := false
@@ -2013,8 +2283,25 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 		panic(caught)
 	}
 	err := recoveredToError(caught)
-	t.rollbackBoundarySubtree(st, bn, oldChildren, claimMark, mountMark)
 	b := bn.boundaryCold()
+	var captured *faultModalState
+	var meta purgedFaultMeta
+	var survivingHostOvID NodeID
+	if !b.failed {
+		captured = t.captureFaultModalFromPhase1(bn, oldChildren, st, claimMark)
+		if captured != nil || enclosingOverlay(bn) != nil {
+			survivingHostOvID = enclosingOverlayID(bn)
+			collectDirectOwnedPurgedFaultMeta(oldChildren, bn, &meta)
+			collectDirectOwnedPurgedFaultMeta(bn.children, bn, &meta)
+			collectPurgedFaultMeta(st.claimedOrder[claimMark:], bn.id, nil, &meta)
+			for _, r := range st.detachedRoots[detachMark:] {
+				if r != nil && r != bn && isDescendantOrSelf(r, bn) {
+					collectPurgedFaultMeta([]*RenderNode{r}, bn.id, st.activeNodes, &meta)
+				}
+			}
+		}
+	}
+	t.rollbackBoundarySubtree(st, bn, oldChildren, claimMark, mountMark)
 	if b.failed {
 		panic(wrapBoundaryDoubleError(b.err, err))
 	}
@@ -2023,6 +2310,12 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 	}
 	b.failed = true
 	b.err = err
+	b.faultModal = captured
+	remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id, st.purgedRefHosts, st.purgedNodeHosts)
+	recordPurgedHostEntries(meta.refs, meta.nodeIDs, purgedRefHost{
+		hostOverlayID:  survivingHostOvID,
+		hostBoundaryID: bn.id,
+	}, &st.purgedRefHosts, &st.purgedNodeHosts)
 	if st.onBoundaryError != nil && b.onError != nil {
 		st.onBoundaryError(b.onError, err)
 	}
@@ -2058,6 +2351,12 @@ func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, old
 			}
 			if u.cold != nil && u.cold.ref != nil && st.seenRefs[u.cold.ref] == u.id {
 				delete(st.seenRefs, u.cold.ref)
+			}
+			if os := nodeOverflowState(u); os != nil && st.seenOverflowStates[os] == u.id {
+				delete(st.seenOverflowStates, os)
+			}
+			if s := nodeTextFieldState(u); s != nil && st.seenTextStates[s] == u.id {
+				delete(st.seenTextStates, s)
 			}
 			if ctrl := nodeScrollController(u); ctrl != nil && st.seenScrollControllers[ctrl] == u.id {
 				delete(st.seenScrollControllers, ctrl)
@@ -2110,6 +2409,13 @@ func (n *RenderNode) ensureRetryFn(t *treeStore) func() {
 		}
 		bc.failed = false
 		bc.err = nil
+		if bc.faultModal == nil {
+			if ovHost := enclosingOverlay(bn); ovHost != nil {
+				if ov := ovHost.overlayCold(); ov != nil && !ov.faultBoundaryID.Valid() && ov.faultDismiss == faultDismissPending {
+					ov.faultDismiss = faultDismissRetrying
+				}
+			}
+		}
 		if bn.cold.buildSub != nil {
 			bn.cold.buildSub.state = computedDirty
 		}

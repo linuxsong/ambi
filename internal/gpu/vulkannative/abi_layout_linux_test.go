@@ -144,6 +144,57 @@ func TestVulkanABICall10ArgsAndViewport(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("timeline_semaphore_5_pfns", func(t *testing.T) {
+		sym := func(name string) uintptr {
+			t.Helper()
+			p, err := purego.Dlsym(lib, name)
+			if err != nil {
+				t.Fatalf("dlsym %s: %v", name, err)
+			}
+			return p
+		}
+		api := realVKDeviceAPI{
+			procs: vkDeviceProcs{
+				createSemaphore:          sym("abi_test_create_semaphore"),
+				destroySemaphore:         sym("abi_test_destroy_semaphore"),
+				waitSemaphores:           sym("abi_test_wait_semaphores"),
+				signalSemaphore:          sym("abi_test_signal_semaphore"),
+				getSemaphoreCounterValue: sym("abi_test_get_semaphore_counter_value"),
+			},
+		}
+		s, err := newVKABIScratch(64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.free()
+		outSem, outSemAddr, err := allocStruct[uint64](s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		outVal, outValAddr, err := allocStruct[uint64](s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := api.createSemaphore(dev, mem, outSemAddr); res != vkSuccess || *outSem != 0x1122334455667788 {
+			t.Fatalf("createSemaphore = (%d, %#x)", res, *outSem)
+		}
+		if res := api.waitSemaphores(dev, buf, 0xfedcba9876543210); res != vkTimeout {
+			t.Fatalf("waitSemaphores = %d, want %d", res, vkTimeout)
+		}
+		if res := api.signalSemaphore(dev, img); res != vkSuccess {
+			t.Fatalf("signalSemaphore = %d", res)
+		}
+		if res := api.getSemaphoreCounterValue(dev, *outSem, outValAddr); res != vkSuccess || *outVal != 0xa5a55a5a0f0ff0f0 {
+			t.Fatalf("getSemaphoreCounterValue = (%d, %#x)", res, *outVal)
+		}
+		api.destroySemaphore(dev, *outSem)
+
+		mask, _, _ := purego.SyscallN(sym("abi_test_sem_probe_mask"))
+		if uint32(mask) != 0x1f {
+			t.Fatalf("semaphore ABI probe mask = %#x, want 0x1f", uint32(mask))
+		}
+	})
 }
 
 type cStructLayout struct {
@@ -349,6 +400,11 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VkDeviceQueueCreateInfo":                        {unsafe.Sizeof(vkDeviceQueueCreateInfo{}), unsafe.Alignof(vkDeviceQueueCreateInfo{})},
 		"VkDeviceCreateInfo":                             {unsafe.Sizeof(vkDeviceCreateInfo{}), unsafe.Alignof(vkDeviceCreateInfo{})},
 		"VkFenceCreateInfo":                              {unsafe.Sizeof(vkFenceCreateInfo{}), unsafe.Alignof(vkFenceCreateInfo{})},
+		"VkSemaphoreCreateInfo":                          {unsafe.Sizeof(vkSemaphoreCreateInfo{}), unsafe.Alignof(vkSemaphoreCreateInfo{})},
+		"VkSemaphoreTypeCreateInfo":                      {unsafe.Sizeof(vkSemaphoreTypeCreateInfo{}), unsafe.Alignof(vkSemaphoreTypeCreateInfo{})},
+		"VkTimelineSemaphoreSubmitInfo":                  {unsafe.Sizeof(vkTimelineSemaphoreSubmitInfo{}), unsafe.Alignof(vkTimelineSemaphoreSubmitInfo{})},
+		"VkSemaphoreWaitInfo":                            {unsafe.Sizeof(vkSemaphoreWaitInfo{}), unsafe.Alignof(vkSemaphoreWaitInfo{})},
+		"VkSemaphoreSignalInfo":                          {unsafe.Sizeof(vkSemaphoreSignalInfo{}), unsafe.Alignof(vkSemaphoreSignalInfo{})},
 		"VkSubmitInfo":                                   {unsafe.Sizeof(vkSubmitInfo{}), unsafe.Alignof(vkSubmitInfo{})},
 		"VkCommandPoolCreateInfo":                        {unsafe.Sizeof(vkCommandPoolCreateInfo{}), unsafe.Alignof(vkCommandPoolCreateInfo{})},
 		"VkCommandBufferAllocateInfo":                    {unsafe.Sizeof(vkCommandBufferAllocateInfo{}), unsafe.Alignof(vkCommandBufferAllocateInfo{})},
@@ -425,6 +481,11 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		dqci  vkDeviceQueueCreateInfo
 		dci   vkDeviceCreateInfo
 		fci   vkFenceCreateInfo
+		sci2  vkSemaphoreCreateInfo
+		stci  vkSemaphoreTypeCreateInfo
+		tssi  vkTimelineSemaphoreSubmitInfo
+		swi   vkSemaphoreWaitInfo
+		ssi   vkSemaphoreSignalInfo
 		si    vkSubmitInfo
 		cpci  vkCommandPoolCreateInfo
 		cbai  vkCommandBufferAllocateInfo
@@ -873,6 +934,34 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VkFenceCreateInfo.pNext": unsafe.Offsetof(fci.pNext),
 		"VkFenceCreateInfo.flags": unsafe.Offsetof(fci.flags),
 
+		"VkSemaphoreCreateInfo.sType": unsafe.Offsetof(sci2.sType),
+		"VkSemaphoreCreateInfo.pNext": unsafe.Offsetof(sci2.pNext),
+		"VkSemaphoreCreateInfo.flags": unsafe.Offsetof(sci2.flags),
+
+		"VkSemaphoreTypeCreateInfo.sType":         unsafe.Offsetof(stci.sType),
+		"VkSemaphoreTypeCreateInfo.pNext":         unsafe.Offsetof(stci.pNext),
+		"VkSemaphoreTypeCreateInfo.semaphoreType": unsafe.Offsetof(stci.semaphoreType),
+		"VkSemaphoreTypeCreateInfo.initialValue":  unsafe.Offsetof(stci.initialValue),
+
+		"VkTimelineSemaphoreSubmitInfo.sType":                     unsafe.Offsetof(tssi.sType),
+		"VkTimelineSemaphoreSubmitInfo.pNext":                     unsafe.Offsetof(tssi.pNext),
+		"VkTimelineSemaphoreSubmitInfo.waitSemaphoreValueCount":   unsafe.Offsetof(tssi.waitSemaphoreValueCount),
+		"VkTimelineSemaphoreSubmitInfo.pWaitSemaphoreValues":      unsafe.Offsetof(tssi.pWaitSemaphoreValues),
+		"VkTimelineSemaphoreSubmitInfo.signalSemaphoreValueCount": unsafe.Offsetof(tssi.signalSemaphoreValueCount),
+		"VkTimelineSemaphoreSubmitInfo.pSignalSemaphoreValues":    unsafe.Offsetof(tssi.pSignalSemaphoreValues),
+
+		"VkSemaphoreWaitInfo.sType":          unsafe.Offsetof(swi.sType),
+		"VkSemaphoreWaitInfo.pNext":          unsafe.Offsetof(swi.pNext),
+		"VkSemaphoreWaitInfo.flags":          unsafe.Offsetof(swi.flags),
+		"VkSemaphoreWaitInfo.semaphoreCount": unsafe.Offsetof(swi.semaphoreCount),
+		"VkSemaphoreWaitInfo.pSemaphores":    unsafe.Offsetof(swi.pSemaphores),
+		"VkSemaphoreWaitInfo.pValues":        unsafe.Offsetof(swi.pValues),
+
+		"VkSemaphoreSignalInfo.sType":     unsafe.Offsetof(ssi.sType),
+		"VkSemaphoreSignalInfo.pNext":     unsafe.Offsetof(ssi.pNext),
+		"VkSemaphoreSignalInfo.semaphore": unsafe.Offsetof(ssi.semaphore),
+		"VkSemaphoreSignalInfo.value":     unsafe.Offsetof(ssi.value),
+
 		"VkSubmitInfo.sType":                unsafe.Offsetof(si.sType),
 		"VkSubmitInfo.pNext":                unsafe.Offsetof(si.pNext),
 		"VkSubmitInfo.waitSemaphoreCount":   unsafe.Offsetof(si.waitSemaphoreCount),
@@ -951,6 +1040,7 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VK_TRUE":                                                             vkTrue,
 		"VK_SUCCESS":                                                          int64(vkSuccess),
 		"VK_NOT_READY":                                                        int64(vkNotReady),
+		"VK_TIMEOUT":                                                          int64(vkTimeout),
 		"VK_INCOMPLETE":                                                       int64(vkIncomplete),
 		"VK_ERROR_OUT_OF_HOST_MEMORY":                                         int64(vkErrorOutOfHostMemory),
 		"VK_ERROR_OUT_OF_DEVICE_MEMORY":                                       int64(vkErrorOutOfDeviceMemory),
@@ -964,6 +1054,14 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VK_ERROR_OUT_OF_POOL_MEMORY":                                         int64(vkErrorOutOfPoolMemory),
 		"VK_STRUCTURE_TYPE_SUBMIT_INFO":                                       int64(vkStructureTypeSubmitInfo),
 		"VK_STRUCTURE_TYPE_FENCE_CREATE_INFO":                                 int64(vkStructureTypeFenceCreateInfo),
+		"VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO":                             int64(vkStructureTypeSemaphoreCreateInfo),
+		"VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO":                        int64(vkStructureTypeSemaphoreTypeCreateInfo),
+		"VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO":                    int64(vkStructureTypeTimelineSemaphoreSubmitInfo),
+		"VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO":                               int64(vkStructureTypeSemaphoreWaitInfo),
+		"VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO":                             int64(vkStructureTypeSemaphoreSignalInfo),
+		"VK_SEMAPHORE_TYPE_BINARY":                                            int64(vkSemaphoreTypeBinary),
+		"VK_SEMAPHORE_TYPE_TIMELINE":                                          int64(vkSemaphoreTypeTimeline),
+		"VK_SEMAPHORE_WAIT_ANY_BIT":                                           int64(vkSemaphoreWaitAnyBit),
 		"VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO":                            int64(vkStructureTypeImageViewCreateInfo),
 		"VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO":                               int64(vkStructureTypeSamplerCreateInfo),
 		"VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO":                       int64(vkStructureTypeDescriptorPoolCreateInfo),

@@ -538,6 +538,9 @@ type Layer struct {
 // Transformed reports whether compositing l moves its pixels.
 func (l Layer) Transformed() bool { return l.TransformPlusOne != 0 || l.Scale != 1 || l.Rotation != 0 }
 
+// IsClipSegment reports whether l is an automatic clip-mask segment layer.
+func (l Layer) IsClipSegment() bool { return l.segment }
+
 // Map returns where compositing l by its Scale and Rotation draws content
 // point p. It ignores a general plane transform (see LayerTransform.Map).
 func (l Layer) Map(p Point) Point {
@@ -1602,6 +1605,9 @@ func (s *Scene) extendRange(kind CmdKind, start, end int) {
 	}
 	s.Cmds = append(s.Cmds, Cmd{Kind: kind, Start: start, End: end})
 }
+
+// HasRedaction reports whether s retains at least one redaction placeholder quad.
+func (s *Scene) HasRedaction() bool { return s != nil && s.hasRedact }
 
 // Redacted returns a copy of s in which every Redact quad has an opaque
 // Fill, covering what was drawn before it. The copy shares all storage

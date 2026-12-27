@@ -15,6 +15,8 @@
 //   - Width == 649: Session E (ADR-084 stage 2A-2a prefs, locale, clipboard, and paste).
 //   - Width == 651: Session F (ADR-084 stage 2A-2b streaming files and visibility/unload).
 //   - Width == 657: Session G-1 (ADR-084 stage 4A-1 ARIA projection, sentinel, modal, live region, FocusArbiter).
+//   - Width == 659: Session G-2 (ADR-084 stage 4A-2 TextBridge x aria-layer isolation).
+//   - Width == 661: Session H (ADR-084 stage 5B-2 GPU startup + clean exit smoke).
 package main
 
 import (
@@ -55,6 +57,7 @@ const (
 	stageSessionF
 	stageSessionG1
 	stageSessionG2
+	stageSessionH
 	stageDone
 )
 
@@ -316,6 +319,11 @@ func (a *smokeApp) Resized(width, height, scale float32) {
 			a.stage = stageDone
 			a.plat.Post(a.finishSessionG2)
 		}
+	case stageSessionH:
+		if int(width) == 662 {
+			a.stage = stageDone
+			a.plat.Post(a.finishSessionH)
+		}
 	default:
 	}
 }
@@ -392,6 +400,13 @@ func (a *smokeApp) finishSessionG2() {
 	fmt.Printf("SMOKE_G2_BEFORE_EXIT live_js_funcs=%d\n", a.plat.LiveJSFuncs())
 	a.win.Close()
 	fmt.Printf("SMOKE_G2_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	a.plat.Quit()
+}
+
+func (a *smokeApp) finishSessionH() {
+	a.win.Close()
+	a.cleanupGPU()
+	fmt.Printf("SMOKE_H_CLOSED live_js_funcs=%d gpu_live_js_funcs=%d\n", a.plat.LiveJSFuncs(), a.dev.LiveJSFuncs())
 	a.plat.Quit()
 }
 
@@ -1099,6 +1114,46 @@ func main() {
 			w.Activate()
 			w.SetTitle("Ambi Smoke Session G-2 Bridge")
 			fmt.Printf("SMOKE_SESSION_G2_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
+			return
+		}
+		if int(lw) == 661 {
+			app.stage = stageSessionH
+			w.Activate()
+			w.SetTitle("Ambi Smoke Session H 5B-2")
+			fmt.Printf("SMOKE_SESSION_H_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
+			go func() {
+				dev, openErr := browser.Open(context.Background())
+				p.Post(func() {
+					if openErr != nil {
+						app.fail(fmt.Sprintf("browser.Open failed: %v", openErr))
+						return
+					}
+					app.dev = dev
+					info := dev.AdapterInfo()
+					backend := "webgpu"
+					if strings.Contains(strings.ToLower(info.Description), "webgl") {
+						backend = "webgl2"
+					}
+					surf, surfErr := dev.CreateSurface(w.Target())
+					if surfErr != nil || surf == 0 {
+						app.fail(fmt.Sprintf("CreateSurface failed: surf=%d err=%v", surf, surfErr))
+						return
+					}
+					app.surf = surf
+					caps := dev.SurfaceCapabilities(app.surf)
+					if len(caps.Formats) == 0 {
+						app.fail("SurfaceCapabilities returned no formats")
+						return
+					}
+					app.sFmt = caps.Formats[0]
+					if err := app.renderColor(0.2, 0.5, 0.8); err != nil {
+						app.fail(err.Error())
+						return
+					}
+					fmt.Printf("SMOKE_5B2_GPU_READY backend=%s name=%q driver=%q desc=%q\n",
+						backend, info.Name, info.Driver, info.Description)
+				})
+			}()
 			return
 		}
 

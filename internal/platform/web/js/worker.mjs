@@ -1431,12 +1431,24 @@ export function createWorkerRuntime(deps = {}) {
     },
   });
 
-  function installGPUFactory(createGPUExecutor) {
+  function installGPUFactory(createGPUExecutor, assets, forceWebGL2) {
     targetGlobal.__ambiCreateGPUExecutor = () => {
-      const ex = createGPUExecutor({
+      const opts = {
         canvases,
         getWasmMemory: () => wasmMemory,
-      });
+      };
+      if (assets && typeof assets === "object") {
+        if (typeof assets.webgl2Executor === "string" && assets.webgl2Executor !== "") {
+          opts.loadWebGL2Executor = () => import(assets.webgl2Executor);
+        }
+        if (typeof assets.webgl2Shaders === "string" && assets.webgl2Shaders !== "") {
+          opts.loadWebGL2Shaders = () => import(assets.webgl2Shaders);
+        }
+      }
+      if (typeof forceWebGL2 === "boolean") {
+        opts.forceWebGL2 = forceWebGL2;
+      }
+      const ex = createGPUExecutor(opts);
       if (ex && typeof ex === "object") {
         activeGPUExecutors.add(ex);
         if (typeof ex.dispose === "function") {
@@ -1471,13 +1483,13 @@ export function createWorkerRuntime(deps = {}) {
     };
   }
 
-  async function runInstance({ canvas, state, goInst, wasmInst, createGPUExecutor }) {
+  async function runInstance({ canvas, state, goInst, wasmInst, createGPUExecutor, assets, forceWebGL2 }) {
     canvases.set(1, canvas);
     initState = state ? { ...state } : {};
     wasmMemory = wasmInst && wasmInst.exports ? wasmInst.exports.mem : null;
 
     if (typeof createGPUExecutor === "function") {
-      installGPUFactory(createGPUExecutor);
+      installGPUFactory(createGPUExecutor, assets, forceWebGL2);
     }
     targetGlobal.__ambiPlatformHost = host;
     wrapGoInstance(goInst);
@@ -1521,35 +1533,192 @@ export function createWorkerRuntime(deps = {}) {
   };
 }
 
+const DEFAULT_WORKER_ASSETS = Object.freeze({
+  gpuExecutor: "./gpu_executor.mjs",
+  webgl2Executor: "./webgl2_executor.mjs",
+  webgl2Shaders: "./webgl2_shaders_gen.mjs",
+  wasmExec: "./wasm_exec.js",
+  appWasm: "./app.wasm",
+});
+
+const WORKER_ASSET_KEYS = Object.keys(DEFAULT_WORKER_ASSETS);
+const SAFE_RELATIVE_ASSET_RE = /^\.\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function isSafeRelativeAsset(val) {
+  return typeof val === "string" && !val.includes("..") && SAFE_RELATIVE_ASSET_RE.test(val);
+}
+
+function isWasmModule(val) {
+  return typeof WebAssembly !== "undefined" &&
+    typeof WebAssembly.Module === "function" &&
+    val instanceof WebAssembly.Module;
+}
+
+export function normalizeWorkerAssets(rawAssets, baseURL = import.meta.url) {
+  const src = rawAssets && typeof rawAssets === "object" && !Array.isArray(rawAssets) ? rawAssets : {};
+  const resolved = {};
+  for (let i = 0; i < WORKER_ASSET_KEYS.length; i += 1) {
+    const key = WORKER_ASSET_KEYS[i];
+    const rel = isSafeRelativeAsset(src[key]) ? src[key] : DEFAULT_WORKER_ASSETS[key];
+    resolved[key] = new URL(rel, baseURL).href;
+  }
+  return Object.freeze(resolved);
+}
+
+export function createWasmBootstrapGate() {
+  let settled = false;
+  let resolveGate;
+  const promise = new Promise((resolve) => {
+    resolveGate = resolve;
+  });
+  function settle(result) {
+    if (settled) return false;
+    settled = true;
+    resolveGate(result);
+    return true;
+  }
+  return {
+    promise,
+    isSettled: () => settled,
+    resolveModule(module) {
+      if (!isWasmModule(module)) {
+        return settle({ kind: "error", error: "invalid WebAssembly.Module" });
+      }
+      return settle({ kind: "module", module });
+    },
+    fallback() {
+      return settle({ kind: "fallback" });
+    },
+    fail(error) {
+      return settle({ kind: "error", error: errMessage(error) });
+    },
+    abort() {
+      return settle({ kind: "aborted" });
+    },
+  };
+}
+
+export async function compileWasmInWorker(url, signal, deps = {}) {
+  const fetchFn =
+    deps.fetch !== undefined
+      ? deps.fetch
+      : (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : null);
+  const wasmObj = deps.WebAssembly ?? globalThis.WebAssembly;
+  if (typeof fetchFn !== "function") {
+    throw new Error("fetch unavailable in worker");
+  }
+  // Match default no-cors/include semantics of <link rel="preload" as="fetch"> without crossorigin
+  // to avoid WebKit 26.4 Origin-header mismatches while staying same-origin (basic 200).
+  const fetchOpts = { mode: "no-cors", credentials: "include" };
+  if (signal) fetchOpts.signal = signal;
+  const respPromise = fetchFn(url, fetchOpts);
+  if (respPromise && typeof respPromise.catch === "function") {
+    respPromise.catch(() => {});
+  }
+  if (wasmObj && typeof wasmObj.compileStreaming === "function") {
+    const checkedResp = Promise.resolve(respPromise).then((resp) => {
+      if (!resp || resp.ok === false) {
+        throw new Error(`failed to fetch app.wasm (HTTP ${resp ? resp.status : "unknown"})`);
+      }
+      return resp;
+    });
+    checkedResp.catch(() => {});
+    return wasmObj.compileStreaming(checkedResp);
+  }
+  // Only fall back to arrayBuffer + compile when compileStreaming is unavailable;
+  // never re-fetch on a compileStreaming failure.
+  const resp = await respPromise;
+  if (!resp || resp.ok === false) {
+    throw new Error(`failed to fetch app.wasm (HTTP ${resp ? resp.status : "unknown"})`);
+  }
+  const bytes = await resp.arrayBuffer();
+  return wasmObj.compile(bytes);
+}
+
+export async function bootWorkerRuntime({
+  canvas,
+  state,
+  assets,
+  forceWebGL2,
+  wasmGate,
+  signal,
+  deps = {},
+}) {
+  const rt = deps.runtime ?? createWorkerRuntime(deps.runtimeDeps);
+  const importMod = deps.importModule ?? ((u) => import(u));
+  const compileWasm = deps.compileWasm ?? ((url, sig) => compileWasmInWorker(url, sig));
+  const createGo = deps.createGo ?? (() => new globalThis.Go());
+  const instantiate = deps.instantiate ?? ((mod, imp) => WebAssembly.instantiate(mod, imp));
+
+  const wasmModulePromise = wasmGate.promise.then((gateResult) => {
+    if (gateResult.kind === "module") return gateResult.module;
+    if (gateResult.kind === "fallback") return compileWasm(assets.appWasm, signal);
+    if (gateResult.kind === "aborted") {
+      const err = new Error("wasm bootstrap aborted");
+      err.name = "AbortError";
+      throw err;
+    }
+    throw new Error(gateResult.error || "wasm bootstrap failed");
+  });
+
+  const [gpuMod, , wasmModule] = await Promise.all([
+    importMod(assets.gpuExecutor),
+    importMod(assets.wasmExec),
+    wasmModulePromise,
+  ]);
+  if (signal?.aborted) {
+    const err = new Error("wasm bootstrap aborted");
+    err.name = "AbortError";
+    throw err;
+  }
+  const goInst = createGo();
+  const wasmInst = await instantiate(wasmModule, goInst.importObject);
+  await rt.runInstance({
+    canvas,
+    state,
+    goInst,
+    wasmInst,
+    createGPUExecutor: gpuMod.createGPUExecutor,
+    assets,
+    forceWebGL2,
+  });
+  return rt;
+}
+
 if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScope) {
   let runtime = null;
   let initialized = false;
-
-  async function boot(canvas, state) {
-    runtime = createWorkerRuntime();
-    const [{ createGPUExecutor }] = await Promise.all([
-      import(new URL("./gpu_executor.mjs", import.meta.url)),
-      import(new URL("./wasm_exec.js", import.meta.url)),
-    ]);
-    const goInst = new globalThis.Go();
-    const result = await WebAssembly.instantiateStreaming(
-      fetch(new URL("./app.wasm", import.meta.url)),
-      goInst.importObject,
-    );
-    await runtime.runInstance({
-      canvas,
-      state,
-      goInst,
-      wasmInst: result.instance,
-      createGPUExecutor,
-    });
-  }
+  let wasmGate = null;
+  let wasmAbortCtrl = null;
 
   self.onmessage = (ev) => {
     const data = ev && ev.data;
     if (!initialized && data && data.type === "init" && data.canvas) {
       initialized = true;
-      boot(data.canvas, data.state).catch((err) => {
+      runtime = createWorkerRuntime();
+      wasmGate = createWasmBootstrapGate();
+      wasmAbortCtrl = new AbortController();
+      const assets = normalizeWorkerAssets(data.assets, import.meta.url);
+      const forceWebGL2 = typeof data.forceWebGL2 === "boolean" ? data.forceWebGL2 : undefined;
+      if (data.wasmPrecompile !== true) {
+        wasmGate.fallback();
+      }
+      bootWorkerRuntime({
+        canvas: data.canvas,
+        state: data.state,
+        assets,
+        forceWebGL2,
+        wasmGate,
+        signal: wasmAbortCtrl.signal,
+        deps: { runtime },
+      }).catch((err) => {
+        if (wasmAbortCtrl) {
+          try {
+            wasmAbortCtrl.abort();
+          } catch {
+            // Ignore abort errors during worker boot teardown.
+          }
+        }
         if (runtime) {
           runtime.finishTerminal(1, errMessage(err));
         } else {
@@ -1557,6 +1726,20 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
         }
       });
       return;
+    }
+    if (data && typeof data === "object" && wasmGate) {
+      if (data.type === "wasmReady") {
+        wasmGate.resolveModule(data.module);
+        return;
+      }
+      if (data.type === "wasmFallback") {
+        wasmGate.fallback();
+        return;
+      }
+      if (data.type === "wasmError") {
+        wasmGate.fail(data.error);
+        return;
+      }
     }
     if (runtime) {
       if (

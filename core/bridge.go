@@ -669,7 +669,6 @@ func (a *App) finishCloseApp(firstPanic any) {
 	a.pendingOnErrors = nil
 	a.pendingOnErrorDropped = 0
 	a.pendingOverflowWake = false
-	a.clipboard.clear()
 	a.postMu.Unlock()
 
 	a.clearPendingEffectsAndSelectors()
@@ -694,6 +693,7 @@ func (a *App) finishCloseApp(firstPanic any) {
 			}
 		}
 	}
+	a.clipboard.closeAll(a)
 
 	dropPanic := a.runDropCallbacksCollectPanic(dropped)
 	var hookPanic any

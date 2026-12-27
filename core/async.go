@@ -127,6 +127,7 @@ type windowAsyncState struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
 	tasks            map[taskKey]*taskEntry
+	clipReads        map[uint64]*clipboardReadOp
 	runDepth         int
 	closedAtomic     atomic.Bool
 	countedDrainable bool // guarded by App.postMu
@@ -157,12 +158,16 @@ func (s *windowAsyncState) cancelAllTasks() {
 	}
 	clear(s.tasks)
 	s.tasks = nil
+	for _, op := range s.clipReads {
+		if op != nil {
+			op.abortLifecycle()
+		}
+	}
+	clear(s.clipReads)
+	s.clipReads = nil
 }
 
 func (s *windowAsyncState) cancelByOwner(ownerNodeID NodeID) {
-	if len(s.tasks) == 0 {
-		return
-	}
 	for k, entry := range s.tasks {
 		if k.ownerNodeID != ownerNodeID {
 			continue
@@ -171,6 +176,13 @@ func (s *windowAsyncState) cancelByOwner(ownerNodeID NodeID) {
 		if entry != nil {
 			entry.cancelAndClear()
 		}
+	}
+	for id, op := range s.clipReads {
+		if op.ownerNodeID != ownerNodeID && (op.slot == nil || op.slot.ownerNodeID != ownerNodeID) {
+			continue
+		}
+		delete(s.clipReads, id)
+		op.abortLifecycle()
 	}
 }
 

@@ -1401,7 +1401,7 @@ func (hc *headlessCore) hasPendingAsyncWork() bool {
 	if hc.isClosed() {
 		return false
 	}
-	return hc.win.async.pending.Load() > 0
+	return hc.win.async.pending.Load() > 0 || hc.app.clipboard.pendingReads.Load() > 0
 }
 
 func (hc *headlessCore) armSettleTimer(timeout time.Duration) *time.Timer {

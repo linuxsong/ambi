@@ -150,6 +150,9 @@ func (w *Window) dispatchWheelEvent(ev WheelEvent) {
 			rem.X -= next.X - prev.X
 		}
 		if sc.canScrollY && rem.Y != 0 {
+			if n.kind == kindEditableText {
+				w.cancelPendingEditableReveal(n.id)
+			}
 			next.Y = clampScrollAxis(prev.Y+rem.Y, sc.min.Y, sc.max.Y)
 			rem.Y -= next.Y - prev.Y
 		}

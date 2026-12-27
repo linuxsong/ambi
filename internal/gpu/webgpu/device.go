@@ -139,8 +139,11 @@ type RenderDevice interface {
 // and presentation for a RenderDevice.
 //
 // Submitting or configuring a surface after a fault can abort wgpu-native.
-// An acquired texture that cannot be presented or discarded after device
-// loss or failed presentation must be abandoned together with its surface.
+// Present returns Optimal or Suboptimal after presenting the frame, or
+// Occluded, Timeout, or Outdated when the frame was not presented and the
+// acquired texture can still be safely released by the caller. Lost, Error,
+// and unknown statuses are fatal: the acquired texture cannot be safely
+// discarded and must be abandoned together with its surface.
 type SurfaceDevice interface {
 	CreateSurface(platform.SurfaceTarget) (Surface, error)
 	SurfaceCapabilities(Surface) SurfaceCapabilities

@@ -213,6 +213,91 @@ func TestSurfacePrepareAcquireLifecycle(t *testing.T) {
 		}
 	})
 
+	t.Run("present non-fatal statuses cancel acquired unpresented binding", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			status webgpu.SurfaceStatus
+			want   error
+		}{
+			{name: "occluded", status: webgpu.SurfaceStatusOccluded, want: ErrOccluded},
+			{name: "timeout", status: webgpu.SurfaceStatusTimeout, want: ErrSkipped},
+			{name: "outdated", status: webgpu.SurfaceStatusOutdated, want: ErrSkipped},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				binder := &recordingPresentationBinder{}
+				dev := &presentationOrderDevice{Device: webgputest.New(), binder: binder}
+				dev.PresentStatus = tc.status
+				ctx, err := NewContext(dev)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ctx.Close()
+
+				surf, err := ctx.NewSurface(platform.SurfaceTarget{Binder: binder})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := surf.Configure(64, 64); err != nil {
+					t.Fatal(err)
+				}
+
+				surf.SetNextFrame(66)
+				if err := surf.Render(&scene.Scene{}, nil); !errors.Is(err, tc.want) {
+					t.Fatalf("Render err = %v, want %v", err, tc.want)
+				}
+				want := []string{"prepare:66", "acquire:66", "present:0", "cancel:66"}
+				if !slices.Equal(binder.events, want) {
+					t.Fatalf("events = %v, want %v", binder.events, want)
+				}
+				if surf.Abandoned() {
+					t.Fatal("non-fatal Present status must not abandon surface")
+				}
+			})
+		}
+	})
+
+	t.Run("present suboptimal marks presented and defers reconfigure before next prepare", func(t *testing.T) {
+		binder := &recordingPresentationBinder{}
+		dev := &presentationOrderDevice{Device: webgputest.New(), binder: binder}
+		dev.PresentStatus = webgpu.SurfaceStatusSuboptimal
+		ctx, err := NewContext(dev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctx.Close()
+
+		surf, err := ctx.NewSurface(platform.SurfaceTarget{Binder: binder})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := surf.Configure(64, 64); err != nil {
+			t.Fatal(err)
+		}
+
+		surf.SetNextFrame(88)
+		if err := surf.Render(&scene.Scene{}, nil); err != nil {
+			t.Fatalf("Render err = %v, want nil", err)
+		}
+		want1 := []string{"prepare:88", "acquire:88", "present:0"}
+		if !slices.Equal(binder.events, want1) {
+			t.Fatalf("frame 1 events = %v, want %v", binder.events, want1)
+		}
+		dev.Calls = nil
+		binder.events = nil
+		dev.PresentStatus = webgpu.SurfaceStatusOptimal
+		surf.SetNextFrame(89)
+		if err := surf.Render(&scene.Scene{}, nil); err != nil {
+			t.Fatalf("frame 2 Render err = %v, want nil", err)
+		}
+		want2 := []string{"prepare:89", "acquire:89", "present:0"}
+		if !slices.Equal(binder.events, want2) {
+			t.Fatalf("frame 2 events = %v, want %v", binder.events, want2)
+		}
+		if got := lifecycle(dev.Calls); len(got) == 0 || got[0] != "ConfigureSurface" {
+			t.Fatalf("frame 2 lifecycle = %v, want leading ConfigureSurface", got)
+		}
+	})
+
 	t.Run("SurfaceTarget with pointer Binder remains comparable", func(t *testing.T) {
 		b1 := &recordingPresentationBinder{}
 		b2 := &recordingPresentationBinder{}

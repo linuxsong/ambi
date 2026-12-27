@@ -223,6 +223,7 @@ func (s *Surface) Configure(width, height int) error {
 			s.configured = false
 		}
 		s.width, s.height = 0, 0
+		s.recovery = surfaceRecovery{}
 		return nil
 	}
 	if width > maxImageSize || height > maxImageSize {
@@ -338,12 +339,11 @@ func (s *Surface) SetNextPresentation(frame platform.PresentationFrame) {
 }
 
 // SetNextValidator installs a one-shot validity predicate for the next
-// render call. Surface checks it before each CurrentTexture acquisition
-// (including retries), again before encoding, and again before BeforePresent /
-// Present; returning false before Present aborts safely without presenting and
-// returns ErrRevoked. When a Suboptimal frame has already been presented,
-// Surface checks it once more before reconfiguring and skips Configure safely
-// without error if false.
+// render call. Surface checks it before any deferred reconfigure, before each
+// CurrentTexture acquisition (including retries), again before encoding, and
+// again before BeforePresent / Present. Returning false before a deferred
+// reconfigure leaves reconfigurePending set and returns ErrRevoked; returning
+// false before Present aborts safely without presenting and returns ErrRevoked.
 func (s *Surface) SetNextValidator(valid func() bool) {
 	s.nextValid = valid
 }
@@ -402,6 +402,12 @@ func (s *Surface) render(sc *scene.Scene, raster scene.GlyphRasterizer, timing *
 		}
 		return webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("gpu: device lost (injected fault)"))
 	}
+	if s.recovery.reconfigurePending {
+		if err := s.configure(s.width, s.height, nextValid); err != nil {
+			return err
+		}
+		s.recovery.reconfigurePending = false
+	}
 	var prepareErr error
 	traceRenderPhase(timing, "prepare", func() { prepareErr = c.prepare(sc, raster, s.width, s.height, s.format) })
 	if prepareErr != nil {
@@ -430,8 +436,8 @@ func (s *Surface) render(sc *scene.Scene, raster scene.GlyphRasterizer, timing *
 		}
 		presGuard.prepareAcquire()
 		texture, status := s.currentTexture(timing)
-		action, err := s.recovery.next(status)
-		if action != actionPresent && action != actionPresentReconfigure {
+		action, err := s.recovery.onAcquire(status)
+		if action != actionPresent {
 			presGuard.cancelIfPrepared()
 			if texture != 0 {
 				c.draw.ReleaseTexture(texture)
@@ -442,29 +448,11 @@ func (s *Surface) render(sc *scene.Scene, raster scene.GlyphRasterizer, timing *
 			return c.stageSurfaceErr(err)
 		}
 		switch action {
-		case actionPresent, actionPresentReconfigure:
+		case actionPresent:
 			if texture == 0 {
 				return c.stageSurfaceErr(fmt.Errorf("gpu: surface status %d without texture", status))
 			}
-			err := s.presentFrameChecked(texture, sc, timing, nextPresent, nextValid, &submitted)
-			if err == nil && action == actionPresentReconfigure {
-				// Re-check surface/slot validity after Present returns (e.g.
-				// if a bounded close abandoned the window or permission was
-				// revoked while Present blocked) before calling native Configure.
-				if _, err := s.liveHandle(); err != nil {
-					return err
-				}
-				if nextValid != nil && !nextValid() {
-					s.recovery.suboptimalSeen = false
-					return nil
-				}
-				err = s.configure(s.width, s.height, nextValid)
-				if errors.Is(err, ErrRevoked) {
-					s.recovery.suboptimalSeen = false
-					err = nil
-				}
-			}
-			return err
+			return s.presentFrameChecked(texture, status, sc, timing, nextPresent, nextValid, &submitted)
 		case actionSkip:
 			if status == webgpu.SurfaceStatusOccluded {
 				return ErrOccluded
@@ -500,10 +488,10 @@ func (s *Surface) present(texture webgpu.Texture, sc *scene.Scene, timing *Rende
 
 func (s *Surface) presentFrame(texture webgpu.Texture, sc *scene.Scene, timing *RenderTiming, nextPresent platform.PresentationFrame) error {
 	var submitted bool
-	return s.presentFrameChecked(texture, sc, timing, nextPresent, nil, &submitted)
+	return s.presentFrameChecked(texture, webgpu.SurfaceStatusOptimal, sc, timing, nextPresent, nil, &submitted)
 }
 
-func (s *Surface) presentFrameChecked(texture webgpu.Texture, sc *scene.Scene, timing *RenderTiming, nextPresent platform.PresentationFrame, nextValid func() bool, submitted *bool) (retErr error) {
+func (s *Surface) presentFrameChecked(texture webgpu.Texture, acquireStatus webgpu.SurfaceStatus, sc *scene.Scene, timing *RenderTiming, nextPresent platform.PresentationFrame, nextValid func() bool, submitted *bool) (retErr error) {
 	c := s.c
 	var view webgpu.TextureView
 	release := func() {
@@ -522,7 +510,7 @@ func (s *Surface) presentFrameChecked(texture webgpu.Texture, sc *scene.Scene, t
 		if texture != 0 && c.draw.DeviceLost() {
 			s.markAbandoned("device lost with acquired texture")
 			texture = 0
-			if retErr == nil || errors.Is(retErr, ErrRevoked) {
+			if retErr == nil || errors.Is(retErr, ErrSkipped) {
 				retErr = webgpu.ForceStage(webgpu.StageDeviceLost, c.faultOr("gpu: device lost with acquired texture"))
 			} else {
 				retErr = webgpu.ForceStage(webgpu.StageDeviceLost, retErr)
@@ -575,16 +563,30 @@ func (s *Surface) presentFrameChecked(texture webgpu.Texture, sc *scene.Scene, t
 		return webgpu.WrapStage(webgpu.StageSurface, errors.New("gpu: surface present failed (injected fault)"))
 	}
 	status := s.presentSurface(timing)
-	if status != webgpu.SurfaceStatusOptimal {
-		// wgpu-native fails a present only when the texture can no longer be
-		// discarded either (lost device, or already taken from the surface).
+	switch status {
+	case webgpu.SurfaceStatusOptimal, webgpu.SurfaceStatusSuboptimal:
+		s.markPresentationPresented()
+		release()
+		_ = s.recovery.onPresent(acquireStatus, status)
+		return c.stageSurfaceErr(c.fault())
+	case webgpu.SurfaceStatusOccluded, webgpu.SurfaceStatusTimeout, webgpu.SurfaceStatusOutdated:
+		if err := c.fault(); err != nil {
+			return c.stageSurfaceErr(err)
+		}
+		if err := s.recovery.onPresent(acquireStatus, status); err != nil {
+			return c.stageSurfaceErr(err)
+		}
+		if status == webgpu.SurfaceStatusOccluded {
+			return ErrOccluded
+		}
+		return ErrSkipped
+	default:
+		// Lost, Error, or unknown status: wgpu-native fails a present only when
+		// the texture can no longer be discarded safely either.
 		s.markAbandoned(fmt.Sprintf("present failed (status %d)", status))
 		texture = 0
 		return s.abandonedErr(fmt.Sprintf("gpu: surface present failed (status %d)", status))
 	}
-	s.markPresentationPresented()
-	release()
-	return c.stageSurfaceErr(c.fault())
 }
 
 // Abandon marks the surface abandoned without touching c.surfaces or releasing
@@ -627,51 +629,47 @@ func (s *Surface) Close() {
 type surfaceAction uint8
 
 const (
-	actionPresent            surfaceAction = iota // render and present
-	actionPresentReconfigure                      // render, present, then reconfigure
-	actionSkip                                    // present nothing; retry on a later frame
-	actionReconfigure                             // reconfigure, then acquire again
-	actionRecreate                                // recreate the surface, then acquire again
+	actionPresent     surfaceAction = iota // render and present
+	actionSkip                             // present nothing; retry on a later frame
+	actionReconfigure                      // reconfigure, then acquire again
+	actionRecreate                         // recreate the surface, then acquire again
 )
 
 // maxSurfaceFailures is the number of consecutive outdated/lost acquisitions
-// that are recovered before Render reports an error.
+// or outdated presents that are recovered before Render reports an error.
 const maxSurfaceFailures = 3
 
-// surfaceRecovery is the surface status state machine:
+// surfaceRecovery is the two-phase surface status state machine across
+// CurrentTexture (onAcquire) and Present (onPresent):
 //
-//	1 optimal          present; ends any recovery episode
-//	2 suboptimal       present, then reconfigure once per episode
-//	3 timeout          skip (does not count as a failure)
-//	0x30001 occluded   skip (does not count as a failure)
-//	4 outdated         reconfigure (counts as a failure)
-//	5 lost             recreate the surface (counts as a failure)
-//	other              error
-//
-// More than maxSurfaceFailures consecutive failures is an error. An optimal
-// or suboptimal acquisition resets the failure count; an explicit Configure
-// resets the whole state.
+//   - failures resets only when a frame actually presents (Optimal or
+//     Suboptimal) or when Configure changes size / unconfigures (<= 0).
+//   - suboptimalSeen resets on double-Optimal (acquire == Optimal &&
+//     present == Optimal), hard recovery (Outdated/Lost), or Configure reset.
+//   - reconfigurePending defers Suboptimal/Outdated reconfiguration to the
+//     start of the next Render call (before prepare), allowing a resize
+//     Configure to absorb it without redundant rebuilds.
 type surfaceRecovery struct {
-	failures       int
-	suboptimalSeen bool
+	failures           int
+	suboptimalSeen     bool
+	reconfigurePending bool
 }
 
-func (r *surfaceRecovery) next(status webgpu.SurfaceStatus) (surfaceAction, error) {
+func (r *surfaceRecovery) onAcquire(status webgpu.SurfaceStatus) (surfaceAction, error) {
 	switch status {
 	case webgpu.SurfaceStatusOptimal:
-		r.failures, r.suboptimalSeen = 0, false
 		return actionPresent, nil
 	case webgpu.SurfaceStatusSuboptimal:
-		r.failures = 0
-		if r.suboptimalSeen {
-			return actionPresent, nil
+		if !r.suboptimalSeen {
+			r.suboptimalSeen = true
+			r.reconfigurePending = true
 		}
-		r.suboptimalSeen = true
-		return actionPresentReconfigure, nil
+		return actionPresent, nil
 	case webgpu.SurfaceStatusTimeout, webgpu.SurfaceStatusOccluded:
 		return actionSkip, nil
 	case webgpu.SurfaceStatusOutdated, webgpu.SurfaceStatusLost:
 		r.suboptimalSeen = false
+		r.reconfigurePending = false
 		r.failures++
 		if r.failures > maxSurfaceFailures {
 			return actionSkip, fmt.Errorf("gpu: surface still unusable after %d recoveries (status %d)", r.failures-1, status)
@@ -682,4 +680,35 @@ func (r *surfaceRecovery) next(status webgpu.SurfaceStatus) (surfaceAction, erro
 		return actionRecreate, nil
 	}
 	return actionSkip, fmt.Errorf("gpu: surface acquisition failed (status %d)", status)
+}
+
+func (r *surfaceRecovery) onPresent(acquireStatus, presentStatus webgpu.SurfaceStatus) error {
+	switch presentStatus {
+	case webgpu.SurfaceStatusOptimal:
+		r.failures = 0
+		if acquireStatus == webgpu.SurfaceStatusOptimal {
+			r.suboptimalSeen = false
+		}
+		return nil
+	case webgpu.SurfaceStatusSuboptimal:
+		r.failures = 0
+		if acquireStatus != webgpu.SurfaceStatusSuboptimal && !r.suboptimalSeen {
+			r.suboptimalSeen = true
+			r.reconfigurePending = true
+		}
+		return nil
+	case webgpu.SurfaceStatusTimeout, webgpu.SurfaceStatusOccluded:
+		return nil
+	case webgpu.SurfaceStatusOutdated:
+		r.suboptimalSeen = false
+		r.failures++
+		if r.failures > maxSurfaceFailures {
+			return fmt.Errorf("gpu: surface still unusable after %d recoveries (status %d)", r.failures-1, presentStatus)
+		}
+		r.reconfigurePending = true
+		return nil
+	case webgpu.SurfaceStatusLost, webgpu.SurfaceStatusError:
+		return fmt.Errorf("gpu: surface present failed (status %d)", presentStatus)
+	}
+	return fmt.Errorf("gpu: surface present failed (status %d)", presentStatus)
 }

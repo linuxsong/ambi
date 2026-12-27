@@ -12,7 +12,11 @@ import (
 
 	"github.com/godbus/dbus/v5"
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/dbusconn"
 )
+
+// Test seam (nil in production).
+var dialPortalBus func(context.Context, dbusconn.DialOptions) (*dbusconn.ManagedConn, error)
 
 const (
 	portalName                 = "org.freedesktop.portal.Desktop"
@@ -338,16 +342,39 @@ func watchPortal(ctx context.Context, groups []string, publish func(portalValues
 }
 
 func watchPortalBus(ctx context.Context, groups []string, publish func(portalValues)) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	queue := &portalSignals{wake: make(chan struct{}, 1)}
-	conn, err := dbus.SessionBusPrivateNoAutoStartup(dbus.WithContext(ctx), dbus.WithSignalHandler(queue))
+	writeFailCh := make(chan struct{}, 1)
+	opts := dbusconn.DialOptions{
+		SignalHandler: queue,
+		WriteTimeout:  dbusWriteTimeout,
+		OnWriteFail: func() {
+			signalWake(writeFailCh)
+		},
+	}
+	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, dbusHandshakeTimeout)
+	var (
+		mc  *dbusconn.ManagedConn
+		err error
+	)
+	if dialPortalBus != nil {
+		mc, err = dialPortalBus(handshakeCtx, opts)
+	} else {
+		mc, err = dbusconn.DialManagedSessionBus(handshakeCtx, opts)
+	}
+	cancelHandshake()
 	if err != nil {
 		return false
 	}
-	defer conn.Close()
-	if conn.Auth(nil) != nil || conn.Hello() != nil {
-		return false
-	}
-	setup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	stopCtx := mc.CloseOnContext(ctx)
+	defer func() {
+		stopCtx()
+		_ = mc.Close()
+	}()
+	conn := mc.Conn()
+	setup, cancel := context.WithTimeout(ctx, dbusHandshakeTimeout)
 	defer cancel()
 	if conn.AddMatchSignalContext(setup, dbus.WithMatchSender(busInterface), dbus.WithMatchInterface(busInterface), dbus.WithMatchObjectPath("/org/freedesktop/DBus"), dbus.WithMatchMember("NameOwnerChanged"), dbus.WithMatchArg(0, portalName)) != nil {
 		return false
@@ -401,13 +428,23 @@ func watchPortalBus(ctx context.Context, groups []string, publish func(portalVal
 	for {
 		var completed *dbus.Call
 		select {
+		case <-ctx.Done():
+			return false
+		case <-writeFailCh:
+			return ctx.Err() == nil
 		case <-conn.Context().Done():
-			return true
+			return ctx.Err() == nil
 		case <-retry:
 			retry = nil
+			if ctx.Err() != nil {
+				return false
+			}
 			readAll()
 		case <-queue.wake:
 		case completed = <-result:
+		}
+		if ctx.Err() != nil {
+			return false
 		}
 		for _, sig := range queue.drain() {
 			// GetNameOwner already observed every earlier ownership transition.

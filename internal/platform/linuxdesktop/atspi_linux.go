@@ -11,9 +11,13 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
+	"github.com/linuxsong/ambi/internal/platform/dbusconn"
 )
 
 const (
+	dbusHandshakeTimeout = 5 * time.Second
+	dbusWriteTimeout     = 2 * time.Second
+
 	a11yBusName         = "org.a11y.Bus"
 	a11yBusPath         = "/org/a11y/bus"
 	a11yStatusInterface = "org.a11y.Status"
@@ -176,30 +180,104 @@ func (w *atspiWatcher) envAddr() string {
 	return os.Getenv("AT_SPI_BUS_ADDRESS")
 }
 
-func (w *atspiWatcher) connectSession(ctx context.Context, queue *portalSignals) (*dbus.Conn, error) {
-	if w.dialSession != nil {
-		return w.dialSession(ctx, queue)
+type managedDBusConn struct {
+	conn        *dbus.Conn
+	mc          *dbusconn.ManagedConn
+	stopCtx     func() bool
+	writeFailCh chan struct{}
+}
+
+func newManagedDBusConn(ctx context.Context, mc *dbusconn.ManagedConn, writeFailCh chan struct{}) *managedDBusConn {
+	return &managedDBusConn{
+		conn:        mc.Conn(),
+		mc:          mc,
+		stopCtx:     mc.CloseOnContext(ctx),
+		writeFailCh: writeFailCh,
 	}
-	conn, err := dbus.SessionBusPrivateNoAutoStartup(dbus.WithContext(ctx), dbus.WithSignalHandler(queue))
+}
+
+func (c *managedDBusConn) close() {
+	if c == nil {
+		return
+	}
+	if c.stopCtx != nil {
+		c.stopCtx()
+		c.stopCtx = nil
+	}
+	c.writeFailCh = nil
+	if c.mc != nil {
+		_ = c.mc.Close()
+		c.mc = nil
+		c.conn = nil
+		return
+	}
+	if c.conn != nil {
+		_ = c.conn.Close()
+		c.conn = nil
+	}
+}
+
+func (c *managedDBusConn) dbusConn() *dbus.Conn {
+	if c == nil {
+		return nil
+	}
+	return c.conn
+}
+
+func (c *managedDBusConn) connDone() <-chan struct{} {
+	if c == nil || c.conn == nil {
+		return nil
+	}
+	return c.conn.Context().Done()
+}
+
+func (c *managedDBusConn) failCh() <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	return c.writeFailCh
+}
+
+func dialManagedConn(ctx context.Context, queue *portalSignals, dial func(context.Context, dbusconn.DialOptions) (*dbusconn.ManagedConn, error)) (*managedDBusConn, error) {
+	writeFailCh := make(chan struct{}, 1)
+	opts := dbusconn.DialOptions{
+		SignalHandler: queue,
+		WriteTimeout:  dbusWriteTimeout,
+		OnWriteFail: func() {
+			signalWake(writeFailCh)
+		},
+	}
+	handshakeCtx, cancel := context.WithTimeout(ctx, dbusHandshakeTimeout)
+	defer cancel()
+	mc, err := dial(handshakeCtx, opts)
 	if err != nil {
 		return nil, err
 	}
-	if err := conn.Auth(nil); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	if err := conn.Hello(); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	return conn, nil
+	return newManagedDBusConn(ctx, mc, writeFailCh), nil
 }
 
-func (w *atspiWatcher) connectRegistry(ctx context.Context, addr string, queue *portalSignals) (*dbus.Conn, error) {
-	if w.dialRegistry != nil {
-		return w.dialRegistry(ctx, addr, queue)
+func (w *atspiWatcher) connectSession(ctx context.Context, queue *portalSignals) (*managedDBusConn, error) {
+	if w.dialSession != nil {
+		conn, err := w.dialSession(ctx, queue)
+		if err != nil {
+			return nil, err
+		}
+		return &managedDBusConn{conn: conn}, nil
 	}
-	return dbus.Connect(addr, dbus.WithContext(ctx), dbus.WithSignalHandler(queue))
+	return dialManagedConn(ctx, queue, dbusconn.DialManagedSessionBus)
+}
+
+func (w *atspiWatcher) connectRegistry(ctx context.Context, addr string, queue *portalSignals) (*managedDBusConn, error) {
+	if w.dialRegistry != nil {
+		conn, err := w.dialRegistry(ctx, addr, queue)
+		if err != nil {
+			return nil, err
+		}
+		return &managedDBusConn{conn: conn}, nil
+	}
+	return dialManagedConn(ctx, queue, func(handshakeCtx context.Context, opts dbusconn.DialOptions) (*dbusconn.ManagedConn, error) {
+		return dbusconn.DialManagedUnix(handshakeCtx, addr, opts)
+	})
 }
 
 func (w *atspiWatcher) reconnectDelay(step int) time.Duration {
@@ -565,7 +643,7 @@ func (s *rpcRetrySlot) doneCh() <-chan *dbus.Call {
 }
 
 type sessionWatcher struct {
-	conn         *dbus.Conn
+	conn         *managedDBusConn
 	queue        *portalSignals
 	owner        string
 	ownerSeq     dbus.Sequence
@@ -597,7 +675,7 @@ func (s *sessionWatcher) resetFull() {
 	s.backoffTimer.stop()
 	s.backoffStep = 0
 	if s.conn != nil {
-		_ = s.conn.Close()
+		s.conn.close()
 		s.conn = nil
 	}
 	s.queue = nil
@@ -613,10 +691,11 @@ func (s *sessionWatcher) scheduleBackoff(delayFn func(int) time.Duration) {
 }
 
 func (s *sessionWatcher) connDone() <-chan struct{} {
-	if s.conn == nil {
-		return nil
-	}
-	return s.conn.Context().Done()
+	return s.conn.connDone()
+}
+
+func (s *sessionWatcher) writeFailCh() <-chan struct{} {
+	return s.conn.failCh()
 }
 
 func (s *sessionWatcher) wakeCh() <-chan struct{} {
@@ -627,7 +706,7 @@ func (s *sessionWatcher) wakeCh() <-chan struct{} {
 }
 
 type registryWatcher struct {
-	conn         *dbus.Conn
+	conn         *managedDBusConn
 	queue        *portalSignals
 	addr         string
 	owner        string
@@ -670,7 +749,7 @@ func (r *registryWatcher) clearConn() {
 	r.clearOwnerState()
 	r.ownerSeq = 0
 	if r.conn != nil {
-		_ = r.conn.Close()
+		r.conn.close()
 		r.conn = nil
 	}
 	r.queue = nil
@@ -707,10 +786,11 @@ func (r *registryWatcher) readDone() <-chan *dbus.Call {
 }
 
 func (r *registryWatcher) connDone() <-chan struct{} {
-	if r.conn == nil {
-		return nil
-	}
-	return r.conn.Context().Done()
+	return r.conn.connDone()
+}
+
+func (r *registryWatcher) writeFailCh() <-chan struct{} {
+	return r.conn.failCh()
 }
 
 func (r *registryWatcher) wakeCh() <-chan struct{} {
@@ -770,6 +850,8 @@ func (l *watcherLoop) run() {
 		case <-l.w.modeWake:
 		case <-l.sess.connDone():
 			l.onSessionDisconnect()
+		case <-l.sess.writeFailCh():
+			l.onSessionDisconnect()
 		case <-l.sess.backoffTimer.ch:
 			l.sess.backoffTimer.fired()
 		case <-l.sess.prop.retryCh():
@@ -783,6 +865,8 @@ func (l *watcherLoop) run() {
 		case completed := <-l.sess.addr.doneCh():
 			l.onAddrReply(completed)
 		case <-l.reg.connDone():
+			l.onRegDisconnect()
+		case <-l.reg.writeFailCh():
 			l.onRegDisconnect()
 		case <-l.reg.backoffTimer.ch:
 			l.reg.backoffTimer.fired()
@@ -924,9 +1008,9 @@ func (l *watcherLoop) connectSession() {
 		l.sess.scheduleBackoff(l.w.reconnectDelay)
 		return
 	}
-	owner, ownerSeq, err := setupSessionMatchesAndOwner(l.genCtx, conn)
+	owner, ownerSeq, err := setupSessionMatchesAndOwner(l.genCtx, conn.dbusConn())
 	if err != nil && !ownerMissing(err) {
-		_ = conn.Close()
+		conn.close()
 		if l.genCtx.Err() != nil {
 			return
 		}
@@ -948,7 +1032,7 @@ func (l *watcherLoop) connectSession() {
 }
 
 func setupSessionMatchesAndOwner(parent context.Context, conn *dbus.Conn) (string, dbus.Sequence, error) {
-	setup, cancel := context.WithTimeout(parent, 5*time.Second)
+	setup, cancel := context.WithTimeout(parent, dbusHandshakeTimeout)
 	defer cancel()
 	if err := conn.AddMatchSignalContext(setup,
 		dbus.WithMatchSender(dbusName),
@@ -979,7 +1063,7 @@ func (l *watcherLoop) onSessionDisconnect() {
 	l.clearSessionOwner()
 	l.sess.ownerSeq = 0
 	if l.sess.conn != nil {
-		_ = l.sess.conn.Close()
+		l.sess.conn.close()
 		l.sess.conn = nil
 	}
 	l.sess.queue = nil
@@ -997,7 +1081,7 @@ func (l *watcherLoop) startPropRead() {
 	if l.sess.conn == nil || l.sess.owner == "" {
 		return
 	}
-	conn, owner := l.sess.conn, l.sess.owner
+	conn, owner := l.sess.conn.dbusConn(), l.sess.owner
 	l.sess.prop.start(l.genCtx, 5*time.Second, func(reqCtx context.Context) *dbus.Call {
 		return conn.Object(owner, a11yBusPath).GoWithContext(
 			reqCtx, propsInterface+".Get", dbus.FlagNoAutoStart, nil, a11yStatusInterface, "IsEnabled")
@@ -1008,7 +1092,7 @@ func (l *watcherLoop) startAddrRead() {
 	if l.sess.conn == nil || l.sess.owner == "" {
 		return
 	}
-	conn, owner := l.sess.conn, l.sess.owner
+	conn, owner := l.sess.conn.dbusConn(), l.sess.owner
 	l.sess.addr.start(l.genCtx, 5*time.Second, func(reqCtx context.Context) *dbus.Call {
 		return conn.Object(owner, a11yBusPath).GoWithContext(
 			reqCtx, a11yBusName+".GetAddress", dbus.FlagNoAutoStart, nil)
@@ -1186,9 +1270,9 @@ func (l *watcherLoop) connectRegistry(addr string) {
 		l.onRegConnectFailure(addr)
 		return
 	}
-	owner, ownerSeq, err := setupRegistryMatchesAndOwner(l.genCtx, conn)
+	owner, ownerSeq, err := setupRegistryMatchesAndOwner(l.genCtx, conn.dbusConn())
 	if err != nil && !ownerMissing(err) {
-		_ = conn.Close()
+		conn.close()
 		l.onRegConnectFailure(addr)
 		return
 	}
@@ -1211,7 +1295,7 @@ func (l *watcherLoop) connectRegistry(addr string) {
 }
 
 func setupRegistryMatchesAndOwner(parent context.Context, conn *dbus.Conn) (string, dbus.Sequence, error) {
-	setup, cancel := context.WithTimeout(parent, 5*time.Second)
+	setup, cancel := context.WithTimeout(parent, dbusHandshakeTimeout)
 	defer cancel()
 	if err := conn.AddMatchSignalContext(setup,
 		dbus.WithMatchSender(registryName),
@@ -1263,7 +1347,7 @@ func (l *watcherLoop) startRegQuery() {
 	l.reg.stopRead()
 	reqCtx, cancel := context.WithTimeout(l.genCtx, 5*time.Second)
 	l.reg.cancelRead = cancel
-	l.reg.readCall = l.reg.conn.Object(l.reg.owner, registryPath).GoWithContext(
+	l.reg.readCall = l.reg.conn.dbusConn().Object(l.reg.owner, registryPath).GoWithContext(
 		reqCtx, registryName+".GetRegisteredEvents", dbus.FlagNoAutoStart, nil)
 }
 

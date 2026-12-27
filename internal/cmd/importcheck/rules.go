@@ -212,15 +212,23 @@ func (c *ruleChecker) checkLowLevelInternalRules(p *pkgInfo) {
 				imp == modPrefix+"/internal/platform/axplan"
 		}, "axplan depends on stdlib and internal/platform only")
 	}
+	if ip == modPrefix+"/internal/platform/dbusconn" {
+		c.onlyAllowedAll(p, func(imp string) bool {
+			return isStdlib(imp) ||
+				imp == "github.com/godbus/dbus/v5" ||
+				imp == modPrefix+"/internal/platform/dbusconn"
+		}, "dbusconn depends on stdlib and godbus only")
+	}
 	if ip == modPrefix+"/internal/platform/atspi" {
 		c.onlyAllowedAll(p, func(imp string) bool {
 			return isStdlib(imp) ||
 				imp == modPrefix+"/internal/platform" ||
 				imp == modPrefix+"/internal/platform/axplan" ||
+				imp == modPrefix+"/internal/platform/dbusconn" ||
 				imp == modPrefix+"/internal/platform/linuxdesktop" ||
 				imp == "github.com/godbus/dbus/v5" ||
 				imp == modPrefix+"/internal/platform/atspi"
-		}, "atspi depends on stdlib, platform, axplan, linuxdesktop and godbus only")
+		}, "atspi depends on stdlib, platform, axplan, dbusconn, linuxdesktop and godbus only")
 	}
 	if isAnyPublicOrLegacyUI(ip) {
 		c.forbidImports(p, func(imp string) bool {
@@ -232,6 +240,9 @@ func (c *ruleChecker) checkLowLevelInternalRules(p *pkgInfo) {
 		c.forbidImports(p, func(imp string) bool {
 			return matchesTree(imp, modPrefix+"/internal/platform/axplan")
 		}, "only platform backends use axplan")
+		c.forbidImports(p, func(imp string) bool {
+			return matchesTree(imp, modPrefix+"/internal/platform/dbusconn")
+		}, "only platform backends use dbusconn")
 	}
 	if ip == gpuPkg {
 		c.forbidImports(p, func(imp string) bool {
@@ -953,6 +964,7 @@ func isDesktopBackendOrPurego(dep string) bool {
 		modPrefix+"/internal/platform/sni",
 		modPrefix+"/internal/platform/accesskit",
 		modPrefix+"/internal/platform/atspi",
+		modPrefix+"/internal/platform/dbusconn",
 		puregoPkg,
 	)
 }

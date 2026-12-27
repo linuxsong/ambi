@@ -14,6 +14,7 @@
 //	scripts/test.sh env [-sh]
 //	scripts/test.sh lock-status [-wait|--wait]
 //	scripts/test.sh gotest PASS [--- PASS]...
+//	scripts/test.sh check-matrix
 //	scripts/test.sh -h
 package main
 
@@ -52,6 +53,9 @@ the manifest, defaults and policies live in internal/cmd/ambi-test.
                                          go test passes run together, ./ui of
                                          each split across processes in one
                                          pool (D3403; used by check.sh)
+  scripts/test.sh check-matrix           run the cross-platform vet/build/test-
+                                         compile matrix with an in-memory VFS
+                                         and dynamic core pool (used by check.sh)
   scripts/test.sh -h                     this help, the steps, the settings
 
 Exit 0: every step passed. 1: a step failed. 2: nothing failed, but a
@@ -100,6 +104,9 @@ func runCLI(args []string, rawEnv []string, repoDir string, stdout, stderr io.Wr
 
 	case "gotest":
 		return runGoTestCommand(args[1:], rawEnv, repoDir, cfg, stdout, stderr)
+
+	case "check-matrix":
+		return runCheckMatrixCommand(args[1:], rawEnv, repoDir, stdout, stderr)
 
 	case "status":
 		if len(args) > 1 {

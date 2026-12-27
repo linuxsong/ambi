@@ -809,6 +809,15 @@ func TestContentHashNamingWriteAndLoadValidation(t *testing.T) {
 			wantErr: "missing sidecar",
 		},
 		{
+			name: "undeclared_sidecar_in_manifest",
+			mutate: func(_ *testing.T, _ string, m *bundleManifest) []byte {
+				m.Assets[7].GzipBytes = 0
+				b, _ := json.Marshal(m)
+				return b
+			},
+			wantErr: "unexpected sidecar",
+		},
+		{
 			name: "sidecar_size_mismatch",
 			mutate: func(_ *testing.T, _ string, m *bundleManifest) []byte {
 				m.Assets[7].BrotliBytes += 5
@@ -832,4 +841,32 @@ func TestContentHashNamingWriteAndLoadValidation(t *testing.T) {
 		})
 	}
 	_ = prodManifest
+
+	// WriteBundle must refuse to overwrite symlink or directory targets without modifying external files.
+	outsidePath := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outsidePath, []byte("untouched"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		symDir := t.TempDir()
+		if err := os.Symlink(outsidePath, filepath.Join(symDir, "app.wasm")); err != nil {
+			t.Fatal(err)
+		}
+		if err := WriteBundle(symDir, AssembleBundle("Sym", []byte("// exec"), []byte{0x00, 0x61, 0x73, 0x6d})); err == nil || !strings.Contains(err.Error(), "refusing to overwrite non-regular asset app.wasm") {
+			t.Fatalf("WriteBundle(symlink target) = %v, want non-regular refusal", err)
+		}
+		if got, _ := os.ReadFile(outsidePath); string(got) != "untouched" {
+			t.Fatalf("external symlink target was modified: %q", got)
+		}
+		if _, err := os.Stat(filepath.Join(symDir, "index.html")); !os.IsNotExist(err) {
+			t.Fatalf("WriteBundle must fail before writing any earlier asset, err=%v", err)
+		}
+	}
+	dirTarget := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dirTarget, "app.wasm"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteBundle(dirTarget, AssembleBundle("Dir", []byte("// exec"), []byte{0x00, 0x61, 0x73, 0x6d})); err == nil || !strings.Contains(err.Error(), "refusing to overwrite non-regular asset app.wasm") {
+		t.Fatalf("WriteBundle(dir target) = %v, want non-regular refusal", err)
+	}
 }

@@ -1599,7 +1599,10 @@ export function createWasmBootstrapGate() {
 }
 
 export async function compileWasmInWorker(url, signal, deps = {}) {
-  const fetchFn = deps.fetch ?? globalThis.fetch;
+  const fetchFn =
+    deps.fetch !== undefined
+      ? deps.fetch
+      : (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : null);
   const wasmObj = deps.WebAssembly ?? globalThis.WebAssembly;
   if (typeof fetchFn !== "function") {
     throw new Error("fetch unavailable in worker");
@@ -1709,6 +1712,13 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
         signal: wasmAbortCtrl.signal,
         deps: { runtime },
       }).catch((err) => {
+        if (wasmAbortCtrl) {
+          try {
+            wasmAbortCtrl.abort();
+          } catch {
+            // Ignore abort errors during worker boot teardown.
+          }
+        }
         if (runtime) {
           runtime.finishTerminal(1, errMessage(err));
         } else {

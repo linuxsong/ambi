@@ -2878,23 +2878,28 @@ function isSafeRelativeAsset(val) {
 
 export function resolveBundleAssets(doc) {
   const out = { ...DEFAULT_BUNDLE_ASSETS };
-  if (doc && typeof doc.getElementById === "function") {
-    const el = doc.getElementById("ambi-bundle-assets");
-    const raw = el && typeof el.textContent === "string" ? el.textContent : "";
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          for (let i = 0; i < BUNDLE_ASSET_KEYS.length; i += 1) {
-            const key = BUNDLE_ASSET_KEYS[i];
-            if (isSafeRelativeAsset(parsed[key])) {
-              out[key] = parsed[key];
-            }
-          }
-        }
-      } catch {
-        // Fall back to default logical filenames on malformed JSON.
-      }
+  if (!doc || typeof doc.getElementById !== "function") {
+    return Object.freeze(out);
+  }
+  const el = doc.getElementById("ambi-bundle-assets");
+  const raw = el && typeof el.textContent === "string" ? el.textContent : "";
+  if (!raw) {
+    return Object.freeze(out);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    // Fall back to default logical filenames on malformed JSON.
+    return Object.freeze(out);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return Object.freeze(out);
+  }
+  for (let i = 0; i < BUNDLE_ASSET_KEYS.length; i += 1) {
+    const key = BUNDLE_ASSET_KEYS[i];
+    if (isSafeRelativeAsset(parsed[key])) {
+      out[key] = parsed[key];
     }
   }
   return Object.freeze(out);
@@ -5490,6 +5495,7 @@ export function createHostController(env = {}) {
       wasmPrecompile: canPrecompile,
     }, [offscreen]);
     startWasmBootstrap(worker, appWasmURL, canPrecompile);
+    if (finalized || fatalShown) return;
 
     bindInputs();
   }
@@ -5497,7 +5503,15 @@ export function createHostController(env = {}) {
   function handleWasmBootError(targetWorker, err) {
     if (wasmBootPhase !== "loading" || finalized || worker !== targetWorker) return;
     wasmBootPhase = "failed";
+    const ctrl = wasmAbortCtrl;
     wasmAbortCtrl = null;
+    if (ctrl) {
+      try {
+        ctrl.abort();
+      } catch {
+        // Ignore abort errors on failed wasm bootstrap.
+      }
+    }
     const errText = bootErrMessage(err);
     try {
       targetWorker.postMessage({ type: "wasmError", error: errText });

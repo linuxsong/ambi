@@ -2389,6 +2389,7 @@ def run_session_h_5b2_prod_startup(selected: set[str], bin_path: Path, prod_dir:
                 page.goto(prod_proxy.url, wait_until="domcontentloaded")
                 gpu_line = wait_for_marker(page, logs, "SMOKE_5B2_GPU_READY ", timeout_ms=25000)
                 prod_phase = page.evaluate("() => window.__ambiHostController.getState().wasmBootPhase")
+                assert prod_phase == "ready", f"[5B2:{b_name}:prod] unexpected wasmBootPhase={prod_phase!r}"
                 page.set_viewport_size({"width": 662, "height": 480})
                 closed_line = wait_for_marker(page, logs, "SMOKE_H_CLOSED ")
                 assert "gpu_live_js_funcs=0" in closed_line, f"[5B2:{b_name}:prod] {closed_line}"
@@ -2422,7 +2423,8 @@ def run_session_h_5b2_prod_startup(selected: set[str], bin_path: Path, prod_dir:
                 wait_for_marker(page, logs, "SMOKE_5B2_GPU_READY ", timeout_ms=25000, since=reload_mark)
                 page.set_viewport_size({"width": 662, "height": 480})
                 wait_for_marker(page, logs, "SMOKE_OK platform_live_js_funcs=0 gpu_live_js_funcs=0", since=reload_mark)
-                wait_for_terminated(page)
+                reload_term_events, reload_term_calls = wait_for_terminated(page)
+                assert len(reload_term_events) == 1 and reload_term_events[0]["code"] == 0 and reload_term_calls >= 1, (b_name, reload_term_events)
                 counts_after, records_after = prod_proxy.snapshot()
                 unexpected_404s_after = [r for r in records_after if r["status"] == 404 and r["path"] != "/favicon.ico"]
                 assert not unexpected_404s_after, f"[5B2:{b_name}:reload] unexpected 404 responses: {unexpected_404s_after}"
@@ -2441,6 +2443,7 @@ def run_session_h_5b2_prod_startup(selected: set[str], bin_path: Path, prod_dir:
                         browser, prod_proxy.url + "?backend=webgl2", "5B2:chromium:webgl2",
                     )
                     assert "backend=webgl2" in gl2_line, f"[5B2:chromium:webgl2] got {gl2_line}"
+                    assert gl2_phase == "ready", f"[5B2:chromium:webgl2] unexpected wasmBootPhase={gl2_phase!r}"
                     gl2_counts, gl2_records = prod_proxy.snapshot()
                     assert not [r for r in gl2_records if r["status"] == 404 and r["path"] != "/favicon.ico"], gl2_records
                     for pth in core_paths + gl2_paths:
@@ -2451,6 +2454,7 @@ def run_session_h_5b2_prod_startup(selected: set[str], bin_path: Path, prod_dir:
                 # 3. ModeDev lightweight single-fetch check (no-store, count == 1, linked to Q1).
                 dev_proxy.reset()
                 dev_line, dev_phase, _, _ = _drive_session_h_once(browser, dev_proxy.url, f"5B2:{b_name}:dev")
+                assert dev_phase == "ready", f"[5B2:{b_name}:dev] unexpected wasmBootPhase={dev_phase!r}"
                 dev_counts, dev_records = dev_proxy.snapshot()
                 assert not [r for r in dev_records if r["status"] == 404 and r["path"] != "/favicon.ico"], dev_records
                 assert dev_counts.get("/app.wasm", 0) == 1, f"[5B2:{b_name}:dev] /app.wasm count={dev_counts.get('/app.wasm', 0)}, want 1; counts={dev_counts}"

@@ -459,6 +459,7 @@ func cleanupStaleManagedFiles(dir string, desired map[string]bool) error {
 			continue
 		}
 		typ := entry.Type()
+		// DirEntry.Type() == 0 covers regular files and DT_UNKNOWN; Lstat confirms the real mode.
 		if typ == 0 {
 			info, statErr := os.Lstat(filepath.Join(dir, name))
 			if errors.Is(statErr, os.ErrNotExist) {
@@ -491,6 +492,18 @@ func WriteBundle(dir string, files BundleFiles) error {
 		return err
 	}
 	for _, item := range writes {
+		info, statErr := os.Lstat(filepath.Join(dir, item.name))
+		if errors.Is(statErr, os.ErrNotExist) {
+			continue
+		}
+		if statErr != nil {
+			return statErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("ambi-web: refusing to overwrite non-regular asset %s", item.name)
+		}
+	}
+	for _, item := range writes {
 		if err := os.WriteFile(filepath.Join(dir, item.name), item.data, 0o644); err != nil {
 			return err
 		}
@@ -512,13 +525,16 @@ func readOptionalSidecar(dir, name string) ([]byte, error) {
 	return data, nil
 }
 
-func readSidecarChecked(dir, diskName string, expectedLen int) ([]byte, error) {
+func readSidecarChecked(dir, diskName string, expectedLen int, fromManifest bool) ([]byte, error) {
 	if expectedLen < 0 {
 		return nil, fmt.Errorf("ambi-web: negative sidecar size for %s", diskName)
 	}
 	data, err := readOptionalSidecar(dir, diskName)
 	if err != nil {
 		return nil, err
+	}
+	if fromManifest && expectedLen == 0 && len(data) > 0 {
+		return nil, fmt.Errorf("ambi-web: unexpected sidecar %s not declared in manifest", diskName)
 	}
 	if expectedLen > 0 && len(data) == 0 {
 		return nil, fmt.Errorf("ambi-web: missing sidecar %s declared in manifest", diskName)
@@ -529,8 +545,8 @@ func readSidecarChecked(dir, diskName string, expectedLen int) ([]byte, error) {
 	return data, nil
 }
 
-func readBundleSidecars(dir, logicalName, actualName string, gzLen, brLen int, files *BundleFiles) error {
-	gz, err := readSidecarChecked(dir, actualName+".gz", gzLen)
+func readBundleSidecars(dir, logicalName, actualName string, gzLen, brLen int, fromManifest bool, files *BundleFiles) error {
+	gz, err := readSidecarChecked(dir, actualName+".gz", gzLen, fromManifest)
 	if err != nil {
 		return err
 	}
@@ -540,7 +556,7 @@ func readBundleSidecars(dir, logicalName, actualName string, gzLen, brLen int, f
 		}
 		files.Gzip[logicalName] = gz
 	}
-	br, err := readSidecarChecked(dir, actualName+".br", brLen)
+	br, err := readSidecarChecked(dir, actualName+".br", brLen, fromManifest)
 	if err != nil {
 		return err
 	}
@@ -593,7 +609,7 @@ func validateManifestEntry(dir string, entry manifestAsset, seenLogical, seenFil
 	seenFiles[entry.File] = true
 	def.set(files, raw)
 	files.AssetNames[entry.Name] = entry.File
-	return readBundleSidecars(dir, entry.Name, entry.File, entry.GzipBytes, entry.BrotliBytes, files)
+	return readBundleSidecars(dir, entry.Name, entry.File, entry.GzipBytes, entry.BrotliBytes, true, files)
 }
 
 func loadBundleFromManifest(dir string, manifestBytes []byte) (BundleFiles, error) {
@@ -635,7 +651,7 @@ func loadUnmanifestedBundle(dir string) (BundleFiles, error) {
 			return BundleFiles{}, fmt.Errorf("ambi-web: empty bundle asset %s", def.name)
 		}
 		def.set(&files, data)
-		if err := readBundleSidecars(dir, def.name, def.name, 0, 0, &files); err != nil {
+		if err := readBundleSidecars(dir, def.name, def.name, 0, 0, false, &files); err != nil {
 			return BundleFiles{}, err
 		}
 	}

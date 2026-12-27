@@ -4667,8 +4667,30 @@ async function testWebCacheAndParallelBoot5B2(hostMod, workerMod) {
   );
   assert.equal(fCount, 1);
 
+  // 6b. Default globalThis.fetch must stay bound to globalThis; explicit deps.fetch: null fails closed.
+  const origWorkerGlobalFetch = globalThis.fetch;
+  let workerBoundThisOK = false;
+  globalThis.fetch = function workerFetchProbe() {
+    workerBoundThisOK = this === globalThis;
+    return Promise.resolve({ ok: true, status: 200 });
+  };
+  try {
+    const mDefault = await compileWasmInWorker("http://127.0.0.1:8080/app.wasm", null, {
+      WebAssembly: { compileStreaming: async (p) => { await p; return realModule; } },
+    });
+    assert.equal(mDefault, realModule);
+    assert.equal(workerBoundThisOK, true);
+  } finally {
+    globalThis.fetch = origWorkerGlobalFetch;
+  }
+  await assert.rejects(
+    () => compileWasmInWorker("http://127.0.0.1:8080/app.wasm", null, { fetch: null }),
+    /fetch unavailable in worker/,
+  );
+
   // 7. bootWorkerRuntime: parallel imports + gate module/fallback/aborted/error + WebAssembly.instantiate direct instance.
-  const callOrder = [];
+  const startedURLs = [];
+  const deferredImports = new Map();
   const workerAssets = normalizeWorkerAssets(
     {
       gpuExecutor: "./gpu_executor.1111111111111111.mjs",
@@ -4680,6 +4702,8 @@ async function testWebCacheAndParallelBoot5B2(hostMod, workerMod) {
     "http://127.0.0.1:8080/worker.mjs",
   );
   let capturedGPUOpts = null;
+  let runReceivedInst = null;
+  const expectedInstance = await WebAssembly.instantiate(realModule, {});
   const targetGlobal = {};
   const rtBoot = createWorkerRuntime({ post: () => {}, globalObj: targetGlobal });
   const gateMod = createWasmBootstrapGate();
@@ -4691,28 +4715,38 @@ async function testWebCacheAndParallelBoot5B2(hostMod, workerMod) {
     wasmGate: gateMod,
     deps: {
       runtime: rtBoot,
-      importModule: async (u) => {
-        callOrder.push(u);
-        if (u.includes("gpu_executor")) {
-          return {
-            createGPUExecutor: (opts) => {
-              capturedGPUOpts = opts;
-              return { dispose() {} };
-            },
-          };
-        }
-        return {};
+      importModule: (u) => {
+        startedURLs.push(u);
+        return new Promise((resolve) => {
+          deferredImports.set(u, resolve);
+        });
       },
-      createGo: () => ({ importObject: {}, _resume() {}, run: async () => { targetGlobal.__ambiCreateGPUExecutor(); } }),
-      instantiate: async (mod, imp) => {
+      createGo: () => ({
+        importObject: {},
+        _resume() {},
+        run: async (inst) => {
+          runReceivedInst = inst;
+          targetGlobal.__ambiCreateGPUExecutor();
+        },
+      }),
+      instantiate: async (mod) => {
         assert.equal(mod, realModule);
-        return await WebAssembly.instantiate(mod, imp);
+        return expectedInstance;
       },
     },
   });
+  await flushMicrotasks(2);
+  assert.deepEqual(startedURLs, [workerAssets.gpuExecutor, workerAssets.wasmExec]);
+  deferredImports.get(workerAssets.gpuExecutor)({
+    createGPUExecutor: (opts) => {
+      capturedGPUOpts = opts;
+      return { dispose() {} };
+    },
+  });
+  deferredImports.get(workerAssets.wasmExec)({});
   gateMod.resolveModule(realModule);
   await bootP;
-  assert.equal(callOrder.length, 2);
+  assert.equal(runReceivedInst, expectedInstance);
   assert.equal(capturedGPUOpts.forceWebGL2, true);
   assert.equal(typeof capturedGPUOpts.loadWebGL2Executor, "function");
   assert.equal(typeof capturedGPUOpts.loadWebGL2Shaders, "function");

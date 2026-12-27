@@ -1,7 +1,10 @@
 package chart
 
 import (
+	"math"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/linuxsong/ambi/core"
 )
@@ -70,6 +73,14 @@ func (s *Series) Name() string {
 	return s.name
 }
 
+// at returns value i or NaN.
+func (s *Series) at(i int) float64 {
+	if s == nil || i < 0 || i >= len(s.values) {
+		return math.NaN()
+	}
+	return s.values[i]
+}
+
 // Palettes: Tailwind 600 shades on light backgrounds, 400 shades on dark ones.
 var (
 	lightPalette = []core.Color{
@@ -102,4 +113,47 @@ func isDark(th *core.Theme) bool {
 	}
 	c := th.Background.Resolve(th)
 	return 0.2126*c.R+0.7152*c.G+0.0722*c.B < 0.5
+}
+
+// formatValue formats a summary value: up to four decimals, trailing zeros
+// dropped, thousands grouped; "–" when missing.
+func formatValue(v float64) string {
+	return formatValueWithMissing(v, defaultMissingValue)
+}
+
+func formatValueWithMissing(v float64, missing string) string {
+	switch {
+	case math.IsNaN(v):
+		return missing
+	case math.IsInf(v, 1):
+		return "Inf"
+	case math.IsInf(v, -1):
+		return "-Inf"
+	}
+	s := strconv.FormatFloat(v, 'f', 4, 64)
+	s = strings.TrimRight(strings.TrimRight(s, "0"), ".")
+	if s == "-0" {
+		s = "0"
+	}
+	neg := strings.HasPrefix(s, "-")
+	s = strings.TrimPrefix(s, "-")
+	intPart, frac, hasFrac := strings.Cut(s, ".")
+	if len(intPart) > 3 {
+		var b strings.Builder
+		for i, ch := range intPart {
+			if i > 0 && (len(intPart)-i)%3 == 0 {
+				b.WriteByte(',')
+			}
+			b.WriteRune(ch)
+		}
+		intPart = b.String()
+	}
+	s = intPart
+	if hasFrac {
+		s += "." + frac
+	}
+	if neg {
+		s = "-" + s
+	}
+	return s
 }

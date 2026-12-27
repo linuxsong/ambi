@@ -2131,6 +2131,16 @@ async function testTextBridgeDualPaths(mod) {
   assert.equal(ecHost1.style.left, "15px");
   assert.equal(ecHost1.style.width, "100px");
 
+  // R2 P2-1: negative control coordinates clip strictly to the canvas visible rect.
+  canvas._rect = { left: 10, top: 20, width: 640, height: 480 };
+  workerRef.onmessage({ data: { type: "setTextInput", active: true, multiline: false, sessionGen: 1, x: -15, y: -10, w: 100, h: 30, caretX: 5, caretY: 5, caretH: 18 } });
+  assert.equal(ecHost1.style.left, "10px");
+  assert.equal(ecHost1.style.top, "20px");
+  assert.equal(ecHost1.style.width, "85px");
+  assert.equal(ecHost1.style.height, "20px");
+
+  // Restore positive control rect for subsequent bounds/resize assertions.
+  workerRef.onmessage({ data: { type: "setTextInput", active: true, multiline: false, sessionGen: 1, x: 5, y: 6, w: 100, h: 30, caretX: 12, caretY: 8, caretH: 18 } });
   // Resize refreshes bounds using single-direction lastSnap cache.
   canvas._rect = { left: 20, top: 30, width: 700, height: 480 };
   ctrl.handleResize();
@@ -3870,8 +3880,9 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
   ec.emit("compositionend", { timeStamp: 5 });
   assert.equal(editHost.childNodes.filter((n) => n.nodeType === 3)[0]?.nodeValue, "Deferred");
 
-  // R1 P1-5: OS blur while actively composing intercepts textupdate (no non-empty preedit),
-  // clears slot, emits empty preedit, and unfocused compositionstart early-returns.
+  // R1 P1-5 & R2 P1-1: OS blur while actively composing enters COMP_DISCARDED:
+  // refocusing mid-composition drops trailing textupdate/compositionend without commit,
+  // unfocused compositionstart enters COMP_DISCARDED, and normal input resumes after compositionend.
   ec.emit("compositionstart", {});
   osFocused = false;
   const beforeBlurCompTU = posted.length;
@@ -3880,12 +3891,38 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
   assert.equal(ec.text, "");
   assert.equal(new Uint8Array(posted[beforeBlurCompTU])[0], 9);
   assert.equal(new DataView(posted[beforeBlurCompTU]).getUint16(2, true), 0);
+  // Refocus before compositionend: trailing textupdate and compositionend must NOT commit.
+  osFocused = true;
+  const beforeRefocusEC = posted.length;
+  ec.text = "stale-mid";
+  ec.emit("textupdate", { timeStamp: 5.6 });
+  assert.equal(ec.text, "");
+  assert.equal(posted.length, beforeRefocusEC);
+  ec.text = "stale-end";
+  ec.emit("compositionend", { timeStamp: 5.7 });
+  assert.equal(ec.text, "");
+  assert.equal(new Uint8Array(posted[beforeRefocusEC])[0], 9);
+  assert.equal(new DataView(posted[beforeRefocusEC]).getUint16(2, true), 0);
+  // Unfocused compositionstart also enters COMP_DISCARDED and drops post-refocus commit.
+  osFocused = false;
   const beforeBlurStart = posted.length;
   ec.emit("compositionstart", {});
-  ec.text = "leaked";
-  ec.emit("textupdate", { timeStamp: 6 });
-  assert.equal(ec.text, "");
   assert.equal(new Uint8Array(posted[beforeBlurStart])[0], 9);
+  assert.equal(new DataView(posted[beforeBlurStart]).getUint16(2, true), 0);
+  osFocused = true;
+  const beforeAfterBlurStart = posted.length;
+  ec.text = "leaked-after-start";
+  ec.emit("compositionend", { timeStamp: 6.2 });
+  assert.equal(ec.text, "");
+  assert.equal(new Uint8Array(posted[beforeAfterBlurStart])[0], 9);
+  // Normal plain commit resumes cleanly after discarded compositionend returns to COMP_IDLE.
+  const beforeResumeEC = posted.length;
+  ec.text = "Z";
+  ec.emit("textupdate", { timeStamp: 6.5 });
+  assert.equal(new Uint8Array(posted[beforeResumeEC])[0], 10);
+  // Blurred compositionend clears cleanly back to COMP_IDLE.
+  ec.emit("compositionstart", {});
+  osFocused = false;
   ec.text = "leaked2";
   ec.emit("compositionend", { timeStamp: 7 });
   assert.equal(ec.text, "");
@@ -4032,7 +4069,9 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
   assert.equal(cTA.hasAttribute("role"), false); // W3C ARIA in HTML 1.2
   assert.equal(cTA.value, "");
   assert.equal(cTA.childNodes.length, 0);
-  // R1 P1-5: OS blur while composing on C-2 intercepts input(isComposing) and compositionupdate (no non-empty preedit).
+  // R1 P1-5 & R2 P1-1: OS blur while composing on C-2 enters COMP_DISCARDED:
+  // intercepts compositionupdate/input(isComposing), drops post-refocus input/compositionupdate/compositionend,
+  // handles unfocused compositionstart, and resumes normal input after matching compositionend.
   cTA.emit("compositionstart", {});
   cOSFocused = false;
   const beforeCBlurCompUpd = cPosted.length;
@@ -4041,7 +4080,41 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
   assert.equal(cTA.value, "");
   assert.equal(new Uint8Array(cPosted[beforeCBlurCompUpd])[0], 9);
   assert.equal(new DataView(cPosted[beforeCBlurCompUpd]).getUint16(2, true), 0);
+  // Refocus mid-composition: remaining compositionupdate/input/compositionend must NOT commit.
+  cOSFocused = true;
+  const beforeCRefocus = cPosted.length;
+  cTA.value = "stale-c-upd";
+  cTA.emit("compositionupdate", { data: "stale-c-upd", timeStamp: 9.1 });
+  assert.equal(cTA.value, "");
+  assert.equal(cPosted.length, beforeCRefocus);
+  cTA.value = "stale-c-in";
+  cTA.emit("input", { isComposing: false, timeStamp: 9.2 });
+  assert.equal(cTA.value, "");
+  assert.equal(cPosted.length, beforeCRefocus);
+  cTA.value = "stale-c-end";
+  cTA.emit("compositionend", { timeStamp: 9.3 });
+  assert.equal(cTA.value, "");
+  assert.equal(new Uint8Array(cPosted[beforeCRefocus])[0], 9);
+  assert.equal(new DataView(cPosted[beforeCRefocus]).getUint16(2, true), 0);
+  // Unfocused compositionstart enters COMP_DISCARDED and drops post-refocus commit.
+  cOSFocused = false;
+  const beforeCBlurStart = cPosted.length;
   cTA.emit("compositionstart", {});
+  assert.equal(new Uint8Array(cPosted[beforeCBlurStart])[0], 9);
+  cOSFocused = true;
+  const beforeCAfterStart = cPosted.length;
+  cTA.value = "leaked-c-start";
+  cTA.emit("compositionend", { timeStamp: 9.4 });
+  assert.equal(cTA.value, "");
+  assert.equal(new Uint8Array(cPosted[beforeCAfterStart])[0], 9);
+  // Normal commit resumes after COMP_IDLE restored.
+  const beforeCResume = cPosted.length;
+  cTA.value = "Q";
+  cTA.emit("input", { isComposing: false, timeStamp: 9.45 });
+  assert.equal(new Uint8Array(cPosted[beforeCResume])[0], 10);
+  // Blurred composing input(isComposing:true) and plain blurred input/compositionend.
+  cTA.emit("compositionstart", {});
+  cOSFocused = false;
   const beforeCBlurCompIn = cPosted.length;
   cTA.value = "drop-in";
   cTA.emit("input", { isComposing: true, timeStamp: 9.5 });
@@ -4051,7 +4124,6 @@ async function testTextBridgeAriaIsolation4A2(hostMod) {
   cTA.value = "drop";
   cTA.emit("input", { isComposing: false, timeStamp: 10 });
   assert.equal(cTA.value, "");
-  cTA.emit("compositionstart", {});
   cTA.value = "drop2";
   cTA.emit("compositionend", { timeStamp: 11 });
   assert.equal(cTA.value, "");
@@ -4277,18 +4349,26 @@ async function main() {
     ["worker:ax_clear_post", workerCov, workerSource, 'type: "axClear",', "axClear(patchSeq, textBridgeLinkSeq = 0) {"],
     ["worker:ax_announce_post", workerCov, workerSource, 'type: "axAnnounce",', "axAnnounce(message, assertive) {"],
 
-    // New 4A-2 checks (23 anchors, D3612 precise coverage including R1 fixes).
+    // New 4A-2 checks (31 anchors, D3612 precise coverage including R1 & R2 fixes).
     ["host:4a2_shared_parent_container", hostCov, hostSource, "const c = getCanvas();\n  return (c && c.parentNode)", "function resolveSharedParentContainer(getCanvas, getContainer, doc) {", "return (c && c.parentNode)"],
     ["host:4a2_focus_target_strip_hidden", hostCov, hostSource, 'removeAttrCompat(target, "aria-hidden");', "function focusTarget(target) {"],
     ["host:4a2_before_focus_hook", hostCov, hostSource, "onBeforeFocusEditHost?.(nextHost);", "function mountAndSwapEditHost(nextHost, tag, snap, ec, ctrl) {"],
     ["host:4a2_after_focus_hook", hostCov, hostSource, "onAfterFocusEditHost?.(nextHost);", "function mountAndSwapEditHost(nextHost, tag, snap, ec, ctrl) {"],
     ["host:4a2_before_deactivate_hook", hostCov, hostSource, "onBeforeDeactivateEditHost?.(old, oldTag);", "function destroyEditHost(restoreFocus) {"],
     ["host:4a2_ec_host_bounds_sync", hostCov, hostSource, "if (activeHost) {\n        positionEditHost(activeHost, snap, true);\n      }", "function updateBounds(snap) {"],
-    ["host:4a2_ec_textupdate_blur_before_comp", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, ec, activeGen, ev);\n        return;\n      }\n      const raw = String(ec.text ?? \"\");", "function activateEditContext(snap) {", "clearFocusedInputViolation(nextHost, ec, activeGen, ev);"],
-    ["host:4a2_ec_compend_blur_clear", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, ec, activeGen, ev);\n        return;\n      }\n      composing = false;", "function activateEditContext(snap) {", "clearFocusedInputViolation(nextHost, ec, activeGen, ev);"],
-    ["host:4a2_c2_compupdate_blur_clear", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, null, activeGen, ev);\n        return;\n      }\n      const raw = typeof ev?.data === \"string\"", "function activateTextarea(snap) {", "clearFocusedInputViolation(nextHost, null, activeGen, ev);"],
-    ["host:4a2_c2_input_blur_before_comp", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, null, activeGen, ev);\n        return;\n      }\n      const raw = String(nextHost.value ?? \"\");", "function activateTextarea(snap) {", "clearFocusedInputViolation(nextHost, null, activeGen, ev);"],
-    ["host:4a2_c2_compend_blur_clear", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, null, activeGen, ev);\n        return;\n      }\n      composing = false;", "function activateTextarea(snap) {", "clearFocusedInputViolation(nextHost, null, activeGen, ev);"],
+    ["host:4a2_ec_control_clip_canvas", hostCov, hostSource, "if (useControl && rect.width > 0 && rect.height > 0) {\n      minX = Math.max(0, rect.left);", "function positionEditHost(el, snap, useControl = false) {", "minX = Math.max(0, rect.left);"],
+    ["host:4a2_ec_compstart_blur_discard", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, ec, activeGen, ev, COMP_DISCARDED);\n        return;\n      }", "function activateEditContext(snap) {", "COMP_DISCARDED"],
+    ["host:4a2_ec_textupdate_blur_before_comp", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        const nextPhase = compositionPhase !== COMP_IDLE || ev?.isComposing ? COMP_DISCARDED : COMP_IDLE;\n        clearFocusedInputViolation(nextHost, ec, activeGen, ev, nextPhase);\n        return;\n      }", "function activateEditContext(snap) {", "clearFocusedInputViolation(nextHost, ec, activeGen, ev, nextPhase);"],
+    ["host:4a2_ec_textupdate_discarded_drop", hostCov, hostSource, "if (compositionPhase === COMP_DISCARDED) {\n        clearHostSlot(nextHost, ec);\n        return;\n      }", "function activateEditContext(snap) {", "clearHostSlot(nextHost, ec);"],
+    ["host:4a2_ec_compend_blur_clear", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, ec, activeGen, ev, COMP_IDLE);\n        return;\n      }", "function activateEditContext(snap) {", "clearFocusedInputViolation(nextHost, ec, activeGen, ev, COMP_IDLE);"],
+    ["host:4a2_ec_compend_discarded_finish", hostCov, hostSource, "if (compositionPhase === COMP_DISCARDED) {\n        finishDiscardedComposition(nextHost, ec, activeGen, ev);\n        return;\n      }", "function activateEditContext(snap) {", "finishDiscardedComposition(nextHost, ec, activeGen, ev);"],
+    ["host:4a2_c2_compstart_blur_discard", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_DISCARDED);\n        return;\n      }\n      compositionPhase = COMP_ACTIVE;", "function activateTextarea(snap) {", "clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_DISCARDED);"],
+    ["host:4a2_c2_compupdate_blur_clear", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_DISCARDED);\n        return;\n      }\n      if (compositionPhase === COMP_DISCARDED) {\n        clearHostSlot(nextHost, null);\n        return;\n      }\n      const raw = typeof ev?.data === \"string\"", "function activateTextarea(snap) {", "clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_DISCARDED);"],
+    ["host:4a2_c2_compupdate_discarded_drop", hostCov, hostSource, "if (compositionPhase === COMP_DISCARDED) {\n        clearHostSlot(nextHost, null);\n        return;\n      }\n      const raw = typeof ev?.data === \"string\"", "function activateTextarea(snap) {", "clearHostSlot(nextHost, null);"],
+    ["host:4a2_c2_input_blur_before_comp", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        const nextPhase = compositionPhase !== COMP_IDLE || ev?.isComposing ? COMP_DISCARDED : COMP_IDLE;\n        clearFocusedInputViolation(nextHost, null, activeGen, ev, nextPhase);\n        return;\n      }", "function activateTextarea(snap) {", "clearFocusedInputViolation(nextHost, null, activeGen, ev, nextPhase);"],
+    ["host:4a2_c2_input_discarded_drop", hostCov, hostSource, "if (compositionPhase === COMP_DISCARDED) {\n        clearHostSlot(nextHost, null);\n        return;\n      }\n      const raw = String(nextHost.value ?? \"\");", "function activateTextarea(snap) {", "clearHostSlot(nextHost, null);"],
+    ["host:4a2_c2_compend_blur_clear", hostCov, hostSource, "if (!isHostFocused(nextHost)) {\n        clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_IDLE);\n        return;\n      }", "function activateTextarea(snap) {", "clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_IDLE);"],
+    ["host:4a2_c2_compend_discarded_finish", hostCov, hostSource, "if (compositionPhase === COMP_DISCARDED) {\n        finishDiscardedComposition(nextHost, null, activeGen, ev);\n        return;\n      }", "function activateTextarea(snap) {", "finishDiscardedComposition(nextHost, null, activeGen, ev);"],
     ["host:4a2_apply_text_link_reject_invalid", hostCov, hostSource, "if (!isPositiveSafeInt(linkSeq)) return false;", "function applyTextLink(nodeID, linkSeq) {"],
     ["host:4a2_apply_text_link_reject_stale", hostCov, hostSource, "if (linkSeq < appliedTextLinkSeq) return false;", "function applyTextLink(nodeID, linkSeq) {", "return false;"],
     ["host:4a2_suppress_degrade_focused_leaf", hostCov, hostSource, 'if (!setAriaHiddenSafe(el, true, doc)) {\n        removeAttrCompat(el, "role");', "function suppressPlaceholder(rec) {", 'removeAttrCompat(el, "role");'],

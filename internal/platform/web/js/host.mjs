@@ -177,6 +177,9 @@ const SYNC_POLICY_VALID_MASK = 0x01;
 
 const BRIDGE_OFF = 0;
 const BRIDGE_ACTIVE = 1;
+const COMP_IDLE = 0;
+const COMP_ACTIVE = 1;
+const COMP_DISCARDED = 2;
 
 const FIXED_ALLOW_KEYS = new Set(["F5", "F6", "F11", "F12", "Escape", "Esc"]);
 const BROWSER_KEEP_LETTERS = new Set(["r", "t", "w", "n", "l"]);
@@ -2371,7 +2374,7 @@ function createTextBridge(deps) {
   // SSOT row 5: rebuilt per sessionGen with a dedicated AbortController.
   let state = BRIDGE_OFF;
   let sessionGen = 0;
-  let composing = false;
+  let compositionPhase = COMP_IDLE;
   let lastSnap = null;
   const suppressedComposingCodes = new Set();
   let editContext = null;
@@ -2384,7 +2387,7 @@ function createTextBridge(deps) {
       bridgeAbortCtrl.abort();
       bridgeAbortCtrl = null;
     }
-    composing = false;
+    compositionPhase = COMP_IDLE;
     suppressedComposingCodes.clear();
   }
 
@@ -2407,7 +2410,7 @@ function createTextBridge(deps) {
     }
   }
 
-  function clearFocusedInputViolation(host, ec, activeGen, ev) {
+  function clearHostSlot(host, ec) {
     if (ec) {
       try {
         clearEditContextValue(ec);
@@ -2417,8 +2420,21 @@ function createTextBridge(deps) {
     } else if (host) {
       host.value = "";
     }
+  }
+
+  function clearFocusedInputViolation(host, ec, activeGen, ev, nextCompPhase = COMP_IDLE) {
+    clearHostSlot(host, ec);
     clearPendingKey();
-    composing = false;
+    compositionPhase = nextCompPhase;
+    onPasteInvalidate?.();
+    onCompositionEnd?.();
+    sendControl(encodeTextPreedit(activeGen, 0, "", eventTimestampMs(ev)));
+  }
+
+  function finishDiscardedComposition(host, ec, activeGen, ev) {
+    clearHostSlot(host, ec);
+    clearPendingKey();
+    compositionPhase = COMP_IDLE;
     onPasteInvalidate?.();
     onCompositionEnd?.();
     sendControl(encodeTextPreedit(activeGen, 0, "", eventTimestampMs(ev)));
@@ -2496,14 +2512,27 @@ function createTextBridge(deps) {
   }
 
   function positionEditHost(el, snap, useControl = false) {
+    const rect = readCanvasRect();
     const { control, caret } = resolveBounds(snap);
     const box = useControl ? control : caret;
     const vw = Number.isFinite(win?.innerWidth) && win.innerWidth > 0 ? win.innerWidth : Math.max(1, box.x + box.w);
     const vh = Number.isFinite(win?.innerHeight) && win.innerHeight > 0 ? win.innerHeight : Math.max(1, box.y + box.h);
-    const left = clamp(box.x, 0, Math.max(0, vw - 1));
-    const top = clamp(box.y, 0, Math.max(0, vh - 1));
-    const width = Math.max(1, Math.min(box.w, Math.max(1, vw - left)));
-    const height = Math.max(1, Math.min(box.h, Math.max(1, vh - top)));
+    let minX = 0;
+    let minY = 0;
+    let maxX = vw;
+    let maxY = vh;
+    if (useControl && rect.width > 0 && rect.height > 0) {
+      minX = Math.max(0, rect.left);
+      minY = Math.max(0, rect.top);
+      maxX = Math.min(vw, rect.left + rect.width);
+      maxY = Math.min(vh, rect.top + rect.height);
+    }
+    const rightLimit = Math.max(minX, maxX);
+    const bottomLimit = Math.max(minY, maxY);
+    const left = clamp(box.x, minX, Math.max(minX, rightLimit - 1));
+    const top = clamp(box.y, minY, Math.max(minY, bottomLimit - 1));
+    const width = Math.max(1, Math.min(box.x + box.w, rightLimit) - left);
+    const height = Math.max(1, Math.min(box.y + box.h, bottomLimit) - top);
     el.style.left = `${left}px`;
     el.style.top = `${top}px`;
     el.style.width = `${width}px`;
@@ -2594,9 +2623,13 @@ function createTextBridge(deps) {
     const { signal } = ctrl;
     const activeGen = snap.sessionGen;
 
-    ec.addEventListener("compositionstart", () => {
-      if (signal.aborted || state !== BRIDGE_ACTIVE || !isHostFocused(nextHost)) return;
-      composing = true;
+    ec.addEventListener("compositionstart", (ev) => {
+      if (signal.aborted || state !== BRIDGE_ACTIVE) return;
+      if (!isHostFocused(nextHost)) {
+        clearFocusedInputViolation(nextHost, ec, activeGen, ev, COMP_DISCARDED);
+        return;
+      }
+      compositionPhase = COMP_ACTIVE;
       clearPendingKey();
       onPasteInvalidate?.();
     }, { signal });
@@ -2604,11 +2637,16 @@ function createTextBridge(deps) {
     ec.addEventListener("textupdate", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       if (!isHostFocused(nextHost)) {
-        clearFocusedInputViolation(nextHost, ec, activeGen, ev);
+        const nextPhase = compositionPhase !== COMP_IDLE || ev?.isComposing ? COMP_DISCARDED : COMP_IDLE;
+        clearFocusedInputViolation(nextHost, ec, activeGen, ev, nextPhase);
+        return;
+      }
+      if (compositionPhase === COMP_DISCARDED) {
+        clearHostSlot(nextHost, ec);
         return;
       }
       const raw = String(ec.text ?? "");
-      if (composing) {
+      if (compositionPhase === COMP_ACTIVE) {
         const selEnd = typeof ev?.selectionEnd === "number" ? ev.selectionEnd : null;
         sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));
         return;
@@ -2623,10 +2661,14 @@ function createTextBridge(deps) {
     ec.addEventListener("compositionend", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       if (!isHostFocused(nextHost)) {
-        clearFocusedInputViolation(nextHost, ec, activeGen, ev);
+        clearFocusedInputViolation(nextHost, ec, activeGen, ev, COMP_IDLE);
         return;
       }
-      composing = false;
+      if (compositionPhase === COMP_DISCARDED) {
+        finishDiscardedComposition(nextHost, ec, activeGen, ev);
+        return;
+      }
+      compositionPhase = COMP_IDLE;
       onPasteInvalidate?.();
       onCompositionEnd?.();
       const finalText = String(ec.text ?? "");
@@ -2669,14 +2711,18 @@ function createTextBridge(deps) {
     nextHost.addEventListener("beforeinput", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       const inputType = typeof ev?.inputType === "string" ? ev.inputType : "";
-      if (!composing && !ev?.isComposing && inputType !== "" && !TEXTAREA_ALLOWED_INPUT_TYPES.has(inputType)) {
+      if (compositionPhase !== COMP_ACTIVE && !ev?.isComposing && inputType !== "" && !TEXTAREA_ALLOWED_INPUT_TYPES.has(inputType)) {
         if (typeof ev.preventDefault === "function") ev.preventDefault();
       }
     }, { signal });
 
-    nextHost.addEventListener("compositionstart", () => {
-      if (signal.aborted || state !== BRIDGE_ACTIVE || !isHostFocused(nextHost)) return;
-      composing = true;
+    nextHost.addEventListener("compositionstart", (ev) => {
+      if (signal.aborted || state !== BRIDGE_ACTIVE) return;
+      if (!isHostFocused(nextHost)) {
+        clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_DISCARDED);
+        return;
+      }
+      compositionPhase = COMP_ACTIVE;
       clearPendingKey();
       onPasteInvalidate?.();
     }, { signal });
@@ -2684,7 +2730,11 @@ function createTextBridge(deps) {
     nextHost.addEventListener("compositionupdate", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       if (!isHostFocused(nextHost)) {
-        clearFocusedInputViolation(nextHost, null, activeGen, ev);
+        clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_DISCARDED);
+        return;
+      }
+      if (compositionPhase === COMP_DISCARDED) {
+        clearHostSlot(nextHost, null);
         return;
       }
       const raw = typeof ev?.data === "string" ? ev.data : String(nextHost.value ?? "");
@@ -2694,10 +2744,14 @@ function createTextBridge(deps) {
     nextHost.addEventListener("compositionend", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       if (!isHostFocused(nextHost)) {
-        clearFocusedInputViolation(nextHost, null, activeGen, ev);
+        clearFocusedInputViolation(nextHost, null, activeGen, ev, COMP_IDLE);
         return;
       }
-      composing = false;
+      if (compositionPhase === COMP_DISCARDED) {
+        finishDiscardedComposition(nextHost, null, activeGen, ev);
+        return;
+      }
+      compositionPhase = COMP_IDLE;
       onPasteInvalidate?.();
       onCompositionEnd?.();
       const committed = String(nextHost.value ?? "");
@@ -2713,11 +2767,16 @@ function createTextBridge(deps) {
     nextHost.addEventListener("input", (ev) => {
       if (signal.aborted || state !== BRIDGE_ACTIVE) return;
       if (!isHostFocused(nextHost)) {
-        clearFocusedInputViolation(nextHost, null, activeGen, ev);
+        const nextPhase = compositionPhase !== COMP_IDLE || ev?.isComposing ? COMP_DISCARDED : COMP_IDLE;
+        clearFocusedInputViolation(nextHost, null, activeGen, ev, nextPhase);
+        return;
+      }
+      if (compositionPhase === COMP_DISCARDED) {
+        clearHostSlot(nextHost, null);
         return;
       }
       const raw = String(nextHost.value ?? "");
-      if (composing || ev?.isComposing) {
+      if (compositionPhase === COMP_ACTIVE || ev?.isComposing) {
         const selEnd = typeof nextHost.selectionEnd === "number" ? nextHost.selectionEnd : null;
         sendControl(encodeTextPreedit(activeGen, selEnd, raw, eventTimestampMs(ev)));
         return;
@@ -2778,7 +2837,7 @@ function createTextBridge(deps) {
       }
     },
     isActive: () => state === BRIDGE_ACTIVE,
-    isComposing: () => composing,
+    isComposing: () => compositionPhase === COMP_ACTIVE,
     getSessionGen: () => sessionGen,
     hasEditHost: () => activeHost !== null,
     getEditHost: () => activeHost,

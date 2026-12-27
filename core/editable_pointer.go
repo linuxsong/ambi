@@ -176,9 +176,8 @@ func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev Pointer
 	}
 	completed := false
 	defer func() {
-		if !completed && r.editable.drag.active && r.editable.drag.gen == gen {
-			r.stopEditableDrag()
-			r.clearEditableClickRecord()
+		if !completed {
+			r.resetEditableInteraction()
 		}
 	}()
 	r.win.applyEditableSelectionMode(t, target.id, nextSel, nextAff, false, 0, true)
@@ -189,12 +188,6 @@ func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev Pointer
 func (r *inputRouter) isEditableDragPointer(id PointerID, typ PointerType) bool {
 	d := &r.editable.drag
 	return d.active && d.pointerID == id && d.pointerType == typ
-}
-
-func (r *inputRouter) stopEditableDragIfGen(gen uint64) {
-	if r.editable.drag.active && r.editable.drag.gen == gen {
-		r.stopEditableDrag()
-	}
 }
 
 func (r *inputRouter) validateEditableDragAfterCallback(
@@ -488,6 +481,8 @@ func (r *inputRouter) syncEditableEdgeScrollTimerAt(n *RenderNode, winPos Point,
 func (r *inputRouter) rearmEditableEdgeScrollAfterDiscard(now time.Time) {
 	if live := r.resolveLiveEditableForDrag(r.tree(), &r.editable.drag); live != nil {
 		r.syncEditableEdgeScrollTimerAt(live, r.editable.drag.lastPos, now)
+	} else {
+		r.stopEditableDrag()
 	}
 }
 
@@ -557,7 +552,7 @@ func (w *Window) onEditableEdgeScrollTick() {
 	defer func() {
 		r.leaveInputDispatch()
 		if !completed {
-			r.stopEditableDragIfGen(gen)
+			r.resetEditableInteraction()
 		}
 		w.wakeIfNeedsNextFrame()
 	}()

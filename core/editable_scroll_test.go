@@ -735,6 +735,76 @@ func TestEditablePaintViewportCullingAndRangeExtentSlowPath(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("private_multiline_scrolled_padding_mask", func(t *testing.T) {
+		// Neon P2-2: multi-line .Private() EditableText clips by padBox so scrolled glyphs/caret
+		// can enter top/bottom padding; paintEditableTextNode must emit AddPrivateMask(padBox)
+		// and Redacted() must drop all private glyphs while masking the full padBox.
+		st := NewTextFieldState(makeNumberedLines(20))
+		stSL := NewTextFieldState("single-secret")
+		ctrl := NewScrollController()
+		hc := newEditableTestHC(Func(func(*Cx) Element {
+			return Column(
+				EditableText(EditableTextSpec{
+					State:            st,
+					LineLimits:       MultiLine(2, 3),
+					ScrollController: ctrl,
+				}).Private().ID("priv_ed").Style(NewStyle().Width(200).Height(84).PaddingX(8).PaddingY(16).Build()),
+				EditableText(EditableTextSpec{
+					State:      stSL,
+					LineLimits: SingleLine(),
+				}).Private().ID("priv_sl").Style(NewStyle().Width(200).Height(32).PaddingX(6).PaddingY(4).Build()),
+			)
+		}), nil, 260, 180, 1, LayoutDirectionLeftToRight, true)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("priv_ed")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		slID, _ := hc.win.pipeline.tree.lookupByID("priv_sl")
+		slNode := hc.win.pipeline.tree.arena.resolve(slID)
+		hc.Focus(uint64(edID))
+		// Scroll partway (10px) so scrolled text and caret intersect top/bottom 16px padding inside padBox.
+		eb := edNode.bounds
+		hc.SendWheel(corebridge.WheelInput{PositionX: eb.X + 20, PositionY: eb.Y + 20, DeltaY: 10})
+		hc.Settle()
+		if ctrl.Offset().Y <= 0 {
+			t.Fatalf("expected positive scroll offset into padding area, got %v", ctrl.Offset().Y)
+		}
+
+		padBox, contentRect, _ := editablePaddingAndContentRect(edNode)
+		if padBox.Height <= contentRect.Height {
+			t.Fatalf("expected padBox(%+v) strictly taller than contentRect(%+v)", padBox, contentRect)
+		}
+		slContentRect := editableContentRect(slNode)
+		sc := hc.win.pipeline.render.presentedScene()
+		if !sc.HasRedaction() {
+			t.Fatal("private EditableText scene must record redaction")
+		}
+		red := sc.Redacted()
+		if len(red.Glyphs) != 0 {
+			t.Fatalf("Redacted scene leaked %d private glyphs", len(red.Glyphs))
+		}
+		wantPadMask := toSceneRect(padBox)
+		wantSLMask := toSceneRect(slContentRect)
+		foundPadMask, foundSLMask := false, false
+		for _, q := range red.Quads {
+			if q.Fill.R == 0 && q.Fill.G == 0 && q.Fill.B == 0 && q.Fill.A == 1 {
+				if q.Bounds == wantPadMask {
+					foundPadMask = true
+				}
+				if q.Bounds == wantSLMask {
+					foundSLMask = true
+				}
+			}
+		}
+		if !foundPadMask || !foundSLMask {
+			t.Fatalf("Redacted scene missing masks: padBox=%v(%+v) singleContent=%v(%+v); quads=%+v",
+				foundPadMask, wantPadMask, foundSLMask, wantSLMask, red.Quads)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestEditableCaretRevealAndArbitration(t *testing.T) {
@@ -2289,7 +2359,8 @@ func TestEditablePlatformKeysDarwinAndNonDarwin(t *testing.T) {
 		if sel := st.PeekSelection(); sel.Anchor != 3 || visualLineIndex(sel.Focus, st.affinity) != wantLines {
 			t.Fatalf("darwin Opt+Shift+PageDown sel=%+v line=%d, want anchor=3 line=%d", sel, visualLineIndex(sel.Focus, st.affinity), wantLines)
 		}
-		// Non-darwin Shift+End on soft-wrapped line stays on visual line 0 and matches editableLineEdge exact focus & affinity.
+		// Non-darwin Shift+End on LTR soft-wrapped line: independently verify Lines[0].End maps to line 1
+		// for both AffinityStrong and AffinityBefore, so Shift+End lands at PrevGrapheme(Lines[0].End) with AffinityStrong.
 		st.SetText("alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu-nu-xi-omicron-pi-rho-sigma")
 		st.SetSelection(CollapsedSelection(2))
 		hc.Settle()
@@ -2297,28 +2368,39 @@ func TestEditablePlatformKeysDarwinAndNonDarwin(t *testing.T) {
 		if len(para0.Lines) < 2 {
 			t.Fatalf("expected soft-wrapped multi-line paragraph, got %d visual lines", len(para0.Lines))
 		}
-		wantPos, wantAff := editableLineEdge(ec, 2, text.AffinityStrong, true)
+		ltrEnd0 := para0.Lines[0].End
+		wantLTRPos := text.PrevGrapheme(st.PeekText(), ltrEnd0)
 		if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyEnd, Modifiers: ModifierShift}, "linux") {
 			t.Fatal("linux Shift+End on soft-wrapped line must be consumed")
 		}
-		if sel := st.PeekSelection(); sel.Anchor != 2 || sel.Focus != wantPos || st.affinity != wantAff || visualLineIndex(sel.Focus, st.affinity) != 0 {
-			t.Fatalf("linux soft-wrap Shift+End: sel=%+v aff=%v line=%d, want {2 %d} aff=%v line=0",
-				sel, st.affinity, visualLineIndex(sel.Focus, st.affinity), wantPos, wantAff)
+		if sel := st.PeekSelection(); sel.Anchor != 2 || sel.Focus != wantLTRPos || st.affinity != text.AffinityStrong || visualLineIndex(sel.Focus, st.affinity) != 0 {
+			t.Fatalf("linux soft-wrap Shift+End: sel=%+v aff=%v line=%d, want {2 %d} AffinityStrong line=0",
+				sel, st.affinity, visualLineIndex(sel.Focus, st.affinity), wantLTRPos)
 		}
-		// BiDi soft-wrap boundary (LTR prefix + RTL run wrapping to line 1): Shift+End lands at Lines[0].End with AffinityBefore.
-		st.SetText("abcde שלום עולם שלום עולם שלום עולם שלום")
+
+		// Codex P1-3 + Neon P2-1: BiDi soft-wrap boundary (LTR prefix + continuous RTL hyphen run wrapping to line 1):
+		// hard-fail if wrap does not occur; independently prove Lines[0].End maps to line 1 under AffinityStrong
+		// and line 0 under AffinityBefore, then assert Shift+End lands at exact (Lines[0].End, AffinityBefore).
+		st.SetText("abcde שלום-שלום-שלום-שלום-שלום-שלום-שלום-שלום")
 		st.SetSelection(CollapsedSelection(1))
 		hc.Settle()
 		paraBidi, _, _ := ec.blocks.Paragraph(0)
-		if len(paraBidi.Lines) >= 2 {
-			wantBidiPos, wantBidiAff := editableLineEdge(ec, 1, text.AffinityStrong, true)
-			if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyEnd, Modifiers: ModifierShift}, "linux") {
-				t.Fatal("linux BiDi soft-wrap Shift+End must be consumed")
-			}
-			if sel := st.PeekSelection(); sel.Anchor != 1 || sel.Focus != wantBidiPos || st.affinity != wantBidiAff || visualLineIndex(sel.Focus, st.affinity) != 0 {
-				t.Fatalf("linux BiDi soft-wrap Shift+End: sel=%+v aff=%v, want {1 %d} aff=%v on line 0",
-					sel, st.affinity, wantBidiPos, wantBidiAff)
-			}
+		if len(paraBidi.Lines) < 2 {
+			t.Fatalf("expected BiDi soft-wrapped multi-line paragraph, got %d visual line(s)", len(paraBidi.Lines))
+		}
+		bidiEnd0 := paraBidi.Lines[0].End
+		if _, lStrong, _ := ec.blocks.LineOf(bidiEnd0, text.AffinityStrong); lStrong != 1 {
+			t.Fatalf("BiDi soft-wrap precondition failed: LineOf(%d, AffinityStrong) = line %d, want 1", bidiEnd0, lStrong)
+		}
+		if _, lBefore, _ := ec.blocks.LineOf(bidiEnd0, text.AffinityBefore); lBefore != 0 {
+			t.Fatalf("BiDi soft-wrap precondition failed: LineOf(%d, AffinityBefore) = line %d, want 0", bidiEnd0, lBefore)
+		}
+		if !dispatchEditableKeyOS(hc, edID, KeyEvent{Key: KeyEnd, Modifiers: ModifierShift}, "linux") {
+			t.Fatal("linux BiDi soft-wrap Shift+End must be consumed")
+		}
+		if sel := st.PeekSelection(); sel.Anchor != 1 || sel.Focus != bidiEnd0 || st.affinity != text.AffinityBefore || visualLineIndex(sel.Focus, st.affinity) != 0 {
+			t.Fatalf("linux BiDi soft-wrap Shift+End: sel=%+v aff=%v line=%d, want {1 %d} AffinityBefore line=0",
+				sel, st.affinity, visualLineIndex(sel.Focus, st.affinity), bidiEnd0)
 		}
 
 		// Stale !hasFreshBlocks() PageDown/PageUp & Up/Down nil-safe fallbacks + scrollEditableViewportBy non-scrollable early return + fallback editablePageHeight.
@@ -2349,6 +2431,57 @@ func TestEditablePlatformKeysDarwinAndNonDarwin(t *testing.T) {
 		}
 		if outerCtrl.Offset().Y != 0 {
 			t.Fatalf("outer ScrollView must not scroll on editable keys, got %v", outerCtrl.Offset().Y)
+		}
+	})
+
+	t.Run("editable_line_edge_table", func(t *testing.T) {
+		// Independent literal table-driven verification of editableLineEdge across all 4 boundary classes:
+		// hard break, paragraph end, LTR soft wrap, and BiDi soft wrap.
+		cases := []struct {
+			name      string
+			text      string
+			pos       int
+			toEnd     bool
+			wantAff   text.Affinity
+			wantExact int // >= 0 for exact literal byte offset; -1 for soft-wrap derived from Lines[0].End
+			softPrev  bool
+		}{
+			{name: "hard_break_end", text: "first line\nsecond line", pos: 2, toEnd: true, wantAff: text.AffinityStrong, wantExact: 10},
+			{name: "hard_break_line1_start", text: "first line\nsecond line", pos: 15, toEnd: false, wantAff: text.AffinityStrong, wantExact: 11},
+			{name: "paragraph_end", text: "single para", pos: 3, toEnd: true, wantAff: text.AffinityStrong, wantExact: 11},
+			{name: "ltr_soft_wrap_end", text: "alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu-nu-xi-omicron-pi-rho-sigma", pos: 2, toEnd: true, wantAff: text.AffinityStrong, wantExact: -1, softPrev: true},
+			{name: "bidi_soft_wrap_end", text: "abcde שלום-שלום-שלום-שלום-שלום-שלום-שלום-שלום", pos: 1, toEnd: true, wantAff: text.AffinityBefore, wantExact: -1, softPrev: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				st := NewTextFieldState(tc.text)
+				hc := newEditableTestHC(Func(func(*Cx) Element {
+					return EditableText(EditableTextSpec{
+						State:      st,
+						LineLimits: MultiLine(3, 4),
+					}).ID("ed").Style(NewStyle().Width(220).Height(80).Build())
+				}), nil, 300, 160, 1, LayoutDirectionLeftToRight, true)
+				defer hc.Close()
+
+				edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+				ec := hc.win.pipeline.tree.arena.resolve(edID).editableCold()
+				wantPos := tc.wantExact
+				if wantPos < 0 {
+					p0, _, _ := ec.blocks.Paragraph(0)
+					if len(p0.Lines) < 2 {
+						t.Fatalf("%s: expected >= 2 wrapped visual lines, got %d", tc.name, len(p0.Lines))
+					}
+					wantPos = p0.Lines[0].End
+					if tc.softPrev {
+						wantPos = text.PrevGrapheme(tc.text, wantPos)
+					}
+				}
+				gotPos, gotAff := editableLineEdge(ec, tc.pos, text.AffinityStrong, tc.toEnd)
+				if gotPos != wantPos || gotAff != tc.wantAff {
+					t.Fatalf("%s: editableLineEdge(%d, toEnd=%v) = (%d, %v), want (%d, %v)",
+						tc.name, tc.pos, tc.toEnd, gotPos, gotAff, wantPos, tc.wantAff)
+				}
+			})
 		}
 	})
 }

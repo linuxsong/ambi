@@ -7,6 +7,7 @@ import (
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/text"
 )
 
 func sendEditMouseDown(hc *headlessCore, pos Point, mods Modifiers, clicks int) {
@@ -235,6 +236,67 @@ func TestEditablePointerHitMultiClickAndDragSelection(t *testing.T) {
 		}
 		if a, z := editableUnitRange("abc def", 2, false, editableSelectParagraph); a != 0 || z != 7 {
 			t.Fatalf("single-line paragraph range = (%d,%d), want (0,7)", a, z)
+		}
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("short_move_within_4px_clears_lastClick", func(t *testing.T) {
+		// Independently verify editable_pointer.go:238-240 (nextSel != state.sel clears lastClick)
+		// with total pointer travel <= 4px (distSq <= doubleClickMaxDistSq) so L224 distance guard does NOT fire.
+		st := NewTextFieldState("hello world")
+		hc := newManualClockEditableHC(Func(func(*Cx) Element {
+			return EditableText(EditableTextSpec{
+				State:      st,
+				LineLimits: MultiLine(2, 3),
+			}).ID("ed").Style(NewStyle().Width(240).Height(70).Padding(4).Build())
+		}), 300, 140, 1)
+		defer hc.Close()
+
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		ec := edNode.editableCold()
+		_, contentRect, pad := editablePaddingAndContentRect(edNode)
+		wb, _ := nodeWindowBounds(hc.win.pipeline.tree, edNode)
+		contentX := contentRect.X + (wb.X - edNode.bounds.X)
+		padBox, _, _ := editablePaddingAndContentRect(edNode)
+		textOriginY := padBox.Y + (wb.Y - edNode.bounds.Y) + pad[0]
+		scale := normalizeScale(hc.win.pipeline.tree.presentedScale)
+		shiftFn := ec.lineShiftFunc(max(contentRect.Width, 0), scale)
+		caret0Px, caret0YPx := ec.blocks.Caret(0, text.AffinityStrong, shiftFn)
+		caret1Px, _ := ec.blocks.Caret(1, text.AffinityStrong, shiftFn)
+		// Hit-testing splits at the midpoint of glyph 0 ("h"), so +/-1.5px across midpoint
+		// crosses from offset 0 to offset 1 within 3px (distSq=9 <= doubleClickMaxDistSq=16).
+		midX := contentX + (caret0Px+caret1Px)/(2*scale)
+		y := textOriginY + caret0YPx/scale + 4
+
+		startPt := Point{X: midX - 1.5, Y: y}
+		endPt := Point{X: midX + 1.5, Y: y}
+		if d2 := distSq(endPt, startPt); d2 > doubleClickMaxDistSq {
+			t.Fatalf("test setup travel distSq=%v must stay <= doubleClickMaxDistSq(%v)", d2, doubleClickMaxDistSq)
+		}
+
+		hc.Advance(600 * time.Millisecond)
+		sendEditMouseDown(hc, startPt, ModifierNone, 0)
+		selAfterDown := st.PeekSelection()
+		if hc.win.input.editable.lastClick.count != 1 {
+			t.Fatalf("expected lastClick.count == 1 after down, got %d", hc.win.input.editable.lastClick.count)
+		}
+		sendEditMouseMove(hc, endPt)
+		if st.PeekSelection() == selAfterDown || st.PeekSelection().Collapsed() {
+			t.Fatalf("3px cross-boundary drag must change selection: down=%+v now=%+v", selAfterDown, st.PeekSelection())
+		}
+		if hc.win.input.editable.lastClick.count != 0 {
+			t.Fatalf("selection change within 4px must clear editable.lastClick, got %+v", hc.win.input.editable.lastClick)
+		}
+		sendEditMouseUp(hc, endPt)
+		hc.Advance(100 * time.Millisecond)
+		sendEditMouseDown(hc, endPt, ModifierNone, 0)
+		sendEditMouseUp(hc, endPt)
+		if !st.PeekSelection().Collapsed() {
+			t.Fatalf("click within 500ms after <=4px selection drag must stay collapsed, got %+v", st.PeekSelection())
 		}
 		hc.Settle()
 		if err := hc.VerifyIncremental(); err != nil {
@@ -744,6 +806,18 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 						case "down_panic":
 							selAction = ""
 							panic("down-boom")
+						case "begin_replace_and_panic":
+							selAction = ""
+							edID2, _ := hc.win.pipeline.tree.lookupByID("ed")
+							edN2 := hc.win.pipeline.tree.arena.resolve(edID2)
+							eb2 := edN2.bounds
+							hc.win.input.stopEditableDrag()
+							hc.win.input.beginEditablePointerGesture(edN2, PointerEvent{
+								Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+								Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary,
+								Position: Point{X: eb2.X + 12, Y: eb2.Y + 12},
+							}, 0)
+							panic("begin-replace-boom")
 						case "replace_drag_same_node":
 							selAction = ""
 							edID2, _ := hc.win.pipeline.tree.lookupByID("ed")
@@ -755,6 +829,18 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 								Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary,
 								Position: Point{X: eb2.X + 12, Y: eb2.Y + 12},
 							}, 0)
+						case "tick_replace_and_panic":
+							selAction = ""
+							edID2, _ := hc.win.pipeline.tree.lookupByID("ed")
+							edN2 := hc.win.pipeline.tree.arena.resolve(edID2)
+							eb2 := edN2.bounds
+							hc.win.input.stopEditableDrag()
+							hc.win.input.beginEditablePointerGesture(edN2, PointerEvent{
+								Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+								Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary,
+								Position: Point{X: eb2.X + 12, Y: eb2.Y + 12},
+							}, 0)
+							panic("tick-replace-boom")
 						case "capture_and_restart":
 							selAction = ""
 							btnID, _ := hc.win.pipeline.tree.lookupByID("cap_btn")
@@ -826,6 +912,34 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Position: btnPt})
 		if cur, ok := resolveWindowCursor(hc.win); !ok || cur == CursorText {
 			t.Fatalf("cursor after down panic rollback over button must not force CursorText, got cur=%v ok=%v", cur, ok)
+		}
+
+		// A2b. Codex P1-1: begin callback stops gen1 -> starts replacement gen2 -> panics ->
+		// unconditional resetEditableInteraction tears down gen2, timer, lastClick & cursor.
+		st.SetSelection(CollapsedSelection(0))
+		hc.Settle()
+		selAction = "begin_replace_and_panic"
+		beginRepPanicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					beginRepPanicked = true
+				}
+			}()
+			sendEditMouseDown(hc, pt2, ModifierNone, 0)
+		}()
+		hc.Frame()
+		hc.Advance(40 * time.Millisecond)
+		if !beginRepPanicked || hc.win.input.editable.drag.active || hc.win.input.editable.lastClick.count != 0 ||
+			hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatalf("begin replace+panic rollback failed: panicked=%v active=%v clicks=%d hasTimer=%v",
+				beginRepPanicked, hc.win.input.editable.drag.active, hc.win.input.editable.lastClick.count,
+				hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey))
+		}
+		sendEditMouseUp(hc, btnPt)
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Position: btnPt})
+		if cur, ok := resolveWindowCursor(hc.win); !ok || cur == CursorText {
+			t.Fatalf("cursor after begin replace+panic over button must not force CursorText, got cur=%v ok=%v", cur, ok)
 		}
 
 		// A3. Reentrant replacement drag gen2 started inside OnSelectionChange on same node must NOT be killed by old gen1 return (P1-1).
@@ -1005,6 +1119,45 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 				panicked, hc.win.input.editable.drag.active, hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey))
 		}
 		sendEditMouseUp(hc, belowPt)
+
+		// F4. Codex P1-1: tick callback stops gen1 -> starts replacement gen2 -> panics ->
+		// unconditional resetEditableInteraction tears down gen2, timer, lastClick & cursor.
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		sendEditMouseMove(hc, belowPt)
+		selAction = "tick_replace_and_panic"
+		tickRepPanicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					tickRepPanicked = true
+				}
+			}()
+			hc.Advance(80 * time.Millisecond)
+		}()
+		hc.Frame()
+		if !tickRepPanicked || hc.win.input.editable.drag.active || hc.win.input.editable.lastClick.count != 0 ||
+			hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatalf("tick replace+panic rollback failed: panicked=%v active=%v clicks=%d hasTimer=%v",
+				tickRepPanicked, hc.win.input.editable.drag.active, hc.win.input.editable.lastClick.count,
+				hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey))
+		}
+		sendEditMouseUp(hc, btnPt)
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Position: btnPt})
+		if cur, ok := resolveWindowCursor(hc.win); !ok || cur == CursorText {
+			t.Fatalf("cursor after tick replace+panic over button must not force CursorText, got cur=%v ok=%v", cur, ok)
+		}
+
+		// F5. Neon P2-3: rearmEditableEdgeScrollAfterDiscard stops stale drag when resolveLiveEditableForDrag returns nil.
+		sendEditMouseDown(hc, pt1, ModifierNone, 0)
+		sendEditMouseMove(hc, belowPt)
+		st.SetText("mutated-stale-before-budget-discard")
+		hc.win.input.rearmEditableEdgeScrollAfterDiscard(hc.win.currentNow())
+		if hc.win.input.editable.drag.active || hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("rearmEditableEdgeScrollAfterDiscard must stop stale drag and disarm timer")
+		}
+		sendEditMouseUp(hc, belowPt)
+		st.SetText("alpha beta\n" + makeNumberedLines(25))
+		hc.Settle()
 
 		// G. Teardown paths: handleFullCancel, handleSingleButtonCancel, abortDragOnMovePanic (even with missing session),
 		// retireForFlushAbort, and direct onEditableEdgeScrollTick stale/inactive/disarm guards.

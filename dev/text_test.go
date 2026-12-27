@@ -1,6 +1,7 @@
 package dev_test
 
 import (
+	"bytes"
 	"fmt"
 	"runtime"
 	"strings"
@@ -319,6 +320,102 @@ func TestHeadlessEditableMultiLineScrollPointerAndKeys(t *testing.T) {
 	}
 
 	if err := h.VerifyIncremental(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHeadlessPrivateMultiLineEditableScrolledRedactedScreenshot(t *testing.T) {
+	// Neon P2-2: Multi-line .Private() EditableText scrolled into top/bottom padding must mask
+	// the entire padBox with zero chromatic glyph leakage across distinct secret contents.
+	build := func(secret string) *dev.Headless {
+		var b strings.Builder
+		for i := range 20 {
+			fmt.Fprintf(&b, "%s-%02d\n", secret, i)
+		}
+		st := core.NewTextFieldState(b.String())
+		ctrl := core.NewScrollController()
+		root := core.Div().Style(core.NewStyle().Background(core.RGB(0xffffff)).Padding(12).Width(260).Height(140).Build()).Child(
+			core.EditableText(core.EditableTextSpec{
+				State:            st,
+				LineLimits:       core.MultiLine(2, 3),
+				ScrollController: ctrl,
+			}).Private().ID("priv-ml").Style(core.NewStyle().
+				Width(200).Height(84).PaddingX(8).PaddingY(16).
+				TextColor(core.RGB(0xff0000)).Background(core.RGB(0xffffff)).Build()),
+		)
+		h := dev.NewHeadless(root, dev.WithSize(260, 140), dev.WithScale(1), dev.WithVerifyIncremental(true))
+		info, err := dev.Inspect(h, "priv-ml")
+		if err != nil {
+			h.Close()
+			t.Fatalf("Inspect(priv-ml): %v", err)
+		}
+		// Focus and scroll 10px so text glyphs & caret enter the 16px top/bottom padding inside padBox.
+		h.SendPointer(core.PointerEvent{
+			Phase:     core.PointerDown,
+			Type:      core.PointerMouse,
+			PointerID: core.MousePointerID,
+			Button:    core.PointerButtonPrimary,
+			Position:  core.Point{X: info.Bounds.X + 20, Y: info.Bounds.Y + 24},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase:     core.PointerUp,
+			Type:      core.PointerMouse,
+			PointerID: core.MousePointerID,
+			Button:    core.PointerButtonPrimary,
+			Position:  core.Point{X: info.Bounds.X + 20, Y: info.Bounds.Y + 24},
+		})
+		h.Scroll(info.Bounds.X+20, info.Bounds.Y+24, 0, 10)
+		h.Settle()
+		if ctrl.Offset().Y <= 0 {
+			h.Close()
+			t.Fatalf("expected positive scroll offset into padding, got %v", ctrl.Offset().Y)
+		}
+		return h
+	}
+
+	h1 := build("SECRETAAA111")
+	defer h1.Close()
+	h2 := build("SECRETZZZ999")
+	defer h2.Close()
+
+	red1, err := h1.ScreenshotRedacted()
+	if err != nil {
+		t.Fatalf("h1.ScreenshotRedacted: %v", err)
+	}
+	red2, err := h2.ScreenshotRedacted()
+	if err != nil {
+		t.Fatalf("h2.ScreenshotRedacted: %v", err)
+	}
+	if !bytes.Equal(red1.Pix, red2.Pix) {
+		t.Fatal("redacted screenshots differed between two distinct scrolled multi-line secrets")
+	}
+	for y := range red1.Bounds().Dy() {
+		for x := range red1.Bounds().Dx() {
+			p := red1.RGBAAt(x, y)
+			if int(p.R) > int(p.G)+20 || int(p.B) > int(p.G)+20 {
+				t.Fatalf("secret red pixel leaked at (%d,%d): %+v", x, y, p)
+			}
+		}
+	}
+	info, err := dev.Inspect(h1, "priv-ml")
+	if err != nil {
+		t.Fatalf("Inspect(priv-ml): %v", err)
+	}
+	// Verify top & bottom padding strips inside padBox are masked black (zero leakage).
+	for _, sample := range []struct {
+		name string
+		x, y int
+	}{
+		{"top_padding", int(info.Bounds.X) + 20, int(info.Bounds.Y) + 4},
+		{"content_mid", int(info.Bounds.X) + 20, int(info.Bounds.Y + info.Bounds.Height/2)},
+		{"bottom_padding", int(info.Bounds.X) + 20, int(info.Bounds.Y+info.Bounds.Height) - 4},
+	} {
+		p := red1.RGBAAt(sample.x, sample.y)
+		if p.R != 0 || p.G != 0 || p.B != 0 || p.A != 255 {
+			t.Fatalf("%s (%d,%d) expected solid black private mask, got %+v", sample.name, sample.x, sample.y, p)
+		}
+	}
+	if err := h1.VerifyIncremental(); err != nil {
 		t.Fatal(err)
 	}
 }

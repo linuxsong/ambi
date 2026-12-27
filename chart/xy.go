@@ -1374,18 +1374,18 @@ func (m *model) describe() string {
 }
 
 var (
-	chartRootFillStyle      = core.NewStyle().Gap(6).WidthFull().MinWidth(0).Grow(1).MinHeight(0).Build()
-	chartRootBaseStyle      = core.NewStyle().Gap(6).WidthFull().MinWidth(0).Shrink(0).Build()
-	chartRootDefaultHStyle  = core.NewStyle().Gap(6).WidthFull().MinWidth(0).Shrink(0).Height(200).Build()
-	chartRootSparkHStyle    = core.NewStyle().Gap(6).WidthFull().MinWidth(0).Shrink(0).Height(24).Build()
-	chartTitleStyle         = core.NewStyle().FontSize(13).FontWeight(core.Semibold).Truncate().Build()
-	chartBodyStyle        = core.NewStyle().Gap(12).Grow(1).MinHeight(0).Build()
-	chartCanvasStyle      = core.NewStyle().Grow(1).MinWidth(0).MinHeight(0).Build()
-	legendVerticalStyle   = core.NewStyle().Gap(4).Shrink(0).JustifyContent(core.Center).MaxWidth(200).Build()
-	legendHorizontalStyle = core.NewStyle().Gap(4).Shrink(0).FlexWrap().GapX(14).PaddingX(4).Build()
-	legendItemRowStyle    = core.NewStyle().Gap(6).AlignItems(core.Center).MinWidth(0).Build()
-	legendSwatchBaseStyle = core.NewStyle().Width(10).Height(10).Radius(2).Shrink(0).Build()
-	legendTextStyle       = core.NewStyle().FontSize(12).TextColor(core.ColorTextMuted).Truncate().Build()
+	chartRootFillStyle     = core.NewStyle().Gap(6).WidthFull().MinWidth(0).Grow(1).MinHeight(0).Build()
+	chartRootBaseStyle     = core.NewStyle().Gap(6).WidthFull().MinWidth(0).Shrink(0).Build()
+	chartRootDefaultHStyle = core.NewStyle().Gap(6).WidthFull().MinWidth(0).Shrink(0).Height(200).Build()
+	chartRootSparkHStyle   = core.NewStyle().Gap(6).WidthFull().MinWidth(0).Shrink(0).Height(24).Build()
+	chartTitleStyle        = core.NewStyle().FontSize(13).FontWeight(core.Semibold).Truncate().Build()
+	chartBodyStyle         = core.NewStyle().Row().AlignItems(core.Stretch).Gap(12).Grow(1).MinHeight(0).Build()
+	chartCanvasStyle       = core.NewStyle().Grow(1).MinWidth(0).MinHeight(0).Build()
+	legendVerticalStyle    = core.NewStyle().Gap(4).Shrink(0).JustifyContent(core.Center).MaxWidth(200).Build()
+	legendHorizontalStyle  = core.NewStyle().Gap(4).Shrink(0).FlexWrap().GapX(14).PaddingX(4).Build()
+	legendItemRowStyle     = core.NewStyle().Gap(6).AlignItems(core.Center).MinWidth(0).Build()
+	legendSwatchBaseStyle  = core.NewStyle().Width(10).Height(10).Radius(2).Shrink(0).Build()
+	legendTextStyle        = core.NewStyle().FontSize(12).TextColor(core.ColorTextMuted).Truncate().Build()
 )
 
 func (m *model) buildView() core.Element {
@@ -1417,7 +1417,7 @@ func (m *model) buildView() core.Element {
 		m.draw(s, p)
 	}).Style(chartCanvasStyle)
 
-	body := core.Row(canvas).Style(chartBodyStyle)
+	body := core.Div(canvas).Style(chartBodyStyle)
 	var lg core.Element
 	if m.legend != NoLegend {
 		lg = buildReadOnlyLegend(m.series, m.legend == Right)

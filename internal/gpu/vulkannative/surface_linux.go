@@ -463,12 +463,23 @@ func (d *Device) ConfigureSurface(surface webgpu.Surface, cfg webgpu.SurfaceConf
 	}
 	compAlpha, reason, compatOK := validateSurfaceCapsCompatibility(q, cfg.Format, cfg.Usage, cfg.AlphaMode)
 	if !compatOK {
+		// Reconfiguring with the same (format, usage, alpha) shape (for example
+		// deferred reconfigurePending in gpu.Surface) degrades only this surface
+		// to surfaceLost on capability loss instead of faulting the whole device.
+		if s.configured && cfg.Format == s.cfgFormat && cfg.Usage == s.cfgUsage && cfg.AlphaMode == s.cfgAlpha {
+			d.retireActiveBundleLocked(s)
+			if d.unusableLocked() {
+				return
+			}
+			s.state = surfaceLost
+			return
+		}
 		d.failValidation("ConfigureSurface %s", reason)
 		return
 	}
 
 	d.retireActiveBundleLocked(s)
-	if d.submitRing.wsiOrphaned || d.submitRing.completerOrphaned {
+	if d.unusableLocked() {
 		return
 	}
 	s.configured = true
@@ -807,6 +818,9 @@ func (d *Device) tryRecoverSurfaceLocked(s *surfaceRes) (webgpu.SurfaceStatus, b
 	vkFmt, _, ok := toVKTextureFormat(s.cfgFormat)
 	if !ok {
 		d.retireActiveBundleLocked(s)
+		if d.unusableLocked() {
+			return webgpu.SurfaceStatusError, false
+		}
 		s.state = surfaceLost
 		return webgpu.SurfaceStatusLost, false
 	}
@@ -814,11 +828,14 @@ func (d *Device) tryRecoverSurfaceLocked(s *surfaceRes) (webgpu.SurfaceStatus, b
 	if !compatOK {
 		// Recovery capability loss marks only this surface lost without faulting the device.
 		d.retireActiveBundleLocked(s)
+		if d.unusableLocked() {
+			return webgpu.SurfaceStatusError, false
+		}
 		s.state = surfaceLost
 		return webgpu.SurfaceStatusLost, false
 	}
 	d.retireActiveBundleLocked(s)
-	if d.submitRing.wsiOrphaned || d.submitRing.completerOrphaned {
+	if d.unusableLocked() {
 		return webgpu.SurfaceStatusError, false
 	}
 	status := d.buildAndInstallBundleLocked(s, q.caps, actualW, actualH, vkFmt, s.cfgFormat, s.cfgUsage, compAlpha)

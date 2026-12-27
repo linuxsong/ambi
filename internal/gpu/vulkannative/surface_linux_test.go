@@ -475,6 +475,33 @@ func TestSurfaceCreateCapsAndConfigure(t *testing.T) {
 		if dev.Fault() != nil || s.state != surfaceLost {
 			t.Fatalf("SURFACE_LOST race: fault=%v state=%d", dev.Fault(), s.state)
 		}
+
+		// D4641 same-shape reconfigure with degraded caps degrades only this surface to surfaceLost (0 fault);
+		// mismatched shape still calls failValidation.
+		fake.failCreateSwapchain = vkSuccess
+		s.state = surfaceUnconfigured
+		fake.surfaceCaps.supportedUsageFlags = vkImageUsageColorAttachmentBit | vkImageUsageTransferSrcBit
+		dev.ConfigureSurface(surf, webgpu.SurfaceConfiguration{
+			Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource, Width: 64, Height: 64, AlphaMode: webgpu.AlphaModeOpaque,
+		})
+		if dev.Fault() != nil || s.state != surfaceReady || s.activeBundle == nil {
+			t.Fatalf("pre-degrade configure failed: fault=%v state=%d bundle=%v", dev.Fault(), s.state, s.activeBundle)
+		}
+		fake.surfaceCaps.supportedUsageFlags = vkImageUsageColorAttachmentBit
+		dev.ConfigureSurface(surf, webgpu.SurfaceConfiguration{
+			Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource, Width: 96, Height: 72, AlphaMode: webgpu.AlphaModeOpaque,
+		})
+		if dev.Fault() != nil || dev.DeviceLost() || s.state != surfaceLost || s.activeBundle != nil {
+			t.Fatalf("same-shape degraded caps must mark surfaceLost without device fault: fault=%v lost=%v state=%d bundle=%v",
+				dev.Fault(), dev.DeviceLost(), s.state, s.activeBundle)
+		}
+		s.state = surfaceUnconfigured
+		dev.ConfigureSurface(surf, webgpu.SurfaceConfiguration{
+			Format: webgpu.TextureFormatRGBA8Unorm, Usage: webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource, Width: 96, Height: 72, AlphaMode: webgpu.AlphaModeOpaque,
+		})
+		if dev.Fault() == nil {
+			t.Fatal("different-shape degraded caps must still call failValidation")
+		}
 	})
 }
 
@@ -1039,7 +1066,8 @@ func TestSubmitWSIInjectionPresentAndTeardownOrder(t *testing.T) {
 		dev.ReleaseTexture(tex3)
 		dev.ReleaseBuffer(dstBuf)
 
-		// 4. presentCB alloc failure AFTER sealPendingTransferLocked succeeds must release sealed transfer CB.
+		// 4. presentCB alloc failure AFTER sealPendingTransferLocked succeeds with non-empty sealed.refs
+		// must release both sealed transfer CB and its retained refs.
 		sTmp := dev.handles[uint64(surf1)].(*surfaceRes)
 		sTmp.state = surfaceUnconfigured
 		dev.ConfigureSurface(surf1, webgpu.SurfaceConfiguration{
@@ -1049,14 +1077,28 @@ func TestSubmitWSIInjectionPresentAndTeardownOrder(t *testing.T) {
 		})
 		tex4, _ := dev.CurrentTexture(surf1)
 		dst4 := dev.CreateBuffer(webgpu.BufferDescriptor{Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead, Size: 256})
+		offWriteTex := dev.CreateTexture(webgpu.TextureDescriptor{
+			Usage:  webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding,
+			Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
+			Format: webgpu.TextureFormatRGBA8Unorm,
+		})
 		enc4 := dev.CreateCommandEncoder()
 		dev.CopyTextureToBuffer(enc4, webgpu.TextureCopy{Texture: tex4}, webgpu.BufferCopy{Buffer: dst4, Layout: webgpu.TextureDataLayout{BytesPerRow: 256}}, webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
 		cmd4 := dFinishAndRelease(t, dev, enc4)
 		dev.submitRing.freeCBs = nil
 		freeBefore := fake.freeCBCalls
 		fake.allocCBCalls = 0
-		fake.failAllocCBN = 2 // #1 transferCB succeeds, #2 presentCB fails
+		fake.failAllocCBN = 2 // #1 WriteTexture pendingTransfer CB succeeds, #2 presentCB fails
 		fake.failAllocCB = vkErrorOutOfHostMemory
+		dev.WriteTexture(
+			webgpu.TextureCopy{Texture: offWriteTex},
+			make([]byte, 4*4*4),
+			webgpu.TextureDataLayout{BytesPerRow: 16},
+			webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
+		)
+		if len(dev.pendingTransfer.refs) == 0 {
+			t.Fatal("expected non-empty pendingTransfer.refs after WriteTexture")
+		}
 		dev.Submit(cmd4)
 		fake.failAllocCBN = 0
 		fake.failAllocCB = vkSuccess
@@ -1066,6 +1108,8 @@ func TestSubmitWSIInjectionPresentAndTeardownOrder(t *testing.T) {
 		if dev.Fault() == nil || sTmp.state != surfaceNeedRecreate || dev.hasPendingTransferLocked() {
 			t.Fatalf("presentCB alloc fail mismatch: fault=%v state=%d pending=%v", dev.Fault(), sTmp.state, dev.hasPendingTransferLocked())
 		}
+		resetDeviceHealthyForTest(dev)
+		dev.ReleaseTexture(offWriteTex)
 		resetDeviceHealthyForTest(dev)
 		// Hit presentCB begin/end failure directly to verify CB free and error latch.
 		cmd4Ptr := dev.handles[uint64(cmd4)].(*cmdBufRes)
@@ -1416,6 +1460,64 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 			}
 			devF.ReleaseSurface(surfF)
 			devF.Close()
+		}
+
+		// R2 P1-1: retireActiveBundleLocked triggering DEVICE_LOST must abort callers via unusableLocked()
+		// without recreating a swapchain or overwriting s.state to surfaceLost.
+		for _, path := range []string{"configure_normal", "configure_same_shape_degraded", "recover_normal", "recover_degraded"} {
+			t.Run("retire_unusable_guard_"+path, func(t *testing.T) {
+				fakeU := newFakeWSIVulkan(2)
+				devU, _, err := openFakeWSIDevice(t, fakeU, OpenOptions{}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				surfU, _ := devU.CreateSurface(testXlibTarget())
+				cfgU := webgpu.SurfaceConfiguration{
+					Format:    webgpu.TextureFormatBGRA8Unorm,
+					Usage:     webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+					Width:     64,
+					Height:    64,
+					AlphaMode: webgpu.AlphaModeOpaque,
+				}
+				fakeU.surfaceCaps.currentExtent = vkExtent2D{width: 64, height: 64}
+				devU.ConfigureSurface(surfU, cfgU)
+				sU := devU.handles[uint64(surfU)].(*surfaceRes)
+				scCountBefore := len(fakeU.observedSwapchainInfos)
+				oldGen := sU.configGen
+				fakeU.failQueueWaitIdle = vkErrorDeviceLost
+				switch path {
+				case "configure_normal":
+					devU.ConfigureSurface(surfU, cfgU)
+					if !devU.nativeDeviceLost.Load() || len(fakeU.observedSwapchainInfos) != scCountBefore || sU.configGen != oldGen || sU.state != surfaceReady {
+						t.Fatalf("%s mismatch: native=%v scs=%d/%d gen=%d/%d state=%d",
+							path, devU.nativeDeviceLost.Load(), len(fakeU.observedSwapchainInfos), scCountBefore, sU.configGen, oldGen, sU.state)
+					}
+				case "configure_same_shape_degraded":
+					fakeU.surfaceCaps.supportedUsageFlags = vkImageUsageColorAttachmentBit
+					devU.ConfigureSurface(surfU, cfgU)
+					if !devU.nativeDeviceLost.Load() || sU.state != surfaceReady {
+						t.Fatalf("%s mismatch: native=%v state=%d (must not overwrite to surfaceLost)",
+							path, devU.nativeDeviceLost.Load(), sU.state)
+					}
+				case "recover_normal":
+					sU.state = surfaceNeedRecreate
+					tex, st := devU.CurrentTexture(surfU)
+					if tex != 0 || st != webgpu.SurfaceStatusError || !devU.nativeDeviceLost.Load() || len(fakeU.observedSwapchainInfos) != scCountBefore || sU.state != surfaceNeedRecreate {
+						t.Fatalf("%s mismatch: tex=%d st=%d native=%v scs=%d/%d state=%d",
+							path, tex, st, devU.nativeDeviceLost.Load(), len(fakeU.observedSwapchainInfos), scCountBefore, sU.state)
+					}
+				case "recover_degraded":
+					sU.state = surfaceNeedRecreate
+					fakeU.surfaceCaps.supportedUsageFlags = vkImageUsageColorAttachmentBit
+					tex, st := devU.CurrentTexture(surfU)
+					if tex != 0 || st != webgpu.SurfaceStatusError || !devU.nativeDeviceLost.Load() || sU.state != surfaceNeedRecreate {
+						t.Fatalf("%s mismatch: tex=%d st=%d native=%v state=%d (must not overwrite to surfaceLost)",
+							path, tex, st, devU.nativeDeviceLost.Load(), sU.state)
+					}
+				}
+				devU.ReleaseSurface(surfU)
+				devU.Close()
+			})
 		}
 	})
 

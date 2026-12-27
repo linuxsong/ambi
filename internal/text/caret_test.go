@@ -543,3 +543,126 @@ func TestRangeBoxesEquivalenceAndAllocs(t *testing.T) {
 		}
 	}
 }
+
+func TestBlocksCaretVirtualAndZeroAllocs(t *testing.T) {
+	makeBlocks := func(emptyRTL bool) *Blocks {
+		const s0 = "abcd\n"
+		const s1 = "efgh\n"
+		const s2 = "ijkl\n"
+		p0 := &Paragraph{
+			Lines: []Line{
+				{src: s0, Start: 0, End: 2, top: 0, Height: 10, Glyphs: []Glyph{{Cluster: 0, Advance: 8}, {Cluster: 1, Advance: 8}}},
+				{src: s0, Start: 2, End: 4, top: 10, Height: 10, Glyphs: []Glyph{{Cluster: 2, Advance: 8}, {Cluster: 3, Advance: 8}}},
+			},
+			Height: 20,
+		}
+		p1 := &Paragraph{
+			Lines: []Line{
+				{src: s1, Start: 0, End: 4, top: 0, Height: 10, Glyphs: []Glyph{{Cluster: 0, Advance: 8}, {Cluster: 1, Advance: 8}, {Cluster: 2, Advance: 8}, {Cluster: 3, Advance: 8}}},
+			},
+			Height: 10,
+		}
+		p2 := &Paragraph{
+			Lines: []Line{
+				{src: s2, Start: 0, End: 4, top: 0, Height: 10, Glyphs: []Glyph{{Cluster: 0, Advance: 8}, {Cluster: 1, Advance: 8}, {Cluster: 2, Advance: 8}, {Cluster: 3, Advance: 8}}},
+			},
+			Height:           10,
+			EmptyRightToLeft: emptyRTL,
+		}
+		return &Blocks{
+			s:      s0 + s1 + s2,
+			height: 40,
+			lines:  4,
+			paras: []block{
+				{start: 0, top: 0, height: 20, p: p0},
+				{start: len(s0), top: 20, height: 10, p: p1},
+				{start: len(s0) + len(s1), top: 30, height: 10, p: p2},
+			},
+		}
+	}
+
+	bLTR := makeBlocks(false)
+	bRTL := makeBlocks(true)
+	shift := func(l *Line) float32 {
+		if l.RightToLeft {
+			return 24
+		}
+		return 12
+	}
+
+	// Binary search hit tests across multiple paragraphs and bounds.
+	if got := bLTR.ParagraphAt(-1); got != 0 {
+		t.Fatalf("ParagraphAt(-1) = %d, want 0", got)
+	}
+	if got := bLTR.ParagraphAt(0); got != 0 {
+		t.Fatalf("ParagraphAt(0) = %d, want 0", got)
+	}
+	if got := bLTR.ParagraphAt(5); got != 1 {
+		t.Fatalf("ParagraphAt(5) = %d, want 1", got)
+	}
+	if got := bLTR.ParagraphAt(10); got != 2 {
+		t.Fatalf("ParagraphAt(10) = %d, want 2", got)
+	}
+	if got := bLTR.ParagraphAt(100); got != 2 {
+		t.Fatalf("ParagraphAt(100) = %d, want 2", got)
+	}
+	if got := bLTR.ParagraphAtY(-1); got != -1 {
+		t.Fatalf("ParagraphAtY(-1) = %d, want -1", got)
+	}
+	if got := bLTR.ParagraphAtY(0); got != 0 {
+		t.Fatalf("ParagraphAtY(0) = %d, want 0", got)
+	}
+	if got := bLTR.ParagraphAtY(25); got != 1 {
+		t.Fatalf("ParagraphAtY(25) = %d, want 1", got)
+	}
+	if got := bLTR.ParagraphAtY(35); got != 2 {
+		t.Fatalf("ParagraphAtY(35) = %d, want 2", got)
+	}
+	if got := bLTR.ParagraphAtY(40); got != 3 {
+		t.Fatalf("ParagraphAtY(40) = %d, want 3", got)
+	}
+
+	// Virtual empty line: LTR shift, RTL shift, and nil shift.
+	end := len(bLTR.Text())
+	if x, y := bLTR.Caret(end, AffinityStrong, shift); x != 12 || y != 40 {
+		t.Fatalf("virtual LTR Caret = (%v, %v), want (12, 40)", x, y)
+	}
+	if x, y := bRTL.Caret(end, AffinityStrong, shift); x != 24 || y != 40 {
+		t.Fatalf("virtual RTL Caret = (%v, %v), want (24, 40)", x, y)
+	}
+	if x, y := bLTR.Caret(end, AffinityStrong, nil); x != 0 || y != 40 {
+		t.Fatalf("virtual nil-shift Caret = (%v, %v), want (0, 40)", x, y)
+	}
+
+	// Soft-wrap end handling via VerticalAt and CrossLine.
+	if i, a := bLTR.VerticalAt(3, AffinityStrong, -1, 100, nil); i != 1 || a != AffinityAfter {
+		t.Fatalf("soft-wrap VerticalAt up = (%d, %d), want (1, %d)", i, a, AffinityAfter)
+	}
+	if i, a, ok := bLTR.CrossLine(0, 1, false); !ok || i != 1 || a != AffinityAfter {
+		t.Fatalf("soft-wrap CrossLine left = (%d, %d, %v), want (1, %d, true)", i, a, ok, AffinityAfter)
+	}
+
+	if runtime.GOOS != "js" {
+		if a := testing.AllocsPerRun(20, func() { _, _ = bLTR.Caret(end, AffinityStrong, shift) }); a != 0 {
+			t.Errorf("virtual LTR Caret allocs = %v, want 0", a)
+		}
+		if a := testing.AllocsPerRun(20, func() { _, _ = bRTL.Caret(end, AffinityStrong, shift) }); a != 0 {
+			t.Errorf("virtual RTL Caret allocs = %v, want 0", a)
+		}
+		if a := testing.AllocsPerRun(20, func() { _, _ = bLTR.Caret(7, AffinityStrong, shift) }); a != 0 {
+			t.Errorf("mid Caret allocs = %v, want 0", a)
+		}
+		if a := testing.AllocsPerRun(20, func() { _, _ = bLTR.IndexAt(20, 25, shift) }); a != 0 {
+			t.Errorf("IndexAt allocs = %v, want 0", a)
+		}
+		if a := testing.AllocsPerRun(20, func() { _, _, _ = bLTR.LineOf(7, AffinityStrong) }); a != 0 {
+			t.Errorf("LineOf allocs = %v, want 0", a)
+		}
+		if a := testing.AllocsPerRun(20, func() { _, _ = bLTR.VerticalAt(7, AffinityStrong, -1, 28, shift) }); a != 0 {
+			t.Errorf("VerticalAt allocs = %v, want 0", a)
+		}
+		if a := testing.AllocsPerRun(20, func() { _, _, _ = bLTR.CrossLine(0, 1, false) }); a != 0 {
+			t.Errorf("CrossLine allocs = %v, want 0", a)
+		}
+	}
+}

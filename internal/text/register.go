@@ -62,13 +62,15 @@ type parsedAppFace struct {
 	color ColorFormat
 }
 
-// Generation returns the font system's registration generation counter. Every
-// call to RegisterFont or RegisterFontFS that adds or replaces faces increments
-// the counter so higher layers can invalidate derived layout keys.
+// Generation returns the font system's lock-free generation counter. Every
+// call to RegisterFont, RegisterFontFS, or SetLanguages that changes active
+// faces or preferred languages increments the counter so higher layers can
+// invalidate derived layout keys without acquiring FontSystem.mu.
 func (fs *FontSystem) Generation() uint64 {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	return fs.gen
+	if fs == nil {
+		return 0
+	}
+	return fs.gen.Load()
 }
 
 // RegisterFont registers all faces in data (TTF, OTF, TTC, OTC, or WOFF 1.0)
@@ -447,7 +449,6 @@ func (fs *FontSystem) reactivateBlobIfNeededLocked(b *registeredBlob) bool {
 }
 
 func (fs *FontSystem) invalidateAfterRegisterLocked() {
-	fs.gen++
 	for _, ch := range fs.chains {
 		if ch != nil && ch.query != nil {
 			ch.query.close()
@@ -457,6 +458,7 @@ func (fs *FontSystem) invalidateAfterRegisterLocked() {
 	clear(fs.chains)
 	fs.shapes.clear()
 	fs.layouts.clear()
+	fs.gen.Add(1)
 }
 
 func detectColorFormat(ld *ot.Loader) ColorFormat {

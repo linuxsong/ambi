@@ -125,13 +125,61 @@ WORKER_PROBE_PREAMBLE = """
 
 MAIN_PROBE_INIT = """
 (() => {
+  window.__supportsLongTask = Boolean(
+    typeof PerformanceObserver !== "undefined" &&
+    Array.isArray(PerformanceObserver.supportedEntryTypes) &&
+    PerformanceObserver.supportedEntryTypes.includes("longtask")
+  );
   window.__longTasks = 0;
-  try {
-    const po = new PerformanceObserver((list) => {
-      window.__longTasks += list.getEntries().length;
-    });
-    po.observe({ type: "longtask", buffered: true });
-  } catch {}
+  if (window.__supportsLongTask) {
+    try {
+      const po = new PerformanceObserver((list) => {
+        window.__longTasks += list.getEntries().length;
+      });
+      po.observe({ type: "longtask", buffered: true });
+    } catch {
+      window.__supportsLongTask = false;
+    }
+  }
+  window.__mainStallProbe = (() => {
+    let timer = null;
+    let running = false;
+    let last = 0;
+    let threshold = 70;
+    let stalls = 0;
+    let maxLagMs = 0;
+    function tick() {
+      if (!running) return;
+      const now = performance.now();
+      const lag = now - last - 10;
+      if (lag > maxLagMs) maxLagMs = lag;
+      if (lag >= threshold) stalls += 1;
+      last = now;
+      timer = setTimeout(tick, 10);
+    }
+    return {
+      start(ms = 70) {
+        this.stop();
+        threshold = ms;
+        stalls = 0;
+        maxLagMs = 0;
+        running = true;
+        last = performance.now();
+        timer = setTimeout(tick, 10);
+      },
+      stop() {
+        running = false;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        return { stalls, maxLagMs: Math.round(maxLagMs * 100) / 100 };
+      },
+      isRunning() {
+        return running;
+      },
+    };
+  })();
 
   window.__workerStats = null;
   window.__activeWorker = null;
@@ -1794,15 +1842,45 @@ def run_session_g1_aria(browser, label: str, url: str, expect_backend: str, use_
     wait_for_marker(page, logs, "SMOKE_G1_TEXT open=false", since=m_close_tf)
     page.wait_for_function("() => document.activeElement?.getAttribute('aria-label') === 'Toggle G1'", timeout=5000)
 
-    # 5. Virtual scrolling burst reports 0 longtask (>50ms) using F7 (avoid browser reload F5).
-    m_scr = len(logs)
-    page.keyboard.press("F7")
-    wait_for_marker(page, logs, "SMOKE_G1_SCROLL_DONE steps=20", since=m_scr)
-    page.wait_for_timeout(120)
-    long_tasks = page.evaluate("() => window.__longTasks || 0")
-    assert long_tasks == 0, f"({label}) long tasks detected during virtual scroll: {long_tasks}"
+    # 5. Virtual scrolling burst reports 0 stalls using explicit capability branching and positive control (F7 avoids browser reload).
+    supports_longtask = page.evaluate("() => Boolean(window.__supportsLongTask)")
+    if supports_longtask:
+        pc0 = page.evaluate("() => window.__longTasks || 0")
+        page.evaluate("() => { setTimeout(() => { const t = performance.now(); while (performance.now() - t < 85) {} }, 0); }")
+        page.wait_for_timeout(120)
+        pos_delta = page.evaluate("(b) => (window.__longTasks || 0) - b", pc0)
+        assert pos_delta >= 1, f"({label}) longtask positive control failed: delta={pos_delta}"
+        page.wait_for_timeout(80)
+        base_lt = page.evaluate("() => window.__longTasks || 0")
+        m_scr = len(logs)
+        page.keyboard.press("F7")
+        wait_for_marker(page, logs, "SMOKE_G1_SCROLL_DONE steps=20", since=m_scr)
+        page.wait_for_timeout(120)
+        scroll_delta = page.evaluate("(b) => (window.__longTasks || 0) - b", base_lt)
+        assert scroll_delta == 0, f"({label}) long tasks detected during virtual scroll: delta={scroll_delta}"
+        print(f"SMOKE_G1_STALL_CHECK label={label} probe_mode=longtask pos_delta={pos_delta} scroll_delta={scroll_delta}", flush=True)
+    else:
+        page.evaluate("() => window.__mainStallProbe.start(70)")
+        page.wait_for_timeout(25)
+        page.evaluate("() => { const t = performance.now(); while (performance.now() - t < 110) {} }")
+        page.wait_for_timeout(30)
+        pos_res = page.evaluate("() => window.__mainStallProbe.stop()")
+        assert pos_res["stalls"] >= 1 and pos_res["maxLagMs"] >= 70, f"({label}) timer_lag positive control failed: {pos_res}"
+        page.wait_for_timeout(50)
+        page.evaluate("() => window.__mainStallProbe.start(70)")
+        m_scr = len(logs)
+        page.keyboard.press("F7")
+        wait_for_marker(page, logs, "SMOKE_G1_SCROLL_DONE steps=20", since=m_scr)
+        page.wait_for_timeout(120)
+        scr_res = page.evaluate("() => window.__mainStallProbe.stop()")
+        assert scr_res["stalls"] == 0, f"({label}) main-thread stall detected during virtual scroll: {scr_res}"
+        print(
+            f"SMOKE_G1_STALL_CHECK label={label} probe_mode=timer_lag "
+            f"pos_stalls={pos_res['stalls']} pos_max_lag_ms={pos_res['maxLagMs']} scroll_max_lag_ms={scr_res['maxLagMs']}",
+            flush=True,
+        )
 
-    # 6. Exit clean zero check.
+    # 6. Exit clean zero check (including ARIA layer and live regions detached from DOM).
     page.set_viewport_size({"width": 658, "height": 480})
     wait_for_marker(page, logs, "SMOKE_G1_BEFORE_EXIT live_js_funcs=")
     wait_for_marker(page, logs, "SMOKE_G1_CLOSED live_js_funcs=")
@@ -1812,6 +1890,20 @@ def run_session_g1_aria(browser, label: str, url: str, expect_backend: str, use_
     assert_host_clean_zero(page, f"{label}:post-exit")
     st = page.evaluate("() => window.__ambiHostController.getState()")
     assert st["ariaNodeCount"] == 0 and st["announceTimersCount"] == 0 and st["hasSentinel"] is False, st
+    dom_clean = page.evaluate("""() => ({
+      layer: Boolean(document.querySelector('.ambi-aria-layer')),
+      polite: Boolean(document.querySelector('[aria-live="polite"]')),
+      assertive: Boolean(document.querySelector('[aria-live="assertive"]')),
+      ariaActive: Boolean(window.__ambiHostController.getState().ariaActive),
+      probeRunning: Boolean(window.__mainStallProbe.isRunning()),
+    })""")
+    assert dom_clean == {
+        "layer": False,
+        "polite": False,
+        "assertive": False,
+        "ariaActive": False,
+        "probeRunning": False,
+    }, dom_clean
     assert not any("SMOKE_FAIL" in ln for ln in logs), logs
     assert not errors, f"Session G-1 ({label}) errors: {errors}"
     context.close()

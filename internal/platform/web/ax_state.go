@@ -48,8 +48,7 @@ type axTablePlan struct {
 }
 
 type axPlannedRow struct {
-	pos      axTablePos
-	isHeader bool
+	pos axTablePos
 }
 
 type axActionFP struct {
@@ -98,66 +97,62 @@ type axRenderSpec struct {
 	secure            bool
 	isNumeric         bool
 	isTextRole        bool
-	hasSetValue       bool
 	focusProxyID      string
 	actionFP          axActionFP
-	tableElevated     bool
-	listElevated      bool
 }
 
 type axEntry struct {
-	id                    uint32
-	key                   axKey
-	source                *platform.AXNode
-	semanticID            string
-	parentID              uint32
-	origRole              string
-	role                  string
-	tag                   string
-	scroller              bool
-	dx, dy                float32
-	clip                  axClip
-	collection            axCtx
-	tablePos              axTablePos
-	isDataList            bool
-	isWrapper             bool
-	tableElevated         bool
-	depth                 int
-	winX, winY, w, h      float32
-	childIDs              []uint32
-	activeDescSemanticID  string
-	activeDescNodeID      uint32
-	ownsIDs               []uint32
-	controlsIDs           []uint32
-	focusProxyID          string
-	actions               []string
-	highlightable         bool
-	selected              bool
-	expanded              *bool
-	disabled              bool
-	readOnly              bool
-	secure                bool
-	isNumeric             bool
-	isTextRole            bool
-	isModal               bool
-	isFocused             bool
-	focusable             bool
-	useRangeInput         bool
-	rangeMin              float64
-	rangeMax              float64
-	rangeValue            float64
-	text                  string
-	attrs                 map[string]string
-	actionFP              axActionFP
-	actionEpoch           uint32
-	gen                   uint64
-	skippedAtGen          uint64
-	subtreeCount          uint32
-	subtreeComplete       bool
-	subtreeFocusID        uint32
-	subtreeFocusedModalID uint32
-	subtreeModalID        uint32
-	lastSentSig           string
+	id                   uint32
+	key                  axKey
+	source               *platform.AXNode
+	semanticID           string
+	parentID             uint32
+	origRole             string
+	role                 string
+	tag                  string
+	scroller             bool
+	dx, dy               float32
+	clip                 axClip
+	collection           axCtx
+	tablePos             axTablePos
+	isDataList           bool
+	isWrapper            bool
+	tableElevated        bool
+	depth                int
+	winX, winY, w, h     float32
+	childIDs             []uint32
+	activeDescSemanticID string
+	activeDescNodeID     uint32
+	ownsIDs              []uint32
+	controlsIDs          []uint32
+	focusProxyID         string
+	actions              []string
+	highlightable        bool
+	selected             bool
+	expanded             *bool
+	disabled             bool
+	readOnly             bool
+	secure               bool
+	isNumeric            bool
+	isTextRole           bool
+	isModal              bool
+	isFocused            bool
+	focusable            bool
+	useRangeInput        bool
+	rangeMin             float64
+	rangeMax             float64
+	rangeValue           float64
+	text                 string
+	attrs                map[string]string
+	actionFP             axActionFP
+	actionEpoch          uint32
+	gen                  uint64
+	skippedAtGen         uint64
+	subtreeCount         uint32
+	subtreeComplete      bool
+	subtreeFocusID       uint32
+	subtreeModalID       uint32
+	lastSentSig          string
 }
 
 type axPatchUpsert struct {
@@ -205,7 +200,6 @@ type webAXState struct {
 	byID             map[uint32]*axEntry
 	bySemanticID     map[string]*axEntry
 	activeDescOwners map[uint32]struct{}
-	rootChildIDs     []uint32
 	nextNodeID       uint32
 	patchSeq         uint64
 	curGen           uint64
@@ -229,7 +223,6 @@ func (s *webAXState) clearTree() {
 	s.byID = nil
 	s.bySemanticID = nil
 	s.activeDescOwners = nil
-	s.rootChildIDs = nil
 	s.focusNodeID = 0
 	s.modalNodeID = 0
 	s.lastSentFocusID = 0
@@ -552,15 +545,14 @@ func (b *axTableBuilder) addRow(row *platform.AXNode) {
 	}
 	if isHeader {
 		b.plan.rowInfo[row] = axPlannedRow{
-			pos:      axTablePos{hasRow: true, rowIdx: b.plan.headerCount},
-			isHeader: true,
+			pos: axTablePos{hasRow: true, rowIdx: b.plan.headerCount},
 		}
 		b.plan.headerCount++
 		b.headerCols = max(b.headerCols, headers)
 		return
 	}
 	b.realizedCols = max(b.realizedCols, cells)
-	b.plan.rowInfo[row] = axPlannedRow{isHeader: false}
+	b.plan.rowInfo[row] = axPlannedRow{}
 	b.rows = append(b.rows, row)
 }
 
@@ -910,7 +902,6 @@ func resolveRangeSpec(n *platform.AXNode, role string, hasChildren bool, readOnl
 }
 
 type axNodeContext struct {
-	parentRole           string
 	ctx                  axCtx
 	isDataList           bool
 	isWrapper            bool
@@ -988,10 +979,7 @@ func buildAXRenderSpec(n *platform.AXNode, nc axNodeContext) axRenderSpec {
 		disabled:          n.Disabled,
 		readOnly:          readOnly,
 		secure:            n.Secure,
-		hasSetValue:       hasAXAction(n, "set_value") && !n.Secure,
 		focusProxyID:      nc.focusProxyID,
-		tableElevated:     tableElevated,
-		listElevated:      listElevated,
 		attrs:             make(map[string]string),
 	}
 	spec.isNumeric = isRangeARIARole(role, n)
@@ -1227,7 +1215,6 @@ type axWalkState struct {
 
 type axWalkFrame struct {
 	parentID      uint32
-	parentRole    string
 	dx, dy        float32
 	clip          axClip
 	ctx           axCtx
@@ -1240,6 +1227,23 @@ type axWalkFrame struct {
 	isWrapper     bool
 }
 
+func (s *webAXState) emitEmptyReset(fullReset bool) (axPatch, bool, bool) {
+	if len(s.byID) == 0 && !fullReset {
+		return axPatch{}, false, false
+	}
+	seq, ok := s.nextPatchSeq()
+	if !ok {
+		return axPatch{}, false, true
+	}
+	removes := make([]uint32, 0, len(s.byID))
+	for id := range s.byID {
+		removes = append(removes, id)
+	}
+	s.clearTree()
+	s.needsFullReset = false
+	return axPatch{patchSeq: seq, fullReset: true, removes: removes}, true, false
+}
+
 func (s *webAXState) sync(root *platform.AXNode) (axPatch, bool, bool) {
 	if !s.active {
 		return axPatch{}, false, false
@@ -1247,20 +1251,7 @@ func (s *webAXState) sync(root *platform.AXNode) (axPatch, bool, bool) {
 	s.ensureMaps()
 	fullReset := s.needsFullReset
 	if root == nil {
-		if len(s.byID) == 0 && !fullReset {
-			return axPatch{}, false, false
-		}
-		seq, ok := s.nextPatchSeq()
-		if !ok {
-			return axPatch{}, false, true
-		}
-		removes := make([]uint32, 0, len(s.byID))
-		for id := range s.byID {
-			removes = append(removes, id)
-		}
-		s.clearTree()
-		s.needsFullReset = false
-		return axPatch{patchSeq: seq, fullReset: true, removes: removes}, true, false
+		return s.emitEmptyReset(fullReset)
 	}
 
 	s.curGen++
@@ -1283,13 +1274,7 @@ func (s *webAXState) sync(root *platform.AXNode) (axPatch, bool, bool) {
 	}
 
 	if !ok {
-		s.clearTree()
-		seq, seqOK := s.nextPatchSeq()
-		if !seqOK {
-			return axPatch{}, false, true
-		}
-		s.needsFullReset = false
-		return axPatch{patchSeq: seq, fullReset: true}, true, false
+		return s.emitEmptyReset(fullReset)
 	}
 
 	return s.finalizePatch(rootID, ws, fullReset)
@@ -1317,21 +1302,14 @@ func (s *webAXState) newWalkState(fullReset bool, pinned map[*platform.AXNode]st
 
 func (s *webAXState) walkRoot(root *platform.AXNode, ws *axWalkState) (uint32, bool) {
 	if root.Role == "webview" {
-		s.rootChildIDs = nil
 		return 0, false
 	}
 	entry := s.walkNode(root, axWalkFrame{depth: 0, idx: 0}, ws)
 	if entry == nil {
-		s.rootChildIDs = nil
 		return 0, false
 	}
-	s.rootChildIDs = []uint32{entry.id}
 	s.focusNodeID = entry.subtreeFocusID
-	if entry.subtreeFocusedModalID != 0 {
-		s.modalNodeID = entry.subtreeFocusedModalID
-	} else {
-		s.modalNodeID = entry.subtreeModalID
-	}
+	s.modalNodeID = entry.subtreeModalID
 	return entry.id, true
 }
 
@@ -1374,21 +1352,33 @@ func (ws *axWalkState) releaseBudget(n *platform.AXNode, kind uint8) {
 	}
 }
 
+func isEntryClaimed(e *axEntry, ws *axWalkState) bool {
+	if e == nil {
+		return false
+	}
+	if e.gen == ws.gen {
+		return true
+	}
+	_, visited := ws.visited[e.id]
+	return visited
+}
+
 func (s *webAXState) lookupOrAllocEntry(n *platform.AXNode, frame axWalkFrame, ws *axWalkState) (*axEntry, bool) {
 	key := axKey{parentID: frame.parentID, idx: frame.idx}
 	if n.ID != "" {
 		key = axKey{semanticID: n.ID}
 	}
 	existing := s.byKey[key]
-	if existing != nil && existing.gen == ws.gen {
-		// Prevent duplicate semanticID usurpation within the same frame;
-		// fallback duplicate keeps key.semanticID == "" so bySemanticID stays authoritative.
+	if isEntryClaimed(existing, ws) {
+		// Prevent duplicate semanticID usurpation (and ancestor-descendant self-cycles)
+		// within the same frame; fallback duplicate keeps key.semanticID == "" so
+		// bySemanticID stays authoritative.
 		if n.ID == "" {
 			return nil, false
 		}
 		key = axKey{parentID: frame.parentID, idx: frame.idx}
 		existing = s.byKey[key]
-		if existing != nil && existing.gen == ws.gen {
+		if isEntryClaimed(existing, ws) {
 			return nil, false
 		}
 	}
@@ -1413,7 +1403,10 @@ func (s *webAXState) lookupOrAllocEntry(n *platform.AXNode, frame axWalkFrame, w
 }
 
 func (s *webAXState) canSkipSubtree(e *axEntry, n *platform.AXNode, frame axWalkFrame, ws *axWalkState) bool {
-	if e == nil || ws.fullReset || !e.subtreeComplete || e.source != n || e.gen == ws.gen {
+	if e == nil || ws.fullReset || !e.subtreeComplete || e.source != n || isEntryClaimed(e, ws) {
+		return false
+	}
+	if frame.tablePlan != nil && (frame.isDataList || frame.isWrapper) {
 		return false
 	}
 	if e.parentID != frame.parentID || e.dx != frame.dx || e.dy != frame.dy ||
@@ -1490,6 +1483,12 @@ func (s *webAXState) peekReusableEntry(n *platform.AXNode, frame axWalkFrame) *a
 }
 
 func (s *webAXState) markSubtreeVisited(e *axEntry, ws *axWalkState) {
+	if e == nil {
+		return
+	}
+	if _, seen := ws.visited[e.id]; seen {
+		return
+	}
 	e.gen = ws.gen
 	e.skippedAtGen = ws.gen
 	ws.visited[e.id] = struct{}{}
@@ -1497,9 +1496,7 @@ func (s *webAXState) markSubtreeVisited(e *axEntry, ws *axWalkState) {
 		ws.visitedPtrs[e.source] = struct{}{}
 	}
 	for _, cid := range e.childIDs {
-		if child := s.byID[cid]; child != nil {
-			s.markSubtreeVisited(child, ws)
-		}
+		s.markSubtreeVisited(s.byID[cid], ws)
 	}
 }
 
@@ -1531,10 +1528,9 @@ func (s *webAXState) resolveChildContext(n *platform.AXNode, frame axWalkFrame) 
 }
 
 type axSubtreeSummary struct {
-	count          uint32
-	focusID        uint32
-	focusedModalID uint32
-	modalID        uint32
+	count   uint32
+	focusID uint32
+	modalID uint32
 }
 
 func (s *webAXState) walkChildren(
@@ -1559,7 +1555,6 @@ func (s *webAXState) walkChildren(
 		}
 		cf := axWalkFrame{
 			parentID:      parentID,
-			parentRole:    n.Role,
 			dx:            childDX,
 			dy:            childDY,
 			clip:          childClip,
@@ -1597,10 +1592,8 @@ func (s *webAXState) walkChildren(
 		if sum.focusID == 0 && child.subtreeFocusID != 0 {
 			sum.focusID = child.subtreeFocusID
 		}
-		if sum.focusedModalID == 0 && child.subtreeFocusedModalID != 0 {
-			sum.focusedModalID = child.subtreeFocusedModalID
-		}
-		if sum.modalID == 0 && child.subtreeModalID != 0 {
+		// DE-1 (Last in Preorder DFS): later sibling modals unconditionally win.
+		if child.subtreeModalID != 0 {
 			sum.modalID = child.subtreeModalID
 		}
 	}
@@ -1636,7 +1629,6 @@ func (s *webAXState) buildNodeContext(
 ) axNodeContext {
 	wx, wy, cw, ch := clipNodeBounds(nx, ny, nw, nh, frame.dx, frame.dy, frame.clip)
 	nc := axNodeContext{
-		parentRole:    frame.parentRole,
 		ctx:           frame.ctx,
 		isDataList:    frame.isDataList,
 		isWrapper:     frame.isWrapper,
@@ -1656,7 +1648,7 @@ func (s *webAXState) buildNodeContext(
 			if !n.Focused && dl.Focused {
 				nc.proxyFocused = true
 			}
-			if n.ActiveDescendantID == "" && dl.ActiveDescendantID != "" {
+			if (tableElevated || n.Role == "treegrid") && n.ActiveDescendantID == "" && dl.ActiveDescendantID != "" {
 				nc.proxyActiveDescID = dl.ActiveDescendantID
 			}
 			if !n.Multiselectable && dl.Multiselectable {
@@ -1742,13 +1734,7 @@ func (s *webAXState) applyEntrySpec(
 	if spec.isFocused && e.subtreeFocusID == 0 {
 		e.subtreeFocusID = e.id
 	}
-	if sum.focusedModalID != 0 {
-		e.subtreeFocusedModalID = sum.focusedModalID
-	} else if spec.isModal && e.subtreeFocusID != 0 {
-		e.subtreeFocusedModalID = e.id
-	} else {
-		e.subtreeFocusedModalID = 0
-	}
+	// DE-1 (Last in Preorder DFS): descendant modal overrides ancestor modal.
 	if sum.modalID != 0 {
 		e.subtreeModalID = sum.modalID
 	} else if spec.isModal {
@@ -1799,40 +1785,46 @@ func shouldSkipCriticalScan(n *platform.AXNode, depth int, seen map[*platform.AX
 }
 
 func findActiveModalNode(root *platform.AXNode) *platform.AXNode {
-	var focModal, anyModal *platform.AXNode
+	var active *platform.AXNode
 	seen := make(map[*platform.AXNode]bool)
-	var walk func(n *platform.AXNode, depth int) bool
-	walk = func(n *platform.AXNode, depth int) bool {
+	var walk func(n *platform.AXNode, depth int)
+	walk = func(n *platform.AXNode, depth int) {
 		if shouldSkipCriticalScan(n, depth, seen) {
-			return false
+			return
 		}
 		seen[n] = true
-		hasFocus := n.Focused
-		for _, c := range n.Children {
-			if walk(c, depth+1) {
-				hasFocus = true
-			}
-		}
+		// DE-1 (Last in Preorder DFS): mirror walkRoot/applyEntrySpec strictly.
 		if n.Modal {
-			if hasFocus && focModal == nil {
-				focModal = n
-			}
-			if anyModal == nil {
-				anyModal = n
-			}
+			active = n
 		}
-		return hasFocus
+		for _, c := range n.Children {
+			walk(c, depth+1)
+		}
 	}
 	walk(root, 0)
-	if focModal != nil {
-		return focModal
-	}
-	return anyModal
+	return active
 }
 
-func collectActiveDescTargetSets(root, activeModal *platform.AXNode) (allTargets, highTargets map[string]struct{}) {
+func recordProxyActiveDesc(n *platform.AXNode, nowInModal bool, allTargets, highTargets map[string]struct{}, highProxyOwners map[*platform.AXNode]struct{}) {
+	if !isTableContainerRole(n.Role) || n.ActiveDescendantID != "" {
+		return
+	}
+	plan := buildWebTablePlan(n)
+	if (!plan.elevated && n.Role != "treegrid") || plan.dataList == nil || plan.dataList.ActiveDescendantID == "" {
+		return
+	}
+	ad := plan.dataList.ActiveDescendantID
+	allTargets[ad] = struct{}{}
+	if n.Focused || plan.dataList.Focused || nowInModal {
+		highTargets[ad] = struct{}{}
+		highProxyOwners[n] = struct{}{}
+	}
+}
+
+func collectActiveDescTargetSets(root, activeModal *platform.AXNode) (allTargets, highTargets map[string]struct{}, highProxyOwners map[*platform.AXNode]struct{}) {
 	allTargets = make(map[string]struct{})
 	highTargets = make(map[string]struct{})
+	highProxyOwners = make(map[*platform.AXNode]struct{})
 	seen := make(map[*platform.AXNode]bool)
 	var walk func(n *platform.AXNode, depth int, inModal bool)
 	walk = func(n *platform.AXNode, depth int, inModal bool) {
@@ -1846,13 +1838,15 @@ func collectActiveDescTargetSets(root, activeModal *platform.AXNode) (allTargets
 			if n.Focused || nowInModal {
 				highTargets[n.ActiveDescendantID] = struct{}{}
 			}
+		} else {
+			recordProxyActiveDesc(n, nowInModal, allTargets, highTargets, highProxyOwners)
 		}
 		for _, c := range n.Children {
 			walk(c, depth+1, nowInModal)
 		}
 	}
 	walk(root, 0, false)
-	return allTargets, highTargets
+	return allTargets, highTargets, highProxyOwners
 }
 
 func appendTiered(dstMissing, dstVisited *[]axCritChain, ch axCritChain) {
@@ -1865,7 +1859,7 @@ func appendTiered(dstMissing, dstVisited *[]axCritChain, ch axCritChain) {
 
 func (s *webAXState) collectMissingCriticalPaths(root *platform.AXNode, visited map[uint32]struct{}, visitedPtrs map[*platform.AXNode]struct{}) (map[*platform.AXNode]struct{}, bool) {
 	activeModal := findActiveModalNode(root)
-	allTargets, highTargets := collectActiveDescTargetSets(root, activeModal)
+	allTargets, highTargets, highProxyOwners := collectActiveDescTargetSets(root, activeModal)
 
 	var t1Focused, t2Modal []axCritChain
 	var t3Missing, t3Visited []axCritChain
@@ -1903,7 +1897,8 @@ func (s *webAXState) collectMissingCriticalPaths(root *platform.AXNode, visited 
 				appendTiered(&t4Missing, &t4Visited, ch)
 			}
 		}
-		if !n.Focused && n.ActiveDescendantID != "" && nowInModal {
+		_, isProxyOwner := highProxyOwners[n]
+		if !n.Focused && nowInModal && (n.ActiveDescendantID != "" || isProxyOwner) {
 			appendTiered(&t3Missing, &t3Visited, axCritChain{path: slices.Clone(path), missing: isMissing})
 		}
 		for _, c := range n.Children {
@@ -1924,17 +1919,9 @@ func (s *webAXState) collectMissingCriticalPaths(root *platform.AXNode, visited 
 	return pinned, addedMissing > 0
 }
 
-func (s *webAXState) isNodeVisited(n *platform.AXNode, visited map[uint32]struct{}, visitedPtrs map[*platform.AXNode]struct{}) bool {
-	if _, ok := visitedPtrs[n]; ok {
-		return true
-	}
-	if n.ID != "" {
-		if e := s.bySemanticID[n.ID]; e != nil {
-			_, ok := visited[e.id]
-			return ok
-		}
-	}
-	return false
+func (s *webAXState) isNodeVisited(n *platform.AXNode, _ map[uint32]struct{}, visitedPtrs map[*platform.AXNode]struct{}) bool {
+	_, ok := visitedPtrs[n]
+	return ok
 }
 
 func (s *webAXState) resolveOwnerRelations(owner *axEntry, gen uint64) {
@@ -2032,11 +2019,35 @@ func (s *webAXState) findIndependentPopup(targetID, ownerID uint32) uint32 {
 	return 0
 }
 
+func (s *webAXState) promoteDuplicateEntries(promoBySem map[string]*axEntry) {
+	for semID, cand := range promoBySem {
+		semKey := axKey{semanticID: semID}
+		if s.bySemanticID[semID] != nil || s.byKey[semKey] != nil {
+			continue
+		}
+		if s.byKey[cand.key] == cand {
+			delete(s.byKey, cand.key)
+		}
+		cand.key = semKey
+		s.byKey[semKey] = cand
+		s.bySemanticID[semID] = cand
+	}
+}
+
 func (s *webAXState) finalizePatch(rootID uint32, ws *axWalkState, fullReset bool) (axPatch, bool, bool) {
-	// Retire entries not seen in this generation.
+	// Retire entries not seen in this generation and collect fallback-key duplicates for atomic promotion.
+	var promoBySem map[string]*axEntry
 	var removes []uint32
 	for id, e := range s.byID {
 		if e.gen == ws.gen {
+			if e.semanticID != "" && e.key.semanticID == "" {
+				if promoBySem == nil {
+					promoBySem = make(map[string]*axEntry)
+				}
+				if prev := promoBySem[e.semanticID]; prev == nil || e.id < prev.id {
+					promoBySem[e.semanticID] = e
+				}
+			}
 			continue
 		}
 		removes = append(removes, id)
@@ -2049,10 +2060,14 @@ func (s *webAXState) finalizePatch(rootID uint32, ws *axWalkState, fullReset boo
 		}
 		delete(s.activeDescOwners, id)
 	}
+	if promoBySem != nil {
+		s.promoteDuplicateEntries(promoBySem)
+	}
 	relDirty := s.resolveActiveDescendants(ws.gen)
 
 	var upserts []axPatchUpsert
-	s.collectUpserts(rootID, ws.gen, fullReset, relDirty, &upserts)
+	upsertVisited := make(map[uint32]struct{}, len(s.byID))
+	s.collectUpserts(rootID, ws.gen, fullReset, relDirty, upsertVisited, &upserts)
 	focusOrModalChanged := s.focusNodeID != s.lastSentFocusID || s.modalNodeID != s.lastSentModalID
 	if !fullReset && len(upserts) == 0 && len(removes) == 0 && !focusOrModalChanged {
 		return axPatch{}, false, false
@@ -2074,11 +2089,15 @@ func (s *webAXState) finalizePatch(rootID uint32, ws *axWalkState, fullReset boo
 	}, true, false
 }
 
-func (s *webAXState) collectUpserts(nodeID uint32, gen uint64, fullReset bool, relDirty map[uint32]struct{}, out *[]axPatchUpsert) {
+func (s *webAXState) collectUpserts(nodeID uint32, gen uint64, fullReset bool, relDirty, visited map[uint32]struct{}, out *[]axPatchUpsert) {
+	if _, seen := visited[nodeID]; seen {
+		return
+	}
 	e := s.byID[nodeID]
 	if e == nil || e.gen != gen {
 		return
 	}
+	visited[nodeID] = struct{}{}
 	if !fullReset && e.skippedAtGen == gen {
 		if _, dirty := relDirty[e.id]; !dirty {
 			return
@@ -2116,7 +2135,7 @@ func (s *webAXState) collectUpserts(nodeID uint32, gen uint64, fullReset bool, r
 		})
 	}
 	for _, cid := range e.childIDs {
-		s.collectUpserts(cid, gen, fullReset, relDirty, out)
+		s.collectUpserts(cid, gen, fullReset, relDirty, visited, out)
 	}
 }
 

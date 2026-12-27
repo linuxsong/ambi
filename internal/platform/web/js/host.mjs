@@ -1152,6 +1152,18 @@ function removeElementSafe(el) {
   }
 }
 
+function removeChildNodeSafe(parent, child) {
+  if (parent && typeof parent.removeChild === "function") {
+    try {
+      parent.removeChild(child);
+      return;
+    } catch {
+      // Fall back to direct node removal when detached.
+    }
+  }
+  removeElementSafe(child);
+}
+
 function clearElementChildren(el) {
   if (!el) return;
   while (el.firstChild && typeof el.removeChild === "function") {
@@ -1207,6 +1219,11 @@ function createFocusArbiter(deps) {
     return Boolean(getTextBridge()?.isOwnNode(el) || getAriaBridge()?.isOwnNode(el));
   }
 
+  function isInteractiveNode(el) {
+    if (!el) return false;
+    return Boolean(getTextBridge()?.isOwnNode(el) || getAriaBridge()?.isInteractiveNode(el));
+  }
+
   function isAppOwned(el) {
     if (el == null || el === getCanvas()) return true;
     if (isOwnNode(el)) return true;
@@ -1233,19 +1250,20 @@ function createFocusArbiter(deps) {
   }
 
   function isKeyboardTarget(target) {
-    if (isOwnNode(target)) return true;
+    if (isInteractiveNode(target)) return true;
     return isCanvasKeyboardTarget(target, getCanvas(), win, doc, null);
   }
 
   function isPasteTarget(target) {
     if (target == null) return false;
-    return target === getCanvas() || Boolean(getTextBridge()?.isOwnNode(target)) || Boolean(getAriaBridge()?.isOwnNode(target));
+    return target === getCanvas() || isInteractiveNode(target);
   }
 
   return {
     canApplyAXPresentation,
     canArbitrateFocus,
     isOwnNode,
+    isInteractiveNode,
     isAppOwned,
     preferredFocusNode,
     reconcileFocus,
@@ -1392,7 +1410,17 @@ function createAriaBridge(deps) {
       if (isInternalFocusTransfer() || !focusArbiter.canApplyAXPresentation()) return;
       if (typeof doc?.hasFocus === "function") setOSWindowFocused(doc.hasFocus());
       const rec = resolveNodeRecFromEvent(ev);
-      if (!rec || !isAllowedByModal(rec.id)) return;
+      if (!rec) return;
+      if (!isAllowedByModal(rec.id)) {
+        // Block bubbling to doc.focusin so inert modal ancestors cannot pollute paste target state.
+        if (typeof ev?.stopPropagation === "function") ev.stopPropagation();
+        if (focusArbiter.canArbitrateFocus()) {
+          focusArbiter.reconcileFocus();
+        } else {
+          syncFocusState();
+        }
+        return;
+      }
       syncFocusState(rec.el);
       if (rec.actionEpoch > 0 && rec.focusable) {
         sendControl(encodeAXAction(AX_ACTION_FOCUS, rec.id, rec.actionEpoch));
@@ -1563,14 +1591,14 @@ function createAriaBridge(deps) {
       }
       if (wantText === "") {
         for (let i = 0; i < textNodes.length; i += 1) {
-          removeElementSafe(textNodes[i]);
+          removeChildNodeSafe(el, textNodes[i]);
         }
         return;
       }
       if (textNodes.length > 0) {
         if (textNodes[0].nodeValue !== wantText) textNodes[0].nodeValue = wantText;
         for (let i = 1; i < textNodes.length; i += 1) {
-          removeElementSafe(textNodes[i]);
+          removeChildNodeSafe(el, textNodes[i]);
         }
         return;
       }
@@ -1943,6 +1971,11 @@ function createAriaBridge(deps) {
     return lookupLiveRec(el) !== null;
   }
 
+  function isInteractiveNode(el) {
+    const rec = lookupLiveRec(el);
+    return Boolean(rec && isAllowedByModal(rec.id));
+  }
+
   function isRangeInputNode(el) {
     const rec = lookupLiveRec(el);
     return Boolean(rec && rec.useRangeInput);
@@ -1960,6 +1993,7 @@ function createAriaBridge(deps) {
     destroy,
     getFocusableTarget,
     isOwnNode,
+    isInteractiveNode,
     isRangeInputNode,
     isActive: () => ariaActive,
     getNodeCount: () => ariaNodes.size,
@@ -2650,20 +2684,26 @@ export function createHostController(env = {}) {
     return err && err.name === "QuotaExceededError" ? FILE_ERR_DATA_TOO_LARGE : FILE_ERR_IO;
   }
 
-  function restoreFocusIfAllowed() {
+  function isNodeWithin(node, container) {
+    if (!node || !container) return false;
+    if (node === container) return true;
+    if (typeof container.contains === "function") return Boolean(container.contains(node));
+    for (let cur = node.parentNode; cur; cur = cur.parentNode) {
+      if (cur === container) return true;
+    }
+    return false;
+  }
+
+  function restoreFocusIfAllowed(wasInsideRemoved = false) {
     if (!focusArbiter || !focusArbiter.canArbitrateFocus()) {
       return;
     }
-    const target = focusArbiter.preferredFocusNode();
-    if (target && typeof target.focus === "function") {
-      withInternalFocusTransfer(() => target.focus({ preventScroll: true }));
-    }
-    syncFocusState(target);
+    focusArbiter.reconcileFocus(Boolean(wasInsideRemoved));
   }
 
   function restoreFocusIfOnBody() {
     if (doc && doc.activeElement === doc.body) {
-      restoreFocusIfAllowed();
+      restoreFocusIfAllowed(false);
     }
   }
 
@@ -2689,10 +2729,11 @@ export function createHostController(env = {}) {
     if (!relayBar) return;
     const old = relayBar;
     relayBar = null;
+    const wasInsideRemoved = Boolean(restoreFocus && isNodeWithin(doc?.activeElement, old.el));
     if (old.abortCtrl) old.abortCtrl.abort();
     removeElementSafe(old.el);
     if (restoreFocus) {
-      restoreFocusIfAllowed();
+      restoreFocusIfAllowed(wasInsideRemoved);
     }
   }
 
@@ -3182,9 +3223,14 @@ export function createHostController(env = {}) {
     if (entry.abortCtrl) entry.abortCtrl.abort();
     const hadBar = entry.inBar;
     entry.inBar = false;
+    const removeContainer = Boolean(downloadContainer && !hasActiveDownloadBar());
+    const wasInsideRemoved = Boolean(
+      isNodeWithin(doc?.activeElement, entry.el) ||
+      (removeContainer && isNodeWithin(doc?.activeElement, downloadContainer)),
+    );
     removeElementSafe(entry.el);
     entry.el = null;
-    if (downloadContainer && !hasActiveDownloadBar()) {
+    if (removeContainer) {
       removeElementSafe(downloadContainer);
       downloadContainer = null;
     }
@@ -3199,7 +3245,7 @@ export function createHostController(env = {}) {
     releaseFallbackBytes(entry.bytes);
     entry.bytes = 0;
     if (restoreFocus && hadBar) {
-      restoreFocusIfAllowed();
+      restoreFocusIfAllowed(wasInsideRemoved);
     }
   }
 
@@ -3330,13 +3376,18 @@ export function createHostController(env = {}) {
       setTimeout(() => {
         if (!entry.inBar) return;
         entry.inBar = false;
+        const removeContainer = Boolean(downloadContainer && !hasActiveDownloadBar());
+        const wasInsideRemoved = Boolean(
+          isNodeWithin(doc?.activeElement, entry.el) ||
+          (removeContainer && isNodeWithin(doc?.activeElement, downloadContainer)),
+        );
         removeElementSafe(entry.el);
         entry.el = null;
-        if (downloadContainer && !hasActiveDownloadBar()) {
+        if (removeContainer) {
           removeElementSafe(downloadContainer);
           downloadContainer = null;
         }
-        restoreFocusIfAllowed();
+        restoreFocusIfAllowed(wasInsideRemoved);
       }, 0);
     }, { once: true, signal });
 
@@ -4054,7 +4105,7 @@ export function createHostController(env = {}) {
 
   function handlePaste(ev) {
     if (!hasStrictAppPasteSurface()) return;
-    if (isEditableElement(ev?.target) && !(focusArbiter ? focusArbiter.isOwnNode(ev.target) : textBridge?.isOwnNode(ev.target))) return;
+    if (isEditableElement(ev?.target) && !(focusArbiter ? focusArbiter.isInteractiveNode(ev.target) : textBridge?.isOwnNode(ev.target))) return;
     // Always preventDefault synchronously first so empty/blocked pastes cannot
     // mutate the hidden textarea slot.
     if (typeof ev?.preventDefault === "function") {
@@ -4423,7 +4474,7 @@ export function createHostController(env = {}) {
   }
 
   function handleCanvasMouseDown(ev) {
-    if (!finalized && !fatalShown && canvasVisible && (focusArbiter ? focusArbiter.isOwnNode(doc?.activeElement) : textBridge?.isOwnNode(doc?.activeElement))) {
+    if (!finalized && !fatalShown && canvasVisible && (focusArbiter ? focusArbiter.isInteractiveNode(doc?.activeElement) : textBridge?.isOwnNode(doc?.activeElement))) {
       if (typeof ev?.preventDefault === "function") ev.preventDefault();
       return;
     }
@@ -4681,13 +4732,18 @@ export function createHostController(env = {}) {
         break;
       case "focus": {
         if (finalized || fatalShown || pageUnloading) break;
+        if (focusArbiter && !focusArbiter.canApplyAXPresentation()) break;
+        if (doc && typeof doc.hasFocus === "function") {
+          osWindowFocused = doc.hasFocus();
+        }
+        if (focusArbiter && !focusArbiter.canArbitrateFocus()) break;
         const target = focusArbiter ? focusArbiter.preferredFocusNode() : (textBridge ? textBridge.preferredFocusNode(canvas) : canvas);
         if (target && typeof target.focus === "function") {
           withInternalFocusTransfer(() => target.focus({ preventScroll: true }));
           if (doc && typeof doc.hasFocus === "function") {
             osWindowFocused = doc.hasFocus();
           }
-          syncFocusState(target);
+          syncFocusState();
         }
         break;
       }

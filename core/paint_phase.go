@@ -917,6 +917,10 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 	if !viewport.Empty() && !n.inkBounds.Empty() && n.inkBounds.Intersect(viewport).Empty() {
 		return
 	}
+	if n.kind == kindTextLink {
+		p.paintTextLinkFocusRings(sc, n, nodeTheme)
+		return
+	}
 	pushedLayer := false
 	if n.opacity < 1 {
 		// Always pass Scale: 1 and empty Bounds so PopLayer shrinks tightly
@@ -960,15 +964,28 @@ func (p *framePipeline) paintNodeTx(sc *scene.Scene, n *RenderNode, th *Theme, p
 			childViewport = visInner
 		}
 	}
+	privateRich := isPrivateRichText(n)
+	pushedRedactLayer := false
+	if privateRich && sc.ActiveMaskDepth() > 0 {
+		sc.PushLayer(scene.Layer{Opacity: 1, Scale: 1})
+		pushedRedactLayer = true
+	}
+	var richPaintExtent Rect
 	switch n.kind {
 	case kindText:
-		p.paintTextNode(sc, n, scale)
+		richPaintExtent = p.paintTextNode(sc, n, scale)
 	case kindEditableText:
 		p.paintEditableTextNode(sc, n, scale)
 	default:
 	}
 	if !skipChildren && len(n.children) > 0 {
 		p.paintNodeChildrenTx(sc, n, nodeTheme, effOpacity, childViewport, scale, tx)
+	}
+	if privateRich {
+		p.emitPrivateRichRedactForNode(sc, n, nodeTheme, richPaintExtent)
+	}
+	if pushedRedactLayer {
+		sc.PopLayer()
 	}
 	if pushedClip {
 		sc.PopClip()
@@ -1353,34 +1370,30 @@ func (p *framePipeline) paintNodeBox(sc *scene.Scene, n *RenderNode, rs *resolve
 	sc.AddBorderQuad(q, borderW)
 }
 
-func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale float32) {
+func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale float32) Rect {
 	if n.cold == nil || n.cold.text == nil {
-		return
+		return Rect{}
 	}
 	tc := n.cold.text
 	if tc.redacted {
-		return
+		return Rect{}
 	}
 	scale = normalizeScale(scale)
-	rs, _ := n.effectiveResolvedStyle()
-	dir := n.effectiveLayoutDir()
-	pad := resolvedPadding(rs, dir)
-	border := resolvedBorderWidths(rs, dir)
-	contentX := n.bounds.X + pad[3] + border[3]
-	contentY := n.bounds.Y + pad[0] + border[0]
-	contentW := n.bounds.Width - pad[3] - pad[1] - border[3] - border[1]
+	contentX, contentY, availW := textContentBox(n)
 	if tc.para == nil {
-		p.layoutTextForWidth(n, contentW, scale)
+		p.layoutTextForWidth(n, availW, scale)
 	}
 	if tc.para == nil {
-		return
+		return Rect{}
+	}
+	if tc.rich != nil && len(tc.rich.spans) > 0 {
+		return p.paintRichTextNode(sc, n, tc, scale, contentX, contentY, availW)
 	}
 	col := toSceneColor(tc.color)
 	if col.A <= 0 {
-		return
+		return Rect{}
 	}
 	invScale := 1 / scale
-	availW := max(contentW, 0)
 	for i := range tc.para.Lines {
 		line := &tc.para.Lines[i]
 		lineW := line.Width * invScale
@@ -1406,6 +1419,7 @@ func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale floa
 			paintTextUnderline(sc, originX, baseY, lineW, tc.fontSize, tc.underline, col)
 		}
 	}
+	return Rect{}
 }
 
 func alignedLineOffsetX(availW, lineW float32, align Align, rtl bool) float32 {
@@ -1527,4 +1541,8 @@ func toSceneColor(c ResolvedColor) scene.Color {
 
 func toSceneRect(r Rect) scene.Rect {
 	return scene.Rect{X: r.X, Y: r.Y, W: r.Width, H: r.Height}
+}
+
+func fromSceneRect(r scene.Rect) Rect {
+	return Rect{X: r.X, Y: r.Y, Width: r.W, Height: r.H}
 }

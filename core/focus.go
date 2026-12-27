@@ -991,10 +991,16 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 		if oldNode := tree.arena.resolve(startFocus); oldNode != nil && oldNode.id != curFocus {
 			oldNode.flags &^= flagHasFocus
 			tree.markDirty(oldNode, focusDirty)
+			if oldNode.kind == kindTextLink {
+				markTextLinkVisualDirty(tree, oldNode, true)
+			}
 		}
 		if newNode := tree.arena.resolve(curFocus); newNode != nil {
 			newNode.flags |= flagHasFocus
 			tree.markDirty(newNode, focusDirty)
+			if newNode.kind == kindTextLink {
+				markTextLinkVisualDirty(tree, newNode, true)
+			}
 		}
 	}
 	if curFocus != 0 && curFocus != startFocus {

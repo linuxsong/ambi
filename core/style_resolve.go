@@ -431,7 +431,8 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 
 	// Short-circuit when only a paintSub check-only signal woke Phase 2 and
 	// upstream Computed values remained unchanged (0 Paint, 0 Layout).
-	if !readOnly && n.kind != kindEditableText && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
+	isRichText := n.kind == kindText && n.cold != nil && n.cold.text != nil && n.cold.text.rich != nil
+	if !readOnly && n.kind != kindEditableText && !isRichText && dyn.hasResolved && b != nil && effMask == 0 && dyn.paintSub != nil &&
 		desiredStateFlags == dyn.lastStateFlags && !paintSubNeedsRunSafe(n, dyn.paintSub, app) {
 		nextCtx := applyStyleInheritance(&dyn.resolved, ctx, dyn.lastRawTextColor, dyn.hasRawTextColor)
 		nextCtx.hidden = n.flags&flagStyleHidden != 0
@@ -707,7 +708,7 @@ func (p *framePipeline) applyDynamicDiffDirty(
 		p.tree.markDirty(n, dirtySummary)
 	}
 	if n.flags&flagDisabled != prevFlags&flagDisabled || n.flags&flagPrivate != prevFlags&flagPrivate {
-		p.tree.markDirty(n, dirtySemantics)
+		p.tree.markDirty(n, dirtySemantics|dirtyPaint)
 	}
 	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)
@@ -920,6 +921,7 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 	} else {
 		tc.underline = UnderlineNone
 	}
+	richPaintDirty, richSummaryDirty := syncRichVisualsFromStyle(tc, ctx.theme)
 	metricsDirty := tc.metricsChanged(prev) || (effMask&inhTheme != 0 && (tc.fontSize != prev.fontSize || tc.family != prev.family))
 	if metricsDirty {
 		tc.para = nil
@@ -929,8 +931,15 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		return
 	}
-	if tc.color != prev.color || tc.underline != prev.underline {
-		p.tree.markDirty(n, dirtyPaint)
+	var dirty dirtyFlags
+	if tc.color != prev.color || tc.underline != prev.underline || richPaintDirty {
+		dirty |= dirtyPaint
+	}
+	if richSummaryDirty {
+		dirty |= dirtySummary
+	}
+	if dirty != 0 {
+		p.tree.markDirty(n, dirty)
 	}
 }
 

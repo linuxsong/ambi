@@ -55,14 +55,18 @@ func (h *dummyAppHandle) AttachAgentHook(hook AgentHook) (detach func(), err err
 }
 
 type dummyHeadless struct {
-	cfg       HeadlessConfig
-	closed    bool
-	pointers  []PointerInput
-	keys      []KeyInput
-	active    []bool
-	order     []uint64
-	advanced  []time.Duration
-	animating bool
+	cfg        HeadlessConfig
+	closed     bool
+	pointers   []PointerInput
+	keys       []KeyInput
+	active     []bool
+	order      []uint64
+	advanced   []time.Duration
+	animating  bool
+	clip       ClipboardDataDTO
+	clipErr    error
+	asyncClip  bool
+	settleNext bool
 }
 
 func (h *dummyHeadless) Close()                                  { h.closed = true }
@@ -104,6 +108,15 @@ func (h *dummyHeadless) SemanticTree() any                     { return nil }
 func (h *dummyHeadless) AccessibilityTree() *AccessibilityNode { return nil }
 func (h *dummyHeadless) Announcements() []Announcement         { return nil }
 func (h *dummyHeadless) ClearAnnouncements()                   {}
+func (h *dummyHeadless) SetClipboardData(d ClipboardDataDTO) error {
+	h.clip = d
+	return h.clipErr
+}
+func (h *dummyHeadless) ClipboardData() ClipboardDataDTO      { return h.clip }
+func (h *dummyHeadless) ClearClipboardExternal()              { h.clip = ClipboardDataDTO{} }
+func (h *dummyHeadless) SetClipboardWriteError(err error)     { h.clipErr = err }
+func (h *dummyHeadless) EnableAsyncClipboardMode(on bool)     { h.asyncClip = on }
+func (h *dummyHeadless) SettleAsyncClipboardWrite(error) bool { return h.settleNext }
 
 func dummyExtractor() Extractor {
 	return Extractor{
@@ -513,6 +526,26 @@ func TestM12DTOAndEncodingConstants(t *testing.T) {
 		t.Fatalf("unexpected dummyHeadless accessibility getters")
 	}
 	dh.ClearAnnouncements()
+	if err := dh.SetClipboardData(ClipboardDataDTO{
+		Text:    "clip",
+		HasText: true,
+		Files:   []ClipboardFileDTO{{Path: "/tmp/a.txt", Name: "a.txt", MIMEType: "text/plain", Data: []byte("x")}},
+	}); err != nil {
+		t.Fatalf("SetClipboardData: %v", err)
+	}
+	if got := dh.ClipboardData(); got.Text != "clip" || !got.HasText || len(got.Files) != 1 {
+		t.Fatalf("ClipboardData = %+v", got)
+	}
+	dh.ClearClipboardExternal()
+	if got := dh.ClipboardData(); got.HasText || got.Text != "" {
+		t.Fatalf("ClearClipboardExternal did not clear: %+v", got)
+	}
+	dh.SetClipboardWriteError(nil)
+	dh.EnableAsyncClipboardMode(true)
+	dh.settleNext = true
+	if !dh.asyncClip || !dh.SettleAsyncClipboardWrite(nil) {
+		t.Fatal("unexpected dummyHeadless async clipboard state")
+	}
 	if len(dh.pointers) != 1 || dh.pointers[0].Type != PointerTypeMouse || len(dh.keys) != 1 || dh.keys[0].Key != "a" || len(dh.FocusOrder()) != 2 || len(dh.active) != 1 || dh.active[0] || len(dh.advanced) != 1 || dh.advanced[0] != 16*time.Millisecond || !dh.Animating() {
 		t.Fatalf("unexpected dummyHeadless state: %+v %+v %+v %+v %+v %v", dh.pointers, dh.keys, dh.FocusOrder(), dh.active, dh.advanced, dh.Animating())
 	}

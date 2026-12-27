@@ -1,5 +1,7 @@
 package corebridge
 
+import "image"
+
 // Overflow encoding values for InspectStyle.OverflowX and InspectStyle.OverflowY.
 // This 3-value contract intentionally differs from the 4-value
 // internal/layout.Overflow enum (which includes OverflowClip); ambi/core must
@@ -282,4 +284,27 @@ type AccessibilityNode struct {
 type Announcement struct {
 	Text       string
 	Politeness uint8
+}
+
+// ClipboardFileDTO is a pure-value stdlib bridge mirror of a clipboard file
+// entry. Local files populate Path; virtual files leave Path empty and carry
+// Name, MIMEType, and Data.
+type ClipboardFileDTO struct {
+	Path     string
+	Name     string
+	MIMEType string
+	Data     []byte
+}
+
+// ClipboardDataDTO is a pure-value stdlib bridge mirror of a multi-format
+// clipboard payload.
+type ClipboardDataDTO struct {
+	Text      string
+	HasText   bool
+	HTML      string
+	Image     image.Image
+	URLs      []string
+	Files     []ClipboardFileDTO
+	Custom    map[string][]byte
+	Sensitive bool
 }

@@ -1635,4 +1635,119 @@ func (hc *headlessCore) ClearAnnouncements() {
 	hc.win.clearAnnouncements()
 }
 
+func clipboardSnapshotFromBridgeDTO(data corebridge.ClipboardDataDTO) (clipboardSnapshot, error) {
+	var files []FileHandle
+	var entries []clipboardFileEntry
+	virtualTotal := 0
+	for _, f := range data.Files {
+		if f.Path != "" {
+			entries = append(entries, clipboardFileEntry{path: f.Path})
+			files = append(files, LocalFile(f.Path))
+			continue
+		}
+		if len(f.Data) > maxClipboardVirtualFileBytes-virtualTotal {
+			return clipboardSnapshot{}, ErrDataTooLarge
+		}
+		virtualTotal += len(f.Data)
+		cloned := slices.Clone(f.Data)
+		entries = append(entries, clipboardFileEntry{
+			name:     f.Name,
+			mimeType: f.MIMEType,
+			data:     cloned,
+		})
+		files = append(files, &memFileHandle{
+			name:     f.Name,
+			mimeType: f.MIMEType,
+			data:     cloned,
+		})
+	}
+	pkg := DataPackage{
+		Text:      data.Text,
+		hasText:   data.HasText || data.Text != "",
+		HTML:      data.HTML,
+		Image:     data.Image,
+		URLs:      data.URLs,
+		Files:     files,
+		Custom:    data.Custom,
+		Sensitive: data.Sensitive,
+	}
+	if err := validateDataPackage(pkg); err != nil {
+		return clipboardSnapshot{}, err
+	}
+	return snapshotFromDataPackage(pkg, entries), nil
+}
+
+func clipboardSnapshotToBridgeDTO(s clipboardSnapshot) corebridge.ClipboardDataDTO {
+	out := corebridge.ClipboardDataDTO{
+		Text:      s.text,
+		HasText:   s.hasText || s.text != "",
+		HTML:      s.html,
+		Image:     s.image,
+		URLs:      slices.Clone(s.urls),
+		Custom:    cloneNonEmptyCustomMap(s.custom),
+		Sensitive: s.sensitive,
+	}
+	if len(s.files) > 0 {
+		out.Files = make([]corebridge.ClipboardFileDTO, len(s.files))
+		for i, f := range s.files {
+			out.Files[i] = corebridge.ClipboardFileDTO{
+				Path:     f.path,
+				Name:     f.name,
+				MIMEType: f.mimeType,
+				Data:     slices.Clone(f.data),
+			}
+		}
+	}
+	return out
+}
+
+func (hc *headlessCore) SetClipboardData(data corebridge.ClipboardDataDTO) error {
+	if hc.isClosed() {
+		return errHeadlessClosed
+	}
+	snap, err := clipboardSnapshotFromBridgeDTO(data)
+	if err != nil {
+		return err
+	}
+	hc.app.clipboard.ensureMem(hc.app).setExternal(snap)
+	hc.app.notifyClipboardChange()
+	return nil
+}
+
+func (hc *headlessCore) ClipboardData() corebridge.ClipboardDataDTO {
+	if hc.isClosed() || hc.app.clipboard.mem == nil {
+		return corebridge.ClipboardDataDTO{}
+	}
+	return clipboardSnapshotToBridgeDTO(hc.app.clipboard.mem.confirmed)
+}
+
+func (hc *headlessCore) ClearClipboardExternal() {
+	if hc.isClosed() {
+		return
+	}
+	hc.app.clipboard.ensureMem(hc.app).clearExternal()
+	hc.app.notifyClipboardChange()
+}
+
+func (hc *headlessCore) SetClipboardWriteError(err error) {
+	if hc.isClosed() {
+		return
+	}
+	hc.app.clipboard.ensureMem(hc.app).writeErr = err
+}
+
+func (hc *headlessCore) EnableAsyncClipboardMode(enabled bool) {
+	if hc.isClosed() {
+		return
+	}
+	hc.app.clipboard.ensureMem(hc.app).setAsyncMode(enabled)
+}
+
+func (hc *headlessCore) SettleAsyncClipboardWrite(err error) bool {
+	if hc.isClosed() || hc.app.clipboard.mem == nil {
+		return false
+	}
+	return hc.app.clipboard.mem.settleAsyncWrite(err)
+}
+
 var _ corebridge.HeadlessHandle = (*headlessCore)(nil)

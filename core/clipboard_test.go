@@ -1253,3 +1253,81 @@ func TestCloseAppWithPendingClipboardImageNoDeadlockAndLifecycleCancel(t *testin
 	badCxTok.markQueued()
 	badCxOp.finishUI(badCxTok, nil) // hits !buildAsyncCallbackCx guard
 }
+
+func TestHeadlessCoreBridgeClipboard(t *testing.T) {
+	hc := newHeadlessCore(corebridge.HeadlessConfig{Width: 200, Height: 120})
+	// Before mem is created: ClipboardData and SettleAsyncClipboardWrite return zero/false.
+	if got := hc.ClipboardData(); got.HasText || got.Text != "" {
+		t.Fatalf("initial ClipboardData = %+v", got)
+	}
+	if hc.SettleAsyncClipboardWrite(nil) {
+		t.Fatal("initial SettleAsyncClipboardWrite must return false")
+	}
+
+	// Empty DTO fails validation.
+	if err := hc.SetClipboardData(corebridge.ClipboardDataDTO{}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("empty DTO err = %v, want ErrInvalidInput", err)
+	}
+	// Oversized virtual file fails with ErrDataTooLarge.
+	if err := hc.SetClipboardData(corebridge.ClipboardDataDTO{
+		Files: []corebridge.ClipboardFileDTO{{Name: "big.bin", Data: make([]byte, maxClipboardVirtualFileBytes+1)}},
+	}); !errors.Is(err, ErrDataTooLarge) {
+		t.Fatalf("oversize DTO err = %v, want ErrDataTooLarge", err)
+	}
+
+	// Rich DTO with both local path and virtual file round-trips without touching app.clipboard.last.
+	if err := hc.SetClipboardData(corebridge.ClipboardDataDTO{
+		Text:    "hello",
+		HasText: true,
+		HTML:    "<i>hi</i>",
+		URLs:    []string{"https://ambi.dev"},
+		Files: []corebridge.ClipboardFileDTO{
+			{Path: "/tmp/local.txt"},
+			{Name: "virt.txt", MIMEType: "text/plain", Data: []byte("abc")},
+		},
+		Custom:    map[string][]byte{"application/x-test": []byte("v")},
+		Sensitive: true,
+	}); err != nil {
+		t.Fatalf("SetClipboardData rich: %v", err)
+	}
+	if hc.app.clipboard.hasLast {
+		t.Fatal("headless SetClipboardData must never write app.clipboard.last")
+	}
+	got := hc.ClipboardData()
+	if got.Text != "hello" || !got.HasText || len(got.Files) != 2 || got.Files[0].Path != "/tmp/local.txt" || string(got.Files[1].Data) != "abc" {
+		t.Fatalf("ClipboardData round-trip = %+v", got)
+	}
+
+	// Write error injection, async mode toggle, settle, and external clear.
+	hc.SetClipboardWriteError(ErrUnavailable)
+	if err := hc.app.WriteClipboard(TextPackage("x")); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("injected writeErr = %v, want ErrUnavailable", err)
+	}
+	hc.SetClipboardWriteError(nil)
+	hc.EnableAsyncClipboardMode(true)
+	if err := hc.app.WriteClipboard(TextPackage("async-v")); err != nil {
+		t.Fatalf("async write: %v", err)
+	}
+	if !hc.SettleAsyncClipboardWrite(nil) || hc.ClipboardData().Text != "async-v" {
+		t.Fatalf("after settle: %+v", hc.ClipboardData())
+	}
+	hc.ClearClipboardExternal()
+	if got := hc.ClipboardData(); got.HasText || got.Text != "" {
+		t.Fatalf("after ClearClipboardExternal: %+v", got)
+	}
+
+	// Closed headlessCore guards all 6 bridge methods safely.
+	hc.Close()
+	if err := hc.SetClipboardData(corebridge.ClipboardDataDTO{Text: "x", HasText: true}); !errors.Is(err, errHeadlessClosed) {
+		t.Fatalf("closed SetClipboardData = %v, want errHeadlessClosed", err)
+	}
+	if got := hc.ClipboardData(); got.HasText || got.Text != "" {
+		t.Fatalf("closed ClipboardData = %+v", got)
+	}
+	hc.ClearClipboardExternal()
+	hc.SetClipboardWriteError(ErrUnavailable)
+	hc.EnableAsyncClipboardMode(false)
+	if hc.SettleAsyncClipboardWrite(nil) {
+		t.Fatal("closed SettleAsyncClipboardWrite must return false")
+	}
+}

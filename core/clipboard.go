@@ -21,6 +21,8 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
+const maxClipboardVirtualFileBytes = platform.MaxDataPackageBytes
+
 // memFileHandle is an independent read-only virtual FileHandle synthesized on
 // each headless clipboard read from snapshot bytes (zero raw handle caching).
 type memFileHandle struct {
